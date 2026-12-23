@@ -1,5 +1,5 @@
 #include "app/AppCoreInternal.h"
-#include "scanner/FileTagCaptureQt.h"
+#include "scanner/FileTagCapture.h"
 
 namespace muzaiten::app_core_detail {
 
@@ -8,16 +8,16 @@ void assignExtensionIdentity(Track &track, const muzaiten::domain::CoreStore *co
 {
     using muzaiten::domain::AliasRelation;
     LocalCatalogueIdentity identity;
-    identity.recording = QString::fromStdString(recording);
+    identity.recording = recording;
     identity.observedRecording = identity.recording;
     identity.canonicalRecording = identity.recording;
     if (core) {
         const auto canonical = core->canonical(AliasRelation::SameAs, recording);
         if (canonical && !canonical->canonical.empty())
-            identity.canonicalRecording = QString::fromStdString(canonical->canonical);
+            identity.canonicalRecording = canonical->canonical;
     }
     track.localCatalogue = std::move(identity);
-    if (!listing.empty()) track.extensionListingId = QString::fromStdString(listing);
+    if (!listing.empty()) track.extensionListingId = listing;
 }
 
 } // namespace muzaiten::app_core_detail
@@ -26,16 +26,34 @@ namespace {
 
 using namespace muzaiten::app_core_detail;
 
-void applyReleaseArtwork(Track &track, const QString &albumKey, bool isPublic,
+void applyReleaseArtwork(Track &track, const std::string &albumKey, bool isPublic,
                          const ExtensionCatalogue::Artwork &art)
 {
-    if (albumKey.isEmpty() || (!track.extensionAlbumKey.isEmpty() && track.extensionAlbumKey != albumKey)
-        || (!isPublic && (track.isPublicExtensionListing() || track.extensionConnectionId.isEmpty()))) return;
-    if (mergeExtensionArtwork(track, art.ref, art.sha256 ? QString::fromLatin1(art.sha256->toHex()) : QString{},
+    if (albumKey.empty() || (!track.extensionAlbumKey.empty() && track.extensionAlbumKey != albumKey)
+        || (!isPublic && (track.isPublicExtensionListing() || track.extensionConnectionId.empty()))) return;
+    const std::string shaHex = art.sha256 ? art.sha256->toHex().toStdString() : std::string{};
+    if (mergeExtensionArtwork(track, art.ref.toStdString(), shaHex,
             art.width.value_or(0), art.height.value_or(0), art.provisional, false,
             isPublic && !track.isPublicExtensionListing(), false)) {
         track.extensionAlbumKey = albumKey;
     }
+}
+
+bool applyExtensionArtworkReplacementQt(QString &dstRef, QString &dstSha, int &dstW, int &dstH,
+                                        bool &dstProv, bool &dstDead,
+                                        std::string_view srcRef, std::string_view srcSha,
+                                        int srcW, int srcH, bool srcProv, bool srcDead,
+                                        bool fresherLive = true)
+{
+    std::string ref = dstRef.toStdString();
+    std::string sha = dstSha.toStdString();
+    if (!applyExtensionArtworkReplacement(ref, sha, dstW, dstH, dstProv, dstDead,
+            srcRef, srcSha, srcW, srcH, srcProv, srcDead, fresherLive)) {
+        return false;
+    }
+    dstRef = QString::fromStdString(ref);
+    dstSha = QString::fromStdString(sha);
+    return true;
 }
 
 AppCore::PlayItemClass classifyCataloguePlayItemClass(ExtensionCatalogue::SubjectKind kind,
@@ -56,23 +74,26 @@ using ExtensionCatalogue::ObservationScope;
 QVector<ExtensionTrackOwnerKey> artworkOwners(const QString &uri, const QString &extensionId,
                                              const QString &connectionId, const ServiceRoutingTable *routing)
 {
-    const auto parsed = MediaRef::fromUri(uri);
-    if (!parsed || parsed->extensionId != extensionId || connectionId != connectionId.trimmed()) return {};
-    if (connectionId.isEmpty()) return {{uri, ObservationScope::Public, extensionId, {}}};
-    const auto active = routing ? routing->connectionForAccountPin(extensionId, connectionId) : std::nullopt;
+    const std::string uriStd = uri.toStdString();
+    const std::string extIdStd = extensionId.toStdString();
+    const std::string connIdStd = connectionId.toStdString();
+    const auto parsed = MediaRef::fromUri(uriStd);
+    if (!parsed || parsed->extensionId != extIdStd || connectionId != connectionId.trimmed()) return {};
+    if (connIdStd.empty()) return {{uriStd, ObservationScope::Public, extIdStd, {}}};
+    const auto active = routing ? routing->connectionForAccountPin(extIdStd, connIdStd) : std::nullopt;
     QVector<ExtensionTrackOwnerKey> keys;
-    const auto add = [&](const QString &pin) {
-        const ExtensionTrackOwnerKey key{uri, ObservationScope::Account, extensionId, pin};
+    const auto add = [&](const std::string &pin) {
+        const ExtensionTrackOwnerKey key{uriStd, ObservationScope::Account, extIdStd, pin};
         if (key.valid() && !keys.contains(key)) keys.append(key);
     };
-    if (active && !active->isEmpty()) {
+    if (active && !active->empty()) {
         add(*active);
-        if (const auto ext = routing->extension(extensionId)) {
+        if (const auto ext = routing->extension(extIdStd)) {
             add(ext->activeAccountId);
             for (const auto &pin : ext->activeAccountConnectionIds) add(pin);
         }
     }
-    add(connectionId);
+    add(connIdStd);
     return keys;
 }
 
@@ -90,7 +111,7 @@ std::optional<AppCore::PlayIntent> AppCore::parsePlayIntent(const QString &value
 QString AppCore::queuePlayItemsMode() const
 {
     if (!m_state) return QStringLiteral("append");
-    const QString mode = m_state->setting(QStringLiteral("queue.play.items"), QStringLiteral("append"))
+    const QString mode = QString::fromStdString(m_state->setting("queue.play.items", "append"))
                              .trimmed().toLower();
     return mode == QLatin1String("replace") ? QStringLiteral("replace") : QStringLiteral("append");
 }
@@ -98,7 +119,7 @@ QString AppCore::queuePlayItemsMode() const
 QString AppCore::queuePlayCollectionsMode() const
 {
     if (!m_state) return QStringLiteral("replace");
-    const QString mode = m_state->setting(QStringLiteral("queue.play.collections"), QStringLiteral("replace"))
+    const QString mode = QString::fromStdString(m_state->setting("queue.play.collections", "replace"))
                              .trimmed().toLower();
     return mode == QLatin1String("append") ? QStringLiteral("append") : QStringLiteral("replace");
 }
@@ -161,9 +182,10 @@ void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selectio
                                                   routing.get(), checked->item, false)) {
             target = std::move(*projected);
         } else {
-            target.path = MediaRef{selection.session.extension, checked->item.source.ref.key}.toUri();
-            applyEffectiveCatalogueScope(target, routing.get(), selection.session.extension,
-                                         selection.session.connection.id, checked->item.source, /*playable=*/true);
+            target.path = MediaRef{selection.session.extension.toStdString(),
+                                   checked->item.source.ref.key}.toUri();
+            applyEffectiveCatalogueScope(target, routing.get(), selection.session.extension.toStdString(),
+                                         selection.session.connection.id.toStdString(), checked->item.source, /*playable=*/true);
         }
         return editPortableAnnotation(target, QString::fromStdString(*recording), checked->component.preference,
                                       checked->component.rating, reply);
@@ -183,7 +205,7 @@ void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selectio
         auto receipt = submitQueueTracks(tracks, placement, play);
         m_queueSession->setPlaylistMirrorSuppressed(false);
         if (placement == QueuePlacement::Replace) {
-            if (continuation && !m_player->queue().isEmpty()) {
+            if (continuation && !m_player->queue().empty()) {
                 installDynamicQueueContinuation(std::move(*continuation));
             } else {
                 clearDynamicQueueContinuation();
@@ -209,8 +231,8 @@ void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selectio
         const auto subjectKind = checked->item.kind;
         const auto subjectArtwork = checked->item.artwork;
         const auto routing = serviceRouting();
-        const bool publicArt = isEffectivePublicCatalogueSource(*routing, actionSession.extension, checked->item.source)
-            && isPublicCatalogueSubject(routing->declaredServices(actionSession.extension), checked->item);
+        const bool publicArt = isEffectivePublicCatalogueSource(*routing, actionSession.extension.toStdString(), checked->item.source)
+            && isPublicCatalogueSubject(jsonqt::qstrListFromStd(routing->declaredServices(actionSession.extension.toStdString())), checked->item);
         m_extensions->invokeCatalogueAction(std::move(selection), std::move(input),
             [this, submitTracks, enqueue, reply, isStartRadio, isPlayCollection, actionSession, subjectRef, subjectKind,
              subjectArtwork, publicArt, intent,
@@ -240,24 +262,27 @@ void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selectio
                 QVector<Track> tracks;
                 tracks.reserve(static_cast<qsizetype>(rawItems.size()));
                 const auto actionRouting = serviceRouting();
+                const std::string extIdStd = extId.toStdString();
+                const std::string connIdStd = connId.toStdString();
                 for (const auto &obj : rawItems) {
                     if (!obj.is_object()) continue;
                     const QString itemKey = jsonqt::qstr(obj, "item");
                     Track track;
-                    track.title = jsonqt::qstr(obj, "title").trimmed();
-                    if (itemKey.isEmpty() || track.title.isEmpty()) continue;
-                    track.path = MediaRef{extId, itemKey}.toUri();
-                    const QString itemScope = jsonqt::qstr(obj, "scope").trimmed();
-                    const QString itemService = jsonqt::qstr(obj, "service").trimmed();
-                    const QString itemListing = jsonqt::qstr(obj, "listing").trimmed();
-                    if (!itemListing.isEmpty()) track.extensionListingId = itemListing;
-                    applyEffectiveActionItemScope(track, actionRouting.get(), extId, connId,
-                                                  itemScope, itemService, itemKey, itemListing);
-                    track.artistName = jsonqt::qstr(obj, "artist").trimmed();
-                    track.albumArtistName = jsonqt::qstr(obj, "album_artist").trimmed();
-                    track.albumTitle = jsonqt::qstr(obj, "album").trimmed();
-                    track.date = jsonqt::qstr(obj, "date").trimmed();
-                    track.codec = jsonqt::qstr(obj, "codec").trimmed();
+                    track.title = jsonqt::qstr(obj, "title").trimmed().toStdString();
+                    if (itemKey.isEmpty() || track.title.empty()) continue;
+                    const std::string itemKeyStd = itemKey.toStdString();
+                    track.path = MediaRef{extIdStd, itemKeyStd}.toUri();
+                    const std::string itemScope = jsonqt::qstr(obj, "scope").trimmed().toStdString();
+                    const std::string itemService = jsonqt::qstr(obj, "service").trimmed().toStdString();
+                    const std::string itemListing = jsonqt::qstr(obj, "listing").trimmed().toStdString();
+                    if (!itemListing.empty()) track.extensionListingId = itemListing;
+                    applyEffectiveActionItemScope(track, actionRouting.get(), extIdStd, connIdStd,
+                                                  itemScope, itemService, itemKeyStd, itemListing);
+                    track.artistName = jsonqt::qstr(obj, "artist").trimmed().toStdString();
+                    track.albumArtistName = jsonqt::qstr(obj, "album_artist").trimmed().toStdString();
+                    track.albumTitle = jsonqt::qstr(obj, "album").trimmed().toStdString();
+                    track.date = jsonqt::qstr(obj, "date").trimmed().toStdString();
+                    track.codec = jsonqt::qstr(obj, "codec").trimmed().toStdString();
                     track.durationMs = std::max<qint64>(0, jsonqt::int64Field(obj, "duration_ms"));
                     track.trackNumber = std::max(0, jsonqt::intField(obj, "track_number"));
                     track.discNumber = std::max(0, jsonqt::intField(obj, "disc_number"));
@@ -267,16 +292,16 @@ void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selectio
                     const QString likeStatus = jsonqt::qstr(obj, "like_status").trimmed().toLower();
                     if (likeStatus == QLatin1String("like") || likeStatus == QLatin1String("dislike")
                         || likeStatus == QLatin1String("indifferent")) {
-                        track.extensionLikeStatus = likeStatus;
+                        track.extensionLikeStatus = likeStatus.toStdString();
                     }
-                    track.extensionAlbumKey = jsonqt::qstr(obj, "album_key").trimmed();
-                    track.extensionArtistKey = jsonqt::qstr(obj, "artist_key").trimmed();
+                    track.extensionAlbumKey = jsonqt::qstr(obj, "album_key").trimmed().toStdString();
+                    track.extensionArtistKey = jsonqt::qstr(obj, "artist_key").trimmed().toStdString();
                     const QString isrc = jsonqt::qstr(obj, "isrc").trimmed();
                     if (!isrc.isEmpty() && isrc.size() <= 32 && !isrc.contains(QLatin1String("://")))
-                        track.isrc = isrc;
+                        track.isrc = isrc.toStdString();
                     if (const auto art = jsonqt::fieldObject(obj, "artwork"); !art.empty()) {
-                        track.extensionArtworkRef = jsonqt::qstr(art, "ref");
-                        track.extensionArtworkSha256 = jsonqt::qstr(art, "sha256");
+                        track.extensionArtworkRef = jsonqt::qstr(art, "ref").toStdString();
+                        track.extensionArtworkSha256 = jsonqt::qstr(art, "sha256").toStdString();
                         track.extensionArtworkWidth = std::max(0, jsonqt::intField(art, "w"));
                         track.extensionArtworkHeight = std::max(0, jsonqt::intField(art, "h"));
                         track.extensionArtworkProvisional = jsonqt::boolField(art, "provisional");
@@ -303,7 +328,7 @@ void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selectio
                 }
                 std::optional<DynamicQueueContinuation> cont;
                 const QString nextWire = jsonqt::qstr(result, "next");
-                if (placement == QueuePlacement::Replace && !nextWire.isEmpty() && !subjectRef.key.isEmpty()) {
+                if (placement == QueuePlacement::Replace && !nextWire.isEmpty() && !subjectRef.key.empty()) {
                     const auto seeded = m_extensions->seedDetailContinuationCursor(
                         m_dynamicQueueOwner, actionSession, subjectRef, subjectKind, 50, nextWire,
                         isStartRadio ? Json::object() : result);
@@ -322,7 +347,7 @@ void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selectio
                     }
                 }
                 if (isStartRadio && placement == QueuePlacement::Replace) {
-                    const QString seed = MediaRef{extId, subjectRef.key}.toUri();
+                    const QString seed = QString::fromStdString(MediaRef{extIdStd, subjectRef.key}.toUri());
                     return reply(installServiceRadio(std::move(tracks), seed, actionSession, std::move(cont)));
                 }
                 submitTracks(std::move(tracks), placement, isPlayNow, std::move(cont));
@@ -376,7 +401,7 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
         }
         m_queueSession->setPlaylistMirrorSuppressed(false);
         if (placement == QueuePlacement::Replace) {
-            if (continuation && !m_player->queue().isEmpty()) {
+            if (continuation && !m_player->queue().empty()) {
                 installDynamicQueueContinuation(std::move(*continuation));
             } else {
                 clearDynamicQueueContinuation();
@@ -447,8 +472,10 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
             && selection.continuationDetailKind == SubjectKind::Playlist) {
             const auto &ref = *selection.continuationDetailRef;
             const auto provider = ObservedPlayback::activeProvider(*directRouting, selection.session.extension);
-            if (provider && provider->activeConnectionId == selection.session.connection.id)
-                observed = ObservedPlaylists(m_stores.profile()).lookup(ref.service, provider->activeAccountId, ref.key);
+            if (provider && provider->activeConnectionId == selection.session.connection.id.toStdString())
+                observed = ObservedPlaylists(m_stores.profile()).lookup(
+                    QString::fromStdString(ref.service), QString::fromStdString(provider->activeAccountId),
+                    QString::fromStdString(ref.key));
             if (jsonqt::qstr(observed, "extension") != selection.session.extension
                 || jsonqt::qstr(observed, "latest_observation") != observedRevision)
                 observed = Json::object();
@@ -485,8 +512,8 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
         subjectKind = resolvedSubject->first().kind;
         subjectArtwork = resolvedSubject->first().artwork;
         const auto routing = serviceRouting();
-        publicArt = isEffectivePublicCatalogueSource(*routing, session.extension, resolvedSubject->first().source)
-            && isPublicCatalogueSubject(routing->declaredServices(session.extension), resolvedSubject->first());
+        publicArt = isEffectivePublicCatalogueSource(*routing, session.extension.toStdString(), resolvedSubject->first().source)
+            && isPublicCatalogueSubject(jsonqt::qstrListFromStd(routing->declaredServices(session.extension.toStdString())), resolvedSubject->first());
     } else if (selection.detail) {
         subjectKind = selection.continuationDetailKind;
     }
@@ -508,24 +535,27 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
             QVector<Track> tracks;
             tracks.reserve(static_cast<qsizetype>(rawItems.size()));
             const auto actionRouting = serviceRouting();
+            const std::string extIdStd = extId.toStdString();
+            const std::string connIdStd = connId.toStdString();
             for (const auto &obj : rawItems) {
                 if (!obj.is_object()) continue;
                 const QString itemKey = jsonqt::qstr(obj, "item");
                 Track track;
-                track.title = jsonqt::qstr(obj, "title").trimmed();
-                if (itemKey.isEmpty() || track.title.isEmpty()) continue;
-                track.path = MediaRef{extId, itemKey}.toUri();
-                const QString itemScope = jsonqt::qstr(obj, "scope").trimmed();
-                const QString itemService = jsonqt::qstr(obj, "service").trimmed();
-                const QString itemListing = jsonqt::qstr(obj, "listing").trimmed();
-                if (!itemListing.isEmpty()) track.extensionListingId = itemListing;
-                applyEffectiveActionItemScope(track, actionRouting.get(), extId, connId,
-                                              itemScope, itemService, itemKey, itemListing);
-                track.artistName = jsonqt::qstr(obj, "artist").trimmed();
-                track.albumArtistName = jsonqt::qstr(obj, "album_artist").trimmed();
-                track.albumTitle = jsonqt::qstr(obj, "album").trimmed();
-                track.date = jsonqt::qstr(obj, "date").trimmed();
-                track.codec = jsonqt::qstr(obj, "codec").trimmed();
+                track.title = jsonqt::qstr(obj, "title").trimmed().toStdString();
+                if (itemKey.isEmpty() || track.title.empty()) continue;
+                const std::string itemKeyStd = itemKey.toStdString();
+                track.path = MediaRef{extIdStd, itemKeyStd}.toUri();
+                const std::string itemScope = jsonqt::qstr(obj, "scope").trimmed().toStdString();
+                const std::string itemService = jsonqt::qstr(obj, "service").trimmed().toStdString();
+                const std::string itemListing = jsonqt::qstr(obj, "listing").trimmed().toStdString();
+                if (!itemListing.empty()) track.extensionListingId = itemListing;
+                applyEffectiveActionItemScope(track, actionRouting.get(), extIdStd, connIdStd,
+                                              itemScope, itemService, itemKeyStd, itemListing);
+                track.artistName = jsonqt::qstr(obj, "artist").trimmed().toStdString();
+                track.albumArtistName = jsonqt::qstr(obj, "album_artist").trimmed().toStdString();
+                track.albumTitle = jsonqt::qstr(obj, "album").trimmed().toStdString();
+                track.date = jsonqt::qstr(obj, "date").trimmed().toStdString();
+                track.codec = jsonqt::qstr(obj, "codec").trimmed().toStdString();
                 track.durationMs = std::max<qint64>(0, jsonqt::int64Field(obj, "duration_ms"));
                 track.trackNumber = std::max(0, jsonqt::intField(obj, "track_number"));
                 track.discNumber = std::max(0, jsonqt::intField(obj, "disc_number"));
@@ -535,16 +565,16 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
                 const QString likeStatus = jsonqt::qstr(obj, "like_status").trimmed().toLower();
                 if (likeStatus == QLatin1String("like") || likeStatus == QLatin1String("dislike")
                     || likeStatus == QLatin1String("indifferent")) {
-                    track.extensionLikeStatus = likeStatus;
+                    track.extensionLikeStatus = likeStatus.toStdString();
                 }
-                track.extensionAlbumKey = jsonqt::qstr(obj, "album_key").trimmed();
-                track.extensionArtistKey = jsonqt::qstr(obj, "artist_key").trimmed();
+                track.extensionAlbumKey = jsonqt::qstr(obj, "album_key").trimmed().toStdString();
+                track.extensionArtistKey = jsonqt::qstr(obj, "artist_key").trimmed().toStdString();
                 const QString isrc = jsonqt::qstr(obj, "isrc").trimmed();
                 if (!isrc.isEmpty() && isrc.size() <= 32 && !isrc.contains(QLatin1String("://")))
-                    track.isrc = isrc;
+                    track.isrc = isrc.toStdString();
                 if (const auto art = jsonqt::fieldObject(obj, "artwork"); !art.empty()) {
-                    track.extensionArtworkRef = jsonqt::qstr(art, "ref");
-                    track.extensionArtworkSha256 = jsonqt::qstr(art, "sha256");
+                    track.extensionArtworkRef = jsonqt::qstr(art, "ref").toStdString();
+                    track.extensionArtworkSha256 = jsonqt::qstr(art, "sha256").toStdString();
                     track.extensionArtworkWidth = std::max(0, jsonqt::intField(art, "w"));
                     track.extensionArtworkHeight = std::max(0, jsonqt::intField(art, "h"));
                     track.extensionArtworkProvisional = jsonqt::boolField(art, "provisional");
@@ -571,7 +601,7 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
             }
             std::optional<DynamicQueueContinuation> cont;
             const QString nextWire = jsonqt::qstr(result, "next");
-            if (placement == QueuePlacement::Replace && !nextWire.isEmpty() && !subjectRef.key.isEmpty()) {
+            if (placement == QueuePlacement::Replace && !nextWire.isEmpty() && !subjectRef.key.empty()) {
                 const auto seeded = m_extensions->seedDetailContinuationCursor(
                     m_dynamicQueueOwner, session, subjectRef, subjectKind, 50, nextWire,
                     isStartRadio ? Json::object() : result);
@@ -590,7 +620,7 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
                 }
             }
             if (isStartRadio && placement == QueuePlacement::Replace) {
-                const QString seed = MediaRef{extId, subjectRef.key}.toUri();
+                const QString seed = QString::fromStdString(MediaRef{extIdStd, subjectRef.key}.toUri());
                 return reply(installServiceRadio(std::move(tracks), seed, session, std::move(cont)));
             }
             submitTracks(std::move(tracks), placement, isPlayNow, 0, std::move(cont));
@@ -630,8 +660,8 @@ std::expected<AppCore::ExtensionAdmission, QString> AppCore::prepareExtensionAdm
         } else if (!owner || owner->isPublic()) {
             Track accountTrack = track;
             accountTrack.extensionListing.reset();
-            if (accountTrack.extensionConnectionId.isEmpty() && !match.account.isEmpty()
-                && match.account != QLatin1String("media")
+            if (accountTrack.extensionConnectionId.empty() && !match.account.empty()
+                && match.account != "media"
                 && match.account != ExtensionCatalogue::extensionOwnerAccountToken) {
                 accountTrack.extensionConnectionId = match.account;
             }
@@ -640,10 +670,10 @@ std::expected<AppCore::ExtensionAdmission, QString> AppCore::prepareExtensionAdm
         assignExtensionIdentity(track, &*core, match.recordingId, match.listingId);
         return ExtensionAdmission{std::move(track), std::move(owner), {}};
     }
-    if (track.localCatalogue && !track.localCatalogue->recording.isEmpty()) {
-        const auto recording = track.localCatalogue->recording.toStdString();
+    if (track.localCatalogue && !track.localCatalogue->recording.empty()) {
+        const auto &recording = track.localCatalogue->recording;
         if (const auto held = core->find(recording); held && *held) {
-            assignExtensionIdentity(track, &*core, recording, track.extensionListingId.toStdString());
+            assignExtensionIdentity(track, &*core, recording, track.extensionListingId);
             return ExtensionAdmission{std::move(track), std::move(owner), {}};
         }
     }
@@ -657,8 +687,8 @@ std::expected<AppCore::ExtensionAdmission, QString> AppCore::prepareExtensionAdm
             : ExtensionCatalogue::ObservationScope::Account;
         owner = ExtensionTrackOwnerKey{track.path, scope, ref->extensionId,
             scope == ExtensionCatalogue::ObservationScope::Public
-                ? QString{}
-                : QString::fromStdString(selection->domainSubjectIdentity().account)};
+                ? std::string{}
+                : selection->domainSubjectIdentity().account};
     }
     return ExtensionAdmission{std::move(track), std::move(owner), std::move(*prepared)};
 }
@@ -740,7 +770,7 @@ void AppCore::admitExtensionTracks(muzaiten::native::AliveToken requester, QVect
                 return;
             }
             const qsizetype idx = state->next++;
-            state->items[idx].path = state->tracks.at(idx).path;
+            state->items[idx].path = QString::fromStdString(state->tracks.at(idx).path);
             auto prepared = prepareExtensionAdmission(state->tracks.at(idx));
             if (isCancelled()) {
                 finish({{}, QStringLiteral("Cancelled")});
@@ -913,8 +943,9 @@ void AppCore::admitLocalFiles(muzaiten::native::AliveToken requester, QStringLis
         TagReader reader;
         for (auto &item : *prepared) {
             if (isCancelled()) break;
-            if (item.requestedPath.isEmpty() || TrackJson::publicPath(item.requestedPath) != item.requestedPath
-                || isExtensionMedia(item.requestedPath)) {
+            const std::string reqStd = item.requestedPath.toStdString();
+            if (reqStd.empty() || TrackJson::publicPath(reqStd) != reqStd
+                || isExtensionMedia(reqStd)) {
                 item.error = QStringLiteral("invalid local file path.");
                 continue;
             }
@@ -925,7 +956,7 @@ void AppCore::admitLocalFiles(muzaiten::native::AliveToken requester, QStringLis
                 continue;
             }
             const std::string native = cleaned.toStdString();
-            if (native.empty() || native.size() > 4096 || LocalCatalogue::representablePath(native) != cleaned) {
+            if (native.empty() || native.size() > 4096 || LocalCatalogue::representablePath(native) != native) {
                 item.error = QStringLiteral("file path isn't supported.");
                 continue;
             }
@@ -939,29 +970,28 @@ void AppCore::admitLocalFiles(muzaiten::native::AliveToken requester, QStringLis
                     [&](const LocalDirectoryFile &capture,
                         const std::vector<LocalCatalogueFile::Membership> &memberships) {
                         if (capture.pending || capture.archive.empty() || capture.observed != *witness) return;
-                        matched = LocalCatalogue::projectLocalFile(capture, cleaned).first;
+                        matched = LocalCatalogue::projectLocalFile(capture, native).first;
                         auto &identity = matched.localCatalogue.emplace();
-                        const QString observedRec = QString::fromUtf8(capture.recording.data(), capture.recording.size());
-                        identity.observedRecording = observedRec;
+                        identity.observedRecording = capture.recording;
                         if (!memberships.empty()) {
-                            identity.recording = QString::fromStdString(memberships.front().recording);
-                            identity.canonicalRecording = QString::fromStdString(memberships.front().canonicalRecording);
-                        } else if (!observedRec.isEmpty()) {
-                            identity.recording = observedRec;
+                            identity.recording = memberships.front().recording;
+                            identity.canonicalRecording = memberships.front().canonicalRecording;
+                        } else if (!capture.recording.empty()) {
+                            identity.recording = capture.recording;
                             if (const auto canon = core->canonical(AliasRelation::SameAs, capture.recording))
-                                identity.canonicalRecording = QString::fromStdString(canon->canonical);
+                                identity.canonicalRecording = canon->canonical;
                             else
-                                identity.canonicalRecording = observedRec;
+                                identity.canonicalRecording = capture.recording;
                         }
-                        if (!identity.recording.isEmpty()) {
-                            const auto subject = !identity.canonicalRecording.isEmpty()
-                                ? identity.canonicalRecording.toStdString()
-                                : identity.recording.toStdString();
+                        if (!identity.recording.empty()) {
+                            const auto &subject = !identity.canonicalRecording.empty()
+                                ? identity.canonicalRecording
+                                : identity.recording;
                             applyPersonalRating(*core, *install, matched, subject);
                         }
                     });
                 if (lookup && *lookup == LocalCatalogueFileLookup::Matched && matched.localFile
-                    && matched.localCatalogue && !matched.localCatalogue->recording.isEmpty()) {
+                    && matched.localCatalogue && !matched.localCatalogue->recording.empty()) {
                     item.resolvedTrack = std::move(matched);
                     continue;
                 }
@@ -971,10 +1001,11 @@ void AppCore::admitLocalFiles(muzaiten::native::AliveToken requester, QStringLis
             MetadataBlob::FullMetadata fullMetadata;
             const auto observed = reader.readObserved(
                 native, witness->signature, readTrack, fullMetadata, /*rejectSymlinkAncestors=*/true);
-            if (!observed || !readTrack.scanError.isEmpty()
+            if (!observed || !readTrack.scanError.empty()
                 || (readTrack.sampleRateHz <= 0 && readTrack.channels <= 0)) {
-                item.error = !readTrack.scanError.isEmpty()
-                    ? readTrack.scanError : QStringLiteral("file isn't playable audio.");
+                item.error = !readTrack.scanError.empty()
+                    ? QString::fromStdString(readTrack.scanError)
+                    : QStringLiteral("file isn't playable audio.");
                 continue;
             }
             const auto encoded = MetadataBlob::encode(fullMetadata);
@@ -984,14 +1015,12 @@ void AppCore::admitLocalFiles(muzaiten::native::AliveToken requester, QStringLis
                 item.error = QStringLiteral("file metadata is too large.");
                 continue;
             }
-            readTrack.path = cleaned;
-            readTrack.parentDir = parentDirPath(cleaned);
-            readTrack.filename = fileNameOf(cleaned);
+            readTrack.path = native;
+            readTrack.parentDir = parentDirPath(cleaned).toStdString();
+            readTrack.filename = fileNameOf(cleaned).toStdString();
             readTrack.fileSize = observed->signature.size;
             readTrack.fileMtime = observed->signature.mtimeSeconds;
-            readTrack.fullMetadataBlob = QByteArray(
-                reinterpret_cast<const char *>(encoded.data.data()),
-                static_cast<qsizetype>(encoded.data.size()));
+            readTrack.fullMetadataBlob = encoded.data;
             readTrack.fullMetadataRawSize = encoded.rawSize;
             readTrack.missing = false;
             readTrack.scanError.clear();
@@ -1041,9 +1070,9 @@ void AppCore::admitLocalFiles(muzaiten::native::AliveToken requester, QStringLis
                         if (item.resolvedTrack && item.resolvedTrack->localCatalogue && hydrateCore && hydrateInstall
                             && item.command) {
                             const auto &cat = *item.resolvedTrack->localCatalogue;
-                            const auto subject = !cat.canonicalRecording.isEmpty()
-                                ? cat.canonicalRecording.toStdString()
-                                : cat.recording.toStdString();
+                            const auto &subject = !cat.canonicalRecording.empty()
+                                ? cat.canonicalRecording
+                                : cat.recording;
                             applyPersonalRating(*hydrateCore, *hydrateInstall, *item.resolvedTrack, subject);
                         }
                         out.items.push_back({item.requestedPath, std::move(item.resolvedTrack), std::move(item.error)});
@@ -1072,14 +1101,14 @@ void AppCore::admitLocalFiles(muzaiten::native::AliveToken requester, QStringLis
                             hydrated.missing = false;
                             hydrated.scanError.clear();
                             hydrated.localFile = LocalFileIdentity{
-                                QString::fromStdString(admitted.file),
+                                admitted.file,
                                 admitted.version,
                                 admitted.witness,
                                 !admitted.managed,
                             };
                             auto &cat = hydrated.localCatalogue.emplace();
-                            cat.recording = QString::fromStdString(admitted.recording);
-                            cat.canonicalRecording = QString::fromStdString(admitted.canonicalRecording);
+                            cat.recording = admitted.recording;
+                            cat.canonicalRecording = admitted.canonicalRecording;
                             cat.observedRecording = cat.recording;
                             slot.resolvedTrack = std::move(hydrated);
                         }
@@ -1114,9 +1143,9 @@ void AppCore::enrichExtensionTrackObservation(const Track &track)
     const auto routing = serviceRouting();
     const auto route = routing->routeTrack(track, ServiceRoutingTable::TrackUse::ExtensionAction);
     const bool explicitPublicListing = routed.extensionListing && !routed.extensionListing->accountScoped;
-    if (route.status == ServiceRouteResult::Status::Routed && !route.uri.isEmpty()) {
+    if (route.status == ServiceRouteResult::Status::Routed && !route.uri.empty()) {
         routed.path = route.uri;
-        if (!explicitPublicListing && routed.extensionConnectionId.isEmpty() && !route.connectionId.isEmpty())
+        if (!explicitPublicListing && routed.extensionConnectionId.empty() && !route.connectionId.empty())
             routed.extensionConnectionId = route.connectionId;
     }
     if (!isExtensionMedia(routed.path)) return;
@@ -1140,17 +1169,16 @@ void AppCore::enrichExtensionTrackObservation(const Track &track)
     const auto patchHeldIdentity = [&](const std::string &recordingId, const std::string &listingId,
                                        const std::optional<ExtensionTrackOwnerKey> &patchOwnerKey) {
         if (!m_player || recordingId.empty() || !patchOwnerKey || !patchOwnerKey->valid()) return;
-        const QString observed = QString::fromStdString(recordingId);
-        QString canonical = observed;
+        std::string canonical = recordingId;
         if (const auto canon = core->canonical(AliasRelation::SameAs, recordingId);
             canon && !canon->canonical.empty()) {
-            canonical = QString::fromStdString(canon->canonical);
+            canonical = canon->canonical;
         }
         LocalCatalogueIdentity identity;
-        identity.recording = observed;
-        identity.observedRecording = observed;
+        identity.recording = recordingId;
+        identity.observedRecording = recordingId;
         identity.canonicalRecording = canonical;
-        m_player->patchExtensionIdentity(*patchOwnerKey, identity, QString::fromStdString(listingId));
+        m_player->patchExtensionIdentity(*patchOwnerKey, identity, listingId);
     };
 
     const auto existing = resolveExtensionObservation(*core, *routing, routed);
@@ -1170,8 +1198,8 @@ void AppCore::enrichExtensionTrackObservation(const Track &track)
             } else if (!heldOwnerKey || heldOwnerKey->isPublic()) {
                 Track acctTrack = routed;
                 acctTrack.extensionListing.reset();
-                if (acctTrack.extensionConnectionId.isEmpty() && !existing.account.isEmpty()
-                    && existing.account != QLatin1String("media")
+                if (acctTrack.extensionConnectionId.empty() && !existing.account.empty()
+                    && existing.account != "media"
                     && existing.account != ExtensionCatalogue::extensionOwnerAccountToken) {
                     acctTrack.extensionConnectionId = existing.account;
                 }
@@ -1179,18 +1207,18 @@ void AppCore::enrichExtensionTrackObservation(const Track &track)
             }
         }
         patchHeldIdentity(heldRecordingId, heldListingId, heldOwnerKey);
-    } else if (routed.localCatalogue && !routed.localCatalogue->recording.isEmpty()) {
-        const std::string recId = routed.localCatalogue->recording.toStdString();
+    } else if (routed.localCatalogue && !routed.localCatalogue->recording.empty()) {
+        const std::string &recId = routed.localCatalogue->recording;
         if (const auto found = core->find(recId); found && *found) {
             heldRecordingId = recId;
-            heldListingId = routed.extensionListingId.toStdString();
+            heldListingId = routed.extensionListingId;
             patchHeldIdentity(heldRecordingId, heldListingId, heldOwnerKey);
         }
     }
 
     if (explicitPublicListing && track.hasAccountDisplayMetadata()
-        && display.title.isEmpty() && display.artistName.isEmpty() && routed.date.isEmpty()
-        && routed.isrc.isEmpty() && display.durationMs <= 0) {
+        && display.title.empty() && display.artistName.empty() && routed.date.empty()
+        && routed.isrc.empty() && display.durationMs <= 0) {
         return;
     }
 
@@ -1296,14 +1324,14 @@ void AppCore::enrichExtensionTrackObservation(const Track &track)
             scope,
             ref->extensionId,
             scope == ExtensionCatalogue::ObservationScope::Public
-                ? QString{}
-                : QString::fromStdString(sel->domainSubjectIdentity().account),
+                ? std::string{}
+                : sel->domainSubjectIdentity().account,
         };
     }
-    const QString ownerKeyStr = (enrichOwner && enrichOwner->valid()) ? enrichOwner->cacheKey() : routed.path;
-    const QString key = ownerKeyStr + QLatin1Char('|') + display.title
-        + QLatin1Char('|') + display.artistName + QLatin1Char('|') + routed.date + QLatin1Char('|')
-        + QString::number(display.durationMs) + QLatin1Char('|') + routed.isrc;
+    const QString ownerKeyStr = QString::fromStdString((enrichOwner && enrichOwner->valid()) ? enrichOwner->cacheKey() : routed.path);
+    const QString key = ownerKeyStr + QLatin1Char('|') + QString::fromStdString(display.title)
+        + QLatin1Char('|') + QString::fromStdString(display.artistName) + QLatin1Char('|') + QString::fromStdString(routed.date) + QLatin1Char('|')
+        + QString::number(display.durationMs) + QLatin1Char('|') + QString::fromStdString(routed.isrc);
     if (m_enrichedExtensionObservationKeys.contains(key)) return;
     if (m_enrichedExtensionObservationKeys.size() >= 2000) {
         m_enrichedExtensionObservationKeys.clear();
@@ -1462,23 +1490,23 @@ std::optional<AppCore::CachedArtworkHint> AppCore::lookupCachedExtensionArtwork(
     const QString &mediaUri, const QString &connectionId, bool *blockedByPinOut) const
 {
     if (blockedByPinOut) *blockedByPinOut = false;
-    const auto ref = MediaRef::fromUri(mediaUri);
+    const auto ref = MediaRef::fromUri(mediaUri.toStdString());
     if (!ref) return std::nullopt;
-    const QString extId = ref->extensionId;
-    const QString uri = ref->toUri();
+    const QString extId = QString::fromStdString(ref->extensionId);
+    const QString uri = QString::fromStdString(ref->toUri());
     const auto routing = serviceRouting();
     const auto lookup = [&](const QString &pin) -> std::optional<CachedArtworkHint> {
         const auto keys = artworkOwners(uri, extId, pin, routing.get());
         std::optional<CachedArtworkHint> best;
         qint64 newest = -1;
         for (const auto &owner : keys) {
-            const auto it = m_extensionTrackMetaCache.constFind(owner.cacheKey());
+            const auto it = m_extensionTrackMetaCache.constFind(QString::fromStdString(owner.cacheKey()));
             if (it == m_extensionTrackMetaCache.cend()) continue;
             const auto consider = [&](const auto &art) {
                 if (art.artworkRefDead || art.artworkRef.isEmpty()) return;
                 if (best && (best->provisional == art.artworkProvisional
                               ? art.updatedMs <= newest : art.artworkProvisional)) return;
-                best = CachedArtworkHint{art.artworkRef, art.artworkSha256, extId, owner.account,
+                best = CachedArtworkHint{art.artworkRef, art.artworkSha256, extId, QString::fromStdString(owner.account),
                     it->listingId, it->recordingId, it->releaseId, owner.isPublic(),
                     art.artworkProvisional, art.artworkWidth, art.artworkHeight, it->albumKey};
                 newest = art.updatedMs;
@@ -1486,7 +1514,8 @@ std::optional<AppCore::CachedArtworkHint> AppCore::lookupCachedExtensionArtwork(
             if (!it->artworkRef.isEmpty()) {
                 consider(*it);
             } else if (!it->albumKey.isEmpty()) {
-                const auto album = m_extensionAlbumMetaCache.constFind(extensionAlbumCacheKey(owner, it->albumKey));
+                const auto album = m_extensionAlbumMetaCache.constFind(
+                    QString::fromStdString(extensionAlbumCacheKey(owner, it->albumKey.toStdString())));
                 if (album != m_extensionAlbumMetaCache.cend()) consider(*album);
             }
         }
@@ -1515,18 +1544,18 @@ std::optional<AppCore::CachedCoreIds> AppCore::lookupCachedExtensionCoreIds(
     const QString &mediaUri, const QString &connectionId) const
 {
     if (mediaUri.isEmpty()) return std::nullopt;
-    const auto ref = MediaRef::fromUri(mediaUri);
-    if (!ref || ref->extensionId.isEmpty() || ref->item.isEmpty()) return std::nullopt;
+    const auto ref = MediaRef::fromUri(mediaUri.toStdString());
+    if (!ref || ref->extensionId.empty() || ref->item.empty()) return std::nullopt;
 
-    const QString extId = ref->extensionId;
-    const QString uri = ref->toUri();
+    const QString extId = QString::fromStdString(ref->extensionId);
+    const QString uri = QString::fromStdString(ref->toUri());
     const QString trimmedConn = connectionId.trimmed();
     QString normalizedConn = trimmedConn;
     if (!trimmedConn.isEmpty()) {
         if (const auto routing = serviceRouting()) {
-            if (const auto active = routing->connectionForAccountPin(extId, trimmedConn);
-                active && !active->isEmpty()) {
-                normalizedConn = *active;
+            if (const auto active = routing->connectionForAccountPin(ref->extensionId, trimmedConn.toStdString());
+                active && !active->empty()) {
+                normalizedConn = QString::fromStdString(*active);
             }
         }
     }
@@ -1611,7 +1640,7 @@ void AppCore::rememberExtensionTrackMetadata(const QVector<Track> &tracks,
             display = rawTrack.persistedDisplayFields(Track::Destination::Private);
         }
         const Track &track = rawTrack;
-        const QString cacheKey = ownerKey->cacheKey();
+        const QString cacheKey = QString::fromStdString(ownerKey->cacheKey());
         auto &entry = m_extensionTrackMetaCache[cacheKey];
         bool changed = false;
         const auto takeStr = [&](QString &dst, const QString &src) {
@@ -1620,32 +1649,33 @@ void AppCore::rememberExtensionTrackMetadata(const QVector<Track> &tracks,
                 changed = true;
             }
         };
-        if (entry.title.isEmpty() && !display.title.isEmpty()) { entry.title = display.title; changed = true; }
-        if (entry.artist.isEmpty() && !display.artistName.isEmpty()) { entry.artist = display.artistName; changed = true; }
-        if (entry.album.isEmpty() && !display.albumTitle.isEmpty()) { entry.album = display.albumTitle; changed = true; }
-        takeStr(entry.date, track.date.trimmed());
+        if (entry.title.isEmpty() && !display.title.empty()) { entry.title = QString::fromStdString(display.title); changed = true; }
+        if (entry.artist.isEmpty() && !display.artistName.empty()) { entry.artist = QString::fromStdString(display.artistName); changed = true; }
+        if (entry.album.isEmpty() && !display.albumTitle.empty()) { entry.album = QString::fromStdString(display.albumTitle); changed = true; }
+        const QString trackDateTrim = QString::fromStdString(track.date).trimmed();
+        takeStr(entry.date, trackDateTrim);
         if (entry.durationMs <= 0 && display.durationMs > 0) { entry.durationMs = display.durationMs; changed = true; }
         if (entry.trackNumber <= 0 && track.trackNumber > 0) { entry.trackNumber = track.trackNumber; changed = true; }
         if (entry.discNumber <= 0 && track.discNumber > 0) { entry.discNumber = track.discNumber; changed = true; }
-        if (entry.albumKey.isEmpty() && !track.extensionAlbumKey.isEmpty()) { entry.albumKey = track.extensionAlbumKey; changed = true; }
-        if (entry.artistKey.isEmpty() && !track.extensionArtistKey.isEmpty()) { entry.artistKey = track.extensionArtistKey; changed = true; }
-        if (entry.listingId.isEmpty() && !track.extensionListingId.isEmpty()) { entry.listingId = track.extensionListingId; changed = true; }
+        if (entry.albumKey.isEmpty() && !track.extensionAlbumKey.empty()) { entry.albumKey = QString::fromStdString(track.extensionAlbumKey); changed = true; }
+        if (entry.artistKey.isEmpty() && !track.extensionArtistKey.empty()) { entry.artistKey = QString::fromStdString(track.extensionArtistKey); changed = true; }
+        if (entry.listingId.isEmpty() && !track.extensionListingId.empty()) { entry.listingId = QString::fromStdString(track.extensionListingId); changed = true; }
         if (track.localCatalogue) {
-            const QString recId = !track.localCatalogue->canonicalRecording.isEmpty()
+            const std::string &recId = !track.localCatalogue->canonicalRecording.empty()
                 ? track.localCatalogue->canonicalRecording
                 : track.localCatalogue->recording;
-            if (entry.recordingId.isEmpty() && !recId.isEmpty()) { entry.recordingId = recId; changed = true; }
-            if (entry.releaseId.isEmpty() && !track.localCatalogue->release.isEmpty()) {
-                entry.releaseId = track.localCatalogue->release;
+            if (entry.recordingId.isEmpty() && !recId.empty()) { entry.recordingId = QString::fromStdString(recId); changed = true; }
+            if (entry.releaseId.isEmpty() && !track.localCatalogue->release.empty()) {
+                entry.releaseId = QString::fromStdString(track.localCatalogue->release);
                 changed = true;
             }
         }
-        const bool artworkOwnerKnown = ownerKey->isPublic() || !track.extensionConnectionId.isEmpty()
+        const bool artworkOwnerKnown = ownerKey->isPublic() || !track.extensionConnectionId.empty()
             || (track.extensionListing && track.extensionListing->accountScoped)
             || ownerKey->account == ExtensionCatalogue::extensionOwnerAccountToken;
         if (artworkOwnerKnown && track.path == ownerKey->uri && !track.extensionArtworkPublicFallback
-            && (entry.albumKey.isEmpty() || track.extensionAlbumKey.isEmpty() || entry.albumKey == track.extensionAlbumKey)
-            && applyExtensionArtworkReplacement(
+            && (entry.albumKey.isEmpty() || track.extensionAlbumKey.empty() || entry.albumKey.toStdString() == track.extensionAlbumKey)
+            && applyExtensionArtworkReplacementQt(
                 entry.artworkRef, entry.artworkSha256, entry.artworkWidth, entry.artworkHeight,
                 entry.artworkProvisional, entry.artworkRefDead,
                 track.extensionArtworkRef, track.extensionArtworkSha256,
@@ -1659,17 +1689,18 @@ void AppCore::rememberExtensionTrackMetadata(const QVector<Track> &tracks,
         if (changed) {
             entry.updatedMs = now;
             if (m_runtimeIpcV2 && (!entry.listingId.isEmpty() || !entry.recordingId.isEmpty() || !entry.releaseId.isEmpty()))
-                m_runtimeIpcV2->notifyExtensionArtworkBound(ownerKey->uri, ownerKey->account);
+                m_runtimeIpcV2->notifyExtensionArtworkBound(
+                    QString::fromStdString(ownerKey->uri), QString::fromStdString(ownerKey->account));
             anyTrackChanged = true;
         }
-        if (!track.extensionAlbumKey.isEmpty()) {
-            const QString albCacheKey = extensionAlbumCacheKey(*ownerKey, track.extensionAlbumKey);
+        if (!track.extensionAlbumKey.empty()) {
+            const QString albCacheKey = QString::fromStdString(extensionAlbumCacheKey(*ownerKey, track.extensionAlbumKey));
             auto &alb = m_extensionAlbumMetaCache[albCacheKey];
             bool albChanged = false;
-            if (alb.title.isEmpty() && !display.albumTitle.isEmpty()) { alb.title = display.albumTitle; albChanged = true; }
-            if (!track.date.trimmed().isEmpty()
-                && (alb.date.isEmpty() || track.date.trimmed().size() > alb.date.size())) {
-                alb.date = track.date.trimmed();
+            if (alb.title.isEmpty() && !display.albumTitle.empty()) { alb.title = QString::fromStdString(display.albumTitle); albChanged = true; }
+            if (!trackDateTrim.isEmpty()
+                && (alb.date.isEmpty() || trackDateTrim.size() > alb.date.size())) {
+                alb.date = trackDateTrim;
                 albChanged = true;
             }
             // A track's artwork does not establish an album cover.
@@ -1714,7 +1745,8 @@ void AppCore::rememberExtensionTrackMetadata(const QVector<Track> &tracks,
         saveExtensionMetadataCache(false);
     }
     if (patchLiveQueue && m_player) {
-        if (m_player->mergeExtensionTrackMetadata(tracks, fresherLive) && m_queueSession) {
+        if (m_player->mergeExtensionTrackMetadata(std::vector<Track>(tracks.cbegin(), tracks.cend()), fresherLive)
+            && m_queueSession) {
             m_queueSession->scheduleQueueStateSave();
         }
     }
@@ -1727,7 +1759,7 @@ void AppCore::rememberExtensionArtworkSha256(const QString &subjectUri, const QS
     if (artworkRef.isEmpty() || sha256Hex.size() != 64
         || QString::fromLatin1(QByteArray::fromHex(sha256Hex.toLatin1()).toHex()) != sha256Hex) return;
     updateExtensionArtwork(subjectUri, extensionId, connectionId,
-                           {ExtensionArtworkUpdate::Kind::Digest, artworkRef, {}, sha256Hex});
+                           {ExtensionArtworkUpdate::Kind::Digest, artworkRef.toStdString(), {}, sha256Hex.toStdString()});
 }
 
 void AppCore::markExtensionTrackArtworkRefDead(const QString &subjectUri, const QString &extensionId,
@@ -1735,7 +1767,7 @@ void AppCore::markExtensionTrackArtworkRefDead(const QString &subjectUri, const 
 {
     if (deadRef.isEmpty()) return;
     updateExtensionArtwork(subjectUri, extensionId, connectionId,
-                           {ExtensionArtworkUpdate::Kind::Dead, deadRef, {}, {}});
+                           {ExtensionArtworkUpdate::Kind::Dead, deadRef.toStdString(), {}, {}});
 }
 
 void AppCore::healExtensionTrackArtworkRef(const QString &subjectUri, const QString &extensionId,
@@ -1745,7 +1777,8 @@ void AppCore::healExtensionTrackArtworkRef(const QString &subjectUri, const QStr
 {
     if (newRef.isEmpty() || (!publicScope && connectionId.isEmpty())) return;
     updateExtensionArtwork(subjectUri, extensionId, publicScope ? QString{} : connectionId,
-                           {ExtensionArtworkUpdate::Kind::Heal, requestedRef, newRef, newSha256Hex, newProvisional});
+                           {ExtensionArtworkUpdate::Kind::Heal, requestedRef.toStdString(),
+                            newRef.toStdString(), newSha256Hex.toStdString(), newProvisional});
 }
 
 void AppCore::updateExtensionArtwork(const QString &subjectUri, const QString &extensionId,
@@ -1756,32 +1789,39 @@ void AppCore::updateExtensionArtwork(const QString &subjectUri, const QString &e
     if (keys.isEmpty()) return;
     const auto &owner = keys.first();
     if (!owner.isPublic() && routing) {
-        const auto ext = routing->extension(extensionId);
-        if (ext && ext->hasAccountConnections() && !routing->connectionForAccountPin(extensionId, connectionId)) return;
+        const auto ext = routing->extension(extensionId.toStdString());
+        if (ext && ext->hasAccountConnections()
+            && !routing->connectionForAccountPin(extensionId.toStdString(), connectionId.toStdString())) return;
     }
 
     const auto current = lookupCachedExtensionArtwork(subjectUri, connectionId);
     if (current && current->isPublic == owner.isPublic()) {
-        if (current->artworkRef != update.requestedRef
-            && (!update.requestedRef.isEmpty() || current->artworkRef != update.resolvedRef)) return;
+        const std::string curRef = current->artworkRef.toStdString();
+        if (curRef != update.requestedRef
+            && (!update.requestedRef.empty() || curRef != update.resolvedRef)) return;
         if (update.provisional && !current->provisional) return;
         if (update.kind == ExtensionArtworkUpdate::Kind::Digest && !current->artworkSha256.isEmpty()
-            && current->artworkSha256 != update.sha256) return;
-        update.albumKey = current->albumKey;
+            && current->artworkSha256.toStdString() != update.sha256) return;
+        update.albumKey = current->albumKey.toStdString();
     }
     bool changed = false;
     const qint64 now = nowEpochMs();
     for (const auto &key : keys) {
-        auto it = m_extensionTrackMetaCache.find(key.cacheKey());
+        const QString cacheKeyQ = QString::fromStdString(key.cacheKey());
+        auto it = m_extensionTrackMetaCache.find(cacheKeyQ);
         if (it == m_extensionTrackMetaCache.end()) {
             if (key != owner || update.kind != ExtensionArtworkUpdate::Kind::Heal) continue;
             CachedExtensionTrackMeta entry;
-            entry.albumKey = update.albumKey;
-            it = m_extensionTrackMetaCache.insert(key.cacheKey(), std::move(entry));
+            entry.albumKey = QString::fromStdString(update.albumKey);
+            it = m_extensionTrackMetaCache.insert(cacheKeyQ, std::move(entry));
         }
-        if (!update.albumKey.isEmpty() && !it->albumKey.isEmpty() && update.albumKey != it->albumKey) continue;
-        if (update.apply(it->artworkRef, it->artworkSha256, it->artworkWidth, it->artworkHeight,
+        if (!update.albumKey.empty() && !it->albumKey.isEmpty() && update.albumKey != it->albumKey.toStdString()) continue;
+        std::string ref = it->artworkRef.toStdString();
+        std::string sha = it->artworkSha256.toStdString();
+        if (update.apply(ref, sha, it->artworkWidth, it->artworkHeight,
                          it->artworkProvisional, it->artworkRefDead)) {
+            it->artworkRef = QString::fromStdString(ref);
+            it->artworkSha256 = QString::fromStdString(sha);
             it->updatedMs = now;
             changed = true;
         }
@@ -1830,7 +1870,7 @@ void AppCore::hydrateExtensionTracks(QVector<Track> &tracks, bool fresherLive, b
     using namespace muzaiten::musicdata;
     if (tracks.isEmpty()) return;
     const bool hasAnyExtension = std::ranges::any_of(tracks, [](const Track &track) {
-        return track.hasServiceSource() || !track.extensionListingId.isEmpty();
+        return track.hasServiceSource() || !track.extensionListingId.empty();
     });
     if (!hasAnyExtension) return;
 
@@ -1841,26 +1881,28 @@ void AppCore::hydrateExtensionTracks(QVector<Track> &tracks, bool fresherLive, b
     }
 
     for (Track &track : tracks) {
-        if (!track.hasServiceSource() && track.extensionListingId.isEmpty()) continue;
+        if (!track.hasServiceSource() && track.extensionListingId.empty()) continue;
         if (core) QueueSession::hydrateListingIdentity(*core, *routing, track);
     }
     rememberExtensionTrackMetadata(tracks, core ? &*core : nullptr, /*patchLiveQueue=*/false, fresherLive);
 
     for (Track &track : tracks) {
-        if (!track.hasServiceSource() && track.extensionListingId.isEmpty()) continue;
+        if (!track.hasServiceSource() && track.extensionListingId.empty()) continue;
         const auto route = routing->routeTrack(track, ServiceRoutingTable::TrackUse::ExtensionAction);
         const auto ownerKey = extensionTrackOwnerKey(track, routing.get(), &route);
         if (!ownerKey || !ownerKey->valid()) continue;
-        if (const auto it = m_extensionTrackMetaCache.constFind(ownerKey->cacheKey()); it != m_extensionTrackMetaCache.cend()) {
+        if (const auto it = m_extensionTrackMetaCache.constFind(QString::fromStdString(ownerKey->cacheKey()));
+            it != m_extensionTrackMetaCache.cend()) {
             const auto &m = it.value();
-            if ((track.title.isEmpty() || (track.extensionAccountDisplayMask & Track::AccountDisplayTitle))
+            if ((track.title.empty() || (track.extensionAccountDisplayMask & Track::AccountDisplayTitle))
                 && !m.title.isEmpty()) {
-                track.title = m.title;
+                track.title = m.title.toStdString();
                 track.clearAccountDisplayField(Track::AccountDisplayTitle);
             }
-            if (track.artistName.isEmpty() && !m.artist.isEmpty()) track.artistName = m.artist;
-            if (track.albumTitle.isEmpty() && !m.album.isEmpty()) track.albumTitle = m.album;
-            if (!m.date.isEmpty() && (track.date.isEmpty() || m.date.size() > track.date.size())) track.date = m.date;
+            if (track.artistName.empty() && !m.artist.isEmpty()) track.artistName = m.artist.toStdString();
+            if (track.albumTitle.empty() && !m.album.isEmpty()) track.albumTitle = m.album.toStdString();
+            const std::string mDate = m.date.toStdString();
+            if (!mDate.empty() && (track.date.empty() || mDate.size() > track.date.size())) track.date = mDate;
             if ((track.durationMs <= 0 || (track.extensionAccountDisplayMask & Track::AccountDisplayDuration))
                 && m.durationMs > 0) {
                 track.durationMs = m.durationMs;
@@ -1868,32 +1910,35 @@ void AppCore::hydrateExtensionTracks(QVector<Track> &tracks, bool fresherLive, b
             }
             if (track.trackNumber <= 0 && m.trackNumber > 0) track.trackNumber = m.trackNumber;
             if (track.discNumber <= 0 && m.discNumber > 0) track.discNumber = m.discNumber;
-            if (track.extensionAlbumKey.isEmpty() && !m.albumKey.isEmpty()) track.extensionAlbumKey = m.albumKey;
-            if (track.extensionArtistKey.isEmpty() && !m.artistKey.isEmpty()) track.extensionArtistKey = m.artistKey;
-            if (track.extensionListingId.isEmpty() && !m.listingId.isEmpty()) track.extensionListingId = m.listingId;
+            if (track.extensionAlbumKey.empty() && !m.albumKey.isEmpty()) track.extensionAlbumKey = m.albumKey.toStdString();
+            if (track.extensionArtistKey.empty() && !m.artistKey.isEmpty()) track.extensionArtistKey = m.artistKey.toStdString();
+            if (track.extensionListingId.empty() && !m.listingId.isEmpty()) track.extensionListingId = m.listingId.toStdString();
         }
-        if (!track.extensionAlbumKey.isEmpty()) {
-            const QString albKey = extensionAlbumCacheKey(*ownerKey, track.extensionAlbumKey);
+        if (!track.extensionAlbumKey.empty()) {
+            const QString albKey = QString::fromStdString(extensionAlbumCacheKey(*ownerKey, track.extensionAlbumKey));
             if (const auto ait = m_extensionAlbumMetaCache.constFind(albKey); ait != m_extensionAlbumMetaCache.cend()) {
-                const auto &a = ait.value();
-                if (!a.date.isEmpty() && (track.date.isEmpty() || a.date.size() > track.date.size())) track.date = a.date;
+                const std::string aDate = ait.value().date.toStdString();
+                if (!aDate.empty() && (track.date.empty() || aDate.size() > track.date.size())) track.date = aDate;
             }
         }
         if (track.path != ownerKey->uri) continue;
-        const auto hint = lookupCachedExtensionArtwork(track.path,
-            !track.extensionListing && track.extensionConnectionId.isEmpty() ? QString{} : ownerKey->account);
-        if (hint && (track.extensionAlbumKey.isEmpty() || hint->albumKey.isEmpty()
-                     || track.extensionAlbumKey == hint->albumKey)) {
-            mergeExtensionArtwork(track, hint->artworkRef, hint->artworkSha256, hint->width, hint->height,
+        const auto hint = lookupCachedExtensionArtwork(QString::fromStdString(track.path),
+            !track.extensionListing && track.extensionConnectionId.empty()
+                ? QString{} : QString::fromStdString(ownerKey->account));
+        if (hint && (track.extensionAlbumKey.empty() || hint->albumKey.isEmpty()
+                     || track.extensionAlbumKey == hint->albumKey.toStdString())) {
+            mergeExtensionArtwork(track, hint->artworkRef.toStdString(), hint->artworkSha256.toStdString(),
+                                  hint->width, hint->height,
                                   hint->provisional, false, hint->isPublic && !ownerKey->isPublic(), !fresherLive);
-            if (track.extensionListingId.isEmpty() && !hint->listingId.isEmpty()) {
-                track.extensionListingId = hint->listingId;
+            if (track.extensionListingId.empty() && !hint->listingId.isEmpty()) {
+                track.extensionListingId = hint->listingId.toStdString();
             }
         }
     }
     const auto patchLiveQueueOnce = muzaiten::native::makeScopeGuard([this, &tracks, fresherLive, patchLiveQueue]() {
         if (patchLiveQueue && m_player && !tracks.isEmpty()) {
-            if (m_player->mergeExtensionTrackMetadata(tracks, fresherLive) && m_queueSession) {
+            if (m_player->mergeExtensionTrackMetadata(std::vector<Track>(tracks.cbegin(), tracks.cend()), fresherLive)
+                && m_queueSession) {
                 m_queueSession->scheduleQueueStateSave();
             }
         }
@@ -1907,7 +1952,7 @@ void AppCore::hydrateExtensionTracks(QVector<Track> &tracks, bool fresherLive, b
     QHash<QString, QVector<qsizetype>> subjectRows;
     for (qsizetype i = 0; i < tracks.size(); ++i) {
         Track &track = tracks[i];
-        if (!track.hasServiceSource() && track.extensionListingId.isEmpty()) continue;
+        if (!track.hasServiceSource() && track.extensionListingId.empty()) continue;
         std::optional<MediaRef> ref;
         if (const auto route = routing->routeTrack(track, ServiceRoutingTable::TrackUse::ExtensionAction);
             route.status == ServiceRouteResult::Status::Routed) {
@@ -1915,53 +1960,51 @@ void AppCore::hydrateExtensionTracks(QVector<Track> &tracks, bool fresherLive, b
         }
         if (!ref) ref = MediaRef::fromUri(track.path);
         std::string canonical;
-        if (track.localCatalogue && !track.localCatalogue->canonicalRecording.isEmpty()) {
-            canonical = track.localCatalogue->canonicalRecording.toStdString();
-        } else if (track.localCatalogue && !track.localCatalogue->recording.isEmpty()) {
-            const std::string raw = track.localCatalogue->recording.toStdString();
+        if (track.localCatalogue && !track.localCatalogue->canonicalRecording.empty()) {
+            canonical = track.localCatalogue->canonicalRecording;
+        } else if (track.localCatalogue && !track.localCatalogue->recording.empty()) {
+            const std::string &raw = track.localCatalogue->recording;
             if (const auto grp = core->canonical(AliasRelation::SameAs, raw); grp && !grp->canonical.empty()) {
                 canonical = grp->canonical;
             } else {
                 canonical = raw;
             }
-            track.localCatalogue->canonicalRecording = QString::fromStdString(canonical);
-        } else if (ref || !track.extensionListingId.isEmpty()) {
+            track.localCatalogue->canonicalRecording = canonical;
+        } else if (ref || !track.extensionListingId.empty()) {
             const auto match = resolveExtensionObservation(*core, *routing, track);
             if (match.found()) {
                 auto &id = track.localCatalogue.emplace();
-                id.recording = QString::fromStdString(match.recordingId);
+                id.recording = match.recordingId;
                 id.observedRecording = id.recording;
                 if (const auto grp = core->canonical(AliasRelation::SameAs, match.recordingId); grp && !grp->canonical.empty()) {
                     canonical = grp->canonical;
                 } else {
                     canonical = match.recordingId;
                 }
-                id.canonicalRecording = QString::fromStdString(canonical);
-                if (track.extensionListingId.isEmpty() && !match.listingId.empty()) {
-                    track.extensionListingId = QString::fromStdString(match.listingId);
+                id.canonicalRecording = canonical;
+                if (track.extensionListingId.empty() && !match.listingId.empty()) {
+                    track.extensionListingId = match.listingId;
                 }
             }
         }
         QueueSession::hydrateListingIdentity(*core, *routing, track);
-        if (!track.extensionListing && track.extensionConnectionId.isEmpty() && sourceIndex && !canonical.empty() && ref) {
-            const QStringList services = routing->declaredServices(ref->extensionId);
+        if (!track.extensionListing && track.extensionConnectionId.empty() && sourceIndex && !canonical.empty() && ref) {
+            const auto services = routing->declaredServices(ref->extensionId);
             if (const auto group = sourceIndex->find(canonical)) {
                 for (const auto &src : group->sources) {
                     const auto *addr = std::get_if<ListingSourceAddress>(&src.address);
                     if (!addr || addr->accountScoped) continue;
-                    const QString svc = QString::fromStdString(addr->service);
-                    const QString key = QString::fromStdString(addr->key);
-                    if (key == ref->item && services.contains(svc)) {
+                    if (addr->key == ref->item && std::ranges::contains(services, addr->service)) {
                         track.extensionListing = TrackListingIdentity{
-                            .service = svc,
-                            .key = key,
+                            .service = addr->service,
+                            .key = addr->key,
                             .ownerExtension = {},
                             .ownerAccount = {},
                             .instance = {},
                             .accountScoped = false,
                         };
-                        if (track.extensionListingId.isEmpty())
-                            track.extensionListingId = QString::fromStdString(src.accepted.id);
+                        if (track.extensionListingId.empty())
+                            track.extensionListingId = src.accepted.id;
                         track.extensionConnectionId.clear();
                         break;
                     }
@@ -2006,23 +2049,24 @@ void AppCore::rehydrateLiveQueueExtensionTracks(std::shared_ptr<const ServiceRou
 {
     if (m_shutdownStarted || !m_player) return;
     QVector<Track> extTracks;
-    QSet<QString> seenOccurrences;
+    std::unordered_set<std::string> seenOccurrences;
     const auto &queue = m_player->queue();
-    extTracks.reserve(queue.size());
+    extTracks.reserve(static_cast<qsizetype>(queue.size()));
     for (const Track &track : queue) {
-        if (!track.hasServiceSource() && track.extensionListingId.isEmpty()) continue;
+        if (!track.hasServiceSource() && track.extensionListingId.empty()) continue;
         extTracks.push_back(track);
-        if (!track.queueOccurrenceId.isEmpty()) seenOccurrences.insert(track.queueOccurrenceId);
+        if (!track.queueOccurrenceId.empty()) seenOccurrences.insert(track.queueOccurrenceId);
     }
     const Track &current = m_player->currentTrack();
-    if ((current.hasServiceSource() || !current.extensionListingId.isEmpty())
-        && !current.queueOccurrenceId.isEmpty()
+    if ((current.hasServiceSource() || !current.extensionListingId.empty())
+        && !current.queueOccurrenceId.empty()
         && !seenOccurrences.contains(current.queueOccurrenceId)) {
         extTracks.push_back(current);
     }
     if (extTracks.isEmpty()) return;
     hydrateExtensionTracks(extTracks, /*fresherLive=*/false, /*patchLiveQueue=*/false, std::move(routingOverride));
-    if (m_player->patchHydratedExtensionQueueRows(extTracks) && m_queueSession) {
+    if (m_player->patchHydratedExtensionQueueRows(std::vector<Track>(extTracks.cbegin(), extTracks.cend()))
+        && m_queueSession) {
         m_queueSession->scheduleQueueStateSave();
     }
 }
@@ -2069,37 +2113,41 @@ void AppCore::pumpExtensionQueueBackfill()
     std::optional<PendingBackfillJob> chosen;
     for (const Track &t : queue) {
         if (!t.hasServiceSource()) continue;
-        const bool needsDate = t.date.trimmed().isEmpty();
-        const bool needsArt = t.extensionArtworkRef.trimmed().isEmpty() || t.extensionArtworkRefDead;
-        const bool needsArtist = t.artistName.trimmed().isEmpty();
+        const bool needsDate = QString::fromStdString(t.date).trimmed().isEmpty();
+        const bool needsArt = QString::fromStdString(t.extensionArtworkRef).trimmed().isEmpty() || t.extensionArtworkRefDead;
+        const bool needsArtist = QString::fromStdString(t.artistName).trimmed().isEmpty();
         if (!needsDate && !needsArt && !needsArtist) continue;
         const auto route = routing->routeTrack(t, ServiceRoutingTable::TrackUse::ExtensionAction);
         if (route.status != ServiceRouteResult::Status::Routed) continue;
         const auto ref = MediaRef::fromUri(route.uri);
-        if (!ref || ref->extensionId.isEmpty() || ref->item.isEmpty()) continue;
-        const auto readyIt = readyConnections.constFind(ref->extensionId);
+        if (!ref || ref->extensionId.empty() || ref->item.empty()) continue;
+        const QString refExtQ = QString::fromStdString(ref->extensionId);
+        const auto readyIt = readyConnections.constFind(refExtQ);
         if (readyIt == readyConnections.cend()) continue;
         const QString &activeConnId = readyIt.value().id;
         const bool publicListing = t.extensionListing && !t.extensionListing->accountScoped;
-        if (!publicListing && route.connectionId != activeConnId) continue;
+        if (!publicListing && route.connectionId != activeConnId.toStdString()) continue;
         const auto ownerKey = extensionTrackOwnerKey(t, routing.get(), &route);
         if (!ownerKey || !ownerKey->valid()) continue;
 
-        const QString primary = routing ? routing->primaryService(ref->extensionId) : QString{};
-        const QString service = primary.isEmpty() ? ref->extensionId : primary;
-        if (!t.extensionAlbumKey.isEmpty()) {
-            const QString attemptKey = QStringLiteral("alb|") + extensionAlbumCacheKey(*ownerKey, t.extensionAlbumKey);
+        const std::string primary = routing ? routing->primaryService(ref->extensionId) : std::string{};
+        const QString service = QString::fromStdString(primary.empty() ? ref->extensionId : primary);
+        if (!t.extensionAlbumKey.empty()) {
+            const QString attemptKey = QStringLiteral("alb|")
+                + QString::fromStdString(extensionAlbumCacheKey(*ownerKey, t.extensionAlbumKey));
             if (!m_extensionBackfillAttempted.contains(attemptKey)
                 && !m_extensionBackfillInFlightKeys.contains(attemptKey)) {
-                chosen = PendingBackfillJob{ref->extensionId, activeConnId, service, t.extensionAlbumKey, {}, route.uri, attemptKey};
+                chosen = PendingBackfillJob{refExtQ, activeConnId, service,
+                    QString::fromStdString(t.extensionAlbumKey), {}, QString::fromStdString(route.uri), attemptKey};
                 break;
             }
         }
         if (!chosen) {
-            const QString attemptKey = QStringLiteral("rec|") + ownerKey->cacheKey();
+            const QString attemptKey = QStringLiteral("rec|") + QString::fromStdString(ownerKey->cacheKey());
             if (!m_extensionBackfillAttempted.contains(attemptKey)
                 && !m_extensionBackfillInFlightKeys.contains(attemptKey)) {
-                chosen = PendingBackfillJob{ref->extensionId, activeConnId, service, {}, ref->item, route.uri, attemptKey};
+                chosen = PendingBackfillJob{refExtQ, activeConnId, service, {},
+                    QString::fromStdString(ref->item), QString::fromStdString(route.uri), attemptKey};
             }
         }
     }
@@ -2123,18 +2171,19 @@ void AppCore::pumpExtensionQueueBackfill()
     const bool isRelease = !chosen->albumKey.isEmpty();
     Reference queryRef;
     SubjectKind queryKind = SubjectKind::Recording;
+    const std::string chosenExtStd = chosen->extensionId.toStdString();
     if (isRelease) {
-        const auto relDecl = routing ? routing->serviceItem(chosen->extensionId, QStringLiteral("release")) : std::nullopt;
+        const auto relDecl = routing ? routing->serviceItem(chosenExtStd, "release") : std::nullopt;
         queryRef = relDecl
-            ? Reference{relDecl->service, relDecl->item, chosen->albumKey}
-            : Reference{chosen->service, QStringLiteral("release"), chosen->albumKey};
+            ? Reference{relDecl->service, relDecl->item, chosen->albumKey.toStdString()}
+            : Reference{chosen->service.toStdString(), "release", chosen->albumKey.toStdString()};
         queryKind = SubjectKind::Release;
     } else {
-        const auto playDecl = routing ? routing->playableServiceItem(chosen->extensionId) : std::nullopt;
+        const auto playDecl = routing ? routing->playableServiceItem(chosenExtStd) : std::nullopt;
         queryRef = playDecl
-            ? Reference{playDecl->service, playDecl->item, chosen->itemKey}
-            : Reference{chosen->service, QStringLiteral("recording"), chosen->itemKey};
-        queryKind = (playDecl && playDecl->subjectKind == QLatin1String("track"))
+            ? Reference{playDecl->service, playDecl->item, chosen->itemKey.toStdString()}
+            : Reference{chosen->service.toStdString(), "recording", chosen->itemKey.toStdString()};
+        queryKind = (playDecl && playDecl->subjectKind == "track")
             ? SubjectKind::Track
             : SubjectKind::Recording;
     }
@@ -2152,8 +2201,10 @@ void AppCore::pumpExtensionQueueBackfill()
                 guard->m_extensionBackfillInFlightKeys.remove(key);
             }
             const auto replyRouting = guard->serviceRouting();
+            const std::string extIdStd = extId.toStdString();
+            const std::string connIdStd = connId.toStdString();
             const bool succeeded = reply.ok() && reply.value
-                && replyRouting->connectionForAccountPin(extId, connId) == connId;
+                && replyRouting->connectionForAccountPin(extIdStd, connIdStd) == connIdStd;
             if (succeeded) {
                 for (const QString &key : attemptKeys) {
                     guard->m_extensionBackfillAttempted.insert(key);
@@ -2163,7 +2214,7 @@ void AppCore::pumpExtensionQueueBackfill()
                     guard->m_extensionBackfillAttempted.clear();
                 }
                 const auto &res = *reply.value;
-                const QStringList replyServices = replyRouting->declaredServices(extId);
+                const QStringList replyServices = muzaiten::jsonqt::qstrListFromStd(replyRouting->declaredServices(extIdStd));
                 bool releasePublic = false;
                 QString releaseDate;
                 QString releaseTitle;
@@ -2171,20 +2222,22 @@ void AppCore::pumpExtensionQueueBackfill()
                 std::optional<ExtensionCatalogue::Artwork> releaseArt;
                 if (const auto *root = std::get_if<ExtensionCatalogue::Item>(&res.content)) {
                     if (isRelease && root->kind == SubjectKind::Release && root->source.ref == queryRef) {
-                        releasePublic = isEffectivePublicCatalogueSource(*replyRouting, extId, root->source)
+                        releasePublic = isEffectivePublicCatalogueSource(*replyRouting, extIdStd, root->source)
                             && isPublicCatalogueSubject(replyServices, *root);
-                        releaseKey = root->source.ref.key;
+                        releaseKey = QString::fromStdString(root->source.ref.key);
                         if (const auto *t = std::get_if<QString>(&root->fields.title)) releaseTitle = *t;
                         if (const auto *r = std::get_if<QString>(&root->fields.released)) releaseDate = *r;
                         releaseArt = root->artwork;
                         if (releaseArt && !releaseKey.isEmpty()) {
                             const ExtensionTrackOwnerKey owner{{}, releasePublic ? ObservationScope::Public : ObservationScope::Account,
-                                                               extId, releasePublic ? QString{} : connId};
-                            auto &album = guard->m_extensionAlbumMetaCache[extensionAlbumCacheKey(owner, releaseKey)];
-                            if (applyExtensionArtworkReplacement(
+                                                               extIdStd, releasePublic ? std::string{} : connIdStd};
+                            auto &album = guard->m_extensionAlbumMetaCache[
+                                QString::fromStdString(extensionAlbumCacheKey(owner, releaseKey.toStdString()))];
+                            const std::string artSha = releaseArt->sha256 ? releaseArt->sha256->toHex().toStdString() : std::string{};
+                            if (applyExtensionArtworkReplacementQt(
                                     album.artworkRef, album.artworkSha256, album.artworkWidth, album.artworkHeight,
-                                    album.artworkProvisional, album.artworkRefDead, releaseArt->ref,
-                                    releaseArt->sha256 ? QString::fromLatin1(releaseArt->sha256->toHex()) : QString{},
+                                    album.artworkProvisional, album.artworkRefDead, releaseArt->ref.toStdString(),
+                                    artSha,
                                     releaseArt->width.value_or(0), releaseArt->height.value_or(0),
                                     releaseArt->provisional, false, true)) {
                                 album.updatedMs = nowEpochMs();
@@ -2193,22 +2246,25 @@ void AppCore::pumpExtensionQueueBackfill()
                         }
                     }
                 }
-                QHash<ExtensionTrackOwnerKey, Track> updatesByKey;
+                std::unordered_map<ExtensionTrackOwnerKey, Track> updatesByKey;
+                const std::string releaseKeyStd = releaseKey.toStdString();
+                const std::string releaseTitleStd = releaseTitle.toStdString();
+                const std::string releaseDateStd = releaseDate.toStdString();
                 const auto collectItem = [&](const ExtensionCatalogue::Item &item) {
                     auto projected = projectTrackFromItem(extId, connId, replyRouting.get(), item, false);
                     if (!projected) return;
                     Track t = std::move(*projected);
                     const bool itemPublic = t.extensionListing && !t.extensionListing->accountScoped;
-                    const bool allowReleaseFallback = (!itemPublic || releasePublic) && !releaseKey.isEmpty()
-                        && (t.extensionAlbumKey.isEmpty() || t.extensionAlbumKey == releaseKey);
-                    if (allowReleaseFallback && t.albumTitle.isEmpty() && !releaseTitle.isEmpty()) t.albumTitle = releaseTitle;
-                    if (allowReleaseFallback && t.extensionAlbumKey.isEmpty() && !releaseKey.isEmpty()) t.extensionAlbumKey = releaseKey;
-                    if (allowReleaseFallback && t.date.isEmpty() && !releaseDate.isEmpty()) t.date = releaseDate;
+                    const bool allowReleaseFallback = (!itemPublic || releasePublic) && !releaseKeyStd.empty()
+                        && (t.extensionAlbumKey.empty() || t.extensionAlbumKey == releaseKeyStd);
+                    if (allowReleaseFallback && t.albumTitle.empty() && !releaseTitleStd.empty()) t.albumTitle = releaseTitleStd;
+                    if (allowReleaseFallback && t.extensionAlbumKey.empty() && !releaseKeyStd.empty()) t.extensionAlbumKey = releaseKeyStd;
+                    if (allowReleaseFallback && t.date.empty() && !releaseDateStd.empty()) t.date = releaseDateStd;
                     if (allowReleaseFallback && releaseArt)
-                        applyReleaseArtwork(t, releaseKey, releasePublic, *releaseArt);
+                        applyReleaseArtwork(t, releaseKeyStd, releasePublic, *releaseArt);
                     guard->rememberExtensionTrackMetadata(t);
                     if (const auto itemOwner = extensionTrackOwnerKey(t, replyRouting.get()); itemOwner && itemOwner->valid()) {
-                        updatesByKey.insert(*itemOwner, std::move(t));
+                        updatesByKey[*itemOwner] = std::move(t);
                     }
                 };
                 if (const auto *root = std::get_if<ExtensionCatalogue::Item>(&res.content)) {
@@ -2217,12 +2273,12 @@ void AppCore::pumpExtensionQueueBackfill()
                 for (const auto &child : res.detailItems) {
                     collectItem(child);
                 }
-                QVector<Track> updates;
+                std::vector<Track> updates;
                 updates.reserve(updatesByKey.size());
-                for (auto it = updatesByKey.begin(); it != updatesByKey.end(); ++it) {
-                    updates.append(std::move(it.value()));
+                for (auto &[_, track] : updatesByKey) {
+                    updates.push_back(std::move(track));
                 }
-                if (!updates.isEmpty() && guard->m_player && guard->m_player->mergeExtensionTrackMetadata(updates)) {
+                if (!updates.empty() && guard->m_player && guard->m_player->mergeExtensionTrackMetadata(updates)) {
                     for (const Track &u : updates) {
                         guard->enrichExtensionTrackObservation(u);
                     }
@@ -2256,12 +2312,12 @@ void AppCore::propagatePreferenceToExtension(const Track &track, const QString &
     const auto route = serviceRouting()->routeTrack(track, ServiceRoutingTable::TrackUse::ExtensionAction);
     const bool routed = route.status == ServiceRouteResult::Status::Routed;
     const auto ref = MediaRef::fromUri(routed ? route.uri : track.path);
-    if (!ref || ref->extensionId.isEmpty() || ref->item.isEmpty()) return;
-    if (!m_extensions->canSendTrackFeedback(ref->extensionId)) return;
+    if (!ref || ref->extensionId.empty() || ref->item.empty()) return;
+    const QString extId = QString::fromStdString(ref->extensionId);
+    if (!m_extensions->canSendTrackFeedback(extId)) return;
 
-    const QString extId = ref->extensionId;
-    const QString itemKey = ref->item;
-    const QString targetConnectionId = routed ? route.connectionId : track.extensionConnectionId;
+    const QString itemKey = QString::fromStdString(ref->item);
+    const QString targetConnectionId = QString::fromStdString(routed ? route.connectionId : track.extensionConnectionId);
     const bool usesConnections = m_extensions->extensionUsesConnections(extId);
     if (usesConnections) {
         const QString openConnectionId = m_extensions->activeConnectionId(extId);
@@ -2298,7 +2354,7 @@ void AppCore::propagatePreferenceToExtension(const Track &track, const QString &
     }
 
     const QString cachedState = m_syncedServiceFeedback.value(cacheKey);
-    const QString observedState = track.extensionLikeStatus.trimmed().toLower();
+    const QString observedState = QString::fromStdString(track.extensionLikeStatus).trimmed().toLower();
     const QString knownRemote = !cachedState.isEmpty() ? cachedState : observedState;
 
     if (playbackCheckOnly) {
@@ -2320,8 +2376,8 @@ void AppCore::propagatePreferenceToExtension(const Track &track, const QString &
                 return;
             }
             if (desiredFeedback == QLatin1String("dislike")) {
-                const QString code = res.error.code.trimmed().toLower();
-                const QString msg = res.error.message.trimmed().toLower();
+                const QString code = QString::fromStdString(res.error.code).trimmed().toLower();
+                const QString msg = QString::fromStdString(res.error.message).trimmed().toLower();
                 const bool dislikeUnsupported = code == QLatin1String("unsupported")
                     || code == QLatin1String("unsupported_feedback")
                     || code == QLatin1String("invalid_feedback")
@@ -2360,7 +2416,7 @@ void AppCore::syncExtensionPreferenceOnPlayback(const Track &track,
     const auto route = serviceRouting()->routeTrack(track);
     if (route.status != ServiceRouteResult::Status::Routed) return;
     const auto ref = MediaRef::fromUri(route.uri);
-    if (!ref || !m_extensions->canSendTrackFeedback(ref->extensionId)) return;
+    if (!ref || !m_extensions->canSendTrackFeedback(QString::fromStdString(ref->extensionId))) return;
 
     std::optional<CoreStore> ownedCore;
     const CoreStore *core = openedCore;
@@ -2374,8 +2430,8 @@ void AppCore::syncExtensionPreferenceOnPlayback(const Track &track,
     if (!install || install->listener.empty()) return;
 
     std::string recording;
-    if (track.localCatalogue && !track.localCatalogue->recording.isEmpty()) {
-        recording = track.localCatalogue->recording.toStdString();
+    if (track.localCatalogue && !track.localCatalogue->recording.empty()) {
+        recording = track.localCatalogue->recording;
     } else if (!knownRecordingId.empty()) {
         recording.assign(knownRecordingId);
     } else if (openedCore == nullptr) {
@@ -2392,9 +2448,10 @@ void AppCore::syncExtensionPreferenceOnPlayback(const Track &track,
             : QStringLiteral("dislike");
         propagatePreferenceToExtension(track, QString::fromStdString(recording), prefStr, /*playbackCheckOnly=*/true);
     } else if (prefView->state == PersonalState::Cleared) {
-        const QString cacheKey = ref->extensionId + QLatin1Char('|') + route.connectionId + QLatin1Char('|') + ref->item;
+        const QString cacheKey = QString::fromStdString(ref->extensionId) + QLatin1Char('|')
+            + QString::fromStdString(route.connectionId) + QLatin1Char('|') + QString::fromStdString(ref->item);
         const QString cached = m_syncedServiceFeedback.value(cacheKey);
-        const QString knownRemote = !cached.isEmpty() ? cached : track.extensionLikeStatus.trimmed().toLower();
+        const QString knownRemote = !cached.isEmpty() ? cached : QString::fromStdString(track.extensionLikeStatus).trimmed().toLower();
         if (knownRemote == QLatin1String("like") || knownRemote == QLatin1String("dislike")) {
             propagatePreferenceToExtension(track, QString::fromStdString(recording),
                                            QStringLiteral("clear"), /*playbackCheckOnly=*/true);

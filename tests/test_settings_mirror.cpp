@@ -1,7 +1,7 @@
 #include "native/EventLoop.h"
 #include "db/SettingsMirror.h"
 #include "db/SettingsStore.h"
-#include "db/SqlUtilQt.h"
+#include "TestSqlUtilQt.h"
 
 #include <QEventLoop>
 #include <QTemporaryDir>
@@ -21,7 +21,7 @@ QString readSettingFromSqlite(const QString &dbPath, const QString &key)
         if (auto q = db->prepare("SELECT value FROM settings WHERE key = ?")) {
             SqlUtil::bindText(*q, 1, key);
             if (auto row = q->step(); row && *row) {
-                value = SqlUtil::columnString(*q, 0);
+                value = SqlUtil::columnStringQt(*q, 0);
             }
         }
     }
@@ -111,37 +111,37 @@ void SettingsMirrorTest::persistSettingDoesNotRevertWhenUnrelatedDebouncedWriteF
     QVERIFY(temp.isValid());
     const QString dbPath = temp.filePath(QStringLiteral("state.sqlite"));
 
-    SettingsStore store(dbPath);
+    SettingsStore store(dbPath.toStdString());
     QVERIFY(store.isOpen());
     const auto mirror = store.mirror();
     QVERIFY(mirror != nullptr);
 
     // Stage k=v1 in pending (debounced), then persistSetting(k, v2), then bump
     // global revision with an unrelated debounced edit setSetting(other, x).
-    QVERIFY(mirror->setSetting(QStringLiteral("threshold"), QStringLiteral("v1")));
+    QVERIFY(mirror->setSetting("threshold", "v1"));
 
     bool persistDone = false;
     bool persistOk = false;
     QEventLoop persistLoop;
-    mirror->persistSetting(QStringLiteral("threshold"), QStringLiteral("v2"), {},
-                           [&](bool ok, const QString &) {
+    mirror->persistSetting("threshold", "v2", {},
+                           [&](bool ok, const std::string &) {
                                persistDone = true;
                                persistOk = ok;
                                persistLoop.quit();
                            });
 
-    QVERIFY(mirror->setSetting(QStringLiteral("unrelated"), QStringLiteral("x")));
+    QVERIFY(mirror->setSetting("unrelated", "x"));
 
     if (!persistDone) {
         persistLoop.exec();
     }
     QVERIFY(persistOk);
-    QCOMPARE(mirror->setting(QStringLiteral("threshold")), QStringLiteral("v2"));
+    QCOMPARE(mirror->setting("threshold"), std::string("v2"));
 
     // Flush the debounced pending map: stale v1 must NOT revert threshold on disk.
     QVERIFY(flushMirror(mirror));
-    QCOMPARE(mirror->setting(QStringLiteral("threshold")), QStringLiteral("v2"));
-    QCOMPARE(mirror->setting(QStringLiteral("unrelated")), QStringLiteral("x"));
+    QCOMPARE(mirror->setting("threshold"), std::string("v2"));
+    QCOMPARE(mirror->setting("unrelated"), std::string("x"));
     QCOMPARE(readSettingFromSqlite(dbPath, QStringLiteral("threshold")), QStringLiteral("v2"));
     QCOMPARE(readSettingFromSqlite(dbPath, QStringLiteral("unrelated")), QStringLiteral("x"));
 
@@ -154,7 +154,7 @@ void SettingsMirrorTest::newerSetSettingWinsOverInFlightPersistSetting()
     QVERIFY(temp.isValid());
     const QString dbPath = temp.filePath(QStringLiteral("state.sqlite"));
 
-    SettingsStore store(dbPath);
+    SettingsStore store(dbPath.toStdString());
     QVERIFY(store.isOpen());
     const auto mirror = store.mirror();
     QVERIFY(mirror != nullptr);
@@ -162,25 +162,25 @@ void SettingsMirrorTest::newerSetSettingWinsOverInFlightPersistSetting()
     bool persistDone = false;
     bool persistOk = false;
     QEventLoop persistLoop;
-    mirror->persistSetting(QStringLiteral("threshold"), QStringLiteral("v2"), {},
-                           [&](bool ok, const QString &) {
+    mirror->persistSetting("threshold", "v2", {},
+                           [&](bool ok, const std::string &) {
                                persistDone = true;
                                persistOk = ok;
                                persistLoop.quit();
                            });
 
     // Immediately issue a newer setSetting on the same key while persistSetting is in flight.
-    QVERIFY(mirror->setSetting(QStringLiteral("threshold"), QStringLiteral("v3")));
+    QVERIFY(mirror->setSetting("threshold", "v3"));
 
     if (!persistDone) {
         persistLoop.exec();
     }
     QVERIFY(persistOk);
     // In-memory state must keep newer v3, never clobbered back to v2.
-    QCOMPARE(mirror->setting(QStringLiteral("threshold")), QStringLiteral("v3"));
+    QCOMPARE(mirror->setting("threshold"), std::string("v3"));
 
     QVERIFY(flushMirror(mirror));
-    QCOMPARE(mirror->setting(QStringLiteral("threshold")), QStringLiteral("v3"));
+    QCOMPARE(mirror->setting("threshold"), std::string("v3"));
     QCOMPARE(readSettingFromSqlite(dbPath, QStringLiteral("threshold")), QStringLiteral("v3"));
 
     stopMirror(mirror);

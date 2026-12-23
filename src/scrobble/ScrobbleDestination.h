@@ -1,14 +1,13 @@
 #pragma once
 
-#include <QList>
-#include <QString>
-#include <QStringList>
-
 #include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 // What testing a destination's address and credentials found.
 //
@@ -25,10 +24,9 @@ struct ScrobbleTestResult {
     };
 
     Outcome outcome = Outcome::Unanswered;
-    QString userName;   // who the credentials belong to, when accepted
-    QString error;      // what stopped the test, when unanswered
+    std::string userName;   // who the credentials belong to, when accepted
+    std::string error;      // what stopped the test, when unanswered
 };
-
 
 // Shared authorization gate for cross-thread scrobble and token-validation
 // dispatch. Revocation and request dispatch serialize on `mutex`, so no
@@ -87,10 +85,10 @@ struct ScrobbleDestination {
         ListenBrainzCompatible,
     };
 
-    QString id;
+    std::string id;
     Type type = Type::ListenBrainzCompatible;
-    QString name;
-    QString apiRoot;   // canonical ListenBrainz API root; unused for Last.fm
+    std::string name;
+    std::string apiRoot;   // canonical ListenBrainz API root; unused for Last.fm
     bool enabled = false;
 
     // The reserved destinations cannot be removed, and neither their type nor
@@ -102,13 +100,13 @@ struct ScrobbleDestination {
 // A configured set of destinations. Round-trips through the library settings
 // store as one JSON document.
 struct ScrobbleDestinationSet {
-    QList<ScrobbleDestination> items;
+    std::vector<ScrobbleDestination> items;
 
-    const ScrobbleDestination *find(const QString &id) const;
+    const ScrobbleDestination *find(std::string_view id) const;
     // Appends a ListenBrainz-compatible destination with a freshly minted,
     // opaque id that is never deliberately reused.
-    QString addCustom(const QString &name, const QString &apiRoot, bool enabled);
-    bool setEnabled(const QString &id, bool enabled);
+    std::string addCustom(std::string name, std::string apiRoot, bool enabled);
+    bool setEnabled(std::string_view id, bool enabled);
 };
 
 namespace ScrobbleDestinationConfig {
@@ -116,9 +114,9 @@ namespace ScrobbleDestinationConfig {
 // Reserved ids. These are also the legacy per-service flag names in the listen
 // history, which is what lets the old owed/sent columns migrate across without
 // remapping identity.
-QString lastFmId();
-QString listenBrainzId();
-bool isCustomId(const QString &id);
+std::string lastFmId();
+std::string listenBrainzId();
+bool isCustomId(std::string_view id);
 
 // The two reserved destinations, disabled, in display order.
 ScrobbleDestinationSet defaults();
@@ -129,21 +127,22 @@ ScrobbleDestinationSet defaults();
 // discarded. A custom entry's address is normalized on load and the entry is
 // discarded if it cannot be, so a document written by hand or by an older build
 // cannot load an address the Add flow would refuse.
-ScrobbleDestinationSet fromJson(const QString &json);
-QString toJson(const ScrobbleDestinationSet &destinations);
+ScrobbleDestinationSet fromJson(std::string_view json);
+std::string toJson(const ScrobbleDestinationSet &destinations);
 
 // Settings key holding the destination document.
-QString documentSettingKey();
+std::string documentSettingKey();
 
 // Prefix for token rows owned by custom destinations.
-QString customTokenSettingPrefix();
+std::string customTokenSettingPrefix();
 
 // Returns keys for custom token rows whose embedded destination id is absent
 // from the loaded destination set.
-QStringList orphanTokenKeys(const QStringList &tokenKeys, const ScrobbleDestinationSet &loaded);
+std::vector<std::string> orphanTokenKeys(const std::vector<std::string> &tokenKeys,
+                                         const ScrobbleDestinationSet &loaded);
 
-using SettingReader = std::function<QString(const QString &key)>;
-using SettingWriter = std::function<void(const QString &key, const QString &value)>;
+using SettingReader = std::function<std::string(const std::string &key)>;
+using SettingWriter = std::function<void(const std::string &key, const std::string &value)>;
 
 // Reads the configured set. On the first read after upgrading, when no document
 // exists yet, the reserved destinations inherit their enabled state from the
@@ -158,6 +157,6 @@ void save(const SettingWriter &write, const ScrobbleDestinationSet &destinations
 // session key instead) and for an unrecognized id. Callers that write must
 // check: an empty key names no row, so writing under it would store a
 // credential where nothing will ever look for it or clear it.
-QString tokenSettingKey(const QString &id);
+std::string tokenSettingKey(std::string_view id);
 
 }   // namespace ScrobbleDestinationConfig

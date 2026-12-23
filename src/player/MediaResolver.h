@@ -1,19 +1,21 @@
 #pragma once
 
-#include "extensions/ServiceRouting.h"
-
 #include "core/AsyncResult.h"
-#include "core/JsonQt.h"
 #include "core/StreamRepresentation.h"
 #include "core/Track.h"
+#include "extensions/ServiceRouting.h"
+#include "native/Json.h"
+#include "native/Utf8.h"
 
+#include <cstdint>
 #include <functional>
 #include <optional>
+#include <string>
 
 enum class ResolvePurpose { Play, PrepareNext, Revalidate, Prefetch };
 
 struct MediaRendition {
-    QString codec;
+    std::string codec;
     int bitDepth = 0;
     int sampleRateHz = 0;
     int channels = 0;
@@ -30,11 +32,11 @@ struct MediaRendition {
 
     bool isEmpty() const
     {
-        return codec.isEmpty() && bitDepth == 0 && sampleRateHz == 0 && channels == 0 && bitrateKbps == 0;
+        return codec.empty() && bitDepth == 0 && sampleRateHz == 0 && channels == 0 && bitrateKbps == 0;
     }
     bool satisfiesStrict(const MediaRendition &required) const
     {
-        if (!required.codec.isEmpty() && codec.compare(required.codec, Qt::CaseInsensitive) != 0) return false;
+        if (!required.codec.empty() && !muzaiten::native::equalsIgnoreCaseAscii(codec, required.codec)) return false;
         if (required.bitDepth > 0 && bitDepth != required.bitDepth) return false;
         if (required.sampleRateHz > 0 && sampleRateHz != required.sampleRateHz) return false;
         if (required.channels > 0 && channels != required.channels) return false;
@@ -44,7 +46,7 @@ struct MediaRendition {
     muzaiten::native::Json toJson() const
     {
         muzaiten::native::Json out = muzaiten::native::Json::object();
-        if (!codec.isEmpty()) out["codec"] = muzaiten::jsonqt::jstr(codec);
+        if (!codec.empty()) out["codec"] = codec;
         if (bitDepth > 0) out["bit_depth"] = bitDepth;
         if (sampleRateHz > 0) out["sample_rate_hz"] = sampleRateHz;
         if (channels > 0) out["channels"] = channels;
@@ -57,8 +59,8 @@ struct MediaRendition {
         MediaRendition out;
         if (const auto *v = muzaiten::native::findField(obj, "codec"); v != nullptr) {
             if (!v->is_string()) return {};
-            const QString s = muzaiten::jsonqt::qstrVal(*v);
-            if (s.isEmpty() || s.size() > 64 || s.contains(QChar::Null) || s.contains(QStringLiteral("://"))) return {};
+            const std::string &s = v->get_ref<const std::string &>();
+            if (s.empty() || s.size() > 64 || s.find('\0') != std::string::npos || s.find("://") != std::string::npos) return {};
             out.codec = s;
         }
         const auto posInt = [&](std::string_view key, int &target) {
@@ -94,87 +96,87 @@ struct QualityPolicy {
 };
 
 struct MediaArtworkRef {
-    QString ref;
-    QString sha256;
+    std::string ref;
+    std::string sha256;
     int width = 0;
     int height = 0;
-    QString attribution;
+    std::string attribution;
     bool provisional = false;
 
-    bool isEmpty() const { return ref.isEmpty() && attribution.isEmpty(); }
+    bool isEmpty() const { return ref.empty() && attribution.empty(); }
     bool operator==(const MediaArtworkRef &) const = default;
 };
 
 // Live-only process-scoped lease correlation. Never persisted to Core, History,
 // settings, or queue snapshots.
 struct MediaLease {
-    QString extensionId;
-    QString leaseId;
-    QString occurrenceId;
-    QString connectionId;
-    qint64 connectionGeneration = 0;
-    quint64 processGeneration = 0;
-    qint64 expiresAtMs = 0;
+    std::string extensionId;
+    std::string leaseId;
+    std::string occurrenceId;
+    std::string connectionId;
+    std::int64_t connectionGeneration = 0;
+    std::uint64_t processGeneration = 0;
+    std::int64_t expiresAtMs = 0;
     bool speculative = false;
 
-    bool valid() const { return !extensionId.isEmpty() && !leaseId.isEmpty(); }
+    bool valid() const { return !extensionId.empty() && !leaseId.empty(); }
     bool operator==(const MediaLease &) const = default;
 };
 
 struct LeaseCheckResult {
-    qint64 expiresAtMs = 0;
+    std::int64_t expiresAtMs = 0;
 };
 
 struct ResolvedTrackMetadata {
-    QString title;
-    QString artist;
-    QString album;
-    QString albumArtist;
-    QString date;
-    QString isrc;
-    QString likeStatus;
-    QString albumKey;
-    QString artistKey;
-    qint64 durationMs = 0;
+    std::string title;
+    std::string artist;
+    std::string album;
+    std::string albumArtist;
+    std::string date;
+    std::string isrc;
+    std::string likeStatus;
+    std::string albumKey;
+    std::string artistKey;
+    std::int64_t durationMs = 0;
     int trackNumber = 0;
     int discNumber = 0;
 
     bool isEmpty() const
     {
-        return title.isEmpty() && artist.isEmpty() && album.isEmpty() && albumArtist.isEmpty()
-            && date.isEmpty() && isrc.isEmpty() && likeStatus.isEmpty()
-            && albumKey.isEmpty() && artistKey.isEmpty()
+        return title.empty() && artist.empty() && album.empty() && albumArtist.empty()
+            && date.empty() && isrc.empty() && likeStatus.empty()
+            && albumKey.empty() && artistKey.empty()
             && durationMs <= 0 && trackNumber <= 0 && discNumber <= 0;
     }
     bool operator==(const ResolvedTrackMetadata &) const = default;
 };
 
 struct PlayableSource {
-    QString url;
-    qint64 expiresAtMs = 0;
+    std::string url;
+    std::int64_t expiresAtMs = 0;
     muzaiten::native::Json reportContext = muzaiten::native::Json::object();
     bool local = true;
     MediaLease lease;
-    QString extensionId;
-    quint64 processGeneration = 0;
+    std::string extensionId;
+    std::uint64_t processGeneration = 0;
     MediaRendition requestedRendition;
     MediaRendition actualRendition;
     std::optional<bool> renditionVerified;
-    QString deliveryKind;
+    std::string deliveryKind;
     StreamRepresentation representation;
     MediaArtworkRef artwork;
-    QString sourceAttribution;
+    std::string sourceAttribution;
     ResolvedTrackMetadata metadata;
-    QString listingId;
-    QString connectionId;
-    qint64 connectionGeneration = 0;
+    std::string listingId;
+    std::string connectionId;
+    std::int64_t connectionGeneration = 0;
     // Live identity of the resolved queue source, including unleased media.
-    QString mediaPath, queueOccurrenceId;
-    quint64 timingAttempt = 0;
+    std::string mediaPath, queueOccurrenceId;
+    std::uint64_t timingAttempt = 0;
 
     std::optional<MediaRendition> unverifiedRenditionFor(const Track &track) const
     {
-        if (renditionVerified == false && !queueOccurrenceId.isEmpty()
+        if (renditionVerified == false && !queueOccurrenceId.empty()
             && queueOccurrenceId == track.queueOccurrenceId && track.hasServiceSource())
             return actualRendition;
         return std::nullopt;
@@ -191,33 +193,33 @@ public:
     };
     using Done = std::function<void(Async::Result<PlayableSource>)>;
     using CheckDone = std::function<void(Async::Result<LeaseCheckResult>)>;
-    using LeaseInvalidated = std::function<void(const QString &extensionId, const QString &connectionId,
-                                                const QString &leaseId, const QString &reason)>;
-    using SourceReadinessChanged = std::function<void(const QString &extensionId, const QString &connectionId,
-                                                      bool ready, const QString &code, const QString &reason)>;
+    using LeaseInvalidated = std::function<void(const std::string &extensionId, const std::string &connectionId,
+                                                const std::string &leaseId, const std::string &reason)>;
+    using SourceReadinessChanged = std::function<void(const std::string &extensionId, const std::string &connectionId,
+                                                      bool ready, const std::string &code, const std::string &reason)>;
 
     virtual ~MediaResolver() = default;
     virtual Async::RequestId resolve(const Track &track, ResolvePurpose purpose, Done done) = 0;
     virtual Async::RequestId resolve(const Track &track, ResolvePurpose purpose,
-                                     const QualityPolicy &policy, Done done, quint64 timingAttempt = 0)
+                                     const QualityPolicy &policy, Done done, std::uint64_t timingAttempt = 0)
     {
-        Q_UNUSED(policy);
-        Q_UNUSED(timingAttempt);
+        (void)policy;
+        (void)timingAttempt;
         return resolve(track, purpose, std::move(done));
     }
     virtual Async::RequestId prefetch(const Track &track, int depth, const QualityPolicy &policy, Done done)
     {
-        Q_UNUSED(depth);
+        (void)depth;
         return resolve(track, ResolvePurpose::Prefetch, policy, std::move(done));
     }
     virtual PrefetchLimits prefetchLimits(const Track &) const { return {}; }
     virtual std::shared_ptr<const ServiceRoutingTable> serviceRouting() const { return nullptr; }
     virtual std::optional<ServiceRouteResult> trackRoute(
         const Track &, ServiceRoutingTable::TrackUse = ServiceRoutingTable::TrackUse::Playback) const { return std::nullopt; }
-    virtual QString playbackWaitReason(const Track &, const ServiceRouteResult &) const { return {}; }
-    virtual QString routedConnection(const ServiceRouteResult &route) const { return route.connectionId; }
+    virtual std::string playbackWaitReason(const Track &, const ServiceRouteResult &) const { return {}; }
+    virtual std::string routedConnection(const ServiceRouteResult &route) const { return route.connectionId; }
     virtual std::optional<Track::PersistedDisplayFields> sharedExtensionDisplay(const Track &) const { return std::nullopt; }
-    using AdmissionDone = std::function<void(bool, QString)>;
+    using AdmissionDone = std::function<void(bool, std::string)>;
     virtual void cancel(Async::RequestId request) = 0;
     virtual bool requiresPlaybackAdmission(const Track &) const { return false; }
     virtual void admitPlayback(const PlaybackSessionEvent &, AdmissionDone done) { done(true, {}); }
@@ -233,18 +235,18 @@ public:
         return 0;
     }
     virtual bool promoteSource(PlayableSource &source) { source.lease.speculative = false; return true; }
-    virtual void releaseLease(const MediaLease &lease) { Q_UNUSED(lease); }
-    virtual std::optional<quint64> beginRead(const PlayableSource &source, bool speculative)
+    virtual void releaseLease(const MediaLease &lease) { (void)lease; }
+    virtual std::optional<std::uint64_t> beginRead(const PlayableSource &source, bool speculative)
     {
-        Q_UNUSED(source);
-        Q_UNUSED(speculative);
+        (void)source;
+        (void)speculative;
         return std::nullopt;
     }
-    virtual void endRead(const QString &extensionId, quint64 reservation)
+    virtual void endRead(const std::string &extensionId, std::uint64_t reservation)
     {
-        Q_UNUSED(extensionId);
-        Q_UNUSED(reservation);
+        (void)extensionId;
+        (void)reservation;
     }
-    virtual void setLeaseInvalidatedCallback(LeaseInvalidated callback) { Q_UNUSED(callback); }
-    virtual void setSourceReadinessChangedCallback(SourceReadinessChanged callback) { Q_UNUSED(callback); }
+    virtual void setLeaseInvalidatedCallback(LeaseInvalidated callback) { (void)callback; }
+    virtual void setSourceReadinessChangedCallback(SourceReadinessChanged callback) { (void)callback; }
 };

@@ -1,6 +1,8 @@
 #pragma once
 
-#include <QString>
+#include <cstdint>
+#include <string>
+#include <string_view>
 
 enum class BrowseGroupMode {
     AlbumArtist,
@@ -11,40 +13,40 @@ enum class BrowseGroupMode {
     Composer,
 };
 
-inline QString browseGroupModeKey(BrowseGroupMode mode)
+inline std::string browseGroupModeKey(BrowseGroupMode mode)
 {
     switch (mode) {
-    case BrowseGroupMode::AlbumArtist: return QStringLiteral("album_artist");
-    case BrowseGroupMode::AlbumArtistCombined: return QStringLiteral("album_artist_combined");
-    case BrowseGroupMode::TrackArtist: return QStringLiteral("track_artist");
-    case BrowseGroupMode::Genre: return QStringLiteral("genre");
-    case BrowseGroupMode::Year: return QStringLiteral("year");
-    case BrowseGroupMode::Composer: return QStringLiteral("composer");
+    case BrowseGroupMode::AlbumArtist: return "album_artist";
+    case BrowseGroupMode::AlbumArtistCombined: return "album_artist_combined";
+    case BrowseGroupMode::TrackArtist: return "track_artist";
+    case BrowseGroupMode::Genre: return "genre";
+    case BrowseGroupMode::Year: return "year";
+    case BrowseGroupMode::Composer: return "composer";
     }
-    return QStringLiteral("album_artist");
+    return "album_artist";
 }
 
-inline BrowseGroupMode browseGroupModeFromKey(const QString &key)
+inline BrowseGroupMode browseGroupModeFromKey(std::string_view key)
 {
-    if (key == QLatin1String("album_artist_combined")) return BrowseGroupMode::AlbumArtistCombined;
-    if (key == QLatin1String("track_artist")) return BrowseGroupMode::TrackArtist;
-    if (key == QLatin1String("genre")) return BrowseGroupMode::Genre;
-    if (key == QLatin1String("year")) return BrowseGroupMode::Year;
-    if (key == QLatin1String("composer")) return BrowseGroupMode::Composer;
+    if (key == "album_artist_combined") return BrowseGroupMode::AlbumArtistCombined;
+    if (key == "track_artist") return BrowseGroupMode::TrackArtist;
+    if (key == "genre") return BrowseGroupMode::Genre;
+    if (key == "year") return BrowseGroupMode::Year;
+    if (key == "composer") return BrowseGroupMode::Composer;
     return BrowseGroupMode::AlbumArtist;
 }
 
-inline QString browseGroupModeLabel(BrowseGroupMode mode)
+inline std::string browseGroupModeLabel(BrowseGroupMode mode)
 {
     switch (mode) {
-    case BrowseGroupMode::AlbumArtist: return QStringLiteral("Album artist");
-    case BrowseGroupMode::AlbumArtistCombined: return QStringLiteral("Album artist (full credit)");
-    case BrowseGroupMode::TrackArtist: return QStringLiteral("Track artist");
-    case BrowseGroupMode::Genre: return QStringLiteral("Genre");
-    case BrowseGroupMode::Year: return QStringLiteral("Year");
-    case BrowseGroupMode::Composer: return QStringLiteral("Composer");
+    case BrowseGroupMode::AlbumArtist: return "Album artist";
+    case BrowseGroupMode::AlbumArtistCombined: return "Album artist (full credit)";
+    case BrowseGroupMode::TrackArtist: return "Track artist";
+    case BrowseGroupMode::Genre: return "Genre";
+    case BrowseGroupMode::Year: return "Year";
+    case BrowseGroupMode::Composer: return "Composer";
     }
-    return QStringLiteral("Album artist");
+    return "Album artist";
 }
 
 inline bool isArtistBrowseGroupMode(BrowseGroupMode mode)
@@ -55,13 +57,12 @@ inline bool isArtistBrowseGroupMode(BrowseGroupMode mode)
 }
 
 struct Artist {
-    qint64 id = 0;
-    QString name;
-    QString sortName;
+    std::int64_t id = 0;
+    std::string name;
+    std::string sortName;
     int albumCount = 0;
-    QString browseId = {};
-    QString browseDetail = {};
+    std::string browseId = {};
+    std::string browseDetail = {};
 
-    QString selectionKey() const { return browseId.isEmpty() ? name : browseId; }
+    std::string selectionKey() const { return browseId.empty() ? name : browseId; }
 };
-

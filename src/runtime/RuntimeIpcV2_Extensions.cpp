@@ -637,7 +637,9 @@ QVector<Track> RuntimeIpcV2::findCachedExtensionTracks(const QString &uri, const
 {
     QVector<Track> exactMatches;
     QVector<Track> publicMatches;
-    const auto targetRef = MediaRef::fromUri(uri);
+    const std::string uriStd = uri.toStdString();
+    const std::string connStd = connectionId.toStdString();
+    const auto targetRef = MediaRef::fromUri(uriStd);
     if (!targetRef) return exactMatches;
     const auto routing = m_core.serviceRouting();
 
@@ -647,9 +649,9 @@ QVector<Track> RuntimeIpcV2::findCachedExtensionTracks(const QString &uri, const
         auto projected = ExtensionCatalogue::projectTrackFromItem(
             session.extension, session.connection.id, routing.get(), item, /*requireDeliverable=*/false);
         if (!projected) return;
-        const bool isPublicOnRoute = !connectionId.isEmpty() && projected->extensionConnectionId.isEmpty();
-        if (!connectionId.isEmpty() && !isPublicOnRoute && projected->extensionConnectionId != connectionId) return;
-        bool matched = (projected->path == uri);
+        const bool isPublicOnRoute = !connStd.empty() && projected->extensionConnectionId.empty();
+        if (!connStd.empty() && !isPublicOnRoute && projected->extensionConnectionId != connStd) return;
+        bool matched = (projected->path == uriStd);
         if (!matched) {
             if (const auto projRef = MediaRef::fromUri(projected->path)) {
                 matched = (projRef->extensionId == targetRef->extensionId && projRef->item == targetRef->item);
@@ -728,12 +730,12 @@ Json RuntimeIpcV2::serializeCatalogueResult(const QString &routeId, quint64 seri
             std::optional<muzaiten::domain::CoreStore> coreReader;
             const auto lookupCoreIds = [&](const Track &t, QString &recOut, QString &relOut) {
                 if (t.localCatalogue) {
-                    recOut = !t.localCatalogue->canonicalRecording.isEmpty()
+                    recOut = QString::fromStdString(!t.localCatalogue->canonicalRecording.empty()
                         ? t.localCatalogue->canonicalRecording
-                        : t.localCatalogue->recording;
-                    relOut = t.localCatalogue->release;
+                        : t.localCatalogue->recording);
+                    relOut = QString::fromStdString(t.localCatalogue->release);
                 }
-                if (recOut.isEmpty() && !t.extensionListingId.isEmpty()) {
+                if (recOut.isEmpty() && !t.extensionListingId.empty()) {
                     if (!coreReader) {
                         if (auto opened = muzaiten::domain::CoreStore::open(
                                 m_core.m_selectedHistory->corePath())) {
@@ -741,7 +743,7 @@ Json RuntimeIpcV2::serializeCatalogueResult(const QString &routeId, quint64 seri
                         }
                     }
                     if (coreReader) {
-                        if (auto rec = coreReader->recordingForHeldListing(t.extensionListingId.toStdString());
+                        if (auto rec = coreReader->recordingForHeldListing(t.extensionListingId);
                             rec && *rec && !(*rec)->empty()) {
                             recOut = QString::fromStdString(**rec);
                         }
@@ -787,12 +789,12 @@ Json RuntimeIpcV2::serializeCatalogueResult(const QString &routeId, quint64 seri
             std::optional<muzaiten::domain::CoreStore> coreReader;
             const auto lookupCoreIds = [&](const Track &t, QString &recOut, QString &relOut) {
                 if (t.localCatalogue) {
-                    recOut = !t.localCatalogue->canonicalRecording.isEmpty()
+                    recOut = QString::fromStdString(!t.localCatalogue->canonicalRecording.empty()
                         ? t.localCatalogue->canonicalRecording
-                        : t.localCatalogue->recording;
-                    relOut = t.localCatalogue->release;
+                        : t.localCatalogue->recording);
+                    relOut = QString::fromStdString(t.localCatalogue->release);
                 }
-                if (recOut.isEmpty() && !t.extensionListingId.isEmpty()) {
+                if (recOut.isEmpty() && !t.extensionListingId.empty()) {
                     if (!coreReader) {
                         if (auto opened = muzaiten::domain::CoreStore::open(
                                 m_core.m_selectedHistory->corePath())) {
@@ -800,7 +802,7 @@ Json RuntimeIpcV2::serializeCatalogueResult(const QString &routeId, quint64 seri
                         }
                     }
                     if (coreReader) {
-                        if (auto rec = coreReader->recordingForHeldListing(t.extensionListingId.toStdString());
+                        if (auto rec = coreReader->recordingForHeldListing(t.extensionListingId);
                             rec && *rec && !(*rec)->empty()) {
                             recOut = QString::fromStdString(**rec);
                         }
@@ -887,15 +889,15 @@ Json RuntimeIpcV2::observeCatalogueResult(const Json &result, QString *errorOut)
         return Json::object();
     }
     const auto services = m_core.serviceRouting()->declaredServices(
-        jsonqt::qstr(jsonqt::fieldObject(observation, "session"), "extension_id"));
+        jsonqt::qstr(jsonqt::fieldObject(observation, "session"), "extension_id").toStdString());
     Json items = jsonqt::fieldArray(observation, "items");
     for (std::size_t i = 0; i < items.size(); ++i) {
         if (!items[i].is_object()) continue;
         Json &row = items[i];
         const Json source = jsonqt::fieldObject(row, "source");
         const Json listing = jsonqt::fieldObject(row, "listing");
-        if (services.contains(jsonqt::qstr(source, "service"))
-            && (listing.empty() || services.contains(jsonqt::qstr(listing, "service")))) continue;
+        if (std::ranges::contains(services, jsonqt::qstr(source, "service").toStdString())
+            && (listing.empty() || std::ranges::contains(services, jsonqt::qstr(listing, "service").toStdString()))) continue;
         row["exclude_artwork"] = true;
     }
     observation["items"] = std::move(items);
@@ -947,8 +949,8 @@ Json RuntimeIpcV2::closedCatalogueRouteError(const QString &routeId)
             errIt != m_closedCatalogueErrors.cend()) {
             const Async::Error &err = errIt.value().error;
             Json out = makeError(
-                err.message.isEmpty() ? QStringLiteral("Catalogue route closed") : err.message,
-                err.code.isEmpty() ? QStringLiteral("route_invalidated") : err.code);
+                err.message.empty() ? QStringLiteral("Catalogue route closed") : QString::fromStdString(err.message),
+                err.code.empty() ? QStringLiteral("route_invalidated") : QString::fromStdString(err.code));
             out["route_closed"] = true;
             return out;
         }
@@ -987,8 +989,8 @@ void RuntimeIpcV2::onCatalogueUpdated(const ExtensionCatalogue::Update &update)
         const QString routeExtensionId = it.value().extensionId;
         if (update.route == m_openingCatalogueRoute) {
             Async::Error err;
-            err.message = message;
-            err.code = code;
+            err.message = message.toStdString();
+            err.code = code.toStdString();
             m_openingCatalogueError = std::move(err);
         }
         auto pending = std::exchange(it.value().pending, {});
@@ -1013,8 +1015,8 @@ void RuntimeIpcV2::onCatalogueUpdated(const ExtensionCatalogue::Update &update)
                 m_closedCatalogueErrors.erase(oldest);
             }
             Async::Error remembered;
-            remembered.message = message;
-            remembered.code = code;
+            remembered.message = message.toStdString();
+            remembered.code = code.toStdString();
             m_closedCatalogueErrors.insert(update.route, {std::move(remembered), nowMs});
             publishDomainEvent(QStringLiteral("extensions"), {QStringLiteral("catalogue_route_closed")},
                                Json{{"route_id", jsonqt::jstr(update.route)},
@@ -1035,10 +1037,10 @@ void RuntimeIpcV2::onCatalogueUpdated(const ExtensionCatalogue::Update &update)
     if (match == route.pending.end() && !opening) return;
 
     if (!update.reply.ok()) {
-        const QString msg = update.reply.error.message.isEmpty()
+        const QString msg = update.reply.error.message.empty()
             ? QStringLiteral("Catalogue query failed")
-            : update.reply.error.message;
-        const QString code = update.reply.error.code;
+            : QString::fromStdString(update.reply.error.message);
+        const QString code = QString::fromStdString(update.reply.error.code);
         const bool hostDropped = (m_core.m_extensions == nullptr)
             || !m_core.m_extensions->hasCatalogueRoute(update.route);
         if (hostDropped || isFatalCatalogueErrorCode(code)) {
@@ -1079,8 +1081,9 @@ void RuntimeIpcV2::onCatalogueUpdated(const ExtensionCatalogue::Update &update)
         if (!request.replies.isEmpty()) {
             request.finish(update.reply.ok()
                 ? serializeCatalogueResult(update.route, update.serial, *update.reply.value)
-                : makeError(update.reply.error.message.isEmpty() ? QStringLiteral("Catalogue query failed")
-                                                                  : update.reply.error.message, update.reply.error.code));
+                : makeError(update.reply.error.message.empty() ? QStringLiteral("Catalogue query failed")
+                                                               : QString::fromStdString(update.reply.error.message),
+                            QString::fromStdString(update.reply.error.code)));
         }
     }
 
@@ -1138,11 +1141,11 @@ Json RuntimeIpcV2::handleExtensionCatalogueOpen(const Json &args)
     if (!m_core.m_extensions->hasCatalogueRoute(routeId) || !m_catalogueRoutes.contains(routeId)) {
         m_catalogueRoutes.remove(routeId);
         m_closedCatalogueErrors.remove(routeId);
-        const QString msg = (m_openingCatalogueError && !m_openingCatalogueError->message.isEmpty())
-            ? m_openingCatalogueError->message
+        const QString msg = (m_openingCatalogueError && !m_openingCatalogueError->message.empty())
+            ? QString::fromStdString(m_openingCatalogueError->message)
             : QStringLiteral("Catalogue route could not be opened");
-        const QString code = (m_openingCatalogueError && !m_openingCatalogueError->code.isEmpty())
-            ? m_openingCatalogueError->code
+        const QString code = (m_openingCatalogueError && !m_openingCatalogueError->code.empty())
+            ? QString::fromStdString(m_openingCatalogueError->code)
             : QStringLiteral("extension_unavailable");
         return makeError(msg, code);
     }
@@ -1199,8 +1202,8 @@ Json RuntimeIpcV2::requestCataloguePage(const Json &args, ExtensionCatalogue::Qu
     if (browse && !jsonqt::hasField(args, "destination")) browse->destination = route.destination;
     const auto pin = jsonqt::qstr(args, "account_pin").trimmed();
     if (!pin.isEmpty()) {
-        const auto connection = m_core.serviceRouting()->connectionForAccountPin(route.extensionId, pin);
-        if (!connection || (route.lastSession && *connection != route.lastSession->connection.id))
+        const auto connection = m_core.serviceRouting()->connectionForAccountPin(route.extensionId.toStdString(), pin.toStdString());
+        if (!connection || (route.lastSession && *connection != route.lastSession->connection.id.toStdString()))
             return makeError(u"Catalogue account is unavailable"_s, u"needs_sign_in"_s);
     }
     if (!cursor.isEmpty()) {
@@ -1223,8 +1226,8 @@ Json RuntimeIpcV2::requestCataloguePage(const Json &args, ExtensionCatalogue::Qu
         route.initialConsumed = true;
         const auto update = std::exchange(route.cachedInitialUpdate, std::nullopt);
         return update->reply.ok() ? serializeCatalogueResult(routeId, update->serial, *update->reply.value)
-            : makeError(update->reply.error.message.isEmpty() ? u"Catalogue browse failed"_s : update->reply.error.message,
-                        update->reply.error.code);
+            : makeError(update->reply.error.message.empty() ? u"Catalogue browse failed"_s : QString::fromStdString(update->reply.error.message),
+                        QString::fromStdString(update->reply.error.code));
     }
     auto reply = m_core.m_ipc->deferReply();
     if (!reply) {
@@ -1259,9 +1262,9 @@ const Track *RuntimeIpcV2::navigationTrack(const Json &args) const
 {
     const QString occurrence = jsonqt::qstr(args, "occurrence_id");
     if (!m_core.m_player || occurrence.isEmpty()) return nullptr;
-    const int index = m_core.m_player->indexOfOccurrence(occurrence);
+    const int index = m_core.m_player->indexOfOccurrence(occurrence.toStdString());
     if (index < 0) return nullptr;
-    return &m_core.m_player->queue().at(index);
+    return &m_core.m_player->queue().at(static_cast<std::size_t>(index));
 }
 
 Json RuntimeIpcV2::handleTrackEntityDetail(const Json &args)
@@ -1325,9 +1328,9 @@ Json RuntimeIpcV2::handleTrackEntityDetail(const Json &args)
     state.nextSerial = 1;
     state.initialConsumed = true;
     const ExtensionCatalogue::Detail query{{
-        jsonqt::qstr(target, "service"),
-        jsonqt::qstr(target, "item"),
-        jsonqt::qstr(target, "key")}, *kind};
+        jsonqt::qstr(target, "service").toStdString(),
+        jsonqt::qstr(target, "item").toStdString(),
+        jsonqt::qstr(target, "key").toStdString()}, *kind};
     state.pending.push_back({1, query, {}, {[this, routeId, destination, extension = session->extension,
                                              reply = std::move(reply)](Json result) {
         if (jsonqt::hasField(result, "error")) {
@@ -1357,7 +1360,7 @@ Json RuntimeIpcV2::handleExtensionCatalogueDetail(const Json &args)
     }
     const int limit = parseClampedInt(args, QStringLiteral("limit"), 50, 1, 200);
     return requestCataloguePage(args, ExtensionCatalogue::Detail{
-        {service, item, key}, *kind, {}, limit, jsonqt::boolField(args, "refresh")});
+        {service.toStdString(), item.toStdString(), key.toStdString()}, *kind, {}, limit, jsonqt::boolField(args, "refresh")});
 }
 
 Json RuntimeIpcV2::handleExtensionCatalogueClose(const Json &args)
@@ -1428,9 +1431,9 @@ Json RuntimeIpcV2::handleExtensionCatalogueAction(const Json &args)
     sel.session = *it->lastSession;
     sel.index = jsonqt::intField(args, "index", 0);
     sel.subject = {
-        jsonqt::qstr(args, "service"),
-        jsonqt::qstr(args, "item"),
-        jsonqt::qstr(args, "key"),
+        jsonqt::qstr(args, "service").toStdString(),
+        jsonqt::qstr(args, "item").toStdString(),
+        jsonqt::qstr(args, "key").toStdString(),
     };
     sel.revision = jsonqt::hasField(args, "revision")
         ? static_cast<quint64>(std::max<qint64>(0, jsonqt::int64Field(args, "revision", 0)))
@@ -1521,9 +1524,9 @@ Json RuntimeIpcV2::handleExtensionCatalogueDirectAction(const Json &args)
             const Json obj = v.is_object() ? v : Json::object();
             ExtensionCatalogue::DirectActionItem item;
             item.subject = {
-                jsonqt::qstr(obj, "service"),
-                jsonqt::qstr(obj, "item"),
-                jsonqt::qstr(obj, "key"),
+                jsonqt::qstr(obj, "service").toStdString(),
+                jsonqt::qstr(obj, "item").toStdString(),
+                jsonqt::qstr(obj, "key").toStdString(),
             };
             if (jsonqt::hasField(obj, "row")) item.row = jsonqt::intField(obj, "row", -1);
             sel.items.push_back(std::move(item));
@@ -1573,9 +1576,9 @@ Json RuntimeIpcV2::handleExtensionAccountsList(const Json &args)
         extensionId,
         [this, alive, extensionId, reply = std::move(reply)](Async::Result<QVector<ExtensionAccountEntry>> res) mutable {
             if (!res.ok() || !res.value) {
-                reply(makeError(res.error.message.isEmpty() ? QStringLiteral("Failed to list extension accounts")
-                                                            : res.error.message,
-                                res.error.code));
+                reply(makeError(res.error.message.empty() ? QStringLiteral("Failed to list extension accounts")
+                                                          : QString::fromStdString(res.error.message),
+                                QString::fromStdString(res.error.code)));
                 return;
             }
             Json arr = Json::array();
@@ -1627,9 +1630,9 @@ Json RuntimeIpcV2::handleExtensionAccountSwitch(const Json &args)
         extensionId, accountId, label, handle,
         [this, alive, extensionId, accountId, reply = std::move(reply)](Async::Result<Json> res) mutable {
             if (!res.ok() || !res.value) {
-                reply(makeError(res.error.message.isEmpty() ? QStringLiteral("Failed to switch extension account")
-                                                            : res.error.message,
-                                res.error.code));
+                reply(makeError(res.error.message.empty() ? QStringLiteral("Failed to switch extension account")
+                                                          : QString::fromStdString(res.error.message),
+                                QString::fromStdString(res.error.code)));
                 return;
             }
             Json payload = {
@@ -2124,8 +2127,10 @@ Json RuntimeIpcV2::handleExtensionVaultOpen(const Json &args)
     const bool create = jsonqt::boolField(args, "create", false);
     QString rawPassphrase = jsonqt::qstr(args, "passphrase");
     const auto wipeRaw = muzaiten::native::makeScopeGuard([&rawPassphrase] { wipeQString(rawPassphrase); });
-    auto pass = ExtensionSecrets::passphrase(std::move(rawPassphrase));
+    std::string rawPassStd = rawPassphrase.toStdString();
+    const auto wipeStd = muzaiten::native::makeScopeGuard([&rawPassStd] { ExtensionSecrets::wipe(rawPassStd); });
     wipeQString(rawPassphrase);
+    auto pass = ExtensionSecrets::passphrase(std::move(rawPassStd));
     if (!pass) {
         return makeError(QStringLiteral("Enter 1 to 1,024 UTF-8 bytes of valid single-line text."),
                          QStringLiteral("invalid-passphrase"));

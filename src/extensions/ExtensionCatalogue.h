@@ -10,19 +10,11 @@ inline const QString capability = QStringLiteral("catalogue");
 // These values are part of the private Core observation coordinate.
 enum class SubjectKind { Track = 0, Recording = 1, Release = 2, ReleaseGroup = 3,
                          Artist = 4, Work = 5, Playlist = 6, Genre = 7, Link = 8 };
-enum class ReportedScope { Unspecified, Account, Public };
 enum class PrivacyClass { Public, Personal, Private, Unclassified };
 enum class Playability { Unknown, Playable, Unplayable };
 struct Absent {};
 struct Null {};
 template<typename T> using Fact = std::variant<Absent, Null, PrivacyClass, T>;
-
-using Reference = EntityReference;
-struct Source {
-    Reference ref;
-    ReportedScope reportedScope = ReportedScope::Unspecified;
-    bool operator==(const Source &) const = default;
-};
 struct Credit {
     std::optional<Source> artist;
     QString name;
@@ -101,8 +93,8 @@ struct Item {
     }
     [[nodiscard]] bool isBatchWrapper() const
     {
-        return source.ref.key.startsWith(QLatin1String("batch:"))
-            || (listing && listing->source.ref.key.startsWith(QLatin1String("batch:")));
+        return source.ref.key.starts_with("batch:")
+            || (listing && listing->source.ref.key.starts_with("batch:"));
     }
     [[nodiscard]] Playability playability() const
     {
@@ -111,12 +103,12 @@ struct Item {
     [[nodiscard]] bool isDeliverable() const
     {
         return isTrackLike() && !isBatchWrapper() && listing.has_value()
-            && !listing->source.ref.key.isEmpty()
+            && !listing->source.ref.key.empty()
             && listing->playable != Playability::Unplayable;
     }
     [[nodiscard]] QString deliveringKey() const
     {
-        return listing ? listing->source.ref.key : QString{};
+        return listing ? QString::fromStdString(listing->source.ref.key) : QString{};
     }
 };
 

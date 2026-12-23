@@ -10,10 +10,11 @@
 #include "scrobble/ScrobbleDeliveryStore.h"
 #include "scrobble/ScrobbleDestination.h"
 
-#include <QList>
-
+#include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
+#include <vector>
 
 // Uploads the shared local listen history (ListenHistoryStore) to one
 // ListenBrainz-compatible destination and sends it rate-limited "playing now"
@@ -41,12 +42,12 @@ public:
     void post(muzaiten::native::EventLoop::Task fn);
     [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
 
-    QString destinationId() const { return m_destinationId; }
+    std::string destinationId() const { return m_destinationId; }
 
     void setSessionPermit(ScrobblePermit permit);
     void retireInFlight();
-    void configureWithPermit(ScrobblePermit permit, const QString &destinationId, const QString &displayName,
-                             const QString &apiRoot, bool enabled, bool uploadAllowed, const QString &token,
+    void configureWithPermit(ScrobblePermit permit, const std::string &destinationId, const std::string &displayName,
+                             const std::string &apiRoot, bool enabled, bool uploadAllowed, const std::string &token,
                              const StoreFile &history, const ScrobbleDeliveryPath &delivery = {},
                              bool preserveSameRouteInFlight = false, bool credentialPending = false);
 
@@ -54,10 +55,11 @@ public:
     // uploadAllowed=false is the offline buffer: credentials stay configured
     // and history keeps accumulating, but nothing is sent (no listens, no
     // playing-now) until uploads are re-allowed.
-    void configure(const QString &destinationId, const QString &displayName, const QString &apiRoot,
-                   bool enabled, bool uploadAllowed, const QString &token, const StoreFile &history, const ScrobbleDeliveryPath &delivery = {});
+    void configure(const std::string &destinationId, const std::string &displayName, const std::string &apiRoot,
+                   bool enabled, bool uploadAllowed, const std::string &token, const StoreFile &history,
+                   const ScrobbleDeliveryPath &delivery = {});
     void trackStarted(const Track &track);
-    void resumeTrack(const Track &track, qint64 elapsedMs, bool playing);
+    void resumeTrack(const Track &track, std::int64_t elapsedMs, bool playing);
     // Hand a destination the track that is already playing. A destination that
     // was just enabled, added, or brought back online has never heard a
     // trackStarted for it, so without this it stays silent until the next
@@ -75,15 +77,15 @@ public:
     // username. Destination, URL, and token are all explicit so a single
     // instance can test a destination that is not configured yet, or a URL the
     // user has typed but not saved.
-    void validateToken(const QString &destinationId, quint64 requestId, const QString &apiRoot,
-                       const QString &token, ScrobblePermit permit = {});
+    void validateToken(const std::string &destinationId, std::uint64_t requestId, const std::string &apiRoot,
+                       const std::string &token, ScrobblePermit permit = {});
 
     // Every signal names its destination: with several configured, an
     // unattributed failure tells the user nothing about which one to fix.
-    muzaiten::native::Signal<QString, QString> submissionFailed;
-    muzaiten::native::Signal<QString, int, int, int> backlogProcessed;
-    muzaiten::native::Signal<QString, QString> disabledAfterFailures;
-    muzaiten::native::Signal<QString, quint64, ScrobbleTestResult> tokenValidated;
+    muzaiten::native::Signal<std::string, std::string> submissionFailed;
+    muzaiten::native::Signal<std::string, int, int, int> backlogProcessed;
+    muzaiten::native::Signal<std::string, std::string> disabledAfterFailures;
+    muzaiten::native::Signal<std::string, std::uint64_t, ScrobbleTestResult> tokenValidated;
 
 private:
     void submitPendingTrackStartPlayingNow();
@@ -92,47 +94,48 @@ private:
         Listen,
     };
     struct RouteKey {
-        QString destinationId;
-        QString apiRoot;
-        QString token;
-        QString historyPath;
+        std::string destinationId;
+        std::string apiRoot;
+        std::string token;
+        std::string historyPath;
         ScrobbleDeliveryPath deliveryPath;
 
         bool operator==(const RouteKey &other) const = default;
         bool isValid() const
         {
-            return !destinationId.isEmpty() && !apiRoot.isEmpty() && !token.isEmpty();
+            return !destinationId.empty() && !apiRoot.empty() && !token.empty();
         }
-        QString digest() const;
+        std::string digest() const;
     };
     struct CompletedListenOutcome {
-        QStringList submittedIds;
+        std::vector<std::string> submittedIds;
         int settledCount = 0;
         int status = 0;
         bool transportOk = true;
         int transportErrorCode = 0;
         bool hasRateLimitResetIn = false;
-        qint64 rateLimitResetInSecs = 0;
+        std::int64_t rateLimitResetInSecs = 0;
     };
     struct InFlightListen {
         muzaiten::native::HttpClient::RequestId requestId = 0;
         ScrobblePermit permit;
         RouteKey route;
         ScrobbleQueueEpoch queueEpoch;
-        QStringList submittedIds;
+        std::vector<std::string> submittedIds;
         std::optional<CompletedListenOutcome> completed;
         bool ackPersisted = false;
     };
 
     ScrobblePermit m_sessionPermit;
     std::shared_ptr<InFlightListen> m_inFlightListen;
-    QString m_historyPath;
+    std::string m_historyPath;
     ScrobbleDeliveryPath m_deliveryPath;
     RouteKey currentRoute() const;
-    bool matchesPausedRoute(const QString &destinationId, const QString &apiRoot, const QString &trimmedToken,
-                            const StoreFile &history, const ScrobbleDeliveryPath &delivery) const;
-    void applyConfiguration(ScrobblePermit permit, const QString &destinationId, const QString &displayName,
-                            const QString &apiRoot, bool enabled, bool uploadAllowed, const QString &token,
+    bool matchesPausedRoute(const std::string &destinationId, const std::string &apiRoot,
+                            const std::string &trimmedToken, const StoreFile &history,
+                            const ScrobbleDeliveryPath &delivery) const;
+    void applyConfiguration(ScrobblePermit permit, const std::string &destinationId, const std::string &displayName,
+                            const std::string &apiRoot, bool enabled, bool uploadAllowed, const std::string &token,
                             const StoreFile &history, const ScrobbleDeliveryPath &delivery,
                             bool updatePermit, bool preserveSameRouteInFlight, bool credentialPending);
     void settleCompletedListen();
@@ -145,18 +148,20 @@ private:
     bool canUpload() const;
     void submitPlayingNow(const Track &track);
     void submitPlayingNowForTrackStart(const Track &track);
-    bool submitPayload(const muzaiten::native::Json &payload, SubmissionKind kind, const QStringList &submittedIds = {},
+    bool submitPayload(const muzaiten::native::Json &payload, SubmissionKind kind,
+                       const std::vector<std::string> &submittedIds = {},
                        ScrobbleQueueEpoch submittedEpoch = {});
-    muzaiten::native::Json listenObject(const Track &track, qint64 listenedAt) const;
+    muzaiten::native::Json listenObject(const Track &track, std::int64_t listenedAt) const;
     muzaiten::native::Json metadataObject(const Track &track) const;
     muzaiten::native::Json additionalInfoObject(const Track &track) const;
     bool hasMinimumMetadata(const Track &track, bool warn = true) const;
     void handleSubmissionFinished(const muzaiten::native::HttpResponse &response, SubmissionKind kind,
-                                  QStringList submittedIds);
+                                  std::vector<std::string> submittedIds);
     // Reads a validate-token reply. A status of 0 means no answer arrived, which
     // is an outcome of its own rather than a verdict on the token.
-    static ScrobbleTestResult testResult(int status, const QString &errorString, const muzaiten::native::Json &body);
-    void disableScrobbling(const QString &message);
+    static ScrobbleTestResult testResult(int status, const std::string &errorString,
+                                         const muzaiten::native::Json &body);
+    void disableScrobbling(const std::string &message);
 
     muzaiten::native::EventLoop *m_loop = nullptr;
     muzaiten::native::AliveGuard m_alive;
@@ -165,21 +170,21 @@ private:
     muzaiten::native::NativeTimer m_pendingAckRetryTimer;
     muzaiten::native::NativeTimer m_trackStartPlayingNowTimer;
     ScrobbleQueue m_history;
-    QString m_destinationId;
-    QString m_displayName;
-    QString m_apiRoot;
+    std::string m_destinationId;
+    std::string m_displayName;
+    std::string m_apiRoot;
     bool m_enabled = false;
     bool m_uploadAllowed = true;
     bool m_hasHadActiveRoute = false;
-    QString m_token;
+    std::string m_token;
     Track m_currentTrack;
     bool m_hasCurrentTrack = false;
     bool m_playing = false;
     bool m_listenSubmissionInFlight = false;
-    qint64 m_lastPlayingNowSecs = 0;
+    std::int64_t m_lastPlayingNowSecs = 0;
     // Path of the track this destination last announced as playing now, so an
     // announcement is made once per track rather than once per settings save.
-    QString m_announcedPlayingNowPath;
+    std::string m_announcedPlayingNowPath;
     Track m_pendingTrackStartPlayingNow;
     bool m_hasPendingTrackStartPlayingNow = false;
     int m_consecutiveFailures = 0;

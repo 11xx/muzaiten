@@ -3,7 +3,7 @@
 #include "app/AppPaths.h"
 #include "app/StoreGeneration.h"
 #include "authority/AuthorityClient.h"
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "domain/CoreStore.h"
 #include "domain/DomainCommands.h"
 #include "domain/DomainCoordinator.h"

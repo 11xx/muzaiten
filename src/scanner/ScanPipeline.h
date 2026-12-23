@@ -3,18 +3,14 @@
 #include "core/ScanFile.h"
 #include "core/Track.h"
 #include "core/TrackFingerprint.h"
+#include "domain/FilePlacements.h"
 #include "domain/binding/FileContentProof.h"
 #include "native/Signal.h"
 #include "scanner/DirectoryExclusion.h"
 #include "scanner/DirectoryWalker.h"
-#include "domain/FilePlacements.h"
-
-#include <QHash>
-#include <QString>
-#include <QStringList>
-#include <QVector>
 
 #include <atomic>
+#include <cstdint>
 #include <expected>
 #include <functional>
 #include <memory>
@@ -46,8 +42,8 @@ public:
         Profile profile = Profile::Balanced;
         std::vector<std::string> excludedDirectories = muzaiten::scanner::defaultExcludedDirectories();
         std::shared_ptr<ScanDelivery> delivery;
-        std::function<std::expected<QHash<QString, TrackFingerprint>, QString>()> loadFingerprints;
-        std::function<std::expected<PlacementMap, QString>()> loadFilePlacements;
+        std::function<std::expected<std::unordered_map<std::string, TrackFingerprint>, std::string>()> loadFingerprints;
+        std::function<std::expected<PlacementMap, std::string>()> loadFilePlacements;
         struct ObservePlacements {
             muzaiten::domain::FileScanToken token;
             std::function<void(muzaiten::domain::binding::PlacementWalk)> completed;
@@ -56,16 +52,16 @@ public:
         std::optional<ObservePlacements> observePlacements;
     };
 
-    ScanPipeline(QString rootPath, int scanRootId,
-                 QHash<QString, TrackFingerprint> fingerprints,
+    ScanPipeline(std::string rootPath, int scanRootId,
+                 std::unordered_map<std::string, TrackFingerprint> fingerprints,
                  Options options);
 
-    ScanPipeline(QString rootHint, QStringList fillPaths,
+    ScanPipeline(std::string rootHint, std::vector<std::string> fillPaths,
                  Options options);
 
     using FileReadList = std::vector<muzaiten::domain::PendingFileRead>;
-    using PlacementLoader = std::function<std::expected<PlacementMap, QString>()>;
-    using FileReadLoader = std::function<std::expected<FileReadList, QString>(const std::vector<std::string> &)>;
+    using PlacementLoader = std::function<std::expected<PlacementMap, std::string>()>;
+    using FileReadLoader = std::function<std::expected<FileReadList, std::string>(const std::vector<std::string> &)>;
     void selectFilePlacements(PlacementLoader placements, FileReadLoader foreground);
     void selectPlacementObserver(std::function<std::optional<Options::ObservePlacements>()> observer)
     {
@@ -81,43 +77,43 @@ public:
 
     [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
 
-    muzaiten::native::Signal<QVector<Track>> enumeratedReady;
-    muzaiten::native::Signal<QVector<Track>> batchReady;
+    muzaiten::native::Signal<std::vector<Track>> enumeratedReady;
+    muzaiten::native::Signal<std::vector<Track>> batchReady;
     muzaiten::native::Signal<> fileScanStarted;
     muzaiten::native::Signal<ScanFileChanges> filePlacementsReady;
     muzaiten::native::Signal<muzaiten::domain::PendingFileRead, std::optional<ScanReadWitness>,
                              std::shared_ptr<const Track>,
                              std::shared_ptr<const muzaiten::domain::binding::FileContentProof>,
                              std::optional<muzaiten::domain::binding::RootIdentity>> fileReadReady;
-    muzaiten::native::Signal<qint64, qint64, qint64, QString> progress;
-    muzaiten::native::Signal<QStringList> missingReady;
-    muzaiten::native::Signal<QStringList> presentReady;
-    muzaiten::native::Signal<QString, bool> enumerationIncomplete;
-    muzaiten::native::Signal<QString> fingerprintsUnavailable;
-    muzaiten::native::Signal<qint64, qint64, qint64, bool> finished;
+    muzaiten::native::Signal<std::int64_t, std::int64_t, std::int64_t, std::string> progress;
+    muzaiten::native::Signal<std::vector<std::string>> missingReady;
+    muzaiten::native::Signal<std::vector<std::string>> presentReady;
+    muzaiten::native::Signal<std::string, bool> enumerationIncomplete;
+    muzaiten::native::Signal<std::string> fingerprintsUnavailable;
+    muzaiten::native::Signal<std::int64_t, std::int64_t, std::int64_t, bool> finished;
 
 private:
     enum class Mode { Scan, Fill };
 
     void runScan();
     void runFill();
-    qint64 deliverFilePlacements(std::string_view root, std::vector<DirectoryWalker::Found> &found,
+    std::int64_t deliverFilePlacements(std::string_view root, std::vector<DirectoryWalker::Found> &found,
         PlacementMap &unseen, bool incomplete, std::vector<std::string> &foreground,
         muzaiten::domain::binding::PlacementWalk *walk);
-    qint64 processFileReads(FileReadList &files, qint64 enumerated = 0, qint64 overallTotal = 0,
-        qint64 baseProcessed = 0, const QString &phase = {});
+    std::int64_t processFileReads(FileReadList &files, std::int64_t enumerated = 0, std::int64_t overallTotal = 0,
+        std::int64_t baseProcessed = 0, const std::string &phase = {});
     FileReadLoader m_fileReads;
     std::shared_ptr<std::atomic_uint64_t> m_contentBudget;
     std::function<std::optional<Options::ObservePlacements>()> m_placementObserver;
-    qint64 processPaths(const std::vector<std::string> &paths, qint64 enumerated, const QString &phase);
+    std::int64_t processPaths(const std::vector<std::string> &paths, std::int64_t enumerated, const std::string &phase);
     bool acquireDelivery();
     bool drainDelivery();
 
     Mode m_mode = Mode::Scan;
-    QString m_rootPath;
+    std::string m_rootPath;
     int m_scanRootId = 0;
-    QHash<QString, TrackFingerprint> m_fingerprints;
-    QStringList m_fillPaths;
+    std::unordered_map<std::string, TrackFingerprint> m_fingerprints;
+    std::vector<std::string> m_fillPaths;
     Options m_options;
     std::atomic_bool m_cancel = false;
     muzaiten::native::AliveGuard m_alive;

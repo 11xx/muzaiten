@@ -3,23 +3,24 @@
 #include <linux/openat2.h>
 #include <sys/syscall.h>
 #include "core/MediaRef.h"
-#include "core/ScanReadWitness.h"
-
 #include "core/Rating.h"
+#include "core/ScanReadWitness.h"
 #include "domain/RatingPublicationProof.h"
-#include "scanner/TagRating.h"
+#include "native/Utf8.h"
 #include "scanner/FileRatingContainer.h"
-
-#include <QStringList>
+#include "scanner/TagRating.h"
 
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <cstdint>
 #include <fcntl.h>
 #include <filesystem>
+#include <initializer_list>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
@@ -49,19 +50,19 @@
 
 namespace {
 
-QString toQString(const TagLib::String &value)
+std::string toUtf8(const TagLib::String &value)
 {
-    return QString::fromStdString(value.to8Bit(true));
+    return value.to8Bit(true);
 }
 
-QString firstProperty(const TagLib::PropertyMap &properties, const QStringList &keys)
+std::string firstProperty(const TagLib::PropertyMap &properties, std::initializer_list<std::string_view> keys)
 {
-    for (const QString &key : keys) {
-        const TagLib::String tagKey(key.toStdString(), TagLib::String::UTF8);
+    for (const std::string_view key : keys) {
+        const TagLib::String tagKey(std::string(key), TagLib::String::UTF8);
         const auto values = properties[tagKey];
         if (!values.isEmpty()) {
-            const QString value = toQString(values.front()).trimmed();
-            if (!value.isEmpty()) {
+            const std::string value = muzaiten::native::trimUnicode(toUtf8(values.front()));
+            if (!value.empty()) {
                 return value;
             }
         }
@@ -69,65 +70,76 @@ QString firstProperty(const TagLib::PropertyMap &properties, const QStringList &
     return {};
 }
 
-QString joinProperty(const TagLib::PropertyMap &properties, const QStringList &keys,
-                     const QString &separator = QStringLiteral("; "))
+std::string joinProperty(const TagLib::PropertyMap &properties, std::initializer_list<std::string_view> keys,
+                         std::string_view separator = "; ")
 {
-    for (const QString &key : keys) {
-        const TagLib::String tagKey(key.toStdString(), TagLib::String::UTF8);
+    for (const std::string_view key : keys) {
+        const TagLib::String tagKey(std::string(key), TagLib::String::UTF8);
         const auto values = properties[tagKey];
-        QStringList nonEmpty;
+        std::string joined;
+        bool any = false;
         for (const auto &entry : values) {
-            const QString text = toQString(entry).trimmed();
-            if (!text.isEmpty()) nonEmpty.append(text);
+            const std::string text = muzaiten::native::trimUnicode(toUtf8(entry));
+            if (!text.empty()) {
+                if (any) joined.append(separator);
+                joined.append(text);
+                any = true;
+            }
         }
-        if (!nonEmpty.isEmpty()) return nonEmpty.join(separator);
+        if (any) return joined;
     }
     return {};
 }
 
-int firstIntProperty(const TagLib::PropertyMap &properties, const QStringList &keys)
+int parseIntStrict(std::string_view value)
 {
-    const QString value = firstProperty(properties, keys);
-    bool ok = false;
-    const int parsed = value.toInt(&ok);
-    return ok ? parsed : 0;
+    int parsed = 0;
+    const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+    return (ec == std::errc() && ptr == value.data() + value.size()) ? parsed : 0;
 }
 
-int firstTrackPart(const TagLib::PropertyMap &properties, const QStringList &keys)
+int firstIntProperty(const TagLib::PropertyMap &properties, std::initializer_list<std::string_view> keys)
 {
-    const QString value = firstProperty(properties, keys);
-    const QString first = value.section(QLatin1Char('/'), 0, 0);
-    bool ok = false;
-    const int parsed = first.toInt(&ok);
-    return ok ? parsed : 0;
+    return parseIntStrict(firstProperty(properties, keys));
+}
+
+int firstTrackPart(const TagLib::PropertyMap &properties, std::initializer_list<std::string_view> keys)
+{
+    const std::string value = firstProperty(properties, keys);
+    const std::size_t slash = value.find('/');
+    const std::string_view first = slash == std::string::npos
+        ? std::string_view(value)
+        : std::string_view(value).substr(0, slash);
+    return parseIntStrict(muzaiten::native::trim(first));
 }
 
 void applyProperties(Track &track, const TagLib::PropertyMap &properties)
 {
     track.albumArtistName = joinProperty(properties, {
-        QStringLiteral("ALBUMARTIST"),
-        QStringLiteral("ALBUM ARTIST"),
-        QStringLiteral("ALBUM_ARTIST"),
+        "ALBUMARTIST",
+        "ALBUM ARTIST",
+        "ALBUM_ARTIST",
     });
-    if (track.albumArtistName.isEmpty()) {
+    if (track.albumArtistName.empty()) {
         track.albumArtistName = track.artistName;
     }
 
     // Sort/reading names (often romaji/kana for non-Latin titles via MusicBrainz).
     // Combine the standard *SORT tag with the Classical Extras "*SORTEN" variant
-    // (a latin/romaji transliteration) when present — both feed search recall.
-    const auto sortName = [&](const QString &key) {
-        const QString primary = firstProperty(properties, {key});
-        const QString latin = firstProperty(properties, {key + QStringLiteral("EN")});
-        if (latin.isEmpty() || latin == primary) {
+    // (a latin/romaji transliteration) when present; both feed search recall.
+    const auto sortName = [&](std::string_view key) {
+        const std::string primary = firstProperty(properties, {key});
+        const std::string latinKey = std::string(key) + "EN";
+        const std::string latin = firstProperty(properties, {latinKey});
+        if (latin.empty() || latin == primary) {
             return primary;
         }
-        return primary.isEmpty() ? latin : primary + QLatin1Char(' ') + latin;
+        return primary.empty() ? latin : primary + ' ' + latin;
     };
-    track.titleSort       = sortName(QStringLiteral("TITLESORT"));
-    track.artistSort      = sortName(QStringLiteral("ARTISTSORT"));
-    track.albumArtistSort = sortName(QStringLiteral("ALBUMARTISTSORT"));
-    track.albumSort       = sortName(QStringLiteral("ALBUMSORT"));
+    track.titleSort       = sortName("TITLESORT");
+    track.artistSort      = sortName("ARTISTSORT");
+    track.albumArtistSort = sortName("ALBUMARTISTSORT");
+    track.albumSort       = sortName("ALBUMSORT");
 
     const TagRatingReadResult rating = readRating(properties);
     if (rating.rating0To100 >= 0) {
@@ -135,31 +147,31 @@ void applyProperties(Track &track, const TagLib::PropertyMap &properties)
         track.ratingSource = rating.source;
     }
 
-    track.trackNumber = track.trackNumber == 0 ? firstTrackPart(properties, {QStringLiteral("TRACKNUMBER"), QStringLiteral("TRACK")}) : track.trackNumber;
-    track.trackTotal = firstIntProperty(properties, {QStringLiteral("TRACKTOTAL"), QStringLiteral("TOTALTRACKS")});
-    track.discNumber = firstTrackPart(properties, {QStringLiteral("DISCNUMBER"), QStringLiteral("DISC")});
-    track.discTotal = firstIntProperty(properties, {QStringLiteral("DISCTOTAL"), QStringLiteral("TOTALDISCS")});
-    track.originalDate = firstProperty(properties, {QStringLiteral("ORIGINALDATE"), QStringLiteral("ORIGINALYEAR")});
+    track.trackNumber = track.trackNumber == 0 ? firstTrackPart(properties, {"TRACKNUMBER", "TRACK"}) : track.trackNumber;
+    track.trackTotal = firstIntProperty(properties, {"TRACKTOTAL", "TOTALTRACKS"});
+    track.discNumber = firstTrackPart(properties, {"DISCNUMBER", "DISC"});
+    track.discTotal = firstIntProperty(properties, {"DISCTOTAL", "TOTALDISCS"});
+    track.originalDate = firstProperty(properties, {"ORIGINALDATE", "ORIGINALYEAR"});
 
-    track.musicBrainz.artistId = firstProperty(properties, {QStringLiteral("MUSICBRAINZ_ARTISTID")});
-    track.musicBrainz.albumArtistId = firstProperty(properties, {QStringLiteral("MUSICBRAINZ_ALBUMARTISTID")});
-    track.musicBrainz.releaseId = firstProperty(properties, {QStringLiteral("MUSICBRAINZ_ALBUMID"), QStringLiteral("MUSICBRAINZ_RELEASEID")});
-    track.musicBrainz.releaseGroupId = firstProperty(properties, {QStringLiteral("MUSICBRAINZ_RELEASEGROUPID")});
-    track.musicBrainz.recordingId = firstProperty(properties, {QStringLiteral("MUSICBRAINZ_TRACKID"), QStringLiteral("MUSICBRAINZ_RECORDINGID")});
-    track.musicBrainz.trackId = firstProperty(properties, {QStringLiteral("MUSICBRAINZ_RELEASETRACKID")});
-    track.musicBrainz.workId = firstProperty(properties, {QStringLiteral("MUSICBRAINZ_WORKID")});
+    track.musicBrainz.artistId = firstProperty(properties, {"MUSICBRAINZ_ARTISTID"});
+    track.musicBrainz.albumArtistId = firstProperty(properties, {"MUSICBRAINZ_ALBUMARTISTID"});
+    track.musicBrainz.releaseId = firstProperty(properties, {"MUSICBRAINZ_ALBUMID", "MUSICBRAINZ_RELEASEID"});
+    track.musicBrainz.releaseGroupId = firstProperty(properties, {"MUSICBRAINZ_RELEASEGROUPID"});
+    track.musicBrainz.recordingId = firstProperty(properties, {"MUSICBRAINZ_TRACKID", "MUSICBRAINZ_RECORDINGID"});
+    track.musicBrainz.trackId = firstProperty(properties, {"MUSICBRAINZ_RELEASETRACKID"});
+    track.musicBrainz.workId = firstProperty(properties, {"MUSICBRAINZ_WORKID"});
 
-    if (track.title.isEmpty()) {
-        const qsizetype dot = track.filename.lastIndexOf(QLatin1Char('.'));
-        track.title = dot >= 0 ? track.filename.left(dot) : track.filename;
+    if (track.title.empty()) {
+        const std::size_t dot = track.filename.rfind('.');
+        track.title = dot != std::string::npos ? track.filename.substr(0, dot) : track.filename;
     }
-    if (track.albumTitle.isEmpty()) {
-        track.albumTitle = QStringLiteral("[unknown album]");
+    if (track.albumTitle.empty()) {
+        track.albumTitle = "[unknown album]";
     }
-    if (track.artistName.isEmpty()) {
-        track.artistName = QStringLiteral("[unknown artist]");
+    if (track.artistName.empty()) {
+        track.artistName = "[unknown artist]";
     }
-    if (track.albumArtistName.isEmpty()) {
+    if (track.albumArtistName.empty()) {
         track.albumArtistName = track.artistName;
     }
 }
@@ -172,35 +184,35 @@ void applyProperties(Track &track, const TagLib::PropertyMap &properties)
 // Formats whose extension is the codec fall through to the suffix. DSDIFF is
 // reported as `dff` for both of its extensions, because DSD detection tests the
 // codec and `.dsdiff` would otherwise not be recognized as DSD at all.
-QString readCodec(const TagLib::AudioProperties *audio, const QString &suffix)
+std::string readCodec(const TagLib::AudioProperties *audio, const std::string &suffix)
 {
     if (audio == nullptr) {
         return suffix;
     }
     if (dynamic_cast<const TagLib::Vorbis::Properties *>(audio) != nullptr) {
-        return QStringLiteral("vorbis");
+        return "vorbis";
     }
     if (dynamic_cast<const TagLib::Ogg::Opus::Properties *>(audio) != nullptr) {
-        return QStringLiteral("opus");
+        return "opus";
     }
     if (dynamic_cast<const TagLib::Ogg::Speex::Properties *>(audio) != nullptr) {
-        return QStringLiteral("speex");
+        return "speex";
     }
     if (dynamic_cast<const TagLib::FLAC::Properties *>(audio) != nullptr) {
-        return QStringLiteral("flac");
+        return "flac";
     }
     if (const auto *p = dynamic_cast<const TagLib::MP4::Properties *>(audio)) {
         switch (p->codec()) {
         case TagLib::MP4::Properties::ALAC:
-            return QStringLiteral("alac");
+            return "alac";
         case TagLib::MP4::Properties::AAC:
-            return QStringLiteral("aac");
+            return "aac";
         default:
             return suffix;
         }
     }
     if (dynamic_cast<const TagLib::DSDIFF::Properties *>(audio) != nullptr) {
-        return QStringLiteral("dff");
+        return "dff";
     }
     return suffix;
 }
@@ -245,20 +257,20 @@ int readBitsPerSample(const TagLib::AudioProperties *audio)
 
 // Per-thread path of the read in progress, so the TagLib debug listener can
 // attribute warnings (which fire synchronously on this thread) to the file.
-thread_local QString g_currentScanFile;
+thread_local std::string g_currentScanFile;
 
 struct ActiveScanFile {
-    explicit ActiveScanFile(const QString &path) { g_currentScanFile = path; }
+    explicit ActiveScanFile(const std::string &path) { g_currentScanFile = path; }
     ~ActiveScanFile() { g_currentScanFile.clear(); }
 };
 
 // Read-only TagLib stream pinned to an open descriptor with bounded I/O and allocation.
 class BoundedFdStream final : public TagLib::IOStream {
 public:
-    BoundedFdStream(int fd, const QByteArray &name, TagLib::offset_t size, std::uint64_t maxBytesRead)
+    BoundedFdStream(int fd, const std::string &name, TagLib::offset_t size, std::uint64_t maxBytesRead)
         : m_fd(fd), m_name(name), m_size(size), m_maxBytesRead(maxBytesRead) {}
 
-    TagLib::FileName name() const override { return m_name.constData(); }
+    TagLib::FileName name() const override { return m_name.c_str(); }
 
     TagLib::ByteVector readBlock(size_t length) override
     {
@@ -318,7 +330,7 @@ public:
 
 private:
     int m_fd = -1;
-    const QByteArray &m_name;
+    const std::string &m_name;
     TagLib::offset_t m_size = 0;
     TagLib::offset_t m_pos = 0;
     std::uint64_t m_bytesRead = 0;
@@ -394,22 +406,21 @@ bool hasBoundedFlacMarker(int fd, std::int64_t fileSize, int &ioError)
 
 } // namespace
 
-QString TagReader::currentScanFile()
+std::string TagReader::currentScanFile()
 {
     return g_currentScanFile;
 }
 
-Track TagReader::read(const QString &path, MetadataBlob::FullMetadata *fullMetadata) const
+Track TagReader::read(const std::string &path, MetadataBlob::FullMetadata *fullMetadata) const
 {
     if (isExtensionMedia(path)) {
         Track track;
         track.path = path;
-        track.scanError = QStringLiteral("Extension media has no local file tags");
+        track.scanError = "Extension media has no local file tags";
         return track;
     }
     const ActiveScanFile active(path);
-    const QByteArray localPath = path.toUtf8();
-    TagLib::FileStream stream(localPath.constData(), /*openReadOnly=*/true);
+    TagLib::FileStream stream(path.c_str(), /*openReadOnly=*/true);
     return readStream(path, stream, fullMetadata);
 }
 
@@ -418,16 +429,14 @@ std::optional<ScanReadWitness> TagReader::readObserved(const std::string &native
     bool rejectSymlinkAncestors, bool *inconclusive) const
 {
     if (inconclusive) *inconclusive = false;
-    const QByteArray native(nativePath.data(), static_cast<qsizetype>(nativePath.size()));
-    const auto path = QString::fromUtf8(native);
-    if (path.toUtf8() != native || isExtensionMedia(path)) return {};
+    if (!muzaiten::native::isValidUtf8(nativePath) || isExtensionMedia(nativePath)) return {};
     const auto selected = scanPathWitness(nativePath);
     if (!selected || selected->signature != expected) return {};
     constexpr auto flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
     const open_how how{flags, 0, RESOLVE_NO_SYMLINKS};
     const int fd = rejectSymlinkAncestors
-        ? static_cast<int>(syscall(SYS_openat2, AT_FDCWD, native.constData(), &how, sizeof how))
-        : open(native.constData(), flags);
+        ? static_cast<int>(syscall(SYS_openat2, AT_FDCWD, nativePath.c_str(), &how, sizeof how))
+        : open(nativePath.c_str(), flags);
     if (fd < 0) {
         if (inconclusive && (errno == EIO || errno == ESTALE || errno == ENOMEM
                 || errno == EMFILE || errno == ENFILE || errno == EAGAIN))
@@ -452,22 +461,20 @@ std::optional<ScanReadWitness> TagReader::readObserved(const std::string &native
 
     const std::string pathFileName = std::filesystem::path(nativePath).filename().string();
     const std::size_t suffixDot = pathFileName.rfind('.');
-    const QString suffix = (suffixDot != std::string::npos)
-        ? QString::fromUtf8(pathFileName.data() + suffixDot + 1,
-                            static_cast<qsizetype>(pathFileName.size() - suffixDot - 1))
-              .toLower()
-        : QString();
-    if (suffix == QLatin1String("flac")) {
+    const std::string suffix = (suffixDot != std::string::npos)
+        ? muzaiten::native::toLowerAscii(std::string_view(pathFileName).substr(suffixDot + 1))
+        : std::string();
+    if (suffix == "flac") {
         int probeIoErr = 0;
         if (!hasBoundedFlacMarker(fd, before->signature.size, probeIoErr)) {
             if (inconclusive && isTransientIoError(probeIoErr))
                 *inconclusive = true;
             metadata = {};
             track = {};
-            track.path = path;
+            track.path = nativePath;
             track.scanError = probeIoErr != 0
-                ? QStringLiteral("FLAC header read failed")
-                : QStringLiteral("No FLAC stream marker within header budget");
+                ? "FLAC header read failed"
+                : "No FLAC stream marker within header budget";
             return {};
         }
     }
@@ -476,31 +483,31 @@ std::optional<ScanReadWitness> TagReader::readObserved(const std::string &native
     // the pinned descriptor directly under a bounded I/O and allocation budget.
     constexpr std::uint64_t maxTagLibReadBytes = 24ull * 1024 * 1024;
     {
-        const ActiveScanFile active(path);
-        BoundedFdStream stream(fd, native, before->signature.size, maxTagLibReadBytes);
+        const ActiveScanFile active(nativePath);
+        BoundedFdStream stream(fd, nativePath, before->signature.size, maxTagLibReadBytes);
         metadata = {};
-        track = readStream(path, stream, &metadata, &before->signature);
+        track = readStream(nativePath, stream, &metadata, &before->signature);
         if (stream.ioError() != 0) {
             if (inconclusive && isTransientIoError(stream.ioError()))
                 *inconclusive = true;
-            track.scanError = QStringLiteral("Media tag read failed");
+            track.scanError = "Media tag read failed";
             return {};
         }
         if (stream.budgetExhausted()) {
-            track.scanError = QStringLiteral("Media header exceeds read budget");
+            track.scanError = "Media header exceeds read budget";
             return {};
         }
     }
-    if (!track.scanError.isEmpty()) return {};
+    if (!track.scanError.empty()) return {};
     using ProbeResult = muzaiten::domain::RatingPublicationProof::AudioFrameProbeResult;
     const auto probe = muzaiten::domain::RatingPublicationProof::probeDecodableAudioFrame(
         fd, pathFileName.c_str());
     if (probe != ProbeResult::Decodable) {
         if (probe == ProbeResult::Inconclusive) {
             if (inconclusive) *inconclusive = true;
-            track.scanError = QStringLiteral("Audio frame probe inconclusive");
+            track.scanError = "Audio frame probe inconclusive";
         } else {
-            track.scanError = QStringLiteral("No decodable audio frames");
+            track.scanError = "No decodable audio frames";
         }
         return {};
     }
@@ -543,12 +550,10 @@ std::optional<ScanReadWitness> TagReader::readObserved(const std::string &native
     return before;
 }
 
-Track TagReader::readStream(const QString &path, TagLib::IOStream &stream, MetadataBlob::FullMetadata *fullMetadata,
+Track TagReader::readStream(const std::string &path, TagLib::IOStream &stream, MetadataBlob::FullMetadata *fullMetadata,
     const ScanFileSignature *signature) const
 {
-    const QByteArray pathUtf8 = path.toUtf8();
-    const std::filesystem::path rawPath(
-        std::string(pathUtf8.constData(), static_cast<std::size_t>(pathUtf8.size())));
+    const std::filesystem::path rawPath(path);
     std::error_code absEc;
     const std::filesystem::path absPath = std::filesystem::absolute(rawPath, absEc);
     const std::filesystem::path &effectivePath = absEc ? rawPath : absPath;
@@ -557,46 +562,44 @@ Track TagReader::readStream(const QString &path, TagLib::IOStream &stream, Metad
     const std::string fileNameStr = effectivePath.filename().string();
 
     Track track;
-    track.path = QString::fromUtf8(absStr.data(), static_cast<qsizetype>(absStr.size()));
-    track.parentDir = QString::fromUtf8(parentStr.data(), static_cast<qsizetype>(parentStr.size()));
-    track.filename = QString::fromUtf8(fileNameStr.data(), static_cast<qsizetype>(fileNameStr.size()));
+    track.path = absStr;
+    track.parentDir = parentStr;
+    track.filename = fileNameStr;
     if (signature) {
         track.fileSize = signature->size;
         track.fileMtime = signature->mtimeSeconds;
     } else {
         struct stat st{};
         if (::stat(absStr.c_str(), &st) == 0) {
-            track.fileSize = static_cast<qint64>(st.st_size);
-            track.fileMtime = static_cast<qint64>(st.st_mtim.tv_sec);
+            track.fileSize = static_cast<std::int64_t>(st.st_size);
+            track.fileMtime = static_cast<std::int64_t>(st.st_mtim.tv_sec);
         }
     }
     TagLib::FileRef file(&stream, /*readAudioProperties=*/true);
     if (file.isNull()) {
-        track.scanError = QStringLiteral("TagLib could not open file");
+        track.scanError = "TagLib could not open file";
         return track;
     }
 
     const std::size_t dot = fileNameStr.rfind('.');
-    const QString suffix = (dot != std::string::npos)
-        ? QString::fromUtf8(fileNameStr.data() + dot + 1,
-                            static_cast<qsizetype>(fileNameStr.size() - dot - 1))
-              .toLower()
-        : QString();
+    const std::string suffix = (dot != std::string::npos)
+        ? muzaiten::native::toLowerAscii(std::string_view(fileNameStr).substr(dot + 1))
+        : std::string();
     const TagLib::AudioProperties *audio = file.audioProperties();
     const TagLib::Tag *tagSource = file.tag();
     TagLib::File *propertySource = file.file();
 
     const TagLib::PropertyMap properties = propertySource->properties();
     if (const TagLib::Tag *tag = tagSource) {
-        track.title = toQString(tag->title());
-        track.artistName = joinProperty(properties, {QStringLiteral("ARTIST")});
-        if (track.artistName.isEmpty()) {
-            track.artistName = toQString(tag->artist());
+        track.title = toUtf8(tag->title());
+        track.artistName = joinProperty(properties, {"ARTIST"});
+        if (track.artistName.empty()) {
+            track.artistName = toUtf8(tag->artist());
         }
-        track.albumTitle = toQString(tag->album());
-        track.date = firstProperty(properties, {QStringLiteral("DATE")});
-        if (track.date.isEmpty() && tag->year() > 0) {
-            track.date = QString::number(tag->year());
+        track.albumTitle = toUtf8(tag->album());
+        track.date = firstProperty(properties, {"DATE"});
+        if (track.date.empty() && tag->year() > 0) {
+            track.date = std::to_string(tag->year());
         }
         track.trackNumber = static_cast<int>(tag->track());
     }
@@ -609,12 +612,12 @@ Track TagReader::readStream(const QString &path, TagLib::IOStream &stream, Metad
     // Ogg container, among others. A sample rate and a channel count are what
     // actually distinguish audio from a file that merely has the right name.
     if (audio == nullptr || (audio->sampleRate() <= 0 && audio->channels() <= 0)) {
-        track.scanError = QStringLiteral("No audio stream");
+        track.scanError = "No audio stream";
     }
 
     if (audio != nullptr) {
         const int bitDepth = readBitsPerSample(audio);
-        track.durationMs = static_cast<qint64>(audio->lengthInMilliseconds());
+        track.durationMs = static_cast<std::int64_t>(audio->lengthInMilliseconds());
         track.bitrateKbps = audio->bitrate();
         track.sampleRateHz = audio->sampleRate();
         track.channels = audio->channels();
@@ -633,11 +636,11 @@ Track TagReader::readStream(const QString &path, TagLib::IOStream &stream, Metad
             std::vector<std::string> values;
             values.reserve(it->second.size());
             for (const auto &value : it->second) {
-                values.push_back(toQString(value).toStdString());
+                values.push_back(toUtf8(value));
             }
-            fullMetadata->tags[toQString(it->first).toStdString()] = std::move(values);
+            fullMetadata->tags[toUtf8(it->first)] = std::move(values);
         }
-        fullMetadata->codec = track.codec.toStdString();
+        fullMetadata->codec = track.codec;
     }
     applyProperties(track, properties);
     return track;
@@ -645,18 +648,17 @@ Track TagReader::readStream(const QString &path, TagLib::IOStream &stream, Metad
 
 void TagReader::applyCapturedTags(Track &track, const MetadataBlob::FullMetadata &capture)
 {
-    const auto summary = MetadataBlob::summarizeCaptured(capture, track.filename.toStdString());
-    const auto q = [](const std::string &s) { return QString::fromStdString(s); };
-    track.title = q(summary.title);
-    track.artistName = q(summary.artistName);
-    track.albumArtistName = q(summary.albumArtistName);
-    track.albumTitle = q(summary.albumTitle);
-    track.titleSort = q(summary.titleSort);
-    track.artistSort = q(summary.artistSort);
-    track.albumArtistSort = q(summary.albumArtistSort);
-    track.albumSort = q(summary.albumSort);
-    track.date = q(summary.date);
-    track.originalDate = q(summary.originalDate);
+    const auto summary = MetadataBlob::summarizeCaptured(capture, track.filename);
+    track.title = summary.title;
+    track.artistName = summary.artistName;
+    track.albumArtistName = summary.albumArtistName;
+    track.albumTitle = summary.albumTitle;
+    track.titleSort = summary.titleSort;
+    track.artistSort = summary.artistSort;
+    track.albumArtistSort = summary.albumArtistSort;
+    track.albumSort = summary.albumSort;
+    track.date = summary.date;
+    track.originalDate = summary.originalDate;
     track.trackNumber = summary.trackNumber;
     track.trackTotal = summary.trackTotal;
     track.discNumber = summary.discNumber;
@@ -665,17 +667,17 @@ void TagReader::applyCapturedTags(Track &track, const MetadataBlob::FullMetadata
     track.bitrateKbps = summary.bitrateKbps;
     track.channels = summary.channels;
     track.bitDepth = summary.bitDepth;
-    if (!summary.codec.empty()) track.codec = q(summary.codec);
+    if (!summary.codec.empty()) track.codec = summary.codec;
     if (summary.rating0To100 >= 0) {
         track.rating0To100 = summary.rating0To100;
         track.ratingSource = summary.ratingSource;
     }
-    track.musicBrainz.artistId = q(summary.mbArtistId);
-    track.musicBrainz.albumArtistId = q(summary.mbAlbumArtistId);
-    track.musicBrainz.releaseId = q(summary.mbReleaseId);
-    track.musicBrainz.releaseGroupId = q(summary.mbReleaseGroupId);
-    track.musicBrainz.recordingId = q(summary.mbRecordingId);
-    track.musicBrainz.trackId = q(summary.mbTrackId);
-    track.musicBrainz.workId = q(summary.mbWorkId);
+    track.musicBrainz.artistId = summary.mbArtistId;
+    track.musicBrainz.albumArtistId = summary.mbAlbumArtistId;
+    track.musicBrainz.releaseId = summary.mbReleaseId;
+    track.musicBrainz.releaseGroupId = summary.mbReleaseGroupId;
+    track.musicBrainz.recordingId = summary.mbRecordingId;
+    track.musicBrainz.trackId = summary.mbTrackId;
+    track.musicBrainz.workId = summary.mbWorkId;
     track.effectiveRating0To100 = track.rating0To100;
 }

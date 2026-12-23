@@ -2,16 +2,20 @@
 
 #include "reco/RadioProfile.h"
 
+#include <cstddef>
+#include <string>
+#include <string_view>
+
 namespace RadioProfileExchange {
 
-inline constexpr qsizetype MaximumBytes = 64 * 1024;
-inline constexpr qsizetype MaximumNameLength = 200;
+inline constexpr std::ptrdiff_t MaximumBytes = 64 * 1024;
+inline constexpr std::ptrdiff_t MaximumNameLength = 200;
 
-QString originName(RadioProfile::Origin origin);
-QString contentsDescription();
-bool encode(const RadioProfile &profile, bool allowLearned, QByteArray *bytes, QString *error);
-bool parse(const QByteArray &bytes, RadioProfile *profile, QString *error);
-bool read(const QString &path, RadioProfile *profile, QString *error);
-bool write(const QString &path, const RadioProfile &profile, bool allowLearned, bool replace, QString *error);
+std::string originName(RadioProfile::Origin origin);
+std::string contentsDescription();
+bool encode(const RadioProfile &profile, bool allowLearned, std::string *bytes, std::string *error);
+bool parse(std::string_view bytes, RadioProfile *profile, std::string *error);
+bool read(const std::string &path, RadioProfile *profile, std::string *error);
+bool write(const std::string &path, const RadioProfile &profile, bool allowLearned, bool replace, std::string *error);
 
 } // namespace RadioProfileExchange

@@ -1,5 +1,5 @@
 #include "runtime/RemotePlaylist.h"
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 
 #include <QHash>
 #include <QSet>
@@ -12,7 +12,7 @@ namespace jsonqt = muzaiten::jsonqt;
 
 static Row rowOf(const ExtensionPlaylistItem &entry)
 {
-    return {entry.item, entry.occurrenceKey, entry.track.title, entry.addedAtMs};
+    return {entry.item, entry.occurrenceKey, QString::fromStdString(entry.track.title), entry.addedAtMs};
 }
 
 Json editableTargets(const ExtensionPlaylistList &list, const QString &only)

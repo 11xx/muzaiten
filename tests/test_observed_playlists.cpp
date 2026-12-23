@@ -9,7 +9,7 @@
 #include "musicdata/ReaderRules.h"
 #include "runtime/ObservedPlaylists.h"
 
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "native/Json.h"
 
 #include <QCoreApplication>

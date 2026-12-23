@@ -1,7 +1,10 @@
 #include "core/AsyncResult.h"
 
+#include "native/Utf8.h"
+
 #include <chrono>
 #include <deque>
+#include <initializer_list>
 #include <mutex>
 
 namespace Async {
@@ -20,10 +23,10 @@ DiagnosticRing &diagnosticRing()
     return ring;
 }
 
-bool containsAny(const QString &haystack, std::initializer_list<QLatin1StringView> needles)
+bool containsAny(std::string_view haystack, std::initializer_list<std::string_view> needles)
 {
     for (const auto needle : needles) {
-        if (haystack.contains(needle, Qt::CaseInsensitive)) {
+        if (muzaiten::native::containsCaseInsensitive(haystack, needle)) {
             return true;
         }
     }
@@ -32,137 +35,134 @@ bool containsAny(const QString &haystack, std::initializer_list<QLatin1StringVie
 
 } // namespace
 
-QString errorKindCode(ErrorKind kind)
+std::string errorKindCode(ErrorKind kind)
 {
     switch (kind) {
-    case ErrorKind::Busy: return QStringLiteral("busy");
-    case ErrorKind::DiskSpace: return QStringLiteral("disk_space");
-    case ErrorKind::BudgetRefused: return QStringLiteral("budget_refused");
-    case ErrorKind::MalformedData: return QStringLiteral("malformed_data");
-    case ErrorKind::Cancelled: return QStringLiteral("cancelled");
-    case ErrorKind::IoFault: return QStringLiteral("io_fault");
-    case ErrorKind::None: return QStringLiteral("none");
+    case ErrorKind::Busy: return "busy";
+    case ErrorKind::DiskSpace: return "disk_space";
+    case ErrorKind::BudgetRefused: return "budget_refused";
+    case ErrorKind::MalformedData: return "malformed_data";
+    case ErrorKind::Cancelled: return "cancelled";
+    case ErrorKind::IoFault: return "io_fault";
+    case ErrorKind::None: return "none";
     }
-    return QStringLiteral("io_fault");
+    return "io_fault";
 }
 
-QString errorKindLabel(ErrorKind kind)
+std::string errorKindLabel(ErrorKind kind)
 {
     switch (kind) {
-    case ErrorKind::Busy: return QStringLiteral("Library is temporarily busy");
-    case ErrorKind::DiskSpace: return QStringLiteral("Disk or scratch space exhausted");
-    case ErrorKind::BudgetRefused: return QStringLiteral("Read budget exceeded");
-    case ErrorKind::MalformedData: return QStringLiteral("Malformed or unsupported store data");
-    case ErrorKind::Cancelled: return QStringLiteral("Operation cancelled");
-    case ErrorKind::IoFault: return QStringLiteral("Storage I/O error");
+    case ErrorKind::Busy: return "Library is temporarily busy";
+    case ErrorKind::DiskSpace: return "Disk or scratch space exhausted";
+    case ErrorKind::BudgetRefused: return "Read budget exceeded";
+    case ErrorKind::MalformedData: return "Malformed or unsupported store data";
+    case ErrorKind::Cancelled: return "Operation cancelled";
+    case ErrorKind::IoFault: return "Storage I/O error";
     case ErrorKind::None: return {};
     }
-    return QStringLiteral("Storage error");
+    return "Storage error";
 }
 
-Error classifyStorageMessage(const QString &message, const QString &operation)
+Error classifyStorageMessage(std::string_view message, std::string_view operation)
 {
     Error error;
-    error.message = message.trimmed();
-    error.operation = operation;
+    error.message = muzaiten::native::trimUnicode(message);
+    error.operation.assign(operation);
 
     if (containsAny(error.message, {
-            QLatin1StringView("interrupted"),
-            QLatin1StringView("cancelled"),
-            QLatin1StringView("canceled")})) {
+            "interrupted",
+            "cancelled",
+            "canceled"})) {
         error.kind = ErrorKind::Cancelled;
     } else if (containsAny(error.message, {
-            QLatin1StringView("database or disk is full"),
-            QLatin1StringView("disk limit exceeded"),
-            QLatin1StringView("no space left"),
-            QLatin1StringView("disk quota"),
-            QLatin1StringView("sqlite_full"),
-            QLatin1StringView("enospc"),
-            QLatin1StringView("edquot"),
-            QLatin1StringView("scratch space")})) {
+            "database or disk is full",
+            "disk limit exceeded",
+            "no space left",
+            "disk quota",
+            "sqlite_full",
+            "enospc",
+            "edquot",
+            "scratch space"})) {
         error.kind = ErrorKind::DiskSpace;
-        error.resourceKind = QStringLiteral("disk");
-        error.unit = QStringLiteral("bytes");
+        error.resourceKind = "disk";
+        error.unit = "bytes";
     } else if (containsAny(error.message, {
-            QLatin1StringView("database is locked"),
-            QLatin1StringView("database table is locked"),
-            QLatin1StringView("sqlite_busy"),
-            QLatin1StringView("sqlite_locked"),
-            QLatin1StringView("store is busy"),
-            QLatin1StringView("is busy")})) {
+            "database is locked",
+            "database table is locked",
+            "sqlite_busy",
+            "sqlite_locked",
+            "store is busy",
+            "is busy"})) {
         error.kind = ErrorKind::Busy;
-        error.resourceKind = QStringLiteral("lock");
+        error.resourceKind = "lock";
     } else if (containsAny(error.message, {
-            QLatin1StringView("malformed"),
-            QLatin1StringView("not a database"),
-            QLatin1StringView("not a domain database"),
-            QLatin1StringView("corrupt"),
-            QLatin1StringView("unsupported schema"),
-            QLatin1StringView("unsupported core schema"),
-            QLatin1StringView("unexpected core schema"),
-            QLatin1StringView("incomplete core schema"),
-            QLatin1StringView("invalid local file capture"),
-            QLatin1StringView("belongs to another sqlite application")})) {
+            "malformed",
+            "not a database",
+            "not a domain database",
+            "corrupt",
+            "unsupported schema",
+            "unsupported core schema",
+            "unexpected core schema",
+            "incomplete core schema",
+            "invalid local file capture",
+            "belongs to another sqlite application"})) {
         error.kind = ErrorKind::MalformedData;
-        error.resourceKind = QStringLiteral("schema");
+        error.resourceKind = "schema";
     } else {
         error.kind = ErrorKind::IoFault;
     }
 
     error.code = errorKindCode(error.kind);
-    if (error.message.isEmpty()) {
+    if (error.message.empty()) {
         error.message = errorKindLabel(error.kind);
     }
     return error;
 }
 
-QString formatErrorSummary(const Error &error)
+std::string formatErrorSummary(const Error &error)
 {
-    QString text = error.message.trimmed();
-    if (text.isEmpty()) {
+    std::string text = muzaiten::native::trimUnicode(error.message);
+    if (text.empty()) {
         text = errorKindLabel(error.kind);
     }
-    if (text.isEmpty()) {
-        text = QStringLiteral("Storage operation failed");
+    if (text.empty()) {
+        text = "Storage operation failed";
     }
     if (error.budget.has_value() && error.observed.has_value()) {
-        const QString unit = error.unit.isEmpty() ? QString() : (QLatin1Char(' ') + error.unit);
-        const QString detail = QStringLiteral(" (limit %1%2, observed %3%2)")
-                                   .arg(*error.budget)
-                                   .arg(unit)
-                                   .arg(*error.observed);
-        if (!text.contains(QStringLiteral("limit "), Qt::CaseInsensitive)) {
+        const std::string unit = error.unit.empty() ? std::string() : (" " + error.unit);
+        const std::string detail = " (limit " + std::to_string(*error.budget) + unit
+            + ", observed " + std::to_string(*error.observed) + unit + ")";
+        if (!muzaiten::native::containsCaseInsensitive(text, "limit ")) {
             text += detail;
         }
     }
     return text;
 }
 
-QString formatDiagnosticLine(const DiagnosticEntry &entry)
+std::string formatDiagnosticLine(const DiagnosticEntry &entry)
 {
-    QString line = QStringLiteral("surface=%1 kind=%2 code=%3")
-                       .arg(entry.surface.isEmpty() ? QStringLiteral("unknown") : entry.surface,
-                            errorKindCode(entry.kind),
-                            entry.code.isEmpty() ? errorKindCode(entry.kind) : entry.code);
-    if (!entry.operation.isEmpty()) {
-        line += QStringLiteral(" operation=%1").arg(entry.operation);
+    std::string line = "surface=" + (entry.surface.empty() ? std::string("unknown") : entry.surface)
+        + " kind=" + errorKindCode(entry.kind)
+        + " code=" + (entry.code.empty() ? errorKindCode(entry.kind) : entry.code);
+    if (!entry.operation.empty()) {
+        line += " operation=" + entry.operation;
     }
-    if (!entry.resourceKind.isEmpty()) {
-        line += QStringLiteral(" resource=%1").arg(entry.resourceKind);
+    if (!entry.resourceKind.empty()) {
+        line += " resource=" + entry.resourceKind;
     }
-    if (!entry.unit.isEmpty()) {
-        line += QStringLiteral(" unit=%1").arg(entry.unit);
+    if (!entry.unit.empty()) {
+        line += " unit=" + entry.unit;
     }
     if (entry.budget.has_value()) {
-        line += QStringLiteral(" budget=%1").arg(*entry.budget);
+        line += " budget=" + std::to_string(*entry.budget);
     }
     if (entry.observed.has_value()) {
-        line += QStringLiteral(" observed=%1").arg(*entry.observed);
+        line += " observed=" + std::to_string(*entry.observed);
     }
     return line;
 }
 
-void recordDiagnostic(const QString &surface, const Error &error)
+void recordDiagnostic(std::string_view surface, const Error &error)
 {
     if (error.kind == ErrorKind::Cancelled) {
         return;
@@ -172,9 +172,9 @@ void recordDiagnostic(const QString &surface, const Error &error)
     entry.timestampMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::system_clock::now().time_since_epoch())
                             .count();
-    entry.surface = surface;
+    entry.surface.assign(surface);
     entry.kind = kind;
-    entry.code = error.code.isEmpty() ? errorKindCode(kind) : error.code;
+    entry.code = error.code.empty() ? errorKindCode(kind) : error.code;
     entry.operation = error.operation;
     entry.resourceKind = error.resourceKind;
     entry.unit = error.unit;
@@ -189,12 +189,12 @@ void recordDiagnostic(const QString &surface, const Error &error)
     ring.entries.push_back(std::move(entry));
 }
 
-QVector<DiagnosticEntry> recentDiagnostics()
+std::vector<DiagnosticEntry> recentDiagnostics()
 {
     auto &ring = diagnosticRing();
     std::scoped_lock locker(ring.mutex);
-    QVector<DiagnosticEntry> out;
-    out.reserve(static_cast<qsizetype>(ring.entries.size()));
+    std::vector<DiagnosticEntry> out;
+    out.reserve(ring.entries.size());
     for (const auto &entry : ring.entries) {
         out.push_back(entry);
     }

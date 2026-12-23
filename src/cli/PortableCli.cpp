@@ -1,7 +1,7 @@
 #include "cli/PortableCli.h"
 
 #include "app/StoreGeneration.h"
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "domain/DomainCoordinator.h"
 #include "domain/PortableMatch.h"
 #include "ipc/IpcSocket.h"

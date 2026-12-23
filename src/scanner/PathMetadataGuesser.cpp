@@ -1,93 +1,127 @@
 #include "scanner/PathMetadataGuesser.h"
 
-#include <QStringList>
+#include "native/Utf8.h"
 
+#include <algorithm>
 #include <array>
+#include <charconv>
 #include <filesystem>
 #include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 // Heuristics adapted from Web Scrobbler / Metadata Filter (MIT). See the header.
 namespace {
 
 // First-separator split (Web Scrobbler `defaultSeparators` + `splitString`).
 // Ordered so multi-char separators win over their single-char prefixes.
-const QStringList &separators()
-{
-    static const QStringList kSeparators = {
-        QStringLiteral(" – "),  // spaced en dash
-        QStringLiteral(" — "),  // spaced em dash
-        QStringLiteral(" - "),
-        QStringLiteral(" ~ "),
-        QStringLiteral(" // "),
-        QStringLiteral(" | "),
-        QStringLiteral(" · "),  // spaced middle dot
-        QStringLiteral("–"),
-        QStringLiteral("—"),
-        QStringLiteral(" / "),
-    };
-    return kSeparators;
-}
+constexpr std::array<std::string_view, 10> kSeparators = {
+    " \xE2\x80\x93 ", // spaced en dash (U+2013)
+    " \xE2\x80\x94 ", // spaced em dash (U+2014)
+    " - ",
+    " ~ ",
+    " // ",
+    " | ",
+    " \xC2\xB7 ",     // spaced middle dot (U+00B7)
+    "\xE2\x80\x93",   // en dash (U+2013)
+    "\xE2\x80\x94",   // em dash (U+2014)
+    " / ",
+};
 
 // {left, right} split on the first separator found, or {whole, ""} if none.
-QPair<QString, QString> splitOnFirstSeparator(const QString &text)
+std::pair<std::string, std::string> splitOnFirstSeparator(std::string_view text)
 {
-    qsizetype bestIndex = -1;
-    qsizetype bestLength = 0;
-    for (const QString &sep : separators()) {
-        const qsizetype index = text.indexOf(sep);
-        if (index >= 0 && (bestIndex < 0 || index < bestIndex)) {
+    std::size_t bestIndex = std::string_view::npos;
+    std::size_t bestLength = 0;
+    for (const std::string_view sep : kSeparators) {
+        const std::size_t index = text.find(sep);
+        if (index != std::string_view::npos && (bestIndex == std::string_view::npos || index < bestIndex)) {
             bestIndex = index;
             bestLength = sep.size();
         }
     }
-    if (bestIndex < 0) {
-        return {text, QString()};
+    if (bestIndex == std::string_view::npos) {
+        return {std::string(text), {}};
     }
-    return {text.left(bestIndex), text.mid(bestIndex + bestLength)};
+    return {std::string(text.substr(0, bestIndex)), std::string(text.substr(bestIndex + bestLength))};
 }
 
-bool isAsciiDigit(QChar c) noexcept
+bool isAsciiDigit(char32_t c) noexcept
 {
-    return c.unicode() >= '0' && c.unicode() <= '9';
+    return c >= U'0' && c <= U'9';
 }
 
-bool isWordChar(QChar c) noexcept
+bool isWordChar(char32_t c) noexcept
 {
-    return c.isLetterOrNumber() || c == QLatin1Char('_');
+    return muzaiten::native::isUnicodeLetterOrNumber(c) || c == U'_';
 }
 
-bool isYear4(QStringView s) noexcept
+bool isYear4(const std::u32string &s, std::size_t pos) noexcept
 {
-    return s.size() == 4
-        && ((s.at(0) == QLatin1Char('1') && s.at(1) == QLatin1Char('9'))
-            || (s.at(0) == QLatin1Char('2') && s.at(1) == QLatin1Char('0')))
-        && isAsciiDigit(s.at(2)) && isAsciiDigit(s.at(3));
+    return pos + 4 <= s.size()
+        && ((s[pos] == U'1' && s[pos + 1] == U'9')
+            || (s[pos] == U'2' && s[pos + 1] == U'0'))
+        && isAsciiDigit(s[pos + 2]) && isAsciiDigit(s[pos + 3]);
 }
 
-bool isTechnicalBracketContent(QStringView content)
+std::u32string toCodePoints(std::string_view text)
 {
-    static const std::array<QLatin1StringView, 14> kTokens = {
-        QLatin1StringView("flac"),    QLatin1StringView("mp3"),
-        QLatin1StringView("mqa"),     QLatin1StringView("dsd"),
-        QLatin1StringView("sacd"),    QLatin1StringView("cd"),
-        QLatin1StringView("dvd"),     QLatin1StringView("blu-ray"),
-        QLatin1StringView("bit"),     QLatin1StringView("khz"),
-        QLatin1StringView("hz"),      QLatin1StringView("eac"),
-        QLatin1StringView("vinyl"),   QLatin1StringView("lp"),
+    std::u32string out;
+    out.reserve(text.size());
+    std::size_t offset = 0;
+    char32_t cp = 0;
+    while (const std::size_t step = muzaiten::native::decodeUtf8(text, offset, cp)) {
+        out.push_back(cp);
+        offset += step;
+    }
+    return out;
+}
+
+std::string fromCodePoints(std::u32string_view cps)
+{
+    std::string out;
+    out.reserve(cps.size());
+    for (const char32_t cp : cps) {
+        muzaiten::native::appendUtf8(out, cp);
+    }
+    return out;
+}
+
+bool startsWithU32(std::u32string_view haystack, std::size_t pos, std::string_view asciiNeedle) noexcept
+{
+    if (pos + asciiNeedle.size() > haystack.size()) return false;
+    for (std::size_t i = 0; i < asciiNeedle.size(); ++i) {
+        if (haystack[pos + i] != static_cast<char32_t>(static_cast<unsigned char>(asciiNeedle[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool isTechnicalBracketContent(std::u32string_view content)
+{
+    static constexpr std::array<std::string_view, 14> kTokens = {
+        "flac",    "mp3",
+        "mqa",     "dsd",
+        "sacd",    "cd",
+        "dvd",     "blu-ray",
+        "bit",     "khz",
+        "hz",      "eac",
+        "vinyl",   "lp",
     };
-    const QString lower = content.toString().toLower();
-    const qsizetype n = lower.size();
+    const std::u32string lower = toCodePoints(muzaiten::native::toLowerUnicode(fromCodePoints(content)));
+    const std::size_t n = lower.size();
 
     // Check word-bounded technical tokens.
-    for (qsizetype i = 0; i < n; ++i) {
-        if (i > 0 && isWordChar(lower.at(i - 1))) {
+    for (std::size_t i = 0; i < n; ++i) {
+        if (i > 0 && isWordChar(lower[i - 1])) {
             continue;
         }
-        const QStringView tail(lower.constData() + i, n - i);
-        for (const auto &tok : kTokens) {
-            if (tail.startsWith(tok)) {
-                const qsizetype end = i + tok.size();
-                if (end == n || !isWordChar(lower.at(end))) {
+        for (const std::string_view tok : kTokens) {
+            if (startsWithU32(lower, i, tok)) {
+                const std::size_t end = i + tok.size();
+                if (end == n || !isWordChar(lower[end])) {
                     return true;
                 }
             }
@@ -95,40 +129,39 @@ bool isTechnicalBracketContent(QStringView content)
     }
 
     // Check \d+\s*(?:bit|kHz|Hz)
-    for (qsizetype i = 0; i < n; ++i) {
-        if (!isAsciiDigit(lower.at(i))) {
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!isAsciiDigit(lower[i])) {
             continue;
         }
-        qsizetype j = i;
-        while (j < n && isAsciiDigit(lower.at(j))) {
+        std::size_t j = i;
+        while (j < n && isAsciiDigit(lower[j])) {
             ++j;
         }
-        while (j < n && lower.at(j).isSpace()) {
+        while (j < n && muzaiten::native::isUnicodeSpace(lower[j])) {
             ++j;
         }
-        const QStringView tail(lower.constData() + j, n - j);
-        if (tail.startsWith(QLatin1StringView("bit"))
-            || tail.startsWith(QLatin1StringView("khz"))
-            || tail.startsWith(QLatin1StringView("hz"))) {
+        if (startsWithU32(lower, j, "bit")
+            || startsWithU32(lower, j, "khz")
+            || startsWithU32(lower, j, "hz")) {
             return true;
         }
     }
     return false;
 }
 
-void removeEmptyBrackets(QString &text)
+void removeEmptyBrackets(std::u32string &text)
 {
-    qsizetype i = 0;
+    std::size_t i = 0;
     while (i < text.size()) {
-        const QChar open = text.at(i);
-        if (open == QLatin1Char('(') || open == QLatin1Char('[')) {
-            const QChar expectedClose = (open == QLatin1Char('(')) ? QLatin1Char(')') : QLatin1Char(']');
-            qsizetype j = i + 1;
-            while (j < text.size() && text.at(j).isSpace()) {
+        const char32_t open = text[i];
+        if (open == U'(' || open == U'[') {
+            const char32_t expectedClose = (open == U'(') ? U')' : U']';
+            std::size_t j = i + 1;
+            while (j < text.size() && muzaiten::native::isUnicodeSpace(text[j])) {
                 ++j;
             }
-            if (j < text.size() && text.at(j) == expectedClose) {
-                text.remove(i, j - i + 1);
+            if (j < text.size() && text[j] == expectedClose) {
+                text.erase(i, j - i + 1);
                 continue;
             }
         }
@@ -136,69 +169,69 @@ void removeEmptyBrackets(QString &text)
     }
 }
 
-void removeLeadingYearBracket(QString &text)
+void removeLeadingYearBracket(std::u32string &text)
 {
-    const qsizetype n = text.size();
-    qsizetype pos = 0;
-    while (pos < n && text.at(pos).isSpace()) {
+    const std::size_t n = text.size();
+    std::size_t pos = 0;
+    while (pos < n && muzaiten::native::isUnicodeSpace(text[pos])) {
         ++pos;
     }
-    if (pos >= n || (text.at(pos) != QLatin1Char('[') && text.at(pos) != QLatin1Char('('))) {
+    if (pos >= n || (text[pos] != U'[' && text[pos] != U'(')) {
         return;
     }
     ++pos;
-    while (pos < n && text.at(pos).isSpace()) {
+    while (pos < n && muzaiten::native::isUnicodeSpace(text[pos])) {
         ++pos;
     }
-    if (pos + 4 > n || !isYear4(QStringView(text.constData() + pos, 4))) {
+    if (!isYear4(text, pos)) {
         return;
     }
     pos += 4;
-    while (pos < n && text.at(pos).isSpace()) {
+    while (pos < n && muzaiten::native::isUnicodeSpace(text[pos])) {
         ++pos;
     }
-    if (pos >= n || (text.at(pos) != QLatin1Char(']') && text.at(pos) != QLatin1Char(')'))) {
+    if (pos >= n || (text[pos] != U']' && text[pos] != U')')) {
         return;
     }
     ++pos;
-    while (pos < n && text.at(pos).isSpace()) {
+    while (pos < n && muzaiten::native::isUnicodeSpace(text[pos])) {
         ++pos;
     }
-    text.remove(0, pos);
+    text.erase(0, pos);
 }
 
-void removeTechnicalBrackets(QString &text)
+void removeTechnicalBrackets(std::u32string &text)
 {
-    qsizetype offset = 0;
+    std::size_t offset = 0;
     while (offset < text.size()) {
-        qsizetype open = -1;
-        for (qsizetype i = offset; i < text.size(); ++i) {
-            const QChar c = text.at(i);
-            if (c == QLatin1Char('[') || c == QLatin1Char('(')) {
+        std::size_t open = std::u32string::npos;
+        for (std::size_t i = offset; i < text.size(); ++i) {
+            const char32_t c = text[i];
+            if (c == U'[' || c == U'(') {
                 open = i;
                 break;
             }
         }
-        if (open < 0) {
+        if (open == std::u32string::npos) {
             break;
         }
-        qsizetype close = -1;
-        for (qsizetype i = open + 1; i < text.size(); ++i) {
-            const QChar c = text.at(i);
-            if (c == QLatin1Char(']') || c == QLatin1Char(')')) {
+        std::size_t close = std::u32string::npos;
+        for (std::size_t i = open + 1; i < text.size(); ++i) {
+            const char32_t c = text[i];
+            if (c == U']' || c == U')') {
                 close = i;
                 break;
             }
         }
-        if (close < 0) {
+        if (close == std::u32string::npos) {
             break;
         }
-        if (isTechnicalBracketContent(QStringView(text.constData() + open + 1, close - open - 1))) {
-            qsizetype start = open;
-            while (start > 0 && text.at(start - 1).isSpace()) {
+        if (isTechnicalBracketContent(std::u32string_view(text).substr(open + 1, close - open - 1))) {
+            std::size_t start = open;
+            while (start > 0 && muzaiten::native::isUnicodeSpace(text[start - 1])) {
                 --start;
             }
-            text.remove(start, close - start + 1);
+            text.erase(start, close - start + 1);
             offset = start;
         } else {
             offset = close + 1;
@@ -206,19 +239,19 @@ void removeTechnicalBrackets(QString &text)
     }
 }
 
-void collapseWhitespace(QString &text)
+void collapseWhitespace(std::u32string &text)
 {
-    QString out;
+    std::u32string out;
     out.reserve(text.size());
     bool inSpace = false;
-    for (const QChar c : text) {
-        if (c.isSpace()) {
+    for (const char32_t c : text) {
+        if (muzaiten::native::isUnicodeSpace(c)) {
             if (!inSpace) {
-                out.append(QLatin1Char(' '));
+                out.push_back(U' ');
                 inSpace = true;
             }
         } else {
-            out.append(c);
+            out.push_back(c);
             inSpace = false;
         }
     }
@@ -228,84 +261,97 @@ void collapseWhitespace(QString &text)
 // Tidy a guessed field: underscores -> spaces, drop empty brackets, collapse runs
 // of whitespace, and trim leading/trailing junk symbols (Metadata Filter's
 // TRIM_SYMBOLS rules).
-QString clean(QString text)
+std::string clean(std::string_view input)
 {
-    text.replace(QLatin1Char('_'), QLatin1Char(' '));
+    std::u32string text = toCodePoints(input);
+    for (char32_t &c : text) {
+        if (c == U'_') c = U' ';
+    }
     removeEmptyBrackets(text);
     removeLeadingYearBracket(text);
     removeTechnicalBrackets(text);
     collapseWhitespace(text);
 
-    const auto isJunk = [](QChar c, bool allowAt) {
-        return c.isSpace() || c == QLatin1Char('/') || c == QLatin1Char(',')
-            || c == QLatin1Char(':') || c == QLatin1Char(';') || c == QLatin1Char('~')
-            || c == QLatin1Char('"') || c == QLatin1Char('-')
-            || (allowAt && c == QLatin1Char('@'));
+    const auto isJunk = [](char32_t c, bool allowAt) {
+        return muzaiten::native::isUnicodeSpace(c) || c == U'/' || c == U','
+            || c == U':' || c == U';' || c == U'~'
+            || c == U'"' || c == U'-'
+            || (allowAt && c == U'@');
     };
-    qsizetype start = 0;
-    while (start < text.size() && isJunk(text.at(start), true)) {
+    std::size_t start = 0;
+    while (start < text.size() && isJunk(text[start], true)) {
         ++start;
     }
-    qsizetype end = text.size();
-    while (end > start && isJunk(text.at(end - 1), false)) {
+    std::size_t end = text.size();
+    while (end > start && isJunk(text[end - 1], false)) {
         --end;
     }
-    return text.mid(start, end - start).trimmed();
+    return muzaiten::native::trimUnicode(fromCodePoints(std::u32string_view(text).substr(start, end - start)));
+}
+
+int parsePositiveAsciiDigits(std::u32string_view digits)
+{
+    int value = 0;
+    for (const char32_t c : digits) {
+        value = value * 10 + static_cast<int>(c - U'0');
+    }
+    return value;
 }
 
 // Strip a leading track number ("01 - ", "01.", "1)", "07 ") and return it.
 // Only a 1-2 digit run followed by a plain space is taken, so a title like
 // "100 Years" is not mistaken for a track number; any digit run followed by an
 // explicit separator (-._)]) is taken.
-int takeLeadingTrackNumber(QString &text)
+int takeLeadingTrackNumber(std::string &textUtf8)
 {
-    const qsizetype n = text.size();
-    qsizetype pos = 0;
-    while (pos < n && text.at(pos).isSpace()) {
+    const std::u32string text = toCodePoints(textUtf8);
+    const std::size_t n = text.size();
+    std::size_t pos = 0;
+    while (pos < n && muzaiten::native::isUnicodeSpace(text[pos])) {
         ++pos;
     }
-    const qsizetype digitStart = pos;
-    while (pos < n && isAsciiDigit(text.at(pos))) {
+    const std::size_t digitStart = pos;
+    while (pos < n && isAsciiDigit(text[pos])) {
         ++pos;
     }
-    const qsizetype digitLen = pos - digitStart;
+    const std::size_t digitLen = pos - digitStart;
     if (digitLen == 0) {
         return 0;
     }
 
     // Try withSeparator: ^\s*(\d{1,3})\s*[-._)\]]+\s*
     if (digitLen <= 3) {
-        qsizetype p = pos;
-        while (p < n && text.at(p).isSpace()) {
+        std::size_t p = pos;
+        while (p < n && muzaiten::native::isUnicodeSpace(text[p])) {
             ++p;
         }
-        const auto isSep = [](QChar c) {
-            return c == QLatin1Char('-') || c == QLatin1Char('.')
-                || c == QLatin1Char('_') || c == QLatin1Char(')') || c == QLatin1Char(']');
+        const auto isSep = [](char32_t c) {
+            return c == U'-' || c == U'.'
+                || c == U'_' || c == U')' || c == U']';
         };
-        const qsizetype sepStart = p;
-        while (p < n && isSep(text.at(p))) {
+        const std::size_t sepStart = p;
+        while (p < n && isSep(text[p])) {
             ++p;
         }
         if (p > sepStart) {
-            while (p < n && text.at(p).isSpace()) {
+            while (p < n && muzaiten::native::isUnicodeSpace(text[p])) {
                 ++p;
             }
-            const int number = QStringView(text.constData() + digitStart, digitLen).toInt();
-            text = text.mid(p);
+            const int number = parsePositiveAsciiDigits(std::u32string_view(text).substr(digitStart, digitLen));
+            textUtf8 = fromCodePoints(std::u32string_view(text).substr(p));
             return number;
         }
     }
 
     // Try withSpace: ^\s*(\d{1,2})\s+(?=\D)
     if (digitLen <= 2) {
-        qsizetype p = pos;
-        while (p < n && text.at(p).isSpace()) {
+        std::size_t p = pos;
+        while (p < n && muzaiten::native::isUnicodeSpace(text[p])) {
             ++p;
         }
-        if (p > pos && p < n && !isAsciiDigit(text.at(p))) {
-            const int number = QStringView(text.constData() + digitStart, digitLen).toInt();
-            text = text.mid(p);
+        if (p > pos && p < n && !isAsciiDigit(text[p])) {
+            const int number = parsePositiveAsciiDigits(std::u32string_view(text).substr(digitStart, digitLen));
+            textUtf8 = fromCodePoints(std::u32string_view(text).substr(p));
             return number;
         }
     }
@@ -313,72 +359,72 @@ int takeLeadingTrackNumber(QString &text)
     return 0;
 }
 
-QString withoutTrailingYear(QString text)
+std::string withoutTrailingYear(std::string_view input)
 {
-    qsizetype end = text.size();
-    while (end > 0 && text.at(end - 1).isSpace()) {
+    std::u32string text = toCodePoints(input);
+    std::size_t end = text.size();
+    while (end > 0 && muzaiten::native::isUnicodeSpace(text[end - 1])) {
         --end;
     }
-    if (end > 0 && (text.at(end - 1) == QLatin1Char(')') || text.at(end - 1) == QLatin1Char(']'))) {
+    if (end > 0 && (text[end - 1] == U')' || text[end - 1] == U']')) {
         --end;
     }
-    if (end >= 5 && isYear4(QStringView(text.constData() + end - 4, 4))) {
-        qsizetype pos = end - 4;
-        if (pos > 0 && (text.at(pos - 1) == QLatin1Char('(') || text.at(pos - 1) == QLatin1Char('['))) {
+    if (end >= 5 && isYear4(text, end - 4)) {
+        std::size_t pos = end - 4;
+        if (pos > 0 && (text[pos - 1] == U'(' || text[pos - 1] == U'[')) {
             --pos;
         }
-        const qsizetype wsEnd = pos;
-        while (pos > 0 && text.at(pos - 1).isSpace()) {
+        const std::size_t wsEnd = pos;
+        while (pos > 0 && muzaiten::native::isUnicodeSpace(text[pos - 1])) {
             --pos;
         }
         if (pos < wsEnd) {
-            text.truncate(pos);
+            text.resize(pos);
         }
     }
-    return clean(text);
+    return clean(fromCodePoints(text));
 }
 
-QString relativePathUnderRoot(const QString &libraryRoot, const QString &filePath)
+std::string relativePathUnderRoot(std::string_view libraryRoot, std::string_view filePath)
 {
-    if (libraryRoot.isEmpty()) {
-        return filePath;
+    if (libraryRoot.empty()) {
+        return std::string(filePath);
     }
-    const QByteArray rootBytes = libraryRoot.toUtf8();
-    const QByteArray fileBytes = filePath.toUtf8();
-    const std::filesystem::path rootFs = std::filesystem::path(
-        std::string(rootBytes.constData(), static_cast<std::size_t>(rootBytes.size()))).lexically_normal();
-    const std::filesystem::path fileFs = std::filesystem::path(
-        std::string(fileBytes.constData(), static_cast<std::size_t>(fileBytes.size()))).lexically_normal();
+    const std::filesystem::path rootFs = std::filesystem::path(libraryRoot).lexically_normal();
+    const std::filesystem::path fileFs = std::filesystem::path(filePath).lexically_normal();
     if (rootFs.is_absolute() != fileFs.is_absolute()) {
-        return filePath;
+        return std::string(filePath);
     }
     const std::string rel = fileFs.lexically_relative(rootFs).string();
     if (rel.empty() || rel == "." || rel == ".." || rel.starts_with("../")) {
-        return filePath;
+        return std::string(filePath);
     }
-    return QString::fromUtf8(rel.data(), static_cast<qsizetype>(rel.size()));
+    return rel;
 }
 
-bool isLikelyUtilityDirectory(const QString &name)
+bool isLikelyUtilityDirectory(std::string_view name)
 {
-    const QString normalized = clean(name).toLower();
-    if (normalized.isEmpty()) {
+    const std::string normalized = muzaiten::native::toLowerUnicode(clean(name));
+    if (normalized.empty()) {
         return true;
     }
-    static const QStringList utilityNames = {
-        QStringLiteral("covers"),
-        QStringLiteral("cover"),
-        QStringLiteral("artwork"),
-        QStringLiteral("art"),
-        QStringLiteral("booklet"),
-        QStringLiteral("booklets"),
-        QStringLiteral("scans"),
-        QStringLiteral("scan"),
-        QStringLiteral("images"),
-        QStringLiteral("image"),
+    static constexpr std::array<std::string_view, 10> utilityNames = {
+        "covers",
+        "cover",
+        "artwork",
+        "art",
+        "booklet",
+        "booklets",
+        "scans",
+        "scan",
+        "images",
+        "image",
     };
-    for (const QString &utility : utilityNames) {
-        if (normalized == utility || normalized.startsWith(utility + QLatin1Char(' '))) {
+    for (const std::string_view utility : utilityNames) {
+        if (normalized == utility
+            || (normalized.size() > utility.size()
+                && normalized.starts_with(utility)
+                && normalized[utility.size()] == ' ')) {
             return true;
         }
     }
@@ -389,38 +435,39 @@ bool isLikelyUtilityDirectory(const QString &name)
 
 namespace PathMetadataGuesser {
 
-GuessedMetadata guess(const QString &filePath, const QString &libraryRoot)
+GuessedMetadata guess(std::string_view filePath, std::string_view libraryRoot)
 {
     GuessedMetadata guessed;
 
     // Directory components between the library root and the file decide how many
     // levels are Artist/Album. Fall back to the file's own parent dirs when the
     // path is not under the root (e.g. resolved through a link root).
-    QString relative = relativePathUnderRoot(libraryRoot, filePath);
-    QStringList parts = relative.split(QLatin1Char('/'), Qt::SkipEmptyParts);
-    if (parts.isEmpty()) {
+    const std::string relative = relativePathUnderRoot(libraryRoot, filePath);
+    std::vector<std::string_view> parts = muzaiten::native::split(relative, '/', /*keepEmpty=*/false);
+    if (parts.empty()) {
         return guessed;
     }
-    const QString fileName = parts.takeLast();  // parts now holds only directories
-    const QStringList &dirs = parts;
+    const std::string_view fileName = parts.back();
+    parts.pop_back();  // parts now holds only directories
+    const std::vector<std::string_view> &dirs = parts;
 
     if (dirs.size() >= 2) {
-        const QString rawArtist = dirs.at(dirs.size() - 2);
-        const QString rawAlbum = dirs.at(dirs.size() - 1);
+        const std::string_view rawArtist = dirs[dirs.size() - 2];
+        const std::string_view rawAlbum = dirs[dirs.size() - 1];
         if (!isLikelyUtilityDirectory(rawAlbum)) {
             guessed.artist = clean(rawArtist);
             guessed.album = clean(rawAlbum);
 
-            const QPair<QString, QString> albumSplit = splitOnFirstSeparator(rawAlbum);
-            if (!albumSplit.second.isEmpty()) {
-                const QString splitArtist = withoutTrailingYear(albumSplit.first);
-                const QString splitAlbum = clean(albumSplit.second);
-                if (!splitAlbum.isEmpty()
-                    && (guessed.artist.isEmpty()
-                        || splitArtist.compare(guessed.artist, Qt::CaseInsensitive) == 0
-                        || rawArtist.startsWith(QLatin1Char('@'))
-                        || guessed.artist.contains(QStringLiteral("collection"), Qt::CaseInsensitive))) {
-                    guessed.artist = splitArtist.isEmpty() ? guessed.artist : splitArtist;
+            const auto albumSplit = splitOnFirstSeparator(rawAlbum);
+            if (!albumSplit.second.empty()) {
+                const std::string splitArtist = withoutTrailingYear(albumSplit.first);
+                const std::string splitAlbum = clean(albumSplit.second);
+                if (!splitAlbum.empty()
+                    && (guessed.artist.empty()
+                        || muzaiten::native::caseFold(splitArtist) == muzaiten::native::caseFold(guessed.artist)
+                        || rawArtist.starts_with('@')
+                        || muzaiten::native::containsCaseInsensitive(guessed.artist, "collection"))) {
+                    guessed.artist = splitArtist.empty() ? guessed.artist : splitArtist;
                     guessed.album = splitAlbum;
                 }
             }
@@ -428,19 +475,19 @@ GuessedMetadata guess(const QString &filePath, const QString &libraryRoot)
     } else if (dirs.size() == 1) {
         // A single containing folder is most useful as the artist (the artist
         // panel groups first); the album fills in from the real tags later.
-        if (!isLikelyUtilityDirectory(dirs.at(0))) {
-            guessed.artist = clean(dirs.at(0));
+        if (!isLikelyUtilityDirectory(dirs[0])) {
+            guessed.artist = clean(dirs[0]);
         }
     }
 
-    const qsizetype dot = fileName.lastIndexOf(QLatin1Char('.'));
-    QString base = dot >= 0 ? fileName.left(dot) : fileName;
+    const std::size_t dot = fileName.rfind('.');
+    std::string base(dot != std::string_view::npos ? fileName.substr(0, dot) : fileName);
     guessed.trackNumber = takeLeadingTrackNumber(base);
 
-    if (guessed.artist.isEmpty()) {
+    if (guessed.artist.empty()) {
         // Flat layout: try to read "Artist - Title" out of the filename itself.
-        const QPair<QString, QString> split = splitOnFirstSeparator(base);
-        if (!split.second.isEmpty()) {
+        const auto split = splitOnFirstSeparator(base);
+        if (!split.second.empty()) {
             guessed.artist = clean(split.first);
             guessed.title = clean(split.second);
         } else {

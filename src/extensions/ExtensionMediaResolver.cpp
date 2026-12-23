@@ -1,5 +1,5 @@
 #include "extensions/ExtensionMediaResolver.h"
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "core/MediaRef.h"
 #include "native/NetAddr.h"
 #include "native/Url.h"
@@ -174,12 +174,13 @@ bool parseArtwork(const muzaiten::native::Json &obj, MediaArtworkRef &out)
     using muzaiten::native::Json;
     const Json *refPtr = muzaiten::native::findField(obj, "ref");
     if (refPtr == nullptr || !refPtr->is_string()) return false;
-    out.ref = jsonqt::qstrVal(*refPtr);
-    if (!safePlainText(out.ref, 512)) return false;
+    const QString refStr = jsonqt::qstrVal(*refPtr);
+    if (!safePlainText(refStr, 512)) return false;
+    out.ref = refStr.toStdString();
     if (jsonqt::hasField(obj, "sha256")) {
         const QString sha = jsonqt::qstr(obj, "sha256");
         if (!isLowerHex64(sha)) return false;
-        out.sha256 = sha;
+        out.sha256 = sha.toStdString();
     }
     for (const auto &[key, target] : {std::pair{std::string_view("w"), &out.width},
                                       std::pair{std::string_view("h"), &out.height},
@@ -193,7 +194,7 @@ bool parseArtwork(const muzaiten::native::Json &obj, MediaArtworkRef &out)
     if (jsonqt::hasField(obj, "attribution")) {
         const QString attr = jsonqt::qstr(obj, "attribution");
         if (!safePlainText(attr, 256)) return false;
-        out.attribution = attr;
+        out.attribution = attr.toStdString();
     }
     if (const Json *provVal = muzaiten::native::findField(obj, "provisional");
         provVal != nullptr && !provVal->is_null()) {
@@ -229,14 +230,14 @@ std::optional<ServiceRouteResult> ExtensionMediaResolver::trackRoute(
     return m_hooks.routeTrack ? std::optional{m_hooks.routeTrack(track, use)} : std::nullopt;
 }
 
-QString ExtensionMediaResolver::playbackWaitReason(const Track &track, const ServiceRouteResult &route) const
+std::string ExtensionMediaResolver::playbackWaitReason(const Track &track, const ServiceRouteResult &route) const
 {
-    return m_hooks.playbackWaitReason ? m_hooks.playbackWaitReason(track, route) : QString{};
+    return m_hooks.playbackWaitReason ? m_hooks.playbackWaitReason(track, route).toStdString() : std::string{};
 }
 
-QString ExtensionMediaResolver::routedConnection(const ServiceRouteResult &route) const
+std::string ExtensionMediaResolver::routedConnection(const ServiceRouteResult &route) const
 {
-    return m_hooks.routedConnection ? m_hooks.routedConnection(route) : route.connectionId;
+    return m_hooks.routedConnection ? m_hooks.routedConnection(route).toStdString() : route.connectionId;
 }
 
 std::optional<Track::PersistedDisplayFields> ExtensionMediaResolver::sharedExtensionDisplay(const Track &track) const
@@ -251,7 +252,7 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
 }
 
 Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurpose purpose,
-                                                 const QualityPolicy &policy, Done done, quint64 timingAttempt)
+                                                 const QualityPolicy &policy, Done done, std::uint64_t timingAttempt)
 {
     return resolveWithDepth(track, purpose, 0, policy, std::move(done), timingAttempt);
 }
@@ -266,82 +267,84 @@ MediaResolver::PrefetchLimits ExtensionMediaResolver::prefetchLimits(const Track
 {
     const auto route = trackRoute(track);
     const auto ref = MediaRef::fromUri(route ? route->uri : track.path);
-    return ref && m_hooks.prefetchLimits ? m_hooks.prefetchLimits(ref->extensionId) : PrefetchLimits{};
+    return ref && m_hooks.prefetchLimits ? m_hooks.prefetchLimits(QString::fromStdString(ref->extensionId)) : PrefetchLimits{};
 }
 
 Async::RequestId ExtensionMediaResolver::resolveWithDepth(const Track &track, ResolvePurpose purpose, int depth,
-                                                          const QualityPolicy &policy, Done done, quint64 timingAttempt)
+                                                          const QualityPolicy &policy, Done done, std::uint64_t timingAttempt)
 {
     const auto route = trackRoute(track);
     if (route && route->status != ServiceRouteResult::Status::Routed) {
         using Status = ServiceRouteResult::Status;
-        const auto code = route->status == Status::AccountNotSignedIn ? QStringLiteral("needs_sign_in")
-            : route->status == Status::ChooseAccount ? QStringLiteral("choose_account")
-            : route->status == Status::ExtensionDisabled ? QStringLiteral("extension_disabled")
-            : route->status == Status::ConnectionsLoading ? QStringLiteral("connections_loading")
-            : QStringLiteral("invalid_extension_media");
+        const std::string code = route->status == Status::AccountNotSignedIn ? "needs_sign_in"
+            : route->status == Status::ChooseAccount ? "choose_account"
+            : route->status == Status::ExtensionDisabled ? "extension_disabled"
+            : route->status == Status::ConnectionsLoading ? "connections_loading"
+            : "invalid_extension_media";
         done({0, 0, Async::Status::Failed, {}, {code, route->message}});
         return 0;
     }
     const auto ref = MediaRef::fromUri(route ? route->uri : track.path);
-    const QString connection = route ? route->connectionId : track.extensionConnectionId;
+    const std::string connection = route ? route->connectionId : track.extensionConnectionId;
     if (!ref) {
-        done({0, 0, Async::Status::Failed, {}, {QStringLiteral("invalid_extension_media"), QStringLiteral("Invalid extension media identity")}});
+        done({0, 0, Async::Status::Failed, {}, {"invalid_extension_media", "Invalid extension media identity"}});
         return 0;
     }
     if (route) {
         const auto wait = playbackWaitReason(track, *route);
-        if (!wait.isEmpty()) {
-            done({0, 0, Async::Status::Failed, {}, {QStringLiteral("connections_loading"), wait}});
+        if (!wait.empty()) {
+            done({0, 0, Async::Status::Failed, {}, {"connections_loading", wait}});
             return 0;
         }
     }
+    const QString extIdQ = QString::fromStdString(ref->extensionId);
     QString storageError;
     if (purpose != ResolvePurpose::Prefetch && purpose != ResolvePurpose::PrepareNext
-        && m_hooks.canAdmitPlayback && !m_hooks.canAdmitPlayback(ref->extensionId, &storageError)) {
+        && m_hooks.canAdmitPlayback && !m_hooks.canAdmitPlayback(extIdQ, &storageError)) {
         done({0, 0, Async::Status::Failed, {},
-              {QStringLiteral("storage_unavailable"),
-               storageError.isEmpty() ? QStringLiteral("Extension report storage is unavailable") : storageError}});
+              {"storage_unavailable",
+               storageError.isEmpty() ? std::string("Extension report storage is unavailable") : storageError.toStdString()}});
         return 0;
     }
 
-    const bool leaseGranted = m_hooks.hasLeaseGrant && m_hooks.hasLeaseGrant(ref->extensionId);
-    const bool requiresConn = m_hooks.requiresConnection && m_hooks.requiresConnection(ref->extensionId);
+    const bool leaseGranted = m_hooks.hasLeaseGrant && m_hooks.hasLeaseGrant(extIdQ);
+    const bool requiresConn = m_hooks.requiresConnection && m_hooks.requiresConnection(extIdQ);
     const bool hasConn = m_hooks.hasConnection
-        ? m_hooks.hasConnection(ref->extensionId)
-        : (m_hooks.activeConnection && m_hooks.activeConnection(ref->extensionId).has_value());
+        ? m_hooks.hasConnection(extIdQ)
+        : (m_hooks.activeConnection && m_hooks.activeConnection(extIdQ).has_value());
     if (leaseGranted && requiresConn && !hasConn) {
         done({0, 0, Async::Status::Failed, {},
-              {QStringLiteral("needs_sign_in"), QStringLiteral("Extension connection is not active")}});
+              {"needs_sign_in", "Extension connection is not active"}});
         return 0;
     }
-    if (leaseGranted && track.queueOccurrenceId.isEmpty()) {
+    if (leaseGranted && track.queueOccurrenceId.empty()) {
         done({0, 0, Async::Status::Failed, {},
-              {QStringLiteral("invalid_extension_media"), QStringLiteral("Queue occurrence identity is required for leased playback")}});
+              {"invalid_extension_media", "Queue occurrence identity is required for leased playback"}});
         return 0;
     }
 
     namespace jsonqt = muzaiten::jsonqt;
     using muzaiten::native::Json;
     Json params{
-        {"item", jsonqt::jstr(ref->item)},
+        {"item", ref->item},
         {"purpose", jsonqt::jstr(purposeName(purpose, leaseGranted))},
     };
-    if (!connection.isEmpty())
-        params["connection"] = jsonqt::jstr(connection);
-    if (!track.extensionListingId.isEmpty())
-        params["listing"] = jsonqt::jstr(track.extensionListingId);
-    if (!track.queueOccurrenceId.isEmpty())
-        params["occurrence"] = jsonqt::jstr(track.queueOccurrenceId);
+    if (!connection.empty())
+        params["connection"] = connection;
+    if (!track.extensionListingId.empty())
+        params["listing"] = track.extensionListingId;
+    if (!track.queueOccurrenceId.empty())
+        params["occurrence"] = track.queueOccurrenceId;
     if (leaseGranted)
         params["policy"] = policy.toJson();
     if (purpose == ResolvePurpose::Prefetch) params["prefetch_depth"] = depth;
 
-    const QString extensionId = ref->extensionId;
-    const QString expectedOccurrence = track.queueOccurrenceId;
-    const QString listingId = track.extensionListingId;
+    const QString extensionId = extIdQ;
+    const std::string extensionIdStd = ref->extensionId;
+    const std::string expectedOccurrence = track.queueOccurrenceId;
+    const std::string listingId = track.extensionListingId;
     return m_hooks.request(extensionId, QStringLiteral("media.resolve"), std::move(params),
-                           [this, extensionId, expectedOccurrence, listingId, path = ref->toUri(), account = connection,
+                           [this, extensionId, extensionIdStd, expectedOccurrence, listingId, path = ref->toUri(), account = connection,
                             requiresConn, leaseGranted, purpose, policy,
                             done = std::move(done)](Async::Result<Json> reply) mutable {
         Async::Result<PlayableSource> result;
@@ -453,11 +456,11 @@ Async::RequestId ExtensionMediaResolver::resolveWithDepth(const Track &track, Re
                 if (artVal == nullptr) artVal = muzaiten::native::findField(handle, "artwork");
                 if (artVal == nullptr || !artVal->is_object() || !parseArtwork(*artVal, artworkRef)) metaValid = false;
             }
-            QString sourceAttribution = artworkRef.attribution;
+            std::string sourceAttribution = artworkRef.attribution;
             if (jsonqt::hasField(body, "source_attribution")) {
                 const QString attr = jsonqt::qstr(body, "source_attribution");
                 if (!safePlainText(attr, 256)) metaValid = false;
-                else sourceAttribution = attr;
+                else sourceAttribution = attr.toStdString();
             }
             ResolvedTrackMetadata resolvedMeta;
             const qint64 topDurationMs = jsonqt::int64Field(body, "duration_ms", 0);
@@ -466,26 +469,25 @@ Async::RequestId ExtensionMediaResolver::resolveWithDepth(const Track &track, Re
             }
             if (const Json *mPtr = muzaiten::native::getObject(body, "metadata"); mPtr != nullptr) {
                 const Json &m = *mPtr;
-                const auto readTextField = [&](std::string_view key, QString &out, qsizetype maxLen = 512) {
+                const auto readTextField = [&](std::string_view key, std::string &out, qsizetype maxLen = 512) {
                     const Json *v = muzaiten::native::findField(m, key);
                     if (v == nullptr || !v->is_string()) return;
                     const QString val = jsonqt::qstrVal(*v).trimmed();
-                    if (!val.isEmpty() && safePlainText(val, maxLen)) out = val;
+                    if (!val.isEmpty() && safePlainText(val, maxLen)) out = val.toStdString();
                 };
                 readTextField("title", resolvedMeta.title);
                 readTextField("artist", resolvedMeta.artist);
                 readTextField("album", resolvedMeta.album);
                 readTextField("album_artist", resolvedMeta.albumArtist);
                 readTextField("date", resolvedMeta.date, 32);
-                if (resolvedMeta.date.isEmpty()) {
+                if (resolvedMeta.date.empty()) {
                     readTextField("released", resolvedMeta.date, 32);
                 }
                 readTextField("isrc", resolvedMeta.isrc, 32);
-                QString like;
+                std::string like;
                 readTextField("like_status", like, 32);
-                like = like.toLower();
-                if (like == QLatin1String("like") || like == QLatin1String("dislike")
-                    || like == QLatin1String("indifferent")) {
+                like = muzaiten::native::toLowerAscii(like);
+                if (like == "like" || like == "dislike" || like == "indifferent") {
                     resolvedMeta.likeStatus = like;
                 }
                 readTextField("album_key", resolvedMeta.albumKey, 512);
@@ -502,8 +504,8 @@ Async::RequestId ExtensionMediaResolver::resolveWithDepth(const Track &track, Re
             QString leaseId;
             bool leaseValid = true;
             if (leaseGranted) {
-                if (!expectedOccurrence.isEmpty()
-                    && jsonqt::qstr(body, "occurrence") != expectedOccurrence) {
+                if (!expectedOccurrence.empty()
+                    && muzaiten::native::getString(body, "occurrence") != expectedOccurrence) {
                     leaseValid = false;
                 }
                 leaseId = extensionLeaseToken(body);
@@ -512,9 +514,9 @@ Async::RequestId ExtensionMediaResolver::resolveWithDepth(const Track &track, Re
 
             const auto echoedConn = ExtensionConnectionRef::read(body);
             const auto currentConn = m_hooks.activeConnection ? m_hooks.activeConnection(extensionId) : std::nullopt;
-            const auto currentGen = m_hooks.processGeneration ? m_hooks.processGeneration(extensionId) : quint64(0);
+            const auto currentGen = m_hooks.processGeneration ? m_hooks.processGeneration(extensionId) : std::uint64_t(0);
             const bool scopeValid = (!requiresConn || (echoedConn && echoedConn == currentConn))
-                && (account.isEmpty() || (echoedConn && echoedConn->id == account));
+                && (account.empty() || (echoedConn && echoedConn->id.toStdString() == account));
             const auto &effectiveConn = echoedConn;
 
             // Bind any allocated helper lease token to the original request's scope so
@@ -525,11 +527,11 @@ Async::RequestId ExtensionMediaResolver::resolveWithDepth(const Track &track, Re
             const auto releaseConn = requiresConn ? (echoedConn ? echoedConn : currentConn) : std::nullopt;
             MediaLease allocatedLease;
             if (leaseGranted && !leaseId.isEmpty() && canBindReleaseScope) {
-                allocatedLease.extensionId = extensionId;
-                allocatedLease.leaseId = leaseId;
+                allocatedLease.extensionId = extensionIdStd;
+                allocatedLease.leaseId = leaseId.toStdString();
                 allocatedLease.occurrenceId = expectedOccurrence;
                 if (releaseConn) {
-                    allocatedLease.connectionId = releaseConn->id;
+                    allocatedLease.connectionId = releaseConn->id.toStdString();
                     allocatedLease.connectionGeneration = releaseConn->generation;
                 }
                 allocatedLease.processGeneration = currentGen;
@@ -538,12 +540,12 @@ Async::RequestId ExtensionMediaResolver::resolveWithDepth(const Track &track, Re
             }
 
             const bool tokenIsPrivate = leaseId.isEmpty() || (safeReportContextValue(context, 0, leaseId)
-                && actualRendition.codec != leaseId);
+                && actualRendition.codec != leaseId.toStdString());
             if (!scopeValid || !basicValid || !representation || !renditionValid || !metaValid || !leaseValid || !tokenIsPrivate) {
                 if (allocatedLease.valid() && m_hooks.releaseLease) m_hooks.releaseLease(allocatedLease);
                 result.status = Async::Status::Failed;
-                result.error = {scopeValid ? QStringLiteral("invalid_media_handle") : QStringLiteral("stale_connection"),
-                                QStringLiteral("Extension returned an invalid or expired media handle")};
+                result.error = {scopeValid ? "invalid_media_handle" : "stale_connection",
+                                "Extension returned an invalid or expired media handle"};
             } else if (policy.mode == QualityPolicy::Mode::Strict
                        && (renditionVerified == false || actualRendition.isEmpty()
                            || !actualRendition.satisfiesStrict(policy.requested))) {
@@ -551,27 +553,27 @@ Async::RequestId ExtensionMediaResolver::resolveWithDepth(const Track &track, Re
                 // per-track rendition even if the helper ignored the policy.
                 if (allocatedLease.valid() && m_hooks.releaseLease) m_hooks.releaseLease(allocatedLease);
                 result.status = Async::Status::Failed;
-                result.error = {QStringLiteral("rendition_unavailable"),
-                                renditionVerified == false ? QStringLiteral("Track rendition is unverified")
-                                                           : QStringLiteral("Requested track rendition is unavailable")};
+                result.error = {"rendition_unavailable",
+                                renditionVerified == false ? "Track rendition is unverified"
+                                                           : "Requested track rendition is unavailable"};
             } else if (allocatedLease.valid() && m_hooks.registerLease && !m_hooks.registerLease(allocatedLease)) {
                 if (m_hooks.releaseLease) m_hooks.releaseLease(allocatedLease);
                 result.status = Async::Status::Failed;
-                result.error = {QStringLiteral("lease_unavailable"),
-                                QStringLiteral("Extension playback lease could not be registered")};
+                result.error = {"lease_unavailable",
+                                "Extension playback lease could not be registered"};
             } else {
                 PlayableSource source;
-                source.url = url;
+                source.url = url.toStdString();
                 source.expiresAtMs = expiry;
                 source.reportContext = context;
                 source.local = false;
                 source.lease = std::move(allocatedLease);
-                source.extensionId = extensionId;
+                source.extensionId = extensionIdStd;
                 source.processGeneration = currentGen;
                 source.requestedRendition = policy.requested;
                 source.actualRendition = actualRendition;
                 source.renditionVerified = renditionVerified;
-                source.deliveryKind = deliveryKind;
+                source.deliveryKind = deliveryKind.toStdString();
                 source.representation = *representation;
                 source.artwork = std::move(artworkRef);
                 source.sourceAttribution = std::move(sourceAttribution);
@@ -580,7 +582,7 @@ Async::RequestId ExtensionMediaResolver::resolveWithDepth(const Track &track, Re
                 source.mediaPath = path;
                 source.queueOccurrenceId = expectedOccurrence;
                 if (effectiveConn) {
-                    source.connectionId = effectiveConn->id;
+                    source.connectionId = effectiveConn->id.toStdString();
                     source.connectionGeneration = effectiveConn->generation;
                 }
                 result.value = std::move(source);
@@ -613,7 +615,7 @@ void ExtensionMediaResolver::cancel(Async::RequestId request)
 Async::RequestId ExtensionMediaResolver::checkLease(const MediaLease &lease, CheckDone done)
 {
     if (m_hooks.checkLease) return m_hooks.checkLease(lease, std::move(done));
-    if (done) done({0, 0, Async::Status::Failed, {}, {QStringLiteral("lease_unavailable"), QStringLiteral("Lease check is unavailable")}});
+    if (done) done({0, 0, Async::Status::Failed, {}, {"lease_unavailable", "Lease check is unavailable"}});
     return 0;
 }
 
@@ -629,14 +631,14 @@ void ExtensionMediaResolver::releaseLease(const MediaLease &lease)
     if (lease.valid() && m_hooks.releaseLease) m_hooks.releaseLease(lease);
 }
 
-std::optional<quint64> ExtensionMediaResolver::beginRead(const PlayableSource &source, bool speculative)
+std::optional<std::uint64_t> ExtensionMediaResolver::beginRead(const PlayableSource &source, bool speculative)
 {
     return m_hooks.beginRead ? m_hooks.beginRead(source, speculative) : std::nullopt;
 }
 
-void ExtensionMediaResolver::endRead(const QString &extensionId, quint64 reservation)
+void ExtensionMediaResolver::endRead(const std::string &extensionId, std::uint64_t reservation)
 {
-    if (m_hooks.endRead) m_hooks.endRead(extensionId, reservation);
+    if (m_hooks.endRead) m_hooks.endRead(QString::fromStdString(extensionId), reservation);
 }
 
 void ExtensionMediaResolver::setLeaseInvalidatedCallback(LeaseInvalidated callback)
@@ -647,7 +649,7 @@ void ExtensionMediaResolver::setLeaseInvalidatedCallback(LeaseInvalidated callba
 void ExtensionMediaResolver::notifyLeaseInvalidated(const QString &extensionId, const QString &connectionId,
                                                     const QString &leaseId, const QString &reason)
 {
-    if (m_invalidated) m_invalidated(extensionId, connectionId, leaseId, reason);
+    if (m_invalidated) m_invalidated(extensionId.toStdString(), connectionId.toStdString(), leaseId.toStdString(), reason.toStdString());
 }
 
 void ExtensionMediaResolver::setSourceReadinessChangedCallback(SourceReadinessChanged callback)
@@ -658,5 +660,5 @@ void ExtensionMediaResolver::setSourceReadinessChangedCallback(SourceReadinessCh
 void ExtensionMediaResolver::notifySourceReadinessChanged(const QString &extensionId, const QString &connectionId,
                                                           bool ready, const QString &code, const QString &reason)
 {
-    if (m_sourceReadinessChanged) m_sourceReadinessChanged(extensionId, connectionId, ready, code, reason);
+    if (m_sourceReadinessChanged) m_sourceReadinessChanged(extensionId.toStdString(), connectionId.toStdString(), ready, code.toStdString(), reason.toStdString());
 }

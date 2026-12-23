@@ -1,9 +1,11 @@
 #include "playlist/PlaylistImportWorker.h"
 
 #include "db/Database.h"
+#include "native/Crypto.h"
 #include "playlist/PlaylistMatchIndex.h"
 
-#include "native/Crypto.h"
+#include <string>
+#include <utility>
 
 PlaylistImportWorker::PlaylistImportWorker(StoreFile dbPath)
     : m_dbPath(std::move(dbPath))
@@ -15,18 +17,17 @@ PlaylistImportWorker::~PlaylistImportWorker()
     delete m_db;
 }
 
-bool PlaylistImportWorker::ensureIndex(quint64 generation,
+bool PlaylistImportWorker::ensureIndex(std::uint64_t generation,
                                        const PlaylistImportCancellation &cancelled)
 {
     if (m_indexBuilt) {
         return true;
     }
     if (m_db == nullptr) {
-        const QString connName = QStringLiteral("playlist-import-%1")
-                                     .arg(QString::fromStdString(muzaiten::native::randomUuidV4()));
+        const std::string connName = "playlist-import-" + muzaiten::native::randomUuidV4();
         m_db = new Database(connName);
-        if (!m_db->openReadOnly(QString::fromStdString(m_dbPath.path()))) {
-            const QString err = m_db->lastError();
+        if (!m_db->openReadOnly(m_dbPath.path())) {
+            const std::string err = m_db->lastError();
             delete m_db;
             m_db = nullptr;
             error(generation, err);
@@ -45,9 +46,9 @@ bool PlaylistImportWorker::ensureIndex(quint64 generation,
     return true;
 }
 
-void PlaylistImportWorker::matchEntries(quint64 generation,
-                                       QVector<PlaylistImport::ImportEntry> entries, bool exactOnly,
-                                       const PlaylistImportCancellation &cancelled)
+void PlaylistImportWorker::matchEntries(std::uint64_t generation,
+                                        std::vector<PlaylistImport::ImportEntry> entries, bool exactOnly,
+                                        const PlaylistImportCancellation &cancelled)
 {
     if (cancelled->load(std::memory_order_relaxed) || !ensureIndex(generation, cancelled)) {
         return;

@@ -1,6 +1,7 @@
 #include "player/LocalMediaResolver.h"
-#include "native/Fs.h"
+
 #include "core/MediaRef.h"
+#include "native/Fs.h"
 
 #include <utility>
 
@@ -13,15 +14,15 @@ Async::RequestId LocalMediaResolver::resolve(const Track &track, ResolvePurpose,
 {
     Async::Result<PlayableSource> result;
     result.request = ++m_nextRequest;
-    const QString path = track.hasServiceSource() ? QString() : m_resolver ? m_resolver(track) : track.path;
-    if (!path.isEmpty()) {
+    const std::string path = track.hasServiceSource() ? std::string() : m_resolver ? m_resolver(track) : track.path;
+    if (!path.empty()) {
         result.status = Async::Status::Ok;
         PlayableSource source;
-        source.url = QString::fromStdString(muzaiten::native::fileUrlFromLocalPath(path.toStdString()));
+        source.url = muzaiten::native::fileUrlFromLocalPath(path);
         source.local = true;
         result.value = std::move(source);
     } else {
-        result.error = {QStringLiteral("unresolvable"), QStringLiteral("The local track has no readable path")};
+        result.error = {"unresolvable", "The local track has no readable path"};
     }
     const Async::RequestId request = result.request;
     done(std::move(result));

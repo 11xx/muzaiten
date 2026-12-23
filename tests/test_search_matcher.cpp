@@ -9,17 +9,17 @@ namespace {
 
 MatchField field(MatchFieldRole role, const QString &text, int weight = 0)
 {
-    return makeField(role, text, weight);
+    return makeField(role, text.toStdString(), weight);
 }
 
-MatchDocument doc(int row, QVector<MatchField> fields, QVector<MatchNumeric> numeric = {})
+MatchDocument doc(int row, std::vector<MatchField> fields, std::vector<MatchNumeric> numeric = {})
 {
     return {row, std::move(fields), std::move(numeric)};
 }
 
 bool matches(const MatchDocument &document, const QString &query, bool fuzzy = false)
 {
-    return matchDocument(document, SearchQuery::parse(query), fuzzy) != INT_MIN;
+    return matchDocument(document, SearchQuery::parse(query.toStdString()), fuzzy) != INT_MIN;
 }
 
 } // namespace
@@ -204,7 +204,7 @@ private slots:
     // three endings. Read as a literal "|", the query would match nothing.
     void barTermOrsAdjacentTerms()
     {
-        const QVector<MatchDocument> documents = {
+        const std::vector<MatchDocument> documents = {
             doc(0, {field(MatchFieldRole::Title, QStringLiteral("core main go"))}),
             doc(1, {field(MatchFieldRole::Title, QStringLiteral("core lib rb"))}),
             doc(2, {field(MatchFieldRole::Title, QStringLiteral("core tool py"))}),
@@ -214,7 +214,7 @@ private slots:
         for (const bool fuzzy : {false, true}) {
             QVector<int> rows;
             for (const PanelMatch &m : matchDocumentsInDisplayOrder(
-                     documents, SearchQuery::parse(QStringLiteral("^core go$ | rb$ | py$")), fuzzy)) {
+                     documents, SearchQuery::parse("^core go$ | rb$ | py$"), fuzzy)) {
                 rows.append(m.row);
             }
             QCOMPARE(rows, (QVector<int>{0, 1, 2}));
@@ -271,8 +271,8 @@ private slots:
     {
         const MatchDocument document = doc(0, {field(MatchFieldRole::Title, QStringLiteral("Blue")),
                                                field(MatchFieldRole::Path, QStringLiteral("/x/green.flac"))});
-        const SearchQuery title = SearchQuery::parse(QStringLiteral("blue"));
-        const SearchQuery either = SearchQuery::parse(QStringLiteral("green | blue"));
+        const SearchQuery title = SearchQuery::parse("blue");
+        const SearchQuery either = SearchQuery::parse("green | blue");
         QCOMPARE(matchDocument(document, either, false), matchDocument(document, title, false));
     }
 
@@ -294,14 +294,14 @@ private slots:
 
     void displayOrderIsPreserved()
     {
-        const QVector<MatchDocument> documents = {
+        const std::vector<MatchDocument> documents = {
             doc(7, {field(MatchFieldRole::Title, QStringLiteral("Beta Match"))}),
             doc(2, {field(MatchFieldRole::Title, QStringLiteral("Alpha Match"))}),
             doc(5, {field(MatchFieldRole::Title, QStringLiteral("Nope"))}),
         };
 
-        const QVector<PanelMatch> matches = matchDocumentsInDisplayOrder(documents, SearchQuery::parse(QStringLiteral("match")), false);
-        QCOMPARE(matches.size(), 2);
+        const std::vector<PanelMatch> matches = matchDocumentsInDisplayOrder(documents, SearchQuery::parse("match"), false);
+        QCOMPARE(matches.size(), std::size_t{2});
         QCOMPARE(matches.at(0).row, 7);
         QCOMPARE(matches.at(1).row, 2);
     }

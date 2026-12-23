@@ -78,15 +78,15 @@ ScanRun runPipeline(ScanPipeline &pipeline, Database &database, bool ingestPlace
 {
     ScanRun run;
     auto c1 = pipeline.enumeratedReady.connectScoped(
-        [&](const QVector<Track> &placeholders) {
-            run.placeholderCount += placeholders.size();
+        [&](const std::vector<Track> &placeholders) {
+            run.placeholderCount += static_cast<int>(placeholders.size());
             if (ingestPlaceholders) {
                 database.insertEnumeratedPlaceholders(placeholders);
             }
         });
     auto c2 = pipeline.batchReady.connectScoped(
-        [&](const QVector<Track> &tracks) {
-            run.batchTrackCount += tracks.size();
+        [&](const std::vector<Track> &tracks) {
+            run.batchTrackCount += static_cast<int>(tracks.size());
             database.beginTransaction();
             for (const Track &track : tracks) {
                 database.upsertTrack(track);
@@ -117,16 +117,16 @@ struct ThreadedRun {
         pipeline.reset(created);
         const auto token = alive.token();
         pipeline->batchReady.connect(token,
-            [this](const QVector<Track> &tracks) { emittedRows += static_cast<int>(tracks.size()); });
+            [this](const std::vector<Track> &tracks) { emittedRows += static_cast<int>(tracks.size()); });
         pipeline->missingReady.connect(token,
-            [this](const QStringList &) { ++missingSignals; });
-        pipeline->batchReady.connect(token, [this, token](QVector<Track> tracks) {
+            [this](const std::vector<std::string> &) { ++missingSignals; });
+        pipeline->batchReady.connect(token, [this, token](std::vector<Track> tracks) {
             muzaiten::native::postGuarded(*ownerLoop, token, [this, tracks = std::move(tracks)]() {
-                for (const Track &track : tracks) received.append(track.path);
+                for (const Track &track : tracks) received.append(QString::fromStdString(track.path));
                 delivery->release();
             });
         });
-        pipeline->finished.connect(token, [this, token](qint64, qint64, qint64, bool wasCanceled) {
+        pipeline->finished.connect(token, [this, token](std::int64_t, std::int64_t, std::int64_t, bool wasCanceled) {
             muzaiten::native::postGuarded(*ownerLoop, token, [this, wasCanceled]() {
                 ++finished;
                 canceled = wasCanceled;
@@ -208,21 +208,21 @@ void ScanPipelineTest::unreadableDirectoryDoesNotMarkTracksMissing()
     QVERIFY(QDir().mkpath(blocked));
     const auto restore = qScopeGuard([&] { QFile::setPermissions(blocked, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner); });
     QVERIFY(QFile::setPermissions(blocked, {}));
-    QHash<QString, TrackFingerprint> fingerprints;
-    fingerprints.insert(blocked + QStringLiteral("/known.flac"), {});
-    ScanPipeline pipeline(root.path(), 0, fingerprints, {});
+    std::unordered_map<std::string, TrackFingerprint> fingerprints;
+    fingerprints.emplace((blocked + QStringLiteral("/known.flac")).toStdString(), TrackFingerprint{});
+    ScanPipeline pipeline(root.path().toStdString(), 0, fingerprints, {});
     const auto good = root.filePath(QStringLiteral("readable.wav"));
     writeWav(good, 44100, 16, 2, 32);
     int missingCount = 0;
     QStringList warnings;
-    QVector<QVector<Track>> tags;
-    auto c1 = pipeline.missingReady.connectScoped([&](const QStringList &) { ++missingCount; });
-    auto c2 = pipeline.enumerationIncomplete.connectScoped([&](const QString &reason, bool) { warnings.append(reason); });
-    auto c3 = pipeline.batchReady.connectScoped([&](QVector<Track> batch) { tags.append(std::move(batch)); });
+    std::vector<std::vector<Track>> tags;
+    auto c1 = pipeline.missingReady.connectScoped([&](const std::vector<std::string> &) { ++missingCount; });
+    auto c2 = pipeline.enumerationIncomplete.connectScoped([&](const std::string &reason, bool) { warnings.append(QString::fromStdString(reason)); });
+    auto c3 = pipeline.batchReady.connectScoped([&](std::vector<Track> batch) { tags.push_back(std::move(batch)); });
     pipeline.run();
     QCOMPARE(missingCount, 0);
-    QCOMPARE(tags.size(), 1);
-    QCOMPARE(tags.first().first().path, good);
+    QCOMPARE(tags.size(), std::size_t{1});
+    QCOMPARE(tags.front().front().path, good.toStdString());
     QCOMPARE(warnings.size(), 1);
     QVERIFY(warnings.first().contains(blocked));
 
@@ -238,7 +238,7 @@ void ScanPipelineTest::unreadableDirectoryDoesNotMarkTracksMissing()
         {"unreadable/known.flac", {previous->observed.signature, 1, true, false, {}, true}}};
     ScanPipeline::Options options;
     options.delivery = std::make_shared<ScanDelivery>();
-    ScanPipeline core(root.path(), 0, {}, options);
+    ScanPipeline core(root.path().toStdString(), 0, {}, options);
     std::vector<std::string> reads;
     QStringList retired;
     core.selectFilePlacements([&] { return known; }, [&](const std::vector<std::string> &paths) {
@@ -271,14 +271,16 @@ void ScanPipelineTest::tagBatchesWaitForReceiverRelease()
     QFETCH(bool, fill);
     QTemporaryDir root;
     QVERIFY(root.isValid());
-    QHash<QString, TrackFingerprint> fingerprints;
+    std::unordered_map<std::string, TrackFingerprint> fingerprints;
     QStringList paths;
+    std::vector<std::string> pathsStd;
     for (int i = 0; i < 40; ++i) {
         const QString path = root.filePath(QStringLiteral("%1.wav").arg(i, 2, 10, QLatin1Char('0')));
         writeWav(path, 44100, 16, 2, 32);
         paths.append(path);
+        pathsStd.push_back(path.toStdString());
         // Known and scanned, but with a stale size: every file is re-read.
-        fingerprints.insert(path, {QFileInfo(path).lastModified().toSecsSinceEpoch(), -1, true});
+        fingerprints.emplace(path.toStdString(), TrackFingerprint{QFileInfo(path).lastModified().toSecsSinceEpoch(), -1, true});
     }
     ScanPipeline::Options options;
     options.walkerThreads = 1;
@@ -287,8 +289,8 @@ void ScanPipelineTest::tagBatchesWaitForReceiverRelease()
     options.lowPriority = false;
     ThreadedRun run;
     options.delivery = run.delivery;
-    run.start(fill ? new ScanPipeline(root.path(), paths, options)
-                   : new ScanPipeline(root.path(), 0, fingerprints, options));
+    run.start(fill ? new ScanPipeline(root.path().toStdString(), pathsStd, options)
+                   : new ScanPipeline(root.path().toStdString(), 0, fingerprints, options));
 
     QVERIFY2(run.waitUntilParked(std::chrono::seconds(10)), "the producer never waited for a release");
     QCOMPARE(run.delivery->state().emitted, 1);
@@ -320,13 +322,13 @@ void ScanPipelineTest::cancelWakesProducerParkedOnDelivery()
     QFETCH(bool, closeAsFailure);
     QTemporaryDir root;
     QVERIFY(root.isValid());
-    QHash<QString, TrackFingerprint> fingerprints;
+    std::unordered_map<std::string, TrackFingerprint> fingerprints;
     for (int i = 0; i < 24; ++i) {
         const QString path = root.filePath(QStringLiteral("%1.wav").arg(i));
         writeWav(path, 44100, 16, 2, 32);
-        fingerprints.insert(path, {0, -1, true});
+        fingerprints.emplace(path.toStdString(), TrackFingerprint{0, -1, true});
     }
-    fingerprints.insert(root.filePath(QStringLiteral("absent.wav")), {0, 1, true});
+    fingerprints.emplace(root.filePath(QStringLiteral("absent.wav")).toStdString(), TrackFingerprint{0, 1, true});
     ScanPipeline::Options options;
     options.walkerThreads = 1;
     options.tagThreads = 2;
@@ -334,7 +336,7 @@ void ScanPipelineTest::cancelWakesProducerParkedOnDelivery()
     options.lowPriority = false;
     ThreadedRun run;
     options.delivery = run.delivery;
-    run.start(new ScanPipeline(root.path(), 0, fingerprints, options));
+    run.start(new ScanPipeline(root.path().toStdString(), 0, fingerprints, options));
     QVERIFY(run.waitUntilParked(std::chrono::seconds(10)));
 
     QElapsedTimer woke;
@@ -386,30 +388,30 @@ void ScanPipelineTest::placeholderChunksFollowEnumeration()
     options.lowPriority = false;
     const int cap = std::max(1, chunkSize);
 
-    ScanPipeline pipeline(root.path(), 0, {}, options);
+    ScanPipeline pipeline(root.path().toStdString(), 0, {}, options);
     QStringList delivered;
     int chunks = 0;
     int oversized = 0;
-    auto pc = pipeline.enumeratedReady.connectScoped([&](const QVector<Track> &rows) {
+    auto pc = pipeline.enumeratedReady.connectScoped([&](const std::vector<Track> &rows) {
         ++chunks;
-        if (rows.isEmpty() || rows.size() > cap) ++oversized;
-        for (const Track &track : rows) delivered.append(track.path);
+        if (rows.empty() || rows.size() > static_cast<std::size_t>(cap)) ++oversized;
+        for (const Track &track : rows) delivered.append(QString::fromStdString(track.path));
     });
     pipeline.run();
     QCOMPARE(delivered, expected);
     QCOMPARE(chunks, (11 + cap - 1) / cap);
     QCOMPARE(oversized, 0);
 
-    const QString absent = root.filePath(QStringLiteral("absent.wav"));
-    ScanPipeline canceled(root.path(), 0, {{absent, {0, 1, true}}}, options);
+    const std::string absent = root.filePath(QStringLiteral("absent.wav")).toStdString();
+    ScanPipeline canceled(root.path().toStdString(), 0, {{absent, {0, 1, true}}}, options);
     int missingCount = 0;
     QVector<bool> finishedCanceled;
-    auto mc = canceled.missingReady.connectScoped([&](const QStringList &) { ++missingCount; });
-    auto fc = canceled.finished.connectScoped([&](qint64, qint64, qint64, bool wasCanceled) {
+    auto mc = canceled.missingReady.connectScoped([&](const std::vector<std::string> &) { ++missingCount; });
+    auto fc = canceled.finished.connectScoped([&](std::int64_t, std::int64_t, std::int64_t, bool wasCanceled) {
         finishedCanceled.push_back(wasCanceled);
     });
     int canceledChunks = 0;
-    auto ec = canceled.enumeratedReady.connectScoped([&](const QVector<Track> &) {
+    auto ec = canceled.enumeratedReady.connectScoped([&](const std::vector<Track> &) {
         ++canceledChunks;
         canceled.cancel();
     });
@@ -427,28 +429,28 @@ void ScanPipelineTest::finishedWaitsForMissingRelease()
 {
     QTemporaryDir root;
     QVERIFY(root.isValid());
-    QHash<QString, TrackFingerprint> fingerprints;
+    std::unordered_map<std::string, TrackFingerprint> fingerprints;
     for (int i = 0; i < 2; ++i) {
         const QString path = root.filePath(QStringLiteral("%1.wav").arg(i));
         writeWav(path, 44100, 16, 2, 32);
         const QFileInfo info(path);
-        fingerprints.insert(path, {info.lastModified().toSecsSinceEpoch(), info.size(), true});
+        fingerprints.emplace(path.toStdString(), TrackFingerprint{info.lastModified().toSecsSinceEpoch(), info.size(), true});
     }
-    const QString absent = root.filePath(QStringLiteral("absent.wav"));
-    fingerprints.insert(absent, {0, 1, true});
+    const std::string absent = root.filePath(QStringLiteral("absent.wav")).toStdString();
+    fingerprints.emplace(absent, TrackFingerprint{0, 1, true});
     ScanPipeline::Options options;
     options.walkerThreads = 1;
     options.lowPriority = false;
     ThreadedRun run;
     options.delivery = run.delivery;
-    QStringList missing;
-    run.start(new ScanPipeline(root.path(), 0, fingerprints, options));
-    auto missConn = run.pipeline->missingReady.connectScoped([&, loop = run.ownerLoop, tok = run.alive.token()](QStringList paths) {
+    std::vector<std::string> missing;
+    run.start(new ScanPipeline(root.path().toStdString(), 0, fingerprints, options));
+    auto missConn = run.pipeline->missingReady.connectScoped([&, loop = run.ownerLoop, tok = run.alive.token()](std::vector<std::string> paths) {
         muzaiten::native::postGuarded(*loop, tok, [&, paths = std::move(paths)]() { missing = paths; });
     });
 
     QVERIFY2(run.waitUntilParked(std::chrono::seconds(10)), "the producer never waited for the missing release");
-    QTRY_COMPARE(missing, QStringList{absent});
+    QTRY_COMPARE(missing, std::vector<std::string>{absent});
     QTest::qWait(100);
     QCOMPARE(run.finished, 0);
     run.delivery->release();
@@ -470,42 +472,42 @@ void ScanPipelineTest::fastFirstPassDefersThenFills()
     writeWav(wav16, 44100, 16, 2, 64);
     writeWav(wav24, 48000, 24, 2, 64);
 
-    const QString connectionName = QStringLiteral("scan-test-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+    const std::string connectionName = QStringLiteral("scan-test-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)).toStdString();
     Database database(connectionName);
-    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
+    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite")).toStdString()), database.lastError().c_str());
 
     // --- Foreground scan: new files become placeholders, tag read deferred. ---
     ScanPipeline::Options options;
     options.lowPriority = false;
     {
-        ScanPipeline scan(musicRoot, 0, database.trackFingerprints().value(), options);
+        ScanPipeline scan(musicRoot.toStdString(), 0, database.trackFingerprints().value(), options);
         const ScanRun run = runPipeline(scan, database, /*ingestPlaceholders=*/true);
         QCOMPARE(run.placeholderCount, 2);   // both files are new
         QCOMPARE(run.batchTrackCount, 0);    // nothing changed -> no foreground read
     }
 
     // Visible in the directory view, isolated from the artist/album browse.
-    QCOMPARE(database.tracksForDirectory(albumDir).size(), 2);
-    QVERIFY(database.albumArtists().isEmpty());
-    QVERIFY(database.allTracksForSearch().isEmpty());
-    QCOMPARE(database.enumeratedOnlyPaths().size(), 2);
-    QCOMPARE(database.enumeratedOnlyPaths(albumDir).size(), 2);
-    QVERIFY(!database.trackFingerprints()->value(wav16).metadataScanned);
+    QCOMPARE(database.tracksForDirectory(albumDir.toStdString()).size(), std::size_t{2});
+    QVERIFY(database.albumArtists().empty());
+    QVERIFY(database.allTracksForSearch().empty());
+    QCOMPARE(database.enumeratedOnlyPaths().size(), std::size_t{2});
+    QCOMPARE(database.enumeratedOnlyPaths(albumDir.toStdString()).size(), std::size_t{2});
+    QVERIFY(!database.trackFingerprints()->at(wav16.toStdString()).metadataScanned);
 
     // --- Background fill: read tags for the placeholder backlog. ---
     {
-        const QStringList pending = database.enumeratedOnlyPaths();
-        ScanPipeline fill(albumDir, pending, options);
+        const std::vector<std::string> pending = database.enumeratedOnlyPaths();
+        ScanPipeline fill(albumDir.toStdString(), pending, options);
         const ScanRun run = runPipeline(fill, database, /*ingestPlaceholders=*/false);
         QCOMPARE(run.batchTrackCount, 2);
     }
 
     // Now in the artist/album browse with bit depth populated, no backlog left.
-    QCOMPARE(database.albumArtists().size(), 1);
-    QVERIFY(database.enumeratedOnlyPaths().isEmpty());
-    QVERIFY(database.trackFingerprints()->value(wav16).metadataScanned);
-    const QVector<Search::SearchRecord> records = database.allTracksForSearch();
-    QCOMPARE(records.size(), 2);
+    QCOMPARE(database.albumArtists().size(), std::size_t{1});
+    QVERIFY(database.enumeratedOnlyPaths().empty());
+    QVERIFY(database.trackFingerprints()->at(wav16.toStdString()).metadataScanned);
+    const std::vector<Search::SearchRecord> records = database.allTracksForSearch();
+    QCOMPARE(records.size(), std::size_t{2});
     QList<int> depths;
     for (const Search::SearchRecord &record : records) {
         depths.append(record.bitDepth);
@@ -515,7 +517,7 @@ void ScanPipelineTest::fastFirstPassDefersThenFills()
 
     // --- Rescan: unchanged + scanned -> all skipped, nothing re-read. ---
     {
-        ScanPipeline rescan(musicRoot, 0, database.trackFingerprints().value(), options);
+        ScanPipeline rescan(musicRoot.toStdString(), 0, database.trackFingerprints().value(), options);
         const ScanRun run = runPipeline(rescan, database, /*ingestPlaceholders=*/true);
         QCOMPARE(run.placeholderCount, 0);
         QCOMPARE(run.batchTrackCount, 0);
@@ -534,9 +536,9 @@ void ScanPipelineTest::turboFillReadsEveryFile()
         writeWav(albumDir + QStringLiteral("/%1.wav").arg(i, 3, 10, QLatin1Char('0')), 44100, 16, 2, 32);
     }
 
-    const QString connectionName = QStringLiteral("scan-turbo-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+    const std::string connectionName = QStringLiteral("scan-turbo-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)).toStdString();
     Database database(connectionName);
-    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
+    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite")).toStdString()), database.lastError().c_str());
 
     // Over-provisioned (Turbo) worker pool + the adaptive gate must read every file
     // exactly once with no lost rows or hang.
@@ -545,29 +547,29 @@ void ScanPipelineTest::turboFillReadsEveryFile()
     options.profile = ScanPipeline::Profile::Turbo;
     options.batchSize = 4;  // many controller ticks
 
-    QStringList paths;
+    std::vector<std::string> paths;
     for (int i = 0; i < kFiles; ++i) {
-        paths.append(albumDir + QStringLiteral("/%1.wav").arg(i, 3, 10, QLatin1Char('0')));
+        paths.push_back((albumDir + QStringLiteral("/%1.wav").arg(i, 3, 10, QLatin1Char('0'))).toStdString());
     }
-    ScanPipeline fill(albumDir, paths, options);
+    ScanPipeline fill(albumDir.toStdString(), paths, options);
     const ScanRun run = runPipeline(fill, database, /*ingestPlaceholders=*/false);
     QCOMPARE(run.batchTrackCount, kFiles);
-    QCOMPARE(database.allTracksForSearch().size(), kFiles);
+    QCOMPARE(database.allTracksForSearch().size(), static_cast<std::size_t>(kFiles));
 
     // The streaming cursor must yield the same rows, honoring the batch cap and
     // actually chunking (not one big read).
     auto cursor = database.beginTrackSearchStream();
     QVERIFY(cursor != nullptr);
-    QVector<Search::SearchRecord> batch;
+    std::vector<Search::SearchRecord> batch;
     int streamed = 0;
     int batches = 0;
     while (cursor->nextBatch(7, batch)) {
-        QVERIFY(!batch.isEmpty());
+        QVERIFY(!batch.empty());
         QVERIFY(batch.size() <= 7);
         streamed += static_cast<int>(batch.size());
         ++batches;
     }
-    QVERIFY(batch.isEmpty()); // drained
+    QVERIFY(batch.empty()); // drained
     QCOMPARE(streamed, kFiles);
     QVERIFY(batches > 1);
 }
@@ -587,14 +589,14 @@ void ScanPipelineTest::audioExtensionsAreSupported()
     };
     for (const QString &extension : supported) {
         QVERIFY2(LibraryScanner::isSupportedAudioFile(
-                     QStringLiteral("/music/example.%1").arg(extension.toUpper())),
+                     QStringLiteral("/music/example.%1").arg(extension.toUpper()).toStdString()),
                  qPrintable(extension));
     }
 
-    QVERIFY(!LibraryScanner::isSupportedAudioFile(QStringLiteral("/music/example.ogx.txt")));
-    QVERIFY(!LibraryScanner::isSupportedAudioFile(QStringLiteral("/music/example.mkv")));
+    QVERIFY(!LibraryScanner::isSupportedAudioFile("/music/example.ogx.txt"));
+    QVERIFY(!LibraryScanner::isSupportedAudioFile("/music/example.mkv"));
     // Video containers stay out; MP4-family audio is reached through m4a/m4b.
-    QVERIFY(!LibraryScanner::isSupportedAudioFile(QStringLiteral("/music/example.mp4")));
+    QVERIFY(!LibraryScanner::isSupportedAudioFile("/music/example.mp4"));
 }
 
 void ScanPipelineTest::directoryExclusionsSkipTrashCustomGlobsUnreadableAndRetire()
@@ -602,6 +604,7 @@ void ScanPipelineTest::directoryExclusionsSkipTrashCustomGlobsUnreadableAndRetir
     QTemporaryDir tmp;
     QVERIFY(tmp.isValid());
     const QString root = tmp.filePath(QStringLiteral("library"));
+    const std::string rootStd = root.toStdString();
     const QString keepDir = root + QStringLiteral("/Artist/Album");
     const QString trashUidDir = root + QStringLiteral("/.Trash-1000/files");
     const QString trashDotDir = root + QStringLiteral("/.Trash");
@@ -625,35 +628,42 @@ void ScanPipelineTest::directoryExclusionsSkipTrashCustomGlobsUnreadableAndRetir
                              customGlobWav, archiveOldWav, nestedArchiveOldWav}) {
         writeWav(f, 44100, 16, 2, 32);
     }
+    const std::string keepWavStd = keepWav.toStdString();
+    const std::string trashUidWavStd = trashUidWav.toStdString();
+    const std::string trashDotWavStd = trashDotWav.toStdString();
+    const std::string lostFoundWavStd = lostFoundWav.toStdString();
+    const std::string customGlobWavStd = customGlobWav.toStdString();
+    const std::string archiveOldWavStd = archiveOldWav.toStdString();
+    const std::string nestedArchiveOldWavStd = nestedArchiveOldWav.toStdString();
 
     // 1. Default exclusions skip .Trash-1000, .Trash, and lost+found while indexing normal dirs.
     {
-        Database db(QStringLiteral("excl-default-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-        QVERIFY(db.open(tmp.filePath(QStringLiteral("default.sqlite"))));
+        Database db(QStringLiteral("excl-default-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)).toStdString());
+        QVERIFY(db.open(tmp.filePath(QStringLiteral("default.sqlite")).toStdString()));
         ScanPipeline::Options opts;
         opts.walkerThreads = 2;
         opts.tagThreads = 2;
         opts.lowPriority = false;
-        ScanPipeline scan(root, 0, {}, opts);
+        ScanPipeline scan(rootStd, 0, {}, opts);
         int warningCount = 0;
-        auto wc = scan.enumerationIncomplete.connectScoped([&](const QString &, bool) { ++warningCount; });
+        auto wc = scan.enumerationIncomplete.connectScoped([&](const std::string &, bool) { ++warningCount; });
         runPipeline(scan, db, /*ingestPlaceholders=*/true);
         QCOMPARE(warningCount, 0);
 
         const auto fps = db.trackFingerprints().value();
-        QVERIFY(fps.contains(keepWav));
-        QVERIFY(fps.contains(customGlobWav));
-        QVERIFY(fps.contains(archiveOldWav));
-        QVERIFY(fps.contains(nestedArchiveOldWav));
-        QVERIFY(!fps.contains(trashUidWav));
-        QVERIFY(!fps.contains(trashDotWav));
-        QVERIFY(!fps.contains(lostFoundWav));
+        QVERIFY(fps.contains(keepWavStd));
+        QVERIFY(fps.contains(customGlobWavStd));
+        QVERIFY(fps.contains(archiveOldWavStd));
+        QVERIFY(fps.contains(nestedArchiveOldWavStd));
+        QVERIFY(!fps.contains(trashUidWavStd));
+        QVERIFY(!fps.contains(trashDotWavStd));
+        QVERIFY(!fps.contains(lostFoundWavStd));
     }
 
     // 2. Custom glob (tmp-*) and root-relative path (archive/old, NOT keep/archive/old).
     {
-        Database db(QStringLiteral("excl-custom-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-        QVERIFY(db.open(tmp.filePath(QStringLiteral("custom.sqlite"))));
+        Database db(QStringLiteral("excl-custom-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)).toStdString());
+        QVERIFY(db.open(tmp.filePath(QStringLiteral("custom.sqlite")).toStdString()));
         ScanPipeline::Options opts;
         opts.walkerThreads = 2;
         opts.tagThreads = 2;
@@ -661,46 +671,46 @@ void ScanPipelineTest::directoryExclusionsSkipTrashCustomGlobsUnreadableAndRetir
         opts.excludedDirectories = muzaiten::scanner::defaultExcludedDirectories();
         opts.excludedDirectories.push_back(" tmp-* ");
         opts.excludedDirectories.push_back("/archive/old/");
-        ScanPipeline scan(root, 0, {}, opts);
+        ScanPipeline scan(rootStd, 0, {}, opts);
         runPipeline(scan, db, /*ingestPlaceholders=*/true);
 
         const auto fps = db.trackFingerprints().value();
-        QVERIFY(fps.contains(keepWav));
-        QVERIFY(fps.contains(nestedArchiveOldWav));
-        QVERIFY(!fps.contains(customGlobWav));
-        QVERIFY(!fps.contains(archiveOldWav));
-        QVERIFY(!fps.contains(trashUidWav));
+        QVERIFY(fps.contains(keepWavStd));
+        QVERIFY(fps.contains(nestedArchiveOldWavStd));
+        QVERIFY(!fps.contains(customGlobWavStd));
+        QVERIFY(!fps.contains(archiveOldWavStd));
+        QVERIFY(!fps.contains(trashUidWavStd));
     }
 
     // 3. Explicit empty list override scans .Trash-1000 and all system dirs.
     {
-        Database db(QStringLiteral("excl-empty-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-        QVERIFY(db.open(tmp.filePath(QStringLiteral("empty.sqlite"))));
+        Database db(QStringLiteral("excl-empty-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)).toStdString());
+        QVERIFY(db.open(tmp.filePath(QStringLiteral("empty.sqlite")).toStdString()));
         ScanPipeline::Options opts;
         opts.walkerThreads = 2;
         opts.tagThreads = 2;
         opts.lowPriority = false;
         opts.excludedDirectories = {};
-        ScanPipeline scan(root, 0, {}, opts);
+        ScanPipeline scan(rootStd, 0, {}, opts);
         runPipeline(scan, db, /*ingestPlaceholders=*/true);
 
         const auto fps = db.trackFingerprints().value();
-        QVERIFY(fps.contains(keepWav));
-        QVERIFY(fps.contains(trashUidWav));
-        QVERIFY(fps.contains(trashDotWav));
-        QVERIFY(fps.contains(lostFoundWav));
-        QVERIFY(fps.contains(customGlobWav));
-        QVERIFY(fps.contains(archiveOldWav));
+        QVERIFY(fps.contains(keepWavStd));
+        QVERIFY(fps.contains(trashUidWavStd));
+        QVERIFY(fps.contains(trashDotWavStd));
+        QVERIFY(fps.contains(lostFoundWavStd));
+        QVERIFY(fps.contains(customGlobWavStd));
+        QVERIFY(fps.contains(archiveOldWavStd));
     }
 
     // 4. Rescan after adding a directory to excludedDirectories retains previously indexed tracks
     //    non-destructively (no false disappearance in Legacy or Core mode) while hiding them at read time.
     {
-        Database db(QStringLiteral("excl-retain-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-        QVERIFY(db.open(tmp.filePath(QStringLiteral("retain.sqlite"))));
+        Database db(QStringLiteral("excl-retain-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)).toStdString());
+        QVERIFY(db.open(tmp.filePath(QStringLiteral("retain.sqlite")).toStdString()));
         db.setGuessedPlaceholdersVisible(true);
         ScanRoot sr;
-        sr.path = root;
+        sr.path = rootStd;
         sr.scanEnabled = true;
         sr.libraryEnabled = true;
         QVERIFY(db.saveScanRoot(sr));
@@ -711,55 +721,55 @@ void ScanPipelineTest::directoryExclusionsSkipTrashCustomGlobsUnreadableAndRetir
         opts.lowPriority = false;
         opts.profile = ScanPipeline::Profile::Turbo;
         opts.guessPlaceholders = true;
-        ScanPipeline initial(root, 0, {}, opts);
+        ScanPipeline initial(rootStd, 0, {}, opts);
         runPipeline(initial, db, /*ingestPlaceholders=*/true);
-        ScanPipeline fill(root, QStringList{keepWav, archiveOldWav, nestedArchiveOldWav}, opts);
+        ScanPipeline fill(rootStd, std::vector<std::string>{keepWavStd, archiveOldWavStd, nestedArchiveOldWavStd}, opts);
         runPipeline(fill, db, /*ingestPlaceholders=*/false);
-        QVERIFY(db.trackFingerprints().value().contains(archiveOldWav));
-        QVERIFY(db.trackFingerprints().value().value(keepWav).metadataScanned);
-        QVERIFY(db.trackFingerprints().value().value(archiveOldWav).metadataScanned);
+        QVERIFY(db.trackFingerprints().value().contains(archiveOldWavStd));
+        QVERIFY(db.trackFingerprints().value().at(keepWavStd).metadataScanned);
+        QVERIFY(db.trackFingerprints().value().at(archiveOldWavStd).metadataScanned);
 
         // Legacy rescan must NOT mark excluded tracks as missing.
         opts.excludedDirectories.push_back("archive/old");
-        ScanPipeline rescan(root, 0, db.trackFingerprints().value(), opts);
-        QStringList retired;
+        ScanPipeline rescan(rootStd, 0, db.trackFingerprints().value(), opts);
+        std::vector<std::string> retired;
         int warningCount = 0;
-        auto wc = rescan.enumerationIncomplete.connectScoped([&](const QString &, bool) { ++warningCount; });
-        auto mc = rescan.missingReady.connectScoped([&](const QStringList &paths) {
-            retired.append(paths);
+        auto wc = rescan.enumerationIncomplete.connectScoped([&](const std::string &, bool) { ++warningCount; });
+        auto mc = rescan.missingReady.connectScoped([&](const std::vector<std::string> &paths) {
+            retired.insert(retired.end(), paths.begin(), paths.end());
         });
         runPipeline(rescan, db, /*ingestPlaceholders=*/true);
         QCOMPARE(warningCount, 0);
-        QVERIFY(!retired.contains(archiveOldWav));
-        QVERIFY(!retired.contains(keepWav));
-        QVERIFY(!retired.contains(nestedArchiveOldWav));
-        QVERIFY(db.trackFingerprints().value().contains(archiveOldWav));
-        QVERIFY(!db.trackFingerprints().value().value(archiveOldWav).missing);
+        QVERIFY(!std::ranges::contains(retired, archiveOldWavStd));
+        QVERIFY(!std::ranges::contains(retired, keepWavStd));
+        QVERIFY(!std::ranges::contains(retired, nestedArchiveOldWavStd));
+        QVERIFY(db.trackFingerprints().value().contains(archiveOldWavStd));
+        QVERIFY(!db.trackFingerprints().value().at(archiveOldWavStd).missing);
 
         // Read-time hiding in Database: excluded tracks vanish from browse/search/directories
         // immediately on setting change without rescanning, while direct lookup stays intact.
-        const QString searchTokenBefore = db.searchContentState().revisionToken;
-        QVERIFY(db.setSetting(QStringLiteral("scan.excludedDirectories"),
-                              QStringLiteral("[\".Trash-*\",\"archive/old\"]")));
-        const QString searchTokenAfter = db.searchContentState().revisionToken;
-        QCOMPARE(searchTokenAfter.size(), 32);
+        const std::string searchTokenBefore = db.searchContentState().revisionToken;
+        QVERIFY(db.setSetting("scan.excludedDirectories",
+                              "[\".Trash-*\",\"archive/old\"]"));
+        const std::string searchTokenAfter = db.searchContentState().revisionToken;
+        QCOMPARE(searchTokenAfter.size(), std::size_t{32});
         QVERIFY(searchTokenAfter != searchTokenBefore);
 
         const auto searchRecords = db.allTracksForSearch();
-        const auto hasSearchPath = [&](const QString &p) {
+        const auto hasSearchPath = [&](const std::string &p) {
             return std::ranges::any_of(searchRecords, [&](const Search::SearchRecord &r) { return r.path == p; });
         };
-        QVERIFY(!hasSearchPath(archiveOldWav));
-        QVERIFY(hasSearchPath(keepWav));
-        QVERIFY(hasSearchPath(nestedArchiveOldWav));
-        QVERIFY(!db.trackForPath(archiveOldWav).path.isEmpty());
-        QVERIFY(db.tracksForDirectory(root + QStringLiteral("/archive/old")).isEmpty());
+        QVERIFY(!hasSearchPath(archiveOldWavStd));
+        QVERIFY(hasSearchPath(keepWavStd));
+        QVERIFY(hasSearchPath(nestedArchiveOldWavStd));
+        QVERIFY(!db.trackForPath(archiveOldWavStd).path.empty());
+        QVERIFY(db.tracksForDirectory(rootStd + "/archive/old").empty());
 
         // Clearing the exclusion restores visibility immediately with zero rescan.
-        QVERIFY(db.setSetting(QStringLiteral("scan.excludedDirectories"), QStringLiteral("[]")));
+        QVERIFY(db.setSetting("scan.excludedDirectories", "[]"));
         const auto restoredRecords = db.allTracksForSearch();
         QVERIFY(std::ranges::any_of(restoredRecords,
-            [&](const Search::SearchRecord &r) { return r.path == archiveOldWav; }));
+            [&](const Search::SearchRecord &r) { return r.path == archiveOldWavStd; }));
 
         // Core placement mode rescan must NOT emit an absence sighting (std::nullopt) for excluded paths.
         ScanPipeline::Options coreOpts;
@@ -769,7 +779,7 @@ void ScanPipelineTest::directoryExclusionsSkipTrashCustomGlobsUnreadableAndRetir
         coreOpts.excludedDirectories = muzaiten::scanner::defaultExcludedDirectories();
         coreOpts.excludedDirectories.push_back("archive/old");
         coreOpts.delivery = std::make_shared<ScanDelivery>();
-        coreOpts.loadFilePlacements = [&]() -> std::expected<ScanPipeline::PlacementMap, QString> {
+        coreOpts.loadFilePlacements = [&]() -> std::expected<ScanPipeline::PlacementMap, std::string> {
             ScanPipeline::PlacementMap map;
             ScanFileState present;
             present.version = 1;
@@ -779,7 +789,7 @@ void ScanPipelineTest::directoryExclusionsSkipTrashCustomGlobsUnreadableAndRetir
             map.emplace("keep/deleted.wav", present);
             return map;
         };
-        ScanPipeline coreScan(root, 0, {}, coreOpts);
+        ScanPipeline coreScan(rootStd, 0, {}, coreOpts);
         QStringList coreAbsent;
         auto fpc = coreScan.filePlacementsReady.connectScoped(
                 [&](const ScanFileChanges &changes) {
@@ -791,7 +801,7 @@ void ScanPipelineTest::directoryExclusionsSkipTrashCustomGlobsUnreadableAndRetir
             coreOpts.delivery->release();
         });
         int coreDoneCount = 0;
-        auto fdc = coreScan.finished.connectScoped([&](qint64, qint64, qint64, bool) { ++coreDoneCount; });
+        auto fdc = coreScan.finished.connectScoped([&](std::int64_t, std::int64_t, std::int64_t, bool) { ++coreDoneCount; });
         coreScan.run();
         QCOMPARE(coreDoneCount, 1);
         QVERIFY(!coreAbsent.contains(QStringLiteral("archive/old/d.wav")));
@@ -837,21 +847,21 @@ void ScanPipelineTest::directoryExclusionsSkipTrashCustomGlobsUnreadableAndRetir
         });
         QVERIFY(QFile::setPermissions(lockedTrash, {}));
 
-        Database db(QStringLiteral("excl-locked-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-        QVERIFY(db.open(tmp.filePath(QStringLiteral("locked_trash.sqlite"))));
+        Database db(QStringLiteral("excl-locked-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)).toStdString());
+        QVERIFY(db.open(tmp.filePath(QStringLiteral("locked_trash.sqlite")).toStdString()));
         ScanPipeline::Options opts;
         opts.walkerThreads = 2;
         opts.tagThreads = 2;
         opts.lowPriority = false;
-        ScanPipeline scan(root, 0, {}, opts);
+        ScanPipeline scan(rootStd, 0, {}, opts);
         int warningCount = 0;
-        auto wc = scan.enumerationIncomplete.connectScoped([&](const QString &, bool) { ++warningCount; });
+        auto wc = scan.enumerationIncomplete.connectScoped([&](const std::string &, bool) { ++warningCount; });
         runPipeline(scan, db, /*ingestPlaceholders=*/true);
         QCOMPARE(warningCount, 0);
 
         const auto fps = db.trackFingerprints().value();
-        QVERIFY(fps.contains(keepWav));
-        QVERIFY(!fps.contains(trashUidWav));
+        QVERIFY(fps.contains(keepWavStd));
+        QVERIFY(!fps.contains(trashUidWavStd));
     }
 }
 
@@ -922,7 +932,7 @@ void ScanPipelineTest::failedPlacementUnchangedSignatureRetryPolicy()
         options.forceFullRescan = forceFullRescan;
         options.delivery = std::make_shared<ScanDelivery>();
 
-        ScanPipeline core(root.path(), 0, {}, options);
+        ScanPipeline core(root.path().toStdString(), 0, {}, options);
         core.selectFilePlacements([&] { return known; }, [&](const std::vector<std::string> &paths) {
             result.reads.insert(result.reads.end(), paths.begin(), paths.end());
             return ScanPipeline::FileReadList{};
@@ -935,7 +945,7 @@ void ScanPipelineTest::failedPlacementUnchangedSignatureRetryPolicy()
             }
             options.delivery->release();
         });
-        auto sc3 = core.finished.connectScoped([&](qint64, qint64, qint64 skipped, bool canceled) {
+        auto sc3 = core.finished.connectScoped([&](std::int64_t, std::int64_t, std::int64_t skipped, bool canceled) {
             QVERIFY(!canceled);
             result.skipped = skipped;
         });

@@ -1,32 +1,51 @@
 #include "extensions/ServiceRouting.h"
+
 #include "core/Track.h"
 #include "musicdata/ReaderRules.h"
+#include "native/Utf8.h"
 
-#include <QSet>
 #include <algorithm>
+#include <unordered_set>
 
-QStringList ExtensionRouteEntry::eligibleAccounts() const
+namespace {
+
+bool containsString(const std::vector<std::string> &list, std::string_view value)
 {
-    QSet<QString> accounts;
-    if (!connectedAccountIds.isEmpty()) {
-        for (const QString &acct : connectedAccountIds) {
-            if (!acct.isEmpty()) accounts.insert(acct);
+    return std::ranges::find(list, value) != list.end();
+}
+
+std::optional<std::pair<std::string, std::string>> parseAccountInstance(std::string_view instance)
+{
+    const auto parts = muzaiten::native::split(instance, '/', /*keepEmpty=*/true);
+    if (parts.size() < 3 || parts[0].empty() || parts[1].empty())
+        return std::nullopt;
+    return std::pair{std::string(parts[0]), std::string(parts[1])};
+}
+
+} // namespace
+
+std::vector<std::string> ExtensionRouteEntry::eligibleAccounts() const
+{
+    std::unordered_set<std::string> accounts;
+    if (!connectedAccountIds.empty()) {
+        for (const std::string &acct : connectedAccountIds) {
+            if (!acct.empty()) accounts.insert(acct);
         }
-        if (!activeAccountId.isEmpty()) accounts.insert(activeAccountId);
+        if (!activeAccountId.empty()) accounts.insert(activeAccountId);
     } else {
-        if (!activeAccountId.isEmpty()) accounts.insert(activeAccountId);
-        for (auto it = accountPinsByConnection.constBegin(); it != accountPinsByConnection.constEnd(); ++it) {
-            if (!it.value().isEmpty()) accounts.insert(it.value());
+        if (!activeAccountId.empty()) accounts.insert(activeAccountId);
+        for (const auto &[conn, acct] : accountPinsByConnection) {
+            if (!acct.empty()) accounts.insert(acct);
         }
-        if (accounts.isEmpty() && !activeConnectionId.isEmpty())
+        if (accounts.empty() && !activeConnectionId.empty())
             accounts.insert(activeConnectionId);
     }
-    QStringList out(accounts.begin(), accounts.end());
+    std::vector<std::string> out(accounts.begin(), accounts.end());
     std::ranges::sort(out);
     return out;
 }
 
-std::optional<ExtensionServiceItem> ExtensionRouteEntry::serviceItemFor(QStringView subjectKind) const
+std::optional<ExtensionServiceItem> ExtensionRouteEntry::serviceItemFor(std::string_view subjectKind) const
 {
     for (const auto &entry : serviceItems) {
         if (entry.subjectKind == subjectKind) return entry;
@@ -40,7 +59,7 @@ std::optional<ExtensionServiceItem> ExtensionRouteEntry::playableServiceItem() c
     int candidateCount = 0;
     for (const auto &entry : serviceItems) {
         if (entry.playable.value_or(false)) return entry;
-        if ((entry.subjectKind == QLatin1String("recording") || entry.subjectKind == QLatin1String("track"))
+        if ((entry.subjectKind == "recording" || entry.subjectKind == "track")
             && entry.playable != std::optional<bool>(false)) {
             soleCandidate = &entry;
             ++candidateCount;
@@ -57,8 +76,9 @@ std::shared_ptr<const ServiceRoutingTable> ServiceRoutingTable::empty()
 }
 
 std::shared_ptr<const ServiceRoutingTable> ServiceRoutingTable::build(
-    QVector<ExtensionRouteEntry> extensions,
-    QHash<QString, QString> preferredRoutes, ConnectionStorage storage, bool checkingFingerprints)
+    std::vector<ExtensionRouteEntry> extensions,
+    std::unordered_map<std::string, std::string> preferredRoutes,
+    ConnectionStorage storage, bool checkingFingerprints)
 {
     auto table = std::make_shared<ServiceRoutingTable>();
     table->m_connectionStorage = storage;
@@ -66,114 +86,104 @@ std::shared_ptr<const ServiceRoutingTable> ServiceRoutingTable::build(
     std::ranges::sort(extensions, {}, &ExtensionRouteEntry::id);
     table->m_extensions = std::move(extensions);
     table->m_extensionIndex.reserve(table->m_extensions.size());
-    for (qsizetype i = 0; i < table->m_extensions.size(); ++i) {
-        const auto &ext = table->m_extensions.at(i);
-        if (ext.id.isEmpty()) continue;
-        table->m_extensionIndex.insert(ext.id, i);
+    for (std::size_t i = 0; i < table->m_extensions.size(); ++i) {
+        const auto &ext = table->m_extensions[i];
+        if (ext.id.empty()) continue;
+        table->m_extensionIndex.emplace(ext.id, i);
         if (ext.isEligibleForPlayback()) {
-            for (const QString &service : ext.services)
-                table->m_eligibleByService[service].append(i);
+            for (const std::string &service : ext.services)
+                table->m_eligibleByService[service].push_back(i);
         } else if (ext.isDisabledPlaybackProvider()) {
-            for (const QString &service : ext.services)
-                table->m_disabledByService[service].append(i);
+            for (const std::string &service : ext.services)
+                table->m_disabledByService[service].push_back(i);
         }
         if (ext.valid && ext.enabled) {
-            for (const QString &service : ext.services)
-                table->m_actionEligibleByService[service].append(i);
+            for (const std::string &service : ext.services)
+                table->m_actionEligibleByService[service].push_back(i);
         } else if (ext.valid && !ext.enabled) {
-            for (const QString &service : ext.services)
-                table->m_actionDisabledByService[service].append(i);
+            for (const std::string &service : ext.services)
+                table->m_actionDisabledByService[service].push_back(i);
         }
     }
-    for (auto it = preferredRoutes.constBegin(); it != preferredRoutes.constEnd(); ++it) {
-        const QString service = it.key().trimmed();
-        const QString extId = it.value().trimmed();
-        if (!service.isEmpty() && !extId.isEmpty())
-            table->m_preferredRoutes.insert(service, extId);
+    for (const auto &[rawService, rawExtId] : preferredRoutes) {
+        const std::string service = muzaiten::native::trimUnicode(rawService);
+        const std::string extId = muzaiten::native::trimUnicode(rawExtId);
+        if (!service.empty() && !extId.empty())
+            table->m_preferredRoutes[service] = extId;
     }
     return table;
 }
 
-namespace {
-std::optional<std::pair<QString, QString>> parseAccountInstance(const QString &instance)
-{
-    const QStringList parts = instance.split(QLatin1Char('/'));
-    if (parts.size() < 3 || parts.at(0).isEmpty() || parts.at(1).isEmpty())
-        return std::nullopt;
-    return std::pair{parts.at(0), parts.at(1)};
-}
-} // namespace
-
 ServiceRouteResult ServiceRoutingTable::routeToSpecificExtension(
-    const QString &extensionId, const QString &service, const QString &key, const QString &connectionId,
-    bool requirePlayback) const
+    const std::string &extensionId, const std::string &service, const std::string &key,
+    const std::string &connectionId, bool requirePlayback) const
 {
     if (connectionId == ExtensionCatalogue::extensionOwnerAccountToken) {
         return {ServiceRouteResult::Status::AccountNotSignedIn, extensionId, {}, service, {}, {},
-                QStringLiteral("Invalid extension account pin.")};
+                "Invalid extension account pin."};
     }
-    const auto it = m_extensionIndex.constFind(extensionId);
-    if (it == m_extensionIndex.cend()) {
+    const auto it = m_extensionIndex.find(extensionId);
+    if (it == m_extensionIndex.end()) {
         return {ServiceRouteResult::Status::NoProvider, {}, {}, service, {}, {},
-                QStringLiteral("Owning extension %1 is not installed.").arg(extensionId)};
+                "Owning extension " + extensionId + " is not installed."};
     }
-    const auto &ext = m_extensions.at(it.value());
+    const auto &ext = m_extensions[it->second];
     const bool eligible = requirePlayback ? ext.isEligibleForPlayback() : (ext.valid && ext.enabled);
     if (eligible) {
-        const QString uri = MediaRef{ext.id, key}.toUri();
-        if (uri.isEmpty()) {
+        const std::string uri = MediaRef{ext.id, key}.toUri();
+        if (uri.empty()) {
             return {ServiceRouteResult::Status::NoProvider, {}, {}, service, {}, {},
-                    QStringLiteral("Listing key cannot be represented as a media URI.")};
+                    "Listing key cannot be represented as a media URI."};
         }
         return {ServiceRouteResult::Status::Routed, ext.id, connectionId, service, uri, {}, {}};
     }
     const bool disabled = requirePlayback ? ext.isDisabledPlaybackProvider() : (ext.valid && !ext.enabled);
     if (disabled) {
-        const QString displayName = ext.name.isEmpty() ? ext.id : ext.name;
+        const std::string &displayName = ext.name.empty() ? ext.id : ext.name;
         return {ServiceRouteResult::Status::ExtensionDisabled, ext.id, connectionId, service, {}, {ext.id},
-                QStringLiteral("Enable extension %1 to play this item.").arg(displayName)};
+                "Enable extension " + displayName + " to play this item."};
     }
     return {ServiceRouteResult::Status::NoProvider, {}, {}, service, {}, {},
-            QStringLiteral("Extension %1 does not provide media playback.").arg(ext.id)};
+            "Extension " + ext.id + " does not provide media playback."};
 }
 
-ServiceRouteResult ServiceRoutingTable::routePublicListing(const QString &service, const QString &key) const
+ServiceRouteResult ServiceRoutingTable::routePublicListing(const std::string &service, const std::string &key) const
 {
     return routePublicListingImpl(service, key, true);
 }
 
 ServiceRouteResult ServiceRoutingTable::routePublicListingImpl(
-    const QString &service, const QString &key, bool requirePlayback) const
+    const std::string &service, const std::string &key, bool requirePlayback) const
 {
-    if (service.isEmpty() || key.isEmpty()) {
+    if (service.empty() || key.empty()) {
         return {ServiceRouteResult::Status::NoProvider, {}, {}, service, {}, {},
-                QStringLiteral("Listing is missing a service or item key.")};
+                "Listing is missing a service or item key."};
     }
 
     const auto &eligibleMap = requirePlayback ? m_eligibleByService : m_actionEligibleByService;
-    const auto eligibleIt = eligibleMap.constFind(service);
-    if (eligibleIt != eligibleMap.cend() && !eligibleIt.value().isEmpty()) {
-        const auto &indices = eligibleIt.value();
+    const auto eligibleIt = eligibleMap.find(service);
+    if (eligibleIt != eligibleMap.end() && !eligibleIt->second.empty()) {
+        const auto &indices = eligibleIt->second;
         if (indices.size() == 1) {
-            return routeToSpecificExtension(m_extensions.at(indices.first()).id, service, key, {}, requirePlayback);
+            return routeToSpecificExtension(m_extensions[indices.front()].id, service, key, {}, requirePlayback);
         }
 
         // Multiple eligible providers: operator setting first, then unique primary declarer.
-        const QString preferred = m_preferredRoutes.value(service);
-        if (!preferred.isEmpty()) {
-            for (const qsizetype idx : indices) {
-                if (m_extensions.at(idx).id == preferred)
-                    return routeToSpecificExtension(preferred, service, key, {}, requirePlayback);
+        const auto prefIt = m_preferredRoutes.find(service);
+        if (prefIt != m_preferredRoutes.end() && !prefIt->second.empty()) {
+            for (const std::size_t idx : indices) {
+                if (m_extensions[idx].id == prefIt->second)
+                    return routeToSpecificExtension(prefIt->second, service, key, {}, requirePlayback);
             }
         }
 
-        QString primaryExt;
+        std::string primaryExt;
         int primaryCount = 0;
-        QStringList candidates;
+        std::vector<std::string> candidates;
         candidates.reserve(indices.size());
-        for (const qsizetype idx : indices) {
-            const auto &ext = m_extensions.at(idx);
-            candidates.append(ext.id);
+        for (const std::size_t idx : indices) {
+            const auto &ext = m_extensions[idx];
+            candidates.push_back(ext.id);
             if (ext.primaryService() == service) {
                 primaryExt = ext.id;
                 ++primaryCount;
@@ -183,117 +193,117 @@ ServiceRouteResult ServiceRoutingTable::routePublicListingImpl(
             return routeToSpecificExtension(primaryExt, service, key, {}, requirePlayback);
 
         return {ServiceRouteResult::Status::Ambiguous, {}, {}, service, {}, candidates,
-                QStringLiteral("Several enabled extensions provide %1.").arg(service)};
+                "Several enabled extensions provide " + service + "."};
     }
 
     const auto &disabledMap = requirePlayback ? m_disabledByService : m_actionDisabledByService;
-    const auto disabledIt = disabledMap.constFind(service);
-    if (disabledIt != disabledMap.cend() && !disabledIt.value().isEmpty()) {
-        const auto &indices = disabledIt.value();
-        QStringList disabledIds;
+    const auto disabledIt = disabledMap.find(service);
+    if (disabledIt != disabledMap.end() && !disabledIt->second.empty()) {
+        const auto &indices = disabledIt->second;
+        std::vector<std::string> disabledIds;
         disabledIds.reserve(indices.size());
-        for (const qsizetype idx : indices)
-            disabledIds.append(m_extensions.at(idx).id);
-        const auto &first = m_extensions.at(indices.first());
-        const QString displayName = first.name.isEmpty() ? first.id : first.name;
-        const QString msg = indices.size() == 1
-            ? QStringLiteral("Enable extension %1 to play %2 items.").arg(displayName, service)
-            : QStringLiteral("Enable an extension for %1 to play this item.").arg(service);
+        for (const std::size_t idx : indices)
+            disabledIds.push_back(m_extensions[idx].id);
+        const auto &first = m_extensions[indices.front()];
+        const std::string &displayName = first.name.empty() ? first.id : first.name;
+        const std::string msg = indices.size() == 1
+            ? "Enable extension " + displayName + " to play " + service + " items."
+            : "Enable an extension for " + service + " to play this item.";
         return {ServiceRouteResult::Status::ExtensionDisabled, first.id, {}, service, {}, disabledIds, msg};
     }
 
     return {ServiceRouteResult::Status::NoProvider, {}, {}, service, {}, {},
-            QStringLiteral("No installed extension provides playback for %1.").arg(service)};
+            "No installed extension provides playback for " + service + "."};
 }
 
 ServiceRouteResult ServiceRoutingTable::routeAccountListing(
-    const QString &service, const QString &key, const QString &owningExtensionId,
-    const QString &owningAccountId, const QString &instance, const QString &savedAccountPin) const
+    const std::string &service, const std::string &key, const std::string &owningExtensionId,
+    const std::string &owningAccountId, const std::string &instance, const std::string &savedAccountPin) const
 {
     return routeAccountListingImpl(service, key, owningExtensionId, owningAccountId, instance, true, savedAccountPin);
 }
 
 ServiceRouteResult ServiceRoutingTable::routeAccountListingImpl(
-    const QString &service, const QString &key, const QString &owningExtensionId,
-    const QString &owningAccountId, const QString &instance, bool requirePlayback,
-    const QString &savedAccountPin) const
+    const std::string &service, const std::string &key, const std::string &owningExtensionId,
+    const std::string &owningAccountId, const std::string &instance, bool requirePlayback,
+    const std::string &savedAccountPin) const
 {
-    if (key.isEmpty()) {
+    if (key.empty()) {
         return {ServiceRouteResult::Status::NoProvider, {}, {}, service, {}, {},
-                QStringLiteral("Listing is missing an item key.")};
+                "Listing is missing an item key."};
     }
 
-    QString resolvedExt;
-    QString resolvedAccount;
-    if (!owningExtensionId.isEmpty() || !owningAccountId.isEmpty()) {
-        if (owningExtensionId.isEmpty() || owningAccountId.isEmpty()) {
+    std::string resolvedExt;
+    std::string resolvedAccount;
+    if (!owningExtensionId.empty() || !owningAccountId.empty()) {
+        if (owningExtensionId.empty() || owningAccountId.empty()) {
             return {ServiceRouteResult::Status::NoProvider, {}, {}, service, {}, {},
-                    QStringLiteral("Account listing is missing ownership details.")};
+                    "Account listing is missing ownership details."};
         }
-        if (!instance.isEmpty()) {
+        if (!instance.empty()) {
             const auto parsed = parseAccountInstance(instance);
             if (!parsed || parsed->first != owningExtensionId || parsed->second != owningAccountId) {
                 return {ServiceRouteResult::Status::NoProvider, {}, {}, service, {}, {},
-                        QStringLiteral("Account listing ownership does not match its instance.")};
+                        "Account listing ownership does not match its instance."};
             }
         }
         resolvedExt = owningExtensionId;
         resolvedAccount = owningAccountId;
-    } else if (!service.isEmpty() && instance == service + QLatin1String("/media/recording/recording")) {
+    } else if (!service.empty() && instance == service + "/media/recording/recording") {
         resolvedExt = service;
-        resolvedAccount = QStringLiteral("media");
+        resolvedAccount = "media";
     } else {
         return {ServiceRouteResult::Status::NoProvider, {}, {}, service, {}, {},
-                QStringLiteral("Account listing is missing an owning extension or account.")};
+                "Account listing is missing an owning extension or account."};
     }
 
-    const auto it = m_extensionIndex.constFind(resolvedExt);
-    if (it == m_extensionIndex.cend()) {
+    const auto it = m_extensionIndex.find(resolvedExt);
+    if (it == m_extensionIndex.end()) {
         return {ServiceRouteResult::Status::NoProvider, {}, {}, service, {}, {},
-                QStringLiteral("Owning extension %1 is not installed.").arg(resolvedExt)};
+                "Owning extension " + resolvedExt + " is not installed."};
     }
-    const auto &ext = m_extensions.at(it.value());
+    const auto &ext = m_extensions[it->second];
     const bool disabled = requirePlayback ? ext.isDisabledPlaybackProvider() : (ext.valid && !ext.enabled);
     if (disabled) {
-        const QString displayName = ext.name.isEmpty() ? ext.id : ext.name;
+        const std::string &displayName = ext.name.empty() ? ext.id : ext.name;
         return {ServiceRouteResult::Status::ExtensionDisabled, ext.id, resolvedAccount, service, {}, {ext.id},
-                QStringLiteral("Enable extension %1 to play this item.").arg(displayName)};
+                "Enable extension " + displayName + " to play this item."};
     }
     const bool eligible = requirePlayback ? ext.isEligibleForPlayback() : (ext.valid && ext.enabled);
     if (!eligible) {
         return {ServiceRouteResult::Status::NoProvider, {}, {}, service, {}, {},
-                QStringLiteral("Extension %1 does not provide media playback.").arg(ext.id)};
+                "Extension " + ext.id + " does not provide media playback."};
     }
 
-    const QString displayName = ext.name.isEmpty() ? ext.id : ext.name;
+    const std::string &displayName = ext.name.empty() ? ext.id : ext.name;
     // Profile-wide legacy extension media observations carry the sentinel account "media"
     // with service == extensionId and instance "<extensionId>/media/recording/recording".
-    const bool isLegacyMediaSentinel = resolvedAccount == QLatin1String("media")
+    const bool isLegacyMediaSentinel = resolvedAccount == "media"
         && service == ext.id
-        && (instance.isEmpty() || instance == ext.id + QLatin1String("/media/recording/recording"));
+        && (instance.empty() || instance == ext.id + "/media/recording/recording");
     const bool isExtensionOwned = resolvedAccount == ExtensionCatalogue::extensionOwnerAccountToken;
 
     if ((isExtensionOwned || isLegacyMediaSentinel) && !ext.hasAccountConnections()) {
-        if (!savedAccountPin.isEmpty()) {
+        if (!savedAccountPin.empty()) {
             return {ServiceRouteResult::Status::AccountNotSignedIn, ext.id, {}, service, {}, {ext.id},
-                    QStringLiteral("Sign in to the owning account in %1 to play this item.").arg(displayName)};
+                    "Sign in to the owning account in " + displayName + " to play this item."};
         }
         return routeToSpecificExtension(ext.id, service, key, {}, requirePlayback);
     }
 
     if (isLegacyMediaSentinel || isExtensionOwned) {
-        if (!savedAccountPin.isEmpty()) {
+        if (!savedAccountPin.empty()) {
             if (savedAccountPin == ExtensionCatalogue::extensionOwnerAccountToken) {
                 return {ServiceRouteResult::Status::AccountNotSignedIn, ext.id, {}, service, {}, {ext.id},
-                        QStringLiteral("Invalid extension account pin.")};
+                        "Invalid extension account pin."};
             }
             if (m_connectionStorage == ConnectionStorage::Loading) {
                 return {ServiceRouteResult::Status::ConnectionsLoading, ext.id, {}, service, {}, {ext.id},
-                        QStringLiteral("Waiting for accounts to load")};
+                        "Waiting for accounts to load"};
             }
             if (m_connectionStorage == ConnectionStorage::Unavailable) {
                 return {ServiceRouteResult::Status::NoProvider, ext.id, {}, service, {}, {ext.id},
-                        QStringLiteral("Extension account storage is unavailable.")};
+                        "Extension account storage is unavailable."};
             }
             if (ext.usesConnections) {
                 if (const auto active = connectionForAccountPin(ext.id, savedAccountPin)) {
@@ -301,23 +311,23 @@ ServiceRouteResult ServiceRoutingTable::routeAccountListingImpl(
                 }
             }
             return {ServiceRouteResult::Status::AccountNotSignedIn, ext.id, savedAccountPin, service, {}, {ext.id},
-                    QStringLiteral("Sign in to the owning account in %1 to play this item.").arg(displayName)};
+                    "Sign in to the owning account in " + displayName + " to play this item."};
         }
         if (!ext.usesConnections) {
             return {ServiceRouteResult::Status::NoProvider, ext.id, {}, service, {}, {ext.id},
-                    QStringLiteral("No account is available to play this item in %1.").arg(displayName)};
+                    "No account is available to play this item in " + displayName + "."};
         }
         if (m_connectionStorage == ConnectionStorage::Loading) {
             return {ServiceRouteResult::Status::ConnectionsLoading, ext.id, {}, service, {}, {ext.id},
-                    QStringLiteral("Waiting for accounts to load")};
+                    "Waiting for accounts to load"};
         }
         if (m_connectionStorage == ConnectionStorage::Unavailable) {
             return {ServiceRouteResult::Status::NoProvider, ext.id, {}, service, {}, {ext.id},
-                    QStringLiteral("Extension account storage is unavailable.")};
+                    "Extension account storage is unavailable."};
         }
-        if (ext.activeConnectionId.isEmpty()) {
+        if (ext.activeConnectionId.empty()) {
             return {ServiceRouteResult::Status::AccountNotSignedIn, ext.id, {}, service, {}, {ext.id},
-                    QStringLiteral("Sign in to %1 to play this item.").arg(displayName)};
+                    "Sign in to " + displayName + " to play this item."};
         }
         const auto accounts = ext.eligibleAccounts();
         if (accounts.size() == 1) {
@@ -325,45 +335,46 @@ ServiceRouteResult ServiceRoutingTable::routeAccountListingImpl(
         }
         if (accounts.size() > 1) {
             return {ServiceRouteResult::Status::ChooseAccount, ext.id, {}, service, {}, {ext.id},
-                    QStringLiteral("Choose an account in %1 to play this item.").arg(displayName)};
+                    "Choose an account in " + displayName + " to play this item."};
         }
         return {ServiceRouteResult::Status::AccountNotSignedIn, ext.id, {}, service, {}, {ext.id},
-                QStringLiteral("Sign in to %1 to play this item.").arg(displayName)};
+                "Sign in to " + displayName + " to play this item."};
     }
 
     if (m_connectionStorage == ConnectionStorage::Loading) {
         return {ServiceRouteResult::Status::ConnectionsLoading, ext.id, resolvedAccount, service, {}, {ext.id},
-                QStringLiteral("Waiting for accounts to load")};
+                "Waiting for accounts to load"};
     }
     if (m_connectionStorage == ConnectionStorage::Unavailable) {
         return {ServiceRouteResult::Status::NoProvider, ext.id, resolvedAccount, service, {}, {ext.id},
-                QStringLiteral("Extension account storage is unavailable.")};
+                "Extension account storage is unavailable."};
     }
-    if (!ext.usesConnections || ext.activeConnectionId.isEmpty()) {
+    if (!ext.usesConnections || ext.activeConnectionId.empty()) {
         return {ServiceRouteResult::Status::AccountNotSignedIn, ext.id, resolvedAccount, service, {}, {ext.id},
-                QStringLiteral("Sign in to the owning account in %1 to play this item.").arg(displayName)};
+                "Sign in to the owning account in " + displayName + " to play this item."};
     }
-    const bool accountMatches = !ext.activeAccountId.isEmpty()
-        && (resolvedAccount == ext.activeAccountId || ext.activeAccountConnectionIds.contains(resolvedAccount));
+    const bool accountMatches = !ext.activeAccountId.empty()
+        && (resolvedAccount == ext.activeAccountId || containsString(ext.activeAccountConnectionIds, resolvedAccount));
     if (!accountMatches) {
         return {ServiceRouteResult::Status::AccountNotSignedIn, ext.id, resolvedAccount, service, {}, {ext.id},
-                QStringLiteral("Sign in to the owning account in %1 to play this item.").arg(displayName)};
+                "Sign in to the owning account in " + displayName + " to play this item."};
     }
     return routeToSpecificExtension(ext.id, service, key, ext.activeConnectionId, requirePlayback);
 }
 
-std::optional<QString> ServiceRoutingTable::connectionForAccountPin(const QString &extensionId, const QString &pin) const
+std::optional<std::string> ServiceRoutingTable::connectionForAccountPin(const std::string &extensionId, const std::string &pin) const
 {
     if (!observationOwnersReady()) return std::nullopt;
-    if (pin.isEmpty()) return QString{};
+    if (pin.empty()) return std::string{};
     if (pin == ExtensionCatalogue::extensionOwnerAccountToken) return std::nullopt;
-    const auto it = m_extensionIndex.constFind(extensionId);
-    if (it == m_extensionIndex.cend()) return std::nullopt;
-    const auto &ext = m_extensions.at(it.value());
-    if (!ext.enabled || ext.activeConnectionId.isEmpty()) return std::nullopt;
-    const auto account = ext.accountPinsByConnection.value(pin, pin);
+    const auto it = m_extensionIndex.find(extensionId);
+    if (it == m_extensionIndex.end()) return std::nullopt;
+    const auto &ext = m_extensions[it->second];
+    if (!ext.enabled || ext.activeConnectionId.empty()) return std::nullopt;
+    const auto pinIt = ext.accountPinsByConnection.find(pin);
+    const std::string &account = pinIt != ext.accountPinsByConnection.end() ? pinIt->second : pin;
     if (ext.activeConnectionId != pin && ext.activeAccountId != account
-        && !ext.activeAccountConnectionIds.contains(pin)) return std::nullopt;
+        && !containsString(ext.activeAccountConnectionIds, pin)) return std::nullopt;
     return ext.activeConnectionId;
 }
 
@@ -372,14 +383,14 @@ ServiceRouteResult ServiceRoutingTable::routeTrack(const Track &track, TrackUse 
     using Status = ServiceRouteResult::Status;
     const bool requirePlayback = use == TrackUse::Playback;
     if (track.localFile) return {Status::Routed, {}, {}, {}, track.path, {}, {}};
-    if (!track.extensionListingError.isEmpty())
+    if (!track.extensionListingError.empty())
         return {Status::NoProvider, {}, {}, {}, {}, {}, track.extensionListingError};
     if (track.extensionConnectionId == ExtensionCatalogue::extensionOwnerAccountToken) {
         return {Status::AccountNotSignedIn, {}, {}, {}, {}, {},
-                QStringLiteral("Invalid extension account pin.")};
+                "Invalid extension account pin."};
     }
     if (m_checkingFingerprints && track.hasServiceSource())
-        return {Status::ConnectionsLoading, {}, {}, {}, {}, {}, QStringLiteral("Checking extension approvals")};
+        return {Status::ConnectionsLoading, {}, {}, {}, {}, {}, "Checking extension approvals"};
     auto ref = MediaRef::fromUri(track.path);
     ServiceRouteResult route;
     bool handledListing = false;
@@ -388,22 +399,22 @@ ServiceRouteResult ServiceRoutingTable::routeTrack(const Track &track, TrackUse 
         if (!listing.accountScoped) {
             route = routePublicListingImpl(listing.service, listing.key, requirePlayback);
             handledListing = true;
-            if (!track.extensionConnectionId.isEmpty()) {
-                QString pinExt = !route.extensionId.isEmpty() ? route.extensionId
-                    : (ref ? ref->extensionId : QString{});
-                if (ref && !ref->extensionId.isEmpty() && !pinExt.isEmpty() && pinExt != ref->extensionId) {
+            if (!track.extensionConnectionId.empty()) {
+                std::string pinExt = !route.extensionId.empty() ? route.extensionId
+                    : (ref ? ref->extensionId : std::string{});
+                if (ref && !ref->extensionId.empty() && !pinExt.empty() && pinExt != ref->extensionId) {
                     const auto refExt = extension(ref->extensionId);
-                    if (refExt && refExt->services.contains(listing.service)) {
+                    if (refExt && containsString(refExt->services, listing.service)) {
                         route = routeToSpecificExtension(ref->extensionId, listing.service, listing.key, {}, requirePlayback);
                         pinExt = ref->extensionId;
                     } else {
                         return {Status::AccountNotSignedIn, ref->extensionId, track.extensionConnectionId, listing.service,
                                 {}, {ref->extensionId},
-                                QStringLiteral("Sign in to the owning account to play this item.")};
+                                "Sign in to the owning account to play this item."};
                     }
-                } else if (route.status == Status::Ambiguous && ref && !ref->extensionId.isEmpty()) {
+                } else if (route.status == Status::Ambiguous && ref && !ref->extensionId.empty()) {
                     const auto refExt = extension(ref->extensionId);
-                    if (refExt && refExt->services.contains(listing.service)) {
+                    if (refExt && containsString(refExt->services, listing.service)) {
                         route = routeToSpecificExtension(ref->extensionId, listing.service, listing.key, {}, requirePlayback);
                         pinExt = ref->extensionId;
                     }
@@ -411,28 +422,28 @@ ServiceRouteResult ServiceRoutingTable::routeTrack(const Track &track, TrackUse 
                 if (route.status == Status::Routed) {
                     if (m_connectionStorage == ConnectionStorage::Loading) {
                         return {Status::ConnectionsLoading, pinExt, {}, route.service, {},
-                                pinExt.isEmpty() ? QStringList{} : QStringList{pinExt},
-                                QStringLiteral("Waiting for accounts to load")};
+                                pinExt.empty() ? std::vector<std::string>{} : std::vector<std::string>{pinExt},
+                                "Waiting for accounts to load"};
                     }
                     if (m_connectionStorage == ConnectionStorage::Unavailable) {
                         return {Status::NoProvider, pinExt, {}, route.service, {},
-                                pinExt.isEmpty() ? QStringList{} : QStringList{pinExt},
-                                QStringLiteral("Extension account storage is unavailable.")};
+                                pinExt.empty() ? std::vector<std::string>{} : std::vector<std::string>{pinExt},
+                                "Extension account storage is unavailable."};
                     }
                     const auto ext = extension(pinExt);
                     if (ext && ext->usesConnections) {
                         if (const auto active = connectionForAccountPin(pinExt, track.extensionConnectionId)) {
                             route.connectionId = *active;
                         } else {
-                            const QString displayName = ext->name.isEmpty() ? ext->id : ext->name;
+                            const std::string &displayName = ext->name.empty() ? ext->id : ext->name;
                             return {Status::AccountNotSignedIn, pinExt, track.extensionConnectionId, route.service,
                                     {}, {pinExt},
-                                    QStringLiteral("Sign in to the owning account in %1 to play this item.").arg(displayName)};
+                                    "Sign in to the owning account in " + displayName + " to play this item."};
                         }
                     } else {
                         return {Status::AccountNotSignedIn, pinExt, track.extensionConnectionId, route.service,
-                                {}, pinExt.isEmpty() ? QStringList{} : QStringList{pinExt},
-                                QStringLiteral("Sign in to the owning account to play this item.")};
+                                {}, pinExt.empty() ? std::vector<std::string>{} : std::vector<std::string>{pinExt},
+                                "Sign in to the owning account to play this item."};
                     }
                 }
             }
@@ -446,25 +457,25 @@ ServiceRouteResult ServiceRoutingTable::routeTrack(const Track &track, TrackUse 
     if (!handledListing) {
         if (!ref) return {Status::Routed, {}, {}, {}, track.path, {}, {}};
         const auto ext = extension(ref->extensionId);
-        const auto service = ext ? ext->primaryService() : QString{};
+        const auto service = ext ? ext->primaryService() : std::string{};
         route = routeToSpecificExtension(ref->extensionId, service, ref->item, {}, requirePlayback);
-        if (route.status == Status::Routed && !track.extensionConnectionId.isEmpty()) {
+        if (route.status == Status::Routed && !track.extensionConnectionId.empty()) {
             if (m_connectionStorage == ConnectionStorage::Loading)
                 return {Status::ConnectionsLoading, ref->extensionId, {}, service, {}, {},
-                        QStringLiteral("Waiting for accounts to load")};
+                        "Waiting for accounts to load"};
             if (m_connectionStorage == ConnectionStorage::Unavailable)
                 return {Status::NoProvider, ref->extensionId, {}, service, {}, {},
-                        QStringLiteral("Extension account storage is unavailable.")};
+                        "Extension account storage is unavailable."};
             if (ext && ext->usesConnections) {
                 if (const auto active = connectionForAccountPin(ref->extensionId, track.extensionConnectionId)) {
                     route.connectionId = *active;
                 } else {
                     return {Status::AccountNotSignedIn, ref->extensionId, {}, service, {}, {},
-                            QStringLiteral("Sign in to the owning account to play this item.")};
+                            "Sign in to the owning account to play this item."};
                 }
             } else {
                 return {Status::AccountNotSignedIn, ref->extensionId, {}, service, {}, {},
-                        QStringLiteral("Sign in to the owning account to play this item.")};
+                        "Sign in to the owning account to play this item."};
             }
         }
     }
@@ -472,108 +483,109 @@ ServiceRouteResult ServiceRoutingTable::routeTrack(const Track &track, TrackUse 
         if (const auto ext = extension(route.extensionId); ext) {
             if (ext->accountAuthExpired) {
                 return {Status::AccountNotSignedIn, ext->id, route.connectionId, route.service, {}, {ext->id},
-                        QStringLiteral("Sign-in required. Open Accounts and activity to connect or sign in.")};
+                        "Sign-in required. Open Accounts and activity to connect or sign in."};
             }
-            if (ext->usesConnections && ext->activeConnectionId.isEmpty()) {
+            if (ext->usesConnections && ext->activeConnectionId.empty()) {
                 if (m_connectionStorage == ConnectionStorage::Loading) {
                     return {Status::ConnectionsLoading, ext->id, {}, route.service, {}, {ext->id},
-                            QStringLiteral("Waiting for accounts to load")};
+                            "Waiting for accounts to load"};
                 }
                 if (m_connectionStorage == ConnectionStorage::Unavailable) {
                     return {Status::NoProvider, ext->id, {}, route.service, {}, {ext->id},
-                            QStringLiteral("Extension account storage is unavailable.")};
+                            "Extension account storage is unavailable."};
                 }
-                const QString displayName = ext->name.isEmpty() ? ext->id : ext->name;
+                const std::string &displayName = ext->name.empty() ? ext->id : ext->name;
                 return {Status::AccountNotSignedIn, ext->id, {}, route.service, {}, {ext->id},
-                        QStringLiteral("Sign in to %1 to play this item.").arg(displayName)};
+                        "Sign in to " + displayName + " to play this item."};
             }
         }
     }
     return route;
 }
 
-QString ServiceRoutingTable::playbackWaitReason(const Track &track, const ServiceRouteResult &route) const
+std::string ServiceRoutingTable::playbackWaitReason(const Track &track, const ServiceRouteResult &route) const
 {
-    Q_UNUSED(track);
+    (void)track;
     if (route.status == ServiceRouteResult::Status::ConnectionsLoading) return route.message;
     if (route.status != ServiceRouteResult::Status::Routed) return {};
-    const auto it = m_extensionIndex.constFind(route.extensionId);
-    if (it == m_extensionIndex.cend()) return {};
-    const auto &ext = m_extensions.at(it.value());
+    const auto it = m_extensionIndex.find(route.extensionId);
+    if (it == m_extensionIndex.end()) return {};
+    const auto &ext = m_extensions[it->second];
     if (m_connectionStorage == ConnectionStorage::Loading && (ext.reportsPlayback || ext.usesConnections))
-        return QStringLiteral("Waiting for accounts to load");
+        return "Waiting for accounts to load";
     return {};
 }
 
-QString ServiceRoutingTable::artworkConnection(const ServiceRouteResult &route) const
+std::string ServiceRoutingTable::artworkConnection(const ServiceRouteResult &route) const
 {
     if (route.status != ServiceRouteResult::Status::Routed) return {};
-    if (!route.connectionId.isEmpty()) return route.connectionId;
-    const auto it = m_extensionIndex.constFind(route.extensionId);
-    return it == m_extensionIndex.cend() ? QString{} : m_extensions.at(it.value()).activeConnectionId;
+    if (!route.connectionId.empty()) return route.connectionId;
+    const auto it = m_extensionIndex.find(route.extensionId);
+    return it == m_extensionIndex.end() ? std::string{} : m_extensions[it->second].activeConnectionId;
 }
 
-std::optional<ExtensionRouteEntry> ServiceRoutingTable::extension(const QString &extensionId) const
+std::optional<ExtensionRouteEntry> ServiceRoutingTable::extension(const std::string &extensionId) const
 {
-    const auto it = m_extensionIndex.constFind(extensionId);
-    if (it == m_extensionIndex.cend()) return std::nullopt;
-    return m_extensions.at(it.value());
+    const auto it = m_extensionIndex.find(extensionId);
+    if (it == m_extensionIndex.end()) return std::nullopt;
+    return m_extensions[it->second];
 }
 
-QString ServiceRoutingTable::primaryService(const QString &extensionId) const
-{
-    const auto ext = extension(extensionId);
-    return ext ? ext->primaryService() : QString{};
-}
-
-QStringList ServiceRoutingTable::declaredServices(const QString &extensionId) const
+std::string ServiceRoutingTable::primaryService(const std::string &extensionId) const
 {
     const auto ext = extension(extensionId);
-    return ext ? ext->services : QStringList{};
+    return ext ? ext->primaryService() : std::string{};
+}
+
+std::vector<std::string> ServiceRoutingTable::declaredServices(const std::string &extensionId) const
+{
+    const auto ext = extension(extensionId);
+    return ext ? ext->services : std::vector<std::string>{};
 }
 
 std::optional<ExtensionServiceItem> ServiceRoutingTable::serviceItem(
-    const QString &extensionId, QStringView subjectKind) const
+    const std::string &extensionId, std::string_view subjectKind) const
 {
     const auto ext = extension(extensionId);
     return ext ? ext->serviceItemFor(subjectKind) : std::nullopt;
 }
 
-std::optional<ExtensionServiceItem> ServiceRoutingTable::playableServiceItem(const QString &extensionId) const
+std::optional<ExtensionServiceItem> ServiceRoutingTable::playableServiceItem(const std::string &extensionId) const
 {
     const auto ext = extension(extensionId);
     return ext ? ext->playableServiceItem() : std::nullopt;
 }
 
-QVector<ExtensionRouteEntry> ServiceRoutingTable::eligibleProviders(const QString &service) const
+std::vector<ExtensionRouteEntry> ServiceRoutingTable::eligibleProviders(const std::string &service) const
 {
-    QVector<ExtensionRouteEntry> out;
-    const auto it = m_eligibleByService.constFind(service);
-    if (it == m_eligibleByService.cend()) return out;
-    out.reserve(it.value().size());
-    for (const qsizetype idx : it.value()) out.append(m_extensions.at(idx));
+    std::vector<ExtensionRouteEntry> out;
+    const auto it = m_eligibleByService.find(service);
+    if (it == m_eligibleByService.end()) return out;
+    out.reserve(it->second.size());
+    for (const std::size_t idx : it->second) out.push_back(m_extensions[idx]);
     return out;
 }
 
-QString ServiceRoutingTable::preferredExtension(const QString &service) const
+std::string ServiceRoutingTable::preferredExtension(const std::string &service) const
 {
-    return m_preferredRoutes.value(service);
+    const auto it = m_preferredRoutes.find(service);
+    return it != m_preferredRoutes.end() ? it->second : std::string{};
 }
 
-DerivedPlaybackRefs ServiceRoutingTable::derivePlaybackRefs(const QString &extensionId, const QString &itemKey) const
+DerivedPlaybackRefs ServiceRoutingTable::derivePlaybackRefs(const std::string &extensionId, const std::string &itemKey) const
 {
     const auto ext = extension(extensionId);
     const auto playable = ext ? ext->playableServiceItem() : std::nullopt;
-    const QString primary = ext ? ext->primaryService() : QString{};
+    const std::string primary = ext ? ext->primaryService() : std::string{};
     ExtensionCatalogue::Reference subjectRef;
-    if (playable && !playable->service.isEmpty() && !playable->item.isEmpty()) {
+    if (playable && !playable->service.empty() && !playable->item.empty()) {
         subjectRef = {playable->service, playable->item, itemKey};
-    } else if (!primary.isEmpty()) {
-        subjectRef = {primary, QStringLiteral("recording"), itemKey};
+    } else if (!primary.empty()) {
+        subjectRef = {primary, "recording", itemKey};
     } else {
-        subjectRef = {extensionId, QStringLiteral("recording"), itemKey};
+        subjectRef = {extensionId, "recording", itemKey};
     }
-    const QString listingService = !primary.isEmpty() ? primary : subjectRef.service;
+    const std::string &listingService = !primary.empty() ? primary : subjectRef.service;
     const ExtensionCatalogue::Reference listingRef{listingService, subjectRef.item, itemKey};
     return {std::move(subjectRef), std::move(listingRef)};
 }
@@ -587,25 +599,22 @@ bool ServiceRoutingTable::operator==(const ServiceRoutingTable &other) const
 
 ExtensionCatalogue::ObservationScope effectiveExtensionScope(
     const ServiceRoutingTable &routing,
-    const QString &extensionId,
+    const std::string &extensionId,
     ExtensionCatalogue::ReportedScope reportedScope,
     const ExtensionCatalogue::Reference &subjectRef,
-    const QString &listingService)
+    const std::string &listingService)
 {
     using ExtensionCatalogue::ObservationScope;
     using ExtensionCatalogue::ReportedScope;
     if (reportedScope != ReportedScope::Public) return ObservationScope::Account;
     const auto ext = routing.extension(extensionId);
-    if (!ext || !ext->services.contains(subjectRef.service)) return ObservationScope::Account;
-    if (!muzaiten::musicdata::matchesRegisteredServiceKey(
-            subjectRef.service.toStdString(),
-            subjectRef.item.toStdString(),
-            subjectRef.key.toStdString())) {
+    if (!ext || !containsString(ext->services, subjectRef.service)) return ObservationScope::Account;
+    if (!muzaiten::musicdata::matchesRegisteredServiceKey(subjectRef.service, subjectRef.item, subjectRef.key)) {
         return ObservationScope::Account;
     }
-    if (!listingService.isEmpty()) {
-        if (!ext->services.contains(listingService)
-            || !muzaiten::musicdata::isRegisteredService(listingService.toStdString())) {
+    if (!listingService.empty()) {
+        if (!containsString(ext->services, listingService)
+            || !muzaiten::musicdata::isRegisteredService(listingService)) {
             return ObservationScope::Account;
         }
     }
@@ -614,9 +623,9 @@ ExtensionCatalogue::ObservationScope effectiveExtensionScope(
 
 bool isEffectivePublicCatalogueSource(
     const ServiceRoutingTable &routing,
-    const QString &extensionId,
+    const std::string &extensionId,
     const ExtensionCatalogue::Source &source,
-    const QString &listingService)
+    const std::string &listingService)
 {
     return effectiveExtensionScope(routing, extensionId, source.reportedScope, source.ref, listingService)
         == ExtensionCatalogue::ObservationScope::Public;
@@ -625,12 +634,12 @@ bool isEffectivePublicCatalogueSource(
 void applyEffectiveCatalogueScope(
     Track &track,
     const ServiceRoutingTable *routing,
-    const QString &extensionId,
-    const QString &sessionConnectionId,
+    const std::string &extensionId,
+    const std::string &sessionConnectionId,
     const ExtensionCatalogue::Source &source,
     bool playable)
 {
-    const QString listingSvc = (routing && playable) ? routing->primaryService(extensionId) : QString{};
+    const std::string listingSvc = (routing && playable) ? routing->primaryService(extensionId) : std::string{};
     if (routing && isEffectivePublicCatalogueSource(*routing, extensionId, source, listingSvc)) {
         track.extensionListing = TrackListingIdentity{
             .service = source.ref.service,
@@ -650,39 +659,39 @@ void applyEffectiveCatalogueScope(
 void applyEffectiveActionItemScope(
     Track &track,
     const ServiceRoutingTable *routing,
-    const QString &extensionId,
-    const QString &sessionConnectionId,
-    const QString &wireScope,
-    const QString &wireService,
-    const QString &itemKey,
-    const QString &itemListingId)
+    const std::string &extensionId,
+    const std::string &sessionConnectionId,
+    const std::string &wireScope,
+    const std::string &wireService,
+    const std::string &itemKey,
+    const std::string &itemListingId)
 {
     using ExtensionCatalogue::ObservationScope;
     using ExtensionCatalogue::ReportedScope;
-    const QString normalizedScope = wireScope.trimmed().toLower();
-    const QString trimmedService = wireService.trimmed();
-    if (routing && normalizedScope == QLatin1String("public")) {
+    const std::string normalizedScope = muzaiten::native::toLowerAscii(muzaiten::native::trimUnicode(wireScope));
+    const std::string trimmedService = muzaiten::native::trimUnicode(wireService);
+    if (routing && normalizedScope == "public") {
         const auto refs = routing->derivePlaybackRefs(extensionId, itemKey);
         ExtensionCatalogue::Reference subjectRef = refs.subjectRef;
-        if (!trimmedService.isEmpty() && trimmedService != refs.subjectRef.service
+        if (!trimmedService.empty() && trimmedService != refs.subjectRef.service
             && trimmedService != refs.listingRef.service) {
             subjectRef = {trimmedService, refs.subjectRef.item, itemKey};
             if (const auto ext = routing->extension(extensionId)) {
                 for (const auto &si : ext->serviceItems) {
-                    if (si.service == trimmedService && !si.item.isEmpty()
+                    if (si.service == trimmedService && !si.item.empty()
                         && (si.playable.value_or(false)
-                            || si.subjectKind == QLatin1String("recording")
-                            || si.subjectKind == QLatin1String("track"))) {
+                            || si.subjectKind == "recording"
+                            || si.subjectKind == "track")) {
                         subjectRef = {si.service, si.item, itemKey};
                         break;
                     }
                 }
             }
         }
-        const QString listingSvc = !refs.listingRef.service.isEmpty() ? refs.listingRef.service : subjectRef.service;
+        const std::string &listingSvc = !refs.listingRef.service.empty() ? refs.listingRef.service : subjectRef.service;
         if (effectiveExtensionScope(*routing, extensionId, ReportedScope::Public, subjectRef, listingSvc)
             == ObservationScope::Public) {
-            const QString resolvedService = !trimmedService.isEmpty() ? trimmedService : listingSvc;
+            const std::string &resolvedService = !trimmedService.empty() ? trimmedService : listingSvc;
             track.extensionListing = TrackListingIdentity{
                 .service = resolvedService,
                 .key = itemKey,
@@ -696,7 +705,7 @@ void applyEffectiveActionItemScope(
         }
     }
     track.extensionListing.reset();
-    if (itemListingId.isEmpty()) {
+    if (itemListingId.empty()) {
         track.extensionConnectionId = sessionConnectionId;
     }
 }
@@ -705,7 +714,7 @@ std::optional<ExtensionTrackOwnerKey> extensionTrackOwnerKey(
     const Track &track,
     const ServiceRoutingTable *routing,
     const ServiceRouteResult *resolvedRoute,
-    const QString *fallbackActiveConnection)
+    const std::string *fallbackActiveConnection)
 {
     using ExtensionCatalogue::ObservationScope;
     using ExtensionCatalogue::extensionOwnerAccountToken;
@@ -720,93 +729,98 @@ std::optional<ExtensionTrackOwnerKey> extensionTrackOwnerKey(
     }
 
     std::optional<MediaRef> ref;
-    if (route && route->status == ServiceRouteResult::Status::Routed && !route->uri.isEmpty()) {
+    if (route && route->status == ServiceRouteResult::Status::Routed && !route->uri.empty()) {
         ref = MediaRef::fromUri(route->uri);
     }
     if (!ref) ref = MediaRef::fromUri(track.path);
-    if (!ref && track.extensionListing && !track.extensionListing->ownerExtension.isEmpty()
-        && !track.extensionListing->key.isEmpty()) {
+    if (!ref && track.extensionListing && !track.extensionListing->ownerExtension.empty()
+        && !track.extensionListing->key.empty()) {
         ref = MediaRef{track.extensionListing->ownerExtension, track.extensionListing->key};
     }
-    if (!ref || ref->extensionId.isEmpty() || ref->item.isEmpty()) return std::nullopt;
+    if (!ref || ref->extensionId.empty() || ref->item.empty()) return std::nullopt;
 
-    const QString uri = ref->toUri();
-    const QString extId = ref->extensionId;
+    const std::string uri = ref->toUri();
+    const std::string extId = ref->extensionId;
 
-    if (track.extensionListing && !track.extensionListing->accountScoped && track.extensionConnectionId.isEmpty()) {
+    if (track.extensionListing && !track.extensionListing->accountScoped && track.extensionConnectionId.empty()) {
         return ExtensionTrackOwnerKey{uri, ObservationScope::Public, extId, {}};
     }
 
-    const auto normalizeAccount = [&](const QString &raw) -> QString {
-        if (routing && !raw.isEmpty() && raw != extensionOwnerAccountToken && raw != QLatin1String("media")) {
-            if (const auto active = routing->connectionForAccountPin(extId, raw); active && !active->isEmpty())
+    const auto normalizeAccount = [&](const std::string &raw) -> std::string {
+        if (routing && !raw.empty() && raw != extensionOwnerAccountToken && raw != "media") {
+            if (const auto active = routing->connectionForAccountPin(extId, raw); active && !active->empty())
                 return *active;
         }
         return raw;
     };
 
-    QString account;
-    if (!track.extensionConnectionId.isEmpty()) {
+    std::string account;
+    if (!track.extensionConnectionId.empty()) {
         account = normalizeAccount(track.extensionConnectionId);
     } else if (track.extensionListing && track.extensionListing->accountScoped) {
-        const QString ownerAcct = track.extensionListing->ownerAccount;
-        const bool isSentinel = ownerAcct.isEmpty() || ownerAcct == QLatin1String("media")
+        const std::string &ownerAcct = track.extensionListing->ownerAccount;
+        const bool isSentinel = ownerAcct.empty() || ownerAcct == "media"
             || ownerAcct == extensionOwnerAccountToken;
         if (!isSentinel) {
             account = normalizeAccount(ownerAcct);
-        } else if (route && route->status == ServiceRouteResult::Status::Routed && !route->connectionId.isEmpty()) {
+        } else if (route && route->status == ServiceRouteResult::Status::Routed && !route->connectionId.empty()) {
             account = route->connectionId;
         } else if (routing) {
             const auto ext = routing->extension(extId);
             if (!ext || !ext->hasAccountConnections()) {
-                account = QString(extensionOwnerAccountToken);
+                account = std::string(extensionOwnerAccountToken);
             } else {
                 if (ownerAcct == extensionOwnerAccountToken) return std::nullopt;
-                account = ownerAcct.isEmpty() ? QStringLiteral("media") : ownerAcct;
+                account = ownerAcct.empty() ? std::string("media") : ownerAcct;
             }
-        } else if (fallbackActiveConnection && !fallbackActiveConnection->isEmpty()) {
+        } else if (fallbackActiveConnection && !fallbackActiveConnection->empty()) {
             account = *fallbackActiveConnection;
         } else {
-            account = ownerAcct.isEmpty() ? QString(extensionOwnerAccountToken) : ownerAcct;
+            account = ownerAcct.empty() ? std::string(extensionOwnerAccountToken) : ownerAcct;
         }
-    } else if (route && route->status == ServiceRouteResult::Status::Routed && !route->connectionId.isEmpty()) {
+    } else if (route && route->status == ServiceRouteResult::Status::Routed && !route->connectionId.empty()) {
         account = route->connectionId;
     } else if (routing) {
         const auto ext = routing->extension(extId);
         if (ext && ext->hasAccountConnections()) {
-            if (ext->activeConnectionId.isEmpty()) return std::nullopt;
+            if (ext->activeConnectionId.empty()) return std::nullopt;
             account = ext->activeConnectionId;
         } else {
-            account = QString(extensionOwnerAccountToken);
+            account = std::string(extensionOwnerAccountToken);
         }
-    } else if (fallbackActiveConnection && !fallbackActiveConnection->isEmpty()) {
+    } else if (fallbackActiveConnection && !fallbackActiveConnection->empty()) {
         account = *fallbackActiveConnection;
     } else if (!route || route->status == ServiceRouteResult::Status::Routed) {
-        account = QString(extensionOwnerAccountToken);
+        account = std::string(extensionOwnerAccountToken);
     } else {
         return std::nullopt;
     }
 
-    if (account.isEmpty()) return std::nullopt;
+    if (account.empty()) return std::nullopt;
     return ExtensionTrackOwnerKey{uri, ObservationScope::Account, extId, account};
 }
 
-QString trackFlagCacheKey(const Track &track, const ServiceRoutingTable *routing)
+std::string trackFlagCacheKey(const Track &track, const ServiceRoutingTable *routing)
 {
     if (!track.hasServiceSource()) return track.path;
     if (routing && !routing->observationOwnersReady()) return {};
     if (const auto owner = extensionTrackOwnerKey(track, routing); owner && owner->valid())
         return owner->cacheKey();
-    if (track.localCatalogue && !track.localCatalogue->recording.isEmpty()) {
-        return QStringLiteral("ext-rec|") + track.localCatalogue->recording + QLatin1Char('|') + track.path;
+    if (track.localCatalogue && !track.localCatalogue->recording.empty()) {
+        return "ext-rec|" + track.localCatalogue->recording + "|" + track.path;
     }
     return track.path;
 }
 
-QString extensionAlbumCacheKey(const ExtensionTrackOwnerKey &owner, const QString &albumKey)
+std::string extensionAlbumCacheKey(const ExtensionTrackOwnerKey &owner, const std::string &albumKey)
 {
-    const QString scopeTag = owner.isPublic() ? QStringLiteral("0") : QStringLiteral("1");
-    return QStringLiteral("ext-alb|") + scopeTag + QLatin1Char('|') + owner.extension
-        + QLatin1Char('|') + (owner.isPublic() ? QString{} : owner.account)
-        + QLatin1Char('|') + albumKey;
+    std::string out = "ext-alb|";
+    out.push_back(owner.isPublic() ? '0' : '1');
+    out.push_back('|');
+    out.append(owner.extension);
+    out.push_back('|');
+    if (!owner.isPublic()) out.append(owner.account);
+    out.push_back('|');
+    out.append(albumKey);
+    return out;
 }

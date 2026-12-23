@@ -185,13 +185,13 @@ private slots:
         {
             MprisService second(true);
             QVERIFY(second.isRegistered());
-            QCOMPARE(second.serviceName(),
+            QCOMPARE(QString::fromStdString(second.serviceName()),
                      u"org.mpris.MediaPlayer2.muzaiten.instance%1"_s.arg(QCoreApplication::applicationPid()));
         }
 
         ScopedBus client;
         QCOMPARE(sd_bus_open_user(&client.bus), 0);
-        const QByteArray svcName = service.serviceName().toUtf8();
+        const QByteArray svcName = QByteArray::fromStdString(service.serviceName());
 
         // Watch PropertiesChanged and Seeked signals on the client bus.
         struct SignalCapture {
@@ -278,13 +278,13 @@ private slots:
 
         // 2. Populate track, playback state, capabilities, volume, repeat, shuffle, artwork.
         Track track;
-        track.path = u"/music/artist/album/03-song.flac"_s;
-        track.title = u"Test Song"_s;
-        track.artistName = u"Test Artist"_s;
-        track.albumArtistName = u"Test Album Artist"_s;
-        track.albumTitle = u"Test Album"_s;
+        track.path = "/music/artist/album/03-song.flac";
+        track.title = "Test Song";
+        track.artistName = "Test Artist";
+        track.albumArtistName = "Test Album Artist";
+        track.albumTitle = "Test Album";
         track.trackNumber = 3;
-        track.date = u"2026"_s;
+        track.date = "2026";
         track.durationMs = 120000;
         track.effectiveRating0To100 = 80;
         service.setTrack(track);
@@ -294,7 +294,7 @@ private slots:
         service.setQueueCapabilities(true, true, true);
         service.setRepeatMode(RepeatMode::All);
         service.setShuffleMode(ShuffleMode::Queue);
-        service.setArtworkUrl(u"file:///tmp/cover.jpg"_s);
+        service.setArtworkUrl("file:///tmp/cover.jpg");
         drainClientSignals();
 
         QVERIFY(!capture.changedInterfaces.empty());
@@ -467,7 +467,7 @@ private slots:
         QCOMPARE(relSeekSpy.count(), 1);
         QCOMPARE(relSeekSpy.at(0).at(0).toLongLong(), qint64{5000});
 
-        const QByteArray trackObjPath = service.currentTrackObjectPath().toUtf8();
+        const QByteArray trackObjPath = QByteArray::fromStdString(service.currentTrackObjectPath());
         QVERIFY(callWhilePumping([&] {
             ScopedError err;
             return sd_bus_call_method(client.bus, svcName.constData(), kPath, kPlayerIface, "SetPosition",

@@ -1,6 +1,6 @@
 #include "extensions/ExtensionLibrary.h"
 
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "core/MediaRef.h"
 #include "musicdata/CodecError.h"
 #include "musicdata/ReaderRules.h"
@@ -264,14 +264,15 @@ CoreResult<Json> occurrenceJsonFromCore(const CorePlaylistOccurrence &row, const
     const QString effectiveListing = boundTo.startsWith(u"listing_"_s) ? boundTo : listingField;
     if (!hintText("local_hint").isEmpty()
         || (!listingField.isEmpty() && listingField != effectiveListing)) return Json::object();
-    const auto ref = MediaRef::fromUri(mediaUri);
-    if (!mediaUri.isEmpty() && (!ref || ref->extensionId != extensionId)) return Json::object();
+    const auto ref = MediaRef::fromUri(mediaUri.toStdString());
+    const std::string extIdStd = extensionId.toStdString();
+    if (!mediaUri.isEmpty() && (!ref || ref->extensionId != extIdStd)) return Json::object();
     const auto owned = ownsOccurrence(extensionId, connectionId, allowedConnections, allowedServices,
-        extField.isEmpty() && ref ? ref->extensionId : extField,
+        extField.isEmpty() && ref ? QString::fromStdString(ref->extensionId) : extField,
         connField, effectiveListing, core);
     if (!owned) return std::unexpected(owned.error());
     if (!*owned) return Json::object();
-    QString itemId = ref ? ref->item : QString{};
+    QString itemId = ref ? QString::fromStdString(ref->item) : QString{};
     if (itemId.isEmpty() && !effectiveListing.isEmpty()) {
         if (const auto held = core.find(effectiveListing.toStdString()); held && *held) {
             try {
@@ -286,25 +287,28 @@ CoreResult<Json> occurrenceJsonFromCore(const CorePlaylistOccurrence &row, const
     const auto *durationPtr = get<std::uint64_t>(member(display, "duration_ms"));
     Track displayTrack;
     displayTrack.path = !mediaUri.isEmpty()
-        ? mediaUri
-        : (!itemId.isEmpty() ? MediaRef{extField.isEmpty() ? extensionId : extField, itemId}.toUri() : QString{});
-    displayTrack.title = coreText(display, "title");
-    displayTrack.artistName = coreText(display, "artist");
-    displayTrack.albumTitle = coreText(display, "album");
+        ? mediaUri.toStdString()
+        : (!itemId.isEmpty() ? MediaRef{extField.isEmpty() ? extIdStd : extField.toStdString(), itemId.toStdString()}.toUri() : std::string{});
+    displayTrack.title = coreText(display, "title").toStdString();
+    displayTrack.artistName = coreText(display, "artist").toStdString();
+    displayTrack.albumTitle = coreText(display, "album").toStdString();
     if (durationPtr) displayTrack.durationMs = static_cast<qint64>(*durationPtr);
-    displayTrack.extensionListingId = effectiveListing;
-    displayTrack.extensionConnectionId = connField;
+    displayTrack.extensionListingId = effectiveListing.toStdString();
+    displayTrack.extensionConnectionId = connField.toStdString();
     if (!recording.isEmpty()) {
         displayTrack.localCatalogue.emplace();
-        displayTrack.localCatalogue->recording = recording;
+        displayTrack.localCatalogue->recording = recording.toStdString();
     }
     if (const auto *maskPtr = hintUint("account_display_mask"); maskPtr && *maskPtr != 0) {
         displayTrack.extensionAccountDisplayMask = static_cast<quint32>(*maskPtr);
-        displayTrack.extensionAccountDisplayExtension = hintText("account_display_extension");
-        displayTrack.extensionAccountDisplayAccount = hintText("account_display_account");
+        displayTrack.extensionAccountDisplayExtension = hintText("account_display_extension").toStdString();
+        displayTrack.extensionAccountDisplayAccount = hintText("account_display_account").toStdString();
     }
+    std::unordered_set<std::string> allowedConnStd;
+    allowedConnStd.reserve(static_cast<std::size_t>(allowedConnections.size()));
+    for (const auto &cid : allowedConnections) allowedConnStd.insert(cid.toStdString());
     const auto safeDisplay = extensionFacingDisplayFields(
-        displayTrack, extensionId, connectionId, allowedConnections,
+        displayTrack, extIdStd, connectionId.toStdString(), allowedConnStd,
         &core, routing, publicCacheLookup, &viewOptions);
     Json entry = {
         {"occurrence", jsonqt::jstr(id)},
@@ -348,22 +352,25 @@ CoreResult<Json> occurrenceJsonFromTrack(const Track &track, qsizetype position,
         const auto route = routing->routeTrack(track, ServiceRoutingTable::TrackUse::ExtensionAction);
         if (route.status != ServiceRouteResult::Status::Routed) return Json::object();
         ref = MediaRef::fromUri(route.uri);
-        rowExtension = route.extensionId;
-        rowConnection = (track.isPublicExtensionListing() && !track.extensionListingId.isEmpty())
+        rowExtension = QString::fromStdString(route.extensionId);
+        rowConnection = (track.isPublicExtensionListing() && !track.extensionListingId.empty())
             ? QString{}
-            : route.connectionId;
+            : QString::fromStdString(route.connectionId);
     } else {
         ref = MediaRef::fromUri(track.path);
-        rowExtension = ref ? ref->extensionId : QString{};
-        rowConnection = track.extensionConnectionId;
+        rowExtension = ref ? QString::fromStdString(ref->extensionId) : QString{};
+        rowConnection = QString::fromStdString(track.extensionConnectionId);
     }
     if (!ref) return Json::object();
     const auto owned = ownsOccurrence(extensionId, connectionId, allowedConnections, allowedServices,
-        rowExtension, rowConnection, track.extensionListingId, core);
+        rowExtension, rowConnection, QString::fromStdString(track.extensionListingId), core);
     if (!owned) return std::unexpected(owned.error());
     if (!*owned) return Json::object();
+    std::unordered_set<std::string> allowedConnStd;
+    allowedConnStd.reserve(static_cast<std::size_t>(allowedConnections.size()));
+    for (const auto &cid : allowedConnections) allowedConnStd.insert(cid.toStdString());
     const auto display = extensionFacingDisplayFields(
-        track, extensionId, connectionId, allowedConnections,
+        track, extensionId.toStdString(), connectionId.toStdString(), allowedConnStd,
         &core, routing, publicCacheLookup, &viewOptions);
     Json entry = {
         {"occurrence", jsonqt::jstr(track.queueOccurrenceId)},
@@ -374,13 +381,13 @@ CoreResult<Json> occurrenceJsonFromTrack(const Track &track, qsizetype position,
         {"album", jsonqt::jstr(display.albumTitle)},
         {"duration_ms", display.durationMs},
     };
-    if (track.localCatalogue && !track.localCatalogue->recording.isEmpty())
+    if (track.localCatalogue && !track.localCatalogue->recording.empty())
         entry["recording"] = jsonqt::jstr(track.localCatalogue->recording);
-    if (!track.extensionListingId.isEmpty()) entry["listing"] = jsonqt::jstr(track.extensionListingId);
-    if (!track.sourceAttribution.isEmpty()) entry["source_attribution"] = jsonqt::jstr(track.sourceAttribution);
-    if (!track.extensionArtworkRef.isEmpty()) {
+    if (!track.extensionListingId.empty()) entry["listing"] = jsonqt::jstr(track.extensionListingId);
+    if (!track.sourceAttribution.empty()) entry["source_attribution"] = jsonqt::jstr(track.sourceAttribution);
+    if (!track.extensionArtworkRef.empty()) {
         Json art = {{"ref", jsonqt::jstr(track.extensionArtworkRef)}};
-        if (!track.extensionArtworkSha256.isEmpty()) art["sha256"] = jsonqt::jstr(track.extensionArtworkSha256);
+        if (!track.extensionArtworkSha256.empty()) art["sha256"] = jsonqt::jstr(track.extensionArtworkSha256);
         if (track.extensionArtworkWidth > 0) art["width"] = track.extensionArtworkWidth;
         if (track.extensionArtworkHeight > 0) art["height"] = track.extensionArtworkHeight;
         entry["artwork"] = std::move(art);
@@ -513,19 +520,18 @@ std::expected<ReadResponse, QString> executeRead(const CorePath &corePath, const
     const CoreViewOptions options{{}, cancelled, 4096, 1024 * 1024};
     const std::string ext = extensionId.toStdString();
     const std::string conn = connectionId.toStdString();
-    if (connectionId == ExtensionCatalogue::extensionOwnerAccountToken)
+    if (conn == ExtensionCatalogue::extensionOwnerAccountToken)
         return std::unexpected(u"stale_connection"_s);
     std::vector<std::string> allowedServices;
     QSet<QString> allowedConnections;
     if (!connectionId.isEmpty()) allowedConnections.insert(connectionId);
     if (routing) {
-        for (const QString &svc : routing->declaredServices(extensionId))
-            allowedServices.push_back(svc.toStdString());
-        if (const auto entry = routing->extension(extensionId);
-            entry && entry->activeConnectionId == connectionId) {
-            if (!entry->activeAccountId.isEmpty()) allowedConnections.insert(entry->activeAccountId);
+        allowedServices = routing->declaredServices(ext);
+        if (const auto entry = routing->extension(ext);
+            entry && entry->activeConnectionId == conn) {
+            if (!entry->activeAccountId.empty()) allowedConnections.insert(QString::fromStdString(entry->activeAccountId));
             for (const auto &cid : entry->activeAccountConnectionIds) {
-                if (!cid.isEmpty()) allowedConnections.insert(cid);
+                if (!cid.empty()) allowedConnections.insert(QString::fromStdString(cid));
             }
         }
     }
@@ -710,7 +716,7 @@ std::expected<ParsedCommand, QString> parseCommandRequest(const QString &extensi
                                                           const QStringList &allowedServices)
 {
     if (!params.is_object()) return std::unexpected(u"invalid_library_request"_s);
-    if (connectionId == ExtensionCatalogue::extensionOwnerAccountToken)
+    if (connectionId.toStdString() == ExtensionCatalogue::extensionOwnerAccountToken)
         return std::unexpected(u"invalid_library_request"_s);
     std::vector<std::string> allowedServiceList;
     allowedServiceList.reserve(static_cast<std::size_t>(allowedServices.size()));
@@ -837,7 +843,7 @@ std::expected<ParsedCommand, QString> parseCommandRequest(const QString &extensi
             }
 
             const QString mediaItem = item.isEmpty() ? listing : item;
-            const QString mediaUri = MediaRef{extensionId, mediaItem}.toUri();
+            const std::string mediaUri = MediaRef{extensionId.toStdString(), mediaItem.toStdString()}.toUri();
 
             auto body = object();
             auto display = object();
@@ -876,7 +882,7 @@ std::expected<ParsedCommand, QString> parseCommandRequest(const QString &extensi
             setMember(privateHints, "extension", stringValue(extensionId.toStdString()));
             if (!connectionId.isEmpty()) setMember(privateHints, "extension_connection", stringValue(connectionId.toStdString()));
             if (!listing.isEmpty()) setMember(privateHints, "extension_listing", stringValue(listing.toStdString()));
-            setMember(privateHints, "media_uri", stringValue(mediaUri.toStdString()));
+            setMember(privateHints, "media_uri", stringValue(mediaUri));
             if (!attribution.isEmpty()) setMember(privateHints, "source_attribution", stringValue(attribution.toStdString()));
             if (!artRef.isEmpty()) {
                 setMember(privateHints, "artwork_ref", stringValue(artRef.toStdString()));

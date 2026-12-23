@@ -5,10 +5,12 @@
 #include "native/Process.h"
 #include "native/Utf8.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <csignal>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
@@ -24,9 +26,9 @@ namespace {
 // large but progressing playlist must not be guillotined mid-stream, while a
 // genuinely hung process still dies.
 constexpr int kIdleTimeoutMs = 60000;
-constexpr qsizetype kMaxStdoutBufferBytes = 4 * 1024 * 1024;
+constexpr std::size_t kMaxStdoutBufferBytes = 4 * 1024 * 1024;
 constexpr std::size_t kMaxStderrBufferBytes = 64 * 1024;
-constexpr qsizetype kMaxPlaylistEntries = 10000;
+constexpr std::size_t kMaxPlaylistEntries = 10000;
 constexpr double kMaxDurationSecs = 86400.0 * 365.0;
 
 std::string findExecutableInPath(std::string_view name)
@@ -61,22 +63,22 @@ std::string findExecutableInPath(std::string_view name)
     return {};
 }
 
-QString jsonStringField(const muzaiten::native::Json &obj, std::string_view key)
+std::string jsonStringField(const muzaiten::native::Json &obj, std::string_view key)
 {
     if (const auto *field = muzaiten::native::findField(obj, key); field != nullptr && field->is_string()) {
-        const std::string &s = field->get_ref<const std::string &>();
-        return QString::fromUtf8(s.data(), static_cast<qsizetype>(s.size()));
+        return field->get<std::string>();
     }
     return {};
 }
 
 // YT Music auto-generated channels are named "Artist - Topic".
-QString cleanChannelName(QString name)
+std::string cleanChannelName(std::string name)
 {
-    if (name.endsWith(QStringLiteral(" - Topic"))) {
-        name.chop(QStringLiteral(" - Topic").size());
+    constexpr std::string_view kSuffix = " - Topic";
+    if (name.ends_with(kSuffix)) {
+        name.resize(name.size() - kSuffix.size());
     }
-    return name.trimmed();
+    return muzaiten::native::trimUnicode(name);
 }
 
 bool isValidHostChars(std::string_view host) noexcept
@@ -120,6 +122,12 @@ bool queryHasListParam(std::string_view query) noexcept
     return false;
 }
 
+std::string lastLineOf(std::string_view text)
+{
+    const std::size_t nl = text.rfind('\n');
+    return std::string(nl == std::string_view::npos ? text : text.substr(nl + 1));
+}
+
 // Map one flat-playlist entry object to an ImportEntry, or nullopt to skip it
 // (deleted/private/untitled). Shared by the -J test parser and the -j stream so
 // both apply identical title/artist/duration rules.
@@ -128,26 +136,25 @@ std::optional<PlaylistImport::ImportEntry> entryFromObject(const muzaiten::nativ
     if (!obj.is_object()) {
         return std::nullopt;
     }
-    const QString title = jsonStringField(obj, "title").trimmed();
-    if (title.isEmpty() || title == QStringLiteral("[Deleted video]")
-        || title == QStringLiteral("[Private video]")) {
+    const std::string title = muzaiten::native::trimUnicode(jsonStringField(obj, "title"));
+    if (title.empty() || title == "[Deleted video]" || title == "[Private video]") {
         return std::nullopt;
     }
 
     // Plain-YouTube video titles are often "Artist - Title"; YT Music titles are
     // bare, with the artist on the (auto-generated) channel.
     PlaylistImport::ImportEntry entry = PlaylistImport::parseLine(title);
-    if (entry.artist.isEmpty()) {
-        QString channel = jsonStringField(obj, "channel");
-        if (channel.isEmpty()) {
+    if (entry.artist.empty()) {
+        std::string channel = jsonStringField(obj, "channel");
+        if (channel.empty()) {
             channel = jsonStringField(obj, "uploader");
         }
-        entry.artist = cleanChannelName(channel);
+        entry.artist = cleanChannelName(std::move(channel));
     }
 
     const double durationSecs = muzaiten::native::getDouble(obj, "duration", 0.0);
     if (std::isfinite(durationSecs) && durationSecs > 0.0 && durationSecs <= kMaxDurationSecs) {
-        entry.durationMs = static_cast<qint64>(durationSecs * 1000.0);
+        entry.durationMs = static_cast<std::int64_t>(durationSecs * 1000.0);
     }
     entry.externalId = jsonStringField(obj, "id");
     return entry;
@@ -178,20 +185,22 @@ bool YouTubePlaylistFetcher::toolAvailable()
     return !findExecutableInPath("yt-dlp").empty();
 }
 
-bool YouTubePlaylistFetcher::looksLikePlaylistUrl(const QString &url)
+bool YouTubePlaylistFetcher::looksLikePlaylistUrl(const std::string &url)
 {
-    const QString trimmed = url.trimmed();
-    if (trimmed.isEmpty() || trimmed.startsWith(QLatin1Char('-'))) {
+    const std::string trimmed = muzaiten::native::trimUnicode(url);
+    if (trimmed.empty() || trimmed.front() == '-') {
         return false;
     }
-    for (const QChar c : trimmed) {
-        if (c.isSpace() || c.unicode() < 0x20U || c.unicode() == 0x7FU) {
+    std::size_t pos = 0;
+    while (pos < trimmed.size()) {
+        char32_t cp = 0;
+        pos += muzaiten::native::decodeUtf8(trimmed, pos, cp);
+        if (muzaiten::native::isUnicodeSpace(cp) || cp < 0x20U || cp == 0x7FU) {
             return false;
         }
     }
 
-    const QByteArray utf8 = trimmed.toUtf8();
-    const std::string_view raw(utf8.constData(), static_cast<std::size_t>(utf8.size()));
+    const std::string_view raw(trimmed);
     const std::size_t schemeEnd = raw.find("://");
     if (schemeEnd == std::string_view::npos) {
         return false;
@@ -250,12 +259,11 @@ bool YouTubePlaylistFetcher::looksLikePlaylistUrl(const QString &url)
     return pathPart.starts_with("/playlist") || queryHasListParam(queryPart);
 }
 
-QVector<PlaylistImport::ImportEntry> YouTubePlaylistFetcher::entriesFromJson(
-    const QByteArray &json, QString *playlistTitle)
+std::vector<PlaylistImport::ImportEntry> YouTubePlaylistFetcher::entriesFromJson(
+    std::string_view json, std::string *playlistTitle)
 {
-    QVector<PlaylistImport::ImportEntry> entries;
-    const auto parsed = muzaiten::native::parseJson(
-        std::string_view(json.constData(), static_cast<std::size_t>(json.size())));
+    std::vector<PlaylistImport::ImportEntry> entries;
+    const auto parsed = muzaiten::native::parseJson(json);
     if (!parsed || !parsed->is_object()) {
         if (playlistTitle != nullptr) {
             playlistTitle->clear();
@@ -272,7 +280,7 @@ QVector<PlaylistImport::ImportEntry> YouTubePlaylistFetcher::entriesFromJson(
                 break;
             }
             if (auto entry = entryFromObject(value)) {
-                entries.append(*entry);
+                entries.push_back(std::move(*entry));
             }
         }
     }
@@ -307,50 +315,49 @@ void YouTubePlaylistFetcher::cancel()
     m_stdoutBuffer.clear();
 }
 
-void YouTubePlaylistFetcher::handleStdoutChunk(const QByteArray &chunk)
+void YouTubePlaylistFetcher::handleStdoutChunk(const std::string &chunk)
 {
-    if (!m_activeFetch || chunk.isEmpty()) {
+    if (!m_activeFetch || chunk.empty()) {
         return;
     }
     if (m_stdoutBuffer.size() + chunk.size() > kMaxStdoutBufferBytes) {
         teardownProcess(false);
         m_stdoutBuffer.clear();
-        error(QStringLiteral("Playlist output exceeded the size limit."));
+        error("Playlist output exceeded the size limit.");
         return;
     }
     m_stdoutBuffer += chunk;
 
     // -j emits one JSON object per line; parse complete lines with a cursor and
     // compact the remaining partial trailing line once per chunk.
-    qsizetype offset = 0;
-    qsizetype newline = -1;
-    while ((newline = m_stdoutBuffer.indexOf('\n', offset)) >= 0) {
-        const QByteArray line = m_stdoutBuffer.mid(offset, newline - offset);
+    std::size_t offset = 0;
+    std::size_t newline = std::string::npos;
+    while ((newline = m_stdoutBuffer.find('\n', offset)) != std::string::npos) {
+        const std::string_view line(m_stdoutBuffer.data() + offset, newline - offset);
         offset = newline + 1;
-        if (line.trimmed().isEmpty()) {
+        if (muzaiten::native::trim(line).empty()) {
             continue;
         }
-        const auto parsed = muzaiten::native::parseJson(
-            std::string_view(line.constData(), static_cast<std::size_t>(line.size())));
+        const auto parsed = muzaiten::native::parseJson(line);
         if (!parsed || !parsed->is_object() || parsed->empty()) {
             continue;
         }
         const muzaiten::native::Json &obj = *parsed;
-        if (m_playlistTitle.isEmpty()) {
+        if (m_playlistTitle.empty()) {
             m_playlistTitle = jsonStringField(obj, "playlist_title");
         }
         if (auto entry = entryFromObject(obj)) {
             if (m_entries.size() >= kMaxPlaylistEntries) {
                 teardownProcess(false);
                 m_stdoutBuffer.clear();
-                error(QStringLiteral("Playlist exceeded the maximum of %1 entries.").arg(kMaxPlaylistEntries));
+                error("Playlist exceeded the maximum of " + std::to_string(kMaxPlaylistEntries) + " entries.");
                 return;
             }
-            m_entries.append(*entry);
+            m_entries.push_back(std::move(*entry));
         }
     }
     if (offset > 0) {
-        m_stdoutBuffer.remove(0, offset);
+        m_stdoutBuffer.erase(0, offset);
     }
     progress(static_cast<int>(m_entries.size()));
 }
@@ -366,21 +373,20 @@ void YouTubePlaylistFetcher::handleProcessFinished(int exitCode, int termSignal,
         fetch->thread.join();
     }
     if (termSignal != 0 || exitCode != 0) {
-        const QString stderrText =
-            QString::fromUtf8(stderrData.data(), static_cast<qsizetype>(stderrData.size())).trimmed();
-        error(stderrText.isEmpty()
-                  ? QStringLiteral("yt-dlp failed (exit %1).").arg(exitCode)
-                  : stderrText.section(QLatin1Char('\n'), -1));
+        const std::string stderrText = muzaiten::native::trimUnicode(stderrData);
+        error(stderrText.empty()
+                  ? ("yt-dlp failed (exit " + std::to_string(exitCode) + ").")
+                  : lastLineOf(stderrText));
         return;
     }
-    if (m_entries.isEmpty()) {
-        error(QStringLiteral("No tracks found in the playlist."));
+    if (m_entries.empty()) {
+        error("No tracks found in the playlist.");
         return;
     }
     finished(m_entries, m_playlistTitle);
 }
 
-void YouTubePlaylistFetcher::handleStartError(const QString &message)
+void YouTubePlaylistFetcher::handleStartError(const std::string &message)
 {
     auto fetch = std::move(m_activeFetch);
     if (!fetch) {
@@ -389,23 +395,23 @@ void YouTubePlaylistFetcher::handleStartError(const QString &message)
     if (fetch->thread.joinable()) {
         fetch->thread.join();
     }
-    error(QStringLiteral("Failed to run yt-dlp: %1").arg(message));
+    error("Failed to run yt-dlp: " + message);
 }
 
-void YouTubePlaylistFetcher::fetch(const QString &url)
+void YouTubePlaylistFetcher::fetch(const std::string &url)
 {
     if (m_activeFetch) {
-        error(QStringLiteral("A fetch is already running."));
+        error("A fetch is already running.");
         return;
     }
-    const QString trimmed = url.trimmed();
-    if (trimmed.isEmpty() || trimmed.startsWith(QLatin1Char('-')) || !looksLikePlaylistUrl(trimmed)) {
-        error(QStringLiteral("Invalid YouTube playlist URL."));
+    const std::string trimmed = muzaiten::native::trimUnicode(url);
+    if (trimmed.empty() || trimmed.front() == '-' || !looksLikePlaylistUrl(trimmed)) {
+        error("Invalid YouTube playlist URL.");
         return;
     }
     const std::string tool = findExecutableInPath("yt-dlp");
     if (tool.empty()) {
-        error(QStringLiteral("yt-dlp not found in PATH."));
+        error("yt-dlp not found in PATH.");
         return;
     }
 
@@ -420,7 +426,6 @@ void YouTubePlaylistFetcher::fetch(const QString &url)
     // before the validated URL.
     muzaiten::native::ProcessSpec spec;
     spec.executable = tool;
-    const QByteArray urlUtf8 = trimmed.toUtf8();
     spec.args = {
         "--flat-playlist",
         "--lazy-playlist",
@@ -428,7 +433,7 @@ void YouTubePlaylistFetcher::fetch(const QString &url)
         "--no-warnings",
         "-j",
         "--",
-        std::string(urlUtf8.constData(), static_cast<std::size_t>(urlUtf8.size())),
+        trimmed,
     };
     spec.newProcessGroup = true;
     spec.killOnParentDeath = true;
@@ -467,8 +472,7 @@ void YouTubePlaylistFetcher::fetch(const QString &url)
                     return;
                 }
                 armIdleTimer();
-                QByteArray chunk(reinterpret_cast<const char *>(data.data()),
-                                 static_cast<qsizetype>(data.size()));
+                std::string chunk(reinterpret_cast<const char *>(data.data()), data.size());
                 muzaiten::native::postGuarded(*ownerLoop, alive, [this, fetchState, chunk = std::move(chunk)]() {
                     if (m_activeFetch == fetchState) {
                         handleStdoutChunk(chunk);
@@ -502,8 +506,7 @@ void YouTubePlaylistFetcher::fetch(const QString &url)
             auto started = muzaiten::native::AsyncProcess::start(
                 fetchState->loop, spec, std::move(callbacks));
             if (!started) {
-                const QString msg = QString::fromUtf8(
-                    started.error().data(), static_cast<qsizetype>(started.error().size()));
+                const std::string msg = started.error();
                 fetchState->loop.quit();
                 if (!fetchState->cancelled.load(std::memory_order_acquire)) {
                     muzaiten::native::postGuarded(*ownerLoop, alive, [this, fetchState, msg]() {

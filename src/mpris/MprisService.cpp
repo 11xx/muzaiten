@@ -2,20 +2,23 @@
 
 #include "core/SdBusLoopDriver.h"
 #include "core/TrackJson.h"
-#include "core/JsonQt.h"
 #include "core/Version.h"
 #include "db/Database.h"
 #include "native/Crypto.h"
 #include "native/Fs.h"
+#include "native/Utf8.h"
 
 #include <systemd/sd-bus.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -24,31 +27,34 @@ constexpr auto rootInterface = "org.mpris.MediaPlayer2";
 constexpr auto playerInterface = "org.mpris.MediaPlayer2.Player";
 constexpr auto muzaitenPlayerInterface = "org.muzaiten.Player";
 
-qlonglong msToUsec(qint64 value)
+std::int64_t msToUsec(std::int64_t value)
 {
-    return static_cast<qlonglong>(std::max<qint64>(0, value) * 1000);
+    return std::max<std::int64_t>(0, value) * 1000;
 }
 
-QString titleForTrack(const Track &track)
+std::string titleForTrack(const Track &track)
 {
-    if (!track.title.trimmed().isEmpty()) {
-        return track.title.trimmed();
+    const std::string title = muzaiten::native::trimUnicode(track.title);
+    if (!title.empty()) {
+        return title;
     }
     const auto path = TrackJson::publicPath(track.path);
-    if (path.isEmpty() || track.hasServiceSource() || isExtensionMedia(path)) return {};
-    return track.filename.trimmed().isEmpty()
-        ? QString::fromStdString(std::filesystem::path(path.toStdString()).filename().string())
-        : track.filename.trimmed();
+    if (path.empty() || track.hasServiceSource() || isExtensionMedia(path)) return {};
+    const std::string filename = muzaiten::native::trimUnicode(track.filename);
+    return filename.empty()
+        ? std::filesystem::path(path).filename().string()
+        : filename;
 }
 
-QString artistForTrack(const Track &track)
+std::string artistForTrack(const Track &track)
 {
-    return track.artistName.trimmed().isEmpty() ? track.albumArtistName.trimmed() : track.artistName.trimmed();
+    const std::string artist = muzaiten::native::trimUnicode(track.artistName);
+    return artist.empty() ? muzaiten::native::trimUnicode(track.albumArtistName) : artist;
 }
 
-double secondsFromMs(qint64 value)
+double secondsFromMs(std::int64_t value)
 {
-    return static_cast<double>(std::max<qint64>(0, value)) / 1000.0;
+    return static_cast<double>(std::max<std::int64_t>(0, value)) / 1000.0;
 }
 
 // Trim emitted doubles to 2 decimals; nothing in the status JSON (seconds,
@@ -58,82 +64,87 @@ double round2(double value)
     return std::round(value * 100.0) / 100.0;
 }
 
+bool fuzzyCompareDouble(double a, double b) noexcept
+{
+    return std::abs(a - b) * 1000000000000.0 <= std::min(std::abs(a), std::abs(b));
+}
+
 // These spellings are persisted in status JSON. See sourceName() in
 // db/Database.cpp for the separately persisted DB-column spellings; they must
 // not be unified.
-QString ratingSourceName(Rating::Source source)
+std::string ratingSourceName(Rating::Source source)
 {
     switch (source) {
     case Rating::Source::None:
-        return QStringLiteral("none");
+        return "none";
     case Rating::Source::MusicBeeCompatible:
-        return QStringLiteral("musicbee_compatible");
+        return "musicbee_compatible";
     case Rating::Source::VorbisRating:
-        return QStringLiteral("vorbis_rating");
+        return "vorbis_rating";
     case Rating::Source::Id3Popularimeter:
-        return QStringLiteral("id3_popularimeter");
+        return "id3_popularimeter";
     case Rating::Source::Mp4Rate:
-        return QStringLiteral("mp4_rate");
+        return "mp4_rate";
     case Rating::Source::Unknown:
-        return QStringLiteral("unknown");
+        return "unknown";
     }
-    return QStringLiteral("unknown");
+    return "unknown";
 }
 
-QString stateName(PlaybackBackend::State state)
+std::string stateName(PlaybackBackend::State state)
 {
     switch (state) {
     case PlaybackBackend::State::Playing:
-        return QStringLiteral("playing");
+        return "playing";
     case PlaybackBackend::State::Buffering:
-        return QStringLiteral("buffering");
+        return "buffering";
     case PlaybackBackend::State::Paused:
-        return QStringLiteral("paused");
+        return "paused";
     case PlaybackBackend::State::Stopped:
-        return QStringLiteral("stopped");
+        return "stopped";
     case PlaybackBackend::State::Error:
-        return QStringLiteral("error");
+        return "error";
     }
-    return QStringLiteral("stopped");
+    return "stopped";
 }
 
-QString repeatModeName(RepeatMode mode)
+std::string repeatModeName(RepeatMode mode)
 {
     switch (mode) {
     case RepeatMode::One:
-        return QStringLiteral("one");
+        return "one";
     case RepeatMode::All:
-        return QStringLiteral("all");
+        return "all";
     case RepeatMode::Off:
         break;
     }
-    return QStringLiteral("off");
+    return "off";
 }
 
-QString shuffleModeName(ShuffleMode mode)
+std::string shuffleModeName(ShuffleMode mode)
 {
     switch (mode) {
     case ShuffleMode::Queue:
-        return QStringLiteral("queue");
+        return "queue";
     case ShuffleMode::Library:
-        return QStringLiteral("library");
+        return "library";
     case ShuffleMode::Radio:
-        return QStringLiteral("radio");
+        return "radio";
     case ShuffleMode::Off:
         break;
     }
-    return QStringLiteral("off");
+    return "off";
 }
 
-void insertString(muzaiten::native::Json &object, std::string_view key, const QString &value)
+void insertString(muzaiten::native::Json &object, std::string_view key, std::string_view value)
 {
-    const QString trimmed = value.trimmed();
-    if (!trimmed.isEmpty()) {
-        object[std::string(key)] = muzaiten::jsonqt::jstr(trimmed);
+    const std::string trimmed = muzaiten::native::trimUnicode(value);
+    if (!trimmed.empty()) {
+        object[std::string(key)] = trimmed;
     }
 }
 
-void insertPositive(muzaiten::native::Json &object, std::string_view key, qint64 value)
+void insertPositive(muzaiten::native::Json &object, std::string_view key, std::int64_t value)
 {
     if (value > 0) {
         object[std::string(key)] = value;
@@ -141,15 +152,15 @@ void insertPositive(muzaiten::native::Json &object, std::string_view key, qint64
 }
 
 // First non-empty value of a blob tag (TagLib PropertyMap uppercase key).
-QString metaFirst(const MetadataBlob::FullMetadata &meta, const QString &key)
+std::string metaFirst(const MetadataBlob::FullMetadata &meta, const std::string &key)
 {
-    const auto it = meta.tags.find(key.toStdString());
+    const auto it = meta.tags.find(key);
     if (it == meta.tags.end()) {
         return {};
     }
     for (const std::string &raw : it->second) {
-        const QString value = QString::fromStdString(raw).trimmed();
-        if (!value.isEmpty()) {
+        const std::string value = muzaiten::native::trimUnicode(raw);
+        if (!value.empty()) {
             return value;
         }
     }
@@ -157,55 +168,54 @@ QString metaFirst(const MetadataBlob::FullMetadata &meta, const QString &key)
 }
 
 // All values of a multi-valued blob tag (e.g. GENRE, COMPOSER), joined.
-QString metaJoined(const MetadataBlob::FullMetadata &meta, const QString &key)
+std::string metaJoined(const MetadataBlob::FullMetadata &meta, const std::string &key)
 {
-    const auto it = meta.tags.find(key.toStdString());
+    const auto it = meta.tags.find(key);
     if (it == meta.tags.end()) {
         return {};
     }
-    QStringList parts;
+    std::string out;
+    bool any = false;
     for (const std::string &raw : it->second) {
-        const QString value = QString::fromStdString(raw).trimmed();
-        if (!value.isEmpty()) {
-            parts.append(value);
+        const std::string value = muzaiten::native::trimUnicode(raw);
+        if (!value.empty()) {
+            if (any) out.append(", ");
+            out.append(value);
+            any = true;
         }
     }
-    return parts.join(QStringLiteral(", "));
+    return out;
 }
 
 // Combine the standard *SORT reading with the Classical Extras *SORTEN latin
 // transliteration, mirroring TagReader's column logic for non-Latin scripts.
-QString metaSort(const MetadataBlob::FullMetadata &meta, const QString &key)
+std::string metaSort(const MetadataBlob::FullMetadata &meta, const std::string &key)
 {
-    const QString primary = metaFirst(meta, key);
-    const QString latin = metaFirst(meta, key + QStringLiteral("EN"));
-    if (latin.isEmpty() || latin == primary) {
+    const std::string primary = metaFirst(meta, key);
+    const std::string latin = metaFirst(meta, key + "EN");
+    if (latin.empty() || latin == primary) {
         return primary;
     }
-    return primary.isEmpty() ? latin : primary + QLatin1Char(' ') + latin;
+    return primary.empty() ? latin : primary + ' ' + latin;
 }
 
-int appendUtf8String(sd_bus_message *reply, const QString &value)
+int appendUtf8String(sd_bus_message *reply, const std::string &value)
 {
-    const QByteArray utf8 = value.toUtf8();
-    return sd_bus_message_append_basic(reply, 's', utf8.constData());
+    return sd_bus_message_append_basic(reply, 's', value.c_str());
 }
 
-int appendMetadataEntryString(sd_bus_message *reply, const char *key, const QString &value)
+int appendMetadataEntryString(sd_bus_message *reply, const char *key, const std::string &value)
 {
-    const QByteArray utf8 = value.toUtf8();
-    return sd_bus_message_append(reply, "{sv}", key, "s", utf8.constData());
+    return sd_bus_message_append(reply, "{sv}", key, "s", value.c_str());
 }
 
-int appendMetadataEntryObjectPath(sd_bus_message *reply, const char *key, const QString &value)
+int appendMetadataEntryObjectPath(sd_bus_message *reply, const char *key, const std::string &value)
 {
-    const QByteArray utf8 = value.toUtf8();
-    return sd_bus_message_append(reply, "{sv}", key, "o", utf8.constData());
+    return sd_bus_message_append(reply, "{sv}", key, "o", value.c_str());
 }
 
-int appendMetadataEntryStringArray(sd_bus_message *reply, const char *key, const QString &singleValue)
+int appendMetadataEntryStringArray(sd_bus_message *reply, const char *key, const std::string &singleValue)
 {
-    const QByteArray utf8 = singleValue.toUtf8();
     int r = sd_bus_message_open_container(reply, 'e', "sv");
     if (r < 0) return r;
     r = sd_bus_message_append_basic(reply, 's', key);
@@ -214,7 +224,7 @@ int appendMetadataEntryStringArray(sd_bus_message *reply, const char *key, const
     if (r < 0) return r;
     r = sd_bus_message_open_container(reply, 'a', "s");
     if (r < 0) return r;
-    r = sd_bus_message_append_basic(reply, 's', utf8.constData());
+    r = sd_bus_message_append_basic(reply, 's', singleValue.c_str());
     if (r < 0) return r;
     r = sd_bus_message_close_container(reply);
     if (r < 0) return r;
@@ -347,12 +357,12 @@ int setPlayerLoopStatus(sd_bus *, const char *, const char *, const char *, sd_b
     const int r = sd_bus_message_read(value, "s", &rawStatus);
     if (r < 0) return r;
     auto *service = static_cast<MprisService *>(userdata);
-    const QString status = QString::fromUtf8(rawStatus ? rawStatus : "");
-    if (status == QStringLiteral("Track")) {
+    const std::string_view status = rawStatus ? std::string_view(rawStatus) : std::string_view{};
+    if (status == "Track") {
         service->repeatModeRequested(RepeatMode::One);
-    } else if (status == QStringLiteral("Playlist")) {
+    } else if (status == "Playlist") {
         service->repeatModeRequested(RepeatMode::All);
-    } else if (status == QStringLiteral("None")) {
+    } else if (status == "None") {
         service->repeatModeRequested(RepeatMode::Off);
     }
     return 0;
@@ -408,7 +418,7 @@ int setPlayerVolume(sd_bus *, const char *, const char *, const char *, sd_bus_m
 int getPlayerPosition(sd_bus *, const char *, const char *, const char *, sd_bus_message *reply, void *userdata, sd_bus_error *)
 {
     const auto *service = static_cast<const MprisService *>(userdata);
-    const int64_t pos = static_cast<int64_t>(service->positionUsec());
+    const std::int64_t pos = service->positionUsec();
     return sd_bus_message_append_basic(reply, 'x', &pos);
 }
 
@@ -474,8 +484,8 @@ int getMuzaitenCurrentTrackJson(sd_bus *, const char *, const char *, const char
 int onMuzaitenGetCurrentTrackJson(sd_bus_message *m, void *userdata, sd_bus_error *)
 {
     const auto *service = static_cast<const MprisService *>(userdata);
-    const QByteArray utf8 = service->currentTrackJson().toUtf8();
-    return sd_bus_reply_method_return(m, "s", utf8.constData());
+    const std::string json = service->currentTrackJson();
+    return sd_bus_reply_method_return(m, "s", json.c_str());
 }
 
 } // namespace
@@ -489,25 +499,25 @@ struct MprisService::BusState {
 
     static int onSeek(sd_bus_message *m, void *userdata, sd_bus_error *)
     {
-        int64_t offsetUsec = 0;
+        std::int64_t offsetUsec = 0;
         const int r = sd_bus_message_read(m, "x", &offsetUsec);
         if (r < 0) return r;
         auto *service = static_cast<MprisService *>(userdata);
         if (service->canSeek()) {
-            const qlonglong current = service->positionUsec();
-            const qlonglong duration = service->durationUsec();
-            qlonglong target = 0;
-            if (offsetUsec > 0 && current > std::numeric_limits<qlonglong>::max() - offsetUsec) {
-                target = duration > 0 ? duration : std::numeric_limits<qlonglong>::max();
-            } else if (offsetUsec < 0 && current < std::numeric_limits<qlonglong>::min() - offsetUsec) {
+            const std::int64_t current = service->positionUsec();
+            const std::int64_t duration = service->durationUsec();
+            std::int64_t target = 0;
+            if (offsetUsec > 0 && current > std::numeric_limits<std::int64_t>::max() - offsetUsec) {
+                target = duration > 0 ? duration : std::numeric_limits<std::int64_t>::max();
+            } else if (offsetUsec < 0 && current < std::numeric_limits<std::int64_t>::min() - offsetUsec) {
                 target = 0;
             } else {
-                target = std::max<qlonglong>(0, current + static_cast<qlonglong>(offsetUsec));
+                target = std::max<std::int64_t>(0, current + offsetUsec);
                 if (duration > 0 && target > duration) {
                     target = duration;
                 }
             }
-            service->relativeSeekRequested(static_cast<qint64>(offsetUsec / 1000));
+            service->relativeSeekRequested(offsetUsec / 1000);
             service->emitSeeked(target);
         }
         return sd_bus_reply_method_return(m, "");
@@ -516,16 +526,16 @@ struct MprisService::BusState {
     static int onSetPosition(sd_bus_message *m, void *userdata, sd_bus_error *)
     {
         const char *trackId = nullptr;
-        int64_t positionUsec = 0;
+        std::int64_t positionUsec = 0;
         const int r = sd_bus_message_read(m, "ox", &trackId, &positionUsec);
         if (r < 0) return r;
         auto *service = static_cast<MprisService *>(userdata);
-        const QString trackPath = QString::fromUtf8(trackId ? trackId : "");
+        const std::string trackPath = trackId ? std::string(trackId) : std::string{};
         if (service->canSeek() && trackPath == service->currentTrackObjectPath()) {
-            const qlonglong duration = service->durationUsec();
-            if (positionUsec >= 0 && (duration <= 0 || static_cast<qlonglong>(positionUsec) <= duration)) {
-                service->seekRequested(static_cast<qint64>(positionUsec / 1000));
-                service->emitSeeked(static_cast<qlonglong>(positionUsec));
+            const std::int64_t duration = service->durationUsec();
+            if (positionUsec >= 0 && (duration <= 0 || positionUsec <= duration)) {
+                service->seekRequested(positionUsec / 1000);
+                service->emitSeeked(positionUsec);
             }
         }
         return sd_bus_reply_method_return(m, "");
@@ -542,41 +552,41 @@ struct MprisService::BusState {
         if (r < 0) return r;
 
         if (track.durationMs > 0 || service->m_durationMs > 0) {
-            const int64_t lengthUsec = static_cast<int64_t>(msToUsec(track.durationMs > 0 ? track.durationMs : service->m_durationMs));
+            const std::int64_t lengthUsec = msToUsec(track.durationMs > 0 ? track.durationMs : service->m_durationMs);
             r = sd_bus_message_append(reply, "{sv}", "mpris:length", "x", lengthUsec);
             if (r < 0) return r;
         }
-        if (const auto path = TrackJson::publicPath(track.path); !path.isEmpty()) {
-            const QString url = (track.hasServiceSource() || isExtensionMedia(path))
-                ? path : QString::fromStdString(muzaiten::native::fileUrlFromLocalPath(path.toStdString()));
+        if (const auto path = TrackJson::publicPath(track.path); !path.empty()) {
+            const std::string url = (track.hasServiceSource() || isExtensionMedia(path))
+                ? path : muzaiten::native::fileUrlFromLocalPath(path);
             r = appendMetadataEntryString(reply, "xesam:url", url);
             if (r < 0) return r;
         }
-        const QString title = titleForTrack(track);
-        if (!title.isEmpty()) {
+        const std::string title = titleForTrack(track);
+        if (!title.empty()) {
             r = appendMetadataEntryString(reply, "xesam:title", title);
             if (r < 0) return r;
         }
-        const QString artist = artistForTrack(track);
-        if (!artist.isEmpty()) {
+        const std::string artist = artistForTrack(track);
+        if (!artist.empty()) {
             r = appendMetadataEntryStringArray(reply, "xesam:artist", artist);
             if (r < 0) return r;
         }
-        if (!track.albumArtistName.trimmed().isEmpty()) {
-            r = appendMetadataEntryStringArray(reply, "xesam:albumArtist", track.albumArtistName.trimmed());
+        if (const std::string albumArtist = muzaiten::native::trimUnicode(track.albumArtistName); !albumArtist.empty()) {
+            r = appendMetadataEntryStringArray(reply, "xesam:albumArtist", albumArtist);
             if (r < 0) return r;
         }
-        if (!track.albumTitle.trimmed().isEmpty()) {
-            r = appendMetadataEntryString(reply, "xesam:album", track.albumTitle.trimmed());
+        if (const std::string album = muzaiten::native::trimUnicode(track.albumTitle); !album.empty()) {
+            r = appendMetadataEntryString(reply, "xesam:album", album);
             if (r < 0) return r;
         }
         if (track.trackNumber > 0) {
-            const int32_t trackNum = static_cast<int32_t>(track.trackNumber);
+            const std::int32_t trackNum = static_cast<std::int32_t>(track.trackNumber);
             r = sd_bus_message_append(reply, "{sv}", "xesam:trackNumber", "i", trackNum);
             if (r < 0) return r;
         }
-        if (!track.date.trimmed().isEmpty()) {
-            r = appendMetadataEntryString(reply, "xesam:contentCreated", track.date.trimmed());
+        if (const std::string date = muzaiten::native::trimUnicode(track.date); !date.empty()) {
+            r = appendMetadataEntryString(reply, "xesam:contentCreated", date);
             if (r < 0) return r;
         }
         if (track.effectiveRating0To100 >= 0) {
@@ -584,8 +594,8 @@ struct MprisService::BusState {
             r = sd_bus_message_append(reply, "{sv}", "xesam:userRating", "d", rating);
             if (r < 0) return r;
         }
-        if (!service->m_artworkUrl.trimmed().isEmpty()) {
-            r = appendMetadataEntryString(reply, "mpris:artUrl", service->m_artworkUrl.trimmed());
+        if (const std::string artworkUrl = muzaiten::native::trimUnicode(service->m_artworkUrl); !artworkUrl.empty()) {
+            r = appendMetadataEntryString(reply, "mpris:artUrl", artworkUrl);
             if (r < 0) return r;
         }
         return sd_bus_message_close_container(reply);
@@ -673,8 +683,8 @@ void MprisService::unregisterService()
 {
     if (m_bus) {
         m_bus->driver.detach();
-        if (m_serviceRegistered && m_bus->bus && !m_serviceName.isEmpty()) {
-            (void)sd_bus_release_name(m_bus->bus, m_serviceName.toUtf8().constData());
+        if (m_serviceRegistered && m_bus->bus && !m_serviceName.empty()) {
+            (void)sd_bus_release_name(m_bus->bus, m_serviceName.c_str());
         }
         m_bus->rootSlot = sd_bus_slot_unref(m_bus->rootSlot);
         m_bus->playerSlot = sd_bus_slot_unref(m_bus->playerSlot);
@@ -708,12 +718,12 @@ void MprisService::registerService()
     m_objectRegistered = muzaitenOk;
 
     if (m_objectRegistered) {
-        const QString baseName = QStringLiteral("org.mpris.MediaPlayer2.muzaiten");
+        const std::string baseName = "org.mpris.MediaPlayer2.muzaiten";
         m_serviceName = baseName;
-        m_serviceRegistered = sd_bus_request_name(state->bus, m_serviceName.toUtf8().constData(), 0) >= 0;
+        m_serviceRegistered = sd_bus_request_name(state->bus, m_serviceName.c_str(), 0) >= 0;
         if (!m_serviceRegistered) {
-            m_serviceName = QStringLiteral("%1.instance%2").arg(baseName).arg(static_cast<qint64>(::getpid()));
-            m_serviceRegistered = sd_bus_request_name(state->bus, m_serviceName.toUtf8().constData(), 0) >= 0;
+            m_serviceName = baseName + ".instance" + std::to_string(static_cast<std::int64_t>(::getpid()));
+            m_serviceRegistered = sd_bus_request_name(state->bus, m_serviceName.c_str(), 0) >= 0;
         }
     }
 
@@ -739,24 +749,24 @@ bool MprisService::isRegistered() const
     return m_registered;
 }
 
-QString MprisService::serviceName() const
+std::string MprisService::serviceName() const
 {
     return m_serviceName;
 }
 
-QString MprisService::playbackStatus() const
+std::string MprisService::playbackStatus() const
 {
     switch (m_state) {
     case PlaybackBackend::State::Playing:
     case PlaybackBackend::State::Buffering:
-        return QStringLiteral("Playing");
+        return "Playing";
     case PlaybackBackend::State::Paused:
-        return QStringLiteral("Paused");
+        return "Paused";
     case PlaybackBackend::State::Stopped:
     case PlaybackBackend::State::Error:
-        return QStringLiteral("Stopped");
+        return "Stopped";
     }
-    return QStringLiteral("Stopped");
+    return "Stopped";
 }
 
 muzaiten::native::Json MprisService::metadata() const
@@ -764,7 +774,7 @@ muzaiten::native::Json MprisService::metadata() const
     return buildMetadata(m_track);
 }
 
-QString MprisService::currentTrackJson() const
+std::string MprisService::currentTrackJson() const
 {
     return currentTrackJson(m_state);
 }
@@ -774,12 +784,12 @@ double MprisService::volume() const
     return m_volume;
 }
 
-qlonglong MprisService::positionUsec() const
+std::int64_t MprisService::positionUsec() const
 {
     return msToUsec(m_positionMs);
 }
 
-qlonglong MprisService::durationUsec() const
+std::int64_t MprisService::durationUsec() const
 {
     return msToUsec(m_durationMs);
 }
@@ -813,7 +823,7 @@ void MprisService::setTrack(const Track &track, MetadataBlob::FullMetadata captu
 {
     m_track = track;
     m_currentMeta = std::move(captured);
-    if (m_database != nullptr && !TrackJson::publicPath(track.path).isEmpty() && !track.hasServiceSource()) {
+    if (m_database != nullptr && !TrackJson::publicPath(track.path).empty() && !track.hasServiceSource()) {
         // The queue/album loaders build a light Track; pull the full scanned
         // record so the rich sections (audio, MusicBrainz, sort names, blob
         // tags) are actually populated for the now-playing track.
@@ -822,17 +832,17 @@ void MprisService::setTrack(const Track &track, MetadataBlob::FullMetadata captu
     }
     // recording/track/release ids come from columns; the rest of the MB set
     // lives only in the scanned blob.
-    if (m_track.musicBrainz.artistId.isEmpty()) {
-        m_track.musicBrainz.artistId = metaFirst(m_currentMeta, QStringLiteral("MUSICBRAINZ_ARTISTID"));
+    if (m_track.musicBrainz.artistId.empty()) {
+        m_track.musicBrainz.artistId = metaFirst(m_currentMeta, "MUSICBRAINZ_ARTISTID");
     }
-    if (m_track.musicBrainz.albumArtistId.isEmpty()) {
-        m_track.musicBrainz.albumArtistId = metaFirst(m_currentMeta, QStringLiteral("MUSICBRAINZ_ALBUMARTISTID"));
+    if (m_track.musicBrainz.albumArtistId.empty()) {
+        m_track.musicBrainz.albumArtistId = metaFirst(m_currentMeta, "MUSICBRAINZ_ALBUMARTISTID");
     }
-    if (m_track.musicBrainz.releaseGroupId.isEmpty()) {
-        m_track.musicBrainz.releaseGroupId = metaFirst(m_currentMeta, QStringLiteral("MUSICBRAINZ_RELEASEGROUPID"));
+    if (m_track.musicBrainz.releaseGroupId.empty()) {
+        m_track.musicBrainz.releaseGroupId = metaFirst(m_currentMeta, "MUSICBRAINZ_RELEASEGROUPID");
     }
-    if (m_track.musicBrainz.workId.isEmpty()) {
-        m_track.musicBrainz.workId = metaFirst(m_currentMeta, QStringLiteral("MUSICBRAINZ_WORKID"));
+    if (m_track.musicBrainz.workId.empty()) {
+        m_track.musicBrainz.workId = metaFirst(m_currentMeta, "MUSICBRAINZ_WORKID");
     }
     // Reset unconditionally: when the track is cleared ({} on queue-clear /
     // end-of-queue) or switched to one whose duration is not yet known, keeping
@@ -853,14 +863,14 @@ void MprisService::setPlaybackState(PlaybackBackend::State state)
     emitPropertiesChanged(muzaitenPlayerInterface, {"CurrentTrackJson"});
 }
 
-void MprisService::setPositionMs(qint64 positionMs)
+void MprisService::setPositionMs(std::int64_t positionMs)
 {
-    m_positionMs = std::max<qint64>(0, positionMs);
+    m_positionMs = std::max<std::int64_t>(0, positionMs);
 }
 
-void MprisService::setDurationMs(qint64 durationMs)
+void MprisService::setDurationMs(std::int64_t durationMs)
 {
-    const qint64 duration = std::max<qint64>(0, durationMs);
+    const std::int64_t duration = std::max<std::int64_t>(0, durationMs);
     if (m_durationMs == duration) {
         return;
     }
@@ -875,7 +885,7 @@ void MprisService::setVolume(double volume0To1)
         return;
     }
     const double volume = std::clamp(volume0To1, 0.0, 1.0);
-    if (qFuzzyCompare(m_volume, volume)) {
+    if (fuzzyCompareDouble(m_volume, volume)) {
         return;
     }
     m_volume = volume;
@@ -892,17 +902,17 @@ void MprisService::setQueueCapabilities(bool canGoPrevious, bool canGoNext, bool
     emitPropertiesChanged(muzaitenPlayerInterface, {"CurrentTrackJson"});
 }
 
-QString MprisService::loopStatus() const
+std::string MprisService::loopStatus() const
 {
     switch (m_repeatMode) {
     case RepeatMode::One:
-        return QStringLiteral("Track");
+        return "Track";
     case RepeatMode::All:
-        return QStringLiteral("Playlist");
+        return "Playlist";
     case RepeatMode::Off:
         break;
     }
-    return QStringLiteral("None");
+    return "None";
 }
 
 bool MprisService::shuffle() const
@@ -910,7 +920,7 @@ bool MprisService::shuffle() const
     return m_shuffleMode != ShuffleMode::Off;
 }
 
-QString MprisService::currentTrackObjectPath() const
+std::string MprisService::currentTrackObjectPath() const
 {
     return trackObjectPath(m_track);
 }
@@ -956,60 +966,58 @@ void MprisService::emitPropertiesChanged(const char *interfaceName, std::initial
     m_bus->driver.flush();
 }
 
-void MprisService::emitSeeked(qlonglong positionUsec)
+void MprisService::emitSeeked(std::int64_t positionUsec)
 {
     if (!m_registered || !m_bus || !m_bus->bus) {
         return;
     }
-    (void)sd_bus_emit_signal(m_bus->bus, objectPath, playerInterface, "Seeked", "x",
-                             static_cast<int64_t>(positionUsec));
+    (void)sd_bus_emit_signal(m_bus->bus, objectPath, playerInterface, "Seeked", "x", positionUsec);
     m_bus->driver.flush();
 }
 
 muzaiten::native::Json MprisService::buildMetadata(const Track &track) const
 {
-    namespace jsonqt = muzaiten::jsonqt;
     using muzaiten::native::Json;
     Json map = Json::object();
-    map["mpris:trackid"] = jsonqt::jstr(trackObjectPath(track));
+    map["mpris:trackid"] = trackObjectPath(track);
     if (track.durationMs > 0 || m_durationMs > 0) {
-        map["mpris:length"] = static_cast<qint64>(msToUsec(track.durationMs > 0 ? track.durationMs : m_durationMs));
+        map["mpris:length"] = msToUsec(track.durationMs > 0 ? track.durationMs : m_durationMs);
     }
-    if (const auto path = TrackJson::publicPath(track.path); !path.isEmpty()) {
+    if (const auto path = TrackJson::publicPath(track.path); !path.empty()) {
         map["xesam:url"] = (track.hasServiceSource() || isExtensionMedia(path))
-            ? jsonqt::jstr(path)
-            : muzaiten::native::fileUrlFromLocalPath(path.toStdString());
+            ? path
+            : muzaiten::native::fileUrlFromLocalPath(path);
     }
-    const QString title = titleForTrack(track);
-    if (!title.isEmpty()) {
-        map["xesam:title"] = jsonqt::jstr(title);
+    const std::string title = titleForTrack(track);
+    if (!title.empty()) {
+        map["xesam:title"] = title;
     }
-    const QString artist = artistForTrack(track);
-    if (!artist.isEmpty()) {
-        map["xesam:artist"] = Json::array({jsonqt::jstr(artist)});
+    const std::string artist = artistForTrack(track);
+    if (!artist.empty()) {
+        map["xesam:artist"] = Json::array({artist});
     }
-    if (!track.albumArtistName.trimmed().isEmpty()) {
-        map["xesam:albumArtist"] = Json::array({jsonqt::jstr(track.albumArtistName.trimmed())});
+    if (const std::string albumArtist = muzaiten::native::trimUnicode(track.albumArtistName); !albumArtist.empty()) {
+        map["xesam:albumArtist"] = Json::array({albumArtist});
     }
-    if (!track.albumTitle.trimmed().isEmpty()) {
-        map["xesam:album"] = jsonqt::jstr(track.albumTitle.trimmed());
+    if (const std::string album = muzaiten::native::trimUnicode(track.albumTitle); !album.empty()) {
+        map["xesam:album"] = album;
     }
     if (track.trackNumber > 0) {
         map["xesam:trackNumber"] = track.trackNumber;
     }
-    if (!track.date.trimmed().isEmpty()) {
-        map["xesam:contentCreated"] = jsonqt::jstr(track.date.trimmed());
+    if (const std::string date = muzaiten::native::trimUnicode(track.date); !date.empty()) {
+        map["xesam:contentCreated"] = date;
     }
     if (track.effectiveRating0To100 >= 0) {
         map["xesam:userRating"] = static_cast<double>(track.effectiveRating0To100) / 100.0;
     }
-    if (!m_artworkUrl.trimmed().isEmpty()) {
-        map["mpris:artUrl"] = jsonqt::jstr(m_artworkUrl.trimmed());
+    if (const std::string artworkUrl = muzaiten::native::trimUnicode(m_artworkUrl); !artworkUrl.empty()) {
+        map["mpris:artUrl"] = artworkUrl;
     }
     return map;
 }
 
-void MprisService::setArtworkUrl(const QString &url)
+void MprisService::setArtworkUrl(const std::string &url)
 {
     if (m_artworkUrl == url) {
         return;
@@ -1022,13 +1030,12 @@ void MprisService::setArtworkUrl(const QString &url)
     emitPropertiesChanged(muzaitenPlayerInterface, {"CurrentTrackJson"});
 }
 
-QString MprisService::currentTrackJson(PlaybackBackend::State state) const
+std::string MprisService::currentTrackJson(PlaybackBackend::State state) const
 {
-    namespace jsonqt = muzaiten::jsonqt;
     using muzaiten::native::Json;
     const Track &track = m_track;
-    const qint64 durationMs = track.durationMs > 0 ? track.durationMs : m_durationMs;
-    const qint64 elapsedMs = std::clamp(m_positionMs, qint64{0}, std::max<qint64>(0, durationMs));
+    const std::int64_t durationMs = track.durationMs > 0 ? track.durationMs : m_durationMs;
+    const std::int64_t elapsedMs = std::clamp(m_positionMs, std::int64_t{0}, std::max<std::int64_t>(0, durationMs));
     const double duration = round2(secondsFromMs(durationMs));
     const double elapsed = round2(secondsFromMs(elapsedMs));
     const double elapsedPercent = round2(duration > 0.0 ? (elapsed / duration) * 100.0 : 0.0);
@@ -1040,13 +1047,13 @@ QString MprisService::currentTrackJson(PlaybackBackend::State state) const
     };
 
     Json playback{
-        {"state", jsonqt::jstr(stateName(state))},
+        {"state", stateName(state)},
         {"duration", duration},
         {"elapsed", elapsed},
         {"elapsed_percent", elapsedPercent},
         {"volume", static_cast<int>(std::lround(m_volume * 100.0))},
-        {"repeat", jsonqt::jstr(repeatModeName(m_repeatMode))},
-        {"shuffle", jsonqt::jstr(shuffleModeName(m_shuffleMode))},
+        {"repeat", repeatModeName(m_repeatMode)},
+        {"shuffle", shuffleModeName(m_shuffleMode)},
         {"can_go_next", m_canGoNext},
         {"can_go_previous", m_canGoPrevious},
         {"can_play", m_canPlay},
@@ -1075,18 +1082,21 @@ QString MprisService::currentTrackJson(PlaybackBackend::State state) const
     insertPositive(trackObj, "disc_number", track.discNumber);
     insertPositive(trackObj, "disc_total", track.discTotal);
     // Rich scanned tags from the metadata blob (muzaiten-only; absent over plain MPRIS).
-    insertString(trackObj, "genre", metaJoined(m_currentMeta, QStringLiteral("GENRE")));
-    insertString(trackObj, "composer", metaJoined(m_currentMeta, QStringLiteral("COMPOSER")));
-    insertString(trackObj, "conductor", metaJoined(m_currentMeta, QStringLiteral("CONDUCTOR")));
-    insertString(trackObj, "label", metaFirst(m_currentMeta, QStringLiteral("LABEL")));
-    insertString(trackObj, "catalog_number", metaFirst(m_currentMeta, QStringLiteral("CATALOGNUMBER")));
-    insertString(trackObj, "isrc", metaFirst(m_currentMeta, QStringLiteral("ISRC")));
-    insertString(trackObj, "work", metaFirst(m_currentMeta, QStringLiteral("WORK")));
-    insertString(trackObj, "movement", metaFirst(m_currentMeta, QStringLiteral("MOVEMENTNAME")));
-    bool bpmOk = false;
-    const int bpm = metaFirst(m_currentMeta, QStringLiteral("BPM")).toInt(&bpmOk);
-    if (bpmOk) {
-        insertPositive(trackObj, "bpm", bpm);
+    insertString(trackObj, "genre", metaJoined(m_currentMeta, "GENRE"));
+    insertString(trackObj, "composer", metaJoined(m_currentMeta, "COMPOSER"));
+    insertString(trackObj, "conductor", metaJoined(m_currentMeta, "CONDUCTOR"));
+    insertString(trackObj, "label", metaFirst(m_currentMeta, "LABEL"));
+    insertString(trackObj, "catalog_number", metaFirst(m_currentMeta, "CATALOGNUMBER"));
+    insertString(trackObj, "isrc", metaFirst(m_currentMeta, "ISRC"));
+    insertString(trackObj, "work", metaFirst(m_currentMeta, "WORK"));
+    insertString(trackObj, "movement", metaFirst(m_currentMeta, "MOVEMENTNAME"));
+    const std::string bpmStr = metaFirst(m_currentMeta, "BPM");
+    if (!bpmStr.empty()) {
+        int bpm = 0;
+        const auto [ptr, ec] = std::from_chars(bpmStr.data(), bpmStr.data() + bpmStr.size(), bpm);
+        if (ec == std::errc() && ptr == bpmStr.data() + bpmStr.size()) {
+            insertPositive(trackObj, "bpm", bpm);
+        }
     }
     // Sort/reading names: Latin transliterations (incl. Classical Extras *SORTEN)
     // for non-Latin scripts. The four primaries come from the (already-combined)
@@ -1096,15 +1106,15 @@ QString MprisService::currentTrackJson(PlaybackBackend::State state) const
     insertString(sort, "artist", track.artistSort);
     insertString(sort, "album_artist", track.albumArtistSort);
     insertString(sort, "album", track.albumSort);
-    insertString(sort, "composer", metaSort(m_currentMeta, QStringLiteral("COMPOSERSORT")));
+    insertString(sort, "composer", metaSort(m_currentMeta, "COMPOSERSORT"));
     if (!sort.empty()) {
         trackObj["sort"] = std::move(sort);
     }
     if (!musicbrainz.empty()) {
         trackObj["musicbrainz"] = std::move(musicbrainz);
     }
-    if (!m_artworkUrl.trimmed().isEmpty()) {
-        insertString(trackObj, "artwork_url", m_artworkUrl.trimmed());
+    if (const std::string artworkUrl = muzaiten::native::trimUnicode(m_artworkUrl); !artworkUrl.empty()) {
+        insertString(trackObj, "artwork_url", artworkUrl);
     }
 
     Json audio = Json::object();
@@ -1120,10 +1130,10 @@ QString MprisService::currentTrackJson(PlaybackBackend::State state) const
         insertPositive(audio, "bit_depth", track.bitDepth);
     }
     Json replaygain = Json::object();
-    insertString(replaygain, "track_gain", metaFirst(m_currentMeta, QStringLiteral("REPLAYGAIN_TRACK_GAIN")));
-    insertString(replaygain, "track_peak", metaFirst(m_currentMeta, QStringLiteral("REPLAYGAIN_TRACK_PEAK")));
-    insertString(replaygain, "album_gain", metaFirst(m_currentMeta, QStringLiteral("REPLAYGAIN_ALBUM_GAIN")));
-    insertString(replaygain, "album_peak", metaFirst(m_currentMeta, QStringLiteral("REPLAYGAIN_ALBUM_PEAK")));
+    insertString(replaygain, "track_gain", metaFirst(m_currentMeta, "REPLAYGAIN_TRACK_GAIN"));
+    insertString(replaygain, "track_peak", metaFirst(m_currentMeta, "REPLAYGAIN_TRACK_PEAK"));
+    insertString(replaygain, "album_gain", metaFirst(m_currentMeta, "REPLAYGAIN_ALBUM_GAIN"));
+    insertString(replaygain, "album_peak", metaFirst(m_currentMeta, "REPLAYGAIN_ALBUM_PEAK"));
     if (!replaygain.empty()) {
         audio["replaygain"] = std::move(replaygain);
     }
@@ -1137,17 +1147,17 @@ QString MprisService::currentTrackJson(PlaybackBackend::State state) const
         library["effective_rating"] = track.effectiveRating0To100;
         library["effective_rating_stars"] = round2(track.effectiveRating0To100 / 20.0);
     }
-    library["rating_source"] = jsonqt::jstr(ratingSourceName(track.ratingSource));
+    library["rating_source"] = ratingSourceName(track.ratingSource);
     library["has_user_rating"] = track.hasUserRating;
     insertPositive(library, "play_count", track.playCount);
 
     Json file = Json::object();
     const auto path = TrackJson::publicPath(track.path);
-    if (!path.isEmpty()) {
+    if (!path.empty()) {
         const bool serviceTrack = track.hasServiceSource() || isExtensionMedia(path);
         insertString(file, "path", path);
         insertString(file, "url",
-                     serviceTrack ? path : QString::fromStdString(muzaiten::native::fileUrlFromLocalPath(path.toStdString())));
+                     serviceTrack ? path : muzaiten::native::fileUrlFromLocalPath(path));
         if (!serviceTrack) {
             insertString(file, "parent_dir", track.parentDir);
             insertString(file, "name", track.filename);
@@ -1166,22 +1176,19 @@ QString MprisService::currentTrackJson(PlaybackBackend::State state) const
     };
     const auto portable = TrackJson::portable(track);
     if (!portable.empty()) root["portable"] = portable;
-    return jsonqt::toJsonQString(root);
+    return muzaiten::native::dumpJson(root);
 }
 
-QString MprisService::trackObjectPath(const Track &track) const
+std::string MprisService::trackObjectPath(const Track &track) const
 {
-    if (track.path.isEmpty()) {
-        return QStringLiteral("/org/mpris/MediaPlayer2/TrackList/NoTrack");
+    if (track.path.empty()) {
+        return "/org/mpris/MediaPlayer2/TrackList/NoTrack";
     }
-    QString key = track.queueOccurrenceId;
-    if (key.isEmpty() && track.localCatalogue) key = track.localCatalogue->recording;
-    if (key.isEmpty() && track.localFile) key = track.localFile->id;
-    if (key.isEmpty()) key = TrackJson::publicPath(track.path);
-    if (key.isEmpty()) return QStringLiteral("/org/mpris/MediaPlayer2/TrackList/NoTrack");
-    const QByteArray utf8 = key.toUtf8();
-    const std::string hash = muzaiten::native::sha256Hex(
-        std::string_view(utf8.constData(), static_cast<size_t>(utf8.size())));
-    return QStringLiteral("/org/mpris/MediaPlayer2/TrackList/%1")
-        .arg(QString::fromLatin1(hash.data(), static_cast<qsizetype>(hash.size())));
+    std::string key = track.queueOccurrenceId;
+    if (key.empty() && track.localCatalogue) key = track.localCatalogue->recording;
+    if (key.empty() && track.localFile) key = track.localFile->id;
+    if (key.empty()) key = TrackJson::publicPath(track.path);
+    if (key.empty()) return "/org/mpris/MediaPlayer2/TrackList/NoTrack";
+    const std::string hash = muzaiten::native::sha256Hex(key);
+    return "/org/mpris/MediaPlayer2/TrackList/" + hash;
 }

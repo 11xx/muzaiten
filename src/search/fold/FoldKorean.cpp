@@ -177,39 +177,39 @@ bool voicedCoda(Coda c)
     return c == CodaNone || c == CodaN || c == CodaL || c == CodaM || c == CodaNG;
 }
 
-void foldWord(const Syllable *syl, qsizetype n, int style, Out &out);
+void foldWord(const Syllable *syl, Size n, int style, Out &out);
 
 char16_t codeUnitOf(const Syllable &s)
 {
     return char16_t(0xAC00 + (s.initial * 21 + s.vowel) * 28 + s.final);
 }
 
-const HangulSurname *findSurname(QStringView key)
+const HangulSurname *findSurname(std::u16string_view key)
 {
     const HangulSurname *end = kHangulSurnames + kHangulSurnameCount;
     const HangulSurname *it = std::lower_bound(
         kHangulSurnames, end, key,
-        [](const HangulSurname &surname, QStringView value) { return view(surname.key).compare(value) < 0; });
+        [](const HangulSurname &surname, std::u16string_view value) { return view(surname.key) < value; });
     return it != end && view(it->key) == key ? it : nullptr;
 }
 
-void foldName(const Syllable *syl, qsizetype n, Out &out)
+void foldName(const Syllable *syl, Size n, Out &out)
 {
     char16_t key[2] = {codeUnitOf(syl[0]), n > 1 ? codeUnitOf(syl[1]) : char16_t(0)};
-    const HangulSurname *surname = n > 1 ? findSurname(QStringView(key, 2)) : nullptr;
-    qsizetype next = 0;
+    const HangulSurname *surname = n > 1 ? findSurname(std::u16string_view(key, 2)) : nullptr;
+    Size next = 0;
     if (surname) {
         out.put(view(surname->syllables[0]), syl[0].src);
         out.put(view(surname->syllables[1]), syl[1].src);
         next = 2;
-    } else if ((surname = findSurname(QStringView(key, 1)))) {
+    } else if ((surname = findSurname(std::u16string_view(key, 1)))) {
         out.put(view(surname->syllables[0]), syl[0].src);
         next = 1;
     }
 
     for (; next < n; ++next) {
         const char16_t codeUnit = codeUnitOf(syl[next]);
-        const Word *given = findWord(kHangulGivenNames, kHangulGivenNameCount, QStringView(&codeUnit, 1));
+        const Word *given = findWord(kHangulGivenNames, kHangulGivenNameCount, std::u16string_view(&codeUnit, 1));
         if (given) {
             out.put(view(given->value), syl[next].src);
         } else {
@@ -218,7 +218,7 @@ void foldName(const Syllable *syl, qsizetype n, Out &out)
     }
 }
 
-void foldWord(const Syllable *syl, qsizetype n, int style, Out &out)
+void foldWord(const Syllable *syl, Size n, int style, Out &out)
 {
     if (style == 3) {
         foldName(syl, n, out);
@@ -227,7 +227,7 @@ void foldWord(const Syllable *syl, qsizetype n, int style, Out &out)
     const HangulStyle &st = style == 2 ? kHangulMr : kHangulRr;
     int onset = syl[0].initial;
     bool voiced = false;  // a word starts voiceless
-    for (qsizetype k = 0; k < n; ++k) {
+    for (Size k = 0; k < n; ++k) {
         const Syllable &s = syl[k];
         putInitial(st, onset, voiced, s.src, out);
         out.put(st.vowel[s.vowel], s.src);
@@ -259,7 +259,7 @@ void foldLoneJamo(const Unit &u, Out &out)
     const HangulStyle &st = kHangulRr;
     switch (jamoKind(u)) {
     case 0:
-        out.put(jamoIndex(u) == Null ? QStringView(u"ng") : view(st.initial[jamoIndex(u)]), u.src);
+        out.put(jamoIndex(u) == Null ? std::u16string_view(u"ng") : view(st.initial[jamoIndex(u)]), u.src);
         return;
     case 1:
         out.put(st.vowel[jamoIndex(u)], u.src);
@@ -275,25 +275,26 @@ void foldLoneJamo(const Unit &u, Out &out)
 
 } // namespace
 
-void foldHangul(const Unit *u, qsizetype n, int style, Out &out)
+void foldHangul(const Unit *u, Size n, int style, Out &out)
 {
-    QVarLengthArray<Syllable, 32> word;
+    std::vector<Syllable> word;
+    word.reserve(static_cast<std::size_t>(n));
     const auto flush = [&] {
-        if (!word.isEmpty()) foldWord(word.data(), word.size(), style, out);
+        if (!word.empty()) foldWord(word.data(), static_cast<Size>(word.size()), style, out);
         word.clear();
     };
-    for (qsizetype k = 0; k < n; ++k) {
+    for (Size k = 0; k < n; ++k) {
         const char32_t cp = u[k].cp;
         if (cp >= 0xAC00 && cp <= 0xD7A3) {
             const int s = int(cp - 0xAC00);
-            word.append({s / (21 * 28), (s % (21 * 28)) / 28, s % 28, u[k].src});
+            word.push_back({s / (21 * 28), (s % (21 * 28)) / 28, s % 28, u[k].src});
             continue;
         }
         // Conjoining jamo spelling a syllable: initial, vowel, optional final.
         if (jamoKind(u[k]) == 0 && k + 1 < n && jamoKind(u[k + 1]) == 1) {
             int final = 0;
             if (k + 2 < n && jamoKind(u[k + 2]) == 2) final = jamoIndex(u[k + 2]);
-            word.append({jamoIndex(u[k]), jamoIndex(u[k + 1]), final, u[k].src});
+            word.push_back({jamoIndex(u[k]), jamoIndex(u[k + 1]), final, u[k].src});
             k += final ? 2 : 1;
             continue;
         }

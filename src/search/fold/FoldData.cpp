@@ -56,19 +56,19 @@ int markLedClass(char32_t cp)
     return it != end && it->cp == cp ? it->lastClass : 0;
 }
 
-QStringView decompOf(char32_t cp)
+std::u16string_view decompOf(char32_t cp)
 {
     const Decomp *end = kDecomp + kDecompCount;
     const Decomp *it = std::lower_bound(kDecomp, end, cp,
                                         [](const Decomp &d, char32_t c) { return d.cp < c; });
-    return it != end && it->cp == cp ? view(it->seq) : QStringView();
+    return it != end && it->cp == cp ? view(it->seq) : std::u16string_view();
 }
 
-const Word *findWord(const Word *words, std::size_t count, QStringView key)
+const Word *findWord(const Word *words, std::size_t count, std::u16string_view key)
 {
     const Word *end = words + count;
-    const Word *it = std::lower_bound(words, end, key, [](const Word &w, QStringView k) {
-        return view(w.key).compare(k) < 0;
+    const Word *it = std::lower_bound(words, end, key, [](const Word &w, std::u16string_view k) {
+        return view(w.key) < k;
     });
     return it != end && view(it->key) == key ? it : nullptr;
 }

@@ -33,17 +33,17 @@ public:
 Track makeTrack(const QString &name, const QString &occId = {})
 {
     Track t;
-    t.path = QStringLiteral("/music/%1.flac").arg(name);
-    t.title = name;
-    t.artistName = QStringLiteral("Artist");
-    t.queueOccurrenceId = occId;
+    t.path = ("/music/" + name + ".flac").toStdString();
+    t.title = name.toStdString();
+    t.artistName = "Artist";
+    t.queueOccurrenceId = occId.toStdString();
     return t;
 }
 
-QString titlesOf(const QVector<Track> &tracks)
+QString titlesOf(const std::vector<Track> &tracks)
 {
     QStringList out;
-    for (const Track &t : tracks) out << t.title;
+    for (const Track &t : tracks) out << QString::fromStdString(t.title);
     return out.join(QString());
 }
 
@@ -55,25 +55,25 @@ class QueuePlaylistDiffTest final : public QObject {
 private slots:
     void identicalListsProduceEmptyDiff()
     {
-        const QVector<Track> list{makeTrack("A"), makeTrack("B"), makeTrack("C")};
+        const std::vector<Track> list{makeTrack("A"), makeTrack("B"), makeTrack("C")};
         const auto diff = computeQueuePlaylistDiff(list, list);
         QVERIFY(diff.isEmpty());
         QVERIFY(!diff.hasSubstantiveChanges());
-        QCOMPARE(diff.compactSummary(), QString());
+        QCOMPARE(diff.compactSummary(), std::string());
     }
 
     void minimalLisMoveDetectionAndApplyRevertRoundTrip()
     {
-        const QVector<Track> base{makeTrack("A"), makeTrack("B"), makeTrack("C"), makeTrack("D")};
-        const QVector<Track> live{makeTrack("D"), makeTrack("A"), makeTrack("X"), makeTrack("C")};
+        const std::vector<Track> base{makeTrack("A"), makeTrack("B"), makeTrack("C"), makeTrack("D")};
+        const std::vector<Track> live{makeTrack("D"), makeTrack("A"), makeTrack("X"), makeTrack("C")};
 
         const auto diff = computeQueuePlaylistDiff(base, live);
         QCOMPARE(diff.removedCount, 1); // B
         QCOMPARE(diff.movedCount, 1);   // D
         QCOMPARE(diff.addedCount, 1);   // X
-        QCOMPARE(diff.compactSummary(), QStringLiteral("+1 -1 ↕1"));
+        QCOMPARE(QString::fromStdString(diff.compactSummary()), QStringLiteral("+1 -1 ↕1"));
 
-        QSet<int> allIds;
+        std::unordered_set<int> allIds;
         int removedId = -1, movedId = -1, addedId = -1;
         for (const auto &h : diff.hunks) {
             allIds.insert(h.id);
@@ -102,37 +102,37 @@ private slots:
 
     void duplicateTrackOccurrencesAreTrackedIndividually()
     {
-        const QVector<Track> base{makeTrack("A"), makeTrack("B"), makeTrack("A")};
-        const QVector<Track> live{makeTrack("A"), makeTrack("B"), makeTrack("A"), makeTrack("A")};
+        const std::vector<Track> base{makeTrack("A"), makeTrack("B"), makeTrack("A")};
+        const std::vector<Track> live{makeTrack("A"), makeTrack("B"), makeTrack("A"), makeTrack("A")};
 
         const auto diff = computeQueuePlaylistDiff(base, live);
         QCOMPARE(diff.addedCount, 1);
         QCOMPARE(diff.removedCount, 0);
         QCOMPARE(diff.movedCount, 0);
 
-        QSet<int> all{diff.hunks.first().id};
+        std::unordered_set<int> all{diff.hunks.front().id};
         QCOMPARE(titlesOf(applySelectedDiffHunks(base, live, diff, all)), QStringLiteral("ABAA"));
     }
 
     void ephemeralPlayNextAndRadioDetoursAreExcludedByDefaultAndPromotable()
     {
-        const QVector<Track> base{makeTrack("A", "o1"), makeTrack("B", "o2"), makeTrack("C", "o3")};
-        const QVector<Track> live{
+        const std::vector<Track> base{makeTrack("A", "o1"), makeTrack("B", "o2"), makeTrack("C", "o3")};
+        const std::vector<Track> live{
             makeTrack("A", "o1"),
             makeTrack("P", "playnext-1"),
             makeTrack("B", "o2"),
             makeTrack("C", "o3"),
             makeTrack("R", "radio-1"),
         };
-        const QSet<QString> ephemeral{QStringLiteral("radio-1")};
+        const std::unordered_set<std::string> ephemeral{"radio-1"};
 
         const auto defaultDiff = computeQueuePlaylistDiff(base, live, ephemeral, /*playNextBegin=*/1, /*playNextEnd=*/2, /*includeEphemeral=*/false);
         QVERIFY(!defaultDiff.hasSubstantiveChanges());
-        QVERIFY(defaultDiff.hunks.isEmpty());
+        QVERIFY(defaultDiff.hunks.empty());
         QCOMPARE(defaultDiff.ephemeralCount, 2);
 
         const auto expandedDiff = computeQueuePlaylistDiff(base, live, ephemeral, /*playNextBegin=*/1, /*playNextEnd=*/2, /*includeEphemeral=*/true);
-        QCOMPARE(expandedDiff.hunks.size(), 2);
+        QCOMPARE(expandedDiff.hunks.size(), std::size_t{2});
         QVERIFY(expandedDiff.hunks.at(0).ephemeralDetour);
         QVERIFY(expandedDiff.hunks.at(1).ephemeralDetour);
 
@@ -145,16 +145,16 @@ private slots:
     {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
-        Database db(QStringLiteral("diff-lib-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-        QVERIFY(db.open(dir.filePath(QStringLiteral("library.sqlite"))));
-        PlaylistDatabase playlists(QStringLiteral("diff-pl-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-        QVERIFY(playlists.open(dir.filePath(QStringLiteral("playlists.sqlite"))));
-        SettingsStore state(dir.filePath(QStringLiteral("state.sqlite")));
+        Database db(("diff-lib-" + QUuid::createUuid().toString(QUuid::WithoutBraces)).toStdString());
+        QVERIFY(db.open(dir.filePath(QStringLiteral("library.sqlite")).toStdString()));
+        PlaylistDatabase playlists(("diff-pl-" + QUuid::createUuid().toString(QUuid::WithoutBraces)).toStdString());
+        QVERIFY(playlists.open(dir.filePath(QStringLiteral("playlists.sqlite")).toStdString()));
+        SettingsStore state(dir.filePath(QStringLiteral("state.sqlite")).toStdString());
         QVERIFY(state.isOpen());
 
-        const qint64 playlistId = playlists.createPlaylist(QStringLiteral("Road Trip"));
+        const qint64 playlistId = playlists.createPlaylist("Road Trip");
         QVERIFY(playlistId > 0);
-        const QVector<Track> base{makeTrack("A"), makeTrack("B"), makeTrack("C")};
+        const std::vector<Track> base{makeTrack("A"), makeTrack("B"), makeTrack("C")};
         for (const Track &t : base) {
             PlaylistItem item;
             item.trackPath = t.path;
@@ -170,12 +170,12 @@ private slots:
         player.resetQueue(base, 0);
         session.setQueueIdentity(QStringLiteral("queue:pl-1"), QStringLiteral("playlist"),
                                  playlistId, QStringLiteral("Road Trip"));
-        session.setBasePlaylistTracks(base);
+        session.setBasePlaylistTracks(QVector<Track>(base.begin(), base.end()));
 
         // Staged mode: appending D and moving C to top does NOT mutate the backing playlist yet!
         player.appendTracks({makeTrack("D")});
         player.moveRows({2}, 0);
-        QCOMPARE(playlists.items(playlistId).size(), 3);
+        QCOMPARE(playlists.items(playlistId).size(), std::size_t{3});
 
         // Radio injection stays excluded from substantive diff.
         player.injectTracks({makeTrack("RadioPick")});
@@ -185,25 +185,29 @@ private slots:
         QCOMPARE(stagedDiff.ephemeralCount, 1);
 
         // Apply all substantive changes to the backing playlist.
-        QSet<int> allSubstantive;
+        std::unordered_set<int> allSubstantive;
         for (const auto &h : stagedDiff.hunks) allSubstantive.insert(h.id);
-        const QVector<Track> applied = applySelectedDiffHunks(
-            session.basePlaylistTracks(), player.queue(), stagedDiff, allSubstantive);
+        const auto baseVec = session.basePlaylistTracks();
+        const std::vector<Track> baseStd(baseVec.begin(), baseVec.end());
+        const std::vector<Track> appliedStd = applySelectedDiffHunks(
+            baseStd, player.queue(), stagedDiff, allSubstantive);
+        const QVector<Track> applied(appliedStd.begin(), appliedStd.end());
         QVERIFY(session.applyTracksToBackingPlaylist(applied, QStringLiteral("Before apply")));
         QCOMPARE(session.playlistRevisions().size(), 1);
 
         QStringList storedTitles;
-        for (const PlaylistItem &item : playlists.items(playlistId)) storedTitles << item.titleSnapshot;
+        for (const PlaylistItem &item : playlists.items(playlistId)) storedTitles << QString::fromStdString(item.titleSnapshot);
         QCOMPARE(storedTitles.join(QString()), QStringLiteral("CABD"));
 
         // Fork current live queue (including radio pick) as a brand new playlist.
-        QVERIFY(session.forkQueueAsNewPlaylist(QStringLiteral("Road Trip (fork)"), player.queue()));
-        QCOMPARE(playlists.playlists().size(), 2);
+        const QVector<Track> liveQueueQt(player.queue().begin(), player.queue().end());
+        QVERIFY(session.forkQueueAsNewPlaylist(QStringLiteral("Road Trip (fork)"), liveQueueQt));
+        QCOMPARE(playlists.playlists().size(), std::size_t{2});
 
         // Restore earlier revision rolls backing playlist back to ABC!
         QVERIFY(session.applyTracksToBackingPlaylist(session.playlistRevisions().first().tracks, QStringLiteral("Restore")));
         storedTitles.clear();
-        for (const PlaylistItem &item : playlists.items(playlistId)) storedTitles << item.titleSnapshot;
+        for (const PlaylistItem &item : playlists.items(playlistId)) storedTitles << QString::fromStdString(item.titleSnapshot);
         QCOMPARE(storedTitles.join(QString()), QStringLiteral("ABC"));
     }
 };

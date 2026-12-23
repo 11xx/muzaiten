@@ -1,20 +1,19 @@
 #include "projections/FeaturesProjection.h"
 
-#include "db/SqlUtilQt.h"
+#include "db/SqlUtil.h"
 #include "features/AnalysisSource.h"
 #include "indexer/DspVersion.h"
+#include "native/BinaryStream.h"
 #include "native/SqliteDb.h"
 
-#include <QByteArray>
-#include <QHash>
-#include "native/BinaryStream.h"
-
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <limits>
 #include <system_error>
+#include <unordered_map>
 #include <vector>
 
 namespace muzaiten::projections {
@@ -70,7 +69,7 @@ struct StringPoolBuilder {
 
 class ScopedRoDb final {
 public:
-    explicit ScopedRoDb(const QString &path)
+    explicit ScopedRoDb(const std::string &path)
     {
         muzaiten::native::SqliteOpenOptions opts;
         opts.readOnly = true;
@@ -79,7 +78,7 @@ public:
         opts.foreignKeys = false;
         opts.synchronousNormal = false;
         opts.busyTimeoutMs = 5000;
-        if (auto opened = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path), opts)) {
+        if (auto opened = muzaiten::native::SqliteDb::open(std::filesystem::path(path), opts)) {
             m_db = std::move(*opened);
         }
     }
@@ -111,6 +110,13 @@ bool hasTable(const muzaiten::native::SqliteDb &db, std::string_view table)
     return db.hasTable(table);
 }
 
+bool parseIntStrict(std::string_view sv, int &out)
+{
+    if (sv.empty()) return false;
+    const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), out);
+    return ec == std::errc{} && ptr == sv.data() + sv.size();
+}
+
 std::string scalarColumnList(int schemaVersion, bool includeGroupId)
 {
     std::string cols;
@@ -123,16 +129,16 @@ std::string scalarColumnList(int schemaVersion, bool includeGroupId)
     return cols;
 }
 
-bool decodeNormalizedFloat16(const QByteArray &blob, int dim, std::vector<std::uint16_t> &out)
+bool decodeNormalizedFloat16(std::span<const std::uint8_t> blob, int dim, std::vector<std::uint16_t> &out)
 {
-    if (dim <= 0 || blob.size() != static_cast<qsizetype>(dim) * static_cast<qsizetype>(sizeof(float))) {
+    if (dim <= 0 || blob.size() != static_cast<std::size_t>(dim) * sizeof(float)) {
         return false;
     }
-    const auto *data = reinterpret_cast<const uchar *>(blob.constData());
+    const auto *data = blob.data();
     std::vector<float> tmp(static_cast<std::size_t>(dim));
     double normSq = 0.0;
     for (int i = 0; i < dim; ++i) {
-        const quint32 raw = muzaiten::native::readLe32(data + i * 4);
+        const std::uint32_t raw = muzaiten::native::readLe32(data + static_cast<std::size_t>(i) * 4);
         float v = 0.0F;
         std::memcpy(&v, &raw, sizeof(v));
         if (!std::isfinite(v)) return false;
@@ -141,8 +147,6 @@ bool decodeNormalizedFloat16(const QByteArray &blob, int dim, std::vector<std::u
     }
     if (!(normSq > 0.0) || !std::isfinite(normSq)) return false;
     const float invNorm = static_cast<float>(1.0 / std::sqrt(normSq));
-    // Grow the packed matrix geometrically. Reserving exactly one more row
-    // copies the entire prefix for every accepted embedding.
     const auto base = out.size();
     out.resize(base + tmp.size());
     for (std::size_t i = 0; i < tmp.size(); ++i) {
@@ -182,7 +186,6 @@ std::uint16_t floatToHalf(float value) noexcept
         }
         return static_cast<std::uint16_t>(sign | 0x7C00u); // Inf
     }
-    // Round to nearest even
     const std::uint32_t lsb = (mant >> 13) & 1u;
     const std::uint32_t rounded = mant + 0x00000FFFu + lsb;
     if ((rounded & 0x00800000u) != 0) {
@@ -242,67 +245,66 @@ float dotHalfWithFloat(const std::uint16_t *halfVec, const float *floatVec, std:
     return sum;
 }
 
-QString FeaturesProjection::defaultIndexPath(const QString &featuresDbPath, const QString &cacheDir)
+std::string FeaturesProjection::defaultIndexPath(const std::string &featuresDbPath, const std::string &cacheDir)
 {
-    if (featuresDbPath.isEmpty()) return {};
-    if (!cacheDir.isEmpty()) {
-        return QString::fromStdString(projectionCachePath(cacheDir.toStdString(), "features", featuresDbPath.toStdString()));
+    if (featuresDbPath.empty()) return {};
+    if (!cacheDir.empty()) {
+        return projectionCachePath(cacheDir, "features", featuresDbPath);
     }
-    return featuresDbPath + QStringLiteral(".idx");
+    return featuresDbPath + ".idx";
 }
 
-std::string FeaturesProjection::computeStamp(const QString &featuresDbPath, bool qualifiedMode)
+std::string FeaturesProjection::computeStamp(const std::string &featuresDbPath, bool qualifiedMode)
 {
-    const std::string dbStamp = sqliteFileStamp(featuresDbPath.toStdString());
+    const std::string dbStamp = sqliteFileStamp(featuresDbPath);
     if (dbStamp.empty()) return {};
     return dbStamp + "|dsp:" + std::string(Dsp::kDspVersion) + (qualifiedMode ? "|q1" : "|q0");
 }
 
-bool FeaturesProjection::build(const QString &featuresDbPath,
-                               const QString &indexPath,
+bool FeaturesProjection::build(const std::string &featuresDbPath,
+                               const std::string &indexPath,
                                bool qualifiedMode,
-                               QString *errorOut)
+                               std::string *errorOut)
 {
-    const auto fail = [errorOut](const QString &msg) {
+    const auto fail = [errorOut](const std::string &msg) {
         if (errorOut) *errorOut = msg;
         return false;
     };
     std::error_code ec;
-    if (featuresDbPath.isEmpty() || indexPath.isEmpty() || !std::filesystem::exists(SqlUtil::fsPath(featuresDbPath), ec)) {
-        return fail(QStringLiteral("Feature store missing"));
+    if (featuresDbPath.empty() || indexPath.empty() || !std::filesystem::exists(std::filesystem::path(featuresDbPath), ec)) {
+        return fail("Feature store missing");
     }
 
     const std::string stampBefore = computeStamp(featuresDbPath, qualifiedMode);
     if (stampBefore.empty()) {
-        return fail(QStringLiteral("Could not stamp feature store"));
+        return fail("Could not stamp feature store");
     }
 
     ScopedRoDb conn(featuresDbPath);
     if (!conn.isOpen()) {
-        return fail(QStringLiteral("Could not open feature store read-only"));
+        return fail("Could not open feature store read-only");
     }
     auto &db = conn.db();
     (void)db.exec("PRAGMA query_only=ON;");
     (void)db.exec("PRAGMA cache_size=-4096;");
     (void)db.exec("PRAGMA mmap_size=0;");
     if (!conn.beginSnapshot()) {
-        return fail(QStringLiteral("Could not start read snapshot on feature store"));
+        return fail("Could not start read snapshot on feature store");
     }
 
     int schemaVersion = -1;
     {
         auto vq = db.prepare("SELECT value FROM meta WHERE key = 'schema_version';");
         if (!vq) {
-            return fail(QStringLiteral("Feature store missing schema_version"));
+            return fail("Feature store missing schema_version");
         }
         auto row = vq->step();
         if (!row || !*row) {
-            return fail(QStringLiteral("Feature store missing schema_version"));
+            return fail("Feature store missing schema_version");
         }
-        bool ok = false;
-        schemaVersion = SqlUtil::columnString(*vq, 0).toInt(&ok);
+        const bool ok = parseIntStrict(SqlUtil::columnString(*vq, 0), schemaVersion);
         if (!ok || schemaVersion < 1 || schemaVersion > FeatureStore::maximumSchemaVersion) {
-            return fail(QStringLiteral("Unsupported feature store schema_version"));
+            return fail("Unsupported feature store schema_version");
         }
     }
 
@@ -327,16 +329,15 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
                 if (auto second = gq->step(); second && *second) {
                     activeGen = {};
                 } else if (qualifiedMode) {
-                    const auto isLowerHex64 = [](const QString &s) {
+                    const auto isLowerHex64 = [](std::string_view s) {
                         if (s.size() != 64) return false;
-                        for (const QChar c : s) {
-                            const char16_t u = c.unicode();
-                            if (!((u >= u'0' && u <= u'9') || (u >= u'a' && u <= u'f'))) return false;
+                        for (const char c : s) {
+                            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
                         }
                         return true;
                     };
-                    if (activeGen.capability.isEmpty() || activeGen.model.isEmpty()
-                        || activeGen.featureRevision.isEmpty() || activeGen.featureRevision == QLatin1String("unknown")
+                    if (activeGen.capability.empty() || activeGen.model.empty()
+                        || activeGen.featureRevision.empty() || activeGen.featureRevision == "unknown"
                         || !isLowerHex64(activeGen.checkpointSha256)) {
                         activeGen = {};
                     }
@@ -357,7 +358,7 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
     // 2. Scan files (+ analysis_file_sources) ordered by UTF-8 path.
     struct RawFile {
         std::string path;
-        qint64 groupId = -1;
+        std::int64_t groupId = -1;
         std::string fileVersion;
         std::string contentKey;
         std::string scalarVersion;
@@ -369,8 +370,8 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
         std::string scalarVersion;
     };
     std::vector<RawFile> rawFiles;
-    QHash<qint64, RepInfo> repByGroup;
-    std::vector<qint64> groupIds;
+    std::unordered_map<std::int64_t, RepInfo> repByGroup;
+    std::vector<std::int64_t> groupIds;
 
     if (!qualifiedMode || (schemaVersion == FeatureStore::maximumSchemaVersion && hasFileSources)) {
         const std::string_view sql = hasFileSources
@@ -384,21 +385,21 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
               " ORDER BY f.path;";
         auto fq = db.prepare(sql);
         if (!fq) {
-            return fail(QStringLiteral("Failed reading files table: %1").arg(SqlUtil::fromUtf8(fq.error())));
+            return fail("Failed reading files table: " + fq.error());
         }
         while (true) {
             auto row = fq->step();
             if (!row) {
-                return fail(QStringLiteral("Failed reading files table: %1").arg(SqlUtil::fromUtf8(row.error())));
+                return fail("Failed reading files table: " + row.error());
             }
             if (!*row) break;
-            const qint64 gid = fq->columnInt64(1);
+            const std::int64_t gid = fq->columnInt64(1);
             const std::string p = fq->columnText(0);
             const std::string ver = fq->columnIsNull(2) ? std::string{} : fq->columnText(2);
             const std::string ckey = fq->columnIsNull(3) ? std::string{} : fq->columnText(3);
             const std::string sver = fq->columnIsNull(4) ? std::string{} : fq->columnText(4);
             if (!repByGroup.contains(gid)) {
-                repByGroup.insert(gid, RepInfo{p, ver, ckey, sver});
+                repByGroup[gid] = RepInfo{p, ver, ckey, sver};
                 groupIds.push_back(gid);
             }
             rawFiles.push_back(RawFile{p, gid, ver, ckey, sver});
@@ -406,10 +407,10 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
     }
 
     std::sort(groupIds.begin(), groupIds.end());
-    QHash<qint64, std::uint32_t> groupIdToIdx;
-    groupIdToIdx.reserve(static_cast<qsizetype>(groupIds.size()));
+    std::unordered_map<std::int64_t, std::uint32_t> groupIdToIdx;
+    groupIdToIdx.reserve(groupIds.size());
     for (std::uint32_t i = 0; i < groupIds.size(); ++i) {
-        groupIdToIdx.insert(groupIds[i], i);
+        groupIdToIdx[groupIds[i]] = i;
     }
 
     // Filter files in qualified mode to those whose source matches their group's representative.
@@ -419,29 +420,27 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
     std::vector<std::vector<std::uint32_t>> groupPathLists(groupIds.size());
     std::vector<ContentKeySlot> contentKeys;
 
-    // Sort rawFiles by strict UTF-8 byte order (SQLite BINARY collation matches memcmp,
-    // but sort explicitly to guarantee C++ std::string_view binary search invariant).
     std::sort(rawFiles.begin(), rawFiles.end(), [](const RawFile &a, const RawFile &b) {
         return a.path < b.path;
     });
 
     for (const RawFile &rf : rawFiles) {
-        const auto gIt = groupIdToIdx.constFind(rf.groupId);
-        if (gIt == groupIdToIdx.cend()) continue;
+        const auto gIt = groupIdToIdx.find(rf.groupId);
+        if (gIt == groupIdToIdx.end()) continue;
         if (qualifiedMode) {
             if (rf.fileVersion.empty()) continue;
-            const auto repIt = repByGroup.constFind(rf.groupId);
-            if (repIt == repByGroup.cend() || repIt->fileVersion.empty()) continue;
-            const bool sameVer = AnalysisSource::versionMatchesPersisted(rf.fileVersion, repIt->fileVersion);
-            const bool sameKey = (!rf.contentKey.empty() && rf.contentKey == repIt->contentKey);
+            const auto repIt = repByGroup.find(rf.groupId);
+            if (repIt == repByGroup.end() || repIt->second.fileVersion.empty()) continue;
+            const bool sameVer = AnalysisSource::versionMatchesPersisted(rf.fileVersion, repIt->second.fileVersion);
+            const bool sameKey = (!rf.contentKey.empty() && rf.contentKey == repIt->second.contentKey);
             if (!sameVer && !sameKey) continue;
         }
         const auto [pOff, pLen] = strings.add(rf.path);
         const auto [vOff, vLen] = strings.add(rf.fileVersion);
         const auto [kOff, kLen] = strings.add(rf.contentKey);
         const auto entryIdx = static_cast<std::uint32_t>(pathEntries.size());
-        pathEntries.push_back(PackedPathEntry{pOff, pLen, vOff, vLen, kOff, kLen, gIt.value(), 0u});
-        groupPathLists[gIt.value()].push_back(entryIdx);
+        pathEntries.push_back(PackedPathEntry{pOff, pLen, vOff, vLen, kOff, kLen, gIt->second, 0u});
+        groupPathLists[gIt->second].push_back(entryIdx);
         if (!rf.contentKey.empty()) {
             contentKeys.push_back(ContentKeySlot{xxh64(rf.contentKey), entryIdx, 0u});
         }
@@ -465,10 +464,10 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
 
     // 3. DSP scalars
     std::vector<PackedScalars> scalars(groupIds.size(), PackedScalars{-1.0F, 0.0F, -1.0F, -1.0F, 0u, {0, 0, 0}});
-    const auto storeScalarRow = [&](qint64 gid, const muzaiten::native::SqliteStmt &q, int firstCol) {
-        const auto gIt = groupIdToIdx.constFind(gid);
-        if (gIt == groupIdToIdx.cend()) return;
-        PackedScalars &s = scalars[gIt.value()];
+    const auto storeScalarRow = [&](std::int64_t gid, const muzaiten::native::SqliteStmt &q, int firstCol) {
+        const auto gIt = groupIdToIdx.find(gid);
+        if (gIt == groupIdToIdx.end()) return;
+        PackedScalars &s = scalars[gIt->second];
         s.tempoBpm = q.columnIsNull(firstCol) ? -1.0F : static_cast<float>(q.columnDouble(firstCol));
         s.loudnessLufs = q.columnIsNull(firstCol + 1) ? 0.0F : static_cast<float>(q.columnDouble(firstCol + 1));
         s.energy = q.columnIsNull(firstCol + 2) ? -1.0F : static_cast<float>(q.columnDouble(firstCol + 2));
@@ -486,24 +485,23 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
                 }
             }
         } else if (hasFileSources && hasTable(db, "file_features")) {
-            // Map representative path -> groupId for O(1) join against file_features.
-            QHash<QString, qint64> repPathToGroup;
+            std::unordered_map<std::string, std::int64_t> repPathToGroup;
             repPathToGroup.reserve(repByGroup.size());
             const std::string expectedDspStr(Dsp::kDspVersion);
-            for (auto it = repByGroup.cbegin(); it != repByGroup.cend(); ++it) {
-                if (!it->fileVersion.empty() && it->scalarVersion == expectedDspStr) {
-                    repPathToGroup.insert(QString::fromStdString(it->path), it.key());
+            for (const auto &[gid, info] : repByGroup) {
+                if (!info.fileVersion.empty() && info.scalarVersion == expectedDspStr) {
+                    repPathToGroup[info.path] = gid;
                 }
             }
-            if (!repPathToGroup.isEmpty()) {
+            if (!repPathToGroup.empty()) {
                 if (auto sq = db.prepare(
                         "SELECT path, " + scalarColumnList(schemaVersion, false)
                         + " FROM file_features WHERE version = ? AND extractor = 'muzaiten-dsp';")) {
                     sq->bind(1, std::string_view(Dsp::kDspVersion));
                     while (auto row = sq->step()) {
                         if (!*row) break;
-                        const auto gIt = repPathToGroup.constFind(SqlUtil::columnString(*sq, 0));
-                        if (gIt != repPathToGroup.cend()) storeScalarRow(gIt.value(), *sq, 1);
+                        const auto gIt = repPathToGroup.find(SqlUtil::columnString(*sq, 0));
+                        if (gIt != repPathToGroup.end()) storeScalarRow(gIt->second, *sq, 1);
                     }
                 }
             }
@@ -516,11 +514,11 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
                     aq->bind(1, std::string_view(Dsp::kDspVersion));
                     while (auto row = aq->step()) {
                         if (!*row) break;
-                        const qint64 gid = aq->columnInt64(0);
-                        const auto repIt = repByGroup.constFind(gid);
-                        if (repIt == repByGroup.cend()) continue;
-                        if (repIt->path == aq->columnText(1)
-                            && AnalysisSource::versionMatchesPersisted(repIt->fileVersion, aq->columnText(2))) {
+                        const std::int64_t gid = aq->columnInt64(0);
+                        const auto repIt = repByGroup.find(gid);
+                        if (repIt == repByGroup.end()) continue;
+                        if (repIt->second.path == aq->columnText(1)
+                            && AnalysisSource::versionMatchesPersisted(repIt->second.fileVersion, aq->columnText(2))) {
                             storeScalarRow(gid, *aq, 3);
                         }
                     }
@@ -571,10 +569,10 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
             bool legacyMismatch = false;
             while (auto row = eq->step()) {
                 if (!*row) break;
-                const qint64 gid = eq->columnInt64(0);
-                const auto gIt = groupIdToIdx.constFind(gid);
-                if (gIt == groupIdToIdx.cend()) continue;
-                const std::uint32_t gIdx = gIt.value();
+                const std::int64_t gid = eq->columnInt64(0);
+                const auto gIt = groupIdToIdx.find(gid);
+                if (gIt == groupIdToIdx.end()) continue;
+                const std::uint32_t gIdx = gIt->second;
                 if (!qualifiedMode && schemaVersion < 5) {
                     if (SqlUtil::columnString(*eq, 3) != activeGen.model
                         || SqlUtil::columnString(*eq, 4) != activeGen.featureRevision) {
@@ -583,14 +581,14 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
                     }
                 }
                 if (qualifiedMode) {
-                    const auto repIt = repByGroup.constFind(gid);
-                    if (repIt == repByGroup.cend() || repIt->fileVersion.empty()) continue;
+                    const auto repIt = repByGroup.find(gid);
+                    if (repIt == repByGroup.end() || repIt->second.fileVersion.empty()) continue;
                     const std::string oPath = eq->columnText(3);
                     const std::string oVer = eq->columnText(4);
                     const std::string oKey = eq->columnIsNull(5) ? std::string{} : eq->columnText(5);
-                    const bool matchRep = (oPath == repIt->path
-                        && AnalysisSource::versionMatchesPersisted(oVer, repIt->fileVersion));
-                    const bool matchKey = (!oKey.empty() && !repIt->contentKey.empty() && oKey == repIt->contentKey);
+                    const bool matchRep = (oPath == repIt->second.path
+                        && AnalysisSource::versionMatchesPersisted(oVer, repIt->second.fileVersion));
+                    const bool matchKey = (!oKey.empty() && !repIt->second.contentKey.empty() && oKey == repIt->second.contentKey);
                     if (!matchRep && !matchKey) continue;
                 }
                 const int dim = eq->columnInt(1);
@@ -625,8 +623,6 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
     }
 
     if (graphQualified && !embRowToGroupIdx.empty() && hasTable(db, "track_neighbors")) {
-        // Streaming single pass ordered by (content_group_id, rank). Since groupIds
-        // is sorted ascending, content_group_id advances monotonically.
         std::expected<muzaiten::native::SqliteStmt, std::string> nq = std::unexpected(std::string());
         if (schemaVersion >= 5) {
             nq = db.prepare(
@@ -643,18 +639,18 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
         }
         if (nq) {
             std::size_t currentGroupCursor = 0;
-            qint64 lastSrcGid = std::numeric_limits<qint64>::min();
+            std::int64_t lastSrcGid = std::numeric_limits<std::int64_t>::min();
             std::uint32_t lastSrcIdx = 0;
             bool lastSrcValid = false;
 
             while (auto row = nq->step()) {
                 if (!*row) break;
-                const qint64 srcGid = nq->columnInt64(0);
+                const std::int64_t srcGid = nq->columnInt64(0);
                 if (srcGid != lastSrcGid) {
                     lastSrcGid = srcGid;
-                    const auto srcIt = groupIdToIdx.constFind(srcGid);
-                    if (srcIt != groupIdToIdx.cend() && groupToEmbRow[srcIt.value()] >= 0) {
-                        lastSrcIdx = srcIt.value();
+                    const auto srcIt = groupIdToIdx.find(srcGid);
+                    if (srcIt != groupIdToIdx.end() && groupToEmbRow[srcIt->second] >= 0) {
+                        lastSrcIdx = srcIt->second;
                         lastSrcValid = true;
                         while (currentGroupCursor <= lastSrcIdx) {
                             neighborOffsets[currentGroupCursor] = neighborEdges.size();
@@ -666,9 +662,9 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
                 }
                 if (!lastSrcValid) continue;
 
-                const qint64 dstGid = nq->columnInt64(1);
-                const auto dstIt = groupIdToIdx.constFind(dstGid);
-                if (dstIt == groupIdToIdx.cend() || groupToEmbRow[dstIt.value()] < 0) continue;
+                const std::int64_t dstGid = nq->columnInt64(1);
+                const auto dstIt = groupIdToIdx.find(dstGid);
+                if (dstIt == groupIdToIdx.end() || groupToEmbRow[dstIt->second] < 0) continue;
                 const double cosVal = nq->columnDouble(2);
                 if (!std::isfinite(cosVal)) continue;
                 if (schemaVersion >= 5) {
@@ -677,7 +673,7 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
                         neighborTopK = (neighborTopK == 0) ? rowTopK : std::min(neighborTopK, rowTopK);
                     }
                 }
-                neighborEdges.push_back(PackedNeighbor{dstIt.value(), static_cast<float>(cosVal)});
+                neighborEdges.push_back(PackedNeighbor{dstIt->second, static_cast<float>(cosVal)});
             }
             while (currentGroupCursor <= groupIds.size()) {
                 neighborOffsets[currentGroupCursor] = neighborEdges.size();
@@ -689,7 +685,7 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
     // Guard against concurrent modification during compilation.
     const std::string stampAfter = computeStamp(featuresDbPath, qualifiedMode);
     if (stampAfter != stampBefore) {
-        return fail(QStringLiteral("Feature store changed during projection compilation"));
+        return fail("Feature store changed during projection compilation");
     }
 
     FeaturesMeta meta{};
@@ -698,10 +694,10 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
     meta.generationId = activeGen.valid() ? activeGen.id : -1;
     meta.vectorDim = activeGen.valid() ? activeGen.vectorDimension : 0;
     meta.neighborTopK = neighborTopK;
-    const auto [capOff, capLen] = strings.add(activeGen.capability.toStdString());
-    const auto [modOff, modLen] = strings.add(activeGen.model.toStdString());
-    const auto [chkOff, chkLen] = strings.add(activeGen.checkpointSha256.toStdString());
-    const auto [revOff, revLen] = strings.add(activeGen.featureRevision.toStdString());
+    const auto [capOff, capLen] = strings.add(activeGen.capability);
+    const auto [modOff, modLen] = strings.add(activeGen.model);
+    const auto [chkOff, chkLen] = strings.add(activeGen.checkpointSha256);
+    const auto [revOff, revLen] = strings.add(activeGen.featureRevision);
     meta.capabilityOff = capOff;
     meta.capabilityLen = capLen;
     meta.modelOff = modOff;
@@ -727,21 +723,18 @@ bool FeaturesProjection::build(const QString &featuresDbPath,
         {kSecStrings, 1, asBytes(strings.bytes)},
     }};
 
-    std::string writeErr;
-    const bool ok = writeMappedProjection(indexPath.toStdString(), kMagic, kFormatVersion, stampBefore, sections, &writeErr);
-    if (!ok && errorOut) *errorOut = QString::fromStdString(writeErr);
-    return ok;
+    return writeMappedProjection(indexPath, kMagic, kFormatVersion, stampBefore, sections, errorOut);
 }
 
-std::shared_ptr<const FeaturesProjection> FeaturesProjection::open(const QString &featuresDbPath,
-                                                                   const QString &indexPath,
+std::shared_ptr<const FeaturesProjection> FeaturesProjection::open(const std::string &featuresDbPath,
+                                                                   const std::string &indexPath,
                                                                    bool qualifiedMode,
                                                                    const OpenOptions &options,
                                                                    OpenFailure *failureOut)
 {
     OpenOptions effective = options;
     std::string computedStamp;
-    if (effective.expectedStamp.empty() && !featuresDbPath.isEmpty()) {
+    if (effective.expectedStamp.empty() && !featuresDbPath.empty()) {
         computedStamp = computeStamp(featuresDbPath, qualifiedMode);
         if (computedStamp.empty()) {
             if (failureOut) *failureOut = OpenFailure::NotFound;
@@ -750,7 +743,7 @@ std::shared_ptr<const FeaturesProjection> FeaturesProjection::open(const QString
         effective.expectedStamp = computedStamp;
     }
 
-    auto opened = openMappedProjection(indexPath.toStdString(), kMagic, kFormatVersion, effective);
+    auto opened = openMappedProjection(indexPath, kMagic, kFormatVersion, effective);
     if (!opened) {
         if (failureOut) *failureOut = opened.failure;
         return nullptr;
@@ -758,7 +751,7 @@ std::shared_ptr<const FeaturesProjection> FeaturesProjection::open(const QString
 
     const auto &snap = opened.snapshot;
     const auto metaSec = snap->sectionAs<FeaturesMeta>(kSecMeta);
-    const auto groupIds = snap->sectionAs<qint64>(kSecGroupIds);
+    const auto groupIds = snap->sectionAs<std::int64_t>(kSecGroupIds);
     const auto scalars = snap->sectionAs<PackedScalars>(kSecScalars);
     const auto groupToEmb = snap->sectionAs<std::int32_t>(kSecGroupToEmbRow);
     const auto embToGroup = snap->sectionAs<std::uint32_t>(kSecEmbRowToGroupIdx);
@@ -831,10 +824,10 @@ std::shared_ptr<const FeaturesProjection> FeaturesProjection::open(const QString
     return proj;
 }
 
-std::shared_ptr<const FeaturesProjection> FeaturesProjection::openOrBuild(const QString &featuresDbPath,
-                                                                          const QString &indexPath,
+std::shared_ptr<const FeaturesProjection> FeaturesProjection::openOrBuild(const std::string &featuresDbPath,
+                                                                          const std::string &indexPath,
                                                                           bool qualifiedMode,
-                                                                          QString *errorOut)
+                                                                          std::string *errorOut)
 {
     OpenFailure failure = OpenFailure::None;
     if (auto existing = open(featuresDbPath, indexPath, qualifiedMode, {}, &failure)) {
@@ -843,7 +836,7 @@ std::shared_ptr<const FeaturesProjection> FeaturesProjection::openOrBuild(const 
     if (failure == OpenFailure::DisabledByEnv || failure == OpenFailure::NonLocalFilesystem) {
         return nullptr;
     }
-    if (!isPathMmapSafe(indexPath.toStdString())) {
+    if (!isPathMmapSafe(indexPath)) {
         return nullptr;
     }
     if (!build(featuresDbPath, indexPath, qualifiedMode, errorOut)) {
@@ -863,14 +856,14 @@ FeatureStore::SemanticGeneration FeaturesProjection::activeGeneration() const
     FeatureStore::SemanticGeneration gen;
     gen.id = m_generationId;
     gen.vectorDimension = m_vectorDim;
-    gen.capability = QString::fromUtf8(m_capability.data(), static_cast<qsizetype>(m_capability.size()));
-    gen.model = QString::fromUtf8(m_model.data(), static_cast<qsizetype>(m_model.size()));
-    gen.checkpointSha256 = QString::fromUtf8(m_checkpointSha256.data(), static_cast<qsizetype>(m_checkpointSha256.size()));
-    gen.featureRevision = QString::fromUtf8(m_featureRevision.data(), static_cast<qsizetype>(m_featureRevision.size()));
+    gen.capability = std::string(m_capability);
+    gen.model = std::string(m_model);
+    gen.checkpointSha256 = std::string(m_checkpointSha256);
+    gen.featureRevision = std::string(m_featureRevision);
     return gen;
 }
 
-std::optional<std::uint32_t> FeaturesProjection::groupIndex(qint64 groupId) const noexcept
+std::optional<std::uint32_t> FeaturesProjection::groupIndex(std::int64_t groupId) const noexcept
 {
     const auto it = std::lower_bound(m_groupIds.begin(), m_groupIds.end(), groupId);
     if (it == m_groupIds.end() || *it != groupId) return std::nullopt;
@@ -891,7 +884,7 @@ FeatureStore::Scalars FeaturesProjection::scalarsForGroupIdx(std::uint32_t group
     return out;
 }
 
-FeatureStore::Scalars FeaturesProjection::scalarsForGroup(qint64 groupId) const noexcept
+FeatureStore::Scalars FeaturesProjection::scalarsForGroup(std::int64_t groupId) const noexcept
 {
     const auto idx = groupIndex(groupId);
     return idx ? scalarsForGroupIdx(*idx) : FeatureStore::Scalars{};
@@ -902,25 +895,25 @@ bool FeaturesProjection::hasEmbeddingForGroupIdx(std::uint32_t groupIdx) const n
     return groupIdx < m_groupToEmbRow.size() && m_groupToEmbRow[groupIdx] >= 0;
 }
 
-QVector<float> FeaturesProjection::embeddingForGroupIdx(std::uint32_t groupIdx) const
+std::vector<float> FeaturesProjection::embeddingForGroupIdx(std::uint32_t groupIdx) const
 {
-    QVector<float> out;
+    std::vector<float> out;
     if (groupIdx >= m_groupToEmbRow.size() || m_vectorDim <= 0) return out;
     const std::int32_t row = m_groupToEmbRow[groupIdx];
     if (row < 0) return out;
     const std::size_t base = static_cast<std::size_t>(row) * static_cast<std::size_t>(m_vectorDim);
     if (base + static_cast<std::size_t>(m_vectorDim) > m_embeddingsF16.size()) return out;
-    out.resize(m_vectorDim);
+    out.resize(static_cast<std::size_t>(m_vectorDim));
     for (int i = 0; i < m_vectorDim; ++i) {
-        out[i] = halfToFloat(m_embeddingsF16[base + static_cast<std::size_t>(i)]);
+        out[static_cast<std::size_t>(i)] = halfToFloat(m_embeddingsF16[base + static_cast<std::size_t>(i)]);
     }
     return out;
 }
 
-QVector<float> FeaturesProjection::embeddingForGroup(qint64 groupId) const
+std::vector<float> FeaturesProjection::embeddingForGroup(std::int64_t groupId) const
 {
     const auto idx = groupIndex(groupId);
-    return idx ? embeddingForGroupIdx(*idx) : QVector<float>{};
+    return idx ? embeddingForGroupIdx(*idx) : std::vector<float>{};
 }
 
 std::span<const PackedNeighbor> FeaturesProjection::rawNeighborsForGroupIdx(std::uint32_t groupIdx) const noexcept
@@ -932,20 +925,20 @@ std::span<const PackedNeighbor> FeaturesProjection::rawNeighborsForGroupIdx(std:
     return m_neighborEdges.subspan(static_cast<std::size_t>(begin), static_cast<std::size_t>(end - begin));
 }
 
-QList<QPair<qint64, double>> FeaturesProjection::neighborsOfGroup(qint64 groupId, int limit) const
+std::vector<std::pair<std::int64_t, double>> FeaturesProjection::neighborsOfGroup(std::int64_t groupId, int limit) const
 {
-    QList<QPair<qint64, double>> out;
+    std::vector<std::pair<std::int64_t, double>> out;
     if (limit <= 0) return out;
     if (m_schemaVersion >= 5 && m_neighborTopK > 0 && limit > m_neighborTopK) return out;
     const auto idx = groupIndex(groupId);
     if (!idx) return out;
     const auto edges = rawNeighborsForGroupIdx(*idx);
     const std::size_t count = std::min<std::size_t>(edges.size(), static_cast<std::size_t>(limit));
-    out.reserve(static_cast<qsizetype>(count));
+    out.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {
         const PackedNeighbor &e = edges[i];
         if (e.neighborGroupIdx < m_groupIds.size()) {
-            out.push_back({m_groupIds[e.neighborGroupIdx], e.cosine()});
+            out.emplace_back(m_groupIds[e.neighborGroupIdx], e.cosine());
         }
     }
     return out;
@@ -978,9 +971,9 @@ std::optional<FeaturesProjection::PathMatch> FeaturesProjection::findPath(std::s
     };
 }
 
-QVector<qint64> FeaturesProjection::groupsForContentKey(std::string_view contentKey) const
+std::vector<std::int64_t> FeaturesProjection::groupsForContentKey(std::string_view contentKey) const
 {
-    QVector<qint64> groups;
+    std::vector<std::int64_t> groups;
     if (contentKey.empty() || m_contentKeys.empty()) return groups;
     const std::uint64_t h = xxh64(contentKey);
     const auto it = std::lower_bound(m_contentKeys.begin(), m_contentKeys.end(), h,
@@ -990,8 +983,8 @@ QVector<qint64> FeaturesProjection::groupsForContentKey(std::string_view content
         const PackedPathEntry &entry = m_pathEntries[cur->pathEntryIdx];
         if (stringSlice(entry.contentKeyOffset, entry.contentKeyLen) != contentKey) continue;
         if (entry.groupIdx >= m_groupIds.size()) continue;
-        const qint64 gid = m_groupIds[entry.groupIdx];
-        if (!groups.contains(gid)) groups.push_back(gid);
+        const std::int64_t gid = m_groupIds[entry.groupIdx];
+        if (std::find(groups.begin(), groups.end(), gid) == groups.end()) groups.push_back(gid);
     }
     return groups;
 }
@@ -1012,26 +1005,26 @@ std::string_view FeaturesProjection::pathAt(std::uint32_t pathEntryIdx) const no
     return stringSlice(e.pathOffset, e.pathLen);
 }
 
-QStringList FeaturesProjection::pathsInGroup(qint64 groupId) const
+std::vector<std::string> FeaturesProjection::pathsInGroup(std::int64_t groupId) const
 {
-    QStringList out;
+    std::vector<std::string> out;
     const auto idx = groupIndex(groupId);
     if (!idx) return out;
     const auto indices = pathIndicesInGroupIdx(*idx);
-    out.reserve(static_cast<qsizetype>(indices.size()));
+    out.reserve(indices.size());
     for (std::uint32_t pIdx : indices) {
         const std::string_view sv = pathAt(pIdx);
-        if (!sv.empty()) out.push_back(QString::fromUtf8(sv.data(), static_cast<qsizetype>(sv.size())));
+        if (!sv.empty()) out.emplace_back(sv);
     }
     return out;
 }
 
-QVector<FeaturesProjection::RankedGroup> FeaturesProjection::rankQuery(
+std::vector<FeaturesProjection::RankedGroup> FeaturesProjection::rankQuery(
     std::span<const float> queryVector,
     int limit,
-    const std::function<bool(qint64)> &acceptGroup) const
+    const std::function<bool(std::int64_t)> &acceptGroup) const
 {
-    QVector<RankedGroup> result;
+    std::vector<RankedGroup> result;
     if (limit <= 0 || m_vectorDim <= 0 || static_cast<int>(queryVector.size()) != m_vectorDim
         || m_embRowToGroupIdx.empty()) {
         return result;
@@ -1062,7 +1055,7 @@ QVector<FeaturesProjection::RankedGroup> FeaturesProjection::rankQuery(
     for (std::size_t row = 0; row < m_embRowToGroupIdx.size(); ++row) {
         const std::uint32_t gIdx = m_embRowToGroupIdx[row];
         if (gIdx >= m_groupIds.size()) continue;
-        const qint64 gid = m_groupIds[gIdx];
+        const std::int64_t gid = m_groupIds[gIdx];
         if (acceptGroup && !acceptGroup(gid)) continue;
         const float score = dotHalfWithFloat(m_embeddingsF16.data() + row * dim, normQuery.data(), dim);
         if (!std::isfinite(score)) continue;
@@ -1081,9 +1074,7 @@ QVector<FeaturesProjection::RankedGroup> FeaturesProjection::rankQuery(
         if (a.score != b.score) return a.score > b.score;
         return a.groupId < b.groupId;
     });
-    result.reserve(static_cast<qsizetype>(heap.size()));
-    for (const RankedGroup &r : heap) result.push_back(r);
-    return result;
+    return heap;
 }
 
 } // namespace muzaiten::projections

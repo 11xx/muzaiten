@@ -114,8 +114,8 @@ int check(int argc, char **argv)
     Track track;
     MetadataBlob::FullMetadata archive;
     if (mode == "legacy-archive") {
-        track = TagReader().read(QString::fromStdString(native), &archive);
-        require(track.scanError.isEmpty(), "The legacy reader refused the rating fixture");
+        track = TagReader().read(native, &archive);
+        require(track.scanError.empty(), "The legacy reader refused the rating fixture");
         const auto archiveBytes = MetadataBlob::encode(archive);
         const auto reopened = MetadataBlob::decodeChecked(archiveBytes.data, archiveBytes.rawSize, 256 * 1024);
         require(reopened.has_value(), "The historical property map could not be reopened");
@@ -127,7 +127,7 @@ int check(int argc, char **argv)
     const Cost afterScan;
     if (mode == "probe") {
         if (observedWitness != witness) {
-            write({{u"status"_s, u"refused"_s}, {u"error"_s, track.scanError},
+            write({{u"status"_s, u"refused"_s}, {u"error"_s, QString::fromStdString(track.scanError)},
                 {u"scan"_s, afterScan.since(beforeScan)}});
             return 0;
         }

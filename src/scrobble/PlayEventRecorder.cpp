@@ -7,11 +7,11 @@
 
 namespace {
 // Playback idle longer than this between spins starts a new listening session.
-constexpr qint64 kSessionIdleGapMs = 30 * 60 * 1000;
+constexpr std::int64_t kSessionIdleGapMs = 30 * 60 * 1000;
 
-QString newSessionId()
+std::string newSessionId()
 {
-    return QString::fromStdString(muzaiten::native::randomUuidV4());
+    return muzaiten::native::randomUuidV4();
 }
 } // namespace
 
@@ -24,25 +24,25 @@ PlayEventRecorder::PlayEventRecorder()
 {
 }
 
-void PlayEventRecorder::setClock(std::function<qint64()> clock)
+void PlayEventRecorder::setClock(std::function<std::int64_t()> clock)
 {
     if (clock) {
         m_msecsNow = std::move(clock);
     }
 }
 
-void PlayEventRecorder::trackStarted(const Track &track, bool userInitiated, const QString &source,
-                                     const QString &outgoingOutcome)
+void PlayEventRecorder::trackStarted(const Track &track, bool userInitiated, const std::string &source,
+                                     const std::string &outgoingOutcome)
 {
-    const qint64 now = m_msecsNow();
+    const std::int64_t now = m_msecsNow();
     // Decide the session roll from the activity seen *before* this start:
     // finalizing the outgoing event would otherwise reset last-activity to now
     // and mask a real idle gap. An open event still playing is continuous
-    // listening, not idleness — a track longer than the gap (a DJ mix, an
+    // listening, not idleness: a track longer than the gap (a DJ mix, an
     // ambient piece) must not roll the session merely because nothing stamped
     // activity while it played.
     const bool continuousPlayback = m_hasOpenEvent && m_playing;
-    const bool rollSession = m_sessionId.isEmpty()
+    const bool rollSession = m_sessionId.empty()
         || (!continuousPlayback && (now - m_lastActivityMs) > kSessionIdleGapMs);
 
     finalizeOpenEvent(outgoingOutcome);
@@ -52,7 +52,7 @@ void PlayEventRecorder::trackStarted(const Track &track, bool userInitiated, con
     }
     // Chain the previous track only within one session; a rolled session breaks
     // the chain because the last finalized event belongs to the old session.
-    const QString previous = (m_lastFinalizedSessionId == m_sessionId) ? m_lastFinalizedTrackPath : QString();
+    const std::string previous = (m_lastFinalizedSessionId == m_sessionId) ? m_lastFinalizedTrackPath : std::string();
 
     m_hasOpenEvent = true;
     m_track = track;
@@ -64,26 +64,27 @@ void PlayEventRecorder::trackStarted(const Track &track, bool userInitiated, con
     m_segmentStartMs = now;
     m_playing = true;
     m_previousTrackPath = previous;
-    m_previousRecording = previous.isEmpty() ? QString() : m_lastFinalizedRecording;
+    m_previousRecording = previous.empty() ? std::string() : m_lastFinalizedRecording;
     m_lastActivityMs = now;
 }
 
-void PlayEventRecorder::resumeTrack(const Track &track, qint64 elapsedMs, bool playing, const QString &source)
+void PlayEventRecorder::resumeTrack(const Track &track, std::int64_t elapsedMs, bool playing,
+                                    const std::string &source)
 {
-    const qint64 now = m_msecsNow();
+    const std::int64_t now = m_msecsNow();
     // Same idle rule as trackStarted, including the continuous-playback carve-out.
     const bool continuousPlayback = m_hasOpenEvent && m_playing;
-    const bool rollSession = m_sessionId.isEmpty()
+    const bool rollSession = m_sessionId.empty()
         || (!continuousPlayback && (now - m_lastActivityMs) > kSessionIdleGapMs);
 
-    finalizeOpenEvent(QStringLiteral("skipped"));
+    finalizeOpenEvent("skipped");
 
     if (rollSession) {
         m_sessionId = newSessionId();
     }
-    const QString previous = (m_lastFinalizedSessionId == m_sessionId) ? m_lastFinalizedTrackPath : QString();
+    const std::string previous = (m_lastFinalizedSessionId == m_sessionId) ? m_lastFinalizedTrackPath : std::string();
 
-    const qint64 seed = std::max<qint64>(0, elapsedMs);
+    const std::int64_t seed = std::max<std::int64_t>(0, elapsedMs);
     m_hasOpenEvent = true;
     m_track = track;
     m_userInitiated = false;
@@ -96,7 +97,7 @@ void PlayEventRecorder::resumeTrack(const Track &track, qint64 elapsedMs, bool p
     m_segmentStartMs = now;
     m_playing = playing;
     m_previousTrackPath = previous;
-    m_previousRecording = previous.isEmpty() ? QString() : m_lastFinalizedRecording;
+    m_previousRecording = previous.empty() ? std::string() : m_lastFinalizedRecording;
     m_lastActivityMs = now;
 }
 
@@ -105,18 +106,18 @@ void PlayEventRecorder::trackFinishedNaturally(const Track &track)
     if (!m_hasOpenEvent || m_track.path != track.path) {
         return;
     }
-    finalizeOpenEvent(QStringLiteral("finished"));
+    finalizeOpenEvent("finished");
 }
 
 void PlayEventRecorder::playbackStateChanged(bool playing)
 {
-    const qint64 now = m_msecsNow();
+    const std::int64_t now = m_msecsNow();
     m_lastActivityMs = now;
     if (!m_hasOpenEvent || m_playing == playing) {
         return;
     }
     if (!playing) {
-        m_accumulatedMs += std::max<qint64>(0, now - m_segmentStartMs);
+        m_accumulatedMs += std::max<std::int64_t>(0, now - m_segmentStartMs);
     } else {
         m_segmentStartMs = now;
     }
@@ -125,31 +126,31 @@ void PlayEventRecorder::playbackStateChanged(bool playing)
 
 void PlayEventRecorder::playbackCleared()
 {
-    finalizeOpenEvent(QStringLiteral("stopped"));
+    finalizeOpenEvent("stopped");
 }
 
 void PlayEventRecorder::flushSessionEnd()
 {
-    finalizeOpenEvent(QStringLiteral("session_end"));
+    finalizeOpenEvent("session_end");
 }
 
-void PlayEventRecorder::setShuffleMode(const QString &mode)
+void PlayEventRecorder::setShuffleMode(const std::string &mode)
 {
     m_shuffleMode = mode;
 }
 
-qint64 PlayEventRecorder::playedMs(qint64 now) const
+std::int64_t PlayEventRecorder::playedMs(std::int64_t now) const
 {
-    return m_accumulatedMs + (m_playing ? std::max<qint64>(0, now - m_segmentStartMs) : 0);
+    return m_accumulatedMs + (m_playing ? std::max<std::int64_t>(0, now - m_segmentStartMs) : 0);
 }
 
-void PlayEventRecorder::finalizeOpenEvent(const QString &outcome)
+void PlayEventRecorder::finalizeOpenEvent(const std::string &outcome)
 {
     if (!m_hasOpenEvent) {
         return;
     }
-    const qint64 now = m_msecsNow();
-    const qint64 played = playedMs(now);
+    const std::int64_t now = m_msecsNow();
+    const std::int64_t played = playedMs(now);
 
     const auto display = m_track.persistedDisplayFields(Track::Destination::Private);
     ListenHistoryStore::PlayEvent event;
@@ -170,7 +171,7 @@ void PlayEventRecorder::finalizeOpenEvent(const QString &outcome)
     event.sessionId = m_sessionId;
 
     m_lastFinalizedTrackPath = m_track.path;
-    m_lastFinalizedRecording = m_track.localCatalogue ? m_track.localCatalogue->recording : QString();
+    m_lastFinalizedRecording = m_track.localCatalogue ? m_track.localCatalogue->recording : std::string();
     m_lastFinalizedSessionId = m_sessionId;
     m_hasOpenEvent = false;
     m_playing = false;

@@ -1184,13 +1184,13 @@ private slots:
             const auto store = domain::CoreStore::open(*pair.corePath);
             QVERIFY2(store.has_value(), store ? "" : store.error().detail.c_str());
             const auto chkA = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::accountCoordinate(
-                u"org.muzaiten.ytm"_s, u"conn-1"_s, {u"ytm"_s, u"recording"_s, QString::fromStdString(keyA)}, md::RecordKind::Recording));
+                u"org.muzaiten.ytm"_s, u"conn-1"_s, {"ytm", "recording", keyA}, md::RecordKind::Recording));
             QVERIFY(!chkA && chkA.error().detail == "observation_identity_collision");
             const auto chkB = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::accountCoordinate(
-                u"org.muzaiten.ytm"_s, u"conn-1"_s, {u"ytm"_s, u"item"_s, QString::fromStdString(keyB)}, md::RecordKind::Listing));
+                u"org.muzaiten.ytm"_s, u"conn-1"_s, {"ytm", "item", keyB}, md::RecordKind::Listing));
             QVERIFY(!chkB && chkB.error().detail == "observation_identity_collision");
             const auto chkC = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::accountCoordinate(
-                u"example.unreg"_s, u"conn-1"_s, {u"example.unreg"_s, u"item"_s, QString::fromStdString(keyC)}, md::RecordKind::Recording));
+                u"example.unreg"_s, u"conn-1"_s, {"example.unreg", "item", keyC}, md::RecordKind::Recording));
             QVERIFY(!chkC && chkC.error().detail == "observation_identity_collision");
         }
 
@@ -1211,16 +1211,16 @@ private slots:
             const auto store = domain::CoreStore::open(*pair.corePath);
             QVERIFY2(store.has_value(), store ? "" : store.error().detail.c_str());
             const auto resA = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::publicCoordinate(
-                {u"youtube"_s, u"video"_s, QString::fromStdString(keyA)}, md::RecordKind::Recording));
+                {"youtube", "video", keyA}, md::RecordKind::Recording));
             QVERIFY(resA && resA->has_value());
             const auto resAAcct = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::accountCoordinate(
-                u"org.muzaiten.ytm"_s, u"conn-1"_s, {u"ytm"_s, u"recording"_s, QString::fromStdString(keyA)}, md::RecordKind::Recording));
+                u"org.muzaiten.ytm"_s, u"conn-1"_s, {"ytm", "recording", keyA}, md::RecordKind::Recording));
             QVERIFY(resAAcct && !resAAcct->has_value());
             const auto resB = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::accountCoordinate(
-                u"org.muzaiten.ytm"_s, u"conn-1"_s, {u"ytm"_s, u"item"_s, QString::fromStdString(keyB)}, md::RecordKind::Listing));
+                u"org.muzaiten.ytm"_s, u"conn-1"_s, {"ytm", "item", keyB}, md::RecordKind::Listing));
             QVERIFY(resB && resB->has_value() && **resB == lstB_rec);
             const auto resC = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::accountCoordinate(
-                u"example.unreg"_s, u"conn-1"_s, {u"example.unreg"_s, u"item"_s, QString::fromStdString(keyC)}, md::RecordKind::Recording));
+                u"example.unreg"_s, u"conn-1"_s, {"example.unreg", "item", keyC}, md::RecordKind::Recording));
             QVERIFY(resC && resC->has_value());
             const auto canonC = store->canonical(domain::AliasRelation::SameAs, recC_t);
             QVERIFY(canonC && std::ranges::binary_search(canonC->members, recC_r));
@@ -1406,16 +1406,16 @@ private slots:
             const auto store = domain::CoreStore::open(*pair.corePath);
             QVERIFY2(store.has_value(), store ? "" : store.error().detail.c_str());
             const auto singleAcct = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::accountCoordinate(
-                u"org.muzaiten.ytm"_s, u"media"_s, {u"org.muzaiten.ytm"_s, u"recording"_s, QString::fromStdString(keySingle)}, md::RecordKind::Recording));
+                u"org.muzaiten.ytm"_s, u"media"_s, {"org.muzaiten.ytm", "recording", keySingle}, md::RecordKind::Recording));
             QVERIFY(singleAcct && !singleAcct->has_value());
             const auto singlePub = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::publicCoordinate(
-                {u"youtube"_s, u"video"_s, QString::fromStdString(keySingle)}, md::RecordKind::Recording));
+                {"youtube", "video", keySingle}, md::RecordKind::Recording));
             QVERIFY(singlePub && singlePub->has_value());
             const auto synAcct = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::accountCoordinate(
-                u"org.muzaiten.ytm"_s, u"conn-1"_s, {u"ytm"_s, u"item"_s, QString::fromStdString(keySyn)}, md::RecordKind::Listing));
+                u"org.muzaiten.ytm"_s, u"conn-1"_s, {"ytm", "item", keySyn}, md::RecordKind::Listing));
             QVERIFY(synAcct && !synAcct->has_value());
             const auto fabArtAcct = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::accountCoordinate(
-                u"org.muzaiten.ytm"_s, u"conn-1"_s, {u"ytm"_s, u"artist"_s, QString::fromStdString(keyFabArt)}, md::RecordKind::Artist));
+                u"org.muzaiten.ytm"_s, u"conn-1"_s, {"ytm", "artist", keyFabArt}, md::RecordKind::Artist));
             QVERIFY(fabArtAcct && !fabArtAcct->has_value());
         }
 
@@ -1947,30 +1947,30 @@ private slots:
 
         // Build routing table and confirm live ObservationLookup reports pairConflict BEFORE conversion.
         ExtensionRouteEntry entry;
-        entry.id = u"org.muzaiten.ytm"_s;
-        entry.name = u"YTM"_s;
+        entry.id = "org.muzaiten.ytm";
+        entry.name = "YTM";
         entry.valid = true;
         entry.enabled = true;
         entry.declaresMediaResolve = true;
         entry.grantedMediaResolve = true;
         entry.usesConnections = true;
-        entry.services = {u"youtube-music"_s, u"youtube"_s};
+        entry.services = {"youtube-music", "youtube"};
         entry.serviceItems = {
-            {u"recording"_s, u"youtube"_s, u"video"_s, true},
-            {u"release"_s, u"youtube-music"_s, u"album"_s, std::nullopt},
-            {u"artist"_s, u"youtube"_s, u"channel"_s, std::nullopt},
+            {"recording", "youtube", "video", true},
+            {"release", "youtube-music", "album", std::nullopt},
+            {"artist", "youtube", "channel", std::nullopt},
         };
-        entry.activeConnectionId = u"conn-a"_s;
-        entry.activeAccountId = u"acct-a"_s;
-        entry.activeAccountConnectionIds = {u"conn-a"_s};
-        entry.connectedAccountIds = {u"acct-a"_s};
+        entry.activeConnectionId = "conn-a";
+        entry.activeAccountId = "acct-a";
+        entry.activeAccountConnectionIds = {"conn-a"};
+        entry.connectedAccountIds = {"acct-a"};
         const auto routing = ServiceRoutingTable::build({entry});
 
         {
             const auto store = domain::CoreStore::open(*pair.corePath);
             QVERIFY2(store.has_value(), store ? "" : store.error().detail.c_str());
             const auto before1 = resolveExtensionObservation(*store, *routing,
-                MediaRef{u"org.muzaiten.ytm"_s, QString::fromStdString(key1)}, u"conn-a"_s);
+                MediaRef{"org.muzaiten.ytm", key1}, "conn-a");
             QVERIFY(before1.found());
             QVERIFY(before1.pairConflict);
             QCOMPARE(before1.recordingId, rec1_media);
@@ -1991,14 +1991,14 @@ private slots:
         const auto store = domain::CoreStore::open(*pair.corePath);
         QVERIFY(store);
         const auto coord1 = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::publicCoordinate(
-            {u"youtube"_s, u"video"_s, QString::fromStdString(key1)}, md::RecordKind::Recording));
+            {"youtube", "video", key1}, md::RecordKind::Recording));
         QVERIFY(coord1 && *coord1 == std::optional<std::string>(rec1_media));
         const auto coord2 = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::publicCoordinate(
-            {u"youtube"_s, u"video"_s, QString::fromStdString(key2)}, md::RecordKind::Recording));
+            {"youtube", "video", key2}, md::RecordKind::Recording));
         QVERIFY(coord2 && *coord2 == std::optional<std::string>(rec2_media));
 
         const auto after1 = resolveExtensionObservation(*store, *routing,
-            MediaRef{u"org.muzaiten.ytm"_s, QString::fromStdString(key1)}, {});
+            MediaRef{"org.muzaiten.ytm", key1}, {});
         QVERIFY(after1.found());
         QCOMPARE(after1.scope, std::optional<ExtensionCatalogue::ObservationScope>(ExtensionCatalogue::ObservationScope::Public));
         // The active coordinate names the chosen survivor. Listing reads
@@ -2009,7 +2009,7 @@ private slots:
         QCOMPARE(after1.pairConflict, false);
 
         const auto after2 = resolveExtensionObservation(*store, *routing,
-            MediaRef{u"org.muzaiten.ytm"_s, QString::fromStdString(key2)}, {});
+            MediaRef{"org.muzaiten.ytm", key2}, {});
         QVERIFY(after2.found());
         QCOMPARE(after2.scope, std::optional<ExtensionCatalogue::ObservationScope>(ExtensionCatalogue::ObservationScope::Public));
         const auto group2 = store->canonical(domain::AliasRelation::SameAs, rec2_media);
@@ -2678,22 +2678,22 @@ private slots:
 
         // Verify unbound occurrence routes through lstPub via LibraryReader without any account connection.
         ExtensionRouteEntry routeEntry;
-        routeEntry.id = u"org.muzaiten.ytm"_s;
-        routeEntry.name = u"YTM"_s;
+        routeEntry.id = "org.muzaiten.ytm";
+        routeEntry.name = "YTM";
         routeEntry.valid = true;
         routeEntry.enabled = true;
         routeEntry.declaresMediaResolve = true;
         routeEntry.grantedMediaResolve = true;
-        routeEntry.services = {u"youtube-music"_s, u"youtube"_s};
+        routeEntry.services = {"youtube-music", "youtube"};
         routeEntry.serviceItems = {
-            {u"recording"_s, u"youtube"_s, u"video"_s, true},
+            {"recording", "youtube", "video", true},
         };
         const auto routing = ServiceRoutingTable::build({routeEntry});
 
         const StoreFile libFile = StoreFixtureFile::at(pair.root.filePath(u"library.sqlite"_s));
         {
-            Database initDb(u"s1-3c-rb-lib"_s);
-            QVERIFY(initDb.open(QString::fromStdString(libFile.path())));
+            Database initDb("s1-3c-rb-lib");
+            QVERIFY(initDb.open(libFile.path()));
         }
         LibraryReader::Paths readerPaths{libFile, {}, {}, {}};
         LibraryReader reader(readerPaths, std::make_shared<const domain::CorePath>(*pair.corePath));
@@ -2716,18 +2716,18 @@ private slots:
 
         // Unbound occurrence routes cleanly to lstPub without account sign-in.
         QCOMPARE(items[0].status, PlaylistItemStatus::Matched);
-        QCOMPARE(items[0].trackPath, (MediaRef{u"org.muzaiten.ytm"_s, QString::fromStdString(vid)}.toUri()));
-        QCOMPARE(snapRes->value->tracks.value(items[0].occurrenceId).extensionListingId, QString::fromStdString(lstPub));
+        QCOMPARE(items[0].trackPath, (MediaRef{"org.muzaiten.ytm", vid}.toUri()));
+        QCOMPARE(snapRes->value->tracks.value(QString::fromStdString(items[0].occurrenceId)).extensionListingId, lstPub);
 
         // A public alias cannot authorize an occurrence bound to a private listing.
-        QCOMPARE(items[1].boundSourceId, QString::fromStdString(lstOld));
-        QVERIFY(items[1].trackPath.isEmpty());
+        QCOMPARE(items[1].boundSourceId, lstOld);
+        QVERIFY(items[1].trackPath.empty());
         QCOMPARE(items[1].routeIssue.kind, ListingRouteFailure::Kind::AccountNotSignedIn);
-        QVERIFY(!snapRes->value->tracks.contains(items[1].occurrenceId));
+        QVERIFY(!snapRes->value->tracks.contains(QString::fromStdString(items[1].occurrenceId)));
 
         routeEntry.usesConnections = true;
-        routeEntry.activeAccountId = u"conn-1"_s;
-        routeEntry.activeConnectionId = u"conn-1"_s;
+        routeEntry.activeAccountId = "conn-1";
+        routeEntry.activeConnectionId = "conn-1";
         reader.setServiceRouting(ServiceRoutingTable::build({routeEntry}));
         snapRes.reset();
         reader.corePlaylists(reqCtx.token(), 2, QString::fromStdString(playlistId), true,
@@ -2736,10 +2736,10 @@ private slots:
         QVERIFY(snapRes->ok() && snapRes->value.has_value());
         const auto connected = snapRes->value->items.value(snapRes->value->playlists.first().id);
         QCOMPARE(connected.size(), 2);
-        const auto bound = snapRes->value->tracks.value(connected[1].occurrenceId);
-        QCOMPARE(bound.extensionListingId, QString::fromStdString(lstOld));
-        QCOMPARE(bound.extensionConnectionId, u"conn-1"_s);
-        QCOMPARE(bound.path, (MediaRef{u"org.muzaiten.ytm"_s, QString::fromStdString(vid)}.toUri()));
+        const auto bound = snapRes->value->tracks.value(QString::fromStdString(connected[1].occurrenceId));
+        QCOMPARE(bound.extensionListingId, lstOld);
+        QCOMPARE(bound.extensionConnectionId, std::string("conn-1"));
+        QCOMPARE(bound.path, (MediaRef{"org.muzaiten.ytm", vid}.toUri()));
     }
 
     void v33ToV34MigrationAndFutureSchemaRefusal()
@@ -2787,7 +2787,7 @@ private slots:
             QCOMPARE(*ro->storeSchemaVersion(), 33);
             const auto hit = ro->observationIdentity(ExtensionCatalogue::ObservationIdentity::accountCoordinate(
                 u"org.muzaiten.ytm"_s, u"media"_s,
-                {u"org.muzaiten.ytm"_s, u"recording"_s, QString::fromStdString(keyV33)},
+                {"org.muzaiten.ytm", "recording", keyV33},
                 md::RecordKind::Recording));
             QVERIFY(hit && hit->has_value());
             QCOMPARE(**hit, recV33);
@@ -2856,7 +2856,7 @@ private slots:
             QVERIFY2(store.has_value(), store ? "" : store.error().detail.c_str());
             const auto beforeRetire = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::accountCoordinate(
                 u"org.muzaiten.ytm"_s, u"media"_s,
-                {u"org.muzaiten.ytm"_s, u"recording"_s, QString::fromStdString(keyV33)},
+                {"org.muzaiten.ytm", "recording", keyV33},
                 md::RecordKind::Recording));
             QVERIFY2(beforeRetire.has_value() && beforeRetire->has_value(),
                      beforeRetire ? "missing v29 row" : beforeRetire.error().detail.c_str());
@@ -2879,7 +2879,7 @@ private slots:
             QVERIFY(store.has_value());
             const auto afterRetire = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::accountCoordinate(
                 u"org.muzaiten.ytm"_s, u"media"_s,
-                {u"org.muzaiten.ytm"_s, u"recording"_s, QString::fromStdString(keyV33)},
+                {"org.muzaiten.ytm", "recording", keyV33},
                 md::RecordKind::Recording));
             QVERIFY(afterRetire.has_value() && !afterRetire->has_value());
             const auto recViaListing = store->recordingForHeldListing(lstV33);
@@ -3049,7 +3049,7 @@ for raw in sys.stdin:
 
         qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(pair.root.path()));
         const auto stores = StoreGeneration::select();
-        SettingsStore settings(pair.root.filePath(u"settings.sqlite"_s));
+        SettingsStore settings(pair.root.filePath(u"settings.sqlite"_s).toStdString());
         ExtensionHost host(ExtensionHost::defaultPaths(stores.profile()), settings);
         const auto closeHost = qScopeGuard([&] {
             bool closed = false;
@@ -3169,21 +3169,24 @@ for raw in sys.stdin:
             .arg(QString::fromStdString(keyFabArt), QString::fromStdString(artFab), QString::fromStdString(lstFabArt)));
 
         const auto routing = host.serviceRouting();
-        const MediaRef pinRef{connExtId, QString::fromStdString(keyPin)};
-        const MediaRef acctRef{connExtId, QString::fromStdString(keyAcct)};
-        const MediaRef extRef{connlessExtId, QString::fromStdString(keyExt)};
+        const std::string connExtIdStd = connExtId.toStdString();
+        const std::string connlessExtIdStd = connlessExtId.toStdString();
+        const std::string connAStd = connA.toStdString();
+        const MediaRef pinRef{connExtIdStd, keyPin};
+        const MediaRef acctRef{connExtIdStd, keyAcct};
+        const MediaRef extRef{connlessExtIdStd, keyExt};
 
         // Before apply: pinned, unpinned, and @extension lookups all resolve to the original IDs.
         {
             const auto store = domain::CoreStore::open(*pair.corePath);
             QVERIFY(store.has_value());
-            const auto pinBefore = resolveExtensionObservation(*store, *routing, pinRef, connA);
+            const auto pinBefore = resolveExtensionObservation(*store, *routing, pinRef, connAStd);
             QCOMPARE(pinBefore.recordingId, recPinOld);
             QCOMPARE(pinBefore.listingId, lstPinOld);
             const auto unpinBefore = resolveExtensionObservation(*store, *routing, pinRef, {});
             QCOMPARE(unpinBefore.recordingId, recPinOld);
             QCOMPARE(unpinBefore.listingId, lstPinOld);
-            const auto acctBefore = resolveExtensionObservation(*store, *routing, acctRef, connA);
+            const auto acctBefore = resolveExtensionObservation(*store, *routing, acctRef, connAStd);
             QCOMPARE(acctBefore.recordingId, recAcctOld);
             QCOMPARE(acctBefore.listingId, lstAcctOld);
             const auto extBefore = resolveExtensionObservation(*store, *routing, extRef, {});
@@ -3214,7 +3217,7 @@ for raw in sys.stdin:
             const auto store = domain::CoreStore::open(*pair.corePath);
             QVERIFY(store.has_value());
 
-            const auto pinAfter = resolveExtensionObservation(*store, *routing, pinRef, connA);
+            const auto pinAfter = resolveExtensionObservation(*store, *routing, pinRef, connAStd);
             QVERIFY(pinAfter.found());
             QVERIFY(sameCanonical(*store, pinAfter.recordingId, recPinOld));
             QVERIFY(sameCanonical(*store, pinAfter.listingId, lstPinOld));
@@ -3224,7 +3227,7 @@ for raw in sys.stdin:
             QVERIFY(sameCanonical(*store, unpinAfter.recordingId, recPinOld));
             QVERIFY(sameCanonical(*store, unpinAfter.listingId, lstPinOld));
 
-            const auto acctAfter = resolveExtensionObservation(*store, *routing, acctRef, connA);
+            const auto acctAfter = resolveExtensionObservation(*store, *routing, acctRef, connAStd);
             QVERIFY(acctAfter.found());
             QVERIFY(sameCanonical(*store, acctAfter.recordingId, recAcctOld));
             QVERIFY(sameCanonical(*store, acctAfter.listingId, lstAcctOld));
@@ -3238,9 +3241,9 @@ for raw in sys.stdin:
             Track extProbe;
             extProbe.path = extRef.toUri();
             extProbe.extensionListing = TrackListingIdentity{
-                .service = u"youtube-music"_s, .key = QString::fromStdString(keyExt),
-                .ownerExtension = connlessExtId,
-                .ownerAccount = QString(ExtensionCatalogue::extensionOwnerAccountToken),
+                .service = "youtube-music", .key = keyExt,
+                .ownerExtension = connlessExtIdStd,
+                .ownerAccount = std::string(ExtensionCatalogue::extensionOwnerAccountToken),
                 .instance = {}, .accountScoped = true,
             };
             const auto extProbeAfter = resolveExtensionObservation(*store, *routing, extProbe);
@@ -3249,14 +3252,14 @@ for raw in sys.stdin:
             QVERIFY(sameCanonical(*store, extProbeAfter.listingId, lstExtOld));
 
             // Unauthorized connection pin is still refused after apply.
-            const auto badPin = resolveExtensionObservation(*store, *routing, pinRef, u"conn-unauthorized"_s);
+            const auto badPin = resolveExtensionObservation(*store, *routing, pinRef, "conn-unauthorized");
             QVERIFY(!badPin.found());
 
             // Held promoted public listing on a pinned track succeeds when authorized and fails when unauthorized.
             Track pinnedHeldPub;
             pinnedHeldPub.path = pinRef.toUri();
-            pinnedHeldPub.extensionConnectionId = connA;
-            pinnedHeldPub.extensionListingId = QString::fromStdString(lstPinPub);
+            pinnedHeldPub.extensionConnectionId = connAStd;
+            pinnedHeldPub.extensionListingId = lstPinPub;
             const auto heldPubOk = resolveExtensionObservation(*store, *routing, pinnedHeldPub);
             QVERIFY(heldPubOk.found() && heldPubOk.fromHeldListing);
             QVERIFY(sameCanonical(*store, heldPubOk.recordingId, recPinOld));
@@ -3264,10 +3267,10 @@ for raw in sys.stdin:
             QCOMPARE(heldPubOk.listingId, lstPinPub);
 
             Track unauthHeldPub = pinnedHeldPub;
-            unauthHeldPub.extensionConnectionId = u"conn-unauthorized"_s;
+            unauthHeldPub.extensionConnectionId = "conn-unauthorized";
             QVERIFY(!resolveExtensionObservation(*store, *routing, unauthHeldPub).found());
             unauthHeldPub.extensionListing = TrackListingIdentity{
-                .service = u"youtube-music"_s, .key = QString::fromStdString(keyPin),
+                .service = "youtube-music", .key = keyPin,
                 .ownerExtension = {}, .ownerAccount = {}, .instance = {}, .accountScoped = false,
             };
             QVERIFY(!resolveExtensionObservation(*store, *routing, unauthHeldPub).found());
@@ -3277,10 +3280,10 @@ for raw in sys.stdin:
 
             // Account-scoped held listing is still rejected when Track claims explicit public scope.
             Track spoofedPub;
-            spoofedPub.path = MediaRef{connExtId, QString::fromStdString(keyPriv)}.toUri();
-            spoofedPub.extensionListingId = QString::fromStdString(lstPriv);
+            spoofedPub.path = MediaRef{connExtIdStd, keyPriv}.toUri();
+            spoofedPub.extensionListingId = lstPriv;
             spoofedPub.extensionListing = TrackListingIdentity{
-                .service = u"youtube-music"_s, .key = QString::fromStdString(keyPriv),
+                .service = "youtube-music", .key = keyPriv,
                 .ownerExtension = {}, .ownerAccount = {}, .instance = {}, .accountScoped = false,
             };
             QVERIFY(!resolveExtensionObservation(*store, *routing, spoofedPub).found());
@@ -3288,15 +3291,15 @@ for raw in sys.stdin:
             // Unpromoted retirements (synthetic non-playable collision + fabricated artist) resolve to nothing
             // across coordinate lookup AND live listing resolution helpers, while preserving historical ownership.
             const auto synLookup = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::accountCoordinate(
-                connExtId, u"conn-1"_s, {u"ytm"_s, u"item"_s, QString::fromStdString(keySyn)}, md::RecordKind::Listing));
+                connExtId, u"conn-1"_s, {"ytm", "item", keySyn}, md::RecordKind::Listing));
             QVERIFY(synLookup.has_value() && !synLookup->has_value());
             const auto fabLookup = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::accountCoordinate(
-                connExtId, u"conn-1"_s, {u"ytm"_s, u"artist"_s, QString::fromStdString(keyFabArt)}, md::RecordKind::Artist));
+                connExtId, u"conn-1"_s, {"ytm", "artist", keyFabArt}, md::RecordKind::Artist));
             QVERIFY(fabLookup.has_value() && !fabLookup->has_value());
-            const auto retiredSubjects = store->listingResolvedSubjects(connExtId.toStdString(), "conn-1", lstFabArt);
+            const auto retiredSubjects = store->listingResolvedSubjects(connExtIdStd, "conn-1", lstFabArt);
             QVERIFY(retiredSubjects.has_value());
             QVERIFY2(retiredSubjects->empty(), retiredSubjects->empty() ? "" : retiredSubjects->front().c_str());
-            const auto retiredListingForArtist = store->listingForResolvedSubject(connExtId.toStdString(), "conn-1", artFab, {});
+            const auto retiredListingForArtist = store->listingForResolvedSubject(connExtIdStd, "conn-1", artFab, {});
             QVERIFY(retiredListingForArtist.has_value() && !retiredListingForArtist->has_value());
             const auto retiredRecForListing = store->recordingForHeldListing(lstPinOld);
             QVERIFY(retiredRecForListing.has_value() && !retiredRecForListing->has_value());
@@ -3330,19 +3333,19 @@ for raw in sys.stdin:
 
         Track pinnedPlay;
         pinnedPlay.path = pinRef.toUri();
-        pinnedPlay.title = u"Pinned After Conversion"_s;
-        pinnedPlay.extensionConnectionId = connA;
+        pinnedPlay.title = "Pinned After Conversion";
+        pinnedPlay.extensionConnectionId = connAStd;
         admitAndCheck(u"admit-post-conv-pin"_s, pinnedPlay, recPinOld, lstPinOld);
 
         Track acctPlay;
         acctPlay.path = acctRef.toUri();
-        acctPlay.title = u"Account After Conversion"_s;
-        acctPlay.extensionConnectionId = connA;
+        acctPlay.title = "Account After Conversion";
+        acctPlay.extensionConnectionId = connAStd;
         admitAndCheck(u"admit-post-conv-acct"_s, acctPlay, recAcctOld, lstAcctOld);
 
         Track extPlay;
         extPlay.path = extRef.toUri();
-        extPlay.title = u"Connless After Conversion"_s;
+        extPlay.title = "Connless After Conversion";
         admitAndCheck(u"admit-post-conv-ext"_s, extPlay, recExtOld, lstExtOld);
 
         QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM entity WHERE kind='recording'"), recCountBefore);

@@ -1,15 +1,13 @@
 #pragma once
 
 #include "app/StoreFile.h"
-
 #include "core/Track.h"
 #include "fs/LinkRoot.h"
 #include "native/Signal.h"
 
-#include <QString>
-#include <QVector>
-
 #include <atomic>
+#include <string>
+#include <vector>
 
 struct RatingTagSyncRequest {
     enum class Scope {
@@ -20,14 +18,14 @@ struct RatingTagSyncRequest {
     };
 
     Scope scope = Scope::Track;
-    QVector<Track> tracks;
-    QVector<LinkRoot> linkRoots;
+    std::vector<Track> tracks;
+    std::vector<LinkRoot> linkRoots;
 };
 
 // One per successfully-written file: lets the UI patch the affected rows in
 // place instead of re-querying the library after a sync.
 struct RatingTagSyncUpdate {
-    QString path;
+    std::string path;
     int effectiveRating0To100 = -1;
 };
 
@@ -36,9 +34,8 @@ struct RatingTagSyncSummary {
     int written = 0;
     int noWritablePath = 0;
     int failed = 0;
-    QVector<RatingTagSyncUpdate> updates;
+    std::vector<RatingTagSyncUpdate> updates;
 };
-
 
 class RatingTagSyncWorker final {
 public:
@@ -49,8 +46,8 @@ public:
 
     [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
 
-    muzaiten::native::Signal<int, int, const QString &> progress;
-    muzaiten::native::Signal<RatingTagSyncSummary, QString> finished;
+    muzaiten::native::Signal<int, int, const std::string &> progress;
+    muzaiten::native::Signal<RatingTagSyncSummary, std::string> finished;
 
 private:
     StoreFile m_databasePath;

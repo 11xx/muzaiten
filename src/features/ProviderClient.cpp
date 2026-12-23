@@ -33,24 +33,6 @@ struct Candidate {
     std::string source;
 };
 
-struct NativeInvocation {
-    int exitCode = 4;
-    Json result = Json::object();
-    std::string errorCode;
-    std::string errorMessage;
-};
-
-QString toQString(std::string_view sv)
-{
-    return QString::fromUtf8(sv.data(), static_cast<qsizetype>(sv.size()));
-}
-
-std::string toStdString(const QString &s)
-{
-    const QByteArray utf8 = s.toUtf8();
-    return std::string(utf8.constData(), static_cast<std::size_t>(utf8.size()));
-}
-
 bool isExecutableFile(const std::filesystem::path &path)
 {
     std::error_code ec;
@@ -113,7 +95,7 @@ std::string envString(const char *name)
     return val != nullptr ? std::string(val) : std::string{};
 }
 
-std::vector<Candidate> candidates(const QString &explicitPath, const QString &savedPath)
+std::vector<Candidate> candidates(const std::string &explicitPath, const std::string &savedPath)
 {
     std::vector<Candidate> values;
     const auto add = [&](std::string_view path, std::string_view source) {
@@ -122,9 +104,9 @@ std::vector<Candidate> candidates(const QString &explicitPath, const QString &sa
             values.push_back({std::string(trimmed), std::string(source)});
         }
     };
-    add(toStdString(explicitPath), "cli");
+    add(explicitPath, "cli");
     add(envString("MUZAITEN_FEATURES_CLAP"), "environment");
-    add(toStdString(savedPath), "saved-setting");
+    add(savedPath, "saved-setting");
     if (const std::filesystem::path exeDir = currentExecutableDir(); !exeDir.empty()) {
         add((exeDir / "muzaiten-features-clap").string(), "sibling");
     }
@@ -161,15 +143,17 @@ void relayLine(std::string_view line)
     std::fflush(stdout);
 }
 
-NativeInvocation invokeNative(const std::string &path,
-                              const std::string &operation,
-                              const Json &parameters,
-                              bool relayJsonl,
-                              const std::function<bool()> &canceled,
-                              int operationTimeoutMs,
-                              int idleTimeoutMs)
+} // namespace
+
+Invocation invoke(const std::string &path,
+                  const std::string &operation,
+                  const Json &parameters,
+                  bool relayJsonl,
+                  const std::function<bool()> &canceled,
+                  int operationTimeoutMs,
+                  int idleTimeoutMs)
 {
-    NativeInvocation invocation;
+    Invocation invocation;
     const std::string requestId = muzaiten::native::randomUuidV4();
     const Json request = {
         {"protocol_version", 1},
@@ -331,44 +315,18 @@ NativeInvocation invokeNative(const std::string &path,
     return invocation;
 }
 
-} // namespace
-
-Invocation invoke(const QString &path,
-                  const QString &operation,
-                  const Json &parameters,
-                  bool relayJsonl,
-                  const std::function<bool()> &canceled,
-                  int operationTimeoutMs,
-                  int idleTimeoutMs)
-{
-    NativeInvocation native = invokeNative(
-        toStdString(path),
-        toStdString(operation),
-        parameters.is_object() ? parameters : Json::object(),
-        relayJsonl,
-        canceled,
-        operationTimeoutMs,
-        idleTimeoutMs);
-    Invocation out;
-    out.exitCode = native.exitCode;
-    out.result = native.result.is_object() ? std::move(native.result) : Json::object();
-    out.errorCode = toQString(native.errorCode);
-    out.errorMessage = toQString(native.errorMessage);
-    return out;
-}
-
-std::optional<Resolved> resolveTrusted(const QString &explicitPath, const QString &savedPath)
+std::optional<Resolved> resolveTrusted(const std::string &explicitPath, const std::string &savedPath)
 {
     for (const Candidate &candidate : candidates(explicitPath, savedPath)) {
         const std::string path = executableAt(candidate.path);
         if (!path.empty()) {
-            return Resolved{toQString(path), toQString(candidate.source), Json::object()};
+            return Resolved{path, candidate.source, Json::object()};
         }
     }
     return std::nullopt;
 }
 
-std::optional<Resolved> discover(const QString &explicitPath, const QString &savedPath)
+std::optional<Resolved> discover(const std::string &explicitPath, const std::string &savedPath)
 {
     std::set<std::string> seen;
     for (const Candidate &candidate : candidates(explicitPath, savedPath)) {
@@ -382,7 +340,7 @@ std::optional<Resolved> discover(const QString &explicitPath, const QString &sav
         if (!seen.insert(canonical).second) {
             continue;
         }
-        const NativeInvocation handshake = invokeNative(path, "capabilities", Json::object(), false, [] { return false; }, 5'000, 0);
+        const Invocation handshake = invoke(path, "capabilities", Json::object(), false, [] { return false; }, 5'000, 0);
         if (handshake.exitCode != 0
             || muzaiten::native::getString(handshake.result, "capability") != "clap") {
             continue;
@@ -400,7 +358,7 @@ std::optional<Resolved> discover(const QString &explicitPath, const QString &sav
         if (!supportsV1) {
             continue;
         }
-        return Resolved{toQString(path), toQString(candidate.source), handshake.result.is_object() ? handshake.result : Json::object()};
+        return Resolved{path, candidate.source, handshake.result.is_object() ? handshake.result : Json::object()};
     }
     return std::nullopt;
 }

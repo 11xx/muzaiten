@@ -1,7 +1,7 @@
 #include "core/MediaRef.h"
 #include "db/SettingsMirror.h"
 #include "db/SettingsStore.h"
-#include "db/SqlUtilQt.h"
+#include "TestSqlUtilQt.h"
 #include "extensions/ExtensionHost.h"
 #include "extensions/ExtensionManifest.h"
 #include "extensions/ExtensionProcess.h"
@@ -179,7 +179,7 @@ public:
 
     bool start()
     {
-        if (!settings) settings = std::make_unique<SettingsStore>(directory.filePath(QStringLiteral("settings.sqlite")));
+        if (!settings) settings = std::make_unique<SettingsStore>(directory.filePath(QStringLiteral("settings.sqlite")).toStdString());
         if (!settings->isOpen()) return false;
         host = std::make_unique<ExtensionHost>(paths, *settings, timing);
         return QTest::qWaitFor([this] {
@@ -233,8 +233,8 @@ public:
     void recordSession(const QString &id, const QString &sessionSuffix = QStringLiteral("session"))
     {
         PlaybackSessionEvent event;
-        event.sessionId = id + QLatin1Char('.') + sessionSuffix;
-        event.trackPath = MediaRef{id, QStringLiteral("fixture")}.toUri();
+        event.sessionId = (id + QLatin1Char('.') + sessionSuffix).toStdString();
+        event.trackPath = MediaRef{id.toStdString(), "fixture"}.toUri();
         event.eventSeq = 1;
         event.kind = PlaybackSessionEvent::Kind::Started;
         event.atMs = QDateTime::currentMSecsSinceEpoch();

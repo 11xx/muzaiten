@@ -71,7 +71,7 @@ private slots:
         QVERIFY(fixture.directory.isValid());
         muzaiten::test::NativeSignalSpy failed(fixture.writer.writeFailed);
         const auto rejection = std::make_shared<Completion>();
-        fixture.writer.recordListen({}, 0, {}, [rejection](Async::Result<qint64> result) {
+        fixture.writer.recordListen({}, 0, {}, [rejection](Async::Result<std::int64_t> result) {
             rejection->ok = result.status == Async::Status::Failed;
             rejection->done = true;
         });
@@ -92,7 +92,7 @@ private slots:
         WriterFixture fixture;
         QVERIFY(fixture.directory.isValid());
         muzaiten::test::NativeSignalSpy failed(fixture.writer.writeFailed);
-        fixture.writer.write([](ListenHistoryStore &) -> qint64 {
+        fixture.writer.write([](ListenHistoryStore &) -> std::int64_t {
             throw std::runtime_error("Injected history write failure");
         });
         fixture.writer.recordListen({}, 0, {});
@@ -104,10 +104,10 @@ private slots:
         QVERIFY2(!flush->ok, "Rejecting input must not clear a genuine storage failure");
 
         Track track;
-        track.path = QStringLiteral("/music/recovered.flac");
-        track.title = QStringLiteral("Recovered");
+        track.path = "/music/recovered.flac";
+        track.title = "Recovered";
         const auto commit = std::make_shared<Completion>();
-        fixture.writer.recordListen(track, 1000, {}, [commit](Async::Result<qint64> result) {
+        fixture.writer.recordListen(track, 1000, {}, [commit](Async::Result<std::int64_t> result) {
             commit->ok = result.ok();
             commit->done = true;
         });
@@ -125,36 +125,38 @@ private slots:
         QVERIFY(dir.isValid());
         const QString historyPath = dir.filePath(QStringLiteral("history.sqlite"));
         const QString deliveryPath = dir.filePath(QStringLiteral("scrobble-delivery.sqlite"));
-        const QString target = QStringLiteral("4f32f046-df07-4be8-9d8b-6d7a8e6f1b2c");
-        const QString other = QStringLiteral("5e97b3c7-5a40-4d1f-bfdc-d9a5cf8e205f");
+        const std::string historyPathStd = historyPath.toStdString();
+        const std::string deliveryPathStd = deliveryPath.toStdString();
+        const std::string target = "4f32f046-df07-4be8-9d8b-6d7a8e6f1b2c";
+        const std::string other = "5e97b3c7-5a40-4d1f-bfdc-d9a5cf8e205f";
 
         Track track;
-        track.path = QStringLiteral("/music/bridged.flac");
-        track.title = QStringLiteral("Bridged");
-        track.artistName = QStringLiteral("Artist");
+        track.path = "/music/bridged.flac";
+        track.title = "Bridged";
+        track.artistName = "Artist";
         track.durationMs = 180000;
 
         {
-            ListenHistoryStore seed(historyPath);
+            ListenHistoryStore seed(historyPathStd);
             QVERIFY(seed.isOpen());
-            const qint64 listen = seed.recordListen(track, 1000, {target, other});
+            const std::int64_t listen = seed.recordListen(track, 1000, {target, other});
             QVERIFY(listen > 0);
-            ScrobbleDeliveryStore legacy({StoreFixtureFile::at(deliveryPath), ScrobbleDeliveryStore::legacyGeneration});
+            ScrobbleDeliveryStore legacy({StoreFixtureFile::at(deliveryPath), std::string(ScrobbleDeliveryStore::legacyGeneration)});
             QVERIFY(legacy.isOpen());
             QVERIFY(legacy.seedLegacy(listen, 1000, track, target, false));
             QVERIFY(legacy.seedLegacy(listen, 1000, track, other, false));
-            ScrobbleDeliveryStore adopted({StoreFixtureFile::at(deliveryPath), QStringLiteral("adopted-gen-1")});
+            ScrobbleDeliveryStore adopted({StoreFixtureFile::at(deliveryPath), "adopted-gen-1"});
             QVERIFY(adopted.isOpen());
-            QCOMPARE(adopted.owe({QStringLiteral("listen_0123456789abcdef0123456789"), 2000, track},
+            QCOMPARE(adopted.owe({"listen_0123456789abcdef0123456789", 2000, track},
                                  {target, other}, true), 2);
         }
 
         WriterFixture fixture(historyPath, deliveryPath);
 
         Track fresh = track;
-        fresh.title = QStringLiteral("Fresh");
+        fresh.title = "Fresh";
         const auto recorded = std::make_shared<Completion>();
-        fixture.writer.recordListen(fresh, 3000, {target, other}, [recorded](Async::Result<qint64> result) {
+        fixture.writer.recordListen(fresh, 3000, {target, other}, [recorded](Async::Result<std::int64_t> result) {
             recorded->ok = result.ok() && *result.value > 0;
             recorded->done = true;
         });
@@ -163,19 +165,19 @@ private slots:
 
         const auto forgotten = std::make_shared<Completion>();
         fixture.writer.write([target](ListenHistoryStore &store) { return store.forgetDestination(target); },
-            [forgotten](Async::Result<qint64> result) {
+            [forgotten](Async::Result<std::int64_t> result) {
                 forgotten->ok = result.ok() && *result.value > 0;
                 forgotten->done = true;
             });
         QTRY_VERIFY(forgotten->done);
         QVERIFY(forgotten->ok);
 
-        QCOMPARE(deliveryRowsFor(deliveryPath, target), 0);
-        QCOMPARE(deliveryRowsFor(deliveryPath, other), 2);
+        QCOMPARE(deliveryRowsFor(deliveryPath, QString::fromStdString(target)), 0);
+        QCOMPARE(deliveryRowsFor(deliveryPath, QString::fromStdString(other)), 2);
         {
-            ListenHistoryStore inspect(historyPath);
+            ListenHistoryStore inspect(historyPathStd);
             QVERIFY(inspect.isOpen());
-            QVERIFY(inspect.bindBridgedDeliveries(deliveryPath));
+            QVERIFY(inspect.bindBridgedDeliveries(deliveryPathStd));
             QCOMPARE(inspect.pendingCount(target), 0);
             QCOMPARE(inspect.sentCount(target), 0);
             QCOMPARE(inspect.pendingCount(other), 2);
@@ -193,13 +195,13 @@ private slots:
 
         const auto failed = std::make_shared<Completion>();
         fixture.writer.write([other](ListenHistoryStore &store) { return store.forgetDestination(other); },
-            [failed](Async::Result<qint64> result) {
+            [failed](Async::Result<std::int64_t> result) {
                 failed->ok = result.status == Async::Status::Failed;
                 failed->done = true;
             });
         QTRY_VERIFY(failed->done);
         QVERIFY(failed->ok);
-        QCOMPARE(deliveryRowsFor(deliveryPath, other), 2);
+        QCOMPARE(deliveryRowsFor(deliveryPath, QString::fromStdString(other)), 2);
     }
 
     void unavailableBridgedLedgerPreservesLocalListensAndFailsForgetUntilRestored()
@@ -208,19 +210,20 @@ private slots:
         QVERIFY(dir.isValid());
         const QString historyPath = dir.filePath(QStringLiteral("history.sqlite"));
         const QString deliveryPath = dir.filePath(QStringLiteral("scrobble-delivery.sqlite"));
-        const QString target = QStringLiteral("4f32f046-df07-4be8-9d8b-6d7a8e6f1b2c");
+        const std::string historyPathStd = historyPath.toStdString();
+        const std::string target = "4f32f046-df07-4be8-9d8b-6d7a8e6f1b2c";
 
         Track seeded;
-        seeded.path = QStringLiteral("/music/seeded.flac");
-        seeded.title = QStringLiteral("Seeded");
-        seeded.artistName = QStringLiteral("Artist");
+        seeded.path = "/music/seeded.flac";
+        seeded.title = "Seeded";
+        seeded.artistName = "Artist";
         seeded.durationMs = 180000;
         {
-            ListenHistoryStore seed(historyPath);
+            ListenHistoryStore seed(historyPathStd);
             QVERIFY(seed.isOpen());
-            const qint64 listen = seed.recordListen(seeded, 1000, {target});
+            const std::int64_t listen = seed.recordListen(seeded, 1000, {target});
             QVERIFY(listen > 0);
-            ScrobbleDeliveryStore legacy({StoreFixtureFile::at(deliveryPath), ScrobbleDeliveryStore::legacyGeneration});
+            ScrobbleDeliveryStore legacy({StoreFixtureFile::at(deliveryPath), std::string(ScrobbleDeliveryStore::legacyGeneration)});
             QVERIFY(legacy.isOpen());
             QVERIFY(legacy.seedLegacy(listen, 1000, seeded, target, false));
         }
@@ -236,9 +239,9 @@ private slots:
         // Unrelated local listening history must commit without touching the
         // unavailable scrobble delivery ledger.
         Track first = seeded;
-        first.title = QStringLiteral("First Local");
+        first.title = "First Local";
         const auto recordedFirst = std::make_shared<Completion>();
-        fixture.writer.recordListen(first, 1001, {}, [recordedFirst](Async::Result<qint64> result) {
+        fixture.writer.recordListen(first, 1001, {}, [recordedFirst](Async::Result<std::int64_t> result) {
             recordedFirst->ok = result.ok() && *result.value > 0;
             recordedFirst->done = true;
         });
@@ -250,7 +253,7 @@ private slots:
         // ledger readability is restored.
         const auto failedForget = std::make_shared<Completion>();
         fixture.writer.write([target](ListenHistoryStore &store) { return store.forgetDestination(target); },
-            [failedForget](Async::Result<qint64> result) {
+            [failedForget](Async::Result<std::int64_t> result) {
                 failedForget->ok = result.status == Async::Status::Failed;
                 failedForget->done = true;
             });
@@ -260,9 +263,9 @@ private slots:
 
         // Subsequent local listens still commit while the ledger remains unreadable.
         Track second = seeded;
-        second.title = QStringLiteral("Second Local");
+        second.title = "Second Local";
         const auto recordedSecond = std::make_shared<Completion>();
-        fixture.writer.recordListen(second, 1002, {}, [recordedSecond](Async::Result<qint64> result) {
+        fixture.writer.recordListen(second, 1002, {}, [recordedSecond](Async::Result<std::int64_t> result) {
             recordedSecond->ok = result.ok() && *result.value > 0;
             recordedSecond->done = true;
         });
@@ -273,15 +276,15 @@ private slots:
         QCOMPARE(::chmod(QFile::encodeName(deliveryPath).constData(), 0600), 0);
         const auto recoveredForget = std::make_shared<Completion>();
         fixture.writer.write([target](ListenHistoryStore &store) { return store.forgetDestination(target); },
-            [recoveredForget](Async::Result<qint64> result) {
+            [recoveredForget](Async::Result<std::int64_t> result) {
                 recoveredForget->ok = result.ok() && *result.value > 0;
                 recoveredForget->done = true;
             });
         QTRY_VERIFY(recoveredForget->done);
         QVERIFY(recoveredForget->ok);
-        QCOMPARE(deliveryRowsFor(deliveryPath, target), 0);
+        QCOMPARE(deliveryRowsFor(deliveryPath, QString::fromStdString(target)), 0);
 
-        ListenHistoryStore inspect(historyPath);
+        ListenHistoryStore inspect(historyPathStd);
         QVERIFY(inspect.isOpen());
         QCOMPARE(inspect.totalCount(), 3);
         QCOMPARE(inspect.pendingCount(target), 0);

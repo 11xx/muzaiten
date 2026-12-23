@@ -3,7 +3,7 @@
 #include "core/FoldKey.h"
 #include "core/MetadataBlob.h"
 #include "db/Database.h"
-#include "db/SqlUtilQt.h"
+#include "TestSqlUtilQt.h"
 #include "features/FeatureStore.h"
 #include "indexer/DspVersion.h"
 #include "reco/RadioFilters.h"
@@ -57,10 +57,10 @@ QMap<QString, QByteArray> snapshot(const QString &root)
     return files;
 }
 
-QVector<TrackScorer::Candidate> poolFor(Database &db, const QString &featuresPath)
+std::vector<TrackScorer::Candidate> poolFor(Database &db, const std::string &featuresPath)
 {
     FeatureStore features(featuresPath);
-    QVector<TrackScorer::Candidate> pool;
+    std::vector<TrackScorer::Candidate> pool;
     for (const auto &row : db.radioFallbackCandidates(5000)) {
         TrackScorer::Candidate candidate;
         candidate.path = row.path;
@@ -74,7 +74,7 @@ QVector<TrackScorer::Candidate> poolFor(Database &db, const QString &featuresPat
             candidate.tempoBpm = scalars.tempoBpm;
             candidate.energy = scalars.energy;
         }
-        pool.append(candidate);
+        pool.push_back(std::move(candidate));
     }
     std::sort(pool.begin(), pool.end(), [](const auto &left, const auto &right) { return left.path < right.path; });
     return RadioFilters::excludeFlaggedCandidates(pool, db.flaggedPaths(Database::TrackFlag::NeverRadio));
@@ -83,21 +83,20 @@ QVector<TrackScorer::Candidate> poolFor(Database &db, const QString &featuresPat
 Track libraryTrack(const QString &path, const QString &genre, const QString &date, int index)
 {
     Track track;
-    track.path = path;
-    track.parentDir = QFileInfo(track.path).absolutePath();
-    track.filename = QFileInfo(track.path).fileName();
-    track.title = QStringLiteral("Fixture title %1").arg(index);
-    track.artistName = QStringLiteral("Fixture artist %1").arg(index);
+    track.path = path.toStdString();
+    track.parentDir = QFileInfo(path).absolutePath().toStdString();
+    track.filename = QFileInfo(path).fileName().toStdString();
+    track.title = "Fixture title " + std::to_string(index);
+    track.artistName = "Fixture artist " + std::to_string(index);
     track.albumArtistName = track.artistName;
-    track.albumTitle = QStringLiteral("Fixture album %1").arg(index);
-    track.date = date;
+    track.albumTitle = "Fixture album " + std::to_string(index);
+    track.date = date.toStdString();
     track.durationMs = 180000;
-    track.codec = QStringLiteral("flac");
+    track.codec = "flac";
     MetadataBlob::FullMetadata metadata;
     metadata.tags.emplace("GENRE", std::vector<std::string>{genre.toStdString()});
     const auto encoded = MetadataBlob::encode(metadata);
-    track.fullMetadataBlob = QByteArray(
-        reinterpret_cast<const char *>(encoded.data.data()), static_cast<qsizetype>(encoded.data.size()));
+    track.fullMetadataBlob = encoded.data;
     track.fullMetadataRawSize = encoded.rawSize;
     return track;
 }
@@ -110,29 +109,31 @@ bool atQuantum(double value, double quantum)
 // Empty when every exported number carries at most its quantum's precision:
 // shares and energy in hundredths (shares summing to exactly 1.00), tempo in
 // whole BPM, and no longer decimal spelled anywhere in the file.
-QString quantizationViolation(const TasteProfile &profile, const QByteArray &bytes)
+QString quantizationViolation(const TasteProfile &profile, std::string_view bytes)
 {
     for (const auto *shares : {&profile.genres, &profile.decades}) {
         qint64 hundredths = 0;
-        for (const double share : *shares) {
+        for (const auto &[k, share] : *shares) {
+            (void)k;
             if (!atQuantum(share, 0.01)) {
                 return QStringLiteral("share %1").arg(share, 0, 'g', 17);
             }
             hundredths += std::llround(share * 100.0);
         }
-        if (!shares->isEmpty() && hundredths != 100) {
+        if (!shares->empty() && hundredths != 100) {
             return QStringLiteral("shares sum to %1 hundredths").arg(hundredths);
         }
     }
-    for (auto it = profile.features.begin(); it != profile.features.end(); ++it) {
-        const double quantum = it.key() == QLatin1String("tempo_bpm") ? 1.0 : 0.01;
-        for (const double value : {it->q25, it->q50, it->q75}) {
+    for (const auto &[key, q] : profile.features) {
+        const double quantum = key == "tempo_bpm" ? 1.0 : 0.01;
+        for (const double value : {q.q25, q.q50, q.q75}) {
             if (!atQuantum(value, quantum)) {
-                return QStringLiteral("%1 quartile %2").arg(it.key()).arg(value, 0, 'g', 17);
+                return QStringLiteral("%1 quartile %2").arg(QString::fromStdString(key)).arg(value, 0, 'g', 17);
             }
         }
     }
-    const auto precise = QRegularExpression(QStringLiteral("\\d\\.\\d{3,}|[eE][-+]?\\d")).match(QString::fromUtf8(bytes));
+    const auto precise = QRegularExpression(QStringLiteral("\\d\\.\\d{3,}|[eE][-+]?\\d"))
+        .match(QString::fromUtf8(bytes.data(), static_cast<qsizetype>(bytes.size())));
     return precise.hasMatch() ? QStringLiteral("spelled %1").arg(precise.captured()) : QString{};
 }
 
@@ -152,9 +153,13 @@ QStringList seedNames(const QByteArray &listing)
 TasteProfile nearLimitProfile(int cjk)
 {
     TasteProfile profile;
+    const std::string cjkPrefix = QString(cjk, QChar(0x7237)).toStdString();
     for (int i = 0; i < 256; ++i) {
-        const QString letters = QStringLiteral("%1%2a").arg(QChar('a' + i / 26)).arg(QChar('a' + i % 26));
-        profile.genres.insert(QString(cjk, QChar(0x7237)) + letters, 1.0 / 256.0);
+        std::string letters;
+        letters.push_back(static_cast<char>('a' + i / 26));
+        letters.push_back(static_cast<char>('a' + i % 26));
+        letters.push_back('a');
+        profile.genres.emplace(cjkPrefix + letters, 1.0 / 256.0);
     }
     return profile;
 }
@@ -164,8 +169,8 @@ TasteProfile nearLimitProfile(int cjk)
 QByteArray compactExchange(const TasteProfile &profile)
 {
     QJsonObject genres;
-    for (auto it = profile.genres.begin(); it != profile.genres.end(); ++it) {
-        genres.insert(it.key(), it.value());
+    for (const auto &[k, v] : profile.genres) {
+        genres.insert(QString::fromStdString(k), v);
     }
     return QJsonDocument(QJsonObject{{QStringLiteral("format"), QStringLiteral("muzaiten-taste-profile")},
                                      {QStringLiteral("version"), 1}, {QStringLiteral("genres"), genres},
@@ -179,8 +184,9 @@ TasteProfile lengthenedLabels(const TasteProfile &profile, int count)
 {
     TasteProfile lengthened;
     int index = 0;
-    for (auto it = profile.genres.begin(); it != profile.genres.end(); ++it, ++index) {
-        lengthened.genres.insert(index < count ? it.key() + QStringLiteral("z") : it.key(), it.value());
+    for (const auto &[k, v] : profile.genres) {
+        lengthened.genres.emplace(index < count ? k + "z" : k, v);
+        ++index;
     }
     return lengthened;
 }
@@ -195,12 +201,12 @@ QByteArray emptyDecadesSpelling(const QByteArray &compact)
 // normalized form.
 QByteArray indentedSeedStore(const TasteProfile &profile, int count)
 {
-    QByteArray encoded;
-    QString error;
+    std::string encoded;
+    std::string error;
     if (!TasteProfiles::encode(profile, &encoded, &error)) {
         return {};
     }
-    const QJsonObject normalized = QJsonDocument::fromJson(encoded).object();
+    const QJsonObject normalized = QJsonDocument::fromJson(QByteArray::fromStdString(encoded)).object();
     QJsonArray entries;
     for (int i = 1; i <= count; ++i) {
         entries.append(QJsonObject{{QStringLiteral("name"), seedName(i)},
@@ -235,8 +241,8 @@ private:
 bool TasteProfileTest::fixture(const QString &root, bool source)
 {
     QDir().mkpath(root + QStringLiteral("/data"));
-    Database library(QStringLiteral("taste-fixture-%1").arg(source ? "A" : "B"));
-    if (!library.open(root + QStringLiteral("/data/library.sqlite"))) {
+    Database library(std::string("taste-fixture-") + (source ? "A" : "B"));
+    if (!library.open((root + QStringLiteral("/data/library.sqlite")).toStdString())) {
         return false;
     }
     bool ok = true;
@@ -265,7 +271,7 @@ bool TasteProfileTest::fixture(const QString &root, bool source)
                 source && i == 76 ? QStringLiteral("1971") : jazz ? QStringLiteral("1987") : QStringLiteral("2005"), i);
             ok = library.upsertTrack(track);
             insFile->resetAndClear();
-            SqlUtil::bindText(*insFile, 1, track.path);
+            insFile->bind(1, track.path);
             insFile->bind(2, i + 1);
             ok = ok && insFile->exec().has_value();
             insFeat->resetAndClear();
@@ -282,7 +288,7 @@ bool TasteProfileTest::fixture(const QString &root, bool source)
             && stateDb->exec("INSERT INTO fixture_state VALUES('synthetic state sentinel')").has_value();
     }
     if (source) {
-        ok = ok && library.setGenreAlias(QStringLiteral("Bebop"), QStringLiteral("Jazz"));
+        ok = ok && library.setGenreAlias("Bebop", "Jazz");
     }
     return ok;
 }
@@ -336,28 +342,28 @@ void TasteProfileTest::initTestCase()
 
 void TasteProfileTest::supportAndScoreBounds()
 {
-    QVector<TrackScorer::Candidate> tracks;
+    std::vector<TrackScorer::Candidate> tracks;
     for (int i = 0; i < 5; ++i) {
         TrackScorer::Candidate candidate;
-        candidate.path = QString::number(i);
-        candidate.genresFolded = {QStringLiteral("jazz"), QStringLiteral("jazz")};
+        candidate.path = std::to_string(i);
+        candidate.genresFolded = {"jazz", "jazz"};
         candidate.tempoBpm = 100.0 + i;
         candidate.energy = i < 4 ? 0.5 : -1;
         candidate.year = i < 4 ? 1987 : 2000;
-        tracks.append(candidate);
+        tracks.push_back(std::move(candidate));
     }
     TasteProfile profile;
-    QString error;
+    std::string error;
     QVERIFY(!TasteProfiles::aggregate(tracks, false, true, &profile, &error));
     QVERIFY(TasteProfiles::aggregate(tracks, true, true, &profile, &error));
-    QCOMPARE(profile.genres.value(QStringLiteral("jazz")), 1.0);
-    QVERIFY(profile.features.contains(QStringLiteral("tempo_bpm")));
-    QVERIFY(!profile.features.contains(QStringLiteral("energy")));
-    QVERIFY(profile.decades.isEmpty());
-    QCOMPARE(profile.features.value(QStringLiteral("tempo_bpm")).q50, 102.0);
+    QCOMPARE(profile.genres.at("jazz"), 1.0);
+    QVERIFY(profile.features.contains("tempo_bpm"));
+    QVERIFY(!profile.features.contains("energy"));
+    QVERIFY(profile.decades.empty());
+    QCOMPARE(profile.features.at("tempo_bpm").q50, 102.0);
     TrackScorer::SeedContext context;
     context.tasteProfile = &profile;
-    context.tasteProfileName = QStringLiteral("Example seed");
+    context.tasteProfileName = "Example seed";
     for (double tempo : {-1.0, 0.0, 102.0, 300.0, std::numeric_limits<double>::infinity()}) {
         auto candidate = tracks[0];
         candidate.tempoBpm = tempo;
@@ -368,7 +374,7 @@ void TasteProfileTest::supportAndScoreBounds()
     }
     auto duplicates = tracks;
     for (auto &track : duplicates) {
-        track.songKey = QStringLiteral("one identity");
+        track.songKey = "one identity";
     }
     QVERIFY(!TasteProfiles::aggregate(duplicates, true, true, &profile, &error));
     duplicates = tracks;
@@ -380,51 +386,51 @@ void TasteProfileTest::supportAndScoreBounds()
 
 void TasteProfileTest::quantizedAggregates()
 {
-    const auto tracksWith = [](const QList<QPair<QString, int>> &genres) {
-        QVector<TrackScorer::Candidate> tracks;
+    const auto tracksWith = [](const std::vector<std::pair<std::string, int>> &genres) {
+        std::vector<TrackScorer::Candidate> tracks;
         for (const auto &[genre, count] : genres) {
             for (int i = 0; i < count; ++i) {
                 TrackScorer::Candidate candidate;
-                candidate.path = QStringLiteral("%1-%2").arg(genre).arg(i);
+                candidate.path = genre + "-" + std::to_string(i);
                 candidate.genresFolded = {genre};
                 const auto index = static_cast<int>(tracks.size());
                 candidate.tempoBpm = 96.123456789 + index % 50 * 0.731;
                 candidate.energy = 0.3123456789 + index % 50 * 0.0137;
                 candidate.year = 1987 + index % 3 * 10;
-                tracks.append(candidate);
+                tracks.push_back(std::move(candidate));
             }
         }
         return tracks;
     };
     TasteProfile profile;
-    QByteArray bytes;
-    QString error;
+    std::string bytes;
+    std::string error;
 
     // 61/76 and 15/76 recover exactly as fractions at full precision.
-    QVERIFY2(TasteProfiles::aggregate(tracksWith({{QStringLiteral("jazz"), 61}, {QStringLiteral("rock"), 15}}),
-                                      true, true, &profile, &error), qPrintable(error));
-    QCOMPARE(profile.genres, (QMap<QString, double>{{QStringLiteral("jazz"), 0.8}, {QStringLiteral("rock"), 0.2}}));
+    QVERIFY2(TasteProfiles::aggregate(tracksWith({{"jazz", 61}, {"rock", 15}}),
+                                      true, true, &profile, &error), error.c_str());
+    QCOMPARE(profile.genres, (std::map<std::string, double>{{"jazz", 0.8}, {"rock", 0.2}}));
     QVERIFY(TasteProfiles::encode(profile, &bytes, &error));
     QVERIFY2(quantizationViolation(profile, bytes).isEmpty(), qPrintable(quantizationViolation(profile, bytes)));
-    QCOMPARE(profile.decades.size(), 3);
+    QCOMPARE(profile.decades.size(), std::size_t{3});
 
     // Equal thirds: the leftover hundredth goes to the earliest label.
-    QVERIFY(TasteProfiles::aggregate(tracksWith({{QStringLiteral("ambient"), 7}, {QStringLiteral("blues"), 7},
-                                                 {QStringLiteral("cumbia"), 7}}), true, false, &profile, &error));
-    QCOMPARE(profile.genres, (QMap<QString, double>{{QStringLiteral("ambient"), 0.34},
-                                                    {QStringLiteral("blues"), 0.33},
-                                                    {QStringLiteral("cumbia"), 0.33}}));
+    QVERIFY(TasteProfiles::aggregate(tracksWith({{"ambient", 7}, {"blues", 7},
+                                                 {"cumbia", 7}}), true, false, &profile, &error));
+    QCOMPARE(profile.genres, (std::map<std::string, double>{{"ambient", 0.34},
+                                                            {"blues", 0.33},
+                                                            {"cumbia", 0.33}}));
     QVERIFY(TasteProfiles::encode(profile, &bytes, &error));
     QVERIFY2(quantizationViolation(profile, bytes).isEmpty(), qPrintable(quantizationViolation(profile, bytes)));
 
     // A supported bucket below half a hundredth rounds away entirely.
-    QVERIFY(TasteProfiles::aggregate(tracksWith({{QStringLiteral("jazz"), 1000}, {QStringLiteral("rock"), 5}}),
+    QVERIFY(TasteProfiles::aggregate(tracksWith({{"jazz", 1000}, {"rock", 5}}),
                                      true, false, &profile, &error));
-    QCOMPARE(profile.genres, (QMap<QString, double>{{QStringLiteral("jazz"), 1.0}}));
+    QCOMPARE(profile.genres, (std::map<std::string, double>{{"jazz", 1.0}}));
     QVERIFY(TasteProfiles::encode(profile, &bytes, &error));
     QVERIFY2(quantizationViolation(profile, bytes).isEmpty(), qPrintable(quantizationViolation(profile, bytes)));
-    QVERIFY(profile.features.contains(QStringLiteral("tempo_bpm")));
-    QVERIFY(profile.features.contains(QStringLiteral("energy")));
+    QVERIFY(profile.features.contains("tempo_bpm"));
+    QVERIFY(profile.features.contains("energy"));
 
     // The v1 parser keeps accepting finer finite values.
     QVERIFY(TasteProfiles::parse(R"({"format":"muzaiten-taste-profile","version":1,)"
@@ -443,20 +449,20 @@ void TasteProfileTest::libraryScope()
     const QString root = temporary.path();
     const QString libraryPath = root + QStringLiteral("/library.sqlite");
     {
-        Database library(QStringLiteral("taste-scope-fixture"));
-        QVERIFY(library.open(libraryPath));
+        Database library("taste-scope-fixture");
+        QVERIFY(library.open(libraryPath.toStdString()));
         for (const auto &[directory, libraryEnabled] : {std::pair{QStringLiteral("music"), true},
                                                         std::pair{QStringLiteral("memos"), false}}) {
             QVERIFY(QDir(root).mkpath(directory));
             ScanRoot scanRoot;
-            scanRoot.path = root + QLatin1Char('/') + directory;
+            scanRoot.path = (root + QLatin1Char('/') + directory).toStdString();
             scanRoot.libraryEnabled = libraryEnabled;
-            QVERIFY2(library.saveScanRoot(scanRoot), qPrintable(library.lastError()));
+            QVERIFY2(library.saveScanRoot(scanRoot), library.lastError().c_str());
         }
         int index = 0;
         const auto add = [&](const QString &directory, const QString &genre, int count,
                              const std::function<void(Track &)> &adjust = {}) {
-            QStringList paths;
+            std::vector<std::string> paths;
             for (int i = 0; i < count; ++i, ++index) {
                 Track track = libraryTrack(root + QStringLiteral("/%1/%2.flac").arg(directory).arg(index),
                                            genre, QStringLiteral("1999"), index);
@@ -464,39 +470,39 @@ void TasteProfileTest::libraryScope()
                     adjust(track);
                 }
                 if (!library.upsertTrack(track)) {
-                    return QStringList{};
+                    return std::vector<std::string>{};
                 }
-                paths.append(track.path);
+                paths.push_back(track.path);
             }
             return paths;
         };
-        QCOMPARE(add(QStringLiteral("music"), QStringLiteral("Jazz"), 10).size(), 10);
-        QCOMPARE(add(QStringLiteral("memos"), QStringLiteral("Field recording"), 6).size(), 6);
-        QCOMPARE(add(QStringLiteral("removed"), QStringLiteral("Polka"), 6).size(), 6);
+        QCOMPARE(add(QStringLiteral("music"), QStringLiteral("Jazz"), 10).size(), std::size_t{10});
+        QCOMPARE(add(QStringLiteral("memos"), QStringLiteral("Field recording"), 6).size(), std::size_t{6});
+        QCOMPARE(add(QStringLiteral("removed"), QStringLiteral("Polka"), 6).size(), std::size_t{6});
         QCOMPARE(add(QStringLiteral("music"), QStringLiteral("Noise"), 6,
-                     [](Track &track) { track.scanError = QStringLiteral("no decodable audio"); }).size(), 6);
-        const QStringList guilty = add(QStringLiteral("music"), QStringLiteral("Schlager"), 6);
-        const QStringList exiled = add(QStringLiteral("music"), QStringLiteral("Rock"), 5);
-        QCOMPARE(guilty.size(), 6);
-        QCOMPARE(exiled.size(), 5);
-        for (const QString &path : guilty) {
+                     [](Track &track) { track.scanError = "no decodable audio"; }).size(), std::size_t{6});
+        const std::vector<std::string> guilty = add(QStringLiteral("music"), QStringLiteral("Schlager"), 6);
+        const std::vector<std::string> exiled = add(QStringLiteral("music"), QStringLiteral("Rock"), 5);
+        QCOMPARE(guilty.size(), std::size_t{6});
+        QCOMPARE(exiled.size(), std::size_t{5});
+        for (const std::string &path : guilty) {
             QVERIFY(library.setTrackFlag(path, Database::TrackFlag::NoLearn, true));
         }
-        for (const QString &path : exiled) {
+        for (const std::string &path : exiled) {
             QVERIFY(library.setTrackFlag(path, Database::TrackFlag::NeverRadio, true));
         }
     }
     const QByteArray before = QCryptographicHash::hash(readFile(libraryPath), QCryptographicHash::Sha256);
     TasteProfile profile;
-    QString error;
-    QVERIFY2(TasteProfiles::fromLibrary(StoreFixtureFile::at(libraryPath), root + QStringLiteral("/features.sqlite"), true, false,
-                                        &profile, &error), qPrintable(error));
+    std::string error;
+    QVERIFY2(TasteProfiles::fromLibrary(StoreFixtureFile::at(libraryPath), (root + QStringLiteral("/features.sqlite")).toStdString(), true, false,
+                                        &profile, &error), error.c_str());
     // Library-disabled roots, rows outside every enabled root, unplayable rows
     // and "Don't learn from this" tracks stay out; "Never play on radio" stays in.
-    QCOMPARE(profile.genres, (QMap<QString, double>{{QStringLiteral("jazz"), 0.67}, {QStringLiteral("rock"), 0.33}}));
-    QByteArray scopeBytes;
+    QCOMPARE(profile.genres, (std::map<std::string, double>{{"jazz", 0.67}, {"rock", 0.33}}));
+    std::string scopeBytes;
     QVERIFY(TasteProfiles::encode(profile, &scopeBytes, &error));
-    QVERIFY(writeFile(root + QStringLiteral("/scope-export.json"), scopeBytes));
+    QVERIFY(writeFile(root + QStringLiteral("/scope-export.json"), QByteArray::fromStdString(scopeBytes)));
     QCOMPARE(QCryptographicHash::hash(readFile(libraryPath), QCryptographicHash::Sha256), before);
 
     const QString outdated = root + QStringLiteral("/outdated.sqlite");
@@ -508,7 +514,7 @@ void TasteProfileTest::libraryScope()
     }
     const QByteArray outdatedBefore = readFile(outdated);
     QVERIFY(!TasteProfiles::fromLibrary(StoreFixtureFile::at(outdated), {}, true, false, &profile, &error));
-    QVERIFY2(error.contains(QStringLiteral("schema")), qPrintable(error));
+    QVERIFY2(error.contains("schema"), error.c_str());
     QCOMPARE(readFile(outdated), outdatedBefore);
 }
 
@@ -516,60 +522,61 @@ void TasteProfileTest::genreLabels()
 {
     // Thai lukthung carries three nonspacing marks; Devanagari sangeet carries
     // a nonspacing and a spacing combining mark; "cafe" + U+0301 is NFD.
-    const QStringList accepted{QStringLiteral("ลูกทุ่ง"), QStringLiteral("संगीत"),
-                               QStringLiteral("rock'n'roll"), QStringLiteral("drum\u2019n\u2019bass"),
-                               QStringLiteral("children's music"), QStringLiteral("a.o.r."),
-                               QStringLiteral("soundtrack (film)"), QStringLiteral("cafe\u0301 jazz")};
+    const std::vector<std::string> accepted{"ลูกทุ่ง", "संगीत",
+                                            "rock'n'roll", "drum\xe2\x80\x99" "n\xe2\x80\x99" "bass",
+                                            "children's music", "a.o.r.",
+                                            "soundtrack (film)", "cafe\xcc\x81 jazz"};
     TasteProfile profile;
-    for (const QString &label : accepted) {
-        profile.genres.insert(label, 0.125);
+    for (const std::string &label : accepted) {
+        profile.genres.emplace(label, 0.125);
     }
-    QByteArray bytes;
-    QString error;
-    QVERIFY2(TasteProfiles::encode(profile, &bytes, &error), qPrintable(error));
+    std::string bytes;
+    std::string error;
+    QVERIFY2(TasteProfiles::encode(profile, &bytes, &error), error.c_str());
     TasteProfile parsed;
-    QVERIFY2(TasteProfiles::parse(bytes, &parsed, &error), qPrintable(error));
+    QVERIFY2(TasteProfiles::parse(bytes, &parsed, &error), error.c_str());
     QCOMPARE(parsed.genres, profile.genres);
-    for (const QString &label : {QStringLiteral("rock/pop"), QStringLiteral("https://example.test"),
-                                 QStringLiteral("jazz\u0007"), QStringLiteral("<b>jazz</b>"),
-                                 QStringLiteral("Jazz"), QStringLiteral("unknown")}) {
+    for (const std::string &label : {std::string("rock/pop"), std::string("https://example.test"),
+                                     std::string("jazz\x07"), std::string("<b>jazz</b>"),
+                                     std::string("Jazz"), std::string("unknown")}) {
         TasteProfile single;
-        single.genres.insert(label, 1.0);
-        QVERIFY2(!TasteProfiles::encode(single, &bytes, &error), qPrintable(label));
+        single.genres.emplace(label, 1.0);
+        QVERIFY2(!TasteProfiles::encode(single, &bytes, &error), label.c_str());
     }
 
     // Export keeps a supported label in any of these scripts.
-    QVector<TrackScorer::Candidate> tracks;
+    std::vector<TrackScorer::Candidate> tracks;
     for (int i = 0; i < 5; ++i) {
         TrackScorer::Candidate candidate;
-        candidate.path = QString::number(i);
-        candidate.genresFolded = {accepted.first()};
-        tracks.append(candidate);
+        candidate.path = std::to_string(i);
+        candidate.genresFolded = {accepted.front()};
+        tracks.push_back(std::move(candidate));
     }
     QVERIFY(TasteProfiles::aggregate(tracks, true, false, &profile, &error));
-    QCOMPARE(profile.genres, (QMap<QString, double>{{accepted.first(), 1.0}}));
+    QCOMPARE(profile.genres, (std::map<std::string, double>{{accepted.front(), 1.0}}));
 
     // Aliases merge labels; a canonical label outside the rules drops alone.
     TasteProfile source;
-    source.genres = {{QStringLiteral("bebop"), 0.3}, {QStringLiteral("hard bop"), 0.3},
-                     {QStringLiteral("noise"), 0.4}};
-    source.features.insert(QStringLiteral("energy"), {0.3, 0.4, 0.5});
-    const QHash<QString, QString> aliases{{QStringLiteral("bebop"), QStringLiteral("jazz")},
-                                          {QStringLiteral("hard bop"), QStringLiteral("jazz")},
-                                          {QStringLiteral("noise"), QStringLiteral("noise/drone")}};
+    source.genres = {{"bebop", 0.3}, {"hard bop", 0.3},
+                     {"noise", 0.4}};
+    source.features.emplace("energy", TasteProfile::Quantiles{0.3, 0.4, 0.5});
+    const std::unordered_map<std::string, std::string> aliases{{"bebop", "jazz"},
+                                                               {"hard bop", "jazz"},
+                                                               {"noise", "noise/drone"}};
     const TasteProfile canonical = TasteProfiles::withAliases(source, aliases);
-    QCOMPARE(canonical.genres.keys(), QStringList{QStringLiteral("jazz")});
-    QVERIFY(std::abs(canonical.genres.value(QStringLiteral("jazz")) - 1.0) < 1e-12);
-    QCOMPARE(canonical.features.value(QStringLiteral("energy")).q50, 0.4);
-    QVERIFY2(TasteProfiles::encode(canonical, &bytes, &error), qPrintable(error));
-    source.genres.remove(QStringLiteral("noise"));
-    source.genres.insert(QStringLiteral("swing"), 0.4);
+    QCOMPARE(canonical.genres.size(), std::size_t{1});
+    QVERIFY(canonical.genres.contains("jazz"));
+    QVERIFY(std::abs(canonical.genres.at("jazz") - 1.0) < 1e-12);
+    QCOMPARE(canonical.features.at("energy").q50, 0.4);
+    QVERIFY2(TasteProfiles::encode(canonical, &bytes, &error), error.c_str());
+    source.genres.erase("noise");
+    source.genres.emplace("swing", 0.4);
     QCOMPARE(TasteProfiles::withAliases(source, aliases).genres,
-             (QMap<QString, double>{{QStringLiteral("jazz"), 0.6}, {QStringLiteral("swing"), 0.4}}));
-    source.genres = {{QStringLiteral("noise"), 1.0}};
+             (std::map<std::string, double>{{"jazz", 0.6}, {"swing", 0.4}}));
+    source.genres = {{"noise", 1.0}};
     const TasteProfile featureOnly = TasteProfiles::withAliases(source, aliases);
-    QVERIFY(featureOnly.genres.isEmpty());
-    QVERIFY2(TasteProfiles::encode(featureOnly, &bytes, &error), qPrintable(error));
+    QVERIFY(featureOnly.genres.empty());
+    QVERIFY2(TasteProfiles::encode(featureOnly, &bytes, &error), error.c_str());
     source.features.clear();
     QVERIFY(!TasteProfiles::encode(TasteProfiles::withAliases(source, aliases), &bytes, &error));
 }
@@ -577,10 +584,10 @@ void TasteProfileTest::genreLabels()
 void TasteProfileTest::strictParsing()
 {
     TasteProfile profile;
-    QString error;
+    std::string error;
     const QByteArray good = R"({"format":"muzaiten-taste-profile","version":1,"genres":{"jazz":1},"features":{}})";
-    QVERIFY(TasteProfiles::parse(good, &profile, &error));
-    QByteArray encoded;
+    QVERIFY(TasteProfiles::parse(std::string_view(good.constData(), static_cast<std::size_t>(good.size())), &profile, &error));
+    std::string encoded;
     QVERIFY(TasteProfiles::encode(profile, &encoded, &error));
     QVERIFY(TasteProfiles::parse(encoded, &profile, &error));
     const QList<QByteArray> invalid{
@@ -602,10 +609,10 @@ void TasteProfileTest::strictParsing()
         QByteArray(good).replace("\"features\":{}", "\"features\":{},\"decades\":{\"1987\":1}")};
     for (const QByteArray &bytes : invalid) {
         const auto before = profile.genres;
-        QVERIFY2(!TasteProfiles::parse(bytes, &profile, &error), bytes.constData());
+        QVERIFY2(!TasteProfiles::parse(std::string_view(bytes.constData(), static_cast<std::size_t>(bytes.size())), &profile, &error), bytes.constData());
         QCOMPARE(profile.genres, before);
     }
-    profile.features.insert(QStringLiteral("energy"), {0, std::numeric_limits<double>::quiet_NaN(), 1});
+    profile.features.insert_or_assign("energy", TasteProfile::Quantiles{0, std::numeric_limits<double>::quiet_NaN(), 1});
     QVERIFY(!TasteProfiles::encode(profile, &encoded, &error));
 }
 
@@ -613,26 +620,27 @@ void TasteProfileTest::normalizedBound()
 {
     // 140 labels lengthened by one letter each take the 65388-byte export to 65528 bytes.
     const TasteProfile base = nearLimitProfile(76);
-    QByteArray encoded;
-    QString error;
-    QVERIFY2(TasteProfiles::encode(base, &encoded, &error), qPrintable(error));
-    QCOMPARE(encoded.size(), 65388);
+    std::string encoded;
+    std::string error;
+    QVERIFY2(TasteProfiles::encode(base, &encoded, &error), error.c_str());
+    QCOMPARE(encoded.size(), std::size_t{65388});
     const TasteProfile lengthened = lengthenedLabels(base, 140);
-    QVERIFY2(TasteProfiles::encode(lengthened, &encoded, &error), qPrintable(error));
-    QCOMPARE(encoded.size(), 65528);
+    QVERIFY2(TasteProfiles::encode(lengthened, &encoded, &error), error.c_str());
+    QCOMPARE(encoded.size(), std::size_t{65528});
 
     // Spellings that differ only by an empty decades member parse and encode identically.
     const QByteArray compact = compactExchange(lengthened);
     TasteProfile plain;
     TasteProfile spelled;
-    QVERIFY2(TasteProfiles::parse(compact, &plain, &error), qPrintable(error));
-    QVERIFY2(TasteProfiles::parse(emptyDecadesSpelling(compact), &spelled, &error), qPrintable(error));
-    QVERIFY(spelled.decades.isEmpty());
+    QVERIFY2(TasteProfiles::parse(std::string_view(compact.constData(), static_cast<std::size_t>(compact.size())), &plain, &error), error.c_str());
+    const QByteArray emptyDec = emptyDecadesSpelling(compact);
+    QVERIFY2(TasteProfiles::parse(std::string_view(emptyDec.constData(), static_cast<std::size_t>(emptyDec.size())), &spelled, &error), error.c_str());
+    QVERIFY(spelled.decades.empty());
     QCOMPARE(spelled.genres, plain.genres);
-    QByteArray fromPlain;
-    QByteArray fromSpelled;
-    QVERIFY2(TasteProfiles::encode(plain, &fromPlain, &error), qPrintable(error));
-    QVERIFY2(TasteProfiles::encode(spelled, &fromSpelled, &error), qPrintable(error));
+    std::string fromPlain;
+    std::string fromSpelled;
+    QVERIFY2(TasteProfiles::encode(plain, &fromPlain, &error), error.c_str());
+    QVERIFY2(TasteProfiles::encode(spelled, &fromSpelled, &error), error.c_str());
     QCOMPARE(fromSpelled, fromPlain);
     QCOMPARE(fromPlain, encoded);
 
@@ -640,17 +648,18 @@ void TasteProfileTest::normalizedBound()
     // 149 exceed it. The compact spellings stay under the received-byte bound, so
     // the normalized check decides the 149-label refusal.
     const TasteProfile atBound = lengthenedLabels(base, 148);
-    QVERIFY2(TasteProfiles::encode(atBound, &encoded, &error), qPrintable(error));
-    QCOMPARE(encoded.size(), TasteProfiles::MaximumBytes);
-    QVERIFY2(TasteProfiles::parse(emptyDecadesSpelling(compactExchange(atBound)), &spelled, &error),
-             qPrintable(error));
+    QVERIFY2(TasteProfiles::encode(atBound, &encoded, &error), error.c_str());
+    QCOMPARE(encoded.size(), static_cast<std::size_t>(TasteProfiles::MaximumBytes));
+    const QByteArray atBoundDec = emptyDecadesSpelling(compactExchange(atBound));
+    QVERIFY2(TasteProfiles::parse(std::string_view(atBoundDec.constData(), static_cast<std::size_t>(atBoundDec.size())), &spelled, &error),
+             error.c_str());
     const TasteProfile overBound = lengthenedLabels(base, 149);
     QVERIFY(!TasteProfiles::encode(overBound, &encoded, &error));
     const QByteArray overCompact = compactExchange(overBound);
     QVERIFY(overCompact.size() < TasteProfiles::MaximumBytes);
     for (const QByteArray &bytes : {overCompact, emptyDecadesSpelling(overCompact)}) {
-        QVERIFY(!TasteProfiles::parse(bytes, &spelled, &error));
-        QVERIFY2(error.contains(QStringLiteral("Normalized")), qPrintable(error));
+        QVERIFY(!TasteProfiles::parse(std::string_view(bytes.constData(), static_cast<std::size_t>(bytes.size())), &spelled, &error));
+        QVERIFY2(error.contains("Normalized"), error.c_str());
     }
 }
 
@@ -686,12 +695,13 @@ void TasteProfileTest::twoInstallations()
     QCOMPARE(readFile(exported), preview);
     QVERIFY(writeFile(temporary.path() + QStringLiteral("/preview.json"), preview));
     TasteProfile profile;
-    QString error;
-    QVERIFY(TasteProfiles::read(exported, &profile, &error));
-    QCOMPARE(profile.genres, (QMap<QString, double>{{QStringLiteral("jazz"), 0.8}, {QStringLiteral("rock"), 0.2}}));
-    QVERIFY2(quantizationViolation(profile, preview).isEmpty(), qPrintable(quantizationViolation(profile, preview)));
-    QVERIFY(!profile.genres.contains(QStringLiteral("rare genre")));
-    QVERIFY(!profile.decades.contains(QStringLiteral("1970")));
+    std::string error;
+    QVERIFY(TasteProfiles::read(exported.toStdString(), &profile, &error));
+    QCOMPARE(profile.genres, (std::map<std::string, double>{{"jazz", 0.8}, {"rock", 0.2}}));
+    QVERIFY2(quantizationViolation(profile, std::string_view(preview.constData(), static_cast<std::size_t>(preview.size()))).isEmpty(),
+             qPrintable(quantizationViolation(profile, std::string_view(preview.constData(), static_cast<std::size_t>(preview.size())))));
+    QVERIFY(!profile.genres.contains("rare genre"));
+    QVERIFY(!profile.decades.contains("1970"));
     for (const QByteArray &token : {QByteArray("artist"), QByteArray("album"), QByteArray("track"), QByteArray("mbid"),
                                   QByteArray("path"), QByteArray("time"), QByteArray("count"), QByteArray("skip"),
                                   QByteArray("rating"), QByteArray("Fixture"), a.toUtf8(), b.toUtf8()}) {
@@ -731,57 +741,61 @@ void TasteProfileTest::twoInstallations()
         QCOMPARE(snapshot(b), bImported);
     }
     qputenv("MUZAITEN_STATE_ROOT", b.toUtf8());
-    QMap<QString, TasteProfile> seeds;
+    std::map<std::string, TasteProfile> seeds;
     QVERIFY(TasteProfiles::load(&seeds, &error));
-    QVERIFY(seeds.contains(QStringLiteral("Source taste")));
-    Database db(QStringLiteral("taste-B-consumer"));
-    QVERIFY(db.open(b + QStringLiteral("/data/library.sqlite")));
-    const auto pool = poolFor(db, b + QStringLiteral("/data/features.sqlite"));
-    QCOMPARE(pool.size(), 200);
+    QVERIFY(seeds.contains("Source taste"));
+    Database db("taste-B-consumer");
+    QVERIFY(db.open((b + QStringLiteral("/data/library.sqlite")).toStdString()));
+    const auto pool = poolFor(db, (b + QStringLiteral("/data/features.sqlite")).toStdString());
+    QCOMPARE(pool.size(), std::size_t{200});
     std::mt19937_64 baselineRng(1701), seededRng(1701), absentRng(1701);
     RadioSession baseline(pool, {}, {{"jazz", 1.6}, {"rock", 0.3}}, 30, 100000, &baselineRng);
     RadioSession seeded(pool, {}, {{"jazz", 1.6}, {"rock", 0.3}}, 30, 100000, &seededRng);
-    seeded.setTasteProfile(QStringLiteral("Source taste"), seeds.value(QStringLiteral("Source taste")));
+    seeded.setTasteProfile("Source taste", seeds.at("Source taste"));
     RadioSession absent(pool, {}, {{"jazz", 1.6}, {"rock", 0.3}}, 30, 100000, &absentRng);
     TasteProfile absentProfile;
-    absentProfile.genres.insert(QStringLiteral("cumbia"), 1.0);
-    absent.setTasteProfile(QStringLiteral("Absent genre"), absentProfile);
+    absentProfile.genres.emplace("cumbia", 1.0);
+    absent.setTasteProfile("Absent genre", absentProfile);
     int baselineJazz = 0, seededJazz = 0;
     QJsonArray baselinePicks, seededPicks, absentPicks;
     for (int i = 0; i < 40; ++i) {
-        const auto resolve = [&db](const QString &path) { return db.trackForPath(path); };
+        const auto resolve = [&db](const std::string &path) { return db.trackForPath(path); };
         const auto baselinePick = baseline.nextTracks(1, {}, resolve);
         const auto seededPick = seeded.nextTracks(1, {}, resolve);
         const auto absentPick = absent.nextTracks(1, {}, resolve);
-        QCOMPARE(baselinePick.size(), 1);
-        QCOMPARE(seededPick.size(), 1);
-        QCOMPARE(absentPick.size(), 1);
+        QCOMPARE(baselinePick.size(), std::size_t{1});
+        QCOMPARE(seededPick.size(), std::size_t{1});
+        QCOMPARE(absentPick.size(), std::size_t{1});
         QCOMPARE(absentPick[0].path, baselinePick[0].path);
-        const QString baselineGenre = db.radioCandidatesForPaths({baselinePick[0].path})[0].genresFolded[0];
-        const QString seededGenre = db.radioCandidatesForPaths({seededPick[0].path})[0].genresFolded[0];
-        baselineJazz += baselineGenre == QLatin1String("jazz");
-        seededJazz += seededGenre == QLatin1String("jazz");
-        QVERIFY(seeded.reasonFor(seededPick[0].path).contains(QStringLiteral("Source taste")));
-        QVERIFY(ReasonText::sentence(seeded.reasonComponentsFor(seededPick[0].path)).contains(QStringLiteral("Source taste")));
+        const std::string baselineGenre = db.radioCandidatesForPaths({baselinePick[0].path})[0].genresFolded[0];
+        const std::string seededGenre = db.radioCandidatesForPaths({seededPick[0].path})[0].genresFolded[0];
+        baselineJazz += baselineGenre == "jazz";
+        seededJazz += seededGenre == "jazz";
+        QVERIFY(seeded.reasonFor(seededPick[0].path).contains("Source taste"));
+        QVERIFY(ReasonText::sentence(seeded.reasonComponentsFor(seededPick[0].path)).contains("Source taste"));
         QJsonArray components;
         bool tasteComponent = false;
         for (const auto &component : seeded.reasonComponentsFor(seededPick[0].path)) {
-            components.append(QJsonObject{{"name", component.name}, {"value", component.value}});
-            if (component.name == QLatin1String("taste seed: Source taste")) {
+            components.append(QJsonObject{{"name", QString::fromStdString(component.name)}, {"value", component.value}});
+            if (component.name == "taste seed: Source taste") {
                 tasteComponent = true;
                 QVERIFY(component.value >= 0.0 && component.value <= TasteProfiles::MaximumScore);
             }
         }
         QVERIFY(tasteComponent);
         for (const auto &component : absent.reasonComponentsFor(absentPick[0].path)) {
-            if (component.name == QLatin1String("taste seed: Absent genre")) {
+            if (component.name == "taste seed: Absent genre") {
                 QCOMPARE(component.value, 0.0);
             }
         }
-        baselinePicks.append(QJsonObject{{"path", baselinePick[0].path}, {"genre", baselineGenre}});
-        seededPicks.append(QJsonObject{{"path", seededPick[0].path}, {"genre", seededGenre},
-                                      {"reason", seeded.reasonFor(seededPick[0].path)}, {"components", components}});
-        absentPicks.append(QJsonObject{{"path", absentPick[0].path}, {"genre", baselineGenre}});
+        baselinePicks.append(QJsonObject{{"path", QString::fromStdString(baselinePick[0].path)},
+                                         {"genre", QString::fromStdString(baselineGenre)}});
+        seededPicks.append(QJsonObject{{"path", QString::fromStdString(seededPick[0].path)},
+                                       {"genre", QString::fromStdString(seededGenre)},
+                                       {"reason", QString::fromStdString(seeded.reasonFor(seededPick[0].path))},
+                                       {"components", components}});
+        absentPicks.append(QJsonObject{{"path", QString::fromStdString(absentPick[0].path)},
+                                       {"genre", QString::fromStdString(baselineGenre)}});
         baseline.notePlayed(baselinePick[0]);
         seeded.notePlayed(seededPick[0]);
         absent.notePlayed(absentPick[0]);
@@ -793,10 +807,10 @@ void TasteProfileTest::twoInstallations()
         {"baseline", baselinePicks}, {"seeded", seededPicks}, {"absent_genre", absentPicks}}).toJson()));
     cli(b, {"radio-taste", "remove", "Source taste"});
     QVERIFY(TasteProfiles::load(&seeds, &error));
-    QVERIFY(seeds.isEmpty());
-    QVERIFY(!seeded.tasteProfileName().isEmpty());
+    QVERIFY(seeds.empty());
+    QVERIFY(!seeded.tasteProfileName().empty());
     seeded.setTasteProfile({}, {});
-    QVERIFY(seeded.tasteProfileName().isEmpty());
+    QVERIFY(seeded.tasteProfileName().empty());
     m_evidence.clear();
 }
 
@@ -809,12 +823,13 @@ void TasteProfileTest::seedStoreLimits()
     temporary.setAutoRemove(evidence.isEmpty());
     const QString root = temporary.path();
     qputenv("MUZAITEN_STATE_ROOT", root.toUtf8());
-    const QString store = TasteProfiles::storagePath();
+    const QString store = QString::fromStdString(TasteProfiles::storagePath());
     QVERIFY(QDir().mkpath(QFileInfo(store).absolutePath()));
 
-    QByteArray encoded;
-    QString error;
-    QVERIFY2(TasteProfiles::encode(nearLimitProfile(76), &encoded, &error), qPrintable(error));
+    std::string encodedStr;
+    std::string error;
+    QVERIFY2(TasteProfiles::encode(nearLimitProfile(76), &encodedStr, &error), error.c_str());
+    const QByteArray encoded = QByteArray::fromStdString(encodedStr);
     QVERIFY(encoded.size() > 60 * 1024 && encoded.size() <= TasteProfiles::MaximumBytes);
     const QString profilePath = root + QStringLiteral("/near-limit.json");
     QVERIFY(writeFile(profilePath, encoded));
@@ -850,7 +865,7 @@ void TasteProfileTest::seedStoreLimits()
     const QByteArray dense = compactExchange(nearLimitProfile(77));
     QVERIFY(dense.size() <= TasteProfiles::MaximumBytes);
     TasteProfile parsed;
-    QVERIFY(!TasteProfiles::parse(dense, &parsed, &error));
+    QVERIFY(!TasteProfiles::parse(std::string_view(dense.constData(), static_cast<std::size_t>(dense.size())), &parsed, &error));
     QVERIFY(writeFile(root + QStringLiteral("/dense.json"), dense));
     cli(root, {"radio-taste", "import", root + QStringLiteral("/dense.json"), "--name", seedName(6)}, 1);
     QCOMPARE(readFile(store), before);
@@ -866,7 +881,7 @@ void TasteProfileTest::legacySeedStore()
     temporary.setAutoRemove(evidence.isEmpty());
     const QString root = temporary.path();
     qputenv("MUZAITEN_STATE_ROOT", root.toUtf8());
-    const QString store = TasteProfiles::storagePath();
+    const QString store = QString::fromStdString(TasteProfiles::storagePath());
     QVERIFY(QDir().mkpath(QFileInfo(store).absolutePath()));
 
     // An indented store larger than 2 MiB stays listable and removable.
@@ -893,32 +908,32 @@ void TasteProfileTest::legacySeedStore()
 void TasteProfileTest::constraintsAndSessionSnapshots()
 {
     TasteProfile profile;
-    profile.genres.insert(QStringLiteral("jazz"), 1.0);
-    QVector<TrackScorer::Candidate> pool;
+    profile.genres.emplace("jazz", 1.0);
+    std::vector<TrackScorer::Candidate> pool;
     for (int i = 0; i < 12; ++i) {
         TrackScorer::Candidate candidate;
-        candidate.path = QString::number(i);
-        candidate.songKey = i == 11 ? QStringLiteral("0") : candidate.path;
-        candidate.artistFolded = QString::number(i % 4);
-        candidate.albumKey = QString::number(i % 2);
-        candidate.genresFolded = {QStringLiteral("jazz")};
-        pool.append(candidate);
+        candidate.path = std::to_string(i);
+        candidate.songKey = i == 11 ? "0" : candidate.path;
+        candidate.artistFolded = std::to_string(i % 4);
+        candidate.albumKey = std::to_string(i % 2);
+        candidate.genresFolded = {"jazz"};
+        pool.push_back(std::move(candidate));
     }
     pool = RadioFilters::excludeFlaggedCandidates(pool, {"7"});
     std::mt19937_64 rng(77);
     RadioSession session(pool, {}, {}, 30, 100, &rng);
-    session.setTasteProfile(QStringLiteral("Snapshot seed"), profile);
+    session.setTasteProfile("Snapshot seed", profile);
     auto copy = session;
-    const auto resolve = [](const QString &path) { Track track; track.path = path; return track; };
+    const auto resolve = [](const std::string &path) { Track track; track.path = path; return track; };
     const auto picks = copy.nextTracks(12, {"0"}, resolve);
     QVERIFY(picks.size() <= 6);
-    QMap<QString, int> albums;
-    for (int i = 0; i < picks.size(); ++i) {
+    std::map<std::string, int> albums;
+    for (std::size_t i = 0; i < picks.size(); ++i) {
         const auto candidate = *std::find_if(pool.begin(), pool.end(), [&](const auto &row) { return row.path == picks[i].path; });
-        QVERIFY(candidate.path != QLatin1String("0") && candidate.path != QLatin1String("11")
-            && candidate.path != QLatin1String("7"));
+        QVERIFY(candidate.path != "0" && candidate.path != "11"
+            && candidate.path != "7");
         QVERIFY(++albums[candidate.albumKey] <= 3);
-        for (int previous = std::max(0, i - 3); previous < i; ++previous) {
+        for (std::size_t previous = i > 3 ? i - 3 : 0; previous < i; ++previous) {
             const auto prior = std::find_if(pool.begin(), pool.end(), [&](const auto &row) { return row.path == picks[previous].path; });
             QVERIFY(prior->artistFolded != candidate.artistFolded);
         }
@@ -928,14 +943,14 @@ void TasteProfileTest::constraintsAndSessionSnapshots()
     QCOMPARE(restored.tasteProfileName(), session.tasteProfileName());
     QCOMPARE(restored.tasteProfileBytes(), session.tasteProfileBytes());
     const auto restoredPicks = restored.nextTracks(1, {}, resolve);
-    QCOMPARE(restoredPicks.size(), 1);
-    QVERIFY(restored.reasonFor(restoredPicks[0].path).contains(QStringLiteral("Snapshot seed")));
+    QCOMPARE(restoredPicks.size(), std::size_t{1});
+    QVERIFY(restored.reasonFor(restoredPicks[0].path).contains("Snapshot seed"));
     auto oldState = session.constraintState();
     oldState.erase("tasteSeed");
     RadioSession oldSession(pool, {}, {}, 30, 100, &rng);
     oldSession.restoreConstraintState(oldState);
-    QVERIFY(oldSession.tasteProfileName().isEmpty());
-    QCOMPARE(oldSession.nextTracks(1, {}, resolve).size(), 1);
+    QVERIFY(oldSession.tasteProfileName().empty());
+    QCOMPARE(oldSession.nextTracks(1, {}, resolve).size(), std::size_t{1});
 }
 
 QTEST_GUILESS_MAIN(TasteProfileTest)

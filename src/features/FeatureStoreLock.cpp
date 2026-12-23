@@ -9,8 +9,8 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
-#include <filesystem>
 #include <fcntl.h>
+#include <filesystem>
 #include <limits.h>
 #include <signal.h>
 #include <string>
@@ -181,14 +181,13 @@ bool writeAll(int fd, std::string_view data) noexcept
 
 } // namespace
 
-QString identity(const QString &storePath)
+std::string identity(const std::string &storePath)
 {
-    const QByteArray utf8 = storePath.toUtf8();
-    if (utf8.isEmpty()) {
+    if (storePath.empty()) {
         return {};
     }
 
-    std::string input(utf8.constData(), static_cast<std::size_t>(utf8.size()));
+    std::string input = storePath;
     if (input.front() != '/') {
         std::error_code ec;
         const std::filesystem::path cwd = std::filesystem::current_path(ec);
@@ -243,30 +242,28 @@ QString identity(const QString &storePath)
             pending.push_front(std::move(*it));
         }
     }
-    return QString::fromUtf8(resolved.data(), static_cast<qsizetype>(resolved.size()));
+    return resolved;
 }
 
-QString lockPath(const QString &storePath)
+std::string lockPath(const std::string &storePath)
 {
-    const QString store = identity(storePath);
-    return store.isEmpty() ? QString() : store + QStringLiteral(".lock");
+    const std::string store = identity(storePath);
+    return store.empty() ? std::string{} : store + ".lock";
 }
 
-bool prepareDirectory(const QString &storePath)
+bool prepareDirectory(const std::string &storePath)
 {
-    const QString store = identity(storePath);
-    if (store.isEmpty()) {
+    const std::string store = identity(storePath);
+    if (store.empty()) {
         return false;
     }
-    const QByteArray utf8 = store.toUtf8();
-    const std::string directory = parentOf(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())));
+    const std::string directory = parentOf(store);
     return muzaiten::native::ensureDir(std::filesystem::path(directory)).has_value();
 }
 
-FileLock::FileLock(const QString &path)
+FileLock::FileLock(const std::string &path)
+    : m_path(path)
 {
-    const QByteArray utf8 = path.toUtf8();
-    m_path.assign(utf8.constData(), static_cast<std::size_t>(utf8.size()));
 }
 
 FileLock::~FileLock()
@@ -410,19 +407,19 @@ void FileLock::unlock() noexcept
     m_ino = 0;
 }
 
-QString FileLock::errorString() const
+std::string FileLock::errorString() const
 {
     switch (m_error) {
     case Error::None:
-        return QStringLiteral("none");
+        return "none";
     case Error::LockFailed:
-        return QStringLiteral("lock held by another process");
+        return "lock held by another process";
     case Error::PermissionError:
-        return QStringLiteral("permission denied");
+        return "permission denied";
     case Error::UnknownError:
-        return QStringLiteral("unknown lock error");
+        return "unknown lock error";
     }
-    return QStringLiteral("unknown lock error");
+    return "unknown lock error";
 }
 
 } // namespace FeatureStoreLock

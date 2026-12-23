@@ -2,35 +2,33 @@
 
 #include "musicdata/ReaderRules.h"
 
+#include <optional>
+#include <utility>
+
 namespace RadioHistory {
 using namespace muzaiten::musicdata;
 using muzaiten::native::Json;
 
 namespace {
-QString text(const Value &value, std::string_view key)
+
+std::string text(const Value &value, std::string_view key)
 {
-    const auto found = textMember(value, key);
-    return QString::fromUtf8(found.data(), found.size());
+    return std::string(textMember(value, key));
 }
 
-QString qstr(std::string_view sv)
-{
-    return QString::fromUtf8(sv.data(), static_cast<qsizetype>(sv.size()));
-}
-
-qint64 number(const Value &value, std::string_view key)
+std::int64_t number(const Value &value, std::string_view key)
 {
     const auto *item = get<std::uint64_t>(member(value, key));
-    return item && std::in_range<qint64>(*item) ? static_cast<qint64>(*item) : 0;
+    return item && std::in_range<std::int64_t>(*item) ? static_cast<std::int64_t>(*item) : 0;
 }
-}
+
+} // namespace
 
 CoreResult<void> visitRuntime(const HistoryStore &history, std::string_view kind,
     const std::function<void(const Json &)> &visit)
 {
-    return history.visitRuntimeRecords(kind, [&](QByteArrayView bytes) {
-        auto parsed = muzaiten::native::parseJson(
-            std::string_view(bytes.data(), static_cast<std::size_t>(bytes.size())));
+    return history.visitRuntimeRecords(kind, [&](std::string_view bytes) {
+        auto parsed = muzaiten::native::parseJson(bytes);
         if (parsed && parsed->is_object()) {
             visit(*parsed);
         }
@@ -41,12 +39,12 @@ CoreResult<void> visitPlays(const HistoryStore &history, const std::function<voi
 {
     const auto native = visitRuntime(history, "play-event/1", [&](const Json &body) {
         const Json *track = muzaiten::native::getObject(body, "track");
-        const auto trackField = [&](std::string_view key) -> QString {
-            return track ? qstr(muzaiten::native::getString(*track, key)) : QString{};
+        const auto trackField = [&](std::string_view key) -> std::string {
+            return track ? muzaiten::native::getString(*track, key) : std::string{};
         };
         visit({trackField("path"), trackField("file"), trackField("recording"),
-            qstr(muzaiten::native::getString(body, "outcome")),
-            qstr(muzaiten::native::getString(body, "source")),
+            muzaiten::native::getString(body, "outcome"),
+            muzaiten::native::getString(body, "source"),
             muzaiten::native::getInt64(body, "started_at", 0),
             muzaiten::native::getInt64(body, "played_ms", 0),
             muzaiten::native::getInt64(body, "duration_ms", 0)});
@@ -67,7 +65,7 @@ CoreResult<void> visitPlays(const HistoryStore &history, const std::function<voi
         if (!*listen || (*listen)->kind != "listen") return;
         const auto parent = decodeRecord((*listen)->body);
         const auto *source = member(parent, "source");
-        Play play{text(*columns, "track_path"), source ? text(*source, "file") : QString{},
+        Play play{text(*columns, "track_path"), source ? text(*source, "file") : std::string{},
             text(parent, "recording"), text(*columns, "outcome"), text(*columns, "source"),
             number(*columns, "started_at"), number(*columns, "played_ms"), number(*columns, "duration_ms")};
         const auto playback = history.evidenceFor(textMember(parent, "id"), "playback/1", 1);
@@ -90,4 +88,5 @@ CoreResult<void> visitPlays(const HistoryStore &history, const std::function<voi
     if (failure) return std::unexpected(*failure);
     return {};
 }
-}
+
+} // namespace RadioHistory

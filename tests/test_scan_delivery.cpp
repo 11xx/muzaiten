@@ -17,7 +17,7 @@
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "db/SettingsStore.h"
-#include "db/SqlUtilQt.h"
+#include "TestSqlUtilQt.h"
 #include "FingerprintCursorFixture.h"
 #include "player/PlayerCore.h"
 #include "native/EventLoop.h"
@@ -203,8 +203,8 @@ void ScanDeliveryTest::scanKeepsTheRuntimeSelection()
     QVERIFY(QDir().mkpath(sibling));
     const QString siblingFile = QDir(sibling).filePath(QStringLiteral("library.sqlite"));
     {
-        Database sentinel(QStringLiteral("scan-generation-sentinel"));
-        QVERIFY2(sentinel.open(siblingFile), qPrintable(sentinel.lastError()));
+        Database sentinel("scan-generation-sentinel");
+        QVERIFY2(sentinel.open(siblingFile.toStdString()), sentinel.lastError().c_str());
     }
     QFile sentinel(siblingFile);
     QVERIFY(sentinel.open(QIODevice::ReadOnly));
@@ -225,7 +225,7 @@ void ScanDeliveryTest::scanKeepsTheRuntimeSelection()
     const auto outcome = finished.first().first().value<ScanOutcome>();
     QVERIFY2(outcome.error.isEmpty(), qPrintable(outcome.error));
     QVERIFY(!outcome.canceled);
-    QCOMPARE(m_core->database()->trackForPath(paths.first()).path, paths.first());
+    QCOMPARE(m_core->database()->trackForPath(paths.first().toStdString()).path, paths.first().toStdString());
     QCOMPARE(QDir(sibling).entryList(QDir::Files), entries);
     QVERIFY(sentinel.open(QIODevice::ReadOnly));
     QCOMPARE(sentinel.readAll(), before);
@@ -240,10 +240,10 @@ Track ScanDeliveryTest::knownTrack(const QString &path, qint64 size) const
 {
     const QFileInfo info(path);
     Track track;
-    track.path = path;
-    track.parentDir = info.absolutePath();
-    track.filename = info.fileName();
-    track.title = info.completeBaseName();
+    track.path = path.toStdString();
+    track.parentDir = info.absolutePath().toStdString();
+    track.filename = info.fileName().toStdString();
+    track.title = info.completeBaseName().toStdString();
     track.fileSize = size;
     track.fileMtime = info.exists() ? info.lastModified().toSecsSinceEpoch() : 1;
     return track;
@@ -262,14 +262,14 @@ void ScanDeliveryTest::tagBatchFailureStopsScanOnce()
     QVERIFY(database->beginTransaction());
     for (const QString &path : paths) {
         // Known and scanned with a stale size, so the scan re-reads every file.
-        QVERIFY2(database->upsertTrack(knownTrack(path, -1)), qPrintable(database->lastError()));
+        QVERIFY2(database->upsertTrack(knownTrack(path, -1)), database->lastError().c_str());
     }
     const QString absent = root + QStringLiteral("/Artist/Album/absent.wav");
     QVERIFY(database->upsertTrack(knownTrack(absent, 1)));
     QVERIFY(database->commitTransaction());
     ScanRoot scanRoot;
-    scanRoot.name = QStringLiteral("Music");
-    scanRoot.path = root;
+    scanRoot.name = "Music";
+    scanRoot.path = root.toStdString();
     QVERIFY(database->saveScanRoot(scanRoot));
     startObserver(true);
 
@@ -278,15 +278,16 @@ void ScanDeliveryTest::tagBatchFailureStopsScanOnce()
         "CREATE TRIGGER fail_tag_batches BEFORE UPDATE ON tracks "
         "BEGIN SELECT RAISE(ABORT, 'injected tag batch failure'); END").has_value());
 
-    submitRoots(database->enabledScanRoots());
+    const auto enabled = database->enabledScanRoots();
+    submitRoots(QVector<ScanRoot>(enabled.begin(), enabled.end()));
     QVERIFY(m_service->m_scanRun > 0);
     QTRY_VERIFY_WITH_TIMEOUT(!m_service->m_scanActive, 20000);
     QVERIFY(m_runtime->drain());
 
     QCOMPARE(m_outcomes.size(), 1);
     QVERIFY(m_outcomes.first().error.contains(QStringLiteral("injected tag batch failure")));
-    QVERIFY(database->scanRoots().value(0).lastError.contains(QStringLiteral("injected tag batch failure")));
-    QVERIFY(!database->trackForPath(absent).missing);
+    QVERIFY(database->scanRoots().at(0).lastError.find("injected tag batch failure") != std::string::npos);
+    QVERIFY(!database->trackForPath(absent.toStdString()).missing);
     {
         auto count = libraryConnection().prepare("SELECT COUNT(*) FROM tracks WHERE file_size = -1");
         QVERIFY(count.has_value());
@@ -296,9 +297,9 @@ void ScanDeliveryTest::tagBatchFailureStopsScanOnce()
     }
 
     QVERIFY(libraryConnection().exec("DROP TRIGGER fail_tag_batches").has_value());
-    QVERIFY2(database->beginTransaction(), qPrintable(database->lastError()));
+    QVERIFY2(database->beginTransaction(), database->lastError().c_str());
     QVERIFY(database->upsertTrack(knownTrack(paths.first(), 2)));
-    QVERIFY2(database->commitTransaction(), qPrintable(database->lastError()));
+    QVERIFY2(database->commitTransaction(), database->lastError().c_str());
 }
 
 // Claim: a background fill whose batch cannot be committed stops after one
@@ -310,10 +311,10 @@ void ScanDeliveryTest::fillFailureStopsFillOnce()
     const QString root = m_state->filePath(QStringLiteral("Music"));
     const QStringList paths = writeAlbum(root, 300);
     QCOMPARE(paths.size(), 300);
-    QVector<Track> placeholders;
-    for (const QString &path : paths) placeholders.append(knownTrack(path, QFileInfo(path).size()));
+    std::vector<Track> placeholders;
+    for (const QString &path : paths) placeholders.push_back(knownTrack(path, QFileInfo(path).size()));
     Database *database = m_core->database();
-    QVERIFY2(database->insertEnumeratedPlaceholders(placeholders), qPrintable(database->lastError()));
+    QVERIFY2(database->insertEnumeratedPlaceholders(placeholders), database->lastError().c_str());
     QCOMPARE(database->enumeratedOnlyCount(), 300);
     QVERIFY(libraryConnection().exec(
         "CREATE TRIGGER fail_fill BEFORE UPDATE ON tracks "
@@ -324,7 +325,7 @@ void ScanDeliveryTest::fillFailureStopsFillOnce()
     });
     ScanRoot queued;
     queued.id = 7;
-    queued.path = root;
+    queued.path = root.toStdString();
     m_service->m_pendingRoots = {queued};
     startObserver(false);
     QTRY_VERIFY_WITH_TIMEOUT(fills == 1 && !m_service->m_fillActive, 20000);
@@ -341,8 +342,8 @@ void ScanDeliveryTest::fillFailureStopsFillOnce()
     QCOMPARE(m_service->m_pendingRoots.size(), 1);
     QCOMPARE(m_service->m_pendingRoots.first().id, 7);
     QVERIFY(libraryConnection().exec("DROP TRIGGER fail_fill").has_value());
-    QVERIFY2(database->beginTransaction(), qPrintable(database->lastError()));
-    QVERIFY2(database->commitTransaction(), qPrintable(database->lastError()));
+    QVERIFY2(database->beginTransaction(), database->lastError().c_str());
+    QVERIFY2(database->commitTransaction(), database->lastError().c_str());
 }
 
 // Claim: fingerprints are read over the scan worker's own connection. Rejects
@@ -356,7 +357,7 @@ void ScanDeliveryTest::fingerprintsAreReadOffTheWindowConnection()
     Database *database = m_core->database();
     QVERIFY(database->beginTransaction());
     for (const QString &path : paths) {
-        QVERIFY2(database->upsertTrack(knownTrack(path, QFileInfo(path).size())), qPrintable(database->lastError()));
+        QVERIFY2(database->upsertTrack(knownTrack(path, QFileInfo(path).size())), database->lastError().c_str());
     }
     QVERIFY(database->commitTransaction());
     startObserver(true);
@@ -388,7 +389,8 @@ void ScanDeliveryTest::cancelDuringFingerprintReadStartsNothing()
         m_service->m_scan->m_options.loadFingerprints = [load = std::move(load), gate, entered]() {
             entered->store(true);
             if (!gate->tryAcquire(1, 10000))
-                return std::expected<QHash<QString, TrackFingerprint>, QString>(std::unexpected(QStringLiteral("Fingerprint fixture gate timed out")));
+                return std::expected<std::unordered_map<std::string, TrackFingerprint>, std::string>(
+                    std::unexpected(std::string("Fingerprint fixture gate timed out")));
             return load();
         };
     });
@@ -432,8 +434,8 @@ void ScanDeliveryTest::scanWritesNeverRunOnTheWindowConnection()
     QVERIFY(database->upsertTrack(knownTrack(gone, 1)));
     QVERIFY(database->commitTransaction());
     ScanRoot scanRoot;
-    scanRoot.name = QStringLiteral("Music");
-    scanRoot.path = root;
+    scanRoot.name = "Music";
+    scanRoot.path = root.toStdString();
     QVERIFY(database->saveScanRoot(scanRoot));
     startObserver(false);
 
@@ -446,7 +448,8 @@ void ScanDeliveryTest::scanWritesNeverRunOnTheWindowConnection()
         QVERIFY2(res.has_value(), res.error().c_str());
     }
 
-    submitRoots(database->enabledScanRoots());
+    const auto enabled = database->enabledScanRoots();
+    submitRoots(QVector<ScanRoot>(enabled.begin(), enabled.end()));
     QVERIFY(m_service->m_scanRun > 0);
     QTRY_VERIFY_WITH_TIMEOUT(std::ranges::any_of(m_outcomes, [](const ScanOutcome &o) {
         return o.drained || !o.error.isEmpty();
@@ -462,10 +465,10 @@ void ScanDeliveryTest::scanWritesNeverRunOnTheWindowConnection()
     QCOMPARE(database->enumeratedOnlyCount(), 0);
     QCOMPARE(countTracks(QStringLiteral("metadata_scanned = 1 AND missing = 0")), 603);
     QCOMPARE(countTracks(QStringLiteral("file_size = -1")), 0);
-    QCOMPARE(database->missingTrackPaths(), QStringList{gone});
-    const ScanRoot stamped = database->scanRoots().value(0);
-    QVERIFY(stamped.lastError.isEmpty());
-    QVERIFY(!stamped.lastScannedAt.isEmpty());
+    QCOMPARE(database->missingTrackPaths(), (std::vector<std::string>{gone.toStdString()}));
+    const ScanRoot stamped = database->scanRoots().at(0);
+    QVERIFY(stamped.lastError.empty());
+    QVERIFY(!stamped.lastScannedAt.empty());
 }
 
 // Claim: an independent caller's rating edit while a scan commits, whose
@@ -497,10 +500,10 @@ void ScanDeliveryTest::windowWriteDuringScanIsKeptAndScanCompletes()
     auto busyConn = m_service->busyChanged.connectScoped([&](bool active) {
         if (!active || !m_service->m_scan) return;
         m_service->m_scan->enumeratedReady.connect(
-                [placeholdersSubmitted](const QVector<Track> &) { placeholdersSubmitted->store(true); });
+                [placeholdersSubmitted](const std::vector<Track> &) { placeholdersSubmitted->store(true); });
         m_service->m_scan->progress.connect(
-                [tagGate, reading](qint64, qint64, qint64, const QString &phase) {
-            if (phase == QStringLiteral("reading") && !reading->exchange(true)) tagGate->tryAcquire(1, 10000);
+                [tagGate, reading](std::int64_t, std::int64_t, std::int64_t, const std::string &phase) {
+            if (phase == "reading" && !reading->exchange(true)) tagGate->tryAcquire(1, 10000);
         });
     });
     bool heldForTags = false;
@@ -510,10 +513,10 @@ void ScanDeliveryTest::windowWriteDuringScanIsKeptAndScanCompletes()
         if (heldForTags || progress.phase != QStringLiteral("reading")) return;
         heldForTags = true;
         transactionOpen = database->beginTransaction();
-        if (!transactionOpen || !database->setUserTrackRating(known.last(), 70)) lockErrors.append(database->lastError());
+        if (!transactionOpen || !database->setUserTrackRating(known.last().toStdString(), 70)) lockErrors.append(QString::fromStdString(database->lastError()));
         tagGate->release();
         QTimer::singleShot(300, &observations, [&] {
-            if (!database->commitTransaction()) lockErrors.append(database->lastError());
+            if (!database->commitTransaction()) lockErrors.append(QString::fromStdString(database->lastError()));
             else transactionOpen = false;
             committedForTags = true;
         });
@@ -522,19 +525,19 @@ void ScanDeliveryTest::windowWriteDuringScanIsKeptAndScanCompletes()
     // first placeholder submission proves its ingestion write is queued.
     QVERIFY(database->beginTransaction());
     transactionOpen = true;
-    QVERIFY2(database->setUserTrackRating(known.first(), 60), qPrintable(database->lastError()));
+    QVERIFY2(database->setUserTrackRating(known.first().toStdString(), 60), database->lastError().c_str());
     submitScan(root);
     QVERIFY(m_service->m_scanRun > 0);
     QTRY_VERIFY(placeholdersSubmitted->load());
-    for (const QString &path : known) QVERIFY2(database->setUserTrackRating(path, 60), qPrintable(database->lastError()));
-    QVERIFY2(database->commitTransaction(), qPrintable(database->lastError()));
+    for (const QString &path : known) QVERIFY2(database->setUserTrackRating(path.toStdString(), 60), database->lastError().c_str());
+    QVERIFY2(database->commitTransaction(), database->lastError().c_str());
     transactionOpen = false;
 
     int next = 0;
     QStringList rejected;
     QTimer edits;
     connect(&edits, &QTimer::timeout, &observations, [&] {
-        if (next < known.size() && !database->setUserTrackRating(known.at(next++), 80)) rejected.append(database->lastError());
+        if (next < known.size() && !database->setUserTrackRating(known.at(next++).toStdString(), 80)) rejected.append(QString::fromStdString(database->lastError()));
     });
     edits.start(2);
     QTRY_VERIFY_WITH_TIMEOUT(!m_service->m_scanActive, 30000);
@@ -560,7 +563,7 @@ void ScanDeliveryTest::windowWriteDuringScanIsKeptAndScanCompletes()
         QCOMPARE(ratings->columnInt(0), 600);
         QVERIFY(ratings->columnInt(1) >= 60);
     }
-    QVERIFY(database->trackRatingSnapshot(known.first()).hasUserRating);
+    QVERIFY(database->trackRatingSnapshot(known.first().toStdString()).hasUserRating);
 }
 
 // Regression guard: a scan canceled after its first committed placeholder
@@ -575,8 +578,8 @@ void ScanDeliveryTest::cancelMarksNothingMissing()
     const QString gone = root + QStringLiteral("/Artist/Album/gone.wav");
     QVERIFY(database->upsertTrack(knownTrack(gone, 1)));
     ScanRoot scanRoot;
-    scanRoot.name = QStringLiteral("Music");
-    scanRoot.path = root;
+    scanRoot.name = "Music";
+    scanRoot.path = root.toStdString();
     QVERIFY(database->saveScanRoot(scanRoot));
     startObserver(true);
     auto gate = std::make_shared<QSemaphore>();
@@ -586,26 +589,27 @@ void ScanDeliveryTest::cancelMarksNothingMissing()
     auto busyConn = m_service->busyChanged.connectScoped([&](bool active) {
         if (!active || !m_service->m_scan) return;
         m_service->m_scan->enumeratedReady.connect(
-                [gate, first](const QVector<Track> &) {
+                [gate, first](const std::vector<Track> &) {
             if (first->exchange(false)) gate->tryAcquire(1, 10000);
         });
     });
-    auto placeConn = m_service->m_store->placeholdersCommitted.connectScoped([this, gate, tok = observations.token()](quint64, qsizetype) {
+    auto placeConn = m_service->m_store->placeholdersCommitted.connectScoped([this, gate, tok = observations.token()](std::uint64_t, std::size_t) {
         m_runtime->client().post([](AppCore &core) { core.scanService()->cancel(); });
         m_runtime->client().barrier(tok, [gate] { gate->release(); });
     });
-    submitRoots(database->enabledScanRoots());
+    const auto enabled = database->enabledScanRoots();
+    submitRoots(QVector<ScanRoot>(enabled.begin(), enabled.end()));
     QTRY_VERIFY_WITH_TIMEOUT(!m_service->m_scanActive, 20000);
     QVERIFY(m_runtime->drain());
     QCOMPARE(m_outcomes.size(), 1);
     QVERIFY2(m_outcomes.first().error.isEmpty(), qPrintable(m_outcomes.first().error));
     QVERIFY(m_outcomes.first().canceled);
-    QVERIFY(!database->trackForPath(gone).missing);
+    QVERIFY(!database->trackForPath(gone.toStdString()).missing);
     QCOMPARE(countTracks(QStringLiteral("missing <> 0")), 0);
     const int committed = database->enumeratedOnlyCount();
     QVERIFY2(committed >= 512 && committed < 2048, qPrintable(QString::number(committed)));
     QCOMPARE(committed % 512, 0);
-    QCOMPARE(database->scanRoots().value(0).lastError, QStringLiteral("Canceled"));
+    QCOMPARE(database->scanRoots().at(0).lastError, std::string("Canceled"));
 }
 
 // Claim: when the frontend hears of a commit, an independent connection sees
@@ -623,14 +627,14 @@ void ScanDeliveryTest::viewsReceiveCommittedRows()
     for (const QString &path : changed) QVERIFY(database->upsertTrack(knownTrack(path, -1)));
     QVERIFY(database->commitTransaction());
     startObserver(true);
-    Track queued = database->trackForPath(changed.first());
-    queued.title = QStringLiteral("Stale queued title");
+    Track queued = database->trackForPath(changed.first().toStdString());
+    queued.title = "Stale queued title";
     auto *player = m_runtime->client().player();
     player->appendTracks({queued});
 
     QVERIFY(m_runtime->drain());
-    QTRY_COMPARE(player->queue().size(), 1);
-    QCOMPARE(player->queue().first().title, QStringLiteral("Stale queued title"));
+    QTRY_COMPARE(player->queue().size(), std::size_t(1));
+    QCOMPARE(player->queue().front().title, std::string("Stale queued title"));
     ScanStore *store = m_service->m_store.get();
     qsizetype committed = 0;
     QStringList seen;
@@ -638,14 +642,14 @@ void ScanDeliveryTest::viewsReceiveCommittedRows()
     auto libConn = m_runtime->client().libraryChanged.connectScoped([&] { ++libraryNotifications; });
     auto *obsLoop = &muzaiten::native::EventLoop::requireCurrent();
     muzaiten::native::AliveGuard obsAlive;
-    auto pConn = store->placeholdersCommitted.connectScoped(obsAlive.token(), [&, obsLoop, tok = obsAlive.token()](quint64, qsizetype rows) {
+    auto pConn = store->placeholdersCommitted.connectScoped(obsAlive.token(), [&, obsLoop, tok = obsAlive.token()](std::uint64_t, std::size_t rows) {
         muzaiten::native::postGuarded(*obsLoop, tok, [&, rows]() {
-            committed += rows;
+            committed += static_cast<qsizetype>(rows);
             seen.append(QStringLiteral("placeholders %1 visible %2")
                             .arg(committed).arg(countTracks(QStringLiteral("metadata_scanned = 0")) >= committed));
         });
     });
-    auto tConn = store->tracksCommitted.connectScoped(obsAlive.token(), [&, obsLoop, tok = obsAlive.token()](quint64, const QVector<Track> &tracks) {
+    auto tConn = store->tracksCommitted.connectScoped(obsAlive.token(), [&, obsLoop, tok = obsAlive.token()](std::uint64_t, const std::vector<Track> &tracks) {
         muzaiten::native::postGuarded(*obsLoop, tok, [&, sz = tracks.size()]() {
             seen.append(QStringLiteral("tracks %1 visible %2")
                             .arg(sz).arg(countTracks(QStringLiteral("file_size <> -1 AND metadata_scanned = 1"))));
@@ -662,8 +666,8 @@ void ScanDeliveryTest::viewsReceiveCommittedRows()
         QStringLiteral("tracks 3 visible 3"),
     }));
     QVERIFY(libraryNotifications >= 4);
-    QTRY_VERIFY(player->queue().first().title != QStringLiteral("Stale queued title"));
-    QCOMPARE(player->queue().first().path, changed.first());
+    QTRY_VERIFY(player->queue().front().title != "Stale queued title");
+    QCOMPARE(player->queue().front().path, changed.first().toStdString());
 }
 
 // The normal runtime retains file IDs, archived tags and separate playlist
@@ -684,8 +688,8 @@ void ScanDeliveryTest::returnRestoresOnlyScanMarkedOccurrences()
     auto &playlists = *m_core->playlistDatabase();
     QVERIFY(db.upsertTrack(knownTrack(sibling, 1)));
     QVERIFY(db.upsertTrack(knownTrack(differentCase, 1)));
-    QVERIFY(db.saveScanRoot(ScanRoot{.path = root}));
-    const int rootId = db.scanRoots().first().id;
+    QVERIFY(db.saveScanRoot(ScanRoot{.path = root.toStdString()}));
+    const int rootId = db.scanRoots().front().id;
 
     muzaiten::test::NativeSignalSpy finished(m_service->finished);
     const auto scan = [&] {
@@ -699,24 +703,24 @@ void ScanDeliveryTest::returnRestoresOnlyScanMarkedOccurrences()
     QCOMPARE(finished.size(), 2);
     QCOMPARE(db.enumeratedOnlyCount(), 0);
     QVERIFY(finished.last().first().value<ScanOutcome>().drained);
-    const Track stored = db.trackForPath(target);
-    QVERIFY(!stored.path.isEmpty());
-    QCOMPARE(stored.scanError, QString());
-    QVERIFY(db.setUserTrackRating(target, 90));
-    const qint64 playlist = playlists.createPlaylist(QStringLiteral("Repeated tracks"));
-    const PlaylistItem repeat{.trackPath = target, .titleSnapshot = stored.title};
-    const PlaylistItem unrelated{.trackPath = other};
+    const Track stored = db.trackForPath(target.toStdString());
+    QVERIFY(!stored.path.empty());
+    QCOMPARE(stored.scanError, std::string());
+    QVERIFY(db.setUserTrackRating(target.toStdString(), 90));
+    const qint64 playlist = playlists.createPlaylist("Repeated tracks");
+    const PlaylistItem repeat{.trackPath = target.toStdString(), .titleSnapshot = stored.title};
+    const PlaylistItem unrelated{.trackPath = other.toStdString()};
     PlaylistItem intentionallyMissing = repeat;
     intentionallyMissing.status = PlaylistItemStatus::Missing;
     PlaylistItem unresolved = repeat;
     unresolved.status = PlaylistItemStatus::MultiMatch;
     const auto ids = playlists.appendItems(playlist, {repeat, unrelated, repeat, intentionallyMissing, unresolved});
-    QCOMPARE(ids.size(), 5);
-    Track queued = db.trackForPath(target);
-    queued.title = QStringLiteral("Retained queue title");
-    m_core->player()->appendTracks({queued, db.trackForPath(other), queued});
+    QCOMPARE(ids.size(), std::size_t(5));
+    Track queued = db.trackForPath(target.toStdString());
+    queued.title = "Retained queue title";
+    m_core->player()->appendTracks({queued, db.trackForPath(other.toStdString()), queued});
     auto *player = m_runtime->client().player();
-    QTRY_COMPARE(player->queue().size(), 3);
+    QTRY_COMPARE(player->queue().size(), std::size_t(3));
 
     const auto raw = [&] {
         auto query = libraryConnection().prepare(
@@ -727,8 +731,8 @@ void ScanDeliveryTest::returnRestoresOnlyScanMarkedOccurrences()
         auto row = query->step();
         if (!row || !*row) return QVariantList{};
         return QVariantList{QVariant::fromValue<qint64>(query->columnInt64(0)),
-                            SqlUtil::columnBytes(*query, 1),
-                            SqlUtil::columnString(*query, 2)};
+                            SqlUtil::columnBytesQt(*query, 1),
+                            SqlUtil::columnStringQt(*query, 2)};
     };
     const auto original = raw();
     QCOMPARE(original.size(), 3);
@@ -745,7 +749,7 @@ void ScanDeliveryTest::returnRestoresOnlyScanMarkedOccurrences()
         while (true) {
             auto r = query->step();
             if (!r || !*r) break;
-            rows.append(SqlUtil::columnString(*query, 0));
+            rows.append(SqlUtil::columnStringQt(*query, 0));
         }
         return rows;
     };
@@ -755,19 +759,19 @@ void ScanDeliveryTest::returnRestoresOnlyScanMarkedOccurrences()
     auto tagsConn = m_service->tracksCommitted.connectScoped([&](const QVector<Track> &) { receipts.append(QStringLiteral("tags")); });
     auto missingConn = m_service->tracksMarkedMissing.connectScoped([&](const QStringList &paths) {
         QCOMPARE(paths, QStringList{target});
-        QVERIFY(db.trackForPath(target).missing);
-        QCOMPARE(playlists.items(playlist).first().status, PlaylistItemStatus::Missing);
+        QVERIFY(db.trackForPath(target.toStdString()).missing);
+        QCOMPARE(playlists.items(playlist).front().status, PlaylistItemStatus::Missing);
         receipts.append(QStringLiteral("missing"));
     });
     auto presentConn = m_service->tracksMarkedPresent.connectScoped([&](const QStringList &paths) {
         QCOMPARE(paths, QStringList{target});
-        QVERIFY(!db.trackForPath(target).missing);
-        QCOMPARE(playlists.items(playlist).first().status, PlaylistItemStatus::Matched);
+        QVERIFY(!db.trackForPath(target.toStdString()).missing);
+        QCOMPARE(playlists.items(playlist).front().status, PlaylistItemStatus::Matched);
         receipts.append(QStringLiteral("present"));
     });
     auto finConn = m_service->finished.connectScoped([&](const ScanOutcome &outcome) {
         if (outcome.enumerationIncomplete) {
-            QVERIFY(!db.scanRoots().first().lastError.isEmpty());
+            QVERIFY(!db.scanRoots().front().lastError.empty());
         }
         receipts.append(QStringLiteral("finished"));
     });
@@ -778,7 +782,7 @@ void ScanDeliveryTest::returnRestoresOnlyScanMarkedOccurrences()
     scan();
     QCOMPARE(receipts, (QStringList{QStringLiteral("missing"), QStringLiteral("finished")}));
     QCOMPARE(writes(), QStringList{QStringLiteral("track")});
-    QCOMPARE(db.missingTrackPaths(), QStringList{target});
+    QCOMPARE(db.missingTrackPaths(), (std::vector<std::string>{target.toStdString()}));
     QCOMPARE(libraryChanges.size(), 2);
     QCOMPARE(playlistChanges.size(), 1);
     QTRY_VERIFY(player->queue().at(0).missing && player->queue().at(2).missing);
@@ -798,17 +802,17 @@ void ScanDeliveryTest::returnRestoresOnlyScanMarkedOccurrences()
     QCOMPARE(raw(), original);
     QCOMPARE(libraryChanges.size(), 2);
     QCOMPARE(playlistChanges.size(), 1);
-    QCOMPARE(db.trackForPath(target).effectiveRating0To100, 90);
-    QCOMPARE(db.tracksForDirectory(root).size(), 1);
-    QCOMPARE(db.tracksForDirectory(subdirectory).size(), 1);
+    QCOMPARE(db.trackForPath(target.toStdString()).effectiveRating0To100, 90);
+    QCOMPARE(db.tracksForDirectory(root.toStdString()).size(), std::size_t(1));
+    QCOMPARE(db.tracksForDirectory(subdirectory.toStdString()).size(), std::size_t(1));
     QTRY_VERIFY(!player->queue().at(0).missing && !player->queue().at(2).missing);
     QCOMPARE(player->queue().at(0).title, queued.title);
-    QCOMPARE(player->queue().at(1).path, other);
+    QCOMPARE(player->queue().at(1).path, other.toStdString());
     const auto rows = playlists.items(playlist);
     QCOMPARE(rows.size(), ids.size());
-    for (qsizetype index = 0; index < ids.size(); ++index) {
+    for (std::size_t index = 0; index < ids.size(); ++index) {
         QCOMPARE(rows.at(index).id, ids.at(index));
-        QCOMPARE(rows.at(index).ordinal, index);
+        QCOMPARE(rows.at(index).ordinal, static_cast<int>(index));
     }
     QCOMPARE(rows.at(0).status, PlaylistItemStatus::Matched);
     QCOMPARE(rows.at(2).status, PlaylistItemStatus::Matched);
@@ -835,7 +839,7 @@ void ScanDeliveryTest::returnRestoresOnlyScanMarkedOccurrences()
     scan();
     QCOMPARE(receipts, QStringList{QStringLiteral("finished")});
     QVERIFY(finished.last().first().value<ScanOutcome>().enumerationIncomplete);
-    QVERIFY(db.missingTrackPaths().isEmpty());
+    QVERIFY(db.missingTrackPaths().empty());
     QVERIFY(writes().isEmpty());
     QVERIFY(QFile::setPermissions(subdirectory, permissions));
 
@@ -848,18 +852,18 @@ void ScanDeliveryTest::returnRestoresOnlyScanMarkedOccurrences()
     QCOMPARE(receipts, QStringList{QStringLiteral("finished")});
     QVERIFY(writes().isEmpty());
     QVERIFY(finished.last().first().value<ScanOutcome>().enumerationIncomplete);
-    QVERIFY(db.scanRoots().first().lastError.contains(QStringLiteral("no audio files")));
-    QVERIFY(db.missingTrackPaths().isEmpty());
-    QCOMPARE(playlists.items(playlist).first().status, PlaylistItemStatus::Matched);
-    QVERIFY(!player->queue().first().missing);
+    QVERIFY(db.scanRoots().front().lastError.find("no audio files") != std::string::npos);
+    QVERIFY(db.missingTrackPaths().empty());
+    QCOMPARE(playlists.items(playlist).front().status, PlaylistItemStatus::Matched);
+    QVERIFY(!player->queue().front().missing);
 
     qInfo("presence stage mount absent");
     QVERIFY(QDir().rmdir(root));
     scan();
     QVERIFY(finished.last().first().value<ScanOutcome>().enumerationIncomplete);
-    QVERIFY(db.scanRoots().first().lastError.contains(QStringLiteral("unavailable")));
+    QVERIFY(db.scanRoots().front().lastError.find("unavailable") != std::string::npos);
     QVERIFY(writes().isEmpty());
-    QVERIFY(db.missingTrackPaths().isEmpty());
+    QVERIFY(db.missingTrackPaths().empty());
 
     qInfo("presence stage prepare changed file");
     QVERIFY(QDir().rename(unmounted, root));
@@ -878,8 +882,8 @@ void ScanDeliveryTest::returnRestoresOnlyScanMarkedOccurrences()
     QCOMPARE(libraryChanges.size(), 2);
     QCOMPARE(playlistChanges.size(), 0);
     QCOMPARE(finished.last().first().value<ScanOutcome>().indexed, 1);
-    QCOMPARE(db.scanRoots().first().id, rootId);
-    QVERIFY(db.scanRoots().first().lastError.isEmpty());
+    QCOMPARE(db.scanRoots().front().id, rootId);
+    QVERIFY(db.scanRoots().front().lastError.empty());
     qInfo("presence stage done");
 }
 
@@ -887,20 +891,21 @@ namespace {
 
 class RecordingScanStore final : public ScanStore {
 public:
-    QVector<ScanRoot> enabledRoots() const override
+    std::vector<ScanRoot> enabledRoots() const override
     {
         ++rootReads;
         return roots;
     }
 
-    QStringList pendingPaths(const QString &directory, int limit) const override
+    std::vector<std::string> pendingPaths(const std::string &directory, int limit) const override
     {
-        pendingReads.append({directory, limit});
-        QStringList paths;
-        for (auto it = rows.cbegin(); it != rows.cend() && paths.size() < limit; ++it) {
+        pendingReads.append({QString::fromStdString(directory), limit});
+        std::vector<std::string> paths;
+        const QString dirQ = QString::fromStdString(directory);
+        for (auto it = rows.cbegin(); it != rows.cend() && static_cast<int>(paths.size()) < limit; ++it) {
             if (!it->metadataScanned && !it->missing
-                && (directory.isEmpty() || QFileInfo(it.key()).absolutePath() == directory)) {
-                paths.append(it.key());
+                && (directory.empty() || QFileInfo(it.key()).absolutePath() == dirQ)) {
+                paths.push_back(it.key().toStdString());
             }
         }
         return paths;
@@ -914,14 +919,14 @@ public:
         });
     }
 
-    std::expected<QHash<QString, TrackFingerprint>, QString> fingerprints(const QString &root) const override
+    std::expected<std::unordered_map<std::string, TrackFingerprint>, std::string> fingerprints(const std::string &root) const override
     {
         ++fingerprintReads;
-        if (refuseRead) return std::unexpected(QStringLiteral("selected reader refused"));
-        QHash<QString, TrackFingerprint> result;
-        const QString prefix = root + QLatin1Char('/');
+        if (refuseRead) return std::unexpected(std::string("selected reader refused"));
+        std::unordered_map<std::string, TrackFingerprint> result;
+        const QString prefix = QString::fromStdString(root) + QLatin1Char('/');
         for (auto it = rows.cbegin(); it != rows.cend(); ++it) {
-            if (it.key().startsWith(prefix)) result.insert(it.key(), it.value());
+            if (it.key().startsWith(prefix)) result.emplace(it.key().toStdString(), it.value());
         }
         return result;
     }
@@ -931,54 +936,54 @@ public:
     void shutdown() override { stoppedState = true; stopped(); }
     bool isStopped() const override { return stoppedState; }
 
-    void submitPlaceholders(const Run &run, QVector<Track> tracks, std::shared_ptr<ScanDelivery> delivery) override
+    void submitPlaceholders(const Run &run, std::vector<Track> tracks, std::shared_ptr<ScanDelivery> delivery) override
     {
         receive(delivery, [this, run, tracks = std::move(tracks)] {
             events.append(QStringLiteral("placeholders"));
             submittedRuns.append(run);
-            for (const auto &track : tracks) rows.insert(track.path, {track.fileMtime, track.fileSize, false});
+            for (const auto &track : tracks) rows.insert(QString::fromStdString(track.path), {track.fileMtime, track.fileSize, false});
             placeholdersCommitted(run.id, tracks.size());
         });
     }
 
-    void submitTracks(const Run &run, QVector<Track> tracks, std::shared_ptr<ScanDelivery> delivery) override
+    void submitTracks(const Run &run, std::vector<Track> tracks, std::shared_ptr<ScanDelivery> delivery) override
     {
         receive(delivery, [this, run, tracks = std::move(tracks)] {
             events.append(QStringLiteral("tags"));
             submittedRuns.append(run);
             for (const auto &track : tracks) {
-                rows.insert(track.path, {track.fileMtime, track.fileSize, true});
-                if (!track.fullMetadataBlob.isEmpty()) ++archivedTags;
+                rows.insert(QString::fromStdString(track.path), {track.fileMtime, track.fileSize, true});
+                if (!track.fullMetadataBlob.empty()) ++archivedTags;
             }
             tracksCommitted(run.id, tracks);
         });
     }
 
-    void submitMissing(const Run &run, QStringList paths, std::shared_ptr<ScanDelivery> delivery) override
+    void submitMissing(const Run &run, std::vector<std::string> paths, std::shared_ptr<ScanDelivery> delivery) override
     {
         receive(delivery, [this, run, paths = std::move(paths)] {
             events.append(QStringLiteral("missing"));
             submittedRuns.append(run);
-            for (const auto &path : paths) rows[path].missing = true;
+            for (const auto &path : paths) rows[QString::fromStdString(path)].missing = true;
             missingCommitted(paths);
         });
     }
 
-    void submitPresent(const Run &run, QStringList paths, std::shared_ptr<ScanDelivery> delivery) override
+    void submitPresent(const Run &run, std::vector<std::string> paths, std::shared_ptr<ScanDelivery> delivery) override
     {
         receive(delivery, [this, run, paths = std::move(paths)] {
             events.append(QStringLiteral("present"));
             submittedRuns.append(run);
-            presenceSizes.append(paths.size());
-            for (const auto &path : paths) rows[path].missing = false;
+            presenceSizes.append(static_cast<qsizetype>(paths.size()));
+            for (const auto &path : paths) rows[QString::fromStdString(path)].missing = false;
             presentCommitted(paths);
         });
     }
 
-    void stampRoot(const Run &run, QString error, ScanRootAvailability) override
+    void stampRoot(const Run &run, std::string error, ScanRootAvailability) override
     {
         events.append(QStringLiteral("stamp"));
-        stamp = error;
+        stamp = QString::fromStdString(error);
         submittedRuns.append(run);
     }
 
@@ -987,7 +992,7 @@ public:
         muzaiten::native::postGuarded(*m_loop, aliveToken(), std::move(done));
     }
 
-    QVector<ScanRoot> roots;
+    std::vector<ScanRoot> roots;
     QHash<QString, TrackFingerprint> rows;
     QStringList events;
     QString stamp;
@@ -1038,12 +1043,13 @@ void ScanDeliveryTest::nestedRootsShareOneScanRegardlessOfOrder()
     const auto sibling = outer + QStringLiteral("-extra");
     QVERIFY(QDir().mkpath(nested));
     QVERIFY(QDir().mkpath(sibling));
-    const QVector<ScanRoot> configured{{.id = 11, .path = outer}, {.id = 12, .path = nested},
-                                       {.id = 13, .path = sibling}};
+    const std::vector<ScanRoot> configured{{.id = 11, .path = outer.toStdString()},
+                                           {.id = 12, .path = nested.toStdString()},
+                                           {.id = 13, .path = sibling.toStdString()}};
     auto selected = std::make_unique<RecordingScanStore>();
     auto &store = *selected;
     for (int index : std::as_const(selection))
-        store.roots.append(configured[index]);
+        store.roots.push_back(configured[index]);
     ScanService service(std::move(selected), *m_core->settings());
     muzaiten::test::NativeSignalSpy finished(service.finished);
     const auto stop = qScopeGuard([&] {
@@ -1090,13 +1096,13 @@ void ScanDeliveryTest::scanAndFillUseTheSelectedStore()
     QCOMPARE(returning.size(), 260);
     const QString empty = m_state->filePath(QStringLiteral("new-empty"));
     QVERIFY(QDir().mkpath(empty));
-    store.roots = {ScanRoot{.id = 42, .path = empty}};
+    store.roots = {ScanRoot{.id = 42, .path = empty.toStdString()}};
     scan();
     QVERIFY(!finished.last().first().value<ScanOutcome>().enumerationIncomplete);
     QCOMPARE(store.events, (QStringList{QStringLiteral("begin"), QStringLiteral("stamp"),
                                         QStringLiteral("finished"), QStringLiteral("end")}));
 
-    store.roots = {ScanRoot{.id = 43, .path = root}};
+    store.roots = {ScanRoot{.id = 43, .path = root.toStdString()}};
     store.events.clear();
     service.scanEnabledSourceDirectories();
     service.ensureDirectoryScanned(priority);
@@ -1111,7 +1117,7 @@ void ScanDeliveryTest::scanAndFillUseTheSelectedStore()
     QVERIFY(store.pendingReads.contains({{}, 512}));
     QVERIFY(store.pendingReads.contains({{}, 1}));
     QVERIFY(store.countReads > 0);
-    QCOMPARE(store.submittedRuns.at(1).rootPath, root);
+    QCOMPARE(store.submittedRuns.at(1).rootPath, root.toStdString());
     QCOMPARE(store.submittedRuns.at(1).rootId, 43);
     QCOMPARE(store.submittedRuns.at(1).kind, ScanStore::Kind::Directory);
     QCOMPARE(store.submittedRuns.at(3).kind, ScanStore::Kind::MetadataFill);
@@ -1171,7 +1177,7 @@ void ScanDeliveryTest::availabilityAndStampRefusalsAreReported()
     QCOMPARE(paths.size(), 2);
     auto &db = *m_core->database();
     for (const auto &path : paths) QVERIFY(db.upsertTrack(knownTrack(path, QFileInfo(path).size())));
-    QVERIFY(db.saveScanRoot(ScanRoot{.path = root}));
+    QVERIFY(db.saveScanRoot(ScanRoot{.path = root.toStdString()}));
     const QString target = paths.first();
     const QString aside = m_state->filePath(QStringLiteral("away.wav"));
     muzaiten::test::NativeSignalSpy finished(m_service->finished);
@@ -1189,23 +1195,23 @@ void ScanDeliveryTest::availabilityAndStampRefusalsAreReported()
     scan();
     QVERIFY(finished.last().first().value<ScanOutcome>().error.contains(QStringLiteral("absence refused")));
     QCOMPARE(missing.size(), 0);
-    QVERIFY(!db.trackForPath(target).missing);
+    QVERIFY(!db.trackForPath(target.toStdString()).missing);
     QVERIFY(libraryConnection().exec("DROP TRIGGER refuse_absence").has_value());
 
     scan();
     QCOMPARE(missing.size(), 1);
-    QVERIFY(db.trackForPath(target).missing);
+    QVERIFY(db.trackForPath(target.toStdString()).missing);
     QVERIFY(QFile::rename(aside, target));
     QVERIFY(libraryConnection().exec("CREATE TRIGGER refuse_presence BEFORE UPDATE OF missing ON tracks "
                                      "WHEN NEW.missing = 0 BEGIN SELECT RAISE(ABORT, 'presence refused'); END").has_value());
     scan();
     QVERIFY(finished.last().first().value<ScanOutcome>().error.contains(QStringLiteral("presence refused")));
     QCOMPARE(present.size(), 0);
-    QVERIFY(db.trackForPath(target).missing);
+    QVERIFY(db.trackForPath(target.toStdString()).missing);
     QVERIFY(libraryConnection().exec("DROP TRIGGER refuse_presence").has_value());
     scan();
     QCOMPARE(present.size(), 1);
-    QVERIFY(!db.trackForPath(target).missing);
+    QVERIFY(!db.trackForPath(target.toStdString()).missing);
 
     QVERIFY(libraryConnection().exec("CREATE TRIGGER refuse_stamp BEFORE UPDATE ON scan_roots "
                                      "BEGIN SELECT RAISE(ABORT, 'stamp refused'); END").has_value());
@@ -1242,21 +1248,21 @@ void ScanDeliveryTest::repairsPlaylistAvailabilityAfterRefusal()
     };
     scan();
     const auto outcome = [&] { return finished.first().first().value<ScanOutcome>(); };
-    const auto stored = db.trackForPath(target);
-    QVERIFY(!stored.path.isEmpty());
+    const auto stored = db.trackForPath(target.toStdString());
+    QVERIFY(!stored.path.empty());
     QCOMPARE(outcome().error, QString());
-    m_core->player()->appendTracks({stored, db.trackForPath(paths.last()), stored});
+    m_core->player()->appendTracks({stored, db.trackForPath(paths.last().toStdString()), stored});
     const auto *player = m_runtime->client().player();
-    QTRY_COMPARE(player->queue().size(), 3);
+    QTRY_COMPARE(player->queue().size(), std::size_t(3));
     tags.clear();
 
-    const auto playlist = playlists.createPlaylist(QStringLiteral("Repeated tracks"));
-    const PlaylistItem repeat{.trackPath = target};
+    const auto playlist = playlists.createPlaylist("Repeated tracks");
+    const PlaylistItem repeat{.trackPath = target.toStdString()};
     const auto ids = playlists.appendItems(playlist, {repeat, repeat, repeat});
-    QCOMPARE(ids.size(), 3);
+    QCOMPARE(ids.size(), std::size_t(3));
 
-    PlaylistDatabase editor(QStringLiteral("lease-playlist-availability"));
-    QVERIFY2(editor.open(m_core->playlistDatabasePath()), qPrintable(editor.lastError()));
+    PlaylistDatabase editor("lease-playlist-availability");
+    QVERIFY2(editor.open(m_core->playlistDatabasePath().toStdString()), editor.lastError().c_str());
     auto faultDb = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(m_core->playlistDatabasePath()));
     QVERIFY(faultDb.has_value());
     const auto faultExec = [&](std::string_view statement) { return faultDb->exec(statement).has_value(); };
@@ -1280,7 +1286,7 @@ void ScanDeliveryTest::repairsPlaylistAvailabilityAfterRefusal()
     QVERIFY(faultExec(refuse));
     scan();
     QVERIFY(outcome().error.contains(QStringLiteral("playlist availability refused")));
-    QVERIFY(db.trackForPath(target).missing);
+    QVERIFY(db.trackForPath(target.toStdString()).missing);
     QCOMPARE(missing.size(), 1);
     QCOMPARE(receipts, onlyFinished);
     QCOMPARE(statuses(), matched);
@@ -1297,7 +1303,7 @@ void ScanDeliveryTest::repairsPlaylistAvailabilityAfterRefusal()
     QVERIFY(faultExec(refuse));
     scan();
     QVERIFY(outcome().error.contains(QStringLiteral("playlist availability refused")));
-    QVERIFY(!db.trackForPath(target).missing);
+    QVERIFY(!db.trackForPath(target.toStdString()).missing);
     QCOMPARE(present.size(), 1);
     QCOMPARE(statuses(), allMissing);
     QCOMPARE(receipts, onlyFinished);
@@ -1305,10 +1311,10 @@ void ScanDeliveryTest::repairsPlaylistAvailabilityAfterRefusal()
 
     QVERIFY(faultExec(accept));
     auto item = playlists.items(playlist).at(0);
-    item.comment = QStringLiteral("Keep the comment on the recovered occurrence");
+    item.comment = "Keep the comment on the recovered occurrence";
     QVERIFY(editor.updateItem(item));
     auto retargeted = playlists.items(playlist).at(2);
-    retargeted.trackPath = paths.last();
+    retargeted.trackPath = paths.last().toStdString();
     QVERIFY(editor.updateItem(retargeted));
     scan();
     QCOMPARE(outcome().error, QString());
@@ -1317,13 +1323,13 @@ void ScanDeliveryTest::repairsPlaylistAvailabilityAfterRefusal()
     QCOMPARE(receipts, playlistThenFinished);
     QCOMPARE(present.size(), 1);
     QVERIFY(tags.isEmpty());
-    QCOMPARE(db.trackForPath(target).fileMtime, stored.fileMtime);
+    QCOMPARE(db.trackForPath(target.toStdString()).fileMtime, stored.fileMtime);
     const auto recovered = playlists.items(playlist);
     QCOMPARE(recovered.at(0).comment, item.comment);
     QCOMPARE(recovered.at(2).trackPath, retargeted.trackPath);
-    for (qsizetype i = 0; i < ids.size(); ++i) {
+    for (std::size_t i = 0; i < ids.size(); ++i) {
         QCOMPARE(recovered.at(i).id, ids.at(i));
-        QCOMPARE(recovered.at(i).ordinal, i);
+        QCOMPARE(recovered.at(i).ordinal, static_cast<int>(i));
     }
     scan();
     QCOMPARE(receipts, onlyFinished);
@@ -1340,7 +1346,7 @@ void ScanDeliveryTest::repairsPlaylistAvailabilityAfterRefusal()
     QVERIFY(faultExec(accept));
     scan();
     QCOMPARE(outcome().error, QString());
-    QVERIFY(db.trackForPath(target).missing);
+    QVERIFY(db.trackForPath(target.toStdString()).missing);
     QCOMPARE(statuses(), allMissing);
     QCOMPARE(receipts, onlyFinished);
 

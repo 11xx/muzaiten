@@ -5,7 +5,7 @@
 #include "core/ScanReadWitness.h"
 #include "core/Track.h"
 #include "db/Database.h"
-#include "db/SqlUtilQt.h"
+#include "TestSqlUtilQt.h"
 #include "domain/CoreStore.h"
 #include "domain/DomainCommands.h"
 #include "domain/DomainCoordinator.h"
@@ -16,7 +16,7 @@
 #include "musicdata/Cbor.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
-#include "scanner/FileTagCaptureQt.h"
+#include "scanner/FileTagCapture.h"
 
 #include <QDataStream>
 #include <QDateTime>
@@ -95,8 +95,8 @@ domain::FileTagCapture makeWavTagCapture(const QString &path, const QString &tit
     const auto encoded = MetadataBlob::encode(metadata);
 
     Track track;
-    track.path = path;
-    track.codec = u"PCM"_s;
+    track.path = path.toStdString();
+    track.codec = "PCM";
     track.fileSize = witness.signature.size;
     track.fileMtime = witness.signature.mtimeSeconds;
     track.durationMs = 200;
@@ -104,8 +104,7 @@ domain::FileTagCapture makeWavTagCapture(const QString &path, const QString &tit
     track.sampleRateHz = 44100;
     track.channels = 2;
     track.bitDepth = 16;
-    track.fullMetadataBlob = QByteArray(
-        reinterpret_cast<const char *>(encoded.data.data()), static_cast<qsizetype>(encoded.data.size()));
+    track.fullMetadataBlob = encoded.data;
     track.fullMetadataRawSize = encoded.rawSize;
     return muzaiten::scanner::fileTagCaptureFromTrack(track);
 }
@@ -253,14 +252,14 @@ void RebootFsIdentityTest::scanWitnessAndFileIdentityPrimitives()
     QVERIFY(!fs_id::stageDeviceMatches(blockA, fsid1, blockB, fsid1));
 
     // Feature provenance version string matching.
-    const QString verAnonA = AnalysisSource::version(base);
-    const QString verAnonB = AnalysisSource::version(shiftedAnon);
-    const QString verBlockA = AnalysisSource::version(blockWitnessA);
-    const QString verBlockB = AnalysisSource::version(blockWitnessB);
+    const std::string verAnonA = AnalysisSource::version(base);
+    const std::string verAnonB = AnalysisSource::version(shiftedAnon);
+    const std::string verBlockA = AnalysisSource::version(blockWitnessA);
+    const std::string verBlockB = AnalysisSource::version(blockWitnessB);
     QVERIFY(AnalysisSource::versionMatchesPersisted(verAnonA, verAnonB));
     QVERIFY(!AnalysisSource::versionMatchesPersisted(verBlockA, verBlockB));
     QVERIFY(!AnalysisSource::versionMatchesPersisted(verAnonA, verBlockA));
-    QVERIFY(!AnalysisSource::versionMatchesPersisted(verAnonA, u"malformed"_s));
+    QVERIFY(!AnalysisSource::versionMatchesPersisted(verAnonA, "malformed"));
 }
 
 void RebootFsIdentityTest::coreInstallationHydrationAndRatingSurviveAnonymousDevShift()
@@ -340,7 +339,7 @@ void RebootFsIdentityTest::coreInstallationHydrationAndRatingSurviveAnonymousDev
             {token, "managed.wav", handle, managedWitness->signature}, managedNative};
         domain::FileTagCapture tagCapture = makeWavTagCapture(managedFile, u"Managed Song"_s, *managedWitness);
         Track dummyTrack;
-        dummyTrack.path = managedFile;
+        dummyTrack.path = managedFile.toStdString();
         dummyTrack.durationMs = tagCapture.duration;
         dummyTrack.fileSize = tagCapture.size;
         dummyTrack.fileMtime = tagCapture.modified;
@@ -518,8 +517,10 @@ void RebootFsIdentityTest::featureStoreProvenanceSurvivesAnonymousDevShift()
     QVERIFY(writeToneWav(fileA, 1500));
     QVERIFY(writeToneWav(fileB, 3000));
 
-    const auto liveA = AnalysisSource::observe(fileA);
-    const auto liveB = AnalysisSource::observe(fileB);
+    const std::string fileAStd = fileA.toStdString();
+    const std::string fileBStd = fileB.toStdString();
+    const auto liveA = AnalysisSource::observe(fileAStd);
+    const auto liveB = AnalysisSource::observe(fileBStd);
     QVERIFY(liveA.has_value() && liveB.has_value());
 
     // Simulate pre-reboot anonymous st_dev for fileA, and non-anonymous wrong st_dev for fileB.
@@ -570,27 +571,27 @@ void RebootFsIdentityTest::featureStoreProvenanceSurvivesAnonymousDevShift()
         QVERIFY(db->exec("INSERT INTO embeddings VALUES(11, 1, 2, x'000000000000803f')").has_value());
     }
 
-    FeatureStore store(dbPath);
+    FeatureStore store(dbPath.toStdString());
     QVERIFY(store.isOpen());
 
     // Pass live witnesses (representing post-reboot Core observation or live scan).
-    const auto selected = store.forSelectedFiles({{fileA, *liveA}, {fileB, *liveB}});
+    const auto selected = store.forSelectedFiles({{fileAStd, *liveA}, {fileBStd, *liveB}});
     QVERIFY(selected && selected->isOpen());
-    QCOMPARE(selected->contentGroupForPath(fileA), qint64{10});
-    QCOMPARE(selected->contentGroupForPath(fileB), qint64{-1});
+    QCOMPARE(selected->contentGroupForPath(fileAStd), std::int64_t{10});
+    QCOMPARE(selected->contentGroupForPath(fileBStd), std::int64_t{-1});
 
     const auto embs = selected->embeddingsForGroups({10, 11});
-    QCOMPARE(embs.size(), 1);
+    QCOMPARE(embs.size(), std::size_t{1});
     QVERIFY(embs.contains(10));
     QVERIFY(!embs.contains(11));
 
     // Also verify when Core itself still carries a third shifted anonymous st_dev.
     ScanReadWitness otherAnonA = *liveA;
     otherAnonA.device = shiftedAnonymousDevAlt(liveA->device);
-    const auto selectedShifted = store.forSelectedFiles({{fileA, otherAnonA}});
+    const auto selectedShifted = store.forSelectedFiles({{fileAStd, otherAnonA}});
     QVERIFY(selectedShifted && selectedShifted->isOpen());
-    QCOMPARE(selectedShifted->contentGroupForPath(fileA), qint64{10});
-    QCOMPARE(store.selectedGroupPathsForFile({fileA, otherAnonA}, {}), QStringList{fileA});
+    QCOMPARE(selectedShifted->contentGroupForPath(fileAStd), std::int64_t{10});
+    QCOMPARE(store.selectedGroupPathsForFile({fileAStd, otherAnonA}, {}), std::vector<std::string>{fileAStd});
 }
 
 void RebootFsIdentityTest::checkpointStageOwnershipAndLegacyCutSurviveAnonymousDevShift()
@@ -682,8 +683,8 @@ void RebootFsIdentityTest::checkpointStageOwnershipAndLegacyCutSurviveAnonymousD
 
         const QString libPath = QDir(legacyDir).filePath(u"library.sqlite"_s);
         {
-            Database legacyDb(u"reboot-legacy-test"_s);
-            QVERIFY2(legacyDb.open(libPath), qPrintable(legacyDb.lastError()));
+            Database legacyDb("reboot-legacy-test");
+            QVERIFY2(legacyDb.open(libPath.toStdString()), legacyDb.lastError().c_str());
         }
         // Leave a non-empty WAL so inspectForStartup exercises Scratch::removeCut().
         {

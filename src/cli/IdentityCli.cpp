@@ -2,7 +2,7 @@
 
 #include "app/AppPaths.h"
 #include "app/StoreGeneration.h"
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "core/ScanReadWitness.h"
 #include "domain/CoreSchema.h"
 #include "domain/CoreStore.h"
@@ -723,9 +723,9 @@ std::vector<ExtensionConversionManifest> discoverConversionManifests(
         }
         for (const auto &si : manifest.status.serviceItems) {
             entry.serviceItems.push_back(ExtensionConversionServiceItem{
-                si.subjectKind.toStdString(),
-                si.service.toStdString(),
-                si.item.toStdString(),
+                si.subjectKind,
+                si.service,
+                si.item,
                 si.playable,
             });
         }

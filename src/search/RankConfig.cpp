@@ -1,48 +1,38 @@
 #include "search/RankConfig.h"
 
 #include "native/Json.h"
+#include "native/Utf8.h"
 
 #include <string>
 #include <string_view>
 
 namespace Search {
 
-QString RankConfig::rankKindToString(RankKind k)
+std::string RankConfig::rankKindToString(RankKind k)
 {
     switch (k) {
-    case RankKind::Relevance:          return QStringLiteral("relevance");
-    case RankKind::AudioQuality:       return QStringLiteral("audioQuality");
-    case RankKind::PreferredDirectory: return QStringLiteral("preferredDirectory");
-    case RankKind::LibraryOrder:       return QStringLiteral("libraryOrder");
-    case RankKind::MusicField:         return QStringLiteral("musicField");
+    case RankKind::Relevance:          return "relevance";
+    case RankKind::AudioQuality:       return "audioQuality";
+    case RankKind::PreferredDirectory: return "preferredDirectory";
+    case RankKind::LibraryOrder:       return "libraryOrder";
+    case RankKind::MusicField:         return "musicField";
     }
-    return QStringLiteral("relevance");
+    return "relevance";
 }
 
-RankKind RankConfig::rankKindFromString(const QString &s, RankKind fallback)
+RankKind RankConfig::rankKindFromString(std::string_view s, RankKind fallback)
 {
-    if (s == QStringLiteral("relevance"))          return RankKind::Relevance;
-    if (s == QStringLiteral("audioQuality"))       return RankKind::AudioQuality;
-    if (s == QStringLiteral("preferredDirectory")) return RankKind::PreferredDirectory;
-    if (s == QStringLiteral("libraryOrder"))       return RankKind::LibraryOrder;
-    if (s == QStringLiteral("musicField"))         return RankKind::MusicField;
+    if (s == "relevance")          return RankKind::Relevance;
+    if (s == "audioQuality")       return RankKind::AudioQuality;
+    if (s == "preferredDirectory") return RankKind::PreferredDirectory;
+    if (s == "libraryOrder")       return RankKind::LibraryOrder;
+    if (s == "musicField")         return RankKind::MusicField;
     return fallback;
 }
 
 namespace {
 
 using muzaiten::native::Json;
-
-std::string toStdString(const QString &s)
-{
-    const QByteArray utf8 = s.toUtf8();
-    return std::string(utf8.constData(), static_cast<std::size_t>(utf8.size()));
-}
-
-QString toQString(std::string_view sv)
-{
-    return QString::fromUtf8(sv.data(), static_cast<qsizetype>(sv.size()));
-}
 
 std::string dirToString(MusicSort::SortDirection d)
 {
@@ -70,9 +60,9 @@ Json toNativeJson(const RankConfig &cfg)
     Json ruleArr = Json::array();
     for (const RankRule &r : cfg.rules) {
         ruleArr.push_back({
-            {"kind", toStdString(RankConfig::rankKindToString(r.kind))},
-            {"field", toStdString(MusicSort::sortFieldToString(r.field))},
-            {"param", toStdString(r.param)},
+            {"kind", RankConfig::rankKindToString(r.kind)},
+            {"field", MusicSort::sortFieldToString(r.field)},
+            {"param", r.param},
             {"dir", dirToString(r.dir)},
             {"enabled", r.enabled},
         });
@@ -80,7 +70,7 @@ Json toNativeJson(const RankConfig &cfg)
     Json exclArr = Json::array();
     for (const ExcludeRule &e : cfg.excludes) {
         exclArr.push_back({
-            {"glob", toStdString(e.glob)},
+            {"glob", e.glob},
             {"scope", scopeToString(e.scope)},
         });
     }
@@ -97,23 +87,23 @@ RankConfig fromNativeJson(const Json &obj)
         for (const Json &o : *rules) {
             if (!o.is_object()) continue;
             RankRule r;
-            r.kind = RankConfig::rankKindFromString(toQString(muzaiten::native::getString(o, "kind")),
+            r.kind = RankConfig::rankKindFromString(muzaiten::native::getString(o, "kind"),
                                                     RankKind::Relevance);
-            r.field = MusicSort::sortFieldFromString(toQString(muzaiten::native::getString(o, "field")),
+            r.field = MusicSort::sortFieldFromString(muzaiten::native::getString(o, "field"),
                                                      MusicSort::SortField::AlbumArtist);
-            r.param = toQString(muzaiten::native::getString(o, "param"));
+            r.param = muzaiten::native::getString(o, "param");
             r.dir = dirFromString(muzaiten::native::getString(o, "dir"));
             r.enabled = muzaiten::native::getBool(o, "enabled", true);
-            c.rules.push_back(r);
+            c.rules.push_back(std::move(r));
         }
     }
     if (const Json *excludes = muzaiten::native::getArray(obj, "excludes")) {
         for (const Json &o : *excludes) {
             if (!o.is_object()) continue;
             ExcludeRule e;
-            e.glob = toQString(muzaiten::native::getString(o, "glob"));
+            e.glob = muzaiten::native::getString(o, "glob");
             e.scope = scopeFromString(muzaiten::native::getString(o, "scope"));
-            if (!e.glob.trimmed().isEmpty()) c.excludes.push_back(e);
+            if (!muzaiten::native::trimUnicode(e.glob).empty()) c.excludes.push_back(std::move(e));
         }
     }
     return c;
@@ -143,12 +133,10 @@ RankConfig RankConfig::fromJson(const muzaiten::native::Json &obj)
     return obj.is_object() ? fromNativeJson(obj) : RankConfig{};
 }
 
-RankConfig RankConfig::fromJsonString(const QString &json)
+RankConfig RankConfig::fromJsonString(std::string_view json)
 {
-    if (json.trimmed().isEmpty()) return defaultConfig();
-    const QByteArray utf8 = json.toUtf8();
-    auto parsed = muzaiten::native::parseJson(
-        std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())));
+    if (muzaiten::native::trimUnicode(json).empty()) return defaultConfig();
+    auto parsed = muzaiten::native::parseJson(json);
     if (!parsed || !parsed->is_object()) return defaultConfig();
     if (muzaiten::native::getArray(*parsed, "rules") == nullptr
         && muzaiten::native::getArray(*parsed, "excludes") == nullptr) {
@@ -157,10 +145,9 @@ RankConfig RankConfig::fromJsonString(const QString &json)
     return fromNativeJson(*parsed);
 }
 
-QString RankConfig::toJsonString() const
+std::string RankConfig::toJsonString() const
 {
-    const std::string dumped = muzaiten::native::dumpJson(toNativeJson(*this));
-    return QString::fromUtf8(dumped.data(), static_cast<qsizetype>(dumped.size()));
+    return muzaiten::native::dumpJson(toNativeJson(*this));
 }
 
 } // namespace Search

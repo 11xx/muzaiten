@@ -5,17 +5,17 @@
 #include "native/Log.h"
 #include "native/ScopeGuard.h"
 
-#include <filesystem>
-#include <string>
-
 #include <algorithm>
 #include <bit>
 #include <cmath>
 #include <csetjmp>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #include <jpeglib.h>
@@ -41,17 +41,17 @@
 namespace ArtworkCodec {
 namespace {
 
-bool withinDecodeBudget(quint64 width, quint64 height, int bytesPerPixel)
+bool withinDecodeBudget(std::uint64_t width, std::uint64_t height, int bytesPerPixel)
 {
     if (width == 0 || height == 0 || bytesPerPixel <= 0) {
         return false;
     }
-    if (width > static_cast<quint64>(kMaxDecodeDimension)
-        || height > static_cast<quint64>(kMaxDecodeDimension)) {
+    if (width > static_cast<std::uint64_t>(kMaxDecodeDimension)
+        || height > static_cast<std::uint64_t>(kMaxDecodeDimension)) {
         return false;
     }
-    const quint64 bytes = width * height * static_cast<quint64>(bytesPerPixel);
-    return bytes <= static_cast<quint64>(kMaxDecodePixelBytes);
+    const std::uint64_t bytes = width * height * static_cast<std::uint64_t>(bytesPerPixel);
+    return bytes <= static_cast<std::uint64_t>(kMaxDecodePixelBytes);
 }
 
 bool isAllOpaqueRgba(const ArtworkImage &image)
@@ -62,9 +62,9 @@ bool isAllOpaqueRgba(const ArtworkImage &image)
     if (image.format != ArtworkImage::Format::Rgba8888) {
         return false;
     }
-    const auto *data = reinterpret_cast<const uchar *>(image.pixels.constData());
-    const qsizetype count = static_cast<qsizetype>(image.width) * static_cast<qsizetype>(image.height);
-    for (qsizetype i = 0; i < count; ++i) {
+    const auto *data = image.pixels.data();
+    const std::size_t count = static_cast<std::size_t>(image.width) * static_cast<std::size_t>(image.height);
+    for (std::size_t i = 0; i < count; ++i) {
         if (data[i * 4 + 3] != 255) {
             return false;
         }
@@ -78,11 +78,11 @@ ArtworkImage packRgbaToRgb(const ArtworkImage &rgba)
     rgb.width = rgba.width;
     rgb.height = rgba.height;
     rgb.format = ArtworkImage::Format::Rgb888;
-    const qsizetype count = static_cast<qsizetype>(rgba.width) * static_cast<qsizetype>(rgba.height);
+    const std::size_t count = static_cast<std::size_t>(rgba.width) * static_cast<std::size_t>(rgba.height);
     rgb.pixels.resize(count * 3);
-    const auto *src = reinterpret_cast<const uchar *>(rgba.pixels.constData());
-    auto *dst = reinterpret_cast<uchar *>(rgb.pixels.data());
-    for (qsizetype i = 0; i < count; ++i) {
+    const auto *src = rgba.pixels.data();
+    auto *dst = rgb.pixels.data();
+    for (std::size_t i = 0; i < count; ++i) {
         dst[i * 3 + 0] = src[i * 4 + 0];
         dst[i * 3 + 1] = src[i * 4 + 1];
         dst[i * 3 + 2] = src[i * 4 + 2];
@@ -90,12 +90,12 @@ ArtworkImage packRgbaToRgb(const ArtworkImage &rgba)
     return rgb;
 }
 
-inline uchar clampByte(double value) noexcept
+inline std::uint8_t clampByte(double value) noexcept
 {
     const long rounded = std::lround(value);
     if (rounded <= 0) return 0;
     if (rounded >= 255) return 255;
-    return static_cast<uchar>(rounded);
+    return static_cast<std::uint8_t>(rounded);
 }
 
 // ---------------------------------------------------------------------------
@@ -103,8 +103,8 @@ inline uchar clampByte(double value) noexcept
 // ---------------------------------------------------------------------------
 
 struct PngReadState {
-    QByteArrayView bytes;
-    qsizetype offset = 0;
+    std::span<const std::uint8_t> bytes;
+    std::size_t offset = 0;
 };
 
 void pngErrorFn(png_structp png, png_const_charp)
@@ -117,17 +117,17 @@ void pngWarnFn(png_structp, png_const_charp) {}
 void pngReadFn(png_structp png, png_bytep out, png_size_t size)
 {
     auto &state = *static_cast<PngReadState *>(png_get_io_ptr(png));
-    if (size > static_cast<png_size_t>(state.bytes.size() - state.offset)) {
+    if (size > state.bytes.size() - state.offset) {
         png_error(png, "Unexpected end of PNG stream");
     }
     std::memcpy(out, state.bytes.data() + state.offset, size);
-    state.offset += static_cast<qsizetype>(size);
+    state.offset += size;
 }
 
 void pngWriteFn(png_structp png, png_bytep data, png_size_t length)
 {
-    auto *out = static_cast<QByteArray *>(png_get_io_ptr(png));
-    out->append(reinterpret_cast<const char *>(data), static_cast<qsizetype>(length));
+    auto *out = static_cast<std::vector<std::uint8_t> *>(png_get_io_ptr(png));
+    out->insert(out->end(), data, data + length);
 }
 
 void pngFlushFn(png_structp) {}
@@ -170,7 +170,7 @@ bool readPngPixels(png_structp png, png_infop info, ArtworkImage &out)
     const int passes = png_set_interlace_handling(png);
     png_read_update_info(png, info);
 
-    const size_t expectedStride = static_cast<size_t>(w) * static_cast<size_t>(bpp);
+    const std::size_t expectedStride = static_cast<std::size_t>(w) * static_cast<std::size_t>(bpp);
     if (png_get_bit_depth(png, info) != 8
         || png_get_channels(png, info) != bpp
         || png_get_rowbytes(png, info) != expectedStride) {
@@ -180,15 +180,15 @@ bool readPngPixels(png_structp png, png_infop info, ArtworkImage &out)
     out.width = static_cast<int>(w);
     out.height = static_cast<int>(h);
     out.format = hasAlpha ? ArtworkImage::Format::Rgba8888 : ArtworkImage::Format::Rgb888;
-    out.pixels.resize(static_cast<qsizetype>(expectedStride) * static_cast<qsizetype>(h));
+    out.pixels.resize(expectedStride * static_cast<std::size_t>(h));
 
     auto *pixels = reinterpret_cast<png_bytep>(out.pixels.data());
     if (passes > 1) {
-        std::memset(pixels, 0, static_cast<size_t>(out.pixels.size()));
+        std::memset(pixels, 0, out.pixels.size());
     }
     for (int pass = 0; pass < passes; ++pass) {
         for (png_uint_32 y = 0; y < h; ++y) {
-            png_read_row(png, pixels + static_cast<size_t>(y) * expectedStride, nullptr);
+            png_read_row(png, pixels + static_cast<std::size_t>(y) * expectedStride, nullptr);
         }
     }
     png_read_end(png, nullptr);
@@ -204,10 +204,10 @@ bool writePngPixels(png_structp png, png_infop info, const ArtworkImage &image, 
                  8, colorType, PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
     png_write_info(png, info);
 
-    const qsizetype stride = image.stride();
-    const auto *pixels = reinterpret_cast<png_const_bytep>(image.pixels.constData());
+    const std::size_t stride = image.stride();
+    const auto *pixels = reinterpret_cast<png_const_bytep>(image.pixels.data());
     for (int y = 0; y < image.height; ++y) {
-        png_write_row(png, pixels + static_cast<qsizetype>(y) * stride);
+        png_write_row(png, pixels + static_cast<std::size_t>(y) * stride);
     }
     png_write_end(png, nullptr);
     return true;
@@ -230,15 +230,14 @@ void jpegErrorExit(j_common_ptr cinfo)
 
 void jpegOutputMessage(j_common_ptr) {}
 
-bool decodeJpegPixels(jpeg_decompress_struct &cinfo, JpegErrorMgr &jerr, QByteArrayView data,
-                      int maxDim, ArtworkImage &out, QByteArray &cmykRow)
+bool decodeJpegPixels(jpeg_decompress_struct &cinfo, JpegErrorMgr &jerr, std::span<const std::uint8_t> data,
+                      int maxDim, ArtworkImage &out, std::vector<std::uint8_t> &cmykRow)
 {
     if (setjmp(jerr.jump)) {
         return false;
     }
     jpeg_create_decompress(&cinfo);
-    jpeg_mem_src(&cinfo, reinterpret_cast<const unsigned char *>(data.data()),
-                 static_cast<unsigned long>(data.size()));
+    jpeg_mem_src(&cinfo, data.data(), static_cast<unsigned long>(data.size()));
     if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
         return false;
     }
@@ -281,33 +280,33 @@ bool decodeJpegPixels(jpeg_decompress_struct &cinfo, JpegErrorMgr &jerr, QByteAr
     out.width = static_cast<int>(cinfo.output_width);
     out.height = static_cast<int>(cinfo.output_height);
     out.format = ArtworkImage::Format::Rgb888;
-    const qsizetype dstStride = static_cast<qsizetype>(out.width) * 3;
-    out.pixels.resize(dstStride * static_cast<qsizetype>(out.height));
+    const std::size_t dstStride = static_cast<std::size_t>(out.width) * 3;
+    out.pixels.resize(dstStride * static_cast<std::size_t>(out.height));
 
-    auto *dstPixels = reinterpret_cast<uchar *>(out.pixels.data());
+    auto *dstPixels = out.pixels.data();
     if (isCmyk) {
-        cmykRow.resize(static_cast<qsizetype>(out.width) * 4);
+        cmykRow.resize(static_cast<std::size_t>(out.width) * 4);
         auto *srcRow = reinterpret_cast<JSAMPLE *>(cmykRow.data());
         while (cinfo.output_scanline < cinfo.output_height) {
             const JDIMENSION y = cinfo.output_scanline;
             if (jpeg_read_scanlines(&cinfo, &srcRow, 1) != 1) {
                 return false;
             }
-            auto *dst = dstPixels + static_cast<qsizetype>(y) * dstStride;
+            auto *dst = dstPixels + static_cast<std::size_t>(y) * dstStride;
             for (int x = 0; x < out.width; ++x) {
                 const unsigned int c = srcRow[x * 4 + 0];
                 const unsigned int m = srcRow[x * 4 + 1];
                 const unsigned int yComp = srcRow[x * 4 + 2];
                 const unsigned int k = srcRow[x * 4 + 3];
-                dst[x * 3 + 0] = static_cast<uchar>((c * k + 127U) / 255U);
-                dst[x * 3 + 1] = static_cast<uchar>((m * k + 127U) / 255U);
-                dst[x * 3 + 2] = static_cast<uchar>((yComp * k + 127U) / 255U);
+                dst[x * 3 + 0] = static_cast<std::uint8_t>((c * k + 127U) / 255U);
+                dst[x * 3 + 1] = static_cast<std::uint8_t>((m * k + 127U) / 255U);
+                dst[x * 3 + 2] = static_cast<std::uint8_t>((yComp * k + 127U) / 255U);
             }
         }
     } else {
         while (cinfo.output_scanline < cinfo.output_height) {
             auto *row = reinterpret_cast<JSAMPLE *>(
-                dstPixels + static_cast<qsizetype>(cinfo.output_scanline) * dstStride);
+                dstPixels + static_cast<std::size_t>(cinfo.output_scanline) * dstStride);
             if (jpeg_read_scanlines(&cinfo, &row, 1) != 1) {
                 return false;
             }
@@ -318,7 +317,7 @@ bool decodeJpegPixels(jpeg_decompress_struct &cinfo, JpegErrorMgr &jerr, QByteAr
     return true;
 }
 
-ArtworkImage decodeJpeg(QByteArrayView data, int maxDim)
+ArtworkImage decodeJpeg(std::span<const std::uint8_t> data, int maxDim)
 {
     jpeg_decompress_struct cinfo{};
     JpegErrorMgr jerr{};
@@ -328,7 +327,7 @@ ArtworkImage decodeJpeg(QByteArrayView data, int maxDim)
     const auto cleanup = muzaiten::native::makeScopeGuard([&] { jpeg_destroy_decompress(&cinfo); });
 
     ArtworkImage out;
-    QByteArray cmykRow;
+    std::vector<std::uint8_t> cmykRow;
     if (!decodeJpegPixels(cinfo, jerr, data, maxDim, out, cmykRow)) {
         return {};
     }
@@ -340,7 +339,7 @@ ArtworkImage decodeJpeg(QByteArrayView data, int maxDim)
 // ---------------------------------------------------------------------------
 
 #ifdef MUZAITEN_HAVE_WEBP
-ArtworkImage decodeWebp(QByteArrayView data, int maxDim)
+ArtworkImage decodeWebp(std::span<const std::uint8_t> data, int maxDim)
 {
     WebPDecoderConfig config;
     if (!WebPInitDecoderConfig(&config)) {
@@ -348,8 +347,8 @@ ArtworkImage decodeWebp(QByteArrayView data, int maxDim)
     }
     const auto cleanup = muzaiten::native::makeScopeGuard([&] { WebPFreeDecBuffer(&config.output); });
 
-    const auto *bytes = reinterpret_cast<const uint8_t *>(data.data());
-    const auto size = static_cast<size_t>(data.size());
+    const auto *bytes = data.data();
+    const auto size = data.size();
     if (WebPGetFeatures(bytes, size, &config.input) != VP8_STATUS_OK) {
         return {};
     }
@@ -371,7 +370,7 @@ ArtworkImage decodeWebp(QByteArrayView data, int maxDim)
 
     const bool hasAlpha = config.input.has_alpha != 0;
     const int bpp = hasAlpha ? 4 : 3;
-    if (!withinDecodeBudget(static_cast<quint64>(outW), static_cast<quint64>(outH), bpp)) {
+    if (!withinDecodeBudget(static_cast<std::uint64_t>(outW), static_cast<std::uint64_t>(outH), bpp)) {
         return {};
     }
 
@@ -379,13 +378,13 @@ ArtworkImage decodeWebp(QByteArrayView data, int maxDim)
     out.width = outW;
     out.height = outH;
     out.format = hasAlpha ? ArtworkImage::Format::Rgba8888 : ArtworkImage::Format::Rgb888;
-    out.pixels.resize(static_cast<qsizetype>(outW) * static_cast<qsizetype>(outH) * bpp);
+    out.pixels.resize(static_cast<std::size_t>(outW) * static_cast<std::size_t>(outH) * static_cast<std::size_t>(bpp));
 
     config.output.colorspace = hasAlpha ? MODE_RGBA : MODE_RGB;
     config.output.is_external_memory = 1;
-    config.output.u.RGBA.rgba = reinterpret_cast<uint8_t *>(out.pixels.data());
+    config.output.u.RGBA.rgba = out.pixels.data();
     config.output.u.RGBA.stride = outW * bpp;
-    config.output.u.RGBA.size = static_cast<size_t>(out.pixels.size());
+    config.output.u.RGBA.size = out.pixels.size();
 
     if (WebPDecode(bytes, size, &config) != VP8_STATUS_OK) {
         return {};
@@ -409,18 +408,18 @@ std::mutex &warningHandlerMutex()
     return m;
 }
 
-std::function<void(const QString &)> &warningHandlerSlot()
+std::function<void(const std::string &)> &warningHandlerSlot()
 {
-    static std::function<void(const QString &)> fn;
+    static std::function<void(const std::string &)> fn;
     return fn;
 }
 
-bool hasJxlSignature(QByteArrayView data)
+bool hasJxlSignature(std::span<const std::uint8_t> data)
 {
-    const auto *b = reinterpret_cast<const uint8_t *>(data.data());
-    const auto n = static_cast<size_t>(data.size());
+    const auto *b = data.data();
+    const auto n = data.size();
     if (n >= 2 && b[0] == 0xFF && b[1] == 0x0A) return true;
-    static constexpr uint8_t kContainer[12] = {
+    static constexpr std::uint8_t kContainer[12] = {
         0x00, 0x00, 0x00, 0x0C, 'J', 'X', 'L', ' ', 0x0D, 0x0A, 0x87, 0x0A
     };
     return n >= sizeof(kContainer) && std::memcmp(b, kContainer, sizeof(kContainer)) == 0;
@@ -486,12 +485,11 @@ void warnJxlUnavailableOnce()
 {
     static std::once_flag once;
     std::call_once(once, [] {
-        const QString msg = QStringLiteral(
-            "JPEG XL artwork could not be decoded because %1 is unavailable on this system. "
-            "Rebuild Muzaiten against the installed libjxl to restore JPEG XL support.")
-            .arg(QStringLiteral(MUZAITEN_JXL_SONAME));
-        muzaiten::native::logWarn(msg.toStdString());
-        std::function<void(const QString &)> handler;
+        const std::string msg =
+            std::string("JPEG XL artwork could not be decoded because ") + MUZAITEN_JXL_SONAME
+            + " is unavailable on this system. Rebuild Muzaiten against the installed libjxl to restore JPEG XL support.";
+        muzaiten::native::logWarn(msg);
+        std::function<void(const std::string &)> handler;
         {
             std::lock_guard<std::mutex> lock(warningHandlerMutex());
             handler = warningHandlerSlot();
@@ -500,15 +498,15 @@ void warnJxlUnavailableOnce()
     });
 }
 
-ArtworkImage decodeJxl(QByteArrayView data)
+ArtworkImage decodeJxl(std::span<const std::uint8_t> data)
 {
     const auto *jxl = loadJxlRuntimeApi();
     if (!jxl) {
         warnJxlUnavailableOnce();
         return {};
     }
-    const auto *bytes = reinterpret_cast<const uint8_t *>(data.data());
-    const auto size = static_cast<size_t>(data.size());
+    const auto *bytes = data.data();
+    const auto size = data.size();
     const JxlSignature sig = jxl->signatureCheck(bytes, size);
     if (sig != JXL_SIG_CODESTREAM && sig != JXL_SIG_CONTAINER) {
         return {};
@@ -552,7 +550,8 @@ ArtworkImage decodeJxl(QByteArrayView data)
             out.width = static_cast<int>(info.xsize);
             out.height = static_cast<int>(info.ysize);
             out.format = hasAlpha ? ArtworkImage::Format::Rgba8888 : ArtworkImage::Format::Rgb888;
-            out.pixels.resize(static_cast<qsizetype>(out.width) * static_cast<qsizetype>(out.height) * bpp);
+            out.pixels.resize(static_cast<std::size_t>(out.width) * static_cast<std::size_t>(out.height)
+                              * static_cast<std::size_t>(bpp));
             hasBasicInfo = true;
         } else if (status == JXL_DEC_NEED_IMAGE_OUT_BUFFER) {
             if (!hasBasicInfo) {
@@ -560,7 +559,7 @@ ArtworkImage decodeJxl(QByteArrayView data)
             }
             size_t bufferSize = 0;
             if (jxl->imageOutBufferSize(dec, &format, &bufferSize) != JXL_DEC_SUCCESS
-                || bufferSize != static_cast<size_t>(out.pixels.size())) {
+                || bufferSize != out.pixels.size()) {
                 return {};
             }
             if (jxl->setImageOutBuffer(dec, &format, out.pixels.data(), bufferSize) != JXL_DEC_SUCCESS) {
@@ -584,21 +583,21 @@ ArtworkImage decodeJxl(QByteArrayView data)
 // BMP (uncompressed 24-bit and 32-bit DIB, bottom-up and top-down)
 // ---------------------------------------------------------------------------
 
-uchar extractMaskedChannel(quint32 pixel, quint32 mask) noexcept
+std::uint8_t extractMaskedChannel(std::uint32_t pixel, std::uint32_t mask) noexcept
 {
     if (mask == 0) {
         return 0;
     }
     const int shift = std::countr_zero(mask);
-    const quint32 shifted = (pixel & mask) >> shift;
-    const quint32 maxVal = mask >> shift;
+    const std::uint32_t shifted = (pixel & mask) >> shift;
+    const std::uint32_t maxVal = mask >> shift;
     if (maxVal == 255) {
-        return static_cast<uchar>(shifted);
+        return static_cast<std::uint8_t>(shifted);
     }
-    return static_cast<uchar>((shifted * 255U + maxVal / 2U) / maxVal);
+    return static_cast<std::uint8_t>((shifted * 255U + maxVal / 2U) / maxVal);
 }
 
-ArtworkImage decodeBmp(QByteArrayView data)
+ArtworkImage decodeBmp(std::span<const std::uint8_t> data)
 {
     if (data.size() < 54) {
         return {};
@@ -606,19 +605,19 @@ ArtworkImage decodeBmp(QByteArrayView data)
     if (data[0] != 'B' || data[1] != 'M') {
         return {};
     }
-    const auto *raw = data.data();
-    const quint32 pixelOffset = muzaiten::native::readLe32(raw + 10);
-    const quint32 dibSize = muzaiten::native::readLe32(raw + 14);
-    if (dibSize < 40 || static_cast<quint64>(dibSize) + 14 > static_cast<quint64>(data.size())) {
+    const auto *raw = reinterpret_cast<const char *>(data.data());
+    const std::uint32_t pixelOffset = muzaiten::native::readLe32(raw + 10);
+    const std::uint32_t dibSize = muzaiten::native::readLe32(raw + 14);
+    if (dibSize < 40 || static_cast<std::uint64_t>(dibSize) + 14 > static_cast<std::uint64_t>(data.size())) {
         return {};
     }
-    const qint32 rawWidth = static_cast<qint32>(muzaiten::native::readLe32(raw + 18));
-    const qint32 rawHeight = static_cast<qint32>(muzaiten::native::readLe32(raw + 22));
-    const quint16 planes = muzaiten::native::readLe16(raw + 26);
-    const quint16 bitCount = muzaiten::native::readLe16(raw + 28);
-    const quint32 compression = muzaiten::native::readLe32(raw + 30);
+    const std::int32_t rawWidth = static_cast<std::int32_t>(muzaiten::native::readLe32(raw + 18));
+    const std::int32_t rawHeight = static_cast<std::int32_t>(muzaiten::native::readLe32(raw + 22));
+    const std::uint16_t planes = muzaiten::native::readLe16(raw + 26);
+    const std::uint16_t bitCount = muzaiten::native::readLe16(raw + 28);
+    const std::uint32_t compression = muzaiten::native::readLe32(raw + 30);
 
-    if (planes != 1 || rawWidth <= 0 || rawHeight == 0 || rawHeight == std::numeric_limits<qint32>::min()) {
+    if (planes != 1 || rawWidth <= 0 || rawHeight == 0 || rawHeight == std::numeric_limits<std::int32_t>::min()) {
         return {};
     }
     if (bitCount != 24 && bitCount != 32) {
@@ -633,36 +632,36 @@ ArtworkImage decodeBmp(QByteArrayView data)
     const int width = static_cast<int>(rawWidth);
     const int height = static_cast<int>(topDown ? -rawHeight : rawHeight);
     const int bpp = (bitCount == 32) ? 4 : 3;
-    if (!withinDecodeBudget(static_cast<quint64>(width), static_cast<quint64>(height), bpp)) {
+    if (!withinDecodeBudget(static_cast<std::uint64_t>(width), static_cast<std::uint64_t>(height), bpp)) {
         return {};
     }
 
-    const quint64 srcStride = (bitCount == 24)
-        ? ((static_cast<quint64>(width) * 3ULL + 3ULL) & ~3ULL)
-        : (static_cast<quint64>(width) * 4ULL);
-    const quint64 minHeaderEnd = 14ULL + static_cast<quint64>(dibSize);
-    if (pixelOffset < minHeaderEnd || static_cast<quint64>(pixelOffset) > static_cast<quint64>(data.size())) {
+    const std::uint64_t srcStride = (bitCount == 24)
+        ? ((static_cast<std::uint64_t>(width) * 3ULL + 3ULL) & ~3ULL)
+        : (static_cast<std::uint64_t>(width) * 4ULL);
+    const std::uint64_t minHeaderEnd = 14ULL + static_cast<std::uint64_t>(dibSize);
+    if (pixelOffset < minHeaderEnd || static_cast<std::uint64_t>(pixelOffset) > static_cast<std::uint64_t>(data.size())) {
         return {};
     }
-    const quint64 requiredBytes = static_cast<quint64>(pixelOffset) + srcStride * static_cast<quint64>(height);
-    if (requiredBytes > static_cast<quint64>(data.size())) {
+    const std::uint64_t requiredBytes = static_cast<std::uint64_t>(pixelOffset) + srcStride * static_cast<std::uint64_t>(height);
+    if (requiredBytes > static_cast<std::uint64_t>(data.size())) {
         return {};
     }
 
-    const auto *srcBase = reinterpret_cast<const uchar *>(raw + pixelOffset);
+    const auto *srcBase = data.data() + pixelOffset;
 
     if (bitCount == 24) {
         ArtworkImage out;
         out.width = width;
         out.height = height;
         out.format = ArtworkImage::Format::Rgb888;
-        const qsizetype dstStride = static_cast<qsizetype>(width) * 3;
-        out.pixels.resize(dstStride * static_cast<qsizetype>(height));
-        auto *dstBase = reinterpret_cast<uchar *>(out.pixels.data());
+        const std::size_t dstStride = static_cast<std::size_t>(width) * 3;
+        out.pixels.resize(dstStride * static_cast<std::size_t>(height));
+        auto *dstBase = out.pixels.data();
         for (int y = 0; y < height; ++y) {
             const int dstY = topDown ? y : (height - 1 - y);
-            const uchar *src = srcBase + static_cast<quint64>(y) * srcStride;
-            uchar *dst = dstBase + static_cast<qsizetype>(dstY) * dstStride;
+            const std::uint8_t *src = srcBase + static_cast<std::uint64_t>(y) * srcStride;
+            std::uint8_t *dst = dstBase + static_cast<std::size_t>(dstY) * dstStride;
             for (int x = 0; x < width; ++x) {
                 dst[x * 3 + 0] = src[x * 3 + 2];
                 dst[x * 3 + 1] = src[x * 3 + 1];
@@ -673,15 +672,15 @@ ArtworkImage decodeBmp(QByteArrayView data)
     }
 
     // 32-bit DIB
-    quint32 rMask = 0x00ff0000U;
-    quint32 gMask = 0x0000ff00U;
-    quint32 bMask = 0x000000ffU;
-    quint32 aMask = 0xff000000U;
+    std::uint32_t rMask = 0x00ff0000U;
+    std::uint32_t gMask = 0x0000ff00U;
+    std::uint32_t bMask = 0x000000ffU;
+    std::uint32_t aMask = 0xff000000U;
     bool explicitAlphaMask = false;
 
     if (bitfields) {
-        const quint64 maskEnd = (dibSize >= 56) ? 70ULL : 66ULL;
-        if (maskEnd > static_cast<quint64>(data.size())) {
+        const std::uint64_t maskEnd = (dibSize >= 56) ? 70ULL : 66ULL;
+        if (maskEnd > static_cast<std::uint64_t>(data.size())) {
             return {};
         }
         rMask = muzaiten::native::readLe32(raw + 54);
@@ -701,18 +700,18 @@ ArtworkImage decodeBmp(QByteArrayView data)
     out.width = width;
     out.height = height;
     out.format = ArtworkImage::Format::Rgba8888;
-    const qsizetype dstStride = static_cast<qsizetype>(width) * 4;
-    out.pixels.resize(dstStride * static_cast<qsizetype>(height));
-    auto *dstBase = reinterpret_cast<uchar *>(out.pixels.data());
+    const std::size_t dstStride = static_cast<std::size_t>(width) * 4;
+    out.pixels.resize(dstStride * static_cast<std::size_t>(height));
+    auto *dstBase = out.pixels.data();
 
     bool anyNonZeroAlpha = false;
     for (int y = 0; y < height; ++y) {
         const int dstY = topDown ? y : (height - 1 - y);
-        const uchar *src = srcBase + static_cast<quint64>(y) * srcStride;
-        uchar *dst = dstBase + static_cast<qsizetype>(dstY) * dstStride;
+        const std::uint8_t *src = srcBase + static_cast<std::uint64_t>(y) * srcStride;
+        std::uint8_t *dst = dstBase + static_cast<std::size_t>(dstY) * dstStride;
         if (!bitfields) {
             for (int x = 0; x < width; ++x) {
-                const uchar a = src[x * 4 + 3];
+                const std::uint8_t a = src[x * 4 + 3];
                 if (a != 0) anyNonZeroAlpha = true;
                 dst[x * 4 + 0] = src[x * 4 + 2];
                 dst[x * 4 + 1] = src[x * 4 + 1];
@@ -721,8 +720,8 @@ ArtworkImage decodeBmp(QByteArrayView data)
             }
         } else {
             for (int x = 0; x < width; ++x) {
-                const quint32 pixel = muzaiten::native::readLe32(src + x * 4);
-                const uchar a = explicitAlphaMask ? extractMaskedChannel(pixel, aMask) : 255;
+                const std::uint32_t pixel = muzaiten::native::readLe32(src + x * 4);
+                const std::uint8_t a = explicitAlphaMask ? extractMaskedChannel(pixel, aMask) : 255;
                 if (a != 0) anyNonZeroAlpha = true;
                 dst[x * 4 + 0] = extractMaskedChannel(pixel, rMask);
                 dst[x * 4 + 1] = extractMaskedChannel(pixel, gMask);
@@ -748,18 +747,18 @@ ArtworkImage decodeBmp(QByteArrayView data)
 
 #ifdef MUZAITEN_HAVE_TIFF
 struct TiffMemState {
-    QByteArrayView bytes;
-    qsizetype offset = 0;
+    std::span<const std::uint8_t> bytes;
+    std::size_t offset = 0;
 };
 
 tmsize_t tiffRead(thandle_t handle, void *buf, tmsize_t size)
 {
     if (size < 0) return -1;
     auto &state = *static_cast<TiffMemState *>(handle);
-    const qsizetype available = state.bytes.size() - state.offset;
-    const qsizetype toRead = std::min<qsizetype>(available, static_cast<qsizetype>(size));
+    const std::size_t available = state.bytes.size() - state.offset;
+    const std::size_t toRead = std::min<std::size_t>(available, static_cast<std::size_t>(size));
     if (toRead > 0) {
-        std::memcpy(buf, state.bytes.data() + state.offset, static_cast<size_t>(toRead));
+        std::memcpy(buf, state.bytes.data() + state.offset, toRead);
         state.offset += toRead;
     }
     return static_cast<tmsize_t>(toRead);
@@ -773,24 +772,24 @@ tmsize_t tiffWrite(thandle_t, void *, tmsize_t)
 toff_t tiffSeek(thandle_t handle, toff_t offset, int whence)
 {
     auto &state = *static_cast<TiffMemState *>(handle);
-    qint64 target = 0;
+    std::int64_t target = 0;
     switch (whence) {
     case SEEK_SET:
-        target = static_cast<qint64>(offset);
+        target = static_cast<std::int64_t>(offset);
         break;
     case SEEK_CUR:
-        target = static_cast<qint64>(state.offset) + static_cast<qint64>(offset);
+        target = static_cast<std::int64_t>(state.offset) + static_cast<std::int64_t>(offset);
         break;
     case SEEK_END:
-        target = static_cast<qint64>(state.bytes.size()) + static_cast<qint64>(offset);
+        target = static_cast<std::int64_t>(state.bytes.size()) + static_cast<std::int64_t>(offset);
         break;
     default:
         return static_cast<toff_t>(-1);
     }
-    if (target < 0 || target > static_cast<qint64>(state.bytes.size())) {
+    if (target < 0 || target > static_cast<std::int64_t>(state.bytes.size())) {
         return static_cast<toff_t>(-1);
     }
-    state.offset = static_cast<qsizetype>(target);
+    state.offset = static_cast<std::size_t>(target);
     return static_cast<toff_t>(state.offset);
 }
 
@@ -819,7 +818,7 @@ int tiffSilentHandler(TIFF *, void *, const char *, const char *, va_list)
 }
 #endif
 
-ArtworkImage decodeTiff(QByteArrayView data)
+ArtworkImage decodeTiff(std::span<const std::uint8_t> data)
 {
     TiffMemState state{data, 0};
     TIFF *tif = nullptr;
@@ -853,7 +852,7 @@ ArtworkImage decodeTiff(QByteArrayView data)
         return {};
     }
 
-    const size_t pixelCount = static_cast<size_t>(w) * static_cast<size_t>(h);
+    const std::size_t pixelCount = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
     std::vector<uint32_t> raster(pixelCount);
     if (!TIFFReadRGBAImageOriented(tif, w, h, raster.data(), ORIENTATION_TOPLEFT, 0)) {
         return {};
@@ -863,14 +862,14 @@ ArtworkImage decodeTiff(QByteArrayView data)
     out.width = static_cast<int>(w);
     out.height = static_cast<int>(h);
     out.format = ArtworkImage::Format::Rgba8888;
-    out.pixels.resize(static_cast<qsizetype>(pixelCount) * 4);
-    auto *dst = reinterpret_cast<uchar *>(out.pixels.data());
-    for (size_t i = 0; i < pixelCount; ++i) {
+    out.pixels.resize(pixelCount * 4);
+    auto *dst = out.pixels.data();
+    for (std::size_t i = 0; i < pixelCount; ++i) {
         const uint32_t px = raster[i];
-        dst[i * 4 + 0] = static_cast<uchar>(TIFFGetR(px));
-        dst[i * 4 + 1] = static_cast<uchar>(TIFFGetG(px));
-        dst[i * 4 + 2] = static_cast<uchar>(TIFFGetB(px));
-        dst[i * 4 + 3] = static_cast<uchar>(TIFFGetA(px));
+        dst[i * 4 + 0] = static_cast<std::uint8_t>(TIFFGetR(px));
+        dst[i * 4 + 1] = static_cast<std::uint8_t>(TIFFGetG(px));
+        dst[i * 4 + 2] = static_cast<std::uint8_t>(TIFFGetB(px));
+        dst[i * 4 + 3] = static_cast<std::uint8_t>(TIFFGetA(px));
     }
     return out;
 }
@@ -882,24 +881,24 @@ ArtworkImage decodeTiff(QByteArrayView data)
 
 #ifdef MUZAITEN_HAVE_GIF
 struct GifReadState {
-    QByteArrayView bytes;
-    qsizetype offset = 0;
+    std::span<const std::uint8_t> bytes;
+    std::size_t offset = 0;
 };
 
 int gifReadFn(GifFileType *gif, GifByteType *buf, int count)
 {
     if (count < 0) return 0;
     auto &state = *static_cast<GifReadState *>(gif->UserData);
-    const qsizetype available = state.bytes.size() - state.offset;
-    const int toRead = static_cast<int>(std::min<qsizetype>(available, count));
+    const std::size_t available = state.bytes.size() - state.offset;
+    const int toRead = static_cast<int>(std::min<std::size_t>(available, static_cast<std::size_t>(count)));
     if (toRead > 0) {
-        std::memcpy(buf, state.bytes.data() + state.offset, static_cast<size_t>(toRead));
-        state.offset += toRead;
+        std::memcpy(buf, state.bytes.data() + state.offset, static_cast<std::size_t>(toRead));
+        state.offset += static_cast<std::size_t>(toRead);
     }
     return toRead;
 }
 
-ArtworkImage decodeGif(QByteArrayView data)
+ArtworkImage decodeGif(std::span<const std::uint8_t> data)
 {
     GifReadState state{data, 0};
     int error = 0;
@@ -913,7 +912,7 @@ ArtworkImage decodeGif(QByteArrayView data)
     });
 
     if (gif->SWidth <= 0 || gif->SHeight <= 0
-        || !withinDecodeBudget(static_cast<quint64>(gif->SWidth), static_cast<quint64>(gif->SHeight), 4)) {
+        || !withinDecodeBudget(static_cast<std::uint64_t>(gif->SWidth), static_cast<std::uint64_t>(gif->SHeight), 4)) {
         return {};
     }
 
@@ -947,8 +946,8 @@ ArtworkImage decodeGif(QByteArrayView data)
             }
             const GifImageDesc &desc = gif->Image;
             if (desc.Left < 0 || desc.Top < 0 || desc.Width <= 0 || desc.Height <= 0
-                || static_cast<qint64>(desc.Left) + desc.Width > gif->SWidth
-                || static_cast<qint64>(desc.Top) + desc.Height > gif->SHeight) {
+                || static_cast<std::int64_t>(desc.Left) + desc.Width > gif->SWidth
+                || static_cast<std::int64_t>(desc.Top) + desc.Height > gif->SHeight) {
                 return {};
             }
             const ColorMapObject *cmap = desc.ColorMap ? desc.ColorMap : gif->SColorMap;
@@ -960,18 +959,19 @@ ArtworkImage decodeGif(QByteArrayView data)
             out.width = gif->SWidth;
             out.height = gif->SHeight;
             out.format = ArtworkImage::Format::Rgba8888;
-            out.pixels.fill('\0', static_cast<qsizetype>(out.width) * static_cast<qsizetype>(out.height) * 4);
-            auto *dstPixels = reinterpret_cast<uchar *>(out.pixels.data());
+            out.pixels.assign(static_cast<std::size_t>(out.width) * static_cast<std::size_t>(out.height) * 4, 0);
+            auto *dstPixels = out.pixels.data();
 
-            std::vector<GifPixelType> line(static_cast<size_t>(desc.Width));
+            std::vector<GifPixelType> line(static_cast<std::size_t>(desc.Width));
             auto writeRow = [&](int localY) -> bool {
                 if (DGifGetLine(gif, line.data(), desc.Width) == GIF_ERROR) {
                     return false;
                 }
                 const int dstY = desc.Top + localY;
-                uchar *dst = dstPixels + (static_cast<qsizetype>(dstY) * out.width + desc.Left) * 4;
+                std::uint8_t *dst = dstPixels + (static_cast<std::size_t>(dstY) * static_cast<std::size_t>(out.width)
+                                                 + static_cast<std::size_t>(desc.Left)) * 4;
                 for (int x = 0; x < desc.Width; ++x) {
-                    const int idx = line[static_cast<size_t>(x)];
+                    const int idx = line[static_cast<std::size_t>(x)];
                     if (idx == transparentIndex) {
                         dst[x * 4 + 0] = 0;
                         dst[x * 4 + 1] = 0;
@@ -1019,22 +1019,22 @@ ArtworkImage decodeGif(QByteArrayView data)
 
 void blitCentered(const ArtworkImage &src, ArtworkImage &dst, int left, int top)
 {
-    const auto *srcPixels = reinterpret_cast<const uchar *>(src.pixels.constData());
-    auto *dstPixels = reinterpret_cast<uchar *>(dst.pixels.data());
-    const qsizetype dstStride = dst.stride();
+    const auto *srcPixels = src.pixels.data();
+    auto *dstPixels = dst.pixels.data();
+    const std::size_t dstStride = dst.stride();
 
     if (src.format == ArtworkImage::Format::Rgba8888) {
-        const qsizetype srcStride = src.stride();
+        const std::size_t srcStride = src.stride();
         for (int y = 0; y < src.height; ++y) {
-            std::memcpy(dstPixels + static_cast<qsizetype>(y + top) * dstStride + static_cast<qsizetype>(left) * 4,
-                        srcPixels + static_cast<qsizetype>(y) * srcStride,
-                        static_cast<size_t>(srcStride));
+            std::memcpy(dstPixels + static_cast<std::size_t>(y + top) * dstStride + static_cast<std::size_t>(left) * 4,
+                        srcPixels + static_cast<std::size_t>(y) * srcStride,
+                        srcStride);
         }
     } else {
-        const qsizetype srcStride = src.stride();
+        const std::size_t srcStride = src.stride();
         for (int y = 0; y < src.height; ++y) {
-            const uchar *srcRow = srcPixels + static_cast<qsizetype>(y) * srcStride;
-            uchar *dstRow = dstPixels + static_cast<qsizetype>(y + top) * dstStride + static_cast<qsizetype>(left) * 4;
+            const std::uint8_t *srcRow = srcPixels + static_cast<std::size_t>(y) * srcStride;
+            std::uint8_t *dstRow = dstPixels + static_cast<std::size_t>(y + top) * dstStride + static_cast<std::size_t>(left) * 4;
             for (int x = 0; x < src.width; ++x) {
                 dstRow[x * 4 + 0] = srcRow[x * 3 + 0];
                 dstRow[x * 4 + 1] = srcRow[x * 3 + 1];
@@ -1047,11 +1047,11 @@ void blitCentered(const ArtworkImage &src, ArtworkImage &dst, int left, int top)
 
 void boxDownscaleRgb(const ArtworkImage &src, ArtworkImage &dst, int scaledW, int scaledH, int left, int top)
 {
-    const auto *srcPixels = reinterpret_cast<const uchar *>(src.pixels.constData());
-    auto *dstPixels = reinterpret_cast<uchar *>(dst.pixels.data());
+    const auto *srcPixels = src.pixels.data();
+    auto *dstPixels = dst.pixels.data();
     const int dstBpp = dst.bytesPerPixel();
-    const qsizetype srcStride = src.stride();
-    const qsizetype dstStride = dst.stride();
+    const std::size_t srcStride = src.stride();
+    const std::size_t dstStride = dst.stride();
     const double scaleX = static_cast<double>(src.width) / static_cast<double>(scaledW);
     const double scaleY = static_cast<double>(src.height) / static_cast<double>(scaledH);
 
@@ -1060,8 +1060,8 @@ void boxDownscaleRgb(const ArtworkImage &src, ArtworkImage &dst, int scaledW, in
         const double sy1 = static_cast<double>(dy + 1) * scaleY;
         const int iy0 = static_cast<int>(std::floor(sy0));
         const int iy1 = std::min(src.height, std::max(iy0 + 1, static_cast<int>(std::ceil(sy1))));
-        uchar *dstRow = dstPixels + static_cast<qsizetype>(dy + top) * dstStride
-            + static_cast<qsizetype>(left) * dstBpp;
+        std::uint8_t *dstRow = dstPixels + static_cast<std::size_t>(dy + top) * dstStride
+            + static_cast<std::size_t>(left) * static_cast<std::size_t>(dstBpp);
 
         for (int dx = 0; dx < scaledW; ++dx) {
             const double sx0 = static_cast<double>(dx) * scaleX;
@@ -1073,19 +1073,19 @@ void boxDownscaleRgb(const ArtworkImage &src, ArtworkImage &dst, int scaledW, in
             for (int sy = iy0; sy < iy1; ++sy) {
                 const double wy = std::min(sy1, static_cast<double>(sy + 1)) - std::max(sy0, static_cast<double>(sy));
                 if (wy <= 0.0) continue;
-                const uchar *srcRow = srcPixels + static_cast<qsizetype>(sy) * srcStride;
+                const std::uint8_t *srcRow = srcPixels + static_cast<std::size_t>(sy) * srcStride;
                 for (int sx = ix0; sx < ix1; ++sx) {
                     const double wx = std::min(sx1, static_cast<double>(sx + 1)) - std::max(sx0, static_cast<double>(sx));
                     if (wx <= 0.0) continue;
                     const double w = wx * wy;
-                    const uchar *p = srcRow + static_cast<qsizetype>(sx) * 3;
+                    const std::uint8_t *p = srcRow + static_cast<std::size_t>(sx) * 3;
                     r += w * p[0];
                     g += w * p[1];
                     b += w * p[2];
                     wSum += w;
                 }
             }
-            uchar *out = dstRow + static_cast<qsizetype>(dx) * dstBpp;
+            std::uint8_t *out = dstRow + static_cast<std::size_t>(dx) * static_cast<std::size_t>(dstBpp);
             if (wSum > 0.0) {
                 out[0] = clampByte(r / wSum);
                 out[1] = clampByte(g / wSum);
@@ -1100,10 +1100,10 @@ void boxDownscaleRgb(const ArtworkImage &src, ArtworkImage &dst, int scaledW, in
 
 bool boxDownscaleRgba(const ArtworkImage &src, ArtworkImage &dst, int scaledW, int scaledH, int left, int top)
 {
-    const auto *srcPixels = reinterpret_cast<const uchar *>(src.pixels.constData());
-    auto *dstPixels = reinterpret_cast<uchar *>(dst.pixels.data());
-    const qsizetype srcStride = src.stride();
-    const qsizetype dstStride = dst.stride();
+    const auto *srcPixels = src.pixels.data();
+    auto *dstPixels = dst.pixels.data();
+    const std::size_t srcStride = src.stride();
+    const std::size_t dstStride = dst.stride();
     const double scaleX = static_cast<double>(src.width) / static_cast<double>(scaledW);
     const double scaleY = static_cast<double>(src.height) / static_cast<double>(scaledH);
     bool allOpaque = true;
@@ -1113,7 +1113,8 @@ bool boxDownscaleRgba(const ArtworkImage &src, ArtworkImage &dst, int scaledW, i
         const double sy1 = static_cast<double>(dy + 1) * scaleY;
         const int iy0 = static_cast<int>(std::floor(sy0));
         const int iy1 = std::min(src.height, std::max(iy0 + 1, static_cast<int>(std::ceil(sy1))));
-        uchar *dstRow = dstPixels + static_cast<qsizetype>(dy + top) * dstStride + static_cast<qsizetype>(left) * 4;
+        std::uint8_t *dstRow = dstPixels + static_cast<std::size_t>(dy + top) * dstStride
+            + static_cast<std::size_t>(left) * 4;
 
         for (int dx = 0; dx < scaledW; ++dx) {
             const double sx0 = static_cast<double>(dx) * scaleX;
@@ -1125,12 +1126,12 @@ bool boxDownscaleRgba(const ArtworkImage &src, ArtworkImage &dst, int scaledW, i
             for (int sy = iy0; sy < iy1; ++sy) {
                 const double wy = std::min(sy1, static_cast<double>(sy + 1)) - std::max(sy0, static_cast<double>(sy));
                 if (wy <= 0.0) continue;
-                const uchar *srcRow = srcPixels + static_cast<qsizetype>(sy) * srcStride;
+                const std::uint8_t *srcRow = srcPixels + static_cast<std::size_t>(sy) * srcStride;
                 for (int sx = ix0; sx < ix1; ++sx) {
                     const double wx = std::min(sx1, static_cast<double>(sx + 1)) - std::max(sx0, static_cast<double>(sx));
                     if (wx <= 0.0) continue;
                     const double w = wx * wy;
-                    const uchar *p = srcRow + static_cast<qsizetype>(sx) * 4;
+                    const std::uint8_t *p = srcRow + static_cast<std::size_t>(sx) * 4;
                     // Accumulate premultiplied RGB so transparent neighbors do not bleed dark fringes.
                     const double wa = w * p[3];
                     r += wa * p[0];
@@ -1140,8 +1141,8 @@ bool boxDownscaleRgba(const ArtworkImage &src, ArtworkImage &dst, int scaledW, i
                     wSum += w;
                 }
             }
-            uchar *out = dstRow + static_cast<qsizetype>(dx) * 4;
-            const uchar outA = wSum > 0.0 ? clampByte(a / wSum) : 0;
+            std::uint8_t *out = dstRow + static_cast<std::size_t>(dx) * 4;
+            const std::uint8_t outA = wSum > 0.0 ? clampByte(a / wSum) : 0;
             if (outA != 255) {
                 allOpaque = false;
             }
@@ -1163,11 +1164,11 @@ bool boxDownscaleRgba(const ArtworkImage &src, ArtworkImage &dst, int scaledW, i
 
 void bilinearUpscaleRgb(const ArtworkImage &src, ArtworkImage &dst, int scaledW, int scaledH, int left, int top)
 {
-    const auto *srcPixels = reinterpret_cast<const uchar *>(src.pixels.constData());
-    auto *dstPixels = reinterpret_cast<uchar *>(dst.pixels.data());
+    const auto *srcPixels = src.pixels.data();
+    auto *dstPixels = dst.pixels.data();
     const int dstBpp = dst.bytesPerPixel();
-    const qsizetype srcStride = src.stride();
-    const qsizetype dstStride = dst.stride();
+    const std::size_t srcStride = src.stride();
+    const std::size_t dstStride = dst.stride();
     const double scaleX = static_cast<double>(src.width) / static_cast<double>(scaledW);
     const double scaleY = static_cast<double>(src.height) / static_cast<double>(scaledH);
     const double maxX = static_cast<double>(src.width - 1);
@@ -1178,10 +1179,10 @@ void bilinearUpscaleRgb(const ArtworkImage &src, ArtworkImage &dst, int scaledW,
         const int y0 = static_cast<int>(std::floor(sy));
         const int y1 = std::min(y0 + 1, src.height - 1);
         const double fy = sy - static_cast<double>(y0);
-        const uchar *row0 = srcPixels + static_cast<qsizetype>(y0) * srcStride;
-        const uchar *row1 = srcPixels + static_cast<qsizetype>(y1) * srcStride;
-        uchar *dstRow = dstPixels + static_cast<qsizetype>(dy + top) * dstStride
-            + static_cast<qsizetype>(left) * dstBpp;
+        const std::uint8_t *row0 = srcPixels + static_cast<std::size_t>(y0) * srcStride;
+        const std::uint8_t *row1 = srcPixels + static_cast<std::size_t>(y1) * srcStride;
+        std::uint8_t *dstRow = dstPixels + static_cast<std::size_t>(dy + top) * dstStride
+            + static_cast<std::size_t>(left) * static_cast<std::size_t>(dstBpp);
 
         for (int dx = 0; dx < scaledW; ++dx) {
             const double sx = std::clamp((static_cast<double>(dx) + 0.5) * scaleX - 0.5, 0.0, maxX);
@@ -1194,12 +1195,12 @@ void bilinearUpscaleRgb(const ArtworkImage &src, ArtworkImage &dst, int scaledW,
             const double w01 = (1.0 - fx) * fy;
             const double w11 = fx * fy;
 
-            const uchar *p00 = row0 + static_cast<qsizetype>(x0) * 3;
-            const uchar *p10 = row0 + static_cast<qsizetype>(x1) * 3;
-            const uchar *p01 = row1 + static_cast<qsizetype>(x0) * 3;
-            const uchar *p11 = row1 + static_cast<qsizetype>(x1) * 3;
+            const std::uint8_t *p00 = row0 + static_cast<std::size_t>(x0) * 3;
+            const std::uint8_t *p10 = row0 + static_cast<std::size_t>(x1) * 3;
+            const std::uint8_t *p01 = row1 + static_cast<std::size_t>(x0) * 3;
+            const std::uint8_t *p11 = row1 + static_cast<std::size_t>(x1) * 3;
 
-            uchar *out = dstRow + static_cast<qsizetype>(dx) * dstBpp;
+            std::uint8_t *out = dstRow + static_cast<std::size_t>(dx) * static_cast<std::size_t>(dstBpp);
             for (int c = 0; c < 3; ++c) {
                 out[c] = clampByte(w00 * p00[c] + w10 * p10[c] + w01 * p01[c] + w11 * p11[c]);
             }
@@ -1212,10 +1213,10 @@ void bilinearUpscaleRgb(const ArtworkImage &src, ArtworkImage &dst, int scaledW,
 
 bool bilinearUpscaleRgba(const ArtworkImage &src, ArtworkImage &dst, int scaledW, int scaledH, int left, int top)
 {
-    const auto *srcPixels = reinterpret_cast<const uchar *>(src.pixels.constData());
-    auto *dstPixels = reinterpret_cast<uchar *>(dst.pixels.data());
-    const qsizetype srcStride = src.stride();
-    const qsizetype dstStride = dst.stride();
+    const auto *srcPixels = src.pixels.data();
+    auto *dstPixels = dst.pixels.data();
+    const std::size_t srcStride = src.stride();
+    const std::size_t dstStride = dst.stride();
     const double scaleX = static_cast<double>(src.width) / static_cast<double>(scaledW);
     const double scaleY = static_cast<double>(src.height) / static_cast<double>(scaledH);
     const double maxX = static_cast<double>(src.width - 1);
@@ -1227,9 +1228,10 @@ bool bilinearUpscaleRgba(const ArtworkImage &src, ArtworkImage &dst, int scaledW
         const int y0 = static_cast<int>(std::floor(sy));
         const int y1 = std::min(y0 + 1, src.height - 1);
         const double fy = sy - static_cast<double>(y0);
-        const uchar *row0 = srcPixels + static_cast<qsizetype>(y0) * srcStride;
-        const uchar *row1 = srcPixels + static_cast<qsizetype>(y1) * srcStride;
-        uchar *dstRow = dstPixels + static_cast<qsizetype>(dy + top) * dstStride + static_cast<qsizetype>(left) * 4;
+        const std::uint8_t *row0 = srcPixels + static_cast<std::size_t>(y0) * srcStride;
+        const std::uint8_t *row1 = srcPixels + static_cast<std::size_t>(y1) * srcStride;
+        std::uint8_t *dstRow = dstPixels + static_cast<std::size_t>(dy + top) * dstStride
+            + static_cast<std::size_t>(left) * 4;
 
         for (int dx = 0; dx < scaledW; ++dx) {
             const double sx = std::clamp((static_cast<double>(dx) + 0.5) * scaleX - 0.5, 0.0, maxX);
@@ -1237,10 +1239,10 @@ bool bilinearUpscaleRgba(const ArtworkImage &src, ArtworkImage &dst, int scaledW
             const int x1 = std::min(x0 + 1, src.width - 1);
             const double fx = sx - static_cast<double>(x0);
 
-            const uchar *p00 = row0 + static_cast<qsizetype>(x0) * 4;
-            const uchar *p10 = row0 + static_cast<qsizetype>(x1) * 4;
-            const uchar *p01 = row1 + static_cast<qsizetype>(x0) * 4;
-            const uchar *p11 = row1 + static_cast<qsizetype>(x1) * 4;
+            const std::uint8_t *p00 = row0 + static_cast<std::size_t>(x0) * 4;
+            const std::uint8_t *p10 = row0 + static_cast<std::size_t>(x1) * 4;
+            const std::uint8_t *p01 = row1 + static_cast<std::size_t>(x0) * 4;
+            const std::uint8_t *p11 = row1 + static_cast<std::size_t>(x1) * 4;
 
             const double wa00 = (1.0 - fx) * (1.0 - fy) * p00[3];
             const double wa10 = fx * (1.0 - fy) * p10[3];
@@ -1248,8 +1250,8 @@ bool bilinearUpscaleRgba(const ArtworkImage &src, ArtworkImage &dst, int scaledW
             const double wa11 = fx * fy * p11[3];
             const double aSum = wa00 + wa10 + wa01 + wa11;
 
-            uchar *out = dstRow + static_cast<qsizetype>(dx) * 4;
-            const uchar outA = clampByte(aSum);
+            std::uint8_t *out = dstRow + static_cast<std::size_t>(dx) * 4;
+            const std::uint8_t outA = clampByte(aSum);
             if (outA != 255) {
                 allOpaque = false;
             }
@@ -1271,64 +1273,65 @@ bool bilinearUpscaleRgba(const ArtworkImage &src, ArtworkImage &dst, int scaledW
 
 } // namespace
 
-void setRuntimeWarningHandler(std::function<void(const QString &)> handler)
+void setRuntimeWarningHandler(std::function<void(const std::string &)> handler)
 {
 #ifdef MUZAITEN_HAVE_JXL
     std::lock_guard<std::mutex> lock(warningHandlerMutex());
     warningHandlerSlot() = std::move(handler);
 #else
-    Q_UNUSED(handler);
+    (void)handler;
 #endif
 }
 
-const QSet<QString> &supportedImageExtensions()
+const std::unordered_set<std::string> &supportedImageExtensions()
 {
-    static const QSet<QString> extensions = {
-        QStringLiteral("jpg"),
-        QStringLiteral("jpeg"),
-        QStringLiteral("png"),
-        QStringLiteral("bmp"),
+    static const std::unordered_set<std::string> extensions = {
+        "jpg",
+        "jpeg",
+        "png",
+        "bmp",
 #ifdef MUZAITEN_HAVE_WEBP
-        QStringLiteral("webp"),
+        "webp",
 #endif
 #ifdef MUZAITEN_HAVE_JXL
-        QStringLiteral("jxl"),
+        "jxl",
 #endif
 #ifdef MUZAITEN_HAVE_GIF
-        QStringLiteral("gif"),
+        "gif",
 #endif
 #ifdef MUZAITEN_HAVE_TIFF
-        QStringLiteral("tif"),
-        QStringLiteral("tiff"),
+        "tif",
+        "tiff",
 #endif
     };
     return extensions;
 }
 
-std::optional<ArtworkSize> decodePngSize(QByteArrayView png)
+std::optional<ArtworkSize> decodePngSize(std::span<const std::uint8_t> png)
 {
     if (png.size() < 33) {
         return std::nullopt;
     }
-    static constexpr char kPngSig[8] = {'\x89', 'P', 'N', 'G', '\r', '\n', '\x1a', '\n'};
+    static constexpr std::uint8_t kPngSig[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
     if (std::memcmp(png.data(), kPngSig, 8) != 0) {
         return std::nullopt;
     }
-    const quint32 ihdrLen = muzaiten::native::readBe32(png.data() + 8);
-    if (ihdrLen != 13 || std::memcmp(png.data() + 12, "IHDR", 4) != 0) {
+    const auto *raw = reinterpret_cast<const char *>(png.data());
+    const std::uint32_t ihdrLen = muzaiten::native::readBe32(raw + 8);
+    if (ihdrLen != 13 || std::memcmp(raw + 12, "IHDR", 4) != 0) {
         return std::nullopt;
     }
-    const quint32 w = muzaiten::native::readBe32(png.data() + 16);
-    const quint32 h = muzaiten::native::readBe32(png.data() + 20);
+    const std::uint32_t w = muzaiten::native::readBe32(raw + 16);
+    const std::uint32_t h = muzaiten::native::readBe32(raw + 20);
     if (w == 0 || h == 0
-        || w > static_cast<quint32>(std::numeric_limits<int>::max())
-        || h > static_cast<quint32>(std::numeric_limits<int>::max())) {
+        || w > static_cast<std::uint32_t>(std::numeric_limits<int>::max())
+        || h > static_cast<std::uint32_t>(std::numeric_limits<int>::max())) {
         return std::nullopt;
     }
     return ArtworkSize{static_cast<int>(w), static_cast<int>(h)};
 }
 
-ArtworkImage decodePng(QByteArrayView data)
+ArtworkImage decodePng(std::span<const std::uint8_t> data)
 {
     if (data.size() < 8
         || png_sig_cmp(reinterpret_cast<png_const_bytep>(data.data()), 0, 8) != 0) {
@@ -1357,7 +1360,7 @@ ArtworkImage decodePng(QByteArrayView data)
     return out;
 }
 
-QByteArray encodePng(const ArtworkImage &image)
+std::vector<std::uint8_t> encodePng(const ArtworkImage &image)
 {
     if (image.isNull()) {
         return {};
@@ -1376,7 +1379,7 @@ QByteArray encodePng(const ArtworkImage &image)
         return {};
     }
 
-    QByteArray out;
+    std::vector<std::uint8_t> out;
     out.reserve(4096);
     png_set_write_fn(png, &out, pngWriteFn, pngFlushFn);
 
@@ -1386,7 +1389,7 @@ QByteArray encodePng(const ArtworkImage &image)
     return out;
 }
 
-ArtworkImage decodeBytes(QByteArrayView data, int maxDim)
+ArtworkImage decodeBytes(std::span<const std::uint8_t> data, int maxDim)
 {
     if (data.size() < 2) {
         return {};
@@ -1399,7 +1402,7 @@ ArtworkImage decodeBytes(QByteArrayView data, int maxDim)
     }
 
     // JPEG
-    if (static_cast<uchar>(data[0]) == 0xff && static_cast<uchar>(data[1]) == 0xd8) {
+    if (data[0] == 0xff && data[1] == 0xd8) {
         return decodeJpeg(data, maxDim);
     }
 
@@ -1446,21 +1449,17 @@ ArtworkImage decodeBytes(QByteArrayView data, int maxDim)
     return {};
 }
 
-ArtworkImage decodeFile(const QString &path, int maxDim)
+ArtworkImage decodeFile(const std::string &path, int maxDim)
 {
-    if (path.isEmpty()) {
+    if (path.empty()) {
         return {};
     }
-    const QByteArray pathBytes = path.toUtf8();
-    const std::filesystem::path fsPath(
-        std::string(pathBytes.constData(), static_cast<std::size_t>(pathBytes.size())));
+    const std::filesystem::path fsPath(path);
     const auto bytes = muzaiten::native::readFile(fsPath, static_cast<std::size_t>(kMaxEncodedFileBytes));
     if (!bytes || bytes->empty()) {
         return {};
     }
-    return decodeBytes(
-        QByteArrayView(reinterpret_cast<const char *>(bytes->data()), static_cast<qsizetype>(bytes->size())),
-        maxDim);
+    return decodeBytes(*bytes, maxDim);
 }
 
 ArtworkImage squareArt(const ArtworkImage &source, int artSize)
@@ -1486,7 +1485,7 @@ ArtworkImage squareArt(const ArtworkImage &source, int artSize)
         square.width = artSize;
         square.height = artSize;
         square.format = ArtworkImage::Format::Rgba8888;
-        square.pixels.fill('\0', static_cast<qsizetype>(artSize) * static_cast<qsizetype>(artSize) * 4);
+        square.pixels.assign(static_cast<std::size_t>(artSize) * static_cast<std::size_t>(artSize) * 4, 0);
         blitCentered(source, square, left, top);
         return square;
     }
@@ -1499,10 +1498,10 @@ ArtworkImage squareArt(const ArtworkImage &source, int artSize)
         out.height = artSize;
         if (fillsSquare) {
             out.format = ArtworkImage::Format::Rgb888;
-            out.pixels.resize(static_cast<qsizetype>(artSize) * static_cast<qsizetype>(artSize) * 3);
+            out.pixels.resize(static_cast<std::size_t>(artSize) * static_cast<std::size_t>(artSize) * 3);
         } else {
             out.format = ArtworkImage::Format::Rgba8888;
-            out.pixels.fill('\0', static_cast<qsizetype>(artSize) * static_cast<qsizetype>(artSize) * 4);
+            out.pixels.assign(static_cast<std::size_t>(artSize) * static_cast<std::size_t>(artSize) * 4, 0);
         }
         if (downscale) {
             boxDownscaleRgb(source, out, scaledW, scaledH, left, top);
@@ -1516,7 +1515,7 @@ ArtworkImage squareArt(const ArtworkImage &source, int artSize)
     out.width = artSize;
     out.height = artSize;
     out.format = ArtworkImage::Format::Rgba8888;
-    out.pixels.fill('\0', static_cast<qsizetype>(artSize) * static_cast<qsizetype>(artSize) * 4);
+    out.pixels.assign(static_cast<std::size_t>(artSize) * static_cast<std::size_t>(artSize) * 4, 0);
     const bool allOpaque = downscale
         ? boxDownscaleRgba(source, out, scaledW, scaledH, left, top)
         : bilinearUpscaleRgba(source, out, scaledW, scaledH, left, top);

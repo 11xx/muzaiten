@@ -1,6 +1,7 @@
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "db/SettingsStore.h"
+#include "extensions/ExtensionCatalogue.h"
 #include "playback/PlaybackBackend.h"
 #include "player/PlayerCore.h"
 #include "runtime/ObservedExport.h"
@@ -8,7 +9,7 @@
 #include "runtime/ObservedPlaylists.h"
 #include "runtime/QueueSession.h"
 
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "native/Json.h"
 
 #include <QCoreApplication>
@@ -65,7 +66,7 @@ int main(int argc, char **argv)
     provider.services = {"music"};
     provider.activeConnectionId = "connection";
     provider.activeAccountId = "account";
-    provider.accountPinsByConnection.insert("connection", "account");
+    provider.accountPinsByConnection["connection"] = "account";
     auto routing = ServiceRoutingTable::build({provider});
     CHECK(store.observe(detail).empty());
     detail["account_pin"] = "forged";
@@ -107,7 +108,7 @@ int main(int argc, char **argv)
     CHECK(!play(copy) && !ObservedPlayback::bindObservation(detail, *routing));
     auto detached = items.at(0);
     detached.erase("source_generation");
-    provider.accountPinsByConnection.insert("connection", "account");
+    provider.accountPinsByConnection["connection"] = "account";
     routing = ServiceRoutingTable::build({provider});
     CHECK(!play(store.fork("Detached", Array::array({detached}))));
     auto queued = detached;
@@ -120,9 +121,9 @@ int main(int argc, char **argv)
     CHECK(!play(store.fork("File", Array::array({Object{{"kind", "track"}, {"path", "/unverified"}, {"title", "File"}}}))));
 
     const auto reconnect = [&](QString connection, QString account) {
-        provider.activeConnectionId = connection;
-        provider.activeAccountId = account;
-        provider.accountPinsByConnection.insert(connection, account);
+        provider.activeConnectionId = connection.toStdString();
+        provider.activeAccountId = account.toStdString();
+        provider.accountPinsByConnection[connection.toStdString()] = account.toStdString();
         routing = ServiceRoutingTable::build({provider});
         live->connection = {connection, 1};
         detail["session"] = Object{{"extension_id", "provider"}, {"connection_id", jsonqt::jstr(connection)},
@@ -150,17 +151,18 @@ int main(int argc, char **argv)
     routing = ServiceRoutingTable::build({provider});
     CHECK(!play(copy));
     provider.grantedMediaResolve = true;
-    provider.accountPinsByConnection.insert("c3", "other");
+    provider.accountPinsByConnection["c3"] = "other";
     routing = ServiceRoutingTable::build({provider});
     CHECK(!play(copy) && !ObservedPlayback::bindObservation(detail, *routing));
 
     Database db("savedplay-lib");
     PlaylistDatabase playlists("savedplay-pl");
-    SettingsStore state(dir.filePath("state.sqlite"));
+    SettingsStore state(dir.filePath("state.sqlite").toStdString());
     PlayerCore player(new SilentBackend());
     QueueSession session(player, db, playlists, state);
     CHECK(session.loadQueueState());
-    player.resetQueue(selected->tracks, selected->start);
+    std::vector<Track> selectedTracks(selected->tracks.begin(), selected->tracks.end());
+    player.resetQueue(selectedTracks, selected->start);
     session.linkObserved(copy, selected->occurrences, {2, 0}, true);
     CHECK(!session.hasObservedLink());
     session.linkObserved(copy, selected->occurrences, selected->rows, true);

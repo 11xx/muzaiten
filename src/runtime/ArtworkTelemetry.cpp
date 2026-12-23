@@ -1,6 +1,6 @@
 #include "runtime/ArtworkTelemetry.h"
 
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "native/Crypto.h"
 #include "native/Fs.h"
 

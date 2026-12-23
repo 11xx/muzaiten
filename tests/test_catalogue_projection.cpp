@@ -23,30 +23,30 @@ using namespace Search;
 
 namespace {
 
-CatalogueBuildTrack makeTrack(const QString &path,
-                              const QString &title,
-                              const QString &artist,
-                              const QString &albumArtist,
-                              const QString &album,
-                              const QString &date,
-                              const QString &codec,
+CatalogueBuildTrack makeTrack(const std::string &path,
+                              const std::string &title,
+                              const std::string &artist,
+                              const std::string &albumArtist,
+                              const std::string &album,
+                              const std::string &date,
+                              const std::string &codec,
                               int rating,
-                              qint64 durationMs,
+                              std::int64_t durationMs,
                               int sampleRate,
                               int bitrate,
                               int channels,
-                              const QString &titleSort = {},
-                              const QString &artistSort = {},
-                              const QString &recId = {},
-                              const QString &canonRecId = {},
-                              const QString &obsRecId = {},
+                              const std::string &titleSort = {},
+                              const std::string &artistSort = {},
+                              const std::string &recId = {},
+                              const std::string &canonRecId = {},
+                              const std::string &obsRecId = {},
                               TrackSource source = TrackSource::Local)
 {
     CatalogueBuildTrack t;
     auto &r = t.record;
     r.path = path;
-    const qsizetype slash = path.lastIndexOf(u'/');
-    r.filename = slash >= 0 ? path.mid(slash + 1) : path;
+    const auto slash = path.rfind('/');
+    r.filename = slash != std::string::npos ? path.substr(slash + 1) : path;
     r.title = title;
     r.artistName = artist;
     r.albumArtistName = albumArtist;
@@ -68,22 +68,22 @@ CatalogueBuildTrack makeTrack(const QString &path,
     r.source = source;
     if (source == TrackSource::Local) {
         LocalFileIdentity lf;
-        lf.id = QStringLiteral("file_") + QString::number(xxh64(path.toStdString()));
+        lf.id = "file_" + std::to_string(xxh64(path));
         lf.placementVersion = 3;
         lf.observed = {{r.fileSize, r.fileMtime, 42000}, 99, 8888, 1700000001, 555};
         r.localFile = lf;
 
         LocalCatalogueIdentity lc;
-        lc.artistKey = QStringLiteral("core-artist/a1");
-        lc.albumKey = QStringLiteral("core-obs-album/alb1");
-        lc.albumArtists = {QStringLiteral("artist_01"), QStringLiteral("artist_02")};
-        lc.release = QStringLiteral("release_01");
-        lc.slot = QStringLiteral("track_01");
+        lc.artistKey = "core-artist/a1";
+        lc.albumKey = "core-obs-album/alb1";
+        lc.albumArtists = {"artist_01", "artist_02"};
+        lc.release = "release_01";
+        lc.slot = "track_01";
         lc.recording = recId;
-        lc.canonicalRecording = canonRecId.isEmpty() ? recId : canonRecId;
-        lc.observedRecording = obsRecId.isEmpty() ? recId : obsRecId;
-        lc.sourceLinks = {QStringLiteral("link_s1")};
-        lc.playLinks = {QStringLiteral("link_p1")};
+        lc.canonicalRecording = canonRecId.empty() ? recId : canonRecId;
+        lc.observedRecording = obsRecId.empty() ? recId : obsRecId;
+        lc.sourceLinks = {"link_s1"};
+        lc.playLinks = {"link_p1"};
         r.localCatalogue = lc;
     }
     foldRecordFields(r);
@@ -91,10 +91,10 @@ CatalogueBuildTrack makeTrack(const QString &path,
     t.fileRating = rating;
     t.hasUserRating = rating >= 0;
     t.hasRadioSummary = true;
-    t.foldedGenres = {QStringLiteral("jazz"), QStringLiteral("modal jazz")};
-    t.mediaTags = {QStringLiteral("CD")};
-    t.mbRecordingId = QStringLiteral("mb-rec-1");
-    t.mbReleaseGroupId = QStringLiteral("mb-rg-1");
+    t.foldedGenres = {"jazz", "modal jazz"};
+    t.mediaTags = {"CD"};
+    t.mbRecordingId = "mb-rec-1";
+    t.mbReleaseGroupId = "mb-rg-1";
     t.supportedAudio = true;
     return t;
 }
@@ -109,7 +109,7 @@ private slots:
     {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
-        const QString idxPath = dir.filePath(QStringLiteral("catalogue.idx"));
+        const std::string idxPath = dir.filePath(QStringLiteral("catalogue.idx")).toStdString();
 
         CatalogueBuildInput input;
         input.searchCacheFormatVersion = IndexCache::kFormatVersion;
@@ -123,61 +123,62 @@ private slots:
         input.hasBrowseSection = true;
 
         input.tracks.push_back(makeTrack(
-            QStringLiteral("/music/Jazz/Miles Davis/Kind of Blue/01 So What.flac"),
-            QStringLiteral("So What"), QStringLiteral("Miles Davis"), QStringLiteral("Miles Davis"),
-            QStringLiteral("Kind of Blue"), QStringLiteral("1959"), QStringLiteral("flac"),
+            "/music/Jazz/Miles Davis/Kind of Blue/01 So What.flac",
+            "So What", "Miles Davis", "Miles Davis",
+            "Kind of Blue", "1959", "flac",
             100, 562000, 96000, 2800, 2, {}, {},
-            QStringLiteral("recording_miles_1"), QStringLiteral("recording_miles_canon"), QStringLiteral("recording_miles_obs")));
+            "recording_miles_1", "recording_miles_canon", "recording_miles_obs"));
         input.tracks.push_back(makeTrack(
-            QStringLiteral("/music/Japanese/宇多田ヒカル/First Love/02 自動ドア.oga"),
-            QStringLiteral("東京の夜の音楽"), QStringLiteral("宇多田ヒカル"), QStringLiteral("宇多田ヒカル"),
-            QStringLiteral("First Love"), QStringLiteral("1999-03-10"), QStringLiteral("vorbis"),
-            80, 257000, 44100, 320, 2, QStringLiteral("tokyo no yoru"), QStringLiteral("utada hikaru"),
-            QStringLiteral("recording_jp_1")));
+            "/music/Japanese/宇多田ヒカル/First Love/02 自動ドア.oga",
+            "東京の夜の音楽", "宇多田ヒカル", "宇多田ヒカル",
+            "First Love", "1999-03-10", "vorbis",
+            80, 257000, 44100, 320, 2, "tokyo no yoru", "utada hikaru",
+            "recording_jp_1"));
         input.tracks.push_back(makeTrack(
-            QStringLiteral("/music/Korean/악단광칠/01 영정거리.mp3"),
-            QStringLiteral("악단광칠 노래"), QStringLiteral("악단광칠"), QStringLiteral("악단광칠"),
-            QStringLiteral("인생꽃같네"), QStringLiteral("2020"), QStringLiteral("mp3"),
-            60, 210000, 44100, 320, 2, {}, {}, QStringLiteral("recording_kr_1")));
+            "/music/Korean/악단광칠/01 영정거리.mp3",
+            "악단광칠 노래", "악단광칠", "악단광칠",
+            "인생꽃같네", "2020", "mp3",
+            60, 210000, 44100, 320, 2, {}, {}, "recording_kr_1"));
         input.tracks.push_back(makeTrack(
-            QStringLiteral("/music/German/Straße Café/03 Über Alles.flac"),
-            QStringLiteral("Straße & Café"), QStringLiteral("Sigur Rós"), QStringLiteral("Sigur Rós"),
-            QStringLiteral("Ágætis byrjun"), QStringLiteral("1999"), QStringLiteral("flac"),
-            -1, 400000, 48000, 950, 2, {}, {}, QStringLiteral("recording_de_1")));
+            "/music/German/Straße Café/03 Über Alles.flac",
+            "Straße & Café", "Sigur Rós", "Sigur Rós",
+            "Ágætis byrjun", "1999", "flac",
+            -1, 400000, 48000, 950, 2, {}, {}, "recording_de_1"));
         input.tracks.push_back(makeTrack(
-            QStringLiteral("/music/Chinese/长发重来还乐/01 track.m4a"),
-            QStringLiteral("长发重来还乐"), QStringLiteral("Various Artists"), QStringLiteral("Various Artists"),
-            QStringLiteral("Compilation"), QStringLiteral("2015"), QStringLiteral("alac"),
+            "/music/Chinese/长发重来还乐/01 track.m4a",
+            "长发重来还乐", "Various Artists", "Various Artists",
+            "Compilation", "2015", "alac",
             40, 180000, 44100, 850, 2, {}, {}, {}, {}, {}, TrackSource::Mpd));
 
         // Add Browse section entries for Artists / Albums round-trip verification.
         CatalogueBuildBrowseAlbum alb;
-        alb.key = QStringLiteral("core-obs-album/alb1");
+        alb.key = "core-obs-album/alb1";
         alb.display.browseId = alb.key;
-        alb.display.title = QStringLiteral("Kind of Blue");
-        alb.display.albumArtistName = QStringLiteral("Miles Davis");
-        alb.display.date = QStringLiteral("1959");
+        alb.display.title = "Kind of Blue";
+        alb.display.albumArtistName = "Miles Davis";
+        alb.display.date = "1959";
         alb.display.trackCount = 1;
-        alb.artistKey = QStringLiteral("core-artist/a1");
-        alb.commonAlbumArtists = {QStringLiteral("artist_01")};
-        alb.sources.push_back({QStringLiteral("/music/Jazz/Miles Davis/Kind of Blue/01 So What.flac"),
-                               "file_1", "slot_1", QStringLiteral("So What"), "raw-ev", 3, 1, 1});
+        alb.artistKey = "core-artist/a1";
+        alb.commonAlbumArtists = {"artist_01"};
+        alb.sources.push_back({"/music/Jazz/Miles Davis/Kind of Blue/01 So What.flac",
+                               "file_1", "slot_1", "So What",
+                               std::vector<std::uint8_t>{'r', 'a', 'w', '-', 'e', 'v'}, 3, 1, 1});
         input.browseAlbums.push_back(std::move(alb));
 
         CatalogueBuildBrowseArtist art;
-        art.key = QStringLiteral("core-artist/a1");
+        art.key = "core-artist/a1";
         art.display.browseId = art.key;
-        art.display.name = QStringLiteral("Miles Davis");
+        art.display.name = "Miles Davis";
         art.display.albumCount = 1;
-        art.albumKeys = {QStringLiteral("core-obs-album/alb1")};
+        art.albumKeys = {"core-obs-album/alb1"};
         input.browseArtists.push_back(std::move(art));
 
-        QVector<SearchRecord> heapRecords;
-        heapRecords.reserve(static_cast<qsizetype>(input.tracks.size()));
+        std::vector<SearchRecord> heapRecords;
+        heapRecords.reserve(input.tracks.size());
         for (const auto &t : input.tracks) heapRecords.push_back(t.record);
 
-        QString err;
-        QVERIFY2(writeCatalogueProjection(idxPath, "stamp-v1", input, {}, &err), qPrintable(err));
+        std::string err;
+        QVERIFY2(writeCatalogueProjection(idxPath, "stamp-v1", input, {}, &err), err.c_str());
 
         auto snap = CatalogueSnapshot::open(idxPath, "stamp-v1");
         QVERIFY(snap != nullptr);
@@ -187,15 +188,15 @@ private slots:
         QCOMPARE(snap->browseAlbums().size(), std::size_t(1));
         const auto foundArt = snap->findBrowseArtist("core-artist/a1");
         QVERIFY(foundArt.has_value());
-        QCOMPARE(snap->materializeBrowseArtist(*foundArt).name, QStringLiteral("Miles Davis"));
+        QCOMPARE(snap->materializeBrowseArtist(*foundArt).name, std::string("Miles Davis"));
         const auto foundAlb = snap->findBrowseAlbum("core-obs-album/alb1");
         QVERIFY(foundAlb.has_value());
-        QCOMPARE(snap->materializeBrowseAlbum(*foundAlb).title, QStringLiteral("Kind of Blue"));
+        QCOMPARE(snap->materializeBrowseAlbum(*foundAlb).title, std::string("Kind of Blue"));
 
         // Verify lossless SearchRecord materialization including witness & LocalCatalogueIdentity.
         for (std::size_t i = 0; i < input.tracks.size(); ++i) {
             const SearchRecord mat = snap->materializeSearchRecord(static_cast<std::uint32_t>(i));
-            const SearchRecord &exp = heapRecords[static_cast<qsizetype>(i)];
+            const SearchRecord &exp = heapRecords[i];
             QCOMPARE(mat.path, exp.path);
             QCOMPARE(mat.title, exp.title);
             QCOMPARE(mat.artistName, exp.artistName);
@@ -208,7 +209,7 @@ private slots:
             QCOMPARE(mat.source, exp.source);
             QCOMPARE(mat.localFile, exp.localFile);
             QCOMPARE(mat.localCatalogue, exp.localCatalogue);
-            if (exp.localCatalogue && !exp.localCatalogue->slot.isEmpty()) {
+            if (exp.localCatalogue && !exp.localCatalogue->slot.empty()) {
                 const Track playing = snap->materializeRadioTrack(static_cast<std::uint32_t>(i));
                 QVERIFY(playing.localCatalogue);
                 QCOMPARE(playing.localCatalogue->albumKey, exp.localCatalogue->albumKey);
@@ -224,54 +225,54 @@ private slots:
         QVERIFY(mappedIndex.isMapped());
         QCOMPARE(mappedIndex.size(), heapIndex.size());
 
-        const QStringList queries = {
-            QStringLiteral("miles"),
-            QStringLiteral("so what"),
-            QStringLiteral("utada"),
-            QStringLiteral("tokyo"),
-            QStringLiteral("akdangwangchil"),
-            QStringLiteral("strasse cafe"),
-            QStringLiteral("sigur ros"),
-            QStringLiteral("ext:oga"),
-            QStringLiteral("codec:vorbis"),
-            QStringLiteral("codec:alac"),
-            QStringLiteral("year:=1999"),
-            QStringLiteral("year:>=2015"),
-            QStringLiteral("rating:>=80"),
-            QStringLiteral("duration:>300s"),
-            QStringLiteral("sr:>=96000"),
-            QStringLiteral("br:>900"),
-            QStringLiteral("ch:=2"),
-            QStringLiteral("path:jazz"),
-            QStringLiteral("file:so"),
-            QStringLiteral("^so what$"),
-            QStringLiteral("'what'"),
-            QStringLiteral("miles | utada"),
-            QStringLiteral("flac !miles"),
-            QStringLiteral("a"),
+        const std::vector<std::string> queries = {
+            "miles",
+            "so what",
+            "utada",
+            "tokyo",
+            "akdangwangchil",
+            "strasse cafe",
+            "sigur ros",
+            "ext:oga",
+            "codec:vorbis",
+            "codec:alac",
+            "year:=1999",
+            "year:>=2015",
+            "rating:>=80",
+            "duration:>300s",
+            "sr:>=96000",
+            "br:>900",
+            "ch:=2",
+            "path:jazz",
+            "file:so",
+            "^so what$",
+            "'what'",
+            "miles | utada",
+            "flac !miles",
+            "a",
         };
 
         const ExclusionSet noExcludes;
-        const ExclusionSet pathExcludes = compileExcludes({{QStringLiteral("*japanese*"), ExcludeScope::Path}});
-        const ExclusionSet anyExcludes = compileExcludes({{QStringLiteral("*miles*"), ExcludeScope::AnyField}});
+        const ExclusionSet pathExcludes = compileExcludes({{"*japanese*", ExcludeScope::Path}});
+        const ExclusionSet anyExcludes = compileExcludes({{"*miles*", ExcludeScope::AnyField}});
 
-        for (const QString &qStr : queries) {
+        for (const std::string &qStr : queries) {
             const SearchQuery q = SearchQuery::parse(qStr);
             for (const bool fuzzy : {false, true}) {
                 for (const ExclusionSet *ex : {&noExcludes, &pathExcludes, &anyExcludes}) {
                     int heapTotal = 0, heapHidden = 0;
-                    QVector<int> heapIdx;
+                    std::vector<int> heapIdx;
                     const auto heapRes = heapIndex.match(q, fuzzy, *ex, &heapTotal, &heapIdx, nullptr, {}, &heapHidden);
 
                     int mapTotal = 0, mapHidden = 0;
-                    QVector<int> mapIdx;
+                    std::vector<int> mapIdx;
                     const auto mapRes = mappedIndex.match(q, fuzzy, *ex, &mapTotal, &mapIdx, nullptr, {}, &mapHidden);
 
                     QCOMPARE(mapTotal, heapTotal);
                     QCOMPARE(mapHidden, heapHidden);
                     QCOMPARE(mapIdx, heapIdx);
                     QCOMPARE(mapRes.size(), heapRes.size());
-                    for (qsizetype k = 0; k < heapRes.size(); ++k) {
+                    for (std::size_t k = 0; k < heapRes.size(); ++k) {
                         QCOMPARE(mapRes[k].index, heapRes[k].index);
                         QCOMPARE(mapRes[k].score, heapRes[k].score);
                         QCOMPARE(mapRes[k].rec.path, heapRes[k].rec.path);
@@ -283,30 +284,30 @@ private slots:
         // Verify NarrowingCache works seamlessly over mapped SearchIndex.
         NarrowingCache heapNarrow, mapNarrow;
         int ht = 0, mt = 0;
-        const auto hr1 = heapNarrow.run(heapIndex, SearchQuery::parse(QStringLiteral("mi")), true, noExcludes, 1, &ht);
-        const auto mr1 = mapNarrow.run(mappedIndex, SearchQuery::parse(QStringLiteral("mi")), true, noExcludes, 1, &mt);
+        const auto hr1 = heapNarrow.run(heapIndex, SearchQuery::parse("mi"), true, noExcludes, 1, &ht);
+        const auto mr1 = mapNarrow.run(mappedIndex, SearchQuery::parse("mi"), true, noExcludes, 1, &mt);
         QCOMPARE(mt, ht);
         QCOMPARE(mr1.size(), hr1.size());
-        const auto hr2 = heapNarrow.run(heapIndex, SearchQuery::parse(QStringLiteral("miles")), true, noExcludes, 1, &ht);
-        const auto mr2 = mapNarrow.run(mappedIndex, SearchQuery::parse(QStringLiteral("miles")), true, noExcludes, 1, &mt);
+        const auto hr2 = heapNarrow.run(heapIndex, SearchQuery::parse("miles"), true, noExcludes, 1, &ht);
+        const auto mr2 = mapNarrow.run(mappedIndex, SearchQuery::parse("miles"), true, noExcludes, 1, &mt);
         QCOMPARE(mt, ht);
         QCOMPARE(mr2.size(), hr2.size());
-        QCOMPARE(mr2.first().rec.path, hr2.first().rec.path);
+        QCOMPARE(mr2.front().rec.path, hr2.front().rec.path);
     }
 
     void ratingOverridesAtomicRewriteAndDelta()
     {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
-        const QString idxPath = dir.filePath(QStringLiteral("catalogue.idx"));
+        const std::string idxPath = dir.filePath(QStringLiteral("catalogue.idx")).toStdString();
 
         CatalogueBuildInput input;
         input.catalogueRevision = 7;
         input.tracks.push_back(makeTrack(
-            QStringLiteral("/music/a.flac"), QStringLiteral("Alpha"), QStringLiteral("Art"),
-            QStringLiteral("Art"), QStringLiteral("Alb"), QStringLiteral("2020"), QStringLiteral("flac"),
+            "/music/a.flac", "Alpha", "Art",
+            "Art", "Alb", "2020", "flac",
             40, 120000, 44100, 900, 2, {}, {},
-            QStringLiteral("recording_a"), QStringLiteral("recording_canon_a"), QStringLiteral("recording_obs_a")));
+            "recording_a", "recording_canon_a", "recording_obs_a"));
 
         QVERIFY(writeCatalogueProjection(idxPath, "stamp-r1", input));
         auto snap = CatalogueSnapshot::open(idxPath, "stamp-r1");
@@ -315,13 +316,13 @@ private slots:
         SearchIndex idx;
         idx.attachMapped(snap);
         // Update by canonical recording alias (not path!).
-        QVERIFY(idx.updateTrackRating({}, 80, QStringLiteral("recording_canon_a")));
-        QVERIFY(!idx.updateTrackRating({}, 80, QStringLiteral("recording_canon_a"))); // no-op second time
+        QVERIFY(idx.updateTrackRating({}, 80, "recording_canon_a"));
+        QVERIFY(!idx.updateTrackRating({}, 80, "recording_canon_a")); // no-op second time
 
         int total = 0;
-        const auto res = idx.match(SearchQuery::parse(QStringLiteral("rating:=80")), false, {}, &total);
+        const auto res = idx.match(SearchQuery::parse("rating:=80"), false, {}, &total);
         QCOMPARE(total, 1);
-        QCOMPARE(res.first().rec.rating0To100, 80);
+        QCOMPARE(res.front().rec.rating0To100, 80);
 
         // Atomic rewrite preserves stamp & updates rating on disk without re-folding.
         QVERIFY(snap->writeUpdatedRatings(idxPath, idx.mappedRatingOverrides()));
@@ -348,13 +349,13 @@ private slots:
     {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
-        const QString idxPath = dir.filePath(QStringLiteral("catalogue.idx"));
+        const std::string idxPath = dir.filePath(QStringLiteral("catalogue.idx")).toStdString();
 
         CatalogueBuildInput input;
         input.catalogueRevision = 1;
         input.tracks.push_back(makeTrack(
-            QStringLiteral("/music/one.flac"), QStringLiteral("One"), QStringLiteral("A"),
-            QStringLiteral("A"), QStringLiteral("Alb"), QStringLiteral("2021"), QStringLiteral("flac"),
+            "/music/one.flac", "One", "A",
+            "A", "Alb", "2021", "flac",
             60, 100000, 44100, 900, 2));
         QVERIFY(writeCatalogueProjection(idxPath, "stamp-1", input));
 
@@ -393,7 +394,7 @@ private slots:
     {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
-        const QString idxPath = dir.filePath(QStringLiteral("catalogue-50k.idx"));
+        const std::string idxPath = dir.filePath(QStringLiteral("catalogue-50k.idx")).toStdString();
 
         constexpr int kCount = 50000;
         CatalogueBuildInput input;
@@ -407,23 +408,23 @@ private slots:
                 : QStringLiteral("Track Number %1").arg(i);
             const QString path = QStringLiteral("/library/%1/%2/%3.flac").arg(artist, album).arg(i);
             CatalogueBuildTrack t;
-            t.record.path = path;
-            t.record.filename = QStringLiteral("%1.flac").arg(i);
-            t.record.title = title;
-            t.record.artistName = artist;
-            t.record.albumArtistName = artist;
-            t.record.albumTitle = album;
-            t.record.date = QStringLiteral("2020");
-            t.record.codec = QStringLiteral("flac");
+            t.record.path = path.toStdString();
+            t.record.filename = std::to_string(i) + ".flac";
+            t.record.title = title.toStdString();
+            t.record.artistName = artist.toStdString();
+            t.record.albumArtistName = t.record.artistName;
+            t.record.albumTitle = album.toStdString();
+            t.record.date = "2020";
+            t.record.codec = "flac";
             t.record.rating0To100 = (i % 5) * 20;
             t.record.durationMs = 200000;
             // Fast pre-folded ASCII norms for synthetic scale benchmark.
-            t.record.normTitle = title.toLower();
-            t.record.normArtist = artist.toLower();
+            t.record.normTitle = title.toLower().toStdString();
+            t.record.normArtist = artist.toLower().toStdString();
             t.record.normAlbumArtist = t.record.normArtist;
-            t.record.normAlbum = album.toLower();
+            t.record.normAlbum = album.toLower().toStdString();
             t.record.normFilename = t.record.filename;
-            t.record.normPath = path.toLower();
+            t.record.normPath = path.toLower().toStdString();
             t.fileRating = t.record.rating0To100;
             t.supportedAudio = true;
             input.tracks.push_back(std::move(t));
@@ -431,8 +432,8 @@ private slots:
 
         QElapsedTimer timer;
         timer.start();
-        QString err;
-        QVERIFY2(writeCatalogueProjection(idxPath, "bench-50k", input, {}, &err), qPrintable(err));
+        std::string err;
+        QVERIFY2(writeCatalogueProjection(idxPath, "bench-50k", input, {}, &err), err.c_str());
         const qint64 writeMs = timer.elapsed();
 
         timer.restart();
@@ -446,17 +447,17 @@ private slots:
 
         timer.restart();
         int totalExact = 0;
-        const auto resExact = idx.match(SearchQuery::parse(QStringLiteral("quantum midnight")), false, {}, &totalExact);
+        const auto resExact = idx.match(SearchQuery::parse("quantum midnight"), false, {}, &totalExact);
         const qint64 exactMs = timer.elapsed();
         QCOMPARE(totalExact, 1);
-        QCOMPARE(resExact.first().index, 37123);
+        QCOMPARE(resExact.front().index, 37123);
 
         timer.restart();
         int totalFuzzy = 0;
-        const auto resFuzzy = idx.match(SearchQuery::parse(QStringLiteral("qntmmdnght")), true, {}, &totalFuzzy);
+        const auto resFuzzy = idx.match(SearchQuery::parse("qntmmdnght"), true, {}, &totalFuzzy);
         const qint64 fuzzyMs = timer.elapsed();
         QCOMPARE(totalFuzzy, 1);
-        QCOMPARE(resFuzzy.first().index, 37123);
+        QCOMPARE(resFuzzy.front().index, 37123);
 
         qInfo() << "50K catalogue.idx:" << (snap->totalBytes() / (1024 * 1024)) << "MiB,"
                 << "write=" << writeMs << "ms,"
@@ -470,25 +471,25 @@ private slots:
     {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
-        const QString idxPath = dir.filePath(QStringLiteral("canon-flags.idx"));
+        const std::string idxPath = dir.filePath(QStringLiteral("canon-flags.idx")).toStdString();
 
         CatalogueBuildInput input;
         input.catalogueRevision = 7;
 
         CatalogueBuildTrack t1 = makeTrack(
-            QStringLiteral("/music/a.flac"), QStringLiteral("Song A"), QStringLiteral("Artist"),
-            QStringLiteral("Artist"), QStringLiteral("Album"), QStringLiteral("2020"),
-            QStringLiteral("flac"), 80, 200000, 44100, 900, 2, {}, {},
-            QStringLiteral("recording_a"), QStringLiteral("recording_canon"), QStringLiteral("recording_a"));
+            "/music/a.flac", "Song A", "Artist",
+            "Artist", "Album", "2020",
+            "flac", 80, 200000, 44100, 900, 2, {}, {},
+            "recording_a", "recording_canon", "recording_a");
         t1.neverRadio = true;
         t1.observedNeverRadio = true;
 
         // SameAs peer: canonical flag is true, observed flag stays false.
         CatalogueBuildTrack t2 = makeTrack(
-            QStringLiteral("/music/b.flac"), QStringLiteral("Song A (Remaster)"), QStringLiteral("Artist"),
-            QStringLiteral("Artist"), QStringLiteral("Album Deluxe"), QStringLiteral("2024"),
-            QStringLiteral("flac"), 80, 200000, 44100, 900, 2, {}, {},
-            QStringLiteral("recording_b"), QStringLiteral("recording_canon"), QStringLiteral("recording_b"));
+            "/music/b.flac", "Song A (Remaster)", "Artist",
+            "Artist", "Album Deluxe", "2024",
+            "flac", 80, 200000, 44100, 900, 2, {}, {},
+            "recording_b", "recording_canon", "recording_b");
         t2.neverRadio = true;
         t2.observedNeverRadio = false;
         t2.noLearn = true;
@@ -497,8 +498,8 @@ private slots:
         input.tracks.push_back(std::move(t1));
         input.tracks.push_back(std::move(t2));
 
-        QString err;
-        QVERIFY2(writeCatalogueProjection(idxPath, "canon-flags-1", input, {}, &err), qPrintable(err));
+        std::string err;
+        QVERIFY2(writeCatalogueProjection(idxPath, "canon-flags-1", input, {}, &err), err.c_str());
         auto snap = CatalogueSnapshot::open(idxPath, "canon-flags-1");
         QVERIFY(snap != nullptr);
 
@@ -535,13 +536,14 @@ private slots:
     {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
-        const QString idxPath = dir.filePath(QStringLiteral("corrupt-cat.idx"));
+        const QString idxPathQ = dir.filePath(QStringLiteral("corrupt-cat.idx"));
+        const std::string idxPath = idxPathQ.toStdString();
 
         CatalogueBuildInput input;
         input.catalogueRevision = 1;
         input.tracks.push_back(makeTrack(
-            QStringLiteral("/music/sub/one.flac"), QStringLiteral("One"), QStringLiteral("A"),
-            QStringLiteral("A"), QStringLiteral("Alb"), QStringLiteral("2021"), QStringLiteral("flac"),
+            "/music/sub/one.flac", "One", "A",
+            "A", "Alb", "2021", "flac",
             60, 100000, 44100, 900, 2));
         QVERIFY(writeCatalogueProjection(idxPath, "corrupt-stamp", input));
         auto baseline = CatalogueSnapshot::open(idxPath, "corrupt-stamp");
@@ -549,7 +551,7 @@ private slots:
         QVERIFY(baseline->folderNodes().size() >= 2);
 
         // Corrupt folder[0].parent to create a self-cycle (parent == 0) in CatSecFolderNodes.
-        QFile file(idxPath);
+        QFile file(idxPathQ);
         QVERIFY(file.open(QIODevice::ReadWrite));
         QByteArray bytes = file.readAll();
         const auto *origFolders = baseline->folderNodes().data();

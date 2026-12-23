@@ -1,11 +1,11 @@
 #include "core/MetadataBlob.h"
 #include "db/Database.h"
-#include "db/SqlUtilQt.h"
+#include "../TestSqlUtilQt.h"
 #include "domain/ProcessCoordinator.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/Twin.h"
 #include "musicdata/TypeId.h"
-#include "scanner/FileTagCaptureQt.h"
+#include "scanner/FileTagCapture.h"
 #include "scanner/FileTagObservation.h"
 #include "scanner/ScanPipeline.h"
 
@@ -251,14 +251,13 @@ void controls(const ::Track &completed, const std::string &origin)
     expectFailure(*prepared, ids, FileObservationError::UnexpectedAssignment);
 
     auto corrupt = completed;
-    corrupt.fullMetadataBlob.chop(1);
+    if (!corrupt.fullMetadataBlob.empty()) corrupt.fullMetadataBlob.pop_back();
     const auto invalid = prepareFileObservation(fileTagCaptureFromTrack(corrupt));
     require(!invalid && invalid.error().code == FileObservationError::InvalidArchive, "Truncated archive was admitted");
     MetadataBlob::FullMetadata huge;
     huge.tags.emplace("LARGE", std::vector<std::string>{std::string(257 * 1024, 'x')});
     const auto encoded = MetadataBlob::encode(huge);
-    corrupt.fullMetadataBlob = QByteArray(
-        reinterpret_cast<const char *>(encoded.data.data()), static_cast<qsizetype>(encoded.data.size()));
+    corrupt.fullMetadataBlob = encoded.data;
     corrupt.fullMetadataRawSize = 0;
     const auto oversized = prepareFileObservation(fileTagCaptureFromTrack(corrupt));
     require(!oversized && oversized.error().code == FileObservationError::TooLarge, "Oversized archive was admitted");
@@ -267,8 +266,7 @@ void controls(const ::Track &completed, const std::string &origin)
 void coverageGrid(const ::Track &completed, const QDir &out, const std::string &origin)
 {
     auto local = MetadataBlob::decode(
-        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(completed.fullMetadataBlob.constData()),
-                                      static_cast<std::size_t>(completed.fullMetadataBlob.size())),
+        std::span<const std::uint8_t>(completed.fullMetadataBlob.data(), completed.fullMetadataBlob.size()),
         completed.fullMetadataRawSize);
     require(local.tags.contains("GENRE")
         && local.tags.at("GENRE") == std::vector<std::string>{"Pop", "Jazz", "Pop"}
@@ -277,8 +275,7 @@ void coverageGrid(const ::Track &completed, const QDir &out, const std::string &
     const auto emitGrid = [&](QStringView name) {
         auto track = completed;
         const auto encoded = MetadataBlob::encode(local);
-        track.fullMetadataBlob = QByteArray(
-            reinterpret_cast<const char *>(encoded.data.data()), static_cast<qsizetype>(encoded.data.size()));
+        track.fullMetadataBlob = encoded.data;
         track.fullMetadataRawSize = encoded.rawSize;
         const auto prepared = prepareFileObservation(fileTagCaptureFromTrack(track));
         require(prepared.has_value(), "Could not prepare coverage fixture");
@@ -356,7 +353,7 @@ void measure(const ::Track &track, const FileObservationIds &ids, int repeats)
         for (const auto &record : batch->records)
             bytes += record.body.size();
     }
-    std::cout << "cost " << track.filename.toStdString() << " repeats " << repeats
+    std::cout << "cost " << track.filename << " repeats " << repeats
               << " archive-json " << track.fullMetadataRawSize << " archive-zstd " << track.fullMetadataBlob.size()
               << " cbor " << bytes << " prepare-us " << static_cast<double>(prepareNs) / repeats / 1000.0
               << " materialize-us " << static_cast<double>(materializeNs) / repeats / 1000.0 << '\n';
@@ -376,16 +373,17 @@ void scan(const QDir &music, const QDir &out, bool benchmark)
     const auto corePath = take(CorePath::checked(AppPaths::resolveProfile(), generation));
     const auto origin = take(take(CoreStore::open(corePath)).installation()).writerOrigin;
 
-    const auto connection = u"file-observations-legacy"_s;
+    const std::string connection = "file-observations-legacy";
     Database legacy(connection);
-    require(legacy.open(out.filePath(u"legacy.sqlite"_s)), "Open isolated legacy library");
+    require(legacy.open(out.filePath(u"legacy.sqlite"_s).toStdString()), "Open isolated legacy library");
     ScanPipeline::Options options;
     options.lowPriority = false;
     options.walkerThreads = options.tagThreads = 1;
     options.guessPlaceholders = true;
-    const auto paths = music.entryList(QDir::Files).size();
-    ScanPipeline first(music.path(), 0, legacy.trackFingerprints().value(), options);
-    first.enumeratedReady.connect([&](const QVector<::Track> &rows) {
+    const auto paths = static_cast<std::size_t>(music.entryList(QDir::Files).size());
+    const std::string musicPathStd = music.path().toStdString();
+    ScanPipeline first(musicPathStd, 0, legacy.trackFingerprints().value(), options);
+    first.enumeratedReady.connect([&](const std::vector<::Track> &rows) {
         for (const auto &track : rows) {
             const auto result = prepareFileObservation(fileTagCaptureFromTrack(track));
             require(!result && result.error().code == FileObservationError::NotCompleted, "Placeholder accepted");
@@ -396,9 +394,9 @@ void scan(const QDir &music, const QDir &out, bool benchmark)
     const auto pending = legacy.enumeratedOnlyPaths();
     require(pending.size() == paths && paths > 0, "Foreground did not queue lazy-fill placeholders");
 
-    QVector<::Track> completed;
-    ScanPipeline fill(music.path(), pending, options);
-    fill.batchReady.connect([&](const QVector<::Track> &batch) {
+    std::vector<::Track> completed;
+    ScanPipeline fill(musicPathStd, pending, options);
+    fill.batchReady.connect([&](const std::vector<::Track> &batch) {
         for (const auto &row : batch) {
             legacy.upsertTrack(row);
             completed.push_back(row);
@@ -415,8 +413,8 @@ void scan(const QDir &music, const QDir &out, bool benchmark)
     require(artistRow.has_value() && *artistRow && artistCodes->columnInt(0) == 0,
             "H0 legacy artist ID premise changed");
 
-    qsizetype remapped = 0;
-    ScanPipeline rescan(music.path(), 0, legacy.trackFingerprints().value(), options);
+    std::size_t remapped = 0;
+    ScanPipeline rescan(musicPathStd, 0, legacy.trackFingerprints().value(), options);
     rescan.batchReady.connect([&](const auto &batch) { remapped += batch.size(); });
     rescan.run();
     require(remapped == 0, "Unchanged files reached the mapper again");
@@ -428,10 +426,11 @@ void scan(const QDir &music, const QDir &out, bool benchmark)
         const auto ids = fixtureIds(*prepared, origin, ++fixture);
         auto batch = prepared->materialize(ids);
         if (!batch)
-            throw std::runtime_error("Could not materialize " + track.filename.toStdString() + " (error "
+            throw std::runtime_error("Could not materialize " + track.filename + " (error "
                 + std::to_string(batch.error().code) + " " + std::string(batch.error().coordinate) + ")");
-        const auto filename = track.filename.toStdString();
-        document(*batch, ids, out.filePath(track.filename + u".mzt"_s).toStdString());
+        const auto &filename = track.filename;
+        const QString filenameQ = QString::fromStdString(filename);
+        document(*batch, ids, out.filePath(filenameQ + u".mzt"_s).toStdString());
         std::cout << filename << " legacy-rating " << track.rating0To100 << '\n';
         if (benchmark && (filename.starts_with("B0.") || filename == "large.flac"))
             measure(track, ids, filename == "large.flac" ? 40 : 200);
@@ -439,7 +438,7 @@ void scan(const QDir &music, const QDir &out, bool benchmark)
         const auto rematerialize = [&](const FileObservationIds &bindings, QStringView variant) {
             const auto candidate = prepared->materialize(bindings);
             require(candidate.has_value(), "Rebinding the same prepared capture failed");
-            document(*candidate, bindings, out.filePath(track.filename + variant.toString() + u".mzt"_s).toStdString());
+            document(*candidate, bindings, out.filePath(filenameQ + variant.toString() + u".mzt"_s).toStdString());
         };
         if (filename == "H0.wav") {
             auto bindings = ids;

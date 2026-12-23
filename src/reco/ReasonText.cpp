@@ -1,56 +1,59 @@
 #include "reco/ReasonText.h"
 
-#include <QStringList>
-
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace {
 
 // Below this magnitude, the scorer contribution reads as noise in a tooltip.
 constexpr double kExplainThreshold = 0.15;
-constexpr int kMaxPositivePhrases = 3;
-constexpr int kMaxNegativePhrases = 2;
+constexpr std::size_t kMaxPositivePhrases = 3;
+constexpr std::size_t kMaxNegativePhrases = 2;
+constexpr std::string_view kSeparator = " \xC2\xB7 ";
 
-QString phraseFor(const QString &name)
+std::string phraseFor(std::string_view name)
 {
-    if (name == QStringLiteral("genre")) {
-        return QStringLiteral("matches the session's mood");
+    if (name == "genre") {
+        return "matches the session's mood";
     }
-    if (name == QStringLiteral("era")) {
-        return QStringLiteral("from a similar era");
+    if (name == "era") {
+        return "from a similar era";
     }
-    if (name == QStringLiteral("tempo")) {
-        return QStringLiteral("matches the pace");
+    if (name == "tempo") {
+        return "matches the pace";
     }
-    if (name == QStringLiteral("energy")) {
-        return QStringLiteral("similar energy");
+    if (name == "energy") {
+        return "similar energy";
     }
-    if (name == QStringLiteral("audio")) {
-        return QStringLiteral("sounds similar");
+    if (name == "audio") {
+        return "sounds similar";
     }
-    if (name == QStringLiteral("rating")) {
-        return QStringLiteral("you rate it highly");
+    if (name == "rating") {
+        return "you rate it highly";
     }
-    if (name == QStringLiteral("history")) {
-        return QStringLiteral("a longtime favorite");
+    if (name == "history") {
+        return "a longtime favorite";
     }
-    if (name == QStringLiteral("novelty")) {
-        return QStringLiteral("a fresh discovery");
+    if (name == "novelty") {
+        return "a fresh discovery";
     }
-    if (name == QStringLiteral("recency")) {
-        return QStringLiteral("heard recently");
+    if (name == "recency") {
+        return "heard recently";
     }
-    if (name == QStringLiteral("skips")) {
-        return QStringLiteral("often skipped early");
+    if (name == "skips") {
+        return "often skipped early";
     }
-    if (name == QStringLiteral("same-artist")) {
-        return QStringLiteral("artist just played");
+    if (name == "same-artist") {
+        return "artist just played";
     }
-    return name;
+    return std::string(name);
 }
 
-QList<TrackScorer::Component> sortedByMagnitude(QList<TrackScorer::Component> components)
+std::vector<TrackScorer::Component> sortedByMagnitude(std::vector<TrackScorer::Component> components)
 {
     std::sort(components.begin(), components.end(), [](const auto &left, const auto &right) {
         return std::abs(left.value) > std::abs(right.value);
@@ -58,18 +61,30 @@ QList<TrackScorer::Component> sortedByMagnitude(QList<TrackScorer::Component> co
     return components;
 }
 
+std::string joinWith(const std::vector<std::string> &parts, std::string_view sep)
+{
+    std::string out;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        if (i > 0) {
+            out.append(sep);
+        }
+        out.append(parts[i]);
+    }
+    return out;
+}
+
 } // namespace
 
 namespace ReasonText {
 
-QString sentence(const QList<TrackScorer::Component> &components)
+std::string sentence(const std::vector<TrackScorer::Component> &components)
 {
-    QStringList positiveParts;
-    QStringList negativeParts;
-    QString tasteSeed;
+    std::vector<std::string> positiveParts;
+    std::vector<std::string> negativeParts;
+    std::string tasteSeed;
 
     for (const TrackScorer::Component &component : sortedByMagnitude(components)) {
-        if (component.name.startsWith(QLatin1String("taste seed: "))) {
+        if (component.name.starts_with("taste seed: ")) {
             tasteSeed = component.name;
             continue;
         }
@@ -85,38 +100,36 @@ QString sentence(const QList<TrackScorer::Component> &components)
         }
     }
 
-    if (!tasteSeed.isEmpty()) {
-        positiveParts.prepend(tasteSeed);
+    if (!tasteSeed.empty()) {
+        positiveParts.insert(positiveParts.begin(), std::move(tasteSeed));
     }
 
-    if (positiveParts.isEmpty() && negativeParts.isEmpty()) {
+    if (positiveParts.empty() && negativeParts.empty()) {
         return {};
     }
-    if (positiveParts.isEmpty()) {
-        return QStringLiteral("Radio pick (held back): ") + negativeParts.join(QStringLiteral(" · "));
+    if (positiveParts.empty()) {
+        return "Radio pick (held back): " + joinWith(negativeParts, kSeparator);
     }
 
-    QString result = QStringLiteral("Radio pick: ") + positiveParts.join(QStringLiteral(" · "));
-    if (!negativeParts.isEmpty()) {
-        result += QStringLiteral(" (held back: ") + negativeParts.join(QStringLiteral(" · "))
-            + QStringLiteral(")");
+    std::string result = "Radio pick: " + joinWith(positiveParts, kSeparator);
+    if (!negativeParts.empty()) {
+        result += " (held back: " + joinWith(negativeParts, kSeparator) + ")";
     }
     return result;
 }
 
-QString breakdown(const QList<TrackScorer::Component> &components)
+std::string breakdown(const std::vector<TrackScorer::Component> &components)
 {
-    QStringList parts;
-    const QList<TrackScorer::Component> sorted = sortedByMagnitude(components);
+    std::vector<std::string> parts;
+    const std::vector<TrackScorer::Component> sorted = sortedByMagnitude(components);
     parts.reserve(sorted.size());
     for (const TrackScorer::Component &component : sorted) {
         const double rounded = std::round(component.value * 10.0) / 10.0;
-        parts.push_back(QStringLiteral("%1 %2%3")
-                            .arg(component.name,
-                                 rounded >= 0.0 ? QStringLiteral("+") : QStringLiteral("-"))
-                            .arg(std::abs(rounded), 0, 'f', 1));
+        char buf[64]{};
+        std::snprintf(buf, sizeof(buf), "%s%.1f", rounded >= 0.0 ? "+" : "-", std::abs(rounded));
+        parts.push_back(component.name + " " + buf);
     }
-    return parts.join(QStringLiteral(" · "));
+    return joinWith(parts, kSeparator);
 }
 
 } // namespace ReasonText

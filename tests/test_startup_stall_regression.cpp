@@ -174,15 +174,15 @@ private slots:
 
             auto *core = seedHost.inlineRuntime();
             QVERIFY(core != nullptr);
-            QVector<Track> localTracks;
+            std::vector<Track> localTracks;
             for (int i = 0; i < 40; ++i) {
                 Track t;
-                t.path = QStringLiteral("/music/local-%1.flac").arg(i);
-                t.title = QStringLiteral("Local %1").arg(i);
-                t.artistName = QStringLiteral("Local Artist");
+                t.path = "/music/local-" + std::to_string(i) + ".flac";
+                t.title = "Local " + std::to_string(i);
+                t.artistName = "Local Artist";
                 t.durationMs = 180000;
                 t.mpdCatalogue = true;
-                localTracks.append(t);
+                localTracks.push_back(std::move(t));
             }
             core->player()->resetQueue(localTracks, 0, 1);
             core->queueSession()->saveCurrentQueueAs(QStringLiteral("Local Saved A"));

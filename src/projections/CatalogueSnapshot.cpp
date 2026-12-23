@@ -2,9 +2,6 @@
 
 #include "search/fold/Fold.h"
 
-#include <QByteArray>
-#include <QVarLengthArray>
-
 #include <algorithm>
 #include <cstring>
 #include <limits>
@@ -77,19 +74,6 @@ public:
         return ref;
     }
 
-    StringRef intern(const QString &s)
-    {
-        if (s.isEmpty()) return {0, 0};
-        const QByteArray utf8 = s.toUtf8();
-        return intern(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())));
-    }
-
-    StringRef intern(const QByteArray &bytes)
-    {
-        if (bytes.isEmpty()) return {0, 0};
-        return intern(std::string_view(bytes.constData(), static_cast<std::size_t>(bytes.size())));
-    }
-
     bool overflowed() const noexcept { return m_overflow; }
     const std::vector<char> &bytes() const noexcept { return m_data; }
 
@@ -122,28 +106,7 @@ struct FolderKeyHash {
 
 std::uint64_t maskFromUtf8(std::string_view utf8)
 {
-    if (utf8.empty()) return 0;
-    // Fast path for pure ASCII (95%+ of folded strings).
-    bool ascii = true;
-    std::uint64_t mask = 0;
-    for (const unsigned char c : utf8) {
-        if (c >= 0x80) {
-            ascii = false;
-            break;
-        }
-        if (c >= 'a' && c <= 'z') {
-            mask |= std::uint64_t{1} << (c - 'a');
-        } else if (c >= '0' && c <= '9') {
-            mask |= std::uint64_t{1} << (26 + c - '0');
-        } else if (c == 0x1F) {
-            mask |= std::uint64_t{1} << 63;
-        } else {
-            mask |= std::uint64_t{1} << 36;
-        }
-    }
-    if (ascii) return mask;
-    const QString wide = QString::fromUtf8(utf8.data(), static_cast<qsizetype>(utf8.size()));
-    return Search::normCharacterMask(QStringView(wide));
+    return Search::normCharacterMask(utf8);
 }
 
 bool validStringRef(StringRef ref, std::size_t poolSize) noexcept
@@ -302,13 +265,13 @@ CatalogueDelta::FlagEdit CatalogueDelta::flagsFor(
 
 // ---- CatalogueSnapshot -----------------------------------------------------
 
-std::shared_ptr<const CatalogueSnapshot> CatalogueSnapshot::open(const QString &path,
+std::shared_ptr<const CatalogueSnapshot> CatalogueSnapshot::open(const std::string &path,
                                                                  std::string_view expectedStamp,
                                                                  OpenOptions options,
                                                                  OpenFailure *failureOut)
 {
     if (!expectedStamp.empty()) options.expectedStamp = expectedStamp;
-    auto opened = openMappedProjection(path.toStdString(), kCatalogueMagic, kCatalogueFormatVersion, options);
+    auto opened = openMappedProjection(path, kCatalogueMagic, kCatalogueFormatVersion, options);
     if (failureOut) *failureOut = opened.failure;
     if (!opened) return nullptr;
 
@@ -416,18 +379,15 @@ std::string_view CatalogueSnapshot::string(std::uint32_t off, std::uint32_t len)
     return std::string_view(m_strings.data() + off, len);
 }
 
-QString CatalogueSnapshot::qstring(StringRef ref) const
+std::string CatalogueSnapshot::str(StringRef ref) const
 {
-    const std::string_view sv = string(ref);
-    if (sv.empty()) return {};
-    return QString::fromUtf8(sv.data(), static_cast<qsizetype>(sv.size()));
+    return std::string(string(ref));
 }
 
-QByteArray CatalogueSnapshot::blob(StringRef ref) const
+std::vector<std::uint8_t> CatalogueSnapshot::blob(StringRef ref) const
 {
     const auto sp = blobSpan(ref);
-    if (sp.empty()) return {};
-    return QByteArray(reinterpret_cast<const char *>(sp.data()), static_cast<qsizetype>(sp.size()));
+    return std::vector<std::uint8_t>(sp.begin(), sp.end());
 }
 
 std::span<const std::uint8_t> CatalogueSnapshot::blobSpan(StringRef ref) const noexcept
@@ -519,30 +479,30 @@ std::optional<std::uint32_t> CatalogueSnapshot::findBrowseAlbum(std::string_view
     return std::nullopt;
 }
 
-QStringList CatalogueSnapshot::trackFoldedGenres(std::uint32_t index) const
+std::vector<std::string> CatalogueSnapshot::trackFoldedGenres(std::uint32_t index) const
 {
-    QStringList out;
+    std::vector<std::string> out;
     if (index >= m_tracks.size()) return out;
     const PackedTrack &tr = m_tracks[index];
     if (!validRange(tr.genresOff, tr.genresLen, m_trackGenres.size())) return out;
-    out.reserve(static_cast<qsizetype>(tr.genresLen));
+    out.reserve(tr.genresLen);
     for (std::uint32_t i = 0; i < tr.genresLen; ++i) {
         const std::uint16_t gid = m_trackGenres[tr.genresOff + i];
-        if (gid < m_genreTable.size()) out.push_back(qstring(m_genreTable[gid]));
+        if (gid < m_genreTable.size()) out.push_back(str(m_genreTable[gid]));
     }
     return out;
 }
 
-QStringList CatalogueSnapshot::trackMediaTags(std::uint32_t index) const
+std::vector<std::string> CatalogueSnapshot::trackMediaTags(std::uint32_t index) const
 {
-    QStringList out;
+    std::vector<std::string> out;
     if (index >= m_tracks.size()) return out;
     const PackedTrack &tr = m_tracks[index];
     if (!validRange(tr.mediaOff, tr.mediaLen, m_trackMedia.size())) return out;
-    out.reserve(static_cast<qsizetype>(tr.mediaLen));
+    out.reserve(tr.mediaLen);
     for (std::uint32_t i = 0; i < tr.mediaLen; ++i) {
         const std::uint16_t mid = m_trackMedia[tr.mediaOff + i];
-        if (mid < m_mediaTable.size()) out.push_back(qstring(m_mediaTable[mid]));
+        if (mid < m_mediaTable.size()) out.push_back(str(m_mediaTable[mid]));
     }
     return out;
 }
@@ -553,20 +513,20 @@ Search::SearchRecord CatalogueSnapshot::materializeSearchRecord(std::uint32_t in
     Search::SearchRecord r;
     if (index >= m_tracks.size()) return r;
     const PackedTrack &tr = m_tracks[index];
-    r.title = qstring(tr.title);
-    r.artistName = qstring(tr.artistName);
-    r.albumArtistName = qstring(tr.albumArtistName);
-    r.albumTitle = qstring(tr.albumTitle);
-    r.date = qstring(tr.date);
-    r.filename = qstring(tr.filename);
-    r.path = qstring(tr.path);
+    r.title = str(tr.title);
+    r.artistName = str(tr.artistName);
+    r.albumArtistName = str(tr.albumArtistName);
+    r.albumTitle = str(tr.albumTitle);
+    r.date = str(tr.date);
+    r.filename = str(tr.filename);
+    r.path = str(tr.path);
 
-    r.normTitle = qstring(tr.normTitle);
-    r.normArtist = qstring(tr.normArtist);
-    r.normAlbumArtist = qstring(tr.normAlbumArtist);
-    r.normAlbum = qstring(tr.normAlbum);
-    r.normFilename = qstring(tr.normFilename);
-    r.normPath = qstring(tr.normPath);
+    r.normTitle = str(tr.normTitle);
+    r.normArtist = str(tr.normArtist);
+    r.normAlbumArtist = str(tr.normAlbumArtist);
+    r.normAlbum = str(tr.normAlbum);
+    r.normFilename = str(tr.normFilename);
+    r.normPath = str(tr.normPath);
 
     r.durationMs = tr.durationMs;
     r.rating0To100 = ratingOverride ? *ratingOverride : tr.effectiveRating;
@@ -574,7 +534,7 @@ Search::SearchRecord CatalogueSnapshot::materializeSearchRecord(std::uint32_t in
     r.bitrateKbps = tr.bitrateKbps;
     r.channels = tr.channels;
     r.bitDepth = tr.bitDepth;
-    r.codec = qstring(tr.codec);
+    r.codec = str(tr.codec);
 
     r.trackNumber = tr.trackNumber;
     r.discNumber = tr.discNumber;
@@ -584,7 +544,7 @@ Search::SearchRecord CatalogueSnapshot::materializeSearchRecord(std::uint32_t in
 
     if (tr.flags & TrackFlagHasLocalFile) {
         LocalFileIdentity lf;
-        lf.id = qstring(tr.fileId);
+        lf.id = str(tr.fileId);
         lf.placementVersion = tr.placementVersion;
         lf.adHoc = (tr.flags & TrackFlagAdHoc) != 0;
         lf.observed.signature.size = tr.obsSize;
@@ -601,18 +561,18 @@ Search::SearchRecord CatalogueSnapshot::materializeSearchRecord(std::uint32_t in
 
     if (tr.flags & TrackFlagHasLocalCatalogue) {
         LocalCatalogueIdentity lc;
-        lc.artistKey = qstring(tr.artistKey);
-        lc.albumKey = qstring(tr.albumKey);
-        lc.release = qstring(tr.release);
-        lc.slot = qstring(tr.slot);
-        lc.recording = qstring(tr.recording);
-        lc.canonicalRecording = qstring(tr.canonicalRecording);
-        lc.observedRecording = qstring(tr.observedRecording);
+        lc.artistKey = str(tr.artistKey);
+        lc.albumKey = str(tr.albumKey);
+        lc.release = str(tr.release);
+        lc.slot = str(tr.slot);
+        lc.recording = str(tr.recording);
+        lc.canonicalRecording = str(tr.canonicalRecording);
+        lc.observedRecording = str(tr.observedRecording);
         const auto copyList = [this](std::uint32_t off, std::uint32_t len) {
-            QStringList list;
+            std::vector<std::string> list;
             const auto refs = stringRefSlice(off, len);
-            list.reserve(static_cast<qsizetype>(refs.size()));
-            for (const StringRef ref : refs) list.push_back(qstring(ref));
+            list.reserve(refs.size());
+            for (const StringRef ref : refs) list.push_back(str(ref));
             return list;
         };
         lc.albumArtists = copyList(tr.albumArtistsOff, tr.albumArtistsLen);
@@ -639,12 +599,12 @@ Track CatalogueSnapshot::materializeTrack(std::uint32_t index, const CatalogueDe
     }
     const Search::SearchRecord rec = materializeSearchRecord(index, ratingOverride);
     t = Search::trackFromRecord(rec);
-    t.originalDate = qstring(tr.originalDate);
+    t.originalDate = str(tr.originalDate);
     t.rating0To100 = tr.fileRating;
     t.effectiveRating0To100 = ratingOverride ? *ratingOverride : tr.effectiveRating;
     t.hasUserRating = hasUserRating;
-    t.musicBrainz.recordingId = qstring(tr.mbRecordingId);
-    t.musicBrainz.releaseGroupId = qstring(tr.mbReleaseGroupId);
+    t.musicBrainz.recordingId = str(tr.mbRecordingId);
+    t.musicBrainz.releaseGroupId = str(tr.mbReleaseGroupId);
     return t;
 }
 
@@ -659,11 +619,11 @@ Track CatalogueSnapshot::materializeRadioTrack(std::uint32_t index, const Catalo
     if (index >= m_tracks.size()) return t;
     const PackedTrack &tr = m_tracks[index];
     if (tr.flags & TrackFlagHasRadioSummary) {
-        t.title = qstring(tr.fileTitle);
-        t.albumArtistName = qstring(tr.fileAlbumArtist);
-        t.albumTitle = qstring(tr.fileAlbumTitle);
-        t.date = qstring(tr.fileDate);
-        t.originalDate = qstring(tr.fileOriginalDate);
+        t.title = str(tr.fileTitle);
+        t.albumArtistName = str(tr.fileAlbumArtist);
+        t.albumTitle = str(tr.fileAlbumTitle);
+        t.date = str(tr.fileDate);
+        t.originalDate = str(tr.fileOriginalDate);
         t.trackNumber = tr.fileTrackNumber;
         t.discNumber = tr.fileDiscNumber;
     }
@@ -677,13 +637,11 @@ Track CatalogueSnapshot::materializeRadioTrack(std::uint32_t index, const Catalo
             lc.slot.clear();
             lc.sourceLinks.clear();
             lc.playLinks.clear();
-            lc.albumKey = t.localFile ? t.localFile->id : QString{};
-        } else if (lc.slot.isEmpty()) {
+            lc.albumKey = t.localFile ? t.localFile->id : std::string{};
+        } else if (lc.slot.empty()) {
             lc.release.clear();
-            lc.albumKey = t.localFile ? t.localFile->id : QString{};
-        } else if (lc.albumKey.isEmpty()) {
-            // A scanner release can belong to a grouped Library album. Playback
-            // navigation needs the browse key alongside the exact release and slot.
+            lc.albumKey = t.localFile ? t.localFile->id : std::string{};
+        } else if (lc.albumKey.empty()) {
             lc.albumKey = lc.release;
         }
     }
@@ -754,9 +712,9 @@ Artist CatalogueSnapshot::materializeBrowseArtist(std::uint32_t artistIndex) con
     Artist a;
     if (artistIndex >= m_browseArtists.size()) return a;
     const PackedBrowseArtist &src = m_browseArtists[artistIndex];
-    a.browseId = qstring(src.browseId);
-    a.name = qstring(src.name);
-    a.browseDetail = qstring(src.browseDetail);
+    a.browseId = str(src.browseId);
+    a.name = str(src.name);
+    a.browseDetail = str(src.browseDetail);
     a.albumCount = src.albumCount;
     return a;
 }
@@ -766,30 +724,29 @@ Album CatalogueSnapshot::materializeBrowseAlbum(std::uint32_t albumIndex) const
     Album a;
     if (albumIndex >= m_browseAlbums.size()) return a;
     const PackedBrowseAlbum &src = m_browseAlbums[albumIndex];
-    a.browseId = qstring(src.browseId);
-    a.title = qstring(src.title);
-    a.albumArtistName = qstring(src.albumArtistName);
-    a.date = qstring(src.date);
-    a.originalDate = qstring(src.originalDate);
-    a.representativeDir = qstring(src.representativeDir);
-    a.browseDetail = qstring(src.browseDetail);
+    a.browseId = str(src.browseId);
+    a.title = str(src.title);
+    a.albumArtistName = str(src.albumArtistName);
+    a.date = str(src.date);
+    a.originalDate = str(src.originalDate);
+    a.representativeDir = str(src.representativeDir);
+    a.browseDetail = str(src.browseDetail);
     a.addedMtime = src.addedMtime;
     a.trackCount = src.trackCount;
     return a;
 }
 
-bool CatalogueSnapshot::writeUpdatedRatings(const QString &destPath,
-                                            const QHash<int, int> &ratingOverrides,
+bool CatalogueSnapshot::writeUpdatedRatings(const std::string &destPath,
+                                            const std::unordered_map<int, int> &ratingOverrides,
                                             const std::function<bool()> &cancelled,
-                                            QString *errorOut) const
+                                            std::string *errorOut) const
 {
     if (cancelled && cancelled()) return false;
     std::vector<PackedTrack> updatedTracks(m_tracks.begin(), m_tracks.end());
-    for (auto it = ratingOverrides.cbegin(); it != ratingOverrides.cend(); ++it) {
+    for (const auto &[idx, val] : ratingOverrides) {
         if (cancelled && cancelled()) return false;
-        const int idx = it.key();
         if (idx < 0 || static_cast<std::size_t>(idx) >= updatedTracks.size()) continue;
-        updatedTracks[static_cast<std::size_t>(idx)].effectiveRating = it.value();
+        updatedTracks[static_cast<std::size_t>(idx)].effectiveRating = val;
         updatedTracks[static_cast<std::size_t>(idx)].flags |= TrackFlagHasUserRating;
     }
     if (cancelled && cancelled()) return false;
@@ -819,24 +776,21 @@ bool CatalogueSnapshot::writeUpdatedRatings(const QString &destPath,
         {CatSecBrowseSources, 8, existingSection(CatSecBrowseSources)},
         {CatSecBlobPool, 8, existingSection(CatSecBlobPool)},
     }};
-    std::string writeErr;
-    const bool ok = writeMappedProjection(destPath.toStdString(), kCatalogueMagic, kCatalogueFormatVersion,
-                                          m_snapshot->stamp(), sections, &writeErr);
-    if (!ok && errorOut) *errorOut = QString::fromStdString(writeErr);
-    return ok;
+    return writeMappedProjection(destPath, kCatalogueMagic, kCatalogueFormatVersion,
+                                 m_snapshot->stamp(), sections, errorOut);
 }
 
 // ---- writeCatalogueProjection ----------------------------------------------
 
-bool writeCatalogueProjection(const QString &destPath,
+bool writeCatalogueProjection(const std::string &destPath,
                               std::string_view stamp,
                               const CatalogueBuildInput &input,
                               const std::function<bool()> &cancelled,
-                              QString *errorOut)
+                              std::string *errorOut)
 {
     if (cancelled && cancelled()) return false;
     if (input.tracks.size() > std::numeric_limits<std::uint32_t>::max()) {
-        if (errorOut) *errorOut = QStringLiteral("Track count exceeds uint32 range");
+        if (errorOut) *errorOut = "Track count exceeds uint32 range";
         return false;
     }
 
@@ -871,16 +825,16 @@ bool writeCatalogueProjection(const QString &destPath,
     pathIndex.reserve(n);
     recIndex.reserve(n);
 
-    const auto appendStringList = [&](const QStringList &list) -> std::pair<std::uint32_t, std::uint32_t> {
-        if (list.isEmpty()) return {0, 0};
+    const auto appendStringList = [&](const std::vector<std::string> &list) -> std::pair<std::uint32_t, std::uint32_t> {
+        if (list.empty()) return {0, 0};
         const std::uint32_t off = static_cast<std::uint32_t>(stringRefs.size());
-        for (const QString &item : list) stringRefs.push_back(strings.intern(item));
+        for (const std::string &item : list) stringRefs.push_back(strings.intern(item));
         return {off, static_cast<std::uint32_t>(list.size())};
     };
 
-    const auto internTag = [&](const QString &value, std::vector<StringRef> &table,
+    const auto internTag = [&](const std::string &value, std::vector<StringRef> &table,
                                std::unordered_map<std::uint64_t, std::uint16_t> &lookup) -> std::optional<std::uint16_t> {
-        if (value.isEmpty()) return std::nullopt;
+        if (value.empty()) return std::nullopt;
         const StringRef ref = strings.intern(value);
         const std::uint64_t key = (static_cast<std::uint64_t>(ref.off) << 32) | ref.len;
         if (const auto it = lookup.find(key); it != lookup.end()) return it->second;
@@ -1036,10 +990,10 @@ bool writeCatalogueProjection(const QString &destPath,
         }
         pt.flags = flags;
 
-        if (!src.foldedGenres.isEmpty()) {
+        if (!src.foldedGenres.empty()) {
             pt.genresOff = static_cast<std::uint32_t>(trackGenres.size());
             std::uint32_t count = 0;
-            for (const QString &g : src.foldedGenres) {
+            for (const std::string &g : src.foldedGenres) {
                 if (const auto id = internTag(g, genreTable, genreLookup)) {
                     trackGenres.push_back(*id);
                     ++count;
@@ -1047,10 +1001,10 @@ bool writeCatalogueProjection(const QString &destPath,
             }
             pt.genresLen = count;
         }
-        if (!src.mediaTags.isEmpty()) {
+        if (!src.mediaTags.empty()) {
             pt.mediaOff = static_cast<std::uint32_t>(trackMedia.size());
             std::uint32_t count = 0;
-            for (const QString &m : src.mediaTags) {
+            for (const std::string &m : src.mediaTags) {
                 if (const auto id = internTag(m, mediaTable, mediaLookup)) {
                     trackMedia.push_back(*id);
                     ++count;
@@ -1104,17 +1058,10 @@ bool writeCatalogueProjection(const QString &destPath,
     });
 
     if (input.hasBrowseSection) {
-        // Sort albums by UTF-8 key so findBrowseAlbum works in O(log B).
         std::vector<std::size_t> albumOrder(input.browseAlbums.size());
         for (std::size_t i = 0; i < albumOrder.size(); ++i) albumOrder[i] = i;
-        std::vector<std::string> albumKeysUtf8;
-        albumKeysUtf8.reserve(input.browseAlbums.size());
-        for (const auto &alb : input.browseAlbums) {
-            const QByteArray u = alb.key.toUtf8();
-            albumKeysUtf8.emplace_back(u.constData(), static_cast<std::size_t>(u.size()));
-        }
         std::sort(albumOrder.begin(), albumOrder.end(), [&](std::size_t a, std::size_t b) {
-            return albumKeysUtf8[a] < albumKeysUtf8[b];
+            return input.browseAlbums[a].key < input.browseAlbums[b].key;
         });
 
         browseAlbums.reserve(albumOrder.size());
@@ -1125,7 +1072,7 @@ bool writeCatalogueProjection(const QString &destPath,
             if (cancelled && cancelled()) return false;
             const auto &srcAlb = input.browseAlbums[ord];
             PackedBrowseAlbum dst;
-            dst.key = strings.intern(albumKeysUtf8[ord]);
+            dst.key = strings.intern(srcAlb.key);
             dst.browseId = strings.intern(srcAlb.display.browseId);
             dst.artistKey = strings.intern(srcAlb.artistKey);
             dst.title = strings.intern(srcAlb.display.title);
@@ -1145,13 +1092,12 @@ bool writeCatalogueProjection(const QString &destPath,
                 pbs.fileId = strings.intern(srcFile.fileId);
                 pbs.slot = strings.intern(srcFile.slot);
                 pbs.title = strings.intern(srcFile.title);
-                if (!srcFile.evidence.isEmpty()) {
+                if (!srcFile.evidence.empty()) {
                     const std::size_t off = blobs.size();
-                    const std::size_t len = static_cast<std::size_t>(srcFile.evidence.size());
+                    const std::size_t len = srcFile.evidence.size();
                     if (off <= std::numeric_limits<std::uint32_t>::max()
                         && len <= std::numeric_limits<std::uint32_t>::max() - off) {
-                        const auto *ptr = reinterpret_cast<const std::uint8_t *>(srcFile.evidence.constData());
-                        blobs.insert(blobs.end(), ptr, ptr + len);
+                        blobs.insert(blobs.end(), srcFile.evidence.begin(), srcFile.evidence.end());
                         pbs.evidence = {static_cast<std::uint32_t>(off), static_cast<std::uint32_t>(len)};
                     }
                 }
@@ -1162,20 +1108,13 @@ bool writeCatalogueProjection(const QString &destPath,
             }
             const auto albumIdx = static_cast<std::uint32_t>(browseAlbums.size());
             browseAlbums.push_back(dst);
-            albumIndexByKey.emplace(albumKeysUtf8[ord], albumIdx);
+            albumIndexByKey.emplace(srcAlb.key, albumIdx);
         }
 
-        // Sort artists by UTF-8 key so findBrowseArtist works in O(log A).
         std::vector<std::size_t> artistOrder(input.browseArtists.size());
         for (std::size_t i = 0; i < artistOrder.size(); ++i) artistOrder[i] = i;
-        std::vector<std::string> artistKeysUtf8;
-        artistKeysUtf8.reserve(input.browseArtists.size());
-        for (const auto &art : input.browseArtists) {
-            const QByteArray u = art.key.toUtf8();
-            artistKeysUtf8.emplace_back(u.constData(), static_cast<std::size_t>(u.size()));
-        }
         std::sort(artistOrder.begin(), artistOrder.end(), [&](std::size_t a, std::size_t b) {
-            return artistKeysUtf8[a] < artistKeysUtf8[b];
+            return input.browseArtists[a].key < input.browseArtists[b].key;
         });
 
         browseArtists.reserve(artistOrder.size());
@@ -1183,16 +1122,15 @@ bool writeCatalogueProjection(const QString &destPath,
             if (cancelled && cancelled()) return false;
             const auto &srcArt = input.browseArtists[ord];
             PackedBrowseArtist dst;
-            dst.key = strings.intern(artistKeysUtf8[ord]);
+            dst.key = strings.intern(srcArt.key);
             dst.browseId = strings.intern(srcArt.display.browseId);
             dst.name = strings.intern(srcArt.display.name);
             dst.browseDetail = strings.intern(srcArt.display.browseDetail);
             dst.albumCount = srcArt.display.albumCount;
             dst.albumsOff = static_cast<std::uint32_t>(browseArtistAlbums.size());
             std::uint32_t count = 0;
-            for (const QString &albumKey : srcArt.albumKeys) {
-                const QByteArray u = albumKey.toUtf8();
-                const auto it = albumIndexByKey.find(std::string_view(u.constData(), static_cast<std::size_t>(u.size())));
+            for (const std::string &albumKey : srcArt.albumKeys) {
+                const auto it = albumIndexByKey.find(albumKey);
                 if (it != albumIndexByKey.end()) {
                     browseArtistAlbums.push_back(it->second);
                     ++count;
@@ -1215,7 +1153,7 @@ bool writeCatalogueProjection(const QString &destPath,
     meta.mpdRevision = strings.intern(input.mpdRevision);
 
     if (strings.overflowed()) {
-        if (errorOut) *errorOut = QStringLiteral("Catalogue string pool exceeded 4 GiB limit");
+        if (errorOut) *errorOut = "Catalogue string pool exceeded 4 GiB limit";
         return false;
     }
     if (cancelled && cancelled()) return false;
@@ -1242,10 +1180,7 @@ bool writeCatalogueProjection(const QString &destPath,
         {CatSecBrowseSources, 8, asBytes(browseSources)},
         {CatSecBlobPool, 8, asBytes(blobs)},
     }};
-    std::string writeErr;
-    const bool ok = writeMappedProjection(destPath.toStdString(), kCatalogueMagic, kCatalogueFormatVersion, stamp, sections, &writeErr);
-    if (!ok && errorOut) *errorOut = QString::fromStdString(writeErr);
-    return ok;
+    return writeMappedProjection(destPath, kCatalogueMagic, kCatalogueFormatVersion, stamp, sections, errorOut);
 }
 
 } // namespace muzaiten::projections

@@ -1,9 +1,7 @@
 #include "core/QueuePlaylistDiff.h"
 
-#include <QHash>
-#include <QStringList>
-
 #include <algorithm>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -15,7 +13,7 @@ struct MatchedPair {
 
 // Returns the indices within `pairs` (already sorted by ascending liveIndex)
 // that form a longest strictly increasing subsequence of baseIndex values.
-QSet<int> longestIncreasingBaseSubsequence(const QVector<MatchedPair> &pairs)
+std::unordered_set<int> longestIncreasingBaseSubsequence(const std::vector<MatchedPair> &pairs)
 {
     const int n = static_cast<int>(pairs.size());
     if (n == 0) {
@@ -28,7 +26,7 @@ QSet<int> longestIncreasingBaseSubsequence(const QVector<MatchedPair> &pairs)
     tailPairIdx.reserve(static_cast<std::size_t>(n));
 
     for (int i = 0; i < n; ++i) {
-        const int value = pairs.at(i).baseIndex;
+        const int value = pairs[static_cast<std::size_t>(i)].baseIndex;
         const auto it = std::lower_bound(tails.begin(), tails.end(), value);
         const std::size_t pos = static_cast<std::size_t>(std::distance(tails.begin(), it));
         if (it == tails.end()) {
@@ -43,7 +41,7 @@ QSet<int> longestIncreasingBaseSubsequence(const QVector<MatchedPair> &pairs)
         }
     }
 
-    QSet<int> inLis;
+    std::unordered_set<int> inLis;
     int cursor = tailPairIdx.back();
     while (cursor >= 0) {
         inLis.insert(cursor);
@@ -52,95 +50,99 @@ QSet<int> longestIncreasingBaseSubsequence(const QVector<MatchedPair> &pairs)
     return inLis;
 }
 
-void matchBaseAndLive(const QVector<Track> &basePlaylist,
-                      const QVector<Track> &liveQueue,
-                      QVector<int> &baseToLive,
-                      QVector<int> &liveToBase, bool exactOccurrences)
+void matchBaseAndLive(const std::vector<Track> &basePlaylist,
+                      const std::vector<Track> &liveQueue,
+                      std::vector<int> &baseToLive,
+                      std::vector<int> &liveToBase, bool exactOccurrences)
 {
     const int baseCount = static_cast<int>(basePlaylist.size());
     const int liveCount = static_cast<int>(liveQueue.size());
-    baseToLive.fill(-1, baseCount);
-    liveToBase.fill(-1, liveCount);
+    baseToLive.assign(static_cast<std::size_t>(baseCount), -1);
+    liveToBase.assign(static_cast<std::size_t>(liveCount), -1);
 
     // Pass 1: exact occurrence-ID match when both sides preserve occurrence IDs.
-    QHash<QString, int> baseByOcc;
-    baseByOcc.reserve(baseCount);
+    std::unordered_map<std::string, int> baseByOcc;
+    baseByOcc.reserve(static_cast<std::size_t>(baseCount));
     for (int i = 0; i < baseCount; ++i) {
-        const QString &occ = basePlaylist.at(i).queueOccurrenceId;
-        if (!occ.isEmpty() && !baseByOcc.contains(occ)) {
-            baseByOcc.insert(occ, i);
+        const std::string &occ = basePlaylist[static_cast<std::size_t>(i)].queueOccurrenceId;
+        if (!occ.empty() && !baseByOcc.contains(occ)) {
+            baseByOcc.emplace(occ, i);
         }
     }
     for (int j = 0; j < liveCount; ++j) {
-        const QString &occ = liveQueue.at(j).queueOccurrenceId;
-        if (occ.isEmpty()) {
+        const std::string &occ = liveQueue[static_cast<std::size_t>(j)].queueOccurrenceId;
+        if (occ.empty()) {
             continue;
         }
-        const auto it = baseByOcc.constFind(occ);
-        if (it != baseByOcc.cend() && baseToLive.at(it.value()) < 0) {
-            baseToLive[it.value()] = j;
-            liveToBase[j] = it.value();
+        const auto it = baseByOcc.find(occ);
+        if (it != baseByOcc.end() && baseToLive[static_cast<std::size_t>(it->second)] < 0) {
+            baseToLive[static_cast<std::size_t>(it->second)] = j;
+            liveToBase[static_cast<std::size_t>(j)] = it->second;
         }
     }
 
     if (exactOccurrences) return;
 
     // Pass 2: ordinal-preserving canonical track identity match (supports duplicate tracks).
-    QHash<QString, QVector<int>> unmatchedBaseByKey;
+    std::unordered_map<std::string, std::vector<int>> unmatchedBaseByKey;
     for (int i = 0; i < baseCount; ++i) {
-        if (baseToLive.at(i) >= 0) {
+        if (baseToLive[static_cast<std::size_t>(i)] >= 0) {
             continue;
         }
-        unmatchedBaseByKey[queuePlaylistCanonicalKey(basePlaylist.at(i))].push_back(i);
+        unmatchedBaseByKey[queuePlaylistCanonicalKey(basePlaylist[static_cast<std::size_t>(i)])].push_back(i);
     }
-    QHash<QString, int> cursorByKey;
+    std::unordered_map<std::string, std::size_t> cursorByKey;
     for (int j = 0; j < liveCount; ++j) {
-        if (liveToBase.at(j) >= 0) {
+        if (liveToBase[static_cast<std::size_t>(j)] >= 0) {
             continue;
         }
-        const QString key = queuePlaylistCanonicalKey(liveQueue.at(j));
-        const auto it = unmatchedBaseByKey.constFind(key);
-        if (it == unmatchedBaseByKey.cend()) {
+        const std::string key = queuePlaylistCanonicalKey(liveQueue[static_cast<std::size_t>(j)]);
+        const auto it = unmatchedBaseByKey.find(key);
+        if (it == unmatchedBaseByKey.end()) {
             continue;
         }
-        int &cursor = cursorByKey[key];
-        if (cursor < it.value().size()) {
-            const int baseIdx = it.value().at(cursor);
+        std::size_t &cursor = cursorByKey[key];
+        if (cursor < it->second.size()) {
+            const int baseIdx = it->second[cursor];
             ++cursor;
-            baseToLive[baseIdx] = j;
-            liveToBase[j] = baseIdx;
+            baseToLive[static_cast<std::size_t>(baseIdx)] = j;
+            liveToBase[static_cast<std::size_t>(j)] = baseIdx;
         }
     }
 }
 
 } // namespace
 
-QString queuePlaylistCanonicalKey(const Track &track)
+std::string queuePlaylistCanonicalKey(const Track &track)
 {
-    if (track.localCatalogue && !track.localCatalogue->recording.isEmpty()) {
-        return QStringLiteral("rec:") + track.localCatalogue->recording;
+    if (track.localCatalogue && !track.localCatalogue->recording.empty()) {
+        return "rec:" + track.localCatalogue->recording;
     }
-    return QStringLiteral("path:") + track.path;
+    return "path:" + track.path;
 }
 
-QString QueuePlaylistDiffResult::compactSummary() const
+std::string QueuePlaylistDiffResult::compactSummary() const
 {
-    QStringList parts;
+    std::string out;
+    const auto appendPart = [&](std::string part) {
+        if (!out.empty()) out.push_back(' ');
+        out += part;
+    };
     if (addedCount > 0) {
-        parts << QStringLiteral("+%1").arg(addedCount);
+        appendPart("+" + std::to_string(addedCount));
     }
     if (removedCount > 0) {
-        parts << QStringLiteral("-%1").arg(removedCount);
+        appendPart("-" + std::to_string(removedCount));
     }
     if (movedCount > 0) {
-        parts << QStringLiteral("↕%1").arg(movedCount);
+        appendPart("\xE2\x86\x95" + std::to_string(movedCount));
     }
-    return parts.join(QLatin1Char(' '));
+    return out;
 }
 
-QueuePlaylistDiffResult computeQueuePlaylistDiff(const QVector<Track> &basePlaylist,
-                                                 const QVector<Track> &liveQueue,
-                                                 const QSet<QString> &ephemeralOccurrenceIds,
+QueuePlaylistDiffResult computeQueuePlaylistDiff(const std::vector<Track> &basePlaylist,
+                                                 const std::vector<Track> &liveQueue,
+                                                 const std::unordered_set<std::string> &ephemeralOccurrenceIds,
                                                  int playNextBegin,
                                                  int playNextEnd,
                                                  bool includeEphemeral, bool exactOccurrences)
@@ -150,43 +152,43 @@ QueuePlaylistDiffResult computeQueuePlaylistDiff(const QVector<Track> &basePlayl
     auto &liveToBase = result.liveToBase;
     matchBaseAndLive(basePlaylist, liveQueue, baseToLive, liveToBase, exactOccurrences);
 
-    QVector<MatchedPair> matchedInLiveOrder;
+    std::vector<MatchedPair> matchedInLiveOrder;
     matchedInLiveOrder.reserve(std::min(basePlaylist.size(), liveQueue.size()));
-    for (int j = 0; j < liveQueue.size(); ++j) {
-        if (liveToBase.at(j) >= 0) {
-            matchedInLiveOrder.push_back({liveToBase.at(j), j});
+    for (std::size_t j = 0; j < liveQueue.size(); ++j) {
+        if (liveToBase[j] >= 0) {
+            matchedInLiveOrder.push_back({liveToBase[j], static_cast<int>(j)});
         }
     }
-    const QSet<int> lisIndices = longestIncreasingBaseSubsequence(matchedInLiveOrder);
+    const std::unordered_set<int> lisIndices = longestIncreasingBaseSubsequence(matchedInLiveOrder);
 
     int nextId = 1;
 
     // 1. Removed entries (in base order).
-    for (int i = 0; i < basePlaylist.size(); ++i) {
-        if (baseToLive.at(i) >= 0) {
+    for (std::size_t i = 0; i < basePlaylist.size(); ++i) {
+        if (baseToLive[i] >= 0) {
             continue;
         }
         QueuePlaylistDiffHunk hunk;
         hunk.id = nextId++;
         hunk.kind = QueuePlaylistDiffHunk::Kind::Removed;
-        hunk.track = basePlaylist.at(i);
-        hunk.occurrenceId = basePlaylist.at(i).queueOccurrenceId;
-        hunk.baseIndex = i;
+        hunk.track = basePlaylist[i];
+        hunk.occurrenceId = basePlaylist[i].queueOccurrenceId;
+        hunk.baseIndex = static_cast<int>(i);
         result.hunks.push_back(std::move(hunk));
         ++result.removedCount;
     }
 
     // 2. Moved entries (matched pairs outside the LIS, in live order).
-    for (int p = 0; p < matchedInLiveOrder.size(); ++p) {
-        if (lisIndices.contains(p)) {
+    for (std::size_t p = 0; p < matchedInLiveOrder.size(); ++p) {
+        if (lisIndices.contains(static_cast<int>(p))) {
             continue;
         }
-        const MatchedPair pair = matchedInLiveOrder.at(p);
+        const MatchedPair pair = matchedInLiveOrder[p];
         QueuePlaylistDiffHunk hunk;
         hunk.id = nextId++;
         hunk.kind = QueuePlaylistDiffHunk::Kind::Moved;
-        hunk.track = basePlaylist.at(pair.baseIndex);
-        hunk.occurrenceId = basePlaylist.at(pair.baseIndex).queueOccurrenceId;
+        hunk.track = basePlaylist[static_cast<std::size_t>(pair.baseIndex)];
+        hunk.occurrenceId = basePlaylist[static_cast<std::size_t>(pair.baseIndex)].queueOccurrenceId;
         hunk.baseIndex = pair.baseIndex;
         hunk.liveIndex = pair.liveIndex;
         result.hunks.push_back(std::move(hunk));
@@ -194,19 +196,20 @@ QueuePlaylistDiffResult computeQueuePlaylistDiff(const QVector<Track> &basePlayl
     }
 
     // 3. Added entries (unmatched live rows, flagging temporary Play Next & radio/autoplay detours).
-    for (int j = 0; j < liveQueue.size(); ++j) {
-        if (liveToBase.at(j) >= 0) {
+    for (std::size_t j = 0; j < liveQueue.size(); ++j) {
+        if (liveToBase[j] >= 0) {
             continue;
         }
-        const Track &track = liveQueue.at(j);
+        const Track &track = liveQueue[j];
+        const int liveIdx = static_cast<int>(j);
         bool ephemeral = false;
-        QString reason;
-        if (!track.queueOccurrenceId.isEmpty() && ephemeralOccurrenceIds.contains(track.queueOccurrenceId)) {
+        std::string reason;
+        if (!track.queueOccurrenceId.empty() && ephemeralOccurrenceIds.contains(track.queueOccurrenceId)) {
             ephemeral = true;
-            reason = QStringLiteral("Radio / temporary injection");
-        } else if (playNextBegin >= 0 && playNextEnd > playNextBegin && j >= playNextBegin && j < playNextEnd) {
+            reason = "Radio / temporary injection";
+        } else if (playNextBegin >= 0 && playNextEnd > playNextBegin && liveIdx >= playNextBegin && liveIdx < playNextEnd) {
             ephemeral = true;
-            reason = QStringLiteral("Play Next detour");
+            reason = "Play Next detour";
         }
         if (ephemeral) {
             ++result.ephemeralCount;
@@ -219,9 +222,9 @@ QueuePlaylistDiffResult computeQueuePlaylistDiff(const QVector<Track> &basePlayl
         hunk.kind = QueuePlaylistDiffHunk::Kind::Added;
         hunk.track = track;
         hunk.occurrenceId = track.queueOccurrenceId;
-        hunk.liveIndex = j;
+        hunk.liveIndex = liveIdx;
         hunk.ephemeralDetour = ephemeral;
-        hunk.detourReason = reason;
+        hunk.detourReason = std::move(reason);
         result.hunks.push_back(std::move(hunk));
         if (!ephemeral) {
             ++result.addedCount;
@@ -231,24 +234,26 @@ QueuePlaylistDiffResult computeQueuePlaylistDiff(const QVector<Track> &basePlayl
     return result;
 }
 
-QVector<Track> applySelectedDiffHunks(const QVector<Track> &basePlaylist,
-                                      const QVector<Track> &liveQueue,
-                                      const QueuePlaylistDiffResult &diff,
-                                      const QSet<int> &selectedHunkIds)
+std::vector<Track> applySelectedDiffHunks(const std::vector<Track> &basePlaylist,
+                                          const std::vector<Track> &liveQueue,
+                                          const QueuePlaylistDiffResult &diff,
+                                          const std::unordered_set<int> &selectedHunkIds)
 {
-    if (selectedHunkIds.isEmpty()) {
+    if (selectedHunkIds.empty()) {
         return basePlaylist;
     }
 
     const auto &baseToLive = diff.baseToLive;
+    const int baseSize = static_cast<int>(basePlaylist.size());
+    const int liveSize = static_cast<int>(liveQueue.size());
 
-    QSet<int> removedBase;
-    QSet<int> movedBase;
+    std::unordered_set<int> removedBase;
+    std::unordered_set<int> movedBase;
     struct PositionedItem {
         int liveIndex = -1;
         Track track;
     };
-    QVector<PositionedItem> positioned;
+    std::vector<PositionedItem> positioned;
 
     for (const QueuePlaylistDiffHunk &hunk : diff.hunks) {
         if (!selectedHunkIds.contains(hunk.id)) {
@@ -256,20 +261,20 @@ QVector<Track> applySelectedDiffHunks(const QVector<Track> &basePlaylist,
         }
         switch (hunk.kind) {
         case QueuePlaylistDiffHunk::Kind::Removed:
-            if (hunk.baseIndex >= 0 && hunk.baseIndex < basePlaylist.size()) {
+            if (hunk.baseIndex >= 0 && hunk.baseIndex < baseSize) {
                 removedBase.insert(hunk.baseIndex);
             }
             break;
         case QueuePlaylistDiffHunk::Kind::Moved:
-            if (hunk.baseIndex >= 0 && hunk.baseIndex < basePlaylist.size()
-                && hunk.liveIndex >= 0 && hunk.liveIndex < liveQueue.size()) {
+            if (hunk.baseIndex >= 0 && hunk.baseIndex < baseSize
+                && hunk.liveIndex >= 0 && hunk.liveIndex < liveSize) {
                 movedBase.insert(hunk.baseIndex);
-                positioned.push_back({hunk.liveIndex, basePlaylist.at(hunk.baseIndex)});
+                positioned.push_back({hunk.liveIndex, basePlaylist[static_cast<std::size_t>(hunk.baseIndex)]});
             }
             break;
         case QueuePlaylistDiffHunk::Kind::Added:
-            if (hunk.liveIndex >= 0 && hunk.liveIndex < liveQueue.size()) {
-                positioned.push_back({hunk.liveIndex, liveQueue.at(hunk.liveIndex)});
+            if (hunk.liveIndex >= 0 && hunk.liveIndex < liveSize) {
+                positioned.push_back({hunk.liveIndex, liveQueue[static_cast<std::size_t>(hunk.liveIndex)]});
             }
             break;
         }
@@ -280,13 +285,13 @@ QVector<Track> applySelectedDiffHunks(const QVector<Track> &basePlaylist,
         int liveIndex = -1; // >= 0 when present in liveQueue
         Track track;
     };
-    QVector<OutEntry> out;
+    std::vector<OutEntry> out;
     out.reserve(basePlaylist.size() + positioned.size());
-    for (int i = 0; i < basePlaylist.size(); ++i) {
+    for (int i = 0; i < baseSize; ++i) {
         if (removedBase.contains(i) || movedBase.contains(i)) {
             continue;
         }
-        out.push_back({baseToLive.at(i), basePlaylist.at(i)});
+        out.push_back({baseToLive[static_cast<std::size_t>(i)], basePlaylist[static_cast<std::size_t>(i)]});
     }
 
     // Sort moved/added entries by ascending liveIndex so ties preserve live order.
@@ -296,19 +301,19 @@ QVector<Track> applySelectedDiffHunks(const QVector<Track> &basePlaylist,
 
     for (const PositionedItem &item : positioned) {
         // Insert before the earliest surviving entry whose liveIndex is strictly greater.
-        int insertAt = static_cast<int>(out.size());
-        int bestFollowingLive = static_cast<int>(liveQueue.size()) + 1;
-        for (int pos = 0; pos < out.size(); ++pos) {
-            const int candidateLive = out.at(pos).liveIndex;
+        std::size_t insertAt = out.size();
+        int bestFollowingLive = liveSize + 1;
+        for (std::size_t pos = 0; pos < out.size(); ++pos) {
+            const int candidateLive = out[pos].liveIndex;
             if (candidateLive > item.liveIndex && candidateLive < bestFollowingLive) {
                 bestFollowingLive = candidateLive;
                 insertAt = pos;
             }
         }
-        out.insert(insertAt, {item.liveIndex, item.track});
+        out.insert(out.begin() + static_cast<std::ptrdiff_t>(insertAt), {item.liveIndex, item.track});
     }
 
-    QVector<Track> result;
+    std::vector<Track> result;
     result.reserve(out.size());
     for (OutEntry &entry : out) {
         result.push_back(std::move(entry.track));
@@ -316,23 +321,25 @@ QVector<Track> applySelectedDiffHunks(const QVector<Track> &basePlaylist,
     return result;
 }
 
-QVector<Track> revertSelectedDiffHunks(const QVector<Track> &basePlaylist,
-                                       const QVector<Track> &liveQueue,
-                                       const QueuePlaylistDiffResult &diff,
-                                       const QSet<int> &selectedHunkIds)
+std::vector<Track> revertSelectedDiffHunks(const std::vector<Track> &basePlaylist,
+                                           const std::vector<Track> &liveQueue,
+                                           const QueuePlaylistDiffResult &diff,
+                                           const std::unordered_set<int> &selectedHunkIds)
 {
-    if (selectedHunkIds.isEmpty()) {
+    if (selectedHunkIds.empty()) {
         return liveQueue;
     }
 
     const auto &liveToBase = diff.liveToBase;
+    const int baseSize = static_cast<int>(basePlaylist.size());
+    const int liveSize = static_cast<int>(liveQueue.size());
 
-    QSet<int> dropLive;
+    std::unordered_set<int> dropLive;
     struct RestoredItem {
         int baseIndex = -1;
         Track track;
     };
-    QVector<RestoredItem> restored;
+    std::vector<RestoredItem> restored;
 
     for (const QueuePlaylistDiffHunk &hunk : diff.hunks) {
         if (!selectedHunkIds.contains(hunk.id)) {
@@ -340,20 +347,20 @@ QVector<Track> revertSelectedDiffHunks(const QVector<Track> &basePlaylist,
         }
         switch (hunk.kind) {
         case QueuePlaylistDiffHunk::Kind::Added:
-            if (hunk.liveIndex >= 0 && hunk.liveIndex < liveQueue.size()) {
+            if (hunk.liveIndex >= 0 && hunk.liveIndex < liveSize) {
                 dropLive.insert(hunk.liveIndex);
             }
             break;
         case QueuePlaylistDiffHunk::Kind::Moved:
-            if (hunk.liveIndex >= 0 && hunk.liveIndex < liveQueue.size()
-                && hunk.baseIndex >= 0 && hunk.baseIndex < basePlaylist.size()) {
+            if (hunk.liveIndex >= 0 && hunk.liveIndex < liveSize
+                && hunk.baseIndex >= 0 && hunk.baseIndex < baseSize) {
                 dropLive.insert(hunk.liveIndex);
-                restored.push_back({hunk.baseIndex, liveQueue.at(hunk.liveIndex)});
+                restored.push_back({hunk.baseIndex, liveQueue[static_cast<std::size_t>(hunk.liveIndex)]});
             }
             break;
         case QueuePlaylistDiffHunk::Kind::Removed:
-            if (hunk.baseIndex >= 0 && hunk.baseIndex < basePlaylist.size()) {
-                restored.push_back({hunk.baseIndex, basePlaylist.at(hunk.baseIndex)});
+            if (hunk.baseIndex >= 0 && hunk.baseIndex < baseSize) {
+                restored.push_back({hunk.baseIndex, basePlaylist[static_cast<std::size_t>(hunk.baseIndex)]});
             }
             break;
         }
@@ -363,13 +370,13 @@ QVector<Track> revertSelectedDiffHunks(const QVector<Track> &basePlaylist,
         int baseIndex = -1;
         Track track;
     };
-    QVector<OutEntry> out;
+    std::vector<OutEntry> out;
     out.reserve(liveQueue.size() + restored.size());
-    for (int j = 0; j < liveQueue.size(); ++j) {
+    for (int j = 0; j < liveSize; ++j) {
         if (dropLive.contains(j)) {
             continue;
         }
-        out.push_back({liveToBase.at(j), liveQueue.at(j)});
+        out.push_back({liveToBase[static_cast<std::size_t>(j)], liveQueue[static_cast<std::size_t>(j)]});
     }
 
     std::sort(restored.begin(), restored.end(), [](const RestoredItem &a, const RestoredItem &b) {
@@ -377,19 +384,19 @@ QVector<Track> revertSelectedDiffHunks(const QVector<Track> &basePlaylist,
     });
 
     for (const RestoredItem &item : restored) {
-        int insertAt = static_cast<int>(out.size());
-        int bestFollowingBase = static_cast<int>(basePlaylist.size()) + 1;
-        for (int pos = 0; pos < out.size(); ++pos) {
-            const int candidateBase = out.at(pos).baseIndex;
+        std::size_t insertAt = out.size();
+        int bestFollowingBase = baseSize + 1;
+        for (std::size_t pos = 0; pos < out.size(); ++pos) {
+            const int candidateBase = out[pos].baseIndex;
             if (candidateBase > item.baseIndex && candidateBase < bestFollowingBase) {
                 bestFollowingBase = candidateBase;
                 insertAt = pos;
             }
         }
-        out.insert(insertAt, {item.baseIndex, item.track});
+        out.insert(out.begin() + static_cast<std::ptrdiff_t>(insertAt), {item.baseIndex, item.track});
     }
 
-    QVector<Track> result;
+    std::vector<Track> result;
     result.reserve(out.size());
     for (OutEntry &entry : out) {
         result.push_back(std::move(entry.track));

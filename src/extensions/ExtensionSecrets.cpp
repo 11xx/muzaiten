@@ -1,4 +1,4 @@
-// Include GLib before Qt's keyword macros.
+// Include GLib before any macro-defining headers.
 #define SECRET_API_SUBJECT_TO_CHANGE
 #include <libsecret/secret.h>
 
@@ -8,42 +8,48 @@
 #include "native/Crypto.h"
 #include "native/EventLoop.h"
 #include "native/ThreadPool.h"
-#include <QHash>
-#include <QQueue>
-#include <QSet>
+#include "native/Utf8.h"
+
 #include <sodium.h>
+
+#include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 namespace {
 using Operation = ExtensionSecrets::Operation;
 using Result = ExtensionSecrets::Result;
 using Backend = ExtensionSecretBackend;
 using Value = ExtensionSecrets::Value;
-QByteArrayView view(const Value &value) { return value ? QByteArrayView(value->bytes) : QByteArrayView(); }
-Value owned(QByteArray bytes) { return std::make_shared<ExtensionSecrets::Sensitive>(std::move(bytes)); }
-Value ownedView(QByteArrayView bytes) { return std::make_shared<ExtensionSecrets::Sensitive>(bytes); }
+std::string_view view(const Value &value) { return value ? value->bytes : std::string_view{}; }
+Value owned(std::string bytes) { return std::make_shared<ExtensionSecrets::Sensitive>(std::move(bytes)); }
+Value ownedView(std::string_view bytes) { return std::make_shared<ExtensionSecrets::Sensitive>(bytes); }
 constexpr char service[] = "org.freedesktop.secrets";
 constexpr char servicePath[] = "/org/freedesktop/secrets";
 constexpr char serviceInterface[] = "org.freedesktop.Secret.Service";
 constexpr char itemInterface[] = "org.freedesktop.Secret.Item";
 constexpr char collectionInterface[] = "org.freedesktop.Secret.Collection";
 constexpr char slotAttribute[] = "org.11xx.muzaiten.slot";
-constexpr int maxPending = 32;
-constexpr int maxMemorySlots = 256;
-constexpr int maxUncertainSlots = 256;
+constexpr std::size_t maxPending = 32;
+constexpr std::size_t maxMemorySlots = 256;
+constexpr std::size_t maxUncertainSlots = 256;
 
 struct Task {
-    QByteArray key;
+    std::string key;
     Value value;
     Operation operation;
     muzaiten::native::Deadline deadline;
     ExtensionSecrets::Active active;
     ExtensionSecrets::Reply reply;
-    QByteArray *pinnedKeyring = nullptr;
+    std::string *pinnedKeyring = nullptr;
     bool persistentDestination = false;
     std::optional<Backend> hostBackend = {};
     bool verify = false;
@@ -60,8 +66,8 @@ struct Answer {
 
 // Only the single active keyring worker accesses these slots.
 struct KeyringOrder {
-    QByteArray owner;
-    QSet<QByteArray> uncertainSlots;
+    std::string owner;
+    std::unordered_set<std::string> uncertainSlots;
 };
 
 Result dbusFailure(const GError *error)
@@ -102,14 +108,15 @@ public:
         const char *owner = nullptr;
         g_variant_get(ownerReply, "(&s)", &owner);
         if (!g_dbus_is_unique_name(owner)) return answer;
-        const auto ownerIdentity = QByteArray(g_dbus_connection_get_guid(bus)) + '/' + owner;
+        const char *guid = g_dbus_connection_get_guid(bus);
+        const std::string ownerIdentity = std::string(guid ? guid : "") + '/' + owner;
         if (order.owner != ownerIdentity) {
             order.owner = ownerIdentity;
             order.uncertainSlots.clear();
         }
         if (task.pinnedKeyring) {
             auto &pinned = *task.pinnedKeyring;
-            if (!pinned.isEmpty() && pinned != ownerIdentity) return answer;
+            if (!pinned.empty() && pinned != ownerIdentity) return answer;
             pinned = ownerIdentity;
         }
         if (order.uncertainSlots.contains(task.key)) return answer;
@@ -118,7 +125,7 @@ public:
         destination = owner;
 
         g_autoptr(GVariant) matches = call(servicePath, serviceInterface, "SearchItems",
-                                            g_variant_new("(@a{ss})", attributes()), "(aoao)");
+                                           g_variant_new("(@a{ss})", attributes()), "(aoao)");
         if (!matches) return answer;
         g_autoptr(GVariant) unlocked = g_variant_get_child_value(matches, 0);
         g_autoptr(GVariant) locked = g_variant_get_child_value(matches, 1);
@@ -150,7 +157,7 @@ public:
             g_variant_get(alias, "(&o)", &collection);
             if (g_str_equal(collection, "/")) return answer;
             g_autoptr(GVariant) property = call(collection, "org.freedesktop.DBus.Properties", "Get",
-                                                 g_variant_new("(ss)", collectionInterface, "Locked"), "(v)");
+                                                g_variant_new("(ss)", collectionInterface, "Locked"), "(v)");
             if (!property) return answer;
             g_autoptr(GVariant) boxed = g_variant_get_child_value(property, 0);
             g_autoptr(GVariant) value = g_variant_get_variant(boxed);
@@ -165,7 +172,8 @@ public:
             const char *session = nullptr;
             g_variant_get(sessionAlias, "(&o)", &session);
             if (!g_str_equal(session, "/")) {
-                const bool itemVolatile = item && QByteArray(item).startsWith(QByteArray(session) + '/');
+                const std::string sessionPrefix = std::string(session) + '/';
+                const bool itemVolatile = item && std::string_view(item).starts_with(sessionPrefix);
                 const bool defaultVolatile = collection && g_str_equal(collection, session);
                 if (itemVolatile || defaultVolatile)
                     return {Result::VolatileDestination, {}, false};
@@ -179,7 +187,7 @@ public:
         // Libsecret negotiates and encodes the encrypted session. Wire calls pin its owner
         // and leave prompt objects unopened.
         g_autoptr(SecretService) proxy = secret_service_open_sync(SECRET_TYPE_SERVICE, owner, SECRET_SERVICE_NONE,
-                                                                 cancel, &error);
+                                                                  cancel, &error);
         if (!proxy) return {dbusFailure(error), {}, {}};
         g_dbus_proxy_set_default_timeout(G_DBUS_PROXY(proxy), remaining());
         if (!secret_service_ensure_session_sync(proxy, cancel, &error))
@@ -194,13 +202,13 @@ public:
     }
 
 private:
-    int remaining() const { return static_cast<int>(qMax<qint64>(1, task.deadline.remainingTimeMs())); }
+    int remaining() const { return static_cast<int>(std::max<std::int64_t>(1, task.deadline.remainingTimeMs())); }
 
     GVariant *attributes() const
     {
         GVariantBuilder builder;
         g_variant_builder_init(&builder, G_VARIANT_TYPE("a{ss}"));
-        g_variant_builder_add(&builder, "{ss}", slotAttribute, task.key.constData());
+        g_variant_builder_add(&builder, "{ss}", slotAttribute, task.key.c_str());
         return g_variant_builder_end(&builder);
     }
 
@@ -235,7 +243,7 @@ private:
     {
         if (task.deadline.hasExpired()) return;
         g_autoptr(GVariant) reply = g_dbus_connection_call_sync(bus, destination, path, interface, method, nullptr,
-            G_VARIANT_TYPE_UNIT, G_DBUS_CALL_FLAGS_NO_AUTO_START, qMin(remaining(), 200), cancel, nullptr);
+            G_VARIANT_TYPE_UNIT, G_DBUS_CALL_FLAGS_NO_AUTO_START, std::min(remaining(), 200), cancel, nullptr);
     }
 
     Answer remove(const char *item)
@@ -263,20 +271,21 @@ private:
         gsize size = 0;
         const auto *bytes = secret_value_get(value, &size);
         if (!bytes || size == 0 || size > ExtensionSecrets::maxValueBytes) return;
-        const QByteArrayView text(bytes, static_cast<qsizetype>(size));
-        if (!text.isValidUtf8()) return;
+        const std::string_view text(bytes, static_cast<std::size_t>(size));
+        if (!muzaiten::native::isValidUtf8(text)) return;
         answer.value = ownedView(text);
         answer.result = Result::Ok;
     }
 
     void put(SecretService *proxy, const char *item, const char *collection)
     {
-        g_autoptr(SecretValue) value = secret_value_new(task.value->bytes.constData(), task.value->bytes.size(), "text/plain; charset=utf-8");
+        g_autoptr(SecretValue) value = secret_value_new(
+            task.value->bytes.data(), static_cast<gssize>(task.value->bytes.size()), "text/plain; charset=utf-8");
         auto *encoded = secret_service_encode_dbus_secret(proxy, value);
         if (!encoded) return;
         if (item) {
             g_autoptr(GVariant) reply = call(item, itemInterface, "SetSecret",
-                                            g_variant_new("(@(oayays))", encoded), "()", true);
+                                             g_variant_new("(@(oayays))", encoded), "()", true);
             if (reply) answer.result = Result::Ok;
             return;
         }
@@ -287,7 +296,9 @@ private:
                               g_variant_new_string(task.hostBackend ? "Muzaiten scrobbler credential" : "Muzaiten extension credential"));
         g_variant_builder_add(&properties, "{sv}", "org.freedesktop.Secret.Item.Attributes", attributes());
         g_autoptr(GVariant) reply = call(collection, collectionInterface, "CreateItem",
-            g_variant_new("(@a{sv}@(oayays)b)", g_variant_builder_end(&properties), encoded, task.operation == Operation::Put ? TRUE : FALSE), "(oo)", true);
+            g_variant_new("(@a{sv}@(oayays)b)", g_variant_builder_end(&properties), encoded,
+                          task.operation == Operation::Put ? TRUE : FALSE),
+            "(oo)", true);
         if (!reply) return;
         const char *created = nullptr, *prompt = nullptr;
         g_variant_get(reply, "(&o&o)", &created, &prompt);
@@ -307,32 +318,31 @@ private:
     Answer answer;
 };
 
-QString canonicalPath(const QString &path)
+std::string canonicalPath(const std::string &path)
 {
-    if (path.isEmpty()) return {};
+    if (path.empty()) return {};
     // Resolve existing ancestors even before the helper creates its data directory.
     std::error_code absErr;
-    const auto absPath = std::filesystem::absolute(std::filesystem::path(path.toStdString()), absErr);
+    const auto absPath = std::filesystem::absolute(std::filesystem::path(path), absErr);
     std::error_code error;
-    const auto canonical = std::filesystem::weakly_canonical(absErr ? std::filesystem::path(path.toStdString()) : absPath, error);
+    const auto canonical = std::filesystem::weakly_canonical(absErr ? std::filesystem::path(path) : absPath, error);
     std::string chosen = (error ? absPath : canonical).lexically_normal().string();
     while (chosen.size() > 1 && chosen.back() == '/') {
         chosen.pop_back();
     }
-    return QString::fromStdString(chosen);
+    return chosen;
 }
 
-QByteArray scopeFor(const QStringList &paths)
+std::string scopeFor(const std::vector<std::string> &paths)
 {
     muzaiten::native::Sha256Hasher hash;
     hash.update("org.11xx.muzaiten.extension.secrets.v1");
     for (const auto &path : paths) {
         hash.update(std::string_view("\0", 1));
-        const QByteArray utf8 = canonicalPath(path).toUtf8();
-        hash.update(std::string_view(utf8.constData(), static_cast<size_t>(utf8.size())));
+        hash.update(canonicalPath(path));
     }
     const auto digest = hash.finalizeBytes();
-    return QByteArray(reinterpret_cast<const char *>(digest.data()), static_cast<qsizetype>(digest.size()));
+    return std::string(reinterpret_cast<const char *>(digest.data()), digest.size());
 }
 
 using Health = ExtensionSecretHealth;
@@ -355,15 +365,15 @@ Health healthFor(Result result)
     case Result::Busy:
     case Result::Cancelled: return Health::Unchecked;
     }
-    Q_UNREACHABLE();
+    return Health::Unchecked;
 }
 
 using Epoch = std::shared_ptr<std::atomic_bool>;
-using Memory = QHash<QByteArray, Value>;
+using Memory = std::unordered_map<std::string, Value>;
 
 struct Stores {
-    QByteArray scope, vaultScope;
-    QString stateRoot;
+    std::string scope, vaultScope;
+    std::string stateRoot;
     ExtensionSecretVault::Unlocked vault;
     std::shared_ptr<KeyringOrder> keyring;
     Memory memory;
@@ -373,7 +383,8 @@ struct Stores {
         if (!task.current()) return {Result::Cancelled, {}, false};
         if (backend == Backend::Keyring) return KeyringCall(task, cancel, shutdownCancel, *keyring).run();
         if (backend == Backend::SessionMemory) {
-            const auto value = memory.value(task.key);
+            const auto it = memory.find(task.key);
+            const auto value = (it != memory.end()) ? it->second : Value{};
             return {value ? Result::Ok : Result::Missing, value, false};
         }
         Value output;
@@ -406,9 +417,9 @@ Answer putVerified(const Stores &stores, Backend destination, Task task, GCancel
     return {verified.result, {}, verified.uncertain};
 }
 
-ExtensionSecrets::SlotTransfer copySlot(const Stores &stores, Backend source, Backend destination, const QString &slot,
-                                        Task task, GCancellable *cancel, GCancellable *shutdownCancel,
-                                        bool removeVaultSource)
+ExtensionSecrets::SlotTransfer copySlot(const Stores &stores, Backend source, Backend destination,
+                                        const std::string &slot, Task task, GCancellable *cancel,
+                                        GCancellable *shutdownCancel, bool removeVaultSource)
 {
     const auto failed = [&slot](Result result) { return ExtensionSecrets::SlotTransfer{slot, result, {}}; };
     const auto original = stores.access(source, task, cancel, shutdownCancel);
@@ -439,10 +450,15 @@ ExtensionSecrets::SlotTransfer copySlot(const Stores &stores, Backend source, Ba
 
 class ExtensionSecrets::Impl {
 public:
-    Impl(ExtensionSecrets *owner, const QStringList &paths, const QString &stateRoot, Backend backend)
+    Impl(ExtensionSecrets *owner, const std::vector<std::string> &paths, const std::string &stateRoot, Backend backend)
         : q(owner), ownerLoop(&muzaiten::native::EventLoop::requireCurrent()),
-          stores{scopeFor(paths), scopeFor(paths + QStringList{stateRoot}), canonicalPath(stateRoot), {},
-                 std::make_shared<KeyringOrder>(), {}},
+          stores{scopeFor(paths),
+                 scopeFor([&] {
+                     auto withRoot = paths;
+                     withRoot.push_back(stateRoot);
+                     return withRoot;
+                 }()),
+                 canonicalPath(stateRoot), {}, std::make_shared<KeyringOrder>(), {}},
           status{backend, initialHealth(backend)} {}
 
     static Health initialHealth(Backend backend)
@@ -452,7 +468,7 @@ public:
         case Backend::Passphrase: return Health::Locked;
         case Backend::Keyring: return Health::Unchecked;
         }
-        Q_UNREACHABLE();
+        return Health::Unchecked;
     }
 
     void notify() { if (q->changed) q->changed(); }
@@ -467,31 +483,28 @@ public:
             status.health = stores.vault ? Health::Ready : Health::Locked;
     }
 
-    QByteArray slotKey(const QString &extension, const QByteArray &fingerprint, const QString &connection,
-                       const QString &slot) const
+    std::string slotKey(const std::string &extension, std::string_view fingerprint, const std::string &connection,
+                        const std::string &slot) const
     {
         muzaiten::native::Sha256Hasher hash;
-        hash.update(std::string_view(stores.scope.constData(), static_cast<size_t>(stores.scope.size())));
-        for (const auto &field : {extension.toUtf8(), fingerprint, connection.toUtf8(), slot.toUtf8()}) {
+        hash.update(stores.scope);
+        for (const std::string_view field : {std::string_view(extension), fingerprint,
+                                             std::string_view(connection), std::string_view(slot)}) {
             hash.update(std::string_view("\0", 1));
-            hash.update(std::string_view(field.constData(), static_cast<size_t>(field.size())));
+            hash.update(field);
         }
-        const std::string hex = hash.finalizeHex();
-        return QByteArray(hex.data(), static_cast<qsizetype>(hex.size()));
+        return hash.finalizeHex();
     }
 
-    QByteArray scrobblerKey(const QString &destination, const QString &incarnation) const
+    std::string scrobblerKey(const std::string &destination, const std::string &incarnation) const
     {
         muzaiten::native::Sha256Hasher hash;
         hash.update("org.11xx.muzaiten.host.scrobbler.v1");
-        hash.update(std::string_view(stores.scope.constData(), static_cast<size_t>(stores.scope.size())));
-        const QByteArray destUtf8 = destination.toUtf8();
-        hash.update(std::string_view(destUtf8.constData(), static_cast<size_t>(destUtf8.size())));
+        hash.update(stores.scope);
+        hash.update(destination);
         hash.update(std::string_view("\0", 1));
-        const QByteArray incUtf8 = incarnation.toUtf8();
-        hash.update(std::string_view(incUtf8.constData(), static_cast<size_t>(incUtf8.size())));
-        const std::string hex = hash.finalizeHex();
-        return QByteArray(hex.data(), static_cast<qsizetype>(hex.size()));
+        hash.update(incarnation);
+        return hash.finalizeHex();
     }
 
     template<typename Work, typename Done>
@@ -507,7 +520,7 @@ public:
         auto timer = std::make_shared<muzaiten::native::NativeTimer>(*ownerLoop);
         timer->setSingleShot(true);
         timer->onTimeout([cancel] { g_cancellable_cancel(cancel.get()); });
-        timer->start(static_cast<int>(qMax<qint64>(1, deadline.remainingTimeMs())));
+        timer->start(static_cast<int>(std::max<std::int64_t>(1, deadline.remainingTimeMs())));
         muzaiten::native::ThreadPool::global().submitTo(
             *ownerLoop,
             alive.token(),
@@ -527,8 +540,9 @@ public:
     void dispatch()
     {
         if (running || stopped) return;
-        while (!running && !pending.isEmpty()) {
-            auto task = pending.dequeue();
+        while (!running && !pending.empty()) {
+            auto task = std::move(pending.front());
+            pending.pop_front();
             if (!task.current()) {
                 task.reply(Result::Cancelled, {});
                 continue;
@@ -549,7 +563,7 @@ public:
                 if (task.retiredCleanup && backend == Backend::Passphrase && !worker.vault)
                     return Answer{ExtensionSecretVault::lockedSlotStatus(worker.stateRoot), {}, false};
                 if (!task.verify) return worker.access(backend, task, cancel, stopCancel);
-                QByteArray keyringOwner;
+                std::string keyringOwner;
                 auto verification = task;
                 verification.pinnedKeyring = &keyringOwner;
                 return putVerified(worker, backend, std::move(verification), cancel, stopCancel);
@@ -576,28 +590,29 @@ public:
         auto &memory = task.hostBackend ? scrobblerMemory : stores.memory;
         switch (task.operation) {
         case Operation::Get: {
-            const auto value = memory.value(task.key);
+            const auto it = memory.find(task.key);
+            const auto value = (it != memory.end()) ? it->second : Value{};
             task.reply(value ? Result::Ok : Result::Missing, view(value));
             return;
         }
         case Operation::Put:
             if (!memory.contains(task.key) && memory.size() >= maxMemorySlots) task.reply(Result::Busy, {});
             else {
-                memory.insert(task.key, task.value);
+                memory.insert_or_assign(task.key, task.value);
                 task.reply(Result::Ok, {});
             }
             return;
         case Operation::Delete:
-            task.reply(memory.remove(task.key) ? Result::Ok : Result::Missing, {});
+            task.reply(memory.erase(task.key) > 0 ? Result::Ok : Result::Missing, {});
             return;
         case Operation::PutIfMissing:
-            if (const auto existing = memory.value(task.key)) {
-                task.reply(view(existing) == view(task.value) ? Result::Ok : Result::Conflict, {});
+            if (const auto it = memory.find(task.key); it != memory.end() && it->second) {
+                task.reply(view(it->second) == view(task.value) ? Result::Ok : Result::Conflict, {});
                 return;
             }
             if (memory.size() >= maxMemorySlots) task.reply(Result::Busy, {});
             else {
-                memory.insert(task.key, task.value);
+                memory.insert_or_assign(task.key, task.value);
                 task.reply(Result::Ok, {});
             }
             return;
@@ -626,53 +641,44 @@ public:
     bool cancelOnExtensionSwitch = false;
     std::shared_ptr<GCancellable> activeCancel;
     std::shared_ptr<GCancellable> shutdownCancel = std::shared_ptr<GCancellable>(g_cancellable_new(), g_object_unref);
-    QQueue<Task> pending;
+    std::deque<Task> pending;
     Memory scrobblerMemory;
     Epoch selection = std::make_shared<std::atomic_bool>(true);
     Epoch vaultEpoch = std::make_shared<std::atomic_bool>(true);
 };
 
-void ExtensionSecrets::wipe(QByteArray &bytes)
+void ExtensionSecrets::wipe(std::string &bytes)
 {
-    // Avoid triggering copy-on-write detach on shared or static buffers, which would
-    // allocate and zero a fresh clone while leaving the original buffer intact.
-    if (!bytes.isEmpty() && bytes.isDetached()) {
-        sodium_memzero(bytes.data(), static_cast<size_t>(bytes.size()));
+    if (!bytes.empty()) {
+        sodium_memzero(bytes.data(), bytes.size());
     }
-    bytes = QByteArray();
+    bytes.clear();
 }
 
-void ExtensionSecrets::wipe(QString &text)
+void ExtensionSecrets::Sensitive::initFromView(std::string_view value)
 {
-    if (!text.isEmpty() && text.isDetached()) {
-        sodium_memzero(text.data(), static_cast<size_t>(text.size()) * sizeof(QChar));
-    }
-    text = QString();
-}
-
-void ExtensionSecrets::Sensitive::initFromView(QByteArrayView value)
-{
-    if (!value.isEmpty() && sodium_init() >= 0) {
-        lockedData = static_cast<unsigned char *>(sodium_malloc(static_cast<size_t>(value.size())));
+    if (!value.empty() && sodium_init() >= 0) {
+        lockedData = static_cast<unsigned char *>(sodium_malloc(value.size()));
         if (lockedData) {
             lockedSize = value.size();
-            std::memcpy(lockedData, value.data(), static_cast<size_t>(lockedSize));
-            bytes = QByteArray::fromRawData(reinterpret_cast<const char *>(lockedData), lockedSize);
+            std::memcpy(lockedData, value.data(), lockedSize);
+            bytes = std::string_view(reinterpret_cast<const char *>(lockedData), lockedSize);
             redactionHandle = muzaiten::SecretRedactor::global().registerProtectedValue(bytes);
             return;
         }
     }
-    bytes = value.toByteArray();
+    fallbackStorage.assign(value.data(), value.size());
+    bytes = fallbackStorage;
     redactionHandle = muzaiten::SecretRedactor::global().registerProtectedValue(bytes);
 }
 
-ExtensionSecrets::Sensitive::Sensitive(QByteArray value)
+ExtensionSecrets::Sensitive::Sensitive(std::string value)
 {
     initFromView(value);
     wipe(value);
 }
 
-ExtensionSecrets::Sensitive::Sensitive(QByteArrayView value)
+ExtensionSecrets::Sensitive::Sensitive(std::string_view value)
 {
     initFromView(value);
 }
@@ -681,30 +687,32 @@ ExtensionSecrets::Sensitive::~Sensitive()
 {
     muzaiten::SecretRedactor::global().unregisterProtectedValue(redactionHandle);
     redactionHandle = 0;
+    bytes = {};
     if (lockedData) {
-        bytes = QByteArray();
         sodium_free(lockedData);
         lockedData = nullptr;
         lockedSize = 0;
     } else {
-        wipe(bytes);
+        wipe(fallbackStorage);
     }
 }
 
-ExtensionSecrets::Value ExtensionSecrets::passphrase(QString text)
+ExtensionSecrets::Value ExtensionSecrets::passphrase(std::string text)
 {
-    QByteArray encoded;
-    if (text.size() <= maxPassphraseBytes && text.isValidUtf16() && !text.contains(QChar::Null)
-        && !text.contains(u'\n') && !text.contains(u'\r')) {
-        encoded = text.toUtf8();
-        if (encoded.size() > maxPassphraseBytes) wipe(encoded);
+    const bool valid = !text.empty()
+        && text.size() <= maxPassphraseBytes
+        && muzaiten::native::isValidUtf8(text)
+        && text.find('\0') == std::string::npos
+        && text.find('\n') == std::string::npos
+        && text.find('\r') == std::string::npos;
+    if (!valid) {
+        wipe(text);
+        return {};
     }
-    // Qt owns additional input widget and platform buffers; wipe detached caller buffers in place.
-    wipe(text);
-    return encoded.isEmpty() ? Value{} : owned(std::move(encoded));
+    return owned(std::move(text));
 }
 
-ExtensionSecrets::ExtensionSecrets(QStringList profilePaths, QString stateRoot, Backend backend)
+ExtensionSecrets::ExtensionSecrets(std::vector<std::string> profilePaths, std::string stateRoot, Backend backend)
     : d(std::make_unique<Impl>(this, profilePaths, stateRoot, backend)) {}
 ExtensionSecrets::~ExtensionSecrets() { stop(); }
 
@@ -714,11 +722,11 @@ bool ExtensionSecrets::vaultExists() const
 {
     if (d->stores.vault) return true;
     std::error_code ec;
-    const auto vaultPath = std::filesystem::path(d->stores.stateRoot.toStdString())
+    const auto vaultPath = std::filesystem::path(d->stores.stateRoot)
         / "extension-credentials" / "vault";
     return std::filesystem::exists(vaultPath, ec) && !ec;
 }
-bool ExtensionSecrets::idle() const { return !d->running && d->pending.isEmpty(); }
+bool ExtensionSecrets::idle() const { return !d->running && d->pending.empty(); }
 
 void ExtensionSecrets::selectBackend(Backend backend)
 {
@@ -772,9 +780,10 @@ void ExtensionSecrets::lockVault()
     d->dispatch();
 }
 
-void ExtensionSecrets::transfer(const QString &extension, const QByteArray &fingerprint, const QString &connection,
-                                const QStringList &registeredSlots, Backend source, Backend destination,
-                                bool removeVaultSource, Active active, TransferReply reply)
+void ExtensionSecrets::transfer(const std::string &extension, std::string_view fingerprint,
+                                const std::string &connection, const std::vector<std::string> &registeredSlots,
+                                Backend source, Backend destination, bool removeVaultSource,
+                                Active active, TransferReply reply)
 {
     if (d->stopped || source != d->status.backend || source == destination || destination == Backend::SessionMemory
         || (removeVaultSource && source != Backend::Passphrase) || !active()) {
@@ -787,12 +796,16 @@ void ExtensionSecrets::transfer(const QString &extension, const QByteArray &fing
 
     Stores worker{d->stores.scope, d->stores.vaultScope, d->stores.stateRoot,
                   usesVault ? d->stores.vault : nullptr, d->stores.keyring, {}};
-    QList<std::pair<QString, QByteArray>> keys;
+    std::vector<std::pair<std::string, std::string>> keys;
+    keys.reserve(registeredSlots.size());
     for (const auto &slot : registeredSlots) {
         auto key = d->slotKey(extension, fingerprint, connection, slot);
-        if (source == Backend::SessionMemory)
-            if (auto value = d->stores.memory.value(key)) worker.memory.insert(key, std::move(value));
-        keys.append({slot, std::move(key)});
+        if (source == Backend::SessionMemory) {
+            if (const auto it = d->stores.memory.find(key); it != d->stores.memory.end() && it->second) {
+                worker.memory.emplace(key, it->second);
+            }
+        }
+        keys.emplace_back(slot, std::move(key));
     }
     const muzaiten::native::Deadline deadline(30000);
     auto current = [selection = d->selection, vault = d->vaultEpoch, usesVault, active = std::move(active)] {
@@ -801,12 +814,12 @@ void ExtensionSecrets::transfer(const QString &extension, const QByteArray &fing
     d->launch(deadline, [keys = std::move(keys), worker = std::move(worker), current, deadline,
                          source, destination, removeVaultSource](GCancellable *cancel, GCancellable *stopCancel) {
         TransferReport report;
-        QByteArray keyringOwner;
+        std::string keyringOwner;
         for (const auto &[slot, key] : keys) {
             auto slotDeadline = muzaiten::native::Deadline(8000);
             if (deadline < slotDeadline) slotDeadline = deadline;
             Task task{key, {}, Operation::Get, slotDeadline, current, {}, &keyringOwner};
-            report.entries.append(copySlot(worker, source, destination, slot, std::move(task), cancel, stopCancel, removeVaultSource));
+            report.entries.push_back(copySlot(worker, source, destination, slot, std::move(task), cancel, stopCancel, removeVaultSource));
         }
         return report;
     }, [current, reply = std::move(reply)](TransferReport report) {
@@ -815,12 +828,12 @@ void ExtensionSecrets::transfer(const QString &extension, const QByteArray &fing
     }, true, true);
 }
 
-void ExtensionSecrets::request(const QString &extension, const QByteArray &fingerprint, const QString &connection,
-                               const QString &slot, Operation operation, QByteArray value, muzaiten::native::Deadline deadline,
-                               Active active, Reply reply)
+void ExtensionSecrets::request(const std::string &extension, std::string_view fingerprint,
+                               const std::string &connection, const std::string &slot, Operation operation,
+                               std::string value, muzaiten::native::Deadline deadline, Active active, Reply reply)
 {
-    auto input = value.isEmpty() ? Value{} : owned(std::move(value));
-    if (d->stopped || d->pending.size() + d->running >= maxPending) {
+    auto input = value.empty() ? Value{} : owned(std::move(value));
+    if (d->stopped || d->pending.size() + (d->running ? 1u : 0u) >= maxPending) {
         reply(Result::Busy, {});
         return;
     }
@@ -829,34 +842,35 @@ void ExtensionSecrets::request(const QString &extension, const QByteArray &finge
         [selection = d->selection, vault = d->vaultEpoch, passphrase, active = std::move(active)] {
             return *selection && (!passphrase || *vault) && active();
         }, std::move(reply)};
-    if (d->status.backend == Backend::SessionMemory && !d->transferRunning && d->pending.isEmpty()) {
+    if (d->status.backend == Backend::SessionMemory && !d->transferRunning && d->pending.empty()) {
         if (!task.current()) task.reply(Result::Cancelled, {});
         else d->session(task);
         return;
     }
-    d->pending.enqueue(std::move(task));
+    d->pending.push_back(std::move(task));
     d->dispatch();
 }
 
-void ExtensionSecrets::discard(const QString &extension, const QByteArray &fingerprint, const QString &connection,
-                               const QString &slot, Backend backend, Reply reply)
+void ExtensionSecrets::discard(const std::string &extension, std::string_view fingerprint,
+                               const std::string &connection, const std::string &slot, Backend backend, Reply reply)
 {
     const auto key = d->slotKey(extension, fingerprint, connection, slot);
     if (backend == Backend::SessionMemory) {
-        reply(d->stores.memory.remove(key) ? Result::Ok : Result::Missing, {});
+        reply(d->stores.memory.erase(key) > 0 ? Result::Ok : Result::Missing, {});
         return;
     }
-    if (d->stopped || d->pending.size() + d->running >= maxPending) { reply(Result::Busy, {}); return; }
-    d->pending.enqueue({key, {}, Operation::Delete, muzaiten::native::Deadline(8000),
+    if (d->stopped || d->pending.size() + (d->running ? 1u : 0u) >= maxPending) { reply(Result::Busy, {}); return; }
+    d->pending.push_back({key, {}, Operation::Delete, muzaiten::native::Deadline(8000),
         [epoch = d->vaultEpoch, backend] { return backend != Backend::Passphrase || *epoch; },
         std::move(reply), nullptr, false, backend, false, false, true});
     d->dispatch();
 }
 
-void ExtensionSecrets::requestScrobbler(Backend backend, const QString &destination, const QString &incarnation,
-                                        HostOperation operation, Value value, Active active, Reply reply)
+void ExtensionSecrets::requestScrobbler(Backend backend, const std::string &destination,
+                                        const std::string &incarnation, HostOperation operation, Value value,
+                                        Active active, Reply reply)
 {
-    if (d->stopped || d->pending.size() + d->running >= maxPending) {
+    if (d->stopped || d->pending.size() + (d->running ? 1u : 0u) >= maxPending) {
         reply(Result::Busy, {});
         return;
     }
@@ -871,12 +885,12 @@ void ExtensionSecrets::requestScrobbler(Backend backend, const QString &destinat
         [epoch = d->vaultEpoch, vault, active = std::move(active)] { return (!vault || *epoch) && active(); },
         std::move(reply), nullptr, backend == Backend::Keyring && operation != HostOperation::Delete, backend, verify,
         probeDestination};
-    if (backend == Backend::SessionMemory && !d->transferRunning && d->pending.isEmpty()) {
+    if (backend == Backend::SessionMemory && !d->transferRunning && d->pending.empty()) {
         if (!task.current()) task.reply(Result::Cancelled, {});
         else d->session(task);
         return;
     }
-    d->pending.enqueue(std::move(task));
+    d->pending.push_back(std::move(task));
     d->dispatch();
 }
 

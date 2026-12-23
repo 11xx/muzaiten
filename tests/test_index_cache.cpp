@@ -13,24 +13,23 @@ class TestIndexCache : public QObject {
 private:
     static CacheSignature signature()
     {
-        return {IndexCache::kFormatVersion, 7, 19, QStringLiteral("db"),
-                QStringLiteral("/isolated/library.sqlite"), 42};
+        return {IndexCache::kFormatVersion, 7, 19, "db", "/isolated/library.sqlite", 42};
     }
 
     static SearchRecord record(int i)
     {
         SearchRecord r;
-        r.title = QStringLiteral("Title %1").arg(i);
-        r.artistName = QStringLiteral("Artist");
-        r.albumArtistName = QStringLiteral("Album artist");
-        r.albumTitle = QStringLiteral("Album");
-        r.date = QStringLiteral("2026");
-        r.filename = QStringLiteral("track-%1.flac").arg(i);
-        r.path = QStringLiteral("/music/") + r.filename;
-        r.normTitle = QStringLiteral("title %1").arg(i);
-        r.normArtist = QStringLiteral("artist");
-        r.normAlbumArtist = QStringLiteral("album artist");
-        r.normAlbum = QStringLiteral("album");
+        r.title = "Title " + std::to_string(i);
+        r.artistName = "Artist";
+        r.albumArtistName = "Album artist";
+        r.albumTitle = "Album";
+        r.date = "2026";
+        r.filename = "track-" + std::to_string(i) + ".flac";
+        r.path = "/music/" + r.filename;
+        r.normTitle = "title " + std::to_string(i);
+        r.normArtist = "artist";
+        r.normAlbumArtist = "album artist";
+        r.normAlbum = "album";
         r.normFilename = r.filename;
         r.normPath = r.path;
         r.durationMs = 123456 + i;
@@ -39,7 +38,7 @@ private:
         r.bitrateKbps = 900;
         r.channels = 2;
         r.bitDepth = 24;
-        r.codec = QStringLiteral("flac");
+        r.codec = "flac";
         r.trackNumber = i + 1;
         r.discNumber = 2;
         r.fileMtime = 100000 + i;
@@ -111,24 +110,25 @@ private slots:
         QTemporaryDir temp;
         QVERIFY(temp.isValid());
         const QString path = temp.filePath(QStringLiteral("index.cache"));
-        QVERIFY(IndexCache::write(path, signature(), {record(0)}));
+        const std::string pathStd = path.toStdString();
+        QVERIFY(IndexCache::write(pathStd, signature(), {record(0)}));
         const auto original = bytes(path);
         {
-            auto discarded = IndexCache::prepare(path, signature(), {record(1)});
+            auto discarded = IndexCache::prepare(pathStd, signature(), {record(1)});
             QVERIFY(discarded);
             QCOMPARE(bytes(path), original);
         }
         QCOMPARE(bytes(path), original);
         QCOMPARE(QDir(temp.path()).entryList(QDir::Files).size(), 1);
-        auto accepted = IndexCache::prepare(path, signature(), {record(2)}, {}, {1});
+        auto accepted = IndexCache::prepare(pathStd, signature(), {record(2)}, {}, {1});
         QVERIFY(accepted);
         QCOMPARE(bytes(path), original);
         QVERIFY(accepted->publish());
         QVERIFY(!accepted->publish());
-        const auto loaded = IndexCache::read(path);
+        const auto loaded = IndexCache::read(pathStd);
         QVERIFY(loaded.ok);
-        QCOMPARE(loaded.records.size(), 1);
-        equal(loaded.records.first(), record(2));
+        QCOMPARE(loaded.records.size(), std::size_t{1});
+        equal(loaded.records.front(), record(2));
         QCOMPARE(QDir(temp.path()).entryList(QDir::Files).size(), 1);
     }
 
@@ -137,10 +137,11 @@ private slots:
         QTemporaryDir temp;
         QVERIFY(temp.isValid());
         const QString path = temp.filePath(QStringLiteral("index.cache"));
-        QVERIFY(IndexCache::write(path, signature(), {record(0)}));
+        const std::string pathStd = path.toStdString();
+        QVERIFY(IndexCache::write(pathStd, signature(), {record(0)}));
         const auto original = bytes(path);
         int checks = 0;
-        auto canceled = IndexCache::prepare(path, signature(), {record(1), record(2)},
+        auto canceled = IndexCache::prepare(pathStd, signature(), {record(1), record(2)},
                                            [&checks] { return ++checks >= 3; }, {1});
         QVERIFY(!canceled);
         QCOMPARE(bytes(path), original);
@@ -160,43 +161,37 @@ private slots:
         QFETCH(int, count);
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
-        const QString path = dir.filePath(QStringLiteral("index.cache"));
-        QVector<SearchRecord> original;
+        const std::string pathStd = dir.filePath(QStringLiteral("index.cache")).toStdString();
+        std::vector<SearchRecord> original;
         for (int i = 0; i < count; ++i) original.push_back(record(i));
-        QVERIFY(IndexCache::write(path, signature(), original, {3}));
-        QVector<SearchRecord> streamed;
+        QVERIFY(IndexCache::write(pathStd, signature(), original, {3}));
+        std::vector<SearchRecord> streamed;
         CacheSignature stored;
-        QVERIFY(IndexCache::forEachRecord(path, &stored,
+        QVERIFY(IndexCache::forEachRecord(pathStd, &stored,
             [&streamed](SearchRecord r) { streamed.push_back(std::move(r)); }, &signatureValue));
         QCOMPARE(stored, signature());
         QCOMPARE(streamed.size(), original.size());
-        for (int i = 0; i < count; ++i) equal(streamed[i], original[i]);
-        if (count > 1) {
-            QVERIFY(streamed[0].artistName.constData() == streamed[1].artistName.constData());
-        }
-        QVector<SearchRecord> ephemeral;
-        QVERIFY(IndexCache::forEachRecord(path, nullptr,
+        for (int i = 0; i < count; ++i) equal(streamed[static_cast<std::size_t>(i)], original[static_cast<std::size_t>(i)]);
+        std::vector<SearchRecord> ephemeral;
+        QVERIFY(IndexCache::forEachRecord(pathStd, nullptr,
             [&ephemeral](SearchRecord r) { ephemeral.push_back(std::move(r)); },
             &signatureValue, IndexCache::ReadMode::Ephemeral));
         QCOMPARE(ephemeral.size(), original.size());
-        for (int i = 0; i < count; ++i) equal(ephemeral[i], original[i]);
-        if (count > 1) {
-            QVERIFY(ephemeral[0].artistName.constData() != ephemeral[1].artistName.constData());
-        }
+        for (int i = 0; i < count; ++i) equal(ephemeral[static_cast<std::size_t>(i)], original[static_cast<std::size_t>(i)]);
 
         CacheSignature stale = signatureValue;
         ++stale.contentRevision;
         int staleRows = 0;
-        QVERIFY(!IndexCache::forEachRecord(path, nullptr,
+        QVERIFY(!IndexCache::forEachRecord(pathStd, nullptr,
             [&staleRows](SearchRecord) { ++staleRows; },
             &stale, IndexCache::ReadMode::Ephemeral));
         QCOMPARE(staleRows, 0);
 
-        const auto loaded = IndexCache::read(path);
+        const auto loaded = IndexCache::read(pathStd);
         QVERIFY(loaded.ok);
         QCOMPARE(loaded.signature, signature());
         QCOMPARE(loaded.records.size(), original.size());
-        for (int i = 0; i < count; ++i) equal(loaded.records[i], original[i]);
+        for (int i = 0; i < count; ++i) equal(loaded.records[static_cast<std::size_t>(i)], original[static_cast<std::size_t>(i)]);
     }
 
     // Large records close a chunk by size before the record count is reached,
@@ -206,14 +201,15 @@ private slots:
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
         const QString path = dir.filePath(QStringLiteral("large.cache"));
-        QVector<SearchRecord> original;
+        const std::string pathStd = path.toStdString();
+        std::vector<SearchRecord> original;
         for (int i = 0; i < 3; ++i) {
             SearchRecord r = record(i);
-            r.title = QString(3'000'000, QChar(u'a' + i));
+            r.title = std::string(3'000'000, static_cast<char>('a' + i));
             r.normTitle = r.title;
-            original.push_back(r);
+            original.push_back(std::move(r));
         }
-        QVERIFY(IndexCache::write(path, signature(), original));
+        QVERIFY(IndexCache::write(pathStd, signature(), original));
         // Each record serializes to about 12 MB, so the first chunk must close
         // after one record although the default count limit is far higher.
         QDataStream s(bytes(path));
@@ -225,10 +221,10 @@ private slots:
         QCOMPARE(s.status(), QDataStream::Ok);
         QCOMPARE(total, quint64(3));
         QCOMPARE(firstCount, quint32(1));
-        const auto loaded = IndexCache::read(path);
+        const auto loaded = IndexCache::read(pathStd);
         QVERIFY(loaded.ok);
         QCOMPARE(loaded.records.size(), original.size());
-        for (qsizetype i = 0; i < original.size(); ++i) equal(loaded.records[i], original[i]);
+        for (std::size_t i = 0; i < original.size(); ++i) equal(loaded.records[i], original[i]);
     }
 
     // A record that fits a chunk alone but not beside the previous one starts
@@ -238,22 +234,23 @@ private slots:
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
         const QString path = dir.filePath(QStringLiteral("split.cache"));
+        const std::string pathStd = path.toStdString();
         const IndexCache::ChunkLimits limits{4096, 100'000, 100'000};
-        QVector<SearchRecord> records{record(0), record(1)};
-        records[0].title = QString(20'000, QLatin1Char('a'));
-        records[1].title = QString(35'000, QLatin1Char('b'));
-        QVERIFY(IndexCache::write(path, signature(), records, limits));
+        std::vector<SearchRecord> records{record(0), record(1)};
+        records[0].title = std::string(20'000, 'a');
+        records[1].title = std::string(35'000, 'b');
+        QVERIFY(IndexCache::write(pathStd, signature(), records, limits));
         const QVector<quint64> sizes = chunkRawSizes(path);
         QCOMPARE(sizes.size(), 2);
         for (const quint64 size : sizes) QVERIFY(size <= limits.maxBytes);
-        const auto loaded = IndexCache::read(path);
+        const auto loaded = IndexCache::read(pathStd);
         QVERIFY(loaded.ok);
         QCOMPARE(loaded.records.size(), records.size());
-        for (qsizetype i = 0; i < records.size(); ++i) equal(loaded.records[i], records[i]);
+        for (std::size_t i = 0; i < records.size(); ++i) equal(loaded.records[i], records[i]);
 
         records.push_back(record(2));
-        records.back().title = QString(60'000, QLatin1Char('c'));
-        QVERIFY(!IndexCache::write(path, signature(), records, limits));
+        records.back().title = std::string(60'000, 'c');
+        QVERIFY(!IndexCache::write(pathStd, signature(), records, limits));
     }
 
     // The header's identity strings are bounded before they are decoded.
@@ -262,20 +259,21 @@ private slots:
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
         const QString path = dir.filePath(QStringLiteral("header.cache"));
+        const std::string pathStd = path.toStdString();
         CacheSignature sig = signature();
-        sig.databaseId = QString(40'000, QLatin1Char('x'));
-        QVERIFY(!IndexCache::write(path, sig, {record(0)}));
+        sig.databaseId = std::string(40'000, 'x');
+        QVERIFY(!IndexCache::write(pathStd, sig, {record(0)}));
 
         QByteArray data;
         {
             QDataStream out(&data, QIODevice::WriteOnly);
             out.setVersion(QDataStream::Qt_6_0);
             out << quint32(0x4D5A5349) << sig.formatVersion << sig.foldVersion << sig.schemaVersion
-                << sig.databaseId << sig.databasePath << sig.contentRevision
+                << QString::fromStdString(sig.databaseId) << QString::fromStdString(sig.databasePath) << qint64(sig.contentRevision)
                 << quint64(0) << quint32(0);
         }
         QVERIFY(replace(path, data));
-        QVERIFY(!IndexCache::read(path).ok);
+        QVERIFY(!IndexCache::read(pathStd).ok);
     }
 
     void corruption_data()
@@ -292,9 +290,10 @@ private slots:
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
         const QString path = dir.filePath(QStringLiteral("index.cache"));
-        QVector<SearchRecord> records;
+        const std::string pathStd = path.toStdString();
+        std::vector<SearchRecord> records;
         for (int i = 0; i < 5; ++i) records.push_back(record(i));
-        QVERIFY(IndexCache::write(path, signature(), records, {2}));
+        QVERIFY(IndexCache::write(pathStd, signature(), records, {2}));
         QByteArray data = bytes(path);
         QVERIFY(!data.isEmpty());
         QDataStream s(data);
@@ -329,14 +328,14 @@ private slots:
         QVERIFY(chunkOffset > totalOffset);
         QVERIFY(replace(path, data));
         int internedRows = 0;
-        QVERIFY(!IndexCache::forEachRecord(path, nullptr,
+        QVERIFY(!IndexCache::forEachRecord(pathStd, nullptr,
             [&internedRows](SearchRecord) { ++internedRows; }));
         int ephemeralRows = 0;
-        QVERIFY(!IndexCache::forEachRecord(path, nullptr,
+        QVERIFY(!IndexCache::forEachRecord(pathStd, nullptr,
             [&ephemeralRows](SearchRecord) { ++ephemeralRows; },
             nullptr, IndexCache::ReadMode::Ephemeral));
         QCOMPARE(ephemeralRows, internedRows);
-        QVERIFY(!IndexCache::read(path).ok);
+        QVERIFY(!IndexCache::read(pathStd).ok);
     }
 
 private:

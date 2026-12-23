@@ -32,35 +32,35 @@ namespace {
 Track makeLocalTrack(const QString &name, const QString &occurrenceId = {})
 {
     Track t;
-    t.path = QStringLiteral("/music/%1.flac").arg(name);
-    t.title = name;
-    t.artistName = QStringLiteral("Artist");
+    t.path = QStringLiteral("/music/%1.flac").arg(name).toStdString();
+    t.title = name.toStdString();
+    t.artistName = "Artist";
     t.durationMs = 180000;
-    t.queueOccurrenceId = occurrenceId;
+    t.queueOccurrenceId = occurrenceId.toStdString();
     return t;
 }
 
 Track makeDsdTrack(const QString &name, const QString &occurrenceId = {})
 {
     Track t;
-    t.path = QStringLiteral("/music/%1.dsf").arg(name);
-    t.title = name;
-    t.artistName = QStringLiteral("DSD Artist");
-    t.codec = QStringLiteral("dsf");
+    t.path = QStringLiteral("/music/%1.dsf").arg(name).toStdString();
+    t.title = name.toStdString();
+    t.artistName = "DSD Artist";
+    t.codec = "dsf";
     t.durationMs = 240000;
-    t.queueOccurrenceId = occurrenceId;
+    t.queueOccurrenceId = occurrenceId.toStdString();
     return t;
 }
 
 Track makeServiceTrack(const QString &item, const QString &occurrenceId = {})
 {
     Track t;
-    t.path = MediaRef{QStringLiteral("example.provider"), item}.toUri();
-    t.title = item;
-    t.artistName = QStringLiteral("Service Artist");
+    t.path = MediaRef{"example.provider", item.toStdString()}.toUri();
+    t.title = item.toStdString();
+    t.artistName = "Service Artist";
     t.durationMs = 200000;
-    t.extensionConnectionId = QStringLiteral("conn-1");
-    t.queueOccurrenceId = occurrenceId;
+    t.extensionConnectionId = "conn-1";
+    t.queueOccurrenceId = occurrenceId.toStdString();
     return t;
 }
 
@@ -249,15 +249,15 @@ private slots:
         Track b = makeServiceTrack(QStringLiteral("clock-b"), QStringLiteral("occ-clock-b"));
         PlayableSource srcA;
         srcA.mediaPath = a.path;
-        srcA.connectionId = QStringLiteral("conn-1");
+        srcA.connectionId = "conn-1";
         PlayableSource srcB;
         srcB.mediaPath = b.path;
-        srcB.connectionId = QStringLiteral("conn-1");
+        srcB.connectionId = "conn-1";
 
         tracker.stage(a, srcA, true, 1);
         const auto durableA = tracker.prepareDurableStart();
         QCOMPARE(durableA.atMs, 1750000000000LL);
-        QVERIFY(tracker.currentSessionId().isEmpty()); // m_admitting keeps reporting session hidden
+        QVERIFY(tracker.currentSessionId().empty()); // m_admitting keeps reporting session hidden
         tracker.publishDurableStart(durableA);
         QCOMPARE(tracker.currentSessionId(), durableA.sessionId);
 
@@ -348,13 +348,13 @@ private slots:
         QVERIFY(p2 != p1);
         QCOMPARE(adm.playInstanceId, p2);
         QCOMPARE(player().playInstanceState(), PlayInstanceState::Pending);
-        QCOMPARE(player().playInstanceOccurrenceId(), QStringLiteral("occ-b"));
-        QVERIFY(player().currentPlaybackSessionId().isEmpty());
+        QCOMPARE(player().playInstanceOccurrenceId(), std::string("occ-b"));
+        QVERIFY(player().currentPlaybackSessionId().empty());
 
         // Timebase for Pending B never leaks A's 45s position or invents audible time.
         const auto tbPending1 = player().timebaseSnapshot();
         QCOMPARE(tbPending1.playInstanceId, p2);
-        QCOMPARE(tbPending1.occurrenceId, QStringLiteral("occ-b"));
+        QCOMPARE(tbPending1.occurrenceId, std::string("occ-b"));
         QCOMPARE(tbPending1.state, PlayInstanceState::Pending);
         QCOMPARE(tbPending1.positionMs, qint64{0});
         QCOMPARE(tbPending1.rate, 0.0);
@@ -402,7 +402,7 @@ private slots:
         QVERIFY(resolver.completeResolve(resolver.resolveRequests.last().id));
         QCOMPARE(resolver.admissionRequests.size(), 1);
         QVERIFY(player().sessionTracker()->isAdmitting());
-        QVERIFY(player().currentPlaybackSessionId().isEmpty()); // reporting ID stays empty during m_admitting
+        QVERIFY(player().currentPlaybackSessionId().empty()); // reporting ID stays empty during m_admitting
         QCOMPARE(player().playInstanceId(), p2);
         QCOMPARE(player().playInstanceState(), PlayInstanceState::Pending);
         QCOMPARE(player().timebaseSnapshot().positionMs, qint64{0});
@@ -410,8 +410,8 @@ private slots:
 
         // Complete admitPlayback -> durable reporting session ID is separate from P2; still Pending until firstAudio.
         QVERIFY(resolver.completeAdmission(0, true));
-        QVERIFY(!player().currentPlaybackSessionId().isEmpty());
-        QVERIFY(player().currentPlaybackSessionId() != QString::fromStdString(p2));
+        QVERIFY(!player().currentPlaybackSessionId().empty());
+        QVERIFY(player().currentPlaybackSessionId() != p2);
         QCOMPARE(player().playInstanceId(), p2);
         QCOMPARE(player().playInstanceState(), PlayInstanceState::Pending);
 
@@ -446,13 +446,13 @@ private slots:
         QVERIFY(!p1.empty());
         QCOMPARE(player().playInstanceState(), PlayInstanceState::Audible);
         m_backend->setPosition(30000);
-        const QString initialLease = player().activeSource().lease.leaseId;
-        QVERIFY(!initialLease.isEmpty());
+        const std::string initialLease = player().activeSource().lease.leaseId;
+        QVERIFY(!initialLease.empty());
 
         // (1) Lease invalidation + revalidateAndResumeActive().
         const quint64 genBeforeLease = player().startGeneration();
         resolver.fireLeaseInvalidated(QStringLiteral("example.provider"), QStringLiteral("conn-1"),
-                                      initialLease, QStringLiteral("revoked"));
+                                      QString::fromStdString(initialLease), QStringLiteral("revoked"));
         QVERIFY(player().startGeneration() > genBeforeLease);
         QCOMPARE(player().playInstanceId(), p1);
         QCOMPARE(player().timebaseSnapshot().rate, 0.0);
@@ -467,7 +467,7 @@ private slots:
         const quint64 genBeforeWithdraw = player().startGeneration();
         m_backend->setSourceStartPending(true);
         resolver.fireLeaseInvalidated(QStringLiteral("example.provider"), QStringLiteral("conn-1"),
-                                      player().activeSource().lease.leaseId, QStringLiteral("revoked"));
+                                      QString::fromStdString(player().activeSource().lease.leaseId), QStringLiteral("revoked"));
         // Buffering/pending source gets withdrawn rather than starting a new play_instance.
         QCOMPARE(player().playInstanceId(), p1);
         QCOMPARE(player().timebaseSnapshot().rate, 0.0);
@@ -483,7 +483,7 @@ private slots:
         // (3) setQualityPolicy() in-place re-resolve while playing.
         const quint64 genBeforeQuality = player().startGeneration();
         QualityPolicy highQuality;
-        highQuality.requested.codec = QStringLiteral("flac");
+        highQuality.requested.codec = "flac";
         highQuality.requested.sampleRateHz = 96000;
         highQuality.requested.bitDepth = 24;
         player().setQualityPolicy(highQuality);
@@ -530,7 +530,7 @@ private slots:
         player().playAt(0);
         const PlayInstanceId p1 = player().playInstanceId();
         QVERIFY(!p1.empty());
-        QCOMPARE(player().playInstanceOccurrenceId(), QStringLiteral("occ-replay-a"));
+        QCOMPARE(player().playInstanceOccurrenceId(), std::string("occ-replay-a"));
         QCOMPARE(player().playInstanceState(), PlayInstanceState::Audible);
 
         // Explicit replay of same occurrence mints P2 != P1 with identical occurrence_id.
@@ -538,7 +538,7 @@ private slots:
         const PlayInstanceId p2 = player().playInstanceId();
         QVERIFY(!p2.empty());
         QVERIFY(p2 != p1);
-        QCOMPARE(player().playInstanceOccurrenceId(), QStringLiteral("occ-replay-a"));
+        QCOMPARE(player().playInstanceOccurrenceId(), std::string("occ-replay-a"));
 
         // Stale command referencing P1 is refused cleanly.
         CoreCommand staleP1;
@@ -555,7 +555,7 @@ private slots:
         QVERIFY(!p3.empty());
         QVERIFY(p3 != p2);
         QVERIFY(p3 != p1);
-        QCOMPARE(player().playInstanceOccurrenceId(), QStringLiteral("occ-replay-a"));
+        QCOMPARE(player().playInstanceOccurrenceId(), std::string("occ-replay-a"));
         QCOMPARE(player().playInstanceState(), PlayInstanceState::Audible);
 
         // Stale command referencing P2 is refused; command referencing P3 succeeds.
@@ -604,18 +604,18 @@ private slots:
         QCOMPARE(resolver.resolveRequests.size(), 1);
         QVERIFY(resolver.completeResolve(resolver.resolveRequests.last().id, std::nullopt, m_clock.nowMs() + 300000));
         const PlayInstanceId p1 = player().playInstanceId();
-        const QString sessionA = player().currentPlaybackSessionId();
+        const std::string sessionA = player().currentPlaybackSessionId();
         QVERIFY(!p1.empty());
-        QVERIFY(!sessionA.isEmpty());
-        QVERIFY(QString::fromStdString(p1) != sessionA);
+        QVERIFY(!sessionA.empty());
+        QVERIFY(p1 != sessionA);
         const quint64 mintCountAfterA = player().playInstanceMintCount();
 
         // Complete PrepareNext resolve for B.
         QCOMPARE(resolver.resolveRequests.size(), 2);
         QCOMPARE(resolver.resolveRequests.last().purpose, ResolvePurpose::PrepareNext);
         QVERIFY(resolver.completeResolve(resolver.resolveRequests.last().id, std::nullopt, m_clock.nowMs() + 300000));
-        const QString leaseB = player().preparedSource().lease.leaseId;
-        QVERIFY(!leaseB.isEmpty());
+        const std::string leaseB = player().preparedSource().lease.leaseId;
+        QVERIFY(!leaseB.empty());
         QCOMPARE(player().playInstanceMintCount(), mintCountAfterA);
         QCOMPARE(player().playInstanceId(), p1);
 
@@ -626,8 +626,8 @@ private slots:
         QCOMPARE(player().playInstanceMintCount(), mintCountAfterA); // ZERO play_instance minted at arming!
         QCOMPARE(player().playInstanceId(), p1);
         QCOMPARE(resolver.admissionRequests.size(), 2); // A + prospective B
-        const QString prospectiveSessionB = resolver.admissionRequests.last().event.sessionId;
-        QVERIFY(!prospectiveSessionB.isEmpty());
+        const std::string prospectiveSessionB = resolver.admissionRequests.last().event.sessionId;
+        QVERIFY(!prospectiveSessionB.empty());
         QCOMPARE(resolver.admissionRequests.last().event.gaplessFrom, sessionA);
 
         // Unrelated tail append preserves armed handoff, prepared lease, and opening key (I11).
@@ -652,14 +652,14 @@ private slots:
 
         // PrepareNext now prepares C (shifted into index 1); arm handoff for C.
         QCOMPARE(resolver.resolveRequests.last().purpose, ResolvePurpose::PrepareNext);
-        QCOMPARE(resolver.resolveRequests.last().track.queueOccurrenceId, QStringLiteral("occ-gap-c"));
+        QCOMPARE(resolver.resolveRequests.last().track.queueOccurrenceId, std::string("occ-gap-c"));
         QVERIFY(resolver.completeResolve(resolver.resolveRequests.last().id, std::nullopt, m_clock.nowMs() + 300000));
         m_backend->setPosition(196000);
         QVERIFY(player().hasArmedServiceHandoff());
         QCOMPARE(player().playInstanceMintCount(), mintCountAfterA); // Still zero minted before commit!
 
         // Commit gapless advance via preparedTrackStarted() -> mints P4 at commit!
-        const QString prospectiveSessionC = resolver.admissionRequests.last().event.sessionId;
+        const std::string prospectiveSessionC = resolver.admissionRequests.last().event.sessionId;
         sessionEvents.clear();
         m_backend->triggerPreparedTrackStarted();
 
@@ -668,9 +668,9 @@ private slots:
         QVERIFY(p4 != p1);
         QCOMPARE(player().playInstanceMintCount(), mintCountAfterA + 1);
         QCOMPARE(player().playInstanceState(), PlayInstanceState::Audible);
-        QCOMPARE(player().playInstanceOccurrenceId(), QStringLiteral("occ-gap-c"));
+        QCOMPARE(player().playInstanceOccurrenceId(), std::string("occ-gap-c"));
         QCOMPARE(player().currentPlaybackSessionId(), prospectiveSessionC);
-        QVERIFY(QString::fromStdString(p4) != prospectiveSessionC);
+        QVERIFY(p4 != prospectiveSessionC);
 
         // PlaybackSessionTracker emitted separate Ended(Natural) for A and Started(gapless_from=sessionA) for C.
         const bool endedANatural = std::ranges::any_of(sessionEvents, [&](const PlaybackSessionEvent &ev) {
@@ -713,7 +713,7 @@ private slots:
         QVERIFY(player().hasArmedServiceHandoff());
 
         const PlayInstanceId p1 = player().playInstanceId();
-        const QString leaseB = player().preparedSource().lease.leaseId;
+        const std::string leaseB = player().preparedSource().lease.leaseId;
         const int resolvesBefore = resolver.resolveRequests.size();
         const Async::Revision qRev = player().queueRevision();
 
@@ -864,11 +864,11 @@ private slots:
         m_backend->setPosition(22500);
         tbSpy.clear();
         m_backend->emitContinuationStalled(true); // same-spot repeat -> terminal stall!
-        QVERIFY(!player().playbackStallReason().isEmpty());
+        QVERIFY(!player().playbackStallReason().empty());
         QVERIFY(tbSpy.size() >= 1);
         const auto tbTerminal = player().timebaseSnapshot();
         QCOMPARE(tbTerminal.playInstanceId, p1);
-        QCOMPARE(tbTerminal.occurrenceId, QStringLiteral("occ-stall"));
+        QCOMPARE(tbTerminal.occurrenceId, std::string("occ-stall"));
         QCOMPARE(tbTerminal.positionMs, qint64{22500});
         QCOMPARE(tbTerminal.rate, 0.0);
 
@@ -1016,7 +1016,7 @@ private slots:
 
         // Failed milestone: fail resolve for D (cmd 103).
         QVERIFY(resolver.failResolve(resolver.resolveRequests.last().id,
-                                     {QStringLiteral("upstream_unavailable"), QStringLiteral("Stream unavailable")}));
+                                     {"upstream_unavailable", "Stream unavailable"}));
         flushEvents();
         const bool sawFailedD = std::ranges::any_of(pagedMilestones, [&](const CommandMilestone &ms) {
             return ms.commandId == 103
@@ -1046,7 +1046,7 @@ private slots:
             PlayerCore::PlaybackStartPlan plan;
             if (isDsdTrack(t)) {
                 plan.action = PlayerCore::PlaybackStartPlan::Action::DeferForDsdTakeover;
-                plan.device = QStringLiteral("hw:3");
+                plan.device = "hw:3";
             }
             return plan;
         });
@@ -1091,7 +1091,7 @@ private slots:
         QVERIFY(!m_client->snapshot().activePrompt.has_value());
         QVERIFY(!player().pendingDsdTakeoverRequest().has_value());
         // Declining DSD skipped forward to the PCM track.
-        QCOMPARE(player().currentOccurrenceId(), QStringLiteral("occ-pcm-after"));
+        QCOMPARE(player().currentOccurrenceId(), std::string("occ-pcm-after"));
     }
 
     // I13: First authorized interactive client wins; second interactive responder gets already-resolved;
@@ -1113,7 +1113,7 @@ private slots:
             PlayerCore::PlaybackStartPlan plan;
             if (isDsdTrack(t)) {
                 plan.action = PlayerCore::PlaybackStartPlan::Action::DeferForDsdTakeover;
-                plan.device = QStringLiteral("hw:3");
+                plan.device = "hw:3";
             }
             return plan;
         });
@@ -1164,7 +1164,7 @@ private slots:
 
         // Confirm DSD track started playing after Client A's acceptance.
         QCOMPARE(player().playInstanceState(), PlayInstanceState::Audible);
-        QCOMPARE(player().currentOccurrenceId(), QStringLiteral("occ-dsd-2"));
+        QCOMPARE(player().currentOccurrenceId(), std::string("occ-dsd-2"));
     }
 
     // I13: Headless / semantic-tier agent only -> agent approval refused (`unauthorized-tier`) and
@@ -1195,7 +1195,7 @@ private slots:
             PlayerCore::PlaybackStartPlan plan;
             if (isDsdTrack(t)) {
                 plan.action = PlayerCore::PlaybackStartPlan::Action::DeferForDsdTakeover;
-                plan.device = QStringLiteral("hw:3");
+                plan.device = "hw:3";
             }
             return plan;
         });
@@ -1220,7 +1220,7 @@ private slots:
         m_clock.advanceMs(10000);
         QVERIFY(headlessOutput.pollPromptDeadline());
         QCOMPARE(headlessOutput.takeoverRequestId(), quint64{0});
-        QCOMPARE(headlessPlayer.currentOccurrenceId(), QStringLiteral("occ-h-pcm"));
+        QCOMPARE(headlessPlayer.currentOccurrenceId(), std::string("occ-h-pcm"));
 
         // When an interactive client attaches and later detaches (0 interactive clients), new prompt declines immediately.
         headlessOutput.setFrontendAvailable(true);
@@ -1229,7 +1229,7 @@ private slots:
         headlessPlayer.resetQueue({dsd2, pcm}, 0, -1, PlayerCore::QueueResetIntent::IntentionalReplace, {}, false);
         headlessPlayer.playAt(0);
         QCOMPARE(headlessOutput.takeoverRequestId(), quint64{0});
-        QCOMPARE(headlessPlayer.currentOccurrenceId(), QStringLiteral("occ-h-pcm"));
+        QCOMPARE(headlessPlayer.currentOccurrenceId(), std::string("occ-h-pcm"));
     }
 };
 

@@ -25,7 +25,7 @@ SnapshotPublisher::SnapshotPublisher(AppCore &core)
     m_nativeConns.push_back(player->queueReset.connectScoped(
         alive, [this, structureChanged] { ++m_queueResetSerial; structureChanged(); }));
     m_nativeConns.push_back(player->queueTracksChanged.connectScoped(
-        alive, [this](const QVector<int> &) { ++m_contentRevision; publish(); }));
+        alive, [this](const std::vector<int> &) { ++m_contentRevision; publish(); }));
     m_nativeConns.push_back(player->currentIndexChanged.connectScoped(alive, [this](int, bool userInitiated) {
         ++m_currentIndexSerial; m_userInitiated = userInitiated; invalidatePlaylistDiff(); publish();
     }));
@@ -99,7 +99,7 @@ void SnapshotPublisher::refreshPlaylistDiffIfNeeded() const
         static_cast<Async::Revision>(player->playNextInsertIndex() >= 0 ? player->playNextInsertIndex() : 0),
     };
     const QString sourceKind = session->sourceKind();
-    const QString playNextBoundaryOcc = player->playNextBoundaryOccurrenceId();
+    const QString playNextBoundaryOcc = QString::fromStdString(player->playNextBoundaryOccurrenceId());
     if (!m_playlistDiffDirty && m_playlistDiff.valid
         && m_playlistDiff.inputTokens == currentTokens
         && m_lastDiffSourceKind == sourceKind
@@ -134,11 +134,12 @@ PlayerSnapshot SnapshotPublisher::snapshot() const
     result.queue.playlistRevision = session->playlistRevision();
     result.queue.playlistDiffRevision = m_playlistDiff.revision;
     result.queue.resetSerial = m_queueResetSerial;
-    result.queue.tracks = player->queue();
+    const auto &playerQueue = player->queue();
+    result.queue.tracks = QVector<Track>(playerQueue.begin(), playerQueue.end());
     result.queue.currentIndex = player->queueIndex();
     result.queue.playNextInsertIndex = player->playNextInsertIndex();
-    result.queue.currentOccurrenceId = player->currentOccurrenceId();
-    result.queue.playNextBoundaryOccurrenceId = player->playNextBoundaryOccurrenceId();
+    result.queue.currentOccurrenceId = QString::fromStdString(player->currentOccurrenceId());
+    result.queue.playNextBoundaryOccurrenceId = QString::fromStdString(player->playNextBoundaryOccurrenceId());
     result.queue.canUndoEdit = player->canUndoQueueEdit();
     result.queue.canRedoEdit = player->canRedoQueueEdit();
     result.queue.id = session->queueId();
@@ -188,9 +189,9 @@ PlayerSnapshot SnapshotPublisher::snapshot() const
     result.scrobbleOffline = m_core.scrobbleOffline();
     result.stopAfter = player->stopAfterStatus();
     result.pendingDsdTakeover = player->pendingDsdTakeoverRequest();
-    result.playbackStallReason = player->playbackStallReason();
-    result.playbackErrorCode = player->playbackErrorCode();
-    result.playbackErrorMessage = player->playbackErrorMessage();
+    result.playbackStallReason = QString::fromStdString(player->playbackStallReason());
+    result.playbackErrorCode = QString::fromStdString(player->playbackErrorCode());
+    result.playbackErrorMessage = QString::fromStdString(player->playbackErrorMessage());
     result.state = backend->state();
     result.hasSource = backend->hasSource();
     result.positionMs = backend->position();
@@ -221,15 +222,16 @@ int SnapshotPublisher::resolveOccurrenceRow(const RowRef &row) const
 {
     const auto &queue = m_core.player()->queue();
     if (!row.occurrenceId.isEmpty()) {
-        for (int i = 0; i < queue.size(); ++i) {
-            if (queue.at(i).queueOccurrenceId == row.occurrenceId) {
+        const std::string occStd = row.occurrenceId.toStdString();
+        for (int i = 0; i < static_cast<int>(queue.size()); ++i) {
+            if (queue[static_cast<std::size_t>(i)].queueOccurrenceId == occStd) {
                 return i;
             }
         }
         return -1;
     }
-    if (row.row >= 0 && row.row < queue.size()
-        && (row.path.isEmpty() || queue.at(row.row).path == row.path)) {
+    if (row.row >= 0 && row.row < static_cast<int>(queue.size())
+        && (row.path.isEmpty() || queue[static_cast<std::size_t>(row.row)].path == row.path.toStdString())) {
         return row.row;
     }
     return -1;

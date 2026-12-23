@@ -1,8 +1,8 @@
 #include "features/FeatureStore.h"
+
 #include "app/AppPaths.h"
 #include "core/ThreadGuard.h"
-#include "db/SqlUtilQt.h"
-
+#include "db/SqlUtil.h"
 #include "features/AnalysisSource.h"
 #include "features/FeatureStoreIndexes.h"
 #include "indexer/DspVersion.h"
@@ -10,16 +10,19 @@
 #include "native/Log.h"
 #include "projections/FeaturesProjection.h"
 
-#include <QSet>
-
 #include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <span>
+#include <string>
+#include <string_view>
 #include <system_error>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -57,16 +60,23 @@ std::string_view formatWitnessVersionUtf8(const ScanReadWitness &witness, char *
 
 constexpr int kMinSupportedSchemaVersion = 1;
 constexpr int kMaxSupportedSchemaVersion = FeatureStore::maximumSchemaVersion;
-constexpr qsizetype kMaxSqlBindings = 500;
+constexpr std::size_t kMaxSqlBindings = 500;
 
 bool isSupportedSchemaVersion(int version)
 {
     return version >= kMinSupportedSchemaVersion && version <= kMaxSupportedSchemaVersion;
 }
 
-QString placeholders(qsizetype count)
+bool parseIntStrict(std::string_view sv, int &out)
 {
-    return SqlUtil::sqlPlaceholdersQt(count);
+    if (sv.empty()) return false;
+    const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), out);
+    return ec == std::errc{} && ptr == sv.data() + sv.size();
+}
+
+std::string placeholders(std::size_t count)
+{
+    return SqlUtil::sqlPlaceholders(count);
 }
 
 FeatureStore::Scalars scalarsFromStmt(const SqliteStmt &stmt, int firstColumn)
@@ -88,37 +98,31 @@ FeatureStore::Scalars scalarsFromStmt(const SqliteStmt &stmt, int firstColumn)
     return scalars;
 }
 
-QString scalarColumnList(int schemaVersion, bool includeGroupId)
+std::string scalarColumnList(int schemaVersion, bool includeGroupId)
 {
-    QStringList columns;
+    std::string out;
     if (includeGroupId) {
-        columns << QStringLiteral("content_group_id");
+        out = "content_group_id, ";
     }
     if (schemaVersion >= 3) {
-        columns << QStringLiteral("tempo_bpm")
-                << QStringLiteral("loudness_lufs")
-                << QStringLiteral("energy")
-                << QStringLiteral("spectral_centroid_mean_hz");
+        out += "tempo_bpm, loudness_lufs, energy, spectral_centroid_mean_hz";
     } else {
-        columns << QStringLiteral("tempo_bpm")
-                << QStringLiteral("loudness")
-                << QStringLiteral("energy")
-                << QStringLiteral("brightness");
+        out += "tempo_bpm, loudness, energy, brightness";
     }
-    return columns.join(QStringLiteral(", "));
+    return out;
 }
 
-QVector<float> embeddingFromBlob(const QByteArray &blob, int dim)
+std::vector<float> embeddingFromBlob(std::span<const std::uint8_t> blob, int dim)
 {
-    if (dim <= 0 || blob.size() != static_cast<qsizetype>(dim) * static_cast<qsizetype>(sizeof(float))) {
+    if (dim <= 0 || blob.size() != static_cast<std::size_t>(dim) * sizeof(float)) {
         return {};
     }
 
-    QVector<float> vector;
-    vector.reserve(dim);
-    const auto *data = reinterpret_cast<const uchar *>(blob.constData());
+    std::vector<float> vector;
+    vector.reserve(static_cast<std::size_t>(dim));
+    const auto *data = blob.data();
     for (int i = 0; i < dim; ++i) {
-        const quint32 raw = muzaiten::native::readLe32(data + i * static_cast<int>(sizeof(quint32)));
+        const std::uint32_t raw = muzaiten::native::readLe32(data + static_cast<std::size_t>(i) * sizeof(std::uint32_t));
         float value = 0.0F;
         static_assert(sizeof(value) == sizeof(raw));
         std::memcpy(&value, &raw, sizeof(value));
@@ -130,7 +134,7 @@ QVector<float> embeddingFromBlob(const QByteArray &blob, int dim)
     return vector;
 }
 
-qint64 scalarCount(const SqliteDb &database, std::string_view sql)
+std::int64_t scalarCount(const SqliteDb &database, std::string_view sql)
 {
     auto stmt = SqlUtil::prepare(database, sql);
     if (!stmt || !SqlUtil::step(*stmt)) {
@@ -144,7 +148,7 @@ bool hasTable(const SqliteDb &database, std::string_view table)
     return database.hasTable(table);
 }
 
-QString metaValue(const SqliteDb &database, std::string_view key)
+std::string metaValue(const SqliteDb &database, std::string_view key)
 {
     auto stmt = SqlUtil::prepare(database, "SELECT value FROM meta WHERE key = ?;");
     if (!stmt) {
@@ -159,12 +163,11 @@ QString metaValue(const SqliteDb &database, std::string_view key)
 
 // A group may keep its ID while its representative changes. Match the
 // representative of the current analysis snapshot before consuming a row.
-QString representativeJoin(const QString &group)
+std::string representativeJoin(std::string_view group)
 {
-    return QStringLiteral(
-        " JOIN files rep ON rep.path = (SELECT MIN(path) FROM files"
-        " WHERE status = 'ok' AND content_group_id = %1)"
-        " JOIN analysis_file_sources source ON source.path = rep.path").arg(group);
+    return " JOIN files rep ON rep.path = (SELECT MIN(path) FROM files"
+           " WHERE status = 'ok' AND content_group_id = " + std::string(group) + ")"
+           " JOIN analysis_file_sources source ON source.path = rep.path";
 }
 
 SqliteOpenOptions readOnlyOptions()
@@ -181,17 +184,18 @@ SqliteOpenOptions readOnlyOptions()
 
 } // namespace
 
-FeatureStore::FeatureStore(const QString &path)
+FeatureStore::FeatureStore(const std::string &path)
 {
     std::error_code ec;
-    if (!std::filesystem::exists(SqlUtil::fsPath(path), ec)) {
+    const std::filesystem::path fsPath(path);
+    if (!std::filesystem::exists(fsPath, ec)) {
         return;
     }
 
-    auto opened = SqliteDb::open(SqlUtil::fsPath(path), readOnlyOptions());
+    auto opened = SqliteDb::open(fsPath, readOnlyOptions());
     if (!opened) {
         muzaiten::native::logWarnf("FeatureStore: failed to open %s read-only: %s",
-                                   qPrintable(path), opened.error().c_str());
+                                   path.c_str(), opened.error().c_str());
         close();
         return;
     }
@@ -203,18 +207,18 @@ FeatureStore::FeatureStore(const QString &path)
 
     auto versionQuery = SqlUtil::prepare(m_db, "SELECT value FROM meta WHERE key = 'schema_version';");
     if (!versionQuery || !SqlUtil::step(*versionQuery)) {
-        muzaiten::native::logWarnf("FeatureStore: %s has no readable schema_version", qPrintable(path));
+        muzaiten::native::logWarnf("FeatureStore: %s has no readable schema_version", path.c_str());
         close();
         return;
     }
 
-    bool ok = false;
-    const QString versionText = SqlUtil::columnString(*versionQuery, 0);
-    const int version = versionText.toInt(&ok);
+    const std::string versionText = SqlUtil::columnString(*versionQuery, 0);
+    int version = -1;
+    const bool ok = parseIntStrict(versionText, version);
     versionQuery.reset();
     if (!ok || !isSupportedSchemaVersion(version)) {
         muzaiten::native::logWarnf("FeatureStore: unsupported features.sqlite schema %s at %s (supported %d..%d)",
-                                   qPrintable(versionText), qPrintable(path),
+                                   versionText.c_str(), path.c_str(),
                                    kMinSupportedSchemaVersion, kMaxSupportedSchemaVersion);
         close();
         return;
@@ -228,10 +232,10 @@ std::unique_ptr<FeatureStore> FeatureStore::closed()
     return std::unique_ptr<FeatureStore>(new FeatureStore());
 }
 
-QString FeatureStore::databasePath() const
+std::string FeatureStore::databasePath() const
 {
     MUZAITEN_ASSERT_NOT_GUI("FeatureStore::databasePath");
-    return m_db.isOpen() ? SqlUtil::fromUtf8(m_db.path().string()) : QString();
+    return m_db.isOpen() ? m_db.path().string() : std::string{};
 }
 
 std::shared_ptr<const muzaiten::projections::FeaturesProjection> FeatureStore::mappedProjection() const
@@ -244,10 +248,10 @@ void FeatureStore::attachMappedProjection(bool qualifiedMode)
 {
     m_projection.reset();
     if (!isOpen()) return;
-    const QString dbPath = SqlUtil::fromUtf8(m_db.path().string());
-    const QString cacheDir = QString::fromStdString(AppPaths::resolveProfile().cache);
-    const QString idxPath = muzaiten::projections::FeaturesProjection::defaultIndexPath(dbPath, cacheDir);
-    if (idxPath.isEmpty()) return;
+    const std::string dbPath = m_db.path().string();
+    const std::string cacheDir = AppPaths::resolveProfile().cache;
+    const std::string idxPath = muzaiten::projections::FeaturesProjection::defaultIndexPath(dbPath, cacheDir);
+    if (idxPath.empty()) return;
     m_projection = muzaiten::projections::FeaturesProjection::open(dbPath, idxPath, qualifiedMode);
 }
 
@@ -260,57 +264,58 @@ void FeatureStore::releaseCacheMemory()
     (void)m_db.exec("PRAGMA shrink_memory;");
 }
 
-std::unique_ptr<FeatureStore> FeatureStore::openInspected(const QString &path, QString *error)
+std::unique_ptr<FeatureStore> FeatureStore::openInspected(const std::string &path, std::string *error)
 {
     auto store = std::unique_ptr<FeatureStore>(new FeatureStore());
-    auto opened = SqliteDb::open(SqlUtil::fsPath(path), readOnlyOptions());
+    auto opened = SqliteDb::open(std::filesystem::path(path), readOnlyOptions());
     if (!opened) {
-        if (error != nullptr) *error = SqlUtil::fromUtf8(opened.error());
+        if (error != nullptr) *error = opened.error();
         store->close();
         return store;
     }
     store->m_db = std::move(*opened);
 
-    QString inspectError;
+    std::string inspectError;
     {
         (void)SqlUtil::exec(store->m_db, "PRAGMA query_only=ON;");
 
-        QSet<QString> tables;
+        std::unordered_set<std::string> tables;
         if (auto stmt = SqlUtil::prepare(store->m_db, "SELECT name FROM sqlite_master WHERE type = 'table';", &inspectError)) {
             bool hadError = false;
             while (SqlUtil::stepChecked(*stmt, &hadError, &inspectError)) {
                 tables.insert(SqlUtil::columnString(*stmt, 0));
             }
         }
-        if (inspectError.isEmpty()) {
-            (void)SqlUtil::validateSchemaVersion(store->m_db, QStringLiteral("meta"),
-                QStringLiteral("schema_version"), maximumSchemaVersion, &inspectError);
-            if (inspectError.isEmpty() && !tables.isEmpty()) {
-                if (!tables.contains(QStringLiteral("files"))) {
-                    inspectError = QStringLiteral("Unrecognized database schema");
+        if (inspectError.empty()) {
+            (void)SqlUtil::validateSchemaVersion(store->m_db, "meta",
+                "schema_version", maximumSchemaVersion, &inspectError);
+            if (inspectError.empty() && !tables.empty()) {
+                if (!tables.contains("files")) {
+                    inspectError = "Unrecognized database schema";
                 } else {
                     (void)SqlUtil::exec(store->m_db, "SELECT path, status FROM files LIMIT 0;", &inspectError);
                 }
             }
-            if (inspectError.isEmpty() && !tables.isEmpty()) {
+            if (inspectError.empty() && !tables.empty()) {
                 if (auto versionQuery = SqlUtil::prepare(store->m_db, "SELECT value FROM meta WHERE key = 'schema_version';");
                     versionQuery && SqlUtil::step(*versionQuery)) {
-                    bool ok = false;
-                    const int version = SqlUtil::columnString(*versionQuery, 0).toInt(&ok);
-                    if (ok && isSupportedSchemaVersion(version))
+                    int version = -1;
+                    if (parseIntStrict(SqlUtil::columnString(*versionQuery, 0), version)
+                        && isSupportedSchemaVersion(version)) {
                         store->m_schemaVersion = version;
+                    }
                 }
             }
         }
     }
     if (error != nullptr) *error = inspectError;
-    if (!inspectError.isEmpty() || !isSupportedSchemaVersion(store->m_schemaVersion)) {
+    if (!inspectError.empty() || !isSupportedSchemaVersion(store->m_schemaVersion)) {
         store->close();
     }
     return store;
 }
 
-std::unique_ptr<FeatureStore> FeatureStore::forSelectedFiles(const QList<SelectedFile> &files) const
+std::unique_ptr<FeatureStore> FeatureStore::forSelectedFiles(const std::vector<SelectedFile> &files) const
 {
     auto view = std::make_unique<FeatureStore>(databasePath());
     auto &paths = view->m_selected.emplace();
@@ -319,7 +324,7 @@ std::unique_ptr<FeatureStore> FeatureStore::forSelectedFiles(const QList<Selecte
     view->m_hasTransaction = true;
     view->attachMappedProjection(/*qualifiedMode=*/true);
 
-    qint64 budget = 4 * AnalysisSource::maxFileBytes;
+    std::int64_t budget = 4 * AnalysisSource::maxFileBytes;
 
     // Fast path 1: zero-copy mapped features.idx (qualified). Matches captured
     // Core witnesses in memory with zero upfront lstat() calls and zero SQL
@@ -333,13 +338,11 @@ std::unique_ptr<FeatureStore> FeatureStore::forSelectedFiles(const QList<Selecte
         paths.byGroup.reserve(files.size());
         char versionBuf[192];
         for (const auto &file : files) {
-            const QByteArray utf8 = file.path.toUtf8();
             const std::string_view capturedVersion = formatWitnessVersionUtf8(file.captured, versionBuf, sizeof(versionBuf));
-            qint64 group = -1;
+            std::int64_t group = -1;
             bool checkedLive = false;
             if (!capturedVersion.empty()) {
-                if (const auto match = proj.findPath(
-                        std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())))) {
+                if (const auto match = proj.findPath(file.path)) {
                     if (AnalysisSource::versionMatchesPersisted(match->fileVersion, capturedVersion)) {
                         group = match->groupId;
                     }
@@ -349,24 +352,25 @@ std::unique_ptr<FeatureStore> FeatureStore::forSelectedFiles(const QList<Selecte
                 const auto live = AnalysisSource::observe(file.path);
                 if (!live || !scanWitnessMatchesPersisted(file.captured, *live)) continue;
                 checkedLive = true;
-                const QString content = AnalysisSource::contentKey(file.path, *live, budget);
-                if (!content.isEmpty()) {
-                    const QByteArray cUtf8 = content.toUtf8();
-                    const auto candidates = proj.groupsForContentKey(
-                        std::string_view(cUtf8.constData(), static_cast<std::size_t>(cUtf8.size())));
+                const std::string content = AnalysisSource::contentKey(file.path, *live, budget);
+                if (!content.empty()) {
+                    const auto candidates = proj.groupsForContentKey(content);
                     if (candidates.size() == 1) {
                         group = candidates.front();
                     }
                 }
             }
             if (group >= 0) {
-                paths.byPath.insert(file.path, group);
-                paths.witnessed.insert(file.path, file.captured);
+                paths.byPath[file.path] = group;
+                paths.witnessed[file.path] = file.captured;
                 paths.byGroup[group].push_back(file.path);
-                if (checkedLive) paths.liveVerified.insert(file.path, true);
+                if (checkedLive) paths.liveVerified[file.path] = true;
             }
         }
-        for (auto &group : paths.byGroup) std::sort(group.begin(), group.end());
+        for (auto &[gid, group] : paths.byGroup) {
+            (void)gid;
+            std::sort(group.begin(), group.end());
+        }
         return view;
     }
 
@@ -374,17 +378,17 @@ std::unique_ptr<FeatureStore> FeatureStore::forSelectedFiles(const QList<Selecte
     // scan over files + analysis_file_sources in SQLite instead of N prepared
     // per-file queries and N upfront lstat() calls.
     struct RepSource {
-        QString fileVersion;
-        QString contentKey;
+        std::string fileVersion;
+        std::string contentKey;
     };
     struct MemberEntry {
-        qint64 groupId = -1;
-        QString fileVersion;
-        QString contentKey;
+        std::int64_t groupId = -1;
+        std::string fileVersion;
+        std::string contentKey;
     };
-    QHash<qint64, RepSource> repByGroup;
-    QHash<QString, MemberEntry> byPathMap;
-    QHash<QString, qint64> byContentGroup; // -2 marks ambiguous multi-group content_key
+    std::unordered_map<std::int64_t, RepSource> repByGroup;
+    std::unordered_map<std::string, MemberEntry> byPathMap;
+    std::unordered_map<std::string, std::int64_t> byContentGroup; // -2 marks ambiguous multi-group content_key
     {
         auto scan = SqlUtil::prepare(
             view->m_db,
@@ -396,99 +400,102 @@ std::unique_ptr<FeatureStore> FeatureStore::forSelectedFiles(const QList<Selecte
             return view;
         }
         struct PendingMember {
-            QString path;
-            qint64 groupId;
-            QString fileVersion;
-            QString contentKey;
+            std::string path;
+            std::int64_t groupId;
+            std::string fileVersion;
+            std::string contentKey;
         };
         std::vector<PendingMember> members;
         bool hadError = false;
         while (SqlUtil::stepChecked(*scan, &hadError)) {
-            const QString p = SqlUtil::columnString(*scan, 0);
-            const qint64 gid = scan->columnInt64(1);
-            const QString ver = scan->columnIsNull(2) ? QString() : SqlUtil::columnString(*scan, 2);
-            const QString ckey = scan->columnIsNull(3) ? QString() : SqlUtil::columnString(*scan, 3);
+            const std::string p = SqlUtil::columnString(*scan, 0);
+            const std::int64_t gid = scan->columnInt64(1);
+            const std::string ver = scan->columnIsNull(2) ? std::string() : SqlUtil::columnString(*scan, 2);
+            const std::string ckey = scan->columnIsNull(3) ? std::string() : SqlUtil::columnString(*scan, 3);
             if (!repByGroup.contains(gid)) {
-                repByGroup.insert(gid, RepSource{ver, ckey});
+                repByGroup[gid] = RepSource{ver, ckey};
             }
-            if (!ver.isEmpty()) {
+            if (!ver.empty()) {
                 members.push_back(PendingMember{p, gid, ver, ckey});
             }
         }
         if (hadError) return view;
-        byPathMap.reserve(static_cast<qsizetype>(members.size()));
+        byPathMap.reserve(members.size());
         for (const PendingMember &m : members) {
-            const auto repIt = repByGroup.constFind(m.groupId);
-            if (repIt == repByGroup.cend() || repIt->fileVersion.isEmpty()) continue;
-            const bool sameVersion = AnalysisSource::versionMatchesPersisted(m.fileVersion, repIt->fileVersion);
-            const bool sameContent = (!m.contentKey.isEmpty() && m.contentKey == repIt->contentKey);
+            const auto repIt = repByGroup.find(m.groupId);
+            if (repIt == repByGroup.end() || repIt->second.fileVersion.empty()) continue;
+            const bool sameVersion = AnalysisSource::versionMatchesPersisted(m.fileVersion, repIt->second.fileVersion);
+            const bool sameContent = (!m.contentKey.empty() && m.contentKey == repIt->second.contentKey);
             if (!sameVersion && !sameContent) continue;
-            byPathMap.insert(m.path, MemberEntry{m.groupId, m.fileVersion, m.contentKey});
-            if (!m.contentKey.isEmpty()) {
-                const auto existing = byContentGroup.constFind(m.contentKey);
-                if (existing == byContentGroup.cend()) {
-                    byContentGroup.insert(m.contentKey, m.groupId);
-                } else if (existing.value() != m.groupId) {
-                    byContentGroup.insert(m.contentKey, -2);
+            byPathMap[m.path] = MemberEntry{m.groupId, m.fileVersion, m.contentKey};
+            if (!m.contentKey.empty()) {
+                const auto existing = byContentGroup.find(m.contentKey);
+                if (existing == byContentGroup.end()) {
+                    byContentGroup[m.contentKey] = m.groupId;
+                } else if (existing->second != m.groupId) {
+                    byContentGroup[m.contentKey] = -2;
                 }
             }
         }
     }
 
-    const bool matchMoves = !byContentGroup.isEmpty();
+    const bool matchMoves = !byContentGroup.empty();
     for (const auto &file : files) {
-        const QString capturedVersion = AnalysisSource::version(file.captured);
-        qint64 group = -1;
+        const std::string capturedVersion = AnalysisSource::version(file.captured);
+        std::int64_t group = -1;
         bool checkedLive = false;
-        if (const auto it = byPathMap.constFind(file.path);
-            it != byPathMap.cend() && AnalysisSource::versionMatchesPersisted(it->fileVersion, capturedVersion)) {
-            group = it->groupId;
+        if (const auto it = byPathMap.find(file.path);
+            it != byPathMap.end() && AnalysisSource::versionMatchesPersisted(it->second.fileVersion, capturedVersion)) {
+            group = it->second.groupId;
         }
         if (group < 0 && matchMoves) {
             const auto live = AnalysisSource::observe(file.path);
             if (!live || !scanWitnessMatchesPersisted(file.captured, *live)) continue;
             checkedLive = true;
-            const QString content = AnalysisSource::contentKey(file.path, *live, budget);
-            if (!content.isEmpty()) {
-                const qint64 candidate = byContentGroup.value(content, -1);
-                if (candidate >= 0) group = candidate;
+            const std::string content = AnalysisSource::contentKey(file.path, *live, budget);
+            if (!content.empty()) {
+                const auto candIt = byContentGroup.find(content);
+                if (candIt != byContentGroup.end() && candIt->second >= 0) group = candIt->second;
             }
         }
         if (group >= 0) {
-            paths.byPath.insert(file.path, group);
-            paths.witnessed.insert(file.path, file.captured);
+            paths.byPath[file.path] = group;
+            paths.witnessed[file.path] = file.captured;
             paths.byGroup[group].push_back(file.path);
-            if (checkedLive) paths.liveVerified.insert(file.path, true);
+            if (checkedLive) paths.liveVerified[file.path] = true;
         }
     }
-    for (auto &group : paths.byGroup) std::sort(group.begin(), group.end());
+    for (auto &[gid, group] : paths.byGroup) {
+        (void)gid;
+        std::sort(group.begin(), group.end());
+    }
     return view;
 }
 
-QHash<qint64, QStringList> FeatureStore::selectedGroupPeers() const
+std::unordered_map<std::int64_t, std::vector<std::string>> FeatureStore::selectedGroupPeers() const
 {
     MUZAITEN_ASSERT_NOT_GUI("FeatureStore::selectedGroupPeers");
-    QHash<qint64, QStringList> groups;
+    std::unordered_map<std::int64_t, std::vector<std::string>> groups;
     if (!m_selected) {
         return groups;
     }
-    for (auto it = m_selected->byGroup.cbegin(); it != m_selected->byGroup.cend(); ++it) {
-        if (it.value().size() < 2) continue;
-        QStringList livePaths;
-        livePaths.reserve(it.value().size());
-        for (const QString &path : it.value()) {
+    for (const auto &[gid, members] : m_selected->byGroup) {
+        if (members.size() < 2) continue;
+        std::vector<std::string> livePaths;
+        livePaths.reserve(members.size());
+        for (const std::string &path : members) {
             if (selectedPathCurrent(path)) livePaths.push_back(path);
         }
         if (livePaths.size() >= 2) {
-            groups.insert(it.key(), std::move(livePaths));
+            groups[gid] = std::move(livePaths);
         }
     }
     return groups;
 }
 
-QStringList FeatureStore::selectedGroupPathsForFile(const SelectedFile &file,
-    const std::function<std::optional<ScanReadWitness>(const QString &)> &witnessForPath,
-    const std::function<QStringList(qint64 groupId, const QStringList &contentKeys)> &extraPeersForGroup) const
+std::vector<std::string> FeatureStore::selectedGroupPathsForFile(const SelectedFile &file,
+    const std::function<std::optional<ScanReadWitness>(const std::string &)> &witnessForPath,
+    const std::function<std::vector<std::string>(std::int64_t groupId, const std::vector<std::string> &contentKeys)> &extraPeersForGroup) const
 {
     MUZAITEN_ASSERT_NOT_GUI("FeatureStore::selectedGroupPathsForFile");
     if (!isOpen() || m_schemaVersion != maximumSchemaVersion
@@ -499,61 +506,61 @@ QStringList FeatureStore::selectedGroupPathsForFile(const SelectedFile &file,
     if (!live || !scanWitnessMatchesPersisted(file.captured, *live)) {
         return {};
     }
-    const auto qualifiedGroup = [&](SqliteStmt &stmt, const QString &key, const QString &version) {
+    const auto qualifiedGroup = [&](SqliteStmt &stmt, const std::string &key, const std::string &version) {
         stmt.resetAndClear();
         SqlUtil::bindText(stmt, 1, key);
-        qint64 group = -1;
+        std::int64_t group = -1;
         bool hadError = false;
         while (SqlUtil::stepChecked(stmt, &hadError)) {
             const auto candidate = stmt.columnInt64(0);
             const auto contentKey = SqlUtil::columnString(stmt, 2);
-            const QString memberVersion = SqlUtil::columnString(stmt, 1);
-            const QString sourceVersion = SqlUtil::columnString(stmt, 3);
+            const std::string memberVersion = SqlUtil::columnString(stmt, 1);
+            const std::string sourceVersion = SqlUtil::columnString(stmt, 3);
             const bool sameVersion = AnalysisSource::versionMatchesPersisted(memberVersion, sourceVersion);
-            const bool sameContent = !contentKey.isEmpty() && contentKey == SqlUtil::columnString(stmt, 4);
-            if ((!version.isEmpty() && !AnalysisSource::versionMatchesPersisted(memberVersion, version))
+            const bool sameContent = !contentKey.empty() && contentKey == SqlUtil::columnString(stmt, 4);
+            if ((!version.empty() && !AnalysisSource::versionMatchesPersisted(memberVersion, version))
                 || (!sameVersion && !sameContent)) continue;
-            if (group >= 0 && candidate != group) return qint64{-1};
+            if (group >= 0 && candidate != group) return std::int64_t{-1};
             group = candidate;
         }
-        return hadError ? qint64{-1} : group;
+        return hadError ? std::int64_t{-1} : group;
     };
-    const auto statement = QStringLiteral(
+    const std::string prefix =
         "SELECT f.content_group_id, member.file_version, member.content_key, source.file_version, source.content_key"
-        " FROM analysis_file_sources member JOIN files f ON f.path = member.path")
-        + representativeJoin(QStringLiteral("f.content_group_id"))
-        + QStringLiteral(" WHERE f.status = 'ok' AND member.%1 = ?");
-    auto byPath = SqlUtil::prepare(m_db, statement.arg(QStringLiteral("path")));
-    auto byContent = SqlUtil::prepare(m_db, statement.arg(QStringLiteral("content_key")));
+        " FROM analysis_file_sources member JOIN files f ON f.path = member.path"
+        + representativeJoin("f.content_group_id")
+        + " WHERE f.status = 'ok' AND member.";
+    auto byPath = SqlUtil::prepare(m_db, prefix + "path = ?");
+    auto byContent = SqlUtil::prepare(m_db, prefix + "content_key = ?");
     if (!byPath || !byContent) {
         return {};
     }
-    qint64 budget = 4 * AnalysisSource::maxFileBytes;
+    std::int64_t budget = 4 * AnalysisSource::maxFileBytes;
     bool matchMoves = false;
     if (auto indexedContent = SqlUtil::prepare(m_db, "SELECT 1 FROM analysis_file_sources WHERE content_key IS NOT NULL LIMIT 1;")) {
         matchMoves = SqlUtil::step(*indexedContent);
     }
 
-    const auto qualify = [&](const QString &path, const ScanReadWitness &captured) -> qint64 {
+    const auto qualify = [&](const std::string &path, const ScanReadWitness &captured) -> std::int64_t {
         const auto observed = path == file.path ? live : AnalysisSource::observe(path);
         if (!observed || !scanWitnessMatchesPersisted(captured, *observed)) return -1;
         auto group = qualifiedGroup(*byPath, path, AnalysisSource::version(*observed));
         if (group < 0 && matchMoves) {
             const auto content = AnalysisSource::contentKey(path, *observed, budget);
-            if (!content.isEmpty()) group = qualifiedGroup(*byContent, content, {});
+            if (!content.empty()) group = qualifiedGroup(*byContent, content, {});
         }
         return group;
     };
 
-    const qint64 group = qualify(file.path, file.captured);
+    const std::int64_t group = qualify(file.path, file.captured);
     if (group < 0) {
         return {};
     }
 
-    QStringList candidates;
-    QStringList contentKeys;
-    QSet<QString> seenCandidates{file.path};
-    QSet<QString> seenKeys;
+    std::vector<std::string> candidates;
+    std::vector<std::string> contentKeys;
+    std::unordered_set<std::string> seenCandidates{file.path};
+    std::unordered_set<std::string> seenKeys;
     if (auto groupMembers = SqlUtil::prepare(
             m_db,
             "SELECT f.path, s.content_key FROM files f "
@@ -562,30 +569,27 @@ QStringList FeatureStore::selectedGroupPathsForFile(const SelectedFile &file,
             "ORDER BY f.path;")) {
         groupMembers->bind(1, group);
         while (SqlUtil::step(*groupMembers)) {
-            const QString memberPath = SqlUtil::columnString(*groupMembers, 0);
-            if (!memberPath.isEmpty() && !seenCandidates.contains(memberPath)) {
-                seenCandidates.insert(memberPath);
+            const std::string memberPath = SqlUtil::columnString(*groupMembers, 0);
+            if (!memberPath.empty() && seenCandidates.insert(memberPath).second) {
                 candidates.push_back(memberPath);
             }
-            const QString key = SqlUtil::columnString(*groupMembers, 1);
-            if (!key.isEmpty() && !seenKeys.contains(key)) {
-                seenKeys.insert(key);
+            const std::string key = SqlUtil::columnString(*groupMembers, 1);
+            if (!key.empty() && seenKeys.insert(key).second) {
                 contentKeys.push_back(key);
             }
         }
     }
     if (extraPeersForGroup) {
-        for (const QString &extra : extraPeersForGroup(group, contentKeys)) {
-            if (!extra.isEmpty() && !seenCandidates.contains(extra)) {
-                seenCandidates.insert(extra);
+        for (const std::string &extra : extraPeersForGroup(group, contentKeys)) {
+            if (!extra.empty() && seenCandidates.insert(extra).second) {
                 candidates.push_back(extra);
             }
         }
     }
 
-    QStringList peers;
+    std::vector<std::string> peers;
     peers.push_back(file.path);
-    for (const QString &peer : candidates) {
+    for (const std::string &peer : candidates) {
         const auto witness = witnessForPath ? witnessForPath(peer) : std::nullopt;
         if (!witness) continue;
         if (qualify(peer, *witness) == group) {
@@ -596,15 +600,15 @@ QStringList FeatureStore::selectedGroupPathsForFile(const SelectedFile &file,
     return peers;
 }
 
-bool FeatureStore::selectedPathCurrent(const QString &path) const
+bool FeatureStore::selectedPathCurrent(const std::string &path) const
 {
-    if (const auto cached = m_selected->liveVerified.constFind(path); cached != m_selected->liveVerified.cend()) {
-        return cached.value();
+    if (const auto cached = m_selected->liveVerified.find(path); cached != m_selected->liveVerified.end()) {
+        return cached->second;
     }
-    const auto witness = m_selected->witnessed.constFind(path);
-    const bool ok = (witness != m_selected->witnessed.cend()
-        && scanWitnessMatchesPersisted(*witness, AnalysisSource::observe(path)));
-    m_selected->liveVerified.insert(path, ok);
+    const auto witness = m_selected->witnessed.find(path);
+    const bool ok = (witness != m_selected->witnessed.end()
+        && scanWitnessMatchesPersisted(witness->second, AnalysisSource::observe(path)));
+    m_selected->liveVerified[path] = ok;
     return ok;
 }
 
@@ -637,11 +641,15 @@ int FeatureStore::schemaVersion() const
     return m_schemaVersion;
 }
 
-qint64 FeatureStore::contentGroupForPath(const QString &path) const
+std::int64_t FeatureStore::contentGroupForPath(const std::string &path) const
 {
     MUZAITEN_ASSERT_NOT_GUI("FeatureStore::contentGroupForPath");
-    if (m_selected) return selectedPathCurrent(path) ? m_selected->byPath.value(path, -1) : -1;
-    if (!isOpen() || path.isEmpty()) {
+    if (m_selected) {
+        if (!selectedPathCurrent(path)) return -1;
+        const auto it = m_selected->byPath.find(path);
+        return it != m_selected->byPath.end() ? it->second : -1;
+    }
+    if (!isOpen() || path.empty()) {
         return -1;
     }
 
@@ -657,54 +665,51 @@ qint64 FeatureStore::contentGroupForPath(const QString &path) const
     return stmt->columnInt64(0);
 }
 
-QHash<QString, qint64> FeatureStore::contentGroupsForPaths(const QStringList &paths) const
+std::unordered_map<std::string, std::int64_t> FeatureStore::contentGroupsForPaths(const std::vector<std::string> &paths) const
 {
     MUZAITEN_ASSERT_NOT_GUI("FeatureStore::contentGroupsForPaths");
-    QHash<QString, qint64> groups;
+    std::unordered_map<std::string, std::int64_t> groups;
     if (m_selected) {
         for (const auto &path : paths) {
-            const auto group = m_selected->byPath.constFind(path);
-            if (group != m_selected->byPath.cend() && selectedPathCurrent(path)) groups.insert(path, group.value());
+            const auto group = m_selected->byPath.find(path);
+            if (group != m_selected->byPath.end() && selectedPathCurrent(path)) groups[path] = group->second;
         }
         return groups;
     }
-    if (!isOpen() || paths.isEmpty()) {
+    if (!isOpen() || paths.empty()) {
         return groups;
     }
 
-    for (qsizetype start = 0; start < paths.size(); start += kMaxSqlBindings) {
-        const qsizetype count = std::min(kMaxSqlBindings, paths.size() - start);
+    for (std::size_t start = 0; start < paths.size(); start += kMaxSqlBindings) {
+        const std::size_t count = std::min(kMaxSqlBindings, paths.size() - start);
         auto stmt = SqlUtil::prepare(
             m_db,
-            QStringLiteral("SELECT path, content_group_id FROM files "
-                           "WHERE content_group_id IS NOT NULL AND path IN (%1)")
-                .arg(placeholders(count)));
+            "SELECT path, content_group_id FROM files WHERE content_group_id IS NOT NULL AND path IN ("
+                + placeholders(count) + ")");
         if (!stmt) continue;
-        for (qsizetype i = 0; i < count; ++i) {
-            SqlUtil::bindText(*stmt, static_cast<int>(i) + 1, paths.at(start + i));
+        for (std::size_t i = 0; i < count; ++i) {
+            SqlUtil::bindText(*stmt, static_cast<int>(i) + 1, paths[start + i]);
         }
         while (SqlUtil::step(*stmt)) {
-            groups.insert(SqlUtil::columnString(*stmt, 0), stmt->columnInt64(1));
+            groups[SqlUtil::columnString(*stmt, 0)] = stmt->columnInt64(1);
         }
     }
     return groups;
 }
 
-QHash<QString, qint64> FeatureStore::contentGroupsForSongIdentity() const
+std::unordered_map<std::string, std::int64_t> FeatureStore::contentGroupsForSongIdentity() const
 {
     MUZAITEN_ASSERT_NOT_GUI("FeatureStore::contentGroupsForSongIdentity");
-    QHash<QString, qint64> groups;
+    std::unordered_map<std::string, std::int64_t> groups;
     if (m_selected) {
         groups.reserve(m_selected->byPath.size());
-        for (auto it = m_selected->byGroup.cbegin(); it != m_selected->byGroup.cend(); ++it) {
-            const qint64 gid = it.key();
-            const QStringList &members = it.value();
+        for (const auto &[gid, members] : m_selected->byGroup) {
             if (members.size() == 1) {
-                groups.insert(members.front(), gid);
+                groups[members.front()] = gid;
             } else {
-                for (const QString &path : members) {
+                for (const std::string &path : members) {
                     if (selectedPathCurrent(path)) {
-                        groups.insert(path, gid);
+                        groups[path] = gid;
                     }
                 }
             }
@@ -713,32 +718,33 @@ QHash<QString, qint64> FeatureStore::contentGroupsForSongIdentity() const
     }
     if (!isOpen()) return groups;
     if (m_projection && !m_projection->qualified()) {
-        groups.reserve(static_cast<qsizetype>(m_projection->pathCount()));
+        groups.reserve(m_projection->pathCount());
         const std::size_t n = m_projection->groupCount();
         for (std::size_t gIdx = 0; gIdx < n; ++gIdx) {
-            const qint64 gid = m_projection->groupIdAt(static_cast<std::uint32_t>(gIdx));
+            const std::int64_t gid = m_projection->groupIdAt(static_cast<std::uint32_t>(gIdx));
             for (const std::uint32_t pIdx : m_projection->pathIndicesInGroupIdx(static_cast<std::uint32_t>(gIdx))) {
-                const std::string_view p = m_projection->pathAt(pIdx);
-                groups.insert(QString::fromUtf8(p.data(), static_cast<qsizetype>(p.size())), gid);
+                groups[std::string(m_projection->pathAt(pIdx))] = gid;
             }
         }
         return groups;
     }
     if (auto stmt = SqlUtil::prepare(m_db, "SELECT path, content_group_id FROM files WHERE content_group_id IS NOT NULL;")) {
         while (SqlUtil::step(*stmt)) {
-            groups.insert(SqlUtil::columnString(*stmt, 0), stmt->columnInt64(1));
+            groups[SqlUtil::columnString(*stmt, 0)] = stmt->columnInt64(1);
         }
     }
     return groups;
 }
 
-QVector<qint64> FeatureStore::contentGroupIds(int minSize) const
+std::vector<std::int64_t> FeatureStore::contentGroupIds(int minSize) const
 {
     MUZAITEN_ASSERT_NOT_GUI("FeatureStore::contentGroupIds");
-    QVector<qint64> groups;
+    std::vector<std::int64_t> groups;
     if (m_selected) {
-        for (auto it = m_selected->byGroup.cbegin(); it != m_selected->byGroup.cend(); ++it)
-            if (it.value().size() >= std::max(1, minSize)) groups.push_back(it.key());
+        const std::size_t floor = static_cast<std::size_t>(std::max(1, minSize));
+        for (const auto &[gid, members] : m_selected->byGroup) {
+            if (members.size() >= floor) groups.push_back(gid);
+        }
         std::sort(groups.begin(), groups.end());
         return groups;
     }
@@ -760,15 +766,17 @@ QVector<qint64> FeatureStore::contentGroupIds(int minSize) const
     return groups;
 }
 
-QStringList FeatureStore::pathsInGroup(qint64 groupId) const
+std::vector<std::string> FeatureStore::pathsInGroup(std::int64_t groupId) const
 {
     MUZAITEN_ASSERT_NOT_GUI("FeatureStore::pathsInGroup");
     if (m_selected) {
-        auto paths = m_selected->byGroup.value(groupId);
-        paths.removeIf([&](const auto &path) { return !selectedPathCurrent(path); });
+        const auto it = m_selected->byGroup.find(groupId);
+        if (it == m_selected->byGroup.end()) return {};
+        auto paths = it->second;
+        std::erase_if(paths, [&](const auto &path) { return !selectedPathCurrent(path); });
         return paths;
     }
-    QStringList paths;
+    std::vector<std::string> paths;
     if (!isOpen() || groupId < 0) {
         return paths;
     }
@@ -782,23 +790,24 @@ QStringList FeatureStore::pathsInGroup(qint64 groupId) const
     return paths;
 }
 
-FeatureStore::Scalars FeatureStore::scalarsForGroup(qint64 groupId) const
+FeatureStore::Scalars FeatureStore::scalarsForGroup(std::int64_t groupId) const
 {
     MUZAITEN_ASSERT_NOT_GUI("FeatureStore::scalarsForGroup");
-    if (m_selected) return scalarsForGroups({groupId}).value(groupId);
+    if (m_selected) {
+        auto map = scalarsForGroups({groupId});
+        const auto it = map.find(groupId);
+        return it != map.end() ? it->second : Scalars{};
+    }
     if (!isOpen() || groupId < 0) {
         return {};
     }
 
     // Strict freshness: only rows written by the DSP version this binary
-    // expects feed the app/radio. Stale rows (older version, or an entire
-    // store last written by an older binary) read as absent until the
-    // indexer recomputes them; radio silently consuming old-scale scalars
-    // would be worse than briefly having none.
+    // expects feed the app/radio. Stale rows read as absent until the indexer
+    // recomputes them.
     auto stmt = SqlUtil::prepare(
         m_db,
-        QStringLiteral("SELECT %1 FROM features WHERE content_group_id = ? AND version = ?")
-            .arg(scalarColumnList(m_schemaVersion, false)));
+        "SELECT " + scalarColumnList(m_schemaVersion, false) + " FROM features WHERE content_group_id = ? AND version = ?");
     if (!stmt) return {};
     stmt->bind(1, groupId);
     stmt->bind(2, std::string_view(Dsp::kDspVersion));
@@ -808,58 +817,58 @@ FeatureStore::Scalars FeatureStore::scalarsForGroup(qint64 groupId) const
     return scalarsFromStmt(*stmt, 0);
 }
 
-QHash<qint64, FeatureStore::Scalars> FeatureStore::scalarsForGroups(const QList<qint64> &groupIds) const
+std::unordered_map<std::int64_t, FeatureStore::Scalars> FeatureStore::scalarsForGroups(const std::vector<std::int64_t> &groupIds) const
 {
     MUZAITEN_ASSERT_NOT_GUI("FeatureStore::scalarsForGroups");
-    QHash<qint64, Scalars> rows;
-    if (!isOpen() || groupIds.isEmpty()) {
+    std::unordered_map<std::int64_t, Scalars> rows;
+    if (!isOpen() || groupIds.empty()) {
         return rows;
     }
 
-    if (m_selected && m_selected->byGroup.isEmpty()) return rows;
+    if (m_selected && m_selected->byGroup.empty()) return rows;
     if (m_projection && m_projection->qualified() == m_selected.has_value()) {
         rows.reserve(groupIds.size());
-        for (qint64 gid : groupIds) {
+        for (std::int64_t gid : groupIds) {
             if (m_selected && !m_selected->byGroup.contains(gid)) continue;
             const Scalars s = m_projection->scalarsForGroup(gid);
             if (!s.valid) continue;
-            if (!m_selected || !pathsInGroup(gid).isEmpty()) rows.insert(gid, s);
+            if (!m_selected || !pathsInGroup(gid).empty()) rows[gid] = s;
         }
         return rows;
     }
     const bool hasAdoptions = m_selected && hasTable(m_db, "analysis_scalar_adoptions");
-    for (qsizetype start = 0; start < groupIds.size(); start += kMaxSqlBindings) {
-        const qsizetype count = std::min(kMaxSqlBindings, groupIds.size() - start);
-        const auto bindings = placeholders(count);
-        const QString sql = m_selected
-            ? QStringLiteral("SELECT g.id, %1 FROM content_groups g%2"
-                             " JOIN file_features s ON s.path = rep.path AND s.version = source.scalar_version"
-                             " WHERE g.id IN (%3) AND s.version = ? AND s.extractor = 'muzaiten-dsp'")
-                .arg(scalarColumnList(m_schemaVersion, false), representativeJoin(QStringLiteral("g.id")), bindings)
-            : QStringLiteral("SELECT %1 FROM features WHERE content_group_id IN (%2) AND version = ?")
-                .arg(scalarColumnList(m_schemaVersion, true), bindings);
+    for (std::size_t start = 0; start < groupIds.size(); start += kMaxSqlBindings) {
+        const std::size_t count = std::min(kMaxSqlBindings, groupIds.size() - start);
+        const std::string bindings = placeholders(count);
+        const std::string sql = m_selected
+            ? ("SELECT g.id, " + scalarColumnList(m_schemaVersion, false) + " FROM content_groups g"
+               + representativeJoin("g.id")
+               + " JOIN file_features s ON s.path = rep.path AND s.version = source.scalar_version"
+               + " WHERE g.id IN (" + bindings + ") AND s.version = ? AND s.extractor = 'muzaiten-dsp'")
+            : ("SELECT " + scalarColumnList(m_schemaVersion, true) + " FROM features WHERE content_group_id IN ("
+               + bindings + ") AND version = ?");
         if (auto stmt = SqlUtil::prepare(m_db, sql)) {
-            for (qsizetype i = 0; i < count; ++i) {
-                stmt->bind(static_cast<int>(i) + 1, groupIds.at(start + i));
+            for (std::size_t i = 0; i < count; ++i) {
+                stmt->bind(static_cast<int>(i) + 1, groupIds[start + i]);
             }
             stmt->bind(static_cast<int>(count) + 1, std::string_view(Dsp::kDspVersion));
             while (SqlUtil::step(*stmt)) {
                 const auto group = stmt->columnInt64(0);
-                if (!m_selected || !pathsInGroup(group).isEmpty()) rows.insert(group, scalarsFromStmt(*stmt, 1));
+                if (!m_selected || !pathsInGroup(group).empty()) rows[group] = scalarsFromStmt(*stmt, 1);
             }
         }
         if (hasAdoptions) {
             auto adoptStmt = SqlUtil::prepare(
                 m_db,
-                QStringLiteral(
-                    "SELECT f.content_group_id, %1, a.file_version, source.file_version FROM features f%2"
-                    " JOIN analysis_scalar_adoptions a ON a.content_group_id = f.content_group_id"
-                    " AND a.path = rep.path"
-                    " WHERE f.content_group_id IN (%3) AND f.version = ? AND f.extractor = 'muzaiten-dsp'")
-                    .arg(scalarColumnList(m_schemaVersion, false), representativeJoin(QStringLiteral("f.content_group_id")), bindings));
+                "SELECT f.content_group_id, " + scalarColumnList(m_schemaVersion, false)
+                    + ", a.file_version, source.file_version FROM features f"
+                    + representativeJoin("f.content_group_id")
+                    + " JOIN analysis_scalar_adoptions a ON a.content_group_id = f.content_group_id"
+                      " AND a.path = rep.path"
+                      " WHERE f.content_group_id IN (" + bindings + ") AND f.version = ? AND f.extractor = 'muzaiten-dsp'");
             if (!adoptStmt) continue;
-            for (qsizetype i = 0; i < count; ++i) {
-                adoptStmt->bind(static_cast<int>(i) + 1, groupIds.at(start + i));
+            for (std::size_t i = 0; i < count; ++i) {
+                adoptStmt->bind(static_cast<int>(i) + 1, groupIds[start + i]);
             }
             adoptStmt->bind(static_cast<int>(count) + 1, std::string_view(Dsp::kDspVersion));
             while (SqlUtil::step(*adoptStmt)) {
@@ -868,17 +877,21 @@ QHash<qint64, FeatureStore::Scalars> FeatureStore::scalarsForGroups(const QList<
                     continue;
                 }
                 const auto group = adoptStmt->columnInt64(0);
-                if (!pathsInGroup(group).isEmpty()) rows.insert(group, scalarsFromStmt(*adoptStmt, 1));
+                if (!pathsInGroup(group).empty()) rows[group] = scalarsFromStmt(*adoptStmt, 1);
             }
         }
     }
     return rows;
 }
 
-QVector<float> FeatureStore::embeddingForGroup(qint64 groupId) const
+std::vector<float> FeatureStore::embeddingForGroup(std::int64_t groupId) const
 {
     MUZAITEN_ASSERT_NOT_GUI("FeatureStore::embeddingForGroup");
-    if (m_selected) return embeddingsForGroups({groupId}).value(groupId);
+    if (m_selected) {
+        auto map = embeddingsForGroups({groupId});
+        const auto it = map.find(groupId);
+        return it != map.end() ? std::move(it->second) : std::vector<float>{};
+    }
     if (!isOpen() || groupId < 0) {
         return {};
     }
@@ -910,7 +923,7 @@ QVector<float> FeatureStore::embeddingForGroup(qint64 groupId) const
     return embeddingFromBlob(SqlUtil::columnBytes(*stmt, 1), stmt->columnInt(0));
 }
 
-QHash<qint64, QVector<float>> FeatureStore::embeddingsForGroups(const QList<qint64> &groupIds) const
+std::unordered_map<std::int64_t, std::vector<float>> FeatureStore::embeddingsForGroups(const std::vector<std::int64_t> &groupIds) const
 {
     return readEmbeddings(groupIds, false);
 }
@@ -921,22 +934,24 @@ bool FeatureStore::hasUsableEmbedding() const
     if (m_projection && m_projection->qualified() == m_selected.has_value()) {
         if (m_projection->embeddingCount() == 0) return false;
         if (!m_selected) return true;
-        for (auto it = m_selected->byGroup.cbegin(); it != m_selected->byGroup.cend(); ++it) {
-            const auto gIdx = m_projection->groupIndex(it.key());
-            if (gIdx && m_projection->hasEmbeddingForGroupIdx(*gIdx) && !pathsInGroup(it.key()).isEmpty()) {
+        for (const auto &[gid, members] : m_selected->byGroup) {
+            (void)members;
+            const auto gIdx = m_projection->groupIndex(gid);
+            if (gIdx && m_projection->hasEmbeddingForGroupIdx(*gIdx) && !pathsInGroup(gid).empty()) {
                 return true;
             }
         }
         return false;
     }
-    return !readEmbeddings(contentGroupIds(), true).isEmpty();
+    return !readEmbeddings(contentGroupIds(), true).empty();
 }
 
-QHash<qint64, QVector<float>> FeatureStore::readEmbeddings(const QList<qint64> &groupIds, bool firstOnly) const
+std::unordered_map<std::int64_t, std::vector<float>> FeatureStore::readEmbeddings(
+    const std::vector<std::int64_t> &groupIds, bool firstOnly) const
 {
     MUZAITEN_ASSERT_NOT_GUI("FeatureStore::readEmbeddings");
-    QHash<qint64, QVector<float>> rows;
-    if (!isOpen() || groupIds.isEmpty()) {
+    std::unordered_map<std::int64_t, std::vector<float>> rows;
+    if (!isOpen() || groupIds.empty()) {
         return rows;
     }
 
@@ -944,35 +959,29 @@ QHash<qint64, QVector<float>> FeatureStore::readEmbeddings(const QList<qint64> &
     if (m_schemaVersion >= 5 && !generation.valid()) {
         return rows;
     }
-    if (m_selected && (m_selected->byGroup.isEmpty()
+    if (m_selected && (m_selected->byGroup.empty()
         || !hasTable(m_db, "analysis_embedding_sources"))) {
         return rows;
     }
 
-    QString seenLegacyModel;
-    QString seenLegacyVersion;
+    std::string seenLegacyModel;
+    std::string seenLegacyVersion;
     bool hasSeenLegacyMetadata = false;
-    for (qsizetype start = 0; start < groupIds.size(); start += kMaxSqlBindings) {
-        const qsizetype count = std::min(kMaxSqlBindings, groupIds.size() - start);
-        const QString sql = m_selected
-            ? QStringLiteral(
-                "SELECT e.content_group_id, e.dim, e.vector,"
-                " original.path, rep.path, original.file_version, source.file_version,"
-                " original.content_key, source.content_key"
-                " FROM embeddings e%1"
-                " JOIN analysis_embedding_sources original ON original.content_group_id = e.content_group_id"
-                " AND original.generation_id = e.generation_id"
-                " WHERE e.generation_id = ? AND e.dim = ? AND e.content_group_id IN (%2)")
-                .arg(representativeJoin(QStringLiteral("e.content_group_id")), placeholders(count))
+    for (std::size_t start = 0; start < groupIds.size(); start += kMaxSqlBindings) {
+        const std::size_t count = std::min(kMaxSqlBindings, groupIds.size() - start);
+        const std::string sql = m_selected
+            ? ("SELECT e.content_group_id, e.dim, e.vector,"
+               " original.path, rep.path, original.file_version, source.file_version,"
+               " original.content_key, source.content_key"
+               " FROM embeddings e" + representativeJoin("e.content_group_id")
+               + " JOIN analysis_embedding_sources original ON original.content_group_id = e.content_group_id"
+                 " AND original.generation_id = e.generation_id"
+                 " WHERE e.generation_id = ? AND e.dim = ? AND e.content_group_id IN (" + placeholders(count) + ")")
             : m_schemaVersion >= 5
-            ? QStringLiteral(
-                  "SELECT e.content_group_id, e.dim, e.vector FROM embeddings e"
-                  " WHERE e.generation_id = ? AND e.dim = ? AND e.content_group_id IN (%1)")
-                  .arg(placeholders(count))
-            : QStringLiteral(
-                  "SELECT content_group_id, dim, vector, model, version FROM embeddings "
-                  "WHERE content_group_id IN (%1)")
-                  .arg(placeholders(count));
+            ? ("SELECT e.content_group_id, e.dim, e.vector FROM embeddings e"
+               " WHERE e.generation_id = ? AND e.dim = ? AND e.content_group_id IN (" + placeholders(count) + ")")
+            : ("SELECT content_group_id, dim, vector, model, version FROM embeddings "
+               "WHERE content_group_id IN (" + placeholders(count) + ")");
         auto stmt = SqlUtil::prepare(m_db, sql);
         if (!stmt) continue;
         int bindIdx = 1;
@@ -980,8 +989,8 @@ QHash<qint64, QVector<float>> FeatureStore::readEmbeddings(const QList<qint64> &
             stmt->bind(bindIdx++, generation.id);
             stmt->bind(bindIdx++, generation.vectorDimension);
         }
-        for (qsizetype i = 0; i < count; ++i) {
-            stmt->bind(bindIdx++, groupIds.at(start + i));
+        for (std::size_t i = 0; i < count; ++i) {
+            stmt->bind(bindIdx++, groupIds[start + i]);
         }
         while (SqlUtil::step(*stmt)) {
             const auto group = stmt->columnInt64(0);
@@ -989,14 +998,14 @@ QHash<qint64, QVector<float>> FeatureStore::readEmbeddings(const QList<qint64> &
                 const bool matchRep = SqlUtil::columnString(*stmt, 3) == SqlUtil::columnString(*stmt, 4)
                     && AnalysisSource::versionMatchesPersisted(
                         SqlUtil::columnString(*stmt, 5), SqlUtil::columnString(*stmt, 6));
-                const QString origKey = stmt->columnIsNull(7) ? QString() : SqlUtil::columnString(*stmt, 7);
-                const QString srcKey = stmt->columnIsNull(8) ? QString() : SqlUtil::columnString(*stmt, 8);
-                const bool matchKey = !origKey.isEmpty() && origKey == srcKey;
-                if ((!matchRep && !matchKey) || pathsInGroup(group).isEmpty()) continue;
+                const std::string origKey = stmt->columnIsNull(7) ? std::string() : SqlUtil::columnString(*stmt, 7);
+                const std::string srcKey = stmt->columnIsNull(8) ? std::string() : SqlUtil::columnString(*stmt, 8);
+                const bool matchKey = !origKey.empty() && origKey == srcKey;
+                if ((!matchRep && !matchKey) || pathsInGroup(group).empty()) continue;
             }
             if (!m_selected && m_schemaVersion < 5) {
-                const QString model = SqlUtil::columnString(*stmt, 3);
-                const QString version = SqlUtil::columnString(*stmt, 4);
+                const std::string model = SqlUtil::columnString(*stmt, 3);
+                const std::string version = SqlUtil::columnString(*stmt, 4);
                 if (!hasSeenLegacyMetadata) {
                     seenLegacyModel = model;
                     seenLegacyVersion = version;
@@ -1005,9 +1014,9 @@ QHash<qint64, QVector<float>> FeatureStore::readEmbeddings(const QList<qint64> &
                     return {};
                 }
             }
-            QVector<float> embedding = embeddingFromBlob(SqlUtil::columnBytes(*stmt, 2), stmt->columnInt(1));
-            if (!embedding.isEmpty()) {
-                rows.insert(group, std::move(embedding));
+            std::vector<float> embedding = embeddingFromBlob(SqlUtil::columnBytes(*stmt, 2), stmt->columnInt(1));
+            if (!embedding.empty()) {
+                rows[group] = std::move(embedding);
                 if (firstOnly) return rows;
             }
         }
@@ -1015,13 +1024,13 @@ QHash<qint64, QVector<float>> FeatureStore::readEmbeddings(const QList<qint64> &
     return rows;
 }
 
-QVector<FeatureStore::SemanticRankMatch> FeatureStore::rankSemantic(
-    const QVector<float> &queryVector, int limit, qsizetype *embeddingCountOut) const
+std::vector<FeatureStore::SemanticRankMatch> FeatureStore::rankSemantic(
+    const std::vector<float> &queryVector, int limit, std::size_t *embeddingCountOut) const
 {
     MUZAITEN_ASSERT_NOT_GUI("FeatureStore::rankSemantic");
-    QVector<SemanticRankMatch> matches;
+    std::vector<SemanticRankMatch> matches;
     if (embeddingCountOut != nullptr) *embeddingCountOut = 0;
-    if (!isOpen() || queryVector.isEmpty() || limit <= 0) {
+    if (!isOpen() || queryVector.empty() || limit <= 0) {
         return matches;
     }
 
@@ -1029,24 +1038,23 @@ QVector<FeatureStore::SemanticRankMatch> FeatureStore::rankSemantic(
         const auto &proj = *m_projection;
         if (proj.embeddingCount() == 0) return matches;
         if (m_selected) {
-            qsizetype matchedCount = 0;
-            const auto accept = [&](qint64 gid) -> bool {
-                if (!m_selected->byGroup.contains(gid) || pathsInGroup(gid).isEmpty()) return false;
+            std::size_t matchedCount = 0;
+            const auto accept = [&](std::int64_t gid) -> bool {
+                if (!m_selected->byGroup.contains(gid) || pathsInGroup(gid).empty()) return false;
                 ++matchedCount;
                 return true;
             };
-            if (queryVector.size() == proj.vectorDimension()) {
-                const auto ranked = proj.rankQuery(
-                    std::span<const float>(queryVector.constData(), static_cast<std::size_t>(queryVector.size())),
-                    limit, accept);
+            if (static_cast<int>(queryVector.size()) == proj.vectorDimension()) {
+                const auto ranked = proj.rankQuery(queryVector, limit, accept);
                 matches.reserve(ranked.size());
                 for (const auto &r : ranked) {
                     matches.push_back({r.groupId, static_cast<double>(r.score)});
                 }
             } else {
-                for (auto it = m_selected->byGroup.cbegin(); it != m_selected->byGroup.cend(); ++it) {
-                    const auto gIdx = proj.groupIndex(it.key());
-                    if (gIdx && proj.hasEmbeddingForGroupIdx(*gIdx) && !pathsInGroup(it.key()).isEmpty()) {
+                for (const auto &[gid, members] : m_selected->byGroup) {
+                    (void)members;
+                    const auto gIdx = proj.groupIndex(gid);
+                    if (gIdx && proj.hasEmbeddingForGroupIdx(*gIdx) && !pathsInGroup(gid).empty()) {
                         ++matchedCount;
                     }
                 }
@@ -1055,12 +1063,10 @@ QVector<FeatureStore::SemanticRankMatch> FeatureStore::rankSemantic(
             return matches;
         }
         if (embeddingCountOut != nullptr) {
-            *embeddingCountOut = static_cast<qsizetype>(proj.embeddingCount());
+            *embeddingCountOut = proj.embeddingCount();
         }
-        if (queryVector.size() != proj.vectorDimension()) return matches;
-        const auto ranked = proj.rankQuery(
-            std::span<const float>(queryVector.constData(), static_cast<std::size_t>(queryVector.size())),
-            limit);
+        if (static_cast<int>(queryVector.size()) != proj.vectorDimension()) return matches;
+        const auto ranked = proj.rankQuery(queryVector, limit);
         matches.reserve(ranked.size());
         for (const auto &r : ranked) {
             matches.push_back({r.groupId, static_cast<double>(r.score)});
@@ -1068,13 +1074,10 @@ QVector<FeatureStore::SemanticRankMatch> FeatureStore::rankSemantic(
         return matches;
     }
 
-    const QVector<qint64> groupIds = contentGroupIds(1);
-    QList<qint64> groupList;
-    groupList.reserve(groupIds.size());
-    for (qint64 gid : groupIds) groupList.push_back(gid);
-    const QHash<qint64, QVector<float>> embeddings = embeddingsForGroups(groupList);
+    const std::vector<std::int64_t> groupIds = contentGroupIds(1);
+    const auto embeddings = embeddingsForGroups(groupIds);
     if (embeddingCountOut != nullptr) *embeddingCountOut = embeddings.size();
-    if (embeddings.isEmpty()) return matches;
+    if (embeddings.empty()) return matches;
 
     double queryNormSq = 0.0;
     for (float v : queryVector) {
@@ -1085,46 +1088,46 @@ QVector<FeatureStore::SemanticRankMatch> FeatureStore::rankSemantic(
     const double queryNorm = std::sqrt(queryNormSq);
 
     matches.reserve(embeddings.size());
-    for (auto it = embeddings.cbegin(); it != embeddings.cend(); ++it) {
-        const QVector<float> &emb = it.value();
+    for (const auto &[gid, emb] : embeddings) {
         if (emb.size() != queryVector.size()) continue;
         double dot = 0.0;
         double embNormSq = 0.0;
         bool ok = true;
-        for (qsizetype i = 0; i < emb.size(); ++i) {
-            const float e = emb.at(i);
+        for (std::size_t i = 0; i < emb.size(); ++i) {
+            const float e = emb[i];
             if (!std::isfinite(e)) { ok = false; break; }
-            dot += static_cast<double>(queryVector.at(i)) * static_cast<double>(e);
+            dot += static_cast<double>(queryVector[i]) * static_cast<double>(e);
             embNormSq += static_cast<double>(e) * static_cast<double>(e);
         }
         if (!ok || !(embNormSq > 0.0) || !std::isfinite(embNormSq)) continue;
         const double cosine = dot / (queryNorm * std::sqrt(embNormSq));
         if (std::isfinite(cosine)) {
-            matches.push_back({it.key(), cosine});
+            matches.push_back({gid, cosine});
         }
     }
     const auto better = [](const SemanticRankMatch &a, const SemanticRankMatch &b) {
         return a.score != b.score ? a.score > b.score : a.groupId < b.groupId;
     };
-    if (matches.size() > limit) {
-        std::nth_element(matches.begin(), matches.begin() + limit, matches.end(), better);
-        matches.resize(limit);
+    const auto cap = static_cast<std::size_t>(limit);
+    if (matches.size() > cap) {
+        std::nth_element(matches.begin(), matches.begin() + static_cast<std::ptrdiff_t>(cap), matches.end(), better);
+        matches.resize(cap);
     }
     std::sort(matches.begin(), matches.end(), better);
     return matches;
 }
 
-QList<QPair<qint64, double>> FeatureStore::neighborsOfGroup(qint64 groupId, int limit) const
+std::vector<std::pair<std::int64_t, double>> FeatureStore::neighborsOfGroup(std::int64_t groupId, int limit) const
 {
     MUZAITEN_ASSERT_NOT_GUI("FeatureStore::neighborsOfGroup");
-    QList<QPair<qint64, double>> rows;
+    std::vector<std::pair<std::int64_t, double>> rows;
     if (!isOpen() || groupId < 0 || limit <= 0) {
         return rows;
     }
 
     if (m_projection && m_projection->qualified() == m_selected.has_value()) {
         if (m_selected) {
-            if (!m_selected->byGroup.contains(groupId) || pathsInGroup(groupId).isEmpty()) return {};
+            if (!m_selected->byGroup.contains(groupId) || pathsInGroup(groupId).empty()) return {};
             if (m_projection->schemaVersion() >= 5 && m_projection->neighborTopK() > 0
                 && limit > m_projection->neighborTopK()) {
                 return {};
@@ -1136,10 +1139,10 @@ QList<QPair<qint64, double>> FeatureStore::neighborsOfGroup(qint64 groupId, int 
             for (std::size_t i = 0; i < scanLimit; ++i) {
                 const auto &e = edges[i];
                 if (e.neighborGroupIdx >= m_projection->groupCount()) continue;
-                const qint64 peerGid = m_projection->groupIdAt(e.neighborGroupIdx);
-                if (m_selected->byGroup.contains(peerGid) && !pathsInGroup(peerGid).isEmpty()) {
-                    rows.push_back({peerGid, e.cosine()});
-                    if (rows.size() >= limit) break;
+                const std::int64_t peerGid = m_projection->groupIdAt(e.neighborGroupIdx);
+                if (m_selected->byGroup.contains(peerGid) && !pathsInGroup(peerGid).empty()) {
+                    rows.emplace_back(peerGid, e.cosine());
+                    if (static_cast<int>(rows.size()) >= limit) break;
                 }
             }
             return rows;
@@ -1173,15 +1176,16 @@ QList<QPair<qint64, double>> FeatureStore::neighborsOfGroup(qint64 groupId, int 
     }
     stmt->bind(bindIdx++, m_selected ? std::max(limit, 200) : limit);
     while (SqlUtil::step(*stmt)) {
-        rows.push_back({stmt->columnInt64(0), stmt->columnDouble(1)});
+        rows.emplace_back(stmt->columnInt64(0), stmt->columnDouble(1));
     }
     if (m_selected) {
-        QList<qint64> endpoints{groupId};
+        std::vector<std::int64_t> endpoints{groupId};
+        endpoints.reserve(rows.size() + 1);
         for (const auto &row : rows) endpoints.push_back(row.first);
         const auto qualified = embeddingsForGroups(endpoints);
         if (!qualified.contains(groupId)) return {};
-        rows.removeIf([&](const auto &row) { return !std::isfinite(row.second) || !qualified.contains(row.first); });
-        if (rows.size() > limit) rows.resize(limit);
+        std::erase_if(rows, [&](const auto &row) { return !std::isfinite(row.second) || !qualified.contains(row.first); });
+        if (static_cast<int>(rows.size()) > limit) rows.resize(static_cast<std::size_t>(limit));
     }
     return rows;
 }
@@ -1210,16 +1214,15 @@ FeatureStore::SemanticGeneration FeatureStore::activeSemanticGeneration() const
         return {};
     }
     if (m_selected) {
-        const auto isLowerHex64 = [](const QString &s) {
+        const auto isLowerHex64 = [](std::string_view s) {
             if (s.size() != 64) return false;
-            for (const QChar c : s) {
-                const char16_t u = c.unicode();
-                if (!((u >= u'0' && u <= u'9') || (u >= u'a' && u <= u'f'))) return false;
+            for (const char c : s) {
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
             }
             return true;
         };
-        if (generation.capability.isEmpty() || generation.model.isEmpty()
-            || generation.featureRevision.isEmpty() || generation.featureRevision == QLatin1String("unknown")
+        if (generation.capability.empty() || generation.model.empty()
+            || generation.featureRevision.empty() || generation.featureRevision == "unknown"
             || !isLowerHex64(generation.checkpointSha256)) return {};
     }
     return generation;
@@ -1254,7 +1257,7 @@ FeatureStore::Status FeatureStore::status() const
     }
     result.featuredStale = result.featured - result.featuredFresh;
     result.dspVersion = metaValue(m_db, "dsp_version");
-    result.expectedDspVersion = QLatin1String(Dsp::kDspVersion);
+    result.expectedDspVersion = Dsp::kDspVersion;
     if (hasTable(m_db, "embeddings")) {
         result.embeddedGroups = scalarCount(
             m_db,
@@ -1286,7 +1289,7 @@ FeatureStore::Status FeatureStore::status() const
     return result;
 }
 
-QStringList FeatureStore::missingIndexes() const
+std::vector<std::string> FeatureStore::missingIndexes() const
 {
     MUZAITEN_ASSERT_NOT_GUI("FeatureStore::missingIndexes");
     if (!isOpen()) {
@@ -1296,14 +1299,14 @@ QStringList FeatureStore::missingIndexes() const
     if (!stmt) {
         return {};
     }
-    QSet<QString> present;
+    std::unordered_set<std::string> present;
     while (SqlUtil::step(*stmt)) {
         present.insert(SqlUtil::columnString(*stmt, 0));
     }
-    QStringList missing;
+    std::vector<std::string> missing;
     for (const FeatureStoreIndexes::Index &index : FeatureStoreIndexes::all) {
-        if (!present.contains(QLatin1String(index.name))) {
-            missing.push_back(QString::fromLatin1(index.name));
+        if (!present.contains(index.name)) {
+            missing.emplace_back(index.name);
         }
     }
     return missing;

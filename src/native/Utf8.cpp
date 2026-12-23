@@ -22,6 +22,14 @@ char lowerAsciiChar(char ch) noexcept
     return ch;
 }
 
+char upperAsciiChar(char ch) noexcept
+{
+    if (ch >= 'a' && ch <= 'z') {
+        return static_cast<char>(ch - 'a' + 'A');
+    }
+    return ch;
+}
+
 bool isPureAscii(std::string_view text) noexcept
 {
     for (const char ch : text) {
@@ -126,11 +134,318 @@ std::string normalizeNfc(std::string_view text)
     return mapUtf8(text, static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPOSE));
 }
 
+std::string normalizeNfd(std::string_view text)
+{
+    return mapUtf8(text, static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_DECOMPOSE));
+}
+
+std::string normalizeNfkd(std::string_view text)
+{
+    return mapUtf8(
+        text,
+        static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_DECOMPOSE | UTF8PROC_COMPAT));
+}
+
 std::string caseFold(std::string_view text)
 {
     return mapUtf8(
         text,
         static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPOSE | UTF8PROC_CASEFOLD));
+}
+
+size_t decodeUtf8(std::string_view text, size_t offset, char32_t &cp) noexcept
+{
+    if (offset >= text.size()) {
+        cp = 0;
+        return 0;
+    }
+    const auto *bytes = reinterpret_cast<const uint8_t *>(text.data());
+    const size_t n = text.size();
+    const uint8_t b0 = bytes[offset];
+    if (b0 <= 0x7Fu) {
+        cp = b0;
+        return 1;
+    }
+    if (b0 >= 0xC2u && b0 <= 0xDFu && offset + 1 < n) {
+        const uint8_t b1 = bytes[offset + 1];
+        if ((b1 & 0xC0u) == 0x80u) {
+            cp = ((static_cast<char32_t>(b0 & 0x1Fu)) << 6) | static_cast<char32_t>(b1 & 0x3Fu);
+            return 2;
+        }
+    } else if (b0 >= 0xE0u && b0 <= 0xEFu && offset + 2 < n) {
+        const uint8_t b1 = bytes[offset + 1];
+        const uint8_t b2 = bytes[offset + 2];
+        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u
+            && !(b0 == 0xE0u && b1 < 0xA0u)
+            && !(b0 == 0xEDu && b1 >= 0xA0u)) {
+            cp = ((static_cast<char32_t>(b0 & 0x0Fu)) << 12)
+                | ((static_cast<char32_t>(b1 & 0x3Fu)) << 6)
+                | static_cast<char32_t>(b2 & 0x3Fu);
+            return 3;
+        }
+    } else if (b0 >= 0xF0u && b0 <= 0xF4u && offset + 3 < n) {
+        const uint8_t b1 = bytes[offset + 1];
+        const uint8_t b2 = bytes[offset + 2];
+        const uint8_t b3 = bytes[offset + 3];
+        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u
+            && !(b0 == 0xF0u && b1 < 0x90u)
+            && !(b0 == 0xF4u && b1 > 0x8Fu)) {
+            cp = ((static_cast<char32_t>(b0 & 0x07u)) << 18)
+                | ((static_cast<char32_t>(b1 & 0x3Fu)) << 12)
+                | ((static_cast<char32_t>(b2 & 0x3Fu)) << 6)
+                | static_cast<char32_t>(b3 & 0x3Fu);
+            return 4;
+        }
+    }
+    cp = 0xFFFDu;
+    return 1;
+}
+
+void appendUtf8(std::string &out, char32_t cp)
+{
+    if (cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+        cp = 0xFFFDu;
+    }
+    if (cp <= 0x7Fu) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFu) {
+        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0xFFFFu) {
+        out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else {
+        out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+}
+
+size_t countUtf8CodePoints(std::string_view text) noexcept
+{
+    size_t count = 0;
+    size_t offset = 0;
+    char32_t cp = 0;
+    while (offset < text.size()) {
+        offset += decodeUtf8(text, offset, cp);
+        ++count;
+    }
+    return count;
+}
+
+std::u16string utf8ToUtf16Lossy(std::string_view text)
+{
+    std::u16string out;
+    out.reserve(text.size());
+    size_t offset = 0;
+    char32_t cp = 0;
+    while (offset < text.size()) {
+        offset += decodeUtf8(text, offset, cp);
+        if (cp <= 0xFFFFu) {
+            out.push_back(static_cast<char16_t>(cp));
+        } else {
+            const char32_t adjusted = cp - 0x10000u;
+            out.push_back(static_cast<char16_t>(0xD800u + (adjusted >> 10)));
+            out.push_back(static_cast<char16_t>(0xDC00u + (adjusted & 0x3FFu)));
+        }
+    }
+    return out;
+}
+
+std::string utf16ToUtf8(std::u16string_view text)
+{
+    std::string out;
+    out.reserve(text.size());
+    for (size_t i = 0; i < text.size(); ++i) {
+        const char16_t c = text[i];
+        if (c >= 0xD800u && c <= 0xDBFFu && i + 1 < text.size()) {
+            const char16_t lo = text[i + 1];
+            if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+                const char32_t cp = 0x10000u
+                    + ((static_cast<char32_t>(c - 0xD800u)) << 10)
+                    + static_cast<char32_t>(lo - 0xDC00u);
+                appendUtf8(out, cp);
+                ++i;
+                continue;
+            }
+        }
+        if (c >= 0xD800u && c <= 0xDFFFu) {
+            appendUtf8(out, 0xFFFDu);
+        } else {
+            appendUtf8(out, static_cast<char32_t>(c));
+        }
+    }
+    return out;
+}
+
+int combiningClass(char32_t cp) noexcept
+{
+    if (cp < 0x0300u || cp > 0x10FFFFu) {
+        return 0;
+    }
+    const utf8proc_property_t *prop = ::utf8proc_get_property(static_cast<utf8proc_int32_t>(cp));
+    return prop ? static_cast<int>(prop->combining_class) : 0;
+}
+
+char32_t toLowerCodePoint(char32_t cp) noexcept
+{
+    if (cp <= 0x7Fu) {
+        return (cp >= U'A' && cp <= U'Z') ? (cp + 0x20u) : cp;
+    }
+    if (cp > 0x10FFFFu) {
+        return cp;
+    }
+    return static_cast<char32_t>(::utf8proc_tolower(static_cast<utf8proc_int32_t>(cp)));
+}
+
+bool isUnicodeLower(char32_t cp) noexcept
+{
+    if (cp <= 0x7Fu) {
+        return cp >= U'a' && cp <= U'z';
+    }
+    if (cp > 0x10FFFFu) {
+        return false;
+    }
+    return ::utf8proc_category(static_cast<utf8proc_int32_t>(cp)) == UTF8PROC_CATEGORY_LL;
+}
+
+bool isUnicodeUpper(char32_t cp) noexcept
+{
+    if (cp <= 0x7Fu) {
+        return cp >= U'A' && cp <= U'Z';
+    }
+    if (cp > 0x10FFFFu) {
+        return false;
+    }
+    return ::utf8proc_category(static_cast<utf8proc_int32_t>(cp)) == UTF8PROC_CATEGORY_LU;
+}
+
+bool isUnicodeLetter(char32_t cp) noexcept
+{
+    if (cp <= 0x7Fu) {
+        return (cp >= U'a' && cp <= U'z') || (cp >= U'A' && cp <= U'Z');
+    }
+    if (cp > 0x10FFFFu) {
+        return false;
+    }
+    const auto cat = ::utf8proc_category(static_cast<utf8proc_int32_t>(cp));
+    return cat == UTF8PROC_CATEGORY_LU || cat == UTF8PROC_CATEGORY_LL
+        || cat == UTF8PROC_CATEGORY_LT || cat == UTF8PROC_CATEGORY_LM
+        || cat == UTF8PROC_CATEGORY_LO;
+}
+
+bool isUnicodeDigit(char32_t cp) noexcept
+{
+    if (cp <= 0x7Fu) {
+        return cp >= U'0' && cp <= U'9';
+    }
+    if (cp > 0x10FFFFu) {
+        return false;
+    }
+    return ::utf8proc_category(static_cast<utf8proc_int32_t>(cp)) == UTF8PROC_CATEGORY_ND;
+}
+
+bool isUnicodeLetterOrNumber(char32_t cp) noexcept
+{
+    if (cp <= 0x7Fu) {
+        return (cp >= U'a' && cp <= U'z') || (cp >= U'A' && cp <= U'Z') || (cp >= U'0' && cp <= U'9');
+    }
+    if (cp > 0x10FFFFu) {
+        return false;
+    }
+    const auto cat = ::utf8proc_category(static_cast<utf8proc_int32_t>(cp));
+    return cat == UTF8PROC_CATEGORY_LU || cat == UTF8PROC_CATEGORY_LL
+        || cat == UTF8PROC_CATEGORY_LT || cat == UTF8PROC_CATEGORY_LM
+        || cat == UTF8PROC_CATEGORY_LO || cat == UTF8PROC_CATEGORY_ND
+        || cat == UTF8PROC_CATEGORY_NL || cat == UTF8PROC_CATEGORY_NO;
+}
+
+bool isUnicodeMark(char32_t cp) noexcept
+{
+    if (cp <= 0x7Fu || cp > 0x10FFFFu) {
+        return false;
+    }
+    const auto cat = ::utf8proc_category(static_cast<utf8proc_int32_t>(cp));
+    return cat == UTF8PROC_CATEGORY_MN || cat == UTF8PROC_CATEGORY_MC || cat == UTF8PROC_CATEGORY_ME;
+}
+
+bool isUnicodeNonSpacingMark(char32_t cp) noexcept
+{
+    if (cp <= 0x7Fu || cp > 0x10FFFFu) {
+        return false;
+    }
+    return ::utf8proc_category(static_cast<utf8proc_int32_t>(cp)) == UTF8PROC_CATEGORY_MN;
+}
+
+bool isUnicodeSpacingCombiningMark(char32_t cp) noexcept
+{
+    if (cp <= 0x7Fu || cp > 0x10FFFFu) {
+        return false;
+    }
+    return ::utf8proc_category(static_cast<utf8proc_int32_t>(cp)) == UTF8PROC_CATEGORY_MC;
+}
+
+bool isUnicodeControlOrFormat(char32_t cp) noexcept
+{
+    if (cp <= 0x7Fu) {
+        return cp < 0x20u || cp == 0x7Fu;
+    }
+    if (cp > 0x10FFFFu) {
+        return false;
+    }
+    const auto cat = ::utf8proc_category(static_cast<utf8proc_int32_t>(cp));
+    return cat == UTF8PROC_CATEGORY_CC || cat == UTF8PROC_CATEGORY_CF;
+}
+
+bool isUnicodePrintable(char32_t cp) noexcept
+{
+    if (cp <= 0x7Fu) {
+        return cp >= 0x20u && cp <= 0x7Eu;
+    }
+    if (cp > 0x10FFFFu) {
+        return false;
+    }
+    const auto cat = ::utf8proc_category(static_cast<utf8proc_int32_t>(cp));
+    return cat != UTF8PROC_CATEGORY_CC
+        && cat != UTF8PROC_CATEGORY_CF
+        && cat != UTF8PROC_CATEGORY_CS
+        && cat != UTF8PROC_CATEGORY_CO
+        && cat != UTF8PROC_CATEGORY_CN
+        && cat != UTF8PROC_CATEGORY_ZL
+        && cat != UTF8PROC_CATEGORY_ZP;
+}
+
+bool isUnicodeSpace(char32_t cp) noexcept
+{
+    if (cp <= 0x7Fu) {
+        return isAsciiSpace(static_cast<char>(cp));
+    }
+    if (cp == 0x0085u || cp == 0x00A0u) {
+        return true;
+    }
+    if (cp > 0x10FFFFu) {
+        return false;
+    }
+    const auto cat = ::utf8proc_category(static_cast<utf8proc_int32_t>(cp));
+    return cat == UTF8PROC_CATEGORY_ZS || cat == UTF8PROC_CATEGORY_ZL || cat == UTF8PROC_CATEGORY_ZP;
+}
+
+std::string toLowerUnicode(std::string_view text)
+{
+    if (isPureAscii(text)) {
+        return toLowerAscii(text);
+    }
+    std::string out;
+    out.reserve(text.size());
+    size_t offset = 0;
+    char32_t cp = 0;
+    while (offset < text.size()) {
+        offset += decodeUtf8(text, offset, cp);
+        appendUtf8(out, toLowerCodePoint(cp));
+    }
+    return out;
 }
 
 std::string toLowerAscii(std::string_view text)
@@ -141,6 +456,29 @@ std::string toLowerAscii(std::string_view text)
         out.push_back(lowerAsciiChar(ch));
     }
     return out;
+}
+
+std::string toUpperAscii(std::string_view text)
+{
+    std::string out;
+    out.reserve(text.size());
+    for (const char ch : text) {
+        out.push_back(upperAsciiChar(ch));
+    }
+    return out;
+}
+
+bool equalsIgnoreCaseAscii(std::string_view a, std::string_view b) noexcept
+{
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (lowerAsciiChar(a[i]) != lowerAsciiChar(b[i])) {
+            return false;
+        }
+    }
+    return true;
 }
 
 std::string_view trim(std::string_view text) noexcept
@@ -154,6 +492,57 @@ std::string_view trim(std::string_view text) noexcept
         --end;
     }
     return text.substr(start, end - start);
+}
+
+std::string trimUnicode(std::string_view text)
+{
+    if (isPureAscii(text)) {
+        return std::string(trim(text));
+    }
+    size_t start = 0;
+    char32_t cp = 0;
+    while (start < text.size()) {
+        const size_t step = decodeUtf8(text, start, cp);
+        if (!isUnicodeSpace(cp)) {
+            break;
+        }
+        start += step;
+    }
+    size_t end = start;
+    size_t pos = start;
+    while (pos < text.size()) {
+        const size_t step = decodeUtf8(text, pos, cp);
+        pos += step;
+        if (!isUnicodeSpace(cp)) {
+            end = pos;
+        }
+    }
+    return std::string(text.substr(start, end - start));
+}
+
+std::string simplified(std::string_view text)
+{
+    std::string out;
+    out.reserve(text.size());
+    bool pendingSpace = false;
+    size_t offset = 0;
+    char32_t cp = 0;
+    while (offset < text.size()) {
+        const size_t step = decodeUtf8(text, offset, cp);
+        if (isUnicodeSpace(cp)) {
+            if (!out.empty()) {
+                pendingSpace = true;
+            }
+        } else {
+            if (pendingSpace) {
+                out.push_back(' ');
+                pendingSpace = false;
+            }
+            out.append(text.data() + offset, step);
+        }
+        offset += step;
+    }
+    return out;
 }
 
 std::vector<std::string_view> split(std::string_view text, char delimiter, bool keepEmpty)

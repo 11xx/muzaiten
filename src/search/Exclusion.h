@@ -3,18 +3,10 @@
 // Result exclusion: glob patterns that keep matching records out of displayed
 // results. GUI searches still check their query matches for the hidden count;
 // excluded records never consume the displayed result cap.
-//
-// Each rule is a glob (*, ?) plus a scope. Literal runs fold like search
-// queries, with wildcard boundaries preserved. Globs are auto-lowered to the
-// cheapest matcher at compile time: a bare word or `*word*` becomes a substring
-// test, `word*` a prefix, `*word` a suffix, and anything with interior `*`/`?`
-// runs an iterative wildcard matcher over the folded tokens.
 
-#include <QString>
-#include <QStringView>
-#include <QVector>
-
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace Search {
 
@@ -26,8 +18,10 @@ enum class ExcludeScope {
 };
 
 struct ExcludeRule {
-    QString      glob;
+    std::string  glob;
     ExcludeScope scope = ExcludeScope::Path;
+
+    bool operator==(const ExcludeRule &) const = default;
 };
 
 class ExcludeMatcher {
@@ -49,23 +43,21 @@ private:
     enum class TokenKind { Literal, Star, Question };
     struct Token {
         TokenKind kind;
-        QString text;
+        std::string text;
     };
 
-    bool matchField(QStringView normField) const;
-    bool matchFieldUtf8(std::string_view normField) const;
-    bool matchGlobUnanchored(QStringView segment) const;
+    bool matchField(std::string_view normField) const;
+    bool matchGlobUnanchored(std::string_view segment) const;
 
-    ExcludeScope    m_scope = ExcludeScope::Path;
-    Kind            m_kind  = Kind::Substring;
-    QString         m_needle;   // folded, for substring/prefix/suffix
-    QVector<Token>  m_tokens;   // folded, for Kind::Glob
-    bool            m_valid = false;
+    ExcludeScope        m_scope = ExcludeScope::Path;
+    Kind                m_kind  = Kind::Substring;
+    std::string         m_needle;   // folded UTF-8, for substring/prefix/suffix
+    std::vector<Token>  m_tokens;   // folded UTF-8, for Kind::Glob
+    bool                m_valid = false;
 };
 
-using ExclusionSet = QVector<ExcludeMatcher>;
+using ExclusionSet = std::vector<ExcludeMatcher>;
 
-ExclusionSet compileExcludes(const QVector<ExcludeRule> &rules);
+ExclusionSet compileExcludes(const std::vector<ExcludeRule> &rules);
 
 } // namespace Search
-

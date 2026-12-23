@@ -27,7 +27,7 @@
 #include "player/PlaybackSessionEvent.h"
 #include "player/PlayerCore.h"
 #include "playback/PlaybackBackend.h"
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "native/Deadline.h"
 #include "native/EventLoop.h"
 #include "native/ScopeGuard.h"
@@ -270,7 +270,7 @@ public:
             ExtensionCatalogue::Fact<QVector<ExtensionCatalogue::Rendition>> listingQuality;
             QVector<QString> listingIdentifiers;
         };
-        QHash<ExtensionTrackOwnerKey, CheckedPublicProvenance> publicProvenance;
+        std::unordered_map<ExtensionTrackOwnerKey, CheckedPublicProvenance> publicProvenance;
         QVector<ExtensionTrackOwnerKey> publicProvenanceOrder;
         std::shared_ptr<const ExtensionArtwork::Root> artworkRoot;
         quint64 artworkRootGeneration = 0;

@@ -1,6 +1,6 @@
 #include "extensions/ExtensionActivationCheck.h"
 
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "native/EventLoop.h"
 #include "native/Fs.h"
 #include "native/Process.h"

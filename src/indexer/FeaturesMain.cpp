@@ -1,7 +1,7 @@
 #include "app/AppPaths.h"
 #include "app/StoreGeneration.h"
 #include "core/AllocatorTuning.h"
-#include "db/SqlUtilQt.h"
+#include "db/SqlUtil.h"
 #include "features/AnalysisSource.h"
 #include "features/AudioFingerprint.h"
 #include "features/FeatureStoreIndexes.h"
@@ -281,6 +281,30 @@ QString toQString(std::string_view sv)
     return QString::fromUtf8(sv.data(), static_cast<qsizetype>(sv.size()));
 }
 
+std::filesystem::path qtFsPath(const QString &path)
+{
+    return std::filesystem::path(toStdString(path));
+}
+
+QString colQString(const SqliteStmt &stmt, int col)
+{
+    if (stmt.columnIsNull(col)) return {};
+    return toQString(stmt.columnTextView(col));
+}
+
+bool bindQText(SqliteStmt &stmt, int index, const QString &value)
+{
+    if (value.isNull()) return stmt.bindNull(index);
+    return stmt.bind(index, toStdString(value));
+}
+
+bool bindQBlob(SqliteStmt &stmt, int index, const QByteArray &value)
+{
+    if (value.isNull()) return stmt.bindNull(index);
+    return stmt.bindBlob(index, std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t *>(value.constData()), static_cast<std::size_t>(value.size())));
+}
+
 qint64 currentEpochSeconds()
 {
     return std::chrono::duration_cast<std::chrono::seconds>(
@@ -308,7 +332,7 @@ void writeLine(FILE *stream, std::string_view line)
 
 std::string canonicalPathOrAbsolute(const QString &path)
 {
-    const std::filesystem::path fsPath = SqlUtil::fsPath(path);
+    const std::filesystem::path fsPath = qtFsPath(path);
     if (fsPath.empty()) return {};
     std::error_code ec;
     const std::filesystem::path canon = std::filesystem::canonical(fsPath, ec);
@@ -342,7 +366,7 @@ QString readStateSetting(const StoreFile &state, const QString &key, const QStri
 {
     const QString statePath = QString::fromStdString(state.path());
     std::error_code ec;
-    if (!std::filesystem::exists(SqlUtil::fsPath(statePath), ec)) {
+    if (!std::filesystem::exists(qtFsPath(statePath), ec)) {
         return fallback;
     }
     SqliteOpenOptions opts;
@@ -352,7 +376,7 @@ QString readStateSetting(const StoreFile &state, const QString &key, const QStri
     opts.foreignKeys = false;
     opts.synchronousNormal = false;
     opts.busyTimeoutMs = 5000;
-    auto opened = SqliteDb::open(SqlUtil::fsPath(statePath), opts);
+    auto opened = SqliteDb::open(qtFsPath(statePath), opts);
     if (!opened) {
         return fallback;
     }
@@ -360,9 +384,9 @@ QString readStateSetting(const StoreFile &state, const QString &key, const QStri
     if (!stmt) {
         return fallback;
     }
-    SqlUtil::bindText(*stmt, 1, key);
+    bindQText(*stmt, 1, key);
     auto row = stmt->step();
-    return row && *row ? SqlUtil::columnString(*stmt, 0) : fallback;
+    return row && *row ? colQString(*stmt, 0) : fallback;
 }
 
 bool settingEnabled(const QString &value)
@@ -467,15 +491,15 @@ qint64 elapsedMs(std::chrono::steady_clock::time_point started)
 
 void execSql(SqliteDb &database, const QString &sql)
 {
-    if (auto res = database.exec(SqlUtil::toUtf8(sql)); !res) {
-        fail(SqlUtil::fromUtf8(res.error()) + QStringLiteral(": ") + sql);
+    if (auto res = database.exec(toStdString(sql)); !res) {
+        fail(toQString(res.error()) + QStringLiteral(": ") + sql);
     }
 }
 
 void execSql(SqliteDb &database, std::string_view sql)
 {
     if (auto res = database.exec(sql); !res) {
-        fail(SqlUtil::fromUtf8(res.error()) + QStringLiteral(": ") + SqlUtil::fromUtf8(sql));
+        fail(toQString(res.error()) + QStringLiteral(": ") + toQString(sql));
     }
 }
 
@@ -488,7 +512,7 @@ SqliteStmt prepareOrFail(const SqliteDb &database, std::string_view sql)
 {
     auto stmt = database.prepare(sql);
     if (!stmt) {
-        fail(SqlUtil::fromUtf8(stmt.error()) + QStringLiteral(": ") + SqlUtil::fromUtf8(sql));
+        fail(toQString(stmt.error()) + QStringLiteral(": ") + toQString(sql));
     }
     return std::move(*stmt);
 }
@@ -500,13 +524,13 @@ SqliteStmt prepareOrFail(const SqliteDb &database, const char *sql)
 
 SqliteStmt prepareOrFail(const SqliteDb &database, const QString &sql)
 {
-    return prepareOrFail(database, SqlUtil::toUtf8(sql));
+    return prepareOrFail(database, toStdString(sql));
 }
 
 void execPrepared(SqliteStmt &stmt)
 {
     if (auto res = stmt.exec(); !res) {
-        fail(SqlUtil::fromUtf8(res.error()));
+        fail(toQString(res.error()));
     }
 }
 
@@ -514,7 +538,7 @@ bool stepOrFail(SqliteStmt &stmt)
 {
     auto res = stmt.step();
     if (!res) {
-        fail(SqlUtil::fromUtf8(res.error()));
+        fail(toQString(res.error()));
     }
     return *res;
 }
@@ -526,7 +550,7 @@ public:
         , m_context(context)
     {
         if (auto res = m_database.exec("BEGIN;"); !res) {
-            fail(QStringLiteral("starting %1: %2").arg(m_context, SqlUtil::fromUtf8(res.error())));
+            fail(QStringLiteral("starting %1: %2").arg(m_context, toQString(res.error())));
         }
     }
 
@@ -540,7 +564,7 @@ public:
     void commit()
     {
         if (auto res = m_database.exec("COMMIT;"); !res) {
-            fail(QStringLiteral("committing %1: %2").arg(m_context, SqlUtil::fromUtf8(res.error())));
+            fail(QStringLiteral("committing %1: %2").arg(m_context, toQString(res.error())));
         }
         m_committed = true;
     }
@@ -599,13 +623,13 @@ void bindScalarRow(SqliteStmt &stmt, qint64 groupId, const std::optional<Dsp::Sc
 void bindScalarRow(SqliteStmt &stmt, const QString &path, const std::optional<Dsp::ScalarFeatures> &features)
 {
     stmt.resetAndClear();
-    SqlUtil::bindText(stmt, 1, path);
+    bindQText(stmt, 1, path);
     bindScalarFieldsAfterKey(stmt, features);
 }
 
 SqliteDb openFeaturesDatabase(const QString &path)
 {
-    const std::filesystem::path fsPath = SqlUtil::fsPath(path);
+    const std::filesystem::path fsPath = qtFsPath(path);
     const std::filesystem::path parentDir = fsPath.parent_path();
     if (!parentDir.empty() && !muzaiten::native::ensureDir(parentDir)) {
         fail(QStringLiteral("could not create %1").arg(toQString(parentDir.string())));
@@ -618,9 +642,9 @@ SqliteDb openFeaturesDatabase(const QString &path)
     opts.foreignKeys = false;
     opts.synchronousNormal = true;
     opts.busyTimeoutMs = 5000;
-    auto opened = SqliteDb::open(SqlUtil::fsPath(path), opts);
+    auto opened = SqliteDb::open(qtFsPath(path), opts);
     if (!opened) {
-        fail(QStringLiteral("opening %1: %2").arg(path, SqlUtil::fromUtf8(opened.error())));
+        fail(QStringLiteral("opening %1: %2").arg(path, toQString(opened.error())));
     }
     return std::move(*opened);
 }
@@ -630,7 +654,7 @@ QStringList tableColumns(const SqliteDb &database, const QString &table)
     auto query = prepareOrFail(database, QStringLiteral("PRAGMA table_info(%1)").arg(table));
     QStringList columns;
     while (stepOrFail(query)) {
-        columns.push_back(SqlUtil::columnString(query, 1));
+        columns.push_back(colQString(query, 1));
     }
     return columns;
 }
@@ -727,8 +751,8 @@ void initSemanticSchema(SqliteDb &database)
         dimension = provenance.columnInt(3);
         rowCount = provenance.columnInt(4);
         known = provenance.columnInt(0) == 1
-            && SqlUtil::columnString(provenance, 1) == QLatin1String(kSemanticModel)
-            && SqlUtil::columnString(provenance, 2) == QLatin1String(kSemanticCheckpoint)
+            && colQString(provenance, 1) == QLatin1String(kSemanticModel)
+            && colQString(provenance, 2) == QLatin1String(kSemanticCheckpoint)
             && dimension == 512;
     }
     if (rowCount > 0) {
@@ -741,9 +765,9 @@ void initSemanticSchema(SqliteDb &database)
                 database,
                 "SELECT id FROM semantic_generations WHERE capability = 'clap' AND model = ?"
                 " AND checkpoint_sha256 = ? AND feature_revision = ? AND vector_dim = ?;");
-            SqlUtil::bindText(existing, 1, model);
-            SqlUtil::bindText(existing, 2, checkpoint);
-            SqlUtil::bindText(existing, 3, revision);
+            bindQText(existing, 1, model);
+            bindQText(existing, 2, checkpoint);
+            bindQText(existing, 3, revision);
             existing.bind(4, dimension);
             if (stepOrFail(existing)) {
                 generationId = existing.columnInt64(0);
@@ -756,9 +780,9 @@ void initSemanticSchema(SqliteDb &database)
                 " vector_dim, provider_path, provider_version, created_at, completed_at, active)"
                 " VALUES('clap', ?, ?, ?, ?, 'legacy-v4-migration', NULL, ?, ?, ?);");
             const qint64 now = currentEpochSeconds();
-            SqlUtil::bindText(generation, 1, model);
-            SqlUtil::bindText(generation, 2, checkpoint);
-            SqlUtil::bindText(generation, 3, revision);
+            bindQText(generation, 1, model);
+            bindQText(generation, 2, checkpoint);
+            bindQText(generation, 3, revision);
             generation.bind(4, dimension);
             generation.bind(5, now);
             if (known) {
@@ -820,7 +844,7 @@ QStringList missingStoreIndexes(const SqliteDb &database)
     auto list = prepareOrFail(database, "SELECT name FROM sqlite_master WHERE type = 'index';");
     QSet<QString> present;
     while (stepOrFail(list)) {
-        present.insert(SqlUtil::columnString(list, 0));
+        present.insert(colQString(list, 0));
     }
     QStringList missing;
     for (const FeatureStoreIndexes::Index &index : FeatureStoreIndexes::all) {
@@ -937,7 +961,7 @@ void initSchema(SqliteDb &database)
 
     {
         auto created = prepareOrFail(database, "INSERT OR IGNORE INTO meta(key, value) VALUES('created_at', ?);");
-        SqlUtil::bindText(created, 1, QString::number(currentEpochSeconds()));
+        bindQText(created, 1, QString::number(currentEpochSeconds()));
         execPrepared(created);
     }
     {
@@ -945,7 +969,7 @@ void initSchema(SqliteDb &database)
             database,
             "INSERT INTO meta(key, value) VALUES('schema_version', ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value;");
-        SqlUtil::bindText(schema, 1, QString::number(kSchemaVersion));
+        bindQText(schema, 1, QString::number(kSchemaVersion));
         execPrepared(schema);
     }
     execSql(database,
@@ -973,9 +997,9 @@ std::vector<Candidate> loadCandidates(const StoreFile &library, int limit)
     opts.foreignKeys = false;
     opts.synchronousNormal = false;
     opts.busyTimeoutMs = 5000;
-    auto opened = SqliteDb::open(SqlUtil::fsPath(libraryPath), opts);
+    auto opened = SqliteDb::open(qtFsPath(libraryPath), opts);
     if (!opened) {
-        fail(QStringLiteral("opening library %1: %2").arg(libraryPath, SqlUtil::fromUtf8(opened.error())));
+        fail(QStringLiteral("opening library %1: %2").arg(libraryPath, toQString(opened.error())));
     }
     SqliteDb &database = *opened;
 
@@ -999,7 +1023,7 @@ std::vector<Candidate> loadCandidates(const StoreFile &library, int limit)
     std::vector<Candidate> candidates;
     while (stepOrFail(query)) {
         Candidate candidate{
-            SqlUtil::columnString(query, 0),
+            colQString(query, 0),
             query.columnInt64(1),
             query.columnInt64(2),
         };
@@ -1025,11 +1049,11 @@ std::pair<std::vector<Candidate>, int> splitPending(const SqliteDb &database,
         "SELECT f.path, f.mtime, f.size, f.content_group_id, s.file_version, f.status = 'ok'"
         " FROM files f LEFT JOIN analysis_file_sources s ON s.path = f.path;");
     while (stepOrFail(existing)) {
-        known.insert(SqlUtil::columnString(existing, 0), {
+        known.insert(colQString(existing, 0), {
             existing.columnInt64(1),
             existing.columnInt64(2),
             existing.columnIsNull(3) ? -1 : existing.columnInt64(3),
-            SqlUtil::columnString(existing, 4),
+            colQString(existing, 4),
             existing.columnInt(5) != 0,
         });
     }
@@ -1039,8 +1063,8 @@ std::pair<std::vector<Candidate>, int> splitPending(const SqliteDb &database,
     for (const Candidate &candidate : candidates) {
         const auto it = known.constFind(candidate.path);
         if (it != known.constEnd() && it->mtime == candidate.mtime && it->size == candidate.size) {
-            const auto current = AnalysisSource::observe(candidate.path);
-            if (!it->ok || (current && AnalysisSource::versionMatchesPersisted(it->version, AnalysisSource::version(*current)))) {
+            const auto current = AnalysisSource::observe(toStdString(candidate.path));
+            if (!it->ok || (current && AnalysisSource::versionMatchesPersisted(toStdString(it->version), AnalysisSource::version(*current)))) {
                 ++skipped;
                 continue;
             }
@@ -1527,7 +1551,7 @@ void stageCandidates(const std::vector<Candidate> &pending, std::atomic_size_t &
                 input.bytes.clear();
             }
             if (readOk && source && ::fstat(fd, &after) == 0 && source == scanReadWitness(after)
-                && source == AnalysisSource::observe(candidate.path) && input.bytes.size() == source->signature.size) {
+                && source == AnalysisSource::observe(toStdString(candidate.path)) && input.bytes.size() == source->signature.size) {
                 input.source = source;
             }
             input.granted = size;
@@ -1547,7 +1571,7 @@ void analyzeAdmitted(FileAnalysis &analysis, DecodeAllowance &allowance, Staging
     const Candidate &candidate = analysis.candidate;
     try {
         const auto decodeStarted = std::chrono::steady_clock::now();
-        auto source = AnalysisSource::observe(candidate.path);
+        auto source = AnalysisSource::observe(toStdString(candidate.path));
         DecodedAudio decoded;
         if (staged != nullptr && !staged->bytes.isEmpty()) {
             try {
@@ -1575,11 +1599,11 @@ void analyzeAdmitted(FileAnalysis &analysis, DecodeAllowance &allowance, Staging
         analysis.decodeHash = decoded.decodeHash;
         if (source && source->signature.size == candidate.size
             && source->signature.mtimeSeconds == candidate.mtime) {
-            qint64 budget = AnalysisSource::maxFileBytes + 4096;
-            const auto key = AnalysisSource::contentKey(candidate.path, *source, budget);
-            if (source == AnalysisSource::observe(candidate.path)) {
-                analysis.sourceVersion = AnalysisSource::version(*source);
-                analysis.sourceKey = key;
+            std::int64_t budget = AnalysisSource::maxFileBytes + 4096;
+            const auto key = AnalysisSource::contentKey(toStdString(candidate.path), *source, budget);
+            if (source == AnalysisSource::observe(toStdString(candidate.path))) {
+                analysis.sourceVersion = toQString(AnalysisSource::version(*source));
+                analysis.sourceKey = toQString(key);
             }
         }
 
@@ -1773,7 +1797,7 @@ void upsertFile(SqliteDb &database, const FileAnalysis &analysis)
         "content_group_id = NULL,"
         "analyzed_at = excluded.analyzed_at,"
         "status = excluded.status;");
-    SqlUtil::bindText(query, 1, analysis.candidate.path);
+    bindQText(query, 1, analysis.candidate.path);
     query.bind(2, analysis.candidate.mtime);
     query.bind(3, analysis.candidate.size);
     if (analysis.durationMs >= 0) {
@@ -1782,17 +1806,17 @@ void upsertFile(SqliteDb &database, const FileAnalysis &analysis)
         query.bindNull(4);
     }
     if (!analysis.decodeHash.isEmpty()) {
-        SqlUtil::bindText(query, 5, analysis.decodeHash);
+        bindQText(query, 5, analysis.decodeHash);
     } else {
         query.bindNull(5);
     }
     if (!analysis.chromaprint.isEmpty()) {
-        SqlUtil::bindBlob(query, 6, analysis.chromaprint);
+        bindQBlob(query, 6, analysis.chromaprint);
     } else {
         query.bindNull(6);
     }
     query.bind(7, currentEpochSeconds());
-    SqlUtil::bindText(query, 8, analysis.status);
+    bindQText(query, 8, analysis.status);
     execPrepared(query);
 }
 
@@ -1805,10 +1829,10 @@ void writeAnalysisSource(SqliteDb &database, const FileAnalysis &analysis)
             "INSERT INTO analysis_file_sources(path, file_version, content_key, scalar_version) VALUES(?, ?, ?, ?)"
             " ON CONFLICT(path) DO UPDATE SET file_version = excluded.file_version,"
             " content_key = excluded.content_key, scalar_version = excluded.scalar_version;");
-        SqlUtil::bindText(query, 1, analysis.candidate.path);
-        SqlUtil::bindText(query, 2, analysis.sourceVersion);
+        bindQText(query, 1, analysis.candidate.path);
+        bindQText(query, 2, analysis.sourceVersion);
         if (!analysis.sourceKey.isEmpty()) {
-            SqlUtil::bindText(query, 3, analysis.sourceKey);
+            bindQText(query, 3, analysis.sourceKey);
         } else {
             query.bindNull(3);
         }
@@ -1856,18 +1880,17 @@ void upsertFileFeatures(SqliteStmt &query, const QString &path,
     execPrepared(query);
 }
 
-std::vector<qint32> decodeFingerprint(const QByteArray &blob)
+std::vector<qint32> decodeFingerprint(std::span<const std::uint8_t> blob)
 {
     std::vector<qint32> values;
-    if (blob.size() % static_cast<qsizetype>(sizeof(qint32)) != 0) {
+    if (blob.size() % sizeof(qint32) != 0) {
         return values;
     }
-    const qsizetype count = blob.size() / static_cast<qsizetype>(sizeof(qint32));
-    values.reserve(static_cast<std::size_t>(count));
-    const auto *data = reinterpret_cast<const uchar *>(blob.constData());
-    for (qsizetype index = 0; index < count; ++index) {
+    const std::size_t count = blob.size() / sizeof(qint32);
+    values.reserve(count);
+    for (std::size_t index = 0; index < count; ++index) {
         values.push_back(static_cast<qint32>(muzaiten::native::readLe32(
-            data + index * static_cast<qsizetype>(sizeof(qint32)))));
+            blob.data() + index * sizeof(qint32))));
     }
     return values;
 }
@@ -1887,9 +1910,9 @@ std::vector<GroupRow> loadGroupRows(const SqliteDb &database)
     std::vector<GroupRow> rows;
     while (stepOrFail(query)) {
         rows.push_back({
-            SqlUtil::columnString(query, 0),
+            colQString(query, 0),
             static_cast<qint64>(query.columnInt64(1)),
-            SqlUtil::columnString(query, 2),
+            colQString(query, 2),
             decodeFingerprint(SqlUtil::columnBytes(query, 3)),
             query.columnIsNull(4) ? qint64(-1) : static_cast<qint64>(query.columnInt64(4)),
         });
@@ -1923,9 +1946,9 @@ std::vector<GroupRow> loadIncrementalGroupRows(
             "ORDER BY path;");
         while (stepOrFail(metadata)) {
             rows.push_back({
-                SqlUtil::columnString(metadata, 0),
+                colQString(metadata, 0),
                 static_cast<qint64>(metadata.columnInt64(1)),
-                SqlUtil::columnString(metadata, 2),
+                colQString(metadata, 2),
                 {},
                 metadata.columnIsNull(3) ? qint64(-1) : static_cast<qint64>(metadata.columnInt64(3)),
             });
@@ -1996,7 +2019,7 @@ std::vector<GroupRow> loadIncrementalGroupRows(
             continue;
         }
         fingerprint.resetAndClear();
-        SqlUtil::bindText(fingerprint, 1, rows[index].path);
+        bindQText(fingerprint, 1, rows[index].path);
         if (!stepOrFail(fingerprint)) {
             fail(QStringLiteral("incremental fingerprint row disappeared during grouping"));
         }
@@ -2343,7 +2366,7 @@ int regroupContent(SqliteDb &database)
             for (std::size_t member : groups[g]) {
                 updateFile.resetAndClear();
                 updateFile.bind(1, groupIds[g]);
-                SqlUtil::bindText(updateFile, 2, rows[member].path);
+                bindQText(updateFile, 2, rows[member].path);
                 execPrepared(updateFile);
             }
         }
@@ -2377,7 +2400,7 @@ int regroupContentIncrementally(SqliteDb &database,
                 }
                 updateFile.resetAndClear();
                 updateFile.bind(1, groupIds[g]);
-                SqlUtil::bindText(updateFile, 2, rows[member].path);
+                bindQText(updateFile, 2, rows[member].path);
                 execPrepared(updateFile);
             }
         }
@@ -2483,10 +2506,10 @@ FeatureAnalysis analyzeFeatureRepresentative(const StaleRep &representative,
     FeatureAnalysis analysis;
     analysis.representative = representative;
     try {
-        const auto source = AnalysisSource::observe(representative.path);
+        const auto source = AnalysisSource::observe(toStdString(representative.path));
         analysis.scalars = scalarsForRepresentative(representative, extracted, analysis.timings, gate, limits);
-        if (source && source == AnalysisSource::observe(representative.path))
-            analysis.sourceVersion = AnalysisSource::version(*source);
+        if (source && source == AnalysisSource::observe(toStdString(representative.path)))
+            analysis.sourceVersion = toQString(AnalysisSource::version(*source));
     } catch (const DecodeCanceled &) {
         analysis.canceled = true;
     } catch (const DecodeOversized &) {
@@ -2725,10 +2748,10 @@ MaterializedStaleReps materializeStaleReps(const SqliteDb &database)
                     copy.scalars[i] = reps.columnDouble(col);
                 }
             }
-            copy.extractor = SqlUtil::columnString(reps, 12);
+            copy.extractor = colQString(reps, 12);
             stale.copies.push_back(std::move(copy));
         } else {
-            stale.decodes.push_back(StaleRep{reps.columnInt64(0), SqlUtil::columnString(reps, 1)});
+            stale.decodes.push_back(StaleRep{reps.columnInt64(0), colQString(reps, 1)});
         }
     }
     return stale;
@@ -2741,7 +2764,7 @@ void loadRepresentativeDurations(const SqliteDb &database, std::vector<StaleRep>
     auto query = prepareOrFail(database, "SELECT duration_ms FROM files WHERE path = ?;");
     for (StaleRep &representative : representatives) {
         query.resetAndClear();
-        SqlUtil::bindText(query, 1, representative.path);
+        bindQText(query, 1, representative.path);
         representative.durationMs = stepOrFail(query) ? std::max<qint64>(0, query.columnInt64(0)) : 0;
     }
 }
@@ -2831,7 +2854,7 @@ FeatureFillResult ensureFeatureRows(SqliteDb &database,
             for (std::size_t i = 0; i < copy.scalars.size(); ++i) {
                 bindOptionalDouble(upsert, static_cast<int>(i) + 2, copy.scalars[i]);
             }
-            SqlUtil::bindText(upsert, 11, copy.extractor);
+            bindQText(upsert, 11, copy.extractor);
             upsert.bind(12, std::string_view(Dsp::kDspVersion));
             execPrepared(upsert);
             ++result.processed;
@@ -2889,8 +2912,8 @@ FeatureFillResult ensureFeatureRows(SqliteDb &database,
             if (!analysis.sourceVersion.isEmpty()) {
                 sourceUpsert.resetAndClear();
                 sourceUpsert.bind(1, std::string_view(Dsp::kDspVersion));
-                SqlUtil::bindText(sourceUpsert, 2, analysis.representative.path);
-                SqlUtil::bindText(sourceUpsert, 3, analysis.sourceVersion);
+                bindQText(sourceUpsert, 2, analysis.representative.path);
+                bindQText(sourceUpsert, 3, analysis.sourceVersion);
                 execPrepared(sourceUpsert);
             }
             ++result.written;
@@ -3088,8 +3111,8 @@ void upsertMeta(SqliteDb &database, const QString &key, const QString &value)
         database,
         "INSERT INTO meta(key, value) VALUES(?, ?) "
         "ON CONFLICT(key) DO UPDATE SET value = excluded.value;");
-    SqlUtil::bindText(query, 1, key);
-    SqlUtil::bindText(query, 2, value);
+    bindQText(query, 1, key);
+    bindQText(query, 2, value);
     execPrepared(query);
 }
 
@@ -3291,7 +3314,7 @@ void checkpointFeaturesWal(SqliteDb &database, bool nonBlocking = false)
 void checkpointFeaturesWalFile(const QString &featuresPath, bool nonBlocking = false)
 {
     std::error_code ec;
-    const std::filesystem::path fsPath = SqlUtil::fsPath(featuresPath);
+    const std::filesystem::path fsPath = qtFsPath(featuresPath);
     if (!std::filesystem::is_regular_file(fsPath, ec)) return;
     const std::string canonicalPath = canonicalPathOrAbsolute(featuresPath);
     const std::filesystem::path walPath(canonicalPath + "-wal");
@@ -3477,7 +3500,7 @@ Json runNativeRefresh(const RefreshOptions &options)
             writeAnalysisSource(database, analysis);
         } else {
             fileFeaturesDelete.resetAndClear();
-            SqlUtil::bindText(fileFeaturesDelete, 1, analysis.candidate.path);
+            bindQText(fileFeaturesDelete, 1, analysis.candidate.path);
             execPrepared(fileFeaturesDelete);
         }
         ++scanned;
@@ -3601,13 +3624,14 @@ int runRefresh(const RefreshOptions &options)
 
     // The lock file lives beside the store, so its directory must exist before
     // the lock is taken; the store itself is created later, under the lock.
-    const QString lockFile = FeatureStoreLock::lockPath(options.featuresPath);
-    if (lockFile.isEmpty() || !FeatureStoreLock::prepareDirectory(options.featuresPath)) {
+    const std::string featuresPathStd = toStdString(options.featuresPath);
+    const std::string lockFile = FeatureStoreLock::lockPath(featuresPathStd);
+    if (lockFile.empty() || !FeatureStoreLock::prepareDirectory(featuresPathStd)) {
         failWithCode(4, QStringLiteral("could not prepare the feature store at %1").arg(options.featuresPath));
     }
     FeatureStoreLock::FileLock lock(lockFile);
     if (!lock.tryLock(0)) {
-        failWithCode(5, QStringLiteral("feature store is busy: %1").arg(lock.errorString()));
+        failWithCode(5, QStringLiteral("feature store is busy: %1").arg(toQString(lock.errorString())));
     }
 
     Json result = runNativeRefresh(options);
@@ -3624,10 +3648,10 @@ int runRefresh(const RefreshOptions &options)
         options.statePath, QStringLiteral("analysis.semantic.enabled"), QStringLiteral("false"))));
     const auto refreshProjection = [&] {
         if (stopRequested()) return;
-        const QString cacheDir = QString::fromStdString(AppPaths::resolveProfile().cache);
-        const QString idxPath = muzaiten::projections::FeaturesProjection::defaultIndexPath(options.featuresPath, cacheDir);
-        if (!idxPath.isEmpty() && muzaiten::projections::isPathMmapSafe(toStdString(idxPath))) {
-            (void)muzaiten::projections::FeaturesProjection::build(options.featuresPath, idxPath, /*qualifiedMode=*/true);
+        const std::string cacheDir = AppPaths::resolveProfile().cache;
+        const std::string idxPath = muzaiten::projections::FeaturesProjection::defaultIndexPath(featuresPathStd, cacheDir);
+        if (!idxPath.empty() && muzaiten::projections::isPathMmapSafe(idxPath)) {
+            (void)muzaiten::projections::FeaturesProjection::build(featuresPathStd, idxPath, /*qualifiedMode=*/true);
         }
     };
     if (!semanticEnabled) {
@@ -3639,7 +3663,7 @@ int runRefresh(const RefreshOptions &options)
 
     const QString savedProvider = readStateSetting(
         options.statePath, QStringLiteral("analysis.semantic.providerPath"));
-    const auto provider = FeatureProvider::discover(options.providerPath, savedProvider);
+    const auto provider = FeatureProvider::discover(toStdString(options.providerPath), toStdString(savedProvider));
     if (stopRequested()) {
         result["canceled"] = true;
         emitTerminalResult(result, options.json, options.progress);
@@ -3651,7 +3675,7 @@ int runRefresh(const RefreshOptions &options)
     const QString device = readStateSetting(
         options.statePath, QStringLiteral("analysis.semantic.device"), QStringLiteral("auto"));
     Json scanParameters{
-        {"features", toStdString(options.featuresPath)},
+        {"features", featuresPathStd},
         {"device", toStdString(device)},
     };
     if (options.limit > 0) {
@@ -3665,7 +3689,7 @@ int runRefresh(const RefreshOptions &options)
     constexpr int kSemanticIdleTimeoutMs = 15 * 60 * 1000;
     const FeatureProvider::Invocation scan = FeatureProvider::invoke(
         provider->path,
-        QStringLiteral("scan"),
+        "scan",
         scanParameters,
         options.progress,
         stopRequested,
@@ -3676,8 +3700,8 @@ int runRefresh(const RefreshOptions &options)
         result["canceled"] = true;
         Json semantic{
             {"state", "canceled"},
-            {"provider_path", toStdString(provider->path)},
-            {"provider_source", toStdString(provider->source)},
+            {"provider_path", provider->path},
+            {"provider_source", provider->source},
             {"capabilities", provider->capabilities},
         };
         if (scan.result.is_object() && !scan.result.empty()) {
@@ -3691,21 +3715,21 @@ int runRefresh(const RefreshOptions &options)
     if (scan.exitCode != 0) {
         failWithCode(providerFailureCode(scan),
                      QStringLiteral("CLAP provider scan failed (%1): %2")
-                         .arg(scan.errorCode, scan.errorMessage));
+                         .arg(toQString(scan.errorCode), toQString(scan.errorMessage)));
     }
 
     Json semantic{
         {"state", "ready"},
-        {"provider_path", toStdString(provider->path)},
-        {"provider_source", toStdString(provider->source)},
+        {"provider_path", provider->path},
+        {"provider_source", provider->source},
         {"capabilities", provider->capabilities},
         {"scan", scanResultJson},
     };
     if (muzaiten::native::getInt64(scanResultJson, "embedded", 0) > 0) {
         const FeatureProvider::Invocation neighbor = FeatureProvider::invoke(
             provider->path,
-            QStringLiteral("neighbors"),
-            Json{{"features", toStdString(options.featuresPath)}},
+            "neighbors",
+            Json{{"features", featuresPathStd}},
             options.progress,
             stopRequested,
             kSemanticNeighborTimeoutMs,
@@ -3724,7 +3748,7 @@ int runRefresh(const RefreshOptions &options)
         if (neighbor.exitCode != 0) {
             failWithCode(providerFailureCode(neighbor),
                          QStringLiteral("CLAP provider neighbor rebuild failed (%1): %2")
-                             .arg(neighbor.errorCode, neighbor.errorMessage));
+                             .arg(toQString(neighbor.errorCode), toQString(neighbor.errorMessage)));
         }
         semantic["neighbors"] = neighbor.result;
     } else {
@@ -3750,7 +3774,7 @@ QString unsupportedSchemaCause(const SqliteDb &database)
     auto list = prepareOrFail(database, "SELECT name FROM sqlite_master WHERE type = 'table';");
     QSet<QString> tables;
     while (stepOrFail(list)) {
-        tables.insert(SqlUtil::columnString(list, 0));
+        tables.insert(colQString(list, 0));
     }
     if (!tables.contains(QStringLiteral("meta"))) {
         return QStringLiteral("lacks the meta table");
@@ -3759,7 +3783,7 @@ QString unsupportedSchemaCause(const SqliteDb &database)
     if (!stepOrFail(version)) {
         return QStringLiteral("records no schema version");
     }
-    const QString recorded = SqlUtil::columnString(version, 0);
+    const QString recorded = colQString(version, 0);
     bool numeric = false;
     const int schemaVersion = recorded.toInt(&numeric);
     if (!numeric) {
@@ -3807,7 +3831,7 @@ QString unsupportedSchemaCause(const SqliteDb &database)
 // one, so nothing here falls back to the writer's openFeaturesDatabase().
 SqliteDb openCurrentStoreReadOnly(const QString &path)
 {
-    const std::filesystem::path fsPath = SqlUtil::fsPath(path);
+    const std::filesystem::path fsPath = qtFsPath(path);
     std::error_code ec;
     const auto st = std::filesystem::status(fsPath, ec);
     if (ec || !std::filesystem::exists(st)) {
@@ -3846,11 +3870,11 @@ SqliteDb openCurrentStoreReadOnly(const QString &path)
     }
     auto opened = SqliteDb::open(targetPath, opts);
     if (!opened) {
-        failUnreadableStore(path, SqlUtil::fromUtf8(opened.error()));
+        failUnreadableStore(path, toQString(opened.error()));
     }
     SqliteDb database = std::move(*opened);
     if (auto res = database.exec("PRAGMA query_only=ON;"); !res) {
-        failUnreadableStore(path, SqlUtil::fromUtf8(res.error()));
+        failUnreadableStore(path, toQString(res.error()));
     }
     QString unsupported;
     try {
@@ -3873,17 +3897,17 @@ Json semanticStatusJson(const StatusOptions &options)
     Json semantic{{"enabled", enabled}};
     const QString savedProvider = readStateSetting(
         options.statePath, QStringLiteral("analysis.semantic.providerPath"));
-    if (const auto provider = FeatureProvider::discover(options.providerPath, savedProvider)) {
+    if (const auto provider = FeatureProvider::discover(toStdString(options.providerPath), toStdString(savedProvider))) {
         semantic["state"] = "provider-ready";
-        semantic["provider_path"] = toStdString(provider->path);
-        semantic["provider_source"] = toStdString(provider->source);
+        semantic["provider_path"] = provider->path;
+        semantic["provider_source"] = provider->source;
         Json parameters = Json::object();
         if (!options.semanticOnly) {
             parameters["features"] = toStdString(options.featuresPath);
         }
         const auto providerStatus = FeatureProvider::invoke(
             provider->path,
-            QStringLiteral("status"),
+            "status",
             parameters,
             false,
             [] { return false; },
@@ -3901,7 +3925,7 @@ Json semanticStatusJson(const StatusOptions &options)
             }
         } else {
             semantic["state"] = "provider-error";
-            semantic["error"] = toStdString(providerStatus.errorMessage);
+            semantic["error"] = providerStatus.errorMessage;
         }
     } else {
         semantic["state"] = "provider-missing";
@@ -3932,7 +3956,7 @@ int runStatus(const StatusOptions &options)
 // same data error (exit 4) the diagnostics report.
 int runIndexes(const IndexesOptions &options)
 {
-    const std::filesystem::path fsPath = SqlUtil::fsPath(options.featuresPath);
+    const std::filesystem::path fsPath = qtFsPath(options.featuresPath);
     std::error_code ec;
     const auto st = std::filesystem::status(fsPath, ec);
     if (ec || !std::filesystem::exists(st)) {
@@ -3941,8 +3965,8 @@ int runIndexes(const IndexesOptions &options)
     if (!std::filesystem::is_regular_file(st)) {
         failUnreadableStore(options.featuresPath, QStringLiteral("not a file"));
     }
-    const QString lockFile = FeatureStoreLock::lockPath(options.featuresPath);
-    if (lockFile.isEmpty()) {
+    const std::string lockFile = FeatureStoreLock::lockPath(toStdString(options.featuresPath));
+    if (lockFile.empty()) {
         failWithCode(4, QStringLiteral("could not resolve the feature store at %1").arg(options.featuresPath));
     }
     FeatureStoreLock::FileLock lock(lockFile);
@@ -3950,7 +3974,7 @@ int runIndexes(const IndexesOptions &options)
         if (lock.error() == FeatureStoreLock::FileLock::Error::LockFailed) {
             failWithCode(5, QStringLiteral("feature store is busy"));
         }
-        failWithCode(4, QStringLiteral("could not take the writer lock %1").arg(lockFile));
+        failWithCode(4, QStringLiteral("could not take the writer lock %1").arg(toQString(lockFile)));
     }
 
     // createIfMissing = false opens the file only if it still exists: never a new, empty store.
@@ -3965,7 +3989,7 @@ int runIndexes(const IndexesOptions &options)
     const std::filesystem::path absPath = std::filesystem::absolute(fsPath, absEc);
     auto opened = SqliteDb::open((absEc || absPath.empty()) ? fsPath : absPath, opts);
     if (!opened) {
-        failUnreadableStore(options.featuresPath, SqlUtil::fromUtf8(opened.error()));
+        failUnreadableStore(options.featuresPath, toQString(opened.error()));
     }
     SqliteDb &database = *opened;
     QString unsupported;
@@ -4087,7 +4111,7 @@ FeatureProvider::Resolved requireProvider(const ProviderOptions &options)
 {
     const QString saved = readStateSetting(
         options.statePath, QStringLiteral("analysis.semantic.providerPath"));
-    const auto provider = FeatureProvider::discover(options.providerPath, saved);
+    const auto provider = FeatureProvider::discover(toStdString(options.providerPath), toStdString(saved));
     if (!provider) {
         failWithCode(3, QStringLiteral("muzaiten-features-clap was not found or failed its capability handshake"));
     }
@@ -4106,8 +4130,9 @@ int runProviderOperation(const ProviderOptions &options,
     g_progressRequestId = QString::fromStdString(muzaiten::native::randomUuidV4());
     std::optional<FeatureStoreLock::FileLock> lock;
     if (lockStore) {
-        const QString lockFile = FeatureStoreLock::lockPath(options.featuresPath);
-        if (lockFile.isEmpty() || !FeatureStoreLock::prepareDirectory(options.featuresPath)) {
+        const std::string featuresPathStd = toStdString(options.featuresPath);
+        const std::string lockFile = FeatureStoreLock::lockPath(featuresPathStd);
+        if (lockFile.empty() || !FeatureStoreLock::prepareDirectory(featuresPathStd)) {
             failWithCode(4, QStringLiteral("could not prepare the feature store at %1").arg(options.featuresPath));
         }
         lock.emplace(lockFile);
@@ -4120,42 +4145,43 @@ int runProviderOperation(const ProviderOptions &options,
     // checked downstream anyway. When the trusted candidate fails, fall back
     // to full discovery once in case a later candidate is the working one.
     const bool fastResolve = operation == QLatin1String("query");
+    const std::string opStd = toStdString(operation);
     const int timeoutMs = fastResolve ? kProcessTimeoutMs : 0;
     FeatureProvider::Resolved provider;
     FeatureProvider::Invocation invocation;
     if (fastResolve) {
         const auto trusted = FeatureProvider::resolveTrusted(
-            options.providerPath,
-            readStateSetting(options.statePath, QStringLiteral("analysis.semantic.providerPath")));
+            toStdString(options.providerPath),
+            toStdString(readStateSetting(options.statePath, QStringLiteral("analysis.semantic.providerPath"))));
         if (trusted) {
             provider = *trusted;
             invocation = FeatureProvider::invoke(
-                provider.path, operation, parameters, options.progress, stopRequested, timeoutMs);
+                provider.path, opStd, parameters, options.progress, stopRequested, timeoutMs);
         }
         if (!trusted || invocation.exitCode != 0) {
-            const QString trustedPath = trusted ? trusted->path : QString();
+            const std::string trustedPath = trusted ? trusted->path : std::string();
             const FeatureProvider::Resolved discovered = requireProvider(options);
-            const std::string discoveredCanon = canonicalPathOrAbsolute(discovered.path);
-            const std::string trustedCanon = trustedPath.isEmpty() ? std::string{} : canonicalPathOrAbsolute(trustedPath);
+            const std::string discoveredCanon = canonicalPathOrAbsolute(toQString(discovered.path));
+            const std::string trustedCanon = trustedPath.empty() ? std::string{} : canonicalPathOrAbsolute(toQString(trustedPath));
             if (discoveredCanon != trustedCanon) {
                 provider = discovered;
                 invocation = FeatureProvider::invoke(
-                    provider.path, operation, parameters, options.progress, stopRequested, timeoutMs);
+                    provider.path, opStd, parameters, options.progress, stopRequested, timeoutMs);
             }
         }
     } else {
         provider = requireProvider(options);
         invocation = FeatureProvider::invoke(
-            provider.path, operation, parameters, options.progress, stopRequested, timeoutMs);
+            provider.path, opStd, parameters, options.progress, stopRequested, timeoutMs);
     }
     if (invocation.exitCode != 0) {
         failWithCode(providerFailureCode(invocation),
                      QStringLiteral("provider %1 failed (%2): %3")
-                         .arg(operation, invocation.errorCode, invocation.errorMessage));
+                         .arg(operation, toQString(invocation.errorCode), toQString(invocation.errorMessage)));
     }
     Json result = invocation.result.is_object() ? invocation.result : Json::object();
-    result["provider_path"] = toStdString(provider.path);
-    result["provider_source"] = toStdString(provider.source);
+    result["provider_path"] = provider.path;
+    result["provider_source"] = provider.source;
     emitTerminalResult(result, options.json, options.progress);
     return 0;
 }

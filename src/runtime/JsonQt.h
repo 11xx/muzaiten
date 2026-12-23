@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/ConsoleWriter.h"
 #include "native/Json.h"
 
 #include <QByteArray>
@@ -10,9 +11,12 @@
 #include <QStringView>
 #include <QtTypes>
 
+#include <cstdint>
 #include <expected>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace muzaiten::jsonqt {
 
@@ -44,6 +48,21 @@ using Json = muzaiten::native::Json;
     return std::string(value.data(), static_cast<size_t>(value.size()));
 }
 
+[[nodiscard]] inline std::string jstr(std::string_view value)
+{
+    return std::string(value);
+}
+
+[[nodiscard]] inline std::string jstr(const std::string &value)
+{
+    return value;
+}
+
+[[nodiscard]] inline std::string jstr(const char *value)
+{
+    return value ? std::string(value) : std::string{};
+}
+
 [[nodiscard]] inline QString qstrFromUtf8Exact(std::string_view sv)
 {
     if (sv.size() >= 3
@@ -54,6 +73,42 @@ using Json = muzaiten::native::Json;
             + QString::fromUtf8(sv.data() + 3, static_cast<qsizetype>(sv.size() - 3));
     }
     return QString::fromUtf8(sv.data(), static_cast<qsizetype>(sv.size()));
+}
+
+[[nodiscard]] inline QString qstrFromStd(std::string_view sv)
+{
+    return QString::fromUtf8(sv.data(), static_cast<qsizetype>(sv.size()));
+}
+
+[[nodiscard]] inline QByteArray qbytesFromVec(std::span<const std::uint8_t> bytes)
+{
+    return QByteArray(reinterpret_cast<const char *>(bytes.data()), static_cast<qsizetype>(bytes.size()));
+}
+
+[[nodiscard]] inline std::vector<std::uint8_t> vecFromQBytes(QByteArrayView bytes)
+{
+    const auto *p = reinterpret_cast<const std::uint8_t *>(bytes.constData());
+    return std::vector<std::uint8_t>(p, p + static_cast<size_t>(bytes.size()));
+}
+
+[[nodiscard]] inline QStringList qstrListFromStd(const std::vector<std::string> &values)
+{
+    QStringList out;
+    out.reserve(static_cast<qsizetype>(values.size()));
+    for (const auto &v : values) {
+        out.append(qstrFromStd(v));
+    }
+    return out;
+}
+
+[[nodiscard]] inline std::vector<std::string> stdListFromQStrList(const QStringList &values)
+{
+    std::vector<std::string> out;
+    out.reserve(static_cast<size_t>(values.size()));
+    for (const auto &v : values) {
+        out.push_back(v.toStdString());
+    }
+    return out;
 }
 
 [[nodiscard]] inline QString qstrVal(const Json &value, const QString &fallback = {})
@@ -126,6 +181,15 @@ using Json = muzaiten::native::Json;
     Json arr = Json::array();
     for (const QString &v : values) {
         arr.push_back(v.toStdString());
+    }
+    return arr;
+}
+
+[[nodiscard]] inline Json toJsonStringArray(const std::vector<std::string> &values)
+{
+    Json arr = Json::array();
+    for (const std::string &v : values) {
+        arr.push_back(v);
     }
     return arr;
 }
@@ -280,3 +344,29 @@ using Json = muzaiten::native::Json;
 }
 
 } // namespace muzaiten::jsonqt
+
+namespace muzaiten::core {
+
+inline ConsoleWriter &operator<<(ConsoleWriter &out, const QByteArray &bytes) noexcept
+{
+    return out << std::string_view(bytes.constData(), static_cast<std::size_t>(bytes.size()));
+}
+
+inline ConsoleWriter &operator<<(ConsoleWriter &out, const QString &text)
+{
+    const QByteArray utf8 = text.toUtf8();
+    return out << std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size()));
+}
+
+inline ConsoleWriter &operator<<(ConsoleWriter &out, QStringView text)
+{
+    const QByteArray utf8 = text.toUtf8();
+    return out << std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size()));
+}
+
+inline ConsoleWriter &operator<<(ConsoleWriter &out, QLatin1StringView text) noexcept
+{
+    return out << std::string_view(text.data(), static_cast<std::size_t>(text.size()));
+}
+
+} // namespace muzaiten::core

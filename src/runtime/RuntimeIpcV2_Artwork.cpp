@@ -310,47 +310,47 @@ Json RuntimeIpcV2::handleArtworkResolve(const Json &args)
     if (source == QLatin1String("current")) {
         isCurrentTrack = true;
         const Track cur = m_core.m_player ? m_core.m_player->currentTrack() : Track{};
-        if (cur.path.isEmpty()) {
+        if (cur.path.empty()) {
             return buildArtworkMissReply(QStringLiteral("definitive_missing"), false, {});
         }
         currentIdentity = artworkKeyForTrack(cur);
         if (cur.localCatalogue) {
             if (recordingId.isEmpty()) {
-                recordingId = !cur.localCatalogue->canonicalRecording.isEmpty()
+                recordingId = QString::fromStdString(!cur.localCatalogue->canonicalRecording.empty()
                     ? cur.localCatalogue->canonicalRecording
-                    : cur.localCatalogue->recording;
+                    : cur.localCatalogue->recording);
             }
-            if (releaseId.isEmpty()) releaseId = cur.localCatalogue->release;
+            if (releaseId.isEmpty()) releaseId = QString::fromStdString(cur.localCatalogue->release);
         }
-        listingId = cur.extensionListingId;
+        listingId = QString::fromStdString(cur.extensionListingId);
         if (cur.hasServiceSource()) {
             source = QStringLiteral("extension");
-            if (mediaUri.isEmpty()) mediaUri = cur.path;
+            if (mediaUri.isEmpty()) mediaUri = QString::fromStdString(cur.path);
             if (const auto media = MediaRef::fromUri(cur.path)) {
-                extensionId = media->extensionId;
-                subjectUri = media->toUri();
-                mediaItem = media->item;
+                extensionId = QString::fromStdString(media->extensionId);
+                subjectUri = QString::fromStdString(media->toUri());
+                mediaItem = QString::fromStdString(media->item);
             } else if (cur.extensionListing) {
-                extensionId = cur.extensionListing->ownerExtension;
+                extensionId = QString::fromStdString(cur.extensionListing->ownerExtension);
             }
-            connectionId = cur.extensionConnectionId;
-            artworkRef = cur.extensionArtworkRef;
-            sha256 = cur.extensionArtworkSha256;
+            connectionId = QString::fromStdString(cur.extensionConnectionId);
+            artworkRef = QString::fromStdString(cur.extensionArtworkRef);
+            sha256 = QString::fromStdString(cur.extensionArtworkSha256);
             subjectProvisional = cur.extensionArtworkProvisional;
             subjectConnectionId = (cur.isPublicExtensionListing() || cur.extensionArtworkPublicFallback)
                 ? QString{}
-                : cur.extensionConnectionId;
+                : QString::fromStdString(cur.extensionConnectionId);
             subjectConnectionKnown = true;
         } else {
             source = QStringLiteral("local");
-            path = cur.path;
-            directory = !cur.parentDir.isEmpty() ? cur.parentDir : absoluteParentDirQ(cur.path);
+            path = QString::fromStdString(cur.path);
+            directory = !cur.parentDir.empty() ? QString::fromStdString(cur.parentDir) : absoluteParentDirQ(path);
         }
     } else if (source.isEmpty()) {
         if (isCoreKey) {
             source = QStringLiteral("core");
         } else {
-            source = (!extensionId.isEmpty() || !artworkRef.isEmpty() || isExtensionMedia(mediaUri))
+            source = (!extensionId.isEmpty() || !artworkRef.isEmpty() || isExtensionMedia(mediaUri.toStdString()))
                 ? QStringLiteral("extension")
                 : QStringLiteral("local");
         }
@@ -380,11 +380,11 @@ Json RuntimeIpcV2::handleArtworkResolve(const Json &args)
         }
     }
     if (source == QLatin1String("local") && directory.isEmpty() && path.isEmpty() && !mediaUri.isEmpty()) {
-        if (const auto parsed = MediaRef::fromUri(mediaUri)) {
+        if (const auto parsed = MediaRef::fromUri(mediaUri.toStdString())) {
             source = QStringLiteral("extension");
-            if (extensionId.isEmpty()) extensionId = parsed->extensionId;
-            if (subjectUri.isEmpty()) subjectUri = parsed->toUri();
-            if (mediaItem.isEmpty()) mediaItem = parsed->item;
+            if (extensionId.isEmpty()) extensionId = QString::fromStdString(parsed->extensionId);
+            if (subjectUri.isEmpty()) subjectUri = QString::fromStdString(parsed->toUri());
+            if (mediaItem.isEmpty()) mediaItem = QString::fromStdString(parsed->item);
         }
     }
 
@@ -720,10 +720,10 @@ Json RuntimeIpcV2::handleArtworkResolve(const Json &args)
             subjectConnectionKnown = true;
             subjectProvisional = meta.subjectProvisional;
         } else if (!mediaUri.isEmpty()) {
-            if (const auto parsed = MediaRef::fromUri(mediaUri)) {
-                if (extensionId.isEmpty()) extensionId = parsed->extensionId;
-                if (subjectUri.isEmpty()) subjectUri = parsed->toUri();
-                if (mediaItem.isEmpty()) mediaItem = parsed->item;
+            if (const auto parsed = MediaRef::fromUri(mediaUri.toStdString())) {
+                if (extensionId.isEmpty()) extensionId = QString::fromStdString(parsed->extensionId);
+                if (subjectUri.isEmpty()) subjectUri = QString::fromStdString(parsed->toUri());
+                if (mediaItem.isEmpty()) mediaItem = QString::fromStdString(parsed->item);
             }
         }
         if (!subjectConnectionKnown) {
@@ -885,11 +885,11 @@ void RuntimeIpcV2::CatalogueRouteState::rebuildArtworkMeta(bool detail)
         CatalogueArtworkMeta meta;
         meta.subjectProvisional = item.artwork->provisional;
         if (item.isTrackLike() && !item.isBatchWrapper()) {
-            const QString bareItem = (item.listing && !item.listing->source.ref.key.isEmpty())
-                ? item.listing->source.ref.key
-                : item.source.ref.key;
+            const QString bareItem = (item.listing && !item.listing->source.ref.key.empty())
+                ? QString::fromStdString(item.listing->source.ref.key)
+                : QString::fromStdString(item.source.ref.key);
             if (!bareItem.isEmpty()) {
-                const QString uri = MediaRef{extId, bareItem}.toUri();
+                const QString uri = QString::fromStdString(MediaRef{extId.toStdString(), bareItem.toStdString()}.toUri());
                 if (!uri.isEmpty()) {
                     meta.subjectUri = uri;
                     meta.mediaItem = bareItem;
@@ -924,11 +924,11 @@ RuntimeIpcV2::CatalogueRouteState::artworkMeta(const QString &handle, bool detai
     CatalogueArtworkMeta meta;
     meta.subjectProvisional = item->artwork->provisional;
     if (item->isTrackLike() && !item->isBatchWrapper()) {
-        const QString bareItem = (item->listing && !item->listing->source.ref.key.isEmpty())
-            ? item->listing->source.ref.key
-            : item->source.ref.key;
+        const QString bareItem = (item->listing && !item->listing->source.ref.key.empty())
+            ? QString::fromStdString(item->listing->source.ref.key)
+            : QString::fromStdString(item->source.ref.key);
         if (!bareItem.isEmpty()) {
-            const QString uri = MediaRef{extId, bareItem}.toUri();
+            const QString uri = QString::fromStdString(MediaRef{extId.toStdString(), bareItem.toStdString()}.toUri());
             if (!uri.isEmpty()) {
                 meta.subjectUri = uri;
                 meta.mediaItem = bareItem;
@@ -965,7 +965,9 @@ RuntimeIpcV2::Version RuntimeIpcV2::artworkVersion(
 QString RuntimeIpcV2::artworkTransport(const QString &extension) const
 {
     if (const auto routing = m_core.serviceRouting()) {
-        if (const auto entry = routing->extension(extension)) return entry->activeConnectionId;
+        if (const auto entry = routing->extension(extension.toStdString())) {
+            return QString::fromStdString(entry->activeConnectionId);
+        }
     }
     return {};
 }
@@ -2191,41 +2193,41 @@ Json RuntimeIpcV2::handleArtworkSync(const Json &args)
         if (item.source == QLatin1String("current")) {
             item.isCurrentTrack = true;
             const Track cur = m_core.m_player ? m_core.m_player->currentTrack() : Track{};
-            if (cur.path.isEmpty()) {
+            if (cur.path.empty()) {
                 parsed.invalidCurrent = true;
             } else {
                 item.currentTrackIdentity = artworkKeyForTrack(cur);
                 if (cur.localCatalogue) {
                     if (item.recordingId.isEmpty()) {
-                        item.recordingId = !cur.localCatalogue->canonicalRecording.isEmpty()
+                        item.recordingId = QString::fromStdString(!cur.localCatalogue->canonicalRecording.empty()
                             ? cur.localCatalogue->canonicalRecording
-                            : cur.localCatalogue->recording;
+                            : cur.localCatalogue->recording);
                     }
-                    if (item.releaseId.isEmpty()) item.releaseId = cur.localCatalogue->release;
+                    if (item.releaseId.isEmpty()) item.releaseId = QString::fromStdString(cur.localCatalogue->release);
                 }
-                if (item.listingId.isEmpty()) item.listingId = cur.extensionListingId;
+                if (item.listingId.isEmpty()) item.listingId = QString::fromStdString(cur.extensionListingId);
                 if (cur.hasServiceSource()) {
                     item.source = QStringLiteral("extension");
-                    if (item.mediaUri.isEmpty()) item.mediaUri = cur.path;
+                    if (item.mediaUri.isEmpty()) item.mediaUri = QString::fromStdString(cur.path);
                     if (const auto media = MediaRef::fromUri(cur.path)) {
-                        item.extensionId = media->extensionId;
-                        item.subjectUri = media->toUri();
-                        item.mediaItem = media->item;
+                        item.extensionId = QString::fromStdString(media->extensionId);
+                        item.subjectUri = QString::fromStdString(media->toUri());
+                        item.mediaItem = QString::fromStdString(media->item);
                     } else if (cur.extensionListing) {
-                        item.extensionId = cur.extensionListing->ownerExtension;
+                        item.extensionId = QString::fromStdString(cur.extensionListing->ownerExtension);
                     }
-                    item.connectionId = cur.extensionConnectionId;
-                    item.artworkRef = cur.extensionArtworkRef;
-                    item.sha256 = cur.extensionArtworkSha256;
+                    item.connectionId = QString::fromStdString(cur.extensionConnectionId);
+                    item.artworkRef = QString::fromStdString(cur.extensionArtworkRef);
+                    item.sha256 = QString::fromStdString(cur.extensionArtworkSha256);
                     item.subjectProvisional = cur.extensionArtworkProvisional;
                     item.subjectConnectionId = (cur.isPublicExtensionListing() || cur.extensionArtworkPublicFallback)
                         ? QString{}
-                        : cur.extensionConnectionId;
+                        : QString::fromStdString(cur.extensionConnectionId);
                     parsed.subjectConnectionKnown = true;
                 } else {
                     item.source = QStringLiteral("local");
-                    item.filePath = cur.path;
-                    item.directory = !cur.parentDir.isEmpty() ? cur.parentDir : absoluteParentDirQ(cur.path);
+                    item.filePath = QString::fromStdString(cur.path);
+                    item.directory = !cur.parentDir.empty() ? QString::fromStdString(cur.parentDir) : absoluteParentDirQ(item.filePath);
                 }
             }
         } else if (item.source.isEmpty()) {
@@ -2233,7 +2235,7 @@ Json RuntimeIpcV2::handleArtworkSync(const Json &args)
                 item.source = QStringLiteral("core");
             } else {
                 item.source = (!item.extensionId.isEmpty() || !item.artworkRef.isEmpty()
-                               || !artworkHandle.isEmpty() || isExtensionMedia(item.mediaUri))
+                               || !artworkHandle.isEmpty() || isExtensionMedia(item.mediaUri.toStdString()))
                     ? QStringLiteral("extension")
                     : QStringLiteral("local");
             }
@@ -2298,10 +2300,10 @@ Json RuntimeIpcV2::handleArtworkSync(const Json &args)
         }
 
         if (item.subjectUri.isEmpty() && !item.mediaUri.isEmpty()) {
-            if (const auto media = MediaRef::fromUri(item.mediaUri)) {
-                if (item.extensionId.isEmpty()) item.extensionId = media->extensionId;
-                item.subjectUri = media->toUri();
-                item.mediaItem = media->item;
+            if (const auto media = MediaRef::fromUri(item.mediaUri.toStdString())) {
+                if (item.extensionId.isEmpty()) item.extensionId = QString::fromStdString(media->extensionId);
+                item.subjectUri = QString::fromStdString(media->toUri());
+                item.mediaItem = QString::fromStdString(media->item);
             }
         }
         if (!parsed.subjectConnectionKnown) {
@@ -3367,41 +3369,41 @@ Json RuntimeIpcV2::handleDebugTelemetryExplainArtwork(const Json &args)
         ExplainInput in;
         in.index = idx;
         in.isCurrent = isCur;
-        in.title = track.title.isEmpty() ? track.filename : track.title;
-        in.mediaUri = TrackJson::publicPath(track.path);
+        in.title = QString::fromStdString(track.title.empty() ? track.filename : track.title);
+        in.mediaUri = QString::fromStdString(TrackJson::publicPath(track.path));
         in.artKey = artworkKeyForTrack(track);
-        in.listingId = track.extensionListingId;
+        in.listingId = QString::fromStdString(track.extensionListingId);
         if (track.localCatalogue) {
-            in.recordingId = !track.localCatalogue->canonicalRecording.isEmpty()
+            in.recordingId = QString::fromStdString(!track.localCatalogue->canonicalRecording.empty()
                 ? track.localCatalogue->canonicalRecording
-                : (!track.localCatalogue->recording.isEmpty()
+                : (!track.localCatalogue->recording.empty()
                        ? track.localCatalogue->recording
-                       : track.localCatalogue->observedRecording);
-            in.releaseId = track.localCatalogue->release;
+                       : track.localCatalogue->observedRecording));
+            in.releaseId = QString::fromStdString(track.localCatalogue->release);
         }
         in.allowNowPlaying1024 = isCur;
         in.tier = ArtworkSizing::canonicalTier(requestedDefaultPx, isCur);
-        const bool isService = track.hasServiceSource() || isExtensionMedia(in.mediaUri);
+        const bool isService = track.hasServiceSource() || isExtensionMedia(in.mediaUri.toStdString());
         if (isService) {
             in.source = QStringLiteral("extension");
             if (const auto media = MediaRef::fromUri(track.path)) {
-                in.extensionId = media->extensionId;
-                in.subjectUri = media->toUri();
+                in.extensionId = QString::fromStdString(media->extensionId);
+                in.subjectUri = QString::fromStdString(media->toUri());
             } else if (track.extensionListing) {
-                in.extensionId = track.extensionListing->ownerExtension;
+                in.extensionId = QString::fromStdString(track.extensionListing->ownerExtension);
             }
-            in.connectionId = track.extensionConnectionId;
+            in.connectionId = QString::fromStdString(track.extensionConnectionId);
             in.subjectConnectionId = (track.isPublicExtensionListing() || track.extensionArtworkPublicFallback)
                 ? QString{}
-                : track.extensionConnectionId;
-            in.artworkRef = track.extensionArtworkRef;
-            in.sha256 = track.extensionArtworkSha256;
+                : QString::fromStdString(track.extensionConnectionId);
+            in.artworkRef = QString::fromStdString(track.extensionArtworkRef);
+            in.sha256 = QString::fromStdString(track.extensionArtworkSha256);
             in.artworkProvisional = track.extensionArtworkProvisional;
         } else {
             in.source = QStringLiteral("local");
             in.filePath = in.mediaUri;
-            in.directory = !track.parentDir.isEmpty()
-                ? TrackJson::publicPath(track.parentDir)
+            in.directory = !track.parentDir.empty()
+                ? QString::fromStdString(TrackJson::publicPath(track.parentDir))
                 : (!in.filePath.isEmpty() ? absoluteParentDirQ(in.filePath) : QString{});
         }
         return in;
@@ -3468,23 +3470,23 @@ Json RuntimeIpcV2::handleDebugTelemetryExplainArtwork(const Json &args)
                 in.mediaUri = in.artKey;
             }
             if (!in.mediaUri.isEmpty()) {
-                if (const auto media = MediaRef::fromUri(in.mediaUri)) {
-                    if (in.extensionId.isEmpty()) in.extensionId = media->extensionId;
-                    in.subjectUri = media->toUri();
+                if (const auto media = MediaRef::fromUri(in.mediaUri.toStdString())) {
+                    if (in.extensionId.isEmpty()) in.extensionId = QString::fromStdString(media->extensionId);
+                    in.subjectUri = QString::fromStdString(media->toUri());
                 }
             }
             if (in.source.isEmpty()) {
                 if (in.artKey.startsWith(QLatin1String("core:"))) {
                     in.source = QStringLiteral("core");
                 } else if (!in.extensionId.isEmpty() || !in.artworkRef.isEmpty()
-                           || isExtensionMedia(in.mediaUri)) {
+                           || isExtensionMedia(in.mediaUri.toStdString())) {
                     in.source = QStringLiteral("extension");
                 } else {
                     in.source = QStringLiteral("local");
                 }
             }
             if (in.source == QLatin1String("local")) {
-                if (in.filePath.isEmpty() && !isExtensionMedia(in.mediaUri)) in.filePath = in.mediaUri;
+                if (in.filePath.isEmpty() && !isExtensionMedia(in.mediaUri.toStdString())) in.filePath = in.mediaUri;
                 if (in.directory.isEmpty() && !in.filePath.isEmpty()) {
                     in.directory = pathIsDirQ(in.filePath) ? in.filePath : absoluteParentDirQ(in.filePath);
                 }
@@ -3507,7 +3509,7 @@ Json RuntimeIpcV2::handleDebugTelemetryExplainArtwork(const Json &args)
         const Track cur = m_core.m_player->currentTrack();
         const int curIdx = m_core.m_player->queueIndex();
         if (view == QLatin1String("current")) {
-            if (!cur.path.isEmpty()) {
+            if (!cur.path.empty()) {
                 inputs.push_back(inputFromTrack(cur, curIdx, /*isCur=*/true));
             }
         } else {
@@ -3516,12 +3518,12 @@ Json RuntimeIpcV2::handleDebugTelemetryExplainArtwork(const Json &args)
             const int start = std::clamp(offset, 0, total);
             const int end = std::min(total, start + limit);
             inputs.reserve((end - start) + 1);
-            const bool curInWindow = !cur.path.isEmpty() && curIdx >= start && curIdx < end;
-            if (!cur.path.isEmpty() && !curInWindow) {
+            const bool curInWindow = !cur.path.empty() && curIdx >= start && curIdx < end;
+            if (!cur.path.empty() && !curInWindow) {
                 inputs.push_back(inputFromTrack(cur, curIdx, /*isCur=*/true));
             }
             for (int i = start; i < end; ++i) {
-                inputs.push_back(inputFromTrack(queue.at(i), i, i == curIdx));
+                inputs.push_back(inputFromTrack(queue.at(static_cast<std::size_t>(i)), i, i == curIdx));
             }
         }
     }
@@ -3586,7 +3588,7 @@ Json RuntimeIpcV2::handleDebugTelemetryExplainArtwork(const Json &args)
     int fallbackCount = 0;
 
     for (const auto &in : inputs) {
-        const bool isService = (in.source == QLatin1String("extension")) || isExtensionMedia(in.mediaUri);
+        const bool isService = (in.source == QLatin1String("extension")) || isExtensionMedia(in.mediaUri.toStdString());
         const bool hasDirectExtRef = !in.artworkRef.isEmpty();
 
         bool metaCacheHit = false;
@@ -3901,8 +3903,8 @@ void RuntimeIpcV2::acceptExtensionArtwork(const PendingExtensionArtworkRequest &
 {
     if (req.subjectUri.isEmpty() || req.subjectProvisional || digest.empty()) return;
     if (!original || !m_artworkOriginals.contains(original)) return;
-    const auto ref = MediaRef::fromUri(req.subjectUri);
-    if (!ref || ref->extensionId != req.extensionId) return;
+    const auto ref = MediaRef::fromUri(req.subjectUri.toStdString());
+    if (!ref || ref->extensionId != req.extensionId.toStdString()) return;
     bool declaredPublic = false;
     if (!req.routeId.isEmpty()) {
         const auto route = m_catalogueRoutes.constFind(req.routeId);
@@ -3938,9 +3940,9 @@ void RuntimeIpcV2::recoverArtworkOriginal(const ArtworkSyncItem &item, const muz
         source && source->digest == digest && m_artworkOriginals.contains(source->original)) return;
     if (const auto *attempt = m_originalRecoveryAttempts.object(key); attempt && *attempt == digest) return;
     using Scope = ExtensionCatalogue::ObservationScope;
-    const ExtensionTrackOwnerKey owner{key.first, key.second.isEmpty() ? Scope::Public : Scope::Account,
-                                      item.extensionId, key.second};
-    const auto binding = m_core.m_extensionTrackMetaCache.constFind(owner.cacheKey());
+    const ExtensionTrackOwnerKey owner{key.first.toStdString(), key.second.isEmpty() ? Scope::Public : Scope::Account,
+                                      item.extensionId.toStdString(), key.second.toStdString()};
+    const auto binding = m_core.m_extensionTrackMetaCache.constFind(QString::fromStdString(owner.cacheKey()));
     if (binding == m_core.m_extensionTrackMetaCache.cend() || binding->recordingId.isEmpty()
         || binding->artworkProvisional || binding->artworkRefDead
         || (!binding->artworkRef.isEmpty() && binding->artworkRef != item.artworkRef)) return;
@@ -4000,22 +4002,22 @@ void RuntimeIpcV2::reconcileExtensionArtwork(const QString &uri, const QString &
         source->original = 0;
         return;
     }
-    const auto media = MediaRef::fromUri(uri);
+    const auto media = MediaRef::fromUri(uri.toStdString());
     if (!media) return;
     ArtworkSignJob job;
     job.origin = ArtworkSignJob::Origin::Extension;
     job.expectedSha256Hex = digest;
-    job.extensionId = media->extensionId.toStdString();
+    job.extensionId = media->extensionId;
     job.connectionId = owner.toStdString();
     job.artworkRef = source->ref.toStdString();
     job.subject = subject;
     job.declaredPublic = source->declaredPublic;
     job.routing = m_core.serviceRouting();
-    if (!owner.isEmpty() && (!job.routing || !job.routing->connectionForAccountPin(media->extensionId, owner))) return;
+    if (!owner.isEmpty() && (!job.routing || !job.routing->connectionForAccountPin(media->extensionId, owner.toStdString()))) return;
     // Core IDs from a display request are hints. Only the exact metadata owner may supply a late binding.
     using Scope = ExtensionCatalogue::ObservationScope;
-    const ExtensionTrackOwnerKey key{uri, owner.isEmpty() ? Scope::Public : Scope::Account, media->extensionId, owner};
-    const auto binding = m_core.m_extensionTrackMetaCache.constFind(key.cacheKey());
+    const ExtensionTrackOwnerKey key{uri.toStdString(), owner.isEmpty() ? Scope::Public : Scope::Account, media->extensionId, owner.toStdString()};
+    const auto binding = m_core.m_extensionTrackMetaCache.constFind(QString::fromStdString(key.cacheKey()));
     if (binding != m_core.m_extensionTrackMetaCache.cend()) {
         if (binding->artworkProvisional && binding->artworkRef == source->ref) return;
         job.recordingId = binding->recordingId.toStdString();
@@ -4093,12 +4095,11 @@ bool RuntimeIpcV2::artworkProofCurrent(const PendingArtworkObservation &pending)
     if (!source || source->digest != job.expectedSha256Hex || source->ref.toStdString() != job.artworkRef
         || source->declaredPublic != job.declaredPublic) return false;
     const auto &owner = job.subject.second;
-    const auto ext = QString::fromStdString(job.extensionId);
     const auto routing = m_core.serviceRouting();
-    if (!owner.isEmpty() && (!routing || !routing->connectionForAccountPin(ext, owner))) return false;
+    if (!owner.isEmpty() && (!routing || !routing->connectionForAccountPin(job.extensionId, owner.toStdString()))) return false;
     using Scope = ExtensionCatalogue::ObservationScope;
-    const ExtensionTrackOwnerKey key{job.subject.first, owner.isEmpty() ? Scope::Public : Scope::Account, ext, owner};
-    const auto binding = m_core.m_extensionTrackMetaCache.constFind(key.cacheKey());
+    const ExtensionTrackOwnerKey key{job.subject.first.toStdString(), owner.isEmpty() ? Scope::Public : Scope::Account, job.extensionId, owner.toStdString()};
+    const auto binding = m_core.m_extensionTrackMetaCache.constFind(QString::fromStdString(key.cacheKey()));
     if (binding == m_core.m_extensionTrackMetaCache.cend())
         return job.recordingId.empty() && job.listingId.empty();
     return !(binding->artworkProvisional && binding->artworkRef == source->ref)
@@ -4299,12 +4300,12 @@ void RuntimeIpcV2::artworkSignWorkerLoop(muzaiten::native::EventLoop *ownerLoop,
                 continue;
             }
         } else if (!job.subject.first.isEmpty() && job.routing) {
-            const auto ref = MediaRef::fromUri(job.subject.first);
+            const auto ref = MediaRef::fromUri(job.subject.first.toStdString());
             if (!ref) {
                 postReleaseKey(job.dedupKey, false);
                 continue;
             }
-            const auto match = resolveExtensionObservation(*coreReader, *job.routing, *ref, job.subject.second);
+            const auto match = resolveExtensionObservation(*coreReader, *job.routing, *ref, job.subject.second.toStdString());
             using Scope = ExtensionCatalogue::ObservationScope;
             const auto scope = job.subject.second.isEmpty() ? Scope::Public : Scope::Account;
             if (match.collisionRefused || match.pairConflict
@@ -4639,7 +4640,7 @@ Json RuntimeIpcV2::handleArtworkCacheSetBudget(const Json &args)
         ? std::max<qint64>(requestedBudget, ArtworkSizing::kMinFixedBudgetBytes)
         : 0;
     if (m_core.m_state != nullptr) {
-        m_core.m_state->setSetting(QStringLiteral("artwork.cacheBudgetBytes"), QString::number(storedBudget));
+        m_core.m_state->setSetting("artwork.cacheBudgetBytes", std::to_string(storedBudget));
     }
     const auto st = ensureArtworkStore()->setFixedBudgetBytes(storedBudget);
     const QString budgetMode = st.isFixedBudget ? QStringLiteral("fixed") : QStringLiteral("auto");

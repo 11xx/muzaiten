@@ -1,9 +1,5 @@
 #pragma once
 
-#include <QByteArray>
-#include <QString>
-#include <QStringView>
-
 #include <cstdio>
 #include <string>
 #include <string_view>
@@ -61,40 +57,6 @@ public:
     ConsoleWriter &operator<<(const std::string &text) noexcept
     {
         return (*this) << std::string_view(text);
-    }
-
-    ConsoleWriter &operator<<(const QByteArray &bytes) noexcept
-    {
-        if (file_ != nullptr && !bytes.isEmpty()) {
-            std::fwrite(bytes.constData(), 1, static_cast<std::size_t>(bytes.size()), file_);
-        }
-        return *this;
-    }
-
-    ConsoleWriter &operator<<(const QString &text)
-    {
-        if (file_ != nullptr && !text.isEmpty()) {
-            const QByteArray utf8 = text.toUtf8();
-            std::fwrite(utf8.constData(), 1, static_cast<std::size_t>(utf8.size()), file_);
-        }
-        return *this;
-    }
-
-    ConsoleWriter &operator<<(QStringView text)
-    {
-        if (file_ != nullptr && !text.isEmpty()) {
-            const QByteArray utf8 = text.toUtf8();
-            std::fwrite(utf8.constData(), 1, static_cast<std::size_t>(utf8.size()), file_);
-        }
-        return *this;
-    }
-
-    ConsoleWriter &operator<<(QLatin1StringView text) noexcept
-    {
-        if (file_ != nullptr && !text.isEmpty()) {
-            std::fwrite(text.data(), 1, static_cast<std::size_t>(text.size()), file_);
-        }
-        return *this;
     }
 
     template <class T>

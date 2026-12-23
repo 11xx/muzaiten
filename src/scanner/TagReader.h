@@ -4,7 +4,8 @@
 #include "core/ScanFile.h"
 #include "core/Track.h"
 
-#include <QString>
+#include <optional>
+#include <string>
 
 namespace TagLib { class IOStream; }
 
@@ -13,7 +14,7 @@ public:
     // Reads curated fields into the returned Track. When fullMetadata is
     // non-null, it is additionally populated with the complete tag set and
     // technical audio properties (no images).
-    Track read(const QString &path, MetadataBlob::FullMetadata *fullMetadata = nullptr) const;
+    Track read(const std::string &path, MetadataBlob::FullMetadata *fullMetadata = nullptr) const;
 
     // An isolated capture is attributed to the native file descriptor read.
     // When `inconclusive` is provided, it is set to true if the read failed
@@ -30,9 +31,9 @@ public:
     // progress. TagLib emits its debug warnings synchronously on the reading
     // thread, so the debug listener can use this (thread-local) to attribute each
     // warning to the offending file. See TagLibQtDebugListener.
-    static QString currentScanFile();
+    static std::string currentScanFile();
 
 private:
-    Track readStream(const QString &path, TagLib::IOStream &stream, MetadataBlob::FullMetadata *fullMetadata,
+    Track readStream(const std::string &path, TagLib::IOStream &stream, MetadataBlob::FullMetadata *fullMetadata,
         const ScanFileSignature *signature = nullptr) const;
 };

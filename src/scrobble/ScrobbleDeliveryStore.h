@@ -4,15 +4,19 @@
 #include "native/SqliteDb.h"
 #include "scrobble/ListenHistoryStore.h"
 
-#include <memory>
+#include <cstdint>
 #include <expected>
+#include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
-#include <QSet>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 struct ScrobbleDeliveryPath {
     StoreFile file;
-    QString generation;
+    std::string generation;
     bool legacyBridge = false;
 
     bool isEmpty() const { return file.isEmpty(); }
@@ -25,12 +29,12 @@ struct ScrobbleDeliveryPath {
 class ScrobbleDeliveryStore final {
 public:
     struct Listen {
-        QString id;
-        qint64 listenedAtSecs;
+        std::string id;
+        std::int64_t listenedAtSecs = 0;
         Track track;
     };
     struct SessionListen {
-        QString listen, extension, session, recording, occurrence, connection;
+        std::string listen, extension, session, recording, occurrence, connection;
     };
 
     explicit ScrobbleDeliveryStore(const ScrobbleDeliveryPath &path);
@@ -39,101 +43,104 @@ public:
     ScrobbleDeliveryStore &operator=(const ScrobbleDeliveryStore &) = delete;
 
     bool isOpen() const { return m_ready; }
-    QString lastError() const { return m_error; }
+    std::string lastError() const { return m_error; }
 
     bool beginBatch();
     bool commitBatch();
     void rollbackBatch();
 
-    int oweSelected(const QList<Listen> &listens, const QStringList &destinations,
-                    QHash<QString, int> &added);
-    int owe(const Listen &listen, const QStringList &destinations, bool ready = true);
-    static inline const QString legacyGeneration = QStringLiteral("legacy-installation");
-    bool seedLegacy(qint64 id, qint64 listenedAt, const Track &track, const QString &destination, bool sent);
-    bool accept(const QString &listenId);
-    bool discard(const QString &listenId);
-    QStringList staged(int limit) const;
+    int oweSelected(const std::vector<Listen> &listens, const std::vector<std::string> &destinations,
+                    std::unordered_map<std::string, int> &added);
+    int owe(const Listen &listen, const std::vector<std::string> &destinations, bool ready = true);
+    static inline const std::string legacyGeneration = "legacy-installation";
+    bool seedLegacy(std::int64_t id, std::int64_t listenedAt, const Track &track,
+                    const std::string &destination, bool sent);
+    bool accept(const std::string &listenId);
+    bool discard(const std::string &listenId);
+    std::vector<std::string> staged(int limit) const;
     bool stageSessionListen(const SessionListen &row);
-    std::expected<std::optional<SessionListen>, QString> nextSessionListen() const;
-    bool retireSessionListen(const QString &listen);
+    std::expected<std::optional<SessionListen>, std::string> nextSessionListen() const;
+    bool retireSessionListen(const std::string &listen);
     struct UnsentBatch {
-        QList<Listen> rows;
-        qint64 deliveryEpoch = 0;
+        std::vector<Listen> rows;
+        std::int64_t deliveryEpoch = 0;
     };
 
-    QList<Listen> unsent(const QString &destination, int limit) const;
-    std::expected<UnsentBatch, QString> readUnsentBatch(const QString &destination, int limit) const;
-    DeliverySettlement settleDelivered(const QString &destination, const QStringList &ids,
+    std::vector<Listen> unsent(const std::string &destination, int limit) const;
+    std::expected<UnsentBatch, std::string> readUnsentBatch(const std::string &destination, int limit) const;
+    DeliverySettlement settleDelivered(const std::string &destination, const std::vector<std::string> &ids,
                                        int *settledCount = nullptr,
-                                       std::optional<qint64> expectedDeliveryEpoch = std::nullopt);
-    bool markSent(const QString &destination, const QStringList &ids);
-    std::expected<qint64, QString> queueEpoch(const QString &destination) const;
-    std::expected<std::optional<ScrobblePendingAck>, QString> loadPendingAck(const QString &destination) const;
-    PendingAckWriteResult savePendingAck(const QString &destination, const ScrobblePendingAck &ack);
-    bool clearPendingAck(const QString &destination);
-    static QString serializePendingAck(const ScrobblePendingAck &ack);
-    static std::expected<ScrobblePendingAck, QString> parsePendingAck(const QString &raw);
-    int count(const QString &destination, bool sent) const;
-    int countWithLegacy(const QString &destination, bool sent) const;
-    int clearPending(const QString &destination);
-    int clearPending(const QStringList &destinations);
-    int forgetDestination(const QString &destination);
-    QList<ListenHistoryStore::Delivery> deliveries(const QString &id) const;
+                                       std::optional<std::int64_t> expectedDeliveryEpoch = std::nullopt);
+    bool markSent(const std::string &destination, const std::vector<std::string> &ids);
+    std::expected<std::int64_t, std::string> queueEpoch(const std::string &destination) const;
+    std::expected<std::optional<ScrobblePendingAck>, std::string> loadPendingAck(const std::string &destination) const;
+    PendingAckWriteResult savePendingAck(const std::string &destination, const ScrobblePendingAck &ack);
+    bool clearPendingAck(const std::string &destination);
+    static std::string serializePendingAck(const ScrobblePendingAck &ack);
+    static std::expected<ScrobblePendingAck, std::string> parsePendingAck(std::string_view raw);
+    int count(const std::string &destination, bool sent) const;
+    int countWithLegacy(const std::string &destination, bool sent) const;
+    int clearPending(const std::string &destination);
+    int clearPending(const std::vector<std::string> &destinations);
+    int forgetDestination(const std::string &destination);
+    std::vector<ListenHistoryStore::Delivery> deliveries(const std::string &id) const;
 
-    QString metaValue(const QString &key) const;
-    std::expected<std::optional<QString>, QString> tryMetaValue(const QString &key) const;
-    bool setMetaValue(const QString &key, const QString &value);
-    bool removeMetaValue(const QString &key);
+    std::string metaValue(const std::string &key) const;
+    std::expected<std::optional<std::string>, std::string> tryMetaValue(const std::string &key) const;
+    bool setMetaValue(const std::string &key, const std::string &value);
+    bool removeMetaValue(const std::string &key);
     void releaseCacheMemory();
 
 private:
-    QString epochGeneration() const { return m_legacyBridge ? legacyGeneration : m_generation; }
-    std::expected<qint64, QString> readQueueEpochInTx(const QString &generation, const QString &destination) const;
-    DeliverySettlement settleDeliveredImpl(const QString &destination, const QStringList &ids,
+    std::string epochGeneration() const { return m_legacyBridge ? legacyGeneration : m_generation; }
+    std::expected<std::int64_t, std::string> readQueueEpochInTx(const std::string &generation,
+                                                                const std::string &destination) const;
+    DeliverySettlement settleDeliveredImpl(const std::string &destination, const std::vector<std::string> &ids,
                                            bool requireAllPresent, int *settledCount,
-                                           std::optional<qint64> expectedQueueEpoch = std::nullopt);
+                                           std::optional<std::int64_t> expectedQueueEpoch = std::nullopt);
     bool recordError(std::string_view err) const;
     bool execChecked(std::string_view sql) const;
     std::optional<muzaiten::native::SqliteStmt> prepareChecked(std::string_view sql) const;
-    int erase(std::string_view condition, const QString &id);
+    int erase(std::string_view condition, const std::string &id);
 
-    QString m_generation, m_sessionListenRun;
+    std::string m_generation, m_sessionListenRun;
     mutable muzaiten::native::SqliteDb m_db;
-    bool m_legacyBridge;
+    bool m_legacyBridge = false;
     bool m_ready = false;
-    mutable QString m_error;
+    mutable std::string m_error;
 };
 
 // Both upload workers use the same delivery contract. Only the legacy
 // adapter translates integer row IDs from its own database.
 class ScrobbleQueue final {
 public:
-    void select(const StoreFile &legacy, const ScrobbleDeliveryPath &delivery, const QString &destination = {});
+    void select(const StoreFile &legacy, const ScrobbleDeliveryPath &delivery, const std::string &destination = {});
     bool ensureOpen();
     bool isOpen() const;
-    bool isDestinationIsolated(const QString &destination) const;
+    bool isDestinationIsolated(const std::string &destination) const;
     struct UnsentBatch {
-        QList<ScrobbleDeliveryStore::Listen> rows;
+        std::vector<ScrobbleDeliveryStore::Listen> rows;
         ScrobbleQueueEpoch epoch;
     };
 
-    QList<ScrobbleDeliveryStore::Listen> unsent(const QString &destination, int limit) const;
-    std::expected<UnsentBatch, QString> readUnsentBatch(const QString &destination, int limit) const;
-    std::expected<ScrobbleQueueEpoch, QString> queueEpoch(const QString &destination) const;
-    DeliverySettlement settleDelivered(const QString &destination, const QStringList &ids,
-                                       int *settledCount = nullptr, QStringList *remainingIds = nullptr,
+    std::vector<ScrobbleDeliveryStore::Listen> unsent(const std::string &destination, int limit) const;
+    std::expected<UnsentBatch, std::string> readUnsentBatch(const std::string &destination, int limit) const;
+    std::expected<ScrobbleQueueEpoch, std::string> queueEpoch(const std::string &destination) const;
+    DeliverySettlement settleDelivered(const std::string &destination, const std::vector<std::string> &ids,
+                                       int *settledCount = nullptr,
+                                       std::vector<std::string> *remainingIds = nullptr,
                                        std::optional<ScrobbleQueueEpoch> expectedQueueEpoch = std::nullopt);
-    bool markSent(const QString &destination, const QStringList &ids);
-    int pendingCount(const QString &destination) const;
-    std::expected<std::optional<ScrobblePendingAck>, QString> loadPendingAck(const QString &destination) const;
-    PendingAckWriteResult savePendingAck(const QString &destination, const ScrobblePendingAck &ack);
-    bool clearPendingAck(const QString &destination);
+    bool markSent(const std::string &destination, const std::vector<std::string> &ids);
+    int pendingCount(const std::string &destination) const;
+    std::expected<std::optional<ScrobblePendingAck>, std::string> loadPendingAck(const std::string &destination) const;
+    PendingAckWriteResult savePendingAck(const std::string &destination, const ScrobblePendingAck &ack);
+    bool clearPendingAck(const std::string &destination);
 
 private:
     StoreFile m_legacyFile;
     ScrobbleDeliveryPath m_deliveryPath;
-    QString m_destination;
-    QSet<QString> m_isolatedDestinations;
+    std::string m_destination;
+    std::unordered_set<std::string> m_isolatedDestinations;
     std::unique_ptr<ListenHistoryStore> m_legacy;
     std::unique_ptr<ScrobbleDeliveryStore> m_delivery;
     std::unique_ptr<ScrobbleDeliveryStore> m_bridge;

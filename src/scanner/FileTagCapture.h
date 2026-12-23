@@ -10,8 +10,8 @@ namespace muzaiten::scanner {
 inline domain::FileTagCapture fileTagCaptureFromTrack(const Track &track)
 {
     domain::FileTagCapture out;
-    out.path = track.path.toStdString();
-    out.codec = track.codec.toStdString();
+    out.path = track.path;
+    out.codec = track.codec;
     out.size = track.fileSize;
     out.modified = track.fileMtime;
     out.duration = track.durationMs;
@@ -19,10 +19,9 @@ inline domain::FileTagCapture fileTagCaptureFromTrack(const Track &track)
     out.sampleRate = track.sampleRateHz;
     out.channels = track.channels;
     out.bitDepth = track.bitDepth;
-    const auto *raw = reinterpret_cast<const std::uint8_t *>(track.fullMetadataBlob.constData());
-    out.archive.assign(raw, raw + static_cast<std::size_t>(track.fullMetadataBlob.size()));
+    out.archive = track.fullMetadataBlob;
     out.archiveSize = track.fullMetadataRawSize;
-    out.hasError = !track.scanError.isEmpty();
+    out.hasError = !track.scanError.empty();
     return out;
 }
 

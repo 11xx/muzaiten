@@ -3,7 +3,7 @@
 #include "app/StorePathChecks.h"
 #include "app/StoreGeneration.h"
 #include "core/FileRatingObservation.h"
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "core/ScanReadWitness.h"
 #include "db/LegacyRating.h"
 #include "db/AsyncStoreWorker.h"
@@ -910,7 +910,7 @@ void Converter::ratings()
         const auto nativeUser = rating(tracks, 8);
         const auto legacy = LegacyRating::effective(static_cast<int>(scanned.value_or(Rating::unset)),
             nativeUser.has_value(), static_cast<int>(nativeUser.value_or(Rating::unset)),
-            QString::fromStdString(std::string(tracks.text(9))));
+            tracks.text(9));
         Query heads(assignments.db, "SELECT count(*), min(score), count(score) FROM heads WHERE path=?1", path);
         heads.next();
         const auto headCount = heads.integer(0);
@@ -2115,7 +2115,7 @@ RelinkPreview inspectRelinks(const StoreGeneration &generation, bool includeDiff
         bool resolved = bridge.visitOriginal(core, recording, file, roots, [](const auto &) {});
         if (!resolved) {
             checkedResult(core.resolvePlaylistRecording(recording, file, roots, [&](const LocalDirectoryFile &capture) {
-                resolved = !LocalCatalogue::representablePath(capture.path).isEmpty();
+                resolved = !LocalCatalogue::representablePath(capture.path).empty();
             }, stopped));
         }
         if (resolved) {
@@ -2628,20 +2628,20 @@ void stageDeliveryContinuity(const Capture &source, const LegacyPreparation &req
     if (pragma(registry, "PRAGMA application_id") != 1297763394 ||
         !Query(registry, "SELECT 1 FROM legacy_source WHERE identity=?1", request.sourceIdentity).next())
         fail(CoreErrorCode::WrongOwner, "Legacy delivery assignments do not belong to this source");
-    const auto setting = [&](const QString &key) {
-        Query query(library, "SELECT value FROM app_settings WHERE key=?1", key.toStdString());
-        return query.next() ? QString::fromUtf8(query.text(0)) : QString();
+    const auto setting = [&](const std::string &key) {
+        Query query(library, "SELECT value FROM app_settings WHERE key=?1", key);
+        return query.next() ? std::string(query.text(0)) : std::string();
     };
     Transaction configuration(runtime);
-    const auto saveSetting = [&](const QString &key, const QString &value) {
+    const auto saveSetting = [&](const std::string &key, const std::string &value) {
         write(runtime, "INSERT INTO app_settings(key,value,updated_at) VALUES(?1,?2,CURRENT_TIMESTAMP)"
-            " ON CONFLICT(key) DO UPDATE SET value=excluded.value", key.toStdString(), value.toStdString());
+            " ON CONFLICT(key) DO UPDATE SET value=excluded.value", key, value);
     };
     ScrobbleDestinationConfig::save(saveSetting, ScrobbleDestinationConfig::load(setting));
-    saveSetting(QStringLiteral("scrobble.offline"), setting(QStringLiteral("scrobble.offline")));
-    const QString threshold = setting(QStringLiteral("scrobble.threshold"));
-    if (!threshold.isEmpty()) {
-        saveSetting(QStringLiteral("scrobble.threshold"), threshold);
+    saveSetting("scrobble.offline", setting("scrobble.offline"));
+    const std::string threshold = setting("scrobble.threshold");
+    if (!threshold.empty()) {
+        saveSetting("scrobble.threshold", threshold);
     }
     runtime.exec("CREATE TABLE IF NOT EXISTS scrobbler_session_routes("
                  "id TEXT PRIMARY KEY, backend TEXT NOT NULL, slot TEXT NOT NULL, account TEXT NOT NULL)");
@@ -2658,7 +2658,7 @@ void stageDeliveryContinuity(const Capture &source, const LegacyPreparation &req
     ScrobbleDeliveryStore delivery({deliveryFile, ScrobbleDeliveryStore::legacyGeneration});
     if (!delivery.isOpen() || !delivery.beginBatch())
         fail(CoreErrorCode::Storage, "Cannot open the private legacy delivery ledger");
-    const auto seed = [&](const Query &rows, const QString &destination, bool sent) {
+    const auto seed = [&](const Query &rows, const std::string &destination, bool sent) {
         checkCancelled(options.stopped);
         Query assignment(registry, "SELECT id FROM assigned WHERE kind='listen' AND coordinate=?1",
             coordinate("listen", rows.integer(0)));
@@ -2666,22 +2666,22 @@ void stageDeliveryContinuity(const Capture &source, const LegacyPreparation &req
         const auto track = ListenHistoryStore::trackFromSnapshot(jsonObject(rows.text(2)));
         if (!delivery.seedLegacy(rows.integer(0), rows.integer(1), track, destination, sent))
             fail(CoreErrorCode::Storage, "Cannot record a legacy delivery obligation");
-        if (!delivery.setMetaValue(QStringLiteral("listen/") + QString::fromUtf8(assignment.text(0)),
-                QStringLiteral("legacy:") + QString::number(rows.integer(0))))
+        if (!delivery.setMetaValue("listen/" + std::string(assignment.text(0)),
+                "legacy:" + std::to_string(rows.integer(0))))
             fail(CoreErrorCode::Storage, "Cannot record the legacy delivery's local listen");
     };
     Query observed(history, "SELECT l.id,l.listened_at,l.track_json,d.destination_id,d.sent"
         " FROM listen_deliveries d JOIN listens l ON l.id=d.listen_id ORDER BY l.id,d.destination_id");
-    while (observed.next()) seed(observed, QString::fromUtf8(observed.text(3)), observed.integer(4) != 0);
+    while (observed.next()) seed(observed, std::string(observed.text(3)), observed.integer(4) != 0);
     if (!Query(history, "SELECT 1 FROM meta WHERE key='deliveriesMigratedFromLegacyFlags'").next()) {
         for (const auto &[destination, flag] : {std::pair{"lastfm", "lastfm"}, {"listenbrainz", "listenbrainz"}}) {
             Query rows(history, std::string("SELECT l.id,l.listened_at,l.track_json,l.sent_") + flag +
                 " FROM listens l WHERE l.owed_" + flag + " AND NOT EXISTS(SELECT 1 FROM listen_deliveries d"
                 " WHERE d.listen_id=l.id AND d.destination_id=?1)", std::string_view(destination));
-            while (rows.next()) seed(rows, QString::fromLatin1(destination), rows.integer(3) != 0);
+            while (rows.next()) seed(rows, std::string(destination), rows.integer(3) != 0);
         }
     }
-    if (!delivery.setMetaValue(QStringLiteral("source"), source.originIdentity()) || !delivery.commitBatch())
+    if (!delivery.setMetaValue("source", source.originIdentity().toStdString()) || !delivery.commitBatch())
         fail(CoreErrorCode::Storage, "Cannot commit the private legacy delivery ledger");
 }
 

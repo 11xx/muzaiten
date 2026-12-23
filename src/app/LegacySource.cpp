@@ -2,7 +2,7 @@
 
 #include "app/StoreGeneration.h"
 #include "core/FileIdentity.h"
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "domain/LegacyPreparation.h"
 #include "domain/SqliteWalHeader.h"
 #include "ipc/IpcSocket.h"

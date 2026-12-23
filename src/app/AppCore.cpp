@@ -11,7 +11,7 @@ bool admittedCoreTrack(const Track &track)
 {
     return track.hasServiceSource() || track.localFile.has_value()
         || track.localCatalogue.has_value() || track.mpdCatalogue
-        || !track.queueOccurrenceBody.isEmpty();
+        || !track.queueOccurrenceBody.empty();
 }
 
 } // namespace muzaiten::app_core_detail
@@ -179,9 +179,9 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
     for (const auto &issue : health.issues) {
         m_storageWarnings.append(QStringLiteral("%1: %2 (%3)").arg(issue.store, issue.error, issue.path));
     }
-    m_database = std::make_unique<Database>(QStringLiteral("main-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
-    if (!m_database->open(databasePath())) {
-        StartupStorage::fail(QStringLiteral("library"), databasePath(), m_database->lastError());
+    m_database = std::make_unique<Database>("main-" + muzaiten::native::randomUuidV4());
+    if (!m_database->open(databasePath().toStdString())) {
+        StartupStorage::fail(QStringLiteral("library"), databasePath(), QString::fromStdString(m_database->lastError()));
     }
     StartupTiming::mark("library_open");
     if (m_selectedHistory) {
@@ -192,44 +192,49 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
     // would pay the fresh WAL's syncs. Failing it only leaves them to that write.
     m_database->writeWalFrame();
     m_radioBatchSize = std::clamp(
-        m_database->setting(QStringLiteral("radio.batchSize"), QString::number(kDefaultRadioBatchSize)).toInt(),
+        QString::fromStdString(m_database->setting("radio.batchSize", std::to_string(kDefaultRadioBatchSize))).toInt(),
         1, 100);
     m_radioRefillThreshold = std::clamp(
-        m_database->setting(QStringLiteral("radio.refillThreshold"),
-                            QString::number(kDefaultRadioRefillThreshold)).toInt(),
+        QString::fromStdString(m_database->setting("radio.refillThreshold",
+                                                   std::to_string(kDefaultRadioRefillThreshold))).toInt(),
         0, 100);
 
-    m_playlistDb = std::make_unique<PlaylistDatabase>(QStringLiteral("playlists-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
-    if (!scanner && !m_playlistDb->open(playlistDatabasePath())) {
-        StartupStorage::fail(QStringLiteral("playlists"), playlistDatabasePath(), m_playlistDb->lastError());
+    m_playlistDb = std::make_unique<PlaylistDatabase>("playlists-" + muzaiten::native::randomUuidV4());
+    if (!scanner && !m_playlistDb->open(playlistDatabasePath().toStdString())) {
+        StartupStorage::fail(QStringLiteral("playlists"), playlistDatabasePath(), QString::fromStdString(m_playlistDb->lastError()));
     }
 
-    const QString statePath = QString::fromStdString(m_stores.settings(false).path());
-    m_state = std::make_unique<SettingsStore>(statePath);
-    if (!m_state->isOpen()) StartupStorage::fail(QStringLiteral("state"), statePath, m_state->lastError());
+    const std::string statePathStd = m_stores.settings(false).path();
+    const QString statePath = QString::fromStdString(statePathStd);
+    m_state = std::make_unique<SettingsStore>(statePathStd);
+    if (!m_state->isOpen()) StartupStorage::fail(QStringLiteral("state"), statePath, QString::fromStdString(m_state->lastError()));
     StartupTiming::mark("settings_open");
     {
-        const QString excludedKey = QStringLiteral("scan.excludedDirectories");
-        const QString persistedExcluded = m_state->setting(excludedKey);
-        if (persistedExcluded.isEmpty()) {
+        const std::string excludedKey = "scan.excludedDirectories";
+        const std::string persistedExcluded = m_state->setting(excludedKey);
+        if (persistedExcluded.empty()) {
             m_database->removeSetting(excludedKey);
         } else {
             m_database->setSetting(excludedKey, persistedExcluded);
         }
     }
     m_state->mirror()->writeFailed.connect(m_alive.token(),
-            [this](quint64, const QString &error) { notice(QStringLiteral("Settings write failed: %1").arg(error), 15000); });
+            [this](std::uint64_t, const std::string &error) {
+                notice(QStringLiteral("Settings write failed: %1").arg(QString::fromStdString(error)), 15000);
+            });
     m_database->settingsMirror()->writeFailed.connect(m_alive.token(),
-            [this](quint64, const QString &error) { notice(QStringLiteral("Library settings write failed: %1").arg(error), 15000); });
+            [this](std::uint64_t, const std::string &error) {
+                notice(QStringLiteral("Library settings write failed: %1").arg(QString::fromStdString(error)), 15000);
+            });
     if (!selected) {
-        m_listenHistory = std::make_unique<ListenHistoryStore>(listenHistoryPath());
+        m_listenHistory = std::make_unique<ListenHistoryStore>(listenHistoryPath().toStdString());
         if (!m_listenHistory->isOpen())
-            StartupStorage::fail(QStringLiteral("history"), listenHistoryPath(), m_listenHistory->lastError());
+            StartupStorage::fail(QStringLiteral("history"), listenHistoryPath(), QString::fromStdString(m_listenHistory->lastError()));
         m_historyWriter = new HistoryWriter(legacyHistoryFile(),
             m_deliveryPath.legacyBridge ? m_deliveryPath.file : StoreFile{});
         m_nativeConns.push_back(m_historyWriter->writeFailed.connectScoped(m_alive.token(),
-            [this](quint64, const QString &error) {
-                notice(QStringLiteral("Listening history write failed: %1").arg(error), 15000);
+            [this](std::uint64_t, const std::string &error) {
+                notice(QStringLiteral("Listening history write failed: %1").arg(QString::fromStdString(error)), 15000);
             }));
     }
     // Rating, volume, queue, radio pick and play-event writes commit on this
@@ -241,16 +246,16 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
     if (m_walCheckpointer->watch(m_stores.settings(false))) m_state->disableAutoCheckpoint();
     if (m_listenHistory && m_walCheckpointer->watch(legacyHistoryFile())) m_listenHistory->disableAutoCheckpoint();
     AppPaths::writeDefaultConfigIfMissing(m_stores.runtimeProfile());
-    m_radioProfileStore.load(m_database->setting(QStringLiteral("radio.scoringWeights")).toUtf8());
+    m_radioProfileStore.load(m_database->setting("radio.scoringWeights"));
 
-    m_features = inspectedFeatures ? std::move(inspectedFeatures) : std::make_unique<FeatureStore>(featuresPath());
+    m_features = inspectedFeatures ? std::move(inspectedFeatures) : std::make_unique<FeatureStore>(featuresPath().toStdString());
     if (pathExists(featuresPath()) && !m_features->isOpen()) {
         m_storageWarnings.append(QStringLiteral("Analysis features unavailable: %1").arg(featuresPath()));
     }
     // Legacy startup can add the writer's indexes. A selected generation
     // opens the retained analysis store for reading.
     if (!m_selectedHistory && m_features->schemaVersion() == FeatureStore::maximumSchemaVersion
-        && !m_features->missingIndexes().isEmpty()) {
+        && !m_features->missingIndexes().empty()) {
         m_loop->scheduleAfter(std::chrono::milliseconds(kFeatureIndexMaintenanceDelayMs),
             [this, alive = m_alive.token()] { if (alive) maintainFeatureIndexes(); });
     }
@@ -287,7 +292,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
     // the same profile and finds nothing to change.
     {
         PlaybackProfile profile = playbackProfileFromJson(
-            m_database->setting(QStringLiteral("playback.profile")).toStdString());
+            m_database->setting("playback.profile"));
         if (m_directDevices != nullptr && profile.mode == "bit-perfect" && !profile.deviceId.empty()) {
             const AudioDeviceControl::DirectTarget target = m_directDevices->resolve(profile.deviceId, profile.device);
             if (target.status == AudioDeviceControl::DirectTarget::Status::Resolved) {
@@ -315,42 +320,45 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
     m_player->setPlaybackStartPlanner([this](const Track &track) {
         return m_output->playbackStartPlan(track);
     });
-    m_player->setPathResolver([this, coreMode = bool(scanner)](const Track &track) -> QString {
+    m_player->setPathResolver([this, coreMode = bool(scanner)](const Track &track) -> std::string {
         if (coreMode) {
-            return m_queueSession->corePlaybackPath(track);
+            return m_queueSession->corePlaybackPath(track).toStdString();
         }
-        if (track.path.isEmpty() || (track.localFile && track.sampleRateHz <= 0 && track.channels <= 0)) {
-            return QString();
+        if (track.path.empty() || (track.localFile && track.sampleRateHz <= 0 && track.channels <= 0)) {
+            return {};
         }
-        const QVector<LinkRoot> qtRoots = track.localFile ? QVector<LinkRoot>{} : m_database->linkRoots();
-        const PathResolver resolver(std::vector<LinkRoot>(qtRoots.begin(), qtRoots.end()));
-        const PathResolution resolution = resolver.resolveLocalPath(track.path.toStdString(), PathUse::Read);
-        return QString::fromStdString(resolution.preferredPath);
+        const std::vector<LinkRoot> roots = track.localFile ? std::vector<LinkRoot>{} : m_database->linkRoots();
+        const PathResolver resolver(roots);
+        const PathResolution resolution = resolver.resolveLocalPath(track.path, PathUse::Read);
+        return resolution.preferredPath;
     });
     if (scanner) {
         m_player->setTrackGuard(admittedCoreTrack);
     }
-    m_player->setRandomTrackProvider([this](int count, const QSet<QString> &excludePaths) {
+    m_player->setRandomTrackProvider([this](int count, const std::unordered_set<std::string> &excludePaths) {
         return radioSources().randomTracks(count, excludePaths);
     });
 
     m_queueSession = new QueueSession(*m_player, *m_database, *m_playlistDb, *m_state, !scanner);
     m_nativeConns.push_back(m_player->recommendationsAdded.connectScoped(
-        m_alive.token(), [this](const QStringList &ids) { if (m_queueSession) m_queueSession->markGenerated(ids); }));
+        m_alive.token(), [this](const std::vector<std::string> &ids) {
+            if (m_queueSession) m_queueSession->markGenerated(muzaiten::jsonqt::qstrListFromStd(ids));
+        }));
     m_nativeConns.push_back(m_queueSession->autoplayRunChanged.connectScoped(
         m_alive.token(), [this] { dynamicQueueStateChanged(); }));
-    m_nativeConns.push_back(m_player->playNextAdded.connectScoped(m_alive.token(), [this](const QStringList &ids) {
-        if (m_queueSession->hasObservedLink()) m_queueSession->markDetours(ids);
+    m_nativeConns.push_back(m_player->playNextAdded.connectScoped(m_alive.token(), [this](const std::vector<std::string> &ids) {
+        const QStringList qIds = muzaiten::jsonqt::qstrListFromStd(ids);
+        if (m_queueSession->hasObservedLink()) m_queueSession->markDetours(qIds);
         if (m_dynamicQueueContinuation && m_dynamicQueueContinuation->kind == QLatin1String("finite")) {
-            for (const QString &id : ids) {
+            for (const QString &id : qIds) {
                 if (!id.isEmpty()) m_dynamicQueueContinuation->playNextDetours.insert(id);
             }
         }
     }));
     m_queueAutoplay = m_state != nullptr
-        && m_state->setting(QStringLiteral("queue.autoplay"), QStringLiteral("0")) == QStringLiteral("1");
+        && m_state->setting("queue.autoplay", "0") == "1";
     if (m_state != nullptr) {
-        const QString storedSource = m_state->setting(QStringLiteral("queue.autoplay.source"), QStringLiteral("auto"));
+        const QString storedSource = QString::fromStdString(m_state->setting("queue.autoplay.source", "auto"));
         m_queueAutoplaySourcePref = normalizeAutoplaySourcePreference(storedSource).value_or(QStringLiteral("auto"));
     }
     loadExtensionMetadataCache();
@@ -421,20 +429,20 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
     m_nativeConns.push_back(m_importService->notice.connectScoped(m_alive.token(), [this](const QString &msg, int ms) { notice(msg, ms); }));
     m_nativeConns.push_back(m_ratingSyncService->notice.connectScoped(m_alive.token(), [this](const QString &msg, int ms) { notice(msg, ms); }));
     m_nativeConns.push_back(m_analysisService->notice.connectScoped(m_alive.token(), [this](const QString &msg, int ms) { notice(msg, ms); }));
-    ArtworkCodec::setRuntimeWarningHandler([this, loop = m_loop, alive = m_alive.token()](const QString &message) {
+    ArtworkCodec::setRuntimeWarningHandler([this, loop = m_loop, alive = m_alive.token()](const std::string &message) {
         if (!alive) return;
-        muzaiten::native::postGuarded(*loop, alive, [this, message]() {
+        muzaiten::native::postGuarded(*loop, alive, [this, message = QString::fromStdString(message)]() {
             notice(message, 12000);
         });
     });
     m_nativeConns.push_back(m_scanService->tracksCommitted.connectScoped(m_alive.token(), [this](const QVector<Track> &tracks) {
-        if (m_player) m_player->patchTracksFromMetadata(tracks);
+        if (m_player) m_player->patchTracksFromMetadata(std::vector<Track>(tracks.cbegin(), tracks.cend()));
     }));
     m_nativeConns.push_back(m_scanService->tracksMarkedMissing.connectScoped(m_alive.token(), [this](const QStringList &paths) {
-        if (m_player) m_player->markTracksMissing(paths);
+        if (m_player) m_player->markTracksMissing(muzaiten::jsonqt::stdListFromQStrList(paths));
     }));
     m_nativeConns.push_back(m_scanService->tracksMarkedPresent.connectScoped(m_alive.token(), [this](const QStringList &paths) {
-        if (m_player) m_player->markTracksPresent(paths);
+        if (m_player) m_player->markTracksPresent(muzaiten::jsonqt::stdListFromQStrList(paths));
     }));
     m_nativeConns.push_back(m_ratingSyncService->ratingEvent.connectScoped(m_alive.token(), [this](const RatingChange &change) {
         recordRatingEvent(change.track, change.hadOldUserRating, change.oldUserRating0To100,
@@ -468,14 +476,14 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
             if (next->observationOwnersReady()) {
                 rehydrateLiveQueueExtensionTracks(next);
             }
-            if (!m_player->queue().isEmpty()
+            if (!m_player->queue().empty()
                 || m_queueAutoplaySourcePref.startsWith(QLatin1String("extension:"))) {
                 dynamicQueueStateChanged();
-                if (!m_player->queue().isEmpty()) maybeTopUpDynamicQueue(m_player->queueIndex());
+                if (!m_player->queue().empty()) maybeTopUpDynamicQueue(m_player->queueIndex());
             }
         }));
-    m_nativeConns.push_back(m_player->trackStartBlocked.connectScoped(m_alive.token(), [this](const QString &message) {
-        notice(message, 8000);
+    m_nativeConns.push_back(m_player->trackStartBlocked.connectScoped(m_alive.token(), [this](const std::string &message) {
+        notice(QString::fromStdString(message), 8000);
     }));
     m_nativeConns.push_back(m_extensions->extensionsChanged.connectScoped(m_alive.token(), [this]() {
         if (!m_shutdownStarted) {
@@ -485,11 +493,12 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
     }));
     auto &settings = scrobbleSettings();
     ScrobbleSessions::RetainedSettings retained;
-    if (m_deliveryPath.legacyBridge) retained = [this](const QString &key) {
-        return m_selectedHistory ? m_retainedScrobbles.value(key) : m_database->setting(key);
+    if (m_deliveryPath.legacyBridge) retained = [this](const std::string &key) {
+        return m_selectedHistory ? m_retainedScrobbles.value(QString::fromStdString(key)).toStdString()
+                                 : m_database->setting(key);
     };
     m_scrobbleSessions = std::make_unique<ScrobbleSessions>(settings, scrobbleSecrets(),
-        m_operationalScrobbles ? m_scrobbleSettingsPath : databasePath(), std::move(retained));
+        (m_operationalScrobbles ? m_scrobbleSettingsPath : databasePath()).toStdString(), std::move(retained));
     const auto vaultChanged = [this] {
         const bool unlocked = scrobbleSecrets().vaultState().unlocked;
         if (m_scrobbleVaultUnlocked != unlocked) {
@@ -501,7 +510,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
             const auto destinations = scrobbleDestinations();
             for (const auto &item : destinations.items)
                 if (m_scrobbleSessions->status(item.id).backend == ExtensionSecretBackend::Passphrase)
-                    retryScrobbleCredential(item.id);
+                    retryScrobbleCredential(QString::fromStdString(item.id));
         }
         scrobbleCredentialsChanged({});
     };
@@ -518,7 +527,11 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
                 QByteArray(raw.data(), static_cast<qsizetype>(raw.size())));
         }));
     m_extensions->setQueueBridge({
-        .currentQueue = [this]() { return m_player ? m_player->queue() : QVector<Track>{}; },
+        .currentQueue = [this]() {
+            if (!m_player) return QVector<Track>{};
+            const auto &q = m_player->queue();
+            return QVector<Track>(q.begin(), q.end());
+        },
         .beginEnqueue = [this](bool playNext) { return m_queueSession->beginExtensionEnqueue(playNext); },
     });
     m_nativeConns.push_back(m_player->playbackSessionEvent.connectScoped(
@@ -546,7 +559,8 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
         } else if (result.kind == QStringLiteral("play-next") || result.kind == QStringLiteral("enqueue")) {
             if (!m_queueSession->hasObservedLink()) m_queueSession->markQueueAsSpontaneous();
             m_queueSession->setPlaylistMirrorSuppressed(true);
-            if (result.kind == QStringLiteral("play-next")) m_player->playTracksNext(result.tracks);
+            if (result.kind == QStringLiteral("play-next"))
+                m_player->playTracksNext(std::vector<Track>(result.tracks.cbegin(), result.tracks.cend()));
             else appendIntendedTracks(result.tracks);
             m_queueSession->setPlaylistMirrorSuppressed(false);
         }
@@ -562,7 +576,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
     if (m_playbackStateKeeper) {
         m_playbackStateKeeper->setListenTracker(m_listenTracker);
     }
-    m_nativeConns.push_back(m_listenTracker->listenReached.connectScoped(m_alive.token(), [this](const Track &track, qint64 startedAtSecs) {
+    m_nativeConns.push_back(m_listenTracker->listenReached.connectScoped(m_alive.token(), [this](const Track &track, std::int64_t startedAtSecs) {
         if (m_playbackStateKeeper) {
             m_playbackStateKeeper->schedule(true);
         }
@@ -571,8 +585,9 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
         const ScrobbleDestinationSet destinations = scrobbleDestinations();
         QStringList owed;
         for (const ScrobbleDestination &destination : destinations.items) {
-            if (destination.enabled && !m_removingScrobblers.contains(destination.id)) {
-                owed << destination.id;
+            const QString destId = QString::fromStdString(destination.id);
+            if (destination.enabled && !m_removingScrobblers.contains(destId)) {
+                owed << destId;
             }
         }
         const auto accepted = [this, destinations] {
@@ -588,25 +603,28 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
         };
         if (m_selectedHistory) recordSelectedListen(track, startedAtSecs, owed, accepted);
         else {
-            const QString sessionId = m_player ? m_player->currentPlaybackSessionId() : QString{};
-            const QString connectionId = m_player ? m_player->activeSource().connectionId : QString{};
-            QString extensionId = m_player ? m_player->activeSource().extensionId : QString{};
-            if (extensionId.isEmpty() && track.hasServiceSource()) {
+            const std::string sessionId = m_player ? m_player->currentPlaybackSessionId() : std::string{};
+            const std::string connectionId = m_player ? m_player->activeSource().connectionId : std::string{};
+            std::string extensionId = m_player ? m_player->activeSource().extensionId : std::string{};
+            if (extensionId.empty() && track.hasServiceSource()) {
                 const auto route = serviceRouting()->routeTrack(track);
                 if (route.status == ServiceRouteResult::Status::Routed) extensionId = route.extensionId;
             }
-            if (extensionId.isEmpty()) {
+            if (extensionId.empty()) {
                 if (const auto ref = MediaRef::fromUri(track.path)) extensionId = ref->extensionId;
             }
-            m_historyWriter->recordListen(track, startedAtSecs, owed,
-                [this, track, sessionId, connectionId, extensionId, accepted](Async::Result<qint64> result) {
+            m_historyWriter->recordListen(track, startedAtSecs, muzaiten::jsonqt::stdListFromQStrList(owed),
+                [this, track, sessionId, connectionId, extensionId, accepted](Async::Result<std::int64_t> result) {
                     if (result.ok()) {
-                        if (!extensionId.isEmpty() && !sessionId.isEmpty() && m_extensions) {
-                            const QString listenId = QStringLiteral("legacy:%1").arg(*result.value);
+                        if (!extensionId.empty() && !sessionId.empty() && m_extensions) {
+                            const std::string listenId = "legacy:" + std::to_string(*result.value);
                             if (m_player) m_player->attachListenId(sessionId, listenId);
-                            m_extensions->correlateSessionListen(extensionId, sessionId, listenId,
-                                track.localCatalogue ? track.localCatalogue->recording : QString{},
-                                track.queueOccurrenceId, connectionId);
+                            m_extensions->correlateSessionListen(
+                                QString::fromStdString(extensionId), QString::fromStdString(sessionId),
+                                QString::fromStdString(listenId),
+                                QString::fromStdString(track.localCatalogue ? track.localCatalogue->recording : std::string{}),
+                                QString::fromStdString(track.queueOccurrenceId),
+                                QString::fromStdString(connectionId));
                         }
                         accepted();
                     }
@@ -622,49 +640,50 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
                     return;
                 }
                 auto track = ListenHistoryStore::trackSnapshot(event.track);
-                if (event.track.localCatalogue) track["recording"] = muzaiten::jsonqt::jstr(event.track.localCatalogue->recording);
-                if (event.track.localFile) track["file"] = muzaiten::jsonqt::jstr(event.track.localFile->id);
+                if (event.track.localCatalogue) track["recording"] = event.track.localCatalogue->recording;
+                if (event.track.localFile) track["file"] = event.track.localFile->id;
                 muzaiten::native::Json body{
                     {"started_at", event.startedAtSecs},
                     {"ended_at", event.endedAtSecs},
                     {"played_ms", event.playedMs},
                     {"duration_ms", event.durationMs},
                     {"completion", event.completion < 0 ? muzaiten::native::Json(nullptr) : muzaiten::native::Json(event.completion)},
-                    {"outcome", muzaiten::jsonqt::jstr(event.outcome)},
+                    {"outcome", event.outcome},
                     {"user_initiated", event.userInitiated},
-                    {"source", muzaiten::jsonqt::jstr(event.source)},
-                    {"shuffle_mode", muzaiten::jsonqt::jstr(event.shuffleMode)},
-                    {"previous", muzaiten::jsonqt::jstr(event.previousTrackPath)},
-                    {"previous_recording", muzaiten::jsonqt::jstr(event.previousRecording)},
-                    {"session_id", muzaiten::jsonqt::jstr(event.sessionId)},
+                    {"source", event.source},
+                    {"shuffle_mode", event.shuffleMode},
+                    {"previous", event.previousTrackPath},
+                    {"previous_recording", event.previousRecording},
+                    {"session_id", event.sessionId},
                     {"track", std::move(track)},
                 };
                 if (recordSelectedHistoryEvent("play-event/1", body)) {
-                    const QString projPath = muzaiten::projections::historyAffinityProjectionPath(*m_selectedHistory);
+                    const std::string projPath = muzaiten::projections::historyAffinityProjectionPath(*m_selectedHistory);
                     if (const auto delta = muzaiten::projections::HistoryAffinityRegistry::deltaFor(projPath)) {
-                        const QByteArray pathUtf8 = event.track.path.toUtf8();
-                        const QByteArray fileUtf8 = event.track.localFile ? event.track.localFile->id.toUtf8() : QByteArray{};
-                        const QByteArray recUtf8 = event.track.localCatalogue
-                            ? (!event.track.localCatalogue->canonicalRecording.isEmpty()
-                                  ? event.track.localCatalogue->canonicalRecording.toUtf8()
-                                  : event.track.localCatalogue->recording.toUtf8())
-                            : QByteArray{};
+                        const std::string_view pathUtf8 = event.track.path;
+                        const std::string_view fileUtf8 = event.track.localFile
+                            ? std::string_view(event.track.localFile->id) : std::string_view{};
+                        const std::string_view recUtf8 = event.track.localCatalogue
+                            ? (!event.track.localCatalogue->canonicalRecording.empty()
+                                  ? std::string_view(event.track.localCatalogue->canonicalRecording)
+                                  : std::string_view(event.track.localCatalogue->recording))
+                            : std::string_view{};
                         delta->recordPlay(
-                            std::string_view(pathUtf8.constData(), static_cast<std::size_t>(pathUtf8.size())),
-                            std::string_view(fileUtf8.constData(), static_cast<std::size_t>(fileUtf8.size())),
-                            std::string_view(recUtf8.constData(), static_cast<std::size_t>(recUtf8.size())),
+                            pathUtf8,
+                            fileUtf8,
+                            recUtf8,
                             event.startedAtSecs,
-                            event.outcome == QLatin1String("finished"),
+                            event.outcome == "finished",
                             WeightLearnerData::isEarlySkip(event.outcome, event.playedMs, event.durationMs));
                     }
                 }
             }));
     // Seed the recorder with the current shuffle mode and keep it in sync so the
     // value at each track start is stamped into that track's play event.
-    m_playEventRecorder->setShuffleMode(shuffleModeToString(m_player->shuffleMode()));
+    m_playEventRecorder->setShuffleMode(shuffleModeToString(m_player->shuffleMode()).toStdString());
     const auto alive = m_alive.token();
     m_nativeConns.push_back(m_player->shuffleModeChanged.connectScoped(alive, [this](ShuffleMode mode) {
-        m_playEventRecorder->setShuffleMode(shuffleModeToString(mode));
+        m_playEventRecorder->setShuffleMode(shuffleModeToString(mode).toStdString());
         syncRadioShuffleSession();
     }));
     m_nativeConns.push_back(m_player->currentIndexChanged.connectScoped(alive, [this](int, bool userInitiated) {
@@ -690,7 +709,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
         m_nextTransitionIsNavigation = true;
     }));
     m_nativeConns.push_back(m_player->aboutToInjectLibraryTrack.connectScoped(alive, [this](const Track &track) {
-        m_injectedOccurrence = track.queueOccurrenceId;
+        m_injectedOccurrence = QString::fromStdString(track.queueOccurrenceId);
     }));
     m_nativeConns.push_back(m_player->trackFinished.connectScoped(alive, [this](const Track &track) {
         if (m_playEventRecorder) m_playEventRecorder->trackFinishedNaturally(track);
@@ -713,13 +732,13 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
         auto *worker = m_scrobbleBackfill;
         const auto workerAlive = worker->aliveToken();
         m_scrobbleBackfill->selectHistory(m_deliveryPath,
-            [this, mainLoop, alive, worker, workerAlive](QString account, auto rows, auto reply) {
+            [this, mainLoop, alive, worker, workerAlive](std::string account, auto rows, auto reply) {
                 if (!alive.alive()) return;
                 muzaiten::native::postGuarded(*mainLoop, alive,
                     [this, worker, workerAlive, account = std::move(account), rows = std::move(rows),
                      reply = std::move(reply)]() mutable {
-                        publishBackfillPage(account, std::move(rows),
-                            [worker, workerAlive, reply = std::move(reply)](int count, QString error) {
+                        publishBackfillPage(std::move(account), std::move(rows),
+                            [worker, workerAlive, reply = std::move(reply)](int count, std::string error) {
                                 if (workerAlive.alive()) {
                                     worker->post([reply, count, error = std::move(error)]() {
                                         reply(count, error);
@@ -730,9 +749,9 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
             });
     }
     m_nativeConns.push_back(m_scrobbleBackfill->progress.connectScoped(alive,
-            [this, mainLoop, alive](const QString &source, int processed, int inserted, qint64 reachedTs, qint64 total) {
+            [this, mainLoop, alive](const std::string &source, int processed, int inserted, std::int64_t reachedTs, std::int64_t total) {
                 muzaiten::native::postGuarded(*mainLoop, alive, [this, source, processed, inserted, reachedTs, total]() {
-                    m_backfillStatus.service = source;
+                    m_backfillStatus.service = QString::fromStdString(source);
                     m_backfillStatus.running = true;
                     m_backfillStatus.processed = processed;
                     m_backfillStatus.inserted = inserted;
@@ -746,42 +765,44 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
                         if (history) m_backfillStatus.storedTotal = static_cast<int>(history->importedListenCount().value_or(0));
                     }
                     muzaiten::native::logInfof("scrobble-backfill[%s]: processed %d, stored %d this run (%d total)",
-                          qPrintable(source), processed, inserted, m_backfillStatus.storedTotal);
+                          source.c_str(), processed, inserted, m_backfillStatus.storedTotal);
                     backfillStatusChanged();
                 });
             }));
     m_nativeConns.push_back(m_scrobbleBackfill->finished.connectScoped(alive,
-            [this, mainLoop, alive](const QString &source, int processed, int inserted, qint64 total, const QString &message) {
+            [this, mainLoop, alive](const std::string &source, int processed, int inserted, std::int64_t total, const std::string &message) {
                 muzaiten::native::postGuarded(*mainLoop, alive, [this, source, processed, inserted, total, message]() {
                     m_backfillRunning = false;
-                    m_backfillStatus.service = source;
+                    m_backfillStatus.service = QString::fromStdString(source);
                     m_backfillStatus.running = false;
                     m_backfillStatus.processed = processed;
                     m_backfillStatus.inserted = inserted;
                     m_backfillStatus.totalListens = total;
-                    m_backfillStatus.lastMessage = message;
+                    m_backfillStatus.lastMessage = QString::fromStdString(message);
                     muzaiten::native::logInfof("scrobble-backfill[%s]: done: %s (processed %d, stored %d)",
-                          qPrintable(source), qPrintable(message), processed, inserted);
+                          source.c_str(), message.c_str(), processed, inserted);
                     backfillStatusChanged();
                     const auto lb = ScrobbleDestinationConfig::listenBrainzId();
                     if (std::exchange(m_backfillResumePending, false)
-                        && !m_shutdownStarted && !m_scrobbleSessions->busy(lb) && !m_removingScrobblers.contains(lb)) {
+                        && !m_shutdownStarted && !m_scrobbleSessions->busy(lb)
+                        && !m_removingScrobblers.contains(QString::fromStdString(lb))) {
                         maybeAutoResumeListenBrainzBackfill();
                     }
                 });
             }));
     m_nativeConns.push_back(m_scrobbleBackfill->failed.connectScoped(alive,
-            [this, mainLoop, alive](const QString &source, const QString &message) {
+            [this, mainLoop, alive](const std::string &source, const std::string &message) {
                 muzaiten::native::postGuarded(*mainLoop, alive, [this, source, message]() {
                     m_backfillRunning = false;
-                    m_backfillStatus.service = source;
+                    m_backfillStatus.service = QString::fromStdString(source);
                     m_backfillStatus.running = false;
-                    m_backfillStatus.lastMessage = message;
-                    muzaiten::native::logWarnf("scrobble-backfill[%s]: failed: %s", qPrintable(source), qPrintable(message));
+                    m_backfillStatus.lastMessage = QString::fromStdString(message);
+                    muzaiten::native::logWarnf("scrobble-backfill[%s]: failed: %s", source.c_str(), message.c_str());
                     backfillStatusChanged();
                     const auto lb = ScrobbleDestinationConfig::listenBrainzId();
                     if (std::exchange(m_backfillResumePending, false)) {
-                        if (!m_shutdownStarted && !m_scrobbleSessions->busy(lb) && !m_removingScrobblers.contains(lb)) {
+                        if (!m_shutdownStarted && !m_scrobbleSessions->busy(lb)
+                            && !m_removingScrobblers.contains(QString::fromStdString(lb))) {
                             maybeAutoResumeListenBrainzBackfill();
                         }
                         return;
@@ -790,8 +811,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
                     // are flaky) heals itself: try again later, exactly like the
                     // startup auto-resume. Explicit cancel is respected because
                     // maybeAutoResume re-checks the canceled flag when it fires.
-                    if (source == ListenHistoryStore::ListenBrainz
-                        && message != QLatin1String("aborted")) {
+                    if (source == ListenHistoryStore::ListenBrainz && message != "aborted") {
                         muzaiten::native::logInfof("scrobble-backfill[listenbrainz]: will retry in 10 minutes");
                         m_loop->scheduleAfter(std::chrono::minutes(10),
                             [this, tok = m_alive.token()]() { if (tok) maybeAutoResumeListenBrainzBackfill(); });
@@ -814,15 +834,15 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
     setupMprisWiring();
     setupScrobbleWiring();
     m_nativeConns.push_back(m_lastFmScrobbler->authenticationUrlReady.connectScoped(alive,
-            [this, mainLoop, alive](quint64 attempt, const QString &url) {
-                muzaiten::native::postGuarded(*mainLoop, alive, [this, attempt, url]() {
+            [this, mainLoop, alive](std::uint64_t attempt, const std::string &url) {
+                muzaiten::native::postGuarded(*mainLoop, alive, [this, attempt, url = QString::fromStdString(url)]() {
                     if (attempt == m_lastFmAuthAttempt && m_lastFmAuthPermit && scrobbleCurrent(m_lastFmAuthPermit))
                         lastFmAuthenticationUrlReady(url);
                 });
             }));
     m_nativeConns.push_back(m_lastFmScrobbler->authenticationFailed.connectScoped(alive,
-            [this, mainLoop, alive](quint64 attempt, const QString &message) {
-                muzaiten::native::postGuarded(*mainLoop, alive, [this, attempt, message]() {
+            [this, mainLoop, alive](std::uint64_t attempt, const std::string &message) {
+                muzaiten::native::postGuarded(*mainLoop, alive, [this, attempt, message = QString::fromStdString(message)]() {
                     if (attempt == m_lastFmAuthAttempt && m_lastFmAuthPermit && scrobbleCurrent(m_lastFmAuthPermit)) {
                         m_lastFmAuthPermit.reset();
                         lastFmAuthenticationFailed(message);
@@ -830,48 +850,52 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
                 });
             }));
     m_nativeConns.push_back(m_lastFmScrobbler->authenticationSucceeded.connectScoped(alive,
-            [this, mainLoop, alive](quint64 attempt, const QString &username, const QString &sessionKey) {
+            [this, mainLoop, alive](std::uint64_t attempt, const std::string &username, const std::string &sessionKey) {
                 muzaiten::native::postGuarded(*mainLoop, alive, [this, attempt, username, sessionKey]() {
                     if (attempt != m_lastFmAuthAttempt || !m_lastFmAuthPermit || !scrobbleCurrent(m_lastFmAuthPermit)) return;
                     const auto id = ScrobbleDestinationConfig::lastFmId();
+                    const QString idQ = QString::fromStdString(id);
+                    const QString userQ = QString::fromStdString(username);
                     m_scrobbleSessions->store(id, m_lastFmAuthBackend, ScrobbleSessions::secret(sessionKey),
-                        [this, id, username, attempt](ScrobbleSessions::Result result) {
+                        [this, id, idQ, username, userQ, attempt](ScrobbleSessions::Result result) {
                         if (attempt != m_lastFmAuthAttempt) return;
                         m_lastFmAuthPermit.reset();
                         if (result != ScrobbleSessions::Result::Ok) {
                             lastFmAuthenticationFailed(QStringLiteral("Could not save the Last.fm session. Check its credential storage."));
-                            scrobbleCredentialsChanged(id);
+                            scrobbleCredentialsChanged(idQ);
                             return;
                         }
-                        scrobbleSettings().setSetting(QStringLiteral("lastfm.username"), username);
+                        scrobbleSettings().setSetting("lastfm.username", username);
                         auto destinations = scrobbleDestinations();
                         destinations.setEnabled(id, true);
-                        invalidateScrobbleDestination(id);
+                        invalidateScrobbleDestination(idQ);
                         if (m_configuredScrobblers.find(id) && m_configuredScrobblers.find(id)->enabled)
                             configureScrobbleDestination(*m_configuredScrobblers.find(id));
                         else setScrobbleDestinations(destinations);
-                        scrobbleCredentialsChanged(id);
-                        lastFmAuthenticationSucceeded(username);
+                        scrobbleCredentialsChanged(idQ);
+                        lastFmAuthenticationSucceeded(userQ);
                     }, m_lastFmAuthPermit, username);
                 });
             }));
     m_nativeConns.push_back(m_lastFmScrobbler->disabledAfterFailures.connectScoped(alive,
-            [this, mainLoop, alive](const QString &message) {
-                muzaiten::native::postGuarded(*mainLoop, alive, [this, message]() {
+            [this, mainLoop, alive](const std::string &message) {
+                muzaiten::native::postGuarded(*mainLoop, alive, [this, message = QString::fromStdString(message)]() {
+                    const auto id = ScrobbleDestinationConfig::lastFmId();
                     auto destinations = scrobbleDestinations();
-                    destinations.setEnabled(ScrobbleDestinationConfig::lastFmId(), false);
+                    destinations.setEnabled(id, false);
                     setScrobbleDestinations(destinations);
                     notice(message, 10000);
-                    scrobbleDestinationDisabled(ScrobbleDestinationConfig::lastFmId(), message);
+                    scrobbleDestinationDisabled(QString::fromStdString(id), message);
                 });
             }));
     m_nativeConns.push_back(m_listenBrainzHub->disabledAfterFailures.connectScoped(alive,
-            [this](const QString &destination, const QString &message) {
+            [this](const std::string &destination, const std::string &message) {
                 auto destinations = scrobbleDestinations();
                 destinations.setEnabled(destination, false);
                 setScrobbleDestinations(destinations);
-                notice(message, 10000);
-                scrobbleDestinationDisabled(destination, message);
+                const QString msgQ = QString::fromStdString(message);
+                notice(msgQ, 10000);
+                scrobbleDestinationDisabled(QString::fromStdString(destination), msgQ);
             }));
     if (!selected) {
         m_extensions->startReportStorage();
@@ -899,12 +923,15 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend,
 
 void AppCore::restoreQueueSession()
 {
-    if (m_catalogueOwner) m_queueSession->setCoreSourceDirectories(m_database->scanRoots());
+    if (m_catalogueOwner) {
+        const auto roots = m_database->scanRoots();
+        m_queueSession->setCoreSourceDirectories(QVector<ScanRoot>(roots.begin(), roots.end()));
+    }
     StartupTiming::mark("queue_restore_start");
     if (!m_queueSession->loadQueueState()) return;
     restorePlaybackModes();
     if (m_player->queueIndex() >= 0) {
-        m_player->presentTrack(m_player->queue().at(m_player->queueIndex()));
+        m_player->presentTrack(m_player->queue()[static_cast<std::size_t>(m_player->queueIndex())]);
         m_player->armBootPrefetchForRestoredCurrent();
     }
     if (!m_demo) {
@@ -1242,12 +1269,12 @@ void AppCore::startLegacyIdentityReconciliation(int retriesLeft)
     updateRecoveryBulkActivity();
     std::vector<std::string> roots;
     const auto enabled = m_database->enabledLibraryRoots();
-    roots.reserve(static_cast<std::size_t>(enabled.size()));
+    roots.reserve(enabled.size());
     QStringList rootKeys;
-    rootKeys.reserve(enabled.size());
+    rootKeys.reserve(static_cast<qsizetype>(enabled.size()));
     for (const auto &root : enabled) {
-        roots.push_back(root.path.toStdString());
-        rootKeys.push_back(root.path);
+        roots.push_back(root.path);
+        rootKeys.push_back(QString::fromStdString(root.path));
     }
     std::ranges::sort(roots);
     const auto dup = std::ranges::unique(roots);
@@ -1255,15 +1282,15 @@ void AppCore::startLegacyIdentityReconciliation(int retriesLeft)
     rootKeys.sort();
     rootKeys.removeDuplicates();
 
-    QString cleanStamp;
+    std::string cleanStamp;
     if (m_state) {
         if (const auto cut = m_catalogueOwner->currentCut()) {
             const auto corePath = m_selectedHistory->corePath();
             cleanStamp = QStringLiteral("%1|%2|%3").arg(
                 QString::fromStdString(corePath.generationId().text()),
                 QString::number(cut->coreFrontier),
-                rootKeys.join(QLatin1Char('\x1f')));
-            if (m_state->setting(QStringLiteral("startup.legacyIdentityCleanStamp")) == cleanStamp) {
+                rootKeys.join(QLatin1Char('\x1f'))).toStdString();
+            if (m_state->setting("startup.legacyIdentityCleanStamp") == cleanStamp) {
                 finishLegacyIdentityReconciliation();
                 return;
             }
@@ -1292,8 +1319,8 @@ void AppCore::startLegacyIdentityReconciliation(int retriesLeft)
                 || !*result || (*result)->links.empty()) {
                 if (!m_shutdownStarted && m_libraryRootsUpdateDepth == 0
                     && !cancel->load(std::memory_order_acquire) && *result && (*result)->links.empty()
-                    && m_state && !cleanStamp.isEmpty()) {
-                    m_state->setSetting(QStringLiteral("startup.legacyIdentityCleanStamp"), cleanStamp);
+                    && m_state && !cleanStamp.empty()) {
+                    m_state->setSetting("startup.legacyIdentityCleanStamp", cleanStamp);
                 }
                 finishLegacyIdentityReconciliation();
                 return;
@@ -1323,7 +1350,7 @@ void AppCore::submitLegacyIdentityReconciliationChunk(std::shared_ptr<LegacyIden
     const auto enabled = m_database->enabledLibraryRoots();
     currentRoots.reserve(static_cast<std::size_t>(enabled.size()));
     for (const auto &root : enabled)
-        currentRoots.push_back(root.path.toStdString());
+        currentRoots.push_back(root.path);
     std::ranges::sort(currentRoots);
     const auto dup = std::ranges::unique(currentRoots);
     currentRoots.erase(dup.begin(), dup.end());
@@ -1440,8 +1467,8 @@ void AppCore::notifyCorePlaylistsChanged()
 
 void AppCore::initializeScrobbleDelivery()
 {
-    const auto generation = m_selectedHistory
-        ? QString::fromStdString(m_selectedHistory->corePath().generationId().text()) : QString();
+    const std::string generation = m_selectedHistory
+        ? m_selectedHistory->corePath().generationId().text() : std::string();
     try {
         if (const auto bridge = m_stores.legacyContinuityProfile()) {
             const QString bridgeState = QString::fromStdString(bridge->state);
@@ -1458,12 +1485,12 @@ void AppCore::initializeScrobbleDelivery()
             const QString filePath = QString::fromStdString(file.path());
             const ScrobbleDeliveryStore ledger({file, ScrobbleDeliveryStore::legacyGeneration});
             if (!ledger.isOpen())
-                StartupStorage::fail(QStringLiteral("scrobble delivery"), filePath, ledger.lastError());
-            const auto original = ledger.metaValue(QStringLiteral("source"));
-            if (original.isEmpty())
+                StartupStorage::fail(QStringLiteral("scrobble delivery"), filePath, QString::fromStdString(ledger.lastError()));
+            const auto original = ledger.metaValue("source");
+            if (original.empty())
                 StartupStorage::fail(QStringLiteral("scrobble delivery"), filePath,
                     QStringLiteral("The delivery ledger has no verified legacy source"));
-            if (!m_stores.matchesLegacySourceIdentity(original.toStdString()))
+            if (!m_stores.matchesLegacySourceIdentity(original))
                 StartupStorage::fail(QStringLiteral("scrobble delivery"), filePath,
                     QStringLiteral("The legacy installation does not own this delivery ledger"));
             m_deliveryPath = {file, generation, true};
@@ -1475,19 +1502,20 @@ void AppCore::initializeScrobbleDelivery()
                 // On ordinary adopted profiles, ExtensionHost runs on home and owns the
                 // shared ExtensionSecrets instance; only isolated roots need a separate one.
                 if (!home.root.empty()) {
-                    const QString state = QString::fromStdString(AppPaths::stateDir(home, false));
-                    const QString data = joinPath(QString::fromStdString(AppPaths::dataDir(home, false)), QStringLiteral("extensions-data"));
+                    const std::string state = AppPaths::stateDir(home, false);
+                    const std::string data = joinPath(QString::fromStdString(AppPaths::dataDir(home, false)),
+                                                      QStringLiteral("extensions-data")).toStdString();
                     m_bridgeSecrets = std::make_unique<ExtensionSecrets>(
-                        QStringList{QString::fromStdString(home.root), QString::fromStdString(home.config), state, data},
+                        std::vector<std::string>{home.root, home.config, state, data},
                         state, ExtensionSecretBackend::Keyring);
                 }
             } else {
                 m_scrobbleSettingsPath = joinPath(bridgeData, QStringLiteral("library.sqlite"));
                 m_operationalScrobbles = std::make_unique<Database>(
-                    QStringLiteral("shared-scrobble-routes-%1").arg(QString::fromStdString(muzaiten::native::randomHex(16))));
-                if (!m_operationalScrobbles->open(m_scrobbleSettingsPath))
+                    "shared-scrobble-routes-" + muzaiten::native::randomHex(16));
+                if (!m_operationalScrobbles->open(m_scrobbleSettingsPath.toStdString()))
                     StartupStorage::fail(QStringLiteral("scrobble routes"),
-                        m_scrobbleSettingsPath, m_operationalScrobbles->lastError());
+                        m_scrobbleSettingsPath, QString::fromStdString(m_operationalScrobbles->lastError()));
             }
         }
     } catch (const StoreGeneration::Refusal &failure) {
@@ -1497,7 +1525,8 @@ void AppCore::initializeScrobbleDelivery()
     if (m_deliveryPath.isEmpty()) m_deliveryPath = {m_stores.scrobbleDelivery(), generation};
     m_delivery = std::make_unique<ScrobbleDeliveryStore>(m_deliveryPath);
     if (!m_delivery->isOpen())
-        StartupStorage::fail(QStringLiteral("scrobble delivery"), QString::fromStdString(m_deliveryPath.file.path()), m_delivery->lastError());
+        StartupStorage::fail(QStringLiteral("scrobble delivery"), QString::fromStdString(m_deliveryPath.file.path()),
+                             QString::fromStdString(m_delivery->lastError()));
 }
 
 Database &AppCore::scrobbleSettings() const
@@ -1515,10 +1544,11 @@ QString AppCore::scrobbleApplicationSetting(const QString &key) const
     if (key != QLatin1String("lastfm.apiKey") && key != QLatin1String("lastfm.sharedSecret")) {
         return {};
     }
-    const auto configured = scrobbleSettings().setting(key);
-    if (!configured.isEmpty()) return configured;
+    const std::string keyStd = key.toStdString();
+    const auto configured = scrobbleSettings().setting(keyStd);
+    if (!configured.empty()) return QString::fromStdString(configured);
     if (m_deliveryPath.legacyBridge && m_selectedHistory) return m_retainedScrobbles.value(key);
-    return m_operationalScrobbles ? m_database->setting(key) : QString();
+    return m_operationalScrobbles ? QString::fromStdString(m_database->setting(keyStd)) : QString();
 }
 
 QPair<QString, QString> AppCore::resolvedLastFmCredentials() const
@@ -1536,21 +1566,21 @@ QPair<QString, QString> AppCore::resolvedLastFmCredentials() const
 
 void AppCore::setScrobbleOffline(bool offline)
 {
-    scrobbleSettings().setSetting(QStringLiteral("scrobble.offline"), offline ? QStringLiteral("true") : QStringLiteral("false"));
+    scrobbleSettings().setSetting("scrobble.offline", offline ? "true" : "false");
     reconfigureScrobblers();
 }
 
 ScrobbleDestinationSet AppCore::scrobbleDestinations() const
 {
     return ScrobbleDestinationConfig::load(
-        [this](const QString &key) { return scrobbleSettings().setting(key); });
+        [this](const std::string &key) { return scrobbleSettings().setting(key); });
 }
 
 void AppCore::sweepOrphanScrobbleTokens()
 {
     Database &settings = scrobbleSettings();
-    const QString document = settings.setting(ScrobbleDestinationConfig::documentSettingKey());
-    const auto parsed = muzaiten::jsonqt::parseJsonObject(document.toUtf8());
+    const std::string document = settings.setting(ScrobbleDestinationConfig::documentSettingKey());
+    const auto parsed = muzaiten::jsonqt::parseJsonObject(QByteArray::fromStdString(document));
     // Only a parseable destinations document is authoritative about which
     // custom token rows lack an owner; missing or malformed JSON preserves
     // existing token rows so manual recovery stays possible.
@@ -1560,10 +1590,10 @@ void AppCore::sweepOrphanScrobbleTokens()
         return;
     }
     const ScrobbleDestinationSet loaded = ScrobbleDestinationConfig::fromJson(document);
-    const QStringList tokenKeys = settings.settingKeys(ScrobbleDestinationConfig::customTokenSettingPrefix());
-    for (const QString &key : ScrobbleDestinationConfig::orphanTokenKeys(tokenKeys, loaded)) {
+    const auto tokenKeys = settings.settingKeys(ScrobbleDestinationConfig::customTokenSettingPrefix());
+    for (const std::string &key : ScrobbleDestinationConfig::orphanTokenKeys(tokenKeys, loaded)) {
         if (!settings.removeSetting(key)) {
-            muzaiten::native::logWarnf("AppCore: failed to remove orphan scrobble token setting: %s", qPrintable(key));
+            muzaiten::native::logWarnf("AppCore: failed to remove orphan scrobble token setting: %s", key.c_str());
         }
     }
 }
@@ -1571,19 +1601,19 @@ void AppCore::sweepOrphanScrobbleTokens()
 void AppCore::setScrobbleDestinations(const ScrobbleDestinationSet &destinations)
 {
     ScrobbleDestinationConfig::save(
-        [this](const QString &key, const QString &value) { scrobbleSettings().setSetting(key, value); },
+        [this](const std::string &key, const std::string &value) { scrobbleSettings().setSetting(key, value); },
         destinations);
     reconfigureScrobblers();
 }
 
 void AppCore::saveScrobbleDestination(const ScrobbleDestination &destination, bool newDestination)
 {
-    if (m_removingScrobblers.contains(destination.id)) return;
+    if (m_removingScrobblers.contains(QString::fromStdString(destination.id))) return;
     auto destinations = scrobbleDestinations();
     auto found = std::ranges::find(destinations.items, destination.id, &ScrobbleDestination::id);
     if (found == destinations.items.end()) {
         if (!newDestination) return;
-        destinations.items.append(destination);
+        destinations.items.push_back(destination);
     } else {
         *found = destination;
     }
@@ -1594,42 +1624,43 @@ void AppCore::removeScrobbleDestination(const QString &id)
 {
     using Stage = ScrobbleRemovalStatus::Stage;
     using Result = ScrobbleSessions::Result;
-    if (m_shutdownStarted || !ScrobbleDestinationConfig::isCustomId(id) || m_removingScrobblers.contains(id)) return;
-    if (!scrobbleDestinations().find(id)) {
+    const std::string idStd = id.toStdString();
+    if (m_shutdownStarted || !ScrobbleDestinationConfig::isCustomId(idStd) || m_removingScrobblers.contains(id)) return;
+    if (!scrobbleDestinations().find(idStd)) {
         scrobbleRemovalChanged(id, {Stage::Removed});
         return;
     }
 
     m_removingScrobblers.insert(id);
     scrobbleRemovalChanged(id, {Stage::Removing});
-    const auto finish = [this, id](ScrobbleRemovalStatus status, bool syncDisconnected = false) {
+    const auto finish = [this, id, idStd](ScrobbleRemovalStatus status, bool syncDisconnected = false) {
         m_removingScrobblers.remove(id);
         if (syncDisconnected) {
-            if (const auto *destination = m_configuredScrobblers.find(id)) {
+            if (const auto *destination = m_configuredScrobblers.find(idStd)) {
                 configureScrobbleDestination(*destination, /*preserveSameRouteInFlight=*/false);
             }
         }
         scrobbleRemovalChanged(id, status);
     };
-    disconnectScrobbleCredential(id, [this, id, finish](Result result) {
+    disconnectScrobbleCredential(id, [this, id, idStd, finish](Result result) {
         if (result != Result::Ok) {
             finish({Stage::CredentialFailed, result});
             restoreScrobblePermit(id);
             return;
         }
-        const auto remove = [this, id, finish](bool cleaned) {
+        const auto remove = [this, idStd, finish](bool cleaned) {
             if (!cleaned) {
                 finish({Stage::HistoryFailed}, /*syncDisconnected=*/true);
                 return;
             }
             auto destinations = scrobbleDestinations();
-            const auto *current = destinations.find(id);
+            const auto *current = destinations.find(idStd);
             if (!current) {
                 finish({Stage::Removed});
                 return;
             }
             const auto removed = *current;
-            destinations.items.removeAll(removed);
+            std::erase(destinations.items, removed);
             const auto key = ScrobbleDestinationConfig::documentSettingKey();
             if (!scrobbleSettings().setSetting(key, ScrobbleDestinationConfig::toJson(destinations))) {
                 finish({Stage::ConfigurationFailed}, /*syncDisconnected=*/true);
@@ -1640,7 +1671,7 @@ void AppCore::removeScrobbleDestination(const QString &id)
                 if (!saved) {
                     auto latest = scrobbleDestinations();
                     // Keep a retryable, disconnected row and retain other edits.
-                    latest.items.append(removed);
+                    latest.items.push_back(removed);
                     scrobbleSettings().setSetting(key, ScrobbleDestinationConfig::toJson(latest));
                     reconfigureScrobblers();
                 }
@@ -1648,11 +1679,11 @@ void AppCore::removeScrobbleDestination(const QString &id)
             });
         };
         if (m_delivery) {
-            remove(m_delivery->forgetDestination(id) >= 0);
+            remove(m_delivery->forgetDestination(idStd) >= 0);
         } else {
             // Legacy barriers order removal behind already accepted listens.
-            m_historyWriter->write([id](ListenHistoryStore &store) { return store.forgetDestination(id); },
-                [remove](Async::Result<qint64> cleaned) { remove(cleaned.ok()); });
+            m_historyWriter->write([idStd](ListenHistoryStore &store) { return store.forgetDestination(idStd); },
+                [remove](Async::Result<std::int64_t> cleaned) { remove(cleaned.ok()); });
         }
     });
 }
@@ -1660,14 +1691,15 @@ void AppCore::removeScrobbleDestination(const QString &id)
 void AppCore::retireScrobbleInFlight(const QString &id)
 {
     if (m_shutdownStarted) return;
-    if (id == ScrobbleDestinationConfig::lastFmId()) {
+    const std::string idStd = id.toStdString();
+    if (idStd == ScrobbleDestinationConfig::lastFmId()) {
         if (m_lastFmScrobbler) {
             m_lastFmScrobbler->post([w = m_lastFmScrobbler]() { w->retireInFlight(); });
         }
         return;
     }
     if (m_listenBrainzHub) {
-        m_listenBrainzHub->retireInFlight(id);
+        m_listenBrainzHub->retireInFlight(idStd);
     }
 }
 
@@ -1698,9 +1730,10 @@ void AppCore::invalidateAllScrobbleUploadPermits()
 void AppCore::invalidateScrobbleDestination(const QString &id)
 {
     invalidateScrobbleUploadPermit(id);
-    m_scrobbleSessions->invalidate(id);
-    if (id == ScrobbleDestinationConfig::listenBrainzId()
-        && m_backfillStatus.service == ListenHistoryStore::ListenBrainz && m_backfillRunning) {
+    const std::string idStd = id.toStdString();
+    m_scrobbleSessions->invalidate(idStd);
+    if (idStd == ScrobbleDestinationConfig::listenBrainzId()
+        && m_backfillStatus.service.toStdString() == ListenHistoryStore::ListenBrainz && m_backfillRunning) {
         if (m_scrobbleBackfill) m_scrobbleBackfill->post([w = m_scrobbleBackfill]() { w->abort(); });
     }
 }
@@ -1720,7 +1753,7 @@ void AppCore::reconfigureScrobblers()
 
     for (const auto &old : previous.items) {
         if (m_configuredScrobblers.find(old.id)) continue;
-        invalidateScrobbleDestination(old.id);
+        invalidateScrobbleDestination(QString::fromStdString(old.id));
         m_listenBrainzHub->removeDestination(old.id);
     }
     for (const auto &destination : m_configuredScrobblers.items) {
@@ -1728,9 +1761,10 @@ void AppCore::reconfigureScrobblers()
         const bool applicationChanged = old && destination.type == ScrobbleDestination::Type::LastFm && appCredentialsChanged;
         const bool addressChanged = old && old->apiRoot != destination.apiRoot;
         const bool paused = old && old->enabled && previousUploadAllowed && (!destination.enabled || !uploadAllowed);
+        const QString destIdQ = QString::fromStdString(destination.id);
         if (applicationChanged && m_lastFmAuthPermit) cancelLastFmAuthentication();
-        if (addressChanged || applicationChanged) invalidateScrobbleDestination(destination.id);
-        else if (paused) invalidateScrobbleUploadPermit(destination.id);
+        if (addressChanged || applicationChanged) invalidateScrobbleDestination(destIdQ);
+        else if (paused) invalidateScrobbleUploadPermit(destIdQ);
         if (!old || offlineChanged || applicationChanged || *old != destination) {
             configureScrobbleDestination(destination, /*preserveSameRouteInFlight=*/!addressChanged && !applicationChanged);
         }
@@ -1740,13 +1774,14 @@ void AppCore::reconfigureScrobblers()
 void AppCore::configureScrobbleDestination(const ScrobbleDestination &destination, bool preserveSameRouteInFlight)
 {
     if (m_shutdownStarted) return;
+    const QString destIdQ = QString::fromStdString(destination.id);
     if (!preserveSameRouteInFlight) {
-        retireScrobbleInFlight(destination.id);
+        retireScrobbleInFlight(destIdQ);
     }
-    if (m_removingScrobblers.contains(destination.id)) return;
+    if (m_removingScrobblers.contains(destIdQ)) return;
     const auto sessionPermit = m_scrobbleSessions->epoch(destination.id);
-    const auto uploadPermit = scrobbleUploadPermit(destination.id);
-    const auto configured = [this, destination, sessionPermit, uploadPermit, preserveSameRouteInFlight](ScrobbleSessions::Result result, QByteArrayView value) {
+    const auto uploadPermit = scrobbleUploadPermit(destIdQ);
+    const auto configured = [this, destination, sessionPermit, uploadPermit, preserveSameRouteInFlight](ScrobbleSessions::Result result, std::string_view value) {
         const auto *active = m_configuredScrobblers.find(destination.id);
         if (!scrobbleCurrent(sessionPermit) || !scrobbleCurrent(uploadPermit)
             || m_shutdownStarted || !active || *active != destination) return;
@@ -1756,7 +1791,7 @@ void AppCore::configureScrobbleDestination(const ScrobbleDestination &destinatio
         const bool credentialPending = result != ScrobbleSessions::Result::Ok
             && result != ScrobbleSessions::Result::Missing
             && !m_scrobbleSessions->hasConfirmedPendingDisconnect(destination.id);
-        const auto token = result == ScrobbleSessions::Result::Ok ? QString::fromUtf8(value) : QString();
+        const std::string token = result == ScrobbleSessions::Result::Ok ? std::string(value) : std::string();
         const auto current = m_player->currentTrack();
         const bool playing = m_playback->state() == PlaybackBackend::State::Playing;
         const auto history = legacyHistoryFile();
@@ -1765,20 +1800,22 @@ void AppCore::configureScrobbleDestination(const ScrobbleDestination &destinatio
             auto *worker = m_lastFmScrobbler;
             worker->post(
                 [worker, permit = uploadPermit, enabled = destination.enabled, online = m_scrobbleUploadsAllowed,
-                 credentials = m_lastFmAppCredentials, token, history, delivery, current, playing,
+                 apiKey = m_lastFmAppCredentials.first.toStdString(),
+                 apiSecret = m_lastFmAppCredentials.second.toStdString(),
+                 token, history, delivery, current, playing,
                  preserveSameRouteInFlight, credentialPending]() {
                 if (!scrobbleCurrent(permit)) {
                     if (!preserveSameRouteInFlight) worker->retireInFlight();
                     return;
                 }
-                worker->configureWithPermit(permit, enabled, online, credentials.first, credentials.second, token,
+                worker->configureWithPermit(permit, enabled, online, apiKey, apiSecret, token,
                                             history, delivery, preserveSameRouteInFlight, credentialPending);
-                if (!current.path.isEmpty()) worker->adoptCurrentTrack(current, playing);
+                if (!current.path.empty()) worker->adoptCurrentTrack(current, playing);
             });
         } else {
             m_listenBrainzHub->configureDestination(destination, m_scrobbleUploadsAllowed, token, history, uploadPermit,
                                                     delivery, preserveSameRouteInFlight, credentialPending);
-            if (!current.path.isEmpty()) m_listenBrainzHub->adoptCurrentTrack(current, playing);
+            if (!current.path.empty()) m_listenBrainzHub->adoptCurrentTrack(current, playing);
         }
     };
     if (destination.enabled && m_scrobbleUploadsAllowed) m_scrobbleSessions->read(destination.id, configured, true);
@@ -1787,11 +1824,12 @@ void AppCore::configureScrobbleDestination(const ScrobbleDestination &destinatio
 
 void AppCore::scrobbleCredentialStatus(const QString &id, ScrobbleCredentialReply reply)
 {
-    if (!scrobbleDestinations().find(id)) { reply({}); return; }
-    const bool hadBackend = m_scrobbleSessions->status(id).backend.has_value();
-    m_scrobbleSessions->read(id, [this, id, hadBackend, reply = std::move(reply)](auto result, QByteArrayView) mutable {
+    const std::string idStd = id.toStdString();
+    if (!scrobbleDestinations().find(idStd)) { reply({}); return; }
+    const bool hadBackend = m_scrobbleSessions->status(idStd).backend.has_value();
+    m_scrobbleSessions->read(idStd, [this, id, idStd, hadBackend, reply = std::move(reply)](auto result, std::string_view) mutable {
         using Result = ScrobbleSessions::Result;
-        auto status = m_scrobbleSessions->status(id);
+        auto status = m_scrobbleSessions->status(idStd);
         if ((hadBackend || status.backend) && result != Result::Ok && result != Result::Busy && result != Result::Cancelled)
             invalidateScrobbleDestination(id);
         if (hadBackend && !status.backend && result == Result::Missing)
@@ -1804,9 +1842,10 @@ void AppCore::scrobbleCredentialStatus(const QString &id, ScrobbleCredentialRepl
 void AppCore::adoptScrobbleCredential(const QString &id, ExtensionSecretBackend backend, ScrobbleSessions::Done done)
 {
     using Result = ScrobbleSessions::Result;
-    if (!scrobbleDestinations().find(id)) { done(Result::Cancelled); return; }
+    const std::string idStd = id.toStdString();
+    if (!scrobbleDestinations().find(idStd)) { done(Result::Cancelled); return; }
     if (m_removingScrobblers.contains(id)) { done(Result::Busy); return; }
-    m_scrobbleSessions->adopt(id, backend, [this, id, done = std::move(done)](Result result) {
+    m_scrobbleSessions->adopt(idStd, backend, [this, id, done = std::move(done)](Result result) {
         if (result == Result::Ok) retryScrobbleCredential(id);
         done(result);
     });
@@ -1816,12 +1855,13 @@ void AppCore::storeScrobbleCredential(const QString &id, ExtensionSecretBackend 
                                      ScrobbleSessions::Done done)
 {
     using Result = ScrobbleSessions::Result;
-    if (id == ScrobbleDestinationConfig::lastFmId() || !scrobbleDestinations().find(id)) {
+    const std::string idStd = id.toStdString();
+    if (idStd == ScrobbleDestinationConfig::lastFmId() || !scrobbleDestinations().find(idStd)) {
         done(Result::Cancelled);
         return;
     }
     if (m_removingScrobblers.contains(id)) { done(Result::Busy); return; }
-    m_scrobbleSessions->store(id, backend, std::move(value), [this, id, done = std::move(done)](Result result) {
+    m_scrobbleSessions->store(idStd, backend, std::move(value), [this, id, done = std::move(done)](Result result) {
         if (result == Result::Ok) retryScrobbleCredential(id);
         done(result);
     });
@@ -1830,26 +1870,27 @@ void AppCore::storeScrobbleCredential(const QString &id, ExtensionSecretBackend 
 void AppCore::disconnectScrobbleCredential(const QString &id, ScrobbleSessions::Done done)
 {
     using Result = ScrobbleSessions::Result;
-    if (!scrobbleDestinations().find(id)) { done(Result::Cancelled); return; }
-    if (m_scrobbleSessions->busy(id)) { done(Result::Busy); return; }
-    if (id == ScrobbleDestinationConfig::lastFmId()) cancelLastFmAuthentication();
-    if (id == ScrobbleDestinationConfig::listenBrainzId()) m_backfillResumePending = false;
+    const std::string idStd = id.toStdString();
+    if (!scrobbleDestinations().find(idStd)) { done(Result::Cancelled); return; }
+    if (m_scrobbleSessions->busy(idStd)) { done(Result::Busy); return; }
+    if (idStd == ScrobbleDestinationConfig::lastFmId()) cancelLastFmAuthentication();
+    if (idStd == ScrobbleDestinationConfig::listenBrainzId()) m_backfillResumePending = false;
     invalidateScrobbleDestination(id);
-    m_scrobbleSessions->disconnect(id, [this, id, done = std::move(done)](Result result) {
+    m_scrobbleSessions->disconnect(idStd, [this, id, idStd, done = std::move(done)](Result result) {
         if (result == Result::Ok) {
             // Retire any in-flight submission as soon as credential deletion is
             // confirmed, independently of History cleanup or destination removal.
             retireScrobbleInFlight(id);
-            if (id == ScrobbleDestinationConfig::lastFmId()) {
-                scrobbleSettings().removeSetting(QStringLiteral("lastfm.username"));
+            if (idStd == ScrobbleDestinationConfig::lastFmId()) {
+                scrobbleSettings().removeSetting("lastfm.username");
                 auto destinations = scrobbleDestinations();
-                destinations.setEnabled(id, false);
+                destinations.setEnabled(idStd, false);
                 setScrobbleDestinations(destinations);
                 scrobbleDestinationDisabled(id, {});
             }
             finishScrobbleCredentialChange(id, /*preserveSameRouteInFlight=*/false);
         } else {
-            if (m_scrobbleSessions->hasConfirmedPendingDisconnect(id)) {
+            if (m_scrobbleSessions->hasConfirmedPendingDisconnect(idStd)) {
                 retireScrobbleInFlight(id);
             }
             restoreScrobblePermit(id);
@@ -1860,11 +1901,12 @@ void AppCore::disconnectScrobbleCredential(const QString &id, ScrobbleSessions::
 
 void AppCore::restoreScrobblePermit(const QString &id)
 {
-    if (m_shutdownStarted || m_removingScrobblers.contains(id) || m_scrobbleSessions->busy(id)) return;
+    const std::string idStd = id.toStdString();
+    if (m_shutdownStarted || m_removingScrobblers.contains(id) || m_scrobbleSessions->busy(idStd)) return;
     invalidateScrobbleDestination(id);
-    if (const auto *destination = m_configuredScrobblers.find(id))
+    if (const auto *destination = m_configuredScrobblers.find(idStd))
         configureScrobbleDestination(*destination, /*preserveSameRouteInFlight=*/true);
-    if (id == ScrobbleDestinationConfig::listenBrainzId()) {
+    if (idStd == ScrobbleDestinationConfig::listenBrainzId()) {
         if (m_backfillRunning || m_backfillCredentialPending) m_backfillResumePending = true;
         else maybeAutoResumeListenBrainzBackfill();
     }
@@ -1873,14 +1915,15 @@ void AppCore::restoreScrobblePermit(const QString &id)
 void AppCore::finishScrobbleCredentialChange(const QString &id, bool preserveSameRouteInFlight)
 {
     if (m_shutdownStarted) return;
-    if (!m_scrobbleSessions->busy(id)) {
+    const std::string idStd = id.toStdString();
+    if (!m_scrobbleSessions->busy(idStd)) {
         invalidateScrobbleDestination(id);
     }
-    if (const auto *destination = m_configuredScrobblers.find(id)) {
+    if (const auto *destination = m_configuredScrobblers.find(idStd)) {
         configureScrobbleDestination(*destination, preserveSameRouteInFlight);
     }
     scrobbleCredentialsChanged(id);
-    if (id == ScrobbleDestinationConfig::listenBrainzId()) {
+    if (idStd == ScrobbleDestinationConfig::listenBrainzId()) {
         if (m_backfillRunning || m_backfillCredentialPending) m_backfillResumePending = true;
         else maybeAutoResumeListenBrainzBackfill();
     }
@@ -1894,20 +1937,22 @@ void AppCore::retryScrobbleCredential(const QString &id)
 void AppCore::testScrobbleCredential(const QString &id, quint64 requestId, const QString &apiRoot)
 {
     if (m_stores.legacyBridge() && !m_deliveryPath.legacyBridge) return;
+    const std::string idStd = id.toStdString();
+    const std::string apiRootStd = apiRoot.toStdString();
     const auto destinations = scrobbleDestinations();
-    const auto *destination = destinations.find(id);
+    const auto *destination = destinations.find(idStd);
     if (!destination || destination->type != ScrobbleDestination::Type::ListenBrainzCompatible
-        || destination->apiRoot != apiRoot) return;
-    const auto permit = m_scrobbleSessions->epoch(id);
-    m_scrobbleSessions->read(id, [this, id, requestId, apiRoot, permit](auto result, QByteArrayView value) {
+        || destination->apiRoot != apiRootStd) return;
+    const auto permit = m_scrobbleSessions->epoch(idStd);
+    m_scrobbleSessions->read(idStd, [this, idStd, requestId, apiRootStd, permit](auto result, std::string_view value) {
         if (!scrobbleCurrent(permit)) return;
         if (result == ScrobbleSessions::Result::Ok) {
-            m_listenBrainzHub->validateToken(id, requestId, apiRoot, QString::fromUtf8(value), permit);
+            m_listenBrainzHub->validateToken(idStd, requestId, apiRootStd, std::string(value), permit);
         } else {
             ScrobbleTestResult report;
             report.outcome = ScrobbleTestResult::Outcome::StorageUnavailable;
-            report.error = QStringLiteral("Check this destination’s credential storage.");
-            m_listenBrainzHub->tokenValidated(id, requestId, report);
+            report.error = "Check this destination’s credential storage.";
+            m_listenBrainzHub->tokenValidated(idStd, requestId, report);
         }
     });
 }
@@ -1924,7 +1969,7 @@ void AppCore::startLastFmAuthentication(const QString &key, const QString &secre
         lastFmAuthenticationFailed(QStringLiteral("Scrobbling is dormant for this legacy adoption."));
         return;
     }
-    const QString id = ScrobbleDestinationConfig::lastFmId();
+    const std::string id = ScrobbleDestinationConfig::lastFmId();
     const auto status = m_scrobbleSessions->status(id);
     if (status.legacyActive) {
         lastFmAuthenticationFailed(QStringLiteral("Move the existing Last.fm session into private storage first."));
@@ -1938,7 +1983,7 @@ void AppCore::startLastFmAuthentication(const QString &key, const QString &secre
     m_lastFmAuthBackend = status.backend.value_or(backend);
     m_lastFmAuthPermit = makeScrobblePermit();
     const auto attempt = m_lastFmAuthAttempt;
-    m_scrobbleSessions->probe(id, m_lastFmAuthBackend, [this, attempt, key, secret](auto result) {
+    m_scrobbleSessions->probe(id, m_lastFmAuthBackend, [this, attempt, keyStd = key.toStdString(), secretStd = secret.toStdString()](auto result) {
         if (attempt != m_lastFmAuthAttempt || !m_lastFmAuthPermit || !scrobbleCurrent(m_lastFmAuthPermit)) return;
         if (result != ScrobbleSessions::Result::Ok && result != ScrobbleSessions::Result::Missing) {
             m_lastFmAuthPermit.reset();
@@ -1946,8 +1991,8 @@ void AppCore::startLastFmAuthentication(const QString &key, const QString &secre
             return;
         }
         if (m_lastFmScrobbler) {
-            m_lastFmScrobbler->post([w = m_lastFmScrobbler, key, secret, attempt]() {
-                w->startAuthentication(key, secret, attempt);
+            m_lastFmScrobbler->post([w = m_lastFmScrobbler, keyStd, secretStd, attempt]() {
+                w->startAuthentication(keyStd, secretStd, attempt);
             });
         }
     });
@@ -2079,7 +2124,7 @@ void AppCore::maintainFeatureIndexes()
 void AppCore::finishFeatureIndexMaintenance(const QString &failure)
 {
     if (!failure.isEmpty()) {
-        muzaiten::core::ConsoleWriter(stderr) << "feature index maintenance failed: " << failure << '\n';
+        muzaiten::core::ConsoleWriter(stderr) << "feature index maintenance failed: " << failure.toStdString() << '\n';
     }
     m_featureIndexJob.reset();
     m_analysisService->setIndexMaintenanceRunning(false);
@@ -2095,7 +2140,7 @@ bool AppCore::scrobbleOffline() const
 {
     if (m_stores.legacyBridge() && !m_deliveryPath.legacyBridge) return true;
     if (m_demo) return true;
-    return scrobbleSettings().setting(QStringLiteral("scrobble.offline"), QStringLiteral("false")) == QStringLiteral("true");
+    return scrobbleSettings().setting("scrobble.offline", "false") == "true";
 }
 
 ListenTracker::Policy AppCore::scrobbleThreshold() const
@@ -2124,14 +2169,14 @@ void AppCore::persistScrobbleThreshold(ListenTracker::Policy policy, muzaiten::n
         ListenTracker::thresholdSettingKey(),
         ListenTracker::policyToJson(policy),
         m_alive.token(),
-        [this, policy, finish = std::move(finish)](bool ok, QString error) mutable {
+        [this, policy, finish = std::move(finish)](bool ok, std::string error) mutable {
             if (ok) {
                 m_scrobbleThreshold = policy;
                 if (m_listenTracker) {
                     m_listenTracker->setPolicy(policy);
                 }
             }
-            finish(ok, std::move(error));
+            finish(ok, QString::fromStdString(error));
         });
 }
 
@@ -2192,10 +2237,10 @@ void AppCore::pumpFileSummaryBackfill()
 void AppCore::scheduleFeaturesProjectionMaintenance()
 {
     if (m_shutdownStarted || m_featuresMaintenanceRunning || !m_selectedHistory) return;
-    const QString featuresPath = QString::fromStdString(m_stores.features(false));
-    if (featuresPath.isEmpty() || !pathExists(featuresPath)) return;
-    const QString cacheDir = QString::fromStdString(m_stores.profile().cache);
-    const QString idxPath = muzaiten::projections::FeaturesProjection::defaultIndexPath(featuresPath, cacheDir);
+    const std::string featuresPath = m_stores.features(false);
+    if (featuresPath.empty() || !pathExists(QString::fromStdString(featuresPath))) return;
+    const std::string cacheDir = m_stores.profile().cache;
+    const std::string idxPath = muzaiten::projections::FeaturesProjection::defaultIndexPath(featuresPath, cacheDir);
     const auto corePath = m_selectedHistory->corePath();
 
     auto cancel = std::make_shared<std::atomic_bool>(false);
@@ -2208,23 +2253,23 @@ void AppCore::scheduleFeaturesProjectionMaintenance()
         if (!cancel->load(std::memory_order_acquire)) {
             if (FeatureStoreProvenance::needsBackfill(featuresPath)) {
                 if (auto core = muzaiten::domain::CoreStore::open(corePath)) {
-                    QList<FeatureStoreProvenance::WitnessEntry> witnesses;
+                    std::vector<FeatureStoreProvenance::WitnessEntry> witnesses;
                     const auto isCancelled = [&cancel] { return cancel->load(std::memory_order_acquire); };
                     const auto visited = core->visitLocalFileSummaries(
                         std::nullopt,
                         [&](const muzaiten::domain::CoreStore::LocalFileSummaryRow &row) {
-                            const QString path = LocalCatalogue::representablePath(row.path);
-                            if (!path.isEmpty() && row.observed.signature.size >= 0) {
+                            const std::string path = LocalCatalogue::representablePath(row.path);
+                            if (!path.empty() && row.observed.signature.size >= 0) {
                                 witnesses.push_back({path, row.observed});
                             }
                         },
                         isCancelled);
-                    if (visited && !isCancelled() && !witnesses.isEmpty()) {
+                    if (visited && !isCancelled() && !witnesses.empty()) {
                         (void)FeatureStoreProvenance::backfill(featuresPath, witnesses);
                     }
                 }
             }
-            if (!cancel->load(std::memory_order_acquire) && !idxPath.isEmpty() && muzaiten::projections::isPathMmapSafe(idxPath.toStdString())) {
+            if (!cancel->load(std::memory_order_acquire) && !idxPath.empty() && muzaiten::projections::isPathMmapSafe(idxPath)) {
                 if (!muzaiten::projections::FeaturesProjection::open(featuresPath, idxPath, /*qualifiedMode=*/true)) {
                     (void)muzaiten::projections::FeaturesProjection::build(featuresPath, idxPath, /*qualifiedMode=*/true);
                 }
@@ -2332,7 +2377,7 @@ void AppCore::setupMprisWiring()
 
     m_nativeConns.push_back(m_player->repeatModeChanged.connectScoped(alive, [this](RepeatMode mode) {
         m_mpris->setRepeatMode(mode);
-        m_state->setSetting(QStringLiteral("playback.repeatMode"), repeatModeToString(mode));
+        m_state->setSetting("playback.repeatMode", repeatModeToString(mode).toStdString());
         if (!m_inIpcCommand && m_ipc) {
             ++m_ipcEffectWatermark;
             publishIpcCoveringDelta(QStringLiteral("playback"), {QStringLiteral("repeat")});
@@ -2340,17 +2385,17 @@ void AppCore::setupMprisWiring()
     }));
     m_nativeConns.push_back(m_player->shuffleModeChanged.connectScoped(alive, [this](ShuffleMode mode) {
         m_mpris->setShuffleMode(mode);
-        m_state->setSetting(QStringLiteral("playback.shuffleMode"), shuffleModeToString(mode));
+        m_state->setSetting("playback.shuffleMode", shuffleModeToString(mode).toStdString());
         if (!m_inIpcCommand && m_ipc) {
             ++m_ipcEffectWatermark;
             publishIpcCoveringDelta(QStringLiteral("playback"), {QStringLiteral("shuffle")});
         }
     }));
     m_nativeConns.push_back(m_player->libraryShufflePercentChanged.connectScoped(alive, [this](int percent) {
-        m_state->setSetting(QStringLiteral("playback.libraryShufflePercent"), QString::number(percent));
+        m_state->setSetting("playback.libraryShufflePercent", std::to_string(percent));
     }));
     m_nativeConns.push_back(m_player->radioShufflePercentChanged.connectScoped(alive, [this](int percent) {
-        m_state->setSetting(QStringLiteral("playback.radioShufflePercent"), QString::number(percent));
+        m_state->setSetting("playback.radioShufflePercent", std::to_string(percent));
     }));
     const auto publishMprisTrack = [this](const Track &track, const muzaiten::domain::CoreStore *core = nullptr) {
         using namespace muzaiten::domain;
@@ -2363,7 +2408,7 @@ void AppCore::setupMprisWiring()
         }
         MetadataBlob::FullMetadata metadata;
         if (core && track.localFile) {
-            const auto capture = core->currentFileCapture(track.localFile->id.toStdString());
+            const auto capture = core->currentFileCapture(track.localFile->id);
             if (capture && *capture && (*capture)->version == track.localFile->placementVersion) {
                 const auto &archive = (*capture)->archive;
                 auto tags = MetadataBlob::decodeChecked(
@@ -2383,7 +2428,7 @@ void AppCore::setupMprisWiring()
             m_inCurrentTrackChanged = prevInTrackChange;
         });
 
-        if (m_selectedHistory && !m_shutdownStarted && !track.path.isEmpty()) {
+        if (m_selectedHistory && !m_shutdownStarted && !track.path.empty()) {
             if (auto opened = muzaiten::domain::CoreStore::open(m_selectedHistory->corePath())) {
                 core.emplace(std::move(*opened));
             }
@@ -2393,10 +2438,10 @@ void AppCore::setupMprisWiring()
                 if (track.hasServiceSource()) {
                     extMatch = resolveExtensionObservation(*core, *routing, track);
                 }
-                if (track.localCatalogue && !track.localCatalogue->canonicalRecording.isEmpty()) {
-                    subject = track.localCatalogue->canonicalRecording.toStdString();
-                } else if (track.localCatalogue && !track.localCatalogue->recording.isEmpty()) {
-                    const std::string raw = track.localCatalogue->recording.toStdString();
+                if (track.localCatalogue && !track.localCatalogue->canonicalRecording.empty()) {
+                    subject = track.localCatalogue->canonicalRecording;
+                } else if (track.localCatalogue && !track.localCatalogue->recording.empty()) {
+                    const std::string &raw = track.localCatalogue->recording;
                     if (const auto grp = core->canonical(muzaiten::domain::AliasRelation::SameAs, raw);
                         grp && !grp->canonical.empty()) {
                         subject = grp->canonical;
@@ -2411,8 +2456,7 @@ void AppCore::setupMprisWiring()
                         subject = extMatch.recordingId;
                     }
                 } else if (!track.hasServiceSource()) {
-                    const auto native = track.path.toStdString();
-                    if (const auto sel = core->ratingSelection(native); sel && *sel && !(*sel)->recording.empty()) {
+                    if (const auto sel = core->ratingSelection(track.path); sel && *sel && !(*sel)->recording.empty()) {
                         if (const auto grp = core->canonical(muzaiten::domain::AliasRelation::SameAs, (*sel)->recording);
                             grp && !grp->canonical.empty()) {
                             subject = grp->canonical;
@@ -2444,7 +2488,7 @@ void AppCore::setupMprisWiring()
                                     effectiveTrack.effectiveRating0To100,
                                     effectiveTrack.hasUserRating,
                                     /*useFileFallback=*/!effectiveTrack.hasUserRating,
-                                    QString::fromStdString(subject),
+                                    subject,
                                     ownerKey);
                             }
                         }
@@ -2458,10 +2502,10 @@ void AppCore::setupMprisWiring()
                                     : std::nullopt;
                                 m_player->updateTrackPreference(
                                     track.path,
-                                    effectiveTrack.corePreference.isEmpty()
-                                        ? QStringLiteral("clear")
+                                    effectiveTrack.corePreference.empty()
+                                        ? std::string("clear")
                                         : effectiveTrack.corePreference,
-                                    QString::fromStdString(subject),
+                                    subject,
                                     ownerKey);
                             }
                         }
@@ -2542,15 +2586,16 @@ void AppCore::setupMprisWiring()
     m_nativeConns.push_back(m_player->queueChanged.connectScoped(alive, [this, playbackIntentChanged] {
         if (m_appendingContinuation || m_settingDynamicQueue) return;
         const auto &queue = m_player->queue();
-        const QString tail = queue.isEmpty() ? QString{} : queue.last().queueOccurrenceId;
-        bool dropContinuation = queue.isEmpty() || (m_serviceRadio && m_serviceRadio->tail != tail);
+        const QString tail = queue.empty() ? QString{} : QString::fromStdString(queue.back().queueOccurrenceId);
+        bool dropContinuation = queue.empty() || (m_serviceRadio && m_serviceRadio->tail != tail);
         if (m_dynamicQueueContinuation) {
             if (m_dynamicQueueContinuation->kind == QLatin1String("finite")) {
                 const int lastFinite = lastFiniteOccurrenceIndex(*m_dynamicQueueContinuation);
                 if (lastFinite < 0) {
                     dropContinuation = true;
                 } else {
-                    m_dynamicQueueContinuation->tail = queue.at(lastFinite).queueOccurrenceId;
+                    m_dynamicQueueContinuation->tail =
+                        QString::fromStdString(queue[static_cast<std::size_t>(lastFinite)].queueOccurrenceId);
                 }
             } else if (m_dynamicQueueContinuation->tail != tail) {
                 dropContinuation = true;
@@ -2575,7 +2620,7 @@ void AppCore::setupMprisWiring()
     m_nativeConns.push_back(m_player->volumeChanged.connectScoped(alive, [this](double volume0To1) {
         const int percent = std::clamp(static_cast<int>(std::lround(volume0To1 * 100.0)), 0, 100);
         m_mpris->setVolume(static_cast<double>(percent) / 100.0);
-        m_state->setSetting(QStringLiteral("volume"), QString::number(percent));
+        m_state->setSetting("volume", std::to_string(percent));
     }));
     m_nativeConns.push_back(m_playback->stateChanged.connectScoped(alive, [this](PlaybackBackend::State state) {
         const bool playing = state == PlaybackBackend::State::Playing;
@@ -2605,8 +2650,8 @@ void AppCore::setupMprisWiring()
             if (m_listenTracker) {
                 const bool accountDuration = m_player
                     && (m_player->currentTrack().extensionAccountDisplayMask & Track::AccountDisplayDuration) != 0;
-                const QString supplierExt = m_player ? m_player->currentTrack().extensionAccountDisplayExtension : QString{};
-                const QString supplierAcct = m_player ? m_player->currentTrack().extensionAccountDisplayAccount : QString{};
+                const std::string supplierExt = m_player ? m_player->currentTrack().extensionAccountDisplayExtension : std::string{};
+                const std::string supplierAcct = m_player ? m_player->currentTrack().extensionAccountDisplayAccount : std::string{};
                 m_listenTracker->updateDuration(dur, accountDuration, supplierExt, supplierAcct);
             }
             if (m_runtimeIpcV2 != nullptr) {
@@ -2631,7 +2676,7 @@ void AppCore::armPlaybackFingerprintIfNeeded(const Track &track,
         return;
     }
     std::optional<MediaRef> ref;
-    if (m_player && !m_player->activeSource().mediaPath.isEmpty()) {
+    if (m_player && !m_player->activeSource().mediaPath.empty()) {
         ref = MediaRef::fromUri(m_player->activeSource().mediaPath);
     }
     if (!ref) {
@@ -2665,43 +2710,44 @@ void AppCore::armPlaybackFingerprintIfNeeded(const Track &track,
             }
         }
     }
-    const QString targetUri = ref->toUri();
-    m_armedFingerprintUri = targetUri;
+    const std::string targetUri = ref->toUri();
+    m_armedFingerprintUri = QString::fromStdString(targetUri);
     m_armedFingerprintTrack = track;
-    m_playback->setPlaybackFingerprintTarget(targetUri.toStdString());
+    m_playback->setPlaybackFingerprintTarget(targetUri);
 }
 
 void AppCore::admitPlaybackFingerprintEvidence(const QString &mediaUri, quint32 algorithm,
                                                quint64 durationMs, const QByteArray &rawFingerprint)
 {
     if (m_shutdownStarted || !m_selectedHistory || !m_catalogueOwner || !m_player) return;
-    if (!isExtensionMedia(mediaUri) || algorithm != muzaiten::features::kChromaprintAlgorithm
+    const std::string mediaUriStd = mediaUri.toStdString();
+    if (!isExtensionMedia(mediaUriStd) || algorithm != muzaiten::features::kChromaprintAlgorithm
         || durationMs == 0 || rawFingerprint.size() < 4 || rawFingerprint.size() % 4 != 0) {
         return;
     }
     const Track current = m_player->currentTrack();
     Track track;
     if (m_armedFingerprintTrack && m_armedFingerprintUri == mediaUri) {
-        if (!m_armedFingerprintTrack->queueOccurrenceId.isEmpty()
+        if (!m_armedFingerprintTrack->queueOccurrenceId.empty()
             && current.queueOccurrenceId == m_armedFingerprintTrack->queueOccurrenceId) {
             track = current;
         } else {
             track = *m_armedFingerprintTrack;
         }
     } else if (current.hasServiceSource()
-               && (m_player->activeSource().mediaPath == mediaUri || current.path == mediaUri)) {
+               && (m_player->activeSource().mediaPath == mediaUriStd || current.path == mediaUriStd)) {
         track = current;
     } else {
         return;
     }
     if (track.durationMs <= 0) {
         track.durationMs = static_cast<qint64>(durationMs);
-        if (track.isPublicExtensionListing() && !m_player->activeSource().connectionId.isEmpty()) {
+        if (track.isPublicExtensionListing() && !m_player->activeSource().connectionId.empty()) {
             const auto &active = m_player->activeSource();
             const auto ref = MediaRef::fromUri(track.path);
-            const QString supplierExt = !active.extensionId.isEmpty()
+            const std::string supplierExt = !active.extensionId.empty()
                 ? active.extensionId
-                : (ref ? ref->extensionId : QString{});
+                : (ref ? ref->extensionId : std::string{});
             track.markAccountDisplayField(Track::AccountDisplayDuration, supplierExt, active.connectionId);
         }
     }
@@ -2712,10 +2758,10 @@ void AppCore::admitPlaybackFingerprintEvidence(const QString &mediaUri, quint32 
             if (!guardAlive || guard->m_shutdownStarted || !guard->m_catalogueOwner || !guard->m_selectedHistory) return;
             if (!admitted.error.isEmpty() || admitted.items.isEmpty()) return;
             const auto &item = admitted.items.first();
-            if (!item.track || !item.track->localCatalogue || item.track->extensionListingId.isEmpty()) return;
+            if (!item.track || !item.track->localCatalogue || item.track->extensionListingId.empty()) return;
 
-            const std::string listingId = item.track->extensionListingId.toStdString();
-            const std::string recordingId = item.track->localCatalogue->recording.toStdString();
+            const std::string listingId = item.track->extensionListingId;
+            const std::string recordingId = item.track->localCatalogue->recording;
             muzaiten::musicdata::Bytes fpBytes(
                 reinterpret_cast<const std::uint8_t *>(rawFingerprint.constData()),
                 reinterpret_cast<const std::uint8_t *>(rawFingerprint.constData()) + rawFingerprint.size());
@@ -2769,14 +2815,15 @@ void AppCore::admitPlaybackFingerprintEvidence(const QString &mediaUri, quint32 
 void AppCore::setupScrobbleWiring()
 {
     m_nativeConns.push_back(m_player->currentTrackChanged.connectScoped(m_alive.token(), [this](const Track &track, bool notifyScrobbler) {
-        if (!track.path.isEmpty()) {
-            m_queueHeardPaths.insert(track.path);
+        const QString trackPathQ = QString::fromStdString(track.path);
+        if (!trackPathQ.isEmpty()) {
+            m_queueHeardPaths.insert(trackPathQ);
         }
         // Consume the attribution set by the preceding currentIndexChanged /
         // aboutToInjectLibraryTrack regardless of notifyScrobbler, so a silent
         // present/restore does not leave stale flags for the next real start.
         const bool userInitiated = m_nextStartUserInitiated;
-        const bool injected = !m_injectedOccurrence.isEmpty() && m_injectedOccurrence == track.queueOccurrenceId;
+        const bool injected = !m_injectedOccurrence.isEmpty() && m_injectedOccurrence.toStdString() == track.queueOccurrenceId;
         const bool navigation = m_nextTransitionIsNavigation;
         m_injectedOccurrence.clear();
         m_nextTransitionIsNavigation = false;
@@ -2784,7 +2831,7 @@ void AppCore::setupScrobbleWiring()
         if (m_radioShuffleAwaitingInitialTrack
             && m_player->shuffleMode() == ShuffleMode::Radio
             && !m_player->radioActive()
-            && !track.path.isEmpty()) {
+            && !track.path.empty()) {
             syncRadioShuffleSession();
             radioShuffleResynced = !m_radioShuffleAwaitingInitialTrack;
         }
@@ -2795,8 +2842,8 @@ void AppCore::setupScrobbleWiring()
             return;
         }
         notifyScrobblersTrackStarted(track);
-        const QString source = (m_queueSession->generatedOccurrenceIds().contains(track.queueOccurrenceId)
-                                || m_radioPickPaths.contains(track.path))
+        const QString source = (m_queueSession->generatedOccurrenceIds().contains(QString::fromStdString(track.queueOccurrenceId))
+                                || m_radioPickPaths.contains(trackPathQ))
             ? QStringLiteral("radio")
             : (injected
                 ? QStringLiteral("library_shuffle")
@@ -2805,10 +2852,10 @@ void AppCore::setupScrobbleWiring()
         // Previous and direct row picks end the outgoing spin as navigation,
         // not as a skip/rejection. Next remains a genuine skip.
         m_playEventRecorder->trackStarted(
-            track, userInitiated, source,
-            navigation ? QStringLiteral("navigated") : QStringLiteral("skipped"));
+            track, userInitiated, source.toStdString(),
+            navigation ? "navigated" : "skipped");
         // Advance the radio rolling context with every real track start while a
-        // session is active — the seed, radio picks, and user-queued
+        // session is active: the seed, radio picks, and user-queued
         // interruptions alike (they all shape mood continuity).
         if (!radioShuffleResynced && m_radioSession
             && (m_player->radioActive() || m_radioShuffleSessionActive)) {
@@ -2848,7 +2895,7 @@ bool AppCore::recordRatingEvent(const Track &track,
     event.oldUserRating0To100 = oldUserRating0To100;
     event.oldEffectiveRating0To100 = oldEffectiveRating0To100;
     event.newRating0To100 = newRating0To100;
-    event.sourceSurface = sourceSurface;
+    event.sourceSurface = sourceSurface.toStdString();
     if (m_player != nullptr) {
         event.radioActive = m_player->radioActive();
         const bool activeSource = m_playback != nullptr
@@ -2858,7 +2905,7 @@ bool AppCore::recordRatingEvent(const Track &track,
         if (activeSource) {
             const Track playing = m_player->currentTrack();
             event.playingTrackPath = playing.path;
-            event.playingSource = playing.path.isEmpty() ? QString() : m_currentPlayingSource;
+            event.playingSource = playing.path.empty() ? std::string() : m_currentPlayingSource.toStdString();
         }
     }
     if (m_historyWriter) return m_historyWriter->recordRatingEvent(event) != 0;
@@ -2870,10 +2917,10 @@ bool AppCore::recordRatingEvent(const Track &track,
     };
     setMember(value, "old_explicit", score(event.hasOldUserRating ? event.oldUserRating0To100 : -1));
     setMember(value, "old_effective", score(event.oldEffectiveRating0To100));
-    setMember(value, "surface", stringValue(event.sourceSurface.toStdString()));
+    setMember(value, "surface", stringValue(event.sourceSurface));
     setMember(value, "radio", Value{event.radioActive});
-    if (!event.playingSource.isEmpty()) setMember(value, "playing_source", stringValue(event.playingSource.toStdString()));
-    if (!event.playingTrackPath.isEmpty() && !m_acceptedPlayingListenId.isEmpty())
+    if (!event.playingSource.empty()) setMember(value, "playing_source", stringValue(event.playingSource));
+    if (!event.playingTrackPath.empty() && !m_acceptedPlayingListenId.isEmpty())
         setMember(value, "listen", stringValue(m_acceptedPlayingListenId.toStdString()));
     const auto id = TypeId::mint("evidence").format();
     auto body = object();
@@ -2981,8 +3028,8 @@ void AppCore::recordUserQueueRemovals(const QVector<int> &rows)
         return;
     }
 
-    const QVector<Track> queue = m_player->queue();
-    if (queue.isEmpty()) {
+    const auto &queue = m_player->queue();
+    if (queue.empty()) {
         return;
     }
 
@@ -2993,26 +3040,27 @@ void AppCore::recordUserQueueRemovals(const QVector<int> &rows)
     const qint64 nowSecs = nowEpochSecs();
     const bool radioActive = m_player->radioActive() || m_radioShuffleSessionActive;
     for (int row : sortedRows) {
-        if (row < 0 || row >= queue.size()) {
+        if (row < 0 || row >= static_cast<int>(queue.size())) {
             continue;
         }
-        const Track &track = queue.at(row);
-        if (track.path.isEmpty()) {
+        const Track &track = queue[static_cast<std::size_t>(row)];
+        if (track.path.empty()) {
             continue;
         }
+        const QString trackPathQ = QString::fromStdString(track.path);
 
         ListenHistoryStore::QueueRemovalEvent event;
         event.occurredAtSecs = nowSecs;
         event.track = track;
-        event.wasRadioPick = m_radioPickPaths.contains(track.path);
-        event.wasUnheard = !m_queueHeardPaths.contains(track.path);
+        event.wasRadioPick = m_radioPickPaths.contains(trackPathQ);
+        event.wasUnheard = !m_queueHeardPaths.contains(trackPathQ);
         event.radioActive = radioActive;
         if (m_selectedHistory) {
             recordSelectedHistoryEvent("org.muzaiten.queue-removal/1", muzaiten::native::Json{
                 {"occurred_at", static_cast<int64_t>(event.occurredAtSecs)},
                 {"track", ListenHistoryStore::trackSnapshot(track)},
-                {"recording", muzaiten::jsonqt::jstr(track.localCatalogue ? track.localCatalogue->recording : QString())},
-                {"occurrence", muzaiten::jsonqt::jstr(track.queueOccurrenceId)},
+                {"recording", track.localCatalogue ? track.localCatalogue->recording : std::string()},
+                {"occurrence", track.queueOccurrenceId},
                 {"was_radio_pick", event.wasRadioPick},
                 {"was_unheard", event.wasUnheard},
                 {"radio_active", event.radioActive},
@@ -3022,21 +3070,21 @@ void AppCore::recordUserQueueRemovals(const QVector<int> &rows)
         }
 
         if (event.wasRadioPick) {
-            m_radioPickPaths.remove(track.path);
+            m_radioPickPaths.remove(trackPathQ);
         }
     }
 }
 
 void AppCore::restorePlaybackModes()
 {
-    const int volume = std::clamp(m_state->setting(QStringLiteral("volume"), QStringLiteral("100")).toInt(), 0, 100);
+    const int volume = std::clamp(QString::fromStdString(m_state->setting("volume", "100")).toInt(), 0, 100);
     m_player->setVolume(static_cast<double>(volume) / 100.0);
     m_player->setLibraryShufflePercent(std::clamp(
-        m_state->setting(QStringLiteral("playback.libraryShufflePercent"), QStringLiteral("20")).toInt(), 0, 100));
+        QString::fromStdString(m_state->setting("playback.libraryShufflePercent", "20")).toInt(), 0, 100));
     m_player->setRadioShufflePercent(std::clamp(
-        m_state->setting(QStringLiteral("playback.radioShufflePercent"), QStringLiteral("80")).toInt(), 0, 100));
-    m_player->setRepeatMode(repeatModeFromString(m_state->setting(QStringLiteral("playback.repeatMode"))));
-    m_player->setShuffleMode(shuffleModeFromString(m_state->setting(QStringLiteral("playback.shuffleMode"))));
+        QString::fromStdString(m_state->setting("playback.radioShufflePercent", "80")).toInt(), 0, 100));
+    m_player->setRepeatMode(repeatModeFromString(QString::fromStdString(m_state->setting("playback.repeatMode"))));
+    m_player->setShuffleMode(shuffleModeFromString(QString::fromStdString(m_state->setting("playback.shuffleMode"))));
     m_mpris->setRepeatMode(m_player->repeatMode());
     m_mpris->setShuffleMode(m_player->shuffleMode());
 }
@@ -3063,8 +3111,8 @@ bool AppCore::saveActivePlaybackProfile(const PlaybackProfile &profile)
     // Playback and the next DSD start use the current choice even if the store
     // cannot save it for a future process.
     m_activePlaybackProfile = profile;
-    if (!m_database->setSetting(QStringLiteral("playback.profile"), QString::fromStdString(playbackProfileToJson(profile)))) {
-        m_playbackProfileSaveError = m_database->lastError();
+    if (!m_database->setSetting("playback.profile", playbackProfileToJson(profile))) {
+        m_playbackProfileSaveError = QString::fromStdString(m_database->lastError());
         return false;
     }
     m_playbackProfileSaveError.clear();
@@ -3074,8 +3122,8 @@ bool AppCore::saveActivePlaybackProfile(const PlaybackProfile &profile)
 void AppCore::updateMprisCapabilities()
 {
     m_mpris->setQueueCapabilities(m_player->queueIndex() > 0,
-                                  m_player->queueIndex() >= 0 && m_player->queueIndex() + 1 < m_player->queue().size(),
-                                  m_playback->hasSource() || !m_player->queue().isEmpty());
+                                  m_player->queueIndex() >= 0 && m_player->queueIndex() + 1 < static_cast<int>(m_player->queue().size()),
+                                  m_playback->hasSource() || !m_player->queue().empty());
 }
 
 void AppCore::notifyScrobblersTrackStarted(const Track &track)
@@ -3100,7 +3148,7 @@ void AppCore::resumeScrobblers(const Track &track, qint64 elapsedMs, bool playin
     } else {
         m_listenTracker->resumeTrack(track, elapsedMs, playing);
     }
-    m_playEventRecorder->resumeTrack(track, elapsedMs, playing, QStringLiteral("resume"));
+    m_playEventRecorder->resumeTrack(track, elapsedMs, playing, "resume");
     m_listenBrainzHub->resumeTrack(track, elapsedMs, playing);
     if (m_lastFmScrobbler) {
         m_lastFmScrobbler->post([w = m_lastFmScrobbler, track, elapsedMs, playing]() {
@@ -3120,10 +3168,10 @@ ScrobbleBackfill::LibraryIndex AppCore::buildLibraryIndex() const
     index.byRecordingMbid.reserve(rows.size());
     index.byArtistTitle.reserve(rows.size());
     for (const auto &[path, artist, title, recordingMbid] : rows) {
-        if (!recordingMbid.isEmpty()) {
-            index.byRecordingMbid.insert(recordingMbid, path);
+        if (!recordingMbid.empty()) {
+            index.byRecordingMbid[recordingMbid] = path;
         }
-        index.byArtistTitle.insert(ScrobbleBackfill::foldedArtistTitleKey(artist, title), path);
+        index.byArtistTitle[ScrobbleBackfill::foldedArtistTitleKey(artist, title)] = path;
     }
     return index;
 }
@@ -3143,19 +3191,21 @@ QString AppCore::startBackfill(const QString &service)
 
     const ScrobbleBackfill::LibraryIndex index = buildLibraryIndex();
     const StoreFile history = legacyHistoryFile();
-    const QString username = m_scrobbleSessions->status(ScrobbleDestinationConfig::lastFmId()).account.trimmed();
+    const QString username = QString::fromStdString(
+        m_scrobbleSessions->status(ScrobbleDestinationConfig::lastFmId()).account).trimmed();
     const QString apiKey = resolvedLastFmCredentials().first;
     if (username.isEmpty() || apiKey.isEmpty()) {
         return QStringLiteral("missing-credentials");
     }
     m_backfillRunning = true;
     m_backfillStatus = BackfillStatus{};
-    m_backfillStatus.service = ListenHistoryStore::LastFm;
+    m_backfillStatus.service = QString::fromStdString(ListenHistoryStore::LastFm);
     m_backfillStatus.running = true;
     backfillStatusChanged();
     if (m_scrobbleBackfill) {
-        m_scrobbleBackfill->post([w = m_scrobbleBackfill, apiKey, username, history, index]() {
-            w->startLastFmCountSync(apiKey, username, history, index);
+        m_scrobbleBackfill->post([w = m_scrobbleBackfill, apiKeyStd = apiKey.toStdString(),
+                                  usernameStd = username.toStdString(), history, index]() {
+            w->startLastFmCountSync(apiKeyStd, usernameStd, history, index);
         });
     }
     return QStringLiteral("started");
@@ -3171,13 +3221,14 @@ QString AppCore::startListenBrainzBackfill(bool manual)
     const auto answer = std::make_shared<QString>(QStringLiteral("checking-credentials"));
     m_backfillCredentialPending = true;
     backfillStatusChanged();
-    m_scrobbleSessions->read(id, [this, id, answer, manual, request, permit](Result result, QByteArrayView token) {
+    m_scrobbleSessions->read(id, [this, id, answer, manual, request, permit](Result result, std::string_view token) {
         if (request != m_backfillRequest || m_shutdownStarted) return;
         m_backfillCredentialPending = false;
         if (!scrobbleCurrent(permit)) {
             backfillStatusChanged();
             if (std::exchange(m_backfillResumePending, false)
-                && !m_scrobbleSessions->busy(id) && !m_removingScrobblers.contains(id)) {
+                && !m_scrobbleSessions->busy(id)
+                && !m_removingScrobblers.contains(QString::fromStdString(id))) {
                 maybeAutoResumeListenBrainzBackfill();
             }
             return;
@@ -3187,7 +3238,7 @@ QString AppCore::startListenBrainzBackfill(bool manual)
                                                 : QStringLiteral("credential-storage-unavailable");
             if (manual) {
                 m_backfillStatus = BackfillStatus{};
-                m_backfillStatus.service = ListenHistoryStore::ListenBrainz;
+                m_backfillStatus.service = QString::fromStdString(ListenHistoryStore::ListenBrainz);
                 m_backfillStatus.lastMessage = result == Result::Missing
                     ? QStringLiteral("Set a ListenBrainz token first")
                     : QStringLiteral("ListenBrainz credential storage is unavailable. Check the Scrobblers panel.");
@@ -3195,16 +3246,16 @@ QString AppCore::startListenBrainzBackfill(bool manual)
             backfillStatusChanged();
             return;
         }
-        if (manual) setBackfillMeta(ScrobbleBackfill::CanceledMetaKey, {});
+        if (manual) setBackfillMeta(QString::fromStdString(ScrobbleBackfill::CanceledMetaKey), {});
         m_backfillRunning = true;
         m_backfillStatus = BackfillStatus{};
-        m_backfillStatus.service = ListenHistoryStore::ListenBrainz;
+        m_backfillStatus.service = QString::fromStdString(ListenHistoryStore::ListenBrainz);
         m_backfillStatus.running = true;
         backfillStatusChanged();
         auto *worker = m_scrobbleBackfill;
         if (worker) {
-            worker->post([worker, token = QString::fromUtf8(token), history = legacyHistoryFile(), index = buildLibraryIndex(), permit]() {
-                worker->startListenBrainzImport(token, history, index, permit);
+            worker->post([worker, tokenStr = std::string(token), history = legacyHistoryFile(), index = buildLibraryIndex(), permit]() {
+                worker->startListenBrainzImport(tokenStr, history, index, permit);
             });
         }
         *answer = QStringLiteral("started");
@@ -3219,13 +3270,13 @@ void AppCore::cancelBackfill()
     m_backfillResumePending = false;
     const bool cancelingLastFm = !wasCredentialPending
         && m_backfillRunning
-        && m_backfillStatus.service == ListenHistoryStore::LastFm;
+        && m_backfillStatus.service.toStdString() == ListenHistoryStore::LastFm;
     // Write the ListenBrainz canceled marker from the main thread's own store
     // instance so it survives even if the app quits before the worker
     // acknowledges the abort, without poisoning ListenBrainz when canceling
     // a Last.fm sync.
     if (!cancelingLastFm) {
-        setBackfillMeta(ScrobbleBackfill::CanceledMetaKey, QStringLiteral("1"));
+        setBackfillMeta(QString::fromStdString(ScrobbleBackfill::CanceledMetaKey), QStringLiteral("1"));
     }
     if (wasCredentialPending) {
         backfillStatusChanged();
@@ -3246,11 +3297,11 @@ QString AppCore::resetBackfill(const QString &service)
     }
     if (!m_listenHistory && !m_delivery) return QStringLiteral("history-unavailable");
     if (normalized == QLatin1String("listenbrainz")) {
-        setBackfillMeta(ScrobbleBackfill::CompletedMetaKey, {});
-        setBackfillMeta(ScrobbleBackfill::CanceledMetaKey, {});
-        setBackfillMeta(ScrobbleBackfill::OldestTsMetaKey, {});
+        setBackfillMeta(QString::fromStdString(ScrobbleBackfill::CompletedMetaKey), {});
+        setBackfillMeta(QString::fromStdString(ScrobbleBackfill::CanceledMetaKey), {});
+        setBackfillMeta(QString::fromStdString(ScrobbleBackfill::OldestTsMetaKey), {});
     } else {
-        setBackfillMeta(ScrobbleBackfill::LastFmSyncedMetaKey, {});
+        setBackfillMeta(QString::fromStdString(ScrobbleBackfill::LastFmSyncedMetaKey), {});
     }
     return QStringLiteral("reset");
 }

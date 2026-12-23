@@ -2,18 +2,18 @@
 
 #include "core/MediaRef.h"
 #include "core/Track.h"
-#include "extensions/CatalogueObservation.h"
-#include "extensions/ExtensionTypes.h"
+#include "extensions/ServiceTypes.h"
 
-#include <QHash>
-#include <QSet>
-#include <QString>
-#include <QStringList>
-#include <QVector>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 namespace muzaiten::domain {
 class CoreStore;
@@ -21,8 +21,8 @@ struct CoreViewOptions;
 }
 
 struct ExtensionRouteEntry {
-    QString id;
-    QString name;
+    std::string id;
+    std::string name;
     bool valid = false;
     bool enabled = false;
     bool declaresMediaResolve = false;
@@ -31,23 +31,23 @@ struct ExtensionRouteEntry {
     bool reportsPlayback = false;
     bool declaresConnections = false;
     bool accountAuthExpired = false;
-    QStringList services;
-    QVector<ExtensionServiceItem> serviceItems;
-    QString activeConnectionId;
-    QString activeAccountId;
-    QStringList activeAccountConnectionIds;
-    QStringList connectedAccountIds;
-    QHash<QString, QString> accountPinsByConnection;
+    std::vector<std::string> services;
+    std::vector<ExtensionServiceItem> serviceItems;
+    std::string activeConnectionId;
+    std::string activeAccountId;
+    std::vector<std::string> activeAccountConnectionIds;
+    std::vector<std::string> connectedAccountIds;
+    std::unordered_map<std::string, std::string> accountPinsByConnection;
 
     bool isEligibleForPlayback() const { return valid && enabled && grantedMediaResolve; }
     bool isDisabledPlaybackProvider() const { return valid && declaresMediaResolve && !isEligibleForPlayback(); }
-    QString primaryService() const { return services.isEmpty() ? QString{} : services.first(); }
-    QStringList eligibleAccounts() const;
+    std::string primaryService() const { return services.empty() ? std::string{} : services.front(); }
+    std::vector<std::string> eligibleAccounts() const;
     bool hasAccountConnections() const
     {
-        return declaresConnections || usesConnections || !activeConnectionId.isEmpty() || !eligibleAccounts().isEmpty();
+        return declaresConnections || usesConnections || !activeConnectionId.empty() || !eligibleAccounts().empty();
     }
-    std::optional<ExtensionServiceItem> serviceItemFor(QStringView subjectKind) const;
+    std::optional<ExtensionServiceItem> serviceItemFor(std::string_view subjectKind) const;
     std::optional<ExtensionServiceItem> playableServiceItem() const;
     bool operator==(const ExtensionRouteEntry &) const = default;
 };
@@ -55,12 +55,12 @@ struct ExtensionRouteEntry {
 struct ServiceRouteResult {
     enum class Status { Routed, Ambiguous, ExtensionDisabled, ConnectionsLoading, AccountNotSignedIn, ChooseAccount, NoProvider };
     Status status = Status::NoProvider;
-    QString extensionId;
-    QString connectionId;
-    QString service;
-    QString uri;
-    QStringList candidates;
-    QString message;
+    std::string extensionId;
+    std::string connectionId;
+    std::string service;
+    std::string uri;
+    std::vector<std::string> candidates;
+    std::string message;
     bool operator==(const ServiceRouteResult &) const = default;
 };
 
@@ -73,7 +73,7 @@ struct ExtensionObservationMatch {
     std::string recordingId;
     std::string listingId;
     std::optional<ExtensionCatalogue::ObservationScope> scope;
-    QString account;
+    std::string account;
     bool collisionRefused = false;
     bool fromHeldListing = false;
     bool pairConflict = false;
@@ -84,101 +84,114 @@ struct ExtensionObservationMatch {
 // Canonical owner coordinate for extension-backed tracks, caches, patches, and edits.
 // Public coordinates carry an empty account and never match account-scoped coordinates.
 struct ExtensionTrackOwnerKey {
-    QString uri;
+    std::string uri;
     ExtensionCatalogue::ObservationScope scope = ExtensionCatalogue::ObservationScope::Account;
-    QString extension;
-    QString account;
+    std::string extension;
+    std::string account;
 
     bool valid() const
     {
-        if (uri.isEmpty() || extension.isEmpty()) return false;
+        if (uri.empty() || extension.empty()) return false;
         if (scope == ExtensionCatalogue::ObservationScope::Public)
-            return account.isEmpty();
-        return !account.isEmpty();
+            return account.empty();
+        return !account.empty();
     }
     bool isPublic() const { return scope == ExtensionCatalogue::ObservationScope::Public; }
     bool operator==(const ExtensionTrackOwnerKey &) const = default;
-    QString cacheKey() const
+    std::string cacheKey() const
     {
-        const QString scopeTag = scope == ExtensionCatalogue::ObservationScope::Public
-            ? QStringLiteral("0")
-            : QStringLiteral("1");
-        return QStringLiteral("ext-owner|") + scopeTag + QLatin1Char('|') + extension
-            + QLatin1Char('|') + (scope == ExtensionCatalogue::ObservationScope::Public ? QString{} : account)
-            + QLatin1Char('|') + uri;
+        std::string out = "ext-owner|";
+        out.push_back(scope == ExtensionCatalogue::ObservationScope::Public ? '0' : '1');
+        out.push_back('|');
+        out.append(extension);
+        out.push_back('|');
+        if (scope != ExtensionCatalogue::ObservationScope::Public) out.append(account);
+        out.push_back('|');
+        out.append(uri);
+        return out;
     }
 };
 
-inline size_t qHash(const ExtensionTrackOwnerKey &key, size_t seed = 0) noexcept
-{
-    return qHashMulti(seed, key.uri, static_cast<int>(key.scope), key.extension, key.account);
-}
+namespace std {
+template <>
+struct hash<ExtensionTrackOwnerKey> {
+    std::size_t operator()(const ExtensionTrackOwnerKey &key) const noexcept
+    {
+        std::size_t h = std::hash<std::string>{}(key.uri);
+        h ^= std::hash<int>{}(static_cast<int>(key.scope)) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= std::hash<std::string>{}(key.extension) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= std::hash<std::string>{}(key.account) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+} // namespace std
 
 // Immutable snapshot of manifest-declared service routing built by ExtensionHost.
 class ServiceRoutingTable final {
 public:
-    static inline const QString settingPrefix = QStringLiteral("extensions.serviceRoute.");
+    static inline const std::string settingPrefix = "extensions.serviceRoute.";
 
     enum class ConnectionStorage { Loading, Loaded, Unavailable };
 
     static std::shared_ptr<const ServiceRoutingTable> empty();
     static std::shared_ptr<const ServiceRoutingTable> build(
-        QVector<ExtensionRouteEntry> extensions,
-        QHash<QString, QString> preferredRoutes = {}, ConnectionStorage storage = ConnectionStorage::Loaded,
+        std::vector<ExtensionRouteEntry> extensions,
+        std::unordered_map<std::string, std::string> preferredRoutes = {},
+        ConnectionStorage storage = ConnectionStorage::Loaded,
         bool checkingFingerprints = false);
 
     bool checkingFingerprints() const { return m_checkingFingerprints; }
     bool observationOwnersReady() const { return !m_checkingFingerprints && m_connectionStorage == ConnectionStorage::Loaded; }
     ConnectionStorage connectionStorage() const { return m_connectionStorage; }
-    bool isEmpty() const { return m_extensions.isEmpty(); }
-    const QHash<QString, QString> &preferredRoutes() const { return m_preferredRoutes; }
+    bool isEmpty() const { return m_extensions.empty(); }
+    const std::unordered_map<std::string, std::string> &preferredRoutes() const { return m_preferredRoutes; }
 
-    ServiceRouteResult routePublicListing(const QString &service, const QString &key) const;
-    ServiceRouteResult routeAccountListing(const QString &service, const QString &key,
-                                           const QString &owningExtensionId = {},
-                                           const QString &owningAccountId = {},
-                                           const QString &instance = {},
-                                           const QString &savedAccountPin = {}) const;
+    ServiceRouteResult routePublicListing(const std::string &service, const std::string &key) const;
+    ServiceRouteResult routeAccountListing(const std::string &service, const std::string &key,
+                                           const std::string &owningExtensionId = {},
+                                           const std::string &owningAccountId = {},
+                                           const std::string &instance = {},
+                                           const std::string &savedAccountPin = {}) const;
     enum class TrackUse { Playback, ExtensionAction };
     ServiceRouteResult routeTrack(const Track &track, TrackUse use = TrackUse::Playback) const;
-    QString playbackWaitReason(const Track &track, const ServiceRouteResult &route) const;
-    QString artworkConnection(const ServiceRouteResult &route) const;
-    DerivedPlaybackRefs derivePlaybackRefs(const QString &extensionId, const QString &itemKey) const;
+    std::string playbackWaitReason(const Track &track, const ServiceRouteResult &route) const;
+    std::string artworkConnection(const ServiceRouteResult &route) const;
+    DerivedPlaybackRefs derivePlaybackRefs(const std::string &extensionId, const std::string &itemKey) const;
 
     // An empty pin permits the ordinary route. A nonempty pin must belong to the active account.
-    std::optional<QString> connectionForAccountPin(const QString &extensionId, const QString &pin) const;
-    std::optional<ExtensionRouteEntry> extension(const QString &extensionId) const;
-    QString primaryService(const QString &extensionId) const;
-    QStringList declaredServices(const QString &extensionId) const;
-    std::optional<ExtensionServiceItem> serviceItem(const QString &extensionId, QStringView subjectKind) const;
-    std::optional<ExtensionServiceItem> playableServiceItem(const QString &extensionId) const;
-    QVector<ExtensionRouteEntry> eligibleProviders(const QString &service) const;
-    QString preferredExtension(const QString &service) const;
+    std::optional<std::string> connectionForAccountPin(const std::string &extensionId, const std::string &pin) const;
+    std::optional<ExtensionRouteEntry> extension(const std::string &extensionId) const;
+    std::string primaryService(const std::string &extensionId) const;
+    std::vector<std::string> declaredServices(const std::string &extensionId) const;
+    std::optional<ExtensionServiceItem> serviceItem(const std::string &extensionId, std::string_view subjectKind) const;
+    std::optional<ExtensionServiceItem> playableServiceItem(const std::string &extensionId) const;
+    std::vector<ExtensionRouteEntry> eligibleProviders(const std::string &service) const;
+    std::string preferredExtension(const std::string &service) const;
 
     bool operator==(const ServiceRoutingTable &other) const;
 
 private:
-    ServiceRouteResult routeToSpecificExtension(const QString &extensionId, const QString &service,
-                                                const QString &key, const QString &connectionId = {},
+    ServiceRouteResult routeToSpecificExtension(const std::string &extensionId, const std::string &service,
+                                                const std::string &key, const std::string &connectionId = {},
                                                 bool requirePlayback = true) const;
-    ServiceRouteResult routePublicListingImpl(const QString &service, const QString &key,
+    ServiceRouteResult routePublicListingImpl(const std::string &service, const std::string &key,
                                               bool requirePlayback) const;
-    ServiceRouteResult routeAccountListingImpl(const QString &service, const QString &key,
-                                               const QString &owningExtensionId,
-                                               const QString &owningAccountId,
-                                               const QString &instance,
+    ServiceRouteResult routeAccountListingImpl(const std::string &service, const std::string &key,
+                                               const std::string &owningExtensionId,
+                                               const std::string &owningAccountId,
+                                               const std::string &instance,
                                                bool requirePlayback,
-                                               const QString &savedAccountPin = {}) const;
+                                               const std::string &savedAccountPin = {}) const;
 
     bool m_checkingFingerprints = false;
     ConnectionStorage m_connectionStorage = ConnectionStorage::Loaded;
-    QVector<ExtensionRouteEntry> m_extensions;
-    QHash<QString, qsizetype> m_extensionIndex;
-    QHash<QString, QVector<qsizetype>> m_eligibleByService;
-    QHash<QString, QVector<qsizetype>> m_disabledByService;
-    QHash<QString, QVector<qsizetype>> m_actionEligibleByService;
-    QHash<QString, QVector<qsizetype>> m_actionDisabledByService;
-    QHash<QString, QString> m_preferredRoutes;
+    std::vector<ExtensionRouteEntry> m_extensions;
+    std::unordered_map<std::string, std::size_t> m_extensionIndex;
+    std::unordered_map<std::string, std::vector<std::size_t>> m_eligibleByService;
+    std::unordered_map<std::string, std::vector<std::size_t>> m_disabledByService;
+    std::unordered_map<std::string, std::vector<std::size_t>> m_actionEligibleByService;
+    std::unordered_map<std::string, std::vector<std::size_t>> m_actionDisabledByService;
+    std::unordered_map<std::string, std::string> m_preferredRoutes;
 };
 
 // Single authoritative effective-scope decision for an extension coordinate claim.
@@ -187,23 +200,23 @@ private:
 // validation. Every path (projection, provenance, admission, lookup) shares this rule.
 ExtensionCatalogue::ObservationScope effectiveExtensionScope(
     const ServiceRoutingTable &routing,
-    const QString &extensionId,
+    const std::string &extensionId,
     ExtensionCatalogue::ReportedScope reportedScope,
     const ExtensionCatalogue::Reference &subjectRef,
-    const QString &listingService = {});
+    const std::string &listingService = {});
 
 bool isEffectivePublicCatalogueSource(
     const ServiceRoutingTable &routing,
-    const QString &extensionId,
+    const std::string &extensionId,
     const ExtensionCatalogue::Source &source,
-    const QString &listingService = {});
+    const std::string &listingService = {});
 
 // Applies the single effective-scope rule to a Track projected from a catalogue Item.
 void applyEffectiveCatalogueScope(
     Track &track,
     const ServiceRoutingTable *routing,
-    const QString &extensionId,
-    const QString &sessionConnectionId,
+    const std::string &extensionId,
+    const std::string &sessionConnectionId,
     const ExtensionCatalogue::Source &source,
     bool playable = true);
 
@@ -211,12 +224,12 @@ void applyEffectiveCatalogueScope(
 void applyEffectiveActionItemScope(
     Track &track,
     const ServiceRoutingTable *routing,
-    const QString &extensionId,
-    const QString &sessionConnectionId,
-    const QString &wireScope,
-    const QString &wireService,
-    const QString &itemKey,
-    const QString &itemListingId = {});
+    const std::string &extensionId,
+    const std::string &sessionConnectionId,
+    const std::string &wireScope,
+    const std::string &wireService,
+    const std::string &itemKey,
+    const std::string &itemListingId = {});
 
 // Single authoritative effective-owner function shared by admission, lookup, projections,
 // caches, rating updates, and the player. When `routing` is null (e.g., unit-test mock
@@ -226,10 +239,10 @@ std::optional<ExtensionTrackOwnerKey> extensionTrackOwnerKey(
     const Track &track,
     const ServiceRoutingTable *routing = nullptr,
     const ServiceRouteResult *resolvedRoute = nullptr,
-    const QString *fallbackActiveConnection = nullptr);
+    const std::string *fallbackActiveConnection = nullptr);
 
-QString trackFlagCacheKey(const Track &track, const ServiceRoutingTable *routing = nullptr);
-QString extensionAlbumCacheKey(const ExtensionTrackOwnerKey &owner, const QString &albumKey);
+std::string trackFlagCacheKey(const Track &track, const ServiceRoutingTable *routing = nullptr);
+std::string extensionAlbumCacheKey(const ExtensionTrackOwnerKey &owner, const std::string &albumKey);
 
 // Count of dual-annotated legacy-vs-account coordinate conflicts detected during lookup.
 std::uint64_t observationPairConflictCount();
@@ -243,19 +256,11 @@ ExtensionObservationMatch resolveExtensionObservation(
     const muzaiten::domain::CoreStore &core,
     const ServiceRoutingTable &routing,
     const MediaRef &ref,
-    const QString &connectionPin = {});
-
-std::optional<std::string> resolveCatalogueItemObservation(
-    const muzaiten::domain::CoreStore &core,
-    const ServiceRoutingTable &routing,
-    const ExtensionCatalogue::Session &session,
-    const ExtensionCatalogue::Item &item,
-    muzaiten::musicdata::RecordKind recordKind,
-    bool *collisionRefused = nullptr);
+    const std::string &connectionPin = {});
 
 struct PublicExtensionMetadata {
-    QString title;
-    qint64 durationMs = 0;
+    std::string title;
+    std::int64_t durationMs = 0;
     bool found = false;
 };
 
@@ -278,11 +283,10 @@ Track::PersistedDisplayFields sharedExtensionDisplayFields(
 // is the exact supplier; all other reads take sharedExtensionDisplayFields.
 Track::PersistedDisplayFields extensionFacingDisplayFields(
     const Track &track,
-    const QString &extensionId,
-    const QString &connectionId,
-    const QSet<QString> &allowedConnections,
+    const std::string &extensionId,
+    const std::string &connectionId,
+    const std::unordered_set<std::string> &allowedConnections,
     const muzaiten::domain::CoreStore *core,
     const ServiceRoutingTable *routing,
     const PublicMetadataCacheLookup &publicCacheLookup = {},
     const muzaiten::domain::CoreViewOptions *viewOptions = nullptr);
-

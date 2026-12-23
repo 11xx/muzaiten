@@ -2,36 +2,35 @@
 
 #include "native/Json.h"
 
-#include <QString>
-
 #include <functional>
 #include <optional>
+#include <string>
 
 namespace FeatureProvider {
 
 struct Resolved {
-    QString path;
-    QString source;
+    std::string path;
+    std::string source;
     muzaiten::native::Json capabilities = muzaiten::native::Json::object();
 };
 
 struct Invocation {
     int exitCode = 4;
     muzaiten::native::Json result = muzaiten::native::Json::object();
-    QString errorCode;
-    QString errorMessage;
+    std::string errorCode;
+    std::string errorMessage;
 };
 
-std::optional<Resolved> discover(const QString &explicitPath, const QString &savedPath);
+std::optional<Resolved> discover(const std::string &explicitPath, const std::string &savedPath);
 
 // First candidate that exists and is executable, WITHOUT the capabilities
 // handshake (capabilities left empty). Interactive one-shot operations use
 // this to avoid paying a full provider process just to probe; callers must
 // fall back to discover() when the trusted invocation fails.
-std::optional<Resolved> resolveTrusted(const QString &explicitPath, const QString &savedPath);
+std::optional<Resolved> resolveTrusted(const std::string &explicitPath, const std::string &savedPath);
 
-Invocation invoke(const QString &path,
-                  const QString &operation,
+Invocation invoke(const std::string &path,
+                  const std::string &operation,
                   const muzaiten::native::Json &parameters,
                   bool relayJsonl,
                   const std::function<bool()> &canceled,

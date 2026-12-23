@@ -1,6 +1,6 @@
 #include "app/DesktopControl.h"
 #include "app/TimingControl.h"
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "core/RuntimeIdentity.h"
 #include "core/TimingHistory.h"
 #include "core/Version.h"

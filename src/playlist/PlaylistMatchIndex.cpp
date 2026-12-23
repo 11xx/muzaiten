@@ -5,25 +5,25 @@
 #include "search/RankConfig.h"
 #include "search/SearchRecord.h"
 
-#include <QString>
-
 #include <algorithm>
 #include <memory>
+#include <string>
+#include <vector>
 
 namespace PlaylistImport {
 
 std::optional<Search::SearchIndex> buildMatchIndex(Database &db,
-                                                  const std::function<bool()> &cancelled)
+                                                   const std::function<bool()> &cancelled)
 {
     constexpr int kBatchRows = 2000;
     const Search::RankConfig rank =
-        Search::RankConfig::fromJsonString(db.setting(QStringLiteral("search.ranking")));
-    QVector<Search::ExcludeMatcher> excludes;
+        Search::RankConfig::fromJsonString(db.setting("search.ranking"));
+    std::vector<Search::ExcludeMatcher> excludes;
     excludes.reserve(rank.excludes.size());
     for (const Search::ExcludeRule &rule : rank.excludes) {
         Search::ExcludeMatcher matcher(rule);
         if (matcher.isValid()) {
-            excludes.append(matcher);
+            excludes.push_back(std::move(matcher));
         }
     }
     const auto excluded = [&excludes](const Search::SearchRecord &rec) {
@@ -42,7 +42,7 @@ std::optional<Search::SearchIndex> buildMatchIndex(Database &db,
     // record ends the library tracks.
     const std::unique_ptr<TrackSearchCursor> cursor = db.beginTrackSearchStream();
     Search::SearchIndex index;
-    QVector<Search::SearchRecord> batch;
+    std::vector<Search::SearchRecord> batch;
     for (bool more = true; more;) {
         if (cancelled()) {
             return std::nullopt;
@@ -56,7 +56,7 @@ std::optional<Search::SearchIndex> buildMatchIndex(Database &db,
         batch = {};
         more = more && !libraryEnded;
     }
-    if (cancelled() || !cursor->lastError().isEmpty()) {
+    if (cancelled() || !cursor->lastError().empty()) {
         return std::nullopt;
     }
     return index;

@@ -175,7 +175,7 @@ QJsonObject makeTrackJson(const QString &name, const QString &occurrenceId = {})
 QJsonObject makeServiceTrackJson(const QString &item, const QString &occurrenceId)
 {
     return {
-        {QStringLiteral("path"), MediaRef{QStringLiteral("example.provider"), item}.toUri()},
+        {QStringLiteral("path"), QString::fromStdString(MediaRef{"example.provider", item.toStdString()}.toUri())},
         {QStringLiteral("title"), item},
         {QStringLiteral("artist"), QStringLiteral("Service Artist")},
         {QStringLiteral("duration_ms"), 200000},
@@ -187,23 +187,23 @@ QJsonObject makeServiceTrackJson(const QString &item, const QString &occurrenceI
 Track makeDsdTrack(const QString &name, const QString &occurrenceId)
 {
     Track t;
-    t.path = QStringLiteral("/music/%1.dsf").arg(name);
-    t.title = name;
-    t.artistName = QStringLiteral("DSD Artist");
-    t.codec = QStringLiteral("dsf");
+    t.path = QStringLiteral("/music/%1.dsf").arg(name).toStdString();
+    t.title = name.toStdString();
+    t.artistName = "DSD Artist";
+    t.codec = "dsf";
     t.durationMs = 240000;
-    t.queueOccurrenceId = occurrenceId;
+    t.queueOccurrenceId = occurrenceId.toStdString();
     return t;
 }
 
 Track makeLocalTrack(const QString &name, const QString &occurrenceId)
 {
     Track t;
-    t.path = QStringLiteral("/music/%1.flac").arg(name);
-    t.title = name;
-    t.artistName = QStringLiteral("Artist");
+    t.path = QStringLiteral("/music/%1.flac").arg(name).toStdString();
+    t.title = name.toStdString();
+    t.artistName = "Artist";
     t.durationMs = 180000;
-    t.queueOccurrenceId = occurrenceId;
+    t.queueOccurrenceId = occurrenceId.toStdString();
     return t;
 }
 
@@ -211,7 +211,7 @@ QStringList queueOccurrenceIds(const PlayerCore &player)
 {
     QStringList out;
     for (const Track &t : player.queue()) {
-        out.push_back(t.queueOccurrenceId);
+        out.push_back(QString::fromStdString(t.queueOccurrenceId));
     }
     return out;
 }
@@ -642,7 +642,7 @@ private slots:
         transport.flushDomainAcksReversed();
         const auto manifest1 = transport.pinManifest();
         QVERIFY(manifest1 != nullptr);
-        const auto qEntry = manifest1->domain(QStringLiteral("queue"));
+        const auto qEntry = manifest1->domain("queue");
         QVERIFY(qEntry.has_value());
         QCOMPARE(qEntry->sequence, quint64{7});
 
@@ -652,7 +652,7 @@ private slots:
         QVERIFY(transport.needsRebase(QStringLiteral("catalogue")));
         transport.triggerCompactionRebase(QStringLiteral("catalogue"), 2);
         const auto manifest2 = transport.pinManifest();
-        QCOMPARE(manifest2->domain(QStringLiteral("catalogue"))->baseGeneration, quint64{2});
+        QCOMPARE(manifest2->domain("catalogue")->baseGeneration, quint64{2});
         transport.acknowledgeRebase(QStringLiteral("catalogue"));
         QVERIFY(!transport.needsRebase(QStringLiteral("catalogue")));
 
@@ -844,7 +844,7 @@ private slots:
 
         QVector<QJsonObject> failEvents;
         QVERIFY(resolver.failResolve(resolver.resolveRequests.last().id,
-                                     {QStringLiteral("upstream_unavailable"), QStringLiteral("Stream unreachable")}));
+                                     {"upstream_unavailable", "Stream unreachable"}));
         QVERIFY(subClient.waitForEvent([&](const QJsonObject &ev) {
             return ev.value(QStringLiteral("type")) == QLatin1String("milestone")
                 && ev.value(QStringLiteral("stage")) == QLatin1String("failed")
@@ -871,7 +871,7 @@ private slots:
             PlayerCore::PlaybackStartPlan plan;
             if (isDsdTrack(t)) {
                 plan.action = PlayerCore::PlaybackStartPlan::Action::DeferForDsdTakeover;
-                plan.device = QStringLiteral("hw:3");
+                plan.device = "hw:3";
             }
             return plan;
         });
@@ -1052,16 +1052,21 @@ private slots:
         };
 
         // Store a real session-memory secret in ExtensionSecrets AND construct a real vault passphrase Sensitive value.
-        ExtensionSecrets secrets({m_stateRoot->path()}, m_stateRoot->path(), ExtensionSecretBackend::SessionMemory);
+        const std::string rootStd = m_stateRoot->path().toStdString();
+        ExtensionSecrets secrets({rootStd}, rootStd, ExtensionSecretBackend::SessionMemory);
         bool putDone = false;
         ExtensionSecrets::Result putRes = ExtensionSecrets::Result::Unavailable;
-        secrets.request(QStringLiteral("test.ext"), QByteArrayLiteral("fp-1"), QStringLiteral("conn-1"),
-                        QStringLiteral("oauth"), ExtensionSecrets::Operation::Put, canarySessionMem.toUtf8(),
+        const std::string secretVal = canarySessionMem.toStdString();
+        secrets.request("test.ext",
+                        "fp-1",
+                        "conn-1",
+                        "oauth", ExtensionSecrets::Operation::Put,
+                        secretVal,
                         muzaiten::native::Deadline(5000), [] { return true; },
-                        [&](ExtensionSecrets::Result r, QByteArrayView) { putRes = r; putDone = true; });
+                        [&](ExtensionSecrets::Result r, std::string_view) { putRes = r; putDone = true; });
         QVERIFY(QTest::qWaitFor([&] { return putDone; }, 2000));
         QCOMPARE(putRes, ExtensionSecrets::Result::Ok);
-        const auto vaultPassVal = ExtensionSecrets::passphrase(canaryVaultPass);
+        const auto vaultPassVal = ExtensionSecrets::passphrase(canaryVaultPass.toStdString());
         QVERIFY(vaultPassVal != nullptr);
         SecretRedactor::ScopedSecret protectedFieldGuard(SecretRedactor::global(), canaryProtected.toUtf8());
 

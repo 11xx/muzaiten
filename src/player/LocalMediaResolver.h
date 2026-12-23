@@ -2,9 +2,12 @@
 
 #include "player/MediaResolver.h"
 
+#include <functional>
+#include <string>
+
 class LocalMediaResolver final : public MediaResolver {
 public:
-    using PathResolver = std::function<QString(const Track &)>;
+    using PathResolver = std::function<std::string(const Track &)>;
     explicit LocalMediaResolver(PathResolver resolver = {});
     Async::RequestId resolve(const Track &track, ResolvePurpose purpose, Done done) override;
     void cancel(Async::RequestId request) override;

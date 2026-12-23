@@ -2,24 +2,24 @@
 
 #include "core/Track.h"
 
-#include <QByteArray>
-#include <QList>
-#include <QPair>
-#include <QString>
-#include <QVector>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace LastFmApi {
 
-using Params = QList<QPair<QString, QString>>;
+using Params = std::vector<std::pair<std::string, std::string>>;
 
 struct Scrobble {
-    QString artist;
-    QString track;
-    qint64 timestamp = 0;
-    QString album;
-    QString albumArtist;
+    std::string artist;
+    std::string track;
+    std::int64_t timestamp = 0;
+    std::string album;
+    std::string albumArtist;
     int trackNumber = 0;
-    QString mbid;
+    std::string mbid;
     int durationSecs = 0;
 };
 
@@ -27,13 +27,13 @@ struct Response {
     bool parsed = false;
     bool ok = false;
     int errorCode = 0;
-    QString errorMessage;
+    std::string errorMessage;
     int accepted = -1;
     int ignored = -1;
-    QVector<int> ignoredCodes;
-    QString token;
-    QString sessionName;
-    QString sessionKey;
+    std::vector<int> ignoredCodes;
+    std::string token;
+    std::string sessionName;
+    std::string sessionKey;
 };
 
 enum class FailureAction {
@@ -44,17 +44,17 @@ enum class FailureAction {
     Ignore,
 };
 
-void addParam(Params &params, const QString &key, const QString &value);
-void addParamIfPresent(Params &params, const QString &key, const QString &value);
-QString signature(const Params &params, const QString &secret);
-QByteArray formBody(const Params &params);
-Response parseXml(const QByteArray &body);
+void addParam(Params &params, std::string key, std::string value);
+void addParamIfPresent(Params &params, std::string key, std::string_view value);
+std::string signature(const Params &params, std::string_view secret);
+std::string formBody(const Params &params);
+Response parseXml(std::string_view body);
 FailureAction scrobbleFailureAction(const Response &response, bool networkError);
-QString trackTitle(const Track &track);
-QString artistName(const Track &track);
+std::string trackTitle(const Track &track);
+std::string artistName(const Track &track);
 bool hasMinimumMetadata(const Track &track);
 bool isKnownTooShortToScrobble(const Track &track);
-Scrobble scrobbleFromTrack(const Track &track, qint64 timestamp);
+Scrobble scrobbleFromTrack(const Track &track, std::int64_t timestamp);
 void addScrobbleParams(Params &params, const Scrobble &scrobble, int index);
 
 } // namespace LastFmApi

@@ -202,7 +202,7 @@ void RatingSyncService::selectTrackForRating(QString path, std::function<void(Tr
         return;
     }
     auto track = std::make_shared<Track>();
-    track->path = std::move(path);
+    track->path = nativePath.toStdString();
     auto read = m_coreOwner->readPair(m_alive.token(), [path = nativePath.toStdString(), track]
         (const PairedRead &snapshot, const auto &) -> CoreResult<void> {
         auto selection = snapshot.core.ratingSelection(path);
@@ -219,20 +219,20 @@ void RatingSyncService::selectTrackForRating(QString path, std::function<void(Tr
                     std::span<const std::uint8_t>(current.archive.data(), current.archive.size()),
                     current.archiveSize, 256 * 1024);
                 if (metadata) {
-                    const auto firstTag = [&](const char *key) -> QString {
+                    const auto firstTag = [&](const char *key) -> std::string {
                         const auto it = metadata->tags.find(key);
                         return (it != metadata->tags.end() && !it->second.empty())
-                            ? QString::fromStdString(it->second.front())
-                            : QString{};
+                            ? it->second.front()
+                            : std::string{};
                     };
                     track->title = firstTag("TITLE");
                     track->albumTitle = firstTag("ALBUM");
-                    track->localFile = LocalFileIdentity{QString::fromStdString(selected.file), selected.version, *native};
+                    track->localFile = LocalFileIdentity{selected.file, selected.version, *native};
                     auto &identity = track->localCatalogue.emplace();
-                    identity.recording = QString::fromStdString(selected.recording);
-                    identity.observedRecording = QString::fromStdString(current.recording);
+                    identity.recording = selected.recording;
+                    identity.observedRecording = current.recording;
                     if (const auto group = snapshot.core.canonical(AliasRelation::SameAs, selected.recording))
-                        identity.canonicalRecording = QString::fromStdString(group->canonical);
+                        identity.canonicalRecording = group->canonical;
                     else
                         identity.canonicalRecording = identity.recording;
                     return {};
@@ -302,7 +302,7 @@ std::shared_ptr<RatingSyncService::PreparedRating> RatingSyncService::prepareLoc
                 current.file, attempt.held.observed, *liveWitness);
             return published && *published;
         }();
-        if (current.file != attempt.held.id.toStdString() || !witnessCurrent)
+        if (current.file != attempt.held.id || !witnessCurrent)
             return finish(std::unexpected(CoreError{CoreErrorCode::StaleRevision, "The selected file changed before the rating edit"}));
         if (!attempt.recording.empty()) {
             const auto group = core->canonical(AliasRelation::SameAs, attempt.recording);
@@ -326,7 +326,7 @@ void RatingSyncService::submitPreparedRating(std::shared_ptr<LocalRatingAttempt>
     const auto reject = [this, &attempt, allowDuringShutdown](QString error) {
         const QString subject = !attempt->recording.empty()
             ? QString::fromStdString(attempt->recording)
-            : attempt->track.path;
+            : QString::fromStdString(attempt->track.path);
         recordTrackedEditOutcome(attempt->editToken, subject, false, error, allowDuringShutdown);
         if (attempt->reply) attempt->reply({std::move(error), {}, {}, {}, -1, {}});
     };
@@ -370,7 +370,7 @@ void RatingSyncService::submitPreparedRating(std::shared_ptr<LocalRatingAttempt>
                 const QString detail = QString::fromStdString(saved.error().detail);
                 const QString failedSubject = !attempt->recording.empty()
                     ? QString::fromStdString(attempt->recording)
-                    : attempt->track.path;
+                    : QString::fromStdString(attempt->track.path);
                 recordTrackedEditOutcome(attempt->editToken, failedSubject, false, detail, allowDuringShutdown);
                 if (attempt->reply) attempt->reply({detail, {}, {}, {}, -1, {}});
                 pumpFlushQueue();
@@ -385,10 +385,10 @@ void RatingSyncService::submitPreparedRating(std::shared_ptr<LocalRatingAttempt>
                     attempt->rating, attempt->surface, QString::fromStdString(saved->revisions.front())});
             }
             const auto &displayPath = attempt->track.path;
-            if (scanPathWitness(displayPath.toUtf8().toStdString()) == selected->selectedSource) {
+            if (scanPathWitness(displayPath) == selected->selectedSource) {
                 m_player.updateTrackRating(displayPath, attempt->rating, attempt->rating >= 0, /*useFileFallback=*/false,
-                                           QString::fromStdString(selected->recording));
-                ratingChanged(displayPath, attempt->rating, attempt->rating >= 0);
+                                           selected->recording);
+                ratingChanged(QString::fromStdString(displayPath), attempt->rating, attempt->rating >= 0);
             }
             queueChanged();
             startCoreRatingWorker();
@@ -418,7 +418,7 @@ void RatingSyncService::applyIsolatedRatingInternal(const Track &track, int rati
     using namespace muzaiten::domain;
     if (busyOut) *busyOut = false;
     if (!allowDuringShutdown && editToken != 0) m_activeTrackedTokens.insert(editToken);
-    const QString fallbackSubject = !expectedSubject.isEmpty() ? expectedSubject : track.path;
+    const QString fallbackSubject = !expectedSubject.isEmpty() ? expectedSubject : QString::fromStdString(track.path);
     const auto reject = [this, reply, editToken, fallbackSubject, allowDuringShutdown](QString error) {
         recordTrackedEditOutcome(editToken, fallbackSubject, false, error, allowDuringShutdown);
         if (reply) reply({std::move(error), {}, {}, {}, -1, {}});
@@ -427,19 +427,19 @@ void RatingSyncService::applyIsolatedRatingInternal(const Track &track, int rati
         reject(QStringLiteral("Core recording rating is unavailable"));
         return;
     }
-    const QByteArray nativePath = track.path.toUtf8();
-    if (!track.localFile || QString::fromUtf8(nativePath) != track.path) {
+    const QString qPath = QString::fromStdString(track.path);
+    if (!track.localFile || qPath.toStdString() != track.path) {
         reject(QStringLiteral("Select the current file before editing its rating"));
         return;
     }
 
     auto attempt = std::make_shared<LocalRatingAttempt>(LocalRatingAttempt{
         m_coreOwner->ratingCorePath(),
-        nativePath.toStdString(),
+        track.path,
         *track.localFile,
         !expectedSubject.isEmpty()
             ? expectedSubject.toStdString()
-            : (track.localCatalogue ? track.localCatalogue->recording.toStdString() : std::string{}),
+            : (track.localCatalogue ? track.localCatalogue->recording : std::string{}),
         track,
         rating,
         std::move(surface),
@@ -553,20 +553,21 @@ void RatingSyncService::editPersonalAnnotationInternal(QString subject, const QS
 void RatingSyncService::projectPersonalRating(const QString &subject, int rating,
     const std::optional<ExtensionTrackOwnerKey> &ownerKey)
 {
-    QSet<QString> matchingPaths;
+    const std::string subjectStd = subject.toStdString();
+    std::unordered_set<std::string> matchingPaths;
     const auto matches = [&](const Track &track) {
-        return track.localCatalogue && (track.localCatalogue->recording == subject
-            || track.localCatalogue->canonicalRecording == subject
-            || track.localCatalogue->observedRecording == subject);
+        return track.localCatalogue && (track.localCatalogue->recording == subjectStd
+            || track.localCatalogue->canonicalRecording == subjectStd
+            || track.localCatalogue->observedRecording == subjectStd);
     };
     for (const Track &queued : m_player.queue()) {
         if (matches(queued)) matchingPaths.insert(queued.path);
     }
     if (matches(m_player.currentTrack())) matchingPaths.insert(m_player.currentTrack().path);
     if (ownerKey && ownerKey->valid()) matchingPaths.insert(ownerKey->uri);
-    for (const QString &path : matchingPaths) {
+    for (const std::string &path : matchingPaths) {
         m_player.updateTrackRating(path, rating, rating >= 0, /*useFileFallback=*/false,
-                                   subject, ownerKey);
+                                   subjectStd, ownerKey);
     }
 }
 
@@ -632,7 +633,7 @@ void RatingSyncService::flushEdits(std::vector<PendingFlushEdit> edits,
     }
     if (m_stopping) {
         for (const auto &edit : edits) {
-            const QString subject = !edit.rawSubject.isEmpty() ? edit.rawSubject : edit.track.path;
+            const QString subject = !edit.rawSubject.isEmpty() ? edit.rawSubject : QString::fromStdString(edit.track.path);
             recordFlushFailure(subject, edit.isPreference, QStringLiteral("Rating service is already shutting down"));
         }
         return;
@@ -648,7 +649,7 @@ void RatingSyncService::pumpFlushQueue()
     while (!m_flushQueue.empty()) {
         if (!hasCoreOwner()) {
             for (const auto &remaining : m_flushQueue) {
-                const QString subject = !remaining.rawSubject.isEmpty() ? remaining.rawSubject : remaining.track.path;
+                const QString subject = !remaining.rawSubject.isEmpty() ? remaining.rawSubject : QString::fromStdString(remaining.track.path);
                 recordFlushFailure(subject, remaining.isPreference, QStringLiteral("Core owner is unavailable"));
             }
             m_flushQueue.clear();
@@ -660,7 +661,7 @@ void RatingSyncService::pumpFlushQueue()
 
         PendingFlushEdit item = std::move(m_flushQueue.front());
         m_flushQueue.pop_front();
-        const QString itemSubject = !item.rawSubject.isEmpty() ? item.rawSubject : item.track.path;
+        const QString itemSubject = !item.rawSubject.isEmpty() ? item.rawSubject : QString::fromStdString(item.track.path);
 
         if (!item.initialized) {
             const auto store = CoreStore::open(m_coreOwner->ratingCorePath());
@@ -677,10 +678,10 @@ void RatingSyncService::pumpFlushQueue()
                 ? std::string{} : item.rawSubject.toStdString();
             if (subject.empty() && item.track.localFile) {
                 if (item.track.localFile->adHoc) {
-                    if (item.track.localCatalogue && !item.track.localCatalogue->recording.isEmpty()) {
-                        subject = item.track.localCatalogue->recording.toStdString();
+                    if (item.track.localCatalogue && !item.track.localCatalogue->recording.empty()) {
+                        subject = item.track.localCatalogue->recording;
                     } else {
-                        const auto capture = store->currentFileCapture(item.track.localFile->id.toStdString());
+                        const auto capture = store->currentFileCapture(item.track.localFile->id);
                         if (!capture) {
                             recordFlushFailure(itemSubject, item.isPreference,
                                 QString::fromStdString(capture.error().detail));
@@ -694,8 +695,7 @@ void RatingSyncService::pumpFlushQueue()
                         subject = (*capture)->recording;
                     }
                 } else {
-                    const auto native = item.track.path.toUtf8().toStdString();
-                    const auto sel = store->ratingSelection(native);
+                    const auto sel = store->ratingSelection(item.track.path);
                     if (!sel) {
                         recordFlushFailure(itemSubject, item.isPreference, QString::fromStdString(sel.error().detail));
                         continue;
@@ -739,7 +739,7 @@ void RatingSyncService::pumpFlushQueue()
             item.initialized = true;
         }
 
-        const QString resolvedSubject = !item.rawSubject.isEmpty() ? item.rawSubject : item.track.path;
+        const QString resolvedSubject = !item.rawSubject.isEmpty() ? item.rawSubject : QString::fromStdString(item.track.path);
         const auto expected = item.hasExpectedHeads
             ? std::optional<std::vector<std::string>>(item.expectedHeads) : std::nullopt;
         bool busy = false;
@@ -825,12 +825,12 @@ void RatingSyncService::reviewRecording(Track track, std::string recording, std:
     auto read = m_coreOwner->readPair(m_alive.token(), [page, track = std::move(track), split]
         (const PairedRead &snapshot, const auto &) -> CoreResult<void> {
         if (page->recording.empty()) {
-            const QByteArray path = track.path.toUtf8();
-            if (path.isEmpty() || QString::fromUtf8(path) != track.path)
+            const QString qPath = QString::fromStdString(track.path);
+            if (track.path.empty() || qPath.toStdString() != track.path)
                 return std::unexpected(CoreError{CoreErrorCode::UnsafePath, "Choose a current local recording"});
-            const auto selected = snapshot.core.ratingSelection(path.toStdString());
+            const auto selected = snapshot.core.ratingSelection(track.path);
             if (!selected) return std::unexpected(selected.error());
-            if (!*selected || (track.localFile && ((*selected)->file != track.localFile->id.toStdString()
+            if (!*selected || (track.localFile && ((*selected)->file != track.localFile->id
                     || (*selected)->version != track.localFile->placementVersion
                     || !(*selected)->selectedSource
                     || !scanWitnessMatchesPersisted(*(*selected)->selectedSource, track.localFile->observed))))
@@ -912,16 +912,16 @@ void RatingSyncService::applyTrackRating(const Track &track, int rating, const Q
     }
     const auto old = m_database.trackRatingSnapshot(track.path);
     const bool ok = rating < 0 ? m_database.clearUserTrackRating(track.path) : m_database.setUserTrackRating(track.path, rating);
-    if (!ok) { notice(QStringLiteral("Rating could not be saved: %1").arg(m_database.lastError()), 10000); return; }
-    const bool queued = rating >= 0 ? m_database.setPendingTrackRatingWrite(track.path, rating, QStringLiteral("pending"))
+    if (!ok) { notice(QStringLiteral("Rating could not be saved: %1").arg(QString::fromStdString(m_database.lastError())), 10000); return; }
+    const bool queued = rating >= 0 ? m_database.setPendingTrackRatingWrite(track.path, rating, "pending")
                                     : m_database.clearPendingTrackRatingWrite(track.path);
-    if (!queued) notice(QStringLiteral("Rating tag intent could not be saved: %1").arg(m_database.lastError()), 10000);
+    if (!queued) notice(QStringLiteral("Rating tag intent could not be saved: %1").arg(QString::fromStdString(m_database.lastError())), 10000);
     Track eventTrack = track;
-    if (eventTrack.musicBrainz.recordingId.isEmpty()) eventTrack.musicBrainz.recordingId = old.mbRecordingId;
+    if (eventTrack.musicBrainz.recordingId.empty()) eventTrack.musicBrainz.recordingId = old.mbRecordingId;
     ratingEvent({eventTrack,old.hasUserRating,old.userRating0To100,old.effectiveRating0To100,rating,surface});
     const int effective = rating >= 0 ? rating : track.rating0To100;
     m_player.updateTrackRating(track.path,effective,rating >= 0);
-    ratingChanged(track.path,effective,rating >= 0);
+    ratingChanged(QString::fromStdString(track.path),effective,rating >= 0);
     queueChanged();
     if (rating >= 0 && m_local && queued) schedulePending();
 }
@@ -932,9 +932,11 @@ void RatingSyncService::applyAlbumRating(const QString &artist, const QString &a
         notice(QStringLiteral("Album rating requires an explicit Core release selection"), 5000);
         return;
     }
-    const bool ok = rating < 0 ? m_database.clearUserAlbumRating(artist,album) : m_database.setUserAlbumRating(artist,album,rating);
+    const std::string artistStd = artist.toStdString();
+    const std::string albumStd = album.toStdString();
+    const bool ok = rating < 0 ? m_database.clearUserAlbumRating(artistStd, albumStd) : m_database.setUserAlbumRating(artistStd, albumStd, rating);
     if (ok) albumRatingChanged();
-    else notice(QStringLiteral("Album rating could not be saved: %1").arg(m_database.lastError()),10000);
+    else notice(QStringLiteral("Album rating could not be saved: %1").arg(QString::fromStdString(m_database.lastError())),10000);
 }
 void RatingSyncService::start(QVector<Track> tracks, RatingTagSyncRequest::Scope scope)
 {
@@ -950,19 +952,21 @@ void RatingSyncService::start(QVector<Track> tracks, RatingTagSyncRequest::Scope
     }
     if (tracks.isEmpty()) { notice(QStringLiteral("No rating tags to sync"),5000); return; }
     RatingTagSyncRequest request;
-    request.scope = scope; request.tracks = std::move(tracks); request.linkRoots = m_database.linkRoots();
+    request.scope = scope;
+    request.tracks.assign(tracks.begin(), tracks.end());
+    request.linkRoots = m_database.linkRoots();
     if (m_thread.joinable()) m_thread.join();
     auto worker = std::make_shared<RatingTagSyncWorker>(m_databasePath, std::move(request));
     m_worker = worker;
     auto *ownerLoop = &muzaiten::native::EventLoop::requireCurrent();
     const auto alive = m_alive.token();
-    worker->progress.connect(alive, [this, ownerLoop, alive](int checked, int total, const QString &) {
+    worker->progress.connect(alive, [this, ownerLoop, alive](int checked, int total, const std::string &) {
         muzaiten::native::postGuarded(*ownerLoop, alive, [this, checked, total]() {
             progress(checked, total);
         });
     });
-    worker->finished.connect(alive, [this, ownerLoop, alive](RatingTagSyncSummary summary, QString error) {
-        muzaiten::native::postGuarded(*ownerLoop, alive, [this, summary = std::move(summary), error = std::move(error)]() mutable {
+    worker->finished.connect(alive, [this, ownerLoop, alive](RatingTagSyncSummary summary, std::string error) {
+        muzaiten::native::postGuarded(*ownerLoop, alive, [this, summary = std::move(summary), error = QString::fromStdString(error)]() mutable {
             if (m_thread.joinable()) m_thread.join();
             m_worker.reset();
             for (const auto &update : summary.updates) {
@@ -970,9 +974,9 @@ void RatingSyncService::start(QVector<Track> tracks, RatingTagSyncRequest::Scope
                 if (!current.found) continue;
                 m_player.applyRatingSync(update.path, update.effectiveRating0To100);
                 m_player.updateTrackRating(update.path, current.effectiveRating0To100, current.hasUserRating);
-                ratingChanged(update.path, current.effectiveRating0To100, current.hasUserRating);
+                ratingChanged(QString::fromStdString(update.path), current.effectiveRating0To100, current.hasUserRating);
             }
-            if (!summary.updates.isEmpty()) queueChanged();
+            if (!summary.updates.empty()) queueChanged();
             finished(summary, error);
             if (m_stopping) { maybeEmitStopped(); return; }
             if (std::exchange(m_pending, false)) {
@@ -986,7 +990,7 @@ void RatingSyncService::syncCurrentTrack()
 {
     if (!legacySyncAvailable()) return;
     const auto track = m_player.currentTrack();
-    if (!m_local || track.path.isEmpty() || track.effectiveRating0To100 < 0) {
+    if (!m_local || track.path.empty() || track.effectiveRating0To100 < 0) {
         notice(QStringLiteral("No current local rated track to sync"), 5000);
         return;
     }
@@ -999,19 +1003,33 @@ void RatingSyncService::syncArtist(const QString &artist)
         notice(QStringLiteral("No current local artist to sync"), 5000);
         return;
     }
+    const std::string artistStd = artist.toStdString();
     QVector<Track> tracks;
-    for (const auto &track : m_database.tracksWithUserRatings() + m_database.tracksWithPendingRatingWrites()) {
-        if (track.albumArtistName == artist && std::none_of(tracks.cbegin(),tracks.cend(),[&track](const Track &queued) { return queued.path == track.path; })) tracks.append(track);
-    }
+    const auto collect = [&](const std::vector<Track> &list) {
+        for (const auto &track : list) {
+            if (track.albumArtistName == artistStd && std::none_of(tracks.cbegin(), tracks.cend(),
+                [&track](const Track &queued) { return queued.path == track.path; })) {
+                tracks.append(track);
+            }
+        }
+    };
+    collect(m_database.tracksWithUserRatings());
+    collect(m_database.tracksWithPendingRatingWrites());
     start(std::move(tracks),RatingTagSyncRequest::Scope::CurrentArtist);
 }
 void RatingSyncService::syncAll()
 {
-    if (legacySyncAvailable()) start(m_database.tracksWithUserRatings(), RatingTagSyncRequest::Scope::SavedRatedTracks);
+    if (legacySyncAvailable()) {
+        const auto rated = m_database.tracksWithUserRatings();
+        start(QVector<Track>(rated.begin(), rated.end()), RatingTagSyncRequest::Scope::SavedRatedTracks);
+    }
 }
 void RatingSyncService::retryPending()
 {
-    if (legacySyncAvailable()) start(m_database.tracksWithPendingRatingWrites(), RatingTagSyncRequest::Scope::PendingWrites);
+    if (legacySyncAvailable()) {
+        const auto pending = m_database.tracksWithPendingRatingWrites();
+        start(QVector<Track>(pending.begin(), pending.end()), RatingTagSyncRequest::Scope::PendingWrites);
+    }
 }
 void RatingSyncService::schedulePending()
 {

@@ -4,8 +4,8 @@
 #include "app/AppPaths.h"
 #include "app/StoreGeneration.h"
 #include "app/LegacySource.h"
-#include "core/JsonQt.h"
-#include "db/SqlUtilQt.h"
+#include "runtime/JsonQt.h"
+#include "db/SqlUtil.h"
 #include "features/FeatureStore.h"
 #include "native/SqliteDb.h"
 
@@ -17,6 +17,8 @@
 #include <optional>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace StartupStorage {
 namespace {
@@ -112,11 +114,11 @@ QString inspectStore(const StorageProbe &store, const QString &scratchParent, bo
         return {};
     }
     if (openedFeatures != nullptr && store.name == QStringLiteral("features")) {
-        QString error;
-        *openedFeatures = FeatureStore::openInspected(store.path, &error);
-        return error;
+        std::string error;
+        *openedFeatures = FeatureStore::openInspected(store.path.toStdString(), &error);
+        return QString::fromStdString(error);
     }
-    QString error;
+    std::string error;
     muzaiten::native::SqliteOpenOptions opts;
     opts.readOnly = true;
     opts.createIfMissing = false;
@@ -124,48 +126,50 @@ QString inspectStore(const StorageProbe &store, const QString &scratchParent, bo
     opts.foreignKeys = false;
     opts.synchronousNormal = false;
     opts.busyTimeoutMs = 1000;
-    auto opened = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(store.path), opts);
+    auto opened = muzaiten::native::SqliteDb::open(std::filesystem::path(store.path.toStdString()), opts);
     if (!opened) {
-        error = SqlUtil::fromUtf8(opened.error());
+        error = opened.error();
     } else {
         auto &db = *opened;
-        QSet<QString> tables;
+        std::unordered_set<std::string> tables;
         if (auto stmt = SqlUtil::prepare(db, "SELECT name FROM sqlite_master WHERE type = 'table';", &error)) {
             bool hadError = false;
             while (SqlUtil::stepChecked(*stmt, &hadError, &error)) {
                 tables.insert(SqlUtil::columnString(*stmt, 0));
             }
         }
-        if (error.isEmpty()) {
+        if (error.empty()) {
             if (!store.versionTable.isEmpty()) {
-                (void)SqlUtil::validateSchemaVersion(db, store.versionTable, store.versionKey, store.version, &error);
+                (void)SqlUtil::validateSchemaVersion(db, store.versionTable.toStdString(),
+                                                     store.versionKey.toStdString(), store.version, &error);
             }
-            if (store.name == QStringLiteral("artwork") && error.isEmpty()) {
+            if (store.name == QStringLiteral("artwork") && error.empty()) {
                 if (auto uv = SqlUtil::prepare(db, "PRAGMA user_version;", &error)) {
                     bool hadError = false;
                     if (!SqlUtil::stepChecked(*uv, &hadError, &error)) {
-                        if (error.isEmpty()) error = QStringLiteral("Could not read artwork cache schema version");
+                        if (error.empty()) error = "Could not read artwork cache schema version";
                     } else if (uv->columnInt(0) > 1) {
-                        error = QStringLiteral("Unsupported artwork cache schema version: %1").arg(uv->columnInt(0));
+                        error = "Unsupported artwork cache schema version: " + std::to_string(uv->columnInt(0));
                     }
                 }
             }
-            const QMap<QString, QPair<QString, QString>> probes{
-                {QStringLiteral("artwork"), {QStringLiteral("artwork_blobs"), QStringLiteral("cache_key, data")}},
-                {QStringLiteral("features"), {QStringLiteral("files"), QStringLiteral("path, status")}},
+            const std::unordered_map<std::string, std::pair<std::string, std::string>> probes{
+                {"artwork", {"artwork_blobs", "cache_key, data"}},
+                {"features", {"files", "path, status"}},
             };
-            const auto probe = probes.value(store.name);
-            if (error.isEmpty() && !tables.isEmpty()) {
+            const auto probeIt = probes.find(store.name.toStdString());
+            if (error.empty() && !tables.empty() && probeIt != probes.end()) {
+                const auto &probe = probeIt->second;
                 if (!tables.contains(probe.first)) {
-                    error = QStringLiteral("Unrecognized database schema");
+                    error = "Unrecognized database schema";
                 } else {
-                    (void)SqlUtil::exec(db, QStringLiteral("SELECT %1 FROM %2 LIMIT 0").arg(probe.second, probe.first), &error);
+                    (void)SqlUtil::exec(db, "SELECT " + probe.second + " FROM " + probe.first + " LIMIT 0", &error);
                 }
             }
         }
         db.close();
     }
-    return error;
+    return QString::fromStdString(error);
 }
 
 } // namespace

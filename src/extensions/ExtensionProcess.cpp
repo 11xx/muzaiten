@@ -1,5 +1,5 @@
 #include "extensions/ExtensionProcess.h"
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "extensions/ExtensionSecrets.h"
 #include "core/PlaybackTiming.h"
 #include "core/Version.h"
@@ -37,6 +37,14 @@ constexpr qsizetype bulkLineLimit = 16 * 1024 * 1024;
 constexpr int pendingLimit = 16;
 constexpr qint64 lateReplyMs = 120000;
 constexpr int maxLogFramesPerSecond = 256;
+
+void wipeQBytes(QByteArray &bytes) noexcept
+{
+    if (!bytes.isEmpty() && bytes.isDetached()) {
+        sodium_memzero(bytes.data(), static_cast<size_t>(bytes.size()));
+    }
+    bytes.clear();
+}
 
 qint64 now() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 qint64 wallNowMs() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count(); }
@@ -308,7 +316,7 @@ struct ExtensionProcess::RunState {
     std::condition_variable stdoutCv;
     QByteArray stdoutPending;
 
-    ~RunState() { ExtensionSecrets::wipe(stdoutPending); }
+    ~RunState() { wipeQBytes(stdoutPending); }
 };
 
 ExtensionProcess::ExtensionProcess(ExtensionManifest manifest, QString data, QString state,
@@ -336,7 +344,7 @@ ExtensionProcess::~ExtensionProcess()
         state->cancelled.store(true, std::memory_order_release);
         {
             std::scoped_lock lk(state->stdoutMutex);
-            ExtensionSecrets::wipe(state->stdoutPending);
+            wipeQBytes(state->stdoutPending);
         }
         state->stdoutCv.notify_all();
         const pid_t pgid = state->pgid.exchange(0, std::memory_order_acq_rel);
@@ -351,7 +359,7 @@ ExtensionProcess::~ExtensionProcess()
         killPgidNow(static_cast<pid_t>(m_processGroupId));
     }
     m_processGroupId = 0;
-    ExtensionSecrets::wipe(m_input);
+    wipeQBytes(m_input);
 }
 
 void ExtensionProcess::killProcessGroup()
@@ -476,7 +484,7 @@ bool ExtensionProcess::start()
             state->stdoutCv.notify_all();
             if (!alive.alive()) {
                 std::scoped_lock lk(state->stdoutMutex);
-                ExtensionSecrets::wipe(state->stdoutPending);
+                wipeQBytes(state->stdoutPending);
                 return;
             }
             muzaiten::native::postGuarded(*ownerLoop, alive, [this, gen]() {
@@ -658,7 +666,7 @@ bool ExtensionProcess::send(const muzaiten::native::Json &message, quint64 timin
     line.append('\n');
     const qsizetype size = line.size();
     if (size > defaultLineLimit || state->pendingWriteBytes.load(std::memory_order_acquire) + size > 4 * defaultLineLimit) {
-        if (sensitive) ExtensionSecrets::wipe(line);
+        if (sensitive) wipeQBytes(line);
         dispatched(false);
         fail(QStringLiteral("extension_output_limit"));
         return false;
@@ -674,7 +682,7 @@ bool ExtensionProcess::send(const muzaiten::native::Json &message, quint64 timin
                 ok = state->proc->writeStdin(
                     std::string_view(line.constData(), static_cast<size_t>(line.size())));
             }
-            if (sensitive) ExtensionSecrets::wipe(line);
+            if (sensitive) wipeQBytes(line);
             state->pendingWriteBytes.fetch_sub(size, std::memory_order_acq_rel);
             if (!ok && !state->cancelled.load(std::memory_order_acquire) && alive.alive()) {
                 muzaiten::native::postGuarded(*ownerLoop, alive, [this, gen]() {
@@ -689,7 +697,7 @@ bool ExtensionProcess::send(const muzaiten::native::Json &message, quint64 timin
 void ExtensionProcess::request(Async::RequestId id, QString method, muzaiten::native::Json params, int timeoutMs, Reply done, quint64 timingAttempt, bool speculativeCleanup)
 {
     if (m_stopping || m_failureReported) {
-        done({id, 0, Async::Status::Failed, {}, {QStringLiteral("extension_unavailable"), QStringLiteral("Extension is stopping or restarting")}});
+        done({id, 0, Async::Status::Failed, {}, {"extension_unavailable", "Extension is stopping or restarting"}});
         return;
     }
     if (!params.is_object()) params = muzaiten::native::Json::object();
@@ -705,9 +713,9 @@ void ExtensionProcess::request(Async::RequestId id, QString method, muzaiten::na
     const auto occupied = m_pending.size() + m_cancelOutstanding.size();
     if (occupied + leaseSlots + (protectPlay && !foreground && !speculativeCleanup ? 1 : 0) >= pendingLimit
         || m_nextId == extensionSafeInteger) {
-        const auto code = speculative && !speculativeCleanup
-            ? QStringLiteral("capacity_exhausted") : QStringLiteral("extension_busy");
-        done({id, 0, Async::Status::Failed, {}, {code, QStringLiteral("Extension request limit reached")}});
+        const std::string code = speculative && !speculativeCleanup
+            ? "capacity_exhausted" : "extension_busy";
+        done({id, 0, Async::Status::Failed, {}, {code, "Extension request limit reached"}});
         return;
     }
     const qint64 wireId = ++m_nextId;
@@ -802,8 +810,8 @@ void ExtensionProcess::finish(qint64 id, Async::Status status, muzaiten::native:
                 else message += QStringLiteral(" (%1)").arg(code);
             }
         } else message = QStringLiteral("Extension request did not complete");
-        result.error = {std::move(code), message};
-        result.error.reason = std::move(reason);
+        result.error = {code.toStdString(), message.toStdString()};
+        result.error.reason = reason.toStdString();
         result.error.retryAfterMs = retryAfterMs;
     }
     if (pending.done) pending.done(std::move(result));
@@ -926,8 +934,8 @@ void ExtensionProcess::receiveRequest(const muzaiten::native::Json &message)
 void ExtensionProcess::handleStdoutChunk(QByteArray chunk)
 {
     if (m_stopping || m_failureReported) {
-        ExtensionSecrets::wipe(chunk);
-        ExtensionSecrets::wipe(m_input);
+        wipeQBytes(chunk);
+        wipeQBytes(m_input);
         m_inputOffset = 0;
         return;
     }
@@ -943,21 +951,21 @@ void ExtensionProcess::handleStdoutChunk(QByteArray chunk)
     const qsizetype currentLimit = activeLineLimit();
     const qsizetype buffered = m_input.size() - m_inputOffset;
     if (chunk.size() + buffered > 2 * currentLimit) {
-        ExtensionSecrets::wipe(chunk);
-        ExtensionSecrets::wipe(m_input);
+        wipeQBytes(chunk);
+        wipeQBytes(m_input);
         m_inputOffset = 0;
         fail(QStringLiteral("extension_protocol_error"));
         return;
     }
     m_input.append(chunk);
-    ExtensionSecrets::wipe(chunk);
+    wipeQBytes(chunk);
     readOutput();
 }
 
 void ExtensionProcess::readOutput()
 {
     if (m_stopping || m_failureReported) {
-        ExtensionSecrets::wipe(m_input);
+        wipeQBytes(m_input);
         m_inputOffset = 0;
         return;
     }
@@ -986,7 +994,7 @@ void ExtensionProcess::readOutput()
         const qsizetype lineStart = m_inputOffset;
         const qsizetype lineLen = newline - lineStart;
         if (lineLen + 1 > activeLineLimit()) {
-            ExtensionSecrets::wipe(m_input);
+            wipeQBytes(m_input);
             m_inputOffset = 0;
             fail(QStringLiteral("extension_protocol_error"));
             return;
@@ -1000,7 +1008,7 @@ void ExtensionProcess::readOutput()
         m_inputOffset = newline + 1;
         consumed += lineLen + 1;
         if (!parsed || !parsed->is_object()) {
-            ExtensionSecrets::wipe(m_input);
+            wipeQBytes(m_input);
             m_inputOffset = 0;
             fail(QStringLiteral("extension_protocol_error"));
             return;
@@ -1013,7 +1021,7 @@ void ExtensionProcess::readOutput()
         }
         receive(obj, lineLen + 1);
         if (m_failureReported || m_stopping) {
-            ExtensionSecrets::wipe(m_input);
+            wipeQBytes(m_input);
             m_inputOffset = 0;
             return;
         }
@@ -1031,7 +1039,7 @@ void ExtensionProcess::readOutput()
     }
     compactInput();
     if (m_input.size() - m_inputOffset >= activeLineLimit()) {
-        ExtensionSecrets::wipe(m_input);
+        wipeQBytes(m_input);
         m_inputOffset = 0;
         fail(QStringLiteral("extension_protocol_error"));
         return;

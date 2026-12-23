@@ -1,7 +1,9 @@
 #pragma once
 
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "extensions/ServiceRouting.h"
+
+#include <QSet>
 
 // A saved occurrence identifies media, never a catalogue action or a path.
 // Bind each provider to its current approved media session before replacement.
@@ -10,11 +12,13 @@ namespace ObservedPlayback {
 // identifies the account across sign-ins and extension updates.
 inline std::optional<ExtensionRouteEntry> activeProvider(const ServiceRoutingTable &routing, const QString &extension)
 {
-    const auto provider = routing.extension(extension);
+    const auto provider = routing.extension(extension.toStdString());
     if (!routing.observationOwnersReady() || !provider || !provider->valid || !provider->enabled
-        || !provider->usesConnections || provider->accountAuthExpired || provider->activeConnectionId.isEmpty()
-        || provider->activeAccountId.isEmpty()
-        || provider->accountPinsByConnection.value(provider->activeConnectionId) != provider->activeAccountId)
+        || !provider->usesConnections || provider->accountAuthExpired || provider->activeConnectionId.empty()
+        || provider->activeAccountId.empty())
+        return {};
+    const auto pinIt = provider->accountPinsByConnection.find(provider->activeConnectionId);
+    if (pinIt == provider->accountPinsByConnection.end() || pinIt->second != provider->activeAccountId)
         return {};
     return provider;
 }
@@ -26,10 +30,12 @@ inline bool bindObservation(muzaiten::native::Json &result, const ServiceRouting
     const auto provider = activeProvider(routing, jsonqt::qstr(session, "extension_id"));
     const auto itemObj = jsonqt::fieldObject(result, "item");
     const auto source = jsonqt::fieldObject(itemObj, "source");
-    if (!provider || jsonqt::qstr(session, "connection_id") != provider->activeConnectionId
+    const std::string connId = muzaiten::native::getString(session, "connection_id");
+    const std::string svc = muzaiten::native::getString(source, "service");
+    if (!provider || connId != provider->activeConnectionId
         || jsonqt::int64Field(session, "connection_generation", 0) <= 0
-        || !provider->services.contains(jsonqt::qstr(source, "service"))) return false;
-    result["account_pin"] = jsonqt::jstr(provider->activeAccountId);
+        || std::find(provider->services.begin(), provider->services.end(), svc) == provider->services.end()) return false;
+    result["account_pin"] = provider->activeAccountId;
     return true;
 }
 
@@ -46,11 +52,14 @@ std::optional<Selection> select(const muzaiten::native::Json &record, const QStr
 {
     using namespace Qt::StringLiterals;
     namespace jsonqt = muzaiten::jsonqt;
+    const auto hasService = [](const ExtensionRouteEntry &entry, const std::string &svc) {
+        return std::find(entry.services.begin(), entry.services.end(), svc) != entry.services.end();
+    };
     if (revision.isEmpty() || jsonqt::qstr(record, "revision") != revision || !routing.observationOwnersReady()) return {};
     if (!jsonqt::boolField(record, "independent", false)) {
         const auto owner = activeProvider(routing, jsonqt::qstr(record, "extension"));
-        if (!owner || jsonqt::qstr(record, "account") != owner->activeAccountId
-            || !owner->services.contains(jsonqt::qstr(record, "service"))) return {};
+        if (!owner || muzaiten::native::getString(record, "account") != owner->activeAccountId
+            || !hasService(*owner, muzaiten::native::getString(record, "service"))) return {};
     }
     const auto items = jsonqt::fieldArray(record, "items");
     Selection out;
@@ -79,33 +88,36 @@ std::optional<Selection> select(const muzaiten::native::Json &record, const QStr
         const auto key = jsonqt::qstr(delivery, "key");
         if (key.isEmpty() || key.startsWith("batch:"_L1) || sourceKey.startsWith("batch:"_L1)) continue;
         const auto extension = jsonqt::qstr(row, "source_extension");
+        const std::string extensionStd = extension.toStdString();
         const auto provider = activeProvider(routing, extension);
         const bool queueItem = jsonqt::boolField(row, "queue_source", false) && listing.empty()
             && jsonqt::qstr(row, "occurrence_key").isEmpty();
         if (!provider || !provider->isEligibleForPlayback()
             || (!queueItem && jsonqt::int64Field(row, "source_generation", 0) <= 0)
-            || jsonqt::qstr(row, "source_account") != provider->activeAccountId
-            || !provider->services.contains(jsonqt::qstr(source, "service"))
-            || !provider->services.contains(jsonqt::qstr(delivery, "service"))
+            || muzaiten::native::getString(row, "source_account") != provider->activeAccountId
+            || !hasService(*provider, muzaiten::native::getString(source, "service"))
+            || !hasService(*provider, muzaiten::native::getString(delivery, "service"))
             || jsonqt::qstr(delivery, "item").isEmpty() || key.contains(QChar::Null)) return {};
         Track track;
-        track.path = MediaRef{extension, key}.toUri();
+        track.path = MediaRef{extensionStd, key.toStdString()}.toUri();
         track.extensionConnectionId = provider->activeConnectionId;
         const auto route = routing.routeTrack(track);
-        if (track.path.isEmpty() || route.status != ServiceRouteResult::Status::Routed
-            || route.extensionId != extension || route.connectionId != provider->activeConnectionId || route.uri != track.path) return {};
+        if (track.path.empty() || route.status != ServiceRouteResult::Status::Routed
+            || route.extensionId != extensionStd || route.connectionId != provider->activeConnectionId
+            || route.uri != track.path) return {};
         if (!admitted.contains(extension)) {
             const auto session = ready(track);
-            if (!session || session->extension != extension || session->connection.id != provider->activeConnectionId
+            if (!session || session->extension != extension
+                || session->connection.id.toStdString() != provider->activeConnectionId
                 || session->connection.generation <= 0 || session->fingerprint.isEmpty() || !session->processGeneration)
                 return {};
             admitted.insert(extension);
         }
-        track.title = jsonqt::qstr(row, "title", jsonqt::qstr(row, "name"));
-        track.artistName = jsonqt::qstr(row, "artist");
-        track.albumTitle = jsonqt::qstr(jsonqt::fieldObject(row, "release"), "title");
+        track.title = muzaiten::native::getString(row, "title", muzaiten::native::getString(row, "name"));
+        track.artistName = muzaiten::native::getString(row, "artist");
+        track.albumTitle = muzaiten::native::getString(jsonqt::fieldObject(row, "release"), "title");
         track.durationMs = jsonqt::int64Field(row, "duration_ms", 0);
-        track.date = jsonqt::qstr(row, "released");
+        track.date = muzaiten::native::getString(row, "released");
         if (id == occurrence) out.start = int(out.tracks.size());
         out.tracks.append(std::move(track));
         out.occurrences.append(id);

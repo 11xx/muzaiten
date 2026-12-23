@@ -1,7 +1,7 @@
 #include "app/AppCore.h"
 #include "app/AppPaths.h"
 #include "app/StoreGeneration.h"
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "core/MetadataBlob.h"
 #include "db/Database.h"
 #include "db/SettingsStore.h"
@@ -585,8 +585,8 @@ bool seedScaleFixture(const QString &rootPath, int trackCount, ScaleFixtureInfo 
     // 5. Seed minimal library.sqlite (scan root) and state.sqlite (offline scrobble) for clean RuntimeHost open.
     {
         const auto stores = StoreGeneration::select();
-        Database libDb(QStringLiteral("scale-seed-lib"));
-        if (!libDb.open(QString::fromStdString(stores.library(true).path()))) {
+        Database libDb("scale-seed-lib");
+        if (!libDb.open(stores.library(true).path())) {
             if (errorOut) *errorOut = QStringLiteral("Failed to open library.sqlite for seeding");
             return false;
         }
@@ -597,9 +597,9 @@ bool seedScaleFixture(const QString &rootPath, int trackCount, ScaleFixtureInfo 
         root.libraryEnabled = true;
         (void)libDb.saveScanRoot(root);
 
-        SettingsStore stateStore(QString::fromStdString(stores.settings(true).path()));
-        (void)stateStore.setSetting(QStringLiteral("scrobble.offline"), QStringLiteral("true"));
-        (void)stateStore.setSetting(QStringLiteral("extensions/secret-backend"), QStringLiteral("session-memory"));
+        SettingsStore stateStore(stores.settings(true).path());
+        (void)stateStore.setSetting("scrobble.offline", "true");
+        (void)stateStore.setSetting("extensions/secret-backend", "session-memory");
     }
 
     // 5b. Prime auxiliary runtime stores (e.g. extensions-outbox.sqlite) once so the seeded fixture
@@ -669,14 +669,14 @@ bool seedScaleFixture(const QString &rootPath, int trackCount, ScaleFixtureInfo 
             const int albumNum = i / 10;
             r.path = QStringLiteral("/synthetic-scale-lib/a%1/t%2.flac")
                          .arg(albumNum, 6, 10, QLatin1Char('0'))
-                         .arg(i, 7, 10, QLatin1Char('0'));
-            r.filename = QStringLiteral("t%1.flac").arg(i, 7, 10, QLatin1Char('0'));
-            r.title = QStringLiteral("Scale Track %1").arg(i);
-            r.artistName = QStringLiteral("Scale Artist %1").arg(albumNum % 500);
+                         .arg(i, 7, 10, QLatin1Char('0')).toStdString();
+            r.filename = QStringLiteral("t%1.flac").arg(i, 7, 10, QLatin1Char('0')).toStdString();
+            r.title = "Scale Track " + std::to_string(i);
+            r.artistName = "Scale Artist " + std::to_string(albumNum % 500);
             r.albumArtistName = r.artistName;
-            r.albumTitle = QStringLiteral("Scale Album %1").arg(albumNum);
-            r.date = QStringLiteral("2025");
-            r.codec = QStringLiteral("flac");
+            r.albumTitle = "Scale Album " + std::to_string(albumNum);
+            r.date = "2025";
+            r.codec = "flac";
             r.rating0To100 = 20 + (i % 5) * 20;
             r.durationMs = 180000;
             r.sampleRateHz = 44100;
@@ -685,11 +685,11 @@ bool seedScaleFixture(const QString &rootPath, int trackCount, ScaleFixtureInfo 
             r.bitDepth = 16;
             r.source = Search::TrackSource::Local;
             LocalFileIdentity lf;
-            lf.id = QString::fromStdString(makeDeterministicTypeId("file", 0x10000000ULL + static_cast<std::uint64_t>(i)));
+            lf.id = makeDeterministicTypeId("file", 0x10000000ULL + static_cast<std::uint64_t>(i));
             lf.placementVersion = 1;
             r.localFile = lf;
             LocalCatalogueIdentity lc;
-            lc.recording = QString::fromStdString(makeDeterministicTypeId("recording", 0x20000000ULL + static_cast<std::uint64_t>(i)));
+            lc.recording = makeDeterministicTypeId("recording", 0x20000000ULL + static_cast<std::uint64_t>(i));
             lc.canonicalRecording = lc.recording;
             lc.observedRecording = lc.recording;
             r.localCatalogue = lc;
@@ -698,9 +698,9 @@ bool seedScaleFixture(const QString &rootPath, int trackCount, ScaleFixtureInfo 
             bt.hasUserRating = (i < ratedCount);
             input.tracks.push_back(std::move(bt));
         }
-        QString err;
-        if (!writeCatalogueProjection(catalogueIdxPath, "scale-stamp-1", input, {}, &err)) {
-            if (errorOut) *errorOut = err;
+        std::string err;
+        if (!writeCatalogueProjection(catalogueIdxPath.toStdString(), "scale-stamp-1", input, {}, &err)) {
+            if (errorOut) *errorOut = QString::fromStdString(err);
             return false;
         }
     }
@@ -1100,9 +1100,9 @@ private slots:
         // (d) genuinely changed ServiceRoutingTable (extension disabled / enabled) DOES refresh!
         currentTable = emptyLoading;
         Track extTrack;
-        extTrack.path = QStringLiteral("muzaiten-ext:example.ext/item-42");
-        extTrack.title = QStringLiteral("Service Song");
-        extTrack.artistName = QStringLiteral("Service Artist");
+        extTrack.path = "muzaiten-ext:example.ext/item-42";
+        extTrack.title = "Service Song";
+        extTrack.artistName = "Service Artist";
         extTrack.durationMs = 200000;
         core->player()->resetQueue({extTrack}, 0, 1);
         session->saveCurrentQueueAs(QStringLiteral("Extension Saved Queue"));
@@ -1132,12 +1132,12 @@ private slots:
         const auto countAfterReadiness = session->coreSnapshotRefreshCount();
 
         ExtensionRouteEntry disabledExt;
-        disabledExt.id = QStringLiteral("example.ext");
-        disabledExt.name = QStringLiteral("Example");
+        disabledExt.id = "example.ext";
+        disabledExt.name = "Example";
         disabledExt.valid = true;
         disabledExt.enabled = false;
         disabledExt.declaresMediaResolve = true;
-        disabledExt.services = {QStringLiteral("example")};
+        disabledExt.services = {"example"};
 
         ExtensionRouteEntry enabledExt = disabledExt;
         enabledExt.enabled = true;
@@ -1416,14 +1416,14 @@ private slots:
                 [&](std::size_t, ByteView, std::int64_t) {});
             QVERIFY(ratingsVisited.has_value());
 
-            const auto catSnap = CatalogueSnapshot::open(fixture.catalogueIdxPath, "scale-stamp-1");
+            const auto catSnap = CatalogueSnapshot::open(fixture.catalogueIdxPath.toStdString(), "scale-stamp-1");
             QVERIFY(catSnap != nullptr);
             CatalogueDelta delta;
             const auto pinnedDelta = delta.snapshot();
             const int windowSize = std::min<int>(50, static_cast<int>(catSnap->trackCount()));
             for (int i = 0; i < windowSize; ++i) {
                 const Track t = catSnap->materializeTrack(static_cast<std::size_t>(i), pinnedDelta);
-                if (!t.path.isEmpty()) ++catalogueMaterializedCount;
+                if (!t.path.empty()) ++catalogueMaterializedCount;
             }
 
             const auto rEnd = std::chrono::steady_clock::now();

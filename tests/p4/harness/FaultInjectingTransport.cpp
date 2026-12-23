@@ -17,7 +17,7 @@ void FaultInjectingTransport::setStoreGeneration(QString storeGeneration)
 void FaultInjectingTransport::publishDomain(const QString &domain, quint64 baseGeneration, quint64 sequence)
 {
     auto &entry = m_domains[domain];
-    entry.domain = domain;
+    entry.domain = domain.toStdString();
     entry.baseGeneration = baseGeneration;
     entry.sequence = sequence;
     rebuildManifest();
@@ -26,7 +26,7 @@ void FaultInjectingTransport::publishDomain(const QString &domain, quint64 baseG
 void FaultInjectingTransport::setDomainStalled(const QString &domain, bool stalled)
 {
     auto &entry = m_domains[domain];
-    entry.domain = domain;
+    entry.domain = domain.toStdString();
     entry.stalled = stalled;
     rebuildManifest();
 }
@@ -47,7 +47,7 @@ void FaultInjectingTransport::flushDomainAcksReversed()
         const auto ack = m_queuedAcks.back();
         m_queuedAcks.pop_back();
         auto &entry = m_domains[ack.domain];
-        entry.domain = ack.domain;
+        entry.domain = ack.domain.toStdString();
         // Monotonic merge so out-of-order late acks never regress a newer sequence.
         if (ack.baseGeneration > entry.baseGeneration
             || (ack.baseGeneration == entry.baseGeneration && ack.sequence > entry.sequence)) {
@@ -101,13 +101,13 @@ muzaiten::projections::RowSlot FaultInjectingTransport::fetchRow(const QString &
                 m_pendingTickets.insert(ticket, occurrenceId);
                 m_ticketByOccurrence.insert(occurrenceId, ticket);
             }
-            return {RowState::Pending, ticket, occurrenceId, std::nullopt};
+            return {RowState::Pending, ticket, occurrenceId.toStdString(), std::nullopt};
         }
-        return {RowState::Missing, 0, occurrenceId, std::nullopt};
+        return {RowState::Missing, 0, occurrenceId.toStdString(), std::nullopt};
     }
 
     if (!m_delayRows || m_readyRows.contains(occurrenceId)) {
-        return {RowState::Ready, 0, occurrenceId, it.value()};
+        return {RowState::Ready, 0, occurrenceId.toStdString(), it.value()};
     }
 
     quint64 ticket = m_ticketByOccurrence.value(occurrenceId, 0);
@@ -116,7 +116,7 @@ muzaiten::projections::RowSlot FaultInjectingTransport::fetchRow(const QString &
         m_pendingTickets.insert(ticket, occurrenceId);
         m_ticketByOccurrence.insert(occurrenceId, ticket);
     }
-    return {RowState::Pending, ticket, occurrenceId, std::nullopt};
+    return {RowState::Pending, ticket, occurrenceId.toStdString(), std::nullopt};
 }
 
 bool FaultInjectingTransport::completeTicket(quint64 ticket)
@@ -156,7 +156,7 @@ bool FaultInjectingTransport::deliverDelta(const QString &domain, quint64 expect
     }
     m_lastDeliveredSeq.insert(domain, expectedNextSeq);
     auto &entry = m_domains[domain];
-    entry.domain = domain;
+    entry.domain = domain.toStdString();
     entry.sequence = expectedNextSeq;
     rebuildManifest();
     return true;
@@ -166,7 +166,7 @@ void FaultInjectingTransport::triggerCompactionRebase(const QString &domain, qui
 {
     m_rebaseRequired.insert(domain);
     auto &entry = m_domains[domain];
-    entry.domain = domain;
+    entry.domain = domain.toStdString();
     entry.baseGeneration = newBaseGeneration;
     entry.sequence = 0;
     m_lastDeliveredSeq.insert(domain, 0);
@@ -211,8 +211,10 @@ void FaultInjectingTransport::rebuildManifest()
 {
     auto next = std::make_shared<muzaiten::projections::PresentationManifest>();
     next->manifestId = ++m_manifestId;
-    next->storeGeneration = m_storeGeneration;
-    next->domains = m_domains;
+    next->storeGeneration = m_storeGeneration.toStdString();
+    for (auto it = m_domains.cbegin(); it != m_domains.cend(); ++it) {
+        next->domains[it.key().toStdString()] = it.value();
+    }
     m_currentManifest = std::move(next);
 }
 

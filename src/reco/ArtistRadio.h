@@ -3,12 +3,12 @@
 #include "core/Track.h"
 #include "reco/TrackScorer.h"
 
-#include <QHash>
-#include <QPair>
-#include <QSet>
-#include <QString>
-#include <QStringList>
-#include <QVector>
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 namespace ArtistRadio {
 
@@ -16,9 +16,9 @@ constexpr int kArtistSeedGenreCap = 4;
 constexpr int kArtistSeedAudioGroupCap = 8;
 
 struct AudioCentroid {
-    QVector<float> vector;              // L2-normalized mean of contributing unit vectors; empty on fallback
-    QVector<qint64> contentGroupIds;    // Distinct contributing audio groups in preference order
-    QString primaryPath;                // Highest-ranked contributing track path
+    std::vector<float> vector;              // L2-normalized mean of contributing unit vectors; empty on fallback
+    std::vector<std::int64_t> contentGroupIds;    // Distinct contributing audio groups in preference order
+    std::string primaryPath;                // Highest-ranked contributing track path
 };
 
 // Incremental accumulator for an artist's multi-recording CLAP audio centroid.
@@ -33,53 +33,56 @@ public:
     bool isFull() const;
     int groupCount() const { return static_cast<int>(m_contentGroupIds.size()); }
     bool addTrack(const Track &track,
-                  qint64 contentGroupId,
-                  const QVector<float> &embedding,
-                  const QString &resolvedSongKey = {});
+                  std::int64_t contentGroupId,
+                  const std::vector<float> &embedding,
+                  const std::string &resolvedSongKey = {});
     AudioCentroid finish() const;
 
 private:
     int m_targetDimension = 0;
     int m_maxGroups = kArtistSeedAudioGroupCap;
-    QVector<double> m_sum;
-    QVector<qint64> m_contentGroupIds;
-    QSet<qint64> m_seenGroups;
-    QSet<QString> m_seenSongKeys;
-    QString m_primaryPath;
+    std::vector<double> m_sum;
+    std::vector<std::int64_t> m_contentGroupIds;
+    std::unordered_set<std::int64_t> m_seenGroups;
+    std::unordered_set<std::string> m_seenSongKeys;
+    std::string m_primaryPath;
 };
 
-QStringList aggregateSeedGenres(const QVector<QPair<QString, int>> &genreCounts,
-                                const QHash<QString, QString> &aliases,
-                                const QSet<QString> &ignored,
-                                int cap = kArtistSeedGenreCap);
+std::vector<std::string> aggregateSeedGenres(
+    const std::vector<std::pair<std::string, int>> &genreCounts,
+    const std::unordered_map<std::string, std::string> &aliases,
+    const std::unordered_set<std::string> &ignored,
+    int cap = kArtistSeedGenreCap);
 
-int medianTrackYear(const QVector<Track> &tracks);
+int medianTrackYear(const std::vector<Track> &tracks);
 
-Track representativeTrack(const QVector<Track> &tracks,
-                          const QHash<QString, TrackScorer::Affinity> &affinities);
+Track representativeTrack(const std::vector<Track> &tracks,
+                          const std::unordered_map<std::string, TrackScorer::Affinity> &affinities);
 
 // Returns eligible local tracks ordered deterministically by rating (explicit
 // user ratings break ties among rated tracks), listening affinity, and path.
-QVector<Track> rankedEligibleTracks(const QVector<Track> &tracks,
-                                    const QHash<QString, TrackScorer::Affinity> &affinities,
-                                    const QSet<QString> &excludedPaths = {});
+std::vector<Track> rankedEligibleTracks(
+    const std::vector<Track> &tracks,
+    const std::unordered_map<std::string, TrackScorer::Affinity> &affinities,
+    const std::unordered_set<std::string> &excludedPaths = {});
 
 // Builds an L2-normalized audio centroid from up to `maxGroups` distinct
 // eligible analyzed artist audio groups. Invalid, zero-norm, or dimension-
 // incompatible embeddings are skipped; an empty centroid signals fallback.
-AudioCentroid aggregateAudioCentroid(const QVector<Track> &tracks,
-                                     const QHash<QString, TrackScorer::Affinity> &affinities,
-                                     const QHash<QString, qint64> &contentGroupsByPath,
-                                     const QHash<qint64, QVector<float>> &embeddingsByGroup,
-                                     const QSet<QString> &excludedPaths = {},
-                                     const QHash<QString, QString> &resolvedSongKeys = {},
-                                     int expectedDimension = 0,
-                                     int maxGroups = kArtistSeedAudioGroupCap);
+AudioCentroid aggregateAudioCentroid(
+    const std::vector<Track> &tracks,
+    const std::unordered_map<std::string, TrackScorer::Affinity> &affinities,
+    const std::unordered_map<std::string, std::int64_t> &contentGroupsByPath,
+    const std::unordered_map<std::int64_t, std::vector<float>> &embeddingsByGroup,
+    const std::unordered_set<std::string> &excludedPaths = {},
+    const std::unordered_map<std::string, std::string> &resolvedSongKeys = {},
+    int expectedDimension = 0,
+    int maxGroups = kArtistSeedAudioGroupCap);
 
-TrackScorer::Candidate syntheticSeedCandidate(const QString &artistName,
-                                              const QStringList &genresFolded,
+TrackScorer::Candidate syntheticSeedCandidate(const std::string &artistName,
+                                              const std::vector<std::string> &genresFolded,
                                               int year,
-                                              qint64 contentGroupId = -1,
-                                              QVector<float> audioCentroid = {});
+                                              std::int64_t contentGroupId = -1,
+                                              std::vector<float> audioCentroid = {});
 
 } // namespace ArtistRadio

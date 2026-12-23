@@ -86,7 +86,7 @@ public:
 
     bool open()
     {
-        settings = std::make_unique<SettingsStore>(dir.filePath(QStringLiteral("state.sqlite")));
+        settings = std::make_unique<SettingsStore>(dir.filePath(QStringLiteral("state.sqlite")).toStdString());
         if (!settings->isOpen()) return false;
         host = std::make_unique<ExtensionHost>(paths, *settings);
         return QTest::qWaitFor([&] {
@@ -241,7 +241,7 @@ private slots:
             {QStringLiteral("is_dynamic"), true},
         };
         const ExtensionCatalogue::Detail query{
-            {QStringLiteral("ytm"), QStringLiteral("playlist"), QStringLiteral("RDAMVM1")},
+            {"ytm", "playlist", "RDAMVM1"},
             ExtensionCatalogue::SubjectKind::Playlist,
             {},
             50,

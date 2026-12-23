@@ -32,13 +32,13 @@ namespace {
 using Backend = ExtensionSecretBackend;
 using Result = ScrobbleSessions::Result;
 
-const auto target = u"00000000-0000-4000-8000-000000000002"_s;
-const auto passphrase = u"private synthetic bridge passphrase"_s;
+const std::string target = "00000000-0000-4000-8000-000000000002";
+const std::string passphrase = "private synthetic bridge passphrase";
 
 Result credential(AppCore &core)
 {
     const auto result = std::make_shared<std::optional<Result>>();
-    core.scrobbleCredentialStatus(target, [result](auto status) { *result = status.result; });
+    core.scrobbleCredentialStatus(QString::fromStdString(target), [result](auto status) { *result = status.result; });
     if (!QTest::qWaitFor([result] { return result->has_value(); }, 6000)) return Result::Unavailable;
     return **result;
 }
@@ -89,13 +89,13 @@ private slots:
         runtime.client().post([](AppCore &core) {
             for (int i = 0; i < 2; ++i) {
                 Track track;
-                track.path = QDir(qEnvironmentVariable("MUZAITEN_STATE_ROOT")).filePath(u"local.wav"_s);
-                track.artistName = u"Fixture"_s;
-                track.title = u"Play %1"_s.arg(i);
-                track.albumTitle = u"Local album"_s;
+                track.path = QDir(qEnvironmentVariable("MUZAITEN_STATE_ROOT")).filePath(u"local.wav"_s).toStdString();
+                track.artistName = "Fixture";
+                track.title = "Play " + std::to_string(i);
+                track.albumTitle = "Local album";
                 track.trackNumber = i + 1;
                 track.durationMs = 120000 + i;
-                track.musicBrainz.recordingId = u"00000000-0000-4000-8000-000000000111"_s;
+                track.musicBrainz.recordingId = "00000000-0000-4000-8000-000000000111";
                 core.listenTracker()->listenReached(track, 1710100040 + i * 100);
             }
         });
@@ -113,7 +113,7 @@ private slots:
         QCOMPARE(credential(core), Result::Ok);
 
         const auto result = std::make_shared<std::optional<Result>>();
-        core.adoptScrobbleCredential(target, Backend::Passphrase, [result](auto value) { *result = value; });
+        core.adoptScrobbleCredential(QString::fromStdString(target), Backend::Passphrase, [result](auto value) { *result = value; });
         QTRY_VERIFY(result->has_value());
         QCOMPARE(**result, Result::Ok);
         QVERIFY(runtime.shutdown());
@@ -135,7 +135,7 @@ private slots:
         QVERIFY(core.stores().legacyBridge());
         QVERIFY(&core.scrobbleSecrets() != &core.extensionHost()->nativeSecrets());
         QCOMPARE(credential(core), Result::Locked);
-        core.scrobbleSecrets().openVault(false, ExtensionSecrets::passphrase(u"incorrect phrase"_s));
+        core.scrobbleSecrets().openVault(false, ExtensionSecrets::passphrase("incorrect phrase"));
         QTRY_VERIFY(!core.scrobbleSecrets().vaultState().opening);
         QVERIFY(!core.scrobbleSecrets().vaultState().unlocked);
         QCOMPARE(credential(core), Result::Locked);
@@ -144,13 +144,13 @@ private slots:
         QVERIFY(!core.extensionHost()->secretVaultState().unlocked);
 
         const auto result = std::make_shared<std::optional<Result>>();
-        core.storeScrobbleCredential(target, Backend::Passphrase,
-            ScrobbleSessions::secret(u"private-fixture-rotated"_s), [result](auto value) { *result = value; });
+        core.storeScrobbleCredential(QString::fromStdString(target), Backend::Passphrase,
+            ScrobbleSessions::secret("private-fixture-rotated"), [result](auto value) { *result = value; });
         QTRY_VERIFY(result->has_value());
         QCOMPARE(**result, Result::Ok);
         core.setScrobbleOffline(false);
         const auto delivery = StoreGeneration::select().scrobbleDelivery();
-        ScrobbleDeliveryStore held({delivery, ScrobbleDeliveryStore::legacyGeneration});
+        ScrobbleDeliveryStore held({delivery, std::string(ScrobbleDeliveryStore::legacyGeneration)});
         QVERIFY(held.isOpen());
         QTRY_COMPARE_WITH_TIMEOUT(held.count(target, true), 1, 10000);
         QVERIFY(runtime.shutdown());
@@ -166,7 +166,7 @@ private slots:
         QVERIFY(!core.extensionHost()->secretVaultState().unlocked);
         QCOMPARE(credential(core), Result::Ok);
         const auto result = std::make_shared<std::optional<Result>>();
-        core.disconnectScrobbleCredential(target, [result](auto value) { *result = value; });
+        core.disconnectScrobbleCredential(QString::fromStdString(target), [result](auto value) { *result = value; });
         QTRY_VERIFY(result->has_value());
         QCOMPARE(**result, Result::Ok);
         QCOMPARE(credential(core), Result::Missing);
@@ -195,13 +195,13 @@ private slots:
         const auto extResult = std::make_shared<std::optional<Result>>();
         const auto scrobbleResult = std::make_shared<std::optional<Result>>();
         core.extensionHost()->nativeSecrets().selectBackend(Backend::Passphrase);
-        core.extensionHost()->nativeSecrets().request(u"fixture.ext"_s, QByteArrayLiteral("fp"), u"conn"_s,
-            u"slot"_s, ExtensionSecrets::Operation::Put, QByteArrayLiteral("value"),
+        core.extensionHost()->nativeSecrets().request("fixture.ext", "fp", "conn",
+            "slot", ExtensionSecrets::Operation::Put, "value",
             muzaiten::native::Deadline(5000), [] { return true; },
-            [extResult](Result r, QByteArrayView) { *extResult = r; });
-        core.scrobbleSecrets().requestScrobbler(Backend::Passphrase, target, u"initial"_s,
+            [extResult](Result r, std::string_view) { *extResult = r; });
+        core.scrobbleSecrets().requestScrobbler(Backend::Passphrase, target, "initial",
             ExtensionSecrets::HostOperation::Get, {}, [] { return true; },
-            [scrobbleResult](Result r, QByteArrayView) { *scrobbleResult = r; });
+            [scrobbleResult](Result r, std::string_view) { *scrobbleResult = r; });
         QTRY_VERIFY(extResult->has_value() && scrobbleResult->has_value());
         QCOMPARE(**extResult, Result::Ok);
         QCOMPARE(**scrobbleResult, Result::Missing);
@@ -229,7 +229,7 @@ private slots:
         {
             std::promise<void> endpointSet;
             core.lastFmScrobbler()->post([w = core.lastFmScrobbler(), endpoint, &endpointSet] {
-                w->setApiEndpoint(endpoint);
+                w->setApiEndpoint(endpoint.toStdString());
                 endpointSet.set_value();
             });
             endpointSet.get_future().wait();
@@ -237,7 +237,7 @@ private slots:
         core.setScrobbleOffline(false);
 
         const auto delivery = StoreGeneration::select().scrobbleDelivery();
-        ScrobbleDeliveryStore held({delivery, ScrobbleDeliveryStore::legacyGeneration});
+        ScrobbleDeliveryStore held({delivery, std::string(ScrobbleDeliveryStore::legacyGeneration)});
         QVERIFY(held.isOpen());
         QTRY_VERIFY_WITH_TIMEOUT(held.count(ScrobbleDestinationConfig::lastFmId(), false) == 0
                                  && held.count(ScrobbleDestinationConfig::lastFmId(), true) >= 1, 10000);
@@ -259,7 +259,7 @@ private slots:
         {
             std::promise<void> endpointSet;
             core.lastFmScrobbler()->post([w = core.lastFmScrobbler(), endpoint, &endpointSet] {
-                w->setApiEndpoint(endpoint);
+                w->setApiEndpoint(endpoint.toStdString());
                 endpointSet.set_value();
             });
             endpointSet.get_future().wait();
@@ -277,7 +277,7 @@ private slots:
         RuntimeFixture runtime([] { return new RuntimeTest::InertPlayback; });
         QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
         auto &core = runtime.core();
-        const auto lastFm = ScrobbleDestinationConfig::lastFmId();
+        const QString lastFm = QString::fromStdString(ScrobbleDestinationConfig::lastFmId());
 
         const auto statusOf = [&core, &lastFm]() {
             const auto observed = std::make_shared<std::optional<ScrobbleSessions::Status>>();
@@ -309,6 +309,7 @@ private slots:
     void rolledBackRemoveDestination()
     {
         const auto removeId = u"00000000-0000-4000-8000-000000000001"_s;
+        const std::string removeIdStd = removeId.toStdString();
         RuntimeFixture runtime([] { return new RuntimeTest::InertPlayback; });
         QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
         auto &core = runtime.core();
@@ -324,8 +325,8 @@ private slots:
             (void)QTest::qWaitFor([&] { return writerStopped; }, 8000);
         });
         QVERIFY(!core.stores().legacyBridge());
-        QVERIFY(core.scrobbleDestinations().find(removeId) != nullptr);
-        QVERIFY(client->scrobbleDestinations().find(removeId) != nullptr);
+        QVERIFY(core.scrobbleDestinations().find(removeIdStd) != nullptr);
+        QVERIFY(client->scrobbleDestinations().find(removeIdStd) != nullptr);
 
         QVector<QPair<QString, ScrobbleRemovalStatus>> removals;
         auto removalsConn = client->scrobbleRemovalChanged.connectScoped([&](const QString &id, ScrobbleRemovalStatus st) {
@@ -336,8 +337,8 @@ private slots:
             return entry.first == removeId
                 && entry.second.stage == ScrobbleRemovalStatus::Stage::Removed;
         }), 10000);
-        QVERIFY(core.scrobbleDestinations().find(removeId) == nullptr);
-        QVERIFY2(client->scrobbleDestinations().find(removeId) == nullptr,
+        QVERIFY(core.scrobbleDestinations().find(removeIdStd) == nullptr);
+        QVERIFY2(client->scrobbleDestinations().find(removeIdStd) == nullptr,
                  "Rolled-back CoreClient must read operational scrobble destinations after removal");
         QVERIFY(!client->scrobbleRemovals().contains(removeId));
 
@@ -364,7 +365,7 @@ private slots:
         {
             std::promise<void> endpointSet;
             core.lastFmScrobbler()->post([w = core.lastFmScrobbler(), endpoint, &endpointSet] {
-                w->setApiEndpoint(endpoint);
+                w->setApiEndpoint(endpoint.toStdString());
                 endpointSet.set_value();
             });
             endpointSet.get_future().wait();
@@ -372,13 +373,13 @@ private slots:
         core.setScrobbleOffline(false);
 
         const auto delivery = StoreGeneration::select().scrobbleDelivery();
-        ScrobbleDeliveryStore held({delivery, ScrobbleDeliveryStore::legacyGeneration});
+        ScrobbleDeliveryStore held({delivery, std::string(ScrobbleDeliveryStore::legacyGeneration)});
         QVERIFY(held.isOpen());
         QTRY_VERIFY_WITH_TIMEOUT(held.count(ScrobbleDestinationConfig::lastFmId(), false) == 0
                                  && held.count(ScrobbleDestinationConfig::lastFmId(), true) >= 1, 10000);
         core.setScrobbleOffline(true);
 
-        const auto lastFm = ScrobbleDestinationConfig::lastFmId();
+        const QString lastFm = QString::fromStdString(ScrobbleDestinationConfig::lastFmId());
         const auto disconnected = std::make_shared<std::optional<Result>>();
         core.disconnectScrobbleCredential(lastFm, [disconnected](Result r) { *disconnected = r; });
         QTRY_VERIFY(disconnected->has_value());
@@ -390,7 +391,7 @@ private slots:
         QCOMPARE(runtime.client().scrobbleApplicationSetting(u"lastfm.sharedSecret"_s), u"source-explicit-lastfm-secret"_s);
         QVERIFY(runtime.client().scrobbleApplicationSetting(u"lastfm.sessionKey"_s).isEmpty());
         QVERIFY(runtime.client().scrobbleApplicationSetting(u"listenbrainz.token"_s).isEmpty());
-        QVERIFY(runtime.client().scrobbleApplicationSetting(ScrobbleDestinationConfig::tokenSettingKey(target)).isEmpty());
+        QVERIFY(runtime.client().scrobbleApplicationSetting(QString::fromStdString(ScrobbleDestinationConfig::tokenSettingKey(target))).isEmpty());
         QCOMPARE(runtime.client().lastFmApplicationFallback(u"lastfm.apiKey"_s),
                  CoreClient::LastFmApplicationFallback::RetainedProfile);
         QCOMPARE(runtime.client().lastFmApplicationFallback(u"lastfm.sharedSecret"_s),
@@ -416,7 +417,7 @@ private slots:
         auto &core = runtime.core();
         QVERIFY(core.stores().legacyBridge());
 
-        const auto lastFm = ScrobbleDestinationConfig::lastFmId();
+        const QString lastFm = QString::fromStdString(ScrobbleDestinationConfig::lastFmId());
         const auto statusOf = [&core, &lastFm]() {
             const auto observed = std::make_shared<std::optional<ScrobbleSessions::Status>>();
             core.scrobbleCredentialStatus(lastFm, [observed](auto status) { *observed = status; });

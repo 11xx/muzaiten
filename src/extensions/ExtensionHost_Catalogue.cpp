@@ -63,7 +63,7 @@ QString ExtensionHost::Impl::serviceAdmission(const Entry *entry, const Extensio
 {
     if (!entry || !entry->enabled || !entry->manifest.status.granted.contains(capability))
         return u"capability_denied"_s;
-    const auto approved = readApproval(settings.setting(approvalKey(entry->manifest.status.id)));
+    const auto approved = readApproval(QString::fromStdString(settings.setting(approvalKey(entry->manifest.status.id).toStdString())));
     if (!grantFor(entry->manifest, approved).contains(capability))
         return u"capability_denied"_s;
     if (!backlogsLoaded || !eligible(*entry) || !live(*entry, entry->generation))
@@ -84,10 +84,10 @@ Async::Result<ExtensionCatalogue::Result> ExtensionHost::Impl::catalogueFailure(
     const bool stale = code == u"stale_navigation"_s || code == u"stale_connection"_s || code == u"stale_cursor"_s;
     const auto status = stale ? Async::Status::Superseded
         : code == u"canceled"_s ? Async::Status::Canceled : Async::Status::Failed;
-    const auto message = code == u"catalogue_limit"_s ? u"Catalogue page exceeds the browsing limit."_s
-        : code == u"stale_cursor"_s ? u"Catalogue continuation expired. Refresh the collection."_s
-        : u"Catalogue request did not complete"_s;
-    return {id, 0, status, {}, {std::move(code), message}};
+    const auto message = code == u"catalogue_limit"_s ? std::string("Catalogue page exceeds the browsing limit.")
+        : code == u"stale_cursor"_s ? std::string("Catalogue continuation expired. Refresh the collection.")
+        : std::string("Catalogue request did not complete");
+    return {id, 0, status, {}, {code.toStdString(), message}};
 }
 
 void ExtensionHost::Impl::postCatalogueFailure(muzaiten::native::AliveToken owner, Async::RequestId id, QString code, ExtensionCatalogue::Reply done)
@@ -258,7 +258,7 @@ void ExtensionHost::Impl::deliverCatalogue(const CatalogueOwner *owner, quint64 
     if (reason.isEmpty() && (entry->generation != session.processGeneration || entry->approval.fingerprint != session.fingerprint))
         reason = u"stale_connection"_s;
     if (!pending.wireReply->ok()) {
-        const QString &wireCode = pending.wireReply->error.code;
+        const QString wireCode = QString::fromStdString(pending.wireReply->error.code);
         const bool sameLiveSession = entry && entry->enabled && !entry->opening && !entry->removing
             && entry->generation == session.processGeneration
             && entry->approval.fingerprint == session.fingerprint
@@ -302,10 +302,11 @@ void ExtensionHost::Impl::deliverCatalogue(const CatalogueOwner *owner, quint64 
     if (decoded) {
         const auto routing = q->serviceRouting();
         const QString extId = entry->manifest.status.id;
+        const std::string extIdStd = extId.toStdString();
         const auto recordProvenance = [&](const Item &item) {
             const auto &services = entry->manifest.status.services;
             if (!item.listing) return;
-            if (effectiveExtensionScope(*routing, extId, item.source.reportedScope, item.source.ref,
+            if (effectiveExtensionScope(*routing, extIdStd, item.source.reportedScope, item.source.ref,
                                         item.listing->source.ref.service)
                 != ObservationScope::Public) {
                 return;
@@ -320,7 +321,7 @@ void ExtensionHost::Impl::deliverCatalogue(const CatalogueOwner *owner, quint64 
             if (auto *credits = std::get_if<QVector<Credit>>(&prov.fields.credits)) {
                 for (auto &credit : *credits) {
                     if (credit.artist
-                        && (effectiveExtensionScope(*routing, extId, credit.artist->reportedScope, credit.artist->ref)
+                        && (effectiveExtensionScope(*routing, extIdStd, credit.artist->reportedScope, credit.artist->ref)
                                 != ObservationScope::Public
                             || !isPublicCatalogueArtist(services, *credit.artist))) {
                         credit.artist.reset();
@@ -330,7 +331,7 @@ void ExtensionHost::Impl::deliverCatalogue(const CatalogueOwner *owner, quint64 
             if (auto *contributors = std::get_if<QVector<Contributor>>(&prov.fields.contributors)) {
                 for (auto &contributor : *contributors) {
                     if (contributor.artist
-                        && (effectiveExtensionScope(*routing, extId, contributor.artist->reportedScope,
+                        && (effectiveExtensionScope(*routing, extIdStd, contributor.artist->reportedScope,
                                                     contributor.artist->ref)
                                 != ObservationScope::Public
                             || !isPublicCatalogueArtist(services, *contributor.artist))) {
@@ -342,17 +343,17 @@ void ExtensionHost::Impl::deliverCatalogue(const CatalogueOwner *owner, quint64 
             prov.listingForm = item.listing->form;
             prov.listingQuality = item.listing->quality;
             prov.listingIdentifiers = item.listing->identifiers;
-            const QString uri = MediaRef{extId, item.listing->source.ref.key}.toUri();
-            if (uri.isEmpty()) return;
+            const std::string uri = MediaRef{extIdStd, item.listing->source.ref.key}.toUri();
+            if (uri.empty()) return;
             const ExtensionTrackOwnerKey key{
-                uri, ObservationScope::Public, extId, {}};
+                uri, ObservationScope::Public, extIdStd, {}};
             if (!entry->publicProvenance.contains(key)) {
                 constexpr qsizetype maxProvenanceEntries = 4096;
                 while (entry->publicProvenanceOrder.size() >= maxProvenanceEntries) {
                     const ExtensionTrackOwnerKey evicted = entry->publicProvenanceOrder.takeFirst();
-                    entry->publicProvenance.remove(evicted);
+                    entry->publicProvenance.erase(evicted);
                     std::scoped_lock lock(publicCache->mutex);
-                    publicCache->checkedByOwnerKey.remove(evicted.cacheKey());
+                    publicCache->checkedByOwnerKey.remove(QString::fromStdString(evicted.cacheKey()));
                 }
                 entry->publicProvenanceOrder.append(key);
             }
@@ -368,13 +369,13 @@ void ExtensionHost::Impl::deliverCatalogue(const CatalogueOwner *owner, quint64 
                 checkedDurationMs = static_cast<qint64>(*dur);
             {
                 std::scoped_lock lock(publicCache->mutex);
-                publicCache->checkedByOwnerKey.insert(key.cacheKey(), PublicExtensionMetadata{
-                    checkedTitle,
+                publicCache->checkedByOwnerKey.insert(QString::fromStdString(key.cacheKey()), PublicExtensionMetadata{
+                    checkedTitle.toStdString(),
                     checkedDurationMs,
                     true,
                 });
             }
-            entry->publicProvenance.insert(key, std::move(prov));
+            entry->publicProvenance.insert_or_assign(key, std::move(prov));
         };
         if (const auto *page = std::get_if<Page>(&decoded->content)) {
             for (const auto &item : page->items) recordProvenance(item);
@@ -389,11 +390,11 @@ void ExtensionHost::Impl::deliverCatalogue(const CatalogueOwner *owner, quint64 
             item.artwork->handle = QString::fromStdString(muzaiten::native::randomUuidV4());
             it->artwork.append(*item.artwork);
             if (item.isTrackLike() && !item.isBatchWrapper()) {
-                const QString bareItem = (item.listing && !item.listing->source.ref.key.isEmpty())
+                const std::string &bareItem = (item.listing && !item.listing->source.ref.key.empty())
                     ? item.listing->source.ref.key
                     : item.source.ref.key;
-                if (!bareItem.isEmpty()) {
-                    it->artworkMediaItems.insert(item.artwork->handle, bareItem);
+                if (!bareItem.empty()) {
+                    it->artworkMediaItems.insert(item.artwork->handle, QString::fromStdString(bareItem));
                 }
             }
         };
@@ -514,7 +515,7 @@ void ExtensionHost::Impl::advanceCatalogueRoute(const QString &key)
         || std::ranges::none_of(entry->manifest.status.destinations, [&](const auto &candidate) {
             return candidate.id == route->destination;
         })
-        || !grantFor(entry->manifest, readApproval(settings.setting(approvalKey(route->extension)))).contains(capability))
+        || !grantFor(entry->manifest, readApproval(QString::fromStdString(settings.setting(approvalKey(route->extension).toStdString())))).contains(capability))
         return fail(u"capability_denied"_s);
     if (route->session && (!live(*entry, route->session->processGeneration)
             || entry->binding != route->session->connection || entry->opening))
@@ -609,8 +610,8 @@ void ExtensionHost::Impl::queryCatalogueRoute(const QString &key, quint64 serial
 {
     const auto route = catalogueRoutes.value(key);
     if (route && !accountPin.isEmpty()) {
-        const auto connection = q->serviceRouting()->connectionForAccountPin(route->extension, accountPin);
-        if (!connection || !route->session || route->session->connection.id != *connection) {
+        const auto connection = q->serviceRouting()->connectionForAccountPin(route->extension.toStdString(), accountPin.toStdString());
+        if (!connection || !route->session || route->session->connection.id.toStdString() != *connection) {
             q->catalogueUpdated({key, serial, catalogueFailure(0, u"needs_sign_in"_s)});
             return;
         }
@@ -843,18 +844,19 @@ std::optional<ExtensionHost::Impl::PlaybackArtwork> ExtensionHost::Impl::checked
 {
     if (shuttingDown) return {};
     const auto *source = (player != nullptr && playerAlive) ? player->currentServiceArtworkSource() : nullptr;
-    if (!source || source->connectionId.isEmpty()) return {};
-    auto *entry = find(source->extensionId);
+    if (!source || source->connectionId.empty()) return {};
+    const QString extIdQ = QString::fromStdString(source->extensionId);
+    auto *entry = find(extIdQ);
     if (!entry) return {};
-    ExtensionCatalogue::Session session{source->extensionId, entry->approval.fingerprint, source->processGeneration,
-        {source->connectionId, source->connectionGeneration}};
+    ExtensionCatalogue::Session session{extIdQ, entry->approval.fingerprint, source->processGeneration,
+        {QString::fromStdString(source->connectionId), source->connectionGeneration}};
     if (!artworkSessionAdmission(session).isEmpty()) return {};
     const auto &art = source->artwork;
-    ExtensionCatalogue::Artwork descriptor{art.ref,
-        art.sha256.isEmpty() ? std::nullopt : std::optional{QByteArray::fromHex(art.sha256.toLatin1())},
+    ExtensionCatalogue::Artwork descriptor{QString::fromStdString(art.ref),
+        art.sha256.empty() ? std::nullopt : std::optional{QByteArray::fromHex(QByteArray::fromStdString(art.sha256))},
         art.width ? std::optional{art.width} : std::nullopt, art.height ? std::optional{art.height} : std::nullopt,
         {}};
-    return PlaybackArtwork{std::move(session), std::move(descriptor), source->queueOccurrenceId};
+    return PlaybackArtwork{std::move(session), std::move(descriptor), QString::fromStdString(source->queueOccurrenceId)};
 }
 
 QByteArray ExtensionHost::Impl::scaleRgbaSquare(const QByteArray &src, int srcSide, int dstSide)
@@ -1096,7 +1098,7 @@ void ExtensionHost::Impl::requestPlaybackArtwork(const QString &handle, std::opt
             q->playbackArtworkReady({handle, std::move(reply.value->image.rendition), admission,
                                           cover.session.extension, cover.session.connection.id});
         } else if (ownsPlaybackArtwork(handle)) {
-            const QString code = reply.error.code.isEmpty() ? QStringLiteral("fetch_failed") : reply.error.code;
+            const QString code = reply.error.code.empty() ? QStringLiteral("fetch_failed") : QString::fromStdString(reply.error.code);
             playbackCoverFailureCode = code;
             failPlaybackThumbWaiters(code);
         }
@@ -1111,7 +1113,7 @@ void ExtensionHost::Impl::postArtworkFailure(muzaiten::native::AliveToken owner,
         : (code == u"stale_connection"_s || code == u"stale_navigation"_s)
             ? Async::Status::Superseded : Async::Status::Failed;
     post([owner = std::move(owner), request, status, code = std::move(code), done = std::move(done)]() mutable {
-        if (owner.alive()) done({request, 0, status, {}, {std::move(code), u"Artwork request did not complete"_s}});
+        if (owner.alive()) done({request, 0, status, {}, {code.toStdString(), "Artwork request did not complete"}});
     });
 }
 
@@ -1303,7 +1305,7 @@ void ExtensionHost::Impl::pumpPendingTrackThumbnails()
                         out.resolvedRef = std::move(reply.value->image.resolvedRef);
                         out.provisional = reply.value->image.provisional;
                     } else if (!reply.ok()) {
-                        errCode = reply.error.code.isEmpty() ? QStringLiteral("fetch_failed") : reply.error.code;
+                        errCode = reply.error.code.empty() ? QStringLiteral("fetch_failed") : QString::fromStdString(reply.error.code);
                     } else {
                         errCode = QStringLiteral("decode_failed");
                     }
@@ -1369,7 +1371,7 @@ void ExtensionHost::Impl::pumpPendingTrackThumbnails()
                 }
                 admission = ExtensionArtwork::cacheKey(session, verified, size);
             } else if (!reply.ok()) {
-                errCode = reply.error.code.isEmpty() ? QStringLiteral("fetch_failed") : reply.error.code;
+                errCode = reply.error.code.empty() ? QStringLiteral("fetch_failed") : QString::fromStdString(reply.error.code);
             } else {
                 errCode = QStringLiteral("decode_failed");
             }
@@ -1519,7 +1521,7 @@ void ExtensionHost::Impl::artworkWireReply(Async::RequestId request, Async::Resu
     if (it == artwork.end() || !it->done || it->permit->canceled) return;
     auto &pending = *it;
     auto code = artworkAdmission(pending);
-    if (code.isEmpty() && !reply.ok()) code = reply.error.code;
+    if (code.isEmpty() && !reply.ok()) code = QString::fromStdString(reply.error.code);
     if (!code.isEmpty()) {
         abandonArtwork(request, code);
         return;
@@ -1682,11 +1684,11 @@ std::optional<ExtensionArtwork::CacheKey> ExtensionHost::trackThumbnailCacheKey(
     const auto *entry = d->find(extensionId);
     if (!entry || !entry->enabled || entry->removing
         || entry->approval.fingerprint != entry->manifest.fingerprint) return std::nullopt;
-    const auto current = serviceRouting()->connectionForAccountPin(extensionId, connectionId);
+    const auto current = serviceRouting()->connectionForAccountPin(extensionId.toStdString(), connectionId.toStdString());
     if (!current) return std::nullopt;
     const auto *stored = d->currentConnection(*entry);
     const auto conn = entry->binding.value_or(stored ? stored->status.ref : ExtensionConnectionRef{});
-    if (!current->isEmpty() && conn.id != *current) return std::nullopt;
+    if (!current->empty() && conn.id.toStdString() != *current) return std::nullopt;
     if (conn.id.isEmpty()) return std::nullopt;
     ExtensionCatalogue::Session session{extensionId, entry->approval.fingerprint, entry->generation, conn};
     ExtensionCatalogue::Artwork descriptor{artworkRef, digest, std::nullopt, std::nullopt, {}};
@@ -1735,7 +1737,7 @@ Async::RequestId ExtensionHost::requestTrackThumbnailDetailed(
         || !entry->manifest.status.granted.contains(ExtensionArtwork::capability)) {
         return fail(QStringLiteral("extension_unavailable"));
     }
-    const auto current = serviceRouting()->connectionForAccountPin(extensionId, connectionId);
+    const auto current = serviceRouting()->connectionForAccountPin(extensionId.toStdString(), connectionId.toStdString());
     if (!current) {
         return fail(QStringLiteral("stale_connection"));
     }
@@ -1756,7 +1758,7 @@ Async::RequestId ExtensionHost::requestTrackThumbnailDetailed(
     } else {
         const auto *storedConn = d->currentConnection(*entry);
         const bool hasStoredConn = storedConn && storedConn->fingerprint == entry->manifest.fingerprint;
-        if (!hasStoredConn || (!current->isEmpty() && storedConn->status.ref.id != *current)) {
+        if (!hasStoredConn || (!current->empty() && storedConn->status.ref.id.toStdString() != *current)) {
             return fail(QStringLiteral("extension_unavailable"));
         }
         if (!d->start(*entry, storedConn->status.ref)) {
@@ -1764,7 +1766,7 @@ Async::RequestId ExtensionHost::requestTrackThumbnailDetailed(
         }
         conn = storedConn->status.ref;
     }
-    if (!current->isEmpty() && conn.id != *current) {
+    if (!current->empty() && conn.id.toStdString() != *current) {
         return fail(QStringLiteral("stale_connection"));
     }
     if (static_cast<int>(size) <= static_cast<int>(ExtensionArtwork::playbackSize)
@@ -1841,7 +1843,7 @@ Async::RequestId ExtensionHost::requestTrackArtworkBytes(
         || !entry->manifest.status.granted.contains(ExtensionArtwork::capability)) {
         return fail(QStringLiteral("extension_unavailable"));
     }
-    const auto current = serviceRouting()->connectionForAccountPin(extensionId, connectionId);
+    const auto current = serviceRouting()->connectionForAccountPin(extensionId.toStdString(), connectionId.toStdString());
     if (!current) {
         return fail(QStringLiteral("stale_connection"));
     }
@@ -1862,7 +1864,7 @@ Async::RequestId ExtensionHost::requestTrackArtworkBytes(
     } else {
         const auto *storedConn = d->currentConnection(*entry);
         const bool hasStoredConn = storedConn && storedConn->fingerprint == entry->manifest.fingerprint;
-        if (!hasStoredConn || (!current->isEmpty() && storedConn->status.ref.id != *current)) {
+        if (!hasStoredConn || (!current->empty() && storedConn->status.ref.id.toStdString() != *current)) {
             return fail(QStringLiteral("extension_unavailable"));
         }
         if (!d->start(*entry, storedConn->status.ref)) {
@@ -1870,7 +1872,7 @@ Async::RequestId ExtensionHost::requestTrackArtworkBytes(
         }
         conn = storedConn->status.ref;
     }
-    if (!current->isEmpty() && conn.id != *current) {
+    if (!current->empty() && conn.id.toStdString() != *current) {
         return fail(QStringLiteral("stale_connection"));
     }
     const int clampedSide = std::clamp(targetTier > 0 ? targetTier : 256, 256, 1200);
@@ -1932,10 +1934,10 @@ bool ExtensionHost::canFetchTrackArtwork(const QString &extensionId, const QStri
         || !entry.manifest.status.granted.contains(ExtensionArtwork::capability)) {
         return false;
     }
-    const auto current = serviceRouting()->connectionForAccountPin(extensionId, connectionId);
+    const auto current = serviceRouting()->connectionForAccountPin(extensionId.toStdString(), connectionId.toStdString());
     if (!current) return false;
     if (entry.binding && entry.process && entry.process->running()) {
-        if (!current->isEmpty() && entry.binding->id != *current) return false;
+        if (!current->empty() && entry.binding->id.toStdString() != *current) return false;
         ExtensionCatalogue::Session session{extensionId, entry.approval.fingerprint, entry.generation, *entry.binding};
         const QString admissionErr = d->artworkSessionAdmission(session);
         const bool hasArtworkReadiness = std::ranges::any_of(entry.manifest.status.readiness,
@@ -1949,7 +1951,7 @@ bool ExtensionHost::canFetchTrackArtwork(const QString &extensionId, const QStri
     }
     const auto *storedConn = Impl::currentConnection(entry);
     const bool hasStoredConn = storedConn && storedConn->fingerprint == entry.manifest.fingerprint;
-    if (!hasStoredConn || (!current->isEmpty() && storedConn->status.ref.id != *current)) {
+    if (!hasStoredConn || (!current->empty() && storedConn->status.ref.id.toStdString() != *current)) {
         return false;
     }
     return true;
@@ -2094,7 +2096,7 @@ ExtensionHost::ArtworkClearRequests ExtensionHost::clearArtworkBlobCaches()
     for (auto &[id, entry] : d->entries) {
         if (!entry.enabled || entry.removing
             || !entry.manifest.status.granted.contains(ExtensionArtwork::capability)) continue;
-        if (!d->settings.setSetting(Impl::artworkClearKey(id), QString::fromStdString(muzaiten::native::randomUuidV4()))) {
+        if (!d->settings.setSetting(Impl::artworkClearKey(id).toStdString(), muzaiten::native::randomUuidV4())) {
             ++result.unavailable;
         } else if (d->dispatchArtworkClear(entry)) {
             ++result.sent;
@@ -2153,10 +2155,11 @@ std::optional<ExtensionCatalogue::Session> ExtensionHost::readyTrackSession(
     if (route.status != ServiceRouteResult::Status::Routed || route.extensionId != media->extensionId
         || route.uri != track.path)
         return {};
-    const auto *entry = d->find(route.extensionId);
+    const QString routeExtQ = QString::fromStdString(route.extensionId);
+    const auto *entry = d->find(routeExtQ);
     if (!entry) return {};
     if (capability == u"radio"_s) {
-        const auto approval = readApproval(d->settings.setting(approvalKey(route.extensionId)));
+        const auto approval = readApproval(QString::fromStdString(d->settings.setting(approvalKey(routeExtQ).toStdString())));
         if (!grantFor(entry->manifest, approval).contains(capability)
             || !grantFor(entry->manifest, approval).contains(u"media.resolve"_s)
             || !d->eligible(*entry) || !d->live(*entry, entry->generation))
@@ -2165,14 +2168,14 @@ std::optional<ExtensionCatalogue::Session> ExtensionHost::readyTrackSession(
             ready && ready->state != ExtensionReadiness::State::Ready)
             return {};
         if (!entry->manifest.status.granted.contains(u"connections"_s)) {
-            if (!route.connectionId.isEmpty()) return {};
-            return ExtensionCatalogue::Session{route.extensionId, approval.fingerprint, entry->generation, {}};
+            if (!route.connectionId.empty()) return {};
+            return ExtensionCatalogue::Session{routeExtQ, approval.fingerprint, entry->generation, {}};
         }
     }
-    if (!entry->binding || routing->artworkConnection(route) != entry->binding->id
+    if (!entry->binding || routing->artworkConnection(route) != entry->binding->id.toStdString()
         || !d->serviceAdmission(entry, *entry->binding, capability == u"radio"_s ? u"media.resolve"_s : capability).isEmpty())
         return {};
-    return ExtensionCatalogue::Session{route.extensionId, entry->approval.fingerprint, entry->generation, *entry->binding};
+    return ExtensionCatalogue::Session{routeExtQ, entry->approval.fingerprint, entry->generation, *entry->binding};
 }
 
 bool ExtensionHost::canStartTrackRadio(const Track &track) const
@@ -2185,14 +2188,15 @@ bool ExtensionHost::canStartTrackRadio(const Track &track) const
     if (route.status != ServiceRouteResult::Status::Routed || route.extensionId != media->extensionId
         || route.uri != track.path)
         return false;
-    const auto *entry = d->find(route.extensionId);
+    const QString routeExtQ = QString::fromStdString(route.extensionId);
+    const auto *entry = d->find(routeExtQ);
     if (!entry || !d->backlogsLoaded || !d->eligible(*entry) || entry->removing || entry->opening
         || entry->reopenRejected)
         return false;
     // Allow radio availability when an enabled helper is merely idle-stopped;
     // if the helper is live and readyTrackSession missed, admission failed for a real reason.
     if (d->live(*entry, entry->generation)) return false;
-    const auto approval = readApproval(d->settings.setting(approvalKey(route.extensionId)));
+    const auto approval = readApproval(QString::fromStdString(d->settings.setting(approvalKey(routeExtQ).toStdString())));
     const auto granted = grantFor(entry->manifest, approval);
     if (!entry->manifest.status.granted.contains(u"radio"_s)
         || !entry->manifest.status.granted.contains(u"media.resolve"_s)
@@ -2206,13 +2210,13 @@ bool ExtensionHost::canStartTrackRadio(const Track &track) const
         ready && ready->state != ExtensionReadiness::State::Ready)
         return false;
     if (!entry->manifest.status.granted.contains(u"connections"_s)) {
-        return route.connectionId.isEmpty();
+        return route.connectionId.empty();
     }
     const auto *storedConn = d->currentConnection(*entry);
     if (!storedConn || storedConn->removed || storedConn->status.retired
         || storedConn->fingerprint != approval.fingerprint)
         return false;
-    return routing->artworkConnection(route) == storedConn->status.ref.id;
+    return routing->artworkConnection(route) == storedConn->status.ref.id.toStdString();
 }
 
 QString ExtensionHost::declaredEntityDestination(const ExtensionCatalogue::Session &session,
@@ -2271,7 +2275,8 @@ ExtensionHost::prepareCatalogueObservation(const ExtensionCatalogue::Observation
     const auto routing = serviceRouting();
     if (!routing->observationOwnersReady())
         return std::unexpected(ObservationError{ObservationError::MissingTrackOwnership});
-    const auto ext = routing->extension(route->session->extension);
+    const std::string routeExtStd = route->session->extension.toStdString();
+    const auto ext = routing->extension(routeExtStd);
     const bool allowLegacyMediaReuse = !ext || !ext->hasAccountConnections() || ext->eligibleAccounts().size() <= 1;
 
     RecordKind recordKind = RecordKind::Recording;
@@ -2290,7 +2295,7 @@ ExtensionHost::prepareCatalogueObservation(const ExtensionCatalogue::Observation
 
     const QStringList &declaredServices = entry->manifest.status.services;
     const bool publicSubject = routing
-        && effectiveExtensionScope(*routing, route->session->extension, (*item)->source.reportedScope,
+        && effectiveExtensionScope(*routing, routeExtStd, (*item)->source.reportedScope,
                                    (*item)->source.ref) == ObservationScope::Public
         && isPublicCatalogueSubject(declaredServices, **item);
     const ObservationScope subjectScope = publicSubject
@@ -2300,7 +2305,7 @@ ExtensionHost::prepareCatalogueObservation(const ExtensionCatalogue::Observation
     std::optional<ObservationScope> listingScope;
     if (hasListing) {
         const bool publicListing = publicSubject
-            && effectiveExtensionScope(*routing, route->session->extension, (*item)->source.reportedScope,
+            && effectiveExtensionScope(*routing, routeExtStd, (*item)->source.reportedScope,
                                        (*item)->source.ref, (*item)->listing->source.ref.service)
                 == ObservationScope::Public
             && isPublicCatalogueListing(declaredServices, **item);
@@ -2311,7 +2316,7 @@ ExtensionHost::prepareCatalogueObservation(const ExtensionCatalogue::Observation
 
     QString ownerAccount = route->session->connection.id;
     if (ownerAccount.isEmpty() && ext && !ext->hasAccountConnections())
-        ownerAccount = QString(extensionOwnerAccountToken);
+        ownerAccount = QString::fromUtf8(extensionOwnerAccountToken.data(), static_cast<qsizetype>(extensionOwnerAccountToken.size()));
     const bool needsAccountOwner = subjectScope == ObservationScope::Account
         || (listingScope && *listingScope == ObservationScope::Account);
     if (needsAccountOwner && ownerAccount.isEmpty())
@@ -2342,7 +2347,7 @@ ExtensionHost::prepareExtensionTrackObservation(const Track &track) const
 {
     using namespace ExtensionCatalogue;
     const auto ref = MediaRef::fromUri(track.path);
-    if (!ref || ref->extensionId.isEmpty() || ref->item.isEmpty())
+    if (!ref || ref->extensionId.empty() || ref->item.empty())
         return std::unexpected(QStringLiteral("Track is not a valid extension media item"));
     if (track.extensionConnectionId == extensionOwnerAccountToken)
         return std::unexpected(QStringLiteral("Invalid extension account pin"));
@@ -2352,14 +2357,14 @@ ExtensionHost::prepareExtensionTrackObservation(const Track &track) const
         return std::unexpected(QStringLiteral("Extension account storage is not ready"));
     const auto ext = routing->extension(ref->extensionId);
     const auto refs = routing->derivePlaybackRefs(ref->extensionId, ref->item);
-    const Impl::Entry *hostEntry = d->find(ref->extensionId);
+    const Impl::Entry *hostEntry = d->find(QString::fromStdString(ref->extensionId));
     const Impl::Entry::CheckedPublicProvenance *checkedProv = nullptr;
     if (hostEntry) {
         const ExtensionTrackOwnerKey pubKey{
             ref->toUri(), ObservationScope::Public, ref->extensionId, {}};
-        if (const auto provIt = hostEntry->publicProvenance.constFind(pubKey);
-            provIt != hostEntry->publicProvenance.cend()) {
-            checkedProv = &provIt.value();
+        if (const auto provIt = hostEntry->publicProvenance.find(pubKey);
+            provIt != hostEntry->publicProvenance.end()) {
+            checkedProv = &provIt->second;
         }
     }
 
@@ -2369,11 +2374,11 @@ ExtensionHost::prepareExtensionTrackObservation(const Track &track) const
 
     // Validate any carried account pin before deciding public vs account scope so stale
     // or unexpected pins are always refused cleanly.
-    if (!track.extensionConnectionId.isEmpty()) {
+    if (!track.extensionConnectionId.empty()) {
         if (!ext || !ext->hasAccountConnections())
             return std::unexpected(QStringLiteral("Unexpected account pin on connectionless extension"));
         const auto active = routing->connectionForAccountPin(ref->extensionId, track.extensionConnectionId);
-        if (!active || active->isEmpty())
+        if (!active || active->empty())
             return std::unexpected(QStringLiteral("Track account pin does not match the active account"));
     }
 
@@ -2382,7 +2387,7 @@ ExtensionHost::prepareExtensionTrackObservation(const Track &track) const
     const bool explicitPublicListing = owner && owner->isPublic()
         && track.extensionListing && !track.extensionListing->accountScoped;
     const auto subjectProfile = muzaiten::musicdata::registeredServiceItem(
-        refs.subjectRef.service.toStdString(), refs.subjectRef.item.toStdString());
+        refs.subjectRef.service, refs.subjectRef.item);
     const bool playableSubjectRegistered = subjectProfile
         && (subjectProfile->subject == "listing" || subjectProfile->subject == "recording" || subjectProfile->subject == "track");
     const auto matchesCheckedListing = [&]() {
@@ -2391,8 +2396,8 @@ ExtensionHost::prepareExtensionTrackObservation(const Track &track) const
         if (track.extensionListing->key != checkedProv->listingRef.key) return false;
         if (track.extensionListing->service == checkedProv->listingRef.service) return true;
         if (track.extensionListing->service == checkedProv->subjectRef.service) {
-            const std::string subjectId = checkedProv->subjectRef.service.toStdString() + "/"
-                + checkedProv->subjectRef.item.toStdString() + ":" + checkedProv->subjectRef.key.toStdString();
+            const std::string subjectId = checkedProv->subjectRef.service + "/"
+                + checkedProv->subjectRef.item + ":" + checkedProv->subjectRef.key;
             const auto normSubject = muzaiten::musicdata::normalizeIdentifier(subjectId, false);
             if (normSubject) {
                 for (const QString &raw : checkedProv->listingIdentifiers) {
@@ -2406,10 +2411,10 @@ ExtensionHost::prepareExtensionTrackObservation(const Track &track) const
         return false;
     };
     const bool provedByCatalogue = registeredCoords && playableSubjectRegistered && explicitPublicListing
-        && track.extensionConnectionId.isEmpty()
+        && track.extensionConnectionId.empty()
         && matchesCheckedListing();
     const bool provedByDirectRegisteredTuple = registeredCoords && playableSubjectRegistered && explicitPublicListing
-        && track.extensionConnectionId.isEmpty()
+        && track.extensionConnectionId.empty()
         && track.extensionListing && !track.extensionListing->accountScoped
         && track.extensionListing->service == refs.subjectRef.service
         && track.extensionListing->service == refs.listingRef.service
@@ -2417,7 +2422,7 @@ ExtensionHost::prepareExtensionTrackObservation(const Track &track) const
     const bool publicProved = provedByCatalogue || provedByDirectRegisteredTuple;
 
     ObservationScope scope = ObservationScope::Account;
-    QString account;
+    std::string account;
     if (publicProved) {
         scope = ObservationScope::Public;
     } else if (ext && ext->hasAccountConnections()) {
@@ -2427,24 +2432,24 @@ ExtensionHost::prepareExtensionTrackObservation(const Track &track) const
             unproved.extensionListing.reset();
             acctOwner = extensionTrackOwnerKey(unproved, routing.get());
         }
-        if (!acctOwner || acctOwner->isPublic() || acctOwner->account.isEmpty())
+        if (!acctOwner || acctOwner->isPublic() || acctOwner->account.empty())
             return std::unexpected(QStringLiteral("Extension account is not connected"));
-        if (acctOwner->account == QLatin1String("media") || acctOwner->account == extensionOwnerAccountToken) {
-            if (ext->activeConnectionId.isEmpty())
+        if (acctOwner->account == "media" || acctOwner->account == extensionOwnerAccountToken) {
+            if (ext->activeConnectionId.empty())
                 return std::unexpected(QStringLiteral("Extension account is not connected"));
             if (ext->eligibleAccounts().size() > 1)
                 return std::unexpected(QStringLiteral("Choose an account to observe this item"));
             account = ext->activeConnectionId;
         } else {
             const auto active = routing->connectionForAccountPin(ref->extensionId, acctOwner->account);
-            if (!active || active->isEmpty())
+            if (!active || active->empty())
                 return std::unexpected(QStringLiteral("Track account pin does not match the active account"));
             account = *active;
         }
     } else {
-        account = (owner && !owner->isPublic() && !owner->account.isEmpty() && owner->account != QLatin1String("media"))
+        account = (owner && !owner->isPublic() && !owner->account.empty() && owner->account != "media")
             ? owner->account
-            : QString(extensionOwnerAccountToken);
+            : std::string(extensionOwnerAccountToken);
     }
 
     Item item;
@@ -2471,13 +2476,13 @@ ExtensionHost::prepareExtensionTrackObservation(const Track &track) const
             // duration strictly from held public metadata via the Shared helper.
             display = sharedExtensionDisplay(track);
         } else if (track.isPublicExtensionListing()) {
-            QSet<QString> allowedConnections;
-            if (!account.isEmpty() && account != extensionOwnerAccountToken)
+            std::unordered_set<std::string> allowedConnections;
+            if (!account.empty() && account != extensionOwnerAccountToken)
                 allowedConnections.insert(account);
             if (ext && ext->activeConnectionId == account) {
-                if (!ext->activeAccountId.isEmpty()) allowedConnections.insert(ext->activeAccountId);
-                for (const QString &cid : ext->activeAccountConnectionIds) {
-                    if (!cid.isEmpty()) allowedConnections.insert(cid);
+                if (!ext->activeAccountId.empty()) allowedConnections.insert(ext->activeAccountId);
+                for (const std::string &cid : ext->activeAccountConnectionIds) {
+                    if (!cid.empty()) allowedConnections.insert(cid);
                 }
             }
             std::optional<muzaiten::domain::CoreStore> core;
@@ -2491,34 +2496,34 @@ ExtensionHost::prepareExtensionTrackObservation(const Track &track) const
         } else {
             display = track.persistedDisplayFields(Track::Destination::Private);
         }
-        const QString title = plainText(display.title);
-        item.fields.title = title.isEmpty() ? ref->item : title;
+        const QString title = plainText(QString::fromStdString(display.title));
+        item.fields.title = title.isEmpty() ? QString::fromStdString(ref->item) : title;
         if (display.durationMs > 0) item.fields.durationMs = static_cast<quint64>(display.durationMs);
 
-        const QString artist = plainText(display.artistName);
+        const QString artist = plainText(QString::fromStdString(display.artistName));
         if (!artist.isEmpty()) {
             Credit credit;
             credit.name = artist;
-            const QString artistKey = track.extensionArtistKey.trimmed();
+            const QString artistKey = QString::fromStdString(track.extensionArtistKey).trimmed();
             if (!artistKey.isEmpty() && !artistKey.startsWith(QLatin1String("name-"))) {
-                const auto artistServiceItem = ext ? ext->serviceItemFor(u"artist") : std::nullopt;
+                const auto artistServiceItem = ext ? ext->serviceItemFor("artist") : std::nullopt;
                 if (scope == ObservationScope::Public) {
                     if (artistServiceItem) {
-                        const Reference artistRef{artistServiceItem->service, artistServiceItem->item, artistKey};
+                        const Reference artistRef{artistServiceItem->service, artistServiceItem->item, artistKey.toStdString()};
                         if (effectiveExtensionScope(*routing, ref->extensionId, ReportedScope::Public, artistRef)
                             == ObservationScope::Public) {
                             credit.artist = Source{artistRef, ReportedScope::Public};
                         }
                     }
-                } else if (artistServiceItem && !artistServiceItem->service.isEmpty() && !artistServiceItem->item.isEmpty()) {
-                    credit.artist = Source{{artistServiceItem->service, artistServiceItem->item, artistKey},
+                } else if (artistServiceItem && !artistServiceItem->service.empty() && !artistServiceItem->item.empty()) {
+                    credit.artist = Source{{artistServiceItem->service, artistServiceItem->item, artistKey.toStdString()},
                                            ReportedScope::Account};
                 }
             }
             item.fields.credits = QVector<Credit>{std::move(credit)};
         }
 
-        const QString date = track.date.trimmed();
+        const QString date = QString::fromStdString(track.date).trimmed();
         if (!date.isEmpty()) {
             const auto isDigit = [](QChar c) noexcept { return c >= u'0' && c <= u'9'; };
             bool matchesIso = (date.size() == 4 || date.size() == 7 || date.size() == 10);
@@ -2544,7 +2549,7 @@ ExtensionHost::prepareExtensionTrackObservation(const Track &track) const
         }
 
         std::set<std::string> sortedIds;
-        const QString rawIsrc = track.isrc.trimmed();
+        const QString rawIsrc = QString::fromStdString(track.isrc).trimmed();
         if (!rawIsrc.isEmpty() && rawIsrc.size() <= 32 && !rawIsrc.contains(QLatin1String("://"))) {
             const std::string candidate = rawIsrc.startsWith(QLatin1String("isrc:"), Qt::CaseInsensitive)
                 ? rawIsrc.toStdString()
@@ -2565,9 +2570,12 @@ ExtensionHost::prepareExtensionTrackObservation(const Track &track) const
     PreparedObservation::Spec spec;
     spec.subjectScope = scope;
     spec.listingScope = scope;
-    spec.declaredServices = ext ? ext->services : QStringList{};
-    spec.extension = ref->extensionId;
-    spec.account = account;
+    if (ext) {
+        for (const std::string &svc : ext->services)
+            spec.declaredServices.append(QString::fromStdString(svc));
+    }
+    spec.extension = QString::fromStdString(ref->extensionId);
+    spec.account = QString::fromStdString(account);
     spec.subjectRef = refs.subjectRef;
     spec.listingRef = refs.listingRef;
     spec.item = std::move(item);
@@ -2650,7 +2658,7 @@ ExtensionHost::checkedCatalogueAction(const ExtensionCatalogue::ActionSelection 
     }
 
     const auto granted = [&](const QString &name) {
-        const auto approval = readApproval(d->settings.setting(approvalKey(selection.session.extension)));
+        const auto approval = readApproval(QString::fromStdString(d->settings.setting(approvalKey(selection.session.extension).toStdString())));
         return entry->manifest.status.granted.contains(name) && grantFor(entry->manifest, approval).contains(name);
     };
     std::optional<CatalogueInvocation> invoke;
@@ -2680,10 +2688,10 @@ void ExtensionHost::invokeCatalogueAction(ExtensionCatalogue::ActionSelection se
     const auto &ref = selection.subject;
     Json binding = {{"action", jsonqt::jstr(checked->component.target)},
                     {"route_serial", static_cast<qint64>(selection.serial)}};
-    if (!ref.key.isEmpty()) {
-        binding["subject"] = Json{{"service", jsonqt::jstr(ref.service)},
-                                  {"item", jsonqt::jstr(ref.item)},
-                                  {"key", jsonqt::jstr(ref.key)}};
+    if (!ref.key.empty()) {
+        binding["subject"] = Json{{"service", ref.service},
+                                  {"item", ref.item},
+                                  {"key", ref.key}};
     }
     auto params = selection.session.connection.toJson();
     for (auto it = binding.begin(); it != binding.end(); ++it) params[it.key()] = it.value();
@@ -2755,7 +2763,7 @@ ExtensionHost::resolveDirectCatalogueItems(const ExtensionCatalogue::DirectActio
         || entry->generation != selection.session.processGeneration
         || entry->approval.fingerprint != selection.session.fingerprint) return {};
 
-    const auto approval = readApproval(d->settings.setting(approvalKey(selection.session.extension)));
+    const auto approval = readApproval(QString::fromStdString(d->settings.setting(approvalKey(selection.session.extension).toStdString())));
     const auto liveGrants = grantFor(entry->manifest, approval);
     if (!entry->manifest.status.granted.contains(u"media.resolve"_s) || !liveGrants.contains(u"media.resolve"_s))
         return {};
@@ -2808,7 +2816,7 @@ void ExtensionHost::invokeDirectCatalogueAction(ExtensionCatalogue::DirectAction
     auto *entry = d->find(selection.session.extension);
     if (!items || items->isEmpty() || !entry)
         return reply(Json{{"error", "Catalogue item is stale or unavailable."}});
-    const auto approval = readApproval(d->settings.setting(approvalKey(selection.session.extension)));
+    const auto approval = readApproval(QString::fromStdString(d->settings.setting(approvalKey(selection.session.extension).toStdString())));
     const auto liveGrants = grantFor(entry->manifest, approval);
     if (!entry->manifest.status.granted.contains(u"actions"_s) || !liveGrants.contains(u"actions"_s))
         return reply(Json{{"error", "Extension action capability is not granted."}});
@@ -2941,7 +2949,7 @@ ExtensionCatalogue::Cursor ExtensionHost::seedDetailContinuationCursor(Catalogue
     pagination.cursors.insert(wireCursor);
     if (jsonqt::qstr(outcome, "collection_kind") == u"finite"_s && !jsonqt::boolField(outcome, "is_dynamic", false)
         && jsonqt::qstr(outcome, "next") == wireCursor) {
-        if (const auto playable = serviceRouting()->playableServiceItem(session.extension))
+        if (const auto playable = serviceRouting()->playableServiceItem(session.extension.toStdString()))
             pagination.seedQueue(jsonqt::fieldArray(outcome, "items"), *playable);
     }
     d->catalogue.insert(&newOwner, {session, ++d->nextNavigation, &newOwner, newOwner.aliveToken(),
@@ -2969,7 +2977,7 @@ void ExtensionHost::bindPlaybackArtwork(PlayerCore &player)
     d->playerConns.push_back(player.queueReset.connectScoped(alive, refresh));
     d->playerConns.push_back(player.queueChanged.connectScoped(alive, refresh));
     d->playerConns.push_back(player.queueTracksChanged.connectScoped(
-        alive, [refresh](const QVector<int> &) { refresh(); }));
+        alive, [refresh](const std::vector<int> &) { refresh(); }));
     d->playerConns.push_back(player.playbackCleared.connectScoped(alive, refresh));
     d->playerConns.push_back(extensionsChanged.connectScoped(alive, refresh));
 }

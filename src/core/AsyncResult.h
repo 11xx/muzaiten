@@ -1,13 +1,14 @@
 #pragma once
 
-#include <QString>
-#include <QVector>
-#include <QtTypes>
+#include <cstdint>
 #include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace Async {
-using RequestId = quint64;
-using Revision = quint64;
+using RequestId = std::uint64_t;
+using Revision = std::uint64_t;
 enum class Status { Ok, Canceled, Superseded, Failed };
 
 enum class ErrorKind {
@@ -21,21 +22,21 @@ enum class ErrorKind {
 };
 
 struct Error {
-    QString code;
-    QString message;
+    std::string code;
+    std::string message;
     ErrorKind kind = ErrorKind::None;
-    QString operation;
-    QString resourceKind;
-    QString unit;
-    std::optional<qint64> budget;
-    std::optional<qint64> observed;
-    std::optional<qint64> retryAfterMs;
-    QString reason;
+    std::string operation;
+    std::string resourceKind;
+    std::string unit;
+    std::optional<std::int64_t> budget;
+    std::optional<std::int64_t> observed;
+    std::optional<std::int64_t> retryAfterMs;
+    std::string reason;
 
     Error() = default;
-    Error(QString codeIn, QString messageIn, ErrorKind kindIn = ErrorKind::None,
-          QString operationIn = {}, QString resourceKindIn = {}, QString unitIn = {},
-          std::optional<qint64> budgetIn = std::nullopt, std::optional<qint64> observedIn = std::nullopt)
+    Error(std::string codeIn, std::string messageIn, ErrorKind kindIn = ErrorKind::None,
+          std::string operationIn = {}, std::string resourceKindIn = {}, std::string unitIn = {},
+          std::optional<std::int64_t> budgetIn = std::nullopt, std::optional<std::int64_t> observedIn = std::nullopt)
         : code(std::move(codeIn))
         , message(std::move(messageIn))
         , kind(kindIn)
@@ -49,32 +50,32 @@ struct Error {
 
     bool isEmpty() const
     {
-        return kind == ErrorKind::None && code.isEmpty() && message.isEmpty() && reason.isEmpty();
+        return kind == ErrorKind::None && code.empty() && message.empty() && reason.empty();
     }
 };
 
 struct DiagnosticEntry {
-    qint64 timestampMs = 0;
-    QString surface;
+    std::int64_t timestampMs = 0;
+    std::string surface;
     ErrorKind kind = ErrorKind::None;
-    QString code;
-    QString operation;
-    QString resourceKind;
-    QString unit;
-    std::optional<qint64> budget;
-    std::optional<qint64> observed;
+    std::string code;
+    std::string operation;
+    std::string resourceKind;
+    std::string unit;
+    std::optional<std::int64_t> budget;
+    std::optional<std::int64_t> observed;
 };
 
-QString errorKindCode(ErrorKind kind);
-QString errorKindLabel(ErrorKind kind);
-Error classifyStorageMessage(const QString &message, const QString &operation = {});
-QString formatErrorSummary(const Error &error);
-QString formatDiagnosticLine(const DiagnosticEntry &entry);
+std::string errorKindCode(ErrorKind kind);
+std::string errorKindLabel(ErrorKind kind);
+Error classifyStorageMessage(std::string_view message, std::string_view operation = {});
+std::string formatErrorSummary(const Error &error);
+std::string formatDiagnosticLine(const DiagnosticEntry &entry);
 
 // Records structured, non-private failure metadata in a bounded ring buffer.
 // Private file paths and track metadata are excluded by design.
-void recordDiagnostic(const QString &surface, const Error &error);
-QVector<DiagnosticEntry> recentDiagnostics();
+void recordDiagnostic(std::string_view surface, const Error &error);
+std::vector<DiagnosticEntry> recentDiagnostics();
 void clearDiagnostics();
 
 template <typename T> struct Result {
@@ -94,4 +95,3 @@ private:
     RequestId m_latest = 0;
 };
 }
-

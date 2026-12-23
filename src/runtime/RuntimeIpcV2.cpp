@@ -159,17 +159,17 @@ QString cleanDirPath(const QString &raw)
     return cleanAbsolutePathQ(trimmed);
 }
 
-double cosineSimilarity(const QVector<float> &left, const QVector<float> &right)
+double cosineSimilarity(const std::vector<float> &left, const std::vector<float> &right)
 {
-    if (left.isEmpty() || left.size() != right.size()) {
+    if (left.empty() || left.size() != right.size()) {
         return std::numeric_limits<double>::quiet_NaN();
     }
     double dot = 0.0;
     double leftNorm = 0.0;
     double rightNorm = 0.0;
-    for (qsizetype i = 0; i < left.size(); ++i) {
-        const double a = left.at(i);
-        const double b = right.at(i);
+    for (std::size_t i = 0; i < left.size(); ++i) {
+        const double a = left[i];
+        const double b = right[i];
         if (!std::isfinite(a) || !std::isfinite(b)) {
             return std::numeric_limits<double>::quiet_NaN();
         }
@@ -217,39 +217,35 @@ qint64 checkpointDirSizeBytes(const QString &dirPath)
     return total;
 }
 
-Json utf8HighlightSpans(const QString &text, const QVector<int> &utf16Positions)
+Json utf8HighlightSpans(std::string_view text, const std::vector<int> &cpPositions)
 {
     Json out = Json::array();
-    if (text.isEmpty() || utf16Positions.isEmpty()) return out;
+    if (text.empty() || cpPositions.empty()) return out;
 
-    const qsizetype len = text.size();
-    QVector<int> byteStart(len);
-    QVector<int> byteEnd(len);
-    int byteOff = 0;
-    for (qsizetype i = 0; i < len; ++i) {
-        const QChar ch = text.at(i);
-        if (ch.isHighSurrogate() && i + 1 < len && text.at(i + 1).isLowSurrogate()) {
-            byteStart[i] = byteOff;
-            byteEnd[i] = byteOff + 4;
-            byteStart[i + 1] = byteOff;
-            byteEnd[i + 1] = byteOff + 4;
-            byteOff += 4;
-            ++i;
-            continue;
-        }
-        const ushort u = ch.unicode();
-        const int width = u < 0x80 ? 1 : (u < 0x800 ? 2 : 3);
-        byteStart[i] = byteOff;
-        byteEnd[i] = byteOff + width;
-        byteOff += width;
+    std::vector<int> byteStart;
+    std::vector<int> byteEnd;
+    byteStart.reserve(text.size());
+    byteEnd.reserve(text.size());
+    std::size_t i = 0;
+    while (i < text.size()) {
+        const auto lead = static_cast<unsigned char>(text[i]);
+        std::size_t width = 1;
+        if (lead < 0x80u) width = 1;
+        else if ((lead & 0xE0u) == 0xC0u) width = 2;
+        else if ((lead & 0xF0u) == 0xE0u) width = 3;
+        else if ((lead & 0xF8u) == 0xF0u) width = 4;
+        if (i + width > text.size()) width = text.size() - i;
+        byteStart.push_back(static_cast<int>(i));
+        byteEnd.push_back(static_cast<int>(i + width));
+        i += width;
     }
 
     int curStart = -1;
     int curEnd = -1;
-    for (const int pos : utf16Positions) {
-        if (pos < 0 || pos >= static_cast<int>(len)) continue;
-        const int s = byteStart.at(pos);
-        const int e = byteEnd.at(pos);
+    for (const int pos : cpPositions) {
+        if (pos < 0 || static_cast<std::size_t>(pos) >= byteStart.size()) continue;
+        const int s = byteStart[static_cast<std::size_t>(pos)];
+        const int e = byteEnd[static_cast<std::size_t>(pos)];
         if (curStart < 0) {
             curStart = s;
             curEnd = e;
@@ -269,8 +265,8 @@ Json utf8HighlightSpans(const QString &text, const QVector<int> &utf16Positions)
 
 Json computeResultSpans(const Track &track, const Search::SearchQuery &query, bool fuzzy)
 {
-    const QString title = track.title.isEmpty() && !track.path.isEmpty() ? track.filename : track.title;
-    const QString path = TrackJson::publicPath(track.path);
+    const std::string &title = track.title.empty() && !track.path.empty() ? track.filename : track.title;
+    const std::string path = TrackJson::publicPath(track.path);
     return Json{
         {"title",
          utf8HighlightSpans(title, Search::highlightPositions(title, query, Search::HighlightField::Title, fuzzy))},
@@ -287,26 +283,27 @@ Json computeResultSpans(const Track &track, const Search::SearchQuery &query, bo
 
 Json albumToJson(const Album &album, const QString &representativePath)
 {
-    const QString selectionKey = album.selectionKey();
+    const QString selectionKey = QString::fromStdString(album.selectionKey());
     Json obj{
         {"id", album.id},
         {"selection_key", jsonqt::jstr(selectionKey)},
-        {"title", jsonqt::jstr(album.title)},
-        {"album_artist", jsonqt::jstr(album.albumArtistName)},
-        {"date", jsonqt::jstr(album.date)},
-        {"original_date", jsonqt::jstr(album.originalDate)},
+        {"title", album.title},
+        {"album_artist", album.albumArtistName},
+        {"date", album.date},
+        {"original_date", album.originalDate},
         {"track_count", album.trackCount},
-        {"representative_dir", jsonqt::jstr(album.representativeDir)},
+        {"representative_dir", album.representativeDir},
         {"representative_path", jsonqt::jstr(representativePath)},
         {"artwork_token",
-         jsonqt::jstr(RuntimeIpcV2::artworkTokenForAlbum(album.representativeDir, representativePath, selectionKey))},
+         jsonqt::jstr(RuntimeIpcV2::artworkTokenForAlbum(
+             QString::fromStdString(album.representativeDir), representativePath, selectionKey))},
         {"effective_rating", album.effectiveRating0To100},
         {"has_user_rating", album.hasUserRating},
         {"average_rating", album.averageRating0To100},
         {"added_mtime", album.addedMtime},
     };
-    if (album.browseId.startsWith(QLatin1String("release_"))) {
-        obj["release_id"] = jsonqt::jstr(album.browseId);
+    if (album.browseId.starts_with("release_")) {
+        obj["release_id"] = album.browseId;
     }
     return obj;
 }
@@ -358,18 +355,19 @@ QString extractFourDigitYear(const QString &dateStr)
 QStringList legacyGroupLabelsForTrack(LibraryReader::Stores &stores, const Track &t, BrowseGroupMode mode)
 {
     if (mode == BrowseGroupMode::TrackArtist) {
-        const QString name = !t.artistName.trimmed().isEmpty()
-            ? t.artistName.trimmed()
-            : t.albumArtistName.trimmed();
+        const QString artistQ = QString::fromStdString(t.artistName).trimmed();
+        const QString name = !artistQ.isEmpty()
+            ? artistQ
+            : QString::fromStdString(t.albumArtistName).trimmed();
         return {name.isEmpty() ? QStringLiteral("Unknown artist") : name};
     }
     if (mode == BrowseGroupMode::Year) {
-        QString year = extractFourDigitYear(t.originalDate);
-        if (year.isEmpty()) year = extractFourDigitYear(t.date);
+        QString year = extractFourDigitYear(QString::fromStdString(t.originalDate));
+        if (year.isEmpty()) year = extractFourDigitYear(QString::fromStdString(t.date));
         return {year.isEmpty() ? QStringLiteral("Unknown year") : year};
     }
     if (mode == BrowseGroupMode::Genre) {
-        QStringList raw = stores.library.genresForTrack(t.path);
+        QStringList raw = jsonqt::qstrListFromStd(stores.library.genresForTrack(t.path));
         if (raw.isEmpty()) {
             const auto meta = stores.library.fullMetadata(t.path);
             if (const auto it = meta.tags.find("GENRE"); it != meta.tags.end()) {
@@ -404,9 +402,10 @@ QStringList legacyGroupLabelsForTrack(LibraryReader::Stores &stores, const Track
         if (out.isEmpty()) out.push_back(QStringLiteral("Unknown composer"));
         return out;
     }
-    const QString aa = !t.albumArtistName.trimmed().isEmpty()
-        ? t.albumArtistName.trimmed()
-        : t.artistName.trimmed();
+    const QString albumArtistQ = QString::fromStdString(t.albumArtistName).trimmed();
+    const QString aa = !albumArtistQ.isEmpty()
+        ? albumArtistQ
+        : QString::fromStdString(t.artistName).trimmed();
     return {aa.isEmpty() ? QStringLiteral("Unknown artist") : aa};
 }
 
@@ -538,23 +537,24 @@ Json RuntimeIpcV2::v2Capabilities()
 
 QString RuntimeIpcV2::artworkKeyForTrack(const Track &track)
 {
-    if (track.hasServiceSource() || !track.extensionArtworkRef.isEmpty() || !track.extensionArtworkSha256.isEmpty()) {
+    if (track.hasServiceSource() || !track.extensionArtworkRef.empty() || !track.extensionArtworkSha256.empty()) {
         QString extId;
         if (const auto media = MediaRef::fromUri(track.path)) {
-            extId = media->extensionId;
+            extId = QString::fromStdString(media->extensionId);
         } else if (track.extensionListing) {
-            extId = track.extensionListing->ownerExtension;
+            extId = QString::fromStdString(track.extensionListing->ownerExtension);
         }
-        if (!track.extensionArtworkSha256.isEmpty() || !track.extensionArtworkRef.isEmpty()) {
+        if (!track.extensionArtworkSha256.empty() || !track.extensionArtworkRef.empty()) {
             return QStringLiteral("ext:") + hashHexShort(
-                extId + QLatin1Char('|') + track.extensionConnectionId + QLatin1Char('|')
-                + track.extensionArtworkRef + QLatin1Char('|') + track.extensionArtworkSha256);
+                extId + QLatin1Char('|') + QString::fromStdString(track.extensionConnectionId) + QLatin1Char('|')
+                + QString::fromStdString(track.extensionArtworkRef) + QLatin1Char('|')
+                + QString::fromStdString(track.extensionArtworkSha256));
         }
         return {};
     }
-    const QString path = TrackJson::publicPath(track.path);
+    const QString path = QString::fromStdString(TrackJson::publicPath(track.path));
     if (path.isEmpty()) return {};
-    const QString parentDir = TrackJson::publicPath(track.parentDir);
+    const QString parentDir = QString::fromStdString(TrackJson::publicPath(track.parentDir));
     const QString dir = !parentDir.isEmpty() ? parentDir : absoluteParentDirQ(path);
     if (!dir.isEmpty()) {
         return QStringLiteral("local:") + hashHexShort(dir);
@@ -576,36 +576,37 @@ QString RuntimeIpcV2::artworkTokenForAlbum(const QString &representativeDir, con
 
 static void addLocalTrackSource(Json &json, const Track &track)
 {
-    if (!track.localFile || track.localFile->adHoc || track.localFile->id.isEmpty()
-        || track.missing || track.hasServiceSource() || !track.extensionListingId.isEmpty()
+    if (!track.localFile || track.localFile->adHoc || track.localFile->id.empty()
+        || track.missing || track.hasServiceSource() || !track.extensionListingId.empty()
         || isExtensionMedia(track.path)) return;
-    json["source_file"] = jsonqt::jstr(track.localFile->id);
-    json["source_version"] = jsonqt::jstr(QString::number(track.localFile->placementVersion));
-    if (!track.localCatalogue || track.localCatalogue->albumKey.isEmpty()) return;
+    json["source_file"] = track.localFile->id;
+    json["source_version"] = std::to_string(track.localFile->placementVersion);
+    if (!track.localCatalogue || track.localCatalogue->albumKey.empty()) return;
     const auto &catalogue = *track.localCatalogue;
     // A file-only queue identity uses the file ID as a grouping key. Its Library
     // release must be resolved by file and placement version before navigation.
     if (catalogue.albumKey == track.localFile->id) return;
-    json["source_album"] = jsonqt::jstr(catalogue.albumKey);
-    const Json identity = Json::array({jsonqt::jstr(catalogue.albumKey), jsonqt::jstr(catalogue.slot),
-                                       jsonqt::jstr(catalogue.recording), jsonqt::jstr(track.localFile->id)});
+    json["source_album"] = catalogue.albumKey;
+    const Json identity = Json::array({catalogue.albumKey, catalogue.slot,
+                                       catalogue.recording, track.localFile->id});
     json["source_track"] = jsonqt::jstr(sha256HexQ(muzaiten::native::dumpJsonSafe(identity)));
 }
 
 Json RuntimeIpcV2::trackToJson(const Track &track, int index, const TrackJsonContext *ctx)
 {
-    const QString path = TrackJson::publicPath(track.path);
-    const bool isService = track.hasServiceSource() || isExtensionMedia(path);
+    const QString path = QString::fromStdString(TrackJson::publicPath(track.path));
+    const QString rawPathQ = QString::fromStdString(track.path);
+    const bool isService = track.hasServiceSource() || isExtensionMedia(track.path);
     QString extId;
     if (const auto media = MediaRef::fromUri(track.path)) {
-        extId = media->extensionId;
-    } else if (track.extensionListing && !track.extensionListing->ownerExtension.isEmpty()) {
-        extId = track.extensionListing->ownerExtension;
+        extId = QString::fromStdString(media->extensionId);
+    } else if (track.extensionListing && !track.extensionListing->ownerExtension.empty()) {
+        extId = QString::fromStdString(track.extensionListing->ownerExtension);
     }
 
     QString parentDir;
     if (!path.isEmpty() && !isService) {
-        parentDir = TrackJson::publicPath(track.parentDir);
+        parentDir = QString::fromStdString(TrackJson::publicPath(track.parentDir));
         if (parentDir.isEmpty()) parentDir = absoluteParentDirQ(path);
     }
 
@@ -613,12 +614,12 @@ Json RuntimeIpcV2::trackToJson(const Track &track, int index, const TrackJsonCon
     bool corePreferenceKnown = false;
     if (track.hasCorePreference) {
         corePreferenceKnown = true;
-        if (track.corePreference == QLatin1String("like")
-            || track.corePreference == QLatin1String("dislike")) {
-            preference = jsonqt::jstr(track.corePreference);
+        if (track.corePreference == "like"
+            || track.corePreference == "dislike") {
+            preference = track.corePreference;
         }
     } else if (ctx && ctx->preferences) {
-        const auto it = ctx->preferences->constFind(track.path);
+        const auto it = ctx->preferences->constFind(rawPathQ);
         if (it != ctx->preferences->cend()) {
             if (*it == QLatin1String("like") || *it == QLatin1String("dislike")) {
                 preference = jsonqt::jstr(*it);
@@ -629,20 +630,21 @@ Json RuntimeIpcV2::trackToJson(const Track &track, int index, const TrackJsonCon
         }
     }
     if (!corePreferenceKnown
-        && (track.extensionLikeStatus == QLatin1String("like")
-            || track.extensionLikeStatus == QLatin1String("dislike"))) {
-        preference = jsonqt::jstr(track.extensionLikeStatus);
+        && (track.extensionLikeStatus == "like"
+            || track.extensionLikeStatus == "dislike")) {
+        preference = track.extensionLikeStatus;
     }
 
     const int userRating = (track.hasUserRating && track.effectiveRating0To100 >= 0)
         ? track.effectiveRating0To100
         : Rating::unset;
 
-    QString effectiveArtworkRef = track.extensionArtworkRef;
-    QString effectiveArtworkSha256 = track.extensionArtworkSha256;
-    QString effectiveListingId = track.extensionListingId;
+    QString effectiveArtworkRef = QString::fromStdString(track.extensionArtworkRef);
+    QString effectiveArtworkSha256 = QString::fromStdString(track.extensionArtworkSha256);
+    QString effectiveListingId = QString::fromStdString(track.extensionListingId);
     if (isService && effectiveArtworkRef.isEmpty() && ctx && ctx->core) {
-        if (const auto hint = ctx->core->lookupCachedExtensionArtwork(track.path, track.extensionConnectionId)) {
+        if (const auto hint = ctx->core->lookupCachedExtensionArtwork(
+                rawPathQ, QString::fromStdString(track.extensionConnectionId))) {
             effectiveArtworkRef = hint->artworkRef;
             if (effectiveArtworkSha256.isEmpty() && !hint->artworkSha256.isEmpty()) {
                 effectiveArtworkSha256 = hint->artworkSha256;
@@ -654,11 +656,13 @@ Json RuntimeIpcV2::trackToJson(const Track &track, int index, const TrackJsonCon
     }
 
     QString artworkKey;
-    if (effectiveArtworkRef != track.extensionArtworkRef
-        || effectiveArtworkSha256 != track.extensionArtworkSha256) {
+    const std::string effectiveArtRefStd = effectiveArtworkRef.toStdString();
+    const std::string effectiveArtShaStd = effectiveArtworkSha256.toStdString();
+    if (effectiveArtRefStd != track.extensionArtworkRef
+        || effectiveArtShaStd != track.extensionArtworkSha256) {
         Track effectiveTrack = track;
-        effectiveTrack.extensionArtworkRef = effectiveArtworkRef;
-        effectiveTrack.extensionArtworkSha256 = effectiveArtworkSha256;
+        effectiveTrack.extensionArtworkRef = effectiveArtRefStd;
+        effectiveTrack.extensionArtworkSha256 = effectiveArtShaStd;
         artworkKey = artworkKeyForTrack(effectiveTrack);
     } else {
         artworkKey = artworkKeyForTrack(track);
@@ -666,19 +670,19 @@ Json RuntimeIpcV2::trackToJson(const Track &track, int index, const TrackJsonCon
     Json json{
         // Backwards-compatible v1 keys.
         {"path", jsonqt::jstr(path)},
-        {"title", jsonqt::jstr(track.title.isEmpty() && !path.isEmpty() ? track.filename : track.title)},
-        {"artist", jsonqt::jstr(track.artistName)},
-        {"album", jsonqt::jstr(track.albumTitle)},
+        {"title", track.title.empty() && !path.isEmpty() ? track.filename : track.title},
+        {"artist", track.artistName},
+        {"album", track.albumTitle},
         {"duration", std::round(static_cast<double>(track.durationMs) / 10.0) / 100.0},
         // Core v2 keys always present.
         {"duration_ms", track.durationMs},
     };
     addLocalTrackSource(json, track);
-    if (!track.albumArtistName.isEmpty()) json["album_artist"] = jsonqt::jstr(track.albumArtistName);
+    if (!track.albumArtistName.empty()) json["album_artist"] = track.albumArtistName;
     if (track.trackNumber > 0) json["track_number"] = track.trackNumber;
     if (track.discNumber > 0) json["disc_number"] = track.discNumber;
-    if (!track.date.isEmpty()) json["date"] = jsonqt::jstr(track.date);
-    if (!track.codec.isEmpty()) json["codec"] = jsonqt::jstr(track.codec);
+    if (!track.date.empty()) json["date"] = track.date;
+    if (!track.codec.empty()) json["codec"] = track.codec;
     if (track.sampleRateHz > 0) json["sample_rate_hz"] = track.sampleRateHz;
     if (track.bitrateKbps > 0) json["bitrate_kbps"] = track.bitrateKbps;
     if (track.bitDepth > 0) json["bit_depth"] = track.bitDepth;
@@ -686,26 +690,26 @@ Json RuntimeIpcV2::trackToJson(const Track &track, int index, const TrackJsonCon
     if (userRating >= 0) json["user_rating"] = userRating;
     if (track.effectiveRating0To100 >= 0) json["effective_rating"] = track.effectiveRating0To100;
     if (!preference.is_null()) json["preference"] = std::move(preference);
-    const bool isRadioPick = ctx && ctx->radioPickPaths && ctx->radioPickPaths->contains(track.path);
+    const bool isRadioPick = ctx && ctx->radioPickPaths && ctx->radioPickPaths->contains(rawPathQ);
     if (isRadioPick) {
         json["is_radio_pick"] = true;
     }
     const bool isGenerated = isRadioPick
-        || (ctx && ctx->generatedOccurrenceIds && !track.queueOccurrenceId.isEmpty()
-            && ctx->generatedOccurrenceIds->contains(track.queueOccurrenceId));
+        || (ctx && ctx->generatedOccurrenceIds && !track.queueOccurrenceId.empty()
+            && ctx->generatedOccurrenceIds->contains(QString::fromStdString(track.queueOccurrenceId)));
     if (isGenerated) {
         json["is_generated"] = true;
     }
-    if (ctx && ctx->neverRadioPaths && ctx->neverRadioPaths->contains(track.path)) {
+    if (ctx && ctx->neverRadioPaths && ctx->neverRadioPaths->contains(rawPathQ)) {
         json["never_radio"] = true;
     }
-    if (ctx && ctx->noLearnPaths && ctx->noLearnPaths->contains(track.path)) {
+    if (ctx && ctx->noLearnPaths && ctx->noLearnPaths->contains(rawPathQ)) {
         json["no_learn"] = true;
     }
     if (!parentDir.isEmpty()) json["parent_dir"] = jsonqt::jstr(parentDir);
     if (!extId.isEmpty()) json["extension_id"] = jsonqt::jstr(extId);
-    if (!track.extensionConnectionId.isEmpty()) {
-        json["extension_connection_id"] = jsonqt::jstr(track.extensionConnectionId);
+    if (!track.extensionConnectionId.empty()) {
+        json["extension_connection_id"] = track.extensionConnectionId;
     }
     if (!effectiveArtworkRef.isEmpty()) {
         json["extension_artwork_ref"] = jsonqt::jstr(effectiveArtworkRef);
@@ -716,25 +720,25 @@ Json RuntimeIpcV2::trackToJson(const Track &track, int index, const TrackJsonCon
     if (!effectiveListingId.isEmpty()) {
         json["listing_id"] = jsonqt::jstr(effectiveListingId);
     }
-    if (!track.extensionAlbumKey.isEmpty()) {
-        json["extension_album_key"] = jsonqt::jstr(track.extensionAlbumKey);
+    if (!track.extensionAlbumKey.empty()) {
+        json["extension_album_key"] = track.extensionAlbumKey;
     }
     if (!artworkKey.isEmpty()) json["artwork_key"] = jsonqt::jstr(artworkKey);
     if (track.localCatalogue) {
-        const QString recId = !track.localCatalogue->canonicalRecording.isEmpty()
+        const std::string &recId = !track.localCatalogue->canonicalRecording.empty()
             ? track.localCatalogue->canonicalRecording
-            : (!track.localCatalogue->recording.isEmpty()
+            : (!track.localCatalogue->recording.empty()
                    ? track.localCatalogue->recording
                    : track.localCatalogue->observedRecording);
-        if (!recId.isEmpty()) json["recording_id"] = jsonqt::jstr(recId);
-        if (!track.localCatalogue->release.isEmpty()) {
-            json["release_id"] = jsonqt::jstr(track.localCatalogue->release);
+        if (!recId.empty()) json["recording_id"] = recId;
+        if (!track.localCatalogue->release.empty()) {
+            json["release_id"] = track.localCatalogue->release;
         }
     }
     const Json portable = TrackJson::portable(track);
     if (portable.is_object() && !portable.empty()) json["portable"] = portable;
-    if (!track.queueOccurrenceId.isEmpty()) {
-        json["occurrence_id"] = jsonqt::jstr(track.queueOccurrenceId);
+    if (!track.queueOccurrenceId.empty()) {
+        json["occurrence_id"] = track.queueOccurrenceId;
     }
     if (index >= 0) {
         json["index"] = index;
@@ -748,20 +752,20 @@ Json RuntimeIpcV2::trackToJson(const Track &track, int index, const TrackJsonCon
 
 void RuntimeIpcV2::addTrackNavigation(Json &json, const Track &track) const
 {
-    const bool service = track.hasServiceSource() || !track.extensionListingId.isEmpty() || isExtensionMedia(track.path);
+    const bool service = track.hasServiceSource() || !track.extensionListingId.empty() || isExtensionMedia(track.path);
     if (!service) {
         if (!jsonqt::hasField(json, "source_file")) addLocalTrackSource(json, track);
         if ((track.localFile && !track.localFile->adHoc && track.localCatalogue)
-            || (!m_core.m_catalogueOwner && m_core.m_database && !track.path.isEmpty()
-                && !m_core.m_database->trackForPath(track.path).path.isEmpty()))
+            || (!m_core.m_catalogueOwner && m_core.m_database && !track.path.empty()
+                && !m_core.m_database->trackForPath(track.path).path.empty()))
             json["local_library"] = true;
         return;
     }
-    if (!m_core.m_extensions || track.queueOccurrenceId.isEmpty()) return;
+    if (!m_core.m_extensions || track.queueOccurrenceId.empty()) return;
 
     if (track.extensionEntities) {
         const auto session = m_core.m_extensions->readyTrackSession(track, ExtensionCatalogue::capability);
-        if (session && track.extensionEntities->extension == session->extension) {
+        if (session && track.extensionEntities->extension == session->extension.toStdString()) {
             using enum ExtensionCatalogue::SubjectKind;
             const auto targetFor = [&](const EntityReference &ref, ExtensionCatalogue::SubjectKind kind) -> Json {
                 const QString dest = m_core.m_extensions->declaredEntityDestination(*session, {ref, kind});
@@ -769,17 +773,18 @@ void RuntimeIpcV2::addTrackNavigation(Json &json, const Track &track) const
                 Json target = trackSessionJson(*session);
                 target["type"] = "catalogue-detail";
                 target["destination"] = jsonqt::jstr(dest);
-                target["service"] = jsonqt::jstr(ref.service);
-                target["item"] = jsonqt::jstr(ref.item);
-                target["key"] = jsonqt::jstr(ref.key);
+                target["service"] = ref.service;
+                target["item"] = ref.item;
+                target["key"] = ref.key;
                 target["kind"] = jsonqt::jstr(subjectKindName(kind));
                 return target;
             };
             Json links = Json::object();
             Json artistLinks = Json::array();
-            const qsizetype artistCount = track.extensionEntities->artists.size();
+            const std::size_t artistCount = track.extensionEntities->artists.size();
+            const QString trackArtistQ = QString::fromStdString(track.artistName);
             QStringList fallbackNames;
-            if (track.extensionEntities->artistNames.isEmpty() && artistCount > 1 && !track.artistName.isEmpty()) {
+            if (track.extensionEntities->artistNames.empty() && artistCount > 1 && !track.artistName.empty()) {
                 static const QStringList kSeps = {
                     QStringLiteral(" & "),
                     QStringLiteral(", "),
@@ -787,25 +792,25 @@ void RuntimeIpcV2::addTrackNavigation(Json &json, const Track &track) const
                     QStringLiteral(" ft. "),
                 };
                 for (const auto &sep : kSeps) {
-                    const QStringList parts = track.artistName.split(sep, Qt::SkipEmptyParts);
-                    if (parts.size() == artistCount) {
+                    const QStringList parts = trackArtistQ.split(sep, Qt::SkipEmptyParts);
+                    if (static_cast<std::size_t>(parts.size()) == artistCount) {
                         for (const auto &part : parts) fallbackNames.append(part.trimmed());
                         break;
                     }
                 }
             }
-            for (qsizetype i = 0; i < artistCount; ++i) {
+            for (std::size_t i = 0; i < artistCount; ++i) {
                 Json target = targetFor(track.extensionEntities->artists[i], Artist);
                 if (target.empty()) continue;
                 if (!jsonqt::hasField(links, "artist"))
                     links["artist"] = target;
                 QString name;
                 if (i < track.extensionEntities->artistNames.size())
-                    name = track.extensionEntities->artistNames[i].trimmed();
-                else if (i < fallbackNames.size())
-                    name = fallbackNames[i];
+                    name = QString::fromStdString(track.extensionEntities->artistNames[i]).trimmed();
+                else if (static_cast<qsizetype>(i) < fallbackNames.size())
+                    name = fallbackNames[static_cast<qsizetype>(i)];
                 else if (artistCount == 1)
-                    name = track.artistName.trimmed();
+                    name = trackArtistQ.trimmed();
                 if (!name.isEmpty())
                     target["name"] = jsonqt::jstr(name);
                 artistLinks.push_back(std::move(target));
@@ -844,7 +849,7 @@ void RuntimeIpcV2::addQueueTrackIndicators(Json &json, const Track &track, int r
     if (service) {
         const auto routing = m_core.serviceRouting();
         const auto route = routing->routeTrack(track);
-        const QString wait = routing->playbackWaitReason(track, route);
+        const QString wait = QString::fromStdString(routing->playbackWaitReason(track, route));
         QString kind;
         switch (route.status) {
         case ServiceRouteResult::Status::Routed:
@@ -859,7 +864,7 @@ void RuntimeIpcV2::addQueueTrackIndicators(Json &json, const Track &track, int r
         }
         if (!kind.isEmpty()) {
             const QString message = !wait.isEmpty() ? wait
-                : !route.message.isEmpty() ? route.message : QStringLiteral("Playback route unavailable");
+                : !route.message.empty() ? QString::fromStdString(route.message) : QStringLiteral("Playback route unavailable");
             issue = Json{{"kind", jsonqt::jstr(kind)},
                          {"message", muzaiten::SecretRedactor::global().redactString(message.toStdString())}};
         }
@@ -1140,13 +1145,14 @@ void RuntimeIpcV2::wireSignals()
 
         m_nativeConns.push_back(m_core.m_player->playInstanceFailed.connectScoped(alive,
                 [publishPlaybackError](const muzaiten::PlayInstanceId &playInstanceId,
-                                       const QString &errorCode, const QString &errorMessage) {
-                    publishPlaybackError(QString::fromStdString(playInstanceId), QStringLiteral("refused"), errorCode, errorMessage);
+                                       const std::string &errorCode, const std::string &errorMessage) {
+                    publishPlaybackError(QString::fromStdString(playInstanceId), QStringLiteral("refused"),
+                                         QString::fromStdString(errorCode), QString::fromStdString(errorMessage));
                 }));
         m_nativeConns.push_back(m_core.m_player->playInstanceChanged.connectScoped(alive,
                 [this, publishPlaybackError](const muzaiten::PlayInstanceId &playInstanceId,
                                              muzaiten::PlayInstanceState state,
-                                             const QString &occurrenceId) {
+                                             const std::string &occurrenceId) {
                     Q_UNUSED(occurrenceId);
                     const QString qId = QString::fromStdString(playInstanceId);
                     if (state == muzaiten::PlayInstanceState::Pending
@@ -1158,8 +1164,8 @@ void RuntimeIpcV2::wireSignals()
                         return;
                     }
                     if (state == muzaiten::PlayInstanceState::Refused && m_core.m_player != nullptr) {
-                        const QString errMsg = m_core.m_player->playbackErrorMessage();
-                        const QString errCode = m_core.m_player->playbackErrorCode();
+                        const QString errMsg = QString::fromStdString(m_core.m_player->playbackErrorMessage());
+                        const QString errCode = QString::fromStdString(m_core.m_player->playbackErrorCode());
                         if (!errMsg.isEmpty() || !errCode.isEmpty()) {
                             publishPlaybackError(qId, playInstanceStateName(state), errCode, errMsg);
                         }
@@ -1169,8 +1175,10 @@ void RuntimeIpcV2::wireSignals()
                 [this, publishPlaybackError] {
                     const QString reason = QString::fromStdString(
                         muzaiten::SecretRedactor::global().redactString(
-                            m_core.m_player->playbackStallReason().trimmed().toStdString()));
-                    const QString occurrence = reason.isEmpty() ? QString{} : m_core.m_player->currentOccurrenceId();
+                            QString::fromStdString(m_core.m_player->playbackStallReason()).trimmed().toStdString()));
+                    const QString occurrence = reason.isEmpty()
+                        ? QString{}
+                        : QString::fromStdString(m_core.m_player->currentOccurrenceId());
                     if (reason == m_lastPublishedStallReason && occurrence == m_lastPublishedStalledOccurrence) return;
                     m_lastPublishedStallReason = reason;
                     m_lastPublishedStalledOccurrence = occurrence;
@@ -1191,7 +1199,7 @@ void RuntimeIpcV2::wireSignals()
             publishDomainEvent(QStringLiteral("notices"), {QStringLiteral("notice")}, Json{
                 {"event", "track_skipped"},
                 {"notice_id", static_cast<qint64>(++m_nextNoticeId)},
-                {"occurrence_id", jsonqt::jstr(track.queueOccurrenceId)},
+                {"occurrence_id", track.queueOccurrenceId},
                 {"severity", "warning"},
                 {"code", jsonqt::jstr(code)},
                 {"message", jsonqt::jstr(redacted.isEmpty() ? QStringLiteral("Track skipped")
@@ -1200,13 +1208,13 @@ void RuntimeIpcV2::wireSignals()
             });
         };
         m_nativeConns.push_back(m_core.m_player->trackStartSkipped.connectScoped(
-            alive, [publishSkippedTrack](const Track &track, const QString &reason, QString code) {
-                publishSkippedTrack(track, reason, code);
+            alive, [publishSkippedTrack](const Track &track, const std::string &reason, std::string code) {
+                publishSkippedTrack(track, QString::fromStdString(reason), QString::fromStdString(code));
             }));
         m_nativeConns.push_back(m_core.m_player->trackUnresolvable.connectScoped(alive, [publishSkippedTrack](const Track &track) {
             publishSkippedTrack(track, QStringLiteral("Track path could not be resolved"), QStringLiteral("unresolvable"));
         }));
-        m_nativeConns.push_back(m_core.m_player->queueTracksChanged.connectScoped(alive, [this](const QVector<int> &) {
+        m_nativeConns.push_back(m_core.m_player->queueTracksChanged.connectScoped(alive, [this](const std::vector<int> &) {
             if (!m_core.m_inIpcCommand)
                 publishDomainEvent(QStringLiteral("queue"), {QStringLiteral("queue_tracks")});
         }));
@@ -1310,17 +1318,17 @@ void RuntimeIpcV2::wireSignals()
     }));
     if (m_core.m_listenBrainzHub != nullptr) {
         m_nativeConns.push_back(m_core.m_listenBrainzHub->backlogProcessed.connectScoped(
-            alive, [this](const QString &id, int, int, int) {
+            alive, [this](const std::string &id, int, int, int) {
                 publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("backlog")},
-                                   Json{{"destination_id", jsonqt::jstr(id)}});
+                                   Json{{"destination_id", id}});
             }));
         m_nativeConns.push_back(m_core.m_listenBrainzHub->submissionFailed.connectScoped(
-            alive, [this](const QString &id, const QString &message) {
-                if (!id.isEmpty()) m_scrobbleLastErrors.insert(id, message);
+            alive, [this](const std::string &id, const std::string &message) {
+                if (!id.empty()) m_scrobbleLastErrors.insert(QString::fromStdString(id), QString::fromStdString(message));
             }));
         m_nativeConns.push_back(m_core.m_listenBrainzHub->disabledAfterFailures.connectScoped(
-            alive, [this](const QString &id, const QString &message) {
-                if (!id.isEmpty()) m_scrobbleLastErrors.insert(id, message);
+            alive, [this](const std::string &id, const std::string &message) {
+                if (!id.empty()) m_scrobbleLastErrors.insert(QString::fromStdString(id), QString::fromStdString(message));
             }));
     }
     if (m_core.m_lastFmScrobbler != nullptr) {
@@ -1329,19 +1337,21 @@ void RuntimeIpcV2::wireSignals()
             [this, mainLoop, alive](int, int, int) {
                 muzaiten::native::postGuarded(*mainLoop, alive, [this] {
                     publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("backlog")},
-                                       Json{{"destination_id", jsonqt::jstr(ScrobbleDestinationConfig::lastFmId())}});
+                                       Json{{"destination_id", ScrobbleDestinationConfig::lastFmId()}});
                 });
             }));
         m_nativeConns.push_back(m_core.m_lastFmScrobbler->submissionFailed.connectScoped(
-            [this, mainLoop, alive](const QString &message) {
-                muzaiten::native::postGuarded(*mainLoop, alive, [this, message] {
-                    m_scrobbleLastErrors.insert(ScrobbleDestinationConfig::lastFmId(), message);
+            [this, mainLoop, alive](const std::string &message) {
+                const QString qMsg = QString::fromStdString(message);
+                muzaiten::native::postGuarded(*mainLoop, alive, [this, qMsg] {
+                    m_scrobbleLastErrors.insert(QString::fromStdString(ScrobbleDestinationConfig::lastFmId()), qMsg);
                 });
             }));
         m_nativeConns.push_back(m_core.m_lastFmScrobbler->disabledAfterFailures.connectScoped(
-            [this, mainLoop, alive](const QString &message) {
-                muzaiten::native::postGuarded(*mainLoop, alive, [this, message] {
-                    m_scrobbleLastErrors.insert(ScrobbleDestinationConfig::lastFmId(), message);
+            [this, mainLoop, alive](const std::string &message) {
+                const QString qMsg = QString::fromStdString(message);
+                muzaiten::native::postGuarded(*mainLoop, alive, [this, qMsg] {
+                    m_scrobbleLastErrors.insert(QString::fromStdString(ScrobbleDestinationConfig::lastFmId()), qMsg);
                 });
             }));
     }
@@ -1564,14 +1574,15 @@ Search::SearchWorker *RuntimeIpcV2::ensureSearchWorker()
             });
         });
     });
-    m_searchWorker->indexError.connect(alive, [this, ownerLoop, alive](const QString &err) {
-        muzaiten::native::postGuarded(*ownerLoop, alive, [this, err]() {
-            m_searchLastError = err;
+    m_searchWorker->indexError.connect(alive, [this, ownerLoop, alive](const std::string &err) {
+        const QString qErr = QString::fromStdString(err);
+        muzaiten::native::postGuarded(*ownerLoop, alive, [this, qErr]() {
+            m_searchLastError = qErr;
             m_searchState = SearchIndexState::Error;
             flushPendingSearchRequests();
             publishDomainEvent(QStringLiteral("search"), {QStringLiteral("index_error")}, Json{
                 {"index_state", jsonqt::jstr(searchIndexStateName())},
-                {"last_error", jsonqt::jstr(err)},
+                {"last_error", jsonqt::jstr(qErr)},
                 {"indexed_tracks", m_indexedTracks},
             });
         });
@@ -1600,7 +1611,7 @@ void RuntimeIpcV2::refreshSearchRanking()
 {
     if (m_searchWorker == nullptr) return;
     const auto config = m_core.m_database != nullptr
-        ? Search::RankConfig::fromJsonString(m_core.m_database->setting(QStringLiteral("search.ranking")))
+        ? Search::RankConfig::fromJsonString(m_core.m_database->setting("search.ranking"))
         : Search::RankConfig::defaultConfig();
     m_searchWorker->post([worker = m_searchWorker, config]() {
         worker->setDetailedRanking(config);
@@ -1623,7 +1634,7 @@ muzaiten::artwork::ArtworkStore *RuntimeIpcV2::ensureArtworkStore()
     cfg.cacheDir = cacheDir;
     if (m_core.m_state != nullptr) {
         cfg.fixedBudgetBytes = std::max<qint64>(
-            0, m_core.m_state->setting(QStringLiteral("artwork.cacheBudgetBytes")).toLongLong());
+            0, QString::fromStdString(m_core.m_state->setting("artwork.cacheBudgetBytes")).toLongLong());
     }
     auto *ownerLoop = m_loop;
     const auto alive = m_alive.token();
@@ -1794,13 +1805,15 @@ void RuntimeIpcV2::notifyRatingChanged(const QString &path, int effectiveRating,
                                        const QString &extensionConnectionId)
 {
     ++m_libraryRevision;
+    const std::string pathStd = path.toStdString();
+    const std::string recordingStd = recordingSubject.toStdString();
     if (m_searchWorker != nullptr && !m_shuttingDown) {
-        m_searchWorker->post([w = m_searchWorker, path, effectiveRating, recordingSubject]() {
-            w->updateTrackRating(path, effectiveRating, recordingSubject, /*persistCache=*/true);
+        m_searchWorker->post([w = m_searchWorker, pathStd, effectiveRating, recordingStd]() {
+            w->updateTrackRating(pathStd, effectiveRating, recordingStd, /*persistCache=*/true);
         });
     }
     Json payload{
-        {"path", jsonqt::jstr(TrackJson::publicPath(path))},
+        {"path", TrackJson::publicPath(pathStd)},
         {"effective_rating",
          effectiveRating < 0 ? Json(nullptr) : Json(effectiveRating)},
     };
@@ -2091,7 +2104,7 @@ Json RuntimeIpcV2::handleLibraryArtists(const Json &args)
         return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
     }
 
-    const BrowseGroupMode mode = browseGroupModeFromKey(jsonqt::qstr(args, "group_mode"));
+    const BrowseGroupMode mode = browseGroupModeFromKey(jsonqt::qstr(args, "group_mode").toStdString());
     const QString filter = jsonqt::qstr(args, "filter").trimmed();
     const QString sortKey = jsonqt::qstr(args, "sort").trimmed().toLower();
     const bool descending = parseSortDescending(args);
@@ -2104,8 +2117,8 @@ Json RuntimeIpcV2::handleLibraryArtists(const Json &args)
             QVector<Artist> matched;
             matched.reserve(artists.size());
             for (const Artist &a : artists) {
-                if (a.name.contains(filter, Qt::CaseInsensitive)
-                    || a.sortName.contains(filter, Qt::CaseInsensitive)) {
+                if (QString::fromStdString(a.name).contains(filter, Qt::CaseInsensitive)
+                    || QString::fromStdString(a.sortName).contains(filter, Qt::CaseInsensitive)) {
                     matched.push_back(a);
                 }
             }
@@ -2117,8 +2130,8 @@ Json RuntimeIpcV2::handleLibraryArtists(const Json &args)
             if (sortByCount && a.albumCount != b.albumCount) {
                 return descending ? (a.albumCount > b.albumCount) : (a.albumCount < b.albumCount);
             }
-            const QString &ka = a.sortName.isEmpty() ? a.name : a.sortName;
-            const QString &kb = b.sortName.isEmpty() ? b.name : b.sortName;
+            const QString ka = QString::fromStdString(a.sortName.empty() ? a.name : a.sortName);
+            const QString kb = QString::fromStdString(b.sortName.empty() ? b.name : b.sortName);
             const int cmp = QString::localeAwareCompare(ka, kb);
             if (cmp != 0) return descending ? (cmp > 0) : (cmp < 0);
             return a.selectionKey() < b.selectionKey();
@@ -2131,9 +2144,9 @@ Json RuntimeIpcV2::handleLibraryArtists(const Json &args)
             const Artist &a = artists.at(i);
             arr.push_back(Json{
                 {"id", a.id},
-                {"selection_key", jsonqt::jstr(a.selectionKey())},
-                {"name", jsonqt::jstr(a.name)},
-                {"sort_name", jsonqt::jstr(a.sortName)},
+                {"selection_key", a.selectionKey()},
+                {"name", a.name},
+                {"sort_name", a.sortName},
                 {"album_count", a.albumCount},
             });
         }
@@ -2156,7 +2169,7 @@ Json RuntimeIpcV2::handleLibraryArtists(const Json &args)
         query.page = LibraryReader::CatalogueQuery::Page::Artists;
         query.groupMode = mode;
         query.showPlaceholders = jsonqt::boolField(args, "show_placeholders",
-            m_core.m_state->setting(QStringLiteral("scan.guessedPlaceholders"), QStringLiteral("0")) == QLatin1String("1"));
+            m_core.m_state->setting("scan.guessedPlaceholders", "0") == "1");
         reader->localCatalogue(ctx, readRevision, std::move(query),
             [finish = std::move(finish), sharedReply](Async::Result<LibraryReader::CatalogueRows> res) mutable {
                 if (res.status == Async::Status::Superseded) {
@@ -2164,7 +2177,7 @@ Json RuntimeIpcV2::handleLibraryArtists(const Json &args)
                     return;
                 }
                 if (!res.ok() || !res.value) {
-                    if (*sharedReply) (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Library read failed") : res.error.message));
+                    if (*sharedReply) (*sharedReply)(makeError(res.error.message.empty() ? QStringLiteral("Library read failed") : QString::fromStdString(res.error.message)));
                     return;
                 }
                 finish(std::move(res.value->artists));
@@ -2175,13 +2188,15 @@ Json RuntimeIpcV2::handleLibraryArtists(const Json &args)
     reader->read(ctx, readRevision,
         [mode](LibraryReader::Stores &stores) -> QVector<Artist> {
             if (mode == BrowseGroupMode::AlbumArtist || mode == BrowseGroupMode::AlbumArtistCombined) {
-                return stores.library.albumArtists();
+                const auto v = stores.library.albumArtists();
+                return QVector<Artist>(v.begin(), v.end());
             }
             // Group legacy library tracks by track_artist, genre, year, or composer.
             QHash<QString, QString> displayByFolded;
             QHash<QString, QSet<QString>> albumsByFolded;
             for (const Track &t : stores.library.allTracks()) {
-                const QString albumKey = t.albumArtistName + QLatin1Char('\x1f') + t.albumTitle;
+                const QString albumKey = QString::fromStdString(t.albumArtistName) + QLatin1Char('\x1f')
+                    + QString::fromStdString(t.albumTitle);
                 for (const QString &label : legacyGroupLabelsForTrack(stores, t, mode)) {
                     const QString folded = label.toLower();
                     if (!displayByFolded.contains(folded)) {
@@ -2194,7 +2209,7 @@ Json RuntimeIpcV2::handleLibraryArtists(const Json &args)
             out.reserve(albumsByFolded.size());
             for (auto it = albumsByFolded.cbegin(); it != albumsByFolded.cend(); ++it) {
                 Artist a;
-                a.name = displayByFolded.value(it.key());
+                a.name = displayByFolded.value(it.key()).toStdString();
                 a.albumCount = static_cast<int>(it.value().size());
                 out.push_back(std::move(a));
             }
@@ -2206,7 +2221,7 @@ Json RuntimeIpcV2::handleLibraryArtists(const Json &args)
                 return;
             }
             if (!res.ok() || !res.value) {
-                if (*sharedReply) (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Library read failed") : res.error.message));
+                if (*sharedReply) (*sharedReply)(makeError(res.error.message.empty() ? QStringLiteral("Library read failed") : QString::fromStdString(res.error.message)));
                 return;
             }
             finish(std::move(*res.value));
@@ -2222,7 +2237,7 @@ Json RuntimeIpcV2::handleLibraryAlbums(const Json &args)
         return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
     }
 
-    const BrowseGroupMode mode = browseGroupModeFromKey(jsonqt::qstr(args, "group_mode"));
+    const BrowseGroupMode mode = browseGroupModeFromKey(jsonqt::qstr(args, "group_mode").toStdString());
     const QString artist = jsonqt::qstr(args, "artist");
     const QString filter = jsonqt::qstr(args, "filter").trimmed();
     const QString sortKey = jsonqt::qstr(args, "sort").trimmed().toLower();
@@ -2245,9 +2260,9 @@ Json RuntimeIpcV2::handleLibraryAlbums(const Json &args)
             QVector<AlbumRow> matched;
             matched.reserve(rows.size());
             for (auto &row : rows) {
-                if (row.album.title.contains(filter, Qt::CaseInsensitive)
-                    || row.album.albumArtistName.contains(filter, Qt::CaseInsensitive)
-                    || row.album.date.contains(filter, Qt::CaseInsensitive)) {
+                if (QString::fromStdString(row.album.title).contains(filter, Qt::CaseInsensitive)
+                    || QString::fromStdString(row.album.albumArtistName).contains(filter, Qt::CaseInsensitive)
+                    || QString::fromStdString(row.album.date).contains(filter, Qt::CaseInsensitive)) {
                     matched.push_back(std::move(row));
                 }
             }
@@ -2287,7 +2302,7 @@ Json RuntimeIpcV2::handleLibraryAlbums(const Json &args)
         query.artist = artist;
         query.groupMode = mode;
         query.showPlaceholders = jsonqt::boolField(args, "show_placeholders",
-            m_core.m_state->setting(QStringLiteral("scan.guessedPlaceholders"), QStringLiteral("0")) == QLatin1String("1"));
+            m_core.m_state->setting("scan.guessedPlaceholders", "0") == "1");
         query.allArtists = artist.isEmpty();
         query.applySlice = true;
         query.sliceOffset = offset;
@@ -2303,7 +2318,7 @@ Json RuntimeIpcV2::handleLibraryAlbums(const Json &args)
                     return;
                 }
                 if (!res.ok() || !res.value) {
-                    if (*sharedReply) (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Library read failed") : res.error.message));
+                    if (*sharedReply) (*sharedReply)(makeError(res.error.message.empty() ? QStringLiteral("Library read failed") : QString::fromStdString(res.error.message)));
                     return;
                 }
                 if (res.value->totalCount >= 0) {
@@ -2347,61 +2362,63 @@ Json RuntimeIpcV2::handleLibraryAlbums(const Json &args)
         [artist, mode](LibraryReader::Stores &stores) -> QVector<AlbumRow> {
             QVector<AlbumRow> rows;
             if (artist.isEmpty()) {
-                const QVector<Database::AlbumWithPath> all = stores.library.allAlbumsWithRepresentativePath();
-                rows.reserve(all.size());
+                const std::vector<Database::AlbumWithPath> all = stores.library.allAlbumsWithRepresentativePath();
+                rows.reserve(static_cast<qsizetype>(all.size()));
                 for (const Database::AlbumWithPath &entry : all) {
-                    rows.push_back({entry.album, entry.representativePath});
+                    rows.push_back({entry.album, QString::fromStdString(entry.representativePath)});
                 }
                 return rows;
             }
+            const std::string artistStd = artist.toStdString();
             if (mode == BrowseGroupMode::AlbumArtist || mode == BrowseGroupMode::AlbumArtistCombined) {
-                const QVector<Album> albums = stores.library.albumsForArtist(artist);
-                QHash<QString, QString> firstPathByAlbum;
-                for (const Track &t : stores.library.tracksForArtist(artist)) {
-                    if (!firstPathByAlbum.contains(t.albumTitle)) {
-                        firstPathByAlbum.insert(t.albumTitle, t.path);
-                    }
+                const std::vector<Album> albums = stores.library.albumsForArtist(artistStd);
+                std::unordered_map<std::string, std::string> firstPathByAlbum;
+                for (const Track &t : stores.library.tracksForArtist(artistStd)) {
+                    firstPathByAlbum.try_emplace(t.albumTitle, t.path);
                 }
-                rows.reserve(albums.size());
+                rows.reserve(static_cast<qsizetype>(albums.size()));
                 for (const Album &a : albums) {
-                    rows.push_back({a, firstPathByAlbum.value(a.title)});
+                    const auto it = firstPathByAlbum.find(a.title);
+                    rows.push_back({a, it != firstPathByAlbum.end() ? QString::fromStdString(it->second) : QString{}});
                 }
                 return rows;
             }
-            const QVector<Database::AlbumWithPath> all = stores.library.allAlbumsWithRepresentativePath();
-            QHash<QString, Database::AlbumWithPath> albumByKey;
+            const std::vector<Database::AlbumWithPath> all = stores.library.allAlbumsWithRepresentativePath();
+            std::unordered_map<std::string, Database::AlbumWithPath> albumByKey;
             albumByKey.reserve(all.size());
             for (const Database::AlbumWithPath &entry : all) {
-                albumByKey.insert(entry.album.albumArtistName + QLatin1Char('\x1f') + entry.album.title, entry);
+                albumByKey.insert_or_assign(entry.album.albumArtistName + '\x1f' + entry.album.title, entry);
             }
             struct MatchedAlbum {
                 int trackCount = 0;
-                QString firstTrackPath;
+                std::string firstTrackPath;
             };
-            QHash<QString, MatchedAlbum> matchedByKey;
-            QStringList orderKeys;
+            std::unordered_map<std::string, MatchedAlbum> matchedByKey;
+            std::vector<std::string> orderKeys;
             for (const Track &t : stores.library.allTracks()) {
                 if (!legacyLabelsMatchGroup(legacyGroupLabelsForTrack(stores, t, mode), artist)) {
                     continue;
                 }
-                const QString albumKey = t.albumArtistName + QLatin1Char('\x1f') + t.albumTitle;
+                const std::string albumKey = t.albumArtistName + '\x1f' + t.albumTitle;
                 auto it = matchedByKey.find(albumKey);
                 if (it == matchedByKey.end()) {
                     orderKeys.push_back(albumKey);
-                    matchedByKey.insert(albumKey, {1, t.path});
+                    matchedByKey.emplace(albumKey, MatchedAlbum{1, t.path});
                 } else {
-                    ++it->trackCount;
+                    ++it->second.trackCount;
                 }
             }
-            rows.reserve(orderKeys.size());
-            for (const QString &albumKey : orderKeys) {
-                const MatchedAlbum m = matchedByKey.value(albumKey);
-                const auto albIt = albumByKey.constFind(albumKey);
-                if (albIt != albumByKey.cend()) {
-                    Album alb = albIt->album;
+            rows.reserve(static_cast<qsizetype>(orderKeys.size()));
+            for (const std::string &albumKey : orderKeys) {
+                const MatchedAlbum &m = matchedByKey.at(albumKey);
+                const auto albIt = albumByKey.find(albumKey);
+                if (albIt != albumByKey.end()) {
+                    Album alb = albIt->second.album;
                     alb.trackCount = m.trackCount;
-                    const QString rep = !albIt->representativePath.isEmpty() ? albIt->representativePath : m.firstTrackPath;
-                    rows.push_back({std::move(alb), rep});
+                    const std::string &rep = !albIt->second.representativePath.empty()
+                        ? albIt->second.representativePath
+                        : m.firstTrackPath;
+                    rows.push_back({std::move(alb), QString::fromStdString(rep)});
                 }
             }
             return rows;
@@ -2412,7 +2429,7 @@ Json RuntimeIpcV2::handleLibraryAlbums(const Json &args)
                 return;
             }
             if (!res.ok() || !res.value) {
-                if (*sharedReply) (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Library read failed") : res.error.message));
+                if (*sharedReply) (*sharedReply)(makeError(res.error.message.empty() ? QStringLiteral("Library read failed") : QString::fromStdString(res.error.message)));
                 return;
             }
             finish(std::move(*res.value));
@@ -2428,7 +2445,7 @@ Json RuntimeIpcV2::handleLibraryTracks(const Json &args)
         return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
     }
 
-    const BrowseGroupMode mode = browseGroupModeFromKey(jsonqt::qstr(args, "group_mode"));
+    const BrowseGroupMode mode = browseGroupModeFromKey(jsonqt::qstr(args, "group_mode").toStdString());
     const QString artist = jsonqt::qstr(args, "artist");
     QStringList albums;
     if (const Json *albumsVal = jsonqt::findField(args, "albums"); albumsVal && albumsVal->is_array()) {
@@ -2467,11 +2484,11 @@ Json RuntimeIpcV2::handleLibraryTracks(const Json &args)
             QVector<Track> matched;
             matched.reserve(tracks.size());
             for (const Track &t : tracks) {
-                if (t.title.contains(filter, Qt::CaseInsensitive)
-                    || t.artistName.contains(filter, Qt::CaseInsensitive)
-                    || t.albumTitle.contains(filter, Qt::CaseInsensitive)
-                    || t.albumArtistName.contains(filter, Qt::CaseInsensitive)
-                    || t.filename.contains(filter, Qt::CaseInsensitive)) {
+                if (QString::fromStdString(t.title).contains(filter, Qt::CaseInsensitive)
+                    || QString::fromStdString(t.artistName).contains(filter, Qt::CaseInsensitive)
+                    || QString::fromStdString(t.albumTitle).contains(filter, Qt::CaseInsensitive)
+                    || QString::fromStdString(t.albumArtistName).contains(filter, Qt::CaseInsensitive)
+                    || QString::fromStdString(t.filename).contains(filter, Qt::CaseInsensitive)) {
                     matched.push_back(t);
                 }
             }
@@ -2517,7 +2534,7 @@ Json RuntimeIpcV2::handleLibraryTracks(const Json &args)
         query.albums = albums;
         query.groupMode = mode;
         query.showPlaceholders = jsonqt::boolField(args, "show_placeholders",
-            m_core.m_state->setting(QStringLiteral("scan.guessedPlaceholders"), QStringLiteral("0")) == QLatin1String("1"));
+            m_core.m_state->setting("scan.guessedPlaceholders", "0") == "1");
         query.allArtists = artist.isEmpty();
         query.applySlice = true;
         query.sliceOffset = offset;
@@ -2532,7 +2549,7 @@ Json RuntimeIpcV2::handleLibraryTracks(const Json &args)
                     return;
                 }
                 if (!res.ok() || !res.value) {
-                    if (*sharedReply) (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Library read failed") : res.error.message));
+                    if (*sharedReply) (*sharedReply)(makeError(res.error.message.empty() ? QStringLiteral("Library read failed") : QString::fromStdString(res.error.message)));
                     return;
                 }
                 if (res.value->totalCount >= 0) {
@@ -2567,21 +2584,28 @@ Json RuntimeIpcV2::handleLibraryTracks(const Json &args)
     reader->read(reqCtx, readRevision,
         [artist, albums, mode](LibraryReader::Stores &stores) -> TrackPage {
             TrackPage page;
+            const std::vector<std::string> albumsStd = jsonqt::stdListFromQStrList(albums);
             if (artist.isEmpty()) {
-                page.tracks = stores.library.allTracks(albums);
+                const auto v = stores.library.allTracks(albumsStd);
+                page.tracks = QVector<Track>(v.begin(), v.end());
             } else if (mode == BrowseGroupMode::AlbumArtist || mode == BrowseGroupMode::AlbumArtistCombined) {
-                page.tracks = stores.library.tracksForArtist(artist, albums);
+                const auto v = stores.library.tracksForArtist(artist.toStdString(), albumsStd);
+                page.tracks = QVector<Track>(v.begin(), v.end());
             } else {
-                const QVector<Track> all = stores.library.allTracks(albums);
-                page.tracks.reserve(all.size());
+                const std::vector<Track> all = stores.library.allTracks(albumsStd);
+                page.tracks.reserve(static_cast<qsizetype>(all.size()));
                 for (const Track &t : all) {
                     if (legacyLabelsMatchGroup(legacyGroupLabelsForTrack(stores, t, mode), artist)) {
                         page.tracks.push_back(t);
                     }
                 }
             }
-            page.neverRadio = stores.library.flaggedPaths(Database::TrackFlag::NeverRadio);
-            page.noLearn = stores.library.flaggedPaths(Database::TrackFlag::NoLearn);
+            for (const auto &p : stores.library.flaggedPaths(Database::TrackFlag::NeverRadio)) {
+                page.neverRadio.insert(QString::fromStdString(p));
+            }
+            for (const auto &p : stores.library.flaggedPaths(Database::TrackFlag::NoLearn)) {
+                page.noLearn.insert(QString::fromStdString(p));
+            }
             return page;
         },
         [finish = std::move(finish), sharedReply](Async::Result<TrackPage> res) mutable {
@@ -2590,7 +2614,7 @@ Json RuntimeIpcV2::handleLibraryTracks(const Json &args)
                 return;
             }
             if (!res.ok() || !res.value) {
-                if (*sharedReply) (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Library read failed") : res.error.message));
+                if (*sharedReply) (*sharedReply)(makeError(res.error.message.empty() ? QStringLiteral("Library read failed") : QString::fromStdString(res.error.message)));
                 return;
             }
             finish(std::move(*res.value));
@@ -2624,8 +2648,9 @@ Json RuntimeIpcV2::handleLibraryTrackDetails(const Json &args)
     const auto buildBundleJson = [this](const DetailBundle &bundle) -> Json {
         QSet<QString> neverSet;
         QSet<QString> noLearnSet;
-        if (bundle.neverRadio) neverSet.insert(bundle.track.path);
-        if (bundle.noLearn) noLearnSet.insert(bundle.track.path);
+        const QString bundlePathQ = QString::fromStdString(bundle.track.path);
+        if (bundle.neverRadio) neverSet.insert(bundlePathQ);
+        if (bundle.noLearn) noLearnSet.insert(bundlePathQ);
         const QHash<QString, QString> prefs = m_core.corePreferencesForTracks({bundle.track});
         TrackJsonContext ctx;
         ctx.radioPickPaths = &m_core.m_radioPickPaths;
@@ -2639,7 +2664,9 @@ Json RuntimeIpcV2::handleLibraryTrackDetails(const Json &args)
             for (const auto &v : vals) arr.push_back(v);
             tagsObj[k] = std::move(arr);
         }
-        const QString codec = !bundle.track.codec.isEmpty() ? bundle.track.codec : QString::fromStdString(bundle.fullMeta.codec);
+        const QString codec = !bundle.track.codec.empty()
+            ? QString::fromStdString(bundle.track.codec)
+            : QString::fromStdString(bundle.fullMeta.codec);
         const int sampleRate = bundle.track.sampleRateHz > 0 ? bundle.track.sampleRateHz : bundle.fullMeta.sampleRateHz;
         const int bitrate = bundle.track.bitrateKbps > 0 ? bundle.track.bitrateKbps : bundle.fullMeta.bitrateKbps;
         const int bitDepth = bundle.track.bitDepth > 0 ? bundle.track.bitDepth : bundle.fullMeta.bitDepth;
@@ -2655,16 +2682,17 @@ Json RuntimeIpcV2::handleLibraryTrackDetails(const Json &args)
         const QString composer = joinTag("COMPOSER", QStringLiteral("; "));
         const QString comment = joinTag("COMMENT", QStringLiteral("\n"));
         const QString genreJoined = bundle.genres.join(QStringLiteral(", "));
-        const QString yearStr = !extractFourDigitYear(bundle.track.date).isEmpty()
-            ? extractFourDigitYear(bundle.track.date)
-            : extractFourDigitYear(bundle.track.originalDate);
+        const QString dateYear = extractFourDigitYear(QString::fromStdString(bundle.track.date));
+        const QString yearStr = !dateYear.isEmpty()
+            ? dateYear
+            : extractFourDigitYear(QString::fromStdString(bundle.track.originalDate));
         const int yearVal = yearStr.toInt();
         const int playCount = std::max(bundle.track.playCount, bundle.listenCount);
         const double durationSec = static_cast<double>(bundle.track.durationMs) / 1000.0;
-        const QString publicPath = TrackJson::publicPath(bundle.track.path);
-        const QString titleDisplay = bundle.track.title.isEmpty() && !publicPath.isEmpty()
-            ? (!bundle.track.filename.isEmpty() ? bundle.track.filename : completeBaseNameQ(publicPath))
-            : bundle.track.title;
+        const QString publicPath = QString::fromStdString(TrackJson::publicPath(bundle.track.path));
+        const QString titleDisplay = bundle.track.title.empty() && !publicPath.isEmpty()
+            ? (!bundle.track.filename.empty() ? QString::fromStdString(bundle.track.filename) : completeBaseNameQ(publicPath))
+            : QString::fromStdString(bundle.track.title);
 
         Json trackObj = trackToJson(bundle.track, -1, &ctx);
         addTrackNavigation(trackObj, bundle.track);
@@ -2747,15 +2775,17 @@ Json RuntimeIpcV2::handleLibraryTrackDetails(const Json &args)
 
     const auto findQueueTrack = [this, &connArg](const QString &needle) -> std::optional<Track> {
         if (needle.isEmpty() || m_core.m_player == nullptr) return std::nullopt;
-        const bool needleExt = isExtensionMedia(needle);
+        const std::string needleStd = needle.toStdString();
+        const std::string connStd = connArg.toStdString();
+        const bool needleExt = isExtensionMedia(needleStd);
         const QString cleanedNeedle = needleExt ? needle : cleanPathQ(needle);
         const QString absNeedle = needleExt ? needle : absoluteFilePathQ(needle);
         const auto matches = [&](const Track &t) {
-            if (t.path.isEmpty()) return false;
-            if (!connArg.isEmpty() && t.extensionConnectionId != connArg) return false;
-            if (t.path == needle) return true;
+            if (t.path.empty()) return false;
+            if (!connStd.empty() && t.extensionConnectionId != connStd) return false;
+            if (t.path == needleStd) return true;
             if (!needleExt && !isExtensionMedia(t.path)) {
-                const QString tc = cleanPathQ(t.path);
+                const QString tc = cleanPathQ(QString::fromStdString(t.path));
                 return tc == cleanedNeedle || tc == absNeedle;
             }
             return false;
@@ -2774,13 +2804,13 @@ Json RuntimeIpcV2::handleLibraryTrackDetails(const Json &args)
         bundle.track = extTrack;
         QString extId;
         if (const auto media = MediaRef::fromUri(extTrack.path)) {
-            extId = media->extensionId;
-        } else if (extTrack.extensionListing && !extTrack.extensionListing->ownerExtension.isEmpty()) {
-            extId = extTrack.extensionListing->ownerExtension;
+            extId = QString::fromStdString(media->extensionId);
+        } else if (extTrack.extensionListing && !extTrack.extensionListing->ownerExtension.empty()) {
+            extId = QString::fromStdString(extTrack.extensionListing->ownerExtension);
         }
         QString service;
-        if (extTrack.extensionListing && !extTrack.extensionListing->service.isEmpty()) {
-            service = extTrack.extensionListing->service;
+        if (extTrack.extensionListing && !extTrack.extensionListing->service.empty()) {
+            service = QString::fromStdString(extTrack.extensionListing->service);
         } else {
             service = extId;
         }
@@ -2794,32 +2824,35 @@ Json RuntimeIpcV2::handleLibraryTrackDetails(const Json &args)
             }
         }
         if (provider.isEmpty()) {
-            provider = !extTrack.sourceAttribution.isEmpty() ? extTrack.sourceAttribution : extId;
+            provider = !extTrack.sourceAttribution.empty() ? QString::fromStdString(extTrack.sourceAttribution) : extId;
         }
         Json extInfo{
             {"extension_id", jsonqt::jstr(extId)},
             {"provider", jsonqt::jstr(provider)},
             {"service", jsonqt::jstr(service)},
         };
-        if (!extTrack.extensionConnectionId.isEmpty()) {
-            extInfo["connection_id"] = jsonqt::jstr(extTrack.extensionConnectionId);
+        if (!extTrack.extensionConnectionId.empty()) {
+            extInfo["connection_id"] = extTrack.extensionConnectionId;
         }
-        if (!extTrack.extensionListingId.isEmpty()) {
-            extInfo["listing_id"] = jsonqt::jstr(extTrack.extensionListingId);
+        if (!extTrack.extensionListingId.empty()) {
+            extInfo["listing_id"] = extTrack.extensionListingId;
         }
-        if (!extTrack.sourceAttribution.isEmpty()) {
-            extInfo["source_attribution"] = jsonqt::jstr(extTrack.sourceAttribution);
+        if (!extTrack.sourceAttribution.empty()) {
+            extInfo["source_attribution"] = extTrack.sourceAttribution;
         }
-        if (!extTrack.isrc.isEmpty()) {
-            extInfo["isrc"] = jsonqt::jstr(extTrack.isrc);
+        if (!extTrack.isrc.empty()) {
+            extInfo["isrc"] = extTrack.isrc;
         }
         bundle.extensionInfo = std::move(extInfo);
-        bundle.neverRadio = m_core.trackFlag(bundle.track.path, QStringLiteral("never_radio"));
-        bundle.noLearn = m_core.trackFlag(bundle.track.path, QStringLiteral("no_learn"));
+        const QString bundlePathQ = QString::fromStdString(bundle.track.path);
+        bundle.neverRadio = m_core.trackFlag(bundlePathQ, QStringLiteral("never_radio"));
+        bundle.noLearn = m_core.trackFlag(bundlePathQ, QStringLiteral("no_learn"));
         if (m_core.m_listenHistory != nullptr) {
-            const auto aff = m_core.m_listenHistory->trackAffinities().value(bundle.track.path);
-            bundle.listenCount = std::max(aff.listenCount, aff.playEvents);
-            bundle.lastPlayedSecs = aff.lastPlayedAtSecs;
+            const auto affinities = m_core.m_listenHistory->trackAffinities();
+            if (const auto it = affinities.find(bundle.track.path); it != affinities.end()) {
+                bundle.listenCount = std::max(it->second.listenCount, it->second.playEvents);
+                bundle.lastPlayedSecs = it->second.lastPlayedAtSecs;
+            }
         }
         return buildBundleJson(bundle);
     };
@@ -2843,7 +2876,7 @@ Json RuntimeIpcV2::handleLibraryTrackDetails(const Json &args)
             return makeError(QStringLiteral("Track not found"), QStringLiteral("not-found"));
         }
     } else {
-        if (isExtensionMedia(pathArg)) {
+        if (isExtensionMedia(pathArg.toStdString())) {
             if (const auto queued = findQueueTrack(pathArg)) {
                 return buildExtensionReply(*queued);
             }
@@ -2862,24 +2895,24 @@ Json RuntimeIpcV2::handleLibraryTrackDetails(const Json &args)
         const auto sources = m_core.radioSources();
         const QString cleanedPath = cleanPathQ(pathArg);
         const QString absPath = absoluteFilePathQ(pathArg);
-        resolved = sources.trackForPath(absPath);
-        if (resolved.path.isEmpty() && cleanedPath != absPath) {
-            resolved = sources.trackForPath(cleanedPath);
+        resolved = sources.trackForPath(absPath.toStdString());
+        if (resolved.path.empty() && cleanedPath != absPath) {
+            resolved = sources.trackForPath(cleanedPath.toStdString());
         }
-        if (resolved.path.isEmpty() && m_core.m_database != nullptr) {
-            resolved = m_core.m_database->trackForPath(absPath);
-            if (resolved.path.isEmpty() && cleanedPath != absPath) {
-                resolved = m_core.m_database->trackForPath(cleanedPath);
+        if (resolved.path.empty() && m_core.m_database != nullptr) {
+            resolved = m_core.m_database->trackForPath(absPath.toStdString());
+            if (resolved.path.empty() && cleanedPath != absPath) {
+                resolved = m_core.m_database->trackForPath(cleanedPath.toStdString());
             }
         }
-        if (!resolved.path.isEmpty()) {
+        if (!resolved.path.empty()) {
             fromLibrary = true;
         } else {
             // Ad-hoc local file probe outside library scan roots.
             const QString probePath = absPath.isEmpty() ? cleanedPath : absPath;
             const QString probeName = fileNameQ(probePath);
             const QString displayName = probeName.isEmpty() ? probePath : probeName;
-            const QString publicProbe = TrackJson::publicPath(probePath);
+            const QString publicProbe = QString::fromStdString(TrackJson::publicPath(probePath.toStdString()));
 #ifdef Q_OS_UNIX
             const QByteArray nativePath = probePath.toUtf8();
             struct stat st {};
@@ -3002,18 +3035,18 @@ Json RuntimeIpcV2::handleLibraryTrackDetails(const Json &args)
                     AdhocOutcome outcome;
                     TagReader tagReader;
                     MetadataBlob::FullMetadata fullMeta;
-                    Track probed = tagReader.read(probePath, &fullMeta);
-                    if (!probed.scanError.isEmpty()) {
-                        outcome.scanError = probed.scanError;
+                    Track probed = tagReader.read(probePath.toStdString(), &fullMeta);
+                    if (!probed.scanError.empty()) {
+                        outcome.scanError = QString::fromStdString(probed.scanError);
                         return outcome;
                     }
                     if (probed.fileSize <= 0 && probedSize > 0) probed.fileSize = probedSize;
                     if (queued) {
-                        if (probed.title.isEmpty()) probed.title = queued->title;
-                        if (probed.artistName.isEmpty()) probed.artistName = queued->artistName;
-                        if (probed.albumTitle.isEmpty()) probed.albumTitle = queued->albumTitle;
-                        if (probed.albumArtistName.isEmpty()) probed.albumArtistName = queued->albumArtistName;
-                        if (probed.date.isEmpty()) probed.date = queued->date;
+                        if (probed.title.empty()) probed.title = queued->title;
+                        if (probed.artistName.empty()) probed.artistName = queued->artistName;
+                        if (probed.albumTitle.empty()) probed.albumTitle = queued->albumTitle;
+                        if (probed.albumArtistName.empty()) probed.albumArtistName = queued->albumArtistName;
+                        if (probed.date.empty()) probed.date = queued->date;
                         if (probed.durationMs <= 0 && queued->durationMs > 0) probed.durationMs = queued->durationMs;
                         if (probed.effectiveRating0To100 < 0 && queued->effectiveRating0To100 >= 0) {
                             probed.effectiveRating0To100 = queued->effectiveRating0To100;
@@ -3035,16 +3068,18 @@ Json RuntimeIpcV2::handleLibraryTrackDetails(const Json &args)
                         outcome.bundle.track.path, Database::TrackFlag::NeverRadio);
                     outcome.bundle.noLearn = stores.library.trackFlag(
                         outcome.bundle.track.path, Database::TrackFlag::NoLearn);
-                    const auto aff = stores.history.trackAffinities().value(outcome.bundle.track.path);
-                    outcome.bundle.listenCount = std::max(aff.listenCount, aff.playEvents);
-                    outcome.bundle.lastPlayedSecs = aff.lastPlayedAtSecs;
+                    const auto affinities = stores.history.trackAffinities();
+                    if (const auto it = affinities.find(outcome.bundle.track.path); it != affinities.end()) {
+                        outcome.bundle.listenCount = std::max(it->second.listenCount, it->second.playEvents);
+                        outcome.bundle.lastPlayedSecs = it->second.lastPlayedAtSecs;
+                    }
                     return outcome;
                 },
                 [ctx, sharedReply, buildBundleJson, publicProbe](Async::Result<AdhocOutcome> res) mutable {
                     if (!*sharedReply) return;
                     if (!res.ok() || !res.value) {
                         (*sharedReply)(makeError(
-                            res.error.message.isEmpty() ? QStringLiteral("Track details failed") : res.error.message));
+                            res.error.message.empty() ? QStringLiteral("Track details failed") : QString::fromStdString(res.error.message)));
                         return;
                     }
                     if (!res.value->scanError.isEmpty()) {
@@ -3093,12 +3128,15 @@ Json RuntimeIpcV2::handleLibraryTrackDetails(const Json &args)
                         for (const auto &v : it->second) bundle.genres.push_back(QString::fromStdString(v));
                     }
                 }
-                bundle.neverRadio = m_core.trackFlag(bundle.track.path, QStringLiteral("never_radio"));
-                bundle.noLearn = m_core.trackFlag(bundle.track.path, QStringLiteral("no_learn"));
+                const QString bundlePathQ = QString::fromStdString(bundle.track.path);
+                bundle.neverRadio = m_core.trackFlag(bundlePathQ, QStringLiteral("never_radio"));
+                bundle.noLearn = m_core.trackFlag(bundlePathQ, QStringLiteral("no_learn"));
                 if (m_core.m_listenHistory != nullptr) {
-                    const auto aff = m_core.m_listenHistory->trackAffinities().value(bundle.track.path);
-                    bundle.listenCount = std::max(aff.listenCount, aff.playEvents);
-                    bundle.lastPlayedSecs = aff.lastPlayedAtSecs;
+                    const auto affinities = m_core.m_listenHistory->trackAffinities();
+                    if (const auto it = affinities.find(bundle.track.path); it != affinities.end()) {
+                        bundle.listenCount = std::max(it->second.listenCount, it->second.playEvents);
+                        bundle.lastPlayedSecs = it->second.lastPlayedAtSecs;
+                    }
                 }
                 sendBundle(std::move(bundle));
             });
@@ -3110,10 +3148,10 @@ Json RuntimeIpcV2::handleLibraryTrackDetails(const Json &args)
             DetailBundle bundle;
             bundle.origin = QStringLiteral("library");
             bundle.track = stores.library.trackForPath(resolved.path);
-            if (bundle.track.path.isEmpty()) bundle.track = resolved;
+            if (bundle.track.path.empty()) bundle.track = resolved;
             stores.library.enrichTrackForStatus(bundle.track);
             bundle.fullMeta = stores.library.fullMetadata(bundle.track.path);
-            bundle.genres = stores.library.genresForTrack(bundle.track.path);
+            bundle.genres = jsonqt::qstrListFromStd(stores.library.genresForTrack(bundle.track.path));
             if (bundle.genres.isEmpty()) {
                 if (const auto it = bundle.fullMeta.tags.find("GENRE"); it != bundle.fullMeta.tags.end()) {
                     for (const auto &v : it->second) bundle.genres.push_back(QString::fromStdString(v));
@@ -3121,14 +3159,16 @@ Json RuntimeIpcV2::handleLibraryTrackDetails(const Json &args)
             }
             bundle.neverRadio = stores.library.trackFlag(bundle.track.path, Database::TrackFlag::NeverRadio);
             bundle.noLearn = stores.library.trackFlag(bundle.track.path, Database::TrackFlag::NoLearn);
-            const auto aff = stores.history.trackAffinities().value(bundle.track.path);
-            bundle.listenCount = std::max(aff.listenCount, aff.playEvents);
-            bundle.lastPlayedSecs = aff.lastPlayedAtSecs;
+            const auto affinities = stores.history.trackAffinities();
+            if (const auto it = affinities.find(bundle.track.path); it != affinities.end()) {
+                bundle.listenCount = std::max(it->second.listenCount, it->second.playEvents);
+                bundle.lastPlayedSecs = it->second.lastPlayedAtSecs;
+            }
             return bundle;
         },
         [ctx, sendBundle = std::move(sendBundle), sharedReply](Async::Result<DetailBundle> res) mutable {
             if (!res.ok() || !res.value) {
-                if (*sharedReply) (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Track details failed") : res.error.message));
+                if (*sharedReply) (*sharedReply)(makeError(res.error.message.empty() ? QStringLiteral("Track details failed") : QString::fromStdString(res.error.message)));
                 return;
             }
             sendBundle(std::move(*res.value));
@@ -3146,28 +3186,28 @@ void RuntimeIpcV2::replyWithLibraryRoots(IpcServer::Reply reply)
             for (const ScanRoot &r : stores.library.scanRoots()) {
                 int trackCount = 0;
                 if (const auto fps = stores.library.trackFingerprints(r.path); fps.has_value()) {
-                    for (auto it = fps->cbegin(); it != fps->cend(); ++it) {
-                        if (!it.value().missing) ++trackCount;
+                    for (const auto &[fpPath, fp] : *fps) {
+                        if (!fp.missing) ++trackCount;
                     }
                 }
                 roots.push_back(Json{
                     {"id", r.id},
-                    {"name", jsonqt::jstr(r.name)},
-                    {"path", jsonqt::jstr(r.path)},
-                    {"exists", pathIsDirQ(r.path)},
+                    {"name", r.name},
+                    {"path", r.path},
+                    {"exists", pathIsDirQ(QString::fromStdString(r.path))},
                     {"track_count", trackCount},
                     {"scan_enabled", r.scanEnabled},
                     {"library_enabled", r.libraryEnabled},
-                    {"last_scanned_at", jsonqt::jstr(r.lastScannedAt)},
-                    {"last_error", jsonqt::jstr(r.lastError)},
+                    {"last_scanned_at", r.lastScannedAt},
+                    {"last_error", r.lastError},
                 });
             }
             return roots;
         },
         [ctx, reply = std::move(reply)](Async::Result<Json> res) mutable {
             if (!res.ok() || !res.value) {
-                reply(makeError(res.error.message.isEmpty()
-                    ? QStringLiteral("Failed to list source directories") : res.error.message));
+                reply(makeError(res.error.message.empty()
+                    ? QStringLiteral("Failed to list source directories") : QString::fromStdString(res.error.message)));
                 return;
             }
             reply(Json{{"roots", *res.value}});
@@ -3196,7 +3236,7 @@ Json RuntimeIpcV2::handleLibraryRootsAdd(const Json &args)
         return makeError(QStringLiteral("library-roots-add requires a non-empty \"path\""),
                          QStringLiteral("invalid-request"));
     }
-    const QVector<ScanRoot> precheck = m_core.m_database->scanRoots();
+    const std::vector<ScanRoot> precheck = m_core.m_database->scanRoots();
     bool matchesExisting = false;
     for (const ScanRoot &r : precheck) {
         if (targetId > 0) {
@@ -3204,7 +3244,7 @@ Json RuntimeIpcV2::handleLibraryRootsAdd(const Json &args)
                 matchesExisting = true;
                 break;
             }
-        } else if (!cleaned.isEmpty() && cleanDirPath(r.path) == cleaned) {
+        } else if (!cleaned.isEmpty() && cleanDirPath(QString::fromStdString(r.path)) == cleaned) {
             matchesExisting = true;
             break;
         }
@@ -3236,7 +3276,7 @@ Json RuntimeIpcV2::handleLibraryRootsAdd(const Json &args)
     m_core.beginLibraryRootsUpdate([this, alive, targetId, cleaned, explicitName, hasScanEnabled, hasLibraryEnabled,
                                     scanEnabled, libraryEnabled, sharedReply]() mutable {
         if (!alive.alive()) return;
-        const QVector<ScanRoot> existing = m_core.m_database->scanRoots();
+        const std::vector<ScanRoot> existing = m_core.m_database->scanRoots();
         ScanRoot target;
         bool found = false;
         for (const ScanRoot &r : existing) {
@@ -3246,7 +3286,7 @@ Json RuntimeIpcV2::handleLibraryRootsAdd(const Json &args)
                     found = true;
                     break;
                 }
-            } else if (!cleaned.isEmpty() && cleanDirPath(r.path) == cleaned) {
+            } else if (!cleaned.isEmpty() && cleanDirPath(QString::fromStdString(r.path)) == cleaned) {
                 target = r;
                 found = true;
                 break;
@@ -3261,25 +3301,25 @@ Json RuntimeIpcV2::handleLibraryRootsAdd(const Json &args)
                 }
                 return;
             }
-            target.name = !explicitName.isEmpty()
+            target.name = (!explicitName.isEmpty()
                 ? explicitName
-                : (fileNameQ(cleaned).isEmpty() ? cleaned : fileNameQ(cleaned));
-            target.path = cleaned;
+                : (fileNameQ(cleaned).isEmpty() ? cleaned : fileNameQ(cleaned))).toStdString();
+            target.path = cleaned.toStdString();
             target.scanEnabled = scanEnabled;
             target.libraryEnabled = libraryEnabled;
         } else {
-            if (!explicitName.isEmpty()) target.name = explicitName;
+            if (!explicitName.isEmpty()) target.name = explicitName.toStdString();
             if (hasScanEnabled) target.scanEnabled = scanEnabled;
             if (hasLibraryEnabled) target.libraryEnabled = libraryEnabled;
         }
         if (!m_core.m_database->saveScanRoot(target)) {
-            const QString err = m_core.m_database->lastError();
+            const QString err = QString::fromStdString(m_core.m_database->lastError());
             m_core.endLibraryRootsUpdate(std::nullopt);
             if (*sharedReply) (*sharedReply)(makeError(err.isEmpty() ? QStringLiteral("Failed to save source directory") : err));
             return;
         }
-        const QVector<ScanRoot> updated = m_core.m_database->scanRoots();
-        m_core.endLibraryRootsUpdate(updated);
+        const std::vector<ScanRoot> updated = m_core.m_database->scanRoots();
+        m_core.endLibraryRootsUpdate(QVector<ScanRoot>(updated.begin(), updated.end()));
         notifyLibraryChanged();
         if (*sharedReply) {
             replyWithLibraryRoots(std::move(*sharedReply));
@@ -3300,11 +3340,11 @@ Json RuntimeIpcV2::handleLibraryRootsRemove(const Json &args)
                          QStringLiteral("invalid-request"));
     }
 
-    const QVector<ScanRoot> existing = m_core.m_database->scanRoots();
+    const std::vector<ScanRoot> existing = m_core.m_database->scanRoots();
     int foundId = 0;
     for (const ScanRoot &r : existing) {
         if ((targetId > 0 && r.id == targetId)
-            || (!cleaned.isEmpty() && cleanDirPath(r.path) == cleaned)) {
+            || (!cleaned.isEmpty() && cleanDirPath(QString::fromStdString(r.path)) == cleaned)) {
             foundId = r.id;
             break;
         }
@@ -3323,13 +3363,13 @@ Json RuntimeIpcV2::handleLibraryRootsRemove(const Json &args)
     m_core.beginLibraryRootsUpdate([this, alive, foundId, sharedReply]() mutable {
         if (!alive.alive()) return;
         if (!m_core.m_database->removeScanRoot(foundId)) {
-            const QString err = m_core.m_database->lastError();
+            const QString err = QString::fromStdString(m_core.m_database->lastError());
             m_core.endLibraryRootsUpdate(std::nullopt);
             if (*sharedReply) (*sharedReply)(makeError(err.isEmpty() ? QStringLiteral("Failed to remove source directory") : err));
             return;
         }
-        const QVector<ScanRoot> updated = m_core.m_database->scanRoots();
-        m_core.endLibraryRootsUpdate(updated);
+        const std::vector<ScanRoot> updated = m_core.m_database->scanRoots();
+        m_core.endLibraryRootsUpdate(QVector<ScanRoot>(updated.begin(), updated.end()));
         notifyLibraryChanged();
         if (*sharedReply) {
             replyWithLibraryRoots(std::move(*sharedReply));
@@ -3351,7 +3391,7 @@ Json RuntimeIpcV2::handleLibraryLinkRootsList()
         ctx->token(), 1,
         [](LibraryReader::Stores &stores) -> Json {
             Json rootsArr = Json::array();
-            const QVector<LinkRoot> roots = stores.library.linkRoots();
+            const std::vector<LinkRoot> roots = stores.library.linkRoots();
             for (const LinkRoot &lr : roots) {
                 rootsArr.push_back(Json{
                     {"id", lr.id},
@@ -3369,20 +3409,22 @@ Json RuntimeIpcV2::handleLibraryLinkRootsList()
             }
             QSet<QString> unlinkedSet;
             for (const ScanRoot &sr : stores.library.scanRoots()) {
-                if (!pathIsDirQ(sr.path)) {
+                const QString srPathQ = QString::fromStdString(sr.path);
+                if (!pathIsDirQ(srPathQ)) {
                     bool covered = false;
                     for (const LinkRoot &lr : roots) {
                         const QString src = QString::fromStdString(lr.sourcePrefix);
                         if (lr.enabled && !src.isEmpty()
-                            && (sr.path == src || sr.path.startsWith(src + QLatin1Char('/')))) {
+                            && (srPathQ == src || srPathQ.startsWith(src + QLatin1Char('/')))) {
                             covered = true;
                             break;
                         }
                     }
-                    if (!covered) unlinkedSet.insert(sr.path);
+                    if (!covered) unlinkedSet.insert(srPathQ);
                 }
             }
-            for (const QString &missingPath : stores.library.missingTrackPaths()) {
+            for (const std::string &missingStd : stores.library.missingTrackPaths()) {
+                const QString missingPath = QString::fromStdString(missingStd);
                 const QString parent = absoluteParentDirQ(missingPath);
                 if (parent.isEmpty() || pathIsDirQ(parent)) continue;
                 bool covered = false;
@@ -3405,8 +3447,8 @@ Json RuntimeIpcV2::handleLibraryLinkRootsList()
         },
         [ctx, reply = std::move(reply)](Async::Result<Json> res) mutable {
             if (!res.ok() || !res.value) {
-                reply(makeError(res.error.message.isEmpty()
-                    ? QStringLiteral("Failed to list link roots") : res.error.message));
+                reply(makeError(res.error.message.empty()
+                    ? QStringLiteral("Failed to list link roots") : QString::fromStdString(res.error.message)));
                 return;
             }
             reply(*res.value);
@@ -3444,7 +3486,7 @@ Json RuntimeIpcV2::handleLibraryLinkRootsApply(const Json &args)
         }
     }
 
-    const QVector<LinkRoot> existing = m_core.m_database->linkRoots();
+    const std::vector<LinkRoot> existing = m_core.m_database->linkRoots();
     LinkRoot match;
     bool found = false;
     for (const LinkRoot &lr : existing) {
@@ -3461,7 +3503,7 @@ Json RuntimeIpcV2::handleLibraryLinkRootsApply(const Json &args)
                              QStringLiteral("not-found"));
         }
         if (!m_core.m_database->removeLinkRoot(match.id)) {
-            return makeError(m_core.m_database->lastError());
+            return makeError(QString::fromStdString(m_core.m_database->lastError()));
         }
         publishDomainEvent(QStringLiteral("library"), {QStringLiteral("link_roots")});
         return Json{
@@ -3490,11 +3532,11 @@ Json RuntimeIpcV2::handleLibraryLinkRootsApply(const Json &args)
     target.enabled = jsonqt::boolField(args, "enabled", true);
 
     if (!m_core.m_database->saveLinkRoot(target)) {
-        return makeError(m_core.m_database->lastError());
+        return makeError(QString::fromStdString(m_core.m_database->lastError()));
     }
 
     int updatedCount = 0;
-    if (const auto fps = m_core.m_database->trackFingerprints(oldPrefix); fps.has_value()) {
+    if (const auto fps = m_core.m_database->trackFingerprints(oldPrefix.toStdString()); fps.has_value()) {
         updatedCount = static_cast<int>(fps->size());
     }
     publishDomainEvent(QStringLiteral("library"), {QStringLiteral("link_roots")});
@@ -3514,10 +3556,10 @@ Json RuntimeIpcV2::handleMpdSource(const Json &args)
     auto &service = *m_core.m_importService;
     const QString action = jsonqt::qstr(args, "action", QStringLiteral("status"));
     MpdImportRequest request;
-    request.host = settings.setting(QStringLiteral("mpd.host"), request.host);
-    request.port = settings.setting(QStringLiteral("mpd.port"), QStringLiteral("6600")).toUShort();
-    request.musicDirectory = settings.setting(QStringLiteral("mpd.musicDirectory"));
-    request.configPath = settings.setting(QStringLiteral("mpd.configPath"));
+    request.host = QString::fromStdString(settings.setting("mpd.host", request.host.toStdString()));
+    request.port = QString::fromStdString(settings.setting("mpd.port", "6600")).toUShort();
+    request.musicDirectory = QString::fromStdString(settings.setting("mpd.musicDirectory"));
+    request.configPath = QString::fromStdString(settings.setting("mpd.configPath"));
     if (action == QLatin1String("settings") || action == QLatin1String("import")) {
         const Json *host = jsonqt::findField(args, "host");
         const Json *directory = jsonqt::findField(args, "music_directory");
@@ -3533,15 +3575,15 @@ Json RuntimeIpcV2::handleMpdSource(const Json &args)
         request.host = (host ? jsonqt::qstrVal(*host, request.host) : request.host).trimmed();
         request.port = static_cast<quint16>(port);
         request.musicDirectory = (directory ? jsonqt::qstrVal(*directory, request.musicDirectory) : request.musicDirectory).trimmed();
-        request.password = password ? jsonqt::qstrVal(*password) : settings.setting(QStringLiteral("mpd.password"));
+        request.password = password ? jsonqt::qstrVal(*password) : QString::fromStdString(settings.setting("mpd.password"));
         if (action == QLatin1String("import") && (service.mpdRunning() || request.musicDirectory.isEmpty())) {
             return makeError(service.mpdRunning() ? QStringLiteral("MPD import is already running")
                 : QStringLiteral("Set the MPD music directory before importing"), QStringLiteral("mpd-unavailable"));
         }
-        if (host != nullptr) settings.setSetting(QStringLiteral("mpd.host"), request.host);
-        if (jsonqt::hasField(args, "port")) settings.setSetting(QStringLiteral("mpd.port"), QString::number(port));
-        if (directory != nullptr) settings.setSetting(QStringLiteral("mpd.musicDirectory"), request.musicDirectory);
-        if (password != nullptr) settings.setSetting(QStringLiteral("mpd.password"), request.password);
+        if (host != nullptr) settings.setSetting("mpd.host", request.host.toStdString());
+        if (jsonqt::hasField(args, "port")) settings.setSetting("mpd.port", std::to_string(port));
+        if (directory != nullptr) settings.setSetting("mpd.musicDirectory", request.musicDirectory.toStdString());
+        if (password != nullptr) settings.setSetting("mpd.password", request.password.toStdString());
         if (action == QLatin1String("import")) service.importMpd(request);
     } else if (action == QLatin1String("cancel")) {
         service.cancelMpd();
@@ -3551,7 +3593,7 @@ Json RuntimeIpcV2::handleMpdSource(const Json &args)
     return Json{
         {"host", jsonqt::jstr(request.host)}, {"port", request.port},
         {"music_directory", jsonqt::jstr(request.musicDirectory)},
-        {"password_set", !settings.setting(QStringLiteral("mpd.password")).isEmpty()},
+        {"password_set", !settings.setting("mpd.password").empty()},
         {"running", service.mpdRunning()}, {"message", jsonqt::jstr(m_mpdNotice)},
     };
 }
@@ -3566,16 +3608,18 @@ Json RuntimeIpcV2::handleRemoveMissing()
         return makeError(QStringLiteral("The library is unavailable"));
     }
     const auto removed = m_core.m_database->removeMissingTracks(m_core.m_database->missingTrackPaths());
-    if (!removed) return makeError(m_core.m_database->lastError());
-    if (!removed->isEmpty()) {
-        if (m_core.m_playlistDb->markItemsMissing(*removed) < 0) return makeError(m_core.m_playlistDb->lastError());
-        const QSet<QString> paths(removed->cbegin(), removed->cend());
-        QVector<int> rows;
-        const auto &queue = m_core.m_player->queue();
-        for (int row = 0; row < queue.size(); ++row) {
-            if (paths.contains(queue.at(row).path)) rows.append(row);
+    if (!removed) return makeError(QString::fromStdString(m_core.m_database->lastError()));
+    if (!removed->empty()) {
+        if (m_core.m_playlistDb->markItemsMissing(*removed) < 0) {
+            return makeError(QString::fromStdString(m_core.m_playlistDb->lastError()));
         }
-        if (!rows.isEmpty()) m_core.m_player->removeRows(rows);
+        const std::unordered_set<std::string> paths(removed->cbegin(), removed->cend());
+        std::vector<int> rows;
+        const auto &queue = m_core.m_player->queue();
+        for (std::size_t row = 0; row < queue.size(); ++row) {
+            if (paths.contains(queue.at(row).path)) rows.push_back(static_cast<int>(row));
+        }
+        if (!rows.empty()) m_core.m_player->removeRows(rows);
         publishDomainEvent(QStringLiteral("library"), {QStringLiteral("missing_tracks")});
         publishDomainEvent(QStringLiteral("playlists"), {QStringLiteral("items")});
     }
@@ -3614,20 +3658,20 @@ Json RuntimeIpcV2::handleLibraryScanConfig(const Json &args)
             parsedExcluded.push_back(entry.get<std::string>());
         }
     }
-    const auto profileKey = QStringLiteral("scan.profile");
-    const auto guessedKey = QStringLiteral("scan.guessedPlaceholders");
+    const std::string profileKey = "scan.profile";
+    const std::string guessedKey = "scan.guessedPlaceholders";
     const bool doResetExcluded = resetExcluded != nullptr && resetExcluded->get<bool>();
     const bool exclusionsUpdated = doResetExcluded || excludedDirs != nullptr;
-    if (profile != nullptr) m_core.m_state->setSetting(profileKey, jsonqt::qstrVal(*profile));
-    if (placeholders != nullptr) m_core.m_state->setSetting(guessedKey, placeholders->get<bool>() ? QStringLiteral("1") : QStringLiteral("0"));
+    if (profile != nullptr) m_core.m_state->setSetting(profileKey, jsonqt::qstrVal(*profile).toStdString());
+    if (placeholders != nullptr) m_core.m_state->setSetting(guessedKey, placeholders->get<bool>() ? "1" : "0");
     if (doResetExcluded) {
         ScanService::resetExcludedDirectories(*m_core.m_state, m_core.m_database.get());
     } else if (excludedDirs != nullptr) {
         ScanService::saveExcludedDirectories(*m_core.m_state, parsedExcluded, m_core.m_database.get());
     }
     const Json config{
-        {"power", jsonqt::jstr(m_core.m_state->setting(profileKey, QStringLiteral("balanced")))},
-        {"show_placeholders", m_core.m_state->setting(guessedKey, QStringLiteral("0")) == QLatin1String("1")},
+        {"power", m_core.m_state->setting(profileKey, "balanced")},
+        {"show_placeholders", m_core.m_state->setting(guessedKey, "0") == "1"},
         {"excluded_directories", ScanService::excludedDirectoriesJson(*m_core.m_state)},
     };
     if (profile != nullptr || placeholders != nullptr || exclusionsUpdated) {
@@ -3666,7 +3710,7 @@ Json RuntimeIpcV2::handleLibraryScanStart(const Json &args)
     } else {
         if (m_core.m_database != nullptr) {
             hasEnabledRoots = false;
-            const QVector<ScanRoot> roots = m_core.m_database->scanRoots();
+            const std::vector<ScanRoot> roots = m_core.m_database->scanRoots();
             for (const ScanRoot &r : roots) {
                 if (r.scanEnabled) {
                     hasEnabledRoots = true;
@@ -3873,7 +3917,7 @@ void RuntimeIpcV2::executeSearchRequest(PendingSearchRequest req)
     const QString query = req.query;
     const bool fuzzy = req.fuzzy;
     m_searchWorker->submitDetailedQuery(
-        queryId, query, fuzzy, m_alive.token(),
+        queryId, query.toStdString(), fuzzy, m_alive.token(),
         [this, req = std::move(req), submitStart](Search::DetailedQueryResult res) mutable {
             if (!req.reply) return;
             const int totalResults = static_cast<int>(res.results.size());
@@ -3882,7 +3926,7 @@ void RuntimeIpcV2::executeSearchRequest(PendingSearchRequest req)
             if (req.legacyShape) {
                 Json resultsArr = Json::array();
                 for (int i = start; i < end; ++i) {
-                    const Track track = Search::trackFromRecord(res.results.at(i).rec);
+                    const Track track = Search::trackFromRecord(res.results.at(static_cast<std::size_t>(i)).rec);
                     resultsArr.push_back(serializeTrack(track));
                 }
                 req.reply(Json{{"results", std::move(resultsArr)}});
@@ -3890,10 +3934,12 @@ void RuntimeIpcV2::executeSearchRequest(PendingSearchRequest req)
             }
 
             const auto spansStart = std::chrono::steady_clock::now();
-            const Search::SearchQuery parsed = req.includeSpans ? Search::SearchQuery::parse(req.query) : Search::SearchQuery{};
+            const Search::SearchQuery parsed = req.includeSpans
+                ? Search::SearchQuery::parse(req.query.toStdString())
+                : Search::SearchQuery{};
             Json resultsArr = Json::array();
             for (int i = start; i < end; ++i) {
-                const auto &scored = res.results.at(i);
+                const auto &scored = res.results.at(static_cast<std::size_t>(i));
                 const Track track = Search::trackFromRecord(scored.rec);
                 Json entry{
                     {"score", scored.score},
@@ -4008,7 +4054,8 @@ Json RuntimeIpcV2::handleFilesList(const Json &args)
     auto sortTracks = [sortKey, descending](QVector<Track> &tracks) {
         if (sortKey.isEmpty() || sortKey == QLatin1String("name")) {
             std::stable_sort(tracks.begin(), tracks.end(), [descending](const Track &a, const Track &b) {
-                const int cmp = QString::localeAwareCompare(a.filename, b.filename);
+                const int cmp = QString::localeAwareCompare(
+                    QString::fromStdString(a.filename), QString::fromStdString(b.filename));
                 if (cmp != 0) return descending ? (cmp > 0) : (cmp < 0);
                 return a.path < b.path;
             });
@@ -4055,7 +4102,7 @@ Json RuntimeIpcV2::handleFilesList(const Json &args)
         if (other.is_array()) {
             for (const auto &file : other) include('f', jsonqt::qstr(file, "path"));
         }
-        for (const auto &track : tracks) include('t', track.path);
+        for (const auto &track : tracks) include('t', QString::fromStdString(track.path));
 
         Json directories = Json::array();
         Json unsupported = Json::array();
@@ -4144,7 +4191,7 @@ Json RuntimeIpcV2::handleFilesList(const Json &args)
                     {"name", jsonqt::jstr(entry.name)},
                     {"path", jsonqt::jstr(entry.absPath)},
                 });
-            } else if (LibraryScanner::isSupportedAudioFile(entry.absPath)) {
+            } else if (LibraryScanner::isSupportedAudioFile(entry.absPath.toStdString())) {
                 audioPaths.push_back(entry.absPath);
                 audioInfos.insert(entry.absPath, entry);
             } else if (showUnsupported) {
@@ -4157,20 +4204,23 @@ Json RuntimeIpcV2::handleFilesList(const Json &args)
         }
         QVector<Track> tracks;
         tracks.reserve(audioPaths.size());
-        const QVector<Track> known = (m_core.m_database != nullptr && !audioPaths.isEmpty())
-            ? m_core.m_database->tracksForPaths(audioPaths)
-            : QVector<Track>{};
+        const std::vector<Track> known = (m_core.m_database != nullptr && !audioPaths.isEmpty())
+            ? m_core.m_database->tracksForPaths(jsonqt::stdListFromQStrList(audioPaths))
+            : std::vector<Track>{};
         for (qsizetype i = 0; i < audioPaths.size(); ++i) {
-            Track t = (i < known.size() && !known.at(i).path.isEmpty()) ? known.at(i) : Track{};
-            if (t.path.isEmpty()) {
+            Track t = (static_cast<std::size_t>(i) < known.size()
+                       && !known.at(static_cast<std::size_t>(i)).path.empty())
+                ? known.at(static_cast<std::size_t>(i))
+                : Track{};
+            if (t.path.empty()) {
                 const FsEntryInfo info = audioInfos.value(audioPaths.at(i));
-                t.path = audioPaths.at(i);
-                t.parentDir = directory;
-                t.filename = info.name;
-                t.title = completeBaseNameQ(info.absPath);
+                t.path = audioPaths.at(i).toStdString();
+                t.parentDir = directory.toStdString();
+                t.filename = info.name.toStdString();
+                t.title = completeBaseNameQ(info.absPath).toStdString();
                 t.fileSize = info.size;
                 t.fileMtime = info.mtimeSecs;
-                t.codec = suffixLowerQ(info.absPath);
+                t.codec = suffixLowerQ(info.absPath).toStdString();
             }
             tracks.push_back(std::move(t));
         }
@@ -4243,7 +4293,7 @@ Json RuntimeIpcV2::handleFilesList(const Json &args)
         reader->localDirectory(ctx->token(), 1, directory,
             [ctx, finishLibrary = std::move(finishLibrary), sharedReply](Async::Result<LibraryReader::DirectoryRows> res) mutable {
                 if (!res.ok() || !res.value) {
-                    if (*sharedReply) (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Directory listing failed") : res.error.message));
+                    if (*sharedReply) (*sharedReply)(makeError(res.error.message.empty() ? QStringLiteral("Directory listing failed") : QString::fromStdString(res.error.message)));
                     return;
                 }
                 finishLibrary(std::move(*res.value));
@@ -4254,18 +4304,20 @@ Json RuntimeIpcV2::handleFilesList(const Json &args)
     reader->read(ctx->token(), 1,
         [directory](LibraryReader::Stores &stores) -> LibraryReader::DirectoryRows {
             LibraryReader::DirectoryRows rows;
-            rows.directories = stores.library.localLibraryDirectories(directory);
-            if (!directory.isEmpty()) {
-                rows.tracks = stores.library.tracksForDirectory(directory);
+            const std::string dirStd = directory.toStdString();
+            rows.directories = jsonqt::qstrListFromStd(stores.library.localLibraryDirectories(dirStd));
+            if (!dirStd.empty()) {
+                const auto v = stores.library.tracksForDirectory(dirStd);
+                rows.tracks = QVector<Track>(v.begin(), v.end());
                 if (rows.directories.isEmpty() && rows.tracks.isEmpty()) {
-                    rows.rootDirectories = stores.library.localLibraryDirectories({});
+                    rows.rootDirectories = jsonqt::qstrListFromStd(stores.library.localLibraryDirectories({}));
                 }
             }
             return rows;
         },
         [ctx, finishLibrary = std::move(finishLibrary), sharedReply](Async::Result<LibraryReader::DirectoryRows> res) mutable {
             if (!res.ok() || !res.value) {
-                if (*sharedReply) (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Directory listing failed") : res.error.message));
+                if (*sharedReply) (*sharedReply)(makeError(res.error.message.empty() ? QStringLiteral("Directory listing failed") : QString::fromStdString(res.error.message)));
                 return;
             }
             finishLibrary(std::move(*res.value));
@@ -4401,15 +4453,17 @@ Json RuntimeIpcV2::handleAnalysisSemanticConfig(const Json &args)
         || (!jsonqt::qstrVal(*providerPath).isEmpty() && !pathIsExecutableQ(jsonqt::qstrVal(*providerPath))))) {
         return makeError(QStringLiteral("Choose an executable semantic provider"), QStringLiteral("invalid-request"));
     }
-    if (enabled != nullptr) m_core.m_state->setSetting(enabledKey,
-        enabled->get<bool>() ? QStringLiteral("true") : QStringLiteral("false"));
-    if (providerPath != nullptr) m_core.m_state->setSetting(providerKey, jsonqt::qstrVal(*providerPath));
+    const std::string enabledKeyStd = enabledKey.toStdString();
+    const std::string providerKeyStd = providerKey.toStdString();
+    if (enabled != nullptr) m_core.m_state->setSetting(enabledKeyStd,
+        enabled->get<bool>() ? "true" : "false");
+    if (providerPath != nullptr) m_core.m_state->setSetting(providerKeyStd, jsonqt::qstrVal(*providerPath).toStdString());
     if (enabled != nullptr || providerPath != nullptr) {
         publishDomainEvent(QStringLiteral("library"), {QStringLiteral("semantic_config")});
     }
     return Json{
-        {"enabled", m_core.m_state->setting(enabledKey) == QLatin1String("true")},
-        {"provider_path", jsonqt::jstr(m_core.m_state->setting(providerKey))},
+        {"enabled", m_core.m_state->setting(enabledKeyStd) == "true"},
+        {"provider_path", m_core.m_state->setting(providerKeyStd)},
         {"model_running", m_core.m_analysisService->modelRunning()},
         {"model_notice", jsonqt::jstr(m_semanticModelNotice)},
     };
@@ -4454,8 +4508,8 @@ Json RuntimeIpcV2::handleAnalysisStatus()
         [this, ctx, sharedReply](Async::Result<AnalysisSnapshot> res) mutable {
             if (!*sharedReply) return;
             if (!res.ok() || !res.value) {
-                (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Analysis status read failed")
-                                                                     : res.error.message));
+                (*sharedReply)(makeError(res.error.message.empty() ? QStringLiteral("Analysis status read failed")
+                                                                   : QString::fromStdString(res.error.message)));
                 return;
             }
             const AnalysisSnapshot &snap = *res.value;
@@ -4466,10 +4520,10 @@ Json RuntimeIpcV2::handleAnalysisStatus()
             const bool available = m_core.m_analysisService != nullptr && !binary.isEmpty();
 
             QString provider = m_core.m_state != nullptr
-                ? m_core.m_state->setting(QStringLiteral("analysis.semantic.providerPath")).trimmed()
+                ? QString::fromStdString(m_core.m_state->setting("analysis.semantic.providerPath")).trimmed()
                 : QString{};
-            if (provider.isEmpty() && !snap.fs.embeddingModel.isEmpty()) {
-                provider = snap.fs.embeddingModel;
+            if (provider.isEmpty() && !snap.fs.embeddingModel.empty()) {
+                provider = QString::fromStdString(snap.fs.embeddingModel);
             }
             if (provider.isEmpty() && available) {
                 provider = QStringLiteral("dsp");
@@ -4617,16 +4671,16 @@ Json RuntimeIpcV2::handleSemanticSearchStatus()
         [this, ctx, sharedReply](Async::Result<SemanticSnap> res) mutable {
             if (!*sharedReply) return;
             if (!res.ok() || !res.value) {
-                (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Semantic search status read failed")
-                                                                     : res.error.message));
+                (*sharedReply)(makeError(res.error.message.empty() ? QStringLiteral("Semantic search status read failed")
+                                                                   : QString::fromStdString(res.error.message)));
                 return;
             }
             const SemanticSnap &snap = *res.value;
             const bool binaryAvailable = !AppCore::featuresBinary().isEmpty();
             const QString providerPath = m_core.m_state != nullptr
-                ? m_core.m_state->setting(QStringLiteral("analysis.semantic.providerPath")).trimmed()
+                ? QString::fromStdString(m_core.m_state->setting("analysis.semantic.providerPath")).trimmed()
                 : QString{};
-            const QString model = !snap.gen.model.isEmpty() ? snap.gen.model : snap.fs.embeddingModel;
+            const std::string &model = !snap.gen.model.empty() ? snap.gen.model : snap.fs.embeddingModel;
             const bool available = binaryAvailable && (!providerPath.isEmpty() || snap.gen.valid());
             const bool ready = binaryAvailable && snap.storeOpen && snap.fs.embeddedGroups > 0 && snap.gen.valid();
 
@@ -4697,9 +4751,9 @@ Json RuntimeIpcV2::handleSemanticSearchQuery(const Json &args)
         [this, ctx, query, limit, sharedReply](Async::Result<SemanticQueryPrecheck> preRes) mutable {
             if (!*sharedReply) return;
             if (!preRes.ok() || !preRes.value) {
-                const QString msg = preRes.error.message.isEmpty()
+                const QString msg = preRes.error.message.empty()
                     ? QStringLiteral("Semantic search read failed")
-                    : preRes.error.message;
+                    : QString::fromStdString(preRes.error.message);
                 (*sharedReply)(Json{
                     {"error", jsonqt::jstr(msg)},
                     {"code", "unavailable"},
@@ -4725,7 +4779,8 @@ Json RuntimeIpcV2::handleSemanticSearchQuery(const Json &args)
 
             muzaiten::native::ThreadPool::global().submitDetached(
                 [this, ownerLoop, alive, query, limit, gen, settingsFile, featuresPath, sharedReply]() mutable {
-                QVector<float> queryVec;
+                const std::string queryStd = query.toStdString();
+                std::vector<float> queryVec;
                 QueryVectorCache::Identity cacheId;
                 cacheId.capability = gen.capability;
                 cacheId.model = gen.model;
@@ -4735,20 +4790,20 @@ Json RuntimeIpcV2::handleSemanticSearchQuery(const Json &args)
 
                 QueryVectorCache cache(QueryVectorCache::defaultPath());
                 if (cache.isOpen() && cacheId.valid()) {
-                    queryVec = cache.lookup(cacheId, query);
+                    queryVec = cache.lookup(cacheId, queryStd);
                 }
 
                 QString embedErr;
-                if (queryVec.isEmpty()) {
-                    const auto emb = QueryEmbedding::viaFeatures(query, settingsFile, featuresPath, 15000);
+                if (queryVec.empty()) {
+                    const auto emb = QueryEmbedding::viaFeatures(queryStd, settingsFile, featuresPath.toStdString(), 15000);
                     if (!emb.ok()) {
-                        embedErr = emb.error.isEmpty()
+                        embedErr = emb.error.empty()
                             ? QStringLiteral("Semantic query embedding provider is unavailable.")
-                            : emb.error;
+                            : QString::fromStdString(emb.error);
                     } else {
                         queryVec = emb.vector;
                         if (cache.isOpen() && cacheId.valid()) {
-                            cache.store(cacheId, query, queryVec);
+                            cache.store(cacheId, queryStd, queryVec);
                         }
                     }
                 }
@@ -4757,7 +4812,7 @@ Json RuntimeIpcV2::handleSemanticSearchQuery(const Json &args)
                     *ownerLoop, alive,
                     [this, alive, query, limit, queryVec = std::move(queryVec), embedErr, sharedReply]() mutable {
                         if (!alive.alive() || !*sharedReply) return;
-                        if (!embedErr.isEmpty() || queryVec.isEmpty()) {
+                        if (!embedErr.isEmpty() || queryVec.empty()) {
                             const QString msg = embedErr.isEmpty()
                                 ? QStringLiteral("Semantic query embedding provider is unavailable.")
                                 : embedErr;
@@ -4779,60 +4834,61 @@ Json RuntimeIpcV2::handleSemanticSearchQuery(const Json &args)
                         ensureLibraryReader()->read(
                             rankCtx->token(), 1,
                             [queryVec = std::move(queryVec), rankLimit](LibraryReader::Stores &stores) -> QVector<RankedTrack> {
-                                QVector<FeatureStore::SemanticRankMatch> matches =
+                                std::vector<FeatureStore::SemanticRankMatch> matches =
                                     stores.features.rankSemantic(queryVec, rankLimit);
-                                if (matches.isEmpty()) {
+                                if (matches.empty()) {
                                     // Fallback brute-force cosine similarity across all embedded groups.
-                                    const QVector<qint64> groupIds = stores.features.contentGroupIds(1);
-                                    QList<qint64> groupList(groupIds.cbegin(), groupIds.cend());
-                                    const QHash<qint64, QVector<float>> embs = stores.features.embeddingsForGroups(groupList);
-                                    for (auto it = embs.cbegin(); it != embs.cend(); ++it) {
-                                        const double sim = cosineSimilarity(queryVec, it.value());
+                                    const std::vector<std::int64_t> groupIds = stores.features.contentGroupIds(1);
+                                    const auto embs = stores.features.embeddingsForGroups(groupIds);
+                                    for (const auto &[gid, vec] : embs) {
+                                        const double sim = cosineSimilarity(queryVec, vec);
                                         if (std::isfinite(sim)) {
-                                            matches.push_back({it.key(), sim});
+                                            matches.push_back({gid, sim});
                                         }
                                     }
                                     std::sort(matches.begin(), matches.end(),
                                               [](const auto &a, const auto &b) { return a.score > b.score; });
-                                    if (matches.size() > rankLimit) matches.resize(rankLimit);
+                                    if (static_cast<int>(matches.size()) > rankLimit) {
+                                        matches.resize(static_cast<std::size_t>(rankLimit));
+                                    }
                                 }
 
-                                QHash<QString, Track> coreTracksByPath;
+                                std::unordered_map<std::string, Track> coreTracksByPath;
                                 if (stores.selectedCatalogue != nullptr) {
                                     const auto core = muzaiten::domain::CoreStore::open(*stores.selectedCatalogue);
                                     if (core) {
                                         if (const auto files = SelectedRadioLibrary::read(*core, stores.library)) {
-                                            for (const auto &f : *files) {
-                                                coreTracksByPath.insert(f.track.path, f.track);
+                                            for (const auto &[k, f] : *files) {
+                                                coreTracksByPath.insert_or_assign(f.track.path, f.track);
                                             }
                                         }
                                     }
                                 }
 
                                 QVector<RankedTrack> results;
-                                results.reserve(matches.size());
+                                results.reserve(static_cast<qsizetype>(matches.size()));
                                 for (const auto &m : matches) {
-                                    const QStringList paths = stores.features.pathsInGroup(m.groupId);
-                                    if (paths.isEmpty()) continue;
+                                    const std::vector<std::string> paths = stores.features.pathsInGroup(m.groupId);
+                                    if (paths.empty()) continue;
                                     Track resolved;
                                     if (stores.selectedCatalogue != nullptr) {
-                                        for (const QString &p : paths) {
-                                            auto it = coreTracksByPath.constFind(p);
-                                            if (it != coreTracksByPath.cend()) {
-                                                resolved = it.value();
+                                        for (const std::string &p : paths) {
+                                            auto it = coreTracksByPath.find(p);
+                                            if (it != coreTracksByPath.end()) {
+                                                resolved = it->second;
                                                 break;
                                             }
                                         }
                                     } else {
-                                        const QVector<Track> candidates = stores.library.tracksForPaths(paths);
+                                        const std::vector<Track> candidates = stores.library.tracksForPaths(paths);
                                         for (const Track &t : candidates) {
-                                            if (!t.path.isEmpty()) {
+                                            if (!t.path.empty()) {
                                                 resolved = t;
                                                 break;
                                             }
                                         }
                                     }
-                                    if (!resolved.path.isEmpty()) {
+                                    if (!resolved.path.empty()) {
                                         results.push_back({m.score, m.groupId, std::move(resolved)});
                                     }
                                 }
@@ -4841,9 +4897,9 @@ Json RuntimeIpcV2::handleSemanticSearchQuery(const Json &args)
                             [this, alive, rankCtx, query, limit, sharedReply](Async::Result<QVector<RankedTrack>> rankRes) mutable {
                                 if (!alive.alive() || !*sharedReply) return;
                                 if (!rankRes.ok() || !rankRes.value) {
-                                    (*sharedReply)(makeError(rankRes.error.message.isEmpty()
+                                    (*sharedReply)(makeError(rankRes.error.message.empty()
                                                                  ? QStringLiteral("Semantic search ranking failed")
-                                                                 : rankRes.error.message));
+                                                                 : QString::fromStdString(rankRes.error.message)));
                                     return;
                                 }
                                 Json arr = Json::array();
@@ -4883,7 +4939,7 @@ void RuntimeIpcV2::replyWithCheckpointsList(const QString &folderOverride, IpcSe
         }
     }
     if (folder.isEmpty() && m_core.m_database != nullptr) {
-        folder = m_core.m_database->setting(QStringLiteral("recovery.folder")).trimmed();
+        folder = QString::fromStdString(m_core.m_database->setting("recovery.folder")).trimmed();
     }
 
     if (folder.isEmpty() || !pathIsDirQ(folder)) {
@@ -4995,7 +5051,7 @@ Json RuntimeIpcV2::handleCheckpointRestore(const Json &args)
         folder = jsonqt::qstr(m_core.m_recoveryFolder->status(), "folder");
     }
     if (folder.isEmpty() && m_core.m_database != nullptr) {
-        folder = m_core.m_database->setting(QStringLiteral("recovery.folder")).trimmed();
+        folder = QString::fromStdString(m_core.m_database->setting("recovery.folder")).trimmed();
     }
     if (id.isEmpty()) {
         return makeError(QStringLiteral("checkpoint-restore requires \"id\""), QStringLiteral("invalid-request"));
@@ -5134,7 +5190,7 @@ Json RuntimeIpcV2::handleRecoveryFolderSet(const Json &args)
         return makeError(QStringLiteral("Library database is unavailable"));
     }
     if (decline || path.isEmpty()) {
-        m_core.m_database->removeSetting(QStringLiteral("recovery.folder"));
+        m_core.m_database->removeSetting("recovery.folder");
     } else {
         const QString cleaned = cleanDirPath(path);
         if (!pathIsDirQ(cleaned)) {
@@ -5146,8 +5202,8 @@ Json RuntimeIpcV2::handleRecoveryFolderSet(const Json &args)
             return makeError(QStringLiteral("Choose a recovery folder outside application data, cache, state, and configuration."),
                              QStringLiteral("invalid-request"));
         }
-        if (!m_core.m_database->setSetting(QStringLiteral("recovery.folder"), cleaned)) {
-            return makeError(m_core.m_database->lastError());
+        if (!m_core.m_database->setSetting("recovery.folder", cleaned.toStdString())) {
+            return makeError(QString::fromStdString(m_core.m_database->lastError()));
         }
     }
     publishDomainEvent(QStringLiteral("library"), {QStringLiteral("recovery_folder")});
@@ -5155,7 +5211,7 @@ Json RuntimeIpcV2::handleRecoveryFolderSet(const Json &args)
     if (!reply) {
         if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
         return Json{
-            {"recovery_folder", jsonqt::jstr(m_core.m_database->setting(QStringLiteral("recovery.folder")))},
+            {"recovery_folder", m_core.m_database->setting("recovery.folder")},
             {"checkpoints", Json::array()},
         };
     }
@@ -5318,9 +5374,10 @@ Json RuntimeIpcV2::handleUiLegacySettingsExport()
     Json settings = Json::object();
     if (m_core.m_state != nullptr) {
         for (const QString &key : kExportKeys) {
-            const QString val = m_core.m_state->setting(key);
-            if (!val.isEmpty()) {
-                settings[jsonqt::jstr(key)] = jsonqt::jstr(val);
+            const std::string keyStd = key.toStdString();
+            const std::string val = m_core.m_state->setting(keyStd);
+            if (!val.empty()) {
+                settings[keyStd] = val;
             }
         }
     }

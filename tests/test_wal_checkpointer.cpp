@@ -3,7 +3,7 @@
 #include "db/Database.h"
 #include "db/SettingsStore.h"
 #include "db/SettingsMirror.h"
-#include "db/SqlUtilQt.h"
+#include "TestSqlUtilQt.h"
 #include "db/WalCheckpointer.h"
 #include "scrobble/ListenHistoryStore.h"
 
@@ -52,11 +52,11 @@ static ListenHistoryStore::RadioPickEvent radioPick(int index)
 {
     ListenHistoryStore::RadioPickEvent event;
     event.occurredAtSecs = 1760000000;
-    event.track.path = QStringLiteral("/music/artist/album/%1.flac").arg(index, 6, 10, QLatin1Char('0'));
-    event.sessionKind = QStringLiteral("seeded");
+    event.track.path = QStringLiteral("/music/artist/album/%1.flac").arg(index, 6, 10, QLatin1Char('0')).toStdString();
+    event.sessionKind = "seeded";
     event.exploration0To100 = 30;
-    event.weightsJson = QByteArrayLiteral("{\"genre\":1.0}");
-    event.components = {{QStringLiteral("genre"), 2.5}};
+    event.weightsJson = R"({"genre":1.0})";
+    event.components = {{"genre", 2.5}};
     event.score = 2.5;
     return event;
 }
@@ -116,7 +116,7 @@ void TestWalCheckpointer::historyRecordingNeverCheckpoints()
 {
     QTemporaryDir dir;
     const QString path = dir.filePath(QStringLiteral("history.sqlite"));
-    ListenHistoryStore store(path);
+    ListenHistoryStore store(path.toStdString());
     QVERIFY(store.isOpen());
     QVERIFY(store.disableAutoCheckpoint());
     const std::optional<WalHeader> before = walHeader(path);
@@ -128,7 +128,7 @@ void TestWalCheckpointer::historyRecordingNeverCheckpoints()
     QVERIFY(after.has_value());
     QCOMPARE(after->checkpointSequence, before->checkpointSequence);
     QVERIFY2(after->frames > 1000, "the picks must outgrow the automatic checkpoint threshold");
-    QCOMPARE(store.radioPickEvents().size(), 2000);
+    QCOMPARE(store.radioPickEvents().size(), std::size_t{2000});
 }
 
 // Claim: the same holds for the settings connection, whose volume and queue
@@ -138,16 +138,16 @@ void TestWalCheckpointer::settingsWritesNeverCheckpoint()
 {
     QTemporaryDir dir;
     const QString path = dir.filePath(QStringLiteral("state.sqlite"));
-    SettingsStore store(path);
+    SettingsStore store(path.toStdString());
     QVERIFY(store.isOpen());
     QVERIFY(store.disableAutoCheckpoint());
-    QVERIFY(store.setSetting(QStringLiteral("volume"), QStringLiteral("0")));
+    QVERIFY(store.setSetting("volume", "0"));
     QVERIFY(flushSettings(store));
     const std::optional<WalHeader> before = walHeader(path);
     QVERIFY(before.has_value());
 
     for (int i = 1; i <= 2000; ++i) {
-        QVERIFY(store.setSetting(QStringLiteral("volume"), QString::number(i % 100)));
+        QVERIFY(store.setSetting("volume", std::to_string(i % 100)));
         QVERIFY(flushSettings(store));
     }
 
@@ -155,7 +155,7 @@ void TestWalCheckpointer::settingsWritesNeverCheckpoint()
     QVERIFY(after.has_value());
     QCOMPARE(after->checkpointSequence, before->checkpointSequence);
     QVERIFY2(after->frames > 1000, "the writes must outgrow the automatic checkpoint threshold");
-    QCOMPARE(store.setting(QStringLiteral("volume")), QStringLiteral("0"));
+    QCOMPARE(store.setting("volume"), std::string("0"));
     QVERIFY(stopSettings(store));
 }
 
@@ -168,12 +168,12 @@ void TestWalCheckpointer::checkpointerRestartsTheWalOnceWritesPause()
 {
     QTemporaryDir dir;
     const QString path = dir.filePath(QStringLiteral("state.sqlite"));
-    SettingsStore store(path);
+    SettingsStore store(path.toStdString());
     QVERIFY(store.isOpen());
     QVERIFY(store.disableAutoCheckpoint());
     WalCheckpointer checkpointer(20ms);
     for (int i = 0; i < WalCheckpointer::kIdleCheckpointFrames + 100; ++i) {
-        QVERIFY(store.setSetting(QStringLiteral("key.%1").arg(i), QString::number(i)));
+        QVERIFY(store.setSetting("key." + std::to_string(i), std::to_string(i)));
     }
     QVERIFY(flushSettings(store));
     // A committed WAL below the forced threshold isolates the idle condition.
@@ -181,7 +181,7 @@ void TestWalCheckpointer::checkpointerRestartsTheWalOnceWritesPause()
     // authorize its first checkpoint.
     int value = 0;
     while (walHeader(path)->frames < WalCheckpointer::kIdleCheckpointFrames + 100) {
-        QVERIFY(store.setSetting(QStringLiteral("wal.threshold"), QString::number(++value)));
+        QVERIFY(store.setSetting("wal.threshold", std::to_string(++value)));
         QVERIFY(flushSettings(store));
     }
     const std::optional<WalHeader> written = walHeader(path);
@@ -194,12 +194,12 @@ void TestWalCheckpointer::checkpointerRestartsTheWalOnceWritesPause()
     QTRY_VERIFY_WITH_TIMEOUT(walHeader(path)->checkpointSequence != written->checkpointSequence
                                  && walHeader(path)->frames == 1, 5000);
     const std::optional<WalHeader> restarted = walHeader(path);
-    QVERIFY(store.setSetting(QStringLiteral("after"), QStringLiteral("restart")));
+    QVERIFY(store.setSetting("after", "restart"));
     QVERIFY(flushSettings(store));
     QCOMPARE(walHeader(path)->checkpointSequence, restarted->checkpointSequence);
-    QCOMPARE(store.setting(QStringLiteral("key.%1").arg(WalCheckpointer::kIdleCheckpointFrames + 99)),
-             QString::number(WalCheckpointer::kIdleCheckpointFrames + 99));
-    QCOMPARE(store.setting(QStringLiteral("after")), QStringLiteral("restart"));
+    QCOMPARE(store.setting("key." + std::to_string(WalCheckpointer::kIdleCheckpointFrames + 99)),
+             std::to_string(WalCheckpointer::kIdleCheckpointFrames + 99));
+    QCOMPARE(store.setting("after"), std::string("restart"));
     QVERIFY(stopSettings(store, &checkpointer));
 }
 
@@ -211,13 +211,13 @@ void TestWalCheckpointer::checkpointerLeavesASmallWalAlone()
 {
     QTemporaryDir dir;
     const QString path = dir.filePath(QStringLiteral("state.sqlite"));
-    SettingsStore store(path);
+    SettingsStore store(path.toStdString());
     QVERIFY(store.isOpen());
     QVERIFY(store.disableAutoCheckpoint());
     WalCheckpointer checkpointer(10ms);
     QVERIFY(checkpointer.watch(StoreFixtureFile::at(path)));
 
-    for (int i = 0; i < 50; ++i) QVERIFY(store.setSetting(QStringLiteral("key.%1").arg(i), QString::number(i)));
+    for (int i = 0; i < 50; ++i) QVERIFY(store.setSetting("key." + std::to_string(i), std::to_string(i)));
     QVERIFY(flushSettings(store));
     const std::optional<WalHeader> written = walHeader(path);
     QVERIFY(written.has_value());
@@ -235,12 +235,12 @@ void TestWalCheckpointer::checkpointerCheckpointsWritesThatNeverPause()
 {
     QTemporaryDir dir;
     const QString path = dir.filePath(QStringLiteral("state.sqlite"));
-    SettingsStore store(path);
+    SettingsStore store(path.toStdString());
     QVERIFY(store.isOpen());
     QVERIFY(store.disableAutoCheckpoint());
     WalCheckpointer checkpointer(10ms);
     QVERIFY(checkpointer.watch(StoreFixtureFile::at(path)));
-    QVERIFY(store.setSetting(QStringLiteral("volume"), QStringLiteral("0")));
+    QVERIFY(store.setSetting("volume", "0"));
     QVERIFY(flushSettings(store));
     const std::optional<WalHeader> before = walHeader(path);
     QVERIFY(before.has_value());
@@ -250,7 +250,7 @@ void TestWalCheckpointer::checkpointerCheckpointsWritesThatNeverPause()
     int value = 0;
     qint64 mostFrames = 0;
     while (walHeader(path)->checkpointSequence == before->checkpointSequence && writing.elapsed() < 10000) {
-        QVERIFY(store.setSetting(QStringLiteral("volume"), QString::number(++value % 100)));
+        QVERIFY(store.setSetting("volume", std::to_string(++value % 100)));
         QVERIFY(flushSettings(store));
         mostFrames = std::max(mostFrames, walHeader(path)->frames);
         QThread::usleep(500);
@@ -269,9 +269,9 @@ void TestWalCheckpointer::burstCheckpointsPromptlyWithoutWaitingForPollTimer()
 {
     QTemporaryDir dir;
     const QString path = dir.filePath(QStringLiteral("library.sqlite"));
-    const QString connectionName = QStringLiteral("wal-burst-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+    const std::string connectionName = "wal-burst-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
     Database db(connectionName);
-    QVERIFY2(db.open(path), qPrintable(db.lastError()));
+    QVERIFY2(db.open(path.toStdString()), db.lastError().c_str());
     QVERIFY(db.writeWalFrame());
 
     // A 10-second poll timer cannot fire during the burst; checkpointing must
@@ -298,9 +298,9 @@ void TestWalCheckpointer::burstCheckpointsPromptlyWithoutWaitingForPollTimer()
     burstTimer.start();
     constexpr int kBurstRatings = 1200;
     for (int i = 0; i < kBurstRatings; ++i) {
-        QVERIFY2(db.setUserTrackRating(QStringLiteral("/music/burst/%1.flac").arg(i, 6, 10, QLatin1Char('0')),
+        QVERIFY2(db.setUserTrackRating(QStringLiteral("/music/burst/%1.flac").arg(i, 6, 10, QLatin1Char('0')).toStdString(),
                                        20 + (i % 5) * 20),
-                 qPrintable(db.lastError()));
+                 db.lastError().c_str());
         const std::optional<WalHeader> current = walHeader(path);
         QVERIFY(current.has_value());
         mostFrames = std::max(mostFrames, current->frames);
@@ -325,15 +325,15 @@ void TestWalCheckpointer::burstCheckpointsPromptlyWithoutWaitingForPollTimer()
     QVERIFY(beforeLarge.has_value());
     QElapsedTimer largeTimer;
     largeTimer.start();
-    QVERIFY2(db.beginImmediateTransaction(), qPrintable(db.lastError()));
+    QVERIFY2(db.beginImmediateTransaction(), db.lastError().c_str());
     constexpr int kLargeBatchRatings = 1100;
     const QString widePrefix = QStringLiteral("/music/large/") + QString(3800, QLatin1Char('a')) + QLatin1Char('/');
     for (int i = 0; i < kLargeBatchRatings; ++i) {
-        QVERIFY2(db.setUserTrackRating(widePrefix + QStringLiteral("%1.flac").arg(i, 6, 10, QLatin1Char('0')),
+        QVERIFY2(db.setUserTrackRating((widePrefix + QStringLiteral("%1.flac").arg(i, 6, 10, QLatin1Char('0'))).toStdString(),
                                        20 + (i % 5) * 20),
-                 qPrintable(db.lastError()));
+                 db.lastError().c_str());
     }
-    QVERIFY2(db.commitTransaction(), qPrintable(db.lastError()));
+    QVERIFY2(db.commitTransaction(), db.lastError().c_str());
     const std::optional<WalHeader> afterLarge = walHeader(path);
     QVERIFY(afterLarge.has_value());
     QVERIFY2(largeTimer.elapsed() < 5000,
@@ -354,11 +354,11 @@ void TestWalCheckpointer::burstCheckpointsPromptlyWithoutWaitingForPollTimer()
     // thread) triggers prompt checkpointing without waiting for the 10s poll.
     {
         const QString statePath = dir.filePath(QStringLiteral("state.sqlite"));
-        SettingsStore state(statePath);
+        SettingsStore state(statePath.toStdString());
         QVERIFY(state.isOpen());
         QVERIFY(checkpointer.watch(StoreFixtureFile::at(statePath)));
         QVERIFY(state.disableAutoCheckpoint());
-        QVERIFY(state.setSetting(QStringLiteral("burst"), QStringLiteral("0")));
+        QVERIFY(state.setSetting("burst", "0"));
         QVERIFY(flushSettings(state));
         const std::optional<WalHeader> stateBefore = walHeader(statePath);
         QVERIFY(stateBefore.has_value());
@@ -369,7 +369,7 @@ void TestWalCheckpointer::burstCheckpointsPromptlyWithoutWaitingForPollTimer()
         QElapsedTimer stateTimer;
         stateTimer.start();
         for (int i = 1; i <= 1100 && stateRestarts == 0; ++i) {
-            QVERIFY(state.setSetting(QStringLiteral("burst"), QString::number(i)));
+            QVERIFY(state.setSetting("burst", std::to_string(i)));
             QVERIFY(flushSettings(state));
             const std::optional<WalHeader> cur = walHeader(statePath);
             QVERIFY(cur.has_value());
@@ -400,11 +400,12 @@ void TestWalCheckpointer::readerPinnedCheckpointReportsBlockedAndDrainsWhenRelea
 {
     QTemporaryDir dir;
     const QString path = dir.filePath(QStringLiteral("pinned.sqlite"));
-    const QString writerName = QStringLiteral("wal-pinned-writer-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-    const QString readerName = QStringLiteral("wal-pinned-reader-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+    const std::string writerName = "wal-pinned-writer-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+    const std::string readerName = "wal-pinned-reader-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+    (void)readerName;
 
     Database db(writerName);
-    QVERIFY2(db.open(path), qPrintable(db.lastError()));
+    QVERIFY2(db.open(path.toStdString()), db.lastError().c_str());
     QVERIFY(db.writeWalFrame());
 
     // 60-second poll timer ensures any post-unblock drain comes from the
@@ -434,9 +435,9 @@ void TestWalCheckpointer::readerPinnedCheckpointReportsBlockedAndDrainsWhenRelea
         QElapsedTimer writeTimer;
         writeTimer.start();
         for (int i = 0; i < 1100; ++i) {
-            QVERIFY2(db.setUserTrackRating(QStringLiteral("/music/pinned/%1.flac").arg(i, 6, 10, QLatin1Char('0')),
+            QVERIFY2(db.setUserTrackRating(QStringLiteral("/music/pinned/%1.flac").arg(i, 6, 10, QLatin1Char('0')).toStdString(),
                                            20 + (i % 5) * 20),
-                     qPrintable(db.lastError()));
+                     db.lastError().c_str());
         }
         QVERIFY2(writeTimer.elapsed() < 5000,
                  qPrintable(QStringLiteral("pinned burst stalled for %1ms").arg(writeTimer.elapsed())));
@@ -496,16 +497,16 @@ void TestWalCheckpointer::readerPinnedCheckpointReportsBlockedAndDrainsWhenRelea
         });
         QVERIFY(readerPinned.tryAcquire(1, 5000));
 
-        QVERIFY2(db.beginImmediateTransaction(), qPrintable(db.lastError()));
+        QVERIFY2(db.beginImmediateTransaction(), db.lastError().c_str());
         const QString widePrefix = QStringLiteral("/music/transient-%1/").arg(round)
             + QString(3800, QLatin1Char('b')) + QLatin1Char('/');
         for (int i = 0; i < 1050; ++i) {
-            QVERIFY2(db.setUserTrackRating(widePrefix + QStringLiteral("%1.flac").arg(i, 6, 10, QLatin1Char('0')),
+            QVERIFY2(db.setUserTrackRating((widePrefix + QStringLiteral("%1.flac").arg(i, 6, 10, QLatin1Char('0'))).toStdString(),
                                            40),
-                     qPrintable(db.lastError()));
+                     db.lastError().c_str());
         }
         releaseTransient.release();
-        QVERIFY2(db.commitTransaction(), qPrintable(db.lastError()));
+        QVERIFY2(db.commitTransaction(), db.lastError().c_str());
         transientReader.join();
 
         const WalCheckpointer::SlotStatus afterTransient = WalCheckpointer::slotStatus(storeFile);
@@ -534,10 +535,11 @@ void TestWalCheckpointer::readerPinnedCheckpointReportsBlockedAndDrainsWhenRelea
     const QScopeGuard clearHook([] { WalCheckpointer::setAfterCheckpointHookForTest({}); });
     {
         const QString pollPath = dir.filePath(QStringLiteral("poll-race.sqlite"));
-        const QString pollInitName = QStringLiteral("wal-poll-init-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-        const QString pollReaderName = QStringLiteral("wal-poll-reader-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+        const std::string pollInitName = "wal-poll-init-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+        const std::string pollReaderName = "wal-poll-reader-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+        (void)pollReaderName;
         Database pollInitDb(pollInitName);
-        QVERIFY2(pollInitDb.open(pollPath), qPrintable(pollInitDb.lastError()));
+        QVERIFY2(pollInitDb.open(pollPath.toStdString()), pollInitDb.lastError().c_str());
         QVERIFY(pollInitDb.writeWalFrame());
         QVERIFY(pollInitDb.disableAutoCheckpoint());
         const QString canonicalPollPath = QFileInfo(pollPath).canonicalFilePath();
@@ -693,9 +695,9 @@ void TestWalCheckpointer::readerPinnedCheckpointReportsBlockedAndDrainsWhenRelea
     //     writers must observe BlockedByReader.
     {
         const QString supPath = dir.filePath(QStringLiteral("superseded-race.sqlite"));
-        const QString supWriterName = QStringLiteral("wal-sup-writer-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+        const std::string supWriterName = "wal-sup-writer-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
         Database supDb(supWriterName);
-        QVERIFY2(supDb.open(supPath), qPrintable(supDb.lastError()));
+        QVERIFY2(supDb.open(supPath.toStdString()), supDb.lastError().c_str());
         QVERIFY(supDb.writeWalFrame());
         const QString canonicalSupPath = QFileInfo(supPath).canonicalFilePath();
         QVERIFY(!canonicalSupPath.isEmpty());
@@ -728,13 +730,13 @@ void TestWalCheckpointer::readerPinnedCheckpointReportsBlockedAndDrainsWhenRelea
         QVERIFY(supDb.disableAutoCheckpoint());
 
         // Establish a clean Checkpointed state first.
-        QVERIFY2(supDb.beginImmediateTransaction(), qPrintable(supDb.lastError()));
+        QVERIFY2(supDb.beginImmediateTransaction(), supDb.lastError().c_str());
         const QString cleanPrefix = QStringLiteral("/music/sup-clean/") + QString(3800, QLatin1Char('f')) + QLatin1Char('/');
         for (int i = 0; i < 600; ++i) {
-            QVERIFY2(supDb.setUserTrackRating(cleanPrefix + QStringLiteral("%1.flac").arg(i, 6, 10, QLatin1Char('0')), 70),
-                     qPrintable(supDb.lastError()));
+            QVERIFY2(supDb.setUserTrackRating((cleanPrefix + QStringLiteral("%1.flac").arg(i, 6, 10, QLatin1Char('0'))).toStdString(), 70),
+                     supDb.lastError().c_str());
         }
-        QVERIFY2(supDb.commitTransaction(), qPrintable(supDb.lastError()));
+        QVERIFY2(supDb.commitTransaction(), supDb.lastError().c_str());
         const WalCheckpointer::SlotStatus cleanStatus = WalCheckpointer::slotStatus(supStoreFile);
         QCOMPARE(cleanStatus.lastOutcome, WalCheckpointer::CommitOutcome::Checkpointed);
         QVERIFY(cleanStatus.checkpointedEpoch >= 1);
@@ -860,7 +862,7 @@ void TestWalCheckpointer::guiThreadNeverBlocksOnWalCommitHook()
 {
     QTemporaryDir dir;
     const QString path = dir.filePath(QStringLiteral("history.sqlite"));
-    ListenHistoryStore store(path);
+    ListenHistoryStore store(path.toStdString());
     QVERIFY(store.isOpen());
     WalCheckpointer checkpointer(10s);
     QVERIFY(checkpointer.watch(StoreFixtureFile::at(path)));

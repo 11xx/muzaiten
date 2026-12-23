@@ -1,13 +1,13 @@
 #pragma once
 
-#include <QString>
+#include <string>
 
 struct TagRatingWriteResult {
     bool ok = false;
-    QString error;
+    std::string error;
 };
 
 class TagRatingWriter final {
 public:
-    TagRatingWriteResult writeRating(const QString &path, int rating0To100) const;
+    TagRatingWriteResult writeRating(const std::string &path, int rating0To100) const;
 };

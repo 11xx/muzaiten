@@ -1,7 +1,9 @@
 #pragma once
-#include <QString>
+
+#include <string>
+#include <string_view>
 
 namespace PlainText {
 // Editor plain text uses spaces for no-break spaces and LF for paragraph separators.
-QString normalize(QString text);
+std::string normalize(std::string_view text);
 }

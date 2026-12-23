@@ -80,7 +80,7 @@ int main(int argc, char **argv)
         if (qEnvironmentVariableIsSet("MUZAITEN_SEMANTIC_FIXTURE_START_LATCH")) {
             hold(root, QStringLiteral("helper-release"));
         }
-        const auto invocation = FeatureProvider::invoke(app.applicationFilePath(), QStringLiteral("status"),
+        const auto invocation = FeatureProvider::invoke(app.applicationFilePath().toStdString(), "status",
                                                         {}, args.value(0) == QLatin1String("relay"),
                                                         [] { return false; }, 0);
         if (invocation.exitCode != 0) return invocation.exitCode;

@@ -1,7 +1,7 @@
 #include "extensions/ExtensionOutbox.h"
 
 #include "native/EventLoop.h"
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "native/Crypto.h"
 #include "native/Fs.h"
 #include "native/SqliteDb.h"

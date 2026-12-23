@@ -97,43 +97,43 @@ private slots:
         const StoreFile file2 = StoreFixtureFile::make(dbPath2);
         QString canonical;
         {
-            ScrobbleDeliveryStore first({file, QStringLiteral("gen-a"), false});
-            QVERIFY2(first.isOpen(), qPrintable(first.lastError()));
+            ScrobbleDeliveryStore first({file, "gen-a", false});
+            QVERIFY2(first.isOpen(), first.lastError().c_str());
             canonical = QFileInfo(dbPath).canonicalFilePath();
             QCOMPARE(countOpenFdsMatching(canonical), 1);
 
-            ScrobbleDeliveryStore second({file, QStringLiteral("gen-b"), false});
-            QVERIFY2(second.isOpen(), qPrintable(second.lastError()));
-            ScrobbleDeliveryStore third({file, ScrobbleDeliveryStore::legacyGeneration, true});
-            QVERIFY2(third.isOpen(), qPrintable(third.lastError()));
+            ScrobbleDeliveryStore second({file, "gen-b", false});
+            QVERIFY2(second.isOpen(), second.lastError().c_str());
+            ScrobbleDeliveryStore third({file, std::string(ScrobbleDeliveryStore::legacyGeneration), true});
+            QVERIFY2(third.isOpen(), third.lastError().c_str());
 
             // Sibling stores pointing at the same file on the same thread must
             // hold isolated SQLite transactions: a readUnsentBatch (BEGIN DEFERRED
             // + ROLLBACK) on `second` must neither collide with nor roll back an
             // open BEGIN IMMEDIATE write transaction on `first`.
-            QVERIFY2(first.beginBatch(), qPrintable(first.lastError()));
-            QVERIFY2(first.setMetaValue(QStringLiteral("k"), QStringLiteral("va")), qPrintable(first.lastError()));
+            QVERIFY2(first.beginBatch(), first.lastError().c_str());
+            QVERIFY2(first.setMetaValue("k", "va"), first.lastError().c_str());
             const auto unsent = second.readUnsentBatch(ListenHistoryStore::ListenBrainz, 10);
-            QVERIFY2(unsent.has_value(), unsent ? "" : qPrintable(unsent.error()));
-            QVERIFY2(first.commitBatch(), qPrintable(first.lastError()));
+            QVERIFY2(unsent.has_value(), unsent ? "" : unsent.error().c_str());
+            QVERIFY2(first.commitBatch(), first.lastError().c_str());
 
-            QVERIFY(second.setMetaValue(QStringLiteral("k"), QStringLiteral("vb")));
-            QCOMPARE(first.metaValue(QStringLiteral("k")), QStringLiteral("va"));
-            QCOMPARE(second.metaValue(QStringLiteral("k")), QStringLiteral("vb"));
+            QVERIFY(second.setMetaValue("k", "vb"));
+            QCOMPARE(first.metaValue("k"), std::string("va"));
+            QCOMPARE(second.metaValue("k"), std::string("vb"));
             first.releaseCacheMemory();
 
             // Heap allocation/reuse churn must never collide connection names
             // or evict a live handle for another path.
             for (int i = 0; i < 16; ++i) {
                 auto ephemeralA = std::make_unique<ScrobbleDeliveryStore>(
-                    ScrobbleDeliveryPath{file, QStringLiteral("gen-churn-a"), false});
+                    ScrobbleDeliveryPath{file, "gen-churn-a", false});
                 QVERIFY(ephemeralA->isOpen());
                 ephemeralA.reset();
                 auto ephemeralB = std::make_unique<ScrobbleDeliveryStore>(
-                    ScrobbleDeliveryPath{file2, QStringLiteral("gen-churn-b"), false});
+                    ScrobbleDeliveryPath{file2, "gen-churn-b", false});
                 QVERIFY(ephemeralB->isOpen());
-                QVERIFY(ephemeralB->setMetaValue(QStringLiteral("churn"), QString::number(i)));
-                QCOMPARE(first.metaValue(QStringLiteral("k")), QStringLiteral("va"));
+                QVERIFY(ephemeralB->setMetaValue("churn", std::to_string(i)));
+                QCOMPARE(first.metaValue("k"), std::string("va"));
             }
         }
         QCOMPARE(countOpenFdsMatching(canonical), 0);

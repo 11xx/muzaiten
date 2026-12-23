@@ -1,31 +1,34 @@
 #include "reco/WeightLearnerData.h"
 
-#include "db/SqlUtilQt.h"
+#include "db/SqlUtil.h"
 #include "native/Json.h"
 #include "native/SqliteDb.h"
-#include "reco/TrackScorer.h"
 #include "reco/RadioHistory.h"
-
-#include <QMap>
-#include <QSet>
+#include "reco/TrackScorer.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
 
 using muzaiten::native::Json;
 
-QVector<TrackScorer::Component> componentsFromJson(const QByteArray &json)
+std::vector<TrackScorer::Component> componentsFromJson(std::string_view json)
 {
-    QVector<TrackScorer::Component> components;
-    auto parsed = muzaiten::native::parseJson(
-        std::string_view(json.constData(), static_cast<std::size_t>(json.size())));
+    std::vector<TrackScorer::Component> components;
+    auto parsed = muzaiten::native::parseJson(json);
     if (!parsed || !parsed->is_array()) {
         return components;
     }
-    components.reserve(static_cast<qsizetype>(parsed->size()));
+    components.reserve(parsed->size());
     for (const Json &value : *parsed) {
         if (!value.is_object()) continue;
         const std::string name = muzaiten::native::getString(value, "name");
@@ -34,7 +37,7 @@ QVector<TrackScorer::Component> componentsFromJson(const QByteArray &json)
         if (name.empty() || !num.has_value()) {
             continue;
         }
-        components.push_back({QString::fromUtf8(name.data(), static_cast<qsizetype>(name.size())), *num});
+        components.push_back({name, *num});
     }
     return components;
 }
@@ -43,13 +46,14 @@ QVector<TrackScorer::Component> componentsFromJson(const QByteArray &json)
 
 namespace WeightLearnerData {
 
-bool isEarlySkip(const QString &outcome, qint64 playedMs, qint64 durationMs)
+bool isEarlySkip(std::string_view outcome, std::int64_t playedMs, std::int64_t durationMs)
 {
-    if (outcome != QLatin1String("skipped")) {
+    if (outcome != "skipped") {
         return false;
     }
-    const qint64 threshold = durationMs > 0 ? std::min(durationMs / 2, qint64(4 * 60 * 1000))
-                                           : qint64(4 * 60 * 1000);
+    const std::int64_t threshold = durationMs > 0
+        ? std::min(durationMs / 2, std::int64_t(4 * 60 * 1000))
+        : std::int64_t(4 * 60 * 1000);
     return playedMs < threshold;
 }
 
@@ -96,15 +100,15 @@ constexpr const char *kRemovalJoinSql =
 // vector: each component's contribution divided by the magnitude of the weight
 // that produced it, preserving negative signs on penalty components. Returns
 // false, counting the reason in `result`, when the row cannot feed the fit.
-bool appendSample(const QString &weightsJson,
-                  const QString &componentsJson,
+bool appendSample(std::string_view weightsJson,
+                  std::string_view componentsJson,
                   bool earlySkip,
                   double weight,
                   LoadResult &result)
 {
-    QString parseError;
-    const TrackScorer::Weights rowWeights = TrackScorer::weightsFromJson(weightsJson.toUtf8(), &parseError);
-    if (!parseError.isEmpty()) {
+    std::string parseError;
+    const TrackScorer::Weights rowWeights = TrackScorer::weightsFromJson(weightsJson, &parseError);
+    if (!parseError.empty()) {
         ++result.skippedInvalidWeights;
         return false;
     }
@@ -112,7 +116,7 @@ bool appendSample(const QString &weightsJson,
     WeightLearner::Sample sample;
     sample.earlySkip = earlySkip;
     sample.weight = weight;
-    const QVector<TrackScorer::Component> components = componentsFromJson(componentsJson.toUtf8());
+    const std::vector<TrackScorer::Component> components = componentsFromJson(componentsJson);
     for (const TrackScorer::Component &component : components) {
         double componentWeight = 0.0;
         if (!WeightLearner::componentWeight(rowWeights, component.name, &componentWeight)
@@ -121,10 +125,10 @@ bool appendSample(const QString &weightsJson,
         }
         const double signal = component.value / std::abs(componentWeight);
         if (std::isfinite(signal)) {
-            sample.features.insert(component.name, signal);
+            sample.features[component.name] = signal;
         }
     }
-    if (sample.features.isEmpty()) {
+    if (sample.features.empty()) {
         ++result.skippedNoSignals;
         return false;
     }
@@ -138,34 +142,36 @@ LoadResult loadSamples(const muzaiten::native::SqliteDb &history)
 {
     LoadResult result;
     if (!history.isOpen()) {
-        result.error = QStringLiteral("history database is not open");
+        result.error = "history database is not open";
         return result;
     }
 
     auto plays = history.prepare(kPlayJoinSql);
     if (!plays) {
-        result.error = SqlUtil::fromUtf8(plays.error());
+        result.error = plays.error();
         return result;
     }
     plays->bind(1, kJoinWindowSecs);
     while (true) {
         auto row = plays->step();
         if (!row) {
-            result.error = SqlUtil::fromUtf8(row.error());
+            result.error = row.error();
             return result;
         }
         if (!*row) break;
         const bool earlySkip = isEarlySkip(SqlUtil::columnString(*plays, 2),
                                            plays->columnInt64(3),
                                            plays->columnInt64(4));
-        if (appendSample(SqlUtil::columnString(*plays, 0), SqlUtil::columnString(*plays, 1), earlySkip, 1.0, result)) {
+        if (appendSample(SqlUtil::columnString(*plays, 0),
+                         SqlUtil::columnString(*plays, 1),
+                         earlySkip, 1.0, result)) {
             ++result.playSamples;
         }
     }
 
     auto removals = history.prepare(kRemovalJoinSql);
     if (!removals) {
-        result.error = SqlUtil::fromUtf8(removals.error());
+        result.error = removals.error();
         return result;
     }
     removals->bind(1, kJoinWindowSecs);
@@ -173,11 +179,13 @@ LoadResult loadSamples(const muzaiten::native::SqliteDb &history)
     while (true) {
         auto row = removals->step();
         if (!row) {
-            result.error = SqlUtil::fromUtf8(row.error());
+            result.error = row.error();
             return result;
         }
         if (!*row) break;
-        if (appendSample(SqlUtil::columnString(*removals, 0), SqlUtil::columnString(*removals, 1), true, kRemovalWeight, result)) {
+        if (appendSample(SqlUtil::columnString(*removals, 0),
+                         SqlUtil::columnString(*removals, 1),
+                         true, kRemovalWeight, result)) {
             ++result.removalSamples;
         }
     }
@@ -187,28 +195,28 @@ LoadResult loadSamples(const muzaiten::native::SqliteDb &history)
 LoadResult loadSamples(const muzaiten::domain::HistoryStore &history)
 {
     LoadResult result;
-    QHash<QString, QMap<qint64, bool>> plays;
-    QHash<QString, QSet<qint64>> removals;
+    std::unordered_map<std::string, std::map<std::int64_t, bool>> plays;
+    std::unordered_map<std::string, std::unordered_set<std::int64_t>> removals;
     const auto played = RadioHistory::visitPlays(history, [&](const RadioHistory::Play &event) {
-        if (event.source != QLatin1String("radio") || event.path.isEmpty()) return;
+        if (event.source != "radio" || event.path.empty()) return;
         auto &byStart = plays[event.path];
-        if (!byStart.contains(event.started))
-            byStart.insert(event.started, isEarlySkip(event.outcome, event.playedMs, event.durationMs));
+        if (!byStart.contains(event.started)) {
+            byStart.emplace(event.started, isEarlySkip(event.outcome, event.playedMs, event.durationMs));
+        }
     });
     const auto removed = RadioHistory::visitRuntime(history, "org.muzaiten.queue-removal/1", [&](const Json &row) {
         if (!muzaiten::native::getBool(row, "was_radio_pick", false)
             || !muzaiten::native::getBool(row, "was_unheard", false)) return;
         const Json *track = muzaiten::native::getObject(row, "track");
         if (!track) return;
-        const std::string pathStr = muzaiten::native::getString(*track, "path");
-        if (!pathStr.empty()) {
-            const QString path = QString::fromUtf8(pathStr.data(), static_cast<qsizetype>(pathStr.size()));
+        const std::string path = muzaiten::native::getString(*track, "path");
+        if (!path.empty()) {
             removals[path].insert(muzaiten::native::getInt64(row, "occurred_at", 0));
         }
     });
     for (const auto *read : {&played, &removed}) {
         if (!*read) {
-            result.error = QString::fromStdString(read->error().detail);
+            result.error = read->error().detail;
             return result;
         }
     }
@@ -217,7 +225,7 @@ LoadResult loadSamples(const muzaiten::domain::HistoryStore &history)
         picks.push_back(row);
     });
     if (!picked) {
-        result.error = QString::fromStdString(picked.error().detail);
+        result.error = picked.error().detail;
         return result;
     }
     const auto stamp = [](const Json &row) { return muzaiten::native::getInt64(row, "occurred_at", 0); };
@@ -228,30 +236,35 @@ LoadResult loadSamples(const muzaiten::domain::HistoryStore &history)
         const Json *cArr = muzaiten::native::getArray(row, "components");
         const std::string wStr = muzaiten::native::dumpJson(wObj ? *wObj : Json::object());
         const std::string cStr = muzaiten::native::dumpJson(cArr ? *cArr : Json::array());
-        return appendSample(
-            QString::fromUtf8(wStr.data(), static_cast<qsizetype>(wStr.size())),
-            QString::fromUtf8(cStr.data(), static_cast<qsizetype>(cStr.size())),
-            early, weight, result);
+        return appendSample(wStr, cStr, early, weight, result);
     };
     for (const auto &pick : picks) {
         const Json *track = muzaiten::native::getObject(pick, "track");
-        const std::string pathStr = track ? muzaiten::native::getString(*track, "path") : std::string{};
-        if (pathStr.empty()) continue;
-        const QString path = QString::fromUtf8(pathStr.data(), static_cast<qsizetype>(pathStr.size()));
+        const std::string path = track ? muzaiten::native::getString(*track, "path") : std::string{};
+        if (path.empty()) continue;
         const auto lower = stamp(pick);
-        const auto inWindow = [&](qint64 at) {
-            return at >= lower && static_cast<quint64>(at) - static_cast<quint64>(lower) <= kJoinWindowSecs;
+        const auto inWindow = [&](std::int64_t at) {
+            return at >= lower && static_cast<std::uint64_t>(at) - static_cast<std::uint64_t>(lower) <= kJoinWindowSecs;
         };
-        const auto &byStart = std::as_const(plays)[path];
-        const auto play = byStart.lowerBound(lower);
-        if (play != byStart.cend() && inWindow(play.key())) {
-            if (sample(pick, play.value(), 1.0)) ++result.playSamples;
-        } else if (std::ranges::any_of(std::as_const(removals)[path], inWindow)) {
-            unheard.push_back(pick);
+        const auto pit = plays.find(path);
+        bool matchedPlay = false;
+        if (pit != plays.end()) {
+            const auto play = pit->second.lower_bound(lower);
+            if (play != pit->second.end() && inWindow(play->first)) {
+                matchedPlay = true;
+                if (sample(pick, play->second, 1.0)) ++result.playSamples;
+            }
+        }
+        if (!matchedPlay) {
+            const auto rit = removals.find(path);
+            if (rit != removals.end() && std::ranges::any_of(rit->second, inWindow)) {
+                unheard.push_back(pick);
+            }
         }
     }
-    for (const auto &pick : unheard)
+    for (const auto &pick : unheard) {
         if (sample(pick, true, kRemovalWeight)) ++result.removalSamples;
+    }
     return result;
 }
 
@@ -268,7 +281,7 @@ LoadResult loadSamplesFromFile(const StoreFile &file)
     opts.busyTimeoutMs = 5000;
     auto opened = muzaiten::native::SqliteDb::open(std::filesystem::path(path), opts);
     if (!opened) {
-        result.error = SqlUtil::fromUtf8(opened.error());
+        result.error = opened.error();
         return result;
     }
     result = loadSamples(*opened);

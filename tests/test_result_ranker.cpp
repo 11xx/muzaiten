@@ -11,18 +11,18 @@ static SearchRecord makeRec(const QString &title, const QString &codec, int samp
                             int bitrate, const QString &path = {}, const QString &artist = {})
 {
     SearchRecord r;
-    r.title = title;
-    r.codec = codec;
+    r.title = title.toStdString();
+    r.codec = codec.toStdString();
     r.sampleRateHz = sampleRate;
     r.bitrateKbps = bitrate;
     r.channels = 2;
-    r.artistName = artist;
-    r.albumArtistName = artist;
-    r.path = path;
-    r.normTitle = title.toLower();
-    r.normArtist = artist.toLower();
-    r.normAlbumArtist = artist.toLower();
-    r.normPath = path.toLower();
+    r.artistName = artist.toStdString();
+    r.albumArtistName = artist.toStdString();
+    r.path = path.toStdString();
+    r.normTitle = title.toLower().toStdString();
+    r.normArtist = artist.toLower().toStdString();
+    r.normAlbumArtist = artist.toLower().toStdString();
+    r.normPath = path.toLower().toStdString();
     return r;
 }
 
@@ -38,7 +38,7 @@ static RankRule rule(RankKind kind, MusicSort::SortDirection dir = MusicSort::So
                      MusicSort::SortField field = MusicSort::SortField::AlbumArtist,
                      const QString &param = {})
 {
-    return RankRule{kind, field, param, dir, true};
+    return RankRule{kind, field, param.toStdString(), dir, true};
 }
 
 class TestResultRanker : public QObject {
@@ -59,44 +59,44 @@ private slots:
     void relevancePrimaryQualityTiebreak()
     {
         // Same relevance; quality should decide. Default order: Relevance, Quality.
-        QVector<ScoredResult> results = {
+        std::vector<ScoredResult> results = {
             sr(makeRec("Song A", "mp3", 44100, 320), 100),
             sr(makeRec("Song B", "flac", 96000, 0), 100),
         };
         RankConfig cfg;
         cfg.rules = {rule(RankKind::Relevance), rule(RankKind::AudioQuality)};
         ResultRanker(cfg).sort(results);
-        QCOMPARE(results[0].rec.title, QStringLiteral("Song B")); // hi-res first on the tie
+        QCOMPARE(results[0].rec.title, std::string("Song B")); // hi-res first on the tie
     }
 
     void relevanceStillWinsWhenAbove()
     {
         // Different relevance with Relevance on top: relevance order preserved.
-        QVector<ScoredResult> results = {
+        std::vector<ScoredResult> results = {
             sr(makeRec("Low rel hi-res", "flac", 96000, 0), 50),
             sr(makeRec("High rel lossy", "mp3", 44100, 128), 500),
         };
         RankConfig cfg;
         cfg.rules = {rule(RankKind::Relevance), rule(RankKind::AudioQuality)};
         ResultRanker(cfg).sort(results);
-        QCOMPARE(results[0].rec.title, QStringLiteral("High rel lossy"));
+        QCOMPARE(results[0].rec.title, std::string("High rel lossy"));
     }
 
     void qualityAboveRelevanceReorders()
     {
-        QVector<ScoredResult> results = {
+        std::vector<ScoredResult> results = {
             sr(makeRec("Low rel hi-res", "flac", 96000, 0), 50),
             sr(makeRec("High rel lossy", "mp3", 44100, 128), 500),
         };
         RankConfig cfg;
         cfg.rules = {rule(RankKind::AudioQuality), rule(RankKind::Relevance)};
         ResultRanker(cfg).sort(results);
-        QCOMPARE(results[0].rec.title, QStringLiteral("Low rel hi-res"));
+        QCOMPARE(results[0].rec.title, std::string("Low rel hi-res"));
     }
 
     void preferredDirectoryBoost()
     {
-        QVector<ScoredResult> results = {
+        std::vector<ScoredResult> results = {
             sr(makeRec("Outside", "flac", 96000, 0, QStringLiteral("/gak/other/a.flac")), 100),
             sr(makeRec("SiblingPrefix", "flac", 96000, 0, QStringLiteral("/gak/fav-extra/c.flac")), 100),
             sr(makeRec("Inside",  "mp3",  44100, 128, QStringLiteral("/gak/fav/b.mp3")), 100),
@@ -105,14 +105,14 @@ private slots:
         cfg.rules = {rule(RankKind::PreferredDirectory, MusicSort::SortDirection::Descending,
                           MusicSort::SortField::AlbumArtist, QStringLiteral("/gak/fav"))};
         ResultRanker(cfg).sort(results);
-        QCOMPARE(results[0].rec.title, QStringLiteral("Inside"));
-        QCOMPARE(results[1].rec.title, QStringLiteral("Outside"));
-        QCOMPARE(results[2].rec.title, QStringLiteral("SiblingPrefix"));
+        QCOMPARE(results[0].rec.title, std::string("Inside"));
+        QCOMPARE(results[1].rec.title, std::string("Outside"));
+        QCOMPARE(results[2].rec.title, std::string("SiblingPrefix"));
     }
 
     void musicFieldArtistSort()
     {
-        QVector<ScoredResult> results = {
+        std::vector<ScoredResult> results = {
             sr(makeRec("t1", "flac", 44100, 0, {}, QStringLiteral("Zappa")), 100),
             sr(makeRec("t2", "flac", 44100, 0, {}, QStringLiteral("Adele")), 100),
         };
@@ -120,18 +120,18 @@ private slots:
         cfg.rules = {rule(RankKind::MusicField, MusicSort::SortDirection::Ascending,
                           MusicSort::SortField::Artist)};
         ResultRanker(cfg).sort(results);
-        QCOMPARE(results[0].rec.artistName, QStringLiteral("Adele")); // A before Z ascending
+        QCOMPARE(results[0].rec.artistName, std::string("Adele")); // A before Z ascending
     }
 
     void emptyRulesKeepsRelevanceOrder()
     {
-        QVector<ScoredResult> results = {
+        std::vector<ScoredResult> results = {
             sr(makeRec("First", "mp3", 44100, 128), 500),
             sr(makeRec("Second", "flac", 96000, 0), 50),
         };
         RankConfig cfg; // no rules
         ResultRanker(cfg).sort(results);
-        QCOMPARE(results[0].rec.title, QStringLiteral("First"));
+        QCOMPARE(results[0].rec.title, std::string("First"));
     }
 };
 

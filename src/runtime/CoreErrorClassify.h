@@ -2,13 +2,16 @@
 
 #include "core/AsyncResult.h"
 #include "domain/CoreStore.h"
+#include "native/Utf8.h"
+
+#include <string>
 
 namespace Async {
 
-inline Error errorFromCore(const muzaiten::domain::CoreError &coreError, const QString &operation = {})
+inline Error errorFromCore(const muzaiten::domain::CoreError &coreError, const std::string &operation = {})
 {
     using muzaiten::domain::CoreErrorCode;
-    const QString detail = QString::fromStdString(coreError.detail).trimmed();
+    const std::string detail = muzaiten::native::trimUnicode(coreError.detail);
     Error error;
     error.message = detail;
     error.operation = operation;
@@ -16,7 +19,7 @@ inline Error errorFromCore(const muzaiten::domain::CoreError &coreError, const Q
     switch (coreError.code) {
     case CoreErrorCode::Busy:
         error.kind = ErrorKind::Busy;
-        error.resourceKind = QStringLiteral("lock");
+        error.resourceKind = "lock";
         break;
     case CoreErrorCode::Cancelled:
         error.kind = ErrorKind::Cancelled;
@@ -27,7 +30,7 @@ inline Error errorFromCore(const muzaiten::domain::CoreError &coreError, const Q
             error = classified;
         } else {
             error.kind = ErrorKind::BudgetRefused;
-            error.resourceKind = QStringLiteral("budget");
+            error.resourceKind = "budget";
         }
         break;
     }
@@ -37,7 +40,7 @@ inline Error errorFromCore(const muzaiten::domain::CoreError &coreError, const Q
     case CoreErrorCode::RecoveryRequired:
     case CoreErrorCode::InvalidAncestry:
         error.kind = ErrorKind::MalformedData;
-        error.resourceKind = QStringLiteral("schema");
+        error.resourceKind = "schema";
         break;
     case CoreErrorCode::Storage:
     case CoreErrorCode::Unopened:
@@ -52,7 +55,7 @@ inline Error errorFromCore(const muzaiten::domain::CoreError &coreError, const Q
     }
 
     error.code = errorKindCode(error.kind);
-    if (error.message.isEmpty()) {
+    if (error.message.empty()) {
         error.message = errorKindLabel(error.kind);
     }
     return error;

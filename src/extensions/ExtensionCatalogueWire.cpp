@@ -1,5 +1,5 @@
 #include "extensions/ExtensionCatalogueWire.h"
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "core/MediaRef.h"
 #include "extensions/CatalogueObservation.h"
 #include "extensions/ServiceRouting.h"
@@ -208,23 +208,26 @@ const Subject *subject(QStringView name)
 
 bool compatible(const Reference &ref, SubjectKind kind)
 {
-    if (ref.item == "release-group"_L1) return kind == SubjectKind::ReleaseGroup;
-    const auto *wellKnown = subject(ref.item);
+    if (ref.item == "release-group") return kind == SubjectKind::ReleaseGroup;
+    const auto *wellKnown = subject(QString::fromStdString(ref.item));
     return !wellKnown || wellKnown->kind == kind;
 }
 
 bool compatibleListingItem(const Reference &ref)
 {
-    if (ref.item == "release-group"_L1) return false;
-    const auto *wellKnown = subject(ref.item);
+    if (ref.item == "release-group") return false;
+    const auto *wellKnown = subject(QString::fromStdString(ref.item));
     return !wellKnown || wellKnown->kind == SubjectKind::Track || wellKnown->kind == SubjectKind::Recording;
 }
 
 bool validRef(const Reference &ref)
 {
-    return safeText(ref.service, tokenBytes) && matchesServicePattern(ref.service)
-        && safeText(ref.item, tokenBytes) && matchesItemPattern(ref.item)
-        && !ref.key.isEmpty() && safeText(ref.key, keyBytes);
+    const QString service = QString::fromStdString(ref.service);
+    const QString item = QString::fromStdString(ref.item);
+    const QString key = QString::fromStdString(ref.key);
+    return safeText(service, tokenBytes) && matchesServicePattern(service)
+        && safeText(item, tokenBytes) && matchesItemPattern(item)
+        && !key.isEmpty() && safeText(key, keyBytes);
 }
 
 bool shallow(const Json &value, int remaining)
@@ -341,6 +344,14 @@ private:
         return val && text(*val, out, limit);
     }
 
+    bool fieldStdText(const Json &obj, std::string_view key, std::string &out, qsizetype limit = textBytes)
+    {
+        QString tmp;
+        if (!fieldText(obj, key, tmp, limit)) return false;
+        out = tmp.toStdString();
+        return true;
+    }
+
     static bool number(const Json &value, quint64 &out)
     {
         const auto integer = muzaiten::native::getInt64(value);
@@ -388,18 +399,18 @@ private:
         if (!value.is_object()) return false;
         const size_t expectedSize = 3u + (scoped && value.contains("scope") ? 1u : 0u);
         return value.size() == expectedSize
-            && fieldText(value, "service", ref.service, tokenBytes)
-            && fieldText(value, "item", ref.item, tokenBytes)
-            && fieldText(value, "key", ref.key, keyBytes) && validRef(ref);
+            && fieldStdText(value, "service", ref.service, tokenBytes)
+            && fieldStdText(value, "item", ref.item, tokenBytes)
+            && fieldStdText(value, "key", ref.key, keyBytes) && validRef(ref);
     }
 
     bool readListing(const Json &value, SubjectKind subjectKind, ReportedScope inherited, Listing &out)
     {
         if (subjectKind != SubjectKind::Track && subjectKind != SubjectKind::Recording) return false;
         if (!value.is_object() || !charge(sizeof(Listing))) return false;
-        if (!fieldText(value, "service", out.source.ref.service, tokenBytes)
-            || !fieldText(value, "item", out.source.ref.item, tokenBytes)
-            || !fieldText(value, "key", out.source.ref.key, keyBytes)
+        if (!fieldStdText(value, "service", out.source.ref.service, tokenBytes)
+            || !fieldStdText(value, "item", out.source.ref.item, tokenBytes)
+            || !fieldStdText(value, "key", out.source.ref.key, keyBytes)
             || !validRef(out.source.ref) || !compatibleListingItem(out.source.ref))
             return false;
         const Json *scope = jsonqt::findField(value, "scope");
@@ -935,10 +946,10 @@ void Pagination::seedQueue(const Json &items, const ExtensionServiceItem &playab
         if (!entry.is_object()) return;
         const Json *keyVal = jsonqt::findField(entry, "occurrence_key");
         const Json *serviceVal = jsonqt::findField(entry, "service");
-        Reference ref{playable.service, playable.item, jsonqt::qstr(entry, "item")};
+        Reference ref{playable.service, playable.item, muzaiten::native::getString(entry, "item")};
         const QString keyStr = keyVal ? jsonqt::qstrVal(*keyVal) : QString{};
         if (!validRef(ref)
-            || (serviceVal && (!serviceVal->is_string() || jsonqt::qstrVal(*serviceVal) != ref.service))
+            || (serviceVal && (!serviceVal->is_string() || serviceVal->get_ref<const std::string &>() != ref.service))
             || (keyVal && (!keyVal->is_string() || keyStr.isEmpty() || !safeText(keyStr, keyBytes)
                            || keys.contains(keyStr)))) return;
         if (keyVal && keyVal->is_string()) keys.insert(keyStr, ref);
@@ -1045,19 +1056,25 @@ std::optional<Track> projectTrackFromItem(
         return std::nullopt;
     if (requireDeliverable && !item.isDeliverable())
         return std::nullopt;
-    const QString deliveryKey = item.listing ? item.listing->source.ref.key : item.source.ref.key;
-    if (deliveryKey.isEmpty())
+    const std::string extIdStd = extensionId.toStdString();
+    const std::string connIdStd = connectionId.toStdString();
+    const std::string deliveryKey = item.listing ? item.listing->source.ref.key : item.source.ref.key;
+    if (deliveryKey.empty())
         return std::nullopt;
-    const QString uri = MediaRef{extensionId, deliveryKey}.toUri();
-    if (uri.isEmpty())
+    const std::string uri = MediaRef{extIdStd, deliveryKey}.toUri();
+    if (uri.empty())
         return std::nullopt;
 
     Track track;
     track.path = uri;
-    const QStringList declaredServices = routing ? routing->declaredServices(extensionId) : QStringList{};
+    QStringList declaredServices;
+    if (routing) {
+        for (const auto &svc : routing->declaredServices(extIdStd))
+            declaredServices.append(QString::fromStdString(svc));
+    }
     const bool publicListing = routing
         && item.listing
-        && isEffectivePublicCatalogueSource(*routing, extensionId, item.source, item.listing->source.ref.service)
+        && isEffectivePublicCatalogueSource(*routing, extIdStd, item.source, item.listing->source.ref.service)
         && isPublicCatalogueListing(declaredServices, item);
     if (publicListing) {
         track.extensionListing = TrackListingIdentity{
@@ -1068,27 +1085,27 @@ std::optional<Track> projectTrackFromItem(
             .instance = {},
             .accountScoped = false,
         };
-    } else if (!connectionId.isEmpty() && connectionId != extensionOwnerAccountToken) {
-        track.extensionConnectionId = connectionId;
+    } else if (!connIdStd.empty() && connIdStd != extensionOwnerAccountToken) {
+        track.extensionConnectionId = connIdStd;
     }
 
     if (const auto *title = std::get_if<QString>(&item.fields.title))
-        track.title = *title;
-    if (track.title.isEmpty()) {
+        track.title = title->toStdString();
+    if (track.title.empty()) {
         if (const auto *name = std::get_if<QString>(&item.fields.name))
-            track.title = *name;
+            track.title = name->toStdString();
     }
-    TrackEntityReferences entities{extensionId, {}, {}, {}};
+    TrackEntityReferences entities{extIdStd, {}, {}, {}};
     if (const auto *credits = std::get_if<QVector<Credit>>(&item.fields.credits)) {
         for (const auto &credit : *credits) {
-            track.artistName += credit.name + credit.join.value_or(QString());
+            track.artistName += credit.name.toStdString() + (credit.join ? credit.join->toStdString() : std::string{});
             if (credit.artist && Wire::validRef(credit.artist->ref)
                 && (!publicListing || (routing
-                    && isEffectivePublicCatalogueSource(*routing, extensionId, *credit.artist)
+                    && isEffectivePublicCatalogueSource(*routing, extIdStd, *credit.artist)
                     && isPublicCatalogueArtist(declaredServices, *credit.artist)))) {
-                entities.artists.append(credit.artist->ref);
-                entities.artistNames.append(credit.name);
-                if (track.extensionArtistKey.isEmpty() && !credit.artist->ref.key.startsWith("name-"_L1))
+                entities.artists.push_back(credit.artist->ref);
+                entities.artistNames.push_back(credit.name.toStdString());
+                if (track.extensionArtistKey.empty() && !credit.artist->ref.key.starts_with("name-"))
                     track.extensionArtistKey = credit.artist->ref.key;
             }
         }
@@ -1099,8 +1116,8 @@ std::optional<Track> projectTrackFromItem(
                 continue;
             const auto normalized = muzaiten::musicdata::normalizeIdentifier(raw.toStdString(), false);
             if (normalized && normalized->starts_with("isrc:")) {
-                const QString code = QString::fromStdString(normalized->substr(5));
-                if (!code.isEmpty() && code.size() <= 32 && !code.contains(QLatin1String("://"))) {
+                const std::string code = normalized->substr(5);
+                if (!code.empty() && code.size() <= 32 && code.find("://") == std::string::npos) {
                     track.isrc = code;
                     break;
                 }
@@ -1108,11 +1125,11 @@ std::optional<Track> projectTrackFromItem(
         }
     }
     if (item.release) {
-        track.albumTitle = item.release->title;
-        if (item.release->ref && !item.release->ref->key.isEmpty()) {
+        track.albumTitle = item.release->title.toStdString();
+        if (item.release->ref && !item.release->ref->key.empty()) {
             const bool allowAlbumKey = !publicListing
                 || (routing
-                    && effectiveExtensionScope(*routing, extensionId, ReportedScope::Public, *item.release->ref)
+                    && effectiveExtensionScope(*routing, extIdStd, ReportedScope::Public, *item.release->ref)
                         == ObservationScope::Public);
             if (allowAlbumKey && Wire::validRef(*item.release->ref)) {
                 entities.release = item.release->ref;
@@ -1120,18 +1137,18 @@ std::optional<Track> projectTrackFromItem(
             }
         }
     }
-    if (!entities.artists.isEmpty() || entities.release)
+    if (!entities.artists.empty() || entities.release)
         track.extensionEntities = std::move(entities);
     if (item.trackNumber) track.trackNumber = *item.trackNumber;
     if (item.discNumber) track.discNumber = *item.discNumber;
-    if (!item.likeStatus.isEmpty()) track.extensionLikeStatus = item.likeStatus;
-    if (const auto *released = std::get_if<QString>(&item.fields.released)) track.date = *released;
+    if (!item.likeStatus.isEmpty()) track.extensionLikeStatus = item.likeStatus.toStdString();
+    if (const auto *released = std::get_if<QString>(&item.fields.released)) track.date = released->toStdString();
     if (const auto *duration = std::get_if<quint64>(&item.fields.durationMs))
-        track.durationMs = static_cast<qint64>(*duration);
+        track.durationMs = static_cast<std::int64_t>(*duration);
     if (item.artwork) {
-        track.extensionArtworkRef = item.artwork->ref;
+        track.extensionArtworkRef = item.artwork->ref.toStdString();
         if (item.artwork->sha256)
-            track.extensionArtworkSha256 = QString::fromLatin1(item.artwork->sha256->toHex());
+            track.extensionArtworkSha256 = item.artwork->sha256->toHex().toStdString();
         track.extensionArtworkWidth = item.artwork->width.value_or(0);
         track.extensionArtworkHeight = item.artwork->height.value_or(0);
         track.extensionArtworkProvisional = item.artwork->provisional;

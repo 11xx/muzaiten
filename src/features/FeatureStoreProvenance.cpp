@@ -1,16 +1,18 @@
 #include "features/FeatureStoreProvenance.h"
 
-#include "db/SqlUtilQt.h"
+#include "db/SqlUtil.h"
 #include "features/AnalysisSource.h"
 #include "features/FeatureStoreLock.h"
 #include "indexer/DspVersion.h"
 #include "native/SqliteDb.h"
 
-#include <QHash>
-#include <QSet>
-
+#include <charconv>
 #include <filesystem>
+#include <string>
+#include <string_view>
 #include <system_error>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace FeatureStoreProvenance {
 namespace {
@@ -19,7 +21,7 @@ using muzaiten::native::SqliteDb;
 using muzaiten::native::SqliteOpenOptions;
 using muzaiten::native::SqliteTransaction;
 
-std::expected<SqliteDb, std::string> openDb(const QString &path, bool readOnly)
+std::expected<SqliteDb, std::string> openDb(const std::string &path, bool readOnly)
 {
     SqliteOpenOptions opts;
     opts.readOnly = readOnly;
@@ -28,10 +30,10 @@ std::expected<SqliteDb, std::string> openDb(const QString &path, bool readOnly)
     opts.foreignKeys = false;
     opts.synchronousNormal = false;
     opts.busyTimeoutMs = readOnly ? 1500 : 5000;
-    return SqliteDb::open(SqlUtil::fsPath(path), opts);
+    return SqliteDb::open(std::filesystem::path(path), opts);
 }
 
-QString metaValue(const SqliteDb &db, const char *key)
+std::string metaValue(const SqliteDb &db, const char *key)
 {
     auto stmt = db.prepare("SELECT value FROM meta WHERE key = ?;");
     if (!stmt) return {};
@@ -41,13 +43,20 @@ QString metaValue(const SqliteDb &db, const char *key)
     return SqlUtil::columnString(*stmt, 0);
 }
 
-qint64 scalarCount(const SqliteDb &db, std::string_view sql)
+std::int64_t scalarCount(const SqliteDb &db, std::string_view sql)
 {
     auto stmt = db.prepare(sql);
     if (!stmt) return 0;
     auto row = stmt->step();
     if (!row || !*row) return 0;
     return stmt->columnInt64(0);
+}
+
+int parseIntOrZero(std::string_view sv)
+{
+    int value = 0;
+    const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), value);
+    return (ec == std::errc{} && ptr == sv.data() + sv.size()) ? value : 0;
 }
 
 enum class Eligibility {
@@ -62,14 +71,14 @@ Eligibility inspectEligibility(const SqliteDb &db)
     if (!db.hasTable("meta") || !db.hasTable("files")) {
         return Eligibility::NotNeeded;
     }
-    const int schema = metaValue(db, "schema_version").toInt();
+    const int schema = parseIntOrZero(metaValue(db, "schema_version"));
     if (schema < 5) {
         return Eligibility::NotNeeded;
     }
-    if (metaValue(db, "provenance_native") == QLatin1String("1")) {
+    if (metaValue(db, "provenance_native") == "1") {
         return Eligibility::NativeStore;
     }
-    if (metaValue(db, "provenance_backfill_v1") == QLatin1String("1")) {
+    if (metaValue(db, "provenance_backfill_v1") == "1") {
         return Eligibility::AlreadyBackfilled;
     }
     if (db.hasTable("analysis_file_sources")
@@ -82,11 +91,11 @@ Eligibility inspectEligibility(const SqliteDb &db)
     return Eligibility::Eligible;
 }
 
-bool execSql(SqliteDb &db, std::string_view sql, QString *errorOut)
+bool execSql(SqliteDb &db, std::string_view sql, std::string *errorOut)
 {
     auto res = db.exec(sql);
     if (!res) {
-        if (errorOut) *errorOut = SqlUtil::fromUtf8(res.error());
+        if (errorOut) *errorOut = res.error();
         return false;
     }
     return true;
@@ -94,10 +103,10 @@ bool execSql(SqliteDb &db, std::string_view sql, QString *errorOut)
 
 } // namespace
 
-bool needsBackfill(const QString &featuresPath)
+bool needsBackfill(const std::string &featuresPath)
 {
     std::error_code ec;
-    if (featuresPath.isEmpty() || !std::filesystem::exists(SqlUtil::fsPath(featuresPath), ec)) return false;
+    if (featuresPath.empty() || !std::filesystem::exists(std::filesystem::path(featuresPath), ec)) return false;
     auto opened = openDb(featuresPath, /*readOnly=*/true);
     if (!opened) return false;
     (void)opened->exec("PRAGMA query_only=ON;");
@@ -105,15 +114,15 @@ bool needsBackfill(const QString &featuresPath)
     return inspectEligibility(*opened) == Eligibility::Eligible;
 }
 
-BackfillResult backfill(const QString &featuresPath, const QList<WitnessEntry> &witnesses)
+BackfillResult backfill(const std::string &featuresPath, const std::vector<WitnessEntry> &witnesses)
 {
     BackfillResult result;
     std::error_code ec;
-    if (featuresPath.isEmpty() || !std::filesystem::exists(SqlUtil::fsPath(featuresPath), ec)) return result;
+    if (featuresPath.empty() || !std::filesystem::exists(std::filesystem::path(featuresPath), ec)) return result;
 
-    const QString lockFile = FeatureStoreLock::lockPath(featuresPath);
-    if (lockFile.isEmpty()) {
-        result.error = QStringLiteral("Could not resolve feature store lock path");
+    const std::string lockFile = FeatureStoreLock::lockPath(featuresPath);
+    if (lockFile.empty()) {
+        result.error = "Could not resolve feature store lock path";
         return result;
     }
     FeatureStoreLock::FileLock lock(lockFile);
@@ -124,7 +133,7 @@ BackfillResult backfill(const QString &featuresPath, const QList<WitnessEntry> &
 
     auto opened = openDb(featuresPath, /*readOnly=*/false);
     if (!opened) {
-        result.error = SqlUtil::fromUtf8(opened.error());
+        result.error = opened.error();
         return result;
     }
     SqliteDb &db = *opened;
@@ -147,17 +156,17 @@ BackfillResult backfill(const QString &featuresPath, const QList<WitnessEntry> &
 
     result.attempted = true;
 
-    QHash<QString, ScanReadWitness> byPath;
+    std::unordered_map<std::string, ScanReadWitness> byPath;
     byPath.reserve(witnesses.size());
     for (const WitnessEntry &entry : witnesses) {
-        if (!entry.path.isEmpty()) {
-            byPath.insert(entry.path, entry.witness);
+        if (!entry.path.empty()) {
+            byPath[entry.path] = entry.witness;
         }
     }
 
     auto tx = SqliteTransaction::begin(db, SqliteTransaction::Mode::Deferred);
     if (!tx) {
-        result.error = SqlUtil::fromUtf8(tx.error());
+        result.error = tx.error();
         return result;
     }
 
@@ -191,7 +200,7 @@ BackfillResult backfill(const QString &featuresPath, const QList<WitnessEntry> &
     }
 
     // Load fresh per-file scalars set if file_features exists.
-    QSet<QString> freshFileFeatures;
+    std::unordered_set<std::string> freshFileFeatures;
     if (db.hasTable("file_features")) {
         if (auto ff = db.prepare("SELECT path FROM file_features WHERE version = ? AND extractor = 'muzaiten-dsp';")) {
             ff->bind(1, std::string_view(Dsp::kDspVersion));
@@ -203,7 +212,7 @@ BackfillResult backfill(const QString &featuresPath, const QList<WitnessEntry> &
     }
 
     // Load fresh group features set.
-    QSet<qint64> freshGroupFeatures;
+    std::unordered_set<std::int64_t> freshGroupFeatures;
     if (db.hasTable("features")) {
         if (auto gf = db.prepare("SELECT content_group_id FROM features WHERE version = ? AND extractor = 'muzaiten-dsp';")) {
             gf->bind(1, std::string_view(Dsp::kDspVersion));
@@ -215,45 +224,45 @@ BackfillResult backfill(const QString &featuresPath, const QList<WitnessEntry> &
     }
 
     // Track each group's MIN(path) representative and matched version.
-    QHash<qint64, QString> groupRepPath;
-    QHash<QString, QString> matchedVersionByPath;
+    std::unordered_map<std::int64_t, std::string> groupRepPath;
+    std::unordered_map<std::string, std::string> matchedVersionByPath;
     auto insertSource = db.prepare(
         "INSERT OR REPLACE INTO analysis_file_sources(path, file_version, content_key, scalar_version)"
         " VALUES(?, ?, NULL, ?);");
     if (!insertSource) {
-        result.error = SqlUtil::fromUtf8(insertSource.error());
+        result.error = insertSource.error();
         return rollback();
     }
 
     auto scanFiles = db.prepare(
         "SELECT path, mtime, size, content_group_id FROM files WHERE status = 'ok' ORDER BY path;");
     if (!scanFiles) {
-        result.error = SqlUtil::fromUtf8(scanFiles.error());
+        result.error = scanFiles.error();
         return rollback();
     }
     const std::string_view expectedDsp(Dsp::kDspVersion);
     while (true) {
         auto row = scanFiles->step();
         if (!row) {
-            result.error = SqlUtil::fromUtf8(row.error());
+            result.error = row.error();
             return rollback();
         }
         if (!*row) break;
-        const QString path = SqlUtil::columnString(*scanFiles, 0);
-        const qint64 mtime = scanFiles->columnInt64(1);
-        const qint64 size = scanFiles->columnInt64(2);
+        const std::string path = SqlUtil::columnString(*scanFiles, 0);
+        const std::int64_t mtime = scanFiles->columnInt64(1);
+        const std::int64_t size = scanFiles->columnInt64(2);
         const bool hasGroup = !scanFiles->columnIsNull(3);
-        const qint64 groupId = hasGroup ? scanFiles->columnInt64(3) : -1;
+        const std::int64_t groupId = hasGroup ? scanFiles->columnInt64(3) : -1;
         if (hasGroup && !groupRepPath.contains(groupId)) {
             // Query is ORDER BY path, so the first ok row per group is MIN(path).
-            groupRepPath.insert(groupId, path);
+            groupRepPath[groupId] = path;
         }
-        const auto it = byPath.constFind(path);
-        if (it == byPath.cend()) continue;
-        const ScanReadWitness &witness = it.value();
+        const auto it = byPath.find(path);
+        if (it == byPath.end()) continue;
+        const ScanReadWitness &witness = it->second;
         if (witness.signature.size != size || witness.signature.mtimeSeconds != mtime) continue;
 
-        const QString version = AnalysisSource::version(witness);
+        const std::string version = AnalysisSource::version(witness);
         const bool hasFileScalar = freshFileFeatures.contains(path);
         insertSource->resetAndClear();
         SqlUtil::bindText(*insertSource, 1, path);
@@ -264,10 +273,10 @@ BackfillResult backfill(const QString &featuresPath, const QList<WitnessEntry> &
             insertSource->bindNull(3);
         }
         if (auto res = insertSource->exec(); !res) {
-            result.error = SqlUtil::fromUtf8(res.error());
+            result.error = res.error();
             return rollback();
         }
-        matchedVersionByPath.insert(path, version);
+        matchedVersionByPath[path] = version;
         ++result.matchedFiles;
         if (hasFileScalar) ++result.matchedScalars;
     }
@@ -276,26 +285,24 @@ BackfillResult backfill(const QString &featuresPath, const QList<WitnessEntry> &
 
     // Backfill analysis_scalar_adoptions for groups whose representative matched
     // and whose group features row is fresh but lacks a matching file_features row.
-    if (!freshGroupFeatures.isEmpty()) {
+    if (!freshGroupFeatures.empty()) {
         auto insertAdoption = db.prepare(
             "INSERT OR REPLACE INTO analysis_scalar_adoptions(content_group_id, path, file_version)"
             " VALUES(?, ?, ?);");
         if (!insertAdoption) {
-            result.error = SqlUtil::fromUtf8(insertAdoption.error());
+            result.error = insertAdoption.error();
             return rollback();
         }
-        for (auto it = groupRepPath.cbegin(); it != groupRepPath.cend(); ++it) {
-            const qint64 groupId = it.key();
-            const QString &repPath = it.value();
+        for (const auto &[groupId, repPath] : groupRepPath) {
             if (!freshGroupFeatures.contains(groupId) || freshFileFeatures.contains(repPath)) continue;
-            const auto verIt = matchedVersionByPath.constFind(repPath);
-            if (verIt == matchedVersionByPath.cend()) continue;
+            const auto verIt = matchedVersionByPath.find(repPath);
+            if (verIt == matchedVersionByPath.end()) continue;
             insertAdoption->resetAndClear();
             insertAdoption->bind(1, groupId);
             SqlUtil::bindText(*insertAdoption, 2, repPath);
-            SqlUtil::bindText(*insertAdoption, 3, verIt.value());
+            SqlUtil::bindText(*insertAdoption, 3, verIt->second);
             if (auto res = insertAdoption->exec(); !res) {
-                result.error = SqlUtil::fromUtf8(res.error());
+                result.error = res.error();
                 return rollback();
             }
             ++result.matchedScalars;
@@ -304,7 +311,7 @@ BackfillResult backfill(const QString &featuresPath, const QList<WitnessEntry> &
 
     // Backfill analysis_embedding_sources & analysis_neighbor_graph for the
     // active valid semantic generation.
-    qint64 activeGenId = -1;
+    std::int64_t activeGenId = -1;
     if (db.hasTable("semantic_generations") && db.hasTable("embeddings")) {
         if (auto genQ = db.prepare(
                 "SELECT id FROM semantic_generations WHERE active <> 0"
@@ -321,34 +328,34 @@ BackfillResult backfill(const QString &featuresPath, const QList<WitnessEntry> &
             "(content_group_id, generation_id, path, file_version, content_key)"
             " VALUES(?, ?, ?, ?, NULL);");
         if (!insertEmb) {
-            result.error = SqlUtil::fromUtf8(insertEmb.error());
+            result.error = insertEmb.error();
             return rollback();
         }
         auto embQ = db.prepare("SELECT content_group_id FROM embeddings WHERE generation_id = ?;");
         if (!embQ) {
-            result.error = SqlUtil::fromUtf8(embQ.error());
+            result.error = embQ.error();
             return rollback();
         }
         embQ->bind(1, activeGenId);
         while (true) {
             auto row = embQ->step();
             if (!row) {
-                result.error = SqlUtil::fromUtf8(row.error());
+                result.error = row.error();
                 return rollback();
             }
             if (!*row) break;
-            const qint64 groupId = embQ->columnInt64(0);
-            const auto repIt = groupRepPath.constFind(groupId);
-            if (repIt == groupRepPath.cend()) continue;
-            const auto verIt = matchedVersionByPath.constFind(repIt.value());
-            if (verIt == matchedVersionByPath.cend()) continue;
+            const std::int64_t groupId = embQ->columnInt64(0);
+            const auto repIt = groupRepPath.find(groupId);
+            if (repIt == groupRepPath.end()) continue;
+            const auto verIt = matchedVersionByPath.find(repIt->second);
+            if (verIt == matchedVersionByPath.end()) continue;
             insertEmb->resetAndClear();
             insertEmb->bind(1, groupId);
             insertEmb->bind(2, activeGenId);
-            SqlUtil::bindText(*insertEmb, 3, repIt.value());
-            SqlUtil::bindText(*insertEmb, 4, verIt.value());
+            SqlUtil::bindText(*insertEmb, 3, repIt->second);
+            SqlUtil::bindText(*insertEmb, 4, verIt->second);
             if (auto res = insertEmb->exec(); !res) {
-                result.error = SqlUtil::fromUtf8(res.error());
+                result.error = res.error();
                 return rollback();
             }
             ++result.matchedEmbeddings;
@@ -366,12 +373,12 @@ BackfillResult backfill(const QString &featuresPath, const QList<WitnessEntry> &
                     auto insertGraph = db.prepare(
                         "INSERT OR REPLACE INTO analysis_neighbor_graph(generation_id) VALUES(?);");
                     if (!insertGraph) {
-                        result.error = SqlUtil::fromUtf8(insertGraph.error());
+                        result.error = insertGraph.error();
                         return rollback();
                     }
                     insertGraph->bind(1, activeGenId);
                     if (auto res = insertGraph->exec(); !res) {
-                        result.error = SqlUtil::fromUtf8(res.error());
+                        result.error = res.error();
                         return rollback();
                     }
                     result.matchedNeighborGraph = true;
@@ -388,7 +395,7 @@ BackfillResult backfill(const QString &featuresPath, const QList<WitnessEntry> &
     }
 
     if (auto committed = tx->commit(); !committed) {
-        result.error = SqlUtil::fromUtf8(committed.error());
+        result.error = committed.error();
         return rollback();
     }
 

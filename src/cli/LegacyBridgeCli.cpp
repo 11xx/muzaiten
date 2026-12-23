@@ -3,7 +3,7 @@
 #include "app/LegacySource.h"
 #include "app/LegacyConversion.h"
 #include "app/StoreGeneration.h"
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "db/Database.h"
 #include "db/SettingsStore.h"
 #include "domain/HistoryStore.h"
@@ -60,9 +60,11 @@ int refuse(const StartupStorage::Report &report, bool json)
     if (json) {
         auto result = report.json();
         result["schema"] = "muzaiten-legacy-source/1";
-        muzaiten::core::ConsoleWriter(stdout) << muzaiten::jsonqt::toJsonBytes(result) << '\n';
+        muzaiten::core::ConsoleWriter out(stdout);
+        out << muzaiten::jsonqt::toJsonBytes(result) << '\n';
     } else {
-        muzaiten::core::ConsoleWriter(stderr) << report.summary() << '\n';
+        muzaiten::core::ConsoleWriter err(stderr);
+        err << report.summary() << '\n';
     }
     return cancelled ? 130 : 2;
 }
@@ -76,7 +78,8 @@ int runRelink(const QString &verb, QStringList arguments, bool json, const std::
     const bool includeDiffering = arguments == QStringList{QStringLiteral("--include-differing")};
     const bool compatibleOnly = arguments == QStringList{QStringLiteral("--compatible-only")};
     if ((!arguments.isEmpty() && !includeDiffering && !compatibleOnly) || (confirm && digest.isEmpty())) {
-        muzaiten::core::ConsoleWriter(stderr) << "Usage: muzaiten [--json] legacy-bridge relink-preview [--compatible-only|--include-differing]\n"
+        muzaiten::core::ConsoleWriter err(stderr);
+        err << "Usage: muzaiten [--json] legacy-bridge relink-preview [--compatible-only|--include-differing]\n"
             << "       muzaiten [--json] legacy-bridge relink-confirm REVIEW_DIGEST [--include-differing]\n";
         return 1;
     }
@@ -95,13 +98,15 @@ int runRelink(const QString &verb, QStringList arguments, bool json, const std::
             case Unopened: code = "Unopened"; break;
             default: break;
             }
-            muzaiten::core::ConsoleWriter(stdout) << jsonqt::toJsonBytes(Json{
+            muzaiten::core::ConsoleWriter out(stdout);
+            out << jsonqt::toJsonBytes(Json{
                 {"schema", "muzaiten-legacy-relink/1"},
                 {"code", code},
                 {"error", error.detail},
             }) << '\n';
         } else {
-            muzaiten::core::ConsoleWriter(stderr) << message << '\n';
+            muzaiten::core::ConsoleWriter err(stderr);
+            err << message << '\n';
         }
         return cancelled ? 130 : 2;
     }
@@ -149,7 +154,8 @@ int runReconcileIdentities(const QStringList &arguments, bool json, const std::f
     using muzaiten::native::Json;
     namespace jsonqt = muzaiten::jsonqt;
     if (!arguments.isEmpty()) {
-        muzaiten::core::ConsoleWriter(stderr) << "Usage: muzaiten [--json] legacy-bridge reconcile-identities\n";
+        muzaiten::core::ConsoleWriter err(stderr);
+        err << "Usage: muzaiten [--json] legacy-bridge reconcile-identities\n";
         return 1;
     }
     const auto generation = StoreGeneration::process({}, StoreGeneration::DomainSelection::Enabled);
@@ -166,13 +172,15 @@ int runReconcileIdentities(const QStringList &arguments, bool json, const std::f
             case Unopened: code = "Unopened"; break;
             default: break;
             }
-            muzaiten::core::ConsoleWriter(stdout) << jsonqt::toJsonBytes(Json{
+            muzaiten::core::ConsoleWriter out(stdout);
+            out << jsonqt::toJsonBytes(Json{
                 {"schema", "muzaiten-legacy-identity-reconcile/1"},
                 {"code", code},
                 {"error", error.detail},
             }) << '\n';
         } else {
-            muzaiten::core::ConsoleWriter(stderr) << message << '\n';
+            muzaiten::core::ConsoleWriter err(stderr);
+            err << message << '\n';
         }
         return cancelled ? 130 : 2;
     }
@@ -236,7 +244,8 @@ int runLegacyBridge(QStringList arguments, bool json)
     }
     if (!relinking && !reconciling && !readingFacts && !inspecting && ((!preparing && !action) || arguments.size() < required || badOptions ||
             (action && (arguments.at(4) != QLatin1String("--prior") || arguments.at(5) != QLatin1String("legacy"))))) {
-        muzaiten::core::ConsoleWriter(stderr) << "Usage: muzaiten [--json] legacy-bridge inspect [--scratch DIRECTORY]\n"
+        muzaiten::core::ConsoleWriter err(stderr);
+        err << "Usage: muzaiten [--json] legacy-bridge inspect [--scratch DIRECTORY]\n"
             << "       muzaiten [--json] legacy-bridge prepare WORKSPACE OPERATION SOURCE_DIGEST [--media-root DIRECTORY]\n"
             << "       muzaiten [--json] legacy-bridge confirm|rollback|resume|recover-matches WORKSPACE OPERATION SOURCE_DIGEST PREPARATION_DIGEST --prior legacy [--media-root DIRECTORY]\n"
             << "       resume also accepts --current-source INSPECTED_SHA256 after reviewing the current legacy library\n"
@@ -264,7 +273,10 @@ int runLegacyBridge(QStringList arguments, bool json)
             if (!facts)
                 return refuse({{{verb, {}, QString::fromStdString(facts.error().detail), true}},
                     QStringLiteral("legacy-source")}, json);
-            muzaiten::core::ConsoleWriter(stdout) << muzaiten::jsonqt::toJsonBytes(*facts, json ? -1 : 4) << '\n';
+            {
+                muzaiten::core::ConsoleWriter out(stdout);
+                out << muzaiten::jsonqt::toJsonBytes(*facts, json ? -1 : 4) << '\n';
+            }
             return 0;
         }
         if (generation.selectedHistory()) {
@@ -340,16 +352,16 @@ int runLegacyBridge(QStringList arguments, bool json)
                 StorePaths::checkDatabase(libraryPathStd, root, true);
                 StorePaths::checkDatabase(statePathStd, root, true);
                 {
-                    Database library(QStringLiteral("legacy-cutover-") + QString::fromStdString(muzaiten::native::randomUuidV4()));
-                    if (!library.open(libraryPath))
-                        StartupStorage::fail(QStringLiteral("bridge runtime"), libraryPath, library.lastError());
+                    Database library("legacy-cutover-" + muzaiten::native::randomUuidV4());
+                    if (!library.open(libraryPathStd))
+                        StartupStorage::fail(QStringLiteral("bridge runtime"), libraryPath, QString::fromStdString(library.lastError()));
                 }
                 LegacySource::copyLibraryScope(*source, libraryPath, profile.root.empty(), options);
                 const std::string deliveryStd = (std::filesystem::path(runtime.state) / "scrobble-delivery.sqlite").string();
                 StorePaths::checkDatabase(deliveryStd, root, true);
                 LegacySource::stageDeliveryContinuity(*source, command, libraryPath, generation.inputFile(deliveryStd), options);
-                SettingsStore settings(statePath);
-                if (!settings.isOpen()) StartupStorage::fail(QStringLiteral("bridge runtime"), statePath, settings.lastError());
+                SettingsStore settings(statePathStd);
+                if (!settings.isOpen()) StartupStorage::fail(QStringLiteral("bridge runtime"), statePath, QString::fromStdString(settings.lastError()));
                 if (profile.root.empty()) LegacySource::copyInstallationSettings(*source, statePath, options);
             };
             const auto libParent = std::filesystem::absolute(
@@ -366,8 +378,10 @@ int runLegacyBridge(QStringList arguments, bool json)
                         LegacySource::visitPlaylistMatches(*source, command, options, origin, sourceGeneration, visit);
                     }, options.stopped);
             if (!prepared) return abort(QString::fromStdString(prepared.error().detail));
-            muzaiten::core::ConsoleWriter(stdout) << muzaiten::jsonqt::toJsonBytes(*prepared, json ? -1 : 4)
-                << '\n';
+            {
+                muzaiten::core::ConsoleWriter out(stdout);
+                out << muzaiten::jsonqt::toJsonBytes(*prepared, json ? -1 : 4) << '\n';
+            }
             return 0;
         }
         const auto source = LegacySource::capture(generation, options);

@@ -1,41 +1,41 @@
 #include "player/PlaybackSessionTracker.h"
 
-#include "core/JsonQt.h"
 #include "native/Crypto.h"
 
 #include <algorithm>
+#include <cassert>
 #include <chrono>
 
 namespace {
-QString kindName(PlaybackSessionEvent::Kind kind)
+std::string kindName(PlaybackSessionEvent::Kind kind)
 {
     using Kind = PlaybackSessionEvent::Kind;
     switch (kind) {
-    case Kind::Started: return QStringLiteral("started");
-    case Kind::Paused: return QStringLiteral("paused");
-    case Kind::Resumed: return QStringLiteral("resumed");
-    case Kind::Seeked: return QStringLiteral("seeked");
-    case Kind::StallStarted: return QStringLiteral("stall_started");
-    case Kind::StallEnded: return QStringLiteral("stall_ended");
-    case Kind::Progress: return QStringLiteral("progress");
-    case Kind::Ended: return QStringLiteral("ended");
+    case Kind::Started: return "started";
+    case Kind::Paused: return "paused";
+    case Kind::Resumed: return "resumed";
+    case Kind::Seeked: return "seeked";
+    case Kind::StallStarted: return "stall_started";
+    case Kind::StallEnded: return "stall_ended";
+    case Kind::Progress: return "progress";
+    case Kind::Ended: return "ended";
     }
     return {};
 }
-QString reasonName(PlaybackSessionEvent::EndReason reason)
+std::string reasonName(PlaybackSessionEvent::EndReason reason)
 {
     using Reason = PlaybackSessionEvent::EndReason;
     switch (reason) {
     case Reason::None: return {};
-    case Reason::Natural: return QStringLiteral("natural");
-    case Reason::Skipped: return QStringLiteral("skipped");
-    case Reason::Stopped: return QStringLiteral("stopped");
-    case Reason::Replaced: return QStringLiteral("replaced");
-    case Reason::Error: return QStringLiteral("error");
-    case Reason::Shutdown: return QStringLiteral("shutdown");
-    case Reason::Interrupted: return QStringLiteral("interrupted");
-    case Reason::ResolveFailed: return QStringLiteral("resolve_failed");
-    case Reason::Disabled: return QStringLiteral("disabled");
+    case Reason::Natural: return "natural";
+    case Reason::Skipped: return "skipped";
+    case Reason::Stopped: return "stopped";
+    case Reason::Replaced: return "replaced";
+    case Reason::Error: return "error";
+    case Reason::Shutdown: return "shutdown";
+    case Reason::Interrupted: return "interrupted";
+    case Reason::ResolveFailed: return "resolve_failed";
+    case Reason::Disabled: return "disabled";
     }
     return {};
 }
@@ -43,48 +43,46 @@ QString reasonName(PlaybackSessionEvent::EndReason reason)
 
 muzaiten::native::Json PlaybackSessionEvent::toJson() const
 {
-    namespace jsonqt = muzaiten::jsonqt;
     using muzaiten::native::Json;
     Json result{
-        {"session", jsonqt::jstr(sessionId)},
-        {"event_seq", static_cast<qint64>(eventSeq)},
-        {"kind", jsonqt::jstr(kindName(kind))},
-        {"media_uri", jsonqt::jstr(trackPath)},
+        {"session", sessionId},
+        {"event_seq", static_cast<std::int64_t>(eventSeq)},
+        {"kind", kindName(kind)},
+        {"media_uri", trackPath},
         {"report_context", reportContext.is_object() ? reportContext : Json::object()},
         {"at_ms", atMs},
         {"position_ms", positionMs},
         {"audible_ms", audibleMs},
-        {"accounting_method", jsonqt::jstr(accountingMethod)},
+        {"accounting_method", accountingMethod},
         {"recovered", recovered},
     };
-    if (!occurrenceId.isEmpty()) {
-        const std::string occ = jsonqt::jstr(occurrenceId);
-        result["occurrence"] = occ;
-        result["occurrence_id"] = occ;
+    if (!occurrenceId.empty()) {
+        result["occurrence"] = occurrenceId;
+        result["occurrence_id"] = occurrenceId;
     }
-    if (sessionGeneration) result["session_generation"] = static_cast<qint64>(sessionGeneration);
-    if (!connectionId.isEmpty()) {
-        result["connection"] = jsonqt::jstr(connectionId);
+    if (sessionGeneration) result["session_generation"] = static_cast<std::int64_t>(sessionGeneration);
+    if (!connectionId.empty()) {
+        result["connection"] = connectionId;
         if (connectionGeneration > 0)
             result["generation"] = connectionGeneration;
     }
-    if (!leaseCorrelation.isEmpty()) result["lease"] = jsonqt::jstr(leaseCorrelation);
-    if (!listingId.isEmpty()) result["listing"] = jsonqt::jstr(listingId);
+    if (!leaseCorrelation.empty()) result["lease"] = leaseCorrelation;
+    if (!listingId.empty()) result["listing"] = listingId;
     if (!requestedRendition.isEmpty() || !actualRendition.isEmpty()) {
         Json rendition = Json::object();
         if (!requestedRendition.isEmpty()) rendition["requested"] = requestedRendition.toJson();
         if (!actualRendition.isEmpty()) rendition["actual"] = actualRendition.toJson();
         result["rendition"] = std::move(rendition);
     }
-    if (!listenId.isEmpty()) result["listen_id"] = jsonqt::jstr(listenId);
+    if (!listenId.empty()) result["listen_id"] = listenId;
     if (kind == Kind::Started) {
         result["user_initiated"] = userInitiated;
-        if (!gaplessFrom.isEmpty()) result["gapless_from"] = jsonqt::jstr(gaplessFrom);
+        if (!gaplessFrom.empty()) result["gapless_from"] = gaplessFrom;
         if (prospectiveStart) result["prospective"] = true;
     }
     if (kind == Kind::Seeked) result["from_ms"] = seekFromMs;
-    if (kind == Kind::Ended) result["reason"] = jsonqt::jstr(reasonName(endReason));
-    if (!error.isEmpty()) result["error"] = jsonqt::jstr(error);
+    if (kind == Kind::Ended) result["reason"] = reasonName(endReason);
+    if (!error.empty()) result["error"] = error;
     return result;
 }
 
@@ -100,7 +98,7 @@ void PlaybackSessionTracker::setClock(Clock monotonicClock, Clock wallClock)
     m_gaplessElapsed.invalidate();
 }
 
-qint64 PlaybackSessionTracker::wallNowMs() const
+std::int64_t PlaybackSessionTracker::wallNowMs() const
 {
     if (m_wallClock) return m_wallClock();
     if (m_monotonicClock) return m_monotonicClock();
@@ -118,11 +116,11 @@ void PlaybackSessionTracker::startMonotonicClock()
     }
 }
 
-qint64 PlaybackSessionTracker::restartMonotonicClock()
+std::int64_t PlaybackSessionTracker::restartMonotonicClock()
 {
     if (m_monotonicClock) {
-        const qint64 now = m_monotonicClock();
-        const qint64 elapsed = m_monotonicValid ? std::max<qint64>(0, now - m_monotonicStartMs) : 0;
+        const std::int64_t now = m_monotonicClock();
+        const std::int64_t elapsed = m_monotonicValid ? std::max<std::int64_t>(0, now - m_monotonicStartMs) : 0;
         m_monotonicStartMs = now;
         m_monotonicValid = true;
         return elapsed;
@@ -140,11 +138,11 @@ void PlaybackSessionTracker::startGaplessClock()
     }
 }
 
-std::optional<qint64> PlaybackSessionTracker::gaplessElapsedMs() const
+std::optional<std::int64_t> PlaybackSessionTracker::gaplessElapsedMs() const
 {
     if (m_monotonicClock) {
         if (!m_gaplessValid) return std::nullopt;
-        return std::max<qint64>(0, m_monotonicClock() - m_gaplessStartMs);
+        return std::max<std::int64_t>(0, m_monotonicClock() - m_gaplessStartMs);
     }
     if (!m_gaplessElapsed.isValid()) return std::nullopt;
     return m_gaplessElapsed.elapsedMs();
@@ -153,16 +151,16 @@ std::optional<qint64> PlaybackSessionTracker::gaplessElapsedMs() const
 void PlaybackSessionTracker::applySource(const PlayableSource &source)
 {
     m_event.reportContext = source.reportContext;
-    m_event.connectionId = !source.connectionId.isEmpty() ? source.connectionId : source.lease.connectionId;
+    m_event.connectionId = !source.connectionId.empty() ? source.connectionId : source.lease.connectionId;
     m_event.connectionGeneration = source.connectionGeneration > 0 ? source.connectionGeneration : source.lease.connectionGeneration;
-    if (source.lease.valid() && m_event.leaseCorrelation.isEmpty())
-        m_event.leaseCorrelation = QString::fromStdString(muzaiten::native::randomUuidV4());
-    if (!source.listingId.isEmpty()) m_event.listingId = source.listingId;
+    if (source.lease.valid() && m_event.leaseCorrelation.empty())
+        m_event.leaseCorrelation = muzaiten::native::randomUuidV4();
+    if (!source.listingId.empty()) m_event.listingId = source.listingId;
     m_event.requestedRendition = source.requestedRendition;
     m_event.actualRendition = source.actualRendition;
 }
 
-void PlaybackSessionTracker::stage(const Track &track, const muzaiten::native::Json &context, bool userInitiated, quint64 sessionGeneration)
+void PlaybackSessionTracker::stage(const Track &track, const muzaiten::native::Json &context, bool userInitiated, std::uint64_t sessionGeneration)
 {
     PlayableSource source;
     source.reportContext = context;
@@ -171,12 +169,12 @@ void PlaybackSessionTracker::stage(const Track &track, const muzaiten::native::J
     stage(track, source, userInitiated, sessionGeneration);
 }
 
-void PlaybackSessionTracker::stage(const Track &track, const PlayableSource &source, bool userInitiated, quint64 sessionGeneration)
+void PlaybackSessionTracker::stage(const Track &track, const PlayableSource &source, bool userInitiated, std::uint64_t sessionGeneration)
 {
     end(PlaybackSessionEvent::EndReason::Replaced);
     m_event = {};
     m_stagedTrackPath = track.path;
-    m_event.trackPath = source.mediaPath.isEmpty() ? track.path : source.mediaPath;
+    m_event.trackPath = source.mediaPath.empty() ? track.path : source.mediaPath;
     m_event.occurrenceId = track.queueOccurrenceId;
     m_event.listingId = track.extensionListingId;
     m_event.sessionGeneration = sessionGeneration;
@@ -192,10 +190,10 @@ void PlaybackSessionTracker::stage(const Track &track, const PlayableSource &sou
     startMonotonicClock();
 }
 
-void PlaybackSessionTracker::begin(const QString &gaplessFrom)
+void PlaybackSessionTracker::begin(const std::string &gaplessFrom)
 {
     if (!m_staged || m_started) return;
-    m_event.sessionId = QString::fromStdString(muzaiten::native::randomUuidV4());
+    m_event.sessionId = muzaiten::native::randomUuidV4();
     m_event.gaplessFrom = gaplessFrom;
     m_started = true;
     emitEvent(PlaybackSessionEvent::Kind::Started);
@@ -203,11 +201,11 @@ void PlaybackSessionTracker::begin(const QString &gaplessFrom)
 
 PlaybackSessionEvent PlaybackSessionTracker::prepareDurableStart(bool userResume)
 {
-    Q_ASSERT(m_staged && !m_started);
+    assert(m_staged && !m_started);
     if (userResume) m_event.userInitiated = true;
     m_admitting = true;
     m_started = true;
-    m_event.sessionId = QString::fromStdString(muzaiten::native::randomUuidV4());
+    m_event.sessionId = muzaiten::native::randomUuidV4();
     m_event.kind = PlaybackSessionEvent::Kind::Started;
     m_event.atMs = wallNowMs();
     ++m_event.eventSeq;
@@ -224,20 +222,20 @@ void PlaybackSessionTracker::publishDurableStart(const PlaybackSessionEvent &eve
 }
 
 std::optional<PlaybackReportScope> PlaybackSessionTracker::admittedReportScope(
-    const Track &track, const QString &routedPath) const
+    const Track &track, const std::string &routedPath) const
 {
     if (!m_admittedConnection || !m_started || m_event.occurrenceId != track.queueOccurrenceId)
         return std::nullopt;
     const bool pathMatches = m_event.trackPath == track.path
-        || (!m_stagedTrackPath.isEmpty() && m_stagedTrackPath == track.path)
-        || (!routedPath.isEmpty() && m_event.trackPath == routedPath);
+        || (!m_stagedTrackPath.empty() && m_stagedTrackPath == track.path)
+        || (!routedPath.empty() && m_event.trackPath == routedPath);
     if (!pathMatches) return std::nullopt;
     return PlaybackReportScope{m_event.sessionId, *m_admittedConnection};
 }
 
-void PlaybackSessionTracker::discardDurableStart(const QString &sessionId)
+void PlaybackSessionTracker::discardDurableStart(const std::string &sessionId)
 {
-    if (!sessionId.isEmpty() && (!m_admitting || m_event.sessionId != sessionId)) {
+    if (!sessionId.empty() && (!m_admitting || m_event.sessionId != sessionId)) {
         return;
     }
     m_started = false;
@@ -246,7 +244,7 @@ void PlaybackSessionTracker::discardDurableStart(const QString &sessionId)
 
 void PlaybackSessionTracker::settleAdmittedStart(const PlaybackSessionEvent &started,
                                                  PlaybackSessionEvent::EndReason reason,
-                                                 const QString &error)
+                                                 const std::string &error)
 {
     PlaybackSessionEvent terminal;
     if (m_admitting && m_event.sessionId == started.sessionId) {
@@ -278,7 +276,7 @@ void PlaybackSessionTracker::settleAdmittedStart(const PlaybackSessionEvent &sta
     eventReady(terminal);
 }
 
-void PlaybackSessionTracker::gapless(const Track &track, const muzaiten::native::Json &context, quint64 sessionGeneration)
+void PlaybackSessionTracker::gapless(const Track &track, const muzaiten::native::Json &context, std::uint64_t sessionGeneration)
 {
     PlayableSource source;
     source.reportContext = context;
@@ -288,7 +286,7 @@ void PlaybackSessionTracker::gapless(const Track &track, const muzaiten::native:
 }
 
 PlaybackSessionEvent PlaybackSessionTracker::prepareGaplessStart(
-    const Track &track, const PlayableSource &source, quint64 generation) const
+    const Track &track, const PlayableSource &source, std::uint64_t generation) const
 {
     PlaybackSessionTracker successor;
     successor.setClock(m_monotonicClock, m_wallClock);
@@ -298,11 +296,11 @@ PlaybackSessionEvent PlaybackSessionTracker::prepareGaplessStart(
     return successor.prepareDurableStart();
 }
 
-void PlaybackSessionTracker::gapless(const Track &track, const PlayableSource &source, quint64 sessionGeneration,
+void PlaybackSessionTracker::gapless(const Track &track, const PlayableSource &source, std::uint64_t sessionGeneration,
                                      const PlaybackSessionEvent *admitted)
 {
-    const QString previous = m_started ? m_event.sessionId : QString();
-    const qint64 prevPosition = std::max(m_lastPosition, m_event.positionMs);
+    const std::string previous = m_started ? m_event.sessionId : std::string();
+    const std::int64_t prevPosition = std::max(m_lastPosition, m_event.positionMs);
     end(PlaybackSessionEvent::EndReason::Natural);
     stage(track, source, false, sessionGeneration);
     m_gaplessPrevPositionMs = prevPosition;
@@ -318,17 +316,17 @@ void PlaybackSessionTracker::gapless(const Track &track, const PlayableSource &s
     }
 }
 
-void PlaybackSessionTracker::recordResolveFailed(const Track &track, const QString &errorCode,
+void PlaybackSessionTracker::recordResolveFailed(const Track &track, const std::string &errorCode,
                                                  const MediaRendition &requestedRendition,
-                                                 const QString &connectionId, qint64 connectionGeneration,
-                                                 bool userInitiated, quint64 sessionGeneration,
-                                                 const QString &mediaPath)
+                                                 const std::string &connectionId, std::int64_t connectionGeneration,
+                                                 bool userInitiated, std::uint64_t sessionGeneration,
+                                                 const std::string &mediaPath)
 {
     PlaybackSessionEvent terminal;
-    terminal.sessionId = QString::fromStdString(muzaiten::native::randomUuidV4());
+    terminal.sessionId = muzaiten::native::randomUuidV4();
     terminal.eventSeq = 1;
     terminal.kind = PlaybackSessionEvent::Kind::Ended;
-    terminal.trackPath = mediaPath.isEmpty() ? track.path : mediaPath;
+    terminal.trackPath = mediaPath.empty() ? track.path : mediaPath;
     terminal.occurrenceId = track.queueOccurrenceId;
     terminal.listingId = track.extensionListingId;
     terminal.sessionGeneration = sessionGeneration;
@@ -337,14 +335,14 @@ void PlaybackSessionTracker::recordResolveFailed(const Track &track, const QStri
     terminal.requestedRendition = requestedRendition;
     terminal.userInitiated = userInitiated;
     terminal.endReason = PlaybackSessionEvent::EndReason::ResolveFailed;
-    terminal.error = errorCode.isEmpty() ? QStringLiteral("resolve_failed") : errorCode;
+    terminal.error = errorCode.empty() ? "resolve_failed" : errorCode;
     terminal.atMs = wallNowMs();
     terminal.positionMs = 0;
     terminal.audibleMs = 0;
     eventReady(terminal);
 }
 
-void PlaybackSessionTracker::beginOutputSwitch(qint64 positionMs)
+void PlaybackSessionTracker::beginOutputSwitch(std::int64_t positionMs)
 {
     if (!m_staged) return;
     m_outputSwitch = true;
@@ -362,7 +360,7 @@ void PlaybackSessionTracker::updateSource(const PlayableSource &source)
     applySource(source);
 }
 
-void PlaybackSessionTracker::finishOutputSwitch(qint64 positionMs)
+void PlaybackSessionTracker::finishOutputSwitch(std::int64_t positionMs)
 {
     if (!m_staged) return;
     m_outputSwitch = false;
@@ -374,11 +372,11 @@ void PlaybackSessionTracker::finishOutputSwitch(qint64 positionMs)
     startMonotonicClock();
 }
 
-bool PlaybackSessionTracker::attachListenId(const QString &sessionId, const QString &listenId)
+bool PlaybackSessionTracker::attachListenId(const std::string &sessionId, const std::string &listenId)
 {
-    if (!m_started || sessionId.isEmpty() || listenId.isEmpty() || m_event.sessionId != sessionId)
+    if (!m_started || sessionId.empty() || listenId.empty() || m_event.sessionId != sessionId)
         return false;
-    if (!m_event.listenId.isEmpty()) return m_event.listenId == listenId;
+    if (!m_event.listenId.empty()) return m_event.listenId == listenId;
     m_event.listenId = listenId;
     return true;
 }
@@ -397,10 +395,10 @@ void PlaybackSessionTracker::stateChanged(PlaybackBackend::State state)
     }
 }
 
-void PlaybackSessionTracker::sample(qint64 positionMs)
+void PlaybackSessionTracker::sample(std::int64_t positionMs)
 {
     if (!m_staged || m_admitting || m_outputSwitch || positionMs < 0) return;
-    const qint64 elapsed = restartMonotonicClock();
+    const std::int64_t elapsed = restartMonotonicClock();
     if (m_awaitingGaplessBaseline) {
         // Ignore a trailing position poll left over from the outgoing track at
         // the gapless boundary, and accept the successor's initial position
@@ -422,7 +420,7 @@ void PlaybackSessionTracker::sample(qint64 positionMs)
         m_lastPosition = positionMs;
         m_event.positionMs = positionMs;
         if (m_state == PlaybackBackend::State::Playing && positionMs > 0 && positionMs <= 1500) {
-            m_event.audibleMs += std::min(positionMs, std::max<qint64>(0, elapsed + 50));
+            m_event.audibleMs += std::min(positionMs, std::max<std::int64_t>(0, elapsed + 50));
             if (m_event.audibleMs - m_lastProgress >= 15000) {
                 m_lastProgress = m_event.audibleMs;
                 emitEvent(PlaybackSessionEvent::Kind::Progress);
@@ -430,8 +428,8 @@ void PlaybackSessionTracker::sample(qint64 positionMs)
         }
         return;
     }
-    const qint64 delta = m_lastPosition >= 0 ? positionMs - m_lastPosition : 0;
-    const qint64 previous = m_lastPosition;
+    const std::int64_t delta = m_lastPosition >= 0 ? positionMs - m_lastPosition : 0;
+    const std::int64_t previous = m_lastPosition;
     m_lastPosition = positionMs;
     m_event.positionMs = positionMs;
     if (m_pendingSeek) { m_pendingSeek = false; return; }
@@ -445,14 +443,14 @@ void PlaybackSessionTracker::sample(qint64 positionMs)
     }
     if (delta == 0) return;
     begin();
-    m_event.audibleMs += std::min(delta, std::max<qint64>(0, elapsed + 50));
+    m_event.audibleMs += std::min(delta, std::max<std::int64_t>(0, elapsed + 50));
     if (m_event.audibleMs - m_lastProgress >= 15000) {
         m_lastProgress = m_event.audibleMs;
         emitEvent(PlaybackSessionEvent::Kind::Progress);
     }
 }
 
-void PlaybackSessionTracker::seek(qint64 fromMs, qint64 toMs)
+void PlaybackSessionTracker::seek(std::int64_t fromMs, std::int64_t toMs)
 {
     m_awaitingGaplessBaseline = false;
     m_pendingSeek = true;
@@ -463,7 +461,7 @@ void PlaybackSessionTracker::seek(qint64 fromMs, qint64 toMs)
     if (m_started && !m_admitting && !m_outputSwitch) emitEvent(PlaybackSessionEvent::Kind::Seeked);
 }
 
-void PlaybackSessionTracker::end(PlaybackSessionEvent::EndReason reason, const QString &error)
+void PlaybackSessionTracker::end(PlaybackSessionEvent::EndReason reason, const std::string &error)
 {
     std::optional<PlaybackSessionEvent> terminal;
     if (m_started && !m_admitting) {

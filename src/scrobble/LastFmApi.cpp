@@ -12,11 +12,11 @@
 
 namespace {
 
-constexpr qint64 minimumDurationMs = 30 * 1000;
+constexpr std::int64_t minimumDurationMs = 30 * 1000;
 
-bool shouldSign(const QString &key)
+bool shouldSign(std::string_view key)
 {
-    return key != QStringLiteral("api_sig") && key != QStringLiteral("format") && key != QStringLiteral("callback");
+    return key != "api_sig" && key != "format" && key != "callback";
 }
 
 int intAttribute(const muzaiten::native::XmlReader &reader, std::string_view name, int fallback = -1)
@@ -35,29 +35,29 @@ std::string lowerName(const muzaiten::native::XmlReader &reader)
     return muzaiten::native::toLowerAscii(reader.name());
 }
 
-QString qTrimmed(std::string_view sv)
+std::string trimmed(std::string_view sv)
 {
-    return QString::fromUtf8(sv.data(), static_cast<qsizetype>(sv.size())).trimmed();
+    return muzaiten::native::trimUnicode(sv);
 }
 
 } // namespace
 
 namespace LastFmApi {
 
-void addParam(Params &params, const QString &key, const QString &value)
+void addParam(Params &params, std::string key, std::string value)
 {
-    params.push_back({key, value});
+    params.emplace_back(std::move(key), std::move(value));
 }
 
-void addParamIfPresent(Params &params, const QString &key, const QString &value)
+void addParamIfPresent(Params &params, std::string key, std::string_view value)
 {
-    const QString trimmed = value.trimmed();
-    if (!trimmed.isEmpty()) {
-        addParam(params, key, trimmed);
+    std::string t = trimmed(value);
+    if (!t.empty()) {
+        addParam(params, std::move(key), std::move(t));
     }
 }
 
-QString signature(const Params &params, const QString &secret)
+std::string signature(const Params &params, std::string_view secret)
 {
     Params signedParams;
     for (const auto &param : params) {
@@ -67,68 +67,62 @@ QString signature(const Params &params, const QString &secret)
     }
 
     std::sort(signedParams.begin(), signedParams.end(), [](const auto &left, const auto &right) {
-        return left.first.toUtf8() < right.first.toUtf8();
+        return left.first < right.first;
     });
 
-    QByteArray input;
+    std::string input;
     for (const auto &param : signedParams) {
-        input += param.first.toUtf8();
-        input += param.second.toUtf8();
+        input += param.first;
+        input += param.second;
     }
-    input += secret.toUtf8();
-    const std::string hex = muzaiten::native::md5Hex(
-        std::string_view(input.constData(), static_cast<size_t>(input.size())));
-    return QString::fromLatin1(hex.data(), static_cast<qsizetype>(hex.size()));
+    input += secret;
+    return muzaiten::native::md5Hex(input);
 }
 
-QByteArray formBody(const Params &params)
+std::string formBody(const Params &params)
 {
     // Build application/x-www-form-urlencoded with RFC 3986 percent-encoding so
     // that '+' is encoded as '%2B' (keeping literal '[' and ']' in keys).
     // Leaving '+' unencoded causes servers to decode it as a space, diverging
     // from the raw UTF-8 bytes that signature() signed and triggering error 13
     // on names containing '+' (e.g. "C++", "Justice + Simian").
-    const auto encodeKey = [](const QString &key) {
+    const auto encodeKey = [](std::string_view key) {
         static constexpr char kHex[] = "0123456789ABCDEF";
-        const QByteArray utf8 = key.toUtf8();
-        QByteArray out;
-        out.reserve(utf8.size());
-        for (const char ch : utf8) {
+        std::string out;
+        out.reserve(key.size());
+        for (const char ch : key) {
             const auto b = static_cast<unsigned char>(ch);
             const bool keep = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
                 || b == '-' || b == '.' || b == '_' || b == '~' || b == '[' || b == ']';
             if (keep) {
-                out.append(ch);
+                out.push_back(ch);
             } else {
-                out.append('%');
-                out.append(kHex[(b >> 4u) & 0x0Fu]);
-                out.append(kHex[b & 0x0Fu]);
+                out.push_back('%');
+                out.push_back(kHex[(b >> 4u) & 0x0Fu]);
+                out.push_back(kHex[b & 0x0Fu]);
             }
         }
         return out;
     };
 
-    QByteArray body;
+    std::string body;
     bool first = true;
     for (const auto &param : params) {
         if (!first) {
-            body += '&';
+            body.push_back('&');
         }
         first = false;
         body += encodeKey(param.first);
-        body += '=';
-        const QByteArray valUtf8 = param.second.toUtf8();
-        const std::string encodedVal = muzaiten::native::urlEncodeComponent(
-            std::string_view(valUtf8.constData(), static_cast<size_t>(valUtf8.size())));
-        body.append(encodedVal.data(), static_cast<qsizetype>(encodedVal.size()));
+        body.push_back('=');
+        body += muzaiten::native::urlEncodeComponent(param.second);
     }
     return body;
 }
 
-Response parseXml(const QByteArray &body)
+Response parseXml(std::string_view body)
 {
     Response response;
-    muzaiten::native::XmlReader reader(std::string_view(body.constData(), static_cast<size_t>(body.size())));
+    muzaiten::native::XmlReader reader(body);
     bool inScrobble = false;
     int scrobbleIgnoredCode = 0;
     while (!reader.atEnd()) {
@@ -151,13 +145,13 @@ Response parseXml(const QByteArray &body)
             response.ok = reader.attribute("status") == std::optional<std::string_view>("ok");
         } else if (name == "error") {
             response.errorCode = intAttribute(reader, "code", 0);
-            response.errorMessage = qTrimmed(reader.readElementText(true));
+            response.errorMessage = trimmed(reader.readElementText(true));
         } else if (name == "token") {
-            response.token = qTrimmed(reader.readElementText(true));
+            response.token = trimmed(reader.readElementText(true));
         } else if (name == "name") {
-            response.sessionName = qTrimmed(reader.readElementText(true));
+            response.sessionName = trimmed(reader.readElementText(true));
         } else if (name == "key") {
-            response.sessionKey = qTrimmed(reader.readElementText(true));
+            response.sessionKey = trimmed(reader.readElementText(true));
         } else if (name == "scrobbles") {
             response.accepted = intAttribute(reader, "accepted");
             response.ignored = intAttribute(reader, "ignored");
@@ -208,42 +202,42 @@ FailureAction scrobbleFailureAction(const Response &response, bool networkError)
     }
 }
 
-QString trackTitle(const Track &track)
+std::string trackTitle(const Track &track)
 {
-    return track.persistedDisplayFields(Track::Destination::Private).title.trimmed();
+    return trimmed(track.persistedDisplayFields(Track::Destination::Private).title);
 }
 
-QString artistName(const Track &track)
+std::string artistName(const Track &track)
 {
     const auto display = track.persistedDisplayFields(Track::Destination::Private);
-    const QString artist = display.artistName.trimmed();
-    return artist.isEmpty() ? display.albumArtistName.trimmed() : artist;
+    std::string artist = trimmed(display.artistName);
+    return artist.empty() ? trimmed(display.albumArtistName) : artist;
 }
 
 bool hasMinimumMetadata(const Track &track)
 {
-    return !trackTitle(track).isEmpty() && !artistName(track).isEmpty();
+    return !trackTitle(track).empty() && !artistName(track).empty();
 }
 
 bool isKnownTooShortToScrobble(const Track &track)
 {
-    const qint64 durationMs = track.persistedDisplayFields(Track::Destination::Private).durationMs;
+    const std::int64_t durationMs = track.persistedDisplayFields(Track::Destination::Private).durationMs;
     return durationMs > 0 && durationMs <= minimumDurationMs;
 }
 
-Scrobble scrobbleFromTrack(const Track &track, qint64 timestamp)
+Scrobble scrobbleFromTrack(const Track &track, std::int64_t timestamp)
 {
     const auto display = track.persistedDisplayFields(Track::Destination::Private);
     Scrobble scrobble;
-    scrobble.artist = display.artistName.trimmed().isEmpty()
-        ? display.albumArtistName.trimmed()
-        : display.artistName.trimmed();
-    scrobble.track = display.title.trimmed();
+    std::string a = trimmed(display.artistName);
+    scrobble.artist = a.empty() ? trimmed(display.albumArtistName) : std::move(a);
+    scrobble.track = trimmed(display.title);
     scrobble.timestamp = timestamp;
-    scrobble.album = display.albumTitle.trimmed();
-    scrobble.albumArtist = display.albumArtistName.trimmed();
+    scrobble.album = trimmed(display.albumTitle);
+    scrobble.albumArtist = trimmed(display.albumArtistName);
     scrobble.trackNumber = track.trackNumber;
-    scrobble.mbid = track.musicBrainz.recordingId.trimmed().isEmpty() ? track.musicBrainz.trackId.trimmed() : track.musicBrainz.recordingId.trimmed();
+    std::string rec = trimmed(track.musicBrainz.recordingId);
+    scrobble.mbid = rec.empty() ? trimmed(track.musicBrainz.trackId) : std::move(rec);
     if (display.durationMs > 0) {
         scrobble.durationSecs = static_cast<int>(display.durationMs / 1000);
     }
@@ -252,20 +246,20 @@ Scrobble scrobbleFromTrack(const Track &track, qint64 timestamp)
 
 void addScrobbleParams(Params &params, const Scrobble &scrobble, int index)
 {
-    const QString suffix = QStringLiteral("[%1]").arg(index);
-    addParam(params, QStringLiteral("artist%1").arg(suffix), scrobble.artist);
-    addParam(params, QStringLiteral("track%1").arg(suffix), scrobble.track);
-    addParam(params, QStringLiteral("timestamp%1").arg(suffix), QString::number(scrobble.timestamp));
-    addParamIfPresent(params, QStringLiteral("album%1").arg(suffix), scrobble.album);
-    if (!scrobble.albumArtist.trimmed().isEmpty()) {
-        addParam(params, QStringLiteral("albumArtist%1").arg(suffix), scrobble.albumArtist.trimmed());
+    const std::string suffix = "[" + std::to_string(index) + "]";
+    addParam(params, "artist" + suffix, scrobble.artist);
+    addParam(params, "track" + suffix, scrobble.track);
+    addParam(params, "timestamp" + suffix, std::to_string(scrobble.timestamp));
+    addParamIfPresent(params, "album" + suffix, scrobble.album);
+    if (std::string aa = trimmed(scrobble.albumArtist); !aa.empty()) {
+        addParam(params, "albumArtist" + suffix, std::move(aa));
     }
     if (scrobble.trackNumber > 0) {
-        addParam(params, QStringLiteral("trackNumber%1").arg(suffix), QString::number(scrobble.trackNumber));
+        addParam(params, "trackNumber" + suffix, std::to_string(scrobble.trackNumber));
     }
-    addParamIfPresent(params, QStringLiteral("mbid%1").arg(suffix), scrobble.mbid);
+    addParamIfPresent(params, "mbid" + suffix, scrobble.mbid);
     if (scrobble.durationSecs > 0) {
-        addParam(params, QStringLiteral("duration%1").arg(suffix), QString::number(scrobble.durationSecs));
+        addParam(params, "duration" + suffix, std::to_string(scrobble.durationSecs));
     }
 }
 

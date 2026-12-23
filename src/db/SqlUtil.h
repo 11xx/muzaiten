@@ -9,8 +9,52 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace SqlUtil {
+
+inline std::string columnString(const muzaiten::native::SqliteStmt &stmt, int col)
+{
+    if (stmt.columnIsNull(col)) return {};
+    return std::string(stmt.columnTextView(col));
+}
+
+inline std::vector<std::uint8_t> columnBytes(const muzaiten::native::SqliteStmt &stmt, int col)
+{
+    if (stmt.columnIsNull(col)) return {};
+    const auto view = stmt.columnBlobView(col);
+    return std::vector<std::uint8_t>(view.begin(), view.end());
+}
+
+inline bool bindText(muzaiten::native::SqliteStmt &stmt, int index, std::string_view value)
+{
+    return stmt.bind(index, value);
+}
+
+inline bool bindText(muzaiten::native::SqliteStmt &stmt, std::string_view name, std::string_view value)
+{
+    return stmt.bind(name, value);
+}
+
+inline bool bindNullableText(muzaiten::native::SqliteStmt &stmt, int index, std::string_view value)
+{
+    return value.empty() ? stmt.bindNull(index) : stmt.bind(index, value);
+}
+
+inline bool bindNullableText(muzaiten::native::SqliteStmt &stmt, std::string_view name, std::string_view value)
+{
+    return value.empty() ? stmt.bindNull(name) : stmt.bind(name, value);
+}
+
+inline bool bindBlob(muzaiten::native::SqliteStmt &stmt, int index, std::span<const std::uint8_t> value)
+{
+    return stmt.bindBlob(index, value);
+}
+
+inline bool bindNullableBlob(muzaiten::native::SqliteStmt &stmt, int index, std::span<const std::uint8_t> value)
+{
+    return value.empty() ? stmt.bindNull(index) : stmt.bindBlob(index, value);
+}
 
 // Records failures to muzaiten::native::SqliteErrorCapture and optionally *error.
 bool exec(muzaiten::native::SqliteDb &db, std::string_view sql, std::string *error = nullptr);

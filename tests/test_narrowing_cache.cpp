@@ -9,12 +9,12 @@ using namespace Search;
 static SearchRecord record(const QString &title, const QString &path)
 {
     SearchRecord r;
-    r.title = title;
-    r.path = path;
-    r.filename = path.section(QLatin1Char('/'), -1);
-    r.normTitle = title.toLower();
-    r.normPath = path.toLower();
-    r.normFilename = r.filename.toLower();
+    r.title = title.toStdString();
+    r.path = path.toStdString();
+    r.filename = path.section(QLatin1Char('/'), -1).toStdString();
+    r.normTitle = title.toLower().toStdString();
+    r.normPath = path.toLower().toStdString();
+    r.normFilename = QString::fromStdString(r.filename).toLower().toStdString();
     return r;
 }
 
@@ -24,8 +24,7 @@ private slots:
     void queryRule()
     {
         const auto check = [](const char *before, const char *after, bool expected) {
-            QCOMPARE(narrows(SearchQuery::parse(QString::fromLatin1(before)),
-                             SearchQuery::parse(QString::fromLatin1(after))), expected);
+            QCOMPARE(narrows(SearchQuery::parse(before), SearchQuery::parse(after)), expected);
         };
         check("blue", "blues", true);
         check("blues", "blue", false);
@@ -64,9 +63,9 @@ private slots:
                      record(QStringLiteral("Other"), QStringLiteral("/music/other.ogg"))});
         for (const bool fuzzy : {false, true}) {
             NarrowingCache cache;
-            for (const QString &text : {QStringLiteral("blue"), QStringLiteral("blue |"),
-                                        QStringLiteral("blue | r"), QStringLiteral("blue | re"),
-                                        QStringLiteral("blue | red")}) {
+            for (const std::string &text : {std::string("blue"), std::string("blue |"),
+                                            std::string("blue | r"), std::string("blue | re"),
+                                            std::string("blue | red")}) {
                 const SearchQuery query = SearchQuery::parse(text);
                 int cached = -1, fresh = -1;
                 cache.run(index, query, fuzzy, {}, 0, &cached);
@@ -74,7 +73,7 @@ private slots:
                 QCOMPARE(cached, fresh);
             }
             int total = -1;
-            cache.run(index, SearchQuery::parse(QStringLiteral("blue | red")), fuzzy, {}, 0, &total);
+            cache.run(index, SearchQuery::parse("blue | red"), fuzzy, {}, 0, &total);
             QCOMPARE(total, 2);
         }
     }
@@ -85,10 +84,10 @@ private slots:
     {
         SearchIndex index;
         index.build({record(QString(), QStringLiteral("/a/b/zzz.bin"))});
-        for (const QString &slashed : {QStringLiteral("ab/"), QString::fromUtf8("ab\xef\xbc\x8f")}) {
+        for (const std::string &slashed : {std::string("ab/"), std::string("ab\xef\xbc\x8f")}) {
             NarrowingCache cache;
             int total = -1;
-            cache.run(index, SearchQuery::parse(QStringLiteral("ab")), true, {}, 0, &total);
+            cache.run(index, SearchQuery::parse("ab"), true, {}, 0, &total);
             QCOMPARE(total, 0);
             int cached = -1, fresh = -1;
             cache.run(index, SearchQuery::parse(slashed), true, {}, 0, &cached);
@@ -102,7 +101,7 @@ private slots:
     // the next query equals a fresh scan.
     void cancelMidScan()
     {
-        QVector<SearchRecord> records;
+        std::vector<SearchRecord> records;
         for (int i = 0; i < 42000; ++i) {
             records.push_back(record(QStringLiteral("blue %1").arg(i), QStringLiteral("/music/%1.ogg").arg(i)));
         }
@@ -111,17 +110,17 @@ private slots:
         NarrowingCache cache;
         std::atomic<int> polls{0};
         int total = -1;
-        const auto cancelled = cache.run(index, SearchQuery::parse(QStringLiteral("blu")), false, {}, 0,
+        const auto cancelled = cache.run(index, SearchQuery::parse("blu"), false, {}, 0,
                                          &total, [&] { return ++polls > 8; });
         QVERIFY(polls > 8);
-        QVERIFY(cancelled.isEmpty());
+        QVERIFY(cancelled.empty());
         QCOMPARE(total, 0);
         int cachedTotal = -1, freshTotal = -1;
-        const auto cachedRun = cache.run(index, SearchQuery::parse(QStringLiteral("blue")), false, {}, 0, &cachedTotal);
-        const auto fresh = index.match(SearchQuery::parse(QStringLiteral("blue")), false, {}, &freshTotal);
+        const auto cachedRun = cache.run(index, SearchQuery::parse("blue"), false, {}, 0, &cachedTotal);
+        const auto fresh = index.match(SearchQuery::parse("blue"), false, {}, &freshTotal);
         QCOMPARE(cachedTotal, freshTotal);
         QCOMPARE(cachedRun.size(), fresh.size());
-        for (qsizetype i = 0; i < fresh.size(); ++i) QCOMPARE(cachedRun[i].index, fresh[i].index);
+        for (std::size_t i = 0; i < fresh.size(); ++i) QCOMPARE(cachedRun[i].index, fresh[i].index);
     }
 
     void freshParity()
@@ -132,55 +131,54 @@ private slots:
                      record(QStringLiteral("Other"), QStringLiteral("/music/other.ogg"))});
         NarrowingCache cache;
         ExclusionSet excludes;
-        quint64 version = 0;
-        const auto check = [&](const QString &text, bool fuzzy, const std::function<bool()> &cancelled = {}) {
+        std::uint64_t version = 0;
+        const auto check = [&](const char *text, bool fuzzy, const std::function<bool()> &cancelled = {}) {
             const SearchQuery q = SearchQuery::parse(text);
             int cachedTotal = -1, freshTotal = -1;
             const auto cached = cache.run(index, q, fuzzy, excludes, version, &cachedTotal, cancelled);
             if (cancelled && cancelled()) {
                 QCOMPARE(cachedTotal, 0);
-                QVERIFY(cached.isEmpty());
+                QVERIFY(cached.empty());
                 return;
             }
             const auto fresh = index.match(q, fuzzy, excludes, &freshTotal);
             QCOMPARE(cachedTotal, freshTotal);
             QCOMPARE(cached.size(), fresh.size());
-            for (qsizetype i = 0; i < fresh.size(); ++i) {
+            for (std::size_t i = 0; i < fresh.size(); ++i) {
                 QCOMPARE(cached[i].index, fresh[i].index);
                 QCOMPARE(cached[i].score, fresh[i].score);
             }
         };
         for (bool fuzzy : {false, true}) {
-            for (const auto &query : {QStringLiteral("b"), QStringLiteral("bl"),
-                                      QStringLiteral("blu"), QStringLiteral("blue")}) check(query, fuzzy);
+            for (const char *query : {"b", "bl", "blu", "blue"}) check(query, fuzzy);
         }
-        check(QStringLiteral("b"), false);
-        check(QStringLiteral("bm"), true);
-        check(QStringLiteral("blue"), true);
+        check("b", false);
+        check("bm", true);
+        check("blue", true);
         index.append({record(QStringLiteral("Bluest Day"), QStringLiteral("/music/bluest.ogg"))});
-        check(QStringLiteral("blues"), true);
-        check(QStringLiteral("bluest"), false);
-        excludes = compileExcludes({{QStringLiteral("*bluest*"), ExcludeScope::AnyField}});
+        check("blues", true);
+        check("bluest", false);
+        excludes = compileExcludes({{"*bluest*", ExcludeScope::AnyField}});
         ++version;
-        check(QStringLiteral("bluest d"), false);
+        check("bluest d", false);
         excludes.clear();
         ++version;
-        check(QStringLiteral("bluest da"), false);
+        check("bluest da", false);
         index.clear();
         index.build({record(QStringLiteral("Bluest Dawn"), QStringLiteral("/music/dawn.ogg"))});
-        check(QStringLiteral("bluest da"), false);
-        check(QStringLiteral("bluest daw"), false, [] { return true; });
-        check(QStringLiteral("bluest dawn"), false);
+        check("bluest da", false);
+        check("bluest daw", false, [] { return true; });
+        check("bluest dawn", false);
 
         // A background refresh moves a staging index into place; its records
         // must be scanned even though the query only narrowed.
-        check(QStringLiteral("blu"), false);
+        check("blu", false);
         SearchIndex staging;
         staging.append({record(QStringLiteral("Blue Train"), QStringLiteral("/music/train.ogg"))});
         staging.append({record(QStringLiteral("Bluebird"), QStringLiteral("/music/bird.ogg"))});
         index = std::move(staging);
         staging.clear();
-        check(QStringLiteral("blue"), false);
+        check("blue", false);
     }
 };
 

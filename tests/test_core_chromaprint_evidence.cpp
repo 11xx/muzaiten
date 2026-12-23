@@ -15,7 +15,7 @@
 #include "features/AudioFingerprint.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
-#include "scanner/FileTagCaptureQt.h"
+#include "scanner/FileTagCapture.h"
 #include "scanner/FileTagObservation.h"
 
 #define private public
@@ -87,8 +87,8 @@ bool writeChordFlac(const QString &path, const QString &title, const QString &ar
 ScanRoot makeScanRoot(const QString &path)
 {
     ScanRoot root;
-    root.path = path;
-    root.name = QFileInfo(path).fileName();
+    root.path = path.toStdString();
+    root.name = QFileInfo(path).fileName().toStdString();
     root.scanEnabled = true;
     root.libraryEnabled = true;
     return root;
@@ -255,22 +255,21 @@ void CoreChromaprintEvidenceTest::acoustIdTagExtractionAndLink()
     // Direct tag observation tests: canonicalization, multi-value, malformed/nil rejection.
     {
         Track track;
-        track.path = u"/music/acoust.flac"_s;
+        track.path = "/music/acoust.flac";
         track.fileSize = 1024;
         track.fileMtime = 1700000000;
         track.durationMs = 8000;
         track.sampleRateHz = 44100;
         track.channels = 2;
         track.bitDepth = 16;
-        track.codec = u"FLAC"_s;
+        track.codec = "FLAC";
 
         MetadataBlob::FullMetadata full;
         full.tags.emplace("TITLE", std::vector<std::string>{"Acoust Track"});
         full.tags.emplace("ARTIST", std::vector<std::string>{"Acoust Artist"});
         full.tags.emplace("ACOUSTID_ID", std::vector<std::string>{"  A1B2C3D4-E5F6-4A7B-8C9D-0E1F2A3B4C5D "});
         const auto encoded = MetadataBlob::encode(full);
-        track.fullMetadataBlob = QByteArray(
-            reinterpret_cast<const char *>(encoded.data.data()), static_cast<qsizetype>(encoded.data.size()));
+        track.fullMetadataBlob = encoded.data;
         track.fullMetadataRawSize = encoded.rawSize;
 
         const auto prepared = scanner::prepareFileObservation(scanner::fileTagCaptureFromTrack(track));
@@ -288,13 +287,13 @@ void CoreChromaprintEvidenceTest::acoustIdTagExtractionAndLink()
 
     {
         Track track;
-        track.path = u"/music/bad-acoust.flac"_s;
+        track.path = "/music/bad-acoust.flac";
         track.fileSize = 1024;
         track.fileMtime = 1700000000;
         track.durationMs = 8000;
         track.sampleRateHz = 44100;
         track.channels = 2;
-        track.codec = u"FLAC"_s;
+        track.codec = "FLAC";
 
         MetadataBlob::FullMetadata full;
         full.tags.emplace("TITLE", std::vector<std::string>{"Bad Acoust"});
@@ -304,8 +303,7 @@ void CoreChromaprintEvidenceTest::acoustIdTagExtractionAndLink()
             "22222222-3333-4444-8555-666666666666",
         });
         const auto encoded = MetadataBlob::encode(full);
-        track.fullMetadataBlob = QByteArray(
-            reinterpret_cast<const char *>(encoded.data.data()), static_cast<qsizetype>(encoded.data.size()));
+        track.fullMetadataBlob = encoded.data;
         track.fullMetadataRawSize = encoded.rawSize;
 
         const auto prepared = scanner::prepareFileObservation(scanner::fileTagCaptureFromTrack(track));

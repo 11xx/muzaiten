@@ -5,9 +5,10 @@
 #include "native/EventLoop.h"
 #include "native/Signal.h"
 
-#include <QString>
-
+#include <cstdint>
 #include <optional>
+#include <string>
+#include <string_view>
 
 // The single listen-progress engine: watches playback and decides when the
 // current track counts as "listened" (configurable percentage of duration,
@@ -45,11 +46,11 @@ public:
 
     explicit ListenTracker(muzaiten::native::EventLoop *loop = nullptr);
 
-    static QString thresholdSettingKey();
-    static std::optional<Policy> policyFromJson(const QString &json);
-    static QString policyToJson(Policy policy);
-    static Policy loadPolicy(const QString &json);
-    static qint64 requiredListenMs(qint64 durationMs, Policy policy) noexcept;
+    static std::string thresholdSettingKey();
+    static std::optional<Policy> policyFromJson(std::string_view json);
+    static std::string policyToJson(Policy policy);
+    static Policy loadPolicy(std::string_view json);
+    static std::int64_t requiredListenMs(std::int64_t durationMs, Policy policy) noexcept;
 
     Policy policy() const noexcept { return m_policy; }
     Policy activePolicy() const noexcept { return m_activePolicy; }
@@ -60,7 +61,7 @@ public:
     bool isListenReached() const noexcept { return m_listenReached; }
     bool isProgressTimerActive() const noexcept { return m_progressTimer.isActive(); }
     bool isTrackingTrack(const Track &track) const;
-    qint64 currentRequiredListenMs() const noexcept { return m_requiredMs; }
+    std::int64_t currentRequiredListenMs() const noexcept { return m_requiredMs; }
 
     void trackStarted(const Track &track);
     // Resume an already-in-progress listen (e.g. playback restored with a
@@ -69,18 +70,18 @@ public:
     // play/pause state. Preserves the active play's frozen policy and reached
     // state when resuming the currently tracked play; a listen that already
     // crossed the threshold is assumed recorded by the prior session.
-    void resumeTrack(const Track &track, qint64 elapsedMs, bool playing);
-    void resumeTrack(const Track &track, qint64 elapsedMs, bool playing, const ResumeState &state);
+    void resumeTrack(const Track &track, std::int64_t elapsedMs, bool playing);
+    void resumeTrack(const Track &track, std::int64_t elapsedMs, bool playing, const ResumeState &state);
     void playbackStateChanged(bool playing);
-    void updateDuration(qint64 durationMs, bool accountProvenance = false,
-                        const QString &supplierExtension = {}, const QString &supplierAccount = {});
+    void updateDuration(std::int64_t durationMs, bool accountProvenance = false,
+                        const std::string &supplierExtension = {}, const std::string &supplierAccount = {});
     void checkListenProgress();
 
-    muzaiten::native::Signal<Track, qint64> listenReached;
+    muzaiten::native::Signal<Track, std::int64_t> listenReached;
 
 private:
-    qint64 requiredListenMs(const Track &track, Policy policy) const;
-    qint64 playedMs() const;
+    std::int64_t requiredListenMs(const Track &track, Policy policy) const;
+    std::int64_t playedMs() const;
 
     muzaiten::native::NativeTimer m_progressTimer;
     Policy m_policy;
@@ -89,8 +90,8 @@ private:
     bool m_hasCurrentTrack = false;
     bool m_playing = false;
     bool m_listenReached = false;
-    qint64 m_startedAtSecs = 0;
-    qint64 m_requiredMs = 0;
-    qint64 m_accumulatedMs = 0;
+    std::int64_t m_startedAtSecs = 0;
+    std::int64_t m_requiredMs = 0;
+    std::int64_t m_accumulatedMs = 0;
     muzaiten::native::ElapsedTimer m_segmentTimer;
 };

@@ -9,6 +9,7 @@
 #include "playback/StreamByteBuffer.h"
 #include "playback/StreamWatermarks.h"
 #include "player/PlayerCore.h"
+#include "runtime/JsonQt.h"
 
 #include <QCoreApplication>
 #include <QDataStream>
@@ -167,8 +168,8 @@ struct TrackedResolver final : MediaResolver {
         if (!allowBootRoute) return std::nullopt;
         ServiceRouteResult route;
         route.status = ServiceRouteResult::Status::Routed;
-        route.extensionId = QStringLiteral("example.fetcher");
-        route.connectionId = QStringLiteral("acct-1");
+        route.extensionId = "example.fetcher";
+        route.connectionId = "acct-1";
         route.uri = track.path;
         return route;
     }
@@ -181,22 +182,22 @@ struct TrackedResolver final : MediaResolver {
         const auto id = static_cast<Async::RequestId>(++resolutions);
         PlayableSource source;
         source.url = (purpose == ResolvePurpose::Revalidate && !revalidateUrl.isEmpty())
-            ? revalidateUrl : currentUrl;
+            ? revalidateUrl.toStdString() : currentUrl.toStdString();
         source.local = false;
-        source.deliveryKind = deliveryKind;
-        source.extensionId = QStringLiteral("example.fetcher");
+        source.deliveryKind = deliveryKind.toStdString();
+        source.extensionId = "example.fetcher";
         source.expiresAtMs = QDateTime::currentMSecsSinceEpoch() + 60000;
         source.representation = purpose == ResolvePurpose::Revalidate && revalidateRepresentation
             ? *revalidateRepresentation : representation;
         source.actualRendition.bitrateKbps = bitrateKbps;
         source.metadata.durationMs = durationMs;
-        const QString leaseId = QStringLiteral("lease-%1").arg(id);
+        const std::string leaseId = "lease-" + std::to_string(id);
         source.lease = {source.extensionId, leaseId, track.queueOccurrenceId,
-                        QStringLiteral("acct-1"), 1, 1, source.expiresAtMs};
-        source.connectionId = QStringLiteral("acct-1");
+                        "acct-1", 1, 1, source.expiresAtMs};
+        source.connectionId = "acct-1";
         source.connectionGeneration = 1;
         source.processGeneration = 1;
-        issuedLeases.append(leaseId);
+        issuedLeases.append(QString::fromStdString(leaseId));
         done({id, 0, Async::Status::Ok, source, {}});
         return id;
     }
@@ -205,16 +206,16 @@ struct TrackedResolver final : MediaResolver {
 
     void releaseLease(const MediaLease &lease) override
     {
-        if (lease.valid()) releasedLeases.append(lease.leaseId);
+        if (lease.valid()) releasedLeases.append(QString::fromStdString(lease.leaseId));
     }
 
-    std::optional<quint64> beginRead(const PlayableSource &, bool) override
+    std::optional<std::uint64_t> beginRead(const PlayableSource &, bool) override
     {
         ++activeReads;
-        return static_cast<quint64>(++totalBegunReads);
+        return static_cast<std::uint64_t>(++totalBegunReads);
     }
 
-    void endRead(const QString &, quint64) override
+    void endRead(const std::string &, std::uint64_t) override
     {
         --activeReads;
         ++totalEndedReads;
@@ -325,7 +326,7 @@ private slots:
 
         QElapsedTimer elapsed;
         elapsed.start();
-        backend.setSourceIdentity(MediaRef{u"example.fetcher"_s, u"seq"_s}.toUri().toStdString(), url);
+        backend.setSourceIdentity(MediaRef{"example.fetcher", "seq"}.toUri(), url);
         backend.setServiceStreamInfo(url, info);
         backend.play(url);
         QTRY_VERIFY_WITH_TIMEOUT(backend.position() >= 100, 2500);
@@ -365,7 +366,7 @@ private slots:
         backend.prepareServiceOpening(url, info, false);
         QTRY_COMPARE_WITH_TIMEOUT(requests, 1, 3000);
         QTRY_VERIFY_WITH_TIMEOUT(!backend.preparedServiceOpeningUsable(url), 3000);
-        backend.setSourceIdentity(MediaRef{u"example.fetcher"_s, u"seq"_s}.toUri().toStdString(), url);
+        backend.setSourceIdentity(MediaRef{"example.fetcher", "seq"}.toUri(), url);
         backend.setServiceStreamInfo(url, info);
         backend.play(url);
         QTRY_VERIFY_WITH_TIMEOUT(requests >= 2, 3000);
@@ -432,7 +433,7 @@ private slots:
             QTRY_VERIFY_WITH_TIMEOUT(backend.serviceOpeningCacheBytes() > 100000, 3000);
             backend.discardPreparedServiceOpening();
             muzaiten::test::NativeSignalSpy blocked(backend.serviceSourceOpenBlocked);
-            backend.setSourceIdentity(MediaRef{u"example.fetcher"_s, u"range"_s}.toUri().toStdString(), url);
+            backend.setSourceIdentity(MediaRef{"example.fetcher", "range"}.toUri(), url);
             backend.setServiceStreamInfo(url, info);
             backend.play(url);
             QTRY_COMPARE_WITH_TIMEOUT(rangeRequests, 1, 3000);
@@ -478,8 +479,8 @@ private slots:
         PlayerCore player(backend);
         player.setMediaResolver(&resolver);
         Track first, next;
-        first.path = MediaRef{u"example.fetcher"_s, u"one"_s}.toUri();
-        next.path = MediaRef{u"example.fetcher"_s, u"two"_s}.toUri();
+        first.path = MediaRef{"example.fetcher", "one"}.toUri();
+        next.path = MediaRef{"example.fetcher", "two"}.toUri();
         player.resetQueue({first, next});
         muzaiten::test::NativeSignalSpy rendered(backend->firstAudioRendered);
         player.playAt(0);
@@ -532,9 +533,9 @@ private slots:
             });
         });
         const QString url(u"http://127.0.0.1:"_s + QString::number(server.serverPort()) + u"/boot"_s);
-        const auto makeTrack = [](QString item) {
+        const auto makeTrack = [](std::string item) {
             Track track;
-            track.path = MediaRef{u"example.fetcher"_s, std::move(item)}.toUri();
+            track.path = MediaRef{"example.fetcher", std::move(item)}.toUri();
             return track;
         };
         TrackedResolver resolver;
@@ -548,8 +549,8 @@ private slots:
         backend->setStreamFetcherModeOverride(StreamFetcherMode::Host);
         PlayerCore player(backend);
         player.setMediaResolver(&resolver);
-        const Track first = makeTrack(u"one"_s);
-        const Track other = makeTrack(u"other"_s);
+        const Track first = makeTrack("one");
+        const Track other = makeTrack("other");
         if (sameTrack) player.resetQueue({first}, 0);
         else player.resetQueue({first, other}, 0);
         player.presentTrack(player.queue().at(0));
@@ -660,7 +661,7 @@ private slots:
         PlayerCore player(backend);
         player.setMediaResolver(&resolver);
         Track track;
-        track.path = MediaRef{u"example.fetcher"_s, u"boot-seq"_s}.toUri();
+        track.path = MediaRef{"example.fetcher", "boot-seq"}.toUri();
         player.resetQueue({track}, 0);
         player.presentTrack(player.queue().at(0));
         player.armBootPrefetchForRestoredCurrent();
@@ -734,7 +735,7 @@ private slots:
         PlayerCore player(backend);
         player.setMediaResolver(&resolver);
         Track track;
-        track.path = MediaRef{u"example.fetcher"_s, u"boot-range"_s}.toUri();
+        track.path = MediaRef{"example.fetcher", "boot-range"}.toUri();
         player.resetQueue({track}, 0);
         player.presentTrack(player.queue().at(0));
         player.armBootPrefetchForRestoredCurrent();
@@ -901,7 +902,7 @@ private slots:
         const std::string url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/drip";
         const auto attempt = PlaybackTiming::request();
         backend.setTimingAttempt(attempt);
-        backend.setSourceIdentity(MediaRef{QStringLiteral("example.drip"), QStringLiteral("song")}.toUri().toStdString(), url);
+        backend.setSourceIdentity(MediaRef{"example.drip", "song"}.toUri(), url);
 
         QElapsedTimer startTimer;
         startTimer.start();
@@ -973,7 +974,7 @@ private slots:
         const std::string url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/held";
         const auto attempt = PlaybackTiming::request();
         backend.setTimingAttempt(attempt);
-        backend.setSourceIdentity(MediaRef{QStringLiteral("example.held"), QStringLiteral("song")}.toUri().toStdString(), url);
+        backend.setSourceIdentity(MediaRef{"example.held", "song"}.toUri(), url);
         backend.play(url);
 
         // Continuation stall must surface quickly WHILE the buffer is still full and audio is still playing!
@@ -1421,7 +1422,7 @@ private slots:
             muzaiten::test::NativeSignalSpy stalled(backend.serviceContinuationStalled);
 
             const std::string url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/backpressure";
-            backend.setSourceIdentity(MediaRef{QStringLiteral("example.hwm"), QStringLiteral("bp")}.toUri().toStdString(), url);
+            backend.setSourceIdentity(MediaRef{"example.hwm", "bp"}.toUri(), url);
             backend.play(url);
 
             QTRY_VERIFY_WITH_TIMEOUT([&]() {
@@ -1469,7 +1470,7 @@ private slots:
             const std::string url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/hwm-hold";
             const auto attempt = PlaybackTiming::request();
             backend.setTimingAttempt(attempt);
-            backend.setSourceIdentity(MediaRef{QStringLiteral("example.hwm"), QStringLiteral("hold")}.toUri().toStdString(), url);
+            backend.setSourceIdentity(MediaRef{"example.hwm", "hold"}.toUri(), url);
             backend.play(url);
 
             QTRY_VERIFY_WITH_TIMEOUT([&]() {
@@ -1514,7 +1515,7 @@ private slots:
             muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
 
             const std::string url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/hwm-close";
-            backend.setSourceIdentity(MediaRef{QStringLiteral("example.hwm"), QStringLiteral("close")}.toUri().toStdString(), url);
+            backend.setSourceIdentity(MediaRef{"example.hwm", "close"}.toUri(), url);
             backend.play(url);
 
             QTRY_VERIFY_WITH_TIMEOUT([&]() {
@@ -1571,7 +1572,7 @@ private slots:
             PlayerCore player(backend);
             player.setMediaResolver(&resolver);
             Track t;
-            t.path = MediaRef{QStringLiteral("example.trunc"), QStringLiteral("recover")}.toUri();
+            t.path = MediaRef{"example.trunc", "recover"}.toUri();
             player.resetQueue({t});
 
             QElapsedTimer elapsed;
@@ -1581,7 +1582,7 @@ private slots:
             QVERIFY2(elapsed.elapsed() < 4000, "Truncated sequential stream waited too long to recover");
             QTRY_VERIFY_WITH_TIMEOUT(backend->position() >= 800, 4000);
             QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
-            QVERIFY(player.playbackStallReason().isEmpty());
+            QVERIFY(player.playbackStallReason().empty());
             for (const QByteArray &r : requests) {
                 QVERIFY(!r.toLower().contains("\nrange:"));
             }
@@ -1618,13 +1619,13 @@ private slots:
             player.setMediaResolver(&resolver);
             muzaiten::test::NativeSignalSpy reports(player.playbackSessionEvent);
             Track t;
-            t.path = MediaRef{QStringLiteral("example.trunc"), QStringLiteral("fail")}.toUri();
+            t.path = MediaRef{"example.trunc", "fail"}.toUri();
             player.resetQueue({t});
 
             QElapsedTimer elapsed;
             elapsed.start();
             player.playAt(0);
-            QTRY_VERIFY_WITH_TIMEOUT(!player.playbackStallReason().isEmpty(), 4000);
+            QTRY_VERIFY_WITH_TIMEOUT(!player.playbackStallReason().empty(), 4000);
             QVERIFY2(elapsed.elapsed() < 4000, "Repeated truncation hung toward the 10 s watchdog");
             QCOMPARE(resolver.resolutions, 2);
             QCOMPARE(player.playbackStallReason(), QStringLiteral("Stream connection closed unexpectedly"));
@@ -1682,7 +1683,7 @@ private slots:
             PlayerCore player(backend);
             player.setMediaResolver(&resolver);
             Track t;
-            t.path = MediaRef{QStringLiteral("example.trunc"), QStringLiteral("chunked")}.toUri();
+            t.path = MediaRef{"example.trunc", "chunked"}.toUri();
             player.resetQueue({t});
 
             QElapsedTimer elapsed;
@@ -1741,7 +1742,7 @@ private slots:
         PlayerCore player(backend);
         player.setMediaResolver(&resolver);
         Track track;
-        track.path = MediaRef{QStringLiteral("example.fetcher"), QStringLiteral("seq")}.toUri();
+        track.path = MediaRef{"example.fetcher", "seq"}.toUri();
         player.resetQueue({track});
         player.playAt(0);
         QTRY_VERIFY_WITH_TIMEOUT(backend->position() >= 800, 4000);
@@ -1789,9 +1790,9 @@ private slots:
             });
         });
 
-        const auto makeTrack = [](const QString &item) {
+        const auto makeTrack = [](const std::string &item) {
             Track t;
-            t.path = MediaRef{QStringLiteral("example.fetcher"), item}.toUri();
+            t.path = MediaRef{"example.fetcher", item}.toUri();
             t.title = item;
             return t;
         };
@@ -1806,13 +1807,12 @@ private slots:
             backend->setStreamFetcherModeOverride(StreamFetcherMode::Host);
             PlayerCore player(backend);
             player.setMediaResolver(&resolver);
-            player.resetQueue({makeTrack(QStringLiteral("t1")), makeTrack(QStringLiteral("t2")),
-                               makeTrack(QStringLiteral("t3"))});
+            player.resetQueue({makeTrack("t1"), makeTrack("t2"), makeTrack("t3")});
 
             // 1. Stop
             player.playAt(0);
             QTRY_VERIFY_WITH_TIMEOUT(backend->position() >= 150, 4000);
-            const QString leaseStop = player.activeSource().lease.leaseId;
+            const QString leaseStop = QString::fromStdString(player.activeSource().lease.leaseId);
             QVERIFY(!leaseStop.isEmpty());
             player.stop();
             QVERIFY(resolver.releasedLeases.contains(leaseStop));
@@ -1821,24 +1821,23 @@ private slots:
             // 2. Skip (Next)
             player.playAt(0);
             QTRY_VERIFY_WITH_TIMEOUT(backend->position() >= 150, 4000);
-            const QString leaseSkip = player.activeSource().lease.leaseId;
+            const QString leaseSkip = QString::fromStdString(player.activeSource().lease.leaseId);
             player.next();
             QVERIFY(resolver.releasedLeases.contains(leaseSkip));
             QTRY_COMPARE_WITH_TIMEOUT(player.queueIndex(), 1, 4000);
             QTRY_VERIFY_WITH_TIMEOUT(backend->position() >= 150, 4000);
 
             // 3. Replace (explicit jump to another track)
-            const QString leaseReplace = player.activeSource().lease.leaseId;
+            const QString leaseReplace = QString::fromStdString(player.activeSource().lease.leaseId);
             player.playAt(2);
             QVERIFY(resolver.releasedLeases.contains(leaseReplace));
             QTRY_COMPARE_WITH_TIMEOUT(player.queueIndex(), 2, 4000);
             QTRY_VERIFY_WITH_TIMEOUT(backend->position() >= 150, 4000);
 
             // 4. Disable (extension_disabled invalidation)
-            const QString leaseDisable = player.activeSource().lease.leaseId;
+            const QString leaseDisable = QString::fromStdString(player.activeSource().lease.leaseId);
             QVERIFY(resolver.invalidateCb);
-            resolver.invalidateCb(QStringLiteral("example.fetcher"), QStringLiteral("acct-1"),
-                                  {}, QStringLiteral("extension_disabled"));
+            resolver.invalidateCb("example.fetcher", "acct-1", {}, "extension_disabled");
             QTRY_COMPARE(backend->state(), PlaybackBackend::State::Stopped);
             QTRY_COMPARE(resolver.activeReads, 0);
             QVERIFY(!player.activeSource().lease.valid());
@@ -1847,7 +1846,7 @@ private slots:
             // 5. Shutdown (PlayerCore + backend destruction while stream is active)
             player.playAt(0);
             QTRY_VERIFY_WITH_TIMEOUT(backend->position() >= 150, 4000);
-            leaseShutdown = player.activeSource().lease.leaseId;
+            leaseShutdown = QString::fromStdString(player.activeSource().lease.leaseId);
             leasePreparedAtShutdown = resolver.issuedLeases.last();
             QVERIFY(!leaseShutdown.isEmpty());
             QVERIFY(!resolver.releasedLeases.contains(leaseShutdown));
@@ -1929,7 +1928,7 @@ private slots:
             const auto attempt = PlaybackTiming::request();
             attempts.append(attempt);
             backend.setTimingAttempt(attempt);
-            backend.setSourceIdentity(MediaRef{QStringLiteral("example.secret"), path}.toUri().toStdString(), url);
+            backend.setSourceIdentity(MediaRef{"example.secret", path.toStdString()}.toUri(), url);
             muzaiten::test::NativeSignalSpy finished(backend.finished);
             const int errBefore = observedErrors.size();
             backend.play(url);
@@ -2015,7 +2014,7 @@ private slots:
         // Loopback localhost URL bypasses proxy and succeeds.
         {
             const std::string url = "http://localhost:" + std::to_string(origin.serverPort()) + "/good";
-            backend.setSourceIdentity(MediaRef{QStringLiteral("example.proxy"), QStringLiteral("good")}.toUri().toStdString(), url);
+            backend.setSourceIdentity(MediaRef{"example.proxy", "good"}.toUri(), url);
             muzaiten::test::NativeSignalSpy finished(backend.finished);
             backend.play(url);
             QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 4000);
@@ -2024,7 +2023,7 @@ private slots:
         // Redirect, DASH MIME, and sniffed #EXTM3U are all refused.
         for (const QString &path : {QStringLiteral("/redir"), QStringLiteral("/dash"), QStringLiteral("/sniff-hls")}) {
             const std::string url = QStringLiteral("http://127.0.0.1:%1%2").arg(origin.serverPort()).arg(path).toStdString();
-            backend.setSourceIdentity(MediaRef{QStringLiteral("example.proxy"), path}.toUri().toStdString(), url);
+            backend.setSourceIdentity(MediaRef{"example.proxy", path.toStdString()}.toUri(), url);
             muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
             backend.play(url);
             QTRY_VERIFY_WITH_TIMEOUT(!errors.isEmpty(), 4000);
@@ -2127,7 +2126,7 @@ private slots:
             PlayerCore player(backend);
             player.setMediaResolver(&resolver);
             Track track;
-            track.path = MediaRef{QStringLiteral("example.fetcher"), QStringLiteral("oversized-cues")}.toUri();
+            track.path = MediaRef{"example.fetcher", "oversized-cues"}.toUri();
             track.durationMs = 60000;
             player.resetQueue({track});
             player.playAt(0);
@@ -2137,7 +2136,7 @@ private slots:
             QTRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing
                                          && backend->position() >= 25200 && backend->position() < 35000,
                                      10000);
-            QVERIFY(player.playbackErrorCode().isEmpty());
+            QVERIFY(player.playbackErrorCode().empty());
             for (const QByteArray &req : allRequests) {
                 QVERIFY2(!req.toLower().contains("\nrange:"), "Sequential oversized seek must not send Range");
             }
@@ -2157,7 +2156,7 @@ private slots:
             PlayerCore player(backend);
             player.setMediaResolver(&resolver);
             Track track;
-            track.path = MediaRef{QStringLiteral("example.fetcher"), QStringLiteral("unindexed-webm")}.toUri();
+            track.path = MediaRef{"example.fetcher", "unindexed-webm"}.toUri();
             track.durationMs = 60000;
             player.resetQueue({track});
             player.playAt(0);
@@ -2171,7 +2170,7 @@ private slots:
             QTRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing
                                          && backend->position() >= 8200 && backend->position() < 15000,
                                      8000);
-            QVERIFY(player.playbackErrorCode().isEmpty());
+            QVERIFY(player.playbackErrorCode().empty());
             if (mode == StreamFetcherMode::Host) {
                 for (const QByteArray &req : allRequests) {
                     QVERIFY2(!req.toLower().contains("\nrange:"), "Host sequential unindexed seek must not send Range");
@@ -2195,15 +2194,15 @@ private slots:
             PlayerCore player(backend);
             player.setMediaResolver(&resolver);
             Track track;
-            track.path = MediaRef{QStringLiteral("example.fetcher"), QStringLiteral("fail-500")}.toUri();
+            track.path = MediaRef{"example.fetcher", "fail-500"}.toUri();
             player.resetQueue({track});
             const quint64 attempt = PlaybackTiming::request();
             player.playAt(0, true, false, false, true, ResolvePurpose::Play, attempt);
 
             QTRY_COMPARE_WITH_TIMEOUT(backend->state(), PlaybackBackend::State::Error, 5000);
             QCOMPARE(backend->lastErrorCode(), std::string("source_open_failed"));
-            QCOMPARE(player.playbackErrorCode(), QStringLiteral("source_open_failed"));
-            QVERIFY(!player.playbackErrorMessage().isEmpty());
+            QCOMPARE(player.playbackErrorCode(), std::string("source_open_failed"));
+            QVERIFY(!player.playbackErrorMessage().empty());
 
             const muzaiten::native::Json timing = TimingHistory::instance().playback(
                 PlaybackTiming::attemptToken(attempt), false);
@@ -2218,7 +2217,7 @@ private slots:
             }
             QVERIFY2(sawReason, "Expected TimingHistory failed row with reason=source_open_failed");
             player.stop();
-            QVERIFY(player.playbackErrorCode().isEmpty());
+            QVERIFY(player.playbackErrorCode().empty());
         }
     }
 
@@ -2274,7 +2273,7 @@ private slots:
         PlayerCore player(backend);
         player.setMediaResolver(&resolver);
         Track track;
-        track.path = MediaRef{u"example.fetcher"_s, u"dash-evict"_s}.toUri();
+        track.path = MediaRef{"example.fetcher", "dash-evict"}.toUri();
         track.durationMs = 60000;
         player.resetQueue({track});
         player.playAt(0);
@@ -2296,7 +2295,7 @@ private slots:
                                  8000);
         QCOMPARE(resolver.resolutions, 1);
         QVERIFY(rangeRequests >= 1);
-        QVERIFY(player.playbackErrorCode().isEmpty());
+        QVERIFY(player.playbackErrorCode().empty());
         player.stop();
     }
 
@@ -2364,7 +2363,7 @@ private slots:
 
         const quint64 attempt = PlaybackTiming::request();
         backend.setTimingAttempt(attempt);
-        backend.setSourceIdentity(MediaRef{u"example.fetcher"_s, u"adopt"_s}.toUri().toStdString(), url);
+        backend.setSourceIdentity(MediaRef{"example.fetcher", "adopt"}.toUri(), url);
         backend.setServiceStreamInfo(url, info);
         backend.play(url);
         QTRY_VERIFY_WITH_TIMEOUT(backend.state() == PlaybackBackend::State::Playing && backend.position() >= 100, 3000);
@@ -2411,10 +2410,10 @@ private slots:
         player.setMediaResolver(&resolver);
 
         Track t1;
-        t1.path = MediaRef{u"example.fetcher"_s, u"past-end-1"_s}.toUri();
+        t1.path = MediaRef{"example.fetcher", "past-end-1"}.toUri();
         t1.durationMs = 30000;
         Track t2;
-        t2.path = MediaRef{u"example.fetcher"_s, u"past-end-2"_s}.toUri();
+        t2.path = MediaRef{"example.fetcher", "past-end-2"}.toUri();
         t2.durationMs = 30000;
 
         // 1. Playing single track: seek past end stops cleanly with no error and no extra fetch.
@@ -2424,7 +2423,7 @@ private slots:
         const int reqBefore = requests;
         player.seekTo(30000000);
         QTRY_COMPARE_WITH_TIMEOUT(backend->state(), PlaybackBackend::State::Stopped, 4000);
-        QVERIFY(player.playbackErrorCode().isEmpty());
+        QVERIFY(player.playbackErrorCode().empty());
         QCOMPARE(requests, reqBefore);
 
         // 2. Playing 2-track queue: seek past end advances cleanly to track 2.
@@ -2436,7 +2435,7 @@ private slots:
                                      && backend->state() == PlaybackBackend::State::Playing
                                      && backend->position() >= 150,
                                  5000);
-        QVERIFY(player.playbackErrorCode().isEmpty());
+        QVERIFY(player.playbackErrorCode().empty());
 
         // 3. Paused track: seek past end clamps near duration without error.
         player.pause();
@@ -2445,7 +2444,7 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Paused
                                      && backend->position() >= 28000 && backend->position() <= 30000,
                                  5000);
-        QVERIFY(player.playbackErrorCode().isEmpty());
+        QVERIFY(player.playbackErrorCode().empty());
         player.stop();
     }
 
@@ -2480,7 +2479,7 @@ private slots:
         info.extensionId = "example.fetcher";
         info.durationMs = 60000;
         info.representation.mode = StreamRepresentation::Mode::Sequential;
-        backend.setSourceIdentity(MediaRef{u"example.fetcher"_s, u"no-reresolve"_s}.toUri().toStdString(), url);
+        backend.setSourceIdentity(MediaRef{"example.fetcher", "no-reresolve"}.toUri(), url);
         backend.setServiceStreamInfo(url, info);
         backend.play(url);
         QTRY_VERIFY_WITH_TIMEOUT(backend.state() == PlaybackBackend::State::Playing && backend.position() >= 250, 5000);
@@ -2689,7 +2688,7 @@ private slots:
         info.representation.mode = StreamRepresentation::Mode::Ranged;
         info.representation.contentLength = wav.size();
         info.representation.etag = "\"rev-1\"";
-        backend.setSourceIdentity(MediaRef{u"example.fetcher"_s, u"revoke-cont"_s}.toUri().toStdString(), url);
+        backend.setSourceIdentity(MediaRef{"example.fetcher", "revoke-cont"}.toUri(), url);
         backend.setServiceStreamInfo(url, info);
         backend.play(url);
 

@@ -1,9 +1,11 @@
 #pragma once
 
 #include "core/AsyncResult.h"
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "core/Track.h"
 #include "extensions/ExtensionSettings.h"
+#include "extensions/SecretTypes.h"
+#include "extensions/ServiceTypes.h"
 #include <QPair>
 #include <QStringList>
 #include <optional>
@@ -25,13 +27,6 @@ struct ExtensionAction {
 struct ExtensionDestination {
     QString id, label;
     bool operator==(const ExtensionDestination &) const = default;
-};
-struct ExtensionServiceItem {
-    QString subjectKind;
-    QString service;
-    QString item;
-    std::optional<bool> playable = std::nullopt;
-    bool operator==(const ExtensionServiceItem &) const = default;
 };
 struct ExtensionStreamingCapacity {
     int peakLiveLeases = 2;
@@ -92,17 +87,6 @@ struct ExtensionReadiness {
 QString extensionReadinessName(ExtensionReadiness::State state);
 bool extensionPositiveInteger(const muzaiten::native::Json &value, qint64 &out);
 inline constexpr qint64 extensionSafeInteger = 9007199254740991LL;
-enum class ExtensionSecretBackend { Keyring = 0, SessionMemory = 1, Passphrase = 2 };
-QString extensionSecretBackendName(ExtensionSecretBackend backend);
-enum class ExtensionSecretHealth {
-    Unchecked, Ready, Locked, Denied, Unavailable, ReadOnly, Damaged,
-    Unsupported, AuthenticationFailed, WrongProfile
-};
-struct ExtensionSecretStatus {
-    ExtensionSecretBackend backend = ExtensionSecretBackend::Keyring;
-    ExtensionSecretHealth health = ExtensionSecretHealth::Unchecked;
-    muzaiten::native::Json toJson() const;
-};
 struct ExtensionStatus {
     QString releaseSource = QStringLiteral("local"), releaseTrust = QStringLiteral("Unverified");
     QString publisherFingerprint, remoteVersion, releaseHold, autoUpdateReason, failedVersion, rollbackReason, reviewDigest;

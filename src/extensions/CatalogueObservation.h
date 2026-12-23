@@ -25,15 +25,6 @@ struct AdmissionRequest {
 using AdmissionResult = muzaiten::domain::CoreResult<muzaiten::domain::CoreCommandOutcome>;
 using AdmissionReply = std::function<void(AdmissionResult)>;
 
-enum class ObservationScope : int {
-    Public = 0,
-    Account = 1,
-};
-
-// Reserved account-lane owner token for extensions with no account connection.
-inline constexpr QLatin1StringView extensionOwnerAccountToken{"@extension"};
-inline constexpr std::string_view extensionOwnerAccountTokenUtf8{"@extension"};
-
 // Durable lookup coordinate within the host profile.
 struct ObservationIdentity {
     ObservationScope scope = ObservationScope::Account;
@@ -54,7 +45,7 @@ struct ObservationIdentity {
 
     [[nodiscard]] bool valid() const
     {
-        if (ref.service.isEmpty() || ref.item.isEmpty() || ref.key.isEmpty()) return false;
+        if (ref.service.empty() || ref.item.empty() || ref.key.empty()) return false;
         if (scope == ObservationScope::Public) return extension.isEmpty() && account.isEmpty();
         return !extension.isEmpty() && !account.isEmpty();
     }
@@ -66,16 +57,19 @@ struct ObservationIdentity {
             static_cast<muzaiten::domain::ObservationScope>(scope),
             extension.toStdString(),
             account.toStdString(),
-            ref.service.toStdString(),
-            ref.item.toStdString(),
-            ref.key.toStdString(),
+            ref.service,
+            ref.item,
+            ref.key,
             recordKind,
         };
     }
     friend size_t qHash(const ObservationIdentity &key, size_t seed = 0) noexcept
     {
         return qHashMulti(seed, static_cast<int>(key.scope), key.extension, key.account,
-                          key.ref.service, key.ref.item, key.ref.key, static_cast<int>(key.recordKind));
+                          QByteArrayView(key.ref.service.data(), static_cast<qsizetype>(key.ref.service.size())),
+                          QByteArrayView(key.ref.item.data(), static_cast<qsizetype>(key.ref.item.size())),
+                          QByteArrayView(key.ref.key.data(), static_cast<qsizetype>(key.ref.key.size())),
+                          static_cast<int>(key.recordKind));
     }
 };
 
@@ -204,3 +198,13 @@ private:
 
 using PrepareObservation = std::expected<PreparedObservation, ObservationError>;
 }
+
+class ServiceRoutingTable;
+
+std::optional<std::string> resolveCatalogueItemObservation(
+    const muzaiten::domain::CoreStore &core,
+    const ServiceRoutingTable &routing,
+    const ExtensionCatalogue::Session &session,
+    const ExtensionCatalogue::Item &item,
+    muzaiten::musicdata::RecordKind recordKind,
+    bool *collisionRefused = nullptr);

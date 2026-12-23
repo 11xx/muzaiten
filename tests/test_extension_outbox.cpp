@@ -1,8 +1,8 @@
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "core/MediaRef.h"
 #include "db/SettingsMirror.h"
 #include "db/SettingsStore.h"
-#include "db/SqlUtilQt.h"
+#include "TestSqlUtilQt.h"
 #include "extensions/ExtensionHost.h"
 #include "extensions/ExtensionOutbox.h"
 #include "native/SqliteDb.h"
@@ -226,7 +226,7 @@ public:
     }
     bool start()
     {
-        if (!settings) settings = std::make_unique<SettingsStore>(directory.filePath(QStringLiteral("settings.sqlite")));
+        if (!settings) settings = std::make_unique<SettingsStore>(directory.filePath(QStringLiteral("settings.sqlite")).toStdString());
         if (!settings->isOpen()) return false;
         host = std::make_unique<ExtensionHost>(paths, *settings, timing);
         return QTest::qWaitFor([this] { return host->isStorageHealthy(); }, 5000);
@@ -252,7 +252,7 @@ public:
         while (true) {
             auto row = query->step();
             if (!row || !*row) break;
-            out.append(QJsonDocument::fromJson(SqlUtil::columnBytes(*query, 0)).object());
+            out.append(QJsonDocument::fromJson(SqlUtil::columnBytesQt(*query, 0)).object());
         }
         return out;
     }
@@ -283,7 +283,7 @@ public:
         while (true) {
             auto row = query->step();
             if (!row || !*row) break;
-            out.append({query->columnInt64(0), QJsonDocument::fromJson(SqlUtil::columnBytes(*query, 1)).object()});
+            out.append({query->columnInt64(0), QJsonDocument::fromJson(SqlUtil::columnBytesQt(*query, 1)).object()});
         }
         return out;
     }
@@ -300,10 +300,10 @@ PlaybackSessionEvent makePlaybackEvent(const QString &extensionId, const QString
                                        PlaybackSessionEvent::EndReason reason = PlaybackSessionEvent::EndReason::None)
 {
     PlaybackSessionEvent event;
-    event.sessionId = sessionId;
+    event.sessionId = sessionId.toStdString();
     event.eventSeq = seq;
     event.kind = kind;
-    event.trackPath = MediaRef{extensionId, QStringLiteral("fixture")}.toUri();
+    event.trackPath = MediaRef{extensionId.toStdString(), "fixture"}.toUri();
     event.atMs = atMs;
     event.positionMs = positionMs;
     event.audibleMs = audibleMs;
@@ -520,10 +520,10 @@ void ExtensionOutboxTest::recoveryStripsStartedAndSeekedOnlyFields()
             extId, QStringLiteral("after-started"), 1, PlaybackSessionEvent::Kind::Started,
             baseMs, 0, 0);
         started.userInitiated = true;
-        started.gaplessFrom = QStringLiteral("prev-session-1");
+        started.gaplessFrom = "prev-session-1";
         started.prospectiveStart = true;
-        started.error = QStringLiteral("transient-error");
-        started.listenId = QStringLiteral("listen-started");
+        started.error = "transient-error";
+        started.listenId = "listen-started";
         const muzaiten::native::Json startedJson = started.toJson();
         QVERIFY(startedJson.contains("user_initiated"));
         QVERIFY(startedJson.contains("gapless_from"));
@@ -541,7 +541,7 @@ void ExtensionOutboxTest::recoveryStripsStartedAndSeekedOnlyFields()
             extId, QStringLiteral("after-seeked"), 2, PlaybackSessionEvent::Kind::Seeked,
             baseMs + 200, 45000, 3200);
         seeked.seekFromMs = 3200;
-        seeked.listenId = QStringLiteral("listen-seeked");
+        seeked.listenId = "listen-seeked";
         const muzaiten::native::Json seekedJson = seeked.toJson();
         QVERIFY(seekedJson.contains("from_ms"));
         QVERIFY(first.append(extId, seekedJson)->ok);
@@ -757,12 +757,12 @@ void ExtensionOutboxTest::schemaOneMigrationPreservesBytesAndRollsBackOnRecovery
             auto r1 = sql->step();
             QVERIFY(r1.has_value() && *r1);
             QCOMPARE(sql->columnInt(0), 4);
-            QCOMPARE(SqlUtil::columnBytes(*sql, 1), finished);
+            QCOMPARE(SqlUtil::columnBytesQt(*sql, 1), finished);
             QCOMPARE(sql->columnInt(2), 333);
             auto r2 = sql->step();
             QVERIFY(r2.has_value() && *r2);
             QCOMPARE(sql->columnInt(0), 8);
-            QCOMPARE(SqlUtil::columnBytes(*sql, 1), progress);
+            QCOMPARE(SqlUtil::columnBytesQt(*sql, 1), progress);
             QVERIFY(sql->columnIsNull(2));
             auto r3 = sql->step();
             QVERIFY(r3.has_value() && !*r3);
@@ -803,7 +803,7 @@ void ExtensionOutboxTest::schemaOneMigrationPreservesBytesAndRollsBackOnRecovery
             QVERIFY(sql.has_value());
             auto r = sql->step();
             QVERIFY(r.has_value() && *r);
-            QCOMPARE(SqlUtil::columnBytes(*sql, 0), finished);
+            QCOMPARE(SqlUtil::columnBytesQt(*sql, 0), finished);
             QCOMPARE(sql->columnInt(1), 333);
         }
         {
@@ -811,7 +811,7 @@ void ExtensionOutboxTest::schemaOneMigrationPreservesBytesAndRollsBackOnRecovery
             QVERIFY(sql.has_value());
             auto r = sql->step();
             QVERIFY(r.has_value() && *r);
-            QCOMPARE(SqlUtil::columnBytes(*sql, 0), progress);
+            QCOMPARE(SqlUtil::columnBytesQt(*sql, 0), progress);
             QVERIFY(sql->columnIsNull(1));
         }
         {
@@ -819,7 +819,7 @@ void ExtensionOutboxTest::schemaOneMigrationPreservesBytesAndRollsBackOnRecovery
             QVERIFY(sql.has_value());
             auto r = sql->step();
             QVERIFY(r.has_value() && *r);
-            QCOMPARE(SqlUtil::columnBytes(*sql, 0), finished);
+            QCOMPARE(SqlUtil::columnBytesQt(*sql, 0), finished);
             QVERIFY(sql->columnInt(1) != 0);
         }
         {
@@ -827,7 +827,7 @@ void ExtensionOutboxTest::schemaOneMigrationPreservesBytesAndRollsBackOnRecovery
             QVERIFY(sql.has_value());
             auto r = sql->step();
             QVERIFY(r.has_value() && *r);
-            QCOMPARE(muzaiten::jsonqt::parseJsonObject(SqlUtil::columnBytes(*sql, 0)).value_or(muzaiten::native::Json::object()), terminal);
+            QCOMPARE(muzaiten::jsonqt::parseJsonObject(SqlUtil::columnBytesQt(*sql, 0)).value_or(muzaiten::native::Json::object()), terminal);
             QVERIFY(sql->columnInt(1) != 0);
         }
         {
@@ -1007,7 +1007,7 @@ void ExtensionOutboxTest::faultyMigrationDroppingUnackedRowsFailsAndRollsBack()
             auto r = sql->step();
             QVERIFY(r.has_value() && *r);
             QCOMPARE(sql->columnInt(0), 7);
-            QCOMPARE(SqlUtil::columnBytes(*sql, 1), unacked);
+            QCOMPARE(SqlUtil::columnBytesQt(*sql, 1), unacked);
             QVERIFY(sql->columnIsNull(2));
             auto r2 = sql->step();
             QVERIFY(r2.has_value() && !*r2);
@@ -1175,7 +1175,7 @@ void ExtensionOutboxTest::failedNonStartAppendsAreRetriedInOrderAndRecover()
     auto admitted = std::make_shared<std::optional<bool>>();
     fx.host->resolver().admitPlayback(
         makePlaybackEvent(id, sessionId, 1, PlaybackSessionEvent::Kind::Started, baseMs, 0, 0),
-        [admitted](bool ok, QString) { *admitted = ok; });
+        [admitted](bool ok, std::string) { *admitted = ok; });
     QVERIFY(QTest::qWaitFor([admitted] { return admitted->has_value(); }, 5000));
     QVERIFY(admitted->value());
     QVERIFY(QTest::qWaitFor([&] { return fx.acceptedEvents(id).size() == 1; }, 5000));
@@ -1295,7 +1295,7 @@ void ExtensionOutboxTest::unrecoveredEndedAppendKeepsSessionOpenForRestartRecove
     auto admitted = std::make_shared<std::optional<bool>>();
     fx.host->resolver().admitPlayback(
         makePlaybackEvent(id, sessionId, 1, PlaybackSessionEvent::Kind::Started, baseMs, 0, 0),
-        [admitted](bool ok, QString) { *admitted = ok; });
+        [admitted](bool ok, std::string) { *admitted = ok; });
     QVERIFY(QTest::qWaitFor([admitted] { return admitted->has_value() && admitted->value(); }, 5000));
     fx.host->recordSessionEvent(
         makePlaybackEvent(id, sessionId, 2, PlaybackSessionEvent::Kind::Progress, baseMs + 5000, 7777, 7777));

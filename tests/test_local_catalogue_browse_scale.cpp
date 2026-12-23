@@ -457,29 +457,28 @@ QByteArray digestBrowseIndex(const LocalCatalogue::BrowseIndex &idx)
     QCryptographicHash h(QCryptographicHash::Sha256);
     const auto addInt = [&](qint64 v) { h.addData(QByteArrayView(reinterpret_cast<const char *>(&v), sizeof(v))); };
     const auto addBytes = [&](const QByteArray &b) { addInt(b.size()); h.addData(b); };
-    const auto addStr = [&](const QString &s) { addBytes(s.toUtf8()); };
-    addInt(idx.artists.size());
-    for (auto it = idx.artists.cbegin(); it != idx.artists.cend(); ++it) {
-        addStr(it.key()); addStr(it->display.browseId); addStr(it->display.name); addStr(it->display.browseDetail); addInt(it->display.albumCount);
-        addInt(it->albums.size());
-        for (auto ait = it->albums.cbegin(); ait != it->albums.cend(); ++ait) { addStr(ait.key()); addInt(ait.value().size()); for (const qsizetype o : ait.value()) addInt(o); }
+    const auto addStr = [&](const std::string &s) { addInt(static_cast<qint64>(s.size())); h.addData(QByteArrayView(s.data(), static_cast<qsizetype>(s.size()))); };
+    addInt(static_cast<qint64>(idx.artists.size()));
+    for (const auto &[artKey, art] : idx.artists) {
+        addStr(artKey); addStr(art.display.browseId); addStr(art.display.name); addStr(art.display.browseDetail); addInt(art.display.albumCount);
+        addInt(static_cast<qint64>(art.albums.size()));
+        for (const auto &[albKey, offsets] : art.albums) { addStr(albKey); addInt(static_cast<qint64>(offsets.size())); for (const std::size_t o : offsets) addInt(static_cast<qint64>(o)); }
     }
-    addInt(idx.albums.size());
-    for (auto it = idx.albums.cbegin(); it != idx.albums.cend(); ++it) {
-        const auto &alb = it.value();
-        addStr(it.key()); addStr(alb.display.browseId); addStr(alb.display.title); addStr(alb.display.albumArtistName);
+    addInt(static_cast<qint64>(idx.albums.size()));
+    for (const auto &[albKey, alb] : idx.albums) {
+        addStr(albKey); addStr(alb.display.browseId); addStr(alb.display.title); addStr(alb.display.albumArtistName);
         addStr(alb.display.date); addStr(alb.display.originalDate); addStr(alb.display.representativeDir); addStr(alb.display.browseDetail);
-        addInt(alb.display.trackCount); addStr(alb.artistKey); addInt(alb.commonAlbumArtists.size());
+        addInt(alb.display.trackCount); addStr(alb.artistKey); addInt(static_cast<qint64>(alb.commonAlbumArtists.size()));
         for (const auto &aa : alb.commonAlbumArtists) addStr(aa);
-        addInt(alb.sources.size());
+        addInt(static_cast<qint64>(alb.sources.size()));
         for (const auto &src : alb.sources) {
-            addStr(src.path); addBytes(src.file); addBytes(src.slot); addInt(src.version); addInt(src.medium); addInt(src.position); addStr(src.title);
+            addStr(src.path); addStr(src.file); addStr(src.slot); addInt(src.version); addInt(src.medium); addInt(src.position); addStr(src.title);
             const auto id = alb.identity(src);
             addStr(id.artistKey); addStr(id.albumKey); addStr(id.release); addStr(id.slot); addStr(id.recording);
             addStr(id.canonicalRecording); addStr(id.observedRecording);
-            addInt(id.albumArtists.size()); for (const auto &aa : id.albumArtists) addStr(aa);
-            addInt(id.sourceLinks.size()); for (const auto &l : id.sourceLinks) addStr(l);
-            addInt(id.playLinks.size()); for (const auto &l : id.playLinks) addStr(l);
+            addInt(static_cast<qint64>(id.albumArtists.size())); for (const auto &aa : id.albumArtists) addStr(aa);
+            addInt(static_cast<qint64>(id.sourceLinks.size())); for (const auto &l : id.sourceLinks) addStr(l);
+            addInt(static_cast<qint64>(id.playLinks.size())); for (const auto &l : id.playLinks) addStr(l);
             const auto recId = alb.recordingId(src);
             addBytes(QByteArray(recId.data(), static_cast<qsizetype>(recId.size())));
         }
@@ -512,55 +511,55 @@ private slots:
         const auto idx = LocalCatalogue::makeBrowseIndex(*core, *rev, std::nullopt, true, [] { return false; });
         const auto idxNoPh = LocalCatalogue::makeBrowseIndex(*core, *rev, std::nullopt, false, [] { return false; });
         int totalSrc = 0, noPhSrc = 0;
-        for (const auto &alb : idx.albums) totalSrc += static_cast<int>(alb.sources.size());
-        for (const auto &alb : idxNoPh.albums) noPhSrc += static_cast<int>(alb.sources.size());
+        for (const auto &[k, alb] : idx.albums) totalSrc += static_cast<int>(alb.sources.size());
+        for (const auto &[k, alb] : idxNoPh.albums) noPhSrc += static_cast<int>(alb.sources.size());
         QCOMPARE(totalSrc, cfg.capturedFiles + cfg.placeholderFiles);
         QCOMPARE(noPhSrc, cfg.capturedFiles);
 
         // Multi-disc concrete edition ordering and identity round-trip.
-        const QString concKey = QString::fromStdString(sum.concreteEditionRelease);
+        const std::string concKey = sum.concreteEditionRelease;
         QVERIFY(idx.albums.contains(concKey));
-        const auto &conc = idx.albums.value(concKey);
-        QCOMPARE(conc.display.title, QStringLiteral("Concrete Edition 0"));
-        QCOMPARE(conc.sources.first().medium, 1); QCOMPARE(conc.sources.first().position, 1); QCOMPARE(conc.sources.last().medium, 2);
-        for (qsizetype i = 1; i < conc.sources.size(); ++i) {
+        const auto &conc = idx.albums.at(concKey);
+        QCOMPARE(conc.display.title, std::string("Concrete Edition 0"));
+        QCOMPARE(conc.sources.front().medium, 1); QCOMPARE(conc.sources.front().position, 1); QCOMPARE(conc.sources.back().medium, 2);
+        for (std::size_t i = 1; i < conc.sources.size(); ++i) {
             const auto &a = conc.sources[i - 1], &b = conc.sources[i];
             QVERIFY(std::tie(a.medium, a.position, a.path, a.file, a.slot) <= std::tie(b.medium, b.position, b.path, b.file, b.slot));
         }
         for (const auto &src : conc.sources) {
             const auto id = conc.identity(src);
-            QCOMPARE(id.release, concKey); QCOMPARE(id.albumKey, concKey); QVERIFY(!id.slot.isEmpty());
-            QCOMPARE(QString::fromStdString(conc.recordingId(src)), id.recording);
-            QCOMPARE(id.sourceLinks.size(), 1); QCOMPARE(id.playLinks.size(), 1);
+            QCOMPARE(id.release, concKey); QCOMPARE(id.albumKey, concKey); QVERIFY(!id.slot.empty());
+            QCOMPARE(conc.recordingId(src), id.recording);
+            QCOMPARE(id.sourceLinks.size(), std::size_t{1}); QCOMPARE(id.playLinks.size(), std::size_t{1});
         }
 
         // catalogue-metadata/1 overrides on concrete edition and scanner release.
-        const QString ovEdKey = QString::fromStdString(sum.overriddenEditionRelease);
-        QCOMPARE(idx.albums.value(ovEdKey).display.title, QStringLiteral("Catalogue Override Edition"));
-        QCOMPARE(idx.albums.value(ovEdKey).display.albumArtistName, QStringLiteral("Artist 2"));
+        const std::string ovEdKey = sum.overriddenEditionRelease;
+        QCOMPARE(idx.albums.at(ovEdKey).display.title, std::string("Catalogue Override Edition"));
+        QCOMPARE(idx.albums.at(ovEdKey).display.albumArtistName, std::string("Artist 2"));
         bool sawScanOv = false, sawFallback = false;
-        for (const auto &alb : idx.albums) {
-            if (alb.display.title == QStringLiteral("Catalogue Override Scanner Single")) {
+        for (const auto &[k, alb] : idx.albums) {
+            if (alb.display.title == "Catalogue Override Scanner Single") {
                 sawScanOv = true; QCOMPARE(alb.display.trackCount, cfg.capturedFiles / cfg.albums);
             }
             for (const auto &src : alb.sources) {
-                if (src.path == QString::fromStdString(sum.fallbackPerformerFile)) {
-                    sawFallback = true; QCOMPARE(alb.display.albumArtistName, QString::fromStdString(sum.fallbackPerformerArtist));
-                    QVERIFY(alb.commonAlbumArtists.isEmpty());
+                if (src.path == sum.fallbackPerformerFile) {
+                    sawFallback = true; QCOMPARE(alb.display.albumArtistName, sum.fallbackPerformerArtist);
+                    QVERIFY(alb.commonAlbumArtists.empty());
                 }
             }
         }
         QVERIFY(sawScanOv); QVERIFY(sawFallback);
 
         // Artist alias merge and group mode coverage.
-        const QString canonArt = QStringLiteral("core-artist/") + QString::fromStdString(sum.aliasedCanonicalArtist);
-        QVERIFY(idx.artists.value(canonArt).albums.contains(concKey));
-        QVERIFY(idx.artists.value(canonArt).albums.contains(QString::fromStdString(sum.aliasedEditionRelease)));
+        const std::string canonArt = "core-artist/" + sum.aliasedCanonicalArtist;
+        QVERIFY(idx.artists.at(canonArt).albums.contains(concKey));
+        QVERIFY(idx.artists.at(canonArt).albums.contains(sum.aliasedEditionRelease));
         for (const auto mode : {BrowseGroupMode::AlbumArtistCombined, BrowseGroupMode::TrackArtist,
                                 BrowseGroupMode::Genre, BrowseGroupMode::Year, BrowseGroupMode::Composer}) {
             const auto mIdx = LocalCatalogue::makeBrowseIndex(*core, *rev, std::nullopt, false, [] { return false; }, 128 * 1024 * 1024, mode);
-            int mSrc = 0; for (const auto &alb : mIdx.albums) mSrc += static_cast<int>(alb.sources.size());
-            QCOMPARE(mSrc, cfg.capturedFiles); QVERIFY(!mIdx.artists.isEmpty());
+            int mSrc = 0; for (const auto &[k, alb] : mIdx.albums) mSrc += static_cast<int>(alb.sources.size());
+            QCOMPARE(mSrc, cfg.capturedFiles); QVERIFY(!mIdx.artists.empty());
         }
         auto transientCore = CoreStore::open(*corePath);
         QVERIFY(transientCore);
@@ -632,7 +631,7 @@ private slots:
             const auto idx = LocalCatalogue::makeBrowseIndex(*core, *rev, std::nullopt, false, [] { return false; }, 128 * 1024 * 1024, mode);
             const qint64 elapsedMs = clock.elapsed(); getrusage(RUSAGE_SELF, &after);
             const auto toMs = [](timeval tv) { return tv.tv_sec * 1000.0 + tv.tv_usec / 1000.0; };
-            int sources = 0; for (const auto &alb : idx.albums) sources += static_cast<int>(alb.sources.size());
+            int sources = 0; for (const auto &[k, alb] : idx.albums) sources += static_cast<int>(alb.sources.size());
             qInfo().noquote() << QStringLiteral("BENCH run=%1 reader=%2 group=%3 wall_ms=%4 user_ms=%5 sys_ms=%6 rss_kib=%7 artists=%8 albums=%9 sources=%10 digest=%11")
                 .arg(r).arg(useTransient ? QStringLiteral("transient") : QStringLiteral("reusable"))
                 .arg(mode == BrowseGroupMode::TrackArtist ? QStringLiteral("track_artist") : QStringLiteral("album_artist"))

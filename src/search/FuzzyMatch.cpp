@@ -1,82 +1,58 @@
 // C++ port of fzf's fuzzy matching algorithm.
 // Ported from: github.com/junegunn/fzf src/algo/algo.go (MIT licence)
-//
-// Key differences from the Go original:
-//  - Input is a Qt QString (QChar, UTF-16 internally) instead of util.Chars.
-//  - No slab allocator — we use QVector for scratch space.
-//  - normalizeRune is omitted (not needed for music metadata matching).
-//  - The boundary-scheme is "default" (no path/history variant).
 
 #include "search/FuzzyMatch.h"
 
-#include <QChar>
-#include <QString>
-#include <QVector>
+#include "native/Utf8.h"
 
 #include <algorithm>
 #include <climits>
+#include <cstdint>
+#include <span>
+#include <vector>
 
 namespace Search {
 
-// ---- scratch slab ----------------------------------------------------------
-// fuzzyMatchV2 is called once per text field per record — millions of times for
-// a single keystroke over a large library. Allocating its DP scratch on every
-// call dominates the cost and, worse, serialises parallel scans on the heap
-// allocator's lock. Mirror fzf's slab: one reusable scratch per thread, grown
-// on demand and reset (not reallocated) each call.
 namespace {
 
-struct FuzzyScratch {
-    QVector<QChar>   T;       // normalized text over the candidate range
-    QVector<int16_t> B;       // boundary bonus per position
-    QVector<int32_t> F;       // first occurrence offset per pattern char
-    QVector<int16_t> H0, C0;  // first DP row (score / consecutive)
-    QVector<int16_t> H, C;    // DP matrix, M rows × width
+enum class CharClass : int {
+    White     = 0,
+    NonWord   = 1,
+    Delimiter = 2,
+    Lower     = 3,
+    Upper     = 4,
+    Letter    = 5,
+    Number    = 6,
 };
 
-FuzzyScratch &fuzzyScratch()
+constexpr bool isDelimiterAscii(char c) noexcept
 {
-    thread_local FuzzyScratch s;
-    return s;
+    return c == '/' || c == ',' || c == ':' || c == ';' || c == '|';
 }
 
-} // namespace
-
-// ---- character class -------------------------------------------------------
-
-enum class CharClass : int {
-    White    = 0,
-    NonWord  = 1,
-    Delimiter= 2,
-    Lower    = 3,
-    Upper    = 4,
-    Letter   = 5,
-    Number   = 6,
-};
-
-static const char *kDelimiters = "/,:;|";
-
-static CharClass charClassOf(QChar c)
+CharClass charClassOf(char c) noexcept
 {
-    if (c.isLower())      return CharClass::Lower;
-    if (c.isUpper())      return CharClass::Upper;
-    if (c.isDigit())      return CharClass::Number;
-    if (c.isLetter())     return CharClass::Letter;
-    if (c.isSpace())      return CharClass::White;
-    const char ascii = c.toLatin1();
-    if (ascii != 0) {
-        for (const char *d = kDelimiters; *d; ++d) {
-            if (ascii == *d) return CharClass::Delimiter;
-        }
-    }
+    if (c >= 'a' && c <= 'z') return CharClass::Lower;
+    if (c >= 'A' && c <= 'Z') return CharClass::Upper;
+    if (c >= '0' && c <= '9') return CharClass::Number;
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f') return CharClass::White;
+    if (isDelimiterAscii(c)) return CharClass::Delimiter;
     return CharClass::NonWord;
 }
 
-static int16_t bonusFor(CharClass prev, CharClass cur)
+CharClass charClassOf(char32_t c) noexcept
 {
-    // fzf: `class > charNonWord` — a word boundary requires the matched char to
-    // be a delimiter or word char, not a non-word symbol itself (which falls
-    // through to bonusNonWord below).
+    if (c <= 0x7Fu) return charClassOf(static_cast<char>(c));
+    if (muzaiten::native::isUnicodeLower(c))  return CharClass::Lower;
+    if (muzaiten::native::isUnicodeUpper(c))  return CharClass::Upper;
+    if (muzaiten::native::isUnicodeDigit(c))  return CharClass::Number;
+    if (muzaiten::native::isUnicodeLetter(c)) return CharClass::Letter;
+    if (muzaiten::native::isUnicodeSpace(c))  return CharClass::White;
+    return CharClass::NonWord;
+}
+
+int16_t bonusFor(CharClass prev, CharClass cur) noexcept
+{
     if (cur > CharClass::NonWord) {
         switch (prev) {
         case CharClass::White:     return bonusBoundaryWhite;
@@ -90,48 +66,92 @@ static int16_t bonusFor(CharClass prev, CharClass cur)
         return static_cast<int16_t>(bonusCamel123);
     }
     switch (cur) {
-    case CharClass::NonWord:  return static_cast<int16_t>(bonusNonWord);
-    case CharClass::Delimiter:return static_cast<int16_t>(bonusNonWord);
-    case CharClass::White:    return bonusBoundaryWhite;
+    case CharClass::NonWord:   return static_cast<int16_t>(bonusNonWord);
+    case CharClass::Delimiter: return static_cast<int16_t>(bonusNonWord);
+    case CharClass::White:     return bonusBoundaryWhite;
     default: break;
     }
     return 0;
 }
 
-static int16_t bonusAt(QStringView text, int idx)
+template <typename CharT>
+int16_t bonusAt(std::span<const CharT> text, int idx) noexcept
 {
     if (idx == 0) return bonusBoundaryWhite;
-    return bonusFor(charClassOf(text[idx - 1]), charClassOf(text[idx]));
+    return bonusFor(charClassOf(text[static_cast<std::size_t>(idx - 1)]),
+                    charClassOf(text[static_cast<std::size_t>(idx)]));
 }
 
-static QChar normalize(QChar c, bool caseSensitive)
+char normalizeChar(char c, bool caseSensitive) noexcept
 {
-    if (!caseSensitive && c.isUpper()) return c.toLower();
+    if (!caseSensitive && c >= 'A' && c <= 'Z') return static_cast<char>(c + 0x20);
     return c;
 }
 
-// ---- exactMatchNaive -------------------------------------------------------
-
-MatchResult exactMatchNaive(const QString &text,
-                              const QString &pattern,
-                              bool caseSensitive,
-                              bool withPositions)
+char32_t normalizeChar(char32_t c, bool caseSensitive) noexcept
 {
-    if (pattern.isEmpty()) return {0, 0, 0, {}};
+    if (!caseSensitive) return muzaiten::native::toLowerCodePoint(c);
+    return c;
+}
 
-    const int N = static_cast<int>(text.length());
-    const int M = static_cast<int>(pattern.length());
+bool isPureAscii(std::string_view s) noexcept
+{
+    for (const unsigned char c : s) {
+        if (c >= 0x80u) return false;
+    }
+    return true;
+}
+
+struct FuzzyScratch {
+    std::vector<char32_t> decodeText;
+    std::vector<char32_t> decodePat;
+    std::vector<char32_t> T32;
+    std::vector<char>     T8;
+    std::vector<int16_t>  B;
+    std::vector<int32_t>  F;
+    std::vector<int16_t>  H0, C0;
+    std::vector<int16_t>  H, C;
+};
+
+FuzzyScratch &fuzzyScratch()
+{
+    thread_local FuzzyScratch s;
+    return s;
+}
+
+void decodeInto(std::string_view s, std::vector<char32_t> &out)
+{
+    out.clear();
+    out.reserve(s.size());
+    std::size_t off = 0;
+    char32_t cp = 0;
+    while (off < s.size()) {
+        off += muzaiten::native::decodeUtf8(s, off, cp);
+        out.push_back(cp);
+    }
+}
+
+template <typename CharT>
+MatchResult exactMatchNaiveImpl(std::span<const CharT> text,
+                                std::span<const CharT> pattern,
+                                bool caseSensitive,
+                                bool withPositions)
+{
+    if (pattern.empty()) return {0, 0, 0, {}};
+
+    const int N = static_cast<int>(text.size());
+    const int M = static_cast<int>(pattern.size());
     if (N < M) return {};
 
-    int bestPos  = -1;
+    int bestPos = -1;
     int16_t bestBonus = -1;
 
     int pidx = 0;
     int16_t firstBonus = 0;
 
     for (int i = 0; i < N; ++i) {
-        const QChar c = normalize(text[i], caseSensitive);
-        const QChar p = normalize(pattern[pidx], caseSensitive);
+        const CharT c = normalizeChar(text[static_cast<std::size_t>(i)], caseSensitive);
+        const CharT p = normalizeChar(pattern[static_cast<std::size_t>(pidx)], caseSensitive);
 
         if (c == p) {
             if (pidx == 0) {
@@ -141,11 +161,9 @@ MatchResult exactMatchNaive(const QString &text,
             if (pidx == M) {
                 if (firstBonus > bestBonus) {
                     bestBonus = firstBonus;
-                    bestPos   = i; // position of last char of this match
+                    bestPos = i;
                 }
-                // Early exit on boundary match
                 if (firstBonus >= bonusBoundaryWhite) break;
-                // Reset to look for better occurrence
                 i -= pidx - 1;
                 pidx = 0;
                 firstBonus = 0;
@@ -162,21 +180,20 @@ MatchResult exactMatchNaive(const QString &text,
     const int sidx = bestPos - M + 1;
     const int eidx = bestPos + 1;
 
-    // Score: use the fzf calculateScore helper approach (simplified inline)
     int score = 0;
     int consecutive = 0;
     int16_t firstBonusInRun = 0;
     bool inGap = false;
-    CharClass prevClass = (sidx > 0) ? charClassOf(text[sidx - 1]) : CharClass::White;
+    CharClass prevClass = (sidx > 0) ? charClassOf(text[static_cast<std::size_t>(sidx - 1)]) : CharClass::White;
 
-    QVector<int> positions;
-    if (withPositions) positions.reserve(M);
+    std::vector<int> positions;
+    if (withPositions) positions.reserve(static_cast<std::size_t>(M));
 
     for (int idx = sidx; idx < eidx; ++idx) {
-        const QChar c = normalize(text[idx], caseSensitive);
-        const CharClass cc = charClassOf(text[idx]);
-        if (c == normalize(pattern[idx - sidx], caseSensitive)) {
-            if (withPositions) positions.append(idx);
+        const CharT c = normalizeChar(text[static_cast<std::size_t>(idx)], caseSensitive);
+        const CharClass cc = charClassOf(text[static_cast<std::size_t>(idx)]);
+        if (c == normalizeChar(pattern[static_cast<std::size_t>(idx - sidx)], caseSensitive)) {
+            if (withPositions) positions.push_back(idx);
             score += scoreMatch;
             int16_t bonus = bonusFor(prevClass, cc);
             if (consecutive == 0) {
@@ -205,26 +222,23 @@ MatchResult exactMatchNaive(const QString &text,
         prevClass = cc;
     }
 
-    return {sidx, eidx, score, withPositions ? positions : QVector<int>{}};
+    return {sidx, eidx, score, withPositions ? std::move(positions) : std::vector<int>{}};
 }
 
-// ---- fuzzyMatchV2 ----------------------------------------------------------
-// Modified Smith-Waterman DP.
-
-// Greedy V1 used as fallback for very large inputs (same as fzf).
-static MatchResult fuzzyMatchV1(QStringView text,
-                                QStringView pattern,
-                                bool caseSensitive,
-                                bool withPositions)
+template <typename CharT>
+MatchResult fuzzyMatchV1Impl(std::span<const CharT> text,
+                             std::span<const CharT> pattern,
+                             bool caseSensitive,
+                             bool withPositions)
 {
-    const int N = static_cast<int>(text.length());
-    const int M = static_cast<int>(pattern.length());
+    const int N = static_cast<int>(text.size());
+    const int M = static_cast<int>(pattern.size());
 
-    // Forward scan: find first fuzzy match extent
     int firstIdx = 0, lastIdx = -1;
     int pidx = 0;
     for (int i = 0; i < N && pidx < M; ++i) {
-        if (normalize(text[i], caseSensitive) == normalize(pattern[pidx], caseSensitive)) {
+        if (normalizeChar(text[static_cast<std::size_t>(i)], caseSensitive)
+            == normalizeChar(pattern[static_cast<std::size_t>(pidx)], caseSensitive)) {
             if (pidx == 0) firstIdx = i;
             lastIdx = i;
             ++pidx;
@@ -232,33 +246,32 @@ static MatchResult fuzzyMatchV1(QStringView text,
     }
     if (pidx != M) return {};
 
-    // Backward scan to find shortest match
     int sidx = firstIdx, eidx = lastIdx + 1;
     pidx = M - 1;
     for (int i = lastIdx; i >= 0 && pidx >= 0; --i) {
-        if (normalize(text[i], caseSensitive) == normalize(pattern[pidx], caseSensitive)) {
+        if (normalizeChar(text[static_cast<std::size_t>(i)], caseSensitive)
+            == normalizeChar(pattern[static_cast<std::size_t>(pidx)], caseSensitive)) {
             if (pidx == 0) { sidx = i; break; }
             --pidx;
         }
     }
 
-    // Score via calculateScore
     int score = 0;
     int consecutive = 0;
     int16_t firstBonusInRun = 0;
     bool inGap = false;
-    CharClass prevClass = (sidx > 0) ? charClassOf(text[sidx - 1]) : CharClass::White;
+    CharClass prevClass = (sidx > 0) ? charClassOf(text[static_cast<std::size_t>(sidx - 1)]) : CharClass::White;
     int patIdx = 0;
 
-    QVector<int> positions;
-    if (withPositions) positions.reserve(M);
+    std::vector<int> positions;
+    if (withPositions) positions.reserve(static_cast<std::size_t>(M));
 
     for (int idx = sidx; idx < eidx; ++idx) {
-        const QChar textC  = normalize(text[idx], caseSensitive);
-        const QChar patC   = normalize(pattern[patIdx], caseSensitive);
-        const CharClass cc = charClassOf(text[idx]);
+        const CharT textC = normalizeChar(text[static_cast<std::size_t>(idx)], caseSensitive);
+        const CharT patC  = normalizeChar(pattern[static_cast<std::size_t>(patIdx)], caseSensitive);
+        const CharClass cc = charClassOf(text[static_cast<std::size_t>(idx)]);
         if (textC == patC) {
-            if (withPositions) positions.append(idx);
+            if (withPositions) positions.push_back(idx);
             score += scoreMatch;
             int16_t bonus = bonusFor(prevClass, cc);
             if (consecutive == 0) {
@@ -285,155 +298,144 @@ static MatchResult fuzzyMatchV1(QStringView text,
         }
         prevClass = cc;
     }
-    return {sidx, eidx, score, withPositions ? positions : QVector<int>{}};
+    return {sidx, eidx, score, withPositions ? std::move(positions) : std::vector<int>{}};
 }
 
-MatchResult fuzzyMatchV2(QStringView text,
-                         QStringView pattern,
-                         bool caseSensitive,
-                         bool withPositions)
+template <typename CharT>
+MatchResult fuzzyMatchV2Impl(std::span<const CharT> text,
+                             std::span<const CharT> pattern,
+                             bool caseSensitive,
+                             bool withPositions,
+                             std::vector<CharT> &T,
+                             FuzzyScratch &sc)
 {
-    if (pattern.isEmpty()) return {0, 0, 0, {}};
+    if (pattern.empty()) return {0, 0, 0, {}};
 
-    const int M = static_cast<int>(pattern.length());
-    const int N = static_cast<int>(text.length());
+    const int M = static_cast<int>(pattern.size());
+    const int N = static_cast<int>(text.size());
     if (M > N) return {};
 
-    // Fallback for large n*m or long pattern (same threshold as fzf)
-    constexpr qint64 kSlabSize = 100 * 1024; // ~100k int16 slots
-    if (static_cast<qint64>(N) * M > kSlabSize || M > 1000) {
-        return fuzzyMatchV1(text, pattern, caseSensitive, withPositions);
+    constexpr std::int64_t kSlabSize = 100 * 1024;
+    if (static_cast<std::int64_t>(N) * M > kSlabSize || M > 1000) {
+        return fuzzyMatchV1Impl(text, pattern, caseSensitive, withPositions);
     }
 
-    // Phase 1: Find the range [minIdx, maxIdx) where the pattern can appear
-    // (first pattern-char occurrence to last pattern-char occurrence).
-    // Build lowercased rune array T over this range, bonus array B, first-occurrence F.
     int minIdx = -1, maxIdx = -1;
     {
-        // Forward pass: find first occurrence of each pattern char
         int pidx = 0;
         for (int i = 0; i < N && pidx < M; ++i) {
-            if (normalize(text[i], caseSensitive) == normalize(pattern[pidx], caseSensitive)) {
+            if (normalizeChar(text[static_cast<std::size_t>(i)], caseSensitive)
+                == normalizeChar(pattern[static_cast<std::size_t>(pidx)], caseSensitive)) {
                 if (pidx == 0) minIdx = (i > 0) ? i - 1 : 0;
                 maxIdx = i;
                 ++pidx;
             }
         }
         if (pidx != M) return {};
-        // Scan backwards for the last occurrence of the last pattern char
-        const QChar lastPatC = normalize(pattern[M - 1], caseSensitive);
+        const CharT lastPatC = normalizeChar(pattern[static_cast<std::size_t>(M - 1)], caseSensitive);
         for (int i = N - 1; i > maxIdx; --i) {
-            if (normalize(text[i], caseSensitive) == lastPatC) {
+            if (normalizeChar(text[static_cast<std::size_t>(i)], caseSensitive) == lastPatC) {
                 maxIdx = i;
                 break;
             }
         }
         if (minIdx < 0) minIdx = 0;
-        ++maxIdx; // exclusive
+        ++maxIdx;
     }
 
     const int rangeN = maxIdx - minIdx;
 
-    // Build T (normalized chars), B (bonus), F (first occurrence per pattern char).
-    // Reuse this thread's scratch; resize keeps the capacity across calls.
-    FuzzyScratch &sc = fuzzyScratch();
-    sc.T.resize(rangeN);
-    sc.B.resize(rangeN);
-    sc.F.fill(-1, M);
-    QVector<QChar>   &T = sc.T;
-    QVector<int16_t> &B = sc.B;
-    QVector<int32_t> &F = sc.F;
+    T.resize(static_cast<std::size_t>(rangeN));
+    sc.B.resize(static_cast<std::size_t>(rangeN));
+    sc.F.assign(static_cast<std::size_t>(M), -1);
+    auto &B = sc.B;
+    auto &F = sc.F;
 
-    CharClass prevClass = (minIdx > 0) ? charClassOf(text[minIdx - 1]) : CharClass::White;
+    CharClass prevClass = (minIdx > 0) ? charClassOf(text[static_cast<std::size_t>(minIdx - 1)]) : CharClass::White;
     int pidx = 0;
     for (int off = 0; off < rangeN; ++off) {
         const int i = minIdx + off;
-        T[off] = normalize(text[i], caseSensitive);
-        const CharClass cc = charClassOf(text[i]);
-        B[off] = bonusFor(prevClass, cc);
+        T[static_cast<std::size_t>(off)] = normalizeChar(text[static_cast<std::size_t>(i)], caseSensitive);
+        const CharClass cc = charClassOf(text[static_cast<std::size_t>(i)]);
+        B[static_cast<std::size_t>(off)] = bonusFor(prevClass, cc);
         prevClass = cc;
-        if (pidx < M && T[off] == normalize(pattern[pidx], caseSensitive)) {
-            F[pidx] = static_cast<int32_t>(off);
+        if (pidx < M && T[static_cast<std::size_t>(off)] == normalizeChar(pattern[static_cast<std::size_t>(pidx)], caseSensitive)) {
+            F[static_cast<std::size_t>(pidx)] = static_cast<int32_t>(off);
             ++pidx;
         }
     }
     if (pidx != M) return {};
 
-    // Phase 2: First-row (H0/C0) for pattern[0]
     const int f0 = static_cast<int>(F[0]);
-    int lastIdx = 0; // last position where pattern[M-1] could occur
+    int lastIdx = 0;
+    const CharT lastPat = normalizeChar(pattern[static_cast<std::size_t>(M - 1)], caseSensitive);
     for (int off = rangeN - 1; off >= 0; --off) {
-        if (T[off] == normalize(pattern[M - 1], caseSensitive)) {
+        if (T[static_cast<std::size_t>(off)] == lastPat) {
             lastIdx = off;
             break;
         }
     }
 
-    sc.H0.resize(rangeN);
-    sc.C0.resize(rangeN);
-    QVector<int16_t> &H0 = sc.H0;
-    QVector<int16_t> &C0 = sc.C0;
+    sc.H0.resize(static_cast<std::size_t>(rangeN));
+    sc.C0.resize(static_cast<std::size_t>(rangeN));
+    auto &H0 = sc.H0;
+    auto &C0 = sc.C0;
     int16_t maxScore = 0;
     int maxScorePos = 0;
     bool inGap = false;
     int16_t prevH0 = 0;
-    const QChar pchar0 = normalize(pattern[0], caseSensitive);
+    const CharT pchar0 = normalizeChar(pattern[0], caseSensitive);
     for (int off = 0; off < rangeN; ++off) {
-        if (T[off] == pchar0) {
-            const int16_t score = static_cast<int16_t>(scoreMatch + static_cast<int>(B[off]) * bonusFirstCharMultiplier);
-            H0[off] = score;
-            C0[off] = 1;
+        const std::size_t uoff = static_cast<std::size_t>(off);
+        if (T[uoff] == pchar0) {
+            const int16_t score = static_cast<int16_t>(scoreMatch + static_cast<int>(B[uoff]) * bonusFirstCharMultiplier);
+            H0[uoff] = score;
+            C0[uoff] = 1;
             if (M == 1 && score > maxScore) {
                 maxScore = score;
                 maxScorePos = off;
-                if (B[off] >= bonusBoundaryWhite) break;
+                if (B[uoff] >= bonusBoundaryWhite) break;
             }
             inGap = false;
         } else {
             const int16_t gapScore = inGap ? static_cast<int16_t>(prevH0 + scoreGapExtension)
-                                            : static_cast<int16_t>(prevH0 + scoreGapStart);
-            H0[off] = std::max<int16_t>(gapScore, 0);
-            C0[off] = 0;
+                                           : static_cast<int16_t>(prevH0 + scoreGapStart);
+            H0[uoff] = std::max<int16_t>(gapScore, 0);
+            C0[uoff] = 0;
             inGap = true;
         }
-        prevH0 = H0[off];
+        prevH0 = H0[uoff];
     }
 
     if (M == 1) {
-        if (!H0[maxScorePos]) return {};
+        if (!H0[static_cast<std::size_t>(maxScorePos)]) return {};
         const int sidx = minIdx + maxScorePos;
         MatchResult res{sidx, sidx + 1, static_cast<int>(maxScore), {}};
         if (withPositions) res.positions = {sidx};
         return res;
     }
 
-    // Phase 3: Fill DP matrix H[M × width], C[M × width] over [f0, lastIdx]
     const int width = lastIdx - f0 + 1;
     if (width <= 0) return {};
-    // Zero-fill: cells outside each row's active span are read as neighbours, so
-    // stale values from a previous call would corrupt the score. fill() reuses
-    // the existing capacity.
-    sc.H.fill(0, width * M);
-    sc.C.fill(0, width * M);
-    QVector<int16_t> &H = sc.H;
-    QVector<int16_t> &C = sc.C;
-    // Copy H0/C0 into first row
+    sc.H.assign(static_cast<std::size_t>(width) * static_cast<std::size_t>(M), 0);
+    sc.C.assign(static_cast<std::size_t>(width) * static_cast<std::size_t>(M), 0);
+    auto &H = sc.H;
+    auto &C = sc.C;
     for (int off = 0; off < width; ++off) {
-        H[off]       = H0[f0 + off];
-        C[off]       = C0[f0 + off];
+        H[static_cast<std::size_t>(off)] = H0[static_cast<std::size_t>(f0 + off)];
+        C[static_cast<std::size_t>(off)] = C0[static_cast<std::size_t>(f0 + off)];
     }
 
     maxScore = 0;
     maxScorePos = 0;
 
     for (int row = 1; row < M; ++row) {
-        const int f = static_cast<int>(F[row]);
+        const int f = static_cast<int>(F[static_cast<std::size_t>(row)]);
         if (f > lastIdx) break;
-        const QChar pchar = normalize(pattern[row], caseSensitive);
+        const CharT pchar = normalizeChar(pattern[static_cast<std::size_t>(row)], caseSensitive);
         inGap = false;
         const int rowBase = row * width;
         const int prevRowBase = (row - 1) * width;
-        // H_left[-1] = 0
         int16_t Hleft_prev = 0;
         for (int off = f - f0; off <= lastIdx - f0; ++off) {
             const int col = f0 + off;
@@ -443,15 +445,14 @@ MatchResult fuzzyMatchV2(QStringView text,
             s2 = inGap ? static_cast<int16_t>(Hleft_prev + scoreGapExtension)
                        : static_cast<int16_t>(Hleft_prev + scoreGapStart);
 
-            if (T[col] == pchar) {
-                // Diagonal + match
-                const int16_t hdiag = (off > 0 && row > 0) ? H[prevRowBase + off - 1] : 0;
-                const int16_t cdiag = (off > 0 && row > 0) ? C[prevRowBase + off - 1] : 0;
+            if (T[static_cast<std::size_t>(col)] == pchar) {
+                const int16_t hdiag = (off > 0 && row > 0) ? H[static_cast<std::size_t>(prevRowBase + off - 1)] : 0;
+                const int16_t cdiag = (off > 0 && row > 0) ? C[static_cast<std::size_t>(prevRowBase + off - 1)] : 0;
                 s1 = static_cast<int16_t>(hdiag + scoreMatch);
-                int16_t b = B[col];
+                int16_t b = B[static_cast<std::size_t>(col)];
                 consecutive = static_cast<int16_t>(cdiag + 1);
                 if (consecutive > 1) {
-                    const int16_t fb = (col - consecutive + 1 >= 0) ? B[col - consecutive + 1] : 0;
+                    const int16_t fb = (col - consecutive + 1 >= 0) ? B[static_cast<std::size_t>(col - consecutive + 1)] : 0;
                     if (b >= bonusBoundary && b > fb) {
                         consecutive = 1;
                     } else {
@@ -459,53 +460,94 @@ MatchResult fuzzyMatchV2(QStringView text,
                     }
                 }
                 if (s1 + b < s2) {
-                    s1 = static_cast<int16_t>(s1 + B[col]);
+                    s1 = static_cast<int16_t>(s1 + B[static_cast<std::size_t>(col)]);
                     consecutive = 0;
                 } else {
                     s1 = static_cast<int16_t>(s1 + b);
                 }
             }
 
-            C[rowBase + off] = consecutive;
+            C[static_cast<std::size_t>(rowBase + off)] = consecutive;
             inGap = s1 < s2;
             const int16_t score = std::max({s1, s2, static_cast<int16_t>(0)});
             if (row == M - 1 && score > maxScore) {
                 maxScore = score;
                 maxScorePos = col;
             }
-            H[rowBase + off] = score;
+            H[static_cast<std::size_t>(rowBase + off)] = score;
             Hleft_prev = score;
         }
     }
 
     if (maxScore == 0) return {};
 
-    // Phase 4: Backtrace to find positions (optional)
-    QVector<int> positions;
+    std::vector<int> positions;
     if (withPositions) {
-        positions.reserve(M);
+        positions.reserve(static_cast<std::size_t>(M));
         int i = M - 1;
         int j = maxScorePos - f0;
         bool preferMatch = true;
         while (true) {
             const int I = i * width;
-            const int16_t s = H[I + j];
-            const int16_t s1 = (i > 0 && j > 0) ? H[(i - 1) * width + j - 1] : 0;
-            const int16_t s2 = (j > 0)           ? H[I + j - 1]               : 0;
+            const int16_t s = H[static_cast<std::size_t>(I + j)];
+            const int16_t s1 = (i > 0 && j > 0) ? H[static_cast<std::size_t>((i - 1) * width + j - 1)] : 0;
+            const int16_t s2 = (j > 0) ? H[static_cast<std::size_t>(I + j - 1)] : 0;
             if (s > s1 && (s > s2 || (s == s2 && preferMatch))) {
-                positions.prepend(minIdx + f0 + j);
+                positions.push_back(minIdx + f0 + j);
                 if (i == 0) break;
                 --i;
             }
-            preferMatch = C[I + j] > 1 ||
-                          (I + width + j + 1 < static_cast<int>(C.size()) && C[I + width + j + 1] > 0);
+            preferMatch = C[static_cast<std::size_t>(I + j)] > 1 ||
+                          (I + width + j + 1 < static_cast<int>(C.size())
+                           && C[static_cast<std::size_t>(I + width + j + 1)] > 0);
             --j;
             if (j < 0) break;
         }
+        std::reverse(positions.begin(), positions.end());
     }
 
     return {minIdx + f0, minIdx + maxScorePos + 1, static_cast<int>(maxScore),
-            withPositions ? positions : QVector<int>{}};
+            withPositions ? std::move(positions) : std::vector<int>{}};
+}
+
+} // namespace
+
+MatchResult exactMatchNaive(std::string_view text,
+                            std::string_view pattern,
+                            bool caseSensitive,
+                            bool withPositions)
+{
+    if (pattern.empty()) return {0, 0, 0, {}};
+    if (isPureAscii(text) && isPureAscii(pattern)) {
+        return exactMatchNaiveImpl(std::span<const char>(text.data(), text.size()),
+                                   std::span<const char>(pattern.data(), pattern.size()),
+                                   caseSensitive, withPositions);
+    }
+    FuzzyScratch &sc = fuzzyScratch();
+    decodeInto(text, sc.decodeText);
+    decodeInto(pattern, sc.decodePat);
+    return exactMatchNaiveImpl(std::span<const char32_t>(sc.decodeText),
+                               std::span<const char32_t>(sc.decodePat),
+                               caseSensitive, withPositions);
+}
+
+MatchResult fuzzyMatchV2(std::string_view text,
+                         std::string_view pattern,
+                         bool caseSensitive,
+                         bool withPositions)
+{
+    if (pattern.empty()) return {0, 0, 0, {}};
+    FuzzyScratch &sc = fuzzyScratch();
+    if (isPureAscii(text) && isPureAscii(pattern)) {
+        return fuzzyMatchV2Impl(std::span<const char>(text.data(), text.size()),
+                                std::span<const char>(pattern.data(), pattern.size()),
+                                caseSensitive, withPositions, sc.T8, sc);
+    }
+    decodeInto(text, sc.decodeText);
+    decodeInto(pattern, sc.decodePat);
+    return fuzzyMatchV2Impl(std::span<const char32_t>(sc.decodeText),
+                            std::span<const char32_t>(sc.decodePat),
+                            caseSensitive, withPositions, sc.T32, sc);
 }
 
 } // namespace Search

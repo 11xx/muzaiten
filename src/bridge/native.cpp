@@ -1,7 +1,7 @@
 #include "preview_caller.h"
 
 #include "app/RadioPreparation.h"
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "db/SettingsStore.h"
@@ -315,18 +315,18 @@ void radioProjection(const char *root, const char *generationValue, const char *
     submitted({"radio-listener", std::move(grant), {}});
     owner.reset();
 
-    Database config(QStringLiteral("bridge-radio-fixture"));
-    require(config.open(QString::fromStdString(profile.data) + QStringLiteral("/library.sqlite")), "Could not open bridge fixture configuration");
+    Database config("bridge-radio-fixture");
+    require(config.open(profile.data + "/library.sqlite"), "Could not open bridge fixture configuration");
     RadioSources radio(&config, nullptr, std::make_shared<const HistoryPath>(path));
     const auto keys = radio.resolvedSongKeys();
-    Database legacy(QStringLiteral("bridge-radio-oracle"));
-    require(legacy.openReadOnly(QString::fromUtf8(legacyLibrary)), "Could not read the legacy radio oracle");
+    Database legacy("bridge-radio-oracle");
+    require(legacy.openReadOnly(std::string(legacyLibrary)), "Could not read the legacy radio oracle");
     const RadioSources oracle(&legacy, nullptr, nullptr);
     require(keys == oracle.resolvedSongKeys(), "Restored SongIdentity keys differ from the legacy oracle");
-    const auto candidatePaths = [](const RadioSources &source, const QHash<QString, QString> &songs) {
-        QStringList result;
+    const auto candidatePaths = [](const RadioSources &source, const std::unordered_map<std::string, std::string> &songs) {
+        std::vector<std::string> result;
         for (const auto &candidate : source.fallbackPool(100, {}, {}, songs)) result.push_back(candidate.path);
-        result.sort();
+        std::sort(result.begin(), result.end());
         return result;
     };
     require(candidatePaths(radio, keys) == candidatePaths(oracle, keys),
@@ -334,13 +334,14 @@ void radioProjection(const char *root, const char *generationValue, const char *
     const auto stats = radio.affinities(keys);
     require(radio.isOpen(), "Could not read restored radio inputs");
     Json files = Json::object();
-    for (auto occurrence = keys.cbegin(); occurrence != keys.cend(); ++occurrence) {
-        const auto track = radio.trackForPath(occurrence.key());
+    for (const auto &[occurrencePath, songKey] : keys) {
+        const auto track = radio.trackForPath(occurrencePath);
         require(track.localFile && track.localCatalogue, "Restored copy lost its file identity");
-        const auto affinity = stats.value(track.path);
-        files[jsonqt::jstr(track.path)] = Json{
-            {"file", jsonqt::jstr(track.localFile->id)},
-            {"observed", jsonqt::jstr(track.localCatalogue->observedRecording)},
+        const auto statIt = stats.find(track.path);
+        const TrackScorer::Affinity affinity = statIt != stats.end() ? statIt->second : TrackScorer::Affinity{};
+        files[track.path] = Json{
+            {"file", track.localFile->id},
+            {"observed", track.localCatalogue->observedRecording},
             {"radio", radio.trackFlag(track.path, Database::TrackFlag::NeverRadio)},
             {"learn", radio.trackFlag(track.path, Database::TrackFlag::NoLearn)},
             {"plays", affinity.playEvents},
@@ -377,15 +378,14 @@ void scrobbleFixture(const char *root, const char *snapshot, std::string_view ac
     using Result = ExtensionSecrets::Result;
     using Backend = ExtensionSecretBackend;
     const auto profile = privateProfile(root);
-    Database library(QStringLiteral("bridge-scrobbler-observer"));
+    Database library("bridge-scrobbler-observer");
     // Route and settings-mirror writes have their own connections. The observer
     // reads the historical catalogue without migrating the comparison specimen.
-    if (!library.openReadOnly(QString::fromUtf8(snapshot)))
-        throw std::runtime_error(library.lastError().toStdString());
-    ExtensionSecrets secrets({QString::fromStdString(profile.root), QString::fromStdString(profile.config),
-                              QString::fromStdString(profile.state), QString::fromStdString(profile.data)},
-                             QString::fromStdString(profile.state), Backend::Passphrase);
-    ScrobbleSessions routes(library, secrets, QString::fromUtf8(snapshot));
+    if (!library.openReadOnly(std::string(snapshot)))
+        throw std::runtime_error(library.lastError());
+    ExtensionSecrets secrets({profile.root, profile.config, profile.state, profile.data},
+                             profile.state, Backend::Passphrase);
+    ScrobbleSessions routes(library, secrets, std::string(snapshot));
     const auto id = ScrobbleDestinationConfig::lastFmId();
     const bool createVault = action == "adopt";
     std::error_code vaultEc;
@@ -395,7 +395,7 @@ void scrobbleFixture(const char *root, const char *snapshot, std::string_view ac
                 const auto state = secrets.vaultState();
                 if (!state.opening) done(state.unlocked);
             };
-            secrets.openVault(createVault, ExtensionSecrets::passphrase(QStringLiteral("synthetic bridge vault")));
+            secrets.openVault(createVault, ExtensionSecrets::passphrase("synthetic bridge vault"));
         });
         secrets.vaultChanged = {};
         require(opened, "Synthetic vault did not unlock");
@@ -405,9 +405,9 @@ void scrobbleFixture(const char *root, const char *snapshot, std::string_view ac
                 "Synthetic adoption failed");
     } else if (action == "rotate" || action == "memory") {
         const auto backend = action == "rotate" ? Backend::Passphrase : Backend::SessionMemory;
-        const auto value = ScrobbleSessions::secret(QStringLiteral("synthetic-operated-credential"));
+        const auto value = ScrobbleSessions::secret("synthetic-operated-credential");
         require(await<Result>([&](auto done) {
-            routes.store(id, backend, value, std::move(done), {}, QStringLiteral("synthetic-private-account"));
+            routes.store(id, backend, value, std::move(done), {}, "synthetic-private-account");
         }) == Result::Ok, "Synthetic slot write failed");
     } else if (action == "disconnect") {
         require(await<Result>([&](auto done) { routes.disconnect(id, std::move(done)); }) == Result::Ok,
@@ -416,50 +416,50 @@ void scrobbleFixture(const char *root, const char *snapshot, std::string_view ac
         require(action == "read", "Unknown synthetic route action");
     }
     const auto observed = routes.status(id);
-    const auto result = await<std::pair<Result, QString>>([&](auto done) {
-        routes.read(id, [done](Result state, QByteArrayView bytes) {
+    const auto result = await<std::pair<Result, std::string>>([&](auto done) {
+        routes.read(id, [done](Result state, std::string_view bytes) {
             const auto hex = muzaiten::native::sha256Hex(std::span<const uint8_t>(
-                reinterpret_cast<const uint8_t *>(bytes.data()), static_cast<size_t>(bytes.size())));
-            done({state, QString::fromStdString(hex)});
+                reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size()));
+            done({state, hex});
         });
     });
     const Json backend = observed.backend
-        ? Json(jsonqt::jstr(extensionSecretBackendName(*observed.backend)))
+        ? Json(extensionSecretBackendName(*observed.backend))
         : Json(nullptr);
     print(Json{{"retained", observed.legacy}, {"legacy_active", observed.legacyActive}, {"backend", backend},
                {"available", result.first == Result::Ok},
-               {"digest", result.first == Result::Ok ? jsonqt::jstr(result.second) : std::string{}}});
+               {"digest", result.first == Result::Ok ? result.second : std::string{}}});
 }
 
 void legacyFacts(const char *snapshot)
 {
-    const auto dir = QString::fromUtf8(snapshot);
-    PlaylistDatabase lists(QStringLiteral("bridge-playlist-observer"));
+    const std::string dir(snapshot);
+    PlaylistDatabase lists("bridge-playlist-observer");
     if (!lists.openReadOnly(dir + "/playlists.sqlite"))
-        throw std::runtime_error(lists.lastError().toStdString());
+        throw std::runtime_error(lists.lastError());
     Json memberships = Json::array();
     for (const auto &list : lists.playlists()) {
         for (const auto &place : lists.items(list.id))
             memberships.push_back(Json{{"row", place.id}, {"ordinal", place.ordinal},
-                                       {"path", jsonqt::jstr(place.trackPath)},
-                                       {"title", jsonqt::jstr(place.titleSnapshot)},
+                                       {"path", place.trackPath},
+                                       {"title", place.titleSnapshot},
                                        {"missing", place.status == PlaylistItemStatus::Missing}});
     }
     ListenHistoryStore history(dir + "/history.sqlite", ListenHistoryStore::Access::ReadOnly);
-    if (!history.isOpen()) throw std::runtime_error(history.lastError().toStdString());
+    if (!history.isOpen()) throw std::runtime_error(history.lastError());
     Json listens = Json::array();
     Json playEvents = Json::array();
     for (const auto &row : history.historyRows(20))
-        listens.push_back(Json{{"row", row.id}, {"at", row.listenedAtSecs}, {"path", jsonqt::jstr(row.track.path)}});
+        listens.push_back(Json{{"row", row.id}, {"at", row.listenedAtSecs}, {"path", row.track.path}});
     for (const auto &play : history.recentPlayEvents(20))
         playEvents.push_back(Json{{"row", play.id}, {"at", play.startedAtSecs},
-                                  {"path", jsonqt::jstr(play.track.path)}, {"source", jsonqt::jstr(play.source)},
-                                  {"previous", jsonqt::jstr(play.previousTrackPath)}});
+                                  {"path", play.track.path}, {"source", play.source},
+                                  {"previous", play.previousTrackPath}});
     SettingsStore state(dir + "/state.sqlite");
-    if (!state.isOpen()) throw std::runtime_error(state.lastError().toStdString());
+    if (!state.isOpen()) throw std::runtime_error(state.lastError());
     const auto stateValue = [&](const char *key) {
-        const auto parsed = jsonqt::parseJsonObject(state.setting(QString::fromLatin1(key)).toUtf8());
-        return parsed ? *parsed : Json::object();
+        const auto parsed = muzaiten::native::parseJson(state.setting(key));
+        return (parsed && parsed->is_object()) ? *parsed : Json::object();
     };
     print(Json{{"memberships", std::move(memberships)}, {"listens", std::move(listens)},
                {"playback", std::move(playEvents)},
@@ -469,15 +469,15 @@ void legacyFacts(const char *snapshot)
 
 void legacyRatings(const char *snapshot, char **paths, char **end)
 {
-    Database library(QStringLiteral("bridge-rating-observer"));
-    if (!library.openReadOnly(QString::fromUtf8(snapshot)))
-        throw std::runtime_error(library.lastError().toStdString());
+    Database library("bridge-rating-observer");
+    if (!library.openReadOnly(std::string(snapshot)))
+        throw std::runtime_error(library.lastError());
     Json report = Json::object();
     for (auto p = paths; p != end; ++p) {
-        const auto path = QString::fromUtf8(*p);
+        const std::string path(*p);
         const auto rating = library.trackRatingSnapshot(path);
         require(rating.found, "Legacy rating observer could not find track");
-        report[jsonqt::jstr(path)] = rating.effectiveRating0To100 < 0
+        report[path] = rating.effectiveRating0To100 < 0
             ? Json(nullptr) : Json(rating.effectiveRating0To100);
     }
     print(report);

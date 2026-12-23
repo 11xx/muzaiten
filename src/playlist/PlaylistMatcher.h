@@ -2,45 +2,46 @@
 
 // Resolves ImportEntry rows against the in-memory search index, reusing the
 // fzf search engine rather than hand-rolled string matching. Pure function of
-// (index, entry) — offline-testable with a hand-built SearchIndex.
+// (index, entry), offline-testable with a hand-built SearchIndex.
 //
 // Matching strategy per entry:
 //   1. directPath: exact path lookup, then basename lookup (m3u from another
 //      machine with the same files).
-//   2. Field-scoped query (artist:… title:…) built from normalized,
+//   2. Field-scoped query (artist:... title:...) built from normalized,
 //      noise-stripped guesses; exact mode first, then fuzzy.
-//   3. Title-anchored query (title:… alone, exact then fuzzy) keeping only the
+//   3. Title-anchored query (title:... alone, exact then fuzzy) keeping only the
 //      hits whose credited artist agrees with the artist guess by token subset,
 //      so a credit written differently on each side ("Usher feat. Lil Jon" for
 //      a track tagged "Usher") still resolves. Agreement raises a title hit;
 //      it never admits one on its own, so an empty artist guess skips the tier.
 //   4. Relaxed free-text query (all words, fuzzy) as the last resort.
 //
-// Decision (conservative — bias to MultiMatch/Pending so nothing wrong lands
-// silently): a clearly dominant top hit → Matched; several close hits →
-// MultiMatch with the candidate paths kept; nothing → Pending. Album and
+// Decision (conservative, biased to MultiMatch/Pending so nothing wrong lands
+// silently): a clearly dominant top hit -> Matched; several close hits ->
+// MultiMatch with the candidate paths kept; nothing -> Pending. Album and
 // duration are tiebreakers, never filters.
 
 #include "playlist/PlaylistImport.h"
 #include "search/SearchIndex.h"
 
-#include <QString>
-#include <QStringList>
+#include <cstdint>
+#include <string>
+#include <vector>
 
 namespace PlaylistMatcher {
 
 // Matched: a confident single pick. Approximate: a single pick we auto-chose but
-// whose confidence is below the bar — flagged for a glance. MultiMatch: several
+// whose confidence is below the bar, flagged for a glance. MultiMatch: several
 // close candidates, no confident pick. Pending: nothing found.
 enum class Decision { Matched, Approximate, MultiMatch, Pending };
 
 struct Outcome {
     Decision decision = Decision::Pending;
-    Search::SearchRecord best;       // valid when decision == Matched or Approximate
-    QStringList candidatePaths;      // close candidates for MultiMatch/Approximate review
-    QString queryUsed;               // SearchQuery::parse-compatible; stored on the
-                                     // item so the edit modal can re-run it
-    int confidence0To100 = 0;        // heuristic certainty of `best` (not a probability)
+    Search::SearchRecord best;             // valid when decision == Matched or Approximate
+    std::vector<std::string> candidatePaths; // close candidates for MultiMatch/Approximate review
+    std::string queryUsed;                 // SearchQuery::parse-compatible; stored on the
+                                           // item so the edit modal can re-run it
+    int confidence0To100 = 0;              // heuristic certainty of `best` (not a probability)
 };
 
 // Score ratio below which a runner-up counts as "close" to the top hit.
@@ -48,7 +49,7 @@ inline constexpr double kCloseScoreRatio = 0.85;
 // Max candidates remembered for a MultiMatch item.
 inline constexpr int kMaxCandidates = 5;
 // Duration tiebreaker tolerance.
-inline constexpr qint64 kDurationToleranceMs = 3000;
+inline constexpr std::int64_t kDurationToleranceMs = 3000;
 
 // Confidence is a tuned heuristic, not a probability: a per-tier base reward for
 // how the hit was found, plus corroboration. At/above kMatchedConfidence a single
@@ -76,7 +77,7 @@ inline constexpr int kMatchedConfidence            = 78;   // Matched at/above, 
 inline constexpr double kMinFuzzyCoverage = 0.2;
 
 // With `exactOnly`, only the exact-substring tiers run (path + scoped phrase,
-// exact mode) — no title-anchored, fuzzy, or relaxed fallback. Stricter: nothing
+// exact mode): no title-anchored, fuzzy, or relaxed fallback. Stricter: nothing
 // matches unless both artist and title match exactly, so uncertain rows stay
 // Pending instead of being guessed.
 Outcome match(const Search::SearchIndex &index, const PlaylistImport::ImportEntry &entry,
@@ -92,6 +93,6 @@ Outcome match(const Search::SearchIndex &index, const PlaylistImport::ImportEntr
 // "Lil Jon & The East Side Boyz" each name someone the other does not and
 // disagree. A credit made only of join words keeps them ("The The" is a name),
 // and an empty credit agrees with nothing.
-bool artistCreditsAgree(const QString &credit, const QString &other);
+bool artistCreditsAgree(const std::string &credit, const std::string &other);
 
 } // namespace PlaylistMatcher

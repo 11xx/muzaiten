@@ -13,12 +13,12 @@ namespace {
 Track makeTrack(const QString &path, qint64 durationMs, const QString &occ = {})
 {
     Track t;
-    t.path = path;
-    t.title = u"Track "_s + path;
-    t.artistName = u"Artist"_s;
-    t.albumTitle = u"Album"_s;
+    t.path = path.toStdString();
+    t.title = "Track " + path.toStdString();
+    t.artistName = "Artist";
+    t.albumTitle = "Album";
     t.durationMs = durationMs;
-    t.queueOccurrenceId = occ;
+    t.queueOccurrenceId = occ.toStdString();
     return t;
 }
 
@@ -75,7 +75,7 @@ private slots:
         QCOMPARE(tracker.policy(), (ListenTracker::Policy{100, 3600}));
 
         // JSON serialization round-trips valid pairs.
-        const QString json = ListenTracker::policyToJson({65, 180});
+        const std::string json = ListenTracker::policyToJson({65, 180});
         const auto parsed = ListenTracker::policyFromJson(json);
         QVERIFY(parsed.has_value());
         QCOMPARE(*parsed, (ListenTracker::Policy{65, 180}));
@@ -97,8 +97,9 @@ private slots:
             uR"({"scrobble_percent":50,"scrobble_min_secs":3601})"_s,
         };
         for (const QString &doc : badDocs) {
-            QVERIFY2(!ListenTracker::policyFromJson(doc).has_value(), qPrintable(doc));
-            QCOMPARE(ListenTracker::loadPolicy(doc), (ListenTracker::Policy{50, 240}));
+            const std::string docStd = doc.toStdString();
+            QVERIFY2(!ListenTracker::policyFromJson(docStd).has_value(), qPrintable(doc));
+            QCOMPARE(ListenTracker::loadPolicy(docStd), (ListenTracker::Policy{50, 240}));
         }
     }
 

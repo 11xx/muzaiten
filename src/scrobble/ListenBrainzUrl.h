@@ -1,6 +1,7 @@
 #pragma once
 
-#include <QString>
+#include <string>
+#include <string_view>
 
 // Strict, dependency-free normalization of a user-entered base URL for a
 // ListenBrainz-compatible server (listenbrainz.org itself, Koito, or any other
@@ -20,16 +21,16 @@ namespace ListenBrainzUrl {
 
 struct Normalized {
     bool valid = false;
-    QString error;    // user-facing reason, set only when invalid
-    QString apiRoot;  // canonical `scheme://host[:port][/prefix]/1`, no trailing slash
+    std::string error;    // user-facing reason, set only when invalid
+    std::string apiRoot;  // canonical `scheme://host[:port][/prefix]/1`, no trailing slash
 };
 
-Normalized normalizeBase(const QString &input);
+Normalized normalizeBase(std::string_view input);
 
-QString submitListensUrl(const QString &apiRoot);
-QString validateTokenUrl(const QString &apiRoot);
+std::string submitListensUrl(std::string_view apiRoot);
+std::string validateTokenUrl(std::string_view apiRoot);
 
 // The API root of the official ListenBrainz service, in canonical form.
-QString officialApiRoot();
+std::string officialApiRoot();
 
 }   // namespace ListenBrainzUrl

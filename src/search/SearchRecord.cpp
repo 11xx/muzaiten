@@ -61,41 +61,34 @@ Track trackFromRecord(const SearchRecord &record)
     track.localFile = record.localFile;
     track.localCatalogue = record.localCatalogue;
     track.mpdCatalogue = (record.source == TrackSource::Mpd);
-    const auto separator = record.path.lastIndexOf(u'/');
-    if (separator >= 0) track.parentDir = record.path.left(separator);
+    const std::size_t separator = record.path.rfind('/');
+    if (separator != std::string::npos) track.parentDir = record.path.substr(0, separator);
     track.effectiveRating0To100 = track.rating0To100 = record.rating0To100;
     return track;
 }
 
-
-void foldRecordBatch(QVector<SearchRecord> &records, QHash<QString, QString> *pool)
+void foldRecordBatch(std::vector<SearchRecord> &records, StringInternPool *pool)
 {
-    // Workers claim short runs of records in turn, so a stretch of costly
-    // scripts (Han readings, say) cannot leave one worker behind while the
-    // others idle. Leave a core for the GUI and audio threads, as the index
-    // scan does, and stay serial where spawning would not pay off.
-    constexpr qsizetype kClaim = 32;
-    constexpr qsizetype kMinPerThread = 128;
-    const qsizetype count = records.size();
+    constexpr std::size_t kClaim = 32;
+    constexpr std::size_t kMinPerThread = 128;
+    const std::size_t count = records.size();
     const int hwThreads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
-    const qsizetype cores = std::clamp(hwThreads - 1, 1, 12);
-    const qsizetype workers = std::clamp<qsizetype>(count / kMinPerThread, 1, cores);
+    const std::size_t cores = static_cast<std::size_t>(std::clamp(hwThreads - 1, 1, 12));
+    const std::size_t workers = std::clamp<std::size_t>(count / kMinPerThread, 1, cores);
 
-    SearchRecord *const data = records.data(); // detaches before any worker reads
-    std::atomic<qsizetype> next{0};
+    SearchRecord *const data = records.data();
+    std::atomic<std::size_t> next{0};
     const auto foldClaims = [data, count, &next] {
-        for (qsizetype lo = next.fetch_add(kClaim, std::memory_order_relaxed); lo < count;
+        for (std::size_t lo = next.fetch_add(kClaim, std::memory_order_relaxed); lo < count;
              lo = next.fetch_add(kClaim, std::memory_order_relaxed)) {
-            const qsizetype hi = std::min(count, lo + kClaim);
-            for (qsizetype i = lo; i < hi; ++i) foldRecordFields(data[i]);
+            const std::size_t hi = std::min(count, lo + kClaim);
+            for (std::size_t i = lo; i < hi; ++i) foldRecordFields(data[i]);
         }
     };
     {
-        // jthread joins started workers on scope exit; if spawning fails,
-        // keep started workers running and drain the remaining claims here.
         std::vector<std::jthread> threads;
-        threads.reserve(static_cast<std::size_t>(workers - 1));
-        for (qsizetype w = 1; w < workers; ++w) {
+        threads.reserve(workers - 1);
+        for (std::size_t w = 1; w < workers; ++w) {
             try {
                 threads.emplace_back(foldClaims);
             } catch (const std::system_error &) {
@@ -106,7 +99,7 @@ void foldRecordBatch(QVector<SearchRecord> &records, QHash<QString, QString> *po
     }
 
     if (pool) {
-        for (qsizetype i = 0; i < count; ++i) internRecordNorms(data[i], *pool);
+        for (std::size_t i = 0; i < count; ++i) internRecordNorms(data[i], *pool);
     }
 }
 

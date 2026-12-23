@@ -1,7 +1,6 @@
 #pragma once
 
 #include "core/QueueRevision.h"
-
 #include "core/RuntimeIdentity.h"
 #include "core/Track.h"
 #include "native/Deadline.h"
@@ -11,16 +10,17 @@
 #include "player/PlaybackSessionEvent.h"
 #include "player/PlaybackSourceBreaker.h"
 
-#include <QHash>
-#include <QSet>
-#include <QStringList>
-#include <QVector>
-
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <random>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 class PlaybackBackend;
@@ -51,13 +51,13 @@ class PlayerCore final {
 public:
     // Resolves a track to a readable file path (link roots etc.); an empty
     // result marks the track unplayable.
-    using PathResolver = std::function<QString(const Track &)>;
+    using PathResolver = std::function<std::string(const Track &)>;
     // Optional admission predicate guarding tracks entering the queue or
     // presentation state (used in Core mode to reject unadmitted raw local tracks).
     using TrackGuard = std::function<bool(const Track &)>;
     // Supplies up to `count` library tracks for library-wide shuffle, excluding
     // anything already in the queue. Keeps PlayerCore free of any DB dependency.
-    using RandomTrackProvider = std::function<QVector<Track>(int count, const QSet<QString> &excludePaths)>;
+    using RandomTrackProvider = std::function<std::vector<Track>(int count, const std::unordered_set<std::string> &excludePaths)>;
     // Accepts or declines a radio pick once playback admission succeeds and
     // right before it enters the queue. A radio provider's picks are proposals
     // until then, so a pick that is skipped, declined, superseded, or
@@ -74,13 +74,13 @@ public:
     struct PlaybackStartPlan {
         enum class Action { Normal, NativeDsd, DeferForDsdTakeover, Skip };
         Action action = Action::Normal;
-        QString device;
-        QString reason;
+        std::string device;
+        std::string reason;
     };
     struct DsdTakeoverRequest {
         Track track;
-        QString device;
-        qint64 resumePositionMs = 0;
+        std::string device;
+        std::int64_t resumePositionMs = 0;
     };
     using PlaybackStartPlanner = std::function<PlaybackStartPlan(const Track &)>;
 
@@ -104,21 +104,21 @@ public:
 
     struct UndoOutcome {
         UndoStatus status = UndoStatus::Empty;
-        QString errorCode;
-        QString errorMessage;
+        std::string errorCode;
+        std::string errorMessage;
     };
 
     struct QueueHistoryEntry {
-        quint64 seq = 0;
-        qint64 timestampMs = 0;
-        QString actorId;
-        QString operation;
-        QStringList occurrenceIds;
+        std::uint64_t seq = 0;
+        std::int64_t timestampMs = 0;
+        std::string actorId;
+        std::string operation;
+        std::vector<std::string> occurrenceIds;
     };
 
     struct StopAfterStatus {
         StopAfterMode mode = StopAfterMode::None;
-        qint64 remainingMs = 0;
+        std::int64_t remainingMs = 0;
         int remainingCompletions = 0;
     };
 
@@ -135,42 +135,42 @@ public:
     void serviceRoutingChanged(bool approvalsSettled = false);
     void setQualityPolicy(QualityPolicy policy);
     const QualityPolicy &qualityPolicy() const { return m_qualityPolicy; }
-    void setLongPauseThresholdMs(qint64 thresholdMs) { m_longPauseThresholdMs = std::max<qint64>(0, thresholdMs); }
-    void setClock(std::function<qint64()> clock) { m_clock = std::move(clock); }
-    void setSessionClock(std::function<qint64()> monotonicClock, std::function<qint64()> wallClock = {});
+    void setLongPauseThresholdMs(std::int64_t thresholdMs) { m_longPauseThresholdMs = std::max<std::int64_t>(0, thresholdMs); }
+    void setClock(std::function<std::int64_t()> clock) { m_clock = std::move(clock); }
+    void setSessionClock(std::function<std::int64_t()> monotonicClock, std::function<std::int64_t()> wallClock = {});
     PlaybackSessionTracker *sessionTracker() const { return m_sessionTracker.get(); }
-    quint64 startGeneration() const { return m_startGeneration; }
-    quint64 playbackSessionGeneration() const { return m_playbackSessionGeneration; }
+    std::uint64_t startGeneration() const { return m_startGeneration; }
+    std::uint64_t playbackSessionGeneration() const { return m_playbackSessionGeneration; }
     muzaiten::PlayInstanceId playInstanceId() const { return m_playInstanceId; }
     muzaiten::PlayInstanceState playInstanceState() const { return m_playInstanceState; }
-    QString playInstanceOccurrenceId() const { return m_playInstanceOccurrenceId; }
-    quint64 playInstanceMintCount() const { return m_playInstanceMintCount; }
+    std::string playInstanceOccurrenceId() const { return m_playInstanceOccurrenceId; }
+    std::uint64_t playInstanceMintCount() const { return m_playInstanceMintCount; }
     muzaiten::TimebaseSnapshot timebaseSnapshot() const;
-    QString currentOccurrenceId() const;
-    QString playNextBoundaryOccurrenceId() const;
-    int indexOfOccurrence(const QString &occurrenceId) const;
-    QString preparedOccurrenceId() const { return m_preparedOccurrenceId; }
+    std::string currentOccurrenceId() const;
+    std::string playNextBoundaryOccurrenceId() const;
+    int indexOfOccurrence(const std::string &occurrenceId) const;
+    std::string preparedOccurrenceId() const { return m_preparedOccurrenceId; }
     const PlayableSource &preparedSource() const { return m_preparedSource; }
     bool hasArmedServiceHandoff() const { return m_serviceHandoff.has_value() && !m_serviceHandoff->refreshing; }
-    static QString defaultActorId() { return QStringLiteral("default"); }
-    QString playbackStallReason() const;
-    QString playbackErrorCode() const;
-    QString playbackErrorMessage() const;
-    bool isSourceBreakerOpen(const QString &extensionId, const QString &connectionId = {}) const;
-    quint64 queueRevision() const { return m_queueRevision->current(); }
-    muzaiten::QueueRevision::Fence queueRevisionFence(quint64 expected) const
+    static std::string defaultActorId() { return "default"; }
+    std::string playbackStallReason() const;
+    std::string playbackErrorCode() const;
+    std::string playbackErrorMessage() const;
+    bool isSourceBreakerOpen(const std::string &extensionId, const std::string &connectionId = {}) const;
+    std::uint64_t queueRevision() const { return m_queueRevision->current(); }
+    muzaiten::QueueRevision::Fence queueRevisionFence(std::uint64_t expected) const
     {
         return {m_queueRevision, expected};
     }
-    QString currentPlaybackSessionId() const;
+    std::string currentPlaybackSessionId() const;
     std::optional<PlaybackReportScope> admittedReportScope(const Track &track) const;
-    bool usesExtensionForPlayback(const QString &id) const;
+    bool usesExtensionForPlayback(const std::string &id) const;
     const PlayableSource &activeSource() const { return m_activeSource; }
     const PlayableSource *currentServiceArtworkSource() const;
-    void attachListenId(const QString &sessionId, const QString &listenId);
-    void resumeCurrentAfterOutputSwitch(int index, qint64 positionMs, bool playing);
+    void attachListenId(const std::string &sessionId, const std::string &listenId);
+    void resumeCurrentAfterOutputSwitch(int index, std::int64_t positionMs, bool playing);
     void finishPlaybackSession(PlaybackSessionEvent::EndReason reason);
-    void seekTo(qint64 positionMs);
+    void seekTo(std::int64_t positionMs);
 
     PlaybackBackend *backend() const { return m_backend.get(); }
     void setPathResolver(PathResolver resolver) { m_resolvePath = std::move(resolver); }
@@ -188,7 +188,7 @@ public:
                           RadioPickCheck canCommit = {});
     void setPlaybackStartPlanner(PlaybackStartPlanner planner) { m_playbackStartPlanner = std::move(planner); }
 
-    const QVector<Track> &queue() const { return m_queue; }
+    const std::vector<Track> &queue() const { return m_queue; }
     int queueIndex() const { return m_queueIndex; }
     int continuationSeedIndex() const;
     bool shuffleHasPendingRows() const;
@@ -209,7 +209,7 @@ public:
     void setRadioShufflePercent(int percent);
     // Reseeds the generator behind shuffle picks and pull-chance rolls, so a
     // sequence of advances is reproducible.
-    void seedRandom(quint32 seed)
+    void seedRandom(std::uint32_t seed)
     {
         m_random.seed(seed);
         m_preparedContext.reset();
@@ -223,19 +223,19 @@ public:
     bool radioActive() const { return m_radioActive; }
     void setRadioActive(bool active);
 
-    void restoreServicePaused(int index, qint64 positionMs);
+    void restoreServicePaused(int index, std::int64_t positionMs);
     void pause();
 
     // -- transport ---------------------------------------------------------
     void playAt(int index, bool notifyScrobbler = true, bool startPaused = false,
                 bool explicitJump = false, bool userInitiated = true,
-                ResolvePurpose purpose = ResolvePurpose::Play, quint64 timingAttempt = 0);
+                ResolvePurpose purpose = ResolvePurpose::Play, std::uint64_t timingAttempt = 0);
     void next();
     void previous();
     void togglePlayPause();
     void play();  // resume, or start the queue when nothing is loaded (MPRIS Play)
     void stop();
-    void seekRelative(qint64 offsetMs);
+    void seekRelative(std::int64_t offsetMs);
     StopAfterStatus stopAfterStatus() const;
     void armStopAfterMinutes(int minutes);
     void armStopAfterDuration(std::chrono::milliseconds duration);
@@ -249,115 +249,115 @@ public:
     // Records the saved position for a deferred DSD takeover. When seekOnResolve
     // is false, an external resume coordinator (PlaybackStateKeeper) owns the
     // post-start seek and settlement rather than resolveDsdTakeover().
-    bool setPendingDsdResumePosition(qint64 positionMs, bool seekOnResolve = true);
+    bool setPendingDsdResumePosition(std::int64_t positionMs, bool seekOnResolve = true);
     bool hasPendingServiceResolution() const { return m_resolveRequest != 0 || m_pendingServiceStart.has_value() || m_routeWait.has_value(); }
     struct ExtensionIdentityScope {
         bool publicScope = false;
-        QString connectionId; // Empty for public scope or connectionless @extension.
+        std::string connectionId; // Empty for public scope or connectionless @extension.
     };
     void patchExtensionIdentity(const ExtensionTrackOwnerKey &ownerKey, const LocalCatalogueIdentity &catalogue,
-                                const QString &listingId);
-    void patchExtensionIdentity(const QString &path, const LocalCatalogueIdentity &catalogue, const QString &listingId,
+                                const std::string &listingId);
+    void patchExtensionIdentity(const std::string &path, const LocalCatalogueIdentity &catalogue, const std::string &listingId,
                                 const ExtensionIdentityScope &scope);
-    void backfillCurrentTrackDuration(qint64 durationMs);
+    void backfillCurrentTrackDuration(std::int64_t durationMs);
 
     // -- queue mutation ------------------------------------------------------
-    void appendAndPlay(const Track &track, const QString &actorId = {}, int insertRow = -1,
-                       quint64 timingAttempt = 0);
-    void playTracksNext(const QVector<Track> &tracks, const QString &actorId = {});
-    void appendTracks(const QVector<Track> &tracks, const QString &actorId = {});
-    void restoreEnqueuedTracks(const QVector<std::pair<qsizetype, Track>> &placements);
+    void appendAndPlay(const Track &track, const std::string &actorId = {}, int insertRow = -1,
+                       std::uint64_t timingAttempt = 0);
+    void playTracksNext(const std::vector<Track> &tracks, const std::string &actorId = {});
+    void appendTracks(const std::vector<Track> &tracks, const std::string &actorId = {});
+    void restoreEnqueuedTracks(const std::vector<std::pair<std::ptrdiff_t, Track>> &placements);
     // Radio's batch-append path: appends each track through the SAME
     // aboutToInjectLibraryTrack signal a single JIT pick uses, one emission per
     // track, then updates the queue once. Deliberately distinct from
     // appendTracks()/aboutToAddTracks: for a playlist-sourced queue,
     // aboutToAddTracks tells the owner to mirror the tracks into that playlist
-    // (see MainWindow::prepareQueueForTrackAddition) -- exactly what a batch of
+    // (see MainWindow::prepareQueueForTrackAddition): exactly what a batch of
     // radio picks must NOT do, since they were never part of that playlist.
-    void injectTracks(const QVector<Track> &tracks);
+    void injectTracks(const std::vector<Track> &tracks);
     // Runtime-internal finite continuation splice: inserts accepted tracks at
     // `destinationRow` without pushing user undo entries, mirroring into a
     // backing playlist, or marking rows as generated recommendations. Shifts
     // current and play-next indices strictly so active playback and play-next
     // priority stay intact.
-    QStringList insertContinuationTracksAt(int destinationRow, const QVector<Track> &tracks);
-    void insertTracksAt(int destinationRow, const QVector<Track> &tracks, const QString &actorId = {});
-    void moveRows(const QVector<int> &rows, int destinationRow, const QString &actorId = {});
-    void removeRows(const QVector<int> &rows, const QString &actorId = {});
-    int deduplicateQueue(const QString &actorId = {});
-    UndoOutcome undoQueueEditForActor(const QString &actorId,
+    std::vector<std::string> insertContinuationTracksAt(int destinationRow, const std::vector<Track> &tracks);
+    void insertTracksAt(int destinationRow, const std::vector<Track> &tracks, const std::string &actorId = {});
+    void moveRows(const std::vector<int> &rows, int destinationRow, const std::string &actorId = {});
+    void removeRows(const std::vector<int> &rows, const std::string &actorId = {});
+    int deduplicateQueue(const std::string &actorId = {});
+    UndoOutcome undoQueueEditForActor(const std::string &actorId,
                                       UndoPolicy policy = UndoPolicy::PreserveActiveAround);
-    UndoOutcome redoQueueEditForActor(const QString &actorId,
+    UndoOutcome redoQueueEditForActor(const std::string &actorId,
                                       UndoPolicy policy = UndoPolicy::PreserveActiveAround);
     bool undoQueueEdit();
     bool redoQueueEdit();
-    bool canUndoQueueEdit(const QString &actorId = {}) const;
-    bool canRedoQueueEdit(const QString &actorId = {}) const;
-    int undoDepthForActor(const QString &actorId) const;
-    int redoDepthForActor(const QString &actorId) const;
+    bool canUndoQueueEdit(const std::string &actorId = {}) const;
+    bool canRedoQueueEdit(const std::string &actorId = {}) const;
+    int undoDepthForActor(const std::string &actorId) const;
+    int redoDepthForActor(const std::string &actorId) const;
     void clearQueueUndoHistory();
-    QVector<QueueHistoryEntry> queueOperationHistory() const { return m_queueOperationHistory; }
+    std::vector<QueueHistoryEntry> queueOperationHistory() const { return m_queueOperationHistory; }
     // Queue clearing; user confirmation and snapshot/backlog policy stay with
     // the caller.
-    void clearKeepingCurrent(const QString &actorId = {});
-    void clearAll(const QString &actorId = {});
+    void clearKeepingCurrent(const std::string &actorId = {});
+    void clearAll(const std::string &actorId = {});
     void collapsePlayNext();
-    void patchTracksFromMetadata(const QVector<Track> &tracks);
-    bool mergeExtensionTrackMetadata(const QVector<Track> &updates, bool fresherLive = true);
-    bool patchHydratedExtensionQueueRows(const QVector<Track> &hydrated);
+    void patchTracksFromMetadata(const std::vector<Track> &tracks);
+    bool mergeExtensionTrackMetadata(const std::vector<Track> &updates, bool fresherLive = true);
+    bool patchHydratedExtensionQueueRows(const std::vector<Track> &hydrated);
     bool updateExtensionArtwork(const ExtensionTrackOwnerKey &owner, const ExtensionArtworkUpdate &update);
-    void markTracksMissing(const QStringList &paths);
-    void markTracksPresent(const QStringList &paths);
-    void updateTrackRating(const QString &path, int rating0To100, bool hasUserRating,
-                           bool useFileFallback = true, const QString &recordingSubject = {},
+    void markTracksMissing(const std::vector<std::string> &paths);
+    void markTracksPresent(const std::vector<std::string> &paths);
+    void updateTrackRating(const std::string &path, int rating0To100, bool hasUserRating,
+                           bool useFileFallback = true, const std::string &recordingSubject = {},
                            const std::optional<ExtensionTrackOwnerKey> &ownerKey = std::nullopt);
-    void updateTrackPreference(const QString &path, const QString &preference,
-                               const QString &recordingSubject = {},
+    void updateTrackPreference(const std::string &path, const std::string &preference,
+                               const std::string &recordingSubject = {},
                                const std::optional<ExtensionTrackOwnerKey> &ownerKey = std::nullopt);
     // After a tag write the file rating equals the user rating; patch all three
     // rating fields. Returns true when the current track was affected.
-    bool applyRatingSync(const QString &path, int effectiveRating0To100);
+    bool applyRatingSync(const std::string &path, int effectiveRating0To100);
 
     // -- restore / snapshot support ----------------------------------------
     // Replaces the queue triple. IntentionalReplace clears/rebuilds preparation
     // when the active occurrence is excluded; DerivedEdit matches the active
     // row strictly by queueOccurrenceId and preserves untouched preparation.
-    void resetQueue(const QVector<Track> &tracks, int index = -1, int playNextInsertIndex = -1,
+    void resetQueue(const std::vector<Track> &tracks, int index = -1, int playNextInsertIndex = -1,
                     QueueResetIntent intent = QueueResetIntent::IntentionalReplace,
-                    const QString &actorId = {}, bool recordUndo = false);
+                    const std::string &actorId = {}, bool recordUndo = false);
     // Re-presents a track as current without starting playback.
     void presentTrack(const Track &track);
     void armBootPrefetchForRestoredCurrent();
     void prepareNext();
 
     muzaiten::native::Signal<const PlaybackSessionEvent &> playbackSessionEvent;
-    muzaiten::native::Signal<const muzaiten::PlayInstanceId &, muzaiten::PlayInstanceState, const QString &> playInstanceChanged;
+    muzaiten::native::Signal<const muzaiten::PlayInstanceId &, muzaiten::PlayInstanceState, const std::string &> playInstanceChanged;
     muzaiten::native::Signal<const muzaiten::TimebaseSnapshot &> timebaseChanged;
-    muzaiten::native::Signal<const muzaiten::PlayInstanceId &, const QString &> playInstanceDurable;
+    muzaiten::native::Signal<const muzaiten::PlayInstanceId &, const std::string &> playInstanceDurable;
     muzaiten::native::Signal<const muzaiten::PlayInstanceId &> playInstanceFirstAudible;
     muzaiten::native::Signal<const muzaiten::PlayInstanceId &, const muzaiten::PlayInstanceId &> playInstanceSuperseded;
-    muzaiten::native::Signal<const muzaiten::PlayInstanceId &, const QString &, const QString &> playInstanceFailed;
+    muzaiten::native::Signal<const muzaiten::PlayInstanceId &, const std::string &, const std::string &> playInstanceFailed;
     // Emitted before a navigation that should not count as rejecting the
     // outgoing track: Previous, or a direct jump to a chosen queue row.
     muzaiten::native::Signal<> aboutToNavigateWithoutRejecting;
     // Emitted before tracks are added, so the owner can apply its queue
     // identity policy (append to source playlist / mark spontaneous).
-    muzaiten::native::Signal<const QVector<Track> &> aboutToAddTracks;
+    muzaiten::native::Signal<const std::vector<Track> &> aboutToAddTracks;
     // Emitted before a library-wide-shuffle OR radio injection appends a fresh,
     // non-source track that the player itself chose (never a user edit). Distinct
     // from aboutToAddTracks: the owner must treat the track as queue-only and must
     // not mirror it into any backing playlist, since it was never part of that
     // source: exactly the semantics a radio session wants for its picks.
     muzaiten::native::Signal<const Track &> aboutToInjectLibraryTrack;
-    muzaiten::native::Signal<const QStringList &> recommendationsAdded;
-    muzaiten::native::Signal<const QStringList &> playNextAdded;
+    muzaiten::native::Signal<const std::vector<std::string> &> recommendationsAdded;
+    muzaiten::native::Signal<const std::vector<std::string> &> playNextAdded;
     // Queue contents/order changed; observers re-derive every queue view.
     muzaiten::native::Signal<> queueChanged;
     muzaiten::native::Signal<> queueUndoStateChanged;
     // A silent queue replacement completed; emitted because resetQueue() intentionally does not emit queueChanged.
     muzaiten::native::Signal<> queueReset;
     // Queue track metadata changed in place; row order/current index did not.
-    muzaiten::native::Signal<const QVector<int> &> queueTracksChanged;
+    muzaiten::native::Signal<const std::vector<int> &> queueTracksChanged;
     // userInitiated gates "reveal the playing row" behaviour (explicit plays
     // reveal, gapless auto-advance does not).
     muzaiten::native::Signal<int, bool> currentIndexChanged;
@@ -366,7 +366,7 @@ public:
     muzaiten::native::Signal<const Track &, bool> currentTrackChanged;
     // An in-place output-switch or service-recovery start opened and positioned
     // the current occurrence without replacing its session.
-    muzaiten::native::Signal<const Track &, qint64, bool> outputSwitchResumed;
+    muzaiten::native::Signal<const Track &, std::int64_t, bool> outputSwitchResumed;
     muzaiten::native::Signal<> serviceArtworkSourceChanged;
     // The current track object changed in place (metadata/rating refresh);
     // update displays without resetting playback position or scrobble state.
@@ -384,10 +384,10 @@ public:
     muzaiten::native::Signal<> playbackCleared;
     muzaiten::native::Signal<double> volumeChanged;
     muzaiten::native::Signal<const Track &> trackUnresolvable;
-    muzaiten::native::Signal<const Track &, const QString &> dsdTakeoverRequested;
-    muzaiten::native::Signal<const Track &, const QString &, QString> trackStartSkipped;
+    muzaiten::native::Signal<const Track &, const std::string &> dsdTakeoverRequested;
+    muzaiten::native::Signal<const Track &, const std::string &, std::string> trackStartSkipped;
     muzaiten::native::Signal<> playbackStallChanged;
-    muzaiten::native::Signal<const QString &> trackStartBlocked;
+    muzaiten::native::Signal<const std::string &> trackStartBlocked;
     muzaiten::native::Signal<RepeatMode> repeatModeChanged;
     muzaiten::native::Signal<ShuffleMode> shuffleModeChanged;
     muzaiten::native::Signal<int> libraryShufflePercentChanged;
@@ -400,7 +400,7 @@ public:
 
 private:
     bool patchExtensionRows(const std::function<bool(Track &)> &mergeRow);
-    void setTracksMissing(const QStringList &paths, bool missing);
+    void setTracksMissing(const std::vector<std::string> &paths, bool missing);
     // A resolved auto-advance target: either an existing queue row (`index`) or
     // a fresh library track to append and play (`injected`). `radioPick` marks
     // an injection the radio provider proposed, which must be committed.
@@ -413,10 +413,10 @@ private:
     // What an advance was decided under. Narrowed to the advance decision's
     // actual read set so unrelated tail edits never force re-rolls or teardown.
     struct DecisionContext {
-        QString currentOccurrenceId;
-        QString nextOccurrenceId;
-        QString playNextBoundaryOccurrenceId;
-        quint64 shufflePoolVersion = 0;
+        std::string currentOccurrenceId;
+        std::string nextOccurrenceId;
+        std::string playNextBoundaryOccurrenceId;
+        std::uint64_t shufflePoolVersion = 0;
         ShuffleMode shuffleMode = ShuffleMode::Off;
         int libraryShufflePercent = 0;
         int radioShufflePercent = 0;
@@ -426,7 +426,7 @@ private:
         bool operator==(const DecisionContext &) const = default;
     };
     DecisionContext decisionContext() const;
-    QString effectiveNextOccurrenceId() const;
+    std::string effectiveNextOccurrenceId() const;
     // Whether an advance rolls the Library or Radio shuffle pull chance, keeps
     // to the queue because the roll came up empty, or keeps a positive roll
     // outcome while picking a fresh candidate.
@@ -443,25 +443,25 @@ private:
     int pickShuffleIndex();
     enum class InjectedAdmission { Started, Deferred, Skipped, Declined };
     struct PendingInjectedServiceStart {
-        quint64 timingAttempt = 0;
+        std::uint64_t timingAttempt = 0;
         Track occurrence;
         bool radioPick = false;
         bool userInitiated = false;
         bool recordHistory = true;
-        quint64 providerRevision = 0;
-        quint64 startGeneration = 0;
-        quint64 queueRevision = 0;
-        QSet<QString> excludePaths;
-        QString routedExtensionId;
-        QString routedConnectionId;
+        std::uint64_t providerRevision = 0;
+        std::uint64_t startGeneration = 0;
+        std::uint64_t queueRevision = 0;
+        std::unordered_set<std::string> excludePaths;
+        std::string routedExtensionId;
+        std::string routedConnectionId;
     };
     InjectedAdmission applyInjectedAutoNext(AutoNext next, bool userInitiated, bool recordHistory,
-                                            bool endSessionAsSkipped, bool enterSkipCascade, quint64 timingAttempt = 0);
-    bool isPendingInjectedServiceCurrent(quint64 generation, const QString &occurrenceId) const;
-    void clearMatchingPendingInjectedServiceStart(quint64 generation, const QString &occurrenceId);
+                                            bool endSessionAsSkipped, bool enterSkipCascade, std::uint64_t timingAttempt = 0);
+    bool isPendingInjectedServiceCurrent(std::uint64_t generation, const std::string &occurrenceId) const;
+    void clearMatchingPendingInjectedServiceStart(std::uint64_t generation, const std::string &occurrenceId);
     void cancelPendingInjectedServiceStart();
     InjectedAdmission startInjectedExtensionTrack(const Track &track, bool radioPick, bool userInitiated,
-                                                  bool recordHistory, bool endSessionAsSkipped, quint64 timingAttempt);
+                                                  bool recordHistory, bool endSessionAsSkipped, std::uint64_t timingAttempt);
     void resolvePendingInjectedServiceStart(PendingInjectedServiceStart pending,
                                             const std::shared_ptr<InjectedAdmission> &syncOutcome = {});
     void admitPendingInjectedServiceStart(PendingInjectedServiceStart pending, PlayableSource source,
@@ -469,12 +469,12 @@ private:
     InjectedAdmission commitInjectedServiceTrack(const PendingInjectedServiceStart &pending,
                                                  const PlayableSource &source,
                                                  const PlaybackSessionEvent *durableStart);
-    void commitInjectedLocalTrack(const Track &track, const QString &playbackPath,
+    void commitInjectedLocalTrack(const Track &track, const std::string &playbackPath,
                                   bool notifyScrobbler, bool startPaused, bool userInitiated,
-                                  bool recordHistory, const PlaybackStartPlan &plan, quint64 timingAttempt = 0);
+                                  bool recordHistory, const PlaybackStartPlan &plan, std::uint64_t timingAttempt = 0);
     bool applyAutoNext(const AutoNext &next, bool userInitiated,
                        ResolvePurpose purpose = ResolvePurpose::Play,
-                       bool endSessionAsSkipped = false, quint64 timingAttempt = 0);
+                       bool endSessionAsSkipped = false, std::uint64_t timingAttempt = 0);
     void markVisited(int index);
     void pushHistory(int index);
     // Records a forward auto-advance from `fromIndex` to `toIndex`: pushes the
@@ -484,21 +484,21 @@ private:
     // Navigates to `index` as an internal shuffle jump (Previous retrace / Next
     // replay): always collapses the play-next region so the rows skipped over
     // aren't badged, but keeps the shuffle forward trail intact.
-    void playShuffleJump(int index, quint64 timingAttempt);
+    void playShuffleJump(int index, std::uint64_t timingAttempt);
     // A user-selected track starts a fresh no-repeat shuffle bucket from that
     // row, but keeps back navigation meaningful by preserving history and
     // adding the row we left as the immediate Previous target.
     void refreshShuffleForManualPick(int previousIndex, int selectedIndex);
     void resetShuffleState();
-    void remapShuffleStateByOccurrence(const QVector<QString> &oldOrder);
+    void remapShuffleStateByOccurrence(const std::vector<std::string> &oldOrder);
     bool isInjectedPullPlayable(const AutoNext &prepared) const;
 
     struct ServiceStart {
         bool notifyScrobbler;
         bool startPaused;
         bool stagedStart;
-        quint64 timingAttempt = 0;
-        qint64 restoredPositionMs = -1;
+        std::uint64_t timingAttempt = 0;
+        std::int64_t restoredPositionMs = -1;
         bool preservePlayInstance = false;
     };
     void startAt(int index, ServiceStart start, bool explicitJump, bool userInitiated, ResolvePurpose purpose);
@@ -506,11 +506,11 @@ private:
     void playCurrent(ServiceStart start, ResolvePurpose purpose = ResolvePurpose::Play);
     void resumeActiveSource();
     bool needsResumeAdmission() const;
-    void startTrack(Track track, const QString &playbackPath, bool notifyScrobbler,
-                    bool startPaused, const PlaybackStartPlan &plan, quint64 timingAttempt = 0);
+    void startTrack(Track track, const std::string &playbackPath, bool notifyScrobbler,
+                    bool startPaused, const PlaybackStartPlan &plan, std::uint64_t timingAttempt = 0);
     void startResolvedTrack(Track track, PlayableSource source, bool notifyScrobbler,
                             bool startPaused, const PlaybackStartPlan &plan, bool stagedStart = false,
-                            const PlaybackSessionEvent *durableStart = nullptr, qint64 restoredPositionMs = -1);
+                            const PlaybackSessionEvent *durableStart = nullptr, std::int64_t restoredPositionMs = -1);
     struct ResolvedMetadataUpdate {
         bool rowChanged = false;
         bool metadataBackfilled = false;
@@ -518,14 +518,14 @@ private:
     ResolvedMetadataUpdate applySourceMetadata(Track &track, const PlayableSource &source,
                                                bool isPlayingRow = true) const;
     ResolvedMetadataUpdate applyResolvedSourceMetadata(const PlayableSource &source);
-    void admitResolvedTrack(Track track, PlayableSource source, ServiceStart start, quint64 generation,
+    void admitResolvedTrack(Track track, PlayableSource source, ServiceStart start, std::uint64_t generation,
                             bool resume = false);
     void clearPlaybackStall();
     void clearPlaybackError();
     void cancelMediaResolution();
     void releaseActiveLease();
     void releaseReadReservations();
-    void endReadReservation(quint64 token);
+    void endReadReservation(std::uint64_t token);
     void clearServiceArtworkSource();
     void releasePreparedLease(bool preserveOpening = false, bool keepCachedOpening = false);
     void maybeBootPrefetch();
@@ -533,42 +533,42 @@ private:
     void cancelDeeperPrefetch();
     void startDeeperPrefetch(int depth);
     void revalidatePreparedLease();
-    qint64 preparedSourceExpiryMs() const;
+    std::int64_t preparedSourceExpiryMs() const;
     bool preparedSourceNeedsRefresh(bool armed) const;
     void schedulePreparedRefreshTimer();
     void refreshPreparedSource(bool keepAdmittedHandoff);
     bool serviceHandoffEligible() const;
     void maybeArmServiceHandoff();
     void disarmServiceHandoff(const char *reason);
-    qint64 seekPosition() const;
-    void revalidateAndResumeActive(qint64 resumePositionMs, bool playing);
-    bool canOpenServiceSource(const QString &url) const;
-    void recoverServiceSource(qint64 positionMs, bool playing);
+    std::int64_t seekPosition() const;
+    void revalidateAndResumeActive(std::int64_t resumePositionMs, bool playing);
+    bool canOpenServiceSource(const std::string &url) const;
+    void recoverServiceSource(std::int64_t positionMs, bool playing);
     void handleServiceContinuationStalled(bool terminal);
     void withdrawPendingServiceSource();
-    void onLeaseInvalidated(const QString &extensionId, const QString &connectionId,
-                            const QString &leaseId, const QString &reason);
-    void onSourceReadinessChanged(const QString &extensionId, const QString &connectionId,
-                                  bool ready, const QString &code, const QString &reason);
+    void onLeaseInvalidated(const std::string &extensionId, const std::string &connectionId,
+                            const std::string &leaseId, const std::string &reason);
+    void onSourceReadinessChanged(const std::string &extensionId, const std::string &connectionId,
+                                  bool ready, const std::string &code, const std::string &reason);
     std::optional<PlaybackSourceKey> serviceSourceKey(const Track &track) const;
-    QString sourceDisplayName(const QString &extensionId) const;
+    std::string sourceDisplayName(const std::string &extensionId) const;
     bool hasReachableHealthyTrackFrom(int fromIndex) const;
     void stopForTrippedSource(const PlaybackSourceKey &key, const Track &fallbackTrack,
-                              const QString &code = {}, const QString &reason = {},
-                              const QString &fallbackMessage = {}, bool preserveExactTrack = false);
-    qint64 nowMs() const;
-    qint64 monotonicNowMs() const;
+                              const std::string &code = {}, const std::string &reason = {},
+                              const std::string &fallbackMessage = {}, bool preserveExactTrack = false);
+    std::int64_t nowMs() const;
+    std::int64_t monotonicNowMs() const;
     muzaiten::PlayInstanceId mintPlayInstance(
-        const QString &occurrenceId,
+        const std::string &occurrenceId,
         muzaiten::PlayInstanceState initialState = muzaiten::PlayInstanceState::Pending,
-        qint64 initialPositionMs = 0);
+        std::int64_t initialPositionMs = 0);
     void transitionPlayInstanceState(muzaiten::PlayInstanceState newState,
-                                     const QString &errorCode = {},
-                                     const QString &errorMessage = {});
-    void publishTimebaseSnapshot(qint64 positionMs, double rate);
+                                     const std::string &errorCode = {},
+                                     const std::string &errorMessage = {});
+    void publishTimebaseSnapshot(std::int64_t positionMs, double rate);
     bool isPlayInstanceActive() const;
     bool sourceUsable(const PlayableSource &source) const;
-    void skipCurrentTrack(const QString &excludePath = {});
+    void skipCurrentTrack(const std::string &excludePath = {});
     void collapsePlayNextIfStale();
     void scheduleStopAfterDeadlineWakeup();
     void handleStopAfterDeadlineWakeup();
@@ -580,89 +580,89 @@ private:
         DecisionContext context;
         RepeatMode repeatMode = RepeatMode::Off;
         bool radioActive = false;
-        quint64 providerRevision = 0;
+        std::uint64_t providerRevision = 0;
     };
     void onPreparedTrackStarted();
     void onFinished();
     void finishCurrentTrack(std::optional<PreResolvedAutoNext> preResolved, bool emitFinishedSignal = true,
                             PlaybackSessionEvent::EndReason endReason = PlaybackSessionEvent::EndReason::Natural);
-    QString resolvePath(const Track &track) const;
+    std::string resolvePath(const Track &track) const;
     bool acceptTrack(const Track &track) const;
     struct QueueUndoOp {
         enum class Kind { Insert, Remove, Move, Replace };
         struct AnchoredTrack {
             Track track;
-            QString prevOriginalOccId;
-            QString prevSurvivingOccId;
-            QString nextSurvivingOccId;
+            std::string prevOriginalOccId;
+            std::string prevSurvivingOccId;
+            std::string nextSurvivingOccId;
             bool wasCurrent = false;
         };
         struct MovedOccurrence {
-            QString occurrenceId;
-            QString prevOriginalOccId;
-            QString prevSurvivingOccId;
-            QString nextSurvivingOccId;
+            std::string occurrenceId;
+            std::string prevOriginalOccId;
+            std::string prevSurvivingOccId;
+            std::string nextSurvivingOccId;
         };
         Kind kind = Kind::Insert;
-        quint64 opSeq = 0;
-        QString actorId;
-        QStringList touchedOccurrenceIds;
-        QHash<QString, quint64> expectedTopTouchByOccurrence;
-        quint64 redoWatermark = 0;
+        std::uint64_t opSeq = 0;
+        std::string actorId;
+        std::vector<std::string> touchedOccurrenceIds;
+        std::unordered_map<std::string, std::uint64_t> expectedTopTouchByOccurrence;
+        std::uint64_t redoWatermark = 0;
         bool hasRedoWatermark = false;
-        QString playNextBoundaryBefore;
-        QString playNextBoundaryAfter;
+        std::string playNextBoundaryBefore;
+        std::string playNextBoundaryAfter;
         // Insert
-        QVector<Track> insertedTracks;
-        QString insertPrevAnchorOccId;
-        QString insertNextAnchorOccId;
+        std::vector<Track> insertedTracks;
+        std::string insertPrevAnchorOccId;
+        std::string insertNextAnchorOccId;
         bool insertWasPlayNext = false;
         // Remove
-        QVector<AnchoredTrack> removedItems;
+        std::vector<AnchoredTrack> removedItems;
         // Move
-        QVector<MovedOccurrence> movedItems;
-        QString moveAfterAnchorOccId;
+        std::vector<MovedOccurrence> movedItems;
+        std::string moveAfterAnchorOccId;
         bool moveBeforeStart = false;
         // Replace
-        QVector<Track> beforeQueue;
-        QString beforeCurrentOccurrenceId;
+        std::vector<Track> beforeQueue;
+        std::string beforeCurrentOccurrenceId;
         int beforeCurrentIndex = -1;
-        QVector<Track> afterQueue;
-        QVector<QString> afterOccurrenceIds;
-        QString afterCurrentOccurrenceId;
+        std::vector<Track> afterQueue;
+        std::vector<std::string> afterOccurrenceIds;
+        std::string afterCurrentOccurrenceId;
         QueueResetIntent replaceIntent = QueueResetIntent::IntentionalReplace;
     };
     struct ActorUndoStacks {
-        QVector<QueueUndoOp> undoStack;
-        QVector<QueueUndoOp> redoStack;
+        std::vector<QueueUndoOp> undoStack;
+        std::vector<QueueUndoOp> redoStack;
     };
-    static QString normalizeActorId(const QString &actorId);
-    quint64 nextQueueOpSeq() { return ++m_queueOpSeq; }
-    quint64 topOccurrenceTouchSeq(const QString &occurrenceId) const;
-    void pushOccurrenceTouch(const QStringList &occurrenceIds, quint64 opSeq);
-    void popOccurrenceTouch(const QStringList &occurrenceIds, quint64 expectedSeq);
-    bool checkCausalTopTouch(const QString &occurrenceId, const QueueUndoOp &op, bool isRedo) const;
+    static std::string normalizeActorId(const std::string &actorId);
+    std::uint64_t nextQueueOpSeq() { return ++m_queueOpSeq; }
+    std::uint64_t topOccurrenceTouchSeq(const std::string &occurrenceId) const;
+    void pushOccurrenceTouch(const std::vector<std::string> &occurrenceIds, std::uint64_t opSeq);
+    void popOccurrenceTouch(const std::vector<std::string> &occurrenceIds, std::uint64_t expectedSeq);
+    bool checkCausalTopTouch(const std::string &occurrenceId, const QueueUndoOp &op, bool isRedo) const;
     void pruneOccurrenceTouchStacks();
-    void pushActorUndoOp(const QString &actorId, QueueUndoOp op);
-    void recordQueueHistory(const QString &actorId, const QString &operation, const QStringList &occurrenceIds);
-    void restorePlayNextBoundaryByOccurrence(const QString &boundaryOccurrenceId);
+    void pushActorUndoOp(const std::string &actorId, QueueUndoOp op);
+    void recordQueueHistory(const std::string &actorId, const std::string &operation, const std::vector<std::string> &occurrenceIds);
+    void restorePlayNextBoundaryByOccurrence(const std::string &boundaryOccurrenceId);
     bool hasActivePlayback() const;
-    UndoOutcome applyUndoOp(const QString &actorId, QueueUndoOp &op, bool isRedo, UndoPolicy policy,
+    UndoOutcome applyUndoOp(const std::string &actorId, QueueUndoOp &op, bool isRedo, UndoPolicy policy,
                             QueueUndoOp &inverseOut);
     bool sourceMatchesOccurrence(const PlayableSource &source, const Track &track) const;
 
     struct PlaybackStall {
-        QString occurrenceId;
-        QString code;
-        QString reason;
-        QString extensionId;
-        QString connectionId;
-        QString leaseId;
+        std::string occurrenceId;
+        std::string code;
+        std::string reason;
+        std::string extensionId;
+        std::string connectionId;
+        std::string leaseId;
     } m_playbackStall;
     struct PlaybackError {
-        QString occurrenceId;
-        QString code;
-        QString message;
+        std::string occurrenceId;
+        std::string code;
+        std::string message;
     } m_playbackError;
     muzaiten::native::EventLoop *m_loop = nullptr;
     muzaiten::native::AliveGuard m_alive;
@@ -676,55 +676,55 @@ private:
     Async::RequestId m_preparedCheckRequest = 0;
     Async::RequestId m_preparedRefreshRequest = 0;
     muzaiten::native::NativeTimer m_preparedRefreshTimer;
-    quint64 m_preparedReadReservation = 0;
+    std::uint64_t m_preparedReadReservation = 0;
     bool m_preparedRefreshFailed = false;
     int m_preparedRefreshCount = 0;
     Async::RequestId m_bootResolveRequest = 0;
     Async::RequestId m_deeperResolveRequest = 0;
-    quint64 m_deeperGeneration = 0;
+    std::uint64_t m_deeperGeneration = 0;
     bool m_deeperBlocked = false;
     PlayableSource m_deeperSource;
-    QString m_preparedOpeningKey;
-    quint64 m_startGeneration = 0;
+    std::string m_preparedOpeningKey;
+    std::uint64_t m_startGeneration = 0;
     // Counts explicit playback transport commands (playAt/playCurrent/stop/clearAll/stage).
-    quint64 m_playbackCommandGeneration = 0;
-    quint64 m_playbackSessionGeneration = 0;
+    std::uint64_t m_playbackCommandGeneration = 0;
+    std::uint64_t m_playbackSessionGeneration = 0;
     muzaiten::PlayInstanceId m_playInstanceId;
-    QString m_playInstanceOccurrenceId;
+    std::string m_playInstanceOccurrenceId;
     muzaiten::PlayInstanceState m_playInstanceState = muzaiten::PlayInstanceState::None;
-    quint64 m_playInstanceMintCount = 0;
+    std::uint64_t m_playInstanceMintCount = 0;
     bool m_playInstanceHasRenderedAudio = false;
-    qint64 m_playInstancePositionMs = 0;
+    std::int64_t m_playInstancePositionMs = 0;
     double m_playInstanceRate = 0.0;
-    qint64 m_playInstanceMonotonicAtMs = 0;
+    std::int64_t m_playInstanceMonotonicAtMs = 0;
     bool m_inOutputSwitch = false;
     bool m_startUserInitiated = true;
-    qsizetype m_resolutionFailures = 0;
+    std::ptrdiff_t m_resolutionFailures = 0;
     PlaybackSourceBreaker m_sourceBreaker;
-    QString m_failureStreakAnchorOccurrenceId;
+    std::string m_failureStreakAnchorOccurrenceId;
     std::optional<PlaybackSourceKey> m_pendingTrippedSourceKey;
     Track m_pendingTrippedTrack;
     QualityPolicy m_qualityPolicy;
-    std::function<qint64()> m_clock;
-    qint64 m_longPauseThresholdMs = 60000;
-    qint64 m_pausedAtMs = 0;
+    std::function<std::int64_t()> m_clock;
+    std::int64_t m_longPauseThresholdMs = 60000;
+    std::int64_t m_pausedAtMs = 0;
     bool m_activeLeaseInvalidated = false;
-    std::optional<qint64> m_withdrawnServicePosition;
-    QString m_continuationRecoveryOccurrenceId;
+    std::optional<std::int64_t> m_withdrawnServicePosition;
+    std::string m_continuationRecoveryOccurrenceId;
     int m_continuationRecoveryCount = 0;
-    qint64 m_continuationRecoveryPositionMs = -1;
+    std::int64_t m_continuationRecoveryPositionMs = -1;
     bool m_preparedLeaseInvalidated = false;
     bool m_preparedLeaseChecked = false;
-    QString m_bootOccurrenceId;
+    std::string m_bootOccurrenceId;
     PlayableSource m_bootSource;
     bool m_bootPrefetchEligible = false;
     bool m_currentFirstAudioRendered = false;
     std::optional<bool> m_resumeAfterAdmission;
     bool m_startInProgress = false;
-    quint64 m_firstAudioAttempt = 0;
+    std::uint64_t m_firstAudioAttempt = 0;
     struct RouteWait {
         enum class Kind { PlayAt, PlayCurrent, AutoNext, StagedAutoNext, PreviousLinear, PreviousShuffle, NextLinear };
-        QString occurrenceId;
+        std::string occurrenceId;
         int rowIndex = -1;
         ServiceStart start;
         ResolvePurpose purpose;
@@ -740,20 +740,20 @@ private:
     void cancelRouteWaitIfRowMovedOrRemoved();
     std::optional<ServiceStart> m_pendingServiceStart;
     std::optional<RouteWait> m_routeWait;
-    QString m_activeResolveExtensionId;
-    QString m_activeResolveConnectionId;
-    QString m_preparedResolveExtensionId;
-    QString m_preparedResolveConnectionId;
+    std::string m_activeResolveExtensionId;
+    std::string m_activeResolveConnectionId;
+    std::string m_preparedResolveExtensionId;
+    std::string m_preparedResolveConnectionId;
     struct ServiceResume {
-        qint64 position;
+        std::int64_t position;
         bool playing;
     };
     std::optional<ServiceResume> m_pendingServiceResume;
     PlayableSource m_activeSource;
     PlayableSource m_preparedSource;
-    QHash<quint64, QString> m_activeReadReservations;
-    QString m_preparedOccurrenceId;
-    quint64 m_preparedSourceGeneration = 0;
+    std::unordered_map<std::uint64_t, std::string> m_activeReadReservations;
+    std::string m_preparedOccurrenceId;
+    std::uint64_t m_preparedSourceGeneration = 0;
     muzaiten::native::Deadline m_stopAfterDeadline;
     muzaiten::native::NativeTimer m_stopAfterTimer;
     StopAfterMode m_stopAfterMode = StopAfterMode::None;
@@ -766,11 +766,11 @@ private:
     RadioPickCommit m_commitRadioPick;
     RadioPickCheck m_canCommitRadioPick;
     PlaybackStartPlanner m_playbackStartPlanner;
-    QVector<Track> m_queue;
+    std::vector<Track> m_queue;
     int m_queueIndex = -1;
     int m_playNextInsertIndex = -1;
     Track m_currentTrack;
-    QString m_pendingStagedStartPath;
+    std::string m_pendingStagedStartPath;
     double m_volume = 1.0;
 
     RepeatMode m_repeatMode = RepeatMode::Off;
@@ -786,57 +786,57 @@ private:
     // Set while m_preparedNext may still serve the boundary it was decided for.
     std::optional<DecisionContext> m_preparedContext;
     bool m_backendGaplessCleared = false;
-    quint64 m_prepareNextGeneration = 0;
+    std::uint64_t m_prepareNextGeneration = 0;
     struct ServiceHandoff {
-        quint64 generation;
-        quint64 attempt;
+        std::uint64_t generation;
+        std::uint64_t attempt;
         std::optional<PlaybackSessionEvent> admitted;
         bool admitting = false;
         bool refreshing = false;
     };
     std::optional<ServiceHandoff> m_serviceHandoff;
-    quint64 m_handoffGeneration = 0;
+    std::uint64_t m_handoffGeneration = 0;
     bool m_handoffRefused = false;
     // Counts structural queue changes (queueChanged / queueReset).
     const std::shared_ptr<muzaiten::QueueRevision> m_queueRevision = std::make_shared<muzaiten::QueueRevision>();
     // Counts full queue replacements (resetQueue).
-    quint64 m_queueResetGeneration = 0;
+    std::uint64_t m_queueResetGeneration = 0;
     // Increments when shuffle cycle state is reset (not on unrelated tail edits).
-    quint64 m_shufflePoolVersion = 1;
+    std::uint64_t m_shufflePoolVersion = 1;
     // Counts provider installations or replacements (setRandomTrackProvider / setRadioProvider).
-    quint64 m_providerRevision = 1;
+    std::uint64_t m_providerRevision = 1;
     std::mt19937 m_random{std::random_device{}()};
     // Queue rows already played in the current shuffle cycle (includes current).
-    QSet<int> m_shuffleVisited;
+    std::unordered_set<int> m_shuffleVisited;
     // Previously-current rows, for retracing under shuffle on Previous (back trail).
-    QVector<int> m_shuffleHistory;
+    std::vector<int> m_shuffleHistory;
     // Rows retraced past by Previous, so a subsequent Next/auto-advance replays the
     // same shuffle order forward instead of re-rolling. Top is the immediate next.
     // Populated only by Previous; consumed by forward navigation; dropped on any
     // explicit jump, fresh pick, or queue mutation.
-    QVector<int> m_shuffleForward;
+    std::vector<int> m_shuffleForward;
     struct PendingDsdTakeover {
         bool active = false;
         Track track;
-        QString playbackPath;
-        QString device;
+        std::string playbackPath;
+        std::string device;
         bool notifyScrobbler = true;
         bool startPaused = false;
-        qint64 resumePositionMs = 0;
+        std::int64_t resumePositionMs = 0;
         bool seekOnResolve = true;
         bool injectTrack = false;
         bool radioPick = false;
         bool userInitiated = false;
         bool recordHistory = true;
-        quint64 providerRevision = 0;
-        quint64 timingAttempt = 0;
+        std::uint64_t providerRevision = 0;
+        std::uint64_t timingAttempt = 0;
     };
     PendingDsdTakeover m_pendingDsdTakeover;
     std::optional<PendingInjectedServiceStart> m_pendingInjectedServiceStart;
     bool m_waitingInjectedStart = false;
     // Unqueued tracks rejected during the current skip cascade, excluded from
     // subsequent provider proposals until admission succeeds or the cascade ends.
-    QSet<QString> m_transientExcludePaths;
+    std::unordered_set<std::string> m_transientExcludePaths;
     // Set after a declined/timed-out prompt. Native DSD tracks are then skipped
     // without further prompts until any track has successfully started.
     bool m_skipDsdTakeoverBlock = false;
@@ -844,13 +844,13 @@ private:
     // one loop instead of recursing a stack frame per skipped track.
     bool m_skipInProgress = false;
     bool m_skipPending = false;
-    QHash<QString, ActorUndoStacks> m_actorUndoStacks;
-    quint64 m_queueOpSeq = 0;
-    quint64 m_queueHistorySeq = 0;
-    QHash<QString, QVector<quint64>> m_occurrenceTouchStacks;
-    qsizetype m_touchPruneThreshold = 256;
-    QSet<QString> m_runtimeInjectedOccurrences;
-    QVector<QueueHistoryEntry> m_queueOperationHistory;
+    std::unordered_map<std::string, ActorUndoStacks> m_actorUndoStacks;
+    std::uint64_t m_queueOpSeq = 0;
+    std::uint64_t m_queueHistorySeq = 0;
+    std::unordered_map<std::string, std::vector<std::uint64_t>> m_occurrenceTouchStacks;
+    std::size_t m_touchPruneThreshold = 256;
+    std::unordered_set<std::string> m_runtimeInjectedOccurrences;
+    std::vector<QueueHistoryEntry> m_queueOperationHistory;
     bool m_suppressQueueUndo = false;
     // Set when resetQueue() does not preserve the active occurrence, detaching any
     // prior backend or play-instance state from queue-undo attribution until a new

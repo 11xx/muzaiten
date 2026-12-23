@@ -3,40 +3,41 @@
 #include "native/Json.h"
 #include "player/MediaResolver.h"
 
-#include <QString>
+#include <cstdint>
+#include <string>
 
 struct PlaybackReportScope {
-    QString sessionId, connectionId;
+    std::string sessionId, connectionId;
 };
 
 struct PlaybackSessionEvent {
     enum class Kind { Started, Paused, Resumed, Seeked, StallStarted, StallEnded, Progress, Ended };
     enum class EndReason { None, Natural, Skipped, Stopped, Replaced, Error, Shutdown, Interrupted, ResolveFailed, Disabled };
-    QString sessionId;
-    quint32 eventSeq = 0;
+    std::string sessionId;
+    std::uint32_t eventSeq = 0;
     Kind kind = Kind::Started;
-    QString trackPath;
+    std::string trackPath;
     muzaiten::native::Json reportContext = muzaiten::native::Json::object();
-    qint64 atMs = 0;
-    qint64 positionMs = 0;
-    qint64 audibleMs = 0;
-    qint64 seekFromMs = -1;
+    std::int64_t atMs = 0;
+    std::int64_t positionMs = 0;
+    std::int64_t audibleMs = 0;
+    std::int64_t seekFromMs = -1;
     bool userInitiated = false;
-    QString gaplessFrom;
+    std::string gaplessFrom;
     EndReason endReason = EndReason::None;
-    QString error;
+    std::string error;
     bool recovered = false;
     bool alreadyDurable = false;
     bool prospectiveStart = false;
-    QString accountingMethod = QStringLiteral("estimated-rendered-progress");
-    QString occurrenceId;
-    quint64 sessionGeneration = 0;
-    QString connectionId;
-    qint64 connectionGeneration = 0;
-    QString leaseCorrelation;
-    QString listingId;
+    std::string accountingMethod = "estimated-rendered-progress";
+    std::string occurrenceId;
+    std::uint64_t sessionGeneration = 0;
+    std::string connectionId;
+    std::int64_t connectionGeneration = 0;
+    std::string leaseCorrelation;
+    std::string listingId;
     MediaRendition requestedRendition;
     MediaRendition actualRendition;
-    QString listenId;
+    std::string listenId;
     muzaiten::native::Json toJson() const;
 };

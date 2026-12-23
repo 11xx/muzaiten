@@ -13,7 +13,7 @@
 #include <string>
 #include <string_view>
 
-// Transitional QString/QByteArray helpers for Qt-bearing DB/feature callers.
+// Test-only QString/QByteArray helpers for QtTest callers of SqliteDb/SqlUtil.
 namespace SqlUtil {
 
 inline std::string toUtf8(const QString &value)
@@ -40,7 +40,7 @@ inline std::span<const std::uint8_t> blobSpan(const QByteArray &bytes) noexcept
         static_cast<std::size_t>(bytes.size()));
 }
 
-inline QByteArray columnBytes(const muzaiten::native::SqliteStmt &stmt, int col)
+inline QByteArray columnBytesQt(const muzaiten::native::SqliteStmt &stmt, int col)
 {
     if (stmt.columnIsNull(col)) return QByteArray();
     const auto view = stmt.columnBlobView(col);
@@ -48,7 +48,7 @@ inline QByteArray columnBytes(const muzaiten::native::SqliteStmt &stmt, int col)
     return QByteArray(reinterpret_cast<const char *>(view.data()), static_cast<qsizetype>(view.size()));
 }
 
-inline QString columnString(const muzaiten::native::SqliteStmt &stmt, int col)
+inline QString columnStringQt(const muzaiten::native::SqliteStmt &stmt, int col)
 {
     if (stmt.columnIsNull(col)) return QString();
     return fromUtf8(stmt.columnTextView(col));
@@ -60,20 +60,10 @@ inline bool bindText(muzaiten::native::SqliteStmt &stmt, int index, const QStrin
     return stmt.bind(index, toUtf8(value));
 }
 
-inline bool bindText(muzaiten::native::SqliteStmt &stmt, int index, std::string_view value)
-{
-    return stmt.bind(index, value);
-}
-
 inline bool bindText(muzaiten::native::SqliteStmt &stmt, std::string_view name, const QString &value)
 {
     if (value.isNull()) return stmt.bindNull(name);
     return stmt.bind(name, toUtf8(value));
-}
-
-inline bool bindText(muzaiten::native::SqliteStmt &stmt, std::string_view name, std::string_view value)
-{
-    return stmt.bind(name, value);
 }
 
 inline bool bindBlob(muzaiten::native::SqliteStmt &stmt, int index, const QByteArray &value)

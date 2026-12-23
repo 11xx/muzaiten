@@ -3,9 +3,8 @@
 #include "native/EventLoop.h"
 #include "scrobble/ListenBrainzScrobbler.h"
 
-#include <QSet>
-
 #include <pthread.h>
+#include <unordered_set>
 #include <utility>
 
 ListenBrainzHub::ListenBrainzHub(muzaiten::native::EventLoop *ownerLoop)
@@ -47,7 +46,7 @@ ListenBrainzHub::~ListenBrainzHub()
             needPostQuit = !m_workerFinished;
         }
     }
-    for (auto &scrobbler : m_scrobblers) {
+    for (auto &[id, scrobbler] : m_scrobblers) {
         if (scrobbler) toDestroy.push_back(std::move(scrobbler));
     }
     m_scrobblers.clear();
@@ -91,7 +90,7 @@ void ListenBrainzHub::shutdown(std::function<void()> done)
         return;
     }
     if (firstStop) {
-        for (auto &scrobbler : m_scrobblers) {
+        for (auto &[id, scrobbler] : m_scrobblers) {
             if (scrobbler) toDestroy.push_back(std::move(scrobbler));
         }
         m_scrobblers.clear();
@@ -109,22 +108,22 @@ std::shared_ptr<ListenBrainzScrobbler> ListenBrainzHub::createScrobbler()
     auto *ownerLoop = m_ownerLoop;
     const auto alive = m_alive.token();
 
-    scrobbler->submissionFailed.connect(alive, [this, ownerLoop, alive](QString id, QString message) {
+    scrobbler->submissionFailed.connect(alive, [this, ownerLoop, alive](std::string id, std::string message) {
         muzaiten::native::postGuarded(*ownerLoop, alive, [this, id = std::move(id), message = std::move(message)]() {
             submissionFailed(id, message);
         });
     });
-    scrobbler->backlogProcessed.connect(alive, [this, ownerLoop, alive](QString id, int sent, int skipped, int remaining) {
+    scrobbler->backlogProcessed.connect(alive, [this, ownerLoop, alive](std::string id, int sent, int skipped, int remaining) {
         muzaiten::native::postGuarded(*ownerLoop, alive, [this, id = std::move(id), sent, skipped, remaining]() {
             backlogProcessed(id, sent, skipped, remaining);
         });
     });
-    scrobbler->disabledAfterFailures.connect(alive, [this, ownerLoop, alive](QString id, QString message) {
+    scrobbler->disabledAfterFailures.connect(alive, [this, ownerLoop, alive](std::string id, std::string message) {
         muzaiten::native::postGuarded(*ownerLoop, alive, [this, id = std::move(id), message = std::move(message)]() {
             disabledAfterFailures(id, message);
         });
     });
-    scrobbler->tokenValidated.connect(alive, [this, ownerLoop, alive](QString id, quint64 requestId, ScrobbleTestResult result) {
+    scrobbler->tokenValidated.connect(alive, [this, ownerLoop, alive](std::string id, std::uint64_t requestId, ScrobbleTestResult result) {
         muzaiten::native::postGuarded(*ownerLoop, alive,
                                       [this, id = std::move(id), requestId, result = std::move(result)]() {
             tokenValidated(id, requestId, result);
@@ -134,11 +133,11 @@ std::shared_ptr<ListenBrainzScrobbler> ListenBrainzHub::createScrobbler()
 }
 
 void ListenBrainzHub::configure(const ScrobbleDestinationSet &destinations,
-                                const std::function<QString(const QString &)> &tokenFor,
+                                const std::function<std::string(const std::string &)> &tokenFor,
                                 bool uploadAllowed, const StoreFile &history)
 {
     if (m_stopping) return;
-    QSet<QString> live;
+    std::unordered_set<std::string> live;
     for (const ScrobbleDestination &destination : destinations.items) {
         if (destination.type != ScrobbleDestination::Type::ListenBrainzCompatible) {
             continue;
@@ -150,28 +149,30 @@ void ListenBrainzHub::configure(const ScrobbleDestinationSet &destinations,
     }
 
     for (auto it = m_scrobblers.begin(); it != m_scrobblers.end();) {
-        if (live.contains(it.key())) {
+        if (live.contains(it->first)) {
             ++it;
             continue;
         }
         // Destroyed on its own thread, so a reply handler mid-flight is not
         // pulled out from under it.
-        auto dead = std::move(it.value());
+        auto dead = std::move(it->second);
         it = m_scrobblers.erase(it);
         m_workerLoop.post([dead = std::move(dead)]() mutable { dead.reset(); });
     }
 }
 
 void ListenBrainzHub::configureDestination(const ScrobbleDestination &destination, bool uploadAllowed,
-                                           const QString &token, const StoreFile &history, ScrobblePermit permit,
+                                           const std::string &token, const StoreFile &history, ScrobblePermit permit,
                                            const ScrobbleDeliveryPath &delivery, bool preserveSameRouteInFlight,
                                            bool credentialPending)
 {
     if (m_stopping) return;
-    auto scrobbler = m_scrobblers.value(destination.id);
-    if (!scrobbler) {
+    std::shared_ptr<ListenBrainzScrobbler> scrobbler;
+    if (const auto it = m_scrobblers.find(destination.id); it != m_scrobblers.end()) {
+        scrobbler = it->second;
+    } else {
         scrobbler = createScrobbler();
-        m_scrobblers.insert(destination.id, scrobbler);
+        m_scrobblers.emplace(destination.id, scrobbler);
     }
     m_workerLoop.post(
         [scrobbler, destination, uploadAllowed, token, history, permit, delivery,
@@ -186,33 +187,38 @@ void ListenBrainzHub::configureDestination(const ScrobbleDestination &destinatio
     });
 }
 
-void ListenBrainzHub::retireInFlight(const QString &id)
+void ListenBrainzHub::retireInFlight(const std::string &id)
 {
     if (m_stopping) return;
-    if (auto scrobbler = m_scrobblers.value(id)) {
+    if (const auto it = m_scrobblers.find(id); it != m_scrobblers.end() && it->second) {
+        auto scrobbler = it->second;
         m_workerLoop.post([scrobbler]() { scrobbler->retireInFlight(); });
     }
 }
 
-void ListenBrainzHub::removeDestination(const QString &id)
+void ListenBrainzHub::removeDestination(const std::string &id)
 {
-    if (auto scrobbler = m_scrobblers.take(id)) {
-        m_workerLoop.post([dead = std::move(scrobbler)]() mutable { dead.reset(); });
+    if (const auto it = m_scrobblers.find(id); it != m_scrobblers.end()) {
+        auto scrobbler = std::move(it->second);
+        m_scrobblers.erase(it);
+        if (scrobbler) {
+            m_workerLoop.post([dead = std::move(scrobbler)]() mutable { dead.reset(); });
+        }
     }
 }
 
 void ListenBrainzHub::trackStarted(const Track &track)
 {
     if (m_stopping) return;
-    for (const auto &scrobbler : std::as_const(m_scrobblers)) {
+    for (const auto &[id, scrobbler] : m_scrobblers) {
         m_workerLoop.post([scrobbler, track]() { scrobbler->trackStarted(track); });
     }
 }
 
-void ListenBrainzHub::resumeTrack(const Track &track, qint64 elapsedMs, bool playing)
+void ListenBrainzHub::resumeTrack(const Track &track, std::int64_t elapsedMs, bool playing)
 {
     if (m_stopping) return;
-    for (const auto &scrobbler : std::as_const(m_scrobblers)) {
+    for (const auto &[id, scrobbler] : m_scrobblers) {
         m_workerLoop.post([scrobbler, track, elapsedMs, playing]() {
             scrobbler->resumeTrack(track, elapsedMs, playing);
         });
@@ -222,7 +228,7 @@ void ListenBrainzHub::resumeTrack(const Track &track, qint64 elapsedMs, bool pla
 void ListenBrainzHub::adoptCurrentTrack(const Track &track, bool playing)
 {
     if (m_stopping) return;
-    for (const auto &scrobbler : std::as_const(m_scrobblers)) {
+    for (const auto &[id, scrobbler] : m_scrobblers) {
         m_workerLoop.post([scrobbler, track, playing]() {
             scrobbler->adoptCurrentTrack(track, playing);
         });
@@ -232,7 +238,7 @@ void ListenBrainzHub::adoptCurrentTrack(const Track &track, bool playing)
 void ListenBrainzHub::playbackStateChanged(bool playing)
 {
     if (m_stopping) return;
-    for (const auto &scrobbler : std::as_const(m_scrobblers)) {
+    for (const auto &[id, scrobbler] : m_scrobblers) {
         m_workerLoop.post([scrobbler, playing]() { scrobbler->playbackStateChanged(playing); });
     }
 }
@@ -240,7 +246,7 @@ void ListenBrainzHub::playbackStateChanged(bool playing)
 void ListenBrainzHub::resendNowPlaying()
 {
     if (m_stopping) return;
-    for (const auto &scrobbler : std::as_const(m_scrobblers)) {
+    for (const auto &[id, scrobbler] : m_scrobblers) {
         m_workerLoop.post([scrobbler]() { scrobbler->resendNowPlaying(); });
     }
 }
@@ -248,24 +254,29 @@ void ListenBrainzHub::resendNowPlaying()
 void ListenBrainzHub::uploadBacklog()
 {
     if (m_stopping) return;
-    for (const auto &scrobbler : std::as_const(m_scrobblers)) {
+    for (const auto &[id, scrobbler] : m_scrobblers) {
         m_workerLoop.post([scrobbler]() { scrobbler->uploadBacklog(); });
     }
 }
 
-void ListenBrainzHub::uploadBacklog(const QString &destinationId)
+void ListenBrainzHub::uploadBacklog(const std::string &destinationId)
 {
     if (m_stopping) return;
-    if (auto scrobbler = m_scrobblers.value(destinationId)) {
+    if (const auto it = m_scrobblers.find(destinationId); it != m_scrobblers.end() && it->second) {
+        auto scrobbler = it->second;
         m_workerLoop.post([scrobbler]() { scrobbler->uploadBacklog(); });
     }
 }
 
-void ListenBrainzHub::validateToken(const QString &destinationId, quint64 requestId, const QString &apiRoot,
-                                    const QString &token, ScrobblePermit permit)
+void ListenBrainzHub::validateToken(const std::string &destinationId, std::uint64_t requestId,
+                                    const std::string &apiRoot, const std::string &token,
+                                    ScrobblePermit permit)
 {
     if (m_stopping) return;
-    auto scrobbler = m_scrobblers.value(destinationId, m_probe);
+    auto scrobbler = m_probe;
+    if (const auto it = m_scrobblers.find(destinationId); it != m_scrobblers.end() && it->second) {
+        scrobbler = it->second;
+    }
     if (!scrobbler) return;
     m_workerLoop.post([scrobbler, destinationId, requestId, apiRoot, token, permit]() {
         scrobbler->validateToken(destinationId, requestId, apiRoot, token, permit);

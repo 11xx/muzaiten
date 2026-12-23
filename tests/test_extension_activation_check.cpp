@@ -1,4 +1,4 @@
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "db/SettingsMirror.h"
 #include "db/SettingsStore.h"
 #include "extensions/ExtensionActivationCheck.h"
@@ -154,7 +154,7 @@ public:
 
     bool start()
     {
-        if (!settings) settings = std::make_unique<SettingsStore>(temp.filePath(u"settings.sqlite"_s));
+        if (!settings) settings = std::make_unique<SettingsStore>(temp.filePath(u"settings.sqlite"_s).toStdString());
         if (!settings->isOpen()) return false;
         host = std::make_unique<ExtensionHost>(paths, *settings, timing);
         auto storageReady = [&] {

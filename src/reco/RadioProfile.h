@@ -2,17 +2,17 @@
 
 #include "reco/TrackScorer.h"
 
-#include <QByteArray>
-#include <QString>
-#include <QHash>
-#include <QVector>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
 
 struct RadioProfile {
     enum class Origin { Manual, Learned, Unknown };
 
-    QString name;
-    QString createdAtUtc;
-    QString modifiedAtUtc;
+    std::string name;
+    std::string createdAtUtc;
+    std::string modifiedAtUtc;
     TrackScorer::Weights weights = TrackScorer::defaultWeights();
     TrackScorer::RadioSessionDecay sessionDecay = TrackScorer::defaultSessionDecay();
     Origin origin = Origin::Unknown;
@@ -26,7 +26,7 @@ public:
     static constexpr int HistoryLimit = 50;
 
     struct History {
-        QVector<RadioProfile> snapshots;
+        std::vector<RadioProfile> snapshots;
         int current = 0;
     };
     RadioProfileStore();
@@ -34,17 +34,17 @@ public:
     // When no profile file exists yet, a valid legacy scoring-weight JSON value
     // seeds Default before the store is persisted. Callers obtain that value
     // from the library database; subsequent loads ignore it.
-    bool load(const QByteArray &legacyWeightsJson = {}, bool persistLegacy = true);
+    bool load(std::string_view legacyWeightsJson = {}, bool persistLegacy = true);
     bool save() const;
 
-    const QVector<RadioProfile> &profiles() const;
-    QString activeProfileName() const;
+    const std::vector<RadioProfile> &profiles() const;
+    std::string activeProfileName() const;
     const RadioProfile &activeProfile() const;
-    bool setProfiles(QVector<RadioProfile> profiles, const QString &activeProfileName);
-    bool setActiveProfileName(const QString &name);
-    bool saveProfile(const QString &name, const RadioProfile &profile);
-    bool deleteProfile(const QString &name);
-    bool importProfile(const RadioProfile &profile, bool replace, bool dryRun, QString *error);
+    bool setProfiles(std::vector<RadioProfile> profiles, const std::string &activeProfileName);
+    bool setActiveProfileName(const std::string &name);
+    bool saveProfile(const std::string &name, const RadioProfile &profile);
+    bool deleteProfile(const std::string &name);
+    bool importProfile(const RadioProfile &profile, bool replace, bool dryRun, std::string *error);
 
     // Preview changes replace the live profile without creating a persistence
     // boundary. commitActivePreview() adds one immutable undo snapshot once a
@@ -56,23 +56,23 @@ public:
     bool canRedo() const;
     bool undo();
     bool redo();
-    bool createProfile(const QString &name, bool duplicateActive);
-    bool renameActiveProfile(const QString &name);
+    bool createProfile(const std::string &name, bool duplicateActive);
+    bool renameActiveProfile(const std::string &name);
     bool deleteActiveProfile();
     bool resetActiveProfile();
 
     static RadioProfile defaultProfile();
-    static QString storagePath();
+    static std::string storagePath();
 
 private:
     RadioProfile *activeProfileMutable();
     const History *activeHistory() const;
     History *activeHistoryMutable();
-    void ensureHistory(const QString &name, const RadioProfile &profile);
+    void ensureHistory(const std::string &name, const RadioProfile &profile);
     void pushActiveSnapshot();
     void restoreFactoryDefaults();
 
-    QVector<RadioProfile> m_profiles;
-    QString m_activeProfileName;
-    QHash<QString, History> m_histories;
+    std::vector<RadioProfile> m_profiles;
+    std::string m_activeProfileName;
+    std::unordered_map<std::string, History> m_histories;
 };

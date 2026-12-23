@@ -1,18 +1,21 @@
 #include "features/QueryVectorCache.h"
 
 #include "app/AppPaths.h"
-#include "db/SqlUtilQt.h"
-#include "native/Fs.h"
-
+#include "db/SqlUtil.h"
 #include "native/BinaryStream.h"
+#include "native/Fs.h"
+#include "native/Utf8.h"
 
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <span>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -20,30 +23,29 @@ namespace {
 // guards against pathological growth, not normal use.
 constexpr int kMaxRows = 5000;
 
-QByteArray blobFromVector(const QVector<float> &vector)
+std::vector<std::uint8_t> blobFromVector(const std::vector<float> &vector)
 {
-    QByteArray blob;
-    blob.resize(vector.size() * static_cast<qsizetype>(sizeof(quint32)));
-    auto *data = reinterpret_cast<uchar *>(blob.data());
-    for (qsizetype i = 0; i < vector.size(); ++i) {
-        quint32 raw = 0;
+    std::vector<std::uint8_t> blob(vector.size() * sizeof(std::uint32_t));
+    auto *data = blob.data();
+    for (std::size_t i = 0; i < vector.size(); ++i) {
+        std::uint32_t raw = 0;
         static_assert(sizeof(raw) == sizeof(float));
-        std::memcpy(&raw, &vector.at(i), sizeof(raw));
-        muzaiten::native::writeLe32(data + i * static_cast<qsizetype>(sizeof(quint32)), raw);
+        std::memcpy(&raw, &vector[i], sizeof(raw));
+        muzaiten::native::writeLe32(data + i * sizeof(std::uint32_t), raw);
     }
     return blob;
 }
 
-QVector<float> vectorFromBlob(const QByteArray &blob, int dim)
+std::vector<float> vectorFromBlob(std::span<const std::uint8_t> blob, int dim)
 {
-    if (dim <= 0 || blob.size() != static_cast<qsizetype>(dim) * static_cast<qsizetype>(sizeof(float))) {
+    if (dim <= 0 || blob.size() != static_cast<std::size_t>(dim) * sizeof(float)) {
         return {};
     }
-    QVector<float> vector;
-    vector.reserve(dim);
-    const auto *data = reinterpret_cast<const uchar *>(blob.constData());
+    std::vector<float> vector;
+    vector.reserve(static_cast<std::size_t>(dim));
+    const auto *data = blob.data();
     for (int i = 0; i < dim; ++i) {
-        const quint32 raw = muzaiten::native::readLe32(data + i * static_cast<int>(sizeof(quint32)));
+        const std::uint32_t raw = muzaiten::native::readLe32(data + static_cast<std::size_t>(i) * sizeof(std::uint32_t));
         float value = 0.0F;
         std::memcpy(&value, &raw, sizeof(value));
         if (!std::isfinite(value)) {
@@ -54,7 +56,7 @@ QVector<float> vectorFromBlob(const QByteArray &blob, int dim)
     return vector;
 }
 
-QString currentUtcIso8601()
+std::string currentUtcIso8601()
 {
     const auto now = std::chrono::system_clock::now();
     const std::time_t secs = std::chrono::system_clock::to_time_t(now);
@@ -65,14 +67,14 @@ QString currentUtcIso8601()
         buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
         utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
         utc.tm_hour, utc.tm_min, utc.tm_sec);
-    return n > 0 ? QString::fromLatin1(buf, n) : QString{};
+    return n > 0 ? std::string(buf, static_cast<std::size_t>(n)) : std::string{};
 }
 
 } // namespace
 
-QueryVectorCache::QueryVectorCache(const QString &databasePath)
+QueryVectorCache::QueryVectorCache(const std::string &databasePath)
 {
-    const std::filesystem::path dbFsPath = SqlUtil::fsPath(databasePath);
+    const std::filesystem::path dbFsPath(databasePath);
     const std::filesystem::path parentDir = dbFsPath.parent_path();
     if (!parentDir.empty() && !muzaiten::native::ensureDir(parentDir)) {
         return;
@@ -85,7 +87,7 @@ QueryVectorCache::QueryVectorCache(const QString &databasePath)
     opts.foreignKeys = false;
     opts.synchronousNormal = false;
     opts.busyTimeoutMs = 5000;
-    auto opened = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(databasePath), opts);
+    auto opened = muzaiten::native::SqliteDb::open(dbFsPath, opts);
     if (!opened) {
         return;
     }
@@ -119,24 +121,23 @@ bool QueryVectorCache::ensureSchema()
         " PRIMARY KEY (checkpoint_sha256, feature_revision, query_text));").has_value();
 }
 
-QString QueryVectorCache::defaultPath()
+std::string QueryVectorCache::defaultPath()
 {
-    const std::string p = (std::filesystem::path(AppPaths::cacheDir()) / "semantic-query.sqlite").string();
-    return QString::fromUtf8(p.data(), static_cast<qsizetype>(p.size()));
+    return (std::filesystem::path(AppPaths::cacheDir()) / "semantic-query.sqlite").string();
 }
 
-QString QueryVectorCache::normalizedQueryText(const QString &text)
+std::string QueryVectorCache::normalizedQueryText(const std::string &text)
 {
-    return text.simplified();
+    return muzaiten::native::simplified(text);
 }
 
-QVector<float> QueryVectorCache::lookup(const Identity &identity, const QString &queryText)
+std::vector<float> QueryVectorCache::lookup(const Identity &identity, const std::string &queryText)
 {
     if (!m_open || !identity.valid()) {
         return {};
     }
-    const QString key = normalizedQueryText(queryText);
-    if (key.isEmpty()) {
+    const std::string key = normalizedQueryText(queryText);
+    if (key.empty()) {
         return {};
     }
 
@@ -158,8 +159,8 @@ QVector<float> QueryVectorCache::lookup(const Identity &identity, const QString 
         || SqlUtil::columnString(*stmt, 3) != identity.model) {
         return {};
     }
-    const QVector<float> vector = vectorFromBlob(SqlUtil::columnBytes(*stmt, 0), identity.vectorDimension);
-    if (vector.isEmpty()) {
+    const std::vector<float> vector = vectorFromBlob(SqlUtil::columnBytes(*stmt, 0), identity.vectorDimension);
+    if (vector.empty()) {
         return {};
     }
     stmt->reset();
@@ -176,17 +177,17 @@ QVector<float> QueryVectorCache::lookup(const Identity &identity, const QString 
     return vector;
 }
 
-bool QueryVectorCache::store(const Identity &identity, const QString &queryText, const QVector<float> &vector)
+bool QueryVectorCache::store(const Identity &identity, const std::string &queryText, const std::vector<float> &vector)
 {
-    if (!m_open || !identity.valid() || vector.size() != identity.vectorDimension) {
+    if (!m_open || !identity.valid() || static_cast<int>(vector.size()) != identity.vectorDimension) {
         return false;
     }
-    const QString key = normalizedQueryText(queryText);
-    if (key.isEmpty()) {
+    const std::string key = normalizedQueryText(queryText);
+    if (key.empty()) {
         return false;
     }
 
-    const QString now = currentUtcIso8601();
+    const std::string now = currentUtcIso8601();
     auto stmt = m_db.prepare(
         "INSERT OR REPLACE INTO query_vectors"
         " (checkpoint_sha256, feature_revision, query_text, capability, model,"
@@ -195,7 +196,7 @@ bool QueryVectorCache::store(const Identity &identity, const QString &queryText,
     if (!stmt) {
         return false;
     }
-    const QByteArray blob = blobFromVector(vector);
+    const auto blob = blobFromVector(vector);
     SqlUtil::bindText(*stmt, 1, identity.checkpointSha256);
     SqlUtil::bindText(*stmt, 2, identity.featureRevision);
     SqlUtil::bindText(*stmt, 3, key);

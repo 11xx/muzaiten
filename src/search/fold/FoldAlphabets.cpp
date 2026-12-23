@@ -43,43 +43,43 @@ const GreekPair *findPair(const GreekStyle &st, char32_t a, char32_t b)
 
 } // namespace
 
-void foldGreek(const Unit *u, qsizetype n, int style, Out &out)
+void foldGreek(const Unit *u, Size n, int style, Out &out)
 {
     const GreekStyle &st = kGreekStyles[style - 1];
-    QVarLengthArray<GreekLetter, 32> letters;
-    for (qsizetype k = 0; k < n; ++k) {
+    std::vector<GreekLetter> letters;
+    letters.reserve(static_cast<std::size_t>(n));
+    for (Size k = 0; k < n; ++k) {
         const char32_t cp = u[k].cp;
         if (scriptOf(u[k].entry) == Script::Inherited) {
-            if (!letters.isEmpty()) {
+            if (!letters.empty()) {
                 if (cp == 0x0308) letters.back().diaeresis = true;
                 else if (cp == 0x0301 || cp == 0x0300 || cp == 0x0342) letters.back().accent = true;
             }
             continue;
         }
-        letters.append({u[k]});
+        letters.push_back({u[k]});
     }
-    const qsizetype count = letters.size();
-    const auto cpAt = [&](qsizetype i) { return i < count ? letters[i].unit.cp : char32_t(0); };
-    // An e or i sound starts at `i` (ε, η, ι, υ, or the diphthongs αι, ει, οι).
-    const auto frontVowelAt = [&](qsizetype i) {
+    const Size count = static_cast<Size>(letters.size());
+    const auto cpAt = [&](Size i) { return i < count ? letters[static_cast<std::size_t>(i)].unit.cp : char32_t(0); };
+    const auto frontVowelAt = [&](Size i) {
         const char32_t c = cpAt(i);
         if (c == U'ε' || c == U'η' || c == U'ι' || c == U'υ') return true;
-        return (c == U'α' || c == U'ο') && cpAt(i + 1) == U'ι' && !letters[i + 1].diaeresis;
+        return (c == U'α' || c == U'ο') && cpAt(i + 1) == U'ι' && !letters[static_cast<std::size_t>(i + 1)].diaeresis;
     };
 
-    for (qsizetype i = 0; i < count; ++i) {
-        const GreekLetter &a = letters[i];
+    for (Size i = 0; i < count; ++i) {
+        const GreekLetter &a = letters[static_cast<std::size_t>(i)];
         const char32_t cp = a.unit.cp;
         if (!isBasicGreek(cp)) {
             emitPrimary(a.unit, out);
             continue;
         }
         if (i + 1 < count && isBasicGreek(cpAt(i + 1))) {
-            const GreekLetter &b = letters[i + 1];
+            const GreekLetter &b = letters[static_cast<std::size_t>(i + 1)];
             const GreekPair *pair = findPair(st, char16_t(cp), char16_t(b.unit.cp));
             const bool vowelPair = isGreekVowel(cp) && isGreekVowel(b.unit.cp);
             if (pair && !(vowelPair && (b.diaeresis || a.accent))) {
-                QStringView text = view(pair->a);
+                std::u16string_view text = view(pair->a);
                 if (pair->kind == GreekPairKind::Initial && i > 0) text = view(pair->b);
                 if (pair->kind == GreekPairKind::Voicing && (i + 2 >= count || isVoicelessGreek(cpAt(i + 2)))) {
                     text = view(pair->b);
@@ -97,7 +97,7 @@ void foldGreek(const Unit *u, qsizetype n, int style, Out &out)
     }
 }
 
-void foldCyrillic(const Unit *u, qsizetype n, int style, const Context &ctx, Out &out)
+void foldCyrillic(const Unit *u, Size n, int style, const Context &ctx, Out &out)
 {
     const CyrillicStyle &st = kCyrillicStyles[style - 1];
     AlphaRange language{0, 0};
@@ -106,7 +106,7 @@ void foldCyrillic(const Unit *u, qsizetype n, int style, const Context &ctx, Out
     else if (ctx.mask & maskOf(Script::CyrillicUk)) language = st.uk;
 
     bool atStart = true;
-    for (qsizetype k = 0; k < n; ++k) {
+    for (Size k = 0; k < n; ++k) {
         if (scriptOf(u[k].entry) == Script::Inherited) {
             emitPrimary(u[k], out);
             continue;
@@ -119,14 +119,10 @@ void foldCyrillic(const Unit *u, qsizetype n, int style, const Context &ctx, Out
     }
 }
 
-// Style 0, the primary fold, reads letter by letter (ե e, ու ov), so an
-// Armenian query finds any text containing it; style 1 is Eastern Armenian
-// as read, with word-initial forms and ու as u (Երևան yerevan); style 2 is
-// Western Armenian.
-void foldArmenian(const Unit *u, qsizetype n, int style, Out &out)
+void foldArmenian(const Unit *u, Size n, int style, Out &out)
 {
     bool atStart = style != 0;
-    for (qsizetype k = 0; k < n; ++k) {
+    for (Size k = 0; k < n; ++k) {
         if (scriptOf(u[k].entry) == Script::Inherited) continue;
         const char32_t cp = u[k].cp;
         const AlphaRule *rule = style != 0 && k + 1 < n ? findRule(kArmenianEastern, cp, u[k + 1].cp) : nullptr;
@@ -144,11 +140,10 @@ void foldArmenian(const Unit *u, qsizetype n, int style, Out &out)
     }
 }
 
-// Style 1 spells umlauts as digraphs (mueller); style 2 spells ü as i (miller).
-void foldLatinAlt(const Unit *u, qsizetype n, int style, Out &out)
+void foldLatinAlt(const Unit *u, Size n, int style, Out &out)
 {
     const AlphaRange table = style == 1 ? kGerman : kUmlautAsI;
-    for (qsizetype k = 0; k < n; ++k) {
+    for (Size k = 0; k < n; ++k) {
         if (const AlphaRule *rule = findRule(table, u[k].cp, 0)) out.put(rule->medial, u[k].src);
         else emitPrimary(u[k], out);
     }

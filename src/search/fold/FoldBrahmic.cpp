@@ -1,25 +1,4 @@
 // Brahmic readings: the Indic scripts, Sinhala, Myanmar and Khmer.
-//
-// A consonant carries an inherent vowel (a; o for Khmer's second series)
-// that a vowel sign replaces and a virama cancels, joining the consonant to
-// the next one. The text keeps its surface in the primary fold; three
-// readings are alternates:
-//
-// - style 1, common: long vowels written once (aa as a), and for Hindi and
-//   its neighbours the inherent vowel dropped where speech drops it, at the
-//   end of a word and between a vowel-consonant and a consonant-vowel
-//   (कमला kamla, दिलवाले dilvale, समझ samajh, उम्र umr);
-// - style 2, full: every inherent vowel kept (kamala), as Sanskrit and the
-//   Dravidian languages read;
-// - style 3, the ee/oo spelling of film titles and names (दीवाना deewana,
-//   फूल phool), with व as w, keeping the vowel after a final semivowel
-//   cluster as Sanskrit words do (मित्र mitra).
-//
-// An anusvara reads m before p, b and m and n elsewhere; Bengali reads it ng
-// (বাংলা bangla), the southern scripts m at the end of a word (മലയാളം
-// malayalam), and Khmer m. A nukta turns a consonant into its borrowed
-// sound (ज़ z, फ़ f). Khmer drops the inherent vowel of a word's last
-// consonant (ខ្មែរ khmaer).
 
 #include "search/fold/FoldEngine.h"
 
@@ -27,7 +6,7 @@ namespace Search::Fold::Engine {
 
 namespace {
 
-using Spelling = QVarLengthArray<char16_t, 8>;
+using Spelling = std::u16string;
 
 enum class VowelKind : std::uint8_t { Inherent, Written, None };
 
@@ -41,9 +20,9 @@ struct Syllable {
     int src = 0;
     int vowelSrc = 0;
     int codaSrc = 0;
-    bool nasalCoda = false;  // anusvara: its sound depends on the next consonant
+    bool nasalCoda = false;
 
-    bool hasCoda() const { return nasalCoda || !coda.isEmpty(); }
+    bool hasCoda() const { return nasalCoda || !coda.empty(); }
 };
 
 const BrahmicChar *charOf(char32_t cp, BrahmicReading *reading = nullptr)
@@ -66,9 +45,9 @@ const BrahmicPair *findPair(const BrahmicPair *pairs, std::size_t count, char32_
     return nullptr;
 }
 
-void append(Spelling &s, QStringView v)
+void append(Spelling &s, std::u16string_view v)
 {
-    s.append(v.utf16(), v.size());
+    s.append(v);
 }
 
 bool isVowelLetter(char16_t c)
@@ -76,23 +55,22 @@ bool isVowelLetter(char16_t c)
     return c == u'a' || c == u'e' || c == u'i' || c == u'o' || c == u'u';
 }
 
-// A vowel's spelling in `style`: long vowels written once, or as ee/oo.
-void spellVowel(QStringView v, int style, Spelling &out)
+void spellVowel(std::u16string_view v, int style, Spelling &out)
 {
-    for (qsizetype k = 0; k < v.size(); ++k) {
-        const char16_t c = v[k].unicode();
+    for (std::size_t k = 0; k < v.size(); ++k) {
+        const char16_t c = v[k];
         if (k + 1 < v.size() && v[k + 1] == c && isVowelLetter(c)) {
             if (style == 3 && (c == u'i' || c == u'u')) {
                 const char16_t long_ = c == u'i' ? u'e' : u'o';
-                out.append(long_);
-                out.append(long_);
+                out.push_back(long_);
+                out.push_back(long_);
             } else {
-                out.append(c);
+                out.push_back(c);
             }
             ++k;
             continue;
         }
-        out.append(c);
+        out.push_back(c);
     }
 }
 
@@ -103,39 +81,36 @@ bool isSemivowel(const Spelling &consonant)
             || consonant[0] == u'w');
 }
 
-// Drops the inherent vowel where Hindi speech drops it: at the end of a word
-// (दर्द dard, धर्म dharm) and between a vowel-consonant and a consonant-vowel.
-// After a final cluster ending in a semivowel, Perso-Arabic words drop it
-// (उम्र umr) and Sanskrit ones keep it (मित्र mitra); spelling cannot tell
-// them apart, so `keepSemivowelClusters` chooses, and the readings differ.
-void deleteSchwas(QVarLengthArray<Syllable, 16> &syl, bool keepSemivowelClusters)
+void deleteSchwas(std::vector<Syllable> &syl, bool keepSemivowelClusters)
 {
-    const qsizetype n = syl.size();
+    const Size n = static_cast<Size>(syl.size());
     if (n < 2) return;
-    const auto voiced = [&](qsizetype k) {
-        return k >= 0 && k < n && syl[k].kind != VowelKind::None && !syl[k].deleted;
+    const auto voiced = [&](Size k) {
+        return k >= 0 && k < n && syl[static_cast<std::size_t>(k)].kind != VowelKind::None
+            && !syl[static_cast<std::size_t>(k)].deleted;
     };
-    Syllable &last = syl[n - 1];
-    const bool afterCluster = syl[n - 2].kind == VowelKind::None;
+    Syllable &last = syl[static_cast<std::size_t>(n - 1)];
+    const bool afterCluster = syl[static_cast<std::size_t>(n - 2)].kind == VowelKind::None;
     if (last.kind == VowelKind::Inherent && last.hasConsonant && !last.hasCoda()
         && !(keepSemivowelClusters && afterCluster && isSemivowel(last.consonant))) {
         last.deleted = true;
     }
-    for (qsizetype k = n - 2; k >= 1; --k) {
-        Syllable &s = syl[k];
+    for (Size k = n - 2; k >= 1; --k) {
+        Syllable &s = syl[static_cast<std::size_t>(k)];
         if (s.kind != VowelKind::Inherent || !s.hasConsonant || s.hasCoda()) continue;
-        if (voiced(k - 1) && !syl[k - 1].hasCoda() && syl[k + 1].hasConsonant && voiced(k + 1)) {
+        if (voiced(k - 1) && !syl[static_cast<std::size_t>(k - 1)].hasCoda()
+            && syl[static_cast<std::size_t>(k + 1)].hasConsonant && voiced(k + 1)) {
             s.deleted = true;
         }
     }
 }
 
-char16_t firstLetter(const QVarLengthArray<Syllable, 16> &syl, qsizetype k)
+char16_t firstLetter(const std::vector<Syllable> &syl, std::size_t k)
 {
-    return k < syl.size() && !syl[k].consonant.isEmpty() ? syl[k].consonant[0] : char16_t(0);
+    return k < syl.size() && !syl[k].consonant.empty() ? syl[k].consonant[0] : char16_t(0);
 }
 
-QStringView anusvara(BrahmicReading reading, char16_t next)
+std::u16string_view anusvara(BrahmicReading reading, char16_t next)
 {
     if (next == u'p' || next == u'b' || next == u'm' || reading == BrahmicReading::Khmer) return u"m";
     if (reading == BrahmicReading::Bengali) return next == u'k' || next == u'g' ? u"n" : u"ng";
@@ -143,7 +118,7 @@ QStringView anusvara(BrahmicReading reading, char16_t next)
     return u"n";
 }
 
-void emitWord(QVarLengthArray<Syllable, 16> &syl, int style, BrahmicReading reading, Out &out)
+void emitWord(std::vector<Syllable> &syl, int style, BrahmicReading reading, Out &out)
 {
     if (style != 2) {
         if (reading == BrahmicReading::North || reading == BrahmicReading::Bengali) {
@@ -153,18 +128,18 @@ void emitWord(QVarLengthArray<Syllable, 16> &syl, int style, BrahmicReading read
             if (last.kind == VowelKind::Inherent && !last.hasCoda()) last.deleted = true;
         }
     }
-    for (qsizetype k = 0; k < syl.size(); ++k) {
+    for (std::size_t k = 0; k < syl.size(); ++k) {
         Syllable &s = syl[k];
-        out.put(QStringView(s.consonant.data(), s.consonant.size()), s.src);
+        out.put(std::u16string_view(s.consonant), s.src);
         if (s.kind != VowelKind::None && !s.deleted) {
             Spelling spelled;
-            spellVowel(QStringView(s.vowel.data(), s.vowel.size()), style, spelled);
-            out.put(QStringView(spelled.data(), spelled.size()), s.vowelSrc);
+            spellVowel(std::u16string_view(s.vowel), style, spelled);
+            out.put(std::u16string_view(spelled), s.vowelSrc);
         }
         if (s.nasalCoda) {
             out.put(anusvara(reading, firstLetter(syl, k + 1)), s.codaSrc);
-        } else if (!s.coda.isEmpty()) {
-            out.put(QStringView(s.coda.data(), s.coda.size()), s.codaSrc);
+        } else if (!s.coda.empty()) {
+            out.put(std::u16string_view(s.coda), s.codaSrc);
         }
     }
     syl.clear();
@@ -172,12 +147,12 @@ void emitWord(QVarLengthArray<Syllable, 16> &syl, int style, BrahmicReading read
 
 } // namespace
 
-void foldBrahmic(const Unit *u, qsizetype n, int style, Out &out)
+void foldBrahmic(const Unit *u, Size n, int style, Out &out)
 {
-    QVarLengthArray<Syllable, 16> word;
+    std::vector<Syllable> word;
     BrahmicReading reading = BrahmicReading::Plain;
     bool geminateNext = false;
-    for (qsizetype k = 0; k < n; ++k) {
+    for (Size k = 0; k < n; ++k) {
         const BrahmicChar *c = k == 0 ? charOf(u[k].cp, &reading) : charOf(u[k].cp);
         if (!c) continue;
         switch (c->role) {
@@ -186,38 +161,36 @@ void foldBrahmic(const Unit *u, qsizetype n, int style, Out &out)
             Syllable s;
             s.src = u[k].src;
             s.hasConsonant = true;
-            QStringView sound = view(style == 3 ? c->alt : c->roman);
+            std::u16string_view sound = view(style == 3 ? c->alt : c->roman);
             const BrahmicChar *next = k + 1 < n ? charOf(u[k + 1].cp) : nullptr;
             if (next && next->role == BrahmicRole::Nukta) {
                 sound = view(c->nukta);
                 ++k;
                 next = k + 1 < n ? charOf(u[k + 1].cp) : nullptr;
             }
-            // A conjunct read as a unit (ज्ञ gy) respells the previous consonant.
-            if (!word.isEmpty() && word.back().kind == VowelKind::None && word.back().hasConsonant && k > 0) {
-                for (qsizetype back = k - 1; back >= 0; --back) {
+            if (!word.empty() && word.back().kind == VowelKind::None && word.back().hasConsonant && k > 0) {
+                for (Size back = k - 1; back >= 0; --back) {
                     const BrahmicChar *prev = charOf(u[back].cp);
                     if (prev && prev->role == BrahmicRole::Consonant) {
                         if (const BrahmicPair *cluster = findPair(kBrahmicClusters, kBrahmicClusterCount,
                                                                   u[back].cp, u[k].cp)) {
                             word.back().consonant.clear();
                             append(word.back().consonant, view(cluster->roman));
-                            sound = QStringView();
+                            sound = std::u16string_view();
                         }
                         break;
                     }
                     if (prev && prev->role != BrahmicRole::Virama) break;
                 }
             }
-            if (geminateNext && !sound.isEmpty()) s.consonant.append(sound[0].unicode());
+            if (geminateNext && !sound.empty()) s.consonant.push_back(sound[0]);
             geminateNext = false;
             append(s.consonant, sound);
             if (c->role == BrahmicRole::Final) {
                 s.kind = VowelKind::None;
-                word.append(std::move(s));
+                word.push_back(std::move(s));
                 break;
             }
-            // Myanmar medials follow the consonant they modify.
             while (next && next->role == BrahmicRole::Medial) {
                 append(s.consonant, view(style == 2 ? next->alt : next->roman));
                 ++k;
@@ -225,7 +198,7 @@ void foldBrahmic(const Unit *u, qsizetype n, int style, Out &out)
             }
             if (next && next->role == BrahmicRole::Sign) {
                 ++k;
-                QStringView vowel = view(next->roman);
+                std::u16string_view vowel = view(next->roman);
                 if (k + 1 < n) {
                     if (const BrahmicPair *merged = findPair(kBrahmicMerges, kBrahmicMergeCount, u[k].cp, u[k + 1].cp)) {
                         vowel = view(merged->roman);
@@ -239,11 +212,11 @@ void foldBrahmic(const Unit *u, qsizetype n, int style, Out &out)
                 ++k;
                 s.kind = VowelKind::None;
             } else {
-                s.vowel.append(c->inherent);
+                s.vowel.push_back(c->inherent);
                 s.kind = VowelKind::Inherent;
                 s.vowelSrc = s.src;
             }
-            word.append(std::move(s));
+            word.push_back(std::move(s));
             break;
         }
         case BrahmicRole::Vowel: {
@@ -251,25 +224,25 @@ void foldBrahmic(const Unit *u, qsizetype n, int style, Out &out)
             s.src = s.vowelSrc = u[k].src;
             append(s.vowel, view(c->roman));
             s.kind = VowelKind::Written;
-            word.append(std::move(s));
+            word.push_back(std::move(s));
             break;
         }
-        case BrahmicRole::Sign: {  // a sign without a consonant
+        case BrahmicRole::Sign: {
             Syllable s;
             s.src = s.vowelSrc = u[k].src;
             append(s.vowel, view(c->roman));
             s.kind = VowelKind::Written;
-            word.append(std::move(s));
+            word.push_back(std::move(s));
             break;
         }
         case BrahmicRole::Anusvara:
         case BrahmicRole::Candrabindu:
         case BrahmicRole::Visarga:
-            if (word.isEmpty()) break;
+            if (word.empty()) break;
             word.back().codaSrc = u[k].src;
-            if (c->role == BrahmicRole::Visarga) word.back().coda.append(u'h');
+            if (c->role == BrahmicRole::Visarga) word.back().coda.push_back(u'h');
             else if (c->role == BrahmicRole::Anusvara) word.back().nasalCoda = true;
-            else word.back().coda.append(u'n');
+            else word.back().coda.push_back(u'n');
             break;
         case BrahmicRole::Geminate:
             geminateNext = true;

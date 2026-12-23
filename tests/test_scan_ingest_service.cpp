@@ -1,6 +1,6 @@
 #include "StoreFixtureFile.h"
 #include "db/Database.h"
-#include "db/SqlUtilQt.h"
+#include "TestSqlUtilQt.h"
 #include "scanner/LegacyScanStore.h"
 #include "scanner/ScanDelivery.h"
 #include "scanner/ScanIngestService.h"
@@ -38,11 +38,11 @@ private:
     QString databasePath() const { return m_dir->filePath(QStringLiteral("library.sqlite")); }
     muzaiten::native::SqliteDb &fixture() const { return m_fixture->sqliteDb(); }
     int count(const QString &where) const;
-    QVector<Track> placeholders(int first, int count) const;
-    QVector<Track> tagged(int first, int count) const;
+    std::vector<Track> placeholders(int first, int count) const;
+    std::vector<Track> tagged(int first, int count) const;
 
     std::unique_ptr<QTemporaryDir> m_dir;
-    QString m_fixtureName;
+    std::string m_fixtureName;
     std::unique_ptr<Database> m_fixture;
 };
 
@@ -72,9 +72,9 @@ void ScanIngestServiceTest::init()
 {
     m_dir = std::make_unique<QTemporaryDir>();
     QVERIFY(m_dir->isValid());
-    m_fixtureName = QStringLiteral("ingest-fixture-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+    m_fixtureName = "ingest-fixture-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
     m_fixture = std::make_unique<Database>(m_fixtureName);
-    QVERIFY2(m_fixture->open(databasePath()), qPrintable(m_fixture->lastError()));
+    QVERIFY2(m_fixture->open(databasePath().toStdString()), m_fixture->lastError().c_str());
 }
 
 void ScanIngestServiceTest::cleanup()
@@ -92,30 +92,31 @@ int ScanIngestServiceTest::count(const QString &where) const
     return query->columnInt(0);
 }
 
-QVector<Track> ScanIngestServiceTest::placeholders(int first, int count) const
+std::vector<Track> ScanIngestServiceTest::placeholders(int first, int count) const
 {
     const QString album = m_dir->filePath(QStringLiteral("music/Artist/Album"));
-    QVector<Track> tracks;
+    std::vector<Track> tracks;
     for (int i = first; i < first + count; ++i) {
         Track track;
-        track.path = album + QStringLiteral("/%1.flac").arg(i, 6, 10, QLatin1Char('0'));
-        track.parentDir = album;
-        track.filename = QFileInfo(track.path).fileName();
-        track.title = QStringLiteral("Placeholder title for a reasonably long row %1").arg(i);
+        const QString qpath = album + QStringLiteral("/%1.flac").arg(i, 6, 10, QLatin1Char('0'));
+        track.path = qpath.toStdString();
+        track.parentDir = album.toStdString();
+        track.filename = QFileInfo(qpath).fileName().toStdString();
+        track.title = "Placeholder title for a reasonably long row " + std::to_string(i);
         track.fileSize = 1000 + i;
         track.fileMtime = 1700000000;
-        tracks.append(track);
+        tracks.push_back(std::move(track));
     }
     return tracks;
 }
 
-QVector<Track> ScanIngestServiceTest::tagged(int first, int count) const
+std::vector<Track> ScanIngestServiceTest::tagged(int first, int count) const
 {
-    QVector<Track> tracks = placeholders(first, count);
+    std::vector<Track> tracks = placeholders(first, count);
     for (Track &track : tracks) {
-        track.artistName = QStringLiteral("Artist");
-        track.albumArtistName = QStringLiteral("Artist");
-        track.albumTitle = QStringLiteral("Album");
+        track.artistName = "Artist";
+        track.albumArtistName = "Artist";
+        track.albumTitle = "Album";
     }
     return tracks;
 }
@@ -128,27 +129,31 @@ QVector<Track> ScanIngestServiceTest::tagged(int first, int count) const
 void ScanIngestServiceTest::notificationsFollowTheirCommits()
 {
     ScanRoot root;
-    root.path = m_dir->filePath(QStringLiteral("music"));
-    QVERIFY(QDir().mkpath(root.path));
+    const QString rootPathQ = m_dir->filePath(QStringLiteral("music"));
+    root.path = rootPathQ.toStdString();
+    QVERIFY(QDir().mkpath(rootPathQ));
     QVERIFY(m_fixture->saveScanRoot(root));
-    const int rootId = m_fixture->scanRoots().value(0).id;
+    const auto roots = m_fixture->scanRoots();
+    const int rootId = roots.empty() ? 0 : roots[0].id;
     QVERIFY(rootId > 0);
 
     ScanIngestService service(StoreFixtureFile::at(databasePath()));
     auto delivery = std::make_shared<ScanDelivery>();
     const quint64 run = service.newRun();
     QStringList events;
-    auto c1 = service.placeholdersCommitted.connectScoped([&](quint64 from, qsizetype rows) {
+    auto c1 = service.placeholdersCommitted.connectScoped([&](std::uint64_t from, std::size_t rows) {
         QCOMPARE(from, run);
         events.append(QStringLiteral("placeholders %1 visible %2").arg(rows).arg(count(QStringLiteral("metadata_scanned = 0"))));
     });
-    auto c2 = service.tracksCommitted.connectScoped([&](quint64, const QVector<Track> &tracks) {
+    auto c2 = service.tracksCommitted.connectScoped([&](std::uint64_t, const std::vector<Track> &tracks) {
         events.append(QStringLiteral("tracks %1 visible %2").arg(tracks.size()).arg(count(QStringLiteral("metadata_scanned = 1"))));
     });
-    auto c3 = service.missingMarked.connectScoped([&](quint64, const QStringList &paths) {
+    auto c3 = service.missingMarked.connectScoped([&](std::uint64_t, const std::vector<std::string> &paths) {
         events.append(QStringLiteral("missing %1 visible %2").arg(paths.size()).arg(count(QStringLiteral("missing = 1"))));
     });
-    auto c4 = service.failed.connectScoped([&](quint64, const QString &error) { events.append(error); });
+    auto c4 = service.failed.connectScoped([&](std::uint64_t, const std::string &error) {
+        events.append(QString::fromStdString(error));
+    });
 
     service.beginSession();
     QVERIFY(acquire(*delivery));
@@ -158,11 +163,13 @@ void ScanIngestServiceTest::notificationsFollowTheirCommits()
     service.submitTracks(run, tagged(0, 100), delivery);
     QVERIFY(releasedWithin(*delivery, 2, 5000));
     QVERIFY(acquire(*delivery));
-    service.submitMissing(run, {placeholders(299, 1).first().path, root.path + QStringLiteral("/unknown.flac")}, delivery);
-    service.stampScanRoot(run, rootId, QStringLiteral("Canceled"));
+    service.submitMissing(run, {placeholders(299, 1).front().path, root.path + "/unknown.flac"}, delivery);
+    service.stampScanRoot(run, rootId, "Canceled");
     bool barrier = false;
     service.whenCommitted([&] {
-        events.append(QStringLiteral("barrier stamp %1").arg(m_fixture->scanRoots().value(0).lastError));
+        const auto curRoots = m_fixture->scanRoots();
+        const QString errStr = curRoots.empty() ? QString() : QString::fromStdString(curRoots[0].lastError);
+        events.append(QStringLiteral("barrier stamp %1").arg(errStr));
         barrier = true;
     });
     service.endSession();
@@ -176,7 +183,7 @@ void ScanIngestServiceTest::notificationsFollowTheirCommits()
     }));
     QCOMPARE(delivery->state().released, 3);
     QVERIFY(!delivery->state().closed);
-    QCOMPARE(m_fixture->albumArtists().size(), 1);
+    QCOMPARE(m_fixture->albumArtists().size(), std::size_t{1});
 }
 
 // Claim: a write the library rejects rolls back, is reported once, closes the
@@ -193,8 +200,12 @@ void ScanIngestServiceTest::rejectedWriteFailsOnceAndClosesTheGate()
     ScanIngestService service(StoreFixtureFile::at(databasePath()));
     QStringList failures;
     QVector<quint64> committed;
-    auto c1 = service.failed.connectScoped([&](quint64, const QString &error) { failures.append(error); });
-    auto c2 = service.tracksCommitted.connectScoped([&](quint64 run, const QVector<Track> &) { committed.append(run); });
+    auto c1 = service.failed.connectScoped([&](std::uint64_t, const std::string &error) {
+        failures.append(QString::fromStdString(error));
+    });
+    auto c2 = service.tracksCommitted.connectScoped([&](std::uint64_t run, const std::vector<Track> &) {
+        committed.append(run);
+    });
 
     auto delivery = std::make_shared<ScanDelivery>();
     const quint64 run = service.newRun();
@@ -234,8 +245,10 @@ void ScanIngestServiceTest::secondWriterHoldingTheLockDelaysButDoesNotFailABatch
     ScanIngestService service(StoreFixtureFile::at(databasePath()));
     QStringList failures;
     int committed = 0;
-    auto c1 = service.failed.connectScoped([&](quint64, const QString &error) { failures.append(error); });
-    auto c2 = service.tracksCommitted.connectScoped([&](quint64, const QVector<Track> &) { ++committed; });
+    auto c1 = service.failed.connectScoped([&](std::uint64_t, const std::string &error) {
+        failures.append(QString::fromStdString(error));
+    });
+    auto c2 = service.tracksCommitted.connectScoped([&](std::uint64_t, const std::vector<Track> &) { ++committed; });
 
     // Opens the service's connection and leaves a row the batch updates.
     auto delivery = std::make_shared<ScanDelivery>();
@@ -250,13 +263,13 @@ void ScanIngestServiceTest::secondWriterHoldingTheLockDelaysButDoesNotFailABatch
     QTest::qWait(300);
     QCOMPARE(committed, 0);
     QVERIFY(failures.isEmpty());
-    QVERIFY(m_fixture->setUserTrackRating(placeholders(0, 1).first().path, 80));
-    QVERIFY2(m_fixture->commitTransaction(), qPrintable(m_fixture->lastError()));
+    QVERIFY(m_fixture->setUserTrackRating(placeholders(0, 1).front().path, 80));
+    QVERIFY2(m_fixture->commitTransaction(), m_fixture->lastError().c_str());
 
     QTRY_COMPARE_WITH_TIMEOUT(committed, 1, 5000);
     QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QLatin1Char('\n'))));
     QCOMPARE(count(QStringLiteral("metadata_scanned = 1")), 5);
-    const Database::TrackRatingSnapshot rating = m_fixture->trackRatingSnapshot(placeholders(0, 1).first().path);
+    const Database::TrackRatingSnapshot rating = m_fixture->trackRatingSnapshot(placeholders(0, 1).front().path);
     QVERIFY(rating.hasUserRating);
     QCOMPARE(rating.userRating0To100, 80);
 }
@@ -361,19 +374,24 @@ void ScanIngestServiceTest::canceledWritesWaitingForLockRollBackWithoutPublishin
 {
     LegacyScanStore store(StoreFixtureFile::at(databasePath()), *m_fixture, StoreFile{});
     QStringList failures;
-    QList<QStringList> missingEvents;
+    QList<std::vector<std::string>> missingEvents;
     int placeholderEvents = 0;
     int tagEvents = 0;
-    auto c1 = store.failed.connectScoped([&](quint64, const QString &error) { failures.append(error); });
-    auto c2 = store.missingCommitted.connectScoped([&](const QStringList &paths) { missingEvents.append(paths); });
-    auto c3 = store.placeholdersCommitted.connectScoped([&](quint64, qsizetype) { ++placeholderEvents; });
-    auto c4 = store.tracksCommitted.connectScoped([&](quint64, const QVector<Track> &) { ++tagEvents; });
+    auto c1 = store.failed.connectScoped([&](std::uint64_t, const std::string &error) {
+        failures.append(QString::fromStdString(error));
+    });
+    auto c2 = store.missingCommitted.connectScoped([&](const std::vector<std::string> &paths) {
+        missingEvents.append(paths);
+    });
+    auto c3 = store.placeholdersCommitted.connectScoped([&](std::uint64_t, std::size_t) { ++placeholderEvents; });
+    auto c4 = store.tracksCommitted.connectScoped([&](std::uint64_t, const std::vector<Track> &) { ++tagEvents; });
 
     store.beginSession();
 
+    const std::string musicDirStd = m_dir->filePath(QStringLiteral("music")).toStdString();
     // Seed initial tracks through the store so the ingest connection is open.
-    const QVector<Track> initial = tagged(0, 3);
-    const ScanStore::Run seedRun{1, ScanStore::Kind::Directory, m_dir->filePath(QStringLiteral("music")), 0, {}};
+    const std::vector<Track> initial = tagged(0, 3);
+    const ScanStore::Run seedRun{1, ScanStore::Kind::Directory, musicDirStd, 0, {}};
     auto seedDelivery = std::make_shared<ScanDelivery>();
     store.configurePipeline(nullptr, seedRun, seedDelivery);
     QVERIFY(acquire(*seedDelivery));
@@ -383,7 +401,7 @@ void ScanIngestServiceTest::canceledWritesWaitingForLockRollBackWithoutPublishin
     QCOMPARE(count(QStringLiteral("missing = 1")), 0);
     tagEvents = 0;
 
-    const QStringList targetPaths{initial.at(0).path, initial.at(1).path};
+    const std::vector<std::string> targetPaths{initial.at(0).path, initial.at(1).path};
     const auto drainStore = [&] {
         bool drained = false;
         store.whenCommitted([&] { drained = true; });
@@ -392,7 +410,7 @@ void ScanIngestServiceTest::canceledWritesWaitingForLockRollBackWithoutPublishin
 
     // 1. Missing-marking command canceled while waiting for the SQLite write lock.
     {
-        const ScanStore::Run canceledRun{2, ScanStore::Kind::Directory, m_dir->filePath(QStringLiteral("music")), 0, {}};
+        const ScanStore::Run canceledRun{2, ScanStore::Kind::Directory, musicDirStd, 0, {}};
         auto delivery = std::make_shared<ScanDelivery>();
         store.configurePipeline(nullptr, canceledRun, delivery);
         QVERIFY(m_fixture->beginImmediateTransaction());
@@ -404,7 +422,7 @@ void ScanIngestServiceTest::canceledWritesWaitingForLockRollBackWithoutPublishin
 
         store.cancelRun(canceledRun.id);
         QVERIFY(delivery->state().closed);
-        QVERIFY2(m_fixture->commitTransaction(), qPrintable(m_fixture->lastError()));
+        QVERIFY2(m_fixture->commitTransaction(), m_fixture->lastError().c_str());
         QVERIFY(releasedWithin(*delivery, 1, 5000));
         drainStore();
 
@@ -415,7 +433,7 @@ void ScanIngestServiceTest::canceledWritesWaitingForLockRollBackWithoutPublishin
 
     // 2. Placeholder and tag batches canceled while waiting for the SQLite write lock.
     {
-        const ScanStore::Run canceledPlaceholders{3, ScanStore::Kind::Directory, m_dir->filePath(QStringLiteral("music")), 0, {}};
+        const ScanStore::Run canceledPlaceholders{3, ScanStore::Kind::Directory, musicDirStd, 0, {}};
         auto delivery = std::make_shared<ScanDelivery>();
         store.configurePipeline(nullptr, canceledPlaceholders, delivery);
         QVERIFY(m_fixture->beginImmediateTransaction());
@@ -425,7 +443,7 @@ void ScanIngestServiceTest::canceledWritesWaitingForLockRollBackWithoutPublishin
         QCOMPARE(delivery->state().released, 0);
 
         store.cancelRun(canceledPlaceholders.id);
-        QVERIFY2(m_fixture->commitTransaction(), qPrintable(m_fixture->lastError()));
+        QVERIFY2(m_fixture->commitTransaction(), m_fixture->lastError().c_str());
         QVERIFY(releasedWithin(*delivery, 1, 5000));
         drainStore();
 
@@ -434,7 +452,7 @@ void ScanIngestServiceTest::canceledWritesWaitingForLockRollBackWithoutPublishin
         QCOMPARE(count(QStringLiteral("path LIKE '%000010.flac'")), 0);
     }
     {
-        const ScanStore::Run canceledTags{4, ScanStore::Kind::Directory, m_dir->filePath(QStringLiteral("music")), 0, {}};
+        const ScanStore::Run canceledTags{4, ScanStore::Kind::Directory, musicDirStd, 0, {}};
         auto delivery = std::make_shared<ScanDelivery>();
         store.configurePipeline(nullptr, canceledTags, delivery);
         QVERIFY(m_fixture->beginImmediateTransaction());
@@ -444,7 +462,7 @@ void ScanIngestServiceTest::canceledWritesWaitingForLockRollBackWithoutPublishin
         QCOMPARE(delivery->state().released, 0);
 
         store.cancelRun(canceledTags.id);
-        QVERIFY2(m_fixture->commitTransaction(), qPrintable(m_fixture->lastError()));
+        QVERIFY2(m_fixture->commitTransaction(), m_fixture->lastError().c_str());
         QVERIFY(releasedWithin(*delivery, 1, 5000));
         drainStore();
 
@@ -455,7 +473,7 @@ void ScanIngestServiceTest::canceledWritesWaitingForLockRollBackWithoutPublishin
 
     // 3. Uncanceled control waiting on the same write lock still marks missing cleanly.
     {
-        const ScanStore::Run controlRun{5, ScanStore::Kind::Directory, m_dir->filePath(QStringLiteral("music")), 0, {}};
+        const ScanStore::Run controlRun{5, ScanStore::Kind::Directory, musicDirStd, 0, {}};
         auto delivery = std::make_shared<ScanDelivery>();
         store.configurePipeline(nullptr, controlRun, delivery);
         QVERIFY(m_fixture->beginImmediateTransaction());
@@ -463,16 +481,16 @@ void ScanIngestServiceTest::canceledWritesWaitingForLockRollBackWithoutPublishin
         store.submitMissing(controlRun, targetPaths, delivery);
         QTest::qWait(200);
         QCOMPARE(delivery->state().released, 0);
-        QVERIFY2(m_fixture->commitTransaction(), qPrintable(m_fixture->lastError()));
+        QVERIFY2(m_fixture->commitTransaction(), m_fixture->lastError().c_str());
         QVERIFY(releasedWithin(*delivery, 1, 5000));
         drainStore();
 
         QVERIFY2(failures.isEmpty(), qPrintable(failures.join(QLatin1Char('\n'))));
         QCOMPARE(missingEvents.size(), 1);
-        QStringList published = missingEvents.first();
-        published.sort();
-        QStringList expected = targetPaths;
-        expected.sort();
+        std::vector<std::string> published = missingEvents.first();
+        std::sort(published.begin(), published.end());
+        std::vector<std::string> expected = targetPaths;
+        std::sort(expected.begin(), expected.end());
         QCOMPARE(published, expected);
         QCOMPARE(count(QStringLiteral("missing = 1")), 2);
     }

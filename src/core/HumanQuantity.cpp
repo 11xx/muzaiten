@@ -1,62 +1,87 @@
 #include "core/HumanQuantity.h"
 
-#include <QChar>
-#include <QStringList>
+#include "native/Utf8.h"
+
+#include <array>
+#include <charconv>
+#include <cstdio>
 
 namespace humanquantity {
 
-QString formatDuration(qint64 ms)
+std::string formatDuration(std::int64_t ms)
 {
     if (ms <= 0) {
         return {};
     }
-    const qint64 totalSeconds = ms / 1000;
-    const qint64 minutes = totalSeconds / 60;
-    const qint64 seconds = totalSeconds % 60;
-    return QStringLiteral("%1:%2").arg(minutes).arg(seconds, 2, 10, QLatin1Char('0'));
+    const std::int64_t totalSeconds = ms / 1000;
+    const std::int64_t minutes = totalSeconds / 60;
+    const std::int64_t seconds = totalSeconds % 60;
+    char buf[64];
+    const int n = std::snprintf(buf, sizeof(buf), "%lld:%02lld",
+                                static_cast<long long>(minutes),
+                                static_cast<long long>(seconds));
+    return n > 0 ? std::string(buf, static_cast<std::size_t>(n)) : std::string{};
 }
 
-QString formatClock(qint64 ms)
+std::string formatClock(std::int64_t ms)
 {
     if (ms <= 0) {
         return {};
     }
-    const qint64 totalSeconds = ms / 1000;
-    const qint64 hours = totalSeconds / 3600;
-    const qint64 minutes = (totalSeconds % 3600) / 60;
-    const qint64 seconds = totalSeconds % 60;
+    const std::int64_t totalSeconds = ms / 1000;
+    const std::int64_t hours = totalSeconds / 3600;
+    const std::int64_t minutes = (totalSeconds % 3600) / 60;
+    const std::int64_t seconds = totalSeconds % 60;
+    char buf[64];
+    int n = 0;
     if (hours > 0) {
-        return QStringLiteral("%1:%2:%3")
-            .arg(hours)
-            .arg(minutes, 2, 10, QLatin1Char('0'))
-            .arg(seconds, 2, 10, QLatin1Char('0'));
+        n = std::snprintf(buf, sizeof(buf), "%lld:%02lld:%02lld",
+                          static_cast<long long>(hours),
+                          static_cast<long long>(minutes),
+                          static_cast<long long>(seconds));
+    } else {
+        n = std::snprintf(buf, sizeof(buf), "%lld:%02lld",
+                          static_cast<long long>(minutes),
+                          static_cast<long long>(seconds));
     }
-    return QStringLiteral("%1:%2").arg(minutes).arg(seconds, 2, 10, QLatin1Char('0'));
+    return n > 0 ? std::string(buf, static_cast<std::size_t>(n)) : std::string{};
 }
 
-qint64 parseDuration(const QString &text)
+std::int64_t parseDuration(std::string_view text)
 {
-    qint64 total = 0;
-    const QStringList parts = text.split(QLatin1Char(':'));
-    for (const QString &part : parts) {
-        total = total * 60 + part.trimmed().toLongLong();
+    std::int64_t total = 0;
+    const auto parts = muzaiten::native::split(text, ':', true);
+    for (const std::string_view part : parts) {
+        const std::string_view trimmed = muzaiten::native::trim(part);
+        std::int64_t val = 0;
+        if (!trimmed.empty()) {
+            const auto [ptr, ec] = std::from_chars(trimmed.data(), trimmed.data() + trimmed.size(), val);
+            if (ec != std::errc{} || ptr != trimmed.data() + trimmed.size()) {
+                val = 0;
+            }
+        }
+        total = total * 60 + val;
     }
     return total * 1000;
 }
 
-QString formatSize(qint64 bytes)
+std::string formatSize(std::int64_t bytes)
 {
     if (bytes <= 0) {
         return {};
     }
     double value = static_cast<double>(bytes);
-    const QStringList units = {QStringLiteral("B"), QStringLiteral("KB"), QStringLiteral("MB"), QStringLiteral("GB")};
-    int unit = 0;
-    while (value >= 1024.0 && unit < units.size() - 1) {
+    static constexpr std::array<const char *, 4> kUnits = {"B", "KB", "MB", "GB"};
+    std::size_t unit = 0;
+    while (value >= 1024.0 && unit < kUnits.size() - 1) {
         value /= 1024.0;
         ++unit;
     }
-    return QStringLiteral("%1 %2").arg(value, 0, 'f', unit == 0 ? 0 : 1).arg(units.at(unit));
+    char buf[64];
+    const int n = unit == 0
+        ? std::snprintf(buf, sizeof(buf), "%.0f %s", value, kUnits[unit])
+        : std::snprintf(buf, sizeof(buf), "%.1f %s", value, kUnits[unit]);
+    return n > 0 ? std::string(buf, static_cast<std::size_t>(n)) : std::string{};
 }
 
 } // namespace humanquantity

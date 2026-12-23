@@ -3,9 +3,10 @@
 #include "app/StoreFile.h"
 #include "native/Json.h"
 
-#include <QString>
-#include <QVector>
 #include <functional>
+#include <string>
+#include <string_view>
+#include <vector>
 
 // Text -> CLAP query vector through the muzaiten features command.
 // Shared by muzaiten and the GUI so both speak the same discovery,
@@ -13,19 +14,19 @@
 namespace QueryEmbedding {
 
 struct Result {
-    QVector<float> vector;
+    std::vector<float> vector;
     muzaiten::native::Json metadata = muzaiten::native::Json::object(); // provider result: model identity + revision
-    QString error;        // empty on success
+    std::string error;        // empty on success
 
-    bool ok() const { return !vector.isEmpty(); }
+    bool ok() const { return !vector.empty(); }
 };
 
 // Parses a raw JSON vector payload: bare array, or an object carrying
 // "vector"/"embedding". Used for --query-vector-json style inputs too.
-QVector<float> parseVectorJson(const QByteArray &json, QString *error);
+std::vector<float> parseVectorJson(std::string_view json, std::string *error);
 
 // Spawns the query helper with the caller's selected stores and parses its JSON.
-Result viaFeatures(const QString &text, const StoreFile &settings, const QString &featuresPath,
+Result viaFeatures(const std::string &text, const StoreFile &settings, const std::string &featuresPath,
                    int timeoutMs, const std::function<bool()> &canceled = {});
 
 } // namespace QueryEmbedding

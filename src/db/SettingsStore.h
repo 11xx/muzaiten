@@ -2,8 +2,8 @@
 
 #include "native/SqliteDb.h"
 
-#include <QString>
 #include <memory>
+#include <string>
 
 class SettingsMirror;
 
@@ -15,7 +15,7 @@ class SettingsMirror;
 class SettingsStore final {
 public:
     static constexpr int currentSchemaVersion = 1;
-    explicit SettingsStore(const QString &path);
+    explicit SettingsStore(const std::string &path);
     explicit SettingsStore(std::shared_ptr<SettingsMirror> mirror);
     std::shared_ptr<SettingsMirror> mirror() const { return m_mirror; }
     ~SettingsStore();
@@ -24,18 +24,18 @@ public:
     SettingsStore &operator=(const SettingsStore &) = delete;
 
     bool isOpen() const;
-    QString lastError() const { return m_lastError; }
+    std::string lastError() const { return m_lastError; }
     void releaseCacheMemory();
     // Stops commits on this connection from checkpointing the WAL, for a
     // store that a WalCheckpointer checkpoints from its own thread.
     bool disableAutoCheckpoint();
-    QString setting(const QString &key, const QString &fallback = {}) const;
-    bool setSetting(const QString &key, const QString &value);
-    bool removeSetting(const QString &key);
+    std::string setting(const std::string &key, const std::string &fallback = {}) const;
+    bool setSetting(const std::string &key, const std::string &value);
+    bool removeSetting(const std::string &key);
 
 private:
     bool m_ready = false;
-    QString m_lastError;
+    std::string m_lastError;
     muzaiten::native::SqliteDb m_db;
     std::shared_ptr<SettingsMirror> m_mirror;
 };

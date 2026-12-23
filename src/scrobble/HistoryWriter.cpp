@@ -2,6 +2,7 @@
 
 #include "native/EventLoop.h"
 #include "native/SqliteDb.h"
+#include "native/Utf8.h"
 
 #include <exception>
 #include <mutex>
@@ -16,7 +17,7 @@ class HistoryRejection final : public std::runtime_error {
 public:
     explicit HistoryRejection(const char *message)
         : std::runtime_error(message)
-        , m_error(Async::classifyStorageMessage(QString::fromUtf8(message)))
+        , m_error(Async::classifyStorageMessage(message))
     {
     }
     const Async::Error &error() const { return m_error; }
@@ -28,8 +29,8 @@ private:
 class HistoryStores final {
 public:
     HistoryStores(const StoreFile &file, const StoreFile &bridgedDeliveries)
-        : history(QString::fromStdString(file.path())), bridged(bridgedDeliveries) {}
-    bool open(QString &error)
+        : history(file.path()), bridged(bridgedDeliveries) {}
+    bool open(std::string &error)
     {
         if (ready)
             return true;
@@ -38,23 +39,23 @@ public:
             return false;
         }
         if (!bridged.isEmpty())
-            history.setBridgedDeliveriesPath(QString::fromStdString(bridged.path()));
+            history.setBridgedDeliveriesPath(bridged.path());
         ready = true;
         return true;
     }
-    qint64 run(const std::function<qint64(ListenHistoryStore &)> &batch)
+    std::int64_t run(const std::function<std::int64_t(ListenHistoryStore &)> &batch)
     {
         if (!history.beginBatch())
-            throw std::runtime_error(history.lastError().toStdString());
+            throw std::runtime_error(history.lastError());
         try {
             muzaiten::native::SqliteErrorCapture failures;
-            const qint64 value = batch(history);
+            const std::int64_t value = batch(history);
             if (!failures.error().empty())
                 throw std::runtime_error(failures.error());
             if (value < 0)
                 throw HistoryRejection("History write was rejected");
             if (!history.commitBatch())
-                throw std::runtime_error(history.lastError().toStdString());
+                throw std::runtime_error(history.lastError());
             return value;
         } catch (...) {
             history.rollbackBatch();
@@ -151,7 +152,7 @@ HistoryWriter::~HistoryWriter()
     m_impl.reset();
 }
 
-Async::RequestId HistoryWriter::write(std::function<qint64(ListenHistoryStore &)> batch, Completion done)
+Async::RequestId HistoryWriter::write(std::function<std::int64_t(ListenHistoryStore &)> batch, Completion done)
 {
     const Async::RequestId id = ++m_impl->lastRequest;
     const Async::Revision revision = ++m_impl->revision;
@@ -159,7 +160,7 @@ Async::RequestId HistoryWriter::write(std::function<qint64(ListenHistoryStore &)
     const auto ownerAlive = m_alive.token();
 
     auto deliver = [this, ownerLoop, ownerAlive, id, revision, done = std::move(done)](
-                       Async::Status status, Async::Error error, qint64 value) mutable {
+                       Async::Status status, Async::Error error, std::int64_t value) mutable {
         muzaiten::native::postGuarded(*ownerLoop, ownerAlive,
                                       [this, id, revision, status, error = std::move(error), value,
                                        done = std::move(done)]() mutable {
@@ -169,7 +170,7 @@ Async::RequestId HistoryWriter::write(std::function<qint64(ListenHistoryStore &)
                 writeFailed(id, error.message);
             if (!done)
                 return;
-            Async::Result<qint64> result;
+            Async::Result<std::int64_t> result;
             result.request = id;
             result.revision = revision;
             result.status = status;
@@ -187,8 +188,7 @@ Async::RequestId HistoryWriter::write(std::function<qint64(ListenHistoryStore &)
     }
     if (isStopping) {
         deliver(Async::Status::Failed,
-                {QStringLiteral("store_stopped"), QStringLiteral("Storage worker is stopped"),
-                 Async::ErrorKind::Cancelled},
+                {"store_stopped", "Storage worker is stopped", Async::ErrorKind::Cancelled},
                 0);
         return id;
     }
@@ -199,18 +199,18 @@ Async::RequestId HistoryWriter::write(std::function<qint64(ListenHistoryStore &)
             if (!impl->stores) {
                 impl->stores = std::make_unique<HistoryStores>(impl->filePath, impl->bridgedPath);
             }
-            QString error;
+            std::string error;
             if (!impl->stores->open(error)) {
                 impl->stores.reset();
                 impl->laneFailed = true;
                 deliver(Async::Status::Failed,
                         Async::classifyStorageMessage(
-                            error.isEmpty() ? QStringLiteral("Storage could not be opened") : error,
-                            QStringLiteral("open_store")),
+                            error.empty() ? std::string("Storage could not be opened") : error,
+                            "open_store"),
                         0);
                 return;
             }
-            const qint64 value = impl->stores->run(batch);
+            const std::int64_t value = impl->stores->run(batch);
             impl->laneFailed = false;
             deliver(Async::Status::Ok, {}, value);
         } catch (const HistoryRejection &rejection) {
@@ -222,30 +222,31 @@ Async::RequestId HistoryWriter::write(std::function<qint64(ListenHistoryStore &)
             impl->stores.reset();
             impl->laneFailed = true;
             deliver(Async::Status::Failed,
-                    Async::classifyStorageMessage(QString::fromUtf8(error.what())),
+                    Async::classifyStorageMessage(error.what()),
                     0);
         } catch (...) {
             impl->stores.reset();
             impl->laneFailed = true;
             deliver(Async::Status::Failed,
-                    {QStringLiteral("io_fault"), QStringLiteral("Storage operation failed"),
-                     Async::ErrorKind::IoFault},
+                    {"io_fault", "Storage operation failed", Async::ErrorKind::IoFault},
                     0);
         }
     });
     return id;
 }
 
-Async::RequestId HistoryWriter::recordListen(Track track, qint64 at, QStringList destinations, Completion done)
+Async::RequestId HistoryWriter::recordListen(Track track, std::int64_t at, std::vector<std::string> destinations,
+                                             Completion done)
 {
     return write([track = std::move(track), at, destinations = std::move(destinations)](ListenHistoryStore &store) {
         const auto display = track.persistedDisplayFields(Track::Destination::Private);
-        const QString title = display.title.trimmed().isEmpty() ? track.filename : display.title.trimmed();
-        if (at <= 0 || title.isEmpty()) return qint64(-1);
-        const qint64 id = store.recordListen(track, at, destinations);
+        const std::string trimmedTitle = muzaiten::native::trimUnicode(display.title);
+        const std::string title = trimmedTitle.empty() ? track.filename : trimmedTitle;
+        if (at <= 0 || title.empty()) return std::int64_t(-1);
+        const std::int64_t id = store.recordListen(track, at, destinations);
         // A valid duplicate is an accepted no-op; scoped query failures still
         // fail the outer batch before its durable completion.
-        return id < 0 ? qint64(0) : id;
+        return id < 0 ? std::int64_t(0) : id;
     }, std::move(done));
 }
 
@@ -256,17 +257,17 @@ Async::RequestId HistoryWriter::recordPlayEvent(ListenHistoryStore::PlayEvent ev
 
 Async::RequestId HistoryWriter::recordRatingEvent(ListenHistoryStore::RatingEvent event, Completion done)
 {
-    return write([event = std::move(event)](ListenHistoryStore &store) { return store.recordRatingEvent(event) ? qint64(1) : qint64(-1); }, std::move(done));
+    return write([event = std::move(event)](ListenHistoryStore &store) { return store.recordRatingEvent(event) ? std::int64_t(1) : std::int64_t(-1); }, std::move(done));
 }
 
 Async::RequestId HistoryWriter::recordQueueRemoval(ListenHistoryStore::QueueRemovalEvent event, Completion done)
 {
-    return write([event = std::move(event)](ListenHistoryStore &store) { return store.recordQueueRemoval(event) ? qint64(1) : qint64(-1); }, std::move(done));
+    return write([event = std::move(event)](ListenHistoryStore &store) { return store.recordQueueRemoval(event) ? std::int64_t(1) : std::int64_t(-1); }, std::move(done));
 }
 
 Async::RequestId HistoryWriter::recordRadioPick(ListenHistoryStore::RadioPickEvent event, Completion done)
 {
-    return write([event = std::move(event)](ListenHistoryStore &store) { return store.recordRadioPick(event) ? qint64(1) : qint64(-1); }, std::move(done));
+    return write([event = std::move(event)](ListenHistoryStore &store) { return store.recordRadioPick(event) ? std::int64_t(1) : std::int64_t(-1); }, std::move(done));
 }
 
 void HistoryWriter::flush(std::function<void(bool)> done)

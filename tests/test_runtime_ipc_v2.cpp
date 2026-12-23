@@ -10,7 +10,7 @@
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "db/SettingsStore.h"
-#include "db/SqlUtilQt.h"
+#include "TestSqlUtilQt.h"
 #include "domain/CoreSql.h"
 #include "domain/CoreStore.h"
 #include "domain/DomainCoordinator.h"
@@ -161,19 +161,19 @@ bool writeTaggedWav(const QString &path, const char *title, const char *artist, 
 
 bool writeSolidPng(const QString &path, int width, int height, quint8 r, quint8 g, quint8 b)
 {
-    QByteArray rgba(width * height * 4, '\0');
+    std::vector<std::uint8_t> rgba(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4, 0);
     for (int i = 0; i < width * height; ++i) {
-        rgba[i * 4 + 0] = static_cast<char>(r);
-        rgba[i * 4 + 1] = static_cast<char>(g);
-        rgba[i * 4 + 2] = static_cast<char>(b);
-        rgba[i * 4 + 3] = static_cast<char>(255);
+        rgba[static_cast<std::size_t>(i) * 4 + 0] = r;
+        rgba[static_cast<std::size_t>(i) * 4 + 1] = g;
+        rgba[static_cast<std::size_t>(i) * 4 + 2] = b;
+        rgba[static_cast<std::size_t>(i) * 4 + 3] = 255;
     }
-    const QByteArray png = ArtworkCodec::encodePng(
-        ArtworkImage{width, height, ArtworkImage::Format::Rgba8888, rgba});
-    if (png.isEmpty()) return false;
+    const auto png = ArtworkCodec::encodePng(
+        ArtworkImage{width, height, ArtworkImage::Format::Rgba8888, std::move(rgba)});
+    if (png.empty()) return false;
     QFile file(path);
     if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
-    return file.write(png) == png.size();
+    return file.write(reinterpret_cast<const char *>(png.data()), static_cast<qint64>(png.size())) == static_cast<qint64>(png.size());
 }
 
 QString runtimeBinaryPath()
@@ -436,19 +436,19 @@ struct RuntimeFixture {
                                   const QString &albumArtist, const QString &album, const QString &date,
                                   int trackNo, qint64 durationMs, const QString &genre) {
             Track t;
-            t.path = path;
-            t.parentDir = QFileInfo(path).absolutePath();
-            t.filename = QFileInfo(path).fileName();
-            t.title = title;
-            t.artistName = artist;
-            t.albumArtistName = albumArtist;
-            t.albumTitle = album;
-            t.date = date;
-            t.originalDate = date;
+            t.path = path.toStdString();
+            t.parentDir = QFileInfo(path).absolutePath().toStdString();
+            t.filename = QFileInfo(path).fileName().toStdString();
+            t.title = title.toStdString();
+            t.artistName = artist.toStdString();
+            t.albumArtistName = albumArtist.toStdString();
+            t.albumTitle = album.toStdString();
+            t.date = date.toStdString();
+            t.originalDate = date.toStdString();
             t.trackNumber = trackNo;
             t.discNumber = 1;
             t.durationMs = durationMs;
-            t.codec = QStringLiteral("wav");
+            t.codec = "wav";
             t.sampleRateHz = 44100;
             t.bitrateKbps = 1411;
             t.bitDepth = 16;
@@ -456,7 +456,7 @@ struct RuntimeFixture {
             t.fileSize = QFileInfo(path).size();
             t.fileMtime = QFileInfo(path).lastModified().toSecsSinceEpoch();
             MetadataBlob::FullMetadata meta;
-            meta.codec = t.codec.toStdString();
+            meta.codec = t.codec;
             meta.sampleRateHz = t.sampleRateHz;
             meta.bitrateKbps = t.bitrateKbps;
             meta.bitDepth = t.bitDepth;
@@ -464,8 +464,7 @@ struct RuntimeFixture {
             meta.tags.emplace("GENRE", std::vector<std::string>{genre.toStdString()});
             meta.tags.emplace("TITLE", std::vector<std::string>{title.toStdString()});
             const auto encoded = MetadataBlob::encode(meta);
-            t.fullMetadataBlob = QByteArray(
-                reinterpret_cast<const char *>(encoded.data.data()), static_cast<qsizetype>(encoded.data.size()));
+            t.fullMetadataBlob = encoded.data;
             t.fullMetadataRawSize = encoded.rawSize;
             return t;
         };
@@ -481,18 +480,18 @@ struct RuntimeFixture {
                                    1, 2500, QStringLiteral("Electronic"));
 
         {
-            Database db(QStringLiteral("seed-ipc-v2"));
-            if (!db.open(QDir(dataDir).filePath(QStringLiteral("library.sqlite")))) return false;
+            Database db("seed-ipc-v2");
+            if (!db.open(QDir(dataDir).filePath(QStringLiteral("library.sqlite")).toStdString())) return false;
             ScanRoot sr;
-            sr.name = QStringLiteral("Synthetic");
-            sr.path = mediaDir;
+            sr.name = "Synthetic";
+            sr.path = mediaDir.toStdString();
             sr.scanEnabled = true;
             sr.libraryEnabled = true;
             if (!db.saveScanRoot(sr)) return false;
             if (!db.upsertTrack(t1) || !db.upsertTrack(t2) || !db.upsertTrack(t3)) return false;
         }
         {
-            ListenHistoryStore history(QDir(dataDir).filePath(QStringLiteral("history.sqlite")));
+            ListenHistoryStore history(QDir(dataDir).filePath(QStringLiteral("history.sqlite")).toStdString());
             if (!history.isOpen()) return false;
             history.recordListen(t1, 1700000100, {ListenHistoryStore::LastFm});
             history.recordListen(t3, 1700000200, {ListenHistoryStore::ListenBrainz});
@@ -544,11 +543,11 @@ struct RuntimeFixture {
             return false;
 
         {
-            Database db(QStringLiteral("seed-ipc-v2-core"));
-            if (!db.open(QDir(dataDir).filePath(QStringLiteral("library.sqlite")))) return false;
+            Database db("seed-ipc-v2-core");
+            if (!db.open(QDir(dataDir).filePath(QStringLiteral("library.sqlite")).toStdString())) return false;
             ScanRoot sr;
-            sr.name = QStringLiteral("CoreSynthetic");
-            sr.path = mediaDir;
+            sr.name = "CoreSynthetic";
+            sr.path = mediaDir.toStdString();
             sr.scanEnabled = true;
             sr.libraryEnabled = true;
             if (!db.saveScanRoot(sr)) return false;
@@ -634,19 +633,19 @@ struct RuntimeFixture {
                                   int trackNo, qint64 durationMs, const QString &genre,
                                   const QString &composer, qint64 mtime) {
             Track t;
-            t.path = path;
-            t.parentDir = QFileInfo(path).absolutePath();
-            t.filename = QFileInfo(path).fileName();
-            t.title = title;
-            t.artistName = artist;
-            t.albumArtistName = albumArtist;
-            t.albumTitle = album;
-            t.date = date;
-            t.originalDate = date;
+            t.path = path.toStdString();
+            t.parentDir = QFileInfo(path).absolutePath().toStdString();
+            t.filename = QFileInfo(path).fileName().toStdString();
+            t.title = title.toStdString();
+            t.artistName = artist.toStdString();
+            t.albumArtistName = albumArtist.toStdString();
+            t.albumTitle = album.toStdString();
+            t.date = date.toStdString();
+            t.originalDate = date.toStdString();
             t.trackNumber = trackNo;
             t.discNumber = 1;
             t.durationMs = durationMs;
-            t.codec = QStringLiteral("wav");
+            t.codec = "wav";
             t.sampleRateHz = 44100;
             t.bitrateKbps = 1411;
             t.bitDepth = 16;
@@ -654,7 +653,7 @@ struct RuntimeFixture {
             t.fileSize = QFileInfo(path).size();
             t.fileMtime = mtime;
             MetadataBlob::FullMetadata meta;
-            meta.codec = t.codec.toStdString();
+            meta.codec = t.codec;
             meta.sampleRateHz = t.sampleRateHz;
             meta.bitrateKbps = t.bitrateKbps;
             meta.bitDepth = t.bitDepth;
@@ -663,8 +662,7 @@ struct RuntimeFixture {
             meta.tags.emplace("COMPOSER", std::vector<std::string>{composer.toStdString()});
             meta.tags.emplace("TITLE", std::vector<std::string>{title.toStdString()});
             const auto encoded = MetadataBlob::encode(meta);
-            t.fullMetadataBlob = QByteArray(
-                reinterpret_cast<const char *>(encoded.data.data()), static_cast<qsizetype>(encoded.data.size()));
+            t.fullMetadataBlob = encoded.data;
             t.fullMetadataRawSize = encoded.rawSize;
             return t;
         };
@@ -685,20 +683,20 @@ struct RuntimeFixture {
                                    1, 1800, QStringLiteral("Jazz"), QStringLiteral("Erik Satie"), 1700009000);
 
         {
-            Database db(QStringLiteral("seed-slice2-legacy"));
-            if (!db.open(QDir(dataDir).filePath(QStringLiteral("library.sqlite")))) return false;
+            Database db("seed-slice2-legacy");
+            if (!db.open(QDir(dataDir).filePath(QStringLiteral("library.sqlite")).toStdString())) return false;
             ScanRoot sr;
-            sr.name = QStringLiteral("Slice2Legacy");
-            sr.path = mediaDir;
+            sr.name = "Slice2Legacy";
+            sr.path = mediaDir.toStdString();
             sr.scanEnabled = true;
             sr.libraryEnabled = true;
             if (!db.saveScanRoot(sr)) return false;
             if (!db.upsertTrack(t1) || !db.upsertTrack(t2) || !db.upsertTrack(t3) || !db.upsertTrack(t4)) return false;
-            if (!db.setUserAlbumRating(QStringLiteral("Artist Alpha"), QStringLiteral("Zeta Dawn"), 60)) return false;
-            if (!db.setUserAlbumRating(QStringLiteral("Artist Beta"), QStringLiteral("Alpha Night"), 95)) return false;
+            if (!db.setUserAlbumRating("Artist Alpha", "Zeta Dawn", 60)) return false;
+            if (!db.setUserAlbumRating("Artist Beta", "Alpha Night", 95)) return false;
         }
         {
-            ListenHistoryStore history(QDir(dataDir).filePath(QStringLiteral("history.sqlite")));
+            ListenHistoryStore history(QDir(dataDir).filePath(QStringLiteral("history.sqlite")).toStdString());
             if (!history.isOpen()) return false;
             history.recordListen(t1, 1700000100, {ListenHistoryStore::LastFm});
             history.recordListen(t2, 1700000200, {ListenHistoryStore::LastFm});
@@ -755,11 +753,11 @@ struct RuntimeFixture {
             return false;
 
         {
-            Database db(QStringLiteral("seed-slice2-core"));
-            if (!db.open(QDir(dataDir).filePath(QStringLiteral("library.sqlite")))) return false;
+            Database db("seed-slice2-core");
+            if (!db.open(QDir(dataDir).filePath(QStringLiteral("library.sqlite")).toStdString())) return false;
             ScanRoot sr;
-            sr.name = QStringLiteral("Slice2Core");
-            sr.path = mediaDir;
+            sr.name = "Slice2Core";
+            sr.path = mediaDir.toStdString();
             sr.scanEnabled = true;
             sr.libraryEnabled = true;
             if (!db.saveScanRoot(sr)) return false;
@@ -1145,8 +1143,8 @@ for line in sys.stdin:
     };
     const auto extensionTrack = [&](const QString &item) {
         Track track;
-        track.path = MediaRef{id, item}.toUri();
-        track.title = item;
+        track.path = MediaRef{id.toStdString(), item.toStdString()}.toUri();
+        track.title = item.toStdString();
         track.durationMs = 180000;
         return track;
     };
@@ -1206,8 +1204,8 @@ for line in sys.stdin:
         expired.close();
         playbackClock = player->activeSource().expiresAtMs + 1;
         QVERIFY(command(u"play-pause"_s));
-        QTRY_COMPARE(player->playbackErrorCode(), u"auth_expired"_s);
-        QVERIFY(player->playbackErrorMessage().contains(u"sign in"_s, Qt::CaseInsensitive));
+        QTRY_COMPARE(player->playbackErrorCode(), std::string("auth_expired"));
+        QVERIFY(QString::fromStdString(player->playbackErrorMessage()).contains(u"sign in"_s, Qt::CaseInsensitive));
     }
 }
 
@@ -1229,14 +1227,14 @@ void RuntimeIpcV2Test::queueAvailabilityAndPlayNext()
     auto *player = runtime.inlineRuntime()->player();
 
     Track current;
-    current.path = fx.track1Path;
+    current.path = fx.track1Path.toStdString();
     Track missing;
-    missing.path = QDir(fx.mediaDir).filePath(u"missing.wav"_s);
+    missing.path = QDir(fx.mediaDir).filePath(u"missing.wav"_s).toStdString();
     missing.missing = true;
     Track blocked;
-    blocked.path = MediaRef{u"fixture.uninstalled"_s, u"recording"_s}.toUri();
+    blocked.path = MediaRef{"fixture.uninstalled", "recording"}.toUri();
     Track normal;
-    normal.path = fx.track2Path;
+    normal.path = fx.track2Path.toStdString();
     player->resetQueue({current, missing, blocked, normal}, 0, 3);
 
     JsonIpcClient client;
@@ -1275,10 +1273,10 @@ void RuntimeIpcV2Test::queueAvailabilityAndPlayNext()
     checkSlice(client.request(u"queue-snapshot-tracks"_s, snapshotArgs));
 
     const auto basis = static_cast<qint64>(player->queueRevision());
-    const auto anchor = player->queue().at(0).queueOccurrenceId;
-    const auto last = player->queue().at(3).queueOccurrenceId;
+    const QString anchor = QString::fromStdString(player->queue().at(0).queueOccurrenceId);
+    const QString last = QString::fromStdString(player->queue().at(3).queueOccurrenceId);
     for (const auto &command : {u"queue-append"_s, u"queue-insert"_s}) {
-        const auto reply = client.request(command, {{u"paths"_s, QJsonArray{fx.track1Path, missing.path}},
+        const auto reply = client.request(command, {{u"paths"_s, QJsonArray{fx.track1Path, QString::fromStdString(missing.path)}},
                                                    {u"destination"_s, 1}, {u"after_occurrence"_s, anchor},
                                                    {u"expected_queue_revision"_s, basis}});
         QVERIFY(!reply.value(u"ok"_s).toBool());
@@ -1362,9 +1360,9 @@ void RuntimeIpcV2Test::playbackSpectrum()
     QTRY_VERIFY(player->timebaseSnapshot().rate > 0);
     QCOMPARE(muzaiten::ipc::classifyRuntimeCommand("playback-spectrum", {}),
              muzaiten::ipc::CommandCategory::SemanticRead);
-    const auto occurrence = player->currentOccurrenceId();
+    const QString occurrence = QString::fromStdString(player->currentOccurrenceId());
     const auto instance = player->playInstanceId();
-    QCOMPARE(player->queue().size(), 2);
+    QCOMPARE(player->queue().size(), std::size_t(2));
     QVERIFY(!occurrence.isEmpty() && !instance.empty());
     const QJsonObject owner{{u"occurrence_id"_s, occurrence}, {u"play_instance_id"_s, QString::fromStdString(instance)},
                             {u"store_generation"_s, hello.value(u"generation"_s).toString()},
@@ -1379,7 +1377,7 @@ void RuntimeIpcV2Test::playbackSpectrum()
     stale.insert(u"not_after_ms"_s, 1);
     QCOMPARE(query(stale).value(u"code"_s).toString(), u"command-expired"_s);
     stale = owner;
-    stale.insert(u"occurrence_id"_s, player->queue().at(1).queueOccurrenceId);
+    stale.insert(u"occurrence_id"_s, QString::fromStdString(player->queue().at(1).queueOccurrenceId));
     QCOMPARE(query(stale).value(u"available"_s), QJsonValue(false));
     stale = owner;
     stale.insert(u"play_instance_id"_s, u"other"_s);
@@ -1437,8 +1435,8 @@ void RuntimeIpcV2Test::occurrenceStallAndSkipNotice()
         return client.request(u"queue-jump"_s, {{u"index"_s, index}}).value(u"ok"_s).toBool();
     };
     QVERIFY(jump(0));
-    QTRY_COMPARE(player->currentTrack().path, fx.track1Path);
-    const QString occurrence = player->currentOccurrenceId();
+    QTRY_COMPARE(player->currentTrack().path, fx.track1Path.toStdString());
+    const QString occurrence = QString::fromStdString(player->currentOccurrenceId());
     QVERIFY(!occurrence.isEmpty());
 
     const auto waitForStall = [&](const QString &id, bool stalled) {
@@ -1464,11 +1462,11 @@ void RuntimeIpcV2Test::occurrenceStallAndSkipNotice()
     QCOMPARE(player->currentOccurrenceId(), occurrence);
 
     emit player->backend()->serviceDeliveryStalled(false);
-    const QString skipped = player->queue().at(1).queueOccurrenceId;
-    player->setPlaybackStartPlanner([path = fx.track2Path](const Track &track) {
+    const QString skipped = QString::fromStdString(player->queue().at(1).queueOccurrenceId);
+    player->setPlaybackStartPlanner([path = fx.track2Path.toStdString()](const Track &track) {
         if (track.path != path) return PlayerCore::PlaybackStartPlan{};
         return PlayerCore::PlaybackStartPlan{PlayerCore::PlaybackStartPlan::Action::Skip, {},
-                                              u"Fixture route refused this track"_s};
+                                              "Fixture route refused this track"};
     });
     QVERIFY(jump(1));
     QVERIFY(observer.waitForEvent([&](const QJsonObject &event) {
@@ -1687,7 +1685,7 @@ void RuntimeIpcV2Test::fullV2SurfaceEndToEnd()
         QVERIFY(imgFile.open(QIODevice::ReadOnly));
         const QByteArray bytes = imgFile.readAll();
         QVERIFY(bytes.startsWith(QByteArray("\xff\xd8", 2)));
-        QVERIFY(!ArtworkCodec::decodeBytes(bytes, 256).isNull());
+        QVERIFY(!ArtworkCodec::decodeBytes(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(bytes.constData()), static_cast<std::size_t>(bytes.size())), 256).isNull());
     }
 
     const QJsonObject artB64Rep = client.request(QStringLiteral("artwork-resolve"), {
@@ -1700,7 +1698,7 @@ void RuntimeIpcV2Test::fullV2SurfaceEndToEnd()
     QVERIFY(artB64Rep.value(QStringLiteral("hit")).toBool());
     const QByteArray decodedImg = QByteArray::fromBase64(artB64Rep.value(QStringLiteral("bytes_b64")).toString().toLatin1());
     QVERIFY(decodedImg.startsWith(QByteArray("\xff\xd8", 2)));
-    QVERIFY(!ArtworkCodec::decodeBytes(decodedImg, 256).isNull());
+    QVERIFY(!ArtworkCodec::decodeBytes(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(decodedImg.constData()), static_cast<std::size_t>(decodedImg.size())), 256).isNull());
 
     const QJsonObject artCacheStatus = client.request(QStringLiteral("artwork-cache-status"));
     QVERIFY(artCacheStatus.value(QStringLiteral("ok")).toBool());
@@ -1964,7 +1962,7 @@ void RuntimeIpcV2Test::fullV2SurfaceEndToEnd()
 
     const QJsonObject historyDestinationPage = client.request(QStringLiteral("history-list"), {
         {QStringLiteral("destination_ids"), QJsonArray{
-            ListenHistoryStore::LastFm, QStringLiteral("unknown-destination")}},
+            QString::fromStdString(ListenHistoryStore::LastFm), QStringLiteral("unknown-destination")}},
         {QStringLiteral("offset"), 0},
         {QStringLiteral("limit"), 1},
     });
@@ -1977,7 +1975,7 @@ void RuntimeIpcV2Test::fullV2SurfaceEndToEnd()
 
     const QJsonObject historyUnionPage = client.request(QStringLiteral("history-list"), {
         {QStringLiteral("destination_ids"), QJsonArray{
-            ListenHistoryStore::LastFm, ListenHistoryStore::ListenBrainz}},
+            QString::fromStdString(ListenHistoryStore::LastFm), QString::fromStdString(ListenHistoryStore::ListenBrainz)}},
         {QStringLiteral("offset"), 1},
         {QStringLiteral("limit"), 1},
     });
@@ -2233,10 +2231,10 @@ void RuntimeIpcV2Test::libraryProjectionAcrossRestarts()
         if (pass == 2) QCOMPARE(page, expected);
         const auto elapsed = timer.elapsed();
         QVERIFY2(QTest::qWaitFor([&] {
-            const auto snap = CatalogueSnapshot::open(index);
+            const auto snap = CatalogueSnapshot::open(index.toStdString());
             return snap && snap->hasBrowseSection() && snap->trackCount() == static_cast<std::size_t>(total);
         }, waitMs), "Browsing alone must maintain a reusable index");
-        const auto snapshot = CatalogueSnapshot::open(index);
+        const auto snapshot = CatalogueSnapshot::open(index.toStdString());
         QVERIFY(snapshot);
         QVERIFY(snapshot->coreGeneration() == fx.coreGeneration.toStdString());
         if (pass > 0) QCOMPARE(snapshot->stamp() == stamp, pass == 2);
@@ -2900,18 +2898,18 @@ void RuntimeIpcV2Test::playlistActivationSkipsUnplayableRows()
     QVERIFY(fx.seed());
     qint64 playlistId = 0;
     {
-        PlaylistDatabase playlists(u"ipc-activation-fixture"_s);
-        QVERIFY(playlists.open(QDir(fx.dataDir).filePath(u"playlists.sqlite"_s)));
-        playlistId = playlists.createPlaylist(u"Activation order"_s);
+        PlaylistDatabase playlists("ipc-activation-fixture");
+        QVERIFY(playlists.open(QDir(fx.dataDir).filePath(u"playlists.sqlite"_s).toStdString()));
+        playlistId = playlists.createPlaylist("Activation order");
         QVERIFY(playlistId > 0);
         PlaylistItem pending;
         pending.status = PlaylistItemStatus::Pending;
-        pending.titleSnapshot = u"Unresolved recording"_s;
+        pending.titleSnapshot = "Unresolved recording";
         PlaylistItem first;
-        first.trackPath = fx.track1Path;
+        first.trackPath = fx.track1Path.toStdString();
         PlaylistItem second;
-        second.trackPath = fx.track2Path;
-        QCOMPARE(playlists.appendItems(playlistId, {pending, first, second}).size(), 3);
+        second.trackPath = fx.track2Path.toStdString();
+        QCOMPARE(playlists.appendItems(playlistId, {pending, first, second}).size(), std::size_t(3));
     }
 
     QVERIFY(fx.start());
@@ -3298,20 +3296,20 @@ void RuntimeIpcV2Test::importedPlaylistLifecycle()
 
     } else {
         QVERIFY(QFile::copy(fx.track1Path, duplicate));
-        Database db(u"playlist-resolution-fixture"_s);
-        QVERIFY(db.open(QDir(fx.dataDir).filePath(u"library.sqlite"_s)));
-        Track track = db.trackForPath(fx.track1Path);
-        track.path = duplicate;
-        track.filename = QFileInfo(duplicate).fileName();
+        Database db("playlist-resolution-fixture");
+        QVERIFY(db.open(QDir(fx.dataDir).filePath(u"library.sqlite"_s).toStdString()));
+        Track track = db.trackForPath(fx.track1Path.toStdString());
+        track.path = duplicate.toStdString();
+        track.filename = QFileInfo(duplicate).fileName().toStdString();
         QVERIFY(db.upsertTrack(track));
-        PlaylistDatabase playlists(u"playlist-missing-fixture"_s);
-        QVERIFY(playlists.open(QDir(fx.dataDir).filePath(u"playlists.sqlite"_s)));
-        missingId = playlists.createPlaylist(u"Missing fixture"_s);
+        PlaylistDatabase playlists("playlist-missing-fixture");
+        QVERIFY(playlists.open(QDir(fx.dataDir).filePath(u"playlists.sqlite"_s).toStdString()));
+        missingId = playlists.createPlaylist("Missing fixture");
         QVERIFY(missingId > 0);
         PlaylistItem item;
         item.status = PlaylistItemStatus::Missing;
-        item.titleSnapshot = u"Lost recording"_s;
-        item.sourceText = u"Imported lost recording"_s;
+        item.titleSnapshot = "Lost recording";
+        item.sourceText = "Imported lost recording";
         QVERIFY(playlists.addItem(missingId, item) > 0);
     }
 
@@ -5880,27 +5878,27 @@ void RuntimeIpcV2Test::uiLegacySettingsExportReadOnly()
 
     const QString stateDbPath = QDir(fx.stateDir).filePath(QStringLiteral("state.sqlite"));
     {
-        SettingsStore state(stateDbPath);
+        SettingsStore state(stateDbPath.toStdString());
         QVERIFY2(state.isOpen(), "Failed to open isolated state.sqlite for seeding");
-        QVERIFY(state.setSetting(QStringLiteral("fileExplorer.keyBindingProfile"), QStringLiteral("dired_hjkl")));
-        QVERIFY(state.setSetting(QStringLiteral("fileExplorer.keyBindingOverrides"),
-                                 QStringLiteral("{\"move_down\":[\"J\",\"N\"]}")));
-        QVERIFY(state.setSetting(QStringLiteral("fileExplorer.showKeyHints"), QStringLiteral("true")));
-        QVERIFY(state.setSetting(QStringLiteral("fileExplorer.startDirectory"), fx.mediaDir));
-        QVERIFY(state.setSetting(QStringLiteral("mainPanel.keyBindingProfile"), QStringLiteral("dired_hjkl")));
-        QVERIFY(state.setSetting(QStringLiteral("mainPanel.keyBindingOverrides"),
-                                 QStringLiteral("{\"focus_queue\":[\"Q\"]}")));
-        QVERIFY(state.setSetting(QStringLiteral("mainPanel.focusOrder"),
-                                 QStringLiteral("[\"artists\",\"albums\",\"tracks\",\"queue\"]")));
-        QVERIFY(state.setSetting(QStringLiteral("queueScreen.keyBindingProfile"), QStringLiteral("dired_hjkl")));
-        QVERIFY(state.setSetting(QStringLiteral("queueScreen.keyBindingOverrides"),
-                                 QStringLiteral("{\"remove_selected\":[\"D\",\"Del\"]}")));
-        QVERIFY(state.setSetting(QStringLiteral("navigation.keyBindingOverrides"),
-                                 QStringLiteral("{\"open_history\":[\"6\"]}")));
-        QVERIFY(state.setSetting(QStringLiteral("artistSidebar.view"),
-                                 QStringLiteral("{\"groupBy\":\"genre\",\"showAlbumCount\":false,\"rowHeight\":22}")));
-        QVERIFY(state.setSetting(QStringLiteral("albumGrid.view"),
-                                 QStringLiteral("{\"sortField\":\"title\",\"sortDescending\":false,\"sortReverseGroups\":false,\"textAlignment\":\"left\"}")));
+        QVERIFY(state.setSetting("fileExplorer.keyBindingProfile", "dired_hjkl"));
+        QVERIFY(state.setSetting("fileExplorer.keyBindingOverrides",
+                                 "{\"move_down\":[\"J\",\"N\"]}"));
+        QVERIFY(state.setSetting("fileExplorer.showKeyHints", "true"));
+        QVERIFY(state.setSetting("fileExplorer.startDirectory", fx.mediaDir.toStdString()));
+        QVERIFY(state.setSetting("mainPanel.keyBindingProfile", "dired_hjkl"));
+        QVERIFY(state.setSetting("mainPanel.keyBindingOverrides",
+                                 "{\"focus_queue\":[\"Q\"]}"));
+        QVERIFY(state.setSetting("mainPanel.focusOrder",
+                                 "[\"artists\",\"albums\",\"tracks\",\"queue\"]"));
+        QVERIFY(state.setSetting("queueScreen.keyBindingProfile", "dired_hjkl"));
+        QVERIFY(state.setSetting("queueScreen.keyBindingOverrides",
+                                 "{\"remove_selected\":[\"D\",\"Del\"]}"));
+        QVERIFY(state.setSetting("navigation.keyBindingOverrides",
+                                 "{\"open_history\":[\"6\"]}"));
+        QVERIFY(state.setSetting("artistSidebar.view",
+                                 "{\"groupBy\":\"genre\",\"showAlbumCount\":false,\"rowHeight\":22}"));
+        QVERIFY(state.setSetting("albumGrid.view",
+                                 "{\"sortField\":\"title\",\"sortDescending\":false,\"sortReverseGroups\":false,\"textAlignment\":\"left\"}"));
     }
 
     QVERIFY2(fx.start(), "Failed to start isolated muzaiten-runtime");
@@ -5957,13 +5955,13 @@ void RuntimeIpcV2Test::uiLegacySettingsExportReadOnly()
     admin.close();
 
     // Verify state.sqlite retains every seeded key untouched after export & clean runtime shutdown.
-    SettingsStore verifyState(stateDbPath);
+    SettingsStore verifyState(stateDbPath.toStdString());
     QVERIFY(verifyState.isOpen());
-    QCOMPARE(verifyState.setting(QStringLiteral("fileExplorer.keyBindingProfile")), QStringLiteral("dired_hjkl"));
-    QCOMPARE(verifyState.setting(QStringLiteral("mainPanel.focusOrder")),
-             QStringLiteral("[\"artists\",\"albums\",\"tracks\",\"queue\"]"));
-    QCOMPARE(verifyState.setting(QStringLiteral("navigation.keyBindingOverrides")),
-             QStringLiteral("{\"open_history\":[\"6\"]}"));
+    QCOMPARE(verifyState.setting("fileExplorer.keyBindingProfile"), std::string("dired_hjkl"));
+    QCOMPARE(verifyState.setting("mainPanel.focusOrder"),
+             std::string("[\"artists\",\"albums\",\"tracks\",\"queue\"]"));
+    QCOMPARE(verifyState.setting("navigation.keyBindingOverrides"),
+             std::string("{\"open_history\":[\"6\"]}"));
 }
 
 void RuntimeIpcV2Test::multiPageExtensionDetailDirectActions()
@@ -7755,9 +7753,9 @@ void RuntimeIpcV2Test::scanCancelPersistsPauseResumeDiscardAndCorePendingCount()
     // Persist fillPaused=1 (as set by explicit cancel) and start runtime:
     // startup pumpMetadataFill must NOT auto-resume!
     {
-        SettingsStore settings(QDir(fx.stateDir).filePath(u"state.sqlite"_s));
+        SettingsStore settings(QDir(fx.stateDir).filePath(u"state.sqlite"_s).toStdString());
         QVERIFY(settings.isOpen());
-        QVERIFY(settings.setSetting(u"scan.fillPaused"_s, u"1"_s));
+        QVERIFY(settings.setSetting("scan.fillPaused", "1"));
     }
     QVERIFY(fx.start());
     {
@@ -7801,9 +7799,9 @@ void RuntimeIpcV2Test::scanCancelPersistsPauseResumeDiscardAndCorePendingCount()
     QVERIFY(writeTaggedWav(extra2, "Extra Two", "Soloist One", "Artist Alpha", "Zeta Dawn", "2024", "5/5", 1500, 0x66));
     QVERIFY(seedPendingPlacements({u"ArtistAlpha/ZetaDawn/04-extra.wav"_s, u"ArtistAlpha/ZetaDawn/05-extra.wav"_s}));
     {
-        SettingsStore settings(QDir(fx.stateDir).filePath(u"state.sqlite"_s));
+        SettingsStore settings(QDir(fx.stateDir).filePath(u"state.sqlite"_s).toStdString());
         QVERIFY(settings.isOpen());
-        QVERIFY(settings.setSetting(u"scan.fillPaused"_s, u"1"_s));
+        QVERIFY(settings.setSetting("scan.fillPaused", "1"));
     }
 
     QVERIFY(fx.start());
@@ -8323,9 +8321,9 @@ void RuntimeIpcV2Test::queueGeneratedProvenanceSurvivesRestartAndEmitsDraft6Entr
     const QString deadOcc = QString::fromStdString(md::TypeId::mint("occurrence").format());
     QString queueKey;
     {
-        SettingsStore state(stateDbPath);
+        SettingsStore state(stateDbPath.toStdString());
         QVERIFY(state.isOpen());
-        const QJsonObject saved = QJsonDocument::fromJson(state.setting(u"queue.ephemeral"_s).toUtf8()).object();
+        const QJsonObject saved = QJsonDocument::fromJson(QByteArray::fromStdString(state.setting("queue.ephemeral"))).object();
         queueKey = saved.value(u"key"_s).toString();
         QVERIFY(!queueKey.isEmpty());
         const QJsonObject savedProv = saved.value(u"generated_provenance"_s).toObject();
@@ -8360,7 +8358,7 @@ void RuntimeIpcV2Test::queueGeneratedProvenanceSurvivesRestartAndEmitsDraft6Entr
             {u"autoplay_run"_s, runB},
             {u"autoplay_via"_s, u"autoplay"_s},
         };
-        QVERIFY(state.setSetting(u"queue.ephemeral"_s, QString::fromUtf8(QJsonDocument(edited).toJson(QJsonDocument::Compact))));
+        QVERIFY(state.setSetting("queue.ephemeral", QJsonDocument(edited).toJson(QJsonDocument::Compact).toStdString()));
     }
 
     // Restart runtime and verify per-occurrence provenance survives into both Saved Queue (act:generated)
@@ -8482,7 +8480,7 @@ void RuntimeIpcV2Test::queueGeneratedProvenanceSurvivesRestartAndEmitsDraft6Entr
     // Legacy settings fallback: queue.ephemeral with autoplay_run/autoplay_via only (no generated_provenance).
     const QString legacyRun = QString::fromStdString(md::TypeId::mint("run").format());
     {
-        SettingsStore state(stateDbPath);
+        SettingsStore state(stateDbPath.toStdString());
         QVERIFY(state.isOpen());
         QJsonArray idsArr;
         for (const QString &occ : genOccIds) idsArr.append(occ);
@@ -8493,7 +8491,7 @@ void RuntimeIpcV2Test::queueGeneratedProvenanceSurvivesRestartAndEmitsDraft6Entr
             {u"autoplay_run"_s, legacyRun},
             {u"autoplay_via"_s, u"radio"_s},
         };
-        QVERIFY(state.setSetting(u"queue.ephemeral"_s, QString::fromUtf8(QJsonDocument(legacy).toJson(QJsonDocument::Compact))));
+        QVERIFY(state.setSetting("queue.ephemeral", QJsonDocument(legacy).toJson(QJsonDocument::Compact).toStdString()));
     }
 
     QVERIFY(fx.start());
@@ -9757,7 +9755,9 @@ void RuntimeIpcV2Test::artworkPostDeliverySigningAndScanHoldback()
         ipc->m_artworkSignerBinOverride.clear();
     }
     QTRY_VERIFY_WITH_TIMEOUT(([&] {
-        ipc->enqueuePostDeliveryArtworkSigning(job);
+        if (ipc->m_inFlightArtworkSignKeys.isEmpty()) {
+            ipc->enqueuePostDeliveryArtworkSigning(job);
+        }
         return ipc->m_pendingArtworkObservations.size() == 1;
     })(), 5000);
     ipc->onCoreCatalogueBound();
@@ -10121,7 +10121,7 @@ void RuntimeIpcV2Test::artworkColdLocalBeatsWarmCoreAndBatchHardening()
             auto r = q->step();
             QVERIFY(r.has_value());
             if (!*r) break;
-            const QByteArray body = SqlUtil::columnBytes(*q, 0);
+            const QByteArray body = SqlUtil::columnBytesQt(*q, 0);
             QVERIFY(!body.contains("TOPSECRET_SIG"));
             QVERIFY(!body.contains("cdn.example.invalid"));
         }
@@ -11075,14 +11075,14 @@ void RuntimeIpcV2Test::artworkCoreLowerTierFallbackAndTransientExtensionMiss()
 
     // Set current track to an unhydrated extension track (empty artworkRef) linked to rec1/rel1.
     Track extTrack;
-    extTrack.path = u"muzaiten-ext:org.muzaiten.ytm/vid-album-track-1"_s;
-    extTrack.title = u"Album Track 1"_s;
+    extTrack.path = "muzaiten-ext:org.muzaiten.ytm/vid-album-track-1";
+    extTrack.title = "Album Track 1";
     extTrack.extensionArtworkRef.clear();
     LocalCatalogueIdentity cat;
-    cat.recording = rec1;
-    cat.canonicalRecording = rec1;
-    cat.observedRecording = rec1;
-    cat.release = rel1;
+    cat.recording = rec1.toStdString();
+    cat.canonicalRecording = rec1.toStdString();
+    cat.observedRecording = rec1.toStdString();
+    cat.release = rel1.toStdString();
     extTrack.localCatalogue = cat;
     coreApp->m_player->resetQueue({extTrack}, 0);
     coreApp->m_player->presentTrack(extTrack);
@@ -11235,7 +11235,7 @@ void RuntimeIpcV2Test::recommendedTracksSurvivesTailMoveAfterExhaustion()
     QVERIFY(client.request(u"queue"_s).value(u"queue_can_generate"_s).toBool());
 
     // Mark A as exhausted tail: queue_can_generate becomes false.
-    const QString occA = coreApp->m_player->queue().at(0).queueOccurrenceId;
+    const QString occA = QString::fromStdString(coreApp->m_player->queue().at(0).queueOccurrenceId);
     QVERIFY(!occA.isEmpty());
     coreApp->m_exhaustedTail = occA;
     QVERIFY(!coreApp->queueCanGenerate());
@@ -11267,7 +11267,7 @@ void RuntimeIpcV2Test::recommendedTracksSurvivesTailMoveAfterExhaustion()
     // continuationSeedIndex() must fall back instead of returning the missing row.
     coreApp->m_player->setShuffleMode(ShuffleMode::Queue);
     coreApp->m_player->resetQueue(coreApp->m_player->queue(), 1);
-    coreApp->m_player->markTracksMissing({fx.track1Path});
+    coreApp->m_player->markTracksMissing({fx.track1Path.toStdString()});
     QCOMPARE(coreApp->m_player->continuationSeedIndex(), 0);
     // Single-row queue in Shuffle mode has no pending rows: must return -1 when current row is missing.
     coreApp->m_player->resetQueue({coreApp->m_player->queue().at(1)}, 0);
@@ -11569,11 +11569,11 @@ void RuntimeIpcV2Test::artworkMetaCacheProjectionAndPinIsolation()
     QVERIFY(blocked);
 
     // 2. Verify projection-time extension_artwork_ref & listing_id fill on `queue` IPC JSON.
-    Track t0; t0.path = pubUri; t0.title = u"Pub Row"_s;
-    Track t1; t1.path = pubUri; t1.title = u"AcctB Sees Pub"_s; t1.extensionConnectionId = u"acct-B"_s;
-    Track t2; t2.path = privUri; t2.title = u"AcctA Sees PrivA"_s; t2.extensionConnectionId = u"acct-A"_s;
-    Track t3; t3.path = privUri; t3.title = u"Pub Must Not See PrivA"_s;
-    Track t4; t4.path = privUri; t4.title = u"AcctB Must Not See PrivA"_s; t4.extensionConnectionId = u"acct-B"_s;
+    Track t0; t0.path = pubUri.toStdString(); t0.title = "Pub Row";
+    Track t1; t1.path = pubUri.toStdString(); t1.title = "AcctB Sees Pub"; t1.extensionConnectionId = "acct-B";
+    Track t2; t2.path = privUri.toStdString(); t2.title = "AcctA Sees PrivA"; t2.extensionConnectionId = "acct-A";
+    Track t3; t3.path = privUri.toStdString(); t3.title = "Pub Must Not See PrivA";
+    Track t4; t4.path = privUri.toStdString(); t4.title = "AcctB Must Not See PrivA"; t4.extensionConnectionId = "acct-B";
     coreApp->m_player->resetQueue({t0, t1, t2, t3, t4}, 0);
 
     const QJsonObject qRep = client.request(u"queue"_s);
@@ -11701,45 +11701,45 @@ void RuntimeIpcV2Test::batchedDetailHydrationPatchesLiveQueueAndEmitsListingId()
     // row 1: account-pinned (acct-A) uri2
     // row 2: account-pinned (acct-B) uriPriv (must NOT be patched by acct-A update!)
     Track q0;
-    q0.path = uri1;
-    q0.title = u"Track One"_s;
-    q0.extensionListing = TrackListingIdentity{u"ytm"_s, u"detail-track-1"_s, {}, {}, {}, false};
+    q0.path = uri1.toStdString();
+    q0.title = "Track One";
+    q0.extensionListing = TrackListingIdentity{"ytm", "detail-track-1", {}, {}, {}, false};
     Track q1;
-    q1.path = uri2;
-    q1.title = u"Track Two"_s;
-    q1.extensionConnectionId = u"acct-A"_s;
+    q1.path = uri2.toStdString();
+    q1.title = "Track Two";
+    q1.extensionConnectionId = "acct-A";
     Track q2;
-    q2.path = uriPriv;
-    q2.title = u"Track Three"_s;
-    q2.extensionConnectionId = u"acct-B"_s;
+    q2.path = uriPriv.toStdString();
+    q2.title = "Track Three";
+    q2.extensionConnectionId = "acct-B";
     coreApp->m_player->resetQueue({q0, q1, q2}, 0);
 
     int queueChangedEmissions = 0;
     QVector<int> lastChangedRows;
     auto queueTracksConn = coreApp->m_player->queueTracksChanged.connectScoped(
-        [&](const QVector<int> &rows) {
+        [&](const std::vector<int> &rows) {
             ++queueChangedEmissions;
-            lastChangedRows = rows;
+            lastChangedRows = QVector<int>(rows.begin(), rows.end());
         });
 
     // Build a batched Detail page with artworkRef + listingId for all three.
     Track d0 = q0;
-    d0.extensionArtworkRef = u"detail-art-1"_s;
-    d0.extensionListingId = u"listing_detail_01"_s;
+    d0.extensionArtworkRef = "detail-art-1";
+    d0.extensionListingId = "listing_detail_01";
 
     Track d1;
-    d1.path = uri2;
-    d1.title = u"Track Two"_s;
-    d1.extensionListing = TrackListingIdentity{u"ytm"_s, u"detail-track-2"_s, {}, {}, {}, false};
-    d1.extensionArtworkRef = u"detail-pub-art-2"_s;
-    d1.extensionListingId = u"listing_detail_02"_s;
+    d1.path = uri2.toStdString();
+    d1.title = "Track Two";
+    d1.extensionListing = TrackListingIdentity{"ytm", "detail-track-2", {}, {}, {}, false};
+    d1.extensionArtworkRef = "detail-pub-art-2";
+    d1.extensionListingId = "listing_detail_02";
 
     Track dPriv;
-    dPriv.path = uriPriv;
-    dPriv.title = u"Track Three"_s;
-    dPriv.extensionConnectionId = u"acct-A"_s;
-    dPriv.extensionArtworkRef = u"detail-priv-a-art-3"_s;
-    dPriv.extensionListingId = u"listing_priv_a_03"_s;
+    dPriv.path = uriPriv.toStdString();
+    dPriv.title = "Track Three";
+    dPriv.extensionConnectionId = "acct-A";
+    dPriv.extensionArtworkRef = "detail-priv-a-art-3";
+    dPriv.extensionListingId = "listing_priv_a_03";
 
     coreApp->rememberExtensionTrackMetadata(QVector<Track>{d0, d1, dPriv}, nullptr, /*patchLiveQueue=*/true);
 
@@ -11748,10 +11748,10 @@ void RuntimeIpcV2Test::batchedDetailHydrationPatchesLiveQueueAndEmitsListingId()
     QCOMPARE(lastChangedRows, (QVector<int>{0, 1}));
 
     // Verify live queue tracks were patched in memory respecting public->any pin isolation!
-    QCOMPARE(coreApp->m_player->queue().at(0).extensionArtworkRef, u"detail-art-1"_s);
-    QCOMPARE(coreApp->m_player->queue().at(0).extensionListingId, u"listing_detail_01"_s);
-    QCOMPARE(coreApp->m_player->queue().at(1).extensionArtworkRef, u"detail-pub-art-2"_s);
-    QVERIFY(coreApp->m_player->queue().at(2).extensionArtworkRef.isEmpty());
+    QCOMPARE(coreApp->m_player->queue().at(0).extensionArtworkRef, std::string("detail-art-1"));
+    QCOMPARE(coreApp->m_player->queue().at(0).extensionListingId, std::string("listing_detail_01"));
+    QCOMPARE(coreApp->m_player->queue().at(1).extensionArtworkRef, std::string("detail-pub-art-2"));
+    QVERIFY(coreApp->m_player->queue().at(2).extensionArtworkRef.empty());
 
     // Verify `queue` IPC reply emits `listing_id` and `extension_artwork_ref`.
     const QJsonObject qRep = client.request(u"queue"_s);
@@ -11856,20 +11856,20 @@ void RuntimeIpcV2Test::debugTelemetryExplainAndJsonlPrivacy()
     coreApp->m_extensionTrackMetaCache.insert(u"ext-owner|1|org.muzaiten.ytm|acct-secret|"_s + pinBlockedUri, mPriv);
 
     // Populate queue with 6 distinct diagnostic scenarios.
-    Track r0; r0.path = u"muzaiten-ext:org.muzaiten.ytm/direct-row"_s; r0.title = u"Direct Ready"_s;
-    r0.extensionArtworkRef = u"direct-ref"_s; r0.extensionArtworkSha256 = sha;
-    Track r1; r1.path = cachedUri; r1.title = u"Meta Cache Ready"_s;
-    Track r2; r2.path = pinBlockedUri; r2.title = u"Pin Blocked"_s;
-    Track r3; r3.path = u"muzaiten-ext:org.muzaiten.ytm/no-ref-row"_s; r3.title = u"No Ref No Cache"_s;
-    Track r4; r4.path = u"/nonexistent/path/missing-file.flac"_s; r4.title = u"Missing Local"_s;
+    Track r0; r0.path = "muzaiten-ext:org.muzaiten.ytm/direct-row"; r0.title = "Direct Ready";
+    r0.extensionArtworkRef = "direct-ref"; r0.extensionArtworkSha256 = sha.toStdString();
+    Track r1; r1.path = cachedUri.toStdString(); r1.title = "Meta Cache Ready";
+    Track r2; r2.path = pinBlockedUri.toStdString(); r2.title = "Pin Blocked";
+    Track r3; r3.path = "muzaiten-ext:org.muzaiten.ytm/no-ref-row"; r3.title = "No Ref No Cache";
+    Track r4; r4.path = "/nonexistent/path/missing-file.flac"; r4.title = "Missing Local";
     {
         LocalFileIdentity lf;
-        lf.id = u"file_missing_01"_s;
+        lf.id = "file_missing_01";
         lf.placementVersion = 1;
         lf.adHoc = false;
         r4.localFile = lf;
     }
-    Track r5; r5.path = u"muzaiten-ext:org.muzaiten.ytm/frozen-row"_s; r5.title = u"Client Frozen"_s;
+    Track r5; r5.path = "muzaiten-ext:org.muzaiten.ytm/frozen-row"; r5.title = "Client Frozen";
     coreApp->m_player->resetQueue({r0, r1, r2, r3, r4, r5}, 0);
 
     // Push client-reported state marking row 5 as retry_frozen.
@@ -11878,7 +11878,7 @@ void RuntimeIpcV2Test::debugTelemetryExplainAndJsonlPrivacy()
         {u"reporting"_s, true},
         {u"rows"_s, QJsonArray{QJsonObject{
             {u"index"_s, 5},
-            {u"media_uri"_s, r5.path},
+            {u"media_uri"_s, QString::fromStdString(r5.path)},
             {u"client_status"_s, u"missing"_s},
             {u"client_fallback_kind"_s, u"retry_frozen"_s},
             {u"retry_frozen"_s, true},
@@ -12132,9 +12132,9 @@ void RuntimeIpcV2Test::artworkAvgRgbOmitWhenUnknownAndTelemetryExplainDefaults()
     QVERIFY(QTest::qWaitFor([&] { return ingested.load(); }, 5000));
 
     Track curTrack;
-    curTrack.path = subjUri;
-    curTrack.title = u"Explain Subject Track"_s;
-    curTrack.extensionArtworkRef = u"rotated-unseen-ref"_s;
+    curTrack.path = subjUri.toStdString();
+    curTrack.title = "Explain Subject Track";
+    curTrack.extensionArtworkRef = "rotated-unseen-ref";
     curTrack.extensionArtworkProvisional = true;
     coreApp->m_player->resetQueue({curTrack}, 0);
     coreApp->m_player->presentTrack(curTrack);
@@ -12713,13 +12713,13 @@ for raw in sys.stdin:
     }
     {
         Track heldLink;
-        heldLink.path = pubUri;
-        heldLink.title = u"Public Catalogue Track"_s;
-        heldLink.extensionListing = TrackListingIdentity{u"shsvc"_s, u"vid-pub-1"_s, {}, {}, {}, false};
+        heldLink.path = pubUri.toStdString();
+        heldLink.title = "Public Catalogue Track";
+        heldLink.extensionListing = TrackListingIdentity{"shsvc", "vid-pub-1", {}, {}, {}, false};
         LocalCatalogueIdentity cat;
-        cat.recording = heldRecId;
-        cat.canonicalRecording = heldRecId;
-        cat.observedRecording = heldRecId;
+        cat.recording = heldRecId.toStdString();
+        cat.canonicalRecording = heldRecId.toStdString();
+        cat.observedRecording = heldRecId.toStdString();
         heldLink.localCatalogue = cat;
         app->rememberExtensionTrackMetadata(heldLink);
     }
@@ -12876,9 +12876,9 @@ for raw in sys.stdin:
     //    omits "ref", sends "item", and heals track's extensionArtworkRef in metadata cache & live Queue!
     const QString healUri = u"muzaiten-ext:"_s + extId + u"/vid-heal-1"_s;
     Track healTrack;
-    healTrack.path = healUri;
-    healTrack.title = u"Refless Heal Track"_s;
-    healTrack.extensionConnectionId = connId;
+    healTrack.path = healUri.toStdString();
+    healTrack.title = "Refless Heal Track";
+    healTrack.extensionConnectionId = connId.toStdString();
     app->m_player->resetQueue({healTrack}, 0);
     app->m_player->presentTrack(healTrack);
 
@@ -12905,7 +12905,7 @@ for raw in sys.stdin:
     // Provisional incoming ref must NEVER overwrite a live non-provisional ref on metadata cache or Queue.
     {
         Track provAttempt = healTrack;
-        provAttempt.extensionArtworkRef = u"art-provisional-fallback"_s;
+        provAttempt.extensionArtworkRef = "art-provisional-fallback";
         provAttempt.extensionArtworkProvisional = true;
         app->rememberExtensionTrackMetadata(QVector<Track>{provAttempt}, nullptr, /*patchLiveQueue=*/true);
         QCOMPARE(app->m_player->queue().at(0).extensionArtworkRef, u"art-healed-1"_s);
@@ -12937,10 +12937,10 @@ for raw in sys.stdin:
     // 5. Dead ref error (unknown_item) marks ref dead and allows replacement.
     const QString deadUri = u"muzaiten-ext:"_s + extId + u"/vid-dead-1"_s;
     Track deadTrack;
-    deadTrack.path = deadUri;
-    deadTrack.title = u"Dead Ref Track"_s;
-    deadTrack.extensionConnectionId = connId;
-    deadTrack.extensionArtworkRef = u"art-dead-only"_s;
+    deadTrack.path = deadUri.toStdString();
+    deadTrack.title = "Dead Ref Track";
+    deadTrack.extensionConnectionId = connId.toStdString();
+    deadTrack.extensionArtworkRef = "art-dead-only";
     app->rememberExtensionTrackMetadata(deadTrack);
     app->m_player->resetQueue({healTrack, deadTrack}, 0);
     // Keep healTrack's healed ref in queue row 0.
@@ -13663,29 +13663,29 @@ void RuntimeIpcV2Test::largeCommentPlaylistPagingAndRestartPreservation()
         QVector<qint64> expectedLegacyItemIds;
         QHash<qint64, QString> expectedLegacyItemComments;
         {
-            PlaylistDatabase playlists(u"ipc-large-comments-legacy"_s);
-            QVERIFY(playlists.open(QDir(fx.dataDir).filePath(u"playlists.sqlite"_s)));
+            PlaylistDatabase playlists("ipc-large-comments-legacy");
+            QVERIFY(playlists.open(QDir(fx.dataDir).filePath(u"playlists.sqlite"_s).toStdString()));
             for (int i = 0; i < kCount; ++i) {
                 const QString comment = makeEscaped64KiBComment(QByteArray("legacy-pl-") + QByteArray::number(i));
                 const qint64 pid = playlists.createPlaylist(
-                    QStringLiteral("Large Legacy %1").arg(i, 2, 10, QLatin1Char('0')), comment);
+                    QStringLiteral("Large Legacy %1").arg(i, 2, 10, QLatin1Char('0')).toStdString(), comment.toStdString());
                 QVERIFY(pid > 0);
                 expectedLegacyPlComments.insert(pid, comment);
                 if (i == 0) {
                     primaryId = pid;
-                    QVector<PlaylistItem> seedItems;
+                    std::vector<PlaylistItem> seedItems;
                     seedItems.reserve(kCount);
                     for (int j = 0; j < kCount; ++j) {
                         PlaylistItem item;
-                        item.trackPath = fx.track1Path;
-                        item.comment = makeEscaped64KiBComment(QByteArray("legacy-item-") + QByteArray::number(j));
+                        item.trackPath = fx.track1Path.toStdString();
+                        item.comment = makeEscaped64KiBComment(QByteArray("legacy-item-") + QByteArray::number(j)).toStdString();
                         seedItems.push_back(item);
                     }
-                    const QVector<qint64> savedIds = playlists.appendItems(pid, seedItems);
-                    QCOMPARE(savedIds.size(), kCount);
+                    const std::vector<std::int64_t> savedIds = playlists.appendItems(pid, seedItems);
+                    QCOMPARE(savedIds.size(), static_cast<std::size_t>(kCount));
                     for (int j = 0; j < kCount; ++j) {
                         expectedLegacyItemIds.push_back(savedIds.at(j));
-                        expectedLegacyItemComments.insert(savedIds.at(j), seedItems.at(j).comment);
+                        expectedLegacyItemComments.insert(savedIds.at(j), QString::fromStdString(seedItems.at(j).comment));
                     }
                 }
             }
@@ -13793,7 +13793,7 @@ void RuntimeIpcV2Test::idleMemoryTrimDisarmsWhenIdleAndPreservesBrowseAndSearch(
     const QString indexPath = QDir(fx.stateRoot).filePath(
         QStringLiteral("cache/projections/catalogue-%1.idx").arg(fx.coreGeneration));
     QVERIFY(QTest::qWaitFor([&] {
-        const auto snap = CatalogueSnapshot::open(indexPath);
+        const auto snap = CatalogueSnapshot::open(indexPath.toStdString());
         return snap && snap->hasBrowseSection() && snap->trackCount() == 4;
     }, 15000));
 
@@ -14114,10 +14114,10 @@ for raw in sys.stdin:
     QVERIFY2(connRep.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(connRep).toJson(QJsonDocument::Compact)));
     QVERIFY(waitForExtensionCatalogueReady(admin, extId));
 
-    const auto routeEntry = app->serviceRouting()->extension(extId);
+    const auto routeEntry = app->serviceRouting()->extension(extId.toStdString());
     QVERIFY(routeEntry.has_value());
-    const QString connId = routeEntry->activeConnectionId;
-    const QString accountPin = routeEntry->activeAccountId;
+    const QString connId = QString::fromStdString(routeEntry->activeConnectionId);
+    const QString accountPin = QString::fromStdString(routeEntry->activeAccountId);
     QVERIFY(!connId.isEmpty() && !accountPin.isEmpty());
 
     // Seed Core recording + listing + ops_observation_identity so ObservedArtwork::capture creates a receipt.
@@ -14178,9 +14178,9 @@ for raw in sys.stdin:
     const QString privSha = QString(64, QLatin1Char('b'));
     const QString pubSha = QString(64, QLatin1Char('c'));
 
-    const QString receiptUri = MediaRef{extId, u"trk-receipt"_s}.toUri();
-    const QString cacheUri = MediaRef{extId, u"trk-cache"_s}.toUri();
-    const QString pubUri = MediaRef{extId, u"trk-pub"_s}.toUri();
+    const QString receiptUri = QString::fromStdString(MediaRef{extId.toStdString(), "trk-receipt"}.toUri());
+    const QString cacheUri = QString::fromStdString(MediaRef{extId.toStdString(), "trk-cache"}.toUri());
+    const QString pubUri = QString::fromStdString(MediaRef{extId.toStdString(), "trk-pub"}.toUri());
 
     AppCore::CachedExtensionTrackMeta privMeta;
     privMeta.artworkRef = u"priv-obs-ref"_s;
@@ -14271,10 +14271,10 @@ for raw in sys.stdin:
 
     const QJsonObject r1 = itemsIn.at(1).toObject();
     Track expectedR1;
-    expectedR1.path = cacheUri;
-    expectedR1.extensionConnectionId = connId;
-    expectedR1.extensionArtworkRef = u"priv-obs-ref"_s;
-    expectedR1.extensionArtworkSha256 = privSha;
+    expectedR1.path = cacheUri.toStdString();
+    expectedR1.extensionConnectionId = connId.toStdString();
+    expectedR1.extensionArtworkRef = "priv-obs-ref";
+    expectedR1.extensionArtworkSha256 = privSha.toStdString();
     QCOMPARE(r1.value(u"path"_s).toString(), cacheUri);
     QCOMPARE(r1.value(u"extension_id"_s).toString(), extId);
     QCOMPARE(r1.value(u"extension_connection_id"_s).toString(), connId);
@@ -14347,9 +14347,9 @@ void RuntimeIpcV2Test::playlistTracksHydratesAndUnpinnedMetaCacheAllowsPublicFet
     const QString jpgSha = QString::fromLatin1(QCryptographicHash::hash(jpgBytes, QCryptographicHash::Sha256).toHex());
 
     const QString extId = u"org.example.plart"_s;
-    const QString pubUri = MediaRef{extId, u"vid-pub-pl"_s}.toUri();
-    const QString privUri = MediaRef{extId, u"vid-priv-pl"_s}.toUri();
-    const QString privUriMismatched = MediaRef{extId, u"vid-priv-pl-2"_s}.toUri();
+    const QString pubUri = QString::fromStdString(MediaRef{extId.toStdString(), "vid-pub-pl"}.toUri());
+    const QString privUri = QString::fromStdString(MediaRef{extId.toStdString(), "vid-priv-pl"}.toUri());
+    const QString privUriMismatched = QString::fromStdString(MediaRef{extId.toStdString(), "vid-priv-pl-2"}.toUri());
 
     // 1. Core playlist + live extension helper: playlist-tracks hydrates public row without leaking private row,
     //    and artwork-sync allows unpinned public mediaItem fetch while keeping mismatched non-empty pin blocked.
@@ -14507,9 +14507,9 @@ for raw in sys.stdin:
         QVERIFY(admin.request(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
         QVERIFY(waitForExtensionCatalogueReady(admin, extId));
 
-        const auto routeEntry = app->serviceRouting()->extension(extId);
+        const auto routeEntry = app->serviceRouting()->extension(extId.toStdString());
         QVERIFY(routeEntry.has_value());
-        const QString connId = routeEntry->activeConnectionId;
+        const QString connId = QString::fromStdString(routeEntry->activeConnectionId);
         QVERIFY(!connId.isEmpty());
 
         AppCore::CachedExtensionTrackMeta pubMeta;
@@ -14592,19 +14592,19 @@ for raw in sys.stdin:
         CreatePlaylist cmd;
         cmd.name = "Extension Art Playlist";
         PlaylistItem pubItem;
-        pubItem.trackPath = pubUri;
-        pubItem.titleSnapshot = u"Pub Track"_s;
-        pubItem.recordingId = QString::fromStdString(pubRecId);
-        pubItem.boundSourceId = QString::fromStdString(pubListId);
-        pubItem.extensionListing = TrackListingIdentity{u"plsvc"_s, u"vid-pub-pl"_s, {}, {}, {}, false};
+        pubItem.trackPath = pubUri.toStdString();
+        pubItem.titleSnapshot = "Pub Track";
+        pubItem.recordingId = pubRecId;
+        pubItem.boundSourceId = pubListId;
+        pubItem.extensionListing = TrackListingIdentity{"plsvc", "vid-pub-pl", {}, {}, {}, false};
         pubItem.status = PlaylistItemStatus::Matched;
         cmd.occurrences.push_back(LocalCatalogue::playlistInput(pubItem));
         PlaylistItem privItem;
-        privItem.trackPath = privUri;
-        privItem.titleSnapshot = u"Priv Track"_s;
-        privItem.recordingId = QString::fromStdString(privRecId);
-        privItem.boundSourceId = QString::fromStdString(privListId);
-        privItem.extensionListing = TrackListingIdentity{u"plsvc"_s, u"vid-priv-pl"_s, {}, {}, {}, false};
+        privItem.trackPath = privUri.toStdString();
+        privItem.titleSnapshot = "Priv Track";
+        privItem.recordingId = privRecId;
+        privItem.boundSourceId = privListId;
+        privItem.extensionListing = TrackListingIdentity{"plsvc", "vid-priv-pl", {}, {}, {}, false};
         privItem.status = PlaylistItemStatus::Matched;
         cmd.occurrences.push_back(LocalCatalogue::playlistInput(privItem));
 
@@ -14728,17 +14728,17 @@ for raw in sys.stdin:
         app->m_extensionTrackMetaCache.insert(
             u"ext-owner|1|"_s + extId + u"|acct-other|"_s + privUri, privMeta);
 
-        const qint64 plId = app->m_playlistDb->createPlaylist(u"Legacy Ext Art"_s);
+        const qint64 plId = app->m_playlistDb->createPlaylist("Legacy Ext Art");
         QVERIFY(plId > 0);
         PlaylistItem pubItem;
-        pubItem.trackPath = pubUri;
-        pubItem.titleSnapshot = u"Pub Track"_s;
+        pubItem.trackPath = pubUri.toStdString();
+        pubItem.titleSnapshot = "Pub Track";
         pubItem.status = PlaylistItemStatus::Matched;
         PlaylistItem privItem;
-        privItem.trackPath = privUri;
-        privItem.titleSnapshot = u"Priv Track"_s;
+        privItem.trackPath = privUri.toStdString();
+        privItem.titleSnapshot = "Priv Track";
         privItem.status = PlaylistItemStatus::Matched;
-        QCOMPARE(app->m_playlistDb->appendItems(plId, {pubItem, privItem}).size(), 2);
+        QCOMPARE(app->m_playlistDb->appendItems(plId, {pubItem, privItem}).size(), std::size_t(2));
 
         const QJsonObject plRep = admin.request(u"playlist-tracks"_s, {{u"id"_s, plId}});
         QVERIFY(plRep.value(u"ok"_s).toBool());
@@ -15363,10 +15363,10 @@ for line in sys.stdin:
     const QJsonObject seedPayload{
         {u"kind"_s, u"item"_s},
         {u"collection_kind"_s, u"finite"_s},
-        {u"account_pin"_s, provider->activeAccountId},
+        {u"account_pin"_s, QString::fromStdString(provider->activeAccountId)},
         {u"session"_s, QJsonObject{
             {u"extension_id"_s, extId},
-            {u"connection_id"_s, provider->activeConnectionId},
+            {u"connection_id"_s, QString::fromStdString(provider->activeConnectionId)},
             {u"connection_generation"_s, 1},
             {u"process_generation"_s, 1},
         }},

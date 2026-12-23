@@ -1,5 +1,5 @@
 #include "extensions/ExtensionReleaseStore.h"
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "extensions/ExtensionReleaseWorkerEmbed.h"
 #include "core/Version.h"
 #include "native/EventLoop.h"

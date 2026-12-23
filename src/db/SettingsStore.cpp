@@ -1,18 +1,17 @@
 #include "db/SettingsStore.h"
 #include "db/SettingsMirror.h"
 #include "core/ThreadGuard.h"
-#include "db/SqlUtilQt.h"
+#include "db/SqlUtil.h"
 #include "native/Fs.h"
 
-#include <QHash>
-
 #include <filesystem>
+#include <unordered_map>
 
-SettingsStore::SettingsStore(const QString &path)
+SettingsStore::SettingsStore(const std::string &path)
 {
     MUZAITEN_ASSERT_NOT_GUI("SettingsStore::open");
     std::error_code ec;
-    const std::filesystem::path parent = std::filesystem::absolute(SqlUtil::fsPath(path), ec).parent_path();
+    const std::filesystem::path parent = std::filesystem::absolute(std::filesystem::path(path), ec).parent_path();
     if (!parent.empty()) {
         (void)muzaiten::native::ensureDir(parent);
     }
@@ -24,18 +23,18 @@ SettingsStore::SettingsStore(const QString &path)
     opts.foreignKeys = false;
     opts.synchronousNormal = true;
     opts.busyTimeoutMs = 5000;
-    auto opened = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path), opts);
+    auto opened = muzaiten::native::SqliteDb::open(std::filesystem::path(path), opts);
     if (!opened) {
-        m_lastError = SqlUtil::fromUtf8(opened.error());
+        m_lastError = opened.error();
         return;
     }
     m_db = std::move(*opened);
 
-    if (!SqlUtil::validateSchemaVersion(m_db, QStringLiteral("meta"), QStringLiteral("schemaVersion"),
+    if (!SqlUtil::validateSchemaVersion(m_db, "meta", "schemaVersion",
                                         currentSchemaVersion, &m_lastError)) {
         return;
     }
-    SqlUtil::SavepointQt migration(m_db, &m_lastError);
+    SqlUtil::Savepoint migration(m_db, &m_lastError);
     if (!migration.active()) return;
 
     if (!SqlUtil::exec(m_db,
@@ -52,7 +51,7 @@ SettingsStore::SettingsStore(const QString &path)
         "INSERT INTO meta(key, value) VALUES('schemaVersion', ?) ON CONFLICT(key) DO NOTHING;",
         &m_lastError);
     if (!version) return;
-    SqlUtil::bindText(*version, 1, QString::number(currentSchemaVersion));
+    version->bind(1, std::to_string(currentSchemaVersion));
     if (!SqlUtil::execStmt(*version, &m_lastError)) return;
 
     if (!SqlUtil::exec(m_db, "SELECT key, value, updated_at FROM settings LIMIT 0;", &m_lastError)) {
@@ -62,7 +61,7 @@ SettingsStore::SettingsStore(const QString &path)
     m_ready = migration.commit();
     if (!m_ready) return;
 
-    QHash<QString, QString> values;
+    std::unordered_map<std::string, std::string> values;
     auto snapshot = SqlUtil::prepare(m_db, "SELECT key, value FROM settings;", &m_lastError);
     if (!snapshot) {
         m_ready = false;
@@ -70,7 +69,7 @@ SettingsStore::SettingsStore(const QString &path)
     }
     bool hadError = false;
     while (SqlUtil::stepChecked(*snapshot, &hadError, &m_lastError)) {
-        values.insert(SqlUtil::columnString(*snapshot, 0), SqlUtil::columnString(*snapshot, 1));
+        values[SqlUtil::columnString(*snapshot, 0)] = SqlUtil::columnString(*snapshot, 1);
     }
     if (hadError) {
         m_ready = false;
@@ -111,17 +110,17 @@ SettingsStore::SettingsStore(std::shared_ptr<SettingsMirror> mirror)
 {
 }
 
-QString SettingsStore::setting(const QString &key, const QString &fallback) const
+std::string SettingsStore::setting(const std::string &key, const std::string &fallback) const
 {
     return m_mirror ? m_mirror->setting(key, fallback) : fallback;
 }
 
-bool SettingsStore::setSetting(const QString &key, const QString &value)
+bool SettingsStore::setSetting(const std::string &key, const std::string &value)
 {
     return m_mirror && m_mirror->setSetting(key, value);
 }
 
-bool SettingsStore::removeSetting(const QString &key)
+bool SettingsStore::removeSetting(const std::string &key)
 {
     return m_mirror && m_mirror->removeSetting(key);
 }

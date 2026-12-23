@@ -2,7 +2,7 @@
 #include "core/MetadataBlob.h"
 #include "core/Track.h"
 #include "db/Database.h"
-#include "db/SqlUtilQt.h"
+#include "TestSqlUtilQt.h"
 #include "features/FeatureStore.h"
 #include "indexer/DspVersion.h"
 #include "reco/GenreCuration.h"
@@ -34,17 +34,17 @@ Track makeTrack(const QString &path, const QString &title, const QString &artist
 {
     const QFileInfo info(path);
     Track track;
-    track.path = path;
-    track.parentDir = info.path();
-    track.filename = info.fileName();
-    track.title = title;
-    track.artistName = artist;
-    track.albumArtistName = artist;
-    track.albumTitle = QStringLiteral("Album");
+    track.path = path.toStdString();
+    track.parentDir = info.path().toStdString();
+    track.filename = info.fileName().toStdString();
+    track.title = title.toStdString();
+    track.artistName = artist.toStdString();
+    track.albumArtistName = artist.toStdString();
+    track.albumTitle = "Album";
     track.durationMs = 240000;
     track.fileSize = 1024;
     track.fileMtime = 1234;
-    track.codec = codec;
+    track.codec = codec.toStdString();
     track.bitDepth = bitDepth;
     track.sampleRateHz = sampleRateHz;
     track.bitrateKbps = bitrateKbps;
@@ -52,8 +52,7 @@ Track makeTrack(const QString &path, const QString &title, const QString &artist
         MetadataBlob::FullMetadata metadata;
         metadata.tags.emplace("GENRE", std::vector<std::string>{genre.toStdString()});
         const MetadataBlob::Encoded encoded = MetadataBlob::encode(metadata);
-        track.fullMetadataBlob = QByteArray(
-            reinterpret_cast<const char *>(encoded.data.data()), static_cast<qsizetype>(encoded.data.size()));
+        track.fullMetadataBlob = encoded.data;
         track.fullMetadataRawSize = encoded.rawSize;
     }
     return track;
@@ -180,9 +179,9 @@ void createFeatureDb(const QString &path, const QVector<QPair<QString, qint64>> 
     }
 }
 
-const GenreCuration::ReportRow *findGenre(const QVector<GenreCuration::ReportRow> &rows, const QString &genre)
+const GenreCuration::ReportRow *findGenre(const std::vector<GenreCuration::ReportRow> &rows, const QString &genre)
 {
-    const QString folded = QString::fromStdString(GenreTags::folded(genre.toStdString()));
+    const std::string folded = GenreTags::folded(genre.toStdString());
     for (const GenreCuration::ReportRow &row : rows) {
         if (row.genre == folded) {
             return &row;
@@ -196,42 +195,42 @@ const GenreCuration::ReportRow *findGenre(const QVector<GenreCuration::ReportRow
 void CurationDialogDataTest::aliasValidationFoldsAndRejectsSelf()
 {
     const GenreCuration::AliasValidation valid =
-        GenreCuration::validateAlias(QStringLiteral("  Alt Rock  "), QStringLiteral(" Rock "));
+        GenreCuration::validateAlias("  Alt Rock  ", " Rock ");
     QVERIFY(valid.ok());
-    QCOMPARE(valid.aliasFolded, QStringLiteral("alt rock"));
-    QCOMPARE(valid.canonicalFolded, QStringLiteral("rock"));
+    QCOMPARE(valid.aliasFolded, std::string("alt rock"));
+    QCOMPARE(valid.canonicalFolded, std::string("rock"));
 
     const GenreCuration::AliasValidation self =
-        GenreCuration::validateAlias(QStringLiteral("Rock"), QStringLiteral(" rock "));
+        GenreCuration::validateAlias("Rock", " rock ");
     QVERIFY(!self.ok());
-    QVERIFY(self.error.contains(QStringLiteral("different")));
+    QVERIFY(self.error.find("different") != std::string::npos);
 }
 
 void CurationDialogDataTest::genreReportRowsMarkAliasAndIgnoredGenres()
 {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
-    Database db(QStringLiteral("curation-genre-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    QVERIFY2(db.open(dir.filePath(QStringLiteral("library.sqlite"))), qPrintable(db.lastError()));
+    Database db(("curation-genre-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString()));
+    QVERIFY2(db.open(dir.filePath(QStringLiteral("library.sqlite")).toStdString()), db.lastError().c_str());
     QVERIFY2(db.upsertTrack(makeTrack(dir.filePath(QStringLiteral("a.flac")), QStringLiteral("A"), QStringLiteral("Artist A"), QStringLiteral("Alt Rock"))),
-             qPrintable(db.lastError()));
+             db.lastError().c_str());
     QVERIFY2(db.upsertTrack(makeTrack(dir.filePath(QStringLiteral("b.flac")), QStringLiteral("B"), QStringLiteral("Artist B"), QStringLiteral("Rock"))),
-             qPrintable(db.lastError()));
+             db.lastError().c_str());
     QVERIFY2(db.upsertTrack(makeTrack(dir.filePath(QStringLiteral("c.flac")), QStringLiteral("C"), QStringLiteral("Artist C"), QStringLiteral("Pop"))),
-             qPrintable(db.lastError()));
-    QVERIFY2(db.setGenreAlias(QStringLiteral("Alt Rock"), QStringLiteral("Rock")), qPrintable(db.lastError()));
-    QVERIFY2(db.setRadioGenreIgnored(QStringLiteral("Pop"), true), qPrintable(db.lastError()));
+             db.lastError().c_str());
+    QVERIFY2(db.setGenreAlias("Alt Rock", "Rock"), db.lastError().c_str());
+    QVERIFY2(db.setRadioGenreIgnored("Pop", true), db.lastError().c_str());
 
     int tagged = 0;
-    const QVector<GenreCuration::ReportRow> rows = GenreCuration::buildReportRows(db, &tagged);
+    const std::vector<GenreCuration::ReportRow> rows = GenreCuration::buildReportRows(db, &tagged);
     QCOMPARE(tagged, 3);
     const GenreCuration::ReportRow *alt = findGenre(rows, QStringLiteral("Alt Rock"));
     QVERIFY(alt != nullptr);
-    QCOMPARE(alt->canonical, QStringLiteral("rock"));
-    QCOMPARE(alt->status, QStringLiteral("alias"));
+    QCOMPARE(alt->canonical, std::string("rock"));
+    QCOMPARE(alt->status, std::string("alias"));
     const GenreCuration::ReportRow *pop = findGenre(rows, QStringLiteral("Pop"));
     QVERIFY(pop != nullptr);
-    QCOMPARE(pop->status, QStringLiteral("ignored"));
+    QCOMPARE(pop->status, std::string("ignored"));
 }
 
 void CurationDialogDataTest::statusSummaryIncludesEmbeddingCoverage()
@@ -243,28 +242,28 @@ void CurationDialogDataTest::statusSummaryIncludesEmbeddingCoverage()
     const QString features = dir.filePath(QStringLiteral("features.sqlite"));
     createFeatureDb(features, {{one, 10}, {two, 11}}, true);
 
-    const AudioAnalysisData::StatusSummary summary = AudioAnalysisData::loadStatus(features);
+    const AudioAnalysisData::StatusSummary summary = AudioAnalysisData::loadStatus(features.toStdString());
     QVERIFY(summary.found);
     QVERIFY(summary.open);
     QCOMPARE(summary.schemaVersion, 3);
-    QCOMPARE(summary.status.dspVersion, QStringLiteral("muzaiten-dsp-test"));
-    QCOMPARE(summary.status.files, qint64(2));
-    QCOMPARE(summary.status.groups, qint64(2));
-    QCOMPARE(summary.status.featured, qint64(1));
-    QCOMPARE(summary.status.featuredFresh, qint64(0));
-    QCOMPARE(summary.status.featuredStale, qint64(1));
-    QCOMPARE(summary.status.expectedDspVersion, QLatin1String(Dsp::kDspVersion));
-    QCOMPARE(summary.status.embeddedGroups, qint64(2));
-    QCOMPARE(summary.status.embeddingModel, QStringLiteral("test-clap"));
-    QCOMPARE(summary.status.embeddingVersion, QStringLiteral("v1"));
-    QCOMPARE(summary.status.neighborRows, qint64(2));
+    QCOMPARE(summary.status.dspVersion, std::string("muzaiten-dsp-test"));
+    QCOMPARE(summary.status.files, std::int64_t(2));
+    QCOMPARE(summary.status.groups, std::int64_t(2));
+    QCOMPARE(summary.status.featured, std::int64_t(1));
+    QCOMPARE(summary.status.featuredFresh, std::int64_t(0));
+    QCOMPARE(summary.status.featuredStale, std::int64_t(1));
+    QCOMPARE(summary.status.expectedDspVersion, std::string(Dsp::kDspVersion));
+    QCOMPARE(summary.status.embeddedGroups, std::int64_t(2));
+    QCOMPARE(summary.status.embeddingModel, std::string("test-clap"));
+    QCOMPARE(summary.status.embeddingVersion, std::string("v1"));
+    QCOMPARE(summary.status.neighborRows, std::int64_t(2));
     QVERIFY(summary.lastRun.present);
     QCOMPARE(summary.lastRun.elapsedSecs, 2530.0);
     QCOMPARE(summary.lastRun.scanned, 12);
     QCOMPARE(summary.lastRun.skipped, 3);
     QCOMPARE(summary.lastRun.failed, 1);
     QCOMPARE(summary.lastRun.meanMsPerTrack, 1200.5);
-    QCOMPARE(summary.lastRun.power, QStringLiteral("background"));
+    QCOMPARE(summary.lastRun.power, std::string("background"));
 }
 
 void CurationDialogDataTest::audioAnalysisProgressLabelsAreHumanReadable()
@@ -276,11 +275,11 @@ void CurationDialogDataTest::audioAnalysisProgressLabelsAreHumanReadable()
     status.rate = 1.4;
     status.etaSecs = 3900;
     status.elapsedSecs = 192;
-    QCOMPARE(AudioAnalysisData::compactDuration(3900), QStringLiteral("1h05m"));
-    QCOMPARE(AudioAnalysisData::compactDuration(750), QStringLiteral("12m30s"));
-    QCOMPARE(AudioAnalysisData::compactDuration(45), QStringLiteral("45s"));
+    QCOMPARE(AudioAnalysisData::compactDuration(3900), std::string("1h05m"));
+    QCOMPARE(AudioAnalysisData::compactDuration(750), std::string("12m30s"));
+    QCOMPARE(AudioAnalysisData::compactDuration(45), std::string("45s"));
     QCOMPARE(AudioAnalysisData::progressLabel(status),
-             QStringLiteral("Analyzing… 1234/56789 · 1.4/s · ~1h05m left · 03:12 elapsed"));
+             std::string("Analyzing\xE2\x80\xA6 1234/56789 \xC2\xB7 1.4/s \xC2\xB7 ~1h05m left \xC2\xB7 03:12 elapsed"));
 
     status.phase = AudioAnalysisData::LiveStatus::Phase::WritingFeatures;
     status.analyzed = 700;
@@ -288,18 +287,18 @@ void CurationDialogDataTest::audioAnalysisProgressLabelsAreHumanReadable()
     status.rate = 0.5;
     status.etaSecs = 139780;
     status.elapsedSecs = 7200;
-    QCOMPARE(AudioAnalysisData::phaseLabel(status.phase), QStringLiteral("Writing features"));
+    QCOMPARE(AudioAnalysisData::phaseLabel(status.phase), std::string("Writing features"));
     QCOMPARE(AudioAnalysisData::progressLabel(status),
-             QStringLiteral("Writing features… 700/70590 groups · 0.5/s · ~38h49m left · 2:00:00 elapsed"));
+             std::string("Writing features\xE2\x80\xA6 700/70590 groups \xC2\xB7 0.5/s \xC2\xB7 ~38h49m left \xC2\xB7 2:00:00 elapsed"));
 
     status.phase = AudioAnalysisData::LiveStatus::Phase::SemanticEmbeddings;
     QCOMPARE(AudioAnalysisData::progressLabel(status),
-             QStringLiteral(
-                 "Generating semantic embeddings… 700/70590 groups · 0.5/s · ~38h49m left · 2:00:00 elapsed"));
+             std::string(
+                 "Generating semantic embeddings\xE2\x80\xA6 700/70590 groups \xC2\xB7 0.5/s \xC2\xB7 ~38h49m left \xC2\xB7 2:00:00 elapsed"));
     status.phase = AudioAnalysisData::LiveStatus::Phase::SemanticNeighbors;
     QCOMPARE(AudioAnalysisData::progressLabel(status),
-             QStringLiteral(
-                 "Building similarity neighbors… 700/70590 groups · 0.5/s · ~38h49m left · 2:00:00 elapsed"));
+             std::string(
+                 "Building similarity neighbors\xE2\x80\xA6 700/70590 groups \xC2\xB7 0.5/s \xC2\xB7 ~38h49m left \xC2\xB7 2:00:00 elapsed"));
 
     status.phase = AudioAnalysisData::LiveStatus::Phase::ModelDownload;
     status.analyzed = 197500000;
@@ -308,7 +307,7 @@ void CurationDialogDataTest::audioAnalysisProgressLabelsAreHumanReadable()
     status.etaSecs.reset();
     status.elapsedSecs = 60;
     QCOMPARE(AudioAnalysisData::progressLabel(status),
-             QStringLiteral("Downloading semantic model… 25.0% · 01:00 elapsed"));
+             std::string("Downloading semantic model\xE2\x80\xA6 25.0% \xC2\xB7 01:00 elapsed"));
 
     status.phase = AudioAnalysisData::LiveStatus::Phase::ModelConvert;
     status.analyzed = 3;
@@ -316,9 +315,9 @@ void CurationDialogDataTest::audioAnalysisProgressLabelsAreHumanReadable()
     status.rate = -1.0;
     status.etaSecs.reset();
     status.elapsedSecs = 12;
-    QCOMPARE(AudioAnalysisData::phaseLabel(status.phase), QStringLiteral("Preparing model"));
+    QCOMPARE(AudioAnalysisData::phaseLabel(status.phase), std::string("Preparing model"));
     QCOMPARE(AudioAnalysisData::progressLabel(status),
-             QStringLiteral("Preparing model… 3/5 steps · 00:12 elapsed"));
+             std::string("Preparing model\xE2\x80\xA6 3/5 steps \xC2\xB7 00:12 elapsed"));
 
     status.phase = AudioAnalysisData::LiveStatus::Phase::Grouping;
     status.analyzed = 0;
@@ -326,12 +325,12 @@ void CurationDialogDataTest::audioAnalysisProgressLabelsAreHumanReadable()
     status.rate = -1.0;
     status.etaSecs.reset();
     status.elapsedSecs = 12;
-    QCOMPARE(AudioAnalysisData::progressLabel(status), QStringLiteral("Grouping… · 00:12 elapsed"));
+    QCOMPARE(AudioAnalysisData::progressLabel(status), std::string("Grouping\xE2\x80\xA6 \xC2\xB7 00:12 elapsed"));
 
     QCOMPARE(AudioAnalysisData::finalSummary(1234, 56, 2, 1201, 2530.0),
-             QStringLiteral("Audio analysis: scanned 1234, skipped 56, failed 2, groups 1201 in 42m 10s (2.1s/track)"));
+             std::string("Audio analysis: scanned 1234, skipped 56, failed 2, groups 1201 in 42m 10s (2.1s/track)"));
     QCOMPARE(AudioAnalysisData::finalSummary(1234, 56, 2, 1201, 2530.0, 64012),
-             QStringLiteral("Audio analysis: scanned 1234, skipped 56, failed 2, groups 1201, features written 64012 in 42m 10s (2.1s/track)"));
+             std::string("Audio analysis: scanned 1234, skipped 56, failed 2, groups 1201, features written 64012 in 42m 10s (2.1s/track)"));
 }
 
 void CurationDialogDataTest::duplicateGroupsRankCopiesAndRespectPins()
@@ -340,31 +339,31 @@ void CurationDialogDataTest::duplicateGroupsRankCopiesAndRespectPins()
     QVERIFY(dir.isValid());
     const QString lowPath = dir.filePath(QStringLiteral("low.mp3"));
     const QString highPath = dir.filePath(QStringLiteral("high.flac"));
-    Database db(QStringLiteral("curation-duplicates-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    QVERIFY2(db.open(dir.filePath(QStringLiteral("library.sqlite"))), qPrintable(db.lastError()));
+    Database db(("curation-duplicates-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString()));
+    QVERIFY2(db.open(dir.filePath(QStringLiteral("library.sqlite")).toStdString()), db.lastError().c_str());
     QVERIFY2(db.upsertTrack(makeTrack(lowPath, QStringLiteral("Low"), QStringLiteral("Artist"), {},
                                       QStringLiteral("mp3"), 0, 44100, 320)),
-             qPrintable(db.lastError()));
+             db.lastError().c_str());
     QVERIFY2(db.upsertTrack(makeTrack(highPath, QStringLiteral("High"), QStringLiteral("Artist"), {},
                                       QStringLiteral("flac"), 24, 96000, 0)),
-             qPrintable(db.lastError()));
+             db.lastError().c_str());
 
     const QString featuresPath = dir.filePath(QStringLiteral("features.sqlite"));
     createFeatureDb(featuresPath, {{lowPath, 10}, {highPath, 10}});
-    FeatureStore features(featuresPath);
+    FeatureStore features(featuresPath.toStdString());
     QVERIFY(features.isOpen());
 
-    QVector<AudioAnalysisData::DuplicateGroup> groups = AudioAnalysisData::loadDuplicateGroups(db, features);
-    QCOMPARE(groups.size(), qsizetype(1));
-    QCOMPARE(groups.first().bestPath, highPath);
-    QVERIFY(groups.first().copies.first().best);
+    std::vector<AudioAnalysisData::DuplicateGroup> groups = AudioAnalysisData::loadDuplicateGroups(db, features);
+    QCOMPARE(groups.size(), std::size_t(1));
+    QCOMPARE(groups.front().bestPath, highPath.toStdString());
+    QVERIFY(groups.front().copies.front().best);
 
-    QVERIFY2(db.setContentGroupPin(10, lowPath), qPrintable(db.lastError()));
+    QVERIFY2(db.setContentGroupPin(10, lowPath.toStdString()), db.lastError().c_str());
     groups = AudioAnalysisData::loadDuplicateGroups(db, features);
-    QCOMPARE(groups.size(), qsizetype(1));
-    QCOMPARE(groups.first().bestPath, lowPath);
-    QCOMPARE(groups.first().copies.first().path, lowPath);
-    QVERIFY(groups.first().copies.first().pinned);
+    QCOMPARE(groups.size(), std::size_t(1));
+    QCOMPARE(groups.front().bestPath, lowPath.toStdString());
+    QCOMPARE(groups.front().copies.front().path, lowPath.toStdString());
+    QVERIFY(groups.front().copies.front().pinned);
 }
 
 QTEST_MAIN(CurationDialogDataTest)

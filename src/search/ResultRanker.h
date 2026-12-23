@@ -8,11 +8,11 @@
 #include "search/SearchIndex.h"   // ScoredResult
 #include "search/SearchRecord.h"
 
-#include <QVector>
+#include <vector>
 
 namespace Search {
 
-// Composite "audio quality" score: lossless first, then (future) bit depth,
+// Composite audio quality score: lossless first, then bit depth,
 // then sample rate, then bitrate and channels. Higher = better.
 int audioQualityScore(const SearchRecord &rec);
 
@@ -25,7 +25,7 @@ public:
 
     // Stable in-place re-sort of results by the configured criteria. With no
     // enabled rules the engine's relevance order is preserved.
-    void sort(QVector<ScoredResult> &results) const;
+    void sort(std::vector<ScoredResult> &results) const;
 
 private:
     RankConfig m_config;

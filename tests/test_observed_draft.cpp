@@ -7,7 +7,7 @@
 #include "extensions/ServiceRouting.h"
 #include "runtime/QueueSession.h"
 
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "native/Json.h"
 
 #include <QCoreApplication>
@@ -38,8 +38,8 @@ public:
 Track track(const QString &key)
 {
     Track t;
-    t.path = MediaRef{"music", key}.toUri();
-    t.title = key;
+    t.path = MediaRef{"music", key.toStdString()}.toUri();
+    t.title = key.toStdString();
     t.extensionConnectionId = "c1";
     return t;
 }
@@ -93,9 +93,9 @@ int main(int argc, char **argv)
         p.id = "music";
         p.valid = p.enabled = p.usesConnections = p.grantedMediaResolve = true;
         p.services = {"music"};
-        p.activeConnectionId = connection;
-        p.activeAccountId = pin;
-        p.accountPinsByConnection.insert(connection, pin);
+        p.activeConnectionId = connection.toStdString();
+        p.activeAccountId = pin.toStdString();
+        p.accountPinsByConnection[connection.toStdString()] = pin.toStdString();
         return ServiceRoutingTable::build({p});
     };
     Database db("draft-lib");
@@ -108,7 +108,7 @@ int main(int argc, char **argv)
     CHECK(!id.isEmpty());
     QString queueId;
     {
-        SettingsStore state(dir.filePath("state.sqlite"));
+        SettingsStore state(dir.filePath("state.sqlite").toStdString());
         CHECK(state.isOpen());
         PlayerCore player(new SilentBackend());
         QueueSession session(player, db, playlists, state);
@@ -128,14 +128,15 @@ int main(int argc, char **argv)
         CHECK(session.appendObservedPage(store, id, jsonqt::qstr(source, "revision"), detail(Array::array({tail}), false), {}, {}).isEmpty());
         session.setServiceRoutingProvider([&] { return routing("c1", "one"); });
         const auto accepted = session.appendObservedPage(store, id, jsonqt::qstr(source, "revision"),
-            detail(Array::array({tail}), false), {player.queue().last().queueOccurrenceId}, {0});
+            detail(Array::array({tail}), false), {QString::fromStdString(player.queue().back().queueOccurrenceId)}, {0});
         const auto archive = store.read(id);
         CHECK(!accepted.isEmpty() && jsonqt::qstr(archive, "revision") == accepted && jsonqt::boolField(archive, "complete"));
         CHECK(jsonqt::int64Field(jsonqt::fieldArray(archive, "items").back(), "added_at_ms") == 1700000000123LL);
         CHECK(jsonqt::fieldObject(jsonqt::fieldArray(archive, "items").back(), "release") == tail["release"]);
         player.appendTracks({track("detour"), track("manual"), track("pick1"), track("pick2")});
-        session.markDetours({player.queue().at(2).queueOccurrenceId});
-        session.markGenerated({player.queue().at(4).queueOccurrenceId, player.queue().at(5).queueOccurrenceId});
+        session.markDetours({QString::fromStdString(player.queue().at(2).queueOccurrenceId)});
+        session.markGenerated({QString::fromStdString(player.queue().at(4).queueOccurrenceId),
+                               QString::fromStdString(player.queue().at(5).queueOccurrenceId)});
         auto changes = session.observedDiff(store, Object::object());
         CHECK(jsonqt::boolField(changes, "complete") && !jsonqt::boolField(changes, "stale"));
         CHECK(hunks(changes, "remove").size() == 1 && hunks(changes, "add").size() == 1);
@@ -146,7 +147,7 @@ int main(int argc, char **argv)
         CHECK(hunks(changes, "rename").size() == 1);
         session.saveQueueState();
     }
-    SettingsStore state(dir.filePath("state.sqlite"));
+    SettingsStore state(dir.filePath("state.sqlite").toStdString());
     CHECK(state.isOpen());
     PlayerCore player(new SilentBackend());
     QueueSession session(player, db, playlists, state);
@@ -265,7 +266,7 @@ int main(int argc, char **argv)
     // and then the draft itself. Both remain editable and undoable.
     startReplay();
     player.removeRows({0, 1, 2});
-    CHECK(player.queue().isEmpty() && session.hasObservedLink());
+    CHECK(player.queue().empty() && session.hasObservedLink());
     CHECK(jsonqt::fieldArray(readReplay(), "items") == Array::array({baseRows[1]}));
     const auto empty = session.observedDiff(store, request(readReplay(), "remove", Object{{"index", 0}}));
     CHECK(jsonqt::fieldArray(empty, "items").empty() && hunks(empty, "remove").size() == 4);
@@ -323,7 +324,8 @@ int main(int argc, char **argv)
     page["items"] = Array::array({duplicate, unavailable, row("same", "")});
     page["has_more"] = false;
     player.appendTracks({track("same"), track("same")});
-    const QStringList added{player.queue().at(2).queueOccurrenceId, player.queue().at(3).queueOccurrenceId};
+    const QStringList added{QString::fromStdString(player.queue().at(2).queueOccurrenceId),
+                            QString::fromStdString(player.queue().at(3).queueOccurrenceId)};
     const auto done = session.appendObservedPage(store, other, revision, page, added, {0, 2});
     const auto full = store.read(other);
     const auto reviewed = session.observedDiff(store, Object::object());
@@ -345,7 +347,7 @@ int main(int argc, char **argv)
     CHECK(jsonqt::qstr(store.read(other), "revision") == done);
     player.appendTracks({track("same")});
     CHECK(session.appendObservedPage(store, other, revision, page,
-        {player.queue().last().queueOccurrenceId}, {0}).isEmpty());
+        {QString::fromStdString(player.queue().back().queueOccurrenceId)}, {0}).isEmpty());
     CHECK(session.appendObservedPage(store, other, jsonqt::qstr(shortRead, "revision"),
         detail(Array::array({row("same", "different-account")}), false), {}, {}).isEmpty());
     CHECK(store.read(other)["latest_observation"] == shortRead["revision"]);
@@ -361,7 +363,7 @@ int main(int argc, char **argv)
     page["has_more"] = false;
     player.appendTracks({track("last")});
     const auto terminal = session.appendObservedPage(store, other, revision, page,
-        {player.queue().last().queueOccurrenceId}, {0});
+        {QString::fromStdString(player.queue().back().queueOccurrenceId)}, {0});
     CHECK(!terminal.isEmpty() && jsonqt::boolField(store.read(other, terminal), "complete"));
     CHECK(store.read(other)["revision"] == pinned["revision"] && jsonqt::qstr(store.read(other), "title") == "Pinned");
     const auto afterPage = session.observedDiff(store, Object::object());
@@ -394,7 +396,9 @@ int main(int argc, char **argv)
         CHECK(player.queue().size() == 4);
 
         // Page 2 arrives and splices at index 2 (after P1, before manual-x and manual-y).
-        const QStringList page2Ids = player.insertContinuationTracksAt(2, {makeFinTrack("c"), makeFinTrack("d")});
+        const auto page2IdsStd = player.insertContinuationTracksAt(2, {makeFinTrack("c"), makeFinTrack("d")});
+        QStringList page2Ids;
+        for (const auto &occ : page2IdsStd) page2Ids.append(QString::fromStdString(occ));
         CHECK(page2Ids.size() == 2 && player.queue().size() == 6);
         CHECK(player.queue().at(2).title == "c" && player.queue().at(3).title == "d");
         CHECK(player.queue().at(4).title == "manual-x" && player.queue().at(5).title == "manual-y");
@@ -430,8 +434,8 @@ int main(int argc, char **argv)
             CHECK(!session.ephemeralOccurrenceIds().contains(occ));
             CHECK(!session.generatedOccurrenceIds().contains(occ));
         }
-        CHECK(!session.generatedOccurrenceIds().contains(player.queue().at(4).queueOccurrenceId));
-        CHECK(!session.generatedOccurrenceIds().contains(player.queue().at(5).queueOccurrenceId));
+        CHECK(!session.generatedOccurrenceIds().contains(QString::fromStdString(player.queue().at(4).queueOccurrenceId)));
+        CHECK(!session.generatedOccurrenceIds().contains(QString::fromStdString(player.queue().at(5).queueOccurrenceId)));
 
         // Save and restore into a fresh PlayerCore + QueueSession.
         session.saveQueueState();
@@ -452,7 +456,7 @@ int main(int argc, char **argv)
         PlayerCore unlinkedPlayer(new SilentBackend());
         QueueSession unlinkedSession(unlinkedPlayer, db, playlists, state);
         unlinkedSession.setServiceRoutingProvider([&] { return routing("c-fin", "stable-finite"); });
-        CHECK(unlinkedPlayer.queue().isEmpty());
+        CHECK(unlinkedPlayer.queue().empty());
         Object directPage = detail(Array::array({row("base1", "ok1")}), false);
         directPage["item"]["source"]["key"] = "PL-DIRECT";
         directPage["total_count"] = 1;
@@ -464,7 +468,7 @@ int main(int argc, char **argv)
             {"action", "add"},
             {"items", Array::array({
                 Object{
-                    {"path", jsonqt::jstr(MediaRef{"music", "ext-direct-1"}.toUri())},
+                    {"path", MediaRef{"music", "ext-direct-1"}.toUri()},
                     {"title", "Direct Extension Song"},
                     {"artist", "Direct Artist"},
                     {"album", "Direct Album"},
@@ -484,7 +488,7 @@ int main(int argc, char **argv)
             {"id", jsonqt::jstr(directId)},
             {"action", "add"},
             {"diff_token", "wrong-token"},
-            {"paths", Array::array({jsonqt::jstr(MediaRef{"music", "ext-direct-2"}.toUri())})},
+            {"paths", Array::array({MediaRef{"music", "ext-direct-2"}.toUri()})},
         });
         CHECK(jsonqt::qstr(badTok, "code") == "stale-precondition");
     }

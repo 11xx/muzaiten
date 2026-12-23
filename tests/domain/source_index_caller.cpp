@@ -26,7 +26,7 @@
 #include <QUrl>
 
 #include "scanner/CoreRatingMirror.h"
-#include "scanner/FileTagCaptureQt.h"
+#include "scanner/FileTagCapture.h"
 #include "domain/binding/FileContentProof.h"
 #include "domain/binding/LocalBindingRestore.h"
 
@@ -161,11 +161,6 @@ d::CoreResult<Outcome> submit(d::DomainCoordinator &owner, auto command)
 }
 
 std::string id(std::string_view kind) { return m::TypeId::mint(kind).format(); }
-
-QByteArray toQBytes(const std::vector<std::uint8_t> &v)
-{
-    return QByteArray(reinterpret_cast<const char *>(v.data()), static_cast<qsizetype>(v.size()));
-}
 
 std::string rawToHex(std::string_view raw)
 {
@@ -1114,7 +1109,7 @@ struct ScanRuntime {
             notices.push_back(message);
         }));
         conns.push_back(host.tracksCommitted.connectScoped(caller.aliveToken(), [&](const QVector<Track> &tracks) {
-            for (const auto &track : tracks) committedPaths.push_back(track.path);
+            for (const auto &track : tracks) committedPaths.push_back(QString::fromStdString(track.path));
         }));
         conns.push_back(host.startupFailed.connectScoped(caller.aliveToken(), [&](const auto &) { failure = u"Runtime startup failed"_s; }));
         host.start(profile, generation);
@@ -1156,13 +1151,13 @@ struct ScanRuntime {
         caller.post([root, force, cancel, enabled, priority](AppCore &core) {
             if (enabled) {
                 ScanRoot configured;
-                configured.path = root;
-                configured.name = u"Fixture source"_s;
+                configured.path = root.toStdString();
+                configured.name = "Fixture source";
                 if (!core.database()->saveScanRoot(configured)) return;
                 core.scanService()->scanEnabledSourceDirectories(force);
             } else if (force) {
                 ScanRoot configured;
-                configured.path = root;
+                configured.path = root.toStdString();
                 core.scanService()->scanSourceRoots({configured}, true);
             } else {
                 core.scanService()->startScan(root);
@@ -1263,7 +1258,7 @@ void captureRetry(d::DomainCoordinator &owner, const d::CorePath &path, const QS
     auto witness = TagReader{}.readObserved(target.toStdString(), first.placement.signature, *track, full);
     require(witness.has_value(), "Could not obtain actual read witness");
     const auto archive = MetadataBlob::encode(full);
-    track->fullMetadataBlob = toQBytes(archive.data);
+    track->fullMetadataBlob = archive.data;
     track->fullMetadataRawSize = archive.rawSize;
     const d::FileCaptureTarget selected{*scan.fileScan, relative, trigger.filePlacements.front(), witness->signature};
     const d::CoreCommand original{"read-guard-capture", d::CompleteFileCapture{selected, *witness,
@@ -1325,7 +1320,7 @@ d::CoreCommand lostCaptureCommand(const d::CorePath &path, const QString &mediaP
     const auto witness = TagReader{}.readObserved(pending->absolutePath, pending->target.signature, track, full);
     require(witness.has_value(), "Could not witness real media before lost acknowledgement");
     const auto archive = MetadataBlob::encode(full);
-    track.fullMetadataBlob = toQBytes(archive.data);
+    track.fullMetadataBlob = archive.data;
     track.fullMetadataRawSize = archive.rawSize;
     return {"lost-file-capture", d::CompleteFileCapture{pending->target, *witness,
         muzaiten::scanner::fileTagCaptureFromTrack(track)}, {}};
@@ -1731,7 +1726,7 @@ void qualifyPublicationRecoveryAndRollback(const QDir &scratch)
         const auto attemptId = id("edit");
         take(submit<d::CoreCommandOutcome>(writer, d::CoreCommand{attemptId,
             d::ChangeRatingIntent{Action::Claim, intentId, {}}, {}}));
-        auto stage = scanner::prepareCoreRatingMirror(core, intentId, attemptId, stageRoot);
+        auto stage = scanner::prepareCoreRatingMirror(core, intentId, attemptId, stageRoot.toStdString());
         require(stage.has_value(), "Could not prepare recovery mirror stage");
         auto pub = scanner::RatingFilePublication::prepare(*stage);
         require(pub.has_value(), "Could not prepare recovery publication");
@@ -2068,7 +2063,7 @@ void qualifyPublicationRecoveryAndRollback(const QDir &scratch)
         const auto observed = TagReader().readObserved(item.publication.path(), item.publication.preparedFile().signature, track, meta);
         require(observed && observed == verified, "Could not read tags for core-conflict fixture");
         const auto encoded = MetadataBlob::encode(meta);
-        track.fullMetadataBlob = toQBytes(encoded.data);
+        track.fullMetadataBlob = encoded.data;
         track.fullMetadataRawSize = encoded.rawSize;
         const auto content = d::binding::FileContentProof::readVerified(mediaDir.path().toStdString(),
             "core-conflict.flac", *observed, track, rawToHex(item.publication.outputDigest()));
@@ -2172,7 +2167,7 @@ void qualifyPublicationRecoveryAndRollback(const QDir &scratch)
         const auto observed = TagReader().readObserved(item.publication.path(), item.publication.preparedFile().signature, track, meta);
         require(observed && observed == verified, "Could not read tags for reorg fixture");
         const auto encoded = MetadataBlob::encode(meta);
-        track.fullMetadataBlob = toQBytes(encoded.data);
+        track.fullMetadataBlob = encoded.data;
         track.fullMetadataRawSize = encoded.rawSize;
         const auto staleContent = d::binding::FileContentProof::readVerified(reorgRootPath.toStdString(),
             "album/reorg.flac", *observed, track, rawToHex(item.publication.outputDigest()));
@@ -2742,7 +2737,7 @@ int qualifyRatingIntents()
         const auto foreignCore = take(d::CorePath::checked(foreign.profile(), generation));
         const auto denied = take(take(d::CoreStore::open(foreignCore)).ratingIntents(set.id));
         require(std::ranges::count_if(denied, [](const auto &row) { return row.target.state == State::Stale; }) == 2
-            && !scanner::prepareCoreRatingMirror(foreignCore, firstIntent, attemptFirst, stageRoot),
+            && !scanner::prepareCoreRatingMirror(foreignCore, firstIntent, attemptFirst, stageRoot.toStdString()),
             "Copying a local database rearmed live-installation jobs");
         require(qputenv("MUZAITEN_STATE_ROOT", originalRoot), "Could not reselect the original synthetic profile");
     }
@@ -2757,7 +2752,7 @@ int qualifyRatingIntents()
             && secondPage.front().target.id > firstPage.front().target.id,
             "Pending queue pagination did not return distinct claims in order");
     }
-    auto prepared = scanner::prepareCoreRatingMirror(core, firstIntent, attemptFirst, stageRoot);
+    auto prepared = scanner::prepareCoreRatingMirror(core, firstIntent, attemptFirst, stageRoot.toStdString());
     require(prepared && prepared->prepared().file.fields.rating == std::vector<std::string>{"87"}
         && prepared->claim().witness == a.capture.witness && prepared->before().nativePath == first.toStdString(),
         "Intact live installation could not prepare its restarted claim");
@@ -2772,7 +2767,7 @@ int qualifyRatingIntents()
     const auto changedCtime = scanPathWitness(second.toStdString());
     require(changedCtime && changedCtime->signature == b.capture.witness->signature
         && changedCtime->device == b.capture.witness->device && changedCtime->inode == b.capture.witness->inode
-        && changedCtime != b.capture.witness && !scanner::prepareCoreRatingMirror(core, secondIntent, attemptSecond, stageRoot),
+        && changedCtime != b.capture.witness && !scanner::prepareCoreRatingMirror(core, secondIntent, attemptSecond, stageRoot.toStdString()),
         "A changed ctime on the same inode retained rating authorization");
 
     const auto replacement = scratch.filePath(u"replacement.flac"_s);
@@ -2780,7 +2775,7 @@ int qualifyRatingIntents()
     stamp(replacement, 519394100);
     require(QFile::remove(second) && QFile::rename(replacement, second), "Failed to substitute synthetic source");
     require(scanPathWitness(second.toStdString())->signature == b.capture.witness->signature
-        && !scanner::prepareCoreRatingMirror(core, secondIntent, attemptSecond, stageRoot),
+        && !scanner::prepareCoreRatingMirror(core, secondIntent, attemptSecond, stageRoot.toStdString()),
         "A byte-identical replacement at the old size and mtime retained rating authorization");
     write(*owner, "rating-unrelated-frontier", {file(id("file"))});
     require(scanner::checkCoreRatingStage(core, *stage).has_value(),
@@ -2810,7 +2805,7 @@ int qualifyRatingIntents()
     const auto clearView = prior(selection.recording);
     require(clearView.heads.size() == 1 && clearView.heads.front().state == d::PersonalState::Cleared
         && !scanner::checkCoreRatingStage(core, *stage)
-        && !scanner::prepareCoreRatingMirror(core, firstIntent, attemptFirst, stageRoot),
+        && !scanner::prepareCoreRatingMirror(core, firstIntent, attemptFirst, stageRoot.toStdString()),
         "Clear did not make the old prepared stage and claim obsolete");
     stage.reset();
     require(QDir(stageRoot).entryList(QDir::Dirs | QDir::NoDotAndDotDot).empty(), "Disposed stage was retained");
@@ -2826,11 +2821,11 @@ int qualifyRatingIntents()
     const auto oldToken = id("edit"), newToken = id("edit");
     take(claim(zeroTarget->id, oldToken));
     take(claim(zeroTarget->id, newToken, oldToken));
-    require(!scanner::prepareCoreRatingMirror(core, zeroTarget->id, oldToken, stageRoot),
+    require(!scanner::prepareCoreRatingMirror(core, zeroTarget->id, oldToken, stageRoot.toStdString()),
         "Retry did not release the original claim token");
     take(submit<d::CoreCommandOutcome>(*owner,
         d::CoreCommand{id("edit"), d::ChangeRatingIntent{Action::Cancel, zeroTarget->id, newToken}, {}}));
-    require(!scanner::prepareCoreRatingMirror(core, zeroTarget->id, newToken, stageRoot), "Cancel retained claim authority");
+    require(!scanner::prepareCoreRatingMirror(core, zeroTarget->id, newToken, stageRoot.toStdString()), "Cancel retained claim authority");
 
     const auto forwardedEdit = id("edit");
     write(*owner, "forwarded-original-rating-key", {record(m::RecordKind::Annotation, id("annotation"),
@@ -2856,7 +2851,7 @@ int qualifyRatingIntents()
     const auto withdrawn = id("link");
     write(*owner, "rating-split", {link(withdrawn, origin, a.capture.recording, "same-as", b.capture.recording,
         "retracted", sameAs)});
-    require(!scanner::prepareCoreRatingMirror(core, beforeSplit->id, splitClaim, stageRoot)
+    require(!scanner::prepareCoreRatingMirror(core, beforeSplit->id, splitClaim, stageRoot.toStdString())
         && activeScore(selection.recording) == 35 && activeScore(b.capture.recording) == 35
         && take(submit<d::CoreCommandOutcome>(*owner, another)).revisions == anotherResult.revisions,
         "Split did not fence the prior stage while preserving original authored revisions");
@@ -2925,7 +2920,7 @@ int qualifyRatingIntents()
         });
         require(QTest::qWaitFor([&] { return splitTrack.has_value() && splitTrack->localFile.has_value(); }, 8000),
             "Split-alias track selection did not arrive");
-        splitTrack->localCatalogue.emplace().recording = QString::fromStdString(displayedAlias);
+        splitTrack->localCatalogue.emplace().recording = displayedAlias;
 
         std::optional<RatingEditAck> splitAck;
         std::optional<QString> splitError;
@@ -2974,8 +2969,8 @@ int qualifyRatingIntents()
                 app.ratingSyncService()->syncAll();
                 app.ratingSyncService()->schedulePending();
                 app.ratingSyncService()->applyAlbumRating(u"Synthetic artist"_s, u"Same Title"_s, 100);
-                return !app.database()->trackRatingSnapshot(first).hasUserRating
-                    && app.database()->tracksWithPendingRatingWrites().isEmpty()
+                return !app.database()->trackRatingSnapshot(first.toStdString()).hasUserRating
+                    && app.database()->tracksWithPendingRatingWrites().empty()
                     && app.listenHistory() == nullptr
                     && app.listenHistoryPath().isEmpty();
             }, std::move(reply));
@@ -3243,7 +3238,7 @@ void useRatingReview(ScanRuntime &runtime, const QString &file, const QString &a
         }
         const auto describe = [](const Track &track) {
             if (!track.localFile) return std::string("no local file");
-            return track.localFile->id.toStdString() + " version " + std::to_string(track.localFile->placementVersion);
+            return track.localFile->id + " version " + std::to_string(track.localFile->placementVersion);
         };
         if (!anchor.isEmpty()) {
             std::optional<Track> current;
@@ -3318,7 +3313,7 @@ void captureForPublication(d::DomainCoordinator &owner, const d::CorePath &path,
     require(TagReader{}.readObserved(target.toStdString(), witness.signature, track, full) == witness,
         "Could not capture changed tags");
     const auto archive = MetadataBlob::encode(full);
-    track.fullMetadataBlob = toQBytes(archive.data);
+    track.fullMetadataBlob = archive.data;
     track.fullMetadataRawSize = archive.rawSize;
     take(submit<d::CoreCommandOutcome>(owner, d::CoreCommand{id("edit"),
         d::CompleteFileCapture{{*scan.fileScan, relative, updated.filePlacements.front(), witness.signature},
@@ -3731,30 +3726,35 @@ int retainedAnalysis(const QString &path)
     QElapsedTimer timer;
     timer.start();
     const RadioWorkerStores worker({stores.library(false),
-        QString::fromStdString(stores.features(false)), {}, true, stores.selectedHistory()});
-    require(worker.isOpen(), worker.error().toStdString());
+        stores.features(false), {}, true, stores.selectedHistory()});
+    require(worker.isOpen(), worker.error());
     const auto sources = worker.sources();
     TrackScorer::Candidate candidate;
-    candidate.path = path;
+    candidate.path = path.toStdString();
     sources.attachFeatures(candidate);
-    const auto neighbors = sources.neighborCandidatePaths({path});
+    const auto neighbors = sources.neighborCandidatePaths({candidate.path});
     const auto embeddings = sources.embeddingsForSession({}, {candidate});
     const auto *analysis = sources.features();
     QJsonArray vector, matches;
     bool acceptedOutsideTopK = false;
-    for (const auto value : embeddings.value(candidate.contentGroupId)) vector.append(value);
+    if (const auto it = embeddings.find(candidate.contentGroupId); it != embeddings.end()) {
+        for (const auto value : it->second) vector.append(value);
+    }
     if (analysis) {
         for (const auto &[group, cosine] : analysis->neighborsOfGroup(candidate.contentGroupId, 100))
-            matches.append(QJsonArray{group, cosine});
-        acceptedOutsideTopK = !analysis->neighborsOfGroup(candidate.contentGroupId, 101).isEmpty();
+            matches.append(QJsonArray{static_cast<qint64>(group), cosine});
+        acceptedOutsideTopK = !analysis->neighborsOfGroup(candidate.contentGroupId, 101).empty();
     }
     struct rusage usage {};
     getrusage(RUSAGE_SELF, &usage);
     const auto model = analysis ? analysis->activeSemanticGeneration() : FeatureStore::SemanticGeneration{};
-    const QJsonObject result{{"group", candidate.contentGroupId}, {"energy", candidate.energy},
+    QJsonArray neighborPathsJson;
+    for (const auto &np : neighbors) neighborPathsJson.append(QString::fromStdString(np));
+    const QJsonObject result{{"group", static_cast<qint64>(candidate.contentGroupId)}, {"energy", candidate.energy},
         {"tempo", candidate.tempoBpm}, {"vector", vector}, {"neighbors", matches},
-        {"neighborPaths", QJsonArray::fromStringList(neighbors)}, {"checkpoint", model.checkpointSha256},
-        {"capability", model.capability}, {"model", model.model}, {"featureRevision", model.featureRevision},
+        {"neighborPaths", neighborPathsJson}, {"checkpoint", QString::fromStdString(model.checkpointSha256)},
+        {"capability", QString::fromStdString(model.capability)}, {"model", QString::fromStdString(model.model)},
+        {"featureRevision", QString::fromStdString(model.featureRevision)},
         {"dimension", model.vectorDimension}, {"acceptedOutsideTopK", acceptedOutsideTopK},
         {"elapsedMs", static_cast<double>(timer.nsecsElapsed()) / 1.0e6}, {"peakRssKiB", qint64(usage.ru_maxrss)}};
     std::cout << QJsonDocument(result).toJson(QJsonDocument::Compact).toStdString() << '\n';
@@ -3764,7 +3764,7 @@ int retainedAnalysis(const QString &path)
 int holdAnalysisWriter()
 {
     const auto stores = StoreGeneration::process();
-    QLockFile lock(FeatureStoreLock::lockPath(QString::fromStdString(stores.features(false))));
+    QLockFile lock(QString::fromStdString(FeatureStoreLock::lockPath(stores.features(false))));
     require(lock.tryLock(0), "The fixture could not acquire the analyzer writer lock");
     std::cout << "locked" << std::endl;
     std::string response;
@@ -4123,7 +4123,7 @@ void setting(ScanRuntime &runtime, QString key, QString value)
 {
     const auto outcome = await<Async::Result<bool>>([&](auto reply) {
         runtime.caller.queryValue(runtime.caller.aliveToken(), [key, value](AppCore &core) {
-            return core.database()->setSetting(key, value);
+            return core.database()->setSetting(key.toStdString(), value.toStdString());
         }, std::move(reply));
     });
     require(outcome.ok() && *outcome.value, "Could not configure the selected scanner binding rule");
@@ -4338,9 +4338,9 @@ void qualifyRestoration(const StoreGeneration &profile, const QDir &scratch, con
         const auto witness = scanPathWitness(QFile::encodeName(target).toStdString());
         require(witness.has_value(), "Restored fixture witness missing");
         Track bare;
-        bare.path = target;
+        bare.path = target.toStdString();
         bare.localFile = LocalFileIdentity{
-            QString::fromStdString(restoredPresent.placement.handle.file), restoredPresent.placement.handle.version, *witness};
+            restoredPresent.placement.handle.file, restoredPresent.placement.handle.version, *witness};
         std::optional<bool> flushed;
         restored.caller.post([bare, &restored, &flushed](AppCore &app) {
             app.player()->resetQueue({bare}, 0);
@@ -4881,7 +4881,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
             const auto readWitness = TagReader().readObserved(filePath.toStdString(), liveWitness->signature, track, meta);
             require(readWitness && readWitness == liveWitness, "Could not read tags in scanner race");
             const auto encoded = MetadataBlob::encode(meta);
-            track.fullMetadataBlob = toQBytes(encoded.data);
+            track.fullMetadataBlob = encoded.data;
             track.fullMetadataRawSize = encoded.rawSize;
             std::shared_ptr<const d::binding::FileContentProof> proof;
             if (withProof) {
@@ -4929,7 +4929,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 const auto attemptId = id("edit");
                 take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptId,
                     d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
-                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot);
+                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot.toStdString());
                 require(stage.has_value(), "Could not prepare scanner-race rating mirror");
                 auto pub = scanner::RatingFilePublication::prepare(*stage);
                 require(pub.has_value(), "Could not prepare scanner-race publication");
@@ -5021,7 +5021,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 const auto attemptId = id("edit");
                 take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptId,
                     d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
-                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot);
+                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot.toStdString());
                 require(stage.has_value(), "Could not prepare bounce rating mirror");
                 auto pub = scanner::RatingFilePublication::prepare(*stage);
                 require(pub.has_value(), "Could not prepare bounce publication");
@@ -5153,7 +5153,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     const auto attemptId = id("edit");
                     take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptId,
                         d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
-                    auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot);
+                    auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot.toStdString());
                     require(stage.has_value(), "Could not prepare plain-bounce rating mirror");
                     auto pub = scanner::RatingFilePublication::prepare(*stage);
                     require(pub.has_value(), "Could not prepare plain-bounce publication");
@@ -5283,7 +5283,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 attemptId = id("edit");
                 take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptId,
                     d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
-                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot);
+                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot.toStdString());
                 require(stage.has_value(), "Could not prepare independent-retraction fixture");
                 auto pub = scanner::RatingFilePublication::prepare(*stage);
                 require(pub.has_value(), "Could not prepare independent-retraction publication");
@@ -5355,7 +5355,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 attemptId = id("edit");
                 take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptId,
                     d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
-                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot);
+                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot.toStdString());
                 require(stage.has_value(), "Could not prepare same-millisecond retraction fixture");
                 auto pub = scanner::RatingFilePublication::prepare(*stage);
                 require(pub.has_value(), "Could not prepare same-millisecond retraction publication");
@@ -5482,7 +5482,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 attemptId = id("edit");
                 take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptId,
                     d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
-                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot);
+                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot.toStdString());
                 require(stage.has_value(), "Could not prepare plays-recording retarget fixture");
                 auto pub = scanner::RatingFilePublication::prepare(*stage);
                 require(pub.has_value(), "Could not prepare plays-recording retarget publication");
@@ -5645,7 +5645,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 const auto attemptId = id("edit");
                 take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptId,
                     d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
-                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot);
+                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot.toStdString());
                 require(stage.has_value(), "Could not prepare unavailable-root rating mirror");
                 auto pub = scanner::RatingFilePublication::prepare(*stage);
                 require(pub.has_value(), "Could not prepare unavailable-root publication");
@@ -5751,7 +5751,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 const auto attemptA = id("edit");
                 take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptA,
                     d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentA, {}}, {}}));
-                auto stage = scanner::prepareCoreRatingMirror(corePath, intentA, attemptA, stageRoot);
+                auto stage = scanner::prepareCoreRatingMirror(corePath, intentA, attemptA, stageRoot.toStdString());
                 require(stage.has_value(), "Could not prepare cross-root A mirror");
                 auto pub = scanner::RatingFilePublication::prepare(*stage);
                 require(pub.has_value(), "Could not prepare cross-root A publication");
@@ -5822,7 +5822,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 blockedAttemptA = id("edit");
                 take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{blockedAttemptA,
                     d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, blockedIntentA, {}}, {}}));
-                auto stage = scanner::prepareCoreRatingMirror(corePath, blockedIntentA, blockedAttemptA, stageRoot);
+                auto stage = scanner::prepareCoreRatingMirror(corePath, blockedIntentA, blockedAttemptA, stageRoot.toStdString());
                 require(stage.has_value(), "Could not prepare retracted cross-root A mirror");
                 auto pub = scanner::RatingFilePublication::prepare(*stage);
                 require(pub.has_value(), "Could not prepare retracted cross-root A publication");
@@ -5918,7 +5918,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 attemptId = id("edit");
                 take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptId,
                     d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
-                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot);
+                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot.toStdString());
                 require(stage.has_value(), "Could not prepare competing file-of mirror");
                 auto pub = scanner::RatingFilePublication::prepare(*stage);
                 require(pub.has_value(), "Could not prepare competing file-of publication");
@@ -6068,7 +6068,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 fenceAttempt = id("edit");
                 take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{fenceAttempt,
                     d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, fenceIntent, {}}, {}}));
-                auto stage = scanner::prepareCoreRatingMirror(corePath, fenceIntent, fenceAttempt, stageRoot);
+                auto stage = scanner::prepareCoreRatingMirror(corePath, fenceIntent, fenceAttempt, stageRoot.toStdString());
                 require(stage.has_value(), "Could not prepare track-alias fence fixture");
                 auto pub = scanner::RatingFilePublication::prepare(*stage);
                 require(pub.has_value(), "Could not prepare track-alias fence publication");
@@ -6161,7 +6161,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 const auto attemptId = id("edit");
                 take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptId,
                     d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
-                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot);
+                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot.toStdString());
                 require(stage.has_value(), "Could not prepare rebound-disc-restore rating mirror");
                 auto pub = scanner::RatingFilePublication::prepare(*stage);
                 require(pub.has_value(), "Could not prepare rebound-disc-restore publication");
@@ -6284,7 +6284,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 attemptId = id("edit");
                 take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptId,
                     d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
-                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot);
+                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot.toStdString());
                 require(stage.has_value(), "Could not prepare contested-interim rating mirror");
                 auto pub = scanner::RatingFilePublication::prepare(*stage);
                 require(pub.has_value(), "Could not prepare contested-interim publication");
@@ -6448,7 +6448,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 const auto attemptId = id("edit");
                 take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptId,
                     d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
-                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot);
+                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot.toStdString());
                 require(stage.has_value(), "Could not prepare multidisc-bounce rating mirror");
                 auto pub = scanner::RatingFilePublication::prepare(*stage);
                 require(pub.has_value(), "Could not prepare multidisc-bounce publication");
@@ -6640,7 +6640,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     attemptOut = id("edit");
                     take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptOut,
                         d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
-                    auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptOut, stageRoot);
+                    auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptOut, stageRoot.toStdString());
                     require(stage.has_value(), "Could not prepare matching no-op mirror");
                     auto pub = scanner::RatingFilePublication::prepare(*stage);
                     require(pub.has_value() && pub->originalBackupPath().empty(),
@@ -6776,7 +6776,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     attemptId = id("edit");
                     take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptId,
                         d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
-                    auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot);
+                    auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot.toStdString());
                     require(stage.has_value(), "Could not prepare contested-retracted rating mirror");
                     auto pub = scanner::RatingFilePublication::prepare(*stage);
                     require(pub.has_value(), "Could not prepare contested-retracted publication");
@@ -6916,7 +6916,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     attemptOut = id("edit");
                     take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptOut,
                         d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
-                    auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptOut, stageRoot);
+                    auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptOut, stageRoot.toStdString());
                     require(stage.has_value(), "Could not prepare offline no-op mirror");
                     auto pub = scanner::RatingFilePublication::prepare(*stage);
                     require(pub.has_value() && pub->originalBackupPath().empty(),
@@ -6941,7 +6941,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 const auto pubAttempt = id("edit");
                 take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{pubAttempt,
                     d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, publishedIntent, {}}, {}}));
-                auto stage = scanner::prepareCoreRatingMirror(corePath, publishedIntent, pubAttempt, stageRoot);
+                auto stage = scanner::prepareCoreRatingMirror(corePath, publishedIntent, pubAttempt, stageRoot.toStdString());
                 require(stage.has_value(), "Could not prepare offline Published mirror");
                 auto pub = scanner::RatingFilePublication::prepare(*stage);
                 require(pub.has_value(), "Could not prepare offline Published publication");
@@ -7088,7 +7088,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     attemptOut = id("edit");
                     take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptOut,
                         d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
-                    auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptOut, stageRoot);
+                    auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptOut, stageRoot.toStdString());
                     require(stage.has_value(), "Could not prepare silent-offline no-op mirror");
                     auto pub = scanner::RatingFilePublication::prepare(*stage);
                     require(pub.has_value() && !pub->hasStage(), "Expected no-op manifest for silent-offline test");
@@ -7104,7 +7104,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     attemptOut = id("edit");
                     take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptOut,
                         d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
-                    auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptOut, stageRoot);
+                    auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptOut, stageRoot.toStdString());
                     require(stage.has_value(), "Could not prepare silent-offline published mirror");
                     auto pub = scanner::RatingFilePublication::prepare(*stage);
                     require(pub.has_value() && pub->hasStage(), "Expected staged manifest for silent-offline test");
@@ -7337,7 +7337,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                         const auto attemptId = id("edit");
                         take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptId,
                             d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
-                        auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot);
+                        auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot.toStdString());
                         require(stage.has_value(), "Could not prepare changed-root control mirror");
                         auto pub = scanner::RatingFilePublication::prepare(*stage);
                         require(pub.has_value() && pub->hasStage(), "Expected staged manifest for changed-root control");
@@ -7410,7 +7410,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                         attemptOut = id("edit");
                         take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptOut,
                             d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
-                        auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptOut, stageRoot);
+                        auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptOut, stageRoot.toStdString());
                         require(stage.has_value(), "Could not prepare nested unmounted no-op mirror");
                         auto pub = scanner::RatingFilePublication::prepare(*stage);
                         require(pub.has_value() && !pub->hasStage(), "Expected no-op manifest for nested unmounted test");
@@ -7426,7 +7426,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                         attemptOut = id("edit");
                         take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptOut,
                             d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
-                        auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptOut, stageRoot);
+                        auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptOut, stageRoot.toStdString());
                         require(stage.has_value(), "Could not prepare nested unmounted published mirror");
                         auto pub = scanner::RatingFilePublication::prepare(*stage);
                         require(pub.has_value() && pub->hasStage(), "Expected staged manifest for nested unmounted test");
@@ -7513,8 +7513,8 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
             const auto runDirectCoreScan = [&](d::DomainCoordinator &writer, const QString &rootDir,
                 bool forceFull, const std::function<void()> &onEnumerating = {},
                 const std::function<void()> &onPlacementsReady = {}) -> QString {
-                Database cfg(u"direct-core-scan-"_s + QString::fromStdString(id("cfg")));
-                require(cfg.open(area + u"/"_s + QString::fromStdString(id("cfg")) + u".sqlite"_s),
+                Database cfg("direct-core-scan-" + id("cfg"));
+                require(cfg.open(area.toStdString() + "/" + id("cfg") + ".sqlite"),
                     "Could not open CoreScanStore configuration database");
                 CoreScanStore store(corePath, cfg);
                 store.bind(writer);
@@ -7527,7 +7527,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 options.forceFullRescan = forceFull;
                 options.delivery = delivery;
 
-                auto pipeline = std::make_unique<ScanPipeline>(rootDir, 0, QHash<QString, TrackFingerprint>{}, options);
+                auto pipeline = std::make_unique<ScanPipeline>(rootDir.toStdString(), 0, std::unordered_map<std::string, TrackFingerprint>{}, options);
 
                 QString scanFailure;
                 QString incompleteReason;
@@ -7555,33 +7555,33 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                             }
                         });
                 }
-                const auto run = store.attach(pipeline.get(), ScanStore::Kind::Directory, rootDir, 0, delivery);
-                store.failed.connect(ctxTok, [&](quint64, const QString &err) {
-                    if (scanFailure.isEmpty()) scanFailure = err;
+                const auto run = store.attach(pipeline.get(), ScanStore::Kind::Directory, rootDir.toStdString(), 0, delivery);
+                store.failed.connect(ctxTok, [&](std::uint64_t, const std::string &err) {
+                    if (scanFailure.isEmpty()) scanFailure = QString::fromStdString(err);
                 });
-                pipeline->fingerprintsUnavailable.connect(ctxTok, [&, ownerLoop, ctxTok](const QString &err) {
+                pipeline->fingerprintsUnavailable.connect(ctxTok, [&, ownerLoop, ctxTok](const std::string &err) {
                     muzaiten::native::postGuarded(*ownerLoop, ctxTok, [&, err]() {
-                        if (scanFailure.isEmpty()) scanFailure = err;
+                        if (scanFailure.isEmpty()) scanFailure = QString::fromStdString(err);
                     });
                 });
                 pipeline->enumerationIncomplete.connect(ctxTok,
-                    [&, ownerLoop, ctxTok](const QString &reason, bool unavail) {
+                    [&, ownerLoop, ctxTok](const std::string &reason, bool unavail) {
                         muzaiten::native::postGuarded(*ownerLoop, ctxTok, [&, reason, unavail]() {
-                            incompleteReason = reason;
+                            incompleteReason = QString::fromStdString(reason);
                             rootUnavailable = unavail;
                         });
                     });
                 if (onEnumerating) {
                     pipeline->progress.connect(ctxTok,
-                        [&, ran = false](qint64, qint64, qint64, const QString &phase) mutable {
-                            if (!ran && phase == u"enumerating"_s) {
+                        [&, ran = false](std::int64_t, std::int64_t, std::int64_t, const std::string &phase) mutable {
+                            if (!ran && phase == "enumerating") {
                                 ran = true;
                                 invokeSyncOnOwner([&] { onEnumerating(); });
                             }
                         });
                 }
                 pipeline->finished.connect(ctxTok,
-                    [&, ownerLoop, ctxTok](qint64, qint64, qint64, bool canceled) {
+                    [&, ownerLoop, ctxTok](std::int64_t, std::int64_t, std::int64_t, bool canceled) {
                         muzaiten::native::postGuarded(*ownerLoop, ctxTok, [&, canceled]() {
                             store.whenCommitted([&] {
                                 const bool stopped = canceled || delivery->state().closed;
@@ -7590,8 +7590,8 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                                     if (incompleteReason.isEmpty()) availability = ScanRootAvailability::Available;
                                     else if (rootUnavailable) availability = ScanRootAvailability::Unavailable;
                                 }
-                                store.stampRoot(run, !scanFailure.isEmpty() ? scanFailure
-                                    : stopped ? u"Canceled"_s : incompleteReason, availability);
+                                store.stampRoot(run, (!scanFailure.isEmpty() ? scanFailure
+                                    : stopped ? u"Canceled"_s : incompleteReason).toStdString(), availability);
                                 store.whenCommitted([&] {
                                     done = true;
                                     loop.quit();
@@ -7624,7 +7624,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     matchAttempt = id("edit");
                     take(submit<d::CoreCommandOutcome>(writer, d::CoreCommand{matchAttempt,
                         d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, mId, {}}, {}}));
-                    auto mStage = scanner::prepareCoreRatingMirror(corePath, mId, matchAttempt, stageRoot);
+                    auto mStage = scanner::prepareCoreRatingMirror(corePath, mId, matchAttempt, stageRoot.toStdString());
                     require(mStage.has_value(), "Could not prepare replacement-root no-op mirror");
                     auto mPub = scanner::RatingFilePublication::prepare(*mStage);
                     require(mPub.has_value() && !mPub->hasStage(), "Expected no-op manifest for replacement-root test");
@@ -7638,7 +7638,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     pubAttempt = id("edit");
                     take(submit<d::CoreCommandOutcome>(writer, d::CoreCommand{pubAttempt,
                         d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, pId, {}}, {}}));
-                    auto pStage = scanner::prepareCoreRatingMirror(corePath, pId, pubAttempt, stageRoot);
+                    auto pStage = scanner::prepareCoreRatingMirror(corePath, pId, pubAttempt, stageRoot.toStdString());
                     require(pStage.has_value(), "Could not prepare replacement-root published mirror");
                     auto pPub = scanner::RatingFilePublication::prepare(*pStage);
                     require(pPub.has_value() && pPub->hasStage(), "Expected staged manifest for replacement-root test");
@@ -7852,7 +7852,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     const auto raceAttempt = id("edit");
                     take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{raceAttempt,
                         d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, raceIntent, {}}, {}}));
-                    auto stage = scanner::prepareCoreRatingMirror(corePath, raceIntent, raceAttempt, stageRoot);
+                    auto stage = scanner::prepareCoreRatingMirror(corePath, raceIntent, raceAttempt, stageRoot.toStdString());
                     require(stage.has_value(), "Could not prepare remount-scan-race mirror");
                     auto pub = scanner::RatingFilePublication::prepare(*stage);
                     require(pub.has_value() && pub->hasStage(), "Expected staged manifest for remount-scan-race");
@@ -7870,7 +7870,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                         publishedTrack, publishedMeta);
                     require(observed.has_value(), "Could not read published remount-scan-race file");
                     const auto encoded = MetadataBlob::encode(publishedMeta);
-                    publishedTrack.fullMetadataBlob = toQBytes(encoded.data);
+                    publishedTrack.fullMetadataBlob = encoded.data;
                     publishedTrack.fullMetadataRawSize = encoded.rawSize;
                     const auto proofContent = d::binding::FileContentProof::readVerified(
                         raceRoot.toStdString(), "track.flac", *observed, publishedTrack,
@@ -7934,7 +7934,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                         const auto attempt = id("edit");
                         take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attempt,
                             d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, trialIntent, {}}, {}}));
-                        auto stage = scanner::prepareCoreRatingMirror(corePath, trialIntent, attempt, stageRoot);
+                        auto stage = scanner::prepareCoreRatingMirror(corePath, trialIntent, attempt, stageRoot.toStdString());
                         require(stage.has_value(), "Could not prepare remount trial mirror");
                         auto pub = scanner::RatingFilePublication::prepare(*stage);
                         require(pub.has_value() && pub->hasStage(), "Expected staged manifest for remount trial");
@@ -8042,7 +8042,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     fsMatchAttempt = id("edit");
                     take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{fsMatchAttempt,
                         d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, fsMatchIntent, {}}, {}}));
-                    auto mStage = scanner::prepareCoreRatingMirror(corePath, fsMatchIntent, fsMatchAttempt, stageRoot);
+                    auto mStage = scanner::prepareCoreRatingMirror(corePath, fsMatchIntent, fsMatchAttempt, stageRoot.toStdString());
                     require(mStage.has_value(), "Could not prepare failed-sibling 85 mirror");
                     auto mPub = scanner::RatingFilePublication::prepare(*mStage);
                     require(mPub.has_value() && !mPub->hasStage(), "Expected no-op manifest for failed-sibling 85");
@@ -8056,7 +8056,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     fsPubAttempt = id("edit");
                     take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{fsPubAttempt,
                         d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, fsPubIntent, {}}, {}}));
-                    auto pStage = scanner::prepareCoreRatingMirror(corePath, fsPubIntent, fsPubAttempt, stageRoot);
+                    auto pStage = scanner::prepareCoreRatingMirror(corePath, fsPubIntent, fsPubAttempt, stageRoot.toStdString());
                     require(pStage.has_value(), "Could not prepare failed-sibling 87 mirror");
                     auto pPub = scanner::RatingFilePublication::prepare(*pStage);
                     require(pPub.has_value() && pPub->hasStage(), "Expected staged manifest for failed-sibling 87");
@@ -8222,7 +8222,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     largeMatchAttempt = id("edit");
                     take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{largeMatchAttempt,
                         d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, largeMatchIntent, {}}, {}}));
-                    auto mStage = scanner::prepareCoreRatingMirror(corePath, largeMatchIntent, largeMatchAttempt, stageRoot);
+                    auto mStage = scanner::prepareCoreRatingMirror(corePath, largeMatchIntent, largeMatchAttempt, stageRoot.toStdString());
                     require(mStage.has_value(), "Could not prepare large-FLAC 85 mirror");
                     auto mPub = scanner::RatingFilePublication::prepare(*mStage);
                     require(mPub.has_value() && !mPub->hasStage(), "Expected no-op manifest for large-FLAC 85");
@@ -8236,7 +8236,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     largePubAttempt = id("edit");
                     take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{largePubAttempt,
                         d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, largePubIntent, {}}, {}}));
-                    auto pStage = scanner::prepareCoreRatingMirror(corePath, largePubIntent, largePubAttempt, stageRoot);
+                    auto pStage = scanner::prepareCoreRatingMirror(corePath, largePubIntent, largePubAttempt, stageRoot.toStdString());
                     require(pStage.has_value(), "Could not prepare large-FLAC 87 mirror");
                     auto pPub = scanner::RatingFilePublication::prepare(*pStage);
                     require(pPub.has_value() && pPub->hasStage(), "Expected staged manifest for large-FLAC 87");
@@ -8394,7 +8394,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     attemptOut = id("edit");
                     take(submit<d::CoreCommandOutcome>(writer, d::CoreCommand{attemptOut,
                         d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
-                    auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptOut, stageRoot);
+                    auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptOut, stageRoot.toStdString());
                     require(stage.has_value(), "Could not prepare placement-retry mirror");
                     auto pub = scanner::RatingFilePublication::prepare(*stage);
                     require(pub.has_value() && pub->hasStage(), "Expected staged manifest for placement-retry test");
@@ -8409,7 +8409,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                         publishedTrack, publishedMeta);
                     require(observed.has_value(), "Could not read published placement-retry file");
                     const auto encoded = MetadataBlob::encode(publishedMeta);
-                    publishedTrack.fullMetadataBlob = toQBytes(encoded.data);
+                    publishedTrack.fullMetadataBlob = encoded.data;
                     publishedTrack.fullMetadataRawSize = encoded.rawSize;
                     const auto proofContent = d::binding::FileContentProof::readVerified(
                         rootDir.toStdString(), "track.flac", *observed, publishedTrack,
@@ -8824,7 +8824,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     stubMatchAttempt = id("edit");
                     take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{stubMatchAttempt,
                         d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, stubMatchIntent, {}}, {}}));
-                    auto mStage = scanner::prepareCoreRatingMirror(corePath, stubMatchIntent, stubMatchAttempt, stageRoot);
+                    auto mStage = scanner::prepareCoreRatingMirror(corePath, stubMatchIntent, stubMatchAttempt, stageRoot.toStdString());
                     require(mStage.has_value(), "Could not prepare unreadable-audio-stub 85 mirror");
                     auto mPub = scanner::RatingFilePublication::prepare(*mStage);
                     require(mPub.has_value() && !mPub->hasStage(), "Expected no-op manifest for unreadable-audio-stub 85");
@@ -8838,7 +8838,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     stubPubAttempt = id("edit");
                     take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{stubPubAttempt,
                         d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, stubPubIntent, {}}, {}}));
-                    auto pStage = scanner::prepareCoreRatingMirror(corePath, stubPubIntent, stubPubAttempt, stageRoot);
+                    auto pStage = scanner::prepareCoreRatingMirror(corePath, stubPubIntent, stubPubAttempt, stageRoot.toStdString());
                     require(pStage.has_value(), "Could not prepare unreadable-audio-stub 87 mirror");
                     auto pPub = scanner::RatingFilePublication::prepare(*pStage);
                     require(pPub.has_value() && pPub->hasStage(), "Expected staged manifest for unreadable-audio-stub 87");
@@ -9166,7 +9166,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     mAttempt = id("edit");
                     take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{mAttempt,
                         d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, vrMatchIntent, {}}, {}}));
-                    auto mStage = scanner::prepareCoreRatingMirror(corePath, vrMatchIntent, mAttempt, stageRoot);
+                    auto mStage = scanner::prepareCoreRatingMirror(corePath, vrMatchIntent, mAttempt, stageRoot.toStdString());
                     require(mStage.has_value(), "Could not prepare valid-repl 85 mirror");
                     auto mPub = scanner::RatingFilePublication::prepare(*mStage);
                     require(mPub.has_value() && !mPub->hasStage(), "Expected no-op manifest for valid-repl 85");
@@ -9180,7 +9180,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     pAttempt = id("edit");
                     take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{pAttempt,
                         d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, vrPubIntent, {}}, {}}));
-                    auto pStage = scanner::prepareCoreRatingMirror(corePath, vrPubIntent, pAttempt, stageRoot);
+                    auto pStage = scanner::prepareCoreRatingMirror(corePath, vrPubIntent, pAttempt, stageRoot.toStdString());
                     require(pStage.has_value(), "Could not prepare valid-repl 87 mirror");
                     auto pPub = scanner::RatingFilePublication::prepare(*pStage);
                     require(pPub.has_value() && pPub->hasStage(), "Expected staged manifest for valid-repl 87");
@@ -9381,7 +9381,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                         const auto pAttempt = id("edit");
                         take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{pAttempt,
                             d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, artPubIntent, {}}, {}}));
-                        auto pStage = scanner::prepareCoreRatingMirror(corePath, artPubIntent, pAttempt, stageRoot);
+                        auto pStage = scanner::prepareCoreRatingMirror(corePath, artPubIntent, pAttempt, stageRoot.toStdString());
                         require(pStage.has_value(), "Could not prepare 87 rating mirror for > 9.5 MiB artwork FLAC");
                         auto pPub = scanner::RatingFilePublication::prepare(*pStage);
                         require(pPub.has_value() && pPub->hasStage(),
@@ -9547,7 +9547,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                         const auto pAttempt = id("edit");
                         take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{pAttempt,
                             d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, opusPubIntent, {}}, {}}));
-                        auto pStage = scanner::prepareCoreRatingMirror(corePath, opusPubIntent, pAttempt, stageRoot);
+                        auto pStage = scanner::prepareCoreRatingMirror(corePath, opusPubIntent, pAttempt, stageRoot.toStdString());
                         require(pStage.has_value(), "Could not prepare 87 mirror for high pre-skip Opus");
                         auto pPub = scanner::RatingFilePublication::prepare(*pStage);
                         require(pPub.has_value() && pPub->hasStage(),
@@ -9625,7 +9625,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                         const auto attemptId = id("edit");
                         take(submit<d::CoreCommandOutcome>(writer, d::CoreCommand{attemptId,
                             d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
-                        auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot);
+                        auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot.toStdString());
                         require(stage.has_value(), "Could not prepare race 85 mirror");
                         auto pub = scanner::RatingFilePublication::prepare(*stage);
                         require(pub.has_value() && !pub->hasStage(), "Expected no-op manifest for race 85");
@@ -9642,7 +9642,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                         const auto attemptId = id("edit");
                         take(submit<d::CoreCommandOutcome>(writer, d::CoreCommand{attemptId,
                             d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
-                        auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot);
+                        auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot.toStdString());
                         require(stage.has_value(), "Could not prepare race 87 mirror");
                         auto pub = scanner::RatingFilePublication::prepare(*stage);
                         require(pub.has_value() && pub->hasStage(), "Expected staged manifest for race 87");
@@ -9882,7 +9882,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 const auto attemptId = id("edit");
                 take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptId,
                     d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
-                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot);
+                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot.toStdString());
                 require(stage.has_value(), "Could not prepare retarget-stranger rating mirror");
                 auto pub = scanner::RatingFilePublication::prepare(*stage);
                 require(pub.has_value(), "Could not prepare retarget-stranger publication");
@@ -10034,7 +10034,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 const auto attemptId = id("edit");
                 take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptId,
                     d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, unposIntent, {}}, {}}));
-                auto stage = scanner::prepareCoreRatingMirror(corePath, unposIntent, attemptId, stageRoot);
+                auto stage = scanner::prepareCoreRatingMirror(corePath, unposIntent, attemptId, stageRoot.toStdString());
                 require(stage.has_value(), "Could not prepare unpositioned retarget-stranger mirror");
                 auto pub = scanner::RatingFilePublication::prepare(*stage);
                 require(pub.has_value(), "Could not prepare unpositioned retarget-stranger publication");
@@ -10182,7 +10182,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 const auto attemptId = id("edit");
                 take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptId,
                     d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
-                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot);
+                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot.toStdString());
                 require(stage.has_value(), "Could not prepare post-auth positioned mirror");
                 auto pub = scanner::RatingFilePublication::prepare(*stage);
                 require(pub.has_value(), "Could not prepare post-auth positioned publication");
@@ -10319,7 +10319,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 const auto attemptId = id("edit");
                 take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptId,
                     d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, unposIntent, {}}, {}}));
-                auto stage = scanner::prepareCoreRatingMirror(corePath, unposIntent, attemptId, stageRoot);
+                auto stage = scanner::prepareCoreRatingMirror(corePath, unposIntent, attemptId, stageRoot.toStdString());
                 require(stage.has_value(), "Could not prepare post-auth unpositioned mirror");
                 auto pub = scanner::RatingFilePublication::prepare(*stage);
                 require(pub.has_value(), "Could not prepare post-auth unpositioned publication");
@@ -10477,7 +10477,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 require(TagReader().readObserved(prooflessFile.toStdString(), liveWitness.signature, track, meta)
                     == liveWitness, "Could not read tags for proofless root capture");
                 const auto encoded = MetadataBlob::encode(meta);
-                track.fullMetadataBlob = toQBytes(encoded.data);
+                track.fullMetadataBlob = encoded.data;
                 track.fullMetadataRawSize = encoded.rawSize;
                 take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{id("edit"),
                     d::CompleteFileCapture{{*scan.fileScan, "sub/steady.flac", placed.filePlacements.front(),
@@ -10520,7 +10520,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                 const auto attemptId = id("edit");
                 take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{attemptId,
                     d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
-                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot);
+                auto stage = scanner::prepareCoreRatingMirror(corePath, intentId, attemptId, stageRoot.toStdString());
                 require(stage.has_value(), "Could not prepare independent-replacement mirror");
                 auto pub = scanner::RatingFilePublication::prepare(*stage);
                 require(pub.has_value(), "Could not prepare independent-replacement publication");
@@ -11299,11 +11299,11 @@ int qualifyScan()
     const auto legacy = await<Async::Result<LegacyProbe>>([&](auto reply) {
         run.caller.queryValue(run.caller.aliveToken(), [root = album.path()](AppCore &core) {
             const auto fingerprints = core.database()->trackFingerprints();
-            LegacyProbe probe{fingerprints ? fingerprints->size() : -1, 0, 0};
+            LegacyProbe probe{fingerprints ? static_cast<qsizetype>(fingerprints->size()) : -1, 0, 0};
             for (const auto &listed : core.database()->scanRoots()) {
-                if (listed.path != root) continue;
+                if (listed.path != root.toStdString()) continue;
                 ++probe.configured;
-                if (!listed.lastScannedAt.isEmpty() || !listed.lastError.isEmpty()) ++probe.rootStamps;
+                if (!listed.lastScannedAt.empty() || !listed.lastError.empty()) ++probe.rootStamps;
             }
             return probe;
         }, std::move(reply));
@@ -11628,7 +11628,7 @@ int nestedMountRegression(const char *scratchPath)
         attemptOut = id("edit");
         take(submit<d::CoreCommandOutcome>(writer, d::CoreCommand{attemptOut,
             d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, intentId, {}}, {}}));
-        auto stage = muzaiten::scanner::prepareCoreRatingMirror(corePath, intentId, attemptOut, stageRoot);
+        auto stage = muzaiten::scanner::prepareCoreRatingMirror(corePath, intentId, attemptOut, stageRoot.toStdString());
         require(stage.has_value(), "Could not prepare nested-mount 85 mirror");
         auto pub = muzaiten::scanner::RatingFilePublication::prepare(*stage);
         require(pub.has_value() && !pub->hasStage(), "Expected no-op manifest for nested-mount 85");
@@ -11653,7 +11653,7 @@ int nestedMountRegression(const char *scratchPath)
         sameFsPubAttempt = id("edit");
         take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{sameFsPubAttempt,
             d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, sameFsPubIntent, {}}, {}}));
-        auto pStage = muzaiten::scanner::prepareCoreRatingMirror(corePath, sameFsPubIntent, sameFsPubAttempt, stageRoot);
+        auto pStage = muzaiten::scanner::prepareCoreRatingMirror(corePath, sameFsPubIntent, sameFsPubAttempt, stageRoot.toStdString());
         require(pStage.has_value(), "Could not prepare same-fs nested-mount 87 mirror");
         auto pPub = muzaiten::scanner::RatingFilePublication::prepare(*pStage);
         require(pPub.has_value() && pPub->hasStage(), "Expected staged manifest for same-fs nested-mount 87");
@@ -11831,7 +11831,7 @@ int nestedMountRegression(const char *scratchPath)
                 matchAttemptOut = id("edit");
                 take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{matchAttemptOut,
                     d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, matchIntentOut, {}}, {}}));
-                auto mStage = muzaiten::scanner::prepareCoreRatingMirror(corePath, matchIntentOut, matchAttemptOut, stageRoot);
+                auto mStage = muzaiten::scanner::prepareCoreRatingMirror(corePath, matchIntentOut, matchAttemptOut, stageRoot.toStdString());
                 require(mStage.has_value(), "Could not prepare unobserved same-fs 85 mirror");
                 auto mPub = muzaiten::scanner::RatingFilePublication::prepare(*mStage);
                 require(mPub.has_value() && !mPub->hasStage(), "Expected no-op manifest for unobserved same-fs 85");
@@ -11846,7 +11846,7 @@ int nestedMountRegression(const char *scratchPath)
                 pubAttemptOut = id("edit");
                 take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{pubAttemptOut,
                     d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, pubIntentOut, {}}, {}}));
-                auto pStage = muzaiten::scanner::prepareCoreRatingMirror(corePath, pubIntentOut, pubAttemptOut, stageRoot);
+                auto pStage = muzaiten::scanner::prepareCoreRatingMirror(corePath, pubIntentOut, pubAttemptOut, stageRoot.toStdString());
                 require(pStage.has_value(), "Could not prepare unobserved same-fs 87 mirror");
                 auto pPub = muzaiten::scanner::RatingFilePublication::prepare(*pStage);
                 require(pPub.has_value() && pPub->hasStage(), "Expected staged manifest for unobserved same-fs 87");
@@ -11945,7 +11945,7 @@ int nestedMountRegression(const char *scratchPath)
         pubAttempt = id("edit");
         take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{pubAttempt,
             d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, pubIntent, {}}, {}}));
-        auto pStage = muzaiten::scanner::prepareCoreRatingMirror(corePath, pubIntent, pubAttempt, stageRoot);
+        auto pStage = muzaiten::scanner::prepareCoreRatingMirror(corePath, pubIntent, pubAttempt, stageRoot.toStdString());
         require(pStage.has_value(), "Could not prepare nested-mount 87 mirror");
         auto pPub = muzaiten::scanner::RatingFilePublication::prepare(*pStage);
         require(pPub.has_value() && pPub->hasStage(), "Expected staged manifest for nested-mount 87");
@@ -12147,7 +12147,7 @@ int nestedMountRegression(const char *scratchPath)
             covPubAttempt = id("edit");
             take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{covPubAttempt,
                 d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, covPubIntent, {}}, {}}));
-            auto pStage = muzaiten::scanner::prepareCoreRatingMirror(corePath, covPubIntent, covPubAttempt, stageRoot);
+            auto pStage = muzaiten::scanner::prepareCoreRatingMirror(corePath, covPubIntent, covPubAttempt, stageRoot.toStdString());
             require(pStage.has_value(), "Could not prepare post-prep-cover 87 mirror");
             auto pPub = muzaiten::scanner::RatingFilePublication::prepare(*pStage);
             require(pPub.has_value() && pPub->hasStage(), "Expected staged manifest for post-prep-cover 87");
@@ -12314,7 +12314,7 @@ int nestedMountRegression(const char *scratchPath)
             fileMountAttempt = id("edit");
             take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{fileMountAttempt,
                 d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, fileMountIntent, {}}, {}}));
-            auto mStage = muzaiten::scanner::prepareCoreRatingMirror(corePath, fileMountIntent, fileMountAttempt, stageRoot);
+            auto mStage = muzaiten::scanner::prepareCoreRatingMirror(corePath, fileMountIntent, fileMountAttempt, stageRoot.toStdString());
             require(mStage.has_value(), "Could not prepare 85 mirror for file bind mount");
             auto mPub = muzaiten::scanner::RatingFilePublication::prepare(*mStage);
             require(mPub.has_value() && !mPub->hasStage(), "Expected no-op manifest for file bind mount 85");
@@ -12453,7 +12453,7 @@ int nestedMountRegression(const char *scratchPath)
             const auto nsAttempt = id("edit");
             take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{nsAttempt,
                 d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, nsIntent, {}}, {}}));
-            auto nsStage = muzaiten::scanner::prepareCoreRatingMirror(corePath, nsIntent, nsAttempt, stageRoot);
+            auto nsStage = muzaiten::scanner::prepareCoreRatingMirror(corePath, nsIntent, nsAttempt, stageRoot.toStdString());
             require(nsStage.has_value(), "Could not prepare direct-child no-statx 85 mirror");
             auto nsPub = muzaiten::scanner::RatingFilePublication::prepare(*nsStage, zeroMountIdProbe);
             require(nsPub.has_value() && !nsPub->hasStage(), "Expected no-op manifest for direct-child no-statx");
@@ -12577,7 +12577,7 @@ int nestedMountRegression(const char *scratchPath)
             reorgPubAttempt = id("edit");
             take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{reorgPubAttempt,
                 d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, reorgPubIntent, {}}, {}}));
-            auto pStage = muzaiten::scanner::prepareCoreRatingMirror(corePath, reorgPubIntent, reorgPubAttempt, stageRoot);
+            auto pStage = muzaiten::scanner::prepareCoreRatingMirror(corePath, reorgPubIntent, reorgPubAttempt, stageRoot.toStdString());
             require(pStage.has_value(), "Could not prepare reorganized-root 87 mirror");
             auto pPub = muzaiten::scanner::RatingFilePublication::prepare(*pStage);
             require(pPub.has_value() && pPub->hasStage(), "Expected staged manifest for reorganized-root 87");
@@ -12762,7 +12762,7 @@ int nestedMountRegression(const char *scratchPath)
                 legAttempt = id("edit");
                 take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{legAttempt,
                     d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, legIntent, {}}, {}}));
-                auto stage = muzaiten::scanner::prepareCoreRatingMirror(corePath, legIntent, legAttempt, stageRoot);
+                auto stage = muzaiten::scanner::prepareCoreRatingMirror(corePath, legIntent, legAttempt, stageRoot.toStdString());
                 require(stage.has_value(), "Could not prepare legacy playable-over-playable mirror");
                 auto pub = muzaiten::scanner::RatingFilePublication::prepare(*stage);
                 require(pub.has_value() && !pub->hasStage(), "Expected no-op manifest for legacy playable-over-playable");
@@ -12787,7 +12787,7 @@ int nestedMountRegression(const char *scratchPath)
                 nsAttempt = id("edit");
                 take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{nsAttempt,
                     d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, nsIntent, {}}, {}}));
-                auto stage = muzaiten::scanner::prepareCoreRatingMirror(corePath, nsIntent, nsAttempt, stageRoot);
+                auto stage = muzaiten::scanner::prepareCoreRatingMirror(corePath, nsIntent, nsAttempt, stageRoot.toStdString());
                 require(stage.has_value(), "Could not prepare no-statx playable-over-playable mirror");
                 auto pub = muzaiten::scanner::RatingFilePublication::prepare(*stage, zeroMountIdProbe);
                 require(pub.has_value() && !pub->hasStage(), "Expected no-op manifest for no-statx playable-over-playable");
@@ -12808,7 +12808,7 @@ int nestedMountRegression(const char *scratchPath)
                 unobsDelAttempt = id("edit");
                 take(submit<d::CoreCommandOutcome>(*writer, d::CoreCommand{unobsDelAttempt,
                     d::ChangeRatingIntent{d::ChangeRatingIntent::Action::Claim, unobsDelIntent, {}}, {}}));
-                auto stage = muzaiten::scanner::prepareCoreRatingMirror(corePath, unobsDelIntent, unobsDelAttempt, stageRoot);
+                auto stage = muzaiten::scanner::prepareCoreRatingMirror(corePath, unobsDelIntent, unobsDelAttempt, stageRoot.toStdString());
                 require(stage.has_value(), "Could not prepare unobserved deletion control");
                 auto pub = muzaiten::scanner::RatingFilePublication::prepare(*stage, zeroMountIdProbe);
                 require(pub.has_value() && !pub->hasStage(), "Expected no-op manifest for unobserved deletion control");

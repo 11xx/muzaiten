@@ -3,16 +3,15 @@
 #include "core/ScanFile.h"
 #include "native/SqliteDb.h"
 
-#include <QHash>
-#include <QList>
-#include <QPair>
-#include <QString>
-#include <QStringList>
-#include <QVector>
-
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace muzaiten::projections {
 class FeaturesProjection;
@@ -30,110 +29,110 @@ public:
     };
 
     struct Status {
-        qint64 files = 0;
-        qint64 ok = 0;
-        qint64 failed = 0;
-        qint64 groups = 0;
-        qint64 featured = 0;
+        std::int64_t files = 0;
+        std::int64_t ok = 0;
+        std::int64_t failed = 0;
+        std::int64_t groups = 0;
+        std::int64_t featured = 0;
         // Split of `featured` by row `version` against the DSP version this
         // binary expects; stale rows exist mid-migration (cancel/resume) or
         // when an old store meets a newer binary, and are never served as
         // current scalars.
-        qint64 featuredFresh = 0;
-        qint64 featuredStale = 0;
-        QString dspVersion;
-        QString expectedDspVersion;
-        qint64 embeddedGroups = 0;
-        QString embeddingModel;
-        QString embeddingVersion;
-        qint64 neighborRows = 0;
+        std::int64_t featuredFresh = 0;
+        std::int64_t featuredStale = 0;
+        std::string dspVersion;
+        std::string expectedDspVersion;
+        std::int64_t embeddedGroups = 0;
+        std::string embeddingModel;
+        std::string embeddingVersion;
+        std::int64_t neighborRows = 0;
     };
 
     struct SemanticGeneration {
-        qint64 id = -1;
-        QString capability;
-        QString model;
-        QString checkpointSha256;
-        QString featureRevision;
+        std::int64_t id = -1;
+        std::string capability;
+        std::string model;
+        std::string checkpointSha256;
+        std::string featureRevision;
         int vectorDimension = 0;
 
         bool valid() const { return id >= 0 && vectorDimension > 0; }
     };
 
     struct SelectedFile {
-        QString path;
+        std::string path;
         ScanReadWitness captured;
     };
 
     struct SemanticRankMatch {
-        qint64 groupId = -1;
+        std::int64_t groupId = -1;
         double score = 0.0;
     };
 
-    explicit FeatureStore(const QString &path);
-    static std::unique_ptr<FeatureStore> openInspected(const QString &path, QString *error);
+    explicit FeatureStore(const std::string &path);
+    static std::unique_ptr<FeatureStore> openInspected(const std::string &path, std::string *error);
     static std::unique_ptr<FeatureStore> closed();
     // Owns a read snapshot of the analysis store and the qualified paths in
     // one selected catalogue cut. Open a new view for the next request.
-    std::unique_ptr<FeatureStore> forSelectedFiles(const QList<SelectedFile> &files) const;
+    std::unique_ptr<FeatureStore> forSelectedFiles(const std::vector<SelectedFile> &files) const;
     // Returns the live qualified paths for every duplicate content group
     // witnessed by this selected view.
-    QHash<qint64, QStringList> selectedGroupPeers() const;
+    std::unordered_map<std::int64_t, std::vector<std::string>> selectedGroupPeers() const;
     // Resolves the qualified content-group peers for a single selected file
     // without scanning the entire library.
-    QStringList selectedGroupPathsForFile(const SelectedFile &file,
-        const std::function<std::optional<ScanReadWitness>(const QString &)> &witnessForPath,
-        const std::function<QStringList(qint64 groupId, const QStringList &contentKeys)> &extraPeersForGroup = {}) const;
+    std::vector<std::string> selectedGroupPathsForFile(const SelectedFile &file,
+        const std::function<std::optional<ScanReadWitness>(const std::string &)> &witnessForPath,
+        const std::function<std::vector<std::string>(std::int64_t groupId, const std::vector<std::string> &contentKeys)> &extraPeersForGroup = {}) const;
     ~FeatureStore();
 
     FeatureStore(const FeatureStore &) = delete;
     FeatureStore &operator=(const FeatureStore &) = delete;
 
     bool isOpen() const;
-    QString databasePath() const;
+    std::string databasePath() const;
     std::shared_ptr<const muzaiten::projections::FeaturesProjection> mappedProjection() const;
     void releaseCacheMemory();
     int schemaVersion() const;
-    qint64 contentGroupForPath(const QString &path) const;
-    QHash<QString, qint64> contentGroupsForPaths(const QStringList &paths) const;
+    std::int64_t contentGroupForPath(const std::string &path) const;
+    std::unordered_map<std::string, std::int64_t> contentGroupsForPaths(const std::vector<std::string> &paths) const;
     // Returns path -> content_group_id for SongIdentity clustering. In selected
     // mode, verifies live disk witnesses on multi-member duplicate groups while
     // avoiding upfront lstat() across singleton groups (which are verified
     // lazily when consumed for scoring or playback).
-    QHash<QString, qint64> contentGroupsForSongIdentity() const;
-    QVector<qint64> contentGroupIds(int minSize = 1) const;
-    QStringList pathsInGroup(qint64 groupId) const;
-    Scalars scalarsForGroup(qint64 groupId) const;
-    QHash<qint64, Scalars> scalarsForGroups(const QList<qint64> &groupIds) const;
+    std::unordered_map<std::string, std::int64_t> contentGroupsForSongIdentity() const;
+    std::vector<std::int64_t> contentGroupIds(int minSize = 1) const;
+    std::vector<std::string> pathsInGroup(std::int64_t groupId) const;
+    Scalars scalarsForGroup(std::int64_t groupId) const;
+    std::unordered_map<std::int64_t, Scalars> scalarsForGroups(const std::vector<std::int64_t> &groupIds) const;
     bool hasUsableEmbedding() const;
-    QVector<float> embeddingForGroup(qint64 groupId) const;
-    QHash<qint64, QVector<float>> embeddingsForGroups(const QList<qint64> &groupIds) const;
-    QVector<SemanticRankMatch> rankSemantic(const QVector<float> &queryVector,
-                                            int limit,
-                                            qsizetype *embeddingCountOut = nullptr) const;
-    QList<QPair<qint64, double>> neighborsOfGroup(qint64 groupId, int limit) const;
+    std::vector<float> embeddingForGroup(std::int64_t groupId) const;
+    std::unordered_map<std::int64_t, std::vector<float>> embeddingsForGroups(const std::vector<std::int64_t> &groupIds) const;
+    std::vector<SemanticRankMatch> rankSemantic(const std::vector<float> &queryVector,
+                                                int limit,
+                                                std::size_t *embeddingCountOut = nullptr) const;
+    std::vector<std::pair<std::int64_t, double>> neighborsOfGroup(std::int64_t groupId, int limit) const;
     SemanticGeneration activeSemanticGeneration() const;
     Status status() const;
     // FeatureStoreIndexes entries the store lacks, read from its schema; empty
     // when the store is closed.
-    QStringList missingIndexes() const;
+    std::vector<std::string> missingIndexes() const;
 
 private:
     FeatureStore() = default;
     void close();
     void attachMappedProjection(bool qualifiedMode);
-    QHash<qint64, QVector<float>> readEmbeddings(const QList<qint64> &groupIds, bool firstOnly) const;
-    bool selectedPathCurrent(const QString &path) const;
+    std::unordered_map<std::int64_t, std::vector<float>> readEmbeddings(const std::vector<std::int64_t> &groupIds, bool firstOnly) const;
+    bool selectedPathCurrent(const std::string &path) const;
 
     mutable muzaiten::native::SqliteDb m_db;
     int m_schemaVersion = -1;
     bool m_hasTransaction = false;
     std::shared_ptr<const muzaiten::projections::FeaturesProjection> m_projection;
     struct SelectedPaths {
-        QHash<QString, qint64> byPath;
-        QHash<QString, ScanReadWitness> witnessed;
-        QHash<qint64, QStringList> byGroup;
-        mutable QHash<QString, bool> liveVerified;
+        std::unordered_map<std::string, std::int64_t> byPath;
+        std::unordered_map<std::string, ScanReadWitness> witnessed;
+        std::unordered_map<std::int64_t, std::vector<std::string>> byGroup;
+        mutable std::unordered_map<std::string, bool> liveVerified;
     };
     std::optional<SelectedPaths> m_selected;
 };

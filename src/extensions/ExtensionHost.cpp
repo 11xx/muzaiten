@@ -7,7 +7,7 @@ namespace jsonqt = muzaiten::jsonqt;
 
 ExtensionSecretBackend readSecretBackend(SettingsStore &settings)
 {
-    const auto saved = settings.setting(secretBackendSetting);
+    const auto saved = settings.setting(secretBackendSetting.toStdString());
     if (saved == extensionSecretBackendName(ExtensionSecretBackend::SessionMemory))
         return ExtensionSecretBackend::SessionMemory;
     if (saved == extensionSecretBackendName(ExtensionSecretBackend::Passphrase))
@@ -108,9 +108,8 @@ std::optional<ExtensionSecrets::Operation> secretMethod(const QString &method)
     if (method == QStringLiteral("secrets.delete")) return Operation::Delete;
     return {};
 }
-std::optional<QString> secretText(QByteArrayView bytes)
+std::optional<QString> secretText(std::string_view sv)
 {
-    const std::string_view sv(bytes.data(), static_cast<std::size_t>(bytes.size()));
     auto utf16 = muzaiten::native::utf8ToUtf16Strict(sv);
     if (!utf16) return {};
     return QString(reinterpret_cast<const QChar *>(utf16->data()), static_cast<qsizetype>(utf16->size()));
@@ -149,7 +148,7 @@ bool saveApproval(SettingsStore &settings, const QString &id, const Approval &ap
                   {"enabled", approval.enabled}};
     if (!approval.requested.empty()) value["requested"] = approval.requested;
     if (!approval.version.isEmpty()) value["version"] = jsonqt::jstr(approval.version);
-    return settings.setSetting(approvalKey(id), jsonqt::toJsonQString(value));
+    return settings.setSetting(approvalKey(id).toStdString(), muzaiten::native::dumpJson(value));
 }
 bool workCount(const Json *value, int &count)
 {
@@ -283,8 +282,9 @@ ExtensionHost::Impl::Impl(ExtensionHost *owner, Paths p, SettingsStore &store, T
       ownerThread(std::this_thread::get_id()),
       paths(std::move(p)), releases(paths.managedRoot), releaseTimer(*loop), autoDispatch(*loop),
       timing(limits), settings(store), outbox(paths.outboxPath, loop),
-      secrets({paths.profileRoot, paths.configRoot, absoluteParentDir(paths.outboxPath),
-               paths.dataRoot}, absoluteParentDir(paths.outboxPath), readSecretBackend(settings)),
+      secrets({paths.profileRoot.toStdString(), paths.configRoot.toStdString(),
+               absoluteParentDir(paths.outboxPath).toStdString(), paths.dataRoot.toStdString()},
+              absoluteParentDir(paths.outboxPath).toStdString(), readSecretBackend(settings)),
       mediaResolver(ExtensionMediaHooks{
           .request = [this](QString id, QString method, Json params, auto done, quint64 attempt) {
               return request(id, method, params, std::move(done), attempt);
@@ -296,10 +296,10 @@ ExtensionHost::Impl::Impl(ExtensionHost *owner, Paths p, SettingsStore &store, T
               return q->serviceRouting()->routeTrack(track, use);
           },
           .playbackWaitReason = [this](const Track &track, const ServiceRouteResult &route) {
-              return q->serviceRouting()->playbackWaitReason(track, route);
+              return QString::fromStdString(q->serviceRouting()->playbackWaitReason(track, route));
           },
           .routedConnection = [this](const ServiceRouteResult &route) {
-              return q->serviceRouting()->artworkConnection(route);
+              return QString::fromStdString(q->serviceRouting()->artworkConnection(route));
           },
           .sharedExtensionDisplay = [this](const Track &track) {
               return q->sharedExtensionDisplay(track);
@@ -338,36 +338,39 @@ ExtensionHost::Impl::Impl(ExtensionHost *owner, Paths p, SettingsStore &store, T
           },
           .requiresPlaybackAdmission = [this](const Track &track) {
               const auto route = q->serviceRouting()->routeTrack(track);
-              return reportable(find(route.extensionId));
+              return reportable(find(QString::fromStdString(route.extensionId)));
           },
           .admitPlayback = [this](const PlaybackSessionEvent &event, MediaResolver::AdmissionDone done) {
               appendReport(event, std::move(done));
           },
           .sourceIsCurrent = [this](const PlayableSource &source) {
-              const auto *entry = find(source.extensionId);
+              const auto *entry = find(QString::fromStdString(source.extensionId));
               if (!entry || !live(*entry, source.processGeneration) || entry->opening || entry->removing) return false;
-              const auto scope = source.connectionId.isEmpty() ? std::nullopt
-                  : std::optional{ExtensionConnectionRef{source.connectionId, source.connectionGeneration}};
+              const auto scope = source.connectionId.empty() ? std::nullopt
+                  : std::optional{ExtensionConnectionRef{QString::fromStdString(source.connectionId), source.connectionGeneration}};
               if (entry->binding != scope) return false;
               if (!source.lease.valid()) return true;
-              const auto held = entry->leases.constFind(source.lease.leaseId);
+              const auto held = entry->leases.constFind(QString::fromStdString(source.lease.leaseId));
               return held != entry->leases.cend() && held->occurrenceId == source.lease.occurrenceId;
           },
           .registerLease = [this](const MediaLease &lease) { return registerLease(lease); },
           .promoteSource = [this](const PlayableSource &source) {
-              auto *entry = find(source.extensionId);
+              auto *entry = find(QString::fromStdString(source.extensionId));
               if (!entry || !live(*entry, source.processGeneration)) return false;
               const auto &lease = source.lease;
+              const QString leaseIdQ = QString::fromStdString(lease.leaseId);
               if (lease.valid()) {
-                  auto held = entry->leases.find(lease.leaseId);
+                  auto held = entry->leases.find(leaseIdQ);
                   if (held == entry->leases.end() || held->occurrenceId != lease.occurrenceId
                       || held->connectionId != lease.connectionId || held->connectionGeneration != lease.connectionGeneration)
                       return false;
                   held->speculative = false;
               }
+              const QString connIdQ = QString::fromStdString(source.connectionId);
+              const QString occIdQ = QString::fromStdString(source.queueOccurrenceId);
               for (auto &read : entry->readReservations) {
-                  if (read.account == source.connectionId && read.occurrence == source.queueOccurrenceId
-                      && read.leaseId == lease.leaseId && read.generation == source.processGeneration)
+                  if (read.account == connIdQ && read.occurrence == occIdQ
+                      && read.leaseId == leaseIdQ && read.generation == source.processGeneration)
                       read.speculative = false;
               }
               return true;
@@ -399,7 +402,7 @@ ExtensionHost::Impl::Impl(ExtensionHost *owner, Paths p, SettingsStore &store, T
         Entry entry;
         entry.manifest = std::move(manifest);
         auto &status = entry.manifest.status;
-        entry.approval = readApproval(settings.setting(approvalKey(status.id)));
+        entry.approval = readApproval(QString::fromStdString(settings.setting(approvalKey(status.id).toStdString())));
         if (entry.manifest.valid && !entry.approval.fingerprint.isEmpty())
             approvedPaths.insert(status.id, entry.manifest.path);
         entries.emplace(status.id, std::move(entry));
@@ -431,8 +434,8 @@ ExtensionHost::Impl::Impl(ExtensionHost *owner, Paths p, SettingsStore &store, T
         refreshServiceRouting(true);
     });
     if (const auto mirror = settings.mirror()) {
-        mirror->changed.connect(alive.token(), [this](const QString &key, const QString &, bool) {
-            if (key.startsWith(ServiceRoutingTable::settingPrefix))
+        mirror->changed.connect(alive.token(), [this](const std::string &key, const std::string &, bool) {
+            if (key.starts_with(ServiceRoutingTable::settingPrefix))
                 refreshServiceRouting(true);
         });
     }
@@ -455,13 +458,13 @@ ExtensionHost::Impl::Impl(ExtensionHost *owner, Paths p, SettingsStore &store, T
 
 bool ExtensionHost::Impl::autoEnabled(const QString &id) const
 {
-    return settings.setting(u"extensions/auto-update/"_s + id) == u"1";
+    return settings.setting("extensions/auto-update/" + id.toStdString()) == "1";
 }
 
 bool ExtensionHost::Impl::mediaBusy(const Entry &entry) const
 {
     return !entry.mediaResolves.isEmpty() || !entry.leases.isEmpty() || !entry.readReservations.isEmpty()
-        || (player != nullptr && playerAlive && player->usesExtensionForPlayback(entry.manifest.status.id));
+        || (player != nullptr && playerAlive && player->usesExtensionForPlayback(entry.manifest.status.id.toStdString()));
 }
 
 void ExtensionHost::Impl::scheduleAutoUpdate()
@@ -667,7 +670,7 @@ void ExtensionHost::Impl::rollbackRelease(const QString &id, const QString &code
     }
     auto restored = [this, id, saved, approval, record, adoptRollback, code](QString problem) mutable {
         auto *e = find(id);
-        if (!e || !problem.isEmpty() || !settings.setSetting(approvalKey(id), saved)) {
+        if (!e || !problem.isEmpty() || !settings.setSetting(approvalKey(id).toStdString(), saved.toStdString())) {
             if (e) e->updating = false;
             q->notice(u"Could not restore the extension connection approval"_s, 12000);
             resolveLaunchCompletion(id, false, code);
@@ -906,12 +909,14 @@ void ExtensionHost::Impl::nextCredentialCleanup()
     const auto &slot = *item.slot;
     op.kind = ExtensionConnectionOperation::Kind::ForgetCredential;
     op.credentials.append(slot);
-    secrets.discard(item.extension, slot.fingerprint, item.connection.id, slot.name, slot.backend,
-        [this, op = std::move(op), saved, next, failed, backend = slot.backend](ExtensionSecrets::Result result, QByteArrayView) mutable {
+    secrets.discard(item.extension.toStdString(), slot.fingerprint.toStdString(), item.connection.id.toStdString(),
+        slot.name.toStdString(), slot.backend,
+        [this, op = std::move(op), saved, next, failed, backend = slot.backend](ExtensionSecrets::Result result, std::string_view) mutable {
             if (result == ExtensionSecrets::Result::Ok || result == ExtensionSecrets::Result::Missing)
                 outbox.connections(std::move(op), saved);
             else {
-                failed(QStringLiteral("Credential deletion pending in %1%2").arg(extensionSecretBackendName(backend),
+                failed(QStringLiteral("Credential deletion pending in %1%2").arg(
+                    QString::fromStdString(extensionSecretBackendName(backend)),
                     result == ExtensionSecrets::Result::Locked ? QStringLiteral(" (locked)") : QString{}));
                 next();
             }
@@ -1019,14 +1024,14 @@ ExtensionHost::Impl::Entry *ExtensionHost::Impl::find(const QString &id)
 
 std::shared_ptr<const ServiceRoutingTable> ExtensionHost::Impl::buildRoutingTable() const
 {
-    QVector<ExtensionRouteEntry> rows;
-    rows.reserve(static_cast<qsizetype>(entries.size()));
-    QSet<QString> allServices;
+    std::vector<ExtensionRouteEntry> rows;
+    rows.reserve(entries.size());
+    std::unordered_set<std::string> allServices;
     for (const auto &[id, entry] : entries) {
         const auto &status = entry.manifest.status;
         ExtensionRouteEntry row;
-        row.id = status.id;
-        row.name = status.name;
+        row.id = status.id.toStdString();
+        row.name = status.name.toStdString();
         row.valid = entry.manifest.valid;
         row.enabled = entry.enabled && entry.manifest.valid && !entry.manifest.fingerprint.isEmpty()
             && entry.approval.fingerprint == entry.manifest.fingerprint;
@@ -1041,12 +1046,13 @@ std::shared_ptr<const ServiceRoutingTable> ExtensionHost::Impl::buildRoutingTabl
         const auto mediaReadiness = explicitCapabilityReadiness(entry, QStringLiteral("media.resolve"));
         row.accountAuthExpired = !entry.accountErrors.isEmpty()
             || (mediaReadiness && mediaReadiness->state == ExtensionReadiness::State::NeedsSignIn);
-        row.services = status.services;
-        row.serviceItems = status.serviceItems;
+        row.services.reserve(static_cast<std::size_t>(status.services.size()));
+        for (const QString &svc : status.services) row.services.push_back(svc.toStdString());
+        row.serviceItems.assign(status.serviceItems.begin(), status.serviceItems.end());
         const ExtensionStoredConnection *activeConn = nullptr;
         if (row.enabled && connectionStorage == ServiceRoutingTable::ConnectionStorage::Loaded && !entry.removing) {
             if (entry.binding && !entry.binding->id.isEmpty()) {
-                row.activeConnectionId = entry.binding->id;
+                row.activeConnectionId = entry.binding->id.toStdString();
                 for (const auto &conn : entry.connections) {
                     if (conn.status.ref.id == entry.binding->id) {
                         activeConn = &conn;
@@ -1056,46 +1062,46 @@ std::shared_ptr<const ServiceRoutingTable> ExtensionHost::Impl::buildRoutingTabl
             } else if (!entry.reopenRejected) {
                 if (const auto *conn = currentConnection(entry);
                     conn && conn->fingerprint == entry.manifest.fingerprint && !conn->status.ref.id.isEmpty()) {
-                    row.activeConnectionId = conn->status.ref.id;
+                    row.activeConnectionId = conn->status.ref.id.toStdString();
                     activeConn = conn;
                 }
             }
         }
         for (const auto &conn : entry.connections) {
             if (!conn.status.ref.id.isEmpty() && !conn.accountHash.isEmpty()) {
-                const QString accountHex = QString::fromLatin1(conn.accountHash.toHex());
-                row.accountPinsByConnection.insert(conn.status.ref.id, accountHex);
-                if (!conn.removed) row.connectedAccountIds.append(accountHex);
+                const std::string accountHex = conn.accountHash.toHex().toStdString();
+                row.accountPinsByConnection.insert_or_assign(conn.status.ref.id.toStdString(), accountHex);
+                if (!conn.removed) row.connectedAccountIds.push_back(accountHex);
             }
         }
         std::ranges::sort(row.connectedAccountIds);
         row.connectedAccountIds.erase(std::ranges::unique(row.connectedAccountIds).begin(),
                                       row.connectedAccountIds.end());
         if (activeConn && !activeConn->accountHash.isEmpty()) {
-            row.activeAccountId = QString::fromLatin1(activeConn->accountHash.toHex());
-            QStringList accountConnIds;
+            row.activeAccountId = activeConn->accountHash.toHex().toStdString();
+            std::vector<std::string> accountConnIds;
             for (const auto &conn : entry.connections) {
                 if (!conn.status.ref.id.isEmpty() && conn.accountHash == activeConn->accountHash)
-                    accountConnIds.append(conn.status.ref.id);
+                    accountConnIds.push_back(conn.status.ref.id.toStdString());
             }
             std::ranges::sort(accountConnIds);
             accountConnIds.erase(std::ranges::unique(accountConnIds).begin(), accountConnIds.end());
             row.activeAccountConnectionIds = std::move(accountConnIds);
         }
-        for (const QString &svc : row.services) allServices.insert(svc);
-        rows.append(std::move(row));
+        for (const std::string &svc : row.services) allServices.insert(svc);
+        rows.push_back(std::move(row));
     }
-    QHash<QString, QString> preferred;
+    std::unordered_map<std::string, std::string> preferred;
     if (const auto mirror = settings.mirror()) {
-        for (const QString &key : mirror->settingKeys(ServiceRoutingTable::settingPrefix)) {
-            const QString svc = key.mid(ServiceRoutingTable::settingPrefix.size());
-            const QString val = settings.setting(key).trimmed();
-            if (!svc.isEmpty() && !val.isEmpty()) preferred.insert(svc, val);
+        for (const std::string &key : mirror->settingKeys(ServiceRoutingTable::settingPrefix)) {
+            const std::string svc = key.substr(ServiceRoutingTable::settingPrefix.size());
+            const std::string val = std::string(muzaiten::native::trim(settings.setting(key)));
+            if (!svc.empty() && !val.empty()) preferred.insert_or_assign(svc, val);
         }
     } else {
-        for (const QString &svc : allServices) {
-            const QString val = settings.setting(ServiceRoutingTable::settingPrefix + svc).trimmed();
-            if (!val.isEmpty()) preferred.insert(svc, val);
+        for (const std::string &svc : allServices) {
+            const std::string val = std::string(muzaiten::native::trim(settings.setting(ServiceRoutingTable::settingPrefix + svc)));
+            if (!val.empty()) preferred.insert_or_assign(svc, val);
         }
     }
     return ServiceRoutingTable::build(std::move(rows), std::move(preferred), connectionStorage, checkingFingerprints);
@@ -1189,8 +1195,8 @@ void ExtensionHost::Impl::failPendingScoped(Entry &entry, const QString &code, c
     auto queued = std::exchange(entry.pendingScoped, {});
     for (auto &req : queued) {
         requests.remove(req.id);
-        post([id = req.id, code, message, done = std::move(req.done)]() mutable {
-            if (done) done({id, 0, Async::Status::Failed, {}, {code, message}});
+        post([id = req.id, code = code.toStdString(), message = message.toStdString(), done = std::move(req.done)]() mutable {
+            if (done) done({id, 0, Async::Status::Failed, {}, {std::move(code), std::move(message)}});
         });
     }
     syncMaintenanceTimer();
@@ -1202,8 +1208,8 @@ void ExtensionHost::Impl::failIdleMediaRequests(Entry &entry, const QString &cod
     auto waiting = std::exchange(entry.idleMediaRequests, {});
     for (auto &req : waiting) {
         if (!requests.remove(req.id)) continue;
-        post([id = req.id, code, message, done = std::move(req.done)]() mutable {
-            if (done) done({id, 0, Async::Status::Failed, {}, {code, message}});
+        post([id = req.id, code = code.toStdString(), message = message.toStdString(), done = std::move(req.done)]() mutable {
+            if (done) done({id, 0, Async::Status::Failed, {}, {std::move(code), std::move(message)}});
         });
     }
 }
@@ -1249,7 +1255,7 @@ void ExtensionHost::Impl::flushPendingScoped(Entry &entry)
             requests.remove(req.id);
             post([id = req.id, done = std::move(req.done)]() mutable {
                 if (done) done({id, 0, Async::Status::Failed, {},
-                                {QStringLiteral("stale_connection"), QStringLiteral("Extension connection changed")}});
+                                {"stale_connection", "Extension connection changed"}});
             });
             continue;
         }
@@ -1258,7 +1264,7 @@ void ExtensionHost::Impl::flushPendingScoped(Entry &entry)
             requests.remove(req.id);
             post([id = req.id, done = std::move(req.done)]() mutable {
                 if (done) done({id, 0, Async::Status::Failed, {},
-                                {QStringLiteral("timeout"), QStringLiteral("Extension connection did not open in time")}});
+                                {"timeout", "Extension connection did not open in time"}});
             });
             continue;
         }
@@ -1296,26 +1302,27 @@ bool ExtensionHost::Impl::canAdmitReportablePlayback(const QString &extensionId,
 void ExtensionHost::Impl::appendReport(const PlaybackSessionEvent &event, MediaResolver::AdmissionDone done)
 {
     const auto ref = MediaRef::fromUri(event.trackPath);
-    auto *entry = ref ? find(ref->extensionId) : nullptr;
+    const QString extIdQ = ref ? QString::fromStdString(ref->extensionId) : QString{};
+    auto *entry = ref ? find(extIdQ) : nullptr;
     if (!reportable(entry)) {
         if (done) done(true, {});
         return;
     }
     QString problem;
-    if (!initialized || outboxClosing || (done && !canAdmitReportablePlayback(ref->extensionId, &problem))) {
-        if (done) done(false, std::move(problem));
+    if (!initialized || outboxClosing || (done && !canAdmitReportablePlayback(extIdQ, &problem))) {
+        if (done) done(false, problem.toStdString());
         return;
     }
     auto data = event.toJson();
-    data["item"] = jsonqt::jstr(ref->item);
+    data["item"] = ref->item;
     data.erase("track_path");
     data.erase("media_uri");
-    if (data.contains("error")) data["error"] = jsonqt::jstr(sanitizeReportErrorCode(event.error));
+    if (data.contains("error")) data["error"] = jsonqt::jstr(sanitizeReportErrorCode(QString::fromStdString(event.error)));
     if (muzaiten::native::dumpJson(event.reportContext).size() > 4096
         || !validReportContextValue(event.reportContext)) {
         problem = u"Extension report context is invalid or exceeds its limit"_s;
         storageFailure(problem);
-        if (done) done(false, std::move(problem));
+        if (done) done(false, problem.toStdString());
         return;
     }
     if (!done) {
@@ -1324,15 +1331,15 @@ void ExtensionHost::Impl::appendReport(const PlaybackSessionEvent &event, MediaR
         syncMaintenanceTimer();
         if (!entry->reportAppendInFlight
             && (!entry->reportAppendRetrying || monotonicNow() >= entry->nextReportAppendRetryMs)) {
-            dispatchNextReportAppend(ref->extensionId);
+            dispatchNextReportAppend(extIdQ);
         }
         return;
     }
     ++entry->pendingWrites;
     // A failed prospective start has no played event to preserve. The ordinary
     // end-of-stream start still needs its own successful outbox commit.
-    outbox.append(ref->extensionId, data,
-        [this, id = ref->extensionId, prospective = event.prospectiveStart && bool(done),
+    outbox.append(extIdQ, data,
+        [this, id = extIdQ, prospective = event.prospectiveStart && bool(done),
          done = std::move(done)](bool ok, QString appendError) mutable {
             auto *current = find(id);
             if (current) --current->pendingWrites;
@@ -1354,9 +1361,9 @@ void ExtensionHost::Impl::appendReport(const PlaybackSessionEvent &event, MediaR
                 if (ok && (!storageHealthy || shuttingDown)) {
                     // The start committed but the admission was superseded.
                     // Its terminal report still belongs in the local outbox.
-                    done(true, u"Extension report storage is unavailable"_s);
+                    done(true, "Extension report storage is unavailable");
                 } else {
-                    done(ok, std::move(appendError));
+                    done(ok, appendError.toStdString());
                 }
             }
         });
@@ -1575,15 +1582,14 @@ void ExtensionHost::Impl::requestSecret(Entry &entry, quint64 generation, Extens
             });
         return;
     }
-    QByteArray value;
+    std::string value;
     if (put) {
         const Json *rawValue = jsonqt::findField(params, "value");
         const bool isStr = rawValue != nullptr && rawValue->is_string();
         if (isStr) {
-            const auto &s = rawValue->get_ref<const std::string &>();
-            value = QByteArray(s.data(), static_cast<qsizetype>(s.size()));
+            value = rawValue->get_ref<const std::string &>();
         }
-        const bool validSecret = isStr && !value.isEmpty() && value.size() <= ExtensionSecrets::maxValueBytes
+        const bool validSecret = isStr && !value.empty() && value.size() <= ExtensionSecrets::maxValueBytes
             && secretText(value).has_value();
         if (!validSecret) {
             ExtensionSecrets::wipe(value);
@@ -1594,10 +1600,11 @@ void ExtensionHost::Impl::requestSecret(Entry &entry, quint64 generation, Extens
 
     const auto id = entry.manifest.status.id;
     const muzaiten::native::Deadline deadline(incoming->remainingMs());
-    secrets.request(id, row->credentialFingerprint, ref->id, slot, operation, std::move(value), deadline,
+    secrets.request(id.toStdString(), row->credentialFingerprint.toStdString(), ref->id.toStdString(),
+        slot.toStdString(), operation, std::move(value), deadline,
         [incoming, permit] { return *permit && incoming->active(); },
         [this, id, ref = *ref, generation, operation, incoming, permit, reply = std::move(reply)]
-        (ExtensionSecrets::Result result, QByteArrayView bytes) {
+        (ExtensionSecrets::Result result, std::string_view bytes) {
             if (!incoming->active()) return;
             const auto *current = find(id);
             if (!current || !*permit || !currentSecretBinding(*current, generation, ref)) {
@@ -2067,14 +2074,14 @@ bool ExtensionHost::Impl::dispatchArtworkClear(Entry &entry)
         || !entry.process || !entry.process->ready()
         || !entry.manifest.status.granted.contains(ExtensionArtwork::capability))
         return false;
-    const auto key = artworkClearKey(entry.manifest.status.id);
-    const auto token = settings.setting(key);
-    if (token.isEmpty()) return false;
+    const std::string key = artworkClearKey(entry.manifest.status.id).toStdString();
+    const std::string token = settings.setting(key);
+    if (token.empty()) return false;
     entry.process->request(++nextRequest, u"resource.clear_cache"_s, Json::object(), ExtensionArtwork::deadlineMs,
         [this, key, token](Async::Result<Json> reply) {
             // A late receipt may only retire its own request. Unsupported helpers
             // have no blob-clear contract. Transient failures retry on next launch.
-            if ((reply.error.code == u"unknown_method"_s
+            if ((reply.error.code == "unknown_method"
                  || (reply.ok() && reply.value && jsonqt::boolField(*reply.value, "cleared", false)))
                 && settings.setting(key) == token)
                 settings.removeSetting(key);
@@ -2093,7 +2100,7 @@ bool ExtensionHost::Impl::start(Entry &entry, std::optional<ExtensionConnectionR
         || entry.manifest.path != releases.manifest(entry.manifest.status.id, release)
         || releases.verifyManagedFiles(entry.manifest.status.id, release);
     if (!managedFilesValid || !reread.valid || reread.fingerprint != entry.manifest.fingerprint
-        || readApproval(settings.setting(approvalKey(entry.manifest.status.id))).fingerprint != reread.fingerprint) {
+        || readApproval(QString::fromStdString(settings.setting(approvalKey(entry.manifest.status.id).toStdString()))).fingerprint != reread.fingerprint) {
         failPendingScoped(entry, QStringLiteral("extension_unavailable"),
                           QStringLiteral("Extension requires approval before starting"));
         failPendingTrackThumbs(entry.manifest.status.id);
@@ -2139,12 +2146,12 @@ bool ExtensionHost::Impl::start(Entry &entry, std::optional<ExtensionConnectionR
                                                             const std::optional<ExtensionConnectionRef> &scope, bool speculative) {
         MediaLease lease;
         lease.speculative = speculative;
-        lease.extensionId = id;
-        lease.leaseId = leaseId;
-        lease.occurrenceId = occurrence;
+        lease.extensionId = id.toStdString();
+        lease.leaseId = leaseId.toStdString();
+        lease.occurrenceId = occurrence.toStdString();
         lease.processGeneration = generation;
         if (scope) {
-            lease.connectionId = scope->id;
+            lease.connectionId = scope->id.toStdString();
             lease.connectionGeneration = scope->generation;
         }
         releaseLease(lease);
@@ -2244,16 +2251,16 @@ Async::RequestId ExtensionHost::Impl::requestTrackAction(const QString &id, cons
                                     const QString &accountPin, std::function<void(Async::Result<Json>)> done,
                                     bool requireAccountPin)
 {
-    const auto connection = q->serviceRouting()->connectionForAccountPin(id, accountPin);
-    if (!connection || (requireAccountPin && connection->isEmpty())) {
+    const auto connection = q->serviceRouting()->connectionForAccountPin(id.toStdString(), accountPin.toStdString());
+    if (!connection || (requireAccountPin && connection->empty())) {
         const auto requestId = ++nextRequest;
         post([requestId, done = std::move(done)]() mutable {
             done({requestId, 0, Async::Status::Failed, {},
-                  {u"needs_sign_in"_s, u"Sign in to the owning account to use this item."_s}});
+                  {"needs_sign_in", "Sign in to the owning account to use this item."}});
         });
         return requestId;
     }
-    if (!connection->isEmpty()) params["connection"] = jsonqt::jstr(*connection);
+    if (!connection->empty()) params["connection"] = *connection;
     return request(id, method, params, std::move(done));
 }
 
@@ -2328,8 +2335,8 @@ Async::RequestId ExtensionHost::Impl::request(const QString &id, const QString &
             case ExtensionReadiness::State::Ready:
                 break;
             }
-            Async::Error err{code, message};
-            err.reason = ExtensionProcess::publicReason(readiness->reason);
+            Async::Error err{code.toStdString(), message.toStdString()};
+            err.reason = ExtensionProcess::publicReason(readiness->reason).toStdString();
             post([requestId, err = std::move(err), done = std::move(done)]() mutable {
                 done({requestId, 0, Async::Status::Failed, {}, std::move(err)});
             });
@@ -2365,9 +2372,9 @@ Async::RequestId ExtensionHost::Impl::request(const QString &id, const QString &
                 || (entry->lastSpeculativeResolveAt > 0
                     && current - entry->lastSpeculativeResolveAt < cap.minSpeculativeResolveIntervalMs);
             if (paused || full) {
-                const QString code = paused ? QStringLiteral("prefetch_declined") : QStringLiteral("capacity_exhausted");
+                const std::string code = paused ? "prefetch_declined" : "capacity_exhausted";
                 post([requestId, code, done = std::move(done)]() mutable {
-                    done({requestId, 0, Async::Status::Failed, {}, {code, QStringLiteral("Speculative stream is unavailable")}});
+                    done({requestId, 0, Async::Status::Failed, {}, {code, "Speculative stream is unavailable"}});
                 });
                 return requestId;
             }
@@ -2382,12 +2389,12 @@ Async::RequestId ExtensionHost::Impl::request(const QString &id, const QString &
         || (deferForConnection && reopenRejectedLive)
         || (connectionRequiredFeature && usesConnections && !entry->binding && !hasStoredConn)
         || !start(*entry, deferForConnection ? expectedBinding : std::nullopt)) {
-        const QString code = (wrongAccount || (deferForConnection && reopenRejectedLive))
-            ? QStringLiteral("stale_connection")
+        const std::string code = (wrongAccount || (deferForConnection && reopenRejectedLive))
+            ? "stale_connection"
             : (connectionRequiredFeature && usesConnections && entry && !entry->binding && !hasStoredConn)
-            ? QStringLiteral("needs_sign_in") : QStringLiteral("extension_unavailable");
+            ? "needs_sign_in" : "extension_unavailable";
         post([requestId, code, done = std::move(done)]() mutable {
-            done({requestId, 0, Async::Status::Failed, {}, {code, QStringLiteral("Extension is unavailable or needs approval")}});
+            done({requestId, 0, Async::Status::Failed, {}, {code, "Extension is unavailable or needs approval"}});
         });
         return requestId;
     }
@@ -2409,8 +2416,8 @@ Async::RequestId ExtensionHost::Impl::request(const QString &id, const QString &
                 current->pendingLeaseResolves.remove(requestId);
                 current->speculativeResolves.remove(requestId);
                 if (speculative && current->speculativeAccount == account
-                    && (result.error.code == QStringLiteral("capacity_exhausted")
-                        || result.error.code == QStringLiteral("prefetch_declined"))) {
+                    && (result.error.code == "capacity_exhausted"
+                        || result.error.code == "prefetch_declined")) {
                     current->speculativeBlockedUntil = result.error.retryAfterMs
                         ? monotonicNow() + *result.error.retryAfterMs : -1;
                 }
@@ -2465,7 +2472,7 @@ void ExtensionHost::Impl::cancel(Async::RequestId requestId)
             requests.remove(requestId);
             post([requestId, done = std::move(done)]() mutable {
                 done({requestId, 0, Async::Status::Canceled, {},
-                      {QStringLiteral("canceled"), QStringLiteral("Extension request canceled")}});
+                      {"canceled", "Extension request canceled"}});
             });
             return;
         }
@@ -2476,7 +2483,7 @@ void ExtensionHost::Impl::cancel(Async::RequestId requestId)
             requests.remove(requestId);
             post([requestId, done = std::move(canceled.done)]() mutable {
                 if (done) done({requestId, 0, Async::Status::Canceled, {},
-                                {QStringLiteral("canceled"), QStringLiteral("Extension request canceled")}});
+                                {"canceled", "Extension request canceled"}});
             });
             return;
         }
@@ -2712,7 +2719,7 @@ void ExtensionHost::Impl::tick()
             requests.remove(expired.id);
             post([reqId = expired.id, done = std::move(expired.done)]() mutable {
                 if (done) done({reqId, 0, Async::Status::Failed, {},
-                                {QStringLiteral("timeout"), QStringLiteral("Extension connection did not open in time")}});
+                                {"timeout", "Extension connection did not open in time"}});
             });
         }
         if (!pendingTrackThumbs.isEmpty()) {
@@ -3160,7 +3167,7 @@ bool ExtensionHost::setServiceRoute(const QString &service, const QString &exten
         d->error = QStringLiteral("Invalid service token");
         return false;
     }
-    const QString key = ServiceRoutingTable::settingPrefix + trimmedService;
+    const std::string key = ServiceRoutingTable::settingPrefix + trimmedService.toStdString();
     if (trimmedExt.isEmpty()) {
         if (!d->settings.removeSetting(key)) {
             d->error = QStringLiteral("Cannot clear service route setting");
@@ -3171,7 +3178,7 @@ bool ExtensionHost::setServiceRoute(const QString &service, const QString &exten
             d->error = QStringLiteral("Invalid extension identifier");
             return false;
         }
-        if (!d->settings.setSetting(key, trimmedExt)) {
+        if (!d->settings.setSetting(key, trimmedExt.toStdString())) {
             d->error = QStringLiteral("Cannot save service route setting");
             return false;
         }
@@ -3186,7 +3193,7 @@ bool ExtensionHost::selectSecretBackend(ExtensionSecretBackend backend)
 {
     if (d->shuttingDown) return false;
     if (d->secrets.status().backend == backend) return true;
-    if (!d->settings.setSetting(secretBackendSetting, extensionSecretBackendName(backend))) return false;
+    if (!d->settings.setSetting(secretBackendSetting.toStdString(), extensionSecretBackendName(backend))) return false;
     ++d->backendRevision;
     d->secrets.selectBackend(backend);
     return true;
@@ -3214,12 +3221,17 @@ void ExtensionHost::transferSecrets(const QString &id, const ExtensionConnection
     if (!entry->secretBinding) entry->secretBinding = std::make_shared<std::atomic_bool>(true);
     const auto *row = Impl::currentConnection(*entry);
     const auto names = entry->manifest.secretSlots;
+    std::vector<std::string> namesStd;
+    namesStd.reserve(static_cast<std::size_t>(names.size()));
+    for (const QString &n : names) namesStd.push_back(n.toStdString());
     const auto active = [permit = entry->secretBinding, cancelPermit] { return *permit && *cancelPermit; };
     d->recordCredentials(*row, names, destination,
-        [this, id, fp = row->credentialFingerprint, connection, names, source, destination, removeVaultSource, active, selection = d->backendRevision,
+        [this, id = id.toStdString(), fp = row->credentialFingerprint.toStdString(),
+         connId = connection.id.toStdString(), namesStd = std::move(namesStd), source, destination,
+         removeVaultSource, active, selection = d->backendRevision,
          reply = std::move(reply)](bool ok) mutable {
             if (!ok || !active() || selection != d->backendRevision) { reply({ExtensionSecrets::Result::Cancelled, {}}); return; }
-            d->secrets.transfer(id, fp, connection.id, names, source, destination, removeVaultSource, active, std::move(reply));
+            d->secrets.transfer(id, fp, connId, namesStd, source, destination, removeVaultSource, active, std::move(reply));
         });
 }
 bool ExtensionHost::setEnabled(const QString &id, bool enabled, bool acknowledgeBacklog,
@@ -3378,7 +3390,7 @@ bool ExtensionHost::setEnabledForFingerprint(const QString &id, bool enabled, bo
 
 bool ExtensionHost::onlineReleaseChecks() const
 {
-    return d->settings.setting(u"extensions/online-release-checks"_s) == u"1";
+    return d->settings.setting("extensions/online-release-checks") == "1";
 }
 
 Json ExtensionHost::setAutoUpdate(const QString &id, bool enabled)
@@ -3388,7 +3400,7 @@ Json ExtensionHost::setAutoUpdate(const QString &id, bool enabled)
     const auto &status = statuses.first();
     if (status.releaseSource != u"managed") return failure(u"Extension is locally managed"_s);
     if (!status.autoUpdateEligible) return failure(u"Auto-update requires a signed update channel"_s);
-    if (!d->settings.setSetting(u"extensions/auto-update/"_s + id, enabled ? u"1"_s : u"0"_s))
+    if (!d->settings.setSetting("extensions/auto-update/" + id.toStdString(), enabled ? "1" : "0"))
         return failure(u"Could not save the auto-update setting"_s);
     if (enabled && onlineReleaseChecks()) d->pendingChecks.insert(id);
     else {
@@ -3401,7 +3413,7 @@ Json ExtensionHost::setAutoUpdate(const QString &id, bool enabled)
 
 bool ExtensionHost::setOnlineReleaseChecks(bool enabled)
 {
-    if (!d->settings.setSetting(u"extensions/online-release-checks"_s, enabled ? u"1"_s : u"0"_s)) return false;
+    if (!d->settings.setSetting("extensions/online-release-checks", enabled ? "1" : "0")) return false;
     if (enabled) d->releaseTimer.start(0);
     else {
         d->releaseTimer.stop();
@@ -3543,7 +3555,7 @@ void ExtensionHost::releaseCommand(const QString &operation, Json args, std::fun
                         return failed(u"Extension is already managed"_s);
                     if (d->hasLocalManifestOnDisk(ext))
                         return failed(u"Remove the local extension manifest before adopting a managed release"_s);
-                    if (d->settings.setting(approvalKey(ext)).isEmpty())
+                    if (d->settings.setting(approvalKey(ext).toStdString()).empty())
                         return failed(u"No local approval found to adopt"_s);
                 } else if (automatic) {
                     QString hold, reviewDigest;
@@ -3582,7 +3594,7 @@ void ExtensionHost::releaseCommand(const QString &operation, Json args, std::fun
                     || manifest.status.version != jsonqt::qstr(record, "version"))
                     return failed(u"Invalid staged extension manifest"_s);
                 if (!adoptLocal && (!entry || (prior.empty() && entry->manifest.path.isEmpty()))
-                    && !d->settings.setting(approvalKey(ext)).isEmpty())
+                    && !d->settings.setting(approvalKey(ext).toStdString()).empty())
                     return failed(u"Extension ID already has a locally managed approval. Remove the local manifest and pass --adopt-local to migrate."_s);
                 if (entry && (entry->updating || entry->opening || entry->removing))
                     return failed(u"Extension approval or connection is changing"_s);
@@ -3598,7 +3610,7 @@ void ExtensionHost::releaseCommand(const QString &operation, Json args, std::fun
                 Approval adoptedApproval;
 
                 if (adoptLocal) {
-                    priorApprovalRaw = d->settings.setting(approvalKey(ext));
+                    priorApprovalRaw = QString::fromStdString(d->settings.setting(approvalKey(ext).toStdString()));
                     adoptedApproval = readApproval(priorApprovalRaw);
                     QStringList added;
                     if (adoptedApproval.enabled) {
@@ -3643,7 +3655,7 @@ void ExtensionHost::releaseCommand(const QString &operation, Json args, std::fun
                            && !prior.empty()
                            && entry->approval.fingerprint == jsonqt::qstr(prior, "approved_files").toLatin1()) {
                     shouldActivate = true;
-                    priorApprovalRaw = d->settings.setting(approvalKey(ext));
+                    priorApprovalRaw = QString::fromStdString(d->settings.setting(approvalKey(ext).toStdString()));
                 }
 
                 if (!shouldActivate) {
@@ -4063,11 +4075,11 @@ Async::RequestId ExtensionHost::switchAccount(const QString &id, const QString &
                                               const QString &label, const QString &handle,
                                               std::function<void(Async::Result<Json>)> done)
 {
-    if (accountId == ExtensionCatalogue::extensionOwnerAccountToken) {
+    if (accountId.toStdString() == ExtensionCatalogue::extensionOwnerAccountToken) {
         if (done) {
             d->post([done = std::move(done)]() mutable {
                 done({0, 0, Async::Status::Failed, {},
-                      {QStringLiteral("invalid_connection"), QStringLiteral("Reserved account identifier")}});
+                      {"invalid_connection", "Reserved account identifier"}});
             });
         }
         return 0;
@@ -4428,7 +4440,7 @@ Json ExtensionHost::handleIpc(const QString &command, const Json &args)
             return failure(QStringLiteral("Extension input must be an object"));
         const auto request = invokeAction(id, action, jsonqt::fieldObject(args, "input"), [this](auto result) {
             if (result.ok()) actionReady(std::move(*result.value));
-            else notice(result.error.message, 10000);
+            else notice(QString::fromStdString(result.error.message), 10000);
         });
         return Json{{"ok", true}, {"accepted", true}, {"request", static_cast<qint64>(request)}};
     }

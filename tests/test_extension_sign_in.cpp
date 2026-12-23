@@ -282,8 +282,8 @@ private slots:
         QStringList notices;
         auto noticeConn = fixture.runtime.host().notice.connectScoped([&](const QString &msg, int) { notices.push_back(msg); });
         Track queued;
-        queued.path = fixture.root.filePath(u"synthetic-track.flac"_s);
-        queued.title = u"Queued before sign-in"_s;
+        queued.path = fixture.root.filePath(u"synthetic-track.flac"_s).toStdString();
+        queued.title = "Queued before sign-in";
         fixture.runtime.client().player()->appendTracks({queued});
         QTRY_VERIFY(fixture.runtime.client().player()->queue().size() == 1);
         QVERIFY(fixture.approveConnect(id, false));

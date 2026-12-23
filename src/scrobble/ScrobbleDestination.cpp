@@ -4,21 +4,20 @@
 #include "native/Json.h"
 #include "scrobble/ListenBrainzUrl.h"
 
-#include <QSet>
-
 #include <algorithm>
 #include <string>
+#include <string_view>
+#include <unordered_set>
 
 namespace {
 
 constexpr int kDocumentVersion = 1;
 
-constexpr auto kTypeLastFm = "lastfm";
-constexpr auto kTypeCompatible = "listenbrainz";
-QString typeToString(ScrobbleDestination::Type type)
+constexpr std::string_view kTypeLastFm = "lastfm";
+constexpr std::string_view kTypeCompatible = "listenbrainz";
+std::string_view typeToString(ScrobbleDestination::Type type)
 {
-    return type == ScrobbleDestination::Type::LastFm ? QString::fromLatin1(kTypeLastFm)
-                                                     : QString::fromLatin1(kTypeCompatible);
+    return type == ScrobbleDestination::Type::LastFm ? kTypeLastFm : kTypeCompatible;
 }
 
 }   // namespace
@@ -28,7 +27,7 @@ bool ScrobbleDestination::isReserved() const
     return id == ScrobbleDestinationConfig::lastFmId() || id == ScrobbleDestinationConfig::listenBrainzId();
 }
 
-const ScrobbleDestination *ScrobbleDestinationSet::find(const QString &id) const
+const ScrobbleDestination *ScrobbleDestinationSet::find(std::string_view id) const
 {
     for (const ScrobbleDestination &item : items) {
         if (item.id == id) {
@@ -38,19 +37,20 @@ const ScrobbleDestination *ScrobbleDestinationSet::find(const QString &id) const
     return nullptr;
 }
 
-QString ScrobbleDestinationSet::addCustom(const QString &name, const QString &apiRoot, bool enabled)
+std::string ScrobbleDestinationSet::addCustom(std::string name, std::string apiRoot, bool enabled)
 {
     ScrobbleDestination destination;
-    destination.id = QString::fromStdString(muzaiten::native::randomUuidV4());
+    destination.id = muzaiten::native::randomUuidV4();
     destination.type = ScrobbleDestination::Type::ListenBrainzCompatible;
-    destination.name = name;
-    destination.apiRoot = apiRoot;
+    destination.name = std::move(name);
+    destination.apiRoot = std::move(apiRoot);
     destination.enabled = enabled;
-    items.push_back(destination);
-    return destination.id;
+    std::string id = destination.id;
+    items.push_back(std::move(destination));
+    return id;
 }
 
-bool ScrobbleDestinationSet::setEnabled(const QString &id, bool enabled)
+bool ScrobbleDestinationSet::setEnabled(std::string_view id, bool enabled)
 {
     for (ScrobbleDestination &item : items) {
         if (item.id == id) {
@@ -63,29 +63,28 @@ bool ScrobbleDestinationSet::setEnabled(const QString &id, bool enabled)
 
 namespace ScrobbleDestinationConfig {
 
-QString lastFmId() { return QStringLiteral("lastfm"); }
-QString listenBrainzId() { return QStringLiteral("listenbrainz"); }
+std::string lastFmId() { return "lastfm"; }
+std::string listenBrainzId() { return "listenbrainz"; }
 
-bool isCustomId(const QString &id)
+bool isCustomId(std::string_view id)
 {
     if (id.size() != 36) {
         return false;
     }
     bool allZero = true;
-    for (qsizetype i = 0; i < 36; ++i) {
-        const QChar ch = id[i];
+    for (std::size_t i = 0; i < 36; ++i) {
+        const char ch = id[i];
         if (i == 8 || i == 13 || i == 18 || i == 23) {
-            if (ch != QLatin1Char('-')) {
+            if (ch != '-') {
                 return false;
             }
             continue;
         }
-        const char16_t u = ch.unicode();
-        const bool isHex = (u >= u'0' && u <= u'9') || (u >= u'a' && u <= u'f');
+        const bool isHex = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
         if (!isHex) {
             return false;
         }
-        if (u != u'0') {
+        if (ch != '0') {
             allZero = false;
         }
     }
@@ -97,23 +96,22 @@ ScrobbleDestinationSet defaults()
     ScrobbleDestination lastFm;
     lastFm.id = lastFmId();
     lastFm.type = ScrobbleDestination::Type::LastFm;
-    lastFm.name = QStringLiteral("Last.fm");
+    lastFm.name = "Last.fm";
 
     ScrobbleDestination listenBrainz;
     listenBrainz.id = listenBrainzId();
     listenBrainz.type = ScrobbleDestination::Type::ListenBrainzCompatible;
-    listenBrainz.name = QStringLiteral("ListenBrainz");
+    listenBrainz.name = "ListenBrainz";
     listenBrainz.apiRoot = ListenBrainzUrl::officialApiRoot();
 
     ScrobbleDestinationSet set;
-    set.items = {lastFm, listenBrainz};
+    set.items = {std::move(lastFm), std::move(listenBrainz)};
     return set;
 }
 
-ScrobbleDestinationSet fromJson(const QString &json)
+ScrobbleDestinationSet fromJson(std::string_view json)
 {
-    const std::string utf8 = json.toStdString();
-    const auto parsed = muzaiten::native::parseJson(utf8);
+    const auto parsed = muzaiten::native::parseJson(json);
     if (!parsed || !parsed->is_object()) {
         return defaults();
     }
@@ -123,20 +121,20 @@ ScrobbleDestinationSet fromJson(const QString &json)
     }
 
     ScrobbleDestinationSet set;
-    QSet<QString> seen;
+    std::unordered_set<std::string> seen;
     for (const auto &value : *array) {
         if (!value.is_object()) {
             continue;
         }
         ScrobbleDestination destination;
-        destination.id = QString::fromStdString(muzaiten::native::getString(value, "id"));
-        destination.name = QString::fromStdString(muzaiten::native::getString(value, "name"));
-        destination.apiRoot = QString::fromStdString(muzaiten::native::getString(value, "apiRoot"));
+        destination.id = muzaiten::native::getString(value, "id");
+        destination.name = muzaiten::native::getString(value, "name");
+        destination.apiRoot = muzaiten::native::getString(value, "apiRoot");
         destination.enabled = muzaiten::native::getBool(value, "enabled", false);
         destination.type = muzaiten::native::getString(value, "type") == kTypeLastFm
                                ? ScrobbleDestination::Type::LastFm
                                : ScrobbleDestination::Type::ListenBrainzCompatible;
-        if (destination.id.isEmpty() || seen.contains(destination.id)) {
+        if (destination.id.empty() || seen.contains(destination.id)) {
             continue;
         }
         if (!destination.isReserved()
@@ -157,21 +155,21 @@ ScrobbleDestinationSet fromJson(const QString &json)
             }
             destination.apiRoot = normalized.apiRoot;
         }
-        if (destination.name.isEmpty()) {
+        if (destination.name.empty()) {
             destination.name = destination.apiRoot;
         }
         seen.insert(destination.id);
-        set.items.push_back(destination);
-
+        set.items.push_back(std::move(destination));
     }
 
     // The reserved destinations are part of the contract, not of the saved data:
     // restore them at their canonical position if the document lost them.
     const ScrobbleDestinationSet fallback = defaults();
-    for (int index = 0; index < fallback.items.size(); ++index) {
-        const ScrobbleDestination &reserved = fallback.items.at(index);
+    for (std::size_t index = 0; index < fallback.items.size(); ++index) {
+        const ScrobbleDestination &reserved = fallback.items[index];
         if (!seen.contains(reserved.id)) {
-            set.items.insert(std::min<qsizetype>(index, set.items.size()), reserved);
+            const auto pos = static_cast<std::ptrdiff_t>(std::min(index, set.items.size()));
+            set.items.insert(set.items.begin() + pos, reserved);
         }
     }
     // Reserved URLs are ours to define, so a stale or absent one is corrected
@@ -189,16 +187,16 @@ ScrobbleDestinationSet fromJson(const QString &json)
     return set;
 }
 
-QString toJson(const ScrobbleDestinationSet &destinations)
+std::string toJson(const ScrobbleDestinationSet &destinations)
 {
     using muzaiten::native::Json;
     Json array = Json::array();
     for (const ScrobbleDestination &item : destinations.items) {
         Json object = Json::object();
-        object["id"] = item.id.toStdString();
-        object["type"] = typeToString(item.type).toStdString();
-        object["name"] = item.name.toStdString();
-        object["apiRoot"] = item.apiRoot.toStdString();
+        object["id"] = item.id;
+        object["type"] = std::string(typeToString(item.type));
+        object["name"] = item.name;
+        object["apiRoot"] = item.apiRoot;
         object["enabled"] = item.enabled;
         array.push_back(std::move(object));
     }
@@ -206,33 +204,34 @@ QString toJson(const ScrobbleDestinationSet &destinations)
     Json root = Json::object();
     root["version"] = kDocumentVersion;
     root["destinations"] = std::move(array);
-    return QString::fromStdString(muzaiten::native::dumpJson(root));
+    return muzaiten::native::dumpJson(root);
 }
 
-QString documentSettingKey() { return QStringLiteral("scrobble.destinations"); }
+std::string documentSettingKey() { return "scrobble.destinations"; }
 
-QString customTokenSettingPrefix() { return QStringLiteral("scrobble.destination."); }
+std::string customTokenSettingPrefix() { return "scrobble.destination."; }
 
-QStringList orphanTokenKeys(const QStringList &tokenKeys, const ScrobbleDestinationSet &loaded)
+std::vector<std::string> orphanTokenKeys(const std::vector<std::string> &tokenKeys,
+                                         const ScrobbleDestinationSet &loaded)
 {
-    QSet<QString> loadedIds;
+    std::unordered_set<std::string> loadedIds;
     loadedIds.reserve(loaded.items.size());
     for (const ScrobbleDestination &destination : loaded.items) {
         loadedIds.insert(destination.id);
     }
 
-    const QString prefix = customTokenSettingPrefix();
-    const QString suffix = QStringLiteral(".token");
-    QStringList orphans;
-    for (const QString &key : tokenKeys) {
-        if (!key.startsWith(prefix) || !key.endsWith(suffix)) {
+    const std::string prefix = customTokenSettingPrefix();
+    constexpr std::string_view suffix = ".token";
+    std::vector<std::string> orphans;
+    for (const std::string &key : tokenKeys) {
+        if (!key.starts_with(prefix) || !key.ends_with(suffix)) {
             continue;
         }
-        const qsizetype idLength = key.size() - prefix.size() - suffix.size();
-        if (idLength <= 0) {
+        if (key.size() <= prefix.size() + suffix.size()) {
             continue;
         }
-        const QString id = key.sliced(prefix.size(), idLength);
+        const std::size_t idLength = key.size() - prefix.size() - suffix.size();
+        const std::string id = key.substr(prefix.size(), idLength);
         if (!isCustomId(id) || tokenSettingKey(id) != key) {
             continue;
         }
@@ -245,8 +244,8 @@ QStringList orphanTokenKeys(const QStringList &tokenKeys, const ScrobbleDestinat
 
 ScrobbleDestinationSet load(const SettingReader &read)
 {
-    const QString document = read(documentSettingKey());
-    if (!document.isEmpty()) {
+    const std::string document = read(documentSettingKey());
+    if (!document.empty()) {
         return fromJson(document);
     }
 
@@ -255,9 +254,8 @@ ScrobbleDestinationSet load(const SettingReader &read)
     // used to hold them so nothing silently stops scrobbling.
     ScrobbleDestinationSet set = defaults();
     for (ScrobbleDestination &item : set.items) {
-        const QString legacyKey = item.id == lastFmId() ? QStringLiteral("lastfm.enabled")
-                                                        : QStringLiteral("listenbrainz.enabled");
-        item.enabled = read(legacyKey) == QLatin1String("true");
+        const std::string legacyKey = item.id == lastFmId() ? "lastfm.enabled" : "listenbrainz.enabled";
+        item.enabled = read(legacyKey) == "true";
     }
     return set;
 }
@@ -271,21 +269,23 @@ void save(const SettingWriter &write, const ScrobbleDestinationSet &destinations
         if (!item.isReserved()) {
             continue;
         }
-        const QString legacyKey = item.id == lastFmId() ? QStringLiteral("lastfm.enabled")
-                                                        : QStringLiteral("listenbrainz.enabled");
-        write(legacyKey, item.enabled ? QStringLiteral("true") : QStringLiteral("false"));
+        const std::string legacyKey = item.id == lastFmId() ? "lastfm.enabled" : "listenbrainz.enabled";
+        write(legacyKey, item.enabled ? "true" : "false");
     }
 }
 
-QString tokenSettingKey(const QString &id)
+std::string tokenSettingKey(std::string_view id)
 {
     if (id == listenBrainzId()) {
-        return QStringLiteral("listenbrainz.token");
+        return "listenbrainz.token";
     }
     if (!isCustomId(id)) {
         return {};
     }
-    return customTokenSettingPrefix() + id + QStringLiteral(".token");
+    std::string out = customTokenSettingPrefix();
+    out.append(id);
+    out.append(".token");
+    return out;
 }
 
 }   // namespace ScrobbleDestinationConfig

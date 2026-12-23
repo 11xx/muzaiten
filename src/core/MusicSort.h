@@ -1,8 +1,8 @@
 #pragma once
 
-#include <QString>
-
 #include <functional>
+#include <string>
+#include <string_view>
 #include <vector>
 
 struct Track;
@@ -49,8 +49,8 @@ int compareField(SortField field, const Album &a, const Album &b);
 // The curated fallback chain for a given primary field (excludes the primary).
 const std::vector<SortField> &tiebreakChainFor(SortField primary);
 
-QString sortFieldToString(SortField field);
-SortField sortFieldFromString(const QString &value, SortField fallback);
+std::string sortFieldToString(SortField field);
+SortField sortFieldFromString(std::string_view value, SortField fallback);
 
 // Builds a strict-weak-ordering comparator for std::sort / std::stable_sort.
 template <class T>

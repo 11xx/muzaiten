@@ -2,8 +2,10 @@
 
 #include "core/FoldKey.h"
 #include "core/GenreTags.h"
+#include "native/Utf8.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <utility>
 
@@ -13,24 +15,30 @@ constexpr double kMinimumCentroidNorm = 1e-12;
 
 int trackYear(const Track &track)
 {
-    const QString date = !track.originalDate.isEmpty() ? track.originalDate : track.date;
+    const std::string &date = !track.originalDate.empty() ? track.originalDate : track.date;
     if (date.size() < 4) {
         return 0;
     }
-    bool ok = false;
-    const int year = QStringView(date).left(4).toInt(&ok);
-    return ok ? year : 0;
+    int year = 0;
+    const auto [ptr, ec] = std::from_chars(date.data(), date.data() + 4, year);
+    return (ec == std::errc{} && ptr == date.data() + 4) ? year : 0;
 }
 
-qint64 trackAffinityScore(const Track &track, const QHash<QString, TrackScorer::Affinity> &affinities)
+std::int64_t trackAffinityScore(
+    const Track &track,
+    const std::unordered_map<std::string, TrackScorer::Affinity> &affinities)
 {
-    const TrackScorer::Affinity affinity = affinities.value(track.path);
-    return qint64{affinity.finished} + affinity.listenCount + affinity.playEvents
+    const auto it = affinities.find(track.path);
+    if (it == affinities.end()) {
+        return 0;
+    }
+    const TrackScorer::Affinity &affinity = it->second;
+    return std::int64_t{affinity.finished} + affinity.listenCount + affinity.playEvents
         + affinity.baselineMax - affinity.skipped;
 }
 
 bool morePreferredTrack(const Track &left, const Track &right,
-                        const QHash<QString, TrackScorer::Affinity> &affinities)
+                        const std::unordered_map<std::string, TrackScorer::Affinity> &affinities)
 {
     if (left.effectiveRating0To100 != right.effectiveRating0To100) {
         return left.effectiveRating0To100 > right.effectiveRating0To100;
@@ -46,15 +54,15 @@ bool morePreferredTrack(const Track &left, const Track &right,
     return left.path < right.path;
 }
 
-QString deduplicationSongKey(const Track &track, const QString &resolvedSongKey)
+std::string deduplicationSongKey(const Track &track, const std::string &resolvedSongKey)
 {
-    if (resolvedSongKey.isEmpty()) {
+    if (resolvedSongKey.empty()) {
         return {};
     }
-    const bool hasExplicitIdentity = !track.musicBrainz.recordingId.isEmpty()
-        || !track.title.trimmed().isEmpty()
-        || (track.localCatalogue && !track.localCatalogue->canonicalRecording.isEmpty());
-    return hasExplicitIdentity ? resolvedSongKey : QString{};
+    const bool hasExplicitIdentity = !track.musicBrainz.recordingId.empty()
+        || !muzaiten::native::trimUnicode(track.title).empty()
+        || (track.localCatalogue && !track.localCatalogue->canonicalRecording.empty());
+    return hasExplicitIdentity ? resolvedSongKey : std::string{};
 }
 
 } // namespace
@@ -69,22 +77,22 @@ AudioCentroidBuilder::AudioCentroidBuilder(int expectedDimension, int maxGroups)
 
 bool AudioCentroidBuilder::isFull() const
 {
-    return m_contentGroupIds.size() >= m_maxGroups;
+    return static_cast<int>(m_contentGroupIds.size()) >= m_maxGroups;
 }
 
 bool AudioCentroidBuilder::addTrack(const Track &track,
-                                    qint64 contentGroupId,
-                                    const QVector<float> &embedding,
-                                    const QString &resolvedSongKey)
+                                    std::int64_t contentGroupId,
+                                    const std::vector<float> &embedding,
+                                    const std::string &resolvedSongKey)
 {
-    if (isFull() || contentGroupId < 0 || m_seenGroups.contains(contentGroupId) || embedding.isEmpty()) {
+    if (isFull() || contentGroupId < 0 || m_seenGroups.contains(contentGroupId) || embedding.empty()) {
         return false;
     }
-    const QString songKey = deduplicationSongKey(track, resolvedSongKey);
-    if (!songKey.isEmpty() && m_seenSongKeys.contains(songKey)) {
+    const std::string songKey = deduplicationSongKey(track, resolvedSongKey);
+    if (!songKey.empty() && m_seenSongKeys.contains(songKey)) {
         return false;
     }
-    if (m_targetDimension > 0 && embedding.size() != m_targetDimension) {
+    if (m_targetDimension > 0 && static_cast<int>(embedding.size()) != m_targetDimension) {
         return false;
     }
 
@@ -107,19 +115,19 @@ bool AudioCentroidBuilder::addTrack(const Track &track,
     if (m_targetDimension <= 0) {
         m_targetDimension = static_cast<int>(embedding.size());
     }
-    if (m_sum.isEmpty()) {
+    if (m_sum.empty()) {
         m_sum.resize(embedding.size(), 0.0);
     }
-    for (qsizetype i = 0; i < embedding.size(); ++i) {
-        m_sum[i] += static_cast<double>(embedding.at(i)) / norm;
+    for (std::size_t i = 0; i < embedding.size(); ++i) {
+        m_sum[i] += static_cast<double>(embedding[i]) / norm;
     }
 
     m_seenGroups.insert(contentGroupId);
-    if (!songKey.isEmpty()) {
+    if (!songKey.empty()) {
         m_seenSongKeys.insert(songKey);
     }
     m_contentGroupIds.push_back(contentGroupId);
-    if (m_primaryPath.isEmpty()) {
+    if (m_primaryPath.empty()) {
         m_primaryPath = track.path;
     }
     return true;
@@ -127,7 +135,7 @@ bool AudioCentroidBuilder::addTrack(const Track &track,
 
 AudioCentroid AudioCentroidBuilder::finish() const
 {
-    if (m_sum.isEmpty() || m_contentGroupIds.isEmpty()) {
+    if (m_sum.empty() || m_contentGroupIds.empty()) {
         return {};
     }
 
@@ -156,30 +164,25 @@ AudioCentroid AudioCentroidBuilder::finish() const
     return centroid;
 }
 
-QStringList aggregateSeedGenres(const QVector<QPair<QString, int>> &genreCounts,
-                                const QHash<QString, QString> &aliases,
-                                const QSet<QString> &ignored,
-                                int cap)
+std::vector<std::string> aggregateSeedGenres(
+    const std::vector<std::pair<std::string, int>> &genreCounts,
+    const std::unordered_map<std::string, std::string> &aliases,
+    const std::unordered_set<std::string> &ignored,
+    int cap)
 {
-    std::unordered_map<std::string, std::string> nativeAliases;
-    nativeAliases.reserve(static_cast<std::size_t>(aliases.size()));
-    for (auto it = aliases.cbegin(); it != aliases.cend(); ++it) {
-        nativeAliases.emplace(it.key().toStdString(), it.value().toStdString());
-    }
-    QHash<QString, int> canonicalCounts;
+    std::unordered_map<std::string, int> canonicalCounts;
     for (const auto &[genre, count] : genreCounts) {
-        const std::string canonicalStd = GenreTags::canonical(genre.toStdString(), nativeAliases);
-        const QString canonical = QString::fromStdString(canonicalStd);
-        if (canonical.isEmpty() || GenreTags::isNonGenre(canonicalStd) || ignored.contains(canonical) || count <= 0) {
+        const std::string canonical = GenreTags::canonical(genre, aliases);
+        if (canonical.empty() || GenreTags::isNonGenre(canonical) || ignored.contains(canonical) || count <= 0) {
             continue;
         }
         canonicalCounts[canonical] += count;
     }
 
-    QVector<QPair<QString, int>> ordered;
+    std::vector<std::pair<std::string, int>> ordered;
     ordered.reserve(canonicalCounts.size());
-    for (auto it = canonicalCounts.cbegin(); it != canonicalCounts.cend(); ++it) {
-        ordered.push_back({it.key(), it.value()});
+    for (const auto &[genre, count] : canonicalCounts) {
+        ordered.emplace_back(genre, count);
     }
     std::sort(ordered.begin(), ordered.end(), [](const auto &left, const auto &right) {
         if (left.second != right.second) {
@@ -188,18 +191,18 @@ QStringList aggregateSeedGenres(const QVector<QPair<QString, int>> &genreCounts,
         return left.first < right.first;
     });
 
-    QStringList genres;
-    const int limit = std::min(std::max(0, cap), static_cast<int>(ordered.size()));
+    std::vector<std::string> genres;
+    const std::size_t limit = std::min(static_cast<std::size_t>(std::max(0, cap)), ordered.size());
     genres.reserve(limit);
-    for (int i = 0; i < limit; ++i) {
-        genres.push_back(ordered.at(i).first);
+    for (std::size_t i = 0; i < limit; ++i) {
+        genres.push_back(ordered[i].first);
     }
     return genres;
 }
 
-int medianTrackYear(const QVector<Track> &tracks)
+int medianTrackYear(const std::vector<Track> &tracks)
 {
-    QVector<int> years;
+    std::vector<int> years;
     years.reserve(tracks.size());
     for (const Track &track : tracks) {
         const int year = trackYear(track);
@@ -207,21 +210,21 @@ int medianTrackYear(const QVector<Track> &tracks)
             years.push_back(year);
         }
     }
-    if (years.isEmpty()) {
+    if (years.empty()) {
         return 0;
     }
     std::sort(years.begin(), years.end());
-    const int mid = static_cast<int>(years.size() / 2);
+    const std::size_t mid = years.size() / 2;
     if (years.size() % 2 == 1) {
-        return years.at(mid);
+        return years[mid];
     }
-    return (years.at(mid - 1) + years.at(mid)) / 2;
+    return (years[mid - 1] + years[mid]) / 2;
 }
 
-Track representativeTrack(const QVector<Track> &tracks,
-                          const QHash<QString, TrackScorer::Affinity> &affinities)
+Track representativeTrack(const std::vector<Track> &tracks,
+                          const std::unordered_map<std::string, TrackScorer::Affinity> &affinities)
 {
-    if (tracks.isEmpty()) {
+    if (tracks.empty()) {
         return {};
     }
 
@@ -231,14 +234,15 @@ Track representativeTrack(const QVector<Track> &tracks,
     return *std::max_element(tracks.cbegin(), tracks.cend(), lessPreferred);
 }
 
-QVector<Track> rankedEligibleTracks(const QVector<Track> &tracks,
-                                    const QHash<QString, TrackScorer::Affinity> &affinities,
-                                    const QSet<QString> &excludedPaths)
+std::vector<Track> rankedEligibleTracks(
+    const std::vector<Track> &tracks,
+    const std::unordered_map<std::string, TrackScorer::Affinity> &affinities,
+    const std::unordered_set<std::string> &excludedPaths)
 {
-    QVector<Track> eligible;
+    std::vector<Track> eligible;
     eligible.reserve(tracks.size());
     for (const Track &track : tracks) {
-        if (track.path.isEmpty() || track.hasServiceSource() || excludedPaths.contains(track.path)) {
+        if (track.path.empty() || track.hasServiceSource() || excludedPaths.contains(track.path)) {
             continue;
         }
         eligible.push_back(track);
@@ -249,39 +253,43 @@ QVector<Track> rankedEligibleTracks(const QVector<Track> &tracks,
     return eligible;
 }
 
-AudioCentroid aggregateAudioCentroid(const QVector<Track> &tracks,
-                                     const QHash<QString, TrackScorer::Affinity> &affinities,
-                                     const QHash<QString, qint64> &contentGroupsByPath,
-                                     const QHash<qint64, QVector<float>> &embeddingsByGroup,
-                                     const QSet<QString> &excludedPaths,
-                                     const QHash<QString, QString> &resolvedSongKeys,
-                                     int expectedDimension,
-                                     int maxGroups)
+AudioCentroid aggregateAudioCentroid(
+    const std::vector<Track> &tracks,
+    const std::unordered_map<std::string, TrackScorer::Affinity> &affinities,
+    const std::unordered_map<std::string, std::int64_t> &contentGroupsByPath,
+    const std::unordered_map<std::int64_t, std::vector<float>> &embeddingsByGroup,
+    const std::unordered_set<std::string> &excludedPaths,
+    const std::unordered_map<std::string, std::string> &resolvedSongKeys,
+    int expectedDimension,
+    int maxGroups)
 {
-    const QVector<Track> ranked = rankedEligibleTracks(tracks, affinities, excludedPaths);
+    const std::vector<Track> ranked = rankedEligibleTracks(tracks, affinities, excludedPaths);
     AudioCentroidBuilder builder(expectedDimension, maxGroups);
     for (const Track &track : ranked) {
         if (builder.isFull()) {
             break;
         }
-        const qint64 groupId = contentGroupsByPath.value(track.path, -1);
-        if (groupId < 0) {
+        const auto git = contentGroupsByPath.find(track.path);
+        if (git == contentGroupsByPath.end() || git->second < 0) {
             continue;
         }
-        const auto embeddingIt = embeddingsByGroup.constFind(groupId);
-        if (embeddingIt == embeddingsByGroup.cend()) {
+        const std::int64_t groupId = git->second;
+        const auto embeddingIt = embeddingsByGroup.find(groupId);
+        if (embeddingIt == embeddingsByGroup.end()) {
             continue;
         }
-        builder.addTrack(track, groupId, embeddingIt.value(), resolvedSongKeys.value(track.path));
+        const auto sit = resolvedSongKeys.find(track.path);
+        const std::string songKey = sit != resolvedSongKeys.end() ? sit->second : std::string{};
+        builder.addTrack(track, groupId, embeddingIt->second, songKey);
     }
     return builder.finish();
 }
 
-TrackScorer::Candidate syntheticSeedCandidate(const QString &artistName,
-                                              const QStringList &genresFolded,
+TrackScorer::Candidate syntheticSeedCandidate(const std::string &artistName,
+                                              const std::vector<std::string> &genresFolded,
                                               int year,
-                                              qint64 contentGroupId,
-                                              QVector<float> audioCentroid)
+                                              std::int64_t contentGroupId,
+                                              std::vector<float> audioCentroid)
 {
     TrackScorer::Candidate seed;
     seed.artistFolded = FoldKey::fold(artistName);

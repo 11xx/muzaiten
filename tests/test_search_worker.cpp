@@ -1,7 +1,7 @@
 #include "StoreFixtureFile.h"
 #include "app/AppPaths.h"
 #include "db/Database.h"
-#include "db/SqlUtilQt.h"
+#include "TestSqlUtilQt.h"
 #include "search/IndexCache.h"
 #include "native/EventLoop.h"
 #include "search/SearchWorker.h"
@@ -31,8 +31,8 @@ struct WriterGate {
 
     SearchWorker::CacheWriter writer()
     {
-        return [this](const QString &path, const CacheSignature &signature,
-                      const QVector<SearchRecord> &records, const std::function<bool()> &cancelled) {
+        return [this](const std::string &path, const CacheSignature &signature,
+                      const std::vector<SearchRecord> &records, const std::function<bool()> &cancelled) {
             ++calls;
             std::unique_ptr<IndexCache::PreparedWrite> prepared;
             if (holdPrepared) prepared = IndexCache::prepare(path, signature, records, cancelled);
@@ -51,9 +51,9 @@ public:
     {
         auto *loop = &muzaiten::native::EventLoop::requireCurrent();
         const auto token = m_alive.token();
-        m_conns.push_back(worker->cacheDecision.connectScoped(token, [this, loop, token](QString reason, qint64 rev) {
+        m_conns.push_back(worker->cacheDecision.connectScoped(token, [this, loop, token](std::string reason, std::int64_t rev) {
             muzaiten::native::postGuarded(*loop, token, [this, reason = std::move(reason), rev]() {
-                emit cacheDecision(reason, rev);
+                emit cacheDecision(QString::fromStdString(reason), rev);
             });
         }));
         m_conns.push_back(worker->indexLoaded.connectScoped(token, [this, loop, token](int count) {
@@ -68,9 +68,9 @@ public:
         m_conns.push_back(worker->indexRefreshed.connectScoped(token, [this, loop, token](int count) {
             muzaiten::native::postGuarded(*loop, token, [this, count]() { emit indexRefreshed(count); });
         }));
-        m_conns.push_back(worker->resultsReady.connectScoped(token, [this, loop, token](quint64 queryId, QVector<Search::ScoredResult> results, int total, int hidden) {
+        m_conns.push_back(worker->resultsReady.connectScoped(token, [this, loop, token](std::uint64_t queryId, std::vector<Search::ScoredResult> results, int total, int hidden) {
             muzaiten::native::postGuarded(*loop, token, [this, queryId, results = std::move(results), total, hidden]() mutable {
-                emit resultsReady(queryId, std::move(results), total, hidden);
+                emit resultsReady(queryId, QVector<Search::ScoredResult>(results.begin(), results.end()), total, hidden);
             });
         }));
         m_conns.push_back(worker->cacheWriteFinished.connectScoped(token, [this, loop, token](bool published) {
@@ -167,12 +167,13 @@ private:
     Track m_track;
 
     QString dbPath() const { return m_temp->filePath(QStringLiteral("library.sqlite")); }
-    QString cachePath() const { return IndexCache::defaultPath(); }
+    std::string cachePathStd() const { return IndexCache::defaultPath(); }
+    QString cachePath() const { return QString::fromStdString(IndexCache::defaultPath()); }
     CacheSignature signature() const { return IndexCache::currentSignature(*m_db); }
 
     bool retag(const QString &title)
     {
-        m_track.title = title;
+        m_track.title = title.toStdString();
         return m_db->upsertTrack(m_track);
     }
 
@@ -184,12 +185,12 @@ private:
         if (!m_db->beginTransaction()) return false;
         for (int i = 0; i < count; ++i) {
             Track track;
-            track.title = QString::fromUtf8(titles[i % std::size(titles)]) + QLatin1Char(' ') + QString::number(i);
-            track.artistName = track.albumArtistName = QString::fromUtf8(titles[(i / 50) % std::size(titles)]);
-            track.albumTitle = QString::fromUtf8(titles[(i / 12) % std::size(titles)]);
-            track.parentDir = QStringLiteral("/fixture/bulk/%1").arg(i / 12);
-            track.filename = QStringLiteral("%1.flac").arg(i);
-            track.path = track.parentDir + QLatin1Char('/') + track.filename;
+            track.title = std::string(titles[i % std::size(titles)]) + ' ' + std::to_string(i);
+            track.artistName = track.albumArtistName = std::string(titles[(i / 50) % std::size(titles)]);
+            track.albumTitle = std::string(titles[(i / 12) % std::size(titles)]);
+            track.parentDir = "/fixture/bulk/" + std::to_string(i / 12);
+            track.filename = std::to_string(i) + ".flac";
+            track.path = track.parentDir + '/' + track.filename;
             if (!m_db->upsertTrack(track)) {
                 m_db->rollbackTransaction();
                 return false;
@@ -200,7 +201,7 @@ private:
 
     bool seedCache()
     {
-        return IndexCache::write(cachePath(), signature(), m_db->allTracksForSearch());
+        return IndexCache::write(cachePathStd(), signature(), m_db->allTracksForSearch());
     }
 
 private slots:
@@ -216,13 +217,13 @@ private slots:
         QVERIFY(m_temp->isValid());
         qputenv("MUZAITEN_STATE_ROOT", m_temp->path().toUtf8());
         qputenv("MUZAITEN_CACHE_DIR", m_temp->filePath(QStringLiteral("cache")).toUtf8());
-        m_db = std::make_unique<Database>(QStringLiteral("worker-test-source"));
-        QVERIFY2(m_db->open(dbPath()), qPrintable(m_db->lastError()));
-        m_track.path = QStringLiteral("/fixture/example.flac");
-        m_track.parentDir = QStringLiteral("/fixture");
-        m_track.filename = QStringLiteral("example.flac");
-        m_track.artistName = m_track.albumArtistName = QStringLiteral("Artist");
-        m_track.albumTitle = QStringLiteral("Album");
+        m_db = std::make_unique<Database>("worker-test-source");
+        QVERIFY2(m_db->open(dbPath().toStdString()), m_db->lastError().c_str());
+        m_track.path = "/fixture/example.flac";
+        m_track.parentDir = "/fixture";
+        m_track.filename = "example.flac";
+        m_track.artistName = m_track.albumArtistName = "Artist";
+        m_track.albumTitle = "Album";
         QVERIFY(retag(QStringLiteral("Original")));
     }
 
@@ -244,7 +245,7 @@ private slots:
             qint64 queryNs = -1;
             connect(&running.observer, &WorkerObserver::indexLoaded, &running.observer, [&running, &queryTimer] {
                 queryTimer.start();
-                running.worker->submitQuery(1, QStringLiteral("original"), false);
+                running.worker->submitQuery(1, "original", false);
             });
             connect(&running.observer, &WorkerObserver::resultsReady, &running.observer, [&queryTimer, &queryNs] {
                 queryNs = queryTimer.nsecsElapsed();
@@ -256,18 +257,18 @@ private slots:
             QTRY_COMPARE(results.count(), 1);
             QCOMPARE(results.first().at(2).toInt(), 1);
             QCOMPARE(finished.count(), 0);
-            QVERIFY(!IndexCache::read(cachePath()).ok);
+            QVERIFY(!IndexCache::read(cachePathStd()).ok);
             QVERIFY(queryNs >= 0);
             qInfo("Query received while serialization held: %.3f ms since submission (QtTest event loop)",
                   static_cast<double>(queryNs) / 1000000.0);
             gate->release.release();
             QTRY_COMPARE(finished.count(), 1);
             QVERIFY(finished.first().first().toBool());
-            auto saved = IndexCache::read(cachePath());
+            auto saved = IndexCache::read(cachePathStd());
             QVERIFY(saved.ok);
             QVERIFY(saved.signature == signature());
-            QCOMPARE(saved.records.size(), 1);
-            QCOMPARE(saved.records.first().title, QStringLiteral("Original"));
+            QCOMPARE(saved.records.size(), std::size_t{1});
+            QCOMPARE(saved.records.front().title, std::string("Original"));
         }
         WorkerThread warm(dbPath(), gate);
         QSignalSpy decision(&warm.observer, &WorkerObserver::cacheDecision);
@@ -278,7 +279,7 @@ private slots:
         QTRY_COMPARE(loaded.count(), 1);
         QCOMPARE(decision.first().first().toString(), QStringLiteral("hit"));
         QCOMPARE(grew.count(), 0);
-        warm.worker->submitQuery(2, QStringLiteral("original"), false);
+        warm.worker->submitQuery(2, "original", false);
         QTRY_COMPARE(results.count(), 1);
         QCOMPARE(results.first().at(2).toInt(), 1);
         QCOMPARE(gate->calls.load(), 1);
@@ -306,10 +307,10 @@ private slots:
         gate->release.release();
         QTRY_COMPARE(finished.count(), 2);
         QVERIFY(finished.last().first().toBool());
-        const auto saved = IndexCache::read(cachePath());
+        const auto saved = IndexCache::read(cachePathStd());
         QVERIFY(saved.ok);
         QVERIFY(saved.signature == signature());
-        QCOMPARE(saved.records.first().title, QStringLiteral("Retagged"));
+        QCOMPARE(saved.records.front().title, std::string("Retagged"));
     }
 
     void supersededPreparedWriteCannotOvertakeLatestBuild()
@@ -332,7 +333,7 @@ private slots:
         running.build(true);
         QTRY_COMPARE(refreshed.count(), 3);
         QCOMPARE(gate->calls.load(), 1);
-        running.worker->submitQuery(1, QStringLiteral("latest"), false);
+        running.worker->submitQuery(1, "latest", false);
         QTRY_COMPARE(results.count(), 1);
         QCOMPARE(results.first().at(2).toInt(), 1);
         gate->release.release();
@@ -345,10 +346,10 @@ private slots:
         gate->release.release();
         QTRY_COMPARE(finished.count(), 2);
         QVERIFY(finished.last().first().toBool());
-        const auto saved = IndexCache::read(cachePath());
+        const auto saved = IndexCache::read(cachePathStd());
         QVERIFY(saved.ok);
         QVERIFY(saved.signature == signature());
-        QCOMPARE(saved.records.first().title, QStringLiteral("Latest"));
+        QCOMPARE(saved.records.front().title, std::string("Latest"));
     }
 
     void clearDiscardsPreparedWriteAndReleasesIndex()
@@ -362,13 +363,13 @@ private slots:
         QTRY_VERIFY(gate->entered.available() > 0);
         QVERIFY(gate->entered.tryAcquire());
         running.sync([&] { running.worker->clearIndex(); });
-        running.worker->submitQuery(1, QStringLiteral("original"), false);
+        running.worker->submitQuery(1, "original", false);
         QTRY_COMPARE(results.count(), 1);
         QCOMPARE(results.first().at(2).toInt(), 0);
         gate->release.release();
         QTRY_COMPARE(finished.count(), 1);
         QVERIFY(!finished.first().first().toBool());
-        QVERIFY(!IndexCache::read(cachePath()).ok);
+        QVERIFY(!IndexCache::read(cachePathStd()).ok);
         QCOMPARE(QDir(QString::fromStdString(AppPaths::cacheDir())).entryList(QDir::Files).size(), 0);
     }
 
@@ -380,14 +381,14 @@ private slots:
         QSignalSpy results(&running.observer, &WorkerObserver::resultsReady);
         auto grewConn = running.worker->indexGrew.connectScoped([&running](int) {
             running.worker->clearIndex();
-            running.worker->submitQuery(1, QStringLiteral("original"), false);
+            running.worker->submitQuery(1, "original", false);
         });
         running.build();
         QTRY_COMPARE(results.count(), 1);
         QCOMPARE(grew.count(), 1);
         QCOMPARE(loaded.count(), 0);
         QCOMPARE(results.first().at(2).toInt(), 0);
-        QVERIFY(!IndexCache::read(cachePath()).ok);
+        QVERIFY(!IndexCache::read(cachePathStd()).ok);
     }
 
     void clearDuringParallelFoldSupersedesStream()
@@ -426,44 +427,44 @@ private slots:
         QVERIFY(poster->wait(30000));
         running.sync({});
         connection.disconnect();
-        running.worker->submitQuery(1, QStringLiteral("original"), false);
+        running.worker->submitQuery(1, "original", false);
         QTRY_COMPARE(results.count(), 1);
         QCOMPARE(results.first().at(2).toInt(), 0);
         QCOMPARE(grew.count(), 2);
         QCOMPARE(loaded.count(), 0);
         QCOMPARE(finished.count(), 0);
-        QVERIFY(!IndexCache::read(cachePath()).ok);
+        QVERIFY(!IndexCache::read(cachePathStd()).ok);
 
         running.build();
         QTRY_COMPARE(loaded.count(), 1);
         QCOMPARE(loaded.first().first().toInt(), 6501);
         QTRY_COMPARE(finished.count(), 1);
         QVERIFY(finished.first().first().toBool());
-        running.worker->submitQuery(2, QStringLiteral("zhangfa chonglai 6496"), false); // pinyin alternates
+        running.worker->submitQuery(2, "zhangfa chonglai 6496", false); // pinyin alternates
         QTRY_COMPARE(results.count(), 2);
         QCOMPARE(results.last().at(2).toInt(), 1);
     }
 
     void failedPersistenceKeepsIndexQueryable()
     {
-        SearchWorker::CacheWriter failing = [](const QString &, const CacheSignature &,
-                                              const QVector<SearchRecord> &, const std::function<bool()> &) {
+        SearchWorker::CacheWriter failing = [](const std::string &, const CacheSignature &,
+                                              const std::vector<SearchRecord> &, const std::function<bool()> &) {
             return std::unique_ptr<IndexCache::PreparedWrite>{};
         };
         SearchWorker worker(StoreFixtureFile::at(dbPath()), failing);
         QVector<bool> finished;
         QVector<int> results;
         auto finConn = worker.cacheWriteFinished.connectScoped([&](bool pub) { finished.push_back(pub); });
-        auto resConn = worker.resultsReady.connectScoped([&](quint64, QVector<Search::ScoredResult>, int total, int) {
+        auto resConn = worker.resultsReady.connectScoped([&](std::uint64_t, std::vector<Search::ScoredResult>, int total, int) {
             results.push_back(total);
         });
         worker.buildIndex();
         QTRY_COMPARE(finished.count(), 1);
         QVERIFY(!finished.first());
-        worker.submitQuery(1, QStringLiteral("original"), false);
+        worker.submitQuery(1, "original", false);
         QTRY_COMPARE(results.count(), 1);
         QCOMPARE(results.first(), 1);
-        QVERIFY(!IndexCache::read(cachePath()).ok);
+        QVERIFY(!IndexCache::read(cachePathStd()).ok);
     }
 
     void shutdownCancelsWriterWithoutPublishing()
@@ -471,8 +472,8 @@ private slots:
         QSemaphore entered;
         std::atomic<bool> canceled{false};
         SearchWorker::CacheWriter writer = [&entered, &canceled](
-            const QString &path, const CacheSignature &signature,
-            const QVector<SearchRecord> &records, const std::function<bool()> &cancelled) {
+            const std::string &path, const CacheSignature &signature,
+            const std::vector<SearchRecord> &records, const std::function<bool()> &cancelled) {
             auto prepared = IndexCache::prepare(path, signature, records, cancelled);
             entered.release();
             // Yielding only services the cancellation handshake; no delay sets correctness.
@@ -489,7 +490,7 @@ private slots:
         QVERIFY(entered.tryAcquire());
         worker.reset();
         QVERIFY(canceled.load());
-        QVERIFY(!IndexCache::read(cachePath()).ok);
+        QVERIFY(!IndexCache::read(cachePathStd()).ok);
         QCOMPARE(QDir(QString::fromStdString(AppPaths::cacheDir())).entryList(QDir::Files).size(), 0);
     }
 
@@ -513,7 +514,7 @@ private slots:
         int prebuildDuringFollowup = -1;
         int midstreamDuringFollowup = -1;
         auto resConn = running.worker->resultsReady.connectScoped(
-                [&](quint64 queryId, const QVector<Search::ScoredResult> &, int total, int) {
+                [&](std::uint64_t queryId, const std::vector<Search::ScoredResult> &, int total, int) {
             if (queryId == 101) prebuildDuringFollowup = total;
             if (queryId == 102) midstreamDuringFollowup = total;
         });
@@ -521,18 +522,18 @@ private slots:
             ++refreshStarts;
             if (refreshStarts == 1) {
                 // Worker snapshot is already pinned at rev 2; commit rev 3 now.
-                Database concurrent(QStringLiteral("worker-midstream-writer"));
-                QVERIFY2(concurrent.open(dbPath()), qPrintable(concurrent.lastError()));
+                Database concurrent("worker-midstream-writer");
+                QVERIFY2(concurrent.open(dbPath().toStdString()), concurrent.lastError().c_str());
                 Track updated = m_track;
-                updated.title = QStringLiteral("Final");
-                QVERIFY2(concurrent.upsertTrack(updated), qPrintable(concurrent.lastError()));
+                updated.title = "Final";
+                QVERIFY2(concurrent.upsertTrack(updated), concurrent.lastError().c_str());
             } else if (refreshStarts == 2) {
                 // Immediately after the follow-up refresh begins, query m_index
                 // directly on the worker thread before build 2 finishes.
-                running.worker->submitQuery(101, QStringLiteral("prebuild"), false);
-                running.worker->runQuery(101, QStringLiteral("prebuild"), false);
-                running.worker->submitQuery(102, QStringLiteral("midstream"), false);
-                running.worker->runQuery(102, QStringLiteral("midstream"), false);
+                running.worker->submitQuery(101, "prebuild", false);
+                running.worker->runQuery(101, "prebuild", false);
+                running.worker->submitQuery(102, "midstream", false);
+                running.worker->runQuery(102, "midstream", false);
             }
         });
 
@@ -545,14 +546,14 @@ private slots:
         QCOMPARE(prebuildDuringFollowup, 0);
         QCOMPARE(midstreamDuringFollowup, 1);
 
-        running.worker->submitQuery(200, QStringLiteral("final"), false);
+        running.worker->submitQuery(200, "final", false);
         QTRY_VERIFY(std::any_of(results.cbegin(), results.cend(), [](const QList<QVariant> &args) {
             return args.at(0).toULongLong() == 200 && args.at(2).toInt() == 1;
         }));
-        const auto saved = IndexCache::read(cachePath());
+        const auto saved = IndexCache::read(cachePathStd());
         QVERIFY(saved.ok);
-        QCOMPARE(saved.records.size(), 1);
-        QCOMPARE(saved.records.first().title, QStringLiteral("Final"));
+        QCOMPARE(saved.records.size(), std::size_t{1});
+        QCOMPARE(saved.records.front().title, std::string("Final"));
     }
 
     void restoredDatabaseBackupInvalidatesCacheAfterMatchingWrites()
@@ -568,8 +569,8 @@ private slots:
             QVERIFY(!backupBytes.isEmpty());
 
             // Advance branch A by one write and persist a warm cache.
-            m_db = std::make_unique<Database>(QStringLiteral("worker-restore-a-%1").arg(int(overwriteInPlace)));
-            QVERIFY2(m_db->open(dbPath()), qPrintable(m_db->lastError()));
+            m_db = std::make_unique<Database>("worker-restore-a-" + std::to_string(int(overwriteInPlace)));
+            QVERIFY2(m_db->open(dbPath().toStdString()), m_db->lastError().c_str());
             QVERIFY(retag(QStringLiteral("BranchA")));
             {
                 WorkerThread warm(dbPath());
@@ -580,9 +581,9 @@ private slots:
                 QTRY_COMPARE(finished.count(), 1);
                 QVERIFY(finished.first().first().toBool());
             }
-            const auto cachedBefore = IndexCache::read(cachePath());
+            const auto cachedBefore = IndexCache::read(cachePathStd());
             QVERIFY(cachedBefore.ok);
-            QCOMPARE(cachedBefore.records.first().title, QStringLiteral("BranchA"));
+            QCOMPARE(cachedBefore.records.front().title, std::string("BranchA"));
 
             // Restore the older backup either by replacing the file (new inode)
             // or overwriting it in place (same inode), then perform the exact
@@ -606,12 +607,12 @@ private slots:
                 QVERIFY(QFile::rename(restoredTmp, dbPath()));
             }
 
-            m_db = std::make_unique<Database>(QStringLiteral("worker-restore-b-%1").arg(int(overwriteInPlace)));
-            QVERIFY2(m_db->open(dbPath()), qPrintable(m_db->lastError()));
+            m_db = std::make_unique<Database>("worker-restore-b-" + std::to_string(int(overwriteInPlace)));
+            QVERIFY2(m_db->open(dbPath().toStdString()), m_db->lastError().c_str());
             QVERIFY(retag(QStringLiteral("BranchB")));
             const CacheSignature afterRestore = signature();
             QVERIFY(afterRestore != cachedBefore.signature);
-            QCOMPARE(afterRestore.contentToken.size(), 32);
+            QCOMPARE(afterRestore.contentToken.size(), std::size_t{32});
             QVERIFY(afterRestore.contentToken != cachedBefore.signature.contentToken);
             if (!overwriteInPlace) {
                 QVERIFY(afterRestore.databaseId != cachedBefore.signature.databaseId);
@@ -632,10 +633,10 @@ private slots:
             QVERIFY(decision.first().first().toString() != QStringLiteral("hit"));
             QVERIFY(loaded.count() + refreshed.count() >= 1);
 
-            reopened.worker->submitQuery(1, QStringLiteral("branchb"), false);
+            reopened.worker->submitQuery(1, "branchb", false);
             QTRY_COMPARE(results.count(), 1);
             QCOMPARE(results.first().at(2).toInt(), 1);
-            reopened.worker->submitQuery(2, QStringLiteral("brancha"), false);
+            reopened.worker->submitQuery(2, "brancha", false);
             QTRY_COMPARE(results.count(), 2);
             QCOMPARE(results.last().at(2).toInt(), 0);
         }
@@ -661,10 +662,10 @@ private slots:
         gate->release.release();
         QTRY_COMPARE(finished.count(), 1);
         QVERIFY(finished.first().first().toBool());
-        const auto saved = IndexCache::read(cachePath());
+        const auto saved = IndexCache::read(cachePathStd());
         QVERIFY(saved.ok);
         QCOMPARE(saved.signature, signature());
-        QCOMPARE(saved.records.size(), 1);
+        QCOMPARE(saved.records.size(), std::size_t{1});
     }
 
     void mpdRevisionRepairFixesInvalidStateAndRefreshesTokenOnTriggerRebuild()
@@ -677,32 +678,32 @@ private slots:
             QVERIFY(raw->exec(
                 "UPDATE search_mpd_state SET revision=-5, revision_token='zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz' WHERE singleton=1").has_value());
         }
-        m_db = std::make_unique<Database>(QStringLiteral("mpd-repair-reopen-1"));
-        QVERIFY2(m_db->open(dbPath()), qPrintable(m_db->lastError()));
+        m_db = std::make_unique<Database>("mpd-repair-reopen-1");
+        QVERIFY2(m_db->open(dbPath().toStdString()), m_db->lastError().c_str());
         const auto repaired = m_db->searchContentState(/*mpdOnly=*/true);
-        QCOMPARE(repaired.revision, qint64(0));
-        QCOMPARE(repaired.revisionToken.size(), 32);
-        QVERIFY(repaired.revisionToken != QStringLiteral("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"));
+        QCOMPARE(repaired.revision, std::int64_t(0));
+        QCOMPARE(repaired.revisionToken.size(), std::size_t{32});
+        QVERIFY(repaired.revisionToken != "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz");
 
         // Dropping an MPD trigger must refresh the token on reopen so stale caches
         // cannot survive untracked edits.
-        const QString beforeDropToken = repaired.revisionToken;
+        const std::string beforeDropToken = repaired.revisionToken;
         m_db.reset();
         {
             auto raw = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dbPath()));
             QVERIFY(raw.has_value());
             QVERIFY(raw->exec("DROP TRIGGER search_revision_mpd_content_update").has_value());
         }
-        m_db = std::make_unique<Database>(QStringLiteral("mpd-repair-reopen-2"));
-        QVERIFY2(m_db->open(dbPath()), qPrintable(m_db->lastError()));
+        m_db = std::make_unique<Database>("mpd-repair-reopen-2");
+        QVERIFY2(m_db->open(dbPath().toStdString()), m_db->lastError().c_str());
         const auto refreshed = m_db->searchContentState(/*mpdOnly=*/true);
-        QCOMPARE(refreshed.revision, qint64(1));
-        QCOMPARE(refreshed.revisionToken.size(), 32);
+        QCOMPARE(refreshed.revision, std::int64_t(1));
+        QCOMPARE(refreshed.revisionToken.size(), std::size_t{32});
         QVERIFY(refreshed.revisionToken != beforeDropToken);
 
         // Missing MPD trigger with revision at INT64_MAX must reset cleanly to 0
         // with a fresh token rather than overflowing to INT64_MIN.
-        const QString beforeOverflowToken = refreshed.revisionToken;
+        const std::string beforeOverflowToken = refreshed.revisionToken;
         m_db.reset();
         {
             auto raw = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dbPath()));
@@ -711,11 +712,11 @@ private slots:
                 "UPDATE search_mpd_state SET revision=9223372036854775807 WHERE singleton=1").has_value());
             QVERIFY(raw->exec("DROP TRIGGER search_revision_mpd_content_update").has_value());
         }
-        m_db = std::make_unique<Database>(QStringLiteral("mpd-repair-reopen-3"));
-        QVERIFY2(m_db->open(dbPath()), qPrintable(m_db->lastError()));
+        m_db = std::make_unique<Database>("mpd-repair-reopen-3");
+        QVERIFY2(m_db->open(dbPath().toStdString()), m_db->lastError().c_str());
         const auto resetAfterMax = m_db->searchContentState(/*mpdOnly=*/true);
-        QCOMPARE(resetAfterMax.revision, qint64(0));
-        QCOMPARE(resetAfterMax.revisionToken.size(), 32);
+        QCOMPARE(resetAfterMax.revision, std::int64_t(0));
+        QCOMPARE(resetAfterMax.revisionToken.size(), std::size_t{32});
         QVERIFY(resetAfterMax.revisionToken != beforeOverflowToken);
     }
 
@@ -763,7 +764,7 @@ private slots:
         QCOMPARE(refreshing.count(), 1);
         QCOMPARE(refreshed.count(), 1);
         QCOMPARE(finished.count(), 1);
-        const auto saved = IndexCache::read(cachePath());
+        const auto saved = IndexCache::read(cachePathStd());
         QVERIFY(saved.ok);
         QCOMPARE(saved.signature, targetSig);
     }
@@ -779,14 +780,14 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(loaded.count(), 1, 15000);
         QVERIFY(loaded.first().first().toInt() >= 64);
 
-        worker.worker->submitQuery(1, QStringLiteral("Sigur"), false);
+        worker.worker->submitQuery(1, "Sigur", false);
         QTRY_COMPARE_WITH_TIMEOUT(results.count(), 1, 5000);
         const int beforeTotal = results.last().at(2).toInt();
         QVERIFY(beforeTotal > 0);
 
         worker.sync([&worker]() { worker.worker->releaseIdleMemory(); });
 
-        worker.worker->submitQuery(2, QStringLiteral("Sigur"), false);
+        worker.worker->submitQuery(2, "Sigur", false);
         QTRY_COMPARE_WITH_TIMEOUT(results.count(), 2, 5000);
         QCOMPARE(results.last().at(2).toInt(), beforeTotal);
     }

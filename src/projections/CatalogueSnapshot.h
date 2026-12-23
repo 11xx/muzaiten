@@ -8,12 +8,6 @@
 #include "search/SearchMatcher.h"
 #include "search/SearchRecord.h"
 
-#include <QByteArray>
-#include <QHash>
-#include <QString>
-#include <QStringList>
-#include <QVector>
-
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -353,7 +347,7 @@ private:
 // CatalogueSnapshot (or its underlying MappedSnapshot) stays alive.
 class CatalogueSnapshot final {
 public:
-    static std::shared_ptr<const CatalogueSnapshot> open(const QString &path,
+    static std::shared_ptr<const CatalogueSnapshot> open(const std::string &path,
                                                          std::string_view expectedStamp = {},
                                                          OpenOptions options = {},
                                                          OpenFailure *failureOut = nullptr);
@@ -386,8 +380,8 @@ public:
 
     std::string_view string(StringRef ref) const noexcept;
     std::string_view string(std::uint32_t off, std::uint32_t len) const noexcept;
-    QString qstring(StringRef ref) const;
-    QByteArray blob(StringRef ref) const;
+    std::string str(StringRef ref) const;
+    std::vector<std::uint8_t> blob(StringRef ref) const;
     std::span<const std::uint8_t> blobSpan(StringRef ref) const noexcept;
     std::span<const StringRef> stringRefSlice(std::uint32_t off, std::uint32_t len) const noexcept;
 
@@ -398,8 +392,8 @@ public:
     std::optional<std::uint32_t> findBrowseArtist(std::string_view keyUtf8) const noexcept;
     std::optional<std::uint32_t> findBrowseAlbum(std::string_view keyUtf8) const noexcept;
 
-    QStringList trackFoldedGenres(std::uint32_t index) const;
-    QStringList trackMediaTags(std::uint32_t index) const;
+    std::vector<std::string> trackFoldedGenres(std::uint32_t index) const;
+    std::vector<std::string> trackMediaTags(std::uint32_t index) const;
     Search::SearchRecord materializeSearchRecord(std::uint32_t index,
                                                  std::optional<int> ratingOverride = std::nullopt) const;
     Track materializeTrack(std::uint32_t index, const CatalogueDelta *delta = nullptr) const;
@@ -424,10 +418,10 @@ public:
 
     // Rewrites catalogue.idx atomically applying updated ratings to SecTracks
     // while reusing all other mapped sections verbatim (no SQLite or folding).
-    bool writeUpdatedRatings(const QString &destPath,
-                             const QHash<int, int> &ratingOverrides,
+    bool writeUpdatedRatings(const std::string &destPath,
+                             const std::unordered_map<int, int> &ratingOverrides,
                              const std::function<bool()> &cancelled = {},
-                             QString *errorOut = nullptr) const;
+                             std::string *errorOut = nullptr) const;
 
 private:
     CatalogueSnapshot() = default;
@@ -456,18 +450,18 @@ private:
 
 struct CatalogueBuildTrack {
     Search::SearchRecord record;
-    QString originalDate;
-    QString fileTitle;
-    QString fileAlbumArtist;
-    QString fileAlbumTitle;
-    QString fileDate;
-    QString fileOriginalDate;
+    std::string originalDate;
+    std::string fileTitle;
+    std::string fileAlbumArtist;
+    std::string fileAlbumTitle;
+    std::string fileDate;
+    std::string fileOriginalDate;
     int fileTrackNumber = 0;
     int fileDiscNumber = 0;
-    QString mbRecordingId;
-    QString mbReleaseGroupId;
-    QStringList foldedGenres;
-    QStringList mediaTags;
+    std::string mbRecordingId;
+    std::string mbReleaseGroupId;
+    std::vector<std::string> foldedGenres;
+    std::vector<std::string> mediaTags;
     int fileRating = Rating::unset;
     bool hasUserRating = false;
     bool hasRadioSummary = false;
@@ -484,28 +478,28 @@ struct CatalogueBuildTrack {
 };
 
 struct CatalogueBuildBrowseSource {
-    QString path;
-    QByteArray fileId;
-    QByteArray slot;
-    QString title;
-    QByteArray evidence;
-    qint64 version = 0;
+    std::string path;
+    std::string fileId;
+    std::string slot;
+    std::string title;
+    std::vector<std::uint8_t> evidence;
+    std::int64_t version = 0;
     int medium = 0;
     int position = 0;
 };
 
 struct CatalogueBuildBrowseAlbum {
-    QString key;
+    std::string key;
     Album display;
-    QString artistKey;
-    QStringList commonAlbumArtists;
+    std::string artistKey;
+    std::vector<std::string> commonAlbumArtists;
     std::vector<CatalogueBuildBrowseSource> sources;
 };
 
 struct CatalogueBuildBrowseArtist {
-    QString key;
+    std::string key;
     Artist display;
-    QStringList albumKeys;
+    std::vector<std::string> albumKeys;
 };
 
 struct CatalogueBuildInput {
@@ -524,10 +518,10 @@ struct CatalogueBuildInput {
 };
 
 // Serializes a prepared CatalogueBuildInput into an atomic mapped projection file.
-bool writeCatalogueProjection(const QString &destPath,
+bool writeCatalogueProjection(const std::string &destPath,
                               std::string_view stamp,
                               const CatalogueBuildInput &input,
                               const std::function<bool()> &cancelled = {},
-                              QString *errorOut = nullptr);
+                              std::string *errorOut = nullptr);
 
 } // namespace muzaiten::projections

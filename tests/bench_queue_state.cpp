@@ -28,31 +28,31 @@
 
 namespace {
 
-QVector<Track> syntheticQueue(int count)
+std::vector<Track> syntheticQueue(int count)
 {
-    QVector<Track> tracks;
-    tracks.reserve(count);
+    std::vector<Track> tracks;
+    tracks.reserve(static_cast<std::size_t>(count));
     for (int i = 0; i < count; ++i) {
         Track track;
-        track.path = QStringLiteral("/bench/queue/album-%1/%2 - track.flac").arg(i / 12).arg(i % 12 + 1, 2, 10, QLatin1Char('0'));
-        track.parentDir = QStringLiteral("/bench/queue/album-%1").arg(i / 12);
-        track.filename = QStringLiteral("%1 - track.flac").arg(i % 12 + 1, 2, 10, QLatin1Char('0'));
-        track.title = QStringLiteral("Synthetic track %1").arg(i);
-        track.artistName = QStringLiteral("Artist %1").arg(i % 97);
+        track.path = QStringLiteral("/bench/queue/album-%1/%2 - track.flac").arg(i / 12).arg(i % 12 + 1, 2, 10, QLatin1Char('0')).toStdString();
+        track.parentDir = QStringLiteral("/bench/queue/album-%1").arg(i / 12).toStdString();
+        track.filename = QStringLiteral("%1 - track.flac").arg(i % 12 + 1, 2, 10, QLatin1Char('0')).toStdString();
+        track.title = QStringLiteral("Synthetic track %1").arg(i).toStdString();
+        track.artistName = QStringLiteral("Artist %1").arg(i % 97).toStdString();
         track.albumArtistName = track.artistName;
-        track.albumTitle = QStringLiteral("Album %1").arg(i / 12);
-        track.date = QStringLiteral("2001");
+        track.albumTitle = QStringLiteral("Album %1").arg(i / 12).toStdString();
+        track.date = "2001";
         track.originalDate = track.date;
         track.trackNumber = i % 12 + 1;
         track.discNumber = 1;
         track.durationMs = 200'000 + (i % 60) * 1000;
         track.fileSize = 30'000'000 + i;
-        track.codec = QStringLiteral("flac");
+        track.codec = "flac";
         track.sampleRateHz = 44'100;
         track.bitrateKbps = 900;
         track.channels = 2;
         track.bitDepth = 16;
-        tracks.push_back(track);
+        tracks.push_back(std::move(track));
     }
     return tracks;
 }
@@ -108,8 +108,8 @@ int main(int argc, char **argv)
     }
     const qint64 cursorUs = timer.nsecsElapsed() / 1000;
 
-    const qsizetype stateBytes = core.settings()->setting(QStringLiteral("queue.state")).toUtf8().size();
-    const qsizetype cursorBytes = core.settings()->setting(QStringLiteral("queue.cursor")).toUtf8().size();
+    const std::size_t stateBytes = core.settings()->setting("queue.state").size();
+    const std::size_t cursorBytes = core.settings()->setting("queue.cursor").size();
 
     std::printf("tracks=%d moves=%d\n", trackCount, moves);
     std::printf("settings=accepted_edits durability_flush=excluded_from_timing\n");

@@ -1,12 +1,12 @@
 #pragma once
 
 #include "app/StoreFile.h"
-
 #include "reco/WeightLearner.h"
 
-#include <QVector>
-#include <QString>
-#include <QtTypes>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace muzaiten::native { class SqliteDb; }
 namespace muzaiten::domain { class HistoryStore; }
@@ -22,15 +22,15 @@ inline constexpr int kJoinWindowSecs = 12 * 60 * 60;
 inline constexpr double kRemovalWeight = 0.5;
 
 struct LoadResult {
-    QVector<WeightLearner::Sample> samples;
-    QString error;
+    std::vector<WeightLearner::Sample> samples;
+    std::string error;
     int playSamples = 0;       // picks joined to a play event
     int removalSamples = 0;    // picks joined to an unheard queue removal
     int skippedInvalidWeights = 0;
     int skippedNoSignals = 0;
 };
 
-bool isEarlySkip(const QString &outcome, qint64 playedMs, qint64 durationMs);
+bool isEarlySkip(std::string_view outcome, std::int64_t playedMs, std::int64_t durationMs);
 LoadResult loadSamples(const muzaiten::native::SqliteDb &history);
 LoadResult loadSamples(const muzaiten::domain::HistoryStore &history);
 LoadResult loadSamplesFromFile(const StoreFile &file);

@@ -1,5 +1,5 @@
 #include "extensions/ExtensionTypes.h"
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 
 namespace {
 using muzaiten::native::Json;
@@ -303,36 +303,6 @@ Json extensionStatusJson(const ExtensionStatus &status)
     };
     if (status.accountAvatar) out["account_avatar"] = status.accountAvatar->toJson();
     return out;
-}
-
-QString extensionSecretBackendName(ExtensionSecretBackend backend)
-{
-    switch (backend) {
-    case ExtensionSecretBackend::Keyring: return QStringLiteral("keyring");
-    case ExtensionSecretBackend::SessionMemory: return QStringLiteral("session-memory");
-    case ExtensionSecretBackend::Passphrase: return QStringLiteral("passphrase");
-    }
-    Q_UNREACHABLE();
-}
-
-Json ExtensionSecretStatus::toJson() const
-{
-    const char *state = "unchecked";
-    switch (health) {
-    case ExtensionSecretHealth::Unchecked: state = "unchecked"; break;
-    case ExtensionSecretHealth::Ready: state = "ready"; break;
-    case ExtensionSecretHealth::Locked: state = "locked"; break;
-    case ExtensionSecretHealth::Denied: state = "denied"; break;
-    case ExtensionSecretHealth::Unavailable: state = "unavailable"; break;
-    case ExtensionSecretHealth::ReadOnly: state = "read-only"; break;
-    case ExtensionSecretHealth::Damaged: state = "damaged"; break;
-    case ExtensionSecretHealth::Unsupported: state = "unsupported"; break;
-    case ExtensionSecretHealth::AuthenticationFailed: state = "authentication-failed"; break;
-    case ExtensionSecretHealth::WrongProfile: state = "wrong-profile"; break;
-    }
-    const bool session = backend == ExtensionSecretBackend::SessionMemory;
-    return {{"backend", jsonqt::jstr(extensionSecretBackendName(backend))},
-            {"state", state}, {"persistent", !session}};
 }
 
 QString extensionLeaseToken(const Json &reply)

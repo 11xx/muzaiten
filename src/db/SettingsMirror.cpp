@@ -1,8 +1,9 @@
 #include "db/SettingsMirror.h"
-#include "db/SqlUtilQt.h"
+#include "db/SqlUtil.h"
 #include "native/EventLoop.h"
 #include "native/SqliteDb.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <mutex>
@@ -10,27 +11,34 @@
 #include <pthread.h>
 #include <shared_mutex>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 
 namespace {
 struct PendingEdit {
-    std::optional<QString> value;
+    std::optional<std::string> value;
     std::uint64_t seq = 0;
 };
 
+std::uint64_t seqOrZero(const std::unordered_map<std::string, std::uint64_t> &map, const std::string &key)
+{
+    const auto it = map.find(key);
+    return it != map.end() ? it->second : 0;
+}
+
 struct MirrorState {
     std::shared_mutex lock;
-    QHash<QString, QString> values;
-    QHash<QString, PendingEdit> pending;
-    QHash<QString, std::uint64_t> keyEditSeq;
-    QHash<QString, std::uint64_t> persistedKeySeq;
+    std::unordered_map<std::string, std::string> values;
+    std::unordered_map<std::string, PendingEdit> pending;
+    std::unordered_map<std::string, std::uint64_t> keyEditSeq;
+    std::unordered_map<std::string, std::uint64_t> persistedKeySeq;
     std::uint64_t editSeq = 0;
     Async::Revision revision = 0;
     Async::Revision persisted = 0;
     bool stopping = false;
     bool stopped = false;
     bool autoCheckpointDisabled = false;
-    QString path;
+    std::string path;
     SettingsMirror::Table table;
     SettingsMirror *owner = nullptr;
     muzaiten::native::AliveToken ownerAlive;
@@ -52,7 +60,7 @@ public:
         idleCloseTimer.setInterval(30000);
         idleCloseTimer.onTimeout([this] {
             std::shared_lock guard(state->lock);
-            if (!state->pending.isEmpty()) return;
+            if (!state->pending.empty()) return;
             guard.unlock();
             closeDb();
         });
@@ -77,7 +85,7 @@ public:
         if (!db.isOpen()) return;
         {
             std::shared_lock guard(state->lock);
-            if (state->pending.isEmpty()) {
+            if (state->pending.empty()) {
                 guard.unlock();
                 closeDb();
                 return;
@@ -96,56 +104,56 @@ public:
     {
         timer.stop();
         idleCloseTimer.stop();
-        QHash<QString, PendingEdit> pendingEdits;
+        std::unordered_map<std::string, PendingEdit> pendingEdits;
         Async::Revision revision;
         {
             std::unique_lock guard(state->lock);
             pendingEdits.swap(state->pending);
             revision = state->revision;
         }
-        QHash<QString, std::optional<QString>> edits;
+        std::unordered_map<std::string, std::optional<std::string>> edits;
         {
             std::shared_lock guard(state->lock);
-            for (auto it = pendingEdits.cbegin(); it != pendingEdits.cend(); ++it) {
-                if (state->persistedKeySeq.value(it.key(), 0) < it.value().seq) {
-                    edits.insert(it.key(), it.value().value);
+            for (const auto &[k, pe] : pendingEdits) {
+                if (seqOrZero(state->persistedKeySeq, k) < pe.seq) {
+                    edits[k] = pe.value;
                 }
             }
         }
-        QString error;
+        std::string error;
         bool ok = true;
-        if (!edits.isEmpty()) {
+        if (!edits.empty()) {
             ok = open(error) && persist(edits, error);
             std::unique_lock guard(state->lock);
             if (ok) {
-                for (auto it = pendingEdits.cbegin(); it != pendingEdits.cend(); ++it) {
-                    if (edits.contains(it.key())) {
-                        auto &persistedSeq = state->persistedKeySeq[it.key()];
-                        if (it.value().seq > persistedSeq) {
-                            persistedSeq = it.value().seq;
+                for (const auto &[k, pe] : pendingEdits) {
+                    if (edits.contains(k)) {
+                        auto &persistedSeq = state->persistedKeySeq[k];
+                        if (pe.seq > persistedSeq) {
+                            persistedSeq = pe.seq;
                         }
                     }
                 }
-                if (state->pending.isEmpty()) {
+                if (state->pending.empty()) {
                     state->persisted = revision;
                 }
             } else {
-                for (auto it = pendingEdits.cbegin(); it != pendingEdits.cend(); ++it) {
-                    if (!state->pending.contains(it.key())
-                        && state->persistedKeySeq.value(it.key(), 0) < it.value().seq) {
-                        state->pending.insert(it.key(), it.value());
+                for (const auto &[k, pe] : pendingEdits) {
+                    if (!state->pending.contains(k)
+                        && seqOrZero(state->persistedKeySeq, k) < pe.seq) {
+                        state->pending[k] = pe;
                     }
                 }
             }
-        } else if (!pendingEdits.isEmpty()) {
+        } else if (!pendingEdits.empty()) {
             std::unique_lock guard(state->lock);
-            if (state->pending.isEmpty()) {
+            if (state->pending.empty()) {
                 state->persisted = revision;
             }
         }
         if (db.isOpen()) {
             std::shared_lock guard(state->lock);
-            if (state->pending.isEmpty()) idleCloseTimer.start();
+            if (state->pending.empty()) idleCloseTimer.start();
         }
         if (state->ownerLoop != nullptr && state->ownerAlive.alive()) {
             auto *owner = state->owner;
@@ -159,23 +167,23 @@ public:
         return ok;
     }
 
-    bool persistSingle(const QString &key, const QString &value, QString &error)
+    bool persistSingle(const std::string &key, const std::string &value, std::string &error)
     {
         idleCloseTimer.stop();
         if (!open(error)) {
             return false;
         }
-        QHash<QString, std::optional<QString>> single;
-        single.insert(key, value);
+        std::unordered_map<std::string, std::optional<std::string>> single;
+        single[key] = value;
         const bool ok = persist(single, error);
         if (db.isOpen()) {
             std::shared_lock guard(state->lock);
-            if (state->pending.isEmpty()) idleCloseTimer.start();
+            if (state->pending.empty()) idleCloseTimer.start();
         }
         return ok;
     }
 
-    bool applyPolicy(QString &error)
+    bool applyPolicy(std::string &error)
     {
         if (!db.isOpen()) return true;
         bool disableCheckpoint;
@@ -204,7 +212,7 @@ public:
     muzaiten::native::NativeTimer idleCloseTimer;
 
 private:
-    bool open(QString &error)
+    bool open(std::string &error)
     {
         if (db.isOpen()) return applyPolicy(error);
         muzaiten::native::SqliteOpenOptions opts;
@@ -214,20 +222,20 @@ private:
         opts.foreignKeys = false;
         opts.synchronousNormal = false;
         opts.busyTimeoutMs = 5000;
-        auto opened = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(state->path), opts);
+        auto opened = muzaiten::native::SqliteDb::open(std::filesystem::path(state->path), opts);
         if (!opened) {
-            error = SqlUtil::fromUtf8(opened.error());
+            error = opened.error();
             return false;
         }
         db = std::move(*opened);
         return applyPolicy(error);
     }
 
-    bool persist(const QHash<QString, std::optional<QString>> &edits, QString &error)
+    bool persist(const std::unordered_map<std::string, std::optional<std::string>> &edits, std::string &error)
     {
         auto tx = muzaiten::native::SqliteTransaction::begin(db, muzaiten::native::SqliteTransaction::Mode::Immediate);
         if (!tx) {
-            error = SqlUtil::fromUtf8(tx.error());
+            error = tx.error();
             return false;
         }
         const std::string table = state->table == SettingsMirror::Table::State ? "settings" : "app_settings";
@@ -239,17 +247,17 @@ private:
         if (!insert) return false;
         auto remove = SqlUtil::prepare(db, "DELETE FROM " + table + " WHERE key=?;", &error);
         if (!remove) return false;
-        for (auto it = edits.cbegin(); it != edits.cend(); ++it) {
-            auto &stmt = it.value().has_value() ? *insert : *remove;
+        for (const auto &[k, v] : edits) {
+            auto &stmt = v.has_value() ? *insert : *remove;
             stmt.resetAndClear();
-            SqlUtil::bindText(stmt, 1, it.key());
-            if (it.value()) SqlUtil::bindText(stmt, 2, *it.value());
+            stmt.bind(1, k);
+            if (v) stmt.bind(2, *v);
             if (!SqlUtil::execStmt(stmt, &error)) return false;
         }
         insert.reset();
         remove.reset();
         if (auto committed = tx->commit(); !committed) {
-            error = SqlUtil::fromUtf8(committed.error());
+            error = committed.error();
             return false;
         }
         return true;
@@ -261,13 +269,13 @@ private:
 };
 
 std::mutex registryLock;
-QHash<QString, std::weak_ptr<SettingsMirror>> registry;
+std::unordered_map<std::string, std::weak_ptr<SettingsMirror>> registry;
 } // namespace
 
 class SettingsMirror::Impl final {
 public:
     Impl(SettingsMirror *owner, muzaiten::native::AliveToken ownerAlive,
-         QString path, Table table, QHash<QString, QString> values)
+         std::string path, Table table, std::unordered_map<std::string, std::string> values)
         : state(std::make_shared<MirrorState>())
         , worker(std::make_unique<SettingsWorker>(state, workerLoop))
     {
@@ -322,30 +330,32 @@ public:
     std::jthread workerThread;
 };
 
-std::shared_ptr<SettingsMirror> SettingsMirror::acquire(const QString &path, Table table,
-                                                       QHash<QString, QString> initialValues)
+std::shared_ptr<SettingsMirror> SettingsMirror::acquire(const std::string &path, Table table,
+                                                       std::unordered_map<std::string, std::string> initialValues)
 {
-    const std::filesystem::path rawPath = SqlUtil::fsPath(path);
+    const std::filesystem::path rawPath(path);
     std::error_code ec;
     std::filesystem::path resolved = std::filesystem::canonical(rawPath, ec);
     if (ec) {
         ec.clear();
         resolved = std::filesystem::absolute(rawPath, ec).lexically_normal();
     }
-    const QString absolute = SqlUtil::fromUtf8((ec ? rawPath : resolved).string());
-    const QString key = absolute + (table == Table::State ? QStringLiteral(":state") : QStringLiteral(":library"));
+    const std::string absolute = (ec ? rawPath : resolved).string();
+    const std::string key = absolute + (table == Table::State ? ":state" : ":library");
     std::scoped_lock guard(registryLock);
-    if (auto existing = registry.value(key).lock()) {
-        std::shared_lock stateGuard(existing->m_impl->state->lock);
-        if (!existing->m_impl->state->stopping && !existing->m_impl->state->stopped)
-            return existing;
+    if (const auto it = registry.find(key); it != registry.end()) {
+        if (auto existing = it->second.lock()) {
+            std::shared_lock stateGuard(existing->m_impl->state->lock);
+            if (!existing->m_impl->state->stopping && !existing->m_impl->state->stopped)
+                return existing;
+        }
     }
     auto mirror = std::shared_ptr<SettingsMirror>(new SettingsMirror(absolute, table, std::move(initialValues)));
-    registry.insert(key, mirror);
+    registry[key] = mirror;
     return mirror;
 }
 
-SettingsMirror::SettingsMirror(QString path, Table table, QHash<QString, QString> values)
+SettingsMirror::SettingsMirror(std::string path, Table table, std::unordered_map<std::string, std::string> values)
     : m_impl(std::make_unique<Impl>(this, m_alive.token(), std::move(path), table, std::move(values)))
 {
 }
@@ -356,32 +366,35 @@ SettingsMirror::~SettingsMirror()
     m_impl.reset();
 }
 
-QString SettingsMirror::setting(const QString &key, const QString &fallback) const
+std::string SettingsMirror::setting(const std::string &key, const std::string &fallback) const
 {
     std::shared_lock guard(m_impl->state->lock);
-    return m_impl->state->values.value(key, fallback);
+    const auto it = m_impl->state->values.find(key);
+    return it != m_impl->state->values.end() ? it->second : fallback;
 }
 
-QStringList SettingsMirror::settingKeys(const QString &prefix) const
+std::vector<std::string> SettingsMirror::settingKeys(const std::string &prefix) const
 {
     std::shared_lock guard(m_impl->state->lock);
-    QStringList keys;
-    for (auto it = m_impl->state->values.cbegin(); it != m_impl->state->values.cend(); ++it)
-        if (it.key().startsWith(prefix)) keys.push_back(it.key());
-    keys.sort();
+    std::vector<std::string> keys;
+    for (const auto &[k, v] : m_impl->state->values) {
+        (void)v;
+        if (k.starts_with(prefix)) keys.push_back(k);
+    }
+    std::sort(keys.begin(), keys.end());
     return keys;
 }
 
-bool SettingsMirror::setSetting(const QString &key, const QString &value)
+bool SettingsMirror::setSetting(const std::string &key, const std::string &value)
 {
-    if (key.isEmpty()) return false;
+    if (key.empty()) return false;
     {
         std::unique_lock guard(m_impl->state->lock);
         if (m_impl->state->stopping) return false;
         const std::uint64_t seq = ++m_impl->state->editSeq;
-        m_impl->state->values.insert(key, value);
-        m_impl->state->pending.insert(key, PendingEdit{value, seq});
-        m_impl->state->keyEditSeq.insert(key, seq);
+        m_impl->state->values[key] = value;
+        m_impl->state->pending[key] = PendingEdit{value, seq};
+        m_impl->state->keyEditSeq[key] = seq;
         ++m_impl->state->revision;
         // Queue while holding the edit lock, so stop/flush cannot overtake an
         // accepted edit's scheduling from a different thread.
@@ -392,8 +405,8 @@ bool SettingsMirror::setSetting(const QString &key, const QString &value)
     return true;
 }
 
-void SettingsMirror::persistSetting(const QString &key, const QString &value,
-                                    muzaiten::native::AliveToken context, std::function<void(bool, QString)> done)
+void SettingsMirror::persistSetting(const std::string &key, const std::string &value,
+                                    muzaiten::native::AliveToken context, std::function<void(bool, std::string)> done)
 {
     auto *ownerLoop = m_impl->state->ownerLoop;
     const auto ownerAlive = m_alive.token();
@@ -404,10 +417,10 @@ void SettingsMirror::persistSetting(const QString &key, const QString &value,
             muzaiten::native::postGuarded(*ownerLoop, ownerAlive, std::move(fn));
         }
     };
-    if (key.isEmpty()) {
+    if (key.empty()) {
         if (done) {
             postDone([done = std::move(done)]() mutable {
-                done(false, QStringLiteral("Setting key is empty."));
+                done(false, "Setting key is empty.");
             });
         }
         return;
@@ -416,13 +429,13 @@ void SettingsMirror::persistSetting(const QString &key, const QString &value,
     if (m_impl->state->stopping) {
         if (done) {
             postDone([done = std::move(done)]() mutable {
-                done(false, QStringLiteral("Settings store is shutting down."));
+                done(false, "Settings store is shutting down.");
             });
         }
         return;
     }
     const std::uint64_t mySeq = ++m_impl->state->editSeq;
-    m_impl->state->keyEditSeq.insert(key, mySeq);
+    m_impl->state->keyEditSeq[key] = mySeq;
     const auto queuedRevision = m_impl->state->revision;
     auto *worker = m_impl->worker.get();
     auto state = m_impl->state;
@@ -430,11 +443,11 @@ void SettingsMirror::persistSetting(const QString &key, const QString &value,
     m_impl->workerLoop.post(
         [worker, state, owner, ownerAlive, ownerLoop, context, key, value, mySeq, queuedRevision,
          done = std::move(done)]() mutable {
-            QString error;
+            std::string error;
             bool alreadySupersededOnDisk = false;
             {
                 std::shared_lock lock(state->lock);
-                alreadySupersededOnDisk = state->persistedKeySeq.value(key, 0) > mySeq;
+                alreadySupersededOnDisk = seqOrZero(state->persistedKeySeq, key) > mySeq;
             }
             const bool ok = alreadySupersededOnDisk ? true : worker->persistSingle(key, value, error);
             Async::Revision committedRevision = queuedRevision;
@@ -446,18 +459,18 @@ void SettingsMirror::persistSetting(const QString &key, const QString &value,
                     persistedSeq = mySeq;
                 }
                 const auto pendingIt = state->pending.find(key);
-                if (pendingIt != state->pending.end() && pendingIt->seq < mySeq) {
+                if (pendingIt != state->pending.end() && pendingIt->second.seq < mySeq) {
                     state->pending.erase(pendingIt);
                 }
-                if (state->keyEditSeq.value(key, 0) == mySeq) {
-                    state->values.insert(key, value);
+                if (seqOrZero(state->keyEditSeq, key) == mySeq) {
+                    state->values[key] = value;
                     ++state->revision;
                     committedRevision = state->revision;
                     appliedToMemory = true;
                 } else {
                     committedRevision = state->revision;
                 }
-                if (state->pending.isEmpty()) {
+                if (state->pending.empty()) {
                     state->persisted = committedRevision;
                 }
             }
@@ -483,16 +496,16 @@ void SettingsMirror::persistSetting(const QString &key, const QString &value,
         });
 }
 
-bool SettingsMirror::removeSetting(const QString &key)
+bool SettingsMirror::removeSetting(const std::string &key)
 {
-    if (key.isEmpty()) return false;
+    if (key.empty()) return false;
     {
         std::unique_lock guard(m_impl->state->lock);
         if (m_impl->state->stopping) return false;
         const std::uint64_t seq = ++m_impl->state->editSeq;
-        m_impl->state->values.remove(key);
-        m_impl->state->pending.insert(key, PendingEdit{std::nullopt, seq});
-        m_impl->state->keyEditSeq.insert(key, seq);
+        m_impl->state->values.erase(key);
+        m_impl->state->pending[key] = PendingEdit{std::nullopt, seq};
+        m_impl->state->keyEditSeq[key] = seq;
         ++m_impl->state->revision;
         auto *worker = m_impl->worker.get();
         m_impl->workerLoop.post([worker]() { worker->schedule(); });
@@ -524,7 +537,7 @@ bool SettingsMirror::disableAutoCheckpoint()
     auto *ownerLoop = m_impl->state->ownerLoop;
     const auto ownerAlive = m_alive.token();
     m_impl->workerLoop.post([worker, owner, ownerLoop, ownerAlive, revision]() {
-        QString error;
+        std::string error;
         if (!worker->applyPolicy(error) && ownerAlive.alive()) {
             muzaiten::native::postGuarded(*ownerLoop, ownerAlive, [owner, revision, error]() {
                 owner->writeFailed(revision, error);

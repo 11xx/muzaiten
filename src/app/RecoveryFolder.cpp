@@ -2,7 +2,7 @@
 #include "core/ScanReadWitness.h"
 
 #include "app/StorePathChecks.h"
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "core/SdBusLoopDriver.h"
 #include "domain/CoreStore.h"
 #include "fs/FilePublish.h"

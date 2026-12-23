@@ -9,7 +9,7 @@
 #include "core/GenreTags.h"
 #include "db/Database.h"
 #include "db/SettingsStore.h"
-#include "db/SqlUtilQt.h"
+#include "TestSqlUtilQt.h"
 #include "features/FeatureStore.h"
 #include "ipc/IpcServer.h"
 #include "playback/PlaybackBackend.h"
@@ -70,11 +70,11 @@ QString artistName(int artist)
     return QStringLiteral("Preparation artist %1").arg(artist);
 }
 
-QStringList componentList(const QList<TrackScorer::Component> &components)
+QStringList componentList(const std::vector<TrackScorer::Component> &components)
 {
     QStringList listed;
     for (const TrackScorer::Component &component : components) {
-        listed.push_back(QStringLiteral("%1=%2").arg(component.name).arg(component.value, 0, 'g', 17));
+        listed.push_back(QStringLiteral("%1=%2").arg(QString::fromStdString(component.name)).arg(component.value, 0, 'g', 17));
     }
     return listed;
 }
@@ -122,63 +122,63 @@ private slots:
         RuntimeFixture runtime([] { return new FakePlayback; });
         QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
         AppCore &core = runtime.core();
-        QVector<Track> tracks;
+        std::vector<Track> tracks;
         populateLibrary(core, &tracks);
-        core.database()->setSetting(QStringLiteral("radio.batchSize"), QStringLiteral("6"));
+        core.database()->setSetting("radio.batchSize", "6");
         const Track seed = core.database()->trackForPath(tracks.at(3).path);
-        QVERIFY(!seed.path.isEmpty());
+        QVERIFY(!seed.path.empty());
 
         // The synchronous preparation, step for step as Start Radio ran it on
         // the GUI thread.
         const RadioSources sources = core.radioSources();
-        const QHash<QString, QString> genreAliases = core.database()->genreAliases();
-        const QSet<QString> ignoredRadioGenres = core.database()->ignoredRadioGenres();
-        const QHash<QString, QString> resolvedSongKeys = sources.resolvedSongKeys();
-        const QStringList seedGenres = sources.foldedGenresForTrack(seed.path, genreAliases, ignoredRadioGenres);
+        const std::unordered_map<std::string, std::string> genreAliases = core.database()->genreAliases();
+        const std::unordered_set<std::string> ignoredRadioGenres = core.database()->ignoredRadioGenres();
+        const std::unordered_map<std::string, std::string> resolvedSongKeys = sources.resolvedSongKeys();
+        const std::vector<std::string> seedGenres = sources.foldedGenresForTrack(seed.path, genreAliases, ignoredRadioGenres);
         const TrackScorer::Candidate anchor = sources.seedCandidate(seed, seedGenres, resolvedSongKeys);
-        QStringList informativeSeedGenres;
-        for (const QString &g : seedGenres) {
-            if (!GenreTags::isNonGenre(g.toStdString())) informativeSeedGenres.append(g);
+        std::vector<std::string> informativeSeedGenres;
+        for (const std::string &g : seedGenres) {
+            if (!GenreTags::isNonGenre(g)) informativeSeedGenres.push_back(g);
         }
-        QVector<TrackScorer::Candidate> pool = sources.candidatePool(
+        std::vector<TrackScorer::Candidate> pool = sources.candidatePool(
             informativeSeedGenres, genreAliases, ignoredRadioGenres, resolvedSongKeys, {seed.path});
-        QHash<qint64, QVector<float>> embeddings = sources.embeddingsForSession(pool, {anchor});
+        std::unordered_map<std::int64_t, std::vector<float>> embeddings = sources.embeddingsForSession(pool, {anchor});
         std::mt19937_64 synchronousRng(20261019);
         RadioSession synchronous(std::move(pool), sources.affinities(resolvedSongKeys),
                                  sources.genreIdf(genreAliases, ignoredRadioGenres), anchor, core.radioExploration(),
                                  QDateTime::currentSecsSinceEpoch(), &synchronousRng, core.radioScoringWeights(),
                                  std::move(embeddings), core.radioSessionDecay());
         synchronous.notePlayed(seed);
-        const QVector<Track> expected = synchronous.nextTracks(5, {seed.path}, [&sources, &seed](const QString &path) {
+        const std::vector<Track> expected = synchronous.nextTracks(5, {seed.path}, [&sources, &seed](const std::string &path) {
             return sources.resolvePick(path, {seed.path});
         });
-        QCOMPARE(expected.size(), 5);
+        QCOMPARE(expected.size(), std::size_t(5));
 
         {
             // The worker reads the same library snapshot through its own
             // read-only connections.
             const RadioWorkerStores stores(core.radioStorePaths());
-            QVERIFY2(stores.isOpen(), qPrintable(stores.error()));
+            QVERIFY2(stores.isOpen(), stores.error().c_str());
             QCOMPARE(stores.libraryRevision(), core.liveLibraryRevision());
         }
         std::mt19937_64 workerRng(20261019);
         core.m_radioSessionFactory.makeSeeded = [&workerRng](
-            QVector<TrackScorer::Candidate> sessionPool, QHash<QString, TrackScorer::Affinity> sessionAffinities,
-            QHash<QString, double> sessionGenreIdf, TrackScorer::Candidate sessionSeed, int exploration,
-            qint64 nowSecs, TrackScorer::Weights weights, QHash<qint64, QVector<float>> sessionEmbeddings,
+            std::vector<TrackScorer::Candidate> sessionPool, std::unordered_map<std::string, TrackScorer::Affinity> sessionAffinities,
+            std::unordered_map<std::string, double> sessionGenreIdf, TrackScorer::Candidate sessionSeed, int exploration,
+            std::int64_t nowSecs, TrackScorer::Weights weights, std::unordered_map<std::int64_t, std::vector<float>> sessionEmbeddings,
             TrackScorer::RadioSessionDecay decay) {
             return std::make_unique<RadioSession>(
                 std::move(sessionPool), std::move(sessionAffinities), std::move(sessionGenreIdf),
                 std::move(sessionSeed), exploration, nowSecs, &workerRng, weights,
                 std::move(sessionEmbeddings), decay);
         };
-        QVERIFY(core.startRadio(seed.path));
+        QVERIFY(core.startRadio(QString::fromStdString(seed.path)));
         QTRY_VERIFY_WITH_TIMEOUT(core.m_radioSession != nullptr && !core.radioLoading()
                                      && core.player()->queue().size() == 6, 10000);
-        const QVector<Track> queue = core.player()->queue();
-        QCOMPARE(queue.first().path, seed.path);
-        for (int index = 0; index < expected.size(); ++index) {
-            const QString &path = expected.at(index).path;
+        const std::vector<Track> queue = core.player()->queue();
+        QCOMPARE(queue.front().path, seed.path);
+        for (std::size_t index = 0; index < expected.size(); ++index) {
+            const std::string &path = expected.at(index).path;
             QCOMPARE(queue.at(index + 1).path, path);
             QCOMPARE(componentList(core.m_radioSession->reasonComponentsFor(path)),
                      componentList(synchronous.reasonComponentsFor(path)));
@@ -196,7 +196,7 @@ private slots:
         QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
         AppCore &core = runtime.core();
         populateLibrary(core);
-        core.database()->setSetting(QStringLiteral("radio.batchSize"), QStringLiteral("3"));
+        core.database()->setSetting("radio.batchSize", "3");
         const Track sentinel = sentinelQueue(core);
 
         Outcome first;
@@ -210,15 +210,15 @@ private slots:
         QCOMPARE(*second.outcome, AppCore::RadioStartOutcome::Started);
         QCOMPARE(second.queueReplacements, 1);
         QCOMPARE(core.m_radioSessionArtistName, artistName(4));
-        const QVector<Track> queue = core.player()->queue();
-        QVERIFY(queue.first().path != sentinel.path);
-        QCOMPARE(queue.first().artistName, artistName(4));
+        const std::vector<Track> queue = core.player()->queue();
+        QVERIFY(queue.front().path != sentinel.path);
+        QCOMPARE(QString::fromStdString(queue.front().artistName), artistName(4));
         QVERIFY(runtime.flushHistory());
         const auto events = core.listenHistory()->radioPickEvents();
-        QVERIFY(!events.isEmpty());
+        QVERIFY(!events.empty());
         for (const auto &event : events) {
-            QVERIFY2(!core.m_radioSession->reasonComponentsFor(event.track.path).isEmpty(),
-                     qPrintable(event.track.path));
+            QVERIFY2(!core.m_radioSession->reasonComponentsFor(event.track.path).empty(),
+                     event.track.path.c_str());
         }
         core.stopRadio();
     }
@@ -245,10 +245,10 @@ private slots:
         QCOMPARE(start.queueReplacements, 0);
         QVERIFY(!core.player()->radioActive());
         QVERIFY(core.m_radioSession == nullptr);
-        QCOMPARE(core.player()->queue().size(), 1);
-        QCOMPARE(core.player()->queue().first().path, sentinel.path);
+        QCOMPARE(core.player()->queue().size(), std::size_t(1));
+        QCOMPARE(core.player()->queue().front().path, sentinel.path);
         QVERIFY(runtime.flushHistory());
-        QVERIFY(core.listenHistory()->radioPickEvents().isEmpty());
+        QVERIFY(core.listenHistory()->radioPickEvents().empty());
     }
 
     // Claim: a library change after an artist start's preparation read its
@@ -261,7 +261,7 @@ private slots:
         RuntimeFixture runtime([] { return new FakePlayback; });
         QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
         AppCore &core = runtime.core();
-        QVector<Track> tracks;
+        std::vector<Track> tracks;
         populateLibrary(core, &tracks);
         const Track sentinel = sentinelQueue(core);
 
@@ -278,10 +278,10 @@ private slots:
         QCOMPARE(start.queueReplacements, 0);
         QVERIFY(!core.radioLoading());
         QVERIFY(!core.player()->radioActive());
-        QCOMPARE(core.player()->queue().size(), 1);
-        QCOMPARE(core.player()->queue().first().path, sentinel.path);
+        QCOMPARE(core.player()->queue().size(), std::size_t(1));
+        QCOMPARE(core.player()->queue().front().path, sentinel.path);
         QVERIFY(runtime.flushHistory());
-        QVERIFY(core.listenHistory()->radioPickEvents().isEmpty());
+        QVERIFY(core.listenHistory()->radioPickEvents().empty());
     }
 
     // Claim: a seeded start whose seed leaves the library after the
@@ -293,12 +293,12 @@ private slots:
         RuntimeFixture runtime([] { return new FakePlayback; });
         QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
         AppCore &core = runtime.core();
-        QVector<Track> tracks;
+        std::vector<Track> tracks;
         populateLibrary(core, &tracks);
-        core.database()->setSetting(QStringLiteral("radio.batchSize"), QStringLiteral("4"));
+        core.database()->setSetting("radio.batchSize", "4");
         const Track seed = tracks.at(9);
 
-        QVERIFY(core.startRadio(seed.path));
+        QVERIFY(core.startRadio(QString::fromStdString(seed.path)));
         QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers));
         QVERIFY(core.m_radioSession == nullptr);
         QCOMPARE(core.database()->markTracksMissing({seed.path}), 1);
@@ -307,10 +307,10 @@ private slots:
 
         QVERIFY(core.m_radioSession == nullptr);
         QVERIFY(!core.radioLoading());
-        QCOMPARE(core.player()->queue().size(), 1);
-        QCOMPARE(core.player()->queue().first().path, seed.path);
+        QCOMPARE(core.player()->queue().size(), std::size_t(1));
+        QCOMPARE(core.player()->queue().front().path, seed.path);
         QVERIFY(runtime.flushHistory());
-        QVERIFY(core.listenHistory()->radioPickEvents().isEmpty());
+        QVERIFY(core.listenHistory()->radioPickEvents().empty());
     }
 
     // Claim: Stop while the saved session is still being rebuilt at startup
@@ -318,7 +318,7 @@ private slots:
     // restore that brings back the session the user just stopped.
     void stopDuringRestoreKeepsRadioOff()
     {
-        QVector<Track> tracks;
+        std::vector<Track> tracks;
         {
             RuntimeFixture runtime([] { return new FakePlayback; });
             QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
@@ -328,13 +328,13 @@ private slots:
         const QJsonObject saved{
             {QStringLiteral("active"), true},
             {QStringLiteral("kind"), QStringLiteral("seeded")},
-            {QStringLiteral("seedPaths"), QJsonArray{tracks.at(1).path}},
+            {QStringLiteral("seedPaths"), QJsonArray{QString::fromStdString(tracks.at(1).path)}},
         };
         {
-            SettingsStore state(QDir(m_root->path()).filePath(QStringLiteral("state/state.sqlite")));
+            SettingsStore state(QDir(m_root->path()).filePath(QStringLiteral("state/state.sqlite")).toStdString());
             QVERIFY(state.isOpen());
-            QVERIFY(state.setSetting(QStringLiteral("radio.session.state"),
-                                     QString::fromUtf8(QJsonDocument(saved).toJson(QJsonDocument::Compact))));
+            QVERIFY(state.setSetting("radio.session.state",
+                                     QJsonDocument(saved).toJson(QJsonDocument::Compact).toStdString()));
             QVERIFY(RuntimeFixture::flushSettings(state));
         }
 
@@ -344,7 +344,7 @@ private slots:
             QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
             AppCore &core = runtime.core();
             QTRY_VERIFY_WITH_TIMEOUT(core.player()->radioActive(), 10000);
-            QCOMPARE(core.m_radioSessionSeedPaths, QStringList{tracks.at(1).path});
+            QCOMPARE(core.m_radioSessionSeedPaths, QStringList{QString::fromStdString(tracks.at(1).path)});
         }
 
         RuntimeFixture runtime([] { return new FakePlayback; });
@@ -360,7 +360,7 @@ private slots:
 
         QVERIFY(!core.player()->radioActive());
         QVERIFY(core.m_radioSession == nullptr);
-        QVERIFY(core.settings()->setting(QStringLiteral("radio.session.state")).isEmpty());
+        QVERIFY(core.settings()->setting("radio.session.state").empty());
     }
 
     // Claim: a seeded start finishes after kRadioPreparationRetries
@@ -373,20 +373,20 @@ private slots:
         RuntimeFixture runtime([] { return new FakePlayback; });
         QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
         AppCore &core = runtime.core();
-        QVector<Track> tracks;
+        std::vector<Track> tracks;
         populateLibrary(core, &tracks);
-        core.database()->setSetting(QStringLiteral("radio.batchSize"), QStringLiteral("4"));
+        core.database()->setSetting("radio.batchSize", "4");
         core.m_radioPreparationFinishedHook = [this, &core, &completions]() {
             ++completions;
             addTrack(core, completions);
         };
 
-        QVERIFY(core.startRadio(tracks.at(5).path));
+        QVERIFY(core.startRadio(QString::fromStdString(tracks.at(5).path)));
         QTRY_VERIFY_WITH_TIMEOUT(core.m_radioSession != nullptr && !core.radioLoading(), 10000);
 
         QCOMPARE(completions, AppCore::kRadioPreparationRetries + 1);
         QVERIFY(core.player()->radioActive());
-        QCOMPARE(core.player()->queue().first().path, tracks.at(5).path);
+        QCOMPARE(core.player()->queue().front().path, tracks.at(5).path);
         QVERIFY(core.player()->queue().size() > 1);
         core.m_radioPreparationFinishedHook = {};
         core.stopRadio();
@@ -414,7 +414,7 @@ private slots:
 
         QCOMPARE(*start.outcome, AppCore::RadioStartOutcome::Started);
         QCOMPARE(completions, AppCore::kRadioPreparationRetries + 1);
-        QCOMPARE(core.player()->queue().first().artistName, artistName(3));
+        QCOMPARE(QString::fromStdString(core.player()->queue().front().artistName), artistName(3));
         core.m_radioPreparationFinishedHook = {};
         core.stopRadio();
     }
@@ -430,9 +430,9 @@ private slots:
         RuntimeFixture runtime([] { return new FakePlayback; });
         QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
         AppCore &core = runtime.core();
-        QVector<Track> tracks;
+        std::vector<Track> tracks;
         populateLibrary(core, &tracks);
-        core.database()->setSetting(QStringLiteral("radio.batchSize"), QStringLiteral("4"));
+        core.database()->setSetting("radio.batchSize", "4");
         const Track seed = tracks.at(11);
         core.m_radioPreparationFinishedHook = [this, &core, &completions, &seed]() {
             ++completions;
@@ -444,16 +444,16 @@ private slots:
             }
         };
 
-        QVERIFY(core.startRadio(seed.path));
+        QVERIFY(core.startRadio(QString::fromStdString(seed.path)));
         QTRY_VERIFY_WITH_TIMEOUT(!core.player()->radioActive(), 10000);
 
         QCOMPARE(completions, AppCore::kRadioPreparationRetries + 1);
         QVERIFY(core.m_radioSession == nullptr);
         QVERIFY(!core.radioLoading());
-        QCOMPARE(core.player()->queue().size(), 1);
-        QCOMPARE(core.player()->queue().first().path, seed.path);
+        QCOMPARE(core.player()->queue().size(), std::size_t(1));
+        QCOMPARE(core.player()->queue().front().path, seed.path);
         QVERIFY(runtime.flushHistory());
-        QVERIFY(core.listenHistory()->radioPickEvents().isEmpty());
+        QVERIFY(core.listenHistory()->radioPickEvents().empty());
         core.m_radioPreparationFinishedHook = {};
     }
 
@@ -467,21 +467,21 @@ private slots:
         RuntimeFixture runtime([] { return new FakePlayback; });
         QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
         AppCore &core = runtime.core();
-        QVector<Track> tracks;
+        std::vector<Track> tracks;
         populateLibrary(core, &tracks);
         sentinelQueue(core);
-        core.database()->setSetting(QStringLiteral("radio.batchSize"), QStringLiteral("15"));
+        core.database()->setSetting("radio.batchSize", "15");
         core.setRadioRefillThreshold(0);
         TasteProfile taste;
-        taste.genres = {{QStringLiteral("bebop"), 0.5}, {QStringLiteral("krautrock"), 0.5}};
+        taste.genres = {{"bebop", 0.5}, {"krautrock", 0.5}};
         const QString name = QStringLiteral("Preparation seed");
-        QString error;
-        QVERIFY2(TasteProfiles::importProfile(name, taste, false, false, &error), qPrintable(error));
+        std::string error;
+        QVERIFY2(TasteProfiles::importProfile(name.toStdString(), taste, false, false, &error), error.c_str());
         std::mt19937_64 rng(20261019);
         core.m_radioSessionFactory.makeAnchorless = [&rng](
-            QVector<TrackScorer::Candidate> sessionPool, QHash<QString, TrackScorer::Affinity> sessionAffinities,
-            QHash<QString, double> sessionGenreIdf, int exploration, qint64 nowSecs,
-            TrackScorer::Weights weights, QHash<qint64, QVector<float>> sessionEmbeddings,
+            std::vector<TrackScorer::Candidate> sessionPool, std::unordered_map<std::string, TrackScorer::Affinity> sessionAffinities,
+            std::unordered_map<std::string, double> sessionGenreIdf, int exploration, std::int64_t nowSecs,
+            TrackScorer::Weights weights, std::unordered_map<std::int64_t, std::vector<float>> sessionEmbeddings,
             TrackScorer::RadioSessionDecay decay) {
             return std::make_shared<RadioSession>(
                 std::move(sessionPool), std::move(sessionAffinities), std::move(sessionGenreIdf),
@@ -506,16 +506,16 @@ private slots:
 
         QCOMPARE(completions, AppCore::kRadioPreparationRetries + 1);
         QCOMPARE(*start.outcome, AppCore::RadioStartOutcome::Started);
-        const QVector<Track> queue = core.player()->queue();
-        QVERIFY(!queue.isEmpty());
+        const std::vector<Track> queue = core.player()->queue();
+        QVERIFY(!queue.empty());
         for (const Track &track : queue) {
-            QVERIFY2(!core.database()->trackForPath(track.path).path.isEmpty(), qPrintable(track.path));
+            QVERIFY2(!core.database()->trackForPath(track.path).path.empty(), track.path.c_str());
         }
         QVERIFY(runtime.flushHistory());
         const auto events = core.listenHistory()->radioPickEvents();
         QCOMPARE(events.size(), queue.size());
         for (const auto &event : events) {
-            QVERIFY2(!core.database()->trackForPath(event.track.path).path.isEmpty(), qPrintable(event.track.path));
+            QVERIFY2(!core.database()->trackForPath(event.track.path).path.empty(), event.track.path.c_str());
         }
         core.m_radioPreparationFinishedHook = {};
         core.stopRadio();
@@ -527,7 +527,7 @@ private slots:
     // Rejects an unbounded retry, which never resumes radio.
     void restoreFinishesWhileLibraryKeepsChanging()
     {
-        QVector<Track> tracks;
+        std::vector<Track> tracks;
         {
             RuntimeFixture runtime([] { return new FakePlayback; });
             QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
@@ -537,13 +537,13 @@ private slots:
         const QJsonObject saved{
             {QStringLiteral("active"), true},
             {QStringLiteral("kind"), QStringLiteral("seeded")},
-            {QStringLiteral("seedPaths"), QJsonArray{tracks.at(2).path}},
+            {QStringLiteral("seedPaths"), QJsonArray{QString::fromStdString(tracks.at(2).path)}},
         };
         {
-            SettingsStore state(QDir(m_root->path()).filePath(QStringLiteral("state/state.sqlite")));
+            SettingsStore state(QDir(m_root->path()).filePath(QStringLiteral("state/state.sqlite")).toStdString());
             QVERIFY(state.isOpen());
-            QVERIFY(state.setSetting(QStringLiteral("radio.session.state"),
-                                     QString::fromUtf8(QJsonDocument(saved).toJson(QJsonDocument::Compact))));
+            QVERIFY(state.setSetting("radio.session.state",
+                                     QJsonDocument(saved).toJson(QJsonDocument::Compact).toStdString()));
             QVERIFY(RuntimeFixture::flushSettings(state));
         }
 
@@ -559,7 +559,7 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(core.player()->radioActive(), 10000);
 
         QCOMPARE(completions, AppCore::kRadioPreparationRetries + 1);
-        QCOMPARE(core.m_radioSessionSeedPaths, QStringList{tracks.at(2).path});
+        QCOMPARE(core.m_radioSessionSeedPaths, QStringList{QString::fromStdString(tracks.at(2).path)});
         core.m_radioPreparationFinishedHook = {};
         core.stopRadio();
     }
@@ -615,9 +615,9 @@ private slots:
         QVERIFY(reply.value(QStringLiteral("ok")).toBool());
         QCOMPARE(reply.value(QStringLiteral("radio")).toString(), QStringLiteral("started"));
         QVERIFY(core.player()->radioActive());
-        QVERIFY(!core.player()->queue().isEmpty());
-        QVERIFY(core.player()->queue().first().path != sentinel.path);
-        QCOMPARE(core.player()->queue().first().artistName, artistName(0));
+        QVERIFY(!core.player()->queue().empty());
+        QVERIFY(core.player()->queue().front().path != sentinel.path);
+        QCOMPARE(QString::fromStdString(core.player()->queue().front().artistName), artistName(0));
         core.stopRadio();
     }
 
@@ -703,10 +703,10 @@ private slots:
 
             QVERIFY(!core.player()->radioActive());
             QVERIFY(core.m_radioSession == nullptr);
-            QCOMPARE(core.player()->queue().size(), 1);
-            QCOMPARE(core.player()->queue().first().path, sentinel.path);
+            QCOMPARE(core.player()->queue().size(), std::size_t(1));
+            QCOMPARE(core.player()->queue().front().path, sentinel.path);
             QVERIFY(runtime.flushHistory());
-            QVERIFY(core.listenHistory()->radioPickEvents().isEmpty());
+            QVERIFY(core.listenHistory()->radioPickEvents().empty());
         }
 
         // 2. Disconnect race before the event loop delivers disconnected():
@@ -732,10 +732,10 @@ private slots:
             QVERIFY(!core.player()->radioActive());
             QVERIFY(core.m_radioSession == nullptr);
             QVERIFY(!core.radioLoading());
-            QCOMPARE(core.player()->queue().size(), 1);
-            QCOMPARE(core.player()->queue().first().path, sentinel.path);
+            QCOMPARE(core.player()->queue().size(), std::size_t(1));
+            QCOMPARE(core.player()->queue().front().path, sentinel.path);
             QVERIFY(runtime.flushHistory());
-            QVERIFY(core.listenHistory()->radioPickEvents().isEmpty());
+            QVERIFY(core.listenHistory()->radioPickEvents().empty());
         }
 
         // 3. Server-side deadline expires before worker finishes: client gets a
@@ -772,10 +772,10 @@ private slots:
 
             QVERIFY(!core.player()->radioActive());
             QVERIFY(core.m_radioSession == nullptr);
-            QCOMPARE(core.player()->queue().size(), 1);
-            QCOMPARE(core.player()->queue().first().path, sentinel.path);
+            QCOMPARE(core.player()->queue().size(), std::size_t(1));
+            QCOMPARE(core.player()->queue().front().path, sentinel.path);
             QVERIFY(runtime.flushHistory());
-            QVERIFY(core.listenHistory()->radioPickEvents().isEmpty());
+            QVERIFY(core.listenHistory()->radioPickEvents().empty());
         }
 
         // 4. Completion dispatched after the monotonic deadline elapsed before
@@ -814,10 +814,10 @@ private slots:
             QVERIFY(!core.radioLoading());
             QVERIFY(!core.player()->radioActive());
             QVERIFY(core.m_radioSession == nullptr);
-            QCOMPARE(core.player()->queue().size(), 1);
-            QCOMPARE(core.player()->queue().first().path, sentinel.path);
+            QCOMPARE(core.player()->queue().size(), std::size_t(1));
+            QCOMPARE(core.player()->queue().front().path, sentinel.path);
             QVERIFY(runtime.flushHistory());
-            QVERIFY(core.listenHistory()->radioPickEvents().isEmpty());
+            QVERIFY(core.listenHistory()->radioPickEvents().empty());
         }
 
         // 5. Invalid timeout_ms overrides (non-numeric, non-positive, oversized)
@@ -856,8 +856,8 @@ private slots:
                 QVERIFY(!reply.value(QStringLiteral("error")).toString().isEmpty());
                 QVERIFY(!core.radioLoading());
                 QVERIFY(!core.player()->radioActive());
-                QCOMPARE(core.player()->queue().size(), 1);
-                QCOMPARE(core.player()->queue().first().path, sentinel.path);
+                QCOMPARE(core.player()->queue().size(), std::size_t(1));
+                QCOMPARE(core.player()->queue().front().path, sentinel.path);
             }
         }
 
@@ -937,8 +937,8 @@ private slots:
             QVERIFY(!core.radioLoading());
             QVERIFY(!core.player()->radioActive());
             QVERIFY(core.m_radioSession == nullptr);
-            QCOMPARE(core.player()->queue().size(), 1);
-            QCOMPARE(core.player()->queue().first().path, freshSentinel.path);
+            QCOMPARE(core.player()->queue().size(), std::size_t(1));
+            QCOMPARE(core.player()->queue().front().path, freshSentinel.path);
         }
 
         // 8. Deadline crossed inside a synchronous observer after the commit
@@ -981,8 +981,8 @@ private slots:
             QVERIFY(reply.value(QStringLiteral("ok")).toBool());
             QCOMPARE(reply.value(QStringLiteral("radio")).toString(), QStringLiteral("started"));
             QVERIFY(core.player()->radioActive());
-            QVERIFY(!core.player()->queue().isEmpty());
-            QVERIFY(core.player()->queue().first().path != freshSentinel.path);
+            QVERIFY(!core.player()->queue().empty());
+            QVERIFY(core.player()->queue().front().path != freshSentinel.path);
             core.stopRadio();
         }
     }
@@ -991,20 +991,20 @@ private slots:
     {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
-        Database db(QStringLiteral("radio-two-hop-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-        QVERIFY2(db.open(dir.filePath(QStringLiteral("library.sqlite"))), qPrintable(db.lastError()));
+        Database db(QStringLiteral("radio-two-hop-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)).toStdString());
+        QVERIFY2(db.open(dir.filePath(QStringLiteral("library.sqlite")).toStdString()), db.lastError().c_str());
 
         const auto addFileTrack = [&](const QString &name, const QStringList &genres,
                                       const QString &rgMbid = {}) -> Track {
             Track t;
-            t.parentDir = dir.path();
-            t.filename = name;
-            t.path = dir.filePath(name);
-            t.title = name;
-            t.artistName = t.albumArtistName = QStringLiteral("Artist ") + name;
-            t.albumTitle = QStringLiteral("Album ") + name;
-            t.musicBrainz.releaseGroupId = rgMbid;
-            t.codec = QStringLiteral("flac");
+            t.parentDir = dir.path().toStdString();
+            t.filename = name.toStdString();
+            t.path = dir.filePath(name).toStdString();
+            t.title = name.toStdString();
+            t.artistName = t.albumArtistName = (QStringLiteral("Artist ") + name).toStdString();
+            t.albumTitle = (QStringLiteral("Album ") + name).toStdString();
+            t.musicBrainz.releaseGroupId = rgMbid.toStdString();
+            t.codec = "flac";
             t.durationMs = 180000;
             MetadataBlob::FullMetadata md;
             if (!genres.isEmpty()) {
@@ -1013,10 +1013,9 @@ private slots:
                 md.tags.emplace("GENRE", std::move(gs));
             }
             const auto enc = MetadataBlob::encode(md);
-            t.fullMetadataBlob = QByteArray(
-                reinterpret_cast<const char *>(enc.data.data()), static_cast<qsizetype>(enc.data.size()));
+            t.fullMetadataBlob = enc.data;
             t.fullMetadataRawSize = enc.rawSize;
-            QFile f(t.path);
+            QFile f(QString::fromStdString(t.path));
             if (!f.open(QIODevice::WriteOnly)) return {};
             f.write("x");
             if (!db.upsertTrack(t)) return {};
@@ -1027,7 +1026,7 @@ private slots:
         const Track hop1 = addFileTrack(QStringLiteral("hop1.flac"), {});
         const Track hop2 = addFileTrack(QStringLiteral("hop2.flac"), {});
         const Track unrelated = addFileTrack(QStringLiteral("unrelated.flac"), {QStringLiteral("Rock")});
-        QVERIFY(!anchor.path.isEmpty() && !hop1.path.isEmpty() && !hop2.path.isEmpty() && !unrelated.path.isEmpty());
+        QVERIFY(!anchor.path.empty() && !hop1.path.empty() && !hop2.path.empty() && !unrelated.path.empty());
 
         // Build a minimal v3 FeatureStore with 1-hop (100 -> 200) and 2-hop (200 -> 300) edges.
         const QString featuresPath = dir.filePath(QStringLiteral("features.sqlite"));
@@ -1042,14 +1041,14 @@ private slots:
             for (int g : {100, 200, 300, 400}) {
                 QVERIFY(fdb->exec("INSERT INTO content_groups VALUES(" + std::to_string(g) + ")").has_value());
             }
-            const QList<QPair<QString, int>> fileGroups{
+            const std::vector<std::pair<std::string, int>> fileGroups{
                 {anchor.path, 100}, {hop1.path, 200}, {hop2.path, 300}, {unrelated.path, 400},
             };
             auto q = fdb->prepare("INSERT INTO files(path, content_group_id, status) VALUES(?, ?, 'ok')");
             QVERIFY(q.has_value());
             for (const auto &[p, g] : fileGroups) {
                 q->resetAndClear();
-                SqlUtil::bindText(*q, 1, p);
+                q->bind(1, p);
                 q->bind(2, g);
                 QVERIFY(q->exec().has_value());
             }
@@ -1059,22 +1058,22 @@ private slots:
             QVERIFY(fdb->exec("INSERT INTO track_neighbors VALUES(200, 300, 2, 0.85)").has_value());
         }
 
-        FeatureStore features(featuresPath);
+        FeatureStore features(featuresPath.toStdString());
         QVERIFY(features.isOpen());
         const RadioSources sources(&db, &features, static_cast<const ListenHistoryStore *>(nullptr));
 
         // 1-hop helper stays 1-hop; expanded helper reaches hop2 via hop1.
-        QCOMPARE(sources.neighborCandidatePaths({anchor.path}), QStringList({hop1.path}));
+        QCOMPARE(sources.neighborCandidatePaths({anchor.path}), (std::vector<std::string>{hop1.path}));
         QCOMPARE(sources.expandedNeighborCandidatePaths({anchor.path}, 10),
-                 QStringList({hop1.path, hop2.path}));
+                 (std::vector<std::string>{hop1.path, hop2.path}));
 
         // seedCandidate uses unified albumGroupKey (rg:<mbid>).
-        const TrackScorer::Candidate seedCand = sources.seedCandidate(anchor, {QStringLiteral("rock")}, {});
-        QCOMPARE(seedCand.albumKey, QStringLiteral("rg:rg-anchor"));
+        const TrackScorer::Candidate seedCand = sources.seedCandidate(anchor, {"rock"}, {});
+        QCOMPARE(seedCand.albumKey, std::string("rg:rg-anchor"));
 
         // candidatePool puts 1-hop + 2-hop sonic neighbors ahead of genre rows.
-        const QVector<TrackScorer::Candidate> pool = sources.candidatePool(
-            {QStringLiteral("rock")}, {}, {}, {}, {anchor.path});
+        const std::vector<TrackScorer::Candidate> pool = sources.candidatePool(
+            {"rock"}, {}, {}, {}, {anchor.path});
         QVERIFY(pool.size() >= 2);
         QCOMPARE(pool.at(0).path, hop1.path);
         QCOMPARE(pool.at(1).path, hop2.path);
@@ -1090,8 +1089,8 @@ private slots:
     {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
-        Database db(QStringLiteral("artist-centroid-prep-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-        QVERIFY2(db.open(dir.filePath(QStringLiteral("library.sqlite"))), qPrintable(db.lastError()));
+        Database db(QStringLiteral("artist-centroid-prep-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)).toStdString());
+        QVERIFY2(db.open(dir.filePath(QStringLiteral("library.sqlite")).toStdString()), db.lastError().c_str());
 
         const auto encodeFloats = [](std::initializer_list<float> values) {
             QByteArray blob(static_cast<qsizetype>(values.size() * sizeof(float)), Qt::Uninitialized);
@@ -1110,15 +1109,15 @@ private slots:
                                       int rating, bool userRating, const QString &genre = QStringLiteral("Rock"),
                                       const QString &mbid = {}) -> Track {
             Track t;
-            t.parentDir = dir.path();
-            t.filename = name;
-            t.path = dir.filePath(name);
-            t.title = title;
-            t.artistName = t.albumArtistName = artist;
-            t.albumTitle = QStringLiteral("Album ") + name;
-            t.date = QStringLiteral("2005");
-            t.musicBrainz.recordingId = mbid;
-            t.codec = QStringLiteral("flac");
+            t.parentDir = dir.path().toStdString();
+            t.filename = name.toStdString();
+            t.path = dir.filePath(name).toStdString();
+            t.title = title.toStdString();
+            t.artistName = t.albumArtistName = artist.toStdString();
+            t.albumTitle = (QStringLiteral("Album ") + name).toStdString();
+            t.date = "2005";
+            t.musicBrainz.recordingId = mbid.toStdString();
+            t.codec = "flac";
             t.durationMs = 200000;
             t.rating0To100 = rating;
             t.effectiveRating0To100 = rating;
@@ -1126,10 +1125,9 @@ private slots:
             MetadataBlob::FullMetadata md;
             md.tags.emplace("GENRE", std::vector<std::string>{genre.toStdString()});
             const auto enc = MetadataBlob::encode(md);
-            t.fullMetadataBlob = QByteArray(
-                reinterpret_cast<const char *>(enc.data.data()), static_cast<qsizetype>(enc.data.size()));
+            t.fullMetadataBlob = enc.data;
             t.fullMetadataRawSize = enc.rawSize;
-            QFile f(t.path);
+            QFile f(QString::fromStdString(t.path));
             if (!f.open(QIODevice::WriteOnly)) return {};
             f.write(name.toUtf8());
             if (!db.upsertTrack(t)) return {};
@@ -1162,9 +1160,9 @@ private slots:
                                                     QStringLiteral("Outlier Match"), 70, false);
         const Track coreCandidate = addFileTrack(QStringLiteral("cand-core.flac"), QStringLiteral("Other Core"),
                                                  QStringLiteral("Core Match"), 70, false);
-        QVERIFY(!rep.path.isEmpty() && !repDup.path.isEmpty() && !neverTrack.path.isEmpty()
-                && !sparseTrack.path.isEmpty() && !core1.path.isEmpty() && !core2.path.isEmpty()
-                && !core3.path.isEmpty() && !outlierCandidate.path.isEmpty() && !coreCandidate.path.isEmpty());
+        QVERIFY(!rep.path.empty() && !repDup.path.empty() && !neverTrack.path.empty()
+                && !sparseTrack.path.empty() && !core1.path.empty() && !core2.path.empty()
+                && !core3.path.empty() && !outlierCandidate.path.empty() && !coreCandidate.path.empty());
 
         const QString featuresPath = dir.filePath(QStringLiteral("features.sqlite"));
         {
@@ -1202,7 +1200,7 @@ private slots:
             for (int g : {10, 11, 12, 13, 14, 100, 200}) {
                 QVERIFY(fdb->exec("INSERT INTO content_groups VALUES(" + std::to_string(g) + ")").has_value());
             }
-            const QList<QPair<QString, int>> fileGroups{
+            const std::vector<std::pair<std::string, int>> fileGroups{
                 {rep.path, 10},
                 {repDup.path, 10},
                 {neverTrack.path, 11},
@@ -1217,7 +1215,7 @@ private slots:
                 QVERIFY(q.has_value());
                 for (const auto &[p, g] : fileGroups) {
                     q->resetAndClear();
-                    SqlUtil::bindText(*q, 1, p);
+                    q->bind(1, p);
                     q->bind(2, g);
                     QVERIFY(q->exec().has_value());
                 }
@@ -1243,25 +1241,25 @@ private slots:
             }
         }
 
-        const auto audioComponent = [](const QList<TrackScorer::Component> &components) {
+        const auto audioComponent = [](const std::vector<TrackScorer::Component> &components) {
             for (const auto &c : components) {
-                if (c.name == QLatin1String("audio")) return c.value;
+                if (c.name == "audio") return c.value;
             }
             return 0.0;
         };
-        const auto resolve = [&](const QString &path) { return db.trackForPath(path); };
+        const auto resolve = [&](const std::string &path) { return db.trackForPath(path); };
 
         // 1. Fresh preparation produces the normalized 4-group centroid ([1, 3] / sqrt(10)),
         //    preserves synthetic seed identity, and scores coreCandidate above outlierCandidate.
-        FeatureStore features(featuresPath);
+        FeatureStore features(featuresPath.toStdString());
         QVERIFY(features.isOpen());
         const RadioSources sources(&db, &features, static_cast<const ListenHistoryStore *>(nullptr));
-        const ArtistRadioInputs inputs = prepareArtistRadio(sources, targetArtist);
+        const ArtistRadioInputs inputs = prepareArtistRadio(sources, targetArtist.toStdString());
         QCOMPARE(inputs.representative.path, rep.path);
-        QVERIFY(inputs.seedCandidate.path.isEmpty());
-        QVERIFY(inputs.seedCandidate.songKey.isEmpty());
-        QCOMPARE(inputs.seedCandidate.contentGroupId, qint64(-1));
-        QCOMPARE(inputs.seedCandidate.audioCentroid.size(), 2);
+        QVERIFY(inputs.seedCandidate.path.empty());
+        QVERIFY(inputs.seedCandidate.songKey.empty());
+        QCOMPARE(inputs.seedCandidate.contentGroupId, std::int64_t(-1));
+        QCOMPARE(inputs.seedCandidate.audioCentroid.size(), std::size_t(2));
         const float expectedX = static_cast<float>(1.0 / std::sqrt(10.0));
         const float expectedY = static_cast<float>(3.0 / std::sqrt(10.0));
         QVERIFY(std::abs(inputs.seedCandidate.audioCentroid.at(0) - expectedX) < 1e-5F);
@@ -1272,34 +1270,34 @@ private slots:
         const muzaiten::native::Json savedArtistState{
             {"active", true},
             {"kind", "artist"},
-            {"artistName", muzaiten::jsonqt::jstr(targetArtist)},
+            {"artistName", targetArtist.toStdString()},
         };
-        for (const QString &anchorMode : {QStringLiteral("pinned"), QStringLiteral("drift")}) {
+        for (const std::string &anchorMode : {std::string("pinned"), std::string("drift")}) {
             RestoredRadioRequest req;
             req.state = savedArtistState;
-            req.kind = QStringLiteral("artist");
+            req.kind = "artist";
             req.anchorMode = anchorMode;
             req.exploration = 0;
             req.nowSecs = 1'700'000'000;
             req.weights = TrackScorer::defaultWeights();
             req.sessionDecay = TrackScorer::defaultSessionDecay();
             std::mt19937_64 rng(777u);
-            auto fresh = anchorMode == QStringLiteral("pinned")
+            auto fresh = anchorMode == "pinned"
                 ? std::make_unique<RadioSession>(inputs.pool, inputs.affinities, inputs.genreIdf,
                     inputs.seedCandidate, req.exploration, req.nowSecs, &rng, req.weights,
                     inputs.embeddings, req.sessionDecay)
                 : std::make_unique<RadioSession>(inputs.pool, inputs.affinities, inputs.genreIdf,
-                    QVector<TrackScorer::Candidate>{inputs.seedCandidate}, RadioSession::ContextMode::MovingContext,
+                    std::vector<TrackScorer::Candidate>{inputs.seedCandidate}, RadioSession::ContextMode::MovingContext,
                     req.exploration, req.nowSecs, &rng, req.weights, inputs.embeddings, req.sessionDecay);
-            QCOMPARE(fresh->nextTracks(2, {}, resolve).size(), 2);
+            QCOMPARE(fresh->nextTracks(2, {}, resolve).size(), std::size_t(2));
             const double freshCoreAudio = audioComponent(fresh->reasonComponentsFor(coreCandidate.path));
             const double freshOutlierAudio = audioComponent(fresh->reasonComponentsFor(outlierCandidate.path));
             QVERIFY(freshCoreAudio > freshOutlierAudio + 0.5);
             const RestoredRadio restored = prepareRestoredRadio(sources, req);
-            QVERIFY2(restored.session != nullptr, qPrintable(restored.discardReason));
+            QVERIFY2(restored.session != nullptr, restored.discardReason.c_str());
             QCOMPARE(restored.representativePath, rep.path);
-            const QVector<Track> picks = restored.session->nextTracks(2, {}, resolve);
-            QCOMPARE(picks.size(), 2);
+            const std::vector<Track> picks = restored.session->nextTracks(2, {}, resolve);
+            QCOMPARE(picks.size(), std::size_t(2));
             const double restoredCoreAudio = audioComponent(restored.session->reasonComponentsFor(coreCandidate.path));
             const double restoredOutlierAudio = audioComponent(restored.session->reasonComponentsFor(outlierCandidate.path));
             QVERIFY(restoredCoreAudio > restoredOutlierAudio + 0.5);
@@ -1316,13 +1314,13 @@ private slots:
                 .arg(QString(64, u'b')))).has_value());
         }
         {
-            FeatureStore mixedFeatures(featuresPath);
+            FeatureStore mixedFeatures(featuresPath.toStdString());
             QVERIFY(mixedFeatures.isOpen());
             const RadioSources mixedSources(&db, &mixedFeatures, static_cast<const ListenHistoryStore *>(nullptr));
-            const ArtistRadioInputs fallbackInputs = prepareArtistRadio(mixedSources, targetArtist);
+            const ArtistRadioInputs fallbackInputs = prepareArtistRadio(mixedSources, targetArtist.toStdString());
             QCOMPARE(fallbackInputs.representative.path, rep.path);
-            QVERIFY(fallbackInputs.seedCandidate.audioCentroid.isEmpty());
-            QCOMPARE(fallbackInputs.seedCandidate.contentGroupId, qint64(-1));
+            QVERIFY(fallbackInputs.seedCandidate.audioCentroid.empty());
+            QCOMPARE(fallbackInputs.seedCandidate.contentGroupId, std::int64_t(-1));
         }
     }
 
@@ -1340,23 +1338,23 @@ private:
         }
     };
 
-    void populateLibrary(AppCore &core, QVector<Track> *tracks = nullptr)
+    void populateLibrary(AppCore &core, std::vector<Track> *tracks = nullptr)
     {
         const QStringList genres{QStringLiteral("Bebop"), QStringLiteral("Hard Bop"), QStringLiteral("Krautrock")};
         QVERIFY(QDir(m_root->path()).mkpath(QStringLiteral("music")));
         for (int artist = 0; artist < kArtists; ++artist) {
             for (int number = 0; number < kTracksPerArtist; ++number) {
                 Track track;
-                track.parentDir = m_root->filePath(QStringLiteral("music"));
-                track.filename = QStringLiteral("a%1-t%2.flac").arg(artist).arg(number);
-                track.path = track.parentDir + QLatin1Char('/') + track.filename;
-                track.title = QStringLiteral("Track %1 by %2").arg(number).arg(artist);
-                track.artistName = track.albumArtistName = artistName(artist);
-                track.albumTitle = QStringLiteral("Album %1-%2").arg(artist).arg(number % 2);
+                track.parentDir = m_root->filePath(QStringLiteral("music")).toStdString();
+                track.filename = QStringLiteral("a%1-t%2.flac").arg(artist).arg(number).toStdString();
+                track.path = track.parentDir + "/" + track.filename;
+                track.title = QStringLiteral("Track %1 by %2").arg(number).arg(artist).toStdString();
+                track.artistName = track.albumArtistName = artistName(artist).toStdString();
+                track.albumTitle = QStringLiteral("Album %1-%2").arg(artist).arg(number % 2).toStdString();
                 track.trackNumber = number + 1;
-                track.date = QString::number(1960 + artist * 7 + number);
+                track.date = std::to_string(1960 + artist * 7 + number);
                 track.durationMs = 180000 + number * 1000;
-                track.codec = QStringLiteral("flac");
+                track.codec = "flac";
                 MetadataBlob::FullMetadata metadata;
                 std::vector<std::string> trackGenres{genres.at(artist % genres.size()).toStdString()};
                 if (number % 3 == 0) {
@@ -1364,47 +1362,47 @@ private:
                 }
                 metadata.tags.emplace("GENRE", std::move(trackGenres));
                 const auto encoded = MetadataBlob::encode(metadata);
-                track.fullMetadataBlob = QByteArray(
-                    reinterpret_cast<const char *>(encoded.data.data()), static_cast<qsizetype>(encoded.data.size()));
+                track.fullMetadataBlob = encoded.data;
                 track.fullMetadataRawSize = encoded.rawSize;
-                QFile file(track.path);
+                QFile file(QString::fromStdString(track.path));
                 QVERIFY(file.open(QIODevice::WriteOnly));
-                QVERIFY2(core.database()->upsertTrack(track), qPrintable(core.database()->lastError()));
+                QVERIFY2(core.database()->upsertTrack(track), core.database()->lastError().c_str());
                 if (tracks != nullptr) {
                     tracks->push_back(track);
                 }
             }
         }
-        QVERIFY(core.database()->setGenreAlias(QStringLiteral("hard bop"), QStringLiteral("bebop")));
+        QVERIFY(core.database()->setGenreAlias("hard bop", "bebop"));
     }
 
     // A track the library did not have, which moves its revision.
     void addTrack(AppCore &core, int number)
     {
         Track track;
-        track.parentDir = m_root->filePath(QStringLiteral("music"));
-        track.filename = QStringLiteral("added-%1.flac").arg(number);
-        track.path = track.parentDir + QLatin1Char('/') + track.filename;
-        track.title = QStringLiteral("Added track %1").arg(number);
-        track.artistName = track.albumArtistName = QStringLiteral("Added artist");
+        track.parentDir = m_root->filePath(QStringLiteral("music")).toStdString();
+        track.filename = QStringLiteral("added-%1.flac").arg(number).toStdString();
+        track.path = track.parentDir + "/" + track.filename;
+        track.title = QStringLiteral("Added track %1").arg(number).toStdString();
+        track.artistName = track.albumArtistName = "Added artist";
         track.durationMs = 180000;
-        track.codec = QStringLiteral("flac");
-        QVERIFY2(core.database()->upsertTrack(track), qPrintable(core.database()->lastError()));
+        track.codec = "flac";
+        QVERIFY2(core.database()->upsertTrack(track), core.database()->lastError().c_str());
     }
 
     Track sentinelQueue(AppCore &core)
     {
         Track sentinel;
-        sentinel.path = QStringLiteral("/radio-preparation-sentinel.flac");
+        sentinel.path = "/radio-preparation-sentinel.flac";
         core.player()->resetQueue({sentinel}, 0);
         return sentinel;
     }
 
-    void removeArtist(AppCore &core, const QVector<Track> &tracks, const QString &artist)
+    void removeArtist(AppCore &core, const std::vector<Track> &tracks, const QString &artist)
     {
-        QStringList paths;
+        const std::string artistStd = artist.toStdString();
+        std::vector<std::string> paths;
         for (const Track &track : tracks) {
-            if (track.artistName == artist) {
+            if (track.artistName == artistStd) {
                 paths.push_back(track.path);
             }
         }

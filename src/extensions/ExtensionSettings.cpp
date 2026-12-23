@@ -1,6 +1,6 @@
 #include "extensions/ExtensionSettings.h"
 
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "native/Fs.h"
 #include "native/Utf8.h"
 

@@ -2,13 +2,13 @@
 
 #include "reco/TrackScorer.h"
 
-#include <QHash>
-#include <QString>
+#include <string>
+#include <unordered_map>
 
 namespace AffinityPool {
 
-QHash<QString, TrackScorer::Affinity> poolBySongKey(
-    const QHash<QString, TrackScorer::Affinity> &byPath,
-    const QHash<QString, QString> &pathToSongKey);
+std::unordered_map<std::string, TrackScorer::Affinity> poolBySongKey(
+    const std::unordered_map<std::string, TrackScorer::Affinity> &byPath,
+    const std::unordered_map<std::string, std::string> &pathToSongKey);
 
 } // namespace AffinityPool

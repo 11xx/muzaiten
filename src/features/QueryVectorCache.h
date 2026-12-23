@@ -2,8 +2,8 @@
 
 #include "native/SqliteDb.h"
 
-#include <QString>
-#include <QVector>
+#include <string>
+#include <vector>
 
 // Persistent text -> query-vector memo for semantic search. A query vector
 // depends only on the provider model identity (checkpoint sha + feature
@@ -14,36 +14,36 @@ class QueryVectorCache
 {
 public:
     struct Identity {
-        QString capability;
-        QString model;
-        QString checkpointSha256;
-        QString featureRevision;
+        std::string capability;
+        std::string model;
+        std::string checkpointSha256;
+        std::string featureRevision;
         int vectorDimension = 0;
 
         bool operator==(const Identity &) const = default;
 
         bool valid() const
         {
-            return !capability.isEmpty() && !model.isEmpty() && !checkpointSha256.isEmpty()
-                && !featureRevision.isEmpty() && vectorDimension > 0;
+            return !capability.empty() && !model.empty() && !checkpointSha256.empty()
+                && !featureRevision.empty() && vectorDimension > 0;
         }
     };
 
-    explicit QueryVectorCache(const QString &databasePath);
+    explicit QueryVectorCache(const std::string &databasePath);
     ~QueryVectorCache();
 
     QueryVectorCache(const QueryVectorCache &) = delete;
     QueryVectorCache &operator=(const QueryVectorCache &) = delete;
 
     bool isOpen() const;
-    QVector<float> lookup(const Identity &identity, const QString &queryText);
-    bool store(const Identity &identity, const QString &queryText, const QVector<float> &vector);
+    std::vector<float> lookup(const Identity &identity, const std::string &queryText);
+    bool store(const Identity &identity, const std::string &queryText, const std::vector<float> &vector);
 
     // XDG cache location shared by muzaiten and the GUI.
-    static QString defaultPath();
+    static std::string defaultPath();
     // Whitespace-insensitive key form so "piano  jazz" and "piano jazz" hit
     // the same row; semantic content is unchanged by whitespace runs.
-    static QString normalizedQueryText(const QString &text);
+    static std::string normalizedQueryText(const std::string &text);
 
 private:
     bool ensureSchema();

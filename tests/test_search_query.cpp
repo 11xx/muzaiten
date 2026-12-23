@@ -12,22 +12,22 @@ class TestSearchQuery : public QObject {
 private slots:
     void emptyQuery()
     {
-        const SearchQuery q = SearchQuery::parse(QStringLiteral(""));
+        const SearchQuery q = SearchQuery::parse("");
         QVERIFY(q.isEmpty());
     }
 
     void whitespaceOnlyQuery()
     {
-        const SearchQuery q = SearchQuery::parse(QStringLiteral("   "));
+        const SearchQuery q = SearchQuery::parse("   ");
         QVERIFY(q.isEmpty());
     }
 
     void singleFreeTerm()
     {
-        const SearchQuery q = SearchQuery::parse(QStringLiteral("miles"));
-        QCOMPARE(q.terms.size(), 1);
+        const SearchQuery q = SearchQuery::parse("miles");
+        QCOMPARE(q.terms.size(), std::size_t{1});
         QCOMPARE(q.terms[0].kind, TermKind::FreeText);
-        QCOMPARE(q.terms[0].text, QStringLiteral("miles"));
+        QCOMPARE(q.terms[0].text, std::string("miles"));
         QVERIFY(!q.terms[0].negate);
         QVERIFY(!q.terms[0].prefixAnchor);
         QVERIFY(!q.terms[0].suffixAnchor);
@@ -36,40 +36,40 @@ private slots:
 
     void twoFreeTermsAndedTogether()
     {
-        const SearchQuery q = SearchQuery::parse(QStringLiteral("miles blue"));
-        QCOMPARE(q.terms.size(), 2);
+        const SearchQuery q = SearchQuery::parse("miles blue");
+        QCOMPARE(q.terms.size(), std::size_t{2});
         QCOMPARE(q.terms[0].kind, TermKind::FreeText);
-        QCOMPARE(q.terms[0].text, QStringLiteral("miles"));
+        QCOMPARE(q.terms[0].text, std::string("miles"));
         QCOMPARE(q.terms[1].kind, TermKind::FreeText);
-        QCOMPARE(q.terms[1].text, QStringLiteral("blue"));
+        QCOMPARE(q.terms[1].text, std::string("blue"));
     }
 
     void negatedTerm()
     {
-        const SearchQuery q = SearchQuery::parse(QStringLiteral("!miles"));
-        QCOMPARE(q.terms.size(), 1);
+        const SearchQuery q = SearchQuery::parse("!miles");
+        QCOMPARE(q.terms.size(), std::size_t{1});
         QVERIFY(q.terms[0].negate);
-        QCOMPARE(q.terms[0].text, QStringLiteral("miles"));
+        QCOMPARE(q.terms[0].text, std::string("miles"));
     }
 
     void prefixAnchor()
     {
-        const SearchQuery q = SearchQuery::parse(QStringLiteral("^miles"));
-        QCOMPARE(q.terms.size(), 1);
+        const SearchQuery q = SearchQuery::parse("^miles");
+        QCOMPARE(q.terms.size(), std::size_t{1});
         QVERIFY(q.terms[0].prefixAnchor);
     }
 
     void suffixAnchor()
     {
-        const SearchQuery q = SearchQuery::parse(QStringLiteral("blue$"));
-        QCOMPARE(q.terms.size(), 1);
+        const SearchQuery q = SearchQuery::parse("blue$");
+        QCOMPARE(q.terms.size(), std::size_t{1});
         QVERIFY(q.terms[0].suffixAnchor);
     }
 
     void forceExact()
     {
-        const SearchQuery q = SearchQuery::parse(QStringLiteral("'miles"));
-        QCOMPARE(q.terms.size(), 1);
+        const SearchQuery q = SearchQuery::parse("'miles");
+        QCOMPARE(q.terms.size(), std::size_t{1});
         QVERIFY(q.terms[0].forceExact);
     }
 
@@ -77,32 +77,32 @@ private slots:
     // pair with nothing inside, keeps its older meaning.
     void boundaryTerm()
     {
-        SearchQuery q = SearchQuery::parse(QStringLiteral("'miles'"));
-        QCOMPARE(q.terms.size(), 1);
+        SearchQuery q = SearchQuery::parse("'miles'");
+        QCOMPARE(q.terms.size(), std::size_t{1});
         QVERIFY(q.terms[0].wordBoundary);
         QVERIFY(!q.terms[0].forceExact);
-        QCOMPARE(q.terms[0].text, QStringLiteral("miles"));
+        QCOMPARE(q.terms[0].text, std::string("miles"));
 
-        q = SearchQuery::parse(QStringLiteral("!^'miles'$"));
-        QCOMPARE(q.terms.size(), 1);
+        q = SearchQuery::parse("!^'miles'$");
+        QCOMPARE(q.terms.size(), std::size_t{1});
         QVERIFY(q.terms[0].wordBoundary && q.terms[0].negate);
         QVERIFY(q.terms[0].prefixAnchor && q.terms[0].suffixAnchor);
-        QCOMPARE(q.terms[0].text, QStringLiteral("miles"));
+        QCOMPARE(q.terms[0].text, std::string("miles"));
 
-        q = SearchQuery::parse(QStringLiteral("'artist:\"miles davis\"'"));
-        QCOMPARE(q.terms.size(), 1);
+        q = SearchQuery::parse("'artist:\"miles davis\"'");
+        QCOMPARE(q.terms.size(), std::size_t{1});
         QVERIFY(q.terms[0].wordBoundary);
         QCOMPARE(q.terms[0].kind, TermKind::ArtistText);
-        QCOMPARE(q.terms[0].text, QStringLiteral("miles davis"));
+        QCOMPARE(q.terms[0].text, std::string("miles davis"));
 
-        q = SearchQuery::parse(QStringLiteral("'a' '' miles' ''$"));
-        QCOMPARE(q.terms.size(), 4);
+        q = SearchQuery::parse("'a' '' miles' ''$");
+        QCOMPARE(q.terms.size(), std::size_t{4});
         QVERIFY(q.terms[0].wordBoundary);
-        QCOMPARE(q.terms[0].text, QStringLiteral("a"));
+        QCOMPARE(q.terms[0].text, std::string("a"));
         QVERIFY(!q.terms[1].wordBoundary && q.terms[1].forceExact);
-        QCOMPARE(q.terms[1].text, QStringLiteral("'"));
+        QCOMPARE(q.terms[1].text, std::string("'"));
         QVERIFY(!q.terms[2].wordBoundary);
-        QCOMPARE(q.terms[2].text, QStringLiteral("miles'"));
+        QCOMPARE(q.terms[2].text, std::string("miles'"));
         QVERIFY(!q.terms[3].wordBoundary && q.terms[3].forceExact && q.terms[3].suffixAnchor);
     }
 
@@ -111,142 +111,142 @@ private slots:
     // after another bar, is literal text.
     void barJoinsAlternatives()
     {
-        SearchQuery q = SearchQuery::parse(QStringLiteral("^core go$ | rb$ | py$"));
-        QCOMPARE(q.terms.size(), 4);
+        SearchQuery q = SearchQuery::parse("^core go$ | rb$ | py$");
+        QCOMPARE(q.terms.size(), std::size_t{4});
         QVERIFY(!q.terms[0].orWithPrevious);
         QVERIFY(!q.terms[1].orWithPrevious);
         QVERIFY(q.terms[2].orWithPrevious);
         QVERIFY(q.terms[3].orWithPrevious);
-        QCOMPARE(q.terms[3].text, QStringLiteral("py"));
+        QCOMPARE(q.terms[3].text, std::string("py"));
 
-        q = SearchQuery::parse(QStringLiteral("| a | | b |"));
-        QCOMPARE(q.terms.size(), 4);
-        QCOMPARE(q.terms[0].text, QStringLiteral("|"));
-        QCOMPARE(q.terms[1].text, QStringLiteral("a"));
+        q = SearchQuery::parse("| a | | b |");
+        QCOMPARE(q.terms.size(), std::size_t{4});
+        QCOMPARE(q.terms[0].text, std::string("|"));
+        QCOMPARE(q.terms[1].text, std::string("a"));
         QVERIFY(!q.terms[1].orWithPrevious);
-        QCOMPARE(q.terms[2].text, QStringLiteral("|"));
+        QCOMPARE(q.terms[2].text, std::string("|"));
         QVERIFY(q.terms[2].orWithPrevious);
-        QCOMPARE(q.terms[3].text, QStringLiteral("b"));
+        QCOMPARE(q.terms[3].text, std::string("b"));
         QVERIFY(!q.terms[3].orWithPrevious);
 
         // A term that parses to nothing leaves the bar waiting for the next one.
-        q = SearchQuery::parse(QStringLiteral("a | rating:x artist:b a|b \"|\""));
-        QCOMPARE(q.terms.size(), 4);
+        q = SearchQuery::parse("a | rating:x artist:b a|b \"|\"");
+        QCOMPARE(q.terms.size(), std::size_t{4});
         QVERIFY(q.terms[1].orWithPrevious);
         QCOMPARE(q.terms[1].kind, TermKind::ArtistText);
-        QCOMPARE(q.terms[2].text, QStringLiteral("a|b"));
+        QCOMPARE(q.terms[2].text, std::string("a|b"));
         QVERIFY(!q.terms[2].orWithPrevious);
-        QCOMPARE(q.terms[3].text, QStringLiteral("|"));
+        QCOMPARE(q.terms[3].text, std::string("|"));
         QVERIFY(!q.terms[3].orWithPrevious);
     }
 
     void artistFieldToken()
     {
-        const SearchQuery q = SearchQuery::parse(QStringLiteral("artist:davis"));
-        QCOMPARE(q.terms.size(), 1);
+        const SearchQuery q = SearchQuery::parse("artist:davis");
+        QCOMPARE(q.terms.size(), std::size_t{1});
         QCOMPARE(q.terms[0].kind, TermKind::ArtistText);
-        QCOMPARE(q.terms[0].text, QStringLiteral("davis"));
+        QCOMPARE(q.terms[0].text, std::string("davis"));
     }
 
     void albumFieldToken()
     {
-        const SearchQuery q = SearchQuery::parse(QStringLiteral("album:blue"));
-        QCOMPARE(q.terms.size(), 1);
+        const SearchQuery q = SearchQuery::parse("album:blue");
+        QCOMPARE(q.terms.size(), std::size_t{1});
         QCOMPARE(q.terms[0].kind, TermKind::AlbumText);
-        QCOMPARE(q.terms[0].text, QStringLiteral("blue"));
+        QCOMPARE(q.terms[0].text, std::string("blue"));
     }
 
     void titleFieldToken()
     {
-        const SearchQuery q = SearchQuery::parse(QStringLiteral("title:what"));
-        QCOMPARE(q.terms.size(), 1);
+        const SearchQuery q = SearchQuery::parse("title:what");
+        QCOMPARE(q.terms.size(), std::size_t{1});
         QCOMPARE(q.terms[0].kind, TermKind::TitleText);
-        QCOMPARE(q.terms[0].text, QStringLiteral("what"));
+        QCOMPARE(q.terms[0].text, std::string("what"));
     }
 
     void extToken()
     {
-        const SearchQuery q = SearchQuery::parse(QStringLiteral("ext:flac"));
-        QCOMPARE(q.terms.size(), 1);
+        const SearchQuery q = SearchQuery::parse("ext:flac");
+        QCOMPARE(q.terms.size(), std::size_t{1});
         QCOMPARE(q.terms[0].kind, TermKind::Extension);
-        QCOMPARE(q.terms[0].text, QStringLiteral("flac"));
+        QCOMPARE(q.terms[0].text, std::string("flac"));
     }
 
     void khzToken_ge()
     {
-        const SearchQuery q = SearchQuery::parse(QStringLiteral("khz:>=96"));
-        QCOMPARE(q.terms.size(), 1);
+        const SearchQuery q = SearchQuery::parse("khz:>=96");
+        QCOMPARE(q.terms.size(), std::size_t{1});
         QCOMPARE(q.terms[0].kind, TermKind::SampleRateHz);
         QCOMPARE(q.terms[0].op, CompareOp::Ge);
-        QCOMPARE(q.terms[0].numericValue, 96000LL);
+        QCOMPARE(q.terms[0].numericValue, std::int64_t{96000});
     }
 
     void khzToken_exact()
     {
-        const SearchQuery q = SearchQuery::parse(QStringLiteral("khz:=44"));
-        QCOMPARE(q.terms.size(), 1);
+        const SearchQuery q = SearchQuery::parse("khz:=44");
+        QCOMPARE(q.terms.size(), std::size_t{1});
         QCOMPARE(q.terms[0].kind, TermKind::SampleRateHz);
         QCOMPARE(q.terms[0].op, CompareOp::Eq);
-        QCOMPARE(q.terms[0].numericValue, 44000LL);
+        QCOMPARE(q.terms[0].numericValue, std::int64_t{44000});
     }
 
     void hzToken()
     {
-        const SearchQuery q = SearchQuery::parse(QStringLiteral("hz:>=96000"));
-        QCOMPARE(q.terms.size(), 1);
+        const SearchQuery q = SearchQuery::parse("hz:>=96000");
+        QCOMPARE(q.terms.size(), std::size_t{1});
         QCOMPARE(q.terms[0].kind, TermKind::SampleRateHz);
         QCOMPARE(q.terms[0].op, CompareOp::Ge);
-        QCOMPARE(q.terms[0].numericValue, 96000LL);
+        QCOMPARE(q.terms[0].numericValue, std::int64_t{96000});
     }
 
     void kbpsToken()
     {
-        const SearchQuery q = SearchQuery::parse(QStringLiteral("kbps:>320"));
-        QCOMPARE(q.terms.size(), 1);
+        const SearchQuery q = SearchQuery::parse("kbps:>320");
+        QCOMPARE(q.terms.size(), std::size_t{1});
         QCOMPARE(q.terms[0].kind, TermKind::BitrateKbps);
         QCOMPARE(q.terms[0].op, CompareOp::Gt);
-        QCOMPARE(q.terms[0].numericValue, 320LL);
+        QCOMPARE(q.terms[0].numericValue, std::int64_t{320});
     }
 
     void ratingToken()
     {
-        const SearchQuery q = SearchQuery::parse(QStringLiteral("rating:>=80"));
-        QCOMPARE(q.terms.size(), 1);
+        const SearchQuery q = SearchQuery::parse("rating:>=80");
+        QCOMPARE(q.terms.size(), std::size_t{1});
         QCOMPARE(q.terms[0].kind, TermKind::Rating);
         QCOMPARE(q.terms[0].op, CompareOp::Ge);
-        QCOMPARE(q.terms[0].numericValue, 80LL);
+        QCOMPARE(q.terms[0].numericValue, std::int64_t{80});
     }
 
     void yearToken()
     {
-        const SearchQuery q = SearchQuery::parse(QStringLiteral("year:>=2000"));
-        QCOMPARE(q.terms.size(), 1);
+        const SearchQuery q = SearchQuery::parse("year:>=2000");
+        QCOMPARE(q.terms.size(), std::size_t{1});
         QCOMPARE(q.terms[0].kind, TermKind::Year);
         QCOMPARE(q.terms[0].op, CompareOp::Ge);
-        QCOMPARE(q.terms[0].numericValue, 2000LL);
+        QCOMPARE(q.terms[0].numericValue, std::int64_t{2000});
     }
 
     void durTokenMSS()
     {
-        const SearchQuery q = SearchQuery::parse(QStringLiteral("dur:>3:30"));
-        QCOMPARE(q.terms.size(), 1);
+        const SearchQuery q = SearchQuery::parse("dur:>3:30");
+        QCOMPARE(q.terms.size(), std::size_t{1});
         QCOMPARE(q.terms[0].kind, TermKind::DurationMs);
         QCOMPARE(q.terms[0].op, CompareOp::Gt);
-        QCOMPARE(q.terms[0].numericValue, (3 * 60 + 30) * 1000LL);
+        QCOMPARE(q.terms[0].numericValue, std::int64_t{(3 * 60 + 30) * 1000});
     }
 
     void channelsToken()
     {
-        const SearchQuery q = SearchQuery::parse(QStringLiteral("ch:2"));
-        QCOMPARE(q.terms.size(), 1);
+        const SearchQuery q = SearchQuery::parse("ch:2");
+        QCOMPARE(q.terms.size(), std::size_t{1});
         QCOMPARE(q.terms[0].kind, TermKind::Channels);
-        QCOMPARE(q.terms[0].numericValue, 2LL);
+        QCOMPARE(q.terms[0].numericValue, std::int64_t{2});
     }
 
     void mixedQuery()
     {
-        const SearchQuery q = SearchQuery::parse(QStringLiteral("miles artist:davis ext:flac rating:>=80"));
-        QCOMPARE(q.terms.size(), 4);
+        const SearchQuery q = SearchQuery::parse("miles artist:davis ext:flac rating:>=80");
+        QCOMPARE(q.terms.size(), std::size_t{4});
         QCOMPARE(q.terms[0].kind, TermKind::FreeText);
         QCOMPARE(q.terms[1].kind, TermKind::ArtistText);
         QCOMPARE(q.terms[2].kind, TermKind::Extension);
@@ -255,115 +255,114 @@ private slots:
 
     void fzfEscapedSpaces()
     {
-        SearchQuery q = SearchQuery::parse(QStringLiteral("'rock\\ roll'"));
-        QCOMPARE(q.terms.size(), 1);
+        SearchQuery q = SearchQuery::parse("'rock\\ roll'");
+        QCOMPARE(q.terms.size(), std::size_t{1});
         QCOMPARE(q.terms[0].kind, TermKind::FreeText);
         QVERIFY(q.terms[0].wordBoundary);
         QVERIFY(!q.terms[0].forceExact);
-        QCOMPARE(q.terms[0].text, QStringLiteral("rock roll"));
+        QCOMPARE(q.terms[0].text, std::string("rock roll"));
 
-        q = SearchQuery::parse(QStringLiteral("^'rock\\ roll'$"));
-        QCOMPARE(q.terms.size(), 1);
+        q = SearchQuery::parse("^'rock\\ roll'$");
+        QCOMPARE(q.terms.size(), std::size_t{1});
         QVERIFY(q.terms[0].wordBoundary && q.terms[0].prefixAnchor && q.terms[0].suffixAnchor);
-        QCOMPARE(q.terms[0].text, QStringLiteral("rock roll"));
+        QCOMPARE(q.terms[0].text, std::string("rock roll"));
 
-        q = SearchQuery::parse(QStringLiteral("!'rock\\ roll'"));
-        QCOMPARE(q.terms.size(), 1);
+        q = SearchQuery::parse("!'rock\\ roll'");
+        QCOMPARE(q.terms.size(), std::size_t{1});
         QVERIFY(q.terms[0].negate && q.terms[0].wordBoundary);
-        QCOMPARE(q.terms[0].text, QStringLiteral("rock roll"));
+        QCOMPARE(q.terms[0].text, std::string("rock roll"));
 
-        q = SearchQuery::parse(QStringLiteral("rock\\ roll"));
-        QCOMPARE(q.terms.size(), 1);
+        q = SearchQuery::parse("rock\\ roll");
+        QCOMPARE(q.terms.size(), std::size_t{1});
         QVERIFY(!q.terms[0].wordBoundary && !q.terms[0].forceExact);
-        QCOMPARE(q.terms[0].text, QStringLiteral("rock roll"));
+        QCOMPARE(q.terms[0].text, std::string("rock roll"));
 
-        q = SearchQuery::parse(QStringLiteral("'rock\\ roll"));
-        QCOMPARE(q.terms.size(), 1);
+        q = SearchQuery::parse("'rock\\ roll");
+        QCOMPARE(q.terms.size(), std::size_t{1});
         QVERIFY(q.terms[0].forceExact && !q.terms[0].wordBoundary);
-        QCOMPARE(q.terms[0].text, QStringLiteral("rock roll"));
+        QCOMPARE(q.terms[0].text, std::string("rock roll"));
 
-        q = SearchQuery::parse(QStringLiteral("artist:miles\\ davis 'artist:miles\\ davis'"));
-        QCOMPARE(q.terms.size(), 2);
+        q = SearchQuery::parse("artist:miles\\ davis 'artist:miles\\ davis'");
+        QCOMPARE(q.terms.size(), std::size_t{2});
         QCOMPARE(q.terms[0].kind, TermKind::ArtistText);
         QVERIFY(!q.terms[0].wordBoundary);
-        QCOMPARE(q.terms[0].text, QStringLiteral("miles davis"));
+        QCOMPARE(q.terms[0].text, std::string("miles davis"));
         QCOMPARE(q.terms[1].kind, TermKind::ArtistText);
         QVERIFY(q.terms[1].wordBoundary);
-        QCOMPARE(q.terms[1].text, QStringLiteral("miles davis"));
+        QCOMPARE(q.terms[1].text, std::string("miles davis"));
 
         // Matches fzf: only `\ ` escapes a space; a preceding backslash stays literal.
-        q = SearchQuery::parse(QStringLiteral("rock\\\\ roll a\\ \\ b"));
-        QCOMPARE(q.terms.size(), 2);
-        QCOMPARE(q.terms[0].text, QStringLiteral("rock\\ roll"));
-        QCOMPARE(q.terms[1].text, QStringLiteral("a  b"));
+        q = SearchQuery::parse("rock\\\\ roll a\\ \\ b");
+        QCOMPARE(q.terms.size(), std::size_t{2});
+        QCOMPARE(q.terms[0].text, std::string("rock\\ roll"));
+        QCOMPARE(q.terms[1].text, std::string("a  b"));
 
-        q = SearchQuery::parse(QStringLiteral("'rock\\ roll' | jazz"));
-        QCOMPARE(q.terms.size(), 2);
+        q = SearchQuery::parse("'rock\\ roll' | jazz");
+        QCOMPARE(q.terms.size(), std::size_t{2});
         QVERIFY(q.terms[0].wordBoundary);
-        QCOMPARE(q.terms[0].text, QStringLiteral("rock roll"));
+        QCOMPARE(q.terms[0].text, std::string("rock roll"));
         QVERIFY(q.terms[1].orWithPrevious);
-        QCOMPARE(q.terms[1].text, QStringLiteral("jazz"));
+        QCOMPARE(q.terms[1].text, std::string("jazz"));
     }
 
     void quotedFieldValuePhrase()
     {
         // artist:"the beatles" → ONE artist term holding the whole phrase (space
         // kept), not two AND-ed words.
-        const SearchQuery q = SearchQuery::parse(QStringLiteral("artist:\"the beatles\""));
-        QCOMPARE(q.terms.size(), 1);
+        const SearchQuery q = SearchQuery::parse("artist:\"the beatles\"");
+        QCOMPARE(q.terms.size(), std::size_t{1});
         QCOMPARE(q.terms[0].kind, TermKind::ArtistText);
-        QCOMPARE(q.terms[0].text, QStringLiteral("the beatles"));
+        QCOMPARE(q.terms[0].text, std::string("the beatles"));
     }
 
     void quotedValuesAcrossFields()
     {
-        const SearchQuery q = SearchQuery::parse(
-            QStringLiteral("artist:\"suni clay\" title:\"my hood\""));
-        QCOMPARE(q.terms.size(), 2);
+        const SearchQuery q = SearchQuery::parse("artist:\"suni clay\" title:\"my hood\"");
+        QCOMPARE(q.terms.size(), std::size_t{2});
         QCOMPARE(q.terms[0].kind, TermKind::ArtistText);
-        QCOMPARE(q.terms[0].text, QStringLiteral("suni clay"));
+        QCOMPARE(q.terms[0].text, std::string("suni clay"));
         QCOMPARE(q.terms[1].kind, TermKind::TitleText);
-        QCOMPARE(q.terms[1].text, QStringLiteral("my hood"));
+        QCOMPARE(q.terms[1].text, std::string("my hood"));
     }
 
     void quotedValueCondensesWhitespaceAndFolds()
     {
         // Internal whitespace condenses to single spaces; folding still applies.
-        const SearchQuery q = SearchQuery::parse(QStringLiteral("artist:\"  Beyoncé   Knowles \""));
-        QCOMPARE(q.terms.size(), 1);
-        QCOMPARE(q.terms[0].text, QStringLiteral("beyonce knowles"));
+        const SearchQuery q = SearchQuery::parse("artist:\"  Beyonc\xC3\xA9   Knowles \"");
+        QCOMPARE(q.terms.size(), std::size_t{1});
+        QCOMPARE(q.terms[0].text, std::string("beyonce knowles"));
     }
 
     void quotedValueEscapedQuote()
     {
         // A literal double quote inside the value via \".
-        const SearchQuery q = SearchQuery::parse(QStringLiteral("title:\"say \\\"hi\\\"\""));
-        QCOMPARE(q.terms.size(), 1);
+        const SearchQuery q = SearchQuery::parse("title:\"say \\\"hi\\\"\"");
+        QCOMPARE(q.terms.size(), std::size_t{1});
         QCOMPARE(q.terms[0].kind, TermKind::TitleText);
-        QCOMPARE(q.terms[0].text, QStringLiteral("say \"hi\""));
+        QCOMPARE(q.terms[0].text, std::string("say \"hi\""));
     }
 
     void quoteFieldValueRoundTrips()
     {
         // quoteFieldValue() builds a value that parses back to the same phrase.
-        const QString built = QStringLiteral("artist:%1").arg(quoteFieldValue(QStringLiteral("suni clay")));
+        const std::string built = "artist:" + quoteFieldValue("suni clay");
         const SearchQuery q = SearchQuery::parse(built);
-        QCOMPARE(q.terms.size(), 1);
+        QCOMPARE(q.terms.size(), std::size_t{1});
         QCOMPARE(q.terms[0].kind, TermKind::ArtistText);
-        QCOMPARE(q.terms[0].text, QStringLiteral("suni clay"));
+        QCOMPARE(q.terms[0].text, std::string("suni clay"));
     }
 
     void bareDurationDefaultsToGeAndRejectsOverflow()
     {
-        const SearchQuery bare = SearchQuery::parse(QStringLiteral("dur:3:30"));
-        QCOMPARE(bare.terms.size(), 1);
+        const SearchQuery bare = SearchQuery::parse("dur:3:30");
+        QCOMPARE(bare.terms.size(), std::size_t{1});
         QCOMPARE(bare.terms[0].kind, TermKind::DurationMs);
         QCOMPARE(bare.terms[0].op, CompareOp::Ge);
-        QCOMPARE(bare.terms[0].numericValue, 210000LL);
+        QCOMPARE(bare.terms[0].numericValue, std::int64_t{210000});
 
-        QVERIFY(SearchQuery::parse(QStringLiteral("dur:-5")).terms.isEmpty());
-        QVERIFY(SearchQuery::parse(QStringLiteral("dur:9999999999999999:00")).terms.isEmpty());
-        QVERIFY(SearchQuery::parse(QStringLiteral("khz:99999999999999999")).terms.isEmpty());
+        QVERIFY(SearchQuery::parse("dur:-5").terms.empty());
+        QVERIFY(SearchQuery::parse("dur:9999999999999999:00").terms.empty());
+        QVERIFY(SearchQuery::parse("khz:99999999999999999").terms.empty());
     }
 };
 

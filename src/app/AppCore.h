@@ -478,7 +478,7 @@ public:
     QString resetBackfill(const QString &service);
     BackfillStatus backfillStatus() const { return m_backfillStatus; }
 
-    const QVector<RadioProfile> &radioProfiles() const;
+    const std::vector<RadioProfile> &radioProfiles() const;
     const RadioProfile &activeRadioProfile() const;
     bool selectRadioProfile(const QString &name);
     bool previewActiveRadioProfile(const RadioProfile &profile);
@@ -603,7 +603,7 @@ private:
     muzaiten::native::Json ipcPromptJson() const;
     muzaiten::native::Json ipcQueueArray() const;
     muzaiten::native::Json ipcQueueSlice(const muzaiten::native::Json &args, bool defaultSliced, QueueSliceSpec &spec) const;
-    QHash<QString, QString> corePreferencesForTracks(const QVector<Track> &tracks, int offset = 0, int end = -1) const;
+    QHash<QString, QString> corePreferencesForTracks(const std::vector<Track> &tracks, int offset = 0, int end = -1) const;
     void publishIpcCoveringDelta(const QString &domain, const QStringList &changedKeys,
                                  const QString &actorId = {}, quint64 commandId = 0);
     void publishIpcMilestone(const QString &stage, quint64 commandId, const QString &actorId,
@@ -634,7 +634,7 @@ private:
     TrackScorer::Weights radioScoringWeights() const;
     TrackScorer::RadioSessionDecay radioSessionDecay() const;
     void applyActiveRadioProfile();
-    Track resolveRadioPick(const QString &path, const QSet<QString> &blockedPaths) const;
+    Track resolveRadioPick(const std::string &path, const std::unordered_set<std::string> &blockedPaths) const;
     // Installs `session` (null ends it) as m_radioSession. Picks proposed or
     // batches drawn from the session it replaces are stale from then on.
     void replaceRadioSession(std::unique_ptr<RadioSession> session);
@@ -642,10 +642,10 @@ private:
     // PlayerCore's radio provider and its commit. Picks are drawn on a copy of
     // the session that replaces it only when PlayerCore commits them, so a
     // pick that never plays leaves no history event and no constraint state.
-    QVector<Track> proposeRadioPicks(int count, const QSet<QString> &excludePaths, bool markPicksAsRadio);
+    std::vector<Track> proposeRadioPicks(int count, const std::unordered_set<std::string> &excludePaths, bool markPicksAsRadio);
     bool canCommitRadioPick(const Track &pick) const;
     bool commitRadioPicks(const Track &pick);
-    void recordRadioPicks(const QVector<Track> &picks);
+    void recordRadioPicks(const std::vector<Track> &picks);
     bool startPoolRadio(const QString &kind, const TasteProfile *taste = nullptr, const QString &name = {},
                         RadioStartHooks hooks = {});
     void saveRadioSessionState();
@@ -663,7 +663,7 @@ private:
     // prepared on a worker and replaces the previous one when it finishes,
     // unless a later sync, a mode change or an explicit session came first.
     void syncRadioShuffleSession();
-    void prepareRadioShuffleSession(const QString &currentPath, quint64 syncId, int attempt);
+    void prepareRadioShuffleSession(const std::string &currentPath, quint64 syncId, int attempt);
     void finishRadioShuffleSession(ShuffleRadioInputs inputs);
 
     // Generates up to `count` fresh picks from a snapshot of the rolling
@@ -679,7 +679,7 @@ private:
     // Seeded starts are fenced by m_radioRequestId alone, as their queue is
     // already replaced; artist and pool starts also by m_radioStartPreparationId,
     // since they leave the current radio alone until they succeed.
-    void prepareSeededRadioStart(const QStringList &seedPaths, quint64 requestId, int attempt);
+    void prepareSeededRadioStart(const std::vector<std::string> &seedPaths, quint64 requestId, int attempt);
     void finishSeededRadioStart(SeededRadioInputs inputs);
     // Starts an artist or pool start's preparation, superseding one still
     // running. On a current completion, usable(result) checks the result
@@ -768,7 +768,7 @@ private:
     void finishSelectedListen();
     QString backfillMeta(const QString &key) const;
     void setBackfillMeta(const QString &key, const QString &value);
-    void publishBackfillPage(const QString &account, ScrobbleBackfill::Observations rows, ScrobbleBackfill::PageReply reply);
+    void publishBackfillPage(std::string account, ScrobbleBackfill::Observations rows, ScrobbleBackfill::PageReply reply);
     void recordSelectedListen(const Track &track, qint64 startedAt, const QStringList &owed,
         std::function<void()> accepted);
     void historyFailed(const QString &error);
@@ -959,12 +959,12 @@ private:
     std::unique_ptr<WalCheckpointer>   m_walCheckpointer;
     RadioProfileStore                  m_radioProfileStore;
     std::unique_ptr<RadioSession>      m_radioSession;
-    std::shared_ptr<const QHash<qint64, QStringList>> m_radioGroupPeers;
+    std::shared_ptr<const RadioSources::GroupPeersMap> m_radioGroupPeers;
     // The latest uncommitted provider proposal: the session as it stands after
     // the proposed picks, valid while m_radioSessionRevision is unchanged.
     struct RadioProposal {
         std::unique_ptr<RadioSession> session;
-        QVector<Track> picks;
+        std::vector<Track> picks;
         quint64 sessionRevision = 0;
         bool markPicksAsRadio = false;
     };

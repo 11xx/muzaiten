@@ -21,11 +21,7 @@ namespace {
 
 std::unordered_set<std::string> lowercaseExtensionSet()
 {
-    std::unordered_set<std::string> extensions;
-    for (const QString &extension : LibraryScanner::supportedAudioExtensions()) {
-        extensions.insert(extension.toStdString());
-    }
-    return extensions;
+    return LibraryScanner::supportedAudioExtensions();
 }
 
 // Lowercased suffix after the final '.', empty if none / dotfile.

@@ -5,7 +5,7 @@
 #include "app/AppCore.h"
 #include "RuntimeFixture.h"
 #include "db/Database.h"
-#include "db/SqlUtilQt.h"
+#include "TestSqlUtilQt.h"
 #include "db/WalCheckpointer.h"
 #include "playback/PlaybackBackend.h"
 #include "scanner/ScanDelivery.h"
@@ -75,34 +75,35 @@ std::optional<WalHeader> walHeader(const QString &databasePath)
     return header;
 }
 
-QString trackPath(const QString &root, int i)
+std::string trackPath(const QString &root, int i)
 {
-    return root + QStringLiteral("/music/Artist %1/Album/%2.flac").arg(i / 100).arg(i, 6, 10, QLatin1Char('0'));
+    return (root + QStringLiteral("/music/Artist %1/Album/%2.flac").arg(i / 100).arg(i, 6, 10, QLatin1Char('0'))).toStdString();
 }
 
-QVector<Track> placeholders(const QString &root, int first, int count)
+std::vector<Track> placeholders(const QString &root, int first, int count)
 {
-    QVector<Track> tracks;
+    std::vector<Track> tracks;
     for (int i = first; i < first + count; ++i) {
         Track track;
         track.path = trackPath(root, i);
-        track.parentDir = QFileInfo(track.path).path();
-        track.filename = QFileInfo(track.path).fileName();
-        track.title = QStringLiteral("Placeholder title for a reasonably long row %1").arg(i);
+        const QString pathQ = QString::fromStdString(track.path);
+        track.parentDir = QFileInfo(pathQ).path().toStdString();
+        track.filename = QFileInfo(pathQ).fileName().toStdString();
+        track.title = "Placeholder title for a reasonably long row " + std::to_string(i);
         track.fileSize = 1000 + i;
         track.fileMtime = 1700000000;
-        tracks.append(track);
+        tracks.push_back(std::move(track));
     }
     return tracks;
 }
 
-QVector<Track> tagged(const QString &root, int first, int count)
+std::vector<Track> tagged(const QString &root, int first, int count)
 {
-    QVector<Track> tracks = placeholders(root, first, count);
+    std::vector<Track> tracks = placeholders(root, first, count);
     for (Track &track : tracks) {
-        track.artistName = QStringLiteral("Artist %1").arg(track.fileSize / 100);
+        track.artistName = "Artist " + std::to_string(track.fileSize / 100);
         track.albumArtistName = track.artistName;
-        track.albumTitle = QStringLiteral("Album");
+        track.albumTitle = "Album";
         track.trackNumber = static_cast<int>(track.fileSize % 100);
     }
     return tracks;
@@ -169,7 +170,7 @@ QStringList libraryRows(const QString &path, const QString &root)
                     const std::string_view field = query->columnName(column);
                     if (field == "scanned_at" || field == "updated_at") continue;
                     row.append(SqlUtil::fromUtf8(field) + QLatin1Char('=')
-                               + SqlUtil::columnString(*query, column).replace(root, QStringLiteral("<root>")));
+                               + SqlUtil::columnStringQt(*query, column).replace(root, QStringLiteral("<root>")));
                 }
                 rows.append(row.join(QLatin1Char('|')));
             }
@@ -218,8 +219,8 @@ void LibraryWalTest::ratingsNeverCheckpointOnTheWindowConnection()
 {
     QTemporaryDir dir;
     const QString path = dir.filePath(QStringLiteral("library.sqlite"));
-    Database window(QStringLiteral("library-wal-window"));
-    QVERIFY2(window.open(path), qPrintable(window.lastError()));
+    Database window("library-wal-window");
+    QVERIFY2(window.open(path.toStdString()), window.lastError().c_str());
     QVERIFY(window.writeWalFrame());
     QVERIFY(window.disableAutoCheckpoint());
     const std::optional<WalHeader> before = walHeader(path);
@@ -286,8 +287,8 @@ void LibraryWalTest::passiveCheckpointDuringAnotherCountsNothingCheckpointed()
 {
     QTemporaryDir dir;
     const QString path = dir.filePath(QStringLiteral("library.sqlite"));
-    Database writer(QStringLiteral("library-wal-writer"));
-    QVERIFY2(writer.open(path), qPrintable(writer.lastError()));
+    Database writer("library-wal-writer");
+    QVERIFY2(writer.open(path.toStdString()), writer.lastError().c_str());
     for (int i = 0; i < 100; ++i) QVERIFY(writer.setUserTrackRating(trackPath(dir.path(), i), 40));
 
     // A FULL checkpoint holds the checkpoint lock while it waits for a reader
@@ -339,9 +340,9 @@ LibraryWalTest::ScanResult LibraryWalTest::scanWithWindowRatings(bool checkpoint
     ScanResult result;
     QTemporaryDir dir;
     const QString path = dir.filePath(QStringLiteral("library.sqlite"));
-    Database window(QStringLiteral("library-wal-scan-window-%1").arg(checkpointer));
-    if (!window.open(path)) {
-        result.failures.append(window.lastError());
+    Database window("library-wal-scan-window-" + std::to_string(checkpointer ? 1 : 0));
+    if (!window.open(path.toStdString())) {
+        result.failures.append(QString::fromStdString(window.lastError()));
         return result;
     }
     std::unique_ptr<WalCheckpointer> walCheckpointer;
@@ -359,11 +360,11 @@ LibraryWalTest::ScanResult LibraryWalTest::scanWithWindowRatings(bool checkpoint
     options.walBrakeRetry = 5ms;
     {
         ScanIngestService service(StoreFixtureFile::at(path), options);
-        service.failed.connect([&](quint64, const QString &error) { result.failures.append(error); });
-        service.placeholdersCommitted.connect([&](quint64, qsizetype) { ++result.placeholderCommits; });
-        service.tracksCommitted.connect([&](quint64, const QVector<Track> &) { ++result.tagCommits; });
+        service.failed.connect([&](std::uint64_t, const std::string &error) { result.failures.append(QString::fromStdString(error)); });
+        service.placeholdersCommitted.connect([&](std::uint64_t, std::size_t) { ++result.placeholderCommits; });
+        service.tracksCommitted.connect([&](std::uint64_t, const std::vector<Track> &) { ++result.tagCommits; });
         auto delivery = std::make_shared<ScanDelivery>();
-        const quint64 run = service.newRun();
+        const std::uint64_t run = service.newRun();
         service.beginSession();
         int released = 0;
         int rating = 0;
@@ -373,7 +374,7 @@ LibraryWalTest::ScanResult LibraryWalTest::scanWithWindowRatings(bool checkpoint
             }
             for (int k = 0; k < 10; ++k, ++rating) {
                 if (!window.setUserTrackRating(trackPath(dir.path(), rating * 7), 20 + (rating % 5) * 20)) {
-                    result.failures.append(window.lastError());
+                    result.failures.append(QString::fromStdString(window.lastError()));
                 }
             }
         };

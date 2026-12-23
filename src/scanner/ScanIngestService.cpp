@@ -1,9 +1,9 @@
 #include "scanner/ScanIngestService.h"
 
-#include "native/EventLoop.h"
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "native/Crypto.h"
+#include "native/EventLoop.h"
 #include "native/Log.h"
 #include "scanner/ScanDelivery.h"
 
@@ -53,12 +53,12 @@ public:
     {
     }
 
-    void placeholders(quint64 run, const QVector<Track> &tracks, const std::shared_ptr<ScanDelivery> &delivery)
+    void placeholders(std::uint64_t run, const std::vector<Track> &tracks, const std::shared_ptr<ScanDelivery> &delivery)
     {
         if (!admit(*delivery)) {
             return;
         }
-        if (tracks.isEmpty()) {
+        if (tracks.empty()) {
             delivery->release();
             return;
         }
@@ -80,17 +80,17 @@ public:
             return;
         }
         holdForWalBrake(*delivery);
-        const qsizetype rows = tracks.size();
+        const std::size_t rows = tracks.size();
         notify([run, rows](ScanIngestService &service) { service.placeholdersCommitted(run, rows); });
         delivery->release();
     }
 
-    void tags(quint64 run, const QVector<Track> &tracks, const std::shared_ptr<ScanDelivery> &delivery)
+    void tags(std::uint64_t run, const std::vector<Track> &tracks, const std::shared_ptr<ScanDelivery> &delivery)
     {
         if (!admit(*delivery)) {
             return;
         }
-        if (tracks.isEmpty()) {
+        if (tracks.empty()) {
             delivery->release();
             return;
         }
@@ -123,7 +123,7 @@ public:
         });
     }
 
-    void availability(quint64 run, const QStringList &paths, bool missing, const std::shared_ptr<ScanDelivery> &delivery)
+    void availability(std::uint64_t run, const std::vector<std::string> &paths, bool missing, const std::shared_ptr<ScanDelivery> &delivery)
     {
         if (!admit(*delivery)) {
             return;
@@ -148,8 +148,8 @@ public:
         }
         holdForWalBrake(*delivery);
         int playlistChanges = 0;
-        QString playlistError;
-        if (!m_options.playlists.isEmpty() && !changed->isEmpty()) {
+        std::string playlistError;
+        if (!m_options.playlists.isEmpty() && !changed->empty()) {
             playlistChanges = openPlaylists() ? m_playlists->reconcileScanPresence(*changed, missing) : -1;
             if (playlistChanges < 0) {
                 playlistError = m_playlists->lastError();
@@ -166,20 +166,20 @@ public:
         });
     }
 
-    void reconcileAvailability(quint64 run, QString root, ScanDelivery &delivery)
+    void reconcileAvailability(std::uint64_t run, std::string root, ScanDelivery &delivery)
     {
         if (m_service.m_stopping || delivery.state().closed || m_options.playlists.isEmpty()) return;
 
-        if (!root.endsWith(QLatin1Char('/'))) root += QLatin1Char('/');
-        QString end = root;
+        if (!root.ends_with('/')) root.push_back('/');
+        std::string end = root;
         // In binary path order all descendants fall between these bounds.
-        end.back() = QLatin1Char('0');
+        end.back() = '0';
         bool changed = false;
         const bool ok = openPlaylists() && reconcile(root, end, true, delivery, changed)
             && reconcile(root, end, false, delivery, changed);
         if (ok && !changed) return;
         if (!ok) delivery.close(true);
-        notify([run, changed, ok, error = ok ? QString{} : m_playlists->lastError()](ScanIngestService &service) {
+        notify([run, changed, ok, error = ok ? std::string{} : m_playlists->lastError()](ScanIngestService &service) {
             if (changed) service.playlistsChanged();
             if (!ok) service.failed(run, error);
         });
@@ -203,13 +203,13 @@ public:
         m_error.clear();
     }
 
-    void stamp(quint64 run, int scanRootId, const QString &lastError)
+    void stamp(std::uint64_t run, int scanRootId, const std::string &lastError)
     {
         if (m_service.m_stopping) {
             return;
         }
         if (!open() || !m_database->setScanRootLastScanned(scanRootId, lastError)) {
-            const QString error = m_database ? m_database->lastError() : m_error;
+            const std::string error = m_database ? m_database->lastError() : m_error;
             notify([run, error](ScanIngestService &service) { service.failed(run, error); });
         }
     }
@@ -229,26 +229,24 @@ private:
     bool openPlaylists()
     {
         if (!m_playlists) {
-            m_playlists = std::make_unique<PlaylistDatabase>(
-                QStringLiteral("scan-playlists-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
-            m_playlistsOpen = m_playlists->openForScan(QString::fromStdString(m_options.playlists.path()),
-                                                       QString::fromStdString(m_databasePath.path()));
+            m_playlists = std::make_unique<PlaylistDatabase>("scan-playlists-" + muzaiten::native::randomUuidV4());
+            m_playlistsOpen = m_playlists->openForScan(m_options.playlists.path(), m_databasePath.path());
         }
         return m_playlistsOpen;
     }
 
-    bool reconcile(QString after, const QString &end, bool missing, const ScanDelivery &delivery, bool &changed)
+    bool reconcile(std::string after, const std::string &end, bool missing, const ScanDelivery &delivery, bool &changed)
     {
         constexpr int batchSize = 256;
         while (!m_service.m_stopping && !delivery.state().closed) {
             const auto paths = m_playlists->scanPresenceMismatches(after, end, missing, batchSize);
             if (!paths) return false;
-            if (paths->isEmpty() || delivery.state().closed) return true;
+            if (paths->empty() || delivery.state().closed) return true;
             const int rows = m_playlists->reconcileScanPresence(*paths, missing);
             if (rows < 0) return false;
             changed |= rows > 0;
-            if (paths->size() < batchSize) return true;
-            after = paths->last();
+            if (static_cast<int>(paths->size()) < batchSize) return true;
+            after = paths->back();
         }
         return true;
     }
@@ -269,7 +267,7 @@ private:
 
     // Revalidates the delivery gate after acquiring the SQLite write lock so a
     // run canceled while blocked on another writer never mutates rows.
-    bool beginAdmittedTransaction(quint64 run, ScanDelivery &delivery)
+    bool beginAdmittedTransaction(std::uint64_t run, ScanDelivery &delivery)
     {
         if (!open() || !m_database->beginImmediateTransaction()) {
             if (delivery.state().closed) {
@@ -300,12 +298,11 @@ private:
         if (m_database) {
             return true;
         }
-        if (!m_error.isEmpty()) {
+        if (!m_error.empty()) {
             return false;
         }
-        auto database = std::make_unique<Database>(
-            QStringLiteral("scan-ingest-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
-        if (!database->open(QString::fromStdString(m_databasePath.path()))) {
+        auto database = std::make_unique<Database>("scan-ingest-" + muzaiten::native::randomUuidV4());
+        if (!database->open(m_databasePath.path())) {
             m_error = database->lastError();
             return false;
         }
@@ -318,13 +315,13 @@ private:
 
     // Rolls back the open transaction, if any, reports the run's failure on the
     // owner's thread, then closes the gate so the producer stops.
-    void fail(quint64 run, ScanDelivery &delivery, bool inTransaction)
+    void fail(std::uint64_t run, ScanDelivery &delivery, bool inTransaction)
     {
-        const QString error = m_database ? m_database->lastError() : m_error;
+        const std::string error = m_database ? m_database->lastError() : m_error;
         if (inTransaction) {
             m_database->rollbackTransaction();
         }
-        muzaiten::native::logWarn("muzaiten.scan.ingest", "scan write rejected: " + error.toStdString());
+        muzaiten::native::logWarn("muzaiten.scan.ingest", "scan write rejected: " + error);
         notify([run, error](ScanIngestService &service) { service.failed(run, error); });
         delivery.close(true);
         delivery.release();
@@ -335,7 +332,7 @@ private:
         const std::filesystem::path walPath(m_databasePath.path() + "-wal");
         std::error_code ec;
         const auto sz = std::filesystem::file_size(walPath, ec);
-        if ((ec ? 0 : static_cast<qint64>(sz)) <= m_options.walBrakeBytes) {
+        if ((ec ? 0 : static_cast<std::int64_t>(sz)) <= m_options.walBrakeBytes) {
             return;
         }
         for (;;) {
@@ -366,7 +363,7 @@ private:
     std::unique_ptr<Database> m_database;
     std::unique_ptr<PlaylistDatabase> m_playlists;
     bool m_playlistsOpen = false;
-    QString m_error;
+    std::string m_error;
     bool m_session = false;
 };
 
@@ -404,40 +401,40 @@ void ScanIngestService::post(std::function<void(Worker &)> work)
     m_workerLoop.post([worker, work = std::move(work)]() { work(*worker); });
 }
 
-quint64 ScanIngestService::newRun()
+std::uint64_t ScanIngestService::newRun()
 {
     return ++m_lastRun;
 }
 
-void ScanIngestService::submitPlaceholders(quint64 run, QVector<Track> tracks, std::shared_ptr<ScanDelivery> delivery)
+void ScanIngestService::submitPlaceholders(std::uint64_t run, std::vector<Track> tracks, std::shared_ptr<ScanDelivery> delivery)
 {
     post([run, tracks = std::move(tracks), delivery = std::move(delivery)](Worker &worker) {
         worker.placeholders(run, tracks, delivery);
     });
 }
 
-void ScanIngestService::submitTracks(quint64 run, QVector<Track> tracks, std::shared_ptr<ScanDelivery> delivery)
+void ScanIngestService::submitTracks(std::uint64_t run, std::vector<Track> tracks, std::shared_ptr<ScanDelivery> delivery)
 {
     post([run, tracks = std::move(tracks), delivery = std::move(delivery)](Worker &worker) {
         worker.tags(run, tracks, delivery);
     });
 }
 
-void ScanIngestService::submitMissing(quint64 run, QStringList paths, std::shared_ptr<ScanDelivery> delivery)
+void ScanIngestService::submitMissing(std::uint64_t run, std::vector<std::string> paths, std::shared_ptr<ScanDelivery> delivery)
 {
     post([run, paths = std::move(paths), delivery = std::move(delivery)](Worker &worker) {
         worker.availability(run, paths, true, delivery);
     });
 }
 
-void ScanIngestService::submitPresent(quint64 run, QStringList paths, std::shared_ptr<ScanDelivery> delivery)
+void ScanIngestService::submitPresent(std::uint64_t run, std::vector<std::string> paths, std::shared_ptr<ScanDelivery> delivery)
 {
     post([run, paths = std::move(paths), delivery = std::move(delivery)](Worker &worker) {
         worker.availability(run, paths, false, delivery);
     });
 }
 
-void ScanIngestService::reconcileAvailability(quint64 run, QString root, std::shared_ptr<ScanDelivery> delivery)
+void ScanIngestService::reconcileAvailability(std::uint64_t run, std::string root, std::shared_ptr<ScanDelivery> delivery)
 {
     post([run, root = std::move(root), delivery = std::move(delivery)](Worker &worker) {
         worker.reconcileAvailability(run, root, *delivery);
@@ -454,7 +451,7 @@ void ScanIngestService::endSession()
     post([](Worker &worker) { worker.endSession(); });
 }
 
-void ScanIngestService::stampScanRoot(quint64 run, int scanRootId, QString lastError)
+void ScanIngestService::stampScanRoot(std::uint64_t run, int scanRootId, std::string lastError)
 {
     post([run, scanRootId, lastError = std::move(lastError)](Worker &worker) { worker.stamp(run, scanRootId, lastError); });
 }

@@ -1,10 +1,11 @@
 #include "reco/RadioMix.h"
 
-#include <QSet>
+#include "native/Utf8.h"
 
 #include <algorithm>
 #include <functional>
 #include <limits>
+#include <unordered_set>
 
 namespace {
 
@@ -14,7 +15,7 @@ constexpr int kRediscoveryLovedRating = 70;
 constexpr int kRediscoveryAffinitySignal = 5;
 constexpr int kRediscoveryStrictDays = 180;
 constexpr int kRediscoveryRelaxedDays = 90;
-constexpr int kRediscoveryRelaxThreshold = 50;
+constexpr std::size_t kRediscoveryRelaxThreshold = 50;
 
 // Deep cuts are rare tracks from artists with real listening evidence. Artist
 // affinity intentionally ignores local finished events and uses listen-count
@@ -39,21 +40,29 @@ int ownPlaySignal(const TrackScorer::Affinity &affinity)
     return affinity.listenCount + affinity.baselineMax + affinity.finished;
 }
 
-qint64 secondsForDays(int days)
+std::int64_t secondsForDays(int days)
 {
-    return static_cast<qint64>(days) * 24 * 60 * 60;
+    return static_cast<std::int64_t>(days) * 24 * 60 * 60;
 }
 
-QVector<TrackScorer::Candidate> filterRediscovery(
-    const QVector<TrackScorer::Candidate> &candidates,
-    const QHash<QString, TrackScorer::Affinity> &affinities,
-    qint64 nowSecs,
+TrackScorer::Affinity lookupAffinity(
+    const std::unordered_map<std::string, TrackScorer::Affinity> &affinities,
+    const std::string &path)
+{
+    const auto it = affinities.find(path);
+    return it != affinities.end() ? it->second : TrackScorer::Affinity{};
+}
+
+std::vector<TrackScorer::Candidate> filterRediscovery(
+    const std::vector<TrackScorer::Candidate> &candidates,
+    const std::unordered_map<std::string, TrackScorer::Affinity> &affinities,
+    std::int64_t nowSecs,
     int minimumAgeDays)
 {
-    QVector<TrackScorer::Candidate> filtered;
+    std::vector<TrackScorer::Candidate> filtered;
     filtered.reserve(candidates.size());
     for (const TrackScorer::Candidate &candidate : candidates) {
-        const TrackScorer::Affinity affinity = affinities.value(candidate.path);
+        const TrackScorer::Affinity affinity = lookupAffinity(affinities, candidate.path);
         if (RadioMix::isRediscoveryCandidate(candidate, affinity, nowSecs, minimumAgeDays)) {
             filtered.push_back(candidate);
         }
@@ -61,57 +70,57 @@ QVector<TrackScorer::Candidate> filterRediscovery(
     return filtered;
 }
 
-QHash<QString, bool> likedArtistsForDeepCuts(
-    const QVector<TrackScorer::Candidate> &candidates,
-    const QHash<QString, TrackScorer::Affinity> &affinities)
+std::unordered_map<std::string, bool> likedArtistsForDeepCuts(
+    const std::vector<TrackScorer::Candidate> &candidates,
+    const std::unordered_map<std::string, TrackScorer::Affinity> &affinities)
 {
-    QHash<QString, int> artistScores;
-    QSet<QString> ratedLovedArtists;
+    std::unordered_map<std::string, int> artistScores;
+    std::unordered_set<std::string> ratedLovedArtists;
     for (const TrackScorer::Candidate &candidate : candidates) {
-        if (candidate.artistFolded.isEmpty()) {
+        if (candidate.artistFolded.empty()) {
             continue;
         }
-        artistScores[candidate.artistFolded] += artistAffinitySignal(affinities.value(candidate.path));
+        artistScores[candidate.artistFolded] += artistAffinitySignal(lookupAffinity(affinities, candidate.path));
         if (candidate.hasUserRating && candidate.effectiveRating0To100 >= kDeepCutsLikedArtistRating) {
             ratedLovedArtists.insert(candidate.artistFolded);
         }
     }
 
-    QVector<int> positiveScores;
+    std::vector<int> positiveScores;
     positiveScores.reserve(artistScores.size());
-    for (auto it = artistScores.cbegin(); it != artistScores.cend(); ++it) {
-        if (it.value() > 0) {
-            positiveScores.push_back(it.value());
+    for (const auto &[artist, score] : artistScores) {
+        if (score > 0) {
+            positiveScores.push_back(score);
         }
     }
     std::sort(positiveScores.begin(), positiveScores.end(), std::greater<>());
 
     int topDecileThreshold = std::numeric_limits<int>::max();
-    if (!positiveScores.isEmpty()) {
-        const int topCount = std::max(1, (static_cast<int>(positiveScores.size()) + 9) / 10);
-        topDecileThreshold = positiveScores.at(topCount - 1);
+    if (!positiveScores.empty()) {
+        const std::size_t topCount = std::max<std::size_t>(1, (positiveScores.size() + 9) / 10);
+        topDecileThreshold = positiveScores[topCount - 1];
     }
 
-    QHash<QString, bool> likedArtists;
+    std::unordered_map<std::string, bool> likedArtists;
     likedArtists.reserve(artistScores.size() + ratedLovedArtists.size());
-    for (auto it = artistScores.cbegin(); it != artistScores.cend(); ++it) {
-        if (it.value() > 0 && it.value() >= topDecileThreshold) {
-            likedArtists.insert(it.key(), true);
+    for (const auto &[artist, score] : artistScores) {
+        if (score > 0 && score >= topDecileThreshold) {
+            likedArtists[artist] = true;
         }
     }
-    for (const QString &artist : ratedLovedArtists) {
-        likedArtists.insert(artist, true);
+    for (const std::string &artist : ratedLovedArtists) {
+        likedArtists[artist] = true;
     }
     return likedArtists;
 }
 
-QVector<TrackScorer::Candidate> filterDeepCuts(
-    const QVector<TrackScorer::Candidate> &candidates,
-    const QHash<QString, TrackScorer::Affinity> &affinities)
+std::vector<TrackScorer::Candidate> filterDeepCuts(
+    const std::vector<TrackScorer::Candidate> &candidates,
+    const std::unordered_map<std::string, TrackScorer::Affinity> &affinities)
 {
-    const QHash<QString, bool> likedArtists = likedArtistsForDeepCuts(candidates, affinities);
+    const std::unordered_map<std::string, bool> likedArtists = likedArtistsForDeepCuts(candidates, affinities);
 
-    QVector<TrackScorer::Candidate> filtered;
+    std::vector<TrackScorer::Candidate> filtered;
     filtered.reserve(candidates.size());
     for (const TrackScorer::Candidate &candidate : candidates) {
         if (RadioMix::isDeepCutCandidate(candidate, likedArtists, affinities)) {
@@ -125,27 +134,27 @@ QVector<TrackScorer::Candidate> filterDeepCuts(
 
 namespace RadioMix {
 
-std::optional<Mode> modeFromString(const QString &mode)
+std::optional<Mode> modeFromString(std::string_view mode)
 {
-    const QString normalized = mode.trimmed().toLower();
-    if (normalized == QLatin1String("rediscovery")) {
+    const std::string normalized = muzaiten::native::toLowerAscii(muzaiten::native::trimUnicode(mode));
+    if (normalized == "rediscovery") {
         return Mode::Rediscovery;
     }
-    if (normalized == QLatin1String("deepcuts")) {
+    if (normalized == "deepcuts") {
         return Mode::DeepCuts;
     }
     return std::nullopt;
 }
 
-QVector<TrackScorer::Candidate> filterCandidates(
+std::vector<TrackScorer::Candidate> filterCandidates(
     Mode mode,
-    const QVector<TrackScorer::Candidate> &candidates,
-    const QHash<QString, TrackScorer::Affinity> &affinities,
-    qint64 nowSecs)
+    const std::vector<TrackScorer::Candidate> &candidates,
+    const std::unordered_map<std::string, TrackScorer::Affinity> &affinities,
+    std::int64_t nowSecs)
 {
     switch (mode) {
     case Mode::Rediscovery: {
-        const QVector<TrackScorer::Candidate> strict =
+        const std::vector<TrackScorer::Candidate> strict =
             filterRediscovery(candidates, affinities, nowSecs, kRediscoveryStrictDays);
         if (strict.size() >= kRediscoveryRelaxThreshold) {
             return strict;
@@ -160,7 +169,7 @@ QVector<TrackScorer::Candidate> filterCandidates(
 
 bool isRediscoveryCandidate(const TrackScorer::Candidate &candidate,
                             const TrackScorer::Affinity &affinity,
-                            qint64 nowSecs,
+                            std::int64_t nowSecs,
                             int minimumAgeDays)
 {
     const bool lovedByRating =
@@ -176,13 +185,17 @@ bool isRediscoveryCandidate(const TrackScorer::Candidate &candidate,
 }
 
 bool isDeepCutCandidate(const TrackScorer::Candidate &candidate,
-                        const QHash<QString, bool> &likedArtists,
-                        const QHash<QString, TrackScorer::Affinity> &affinities)
+                        const std::unordered_map<std::string, bool> &likedArtists,
+                        const std::unordered_map<std::string, TrackScorer::Affinity> &affinities)
 {
-    if (candidate.artistFolded.isEmpty() || !likedArtists.value(candidate.artistFolded)) {
+    if (candidate.artistFolded.empty()) {
         return false;
     }
-    const TrackScorer::Affinity affinity = affinities.value(candidate.path);
+    const auto lit = likedArtists.find(candidate.artistFolded);
+    if (lit == likedArtists.end() || !lit->second) {
+        return false;
+    }
+    const TrackScorer::Affinity affinity = lookupAffinity(affinities, candidate.path);
     if (ownPlaySignal(affinity) > kDeepCutsMaxOwnPlays) {
         return false;
     }

@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -16,6 +17,19 @@ using namespace domain;
 auto refuse(CoreErrorCode code, std::string detail)
 {
     return std::unexpected(CoreRatingStageError(CoreError{code, std::move(detail)}));
+}
+
+std::string toLowerHex(std::string_view bytes)
+{
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(bytes.size() * 2);
+    for (const char ch : bytes) {
+        const auto u = static_cast<unsigned char>(ch);
+        out.push_back(kHex[u >> 4]);
+        out.push_back(kHex[u & 0x0fu]);
+    }
+    return out;
 }
 
 bool sourceStillSelected(const RatingMirrorClaim &claim)
@@ -56,7 +70,7 @@ CoreResult<Work> readWork(const CorePath &path, std::int64_t intent, std::string
 }
 
 std::expected<CoreRatingStage, CoreRatingStageError> prepareCoreRatingMirror(
-    const CorePath &path, std::int64_t intent, std::string_view attempt, const QString &privateStageRoot)
+    const CorePath &path, std::int64_t intent, std::string_view attempt, const std::string &privateStageRoot)
 {
     auto work = readWork(path, intent, attempt);
     if (!work) return std::unexpected(CoreRatingStageError(std::move(work.error())));
@@ -68,14 +82,15 @@ std::expected<CoreRatingStage, CoreRatingStageError> prepareCoreRatingMirror(
         return refuse(CoreErrorCode::UnsafePath, "Rating source has multiple hard links");
     auto source = captureRatingMirrorSource(work->claim.path, *liveWitness, work->archive);
     if (!source) return std::unexpected(CoreRatingStageError(std::move(source.error())));
-    if (work->claim.capturedContent && source->file().bytes.whole.toHex().toStdString() != work->claim.capturedContent)
+    if (work->claim.capturedContent && toLowerHex(source->file().bytes.whole) != work->claim.capturedContent)
         return refuse(CoreErrorCode::StaleRevision, "Rating source differs from its captured content proof");
-    const QByteArray root = privateStageRoot.toUtf8();
     struct stat info {};
-    if (!privateStageRoot.startsWith(QLatin1Char('/')) || root.contains('\0') || ::lstat(root.constData(), &info) != 0
+    if (privateStageRoot.empty() || privateStageRoot.front() != '/'
+        || privateStageRoot.find('\0') != std::string::npos
+        || ::lstat(privateStageRoot.c_str(), &info) != 0
         || !S_ISDIR(info.st_mode) || info.st_uid != geteuid() || (info.st_mode & 0077))
         return refuse(CoreErrorCode::UnsafePath, "Rating stages require an owned private directory");
-    std::string stagePattern(root.constData(), static_cast<std::size_t>(root.size()));
+    std::string stagePattern = privateStageRoot;
     if (!stagePattern.ends_with('/')) {
         stagePattern.push_back('/');
     }

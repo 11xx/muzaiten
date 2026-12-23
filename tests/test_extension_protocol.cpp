@@ -1,4 +1,4 @@
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "extensions/ExtensionProcess.h"
 
 #include <QCoreApplication>

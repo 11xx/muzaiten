@@ -86,7 +86,7 @@ struct AffinityAccum {
         dst.listenCount += static_cast<int>(std::min<std::uint32_t>(listenCount, std::numeric_limits<int>::max()));
         dst.baselineMax = std::max(dst.baselineMax,
                                    static_cast<int>(std::min<std::uint32_t>(baselineMax, std::numeric_limits<int>::max())));
-        dst.lastPlayedAtSecs = std::max<qint64>(dst.lastPlayedAtSecs, lastPlayedAtSecs);
+        dst.lastPlayedAtSecs = std::max<std::int64_t>(dst.lastPlayedAtSecs, lastPlayedAtSecs);
     }
 };
 
@@ -98,7 +98,7 @@ void mergePacked(TrackScorer::Affinity &dst, const PackedAffinityEntry &src) noe
     dst.listenCount += static_cast<int>(std::min<std::uint32_t>(src.listenCount, std::numeric_limits<int>::max()));
     dst.baselineMax = std::max(dst.baselineMax,
                                static_cast<int>(std::min<std::uint32_t>(src.baselineMax, std::numeric_limits<int>::max())));
-    dst.lastPlayedAtSecs = std::max<qint64>(dst.lastPlayedAtSecs, src.lastPlayedAtSecs);
+    dst.lastPlayedAtSecs = std::max<std::int64_t>(dst.lastPlayedAtSecs, src.lastPlayedAtSecs);
 }
 
 void mergeAffinity(TrackScorer::Affinity &dst, const TrackScorer::Affinity &src) noexcept
@@ -109,13 +109,6 @@ void mergeAffinity(TrackScorer::Affinity &dst, const TrackScorer::Affinity &src)
     dst.listenCount += src.listenCount;
     dst.baselineMax = std::max(dst.baselineMax, src.baselineMax);
     dst.lastPlayedAtSecs = std::max(dst.lastPlayedAtSecs, src.lastPlayedAtSecs);
-}
-
-std::string toUtf8(const QString &s)
-{
-    if (s.isEmpty()) return {};
-    const QByteArray u = s.toUtf8();
-    return std::string(u.constData(), static_cast<std::size_t>(u.size()));
 }
 
 std::int64_t cborNumber(const Value *value)
@@ -161,10 +154,10 @@ std::optional<PackedAffinityEntry> binarySearchEntry(std::span<const PackedAffin
     return std::nullopt;
 }
 
-void applyLiveDelta(QHash<QString, TrackScorer::Affinity> &result,
+void applyLiveDelta(std::unordered_map<std::string, TrackScorer::Affinity> &result,
                     std::span<const AffinityTrackTarget> tracks,
-                    const QSet<QString> &noLearnPaths,
-                    const std::unordered_map<std::string, QString> &fileToPath,
+                    const std::unordered_set<std::string> &noLearnPaths,
+                    const std::unordered_map<std::string, std::string> &fileToPath,
                     const std::unordered_map<std::string, std::vector<std::size_t>> &recToTracks,
                     const std::unordered_map<std::string, std::size_t> &pathToTrack,
                     const HistoryAffinityDelta &delta)
@@ -183,30 +176,29 @@ void applyLiveDelta(QHash<QString, TrackScorer::Affinity> &result,
     // pre-existing snapshot rows suppressed by a live cutoff on that path/recording.
     if (!snap.pathCutoffs.empty() || !snap.recordingCutoffs.empty()) {
         for (const auto &t : tracks) {
-            const std::string pUtf8 = toUtf8(t.path);
-            const std::string cUtf8 = toUtf8(t.canonicalRecording);
-            const std::string oUtf8 = toUtf8(t.observedCanonicalRecording);
-            const bool forgotPath = snap.pathCutoffs.contains(pUtf8);
-            const bool forgotRec = (!cUtf8.empty() && snap.recordingCutoffs.contains(cUtf8))
-                || (!oUtf8.empty() && snap.recordingCutoffs.contains(oUtf8));
+            const bool forgotPath = snap.pathCutoffs.contains(t.path);
+            const bool forgotRec = (!t.canonicalRecording.empty() && snap.recordingCutoffs.contains(t.canonicalRecording))
+                || (!t.observedCanonicalRecording.empty() && snap.recordingCutoffs.contains(t.observedCanonicalRecording));
             if (forgotPath || forgotRec) {
                 auto it = result.find(t.path);
                 if (it != result.end()) {
-                    const auto pc = pathCutoff(pUtf8);
-                    const auto rc1 = cUtf8.empty() ? HistoryAffinityDelta::LiveCutoff{} : recCutoff(cUtf8);
-                    const auto rc2 = oUtf8.empty() ? HistoryAffinityDelta::LiveCutoff{} : recCutoff(oUtf8);
+                    const auto pc = pathCutoff(t.path);
+                    const auto rc1 = t.canonicalRecording.empty()
+                        ? HistoryAffinityDelta::LiveCutoff{} : recCutoff(t.canonicalRecording);
+                    const auto rc2 = t.observedCanonicalRecording.empty()
+                        ? HistoryAffinityDelta::LiveCutoff{} : recCutoff(t.observedCanonicalRecording);
                     const std::int64_t playCut = std::max({pc.play, rc1.play, rc2.play});
                     const std::int64_t impCut = std::max({pc.imported, rc1.imported, rc2.imported});
-                    if (it->lastPlayedAtSecs <= playCut) {
-                        it->playEvents = 0;
-                        it->finished = 0;
-                        it->skipped = 0;
-                        if (impCut >= playCut && it->lastPlayedAtSecs <= impCut) {
-                            it->listenCount = 0;
-                            it->lastPlayedAtSecs = 0;
+                    if (it->second.lastPlayedAtSecs <= playCut) {
+                        it->second.playEvents = 0;
+                        it->second.finished = 0;
+                        it->second.skipped = 0;
+                        if (impCut >= playCut && it->second.lastPlayedAtSecs <= impCut) {
+                            it->second.listenCount = 0;
+                            it->second.lastPlayedAtSecs = 0;
                         }
                     }
-                    if (it->playEvents == 0 && it->listenCount == 0 && it->baselineMax == 0) {
+                    if (it->second.playEvents == 0 && it->second.listenCount == 0 && it->second.baselineMax == 0) {
                         result.erase(it);
                     }
                 }
@@ -218,9 +210,9 @@ void applyLiveDelta(QHash<QString, TrackScorer::Affinity> &result,
         std::string resolvedPath = ev.path;
         if (!ev.fileId.empty()) {
             const auto it = fileToPath.find(ev.fileId);
-            resolvedPath = it != fileToPath.end() ? toUtf8(it->second) : std::string{};
+            resolvedPath = it != fileToPath.end() ? it->second : std::string{};
         }
-        const auto addTo = [&](const QString &targetPath) {
+        const auto addTo = [&](const std::string &targetPath) {
             auto &row = result[targetPath];
             if (ev.isPlay) {
                 ++row.playEvents;
@@ -228,7 +220,7 @@ void applyLiveDelta(QHash<QString, TrackScorer::Affinity> &result,
                 if (ev.earlySkip) ++row.skipped;
             }
             row.listenCount += static_cast<int>(ev.listenDelta);
-            if (ev.atSecs > 0) row.lastPlayedAtSecs = std::max<qint64>(row.lastPlayedAtSecs, ev.atSecs);
+            if (ev.atSecs > 0) row.lastPlayedAtSecs = std::max<std::int64_t>(row.lastPlayedAtSecs, ev.atSecs);
         };
         const auto passesCutoffs = [&](const std::string &candPath, const std::string &subj) {
             const auto pc = pathCutoff(candPath);
@@ -243,8 +235,8 @@ void applyLiveDelta(QHash<QString, TrackScorer::Affinity> &result,
             if (ptIt != pathToTrack.end()) {
                 const auto &target = tracks[ptIt->second];
                 if (!noLearnPaths.contains(target.path)) {
-                    const std::string subj = !ev.canonicalRecording.empty()
-                        ? ev.canonicalRecording : toUtf8(target.observedCanonicalRecording);
+                    const std::string &subj = !ev.canonicalRecording.empty()
+                        ? ev.canonicalRecording : target.observedCanonicalRecording;
                     if (passesCutoffs(resolvedPath, subj)) addTo(target.path);
                 }
                 continue;
@@ -255,13 +247,13 @@ void applyLiveDelta(QHash<QString, TrackScorer::Affinity> &result,
         if (ev.canonicalRecording.empty()) continue;
         const auto recIt = recToTracks.find(ev.canonicalRecording);
         if (recIt == recToTracks.end()) continue;
-        QSet<QString> seenSongs;
+        std::unordered_set<std::string> seenSongs;
         for (const std::size_t idx : recIt->second) {
             const auto &target = tracks[idx];
             if (noLearnPaths.contains(target.path)) continue;
-            const QString songKey = target.songKey.isEmpty() ? target.path : target.songKey;
+            const std::string &songKey = target.songKey.empty() ? target.path : target.songKey;
             if (seenSongs.contains(songKey)) continue;
-            if (!passesCutoffs(toUtf8(target.path), ev.canonicalRecording)) continue;
+            if (!passesCutoffs(target.path, ev.canonicalRecording)) continue;
             seenSongs.insert(songKey);
             addTo(target.path);
         }
@@ -362,13 +354,13 @@ HistoryAffinityDelta::SnapshotCopy HistoryAffinityDelta::snapshot() const
 
 // ---- HistoryAffinitySnapshot -----------------------------------------------
 
-std::shared_ptr<const HistoryAffinitySnapshot> HistoryAffinitySnapshot::open(const QString &path,
+std::shared_ptr<const HistoryAffinitySnapshot> HistoryAffinitySnapshot::open(const std::string &path,
                                                                              std::string_view expectedStamp,
                                                                              OpenOptions options,
                                                                              OpenFailure *failureOut)
 {
     if (!expectedStamp.empty()) options.expectedStamp = expectedStamp;
-    auto opened = openMappedProjection(path.toStdString(), kHistoryAffinityMagic, kHistoryAffinityFormatVersion, options);
+    auto opened = openMappedProjection(path, kHistoryAffinityMagic, kHistoryAffinityFormatVersion, options);
     if (failureOut) *failureOut = opened.failure;
     if (!opened) return nullptr;
 
@@ -437,15 +429,15 @@ std::optional<PackedForgetCutoff> HistoryAffinitySnapshot::findCutoff(ForgetCuto
     return std::nullopt;
 }
 
-QHash<QString, TrackScorer::Affinity> HistoryAffinitySnapshot::resolveForLibrary(
+std::unordered_map<std::string, TrackScorer::Affinity> HistoryAffinitySnapshot::resolveForLibrary(
     std::span<const AffinityTrackTarget> tracks,
-    const QSet<QString> &noLearnPaths,
+    const std::unordered_set<std::string> &noLearnPaths,
     const HistoryAffinityDelta *delta) const
 {
-    QHash<QString, TrackScorer::Affinity> result;
+    std::unordered_map<std::string, TrackScorer::Affinity> result;
     if (tracks.empty()) return result;
 
-    std::unordered_map<std::string, QString> fileToPath;
+    std::unordered_map<std::string, std::string> fileToPath;
     std::unordered_map<std::string, std::size_t> pathToTrack;
     std::unordered_map<std::string, std::vector<std::size_t>> recToTracks;
     fileToPath.reserve(tracks.size());
@@ -454,13 +446,12 @@ QHash<QString, TrackScorer::Affinity> HistoryAffinitySnapshot::resolveForLibrary
 
     for (std::size_t i = 0; i < tracks.size(); ++i) {
         const auto &t = tracks[i];
-        const std::string pUtf8 = toUtf8(t.path);
-        pathToTrack.emplace(pUtf8, i);
-        if (!t.fileId.isEmpty()) fileToPath.emplace(toUtf8(t.fileId), t.path);
-        const std::string obs = toUtf8(t.observedCanonicalRecording);
-        const std::string acc = toUtf8(t.canonicalRecording);
-        if (!obs.empty()) recToTracks[obs].push_back(i);
-        if (!acc.empty() && acc != obs) recToTracks[acc].push_back(i);
+        pathToTrack.emplace(t.path, i);
+        if (!t.fileId.empty()) fileToPath.emplace(t.fileId, t.path);
+        if (!t.observedCanonicalRecording.empty()) recToTracks[t.observedCanonicalRecording].push_back(i);
+        if (!t.canonicalRecording.empty() && t.canonicalRecording != t.observedCanonicalRecording) {
+            recToTracks[t.canonicalRecording].push_back(i);
+        }
     }
 
     // 1. File-scoped entries: direct match to the file's track (unless NoLearn).
@@ -477,11 +468,11 @@ QHash<QString, TrackScorer::Affinity> HistoryAffinitySnapshot::resolveForLibrary
         if (canon.empty()) continue;
         const auto recIt = recToTracks.find(std::string(canon));
         if (recIt == recToTracks.end()) continue;
-        QSet<QString> seenSongs;
+        std::unordered_set<std::string> seenSongs;
         for (const std::size_t idx : recIt->second) {
             const auto &t = tracks[idx];
             if (noLearnPaths.contains(t.path)) continue;
-            const QString songKey = t.songKey.isEmpty() ? t.path : t.songKey;
+            const std::string &songKey = t.songKey.empty() ? t.path : t.songKey;
             if (seenSongs.contains(songKey)) continue;
             seenSongs.insert(songKey);
             mergePacked(result[t.path], entry);
@@ -493,7 +484,7 @@ QHash<QString, TrackScorer::Affinity> HistoryAffinitySnapshot::resolveForLibrary
         const std::string_view p = string(entry.key);
         const auto it = pathToTrack.find(std::string(p));
         if (it != pathToTrack.end()) {
-            const QString &targetPath = tracks[it->second].path;
+            const std::string &targetPath = tracks[it->second].path;
             if (!noLearnPaths.contains(targetPath)) mergePacked(result[targetPath], entry);
             continue;
         }
@@ -501,11 +492,11 @@ QHash<QString, TrackScorer::Affinity> HistoryAffinitySnapshot::resolveForLibrary
         if (canon.empty()) continue;
         const auto recIt = recToTracks.find(std::string(canon));
         if (recIt == recToTracks.end()) continue;
-        QSet<QString> seenSongs;
+        std::unordered_set<std::string> seenSongs;
         for (const std::size_t idx : recIt->second) {
             const auto &t = tracks[idx];
             if (noLearnPaths.contains(t.path)) continue;
-            const QString songKey = t.songKey.isEmpty() ? t.path : t.songKey;
+            const std::string &songKey = t.songKey.empty() ? t.path : t.songKey;
             if (seenSongs.contains(songKey)) continue;
             seenSongs.insert(songKey);
             mergePacked(result[t.path], entry);
@@ -517,11 +508,11 @@ QHash<QString, TrackScorer::Affinity> HistoryAffinitySnapshot::resolveForLibrary
         const std::string_view canon = string(entry.key);
         const auto recIt = recToTracks.find(std::string(canon));
         if (recIt == recToTracks.end()) continue;
-        QSet<QString> seenSongs;
+        std::unordered_set<std::string> seenSongs;
         for (const std::size_t idx : recIt->second) {
             const auto &t = tracks[idx];
             if (noLearnPaths.contains(t.path)) continue;
-            const QString songKey = t.songKey.isEmpty() ? t.path : t.songKey;
+            const std::string &songKey = t.songKey.empty() ? t.path : t.songKey;
             if (seenSongs.contains(songKey)) continue;
             seenSongs.insert(songKey);
             mergePacked(result[t.path], entry);
@@ -534,14 +525,14 @@ QHash<QString, TrackScorer::Affinity> HistoryAffinitySnapshot::resolveForLibrary
     return result;
 }
 
-QHash<QString, TrackScorer::Affinity> HistoryAffinitySnapshot::resolveForCatalogue(
+std::unordered_map<std::string, TrackScorer::Affinity> HistoryAffinitySnapshot::resolveForCatalogue(
     const CatalogueSnapshot &catalogue,
-    const QHash<QString, QString> &songKeys,
-    const QSet<QString> &noLearnPaths,
+    const std::unordered_map<std::string, std::string> &songKeys,
+    const std::unordered_set<std::string> &noLearnPaths,
     const std::map<std::string, std::string, std::less<>> *sameAsAliases,
     const HistoryAffinityDelta *delta) const
 {
-    QHash<QString, TrackScorer::Affinity> result;
+    std::unordered_map<std::string, TrackScorer::Affinity> result;
     const auto tracks = catalogue.tracks();
     if (tracks.empty()) return result;
 
@@ -589,13 +580,14 @@ QHash<QString, TrackScorer::Affinity> HistoryAffinitySnapshot::resolveForCatalog
         if (indices.empty()) return;
         std::sort(indices.begin(), indices.end());
         indices.erase(std::unique(indices.begin(), indices.end()), indices.end());
-        QSet<QString> seenPaths;
-        QSet<QString> seenSongs;
+        std::unordered_set<std::string> seenPaths;
+        std::unordered_set<std::string> seenSongs;
         for (const std::uint32_t idx : indices) {
-            const QString path = catalogue.qstring(tracks[idx].path);
+            const std::string path = catalogue.str(tracks[idx].path);
             if (seenPaths.contains(path) || noLearnPaths.contains(path)) continue;
             seenPaths.insert(path);
-            const QString songKey = songKeys.value(path, path);
+            const auto skit = songKeys.find(path);
+            const std::string &songKey = (skit != songKeys.end() && !skit->second.empty()) ? skit->second : path;
             if (seenSongs.contains(songKey)) continue;
             seenSongs.insert(songKey);
             fn(path);
@@ -620,7 +612,7 @@ QHash<QString, TrackScorer::Affinity> HistoryAffinitySnapshot::resolveForCatalog
                 const std::string_view cand = string(it->key);
                 if (cand == fid) {
                     matched[static_cast<std::size_t>(it - m_fileEntries.begin())] = 1;
-                    const QString path = catalogue.qstring(tr.path);
+                    const std::string path = catalogue.str(tr.path);
                     if (!noLearnPaths.contains(path)) {
                         mergePacked(result[path], *it);
                     }
@@ -635,7 +627,7 @@ QHash<QString, TrackScorer::Affinity> HistoryAffinitySnapshot::resolveForCatalog
             const PackedAffinityEntry &entry = m_fileEntries[idx];
             const std::string_view canon = string(entry.canonicalRecording);
             if (canon.empty()) continue;
-            forEachRecordingMatch(canon, [&](const QString &path) {
+            forEachRecordingMatch(canon, [&](const std::string &path) {
                 mergePacked(result[path], entry);
             });
         }
@@ -646,13 +638,13 @@ QHash<QString, TrackScorer::Affinity> HistoryAffinitySnapshot::resolveForCatalog
         const std::string_view p = string(entry.key);
         if (const auto idx = catalogue.findFirstTrackByPath(p);
             idx && *idx < tracks.size() && isRadioLocal(tracks[*idx])) {
-            const QString path = catalogue.qstring(tracks[*idx].path);
+            const std::string path = catalogue.str(tracks[*idx].path);
             if (!noLearnPaths.contains(path)) mergePacked(result[path], entry);
             continue;
         }
         const std::string_view canon = string(entry.canonicalRecording);
         if (canon.empty()) continue;
-        forEachRecordingMatch(canon, [&](const QString &path) {
+        forEachRecordingMatch(canon, [&](const std::string &path) {
             mergePacked(result[path], entry);
         });
     }
@@ -660,7 +652,7 @@ QHash<QString, TrackScorer::Affinity> HistoryAffinitySnapshot::resolveForCatalog
     // 3. Recording-scoped entries: O(H_rec * log N) lookup directly into catalogue recordingIndex.
     for (const PackedAffinityEntry &entry : m_recordingEntries) {
         const std::string_view canon = string(entry.key);
-        forEachRecordingMatch(canon, [&](const QString &path) {
+        forEachRecordingMatch(canon, [&](const std::string &path) {
             mergePacked(result[path], entry);
         });
     }
@@ -693,13 +685,12 @@ QHash<QString, TrackScorer::Affinity> HistoryAffinitySnapshot::resolveForCatalog
             for (std::size_t i = 0; i < tracks.size(); ++i) {
                 const PackedTrack &tr = tracks[i];
                 if (!isRadioLocal(tr)) continue;
-                const QString path = catalogue.qstring(tr.path);
+                const std::string path = catalogue.str(tr.path);
                 auto it = result.find(path);
                 if (it == result.end()) continue;
                 bool forgot = false;
                 HistoryAffinityDelta::LiveCutoff cut{};
-                const std::string pUtf8(catalogue.string(tr.path));
-                if (const auto pit = snap.pathCutoffs.find(pUtf8); pit != snap.pathCutoffs.end()) {
+                if (const auto pit = snap.pathCutoffs.find(path); pit != snap.pathCutoffs.end()) {
                     forgot = true;
                     cut.play = std::max(cut.play, pit->second.play);
                     cut.imported = std::max(cut.imported, pit->second.imported);
@@ -708,24 +699,24 @@ QHash<QString, TrackScorer::Affinity> HistoryAffinitySnapshot::resolveForCatalog
                 lookupRecCut(catalogue.string(tr.observedRecording), cut, forgot);
                 lookupRecCut(catalogue.string(tr.recording), cut, forgot);
                 if (!forgot) continue;
-                if (it->lastPlayedAtSecs <= cut.play) {
-                    it->playEvents = 0;
-                    it->finished = 0;
-                    it->skipped = 0;
-                    if (cut.imported >= cut.play && it->lastPlayedAtSecs <= cut.imported) {
-                        it->listenCount = 0;
-                        it->lastPlayedAtSecs = 0;
+                if (it->second.lastPlayedAtSecs <= cut.play) {
+                    it->second.playEvents = 0;
+                    it->second.finished = 0;
+                    it->second.skipped = 0;
+                    if (cut.imported >= cut.play && it->second.lastPlayedAtSecs <= cut.imported) {
+                        it->second.listenCount = 0;
+                        it->second.lastPlayedAtSecs = 0;
                     }
                 }
-                if (it->playEvents == 0 && it->listenCount == 0 && it->baselineMax == 0) {
+                if (it->second.playEvents == 0 && it->second.listenCount == 0 && it->second.baselineMax == 0) {
                     result.erase(it);
                 }
             }
         }
         // Map any referenced fileIds to paths in one pass only if needed.
-        std::unordered_map<std::string, QString> deltaFileToPath;
+        std::unordered_map<std::string, std::string> deltaFileToPath;
         for (const auto &ev : snap.events) {
-            if (!ev.fileId.empty()) deltaFileToPath.emplace(ev.fileId, QString{});
+            if (!ev.fileId.empty()) deltaFileToPath.emplace(ev.fileId, std::string{});
         }
         if (!deltaFileToPath.empty()) {
             for (std::size_t i = 0; i < tracks.size(); ++i) {
@@ -733,8 +724,8 @@ QHash<QString, TrackScorer::Affinity> HistoryAffinitySnapshot::resolveForCatalog
                 if (!isRadioLocal(tr)) continue;
                 if (i > 0 && tr.path == tracks[i - 1].path) continue;
                 const std::string_view fid = catalogue.string(tr.fileId);
-                if (const auto it = deltaFileToPath.find(std::string(fid)); it != deltaFileToPath.end() && it->second.isEmpty()) {
-                    it->second = catalogue.qstring(tr.path);
+                if (const auto it = deltaFileToPath.find(std::string(fid)); it != deltaFileToPath.end() && it->second.empty()) {
+                    it->second = catalogue.str(tr.path);
                 }
             }
         }
@@ -750,11 +741,11 @@ QHash<QString, TrackScorer::Affinity> HistoryAffinitySnapshot::resolveForCatalog
                 if (ev.atSecs > dst.lastPlayedAtSecs) dst.lastPlayedAtSecs = ev.atSecs;
             }
         };
-        const auto passesDeltaCutoff = [&](const QString &candPath, const std::string &canonRec,
+        const auto passesDeltaCutoff = [&](const std::string &candPath, const std::string &canonRec,
                                            std::int64_t atSecs, bool isPlay, bool isImported) -> bool {
             if (!isPlay && !isImported) return true;
             std::int64_t cut = std::numeric_limits<std::int64_t>::min();
-            if (const auto it = snap.pathCutoffs.find(toUtf8(candPath)); it != snap.pathCutoffs.end()) {
+            if (const auto it = snap.pathCutoffs.find(candPath); it != snap.pathCutoffs.end()) {
                 cut = std::max(cut, isPlay ? it->second.play : it->second.imported);
             }
             if (!canonRec.empty()) {
@@ -765,7 +756,7 @@ QHash<QString, TrackScorer::Affinity> HistoryAffinitySnapshot::resolveForCatalog
             return atSecs > cut;
         };
         for (const auto &ev : snap.events) {
-            QString targetPath;
+            std::string targetPath;
             if (!ev.fileId.empty()) {
                 if (const auto it = deltaFileToPath.find(ev.fileId); it != deltaFileToPath.end()) {
                     targetPath = it->second;
@@ -773,10 +764,10 @@ QHash<QString, TrackScorer::Affinity> HistoryAffinitySnapshot::resolveForCatalog
             } else if (!ev.path.empty()) {
                 if (const auto idx = catalogue.findFirstTrackByPath(ev.path);
                     idx && *idx < tracks.size() && isRadioLocal(tracks[*idx])) {
-                    targetPath = catalogue.qstring(tracks[*idx].path);
+                    targetPath = catalogue.str(tracks[*idx].path);
                 }
             }
-            if (!targetPath.isEmpty()) {
+            if (!targetPath.empty()) {
                 if (!noLearnPaths.contains(targetPath)
                     && passesDeltaCutoff(targetPath, ev.canonicalRecording, ev.atSecs, ev.isPlay, ev.isImported)) {
                     applyEv(result[targetPath], ev);
@@ -784,7 +775,7 @@ QHash<QString, TrackScorer::Affinity> HistoryAffinitySnapshot::resolveForCatalog
                 continue;
             }
             if (!ev.canonicalRecording.empty()) {
-                forEachRecordingMatch(ev.canonicalRecording, [&](const QString &path) {
+                forEachRecordingMatch(ev.canonicalRecording, [&](const std::string &path) {
                     if (passesDeltaCutoff(path, ev.canonicalRecording, ev.atSecs, ev.isPlay, ev.isImported)) {
                         applyEv(result[path], ev);
                     }
@@ -798,14 +789,13 @@ QHash<QString, TrackScorer::Affinity> HistoryAffinitySnapshot::resolveForCatalog
 
 // ---- Registry & Stamping ---------------------------------------------------
 
-QString historyAffinityProjectionPath(const HistoryPath &path)
+std::string historyAffinityProjectionPath(const HistoryPath &path)
 {
-    const QString cacheDir = QString::fromStdString(AppPaths::cacheDir(path.corePath().profilePaths(), true));
-    const std::filesystem::path dest = std::filesystem::path(toUtf8(cacheDir))
+    const std::string cacheDir = AppPaths::cacheDir(path.corePath().profilePaths(), true);
+    const std::filesystem::path dest = std::filesystem::path(cacheDir)
         / "projections"
         / ("history-affinity-" + path.corePath().generationId().text() + ".idx");
-    const std::string s = dest.string();
-    return QString::fromUtf8(s.data(), static_cast<qsizetype>(s.size()));
+    return dest.string();
 }
 
 std::string buildHistoryAffinityStamp(const HistoryPath &historyPath,
@@ -825,20 +815,19 @@ std::string buildHistoryAffinityStamp(const HistoryPath &historyPath,
     return stamp;
 }
 
-std::shared_ptr<const HistoryAffinitySnapshot> HistoryAffinityRegistry::openCached(const QString &cachePath,
+std::shared_ptr<const HistoryAffinitySnapshot> HistoryAffinityRegistry::openCached(const std::string &cachePath,
                                                                                    std::string_view expectedStamp,
                                                                                    OpenOptions options,
                                                                                    OpenFailure *failureOut)
 {
-    if (cachePath.isEmpty()) {
+    if (cachePath.empty()) {
         if (failureOut) *failureOut = OpenFailure::NotFound;
         return nullptr;
     }
-    const std::string key = toUtf8(cachePath);
     if (!expectedStamp.empty() && !options.verifyPayloadChecksum && !options.forceRejectFilesystem) {
         auto &st = registryState();
         std::scoped_lock lock(st.mutex);
-        if (const auto it = st.entries.find(key); it != st.entries.end() && it->second.snapshot) {
+        if (const auto it = st.entries.find(cachePath); it != st.entries.end() && it->second.snapshot) {
             if (it->second.snapshot->stamp() == expectedStamp) {
                 if (failureOut) *failureOut = OpenFailure::None;
                 return it->second.snapshot;
@@ -850,46 +839,43 @@ std::shared_ptr<const HistoryAffinitySnapshot> HistoryAffinityRegistry::openCach
     if (opened && !expectedStamp.empty()) {
         auto &st = registryState();
         std::scoped_lock lock(st.mutex);
-        auto &entry = st.entries[key];
+        auto &entry = st.entries[cachePath];
         entry.snapshot = opened;
         if (!entry.delta) entry.delta = std::make_shared<HistoryAffinityDelta>();
     }
     return opened;
 }
 
-void HistoryAffinityRegistry::publishCached(const QString &cachePath,
+void HistoryAffinityRegistry::publishCached(const std::string &cachePath,
                                             std::shared_ptr<const HistoryAffinitySnapshot> snapshot,
                                             std::optional<std::uint64_t> clearDeltaIfVersion)
 {
-    if (cachePath.isEmpty()) return;
-    const std::string key = toUtf8(cachePath);
+    if (cachePath.empty()) return;
     auto &st = registryState();
     std::scoped_lock lock(st.mutex);
-    auto &entry = st.entries[key];
+    auto &entry = st.entries[cachePath];
     entry.snapshot = std::move(snapshot);
     if (!entry.delta) entry.delta = std::make_shared<HistoryAffinityDelta>();
     else if (clearDeltaIfVersion) entry.delta->clearIfVersion(*clearDeltaIfVersion);
     else entry.delta->clear();
 }
 
-void HistoryAffinityRegistry::invalidate(const QString &cachePath)
+void HistoryAffinityRegistry::invalidate(const std::string &cachePath)
 {
-    if (cachePath.isEmpty()) return;
-    const std::string key = toUtf8(cachePath);
+    if (cachePath.empty()) return;
     auto &st = registryState();
     std::scoped_lock lock(st.mutex);
-    if (const auto it = st.entries.find(key); it != st.entries.end()) {
+    if (const auto it = st.entries.find(cachePath); it != st.entries.end()) {
         it->second.snapshot.reset();
         if (it->second.delta) it->second.delta->clear();
     }
 }
 
-std::shared_ptr<HistoryAffinityDelta> HistoryAffinityRegistry::deltaFor(const QString &cachePath)
+std::shared_ptr<HistoryAffinityDelta> HistoryAffinityRegistry::deltaFor(const std::string &cachePath)
 {
-    const std::string key = toUtf8(cachePath);
     auto &st = registryState();
     std::scoped_lock lock(st.mutex);
-    auto &entry = st.entries[key];
+    auto &entry = st.entries[cachePath];
     if (!entry.delta) entry.delta = std::make_shared<HistoryAffinityDelta>();
     return entry.delta;
 }
@@ -905,22 +891,22 @@ HistoryAffinityCompileResult compileHistoryAffinityProjection(
 {
     const auto isCancelled = [&cancelled] { return cancelled && cancelled(); };
     HistoryAffinityCompileResult out;
-    const QString destPath = historyAffinityProjectionPath(historyPath);
+    const std::string destPath = historyAffinityProjectionPath(historyPath);
     const std::uint64_t deltaVersionBefore = HistoryAffinityRegistry::deltaFor(destPath)->version();
 
     const auto aliasMapRes = core.allRecordingAliases(cancelled);
     if (!aliasMapRes) {
-        out.error = QString::fromStdString(aliasMapRes.error().detail);
+        out.error = aliasMapRes.error().detail;
         return out;
     }
     const auto aliasStampRes = core.sameAsAliasStamp(cancelled);
     if (!aliasStampRes) {
-        out.error = QString::fromStdString(aliasStampRes.error().detail);
+        out.error = aliasStampRes.error().detail;
         return out;
     }
     const auto coreInstall = core.installation();
     if (!coreInstall) {
-        out.error = QString::fromStdString(coreInstall.error().detail);
+        out.error = coreInstall.error().detail;
         return out;
     }
 
@@ -928,7 +914,7 @@ HistoryAffinityCompileResult compileHistoryAffinityProjection(
     {
         auto opened = HistoryStore::open(historyPath);
         if (!opened) {
-            out.error = QString::fromStdString(opened.error().detail);
+            out.error = opened.error().detail;
             return out;
         }
         historyOpt.emplace(std::move(*opened));
@@ -936,7 +922,7 @@ HistoryAffinityCompileResult compileHistoryAffinityProjection(
     auto &history = *historyOpt;
     const auto histInstall = history.installation();
     if (!histInstall) {
-        out.error = QString::fromStdString(histInstall.error().detail);
+        out.error = histInstall.error().detail;
         return out;
     }
 
@@ -982,7 +968,7 @@ HistoryAffinityCompileResult compileHistoryAffinityProjection(
             }
         });
     if (!forgotRes) {
-        out.error = QString::fromStdString(forgotRes.error().detail);
+        out.error = forgotRes.error().detail;
         return out;
     }
     if (isCancelled()) return out;
@@ -1055,21 +1041,19 @@ HistoryAffinityCompileResult compileHistoryAffinityProjection(
 
     // 2. Native & bridged play-event/1 rows.
     const auto playsRes = RadioHistory::visitPlays(history, [&](const RadioHistory::Play &ev) {
-        const std::string p = toUtf8(ev.path);
-        const std::string fid = toUtf8(ev.file);
-        const std::string canon = canonicalOf(toUtf8(ev.recording));
-        if (!passesCutoff(p, fid, canon, ev.started, /*isPlay=*/true, /*isImported=*/false)) return;
-        if (AffinityAccum *acc = selectBucket(p, fid, canon)) {
+        const std::string canon = canonicalOf(ev.recording);
+        if (!passesCutoff(ev.path, ev.file, canon, ev.started, /*isPlay=*/true, /*isImported=*/false)) return;
+        if (AffinityAccum *acc = selectBucket(ev.path, ev.file, canon)) {
             ++acc->playEvents;
-            if (ev.outcome == QLatin1String("finished")) ++acc->finished;
+            if (ev.outcome == "finished") ++acc->finished;
             if (WeightLearnerData::isEarlySkip(ev.outcome, ev.playedMs, ev.durationMs)) ++acc->skipped;
             if (ev.started > 0) {
-                acc->lastPlayedAtSecs = std::max<std::int64_t>(acc->lastPlayedAtSecs, static_cast<std::int64_t>(ev.started));
+                acc->lastPlayedAtSecs = std::max<std::int64_t>(acc->lastPlayedAtSecs, ev.started);
             }
         }
     });
     if (!playsRes) {
-        out.error = QString::fromStdString(playsRes.error().detail);
+        out.error = playsRes.error().detail;
         return out;
     }
     if (isCancelled()) return out;
@@ -1086,7 +1070,7 @@ HistoryAffinityCompileResult compileHistoryAffinityProjection(
         }
     }, cancelled);
     if (!listensRes) {
-        out.error = QString::fromStdString(listensRes.error().detail);
+        out.error = listensRes.error().detail;
         return out;
     }
     if (isCancelled()) return out;
@@ -1108,7 +1092,7 @@ HistoryAffinityCompileResult compileHistoryAffinityProjection(
         }
     });
     if (!baseRes) {
-        out.error = QString::fromStdString(baseRes.error().detail);
+        out.error = baseRes.error().detail;
         return out;
     }
     if (isCancelled()) return out;
@@ -1116,7 +1100,7 @@ HistoryAffinityCompileResult compileHistoryAffinityProjection(
     // Close history.sqlite promptly before packing & writing mmap projection.
     historyOpt.reset();
 
-    if (writeProjectionFile && !out.stamp.empty() && isPathMmapSafe(destPath.toStdString())) {
+    if (writeProjectionFile && !out.stamp.empty() && isPathMmapSafe(destPath)) {
         HistStringPool strings;
         const auto packMap = [&](const std::unordered_map<std::string, AffinityAccum> &src,
                                  bool includeCanonical) {
@@ -1177,7 +1161,7 @@ HistoryAffinityCompileResult compileHistoryAffinityProjection(
                 {HistSecPathEntries, 8, asBytes(pathEntries)},
                 {HistSecCutoffs, 8, asBytes(cutoffs)},
             }};
-            if (writeMappedProjection(destPath.toStdString(), kHistoryAffinityMagic, kHistoryAffinityFormatVersion,
+            if (writeMappedProjection(destPath, kHistoryAffinityMagic, kHistoryAffinityFormatVersion,
                                       out.stamp, sections)) {
                 auto mapped = HistoryAffinitySnapshot::open(destPath, out.stamp);
                 if (mapped) {
@@ -1219,7 +1203,7 @@ HistoryAffinityCompileResult openOrCompileHistoryAffinity(
     const std::function<bool()> &cancelled)
 {
     HistoryAffinityCompileResult out;
-    const QString destPath = historyAffinityProjectionPath(historyPath);
+    const std::string destPath = historyAffinityProjectionPath(historyPath);
     out.stamp = buildHistoryAffinityStamp(historyPath, core, cancelled);
     if (!out.stamp.empty()) {
         auto cached = HistoryAffinityRegistry::openCached(destPath, out.stamp);
@@ -1233,16 +1217,16 @@ HistoryAffinityCompileResult openOrCompileHistoryAffinity(
     return compileHistoryAffinityProjection(historyPath, core, pathToFileId, cancelled, /*writeProjectionFile=*/true);
 }
 
-QHash<QString, TrackScorer::Affinity> resolveHistoryAffinityFallback(
+std::unordered_map<std::string, TrackScorer::Affinity> resolveHistoryAffinityFallback(
     const HistoryAffinityCompileResult::FallbackData &fallback,
     std::span<const AffinityTrackTarget> tracks,
-    const QSet<QString> &noLearnPaths,
+    const std::unordered_set<std::string> &noLearnPaths,
     const HistoryAffinityDelta *delta)
 {
-    QHash<QString, TrackScorer::Affinity> result;
+    std::unordered_map<std::string, TrackScorer::Affinity> result;
     if (tracks.empty()) return result;
 
-    std::unordered_map<std::string, QString> fileToPath;
+    std::unordered_map<std::string, std::string> fileToPath;
     std::unordered_map<std::string, std::size_t> pathToTrack;
     std::unordered_map<std::string, std::vector<std::size_t>> recToTracks;
     fileToPath.reserve(tracks.size());
@@ -1251,12 +1235,12 @@ QHash<QString, TrackScorer::Affinity> resolveHistoryAffinityFallback(
 
     for (std::size_t i = 0; i < tracks.size(); ++i) {
         const auto &t = tracks[i];
-        pathToTrack.emplace(toUtf8(t.path), i);
-        if (!t.fileId.isEmpty()) fileToPath.emplace(toUtf8(t.fileId), t.path);
-        const std::string obs = toUtf8(t.observedCanonicalRecording);
-        const std::string acc = toUtf8(t.canonicalRecording);
-        if (!obs.empty()) recToTracks[obs].push_back(i);
-        if (!acc.empty() && acc != obs) recToTracks[acc].push_back(i);
+        pathToTrack.emplace(t.path, i);
+        if (!t.fileId.empty()) fileToPath.emplace(t.fileId, t.path);
+        if (!t.observedCanonicalRecording.empty()) recToTracks[t.observedCanonicalRecording].push_back(i);
+        if (!t.canonicalRecording.empty() && t.canonicalRecording != t.observedCanonicalRecording) {
+            recToTracks[t.canonicalRecording].push_back(i);
+        }
     }
 
     for (const auto &[fid, aff] : fallback.byFile) {
@@ -1268,18 +1252,18 @@ QHash<QString, TrackScorer::Affinity> resolveHistoryAffinityFallback(
     for (const auto &[p, aff] : fallback.byPath) {
         const auto it = pathToTrack.find(p);
         if (it != pathToTrack.end()) {
-            const QString &targetPath = tracks[it->second].path;
+            const std::string &targetPath = tracks[it->second].path;
             if (!noLearnPaths.contains(targetPath)) mergeAffinity(result[targetPath], aff);
         }
     }
     for (const auto &[canon, aff] : fallback.byRecording) {
         const auto recIt = recToTracks.find(canon);
         if (recIt == recToTracks.end()) continue;
-        QSet<QString> seenSongs;
+        std::unordered_set<std::string> seenSongs;
         for (const std::size_t idx : recIt->second) {
             const auto &t = tracks[idx];
             if (noLearnPaths.contains(t.path)) continue;
-            const QString songKey = t.songKey.isEmpty() ? t.path : t.songKey;
+            const std::string &songKey = t.songKey.empty() ? t.path : t.songKey;
             if (seenSongs.contains(songKey)) continue;
             seenSongs.insert(songKey);
             mergeAffinity(result[t.path], aff);

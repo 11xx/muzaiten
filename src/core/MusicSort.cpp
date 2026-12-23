@@ -4,20 +4,24 @@
 #include "core/Track.h"
 #include "native/Utf8.h"
 
+#include <charconv>
+#include <cstdint>
+
 namespace MusicSort {
 
 namespace {
 
 // Parse the best available year (originalDate preferred, then date) to an int.
 // Unknown years return 0 so they cluster together at one end.
-int yearOf(const QString &originalDate, const QString &date)
+int yearOf(std::string_view originalDate, std::string_view date)
 {
-    for (const QString &candidate : {originalDate, date}) {
-        const QString y = candidate.trimmed().left(4);
-        if (!y.isEmpty()) {
-            bool ok = false;
-            const int year = y.toInt(&ok);
-            if (ok && year > 0) {
+    for (const std::string_view candidate : {originalDate, date}) {
+        const std::string_view trimmed = muzaiten::native::trim(candidate);
+        const std::string_view y = trimmed.substr(0, std::min<std::size_t>(4, trimmed.size()));
+        if (!y.empty()) {
+            int year = 0;
+            const auto [ptr, ec] = std::from_chars(y.data(), y.data() + y.size(), year);
+            if (ec == std::errc{} && ptr == y.data() + y.size() && year > 0) {
                 return year;
             }
         }
@@ -25,21 +29,17 @@ int yearOf(const QString &originalDate, const QString &date)
     return 0;
 }
 
-int cmpInt(qint64 a, qint64 b)
+int cmpInt(std::int64_t a, std::int64_t b)
 {
     return a < b ? -1 : (a > b ? 1 : 0);
 }
 
-int cmpStr(const QString &a, const QString &b)
+int cmpStr(std::string_view a, std::string_view b)
 {
     if (a == b) {
         return 0;
     }
-    const QByteArray utf8A = a.toUtf8();
-    const QByteArray utf8B = b.toUtf8();
-    return muzaiten::native::compareNaturalCaseInsensitive(
-        std::string_view(utf8A.constData(), static_cast<size_t>(utf8A.size())),
-        std::string_view(utf8B.constData(), static_cast<size_t>(utf8B.size())));
+    return muzaiten::native::compareNaturalCaseInsensitive(a, b);
 }
 
 } // namespace
@@ -133,41 +133,41 @@ const std::vector<SortField> &tiebreakChainFor(SortField primary)
     return kGeneric;
 }
 
-QString sortFieldToString(SortField field)
+std::string sortFieldToString(SortField field)
 {
     switch (field) {
-    case SortField::Year:        return QStringLiteral("year");
-    case SortField::Title:       return QStringLiteral("title");
-    case SortField::AlbumTitle:  return QStringLiteral("album");
-    case SortField::AlbumArtist: return QStringLiteral("albumArtist");
-    case SortField::Artist:      return QStringLiteral("artist");
-    case SortField::DiscNumber:  return QStringLiteral("disc");
-    case SortField::TrackNumber: return QStringLiteral("track");
-    case SortField::Rating:      return QStringLiteral("rating");
-    case SortField::Duration:    return QStringLiteral("duration");
-    case SortField::TrackCount:  return QStringLiteral("trackCount");
-    case SortField::DateAdded:   return QStringLiteral("dateAdded");
-    case SortField::FileName:    return QStringLiteral("name");
-    case SortField::FileSize:    return QStringLiteral("size");
+    case SortField::Year:        return "year";
+    case SortField::Title:       return "title";
+    case SortField::AlbumTitle:  return "album";
+    case SortField::AlbumArtist: return "albumArtist";
+    case SortField::Artist:      return "artist";
+    case SortField::DiscNumber:  return "disc";
+    case SortField::TrackNumber: return "track";
+    case SortField::Rating:      return "rating";
+    case SortField::Duration:    return "duration";
+    case SortField::TrackCount:  return "trackCount";
+    case SortField::DateAdded:   return "dateAdded";
+    case SortField::FileName:    return "name";
+    case SortField::FileSize:    return "size";
     }
-    return QStringLiteral("year");
+    return "year";
 }
 
-SortField sortFieldFromString(const QString &value, SortField fallback)
+SortField sortFieldFromString(std::string_view value, SortField fallback)
 {
-    if (value == QStringLiteral("year"))        return SortField::Year;
-    if (value == QStringLiteral("title"))       return SortField::Title;
-    if (value == QStringLiteral("album"))       return SortField::AlbumTitle;
-    if (value == QStringLiteral("albumArtist")) return SortField::AlbumArtist;
-    if (value == QStringLiteral("artist"))      return SortField::Artist;
-    if (value == QStringLiteral("disc"))        return SortField::DiscNumber;
-    if (value == QStringLiteral("track"))       return SortField::TrackNumber;
-    if (value == QStringLiteral("rating"))      return SortField::Rating;
-    if (value == QStringLiteral("duration"))    return SortField::Duration;
-    if (value == QStringLiteral("trackCount"))  return SortField::TrackCount;
-    if (value == QStringLiteral("dateAdded"))   return SortField::DateAdded;
-    if (value == QStringLiteral("name"))        return SortField::FileName;
-    if (value == QStringLiteral("size"))        return SortField::FileSize;
+    if (value == "year")        return SortField::Year;
+    if (value == "title")       return SortField::Title;
+    if (value == "album")       return SortField::AlbumTitle;
+    if (value == "albumArtist") return SortField::AlbumArtist;
+    if (value == "artist")      return SortField::Artist;
+    if (value == "disc")        return SortField::DiscNumber;
+    if (value == "track")       return SortField::TrackNumber;
+    if (value == "rating")      return SortField::Rating;
+    if (value == "duration")    return SortField::Duration;
+    if (value == "trackCount")  return SortField::TrackCount;
+    if (value == "dateAdded")   return SortField::DateAdded;
+    if (value == "name")        return SortField::FileName;
+    if (value == "size")        return SortField::FileSize;
     return fallback;
 }
 

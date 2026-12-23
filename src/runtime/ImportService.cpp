@@ -85,17 +85,17 @@ void ImportService::importMpd(MpdImportRequest request)
     if (m_mpdOwner) {
         // The transport thread waits for exactly one writer step. The
         // runtime event loop and the Core lane remain free between steps.
-        writer = [this, ownerLoop, alive](MpdCatalogue::Step step, const auto &cancelled, bool &more, QString &error) {
+        writer = [this, ownerLoop, alive](MpdCatalogue::Step step, const auto &cancelled, bool &more, std::string &error) {
             using namespace muzaiten::domain;
             if (m_mpdStopping.load(std::memory_order_acquire) || (cancelled && cancelled->load(std::memory_order_acquire))) {
-                error = QStringLiteral("MPD import canceled");
+                error = "MPD import canceled";
                 return false;
             }
             auto reply = std::make_shared<MpdWriterReply>();
             {
                 std::scoped_lock lock(m_mpdReplyMutex);
                 if (m_mpdStopping.load(std::memory_order_acquire)) {
-                    error = QStringLiteral("MPD import canceled");
+                    error = "MPD import canceled";
                     return false;
                 }
                 m_activeMpdReply = reply;
@@ -116,7 +116,7 @@ void ImportService::importMpd(MpdImportRequest request)
             auto guard = std::make_shared<CompletionGuard>(CompletionGuard{reply});
             if (!alive.alive()) {
                 clearActive();
-                error = QStringLiteral("Could not reach the selected MPD writer");
+                error = "Could not reach the selected MPD writer";
                 return false;
             }
             ownerLoop->post([this, alive, reply, guard = std::move(guard), step = std::move(step), cancelled]() mutable {
@@ -148,16 +148,17 @@ void ImportService::importMpd(MpdImportRequest request)
             clearActive();
             if (reply->aborted || !reply->result) {
                 error = reply->aborted
-                    ? QStringLiteral("MPD import canceled")
-                    : QString::fromStdString(reply->result.error().detail);
+                    ? std::string("MPD import canceled")
+                    : reply->result.error().detail;
                 return false;
             }
             more = *reply->result;
             return true;
         };
     }
-    auto worker = std::make_shared<MpdImportWorker>(m_databasePath, request.configPath, request.musicDirectory,
-        request.host, request.port, request.timeoutMs, std::move(writer), std::move(request.password));
+    auto worker = std::make_shared<MpdImportWorker>(m_databasePath, request.configPath.toStdString(),
+        request.musicDirectory.toStdString(), request.host.toStdString(), request.port,
+        request.timeoutMs, std::move(writer), request.password.toStdString());
     m_mpdWorker = worker;
     worker->progress.connect(alive, [this, ownerLoop, alive](int imported, int total) {
         muzaiten::native::postGuarded(*ownerLoop, alive, [this, imported, total]() {
@@ -165,9 +166,9 @@ void ImportService::importMpd(MpdImportRequest request)
         });
     });
     auto finishedResult = std::make_shared<std::pair<int, QString>>();
-    worker->finished.connect(alive, [finishedResult](int imported, QString error) {
+    worker->finished.connect(alive, [finishedResult](int imported, const std::string &error) {
         finishedResult->first = imported;
-        finishedResult->second = std::move(error);
+        finishedResult->second = QString::fromStdString(error);
     });
     if (m_mpdThread.joinable()) {
         m_mpdThread.join();
@@ -196,25 +197,27 @@ void ImportService::startDropWorker()
     m_dropWorker = runner->worker.get();
     auto *ownerLoop = &muzaiten::native::EventLoop::requireCurrent();
     const auto alive = m_alive.token();
-    m_dropWorker->playlistsCreated.connect(alive, [this, ownerLoop, alive](QVector<Playlist> playlists) {
+    m_dropWorker->playlistsCreated.connect(alive, [this, ownerLoop, alive](std::vector<Playlist> playlists) {
         muzaiten::native::postGuarded(*ownerLoop, alive, [this, playlists = std::move(playlists)]() mutable {
-            for (const auto &playlist : playlists) m_importing.insert(playlist.id);
-            playlistsCreated(std::move(playlists));
+            QVector<Playlist> qPlaylists(playlists.begin(), playlists.end());
+            for (const auto &playlist : qPlaylists) m_importing.insert(playlist.id);
+            playlistsCreated(std::move(qPlaylists));
         });
     });
-    m_dropWorker->itemsCommitted.connect(alive, [this, ownerLoop, alive](qint64 id, QVector<PlaylistItem> items) {
+    m_dropWorker->itemsCommitted.connect(alive, [this, ownerLoop, alive](std::int64_t id, std::vector<PlaylistItem> items) {
         muzaiten::native::postGuarded(*ownerLoop, alive, [this, id, items = std::move(items)]() mutable {
-            if (m_importing.contains(id)) playlistItemsAppended(id, std::move(items));
+            if (m_importing.contains(id))
+                playlistItemsAppended(id, QVector<PlaylistItem>(items.begin(), items.end()));
         });
     });
-    m_dropWorker->playlistFinished.connect(alive, [this, ownerLoop, alive](qint64 id) {
+    m_dropWorker->playlistFinished.connect(alive, [this, ownerLoop, alive](std::int64_t id) {
         muzaiten::native::postGuarded(*ownerLoop, alive, [this, id]() {
             m_importing.remove(id);
             playlistFinished(id);
         });
     });
-    m_dropWorker->error.connect(alive, [this, ownerLoop, alive](const QString &message) {
-        muzaiten::native::postGuarded(*ownerLoop, alive, [this, message]() {
+    m_dropWorker->error.connect(alive, [this, ownerLoop, alive](const std::string &message) {
+        muzaiten::native::postGuarded(*ownerLoop, alive, [this, message = QString::fromStdString(message)]() {
             m_dropError = message;
         });
     });
@@ -248,8 +251,11 @@ void ImportService::importDroppedFiles(QStringList paths)
     m_dropBusy = true;
     auto runner = m_dropRunner;
     auto *worker = m_dropWorker;
-    runner->loop.post([worker, paths = std::move(paths)]() mutable {
-        worker->runFiles(std::move(paths));
+    std::vector<std::string> stdPaths;
+    stdPaths.reserve(static_cast<std::size_t>(paths.size()));
+    for (const QString &p : paths) stdPaths.push_back(p.toStdString());
+    runner->loop.post([worker, stdPaths = std::move(stdPaths)]() mutable {
+        worker->runFiles(std::move(stdPaths));
     });
 }
 void ImportService::finishDrops(bool interrupted)

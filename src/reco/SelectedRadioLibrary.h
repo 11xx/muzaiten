@@ -4,10 +4,13 @@
 #include "domain/DomainCommands.h"
 #include "features/FeatureStore.h"
 
-#include <QMap>
-
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace muzaiten::projections {
 class CatalogueDelta;
@@ -21,7 +24,7 @@ using muzaiten::domain::RadioAnnotation;
 
 struct File {
     Track track;
-    QStringList foldedGenres, media;
+    std::vector<std::string> foldedGenres, media;
     bool neverRadio = false;
     bool noLearn = false;
     bool canonicalNeverRadio = false;
@@ -29,7 +32,7 @@ struct File {
     bool contentPin = false;
 };
 
-using Files = QMap<QString, File>;
+using Files = std::map<std::string, File>;
 
 struct SnapshotHandle {
     std::shared_ptr<const muzaiten::projections::CatalogueSnapshot> snapshot;
@@ -47,7 +50,7 @@ muzaiten::domain::CoreResult<SnapshotHandle> openSnapshot(
 muzaiten::domain::CoreResult<Files> read(const CoreStore &core, const Database &config,
     const CorePath *corePath = nullptr);
 muzaiten::domain::CoreResult<std::optional<File>> readFile(const CoreStore &core, const Database &config,
-    const QString &path);
+    const std::string &path);
 std::unique_ptr<FeatureStore> analysis(const FeatureStore &store, const Files &files);
 std::unique_ptr<FeatureStore> analysis(const FeatureStore &store,
     const muzaiten::projections::CatalogueSnapshot &snapshot);
@@ -62,4 +65,4 @@ bool flag(const CoreStore &core, const Track &track, RadioAnnotation key);
 RadioCandidateRow candidateRow(const File &file);
 RadioCandidateRow candidateRow(const muzaiten::projections::CatalogueSnapshot &snapshot,
     std::uint32_t index, const muzaiten::projections::CatalogueDelta *delta = nullptr);
-}
+} // namespace SelectedRadioLibrary

@@ -1,5 +1,5 @@
 #include "extensions/ExtensionArtworkWorker.h"
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "native/BinaryStream.h"
 #include "native/Crypto.h"
 #include "native/ScopeGuard.h"

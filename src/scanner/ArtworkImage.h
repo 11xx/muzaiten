@@ -1,10 +1,9 @@
 #pragma once
 
-#include <QByteArray>
-#include <QtTypes>
-
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 struct ArtworkSize {
     int width = 0;
@@ -13,17 +12,17 @@ struct ArtworkSize {
     [[nodiscard]] constexpr bool isEmpty() const noexcept { return width <= 0 || height <= 0; }
     [[nodiscard]] constexpr bool isValid() const noexcept { return width >= 0 && height >= 0; }
 
-    // Equivalent to QSize::scaled(maxW, maxH, Qt::KeepAspectRatio).
+    // Aspect-preserving fit inside maxW x maxH.
     [[nodiscard]] constexpr ArtworkSize scaledKeepingAspect(int maxW, int maxH) const noexcept
     {
         if (width <= 0 || height <= 0 || maxW <= 0 || maxH <= 0) {
             return {0, 0};
         }
-        const int64_t rw = (static_cast<int64_t>(maxH) * width + height / 2) / height;
+        const std::int64_t rw = (static_cast<std::int64_t>(maxH) * width + height / 2) / height;
         if (rw <= maxW) {
             return {static_cast<int>(rw), maxH};
         }
-        const int64_t rh = (static_cast<int64_t>(maxW) * height + width / 2) / width;
+        const std::int64_t rh = (static_cast<std::int64_t>(maxW) * height + width / 2) / width;
         return {maxW, static_cast<int>(rh)};
     }
 
@@ -33,7 +32,7 @@ struct ArtworkSize {
 // Tightly packed 8-bit RGB/RGBA image buffer usable in headless runtimes.
 // Scanlines carry no padding: byte count is width * bytesPerPixel() * height.
 struct ArtworkImage {
-    enum class Format : quint8 {
+    enum class Format : std::uint8_t {
         Empty = 0,
         Rgb888 = 1,
         Rgba8888 = 2,
@@ -42,7 +41,7 @@ struct ArtworkImage {
     int width = 0;
     int height = 0;
     Format format = Format::Empty;
-    QByteArray pixels;
+    std::vector<std::uint8_t> pixels;
 
     [[nodiscard]] constexpr int bytesPerPixel() const noexcept
     {
@@ -65,13 +64,13 @@ struct ArtworkImage {
     [[nodiscard]] bool isNull() const noexcept
     {
         const int bpp = bytesPerPixel();
-        if (width <= 0 || height <= 0 || bpp == 0 || pixels.isEmpty()) {
+        if (width <= 0 || height <= 0 || bpp == 0 || pixels.empty()) {
             return true;
         }
-        const quint64 expected = static_cast<quint64>(width)
-            * static_cast<quint64>(height)
-            * static_cast<quint64>(bpp);
-        return static_cast<quint64>(pixels.size()) != expected;
+        const std::uint64_t expected = static_cast<std::uint64_t>(width)
+            * static_cast<std::uint64_t>(height)
+            * static_cast<std::uint64_t>(bpp);
+        return static_cast<std::uint64_t>(pixels.size()) != expected;
     }
 
     [[nodiscard]] ArtworkSize size() const noexcept
@@ -79,13 +78,13 @@ struct ArtworkImage {
         return {width, height};
     }
 
-    [[nodiscard]] qsizetype stride() const noexcept
+    [[nodiscard]] std::size_t stride() const noexcept
     {
-        return static_cast<qsizetype>(width) * static_cast<qsizetype>(bytesPerPixel());
+        return static_cast<std::size_t>(width) * static_cast<std::size_t>(bytesPerPixel());
     }
 
     // Returns tightly packed straight RGBA8888 bytes for either RGB or RGBA inputs.
-    [[nodiscard]] QByteArray toRgba8888() const
+    [[nodiscard]] std::vector<std::uint8_t> toRgba8888() const
     {
         if (isNull()) {
             return {};
@@ -93,11 +92,11 @@ struct ArtworkImage {
         if (format == Format::Rgba8888) {
             return pixels;
         }
-        const qsizetype pixelCount = static_cast<qsizetype>(width) * static_cast<qsizetype>(height);
-        QByteArray rgba(pixelCount * 4, Qt::Uninitialized);
-        const auto *src = reinterpret_cast<const uchar *>(pixels.constData());
-        auto *dst = reinterpret_cast<uchar *>(rgba.data());
-        for (qsizetype i = 0; i < pixelCount; ++i) {
+        const std::size_t pixelCount = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+        std::vector<std::uint8_t> rgba(pixelCount * 4);
+        const auto *src = pixels.data();
+        auto *dst = rgba.data();
+        for (std::size_t i = 0; i < pixelCount; ++i) {
             dst[i * 4 + 0] = src[i * 3 + 0];
             dst[i * 4 + 1] = src[i * 3 + 1];
             dst[i * 4 + 2] = src[i * 3 + 2];
@@ -108,4 +107,3 @@ struct ArtworkImage {
 
     bool operator==(const ArtworkImage &) const = default;
 };
-

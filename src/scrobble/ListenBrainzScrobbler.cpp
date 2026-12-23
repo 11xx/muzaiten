@@ -1,12 +1,13 @@
 #include "scrobble/ListenBrainzScrobbler.h"
 
-#include "core/JsonQt.h"
-#include "native/EventLoop.h"
 #include "native/Crypto.h"
+#include "native/EventLoop.h"
 #include "native/Log.h"
+#include "native/Utf8.h"
 #include "scrobble/ListenBrainzUrl.h"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <string>
 #include <string_view>
@@ -16,42 +17,59 @@ constexpr int maxListensPerImport = 99;
 constexpr int maxConsecutiveSubmissionFailures = 3;
 // Minimum seconds between "playing_now" resubmissions on play/resume, to
 // prevent play-pause spam from flooding ListenBrainz with update requests.
-constexpr qint64 kPlayingNowResubmitMinSecs = 30;
+constexpr std::int64_t kPlayingNowResubmitMinSecs = 30;
 // Minimum seconds between eager "playing_now" updates for new track starts.
 // Rapid skips are coalesced so only the latest selected track is submitted.
-constexpr qint64 kTrackStartPlayingNowMinSecs = 10;
+constexpr std::int64_t kTrackStartPlayingNowMinSecs = 10;
 
-QString trackTitle(const Track &track)
+std::string trackTitle(const Track &track)
 {
-    const QString title = track.persistedDisplayFields(Track::Destination::Private).title.trimmed();
-    return title.isEmpty() ? track.filename : title;
+    std::string title = muzaiten::native::trimUnicode(
+        track.persistedDisplayFields(Track::Destination::Private).title);
+    return title.empty() ? track.filename : title;
 }
 
-QString artistName(const Track &track)
+std::string artistName(const Track &track)
 {
     const auto display = track.persistedDisplayFields(Track::Destination::Private);
-    return display.artistName.trimmed().isEmpty() ? display.albumArtistName.trimmed() : display.artistName.trimmed();
+    std::string artist = muzaiten::native::trimUnicode(display.artistName);
+    return artist.empty() ? muzaiten::native::trimUnicode(display.albumArtistName) : artist;
 }
 
-void addStringIfPresent(muzaiten::native::Json &object, std::string_view key, const QString &value)
+void addStringIfPresent(muzaiten::native::Json &object, std::string_view key, std::string_view value)
 {
-    if (!value.trimmed().isEmpty()) {
-        object[std::string(key)] = muzaiten::jsonqt::jstr(value.trimmed());
+    std::string trimmed = muzaiten::native::trimUnicode(value);
+    if (!trimmed.empty()) {
+        object[std::string(key)] = std::move(trimmed);
     }
 }
 
-void addArrayIfPresent(muzaiten::native::Json &object, std::string_view key, const QString &value)
+void addArrayIfPresent(muzaiten::native::Json &object, std::string_view key, std::string_view value)
 {
-    if (!value.trimmed().isEmpty()) {
-        object[std::string(key)] = muzaiten::native::Json::array({muzaiten::jsonqt::jstr(value.trimmed())});
+    std::string trimmed = muzaiten::native::trimUnicode(value);
+    if (!trimmed.empty()) {
+        object[std::string(key)] = muzaiten::native::Json::array({std::move(trimmed)});
     }
 }
 
-qint64 currentWallSecs() noexcept
+std::int64_t currentWallSecs() noexcept
 {
     return std::chrono::duration_cast<std::chrono::seconds>(
                std::chrono::system_clock::now().time_since_epoch())
         .count();
+}
+
+bool parsePositiveInt64(std::string_view text, std::int64_t &out) noexcept
+{
+    const std::string_view trimmed = muzaiten::native::trim(text);
+    if (trimmed.empty()) return false;
+    std::int64_t value = 0;
+    const auto [ptr, ec] = std::from_chars(trimmed.data(), trimmed.data() + trimmed.size(), value);
+    if (ec != std::errc{} || ptr != trimmed.data() + trimmed.size() || value <= 0) {
+        return false;
+    }
+    out = value;
+    return true;
 }
 
 } // namespace
@@ -89,7 +107,7 @@ void ListenBrainzScrobbler::post(muzaiten::native::EventLoop::Task fn)
     muzaiten::native::postGuarded(*m_loop, m_alive.token(), std::move(fn));
 }
 
-QString ListenBrainzScrobbler::RouteKey::digest() const
+std::string ListenBrainzScrobbler::RouteKey::digest() const
 {
     muzaiten::native::Sha256Hasher hash;
     const auto feed = [&hash](std::string_view bytes) {
@@ -99,20 +117,16 @@ QString ListenBrainzScrobbler::RouteKey::digest() const
         hash.update(bytes);
         hash.update(";");
     };
-    const auto feedQ = [&feed](const QString &value) {
-        const QByteArray utf8 = value.toUtf8();
-        feed(std::string_view(utf8.constData(), static_cast<size_t>(utf8.size())));
-    };
     feed("muzaiten.scrobble.route.v1");
     feed("listenbrainz");
-    feedQ(destinationId);
-    feedQ(apiRoot);
-    feedQ(token);
-    feedQ(historyPath);
+    feed(destinationId);
+    feed(apiRoot);
+    feed(token);
+    feed(historyPath);
     feed(deliveryPath.file.path());
-    feedQ(deliveryPath.generation);
+    feed(deliveryPath.generation);
     feed(deliveryPath.legacyBridge ? "1" : "0");
-    return QString::fromStdString(hash.finalizeHex());
+    return hash.finalizeHex();
 }
 
 ListenBrainzScrobbler::RouteKey ListenBrainzScrobbler::currentRoute() const
@@ -120,8 +134,8 @@ ListenBrainzScrobbler::RouteKey ListenBrainzScrobbler::currentRoute() const
     return {m_destinationId, m_apiRoot, m_token, m_historyPath, m_deliveryPath};
 }
 
-bool ListenBrainzScrobbler::matchesPausedRoute(const QString &destinationId, const QString &apiRoot,
-                                               const QString &trimmedToken, const StoreFile &history,
+bool ListenBrainzScrobbler::matchesPausedRoute(const std::string &destinationId, const std::string &apiRoot,
+                                               const std::string &trimmedToken, const StoreFile &history,
                                                const ScrobbleDeliveryPath &delivery) const
 {
     if (!m_inFlightListen) {
@@ -132,7 +146,7 @@ bool ListenBrainzScrobbler::matchesPausedRoute(const QString &destinationId, con
         && route.apiRoot == apiRoot
         && route.historyPath == history.path()
         && route.deliveryPath == delivery
-        && (trimmedToken.isEmpty() || route.token == trimmedToken);
+        && (trimmedToken.empty() || route.token == trimmedToken);
 }
 
 void ListenBrainzScrobbler::setSessionPermit(ScrobblePermit permit)
@@ -196,7 +210,7 @@ void ListenBrainzScrobbler::retainUnpersistedAck(const std::shared_ptr<InFlightL
     if (!m_pendingAckRetryTimer.isActive()) {
         m_pendingAckRetryTimer.start();
     }
-    submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+    submissionFailed(m_destinationId, "Could not save scrobble delivery");
 }
 
 void ListenBrainzScrobbler::retryPendingAckPersistence()
@@ -226,7 +240,7 @@ void ListenBrainzScrobbler::retryPendingAckPersistence()
 
 bool ListenBrainzScrobbler::clearDurablePendingAck()
 {
-    if (!m_destinationId.isEmpty()) {
+    if (!m_destinationId.empty()) {
         return m_history.clearPendingAck(m_destinationId);
     }
     return true;
@@ -239,7 +253,7 @@ bool ListenBrainzScrobbler::settlePersistedAck()
     }
     const auto loaded = m_history.loadPendingAck(m_destinationId);
     if (!loaded) {
-        submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+        submissionFailed(m_destinationId, "Could not save scrobble delivery");
         return false;
     }
     if (!*loaded) {
@@ -247,13 +261,13 @@ bool ListenBrainzScrobbler::settlePersistedAck()
     }
     const auto currentEpoch = m_history.queueEpoch(m_destinationId);
     if (!currentEpoch) {
-        submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+        submissionFailed(m_destinationId, "Could not save scrobble delivery");
         return false;
     }
     ScrobblePendingAck ack = **loaded;
     if (ack.isEmpty() || ack.routeDigest != currentRoute().digest() || ack.queueEpoch != *currentEpoch) {
         if (!m_history.clearPendingAck(m_destinationId)) {
-            submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+            submissionFailed(m_destinationId, "Could not save scrobble delivery");
             return false;
         }
         return true;
@@ -261,18 +275,18 @@ bool ListenBrainzScrobbler::settlePersistedAck()
     if (!canUpload()) {
         return false;
     }
-    if (!ack.acceptedIds.isEmpty()) {
+    if (!ack.acceptedIds.empty()) {
         int settledNow = 0;
-        QStringList remainingIds = ack.acceptedIds;
+        std::vector<std::string> remainingIds = ack.acceptedIds;
         if (!m_history.ensureOpen()) {
-            submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+            submissionFailed(m_destinationId, "Could not save scrobble delivery");
             return false;
         }
         const DeliverySettlement settled = m_history.settleDelivered(
             m_destinationId, ack.acceptedIds, &settledNow, &remainingIds, ack.queueEpoch);
         if (settled == DeliverySettlement::StaleEpoch) {
             if (!m_history.clearPendingAck(m_destinationId)) {
-                submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+                submissionFailed(m_destinationId, "Could not save scrobble delivery");
                 return false;
             }
             return canUpload();
@@ -283,7 +297,7 @@ bool ListenBrainzScrobbler::settlePersistedAck()
             const PendingAckWriteResult saved = m_history.savePendingAck(m_destinationId, ack);
             if (saved == PendingAckWriteResult::StaleEpoch) {
                 if (!m_history.clearPendingAck(m_destinationId)) {
-                    submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+                    submissionFailed(m_destinationId, "Could not save scrobble delivery");
                     return false;
                 }
                 return canUpload();
@@ -305,7 +319,7 @@ bool ListenBrainzScrobbler::settlePersistedAck()
                     m_pendingAckRetryTimer.start();
                 }
             }
-            submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+            submissionFailed(m_destinationId, "Could not save scrobble delivery");
             return false;
         }
         ack.settledAcceptedCount += settledNow;
@@ -313,25 +327,25 @@ bool ListenBrainzScrobbler::settlePersistedAck()
     }
     const int totalSettled = ack.settledAcceptedCount;
     if (!m_history.clearPendingAck(m_destinationId)) {
-        submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+        submissionFailed(m_destinationId, "Could not save scrobble delivery");
         return false;
     }
     if (totalSettled > 0) {
         backlogProcessed(m_destinationId, totalSettled, 0,
-                              m_history.pendingCount(m_destinationId));
+                         m_history.pendingCount(m_destinationId));
     }
     return canUpload();
 }
 
-void ListenBrainzScrobbler::applyConfiguration(ScrobblePermit permit, const QString &destinationId,
-                                               const QString &displayName, const QString &apiRoot,
-                                               bool enabled, bool uploadAllowed, const QString &token,
+void ListenBrainzScrobbler::applyConfiguration(ScrobblePermit permit, const std::string &destinationId,
+                                               const std::string &displayName, const std::string &apiRoot,
+                                               bool enabled, bool uploadAllowed, const std::string &token,
                                                const StoreFile &history, const ScrobbleDeliveryPath &delivery,
                                                bool updatePermit, bool preserveSameRouteInFlight,
                                                bool credentialPending)
 {
-    const QString trimmedToken = token.trimmed();
-    const QString historyStr = QString::fromStdString(history.path());
+    const std::string trimmedToken = muzaiten::native::trimUnicode(token);
+    const std::string &historyStr = history.path();
     const RouteKey newRoute{destinationId, apiRoot, trimmedToken, historyStr, delivery};
     const ScrobblePermit effectivePermit = updatePermit ? permit : m_sessionPermit;
     const bool activeConfig = enabled && uploadAllowed && !credentialPending
@@ -411,9 +425,9 @@ void ListenBrainzScrobbler::applyConfiguration(ScrobblePermit permit, const QStr
     uploadBacklog();
 }
 
-void ListenBrainzScrobbler::configureWithPermit(ScrobblePermit permit, const QString &destinationId,
-                                                const QString &displayName, const QString &apiRoot,
-                                                bool enabled, bool uploadAllowed, const QString &token,
+void ListenBrainzScrobbler::configureWithPermit(ScrobblePermit permit, const std::string &destinationId,
+                                                const std::string &displayName, const std::string &apiRoot,
+                                                bool enabled, bool uploadAllowed, const std::string &token,
                                                 const StoreFile &history, const ScrobbleDeliveryPath &delivery,
                                                 bool preserveSameRouteInFlight, bool credentialPending)
 {
@@ -421,9 +435,10 @@ void ListenBrainzScrobbler::configureWithPermit(ScrobblePermit permit, const QSt
                        history, delivery, /*updatePermit=*/true, preserveSameRouteInFlight, credentialPending);
 }
 
-void ListenBrainzScrobbler::configure(const QString &destinationId, const QString &displayName,
-                                      const QString &apiRoot, bool enabled, bool uploadAllowed,
-                                      const QString &token, const StoreFile &history, const ScrobbleDeliveryPath &delivery)
+void ListenBrainzScrobbler::configure(const std::string &destinationId, const std::string &displayName,
+                                      const std::string &apiRoot, bool enabled, bool uploadAllowed,
+                                      const std::string &token, const StoreFile &history,
+                                      const ScrobbleDeliveryPath &delivery)
 {
     applyConfiguration(m_sessionPermit, destinationId, displayName, apiRoot, enabled, uploadAllowed, token,
                        history, delivery, /*updatePermit=*/false, /*preserveSameRouteInFlight=*/true,
@@ -438,9 +453,9 @@ void ListenBrainzScrobbler::trackStarted(const Track &track)
     submitPlayingNowForTrackStart(track);
 }
 
-void ListenBrainzScrobbler::resumeTrack(const Track &track, qint64 elapsedMs, bool playing)
+void ListenBrainzScrobbler::resumeTrack(const Track &track, std::int64_t elapsedMs, bool playing)
 {
-    Q_UNUSED(elapsedMs);
+    (void)elapsedMs;
     adoptCurrentTrack(track, playing);
 }
 
@@ -475,7 +490,7 @@ void ListenBrainzScrobbler::resendNowPlaying()
     }
     // Rate-limit to avoid flooding ListenBrainz when the user rapidly toggles
     // play/pause or the offline switch.
-    const qint64 now = currentWallSecs();
+    const std::int64_t now = currentWallSecs();
     if (now - m_lastPlayingNowSecs >= kPlayingNowResubmitMinSecs) {
         submitPlayingNow(m_currentTrack);
     }
@@ -502,7 +517,7 @@ void ListenBrainzScrobbler::uploadBacklog()
 
     using muzaiten::native::Json;
     Json listens = Json::array();
-    QStringList submittedIds;
+    std::vector<std::string> submittedIds;
     ScrobbleQueueEpoch submittedEpoch;
     int staleRetries = 0;
     while (listens.empty()) {
@@ -510,15 +525,15 @@ void ListenBrainzScrobbler::uploadBacklog()
             return;
         }
         const auto batchRead = m_history.readUnsentBatch(m_destinationId, maxListensPerImport);
-        if (!batchRead || batchRead->rows.isEmpty() || !canUpload()) {
+        if (!batchRead || batchRead->rows.empty() || !canUpload()) {
             return;
         }
         submittedEpoch = batchRead->epoch;
-        const QList<ScrobbleDeliveryStore::Listen> &rows = batchRead->rows;
+        const auto &rows = batchRead->rows;
         // Rows the service can never accept (no artist/title) are marked sent
         // up front; left unsent at the head of the queue they would block
         // every valid listen behind them forever.
-        QStringList skippedIds;
+        std::vector<std::string> skippedIds;
         for (const ScrobbleDeliveryStore::Listen &row : rows) {
             if (!hasMinimumMetadata(row.track, /*warn=*/false)) {
                 skippedIds.push_back(row.id);
@@ -527,7 +542,7 @@ void ListenBrainzScrobbler::uploadBacklog()
             listens.push_back(listenObject(row.track, row.listenedAtSecs));
             submittedIds.push_back(row.id);
         }
-        if (!skippedIds.isEmpty()) {
+        if (!skippedIds.empty()) {
             int skippedSettled = 0;
             const auto skippedOutcome = m_history.settleDelivered(
                 m_destinationId, skippedIds, &skippedSettled, nullptr, submittedEpoch);
@@ -559,7 +574,7 @@ void ListenBrainzScrobbler::uploadBacklog()
                 continue;
             }
         }
-        if (skippedIds.isEmpty() && listens.empty()) {
+        if (skippedIds.empty() && listens.empty()) {
             return;
         }
     }
@@ -574,17 +589,18 @@ void ListenBrainzScrobbler::uploadBacklog()
     submitPayload(body, SubmissionKind::Listen, submittedIds, submittedEpoch);
 }
 
-void ListenBrainzScrobbler::validateToken(const QString &destinationId, quint64 requestId, const QString &apiRoot,
-                                          const QString &token, ScrobblePermit permit)
+void ListenBrainzScrobbler::validateToken(const std::string &destinationId, std::uint64_t requestId,
+                                          const std::string &apiRoot, const std::string &token,
+                                          ScrobblePermit permit)
 {
     if (!scrobbleCurrent(permit)) return;
     muzaiten::native::HttpRequest request;
     request.method = "GET";
-    request.url = ListenBrainzUrl::validateTokenUrl(apiRoot).toStdString();
+    request.url = ListenBrainzUrl::validateTokenUrl(apiRoot);
     request.timeout = std::chrono::milliseconds(30000);
     request.redirectPolicy = muzaiten::native::RedirectPolicy::SameOrigin;
     request.headers.push_back({"Accept", "application/json"});
-    request.headers.push_back({"Authorization", "Token " + token.trimmed().toStdString()});
+    request.headers.push_back({"Authorization", "Token " + muzaiten::native::trimUnicode(token)});
     request.beforeStart = [permit]() { return scrobbleCurrent(permit); };
 
     muzaiten::native::HttpClient::RequestId httpReqId = 0;
@@ -604,11 +620,13 @@ void ListenBrainzScrobbler::validateToken(const QString &destinationId, quint64 
                                 reinterpret_cast<const char *>(resp.body.data()), resp.body.size()));
                         const muzaiten::native::Json body = (parsed && parsed->is_object())
                             ? *parsed : muzaiten::native::Json::object();
-                        const QString errCode = resp.timedOut
-                            ? QStringLiteral("timeout")
-                            : QString::number(resp.curlErrorCode);
+                        const std::string errCode = resp.timedOut
+                            ? std::string("timeout")
+                            : std::to_string(resp.curlErrorCode);
                         auto result = testResult(status, errCode, body);
-                        if (result.userName.contains(token)) result.userName.clear();
+                        if (!token.empty() && result.userName.find(token) != std::string::npos) {
+                            result.userName.clear();
+                        }
                         tokenValidated(destinationId, requestId, result);
                     });
             });
@@ -616,18 +634,19 @@ void ListenBrainzScrobbler::validateToken(const QString &destinationId, quint64 
     if (httpReqId == 0) return;
 }
 
-ScrobbleTestResult ListenBrainzScrobbler::testResult(int status, const QString &errorString, const muzaiten::native::Json &body)
+ScrobbleTestResult ListenBrainzScrobbler::testResult(int status, const std::string &errorString,
+                                                     const muzaiten::native::Json &body)
 {
     ScrobbleTestResult result;
     // No HTTP status means no answer: the connection failed, timed out, or was
     // closed before the service said anything. The token was never judged.
     if (status <= 0) {
-        result.error = QStringLiteral("Could not reach the server: %1").arg(errorString);
+        result.error = "Could not reach the server: " + errorString;
         return result;
     }
     if (status == 200 && muzaiten::native::getBool(body, "valid", false)) {
         result.outcome = ScrobbleTestResult::Outcome::Accepted;
-        result.userName = muzaiten::jsonqt::qstr(body, "user_name");
+        result.userName = muzaiten::native::getString(body, "user_name");
         return result;
     }
     if (status == 200 || status == 401 || status == 403) {
@@ -636,7 +655,7 @@ ScrobbleTestResult ListenBrainzScrobbler::testResult(int status, const QString &
     }
     // The service answered, but not about the token: a 500 or a proxy's error
     // page says nothing about the credentials either.
-    result.error = QStringLiteral("The server answered %1.").arg(status);
+    result.error = "The server answered " + std::to_string(status) + ".";
     return result;
 }
 
@@ -660,7 +679,7 @@ void ListenBrainzScrobbler::submitPlayingNow(const Track &track)
 
 void ListenBrainzScrobbler::submitPlayingNowForTrackStart(const Track &track)
 {
-    const qint64 now = currentWallSecs();
+    const std::int64_t now = currentWallSecs();
     if (m_lastPlayingNowSecs == 0 || now - m_lastPlayingNowSecs >= kTrackStartPlayingNowMinSecs) {
         m_hasPendingTrackStartPlayingNow = false;
         m_trackStartPlayingNowTimer.stop();
@@ -670,7 +689,8 @@ void ListenBrainzScrobbler::submitPlayingNowForTrackStart(const Track &track)
 
     m_pendingTrackStartPlayingNow = track;
     m_hasPendingTrackStartPlayingNow = true;
-    const qint64 delayMs = std::max<qint64>(1, (kTrackStartPlayingNowMinSecs - (now - m_lastPlayingNowSecs)) * 1000);
+    const std::int64_t delayMs = std::max<std::int64_t>(
+        1, (kTrackStartPlayingNowMinSecs - (now - m_lastPlayingNowSecs)) * 1000);
     m_trackStartPlayingNowTimer.start(static_cast<int>(delayMs));
 }
 
@@ -689,21 +709,22 @@ void ListenBrainzScrobbler::submitPendingTrackStartPlayingNow()
     submitPlayingNow(track);
 }
 
-bool ListenBrainzScrobbler::submitPayload(const muzaiten::native::Json &payload, SubmissionKind kind, const QStringList &submittedIds,
+bool ListenBrainzScrobbler::submitPayload(const muzaiten::native::Json &payload, SubmissionKind kind,
+                                          const std::vector<std::string> &submittedIds,
                                           ScrobbleQueueEpoch submittedEpoch)
 {
-    const QByteArray body = muzaiten::jsonqt::toJsonBytes(payload);
+    const std::string body = muzaiten::native::dumpJson(payload);
 
     muzaiten::native::HttpRequest request;
     request.method = "POST";
-    request.url = ListenBrainzUrl::submitListensUrl(m_apiRoot).toStdString();
+    request.url = ListenBrainzUrl::submitListensUrl(m_apiRoot);
     request.timeout = std::chrono::milliseconds(30000);
     request.redirectPolicy = muzaiten::native::RedirectPolicy::SameOrigin;
     request.headers.push_back({"Content-Type", "application/json"});
     request.headers.push_back({"Accept", "application/json"});
-    request.headers.push_back({"Authorization", "Token " + m_token.toStdString()});
-    if (!body.isEmpty()) {
-        const auto *bytes = reinterpret_cast<const uint8_t *>(body.constData());
+    request.headers.push_back({"Authorization", "Token " + m_token});
+    if (!body.empty()) {
+        const auto *bytes = reinterpret_cast<const uint8_t *>(body.data());
         request.body.assign(bytes, bytes + body.size());
     }
 
@@ -746,11 +767,8 @@ bool ListenBrainzScrobbler::submitPayload(const muzaiten::native::Json &payload,
                             outcome.transportOk = resp.transportOk();
                             outcome.transportErrorCode = resp.curlErrorCode;
                             if (const auto resetHeader = resp.header("X-RateLimit-Reset-In")) {
-                                bool parsedResetIn = false;
-                                const qint64 resetInSecs = QString::fromLatin1(
-                                    resetHeader->data(), static_cast<qsizetype>(resetHeader->size()))
-                                    .trimmed().toLongLong(&parsedResetIn);
-                                if (parsedResetIn && resetInSecs > 0) {
+                                std::int64_t resetInSecs = 0;
+                                if (parsePositiveInt64(*resetHeader, resetInSecs)) {
                                     outcome.hasRateLimitResetIn = true;
                                     outcome.rateLimitResetInSecs = resetInSecs;
                                 }
@@ -785,7 +803,7 @@ bool ListenBrainzScrobbler::submitPayload(const muzaiten::native::Json &payload,
     return dispatched;
 }
 
-muzaiten::native::Json ListenBrainzScrobbler::listenObject(const Track &track, qint64 listenedAt) const
+muzaiten::native::Json ListenBrainzScrobbler::listenObject(const Track &track, std::int64_t listenedAt) const
 {
     return muzaiten::native::Json{
         {"listened_at", listenedAt},
@@ -797,8 +815,8 @@ muzaiten::native::Json ListenBrainzScrobbler::metadataObject(const Track &track)
 {
     const auto display = track.persistedDisplayFields(Track::Destination::Private);
     muzaiten::native::Json metadata{
-        {"artist_name", muzaiten::jsonqt::jstr(artistName(track))},
-        {"track_name", muzaiten::jsonqt::jstr(trackTitle(track))},
+        {"artist_name", artistName(track)},
+        {"track_name", trackTitle(track)},
     };
     addStringIfPresent(metadata, "release_name", display.albumTitle);
     metadata["additional_info"] = additionalInfoObject(track);
@@ -809,8 +827,8 @@ muzaiten::native::Json ListenBrainzScrobbler::additionalInfoObject(const Track &
 {
     const auto display = track.persistedDisplayFields(Track::Destination::Private);
     muzaiten::native::Json additionalInfo = muzaiten::native::Json::object();
-    if (!display.artistName.trimmed().isEmpty()) {
-        additionalInfo["artist_names"] = muzaiten::native::Json::array({muzaiten::jsonqt::jstr(display.artistName.trimmed())});
+    if (std::string trimmedArtist = muzaiten::native::trimUnicode(display.artistName); !trimmedArtist.empty()) {
+        additionalInfo["artist_names"] = muzaiten::native::Json::array({std::move(trimmedArtist)});
     }
     addArrayIfPresent(additionalInfo, "artist_mbids", track.musicBrainz.artistId);
     addStringIfPresent(additionalInfo, "release_mbid", track.musicBrainz.releaseId);
@@ -831,10 +849,10 @@ muzaiten::native::Json ListenBrainzScrobbler::additionalInfoObject(const Track &
 
 bool ListenBrainzScrobbler::hasMinimumMetadata(const Track &track, bool warn) const
 {
-    const bool ok = !trackTitle(track).isEmpty() && !artistName(track).isEmpty();
+    const bool ok = !trackTitle(track).empty() && !artistName(track).empty();
     if (!ok && warn) {
         muzaiten::native::logWarn("muzaiten.listenbrainz",
-            m_displayName.toStdString() + " cannot submit track without title and artist " + track.path.toStdString());
+            m_displayName + " cannot submit track without title and artist " + track.path);
     }
     return ok;
 }
@@ -843,7 +861,7 @@ bool ListenBrainzScrobbler::canUpload() const
 {
     // Without a resolved API root there is nowhere to send, so an unconfigured
     // destination is inert rather than falling back to some default server.
-    return scrobbleCurrent(m_sessionPermit) && m_enabled && m_uploadAllowed && !m_token.isEmpty() && !m_apiRoot.isEmpty();
+    return scrobbleCurrent(m_sessionPermit) && m_enabled && m_uploadAllowed && !m_token.empty() && !m_apiRoot.empty();
 }
 
 void ListenBrainzScrobbler::settleCompletedListen()
@@ -854,35 +872,35 @@ void ListenBrainzScrobbler::settleCompletedListen()
     }
     auto &outcome = *inFlight->completed;
     const int status = outcome.status;
-    const QString errorString = outcome.transportOk
-        ? QStringLiteral("0")
-        : QString::number(outcome.transportErrorCode);
+    const std::string errorString = outcome.transportOk
+        ? std::string("0")
+        : std::to_string(outcome.transportErrorCode);
     const bool ok = outcome.transportOk && status >= 200 && status < 300;
     if (!ok) {
         const bool hasRateLimitResetIn = outcome.hasRateLimitResetIn;
-        const qint64 rateLimitResetInSecs = outcome.rateLimitResetInSecs;
+        const std::int64_t rateLimitResetInSecs = outcome.rateLimitResetInSecs;
         if (m_inFlightListen == inFlight) {
             m_inFlightListen.reset();
         }
-        const QString statusText = status > 0 ? QString::number(status) : QStringLiteral("network");
-        const QString message = QStringLiteral("%1 submission failed (%2): %3").arg(m_displayName, statusText, errorString);
-        muzaiten::native::logWarn("muzaiten.listenbrainz", message.toStdString());
+        const std::string statusText = status > 0 ? std::to_string(status) : std::string("network");
+        const std::string message = m_displayName + " submission failed (" + statusText + "): " + errorString;
+        muzaiten::native::logWarn("muzaiten.listenbrainz", message);
         if (status == 401 || status == 403) {
-            disableScrobbling(QStringLiteral("%1 rejected its token. Scrobbling to it has been disabled.").arg(m_displayName));
+            disableScrobbling(m_displayName + " rejected its token. Scrobbling to it has been disabled.");
             return;
         }
         if (status == 429) {
             m_retryTimer.start(hasRateLimitResetIn
-                ? static_cast<int>((std::min<qint64>(rateLimitResetInSecs, 86400) + 1) * 1000) : 60000);
+                ? static_cast<int>((std::min<std::int64_t>(rateLimitResetInSecs, 86400) + 1) * 1000) : 60000);
             return;
         }
         submissionFailed(m_destinationId, message);
         if (status >= 400 && status < 500) {
             ++m_consecutiveFailures;
             if (m_consecutiveFailures >= maxConsecutiveSubmissionFailures) {
-                disableScrobbling(QStringLiteral("%1 submissions failed %2 times. Scrobbling to it has been disabled.")
-                                      .arg(m_displayName)
-                                      .arg(maxConsecutiveSubmissionFailures));
+                disableScrobbling(m_displayName + " submissions failed "
+                                  + std::to_string(maxConsecutiveSubmissionFailures)
+                                  + " times. Scrobbling to it has been disabled.");
             }
         }
         return;
@@ -892,10 +910,10 @@ void ListenBrainzScrobbler::settleCompletedListen()
     if (m_enabled && m_retryTimer.interval() != 60000) {
         m_retryTimer.start(60000);
     }
-    if (!outcome.submittedIds.isEmpty() || outcome.settledCount > 0) {
-        if (!outcome.submittedIds.isEmpty()) {
+    if (!outcome.submittedIds.empty() || outcome.settledCount > 0) {
+        if (!outcome.submittedIds.empty()) {
             int settledNow = 0;
-            QStringList remainingIds = outcome.submittedIds;
+            std::vector<std::string> remainingIds = outcome.submittedIds;
             const DeliverySettlement settled = m_history.ensureOpen()
                 ? m_history.settleDelivered(m_destinationId, outcome.submittedIds, &settledNow,
                                             &remainingIds, inFlight->queueEpoch)
@@ -925,7 +943,7 @@ void ListenBrainzScrobbler::settleCompletedListen()
                 if (!inFlight->ackPersisted && !m_pendingAckRetryTimer.isActive()) {
                     m_pendingAckRetryTimer.start();
                 }
-                submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+                submissionFailed(m_destinationId, "Could not save scrobble delivery");
                 return;
             }
             outcome.settledCount += settledNow;
@@ -934,7 +952,7 @@ void ListenBrainzScrobbler::settleCompletedListen()
         const int totalSettled = outcome.settledCount;
         m_pendingAckRetryTimer.stop();
         if (!clearDurablePendingAck()) {
-            submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+            submissionFailed(m_destinationId, "Could not save scrobble delivery");
             return;
         }
         if (m_inFlightListen == inFlight) {
@@ -942,7 +960,7 @@ void ListenBrainzScrobbler::settleCompletedListen()
         }
         if (totalSettled > 0) {
             backlogProcessed(m_destinationId, totalSettled, 0,
-                                  m_history.pendingCount(m_destinationId));
+                             m_history.pendingCount(m_destinationId));
         }
         // Keep draining until the backlog is empty.
         uploadBacklog();
@@ -950,7 +968,7 @@ void ListenBrainzScrobbler::settleCompletedListen()
     }
     m_pendingAckRetryTimer.stop();
     if (!clearDurablePendingAck()) {
-        submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+        submissionFailed(m_destinationId, "Could not save scrobble delivery");
         return;
     }
     if (m_inFlightListen == inFlight) {
@@ -959,36 +977,34 @@ void ListenBrainzScrobbler::settleCompletedListen()
 }
 
 void ListenBrainzScrobbler::handleSubmissionFinished(const muzaiten::native::HttpResponse &response,
-                                                     SubmissionKind kind, QStringList submittedIds)
+                                                     SubmissionKind kind, std::vector<std::string> submittedIds)
 {
     const int status = response.statusCode;
-    const QString errorString = response.timedOut
-        ? QStringLiteral("timeout")
-        : QString::number(response.curlErrorCode);
+    const std::string errorString = response.timedOut
+        ? std::string("timeout")
+        : std::to_string(response.curlErrorCode);
     if (kind == SubmissionKind::Listen) {
         m_listenSubmissionInFlight = false;
     }
     const bool ok = response.transportOk() && status >= 200 && status < 300;
     if (!ok) {
-        const QString statusText = status > 0 ? QString::number(status) : QStringLiteral("network");
-        const QString message = QStringLiteral("%1 submission failed (%2): %3").arg(m_displayName, statusText, errorString);
-        muzaiten::native::logWarn("muzaiten.listenbrainz", message.toStdString());
+        const std::string statusText = status > 0 ? std::to_string(status) : std::string("network");
+        const std::string message = m_displayName + " submission failed (" + statusText + "): " + errorString;
+        muzaiten::native::logWarn("muzaiten.listenbrainz", message);
         if (status == 401 || status == 403) {
-            disableScrobbling(QStringLiteral("%1 rejected its token. Scrobbling to it has been disabled.").arg(m_displayName));
+            disableScrobbling(m_displayName + " rejected its token. Scrobbling to it has been disabled.");
             return;
         }
         if (status == 429) {
             // Rate limited: back off for the window the server reports
             // (X-RateLimit-Reset-In, seconds) and don't count it as a failure.
+            std::int64_t resetInSecs = 0;
             bool parsedResetIn = false;
-            qint64 resetInSecs = 0;
             if (const auto resetHeader = response.header("X-RateLimit-Reset-In")) {
-                resetInSecs = QString::fromLatin1(
-                    resetHeader->data(), static_cast<qsizetype>(resetHeader->size()))
-                    .trimmed().toLongLong(&parsedResetIn);
+                parsedResetIn = parsePositiveInt64(*resetHeader, resetInSecs);
             }
-            m_retryTimer.start(parsedResetIn && resetInSecs > 0
-                ? static_cast<int>((std::min<qint64>(resetInSecs, 86400) + 1) * 1000) : 60000);
+            m_retryTimer.start(parsedResetIn
+                ? static_cast<int>((std::min<std::int64_t>(resetInSecs, 86400) + 1) * 1000) : 60000);
             return;
         }
         submissionFailed(m_destinationId, message);
@@ -1004,9 +1020,9 @@ void ListenBrainzScrobbler::handleSubmissionFinished(const muzaiten::native::Htt
         if (kind == SubmissionKind::Listen && status >= 400 && status < 500) {
             ++m_consecutiveFailures;
             if (m_consecutiveFailures >= maxConsecutiveSubmissionFailures) {
-                disableScrobbling(QStringLiteral("%1 submissions failed %2 times. Scrobbling to it has been disabled.")
-                                      .arg(m_displayName)
-                                      .arg(maxConsecutiveSubmissionFailures));
+                disableScrobbling(m_displayName + " submissions failed "
+                                  + std::to_string(maxConsecutiveSubmissionFailures)
+                                  + " times. Scrobbling to it has been disabled.");
             }
         }
         return;
@@ -1016,10 +1032,10 @@ void ListenBrainzScrobbler::handleSubmissionFinished(const muzaiten::native::Htt
     if (m_enabled && m_retryTimer.interval() != 60000) {
         m_retryTimer.start(60000);
     }
-    if (kind == SubmissionKind::Listen && !submittedIds.isEmpty() && m_history.isOpen()) {
+    if (kind == SubmissionKind::Listen && !submittedIds.empty() && m_history.isOpen()) {
         int settledCount = 0;
         if (m_history.settleDelivered(m_destinationId, submittedIds, &settledCount) == DeliverySettlement::Failed) {
-            submissionFailed(m_destinationId, QStringLiteral("Could not save scrobble delivery"));
+            submissionFailed(m_destinationId, "Could not save scrobble delivery");
             return;
         }
         if (settledCount > 0) {
@@ -1030,7 +1046,7 @@ void ListenBrainzScrobbler::handleSubmissionFinished(const muzaiten::native::Htt
     }
 }
 
-void ListenBrainzScrobbler::disableScrobbling(const QString &message)
+void ListenBrainzScrobbler::disableScrobbling(const std::string &message)
 {
     m_enabled = false;
     m_retryTimer.stop();

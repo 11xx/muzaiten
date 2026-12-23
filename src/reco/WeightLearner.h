@@ -2,16 +2,16 @@
 
 #include "reco/TrackScorer.h"
 
-#include <QByteArray>
-#include <QHash>
-#include <QString>
-#include <QVector>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
 
 namespace WeightLearner {
 
 struct ComponentSpec {
-    QString componentName;
-    QString weightKey;
+    std::string componentName;
+    std::string weightKey;
     double defaultWeight = 0.0;
 };
 
@@ -20,7 +20,7 @@ struct ComponentSpec {
 // rejection inferred without a play), 0.0 leaves the fit untouched. Sample
 // and positive-label thresholds count samples regardless of weight.
 struct Sample {
-    QHash<QString, double> features;
+    std::unordered_map<std::string, double> features;
     bool earlySkip = false;
     double weight = 1.0;
 };
@@ -34,8 +34,8 @@ struct Options {
 };
 
 struct ComponentResult {
-    QString componentName;
-    QString weightKey;
+    std::string componentName;
+    std::string weightKey;
     double coefficient = 0.0;
     double multiplier = 1.0;
     double defaultWeight = 0.0;
@@ -45,16 +45,16 @@ struct ComponentResult {
 
 struct Result {
     bool ok = false;
-    QString error;
+    std::string error;
     int sampleCount = 0;
     int positiveLabels = 0;
-    QVector<ComponentResult> components;
+    std::vector<ComponentResult> components;
     TrackScorer::Weights suggestedWeights;
-    QByteArray suggestedWeightsJson;
+    std::string suggestedWeightsJson;
 };
 
-QVector<ComponentSpec> componentSpecs();
-bool componentWeight(const TrackScorer::Weights &weights, const QString &componentName, double *weight);
-Result learn(const QVector<Sample> &samples, Options options = {});
+std::vector<ComponentSpec> componentSpecs();
+bool componentWeight(const TrackScorer::Weights &weights, std::string_view componentName, double *weight);
+Result learn(const std::vector<Sample> &samples, Options options = {});
 
 } // namespace WeightLearner

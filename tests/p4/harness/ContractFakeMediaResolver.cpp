@@ -11,7 +11,7 @@ Async::RequestId ContractFakeMediaResolver::resolve(const Track &track, ResolveP
 
 Async::RequestId ContractFakeMediaResolver::resolve(const Track &track, ResolvePurpose purpose,
                                                     const QualityPolicy &policy, Done done,
-                                                    quint64 timingAttempt)
+                                                    std::uint64_t timingAttempt)
 {
     const Async::RequestId id = ++m_nextRequestId;
     resolveRequests.push_back({id, track, purpose, policy, timingAttempt, std::move(done), false});
@@ -56,18 +56,18 @@ Async::RequestId ContractFakeMediaResolver::checkLease(const MediaLease &lease, 
 
 void ContractFakeMediaResolver::releaseLease(const MediaLease &lease)
 {
-    activeLeases.remove(lease.leaseId);
+    activeLeases.remove(QString::fromStdString(lease.leaseId));
     releasedLeases.push_back(lease);
 }
 
-std::optional<quint64> ContractFakeMediaResolver::beginRead(const PlayableSource &, bool)
+std::optional<std::uint64_t> ContractFakeMediaResolver::beginRead(const PlayableSource &, bool)
 {
-    const quint64 token = ++m_nextReservation;
+    const std::uint64_t token = ++m_nextReservation;
     activeReadReservations.insert(token);
     return token;
 }
 
-void ContractFakeMediaResolver::endRead(const QString &, quint64 reservation)
+void ContractFakeMediaResolver::endRead(const std::string &, std::uint64_t reservation)
 {
     activeReadReservations.remove(reservation);
 }
@@ -80,7 +80,7 @@ void ContractFakeMediaResolver::setLeaseInvalidatedCallback(LeaseInvalidated cal
 std::optional<ServiceRouteResult> ContractFakeMediaResolver::trackRoute(
     const Track &track, ServiceRoutingTable::TrackUse) const
 {
-    if (const auto it = m_routesByPath.constFind(track.path); it != m_routesByPath.cend()) {
+    if (const auto it = m_routesByPath.constFind(QString::fromStdString(track.path)); it != m_routesByPath.cend()) {
         return it.value();
     }
     if (const auto ref = MediaRef::fromUri(track.path)) {
@@ -88,42 +88,43 @@ std::optional<ServiceRouteResult> ContractFakeMediaResolver::trackRoute(
         routed.status = ServiceRouteResult::Status::Routed;
         routed.uri = track.path;
         routed.extensionId = ref->extensionId;
-        routed.connectionId = track.extensionConnectionId.isEmpty()
-            ? QStringLiteral("conn-1") : track.extensionConnectionId;
+        routed.connectionId = track.extensionConnectionId.empty()
+            ? std::string("conn-1") : track.extensionConnectionId;
         return routed;
     }
     return std::nullopt;
 }
 
-QString ContractFakeMediaResolver::playbackWaitReason(const Track &track, const ServiceRouteResult &) const
+std::string ContractFakeMediaResolver::playbackWaitReason(const Track &track, const ServiceRouteResult &) const
 {
-    return m_waitReasonsByPath.value(track.path);
+    return m_waitReasonsByPath.value(QString::fromStdString(track.path)).toStdString();
 }
 
 PlayableSource ContractFakeMediaResolver::makeSourceFor(const Track &track, qint64 expiresAtMs,
                                                         const QString &extensionId,
                                                         const QString &connectionId)
 {
-    const quint64 leaseNum = ++m_nextLeaseNumber;
-    QString ext = extensionId;
+    const std::uint64_t leaseNum = ++m_nextLeaseNumber;
+    std::string ext = extensionId.toStdString();
     if (const auto ref = MediaRef::fromUri(track.path)) {
         ext = ref->extensionId;
     }
+    const std::string connStd = connectionId.toStdString();
     PlayableSource src;
-    src.url = QStringLiteral("https://example.invalid/stream/%1").arg(leaseNum);
+    src.url = "https://example.invalid/stream/" + std::to_string(leaseNum);
     src.expiresAtMs = expiresAtMs;
     src.local = false;
     src.extensionId = ext;
-    src.connectionId = connectionId;
+    src.connectionId = connStd;
     src.connectionGeneration = 1;
     src.processGeneration = 1;
     src.mediaPath = track.path;
     src.queueOccurrenceId = track.queueOccurrenceId;
     src.lease = MediaLease{
         ext,
-        QStringLiteral("lease-%1").arg(leaseNum),
+        "lease-" + std::to_string(leaseNum),
         track.queueOccurrenceId,
-        connectionId,
+        connStd,
         1,
         1,
         expiresAtMs,
@@ -142,7 +143,7 @@ bool ContractFakeMediaResolver::completeResolve(Async::RequestId id,
         PlayableSource resolved = source ? std::move(*source) : makeSourceFor(req.track, expiresAtMs);
         resolved.requestedRendition = req.policy.requested;
         if (resolved.lease.valid()) {
-            activeLeases.insert(resolved.lease.leaseId, resolved.lease);
+            activeLeases.insert(QString::fromStdString(resolved.lease.leaseId), resolved.lease);
         }
         Async::Result<PlayableSource> res;
         res.request = id;
@@ -178,7 +179,7 @@ bool ContractFakeMediaResolver::completeAdmission(int index, bool ok, const QStr
     }
     admissionRequests[index].completed = true;
     auto done = std::move(admissionRequests[index].done);
-    if (done) done(ok, error);
+    if (done) done(ok, error.toStdString());
     return true;
 }
 
@@ -193,7 +194,7 @@ bool ContractFakeMediaResolver::completeLeaseCheck(Async::RequestId id, bool ok,
         if (ok) {
             res.value = LeaseCheckResult{expiresAtMs};
         } else {
-            res.error = {QStringLiteral("lease_expired"), QStringLiteral("Lease expired")};
+            res.error = {"lease_expired", "Lease expired"};
         }
         auto done = std::move(req.done);
         if (done) done(std::move(res));
@@ -206,7 +207,8 @@ void ContractFakeMediaResolver::fireLeaseInvalidated(const QString &extensionId,
                                                      const QString &leaseId, const QString &reason)
 {
     if (m_leaseInvalidated) {
-        m_leaseInvalidated(extensionId, connectionId, leaseId, reason);
+        m_leaseInvalidated(extensionId.toStdString(), connectionId.toStdString(),
+                           leaseId.toStdString(), reason.toStdString());
     }
 }
 

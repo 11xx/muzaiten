@@ -61,12 +61,12 @@ void FeatureStoreLockTest::directoryAndFileAliasesShareOneIdentity()
     QVERIFY(makeSymlink(base + QStringLiteral("/real"), base + QStringLiteral("/alias")));
     QVERIFY(makeSymlink(QStringLiteral("../real/features.sqlite"), base + QStringLiteral("/other/features.sqlite")));
 
-    const QString canonical = base + QStringLiteral("/real/features.sqlite");
+    const std::string canonical = (base + QStringLiteral("/real/features.sqlite")).toStdString();
     QCOMPARE(FeatureStoreLock::identity(canonical), canonical);
-    QCOMPARE(FeatureStoreLock::identity(base + QStringLiteral("/alias/features.sqlite")), canonical);
-    QCOMPARE(FeatureStoreLock::identity(base + QStringLiteral("/other/features.sqlite")), canonical);
-    QCOMPARE(FeatureStoreLock::lockPath(base + QStringLiteral("/other/features.sqlite")),
-             canonical + QStringLiteral(".lock"));
+    QCOMPARE(FeatureStoreLock::identity((base + QStringLiteral("/alias/features.sqlite")).toStdString()), canonical);
+    QCOMPARE(FeatureStoreLock::identity((base + QStringLiteral("/other/features.sqlite")).toStdString()), canonical);
+    QCOMPARE(FeatureStoreLock::lockPath((base + QStringLiteral("/other/features.sqlite")).toStdString()),
+             canonical + ".lock");
 }
 
 void FeatureStoreLockTest::absentStoreThroughAliasedDirectoryKeepsCanonicalSpelling()
@@ -78,8 +78,8 @@ void FeatureStoreLockTest::absentStoreThroughAliasedDirectoryKeepsCanonicalSpell
     QVERIFY(makeSymlink(base + QStringLiteral("/real"), base + QStringLiteral("/alias")));
 
     // The subdirectory and the store are both absent; identity must not create either.
-    const QString expected = base + QStringLiteral("/real/fresh/features.sqlite");
-    QCOMPARE(FeatureStoreLock::identity(base + QStringLiteral("/alias/fresh/features.sqlite")), expected);
+    const std::string expected = (base + QStringLiteral("/real/fresh/features.sqlite")).toStdString();
+    QCOMPARE(FeatureStoreLock::identity((base + QStringLiteral("/alias/fresh/features.sqlite")).toStdString()), expected);
     QVERIFY(!QFileInfo::exists(base + QStringLiteral("/real/fresh")));
 }
 
@@ -95,8 +95,8 @@ void FeatureStoreLockTest::danglingSymlinkChainResolvesToTarget()
 
     const QString expected = base + QStringLiteral("/real/absent.sqlite");
     QVERIFY(!QFileInfo::exists(expected));
-    QCOMPARE(FeatureStoreLock::identity(base + QStringLiteral("/other/absent-link.sqlite")), expected);
-    QCOMPARE(FeatureStoreLock::identity(base + QStringLiteral("/other/second-link.sqlite")), expected);
+    QCOMPARE(FeatureStoreLock::identity((base + QStringLiteral("/other/absent-link.sqlite")).toStdString()), expected.toStdString());
+    QCOMPARE(FeatureStoreLock::identity((base + QStringLiteral("/other/second-link.sqlite")).toStdString()), expected.toStdString());
 }
 
 void FeatureStoreLockTest::relativeSpellingMatchesAbsolute()
@@ -110,12 +110,12 @@ void FeatureStoreLockTest::relativeSpellingMatchesAbsolute()
 
     const QString previous = QDir::currentPath();
     QVERIFY(QDir::setCurrent(base + QStringLiteral("/real")));
-    const QString fromReal = FeatureStoreLock::identity(QStringLiteral("features.sqlite"));
+    const std::string fromReal = FeatureStoreLock::identity("features.sqlite");
     QVERIFY(QDir::setCurrent(base + QStringLiteral("/other")));
-    const QString fromOther = FeatureStoreLock::identity(QStringLiteral("../real/features.sqlite"));
+    const std::string fromOther = FeatureStoreLock::identity("../real/features.sqlite");
     QVERIFY(QDir::setCurrent(previous));
 
-    const QString canonical = base + QStringLiteral("/real/features.sqlite");
+    const std::string canonical = (base + QStringLiteral("/real/features.sqlite")).toStdString();
     QCOMPARE(fromReal, canonical);
     QCOMPARE(fromOther, canonical);
 }
@@ -128,13 +128,13 @@ void FeatureStoreLockTest::prepareDirectoryCreatesAbsentParentsThroughAliases()
     QVERIFY(QDir().mkpath(base + QStringLiteral("/real")));
     QVERIFY(makeSymlink(base + QStringLiteral("/real"), base + QStringLiteral("/alias")));
 
-    const QString store = base + QStringLiteral("/alias/fresh/features.sqlite");
+    const std::string store = (base + QStringLiteral("/alias/fresh/features.sqlite")).toStdString();
     QVERIFY(FeatureStoreLock::prepareDirectory(store));
     QVERIFY(QFileInfo(base + QStringLiteral("/real/fresh")).isDir());
     QVERIFY(FeatureStoreLock::prepareDirectory(store));
 
     // The lock file can now be created beside the store that a later write creates.
-    QLockFile lock(FeatureStoreLock::lockPath(store));
+    QLockFile lock(QString::fromStdString(FeatureStoreLock::lockPath(store)));
     QVERIFY(lock.tryLock(0));
 }
 
@@ -149,10 +149,10 @@ void FeatureStoreLockTest::danglingParentDirectoryCreatesStoreThroughItsTarget()
 
     const QString typed = base + QStringLiteral("/dangling-alias/features.sqlite");
     const QString expected = base + QStringLiteral("/real/fresh/features.sqlite");
-    QCOMPARE(FeatureStoreLock::identity(typed), expected);
+    QCOMPARE(FeatureStoreLock::identity(typed.toStdString()), expected.toStdString());
     QVERIFY(!QFileInfo::exists(base + QStringLiteral("/real/fresh")));
 
-    QVERIFY(FeatureStoreLock::prepareDirectory(typed));
+    QVERIFY(FeatureStoreLock::prepareDirectory(typed.toStdString()));
     QVERIFY(QFileInfo(base + QStringLiteral("/real/fresh")).isDir());
 
     // The typed spelling creates the store at the identity, and the lock sits beside it.
@@ -160,7 +160,7 @@ void FeatureStoreLockTest::danglingParentDirectoryCreatesStoreThroughItsTarget()
     QVERIFY(store.open(QIODevice::WriteOnly));
     store.close();
     QVERIFY(QFileInfo::exists(expected));
-    QLockFile lock(FeatureStoreLock::lockPath(typed));
+    QLockFile lock(QString::fromStdString(FeatureStoreLock::lockPath(typed.toStdString())));
     QVERIFY(lock.tryLock(0));
     QVERIFY(QFileInfo::exists(expected + QStringLiteral(".lock")));
 }
@@ -176,12 +176,12 @@ void FeatureStoreLockTest::chainedAndRelativeDanglingDirectoriesResolve()
     QVERIFY(makeSymlink(QStringLiteral("first-alias"), base + QStringLiteral("/second-alias")));
     QVERIFY(makeSymlink(QStringLiteral("../real/fresh"), base + QStringLiteral("/nest/relative-alias")));
 
-    const QString expected = base + QStringLiteral("/real/fresh/features.sqlite");
-    QCOMPARE(FeatureStoreLock::identity(base + QStringLiteral("/second-alias/features.sqlite")), expected);
-    QCOMPARE(FeatureStoreLock::identity(base + QStringLiteral("/nest/relative-alias/features.sqlite")), expected);
+    const std::string expected = (base + QStringLiteral("/real/fresh/features.sqlite")).toStdString();
+    QCOMPARE(FeatureStoreLock::identity((base + QStringLiteral("/second-alias/features.sqlite")).toStdString()), expected);
+    QCOMPARE(FeatureStoreLock::identity((base + QStringLiteral("/nest/relative-alias/features.sqlite")).toStdString()), expected);
     // `..` after a dangling directory alias continues from its target, as the kernel does once the target exists.
-    QCOMPARE(FeatureStoreLock::identity(base + QStringLiteral("/second-alias/../other/features.sqlite")),
-             base + QStringLiteral("/real/other/features.sqlite"));
+    QCOMPARE(FeatureStoreLock::identity((base + QStringLiteral("/second-alias/../other/features.sqlite")).toStdString()),
+             (base + QStringLiteral("/real/other/features.sqlite")).toStdString());
     QVERIFY(!QFileInfo::exists(base + QStringLiteral("/real/fresh")));
 }
 
@@ -210,10 +210,10 @@ void FeatureStoreLockTest::dotDotInSymlinkTargetFollowsKernelAfterAliasExpansion
     for (const QString &spelling : spellings) {
         const QString kernel = QFileInfo(spelling).canonicalFilePath();
         QCOMPARE(kernel, expected);
-        QCOMPARE(FeatureStoreLock::identity(spelling), kernel);
+        QCOMPARE(FeatureStoreLock::identity(spelling.toStdString()), kernel.toStdString());
     }
-    QCOMPARE(FeatureStoreLock::lockPath(base + QStringLiteral("/real/through-alias.sqlite")),
-             expected + QStringLiteral(".lock"));
+    QCOMPARE(FeatureStoreLock::lockPath((base + QStringLiteral("/real/through-alias.sqlite")).toStdString()),
+             (expected + QStringLiteral(".lock")).toStdString());
 }
 
 void FeatureStoreLockTest::unresolvableSymlinkCycleYieldsNoCoordinate()
@@ -230,9 +230,10 @@ void FeatureStoreLockTest::unresolvableSymlinkCycleYieldsNoCoordinate()
                                    base + QStringLiteral("/self-link/features.sqlite"),
                                    base + QStringLiteral("/loop-dir/features.sqlite")};
     for (const QString &path : unresolvable) {
-        QVERIFY(FeatureStoreLock::identity(path).isEmpty());
-        QVERIFY(FeatureStoreLock::lockPath(path).isEmpty());
-        QVERIFY(!FeatureStoreLock::prepareDirectory(path));
+        const std::string p = path.toStdString();
+        QVERIFY(FeatureStoreLock::identity(p).empty());
+        QVERIFY(FeatureStoreLock::lockPath(p).empty());
+        QVERIFY(!FeatureStoreLock::prepareDirectory(p));
     }
 }
 
@@ -247,19 +248,19 @@ void FeatureStoreLockTest::liveOwnerExcludesEverySpellingOfTheStore()
     QVERIFY(makeSymlink(base + QStringLiteral("/real"), base + QStringLiteral("/alias")));
     QVERIFY(makeSymlink(QStringLiteral("../real/features.sqlite"), base + QStringLiteral("/other/features.sqlite")));
 
-    QLockFile owner(FeatureStoreLock::lockPath(base + QStringLiteral("/real/features.sqlite")));
+    QLockFile owner(QString::fromStdString(FeatureStoreLock::lockPath((base + QStringLiteral("/real/features.sqlite")).toStdString())));
     QVERIFY(owner.tryLock(0));
     const QStringList contenders{base + QStringLiteral("/real/features.sqlite"),
                                  base + QStringLiteral("/alias/features.sqlite"),
                                  base + QStringLiteral("/other/features.sqlite")};
     for (const QString &contender : contenders) {
-        QLockFile attempt(FeatureStoreLock::lockPath(contender));
+        QLockFile attempt(QString::fromStdString(FeatureStoreLock::lockPath(contender.toStdString())));
         QVERIFY(!attempt.tryLock(0));
         QVERIFY(attempt.error() == QLockFile::LockFailedError);
     }
 
     owner.unlock();
-    QLockFile released(FeatureStoreLock::lockPath(base + QStringLiteral("/other/features.sqlite")));
+    QLockFile released(QString::fromStdString(FeatureStoreLock::lockPath((base + QStringLiteral("/other/features.sqlite")).toStdString())));
     QVERIFY(released.tryLock(0));
 }
 

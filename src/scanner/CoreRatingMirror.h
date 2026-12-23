@@ -5,6 +5,8 @@
 
 #include <filesystem>
 #include <memory>
+#include <string>
+#include <string_view>
 
 namespace muzaiten::scanner {
 
@@ -44,13 +46,13 @@ private:
     std::string scanRoot;
 
     friend std::expected<CoreRatingStage, CoreRatingStageError> prepareCoreRatingMirror(
-        const domain::CorePath &, std::int64_t, std::string_view, const QString &);
+        const domain::CorePath &, std::int64_t, std::string_view, const std::string &);
 };
 
 // Worker-thread operations. A prepared stage owns its scratch directory and
 // is valid only at a cut where the claim, source and output still match.
 [[nodiscard]] std::expected<CoreRatingStage, CoreRatingStageError> prepareCoreRatingMirror(
-    const domain::CorePath &core, std::int64_t intent, std::string_view attempt, const QString &privateStageRoot);
+    const domain::CorePath &core, std::int64_t intent, std::string_view attempt, const std::string &privateStageRoot);
 [[nodiscard]] domain::CoreResult<void> checkCoreRatingStage(const domain::CorePath &core, const CoreRatingStage &stage);
 
 }

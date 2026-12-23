@@ -32,39 +32,39 @@ namespace {
 Track makeTrack(const QString &name, const QString &occurrenceId = {})
 {
     Track t;
-    t.path = QStringLiteral("/music/%1.flac").arg(name);
-    t.title = name;
-    t.artistName = QStringLiteral("Artist");
+    t.path = QStringLiteral("/music/%1.flac").arg(name).toStdString();
+    t.title = name.toStdString();
+    t.artistName = "Artist";
     t.durationMs = 180000;
-    t.queueOccurrenceId = occurrenceId;
+    t.queueOccurrenceId = occurrenceId.toStdString();
     return t;
 }
 
 Track makeServiceTrack(const QString &item, const QString &occurrenceId = {})
 {
     Track t;
-    t.path = MediaRef{QStringLiteral("example.provider"), item}.toUri();
-    t.title = item;
-    t.artistName = QStringLiteral("Service Artist");
+    t.path = MediaRef{"example.provider", item.toStdString()}.toUri();
+    t.title = item.toStdString();
+    t.artistName = "Service Artist";
     t.durationMs = 200000;
-    t.extensionConnectionId = QStringLiteral("conn-1");
-    t.queueOccurrenceId = occurrenceId;
+    t.extensionConnectionId = "conn-1";
+    t.queueOccurrenceId = occurrenceId.toStdString();
     return t;
 }
 
-QStringList occurrenceIdsOf(const QVector<Track> &tracks)
+QStringList occurrenceIdsOf(const std::vector<Track> &tracks)
 {
     QStringList out;
-    out.reserve(tracks.size());
-    for (const Track &t : tracks) out.push_back(t.queueOccurrenceId);
+    out.reserve(static_cast<qsizetype>(tracks.size()));
+    for (const Track &t : tracks) out.push_back(QString::fromStdString(t.queueOccurrenceId));
     return out;
 }
 
-QStringList titlesOf(const QVector<Track> &tracks)
+QStringList titlesOf(const std::vector<Track> &tracks)
 {
     QStringList out;
-    out.reserve(tracks.size());
-    for (const Track &t : tracks) out.push_back(t.title);
+    out.reserve(static_cast<qsizetype>(tracks.size()));
+    for (const Track &t : tracks) out.push_back(QString::fromStdString(t.title));
     return out;
 }
 
@@ -305,7 +305,7 @@ private slots:
     // ---- I2: Derived replacement retaining active occurrence preserves occurrenceId & playback ----
     void derivedReplacementPreservesActiveOccurrenceId()
     {
-        const QVector<Track> initial{
+        const std::vector<Track> initial{
             makeTrack("T1", "occ-1"),
             makeTrack("T1", "occ-2"),
             makeTrack("T2", "occ-3"),
@@ -330,7 +330,7 @@ private slots:
 
         // Cursor shifted to index 2 (occ-2), never path-matched to index 1 (occ-1).
         QCOMPARE(player().queueIndex(), 2);
-        QCOMPARE(player().currentOccurrenceId(), QStringLiteral("occ-2"));
+        QCOMPARE(player().currentOccurrenceId(), std::string("occ-2"));
         QCOMPARE(m_backend->stopCalls, 0);
         QCOMPARE(m_backend->playCalls, 0);
         QCOMPARE(m_backend->seekCalls, 0);
@@ -350,55 +350,56 @@ private slots:
                             .index = 0};
         const CommandReply reply = submitAndAwait(*m_client, std::move(replace));
         QCOMPARE(reply.status, Async::Status::Ok);
-        QCOMPARE(player().queue().size(), 2);
+        QCOMPARE(player().queue().size(), std::size_t{2});
         QCOMPARE(player().queueIndex(), 0);
-        QVERIFY(!player().currentOccurrenceId().isEmpty());
-        QVERIFY(player().currentOccurrenceId() != QStringLiteral("occ-old-1"));
+        QVERIFY(!player().currentOccurrenceId().empty());
+        QVERIFY(player().currentOccurrenceId() != "occ-old-1");
         QCOMPARE(m_backend->playedUrls.last(), QStringLiteral("file:///music/T1.flac"));
     }
 
     // ---- I2: Duplicate recordings never match by path in resetQueue / QueueSession ----
     void duplicateRecordingsNeverMatchByPath()
     {
-        const QVector<Track> dupes{
+        const std::vector<Track> dupes{
             makeTrack("SameSong", "occ-copy-1"),
             makeTrack("Other", "occ-mid"),
             makeTrack("SameSong", "occ-copy-2"),
         };
         player().resetQueue(dupes, -1, -1, PlayerCore::QueueResetIntent::IntentionalReplace, {}, false);
         player().playAt(2); // actively playing second copy (occ-copy-2)
-        QCOMPARE(player().currentOccurrenceId(), QStringLiteral("occ-copy-2"));
+        QCOMPARE(player().currentOccurrenceId(), std::string("occ-copy-2"));
 
         // Derived replacement that omits occ-copy-2 but still contains occ-copy-1 (same path!)
         // must NOT misattribute playback to occ-copy-1 by path.
-        const QVector<Track> withoutActive{
+        const std::vector<Track> withoutActive{
             makeTrack("SameSong", "occ-copy-1"),
             makeTrack("Other", "occ-mid"),
         };
         player().resetQueue(withoutActive, -1, -1, PlayerCore::QueueResetIntent::DerivedEdit);
         QCOMPARE(player().queueIndex(), -1);
-        QCOMPARE(player().currentOccurrenceId(), QString());
+        QCOMPARE(player().currentOccurrenceId(), std::string());
 
         // Conversely, when occ-copy-2 survives at index 1 alongside occ-copy-1 at index 0,
         // DerivedEdit locks strictly onto occ-copy-2 (index 1), never occ-copy-1 (index 0).
         player().resetQueue(dupes, -1, -1, PlayerCore::QueueResetIntent::IntentionalReplace, {}, false);
         player().playAt(2);
-        const QVector<Track> keptSecond{
+        const std::vector<Track> keptSecond{
             makeTrack("SameSong", "occ-copy-1"),
             makeTrack("SameSong", "occ-copy-2"),
         };
         player().resetQueue(keptSecond, -1, -1, PlayerCore::QueueResetIntent::DerivedEdit);
         QCOMPARE(player().queueIndex(), 1);
-        QCOMPARE(player().currentOccurrenceId(), QStringLiteral("occ-copy-2"));
+        QCOMPARE(player().currentOccurrenceId(), std::string("occ-copy-2"));
     }
 
     // ---- I7: currentPlaylistDiff never recomputes on positionChanged ticks ----
     void playlistDiffPublishedOnlyOnStructuralOrPlaylistChange()
     {
-        const QVector<Track> base{makeTrack("A", "o1"), makeTrack("B", "o2"), makeTrack("C", "o3")};
+        const std::vector<Track> base{makeTrack("A", "o1"), makeTrack("B", "o2"), makeTrack("C", "o3")};
+        const QVector<Track> baseQ(base.begin(), base.end());
         player().resetQueue(base, 0, -1, PlayerCore::QueueResetIntent::IntentionalReplace, {}, false);
         core().queueSession()->setQueueIdentity(QStringLiteral("q-pl"), QStringLiteral("playlist"), 1, QStringLiteral("Mix"));
-        core().queueSession()->setBasePlaylistTracks(base);
+        core().queueSession()->setBasePlaylistTracks(baseQ);
         player().playAt(0);
         publisher().publish();
         QVERIFY(drain(*m_client));
@@ -606,14 +607,15 @@ private slots:
         validPlay.row = RowRef{staleRev, 1, QStringLiteral("/music/B.flac"), QStringLiteral("occ-2"), {}};
         const CommandReply validPlayReply = submitAndAwait(*m_client, std::move(validPlay));
         QCOMPARE(validPlayReply.status, Async::Status::Ok);
-        QCOMPARE(player().currentOccurrenceId(), QStringLiteral("occ-2"));
+        QCOMPARE(player().currentOccurrenceId(), std::string("occ-2"));
     }
 
     // ---- I9: Class C derived ResetQueue requires multi-domain tokens vs Class A absolute replace ----
     void classCDerivedResetRequiresMultiDomainTokens()
     {
         const QVector<Track> base{makeTrack("A", "o1"), makeTrack("B", "o2"), makeTrack("C", "o3")};
-        player().resetQueue(base, 0, -1, PlayerCore::QueueResetIntent::IntentionalReplace, {}, false);
+        const std::vector<Track> baseStd(base.begin(), base.end());
+        player().resetQueue(baseStd, 0, -1, PlayerCore::QueueResetIntent::IntentionalReplace, {}, false);
         core().queueSession()->setQueueIdentity(QStringLiteral("q-c"), QStringLiteral("playlist"), 1, QStringLiteral("List"));
         core().queueSession()->setBasePlaylistTracks(base);
         QVERIFY(drain(*m_client));
@@ -666,9 +668,10 @@ private slots:
     void diffModalStaleApplyAndRevertRefused()
     {
         auto *plDb = core().playlistDatabase();
-        const qint64 playlistId = plDb->createPlaylist(QStringLiteral("DiffFenced"));
+        const qint64 playlistId = plDb->createPlaylist("DiffFenced");
         QVERIFY(playlistId > 0);
         const QVector<Track> base{makeTrack("A", "o1"), makeTrack("B", "o2"), makeTrack("C", "o3")};
+        const std::vector<Track> baseStd(base.begin(), base.end());
         for (const Track &t : base) {
             PlaylistItem item;
             item.trackPath = t.path;
@@ -677,7 +680,7 @@ private slots:
             QVERIFY(plDb->addItem(playlistId, item) > 0);
         }
 
-        player().resetQueue(base, 0, -1, PlayerCore::QueueResetIntent::IntentionalReplace, {}, false);
+        player().resetQueue(baseStd, 0, -1, PlayerCore::QueueResetIntent::IntentionalReplace, {}, false);
         core().queueSession()->setQueueIdentity(QStringLiteral("q-diff"), QStringLiteral("playlist"),
                                                 playlistId, QStringLiteral("DiffFenced"));
         core().queueSession()->setBasePlaylistTracks(base);
@@ -742,7 +745,7 @@ private slots:
         const auto detach = qScopeGuard([this] { player().setMediaResolver(nullptr); });
 
         m_backend->allowServiceHandoff = true;
-        const QVector<Track> tracks{
+        const std::vector<Track> tracks{
             makeTrack("A", "occ-a"),
             makeServiceTrack("next-svc", "occ-next"),
             makeTrack("C", "occ-c"),
@@ -751,12 +754,12 @@ private slots:
         player().resetQueue(tracks, -1, -1, PlayerCore::QueueResetIntent::IntentionalReplace, {}, false);
         player().playAt(0); // prepares occ-next via MediaResolver::resolve(PrepareNext)
 
-        QCOMPARE(player().preparedOccurrenceId(), QStringLiteral("occ-next"));
+        QCOMPARE(player().preparedOccurrenceId(), std::string("occ-next"));
         const int resolvesBefore = resolver.resolveCountByPurpose(ResolvePurpose::PrepareNext);
         QCOMPARE(resolvesBefore, 1);
         QCOMPARE(resolver.releasedLeases.size(), 0);
-        const QString preparedLeaseBefore = player().preparedSource().lease.leaseId;
-        QVERIFY(!preparedLeaseBefore.isEmpty());
+        const std::string preparedLeaseBefore = player().preparedSource().lease.leaseId;
+        QVERIFY(!preparedLeaseBefore.empty());
 
         // Append unrelated tail tracks and reorder rows below occ-next.
         player().appendTracks({makeTrack("E", "occ-e")});
@@ -766,7 +769,7 @@ private slots:
         // Zero extra PrepareNext resolve() calls, zero lease releases, prepared successor unchanged!
         QCOMPARE(resolver.resolveCountByPurpose(ResolvePurpose::PrepareNext), resolvesBefore);
         QCOMPARE(resolver.releasedLeases.size(), 0);
-        QCOMPARE(player().preparedOccurrenceId(), QStringLiteral("occ-next"));
+        QCOMPARE(player().preparedOccurrenceId(), std::string("occ-next"));
         QCOMPARE(player().preparedSource().lease.leaseId, preparedLeaseBefore);
     }
 
@@ -779,11 +782,11 @@ private slots:
         standalone.setClock(m_clock.monotonicProvider());
         standalone.setPathResolver([](const Track &t) { return t.path; });
 
-        QVector<Track> queue{makeTrack("Q0", "q0"), makeTrack("Q1", "q1"), makeTrack("Q2", "q2")};
+        std::vector<Track> queue{makeTrack("Q0", "q0"), makeTrack("Q1", "q1"), makeTrack("Q2", "q2")};
         standalone.resetQueue(queue, -1, -1, PlayerCore::QueueResetIntent::IntentionalReplace, {}, false);
 
         int pickCounter = 0;
-        standalone.setRandomTrackProvider([&pickCounter](int, const QSet<QString> &exclude) -> QVector<Track> {
+        standalone.setRandomTrackProvider([&pickCounter](int, const std::unordered_set<std::string> &exclude) -> std::vector<Track> {
             while (pickCounter < 10) {
                 const Track candidate = makeTrack(QStringLiteral("Lib%1").arg(++pickCounter));
                 if (!exclude.contains(candidate.path)) {
@@ -829,7 +832,7 @@ private slots:
             const qsizetype sizeBeforeAdvance = standalone.queue().size();
             standaloneBackend->triggerFinished();
             if (standalone.queue().size() > sizeBeforeAdvance
-                && standalone.currentTrack().path == QStringLiteral("/music/Lib2.flac")) {
+                && standalone.currentTrack().path == "/music/Lib2.flac") {
                 ++forcedRepicks;
             }
         }
@@ -846,14 +849,14 @@ private slots:
         standalone.setClock(m_clock.monotonicProvider());
         standalone.setPathResolver([](const Track &t) { return t.path; });
 
-        QVector<Track> queue;
+        std::vector<Track> queue;
         for (int i = 0; i < 8; ++i) {
             queue.push_back(makeTrack(QStringLiteral("Base%1").arg(i)));
         }
         standalone.resetQueue(queue, -1, -1, PlayerCore::QueueResetIntent::IntentionalReplace, {}, false);
 
         int libCounter = 0;
-        standalone.setRandomTrackProvider([&libCounter](int, const QSet<QString> &exclude) -> QVector<Track> {
+        standalone.setRandomTrackProvider([&libCounter](int, const std::unordered_set<std::string> &exclude) -> std::vector<Track> {
             while (true) {
                 const Track t = makeTrack(QStringLiteral("Pool%1").arg(++libCounter));
                 if (!exclude.contains(t.path)) return {t};
@@ -873,9 +876,9 @@ private slots:
             // Under whole-queue queueRevision re-rolling, 2 rolls per step at 20%
             // would inflate pull rate to 1 - 0.8^2 = 36.0% (>15 sigma outside 20% +/- 2.5%).
             standalone.injectTracks({makeTrack(QStringLiteral("Tail%1").arg(++tailSeq))});
-            const qsizetype sizeBeforeAdvance = standalone.queue().size();
+            const std::size_t sizeBeforeAdvance = standalone.queue().size();
             // Advance naturally (either gapless prepared track or finished for injected pull).
-            if (!standalone.preparedOccurrenceId().isEmpty()) {
+            if (!standalone.preparedOccurrenceId().empty()) {
                 standaloneBackend->triggerPreparedTrackStarted();
             } else {
                 standaloneBackend->triggerFinished();
@@ -897,7 +900,7 @@ private slots:
         player().setMediaResolver(&resolver);
         const auto detach = qScopeGuard([this] { player().setMediaResolver(nullptr); });
 
-        const QVector<Track> initial{
+        const std::vector<Track> initial{
             makeTrack("A", "occ-a"),
             makeServiceTrack("svc-next", "occ-next"),
             makeTrack("Tail1", "occ-t1"),
@@ -905,24 +908,24 @@ private slots:
         };
         player().resetQueue(initial, -1, -1, PlayerCore::QueueResetIntent::IntentionalReplace, {}, false);
         player().playAt(0);
-        QCOMPARE(player().preparedOccurrenceId(), QStringLiteral("occ-next"));
+        QCOMPARE(player().preparedOccurrenceId(), std::string("occ-next"));
         const int resolvesBefore = resolver.resolveCountByPurpose(ResolvePurpose::PrepareNext);
-        const QString leaseBefore = player().preparedSource().lease.leaseId;
-        QVERIFY(!leaseBefore.isEmpty());
+        const std::string leaseBefore = player().preparedSource().lease.leaseId;
+        QVERIFY(!leaseBefore.empty());
         m_backend->resetCallCounters();
 
         // Derived revert drops Tail2 and appends Tail3 while keeping occ-a and occ-next untouched.
-        const QVector<Track> reverted{
+        const std::vector<Track> reverted{
             makeTrack("A", "occ-a"),
             makeServiceTrack("svc-next", "occ-next"),
             makeTrack("Tail1", "occ-t1"),
             makeTrack("Tail3", "occ-t3"),
         };
         player().resetQueue(reverted, -1, -1, PlayerCore::QueueResetIntent::DerivedEdit,
-                            QStringLiteral("desktop-1"), true);
+                            "desktop-1", true);
 
-        QCOMPARE(player().currentOccurrenceId(), QStringLiteral("occ-a"));
-        QCOMPARE(player().preparedOccurrenceId(), QStringLiteral("occ-next"));
+        QCOMPARE(player().currentOccurrenceId(), std::string("occ-a"));
+        QCOMPARE(player().preparedOccurrenceId(), std::string("occ-next"));
         QCOMPARE(player().preparedSource().lease.leaseId, leaseBefore);
         QCOMPARE(resolver.resolveCountByPurpose(ResolvePurpose::PrepareNext), resolvesBefore);
         QCOMPARE(resolver.releasedLeases.size(), 0);
@@ -952,16 +955,16 @@ private slots:
         CoreClient agentC(*m_host, QStringLiteral("agent:cli-1"));
         QVERIFY(drain(clientB));
         QVERIFY(drain(agentC));
-        QCOMPARE(player().undoDepthForActor(QStringLiteral("desktop-2")), 0);
-        QCOMPARE(player().undoDepthForActor(QStringLiteral("agent:cli-1")), 0);
-        QCOMPARE(player().undoDepthForActor(QStringLiteral("desktop-1")), 1);
+        QCOMPARE(player().undoDepthForActor("desktop-2"), 0);
+        QCOMPARE(player().undoDepthForActor("agent:cli-1"), 0);
+        QCOMPARE(player().undoDepthForActor("desktop-1"), 1);
 
         // Agent C appends Z.
         QCOMPARE(submitAndAwait(agentC, CoreCommand{.kind = CoreCommand::Kind::AppendTracks,
                                                     .tracks = {makeTrack("Z", "o-z")}}).status,
                  Async::Status::Ok);
-        QCOMPARE(player().undoDepthForActor(QStringLiteral("agent:cli-1")), 1);
-        QCOMPARE(player().undoDepthForActor(QStringLiteral("desktop-1")), 1);
+        QCOMPARE(player().undoDepthForActor("agent:cli-1"), 1);
+        QCOMPARE(player().undoDepthForActor("desktop-1"), 1);
 
         // Client B cannot undo desktop-1's or agent:cli-1's edits.
         QCOMPARE(submitAndAwait(clientB, CoreCommand{.kind = CoreCommand::Kind::UndoQueueEdit}).status,
@@ -975,7 +978,7 @@ private slots:
                  Async::Status::Ok);
         QCOMPARE(titlesOf(player().queue()), (QStringList{"A", "B", "C", "Z"}));
         // Agent C's edit & stack remain completely intact!
-        QCOMPARE(player().undoDepthForActor(QStringLiteral("agent:cli-1")), 1);
+        QCOMPARE(player().undoDepthForActor("agent:cli-1"), 1);
         // Redo stays scoped to desktop-1.
         QCOMPARE(submitAndAwait(clientAReconnected, CoreCommand{.kind = CoreCommand::Kind::RedoQueueEdit}).status,
                  Async::Status::Ok);
@@ -986,8 +989,8 @@ private slots:
         bool sawDesktop1 = false;
         bool sawAgentC = false;
         for (const auto &entry : history) {
-            if (entry.actorId == QStringLiteral("desktop-1")) sawDesktop1 = true;
-            if (entry.actorId == QStringLiteral("agent:cli-1")) sawAgentC = true;
+            if (entry.actorId == "desktop-1") sawDesktop1 = true;
+            if (entry.actorId == "agent:cli-1") sawAgentC = true;
         }
         QVERIFY(sawDesktop1);
         QVERIFY(sawAgentC);
@@ -1028,16 +1031,16 @@ private slots:
         player().injectTracks({makeTrack("Y", "o-y")});
         QCOMPARE(titlesOf(player().queue()), (QStringList{"A", "B", "C", "X", "Y"}));
 
-        const int depthABefore = player().undoDepthForActor(QStringLiteral("desktop-1"));
-        const int depthBBefore = player().undoDepthForActor(QStringLiteral("desktop-2"));
+        const int depthABefore = player().undoDepthForActor("desktop-1");
+        const int depthBBefore = player().undoDepthForActor("desktop-2");
 
         // Actor A undoes -> MUST refuse with undo-conflict, keep A's stack top intact,
         // and leave Y and Actor B's edit + stack untouched!
         const CommandReply conflictReply = submitAndAwait(actorA, CoreCommand{.kind = CoreCommand::Kind::UndoQueueEdit});
         QCOMPARE(conflictReply.status, Async::Status::Failed);
         QCOMPARE(conflictReply.error.code, QStringLiteral("undo-conflict"));
-        QCOMPARE(player().undoDepthForActor(QStringLiteral("desktop-1")), depthABefore);
-        QCOMPARE(player().undoDepthForActor(QStringLiteral("desktop-2")), depthBBefore);
+        QCOMPARE(player().undoDepthForActor("desktop-1"), depthABefore);
+        QCOMPARE(player().undoDepthForActor("desktop-2"), depthBBefore);
         QCOMPARE(titlesOf(player().queue()), (QStringList{"A", "B", "C", "X", "Y"}));
     }
 
@@ -1060,19 +1063,19 @@ private slots:
         QCOMPARE(submitAndAwait(agentC, CoreCommand{.kind = CoreCommand::Kind::AppendTracks,
                                                     .tracks = {makeTrack("FromAgent", "o-from-c")}}).status,
                  Async::Status::Ok);
-        QCOMPARE(player().undoDepthForActor(QStringLiteral("desktop-2")), 1);
-        QCOMPARE(player().undoDepthForActor(QStringLiteral("agent:cli-1")), 1);
+        QCOMPARE(player().undoDepthForActor("desktop-2"), 1);
+        QCOMPARE(player().undoDepthForActor("agent:cli-1"), 1);
 
         // Actor A replaces queue and plays AlbumTrack1 (ReplaceAndPlay).
         CoreCommand playAlbum{.kind = CoreCommand::Kind::ReplaceAndPlay,
                               .tracks = {makeTrack("Album1", "o-alb-1"), makeTrack("Album2", "o-alb-2")},
                               .index = 0};
         QCOMPARE(submitAndAwait(actorA, std::move(playAlbum)).status, Async::Status::Ok);
-        QCOMPARE(player().currentOccurrenceId(), QStringLiteral("o-alb-1"));
+        QCOMPARE(player().currentOccurrenceId(), std::string("o-alb-1"));
         QCOMPARE(m_backend->state(), PlaybackBackend::State::Playing);
         // Other actors' undo stacks were NOT wiped by Actor A's replacement!
-        QCOMPARE(player().undoDepthForActor(QStringLiteral("desktop-2")), 1);
-        QCOMPARE(player().undoDepthForActor(QStringLiteral("agent:cli-1")), 1);
+        QCOMPARE(player().undoDepthForActor("desktop-2"), 1);
+        QCOMPARE(player().undoDepthForActor("agent:cli-1"), 1);
 
         // Record session events and reset backend call counters right before Actor A's undo.
         QVector<PlaybackSessionEvent> sessionEvents;
@@ -1089,7 +1092,7 @@ private slots:
         QCOMPARE(m_backend->seekCalls, 0);
         QCOMPARE(m_backend->playCalls, 0);
         QCOMPARE(sessionEvents.size(), 0);
-        QCOMPARE(player().currentOccurrenceId(), QStringLiteral("o-alb-1"));
+        QCOMPARE(player().currentOccurrenceId(), std::string("o-alb-1"));
         QCOMPARE(m_backend->state(), PlaybackBackend::State::Playing);
         // Prior tracks A, B, C, FromB, FromAgent restored around active Album1!
         const QStringList restoredTitles = titlesOf(player().queue());
@@ -1097,21 +1100,21 @@ private slots:
         QVERIFY(restoredTitles.contains(QStringLiteral("A")));
         QVERIFY(restoredTitles.contains(QStringLiteral("B")));
         QVERIFY(restoredTitles.contains(QStringLiteral("C")));
-        QCOMPARE(player().undoDepthForActor(QStringLiteral("desktop-2")), 1);
-        QCOMPARE(player().undoDepthForActor(QStringLiteral("agent:cli-1")), 1);
+        QCOMPARE(player().undoDepthForActor("desktop-2"), 1);
+        QCOMPARE(player().undoDepthForActor("agent:cli-1"), 1);
 
         // Strict policy refusing removal of active playing occurrence returns undo-conflict & preserves stack!
         QCOMPARE(submitAndAwait(actorA, CoreCommand{.kind = CoreCommand::Kind::ReplaceAndPlay,
                                                     .tracks = {makeTrack("New1", "o-new-1"), makeTrack("New2", "o-new-2")},
                                                     .index = 0}).status,
                  Async::Status::Ok);
-        const int depthBeforeStrict = player().undoDepthForActor(QStringLiteral("desktop-1"));
+        const int depthBeforeStrict = player().undoDepthForActor("desktop-1");
         CoreCommand strictUndo{.kind = CoreCommand::Kind::UndoQueueEdit};
         strictUndo.undoPolicy = PlayerCore::UndoPolicy::RefuseIfWouldRemoveActive;
         const CommandReply strictReply = submitAndAwait(actorA, std::move(strictUndo));
         QCOMPARE(strictReply.status, Async::Status::Failed);
         QCOMPARE(strictReply.error.code, QStringLiteral("undo-conflict"));
-        QCOMPARE(player().undoDepthForActor(QStringLiteral("desktop-1")), depthBeforeStrict);
+        QCOMPARE(player().undoDepthForActor("desktop-1"), depthBeforeStrict);
     }
 
     // ---- I12: Runtime-internal injections never enter or get dropped by user undo ----
@@ -1125,11 +1128,11 @@ private slots:
         QCOMPARE(submitAndAwait(*m_client, CoreCommand{.kind = CoreCommand::Kind::AppendTracks,
                                                        .tracks = {makeTrack("UserTrack", "o-u")}}).status,
                  Async::Status::Ok);
-        const int depthBeforeInject = player().undoDepthForActor(QStringLiteral("desktop-1"));
+        const int depthBeforeInject = player().undoDepthForActor("desktop-1");
 
         // Runtime injects Radio1 and Radio2 -> never pushes onto any actor's undo stack.
         player().injectTracks({makeTrack("Radio1", "o-r1"), makeTrack("Radio2", "o-r2")});
-        QCOMPARE(player().undoDepthForActor(QStringLiteral("desktop-1")), depthBeforeInject);
+        QCOMPARE(player().undoDepthForActor("desktop-1"), depthBeforeInject);
         QCOMPARE(player().undoDepthForActor(PlayerCore::defaultActorId()), 0);
 
         // Actor A undoes its append -> removes ONLY UserTrack; Radio1 and Radio2 survive!
@@ -1161,7 +1164,7 @@ private slots:
         rep.recordUndo = true;
         QCOMPARE(submitAndAwait(clientB, std::move(rep)).status, Async::Status::Ok);
         QCOMPARE(occurrenceIdsOf(player().queue()), (QStringList{"o-t3", "o-t4", "o-t0"}));
-        QCOMPARE(player().undoDepthForActor(QStringLiteral("client-b")), 1);
+        QCOMPARE(player().undoDepthForActor("client-b"), 1);
 
         // Step 2: Same actor removes [o-t0, o-t3], leaving [o-t4].
         CoreCommand rem{.kind = CoreCommand::Kind::RemoveRows};
@@ -1169,21 +1172,21 @@ private slots:
                     RowRef{0, -1, {}, QStringLiteral("o-t3"), {}}};
         QCOMPARE(submitAndAwait(clientB, std::move(rem)).status, Async::Status::Ok);
         QCOMPARE(occurrenceIdsOf(player().queue()), (QStringList{"o-t4"}));
-        QCOMPARE(player().undoDepthForActor(QStringLiteral("client-b")), 2);
+        QCOMPARE(player().undoDepthForActor("client-b"), 2);
 
         // Step 3: First undo restores [o-t3, o-t4, o-t0] and unwinds the remove's touch.
         QCOMPARE(submitAndAwait(clientB, CoreCommand{.kind = CoreCommand::Kind::UndoQueueEdit}).status,
                  Async::Status::Ok);
         QCOMPARE(occurrenceIdsOf(player().queue()), (QStringList{"o-t3", "o-t4", "o-t0"}));
-        QCOMPARE(player().undoDepthForActor(QStringLiteral("client-b")), 1);
-        QCOMPARE(player().redoDepthForActor(QStringLiteral("client-b")), 1);
+        QCOMPARE(player().undoDepthForActor("client-b"), 1);
+        QCOMPARE(player().redoDepthForActor("client-b"), 1);
 
         // Step 4: Second undo must succeed rather than failing with a stale touch conflict.
         QCOMPARE(submitAndAwait(clientB, CoreCommand{.kind = CoreCommand::Kind::UndoQueueEdit}).status,
                  Async::Status::Ok);
-        QVERIFY(player().queue().isEmpty());
-        QCOMPARE(player().undoDepthForActor(QStringLiteral("client-b")), 0);
-        QCOMPARE(player().redoDepthForActor(QStringLiteral("client-b")), 2);
+        QVERIFY(player().queue().empty());
+        QCOMPARE(player().undoDepthForActor("client-b"), 0);
+        QCOMPARE(player().redoDepthForActor("client-b"), 2);
 
         // An intervening edit from another actor blocks redo until that edit itself is undone.
         CoreClient clientA(*m_host, QStringLiteral("client-a"));
@@ -1194,7 +1197,7 @@ private slots:
         const CommandReply blockedRedo = submitAndAwait(clientB, CoreCommand{.kind = CoreCommand::Kind::RedoQueueEdit});
         QCOMPARE(blockedRedo.status, Async::Status::Failed);
         QCOMPARE(blockedRedo.error.code, QStringLiteral("undo-conflict"));
-        QCOMPARE(player().redoDepthForActor(QStringLiteral("client-b")), 2);
+        QCOMPARE(player().redoDepthForActor("client-b"), 2);
 
         // Undoing client-a's intervening append unblocks client-b's full two-step redo.
         QCOMPARE(submitAndAwait(clientA, CoreCommand{.kind = CoreCommand::Kind::UndoQueueEdit}).status,
@@ -1202,14 +1205,14 @@ private slots:
         QCOMPARE(submitAndAwait(clientB, CoreCommand{.kind = CoreCommand::Kind::RedoQueueEdit}).status,
                  Async::Status::Ok);
         QCOMPARE(occurrenceIdsOf(player().queue()), (QStringList{"o-t3", "o-t4", "o-t0"}));
-        QCOMPARE(player().undoDepthForActor(QStringLiteral("client-b")), 1);
-        QCOMPARE(player().redoDepthForActor(QStringLiteral("client-b")), 1);
+        QCOMPARE(player().undoDepthForActor("client-b"), 1);
+        QCOMPARE(player().redoDepthForActor("client-b"), 1);
 
         QCOMPARE(submitAndAwait(clientB, CoreCommand{.kind = CoreCommand::Kind::RedoQueueEdit}).status,
                  Async::Status::Ok);
         QCOMPARE(occurrenceIdsOf(player().queue()), (QStringList{"o-t4"}));
-        QCOMPARE(player().undoDepthForActor(QStringLiteral("client-b")), 2);
-        QCOMPARE(player().redoDepthForActor(QStringLiteral("client-b")), 0);
+        QCOMPARE(player().undoDepthForActor("client-b"), 2);
+        QCOMPARE(player().redoDepthForActor("client-b"), 0);
     }
 
     // ---- I12: Cross-actor move undo restores causal eligibility for earlier actor's undo and redo ----
@@ -1240,7 +1243,7 @@ private slots:
         const CommandReply activeConflict = submitAndAwait(clientA, CoreCommand{.kind = CoreCommand::Kind::UndoQueueEdit});
         QCOMPARE(activeConflict.status, Async::Status::Failed);
         QCOMPARE(activeConflict.error.code, QStringLiteral("undo-conflict"));
-        QCOMPARE(player().undoDepthForActor(QStringLiteral("client-a")), 1);
+        QCOMPARE(player().undoDepthForActor("client-a"), 1);
 
         // Step 4: Empty redo on agent-c is a harmless no-op.
         QCOMPARE(submitAndAwait(agentC, CoreCommand{.kind = CoreCommand::Kind::RedoQueueEdit}).status,
@@ -1251,22 +1254,22 @@ private slots:
         QCOMPARE(submitAndAwait(agentC, CoreCommand{.kind = CoreCommand::Kind::UndoQueueEdit}).status,
                  Async::Status::Ok);
         QCOMPARE(occurrenceIdsOf(player().queue()), (QStringList{"o-t4", "o-t3"}));
-        QCOMPARE(player().undoDepthForActor(QStringLiteral("agent-c")), 0);
-        QCOMPARE(player().redoDepthForActor(QStringLiteral("agent-c")), 1);
+        QCOMPARE(player().undoDepthForActor("agent-c"), 0);
+        QCOMPARE(player().redoDepthForActor("agent-c"), 1);
 
         // Step 6: client-a undoes its original append -> must now succeed and leave [o-t3].
         CoreCommand undoA{.kind = CoreCommand::Kind::UndoQueueEdit};
         undoA.undoPolicy = PlayerCore::UndoPolicy::RefuseIfWouldRemoveActive;
         QCOMPARE(submitAndAwait(clientA, std::move(undoA)).status, Async::Status::Ok);
         QCOMPARE(occurrenceIdsOf(player().queue()), (QStringList{"o-t3"}));
-        QCOMPARE(player().undoDepthForActor(QStringLiteral("client-a")), 0);
-        QCOMPARE(player().redoDepthForActor(QStringLiteral("client-a")), 1);
+        QCOMPARE(player().undoDepthForActor("client-a"), 0);
+        QCOMPARE(player().redoDepthForActor("client-a"), 1);
 
         // agent-c cannot redo its move while o-t4 is removed.
         const CommandReply blockedMoveRedo = submitAndAwait(agentC, CoreCommand{.kind = CoreCommand::Kind::RedoQueueEdit});
         QCOMPARE(blockedMoveRedo.status, Async::Status::Failed);
         QCOMPARE(blockedMoveRedo.error.code, QStringLiteral("undo-conflict"));
-        QCOMPARE(player().redoDepthForActor(QStringLiteral("agent-c")), 1);
+        QCOMPARE(player().redoDepthForActor("agent-c"), 1);
 
         // client-a redoes its append, restoring [o-t4, o-t3]; agent-c can then redo its move cleanly.
         QCOMPARE(submitAndAwait(clientA, CoreCommand{.kind = CoreCommand::Kind::RedoQueueEdit}).status,
@@ -1279,7 +1282,7 @@ private slots:
         // Undoing clearAll also unwinds its touch on restored rows so earlier actors can undo.
         QCOMPARE(submitAndAwait(clientB, CoreCommand{.kind = CoreCommand::Kind::ClearAll}).status,
                  Async::Status::Ok);
-        QVERIFY(player().queue().isEmpty());
+        QVERIFY(player().queue().empty());
         QCOMPARE(submitAndAwait(clientB, CoreCommand{.kind = CoreCommand::Kind::UndoQueueEdit}).status,
                  Async::Status::Ok);
         QCOMPARE(occurrenceIdsOf(player().queue()), (QStringList{"o-t3", "o-t4"}));
@@ -1314,8 +1317,8 @@ private slots:
         CoreCommand jump{.kind = CoreCommand::Kind::PlayAt};
         jump.row = RowRef{0, -1, {}, QStringLiteral("o-t5"), {}};
         QCOMPARE(submitAndAwait(agentC, std::move(jump)).status, Async::Status::Ok);
-        QCOMPARE(player().currentOccurrenceId(), QStringLiteral("o-t5"));
-        QCOMPARE(player().playInstanceOccurrenceId(), QStringLiteral("o-t5"));
+        QCOMPARE(player().currentOccurrenceId(), std::string("o-t5"));
+        QCOMPARE(player().playInstanceOccurrenceId(), std::string("o-t5"));
         QCOMPARE(player().playInstanceState(), PlayInstanceState::Pending);
         QVERIFY(m_backend->hasSource());
 
@@ -1335,7 +1338,7 @@ private slots:
         QCOMPARE(submitAndAwait(clientB, std::move(undoRep)).status, Async::Status::Ok);
         QCOMPARE(occurrenceIdsOf(player().queue()), (QStringList{"o-t5", "o-t1"}));
         QCOMPARE(player().queueIndex(), 0);
-        QCOMPARE(player().currentOccurrenceId(), QStringLiteral("o-t5"));
+        QCOMPARE(player().currentOccurrenceId(), std::string("o-t5"));
 
         // Follow-up redo and earlier-actor undo must also observe detached playback (no stale resurrection).
         CoreCommand redoRep{.kind = CoreCommand::Kind::RedoQueueEdit};

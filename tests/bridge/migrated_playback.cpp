@@ -204,10 +204,10 @@ private slots:
 
                 const auto libFile = stores.library(false);
                 {
-                    Database db(u"reconcile-fences-disable"_s);
-                    QVERIFY(db.open(QString::fromStdString(libFile.path())));
+                    Database db("reconcile-fences-disable");
+                    QVERIFY(db.open(libFile.path()));
                     auto scanRoots = db.scanRoots();
-                    QVERIFY(!scanRoots.isEmpty());
+                    QVERIFY(!scanRoots.empty());
                     for (auto &sr : scanRoots) {
                         sr.libraryEnabled = false;
                         QVERIFY(db.saveScanRoot(sr));
@@ -228,8 +228,8 @@ private slots:
                 }
 
                 {
-                    Database db(u"reconcile-fences-reenable"_s);
-                    QVERIFY(db.open(QString::fromStdString(libFile.path())));
+                    Database db("reconcile-fences-reenable");
+                    QVERIFY(db.open(libFile.path()));
                     auto scanRoots = db.scanRoots();
                     for (auto &sr : scanRoots) {
                         sr.libraryEnabled = true;
@@ -244,8 +244,8 @@ private slots:
                     const auto clearHook = qScopeGuard([] { setLegacyIdentityCommitHookForTesting({}); });
                     setLegacyIdentityCommitHookForTesting([&](LegacyIdentityCommitStage stage) {
                         if (stage != LegacyIdentityCommitStage::BeforeRootsLock || hookFired.exchange(true)) return;
-                        std::thread disabler([pathStr = QString::fromStdString(libFile.path())] {
-                            Database db(u"reconcile-fences-before-lock-disable"_s);
+                        std::thread disabler([pathStr = libFile.path()] {
+                            Database db("reconcile-fences-before-lock-disable");
                             if (!db.open(pathStr)) return;
                             auto scanRoots = db.scanRoots();
                             for (auto &sr : scanRoots) {
@@ -267,8 +267,8 @@ private slots:
                     QVERIFY(aliases && !std::ranges::binary_search(aliases->members, mp3Proof.scannerRecording));
                 }
                 {
-                    Database db(u"reconcile-fences-reenable-after-lock"_s);
-                    QVERIFY(db.open(QString::fromStdString(libFile.path())));
+                    Database db("reconcile-fences-reenable-after-lock");
+                    QVERIFY(db.open(libFile.path()));
                     auto scanRoots = db.scanRoots();
                     for (auto &sr : scanRoots) {
                         sr.libraryEnabled = true;
@@ -318,12 +318,12 @@ private slots:
                     std::atomic_bool disableStarted{false};
                     std::atomic_bool disableFinished{false};
                     QVector<ScanRoot> disabledRoots;
-                    std::thread rootWriter([pathStr = QString::fromStdString(libFile.path()), &disableStarted, &disableFinished, &disabledRoots] {
-                        Database db(u"reconcile-fences-inflight-disable"_s);
+                    std::thread rootWriter([pathStr = libFile.path(), &disableStarted, &disableFinished, &disabledRoots] {
+                        Database db("reconcile-fences-inflight-disable");
                         if (!db.open(pathStr)) return;
                         auto scanRoots = db.scanRoots();
                         for (auto &sr : scanRoots) sr.libraryEnabled = false;
-                        disabledRoots = scanRoots;
+                        disabledRoots = QVector<ScanRoot>(scanRoots.begin(), scanRoots.end());
                         disableStarted.store(true, std::memory_order_release);
                         for (const auto &sr : scanRoots) db.saveScanRoot(sr);
                         disableFinished.store(true, std::memory_order_release);
@@ -363,8 +363,8 @@ private slots:
                     QVERIFY(aliases && !std::ranges::binary_search(aliases->members, mp3Proof.scannerRecording));
                 }
                 {
-                    Database db(u"reconcile-fences-reenable-after-inflight"_s);
-                    QVERIFY(db.open(QString::fromStdString(libFile.path())));
+                    Database db("reconcile-fences-reenable-after-inflight");
+                    QVERIFY(db.open(libFile.path()));
                     auto scanRoots = db.scanRoots();
                     for (auto &sr : scanRoots) {
                         sr.libraryEnabled = true;
@@ -379,9 +379,10 @@ private slots:
                 {
                     QVector<ScanRoot> existingRoots;
                     {
-                        Database db(u"reconcile-fences-window-close-read"_s);
-                        QVERIFY(db.open(QString::fromStdString(libFile.path())));
-                        existingRoots = db.scanRoots();
+                        Database db("reconcile-fences-window-close-read");
+                        QVERIFY(db.open(libFile.path()));
+                        auto loaded = db.scanRoots();
+                        existingRoots = QVector<ScanRoot>(loaded.begin(), loaded.end());
                         QVERIFY(!existingRoots.isEmpty());
                     }
                     QVector<ScanRoot> disabledRoots = existingRoots;
@@ -497,7 +498,7 @@ private slots:
                     std::atomic_bool checkedScope{false};
                     windowCloseRuntime.client().post([&](AppCore &core) {
                         const auto &q = core.player()->queue();
-                        Q_ASSERT(!q.isEmpty());
+                        Q_ASSERT(!q.empty());
                         resolvedAfterClose = core.queueSession()->corePlaybackPath(q.front());
                         checkedScope.store(true, std::memory_order_release);
                     });
@@ -507,9 +508,9 @@ private slots:
                     QVERIFY(windowCloseRuntime.shutdown());
 
                     {
-                        Database db(u"reconcile-fences-window-close-verify"_s);
-                        QVERIFY(db.open(QString::fromStdString(libFile.path())));
-                        QVERIFY(db.enabledLibraryRoots().isEmpty());
+                        Database db("reconcile-fences-window-close-verify");
+                        QVERIFY(db.open(libFile.path()));
+                        QVERIFY(db.enabledLibraryRoots().empty());
                     }
                     {
                         auto core = CoreStore::open(*selected);
@@ -519,8 +520,8 @@ private slots:
                     }
                 }
                 {
-                    Database db(u"reconcile-fences-reenable-after-window-close"_s);
-                    QVERIFY(db.open(QString::fromStdString(libFile.path())));
+                    Database db("reconcile-fences-reenable-after-window-close");
+                    QVERIFY(db.open(libFile.path()));
                     auto scanRoots = db.scanRoots();
                     for (auto &sr : scanRoots) {
                         sr.libraryEnabled = true;
@@ -734,19 +735,21 @@ private slots:
                 QVERIFY(browseCore);
                 const auto roots = LocalCatalogue::configuredLocalRoots(*runtime.core().database(), {});
                 const auto browse = LocalCatalogue::makeBrowseIndex(*browseCore, *revision, roots, true, [] { return false; });
+                const std::string flacPathStd = flacPath.toStdString();
+                const std::string pathStd = path.toStdString();
                 int flacExplorerCount = 0, mp3ExplorerCount = 0;
                 Track flacExplorerTrack;
-                for (const auto &album : browse.albums) {
+                for (const auto &[albKey, album] : browse.albums) {
                     for (const auto &source : album.sources) {
-                        if (source.path == flacPath) {
+                        if (source.path == flacPathStd) {
                             ++flacExplorerCount;
                             QVERIFY(browseCore->visitLocalFile(flacNative,
-                                {source.file.toStdString(), source.version}, [&](const LocalDirectoryFile &local) {
+                                {source.file, source.version}, [&](const LocalDirectoryFile &local) {
                                     flacExplorerTrack = LocalCatalogue::projectBrowseFile(local, source, album);
                                     LocalCatalogue::applyLocalRating(*browseCore, flacExplorerTrack,
                                         flacExplorerTrack.localCatalogue->recording, [] { return false; });
                                 }, true).has_value());
-                        } else if (source.path == path) {
+                        } else if (source.path == pathStd) {
                             ++mp3ExplorerCount;
                         }
                     }
@@ -761,8 +764,8 @@ private slots:
                 const auto searchRecords = searchSource.read([] { return false; });
                 int flacSearchCount = 0, mp3SearchCount = 0;
                 for (const auto &rec : searchRecords) {
-                    if (rec.path == flacPath) ++flacSearchCount;
-                    if (rec.path == path) ++mp3SearchCount;
+                    if (rec.path == flacPathStd) ++flacSearchCount;
+                    if (rec.path == pathStd) ++mp3SearchCount;
                 }
                 QCOMPARE(flacSearchCount, 1);
                 QCOMPARE(mp3SearchCount, 1);
@@ -770,12 +773,12 @@ private slots:
                 // Radio: zero duplicates and unified adopted rating on 01.flac.
                 const auto radioFiles = SelectedRadioLibrary::read(*core, *runtime.core().database());
                 QVERIFY(radioFiles);
-                QVERIFY(radioFiles->contains(flacPath));
-                QVERIFY(radioFiles->contains(path));
-                QCOMPARE(radioFiles->count(flacPath), 1);
-                QCOMPARE(radioFiles->count(path), 1);
-                QVERIFY(radioFiles->value(flacPath).track.hasUserRating);
-                QCOMPARE(radioFiles->value(flacPath).track.effectiveRating0To100, 70);
+                QVERIFY(radioFiles->contains(flacPathStd));
+                QVERIFY(radioFiles->contains(pathStd));
+                QCOMPARE(radioFiles->count(flacPathStd), std::size_t{1});
+                QCOMPARE(radioFiles->count(pathStd), std::size_t{1});
+                QVERIFY(radioFiles->at(flacPathStd).track.hasUserRating);
+                QCOMPARE(radioFiles->at(flacPathStd).track.effectiveRating0To100, 70);
 
                 const auto sel1 = core->ratingSelection(flacNative);
                 QVERIFY(sel1 && *sel1);
@@ -838,9 +841,9 @@ private slots:
                 QTRY_COMPARE_WITH_TIMEOUT(readerStopped.size(), 1, 10000);
                 QVERIFY(plSnap->ok());
                 const auto plItems = plSnap->value->items.value(plSnap->value->playlists.first().id);
-                const auto plMigrated = std::ranges::find(plItems, QString::fromStdString(bound), &PlaylistItem::boundSourceId);
+                const auto plMigrated = std::ranges::find(plItems, bound, &PlaylistItem::boundSourceId);
                 QVERIFY(plMigrated != plItems.end());
-                const auto plTrack = plSnap->value->tracks.value(plMigrated->occurrenceId);
+                const auto plTrack = plSnap->value->tracks.value(QString::fromStdString(plMigrated->occurrenceId));
                 QVERIFY(plTrack.hasUserRating);
                 QCOMPARE(plTrack.effectiveRating0To100, 62);
             }
@@ -889,14 +892,14 @@ private slots:
         QVERIFY(snapshot->ok());
         QCOMPARE(snapshot->value->playlists.size(), 1);
         const auto items = snapshot->value->items.value(snapshot->value->playlists.first().id);
-        const auto migrated = std::ranges::find(items, QString::fromStdString(bound), &PlaylistItem::boundSourceId);
+        const auto migrated = std::ranges::find(items, bound, &PlaylistItem::boundSourceId);
         QVERIFY(migrated != items.end());
-        QCOMPARE(migrated->trackPath, available ? path : QString{});
+        QCOMPARE(migrated->trackPath, available ? path.toStdString() : std::string{});
         QCOMPARE(migrated->status, available ? PlaylistItemStatus::Matched : PlaylistItemStatus::Missing);
         if (available) {
-            const auto track = snapshot->value->tracks.value(migrated->occurrenceId);
+            const auto track = snapshot->value->tracks.value(QString::fromStdString(migrated->occurrenceId));
             QVERIFY(track.localCatalogue && track.localFile && track.hasUserRating);
-            QCOMPARE(track.localCatalogue->recording, QString::fromStdString(recording));
+            QCOMPARE(track.localCatalogue->recording, recording);
             QCOMPARE(track.effectiveRating0To100, -1);
         }
 

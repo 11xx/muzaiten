@@ -1,5 +1,5 @@
 #include "runtime/RemotePlaylist.h"
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "native/Json.h"
 
 #include <QDebug>
@@ -26,7 +26,7 @@ static ExtensionPlaylistDetail snapshot(const QString &ids, const QString &order
         auto &row = result.items.emplaceBack();
         row.item = id;
         row.occurrenceKey = u"set-"_s + id;
-        row.track.title = u"Song "_s + id;
+        row.track.title = "Song " + QString(id).toStdString();
     }
     return result;
 }

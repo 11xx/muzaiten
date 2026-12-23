@@ -1,28 +1,31 @@
 #include "features/QualityRank.h"
 
 #include "core/Track.h"
+#include "native/Utf8.h"
 
 #include <algorithm>
+#include <string>
+#include <string_view>
 
 namespace {
 
-int codecBase(const QString &codec)
+int codecBase(std::string_view codec)
 {
-    const QString c = codec.toLower();
+    const std::string c = muzaiten::native::toLowerAscii(codec);
     if (isDsdCodec(c)) {
         return 120000;
     }
-    if (c == QStringLiteral("flac") || c == QStringLiteral("alac") || c == QStringLiteral("wav")
-        || c == QStringLiteral("aiff") || c == QStringLiteral("aif") || c == QStringLiteral("ape")
-        || c == QStringLiteral("wv") || c == QStringLiteral("tak") || c == QStringLiteral("tta")
-        || c == QStringLiteral("shn")) {
+    if (c == "flac" || c == "alac" || c == "wav"
+        || c == "aiff" || c == "aif" || c == "ape"
+        || c == "wv" || c == "tak" || c == "tta"
+        || c == "shn") {
         return 60000;
     }
-    if (c == QStringLiteral("opus") || c == QStringLiteral("aac") || c == QStringLiteral("m4a")
-        || c == QStringLiteral("ogg") || c == QStringLiteral("vorbis")) {
+    if (c == "opus" || c == "aac" || c == "m4a"
+        || c == "ogg" || c == "vorbis") {
         return 30000;
     }
-    if (c == QStringLiteral("mp3")) {
+    if (c == "mp3") {
         return 20000;
     }
     return 10000;
@@ -32,10 +35,10 @@ int codecBase(const QString &codec)
 
 namespace QualityRank {
 
-bool isVinylTagged(const QStringList &mediaTags)
+bool isVinylTagged(const std::vector<std::string> &mediaTags)
 {
-    for (const QString &tag : mediaTags) {
-        if (tag.contains(QStringLiteral("vinyl"), Qt::CaseInsensitive)) {
+    for (const std::string &tag : mediaTags) {
+        if (muzaiten::native::toLowerAscii(tag).find("vinyl") != std::string::npos) {
             return true;
         }
     }
@@ -54,9 +57,9 @@ int score(const Copy &copy)
     return value;
 }
 
-QString bestPath(const QVector<Copy> &copies, const QString &pinnedPath)
+std::string bestPath(const std::vector<Copy> &copies, const std::string &pinnedPath)
 {
-    if (!pinnedPath.isEmpty()) {
+    if (!pinnedPath.empty()) {
         for (const Copy &copy : copies) {
             if (copy.path == pinnedPath) {
                 return pinnedPath;
@@ -64,11 +67,11 @@ QString bestPath(const QVector<Copy> &copies, const QString &pinnedPath)
         }
     }
 
-    QString best;
+    std::string best;
     int bestScore = 0;
     bool haveBest = false;
     for (const Copy &copy : copies) {
-        if (copy.path.isEmpty()) {
+        if (copy.path.empty()) {
             continue;
         }
         const int copyScore = score(copy);

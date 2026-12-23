@@ -9,7 +9,7 @@
 //        bench_search --append-capacity
 
 #include "db/Database.h"
-#include "db/SqlUtilQt.h"
+#include "TestSqlUtilQt.h"
 #include "search/IndexCache.h"
 #include "search/SearchIndex.h"
 #include "search/SearchMatcher.h"
@@ -48,7 +48,7 @@ namespace Search {
 
 struct SearchIndexBenchmarkAccess {
     struct Snapshot {
-        qsizetype recordCapacity = 0;
+        std::size_t recordCapacity = 0;
         const void *recordData = nullptr;
         std::size_t maskCapacity = 0;
         const void *maskData = nullptr;
@@ -62,11 +62,11 @@ struct SearchIndexBenchmarkAccess {
     static Snapshot snapshot(const SearchIndex &index)
     {
         return {
-            index.m_records.capacity(), index.m_records.constData(),
+            index.m_records.capacity(), index.m_records.data(),
             index.m_masks.capacity(), index.m_masks.data(),
             index.m_pathSegments.capacity(), index.m_pathSegments.data(),
             index.m_pathOffsets.capacity(), index.m_pathOffsets.data(),
-            static_cast<std::size_t>(index.m_folderIds.capacity()),
+            index.m_folderIds.bucket_count(),
         };
     }
 };
@@ -75,7 +75,7 @@ struct SearchIndexBenchmarkAccess {
 
 namespace {
 
-using Records = QVector<Search::SearchRecord>;
+using Records = std::vector<Search::SearchRecord>;
 
 double ms(qint64 ns);
 qint64 percentile(QVector<qint64> values, double fraction);
@@ -112,25 +112,24 @@ void observeGrowth(GrowthObservations &observations, std::size_t oldCapacity,
     if (oldCapacity > 0 && oldData != newData) ++observations.storageMoves;
 }
 
-Records syntheticSearchRecords(int first, int count, QHash<QString, QString> &normPool)
+Records syntheticSearchRecords(int first, int count, Search::StringInternPool &normPool)
 {
     Records records;
-    records.reserve(count);
+    records.reserve(static_cast<std::size_t>(count));
     for (int offset = 0; offset < count; ++offset) {
         const int number = first + offset;
-        const QString id = QString::number(number).rightJustified(6, QLatin1Char('0'));
-        const QString artistNumber = QString::number(number % 128).rightJustified(3, QLatin1Char('0'));
-        const QString albumNumber = QString::number(number / 12).rightJustified(5, QLatin1Char('0'));
+        const std::string id = QString::number(number).rightJustified(6, QLatin1Char('0')).toStdString();
+        const std::string artistNumber = QString::number(number % 128).rightJustified(3, QLatin1Char('0')).toStdString();
+        const std::string albumNumber = QString::number(number / 12).rightJustified(5, QLatin1Char('0')).toStdString();
         Search::SearchRecord record;
-        record.title = QStringLiteral("Track ") + id;
-        record.artistName = QStringLiteral("Artist ") + artistNumber;
+        record.title = "Track " + id;
+        record.artistName = "Artist " + artistNumber;
         record.albumArtistName = record.artistName;
-        record.albumTitle = QStringLiteral("Album ") + albumNumber;
-        record.date = QStringLiteral("2026");
-        record.filename = QStringLiteral("Track ") + id + QStringLiteral(".flac");
-        record.path = QStringLiteral("/synthetic/artist-") + artistNumber
-            + QStringLiteral("/album-") + albumNumber + QLatin1Char('/') + record.filename;
-        record.codec = QStringLiteral("flac");
+        record.albumTitle = "Album " + albumNumber;
+        record.date = "2026";
+        record.filename = "Track " + id + ".flac";
+        record.path = "/synthetic/artist-" + artistNumber + "/album-" + albumNumber + "/" + record.filename;
+        record.codec = "flac";
         record.durationMs = 180'000 + number;
         record.trackNumber = number % 12 + 1;
         record.discNumber = number / 1'000 + 1;
@@ -138,6 +137,12 @@ Records syntheticSearchRecords(int first, int count, QHash<QString, QString> &no
         records.push_back(std::move(record));
     }
     return records;
+}
+
+void hashString(QCryptographicHash &hash, std::string_view value)
+{
+    hash.addData(QByteArrayView(value.data(), static_cast<qsizetype>(value.size())));
+    hash.addData(QByteArrayView("\0", 1));
 }
 
 void hashString(QCryptographicHash &hash, const QString &value)
@@ -170,9 +175,9 @@ QByteArray queryDigest(const Search::SearchIndex &index)
     QCryptographicHash hash(QCryptographicHash::Sha256);
     for (const QString &text : queryTexts) {
         for (const bool fuzzy : {false, true}) {
-            const Search::SearchQuery query = Search::SearchQuery::parse(text);
+            const Search::SearchQuery query = Search::SearchQuery::parse(text.toStdString());
             int total = 0;
-            QVector<int> matchingIndices;
+            std::vector<int> matchingIndices;
             const auto results = index.match(query, fuzzy, {}, &total, &matchingIndices);
             hashString(hash, text);
             hash.addData(QByteArrayView(fuzzy ? "fuzzy\0" : "plain\0", 6));
@@ -211,7 +216,7 @@ int appendCapacityWorker(const QString &method, int recordCount)
         return 2;
     }
 
-    QHash<QString, QString> normPool;
+    Search::StringInternPool normPool;
     Search::SearchIndex index;
     const IndexSnapshot empty = Search::SearchIndexBenchmarkAccess::snapshot(index);
     GrowthObservations recordGrowth;
@@ -253,12 +258,12 @@ int appendCapacityWorker(const QString &method, int recordCount)
     const QString recordDigest = QString::fromLatin1(recordOrderDigest(index));
     const QString queriesHash = QString::fromLatin1(queryDigest(index));
     int cancelledTotal = -1;
-    QVector<int> cancelledIndices{1};
-    const auto cancelledResults = index.match(Search::SearchQuery::parse(QStringLiteral("track")), false,
+    std::vector<int> cancelledIndices{1};
+    const auto cancelledResults = index.match(Search::SearchQuery::parse("track"), false,
                                               {}, &cancelledTotal, &cancelledIndices, nullptr,
                                               [] { return true; });
-    const bool cancellationPreserved = cancelledResults.isEmpty() && cancelledTotal == 0
-        && cancelledIndices.isEmpty();
+    const bool cancellationPreserved = cancelledResults.empty() && cancelledTotal == 0
+        && cancelledIndices.empty();
     const IndexSnapshot final = Search::SearchIndexBenchmarkAccess::snapshot(index);
 
     QJsonObject result;
@@ -451,7 +456,7 @@ void foldAgain(const Records &records)
 {
     QElapsedTimer timer;
     timer.start();
-    QHash<QString, QString> pool;
+    Search::StringInternPool pool;
     for (const auto &record : records) {
         auto copy = record;
         Search::foldRecordNorms(copy, &pool);
@@ -462,19 +467,19 @@ void foldAgain(const Records &records)
 Records scaledRecords(const Records &original, int scale)
 {
     Records records;
-    records.reserve(original.size() * scale);
-    for (const auto &record : original) records.append(record);
+    records.reserve(original.size() * static_cast<std::size_t>(scale));
+    for (const auto &record : original) records.push_back(record);
     QElapsedTimer timer;
     timer.start();
-    QHash<QString, QString> pool;
+    Search::StringInternPool pool;
     for (int copy = 1; copy < scale; ++copy) {
-        const QString suffix = QStringLiteral(" ~%1").arg(copy);
+        const std::string suffix = " ~" + std::to_string(copy);
         for (const auto &source : original) {
             auto record = source;
             record.title += suffix;
             record.path += suffix;
             Search::foldRecordNorms(record, &pool);
-            records.append(std::move(record));
+            records.push_back(std::move(record));
         }
     }
     if (scale > 1) phase("scale and fold", timer.nsecsElapsed());
@@ -485,23 +490,19 @@ void memory(const Records &records)
 {
     QElapsedTimer timer;
     timer.start();
-    QSet<const QChar *> seen;
     quint64 bytes = 0;
     quint64 units = 0;
     for (const auto &r : records) {
-        for (const QString *s : {&r.normTitle, &r.normArtist, &r.normAlbumArtist,
-                                 &r.normAlbum, &r.normFilename, &r.normPath}) {
+        for (const std::string *s : {&r.normTitle, &r.normArtist, &r.normAlbumArtist,
+                                     &r.normAlbum, &r.normFilename, &r.normPath}) {
             units += s->size();
-            if (!s->isEmpty() && !seen.contains(s->constData())) {
-                seen.insert(s->constData());
-                bytes += static_cast<quint64>(s->size()) * sizeof(QChar);
-            }
+            bytes += static_cast<quint64>(s->size());
         }
     }
     phase("memory census", timer.nsecsElapsed());
-    std::printf("  records=%lld unique norm bytes=%llu average norm length=%.2f UTF-16 units\n",
+    std::printf("  records=%lld norm bytes=%llu average norm length=%.2f UTF-8 bytes\n",
                 static_cast<long long>(records.size()), static_cast<unsigned long long>(bytes),
-                records.isEmpty() ? 0.0 : static_cast<double>(units) / (records.size() * 6));
+                records.empty() ? 0.0 : static_cast<double>(units) / static_cast<double>(records.size() * 6));
 }
 
 bool queries(const Search::SearchIndex &index, const QStringList &querySet, int repeats,
@@ -514,13 +515,13 @@ bool queries(const Search::SearchIndex &index, const QStringList &querySet, int 
         for (int mode = 0; mode < 2; ++mode) {
             if (modeChoice != 2 && modeChoice != mode) continue;
             Search::SearchQuery previousQuery;
-            QVector<int> previousMatches;
+            std::vector<int> previousMatches;
             QVector<qint64> samples;
             int matches = 0;
             for (const QString &prefix : parts) {
-                const auto parsed = Search::SearchQuery::parse(prefix);
+                const auto parsed = Search::SearchQuery::parse(prefix.toStdString());
                 const bool narrow = incremental && Search::narrows(previousQuery, parsed);
-                QVector<int> nextMatches;
+                std::vector<int> nextMatches;
                 QVector<qint64> repeatsNs;
                 for (int rep = 0; rep < repeats; ++rep) {
                     QElapsedTimer timer;
@@ -583,13 +584,13 @@ bool runScale(const Records &original, int scale, const Search::CacheSignature &
     phase("index build", timer.nsecsElapsed());
 
     timer.start();
-    if (!Search::IndexCache::write(cachePath, signature, index.records())) return false;
+    if (!Search::IndexCache::write(cachePath.toStdString(), signature, index.records())) return false;
     phase("cache write", timer.nsecsElapsed());
     std::printf("  cache size           %lld bytes\n", static_cast<long long>(QFileInfo(cachePath).size()));
     timer.start();
-    auto loaded = Search::IndexCache::read(cachePath);
+    auto loaded = Search::IndexCache::read(cachePath.toStdString());
     const qint64 readNs = timer.nsecsElapsed();
-    if (loaded.ok && loaded.records.size() == index.size()) {
+    if (loaded.ok && static_cast<int>(loaded.records.size()) == index.size()) {
         phase("cache read", readNs);
     } else {
         std::printf("  %-20s unavailable (reader rejected %lld records after %.3f ms)\n",
@@ -638,18 +639,18 @@ int verifyBounds(const Records &records, int samples, quint64 seed)
     const auto pick = [&](qsizetype n) {
         return std::uniform_int_distribution<qsizetype>(0, std::max<qsizetype>(0, n - 1))(rng);
     };
-    const auto fieldOf = [&](const Search::SearchRecord &r) -> const QString & {
+    const auto fieldOf = [&](const Search::SearchRecord &r) -> QString {
         switch (pick(6)) {
-        case 0: return r.normTitle;
-        case 1: return r.normArtist;
-        case 2: return r.normAlbumArtist;
-        case 3: return r.normAlbum;
-        case 4: return r.normFilename;
-        default: return r.normPath;
+        case 0: return QString::fromStdString(r.normTitle);
+        case 1: return QString::fromStdString(r.normArtist);
+        case 2: return QString::fromStdString(r.normAlbumArtist);
+        case 3: return QString::fromStdString(r.normAlbum);
+        case 4: return QString::fromStdString(r.normFilename);
+        default: return QString::fromStdString(r.normPath);
         }
     };
     const auto fragment = [&](const Search::SearchRecord &r) {
-        const QStringList segments = fieldOf(r).split(Search::Fold::kSegmentSeparator);
+        const QStringList segments = fieldOf(r).split(QChar(Search::Fold::kSegmentSeparator));
         const QString text = segments[pick(segments.size())];
         if (text.isEmpty()) return QStringLiteral("a");
         const qsizetype start = pick(text.size());
@@ -661,11 +662,11 @@ int verifyBounds(const Records &records, int samples, quint64 seed)
                                      "path:", "file:", "albumartist:"};
     long long checks = 0, failures = 0;
     for (int s = 0; s < samples; ++s) {
-        const auto &rec = records[pick(records.size())];
-        const auto &other = records[pick(records.size())];
+        const auto &rec = records[static_cast<std::size_t>(pick(static_cast<qsizetype>(records.size())))];
+        const auto &other = records[static_cast<std::size_t>(pick(static_cast<qsizetype>(records.size())))];
         const auto term = [&](const Search::SearchRecord &from) {
             if (pick(5) == 0) {
-                const QStringList segments = fieldOf(from).split(Search::Fold::kSegmentSeparator);
+                const QStringList segments = fieldOf(from).split(QChar(Search::Fold::kSegmentSeparator));
                 return randomBoundaryTerm(randomWord(segments[pick(segments.size())], fragment(from), pick), pick);
             }
             return QString::fromLatin1(prefixes[pick(std::size(prefixes))]) + fragment(from)
@@ -674,7 +675,7 @@ int verifyBounds(const Records &records, int samples, quint64 seed)
         QString query = term(pick(10) < 7 ? rec : other);
         if (pick(4) == 0) query += QStringLiteral(" | ") + term(pick(2) ? rec : other);
         if (pick(4) == 0) query += QLatin1Char(' ') + fragment(pick(2) ? rec : other);
-        const auto parsed = Search::SearchQuery::parse(query);
+        const auto parsed = Search::SearchQuery::parse(query.toStdString());
         const auto masks = Search::recordNormMasks(rec);
         const auto termMasks = Search::termCharacterMasks(parsed);
         for (const bool fuzzy : {false, true}) {
@@ -692,7 +693,7 @@ int verifyBounds(const Records &records, int samples, quint64 seed)
                 if (++failures <= 20) {
                     std::printf("FAIL %s: query [%s] %s truth=%d bound=%d exact=%d title=[%s]\n", why,
                                 qPrintable(query), fuzzy ? "fuzzy" : "plain", truth, bound, exact,
-                                qPrintable(rec.title));
+                                rec.title.c_str());
                 }
             }
         }
@@ -717,7 +718,7 @@ Divergence divergenceDetail(const Search::SearchRecord &rec, const Search::Searc
         one.build({record});
         int total = 0;
         const auto results = one.match(q, fuzzy, {}, &total);
-        const int indexScore = total && !results.isEmpty() ? results.front().score : INT_MIN;
+        const int indexScore = total && !results.empty() ? results.front().score : INT_MIN;
         return std::pair{indexScore, Search::matchSearchRecord(record, q, fuzzy)};
     };
     const auto side = [](int indexScore, int referenceScore) {
@@ -725,7 +726,7 @@ Divergence divergenceDetail(const Search::SearchRecord &rec, const Search::Searc
         if (referenceScore == INT_MIN) return QStringLiteral("index-adds");
         return QStringLiteral("index-scores");
     };
-    struct Field { const char *name; QString Search::SearchRecord::*norm; };
+    struct Field { const char *name; std::string Search::SearchRecord::*norm; };
     static constexpr Field fields[] = {
         {"title", &Search::SearchRecord::normTitle}, {"artist", &Search::SearchRecord::normArtist},
         {"albumartist", &Search::SearchRecord::normAlbumArtist}, {"album", &Search::SearchRecord::normAlbum},
@@ -738,7 +739,7 @@ Divergence divergenceDetail(const Search::SearchRecord &rec, const Search::Searc
         const Field *differing = nullptr;
         int fieldIndex = indexScore, fieldReference = referenceScore;
         for (const Field &f : fields) {
-            if ((rec.*f.norm).isEmpty()) continue;
+            if ((rec.*f.norm).empty()) continue;
             Search::SearchRecord only;
             only.*f.norm = rec.*f.norm;
             std::tie(fieldIndex, fieldReference) = decide(only, single);
@@ -756,9 +757,9 @@ Divergence divergenceDetail(const Search::SearchRecord &rec, const Search::Searc
         const QString negated = term.negate ? QStringLiteral(" negated") : QString();
         return {QStringLiteral("%1%2 %3 %4").arg(branch, negated, side(fieldIndex, fieldReference), field),
                 QStringLiteral("term [%1]%2 field %3 branch %4 %5 index=%6 reference=%7 norm [%8]")
-                    .arg(term.rawText, negated, field, branch, side(fieldIndex, fieldReference))
+                    .arg(QString::fromStdString(term.rawText), negated, field, branch, side(fieldIndex, fieldReference))
                     .arg(fieldIndex).arg(fieldReference)
-                    .arg(differing ? rec.*differing->norm : QString())};
+                    .arg(differing ? QString::fromStdString(rec.*differing->norm) : QString())};
     }
     return {QStringLiteral("whole query"), QStringLiteral("only the full query differs")};
 }
@@ -788,8 +789,8 @@ int verifyIndex(const Records &records, int samples, quint64 seed)
     // One term from a random field of `rec`: a piece of it under a random
     // operator, or, one time in five, a `'word'` term around one of its words.
     const auto term = [&](const Search::SearchRecord &rec) {
-        const QString *fields[] = {&rec.normTitle, &rec.normArtist, &rec.normAlbum, &rec.normPath, &rec.normFilename};
-        const QStringList segments = fields[pick(5)]->split(Search::Fold::kSegmentSeparator);
+        const std::string *fields[] = {&rec.normTitle, &rec.normArtist, &rec.normAlbum, &rec.normPath, &rec.normFilename};
+        const QStringList segments = QString::fromStdString(*fields[pick(5)]).split(QChar(Search::Fold::kSegmentSeparator));
         const QString text = segments[pick(segments.size())];
         QString piece = text.mid(pick(std::max<qsizetype>(1, text.size())), 1 + pick(6)).trimmed();
         if (piece.isEmpty()) piece = QStringLiteral("a");
@@ -799,28 +800,27 @@ int verifyIndex(const Records &records, int samples, quint64 seed)
         return result;
     };
     for (int s = 0; s < samples; ++s) {
-        QString query = term(records[pick(records.size())]);
+        QString query = term(records[static_cast<std::size_t>(pick(static_cast<qsizetype>(records.size())))]);
         // One query in four ORs a term from another record, and one in eight
         // a second alternative.
         if (pick(4) == 0) {
-            query += QStringLiteral(" | ") + term(records[pick(records.size())]);
-            if (pick(2) == 0) query += QStringLiteral(" | ") + term(records[pick(records.size())]);
+            query += QStringLiteral(" | ") + term(records[static_cast<std::size_t>(pick(static_cast<qsizetype>(records.size())))]);
+            if (pick(2) == 0) query += QStringLiteral(" | ") + term(records[static_cast<std::size_t>(pick(static_cast<qsizetype>(records.size())))]);
         }
         if (pick(5) == 0) query += QStringLiteral(" ") + QString(QChar(static_cast<char16_t>(u'a' + pick(26))));
-        const auto parsed = Search::SearchQuery::parse(query);
+        const auto parsed = Search::SearchQuery::parse(query.toStdString());
         orQueries += std::ranges::any_of(parsed.terms, &Search::Term::orWithPrevious);
         wordQueries += std::ranges::any_of(parsed.terms, &Search::Term::wordBoundary);
         for (const bool fuzzy : {false, true}) {
-            std::vector<int> referenceScores(static_cast<std::size_t>(records.size()));
+            std::vector<int> referenceScores(records.size());
             {
                 std::vector<std::thread> threads;
-                const qsizetype chunk = (records.size() + workers - 1) / workers;
+                const std::size_t chunk = (records.size() + static_cast<std::size_t>(workers) - 1) / static_cast<std::size_t>(workers);
                 for (int w = 0; w < workers; ++w) {
                     threads.emplace_back([&, w] {
-                        const qsizetype hi = std::min(records.size(), (w + 1) * chunk);
-                        for (qsizetype i = w * chunk; i < hi; ++i) {
-                            referenceScores[static_cast<std::size_t>(i)] =
-                                Search::matchSearchRecord(records[i], parsed, fuzzy);
+                        const std::size_t hi = std::min(records.size(), static_cast<std::size_t>(w + 1) * chunk);
+                        for (std::size_t i = static_cast<std::size_t>(w) * chunk; i < hi; ++i) {
+                            referenceScores[i] = Search::matchSearchRecord(records[i], parsed, fuzzy);
                         }
                     });
                 }
@@ -828,23 +828,21 @@ int verifyIndex(const Records &records, int samples, quint64 seed)
             }
             struct Hit { int score; int index; };
             std::vector<Hit> truth;
-            for (int i = 0; i < records.size(); ++i) {
-                if (referenceScores[static_cast<std::size_t>(i)] != INT_MIN) {
-                    truth.push_back({referenceScores[static_cast<std::size_t>(i)], i});
+            for (std::size_t i = 0; i < records.size(); ++i) {
+                if (referenceScores[i] != INT_MIN) {
+                    truth.push_back({referenceScores[i], static_cast<int>(i)});
                 }
             }
             std::sort(truth.begin(), truth.end(), [](const Hit &a, const Hit &b) {
                 return a.score != b.score ? a.score > b.score : a.index < b.index;
             });
             int total = 0;
-            QVector<int> matching;
+            std::vector<int> matching;
             const auto results = index.match(parsed, fuzzy, {}, &total, &matching);
-            bool sameTop = results.size() == static_cast<qsizetype>(
-                std::min<std::size_t>(truth.size(), Search::kMaxResults));
-            qsizetype firstRank = -1;
-            for (qsizetype r = 0; r < std::min<qsizetype>(results.size(), static_cast<qsizetype>(truth.size())); ++r) {
-                if (results[r].index != truth[static_cast<std::size_t>(r)].index
-                    || results[r].score != truth[static_cast<std::size_t>(r)].score) {
+            bool sameTop = results.size() == std::min<std::size_t>(truth.size(), Search::kMaxResults);
+            std::size_t firstRank = static_cast<std::size_t>(-1);
+            for (std::size_t r = 0; r < std::min(results.size(), truth.size()); ++r) {
+                if (results[r].index != truth[r].index || results[r].score != truth[r].score) {
                     sameTop = false;
                     firstRank = r;
                     break;
@@ -861,22 +859,22 @@ int verifyIndex(const Records &records, int samples, quint64 seed)
             // reference ranks into the list that the index left out.
             int record = -1;
             const QSet<int> indexed(matching.cbegin(), matching.cend());
-            for (int i = 0; i < records.size() && record < 0; ++i) {
-                if (indexed.contains(i) != (referenceScores[static_cast<std::size_t>(i)] != INT_MIN)) record = i;
+            for (std::size_t i = 0; i < records.size() && record < 0; ++i) {
+                if (indexed.contains(static_cast<int>(i)) != (referenceScores[i] != INT_MIN)) record = static_cast<int>(i);
             }
-            for (qsizetype r = 0; r < results.size() && record < 0; ++r) {
+            for (std::size_t r = 0; r < results.size() && record < 0; ++r) {
                 if (results[r].score != referenceScores[static_cast<std::size_t>(results[r].index)]) {
                     record = results[r].index;
                 }
             }
-            if (record < 0 && firstRank >= 0) {
+            if (record < 0 && firstRank != static_cast<std::size_t>(-1)) {
                 QSet<int> shown;
                 for (const auto &result : results) shown.insert(result.index);
                 for (std::size_t r = 0; r < std::min<std::size_t>(truth.size(), Search::kMaxResults) && record < 0; ++r) {
                     if (!shown.contains(truth[r].index)) record = truth[r].index;
                 }
             }
-            const Divergence divergence = record >= 0 ? divergenceDetail(records[record], parsed, fuzzy)
+            const Divergence divergence = record >= 0 ? divergenceDetail(records[static_cast<std::size_t>(record)], parsed, fuzzy)
                                                       : Divergence{QStringLiteral("top list length"), QString()};
             const QString kind = QStringLiteral("%1 %2").arg(fuzzy ? "fuzzy" : "plain", divergence.kind);
             ++classes[kind];
@@ -986,9 +984,9 @@ int synthesizeLibrary(const QString &path, int trackCount)
         return out;
     };
 
-    Database db(QStringLiteral("bench-synthesize"));
-    if (!db.open(path)) {
-        std::fprintf(stderr, "database open failed: %s\n", qPrintable(db.lastError()));
+    Database db("bench-synthesize");
+    if (!db.open(path.toStdString())) {
+        std::fprintf(stderr, "database open failed: %s\n", db.lastError().c_str());
         return 1;
     }
     QElapsedTimer timer;
@@ -1016,31 +1014,31 @@ int synthesizeLibrary(const QString &path, int trackCount)
         Phrase title = phrase(script, 1 + static_cast<int>(pick(4)));
         if (pick(8) == 0) title.text += QStringLiteral(" (Live)");
         Track track;
-        track.artistName = artist.text;
-        track.albumArtistName = artist.text;
-        track.albumTitle = album.text;
-        track.title = title.text;
-        track.artistSort = artist.reading;
-        track.albumArtistSort = artist.reading;
-        track.albumSort = album.reading;
-        track.titleSort = title.reading;
+        track.artistName = artist.text.toStdString();
+        track.albumArtistName = artist.text.toStdString();
+        track.albumTitle = album.text.toStdString();
+        track.title = title.text.toStdString();
+        track.artistSort = artist.reading.toStdString();
+        track.albumArtistSort = artist.reading.toStdString();
+        track.albumSort = album.reading.toStdString();
+        track.titleSort = title.reading.toStdString();
         track.trackNumber = number % kTracksPerAlbum + 1;
         track.discNumber = 1;
-        track.date = QString::number(1960 + static_cast<int>(pick(66)));
+        track.date = std::to_string(1960 + static_cast<int>(pick(66)));
         track.durationMs = 120'000 + static_cast<qint64>(pick(300'000));
-        track.codec = QStringLiteral("flac");
+        track.codec = "flac";
         track.sampleRateHz = 44'100;
         track.bitrateKbps = 900;
         track.channels = 2;
         track.fileSize = 30'000'000;
         track.fileMtime = 1'700'000'000 + number;
         track.parentDir = QStringLiteral("/synthetic/%1/%2 [%3]")
-                              .arg(artist.text, album.text).arg(number / kTracksPerAlbum);
+                              .arg(artist.text, album.text).arg(number / kTracksPerAlbum).toStdString();
         track.filename = QStringLiteral("%1 %2.flac")
-                             .arg(track.trackNumber, 2, 10, QLatin1Char('0')).arg(title.text);
-        track.path = track.parentDir + QLatin1Char('/') + track.filename;
+                             .arg(track.trackNumber, 2, 10, QLatin1Char('0')).arg(title.text).toStdString();
+        track.path = track.parentDir + '/' + track.filename;
         if (!db.upsertTrack(track)) {
-            std::fprintf(stderr, "insert failed: %s\n", qPrintable(db.lastError()));
+            std::fprintf(stderr, "insert failed: %s\n", db.lastError().c_str());
             db.rollbackTransaction();
             return 1;
         }
@@ -1054,16 +1052,16 @@ int synthesizeLibrary(const QString &path, int trackCount)
 // The bytes the on-disk cache would hold for these records, under a fixed
 // signature so two builds of one library compare equal exactly when every
 // serialized record field does.
-QByteArray serializedIndexDigest(const QVector<Search::SearchRecord> &records, const QString &scratch)
+QByteArray serializedIndexDigest(const std::vector<Search::SearchRecord> &records, const QString &scratch)
 {
     Search::CacheSignature fixed;
     fixed.formatVersion = Search::IndexCache::kFormatVersion;
     fixed.foldVersion = Search::Fold::cacheSignature();
     fixed.schemaVersion = 1;
-    fixed.databaseId = QStringLiteral("bench");
-    fixed.databasePath = QStringLiteral("bench");
+    fixed.databaseId = "bench";
+    fixed.databasePath = "bench";
     fixed.contentRevision = 0;
-    if (!Search::IndexCache::write(scratch, fixed, records)) return {};
+    if (!Search::IndexCache::write(scratch.toStdString(), fixed, records)) return {};
     QFile file(scratch);
     if (!file.open(QIODevice::ReadOnly)) return {};
     QCryptographicHash hash(QCryptographicHash::Sha256);
@@ -1080,7 +1078,7 @@ int coldBuild(Database &db, const QString &librarySqlite, const QString &scratch
     timer.start();
     Search::SearchIndex index;
     const auto cursor = db.beginTrackSearchStream();
-    QVector<Search::SearchRecord> batch;
+    std::vector<Search::SearchRecord> batch;
     qint64 firstBatchNs = -1;
     qint64 cursorNs = 0;
     QElapsedTimer step;
@@ -1088,11 +1086,11 @@ int coldBuild(Database &db, const QString &librarySqlite, const QString &scratch
         step.start();
         more = cursor->nextBatch(3000, batch);
         cursorNs += step.nsecsElapsed();
-        if (!cursor->lastError().isEmpty()) {
-            std::fprintf(stderr, "cursor failed: %s\n", qPrintable(cursor->lastError()));
+        if (!cursor->lastError().empty()) {
+            std::fprintf(stderr, "cursor failed: %s\n", cursor->lastError().c_str());
             return 1;
         }
-        if (batch.isEmpty()) continue;
+        if (batch.empty()) continue;
         index.append(std::move(batch));
         if (firstBatchNs < 0) firstBatchNs = timer.nsecsElapsed();
     }
@@ -1114,7 +1112,7 @@ int coldBuild(Database &db, const QString &librarySqlite, const QString &scratch
         out.write(digest + '\n');
     }
 
-    QVector<Search::SearchRecord> raw;
+    std::vector<Search::SearchRecord> raw;
     {
         auto rawDb = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(librarySqlite));
         if (!rawDb) return 1;
@@ -1146,7 +1144,7 @@ int coldBuild(Database &db, const QString &librarySqlite, const QString &scratch
 
     timer.start();
     {
-        QHash<QString, QString> pool;
+        Search::StringInternPool pool;
         for (const auto &record : raw) {
             auto copy = record;
             Search::foldRecordNorms(copy, &pool);
@@ -1158,22 +1156,22 @@ int coldBuild(Database &db, const QString &librarySqlite, const QString &scratch
                 100.0 * static_cast<double>(foldNs) / static_cast<double>(streamNs));
 
     const auto fields = [](const Search::SearchRecord &r) {
-        return std::array<const QString *, 10>{&r.title, &r.artistName, &r.albumArtistName, &r.albumTitle,
-                                               &r.filename, &r.path, &r.titleSort, &r.artistSort,
-                                               &r.albumArtistSort, &r.albumSort};
+        return std::array<const std::string *, 10>{&r.title, &r.artistName, &r.albumArtistName, &r.albumTitle,
+                                                   &r.filename, &r.path, &r.titleSort, &r.artistSort,
+                                                   &r.albumArtistSort, &r.albumSort};
     };
-    qsizetype sink = 0;
+    std::size_t sink = 0;
     timer.start();
     for (const auto &record : raw) {
-        for (const QString *field : fields(record)) {
-            if (!field->isEmpty()) sink += Search::Fold::foldText(*field).size();
+        for (const std::string *field : fields(record)) {
+            if (!field->empty()) sink += Search::Fold::foldText(*field).size();
         }
     }
     const qint64 primaryNs = timer.nsecsElapsed();
     timer.start();
     for (const auto &record : raw) {
-        for (const QString *field : fields(record)) {
-            if (!field->isEmpty()) sink += Search::Fold::foldSegments(*field).size();
+        for (const std::string *field : fields(record)) {
+            if (!field->empty()) sink += Search::Fold::foldSegments(*field).size();
         }
     }
     const qint64 segmentsNs = timer.nsecsElapsed();
@@ -1219,8 +1217,8 @@ int refreshProbe(const QString &librarySqlite, const QString &cacheDir)
         published.store(ok);
         written.store(clock.nsecsElapsed());
     });
-    auto c6 = worker->indexError.connectScoped([&](const QString &error) {
-        std::fprintf(stderr, "index error: %s\n", qPrintable(error));
+    auto c6 = worker->indexError.connectScoped([&](const std::string &error) {
+        std::fprintf(stderr, "index error: %s\n", error.c_str());
         failed.store(true);
     });
     std::jthread thread([&]() {
@@ -1432,9 +1430,9 @@ int main(int argc, char **argv)
     }
     std::printf("source: %s\nDatabase::open enables WAL and migrations; opening a private copy: %s\n",
                 qPrintable(library), qPrintable(privateLibrary));
-    Database db(QStringLiteral("bench-search"));
-    if (!db.open(privateLibrary)) {
-        std::fprintf(stderr, "database open failed: %s\n", qPrintable(db.lastError()));
+    Database db("bench-search");
+    if (!db.open(privateLibrary.toStdString())) {
+        std::fprintf(stderr, "database open failed: %s\n", db.lastError().c_str());
         return 1;
     }
     if (coldBuildMode) {

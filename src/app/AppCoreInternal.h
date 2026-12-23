@@ -94,7 +94,7 @@
 #include "extensions/ExtensionHost.h"
 #include "extensions/ExtensionCatalogueWire.h"
 #include "extensions/CatalogueObservation.h"
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "native/Json.h"
 #include "scrobble/HistoryWriter.h"
 #include "db/SettingsMirror.h"

@@ -142,17 +142,17 @@ SourceAvailability populateServiceAvailability(
             if (!address) continue;
             if (base.listings.contains(source.accepted.id)) continue;
 
-            const QString service = QString::fromStdString(address->service);
-            const QString key = QString::fromStdString(address->key);
+            const std::string &service = address->service;
+            const std::string &key = address->key;
             if (!address->accountScoped) {
                 const auto routed = routing.routePublicListing(service, key);
                 if (routed.status != ServiceRouteResult::Status::Routed) continue;
                 const auto ext = routing.extension(routed.extensionId);
                 ListingRoute route;
                 route.service = address->service;
-                route.extensionId = routed.extensionId.toStdString();
-                if (ext && !ext->activeConnectionId.isEmpty())
-                    route.connection = ext->activeConnectionId.toStdString();
+                route.extensionId = routed.extensionId;
+                if (ext && !ext->activeConnectionId.empty())
+                    route.connection = ext->activeConnectionId;
                 auto &entry = base.listings[source.accepted.id];
                 entry.preferred = route;
                 if (!route.connection.empty())
@@ -160,24 +160,24 @@ SourceAvailability populateServiceAvailability(
             } else {
                 if (!address->ownerRead) continue;
                 const auto &owner = address->owner;
-                const QString ownerExt = owner ? QString::fromStdString(owner->extension) : QString{};
-                const QString ownerAccount = owner ? QString::fromStdString(owner->account) : QString{};
-                const QString instance = address->instance ? QString::fromStdString(*address->instance) : QString{};
+                const std::string ownerExt = owner ? owner->extension : std::string{};
+                const std::string ownerAccount = owner ? owner->account : std::string{};
+                const std::string instance = address->instance ? *address->instance : std::string{};
                 const auto routed = routing.routeAccountListing(service, key, ownerExt, ownerAccount, instance);
-                const bool isLegacyMedia = (ownerAccount == QLatin1String("media")
-                    || (ownerExt.isEmpty() && ownerAccount.isEmpty()))
-                    && (instance.isEmpty() || instance == service + QLatin1String("/media/recording/recording"));
+                const bool isLegacyMedia = (ownerAccount == "media"
+                    || (ownerExt.empty() && ownerAccount.empty()))
+                    && (instance.empty() || instance == service + "/media/recording/recording");
                 const bool extensionOwned = (ownerAccount == ExtensionCatalogue::extensionOwnerAccountToken || isLegacyMedia)
-                    && routed.connectionId.isEmpty();
+                    && routed.connectionId.empty();
                 if (routed.status != ServiceRouteResult::Status::Routed
-                    || (routed.connectionId.isEmpty() && !extensionOwned)) continue;
+                    || (routed.connectionId.empty() && !extensionOwned)) continue;
                 ListingRoute route;
-                route.connection = routed.connectionId.toStdString();
+                route.connection = routed.connectionId;
                 route.service = address->service;
                 route.accountMatched = true;
                 route.extensionOwned = extensionOwned;
                 route.listingInstance = address->instance;
-                route.extensionId = routed.extensionId.toStdString();
+                route.extensionId = routed.extensionId;
                 auto &entry = base.listings[source.accepted.id];
                 entry.preferred = route;
                 if (!route.connection.empty())

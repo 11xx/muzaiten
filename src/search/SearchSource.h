@@ -2,13 +2,21 @@
 
 #include "search/IndexCache.h"
 
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+class Database;
 namespace muzaiten::domain { class CorePath; class CoreStore; }
 
 namespace Search {
 
 struct SearchReadBudgets {
-    qsizetype browseMemoryBytes = 128 * 1024 * 1024;
-    qsizetype maxRecords = 300000;
+    std::ptrdiff_t browseMemoryBytes = 128 * 1024 * 1024;
+    std::ptrdiff_t maxRecords = 300000;
 };
 
 // The caller holds a profile DB read transaction. This object pins the
@@ -22,7 +30,7 @@ public:
     ~SelectedSearchSource();
 
     const CacheSignature &signature() const { return m_signature; }
-    QVector<SearchRecord> read(const std::function<bool()> &cancelled) const;
+    std::vector<SearchRecord> read(const std::function<bool()> &cancelled) const;
 
 private:
     std::unique_ptr<muzaiten::domain::CoreStore> m_core;
@@ -32,7 +40,7 @@ private:
     Budgets m_budgets;
 };
 
-QString scopedCachePath(const muzaiten::domain::CorePath *path);
+std::string scopedCachePath(const muzaiten::domain::CorePath *path);
 CacheSignature readSelectedSignature(const Database &profile, const muzaiten::domain::CorePath &path,
     const muzaiten::domain::CoreStore &core);
 CacheSignature liveSignature(Database &profile, const muzaiten::domain::CorePath *path);

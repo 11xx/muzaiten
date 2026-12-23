@@ -3,12 +3,6 @@
 #include "features/FeatureStore.h"
 #include "projections/MappedProjection.h"
 
-#include <QList>
-#include <QPair>
-#include <QString>
-#include <QStringList>
-#include <QVector>
-
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -18,6 +12,8 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace muzaiten::projections {
 
@@ -45,41 +41,41 @@ public:
 
     struct PathMatch {
         std::uint32_t groupIdx = 0;
-        qint64 groupId = -1;
+        std::int64_t groupId = -1;
         std::string_view fileVersion;
         std::string_view contentKey;
     };
 
     struct RankedGroup {
-        qint64 groupId = -1;
+        std::int64_t groupId = -1;
         std::uint32_t groupIdx = 0;
         float score = 0.0F;
     };
 
-    static QString defaultIndexPath(const QString &featuresDbPath, const QString &cacheDir = {});
-    static std::string computeStamp(const QString &featuresDbPath, bool qualifiedMode);
+    static std::string defaultIndexPath(const std::string &featuresDbPath, const std::string &cacheDir = {});
+    static std::string computeStamp(const std::string &featuresDbPath, bool qualifiedMode);
 
     // Compiles features.sqlite into an atomically published features.idx file.
     // Fails cleanly without replacing the existing index if features.sqlite
     // changes concurrently during compilation.
-    static bool build(const QString &featuresDbPath,
-                      const QString &indexPath,
+    static bool build(const std::string &featuresDbPath,
+                      const std::string &indexPath,
                       bool qualifiedMode,
-                      QString *errorOut = nullptr);
+                      std::string *errorOut = nullptr);
 
     // Opens and validates features.idx against featuresDbPath's current stamp.
     // Returns nullptr when missing, stale, corrupt, or on a non-local FS.
-    static std::shared_ptr<const FeaturesProjection> open(const QString &featuresDbPath,
-                                                          const QString &indexPath,
+    static std::shared_ptr<const FeaturesProjection> open(const std::string &featuresDbPath,
+                                                          const std::string &indexPath,
                                                           bool qualifiedMode,
                                                           const OpenOptions &options = {},
                                                           OpenFailure *failureOut = nullptr);
 
     // Convenience: tries open(), builds on miss/stale, then re-opens.
-    static std::shared_ptr<const FeaturesProjection> openOrBuild(const QString &featuresDbPath,
-                                                                 const QString &indexPath,
+    static std::shared_ptr<const FeaturesProjection> openOrBuild(const std::string &featuresDbPath,
+                                                                 const std::string &indexPath,
                                                                  bool qualifiedMode,
-                                                                 QString *errorOut = nullptr);
+                                                                 std::string *errorOut = nullptr);
 
     int schemaVersion() const noexcept { return m_schemaVersion; }
     bool qualified() const noexcept { return m_qualified; }
@@ -92,32 +88,32 @@ public:
     std::size_t neighborEdgeCount() const noexcept { return m_neighborEdges.size(); }
     bool hasContentKeys() const noexcept { return !m_contentKeys.empty(); }
 
-    std::optional<std::uint32_t> groupIndex(qint64 groupId) const noexcept;
-    qint64 groupIdAt(std::uint32_t groupIdx) const noexcept { return m_groupIds[groupIdx]; }
-    std::span<const qint64> groupIds() const noexcept { return m_groupIds; }
+    std::optional<std::uint32_t> groupIndex(std::int64_t groupId) const noexcept;
+    std::int64_t groupIdAt(std::uint32_t groupIdx) const noexcept { return m_groupIds[groupIdx]; }
+    std::span<const std::int64_t> groupIds() const noexcept { return m_groupIds; }
 
-    FeatureStore::Scalars scalarsForGroup(qint64 groupId) const noexcept;
+    FeatureStore::Scalars scalarsForGroup(std::int64_t groupId) const noexcept;
     FeatureStore::Scalars scalarsForGroupIdx(std::uint32_t groupIdx) const noexcept;
 
     bool hasEmbeddingForGroupIdx(std::uint32_t groupIdx) const noexcept;
-    QVector<float> embeddingForGroup(qint64 groupId) const;
-    QVector<float> embeddingForGroupIdx(std::uint32_t groupIdx) const;
+    std::vector<float> embeddingForGroup(std::int64_t groupId) const;
+    std::vector<float> embeddingForGroupIdx(std::uint32_t groupIdx) const;
 
     std::span<const PackedNeighbor> rawNeighborsForGroupIdx(std::uint32_t groupIdx) const noexcept;
-    QList<QPair<qint64, double>> neighborsOfGroup(qint64 groupId, int limit) const;
+    std::vector<std::pair<std::int64_t, double>> neighborsOfGroup(std::int64_t groupId, int limit) const;
 
     std::optional<PathMatch> findPath(std::string_view utf8Path) const noexcept;
-    QVector<qint64> groupsForContentKey(std::string_view contentKey) const;
-    QStringList pathsInGroup(qint64 groupId) const;
+    std::vector<std::int64_t> groupsForContentKey(std::string_view contentKey) const;
+    std::vector<std::string> pathsInGroup(std::int64_t groupId) const;
     std::span<const std::uint32_t> pathIndicesInGroupIdx(std::uint32_t groupIdx) const noexcept;
     std::string_view pathAt(std::uint32_t pathEntryIdx) const noexcept;
 
     // Linear scan over dense float16 embeddings against queryVector (automatically
     // L2-normalized), returning top `limit` groups by cosine similarity.
     // Optional `acceptGroup` predicate lets callers restrict to selected groups.
-    QVector<RankedGroup> rankQuery(std::span<const float> queryVector,
-                                   int limit,
-                                   const std::function<bool(qint64)> &acceptGroup = {}) const;
+    std::vector<RankedGroup> rankQuery(std::span<const float> queryVector,
+                                       int limit,
+                                       const std::function<bool(std::int64_t)> &acceptGroup = {}) const;
 
     const std::shared_ptr<const MappedSnapshot> &snapshot() const noexcept { return m_snapshot; }
 
@@ -157,7 +153,7 @@ private:
     std::shared_ptr<const MappedSnapshot> m_snapshot;
     int m_schemaVersion = 0;
     bool m_qualified = false;
-    qint64 m_generationId = -1;
+    std::int64_t m_generationId = -1;
     int m_vectorDim = 0;
     int m_neighborTopK = 0;
     std::string_view m_capability;
@@ -165,7 +161,7 @@ private:
     std::string_view m_checkpointSha256;
     std::string_view m_featureRevision;
 
-    std::span<const qint64> m_groupIds;
+    std::span<const std::int64_t> m_groupIds;
     std::span<const PackedScalars> m_scalars;
     std::span<const std::int32_t> m_groupToEmbRow;
     std::span<const std::uint32_t> m_embRowToGroupIdx;

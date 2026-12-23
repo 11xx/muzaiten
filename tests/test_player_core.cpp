@@ -18,6 +18,14 @@ static QString fileUrl(const QString &path)
 {
     return QString::fromUtf8(QUrl::fromLocalFile(path).toEncoded());
 }
+static QString fileUrl(const std::string &path)
+{
+    return fileUrl(QString::fromStdString(path));
+}
+static QString fileUrl(const char *path)
+{
+    return fileUrl(QString::fromUtf8(path));
+}
 
 // Fake backend: records calls, lets tests drive gapless/finished transitions.
 class FakeBackend final : public PlaybackBackend {
@@ -166,7 +174,7 @@ public:
     {
         Async::Result<PlayableSource> result;
         result.status = Async::Status::Ok;
-        result.value = PlayableSource{QString(QStringLiteral("https://example.invalid/stream")), 0, {}, false};
+        result.value = PlayableSource{"https://example.invalid/stream", 0, {}, false};
         done(result);
         return ++m_lastRequest;
     }
@@ -195,14 +203,14 @@ public:
         auto done = std::move(requests[row].done);
         Async::Result<PlayableSource> result;
         result.status = Async::Status::Ok;
-        result.value = PlayableSource{QString(QStringLiteral("https://example.invalid/stream")), expiry, {}, false};
+        result.value = PlayableSource{"https://example.invalid/stream", expiry, {}, false};
         done(std::move(result));
     }
 };
 
 namespace {
 
-Track makeTrack(const QString &path)
+Track makeTrack(const std::string &path)
 {
     Track track;
     track.path = path;
@@ -210,11 +218,39 @@ Track makeTrack(const QString &path)
     return track;
 }
 
-QVector<Track> makeTracks(const QStringList &paths)
+Track makeTrack(const char *path)
 {
-    QVector<Track> tracks;
-    for (const QString &path : paths) {
+    return makeTrack(std::string(path));
+}
+
+Track makeTrack(const QString &path)
+{
+    return makeTrack(path.toStdString());
+}
+
+std::vector<Track> makeTracks(const std::vector<std::string> &paths)
+{
+    std::vector<Track> tracks;
+    for (const std::string &path : paths) {
         tracks.push_back(makeTrack(path));
+    }
+    return tracks;
+}
+
+std::vector<Track> makeTracks(std::initializer_list<const char *> paths)
+{
+    std::vector<Track> tracks;
+    for (const char *path : paths) {
+        tracks.push_back(makeTrack(std::string(path)));
+    }
+    return tracks;
+}
+
+std::vector<Track> makeTracks(const QStringList &paths)
+{
+    std::vector<Track> tracks;
+    for (const QString &path : paths) {
+        tracks.push_back(makeTrack(path.toStdString()));
     }
     return tracks;
 }
@@ -384,7 +420,7 @@ void PlayerCoreTest::playAtStartsTrackAndPreparesNext()
     m_core->playAt(0);
 
     QCOMPARE(m_core->queueIndex(), 0);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/a"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/a"));
     QCOMPARE(started.count(), 1);
     QCOMPARE(m_backend->playedUrls.size(), 1);
     QCOMPARE(m_backend->playedUrls.last(), fileUrl("/a"));
@@ -398,26 +434,26 @@ void PlayerCoreTest::appendAndPlayJumpsToExistingEntry()
     m_core->playAt(0);
 
     m_core->appendAndPlay(makeTrack("/b"));
-    QCOMPARE(m_core->queue().size(), 2);  // no duplicate appended
+    QCOMPARE(m_core->queue().size(), std::size_t(2));  // no duplicate appended
     QCOMPARE(m_core->queueIndex(), 1);
 
     muzaiten::test::NativeSignalSpy aboutToAdd(m_core.get()->aboutToAddTracks);
     m_core->appendAndPlay(makeTrack("/c"));
     QCOMPARE(aboutToAdd.count(), 1);
-    QCOMPARE(m_core->queue().size(), 3);
+    QCOMPARE(m_core->queue().size(), std::size_t(3));
     QCOMPARE(m_core->queueIndex(), 2);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/c"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/c"));
 
     auto selected = makeTrack("/original");
-    selected.localFile = LocalFileIdentity{QStringLiteral("file"), 2, {}};
+    selected.localFile = LocalFileIdentity{"file", 2, {}};
     auto restored = selected;
-    restored.queueOccurrenceBody = "restored";
+    restored.queueOccurrenceBody = {'r','e','s','t','o','r','e','d'};
     m_core->resetQueue({restored});
-    m_core->setPathResolver([](const Track &entry) {
-        return entry.queueOccurrenceBody.isEmpty() ? entry.path : QStringLiteral("/alternate");
+    m_core->setPathResolver([](const Track &entry) -> std::string {
+        return entry.queueOccurrenceBody.empty() ? entry.path : std::string("/alternate");
     });
     m_core->appendAndPlay(selected);
-    QCOMPARE(m_core->queue().size(), 2);
+    QCOMPARE(m_core->queue().size(), std::size_t(2));
     QCOMPARE(m_backend->playedUrls.last(), fileUrl(selected.path));
 }
 
@@ -427,13 +463,13 @@ void PlayerCoreTest::playTracksNextInsertsAfterCurrent()
     m_core->playAt(0);
 
     m_core->playTracksNext(makeTracks({"/x", "/y"}));
-    QCOMPARE(m_core->queue().size(), 4);
-    QCOMPARE(m_core->queue().at(1).path, QStringLiteral("/x"));
-    QCOMPARE(m_core->queue().at(2).path, QStringLiteral("/y"));
+    QCOMPARE(m_core->queue().size(), std::size_t(4));
+    QCOMPARE(m_core->queue().at(1).path, std::string("/x"));
+    QCOMPARE(m_core->queue().at(2).path, std::string("/y"));
     QCOMPARE(m_core->playNextInsertIndex(), 3);
     // A second batch lands after the first (batch ordering is preserved).
     m_core->playTracksNext(makeTracks({"/z"}));
-    QCOMPARE(m_core->queue().at(3).path, QStringLiteral("/z"));
+    QCOMPARE(m_core->queue().at(3).path, std::string("/z"));
     QCOMPARE(m_core->playNextInsertIndex(), 4);
     // The prepared next must follow the new order.
     QCOMPARE(m_backend->preparedUrls.last(), fileUrl("/x"));
@@ -447,9 +483,9 @@ void PlayerCoreTest::queueMutationStabilizesAudibleSuccessorBeforeReordering()
 
     m_core->playTracksNext(makeTracks({"/x"}));
 
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/b"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/b"));
     QCOMPARE(m_core->queueIndex(), 1);
-    QCOMPARE(m_core->queue().at(2).path, QStringLiteral("/x"));
+    QCOMPARE(m_core->queue().at(2).path, std::string("/x"));
     QVERIFY(m_backend->stabilizeCalls > 0);
 }
 
@@ -462,13 +498,13 @@ void PlayerCoreTest::removingCurrentAdvancesPlayback()
     muzaiten::test::NativeSignalSpy changed(m_core.get()->currentTrackChanged);
     m_core->removeRows({1});  // remove the track that's playing
 
-    QCOMPARE(m_core->queue().size(), 2);
+    QCOMPARE(m_core->queue().size(), std::size_t(2));
     QCOMPARE(m_core->queueIndex(), 1);
     // It advances onto and plays the successor (/c) rather than leaving the
     // removed /b audio playing.
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/c"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/c"));
     QCOMPARE(m_backend->playedUrls.last(), fileUrl("/c"));
-    QCOMPARE(changed.last().at(0).value<Track>().path, QStringLiteral("/c"));
+    QCOMPARE(changed.last().at(0).value<Track>().path, std::string("/c"));
     QCOMPARE(changed.last().at(1).toBool(), true);  // new track playing → scrobbler notified
 }
 
@@ -481,7 +517,7 @@ void PlayerCoreTest::removingCurrentWhilePausedStaysPausedOnNext()
 
     m_core->removeRows({1});
     QCOMPARE(m_core->queueIndex(), 1);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/c"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/c"));
     // Stay paused, but on the new current so the backend source matches the queue.
     QCOMPARE(m_backend->loadedPausedUrls.last(), fileUrl("/c"));
     QCOMPARE(m_backend->state(), PlaybackBackend::State::Paused);
@@ -494,9 +530,9 @@ void PlayerCoreTest::removingLastTrackClearsPlayback()
 
     muzaiten::test::NativeSignalSpy cleared(m_core.get()->playbackCleared);
     m_core->removeRows({0});
-    QVERIFY(m_core->queue().isEmpty());
+    QVERIFY(m_core->queue().empty());
     QCOMPARE(m_core->queueIndex(), -1);
-    QVERIFY(m_core->currentTrack().path.isEmpty());
+    QVERIFY(m_core->currentTrack().path.empty());
     QCOMPARE(cleared.count(), 1);
     QVERIFY(m_backend->stopCalls > 0);
 }
@@ -509,8 +545,8 @@ void PlayerCoreTest::removalFiltersInvalidRowsAndMarksSuccessorAutomatic()
 
     m_core->removeRows({-1, 1, 99});
 
-    QCOMPARE(m_core->queue().size(), 2);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/c"));
+    QCOMPARE(m_core->queue().size(), std::size_t(2));
+    QCOMPARE(m_core->currentTrack().path, std::string("/c"));
     QCOMPARE(indexChanged.count(), 1);
     QCOMPARE(indexChanged.first().at(0).toInt(), 1);
     QCOMPARE(indexChanged.first().at(1).toBool(), false);
@@ -525,7 +561,7 @@ void PlayerCoreTest::removingOtherRowDoesNotRepresentCurrentTrack()
     m_core->removeRows({0});
 
     QCOMPARE(m_core->queueIndex(), 0);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/b"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/b"));
     QCOMPARE(represented.count(), 0);
 }
 
@@ -537,8 +573,8 @@ void PlayerCoreTest::clearKeepingCurrentDoesNotRepresentCurrentTrack()
 
     m_core->clearKeepingCurrent();
 
-    QCOMPARE(m_core->queue().size(), 1);
-    QCOMPARE(m_core->queue().first().path, QStringLiteral("/b"));
+    QCOMPARE(m_core->queue().size(), std::size_t(1));
+    QCOMPARE(m_core->queue().front().path, std::string("/b"));
     QCOMPARE(m_core->queueIndex(), 0);
     QCOMPARE(represented.count(), 0);
 }
@@ -546,8 +582,8 @@ void PlayerCoreTest::clearKeepingCurrentDoesNotRepresentCurrentTrack()
 void PlayerCoreTest::unresolvableTrackSkipsWithoutLeavingOldAudio()
 {
     m_core->resetQueue(makeTracks({"/a", "/missing", "/c"}));
-    m_core->setPathResolver([](const Track &track) {
-        return track.path == QLatin1String("/missing") ? QString() : track.path;
+    m_core->setPathResolver([](const Track &track) -> std::string {
+        return track.path == "/missing" ? std::string() : track.path;
     });
     m_core->playAt(0);
 
@@ -555,16 +591,16 @@ void PlayerCoreTest::unresolvableTrackSkipsWithoutLeavingOldAudio()
     m_core->playAt(1);
 
     QCOMPARE(unresolvable.count(), 1);
-    QCOMPARE(unresolvable.first().at(0).value<Track>().path, QStringLiteral("/missing"));
+    QCOMPARE(unresolvable.first().at(0).value<Track>().path, std::string("/missing"));
     QCOMPARE(m_core->queueIndex(), 2);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/c"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/c"));
     QCOMPARE(m_backend->playedUrls.last(), fileUrl("/c"));
 }
 
 void PlayerCoreTest::allUnresolvableRepeatQueueStops()
 {
     m_core->resetQueue(makeTracks({"/missing-a", "/missing-b"}));
-    m_core->setPathResolver([](const Track &) { return QString(); });
+    m_core->setPathResolver([](const Track &) -> std::string { return {}; });
     m_core->setRepeatMode(RepeatMode::All);
 
     m_core->playAt(0);
@@ -626,7 +662,7 @@ void PlayerCoreTest::gaplessAdvanceMovesIndexWithoutReveal()
     emit m_backend->preparedTrackStarted();
 
     QCOMPARE(m_core->queueIndex(), 1);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/b"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/b"));
     QCOMPARE(indexChanged.count(), 1);
     QCOMPARE(indexChanged.last().at(1).toBool(), false);  // not user-initiated
     QCOMPARE(started.count(), 1);
@@ -661,14 +697,14 @@ void PlayerCoreTest::trackFinishedEmittedOnBackendFinish()
     emit m_backend->finished();   // /a played out; auto-advance to /b
 
     QCOMPARE(finished.count(), 1);
-    QCOMPARE(finished.last().at(0).value<Track>().path, QStringLiteral("/a"));
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/b"));
+    QCOMPARE(finished.last().at(0).value<Track>().path, std::string("/a"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/b"));
 
     // End-of-queue finish (no successor) still reports the outgoing track ended.
     finished.clear();
     emit m_backend->finished();
     QCOMPARE(finished.count(), 1);
-    QCOMPARE(finished.last().at(0).value<Track>().path, QStringLiteral("/b"));
+    QCOMPARE(finished.last().at(0).value<Track>().path, std::string("/b"));
 }
 
 void PlayerCoreTest::trackFinishedEmittedOnGaplessAdvance()
@@ -680,8 +716,8 @@ void PlayerCoreTest::trackFinishedEmittedOnGaplessAdvance()
     emit m_backend->preparedTrackStarted();   // gapless takeover; finished() never fires
 
     QCOMPARE(finished.count(), 1);
-    QCOMPARE(finished.last().at(0).value<Track>().path, QStringLiteral("/a"));
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/b"));
+    QCOMPARE(finished.last().at(0).value<Track>().path, std::string("/a"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/b"));
 }
 
 void PlayerCoreTest::backendFinishMarksNonGaplessAdvanceAutomatic()
@@ -725,10 +761,10 @@ void PlayerCoreTest::clearKeepingCurrentKeepsOnlyCurrent()
     m_core->playAt(1);
 
     m_core->clearKeepingCurrent();
-    QCOMPARE(m_core->queue().size(), 1);
-    QCOMPARE(m_core->queue().first().path, QStringLiteral("/b"));
+    QCOMPARE(m_core->queue().size(), std::size_t(1));
+    QCOMPARE(m_core->queue().front().path, std::string("/b"));
     QCOMPARE(m_core->queueIndex(), 0);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/b"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/b"));
 }
 
 void PlayerCoreTest::metadataPatchUpdatesRowsWithoutQueueReset()
@@ -741,24 +777,24 @@ void PlayerCoreTest::metadataPatchUpdatesRowsWithoutQueueReset()
     muzaiten::test::NativeSignalSpy currentUpdated(m_core.get()->currentTrackUpdated);
 
     Track patched = makeTrack(QStringLiteral("/b"));
-    patched.title = QStringLiteral("patched b");
+    patched.title = "patched b";
     m_core->patchTracksFromMetadata({patched});
 
     QCOMPARE(queueReset.count(), 0);
     QCOMPARE(rowsChanged.count(), 1);
     QCOMPARE(rowsChanged.first().at(0).value<QVector<int>>(), QVector<int>{1});
     QCOMPARE(currentUpdated.count(), 0);
-    QCOMPARE(m_core->queue().at(1).title, QStringLiteral("patched b"));
+    QCOMPARE(m_core->queue().at(1).title, std::string("patched b"));
 
     patched = makeTrack(QStringLiteral("/a"));
-    patched.title = QStringLiteral("patched a");
+    patched.title = "patched a";
     m_core->patchTracksFromMetadata({patched});
 
     QCOMPARE(queueReset.count(), 0);
     QCOMPARE(rowsChanged.count(), 2);
     QCOMPARE(rowsChanged.last().at(0).value<QVector<int>>(), QVector<int>{0});
     QCOMPARE(currentUpdated.count(), 1);
-    QCOMPARE(currentUpdated.last().at(0).value<Track>().title, QStringLiteral("patched a"));
+    QCOMPARE(currentUpdated.last().at(0).value<Track>().title, std::string("patched a"));
 }
 
 void PlayerCoreTest::missingPatchUpdatesRowsWithoutQueueReset()
@@ -770,7 +806,7 @@ void PlayerCoreTest::missingPatchUpdatesRowsWithoutQueueReset()
     muzaiten::test::NativeSignalSpy rowsChanged(m_core.get()->queueTracksChanged);
     muzaiten::test::NativeSignalSpy currentUpdated(m_core.get()->currentTrackUpdated);
 
-    m_core->markTracksMissing({QStringLiteral("/a"), QStringLiteral("/b")});
+    m_core->markTracksMissing({"/a", "/b"});
 
     QCOMPARE(queueReset.count(), 0);
     QCOMPARE(rowsChanged.count(), 1);
@@ -790,7 +826,7 @@ void PlayerCoreTest::repeatAllWrapsAtEndOfQueue()
     // Auto-advance past the last track wraps to the first.
     emit m_backend->finished();
     QCOMPARE(m_core->queueIndex(), 0);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/a"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/a"));
 
     // A manual Next on the last track wraps too.
     m_core->playAt(1);
@@ -808,7 +844,7 @@ void PlayerCoreTest::repeatAllGaplesslyPreparesFirstTrack()
 
     emit m_backend->preparedTrackStarted();
     QCOMPARE(m_core->queueIndex(), 0);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/a"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/a"));
 }
 
 void PlayerCoreTest::repeatOneReplaysCurrentTrack()
@@ -917,13 +953,13 @@ void PlayerCoreTest::shuffleAppendAndPlayRefreshesBucket()
     QCOMPARE(m_core->queueIndex(), 1);
 
     m_core->appendAndPlay(makeTrack("/a"));
-    QCOMPARE(m_core->queue().size(), 2);
+    QCOMPARE(m_core->queue().size(), std::size_t(2));
     QCOMPARE(m_core->queueIndex(), 0);
     m_core->next();
     QCOMPARE(m_core->queueIndex(), 1);
 
     m_core->appendAndPlay(makeTrack("/c"));
-    QCOMPARE(m_core->queue().size(), 3);
+    QCOMPARE(m_core->queue().size(), std::size_t(3));
     QCOMPARE(m_core->queueIndex(), 2);
     m_core->next();
     QVERIFY(m_core->queueIndex() != 2);
@@ -992,8 +1028,8 @@ void PlayerCoreTest::previousAndDirectJumpEmitNavigationSignal()
 void PlayerCoreTest::libraryShuffleInjectsLibraryTrack()
 {
     m_core->resetQueue(makeTracks({"/a", "/b"}));
-    m_core->setRandomTrackProvider([](int, const QSet<QString> &) {
-        return QVector<Track>{makeTrack(QStringLiteral("/lib"))};
+    m_core->setRandomTrackProvider([](int, const std::unordered_set<std::string> &) {
+        return std::vector<Track>{makeTrack(QStringLiteral("/lib"))};
     });
     m_core->setShuffleMode(ShuffleMode::Library);
     m_core->setLibraryShufflePercent(100);  // always inject
@@ -1006,12 +1042,12 @@ void PlayerCoreTest::libraryShuffleInjectsLibraryTrack()
     muzaiten::test::NativeSignalSpy userAdd(m_core.get()->aboutToAddTracks);
 
     m_core->next();
-    QCOMPARE(m_core->queue().size(), 3);
-    QCOMPARE(m_core->queue().last().path, QStringLiteral("/lib"));
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/lib"));
+    QCOMPARE(m_core->queue().size(), std::size_t(3));
+    QCOMPARE(m_core->queue().back().path, std::string("/lib"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/lib"));
     QCOMPARE(m_backend->playedUrls.last(), fileUrl("/lib"));
     QCOMPARE(injected.count(), 1);
-    QCOMPARE(injected.first().first().value<Track>().path, QStringLiteral("/lib"));
+    QCOMPARE(injected.first().first().value<Track>().path, std::string("/lib"));
     QCOMPARE(userAdd.count(), 0);
 }
 
@@ -1019,9 +1055,9 @@ void PlayerCoreTest::radioShuffleAtPercent100InjectsRadioProviderTrack()
 {
     m_core->resetQueue(makeTracks({"/a", "/b"}));
     int radioCalls = 0;
-    m_core->setRadioProvider([&radioCalls](int, const QSet<QString> &) {
+    m_core->setRadioProvider([&radioCalls](int, const std::unordered_set<std::string> &) {
         ++radioCalls;
-        return QVector<Track>{makeTrack(QStringLiteral("/radio"))};
+        return std::vector<Track>{makeTrack(QStringLiteral("/radio"))};
     });
     m_core->setShuffleMode(ShuffleMode::Radio);
     m_core->setRadioShufflePercent(100);
@@ -1032,9 +1068,9 @@ void PlayerCoreTest::radioShuffleAtPercent100InjectsRadioProviderTrack()
 
     m_core->next();
     QVERIFY(radioCalls > 0);
-    QCOMPARE(m_core->queue().size(), 3);
-    QCOMPARE(m_core->queue().last().path, QStringLiteral("/radio"));
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/radio"));
+    QCOMPARE(m_core->queue().size(), std::size_t(3));
+    QCOMPARE(m_core->queue().back().path, std::string("/radio"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/radio"));
     QCOMPARE(injected.count(), 1);
     QCOMPARE(userAdd.count(), 0);
     QVERIFY(!m_core->radioActive());
@@ -1044,9 +1080,9 @@ void PlayerCoreTest::radioShuffleAtPercent0UsesQueueShuffle()
 {
     m_core->resetQueue(makeTracks({"/a", "/b", "/c"}));
     int radioCalls = 0;
-    m_core->setRadioProvider([&radioCalls](int, const QSet<QString> &) {
+    m_core->setRadioProvider([&radioCalls](int, const std::unordered_set<std::string> &) {
         ++radioCalls;
-        return QVector<Track>{makeTrack(QStringLiteral("/radio"))};
+        return std::vector<Track>{makeTrack(QStringLiteral("/radio"))};
     });
     m_core->setShuffleMode(ShuffleMode::Radio);
     m_core->setRadioShufflePercent(0);
@@ -1054,7 +1090,7 @@ void PlayerCoreTest::radioShuffleAtPercent0UsesQueueShuffle()
 
     m_core->next();
     QCOMPARE(radioCalls, 0);
-    QCOMPARE(m_core->queue().size(), 3);
+    QCOMPARE(m_core->queue().size(), std::size_t(3));
     QVERIFY(m_core->currentTrack().path == QStringLiteral("/b")
             || m_core->currentTrack().path == QStringLiteral("/c"));
 }
@@ -1063,9 +1099,9 @@ void PlayerCoreTest::explicitRadioActiveTakesPrecedenceOverRadioShuffleRoll()
 {
     m_core->resetQueue(makeTracks({"/a", "/b"}));
     int radioCalls = 0;
-    m_core->setRadioProvider([&radioCalls](int, const QSet<QString> &) {
+    m_core->setRadioProvider([&radioCalls](int, const std::unordered_set<std::string> &) {
         ++radioCalls;
-        return QVector<Track>{makeTrack(QStringLiteral("/radio"))};
+        return std::vector<Track>{makeTrack(QStringLiteral("/radio"))};
     });
     m_core->setShuffleMode(ShuffleMode::Radio);
     m_core->setRadioShufflePercent(100);
@@ -1073,21 +1109,21 @@ void PlayerCoreTest::explicitRadioActiveTakesPrecedenceOverRadioShuffleRoll()
     m_core->playAt(0);
 
     m_core->next();
-    QCOMPARE(m_core->queue().size(), 2);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/b"));
+    QCOMPARE(m_core->queue().size(), std::size_t(2));
+    QCOMPARE(m_core->currentTrack().path, std::string("/b"));
     QVERIFY(m_core->radioActive());
 }
 
 void PlayerCoreTest::dsdTakeoverDefersThenStartsNatively()
 {
     Track dsd = makeTrack(QStringLiteral("/music/test.dsf"));
-    dsd.codec = QStringLiteral("dsf");
+    dsd.codec = "dsf";
     m_core->resetQueue({dsd});
     m_core->setPlaybackStartPlanner([](const Track &track) {
         PlayerCore::PlaybackStartPlan plan;
         if (isDsdTrack(track)) {
             plan.action = PlayerCore::PlaybackStartPlan::Action::DeferForDsdTakeover;
-            plan.device = QStringLiteral("hw:3");
+            plan.device = "hw:3";
         }
         return plan;
     });
@@ -1112,12 +1148,12 @@ void PlayerCoreTest::dsdTakeoverDefersThenStartsNatively()
 void PlayerCoreTest::deferredDsdTakeoverRestoresSavedPosition()
 {
     Track dsd = makeTrack(QStringLiteral("/music/restore.dsf"));
-    dsd.codec = QStringLiteral("dsf");
+    dsd.codec = "dsf";
     m_core->resetQueue({dsd});
     m_core->setPlaybackStartPlanner([](const Track &) {
         PlayerCore::PlaybackStartPlan plan;
         plan.action = PlayerCore::PlaybackStartPlan::Action::DeferForDsdTakeover;
-        plan.device = QStringLiteral("hw:999");
+        plan.device = "hw:999";
         return plan;
     });
 
@@ -1139,12 +1175,12 @@ void PlayerCoreTest::deferredDsdTakeoverRestoresSavedPosition()
 void PlayerCoreTest::deferredDsdTakeoverWithoutAutoSeekLeavesTransportToCaller()
 {
     Track dsd = makeTrack(QStringLiteral("/music/restore-external.dsf"));
-    dsd.codec = QStringLiteral("dsf");
+    dsd.codec = "dsf";
     m_core->resetQueue({dsd});
     m_core->setPlaybackStartPlanner([](const Track &) {
         PlayerCore::PlaybackStartPlan plan;
         plan.action = PlayerCore::PlaybackStartPlan::Action::DeferForDsdTakeover;
-        plan.device = QStringLiteral("hw:999");
+        plan.device = "hw:999";
         return plan;
     });
 
@@ -1165,17 +1201,17 @@ void PlayerCoreTest::deferredDsdTakeoverWithoutAutoSeekLeavesTransportToCaller()
 void PlayerCoreTest::declinedDsdSkipsContiguousBlockUntilPlaybackStarts()
 {
     Track first = makeTrack(QStringLiteral("/music/one.dsf"));
-    first.codec = QStringLiteral("dsf");
+    first.codec = "dsf";
     Track second = makeTrack(QStringLiteral("/music/two.dff"));
-    second.codec = QStringLiteral("dff");
+    second.codec = "dff";
     Track pcm = makeTrack(QStringLiteral("/music/three.flac"));
-    pcm.codec = QStringLiteral("flac");
+    pcm.codec = "flac";
     m_core->resetQueue({first, second, pcm});
     m_core->setPlaybackStartPlanner([](const Track &track) {
         PlayerCore::PlaybackStartPlan plan;
         if (isDsdTrack(track)) {
             plan.action = PlayerCore::PlaybackStartPlan::Action::DeferForDsdTakeover;
-            plan.device = QStringLiteral("hw:3");
+            plan.device = "hw:3";
         }
         return plan;
     });
@@ -1203,16 +1239,16 @@ void PlayerCoreTest::declinedDsdUnderRepeatAllStopsInsteadOfLooping()
     // them all. Repeat All would otherwise hand decideAutoNext() an endless supply
     // of rows; the skip cascade must terminate (and not recurse a frame per row).
     Track a = makeTrack(QStringLiteral("/music/a.dsf"));
-    a.codec = QStringLiteral("dsf");
+    a.codec = "dsf";
     Track b = makeTrack(QStringLiteral("/music/b.dsf"));
-    b.codec = QStringLiteral("dsf");
+    b.codec = "dsf";
     m_core->resetQueue({a, b});
     m_core->setRepeatMode(RepeatMode::All);
     m_core->setPlaybackStartPlanner([](const Track &track) {
         PlayerCore::PlaybackStartPlan plan;
         if (isDsdTrack(track)) {
             plan.action = PlayerCore::PlaybackStartPlan::Action::DeferForDsdTakeover;
-            plan.device = QStringLiteral("hw:3");
+            plan.device = "hw:3";
         }
         return plan;
     });
@@ -1316,7 +1352,7 @@ void PlayerCoreTest::stopAfterReplacementAfterFinalConditionDoesNotTrigger()
     QCOMPARE(m_core->stopAfterStatus().mode, PlayerCore::StopAfterMode::NaturalCompletions);
     QCOMPARE(m_core->stopAfterStatus().remainingCompletions, 3);
     QCOMPARE(m_core->queueIndex(), 1);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/b"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/b"));
     QCOMPARE(m_backend->state(), PlaybackBackend::State::Playing);
 }
 
@@ -1410,19 +1446,19 @@ void PlayerCoreTest::stopAfterFinalGaplessAdvancePausesActualRow()
 
     QCOMPARE(m_core->stopAfterStatus().mode, PlayerCore::StopAfterMode::None);
     QCOMPARE(m_core->queueIndex(), 1);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/b"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/b"));
     QCOMPARE(m_backend->state(), PlaybackBackend::State::Paused);
     QCOMPARE(m_backend->pauseCalls, 1);
     QCOMPARE(triggered.count(), 1);
     QCOMPARE(m_backend->preparedUrls.last(), fileUrl("/c"));
-    QCOMPARE(currentChanged.last().at(0).value<Track>().path, QStringLiteral("/b"));
+    QCOMPARE(currentChanged.last().at(0).value<Track>().path, std::string("/b"));
     QCOMPARE(currentChanged.last().at(1).toBool(), false);
 
     currentChanged.clear();
     m_core->play();
 
     QCOMPARE(currentChanged.count(), 1);
-    QCOMPARE(currentChanged.last().at(0).value<Track>().path, QStringLiteral("/b"));
+    QCOMPARE(currentChanged.last().at(0).value<Track>().path, std::string("/b"));
     QCOMPARE(currentChanged.last().at(1).toBool(), true);
     QCOMPARE(m_backend->state(), PlaybackBackend::State::Playing);
 }
@@ -1437,7 +1473,7 @@ void PlayerCoreTest::stagedStartResumesStoppedSourceViaToggle()
     m_core->armStopAfterCompletions(1);
     emit m_backend->finished();
 
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/b"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/b"));
     QCOMPARE(m_backend->state(), PlaybackBackend::State::Stopped);
     QCOMPARE(currentChanged.last().at(1).toBool(), false);
 
@@ -1445,7 +1481,7 @@ void PlayerCoreTest::stagedStartResumesStoppedSourceViaToggle()
     m_core->togglePlayPause();
 
     QCOMPARE(currentChanged.count(), 1);
-    QCOMPARE(currentChanged.last().at(0).value<Track>().path, QStringLiteral("/b"));
+    QCOMPARE(currentChanged.last().at(0).value<Track>().path, std::string("/b"));
     QCOMPARE(currentChanged.last().at(1).toBool(), true);
     QCOMPARE(m_backend->state(), PlaybackBackend::State::Playing);
 }
@@ -1481,7 +1517,7 @@ void PlayerCoreTest::stagedStartSurvivesQueuePreservingMutations()
     m_core->play();
 
     QCOMPARE(currentChanged.count(), 1);
-    QCOMPARE(currentChanged.last().at(0).value<Track>().path, QStringLiteral("/b"));
+    QCOMPARE(currentChanged.last().at(0).value<Track>().path, std::string("/b"));
     QCOMPARE(currentChanged.last().at(1).toBool(), true);
 
     m_core->resetQueue(makeTracks({"/a", "/b"}));
@@ -1494,7 +1530,7 @@ void PlayerCoreTest::stagedStartSurvivesQueuePreservingMutations()
     m_core->play();
 
     QCOMPARE(currentChanged.count(), 1);
-    QCOMPARE(currentChanged.last().at(0).value<Track>().path, QStringLiteral("/b"));
+    QCOMPARE(currentChanged.last().at(0).value<Track>().path, std::string("/b"));
     QCOMPARE(currentChanged.last().at(1).toBool(), true);
 }
 
@@ -1558,13 +1594,13 @@ void PlayerCoreTest::stopAfterManualNavigationClearsStagedNotification()
     m_core->armStopAfterCompletions(1);
     emit m_backend->finished();
 
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/b"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/b"));
     QCOMPARE(currentChanged.last().at(1).toBool(), false);
 
     currentChanged.clear();
     m_core->playAt(2, true, false, /*explicitJump=*/true);
     QCOMPARE(currentChanged.count(), 1);
-    QCOMPARE(currentChanged.last().at(0).value<Track>().path, QStringLiteral("/c"));
+    QCOMPARE(currentChanged.last().at(0).value<Track>().path, std::string("/c"));
     QCOMPARE(currentChanged.last().at(1).toBool(), true);
 
     m_core->play();
@@ -1575,28 +1611,28 @@ void PlayerCoreTest::prepareNextKeepsNestedPreparationTarget()
 {
     bool reentered = false;
     m_core->setRadioActive(true);
-    m_core->setRadioProvider([&reentered, this](int, const QSet<QString> &) {
+    m_core->setRadioProvider([&reentered, this](int, const std::unordered_set<std::string> &) {
         if (!reentered) {
             reentered = true;
             m_core->resetQueue(makeTracks({"/a", "/b"}), 0, 1);
             m_core->prepareNext();
-            return QVector<Track>{makeTrack(QStringLiteral("/stale"))};
+            return std::vector<Track>{makeTrack(QStringLiteral("/stale"))};
         }
-        return QVector<Track>{};
+        return std::vector<Track>{};
     });
     m_core->resetQueue(makeTracks({"/a"}), 0, 1);
     m_core->playAt(0);
 
     QVERIFY(reentered);
     QCOMPARE(m_core->queueIndex(), 0);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/a"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/a"));
     QCOMPARE(m_backend->currentSource(), fileUrl("/a"));
     QCOMPARE(m_backend->preparedUrls.last(), fileUrl("/b"));
 
     emit m_backend->preparedTrackStarted();
 
     QCOMPARE(m_core->queueIndex(), 1);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/b"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/b"));
     QCOMPARE(m_backend->currentSource(), fileUrl("/b"));
 }
 
@@ -1651,7 +1687,7 @@ void PlayerCoreTest::stopAfterFinalRepeatOneStagesCurrentRow()
     QCOMPARE(triggered.count(), 1);
     QCOMPARE(m_core->stopAfterStatus().mode, PlayerCore::StopAfterMode::None);
     QCOMPARE(m_core->queueIndex(), 0);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/a"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/a"));
     QCOMPARE(m_backend->loadedPausedUrls.last(), fileUrl("/a"));
     QCOMPARE(m_backend->loadedPausedPositions.last(), 0);
     QCOMPARE(m_backend->state(), PlaybackBackend::State::Paused);
@@ -1665,7 +1701,7 @@ void PlayerCoreTest::stopAfterFinalCompletionStagesExistingRow()
     m_core->playAt(0);
     QStringList queueBefore;
     for (const Track &track : m_core->queue()) {
-        queueBefore.push_back(track.path);
+        queueBefore.push_back(QString::fromStdString(track.path));
     }
     muzaiten::test::NativeSignalSpy currentChanged(m_core.get()->currentTrackChanged);
     const int outputModesBefore = m_backend->outputModes.size();
@@ -1676,25 +1712,25 @@ void PlayerCoreTest::stopAfterFinalCompletionStagesExistingRow()
     QCOMPARE(m_core->stopAfterStatus().mode, PlayerCore::StopAfterMode::None);
     QStringList queueAfter;
     for (const Track &track : m_core->queue()) {
-        queueAfter.push_back(track.path);
+        queueAfter.push_back(QString::fromStdString(track.path));
     }
     QCOMPARE(queueAfter, queueBefore);
     QCOMPARE(m_core->queueIndex(), 1);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/b"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/b"));
     QCOMPARE(m_backend->loadedPausedUrls.last(), fileUrl("/b"));
     QCOMPARE(m_backend->loadedPausedPositions.last(), 0);
     QCOMPARE(m_backend->preparedUrls.last(), fileUrl("/c"));
     QCOMPARE(m_backend->outputModes.size(), outputModesBefore + 1);
     QCOMPARE(m_backend->outputModes.last(), PlaybackBackend::OutputMode::Normal);
     QCOMPARE(m_backend->state(), PlaybackBackend::State::Paused);
-    QCOMPARE(currentChanged.last().at(0).value<Track>().path, QStringLiteral("/b"));
+    QCOMPARE(currentChanged.last().at(0).value<Track>().path, std::string("/b"));
     QVERIFY(!currentChanged.last().at(1).toBool());
 
     currentChanged.clear();
     m_core->play();
 
     QCOMPARE(currentChanged.count(), 1);
-    QCOMPARE(currentChanged.last().at(0).value<Track>().path, QStringLiteral("/b"));
+    QCOMPARE(currentChanged.last().at(0).value<Track>().path, std::string("/b"));
     QVERIFY(currentChanged.last().at(1).toBool());
     QCOMPARE(m_backend->state(), PlaybackBackend::State::Playing);
     QVERIFY(m_core->radioActive());
@@ -1703,9 +1739,9 @@ void PlayerCoreTest::stopAfterFinalCompletionStagesExistingRow()
 void PlayerCoreTest::resetQueuePreservesDistinctOccurrences()
 {
     auto rows = makeTracks({"/repeated", "/repeated", "/repeated", "/last"});
-    rows[0].queueOccurrenceId = rows[1].queueOccurrenceId = QStringLiteral("first");
-    rows[1].queueOccurrenceBody = "duplicate";
-    rows[3].queueOccurrenceId = QStringLiteral("last");
+    rows[0].queueOccurrenceId = rows[1].queueOccurrenceId = "first";
+    rows[1].queueOccurrenceBody = {'d','u','p','l','i','c','a','t','e'};
+    rows[3].queueOccurrenceId = "last";
     m_core->resetQueue(rows, 1, 3);
     const auto &restored = m_core->queue();
     QCOMPARE(restored.size(), rows.size());
@@ -1715,8 +1751,8 @@ void PlayerCoreTest::resetQueuePreservesDistinctOccurrences()
     QSet<QString> ids;
     for (qsizetype i = 0; i < restored.size(); ++i) {
         QCOMPARE(restored[i].path, rows[i].path);
-        QVERIFY(!restored[i].queueOccurrenceId.isEmpty());
-        ids.insert(restored[i].queueOccurrenceId);
+        QVERIFY(!restored[i].queueOccurrenceId.empty());
+        ids.insert(QString::fromStdString(restored[i].queueOccurrenceId));
     }
     QCOMPARE(ids.size(), rows.size());
     QCOMPARE(m_core->queueIndex(), 1);
@@ -1730,13 +1766,13 @@ void PlayerCoreTest::pendingPlayFollowsOccurrence()
     DeferredMediaResolver resolver;
     m_core->setMediaResolver(&resolver);
     const QScopeGuard detach([this] { m_core->setMediaResolver(nullptr); });
-    const auto uri = MediaRef{QStringLiteral("example.provider"), QStringLiteral("repeat")}.toUri();
+    const auto uri = MediaRef{"example.provider", "repeat"}.toUri();
     m_core->resetQueue(makeTracks({"/before", uri, uri, "/after"}));
     const auto id = m_core->queue().at(1).queueOccurrenceId;
-    QVERIFY(id.startsWith(QStringLiteral("occurrence_")));
+    QVERIFY(id.starts_with("occurrence_"));
     QVERIFY(id != m_core->queue().at(2).queueOccurrenceId);
     m_core->appendTracks({m_core->queue().at(1)});
-    QVERIFY(id != m_core->queue().last().queueOccurrenceId);
+    QVERIFY(id != m_core->queue().back().queueOccurrenceId);
     m_core->playAt(1);
     QCOMPARE(resolver.requests.at(0).purpose, ResolvePurpose::Play);
     QCOMPARE(resolver.requests.at(0).track.queueOccurrenceId, id);
@@ -1759,7 +1795,7 @@ void PlayerCoreTest::supersededPlayRejectsLateResolve()
     DeferredMediaResolver resolver;
     m_core->setMediaResolver(&resolver);
     const QScopeGuard detach([this] { m_core->setMediaResolver(nullptr); });
-    const auto uri = MediaRef{QStringLiteral("example.provider"), QStringLiteral("late")}.toUri();
+    const auto uri = MediaRef{"example.provider", "late"}.toUri();
     m_core->resetQueue(makeTracks({uri, "/local", uri}));
     m_core->playAt(0);
     m_core->removeRows({0});
@@ -1787,7 +1823,7 @@ void PlayerCoreTest::expiredPreparedLeaseResolvesAgain()
         m_core->setClock({});
         m_core->setMediaResolver(nullptr);
     });
-    const auto uri = MediaRef{QStringLiteral("example.provider"), QStringLiteral("next")}.toUri();
+    const auto uri = MediaRef{"example.provider", "next"}.toUri();
     m_core->resetQueue(makeTracks({"/local", uri}));
     m_core->playAt(0);
     QCOMPARE(resolver.requests.at(0).purpose, ResolvePurpose::PrepareNext);
@@ -1797,7 +1833,7 @@ void PlayerCoreTest::expiredPreparedLeaseResolvesAgain()
     emit m_backend->finished();
     QCOMPARE(resolver.requests.size(), 2);
     QCOMPARE(resolver.requests.at(1).purpose, ResolvePurpose::Revalidate);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/local"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/local"));
     QCOMPARE(m_backend->playedUrls.size(), 1);
     resolver.complete(1);
     QCOMPARE(m_core->currentTrack().path, uri);
@@ -1818,40 +1854,39 @@ void PlayerCoreTest::preparedQueueEditAndDeeperPushback()
             purposes.append(purpose);
             const int id = ++nextId;
             PlayableSource source;
-            source.url = QString(QStringLiteral("http://127.0.0.1:9/%1").arg(id));
+            source.url = "http://127.0.0.1:9/" + std::to_string(id);
             source.local = false;
-            source.extensionId = QStringLiteral("example.provider");
+            source.extensionId = "example.provider";
             source.mediaPath = track.path;
             source.queueOccurrenceId = track.queueOccurrenceId;
             source.expiresAtMs = QDateTime::currentMSecsSinceEpoch() + 60000;
             source.representation.mode = StreamRepresentation::Mode::Ranged;
             source.representation.contentLength = 100000;
             source.representation.etag = "\"v1\"";
-            source.lease = {source.extensionId, QStringLiteral("lease-%1").arg(id),
-                            track.queueOccurrenceId, QStringLiteral("acct"), 1, 1, source.expiresAtMs};
-            source.connectionId = QStringLiteral("acct");
-            issued.append(source.lease.leaseId);
+            source.lease = {source.extensionId, "lease-" + std::to_string(id),
+                            track.queueOccurrenceId, "acct", 1, 1, source.expiresAtMs};
+            source.connectionId = "acct";
+            issued.append(QString::fromStdString(source.lease.leaseId));
             done({static_cast<Async::RequestId>(id), 0, Async::Status::Ok, source, {}});
             return static_cast<Async::RequestId>(id);
         }
         Async::RequestId prefetch(const Track &, int depth, const QualityPolicy &, Done done) override
         {
             depths.append(depth);
-            done({0, 0, Async::Status::Failed, {}, {QStringLiteral("capacity_exhausted"),
-                                                     QStringLiteral("Capacity full")}});
+            done({0, 0, Async::Status::Failed, {}, {"capacity_exhausted", "Capacity full"}});
             return 0;
         }
         PrefetchLimits prefetchLimits(const Track &) const override { return {maxDepth, 0}; }
-        std::optional<quint64> beginRead(const PlayableSource &, bool) override { return ++reads; }
-        void endRead(const QString &, quint64) override {}
-        void releaseLease(const MediaLease &lease) override { released.append(lease.leaseId); }
+        std::optional<std::uint64_t> beginRead(const PlayableSource &, bool) override { return ++reads; }
+        void endRead(const std::string &, std::uint64_t) override {}
+        void releaseLease(const MediaLease &lease) override { released.append(QString::fromStdString(lease.leaseId)); }
         void cancel(Async::RequestId) override {}
     } resolver;
     const QScopeGuard detach([this] { m_core->setMediaResolver(nullptr); });
     m_backend->simulateOpenings = true;
     m_core->setMediaResolver(&resolver);
     const auto ext = [](const QString &item) {
-        return makeTrack(MediaRef{QStringLiteral("example.provider"), item}.toUri());
+        return makeTrack(MediaRef{"example.provider", item.toStdString()}.toUri());
     };
     m_core->resetQueue({makeTrack(QStringLiteral("/local")), ext(QStringLiteral("one")),
                         ext(QStringLiteral("two")), ext(QStringLiteral("three"))});
@@ -1899,9 +1934,9 @@ void PlayerCoreTest::openingPurgeFollowsAccountLeaseAndQualityChanges()
     for (const QString &reason : {QStringLiteral("connection_replaced"), QStringLiteral("signed_out"),
                                    QStringLiteral("extension_disabled"), QStringLiteral("connection_removed"),
                                    QStringLiteral("lease_invalidated")}) {
-        resolver.invalidated(QStringLiteral("example.provider"), QStringLiteral("acct"),
-                             reason == QLatin1String("lease_invalidated") ? QStringLiteral("lease-1") : QString{},
-                             reason);
+        resolver.invalidated("example.provider", "acct",
+                             reason == QLatin1String("lease_invalidated") ? std::string("lease-1") : std::string{},
+                             reason.toStdString());
         const auto &call = m_backend->purgedOpenings.last();
         QCOMPARE(call.extension, QStringLiteral("example.provider"));
         QCOMPARE(call.connection, QStringLiteral("acct"));
@@ -1920,7 +1955,7 @@ void PlayerCoreTest::stopAfterFinalCompletionStagesExtensionRow()
 {
     FakeMediaResolver resolver;
     m_core->setMediaResolver(&resolver);
-    const QString extension = MediaRef{QStringLiteral("example.provider"), QStringLiteral("next")}.toUri();
+    const std::string extension = MediaRef{"example.provider", "next"}.toUri();
     m_core->resetQueue({makeTrack("/a"), makeTrack(extension)});
     m_core->playAt(0);
     muzaiten::test::NativeSignalSpy currentChanged(m_core.get()->currentTrackChanged);
@@ -1947,8 +1982,8 @@ void PlayerCoreTest::stopAfterFinalCompletionStagesExtensionRow()
 void PlayerCoreTest::stopAfterFinalCompletionRejectsUnresolvableCandidate()
 {
     m_core->resetQueue(makeTracks({"/a", "/b"}));
-    m_core->setPathResolver([](const Track &track) {
-        return track.path == QStringLiteral("/b") ? QString() : track.path;
+    m_core->setPathResolver([](const Track &track) -> std::string {
+        return track.path == "/b" ? std::string() : track.path;
     });
     m_core->playAt(0);
     const int stopsBefore = m_backend->stopCalls;
@@ -1957,8 +1992,8 @@ void PlayerCoreTest::stopAfterFinalCompletionRejectsUnresolvableCandidate()
     emit m_backend->finished();
 
     QCOMPARE(m_core->queueIndex(), 0);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/a"));
-    QCOMPARE(m_core->queue().size(), 2);
+    QCOMPARE(m_core->currentTrack().path, std::string("/a"));
+    QCOMPARE(m_core->queue().size(), std::size_t(2));
     QCOMPARE(m_backend->stopCalls, stopsBefore + 1);
     QVERIFY(m_backend->loadedPausedUrls.isEmpty());
 }
@@ -1966,7 +2001,7 @@ void PlayerCoreTest::stopAfterFinalCompletionRejectsUnresolvableCandidate()
 void PlayerCoreTest::stopAfterFinalCompletionRejectsDsdPredecessor()
 {
     Track predecessor = makeTrack(QStringLiteral("/a.dsf"));
-    predecessor.codec = QStringLiteral("dsf");
+    predecessor.codec = "dsf";
     m_core->resetQueue({predecessor, makeTrack(QStringLiteral("/b"))});
     m_core->playAt(0);
     const int stopsBefore = m_backend->stopCalls;
@@ -1975,7 +2010,7 @@ void PlayerCoreTest::stopAfterFinalCompletionRejectsDsdPredecessor()
     emit m_backend->finished();
 
     QCOMPARE(m_core->queueIndex(), 0);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/a.dsf"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/a.dsf"));
     QCOMPARE(m_backend->stopCalls, stopsBefore + 1);
     QVERIFY(m_backend->loadedPausedUrls.isEmpty());
 }
@@ -1983,7 +2018,7 @@ void PlayerCoreTest::stopAfterFinalCompletionRejectsDsdPredecessor()
 void PlayerCoreTest::stopAfterFinalCompletionRejectsDsdCandidate()
 {
     Track candidate = makeTrack(QStringLiteral("/b.dsf"));
-    candidate.codec = QStringLiteral("dsf");
+    candidate.codec = "dsf";
     m_core->resetQueue({makeTrack(QStringLiteral("/a")), candidate});
     m_core->playAt(0);
     const int stopsBefore = m_backend->stopCalls;
@@ -1992,7 +2027,7 @@ void PlayerCoreTest::stopAfterFinalCompletionRejectsDsdCandidate()
     emit m_backend->finished();
 
     QCOMPARE(m_core->queueIndex(), 0);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/a"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/a"));
     QCOMPARE(m_backend->stopCalls, stopsBefore + 1);
     QVERIFY(m_backend->loadedPausedUrls.isEmpty());
 }
@@ -2014,7 +2049,7 @@ void PlayerCoreTest::stopAfterFinalCompletionRejectsSkipPlan()
     emit m_backend->finished();
 
     QCOMPARE(m_core->queueIndex(), 0);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/a"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/a"));
     QCOMPARE(m_backend->stopCalls, stopsBefore + 1);
     QVERIFY(m_backend->loadedPausedUrls.isEmpty());
 }
@@ -2026,7 +2061,7 @@ void PlayerCoreTest::stopAfterFinalCompletionRejectsDsdTakeoverPlan()
         PlayerCore::PlaybackStartPlan plan;
         if (track.path == QStringLiteral("/b")) {
             plan.action = PlayerCore::PlaybackStartPlan::Action::DeferForDsdTakeover;
-            plan.device = QStringLiteral("hw:3");
+            plan.device = "hw:3";
         }
         return plan;
     });
@@ -2038,7 +2073,7 @@ void PlayerCoreTest::stopAfterFinalCompletionRejectsDsdTakeoverPlan()
     emit m_backend->finished();
 
     QCOMPARE(m_core->queueIndex(), 0);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/a"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/a"));
     QCOMPARE(m_backend->stopCalls, stopsBefore + 1);
     QVERIFY(m_backend->loadedPausedUrls.isEmpty());
     QCOMPARE(requested.count(), 0);
@@ -2049,7 +2084,7 @@ void PlayerCoreTest::stopAfterJitRadioLeavesQueueStopped()
     m_core->resetQueue(makeTracks({"/a"}));
     int commits = 0;
     m_core->setRadioProvider(
-        [](int, const QSet<QString> &) { return QVector<Track>{makeTrack(QStringLiteral("/radio"))}; },
+        [](int, const std::unordered_set<std::string> &) { return std::vector<Track>{makeTrack(QStringLiteral("/radio"))}; },
         [&commits](const Track &) {
             ++commits;
             return true;
@@ -2091,9 +2126,9 @@ void PlayerCoreTest::radioMidQueueAdvancesLinearly()
     // gapless advance plays the plain next row — no provider pull, no injection.
     m_core->resetQueue(makeTracks({"/a", "/b", "/c"}));
     int radioCalls = 0;
-    m_core->setRadioProvider([&radioCalls](int, const QSet<QString> &) {
+    m_core->setRadioProvider([&radioCalls](int, const std::unordered_set<std::string> &) {
         ++radioCalls;
-        return QVector<Track>{makeTrack(QStringLiteral("/radio"))};
+        return std::vector<Track>{makeTrack(QStringLiteral("/radio"))};
     });
     m_core->setRadioActive(true);
     m_core->playAt(0);
@@ -2102,8 +2137,8 @@ void PlayerCoreTest::radioMidQueueAdvancesLinearly()
     emit m_backend->preparedTrackStarted();
 
     QCOMPARE(m_core->queueIndex(), 1);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/b"));
-    QCOMPARE(m_core->queue().size(), 3);
+    QCOMPARE(m_core->currentTrack().path, std::string("/b"));
+    QCOMPARE(m_core->queue().size(), std::size_t(3));
     QCOMPARE(injected.count(), 0);
     QCOMPARE(radioCalls, 0);
 }
@@ -2115,9 +2150,9 @@ void PlayerCoreTest::radioManualAppendMidQueueAdvancesBeforeProvider()
     // next radio pick; provider pulls resume only once the queue end is reached.
     m_core->resetQueue(makeTracks({"/seed"}));
     int radioCalls = 0;
-    m_core->setRadioProvider([&radioCalls](int, const QSet<QString> &) {
+    m_core->setRadioProvider([&radioCalls](int, const std::unordered_set<std::string> &) {
         ++radioCalls;
-        return QVector<Track>{makeTrack(QStringLiteral("/radio"))};
+        return std::vector<Track>{makeTrack(QStringLiteral("/radio"))};
     });
     m_core->setRadioActive(true);
     m_core->playAt(0);
@@ -2128,15 +2163,15 @@ void PlayerCoreTest::radioManualAppendMidQueueAdvancesBeforeProvider()
     emit m_backend->finished();
 
     QCOMPARE(m_core->queueIndex(), 1);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/manual"));
-    QCOMPARE(m_core->queue().size(), 2);
+    QCOMPARE(m_core->currentTrack().path, std::string("/manual"));
+    QCOMPARE(m_core->queue().size(), std::size_t(2));
     QCOMPARE(injected.count(), 0);
 
     const int callsBeforeQueueEnd = radioCalls;
     emit m_backend->finished();
 
-    QCOMPARE(m_core->queue().size(), 3);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/radio"));
+    QCOMPARE(m_core->queue().size(), std::size_t(3));
+    QCOMPARE(m_core->currentTrack().path, std::string("/radio"));
     QCOMPARE(injected.count(), 1);
     QVERIFY(radioCalls > callsBeforeQueueEnd);
 }
@@ -2146,8 +2181,8 @@ void PlayerCoreTest::radioAtEndInjectsProviderPickOnAutoAdvance()
     // At the queue end, a natural finish pulls a radio pick and injects it via
     // aboutToInjectLibraryTrack (queue-only semantics), exactly like shuffle.
     m_core->resetQueue(makeTracks({"/a"}));
-    m_core->setRadioProvider([](int, const QSet<QString> &) {
-        return QVector<Track>{makeTrack(QStringLiteral("/radio"))};
+    m_core->setRadioProvider([](int, const std::unordered_set<std::string> &) {
+        return std::vector<Track>{makeTrack(QStringLiteral("/radio"))};
     });
     m_core->setRadioActive(true);
     m_core->playAt(0);
@@ -2156,11 +2191,11 @@ void PlayerCoreTest::radioAtEndInjectsProviderPickOnAutoAdvance()
     muzaiten::test::NativeSignalSpy userAdd(m_core.get()->aboutToAddTracks);
     emit m_backend->finished();
 
-    QCOMPARE(m_core->queue().size(), 2);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/radio"));
+    QCOMPARE(m_core->queue().size(), std::size_t(2));
+    QCOMPARE(m_core->currentTrack().path, std::string("/radio"));
     QCOMPARE(m_backend->playedUrls.last(), fileUrl("/radio"));
     QCOMPARE(injected.count(), 1);
-    QCOMPARE(injected.first().first().value<Track>().path, QStringLiteral("/radio"));
+    QCOMPARE(injected.first().first().value<Track>().path, std::string("/radio"));
     QCOMPARE(userAdd.count(), 0);  // radio picks are never user edits
 }
 
@@ -2169,8 +2204,8 @@ void PlayerCoreTest::radioAtEndInjectsProviderPickOnManualNext()
     // Manual Next at the queue end must also route through the radio provider,
     // even with shuffle off (the branch next() would otherwise clamp on).
     m_core->resetQueue(makeTracks({"/a"}));
-    m_core->setRadioProvider([](int, const QSet<QString> &) {
-        return QVector<Track>{makeTrack(QStringLiteral("/radio"))};
+    m_core->setRadioProvider([](int, const std::unordered_set<std::string> &) {
+        return std::vector<Track>{makeTrack(QStringLiteral("/radio"))};
     });
     m_core->setRadioActive(true);
     m_core->playAt(0);
@@ -2178,8 +2213,8 @@ void PlayerCoreTest::radioAtEndInjectsProviderPickOnManualNext()
     muzaiten::test::NativeSignalSpy injected(m_core.get()->aboutToInjectLibraryTrack);
     m_core->next();
 
-    QCOMPARE(m_core->queue().size(), 2);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/radio"));
+    QCOMPARE(m_core->queue().size(), std::size_t(2));
+    QCOMPARE(m_core->currentTrack().path, std::string("/radio"));
     QCOMPARE(injected.count(), 1);
 }
 
@@ -2191,9 +2226,9 @@ void PlayerCoreTest::radioJitPlaysPreparedPickWithOneProviderCallPerStep()
     // the boundary, which discards the prepared pick and plays a second one.
     m_core->resetQueue(makeTracks({"/a"}));
     QStringList proposed;
-    m_core->setRadioProvider([&proposed](int, const QSet<QString> &) {
+    m_core->setRadioProvider([&proposed](int, const std::unordered_set<std::string> &) {
         proposed.push_back(QStringLiteral("/radio-%1").arg(proposed.size() + 1));
-        return QVector<Track>{makeTrack(proposed.last())};
+        return std::vector<Track>{makeTrack(proposed.last())};
     });
     m_core->setRadioActive(true);
     m_core->playAt(0);
@@ -2206,7 +2241,7 @@ void PlayerCoreTest::radioJitPlaysPreparedPickWithOneProviderCallPerStep()
 
     QStringList played;
     for (int row = 1; row < m_core->queue().size(); ++row) {
-        played.push_back(m_core->queue().at(row).path);
+        played.push_back(QString::fromStdString(m_core->queue().at(row).path));
     }
     QCOMPARE(played, proposed.mid(0, 4));
     // Four played picks, plus the one prepared after the last of them.
@@ -2223,12 +2258,12 @@ void PlayerCoreTest::radioJitCommitsOnlyPlayedPicks()
     QStringList proposed;
     QStringList committed;
     m_core->setRadioProvider(
-        [&proposed](int, const QSet<QString> &) {
+        [&proposed](int, const std::unordered_set<std::string> &) {
             proposed.push_back(QStringLiteral("/radio-%1").arg(proposed.size() + 1));
-            return QVector<Track>{makeTrack(proposed.last())};
+            return std::vector<Track>{makeTrack(proposed.last())};
         },
         [&committed](const Track &pick) {
-            committed.push_back(pick.path);
+            committed.push_back(QString::fromStdString(pick.path));
             return true;
         });
     m_core->setRadioActive(true);
@@ -2236,10 +2271,10 @@ void PlayerCoreTest::radioJitCommitsOnlyPlayedPicks()
     m_core->appendTracks(makeTracks({"/manual"}));
 
     emit m_backend->finished();
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/manual"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/manual"));
     emit m_backend->finished();
 
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/radio-2"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/radio-2"));
     QCOMPARE(proposed, (QStringList{"/radio-1", "/radio-2", "/radio-3"}));
     QCOMPARE(committed, QStringList{"/radio-2"});
 }
@@ -2254,21 +2289,21 @@ void PlayerCoreTest::radioJitDeclinedPickIsReplacedByFreshPick()
     QStringList proposed;
     QStringList committed;
     m_core->setRadioProvider(
-        [&proposed](int, const QSet<QString> &) {
+        [&proposed](int, const std::unordered_set<std::string> &) {
             proposed.push_back(QStringLiteral("/radio-%1").arg(proposed.size() + 1));
-            return QVector<Track>{makeTrack(proposed.last())};
+            return std::vector<Track>{makeTrack(proposed.last())};
         },
         [&committed](const Track &pick) {
-            committed.push_back(pick.path);
-            return pick.path != QStringLiteral("/radio-1");
+            committed.push_back(QString::fromStdString(pick.path));
+            return pick.path != "/radio-1";
         });
     m_core->setRadioActive(true);
     m_core->playAt(0);
 
     m_core->next();
 
-    QCOMPARE(m_core->queue().size(), 2);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/radio-2"));
+    QCOMPARE(m_core->queue().size(), std::size_t(2));
+    QCOMPARE(m_core->currentTrack().path, std::string("/radio-2"));
     QCOMPARE(committed, (QStringList{"/radio-1", "/radio-2"}));
 }
 
@@ -2278,18 +2313,18 @@ void PlayerCoreTest::radioProviderReplacementDropsPreparedPick()
     // After the provider is replaced, the boundary asks the new one. Rejects
     // playing a pick from a session that has been replaced.
     m_core->resetQueue(makeTracks({"/a"}));
-    m_core->setRadioProvider([](int, const QSet<QString> &) {
-        return QVector<Track>{makeTrack(QStringLiteral("/old-session"))};
+    m_core->setRadioProvider([](int, const std::unordered_set<std::string> &) {
+        return std::vector<Track>{makeTrack(QStringLiteral("/old-session"))};
     });
     m_core->setRadioActive(true);
     m_core->playAt(0);
-    m_core->setRadioProvider([](int, const QSet<QString> &) {
-        return QVector<Track>{makeTrack(QStringLiteral("/new-session"))};
+    m_core->setRadioProvider([](int, const std::unordered_set<std::string> &) {
+        return std::vector<Track>{makeTrack(QStringLiteral("/new-session"))};
     });
 
     emit m_backend->finished();
 
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/new-session"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/new-session"));
 }
 
 void PlayerCoreTest::radioEmptyProviderFallsBackToEndOfQueue()
@@ -2297,7 +2332,7 @@ void PlayerCoreTest::radioEmptyProviderFallsBackToEndOfQueue()
     // A provider that yields nothing falls through to the normal end-of-queue
     // behaviour: the pipeline stops, queue position survives.
     m_core->resetQueue(makeTracks({"/a"}));
-    m_core->setRadioProvider([](int, const QSet<QString> &) { return QVector<Track>{}; });
+    m_core->setRadioProvider([](int, const std::unordered_set<std::string> &) { return std::vector<Track>{}; });
     m_core->setRadioActive(true);
     m_core->playAt(0);
 
@@ -2305,7 +2340,7 @@ void PlayerCoreTest::radioEmptyProviderFallsBackToEndOfQueue()
     emit m_backend->finished();
 
     QCOMPARE(m_backend->stopCalls, stopsBefore + 1);
-    QCOMPARE(m_core->queue().size(), 1);
+    QCOMPARE(m_core->queue().size(), std::size_t(1));
     QCOMPARE(m_core->queueIndex(), 0);
 }
 
@@ -2315,19 +2350,19 @@ void PlayerCoreTest::radioInactiveLeavesShuffleUntouched()
     // with the existing library-shuffle injection path.
     m_core->resetQueue(makeTracks({"/a", "/b"}));
     int radioCalls = 0;
-    m_core->setRadioProvider([&radioCalls](int, const QSet<QString> &) {
+    m_core->setRadioProvider([&radioCalls](int, const std::unordered_set<std::string> &) {
         ++radioCalls;
-        return QVector<Track>{makeTrack(QStringLiteral("/radio"))};
+        return std::vector<Track>{makeTrack(QStringLiteral("/radio"))};
     });
-    m_core->setRandomTrackProvider([](int, const QSet<QString> &) {
-        return QVector<Track>{makeTrack(QStringLiteral("/lib"))};
+    m_core->setRandomTrackProvider([](int, const std::unordered_set<std::string> &) {
+        return std::vector<Track>{makeTrack(QStringLiteral("/lib"))};
     });
     m_core->setShuffleMode(ShuffleMode::Library);
     m_core->setLibraryShufflePercent(100);
     m_core->playAt(0);
 
     m_core->next();
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/lib"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/lib"));
     QCOMPARE(radioCalls, 0);
 }
 
@@ -2342,9 +2377,9 @@ void PlayerCoreTest::endTrackNaturally()
 
 void PlayerCoreTest::installCountingLibraryProvider(QStringList &proposed)
 {
-    m_core->setRandomTrackProvider([&proposed](int, const QSet<QString> &) {
+    m_core->setRandomTrackProvider([&proposed](int, const std::unordered_set<std::string> &) {
         proposed.push_back(QStringLiteral("/lib-%1").arg(proposed.size() + 1));
-        return QVector<Track>{makeTrack(proposed.last())};
+        return std::vector<Track>{makeTrack(proposed.last())};
     });
 }
 
@@ -2384,12 +2419,12 @@ void PlayerCoreTest::radioShuffleDrawsOncePerStep()
     QStringList proposed;
     QStringList committed;
     m_core->setRadioProvider(
-        [&proposed](int, const QSet<QString> &) {
+        [&proposed](int, const std::unordered_set<std::string> &) {
             proposed.push_back(QStringLiteral("/radio-%1").arg(proposed.size() + 1));
-            return QVector<Track>{makeTrack(proposed.last())};
+            return std::vector<Track>{makeTrack(proposed.last())};
         },
         [&committed](const Track &pick) {
-            committed.push_back(pick.path);
+            committed.push_back(QString::fromStdString(pick.path));
             return true;
         });
     m_core->setShuffleMode(ShuffleMode::Radio);
@@ -2417,7 +2452,7 @@ void PlayerCoreTest::libraryShufflePullRateMatchesPercent()
     // prepared pull pulls on p * p of natural ends (0.09). The seed makes the
     // 1,000 steps of each kind reproducible; the bound sits 5 standard
     // deviations from 0.30.
-    QVector<Track> queue;
+    std::vector<Track> queue;
     for (int row = 0; row < 8; ++row) {
         queue.push_back(makeTrack(QStringLiteral("/q%1").arg(row)));
     }
@@ -2456,7 +2491,7 @@ void PlayerCoreTest::queueShuffleNextRepicksPreparedRow()
     // Caller-visible claim: an explicit Next under queue shuffle rolls a fresh
     // row rather than playing the row preloaded for a natural end. Rejects
     // reusing the prepared row on Next.
-    QVector<Track> queue;
+    std::vector<Track> queue;
     for (int row = 0; row < 10; ++row) {
         queue.push_back(makeTrack(QStringLiteral("/q%1").arg(row)));
     }
@@ -2493,7 +2528,7 @@ void PlayerCoreTest::preparedPullYieldsToReplacedQueue()
     m_core->resetQueue(makeTracks({"/a", "/c"}), 0);
     m_core->next();
 
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/lib-2"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/lib-2"));
 }
 
 void PlayerCoreTest::preparedPullYieldsToLoweredPercent()
@@ -2511,8 +2546,8 @@ void PlayerCoreTest::preparedPullYieldsToLoweredPercent()
     m_core->setLibraryShufflePercent(0);
     m_core->next();
 
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/b"));
-    QCOMPARE(m_core->queue().size(), 2);
+    QCOMPARE(m_core->currentTrack().path, std::string("/b"));
+    QCOMPARE(m_core->queue().size(), std::size_t(2));
 }
 
 void PlayerCoreTest::raisedShufflePercentReplacesGaplessPreload()
@@ -2534,8 +2569,8 @@ void PlayerCoreTest::raisedShufflePercentReplacesGaplessPreload()
     QCOMPARE(proposed, QStringList{"/lib-1"});
 
     endTrackNaturally();
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/lib-1"));
-    QCOMPARE(m_core->queue().size(), 3);
+    QCOMPARE(m_core->currentTrack().path, std::string("/lib-1"));
+    QCOMPARE(m_core->queue().size(), std::size_t(3));
     QCOMPARE(proposed, (QStringList{"/lib-1", "/lib-2"}));
 
     // Lowering 100% -> 0% re-preloads an in-queue row for a natural transition
@@ -2543,8 +2578,8 @@ void PlayerCoreTest::raisedShufflePercentReplacesGaplessPreload()
     m_core->setLibraryShufflePercent(0);
     QCOMPARE(m_backend->preparedUrls.last(), fileUrl("/b"));
     endTrackNaturally();
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/b"));
-    QCOMPARE(m_core->queue().size(), 3);
+    QCOMPARE(m_core->currentTrack().path, std::string("/b"));
+    QCOMPARE(m_core->queue().size(), std::size_t(3));
     QCOMPARE(proposed, (QStringList{"/lib-1", "/lib-2"}));
 
     // Manual Next parity on 0% -> 100%.
@@ -2556,7 +2591,7 @@ void PlayerCoreTest::raisedShufflePercentReplacesGaplessPreload()
     QCOMPARE(m_backend->preparedUrls.last(), fileUrl("/b"));
     m_core->setLibraryShufflePercent(100);
     m_core->next();
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/lib-1"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/lib-1"));
     QCOMPARE(proposed, (QStringList{"/lib-1", "/lib-2"}));
 
     // Radio shuffle: raising 0% -> 100% must clear the preloaded queue track
@@ -2565,12 +2600,12 @@ void PlayerCoreTest::raisedShufflePercentReplacesGaplessPreload()
     QStringList radioCommitted;
     m_core->resetQueue(makeTracks({"/a", "/b"}));
     m_core->setRadioProvider(
-        [&radioProposed](int, const QSet<QString> &) {
+        [&radioProposed](int, const std::unordered_set<std::string> &) {
             radioProposed.push_back(QStringLiteral("/radio-%1").arg(radioProposed.size() + 1));
-            return QVector<Track>{makeTrack(radioProposed.last())};
+            return std::vector<Track>{makeTrack(radioProposed.last())};
         },
         [&radioCommitted](const Track &pick) {
-            radioCommitted.push_back(pick.path);
+            radioCommitted.push_back(QString::fromStdString(pick.path));
             return true;
         });
     m_core->setShuffleMode(ShuffleMode::Radio);
@@ -2585,8 +2620,8 @@ void PlayerCoreTest::raisedShufflePercentReplacesGaplessPreload()
     QVERIFY(radioCommitted.isEmpty());
 
     endTrackNaturally();
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/radio-1"));
-    QCOMPARE(m_core->queue().size(), 3);
+    QCOMPARE(m_core->currentTrack().path, std::string("/radio-1"));
+    QCOMPARE(m_core->queue().size(), std::size_t(3));
     QCOMPARE(radioProposed, (QStringList{"/radio-1", "/radio-2"}));
     QCOMPARE(radioCommitted, QStringList{"/radio-1"});
 }
@@ -2606,8 +2641,8 @@ void PlayerCoreTest::preparedPullYieldsToShuffleModeChange()
     m_core->setShuffleMode(ShuffleMode::Queue);
     m_core->next();
 
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/b"));
-    QCOMPARE(m_core->queue().size(), 2);
+    QCOMPARE(m_core->currentTrack().path, std::string("/b"));
+    QCOMPARE(m_core->queue().size(), std::size_t(2));
 }
 
 void PlayerCoreTest::preparedPullYieldsToMissingTrack()
@@ -2619,23 +2654,23 @@ void PlayerCoreTest::preparedPullYieldsToMissingTrack()
     QStringList proposed;
     installCountingLibraryProvider(proposed);
     QSet<QString> vanished;
-    m_core->setPathResolver([&vanished](const Track &track) {
-        return vanished.contains(track.path) ? QString() : track.path;
+    m_core->setPathResolver([&vanished](const Track &track) -> std::string {
+        return vanished.contains(QString::fromStdString(track.path)) ? std::string() : track.path;
     });
     m_core->setShuffleMode(ShuffleMode::Library);
     m_core->setLibraryShufflePercent(100);
     m_core->playAt(0);
     QCOMPARE(proposed, QStringList{"/lib-1"});
 
-    m_core->markTracksMissing({QStringLiteral("/lib-1")});
+    m_core->markTracksMissing({"/lib-1"});
     m_core->next();
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/lib-2"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/lib-2"));
     QCOMPARE(proposed, (QStringList{"/lib-1", "/lib-2", "/lib-3"}));
 
     vanished.insert(QStringLiteral("/lib-3"));
     muzaiten::test::NativeSignalSpy unresolvable(m_core.get()->trackUnresolvable);
     endTrackNaturally();
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/lib-4"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/lib-4"));
     QCOMPARE(unresolvable.count(), 0);
     QVERIFY(std::ranges::none_of(m_core->queue(), [](const Track &track) {
         return track.path == QStringLiteral("/lib-3");
@@ -2653,21 +2688,21 @@ void PlayerCoreTest::providerInstalledAfterPreparingIsConsulted()
     m_core->setRadioShufflePercent(100);
     m_core->playAt(0);
 
-    m_core->setRadioProvider([](int, const QSet<QString> &) {
-        return QVector<Track>{makeTrack(QStringLiteral("/radio"))};
+    m_core->setRadioProvider([](int, const std::unordered_set<std::string> &) {
+        return std::vector<Track>{makeTrack(QStringLiteral("/radio"))};
     });
     m_core->next();
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/radio"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/radio"));
 
     m_core->resetQueue(makeTracks({"/a", "/b"}));
     m_core->setShuffleMode(ShuffleMode::Library);
     m_core->setLibraryShufflePercent(100);
     m_core->playAt(0);
-    m_core->setRandomTrackProvider([](int, const QSet<QString> &) {
-        return QVector<Track>{makeTrack(QStringLiteral("/lib"))};
+    m_core->setRandomTrackProvider([](int, const std::unordered_set<std::string> &) {
+        return std::vector<Track>{makeTrack(QStringLiteral("/lib"))};
     });
     m_core->next();
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/lib"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/lib"));
 }
 
 void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
@@ -2686,8 +2721,8 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         m_core->setRadioShufflePercent(0);
         m_core->resetQueue(makeTracks({"/a", "/b"}));
         if (radioActive) {
-            m_core->setRadioProvider([](int, const QSet<QString> &) {
-                return QVector<Track>{makeTrack(QStringLiteral("/radio-unused"))};
+            m_core->setRadioProvider([](int, const std::unordered_set<std::string> &) {
+                return std::vector<Track>{makeTrack(QStringLiteral("/radio-unused"))};
             });
             m_core->setRadioActive(true);
         }
@@ -2699,7 +2734,7 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         mutateInactive();
         emit m_backend->preparedTrackStarted();
 
-        QCOMPARE(m_core->currentTrack().path, QStringLiteral("/b"));
+        QCOMPARE(m_core->currentTrack().path, std::string("/b"));
         QCOMPARE(m_core->queueIndex(), 1);
         QCOMPARE(m_backend->stopCalls, 0);
         QCOMPARE(m_backend->playedUrls.size(), 1);
@@ -2730,9 +2765,9 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
     int replacementProviderCalls = 0;
     verifyPreserved(ShuffleMode::Library, true, [&] {
         m_core->setLibraryShufflePercent(100);
-        m_core->setRadioProvider([&replacementProviderCalls](int, const QSet<QString> &) {
+        m_core->setRadioProvider([&replacementProviderCalls](int, const std::unordered_set<std::string> &) {
             ++replacementProviderCalls;
-            return QVector<Track>{makeTrack(QStringLiteral("/radio-replacement"))};
+            return std::vector<Track>{makeTrack(QStringLiteral("/radio-replacement"))};
         });
         QCOMPARE(replacementProviderCalls, 0);
     });
@@ -2755,8 +2790,8 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         m_core->setLibraryShufflePercent(100);
         installCountingLibraryProvider(stopProposed);
         m_core->resetQueue(makeTracks({"/a", "/b"}));
-        m_core->setRadioProvider([](int, const QSet<QString> &) {
-            return QVector<Track>{makeTrack(QStringLiteral("/radio-unused"))};
+        m_core->setRadioProvider([](int, const std::unordered_set<std::string> &) {
+            return std::vector<Track>{makeTrack(QStringLiteral("/radio-unused"))};
         });
         m_core->setRadioActive(true);
         m_core->playAt(0);
@@ -2766,7 +2801,7 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         m_core->setRadioActive(false);
         m_core->setRadioProvider({});
         emit m_backend->preparedTrackStarted();
-        QCOMPARE(m_core->currentTrack().path, QStringLiteral("/lib-1"));
+        QCOMPARE(m_core->currentTrack().path, std::string("/lib-1"));
         QCOMPARE(stopProposed, (QStringList{"/lib-1", "/lib-2"}));
         m_core->setRandomTrackProvider({});
         m_core->setLibraryShufflePercent(0);
@@ -2779,16 +2814,16 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         m_core->setRepeatMode(RepeatMode::Off);
         m_core->setShuffleMode(ShuffleMode::Off);
         m_core->resetQueue(makeTracks({"/a"}));
-        m_core->setRadioProvider([](int, const QSet<QString> &) {
-            return QVector<Track>{makeTrack(QStringLiteral("/radio-stale"))};
+        m_core->setRadioProvider([](int, const std::unordered_set<std::string> &) {
+            return std::vector<Track>{makeTrack(QStringLiteral("/radio-stale"))};
         });
         m_core->setRadioActive(true);
         m_core->playAt(0);
-        m_core->setRadioProvider([](int, const QSet<QString> &) {
-            return QVector<Track>{makeTrack(QStringLiteral("/radio-fresh"))};
+        m_core->setRadioProvider([](int, const std::unordered_set<std::string> &) {
+            return std::vector<Track>{makeTrack(QStringLiteral("/radio-fresh"))};
         });
         endTrackNaturally();
-        QCOMPARE(m_core->currentTrack().path, QStringLiteral("/radio-fresh"));
+        QCOMPARE(m_core->currentTrack().path, std::string("/radio-fresh"));
     }
 
     // Synchronous trackFinished handler removing the prepared successor must
@@ -2801,8 +2836,8 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         m_core->setRepeatMode(RepeatMode::Off);
         m_core->setShuffleMode(ShuffleMode::Queue);
         m_core->resetQueue(makeTracks({"/a", "/b"}));
-        m_core->setRadioProvider([](int, const QSet<QString> &) {
-            return QVector<Track>{makeTrack(QStringLiteral("/radio-unused"))};
+        m_core->setRadioProvider([](int, const std::unordered_set<std::string> &) {
+            return std::vector<Track>{makeTrack(QStringLiteral("/radio-unused"))};
         });
         m_core->setRadioActive(true);
         m_core->playAt(0);
@@ -2819,9 +2854,9 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         conn.disconnect();
 
         QCOMPARE(finishedSignals, 1);
-        QCOMPARE(m_core->queue().size(), 1);
+        QCOMPARE(m_core->queue().size(), std::size_t(1));
         QCOMPARE(m_core->queueIndex(), 0);
-        QCOMPARE(m_core->currentTrack().path, QStringLiteral("/a"));
+        QCOMPARE(m_core->currentTrack().path, std::string("/a"));
         QVERIFY(!m_backend->hasSource());
     }
 
@@ -2836,8 +2871,8 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         m_core->setRepeatMode(RepeatMode::Off);
         m_core->setShuffleMode(ShuffleMode::Queue);
         m_core->resetQueue(makeTracks({"/a", "/b"}));
-        m_core->setRadioProvider([](int, const QSet<QString> &) {
-            return QVector<Track>{makeTrack(QStringLiteral("/radio-unused"))};
+        m_core->setRadioProvider([](int, const std::unordered_set<std::string> &) {
+            return std::vector<Track>{makeTrack(QStringLiteral("/radio-unused"))};
         });
         m_core->setRadioActive(true);
         m_core->playAt(0);
@@ -2851,8 +2886,8 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         emit m_backend->preparedTrackStarted();
         conn.disconnect();
 
-        QCOMPARE(m_core->queue().size(), 1);
-        QCOMPARE(m_core->queue().first().path, QStringLiteral("/x"));
+        QCOMPARE(m_core->queue().size(), std::size_t(1));
+        QCOMPARE(m_core->queue().front().path, std::string("/x"));
         QCOMPARE(m_core->queueIndex(), -1);
         QVERIFY(m_backend->stopCalls >= 1);
         QVERIFY(!m_backend->hasSource());
@@ -2865,8 +2900,8 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         m_core->setRepeatMode(RepeatMode::Off);
         m_core->setShuffleMode(ShuffleMode::Queue);
         m_core->resetQueue(makeTracks({"/a", "/b"}));
-        m_core->setRadioProvider([](int, const QSet<QString> &) {
-            return QVector<Track>{makeTrack(QStringLiteral("/radio-unused"))};
+        m_core->setRadioProvider([](int, const std::unordered_set<std::string> &) {
+            return std::vector<Track>{makeTrack(QStringLiteral("/radio-unused"))};
         });
         m_core->setRadioActive(true);
         m_core->playAt(0);
@@ -2881,9 +2916,9 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         emit m_backend->preparedTrackStarted();
         conn.disconnect();
 
-        QCOMPARE(m_core->queue().size(), 1);
+        QCOMPARE(m_core->queue().size(), std::size_t(1));
         QCOMPARE(m_core->queueIndex(), 0);
-        QCOMPARE(m_core->currentTrack().path, QStringLiteral("/x"));
+        QCOMPARE(m_core->currentTrack().path, std::string("/x"));
         QCOMPARE(m_backend->stopCalls, 0);
         QCOMPARE(m_backend->playedUrls.last(), fileUrl("/x"));
     }
@@ -2918,9 +2953,9 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         conn.disconnect();
 
         QCOMPARE(finishedSignals, 1);
-        QCOMPARE(m_core->queue().size(), 2);
-        QCOMPARE(m_core->queue().at(0).path, QStringLiteral("/x"));
-        QCOMPARE(m_core->queue().at(1).path, QStringLiteral("/y"));
+        QCOMPARE(m_core->queue().size(), std::size_t(2));
+        QCOMPARE(m_core->queue().at(0).path, std::string("/x"));
+        QCOMPARE(m_core->queue().at(1).path, std::string("/y"));
         QCOMPARE(m_core->queueIndex(), 0);
         QCOMPARE(m_backend->playedUrls, QVector<QString>{fileUrl("/a")});
         QCOMPARE(m_backend->stopCalls, 1);
@@ -2939,14 +2974,14 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
                 Async::Result<PlayableSource> result;
                 result.status = Async::Status::Ok;
                 PlayableSource source;
-                source.url = QString(QStringLiteral("https://example.invalid/stream"));
+                source.url = "https://example.invalid/stream";
                 source.local = false;
-                source.extensionId = QStringLiteral("example.provider");
+                source.extensionId = "example.provider";
                 source.mediaPath = track.path;
                 source.queueOccurrenceId = track.queueOccurrenceId;
                 source.lease = MediaLease{
-                    QStringLiteral("example.provider"),
-                    QStringLiteral("lease-%1").arg(++nextLeaseNumber),
+                    "example.provider",
+                    "lease-" + std::to_string(++nextLeaseNumber),
                     track.queueOccurrenceId,
                     {},
                     0,
@@ -2959,14 +2994,14 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
             }
             void cancel(Async::RequestId) override {}
             void releaseLease(const MediaLease &lease) override { releasedLeases.push_back(lease); }
-            std::optional<quint64> beginRead(const PlayableSource &, bool) override { return 1; }
+            std::optional<std::uint64_t> beginRead(const PlayableSource &, bool) override { return 1; }
         };
 
         LeasingMediaResolver resolver;
         m_core->setMediaResolver(&resolver);
         const QScopeGuard detach([this] { m_core->setMediaResolver(nullptr); });
 
-        const QString extUri = MediaRef{QStringLiteral("example.provider"), QStringLiteral("next")}.toUri();
+        const std::string extUri = MediaRef{"example.provider", "next"}.toUri();
         m_backend->playedUrls.clear();
         m_backend->preparedUrls.clear();
         m_backend->stopCalls = 0;
@@ -3005,16 +3040,16 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         QCOMPARE(resolver.nextLeaseNumber, 2);
         QVERIFY(resolver.releasedLeases.isEmpty());
 
-        const QString extUri2 = MediaRef{QStringLiteral("example.provider"), QStringLiteral("next2")}.toUri();
+        const std::string extUri2 = MediaRef{"example.provider", "next2"}.toUri();
         auto connPlay = m_core->trackFinished.connectScoped([this, extUri2](const Track &) {
-                m_core->resetQueue(makeTracks({"/x", extUri2}), 0);
+                m_core->resetQueue(makeTracks(std::vector<std::string>{"/x", extUri2}), 0);
                 m_core->playAt(0);
             });
         emit m_backend->finished();
         connPlay.disconnect();
 
         QCOMPARE(m_core->queueIndex(), 0);
-        QCOMPARE(m_core->currentTrack().path, QStringLiteral("/x"));
+        QCOMPARE(m_core->currentTrack().path, std::string("/x"));
         QCOMPARE(m_backend->stopCalls, 0);
         QCOMPARE(resolver.nextLeaseNumber, 3);
         QCOMPARE(resolver.releasedLeases.size(), 1);
@@ -3032,15 +3067,15 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         m_core->setRepeatMode(RepeatMode::Off);
         m_core->setShuffleMode(ShuffleMode::Library);
         m_core->setLibraryShufflePercent(100);
-        m_core->setRandomTrackProvider([](int, const QSet<QString> &exclude) {
-            if (!exclude.contains(QStringLiteral("/lib"))) {
-                return QVector<Track>{makeTrack(QStringLiteral("/lib"))};
+        m_core->setRandomTrackProvider([](int, const std::unordered_set<std::string> &exclude) {
+            if (!exclude.contains("/lib")) {
+                return std::vector<Track>{makeTrack(QStringLiteral("/lib"))};
             }
-            return QVector<Track>{makeTrack(QStringLiteral("/fresh"))};
+            return std::vector<Track>{makeTrack(QStringLiteral("/fresh"))};
         });
         m_core->resetQueue(makeTracks({"/a", "/b"}));
-        m_core->setRadioProvider([](int, const QSet<QString> &) {
-            return QVector<Track>{makeTrack(QStringLiteral("/radio-unused"))};
+        m_core->setRadioProvider([](int, const std::unordered_set<std::string> &) {
+            return std::vector<Track>{makeTrack(QStringLiteral("/radio-unused"))};
         });
         m_core->setRadioActive(true);
         m_core->playAt(0);
@@ -3055,9 +3090,9 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
         conn.disconnect();
 
         QStringList queuePaths;
-        for (const Track &t : m_core->queue()) queuePaths.push_back(t.path);
+        for (const Track &t : m_core->queue()) queuePaths.push_back(QString::fromStdString(t.path));
         QCOMPARE(queuePaths, (QStringList{"/a", "/b", "/lib", "/fresh"}));
-        QCOMPARE(m_core->currentTrack().path, QStringLiteral("/fresh"));
+        QCOMPARE(m_core->currentTrack().path, std::string("/fresh"));
         m_core->setRandomTrackProvider({});
         m_core->setLibraryShufflePercent(0);
     }
@@ -3072,7 +3107,7 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
     m_core->setLibraryShufflePercent(0);
     m_core->resetQueue(makeTracks({"/a"}));
     installCountingLibraryProvider(proposed);
-    m_core->setRadioProvider([](int, const QSet<QString> &) { return QVector<Track>{}; });
+    m_core->setRadioProvider([](int, const std::unordered_set<std::string> &) { return std::vector<Track>{}; });
     m_core->setRadioActive(true);
     m_core->playAt(0);
     QVERIFY(proposed.isEmpty());
@@ -3080,8 +3115,8 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
     m_core->setLibraryShufflePercent(100);
     QCOMPARE(proposed, QStringList{"/lib-1"});
     endTrackNaturally();
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/lib-1"));
-    QCOMPARE(m_core->queue().size(), 2);
+    QCOMPARE(m_core->currentTrack().path, std::string("/lib-1"));
+    QCOMPARE(m_core->queue().size(), std::size_t(2));
 }
 
 void PlayerCoreTest::radioJitCommitsOnlyAfterPlaybackAdmission()
@@ -3095,26 +3130,26 @@ void PlayerCoreTest::radioJitCommitsOnlyAfterPlaybackAdmission()
         makeTrack(QStringLiteral("/dsd-accept.dsf")),
     };
     m_core->setRadioProvider(
-        [&candidates](int, const QSet<QString> &exclude) {
+        [&candidates](int, const std::unordered_set<std::string> &exclude) {
             for (const Track &candidate : candidates) {
                 if (!exclude.contains(candidate.path)) {
-                    return QVector<Track>{candidate};
+                    return std::vector<Track>{candidate};
                 }
             }
-            return QVector<Track>{};
+            return std::vector<Track>{};
         },
         [&committed](const Track &pick) {
-            committed.push_back(pick.path);
+            committed.push_back(QString::fromStdString(pick.path));
             return true;
         });
     m_core->setPlaybackStartPlanner([](const Track &track) {
         PlayerCore::PlaybackStartPlan plan;
         if (track.path == QLatin1String("/skip.flac")) {
             plan.action = PlayerCore::PlaybackStartPlan::Action::Skip;
-            plan.reason = QStringLiteral("policy skip");
-        } else if (track.path.endsWith(QLatin1String(".dsf"))) {
+            plan.reason = "policy skip";
+        } else if (track.path.ends_with(".dsf")) {
             plan.action = PlayerCore::PlaybackStartPlan::Action::DeferForDsdTakeover;
-            plan.device = QStringLiteral("hw:0,0");
+            plan.device = "hw:0,0";
         }
         return plan;
     });
@@ -3125,15 +3160,15 @@ void PlayerCoreTest::radioJitCommitsOnlyAfterPlaybackAdmission()
     // and defers without committing either.
     emit m_backend->finished();
     QVERIFY(m_core->pendingDsdTakeoverRequest().has_value());
-    QCOMPARE(m_core->pendingDsdTakeoverRequest()->track.path, QStringLiteral("/dsd-decline.dsf"));
+    QCOMPARE(m_core->pendingDsdTakeoverRequest()->track.path, std::string("/dsd-decline.dsf"));
     QVERIFY(committed.isEmpty());
-    QCOMPARE(m_core->queue().size(), 1);
+    QCOMPARE(m_core->queue().size(), std::size_t(1));
 
     // Declining /dsd-decline.dsf skips it without committing and commits /ok.flac once.
     m_core->resolveDsdTakeover(false);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/ok.flac"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/ok.flac"));
     QCOMPARE(committed, QStringList{"/ok.flac"});
-    QCOMPARE(m_core->queue().size(), 2);
+    QCOMPARE(m_core->queue().size(), std::size_t(2));
     emit m_backend->stateChanged(PlaybackBackend::State::Playing);
 
     // Next boundary: because rejected picks were not committed or queued,
@@ -3141,25 +3176,25 @@ void PlayerCoreTest::radioJitCommitsOnlyAfterPlaybackAdmission()
     // it now commits cleanly once and switches to native DSD.
     m_core->next();
     QVERIFY(m_core->pendingDsdTakeoverRequest().has_value());
-    QCOMPARE(m_core->pendingDsdTakeoverRequest()->track.path, QStringLiteral("/dsd-decline.dsf"));
+    QCOMPARE(m_core->pendingDsdTakeoverRequest()->track.path, std::string("/dsd-decline.dsf"));
     QCOMPARE(committed, QStringList{"/ok.flac"});
     m_core->resolveDsdTakeover(true);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/dsd-decline.dsf"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/dsd-decline.dsf"));
     QCOMPARE(m_backend->outputModes.last(), PlaybackBackend::OutputMode::NativeDsd);
     QCOMPARE(m_backend->outputDevices.last(), QStringLiteral("hw:0,0"));
     QCOMPARE(committed, (QStringList{"/ok.flac", "/dsd-decline.dsf"}));
-    QCOMPARE(m_core->queue().size(), 3);
+    QCOMPARE(m_core->queue().size(), std::size_t(3));
     emit m_backend->stateChanged(PlaybackBackend::State::Playing);
 
     // Superseding a deferred DSD takeover via stop() leaves it uncommitted.
     m_core->next();
     QVERIFY(m_core->pendingDsdTakeoverRequest().has_value());
-    QCOMPARE(m_core->pendingDsdTakeoverRequest()->track.path, QStringLiteral("/dsd-accept.dsf"));
+    QCOMPARE(m_core->pendingDsdTakeoverRequest()->track.path, std::string("/dsd-accept.dsf"));
     m_core->stop();
     QVERIFY(!m_core->pendingDsdTakeoverRequest().has_value());
     m_core->resolveDsdTakeover(true);
     QCOMPARE(committed, (QStringList{"/ok.flac", "/dsd-decline.dsf"}));
-    QCOMPARE(m_core->queue().size(), 3);
+    QCOMPARE(m_core->queue().size(), std::size_t(3));
 }
 
 void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
@@ -3174,7 +3209,7 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
         };
         struct AdmitReq {
             PlaybackSessionEvent event;
-            std::function<void(bool, QString)> done;
+            AdmissionDone done;
         };
         QVector<ResolveReq> resolveRequests;
         QVector<AdmitReq> admitRequests;
@@ -3190,14 +3225,14 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
         }
         void cancel(Async::RequestId id) override { cancelledRequests.insert(id); }
         bool requiresPlaybackAdmission(const Track &) const override { return requireAdmission; }
-        void admitPlayback(const PlaybackSessionEvent &event, std::function<void(bool, QString)> done) override
+        void admitPlayback(const PlaybackSessionEvent &event, AdmissionDone done) override
         {
             admitRequests.push_back({event, std::move(done)});
         }
         void releaseLease(const MediaLease &lease) override
         {
             if (lease.valid()) {
-                releasedLeaseIds.push_back(lease.leaseId);
+                releasedLeaseIds.push_back(QString::fromStdString(lease.leaseId));
             }
         }
 
@@ -3207,13 +3242,13 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
             Async::Result<PlayableSource> res;
             res.status = Async::Status::Ok;
             PlayableSource src;
-            src.url = url;
+            src.url = url.toStdString();
             src.local = false;
-            src.extensionId = QStringLiteral("ext.demo");
+            src.extensionId = "ext.demo";
             src.mediaPath = req.track.path;
             src.queueOccurrenceId = req.track.queueOccurrenceId;
-            src.lease.extensionId = QStringLiteral("ext.demo");
-            src.lease.leaseId = leaseId;
+            src.lease.extensionId = "ext.demo";
+            src.lease.leaseId = leaseId.toStdString();
             src.lease.occurrenceId = req.track.queueOccurrenceId;
             res.value = std::move(src);
             req.done(std::move(res));
@@ -3225,15 +3260,15 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
             auto req = std::move(resolveRequests[idx]);
             Async::Result<PlayableSource> res;
             res.status = Async::Status::Failed;
-            res.error.code = code;
-            res.error.message = message;
+            res.error.code = code.toStdString();
+            res.error.message = message.toStdString();
             req.done(std::move(res));
         }
 
         void completeAdmit(int idx, bool ok, const QString &problem = {})
         {
             auto req = std::move(admitRequests[idx]);
-            req.done(ok, problem);
+            req.done(ok, problem.toStdString());
         }
 
     private:
@@ -3245,7 +3280,7 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
     const QScopeGuard clearResolver([this] { m_core->setMediaResolver(nullptr); });
 
     const auto extTrack = [](const QString &id) {
-        Track t = makeTrack(MediaRef{QStringLiteral("ext.demo"), id}.toUri());
+        Track t = makeTrack(MediaRef{"ext.demo", id.toStdString()}.toUri());
         return t;
     };
 
@@ -3255,14 +3290,14 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
         const QVector<Track> candidates = {extTrack(QStringLiteral("fail-only"))};
         m_core->resetQueue(makeTracks({"/seed"}));
         m_core->setRadioProvider(
-            [&candidates](int, const QSet<QString> &exclude) {
+            [&candidates](int, const std::unordered_set<std::string> &exclude) {
                 for (const Track &c : candidates) {
-                    if (!exclude.contains(c.path)) return QVector<Track>{c};
+                    if (!exclude.contains(c.path)) return std::vector<Track>{c};
                 }
-                return QVector<Track>{};
+                return std::vector<Track>{};
             },
             [&committed](const Track &pick) {
-                committed.push_back(pick.path);
+                committed.push_back(QString::fromStdString(pick.path));
                 return true;
             });
         m_core->setRadioActive(true);
@@ -3271,11 +3306,11 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
 
         emit m_backend->finished();
         QCOMPARE(resolver.resolveRequests.size(), 1);
-        QCOMPARE(m_core->queue().size(), 1);
+        QCOMPARE(m_core->queue().size(), std::size_t(1));
         QVERIFY(committed.isEmpty());
 
         resolver.completeResolveFail(0);
-        QCOMPARE(m_core->queue().size(), 1);
+        QCOMPARE(m_core->queue().size(), std::size_t(1));
         QVERIFY(committed.isEmpty());
         QVERIFY(m_backend->playedUrls.isEmpty());
         QCOMPARE(m_backend->state(), PlaybackBackend::State::Stopped);
@@ -3293,14 +3328,14 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
         };
         m_core->resetQueue(makeTracks({"/seed"}));
         m_core->setRadioProvider(
-            [&candidates](int, const QSet<QString> &exclude) {
+            [&candidates](int, const std::unordered_set<std::string> &exclude) {
                 for (const Track &c : candidates) {
-                    if (!exclude.contains(c.path)) return QVector<Track>{c};
+                    if (!exclude.contains(c.path)) return std::vector<Track>{c};
                 }
-                return QVector<Track>{};
+                return std::vector<Track>{};
             },
             [&committed](const Track &pick) {
-                committed.push_back(pick.path);
+                committed.push_back(QString::fromStdString(pick.path));
                 return true;
             });
         m_core->setRadioActive(true);
@@ -3309,12 +3344,12 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
 
         emit m_backend->finished();
         QCOMPARE(resolver.resolveRequests.size(), 1);
-        QCOMPARE(m_core->queue().size(), 1);
+        QCOMPARE(m_core->queue().size(), std::size_t(1));
         QVERIFY(committed.isEmpty());
 
         resolver.completeResolveFail(0);
-        QCOMPARE(m_core->queue().size(), 2);
-        QCOMPARE(m_core->queue().at(1).path, QStringLiteral("/local-fallback.flac"));
+        QCOMPARE(m_core->queue().size(), std::size_t(2));
+        QCOMPARE(m_core->queue().at(1).path, std::string("/local-fallback.flac"));
         QCOMPARE(committed, QStringList{"/local-fallback.flac"});
         QCOMPARE(m_backend->playedUrls, QVector<QString>{fileUrl(QStringLiteral("/local-fallback.flac"))});
     }
@@ -3328,14 +3363,14 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
         const QVector<Track> candidates = {extTrack(QStringLiteral("admit-fail"))};
         m_core->resetQueue(makeTracks({"/seed"}));
         m_core->setRadioProvider(
-            [&candidates](int, const QSet<QString> &exclude) {
+            [&candidates](int, const std::unordered_set<std::string> &exclude) {
                 for (const Track &c : candidates) {
-                    if (!exclude.contains(c.path)) return QVector<Track>{c};
+                    if (!exclude.contains(c.path)) return std::vector<Track>{c};
                 }
-                return QVector<Track>{};
+                return std::vector<Track>{};
             },
             [&committed](const Track &pick) {
-                committed.push_back(pick.path);
+                committed.push_back(QString::fromStdString(pick.path));
                 return true;
             });
         m_core->setRadioActive(true);
@@ -3344,15 +3379,15 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
 
         emit m_backend->finished();
         QCOMPARE(resolver.resolveRequests.size(), 1);
-        QCOMPARE(m_core->queue().size(), 1);
+        QCOMPARE(m_core->queue().size(), std::size_t(1));
         resolver.completeResolveOk(0, QStringLiteral("lease-admit-fail"));
         QCOMPARE(resolver.admitRequests.size(), 1);
-        QCOMPARE(m_core->queue().size(), 1);
+        QCOMPARE(m_core->queue().size(), std::size_t(1));
         QVERIFY(committed.isEmpty());
         QVERIFY(resolver.releasedLeaseIds.isEmpty());
 
         resolver.completeAdmit(0, false, QStringLiteral("report storage unavailable"));
-        QCOMPARE(m_core->queue().size(), 1);
+        QCOMPARE(m_core->queue().size(), std::size_t(1));
         QVERIFY(committed.isEmpty());
         QCOMPARE(resolver.releasedLeaseIds, QStringList{"lease-admit-fail"});
         QVERIFY(m_backend->playedUrls.isEmpty());
@@ -3370,14 +3405,14 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
         const QVector<Track> candidates = {extTrack(QStringLiteral("stop-mid-resolve"))};
         m_core->resetQueue(makeTracks({"/seed"}));
         m_core->setRadioProvider(
-            [&candidates](int, const QSet<QString> &exclude) {
+            [&candidates](int, const std::unordered_set<std::string> &exclude) {
                 for (const Track &c : candidates) {
-                    if (!exclude.contains(c.path)) return QVector<Track>{c};
+                    if (!exclude.contains(c.path)) return std::vector<Track>{c};
                 }
-                return QVector<Track>{};
+                return std::vector<Track>{};
             },
             [&committed](const Track &pick) {
-                committed.push_back(pick.path);
+                committed.push_back(QString::fromStdString(pick.path));
                 return true;
             });
         m_core->setRadioActive(true);
@@ -3387,14 +3422,14 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
         emit m_backend->finished();
         QCOMPARE(resolver.resolveRequests.size(), 1);
         const Async::RequestId reqId = resolver.resolveRequests.first().id;
-        QCOMPARE(m_core->queue().size(), 1);
+        QCOMPARE(m_core->queue().size(), std::size_t(1));
 
         m_core->setRadioActive(false);
         QVERIFY(resolver.cancelledRequests.contains(reqId));
 
         // Simulate late callback delivery after radio stopped.
         resolver.completeResolveOk(0, QStringLiteral("lease-late-stop"));
-        QCOMPARE(m_core->queue().size(), 1);
+        QCOMPARE(m_core->queue().size(), std::size_t(1));
         QVERIFY(committed.isEmpty());
         QCOMPARE(resolver.releasedLeaseIds, QStringList{"lease-late-stop"});
         QVERIFY(m_backend->playedUrls.isEmpty());
@@ -3416,14 +3451,14 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
         const QVector<Track> candidates = {extTrack(QStringLiteral("replace-mid-admit"))};
         m_core->resetQueue(makeTracks({"/seed"}));
         m_core->setRadioProvider(
-            [&candidates](int, const QSet<QString> &exclude) {
+            [&candidates](int, const std::unordered_set<std::string> &exclude) {
                 for (const Track &c : candidates) {
-                    if (!exclude.contains(c.path)) return QVector<Track>{c};
+                    if (!exclude.contains(c.path)) return std::vector<Track>{c};
                 }
-                return QVector<Track>{};
+                return std::vector<Track>{};
             },
             [&committed](const Track &pick) {
-                committed.push_back(pick.path);
+                committed.push_back(QString::fromStdString(pick.path));
                 return true;
             });
         m_core->setRadioActive(true);
@@ -3434,14 +3469,14 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
         QCOMPARE(resolver.resolveRequests.size(), 1);
         resolver.completeResolveOk(0, QStringLiteral("lease-late-replace"));
         QCOMPARE(resolver.admitRequests.size(), 1);
-        const QString startedSessionId = resolver.admitRequests.first().event.sessionId;
+        const QString startedSessionId = QString::fromStdString(resolver.admitRequests.first().event.sessionId);
         QVERIFY(!startedSessionId.isEmpty());
-        QCOMPARE(m_core->queue().size(), 1);
+        QCOMPARE(m_core->queue().size(), std::size_t(1));
 
         sessionEvents.clear();
         m_core->setRadioProvider({});
         resolver.completeAdmit(0, true);
-        QCOMPARE(m_core->queue().size(), 1);
+        QCOMPARE(m_core->queue().size(), std::size_t(1));
         QVERIFY(committed.isEmpty());
         QCOMPARE(resolver.releasedLeaseIds, QStringList{"lease-late-replace"});
         QVERIFY(m_backend->playedUrls.isEmpty());
@@ -3473,14 +3508,14 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
         const QVector<Track> candidates = {extTrack(QStringLiteral("queue-edit-mid-admit"))};
         m_core->resetQueue(makeTracks({"/seed"}));
         m_core->setRadioProvider(
-            [&candidates](int, const QSet<QString> &exclude) {
+            [&candidates](int, const std::unordered_set<std::string> &exclude) {
                 for (const Track &c : candidates) {
-                    if (!exclude.contains(c.path)) return QVector<Track>{c};
+                    if (!exclude.contains(c.path)) return std::vector<Track>{c};
                 }
-                return QVector<Track>{};
+                return std::vector<Track>{};
             },
             [&committed](const Track &pick) {
-                committed.push_back(pick.path);
+                committed.push_back(QString::fromStdString(pick.path));
                 return true;
             });
         m_core->setRadioActive(true);
@@ -3491,17 +3526,17 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
         QCOMPARE(resolver.resolveRequests.size(), 1);
         resolver.completeResolveOk(0, QStringLiteral("lease-queue-edit"));
         QCOMPARE(resolver.admitRequests.size(), 1);
-        const QString startedSessionId = resolver.admitRequests.first().event.sessionId;
+        const QString startedSessionId = QString::fromStdString(resolver.admitRequests.first().event.sessionId);
         QVERIFY(!startedSessionId.isEmpty());
 
         sessionEvents.clear();
         m_core->appendTracks(makeTracks({"/manual-added"}));
-        QCOMPARE(m_core->queue().size(), 2);
-        QCOMPARE(m_core->queue().at(1).path, QStringLiteral("/manual-added"));
+        QCOMPARE(m_core->queue().size(), std::size_t(2));
+        QCOMPARE(m_core->queue().at(1).path, std::string("/manual-added"));
 
         resolver.completeAdmit(0, true);
-        QCOMPARE(m_core->queue().size(), 2);
-        QCOMPARE(m_core->queue().at(1).path, QStringLiteral("/manual-added"));
+        QCOMPARE(m_core->queue().size(), std::size_t(2));
+        QCOMPARE(m_core->queue().at(1).path, std::string("/manual-added"));
         QVERIFY(committed.isEmpty());
         QCOMPARE(resolver.releasedLeaseIds, QStringList{"lease-queue-edit"});
         QVERIFY(m_backend->playedUrls.isEmpty());
@@ -3531,11 +3566,11 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
         const QVector<Track> candidates = {extTrack(QStringLiteral("commit-refused"))};
         m_core->resetQueue(makeTracks({"/seed"}));
         m_core->setRadioProvider(
-            [&candidates](int, const QSet<QString> &exclude) {
+            [&candidates](int, const std::unordered_set<std::string> &exclude) {
                 for (const Track &c : candidates) {
-                    if (!exclude.contains(c.path)) return QVector<Track>{c};
+                    if (!exclude.contains(c.path)) return std::vector<Track>{c};
                 }
-                return QVector<Track>{};
+                return std::vector<Track>{};
             },
             [](const Track &) { return false; });
         m_core->setRadioActive(true);
@@ -3546,12 +3581,12 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
         QCOMPARE(resolver.resolveRequests.size(), 1);
         resolver.completeResolveOk(0, QStringLiteral("lease-commit-refused"));
         QCOMPARE(resolver.admitRequests.size(), 1);
-        const QString startedSessionId = resolver.admitRequests.first().event.sessionId;
+        const QString startedSessionId = QString::fromStdString(resolver.admitRequests.first().event.sessionId);
         QVERIFY(!startedSessionId.isEmpty());
 
         sessionEvents.clear();
         resolver.completeAdmit(0, true);
-        QCOMPARE(m_core->queue().size(), 1);
+        QCOMPARE(m_core->queue().size(), std::size_t(1));
         QCOMPARE(resolver.releasedLeaseIds, QStringList{"lease-commit-refused"});
         QVERIFY(m_backend->playedUrls.isEmpty());
 
@@ -3580,11 +3615,11 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
         const QVector<Track> candidates = {extTrack(QStringLiteral("superseded-admit-fail"))};
         m_core->resetQueue(makeTracks({"/seed"}));
         m_core->setRadioProvider(
-            [&candidates](int, const QSet<QString> &exclude) {
+            [&candidates](int, const std::unordered_set<std::string> &exclude) {
                 for (const Track &c : candidates) {
-                    if (!exclude.contains(c.path)) return QVector<Track>{c};
+                    if (!exclude.contains(c.path)) return std::vector<Track>{c};
                 }
-                return QVector<Track>{};
+                return std::vector<Track>{};
             },
             [](const Track &) { return true; });
         m_core->setRadioActive(true);
@@ -3595,7 +3630,7 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
         QCOMPARE(resolver.resolveRequests.size(), 1);
         resolver.completeResolveOk(0, QStringLiteral("lease-superseded-fail"));
         QCOMPARE(resolver.admitRequests.size(), 1);
-        const QString supersededSessionId = resolver.admitRequests.first().event.sessionId;
+        const QString supersededSessionId = QString::fromStdString(resolver.admitRequests.first().event.sessionId);
 
         m_core->appendTracks(makeTracks({"/new-active"}));
         m_core->playAt(1);
@@ -3603,7 +3638,7 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
 
         resolver.completeAdmit(0, false, QStringLiteral("storage unavailable"));
         QCOMPARE(resolver.releasedLeaseIds, QStringList{"lease-superseded-fail"});
-        QCOMPARE(m_core->currentTrack().path, QStringLiteral("/new-active"));
+        QCOMPARE(m_core->currentTrack().path, std::string("/new-active"));
         QCOMPARE(m_backend->state(), PlaybackBackend::State::Playing);
         for (const PlaybackSessionEvent &ev : std::as_const(sessionEvents)) {
             QVERIFY2(ev.sessionId != supersededSessionId,
@@ -3628,11 +3663,11 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
         const QVector<Track> candidates = {extTrack(QStringLiteral("resolver-removed-on-index"))};
         m_core->resetQueue(makeTracks({"/seed"}));
         m_core->setRadioProvider(
-            [&candidates](int, const QSet<QString> &exclude) {
+            [&candidates](int, const std::unordered_set<std::string> &exclude) {
                 for (const Track &c : candidates) {
-                    if (!exclude.contains(c.path)) return QVector<Track>{c};
+                    if (!exclude.contains(c.path)) return std::vector<Track>{c};
                 }
-                return QVector<Track>{};
+                return std::vector<Track>{};
             },
             [](const Track &) { return true; });
         m_core->setRadioActive(true);
@@ -3644,7 +3679,7 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
         resolver.completeResolveOk(0, QStringLiteral("lease-resolver-removed"),
                                    QStringLiteral("https://example.invalid/withdrawn"));
         QCOMPARE(resolver.admitRequests.size(), 1);
-        const QString startedSessionId = resolver.admitRequests.first().event.sessionId;
+        const QString startedSessionId = QString::fromStdString(resolver.admitRequests.first().event.sessionId);
         QVERIFY(!startedSessionId.isEmpty());
 
         bool detachedInIndexSignal = false;
@@ -3683,9 +3718,9 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
         const Track firstTrack = extTrack(QStringLiteral("reentrant-first"));
         const Track secondTrack = extTrack(QStringLiteral("reentrant-second"));
         PlayableSource firstSource;
-        firstSource.connectionId = QStringLiteral("conn-1");
+        firstSource.connectionId = "conn-1";
         PlayableSource secondSource;
-        secondSource.connectionId = QStringLiteral("conn-2");
+        secondSource.connectionId = "conn-2";
 
         tracker.stage(firstTrack, firstSource, true, 1);
         const PlaybackSessionEvent firstStart = tracker.prepareDurableStart();
@@ -3700,7 +3735,7 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
                     && secondSessionId.isEmpty()) {
                     tracker.stage(secondTrack, secondSource, true, 2);
                     const PlaybackSessionEvent secondStart = tracker.prepareDurableStart();
-                    secondSessionId = secondStart.sessionId;
+                    secondSessionId = QString::fromStdString(secondStart.sessionId);
                     tracker.publishDurableStart(secondStart);
                 }
             });
@@ -3713,7 +3748,7 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
         QVERIFY(!tracker.isAdmitting());
 
         tracker.end(PlaybackSessionEvent::EndReason::Stopped);
-        QVERIFY(tracker.currentSessionId().isEmpty());
+        QVERIFY(tracker.currentSessionId().empty());
         int firstEnded = 0;
         int secondEnded = 0;
         for (const PlaybackSessionEvent &ev : std::as_const(events)) {
@@ -3735,14 +3770,14 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
         const QVector<Track> candidates = {extTrack(QStringLiteral("admit-ok"))};
         m_core->resetQueue(makeTracks({"/seed"}));
         m_core->setRadioProvider(
-            [&candidates](int, const QSet<QString> &exclude) {
+            [&candidates](int, const std::unordered_set<std::string> &exclude) {
                 for (const Track &c : candidates) {
-                    if (!exclude.contains(c.path)) return QVector<Track>{c};
+                    if (!exclude.contains(c.path)) return std::vector<Track>{c};
                 }
-                return QVector<Track>{};
+                return std::vector<Track>{};
             },
             [&committed](const Track &pick) {
-                committed.push_back(pick.path);
+                committed.push_back(QString::fromStdString(pick.path));
                 return true;
             });
         m_core->setRadioActive(true);
@@ -3751,17 +3786,17 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
 
         emit m_backend->finished();
         QCOMPARE(resolver.resolveRequests.size(), 1);
-        QCOMPARE(m_core->queue().size(), 1);
+        QCOMPARE(m_core->queue().size(), std::size_t(1));
         resolver.completeResolveOk(0, QStringLiteral("lease-admit-ok"),
                                    QStringLiteral("https://example.invalid/admit-ok"));
         QCOMPARE(resolver.admitRequests.size(), 1);
-        QCOMPARE(m_core->queue().size(), 1);
+        QCOMPARE(m_core->queue().size(), std::size_t(1));
         QVERIFY(committed.isEmpty());
 
         resolver.completeAdmit(0, true);
-        QCOMPARE(m_core->queue().size(), 2);
+        QCOMPARE(m_core->queue().size(), std::size_t(2));
         QCOMPARE(m_core->queue().at(1).path, candidates.first().path);
-        QCOMPARE(committed, QStringList{candidates.first().path});
+        QCOMPARE(committed, QStringList{QString::fromStdString(candidates.first().path)});
         QVERIFY(resolver.releasedLeaseIds.isEmpty());
         QCOMPARE(m_backend->playedUrls, QVector<QString>{QString(QStringLiteral("https://example.invalid/admit-ok"))});
     }
@@ -3770,17 +3805,17 @@ void PlayerCoreTest::radioJitExtensionAdmissionStaysOutOfQueueUntilAdmitted()
 void PlayerCoreTest::dsdTakeoverAcceptanceRevalidatesPathBeforeCommit()
 {
     bool dsdResolvable = true;
-    m_core->setPathResolver([&dsdResolvable](const Track &track) {
-        if (track.path.endsWith(QLatin1String(".dsf")) && !dsdResolvable) {
-            return QString();
+    m_core->setPathResolver([&dsdResolvable](const Track &track) -> std::string {
+        if (track.path.ends_with(".dsf") && !dsdResolvable) {
+            return {};
         }
         return track.path;
     });
     m_core->setPlaybackStartPlanner([](const Track &track) {
         PlayerCore::PlaybackStartPlan plan;
-        if (track.path.endsWith(QLatin1String(".dsf"))) {
+        if (track.path.ends_with(".dsf")) {
             plan.action = PlayerCore::PlaybackStartPlan::Action::DeferForDsdTakeover;
-            plan.device = QStringLiteral("hw:0,0");
+            plan.device = "hw:0,0";
         }
         return plan;
     });
@@ -3793,14 +3828,14 @@ void PlayerCoreTest::dsdTakeoverAcceptanceRevalidatesPathBeforeCommit()
         const QVector<Track> candidates = {makeTrack(QStringLiteral("/withdrawn-only.dsf"))};
         m_core->resetQueue(makeTracks({"/seed"}));
         m_core->setRadioProvider(
-            [&candidates](int, const QSet<QString> &exclude) {
+            [&candidates](int, const std::unordered_set<std::string> &exclude) {
                 for (const Track &c : candidates) {
-                    if (!exclude.contains(c.path)) return QVector<Track>{c};
+                    if (!exclude.contains(c.path)) return std::vector<Track>{c};
                 }
-                return QVector<Track>{};
+                return std::vector<Track>{};
             },
             [&committed](const Track &pick) {
-                committed.push_back(pick.path);
+                committed.push_back(QString::fromStdString(pick.path));
                 return true;
             });
         m_core->setRadioActive(true);
@@ -3809,8 +3844,8 @@ void PlayerCoreTest::dsdTakeoverAcceptanceRevalidatesPathBeforeCommit()
 
         emit m_backend->finished();
         QVERIFY(m_core->pendingDsdTakeoverRequest().has_value());
-        QCOMPARE(m_core->pendingDsdTakeoverRequest()->track.path, QStringLiteral("/withdrawn-only.dsf"));
-        QCOMPARE(m_core->queue().size(), 1);
+        QCOMPARE(m_core->pendingDsdTakeoverRequest()->track.path, std::string("/withdrawn-only.dsf"));
+        QCOMPARE(m_core->queue().size(), std::size_t(1));
         QVERIFY(committed.isEmpty());
 
         muzaiten::test::NativeSignalSpy unresolvableSpy(m_core.get()->trackUnresolvable);
@@ -3818,8 +3853,8 @@ void PlayerCoreTest::dsdTakeoverAcceptanceRevalidatesPathBeforeCommit()
         m_core->resolveDsdTakeover(true);
 
         QCOMPARE(unresolvableSpy.count(), 1);
-        QCOMPARE(unresolvableSpy.first().first().value<Track>().path, QStringLiteral("/withdrawn-only.dsf"));
-        QCOMPARE(m_core->queue().size(), 1);
+        QCOMPARE(unresolvableSpy.first().first().value<Track>().path, std::string("/withdrawn-only.dsf"));
+        QCOMPARE(m_core->queue().size(), std::size_t(1));
         QVERIFY(committed.isEmpty());
         QVERIFY(m_backend->playedUrls.isEmpty());
         QCOMPARE(m_backend->state(), PlaybackBackend::State::Stopped);
@@ -3836,14 +3871,14 @@ void PlayerCoreTest::dsdTakeoverAcceptanceRevalidatesPathBeforeCommit()
         };
         m_core->resetQueue(makeTracks({"/seed"}));
         m_core->setRadioProvider(
-            [&candidates](int, const QSet<QString> &exclude) {
+            [&candidates](int, const std::unordered_set<std::string> &exclude) {
                 for (const Track &c : candidates) {
-                    if (!exclude.contains(c.path)) return QVector<Track>{c};
+                    if (!exclude.contains(c.path)) return std::vector<Track>{c};
                 }
-                return QVector<Track>{};
+                return std::vector<Track>{};
             },
             [&committed](const Track &pick) {
-                committed.push_back(pick.path);
+                committed.push_back(QString::fromStdString(pick.path));
                 return true;
             });
         m_core->setRadioActive(true);
@@ -3852,13 +3887,13 @@ void PlayerCoreTest::dsdTakeoverAcceptanceRevalidatesPathBeforeCommit()
 
         emit m_backend->finished();
         QVERIFY(m_core->pendingDsdTakeoverRequest().has_value());
-        QCOMPARE(m_core->queue().size(), 1);
+        QCOMPARE(m_core->queue().size(), std::size_t(1));
 
         dsdResolvable = false;
         m_core->resolveDsdTakeover(true);
 
-        QCOMPARE(m_core->queue().size(), 2);
-        QCOMPARE(m_core->queue().at(1).path, QStringLiteral("/live-fallback.flac"));
+        QCOMPARE(m_core->queue().size(), std::size_t(2));
+        QCOMPARE(m_core->queue().at(1).path, std::string("/live-fallback.flac"));
         QCOMPARE(committed, QStringList{"/live-fallback.flac"});
         QCOMPARE(m_backend->playedUrls, QVector<QString>{fileUrl(QStringLiteral("/live-fallback.flac"))});
     }
@@ -3871,24 +3906,24 @@ void PlayerCoreTest::insertTracksAtAdjustsCurrentIndexAndIsUndoable()
     QVERIFY(!m_core->canUndoQueueEdit());
 
     m_core->insertTracksAt(1, makeTracks({"/x", "/y"}));
-    QCOMPARE(m_core->queue().size(), 5);
-    QCOMPARE(m_core->queue().at(0).path, QStringLiteral("/a"));
-    QCOMPARE(m_core->queue().at(1).path, QStringLiteral("/x"));
-    QCOMPARE(m_core->queue().at(2).path, QStringLiteral("/y"));
-    QCOMPARE(m_core->queue().at(3).path, QStringLiteral("/b"));
+    QCOMPARE(m_core->queue().size(), std::size_t(5));
+    QCOMPARE(m_core->queue().at(0).path, std::string("/a"));
+    QCOMPARE(m_core->queue().at(1).path, std::string("/x"));
+    QCOMPARE(m_core->queue().at(2).path, std::string("/y"));
+    QCOMPARE(m_core->queue().at(3).path, std::string("/b"));
     QCOMPARE(m_core->queueIndex(), 3);
     QVERIFY(m_core->canUndoQueueEdit());
 
     QVERIFY(m_core->undoQueueEdit());
-    QCOMPARE(m_core->queue().size(), 3);
+    QCOMPARE(m_core->queue().size(), std::size_t(3));
     QCOMPARE(m_core->queueIndex(), 1);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/b"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/b"));
     QVERIFY(m_core->canRedoQueueEdit());
 
     QVERIFY(m_core->redoQueueEdit());
-    QCOMPARE(m_core->queue().size(), 5);
+    QCOMPARE(m_core->queue().size(), std::size_t(5));
     QCOMPARE(m_core->queueIndex(), 3);
-    QCOMPARE(m_core->queue().at(1).path, QStringLiteral("/x"));
+    QCOMPARE(m_core->queue().at(1).path, std::string("/x"));
 }
 
 void PlayerCoreTest::deduplicateQueueKeepsPlayingOccurrenceAndSupportsUndoRedo()
@@ -3898,21 +3933,21 @@ void PlayerCoreTest::deduplicateQueueKeepsPlayingOccurrenceAndSupportsUndoRedo()
 
     const int removed = m_core->deduplicateQueue();
     QCOMPARE(removed, 2);
-    QCOMPARE(m_core->queue().size(), 3);
-    QCOMPARE(m_core->queue().at(0).path, QStringLiteral("/b"));
-    QCOMPARE(m_core->queue().at(1).path, QStringLiteral("/a"));
-    QCOMPARE(m_core->queue().at(2).path, QStringLiteral("/c"));
+    QCOMPARE(m_core->queue().size(), std::size_t(3));
+    QCOMPARE(m_core->queue().at(0).path, std::string("/b"));
+    QCOMPARE(m_core->queue().at(1).path, std::string("/a"));
+    QCOMPARE(m_core->queue().at(2).path, std::string("/c"));
     QCOMPARE(m_core->queueIndex(), 1);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/a"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/a"));
 
     QCOMPARE(m_core->deduplicateQueue(), 0);
 
     QVERIFY(m_core->undoQueueEdit());
-    QCOMPARE(m_core->queue().size(), 5);
+    QCOMPARE(m_core->queue().size(), std::size_t(5));
     QCOMPARE(m_core->queueIndex(), 2);
 
     QVERIFY(m_core->redoQueueEdit());
-    QCOMPARE(m_core->queue().size(), 3);
+    QCOMPARE(m_core->queue().size(), std::size_t(3));
     QCOMPARE(m_core->queueIndex(), 1);
 }
 
@@ -3923,26 +3958,26 @@ void PlayerCoreTest::multiStepQueueUndoRedoPreservesPlayback()
     const qsizetype playsBefore = m_backend->playedUrls.size();
 
     m_core->moveRows({0, 2}, 4); // [/b, /d, /a, /c], current /b at 0
-    QCOMPARE(m_core->queue().at(0).path, QStringLiteral("/b"));
+    QCOMPARE(m_core->queue().at(0).path, std::string("/b"));
     QCOMPARE(m_core->queueIndex(), 0);
 
     m_core->removeRows({1}); // [/b, /a, /c]
-    QCOMPARE(m_core->queue().size(), 3);
+    QCOMPARE(m_core->queue().size(), std::size_t(3));
 
     QVERIFY(m_core->undoQueueEdit()); // back to [/b, /d, /a, /c]
-    QCOMPARE(m_core->queue().size(), 4);
-    QCOMPARE(m_core->queue().at(1).path, QStringLiteral("/d"));
+    QCOMPARE(m_core->queue().size(), std::size_t(4));
+    QCOMPARE(m_core->queue().at(1).path, std::string("/d"));
     QCOMPARE(m_core->queueIndex(), 0);
     QCOMPARE(m_backend->playedUrls.size(), playsBefore);
 
     QVERIFY(m_core->undoQueueEdit()); // back to [/a, /b, /c, /d], current /b at 1
-    QCOMPARE(m_core->queue().at(0).path, QStringLiteral("/a"));
+    QCOMPARE(m_core->queue().at(0).path, std::string("/a"));
     QCOMPARE(m_core->queueIndex(), 1);
     QCOMPARE(m_backend->playedUrls.size(), playsBefore);
 
     QVERIFY(!m_core->undoQueueEdit());
     QVERIFY(m_core->redoQueueEdit());
-    QCOMPARE(m_core->queue().at(0).path, QStringLiteral("/b"));
+    QCOMPARE(m_core->queue().at(0).path, std::string("/b"));
     QCOMPARE(m_core->queueIndex(), 0);
     QCOMPARE(m_backend->playedUrls.size(), playsBefore);
 }
@@ -3956,7 +3991,7 @@ void PlayerCoreTest::patchExtensionIdentityPreservesServiceArtworkAndBackfillsDu
             Async::Result<PlayableSource> result;
             result.status = Async::Status::Ok;
             PlayableSource src;
-            src.url = QString(QStringLiteral("https://example.invalid/stream"));
+            src.url = "https://example.invalid/stream";
             src.mediaPath = track.path;
             src.queueOccurrenceId = track.queueOccurrenceId;
             src.connectionId = track.extensionConnectionId;
@@ -3978,12 +4013,12 @@ void PlayerCoreTest::patchExtensionIdentityPreservesServiceArtworkAndBackfillsDu
     m_core->setMediaResolver(&resolver);
 
     Track ext;
-    ext.path = MediaRef{QStringLiteral("org.muzaiten.ytm"), QStringLiteral("abc123")}.toUri();
-    ext.title = QStringLiteral("Stream Song");
-    ext.artistName = QStringLiteral("Stream Artist");
+    ext.path = MediaRef{"org.muzaiten.ytm", "abc123"}.toUri();
+    ext.title = "Stream Song";
+    ext.artistName = "Stream Artist";
     ext.durationMs = 0;
-    ext.extensionConnectionId = QStringLiteral("conn-1");
-    ext.extensionArtworkRef = QStringLiteral("art-ref-1");
+    ext.extensionConnectionId = "conn-1";
+    ext.extensionArtworkRef = "art-ref-1";
     ext.extensionArtworkWidth = 600;
     ext.extensionArtworkHeight = 600;
 
@@ -3995,56 +4030,56 @@ void PlayerCoreTest::patchExtensionIdentityPreservesServiceArtworkAndBackfillsDu
     // Simulate rating an un-admitted playing extension track, which assigns
     // localCatalogue + extensionListingId onto the queue row mid-playback.
     LocalCatalogueIdentity identity;
-    identity.recording = QStringLiteral("recording_01testrec");
+    identity.recording = "recording_01testrec";
     identity.observedRecording = identity.recording;
     identity.canonicalRecording = identity.recording;
-    m_core->patchExtensionIdentity(ext.path, identity, QStringLiteral("listing_01testlist"),
-                                   PlayerCore::ExtensionIdentityScope{.publicScope = false, .connectionId = QStringLiteral("conn-1")});
+    m_core->patchExtensionIdentity(ext.path, identity, "listing_01testlist",
+                                   PlayerCore::ExtensionIdentityScope{.publicScope = false, .connectionId = "conn-1"});
 
     QVERIFY(m_core->currentServiceArtworkSource() != nullptr);
     QCOMPARE(m_core->currentServiceArtworkSource()->artwork.ref, QStringLiteral("art-ref-1"));
     QCOMPARE(m_core->currentServiceArtworkSource()->listingId, QStringLiteral("listing_01testlist"));
-    QCOMPARE(m_core->currentTrack().extensionListingId, QStringLiteral("listing_01testlist"));
+    QCOMPARE(m_core->currentTrack().extensionListingId, std::string("listing_01testlist"));
 
     // Cross-account and cross-scope path-equal rows must never receive another account's ID.
     Track acctARow = ext;
     acctARow.localCatalogue.reset();
     acctARow.extensionListingId.clear();
-    acctARow.extensionConnectionId = QStringLiteral("conn-account-a");
+    acctARow.extensionConnectionId = "conn-account-a";
     Track acctBRow = ext;
     acctBRow.localCatalogue.reset();
     acctBRow.extensionListingId.clear();
-    acctBRow.extensionConnectionId = QStringLiteral("conn-account-b");
+    acctBRow.extensionConnectionId = "conn-account-b";
     Track publicRow = ext;
     publicRow.localCatalogue.reset();
     publicRow.extensionListingId.clear();
     publicRow.extensionConnectionId.clear();
     publicRow.extensionListing = TrackListingIdentity{
-        .service = QStringLiteral("youtube-music"),
-        .key = QStringLiteral("track-1"),
+        .service = "youtube-music",
+        .key = "track-1",
         .accountScoped = false,
     };
     m_core->resetQueue({acctARow, acctBRow, publicRow});
     LocalCatalogueIdentity acctAId;
-    acctAId.recording = QStringLiteral("recording_01accounta");
+    acctAId.recording = "recording_01accounta";
     acctAId.observedRecording = acctAId.recording;
     acctAId.canonicalRecording = acctAId.recording;
-    m_core->patchExtensionIdentity(ext.path, acctAId, QStringLiteral("listing_01accounta"),
+    m_core->patchExtensionIdentity(ext.path, acctAId, "listing_01accounta",
                                    PlayerCore::ExtensionIdentityScope{.publicScope = false,
-                                                                      .connectionId = QStringLiteral("conn-account-a")});
+                                                                      .connectionId = "conn-account-a"});
     QVERIFY(m_core->queue().at(0).localCatalogue.has_value());
-    QCOMPARE(m_core->queue().at(0).localCatalogue->recording, QStringLiteral("recording_01accounta"));
-    QCOMPARE(m_core->queue().at(0).extensionListingId, QStringLiteral("listing_01accounta"));
+    QCOMPARE(m_core->queue().at(0).localCatalogue->recording, std::string("recording_01accounta"));
+    QCOMPARE(m_core->queue().at(0).extensionListingId, std::string("listing_01accounta"));
     QVERIFY(!m_core->queue().at(1).localCatalogue.has_value());
-    QVERIFY(m_core->queue().at(1).extensionListingId.isEmpty());
+    QVERIFY(m_core->queue().at(1).extensionListingId.empty());
     QVERIFY(!m_core->queue().at(2).localCatalogue.has_value());
-    QVERIFY(m_core->queue().at(2).extensionListingId.isEmpty());
+    QVERIFY(m_core->queue().at(2).extensionListingId.empty());
 
     // Restore original single-row queue for the duration backfill check below.
     m_core->resetQueue({ext});
     m_core->playAt(0);
-    m_core->patchExtensionIdentity(ext.path, identity, QStringLiteral("listing_01testlist"),
-                                   PlayerCore::ExtensionIdentityScope{.publicScope = false, .connectionId = QStringLiteral("conn-1")});
+    m_core->patchExtensionIdentity(ext.path, identity, "listing_01testlist",
+                                   PlayerCore::ExtensionIdentityScope{.publicScope = false, .connectionId = "conn-1"});
 
     // Duration resolved by the backend backfills the playing row without resetting playback.
     const qsizetype playsBefore = m_backend->playedUrls.size();
@@ -4065,17 +4100,17 @@ void PlayerCoreTest::extensionStreamResolveBackfillsMetadataAndDoesNotEmitOnRati
             Async::Result<PlayableSource> result;
             result.status = Async::Status::Ok;
             PlayableSource src;
-            src.url = QString(QStringLiteral("file:///tmp/backfill-stream.opus"));
-            src.extensionId = QStringLiteral("org.muzaiten.ytm");
+            src.url = "file:///tmp/backfill-stream.opus";
+            src.extensionId = "org.muzaiten.ytm";
             src.mediaPath = track.path;
             src.queueOccurrenceId = track.queueOccurrenceId;
             src.connectionId = track.extensionConnectionId;
             src.metadata.durationMs = 204000;
-            src.metadata.album = QStringLiteral("Backfilled Album");
-            src.metadata.date = QStringLiteral("2024");
-            src.metadata.artist = QStringLiteral("Resolved Artist");
+            src.metadata.album = "Backfilled Album";
+            src.metadata.date = "2024";
+            src.metadata.artist = "Resolved Artist";
             src.metadata.trackNumber = 3;
-            src.metadata.likeStatus = QStringLiteral("like");
+            src.metadata.likeStatus = "like";
             result.value = std::move(src);
             done(result);
             return ++m_req;
@@ -4091,24 +4126,24 @@ void PlayerCoreTest::extensionStreamResolveBackfillsMetadataAndDoesNotEmitOnRati
     muzaiten::test::NativeSignalSpy backfillSpy(m_core.get()->extensionTrackMetadataBackfilled);
 
     Track ext;
-    ext.path = MediaRef{QStringLiteral("org.muzaiten.ytm"), QStringLiteral("vid-bf-1")}.toUri();
-    ext.title = QStringLiteral("Sparse Track");
-    ext.artistName = QStringLiteral("Initial Artist");
-    ext.extensionConnectionId = QStringLiteral("conn-1");
+    ext.path = MediaRef{"org.muzaiten.ytm", "vid-bf-1"}.toUri();
+    ext.title = "Sparse Track";
+    ext.artistName = "Initial Artist";
+    ext.extensionConnectionId = "conn-1";
 
     m_core->resetQueue({ext, ext});
     m_core->playAt(0);
 
-    QCOMPARE(m_core->currentTrack().albumTitle, QStringLiteral("Backfilled Album"));
-    QCOMPARE(m_core->currentTrack().date, QStringLiteral("2024"));
+    QCOMPARE(m_core->currentTrack().albumTitle, std::string("Backfilled Album"));
+    QCOMPARE(m_core->currentTrack().date, std::string("2024"));
     QCOMPARE(m_core->currentTrack().durationMs, 204000LL);
     QCOMPARE(m_core->currentTrack().trackNumber, 3);
-    QCOMPARE(m_core->currentTrack().extensionLikeStatus, QStringLiteral("like"));
+    QCOMPARE(m_core->currentTrack().extensionLikeStatus, std::string("like"));
     // Existing artistName should be preserved (only missing fields are backfilled).
-    QCOMPARE(m_core->currentTrack().artistName, QStringLiteral("Initial Artist"));
+    QCOMPARE(m_core->currentTrack().artistName, std::string("Initial Artist"));
     // Both matching queue rows received the backfilled facts.
-    QCOMPARE(m_core->queue().at(0).albumTitle, QStringLiteral("Backfilled Album"));
-    QCOMPARE(m_core->queue().at(1).date, QStringLiteral("2024"));
+    QCOMPARE(m_core->queue().at(0).albumTitle, std::string("Backfilled Album"));
+    QCOMPARE(m_core->queue().at(1).date, std::string("2024"));
     QCOMPARE(backfillSpy.count(), 1);
 
     // Rating edits must NOT emit extensionTrackMetadataBackfilled.
@@ -4122,17 +4157,17 @@ void PlayerCoreTest::extensionStreamResolveBackfillsMetadataAndDoesNotEmitOnRati
 void PlayerCoreTest::mergeExtensionTrackMetadataBackfillsDatesArtAndRatingsInPlace()
 {
     Track t1;
-    t1.path = MediaRef{QStringLiteral("org.muzaiten.ytm"), QStringLiteral("vid-merge-1")}.toUri();
-    t1.title = QStringLiteral("Track One");
-    t1.artistName = QStringLiteral("Artist A");
-    t1.albumTitle = QStringLiteral("Album X");
-    t1.date = QStringLiteral("2024");
+    t1.path = MediaRef{"org.muzaiten.ytm", "vid-merge-1"}.toUri();
+    t1.title = "Track One";
+    t1.artistName = "Artist A";
+    t1.albumTitle = "Album X";
+    t1.date = "2024";
     t1.effectiveRating0To100 = Rating::unset;
 
     Track t2;
-    t2.path = MediaRef{QStringLiteral("org.muzaiten.ytm"), QStringLiteral("vid-merge-2")}.toUri();
-    t2.title = QStringLiteral("Track Two");
-    t2.artistName = QStringLiteral("Artist A");
+    t2.path = MediaRef{"org.muzaiten.ytm", "vid-merge-2"}.toUri();
+    t2.title = "Track Two";
+    t2.artistName = "Artist A";
     t2.effectiveRating0To100 = Rating::unset;
 
     m_core->resetQueue({t1, t2});
@@ -4140,33 +4175,33 @@ void PlayerCoreTest::mergeExtensionTrackMetadataBackfillsDatesArtAndRatingsInPla
 
     Track upd1;
     upd1.path = t1.path;
-    upd1.date = QStringLiteral("2024-03-15");
-    upd1.extensionAlbumKey = QStringLiteral("MPREb_123");
-    upd1.extensionArtworkRef = QStringLiteral("art-123");
-    upd1.extensionArtworkSha256 = QString(64, QLatin1Char('a'));
+    upd1.date = "2024-03-15";
+    upd1.extensionAlbumKey = "MPREb_123";
+    upd1.extensionArtworkRef = "art-123";
+    upd1.extensionArtworkSha256 = std::string(64, 'a');
     upd1.effectiveRating0To100 = 80;
     upd1.hasUserRating = true;
 
     Track upd2;
     upd2.path = t2.path;
-    upd2.albumTitle = QStringLiteral("Album X");
-    upd2.date = QStringLiteral("2024-03-15");
-    upd2.extensionAlbumKey = QStringLiteral("MPREb_123");
-    upd2.extensionArtworkRef = QStringLiteral("art-123");
-    upd2.extensionArtworkSha256 = QString(64, QLatin1Char('a'));
+    upd2.albumTitle = "Album X";
+    upd2.date = "2024-03-15";
+    upd2.extensionAlbumKey = "MPREb_123";
+    upd2.extensionArtworkRef = "art-123";
+    upd2.extensionArtworkSha256 = std::string(64, 'a');
 
-    const QVector<Track> updates{upd1, upd2};
+    const std::vector<Track> updates{upd1, upd2};
 
     QVERIFY(m_core->mergeExtensionTrackMetadata(updates));
     QCOMPARE(changedSpy.count(), 1);
-    QCOMPARE(m_core->queue().at(0).date, QStringLiteral("2024-03-15"));
-    QCOMPARE(m_core->queue().at(0).extensionAlbumKey, QStringLiteral("MPREb_123"));
-    QCOMPARE(m_core->queue().at(0).extensionArtworkRef, QStringLiteral("art-123"));
-    QCOMPARE(m_core->queue().at(0).extensionArtworkSha256, QString(64, QLatin1Char('a')));
+    QCOMPARE(m_core->queue().at(0).date, std::string("2024-03-15"));
+    QCOMPARE(m_core->queue().at(0).extensionAlbumKey, std::string("MPREb_123"));
+    QCOMPARE(m_core->queue().at(0).extensionArtworkRef, std::string("art-123"));
+    QCOMPARE(m_core->queue().at(0).extensionArtworkSha256, std::string(64, 'a'));
     QCOMPARE(m_core->queue().at(0).effectiveRating0To100, 80);
     QVERIFY(m_core->queue().at(0).hasUserRating);
-    QCOMPARE(m_core->queue().at(1).albumTitle, QStringLiteral("Album X"));
-    QCOMPARE(m_core->queue().at(1).date, QStringLiteral("2024-03-15"));
+    QCOMPARE(m_core->queue().at(1).albumTitle, std::string("Album X"));
+    QCOMPARE(m_core->queue().at(1).date, std::string("2024-03-15"));
 
     // Merging the exact same metadata again is a no-op and does not emit redundant signals.
     QVERIFY(!m_core->mergeExtensionTrackMetadata(updates));
@@ -4182,20 +4217,20 @@ void PlayerCoreTest::startResolvedTrackBackfillSurvivesQueueDetachAndSnapshotRel
     // dereference the freed queue element.
     struct AdmittingBackfillResolver final : MediaResolver {
         bool requiresPlaybackAdmission(const Track &) const override { return true; }
-        void admitPlayback(const PlaybackSessionEvent &, std::function<void(bool, QString)> done) override
+        void admitPlayback(const PlaybackSessionEvent &, AdmissionDone done) override
         {
             done(true, {});
         }
         Async::RequestId resolve(const Track &track, ResolvePurpose, Done done) override
         {
             PlayableSource src;
-            src.url = QString(QStringLiteral("http://127.0.0.1:42421/stream/") + track.title);
-            src.extensionId = QStringLiteral("org.muzaiten.ytm");
+            src.url = "http://127.0.0.1:42421/stream/" + track.title;
+            src.extensionId = "org.muzaiten.ytm";
             src.mediaPath = track.path;
-            src.connectionId = QStringLiteral("conn-1");
+            src.connectionId = "conn-1";
             src.queueOccurrenceId = track.queueOccurrenceId;
-            src.metadata.album = QStringLiteral("Recovered Album");
-            src.metadata.date = QStringLiteral("2025");
+            src.metadata.album = "Recovered Album";
+            src.metadata.date = "2025";
             src.metadata.durationMs = 195000;
             done({1, 0, Async::Status::Ok, std::move(src), {}});
             return 1;
@@ -4209,22 +4244,22 @@ void PlayerCoreTest::startResolvedTrackBackfillSurvivesQueueDetachAndSnapshotRel
     const QScopeGuard detach([this] { m_core->setMediaResolver(nullptr); });
 
     Track t1;
-    t1.path = MediaRef{QStringLiteral("org.muzaiten.ytm"), QStringLiteral("vid-cow-1")}.toUri();
-    t1.title = QStringLiteral("Track1");
-    t1.artistName = QStringLiteral("Artist1");
+    t1.path = MediaRef{"org.muzaiten.ytm", "vid-cow-1"}.toUri();
+    t1.title = "Track1";
+    t1.artistName = "Artist1";
 
     Track t2;
-    t2.path = MediaRef{QStringLiteral("org.muzaiten.ytm"), QStringLiteral("vid-cow-2")}.toUri();
-    t2.title = QStringLiteral("Track2");
-    t2.artistName = QStringLiteral("Artist2");
+    t2.path = MediaRef{"org.muzaiten.ytm", "vid-cow-2"}.toUri();
+    t2.title = "Track2";
+    t2.artistName = "Artist2";
 
     m_core->resetQueue({t1, t2});
 
     // Pin a shared COW reference just like SnapshotPublisher does, and replace it
     // synchronously inside the signal handlers so the old QList buffer is freed
     // before setSourceIdentity() runs.
-    QVector<Track> snapshotQueue = m_core->queue();
-    m_core->queueTracksChanged.connect([&](const QVector<int> &) {
+    std::vector<Track> snapshotQueue = m_core->queue();
+    m_core->queueTracksChanged.connect([&](const std::vector<int> &) {
         snapshotQueue = m_core->queue();
     });
     m_core->currentTrackChanged.connect([&](const Track &, bool) {
@@ -4236,9 +4271,9 @@ void PlayerCoreTest::startResolvedTrackBackfillSurvivesQueueDetachAndSnapshotRel
 
     QCOMPARE(m_core->queueIndex(), 1);
     QCOMPARE(m_core->currentTrack().path, t2.path);
-    QCOMPARE(m_core->currentTrack().albumTitle, QStringLiteral("Recovered Album"));
-    QCOMPARE(m_core->currentTrack().date, QStringLiteral("2025"));
-    QCOMPARE(m_core->queue().at(1).albumTitle, QStringLiteral("Recovered Album"));
+    QCOMPARE(m_core->currentTrack().albumTitle, std::string("Recovered Album"));
+    QCOMPARE(m_core->currentTrack().date, std::string("2025"));
+    QCOMPARE(m_core->queue().at(1).albumTitle, std::string("Recovered Album"));
     QVERIFY(!m_backend->sourceIdentities.isEmpty());
     QCOMPARE(m_backend->sourceIdentities.last().first, t2.path);
     QCOMPARE(m_backend->sourceIdentities.last().second, QString(QStringLiteral("http://127.0.0.1:42421/stream/Track2")));
@@ -4255,17 +4290,17 @@ void PlayerCoreTest::freshServiceLikeStateReplacesExisting()
         {
             ++resolveCount;
             PlayableSource src;
-            src.url = QString(QStringLiteral("http://127.0.0.1:42422/stream/%1").arg(resolveCount));
-            src.extensionId = QStringLiteral("example.ext");
+            src.url = "http://127.0.0.1:42422/stream/" + std::to_string(resolveCount);
+            src.extensionId = "example.ext";
             src.mediaPath = track.path;
-            src.connectionId = track.extensionConnectionId.isEmpty() ? nextConnectionId : track.extensionConnectionId;
+            src.connectionId = track.extensionConnectionId.empty() ? nextConnectionId.toStdString() : track.extensionConnectionId;
             src.queueOccurrenceId = track.queueOccurrenceId;
             src.lease.extensionId = src.extensionId;
-            src.lease.leaseId = QStringLiteral("lease-%1").arg(resolveCount);
+            src.lease.leaseId = "lease-" + std::to_string(resolveCount);
             src.lease.occurrenceId = track.queueOccurrenceId;
             src.lease.connectionId = src.connectionId;
             src.lease.expiresAtMs = QDateTime::currentMSecsSinceEpoch() + 60000;
-            src.metadata.likeStatus = nextLikeStatus;
+            src.metadata.likeStatus = nextLikeStatus.toStdString();
             done({static_cast<Async::RequestId>(resolveCount), 0, Async::Status::Ok, std::move(src), {}});
             return static_cast<Async::RequestId>(resolveCount);
         }
@@ -4283,14 +4318,14 @@ void PlayerCoreTest::freshServiceLikeStateReplacesExisting()
     m_core->setMediaResolver(&resolver);
     const QScopeGuard detach([this] { m_core->setMediaResolver(nullptr); });
 
-    const QString sharedPath = MediaRef{QStringLiteral("example.ext"), QStringLiteral("item-like")}.toUri();
+    const std::string sharedPath = MediaRef{"example.ext", "item-like"}.toUri();
     auto makeRow = [&](const QString &connId, const QString &likeStatus) {
         Track row;
         row.path = sharedPath;
-        row.title = QStringLiteral("Like Track");
-        row.artistName = QStringLiteral("Artist");
-        row.extensionConnectionId = connId;
-        row.extensionLikeStatus = likeStatus;
+        row.title = "Like Track";
+        row.artistName = "Artist";
+        row.extensionConnectionId = connId.toStdString();
+        row.extensionLikeStatus = likeStatus.toStdString();
         return row;
     };
 
@@ -4310,14 +4345,14 @@ void PlayerCoreTest::freshServiceLikeStateReplacesExisting()
     //    conn-A and unpinned occurrences stay untouched and never have their connection ID rewritten.
     resolver.nextLikeStatus = QStringLiteral("indifferent");
     m_core->playAt(1);
-    QCOMPARE(m_core->currentTrack().extensionConnectionId, QStringLiteral("conn-B"));
-    QCOMPARE(m_core->currentTrack().extensionLikeStatus, QStringLiteral("indifferent"));
-    QCOMPARE(m_core->queue().at(1).extensionLikeStatus, QStringLiteral("indifferent"));
-    QCOMPARE(m_core->queue().at(2).extensionLikeStatus, QStringLiteral("indifferent"));
-    QCOMPARE(m_core->queue().at(0).extensionConnectionId, QStringLiteral("conn-A"));
-    QCOMPARE(m_core->queue().at(0).extensionLikeStatus, QStringLiteral("like"));
+    QCOMPARE(m_core->currentTrack().extensionConnectionId, std::string("conn-B"));
+    QCOMPARE(m_core->currentTrack().extensionLikeStatus, std::string("indifferent"));
+    QCOMPARE(m_core->queue().at(1).extensionLikeStatus, std::string("indifferent"));
+    QCOMPARE(m_core->queue().at(2).extensionLikeStatus, std::string("indifferent"));
+    QCOMPARE(m_core->queue().at(0).extensionConnectionId, std::string("conn-A"));
+    QCOMPARE(m_core->queue().at(0).extensionLikeStatus, std::string("like"));
     QCOMPARE(m_core->queue().at(3).extensionConnectionId, QString());
-    QCOMPARE(m_core->queue().at(3).extensionLikeStatus, QStringLiteral("like"));
+    QCOMPARE(m_core->queue().at(3).extensionLikeStatus, std::string("like"));
     QVERIFY(rowsSpy.count() >= 1);
     QCOMPARE(backfillSpy.count(), 1);
 
@@ -4326,47 +4361,47 @@ void PlayerCoreTest::freshServiceLikeStateReplacesExisting()
     updatedSpy.clear();
     Track dislikeUpdate;
     dislikeUpdate.path = sharedPath;
-    dislikeUpdate.extensionConnectionId = QStringLiteral("conn-B");
-    dislikeUpdate.extensionLikeStatus = QStringLiteral("dislike");
+    dislikeUpdate.extensionConnectionId = "conn-B";
+    dislikeUpdate.extensionLikeStatus = "dislike";
     QVERIFY(m_core->mergeExtensionTrackMetadata({dislikeUpdate}));
-    QCOMPARE(m_core->queue().at(1).extensionLikeStatus, QStringLiteral("dislike"));
-    QCOMPARE(m_core->queue().at(2).extensionLikeStatus, QStringLiteral("dislike"));
-    QCOMPARE(m_core->currentTrack().extensionLikeStatus, QStringLiteral("dislike"));
-    QCOMPARE(m_core->queue().at(0).extensionConnectionId, QStringLiteral("conn-A"));
-    QCOMPARE(m_core->queue().at(0).extensionLikeStatus, QStringLiteral("like"));
+    QCOMPARE(m_core->queue().at(1).extensionLikeStatus, std::string("dislike"));
+    QCOMPARE(m_core->queue().at(2).extensionLikeStatus, std::string("dislike"));
+    QCOMPARE(m_core->currentTrack().extensionLikeStatus, std::string("dislike"));
+    QCOMPARE(m_core->queue().at(0).extensionConnectionId, std::string("conn-A"));
+    QCOMPARE(m_core->queue().at(0).extensionLikeStatus, std::string("like"));
     QCOMPARE(m_core->queue().at(3).extensionConnectionId, QString());
-    QCOMPARE(m_core->queue().at(3).extensionLikeStatus, QStringLiteral("like"));
+    QCOMPARE(m_core->queue().at(3).extensionLikeStatus, std::string("like"));
     QCOMPARE(rowsSpy.count(), 1);
     QCOMPARE(updatedSpy.count(), 1);
 
     Track indifferentUpdate;
     indifferentUpdate.path = sharedPath;
-    indifferentUpdate.extensionConnectionId = QStringLiteral("conn-B");
-    indifferentUpdate.extensionLikeStatus = QStringLiteral("indifferent");
+    indifferentUpdate.extensionConnectionId = "conn-B";
+    indifferentUpdate.extensionLikeStatus = "indifferent";
     QVERIFY(m_core->mergeExtensionTrackMetadata({indifferentUpdate}));
-    QCOMPARE(m_core->queue().at(1).extensionLikeStatus, QStringLiteral("indifferent"));
-    QCOMPARE(m_core->queue().at(2).extensionLikeStatus, QStringLiteral("indifferent"));
-    QCOMPARE(m_core->currentTrack().extensionLikeStatus, QStringLiteral("indifferent"));
-    QCOMPARE(m_core->queue().at(0).extensionLikeStatus, QStringLiteral("like"));
+    QCOMPARE(m_core->queue().at(1).extensionLikeStatus, std::string("indifferent"));
+    QCOMPARE(m_core->queue().at(2).extensionLikeStatus, std::string("indifferent"));
+    QCOMPARE(m_core->currentTrack().extensionLikeStatus, std::string("indifferent"));
+    QCOMPARE(m_core->queue().at(0).extensionLikeStatus, std::string("like"));
 
     Track likeUpdate;
     likeUpdate.path = sharedPath;
-    likeUpdate.extensionConnectionId = QStringLiteral("conn-B");
-    likeUpdate.extensionLikeStatus = QStringLiteral("like");
+    likeUpdate.extensionConnectionId = "conn-B";
+    likeUpdate.extensionLikeStatus = "like";
     QVERIFY(m_core->mergeExtensionTrackMetadata({likeUpdate}));
-    QCOMPARE(m_core->queue().at(1).extensionLikeStatus, QStringLiteral("like"));
-    QCOMPARE(m_core->queue().at(2).extensionLikeStatus, QStringLiteral("like"));
-    QCOMPARE(m_core->currentTrack().extensionLikeStatus, QStringLiteral("like"));
+    QCOMPARE(m_core->queue().at(1).extensionLikeStatus, std::string("like"));
+    QCOMPARE(m_core->queue().at(2).extensionLikeStatus, std::string("like"));
+    QCOMPARE(m_core->currentTrack().extensionLikeStatus, std::string("like"));
 
     // 3. Partial patch without like_status (empty = unobserved) preserves existing observed state.
     Track artOnlyPatch;
     artOnlyPatch.path = sharedPath;
-    artOnlyPatch.extensionConnectionId = QStringLiteral("conn-B");
-    artOnlyPatch.extensionArtworkRef = QStringLiteral("art-ref-1");
+    artOnlyPatch.extensionConnectionId = "conn-B";
+    artOnlyPatch.extensionArtworkRef = "art-ref-1";
     QVERIFY(m_core->mergeExtensionTrackMetadata({artOnlyPatch}));
-    QCOMPARE(m_core->queue().at(1).extensionLikeStatus, QStringLiteral("like"));
-    QCOMPARE(m_core->currentTrack().extensionLikeStatus, QStringLiteral("like"));
-    QVERIFY(m_core->queue().at(0).extensionArtworkRef.isEmpty());
+    QCOMPARE(m_core->queue().at(1).extensionLikeStatus, std::string("like"));
+    QCOMPARE(m_core->currentTrack().extensionLikeStatus, std::string("like"));
+    QVERIFY(m_core->queue().at(0).extensionArtworkRef.empty());
 
     // 4. Revalidate path (sibling caller of applySourceMetadata) replaces like state on conn-B only.
     rowsSpy.clear();
@@ -4374,13 +4409,13 @@ void PlayerCoreTest::freshServiceLikeStateReplacesExisting()
     backfillSpy.clear();
     resolver.nextLikeStatus = QStringLiteral("dislike");
     emit m_backend->serviceSourceOpenBlocked(0, true);
-    QCOMPARE(m_core->currentTrack().extensionLikeStatus, QStringLiteral("dislike"));
-    QCOMPARE(m_core->queue().at(1).extensionLikeStatus, QStringLiteral("dislike"));
-    QCOMPARE(m_core->queue().at(2).extensionLikeStatus, QStringLiteral("dislike"));
-    QCOMPARE(m_core->queue().at(0).extensionConnectionId, QStringLiteral("conn-A"));
-    QCOMPARE(m_core->queue().at(0).extensionLikeStatus, QStringLiteral("like"));
+    QCOMPARE(m_core->currentTrack().extensionLikeStatus, std::string("dislike"));
+    QCOMPARE(m_core->queue().at(1).extensionLikeStatus, std::string("dislike"));
+    QCOMPARE(m_core->queue().at(2).extensionLikeStatus, std::string("dislike"));
+    QCOMPARE(m_core->queue().at(0).extensionConnectionId, std::string("conn-A"));
+    QCOMPARE(m_core->queue().at(0).extensionLikeStatus, std::string("like"));
     QCOMPARE(m_core->queue().at(3).extensionConnectionId, QString());
-    QCOMPARE(m_core->queue().at(3).extensionLikeStatus, QStringLiteral("like"));
+    QCOMPARE(m_core->queue().at(3).extensionLikeStatus, std::string("like"));
     QCOMPARE(rowsSpy.count(), 1);
     QCOMPARE(updatedSpy.count(), 1);
     QCOMPARE(backfillSpy.count(), 1);
@@ -4391,32 +4426,32 @@ void PlayerCoreTest::freshServiceLikeStateReplacesExisting()
     m_core->prepareNext();
     emit m_backend->preparedTrackStarted();
     QCOMPARE(m_core->queueIndex(), 2);
-    QCOMPARE(m_core->currentTrack().extensionConnectionId, QStringLiteral("conn-B"));
-    QCOMPARE(m_core->currentTrack().extensionLikeStatus, QStringLiteral("indifferent"));
-    QCOMPARE(m_core->queue().at(1).extensionLikeStatus, QStringLiteral("indifferent"));
-    QCOMPARE(m_core->queue().at(2).extensionLikeStatus, QStringLiteral("indifferent"));
-    QCOMPARE(m_core->queue().at(0).extensionConnectionId, QStringLiteral("conn-A"));
-    QCOMPARE(m_core->queue().at(0).extensionLikeStatus, QStringLiteral("like"));
+    QCOMPARE(m_core->currentTrack().extensionConnectionId, std::string("conn-B"));
+    QCOMPARE(m_core->currentTrack().extensionLikeStatus, std::string("indifferent"));
+    QCOMPARE(m_core->queue().at(1).extensionLikeStatus, std::string("indifferent"));
+    QCOMPARE(m_core->queue().at(2).extensionLikeStatus, std::string("indifferent"));
+    QCOMPARE(m_core->queue().at(0).extensionConnectionId, std::string("conn-A"));
+    QCOMPARE(m_core->queue().at(0).extensionLikeStatus, std::string("like"));
     QCOMPARE(m_core->queue().at(3).extensionConnectionId, QString());
-    QCOMPARE(m_core->queue().at(3).extensionLikeStatus, QStringLiteral("like"));
+    QCOMPARE(m_core->queue().at(3).extensionLikeStatus, std::string("like"));
 
     // 6. When conn-A is playing, a conn-B merge update must NOT overwrite currentTrack (conn-A).
     resolver.nextLikeStatus = QStringLiteral("like");
     m_core->playAt(0);
-    QCOMPARE(m_core->currentTrack().extensionConnectionId, QStringLiteral("conn-A"));
-    QCOMPARE(m_core->currentTrack().extensionLikeStatus, QStringLiteral("like"));
+    QCOMPARE(m_core->currentTrack().extensionConnectionId, std::string("conn-A"));
+    QCOMPARE(m_core->currentTrack().extensionLikeStatus, std::string("like"));
     updatedSpy.clear();
     Track connBDislike;
     connBDislike.path = sharedPath;
-    connBDislike.extensionConnectionId = QStringLiteral("conn-B");
-    connBDislike.extensionLikeStatus = QStringLiteral("dislike");
+    connBDislike.extensionConnectionId = "conn-B";
+    connBDislike.extensionLikeStatus = "dislike";
     QVERIFY(m_core->mergeExtensionTrackMetadata({connBDislike}));
-    QCOMPARE(m_core->queue().at(1).extensionLikeStatus, QStringLiteral("dislike"));
-    QCOMPARE(m_core->queue().at(2).extensionLikeStatus, QStringLiteral("dislike"));
-    QCOMPARE(m_core->queue().at(0).extensionConnectionId, QStringLiteral("conn-A"));
-    QCOMPARE(m_core->queue().at(0).extensionLikeStatus, QStringLiteral("like"));
-    QCOMPARE(m_core->currentTrack().extensionConnectionId, QStringLiteral("conn-A"));
-    QCOMPARE(m_core->currentTrack().extensionLikeStatus, QStringLiteral("like"));
+    QCOMPARE(m_core->queue().at(1).extensionLikeStatus, std::string("dislike"));
+    QCOMPARE(m_core->queue().at(2).extensionLikeStatus, std::string("dislike"));
+    QCOMPARE(m_core->queue().at(0).extensionConnectionId, std::string("conn-A"));
+    QCOMPARE(m_core->queue().at(0).extensionLikeStatus, std::string("like"));
+    QCOMPARE(m_core->currentTrack().extensionConnectionId, std::string("conn-A"));
+    QCOMPARE(m_core->currentTrack().extensionLikeStatus, std::string("like"));
     QCOMPARE(updatedSpy.count(), 0);
 
     // 7. Resolving an unpinned row carrying an older like with NO like_status (unobserved)
@@ -4428,14 +4463,14 @@ void PlayerCoreTest::freshServiceLikeStateReplacesExisting()
     resolver.nextConnectionId = QStringLiteral("conn-B");
     resolver.nextLikeStatus.clear();
     QCOMPARE(m_core->queue().at(3).extensionConnectionId, QString());
-    QCOMPARE(m_core->queue().at(3).extensionLikeStatus, QStringLiteral("like"));
+    QCOMPARE(m_core->queue().at(3).extensionLikeStatus, std::string("like"));
     m_core->playAt(3);
-    QCOMPARE(m_core->currentTrack().extensionConnectionId, QStringLiteral("conn-B"));
+    QCOMPARE(m_core->currentTrack().extensionConnectionId, std::string("conn-B"));
     QCOMPARE(m_core->currentTrack().extensionLikeStatus, QString());
-    QCOMPARE(m_core->queue().at(3).extensionConnectionId, QStringLiteral("conn-B"));
+    QCOMPARE(m_core->queue().at(3).extensionConnectionId, std::string("conn-B"));
     QCOMPARE(m_core->queue().at(3).extensionLikeStatus, QString());
-    QCOMPARE(m_core->queue().at(0).extensionConnectionId, QStringLiteral("conn-A"));
-    QCOMPARE(m_core->queue().at(0).extensionLikeStatus, QStringLiteral("like"));
+    QCOMPARE(m_core->queue().at(0).extensionConnectionId, std::string("conn-A"));
+    QCOMPARE(m_core->queue().at(0).extensionLikeStatus, std::string("like"));
     QCOMPARE(rowsSpy.count(), 1);
     QVERIFY(rowsSpy.at(0).at(0).value<QVector<int>>().contains(3));
     QCOMPARE(backfillSpy.count(), 0);
@@ -4449,9 +4484,9 @@ void PlayerCoreTest::freshServiceLikeStateReplacesExisting()
     resolver.nextConnectionId = QStringLiteral("conn-B");
     resolver.nextLikeStatus.clear();
     m_core->playAt(pinOnlyRow);
-    QCOMPARE(m_core->currentTrack().extensionConnectionId, QStringLiteral("conn-B"));
+    QCOMPARE(m_core->currentTrack().extensionConnectionId, std::string("conn-B"));
     QCOMPARE(m_core->currentTrack().extensionLikeStatus, QString());
-    QCOMPARE(m_core->queue().at(pinOnlyRow).extensionConnectionId, QStringLiteral("conn-B"));
+    QCOMPARE(m_core->queue().at(pinOnlyRow).extensionConnectionId, std::string("conn-B"));
     QCOMPARE(rowsSpy.count(), 1);
     QVERIFY(rowsSpy.at(0).at(0).value<QVector<int>>().contains(pinOnlyRow));
     QCOMPARE(backfillSpy.count(), 0);
@@ -4465,10 +4500,10 @@ void PlayerCoreTest::freshServiceLikeStateReplacesExisting()
     resolver.nextConnectionId = QStringLiteral("conn-B");
     resolver.nextLikeStatus = QStringLiteral("dislike");
     m_core->playAt(freshPinRow);
-    QCOMPARE(m_core->currentTrack().extensionConnectionId, QStringLiteral("conn-B"));
-    QCOMPARE(m_core->currentTrack().extensionLikeStatus, QStringLiteral("dislike"));
-    QCOMPARE(m_core->queue().at(freshPinRow).extensionConnectionId, QStringLiteral("conn-B"));
-    QCOMPARE(m_core->queue().at(freshPinRow).extensionLikeStatus, QStringLiteral("dislike"));
+    QCOMPARE(m_core->currentTrack().extensionConnectionId, std::string("conn-B"));
+    QCOMPARE(m_core->currentTrack().extensionLikeStatus, std::string("dislike"));
+    QCOMPARE(m_core->queue().at(freshPinRow).extensionConnectionId, std::string("conn-B"));
+    QCOMPARE(m_core->queue().at(freshPinRow).extensionLikeStatus, std::string("dislike"));
     QCOMPARE(rowsSpy.count(), 1);
     QVERIFY(rowsSpy.at(0).at(0).value<QVector<int>>().contains(freshPinRow));
     QCOMPARE(backfillSpy.count(), 1);
@@ -4491,15 +4526,15 @@ void PlayerCoreTest::serviceDeferralCancellationAndNoEarlyMutation()
         std::optional<ServiceRouteResult> trackRoute(
             const Track &track, ServiceRoutingTable::TrackUse = ServiceRoutingTable::TrackUse::Playback) const override
         {
-            if (const auto it = routesByPath.constFind(track.path); it != routesByPath.cend())
+            if (const auto it = routesByPath.constFind(QString::fromStdString(track.path)); it != routesByPath.cend())
                 return it.value();
-            return ServiceRouteResult{ServiceRouteResult::Status::Routed, QStringLiteral("ext.demo"),
-                                      QStringLiteral("conn-1"), QStringLiteral("svc"), track.path, {}, {}};
+            return ServiceRouteResult{ServiceRouteResult::Status::Routed, "ext.demo",
+                                      "conn-1", "svc", track.path, {}, {}};
         }
-        QString playbackWaitReason(const Track &track, const ServiceRouteResult &route) const override
+        std::string playbackWaitReason(const Track &track, const ServiceRouteResult &route) const override
         {
             if (route.status == ServiceRouteResult::Status::ConnectionsLoading) return route.message;
-            return waitByPath.value(track.path);
+            return waitByPath.value(QString::fromStdString(track.path)).toStdString();
         }
         Async::RequestId resolve(const Track &track, ResolvePurpose, Done done) override
         {
@@ -4512,10 +4547,10 @@ void PlayerCoreTest::serviceDeferralCancellationAndNoEarlyMutation()
             res.request = id;
             res.status = Async::Status::Ok;
             PlayableSource src;
-            src.url = QString(QStringLiteral("https://example.invalid/%1").arg(id));
+            src.url = "https://example.invalid/" + std::to_string(id);
             src.local = false;
-            src.extensionId = QStringLiteral("ext.demo");
-            src.connectionId = QStringLiteral("conn-1");
+            src.extensionId = "ext.demo";
+            src.connectionId = "conn-1";
             src.mediaPath = track.path;
             src.queueOccurrenceId = track.queueOccurrenceId;
             res.value = std::move(src);
@@ -4533,20 +4568,20 @@ void PlayerCoreTest::serviceDeferralCancellationAndNoEarlyMutation()
     const QScopeGuard clearResolver([this] { m_core->setMediaResolver(nullptr); });
 
     const auto makeExt = [](const QString &item) {
-        Track t = makeTrack(MediaRef{QStringLiteral("ext.demo"), item}.toUri());
-        t.title = item;
+        Track t = makeTrack(MediaRef{"ext.demo", item.toStdString()}.toUri());
+        t.title = item.toStdString();
         return t;
     };
-    const ServiceRouteResult loadingRoute{ServiceRouteResult::Status::ConnectionsLoading, QStringLiteral("ext.demo"),
-                                          {}, QStringLiteral("svc"), {}, {}, QStringLiteral("Waiting for accounts to load")};
-    const ServiceRouteResult blockedRoute{ServiceRouteResult::Status::AccountNotSignedIn, QStringLiteral("ext.demo"),
-                                          {}, QStringLiteral("svc"), {}, {}, QStringLiteral("Sign in required.")};
+    const ServiceRouteResult loadingRoute{ServiceRouteResult::Status::ConnectionsLoading, "ext.demo",
+                                          {}, "svc", {}, {}, "Waiting for accounts to load"};
+    const ServiceRouteResult blockedRoute{ServiceRouteResult::Status::AccountNotSignedIn, "ext.demo",
+                                          {}, "svc", {}, {}, "Sign in required."};
 
     // (a) Non-current removeRows and undo cancel m_routeWait so later routing never hijacks playback.
     {
         const Track t0 = makeTrack(QStringLiteral("/local-0"));
         const Track t1 = makeExt(QStringLiteral("loading-1"));
-        resolver.routesByPath.insert(t1.path, loadingRoute);
+        resolver.routesByPath.insert(QString::fromStdString(t1.path), loadingRoute);
         m_core->resetQueue({t0, t1}, 0, 1);
         m_core->playAt(1, true, false, true);
         QVERIFY(m_core->hasPendingServiceResolution());
@@ -4554,7 +4589,7 @@ void PlayerCoreTest::serviceDeferralCancellationAndNoEarlyMutation()
         QVERIFY(!m_core->hasPendingServiceResolution());
         QVERIFY(m_core->undoQueueEdit());
         QVERIFY(!m_core->hasPendingServiceResolution());
-        resolver.routesByPath.remove(t1.path);
+        resolver.routesByPath.remove(QString::fromStdString(t1.path));
         m_core->serviceRoutingChanged();
         QCOMPARE(m_backend->state(), PlaybackBackend::State::Stopped);
         QCOMPARE(m_core->queueIndex(), 0);
@@ -4564,7 +4599,7 @@ void PlayerCoreTest::serviceDeferralCancellationAndNoEarlyMutation()
     {
         const Track t0 = makeTrack(QStringLiteral("/local-a"));
         const Track t1 = makeExt(QStringLiteral("loading-move"));
-        resolver.routesByPath.insert(t1.path, loadingRoute);
+        resolver.routesByPath.insert(QString::fromStdString(t1.path), loadingRoute);
         m_core->resetQueue({t0, t1}, 0, 1);
         m_core->playAt(1, true, false, true);
         QVERIFY(m_core->hasPendingServiceResolution());
@@ -4582,7 +4617,7 @@ void PlayerCoreTest::serviceDeferralCancellationAndNoEarlyMutation()
         QVERIFY(m_core->hasPendingServiceResolution());
         m_core->clearKeepingCurrent();
         QVERIFY(!m_core->hasPendingServiceResolution());
-        resolver.routesByPath.remove(t1.path);
+        resolver.routesByPath.remove(QString::fromStdString(t1.path));
     }
 
     // (c) appendAndPlay onto an already-queued blocked row preserves playNextInsertIndex and cursor.
@@ -4590,7 +4625,7 @@ void PlayerCoreTest::serviceDeferralCancellationAndNoEarlyMutation()
         const Track t0 = makeTrack(QStringLiteral("/local-play"));
         const Track t1 = makeExt(QStringLiteral("blocked-pn"));
         const Track t2 = makeTrack(QStringLiteral("/local-after"));
-        resolver.routesByPath.insert(t1.path, blockedRoute);
+        resolver.routesByPath.insert(QString::fromStdString(t1.path), blockedRoute);
         m_core->resetQueue({t0, t1, t2}, 0, 2);
         QCOMPARE(m_core->playNextInsertIndex(), 2);
         muzaiten::test::NativeSignalSpy blockedSpy(m_core.get()->trackStartBlocked);
@@ -4598,7 +4633,7 @@ void PlayerCoreTest::serviceDeferralCancellationAndNoEarlyMutation()
         QCOMPARE(blockedSpy.count(), 1);
         QCOMPARE(m_core->queueIndex(), 0);
         QCOMPARE(m_core->playNextInsertIndex(), 2);
-        resolver.routesByPath.remove(t1.path);
+        resolver.routesByPath.remove(QString::fromStdString(t1.path));
     }
 
     // (d) previous() under Shuffle onto a blocked row checks route before emitting navigation or popping history.
@@ -4610,7 +4645,7 @@ void PlayerCoreTest::serviceDeferralCancellationAndNoEarlyMutation()
         m_core->playAt(0, true, false, true);
         m_core->playAt(1, true, false, true);
         QCOMPARE(m_core->queueIndex(), 1);
-        resolver.routesByPath.insert(t0.path, blockedRoute);
+        resolver.routesByPath.insert(QString::fromStdString(t0.path), blockedRoute);
         muzaiten::test::NativeSignalSpy blockedSpy(m_core.get()->trackStartBlocked);
         muzaiten::test::NativeSignalSpy navSpy(m_core.get()->aboutToNavigateWithoutRejecting);
         m_core->previous();
@@ -4618,7 +4653,7 @@ void PlayerCoreTest::serviceDeferralCancellationAndNoEarlyMutation()
         QCOMPARE(blockedSpy.count(), 2);
         QCOMPARE(navSpy.count(), 0);
         QCOMPARE(m_core->queueIndex(), 1);
-        resolver.routesByPath.remove(t0.path);
+        resolver.routesByPath.remove(QString::fromStdString(t0.path));
         m_core->setShuffleMode(ShuffleMode::Off);
     }
 
@@ -4626,14 +4661,14 @@ void PlayerCoreTest::serviceDeferralCancellationAndNoEarlyMutation()
     {
         const Track t0 = makeTrack(QStringLiteral("/shuf-0"));
         const Track t1 = makeExt(QStringLiteral("shuf-loading-1"));
-        resolver.routesByPath.insert(t1.path, loadingRoute);
+        resolver.routesByPath.insert(QString::fromStdString(t1.path), loadingRoute);
         m_core->setShuffleMode(ShuffleMode::Queue);
         m_core->resetQueue({t0, t1}, 0, 2);
         m_core->playAt(0, true, false, false);
         m_core->next();
         QVERIFY(m_core->hasPendingServiceResolution());
         QCOMPARE(m_core->queueIndex(), 0);
-        resolver.routesByPath.remove(t1.path);
+        resolver.routesByPath.remove(QString::fromStdString(t1.path));
         m_core->serviceRoutingChanged();
         QCOMPARE(m_core->queueIndex(), 1);
         QCOMPARE(m_backend->state(), PlaybackBackend::State::Playing);
@@ -4653,11 +4688,11 @@ void PlayerCoreTest::serviceDeferralCancellationAndNoEarlyMutation()
         int radioCalls = 0;
         m_core->resetQueue({seed}, 0, 1);
         m_core->setRadioProvider(
-            [&](int, const QSet<QString> &exclude) {
+            [&](int, const std::unordered_set<std::string> &exclude) {
                 ++radioCalls;
-                if (!exclude.contains(pick1.path)) return QVector<Track>{pick1};
-                if (!exclude.contains(pick2.path)) return QVector<Track>{pick2};
-                return QVector<Track>{};
+                if (!exclude.contains(pick1.path)) return std::vector<Track>{pick1};
+                if (!exclude.contains(pick2.path)) return std::vector<Track>{pick2};
+                return std::vector<Track>{};
             });
         m_core->setRadioActive(true);
         QVector<PlaybackSessionEvent> events;
@@ -4671,19 +4706,19 @@ void PlayerCoreTest::serviceDeferralCancellationAndNoEarlyMutation()
         QCOMPARE(resolver.pending.size(), 1);
         const int callsBeforeFail = radioCalls;
 
-        resolver.routesByPath.insert(pick1.path, blockedRoute);
+        resolver.routesByPath.insert(QString::fromStdString(pick1.path), blockedRoute);
         auto req = std::move(resolver.pending.front());
         resolver.pending.clear();
         Async::Result<PlayableSource> fail;
         fail.request = req.id;
         fail.status = Async::Status::Failed;
-        fail.error = {QStringLiteral("needs_sign_in"), QStringLiteral("Sign in required.")};
+        fail.error = {"needs_sign_in", "Sign in required."};
         req.done(std::move(fail));
 
         QCOMPARE(blockedSpy.count(), 1);
         QCOMPARE(skippedSpy.count(), 0);
         QCOMPARE(radioCalls, callsBeforeFail);
-        QCOMPARE(m_core->queue().size(), 1);
+        QCOMPARE(m_core->queue().size(), std::size_t(1));
         QCOMPARE(m_backend->state(), PlaybackBackend::State::Stopped);
         const bool anyResolveFailed = std::ranges::any_of(events, [](const PlaybackSessionEvent &ev) {
             return ev.endReason == PlaybackSessionEvent::EndReason::ResolveFailed;
@@ -4711,34 +4746,34 @@ void PlayerCoreTest::publicListingDuplicateMetadataAndArtworkPreservation()
             if (track.extensionListing && !track.extensionListing->accountScoped) {
                 return ServiceRouteResult{
                     ServiceRouteResult::Status::Routed,
-                    QStringLiteral("ext.pub"),
+                    "ext.pub",
                     {}, // Public listings carry no account pin in route.connectionId.
                     track.extensionListing->service,
-                    MediaRef{QStringLiteral("ext.pub"), track.extensionListing->key}.toUri(),
+                    MediaRef{"ext.pub", track.extensionListing->key}.toUri(),
                     {},
                     {},
                 };
             }
-            return ServiceRouteResult{ServiceRouteResult::Status::Routed, QStringLiteral("ext.pub"),
-                                      track.extensionConnectionId, QStringLiteral("svc"), track.path, {}, {}};
+            return ServiceRouteResult{ServiceRouteResult::Status::Routed, "ext.pub",
+                                      track.extensionConnectionId, "svc", track.path, {}, {}};
         }
         Async::RequestId resolve(const Track &track, ResolvePurpose, Done done) override
         {
             Async::Result<PlayableSource> res;
             res.status = Async::Status::Ok;
             PlayableSource src;
-            src.url = QString(QStringLiteral("https://example.invalid/pub"));
+            src.url = "https://example.invalid/pub";
             src.local = false;
-            src.extensionId = QStringLiteral("ext.pub");
-            src.connectionId = QStringLiteral("conn-A"); // Active connection on a connected extension.
-            src.mediaPath = MediaRef{QStringLiteral("ext.pub"), QStringLiteral("shared-key")}.toUri();
+            src.extensionId = "ext.pub";
+            src.connectionId = "conn-A"; // Active connection on a connected extension.
+            src.mediaPath = MediaRef{"ext.pub", "shared-key"}.toUri();
             src.queueOccurrenceId = track.queueOccurrenceId;
-            src.artwork.ref = nextArtRef;
-            src.metadata.title = nextTitle;
+            src.artwork.ref = nextArtRef.toStdString();
+            src.metadata.title = nextTitle.toStdString();
             src.metadata.durationMs = nextDurationMs;
-            src.metadata.date = nextDate;
-            src.metadata.likeStatus = nextLikeStatus;
-            src.metadata.isrc = nextIsrc;
+            src.metadata.date = nextDate.toStdString();
+            src.metadata.likeStatus = nextLikeStatus.toStdString();
+            src.metadata.isrc = nextIsrc.toStdString();
             res.value = std::move(src);
             done(std::move(res));
             return 1;
@@ -4751,8 +4786,8 @@ void PlayerCoreTest::publicListingDuplicateMetadataAndArtworkPreservation()
     const QScopeGuard clearResolver([this] { m_core->setMediaResolver(nullptr); });
 
     const TrackListingIdentity pubIdentity{
-        .service = QStringLiteral("svc"),
-        .key = QStringLiteral("shared-key"),
+        .service = "svc",
+        .key = "shared-key",
         .ownerExtension = {},
         .ownerAccount = {},
         .instance = {},
@@ -4760,12 +4795,12 @@ void PlayerCoreTest::publicListingDuplicateMetadataAndArtworkPreservation()
     };
 
     Track row0;
-    row0.path = MediaRef{QStringLiteral("ext.pub"), QStringLiteral("shared-key")}.toUri();
+    row0.path = MediaRef{"ext.pub", "shared-key"}.toUri();
     row0.extensionListing = pubIdentity;
-    row0.extensionArtworkRef = QStringLiteral("shared");
+    row0.extensionArtworkRef = "shared";
 
     Track row1;
-    row1.path = QStringLiteral("queue-occurrence:hintless-dup");
+    row1.path = "queue-occurrence:hintless-dup";
     row1.extensionListing = pubIdentity;
 
     m_core->resetQueue({row0, row1}, 0, 1);
@@ -4780,25 +4815,25 @@ void PlayerCoreTest::publicListingDuplicateMetadataAndArtworkPreservation()
     // Playing public row 0 keeps its existing queue artwork hint ("shared"), stays unpinned,
     // rejects account-authenticated date/like/ISRC/artwork, and marks display-only title/duration
     // with account provenance so caches, enrichment, and public admission ignore them.
-    QCOMPARE(m_core->queue().at(0).title, QStringLiteral("Resolved Display Title"));
+    QCOMPARE(m_core->queue().at(0).title, std::string("Resolved Display Title"));
     QCOMPARE(m_core->queue().at(0).durationMs, qint64{195000});
     QCOMPARE(m_core->queue().at(0).extensionAccountDisplayMask,
              quint32{Track::AccountDisplayTitle | Track::AccountDisplayDuration});
-    QVERIFY(m_core->queue().at(0).date.isEmpty());
-    QVERIFY(m_core->queue().at(0).extensionLikeStatus.isEmpty());
-    QVERIFY(m_core->queue().at(0).isrc.isEmpty());
-    QCOMPARE(m_core->queue().at(0).extensionArtworkRef, QStringLiteral("shared"));
-    QVERIFY(m_core->queue().at(0).extensionConnectionId.isEmpty());
+    QVERIFY(m_core->queue().at(0).date.empty());
+    QVERIFY(m_core->queue().at(0).extensionLikeStatus.empty());
+    QVERIFY(m_core->queue().at(0).isrc.empty());
+    QCOMPARE(m_core->queue().at(0).extensionArtworkRef, std::string("shared"));
+    QVERIFY(m_core->queue().at(0).extensionConnectionId.empty());
 
     // Duplicate public sibling row 1 receives no fields from an account-authenticated reply and stays unpinned.
-    QVERIFY(m_core->queue().at(1).title.isEmpty());
+    QVERIFY(m_core->queue().at(1).title.empty());
     QCOMPARE(m_core->queue().at(1).durationMs, qint64{0});
     QVERIFY(!m_core->queue().at(1).hasAccountDisplayMetadata());
-    QVERIFY(m_core->queue().at(1).date.isEmpty());
-    QVERIFY(m_core->queue().at(1).extensionLikeStatus.isEmpty());
-    QVERIFY(m_core->queue().at(1).isrc.isEmpty());
-    QVERIFY(m_core->queue().at(1).extensionArtworkRef.isEmpty());
-    QVERIFY(m_core->queue().at(1).extensionConnectionId.isEmpty());
+    QVERIFY(m_core->queue().at(1).date.empty());
+    QVERIFY(m_core->queue().at(1).extensionLikeStatus.empty());
+    QVERIFY(m_core->queue().at(1).isrc.empty());
+    QVERIFY(m_core->queue().at(1).extensionArtworkRef.empty());
+    QVERIFY(m_core->queue().at(1).extensionConnectionId.empty());
 }
 
 void PlayerCoreTest::mediaResolveProvisionalArtworkNeverOverwritesRealCover()
@@ -4810,19 +4845,19 @@ void PlayerCoreTest::mediaResolveProvisionalArtworkNeverOverwritesRealCover()
         std::optional<ServiceRouteResult> trackRoute(
             const Track &track, ServiceRoutingTable::TrackUse = ServiceRoutingTable::TrackUse::Playback) const override
         {
-            if (!track.path.startsWith(QLatin1String("muzaiten-ext:"))) return std::nullopt;
-            return ServiceRouteResult{ServiceRouteResult::Status::Routed, QStringLiteral("ext.ytm"),
-                                      track.extensionConnectionId, QStringLiteral("ytm"), track.path, {}, {}};
+            if (!track.path.starts_with("muzaiten-ext:")) return std::nullopt;
+            return ServiceRouteResult{ServiceRouteResult::Status::Routed, "ext.ytm",
+                                      track.extensionConnectionId, "ytm", track.path, {}, {}};
         }
         Async::RequestId resolve(const Track &track, ResolvePurpose, Done done) override
         {
             Async::Result<PlayableSource> res;
             res.status = Async::Status::Ok;
             PlayableSource src;
-            src.url = QString(QStringLiteral("https://example.invalid/stream"));
+            src.url = "https://example.invalid/stream";
             src.local = false;
-            src.extensionId = QStringLiteral("ext.ytm");
-            src.connectionId = nextConnectionId;
+            src.extensionId = "ext.ytm";
+            src.connectionId = nextConnectionId.toStdString();
             src.mediaPath = track.path;
             src.queueOccurrenceId = track.queueOccurrenceId;
             src.artwork = nextArtwork;
@@ -4837,75 +4872,75 @@ void PlayerCoreTest::mediaResolveProvisionalArtworkNeverOverwritesRealCover()
     m_core->setMediaResolver(&resolver);
     const QScopeGuard clearResolver([this] { m_core->setMediaResolver(nullptr); });
 
-    const QString uriReal = MediaRef{QStringLiteral("ext.ytm"), QStringLiteral("vid-real")}.toUri();
-    const QString uriProv = MediaRef{QStringLiteral("ext.ytm"), QStringLiteral("vid-prov")}.toUri();
-    const QString uriEmpty = MediaRef{QStringLiteral("ext.ytm"), QStringLiteral("vid-empty")}.toUri();
+    const std::string uriReal = MediaRef{"ext.ytm", "vid-real"}.toUri();
+    const std::string uriProv = MediaRef{"ext.ytm", "vid-prov"}.toUri();
+    const std::string uriEmpty = MediaRef{"ext.ytm", "vid-empty"}.toUri();
 
     Track rowReal0;
     rowReal0.path = uriReal;
-    rowReal0.title = QStringLiteral("Real Track");
-    rowReal0.extensionConnectionId = QStringLiteral("conn-A");
-    rowReal0.extensionArtworkRef = QStringLiteral("art-real-lh3");
+    rowReal0.title = "Real Track";
+    rowReal0.extensionConnectionId = "conn-A";
+    rowReal0.extensionArtworkRef = "art-real-lh3";
     rowReal0.extensionArtworkProvisional = false;
 
     Track rowRealSibling = rowReal0;
 
     Track rowProv;
     rowProv.path = uriProv;
-    rowProv.title = QStringLiteral("Provisional Track");
-    rowProv.extensionConnectionId = QStringLiteral("conn-A");
-    rowProv.extensionArtworkRef = QStringLiteral("art-hqdefault");
+    rowProv.title = "Provisional Track";
+    rowProv.extensionConnectionId = "conn-A";
+    rowProv.extensionArtworkRef = "art-hqdefault";
     rowProv.extensionArtworkProvisional = true;
 
     Track rowEmpty;
     rowEmpty.path = uriEmpty;
-    rowEmpty.title = QStringLiteral("Empty Art Track");
-    rowEmpty.extensionConnectionId = QStringLiteral("conn-A");
+    rowEmpty.title = "Empty Art Track";
+    rowEmpty.extensionConnectionId = "conn-A";
 
     m_core->resetQueue({rowReal0, rowRealSibling, rowProv, rowEmpty}, 0, 1);
 
     // 1. Provisional media.resolve fallback must never overwrite a real stored cover on
     //    either the playing row or its same-owner queue sibling.
-    resolver.nextArtwork = MediaArtworkRef{QStringLiteral("art-hqdefault"), {}, 480, 360, {}, /*provisional=*/true};
+    resolver.nextArtwork = MediaArtworkRef{"art-hqdefault", {}, 480, 360, {}, /*provisional=*/true};
     m_core->playAt(0, true, false, false);
-    QCOMPARE(m_core->currentTrack().extensionArtworkRef, QStringLiteral("art-real-lh3"));
+    QCOMPARE(m_core->currentTrack().extensionArtworkRef, std::string("art-real-lh3"));
     QCOMPARE(m_core->currentTrack().extensionArtworkProvisional, false);
-    QCOMPARE(m_core->queue().at(0).extensionArtworkRef, QStringLiteral("art-real-lh3"));
+    QCOMPARE(m_core->queue().at(0).extensionArtworkRef, std::string("art-real-lh3"));
     QCOMPARE(m_core->queue().at(0).extensionArtworkProvisional, false);
-    QCOMPARE(m_core->queue().at(1).extensionArtworkRef, QStringLiteral("art-real-lh3"));
+    QCOMPARE(m_core->queue().at(1).extensionArtworkRef, std::string("art-real-lh3"));
     QCOMPARE(m_core->queue().at(1).extensionArtworkProvisional, false);
 
     // 2. Even a non-provisional unverified media.resolve thumbnail must not displace a stored
     //    real catalogue cover (media.resolve uses incomingIsFresherLive=false).
-    resolver.nextArtwork = MediaArtworkRef{QStringLiteral("art-video-frame"), {}, 1280, 720, {}, /*provisional=*/false};
+    resolver.nextArtwork = MediaArtworkRef{"art-video-frame", {}, 1280, 720, {}, /*provisional=*/false};
     m_core->playAt(1, true, false, false);
-    QCOMPARE(m_core->currentTrack().extensionArtworkRef, QStringLiteral("art-real-lh3"));
+    QCOMPARE(m_core->currentTrack().extensionArtworkRef, std::string("art-real-lh3"));
     QCOMPARE(m_core->currentTrack().extensionArtworkProvisional, false);
-    QCOMPARE(m_core->queue().at(0).extensionArtworkRef, QStringLiteral("art-real-lh3"));
-    QCOMPARE(m_core->queue().at(1).extensionArtworkRef, QStringLiteral("art-real-lh3"));
+    QCOMPARE(m_core->queue().at(0).extensionArtworkRef, std::string("art-real-lh3"));
+    QCOMPARE(m_core->queue().at(1).extensionArtworkRef, std::string("art-real-lh3"));
 
     // 3. Re-applying the same provisional ref via media.resolve preserves provisional=true.
-    resolver.nextArtwork = MediaArtworkRef{QStringLiteral("art-hqdefault"), {}, 480, 360, {}, /*provisional=*/true};
+    resolver.nextArtwork = MediaArtworkRef{"art-hqdefault", {}, 480, 360, {}, /*provisional=*/true};
     m_core->playAt(2, true, false, false);
-    QCOMPARE(m_core->currentTrack().extensionArtworkRef, QStringLiteral("art-hqdefault"));
+    QCOMPARE(m_core->currentTrack().extensionArtworkRef, std::string("art-hqdefault"));
     QCOMPARE(m_core->currentTrack().extensionArtworkProvisional, true);
-    QCOMPARE(m_core->queue().at(2).extensionArtworkRef, QStringLiteral("art-hqdefault"));
+    QCOMPARE(m_core->queue().at(2).extensionArtworkRef, std::string("art-hqdefault"));
     QCOMPARE(m_core->queue().at(2).extensionArtworkProvisional, true);
 
     // 4. A non-provisional media.resolve cover upgrades a stored provisional fallback.
-    resolver.nextArtwork = MediaArtworkRef{QStringLiteral("art-real-upgrade"), {}, 544, 544, {}, /*provisional=*/false};
+    resolver.nextArtwork = MediaArtworkRef{"art-real-upgrade", {}, 544, 544, {}, /*provisional=*/false};
     m_core->playAt(2, true, false, false);
-    QCOMPARE(m_core->currentTrack().extensionArtworkRef, QStringLiteral("art-real-upgrade"));
+    QCOMPARE(m_core->currentTrack().extensionArtworkRef, std::string("art-real-upgrade"));
     QCOMPARE(m_core->currentTrack().extensionArtworkProvisional, false);
-    QCOMPARE(m_core->queue().at(2).extensionArtworkRef, QStringLiteral("art-real-upgrade"));
+    QCOMPARE(m_core->queue().at(2).extensionArtworkRef, std::string("art-real-upgrade"));
     QCOMPARE(m_core->queue().at(2).extensionArtworkProvisional, false);
 
     // 5. An empty stored ref accepts a provisional fallback and marks it provisional=true.
-    resolver.nextArtwork = MediaArtworkRef{QStringLiteral("art-hqdefault-empty"), {}, 480, 360, {}, /*provisional=*/true};
+    resolver.nextArtwork = MediaArtworkRef{"art-hqdefault-empty", {}, 480, 360, {}, /*provisional=*/true};
     m_core->playAt(3, true, false, false);
-    QCOMPARE(m_core->currentTrack().extensionArtworkRef, QStringLiteral("art-hqdefault-empty"));
+    QCOMPARE(m_core->currentTrack().extensionArtworkRef, std::string("art-hqdefault-empty"));
     QCOMPARE(m_core->currentTrack().extensionArtworkProvisional, true);
-    QCOMPARE(m_core->queue().at(3).extensionArtworkRef, QStringLiteral("art-hqdefault-empty"));
+    QCOMPARE(m_core->queue().at(3).extensionArtworkRef, std::string("art-hqdefault-empty"));
     QCOMPARE(m_core->queue().at(3).extensionArtworkProvisional, true);
 }
 
@@ -4913,38 +4948,38 @@ void PlayerCoreTest::artworkMetadataPreservesOwnerAndVersion()
 {
     using namespace Qt::StringLiterals;
     Track account;
-    account.path = MediaRef{u"ext.test"_s, u"song"_s}.toUri();
-    account.extensionConnectionId = u"a"_s;
-    account.extensionArtworkRef = u"shared"_s;
+    account.path = MediaRef{"ext.test", "song"}.toUri();
+    account.extensionConnectionId = "a";
+    account.extensionArtworkRef = "shared";
     account.extensionArtworkWidth = 1200;
-    account.extensionAlbumKey = u"edition-a"_s;
+    account.extensionAlbumKey = "edition-a";
     Track other = account;
-    other.extensionConnectionId = u"b"_s;
+    other.extensionConnectionId = "b";
     other.extensionArtworkRef.clear();
     Track pub;
     pub.path = account.path;
-    pub.extensionListing = TrackListingIdentity{u"test"_s, u"song"_s, {}, {}, {}, false};
+    pub.extensionListing = TrackListingIdentity{"test", "song", {}, {}, {}, false};
     pub.extensionArtworkRef = account.extensionArtworkRef;
-    pub.extensionArtworkSha256 = QString(64, u'd');
+    pub.extensionArtworkSha256 = std::string(64, 'd');
     pub.extensionArtworkWidth = 256;
     m_core->resetQueue({account, other, pub});
     QVERIFY(m_core->mergeExtensionTrackMetadata({pub}));
-    QVERIFY(m_core->queue().at(0).extensionArtworkSha256.isEmpty());
+    QVERIFY(m_core->queue().at(0).extensionArtworkSha256.empty());
     QCOMPARE(m_core->queue().at(0).extensionArtworkWidth, 1200);
     QCOMPARE(m_core->queue().at(1).extensionArtworkSha256, pub.extensionArtworkSha256);
 
     Track changed = account;
-    changed.extensionArtworkSha256 = QString(64, u'a');
+    changed.extensionArtworkSha256 = std::string(64, 'a');
     QVERIFY(m_core->mergeExtensionTrackMetadata({changed}));
-    changed.extensionArtworkSha256 = QString(64, u'b');
+    changed.extensionArtworkSha256 = std::string(64, 'b');
     QVERIFY(m_core->mergeExtensionTrackMetadata({changed}));
     QCOMPARE(m_core->queue().at(0).extensionArtworkSha256, changed.extensionArtworkSha256);
     changed.extensionArtworkWidth = 256;
-    changed.extensionArtworkSha256 = QString(64, u'c');
+    changed.extensionArtworkSha256 = std::string(64, 'c');
     QVERIFY(!m_core->mergeExtensionTrackMetadata({changed}));
-    QCOMPARE(m_core->queue().at(0).extensionArtworkSha256, QString(64, u'b'));
-    changed.extensionArtworkRef = u"other-release"_s;
-    changed.extensionAlbumKey = u"edition-b"_s;
+    QCOMPARE(m_core->queue().at(0).extensionArtworkSha256, std::string(64, 'b'));
+    changed.extensionArtworkRef = "other-release";
+    changed.extensionAlbumKey = "edition-b";
     QVERIFY(!m_core->mergeExtensionTrackMetadata({changed}));
     QCOMPARE(m_core->queue().at(0).extensionArtworkRef, account.extensionArtworkRef);
 
@@ -4953,17 +4988,17 @@ void PlayerCoreTest::artworkMetadataPreservesOwnerAndVersion()
     QVERIFY(!m_core->queue().at(0).extensionArtworkRefDead);
     QVERIFY(m_core->queue().at(1).extensionArtworkRefDead);
     QVERIFY(m_core->queue().at(2).extensionArtworkRefDead);
-    QVERIFY(m_core->queue().at(2).extensionArtworkSha256.isEmpty());
+    QVERIFY(m_core->queue().at(2).extensionArtworkSha256.empty());
 }
 
 void PlayerCoreTest::artworkConfidenceChangeDropsOldBytes()
 {
     using namespace Qt::StringLiterals;
     Track t;
-    t.path = MediaRef{u"ext.test"_s, u"song"_s}.toUri();
-    t.extensionConnectionId = u"a"_s;
-    t.extensionArtworkRef = u"reused"_s;
-    t.extensionArtworkSha256 = QString(64, u'a');
+    t.path = MediaRef{"ext.test", "song"}.toUri();
+    t.extensionConnectionId = "a";
+    t.extensionArtworkRef = "reused";
+    t.extensionArtworkSha256 = std::string(64, 'a');
     t.extensionArtworkWidth = 320;
     t.extensionArtworkProvisional = true;
     m_core->resetQueue({t});
@@ -4971,9 +5006,9 @@ void PlayerCoreTest::artworkConfidenceChangeDropsOldBytes()
     t.extensionArtworkWidth = 0;
     t.extensionArtworkSha256.clear();
     QVERIFY(m_core->mergeExtensionTrackMetadata({t}));
-    const auto &row = m_core->queue().first();
+    const auto &row = m_core->queue().front();
     QVERIFY(!row.extensionArtworkProvisional);
-    QVERIFY(row.extensionArtworkSha256.isEmpty());
+    QVERIFY(row.extensionArtworkSha256.empty());
     QCOMPARE(row.extensionArtworkWidth, 0);
 }
 
@@ -4988,67 +5023,67 @@ void PlayerCoreTest::artworkCompletionMatchesOnlyProvenAccountAndRequestedRef()
         void cancel(Async::RequestId) override {}
     } resolver;
     ExtensionRouteEntry ext;
-    ext.id = u"ext.test"_s;
+    ext.id = "ext.test";
     ext.valid = ext.enabled = ext.usesConnections = true;
-    ext.services = {u"service"_s};
-    ext.activeConnectionId = u"new-a"_s;
-    ext.activeAccountId = u"account-a"_s;
-    ext.activeAccountConnectionIds = {u"old-a"_s, ext.activeConnectionId};
-    ext.accountPinsByConnection = {{u"old-a"_s, ext.activeAccountId}, {u"b"_s, u"account-b"_s}};
+    ext.services = {"service"};
+    ext.activeConnectionId = "new-a";
+    ext.activeAccountId = "account-a";
+    ext.activeAccountConnectionIds = {"old-a", ext.activeConnectionId};
+    ext.accountPinsByConnection = {{"old-a", ext.activeAccountId}, {"b", "account-b"}};
     resolver.table = ServiceRoutingTable::build({ext});
     m_core->setMediaResolver(&resolver);
     const QScopeGuard clearResolver([this] { m_core->setMediaResolver(nullptr); });
 
     Track old;
-    old.path = MediaRef{ext.id, u"song"_s}.toUri();
-    old.extensionConnectionId = u"old-a"_s;
-    old.extensionArtworkRef = u"shared"_s;
-    old.extensionAlbumKey = u"release"_s;
+    old.path = MediaRef{ext.id, "song"}.toUri();
+    old.extensionConnectionId = "old-a";
+    old.extensionArtworkRef = "shared";
+    old.extensionAlbumKey = "release";
     Track active = old;
     active.extensionConnectionId = ext.activeConnectionId;
     Track other = old;
-    other.extensionConnectionId = u"b"_s;
+    other.extensionConnectionId = "b";
     Track unpinned = old;
     unpinned.extensionConnectionId.clear();
     Track pub = old;
-    pub.extensionListing = TrackListingIdentity{u"service"_s, u"song"_s, {}, {}, {}, false};
+    pub.extensionListing = TrackListingIdentity{"service", "song", {}, {}, {}, false};
     Track sibling = old;
-    sibling.path = MediaRef{ext.id, u"different-track"_s}.toUri();
+    sibling.path = MediaRef{ext.id, "different-track"}.toUri();
     Track rotated = old;
-    rotated.extensionArtworkRef = u"already-newer"_s;
+    rotated.extensionArtworkRef = "already-newer";
     Track edition = old;
-    edition.extensionAlbumKey = u"other-release"_s;
+    edition.extensionAlbumKey = "other-release";
     m_core->resetQueue({old, active, other, unpinned, pub, sibling, rotated, edition}, 0);
     m_core->presentTrack(old);
     const ExtensionTrackOwnerKey owner{old.path, ExtensionCatalogue::ObservationScope::Account,
                                         ext.id, ext.activeConnectionId};
-    const QString digest(64, u'a');
+    const std::string digest(64, 'a');
     muzaiten::test::NativeSignalSpy rows(m_core.get()->queueTracksChanged);
     QVERIFY(m_core->updateExtensionArtwork(owner, {Digest, old.extensionArtworkRef, {}, digest, false, old.extensionAlbumKey}));
-    QVERIFY(m_core->queue().at(7).extensionArtworkSha256.isEmpty());
+    QVERIFY(m_core->queue().at(7).extensionArtworkSha256.empty());
     QCOMPARE(rows.count(), 1);
     QCOMPARE(m_core->currentTrack().extensionArtworkSha256, digest);
     for (int i = 0; i < 7; ++i)
-        QCOMPARE(m_core->queue().at(i).extensionArtworkSha256, i < 2 ? digest : QString{});
-    QVERIFY(!m_core->updateExtensionArtwork(owner, {Digest, old.extensionArtworkRef, {}, QString(64, u'b'), false, old.extensionAlbumKey}));
-    QVERIFY(!m_core->updateExtensionArtwork(owner, {Heal, old.extensionArtworkRef, u"temporary"_s, {}, true}));
-    QVERIFY(m_core->updateExtensionArtwork(owner, {Heal, old.extensionArtworkRef, u"new"_s, {}, false, old.extensionAlbumKey}));
+        QCOMPARE(m_core->queue().at(i).extensionArtworkSha256, i < 2 ? digest : std::string{});
+    QVERIFY(!m_core->updateExtensionArtwork(owner, {Digest, old.extensionArtworkRef, {}, std::string(64, 'b'), false, old.extensionAlbumKey}));
+    QVERIFY(!m_core->updateExtensionArtwork(owner, {Heal, old.extensionArtworkRef, "temporary", {}, true}));
+    QVERIFY(m_core->updateExtensionArtwork(owner, {Heal, old.extensionArtworkRef, "new", {}, false, old.extensionAlbumKey}));
     QCOMPARE(m_core->queue().at(7).extensionArtworkRef, old.extensionArtworkRef);
     QVERIFY(!m_core->updateExtensionArtwork(owner, {Dead, old.extensionArtworkRef, {}, {}, false, old.extensionAlbumKey}));
-    QVERIFY(!m_core->updateExtensionArtwork(owner, {Heal, old.extensionArtworkRef, u"late"_s, {}, false, old.extensionAlbumKey}));
-    QCOMPARE(m_core->currentTrack().extensionArtworkRef, u"new"_s);
-    QCOMPARE(m_core->queue().first().extensionConnectionId, old.extensionConnectionId);
+    QVERIFY(!m_core->updateExtensionArtwork(owner, {Heal, old.extensionArtworkRef, "late", {}, false, old.extensionAlbumKey}));
+    QCOMPARE(m_core->currentTrack().extensionArtworkRef, std::string("new"));
+    QCOMPARE(m_core->queue().front().extensionConnectionId, old.extensionConnectionId);
     QCOMPARE(m_core->queue().at(6).extensionArtworkRef, rotated.extensionArtworkRef);
     for (int i = 2; i <= 5; ++i) QCOMPARE(m_core->queue().at(i).extensionArtworkRef, old.extensionArtworkRef);
 
     const ExtensionTrackOwnerKey publicOwner{old.path, ExtensionCatalogue::ObservationScope::Public, ext.id, {}};
     QVERIFY(m_core->updateExtensionArtwork(publicOwner, {Dead, old.extensionArtworkRef, {}, {}, false, old.extensionAlbumKey}));
     for (int i = 0; i < 7; ++i) QCOMPARE(m_core->queue().at(i).extensionArtworkRefDead, i == 4);
-    QVERIFY(m_core->updateExtensionArtwork(owner, {Dead, u"new"_s, {}, {}}));
-    QVERIFY(!m_core->updateExtensionArtwork(owner, {Digest, u"new"_s, {}, digest}));
-    QVERIFY(m_core->updateExtensionArtwork(owner, {Heal, u"new"_s, u"new"_s, {}, true}));
+    QVERIFY(m_core->updateExtensionArtwork(owner, {Dead, "new", {}, {}}));
+    QVERIFY(!m_core->updateExtensionArtwork(owner, {Digest, "new", {}, digest}));
+    QVERIFY(m_core->updateExtensionArtwork(owner, {Heal, "new", "new", {}, true}));
     QVERIFY(m_core->currentTrack().extensionArtworkProvisional);
-    QVERIFY(m_core->currentTrack().extensionArtworkSha256.isEmpty());
+    QVERIFY(m_core->currentTrack().extensionArtworkSha256.empty());
 }
 
 void PlayerCoreTest::insertContinuationTracksPreservesPlaybackPlayNextAndUndo()
@@ -5058,7 +5093,7 @@ void PlayerCoreTest::insertContinuationTracksPreservesPlaybackPlayNextAndUndo()
     m_core->playTracksNext(makeTracks({"/detour"}));
     QCOMPARE(m_core->queueIndex(), 1);
     QCOMPARE(m_core->playNextInsertIndex(), 3);
-    const QString playingOcc = m_core->currentOccurrenceId();
+    const std::string playingOcc = m_core->currentOccurrenceId();
 
     muzaiten::test::NativeSignalSpy idxSpy(m_core.get()->currentIndexChanged);
     muzaiten::test::NativeSignalSpy trackSpy(m_core.get()->currentTrackChanged);
@@ -5067,14 +5102,14 @@ void PlayerCoreTest::insertContinuationTracksPreservesPlaybackPlayNextAndUndo()
     const int undoBefore = m_core->undoDepthForActor(PlayerCore::defaultActorId());
 
     // Inserting at playNextInsertIndex places continuation AFTER Play Next without absorbing it.
-    const QStringList page2Ids = m_core->insertContinuationTracksAt(3, makeTracks({"/p3", "/p4"}));
-    QCOMPARE(page2Ids.size(), 2);
-    QCOMPARE(m_core->queue().size(), 7);
-    QCOMPARE(m_core->queue().at(2).path, QStringLiteral("/detour"));
-    QCOMPARE(m_core->queue().at(3).path, QStringLiteral("/p3"));
-    QCOMPARE(m_core->queue().at(4).path, QStringLiteral("/p4"));
-    QCOMPARE(m_core->queue().at(5).path, QStringLiteral("/x"));
-    QCOMPARE(m_core->queue().at(6).path, QStringLiteral("/y"));
+    const std::vector<std::string> page2Ids = m_core->insertContinuationTracksAt(3, makeTracks({"/p3", "/p4"}));
+    QCOMPARE(page2Ids.size(), std::size_t(2));
+    QCOMPARE(m_core->queue().size(), std::size_t(7));
+    QCOMPARE(m_core->queue().at(2).path, std::string("/detour"));
+    QCOMPARE(m_core->queue().at(3).path, std::string("/p3"));
+    QCOMPARE(m_core->queue().at(4).path, std::string("/p4"));
+    QCOMPARE(m_core->queue().at(5).path, std::string("/x"));
+    QCOMPARE(m_core->queue().at(6).path, std::string("/y"));
     QCOMPARE(m_core->queue().at(3).queueOccurrenceId, page2Ids.at(0));
     QCOMPARE(m_core->queue().at(4).queueOccurrenceId, page2Ids.at(1));
     QCOMPARE(m_core->queueIndex(), 1);
@@ -5088,26 +5123,26 @@ void PlayerCoreTest::insertContinuationTracksPreservesPlaybackPlayNextAndUndo()
 
     // Undoing the prior manual Play Next removes only /detour, never the continuation rows.
     QVERIFY(m_core->undoQueueEdit());
-    QCOMPARE(m_core->queue().size(), 6);
-    QCOMPARE(m_core->queue().at(2).path, QStringLiteral("/p3"));
-    QCOMPARE(m_core->queue().at(3).path, QStringLiteral("/p4"));
-    QCOMPARE(m_core->queue().at(4).path, QStringLiteral("/x"));
+    QCOMPARE(m_core->queue().size(), std::size_t(6));
+    QCOMPARE(m_core->queue().at(2).path, std::string("/p3"));
+    QCOMPARE(m_core->queue().at(3).path, std::string("/p4"));
+    QCOMPARE(m_core->queue().at(4).path, std::string("/x"));
 
     // Inserting before the actively playing row shifts both currentIndex and playNextInsertIndex cleanly.
     m_core->playAt(4); // play /x
     m_core->playTracksNext(makeTracks({"/after-x"})); // at index 5, playNextInsertIndex = 6
-    const QString xOcc = m_core->currentOccurrenceId();
+    const std::string xOcc = m_core->currentOccurrenceId();
     QCOMPARE(m_core->queueIndex(), 4);
     QCOMPARE(m_core->playNextInsertIndex(), 6);
     idxSpy.clear();
     trackSpy.clear();
-    const QStringList page3Ids = m_core->insertContinuationTracksAt(4, makeTracks({"/p5"}));
-    QCOMPARE(page3Ids.size(), 1);
-    QCOMPARE(m_core->queue().at(4).path, QStringLiteral("/p5"));
+    const std::vector<std::string> page3Ids = m_core->insertContinuationTracksAt(4, makeTracks({"/p5"}));
+    QCOMPARE(page3Ids.size(), std::size_t(1));
+    QCOMPARE(m_core->queue().at(4).path, std::string("/p5"));
     QCOMPARE(m_core->queueIndex(), 5);
     QCOMPARE(m_core->currentOccurrenceId(), xOcc);
     QCOMPARE(m_core->playNextInsertIndex(), 7);
-    QCOMPARE(m_core->queue().at(6).path, QStringLiteral("/after-x"));
+    QCOMPARE(m_core->queue().at(6).path, std::string("/after-x"));
     QCOMPARE(idxSpy.count(), 0);
     QCOMPARE(trackSpy.count(), 0);
 }
@@ -5119,16 +5154,16 @@ void PlayerCoreTest::appendAndPlayHonorsExplicitInsertRow()
 
     // Explicit insertRow places a new song before trailing generated recommendations and plays it immediately.
     m_core->appendAndPlay(makeTrack(QStringLiteral("/manual")), PlayerCore::defaultActorId(), 1);
-    QCOMPARE(m_core->queue().size(), 4);
-    QCOMPARE(m_core->queue().at(1).path, QStringLiteral("/manual"));
-    QCOMPARE(m_core->queue().at(2).path, QStringLiteral("/gen1"));
-    QCOMPARE(m_core->queue().at(3).path, QStringLiteral("/gen2"));
+    QCOMPARE(m_core->queue().size(), std::size_t(4));
+    QCOMPARE(m_core->queue().at(1).path, std::string("/manual"));
+    QCOMPARE(m_core->queue().at(2).path, std::string("/gen1"));
+    QCOMPARE(m_core->queue().at(3).path, std::string("/gen2"));
     QCOMPARE(m_core->queueIndex(), 1);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/manual"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/manual"));
 
     // An already-queued track still jumps to the existing row without duplicating.
     m_core->appendAndPlay(makeTrack(QStringLiteral("/seed")), PlayerCore::defaultActorId(), 1);
-    QCOMPARE(m_core->queue().size(), 4);
+    QCOMPARE(m_core->queue().size(), std::size_t(4));
     QCOMPARE(m_core->queueIndex(), 0);
 }
 
@@ -5143,9 +5178,9 @@ void PlayerCoreTest::stopAfterStageDefersDurableStartUntilPlay()
             Async::Result<PlayableSource> res;
             res.status = Async::Status::Ok;
             PlayableSource src;
-            src.url = QString(QStringLiteral("https://example.invalid/staged-stream"));
+            src.url = "https://example.invalid/staged-stream";
             src.local = false;
-            src.extensionId = QStringLiteral("ext.report");
+            src.extensionId = "ext.report";
             src.mediaPath = track.path;
             src.queueOccurrenceId = track.queueOccurrenceId;
             res.value = std::move(src);
@@ -5178,7 +5213,7 @@ void PlayerCoreTest::stopAfterStageDefersDurableStartUntilPlay()
         });
     };
 
-    const QString extUri = MediaRef{QStringLiteral("ext.report"), QStringLiteral("staged-next")}.toUri();
+    const std::string extUri = MediaRef{"ext.report", "staged-next"}.toUri();
 
     // Staging onto an extension row on stop-after defers durable start until Play.
     m_core->resetQueue({makeTrack(QStringLiteral("/a")), makeTrack(extUri)});
@@ -5193,14 +5228,14 @@ void PlayerCoreTest::stopAfterStageDefersDurableStartUntilPlay()
     QCOMPARE(m_backend->state(), PlaybackBackend::State::Paused);
     QCOMPARE(resolver.admittedEvents.size(), 0);
     QCOMPARE(startedCount(), 0);
-    QVERIFY(m_core->currentPlaybackSessionId().isEmpty());
+    QVERIFY(m_core->currentPlaybackSessionId().empty());
 
     // Pressing Play commits exactly one durable started event and resumes playback.
     m_core->play();
     QCOMPARE(resolver.admittedEvents.size(), 1);
     QCOMPARE(resolver.admittedEvents.first().kind, PlaybackSessionEvent::Kind::Started);
     QCOMPARE(startedCount(), 1);
-    QVERIFY(!m_core->currentPlaybackSessionId().isEmpty());
+    QVERIFY(!m_core->currentPlaybackSessionId().empty());
     QCOMPARE(m_backend->state(), PlaybackBackend::State::Playing);
 
     // A staged row that is stopped without ever playing yields no started and no session.
@@ -5215,7 +5250,7 @@ void PlayerCoreTest::stopAfterStageDefersDurableStartUntilPlay()
 
     QCOMPARE(resolver.admittedEvents.size(), 0);
     QCOMPARE(sessionEvents.size(), 0);
-    QVERIFY(m_core->currentPlaybackSessionId().isEmpty());
+    QVERIFY(m_core->currentPlaybackSessionId().empty());
 }
 
 void PlayerCoreTest::pausedRowRemovalDefersDurableStartUntilPlay()
@@ -5229,9 +5264,9 @@ void PlayerCoreTest::pausedRowRemovalDefersDurableStartUntilPlay()
             Async::Result<PlayableSource> res;
             res.status = Async::Status::Ok;
             PlayableSource src;
-            src.url = QString(QStringLiteral("https://example.invalid/paused-replacement"));
+            src.url = "https://example.invalid/paused-replacement";
             src.local = false;
-            src.extensionId = QStringLiteral("ext.report");
+            src.extensionId = "ext.report";
             src.mediaPath = track.path;
             src.queueOccurrenceId = track.queueOccurrenceId;
             res.value = std::move(src);
@@ -5264,7 +5299,7 @@ void PlayerCoreTest::pausedRowRemovalDefersDurableStartUntilPlay()
         });
     };
 
-    const QString extUri = MediaRef{QStringLiteral("ext.report"), QStringLiteral("paused-next")}.toUri();
+    const std::string extUri = MediaRef{"ext.report", "paused-next"}.toUri();
 
     // Removing the paused current row loads the extension successor paused without committing started.
     m_core->resetQueue({makeTrack(QStringLiteral("/a")), makeTrack(extUri)});
@@ -5281,14 +5316,14 @@ void PlayerCoreTest::pausedRowRemovalDefersDurableStartUntilPlay()
     QCOMPARE(m_backend->state(), PlaybackBackend::State::Paused);
     QCOMPARE(resolver.admittedEvents.size(), 0);
     QCOMPARE(startedCount(), 0);
-    QVERIFY(m_core->currentPlaybackSessionId().isEmpty());
+    QVERIFY(m_core->currentPlaybackSessionId().empty());
 
     // Pressing Play commits exactly one durable started event and resumes playback.
     m_core->play();
     QCOMPARE(resolver.admittedEvents.size(), 1);
     QCOMPARE(resolver.admittedEvents.first().kind, PlaybackSessionEvent::Kind::Started);
     QCOMPARE(startedCount(), 1);
-    QVERIFY(!m_core->currentPlaybackSessionId().isEmpty());
+    QVERIFY(!m_core->currentPlaybackSessionId().empty());
     QCOMPARE(m_backend->state(), PlaybackBackend::State::Playing);
 
     // Stopping before Play yields no started event and no session.
@@ -5303,7 +5338,7 @@ void PlayerCoreTest::pausedRowRemovalDefersDurableStartUntilPlay()
 
     QCOMPARE(resolver.admittedEvents.size(), 0);
     QCOMPARE(sessionEvents.size(), 0);
-    QVERIFY(m_core->currentPlaybackSessionId().isEmpty());
+    QVERIFY(m_core->currentPlaybackSessionId().empty());
 }
 
 void PlayerCoreTest::pausedAndStagedResolveFailureStopsWithoutAudibleSkip()
@@ -5318,8 +5353,8 @@ void PlayerCoreTest::pausedAndStagedResolveFailureStopsWithoutAudibleSkip()
         {
             Async::Result<PlayableSource> res;
             res.status = Async::Status::Failed;
-            res.error.code = errorCode;
-            res.error.message = errorMessage;
+            res.error.code = errorCode.toStdString();
+            res.error.message = errorMessage.toStdString();
             res.error.retryAfterMs = retryAfterMs;
             done(std::move(res));
             return ++m_nextId;
@@ -5331,7 +5366,7 @@ void PlayerCoreTest::pausedAndStagedResolveFailureStopsWithoutAudibleSkip()
         Async::RequestId m_nextId = 0;
     };
 
-    const QString extFail = MediaRef{QStringLiteral("ext.offline"), QStringLiteral("bad-1")}.toUri();
+    const std::string extFail = MediaRef{"ext.offline", "bad-1"}.toUri();
     const QString localFollowing = fileUrl(QStringLiteral("/c"));
 
     // (1) Stop-after stage onto a failing extension row stops and presents it without playing /c.
@@ -5395,7 +5430,7 @@ void PlayerCoreTest::pausedAndStagedResolveFailureStopsWithoutAudibleSkip()
         QCOMPARE(m_core->queueIndex(), 1);
         QCOMPARE(m_core->currentTrack().path, extFail);
         QVERIFY(!m_backend->playedUrls.contains(localFollowing));
-        QVERIFY(m_core->isSourceBreakerOpen(QStringLiteral("ext.offline")));
+        QVERIFY(m_core->isSourceBreakerOpen("ext.offline"));
 
         // A second stop-after stage while the breaker is already open before resolve also stops without playing /c.
         m_core->playAt(0);
@@ -5435,8 +5470,8 @@ void PlayerCoreTest::audibleUserStartResolveFailureStillSkipsForward()
         {
             Async::Result<PlayableSource> res;
             res.status = Async::Status::Failed;
-            res.error.code = QStringLiteral("upstream_unavailable");
-            res.error.message = QStringLiteral("network offline");
+            res.error.code = "upstream_unavailable";
+            res.error.message = "network offline";
             done(std::move(res));
             return ++m_nextId;
         }
@@ -5451,13 +5486,13 @@ void PlayerCoreTest::audibleUserStartResolveFailureStillSkipsForward()
     m_core->setMediaResolver(&resolver);
     const QScopeGuard clearResolver([this] { m_core->setMediaResolver(nullptr); });
 
-    const QString extFail = MediaRef{QStringLiteral("ext.offline"), QStringLiteral("audible-fail")}.toUri();
+    const std::string extFail = MediaRef{"ext.offline", "audible-fail"}.toUri();
     m_core->resetQueue({makeTrack(extFail), makeTrack(QStringLiteral("/next"))});
 
     m_core->playAt(0);
 
     QCOMPARE(m_core->queueIndex(), 1);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/next"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/next"));
     QCOMPARE(m_backend->state(), PlaybackBackend::State::Playing);
     QCOMPARE(m_backend->playedUrls.last(), fileUrl(QStringLiteral("/next")));
 }
@@ -5475,24 +5510,24 @@ void PlayerCoreTest::insertTracksAtPreservesPlayNextAboveCurrentAndAfterBoundary
     //    and m_playNextInsertIndex (4->7), keeping /pn at row 6 inside [6, 7).
     m_core->insertTracksAt(1, makeTracks({"/x1", "/x2", "/x3"}));
     QCOMPARE(m_core->queueIndex(), 5);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/c"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/c"));
     QCOMPARE(m_core->playNextInsertIndex(), 7);
-    QCOMPARE(m_core->queue().at(6).path, QStringLiteral("/pn"));
+    QCOMPARE(m_core->queue().at(6).path, std::string("/pn"));
 
     // 2. Inserting a normal track right at playNextInsertIndex (row 7) places it AFTER
     //    the play-next block without absorbing it into the play-next region.
     m_core->insertTracksAt(7, makeTracks({"/after-pn"}));
     QCOMPARE(m_core->queueIndex(), 5);
     QCOMPARE(m_core->playNextInsertIndex(), 7);
-    QCOMPARE(m_core->queue().at(6).path, QStringLiteral("/pn"));
-    QCOMPARE(m_core->queue().at(7).path, QStringLiteral("/after-pn"));
+    QCOMPARE(m_core->queue().at(6).path, std::string("/pn"));
+    QCOMPARE(m_core->queue().at(7).path, std::string("/after-pn"));
 
     // 3. Inserting strictly inside the play-next block (row 6) expands the region end (7->8).
     m_core->insertTracksAt(6, makeTracks({"/inside-pn"}));
     QCOMPARE(m_core->queueIndex(), 5);
     QCOMPARE(m_core->playNextInsertIndex(), 8);
-    QCOMPARE(m_core->queue().at(6).path, QStringLiteral("/inside-pn"));
-    QCOMPARE(m_core->queue().at(7).path, QStringLiteral("/pn"));
+    QCOMPARE(m_core->queue().at(6).path, std::string("/inside-pn"));
+    QCOMPARE(m_core->queue().at(7).path, std::string("/pn"));
 }
 
 void PlayerCoreTest::undoAndRedoStabilizeGaplessHandoffBeforeMutatingQueue()
@@ -5500,7 +5535,7 @@ void PlayerCoreTest::undoAndRedoStabilizeGaplessHandoffBeforeMutatingQueue()
     m_core->resetQueue(makeTracks({"/a", "/b", "/c"}), 0);
     m_core->playAt(0);
     m_core->insertTracksAt(1, makeTracks({"/inserted"}));
-    QCOMPARE(m_core->queue().at(1).path, QStringLiteral("/inserted"));
+    QCOMPARE(m_core->queue().at(1).path, std::string("/inserted"));
 
     // 1. Undo calls stabilizeGaplessHandoff() before mutating the queue; if a sink-started
     //    handoff commits onto /inserted during stabilizeGaplessHandoff(), undo must detect
@@ -5511,7 +5546,7 @@ void PlayerCoreTest::undoAndRedoStabilizeGaplessHandoffBeforeMutatingQueue()
     QCOMPARE(m_backend->stabilizeCalls, stabilizesBefore + 1);
     QCOMPARE(outcome.status, PlayerCore::UndoStatus::Conflict);
     QCOMPARE(m_core->queueIndex(), 1);
-    QCOMPARE(m_core->currentTrack().path, QStringLiteral("/inserted"));
+    QCOMPARE(m_core->currentTrack().path, std::string("/inserted"));
 
     // 2. Normal undo and redo of a non-conflicting edit each call stabilizeGaplessHandoff().
     m_core->insertTracksAt(3, makeTracks({"/tail"}));

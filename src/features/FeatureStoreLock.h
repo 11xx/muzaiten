@@ -1,7 +1,5 @@
 #pragma once
 
-#include <QString>
-
 #include <cstdint>
 #include <string>
 
@@ -17,21 +15,20 @@ namespace FeatureStoreLock {
 // among them are applied lexically, as realpath -m applies them. Returns an empty
 // string when the path cannot be resolved, such as a symlink cycle: no
 // coordinate is safe to lock on in that case.
-QString identity(const QString &storePath);
+std::string identity(const std::string &storePath);
 
 // identity(storePath) with ".lock" appended, or an empty string when identity()
 // is empty.
-QString lockPath(const QString &storePath);
+std::string lockPath(const std::string &storePath);
 
 // Creates the directory that holds identity(storePath) when it is absent, so the
 // writer lock can exist before the first write creates the store. Returns false
 // when the path does not resolve or the directory cannot be created.
-bool prepareDirectory(const QString &storePath);
+bool prepareDirectory(const std::string &storePath);
 
-// Exclusive advisory + O_CREAT|O_EXCL RAII file lock compatible with Qt's
-// Linux lockfile layout (PID / executable name / hostname + flock(LOCK_EX)).
-// Automatically recovers stale locks whose owner process died or released its
-// advisory flock.
+// Exclusive advisory + O_CREAT|O_EXCL RAII file lock with three-line owner
+// record (PID / executable name / hostname + flock(LOCK_EX)). Automatically
+// recovers stale locks whose owner process died or released its advisory flock.
 class FileLock final {
 public:
     enum class Error {
@@ -41,7 +38,7 @@ public:
         UnknownError,
     };
 
-    explicit FileLock(const QString &path);
+    explicit FileLock(const std::string &path);
     ~FileLock();
 
     FileLock(const FileLock &) = delete;
@@ -53,7 +50,7 @@ public:
 
     [[nodiscard]] bool isLocked() const noexcept { return m_fd >= 0; }
     [[nodiscard]] Error error() const noexcept { return m_error; }
-    [[nodiscard]] QString errorString() const;
+    [[nodiscard]] std::string errorString() const;
 
 private:
     bool tryCreateExclusive();

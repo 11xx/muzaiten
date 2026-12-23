@@ -5,15 +5,12 @@
 #include "projections/MappedProjection.h"
 #include "reco/TrackScorer.h"
 
-#include <QHash>
-#include <QSet>
-#include <QString>
-
 #include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <shared_mutex>
@@ -22,6 +19,7 @@
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace muzaiten::projections {
@@ -88,11 +86,11 @@ static_assert(std::is_trivially_copyable_v<PackedForgetCutoff> && sizeof(PackedF
 
 // Descriptor for one library track passed to HistoryAffinitySnapshot::resolveForLibrary().
 struct AffinityTrackTarget {
-    QString path;
-    QString fileId;
-    QString canonicalRecording;
-    QString observedCanonicalRecording;
-    QString songKey;
+    std::string path;
+    std::string fileId;
+    std::string canonicalRecording;
+    std::string observedCanonicalRecording;
+    std::string songKey;
 };
 
 // Lightweight thread-safe live overlay recording session plays, skips, listens,
@@ -149,7 +147,7 @@ private:
 // Zero-copy read-only snapshot over history-affinity.idx.
 class HistoryAffinitySnapshot final {
 public:
-    static std::shared_ptr<const HistoryAffinitySnapshot> open(const QString &path,
+    static std::shared_ptr<const HistoryAffinitySnapshot> open(const std::string &path,
                                                                std::string_view expectedStamp = {},
                                                                OpenOptions options = {},
                                                                OpenFailure *failureOut = nullptr);
@@ -172,18 +170,18 @@ public:
     // Resolves per-path TrackScorer::Affinity across library tracks, applying
     // file/path/recording provenance rules, NoLearn exclusions, forget-behavior
     // cutoffs, and any live HistoryAffinityDelta events.
-    QHash<QString, TrackScorer::Affinity> resolveForLibrary(
+    std::unordered_map<std::string, TrackScorer::Affinity> resolveForLibrary(
         std::span<const AffinityTrackTarget> tracks,
-        const QSet<QString> &noLearnPaths,
+        const std::unordered_set<std::string> &noLearnPaths,
         const HistoryAffinityDelta *delta = nullptr) const;
 
     // Zero-materialization resolver directly over a mapped CatalogueSnapshot.
-    // Avoids building full library QMap/unordered_map structures when resolving
-    // affinities for Radio start.
-    QHash<QString, TrackScorer::Affinity> resolveForCatalogue(
+    // Avoids building full library map structures when resolving affinities for
+    // Radio start.
+    std::unordered_map<std::string, TrackScorer::Affinity> resolveForCatalogue(
         const CatalogueSnapshot &catalogue,
-        const QHash<QString, QString> &songKeys,
-        const QSet<QString> &noLearnPaths,
+        const std::unordered_map<std::string, std::string> &songKeys,
+        const std::unordered_set<std::string> &noLearnPaths,
         const std::map<std::string, std::string, std::less<>> *sameAsAliases = nullptr,
         const HistoryAffinityDelta *delta = nullptr) const;
 
@@ -200,7 +198,7 @@ private:
 };
 
 // Resolves <cacheDir>/projections/history-affinity-<gen>.idx for a HistoryPath.
-QString historyAffinityProjectionPath(const domain::HistoryPath &path);
+std::string historyAffinityProjectionPath(const domain::HistoryPath &path);
 
 // Computes a fast (<25 us) freshness stamp without opening history.sqlite.
 std::string buildHistoryAffinityStamp(const domain::HistoryPath &historyPath,
@@ -211,22 +209,22 @@ std::string buildHistoryAffinityStamp(const domain::HistoryPath &historyPath,
 // HistoryAffinityDelta overlays keyed by projection path.
 class HistoryAffinityRegistry final {
 public:
-    static std::shared_ptr<const HistoryAffinitySnapshot> openCached(const QString &cachePath,
+    static std::shared_ptr<const HistoryAffinitySnapshot> openCached(const std::string &cachePath,
                                                                      std::string_view expectedStamp,
                                                                      OpenOptions options = {},
                                                                      OpenFailure *failureOut = nullptr);
-    static void publishCached(const QString &cachePath,
+    static void publishCached(const std::string &cachePath,
                               std::shared_ptr<const HistoryAffinitySnapshot> snapshot,
                               std::optional<std::uint64_t> clearDeltaIfVersion = std::nullopt);
-    static void invalidate(const QString &cachePath);
-    static std::shared_ptr<HistoryAffinityDelta> deltaFor(const QString &cachePath);
+    static void invalidate(const std::string &cachePath);
+    static std::shared_ptr<HistoryAffinityDelta> deltaFor(const std::string &cachePath);
 };
 
 struct HistoryAffinityCompileResult {
     bool ok = false;
     bool fromCache = false;
     std::string stamp;
-    QString error;
+    std::string error;
     std::shared_ptr<const HistoryAffinitySnapshot> snapshot;
     // Fallback in-memory resolution tables when mmap is unavailable/disabled.
     struct FallbackData {
@@ -258,10 +256,10 @@ HistoryAffinityCompileResult openOrCompileHistoryAffinity(
 
 // Fallback resolver matching HistoryAffinitySnapshot::resolveForLibrary when
 // mmap is unavailable/disabled.
-QHash<QString, TrackScorer::Affinity> resolveHistoryAffinityFallback(
+std::unordered_map<std::string, TrackScorer::Affinity> resolveHistoryAffinityFallback(
     const HistoryAffinityCompileResult::FallbackData &fallback,
     std::span<const AffinityTrackTarget> tracks,
-    const QSet<QString> &noLearnPaths,
+    const std::unordered_set<std::string> &noLearnPaths,
     const HistoryAffinityDelta *delta = nullptr);
 
 } // namespace muzaiten::projections

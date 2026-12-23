@@ -2,9 +2,9 @@
 
 #include "core/Track.h"
 
-#include <QSet>
-#include <QString>
-#include <QVector>
+#include <string>
+#include <unordered_set>
+#include <vector>
 
 enum class PlaylistSyncMode {
     Staged,
@@ -21,17 +21,17 @@ struct QueuePlaylistDiffHunk {
     int id = 0;
     Kind kind = Kind::Added;
     Track track;
-    QString occurrenceId;
+    std::string occurrenceId;
     int baseIndex = -1;
     int liveIndex = -1;
     bool ephemeralDetour = false;
-    QString detourReason;
+    std::string detourReason;
 };
 
 struct QueuePlaylistDiffResult {
-    QVector<QueuePlaylistDiffHunk> hunks;
-    QVector<int> baseToLive;
-    QVector<int> liveToBase;
+    std::vector<QueuePlaylistDiffHunk> hunks;
+    std::vector<int> baseToLive;
+    std::vector<int> liveToBase;
     int addedCount = 0;
     int removedCount = 0;
     int movedCount = 0;
@@ -44,28 +44,28 @@ struct QueuePlaylistDiffResult {
 
     bool isEmpty() const
     {
-        return hunks.isEmpty();
+        return hunks.empty();
     }
 
-    QString compactSummary() const;
+    std::string compactSummary() const;
 };
 
-QString queuePlaylistCanonicalKey(const Track &track);
+std::string queuePlaylistCanonicalKey(const Track &track);
 
-QueuePlaylistDiffResult computeQueuePlaylistDiff(const QVector<Track> &basePlaylist,
-                                                 const QVector<Track> &liveQueue,
-                                                 const QSet<QString> &ephemeralOccurrenceIds = {},
+QueuePlaylistDiffResult computeQueuePlaylistDiff(const std::vector<Track> &basePlaylist,
+                                                 const std::vector<Track> &liveQueue,
+                                                 const std::unordered_set<std::string> &ephemeralOccurrenceIds = {},
                                                  int playNextBegin = -1,
                                                  int playNextEnd = -1,
                                                  bool includeEphemeral = false,
                                                  bool exactOccurrences = false);
 
-QVector<Track> applySelectedDiffHunks(const QVector<Track> &basePlaylist,
-                                      const QVector<Track> &liveQueue,
-                                      const QueuePlaylistDiffResult &diff,
-                                      const QSet<int> &selectedHunkIds);
+std::vector<Track> applySelectedDiffHunks(const std::vector<Track> &basePlaylist,
+                                          const std::vector<Track> &liveQueue,
+                                          const QueuePlaylistDiffResult &diff,
+                                          const std::unordered_set<int> &selectedHunkIds);
 
-QVector<Track> revertSelectedDiffHunks(const QVector<Track> &basePlaylist,
-                                       const QVector<Track> &liveQueue,
-                                       const QueuePlaylistDiffResult &diff,
-                                       const QSet<int> &selectedHunkIds);
+std::vector<Track> revertSelectedDiffHunks(const std::vector<Track> &basePlaylist,
+                                           const std::vector<Track> &liveQueue,
+                                           const QueuePlaylistDiffResult &diff,
+                                           const std::unordered_set<int> &selectedHunkIds);

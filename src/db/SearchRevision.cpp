@@ -1,74 +1,97 @@
 #include "db/Database.h"
-#include "db/SqlUtilQt.h"
+#include "db/SqlUtil.h"
 #include "core/FileIdentity.h"
 #include "core/ThreadGuard.h"
 #include "native/Crypto.h"
+#include "native/Utf8.h"
 #include "scanner/DirectoryExclusion.h"
 
-#include <QHash>
-
+#include <charconv>
+#include <cstdint>
 #include <filesystem>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <sys/stat.h>
+#include <unordered_map>
+#include <vector>
 
 namespace {
 
 // Monotonic counter plus a fresh 128-bit random token on every tracked mutation
 // so restoring a backup in place and repeating writes cannot match a stale cache.
-QString revisionStepSql()
+std::string revisionStepSql()
 {
-    return QStringLiteral("revision=revision+1, revision_token=lower(hex(randomblob(16)))");
+    return "revision=revision+1, revision_token=lower(hex(randomblob(16)))";
 }
 
-bool validRevisionToken(const QString &token)
+bool validRevisionToken(std::string_view token)
 {
     if (token.size() != 32) return false;
-    for (const QChar ch : token) {
-        const ushort u = ch.unicode();
-        const bool hex = (u >= '0' && u <= '9') || (u >= 'a' && u <= 'f');
+    for (const char ch : token) {
+        const bool hex = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
         if (!hex) return false;
     }
     return true;
 }
 
-QString fileIdentitySuffix(const QString &path)
+bool parseInt64Strict(std::string_view text, std::int64_t &out)
 {
-    if (path.isEmpty()) return {};
-    const std::string encoded = SqlUtil::toUtf8(path);
+    if (text.empty()) return false;
+    const char *begin = text.data();
+    const char *end = begin + text.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, out);
+    return ec == std::errc{} && ptr == end;
+}
+
+std::string fileIdentitySuffix(const std::string &path)
+{
+    if (path.empty()) return {};
     struct stat st{};
-    if (::stat(encoded.c_str(), &st) != 0) return {};
+    if (::stat(path.c_str(), &st) != 0) return {};
     const auto dev = static_cast<std::uint64_t>(st.st_dev);
     const auto fsid = muzaiten::fs_identity::isAnonymousDevice(dev)
-        ? muzaiten::fs_identity::filesystemIdForPath(encoded.c_str())
+        ? muzaiten::fs_identity::filesystemIdForPath(path.c_str())
         : 0;
     const auto volume = muzaiten::fs_identity::stableVolumeToken(dev, fsid);
-    return QStringLiteral(":%1:%2")
-        .arg(QString::fromLatin1(volume.data(), static_cast<qsizetype>(volume.size())))
-        .arg(static_cast<quint64>(st.st_ino));
+    return ":" + volume + ":" + std::to_string(static_cast<std::uint64_t>(st.st_ino));
 }
 
 struct TrackedTable {
-    QString name;
-    QStringList columns;
+    std::string name;
+    std::vector<std::string> columns;
 };
 
-const QVector<TrackedTable> &trackedTables()
+const std::vector<TrackedTable> &trackedTables()
 {
     // Keep these inputs aligned with the local/MPD search projections and visibility predicates.
-    static const QVector<TrackedTable> tables{
-        {QStringLiteral("tracks"), QStringLiteral("path filename title artist_name album_artist_name album_title date duration_ms sample_rate_hz bitrate_kbps channels codec rating_0_100 track_number disc_number file_mtime file_size bit_depth title_sort artist_sort album_artist_sort album_sort missing metadata_scanned").split(QLatin1Char(' '))},
-        {QStringLiteral("user_track_ratings"), {QStringLiteral("track_path"), QStringLiteral("rating_0_100")}},
-        {QStringLiteral("pending_track_rating_writes"), {QStringLiteral("track_path"), QStringLiteral("rating_0_100"), QStringLiteral("status")}},
-        {QStringLiteral("scan_roots"), {QStringLiteral("path"), QStringLiteral("library_enabled")}},
-        {QStringLiteral("mpd_tracks"), QStringLiteral("uri title artist_name album_artist_name album_title date duration_ms track_number disc_number").split(QLatin1Char(' '))},
+    static const std::vector<TrackedTable> tables{
+        {"tracks", {"path", "filename", "title", "artist_name", "album_artist_name", "album_title",
+                    "date", "duration_ms", "sample_rate_hz", "bitrate_kbps", "channels", "codec",
+                    "rating_0_100", "track_number", "disc_number", "file_mtime", "file_size", "bit_depth",
+                    "title_sort", "artist_sort", "album_artist_sort", "album_sort", "missing", "metadata_scanned"}},
+        {"user_track_ratings", {"track_path", "rating_0_100"}},
+        {"pending_track_rating_writes", {"track_path", "rating_0_100", "status"}},
+        {"scan_roots", {"path", "library_enabled"}},
+        {"mpd_tracks", {"uri", "title", "artist_name", "album_artist_name", "album_title", "date",
+                        "duration_ms", "track_number", "disc_number"}},
     };
     return tables;
 }
 
-QString triggerName(const QString &table, const QString &operation)
+std::string triggerName(std::string_view table, std::string_view operation)
 {
-    return QStringLiteral("search_revision_%1_%2").arg(table, operation.toLower());
+    return "search_revision_" + std::string(table) + "_" + muzaiten::native::toLowerAscii(operation);
+}
+
+std::string joinStrings(const std::vector<std::string> &parts, std::string_view sep)
+{
+    std::string out;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        if (i > 0) out += sep;
+        out += parts[i];
+    }
+    return out;
 }
 
 } // namespace
@@ -79,23 +102,23 @@ bool Database::ensureSearchRevision()
     bool identityValid = false;
     if (auto stmt = m_db.prepare("SELECT database_id, revision, revision_token FROM search_content_state WHERE singleton=1;")) {
         if (auto row = stmt->step(); row && *row) {
-            bool ok = false;
-            const qint64 revision = SqlUtil::columnString(*stmt, 1).toLongLong(&ok);
-            const auto isValidNonNullUuid = [](QStringView s) noexcept {
-                if (s.size() == 38 && s.front() == u'{' && s.back() == u'}') {
-                    s = s.mid(1, 36);
+            std::int64_t revision = -1;
+            const bool ok = parseInt64Strict(SqlUtil::columnString(*stmt, 1), revision);
+            const auto isValidNonNullUuid = [](std::string_view s) noexcept {
+                if (s.size() == 38 && s.front() == '{' && s.back() == '}') {
+                    s = s.substr(1, 36);
                 }
                 if (s.size() != 36) return false;
                 bool anyNonZero = false;
-                for (qsizetype i = 0; i < 36; ++i) {
-                    const char16_t u = s[i].unicode();
+                for (std::size_t i = 0; i < 36; ++i) {
+                    const char u = s[i];
                     if (i == 8 || i == 13 || i == 18 || i == 23) {
-                        if (u != u'-') return false;
+                        if (u != '-') return false;
                         continue;
                     }
-                    const bool hex = (u >= u'0' && u <= u'9') || (u >= u'a' && u <= u'f') || (u >= u'A' && u <= u'F');
+                    const bool hex = (u >= '0' && u <= '9') || (u >= 'a' && u <= 'f') || (u >= 'A' && u <= 'F');
                     if (!hex) return false;
-                    if (u != u'0') anyNonZero = true;
+                    if (u != '0') anyNonZero = true;
                 }
                 return anyNonZero;
             };
@@ -104,16 +127,16 @@ bool Database::ensureSearchRevision()
         }
     }
     bool mpdStateValid = false;
-    qint64 existingMpdRevision = 0;
+    std::int64_t existingMpdRevision = 0;
     if (auto stmt = m_db.prepare("SELECT revision, revision_token FROM search_mpd_state WHERE singleton=1;")) {
         if (auto row = stmt->step(); row && *row) {
-            bool ok = false;
-            const qint64 revision = SqlUtil::columnString(*stmt, 0).toLongLong(&ok);
+            std::int64_t revision = -1;
+            const bool ok = parseInt64Strict(SqlUtil::columnString(*stmt, 0), revision);
             mpdStateValid = ok && revision >= 0 && validRevisionToken(SqlUtil::columnString(*stmt, 1));
             if (mpdStateValid) existingMpdRevision = revision;
         }
     }
-    QHash<QString, QString> installed;
+    std::unordered_map<std::string, std::string> installed;
     {
         auto stmt = SqlUtil::prepare(
             m_db,
@@ -122,16 +145,16 @@ bool Database::ensureSearchRevision()
         if (!stmt) return false;
         bool hadError = false;
         while (SqlUtil::stepChecked(*stmt, &hadError, &m_lastError)) {
-            installed.insert(SqlUtil::columnString(*stmt, 0), SqlUtil::columnString(*stmt, 1));
+            installed[SqlUtil::columnString(*stmt, 0)] = SqlUtil::columnString(*stmt, 1);
         }
         if (hadError) return false;
     }
-    const QString stepSql = revisionStepSql();
-    const auto hasCurrentTrigger = [&](const QString &name) {
-        const auto it = installed.constFind(name);
-        return it != installed.cend() && it.value().contains(stepSql);
+    const std::string stepSql = revisionStepSql();
+    const auto hasCurrentTrigger = [&](const std::string &name) {
+        const auto it = installed.find(name);
+        return it != installed.end() && it->second.find(stepSql) != std::string::npos;
     };
-    const QStringList operations{QStringLiteral("INSERT"), QStringLiteral("UPDATE"), QStringLiteral("DELETE")};
+    const std::vector<std::string> operations{"INSERT", "UPDATE", "DELETE"};
     bool complete = identityValid;
     for (const auto &table : trackedTables()) {
         for (const auto &operation : operations) {
@@ -141,54 +164,59 @@ bool Database::ensureSearchRevision()
     bool haveMpdRevision = mpdStateValid;
     for (const auto &operation : operations) {
         haveMpdRevision = haveMpdRevision
-            && hasCurrentTrigger(triggerName(QStringLiteral("mpd_content"), operation))
-            && hasCurrentTrigger(triggerName(QStringLiteral("mpd_scope"), operation));
+            && hasCurrentTrigger(triggerName("mpd_content", operation))
+            && hasCurrentTrigger(triggerName("mpd_scope", operation));
     }
     if (complete && haveMpdRevision) return true;
 
-    SqlUtil::SavepointQt migration(m_db, &m_lastError);
+    SqlUtil::Savepoint migration(m_db, &m_lastError);
     if (!migration.active()) return false;
-    const auto exec = [&](const QString &sql) {
+    const auto exec = [&](std::string_view sql) {
         return SqlUtil::exec(m_db, sql, &m_lastError);
     };
     if (!complete) {
-        if (!exec(QStringLiteral("CREATE TABLE IF NOT EXISTS search_content_state (singleton INTEGER PRIMARY KEY CHECK(singleton=1), database_id TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision>=0), revision_token TEXT NOT NULL DEFAULT '')"))) return false;
-        if (!SqlUtil::tableHasColumn(m_db, QStringLiteral("search_content_state"), QStringLiteral("revision_token"))) {
-            if (!exec(QStringLiteral("ALTER TABLE search_content_state ADD COLUMN revision_token TEXT NOT NULL DEFAULT ''"))) return false;
+        if (!exec("CREATE TABLE IF NOT EXISTS search_content_state (singleton INTEGER PRIMARY KEY CHECK(singleton=1), database_id TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision>=0), revision_token TEXT NOT NULL DEFAULT '')")) return false;
+        if (!SqlUtil::tableHasColumn(m_db, "search_content_state", "revision_token")) {
+            if (!exec("ALTER TABLE search_content_state ADD COLUMN revision_token TEXT NOT NULL DEFAULT ''")) return false;
         }
-        if (!exec(QStringLiteral("DELETE FROM search_content_state"))) return false;
+        if (!exec("DELETE FROM search_content_state")) return false;
         {
             auto ins = SqlUtil::prepare(
                 m_db,
                 "INSERT INTO search_content_state (singleton, database_id, revision, revision_token) VALUES(1, ?, 0, lower(hex(randomblob(16))));",
                 &m_lastError);
             if (!ins) return false;
-            SqlUtil::bindText(*ins, 1, QString::fromStdString(muzaiten::native::randomUuidV4()));
+            ins->bind(1, muzaiten::native::randomUuidV4());
             if (!SqlUtil::execStmt(*ins, &m_lastError)) return false;
         }
         for (const auto &table : trackedTables()) {
-            QStringList changed;
-            for (const auto &column : table.columns) changed << QStringLiteral("OLD.%1 IS NOT NEW.%1").arg(column);
+            std::vector<std::string> changed;
+            changed.reserve(table.columns.size());
+            for (const auto &column : table.columns) {
+                changed.push_back("OLD." + column + " IS NOT NEW." + column);
+            }
             for (const auto &operation : operations) {
-                const QString name = triggerName(table.name, operation);
-                if (!exec(QStringLiteral("DROP TRIGGER IF EXISTS %1").arg(name))) return false;
-                const QString when = operation == QStringLiteral("UPDATE")
-                    ? QStringLiteral(" WHEN ") + changed.join(QStringLiteral(" OR ")) : QString();
-                if (!exec(QStringLiteral("CREATE TRIGGER %1 AFTER %2 ON %3%4 BEGIN UPDATE search_content_state SET %5 WHERE singleton=1; END")
-                              .arg(name, operation, table.name, when, stepSql))) return false;
+                const std::string name = triggerName(table.name, operation);
+                if (!exec("DROP TRIGGER IF EXISTS " + name)) return false;
+                const std::string when = operation == "UPDATE"
+                    ? " WHEN " + joinStrings(changed, " OR ") : std::string();
+                if (!exec("CREATE TRIGGER " + name + " AFTER " + operation + " ON " + table.name + when
+                          + " BEGIN UPDATE search_content_state SET " + stepSql + " WHERE singleton=1; END")) {
+                    return false;
+                }
             }
         }
     }
     if (!haveMpdRevision) {
-        if (!exec(QStringLiteral("CREATE TABLE IF NOT EXISTS search_mpd_state (singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL, revision_token TEXT NOT NULL DEFAULT '')"))) return false;
-        if (!SqlUtil::tableHasColumn(m_db, QStringLiteral("search_mpd_state"), QStringLiteral("revision_token"))) {
-            if (!exec(QStringLiteral("ALTER TABLE search_mpd_state ADD COLUMN revision_token TEXT NOT NULL DEFAULT ''"))) return false;
+        if (!exec("CREATE TABLE IF NOT EXISTS search_mpd_state (singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL, revision_token TEXT NOT NULL DEFAULT '')")) return false;
+        if (!SqlUtil::tableHasColumn(m_db, "search_mpd_state", "revision_token")) {
+            if (!exec("ALTER TABLE search_mpd_state ADD COLUMN revision_token TEXT NOT NULL DEFAULT ''")) return false;
         }
-        const qint64 repairedMpdRevision =
-            (mpdStateValid && existingMpdRevision < std::numeric_limits<qint64>::max())
+        const std::int64_t repairedMpdRevision =
+            (mpdStateValid && existingMpdRevision < std::numeric_limits<std::int64_t>::max())
                 ? (existingMpdRevision + 1)
                 : 0;
-        if (!exec(QStringLiteral("DELETE FROM search_mpd_state"))) return false;
+        if (!exec("DELETE FROM search_mpd_state")) return false;
         {
             auto ins = SqlUtil::prepare(
                 m_db,
@@ -199,27 +227,27 @@ bool Database::ensureSearchRevision()
             if (!SqlUtil::execStmt(*ins, &m_lastError)) return false;
         }
         for (const auto &operation : operations) {
-            const QString trackCondition = operation == QStringLiteral("UPDATE")
-                ? QStringLiteral(" WHEN OLD.source_id IS NOT NEW.source_id OR ") + [&] {
-                    QStringList changed;
-                    for (const auto &column : trackedTables().back().columns)
-                        changed << QStringLiteral("OLD.%1 IS NOT NEW.%1").arg(column);
-                    return changed.join(QStringLiteral(" OR "));
-                }() : QString();
-            const QString sourceCondition = operation == QStringLiteral("UPDATE")
-                ? QStringLiteral(" WHEN (OLD.kind='mpd' OR NEW.kind='mpd') AND "
-                                 "(OLD.enabled IS NOT NEW.enabled OR OLD.kind IS NOT NEW.kind OR OLD.id IS NOT NEW.id)")
-                : operation == QStringLiteral("INSERT") ? QStringLiteral(" WHEN NEW.kind='mpd'")
-                                                       : QStringLiteral(" WHEN OLD.kind='mpd'");
-            const auto create = [&](const QString &name, const QString &table, const QString &condition) {
-                const QString fullName = triggerName(name, operation);
-                return exec(QStringLiteral("DROP TRIGGER IF EXISTS %1").arg(fullName))
-                    && exec(QStringLiteral("CREATE TRIGGER %1 AFTER %2 ON %3%4 BEGIN UPDATE search_mpd_state "
-                                           "SET %5 WHERE singleton=1; END")
-                                .arg(fullName, operation, table, condition, stepSql));
+            const std::string trackCondition = operation == "UPDATE"
+                ? " WHEN OLD.source_id IS NOT NEW.source_id OR " + [&] {
+                    std::vector<std::string> changed;
+                    for (const auto &column : trackedTables().back().columns) {
+                        changed.push_back("OLD." + column + " IS NOT NEW." + column);
+                    }
+                    return joinStrings(changed, " OR ");
+                }() : std::string();
+            const std::string sourceCondition = operation == "UPDATE"
+                ? " WHEN (OLD.kind='mpd' OR NEW.kind='mpd') AND "
+                  "(OLD.enabled IS NOT NEW.enabled OR OLD.kind IS NOT NEW.kind OR OLD.id IS NOT NEW.id)"
+                : operation == "INSERT" ? " WHEN NEW.kind='mpd'"
+                                        : " WHEN OLD.kind='mpd'";
+            const auto create = [&](std::string_view name, std::string_view table, const std::string &condition) {
+                const std::string fullName = triggerName(name, operation);
+                return exec("DROP TRIGGER IF EXISTS " + fullName)
+                    && exec("CREATE TRIGGER " + fullName + " AFTER " + operation + " ON " + std::string(table)
+                            + condition + " BEGIN UPDATE search_mpd_state SET " + stepSql + " WHERE singleton=1; END");
             };
-            if (!create(QStringLiteral("mpd_content"), QStringLiteral("mpd_tracks"), trackCondition)
-                || !create(QStringLiteral("mpd_scope"), QStringLiteral("media_sources"), sourceCondition)) return false;
+            if (!create("mpd_content", "mpd_tracks", trackCondition)
+                || !create("mpd_scope", "media_sources", sourceCondition)) return false;
         }
     }
     return migration.commit();
@@ -235,18 +263,17 @@ Database::SearchContentState Database::searchContentState(bool mpdOnly) const
         : "SELECT database_id, revision, revision_token FROM search_content_state WHERE singleton=1;";
     auto stmt = SqlUtil::prepare(m_db, sql);
     if (!stmt || !SqlUtil::step(*stmt)) return state;
-    bool ok = false;
-    state.revision = SqlUtil::columnString(*stmt, 1).toLongLong(&ok);
+    const bool ok = parseInt64Strict(SqlUtil::columnString(*stmt, 1), state.revision);
     state.revisionToken = SqlUtil::columnString(*stmt, 2);
     if (!ok || state.revision < 0 || !validRevisionToken(state.revisionToken)) return {};
     if (!mpdOnly) {
         const std::string excludedKey =
             muzaiten::scanner::DirectoryExclusionMatcher::canonicalKey(effectiveExcludedDirectories());
-        std::string tokenInput = SqlUtil::toUtf8(state.revisionToken);
+        std::string tokenInput = state.revisionToken;
         tokenInput.push_back('|');
         tokenInput.append(excludedKey);
         const std::string digestHex = muzaiten::native::sha256Hex(tokenInput);
-        state.revisionToken = QString::fromLatin1(digestHex.data(), 32);
+        state.revisionToken = digestHex.substr(0, 32);
     }
     std::error_code ec;
     std::filesystem::path resolved = std::filesystem::canonical(m_db.path(), ec);
@@ -254,7 +281,7 @@ Database::SearchContentState Database::searchContentState(bool mpdOnly) const
         ec.clear();
         resolved = std::filesystem::absolute(m_db.path(), ec).lexically_normal();
     }
-    state.databasePath = SqlUtil::fromUtf8((ec ? m_db.path() : resolved).string());
+    state.databasePath = (ec ? m_db.path() : resolved).string();
     state.databaseId = SqlUtil::columnString(*stmt, 0) + fileIdentitySuffix(state.databasePath);
     return state;
 }

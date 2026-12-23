@@ -27,7 +27,6 @@
 #include "core/GenreTags.h"
 #include "core/MetadataBlob.h"
 #include "db/Database.h"
-#include "db/SqlUtilQt.h"
 #include "features/FeatureStore.h"
 #include "native/SqliteDb.h"
 #include "features/QueryEmbedding.h"
@@ -49,7 +48,7 @@
 #include "indexer/FeaturesMain.h"
 
 #include "core/ConsoleWriter.h"
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "native/Crypto.h"
 #include "native/Deadline.h"
 #include "native/EventLoop.h"
@@ -565,23 +564,36 @@ int fail(const QString &message)
 }
 
 // Tabs/newlines in a field would corrupt the TSV row layout; flatten them.
-QString tsvField(const QString &value)
+std::string tsvField(std::string_view value)
 {
-    QString v = value;
-    v.replace(QLatin1Char('\t'), QLatin1Char(' '));
-    v.replace(QLatin1Char('\n'), QLatin1Char(' '));
+    std::string v(value);
+    for (char &ch : v) {
+        if (ch == '\t' || ch == '\n') {
+            ch = ' ';
+        }
+    }
     return v;
+}
+
+std::string joinStd(const std::vector<std::string> &items, std::string_view sep)
+{
+    std::string out;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        if (i > 0) out.append(sep);
+        out.append(items[i]);
+    }
+    return out;
 }
 
 QString searchHumanLine(const Search::SearchRecord &r)
 {
-    const QString artist = r.artistName.isEmpty() ? QStringLiteral("?") : r.artistName;
-    QString line = QStringLiteral("%1 - %2").arg(artist, r.title);
-    if (!r.albumTitle.isEmpty()) {
-        line += QStringLiteral(" [%1]").arg(r.albumTitle);
+    const QString artist = r.artistName.empty() ? QStringLiteral("?") : QString::fromStdString(r.artistName);
+    QString line = QStringLiteral("%1 - %2").arg(artist, QString::fromStdString(r.title));
+    if (!r.albumTitle.empty()) {
+        line += QStringLiteral(" [%1]").arg(QString::fromStdString(r.albumTitle));
     }
-    if (!r.date.isEmpty()) {
-        line += QStringLiteral(" (%1)").arg(r.date);
+    if (!r.date.empty()) {
+        line += QStringLiteral(" (%1)").arg(QString::fromStdString(r.date));
     }
     if (r.durationMs > 0) {
         line += QStringLiteral("  %1").arg(formatSeconds(static_cast<double>(r.durationMs) / 1000.0));
@@ -608,11 +620,11 @@ Json featureStatusJson(const QString &path, bool found, bool open, const Feature
         {"featured", static_cast<int64_t>(status.featured)},
         {"featured_fresh", static_cast<int64_t>(status.featuredFresh)},
         {"featured_stale", static_cast<int64_t>(status.featuredStale)},
-        {"dsp_version", jsonqt::jstr(status.dspVersion)},
-        {"expected_dsp_version", jsonqt::jstr(status.expectedDspVersion)},
+        {"dsp_version", status.dspVersion},
+        {"expected_dsp_version", status.expectedDspVersion},
         {"embedded_groups", static_cast<int64_t>(status.embeddedGroups)},
-        {"embedding_model", jsonqt::jstr(status.embeddingModel)},
-        {"embedding_version", jsonqt::jstr(status.embeddingVersion)},
+        {"embedding_model", status.embeddingModel},
+        {"embedding_version", status.embeddingVersion},
         {"neighbor_rows", static_cast<int64_t>(status.neighborRows)},
     };
     if (schemaVersion > 0) {
@@ -624,19 +636,19 @@ Json featureStatusJson(const QString &path, bool found, bool open, const Feature
     return object;
 }
 
-QStringList mediaTagsForPath(const Database &db, const QString &path)
+std::vector<std::string> mediaTagsForPath(const Database &db, const std::string &path)
 {
-    QStringList media;
+    std::vector<std::string> media;
     const MetadataBlob::FullMetadata metadata = db.fullMetadata(path);
     for (const auto &[k, vals] : metadata.tags) {
         if (QString::fromStdString(k).compare(QStringLiteral("MEDIA"), Qt::CaseInsensitive) == 0) {
-            for (const auto &v : vals) media.append(QString::fromStdString(v));
+            for (const auto &v : vals) media.push_back(v);
         }
     }
     return media;
 }
 
-QualityRank::Copy qualityCopyForTrack(const Track &track, const QStringList &mediaTags)
+QualityRank::Copy qualityCopyForTrack(const Track &track, const std::vector<std::string> &mediaTags)
 {
     return QualityRank::Copy{
         track.path,
@@ -650,37 +662,35 @@ QualityRank::Copy qualityCopyForTrack(const Track &track, const QStringList &med
 
 struct DuplicateMember {
     Track track;
-    QStringList mediaTags;
+    std::vector<std::string> mediaTags;
     int qualityScore = 0;
     bool pinned = false;
 };
 
 QVector<DuplicateMember> duplicateMembers(Database &db, const FeatureStore &features,
-                                          qint64 groupId, const QString &pinnedPath,
+                                          qint64 groupId, const std::string &pinnedPath,
                                           const SelectedRadioLibrary::Files *selected = nullptr,
                                           const SelectedRadioLibrary::SnapshotHandle *snapshot = nullptr)
 {
     QVector<DuplicateMember> members;
-    const QStringList paths = features.pathsInGroup(groupId);
-    members.reserve(paths.size());
-    for (const QString &path : paths) {
+    const std::vector<std::string> paths = features.pathsInGroup(groupId);
+    members.reserve(static_cast<qsizetype>(paths.size()));
+    for (const std::string &path : paths) {
         Track track;
-        QStringList mediaTags;
+        std::vector<std::string> mediaTags;
         if (snapshot && snapshot->snapshot && !snapshot->hasBridged) {
-            const QByteArray utf8 = path.toUtf8();
-            const auto idx = snapshot->snapshot->findFirstTrackByPath(
-                std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())));
+            const auto idx = snapshot->snapshot->findFirstTrackByPath(path);
             if (!idx) continue;
             track = snapshot->snapshot->materializeRadioTrack(*idx, snapshot->delta.get());
             mediaTags = snapshot->snapshot->trackMediaTags(*idx);
         } else if (selected) {
-            const auto file = selected->constFind(path);
+            const auto file = selected->find(path);
             if (file == selected->cend()) continue;
-            track = file->track;
-            mediaTags = file->media;
+            track = file->second.track;
+            mediaTags = file->second.media;
         } else {
             track = db.trackForPath(path);
-            if (track.path.isEmpty()) continue;
+            if (track.path.empty()) continue;
             db.enrichTrackForStatus(track);
             mediaTags = mediaTagsForPath(db, path);
         }
@@ -702,25 +712,25 @@ QVector<DuplicateMember> duplicateMembers(Database &db, const FeatureStore &feat
 Json duplicateMemberJson(const DuplicateMember &member)
 {
     return Json{
-        {"path", jsonqt::jstr(member.track.path)},
-        {"codec", jsonqt::jstr(member.track.codec)},
+        {"path", member.track.path},
+        {"codec", member.track.codec},
         {"bit_depth", member.track.bitDepth},
         {"sample_rate_hz", member.track.sampleRateHz},
         {"bitrate_kbps", member.track.bitrateKbps},
         {"quality_score", member.qualityScore},
         {"pinned", member.pinned},
-        {"media", jsonqt::toJsonStringArray(member.mediaTags)},
+        {"media", member.mediaTags},
     };
 }
 
 struct SemanticSearchResult {
-    qint64 groupId = -1;
+    std::int64_t groupId = -1;
     double score = 0.0;
     DuplicateMember member;
 };
 
 DuplicateMember bestCopyForGroup(Database &db, const FeatureStore &features,
-                                 qint64 groupId, const QString &pinnedPath,
+                                 std::int64_t groupId, const std::string &pinnedPath,
                                  const SelectedRadioLibrary::Files *files,
                                  const SelectedRadioLibrary::SnapshotHandle *snapshot = nullptr)
 {
@@ -729,12 +739,12 @@ DuplicateMember bestCopyForGroup(Database &db, const FeatureStore &features,
         return {};
     }
 
-    QVector<QualityRank::Copy> copies;
-    copies.reserve(members.size());
+    std::vector<QualityRank::Copy> copies;
+    copies.reserve(static_cast<std::size_t>(members.size()));
     for (const DuplicateMember &member : members) {
         copies.push_back(qualityCopyForTrack(member.track, member.mediaTags));
     }
-    const QString bestPath = QualityRank::bestPath(copies, pinnedPath);
+    const std::string bestPath = QualityRank::bestPath(copies, pinnedPath);
     for (const DuplicateMember &member : members) {
         if (member.track.path == bestPath) {
             return member;
@@ -743,7 +753,7 @@ DuplicateMember bestCopyForGroup(Database &db, const FeatureStore &features,
     return members.first();
 }
 
-QVector<SemanticSearchResult> rankSemanticMatches(const QVector<float> &queryVector,
+QVector<SemanticSearchResult> rankSemanticMatches(const std::vector<float> &queryVector,
                                                   FeatureStore &features,
                                                   Database &db,
                                                   int limit,
@@ -753,7 +763,7 @@ QVector<SemanticSearchResult> rankSemanticMatches(const QVector<float> &queryVec
                                                   const SelectedRadioLibrary::SnapshotHandle *snapshot = nullptr)
 {
     const int maxCandidates = static_cast<int>(std::max<qsizetype>(static_cast<qsizetype>(limit) * 20, 500));
-    qsizetype embeddingCount = 0;
+    std::size_t embeddingCount = 0;
     const auto ranked = features.rankSemantic(queryVector, maxCandidates, &embeddingCount);
     if (embeddingCount == 0) {
         if (error != nullptr) {
@@ -761,7 +771,7 @@ QVector<SemanticSearchResult> rankSemanticMatches(const QVector<float> &queryVec
         }
         return {};
     }
-    if (ranked.isEmpty()) {
+    if (ranked.empty()) {
         if (error != nullptr) {
             *error = QStringLiteral("features.sqlite has no embeddings matching query dimension %1")
                          .arg(queryVector.size());
@@ -770,24 +780,25 @@ QVector<SemanticSearchResult> rankSemanticMatches(const QVector<float> &queryVec
     }
 
     const bool useSnapshot = core != nullptr && snapshot != nullptr && snapshot->snapshot != nullptr && !snapshot->hasBridged;
-    const QHash<qint64, QString> pins = core ? QHash<qint64, QString>{} : db.contentGroupPins();
+    const std::unordered_map<std::int64_t, std::string> pins = core ? std::unordered_map<std::int64_t, std::string>{} : db.contentGroupPins();
     QVector<SemanticSearchResult> results;
-    results.reserve(std::min(static_cast<qsizetype>(limit), ranked.size()));
+    results.reserve(static_cast<qsizetype>(std::min<std::size_t>(static_cast<std::size_t>(limit), ranked.size())));
     for (const auto &match : ranked) {
-        QString pin = pins.value(match.groupId);
+        std::string pin;
+        if (const auto pit = pins.find(match.groupId); pit != pins.end()) {
+            pin = pit->second;
+        }
         if (core) {
             for (const auto &path : features.pathsInGroup(match.groupId)) {
                 bool pinned = false;
                 if (useSnapshot) {
-                    const QByteArray utf8 = path.toUtf8();
-                    if (const auto idx = snapshot->snapshot->findFirstTrackByPath(
-                            std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())))) {
+                    if (const auto idx = snapshot->snapshot->findFirstTrackByPath(path)) {
                         bool never = false, noLearn = false;
                         snapshot->snapshot->resolveRadioFlags(*idx, snapshot->delta.get(), never, noLearn, pinned);
                     }
                 } else {
-                    const auto it = files.constFind(path);
-                    pinned = (it != files.cend() && it->contentPin);
+                    const auto it = files.find(path);
+                    pinned = (it != files.cend() && it->second.contentPin);
                 }
                 if (pinned) {
                     pin = path;
@@ -799,7 +810,7 @@ QVector<SemanticSearchResult> rankSemanticMatches(const QVector<float> &queryVec
             db, features, match.groupId, pin,
             (core && !useSnapshot) ? &files : nullptr,
             useSnapshot ? snapshot : nullptr);
-        if (member.track.path.isEmpty()) {
+        if (member.track.path.empty()) {
             continue;
         }
         results.push_back({match.groupId, match.score, member});
@@ -818,11 +829,11 @@ Json semanticResultJson(const SemanticSearchResult &result)
     Json object = duplicateMemberJson(result.member);
     object["content_group_id"] = static_cast<int64_t>(result.groupId);
     object["score"] = result.score;
-    object["title"] = jsonqt::jstr(result.member.track.title);
-    object["artist"] = jsonqt::jstr(result.member.track.artistName);
-    object["album_artist"] = jsonqt::jstr(result.member.track.albumArtistName);
-    object["album"] = jsonqt::jstr(result.member.track.albumTitle);
-    object["date"] = jsonqt::jstr(result.member.track.date);
+    object["title"] = result.member.track.title;
+    object["artist"] = result.member.track.artistName;
+    object["album_artist"] = result.member.track.albumArtistName;
+    object["album"] = result.member.track.albumTitle;
+    object["date"] = result.member.track.date;
     object["duration"] = std::round(static_cast<double>(result.member.track.durationMs) / 10.0) / 100.0;
     object["rating"] = result.member.track.rating0To100;
     return object;
@@ -831,8 +842,8 @@ Json semanticResultJson(const SemanticSearchResult &result)
 QString qualitySummary(const DuplicateMember &member)
 {
     QStringList parts;
-    if (!member.track.codec.isEmpty()) {
-        parts << member.track.codec;
+    if (!member.track.codec.empty()) {
+        parts << QString::fromStdString(member.track.codec);
     }
     if (member.track.bitDepth > 0 || member.track.sampleRateHz > 0) {
         QString rateDepth;
@@ -850,8 +861,8 @@ QString qualitySummary(const DuplicateMember &member)
     if (member.track.bitrateKbps > 0) {
         parts << QStringLiteral("%1kbps").arg(member.track.bitrateKbps);
     }
-    if (!member.mediaTags.isEmpty()) {
-        parts << QStringLiteral("MEDIA=%1").arg(member.mediaTags.join(QLatin1Char('|')));
+    if (!member.mediaTags.empty()) {
+        parts << QStringLiteral("MEDIA=%1").arg(QString::fromStdString(joinStd(member.mediaTags, "|")));
     }
     parts << QStringLiteral("score=%1").arg(member.qualityScore);
     return parts.join(QLatin1Char(' '));
@@ -875,32 +886,32 @@ bool hasNonAscii(const QString &s)
     return false;
 }
 
-Json genreRowsToJson(const QVector<GenreCuration::ReportRow> &rows)
+Json genreRowsToJson(const std::vector<GenreCuration::ReportRow> &rows)
 {
     Json array = Json::array();
     for (const GenreCuration::ReportRow &row : rows) {
         array.push_back(Json{
-            {"genre", jsonqt::jstr(row.genre)},
+            {"genre", row.genre},
             {"df", row.df},
             {"idf", row.idf},
-            {"canonical", jsonqt::jstr(row.canonical)},
-            {"status", jsonqt::jstr(row.status)},
-            {"sample_artists", jsonqt::toJsonStringArray(row.sampleArtists)},
-            {"flags", jsonqt::toJsonStringArray(row.flags)},
+            {"canonical", row.canonical},
+            {"status", row.status},
+            {"sample_artists", row.sampleArtists},
+            {"flags", row.flags},
         });
     }
     return array;
 }
 
-void printGenreReportTable(const QVector<GenreCuration::ReportRow> &rows, int taggedTrackTotal)
+void printGenreReportTable(const std::vector<GenreCuration::ReportRow> &rows, int taggedTrackTotal)
 {
     int genreWidth = 5;
     int canonicalWidth = 9;
     int sampleWidth = 14;
     for (const GenreCuration::ReportRow &row : rows) {
-        genreWidth = std::max(genreWidth, static_cast<int>(row.genre.size()));
-        canonicalWidth = std::max(canonicalWidth, static_cast<int>(row.canonical.size()));
-        sampleWidth = std::max(sampleWidth, static_cast<int>(row.sampleArtists.join(QStringLiteral(", ")).size()));
+        genreWidth = std::max(genreWidth, static_cast<int>(QString::fromStdString(row.genre).size()));
+        canonicalWidth = std::max(canonicalWidth, static_cast<int>(QString::fromStdString(row.canonical).size()));
+        sampleWidth = std::max(sampleWidth, static_cast<int>(QString::fromStdString(joinStd(row.sampleArtists, ", ")).size()));
     }
 
     muzaiten::core::ConsoleWriter out(stdout);
@@ -915,18 +926,18 @@ void printGenreReportTable(const QVector<GenreCuration::ReportRow> &rows, int ta
                .arg(QStringLiteral("flags"));
     for (const GenreCuration::ReportRow &row : rows) {
         out << QStringLiteral("%1  %2  %3  %4  %5  %6  %7\n")
-                   .arg(row.genre, -genreWidth)
+                   .arg(QString::fromStdString(row.genre), -genreWidth)
                    .arg(row.df, 6)
                    .arg(QString::number(row.idf, 'f', 3), 6)
-                   .arg(row.canonical, -canonicalWidth)
-                   .arg(row.status, -8)
-                   .arg(row.sampleArtists.join(QStringLiteral(", ")), -sampleWidth)
-                   .arg(row.flags.join(QLatin1Char(',')));
+                   .arg(QString::fromStdString(row.canonical), -canonicalWidth)
+                   .arg(QString::fromStdString(row.status), -8)
+                   .arg(QString::fromStdString(joinStd(row.sampleArtists, ", ")), -sampleWidth)
+                   .arg(QString::fromStdString(joinStd(row.flags, ",")));
     }
     out << "genre-report: end, " << rows.size() << " genres, " << taggedTrackTotal << " tagged tracks\n";
 }
 
-void printGenreReportTsv(const QVector<GenreCuration::ReportRow> &rows, int taggedTrackTotal)
+void printGenreReportTsv(const std::vector<GenreCuration::ReportRow> &rows, int taggedTrackTotal)
 {
     muzaiten::core::ConsoleWriter out(stdout);
     out << "# vocabulary_size\t" << rows.size() << "\ttagged_track_total\t" << taggedTrackTotal << '\n';
@@ -937,8 +948,8 @@ void printGenreReportTsv(const QVector<GenreCuration::ReportRow> &rows, int tagg
             << QString::number(row.idf, 'f', 6) << '\t'
             << tsvField(row.canonical) << '\t'
             << row.status << '\t'
-            << tsvField(row.sampleArtists.join(QStringLiteral(", "))) << '\t'
-            << tsvField(row.flags.join(QLatin1Char(','))) << '\n';
+            << tsvField(joinStd(row.sampleArtists, ", ")) << '\t'
+            << tsvField(joinStd(row.flags, ",")) << '\n';
     }
     out << "# end\tvocabulary_size\t" << rows.size() << "\ttagged_track_total\t" << taggedTrackTotal << '\n';
 }
@@ -983,24 +994,25 @@ void printRadioReasons(const Json &response)
 
 constexpr const char kRadioScoringWeightsKey[] = "radio.scoringWeights";
 
-Json jsonObjectFromBytes(const QByteArray &json)
+Json jsonObjectFromBytes(std::string_view json)
 {
-    return jsonqt::parseJsonObject(json).value_or(Json::object());
+    const auto parsed = muzaiten::native::parseJson(json);
+    return (parsed && parsed->is_object()) ? *parsed : Json::object();
 }
 
-QString prettyJson(const QByteArray &json)
+QString prettyJson(std::string_view json)
 {
-    const auto document = jsonqt::parseJsonBytes(json);
-    return document ? jsonqt::toJsonQString(*document, 4).trimmed() : QString();
+    const auto document = muzaiten::native::parseJson(json);
+    return document ? QString::fromStdString(muzaiten::native::dumpJson(*document, 4)).trimmed() : QString();
 }
 
-bool parseWeightsForCli(const QByteArray &json, TrackScorer::Weights *weights, QString *error)
+bool parseWeightsForCli(std::string_view json, TrackScorer::Weights *weights, QString *error)
 {
-    QString parseError;
+    std::string parseError;
     const TrackScorer::Weights parsed = TrackScorer::weightsFromJson(json, &parseError);
-    if (!parseError.isEmpty()) {
+    if (!parseError.empty()) {
         if (error != nullptr) {
-            *error = parseError;
+            *error = QString::fromStdString(parseError);
         }
         return false;
     }
@@ -1016,27 +1028,26 @@ bool loadRadioProfiles(const StoreGeneration &generation, RadioProfileStore *pro
         return false;
     }
 
-    QByteArray legacyWeights;
-    const QString libraryPath = QString::fromStdString(generation.library().path());
-    if (pathExists(libraryPath)) {
-        Database db(QStringLiteral("muzaiten-radio-profiles-%1")
-                        .arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
+    std::string legacyWeights;
+    const std::string libraryPath = generation.library().path();
+    if (pathExists(QString::fromStdString(libraryPath))) {
+        Database db("muzaiten-radio-profiles-" + muzaiten::native::randomUuidV4());
         if (!(generation.selectedCore() ? db.openReadOnly(libraryPath) : db.open(libraryPath))) {
             return false;
         }
-        legacyWeights = db.setting(QString::fromLatin1(kRadioScoringWeightsKey)).toUtf8();
+        legacyWeights = db.setting(kRadioScoringWeightsKey);
     }
     return profiles->load(legacyWeights);
 }
 
 bool loadRadioProfilesForExchange(const StoreGeneration &generation, RadioProfileStore *profiles)
 {
-    if (pathExists(RadioProfileStore::storagePath())) {
+    if (pathExists(QString::fromStdString(RadioProfileStore::storagePath()))) {
         return profiles->load();
     }
-    QByteArray legacyWeights;
-    const QString libraryPath = QString::fromStdString(generation.library().path());
-    if (pathExists(libraryPath)) {
+    std::string legacyWeights;
+    const std::string libraryPath = generation.library().path();
+    if (pathExists(QString::fromStdString(libraryPath))) {
         muzaiten::native::SqliteOpenOptions opts;
         opts.readOnly = true;
         opts.createIfMissing = false;
@@ -1044,26 +1055,26 @@ bool loadRadioProfilesForExchange(const StoreGeneration &generation, RadioProfil
         opts.foreignKeys = false;
         opts.synchronousNormal = false;
         opts.busyTimeoutMs = 5000;
-        auto opened = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(libraryPath), opts);
+        auto opened = muzaiten::native::SqliteDb::open(std::filesystem::path(libraryPath), opts);
         if (!opened) {
             return false;
         }
         if (auto stmt = opened->prepare("SELECT value FROM app_settings WHERE key = ?;")) {
             stmt->bind(1, std::string_view(kRadioScoringWeightsKey));
             if (auto row = stmt->step(); row && *row) {
-                legacyWeights = SqlUtil::columnString(*stmt, 0).toUtf8();
+                legacyWeights = stmt->columnText(0);
             }
         }
     }
     return profiles->load(legacyWeights, false);
 }
 
-QByteArray activeWeightsJson(const RadioProfileStore &profiles)
+std::string activeWeightsJson(const RadioProfileStore &profiles)
 {
     return TrackScorer::weightsToJson(profiles.activeProfile().weights);
 }
 
-Json weightsDiffJson(const QByteArray &activeJson, const QByteArray &suggestedJson)
+Json weightsDiffJson(std::string_view activeJson, std::string_view suggestedJson)
 {
     const Json active = jsonObjectFromBytes(activeJson);
     const Json suggested = jsonObjectFromBytes(suggestedJson);
@@ -1105,8 +1116,8 @@ Json componentResultJson(const WeightLearner::ComponentResult &row,
     double activeWeight = 0.0;
     WeightLearner::componentWeight(activeWeights, row.componentName, &activeWeight);
     return Json{
-        {"component", jsonqt::jstr(row.componentName)},
-        {"weight_key", jsonqt::jstr(row.weightKey)},
+        {"component", row.componentName},
+        {"weight_key", row.weightKey},
         {"coefficient", row.coefficient},
         {"multiplier", row.multiplier},
         {"default_weight", row.defaultWeight},
@@ -1116,7 +1127,7 @@ Json componentResultJson(const WeightLearner::ComponentResult &row,
     };
 }
 
-Json componentResultsJson(const QVector<WeightLearner::ComponentResult> &components,
+Json componentResultsJson(const std::vector<WeightLearner::ComponentResult> &components,
                           const TrackScorer::Weights &activeWeights)
 {
     Json array = Json::array();
@@ -1128,7 +1139,7 @@ Json componentResultsJson(const QVector<WeightLearner::ComponentResult> &compone
 
 void printRadioLearnPlain(const WeightLearner::Result &learned,
                           const TrackScorer::Weights &activeWeights,
-                          const QByteArray &activeJson,
+                          std::string_view activeJson,
                           const WeightLearnerData::LoadResult &load,
                           const QString &profileName,
                           bool dryRun)
@@ -1149,7 +1160,7 @@ void printRadioLearnPlain(const WeightLearner::Result &learned,
         double activeWeight = 0.0;
         WeightLearner::componentWeight(activeWeights, row.componentName, &activeWeight);
         out << QStringLiteral("%1  %2  %3  %4  %5  %6\n")
-                   .arg(row.componentName, -14)
+                   .arg(QString::fromStdString(row.componentName), -14)
                    .arg(QString::number(row.multiplier, 'f', 3), 10)
                    .arg(QString::number(row.defaultWeight, 'f', 3), 8)
                    .arg(QString::number(activeWeight, 'f', 3), 8)
@@ -1212,11 +1223,11 @@ int runRadioLearn(QStringList arguments, bool json)
     if (!loadRadioProfiles(generation, &profiles)) {
         return fail(QStringLiteral("could not load radio profiles"));
     }
-    const QByteArray activeJson = activeWeightsJson(profiles);
-    QString activeError;
+    const std::string activeJson = activeWeightsJson(profiles);
+    std::string activeError;
     const TrackScorer::Weights activeWeights = TrackScorer::weightsFromJson(activeJson, &activeError);
-    if (!activeError.isEmpty()) {
-        return fail(activeError);
+    if (!activeError.empty()) {
+        return fail(QString::fromStdString(activeError));
     }
 
     WeightLearnerData::LoadResult load;
@@ -1227,8 +1238,8 @@ int runRadioLearn(QStringList arguments, bool json)
     } else {
         load = WeightLearnerData::loadSamplesFromFile(history);
     }
-    if (!load.error.isEmpty()) {
-        return fail(load.error);
+    if (!load.error.empty()) {
+        return fail(QString::fromStdString(load.error));
     }
 
     WeightLearner::Options options;
@@ -1236,7 +1247,7 @@ int runRadioLearn(QStringList arguments, bool json)
     options.minPositiveLabels = minSamples == 200 ? 20 : std::max(1, minSamples / 10);
     const WeightLearner::Result learned = WeightLearner::learn(load.samples, options);
     if (!learned.ok) {
-        return fail(learned.error);
+        return fail(QString::fromStdString(learned.error));
     }
 
     QString profileName;
@@ -1245,7 +1256,7 @@ int runRadioLearn(QStringList arguments, bool json)
         RadioProfile learnedProfile = profiles.activeProfile();
         learnedProfile.weights = learned.suggestedWeights;
         learnedProfile.origin = RadioProfile::Origin::Learned;
-        if (!profiles.saveProfile(profileName, learnedProfile) || !profiles.save()) {
+        if (!profiles.saveProfile(profileName.toStdString(), learnedProfile) || !profiles.save()) {
             return fail(QStringLiteral("could not save radio profile"));
         }
     }
@@ -1283,13 +1294,13 @@ int runRadioTaste(QStringList arguments)
         return fail(QStringLiteral("radio-taste needs export, import, list or remove."));
     }
     const QString verb = arguments.takeFirst();
-    QString error;
+    std::string error;
     if (verb == QLatin1String("list") || verb == QLatin1String("remove")) {
         if (verb == QLatin1String("remove")) {
             if (arguments.size() != 1) return fail(QStringLiteral("radio-taste remove needs one seed name."));
             StoreGeneration::process();
-            if (!TasteProfiles::remove(arguments.first(), &error)) {
-                return fail(error.isEmpty() ? QStringLiteral("radio-taste remove needs one seed name.") : error);
+            if (!TasteProfiles::remove(arguments.first().toStdString(), &error)) {
+                return fail(error.empty() ? QStringLiteral("radio-taste remove needs one seed name.") : QString::fromStdString(error));
             }
             return 0;
         }
@@ -1297,13 +1308,13 @@ int runRadioTaste(QStringList arguments)
             return fail(QStringLiteral("radio-taste list takes no arguments."));
         }
         StoreGeneration::process();
-        QMap<QString, TasteProfile> profiles;
+        std::map<std::string, TasteProfile> profiles;
         if (!TasteProfiles::load(&profiles, &error)) {
-            return fail(error);
+            return fail(QString::fromStdString(error));
         }
         muzaiten::core::ConsoleWriter out(stdout);
-        for (auto it = profiles.begin(); it != profiles.end(); ++it) {
-            out << it.key() << '\n';
+        for (const auto &[k, v] : profiles) {
+            out << k << '\n';
         }
         return 0;
     }
@@ -1338,7 +1349,7 @@ int runRadioTaste(QStringList arguments)
             files.append(word);
         }
     }
-    if (files.size() != 1 || files.first().isEmpty() || (!exporting && !TasteProfiles::validName(name))) {
+    if (files.size() != 1 || files.first().isEmpty() || (!exporting && !TasteProfiles::validName(name.toStdString()))) {
         return fail(QStringLiteral("radio-taste needs one local file; import also needs --name <seed>."));
     }
     TasteProfile profile;
@@ -1347,30 +1358,30 @@ int runRadioTaste(QStringList arguments)
             return fail(QStringLiteral("Taste export requires explicit opt-in on every invocation: --opt-in."));
         }
         const auto generation = StoreGeneration::process();
-        if (!TasteProfiles::fromLibrary(generation.library(), QString::fromStdString(generation.features()), optIn,
+        if (!TasteProfiles::fromLibrary(generation.library(), generation.features(), optIn,
                                        decades, &profile, &error, generation.selectedCore().get())) {
-            return fail(error);
+            return fail(QString::fromStdString(error));
         }
     } else {
         StoreGeneration::process();
-        if (!TasteProfiles::read(files.first(), &profile, &error)) return fail(error);
+        if (!TasteProfiles::read(files.first().toStdString(), &profile, &error)) return fail(QString::fromStdString(error));
     }
-    QByteArray preview;
+    std::string preview;
     if (!TasteProfiles::encode(profile, &preview, &error)) {
-        return fail(error);
+        return fail(QString::fromStdString(error));
     }
     muzaiten::core::ConsoleWriter out(stdout);
-    out << QString::fromUtf8(preview);
+    out << preview;
     out.flush();
     muzaiten::core::ConsoleWriter diagnostics(stderr);
     diagnostics << TasteProfiles::contentsDescription() << '\n';
     diagnostics.flush();
     if (exporting) {
-        if (!dryRun && !TasteProfiles::write(files.first(), preview, replace, &error)) {
-            return fail(error);
+        if (!dryRun && !TasteProfiles::write(files.first().toStdString(), preview, replace, &error)) {
+            return fail(QString::fromStdString(error));
         }
-    } else if (!TasteProfiles::importProfile(name, profile, replace, dryRun, &error)) {
-        return fail(error);
+    } else if (!TasteProfiles::importProfile(name.toStdString(), profile, replace, dryRun, &error)) {
+        return fail(QString::fromStdString(error));
     }
     diagnostics << (dryRun ? "Preview only; no file or seed saved.\n"
                           : exporting ? "Taste file saved locally.\n" : "Taste seed imported; selection is unchanged.\n");
@@ -1409,9 +1420,9 @@ int runRadioProfileExchange(const QString &verb, QStringList arguments, bool jso
         return fail(QStringLiteral("radio-weights %1 needs exactly one local file").arg(verb));
     }
     RadioProfile profile;
-    QString error;
-    if (!exporting && !RadioProfileExchange::read(files.first(), &profile, &error)) {
-        return fail(error);
+    std::string error;
+    if (!exporting && !RadioProfileExchange::read(files.first().toStdString(), &profile, &error)) {
+        return fail(QString::fromStdString(error));
     }
     const auto generation = StoreGeneration::process();
     const std::string stateDir = AppPaths::stateDir(generation.profile(), true);
@@ -1431,25 +1442,26 @@ int runRadioProfileExchange(const QString &verb, QStringList arguments, bool jso
     bool exists = false;
     if (exporting) {
         if (profileName.isEmpty()) {
-            profileName = profiles.activeProfileName();
+            profileName = QString::fromStdString(profiles.activeProfileName());
         }
+        const std::string profileNameStd = profileName.toStdString();
         const auto it = std::find_if(profiles.profiles().cbegin(), profiles.profiles().cend(),
-                                    [&profileName](const RadioProfile &entry) { return entry.name == profileName; });
+                                    [&profileNameStd](const RadioProfile &entry) { return entry.name == profileNameStd; });
         if (it == profiles.profiles().cend()) {
             return fail(QStringLiteral("radio-weights profile not found: %1").arg(profileName));
         }
         profile = *it;
-        if (!RadioProfileExchange::write(files.first(), profile, allowLearned, replace, &error)) {
-            return fail(error);
+        if (!RadioProfileExchange::write(files.first().toStdString(), profile, allowLearned, replace, &error)) {
+            return fail(QString::fromStdString(error));
         }
     } else {
         exists = std::any_of(profiles.profiles().cbegin(), profiles.profiles().cend(),
                              [&profile](const RadioProfile &entry) { return entry.name == profile.name; });
         if (!profiles.importProfile(profile, replace, dryRun, &error)) {
-            return fail(error);
+            return fail(QString::fromStdString(error));
         }
     }
-    QByteArray preview;
+    std::string preview;
     RadioProfileExchange::encode(profile, true, &preview, &error);
     muzaiten::core::ConsoleWriter out(stdout);
     if (json) {
@@ -1458,13 +1470,13 @@ int runRadioProfileExchange(const QString &verb, QStringList arguments, bool jso
             {"action", jsonqt::jstr(verb)},
             {"dry_run", dryRun},
             {"requires_replace", !exporting && exists},
-            {"contents", jsonqt::jstr(RadioProfileExchange::contentsDescription())},
-            {"profile", jsonqt::parseJsonObject(preview).value_or(Json::object())},
+            {"contents", RadioProfileExchange::contentsDescription()},
+            {"profile", jsonObjectFromBytes(preview)},
         }) << '\n';
     } else {
         out << "radio-weights: " << (exporting ? "exported " : dryRun ? "preview " : "imported ")
             << profile.name << '\n' << RadioProfileExchange::contentsDescription() << '\n';
-        out << QString::fromUtf8(preview);
+        out << preview;
         if (profile.origin == RadioProfile::Origin::Unknown) {
             out << "Unknown origin is exported as learned to preserve the taste warning.\n";
         }
@@ -1517,10 +1529,10 @@ int runRadioWeights(QStringList arguments, bool json)
     muzaiten::core::ConsoleWriter out(stdout);
 
     if (verb == QLatin1String("get")) {
-        const QByteArray active = activeWeightsJson(profiles);
+        const std::string active = activeWeightsJson(profiles);
         if (json) {
             out << jsonqt::toJsonQString(Json{
-                {"profile", jsonqt::jstr(profiles.activeProfileName())},
+                {"profile", profiles.activeProfileName()},
                 {"active", jsonObjectFromBytes(active)},
                 {"effective", jsonObjectFromBytes(active)},
             }) << '\n';
@@ -1536,9 +1548,9 @@ int runRadioWeights(QStringList arguments, bool json)
             Json array = Json::array();
             for (const RadioProfile &profile : profiles.profiles()) {
                 array.push_back(Json{
-                    {"name", jsonqt::jstr(profile.name)},
+                    {"name", profile.name},
                     {"weights", jsonObjectFromBytes(TrackScorer::weightsToJson(profile.weights))},
-                    {"updated_at", jsonqt::jstr(profile.modifiedAtUtc)},
+                    {"updated_at", profile.modifiedAtUtc},
                     {"active", profile.name == profiles.activeProfileName()},
                 });
             }
@@ -1553,7 +1565,7 @@ int runRadioWeights(QStringList arguments, bool json)
     }
 
     if (verb == QLatin1String("set")) {
-        const QByteArray raw = arguments.first().toUtf8();
+        const std::string raw = arguments.first().toStdString();
         TrackScorer::Weights weights;
         QString error;
         if (!parseWeightsForCli(raw, &weights, &error)) {
@@ -1566,7 +1578,7 @@ int runRadioWeights(QStringList arguments, bool json)
             || !profiles.save()) {
             return fail(QStringLiteral("could not save radio profile"));
         }
-        const QByteArray compact = TrackScorer::weightsToJson(weights);
+        const std::string compact = TrackScorer::weightsToJson(weights);
         if (json) {
             out << jsonqt::toJsonQString(Json{
                 {"ok", true},
@@ -1587,8 +1599,8 @@ int runRadioWeights(QStringList arguments, bool json)
     }
 
     if (verb == QLatin1String("save")) {
-        const QByteArray snapshot = activeWeightsJson(profiles);
-        if (!profiles.saveProfile(profileName, profiles.activeProfile()) || !profiles.save()) {
+        const std::string snapshot = activeWeightsJson(profiles);
+        if (!profiles.saveProfile(profileName.toStdString(), profiles.activeProfile()) || !profiles.save()) {
             return fail(QStringLiteral("could not save radio profile"));
         }
         if (json) {
@@ -1605,7 +1617,7 @@ int runRadioWeights(QStringList arguments, bool json)
     }
 
     if (verb == QLatin1String("apply")) {
-        if (!profiles.setActiveProfileName(profileName)) {
+        if (!profiles.setActiveProfileName(profileName.toStdString())) {
             return fail(QStringLiteral("radio-weights profile not found: %1").arg(profileName));
         }
         if (!profiles.save()) {
@@ -1629,7 +1641,7 @@ int runRadioWeights(QStringList arguments, bool json)
     if (profileName == QLatin1String("Default")) {
         return fail(QStringLiteral("radio-weights cannot remove the Default profile"));
     }
-    if (!profiles.deleteProfile(profileName)) {
+    if (!profiles.deleteProfile(profileName.toStdString())) {
         return fail(QStringLiteral("radio-weights profile not found: %1").arg(profileName));
     }
     if (!profiles.save()) {
@@ -1657,10 +1669,10 @@ int runRadioWeights(QStringList arguments, bool json)
 // palette so they respect the terminal theme.
 QByteArray pickerRecord(const Search::SearchRecord &r)
 {
-    const QString artist = oneLine(r.artistName.isEmpty() ? QStringLiteral("Unknown Artist") : r.artistName);
-    const QString album  = oneLine(r.albumTitle.isEmpty() ? QStringLiteral("Unknown Album") : r.albumTitle);
-    const QString title  = oneLine(r.title.isEmpty() ? r.filename : r.title);
-    const QString path   = oneLine(r.path);
+    const QString artist = oneLine(r.artistName.empty() ? QStringLiteral("Unknown Artist") : QString::fromStdString(r.artistName));
+    const QString album  = oneLine(r.albumTitle.empty() ? QStringLiteral("Unknown Album") : QString::fromStdString(r.albumTitle));
+    const QString title  = oneLine(r.title.empty() ? QString::fromStdString(r.filename) : QString::fromStdString(r.title));
+    const QString path   = oneLine(QString::fromStdString(r.path));
 
     // ♪ and ▸ render one column wide, 💿 and 📁 two — so the narrow ones get an
     // extra space to align the text column across all rows (cf. ndl's
@@ -1668,8 +1680,8 @@ QByteArray pickerRecord(const Search::SearchRecord &r)
     QString block = path + QLatin1Char('\n');                                 // line 1: hidden, for actions
     block += QStringLiteral("\033[36m♪  %1\033[0m\n").arg(artist);            // cyan
     block += QStringLiteral("\033[33m💿 %1\033[0m").arg(album);               // yellow
-    if (!r.date.isEmpty()) {
-        block += QStringLiteral(" \033[90m(%1)\033[0m").arg(oneLine(r.date));
+    if (!r.date.empty()) {
+        block += QStringLiteral(" \033[90m(%1)\033[0m").arg(oneLine(QString::fromStdString(r.date)));
     }
     block += QLatin1Char('\n');
     block += QStringLiteral("\033[32m▸  %1\033[0m").arg(title);               // green
@@ -1680,8 +1692,9 @@ QByteArray pickerRecord(const Search::SearchRecord &r)
     block += QStringLiteral("\033[90m📁 %1\033[0m").arg(path);                // dim path (searchable)
 
     if (hasNonAscii(title + artist + album)) {
-        const QString norm = oneLine(r.normTitle + QLatin1Char(' ') + r.normArtist + QLatin1Char(' ')
-                                     + r.normAlbum).replace(Search::Fold::kSegmentSeparator, QLatin1Char(' '));
+        const QString norm = oneLine(QString::fromStdString(r.normTitle) + QLatin1Char(' ')
+                                     + QString::fromStdString(r.normArtist) + QLatin1Char(' ')
+                                     + QString::fromStdString(r.normAlbum)).replace(QChar(Search::Fold::kSegmentSeparator), QLatin1Char(' '));
         if (!norm.trimmed().isEmpty()) {
             block += QStringLiteral("\n\033[90m   %1\033[0m").arg(norm);      // dim romaji reading, aligned
         }
@@ -1936,22 +1949,22 @@ int runSearch(QStringList arguments, bool json)
             {"source_revision", static_cast<int64_t>(load.sourceRevision)},
             {"track_count", load.trackCount},
         };
-        muzaiten::core::ConsoleWriter(stdout) << jsonqt::toJsonBytes(info) << '\n';
+        muzaiten::core::ConsoleWriter(stdout) << muzaiten::native::dumpJson(info) << '\n';
         return 0;
     }
 
     // Select which records to emit: the matched set, or the whole library (dump).
-    QVector<Search::ScoredResult> results; // owns the matched records; outlives the pointers below
+    std::vector<Search::ScoredResult> results; // owns the matched records; outlives the pointers below
     QVector<const Search::SearchRecord *> records;
     if (queryWords.isEmpty()) {
         for (const Search::SearchRecord &r : index.records()) {
             records.push_back(&r);
         }
     } else {
-        const Search::SearchQuery query = Search::SearchQuery::parse(queryWords.join(QLatin1Char(' ')));
+        const Search::SearchQuery query = Search::SearchQuery::parse(queryWords.join(QLatin1Char(' ')).toStdString());
         int total = 0;
         results = index.match(query, fuzzy, {}, &total);
-        records.reserve(results.size());
+        records.reserve(static_cast<qsizetype>(results.size()));
         for (const Search::ScoredResult &sr : results) {
             records.push_back(&sr.rec);
         }
@@ -1966,11 +1979,11 @@ int runSearch(QStringList arguments, bool json)
         Json array = Json::array();
         for (const Search::SearchRecord *r : records) {
             Json row{
-                {"path", jsonqt::jstr(TrackJson::publicPath(r->path))},
-                {"title", jsonqt::jstr(r->title)},
-                {"artist", jsonqt::jstr(r->artistName)},
-                {"album", jsonqt::jstr(r->albumTitle)},
-                {"date", jsonqt::jstr(r->date)},
+                {"path", TrackJson::publicPath(r->path)},
+                {"title", r->title},
+                {"artist", r->artistName},
+                {"album", r->albumTitle},
+                {"date", r->date},
                 {"duration", std::round(static_cast<double>(r->durationMs) / 10.0) / 100.0},
                 {"rating", r->rating0To100},
             };
@@ -2040,7 +2053,7 @@ int runSemanticSearch(QStringList arguments, bool json)
     if (!pathExists(featurePath)) {
         return fail(QStringLiteral("features.sqlite not found at %1").arg(featurePath));
     }
-    FeatureStore rawFeatures(featurePath);
+    FeatureStore rawFeatures(featurePath.toStdString());
     if (!rawFeatures.isOpen()) {
         return fail(QStringLiteral("features.sqlite unsupported or unreadable at %1").arg(featurePath));
     }
@@ -2049,8 +2062,8 @@ int runSemanticSearch(QStringList arguments, bool json)
     if (!pathExists(libraryPath)) {
         return fail(QStringLiteral("library database not found at %1").arg(libraryPath));
     }
-    Database db(QStringLiteral("muzaiten-semantic-search-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
-    if (!(selected ? db.openReadOnly(libraryPath) : db.open(libraryPath))) return fail(db.lastError());
+    Database db("muzaiten-semantic-search-" + muzaiten::native::randomUuidV4());
+    if (!(selected ? db.openReadOnly(library.path()) : db.open(library.path()))) return fail(QString::fromStdString(db.lastError()));
     std::optional<CoreStore> core;
     SelectedRadioLibrary::SnapshotHandle snapHandle;
     SelectedRadioLibrary::Files files;
@@ -2087,35 +2100,37 @@ int runSemanticSearch(QStringList arguments, bool json)
         }
     }
 
-    QString vectorError;
+    std::string vectorError;
     Json queryMetadata = Json::object();
-    QVector<float> queryVector;
+    std::vector<float> queryVector;
     bool fromCache = false;
+    const std::string queryTextStd = queryText.toStdString();
     if (!queryVectorJson.isEmpty()) {
-        queryVector = QueryEmbedding::parseVectorJson(queryVectorJson, &vectorError);
+        queryVector = QueryEmbedding::parseVectorJson(
+            std::string_view(queryVectorJson.constData(), static_cast<std::size_t>(queryVectorJson.size())), &vectorError);
     } else if (useCache && cacheIdentity.valid()) {
         QueryVectorCache cache(QueryVectorCache::defaultPath());
-        queryVector = cache.lookup(cacheIdentity, queryText);
-        fromCache = !queryVector.isEmpty();
+        queryVector = cache.lookup(cacheIdentity, queryTextStd);
+        fromCache = !queryVector.empty();
     }
-    if (queryVector.isEmpty() && queryVectorJson.isEmpty()) {
-        QueryEmbedding::Result embedded = QueryEmbedding::viaFeatures(queryText, stores.settings(false),
-            featurePath, semanticQueryTimeoutMs);
-        queryVector = embedded.vector;
-        queryMetadata = embedded.metadata;
-        vectorError = embedded.error;
+    if (queryVector.empty() && queryVectorJson.isEmpty()) {
+        QueryEmbedding::Result embedded = QueryEmbedding::viaFeatures(queryTextStd, stores.settings(false),
+            featurePath.toStdString(), semanticQueryTimeoutMs);
+        queryVector = std::move(embedded.vector);
+        queryMetadata = std::move(embedded.metadata);
+        vectorError = std::move(embedded.error);
     }
-    if (queryVector.isEmpty()) {
-        return fail(vectorError.isEmpty() ? QStringLiteral("semantic-search could not build a query embedding")
-                                          : vectorError);
+    if (queryVector.empty()) {
+        return fail(vectorError.empty() ? QStringLiteral("semantic-search could not build a query embedding")
+                                        : QString::fromStdString(vectorError));
     }
     if (queryVectorJson.isEmpty() && !fromCache && features.schemaVersion() >= 5) {
         const auto generation = features.activeSemanticGeneration();
         const bool matches = generation.valid()
-            && jsonqt::qstr(queryMetadata, "capability") == generation.capability
-            && jsonqt::qstr(queryMetadata, "model") == generation.model
-            && jsonqt::qstr(queryMetadata, "checkpoint_sha256") == generation.checkpointSha256
-            && jsonqt::qstr(queryMetadata, "feature_revision") == generation.featureRevision
+            && jsonqt::qstr(queryMetadata, "capability").toStdString() == generation.capability
+            && jsonqt::qstr(queryMetadata, "model").toStdString() == generation.model
+            && jsonqt::qstr(queryMetadata, "checkpoint_sha256").toStdString() == generation.checkpointSha256
+            && jsonqt::qstr(queryMetadata, "feature_revision").toStdString() == generation.featureRevision
             && jsonqt::intField(queryMetadata, "dim") == generation.vectorDimension;
         if (!matches) {
             return fail(QStringLiteral(
@@ -2123,7 +2138,7 @@ int runSemanticSearch(QStringList arguments, bool json)
         }
         if (useCache && cacheIdentity.valid()) {
             QueryVectorCache cache(QueryVectorCache::defaultPath());
-            cache.store(cacheIdentity, queryText, queryVector);
+            cache.store(cacheIdentity, queryTextStd, queryVector);
         }
     }
 
@@ -2176,13 +2191,13 @@ int runGenreReport(QStringList arguments, bool json)
         return fail(QStringLiteral("library database not found at %1").arg(libraryPath));
     }
 
-    Database db(QStringLiteral("muzaiten-genre-report-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
-    if (!(selected ? db.openReadOnly(libraryPath) : db.open(libraryPath))) {
-        return fail(db.lastError());
+    Database db("muzaiten-genre-report-" + muzaiten::native::randomUuidV4());
+    if (!(selected ? db.openReadOnly(library.path()) : db.open(library.path()))) {
+        return fail(QString::fromStdString(db.lastError()));
     }
 
     int taggedTrackTotal = 0;
-    QVector<GenreCuration::ReportRow> rows;
+    std::vector<GenreCuration::ReportRow> rows;
     if (selected) {
         const auto core = CoreStore::open(*selected);
         if (!core) return fail(QString::fromStdString(core.error().detail));
@@ -2223,7 +2238,7 @@ int runFeaturesStatus(QStringList arguments, bool json)
         return 0;
     }
 
-    FeatureStore store(path);
+    FeatureStore store(path.toStdString());
     if (!store.isOpen()) {
         const QString message = QStringLiteral("features.sqlite unsupported or unreadable");
         if (json) {
@@ -2248,15 +2263,15 @@ int runFeaturesStatus(QStringList arguments, bool json)
         out << " (" << status.featuredStale << " stale, awaiting re-analysis)";
     }
     out << '\n';
-    out << "dsp version: " << (status.dspVersion.isEmpty() ? QStringLiteral("unknown") : status.dspVersion);
-    if (!status.expectedDspVersion.isEmpty() && status.dspVersion != status.expectedDspVersion) {
+    out << "dsp version: " << (status.dspVersion.empty() ? std::string("unknown") : status.dspVersion);
+    if (!status.expectedDspVersion.empty() && status.dspVersion != status.expectedDspVersion) {
         out << " (this build expects " << status.expectedDspVersion << ')';
     }
     out << '\n';
     out << "embedded groups: " << status.embeddedGroups;
-    if (!status.embeddingModel.isEmpty() || !status.embeddingVersion.isEmpty()) {
-        out << " (" << (status.embeddingModel.isEmpty() ? QStringLiteral("unknown-model") : status.embeddingModel)
-            << ' ' << (status.embeddingVersion.isEmpty() ? QStringLiteral("unknown-version") : status.embeddingVersion)
+    if (!status.embeddingModel.empty() || !status.embeddingVersion.empty()) {
+        out << " (" << (status.embeddingModel.empty() ? std::string("unknown-model") : status.embeddingModel)
+            << ' ' << (status.embeddingVersion.empty() ? std::string("unknown-version") : status.embeddingVersion)
             << ')';
     }
     out << '\n';
@@ -2287,7 +2302,7 @@ int runDuplicateGroups(QStringList arguments, bool json)
     if (!pathExists(featurePath)) {
         return fail(QStringLiteral("features.sqlite not found at %1").arg(featurePath));
     }
-    FeatureStore features(featurePath);
+    FeatureStore features(featurePath.toStdString());
     if (!features.isOpen()) {
         return fail(QStringLiteral("features.sqlite unsupported or unreadable at %1").arg(featurePath));
     }
@@ -2298,15 +2313,15 @@ int runDuplicateGroups(QStringList arguments, bool json)
     if (!pathExists(libraryPath)) {
         return fail(QStringLiteral("library database not found at %1").arg(libraryPath));
     }
-    Database db(QStringLiteral("muzaiten-duplicate-groups-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
-    if (!(selected ? db.openReadOnly(libraryPath) : db.open(libraryPath))) {
-        return fail(db.lastError());
+    Database db("muzaiten-duplicate-groups-" + muzaiten::native::randomUuidV4());
+    if (!(selected ? db.openReadOnly(library.path()) : db.open(library.path()))) {
+        return fail(QString::fromStdString(db.lastError()));
     }
 
     muzaiten::core::ConsoleWriter out(stdout);
     std::optional<CoreStore> core;
     SelectedRadioLibrary::Files files;
-    QHash<qint64, QString> pins;
+    std::unordered_map<std::int64_t, std::string> pins;
     if (selected) {
         auto snapshot = CoreStore::open(*selected);
         if (!snapshot) return fail(QString::fromStdString(snapshot.error().detail));
@@ -2321,13 +2336,16 @@ int runDuplicateGroups(QStringList arguments, bool json)
     const auto &analysis = qualified ? *qualified : features;
     Json groupsJson = Json::array();
     int printed = 0;
-    for (qint64 groupId : analysis.contentGroupIds(minSize)) {
-        QString pinnedPath = pins.value(groupId);
+    for (std::int64_t groupId : analysis.contentGroupIds(minSize)) {
+        std::string pinnedPath;
+        if (const auto pit = pins.find(groupId); pit != pins.end()) {
+            pinnedPath = pit->second;
+        }
         if (core) {
             for (const auto &path : analysis.pathsInGroup(groupId)) {
-                const auto file = files.constFind(path);
-                if (file != files.cend() && (pinnedPath.isEmpty() || path < pinnedPath)
-                    && file->contentPin)
+                const auto file = files.find(path);
+                if (file != files.cend() && (pinnedPath.empty() || path < pinnedPath)
+                    && file->second.contentPin)
                     pinnedPath = path;
             }
         }
@@ -2335,12 +2353,12 @@ int runDuplicateGroups(QStringList arguments, bool json)
         if (members.size() < minSize) {
             continue;
         }
-        QVector<QualityRank::Copy> copies;
-        copies.reserve(members.size());
+        std::vector<QualityRank::Copy> copies;
+        copies.reserve(static_cast<std::size_t>(members.size()));
         for (const DuplicateMember &member : members) {
             copies.push_back(qualityCopyForTrack(member.track, member.mediaTags));
         }
-        const QString bestPath = QualityRank::bestPath(copies, pinnedPath);
+        const std::string bestPath = QualityRank::bestPath(copies, pinnedPath);
         if (json) {
             Json memberArray = Json::array();
             for (const DuplicateMember &member : members) {
@@ -2348,16 +2366,16 @@ int runDuplicateGroups(QStringList arguments, bool json)
             }
             groupsJson.push_back(Json{
                 {"content_group_id", static_cast<int64_t>(groupId)},
-                {"pin", jsonqt::jstr(pinnedPath)},
-                {"best_path", jsonqt::jstr(bestPath)},
+                {"pin", pinnedPath},
+                {"best_path", bestPath},
                 {"members", std::move(memberArray)},
             });
         } else {
             out << "group " << groupId << " (" << members.size() << " copies";
-            if (!bestPath.isEmpty()) {
+            if (!bestPath.empty()) {
                 out << ", best " << bestPath;
             }
-            if (!pinnedPath.isEmpty()) {
+            if (!pinnedPath.empty()) {
                 out << ", pinned " << pinnedPath;
             }
             out << ")\n";
@@ -2380,8 +2398,9 @@ int runDuplicateGroups(QStringList arguments, bool json)
 QString editCoreContentPin(const StoreGeneration &generation, const FeatureStore &features,
     qint64 groupId, const QString &path)
 {
-    Database config(QStringLiteral("muzaiten-core-pin-") + QString::fromStdString(muzaiten::native::randomUuidV4()));
-    if (!config.openReadOnly(QString::fromStdString(generation.library(false).path()))) return config.lastError();
+    Database config("muzaiten-core-pin-" + muzaiten::native::randomUuidV4());
+    if (!config.openReadOnly(generation.library(false).path())) return QString::fromStdString(config.lastError());
+    const std::string pathStd = path.toStdString();
     muzaiten::native::EventLoop loop;
     muzaiten::native::EventLoopScope loopScope(&loop);
     QString error;
@@ -2398,14 +2417,14 @@ QString editCoreContentPin(const StoreGeneration &generation, const FeatureStore
         const auto installation = core->installation();
         if (!installation) return finish(QString::fromStdString(installation.error().detail));
         EditRadioAnnotations edit{RadioAnnotation::ContentPin, nowEpochMs(), {}};
-        bool matched = path.isEmpty();
+        bool matched = pathStd.empty();
         const auto analysis = SelectedRadioLibrary::analysis(features, *files);
         for (const auto &member : analysis->pathsInGroup(groupId)) {
-            const auto file = files->constFind(member);
-            if (file == files->cend() || !file->track.localFile) continue;
-            const bool chosen = member == path;
+            const auto file = files->find(member);
+            if (file == files->cend() || !file->second.track.localFile) continue;
+            const bool chosen = member == pathStd;
             matched |= chosen;
-            edit.values.emplace_back(file->track.localFile->id.toStdString(), chosen);
+            edit.values.emplace_back(file->second.track.localFile->id, chosen);
         }
         if (!matched) return finish(QStringLiteral("The path is not a Core file in the content group"));
         if (edit.values.empty()) return finish({});
@@ -2948,7 +2967,7 @@ int runPinCopy(QStringList arguments, bool json)
     if (!pathExists(featurePath)) {
         return fail(QStringLiteral("features.sqlite not found at %1").arg(featurePath));
     }
-    FeatureStore features(featurePath);
+    FeatureStore features(featurePath.toStdString());
     if (!features.isOpen()) {
         return fail(QStringLiteral("features.sqlite unsupported or unreadable at %1").arg(featurePath));
     }
@@ -2956,19 +2975,21 @@ int runPinCopy(QStringList arguments, bool json)
         const auto error = editCoreContentPin(generation, features, groupId, path);
         if (!error.isEmpty()) return fail(error);
     } else {
-        if (!features.pathsInGroup(groupId).contains(path))
+        const auto groupPaths = features.pathsInGroup(groupId);
+        const std::string pathStd = path.toStdString();
+        if (std::find(groupPaths.begin(), groupPaths.end(), pathStd) == groupPaths.end())
             return fail(QStringLiteral("path is not a member of content group %1").arg(groupId));
         const auto library = generation.library();
         const QString libraryPath = QString::fromStdString(library.path());
         if (!pathExists(libraryPath)) {
             return fail(QStringLiteral("library database not found at %1").arg(libraryPath));
         }
-        Database db(QStringLiteral("muzaiten-pin-copy-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
-        if (!db.open(libraryPath)) {
-            return fail(db.lastError());
+        Database db("muzaiten-pin-copy-" + muzaiten::native::randomUuidV4());
+        if (!db.open(library.path())) {
+            return fail(QString::fromStdString(db.lastError()));
         }
-        if (!db.setContentGroupPin(groupId, path)) {
-            return fail(db.lastError());
+        if (!db.setContentGroupPin(groupId, pathStd)) {
+            return fail(QString::fromStdString(db.lastError()));
         }
     }
 
@@ -2997,7 +3018,7 @@ int runUnpinCopy(QStringList arguments, bool json)
     }
     const auto generation = StoreGeneration::process();
     if (generation.selectedCore()) {
-        FeatureStore features(QString::fromStdString(generation.features(false)));
+        FeatureStore features(generation.features(false));
         if (!features.isOpen()) return fail(QStringLiteral("Analysis features are unavailable"));
         const auto error = editCoreContentPin(generation, features, groupId, {});
         if (!error.isEmpty()) return fail(error);
@@ -3007,12 +3028,12 @@ int runUnpinCopy(QStringList arguments, bool json)
         if (!pathExists(libraryPath)) {
             return fail(QStringLiteral("library database not found at %1").arg(libraryPath));
         }
-        Database db(QStringLiteral("muzaiten-unpin-copy-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
-        if (!db.open(libraryPath)) {
-            return fail(db.lastError());
+        Database db("muzaiten-unpin-copy-" + muzaiten::native::randomUuidV4());
+        if (!db.open(library.path())) {
+            return fail(QString::fromStdString(db.lastError()));
         }
         if (!db.removeContentGroupPin(groupId)) {
-            return fail(db.lastError());
+            return fail(QString::fromStdString(db.lastError()));
         }
     }
 
@@ -3040,8 +3061,8 @@ auto legacyGenreSettings(const StoreGeneration &generation, Read read)
     if (!pathExists(QString::fromStdString(IpcSocket::lockPath(generation.profile().state)))) {
         LegacySource::inspectForStartup(LegacySource::Store::Library, libraryPath, QString::fromStdString(generation.profile().cache));
     }
-    Database db(QStringLiteral("muzaiten-genre-settings-") + QString::fromStdString(muzaiten::native::randomUuidV4()));
-    if (!db.open(libraryPath)) return Result(std::unexpected(db.lastError()));
+    Database db("muzaiten-genre-settings-" + muzaiten::native::randomUuidV4());
+    if (!db.open(library.path())) return Result(std::unexpected(QString::fromStdString(db.lastError())));
     return read(db);
 }
 
@@ -3065,10 +3086,10 @@ std::expected<QString, QString> editGenreSettings(const StoreGeneration &generat
     const auto selected = generation.selectedHistory();
     if (!selected) {
         return legacyGenreSettings(generation, [&](Database &db) -> std::expected<QString, QString> {
-            QString error;
+            std::string error;
             auto saved = GenreCuration::editLegacySettings(db, edit, error);
-            if (saved.isEmpty()) return std::unexpected(error);
-            return saved;
+            if (saved.empty()) return std::unexpected(QString::fromStdString(error));
+            return QString::fromStdString(saved);
         });
     }
 
@@ -3236,20 +3257,20 @@ int runGenreAlias(QStringList arguments, bool json)
         return 0;
     }
 
-    const GenreCuration::AliasValidation validation = GenreCuration::validateAlias(arguments.first(), arguments.at(1));
+    const GenreCuration::AliasValidation validation = GenreCuration::validateAlias(arguments.first().toStdString(), arguments.at(1).toStdString());
     if (!validation.ok()) {
-        return fail(validation.error);
+        return fail(QString::fromStdString(validation.error));
     }
     const auto saved = editGenreSettings(
-        generation, EditGenreAlias{validation.aliasFolded.toStdString(), validation.canonicalFolded.toStdString()},
-        verb, validation.aliasFolded, validation.canonicalFolded);
+        generation, EditGenreAlias{validation.aliasFolded, validation.canonicalFolded},
+        verb, QString::fromStdString(validation.aliasFolded), QString::fromStdString(validation.canonicalFolded));
     if (!saved) return fail(saved.error());
     if (json) {
         out << jsonqt::toJsonQString(Json{
             {"ok", true},
             {"action", "set"},
-            {"alias", jsonqt::jstr(validation.aliasFolded)},
-            {"canonical", jsonqt::jstr(validation.canonicalFolded)},
+            {"alias", validation.aliasFolded},
+            {"canonical", validation.canonicalFolded},
         }) << '\n';
     } else {
         out << "genre-alias: " << validation.aliasFolded << " -> " << validation.canonicalFolded << '\n';
@@ -4354,7 +4375,7 @@ int main(int argc, char **argv) try
             args["service"] = jsonqt::jstr(service);
         }
     } else if (command == QLatin1String("start-taste-radio")) {
-        if (arguments.size() != 1 || !TasteProfiles::validName(arguments.first())) {
+        if (arguments.size() != 1 || !TasteProfiles::validName(arguments.first().toStdString())) {
             return fail(QStringLiteral("start-taste-radio needs one local taste seed name."));
         }
         args["name"] = jsonqt::jstr(arguments.first());

@@ -39,14 +39,14 @@ CatalogueBuildTrack makeBuildTrack(const QString &path, const QString &title, in
 {
     CatalogueBuildTrack t;
     auto &r = t.record;
-    r.path = path;
-    r.filename = path.section(QLatin1Char('/'), -1);
-    r.title = title;
-    r.artistName = QStringLiteral("Artist");
-    r.albumArtistName = QStringLiteral("Artist");
-    r.albumTitle = QStringLiteral("Album");
-    r.date = QStringLiteral("2025");
-    r.codec = QStringLiteral("flac");
+    r.path = path.toStdString();
+    r.filename = path.section(QLatin1Char('/'), -1).toStdString();
+    r.title = title.toStdString();
+    r.artistName = "Artist";
+    r.albumArtistName = "Artist";
+    r.albumTitle = "Album";
+    r.date = "2025";
+    r.codec = "flac";
     r.rating0To100 = rating;
     r.durationMs = 180000;
     r.sampleRateHz = 44100;
@@ -55,15 +55,15 @@ CatalogueBuildTrack makeBuildTrack(const QString &path, const QString &title, in
     r.bitDepth = 16;
     r.source = Search::TrackSource::Local;
     LocalFileIdentity lf;
-    lf.id = QStringLiteral("file_") + recId;
+    lf.id = "file_" + recId.toStdString();
     lf.placementVersion = 1;
     r.localFile = lf;
     LocalCatalogueIdentity lc;
-    lc.recording = recId;
-    lc.canonicalRecording = recId;
-    lc.observedRecording = recId;
-    lc.artistKey = QStringLiteral("artist/1");
-    lc.albumKey = QStringLiteral("album/1");
+    lc.recording = recId.toStdString();
+    lc.canonicalRecording = recId.toStdString();
+    lc.observedRecording = recId.toStdString();
+    lc.artistKey = "artist/1";
+    lc.albumKey = "album/1";
     r.localCatalogue = lc;
     Search::foldRecordFields(r);
     t.fileRating = rating;
@@ -171,9 +171,9 @@ private slots:
         input.tracks.push_back(makeBuildTrack(QStringLiteral("/lib/a.flac"), QStringLiteral("A"), 40, QStringLiteral("rec_a")));
         input.tracks.push_back(makeBuildTrack(QStringLiteral("/lib/b.flac"), QStringLiteral("B"), 60, QStringLiteral("rec_b")));
 
-        const QString idxPath = m_tempDir->filePath(QStringLiteral("catalogue-cow.idx"));
-        QString err;
-        QVERIFY2(writeCatalogueProjection(idxPath, "stamp-1", input, {}, &err), qPrintable(err));
+        const std::string idxPath = m_tempDir->filePath(QStringLiteral("catalogue-cow.idx")).toStdString();
+        std::string err;
+        QVERIFY2(writeCatalogueProjection(idxPath, "stamp-1", input, {}, &err), err.c_str());
         const auto base = CatalogueSnapshot::open(idxPath, "stamp-1");
         QVERIFY(base != nullptr);
 
@@ -288,13 +288,13 @@ private slots:
     // ---- I4: Chunked queue projection rechunking preserves logical order without drift ----
     void chunkedQueueRechunkingPreservesSemantics()
     {
-        QVector<Track> rows;
+        std::vector<Track> rows;
         rows.reserve(600);
         for (int i = 0; i < 600; ++i) {
             Track t;
-            t.path = QStringLiteral("/q/%1.flac").arg(i);
-            t.title = QStringLiteral("Track %1").arg(i);
-            t.queueOccurrenceId = QStringLiteral("occ-%1").arg(i);
+            t.path = "/q/" + std::to_string(i) + ".flac";
+            t.title = "Track " + std::to_string(i);
+            t.queueOccurrenceId = "occ-" + std::to_string(i);
             rows.push_back(std::move(t));
         }
 
@@ -331,17 +331,17 @@ private slots:
 
         const auto pinned = transport.pinManifest();
         QVERIFY(pinned != nullptr);
-        QCOMPARE(pinned->domain(QStringLiteral("transport"))->sequence, quint64{2});
-        QVERIFY(pinned->domain(QStringLiteral("catalogue"))->stalled);
+        QCOMPARE(pinned->domain("transport")->sequence, quint64{2});
+        QVERIFY(pinned->domain("catalogue")->stalled);
 
         // Concurrent later publications + reversed domain acks do not mutate the pinned frame manifest.
         transport.enqueueDomainAck(QStringLiteral("transport"), 1, 3);
         transport.enqueueDomainAck(QStringLiteral("transport"), 1, 5);
         transport.flushDomainAcksReversed();
 
-        QCOMPARE(pinned->domain(QStringLiteral("transport"))->sequence, quint64{2});
+        QCOMPARE(pinned->domain("transport")->sequence, quint64{2});
         const auto newer = transport.pinManifest();
-        QCOMPARE(newer->domain(QStringLiteral("transport"))->sequence, quint64{5});
+        QCOMPARE(newer->domain("transport")->sequence, quint64{5});
 
         // Delta drop triggers explicit compaction rebase requirement.
         transport.setDropNextDeltas(1);
@@ -350,7 +350,7 @@ private slots:
         transport.triggerCompactionRebase(QStringLiteral("catalogue"), 2);
         transport.acknowledgeRebase(QStringLiteral("catalogue"));
         QVERIFY(!transport.needsRebase(QStringLiteral("catalogue")));
-        QCOMPARE(transport.pinManifest()->domain(QStringLiteral("catalogue"))->baseGeneration, quint64{2});
+        QCOMPARE(transport.pinManifest()->domain("catalogue")->baseGeneration, quint64{2});
     }
 
     // ---- I5: Delayed or unarrived remote/async domain rows render Pending, never Empty ----
@@ -358,14 +358,14 @@ private slots:
     {
         FaultInjectingTransport transport(QStringLiteral("gen-1"));
         Track t1;
-        t1.path = QStringLiteral("/music/r1.flac");
-        t1.title = QStringLiteral("Row 1");
-        t1.queueOccurrenceId = QStringLiteral("occ-1");
+        t1.path = "/music/r1.flac";
+        t1.title = "Row 1";
+        t1.queueOccurrenceId = "occ-1";
 
         Track t2;
-        t2.path = QStringLiteral("/music/r2.flac");
-        t2.title = QStringLiteral("Row 2");
-        t2.queueOccurrenceId = QStringLiteral("occ-2");
+        t2.path = "/music/r2.flac";
+        t2.title = "Row 2";
+        t2.queueOccurrenceId = "occ-2";
 
         transport.seedRow(QStringLiteral("occ-1"), t1);
         transport.setRowPageLatencyEnabled(true);
@@ -375,7 +375,7 @@ private slots:
         const RowSlot slot1 = transport.fetchRow(QStringLiteral("occ-1"));
         QCOMPARE(slot1.state, RowState::Ready);
         QVERIFY(slot1.track.has_value());
-        QCOMPARE(slot1.track->queueOccurrenceId, QStringLiteral("occ-1"));
+        QCOMPARE(slot1.track->queueOccurrenceId, std::string("occ-1"));
 
         const RowSlot slot2Pending = transport.fetchRow(QStringLiteral("occ-2"));
         QCOMPARE(slot2Pending.state, RowState::Pending);
@@ -393,8 +393,8 @@ private slots:
         const RowSlot slot2Ready = transport.fetchRow(QStringLiteral("occ-2"));
         QCOMPARE(slot2Ready.state, RowState::Ready);
         QVERIFY(slot2Ready.track.has_value());
-        QCOMPARE(slot2Ready.track->queueOccurrenceId, QStringLiteral("occ-2"));
-        QCOMPARE(slot2Ready.track->title, QStringLiteral("Row 2"));
+        QCOMPARE(slot2Ready.track->queueOccurrenceId, std::string("occ-2"));
+        QCOMPARE(slot2Ready.track->title, std::string("Row 2"));
     }
 
     // ---- I6: DomainCoordinator::readPair pins validated Core+History cut under concurrent writes ----
@@ -584,7 +584,7 @@ private slots:
         QCOMPARE(pinned2->revision, Async::Revision{2});
         QCOMPARE(pinned2->value.effectiveRating, 100);
         QCOMPARE(pinned2->value.listenCount, 5);
-        QCOMPARE(pinned2->inputTokens, (QVector<Async::Revision>{2, 2}));
+        QCOMPARE(pinned2->inputTokens, (std::vector<Async::Revision>{2, 2}));
     }
 
     // ---- I16 (non-pixel contract stub pending Umber P9): surface base invalidation rules ----

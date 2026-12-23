@@ -53,7 +53,8 @@ bool writeBytes(const QString &path, const QByteArray &bytes)
 
 QJsonObject savedState(AppCore &core)
 {
-    return QJsonDocument::fromJson(core.settings()->setting(QStringLiteral("radio.session.state")).toUtf8()).object();
+    const std::string val = core.settings()->setting("radio.session.state");
+    return QJsonDocument::fromJson(QByteArray(val.data(), static_cast<qsizetype>(val.size()))).object();
 }
 
 } // namespace
@@ -85,10 +86,11 @@ private slots:
     void startRestoreStop()
     {
         TasteProfile source;
-        source.genres = {{QStringLiteral("bebop"), 0.6}, {QStringLiteral("noise"), 0.4}};
-        QString error;
+        source.genres = {{"bebop", 0.6}, {"noise", 0.4}};
+        std::string error;
         const QString name = QStringLiteral("Named source seed");
-        QVector<Track> queue;
+        const std::string nameStd = name.toStdString();
+        std::vector<Track> queue;
         QJsonObject saved;
         {
             RuntimeFixture runtime([] { return new FakePlayback; });
@@ -98,50 +100,51 @@ private slots:
             QVERIFY(QDir(m_root->path()).mkpath(QStringLiteral("music")));
             for (int i = 0; i < 16; ++i) {
                 Track track;
-                track.path = m_root->filePath(QStringLiteral("music/%1.flac").arg(i));
-                track.parentDir = m_root->filePath(QStringLiteral("music"));
-                track.filename = QFileInfo(track.path).fileName();
-                track.title = QStringLiteral("Synthetic track %1").arg(i);
-                track.artistName = track.albumArtistName = QStringLiteral("Synthetic artist %1").arg(i);
-                track.albumTitle = QStringLiteral("Synthetic album %1").arg(i);
+                const QString qpath = m_root->filePath(QStringLiteral("music/%1.flac").arg(i));
+                track.path = qpath.toStdString();
+                track.parentDir = m_root->filePath(QStringLiteral("music")).toStdString();
+                track.filename = QFileInfo(qpath).fileName().toStdString();
+                track.title = "Synthetic track " + std::to_string(i);
+                track.artistName = track.albumArtistName = "Synthetic artist " + std::to_string(i);
+                track.albumTitle = "Synthetic album " + std::to_string(i);
                 track.durationMs = 180000;
-                track.codec = QStringLiteral("flac");
+                track.codec = "flac";
                 MetadataBlob::FullMetadata metadata;
                 metadata.tags.emplace("GENRE", std::vector<std::string>{"Bebop"});
                 const auto encoded = MetadataBlob::encode(metadata);
-                track.fullMetadataBlob = QByteArray(
-                    reinterpret_cast<const char *>(encoded.data.data()), static_cast<qsizetype>(encoded.data.size()));
+                track.fullMetadataBlob = encoded.data;
                 track.fullMetadataRawSize = encoded.rawSize;
-                QVERIFY(writeBytes(track.path, "fake playback fixture\n"));
-                QVERIFY2(core.database()->upsertTrack(track), qPrintable(core.database()->lastError()));
+                QVERIFY(writeBytes(qpath, "fake playback fixture\n"));
+                QVERIFY2(core.database()->upsertTrack(track), core.database()->lastError().c_str());
             }
-            QVERIFY(core.database()->setGenreAlias(QStringLiteral("bebop"), QStringLiteral("rock'n'roll")));
-            QVERIFY(core.database()->setGenreAlias(QStringLiteral("noise"), QStringLiteral("noise/drone")));
-            core.database()->setSetting(QStringLiteral("radio.exploration"), QStringLiteral("0"));
-            core.database()->setSetting(QStringLiteral("radio.batchSize"), QStringLiteral("2"));
+            QVERIFY(core.database()->setGenreAlias("bebop", "rock'n'roll"));
+            QVERIFY(core.database()->setGenreAlias("noise", "noise/drone"));
+            core.database()->setSetting("radio.exploration", "0");
+            core.database()->setSetting("radio.batchSize", "2");
             // No refill: the opening batch is the whole queue once the start settles.
             core.setRadioRefillThreshold(0);
-            QVERIFY2(TasteProfiles::importProfile(name, source, false, false, &error), qPrintable(error));
+            QVERIFY2(TasteProfiles::importProfile(nameStd, source, false, false, &error), error.c_str());
             QVERIFY(!core.player()->radioActive());
             QVERIFY(core.handleIpcCommand(QStringLiteral("start-taste-radio"), muzaiten::native::Json::object()).contains("error"));
             QCOMPARE(muzaiten::jsonqt::qstr(core.handleIpcCommand(QStringLiteral("start-taste-radio"),
-                         muzaiten::native::Json{{"name", muzaiten::jsonqt::jstr(name)}}), "radio"), QStringLiteral("started"));
+                         muzaiten::native::Json{{"name", nameStd}}), "radio"), QStringLiteral("started"));
             QTRY_VERIFY_WITH_TIMEOUT(core.player()->radioActive() && !core.radioLoading(), 10000);
             QCOMPARE(core.activeTasteSeedName(), name);
             queue = core.player()->queue();
-            QCOMPARE(queue.size(), 2);
+            QCOMPARE(queue.size(), std::size_t{2});
             saved = savedState(core);
             QCOMPARE(saved.value(QStringLiteral("kind")).toString(), QStringLiteral("taste"));
             const QJsonObject seed = saved.value(QStringLiteral("tasteSeed")).toObject();
             QCOMPARE(seed.value(QStringLiteral("name")).toString(), name);
             TasteProfile canonical;
-            QVERIFY(TasteProfiles::parse(QJsonDocument(seed.value(QStringLiteral("profile")).toObject()).toJson(), &canonical, &error));
-            QCOMPARE(canonical.genres, (QMap<QString, double>{{QStringLiteral("rock'n'roll"), 1.0}}));
+            const QByteArray seedBytes = QJsonDocument(seed.value(QStringLiteral("profile")).toObject()).toJson();
+            QVERIFY(TasteProfiles::parse(std::string_view(seedBytes.constData(), static_cast<std::size_t>(seedBytes.size())), &canonical, &error));
+            QCOMPARE(canonical.genres, (std::map<std::string, double>{{"rock'n'roll", 1.0}}));
             for (const Track &track : queue) {
-                QVERIFY(core.radioPickReason(track.path).contains(name));
+                QVERIFY(core.radioPickReason(QString::fromStdString(track.path)).contains(name));
             }
             QVERIFY(writeBytes(m_root->filePath(QStringLiteral("saved-session.json")), QJsonDocument(saved).toJson()));
-            QVERIFY(TasteProfiles::remove(name, &error));
+            QVERIFY(TasteProfiles::remove(nameStd, &error));
             QCOMPARE(core.activeTasteSeedName(), name);
         }
         {
@@ -152,26 +155,28 @@ private slots:
             core.maybeRestoreRadioSession();
             QTRY_VERIFY_WITH_TIMEOUT(core.player()->radioActive(), 10000);
             QCOMPARE(core.activeTasteSeedName(), name);
-            QCOMPARE(core.m_radioSession->tasteProfileBytes(), QJsonDocument(saved.value(QStringLiteral("tasteSeed"))
-                .toObject().value(QStringLiteral("profile")).toObject()).toJson());
-            const auto picks = core.m_radioSession->nextTracks(1, {}, [&core](const QString &path) {
+            const QByteArray expectedProfile = QJsonDocument(saved.value(QStringLiteral("tasteSeed"))
+                .toObject().value(QStringLiteral("profile")).toObject()).toJson();
+            QCOMPARE(core.m_radioSession->tasteProfileBytes(),
+                     std::string(expectedProfile.constData(), static_cast<std::size_t>(expectedProfile.size())));
+            const auto picks = core.m_radioSession->nextTracks(1, {}, [&core](const std::string &path) {
                 return core.database()->trackForPath(path);
             });
-            QCOMPARE(picks.size(), 1);
-            QVERIFY(core.radioPickReason(picks.first().path).contains(name));
+            QCOMPARE(picks.size(), std::size_t{1});
+            QVERIFY(core.radioPickReason(QString::fromStdString(picks.front().path)).contains(name));
             core.recordRadioPicks(picks);
             QVERIFY(runtime.flushHistory());
             const auto history = core.listenHistory()->radioPickEvents();
-            QVERIFY(!history.isEmpty());
+            QVERIFY(!history.empty());
             for (const auto &event : history) {
-                QVERIFY(std::ranges::any_of(event.components, [&name](const auto &component) {
-                    return component.name == QStringLiteral("taste seed: %1").arg(name);
+                QVERIFY(std::ranges::any_of(event.components, [&nameStd](const auto &component) {
+                    return component.name == "taste seed: " + nameStd;
                 }));
             }
             core.stopRadio();
             QVERIFY(!core.player()->radioActive());
             QVERIFY(core.activeTasteSeedName().isEmpty());
-            QVERIFY(core.settings()->setting(QStringLiteral("radio.session.state")).isEmpty());
+            QVERIFY(core.settings()->setting("radio.session.state").empty());
             QCOMPARE(core.startTasteRadio(name), AppCore::TasteRadioStart::Unavailable);
             QVERIFY(runtime.flushHistory());
             QCOMPARE(core.listenHistory()->radioPickEvents().size(), history.size());
@@ -180,7 +185,7 @@ private slots:
 
     void nearLimitSeedThatGrowsUnderAliases()
     {
-        QString error;
+        std::string error;
         // 256 two-byte-letter genres at exactly representable 1/256 shares, padded
         // with decades until the accepted profile sits just under the bound.
         // Aliasing one genre to a placeholder drops it, and renormalizing 255
@@ -190,30 +195,31 @@ private slots:
         for (int i = 0; i < 256; ++i) {
             QString label = QString(letters.at(i / 24)) + letters.at(i % 24);
             label += QString(98, letters.at(0));
-            seed.genres.insert(label, 1.0 / 256.0);
+            seed.genres.emplace(label.toStdString(), 1.0 / 256.0);
         }
-        QByteArray accepted;
+        std::string accepted;
         for (int decades = 1; decades <= 199; ++decades) {
             TasteProfile candidate = seed;
+            candidate.decades.clear();
             for (int i = 0; i < decades; ++i) {
-                candidate.decades.insert(QString::number(1000 + 10 * i), 1.0 / decades);
+                candidate.decades.insert_or_assign(std::to_string(1000 + 10 * i), 1.0 / decades);
             }
-            QByteArray bytes;
+            std::string bytes;
             if (!TasteProfiles::encode(candidate, &bytes, &error)) {
                 break;
             }
             accepted = bytes;
             seed.decades = candidate.decades;
         }
-        QVERIFY2(!accepted.isEmpty(), qPrintable(error));
-        const QString dropped = seed.genres.firstKey();
-        const TasteProfile canonical = TasteProfiles::withAliases(seed, {{dropped, QStringLiteral("other")}});
-        QCOMPARE(canonical.genres.size(), 255);
-        QByteArray renormalized;
+        QVERIFY2(!accepted.empty(), error.c_str());
+        const std::string dropped = seed.genres.begin()->first;
+        const TasteProfile canonical = TasteProfiles::withAliases(seed, {{dropped, "other"}});
+        QCOMPARE(canonical.genres.size(), std::size_t{255});
+        std::string renormalized;
         QVERIFY(!TasteProfiles::encode(canonical, &renormalized, &error));
         qInfo("accepted %lld bytes; renormalized under the alias: %s",
-              static_cast<long long>(accepted.size()), qPrintable(error));
-        QVERIFY(accepted.size() <= TasteProfiles::MaximumBytes);
+              static_cast<long long>(accepted.size()), error.c_str());
+        QVERIFY(static_cast<std::int64_t>(accepted.size()) <= TasteProfiles::MaximumBytes);
         QVERIFY(!TasteProfiles::exceedsBound(seed));
         QVERIFY(TasteProfiles::exceedsBound(canonical));
 
@@ -225,20 +231,21 @@ private slots:
         QVERIFY(QDir(m_root->path()).mkpath(QStringLiteral("music")));
         for (int i = 0; i < 4; ++i) {
             Track track;
-            track.path = m_root->filePath(QStringLiteral("music/%1.flac").arg(i));
-            track.parentDir = m_root->filePath(QStringLiteral("music"));
-            track.filename = QFileInfo(track.path).fileName();
-            track.title = QStringLiteral("Synthetic track %1").arg(i);
-            track.artistName = track.albumArtistName = QStringLiteral("Synthetic artist %1").arg(i);
-            track.albumTitle = QStringLiteral("Synthetic album %1").arg(i);
+            const QString qpath = m_root->filePath(QStringLiteral("music/%1.flac").arg(i));
+            track.path = qpath.toStdString();
+            track.parentDir = m_root->filePath(QStringLiteral("music")).toStdString();
+            track.filename = QFileInfo(qpath).fileName().toStdString();
+            track.title = "Synthetic track " + std::to_string(i);
+            track.artistName = track.albumArtistName = "Synthetic artist " + std::to_string(i);
+            track.albumTitle = "Synthetic album " + std::to_string(i);
             track.durationMs = 180000;
-            track.codec = QStringLiteral("flac");
-            QVERIFY(writeBytes(track.path, "fake playback fixture\n"));
-            QVERIFY2(core.database()->upsertTrack(track), qPrintable(core.database()->lastError()));
+            track.codec = "flac";
+            QVERIFY(writeBytes(qpath, "fake playback fixture\n"));
+            QVERIFY2(core.database()->upsertTrack(track), core.database()->lastError().c_str());
         }
-        core.database()->setSetting(QStringLiteral("radio.batchSize"), QStringLiteral("2"));
+        core.database()->setSetting("radio.batchSize", "2");
         const QString name = QStringLiteral("Near the bound");
-        QVERIFY2(TasteProfiles::importProfile(name, seed, false, false, &error), qPrintable(error));
+        QVERIFY2(TasteProfiles::importProfile(name.toStdString(), seed, false, false, &error), error.c_str());
         const auto start = [&core, &name] {
             return muzaiten::jsonqt::qstr(core.handleIpcCommand(QStringLiteral("start-taste-radio"),
                 muzaiten::native::Json{{"name", muzaiten::jsonqt::jstr(name)}}), "radio");
@@ -248,14 +255,14 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(core.player()->radioActive(), 10000);
         core.stopRadio();
         QVERIFY(!core.player()->radioActive());
-        const QVector<Track> queue = core.player()->queue();
+        const std::vector<Track> queue = core.player()->queue();
 
-        QVERIFY(core.database()->setGenreAlias(dropped, QStringLiteral("other")));
+        QVERIFY(core.database()->setGenreAlias(dropped, "other"));
         QCOMPARE(start(), QStringLiteral("taste-seed-too-large"));
         QVERIFY(!core.player()->radioActive());
         QVERIFY(core.activeTasteSeedName().isEmpty());
         QCOMPARE(core.player()->queue().size(), queue.size());
-        QVERIFY(core.settings()->setting(QStringLiteral("radio.session.state")).isEmpty());
+        QVERIFY(core.settings()->setting("radio.session.state").empty());
         QCOMPARE(muzaiten::jsonqt::qstr(core.handleIpcCommand(QStringLiteral("start-taste-radio"),
                                        muzaiten::native::Json{{"name", "Absent seed"}}), "radio"),
                  QStringLiteral("unavailable-taste-seed"));
@@ -287,16 +294,17 @@ private slots:
         const QJsonObject state{{QStringLiteral("active"), true}, {QStringLiteral("kind"), QStringLiteral("taste")},
             {QStringLiteral("tasteSeed"), seed}};
         {
-            SettingsStore saved(QDir(m_root->path()).filePath(QStringLiteral("state/state.sqlite")));
+            SettingsStore saved(QDir(m_root->path()).filePath(QStringLiteral("state/state.sqlite")).toStdString());
             QVERIFY(saved.isOpen());
-            QVERIFY(saved.setSetting(QStringLiteral("radio.session.state"),
-                                     QString::fromUtf8(QJsonDocument(state).toJson())));
+            const QByteArray docBytes = QJsonDocument(state).toJson();
+            QVERIFY(saved.setSetting("radio.session.state",
+                                     std::string(docBytes.constData(), static_cast<std::size_t>(docBytes.size()))));
             QVERIFY(RuntimeFixture::flushSettings(saved));
         }
         RuntimeFixture runtime([] { return new FakePlayback; });
         QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
         AppCore &core = runtime.core();
-        QTRY_VERIFY_WITH_TIMEOUT(core.settings()->setting(QStringLiteral("radio.session.state")).isEmpty(), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(core.settings()->setting("radio.session.state").empty(), 10000);
         QVERIFY(!core.player()->radioActive());
         QVERIFY(core.activeTasteSeedName().isEmpty());
     }

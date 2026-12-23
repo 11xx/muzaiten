@@ -23,18 +23,13 @@ using muzaiten::native::EventLoop;
 using muzaiten::native::Json;
 using muzaiten::native::ProcessSpec;
 
-std::string toStdString(const QString &s)
+std::string compactProcessError(std::string value)
 {
-    const QByteArray utf8 = s.toUtf8();
-    return std::string(utf8.constData(), static_cast<std::size_t>(utf8.size()));
-}
-
-QString compactProcessError(QString value)
-{
-    value.replace(QLatin1Char('\n'), QLatin1Char(' '));
-    value.replace(QLatin1Char('\r'), QLatin1Char(' '));
+    for (char &ch : value) {
+        if (ch == '\n' || ch == '\r') ch = ' ';
+    }
     if (value.size() > 500) {
-        value = value.left(500).trimmed() + QStringLiteral("...");
+        value = muzaiten::native::trimUnicode(value.substr(0, 500)) + "...";
     }
     return value;
 }
@@ -75,11 +70,11 @@ std::string findMuzaitenExecutable()
     return findExecutableOnPath("muzaiten");
 }
 
-QVector<float> normalizedVector(const QVector<float> &values, QString *error)
+std::vector<float> normalizedVector(const std::vector<float> &values, std::string *error)
 {
-    if (values.isEmpty()) {
+    if (values.empty()) {
         if (error != nullptr) {
-            *error = QStringLiteral("embedding vector is empty");
+            *error = "embedding vector is empty";
         }
         return {};
     }
@@ -88,7 +83,7 @@ QVector<float> normalizedVector(const QVector<float> &values, QString *error)
     for (float value : values) {
         if (!std::isfinite(value)) {
             if (error != nullptr) {
-                *error = QStringLiteral("embedding vector contains a non-finite value");
+                *error = "embedding vector contains a non-finite value";
             }
             return {};
         }
@@ -96,13 +91,13 @@ QVector<float> normalizedVector(const QVector<float> &values, QString *error)
     }
     if (!(normSquared > 0.0) || !std::isfinite(normSquared)) {
         if (error != nullptr) {
-            *error = QStringLiteral("embedding vector must have a finite non-zero norm");
+            *error = "embedding vector must have a finite non-zero norm";
         }
         return {};
     }
 
     const double scale = 1.0 / std::sqrt(normSquared);
-    QVector<float> normalized;
+    std::vector<float> normalized;
     normalized.reserve(values.size());
     for (float value : values) {
         normalized.push_back(static_cast<float>(static_cast<double>(value) * scale));
@@ -110,22 +105,22 @@ QVector<float> normalizedVector(const QVector<float> &values, QString *error)
     return normalized;
 }
 
-QVector<float> vectorFromJsonArray(const Json &array, QString *error)
+std::vector<float> vectorFromJsonArray(const Json &array, std::string *error)
 {
-    QVector<float> raw;
-    raw.reserve(static_cast<qsizetype>(array.size()));
+    std::vector<float> raw;
+    raw.reserve(array.size());
     for (std::size_t i = 0; i < array.size(); ++i) {
         const Json &value = array[i];
         if (!value.is_number()) {
             if (error != nullptr) {
-                *error = QStringLiteral("embedding vector entry %1 is not numeric").arg(static_cast<qsizetype>(i));
+                *error = "embedding vector entry " + std::to_string(i) + " is not numeric";
             }
             return {};
         }
         const double number = value.get<double>();
         if (!std::isfinite(number)) {
             if (error != nullptr) {
-                *error = QStringLiteral("embedding vector entry %1 is not finite").arg(static_cast<qsizetype>(i));
+                *error = "embedding vector entry " + std::to_string(i) + " is not finite";
             }
             return {};
         }
@@ -136,14 +131,12 @@ QVector<float> vectorFromJsonArray(const Json &array, QString *error)
 
 } // namespace
 
-QVector<float> parseVectorJson(const QByteArray &json, QString *error)
+std::vector<float> parseVectorJson(std::string_view json, std::string *error)
 {
-    auto parsed = muzaiten::native::parseJson(
-        std::string_view(json.constData(), static_cast<std::size_t>(json.size())));
+    auto parsed = muzaiten::native::parseJson(json);
     if (!parsed) {
         if (error != nullptr) {
-            *error = QStringLiteral("could not parse query embedding JSON: %1")
-                         .arg(QString::fromUtf8(parsed.error().data(), static_cast<qsizetype>(parsed.error().size())));
+            *error = "could not parse query embedding JSON: " + parsed.error();
         }
         return {};
     }
@@ -153,7 +146,7 @@ QVector<float> parseVectorJson(const QByteArray &json, QString *error)
     }
     if (!parsed->is_object()) {
         if (error != nullptr) {
-            *error = QStringLiteral("query embedding JSON must be an array or object");
+            *error = "query embedding JSON must be an array or object";
         }
         return {};
     }
@@ -164,24 +157,24 @@ QVector<float> parseVectorJson(const QByteArray &json, QString *error)
     }
     if (vectorValue == nullptr) {
         if (error != nullptr) {
-            *error = QStringLiteral("query embedding JSON object must contain a vector array");
+            *error = "query embedding JSON object must contain a vector array";
         }
         return {};
     }
     return vectorFromJsonArray(*vectorValue, error);
 }
 
-Result viaFeatures(const QString &text, const StoreFile &settings, const QString &featuresPath,
+Result viaFeatures(const std::string &text, const StoreFile &settings, const std::string &featuresPath,
                    int timeoutMs, const std::function<bool()> &canceled)
 {
     Result result;
     if (canceled && canceled()) {
-        result.error = QStringLiteral("semantic search canceled");
+        result.error = "semantic search canceled";
         return result;
     }
     const std::string executable = findMuzaitenExecutable();
     if (executable.empty()) {
-        result.error = QStringLiteral("semantic search requires muzaiten features");
+        result.error = "semantic search requires muzaiten features";
         return result;
     }
 
@@ -201,12 +194,12 @@ Result viaFeatures(const QString &text, const StoreFile &settings, const QString
     spec.args = {
         "features",
         "query",
-        toStdString(text),
+        text,
         "--json",
         "--state",
         settings.path(),
         "--features",
-        toStdString(featuresPath),
+        featuresPath,
     };
 
     AsyncProcess::Callbacks callbacks;
@@ -231,7 +224,7 @@ Result viaFeatures(const QString &text, const StoreFile &settings, const QString
 
     auto started = AsyncProcess::start(loop, spec, std::move(callbacks));
     if (!started) {
-        result.error = QStringLiteral("semantic search could not start muzaiten features");
+        result.error = "semantic search could not start muzaiten features";
         return result;
     }
     std::unique_ptr<AsyncProcess> proc = std::move(*started);
@@ -264,29 +257,27 @@ Result viaFeatures(const QString &text, const StoreFile &settings, const QString
 
     if (wasCanceled || timedOut) {
         result.error = wasCanceled
-            ? QStringLiteral("semantic search canceled")
-            : QStringLiteral("semantic search query through muzaiten features timed out");
+            ? "semantic search canceled"
+            : "semantic search query through muzaiten features timed out";
         return result;
     }
 
     if (childTermSignal != 0 || childExitCode != 0) {
-        QString detail = QString::fromUtf8(stderrBuf.data(), static_cast<qsizetype>(stderrBuf.size())).trimmed();
-        if (detail.isEmpty()) {
-            detail = QStringLiteral("query failed");
+        std::string detail = muzaiten::native::trimUnicode(stderrBuf);
+        if (detail.empty()) {
+            detail = "query failed";
         }
-        result.error = QStringLiteral("semantic search requires a ready CLAP provider: %1")
-                           .arg(compactProcessError(detail));
+        result.error = "semantic search requires a ready CLAP provider: " + compactProcessError(std::move(detail));
         return result;
     }
 
-    const QByteArray outputBytes(output.data(), static_cast<qsizetype>(output.size()));
-    QString parseError;
+    std::string parseError;
     if (auto parsed = muzaiten::native::parseJson(output); parsed && parsed->is_object()) {
         result.metadata = std::move(*parsed);
     }
-    result.vector = parseVectorJson(outputBytes, &parseError);
-    if (result.vector.isEmpty()) {
-        result.error = QStringLiteral("semantic search requires a ready CLAP provider: %1").arg(parseError);
+    result.vector = parseVectorJson(output, &parseError);
+    if (result.vector.empty()) {
+        result.error = "semantic search requires a ready CLAP provider: " + parseError;
     }
     return result;
 }

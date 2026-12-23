@@ -9,6 +9,7 @@
 #include "core/TimingHistory.h"
 #include "playback/OutputEndpointMonitor.h"
 #include "player/PlayerCore.h"
+#include "runtime/JsonQt.h"
 
 #include <QDataStream>
 #include <QElapsedTimer>
@@ -124,11 +125,11 @@ private:
 
 class DelayedServiceResolver final : public MediaResolver {
 public:
-    QString original, replacement;
+    std::string original, replacement;
     bool grantLease = false;
-    QString connectionId;
+    std::string connectionId;
     StreamRepresentation representation;
-    qint64 now = 1000;
+    std::int64_t now = 1000;
     int resolutions = 0;
     QList<PlaybackSessionEvent> admissions;
     std::function<void()> replace;
@@ -140,12 +141,12 @@ public:
         const auto id = static_cast<Async::RequestId>(++resolutions);
         PlayableSource source;
         source.url = purpose == ResolvePurpose::Revalidate ? replacement : original;
-        source.extensionId = QStringLiteral("example.native");
+        source.extensionId = "example.native";
         source.connectionId = connectionId;
         source.expiresAtMs = now + 60000;
         source.representation = representation;
         if (grantLease) {
-            source.lease = {source.extensionId, QString::number(id), track.queueOccurrenceId,
+            source.lease = {source.extensionId, std::to_string(id), track.queueOccurrenceId,
                 connectionId, 0, 1, source.expiresAtMs};
         }
         auto resolved = [id, source, done = std::move(done)] {
@@ -200,7 +201,7 @@ private slots:
         backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
         backend.setContinuationStallTimeoutMs(350);
         backend.setTimingAttempt(attempt);
-        backend.setSourceIdentity(MediaRef{QStringLiteral("example.drip"), QStringLiteral("song")}.toUri().toStdString(),
+        backend.setSourceIdentity(MediaRef{"example.drip", "song"}.toUri(),
                                   url.toStdString());
         backend.play(url.toStdString());
         QTRY_VERIFY(server.hasPendingConnections());
@@ -234,8 +235,8 @@ private slots:
         QVERIFY(server.listen());
         DelayedServiceResolver resolver;
         resolver.grantLease = true;
-        resolver.connectionId = QStringLiteral("fixture-account");
-        resolver.original = QStringLiteral("http://127.0.0.1:%1/audio").arg(server.serverPort());
+        resolver.connectionId = "fixture-account";
+        resolver.original = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/audio";
         auto *backend = new GStreamerPlaybackBackend;
         PlayerCore player(backend);
         player.setClock([&] { return resolver.now; });
@@ -243,7 +244,7 @@ private slots:
         muzaiten::test::NativeSignalSpy reports(player.playbackSessionEvent);
         muzaiten::test::NativeSignalSpy skipped(player.trackStartSkipped);
         Track track;
-        track.path = MediaRef{QStringLiteral("example.native"), QStringLiteral("item")}.toUri();
+        track.path = MediaRef{"example.native", "item"}.toUri();
         player.resetQueue({track});
         player.playAt(0);
         QTRY_VERIFY(server.hasPendingConnections());
@@ -258,7 +259,7 @@ private slots:
         QTRY_COMPARE(backend->state(), PlaybackBackend::State::Paused);
         QVERIFY(!backend->hasSource());
         QVERIFY(!backend->m_pollTimer.isActive());
-        QCOMPARE(player.playbackStallReason(), QStringLiteral("Playback timed out waiting for audio"));
+        QCOMPARE(player.playbackStallReason(), std::string("Playback timed out waiting for audio"));
         QCOMPARE(player.queueIndex(), 0);
         QCOMPARE(skipped.size(), 0);
         QCOMPARE(std::ranges::count_if(reports, [](const auto &args) {
@@ -266,23 +267,24 @@ private slots:
         }), 1);
         const auto terminal = qvariant_cast<PlaybackSessionEvent>(reports.last().at(0));
         QCOMPARE(terminal.endReason, PlaybackSessionEvent::EndReason::Error);
-        QCOMPARE(terminal.error, QStringLiteral("stream_start_timeout"));
+        QCOMPARE(terminal.error, std::string("stream_start_timeout"));
         const auto reason = player.playbackStallReason();
-        resolver.invalidate(QStringLiteral("other.extension"), {}, {}, QStringLiteral("extension_disabled"));
-        resolver.invalidate(QStringLiteral("example.native"), QStringLiteral("other-account"), {},
-                            QStringLiteral("signed_out"));
+        resolver.invalidate("other.extension", {}, {}, "extension_disabled");
+        resolver.invalidate("example.native", "other-account", {},
+                            "signed_out");
         QCOMPARE(player.playbackStallReason(), reason);
         player.resumeCurrentAfterOutputSwitch(0, 0, true);
         QCOMPARE(resolver.resolutions, 1);
 
         QTemporaryDir dir;
-        resolver.original = fileUrl(dir.filePath(QStringLiteral("retry.wav")));
-        QVERIFY(writeToneWav(QUrl(resolver.original).toLocalFile(), 440.0, 2000));
+        const QString retryPath = dir.filePath(QStringLiteral("retry.wav"));
+        resolver.original = fileUrlStd(retryPath);
+        QVERIFY(writeToneWav(retryPath, 440.0, 2000));
         player.play();
         QTRY_VERIFY(backend->position() > 0);
         QCOMPARE(player.queueIndex(), 0);
         QCOMPARE(resolver.resolutions, 2);
-        QVERIFY(player.playbackStallReason().isEmpty());
+        QVERIFY(player.playbackStallReason().empty());
     }
 
     void openDeadlineChecksPipelineWhenBusNotificationsAreMissing()
@@ -292,7 +294,7 @@ private slots:
         QVERIFY(writeToneWav(QUrl(url).toLocalFile(), 440.0, 4000));
         GStreamerPlaybackBackend backend;
         backend.setServiceSourceCheck([](const std::string &) { return true; });
-        backend.setSourceIdentity(MediaRef{QStringLiteral("example.native"), QStringLiteral("item")}.toUri().toStdString(),
+        backend.setSourceIdentity(MediaRef{"example.native", "item"}.toUri(),
                                   url.toStdString());
         backend.play(url.toStdString());
         backend.m_pollTimer.stop();
@@ -323,8 +325,9 @@ private slots:
         QTemporaryDir dir;
         DelayedServiceResolver resolver;
         resolver.grantLease = true;
-        resolver.original = fileUrl(dir.filePath(QStringLiteral("audio.wav")));
-        QVERIFY(writeToneWav(QUrl(resolver.original).toLocalFile(), 440.0, 30000));
+        const QString audioPath = dir.filePath(QStringLiteral("audio.wav"));
+        resolver.original = fileUrlStd(audioPath);
+        QVERIFY(writeToneWav(audioPath, 440.0, 30000));
         auto *backend = new GStreamerPlaybackBackend;
         PlaybackProfile profile;
         profile.releaseSinkOnPause = false;
@@ -333,7 +336,7 @@ private slots:
         player.setClock([&] { return resolver.now; });
         player.setMediaResolver(&resolver);
         Track track;
-        track.path = MediaRef{QStringLiteral("example.native"), QStringLiteral("item")}.toUri();
+        track.path = MediaRef{"example.native", "item"}.toUri();
         player.resetQueue({track});
         player.playAt(0);
         QTRY_VERIFY(backend->position() >= 300);
@@ -354,7 +357,7 @@ private slots:
         QCOMPARE(player.activeSource().lease, lease);
         QCOMPARE(resolver.resolutions, 1);
         QVERIFY(backend->hasSource());
-        QVERIFY(player.playbackStallReason().isEmpty());
+        QVERIFY(player.playbackStallReason().empty());
         QCOMPARE(backend->state(), paused ? PlaybackBackend::State::Paused : PlaybackBackend::State::Playing);
         if (paused) QVERIFY(std::abs(backend->position() - held) < 250);
         else QVERIFY(backend->position() >= held + 7500);
@@ -382,8 +385,8 @@ private slots:
         QVERIFY(server.listen());
         DelayedServiceResolver resolver;
         resolver.grantLease = true;
-        resolver.connectionId = QStringLiteral("fixture-account");
-        resolver.original = QStringLiteral("http://127.0.0.1:%1/audio").arg(server.serverPort());
+        resolver.connectionId = "fixture-account";
+        resolver.original = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/audio";
         resolver.representation = {StreamRepresentation::Mode::Ranged, wavBytes.size(),
                                    "\"range-v1\"", {}};
         auto *backend = new GStreamerPlaybackBackend;
@@ -398,7 +401,7 @@ private slots:
         muzaiten::test::NativeSignalSpy reports(player.playbackSessionEvent);
         muzaiten::test::NativeSignalSpy skipped(player.trackStartSkipped);
         Track track;
-        track.path = MediaRef{QStringLiteral("example.native"), QStringLiteral("item")}.toUri();
+        track.path = MediaRef{"example.native", "item"}.toUri();
         player.resetQueue({track});
         player.playAt(0);
         QTRY_VERIFY(backend->position() >= 300);
@@ -416,17 +419,17 @@ private slots:
             QVERIFY(elapsed.elapsed() >= 10000);
             QCOMPARE(backend->state(), PlaybackBackend::State::Paused);
             QCOMPARE(backend->position(), 15000);
-            QCOMPARE(player.playbackStallReason(), QStringLiteral("Playback timed out after audio stopped"));
+            QCOMPARE(player.playbackStallReason(), std::string("Playback timed out after audio stopped"));
             muzaiten::test::NativeSignalSpy changed(player.playbackStallChanged);
-            resolver.invalidate(QStringLiteral("example.native"), QStringLiteral("fixture-account"), {},
-                                QStringLiteral("signed_out"));
-            QVERIFY(player.playbackStallReason().isEmpty());
+            resolver.invalidate("example.native", "fixture-account", {},
+                                "signed_out");
+            QVERIFY(player.playbackStallReason().empty());
             QCOMPARE(changed.count(), 1);
         } else {
             QVERIFY(QTest::qWaitFor([&] { return backend->position() > 15200; }, seekDelayMs + 2500));
             QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
             QCOMPARE(player.currentPlaybackSessionId(), session);
-            QVERIFY(player.playbackStallReason().isEmpty());
+            QVERIFY(player.playbackStallReason().empty());
         }
         QCOMPARE(std::ranges::count_if(states, [](const auto &args) {
             return qvariant_cast<PlaybackBackend::State>(args.front()) == PlaybackBackend::State::Paused;
@@ -440,7 +443,7 @@ private slots:
             if (event.kind != PlaybackSessionEvent::Kind::Ended) continue;
             ++ended;
             QCOMPARE(event.sessionId, session);
-            QCOMPARE(event.error, QStringLiteral("stream_stalled"));
+            QCOMPARE(event.error, std::string("stream_stalled"));
             QCOMPARE(event.endReason, PlaybackSessionEvent::EndReason::Error);
         }
         QCOMPARE(ended, seekDelayMs < 0 ? 1 : 0);
@@ -451,26 +454,27 @@ private slots:
         QTemporaryDir dir;
         DelayedServiceResolver resolver;
         resolver.grantLease = true;
-        resolver.original = fileUrl(dir.filePath(QStringLiteral("audio.wav")));
-        QVERIFY(writeToneWav(QUrl(resolver.original).toLocalFile(), 440.0, 4000));
+        const QString audioPath = dir.filePath(QStringLiteral("audio.wav"));
+        resolver.original = fileUrlStd(audioPath);
+        QVERIFY(writeToneWav(audioPath, 440.0, 4000));
         auto *backend = new GStreamerPlaybackBackend;
         PlayerCore player(backend);
         player.setClock([&] { return resolver.now; });
         player.setMediaResolver(&resolver);
         Track track;
-        track.path = MediaRef{QStringLiteral("example.native"), QStringLiteral("item")}.toUri();
+        track.path = MediaRef{"example.native", "item"}.toUri();
         player.resetQueue({track, track});
         player.playAt(0);
         QTRY_VERIFY(backend->position() > 0);
         const auto second = player.queue().at(1).queueOccurrenceId;
         player.playbackSessionEvent.connect([&](const PlaybackSessionEvent &event) {
-            if (event.kind == PlaybackSessionEvent::Kind::Ended && event.error == QStringLiteral("stream_stalled"))
+            if (event.kind == PlaybackSessionEvent::Kind::Ended && event.error == "stream_stalled")
                 player.playAt(1);
         });
         backend->failServiceDelivery(true);
         QCOMPARE(player.queueIndex(), 1);
         QCOMPARE(player.activeSource().lease.occurrenceId, second);
-        QVERIFY(player.playbackStallReason().isEmpty());
+        QVERIFY(player.playbackStallReason().empty());
         QTRY_VERIFY(backend->position() > 0);
     }
 
@@ -490,13 +494,15 @@ private slots:
         QTemporaryDir dir;
         DelayedServiceResolver resolver;
         resolver.grantLease = grantLease;
-        resolver.original = fileUrl(dir.filePath(QStringLiteral("first.wav")));
-        resolver.replacement = fileUrl(dir.filePath(QStringLiteral("replacement.wav")));
-        QVERIFY(writeToneWav(QUrl(resolver.original).toLocalFile(), 440.0, 8000));
-        QVERIFY(writeToneWav(QUrl(resolver.replacement).toLocalFile(), 660.0, 8000));
+        const QString firstPath = dir.filePath(QStringLiteral("first.wav"));
+        const QString replPath = dir.filePath(QStringLiteral("replacement.wav"));
+        resolver.original = fileUrlStd(firstPath);
+        resolver.replacement = fileUrlStd(replPath);
+        QVERIFY(writeToneWav(firstPath, 440.0, 8000));
+        QVERIFY(writeToneWav(replPath, 660.0, 8000));
         struct Opens {
             QMutex mutex;
-            QList<QString> urls;
+            QList<std::string> urls;
         } opens;
         auto *backend = new GStreamerPlaybackBackend;
         QList<std::pair<GstElement *, gulong>> observedPipelines;
@@ -510,7 +516,7 @@ private slots:
                     if (!GST_IS_URI_HANDLER(source)) return;
                     const auto uri = gst_uri_handler_get_uri(GST_URI_HANDLER(source));
                     const QMutexLocker lock(&seen.mutex);
-                    seen.urls.append(QString::fromUtf8(uri));
+                    seen.urls.append(std::string(uri));
                     g_free(uri);
                 }), &opens);
             observedPipelines.append({pipeline, handler});
@@ -533,7 +539,7 @@ private slots:
         muzaiten::test::NativeSignalSpy reports(player.playbackSessionEvent);
         muzaiten::test::NativeSignalSpy errors(backend->errorOccurred);
         Track track;
-        track.path = MediaRef{QStringLiteral("example.native"), QStringLiteral("item")}.toUri();
+        track.path = MediaRef{"example.native", "item"}.toUri();
         player.resetQueue({track});
         player.playAt(0);
         QTRY_COMPARE(backend->state(), PlaybackBackend::State::Playing);
@@ -1757,7 +1763,7 @@ private slots:
         auto *backend = new GStreamerPlaybackBackend;
         PlayerCore player(backend);
         Track first;
-        first.path = firstPath;
+        first.path = firstPath.toStdString();
         player.resetQueue({first});
         muzaiten::test::NativeSignalSpy errors(backend->errorOccurred);
         bool suppressionArmed = false;
@@ -1768,16 +1774,16 @@ private slots:
                 backend->setGaplessStopPending(true);
             }
         });
-        QStringList finishedTracks;
+        std::vector<std::string> finishedTracks;
         player.trackFinished.connect([&](const Track &track) { finishedTracks.push_back(track.path); });
 
         player.playAt(0);
         backend->prepareNext(fileUrlStd(secondPath));
 
         QTRY_VERIFY_WITH_TIMEOUT(suppressionArmed, 5000);
-        QTRY_VERIFY_WITH_TIMEOUT(!finishedTracks.isEmpty(), 8000);
-        QCOMPARE(finishedTracks, QStringList({firstPath}));
-        QCOMPARE(player.currentTrack().path, firstPath);
+        QTRY_VERIFY_WITH_TIMEOUT(!finishedTracks.empty(), 8000);
+        QCOMPARE(finishedTracks, std::vector<std::string>{firstPath.toStdString()});
+        QCOMPARE(player.currentTrack().path, firstPath.toStdString());
         QCOMPARE(backend->state(), PlaybackBackend::State::Stopped);
         QCOMPARE(errors.count(), 0);
     }
@@ -1884,7 +1890,7 @@ private slots:
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
 
-        QVector<Track> tracks;
+        std::vector<Track> tracks;
         // Keep the middle tone above GStreamer playbin's ~2 s decode buffer so
         // its about-to-finish handoff fires after it becomes audible, while
         // keeping the opening and closing tones short.
@@ -1894,18 +1900,19 @@ private slots:
                  std::tuple{QStringLiteral("queue-three.wav"), 880.0, 300},
              }) {
             Track track;
-            track.path = dir.filePath(name);
-            track.title = name;
-            QVERIFY(writeToneWav(track.path, frequency, durationMs));
+            const QString pathQ = dir.filePath(name);
+            track.path = pathQ.toStdString();
+            track.title = name.toStdString();
+            QVERIFY(writeToneWav(pathQ, frequency, durationMs));
             tracks.push_back(track);
         }
 
         auto *backend = new GStreamerPlaybackBackend;
         PlayerCore player(backend);
         player.resetQueue(tracks);
-        QStringList presented;
+        std::vector<std::string> presented;
         QVector<qint64> positionsAtPresentation;
-        QStringList finished;
+        std::vector<std::string> finished;
         player.currentTrackChanged.connect([&](const Track &track, bool) {
                     presented.push_back(track.path);
                     positionsAtPresentation.push_back(backend->position());
@@ -1916,9 +1923,9 @@ private slots:
 
         QTRY_COMPARE_WITH_TIMEOUT(player.queueIndex(), 2, 8000);
         QTRY_COMPARE_WITH_TIMEOUT(backend->state(), PlaybackBackend::State::Stopped, 5000);
-        QCOMPARE(presented, QStringList({tracks.at(0).path, tracks.at(1).path, tracks.at(2).path}));
+        QCOMPARE(presented, (std::vector<std::string>{tracks.at(0).path, tracks.at(1).path, tracks.at(2).path}));
         QCOMPARE(positionsAtPresentation, QVector<qint64>({0, 0, 0}));
-        QCOMPARE(finished, QStringList({tracks.at(0).path, tracks.at(1).path, tracks.at(2).path}));
+        QCOMPARE(finished, (std::vector<std::string>{tracks.at(0).path, tracks.at(1).path, tracks.at(2).path}));
     }
 
     void playNextDuringArmedHandoffChangesTheAudibleSuccessor()
@@ -1928,9 +1935,10 @@ private slots:
 
         const auto makeTrack = [&](const QString &name, double frequency) {
             Track track;
-            track.path = dir.filePath(name);
-            track.title = name;
-            if (!writeToneWav(track.path, frequency, 2500)) {
+            const QString pathQ = dir.filePath(name);
+            track.path = pathQ.toStdString();
+            track.title = name.toStdString();
+            if (!writeToneWav(pathQ, frequency, 2500)) {
                 track.path.clear();
             }
             return track;
@@ -1939,26 +1947,26 @@ private slots:
         const Track originalNext = makeTrack(QStringLiteral("mutate-two.wav"), 660.0);
         const Track last = makeTrack(QStringLiteral("mutate-three.wav"), 880.0);
         const Track playNext = makeTrack(QStringLiteral("mutate-inserted.wav"), 550.0);
-        QVERIFY(!first.path.isEmpty());
-        QVERIFY(!originalNext.path.isEmpty());
-        QVERIFY(!last.path.isEmpty());
-        QVERIFY(!playNext.path.isEmpty());
+        QVERIFY(!first.path.empty());
+        QVERIFY(!originalNext.path.empty());
+        QVERIFY(!last.path.empty());
+        QVERIFY(!playNext.path.empty());
 
         auto *backend = new GStreamerPlaybackBackend;
         PlayerCore player(backend);
         player.resetQueue({first, originalNext, last});
         muzaiten::test::NativeSignalSpy needNext(backend->aboutToNeedNext);
-        QStringList presented;
+        std::vector<std::string> presented;
         player.currentTrackChanged.connect([&](const Track &track, bool) { presented.push_back(track.path); });
         player.playAt(0);
         QTRY_VERIFY_WITH_TIMEOUT(needNext.count() >= 1, 3000);
 
         player.playTracksNext({playNext});
 
-        QTRY_COMPARE_WITH_TIMEOUT(presented.size(), 4, 14000);
+        QTRY_COMPARE_WITH_TIMEOUT(presented.size(), std::size_t{4}, 14000);
         QTRY_COMPARE_WITH_TIMEOUT(backend->state(), PlaybackBackend::State::Stopped, 5000);
         QCOMPARE(presented,
-                 QStringList({first.path, playNext.path, originalNext.path, last.path}));
+                 (std::vector<std::string>{first.path, playNext.path, originalNext.path, last.path}));
     }
 
     void hostStreamFetcherContract()
@@ -2008,7 +2016,7 @@ private slots:
             const std::string url = QStringLiteral("http://127.0.0.1:%1/short").arg(server.serverPort()).toStdString();
             const auto attempt = PlaybackTiming::request();
             backend.setTimingAttempt(attempt);
-            backend.setSourceIdentity(MediaRef{QStringLiteral("example.host"), QStringLiteral("short")}.toUri().toStdString(), url);
+            backend.setSourceIdentity(MediaRef{"example.host", "short"}.toUri(), url);
             muzaiten::test::NativeSignalSpy finished(backend.finished);
             backend.play(url);
             QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 5000);
@@ -2065,26 +2073,24 @@ private slots:
             struct SeqResolver final : MediaResolver {
                 quint16 port = 0;
                 int resolutions = 0;
-                QStringList releasedLeases;
+                std::vector<std::string> releasedLeases;
                 Async::RequestId resolve(const Track &track, ResolvePurpose purpose, Done done) override
                 {
                     const auto id = static_cast<Async::RequestId>(++resolutions);
                     PlayableSource source;
-                    source.url = QString(QStringLiteral("http://127.0.0.1:%1/%2")
-                                          .arg(port)
-                                          .arg(purpose == ResolvePurpose::Revalidate ? QStringLiteral("seq-2")
-                                                                                     : QStringLiteral("seq-1")));
-                    source.deliveryKind = QStringLiteral("loopback-gateway");
-                    source.extensionId = QStringLiteral("example.seq");
+                    source.url = "http://127.0.0.1:" + std::to_string(port) + "/"
+                                 + (purpose == ResolvePurpose::Revalidate ? "seq-2" : "seq-1");
+                    source.deliveryKind = "loopback-gateway";
+                    source.extensionId = "example.seq";
                     source.expiresAtMs = QDateTime::currentMSecsSinceEpoch() + 60000;
                     source.representation.mode = StreamRepresentation::Mode::Sequential;
-                    source.lease = {source.extensionId, QStringLiteral("lease-%1").arg(id),
+                    source.lease = {source.extensionId, "lease-" + std::to_string(id),
                                     track.queueOccurrenceId, {}, 0, 1, source.expiresAtMs};
                     done({id, 0, Async::Status::Ok, source, {}});
                     return id;
                 }
                 void cancel(Async::RequestId) override {}
-                void releaseLease(const MediaLease &lease) override { releasedLeases.append(lease.leaseId); }
+                void releaseLease(const MediaLease &lease) override { releasedLeases.push_back(lease.leaseId); }
             } resolver;
             resolver.port = server.serverPort();
 
@@ -2092,14 +2098,14 @@ private slots:
             PlayerCore player(backend);
             player.setMediaResolver(&resolver);
             Track track;
-            track.path = MediaRef{QStringLiteral("example.seq"), QStringLiteral("track")}.toUri();
+            track.path = MediaRef{"example.seq", "track"}.toUri();
             player.resetQueue({track});
             player.playAt(0);
             QTRY_VERIFY_WITH_TIMEOUT(backend->position() >= 200, 4000);
             player.seekTo(12000);
             QTRY_COMPARE_WITH_TIMEOUT(resolver.resolutions, 2, 4000);
             QTRY_VERIFY_WITH_TIMEOUT(backend->position() >= 12100, 5000);
-            QVERIFY(resolver.releasedLeases.contains(QStringLiteral("lease-1")));
+            QVERIFY(std::ranges::contains(resolver.releasedLeases, std::string("lease-1")));
             for (const QByteArray &req : requests) {
                 QVERIFY(!req.toLower().contains("\nrange:"));
             }
@@ -2173,17 +2179,15 @@ private slots:
                     const auto id = static_cast<Async::RequestId>(++resolutions);
                     const bool revalidated = purpose == ResolvePurpose::Revalidate;
                     PlayableSource source;
-                    source.url = QString(QStringLiteral("http://127.0.0.1:%1/%2")
-                                          .arg(port)
-                                          .arg(revalidated ? QStringLiteral("ranged-v2")
-                                                           : QStringLiteral("ranged-v1")));
-                    source.deliveryKind = QStringLiteral("loopback-gateway");
-                    source.extensionId = QStringLiteral("example.ranged");
+                    source.url = "http://127.0.0.1:" + std::to_string(port) + "/"
+                                 + (revalidated ? "ranged-v2" : "ranged-v1");
+                    source.deliveryKind = "loopback-gateway";
+                    source.extensionId = "example.ranged";
                     source.expiresAtMs = QDateTime::currentMSecsSinceEpoch() + 60000;
                     source.representation.mode = StreamRepresentation::Mode::Ranged;
                     source.representation.contentLength = total;
                     source.representation.etag = revalidated ? "\"v2\"" : "\"v1\"";
-                    source.lease = {source.extensionId, QStringLiteral("lease-%1").arg(id),
+                    source.lease = {source.extensionId, "lease-" + std::to_string(id),
                                     track.queueOccurrenceId, {}, 0, 1, source.expiresAtMs};
                     done({id, 0, Async::Status::Ok, source, {}});
                     return id;
@@ -2197,7 +2201,7 @@ private slots:
             PlayerCore player(backend);
             player.setMediaResolver(&resolver);
             Track track;
-            track.path = MediaRef{QStringLiteral("example.ranged"), QStringLiteral("track")}.toUri();
+            track.path = MediaRef{"example.ranged", "track"}.toUri();
             player.resetQueue({track});
             player.playAt(0);
             QTRY_VERIFY_WITH_TIMEOUT(backend->position() >= 200, 4000);
@@ -2305,7 +2309,7 @@ private slots:
         QVERIFY(extWavFile.open(QIODevice::ReadOnly));
         const QByteArray extWav = extWavFile.readAll();
 
-        const auto eventsFor = [](const QVector<PlaybackSessionEvent> &all, const QString &trackPath) {
+        const auto eventsFor = [](const QVector<PlaybackSessionEvent> &all, const std::string &trackPath) {
             QVector<PlaybackSessionEvent> filtered;
             for (const auto &ev : all) {
                 if (ev.trackPath == trackPath) filtered.push_back(ev);
@@ -2344,12 +2348,12 @@ private slots:
                 {
                     const auto id = static_cast<Async::RequestId>(++resolutions);
                     PlayableSource source;
-                    source.url = QStringLiteral("http://127.0.0.1:%1/ext-first").arg(port);
-                    source.deliveryKind = QStringLiteral("loopback-gateway");
-                    source.extensionId = QStringLiteral("example.gapless");
+                    source.url = "http://127.0.0.1:" + std::to_string(port) + "/ext-first";
+                    source.deliveryKind = "loopback-gateway";
+                    source.extensionId = "example.gapless";
                     source.expiresAtMs = QDateTime::currentMSecsSinceEpoch() + 60000;
                     source.representation.mode = StreamRepresentation::Mode::Sequential;
-                    source.lease = {source.extensionId, QStringLiteral("lease-%1").arg(id),
+                    source.lease = {source.extensionId, "lease-" + std::to_string(id),
                                     track.queueOccurrenceId, {}, 0, 1, source.expiresAtMs};
                     done({id, 0, Async::Status::Ok, source, {}});
                     return id;
@@ -2369,11 +2373,11 @@ private slots:
             backend->preparedTrackStarted.connect([&]() { positionAtAdvance = backend->position(); });
 
             Track first;
-            first.path = MediaRef{QStringLiteral("example.gapless"), QStringLiteral("first")}.toUri();
-            first.title = QStringLiteral("ext-first");
+            first.path = MediaRef{"example.gapless", "first"}.toUri();
+            first.title = "ext-first";
             Track second;
-            second.path = localSecondPath;
-            second.title = QStringLiteral("local-second");
+            second.path = localSecondPath.toStdString();
+            second.title = "local-second";
             player.resetQueue({first, second});
             player.playAt(0);
 
@@ -2417,11 +2421,11 @@ private slots:
             backend->preparedTrackStarted.connect([&]() { positionAtAdvance = backend->position(); });
 
             Track first;
-            first.path = localFirstPath;
-            first.title = QStringLiteral("local-first");
+            first.path = localFirstPath.toStdString();
+            first.title = "local-first";
             Track second;
-            second.path = localSecondPath;
-            second.title = QStringLiteral("local-second");
+            second.path = localSecondPath.toStdString();
+            second.title = "local-second";
             player.resetQueue({first, second});
             player.playAt(0);
 
@@ -2467,11 +2471,11 @@ private slots:
             muzaiten::test::NativeSignalSpy errors(backend->errorOccurred);
 
             Track first;
-            first.path = seekFirstPath;
-            first.title = QStringLiteral("seek-first");
+            first.path = seekFirstPath.toStdString();
+            first.title = "seek-first";
             Track second;
-            second.path = seekSecondPath;
-            second.title = QStringLiteral("seek-second");
+            second.path = seekSecondPath.toStdString();
+            second.title = "seek-second";
             player.resetQueue({first, second});
             player.playAt(0);
 

@@ -1,6 +1,6 @@
 #include "runtime/ObservedPlaylists.h"
 
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "domain/CoreSql.h"
 #include "extensions/ExtensionTypes.h"
 #include "musicdata/DocumentReader.h"
@@ -727,13 +727,13 @@ Object ObservedPlaylists::preserveRemote(const QString &extension, const QString
             {"duration_ms", track.durationMs},
             {"playable", entry.item.isEmpty() ? "unplayable" : "unknown"},
         };
-        if (track.extensionListing && track.extensionListing->service == service
-            && track.extensionListing->key == entry.item && track.isPublicExtensionListing()) {
+        if (track.extensionListing && track.extensionListing->service == service.toStdString()
+            && track.extensionListing->key == entry.item.toStdString() && track.isPublicExtensionListing()) {
             item["source"]["scope"] = "public";
         }
-        if (!track.extensionArtworkSha256.isEmpty() || track.extensionArtworkProvisional) {
+        if (!track.extensionArtworkSha256.empty() || track.extensionArtworkProvisional) {
             Object art = {{"provisional", track.extensionArtworkProvisional}};
-            if (!track.extensionArtworkSha256.isEmpty()) art["sha256"] = jsonqt::jstr(track.extensionArtworkSha256);
+            if (!track.extensionArtworkSha256.empty()) art["sha256"] = track.extensionArtworkSha256;
             item["artwork"] = std::move(art);
         }
         if (entry.addedAtMs) item["added_at_ms"] = *entry.addedAtMs;

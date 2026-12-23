@@ -1,8 +1,7 @@
 #include "search/fold/Fold.h"
 
+#include "native/Utf8.h"
 #include "search/fold/FoldEngine.h"
-
-#include <QVarLengthArray>
 
 #include <algorithm>
 #include <array>
@@ -11,58 +10,58 @@ namespace Search::Fold {
 
 namespace Engine {
 
-Out::Out(bool withIndex, qsizetype hint)
+Out::Out(bool withIndex, Size hint)
     : m_withIndex(withIndex)
 {
     if (hint > 0) grow(hint);
 }
 
-void Out::grow(qsizetype extra)
+void Out::grow(Size extra)
 {
-    const qsizetype cap = std::max(m_len + extra, m_cap * 2 + 16);
+    const Size cap = std::max(m_len + extra, m_cap * 2 + 16);
     std::unique_ptr<int[]> src;
     if (m_withIndex) {
-        src = std::make_unique_for_overwrite<int[]>(cap);
+        src = std::make_unique_for_overwrite<int[]>(static_cast<std::size_t>(cap));
         if (m_len > 0) std::copy_n(m_src.get(), m_len, src.get());
     }
-    m_text.resize(cap);
-    m_data = reinterpret_cast<char16_t *>(m_text.data());
+    m_text.resize(static_cast<std::size_t>(cap));
+    m_data = m_text.data();
     if (m_withIndex) m_src = std::move(src);
     m_cap = cap;
 }
 
 namespace {
 
-inline bool isDroppedAscii(char16_t c)
+inline bool isDroppedAscii(char16_t c) noexcept
 {
     return (c < 0x20 && (c < 0x09 || c > 0x0D)) || c == 0x7F;
 }
 
-inline char16_t lowerAscii(char16_t c)
+inline char16_t lowerAscii16(char16_t c) noexcept
 {
     return (c >= u'A' && c <= u'Z') ? char16_t(c + 0x20) : c;
 }
 
 } // namespace
 
-void Out::putAscii(const char16_t *s, qsizetype n, int src, bool sequential)
+void Out::putAscii(const char16_t *s, Size n, int src, bool sequential)
 {
     if (m_len + n > m_cap) grow(n);
     char16_t *d = m_data + m_len;
     bool dropped = false;
-    for (qsizetype k = 0; k < n; ++k) dropped |= isDroppedAscii(s[k]);
+    for (Size k = 0; k < n; ++k) dropped |= isDroppedAscii(s[k]);
     if (!dropped) {
-        for (qsizetype k = 0; k < n; ++k) {
-            d[k] = lowerAscii(s[k]);
+        for (Size k = 0; k < n; ++k) {
+            d[k] = lowerAscii16(s[k]);
             if (m_withIndex) m_src[m_len + k] = sequential ? src + int(k) : src;
         }
         m_len += n;
         return;
     }
-    qsizetype written = 0;
-    for (qsizetype k = 0; k < n; ++k) {
+    Size written = 0;
+    for (Size k = 0; k < n; ++k) {
         if (isDroppedAscii(s[k])) continue;
-        d[written] = lowerAscii(s[k]);
+        d[written] = lowerAscii16(s[k]);
         if (m_withIndex) m_src[m_len + written] = sequential ? src + int(k) : src;
         ++written;
     }
@@ -75,15 +74,15 @@ void Out::putCodePoint(char32_t cp, int src)
         put(char16_t(cp), src);
         return;
     }
-    put(QChar::highSurrogate(cp), src);
-    put(QChar::lowSurrogate(cp), src);
+    put(highSurrogate(cp), src);
+    put(lowSurrogate(cp), src);
 }
 
-std::pair<QString, QList<int>> Out::take()
+std::pair<std::u16string, std::vector<int>> Out::take()
 {
-    QList<int> index;
-    if (m_withIndex) index = QList<int>(m_src.get(), m_src.get() + m_len);
-    m_text.truncate(m_len);
+    std::vector<int> index;
+    if (m_withIndex) index.assign(m_src.get(), m_src.get() + m_len);
+    m_text.resize(static_cast<std::size_t>(m_len));
     m_data = nullptr;
     m_src.reset();
     m_len = m_cap = 0;
@@ -128,106 +127,128 @@ struct Decoded {
     int width;
 };
 
-inline Decoded decode(const char16_t *s, qsizetype n, qsizetype i)
+inline Decoded decode(const char16_t *s, Size n, Size i) noexcept
 {
     const char16_t c = s[i];
-    if (QChar::isHighSurrogate(c) && i + 1 < n && QChar::isLowSurrogate(s[i + 1])) {
-        return {QChar::surrogateToUcs4(c, s[i + 1]), 2};
+    if (isHighSurrogate(c) && i + 1 < n && isLowSurrogate(s[i + 1])) {
+        return {surrogateToUcs4(c, s[i + 1]), 2};
     }
     return {c, 1};
 }
 
-inline char32_t previousCodePoint(const char16_t *s, qsizetype i)
+inline char32_t previousCodePoint(const char16_t *s, Size i) noexcept
 {
     if (i <= 0) return 0;
     const char16_t c = s[i - 1];
-    if (QChar::isLowSurrogate(c) && i >= 2 && QChar::isHighSurrogate(s[i - 2])) {
-        return QChar::surrogateToUcs4(s[i - 2], c);
+    if (isLowSurrogate(c) && i >= 2 && isHighSurrogate(s[i - 2])) {
+        return surrogateToUcs4(s[i - 2], c);
     }
     return c;
 }
 
-// Printable ASCII and whitespace fold to a lowercase copy, which is `src`
-// itself when it has no capitals. Returns false for anything else.
-bool foldAscii(const QString &src, QString &folded)
+// Printable ASCII and whitespace fold to a lowercase copy directly in UTF-8.
+bool foldAsciiUtf8(std::string_view src, std::string &folded)
 {
-    const qsizetype n = src.size();
-    const char16_t *s = reinterpret_cast<const char16_t *>(src.utf16());
+    const std::size_t n = src.size();
     bool other = false;
     bool upper = false;
-    for (qsizetype i = 0; i < n; ++i) {
-        const char16_t c = s[i];
-        other |= c >= 0x7F || (c < 0x20 && (c < 0x09 || c > 0x0D));
-        upper |= c >= u'A' && c <= u'Z';
+    for (std::size_t i = 0; i < n; ++i) {
+        const unsigned char c = static_cast<unsigned char>(src[i]);
+        other |= c >= 0x7Fu || (c < 0x20u && (c < 0x09u || c > 0x0Du));
+        upper |= c >= 'A' && c <= 'Z';
     }
     if (other) return false;
-    if (!upper) {
-        folded = src;
-        return true;
+    folded.assign(src);
+    if (upper) {
+        for (char &ch : folded) {
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + 0x20);
+        }
     }
-    folded = QString(n, Qt::Uninitialized);
-    char16_t *d = reinterpret_cast<char16_t *>(folded.data());
-    for (qsizetype i = 0; i < n; ++i) d[i] = lowerAscii(s[i]);
     return true;
 }
 
-// Canonically equivalent text folds alike: a base with marks that NFC would
-// change (decomposed file names, NFD input, marks out of canonical order,
-// excluded compositions) is put into NFC first. Composed carries that text
-// and, for each of its units, the source index of the sequence it came from.
-struct Composed {
-    QString text;
-    QVector<int> map;
+struct DecodedSource {
+    std::u16string u16;
+    std::vector<int> u16ToSrcCp;
 };
 
-bool needsComposition(const QString &src)
+DecodedSource decodeSource(std::string_view src, bool withIndex)
 {
-    const char16_t *s = reinterpret_cast<const char16_t *>(src.utf16());
-    const qsizetype n = src.size();
+    DecodedSource out;
+    out.u16.reserve(src.size());
+    if (withIndex) out.u16ToSrcCp.reserve(src.size());
+    std::size_t offset = 0;
+    int cpIdx = 0;
+    char32_t cp = 0;
+    while (offset < src.size()) {
+        offset += muzaiten::native::decodeUtf8(src, offset, cp);
+        if (cp <= 0xFFFFu) {
+            out.u16.push_back(static_cast<char16_t>(cp));
+            if (withIndex) out.u16ToSrcCp.push_back(cpIdx);
+        } else {
+            out.u16.push_back(highSurrogate(cp));
+            out.u16.push_back(lowSurrogate(cp));
+            if (withIndex) {
+                out.u16ToSrcCp.push_back(cpIdx);
+                out.u16ToSrcCp.push_back(cpIdx);
+            }
+        }
+        ++cpIdx;
+    }
+    return out;
+}
+
+struct Composed {
+    std::u16string text;
+    std::vector<int> map;
+};
+
+bool needsComposition(std::u16string_view src)
+{
+    const char16_t *s = src.data();
+    const Size n = static_cast<Size>(src.size());
     int previousClass = 0;
-    for (qsizetype i = 0; i < n; ++i) {
+    for (Size i = 0; i < n; ++i) {
         const char16_t c = s[i];
         if (c < 0x0300) {
             previousClass = 0;
             continue;
         }
         char32_t cp = c;
-        if (QChar::isHighSurrogate(c) && i + 1 < n && QChar::isLowSurrogate(s[i + 1])) {
-            cp = QChar::surrogateToUcs4(c, s[++i]);
+        if (isHighSurrogate(c) && i + 1 < n && isLowSurrogate(s[i + 1])) {
+            cp = surrogateToUcs4(c, s[++i]);
         }
         if (normalizes(cp)) return true;
-        const int cls = QChar::combiningClass(cp);
-        if (cls != 0 && previousClass > cls) return true;  // marks out of canonical order
+        const int cls = muzaiten::native::combiningClass(cp);
+        if (cls != 0 && previousClass > cls) return true;
         previousClass = cls;
     }
     return false;
 }
 
-Composed compose(const QString &src)
+Composed compose(std::u16string_view src)
 {
-    const char16_t *s = reinterpret_cast<const char16_t *>(src.utf16());
-    const qsizetype n = src.size();
+    const char16_t *s = src.data();
+    const Size n = static_cast<Size>(src.size());
     Composed out;
-    out.text.reserve(n);
-    out.map.reserve(n);
-    qsizetype i = 0;
+    out.text.reserve(src.size());
+    out.map.reserve(src.size());
+    Size i = 0;
     while (i < n) {
         const auto [first, firstWidth] = decode(s, n, i);
-        qsizetype j = i + firstWidth;
+        Size j = i + firstWidth;
         bool composable = normalizes(first);
-        const int firstClass = QChar::combiningClass(first);
+        const int firstClass = muzaiten::native::combiningClass(first);
         int previousClass = firstClass != 0 ? firstClass : markLedClass(first);
-        // The starter a following starter would compose with; a mark blocks it.
         char32_t starter = previousClass == 0 ? first : 0;
         while (j < n) {
             const auto [next, width] = decode(s, n, j);
-            const int cls = QChar::combiningClass(next);
+            const int cls = muzaiten::native::combiningClass(next);
             if (cls != 0) {
                 starter = 0;
                 composable = composable || normalizes(next) || previousClass > cls;
                 previousClass = cls;
             } else if (const int led = markLedClass(next)) {
-                // Decomposed, it is marks on the base before it.
                 starter = 0;
                 composable = true;
                 previousClass = led;
@@ -238,42 +259,68 @@ Composed compose(const QString &src)
             }
             j += width;
         }
-        const QStringView sequence(s + i, j - i);
+        const std::u16string_view sequence(s + i, static_cast<std::size_t>(j - i));
         if (composable) {
-            const QString nfc = sequence.toString().normalized(QString::NormalizationForm_C);
-            out.text += nfc;
-            out.map.insert(out.map.size(), nfc.size(), int(i));
+            const std::u16string nfc = muzaiten::native::utf8ToUtf16Lossy(
+                muzaiten::native::normalizeNfc(muzaiten::native::utf16ToUtf8(sequence)));
+            out.text.append(nfc);
+            out.map.insert(out.map.end(), nfc.size(), int(i));
         } else {
-            out.text += sequence;
-            for (qsizetype k = i; k < j; ++k) out.map.append(int(k));
+            out.text.append(sequence);
+            for (Size k = i; k < j; ++k) out.map.push_back(int(k));
         }
         i = j;
     }
     return out;
 }
 
-void remap(QVector<int> &index, const QVector<int> &map)
+std::vector<int> identityIndex(std::size_t n)
 {
-    for (int &k : index) k = map.at(k);
-}
-
-QVector<int> identityIndex(qsizetype n)
-{
-    QVector<int> index(n);
-    for (qsizetype i = 0; i < n; ++i) index[i] = int(i);
+    std::vector<int> index(n);
+    for (std::size_t i = 0; i < n; ++i) index[i] = int(i);
     return index;
 }
 
-qsizetype collectRun(const char16_t *s, qsizetype n, qsizetype i, Script family, int srcOverride,
-                     std::uint32_t &mask, Units &units)
+FoldResult toUtf8Result(const std::u16string &u16, const std::vector<int> &u16Index,
+                        const std::vector<int> *composedMap, const std::vector<int> *u16ToSrcCp)
+{
+    FoldResult out;
+    out.text.reserve(u16.size());
+    const bool withIndex = !u16Index.empty();
+    if (withIndex) out.srcIndex.reserve(u16.size());
+
+    const auto mapIdx = [&](int rawIdx) -> int {
+        int idx = rawIdx;
+        if (composedMap) idx = (*composedMap)[static_cast<std::size_t>(idx)];
+        if (u16ToSrcCp) idx = (*u16ToSrcCp)[static_cast<std::size_t>(idx)];
+        return idx;
+    };
+
+    for (std::size_t i = 0; i < u16.size(); ++i) {
+        const char16_t c = u16[i];
+        char32_t cp = c;
+        const std::size_t startI = i;
+        if (isHighSurrogate(c) && i + 1 < u16.size() && isLowSurrogate(u16[i + 1])) {
+            cp = surrogateToUcs4(c, u16[++i]);
+        } else if (isHighSurrogate(c) || isLowSurrogate(c)) {
+            cp = 0xFFFDu;
+        }
+        muzaiten::native::appendUtf8(out.text, cp);
+        if (withIndex) {
+            out.srcIndex.push_back(mapIdx(u16Index[startI]));
+        }
+    }
+    return out;
+}
+
+Size collectRun(const char16_t *s, Size n, Size i, Script family, int srcOverride,
+                std::uint32_t &mask, Units &units)
 {
     while (i < n) {
         const auto [cp, width] = decode(s, n, i);
         const std::uint32_t e = entryFor(cp);
         const Script script = scriptOf(e);
         if (familyOf(script) != family && script != Script::Inherited) {
-            // Thai and Lao may write a space before the repetition mark, which
-            // repeats the word before it (จริง ๆ).
             const bool beforeRepeat = (family == Script::Thai || family == Script::Lao) && cp == u' ' && i + 1 < n
                 && (s[i + 1] == 0x0E46 || s[i + 1] == 0x0EC6);
             if (!beforeRepeat) break;
@@ -281,22 +328,20 @@ qsizetype collectRun(const char16_t *s, qsizetype n, qsizetype i, Script family,
         mask |= maskOf(script);
         const int src = srcOverride >= 0 ? srcOverride : int(i);
         if (hasDecomp(e)) {
-            const QStringView form = decompOf(cp);
-            for (qsizetype k = 0; k < form.size(); ++k) {
-                const auto [dcp, dwidth] = decode(form.utf16(), form.size(), k);
-                units.append({dcp, entryFor(dcp), src});
+            const std::u16string_view form = decompOf(cp);
+            for (Size k = 0; k < static_cast<Size>(form.size()); ++k) {
+                const auto [dcp, dwidth] = decode(form.data(), static_cast<Size>(form.size()), k);
+                units.push_back({dcp, entryFor(dcp), src});
                 k += dwidth - 1;
             }
         } else {
-            units.append({cp, e, src});
+            units.push_back({cp, e, src});
         }
         i += width;
     }
     return i;
 }
 
-// The reading style of each script family in one pass (0 everywhere is the
-// primary fold).
 using Styles = std::array<std::uint8_t, 32>;
 constexpr Styles kPrimary{};
 
@@ -304,7 +349,7 @@ void dispatch(Script family, const Units &units, const Styles &styles, const Con
 {
     const int style = styles[unsigned(family)];
     const Unit *u = units.data();
-    const qsizetype n = units.size();
+    const Size n = static_cast<Size>(units.size());
     switch (family) {
     case Script::Kana:
         foldKana(u, n, style, out);
@@ -376,20 +421,16 @@ void dispatch(Script family, const Units &units, const Styles &styles, const Con
     default:
         break;
     }
-    for (qsizetype k = 0; k < n; ++k) emitPrimary(u[k], out);
+    for (Size k = 0; k < n; ++k) emitPrimary(u[k], out);
 }
 
-// Folds s[0, n) into `out` with reading style `pass`. `srcOverride` maps every
-// unit to one source index (a compatibility expansion folds in place of the
-// character it came from). `mask` collects the scripts seen; `fullMask` is the
-// whole string's, which language-dependent readings consult.
-void runPass(const char16_t *s, qsizetype n, const Styles &styles, int srcOverride, std::uint32_t &mask,
+void runPass(const char16_t *s, Size n, const Styles &styles, int srcOverride, std::uint32_t &mask,
              std::uint32_t fullMask, Out &out, PinyinPlan *pinyin, int variant)
 {
-    qsizetype i = 0;
+    Size i = 0;
     while (i < n) {
         if (s[i] < 0x80) {
-            qsizetype j = i + 1;
+            Size j = i + 1;
             while (j < n && s[j] < 0x80) ++j;
             out.putAscii(s + i, j - i, srcOverride >= 0 ? srcOverride : int(i), srcOverride < 0);
             i = j;
@@ -407,8 +448,8 @@ void runPass(const char16_t *s, qsizetype n, const Styles &styles, int srcOverri
             ctx.before = srcOverride < 0 ? previousCodePoint(s, i) : 0;
             ctx.pinyin = pinyin;
             ctx.variant = variant;
-            const qsizetype end = collectRun(s, n, i, family, srcOverride, mask, units);
-            if (units.isEmpty()) {
+            const Size end = collectRun(s, n, i, family, srcOverride, mask, units);
+            if (units.empty()) {
                 i += width;
                 continue;
             }
@@ -427,10 +468,10 @@ void runPass(const char16_t *s, qsizetype n, const Styles &styles, int srcOverri
             out.put(char16_t(payloadOf(e)), src);
             break;
         case Kind::Pool:
-            out.put(QStringView(kPool + payloadOf(e), qsizetype(lengthOf(e))), src);
+            out.put(std::u16string_view(kPool + payloadOf(e), lengthOf(e)), src);
             break;
         case Kind::Expand:
-            runPass(kPool + payloadOf(e), qsizetype(lengthOf(e)), styles, src, mask, fullMask, out, pinyin, variant);
+            runPass(kPool + payloadOf(e), static_cast<Size>(lengthOf(e)), styles, src, mask, fullMask, out, pinyin, variant);
             break;
         case Kind::Drop:
         case Kind::Script:
@@ -440,8 +481,6 @@ void runPass(const char16_t *s, qsizetype n, const Styles &styles, int srcOverri
     }
 }
 
-// Kana and ideographs choose their styles together: Japanese readings of
-// kanji pair with the kana spelling of the same pass.
 Script groupOf(Script family)
 {
     return family == Script::Kana ? Script::Han : family;
@@ -464,10 +503,9 @@ struct Group {
     int establishedCount;
 };
 
-// The script groups in `mask` that have alternate readings.
-QVarLengthArray<Group, 8> readingGroups(std::uint32_t mask, int hanCount)
+std::vector<Group> readingGroups(std::uint32_t mask, int hanCount)
 {
-    QVarLengthArray<Group, 8> groups;
+    std::vector<Group> groups;
     for (unsigned s = 0; s < 32; ++s) {
         if (!(mask & (1u << s))) continue;
         const Script group = groupOf(familyOf(Script(s)));
@@ -476,51 +514,47 @@ QVarLengthArray<Group, 8> readingGroups(std::uint32_t mask, int hanCount)
         if (count < 2 || std::any_of(groups.cbegin(), groups.cend(), [&](const Group &g) { return g.group == group; })) {
             continue;
         }
-        // Pinyin variants and the final Hangul style add readings alongside
-        // each family's established styles.
         const int establishedCount = group == Script::Han ? 3 : count - int(group == Script::Hangul);
-        groups.append({group, count, establishedCount});
+        groups.push_back({group, count, establishedCount});
     }
     return groups;
 }
 
-struct Folded {
-    QString text;
-    QVector<int> index;
+struct Folded16 {
+    std::u16string text;
+    std::vector<int> index;
 };
 
-Folded foldPass(const QString &src, const Styles &styles, bool withIndex, std::uint32_t &mask,
-                std::uint32_t fullMask, PinyinPlan *pinyin = nullptr, int variant = 0)
+Folded16 foldPass(std::u16string_view src, const Styles &styles, bool withIndex, std::uint32_t &mask,
+                  std::uint32_t fullMask, PinyinPlan *pinyin = nullptr, int variant = 0)
 {
-    Out out(withIndex, src.size() + 8);
+    Out out(withIndex, static_cast<Size>(src.size()) + 8);
     if (pinyin) pinyin->cursor = 0;
-    runPass(reinterpret_cast<const char16_t *>(src.utf16()), src.size(), styles, -1, mask, fullMask, out, pinyin, variant);
+    runPass(src.data(), static_cast<Size>(src.size()), styles, -1, mask, fullMask, out, pinyin, variant);
     auto [text, index] = out.take();
     return {std::move(text), std::move(index)};
 }
 
-// Up to `limit` reading choices over `radices`: all-first, then the uniform
-// choices, then the rest by number of changed positions. The k-th uniform
-// choice gives each position its k-th reading, or its first where it has
-// fewer; `everyUniform` lists one for each k below the widest radix, otherwise
-// only all-second.
-QVector<QVector<std::uint8_t>> orderedChoices(const QVector<int> &radices, int limit, bool everyUniform)
+std::vector<std::vector<std::uint8_t>> orderedChoices(const std::vector<int> &radices, int limit, bool everyUniform)
 {
-    QVector<QVector<std::uint8_t>> result{QVector<std::uint8_t>(radices.size(), 0)};
-    if (radices.isEmpty() || limit == 1) return result;
+    std::vector<std::vector<std::uint8_t>> result{std::vector<std::uint8_t>(radices.size(), 0)};
+    if (radices.empty() || limit == 1) return result;
     const int uniformCount = everyUniform ? std::ranges::max(radices) - 1 : 1;
-    QVector<QVector<std::uint8_t>> uniform;
+    std::vector<std::vector<std::uint8_t>> uniform;
     for (int k = 1; k <= uniformCount; ++k) {
-        QVector<std::uint8_t> choice(radices.size());
-        for (qsizetype at = 0; at < radices.size(); ++at) choice[at] = std::uint8_t(k < radices[at] ? k : 0);
-        uniform.append(choice);
+        std::vector<std::uint8_t> choice(radices.size());
+        for (std::size_t at = 0; at < radices.size(); ++at) choice[at] = std::uint8_t(k < radices[at] ? k : 0);
+        uniform.push_back(std::move(choice));
     }
-    result += uniform.first(std::min(uniform.size(), qsizetype(limit) - 1));
-    QVector<std::uint8_t> choice(radices.size(), 0);
-    const auto visit = [&](const auto &self, int at, int remaining) -> void {
-        if (result.size() >= limit) return;
+    const std::size_t takeUniform = std::min(uniform.size(), static_cast<std::size_t>(limit - 1));
+    result.insert(result.end(), uniform.begin(), uniform.begin() + static_cast<std::ptrdiff_t>(takeUniform));
+    std::vector<std::uint8_t> choice(radices.size(), 0);
+    const auto visit = [&](const auto &self, std::size_t at, int remaining) -> void {
+        if (static_cast<int>(result.size()) >= limit) return;
         if (at == radices.size()) {
-            if (remaining == 0 && !uniform.contains(choice)) result.append(choice);
+            if (remaining == 0 && std::find(uniform.begin(), uniform.end(), choice) == uniform.end()) {
+                result.push_back(choice);
+            }
             return;
         }
         if (remaining > 0) {
@@ -532,8 +566,8 @@ QVector<QVector<std::uint8_t>> orderedChoices(const QVector<int> &radices, int l
         choice[at] = 0;
         self(self, at + 1, remaining);
     };
-    for (int weight = 1; weight <= radices.size() && result.size() < limit; ++weight) {
-        std::fill(choice.begin(), choice.end(), 0);
+    for (int weight = 1; weight <= static_cast<int>(radices.size()) && static_cast<int>(result.size()) < limit; ++weight) {
+        std::fill(choice.begin(), choice.end(), std::uint8_t(0));
         visit(visit, 0, weight);
     }
     return result;
@@ -553,26 +587,29 @@ void prepareChoices(PinyinPlan &plan)
     }
     int runCount = 0;
     for (int run : plan.runs) runCount = std::max(runCount, run + 1);
-    QVector<QVector<int>> runRadices(runCount);
-    QVector<QVector<int>> runPositions(runCount);
-    for (int i = 0; i < plan.radices.size(); ++i) {
-        runRadices[plan.runs[i]].append(plan.radices[i]);
-        runPositions[plan.runs[i]].append(i);
+    std::vector<std::vector<int>> runRadices(static_cast<std::size_t>(runCount));
+    std::vector<std::vector<int>> runPositions(static_cast<std::size_t>(runCount));
+    for (std::size_t i = 0; i < plan.radices.size(); ++i) {
+        runRadices[static_cast<std::size_t>(plan.runs[i])].push_back(plan.radices[i]);
+        runPositions[static_cast<std::size_t>(plan.runs[i])].push_back(int(i));
     }
-    QVector<QVector<QVector<std::uint8_t>>> runChoices;
+    std::vector<std::vector<std::vector<std::uint8_t>>> runChoices;
     int variants = 1;
     for (const auto &radices : runRadices) {
         const auto choices = orderedChoices(radices, 64, true);
         variants = std::max(variants, int(choices.size()));
-        runChoices.append(choices);
+        runChoices.push_back(choices);
     }
     for (int k = 0; k < variants; ++k) {
-        QVector<std::uint8_t> choice(plan.radices.size(), 0);
+        std::vector<std::uint8_t> choice(plan.radices.size(), 0);
         for (int run = 0; run < runCount; ++run) {
-            const auto &selected = runChoices[run][k % runChoices[run].size()];
-            for (int j = 0; j < selected.size(); ++j) choice[runPositions[run][j]] = selected[j];
+            const auto &rc = runChoices[static_cast<std::size_t>(run)];
+            const auto &selected = rc[static_cast<std::size_t>(k) % rc.size()];
+            for (std::size_t j = 0; j < selected.size(); ++j) {
+                choice[static_cast<std::size_t>(runPositions[static_cast<std::size_t>(run)][j])] = selected[j];
+            }
         }
-        plan.choices.append(choice);
+        plan.choices.push_back(std::move(choice));
     }
 }
 
@@ -586,54 +623,53 @@ void prepareTiedAltChoices(PinyinPlan &plan, int budget)
     plan.capped = plan.product > limit;
     if (budget <= 0 || plan.primaryRadices == plan.radices) return;
 
-    QVector<int> altPositions;
-    for (int at = 0; at < plan.radices.size(); ++at) {
-        if (plan.primaryRadices[at] < plan.radices[at]) altPositions.append(at);
+    std::vector<int> altPositions;
+    for (std::size_t at = 0; at < plan.radices.size(); ++at) {
+        if (plan.primaryRadices[at] < plan.radices[at]) altPositions.push_back(int(at));
     }
-    if (altPositions.isEmpty()) return;
+    if (altPositions.empty()) return;
 
-    const int maxCandidates = std::min(128, budget * 2 + 16);
-    const auto usesAlternate = [&](const QVector<std::uint8_t> &candidate) {
+    const std::size_t maxCandidates = static_cast<std::size_t>(std::min(128, budget * 2 + 16));
+    const auto usesAlternate = [&](const std::vector<std::uint8_t> &candidate) {
         for (const int at : altPositions) {
-            if (candidate[at] >= plan.primaryRadices[at]) return true;
+            if (candidate[static_cast<std::size_t>(at)] >= plan.primaryRadices[static_cast<std::size_t>(at)]) return true;
         }
         return false;
     };
-    int seedCount = 0;
-    const auto appendSeed = [&](const QVector<std::uint8_t> &candidate) -> bool {
+    std::size_t seedCount = 0;
+    const auto appendSeed = [&](const std::vector<std::uint8_t> &candidate) -> bool {
         if (plan.choices.size() >= maxCandidates) return false;
-        if (usesAlternate(candidate) && !plan.choices.contains(candidate)) {
-            plan.choices.append(candidate);
-            seedCount = int(plan.choices.size());
+        if (usesAlternate(candidate)
+            && std::find(plan.choices.begin(), plan.choices.end(), candidate) == plan.choices.end()) {
+            plan.choices.push_back(candidate);
+            seedCount = plan.choices.size();
         }
         return plan.choices.size() < maxCandidates;
     };
-    const auto appendUnique = [&](const QVector<std::uint8_t> &candidate) -> bool {
+    const auto appendUnique = [&](const std::vector<std::uint8_t> &candidate) -> bool {
         if (plan.choices.size() >= maxCandidates) return false;
-        for (int s = 0; s < seedCount; ++s) {
+        for (std::size_t s = 0; s < seedCount; ++s) {
             if (plan.choices[s] == candidate) return true;
         }
-        plan.choices.append(candidate);
+        plan.choices.push_back(candidate);
         return plan.choices.size() < maxCandidates;
     };
 
-    // Prioritize flipping every tied span to its first forward-path reading,
-    // then the uniform all-second choice, then increasing Hamming weights.
     {
-        QVector<std::uint8_t> allFirstAlt(plan.radices.size(), 0);
+        std::vector<std::uint8_t> allFirstAlt(plan.radices.size(), 0);
         for (const int at : altPositions) {
-            allFirstAlt[at] = std::uint8_t(plan.primaryRadices[at]);
+            allFirstAlt[static_cast<std::size_t>(at)] = std::uint8_t(plan.primaryRadices[static_cast<std::size_t>(at)]);
         }
         if (!appendSeed(allFirstAlt)) return;
     }
     {
-        QVector<std::uint8_t> allSecond(plan.radices.size(), 0);
-        for (qsizetype at = 0; at < plan.radices.size(); ++at) {
+        std::vector<std::uint8_t> allSecond(plan.radices.size(), 0);
+        for (std::size_t at = 0; at < plan.radices.size(); ++at) {
             allSecond[at] = std::uint8_t(plan.radices[at] > 1 ? 1 : 0);
         }
         if (!appendSeed(allSecond)) return;
     }
-    QVector<std::uint8_t> choice(plan.radices.size(), 0);
+    std::vector<std::uint8_t> choice(plan.radices.size(), 0);
     const int n = int(plan.radices.size());
     const int altCount = int(altPositions.size());
     const auto visit = [&](const auto &self, int at, int remaining, bool hasAlt, int altIdx) -> void {
@@ -646,22 +682,26 @@ void prepareTiedAltChoices(PinyinPlan &plan, int budget)
         if (n - at < remaining) return;
         if (!hasAlt && remaining == 1) {
             for (int i = altIdx; i < altCount && plan.choices.size() < maxCandidates; ++i) {
-                const int pos = altPositions[i];
-                for (int reading = plan.primaryRadices[pos];
-                     reading < plan.radices[pos] && plan.choices.size() < maxCandidates; ++reading) {
-                    choice[pos] = std::uint8_t(reading);
+                const int pos = altPositions[static_cast<std::size_t>(i)];
+                for (int reading = plan.primaryRadices[static_cast<std::size_t>(pos)];
+                     reading < plan.radices[static_cast<std::size_t>(pos)] && plan.choices.size() < maxCandidates;
+                     ++reading) {
+                    choice[static_cast<std::size_t>(pos)] = std::uint8_t(reading);
                     appendUnique(choice);
                 }
-                choice[pos] = 0;
+                choice[static_cast<std::size_t>(pos)] = 0;
             }
             return;
         }
-        const int nextAltIdx = (altIdx < altCount && altPositions[altIdx] == at) ? altIdx + 1 : altIdx;
-        for (int reading = 1; reading < plan.radices[at] && plan.choices.size() < maxCandidates; ++reading) {
-            choice[at] = std::uint8_t(reading);
-            self(self, at + 1, remaining - 1, hasAlt || reading >= plan.primaryRadices[at], nextAltIdx);
+        const int nextAltIdx = (altIdx < altCount && altPositions[static_cast<std::size_t>(altIdx)] == at)
+            ? altIdx + 1 : altIdx;
+        for (int reading = 1; reading < plan.radices[static_cast<std::size_t>(at)] && plan.choices.size() < maxCandidates;
+             ++reading) {
+            choice[static_cast<std::size_t>(at)] = std::uint8_t(reading);
+            self(self, at + 1, remaining - 1,
+                 hasAlt || reading >= plan.primaryRadices[static_cast<std::size_t>(at)], nextAltIdx);
         }
-        choice[at] = 0;
+        choice[static_cast<std::size_t>(at)] = 0;
         self(self, at + 1, remaining, hasAlt, nextAltIdx);
     };
     for (int weight = 1; weight <= n && plan.choices.size() < maxCandidates; ++weight) {
@@ -670,25 +710,20 @@ void prepareTiedAltChoices(PinyinPlan &plan, int budget)
     }
 }
 
-// Every distinct fold of `src`, primary first.
-//
-// Each script group reads independently. A group alone contributes each of
-// its styles that reads this string differently. Established styles combine
-// up to 16 ways before moving together style by style; additional styles are
-// then combined with those established readings under the same cap.
-QVector<FoldResult> allFolds(const QString &src, bool withIndex, PinyinPlan *census = nullptr)
+std::vector<Folded16> allFolds16(std::u16string_view src, bool withIndex, PinyinPlan *census = nullptr)
 {
     std::uint32_t mask = 0;
-    Folded primary = foldPass(src, kPrimary, withIndex, mask, 0);
-    QVector<FoldResult> folds;
-    folds.append({std::move(primary.text), std::move(primary.index)});
+    Folded16 primary = foldPass(src, kPrimary, withIndex, mask, 0);
+    std::vector<Folded16> folds;
+    folds.push_back(std::move(primary));
     PinyinPlan plan;
     if (mask & maskOf(Script::Han)) {
         plan.sourceRuns.resize(src.size() + 1);
         int run = 0;
-        for (qsizetype i = 0; i < src.size(); ++i) {
+        for (std::size_t i = 0; i < src.size(); ++i) {
             plan.sourceRuns[i] = run;
-            if (src[i].isSpace() || src[i] == u'/') ++run;
+            const char16_t c = src[i];
+            if (c == u'/' || muzaiten::native::isUnicodeSpace(static_cast<char32_t>(c))) ++run;
         }
         plan.sourceRuns[src.size()] = run;
         Styles chinese{};
@@ -708,46 +743,43 @@ QVector<FoldResult> allFolds(const QString &src, bool withIndex, PinyinPlan *cen
     const auto fold = [&](const Styles &styles, int variant = 0) {
         return foldWith(&plan, styles, variant);
     };
-    const auto add = [&](Folded &&alt) {
+    const auto add = [&](Folded16 &&alt) {
         if (folds.size() >= 128) return;
         const bool duplicate = std::any_of(folds.cbegin(), folds.cend(),
-                                           [&](const FoldResult &f) { return f.text == alt.text; });
-        if (!duplicate) folds.append({std::move(alt.text), std::move(alt.index)});
+                                           [&](const Folded16 &f) { return f.text == alt.text; });
+        if (!duplicate) folds.push_back(std::move(alt));
     };
 
-    // Pass 1: emit all established single- and mixed-script readings using
-    // unexpanded primary Han segmentation so tied alternates never alter
-    // choice order or drop any established reading under the 64/128 caps.
-    const QVarLengthArray<Group, 8> groups = readingGroups(mask, hanCount);
-    QVarLengthArray<QVarLengthArray<int, 4>, 8> distinct;
-    QStringList hanSoloReadings;
+    const std::vector<Group> groups = readingGroups(mask, hanCount);
+    std::vector<std::vector<int>> distinct;
+    std::vector<std::u16string> hanSoloReadings;
     for (const Group &g : groups) {
-        QVarLengthArray<int, 4> styles{0};
-        QStringList readings{folds.first().text};
+        std::vector<int> styles{0};
+        std::vector<std::u16string> readings{folds.front().text};
         for (int k = 1; k < g.count; ++k) {
             Styles alone{};
             int variant = 0;
             assign(alone, g.group, k, variant);
-            Folded alt = fold(alone, variant);
-            if (readings.contains(alt.text)) continue;
-            readings.append(alt.text);
-            styles.append(k);
+            Folded16 alt = fold(alone, variant);
+            if (std::find(readings.begin(), readings.end(), alt.text) != readings.end()) continue;
+            readings.push_back(alt.text);
+            styles.push_back(k);
             add(std::move(alt));
         }
         if (g.group == Script::Han) hanSoloReadings = std::move(readings);
-        distinct.append(styles);
+        distinct.push_back(std::move(styles));
     }
 
-    QVarLengthArray<qsizetype, 8> establishedSizes;
-    QVarLengthArray<qsizetype, 8> additionalGroups;
+    std::vector<std::size_t> establishedSizes;
+    std::vector<std::size_t> additionalGroups;
     if (groups.size() >= 2) {
-        for (qsizetype g = 0; g < groups.size(); ++g) {
-            qsizetype establishedSize = 0;
+        for (std::size_t g = 0; g < groups.size(); ++g) {
+            std::size_t establishedSize = 0;
             for (const int style : distinct[g]) {
-                establishedSize += style < groups[g].establishedCount;
+                establishedSize += style < groups[g].establishedCount ? 1u : 0u;
             }
-            establishedSizes.append(establishedSize);
-            if (establishedSize < distinct[g].size()) additionalGroups.append(g);
+            establishedSizes.push_back(establishedSize);
+            if (establishedSize < distinct[g].size()) additionalGroups.push_back(g);
         }
     }
 
@@ -755,7 +787,7 @@ QVector<FoldResult> allFolds(const QString &src, bool withIndex, PinyinPlan *cen
     const auto enumerate = [&](const std::array<int, 32> &fixedStyles, PinyinPlan *hanPlan = nullptr,
                                int fixedHanVariant = -1) {
         int combinations = 1;
-        for (qsizetype g = 0; g < groups.size(); ++g) {
+        for (std::size_t g = 0; g < groups.size(); ++g) {
             const int fixed = fixedStyles[unsigned(groups[g].group)];
             const int count = fixed >= 0 ? 1 : int(establishedSizes[g]);
             if (combinations > combinationLimit / count) combinations = combinationLimit + 1;
@@ -776,10 +808,10 @@ QVector<FoldResult> allFolds(const QString &src, bool withIndex, PinyinPlan *cen
                 int variant = 0;
                 int rest = index;
                 int varied = 0;
-                for (qsizetype g = 0; g < groups.size(); ++g) {
+                for (std::size_t g = 0; g < groups.size(); ++g) {
                     const int fixed = fixedStyles[unsigned(groups[g].group)];
                     const int count = fixed >= 0 ? 1 : int(establishedSizes[g]);
-                    const int style = fixed >= 0 ? fixed : distinct[g][rest % count];
+                    const int style = fixed >= 0 ? fixed : distinct[g][static_cast<std::size_t>(rest % count)];
                     rest /= count;
                     assign(styles, groups[g].group, style, variant);
                     varied += style != 0;
@@ -790,7 +822,7 @@ QVector<FoldResult> allFolds(const QString &src, bool withIndex, PinyinPlan *cen
         }
 
         int widest = 1;
-        for (qsizetype g = 0; g < groups.size(); ++g) {
+        for (std::size_t g = 0; g < groups.size(); ++g) {
             if (fixedStyles[unsigned(groups[g].group)] < 0) {
                 widest = std::max(widest, groups[g].establishedCount);
             }
@@ -813,16 +845,16 @@ QVector<FoldResult> allFolds(const QString &src, bool withIndex, PinyinPlan *cen
         std::array<int, 32> fixedStyles;
         fixedStyles.fill(-1);
         enumerate(fixedStyles);
-        if (!additionalGroups.isEmpty()) {
-            const auto enumerateAdditional = [&](const auto &self, qsizetype at, bool any,
+        if (!additionalGroups.empty()) {
+            const auto enumerateAdditional = [&](const auto &self, std::size_t at, bool any,
                                                  std::array<int, 32> &fixed) -> void {
                 if (at == additionalGroups.size()) {
                     if (any) enumerate(fixed);
                     return;
                 }
-                const qsizetype g = additionalGroups[at];
+                const std::size_t g = additionalGroups[at];
                 self(self, at + 1, any, fixed);
-                for (qsizetype option = establishedSizes[g]; option < distinct[g].size(); ++option) {
+                for (std::size_t option = establishedSizes[g]; option < distinct[g].size(); ++option) {
                     const int style = distinct[g][option];
                     fixed[unsigned(groups[g].group)] = style;
                     self(self, at + 1, true, fixed);
@@ -833,9 +865,6 @@ QVector<FoldResult> allFolds(const QString &src, bool withIndex, PinyinPlan *cen
         }
     }
 
-    // Pass 2: if any Han run had a tied bidirectional segmentation, spend
-    // remaining pinyin (<= 64) and total (<= 128) budget on newly distinct
-    // tied-forward readings and their mixed-script combinations.
     const int remainingPinyin = std::max(0, 64 - basePinyinCount);
     if ((mask & maskOf(Script::Han)) && plan.hasTiedSpan
         && ((remainingPinyin > 0 && folds.size() < 128) || census != nullptr)) {
@@ -853,38 +882,42 @@ QVector<FoldResult> allFolds(const QString &src, bool withIndex, PinyinPlan *cen
 
         const bool hasTiedAlternates = altPlan.radices != altPlan.primaryRadices;
         bool outputCapped = hasTiedAlternates && emitBudget <= 0;
-        QVarLengthArray<int, 16> addedVariants;
+        std::vector<int> addedVariants;
         if (emitBudget > 0) {
-            int v = 0;
-            for (; v < altPlan.choices.size() && addedVariants.size() < remainingPinyin && folds.size() < 128; ++v) {
+            std::size_t v = 0;
+            for (; v < altPlan.choices.size()
+                   && static_cast<int>(addedVariants.size()) < remainingPinyin
+                   && folds.size() < 128; ++v) {
                 Styles alone{};
                 int unused = 0;
                 assign(alone, Script::Han, 3, unused);
-                Folded alt = foldWith(&altPlan, alone, v);
-                if (hanSoloReadings.contains(alt.text)) continue;
-                hanSoloReadings.append(alt.text);
-                addedVariants.append(v);
+                Folded16 alt = foldWith(&altPlan, alone, int(v));
+                if (std::find(hanSoloReadings.begin(), hanSoloReadings.end(), alt.text) != hanSoloReadings.end()) {
+                    continue;
+                }
+                hanSoloReadings.push_back(alt.text);
+                addedVariants.push_back(int(v));
                 add(std::move(alt));
             }
             if (v < altPlan.choices.size()) outputCapped = true;
         }
-        if (groups.size() >= 2 && !addedVariants.isEmpty() && folds.size() < 128) {
-            QVarLengthArray<qsizetype, 8> otherAdditionalGroups;
-            for (const qsizetype g : additionalGroups) {
-                if (groups[g].group != Script::Han) otherAdditionalGroups.append(g);
+        if (groups.size() >= 2 && !addedVariants.empty() && folds.size() < 128) {
+            std::vector<std::size_t> otherAdditionalGroups;
+            for (const std::size_t g : additionalGroups) {
+                if (groups[g].group != Script::Han) otherAdditionalGroups.push_back(g);
             }
             std::array<int, 32> fixedStyles;
             fixedStyles.fill(-1);
-            const auto enumerateOtherAdditional = [&](const auto &self, qsizetype at,
+            const auto enumerateOtherAdditional = [&](const auto &self, std::size_t at,
                                                       std::array<int, 32> &fixed, int altVariant) -> void {
                 if (folds.size() >= 128) return;
                 if (at == otherAdditionalGroups.size()) {
                     enumerate(fixed, &altPlan, altVariant);
                     return;
                 }
-                const qsizetype g = otherAdditionalGroups[at];
+                const std::size_t g = otherAdditionalGroups[at];
                 self(self, at + 1, fixed, altVariant);
-                for (qsizetype option = establishedSizes[g]; option < distinct[g].size() && folds.size() < 128; ++option) {
+                for (std::size_t option = establishedSizes[g]; option < distinct[g].size() && folds.size() < 128; ++option) {
                     fixed[unsigned(groups[g].group)] = distinct[g][option];
                     self(self, at + 1, fixed, altVariant);
                 }
@@ -901,7 +934,7 @@ QVector<FoldResult> allFolds(const QString &src, bool withIndex, PinyinPlan *cen
             census->radices = altPlan.radices;
             census->product = std::max(plan.product, altPlan.product);
             census->capped = plan.capped || altPlan.capped || outputCapped;
-            census->choices.resize(basePinyinCount + int(addedVariants.size()));
+            census->choices.resize(static_cast<std::size_t>(basePinyinCount) + addedVariants.size());
             return folds;
         }
     }
@@ -926,11 +959,11 @@ void emitPrimary(const Unit &unit, Out &out)
         out.put(char16_t(payloadOf(e)), unit.src);
         return;
     case Kind::Pool:
-        out.put(QStringView(kPool + payloadOf(e), qsizetype(lengthOf(e))), unit.src);
+        out.put(std::u16string_view(kPool + payloadOf(e), lengthOf(e)), unit.src);
         return;
     case Kind::Expand: {
         std::uint32_t mask = 0;
-        runPass(kPool + payloadOf(e), qsizetype(lengthOf(e)), kPrimary, unit.src, mask, 0, out, nullptr, 0);
+        runPass(kPool + payloadOf(e), static_cast<Size>(lengthOf(e)), kPrimary, unit.src, mask, 0, out, nullptr, 0);
         return;
     }
     case Kind::Drop:
@@ -940,65 +973,89 @@ void emitPrimary(const Unit &unit, Out &out)
 
 } // namespace Engine
 
-FoldResult fold(const QString &src)
+FoldResult fold(std::string_view src)
 {
-    if (QString ascii; foldAscii(src, ascii)) return {std::move(ascii), identityIndex(src.size())};
-    std::uint32_t mask = 0;
-    if (needsComposition(src)) {
-        const Composed composed = compose(src);
-        Folded primary = foldPass(composed.text, kPrimary, true, mask, 0);
-        remap(primary.index, composed.map);
-        return {std::move(primary.text), std::move(primary.index)};
+    if (std::string ascii; foldAsciiUtf8(src, ascii)) {
+        return {std::move(ascii), identityIndex(src.size())};
     }
-    Folded primary = foldPass(src, kPrimary, true, mask, 0);
-    return {std::move(primary.text), std::move(primary.index)};
-}
-
-QString foldText(const QString &src)
-{
-    if (QString ascii; foldAscii(src, ascii)) return ascii;
+    const DecodedSource decoded = decodeSource(src, true);
     std::uint32_t mask = 0;
-    return foldPass(needsComposition(src) ? compose(src).text : src, kPrimary, false, mask, 0).text;
+    if (needsComposition(decoded.u16)) {
+        const Composed composed = compose(decoded.u16);
+        const Folded16 primary = foldPass(composed.text, kPrimary, true, mask, 0);
+        return toUtf8Result(primary.text, primary.index, &composed.map, &decoded.u16ToSrcCp);
+    }
+    const Folded16 primary = foldPass(decoded.u16, kPrimary, true, mask, 0);
+    return toUtf8Result(primary.text, primary.index, nullptr, &decoded.u16ToSrcCp);
 }
 
-QString foldSegments(const QString &src)
+std::string foldText(std::string_view src)
 {
-    if (QString ascii; foldAscii(src, ascii)) return ascii;
-    const QVector<FoldResult> folds = allFolds(needsComposition(src) ? compose(src).text : src, false);
-    if (folds.size() == 1) return folds.first().text;
-    QString joined = folds.first().text;
-    for (qsizetype k = 1; k < folds.size(); ++k) {
-        joined += kSegmentSeparator;
-        joined += folds.at(k).text;
+    if (std::string ascii; foldAsciiUtf8(src, ascii)) return ascii;
+    const DecodedSource decoded = decodeSource(src, false);
+    std::uint32_t mask = 0;
+    const std::u16string &input = needsComposition(decoded.u16) ? compose(decoded.u16).text : decoded.u16;
+    return muzaiten::native::utf16ToUtf8(foldPass(input, kPrimary, false, mask, 0).text);
+}
+
+std::string foldSegments(std::string_view src)
+{
+    if (std::string ascii; foldAsciiUtf8(src, ascii)) return ascii;
+    const DecodedSource decoded = decodeSource(src, false);
+    const std::u16string composedText = needsComposition(decoded.u16) ? compose(decoded.u16).text : std::u16string{};
+    const std::u16string_view input = composedText.empty() ? std::u16string_view(decoded.u16) : std::u16string_view(composedText);
+    const std::vector<Folded16> folds = allFolds16(input, false);
+    if (folds.size() == 1) return muzaiten::native::utf16ToUtf8(folds.front().text);
+    std::string joined = muzaiten::native::utf16ToUtf8(folds.front().text);
+    for (std::size_t k = 1; k < folds.size(); ++k) {
+        joined.push_back(kSegmentSeparator);
+        joined += muzaiten::native::utf16ToUtf8(folds[k].text);
     }
     return joined;
 }
 
-QVector<FoldResult> foldAll(const QString &src)
+std::vector<FoldResult> foldAll(std::string_view src)
 {
-    if (QString ascii; foldAscii(src, ascii)) return {{std::move(ascii), identityIndex(src.size())}};
-    if (!needsComposition(src)) return allFolds(src, true);
-    const Composed composed = compose(src);
-    QVector<FoldResult> folds = allFolds(composed.text, true);
-    for (FoldResult &f : folds) remap(f.srcIndex, composed.map);
-    return folds;
+    if (std::string ascii; foldAsciiUtf8(src, ascii)) {
+        return {{std::move(ascii), identityIndex(src.size())}};
+    }
+    const DecodedSource decoded = decodeSource(src, true);
+    if (!needsComposition(decoded.u16)) {
+        const std::vector<Folded16> folds16 = allFolds16(decoded.u16, true);
+        std::vector<FoldResult> out;
+        out.reserve(folds16.size());
+        for (const Folded16 &f : folds16) {
+            out.push_back(toUtf8Result(f.text, f.index, nullptr, &decoded.u16ToSrcCp));
+        }
+        return out;
+    }
+    const Composed composed = compose(decoded.u16);
+    const std::vector<Folded16> folds16 = allFolds16(composed.text, true);
+    std::vector<FoldResult> out;
+    out.reserve(folds16.size());
+    for (const Folded16 &f : folds16) {
+        out.push_back(toUtf8Result(f.text, f.index, &composed.map, &decoded.u16ToSrcCp));
+    }
+    return out;
 }
 
-Census census(const QString &src)
+Census census(std::string_view src)
 {
-    const QString text = needsComposition(src) ? compose(src).text : src;
+    const DecodedSource decoded = decodeSource(src, false);
+    const std::u16string composedText = needsComposition(decoded.u16) ? compose(decoded.u16).text : std::u16string{};
+    const std::u16string_view text = composedText.empty() ? std::u16string_view(decoded.u16) : std::u16string_view(composedText);
     Engine::PinyinPlan plan;
-    const QVector<FoldResult> folds = allFolds(text, false, &plan);
+    const std::vector<Folded16> folds = allFolds16(text, false, &plan);
     Census result;
     result.positions = int(plan.radices.size());
     result.product = plan.product;
     result.variants = std::max(1, int(plan.choices.size()));
     result.capped = plan.capped;
-    for (qsizetype i = 1; i < folds.size(); ++i) result.alternateUnits += folds[i].text.size();
+    for (std::size_t i = 1; i < folds.size(); ++i) result.alternateUnits += folds[i].text.size();
     return result;
 }
 
-quint32 cacheSignature()
+std::uint32_t cacheSignature()
 {
     return (kVersion * 0x9E3779B1u) ^ Engine::kDataDigest;
 }

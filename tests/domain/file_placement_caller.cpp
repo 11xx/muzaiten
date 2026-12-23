@@ -196,15 +196,15 @@ ScanResult scan(d::DomainCoordinator &owner, const d::CorePath &core, const std:
     options.delivery = delivery;
     if (quiet) options.observePlacements = ScanPipeline::Options::ObservePlacements{token,
         [&](auto walk) { scanResult.walk.emplace(std::move(walk)); }};
-    options.loadFilePlacements = [&]() -> std::expected<ScanPipeline::PlacementMap, QString> {
+    options.loadFilePlacements = [&]() -> std::expected<ScanPipeline::PlacementMap, std::string> {
         try {
             return loadPlacements(core, root, token);
         } catch (const std::exception &error) {
-            return std::unexpected(QString::fromUtf8(error.what()));
+            return std::unexpected(std::string(error.what()));
         }
     };
 
-    ScanPipeline pipeline(QFile::decodeName(root.c_str()), 0, {}, options);
+    ScanPipeline pipeline(root, 0, {}, options);
     QEventLoop loop;
     QObject context;
     bool incomplete = false, finished = false, canceled = false, tags = false, validDelivery = true;
@@ -236,16 +236,16 @@ ScanResult scan(d::DomainCoordinator &owner, const d::CorePath &core, const std:
             }
         }, Qt::QueuedConnection);
     });
-    pipeline.batchReady.connect([&](const QVector<::Track> &) {
+    pipeline.batchReady.connect([&](const std::vector<::Track> &) {
         QMetaObject::invokeMethod(&context, [&] { tags = true; }, Qt::QueuedConnection);
     });
-    pipeline.enumeratedReady.connect([&](const QVector<::Track> &) {
+    pipeline.enumeratedReady.connect([&](const std::vector<::Track> &) {
         QMetaObject::invokeMethod(&context, [&] { tags = true; }, Qt::QueuedConnection);
     });
-    pipeline.fingerprintsUnavailable.connect([&](const QString &reason) {
-        QMetaObject::invokeMethod(&context, [&, reason] { error = reason.toStdString(); }, Qt::QueuedConnection);
+    pipeline.fingerprintsUnavailable.connect([&](const std::string &reason) {
+        QMetaObject::invokeMethod(&context, [&, reason] { error = reason; }, Qt::QueuedConnection);
     });
-    pipeline.enumerationIncomplete.connect([&](const QString &, bool) {
+    pipeline.enumerationIncomplete.connect([&](const std::string &, bool) {
         QMetaObject::invokeMethod(&context, [&] { incomplete = true; }, Qt::QueuedConnection);
     });
     pipeline.finished.connect([&](qint64 enumerated, qint64 indexed, qint64 unchanged, bool stopped) {

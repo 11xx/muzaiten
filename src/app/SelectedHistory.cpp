@@ -1,6 +1,6 @@
 #include "app/AppCore.h"
 
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "core/MediaRef.h"
 #include "domain/DomainCoordinator.h"
 #include "extensions/ExtensionHost.h"
@@ -37,16 +37,16 @@ void AppCore::recoverScrobbleDelivery()
     }
     for (;;) {
         const auto staged = m_delivery->staged(128);
-        if (staged.isEmpty()) break;
+        if (staged.empty()) break;
         for (const auto &id : staged) {
-            const auto row = snapshot->find(id.toStdString());
+            const auto row = snapshot->find(id);
             if (!row) {
                 historyFailed(QString::fromStdString(row.error().detail));
                 return;
             }
             const bool native = *row && musicdata::textMember(musicdata::decodeRecord((*row)->body), "witness") == "native-player";
             if (!(native ? m_delivery->accept(id) : m_delivery->discard(id))) {
-                historyFailed(m_delivery->lastError());
+                historyFailed(QString::fromStdString(m_delivery->lastError()));
                 return;
             }
         }
@@ -74,19 +74,24 @@ void AppCore::recoverSelectedSessionListens()
     }
     for (;;) {
         auto staged = m_delivery->nextSessionListen();
-        if (!staged) return historyFailed(staged.error());
+        if (!staged) return historyFailed(QString::fromStdString(staged.error()));
         if (!*staged) return;
         const auto &row = **staged;
-        const auto accepted = snapshot->hasNativeListenReceipt(row.listen.toStdString());
+        const auto accepted = snapshot->hasNativeListenReceipt(row.listen);
         if (!accepted) return historyFailed(QString::fromStdString(accepted.error().detail));
         if (!*accepted) {
-            if (!m_delivery->retireSessionListen(row.listen)) return historyFailed(m_delivery->lastError());
+            if (!m_delivery->retireSessionListen(row.listen))
+                return historyFailed(QString::fromStdString(m_delivery->lastError()));
             continue;
         }
-        m_extensions->correlateSessionListen(row.extension, row.session, row.listen, row.recording, row.occurrence, row.connection,
+        m_extensions->correlateSessionListen(
+            QString::fromStdString(row.extension), QString::fromStdString(row.session),
+            QString::fromStdString(row.listen), QString::fromStdString(row.recording),
+            QString::fromStdString(row.occurrence), QString::fromStdString(row.connection),
             [this, id = row.listen](bool ok, const QString &problem) {
                 if (!ok) return historyFailed(problem);
-                if (!m_delivery->retireSessionListen(id)) return historyFailed(m_delivery->lastError());
+                if (!m_delivery->retireSessionListen(id))
+                    return historyFailed(QString::fromStdString(m_delivery->lastError()));
                 recoverSelectedSessionListens();
             });
         return;
@@ -137,18 +142,17 @@ void AppCore::recordSelectedListen(const Track &track, qint64 startedAt, const Q
     command.at = encodeRecord(at);
     const auto displayFields = track.persistedDisplayFields(Track::Destination::Private);
     auto display = object();
-    setMember(display, "title", stringValue(displayFields.title.toStdString()));
-    setMember(display, "artist", stringValue(displayFields.artistName.toStdString()));
-    setMember(display, "album", stringValue(displayFields.albumTitle.toStdString()));
-    setMember(display, "duration_ms", Value{static_cast<std::uint64_t>(std::max<qint64>(0, displayFields.durationMs))});
+    setMember(display, "title", stringValue(displayFields.title));
+    setMember(display, "artist", stringValue(displayFields.artistName));
+    setMember(display, "album", stringValue(displayFields.albumTitle));
+    setMember(display, "duration_ms", Value{static_cast<std::uint64_t>(std::max<std::int64_t>(0, displayFields.durationMs))});
     command.display = encodeRecord(display);
     const auto core = CoreStore::open(m_selectedHistory->corePath());
     if (core) {
-        const auto held = [&](const QString &candidate, std::string_view kind) {
-            if (candidate.isEmpty()) return std::string();
-            const auto id = candidate.toStdString();
-            const auto row = core->find(id);
-            return row && *row && (*row)->kind == kind ? id : std::string();
+        const auto held = [&](const std::string &candidate, std::string_view kind) {
+            if (candidate.empty()) return std::string();
+            const auto row = core->find(candidate);
+            return row && *row && (*row)->kind == kind ? candidate : std::string();
         };
         if (track.localCatalogue)
             command.recording = held(track.localCatalogue->recording, "recording");
@@ -156,45 +160,44 @@ void AppCore::recordSelectedListen(const Track &track, qint64 startedAt, const Q
             const auto routing = m_extensions ? m_extensions->serviceRouting() : ServiceRoutingTable::empty();
             const auto match = resolveExtensionObservation(*core, *routing, track);
             if (match.found())
-                command.recording = held(QString::fromStdString(match.recordingId), "recording");
+                command.recording = held(match.recordingId, "recording");
         }
-        if (!track.queueOccurrenceId.isEmpty()) {
-            const auto id = track.queueOccurrenceId.toStdString();
-            if (const auto occurrence = core->holdsOccurrence(id); occurrence && *occurrence)
-                command.occurrence = id;
+        if (!track.queueOccurrenceId.empty()) {
+            if (const auto occurrence = core->holdsOccurrence(track.queueOccurrenceId); occurrence && *occurrence)
+                command.occurrence = track.queueOccurrenceId;
         }
         auto source = object();
         if (track.localFile) {
             if (const auto file = held(track.localFile->id, "file"); !file.empty())
                 setMember(source, "file", stringValue(file));
         }
-        if (command.recording.empty() && !track.path.isEmpty()) {
-            const auto selected = core->ratingSelection(track.path.toStdString());
+        if (command.recording.empty() && !track.path.empty()) {
+            const auto selected = core->ratingSelection(track.path);
             if (selected && *selected) {
                 command.recording = (*selected)->recording;
                 if (get<Value::Map>(&source)->empty())
                     setMember(source, "file", stringValue((*selected)->file));
             }
         }
-        if (!track.queueOccurrenceBody.isEmpty() && get<Value::Map>(&source)->empty()) {
+        if (!track.queueOccurrenceBody.empty() && get<Value::Map>(&source)->empty()) {
             const auto &raw = track.queueOccurrenceBody;
-            const auto occurrence = decodeRecord(ByteView(reinterpret_cast<const std::uint8_t *>(raw.constData()), raw.size()));
+            const auto occurrence = decodeRecord(ByteView(raw.data(), raw.size()));
             if (command.recording.empty())
-                command.recording = held(QString::fromStdString(std::string(textMember(occurrence, "recording"))), "recording");
-            const auto listing = held(QString::fromStdString(std::string(textMember(occurrence, "bound_to"))), "listing");
-            const auto connection = held(QString::fromStdString(std::string(textMember(occurrence, "connection"))), "connection");
+                command.recording = held(std::string(textMember(occurrence, "recording")), "recording");
+            const auto listing = held(std::string(textMember(occurrence, "bound_to")), "listing");
+            const auto connection = held(std::string(textMember(occurrence, "connection")), "connection");
             if (!listing.empty() && !connection.empty()) {
                 setMember(source, "listing", stringValue(listing));
                 setMember(source, "connection", stringValue(connection));
             }
         }
         if (get<Value::Map>(&source)->empty()) {
-            const QString activeListing = m_player && !m_player->activeSource().listingId.isEmpty()
+            const std::string activeListing = m_player && !m_player->activeSource().listingId.empty()
                 ? m_player->activeSource().listingId : track.extensionListingId;
             if (const auto listing = held(activeListing, "listing"); !listing.empty()) {
                 setMember(source, "listing", stringValue(listing));
-                QString activeConn = m_player ? m_player->activeSource().connectionId : QString{};
-                if (activeConn.isEmpty() && m_extensions) {
+                std::string activeConn = m_player ? m_player->activeSource().connectionId : std::string{};
+                if (activeConn.empty() && m_extensions) {
                     const auto route = m_extensions->serviceRouting()->routeTrack(track);
                     if (route.status == ServiceRouteResult::Status::Routed)
                         activeConn = route.connectionId;
@@ -205,32 +208,33 @@ void AppCore::recordSelectedListen(const Track &track, qint64 startedAt, const Q
         }
         if (!get<Value::Map>(&source)->empty()) command.source = encodeRecord(source);
     }
-    command.snapshot = muzaiten::jsonqt::toJsonBytes(ListenHistoryStore::trackSnapshot(track));
-    const auto id = QString::fromStdString(command.id);
+    command.snapshot = muzaiten::native::dumpJson(ListenHistoryStore::trackSnapshot(track));
+    const std::string idStd = command.id;
+    const auto id = QString::fromStdString(idStd);
     if (m_player && m_extensions && track.hasServiceSource()) {
         if (const auto scope = m_player->admittedReportScope(track)) {
-            QString extId = m_player->activeSource().extensionId;
-            if (extId.isEmpty()) {
+            std::string extId = m_player->activeSource().extensionId;
+            if (extId.empty()) {
                 const auto route = m_extensions->serviceRouting()->routeTrack(track);
                 if (route.status == ServiceRouteResult::Status::Routed) extId = route.extensionId;
             }
-            if (extId.isEmpty()) {
+            if (extId.empty()) {
                 if (const auto ref = MediaRef::fromUri(track.path)) extId = ref->extensionId;
             }
-            if (!extId.isEmpty()) {
-                command.association.emplace(extId.toStdString(), scope->sessionId.toStdString(),
-                    command.recording, track.queueOccurrenceId.toStdString(), scope->connectionId.toStdString());
+            if (!extId.empty()) {
+                command.association.emplace(extId, scope->sessionId,
+                    command.recording, track.queueOccurrenceId, scope->connectionId);
             }
         }
     }
-    const bool staged = m_delivery->owe({id, startedAt, track}, owed, false) >= 0;
-    if (!staged) historyFailed(m_delivery->lastError());
+    const bool staged = m_delivery->owe({idStd, startedAt, track}, muzaiten::jsonqt::stdListFromQStrList(owed), false) >= 0;
+    if (!staged) historyFailed(QString::fromStdString(m_delivery->lastError()));
     ++m_pendingSelectedListens;
-    const std::string listenFileId = track.localFile ? track.localFile->id.toStdString() : std::string{};
+    const std::string listenFileId = track.localFile ? track.localFile->id : std::string{};
     const std::string listenRecId = !command.recording.empty()
         ? command.recording
-        : (track.localCatalogue ? track.localCatalogue->canonicalRecording.toStdString() : std::string{});
-    const auto done = [this, id, association = command.association, accepted = std::move(accepted), staged,
+        : (track.localCatalogue ? track.localCatalogue->canonicalRecording : std::string{});
+    const auto done = [this, id, idStd, association = command.association, accepted = std::move(accepted), staged,
                        listenFileId, listenRecId, startedAt](CoreResult<NativeListenOutcome> result) {
         const auto drained = muzaiten::native::makeScopeGuard([this] { finishSelectedListen(); });
         if (!result) {
@@ -241,24 +245,24 @@ void AppCore::recordSelectedListen(const Track &track, qint64 startedAt, const Q
         }
         if (m_playingListenId == id) m_acceptedPlayingListenId = id;
         if (association) {
-            if (m_player) m_player->attachListenId(QString::fromStdString(association->session), id);
+            if (m_player) m_player->attachListenId(association->session, idStd);
             publishSelectedSessionListen(id, *association);
         }
         if (m_selectedHistory) {
-            const QString projPath = muzaiten::projections::historyAffinityProjectionPath(*m_selectedHistory);
+            const std::string projPath = muzaiten::projections::historyAffinityProjectionPath(*m_selectedHistory);
             if (const auto delta = muzaiten::projections::HistoryAffinityRegistry::deltaFor(projPath)) {
                 delta->recordListen(listenFileId, listenRecId, startedAt, /*isImported=*/false);
             }
         }
-        if (staged && !m_delivery->accept(id)) {
-            historyFailed(m_delivery->lastError());
+        if (staged && !m_delivery->accept(idStd)) {
+            historyFailed(QString::fromStdString(m_delivery->lastError()));
             return;
         }
         accepted();
     };
     auto sent = m_catalogueOwner->submit(m_alive.token(), std::move(command), done);
     if (!sent) {
-        m_delivery->discard(id);
+        m_delivery->discard(idStd);
         done(std::unexpected(sent.error()));
         return;
     }
@@ -291,7 +295,7 @@ std::string backfillId(std::string_view prefix, const muzaiten::native::Json &co
 }
 
 muzaiten::musicdata::Value backfillEvidence(std::string_view id, std::string_view subject,
-    std::string_view kind, qint64 when, muzaiten::musicdata::Value value)
+    std::string_view kind, std::int64_t when, muzaiten::musicdata::Value value)
 {
     using namespace muzaiten::musicdata;
     auto body = object();
@@ -308,49 +312,47 @@ muzaiten::musicdata::Value backfillEvidence(std::string_view id, std::string_vie
 
 }
 
-void AppCore::publishBackfillPage(const QString &account, ScrobbleBackfill::Observations rows,
+void AppCore::publishBackfillPage(std::string account, ScrobbleBackfill::Observations rows,
     ScrobbleBackfill::PageReply reply)
 {
     using namespace muzaiten::domain;
     using namespace muzaiten::musicdata;
     if (!m_catalogueOwner || m_shutdownStarted)
-        return reply(0, QStringLiteral("History writer is unavailable"));
+        return reply(0, "History writer is unavailable");
     const auto core = CoreStore::open(m_selectedHistory->corePath());
-    if (!core) return reply(0, QString::fromStdString(core.error().detail));
+    if (!core) return reply(0, core.error().detail);
     const auto installation = core->installation();
     const auto history = HistoryStore::open(*m_selectedHistory);
-    if (!installation || !history) return reply(0, QStringLiteral("History installation is unavailable"));
+    if (!installation || !history) return reply(0, "History installation is unavailable");
     const auto historyInstallation = history->installation();
-    if (!historyInstallation) return reply(0, QString::fromStdString(historyInstallation.error().detail));
+    if (!historyInstallation) return reply(0, historyInstallation.error().detail);
     using muzaiten::native::Json;
-    namespace jsonqt = muzaiten::jsonqt;
-    const auto listener = QString::fromStdString(installation->listener);
-    const bool imports = std::holds_alternative<QList<ListenHistoryStore::ImportedListen>>(rows);
-    const auto service = imports ? ListenHistoryStore::ListenBrainz : ListenHistoryStore::LastFm;
-    const auto lineageId = backfillId("history", Json::array({jsonqt::jstr(listener), jsonqt::jstr(service), jsonqt::jstr(account)}));
+    const bool imports = std::holds_alternative<std::vector<ListenHistoryStore::ImportedListen>>(rows);
+    const std::string service = imports ? ListenHistoryStore::ListenBrainz : ListenHistoryStore::LastFm;
+    const auto lineageId = backfillId("history", Json::array({installation->listener, service, account}));
     auto lineage = object();
     setMember(lineage, "id", stringValue(lineageId));
     setMember(lineage, "listener", stringValue(installation->listener));
     setMember(lineage, "kind", stringValue("imported"));
     std::vector<CatalogueItem> batch{{RecordKind::History, encodeRecord(lineage)}};
-    const auto match = [&core](const QString &path, const QString &mbid) -> std::string {
-        if (!mbid.isEmpty()) {
-            const auto result = core->identifierLookup("musicbrainz-recording:" + mbid.toStdString());
+    const auto match = [&core](const std::string &path, const std::string &mbid) -> std::string {
+        if (!mbid.empty()) {
+            const auto result = core->identifierLookup("musicbrainz-recording:" + mbid);
             if (result && result->state == IdentifierLookupState::Unique)
                 return result->matches.front().canonical;
         }
-        if (path.isEmpty()) return {};
-        const auto selected = core->ratingSelection(path.toStdString());
+        if (path.empty()) return {};
+        const auto selected = core->ratingSelection(path);
         return selected && *selected ? (*selected)->recording : std::string();
     };
     if (imports) {
-        for (const auto &row : std::get<QList<ListenHistoryStore::ImportedListen>>(rows)) {
-            const Json coordinate = Json::array({lineageId, jsonqt::jstr(row.providerRow)});
+        for (const auto &row : std::get<std::vector<ListenHistoryStore::ImportedListen>>(rows)) {
+            const Json coordinate = Json::array({lineageId, row.providerRow});
             const auto id = backfillId("listen", coordinate);
             // An already imported observation retains its original matching
             // decision even if the catalogue has changed since the first read.
             const auto existing = history->find(id);
-            if (!existing) return reply(0, QString::fromStdString(existing.error().detail));
+            if (!existing) return reply(0, existing.error().detail);
             if (*existing) continue;
             auto listen = object();
             setMember(listen, "id", stringValue(id));
@@ -363,42 +365,43 @@ void AppCore::publishBackfillPage(const QString &account, ScrobbleBackfill::Obse
             setMember(at, "anchor", stringValue("start"));
             setMember(listen, "at", std::move(at));
             auto display = object();
-            setMember(display, "artist", stringValue(row.artist.toStdString()));
-            setMember(display, "title", stringValue(row.title.toStdString()));
-            setMember(display, "album", stringValue(row.album.toStdString()));
+            setMember(display, "artist", stringValue(row.artist));
+            setMember(display, "title", stringValue(row.title));
+            setMember(display, "album", stringValue(row.album));
             setMember(listen, "display", std::move(display));
             if (const auto recording = match(row.matchedTrackPath, row.mbRecordingId); !recording.empty())
                 setMember(listen, "recording", stringValue(recording));
             batch.push_back({RecordKind::Listen, encodeRecord(listen)});
-            const auto providerJson = jsonqt::toJsonBytes(Json{
-                {"provider", jsonqt::jstr(service)},
-                {"account", jsonqt::jstr(account)},
-                {"row", jsonqt::jstr(row.providerRow)},
+            const auto providerJson = muzaiten::native::dumpJson(Json{
+                {"provider", service},
+                {"account", account},
+                {"row", row.providerRow},
                 {"listened_at", row.listenedAtSecs},
-                {"title", jsonqt::jstr(row.title)},
-                {"artist", jsonqt::jstr(row.artist)},
-                {"album", jsonqt::jstr(row.album)},
-                {"recording_mbid", jsonqt::jstr(row.mbRecordingId)},
-                {"source_row", jsonqt::parseJsonObject(row.providerEvidence).value_or(Json::object())},
+                {"title", row.title},
+                {"artist", row.artist},
+                {"album", row.album},
+                {"recording_mbid", row.mbRecordingId},
+                {"source_row", muzaiten::jsonqt::parseJsonObject(QByteArray::fromStdString(row.providerEvidence)).value_or(Json::object())},
             });
-            const Bytes provider(providerJson.cbegin(), providerJson.cend());
+            const Bytes provider(reinterpret_cast<const std::uint8_t *>(providerJson.data()),
+                                 reinterpret_cast<const std::uint8_t *>(providerJson.data() + providerJson.size()));
             auto evidence = backfillEvidence(backfillId("evidence", coordinate), id, "provider-row/1",
                 row.listenedAtSecs, Value{provider});
             batch.push_back({RecordKind::Evidence, encodeRecord(evidence)});
         }
     } else {
-        for (const auto &row : std::get<QList<ListenHistoryStore::PlaycountBaseline>>(rows)) {
+        for (const auto &row : std::get<std::vector<ListenHistoryStore::PlaycountBaseline>>(rows)) {
             auto value = object();
-            setMember(value, "source", stringValue(service.toStdString()));
-            setMember(value, "artist", stringValue(row.artist.toStdString()));
-            setMember(value, "title", stringValue(row.title.toStdString()));
+            setMember(value, "source", stringValue(service));
+            setMember(value, "artist", stringValue(row.artist));
+            setMember(value, "title", stringValue(row.title));
             setMember(value, "count", Value{static_cast<std::uint64_t>(row.count)});
             setMember(value, "synced_at", Value{static_cast<std::uint64_t>(row.syncedAtSecs) * 1000});
-            if (!row.mbRecordingId.isEmpty()) setMember(value, "recording_mbid", stringValue(row.mbRecordingId.toStdString()));
+            if (!row.mbRecordingId.empty()) setMember(value, "recording_mbid", stringValue(row.mbRecordingId));
             if (const auto recording = match(row.matchedTrackPath, row.mbRecordingId); !recording.empty())
                 setMember(value, "recording", stringValue(recording));
-            const auto id = backfillId("evidence", Json::array({lineageId, jsonqt::jstr(row.artist), jsonqt::jstr(row.title),
-                jsonqt::jstr(row.mbRecordingId), row.syncedAtSecs, row.count}));
+            const auto id = backfillId("evidence", Json::array({lineageId, row.artist, row.title,
+                row.mbRecordingId, row.syncedAtSecs, row.count}));
             auto evidence = backfillEvidence(id, lineageId, "aggregate-count/1", row.syncedAtSecs, std::move(value));
             batch.push_back({RecordKind::Evidence, encodeRecord(evidence)});
         }
@@ -407,30 +410,34 @@ void AppCore::publishBackfillPage(const QString &account, ScrobbleBackfill::Obse
         [this, reply](CoreResult<HistoryCommit> result) {
             if (result) reply(static_cast<int>(result->insertedObservations), {});
             else {
-                const auto error = QString::fromStdString(result.error().detail);
-                historyFailed(error);
-                reply(0, error);
+                historyFailed(QString::fromStdString(result.error().detail));
+                reply(0, result.error().detail);
             }
         });
-    if (!submitted) reply(0, QString::fromStdString(submitted.error().detail));
+    if (!submitted) reply(0, submitted.error().detail);
 }
 
 QString AppCore::backfillMeta(const QString &key) const
 {
-    return m_delivery ? m_delivery->metaValue(key) : m_listenHistory ? m_listenHistory->metaValue(key) : QString();
+    const std::string k = key.toStdString();
+    if (m_delivery) return QString::fromStdString(m_delivery->metaValue(k));
+    if (m_listenHistory) return QString::fromStdString(m_listenHistory->metaValue(k));
+    return {};
 }
 
 void AppCore::setBackfillMeta(const QString &key, const QString &value)
 {
+    const std::string k = key.toStdString();
+    const std::string v = value.toStdString();
     if (m_delivery) {
-        if (!m_delivery->setMetaValue(key, value)) historyFailed(m_delivery->lastError());
-    } else if (m_listenHistory && !m_listenHistory->setMetaValue(key, value)) {
-        historyFailed(m_listenHistory->lastError());
+        if (!m_delivery->setMetaValue(k, v)) historyFailed(QString::fromStdString(m_delivery->lastError()));
+    } else if (m_listenHistory && !m_listenHistory->setMetaValue(k, v)) {
+        historyFailed(QString::fromStdString(m_listenHistory->lastError()));
     }
 }
 
 bool AppCore::canResumeListenBrainzBackfill() const
 {
-    return !backfillMeta(ScrobbleBackfill::OldestTsMetaKey).isEmpty()
-        && backfillMeta(ScrobbleBackfill::CanceledMetaKey).isEmpty();
+    return !backfillMeta(QString::fromStdString(ScrobbleBackfill::OldestTsMetaKey)).isEmpty()
+        && backfillMeta(QString::fromStdString(ScrobbleBackfill::CanceledMetaKey)).isEmpty();
 }

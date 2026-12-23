@@ -9,15 +9,15 @@
 
 #include "native/Json.h"
 
-#include <QHash>
-#include <QSet>
-#include <QString>
-#include <QStringList>
-#include <QVector>
-
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 class Database;
 class FeatureStore;
@@ -31,64 +31,74 @@ namespace muzaiten::domain { class HistoryPath; class HistoryStore; }
 // RadioWorkerStores during a start preparation. A null store reads as empty.
 class RadioSources final {
 public:
+    using GroupPeersMap = std::unordered_map<std::int64_t, std::vector<std::string>>;
+
     RadioSources(const Database *library, const FeatureStore *features, const ListenHistoryStore *history);
     RadioSources(const Database *library, const FeatureStore *features,
         std::shared_ptr<const muzaiten::domain::HistoryPath> selected,
-        std::shared_ptr<const QHash<qint64, QStringList>> groupPeers = {});
+        std::shared_ptr<const GroupPeersMap> groupPeers = {});
 
     const Database *library() const { return m_library; }
     const FeatureStore *features() const;
-    QHash<qint64, QStringList> selectedGroupPeers() const;
+    GroupPeersMap selectedGroupPeers() const;
 
     bool isOpen() const;
-    QString error() const;
-    qint64 revision() const;
+    std::string error() const;
+    std::int64_t revision() const;
     muzaiten::domain::CoreResult<muzaiten::domain::GenreSettings> genreSettings() const;
-    Track trackForPath(const QString &path) const;
-    QVector<Track> randomTracks(int count, const QSet<QString> &excludePaths) const;
-    QVector<Track> tracksForArtist(const QString &artist) const;
-    QVector<QPair<QString, int>> genreCountsForArtist(const QString &artist) const;
-    QSet<QString> flaggedPaths(Database::TrackFlag flag) const;
-    bool trackFlag(const QString &path, Database::TrackFlag flag) const;
+    Track trackForPath(const std::string &path) const;
+    std::vector<Track> randomTracks(int count, const std::unordered_set<std::string> &excludePaths) const;
+    std::vector<Track> tracksForArtist(const std::string &artist) const;
+    std::vector<std::pair<std::string, int>> genreCountsForArtist(const std::string &artist) const;
+    std::unordered_set<std::string> flaggedPaths(Database::TrackFlag flag) const;
+    bool trackFlag(const std::string &path, Database::TrackFlag flag) const;
     bool trackFlag(const Track &track, Database::TrackFlag flag) const;
 
-    QStringList foldedGenresForTrack(const QString &path, const QHash<QString, QString> &genreAliases,
-                                     const QSet<QString> &ignoredRadioGenres) const;
+    std::vector<std::string> foldedGenresForTrack(const std::string &path,
+                                                  const std::unordered_map<std::string, std::string> &genreAliases,
+                                                  const std::unordered_set<std::string> &ignoredRadioGenres) const;
     // Library-wide path -> song key map with content groups merged
     // (SongIdentity::resolvedSongKeys). Reads every track: library scale.
-    QHash<QString, QString> resolvedSongKeys() const;
-    void attachFeatures(QVector<TrackScorer::Candidate> &candidates) const;
+    std::unordered_map<std::string, std::string> resolvedSongKeys() const;
+    void attachFeatures(std::vector<TrackScorer::Candidate> &candidates) const;
     void attachFeatures(TrackScorer::Candidate &candidate) const;
-    QStringList neighborCandidatePaths(const QStringList &anchorPaths) const;
-    QStringList expandedNeighborCandidatePaths(const QStringList &anchorPaths, int maxTracks = 2000) const;
-    QHash<qint64, QVector<float>> embeddingsForSession(const QVector<TrackScorer::Candidate> &pool,
-                                                       const QVector<TrackScorer::Candidate> &anchors = {}) const;
-    TrackScorer::Candidate seedCandidate(const Track &seed, const QStringList &seedGenresFolded,
-                                         const QHash<QString, QString> &resolvedSongKeys) const;
-    QVector<TrackScorer::Candidate> candidatePool(const QStringList &informativeGenres,
-                                                  const QHash<QString, QString> &genreAliases,
-                                                  const QSet<QString> &ignoredRadioGenres,
-                                                  const QHash<QString, QString> &resolvedSongKeys,
-                                                  const QStringList &neighborAnchorPaths = {}) const;
-    QVector<TrackScorer::Candidate> fallbackPool(int limit, const QHash<QString, QString> &genreAliases,
-                                                 const QSet<QString> &ignoredRadioGenres,
-                                                 const QHash<QString, QString> &resolvedSongKeys) const;
-    QHash<QString, double> genreIdf(const QHash<QString, QString> &genreAliases,
-                                    const QSet<QString> &ignoredRadioGenres) const;
-    QHash<QString, TrackScorer::Affinity> affinities(const QHash<QString, QString> &resolvedSongKeys) const;
-    Track bestCopyForPick(const Track &track, const QSet<QString> &blockedPaths) const;
-    Track resolvePick(const QString &path, const QSet<QString> &blockedPaths) const;
+    std::vector<std::string> neighborCandidatePaths(const std::vector<std::string> &anchorPaths) const;
+    std::vector<std::string> expandedNeighborCandidatePaths(const std::vector<std::string> &anchorPaths,
+                                                            int maxTracks = 2000) const;
+    std::unordered_map<std::int64_t, std::vector<float>> embeddingsForSession(
+        const std::vector<TrackScorer::Candidate> &pool,
+        const std::vector<TrackScorer::Candidate> &anchors = {}) const;
+    TrackScorer::Candidate seedCandidate(const Track &seed, const std::vector<std::string> &seedGenresFolded,
+                                         const std::unordered_map<std::string, std::string> &resolvedSongKeys) const;
+    std::vector<TrackScorer::Candidate> candidatePool(const std::vector<std::string> &informativeGenres,
+                                                      const std::unordered_map<std::string, std::string> &genreAliases,
+                                                      const std::unordered_set<std::string> &ignoredRadioGenres,
+                                                      const std::unordered_map<std::string, std::string> &resolvedSongKeys,
+                                                      const std::vector<std::string> &neighborAnchorPaths = {}) const;
+    std::vector<TrackScorer::Candidate> fallbackPool(int limit,
+                                                     const std::unordered_map<std::string, std::string> &genreAliases,
+                                                     const std::unordered_set<std::string> &ignoredRadioGenres,
+                                                     const std::unordered_map<std::string, std::string> &resolvedSongKeys) const;
+    std::unordered_map<std::string, double> genreIdf(const std::unordered_map<std::string, std::string> &genreAliases,
+                                                     const std::unordered_set<std::string> &ignoredRadioGenres) const;
+    std::unordered_map<std::string, TrackScorer::Affinity> affinities(
+        const std::unordered_map<std::string, std::string> &resolvedSongKeys) const;
+    Track bestCopyForPick(const Track &track, const std::unordered_set<std::string> &blockedPaths) const;
+    Track resolvePick(const std::string &path, const std::unordered_set<std::string> &blockedPaths) const;
 
 private:
     struct Selected;
     bool ensureCatalogueSnapshot(bool allowCompile) const;
     const SelectedRadioLibrary::Files &localFiles() const;
-    const SelectedRadioLibrary::File *localFile(const QString &path) const;
-    QVector<RadioCandidateRow> localCandidateRows(int limit, const QStringList &paths = {},
-        const QStringList &genres = {}, const QHash<QString, QString> &aliases = {},
-        const QSet<QString> &ignored = {}) const;
-    QHash<QString, TrackScorer::Affinity> localAffinities(const QHash<QString, QString> &keys,
-        const QSet<QString> &noLearn) const;
+    const SelectedRadioLibrary::File *localFile(const std::string &path) const;
+    std::vector<RadioCandidateRow> localCandidateRows(
+        int limit, const std::vector<std::string> &paths = {},
+        const std::vector<std::string> &genres = {},
+        const std::unordered_map<std::string, std::string> &aliases = {},
+        const std::unordered_set<std::string> &ignored = {}) const;
+    std::unordered_map<std::string, TrackScorer::Affinity> localAffinities(
+        const std::unordered_map<std::string, std::string> &keys,
+        const std::unordered_set<std::string> &noLearn) const;
     std::shared_ptr<Selected> m_selected;
     const Database *m_library = nullptr;
     const FeatureStore *m_features = nullptr;
@@ -99,7 +109,7 @@ private:
 // part of radio at all (it is only when AppCore's own copy opened).
 struct RadioStorePaths {
     StoreFile library;
-    QString features;
+    std::string features;
     StoreFile history;
     bool featuresOpen = false;
     std::shared_ptr<const muzaiten::domain::HistoryPath> selected = {};
@@ -118,9 +128,9 @@ public:
     RadioWorkerStores(const RadioWorkerStores &) = delete;
     RadioWorkerStores &operator=(const RadioWorkerStores &) = delete;
 
-    bool isOpen() const { return m_error.isEmpty(); }
-    QString error() const { return m_error; }
-    qint64 libraryRevision() const { return m_libraryRevision; }
+    bool isOpen() const { return m_error.empty(); }
+    std::string error() const { return m_error; }
+    std::int64_t libraryRevision() const { return m_libraryRevision; }
     RadioSources sources() const;
 
 private:
@@ -128,9 +138,9 @@ private:
     std::unique_ptr<FeatureStore> m_features;
     std::unique_ptr<ListenHistoryStore> m_history;
     std::optional<RadioSources> m_selected;
-    qint64 m_libraryRevision = -1;
+    std::int64_t m_libraryRevision = -1;
     bool m_inTransaction = false;
-    QString m_error;
+    std::string m_error;
 };
 
 // A worker preparation's result with the library revision of the snapshot it
@@ -138,8 +148,8 @@ private:
 template <typename Result>
 struct RadioPrepared {
     bool storesOpen = false;
-    QString error;
-    qint64 libraryRevision = -1;
+    std::string error;
+    std::int64_t libraryRevision = -1;
     Result result;
 };
 
@@ -147,41 +157,44 @@ struct RadioPrepared {
 // requested seed has left the library, which ends the start.
 struct SeededRadioInputs {
     bool seedsMissing = false;
-    QStringList seedPaths;
-    QVector<TrackScorer::Candidate> anchors;
-    QVector<TrackScorer::Candidate> pool;
-    QHash<QString, double> genreIdf;
-    QHash<QString, TrackScorer::Affinity> affinities;
-    QHash<qint64, QVector<float>> embeddings;
-    QHash<qint64, QStringList> groupPeers;
+    std::vector<std::string> seedPaths;
+    std::vector<TrackScorer::Candidate> anchors;
+    std::vector<TrackScorer::Candidate> pool;
+    std::unordered_map<std::string, double> genreIdf;
+    std::unordered_map<std::string, TrackScorer::Affinity> affinities;
+    std::unordered_map<std::int64_t, std::vector<float>> embeddings;
+    RadioSources::GroupPeersMap groupPeers;
 };
 
-SeededRadioInputs prepareSeededRadio(const RadioSources &sources, const QStringList &requestedSeedPaths);
+SeededRadioInputs prepareSeededRadio(const RadioSources &sources,
+                                     const std::vector<std::string> &requestedSeedPaths);
 
 // Optional test seam allowing callers to construct RadioSession instances with
-// a deterministic RNG without exposing Qt RNG types in app headers.
+// a deterministic RNG.
 struct RadioSessionFactory {
     std::function<std::unique_ptr<RadioSession>(
-        QVector<TrackScorer::Candidate>, QHash<QString, TrackScorer::Affinity>, QHash<QString, double>,
-        TrackScorer::Candidate, int, qint64, TrackScorer::Weights, QHash<qint64, QVector<float>>,
+        std::vector<TrackScorer::Candidate>, std::unordered_map<std::string, TrackScorer::Affinity>,
+        std::unordered_map<std::string, double>, TrackScorer::Candidate, int, std::int64_t,
+        TrackScorer::Weights, std::unordered_map<std::int64_t, std::vector<float>>,
         TrackScorer::RadioSessionDecay)> makeSeeded;
     std::function<std::shared_ptr<RadioSession>(
-        QVector<TrackScorer::Candidate>, QHash<QString, TrackScorer::Affinity>, QHash<QString, double>,
-        int, qint64, TrackScorer::Weights, QHash<qint64, QVector<float>>,
+        std::vector<TrackScorer::Candidate>, std::unordered_map<std::string, TrackScorer::Affinity>,
+        std::unordered_map<std::string, double>, int, std::int64_t, TrackScorer::Weights,
+        std::unordered_map<std::int64_t, std::vector<float>>,
         TrackScorer::RadioSessionDecay)> makeAnchorless;
 };
 
 // A mix or taste-seed (pool) start, fully decided by the runtime thread before the
 // preparation runs; the preparation draws the opening picks too.
 struct PoolRadioRequest {
-    QString mode;
+    std::string mode;
     std::optional<TasteProfile> taste;
-    QString tasteName;
+    std::string tasteName;
     int batchSize = 15;
     int exploration = 30;
     TrackScorer::Weights weights;
     TrackScorer::RadioSessionDecay sessionDecay;
-    qint64 nowSecs = 0;
+    std::int64_t nowSecs = 0;
     RadioSessionFactory sessionFactory;
 };
 
@@ -189,8 +202,8 @@ struct PoolRadioRequest {
 // taste seed or the opening picks came out empty.
 struct PoolRadioStart {
     std::shared_ptr<RadioSession> session;
-    QVector<Track> picks;
-    QHash<qint64, QStringList> groupPeers;
+    std::vector<Track> picks;
+    RadioSources::GroupPeersMap groupPeers;
 };
 
 PoolRadioStart preparePoolRadio(const RadioSources &sources, const PoolRadioRequest &request);
@@ -200,39 +213,39 @@ PoolRadioStart preparePoolRadio(const RadioSources &sources, const PoolRadioRequ
 struct ArtistRadioInputs {
     Track representative;
     TrackScorer::Candidate seedCandidate;
-    QVector<TrackScorer::Candidate> pool;
-    QHash<QString, double> genreIdf;
-    QHash<QString, TrackScorer::Affinity> affinities;
-    QHash<qint64, QVector<float>> embeddings;
-    QHash<qint64, QStringList> groupPeers;
+    std::vector<TrackScorer::Candidate> pool;
+    std::unordered_map<std::string, double> genreIdf;
+    std::unordered_map<std::string, TrackScorer::Affinity> affinities;
+    std::unordered_map<std::int64_t, std::vector<float>> embeddings;
+    RadioSources::GroupPeersMap groupPeers;
 };
 
-ArtistRadioInputs prepareArtistRadio(const RadioSources &sources, const QString &artistName);
+ArtistRadioInputs prepareArtistRadio(const RadioSources &sources, const std::string &artistName);
 
 // Inputs of the ambient Radio shuffle session, drawn around `seed`: the
 // current track when it is in the library, otherwise empty.
 struct ShuffleRadioInputs {
     Track seed;
-    QVector<TrackScorer::Candidate> pool;
-    QHash<QString, double> genreIdf;
-    QHash<QString, TrackScorer::Affinity> affinities;
-    QHash<qint64, QVector<float>> embeddings;
-    QHash<qint64, QStringList> groupPeers;
+    std::vector<TrackScorer::Candidate> pool;
+    std::unordered_map<std::string, double> genreIdf;
+    std::unordered_map<std::string, TrackScorer::Affinity> affinities;
+    std::unordered_map<std::int64_t, std::vector<float>> embeddings;
+    RadioSources::GroupPeersMap groupPeers;
 };
 
-ShuffleRadioInputs prepareShuffleRadio(const RadioSources &sources, const QString &currentPath);
+ShuffleRadioInputs prepareShuffleRadio(const RadioSources &sources, const std::string &currentPath);
 
 // A saved session (the "radio.session.state" document) to resume, with the
 // runtime-thread values its rebuild depends on.
 struct RestoredRadioRequest {
     muzaiten::native::Json state = muzaiten::native::Json::object();
-    QString kind;
-    QString anchorMode;
+    std::string kind;
+    std::string anchorMode;
     int exploration = 30;
-    qint64 nowSecs = 0;
+    std::int64_t nowSecs = 0;
     TrackScorer::Weights weights;
     TrackScorer::RadioSessionDecay sessionDecay;
-    QString currentPath;
+    std::string currentPath;
 };
 
 // The rebuilt session with its constraint state restored. A null `session`
@@ -240,13 +253,13 @@ struct RestoredRadioRequest {
 // `discardReason`, when set, says why.
 struct RestoredRadio {
     std::shared_ptr<RadioSession> session;
-    QStringList seedPaths;
-    QString seedPath;
-    QString artistName;
-    QString representativePath;
-    QStringList artistWitnessPaths;
-    QHash<qint64, QStringList> groupPeers;
-    QString discardReason;
+    std::vector<std::string> seedPaths;
+    std::string seedPath;
+    std::string artistName;
+    std::string representativePath;
+    std::vector<std::string> artistWitnessPaths;
+    RadioSources::GroupPeersMap groupPeers;
+    std::string discardReason;
 };
 
 RestoredRadio prepareRestoredRadio(const RadioSources &sources, const RestoredRadioRequest &request);

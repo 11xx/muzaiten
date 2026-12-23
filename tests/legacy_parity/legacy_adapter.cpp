@@ -41,7 +41,7 @@ T await(const QString &operation, Submit submit)
     submit(context.token(), [result](Async::Result<T> ready) { result->emplace(std::move(ready)); });
     require(QTest::qWaitFor([&] { return result->has_value(); }, 5000), operation + ": timed out");
     auto &ready = result->value();
-    require(ready.ok(), operation + ": " + ready.error.message);
+    require(ready.ok(), operation + ": " + QString::fromStdString(ready.error.message));
     return std::move(ready.value.value());
 }
 
@@ -90,50 +90,51 @@ QString rawRating(const QString &path)
 }
 
 struct PlaylistSeed {
-    qint64 id;
-    QVector<qint64> occurrences;
+    std::int64_t id;
+    std::vector<std::int64_t> occurrences;
 };
 
 PlaylistSeed writePlaylist(AppCore &core, const QDir &music, const Track &a, const Track &other)
 {
     auto &store = *core.playlistDatabase();
-    const qint64 id = store.createPlaylist("Fixture playlist");
-    require(id > 0, "playlist: create failed " + store.lastError());
+    const std::int64_t id = store.createPlaylist("Fixture playlist");
+    require(id > 0, "playlist: create failed " + QString::fromStdString(store.lastError()));
     const PlaylistItem first{.trackPath = a.path, .titleSnapshot = a.title, .addedAt = firstPlay};
     const PlaylistItem between{.trackPath = other.path, .titleSnapshot = other.title, .addedAt = firstPlay};
-    const PlaylistItem missing{.trackPath = music.filePath(absent), .titleSnapshot = "Absent song",
+    const PlaylistItem missing{.trackPath = music.filePath(absent).toStdString(), .titleSnapshot = "Absent song",
                                .addedAt = firstPlay, .status = PlaylistItemStatus::Missing};
     const auto ids = store.appendItems(id, {first, first, between, missing});
-    require(ids.size() == 4, "playlist: append failed " + store.lastError());
+    require(ids.size() == 4, "playlist: append failed " + QString::fromStdString(store.lastError()));
     require(store.reorderItems(id, {ids.at(0), ids.at(2), ids.at(1), ids.at(3)}),
-            "playlist: reorder failed " + store.lastError());
+            "playlist: reorder failed " + QString::fromStdString(store.lastError()));
     return {id, ids};
 }
 
-QString occurrence(qint64 id, const QVector<qint64> &ids, const QStringList &names)
+QString occurrence(std::int64_t id, const std::vector<std::int64_t> &ids, const QStringList &names)
 {
-    const auto index = ids.indexOf(id);
-    return index < 0 ? QStringLiteral("unexpected id %1").arg(id) : names.at(index);
+    const auto it = std::find(ids.begin(), ids.end(), id);
+    return it == ids.end() ? QStringLiteral("unexpected id %1").arg(id)
+                           : names.at(static_cast<qsizetype>(std::distance(ids.begin(), it)));
 }
 
 struct HistorySeed {
-    QVector<qint64> listens;
-    QVector<qint64> plays;
+    std::vector<std::int64_t> listens;
+    std::vector<std::int64_t> plays;
 };
 
 HistorySeed writeHistory(HistoryWriter &writer, const Track &track)
 {
     HistorySeed ids;
-    for (const qint64 start : {firstPlay, secondPlay}) {
+    for (const std::int64_t start : {firstPlay, secondPlay}) {
         // Fixed, synthetic history through the same writer used by the runtime's trackers.
-        ids.listens.append(await<qint64>("history: record listen", [&](muzaiten::native::AliveToken, auto done) {
+        ids.listens.push_back(await<std::int64_t>("history: record listen", [&](muzaiten::native::AliveToken, auto done) {
             writer.recordListen(track, start, {}, std::move(done));
         }));
         const ListenHistoryStore::PlayEvent event{
             .startedAtSecs = start, .endedAtSecs = start + 2, .playedMs = 2000, .durationMs = 2000,
             .completion = 1.0, .outcome = "completed", .userInitiated = true, .source = "queue",
             .shuffleMode = "off", .track = track, .sessionId = "fixture-session"};
-        ids.plays.append(await<qint64>("history: record play", [&](muzaiten::native::AliveToken, auto done) {
+        ids.plays.push_back(await<std::int64_t>("history: record play", [&](muzaiten::native::AliveToken, auto done) {
             writer.recordPlayEvent(event, std::move(done));
         }));
     }
@@ -156,19 +157,21 @@ void writeQueues(CoreClient &client, const Track &a, const Track &b, const Track
 QJsonObject observeLibrary(LibraryReader::Stores &stores, const QDir &music)
 {
     // The batched frontend read preserves lookup positions, including an absent path.
-    const auto tracks = stores.library.tracksForPaths({music.filePath(copy), music.filePath(absent),
-                                                      music.filePath(chorus), music.filePath(interlude)});
+    const auto tracks = stores.library.tracksForPaths({music.filePath(copy).toStdString(), music.filePath(absent).toStdString(),
+                                                      music.filePath(chorus).toStdString(), music.filePath(interlude).toStdString()});
     QJsonArray lookups;
     for (Track track : tracks) {
-        if (track.path.isEmpty()) {
+        if (track.path.empty()) {
             lookups.append(QJsonValue::Null);
             continue;
         }
         stores.library.enrichTrackForStatus(track);
-        lookups.append(QJsonObject{{"path", relativePath(music, track.path)}, {"title", track.title},
-            {"artist", track.artistName}, {"recording", track.musicBrainz.recordingId}});
+        lookups.append(QJsonObject{{"path", relativePath(music, QString::fromStdString(track.path))},
+            {"title", QString::fromStdString(track.title)},
+            {"artist", QString::fromStdString(track.artistName)},
+            {"recording", QString::fromStdString(track.musicBrainz.recordingId)}});
     }
-    Track rated = stores.library.trackForPath(music.filePath(chorus));
+    Track rated = stores.library.trackForPath(music.filePath(chorus).toStdString());
     stores.library.enrichTrackForStatus(rated);
     return {{"library", lookups}, {"rating", QJsonObject{
         {"raw_tag", rawRating(music.filePath(chorus))}, {"scanned", rated.rating0To100},
@@ -184,11 +187,12 @@ QJsonObject observePlaylist(LibraryReader::Stores &stores, const QDir &music, co
     for (const auto &item : stores.playlists.items(seed.id)) {
         const auto id = occurrence(item.id, seed.occurrences, {"first-chorus", "second-chorus", "interlude", "absent"});
         rows.append(QJsonObject{{"occurrence", id}, {"ordinal", item.ordinal},
-            {"path", relativePath(music, item.trackPath)}, {"title_snapshot", item.titleSnapshot},
-            {"added_at", item.addedAt}, {"matched", item.status == PlaylistItemStatus::Matched},
+            {"path", relativePath(music, QString::fromStdString(item.trackPath))},
+            {"title_snapshot", QString::fromStdString(item.titleSnapshot)},
+            {"added_at", static_cast<qint64>(item.addedAt)}, {"matched", item.status == PlaylistItemStatus::Matched},
             {"missing", item.status == PlaylistItemStatus::Missing}});
     }
-    return {{"name", playlist.name}, {"item_count", playlist.itemCount}, {"rows", rows}};
+    return {{"name", QString::fromStdString(playlist.name)}, {"item_count", playlist.itemCount}, {"rows", rows}};
 }
 
 QJsonObject observeHistory(LibraryReader::Stores &stores, const QDir &music, const HistorySeed &seed)
@@ -197,15 +201,16 @@ QJsonObject observeHistory(LibraryReader::Stores &stores, const QDir &music, con
     QJsonArray listens;
     for (const auto &row : stores.history.historyRows(10)) {
         listens.append(QJsonObject{{"occurrence", occurrence(row.id, seed.listens, names)},
-            {"path", relativePath(music, row.track.path)}, {"listened_at", row.listenedAtSecs},
+            {"path", relativePath(music, QString::fromStdString(row.track.path))}, {"listened_at", static_cast<qint64>(row.listenedAtSecs)},
             {"owed_destinations", row.owedCount()}});
     }
     QJsonArray plays;
     for (const auto &row : stores.history.recentPlayEvents(10)) {
         plays.append(QJsonObject{{"occurrence", occurrence(row.id, seed.plays, names)},
-            {"path", relativePath(music, row.track.path)}, {"started_at", row.startedAtSecs},
-            {"ended_at", row.endedAtSecs}, {"played_ms", row.playedMs}, {"outcome", row.outcome},
-            {"session", row.sessionId}});
+            {"path", relativePath(music, QString::fromStdString(row.track.path))}, {"started_at", static_cast<qint64>(row.startedAtSecs)},
+            {"ended_at", static_cast<qint64>(row.endedAtSecs)}, {"played_ms", static_cast<qint64>(row.playedMs)},
+            {"outcome", QString::fromStdString(row.outcome)},
+            {"session", QString::fromStdString(row.sessionId)}});
     }
     return {{"listen_count", stores.history.totalCount()}, {"listens", listens},
             {"play_count", stores.history.playEventCount()}, {"plays", plays}};
@@ -220,7 +225,7 @@ QJsonObject observeQueues(CoreClient &client, const QDir &music)
                 QByteArray::fromStdString(muzaiten::native::dumpJsonSafe(client.queueSnapshots()))).object();
         }
         return QJsonDocument::fromJson(
-            client.environment().stateSettings->setting(QStringLiteral("queue.snapshots")).toUtf8()).object();
+            QByteArray::fromStdString(client.environment().stateSettings->setting("queue.snapshots"))).object();
     };
     const auto snapshotsRoot = loadSnapshotsRoot();
     const auto snapshotByKey = [&](const QString &key) -> QJsonObject {
@@ -238,7 +243,7 @@ QJsonObject observeQueues(CoreClient &client, const QDir &music)
     };
     const PlayerClient &player = *client.player();
     QJsonArray current;
-    for (const auto &track : player.queue()) current.append(relativePath(music, track.path));
+    for (const auto &track : player.queue()) current.append(relativePath(music, QString::fromStdString(track.path)));
 
     QJsonArray saved;
     for (const auto &entry : snapshotsRoot.value("saved").toArray()) {
@@ -265,7 +270,7 @@ QJsonObject readFlags(CoreClient &client, const QDir &music)
             const auto radio = core.database()->flaggedPaths(Database::TrackFlag::NeverRadio);
             const auto learning = core.database()->flaggedPaths(Database::TrackFlag::NoLearn);
             for (const auto *file : {chorus, copy, interlude, absent}) {
-                const auto path = music.filePath(file);
+                const std::string path = music.filePath(file).toStdString();
                 files.insert(file, QJsonObject{{neverRadio, radio.contains(path)}, {noLearn, learning.contains(path)}});
             }
             return files;
@@ -282,10 +287,10 @@ QJsonObject observe(const QDir &music)
         require(runtime.start(), "seed: runtime startup failed " + runtime.startupError());
         scan(runtime, music);
         AppCore &core = runtime.core();
-        const Track a = core.database()->trackForPath(music.filePath(chorus));
-        const Track b = core.database()->trackForPath(music.filePath(copy));
-        const Track other = core.database()->trackForPath(music.filePath(interlude));
-        require(!a.path.isEmpty() && !b.path.isEmpty() && !other.path.isEmpty(), "seed: scanned paths unavailable");
+        const Track a = core.database()->trackForPath(music.filePath(chorus).toStdString());
+        const Track b = core.database()->trackForPath(music.filePath(copy).toStdString());
+        const Track other = core.database()->trackForPath(music.filePath(interlude).toStdString());
+        require(!a.path.empty() && !b.path.empty() && !other.path.empty(), "seed: scanned paths unavailable");
 
         playlist = writePlaylist(core, music, a, other);
         history = writeHistory(*core.historyWriter(), a);

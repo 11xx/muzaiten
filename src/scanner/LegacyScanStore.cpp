@@ -1,12 +1,12 @@
 #include "scanner/LegacyScanStore.h"
 
 #include "db/Database.h"
-#include "db/SqlUtilQt.h"
+#include "native/Crypto.h"
 #include "native/SqliteDb.h"
 #include "scanner/ScanDelivery.h"
 #include "scanner/ScanIngestService.h"
 
-#include "native/Crypto.h"
+#include <filesystem>
 
 LegacyScanStore::LegacyScanStore(StoreFile library, Database &database, StoreFile playlists)
     : m_library(std::move(library)), m_database(database), m_playlists(std::move(playlists))
@@ -15,18 +15,18 @@ LegacyScanStore::LegacyScanStore(StoreFile library, Database &database, StoreFil
 
 LegacyScanStore::~LegacyScanStore() = default;
 
-QVector<ScanRoot> LegacyScanStore::enabledRoots() const { return m_database.enabledScanRoots(); }
-QStringList LegacyScanStore::pendingPaths(const QString &directory, int limit) const
+std::vector<ScanRoot> LegacyScanStore::enabledRoots() const { return m_database.enabledScanRoots(); }
+std::vector<std::string> LegacyScanStore::pendingPaths(const std::string &directory, int limit) const
 {
     return m_database.enumeratedOnlyPaths(directory, limit);
 }
 int LegacyScanStore::pendingCount() const { return m_database.enumeratedOnlyCount(); }
 
-void LegacyScanStore::clearPendingFill(std::function<void(bool ok, QString error)> done)
+void LegacyScanStore::clearPendingFill(std::function<void(bool ok, std::string error)> done)
 {
     auto runClear = [path = m_library.path(), done = std::move(done)]() mutable {
         bool ok = false;
-        QString error;
+        std::string error;
         muzaiten::native::SqliteOpenOptions opts;
         opts.readOnly = false;
         opts.createIfMissing = true;
@@ -36,17 +36,17 @@ void LegacyScanStore::clearPendingFill(std::function<void(bool ok, QString error
         opts.busyTimeoutMs = 5000;
         auto opened = muzaiten::native::SqliteDb::open(std::filesystem::path(path), opts);
         if (!opened) {
-            error = SqlUtil::fromUtf8(opened.error());
+            error = opened.error();
         } else {
             auto res = opened->exec("UPDATE tracks SET metadata_scanned = 1 WHERE metadata_scanned = 0 AND missing = 0;");
             if (!res) {
-                error = SqlUtil::fromUtf8(res.error());
+                error = res.error();
             } else {
                 ok = true;
             }
             opened->close();
         }
-        if (done) done(ok, error);
+        if (done) done(ok, std::move(error));
     };
     if (m_ingest) {
         m_ingest->whenCommitted(std::move(runClear));
@@ -55,12 +55,13 @@ void LegacyScanStore::clearPendingFill(std::function<void(bool ok, QString error
     }
 }
 
-std::expected<QHash<QString, TrackFingerprint>, QString> LegacyScanStore::fingerprints(const QString &root) const
+std::expected<std::unordered_map<std::string, TrackFingerprint>, std::string> LegacyScanStore::fingerprints(
+    const std::string &root) const
 {
-    Database reader(QStringLiteral("scan-fingerprints-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
-    if (!reader.openReadOnly(QString::fromStdString(m_library.path()))) return std::unexpected(reader.lastError());
+    Database reader("scan-fingerprints-" + muzaiten::native::randomUuidV4());
+    if (!reader.openReadOnly(m_library.path())) return std::unexpected(reader.lastError());
     auto selected = reader.trackFingerprints(root);
-    if (selected) selected->remove(root);
+    if (selected) selected->erase(root);
     return selected;
 }
 
@@ -70,41 +71,43 @@ void LegacyScanStore::beginSession()
         m_ingest = std::make_unique<ScanIngestService>(m_library, ScanIngestService::Options{.playlists = m_playlists});
         const auto guard = aliveToken();
         m_ingest->stopped.connect(guard, [this]() { stopped(); });
-        m_ingest->placeholdersCommitted.connect(guard, [this](quint64 run, qsizetype rows) {
+        m_ingest->placeholdersCommitted.connect(guard, [this](std::uint64_t run, std::size_t rows) {
             placeholdersCommitted(run, rows);
         });
-        m_ingest->tracksCommitted.connect(guard, [this](quint64 run, QVector<Track> tracks) {
+        m_ingest->tracksCommitted.connect(guard, [this](std::uint64_t run, std::vector<Track> tracks) {
             tracksCommitted(run, std::move(tracks));
         });
-        m_ingest->missingMarked.connect(guard, [this](quint64, const QStringList &paths) {
-            if (!paths.isEmpty()) missingCommitted(paths);
+        m_ingest->missingMarked.connect(guard, [this](std::uint64_t, const std::vector<std::string> &paths) {
+            if (!paths.empty()) missingCommitted(paths);
         });
-        m_ingest->presentMarked.connect(guard, [this](quint64, const QStringList &paths) {
-            if (!paths.isEmpty()) presentCommitted(paths);
+        m_ingest->presentMarked.connect(guard, [this](std::uint64_t, const std::vector<std::string> &paths) {
+            if (!paths.empty()) presentCommitted(paths);
         });
         m_ingest->playlistsChanged.connect(guard, [this]() { playlistsChanged(); });
-        m_ingest->failed.connect(guard, [this](quint64 run, QString error) {
+        m_ingest->failed.connect(guard, [this](std::uint64_t run, std::string error) {
             failed(run, std::move(error));
         });
     }
     m_ingest->beginSession();
 }
 
-void LegacyScanStore::cancelRun(quint64 run)
+void LegacyScanStore::cancelRun(std::uint64_t run)
 {
-    if (const auto delivery = m_deliveries.value(run).lock()) {
-        delivery->close();
+    if (const auto it = m_deliveries.find(run); it != m_deliveries.end()) {
+        if (const auto delivery = it->second.lock()) {
+            delivery->close();
+        }
     }
 }
 
 void LegacyScanStore::configurePipeline(ScanPipeline *, const Run &run, const std::shared_ptr<ScanDelivery> &delivery)
 {
     for (auto it = m_deliveries.begin(); it != m_deliveries.end();) {
-        if (it.value().expired()) it = m_deliveries.erase(it);
+        if (it->second.expired()) it = m_deliveries.erase(it);
         else ++it;
     }
     if (delivery) {
-        m_deliveries.insert(run.id, delivery);
+        m_deliveries[run.id] = delivery;
     }
 }
 
@@ -114,22 +117,22 @@ void LegacyScanStore::endSession()
     m_ingest->endSession();
 }
 
-void LegacyScanStore::submitPlaceholders(const Run &run, QVector<Track> tracks, std::shared_ptr<ScanDelivery> delivery)
+void LegacyScanStore::submitPlaceholders(const Run &run, std::vector<Track> tracks, std::shared_ptr<ScanDelivery> delivery)
 {
     m_ingest->submitPlaceholders(run.id, std::move(tracks), std::move(delivery));
 }
 
-void LegacyScanStore::submitTracks(const Run &run, QVector<Track> tracks, std::shared_ptr<ScanDelivery> delivery)
+void LegacyScanStore::submitTracks(const Run &run, std::vector<Track> tracks, std::shared_ptr<ScanDelivery> delivery)
 {
     m_ingest->submitTracks(run.id, std::move(tracks), std::move(delivery));
 }
 
-void LegacyScanStore::submitMissing(const Run &run, QStringList paths, std::shared_ptr<ScanDelivery> delivery)
+void LegacyScanStore::submitMissing(const Run &run, std::vector<std::string> paths, std::shared_ptr<ScanDelivery> delivery)
 {
     m_ingest->submitMissing(run.id, std::move(paths), std::move(delivery));
 }
 
-void LegacyScanStore::submitPresent(const Run &run, QStringList paths, std::shared_ptr<ScanDelivery> delivery)
+void LegacyScanStore::submitPresent(const Run &run, std::vector<std::string> paths, std::shared_ptr<ScanDelivery> delivery)
 {
     m_ingest->submitPresent(run.id, std::move(paths), std::move(delivery));
 }
@@ -139,7 +142,7 @@ void LegacyScanStore::reconcileAvailability(const Run &run, const std::shared_pt
     m_ingest->reconcileAvailability(run.id, run.rootPath, delivery);
 }
 
-void LegacyScanStore::stampRoot(const Run &run, QString error, ScanRootAvailability)
+void LegacyScanStore::stampRoot(const Run &run, std::string error, ScanRootAvailability)
 {
     m_ingest->stampScanRoot(run.id, run.rootId, std::move(error));
 }

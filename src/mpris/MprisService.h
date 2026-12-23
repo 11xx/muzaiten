@@ -8,8 +8,10 @@
 #include "playback/PlaybackBackend.h"
 #include "player/PlayerCore.h"
 
+#include <cstdint>
 #include <initializer_list>
 #include <memory>
+#include <string>
 
 class Database;
 
@@ -32,34 +34,34 @@ public:
     void setDatabase(const Database *database);
 
     bool isRegistered() const;
-    QString serviceName() const;
+    std::string serviceName() const;
 
-    QString playbackStatus() const;
+    std::string playbackStatus() const;
     muzaiten::native::Json metadata() const;
-    QString currentTrackJson() const;
-    QString currentTrackJson(PlaybackBackend::State state) const;
+    std::string currentTrackJson() const;
+    std::string currentTrackJson(PlaybackBackend::State state) const;
     double volume() const;
-    qlonglong positionUsec() const;
-    qlonglong durationUsec() const;
+    std::int64_t positionUsec() const;
+    std::int64_t durationUsec() const;
     bool canGoNext() const;
     bool canGoPrevious() const;
     bool canPlay() const;
     bool canPause() const;
     bool canSeek() const;
     // MPRIS LoopStatus: "None" / "Track" / "Playlist".
-    QString loopStatus() const;
+    std::string loopStatus() const;
     bool shuffle() const;
-    QString currentTrackObjectPath() const;
+    std::string currentTrackObjectPath() const;
 
     void setTrack(const Track &track, MetadataBlob::FullMetadata metadata = {});
     void setPlaybackState(PlaybackBackend::State state);
-    void setPositionMs(qint64 positionMs);
-    void setDurationMs(qint64 durationMs);
+    void setPositionMs(std::int64_t positionMs);
+    void setDurationMs(std::int64_t durationMs);
     void setVolume(double volume0To1);
     void setQueueCapabilities(bool canGoPrevious, bool canGoNext, bool canPlay);
     void setRepeatMode(RepeatMode mode);
     void setShuffleMode(ShuffleMode mode);
-    void setArtworkUrl(const QString &url);
+    void setArtworkUrl(const std::string &url);
 
     muzaiten::native::Signal<> raiseRequested;
     muzaiten::native::Signal<RepeatMode> repeatModeRequested;
@@ -70,18 +72,18 @@ public:
     muzaiten::native::Signal<> playPauseRequested;
     muzaiten::native::Signal<> stopRequested;
     muzaiten::native::Signal<> playRequested;
-    muzaiten::native::Signal<qint64> seekRequested;
-    muzaiten::native::Signal<qint64> relativeSeekRequested;
+    muzaiten::native::Signal<std::int64_t> seekRequested;
+    muzaiten::native::Signal<std::int64_t> relativeSeekRequested;
     muzaiten::native::Signal<double> volumeRequested;
 
 private:
     struct BusState;
 
     void emitPropertiesChanged(const char *interfaceName, std::initializer_list<const char *> names);
-    void emitSeeked(qlonglong positionUsec);
+    void emitSeeked(std::int64_t positionUsec);
     muzaiten::native::Json buildMetadata(const Track &track) const;
 
-    QString trackObjectPath(const Track &track) const;
+    std::string trackObjectPath(const Track &track) const;
 
     muzaiten::native::EventLoop *m_loop = nullptr;
     muzaiten::native::AliveGuard m_alive;
@@ -89,20 +91,20 @@ private:
     PlayerCore *m_player = nullptr;
     muzaiten::native::AliveToken m_playerAlive;
     std::unique_ptr<BusState> m_bus;
-    QString m_serviceName;
+    std::string m_serviceName;
     bool m_registered = false;
     bool m_serviceRegistered = false;
     bool m_objectRegistered = false;
     Track m_track;
     MetadataBlob::FullMetadata m_currentMeta;  // decoded blob for m_track (rich tags)
     PlaybackBackend::State m_state = PlaybackBackend::State::Stopped;
-    qint64 m_positionMs = 0;
-    qint64 m_durationMs = 0;
+    std::int64_t m_positionMs = 0;
+    std::int64_t m_durationMs = 0;
     double m_volume = 1.0;
     bool m_canGoPrevious = false;
     bool m_canGoNext = false;
     bool m_canPlay = false;
     RepeatMode m_repeatMode = RepeatMode::Off;
     ShuffleMode m_shuffleMode = ShuffleMode::Off;
-    QString m_artworkUrl;
+    std::string m_artworkUrl;
 };

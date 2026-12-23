@@ -39,7 +39,7 @@ public:
 
     Async::RequestId resolve(const Track &track, ResolvePurpose purpose, Done done) override;
     Async::RequestId resolve(const Track &track, ResolvePurpose purpose,
-                             const QualityPolicy &policy, Done done, quint64 timingAttempt = 0) override;
+                             const QualityPolicy &policy, Done done, std::uint64_t timingAttempt = 0) override;
     void cancel(Async::RequestId request) override;
 
     bool requiresPlaybackAdmission(const Track &track) const override;
@@ -47,13 +47,13 @@ public:
     bool sourceIsCurrent(const PlayableSource &source) const override;
     Async::RequestId checkLease(const MediaLease &lease, CheckDone done) override;
     void releaseLease(const MediaLease &lease) override;
-    std::optional<quint64> beginRead(const PlayableSource &source, bool speculative) override;
-    void endRead(const QString &extensionId, quint64 reservation) override;
+    std::optional<std::uint64_t> beginRead(const PlayableSource &source, bool speculative) override;
+    void endRead(const std::string &extensionId, std::uint64_t reservation) override;
     void setLeaseInvalidatedCallback(LeaseInvalidated callback) override;
     std::optional<ServiceRouteResult> trackRoute(
         const Track &track,
         ServiceRoutingTable::TrackUse use = ServiceRoutingTable::TrackUse::Playback) const override;
-    QString playbackWaitReason(const Track &track, const ServiceRouteResult &route) const override;
+    std::string playbackWaitReason(const Track &track, const ServiceRouteResult &route) const override;
 
     // Test controls
     PlayableSource makeSourceFor(const Track &track, qint64 expiresAtMs = 0,

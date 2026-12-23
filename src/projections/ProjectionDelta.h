@@ -3,8 +3,6 @@
 #include "core/Track.h"
 #include "projections/MappedProjection.h"
 
-#include <QVector>
-
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -341,18 +339,18 @@ public:
 
     using Chunk = std::vector<Track>;
 
-    static ChunkedQueueProjection fromTracks(const QVector<Track> &tracks,
+    static ChunkedQueueProjection fromTracks(const std::vector<Track> &tracks,
                                              std::size_t chunkSize = kDefaultChunkSize)
     {
         ChunkedQueueProjection proj;
         proj.m_chunkSize = std::max<std::size_t>(1, chunkSize);
-        proj.m_totalRows = static_cast<std::size_t>(tracks.size());
+        proj.m_totalRows = tracks.size();
         for (std::size_t off = 0; off < proj.m_totalRows; off += proj.m_chunkSize) {
             const std::size_t count = std::min(proj.m_chunkSize, proj.m_totalRows - off);
             auto chunk = std::make_shared<Chunk>();
             chunk->reserve(count);
             for (std::size_t i = 0; i < count; ++i) {
-                chunk->push_back(tracks.at(static_cast<qsizetype>(off + i)));
+                chunk->push_back(tracks[off + i]);
             }
             proj.m_chunks.push_back(std::move(chunk));
         }
@@ -361,8 +359,8 @@ public:
 
     ChunkedQueueProjection rechunk(std::size_t newChunkSize) const
     {
-        QVector<Track> flat;
-        flat.reserve(static_cast<qsizetype>(m_totalRows));
+        std::vector<Track> flat;
+        flat.reserve(m_totalRows);
         for (const auto &chunk : m_chunks) {
             for (const Track &t : *chunk) flat.push_back(t);
         }
@@ -381,22 +379,22 @@ public:
         return (*m_chunks[c])[i];
     }
 
-    QVector<Track> slice(std::size_t offset, std::size_t count) const
+    std::vector<Track> slice(std::size_t offset, std::size_t count) const
     {
-        QVector<Track> out;
+        std::vector<Track> out;
         if (offset >= m_totalRows || count == 0) return out;
         const std::size_t end = std::min(m_totalRows, offset + count);
-        out.reserve(static_cast<qsizetype>(end - offset));
+        out.reserve(end - offset);
         for (std::size_t idx = offset; idx < end; ++idx) {
             out.push_back(*at(idx));
         }
         return out;
     }
 
-    QStringList occurrenceIds() const
+    std::vector<std::string> occurrenceIds() const
     {
-        QStringList ids;
-        ids.reserve(static_cast<qsizetype>(m_totalRows));
+        std::vector<std::string> ids;
+        ids.reserve(m_totalRows);
         for (const auto &chunk : m_chunks) {
             for (const Track &t : *chunk) ids.push_back(t.queueOccurrenceId);
         }

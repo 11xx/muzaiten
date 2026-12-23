@@ -2,29 +2,27 @@
 
 #include "core/MusicSort.h"
 #include "core/Track.h"
+#include "native/Utf8.h"
 #include "search/fold/Fold.h"
 
-#include <QSet>
-
 #include <algorithm>
+#include <cstdint>
 #include <numeric>
+#include <unordered_set>
 
 namespace Search {
 
 namespace {
 
-bool isLosslessCodec(const QString &codec)
+bool isLosslessCodec(std::string_view codec)
 {
-    static const QSet<QString> kLossless = {
-        QStringLiteral("flac"), QStringLiteral("alac"), QStringLiteral("wav"),
-        QStringLiteral("aiff"), QStringLiteral("aif"),  QStringLiteral("ape"),
-        QStringLiteral("wv"),   QStringLiteral("tak"),  QStringLiteral("dsf"),
-        QStringLiteral("dff"),  QStringLiteral("tta"),  QStringLiteral("shn"),
+    static const std::unordered_set<std::string> kLossless = {
+        "flac", "alac", "wav", "aiff", "aif", "ape",
+        "wv",   "tak",  "dsf", "dff",  "tta", "shn",
     };
-    return kLossless.contains(codec.toLower());
+    return kLossless.contains(muzaiten::native::toLowerAscii(codec));
 }
 
-// Build the minimal Track needed for MusicSort::compareField.
 Track toTrack(const SearchRecord &r)
 {
     Track t;
@@ -33,7 +31,7 @@ Track toTrack(const SearchRecord &r)
     t.albumArtistName  = r.albumArtistName;
     t.albumTitle       = r.albumTitle;
     t.date             = r.date;
-    t.originalDate     = r.date;   // SearchRecord carries a single date string
+    t.originalDate     = r.date;
     t.trackNumber      = r.trackNumber;
     t.discNumber       = r.discNumber;
     t.durationMs       = r.durationMs;
@@ -44,7 +42,7 @@ Track toTrack(const SearchRecord &r)
     return t;
 }
 
-int cmpInt(qint64 a, qint64 b)
+int cmpInt(std::int64_t a, std::int64_t b)
 {
     return a < b ? -1 : (a > b ? 1 : 0);
 }
@@ -55,22 +53,22 @@ int audioQualityScore(const SearchRecord &rec)
 {
     int s = 0;
     if (isLosslessCodec(rec.codec)) s += 4'000'000;
-    s += rec.bitDepth * 100'000;       // 0 today; dominates within lossless once scanned
-    s += rec.sampleRateHz / 100;       // 96000 -> 960, 44100 -> 441
-    s += rec.bitrateKbps;              // differentiates lossy
+    s += rec.bitDepth * 100'000;
+    s += rec.sampleRateHz / 100;
+    s += rec.bitrateKbps;
     s += rec.channels * 50;
     return s;
 }
 
-void ResultRanker::sort(QVector<ScoredResult> &results) const
+void ResultRanker::sort(std::vector<ScoredResult> &results) const
 {
     if (results.size() < 2) return;
 
-    QVector<RankRule> rules;
+    std::vector<RankRule> rules;
     for (const RankRule &r : m_config.rules) {
         if (r.enabled) rules.push_back(r);
     }
-    if (rules.isEmpty()) return; // keep the engine's relevance order
+    if (rules.empty()) return;
 
     const bool needTrack = std::any_of(rules.begin(), rules.end(), [](const RankRule &r) {
         return r.kind == RankKind::LibraryOrder || r.kind == RankKind::MusicField;
@@ -79,36 +77,36 @@ void ResultRanker::sort(QVector<ScoredResult> &results) const
         return r.kind == RankKind::AudioQuality;
     });
 
-    const int n = static_cast<int>(results.size());
-    QVector<Track> tracks;
-    QVector<int> quality;
+    const std::size_t n = results.size();
+    std::vector<Track> tracks;
+    std::vector<int> quality;
     if (needTrack) {
         tracks.resize(n);
-        for (int i = 0; i < n; ++i) tracks[i] = toTrack(results[i].rec);
+        for (std::size_t i = 0; i < n; ++i) tracks[i] = toTrack(results[i].rec);
     }
     if (needQuality) {
         quality.resize(n);
-        for (int i = 0; i < n; ++i) quality[i] = audioQualityScore(results[i].rec);
+        for (std::size_t i = 0; i < n; ++i) quality[i] = audioQualityScore(results[i].rec);
     }
 
-    QVector<QString> foldedPrefixes(rules.size());
-    for (qsizetype i = 0; i < rules.size(); ++i) {
-        if (rules[i].kind == RankKind::PreferredDirectory && !rules[i].param.isEmpty()) {
-            QString prefix = Fold::foldSegments(rules[i].param);
-            while (prefix.size() > 1 && prefix.endsWith(QLatin1Char('/'))) {
-                prefix.chop(1);
+    std::vector<std::string> foldedPrefixes(rules.size());
+    for (std::size_t i = 0; i < rules.size(); ++i) {
+        if (rules[i].kind == RankKind::PreferredDirectory && !rules[i].param.empty()) {
+            std::string prefix = Fold::foldSegments(rules[i].param);
+            while (prefix.size() > 1 && prefix.back() == '/') {
+                prefix.pop_back();
             }
             foldedPrefixes[i] = std::move(prefix);
         }
     }
 
-    const auto matchesDirectory = [](const QString &normPath, const QString &prefix) -> bool {
-        if (prefix.isEmpty() || !normPath.startsWith(prefix)) return false;
-        if (prefix == QLatin1String("/")) return true;
-        return normPath.size() == prefix.size() || normPath.at(prefix.size()) == QLatin1Char('/');
+    const auto matchesDirectory = [](std::string_view normPath, std::string_view prefix) -> bool {
+        if (prefix.empty() || !normPath.starts_with(prefix)) return false;
+        if (prefix == "/") return true;
+        return normPath.size() == prefix.size() || normPath[prefix.size()] == '/';
     };
 
-    auto ruleCmp = [&](qsizetype ruleIdx, int a, int b) -> int {
+    auto ruleCmp = [&](std::size_t ruleIdx, std::size_t a, std::size_t b) -> int {
         const RankRule &rule = rules[ruleIdx];
         const bool desc = rule.dir == MusicSort::SortDirection::Descending;
         switch (rule.kind) {
@@ -121,11 +119,11 @@ void ResultRanker::sort(QVector<ScoredResult> &results) const
             return desc ? -raw : raw;
         }
         case RankKind::PreferredDirectory: {
-            const QString &p = foldedPrefixes[ruleIdx];
+            const std::string &p = foldedPrefixes[ruleIdx];
             const int ha = matchesDirectory(results[a].rec.normPath, p) ? 1 : 0;
             const int hb = matchesDirectory(results[b].rec.normPath, p) ? 1 : 0;
             int raw = cmpInt(ha, hb);
-            return desc ? -raw : raw; // desc => preferred (hit) first
+            return desc ? -raw : raw;
         }
         case RankKind::MusicField: {
             int raw = MusicSort::compareField(rule.field, tracks[a], tracks[b]);
@@ -145,19 +143,19 @@ void ResultRanker::sort(QVector<ScoredResult> &results) const
         return 0;
     };
 
-    QVector<int> order(n);
-    std::iota(order.begin(), order.end(), 0);
-    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-        for (qsizetype i = 0; i < rules.size(); ++i) {
+    std::vector<std::size_t> order(n);
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+        for (std::size_t i = 0; i < rules.size(); ++i) {
             const int c = ruleCmp(i, a, b);
             if (c != 0) return c < 0;
         }
-        return false; // full tie: stable_sort preserves engine (relevance) order
+        return false;
     });
 
-    QVector<ScoredResult> reordered;
+    std::vector<ScoredResult> reordered;
     reordered.reserve(n);
-    for (int idx : order) reordered.push_back(std::move(results[idx]));
+    for (std::size_t idx : order) reordered.push_back(std::move(results[idx]));
     results = std::move(reordered);
 }
 

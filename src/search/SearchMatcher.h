@@ -3,12 +3,13 @@
 #include "search/SearchQuery.h"
 #include "search/fold/Fold.h"
 
-#include <QString>
-#include <QStringView>
 #include <array>
-#include <QVector>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace Search {
 
@@ -23,34 +24,30 @@ enum class MatchFieldRole {
     Path,
     Filename,
     Codec,
-    Extension,   // the name on disk; `codec:` and `ext:` answer different questions
+    Extension,
 };
 
 struct MatchField {
     MatchFieldRole role = MatchFieldRole::Free;
-    QString text;
-    QString normText;
+    std::string text;
+    std::string normText;
     int weight = 100;
 };
 
-// Build a MatchField whose normalized form comes from the shared fold engine, so
-// the in-panel document filter matches by the same diacritic/script/romaji rules
-// and alternate readings as the library index. `text` keeps its original casing
-// for display.
-inline MatchField makeField(MatchFieldRole role, const QString &text, int weight)
+inline MatchField makeField(MatchFieldRole role, std::string_view text, int weight)
 {
-    return {role, text, Fold::foldSegments(text), weight};
+    return {role, std::string(text), Fold::foldSegments(text), weight};
 }
 
 struct MatchNumeric {
     TermKind kind = TermKind::Year;
-    qint64 value = 0;
+    std::int64_t value = 0;
 };
 
 struct MatchDocument {
     int row = -1;
-    QVector<MatchField> fields;
-    QVector<MatchNumeric> numeric;
+    std::vector<MatchField> fields;
+    std::vector<MatchNumeric> numeric;
 };
 
 struct PanelMatch {
@@ -58,77 +55,66 @@ struct PanelMatch {
     int score = 0;
 };
 
-// Whether text[start, start + length) has a word boundary at both ends, fzf's
-// rule for a `'word'` term: each end is the text's edge or a character other
-// than a letter, a digit or a combining mark. Characters outside the BMP are
-// judged whole, never by their surrogate halves.
-bool atWordBoundaries(QStringView text, qsizetype start, qsizetype length);
-// The first occurrence of `needle` at or after `from` with a word boundary at
+// Whether text[start, start + length) (byte offsets in UTF-8) has a word
+// boundary at both ends, fzf's rule for a 'word' term.
+bool atWordBoundaries(std::string_view text, std::size_t start, std::size_t length);
+
+// The first byte offset of needle at or after from with a word boundary at
 // both ends, or -1.
-qsizetype indexOfWord(QStringView text, QStringView needle, qsizetype from = 0);
+std::ptrdiff_t indexOfWord(std::string_view text, std::string_view needle, std::size_t from = 0);
 
 int matchDocument(const MatchDocument &doc, const SearchQuery &query, bool fuzzyMode);
-QVector<PanelMatch> matchDocumentsInDisplayOrder(const QVector<MatchDocument> &docs,
-                                                  const SearchQuery &query,
-                                                  bool fuzzyMode);
+std::vector<PanelMatch> matchDocumentsInDisplayOrder(const std::vector<MatchDocument> &docs,
+                                                     const SearchQuery &query,
+                                                     bool fuzzyMode);
 
-inline int firstPanelMatchRow(const QVector<MatchDocument> &docs, const QString &text)
+inline int firstPanelMatchRow(const std::vector<MatchDocument> &docs, std::string_view text)
 {
-    if (text.trimmed().isEmpty()) return -1;
-    const auto matches = matchDocumentsInDisplayOrder(docs, SearchQuery::parse(text), false);
-    return matches.isEmpty() ? -1 : matches.first().row;
+    if (text.empty()) return -1;
+    const auto q = SearchQuery::parse(text);
+    if (q.isEmpty()) return -1;
+    const auto matches = matchDocumentsInDisplayOrder(docs, q, false);
+    return matches.empty() ? -1 : matches.front().row;
 }
 
-// Hot-path matcher for the library index. This keeps SearchIndex from building
-// per-record document vectors while sharing the same term/scoring rules.
 int matchSearchRecord(const SearchRecord &rec, const SearchQuery &query, bool fuzzyMode);
 
-// Character-presence masks for the six folded record fields.
 enum NormSlot { NormTitle, NormArtist, NormAlbumArtist, NormAlbum, NormFilename, NormPath, NormSlotCount };
-using NormMasks = std::array<quint64, NormSlotCount>;
-quint64 normCharacterMask(QStringView text);
+using NormMasks = std::array<std::uint64_t, NormSlotCount>;
+std::uint64_t normCharacterMask(std::string_view text);
 NormMasks recordNormMasks(const SearchRecord &rec);
-QVector<quint64> termCharacterMasks(const SearchQuery &query);
-// Whether a text term matches the path field inside one folder name or the
-// file name rather than across the whole path: a fuzzy free-text term without
-// '/' does, so letters scattered over several folders never add up to a match.
+std::vector<std::uint64_t> termCharacterMasks(const SearchQuery &query);
+
 bool pathByComponent(const Term &term, bool fuzzyMode);
-// Whether the index may decide a term's path field through its folder table:
-// every term that matches by component, and every unanchored exact term
-// without '/', whose substring lies inside one component anyway.
 bool usesPathTree(const Term &term, bool fuzzyMode);
-// Decides a text term's path field through the index's folder table: with
-// `score` false it returns 0 when the path holds the term and INT_MIN when not;
-// with `score` true it returns the best fuzzy score of one component (weight
-// not included), or INT_MIN.
-using PathTermLookup = std::function_ref<int(qsizetype term, bool score)>;
+
+using PathTermLookup = std::function_ref<int(std::size_t term, bool score)>;
 int matchSearchRecordBound(const SearchRecord &rec, const NormMasks &masks,
-                           const SearchQuery &query, const QVector<quint64> &termMasks,
+                           const SearchQuery &query, const std::vector<std::uint64_t> &termMasks,
                            bool fuzzyMode, bool *exact,
                            const PathTermLookup *pathLookup = nullptr);
 int scoreSearchRecord(const SearchRecord &rec, const NormMasks &masks,
-                      const SearchQuery &query, const QVector<quint64> &termMasks,
+                      const SearchQuery &query, const std::vector<std::uint64_t> &termMasks,
                       bool fuzzyMode, const PathTermLookup *pathLookup = nullptr);
 
-// Zero-copy UTF-8 view over a mapped PackedTrack for SearchIndex::match().
 struct MappedRecordView {
     std::array<std::string_view, NormSlotCount> norms{};
     std::string_view codec;
     std::string_view extension;
     int year = 0;
     int rating0To100 = -1;
-    qint64 durationMs = 0;
+    std::int64_t durationMs = 0;
     int sampleRateHz = 0;
     int bitrateKbps = 0;
     int channels = 0;
 };
 
 int matchSearchRecordBound(const MappedRecordView &rec, const NormMasks &masks,
-                           const SearchQuery &query, const QVector<quint64> &termMasks,
+                           const SearchQuery &query, const std::vector<std::uint64_t> &termMasks,
                            bool fuzzyMode, bool *exact,
                            const PathTermLookup *pathLookup = nullptr);
 int scoreSearchRecord(const MappedRecordView &rec, const NormMasks &masks,
-                      const SearchQuery &query, const QVector<quint64> &termMasks,
+                      const SearchQuery &query, const std::vector<std::uint64_t> &termMasks,
                       bool fuzzyMode, const PathTermLookup *pathLookup = nullptr);
 
 } // namespace Search

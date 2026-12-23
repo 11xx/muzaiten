@@ -1,10 +1,9 @@
 #include "scanner/LibraryScanner.h"
+
 #include "core/AudioExtensions.h"
 #include "core/MediaRef.h"
-
+#include "native/Utf8.h"
 #include "scanner/TagReader.h"
-
-#include <QSet>
 
 #include <filesystem>
 #include <string>
@@ -12,29 +11,23 @@
 
 namespace {
 
-QString lowerSuffix(const QString &path)
+std::string lowerSuffix(std::string_view path)
 {
-    const QByteArray bytes = path.toUtf8();
-    const std::string name = std::filesystem::path(
-                                 std::string(bytes.constData(), static_cast<std::size_t>(bytes.size())))
-                                 .filename()
-                                 .string();
+    const std::string name = std::filesystem::path(path).filename().string();
     const std::size_t dot = name.rfind('.');
     if (dot == std::string::npos) {
         return {};
     }
-    return QString::fromUtf8(name.data() + dot + 1, static_cast<qsizetype>(name.size() - dot - 1)).toLower();
+    return muzaiten::native::toLowerAscii(std::string_view(name).substr(dot + 1));
 }
 
 } // namespace
 
-QVector<Track> LibraryScanner::scan(const QString &rootPath) const
+std::vector<Track> LibraryScanner::scan(const std::string &rootPath) const
 {
-    QVector<Track> tracks;
+    std::vector<Track> tracks;
     if (isExtensionMedia(rootPath)) return tracks;
-    const QByteArray rootBytes = rootPath.toUtf8();
-    const std::filesystem::path rawRoot(
-        std::string(rootBytes.constData(), static_cast<std::size_t>(rootBytes.size())));
+    const std::filesystem::path rawRoot(rootPath);
     std::error_code ec;
     const std::filesystem::file_status rootStatus = std::filesystem::symlink_status(rawRoot, ec);
     if (ec || !std::filesystem::is_directory(rootStatus) || std::filesystem::is_symlink(rootStatus)) {
@@ -59,11 +52,10 @@ QVector<Track> LibraryScanner::scan(const QString &rootPath) const
         if (::access(nativePath.c_str(), R_OK) != 0) {
             continue;
         }
-        const QString path = QString::fromUtf8(nativePath.data(), static_cast<qsizetype>(nativePath.size()));
-        if (!isSupportedAudioFile(path)) {
+        if (!isSupportedAudioFile(nativePath)) {
             continue;
         }
-        tracks.push_back(reader.read(path));
+        tracks.push_back(reader.read(nativePath));
     }
     return tracks;
 }
@@ -71,21 +63,20 @@ QVector<Track> LibraryScanner::scan(const QString &rootPath) const
 // Audio-only extensions. MP4-family audio enters through m4a/m4b; bare .mp4 is
 // excluded because nothing downstream tells an audio stream from a video one,
 // so admitting it would file movies as library tracks.
-const QSet<QString> &LibraryScanner::supportedAudioExtensions()
+const std::unordered_set<std::string> &LibraryScanner::supportedAudioExtensions()
 {
-    static const QSet<QString> extensions = [] {
-        QSet<QString> result;
-        result.reserve(static_cast<qsizetype>(muzaiten::kSupportedAudioExtensions.size()));
+    static const std::unordered_set<std::string> extensions = [] {
+        std::unordered_set<std::string> result;
+        result.reserve(muzaiten::kSupportedAudioExtensions.size());
         for (const auto ext : muzaiten::kSupportedAudioExtensions) {
-            result.insert(QString::fromLatin1(ext.data(), static_cast<qsizetype>(ext.size())));
+            result.emplace(ext);
         }
         return result;
     }();
     return extensions;
 }
 
-bool LibraryScanner::isSupportedAudioFile(const QString &path)
+bool LibraryScanner::isSupportedAudioFile(std::string_view path)
 {
     return !isExtensionMedia(path) && supportedAudioExtensions().contains(lowerSuffix(path));
 }
-

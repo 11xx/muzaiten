@@ -3,7 +3,7 @@
 #include "app/StartupStorage.h"
 #include "app/StoreGeneration.h"
 #include "core/ConsoleWriter.h"
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "core/StartupTiming.h"
 
 int runStorageCheck()
@@ -20,6 +20,7 @@ int runStorageCheck()
     } catch (const StartupStorage::Failure &failure) {
         report = failure.report;
     }
-    muzaiten::core::ConsoleWriter(stdout) << muzaiten::jsonqt::toJsonBytes(report.json()) << '\n';
+    muzaiten::core::ConsoleWriter out(stdout);
+    out << muzaiten::jsonqt::toJsonBytes(report.json()) << '\n';
     return report.ok() ? 0 : 2;
 }

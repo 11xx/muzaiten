@@ -6,10 +6,8 @@
 #include "native/BinaryStream.h"
 #include "native/Crypto.h"
 #include "native/Fs.h"
+#include "native/Utf8.h"
 #include "search/fold/Fold.h"
-
-#include <QByteArray>
-#include <QHash>
 
 #include <zstd.h>
 
@@ -30,26 +28,12 @@ namespace Search::IndexCache {
 
 namespace {
 
-constexpr quint32 kMagic = 0x4D5A5349; // "MZSI"
-constexpr int     kZstdLevel = 3;
+constexpr std::uint32_t kMagic = 0x4D5A5349; // "MZSI"
+constexpr int           kZstdLevel = 3;
 
-// Records are stored in independently compressed chunks, so neither side ever
-// holds more than one chunk's payload. A chunk closes at a record count or at
-// kChunkTargetBytes, whichever comes first; the reader refuses any chunk that
-// claims more than kMaxChunkBytes or kMaxChunkRecords, so a corrupt or
-// tampered file cannot request an absurd allocation.
-constexpr quint64 kMaxChunkBytes = 64ull * 1024 * 1024;
-constexpr quint32 kMaxChunkRecords = 65536;
-
-// The header's identity strings are short (an id and a file path); a longer
-// declared length can only come from a damaged or tampered file.
-constexpr quint32 kMaxHeaderStringBytes = 64 * 1024;
-
-std::string encodePath(const QString &path)
-{
-    const QByteArray utf8 = path.toUtf8();
-    return std::string(utf8.constData(), static_cast<std::size_t>(utf8.size()));
-}
+constexpr std::uint64_t kMaxChunkBytes = 64ull * 1024 * 1024;
+constexpr std::uint32_t kMaxChunkRecords = 65536;
+constexpr std::uint32_t kMaxHeaderStringBytes = 64 * 1024;
 
 class ScopedFd final {
 public:
@@ -104,12 +88,12 @@ bool fsyncFd(int fd) noexcept
 
 class FdReader final {
 public:
-    explicit FdReader(int fd, quint64 fileSize) noexcept
+    explicit FdReader(int fd, std::uint64_t fileSize) noexcept
         : m_fd(fd), m_fileSize(fileSize)
     {
     }
 
-    quint64 remaining() const noexcept
+    std::uint64_t remaining() const noexcept
     {
         return m_offset <= m_fileSize ? (m_fileSize - m_offset) : 0;
     }
@@ -170,80 +154,76 @@ public:
         return true;
     }
 
-    bool readU32(quint32 &out) noexcept
+    bool readU32(std::uint32_t &out) noexcept
     {
         unsigned char b[4]{};
         if (!readExact(b, 4)) return false;
-        out = (static_cast<quint32>(b[0]) << 24)
-            | (static_cast<quint32>(b[1]) << 16)
-            | (static_cast<quint32>(b[2]) << 8)
-            | static_cast<quint32>(b[3]);
+        out = (static_cast<std::uint32_t>(b[0]) << 24)
+            | (static_cast<std::uint32_t>(b[1]) << 16)
+            | (static_cast<std::uint32_t>(b[2]) << 8)
+            | static_cast<std::uint32_t>(b[3]);
         return true;
     }
 
-    bool readI32(qint32 &out) noexcept
+    bool readI32(std::int32_t &out) noexcept
     {
-        quint32 u = 0;
+        std::uint32_t u = 0;
         if (!readU32(u)) return false;
-        out = static_cast<qint32>(u);
+        out = static_cast<std::int32_t>(u);
         return true;
     }
 
-    bool readU64(quint64 &out) noexcept
+    bool readU64(std::uint64_t &out) noexcept
     {
         unsigned char b[8]{};
         if (!readExact(b, 8)) return false;
-        out = (static_cast<quint64>(b[0]) << 56)
-            | (static_cast<quint64>(b[1]) << 48)
-            | (static_cast<quint64>(b[2]) << 40)
-            | (static_cast<quint64>(b[3]) << 32)
-            | (static_cast<quint64>(b[4]) << 24)
-            | (static_cast<quint64>(b[5]) << 16)
-            | (static_cast<quint64>(b[6]) << 8)
-            | static_cast<quint64>(b[7]);
+        out = (static_cast<std::uint64_t>(b[0]) << 56)
+            | (static_cast<std::uint64_t>(b[1]) << 48)
+            | (static_cast<std::uint64_t>(b[2]) << 40)
+            | (static_cast<std::uint64_t>(b[3]) << 32)
+            | (static_cast<std::uint64_t>(b[4]) << 24)
+            | (static_cast<std::uint64_t>(b[5]) << 16)
+            | (static_cast<std::uint64_t>(b[6]) << 8)
+            | static_cast<std::uint64_t>(b[7]);
         return true;
     }
 
-    bool readI64(qint64 &out) noexcept
+    bool readI64(std::int64_t &out) noexcept
     {
-        quint64 u = 0;
+        std::uint64_t u = 0;
         if (!readU64(u)) return false;
-        out = static_cast<qint64>(u);
+        out = static_cast<std::int64_t>(u);
         return true;
     }
 
-    bool readBoundedString(QString &out)
+    bool readBoundedString(std::string &out)
     {
-        quint32 byteLen = 0;
+        std::uint32_t byteLen = 0;
         if (!readU32(byteLen)) return false;
-        if (byteLen == 0xFFFFFFFFu) {
-            out = QString();
+        if (byteLen == 0xFFFFFFFFu || byteLen == 0) {
+            out.clear();
             return true;
         }
         if (byteLen > kMaxHeaderStringBytes || (byteLen % 2u) != 0u) {
             return false;
         }
-        if (byteLen == 0) {
-            out = QStringLiteral("");
-            return true;
-        }
         std::vector<unsigned char> raw(byteLen);
         if (!readExact(raw.data(), byteLen)) return false;
-        const qsizetype units = static_cast<qsizetype>(byteLen / 2u);
-        out.resize(units);
-        auto *dst = reinterpret_cast<char16_t *>(out.data());
-        for (qsizetype i = 0; i < units; ++i) {
-            dst[i] = static_cast<char16_t>(
-                (static_cast<unsigned int>(raw[static_cast<std::size_t>(i * 2)]) << 8u)
-                | static_cast<unsigned int>(raw[static_cast<std::size_t>(i * 2 + 1)]));
+        const std::size_t units = byteLen / 2u;
+        std::u16string wide(units, u'\0');
+        for (std::size_t i = 0; i < units; ++i) {
+            wide[i] = static_cast<char16_t>(
+                (static_cast<unsigned int>(raw[i * 2]) << 8u)
+                | static_cast<unsigned int>(raw[i * 2 + 1]));
         }
+        out = muzaiten::native::utf16ToUtf8(wide);
         return true;
     }
 
 private:
     int m_fd = -1;
-    quint64 m_fileSize = 0;
-    quint64 m_offset = 0;
+    std::uint64_t m_fileSize = 0;
+    std::uint64_t m_offset = 0;
     unsigned char m_buf[16384]{};
     std::size_t m_bufPos = 0;
     std::size_t m_bufLen = 0;
@@ -252,35 +232,34 @@ private:
 struct ZstdCCtxDeleter { void operator()(ZSTD_CCtx *ctx) const { ZSTD_freeCCtx(ctx); } };
 struct ZstdDCtxDeleter { void operator()(ZSTD_DCtx *ctx) const { ZSTD_freeDCtx(ctx); } };
 
-bool zstdCompressInto(ZSTD_CCtx *ctx, const QByteArray &raw, QByteArray &out)
+bool zstdCompressInto(ZSTD_CCtx *ctx, const std::vector<std::uint8_t> &raw, std::vector<std::uint8_t> &out)
 {
-    const size_t bound = ZSTD_compressBound(static_cast<size_t>(raw.size()));
+    const size_t bound = ZSTD_compressBound(raw.size());
     if (bound == 0 || bound > static_cast<size_t>(std::numeric_limits<int>::max())) {
         return false;
     }
-    out.resize(static_cast<int>(bound));
+    out.resize(bound);
     const size_t written = ctx
-        ? ZSTD_compressCCtx(ctx, out.data(), bound, raw.constData(), static_cast<size_t>(raw.size()), kZstdLevel)
-        : ZSTD_compress(out.data(), bound, raw.constData(), static_cast<size_t>(raw.size()), kZstdLevel);
+        ? ZSTD_compressCCtx(ctx, out.data(), bound, raw.data(), raw.size(), kZstdLevel)
+        : ZSTD_compress(out.data(), bound, raw.data(), raw.size(), kZstdLevel);
     if (ZSTD_isError(written)) {
         out.clear();
         return false;
     }
-    out.resize(static_cast<int>(written));
+    out.resize(written);
     return true;
 }
 
-bool zstdDecompressInto(ZSTD_DCtx *ctx, const QByteArray &blob, quint64 rawSize, QByteArray &out)
+bool zstdDecompressInto(ZSTD_DCtx *ctx, const std::vector<std::uint8_t> &blob, std::uint64_t rawSize,
+                        std::vector<std::uint8_t> &out)
 {
-    if (blob.isEmpty() || rawSize == 0 || rawSize > kMaxChunkBytes) {
+    if (blob.empty() || rawSize == 0 || rawSize > kMaxChunkBytes) {
         return false;
     }
-    out.resize(static_cast<int>(rawSize));
+    out.resize(static_cast<std::size_t>(rawSize));
     const size_t written = ctx
-        ? ZSTD_decompressDCtx(ctx, out.data(), static_cast<size_t>(rawSize),
-                              blob.constData(), static_cast<size_t>(blob.size()))
-        : ZSTD_decompress(out.data(), static_cast<size_t>(rawSize),
-                          blob.constData(), static_cast<size_t>(blob.size()));
+        ? ZSTD_decompressDCtx(ctx, out.data(), static_cast<size_t>(rawSize), blob.data(), blob.size())
+        : ZSTD_decompress(out.data(), static_cast<size_t>(rawSize), blob.data(), blob.size());
     if (ZSTD_isError(written) || written != static_cast<size_t>(rawSize)) {
         out.clear();
         return false;
@@ -288,62 +267,58 @@ bool zstdDecompressInto(ZSTD_DCtx *ctx, const QByteArray &blob, quint64 rawSize,
     return true;
 }
 
-void writeQStringBe(muzaiten::native::BinaryWriter &w, const QString &s)
+// Preserves the v7 UTF-16BE wire encoding so existing on-disk caches stay valid.
+void writeStringBe(muzaiten::native::BinaryWriter &w, std::string_view s)
 {
-    if (s.isNull()) {
-        w.writeBe32(0xFFFFFFFFu);
+    if (s.empty()) {
+        w.writeBe32(0u);
         return;
     }
-    const qsizetype len = s.size();
-    w.writeBe32(static_cast<uint32_t>(len * 2));
-    const auto *units = reinterpret_cast<const uint16_t *>(s.constData());
-    for (qsizetype i = 0; i < len; ++i) {
-        w.writeBe16(units[i]);
+    const std::u16string wide = muzaiten::native::utf8ToUtf16Lossy(s);
+    w.writeBe32(static_cast<uint32_t>(wide.size() * 2));
+    for (const char16_t u : wide) {
+        w.writeBe16(static_cast<uint16_t>(u));
     }
 }
 
-void writeQStringListBe(muzaiten::native::BinaryWriter &w, const QStringList &list)
+void writeStringListBe(muzaiten::native::BinaryWriter &w, const std::vector<std::string> &list)
 {
     w.writeBe32(static_cast<uint32_t>(list.size()));
-    for (const QString &item : list) {
-        writeQStringBe(w, item);
+    for (const std::string &item : list) {
+        writeStringBe(w, item);
     }
 }
 
-bool readQStringBe(muzaiten::native::BinaryReader &r, QString &out)
+bool readStringBe(muzaiten::native::BinaryReader &r, std::string &out)
 {
     uint32_t byteLen = 0;
     if (!r.readBe32(byteLen)) return false;
-    if (byteLen == 0xFFFFFFFFu) {
-        out = QString();
+    if (byteLen == 0xFFFFFFFFu || byteLen == 0) {
+        out.clear();
         return true;
     }
     if ((byteLen % 2u) != 0u || byteLen > r.remaining()) return false;
-    if (byteLen == 0) {
-        out = QStringLiteral("");
-        return true;
-    }
     std::span<const uint8_t> raw;
     if (!r.readBytes(byteLen, raw)) return false;
-    const qsizetype units = static_cast<qsizetype>(byteLen / 2u);
-    out.resize(units);
-    auto *dst = reinterpret_cast<char16_t *>(out.data());
-    for (qsizetype i = 0; i < units; ++i) {
-        dst[i] = static_cast<char16_t>(muzaiten::native::readBe16(raw.data() + static_cast<size_t>(i) * 2));
+    const std::size_t units = byteLen / 2u;
+    std::u16string wide(units, u'\0');
+    for (std::size_t i = 0; i < units; ++i) {
+        wide[i] = static_cast<char16_t>(muzaiten::native::readBe16(raw.data() + i * 2));
     }
+    out = muzaiten::native::utf16ToUtf8(wide);
     return true;
 }
 
-bool readQStringListBe(muzaiten::native::BinaryReader &r, QStringList &out)
+bool readStringListBe(muzaiten::native::BinaryReader &r, std::vector<std::string> &out)
 {
     uint32_t count = 0;
     if (!r.readBe32(count)) return false;
     if (count > r.remaining() / 4u) return false;
     out.clear();
-    out.reserve(static_cast<qsizetype>(count));
+    out.reserve(count);
     for (uint32_t i = 0; i < count; ++i) {
-        QString s;
-        if (!readQStringBe(r, s)) return false;
+        std::string s;
+        if (!readStringBe(r, s)) return false;
         out.push_back(std::move(s));
     }
     return true;
@@ -354,13 +329,13 @@ void writeSignature(muzaiten::native::BinaryWriter &w, const CacheSignature &sig
     w.writeBe32(sig.formatVersion);
     w.writeBe32(sig.foldVersion);
     w.writeBe32(static_cast<uint32_t>(sig.schemaVersion));
-    writeQStringBe(w, sig.databaseId);
-    writeQStringBe(w, sig.databasePath);
+    writeStringBe(w, sig.databaseId);
+    writeStringBe(w, sig.databasePath);
     w.writeBe64(static_cast<uint64_t>(sig.contentRevision));
-    writeQStringBe(w, sig.contentToken);
-    writeQStringBe(w, sig.coreGeneration);
-    writeQStringBe(w, sig.coreWriterOrigin);
-    writeQStringBe(w, sig.coreScopeDigest);
+    writeStringBe(w, sig.contentToken);
+    writeStringBe(w, sig.coreGeneration);
+    writeStringBe(w, sig.coreWriterOrigin);
+    writeStringBe(w, sig.coreScopeDigest);
     w.writeBe64(static_cast<uint64_t>(sig.catalogueRevision));
 }
 
@@ -379,28 +354,28 @@ bool readSignature(FdReader &r, CacheSignature &sig)
 
 void writeRecord(muzaiten::native::BinaryWriter &w, const SearchRecord &r)
 {
-    writeQStringBe(w, r.title);
-    writeQStringBe(w, r.artistName);
-    writeQStringBe(w, r.albumArtistName);
-    writeQStringBe(w, r.albumTitle);
-    writeQStringBe(w, r.date);
-    writeQStringBe(w, r.filename);
-    writeQStringBe(w, r.path);
-    writeQStringBe(w, r.normTitle);
-    writeQStringBe(w, r.normArtist);
-    writeQStringBe(w, r.normAlbumArtist);
-    writeQStringBe(w, r.normAlbum);
-    writeQStringBe(w, r.normFilename);
-    writeQStringBe(w, r.normPath);
+    writeStringBe(w, r.title);
+    writeStringBe(w, r.artistName);
+    writeStringBe(w, r.albumArtistName);
+    writeStringBe(w, r.albumTitle);
+    writeStringBe(w, r.date);
+    writeStringBe(w, r.filename);
+    writeStringBe(w, r.path);
+    writeStringBe(w, r.normTitle);
+    writeStringBe(w, r.normArtist);
+    writeStringBe(w, r.normAlbumArtist);
+    writeStringBe(w, r.normAlbum);
+    writeStringBe(w, r.normFilename);
+    writeStringBe(w, r.normPath);
     w.writeBe64(static_cast<uint64_t>(r.durationMs));
-    w.writeBe32(static_cast<uint32_t>(static_cast<qint32>(r.rating0To100)));
-    w.writeBe32(static_cast<uint32_t>(static_cast<qint32>(r.sampleRateHz)));
-    w.writeBe32(static_cast<uint32_t>(static_cast<qint32>(r.bitrateKbps)));
-    w.writeBe32(static_cast<uint32_t>(static_cast<qint32>(r.channels)));
-    w.writeBe32(static_cast<uint32_t>(static_cast<qint32>(r.bitDepth)));
-    writeQStringBe(w, r.codec);
-    w.writeBe32(static_cast<uint32_t>(static_cast<qint32>(r.trackNumber)));
-    w.writeBe32(static_cast<uint32_t>(static_cast<qint32>(r.discNumber)));
+    w.writeBe32(static_cast<uint32_t>(static_cast<std::int32_t>(r.rating0To100)));
+    w.writeBe32(static_cast<uint32_t>(static_cast<std::int32_t>(r.sampleRateHz)));
+    w.writeBe32(static_cast<uint32_t>(static_cast<std::int32_t>(r.bitrateKbps)));
+    w.writeBe32(static_cast<uint32_t>(static_cast<std::int32_t>(r.channels)));
+    w.writeBe32(static_cast<uint32_t>(static_cast<std::int32_t>(r.bitDepth)));
+    writeStringBe(w, r.codec);
+    w.writeBe32(static_cast<uint32_t>(static_cast<std::int32_t>(r.trackNumber)));
+    w.writeBe32(static_cast<uint32_t>(static_cast<std::int32_t>(r.discNumber)));
     w.writeBe64(static_cast<uint64_t>(r.fileMtime));
     w.writeBe64(static_cast<uint64_t>(r.fileSize));
     w.writeU8(static_cast<uint8_t>(r.source));
@@ -409,87 +384,69 @@ void writeRecord(muzaiten::native::BinaryWriter &w, const SearchRecord &r)
     if (r.localFile) {
         const auto &file = *r.localFile;
         const auto &observed = file.observed;
-        writeQStringBe(w, file.id);
+        writeStringBe(w, file.id);
         w.writeBe64(static_cast<uint64_t>(file.placementVersion));
-        w.writeBe64(static_cast<uint64_t>(qint64(observed.signature.size)));
-        w.writeBe64(static_cast<uint64_t>(qint64(observed.signature.mtimeSeconds)));
-        w.writeBe32(static_cast<uint32_t>(qint32(observed.signature.mtimeNanoseconds.value_or(-1))));
+        w.writeBe64(static_cast<uint64_t>(std::int64_t(observed.signature.size)));
+        w.writeBe64(static_cast<uint64_t>(std::int64_t(observed.signature.mtimeSeconds)));
+        w.writeBe32(static_cast<uint32_t>(std::int32_t(observed.signature.mtimeNanoseconds.value_or(-1))));
         w.writeBe64(static_cast<uint64_t>(observed.device));
         w.writeBe64(static_cast<uint64_t>(observed.inode));
-        w.writeBe64(static_cast<uint64_t>(qint64(observed.ctimeSeconds)));
-        w.writeBe32(static_cast<uint32_t>(qint32(observed.ctimeNanoseconds)));
+        w.writeBe64(static_cast<uint64_t>(std::int64_t(observed.ctimeSeconds)));
+        w.writeBe32(static_cast<uint32_t>(std::int32_t(observed.ctimeNanoseconds)));
     }
     if (r.localCatalogue) {
         const auto &c = *r.localCatalogue;
-        writeQStringBe(w, c.artistKey);
-        writeQStringBe(w, c.albumKey);
-        writeQStringListBe(w, c.albumArtists);
-        writeQStringBe(w, c.release);
-        writeQStringBe(w, c.slot);
-        writeQStringBe(w, c.recording);
-        writeQStringBe(w, c.canonicalRecording);
-        writeQStringBe(w, c.observedRecording);
-        writeQStringListBe(w, c.sourceLinks);
-        writeQStringListBe(w, c.playLinks);
+        writeStringBe(w, c.artistKey);
+        writeStringBe(w, c.albumKey);
+        writeStringListBe(w, c.albumArtists);
+        writeStringBe(w, c.release);
+        writeStringBe(w, c.slot);
+        writeStringBe(w, c.recording);
+        writeStringBe(w, c.canonicalRecording);
+        writeStringBe(w, c.observedRecording);
+        writeStringListBe(w, c.sourceLinks);
+        writeStringListBe(w, c.playLinks);
     }
 }
 
-bool readRecord(muzaiten::native::BinaryReader &s, QHash<QString, QString> *pool, SearchRecord &r)
+bool readRecord(muzaiten::native::BinaryReader &s, SearchRecord &r)
 {
-    const auto intern = [pool](const QString &v) {
-        if (pool == nullptr || v.isEmpty()) {
-            return v;
-        }
-        const auto it = pool->constFind(v);
-        if (it != pool->constEnd()) {
-            return it.value();
-        }
-        pool->insert(v, v);
-        return v;
-    };
-
-    auto readInterned = [&](QString &dst) {
-        QString tmp;
-        if (!readQStringBe(s, tmp)) return false;
-        dst = intern(tmp);
-        return true;
-    };
-    auto readI32 = [&](qint32 &dst) {
+    auto readI32 = [&](std::int32_t &dst) {
         uint32_t u = 0;
         if (!s.readBe32(u)) return false;
-        dst = static_cast<qint32>(u);
+        dst = static_cast<std::int32_t>(u);
         return true;
     };
-    auto readI64 = [&](qint64 &dst) {
+    auto readI64 = [&](std::int64_t &dst) {
         uint64_t u = 0;
         if (!s.readBe64(u)) return false;
-        dst = static_cast<qint64>(u);
+        dst = static_cast<std::int64_t>(u);
         return true;
     };
 
     r = SearchRecord{};
-    if (!readQStringBe(s, r.title)
-        || !readInterned(r.artistName)
-        || !readInterned(r.albumArtistName)
-        || !readInterned(r.albumTitle)
-        || !readInterned(r.date)
-        || !readQStringBe(s, r.filename)
-        || !readQStringBe(s, r.path)
-        || !readQStringBe(s, r.normTitle)
-        || !readInterned(r.normArtist)
-        || !readInterned(r.normAlbumArtist)
-        || !readInterned(r.normAlbum)
-        || !readQStringBe(s, r.normFilename)
-        || !readQStringBe(s, r.normPath)) {
+    if (!readStringBe(s, r.title)
+        || !readStringBe(s, r.artistName)
+        || !readStringBe(s, r.albumArtistName)
+        || !readStringBe(s, r.albumTitle)
+        || !readStringBe(s, r.date)
+        || !readStringBe(s, r.filename)
+        || !readStringBe(s, r.path)
+        || !readStringBe(s, r.normTitle)
+        || !readStringBe(s, r.normArtist)
+        || !readStringBe(s, r.normAlbumArtist)
+        || !readStringBe(s, r.normAlbum)
+        || !readStringBe(s, r.normFilename)
+        || !readStringBe(s, r.normPath)) {
         return false;
     }
 
-    qint32 rating = 0, sampleRate = 0, bitrate = 0, channels = 0, bitDepth = 0, track = 0, disc = 0;
+    std::int32_t rating = 0, sampleRate = 0, bitrate = 0, channels = 0, bitDepth = 0, track = 0, disc = 0;
     uint8_t source = 0;
     if (!readI64(r.durationMs)
         || !readI32(rating) || !readI32(sampleRate) || !readI32(bitrate)
         || !readI32(channels) || !readI32(bitDepth)
-        || !readInterned(r.codec)
+        || !readStringBe(s, r.codec)
         || !readI32(track) || !readI32(disc)
         || !readI64(r.fileMtime) || !readI64(r.fileSize)
         || !s.readU8(source)) {
@@ -502,22 +459,22 @@ bool readRecord(muzaiten::native::BinaryReader &s, QHash<QString, QString> *pool
     r.bitDepth = bitDepth;
     r.trackNumber = track;
     r.discNumber = disc;
-    r.source = source == static_cast<quint8>(TrackSource::Mpd) ? TrackSource::Mpd : TrackSource::Local;
+    r.source = source == static_cast<std::uint8_t>(TrackSource::Mpd) ? TrackSource::Mpd : TrackSource::Local;
     uint8_t localFile = 0, localCatalogue = 0;
     if (!s.readU8(localFile) || !s.readU8(localCatalogue)) return false;
     if (localFile != 0) {
         auto &file = r.localFile.emplace();
-        qint64 size = 0, mtime = 0, ctime = 0;
-        qint32 mtimeNs = 0, ctimeNs = 0;
+        std::int64_t size = 0, mtime = 0, ctime = 0;
+        std::int32_t mtimeNs = 0, ctimeNs = 0;
         uint64_t device = 0, inode = 0;
-        if (!readQStringBe(s, file.id)
+        if (!readStringBe(s, file.id)
             || !readI64(file.placementVersion)
             || !readI64(size) || !readI64(mtime) || !readI32(mtimeNs)
             || !s.readBe64(device) || !s.readBe64(inode)
             || !readI64(ctime) || !readI32(ctimeNs)) {
             return false;
         }
-        if (file.id.isEmpty() || file.placementVersion <= 0 || size < 0 || mtimeNs < -1
+        if (file.id.empty() || file.placementVersion <= 0 || size < 0 || mtimeNs < -1
             || mtimeNs >= 1000000000 || ctimeNs < 0 || ctimeNs >= 1000000000) {
             return false;
         }
@@ -526,39 +483,35 @@ bool readRecord(muzaiten::native::BinaryReader &s, QHash<QString, QString> *pool
     }
     if (localCatalogue != 0) {
         auto &c = r.localCatalogue.emplace();
-        if (!readInterned(c.artistKey)
-            || !readInterned(c.albumKey)
-            || !readQStringListBe(s, c.albumArtists)) {
+        if (!readStringBe(s, c.artistKey)
+            || !readStringBe(s, c.albumKey)
+            || !readStringListBe(s, c.albumArtists)
+            || !readStringBe(s, c.release)
+            || !readStringBe(s, c.slot)
+            || !readStringBe(s, c.recording)
+            || !readStringBe(s, c.canonicalRecording)
+            || !readStringBe(s, c.observedRecording)
+            || !readStringListBe(s, c.sourceLinks)
+            || !readStringListBe(s, c.playLinks)) {
             return false;
         }
-        for (QString &artist : c.albumArtists) artist = intern(artist);
-        if (!readInterned(c.release)
-            || !readQStringBe(s, c.slot)
-            || !readQStringBe(s, c.recording)
-            || !readQStringBe(s, c.canonicalRecording)
-            || !readQStringBe(s, c.observedRecording)
-            || !readQStringListBe(s, c.sourceLinks)
-            || !readQStringListBe(s, c.playLinks)) {
-            return false;
-        }
-        if (!r.localFile || c.artistKey.isEmpty() || c.albumKey.isEmpty()) {
+        if (!r.localFile || c.artistKey.empty() || c.albumKey.empty()) {
             return false;
         }
     }
-    if (source > static_cast<quint8>(TrackSource::Mpd)) return false;
+    if (source > static_cast<std::uint8_t>(TrackSource::Mpd)) return false;
     return s.ok();
 }
 
-bool createUniqueSibling(const QString &destinationPath, ScopedFd &fdOut, QString &stagedPathOut)
+bool createUniqueSibling(const std::string &destinationPath, ScopedFd &fdOut, std::string &stagedPathOut)
 {
-    const std::string base = encodePath(destinationPath);
-    if (base.empty()) return false;
+    if (destinationPath.empty()) return false;
     for (int attempt = 0; attempt < 32; ++attempt) {
-        const std::string candidate = base + "." + muzaiten::native::randomHex(6) + ".tmp";
+        const std::string candidate = destinationPath + "." + muzaiten::native::randomHex(6) + ".tmp";
         const int fd = ::open(candidate.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
         if (fd >= 0) {
             fdOut.reset(fd);
-            stagedPathOut = QString::fromUtf8(candidate.data(), static_cast<qsizetype>(candidate.size()));
+            stagedPathOut = candidate;
             return true;
         }
         if (errno != EEXIST) {
@@ -569,18 +522,21 @@ bool createUniqueSibling(const QString &destinationPath, ScopedFd &fdOut, QStrin
 }
 
 bool writeStagedFromGenerator(int fd, const CacheSignature &signature,
-                              quint64 recordCount,
-                              const std::function<SearchRecord(quint64)> &at,
+                              std::uint64_t recordCount,
+                              const std::function<SearchRecord(std::uint64_t)> &at,
                               const ChunkLimits &limits,
                               const std::function<bool()> &cancelled)
 {
+    const auto utf16ByteLen = [](std::string_view s) {
+        return static_cast<std::uint64_t>(muzaiten::native::utf8ToUtf16Lossy(s).size()) * 2;
+    };
     if ((cancelled && cancelled()) || !signature.valid() || signature.formatVersion != kFormatVersion
         || limits.records == 0 || limits.records > kMaxChunkRecords
         || limits.maxBytes == 0 || limits.maxBytes > kMaxChunkBytes
         || limits.targetBytes > limits.maxBytes
-        || static_cast<quint64>(signature.databaseId.size()) * 2 > kMaxHeaderStringBytes
-        || static_cast<quint64>(signature.databasePath.size()) * 2 > kMaxHeaderStringBytes
-        || static_cast<quint64>(signature.contentToken.size()) * 2 > kMaxHeaderStringBytes) {
+        || utf16ByteLen(signature.databaseId) > kMaxHeaderStringBytes
+        || utf16ByteLen(signature.databasePath) > kMaxHeaderStringBytes
+        || utf16ByteLen(signature.contentToken) > kMaxHeaderStringBytes) {
         return false;
     }
 
@@ -595,44 +551,43 @@ bool writeStagedFromGenerator(int fd, const CacheSignature &signature,
     }
 
     std::unique_ptr<ZSTD_CCtx, ZstdCCtxDeleter> cctx(ZSTD_createCCtx());
-    QByteArray raw;
-    raw.reserve(static_cast<qsizetype>(std::min<quint64>(limits.targetBytes, 8ull * 1024 * 1024)));
-    QByteArray compressed;
+    std::vector<std::uint8_t> raw;
+    raw.reserve(static_cast<std::size_t>(std::min<std::uint64_t>(limits.targetBytes, 8ull * 1024 * 1024)));
+    std::vector<std::uint8_t> compressed;
     muzaiten::native::BinaryWriter chunkHeader(20);
-    quint32 count = 0;
+    std::uint32_t count = 0;
     const auto flush = [&] {
         if (cancelled && cancelled()) return false;
         if (count == 0) return true;
-        if (!zstdCompressInto(cctx.get(), raw, compressed) || compressed.isEmpty()) return false;
+        if (!zstdCompressInto(cctx.get(), raw, compressed) || compressed.empty()) return false;
         chunkHeader.clear();
         chunkHeader.writeBe32(count);
         chunkHeader.writeBe64(static_cast<uint64_t>(raw.size()));
         chunkHeader.writeBe64(static_cast<uint64_t>(compressed.size()));
         if (!writeAll(fd, chunkHeader.bytes().data(), chunkHeader.bytes().size())
-            || !writeAll(fd, compressed.constData(), static_cast<std::size_t>(compressed.size()))) {
+            || !writeAll(fd, compressed.data(), compressed.size())) {
             return false;
         }
-        raw.resize(0);
+        raw.clear();
         count = 0;
         return true;
     };
     muzaiten::native::BinaryWriter serialized(512);
-    for (quint64 i = 0; i < recordCount; ++i) {
+    for (std::uint64_t i = 0; i < recordCount; ++i) {
         if (cancelled && cancelled()) {
             return false;
         }
         const SearchRecord record = at(i);
         serialized.clear();
         writeRecord(serialized, record);
-        const auto size = static_cast<quint64>(serialized.size());
+        const auto size = static_cast<std::uint64_t>(serialized.size());
         if (size > limits.maxBytes
-            || (static_cast<quint64>(raw.size()) + size > limits.maxBytes && !flush())) {
+            || (static_cast<std::uint64_t>(raw.size()) + size > limits.maxBytes && !flush())) {
             return false;
         }
-        raw.append(reinterpret_cast<const char *>(serialized.bytes().data()),
-                   static_cast<qsizetype>(serialized.size()));
+        raw.insert(raw.end(), serialized.bytes().begin(), serialized.bytes().end());
         ++count;
-        if ((count == limits.records || static_cast<quint64>(raw.size()) >= limits.targetBytes)
+        if ((count == limits.records || static_cast<std::uint64_t>(raw.size()) >= limits.targetBytes)
             && !flush()) {
             return false;
         }
@@ -652,11 +607,9 @@ bool writeStagedFromGenerator(int fd, const CacheSignature &signature,
 
 } // namespace
 
-QString defaultPath()
+std::string defaultPath()
 {
-    const std::filesystem::path p = std::filesystem::path(AppPaths::cacheDir()) / "search-index.cache";
-    const std::string s = p.string();
-    return QString::fromUtf8(s.data(), static_cast<qsizetype>(s.size()));
+    return (std::filesystem::path(AppPaths::cacheDir()) / "search-index.cache").string();
 }
 
 CacheSignature currentSignature(const Database &db, bool mpdOnly)
@@ -666,8 +619,8 @@ CacheSignature currentSignature(const Database &db, bool mpdOnly)
                            state.revision, std::move(state.revisionToken));
 }
 
-CacheSignature sourceSignature(QString databaseId, QString databasePath, qint64 revision,
-                               QString contentToken)
+CacheSignature sourceSignature(std::string databaseId, std::string databasePath, std::int64_t revision,
+                               std::string contentToken)
 {
     CacheSignature sig;
     sig.formatVersion  = kFormatVersion;
@@ -680,51 +633,48 @@ CacheSignature sourceSignature(QString databaseId, QString databasePath, qint64 
     return sig;
 }
 
-QString mismatchReason(const CacheSignature &cached, const CacheSignature &current)
+std::string mismatchReason(const CacheSignature &cached, const CacheSignature &current)
 {
-    if (!current.valid()) return QStringLiteral("invalid-source");
-    if (!cached.valid()) return QStringLiteral("invalid-cache");
-    if (cached.formatVersion != current.formatVersion) return QStringLiteral("format-version");
-    if (cached.foldVersion != current.foldVersion) return QStringLiteral("fold-version");
-    if (cached.schemaVersion != current.schemaVersion) return QStringLiteral("schema-version");
-    if (cached.databaseId != current.databaseId) return QStringLiteral("database-identity");
-    if (cached.databasePath != current.databasePath) return QStringLiteral("database-path");
+    if (!current.valid()) return "invalid-source";
+    if (!cached.valid()) return "invalid-cache";
+    if (cached.formatVersion != current.formatVersion) return "format-version";
+    if (cached.foldVersion != current.foldVersion) return "fold-version";
+    if (cached.schemaVersion != current.schemaVersion) return "schema-version";
+    if (cached.databaseId != current.databaseId) return "database-identity";
+    if (cached.databasePath != current.databasePath) return "database-path";
     if (cached.coreGeneration != current.coreGeneration || cached.coreWriterOrigin != current.coreWriterOrigin
-        || cached.coreScopeDigest != current.coreScopeDigest) return QStringLiteral("core-scope");
-    if (cached.catalogueRevision != current.catalogueRevision) return QStringLiteral("catalogue-revision");
+        || cached.coreScopeDigest != current.coreScopeDigest) return "core-scope";
+    if (cached.catalogueRevision != current.catalogueRevision) return "catalogue-revision";
     if (cached.contentRevision != current.contentRevision
-        || cached.contentToken != current.contentToken) return QStringLiteral("content-revision");
-    return QStringLiteral("hit");
+        || cached.contentToken != current.contentToken) return "content-revision";
+    return "hit";
 }
 
-bool write(const QString &path, const CacheSignature &signature,
-           const QVector<SearchRecord> &records, const ChunkLimits &limits)
+bool write(const std::string &path, const CacheSignature &signature,
+           const std::vector<SearchRecord> &records, const ChunkLimits &limits)
 {
     auto prepared = prepare(path, signature, records, {}, limits);
     return prepared && prepared->publish();
 }
 
-PreparedWrite::PreparedWrite(QString destination, QString staged)
+PreparedWrite::PreparedWrite(std::string destination, std::string staged)
     : m_destination(std::move(destination)), m_staged(std::move(staged))
 {
 }
 
 PreparedWrite::~PreparedWrite()
 {
-    if (!m_staged.isEmpty()) {
-        ::unlink(encodePath(m_staged).c_str());
+    if (!m_staged.empty()) {
+        ::unlink(m_staged.c_str());
     }
 }
 
 bool PreparedWrite::publish()
 {
-    if (m_staged.isEmpty()) return false;
-    const std::string src = encodePath(m_staged);
-    const std::string dst = encodePath(m_destination);
-    // Both paths share a directory; rename replaces the cache atomically.
-    if (std::rename(src.c_str(), dst.c_str()) != 0) return false;
+    if (m_staged.empty()) return false;
+    if (std::rename(m_staged.c_str(), m_destination.c_str()) != 0) return false;
     m_staged.clear();
-    const std::filesystem::path parent = std::filesystem::path(dst).parent_path();
+    const std::filesystem::path parent = std::filesystem::path(m_destination).parent_path();
     if (!parent.empty()) {
         (void)muzaiten::native::fsyncDir(parent);
     }
@@ -732,30 +682,30 @@ bool PreparedWrite::publish()
 }
 
 std::unique_ptr<PreparedWrite> prepare(
-    const QString &path, const CacheSignature &signature,
-    const QVector<SearchRecord> &records, const std::function<bool()> &cancelled,
+    const std::string &path, const CacheSignature &signature,
+    const std::vector<SearchRecord> &records, const std::function<bool()> &cancelled,
     const ChunkLimits &limits)
 {
     return prepareFromGenerator(
-        path, signature, static_cast<quint64>(records.size()),
-        [&records](quint64 i) -> SearchRecord { return records[static_cast<qsizetype>(i)]; },
+        path, signature, static_cast<std::uint64_t>(records.size()),
+        [&records](std::uint64_t i) -> SearchRecord { return records[static_cast<std::size_t>(i)]; },
         cancelled, limits);
 }
 
 std::unique_ptr<PreparedWrite> prepareFromGenerator(
-    const QString &path, const CacheSignature &signature, quint64 recordCount,
-    const std::function<SearchRecord(quint64)> &at,
+    const std::string &path, const CacheSignature &signature, std::uint64_t recordCount,
+    const std::function<SearchRecord(std::uint64_t)> &at,
     const std::function<bool()> &cancelled, const ChunkLimits &limits)
 {
     ScopedFd fd;
-    QString stagedPath;
+    std::string stagedPath;
     if (!createUniqueSibling(path, fd, stagedPath)) return {};
     const bool ok = writeStagedFromGenerator(fd.get(), signature, recordCount, at, limits, cancelled)
         && fd.close()
         && !(cancelled && cancelled());
     if (!ok) {
         fd.close();
-        ::unlink(encodePath(stagedPath).c_str());
+        ::unlink(stagedPath.c_str());
         return {};
     }
     return std::unique_ptr<PreparedWrite>(new PreparedWrite(path, std::move(stagedPath)));
@@ -763,54 +713,52 @@ std::unique_ptr<PreparedWrite> prepareFromGenerator(
 
 namespace {
 
-bool forEachRecordImpl(const QString &path, CacheSignature *outSignature,
+bool forEachRecordImpl(const std::string &path, CacheSignature *outSignature,
                        const std::function<void(SearchRecord)> &sink,
-                       const std::function<void(quint64)> &onTotal,
+                       const std::function<void(std::uint64_t)> &onTotal,
                        const CacheSignature *expected, ReadMode mode, const std::function<bool()> &cancelled)
 {
-    const std::string encoded = encodePath(path);
-    ScopedFd fd(::open(encoded.c_str(), O_RDONLY | O_CLOEXEC));
+    (void)mode;
+    ScopedFd fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
     if (!fd.valid()) return false;
     struct stat st{};
     if (::fstat(fd.get(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) return false;
 
-    FdReader reader(fd.get(), static_cast<quint64>(st.st_size));
-    quint32 magic = 0;
+    FdReader reader(fd.get(), static_cast<std::uint64_t>(st.st_size));
+    std::uint32_t magic = 0;
     if (!reader.readU32(magic) || magic != kMagic) return false;
     CacheSignature signature;
     const bool valid = readSignature(reader, signature);
     if (outSignature != nullptr) *outSignature = signature;
     if (!valid || (expected != nullptr && signature != *expected)) return false;
 
-    quint64 total = 0;
+    std::uint64_t total = 0;
     if (!reader.readU64(total)) return false;
     if (onTotal) onTotal(total);
-    quint64 seen = 0;
-    QHash<QString, QString> pool;
-    QHash<QString, QString> *internPool = mode == ReadMode::Interned ? &pool : nullptr;
+    std::uint64_t seen = 0;
     std::unique_ptr<ZSTD_DCtx, ZstdDCtxDeleter> dctx(ZSTD_createDCtx());
-    QByteArray compressed;
-    QByteArray raw;
+    std::vector<std::uint8_t> compressed;
+    std::vector<std::uint8_t> raw;
     while (true) {
         if (cancelled && cancelled()) return false;
-        quint32 count = 0;
+        std::uint32_t count = 0;
         if (!reader.readU32(count)) return false;
         if (count == 0) return seen == total && reader.atEnd();
-        quint64 rawSize = 0, compressedSize = 0;
+        std::uint64_t rawSize = 0, compressedSize = 0;
         if (!reader.readU64(rawSize) || !reader.readU64(compressedSize)) return false;
         if (count > kMaxChunkRecords
             || count > total - seen || rawSize == 0 || rawSize > kMaxChunkBytes
             || compressedSize == 0 || compressedSize > ZSTD_compressBound(kMaxChunkBytes)
             || compressedSize > reader.remaining()) return false;
-        compressed.resize(static_cast<qsizetype>(compressedSize));
+        compressed.resize(static_cast<std::size_t>(compressedSize));
         if (!reader.readExact(compressed.data(), static_cast<std::size_t>(compressedSize))) return false;
-        if (!zstdDecompressInto(dctx.get(), compressed, rawSize, raw) || raw.isEmpty()) return false;
-        muzaiten::native::BinaryReader chunk(raw.constData(), static_cast<std::size_t>(raw.size()));
-        for (quint32 i = 0; i < count; ++i) {
+        if (!zstdDecompressInto(dctx.get(), compressed, rawSize, raw) || raw.empty()) return false;
+        muzaiten::native::BinaryReader chunk(raw.data(), raw.size());
+        for (std::uint32_t i = 0; i < count; ++i) {
             if (cancelled && cancelled()) return false;
             SearchRecord rec;
-            if (!readRecord(chunk, internPool, rec)) return false;
-            const bool coreLocal = !signature.coreGeneration.isEmpty() && rec.source == TrackSource::Local;
+            if (!readRecord(chunk, rec)) return false;
+            const bool coreLocal = !signature.coreGeneration.empty() && rec.source == TrackSource::Local;
             if (coreLocal != rec.localFile.has_value()) return false;
             sink(std::move(rec));
         }
@@ -821,16 +769,15 @@ bool forEachRecordImpl(const QString &path, CacheSignature *outSignature,
 
 } // namespace
 
-bool readHeaderSignature(const QString &path, CacheSignature *outSignature)
+bool readHeaderSignature(const std::string &path, CacheSignature *outSignature)
 {
     if (outSignature) *outSignature = {};
-    const std::string encoded = encodePath(path);
-    ScopedFd fd(::open(encoded.c_str(), O_RDONLY | O_CLOEXEC));
+    ScopedFd fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
     if (!fd.valid()) return false;
     struct stat st{};
     if (::fstat(fd.get(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) return false;
-    FdReader reader(fd.get(), static_cast<quint64>(st.st_size));
-    quint32 magic = 0;
+    FdReader reader(fd.get(), static_cast<std::uint64_t>(st.st_size));
+    std::uint32_t magic = 0;
     if (!reader.readU32(magic) || magic != kMagic) return false;
     CacheSignature sig;
     const bool valid = readSignature(reader, sig);
@@ -838,23 +785,23 @@ bool readHeaderSignature(const QString &path, CacheSignature *outSignature)
     return valid && sig.valid();
 }
 
-bool forEachRecord(const QString &path, CacheSignature *outSignature,
+bool forEachRecord(const std::string &path, CacheSignature *outSignature,
                    const std::function<void(SearchRecord)> &sink,
                    const CacheSignature *expected, ReadMode mode, const std::function<bool()> &cancelled)
 {
     return forEachRecordImpl(path, outSignature, sink, {}, expected, mode, cancelled);
 }
 
-Loaded read(const QString &path, const std::function<bool()> &cancelled)
+Loaded read(const std::string &path, const std::function<bool()> &cancelled)
 {
     Loaded result;
-    QVector<SearchRecord> records;
+    std::vector<SearchRecord> records;
     CacheSignature signature;
     const bool ok = forEachRecordImpl(
         path, &signature,
         [&records](SearchRecord rec) { records.push_back(std::move(rec)); },
-        [&records](quint64 total) {
-            records.reserve(static_cast<qsizetype>(std::min<quint64>(total, 500000)));
+        [&records](std::uint64_t total) {
+            records.reserve(static_cast<std::size_t>(std::min<std::uint64_t>(total, 500000)));
         },
         nullptr, ReadMode::Interned, cancelled);
     if (!ok) {

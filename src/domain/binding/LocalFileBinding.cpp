@@ -275,11 +275,11 @@ struct ReadMedia {
 
 std::array<std::string, descriptorNames.size()> describe(const Track &track)
 {
-    return {track.title.toStdString(), track.artistName.toStdString(), track.albumTitle.toStdString(),
-        track.date.toStdString(), track.trackNumber > 0 ? std::to_string(track.trackNumber) : "",
+    return {track.title, track.artistName, track.albumTitle,
+        track.date, track.trackNumber > 0 ? std::to_string(track.trackNumber) : "",
         track.discNumber > 0 ? std::to_string(track.discNumber) : "",
-        track.musicBrainz.recordingId.toStdString(), track.musicBrainz.releaseId.toStdString(),
-        track.musicBrainz.trackId.toStdString()};
+        track.musicBrainz.recordingId, track.musicBrainz.releaseId,
+        track.musicBrainz.trackId};
 }
 
 std::optional<ReadMedia> readMedia(const PlacementWalk &walk, const FilePlacement &file, ReadBudget &budget,
@@ -315,7 +315,7 @@ std::optional<ReadMedia> readMedia(const PlacementWalk &walk, const FilePlacemen
     }
     auto audio = flac ? flac : pcm;
     budget.checkpoint();
-    const auto track = TagReader().read(QStringLiteral("/proc/self/fd/%1").arg(media.get()));
+    const auto track = TagReader().read("/proc/self/fd/" + std::to_string(media.get()));
     budget.checkpoint();
     auto verifyRoot = openRoot(walk);
     if (!verifyRoot) return {};
@@ -326,7 +326,7 @@ std::optional<ReadMedia> readMedia(const PlacementWalk &walk, const FilePlacemen
         || !sameVersion(after, located)) return {};
     return ReadMedia{std::move(whole), std::move(pcm), std::move(audio),
         describe(track),
-        track.scanError.isEmpty() ? track.durationMs : 0};
+        track.scanError.empty() ? track.durationMs : 0};
 }
 
 bool absent(const PlacementWalk &walk, const std::string &path)

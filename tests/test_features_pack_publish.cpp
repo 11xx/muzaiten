@@ -1,5 +1,5 @@
 #include "ExportPublicationFixture.h"
-#include "db/SqlUtilQt.h"
+#include "TestSqlUtilQt.h"
 #include "fs/FilePublish.h"
 #include "indexer/DspVersion.h"
 #include "indexer/FeaturesPack.h"

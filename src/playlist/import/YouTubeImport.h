@@ -8,12 +8,10 @@
 #include "native/Signal.h"
 #include "playlist/PlaylistImport.h"
 
-#include <QByteArray>
-#include <QString>
-#include <QVector>
-
 #include <memory>
 #include <string>
+#include <string_view>
+#include <vector>
 
 class YouTubePlaylistFetcher final {
 public:
@@ -26,31 +24,31 @@ public:
     [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
 
     static bool toolAvailable();
-    static bool looksLikePlaylistUrl(const QString &url);
+    static bool looksLikePlaylistUrl(const std::string &url);
 
-    static QVector<PlaylistImport::ImportEntry> entriesFromJson(const QByteArray &json,
-                                                                QString *playlistTitle = nullptr);
+    static std::vector<PlaylistImport::ImportEntry> entriesFromJson(std::string_view json,
+                                                                    std::string *playlistTitle = nullptr);
 
-    void fetch(const QString &url);
+    void fetch(const std::string &url);
     void cancel();
     bool isFetching() const { return m_activeFetch != nullptr; }
 
     muzaiten::native::Signal<int> progress;
-    muzaiten::native::Signal<QVector<PlaylistImport::ImportEntry>, QString> finished;
-    muzaiten::native::Signal<QString> error;
+    muzaiten::native::Signal<std::vector<PlaylistImport::ImportEntry>, std::string> finished;
+    muzaiten::native::Signal<std::string> error;
 
 private:
     struct ActiveFetch;
 
-    void handleStdoutChunk(const QByteArray &chunk);
+    void handleStdoutChunk(const std::string &chunk);
     void handleProcessFinished(int exitCode, int termSignal, const std::string &stderrData);
-    void handleStartError(const QString &message);
+    void handleStartError(const std::string &message);
     void teardownProcess(bool waitForExit);
 
     muzaiten::native::EventLoop *m_ownerLoop = nullptr;
     std::shared_ptr<ActiveFetch> m_activeFetch;
-    QByteArray m_stdoutBuffer;
-    QVector<PlaylistImport::ImportEntry> m_entries;
-    QString m_playlistTitle;
+    std::string m_stdoutBuffer;
+    std::vector<PlaylistImport::ImportEntry> m_entries;
+    std::string m_playlistTitle;
     muzaiten::native::AliveGuard m_alive;
 };

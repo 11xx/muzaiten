@@ -3,12 +3,14 @@
 #include "core/GenreTags.h"
 #include "db/AsyncStoreWorker.h"
 #include "musicdata/ReaderRules.h"
+#include "native/Utf8.h"
 #include "projections/CatalogueCompiler.h"
 #include "projections/CatalogueSnapshot.h"
 #include "runtime/LocalCatalogue.h"
 #include "scanner/LibraryScanner.h"
 
 #include <algorithm>
+#include <charconv>
 #include <filesystem>
 #include <optional>
 #include <set>
@@ -16,6 +18,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace SelectedRadioLibrary {
 using namespace muzaiten::domain;
@@ -23,34 +26,29 @@ using namespace muzaiten::musicdata;
 using namespace muzaiten::projections;
 
 namespace {
-QString display(std::string_view value)
+
+std::string display(std::string_view value)
 {
-    return value.empty() ? QString{} : QString::fromUtf8(value.data(), static_cast<qsizetype>(value.size()));
+    return std::string(value);
 }
 
-std::string encodeUtf8(const QString &value)
+bool isCleanAbsolutePath(std::string_view path)
 {
-    const QByteArray utf8 = value.toUtf8();
-    return std::string(utf8.constData(), static_cast<std::size_t>(utf8.size()));
-}
-
-bool isCleanAbsolutePath(QStringView path)
-{
-    if (path.isEmpty() || path.front() != u'/') {
+    if (path.empty() || path.front() != '/') {
         return false;
     }
     if (path.size() == 1) {
         return true;
     }
-    if (path.back() == u'/') {
+    if (path.back() == '/') {
         return false;
     }
-    qsizetype i = 1;
+    std::size_t i = 1;
     while (i < path.size()) {
-        qsizetype next = path.indexOf(u'/', i);
-        if (next < 0) next = path.size();
-        const QStringView part = path.mid(i, next - i);
-        if (part.isEmpty() || part == u"." || part == u"..") {
+        std::size_t next = path.find('/', i);
+        if (next == std::string_view::npos) next = path.size();
+        const std::string_view part = path.substr(i, next - i);
+        if (part.empty() || part == "." || part == "..") {
             return false;
         }
         i = next + 1;
@@ -66,7 +64,7 @@ int hexValue(char ch) noexcept
     return -1;
 }
 
-std::optional<QString> parseLocalFileUrl(std::string_view locator)
+std::optional<std::string> parseLocalFileUrl(std::string_view locator)
 {
     // Strict RFC 8089 file URI with empty host: "file:///..." or "file:/...".
     if (locator.size() < 6) {
@@ -113,19 +111,19 @@ std::optional<QString> parseLocalFileUrl(std::string_view locator)
             decoded.push_back(static_cast<char>(c));
         }
     }
-    return display(decoded);
+    return decoded;
 }
 
-QStringList splitUnitSeparated(std::string_view raw)
+std::vector<std::string> splitUnitSeparated(std::string_view raw)
 {
-    QStringList out;
+    std::vector<std::string> out;
     if (raw.empty()) return out;
     std::size_t pos = 0;
     while (pos <= raw.size()) {
         const std::size_t next = raw.find('\x1F', pos);
         const std::size_t end = next == std::string_view::npos ? raw.size() : next;
         if (end > pos) {
-            out.push_back(QString::fromUtf8(raw.data() + pos, static_cast<qsizetype>(end - pos)));
+            out.emplace_back(raw.data() + pos, end - pos);
         }
         if (next == std::string_view::npos) break;
         pos = next + 1;
@@ -141,14 +139,14 @@ T integer(const Value &body, std::string_view key, T missing = 0)
     return missing;
 }
 
-Track bridgeTrack(const Value &columns, const QString &path, std::string_view file)
+Track bridgeTrack(const Value &columns, const std::string &path, std::string_view file)
 {
     const auto text = [&](std::string_view key) { return display(textMember(columns, key)); };
-    const std::filesystem::path fsPath(encodeUtf8(path));
+    const std::filesystem::path fsPath(path);
     Track track;
     track.path = path;
-    track.filename = display(fsPath.filename().string());
-    track.parentDir = display(fsPath.parent_path().string());
+    track.filename = fsPath.filename().string();
+    track.parentDir = fsPath.parent_path().string();
     track.title = text("title");
     track.artistName = text("artist_name");
     track.albumArtistName = text("album_artist_name");
@@ -163,9 +161,9 @@ Track bridgeTrack(const Value &columns, const QString &path, std::string_view fi
     track.scanError = text("scan_error");
     track.trackNumber = integer(columns, "track_number");
     track.discNumber = integer(columns, "disc_number");
-    track.durationMs = integer<qint64>(columns, "duration_ms");
-    track.fileSize = integer<qint64>(columns, "file_size");
-    track.fileMtime = integer<qint64>(columns, "file_mtime");
+    track.durationMs = integer<std::int64_t>(columns, "duration_ms");
+    track.fileSize = integer<std::int64_t>(columns, "file_size");
+    track.fileMtime = integer<std::int64_t>(columns, "file_mtime");
     track.sampleRateHz = integer(columns, "sample_rate_hz");
     track.bitrateKbps = integer(columns, "bitrate_kbps");
     track.channels = integer(columns, "channels");
@@ -183,29 +181,29 @@ void setIdentity(Track &track, std::string_view observed, const LocalCatalogueFi
     identity.recording = binding ? display(binding->recording) : identity.observedRecording;
     identity.canonicalRecording = binding ? display(binding->canonicalRecording) : identity.recording;
     if (binding && binding->source.release) {
-        identity.release = display(*binding->source.release);
-        identity.slot = display(binding->source.target);
+        identity.release = *binding->source.release;
+        identity.slot = binding->source.target;
         identity.albumKey = identity.release;
     } else {
         identity.albumKey = track.localFile->id;
     }
     if (binding) {
-        for (const auto &link : binding->source.links) identity.sourceLinks.push_back(display(link));
-        for (const auto &link : binding->source.playsRecording) identity.playLinks.push_back(display(link));
+        for (const auto &link : binding->source.links) identity.sourceLinks.push_back(link);
+        for (const auto &link : binding->source.playsRecording) identity.playLinks.push_back(link);
     }
     track.localCatalogue = std::move(identity);
 }
 
-QStringList stringList(const Value *value)
+std::vector<std::string> stringList(const Value *value)
 {
-    QStringList result;
-    for (const auto &item : items(value)) result.push_back(display(asText(item)));
+    std::vector<std::string> result;
+    for (const auto &item : items(value)) result.emplace_back(asText(item));
     return result;
 }
 
-bool bridgeRowForPath(const Value &columns, const QString &path)
+bool bridgeRowForPath(const Value &columns, const std::string &path)
 {
-    return path == display(textMember(columns, "path")) && textMember(columns, "scan_error").empty()
+    return path == textMember(columns, "path") && textMember(columns, "scan_error").empty()
         && integer(columns, "missing") == 0 && integer(columns, "metadata_scanned") == 1;
 }
 
@@ -271,9 +269,9 @@ void applyBulkRatingAndFlags(File &file,
                              const std::set<std::string, std::less<>> &expandedNoLearn)
 {
     const auto &identity = *file.track.localCatalogue;
-    const auto applyFor = [&](const QString &rec) {
-        if (rec.isEmpty()) return;
-        const auto it = ratings.find(rec.toStdString());
+    const auto applyFor = [&](const std::string &rec) {
+        if (rec.empty()) return;
+        const auto it = ratings.find(rec);
         if (it == ratings.end() || it->second.state == PersonalState::Unobserved) return;
         file.track.hasUserRating = it->second.state == PersonalState::Set
             || it->second.state == PersonalState::Cleared;
@@ -287,9 +285,9 @@ void applyBulkRatingAndFlags(File &file,
     if (!file.track.hasUserRating) {
         file.track.effectiveRating0To100 = file.track.rating0To100;
     }
-    const std::string obsRec = identity.observedRecording.toStdString();
-    const std::string rec = identity.recording.toStdString();
-    const std::string canon = identity.canonicalRecording.toStdString();
+    const std::string &obsRec = identity.observedRecording;
+    const std::string &rec = identity.recording;
+    const std::string &canon = identity.canonicalRecording;
     const auto hasCanonicalFlag = [&](const std::set<std::string, std::less<>> &expanded) {
         if (expanded.empty()) return false;
         for (const std::string *id : {&obsRec, &rec, &canon}) {
@@ -307,8 +305,8 @@ void applyBulkRatingAndFlags(File &file,
     file.noLearn = !obsRec.empty() && flags.noLearn.contains(obsRec);
     file.canonicalNeverRadio = hasCanonicalFlag(expandedNeverRadio);
     file.canonicalNoLearn = hasCanonicalFlag(expandedNoLearn);
-    file.contentPin = file.track.localFile && !file.track.localFile->id.isEmpty()
-        && flags.contentPin.contains(file.track.localFile->id.toStdString());
+    file.contentPin = file.track.localFile && !file.track.localFile->id.empty()
+        && flags.contentPin.contains(file.track.localFile->id);
 }
 
 bool isEligibleRadioTrack(const PackedTrack &tr) noexcept
@@ -341,10 +339,9 @@ CoreResult<void> appendBridgedFiles(const CoreStore &core,
         if (failure) return;
         const auto parsedPath = parseLocalFileUrl(locator);
         if (!parsedPath) return;
-        const QString &path = *parsedPath;
+        const std::string &path = *parsedPath;
         if (files.contains(path) || !LibraryScanner::isSupportedAudioFile(path) || !bridgeRowForPath(columns, path)) return;
-        const auto native = encodeUtf8(path);
-        if (!inLibraryRoots(native, roots)) return;
+        if (!inLibraryRoots(path, roots)) return;
         if (!preloadedAliases && !lazyAliases) {
             auto loaded = core.allRecordingAliases();
             if (!loaded) { failure = loaded.error(); return; }
@@ -369,15 +366,13 @@ CoreResult<void> appendBridgedFiles(const CoreStore &core,
         auto track = bridgeTrack(columns, path, file);
         setIdentity(track, recording, nullptr);
         if (const auto it = aliasMap->find(recording); it != aliasMap->end()) {
-            track.localCatalogue->canonicalRecording = display(it->second);
+            track.localCatalogue->canonicalRecording = it->second;
         }
         MetadataBlob::FullMetadata metadata;
-        std::vector<std::string> rawGenres;
-        for (const auto &g : stringList(member(columns, "genre_tags"))) rawGenres.push_back(g.toStdString());
-        metadata.tags["GENRE"] = std::move(rawGenres);
-        QStringList genres;
+        metadata.tags["GENRE"] = stringList(member(columns, "genre_tags"));
+        std::vector<std::string> genres;
         for (const auto &genre : GenreTags::fromMetadata(metadata)) {
-            genres.append(QString::fromStdString(GenreTags::folded(genre)));
+            genres.push_back(GenreTags::folded(genre));
         }
         File entry{std::move(track), std::move(genres), stringList(member(columns, "media_tags"))};
         applyBulkRatingAndFlags(entry,
@@ -386,19 +381,20 @@ CoreResult<void> appendBridgedFiles(const CoreStore &core,
             aliasMap,
             preloadedExpandedNever ? *preloadedExpandedNever : *lazyExpandedNever,
             preloadedExpandedNoLearn ? *preloadedExpandedNoLearn : *lazyExpandedNoLearn);
-        files.insert(path, std::move(entry));
+        files.insert_or_assign(path, std::move(entry));
     });
     if (!bridged) return std::unexpected(bridged.error());
     if (failure) return std::unexpected(*failure);
     return {};
 }
+
 } // namespace
 
 CoreResult<SnapshotHandle> openSnapshot(CoreStore &core, const Database &config,
                                         const CorePath &corePath, bool allowCompile)
 try {
     SnapshotHandle handle;
-    const QString cachePath = catalogueProjectionPath(corePath);
+    const std::string cachePath = catalogueProjectionPath(corePath);
     const std::string stamp = buildCatalogueStamp(config, corePath, core);
     if (!stamp.empty()) {
         handle.snapshot = CatalogueRegistry::openCached(cachePath, stamp);
@@ -451,8 +447,8 @@ try {
                 snap.resolveRadioFlags(idx, delta, entry.neverRadio, entry.noLearn, entry.contentPin);
                 bool unusedPin = false;
                 snap.resolveCanonicalRadioFlags(idx, delta, entry.canonicalNeverRadio, entry.canonicalNoLearn, unusedPin);
-                const QString path = entry.track.path;
-                files.insert(path, std::move(entry));
+                const std::string path = entry.track.path;
+                files.insert_or_assign(path, std::move(entry));
             }
             if (handle->hasBridged) {
                 const auto bridged = appendBridgedFiles(core, roots, files, nullptr, nullptr);
@@ -462,7 +458,7 @@ try {
         }
     }
 
-    // Fast path 2 (bulk SQL fallback — zero N+1 per-file queries or rating/flag lookups):
+    // Fast path 2 (bulk SQL fallback: zero N+1 per-file queries or rating/flag lookups):
     const auto install = core.installation();
     if (!install) return std::unexpected(install.error());
     const auto activeRatings = core.allActiveRatings(install->listener);
@@ -490,11 +486,11 @@ try {
         if (row.recording.empty()) return;
         if (!row.hasSummary && row.archive.empty()) return;
         const auto path = LocalCatalogue::representablePath(row.path);
-        if (path.isEmpty() || !LibraryScanner::isSupportedAudioFile(path)) return;
+        if (path.empty() || !LibraryScanner::isSupportedAudioFile(path)) return;
 
         Track track;
-        QStringList genres;
-        QStringList media;
+        std::vector<std::string> genres;
+        std::vector<std::string> media;
         if (row.hasSummary && row.hasRadioSummary) {
             track = LocalCatalogue::projectLocalSummary(row, path);
             genres = splitUnitSeparated(row.genres);
@@ -503,31 +499,31 @@ try {
             LocalDirectoryFile capture{row.path, row.fileId, row.placementVersion, row.signature, false,
                 row.observed, row.archive, row.archiveSize, row.durationMs, row.recording, false};
             auto [projected, metadata] = LocalCatalogue::projectLocalFile(capture, path);
-            if (!projected.scanError.isEmpty()) return;
+            if (!projected.scanError.empty()) return;
             track = std::move(projected);
             genres.clear();
             for (const auto &genre : GenreTags::fromMetadata(metadata)) {
-                genres.append(QString::fromStdString(GenreTags::folded(genre)));
+                genres.push_back(GenreTags::folded(genre));
             }
             for (const auto &[key, vals] : metadata.tags) {
-                if (QString::fromStdString(key).compare(QStringLiteral("MEDIA"), Qt::CaseInsensitive) == 0) {
-                    for (const auto &v : vals) media.append(QString::fromStdString(v));
+                if (muzaiten::native::equalsIgnoreCaseAscii(key, "MEDIA")) {
+                    for (const auto &v : vals) media.push_back(v);
                 }
             }
         }
-        if (!track.scanError.isEmpty()) return;
+        if (!track.scanError.empty()) return;
         const auto bindIt = singleBindingByFile.find(row.fileId);
         const auto *binding = bindIt == singleBindingByFile.end() ? nullptr : &bindIt->second;
         setIdentity(track, row.recording, binding);
         if (binding == nullptr) {
             if (const auto aliasIt = recordingAliases->find(row.recording); aliasIt != recordingAliases->end()) {
-                track.localCatalogue->canonicalRecording = display(aliasIt->second);
+                track.localCatalogue->canonicalRecording = aliasIt->second;
             }
         }
         File entry{std::move(track), std::move(genres), std::move(media)};
         applyBulkRatingAndFlags(entry, *activeRatings, *activeFlags, &*recordingAliases,
                                 expandedNeverRadio, expandedNoLearn);
-        files.insert(path, std::move(entry));
+        files.insert_or_assign(path, std::move(entry));
     }, {});
     if (!summaries) return std::unexpected(summaries.error());
 
@@ -539,42 +535,41 @@ try {
     return std::unexpected(rejectionError(failure));
 }
 
-CoreResult<std::optional<File>> readFile(const CoreStore &core, const Database &config, const QString &path)
+CoreResult<std::optional<File>> readFile(const CoreStore &core, const Database &config, const std::string &path)
 try {
-    if (!path.startsWith(u'/') || path.contains(u'\0') || !isCleanAbsolutePath(path)
-        || !LibraryScanner::isSupportedAudioFile(path)) {
+    if (path.empty() || path.front() != '/' || path.find('\0') != std::string::npos
+        || !isCleanAbsolutePath(path) || !LibraryScanner::isSupportedAudioFile(path)) {
         return std::optional<File>{};
     }
-    const auto native = encodeUtf8(path);
-    if (LocalCatalogue::representablePath(native) != path) {
+    if (LocalCatalogue::representablePath(path) != path) {
         return std::optional<File>{};
     }
     const auto roots = LocalCatalogue::configuredLocalRoots(config, {});
-    if (!inLibraryRoots(native, roots)) {
+    if (!inLibraryRoots(path, roots)) {
         return std::optional<File>{};
     }
 
     std::optional<File> result;
-    const auto lookup = core.visitLocalCatalogueFile(native, roots,
+    const auto lookup = core.visitLocalCatalogueFile(path, roots,
         [&](const LocalDirectoryFile &capture, const std::vector<LocalCatalogueFile::Membership> &memberships) {
             if (capture.pending || capture.archive.empty() || capture.recording.empty()) return;
             auto [track, metadata] = LocalCatalogue::projectLocalFile(capture, path);
-            if (!track.scanError.isEmpty()) return;
+            if (!track.scanError.empty()) return;
             const auto *binding = memberships.size() == 1 ? &memberships.front() : nullptr;
             setIdentity(track, capture.recording, binding);
             if (binding == nullptr) {
                 if (const auto canonical = core.canonical(AliasRelation::SameAs, capture.recording)) {
-                    track.localCatalogue->canonicalRecording = display(canonical->canonical);
+                    track.localCatalogue->canonicalRecording = canonical->canonical;
                 }
             }
-            QStringList genres;
+            std::vector<std::string> genres;
             for (const auto &genre : GenreTags::fromMetadata(metadata)) {
-                genres.append(QString::fromStdString(GenreTags::folded(genre)));
+                genres.push_back(GenreTags::folded(genre));
             }
-            QStringList media;
+            std::vector<std::string> media;
             for (const auto &[key, vals] : metadata.tags) {
-                if (QString::fromStdString(key).compare(QStringLiteral("MEDIA"), Qt::CaseInsensitive) == 0) {
-                    for (const auto &v : vals) media.append(QString::fromStdString(v));
+                if (muzaiten::native::equalsIgnoreCaseAscii(key, "MEDIA")) {
+                    for (const auto &v : vals) media.push_back(v);
                 }
             }
             result = File{std::move(track), std::move(genres), std::move(media)};
@@ -582,20 +577,18 @@ try {
     if (!lookup) return std::unexpected(lookup.error());
 
     if (!result && *lookup == LocalCatalogueFileLookup::NotManaged) {
-        const auto bridged = core.visitBridgedLocalFileByPath(native,
+        const auto bridged = core.visitBridgedLocalFileByPath(path,
             [&](std::string_view file, std::string_view recording, const Value &columns) {
                 if (result || !bridgeRowForPath(columns, path)) return;
                 auto track = bridgeTrack(columns, path, file);
                 setIdentity(track, recording, nullptr);
                 if (const auto canonical = core.canonical(AliasRelation::SameAs, recording))
-                    track.localCatalogue->canonicalRecording = display(canonical->canonical);
+                    track.localCatalogue->canonicalRecording = canonical->canonical;
                 MetadataBlob::FullMetadata metadata;
-                std::vector<std::string> rawGenres;
-                for (const auto &g : stringList(member(columns, "genre_tags"))) rawGenres.push_back(g.toStdString());
-                metadata.tags["GENRE"] = std::move(rawGenres);
-                QStringList genres;
+                metadata.tags["GENRE"] = stringList(member(columns, "genre_tags"));
+                std::vector<std::string> genres;
                 for (const auto &genre : GenreTags::fromMetadata(metadata)) {
-                    genres.append(QString::fromStdString(GenreTags::folded(genre)));
+                    genres.push_back(GenreTags::folded(genre));
                 }
                 result = File{std::move(track), std::move(genres), stringList(member(columns, "media_tags"))};
             });
@@ -606,9 +599,9 @@ try {
         applySelectedRating(core, *result);
         if (const auto install = core.installation()) {
             const auto &identity = *result->track.localCatalogue;
-            const std::string obsRec = identity.observedRecording.toStdString();
-            const std::string rec = identity.recording.toStdString();
-            const std::string canon = identity.canonicalRecording.toStdString();
+            const std::string &obsRec = identity.observedRecording;
+            const std::string &rec = identity.recording;
+            const std::string &canon = identity.canonicalRecording;
             if (!obsRec.empty()) {
                 result->neverRadio = flag(core, *install, obsRec, RadioAnnotation::NeverRadio);
                 result->noLearn = flag(core, *install, obsRec, RadioAnnotation::NoLearn);
@@ -637,8 +630,8 @@ try {
                     if (result->canonicalNeverRadio && result->canonicalNoLearn) break;
                 }
             }
-            if (result->track.localFile && !result->track.localFile->id.isEmpty()) {
-                result->contentPin = flag(core, *install, result->track.localFile->id.toStdString(),
+            if (result->track.localFile && !result->track.localFile->id.empty()) {
+                result->contentPin = flag(core, *install, result->track.localFile->id,
                                           RadioAnnotation::ContentPin);
             }
         }
@@ -650,9 +643,9 @@ try {
 
 std::unique_ptr<FeatureStore> analysis(const FeatureStore &store, const Files &files)
 {
-    QList<FeatureStore::SelectedFile> selected;
+    std::vector<FeatureStore::SelectedFile> selected;
     selected.reserve(files.size());
-    for (const auto &file : files) {
+    for (const auto &[path, file] : files) {
         const auto &track = file.track;
         const auto &identity = track.localFile;
         if (identity && identity->placementVersion > 0)
@@ -664,8 +657,8 @@ std::unique_ptr<FeatureStore> analysis(const FeatureStore &store, const Files &f
 std::unique_ptr<FeatureStore> analysis(const FeatureStore &store, const CatalogueSnapshot &snapshot)
 {
     const auto tracks = snapshot.tracks();
-    QList<FeatureStore::SelectedFile> selected;
-    selected.reserve(static_cast<qsizetype>(tracks.size()));
+    std::vector<FeatureStore::SelectedFile> selected;
+    selected.reserve(tracks.size());
     for (std::size_t i = 0; i < tracks.size(); ++i) {
         const PackedTrack &tr = tracks[i];
         if (!isEligibleRadioTrack(tr) || tr.placementVersion <= 0) continue;
@@ -680,7 +673,7 @@ std::unique_ptr<FeatureStore> analysis(const FeatureStore &store, const Catalogu
         witness.inode = tr.inode;
         witness.ctimeSeconds = tr.ctimeSec;
         witness.ctimeNanoseconds = static_cast<int>(tr.ctimeNsec);
-        selected.push_back({snapshot.qstring(tr.path), witness});
+        selected.push_back({snapshot.str(tr.path), witness});
     }
     return store.forSelectedFiles(selected);
 }
@@ -689,30 +682,28 @@ CoreResult<std::string> observedRecording(const CoreStore &core, const Track &tr
     const std::optional<std::vector<std::string>> &roots)
 {
     const auto &path = track.path;
-    if (!path.startsWith(u'/') || path.contains(u'\0') || !isCleanAbsolutePath(path)
-        || !LibraryScanner::isSupportedAudioFile(path))
+    if (path.empty() || path.front() != '/' || path.find('\0') != std::string::npos
+        || !isCleanAbsolutePath(path) || !LibraryScanner::isSupportedAudioFile(path))
         return std::string{};
-    const auto native = encodeUtf8(path);
-    if (LocalCatalogue::representablePath(native) != path || !inLibraryRoots(native, roots)) return std::string{};
+    if (LocalCatalogue::representablePath(path) != path || !inLibraryRoots(path, roots)) return std::string{};
 
-    auto recording = core.currentObservedRecordingForPath(native);
+    auto recording = core.currentObservedRecordingForPath(path);
     if (!recording || !recording->empty()) return recording;
 
     const auto tryFile = [&](std::string_view file) -> CoreResult<void> {
         if (prefix(file) != "file") return {};
-        return core.visitBridgedLocalFile(file, native, [&](std::string_view subject, const Value &columns) {
+        return core.visitBridgedLocalFile(file, path, [&](std::string_view subject, const Value &columns) {
             if (bridgeRowForPath(columns, path)) *recording = subject;
         });
     };
     if (track.localFile) {
-        const auto fallback = tryFile(track.localFile->id.toStdString());
+        const auto fallback = tryFile(track.localFile->id);
         if (!fallback) return std::unexpected(fallback.error());
         if (!recording->empty()) return recording;
     }
-    if (!track.queueOccurrenceBody.isEmpty()) {
+    if (!track.queueOccurrenceBody.empty()) {
         const auto &bytes = track.queueOccurrenceBody;
-        const auto occurrence = decodeRecord(ByteView{
-            reinterpret_cast<const std::uint8_t *>(bytes.constData()), static_cast<std::size_t>(bytes.size())});
+        const auto occurrence = decodeRecord(ByteView{bytes.data(), bytes.size()});
         const auto fallback = tryFile(textMember(occurrence, "bound_to"));
         if (!fallback) return std::unexpected(fallback.error());
     }
@@ -763,17 +754,20 @@ bool flag(const CoreStore &core, const Track &track, RadioAnnotation key)
     const auto installation = core.installation();
     if (!installation) return false;
     const auto &subject = key == RadioAnnotation::ContentPin ? track.localFile->id : track.localCatalogue->observedRecording;
-    return flag(core, *installation, subject.toStdString(), key);
+    return flag(core, *installation, subject, key);
 }
 
 RadioCandidateRow candidateRow(const File &file)
 {
     const auto &track = file.track;
-    const auto date = track.originalDate.isEmpty() ? track.date : track.originalDate;
+    const auto &date = track.originalDate.empty() ? track.date : track.originalDate;
+    int year = 0;
+    if (date.size() >= 4) {
+        (void)std::from_chars(date.data(), date.data() + 4, year);
+    }
     return {track.path, track.artistName, track.title, track.albumArtistName, track.albumTitle,
         track.musicBrainz.recordingId, track.musicBrainz.releaseGroupId, file.foldedGenres,
-        date.size() >= 4 ? QStringView(date).left(4).toInt() : 0,
-        track.effectiveRating0To100, track.hasUserRating};
+        year, track.effectiveRating0To100, track.hasUserRating};
 }
 
 RadioCandidateRow candidateRow(const CatalogueSnapshot &snapshot, std::uint32_t index, const CatalogueDelta *delta)
@@ -792,13 +786,13 @@ RadioCandidateRow candidateRow(const CatalogueSnapshot &snapshot, std::uint32_t 
     }
     const bool useFileFields = (tr.flags & TrackFlagHasRadioSummary) != 0;
     return {
-        snapshot.qstring(tr.path),
-        snapshot.qstring(tr.artistName),
-        snapshot.qstring(useFileFields ? tr.fileTitle : tr.title),
-        snapshot.qstring(useFileFields ? tr.fileAlbumArtist : tr.albumArtistName),
-        snapshot.qstring(useFileFields ? tr.fileAlbumTitle : tr.albumTitle),
-        snapshot.qstring(tr.mbRecordingId),
-        snapshot.qstring(tr.mbReleaseGroupId),
+        snapshot.str(tr.path),
+        snapshot.str(tr.artistName),
+        snapshot.str(useFileFields ? tr.fileTitle : tr.title),
+        snapshot.str(useFileFields ? tr.fileAlbumArtist : tr.albumArtistName),
+        snapshot.str(useFileFields ? tr.fileAlbumTitle : tr.albumTitle),
+        snapshot.str(tr.mbRecordingId),
+        snapshot.str(tr.mbReleaseGroupId),
         snapshot.trackFoldedGenres(index),
         tr.radioYear,
         effectiveRating,
@@ -806,4 +800,4 @@ RadioCandidateRow candidateRow(const CatalogueSnapshot &snapshot, std::uint32_t 
     };
 }
 
-}
+} // namespace SelectedRadioLibrary

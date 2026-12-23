@@ -1,5 +1,5 @@
 #include "runtime/AnalysisService.h"
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "features/FeatureStoreLock.h"
 #include "native/Fs.h"
 #include "native/SqliteDb.h"
@@ -61,9 +61,9 @@ void checkpointFeaturesWalIfPresent(const QString &featuresPath)
     if (!std::filesystem::exists(walFs, ec) || std::filesystem::file_size(walFs, ec) == 0 || ec) return;
     const std::filesystem::path dbFs = std::filesystem::absolute(std::filesystem::path(featuresPath.toStdString()), ec).lexically_normal();
     if (!std::filesystem::is_regular_file(dbFs, ec)) return;
-    const QString lockFile = FeatureStoreLock::lockPath(featuresPath);
-    if (lockFile.isEmpty()) return;
-    muzaiten::native::LockFile lock(std::filesystem::path(lockFile.toStdString()));
+    const std::string lockFile = FeatureStoreLock::lockPath(featuresPath.toStdString());
+    if (lockFile.empty()) return;
+    muzaiten::native::LockFile lock{std::filesystem::path(lockFile)};
     if (!lock.tryLock()) return;
     muzaiten::native::SqliteOpenOptions opts;
     opts.readOnly = false;

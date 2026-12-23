@@ -1,12 +1,13 @@
 #include "scanner/RatingTagSyncWorker.h"
 
-#include "db/Database.h"
 #include "core/MediaRef.h"
+#include "db/Database.h"
 #include "fs/LinkRoot.h"
+#include "native/Crypto.h"
 #include "scanner/TagRatingWriter.h"
 #include "scanner/TagReader.h"
 
-#include "native/Crypto.h"
+#include <utility>
 
 RatingTagSyncWorker::RatingTagSyncWorker(StoreFile databasePath, RatingTagSyncRequest request)
     : m_databasePath(std::move(databasePath))
@@ -22,15 +23,14 @@ void RatingTagSyncWorker::cancel()
 void RatingTagSyncWorker::run()
 {
     RatingTagSyncSummary summary;
-    Database database(QStringLiteral("rating-sync-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
-    if (!database.open(QString::fromStdString(m_databasePath.path()))) {
+    Database database("rating-sync-" + muzaiten::native::randomUuidV4());
+    if (!database.open(m_databasePath.path())) {
         finished(summary, database.lastError());
         return;
     }
 
     const int total = static_cast<int>(m_request.tracks.size());
-    std::vector<LinkRoot> roots(m_request.linkRoots.begin(), m_request.linkRoots.end());
-    const PathResolver resolver(std::move(roots));
+    const PathResolver resolver(m_request.linkRoots);
     const TagRatingWriter writer;
     const TagReader reader;
 
@@ -54,18 +54,17 @@ void RatingTagSyncWorker::run()
             continue;
         }
 
-        const PathResolution writePath = resolver.resolveLocalPath(track.path.toStdString(), PathUse::Write);
+        const PathResolution writePath = resolver.resolveLocalPath(track.path, PathUse::Write);
         if (writePath.preferredPath.empty()) {
-            database.recordRatingWriteFailure(track.path, desired, QStringLiteral("blocked_no_writable_path"),
-                                              QString::fromStdString(writePath.failureReason));
+            database.recordRatingWriteFailure(track.path, desired, "blocked_no_writable_path",
+                                              writePath.failureReason);
             ++summary.noWritablePath;
             continue;
         }
 
-        const QString preferredPathQ = QString::fromStdString(writePath.preferredPath);
-        const TagRatingWriteResult write = writer.writeRating(preferredPathQ, desired);
+        const TagRatingWriteResult write = writer.writeRating(writePath.preferredPath, desired);
         if (write.ok) {
-            const Track reread = reader.read(preferredPathQ);
+            const Track reread = reader.read(writePath.preferredPath);
             if (!database.updateScannedTrackRating(track.path, reread.rating0To100, reread.ratingSource, reread.fileSize, reread.fileMtime)
                 || !database.clearPendingTrackRatingWrite(track.path, desired)) {
                 ++summary.failed;
@@ -79,7 +78,7 @@ void RatingTagSyncWorker::run()
             continue;
         }
 
-        database.recordRatingWriteFailure(track.path, desired, QStringLiteral("failed"), write.error);
+        database.recordRatingWriteFailure(track.path, desired, "failed", write.error);
         ++summary.failed;
     }
 

@@ -91,16 +91,19 @@ Json RuntimeIpcV2::handleHistoryList(const Json &args)
             }
             const QList<ListenHistoryStore::HistoryRow> all = stores.historyRows(0, 0);
             QList<ListenHistoryStore::HistoryRow> filtered;
+            std::vector<std::string> destIdsStd;
+            destIdsStd.reserve(static_cast<std::size_t>(destinationIds.size()));
+            for (const QString &id : destinationIds) destIdsStd.push_back(id.toStdString());
             for (const auto &row : all) {
-                if (!destinationIds.isEmpty()
-                    && std::none_of(destinationIds.cbegin(), destinationIds.cend(),
-                                    [&row](const QString &id) { return row.owedTo(id); })) {
+                if (!destIdsStd.empty()
+                    && std::none_of(destIdsStd.cbegin(), destIdsStd.cend(),
+                                    [&row](const std::string &id) { return row.owedTo(id); })) {
                     continue;
                 }
                 if (!filter.isEmpty()
-                    && !row.track.title.contains(filter, Qt::CaseInsensitive)
-                    && !row.track.artistName.contains(filter, Qt::CaseInsensitive)
-                    && !row.track.albumTitle.contains(filter, Qt::CaseInsensitive)) {
+                    && !QString::fromStdString(row.track.title).contains(filter, Qt::CaseInsensitive)
+                    && !QString::fromStdString(row.track.artistName).contains(filter, Qt::CaseInsensitive)
+                    && !QString::fromStdString(row.track.albumTitle).contains(filter, Qt::CaseInsensitive)) {
                     continue;
                 }
                 filtered.push_back(row);
@@ -113,16 +116,18 @@ Json RuntimeIpcV2::handleHistoryList(const Json &args)
         [this, alive, ctx, offset, limit, deliveryScope, reply = std::move(reply)](Async::Result<HistoryResult> res) mutable {
             if (!alive.alive()) return;
             if (!res.ok() || !res.value) {
-                reply(makeError(res.error.message.isEmpty() ? QStringLiteral("History read failed") : res.error.message));
+                reply(makeError(res.error.message.empty() ? QStringLiteral("History read failed")
+                                                          : QString::fromStdString(res.error.message)));
                 return;
             }
             Json rowsArr = Json::array();
             for (const auto &r : res.value->rows) {
                 Json deliveries = Json::array();
                 for (const auto &d : r.deliveries) {
-                    if (!deliveryScope.isEmpty() && !deliveryScope.contains(d.destinationId)) continue;
+                    const QString qDest = QString::fromStdString(d.destinationId);
+                    if (!deliveryScope.isEmpty() && !deliveryScope.contains(qDest)) continue;
                     deliveries.push_back(Json{
-                        {"destination_id", jsonqt::jstr(d.destinationId)},
+                        {"destination_id", d.destinationId},
                         {"sent", d.sent},
                     });
                 }
@@ -134,7 +139,7 @@ Json RuntimeIpcV2::handleHistoryList(const Json &args)
                     {"track", serializeTrack(r.track)},
                     {"deliveries", std::move(deliveries)},
                 };
-                if (!r.listenId.isEmpty()) rowObj["listen_id"] = jsonqt::jstr(r.listenId);
+                if (!r.listenId.empty()) rowObj["listen_id"] = r.listenId;
                 rowsArr.push_back(std::move(rowObj));
             }
             const int total = res.value->totalListens;
@@ -172,18 +177,20 @@ Json RuntimeIpcV2::handleHistoryStats()
             StatsOut out;
             out.totalListens = stores.totalListens();
             for (const ScrobbleDestination &d : destinations.items) {
+                const QString qId = QString::fromStdString(d.id);
                 out.destArray.push_back(Json{
-                    {"id", jsonqt::jstr(d.id)},
-                    {"name", jsonqt::jstr(d.name)},
-                    {"pending", stores.deliveryCount(d.id, false)},
-                    {"sent", stores.deliveryCount(d.id, true)},
+                    {"id", d.id},
+                    {"name", d.name},
+                    {"pending", stores.deliveryCount(qId, false)},
+                    {"sent", stores.deliveryCount(qId, true)},
                 });
             }
             return out;
         },
         [ctx, reply = std::move(reply)](Async::Result<StatsOut> res) mutable {
             if (!res.ok() || !res.value) {
-                reply(makeError(res.error.message.isEmpty() ? QStringLiteral("History stats failed") : res.error.message));
+                reply(makeError(res.error.message.empty() ? QStringLiteral("History stats failed")
+                                                          : QString::fromStdString(res.error.message)));
                 return;
             }
             reply(Json{
@@ -214,11 +221,16 @@ Json RuntimeIpcV2::handleHistoryScrobbleSelected(const Json &args)
     }
     const auto configured = m_core.scrobbleDestinations();
     QStringList destIds;
+    std::vector<std::string> destIdsStd;
     for (const auto &value : targets) {
         const auto id = jsonqt::qstrVal(value);
-        const auto *dest = configured.find(id);
+        const std::string idStd = id.toStdString();
+        const auto *dest = configured.find(idStd);
         if (id.isEmpty() || !dest || !dest->enabled || m_core.m_removingScrobblers.contains(id)) return invalid();
-        if (!destIds.contains(id)) destIds.append(id);
+        if (!destIds.contains(id)) {
+            destIds.append(id);
+            destIdsStd.push_back(idStd);
+        }
     }
     if (destIds.isEmpty()) return invalid();
 
@@ -230,10 +242,10 @@ Json RuntimeIpcV2::handleHistoryScrobbleSelected(const Json &args)
         return makeError(QStringLiteral("Select fewer listens or destinations"), QStringLiteral("invalid-request"));
 
     // Keep the read and write in this command's scope for replay and effect tracking.
-    QHash<QString, int> counts;
+    std::unordered_map<std::string, int> counts;
     int marked;
     if (selected) {
-        if (!m_core.m_delivery || m_core.m_deliveryPath.generation != m_core.ipcStoreGeneration())
+        if (!m_core.m_delivery || m_core.m_deliveryPath.generation != m_core.ipcStoreGeneration().toStdString())
             return makeError(QStringLiteral("Selected delivery store unavailable"));
         QStringList keys;
         QSet<QString> seen;
@@ -247,24 +259,27 @@ Json RuntimeIpcV2::handleHistoryScrobbleSelected(const Json &args)
         }
         const auto listens = LibraryReader::selectedListens(*m_core.m_selectedHistory, keys);
         if (!listens) return makeError(listens.error());
-        marked = m_core.m_delivery->oweSelected(*listens, destIds, counts);
+        std::vector<ScrobbleDeliveryStore::Listen> listensVec(listens->begin(), listens->end());
+        marked = m_core.m_delivery->oweSelected(listensVec, destIdsStd, counts);
     } else {
         if (!m_core.m_listenHistory) return makeError(QStringLiteral("Listening history unavailable"));
-        QList<qint64> rowIds;
+        std::vector<std::int64_t> rowIds;
         for (const auto &value : ids) {
             const auto id = jsonqt::int64Val(value, -1);
             if (id <= 0) return invalid();
-            rowIds.append(id);
+            rowIds.push_back(id);
         }
-        QHash<QString, QList<qint64>> byDest;
-        for (const auto &id : destIds) byDest.insert(id, rowIds);
+        std::unordered_map<std::string, std::vector<std::int64_t>> byDest;
+        for (const auto &idStd : destIdsStd) byDest.emplace(idStd, rowIds);
         marked = m_core.m_listenHistory->markOwed(byDest, &counts, /*requireAll=*/true);
     }
     if (marked < 0) return makeError(QStringLiteral("Failed to queue selected listens"));
     if (marked > 0) {
         QStringList changed;
-        for (const auto &id : destIds)
-            if (counts.value(id) > 0) changed.append(id);
+        for (const auto &id : destIds) {
+            const auto it = counts.find(id.toStdString());
+            if (it != counts.end() && it->second > 0) changed.append(id);
+        }
         if (!m_core.scrobbleOffline()) uploadScrobbleBacklog(changed);
         publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("backlog")}, Json{
             {"marked", marked},
@@ -300,7 +315,7 @@ Json RuntimeIpcV2::handleScrobblerCredentialAction(const Json &args)
     const auto id = jsonqt::qstr(args, "id");
     const auto action = jsonqt::qstr(args, "action");
     const auto destinations = m_core.scrobbleDestinations();
-    if (id.isEmpty() || !destinations.find(id)) {
+    if (id.isEmpty() || !destinations.find(id.toStdString())) {
         return makeError(QStringLiteral("Scrobbler destination not found"), QStringLiteral("not-found"));
     }
     if (action == QLatin1String("resume")) {
@@ -354,13 +369,14 @@ void RuntimeIpcV2::uploadScrobbleBacklog(const QStringList &ids)
 {
     const auto destinations = m_core.scrobbleDestinations();
     for (const auto &id : ids) {
-        const auto *dest = destinations.find(id);
+        const std::string idStd = id.toStdString();
+        const auto *dest = destinations.find(idStd);
         if (!dest || !dest->enabled) continue;
         if (dest->type == ScrobbleDestination::Type::LastFm) {
             if (m_core.m_lastFmScrobbler)
                 m_core.m_lastFmScrobbler->post([w = m_core.m_lastFmScrobbler]() { w->uploadBacklog(); });
         } else if (m_core.m_listenBrainzHub) {
-            m_core.m_listenBrainzHub->uploadBacklog(id);
+            m_core.m_listenBrainzHub->uploadBacklog(idStd);
         }
     }
 }
@@ -379,7 +395,7 @@ Json RuntimeIpcV2::handleScrobblerRetryPending(const Json &args)
     const auto destinations = m_core.scrobbleDestinations();
     QStringList enabled;
     for (const auto &id : ids) {
-        const auto *dest = destinations.find(id);
+        const auto *dest = destinations.find(id.toStdString());
         if (!dest || m_core.m_removingScrobblers.contains(id)) {
             return makeError(QStringLiteral("Scrobbler destination unavailable"), QStringLiteral("not-found"));
         }
@@ -411,29 +427,34 @@ Json RuntimeIpcV2::handleScrobblerClearBacklog(const Json &args)
         return makeError(QStringLiteral("scrobbler-clear-backlog requires at least one destination id"),
                          QStringLiteral("invalid-request"));
     }
+    std::vector<std::string> destIdsStd;
+    destIdsStd.reserve(static_cast<std::size_t>(destIds.size()));
+    for (const auto &id : destIds) destIdsStd.push_back(id.toStdString());
     // History acts on configured rows. Maintenance clients may explicitly clear orphaned obligations.
     if (jsonqt::boolField(args, "require_configured")) {
         const auto destinations = m_core.scrobbleDestinations();
         for (const auto &id : destIds) {
-            if (!destinations.find(id) || m_core.m_removingScrobblers.contains(id)) {
+            if (!destinations.find(id.toStdString()) || m_core.m_removingScrobblers.contains(id)) {
                 return makeError(QStringLiteral("Scrobbler destination unavailable"), QStringLiteral("not-found"));
             }
         }
     }
     int cleared = 0;
     if (m_core.m_delivery != nullptr) {
-        cleared = m_core.m_delivery->clearPending(destIds);
+        cleared = m_core.m_delivery->clearPending(destIdsStd);
         if (cleared < 0) {
-            return makeError(m_core.m_delivery->lastError().isEmpty()
+            const auto err = m_core.m_delivery->lastError();
+            return makeError(err.empty()
                 ? QStringLiteral("Failed to clear pending scrobbles")
-                : m_core.m_delivery->lastError());
+                : QString::fromStdString(err));
         }
     } else if (m_core.m_listenHistory != nullptr) {
-        cleared = m_core.m_listenHistory->clearPending(destIds);
+        cleared = m_core.m_listenHistory->clearPending(destIdsStd);
         if (cleared < 0) {
-            return makeError(m_core.m_listenHistory->lastError().isEmpty()
+            const auto err = m_core.m_listenHistory->lastError();
+            return makeError(err.empty()
                 ? QStringLiteral("Failed to clear pending scrobbles")
-                : m_core.m_listenHistory->lastError());
+                : QString::fromStdString(err));
         }
     } else {
         return makeError(QStringLiteral("Scrobble backlog unavailable"));
@@ -481,12 +502,12 @@ QString RuntimeIpcV2::scrobbleDestinationKind(const ScrobbleDestination &d) cons
     if (d.id == ScrobbleDestinationConfig::listenBrainzId()) {
         return QStringLiteral("listenbrainz");
     }
-    const QString hint = m_core.scrobbleSettings().setting(
-        QStringLiteral("scrobble.destination.%1.kind").arg(d.id)).trimmed().toLower();
+    const QString hint = QString::fromStdString(m_core.scrobbleSettings().setting(
+        "scrobble.destination." + d.id + ".kind")).trimmed().toLower();
     if (hint == QLatin1String("maloja") || hint == QLatin1String("listenbrainz") || hint == QLatin1String("custom")) {
         return hint;
     }
-    if (d.name.contains(QLatin1String("maloja"), Qt::CaseInsensitive)) {
+    if (QString::fromStdString(d.name).contains(QLatin1String("maloja"), Qt::CaseInsensitive)) {
         return QStringLiteral("maloja");
     }
     return QStringLiteral("custom");
@@ -495,17 +516,17 @@ QString RuntimeIpcV2::scrobbleDestinationKind(const ScrobbleDestination &d) cons
 QString RuntimeIpcV2::scrobbleDestinationUsername(const ScrobbleDestination &d) const
 {
     if (m_core.m_scrobbleSessions != nullptr) {
-        const QString acct = m_core.m_scrobbleSessions->status(d.id).account.trimmed();
+        const QString acct = QString::fromStdString(m_core.m_scrobbleSessions->status(d.id).account).trimmed();
         if (!acct.isEmpty()) return acct;
     }
     if (d.id == ScrobbleDestinationConfig::lastFmId()) {
-        return m_core.scrobbleSettings().setting(QStringLiteral("lastfm.username")).trimmed();
+        return QString::fromStdString(m_core.scrobbleSettings().setting("lastfm.username")).trimmed();
     }
     if (d.id == ScrobbleDestinationConfig::listenBrainzId()) {
-        return m_core.scrobbleSettings().setting(QStringLiteral("listenbrainz.username")).trimmed();
+        return QString::fromStdString(m_core.scrobbleSettings().setting("listenbrainz.username")).trimmed();
     }
-    return m_core.scrobbleSettings().setting(
-        QStringLiteral("scrobble.destination.%1.username").arg(d.id)).trimmed();
+    return QString::fromStdString(m_core.scrobbleSettings().setting(
+        "scrobble.destination." + d.id + ".username")).trimmed();
 }
 
 Json RuntimeIpcV2::serializeScrobbleDestination(const ScrobbleDestination &d, int queuedCount, int sentCount,
@@ -518,14 +539,15 @@ Json RuntimeIpcV2::serializeScrobbleDestination(const ScrobbleDestination &d, in
     const bool tokenSet = sessStatus.backend.has_value() || sessStatus.legacyActive || sessStatus.environmentActive;
     const QString kind = scrobbleDestinationKind(d);
     const QString username = scrobbleDestinationUsername(d);
+    const QString qId = QString::fromStdString(d.id);
     const QString endpoint = d.type == ScrobbleDestination::Type::LastFm
         ? QStringLiteral("https://ws.audioscrobbler.com/2.0/")
-        : d.apiRoot;
-    const QString lastError = m_scrobbleLastErrors.value(d.id);
-    const QString lastTestStatus = m_scrobbleLastTestStatus.value(d.id);
+        : QString::fromStdString(d.apiRoot);
+    const QString lastError = m_scrobbleLastErrors.value(qId);
+    const QString lastTestStatus = m_scrobbleLastTestStatus.value(qId);
 
     QString statusText;
-    if (m_core.m_removingScrobblers.contains(d.id)) {
+    if (m_core.m_removingScrobblers.contains(qId)) {
         statusText = QStringLiteral("Removing...");
     } else if (!lastError.isEmpty()) {
         statusText = lastError;
@@ -552,25 +574,25 @@ Json RuntimeIpcV2::serializeScrobbleDestination(const ScrobbleDestination &d, in
         storageBackend = QStringLiteral("environment");
     }
 
-    const bool removing = m_core.m_removingScrobblers.contains(d.id);
+    const bool removing = m_core.m_removingScrobblers.contains(qId);
     const QString health = removing ? QStringLiteral("busy")
         : offline ? QStringLiteral("unanswered")
-        : m_scrobbleHealth.value(d.id, !lastError.isEmpty() || (d.enabled && !tokenSet)
+        : m_scrobbleHealth.value(qId, !lastError.isEmpty() || (d.enabled && !tokenSet)
             ? QStringLiteral("bad") : !lastTestStatus.isEmpty() ? QStringLiteral("good") : QStringLiteral("unknown"));
     return Json{
-        {"id", jsonqt::jstr(d.id)},
+        {"id", d.id},
         {"health", jsonqt::jstr(health)},
         {"can_adopt", sessStatus.legacyActive && !removing},
         {"can_resume", tokenSet && !removing && (!d.enabled || !lastError.isEmpty())},
         {"kind", jsonqt::jstr(kind)},
         {"type", d.type == ScrobbleDestination::Type::LastFm ? "lastfm" : "listenbrainz"},
-        {"name", jsonqt::jstr(d.name)},
+        {"name", d.name},
         {"enabled", d.enabled},
         {"authenticated", tokenSet},
         {"token_set", tokenSet},
         {"username", jsonqt::jstr(username)},
         {"endpoint", jsonqt::jstr(endpoint)},
-        {"api_root", jsonqt::jstr(d.apiRoot)},
+        {"api_root", d.apiRoot},
         {"reserved", d.isReserved()},
         {"status_text", jsonqt::jstr(statusText)},
         {"queued_count", queuedCount},
@@ -605,21 +627,24 @@ Json RuntimeIpcV2::handleScrobblersStatus()
         [destinations](LibraryReader::Stores &stores) -> CountsOut {
             CountsOut out;
             for (const ScrobbleDestination &d : destinations.items) {
-                out.pending.insert(d.id, stores.deliveryCount(d.id, false));
-                out.sent.insert(d.id, stores.deliveryCount(d.id, true));
+                const QString qId = QString::fromStdString(d.id);
+                out.pending.insert(qId, stores.deliveryCount(qId, false));
+                out.sent.insert(qId, stores.deliveryCount(qId, true));
             }
             return out;
         },
         [this, alive, ctx, offline, destinations, backfill, reply = std::move(reply)](Async::Result<CountsOut> res) mutable {
             if (!alive.alive()) return;
             if (!res.ok() || !res.value) {
-                reply(makeError(res.error.message.isEmpty() ? QStringLiteral("Scrobblers status failed") : res.error.message));
+                reply(makeError(res.error.message.empty() ? QStringLiteral("Scrobblers status failed")
+                                                          : QString::fromStdString(res.error.message)));
                 return;
             }
             Json arr = Json::array();
             for (const ScrobbleDestination &d : destinations.items) {
+                const QString qId = QString::fromStdString(d.id);
                 arr.push_back(serializeScrobbleDestination(
-                    d, res.value->pending.value(d.id, 0), res.value->sent.value(d.id, 0), offline));
+                    d, res.value->pending.value(qId, 0), res.value->sent.value(qId, 0), offline));
             }
             const ListenTracker::Policy threshold = m_core.scrobbleThreshold();
             reply(Json{
@@ -724,11 +749,12 @@ Json RuntimeIpcV2::handleScrobblerSetEnabled(const Json &args)
                          QStringLiteral("invalid-request"));
     }
     auto destinations = m_core.scrobbleDestinations();
-    if (!destinations.find(id)) {
+    const std::string idStd = id.toStdString();
+    if (!destinations.find(idStd)) {
         return makeError(QStringLiteral("Unknown scrobbler destination"), QStringLiteral("not-found"));
     }
     const bool enabled = enabledVal->get<bool>();
-    destinations.setEnabled(id, enabled);
+    destinations.setEnabled(idStd, enabled);
     m_core.setScrobbleDestinations(destinations);
     if (enabled) {
         m_scrobbleLastErrors.remove(id);
@@ -767,9 +793,10 @@ Json RuntimeIpcV2::handleScrobblerAdd(const Json &args)
                          QStringLiteral("invalid-request"));
     }
 
-    const ListenBrainzUrl::Normalized normalized = ListenBrainzUrl::normalizeBase(endpointRaw);
+    const ListenBrainzUrl::Normalized normalized = ListenBrainzUrl::normalizeBase(endpointRaw.toStdString());
     if (!normalized.valid) {
-        return makeError(normalized.error.isEmpty() ? QStringLiteral("Invalid server endpoint URL") : normalized.error,
+        return makeError(normalized.error.empty() ? QStringLiteral("Invalid server endpoint URL")
+                                                  : QString::fromStdString(normalized.error),
                          QStringLiteral("invalid-request"));
     }
 
@@ -787,19 +814,20 @@ Json RuntimeIpcV2::handleScrobblerAdd(const Json &args)
     const bool enabled = jsonqt::boolField(args, "enabled", false);
 
     ScrobbleDestinationSet minted;
-    const QString id = minted.addCustom(nameArg.isEmpty() ? normalized.apiRoot : nameArg, normalized.apiRoot, enabled);
-    const ScrobbleDestination *created = minted.find(id);
+    const std::string idStd = minted.addCustom(nameArg.isEmpty() ? normalized.apiRoot : nameArg.toStdString(), normalized.apiRoot, enabled);
+    const ScrobbleDestination *created = minted.find(idStd);
     if (created == nullptr) {
         return makeError(QStringLiteral("Failed to create scrobbler destination"));
     }
+    const QString id = QString::fromStdString(idStd);
     const ScrobbleDestination dest = *created;
 
     m_core.saveScrobbleDestination(dest, /*newDestination=*/true);
     if (kind != QLatin1String("custom")) {
-        m_core.scrobbleSettings().setSetting(QStringLiteral("scrobble.destination.%1.kind").arg(id), kind);
+        m_core.scrobbleSettings().setSetting("scrobble.destination." + idStd + ".kind", kind.toStdString());
     }
     if (!username.isEmpty()) {
-        m_core.scrobbleSettings().setSetting(QStringLiteral("scrobble.destination.%1.username").arg(id), username);
+        m_core.scrobbleSettings().setSetting("scrobble.destination." + idStd + ".username", username.toStdString());
     }
 
     const QString trimmedToken = rawToken.trimmed();
@@ -817,8 +845,10 @@ Json RuntimeIpcV2::handleScrobblerAdd(const Json &args)
         };
     }
 
-    auto secretVal = ScrobbleSessions::secret(std::move(tokenCopy));
+    std::string tokenStd = tokenCopy.toStdString();
+    const auto wipeTokenStd = muzaiten::native::makeScopeGuard([&tokenStd] { ExtensionSecrets::wipe(tokenStd); });
     wipeQString(tokenCopy);
+    auto secretVal = ScrobbleSessions::secret(std::move(tokenStd));
     if (!secretVal) {
         return makeError(QStringLiteral("Enter a valid single-line token of up to 16 KiB."),
                          QStringLiteral("invalid-request"));
@@ -878,11 +908,12 @@ Json RuntimeIpcV2::handleScrobblerRemove(const Json &args)
         return makeError(QStringLiteral("scrobbler-remove requires \"id\""), QStringLiteral("invalid-request"));
     }
     const auto destinations = m_core.scrobbleDestinations();
-    const ScrobbleDestination *dest = destinations.find(id);
+    const std::string idStd = id.toStdString();
+    const ScrobbleDestination *dest = destinations.find(idStd);
     if (dest == nullptr) {
         return makeError(QStringLiteral("Unknown scrobbler destination"), QStringLiteral("not-found"));
     }
-    if (dest->isReserved() || !ScrobbleDestinationConfig::isCustomId(id)) {
+    if (dest->isReserved() || !ScrobbleDestinationConfig::isCustomId(idStd)) {
         return makeError(QStringLiteral("Built-in scrobbler destinations cannot be removed."),
                          QStringLiteral("invalid-request"));
     }
@@ -903,15 +934,15 @@ Json RuntimeIpcV2::handleScrobblerRemove(const Json &args)
 
     *conn = m_core.scrobbleRemovalChanged.connectScoped(
         m_alive.token(),
-        [this, id, conn, sharedReply](const QString &changedId, ScrobbleRemovalStatus status) mutable {
+        [this, id, idStd, conn, sharedReply](const QString &changedId, ScrobbleRemovalStatus status) mutable {
             if (changedId != id || status.stage == ScrobbleRemovalStatus::Stage::Removing) {
                 return;
             }
             conn->disconnect();
             if (!*sharedReply) return;
             if (status.stage == ScrobbleRemovalStatus::Stage::Removed) {
-                m_core.scrobbleSettings().removeSetting(QStringLiteral("scrobble.destination.%1.kind").arg(id));
-                m_core.scrobbleSettings().removeSetting(QStringLiteral("scrobble.destination.%1.username").arg(id));
+                m_core.scrobbleSettings().removeSetting("scrobble.destination." + idStd + ".kind");
+                m_core.scrobbleSettings().removeSetting("scrobble.destination." + idStd + ".username");
                 m_scrobbleLastErrors.remove(id);
                 m_scrobbleLastTestStatus.remove(id);
                 publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("destinations")}, Json{
@@ -959,7 +990,8 @@ Json RuntimeIpcV2::handleScrobblerCredentialsSet(const Json &args)
                          QStringLiteral("invalid-request"));
     }
     const auto destinations = m_core.scrobbleDestinations();
-    const ScrobbleDestination *existing = destinations.find(id);
+    const std::string idStd = id.toStdString();
+    const ScrobbleDestination *existing = destinations.find(idStd);
     if (existing == nullptr) {
         return makeError(QStringLiteral("Unknown scrobbler destination"), QStringLiteral("not-found"));
     }
@@ -976,22 +1008,22 @@ Json RuntimeIpcV2::handleScrobblerCredentialsSet(const Json &args)
     const bool hasApiKey = jsonqt::hasField(args, "api_key");
     const bool hasApiSecret = jsonqt::hasField(args, "api_secret") || jsonqt::hasField(args, "shared_secret");
 
-    if (id == ScrobbleDestinationConfig::lastFmId()) {
+    if (idStd == ScrobbleDestinationConfig::lastFmId()) {
         if (hasApiKey) {
             QString k = rawApiKey.trimmed();
             const auto wipeK = muzaiten::native::makeScopeGuard([&k] { wipeQString(k); });
-            if (k.isEmpty()) m_core.scrobbleSettings().removeSetting(QStringLiteral("lastfm.apiKey"));
-            else m_core.scrobbleSettings().setSetting(QStringLiteral("lastfm.apiKey"), k);
+            if (k.isEmpty()) m_core.scrobbleSettings().removeSetting("lastfm.apiKey");
+            else m_core.scrobbleSettings().setSetting("lastfm.apiKey", k.toStdString());
         }
         if (hasApiSecret) {
             QString s = rawApiSecret.trimmed();
             const auto wipeS = muzaiten::native::makeScopeGuard([&s] { wipeQString(s); });
-            if (s.isEmpty()) m_core.scrobbleSettings().removeSetting(QStringLiteral("lastfm.sharedSecret"));
-            else m_core.scrobbleSettings().setSetting(QStringLiteral("lastfm.sharedSecret"), s);
+            if (s.isEmpty()) m_core.scrobbleSettings().removeSetting("lastfm.sharedSecret");
+            else m_core.scrobbleSettings().setSetting("lastfm.sharedSecret", s.toStdString());
         }
         if (hasUsername) {
-            if (username.isEmpty()) m_core.scrobbleSettings().removeSetting(QStringLiteral("lastfm.username"));
-            else m_core.scrobbleSettings().setSetting(QStringLiteral("lastfm.username"), username);
+            if (username.isEmpty()) m_core.scrobbleSettings().removeSetting("lastfm.username");
+            else m_core.scrobbleSettings().setSetting("lastfm.username", username.toStdString());
         }
         if (clearToken) {
             auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
@@ -1018,7 +1050,7 @@ Json RuntimeIpcV2::handleScrobblerCredentialsSet(const Json &args)
         m_core.reconfigureScrobblers();
         m_scrobbleLastErrors.remove(id);
         publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("credentials")}, Json{{"id", jsonqt::jstr(id)}});
-        const auto st = m_core.m_scrobbleSessions->status(id);
+        const auto st = m_core.m_scrobbleSessions->status(idStd);
         const bool tokenSet = st.backend.has_value() || st.legacyActive || st.environmentActive;
         return Json{
             {"id", jsonqt::jstr(id)},
@@ -1030,9 +1062,10 @@ Json RuntimeIpcV2::handleScrobblerCredentialsSet(const Json &args)
     ScrobbleDestination updated = *existing;
     bool destModified = false;
     if (hasEndpoint) {
-        const ListenBrainzUrl::Normalized normalized = ListenBrainzUrl::normalizeBase(endpointRaw);
+        const ListenBrainzUrl::Normalized normalized = ListenBrainzUrl::normalizeBase(endpointRaw.toStdString());
         if (!normalized.valid) {
-            return makeError(normalized.error.isEmpty() ? QStringLiteral("Invalid endpoint URL") : normalized.error,
+            return makeError(normalized.error.empty() ? QStringLiteral("Invalid endpoint URL")
+                                                      : QString::fromStdString(normalized.error),
                              QStringLiteral("invalid-request"));
         }
         if (updated.isReserved() && normalized.apiRoot != ListenBrainzUrl::officialApiRoot()) {
@@ -1045,8 +1078,8 @@ Json RuntimeIpcV2::handleScrobblerCredentialsSet(const Json &args)
         }
     }
     if (jsonqt::hasField(args, "name") && !updated.isReserved()) {
-        const QString newName = jsonqt::qstr(args, "name").trimmed();
-        if (!newName.isEmpty() && newName != updated.name) {
+        const std::string newName = jsonqt::qstr(args, "name").trimmed().toStdString();
+        if (!newName.empty() && newName != updated.name) {
             updated.name = newName;
             destModified = true;
         }
@@ -1055,11 +1088,11 @@ Json RuntimeIpcV2::handleScrobblerCredentialsSet(const Json &args)
         m_core.saveScrobbleDestination(updated, /*newDestination=*/false);
     }
     if (hasUsername) {
-        const QString userKey = id == ScrobbleDestinationConfig::listenBrainzId()
-            ? QStringLiteral("listenbrainz.username")
-            : QStringLiteral("scrobble.destination.%1.username").arg(id);
+        const std::string userKey = idStd == ScrobbleDestinationConfig::listenBrainzId()
+            ? std::string("listenbrainz.username")
+            : "scrobble.destination." + idStd + ".username";
         if (username.isEmpty()) m_core.scrobbleSettings().removeSetting(userKey);
-        else m_core.scrobbleSettings().setSetting(userKey, username);
+        else m_core.scrobbleSettings().setSetting(userKey, username.toStdString());
     }
 
     if (clearToken) {
@@ -1085,7 +1118,7 @@ Json RuntimeIpcV2::handleScrobblerCredentialsSet(const Json &args)
 
     if (!hasToken) {
         publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("credentials")}, Json{{"id", jsonqt::jstr(id)}});
-        const auto st = m_core.m_scrobbleSessions->status(id);
+        const auto st = m_core.m_scrobbleSessions->status(idStd);
         const bool tokenSet = st.backend.has_value() || st.legacyActive || st.environmentActive;
         return Json{
             {"id", jsonqt::jstr(id)},
@@ -1105,8 +1138,10 @@ Json RuntimeIpcV2::handleScrobblerCredentialsSet(const Json &args)
     QString trimmedToken = rawToken.trimmed();
     const auto wipeTrimmed = muzaiten::native::makeScopeGuard([&trimmedToken] { wipeQString(trimmedToken); });
     wipeQString(rawToken);
-    auto secretVal = ScrobbleSessions::secret(std::move(trimmedToken));
+    std::string tokenStd = trimmedToken.toStdString();
+    const auto wipeTokenStd = muzaiten::native::makeScopeGuard([&tokenStd] { ExtensionSecrets::wipe(tokenStd); });
     wipeQString(trimmedToken);
+    auto secretVal = ScrobbleSessions::secret(std::move(tokenStd));
     if (!secretVal) {
         return makeError(QStringLiteral("Enter a valid single-line token of up to 16 KiB."),
                          QStringLiteral("invalid-request"));
@@ -1118,7 +1153,7 @@ Json RuntimeIpcV2::handleScrobblerCredentialsSet(const Json &args)
         return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
     }
 
-    const auto currentStatus = m_core.m_scrobbleSessions->status(id);
+    const auto currentStatus = m_core.m_scrobbleSessions->status(idStd);
     ExtensionSecretBackend chosenBackend = explicitBackend.value_or(
         currentStatus.backend.value_or(
             m_core.m_extensions != nullptr ? m_core.m_extensions->secretStatus().backend : ExtensionSecretBackend::Keyring));
@@ -1173,7 +1208,8 @@ Json RuntimeIpcV2::handleScrobblerTest(const Json &args)
         return makeError(QStringLiteral("scrobbler-test requires \"id\""), QStringLiteral("invalid-request"));
     }
     const auto destinations = m_core.scrobbleDestinations();
-    const ScrobbleDestination *dest = destinations.find(id);
+    const std::string idStd = id.toStdString();
+    const ScrobbleDestination *dest = destinations.find(idStd);
     if (dest == nullptr) {
         return makeError(QStringLiteral("Unknown scrobbler destination"), QStringLiteral("not-found"));
     }
@@ -1198,9 +1234,10 @@ Json RuntimeIpcV2::handleScrobblerTest(const Json &args)
         m_core.scrobbleCredentialStatus(id, [this, alive, id, reply = std::move(reply)](ScrobbleSessions::Status st) mutable {
             if (!alive.alive()) return;
             const bool ok = st.result == ScrobbleSessions::Result::Ok;
-            const QString username = !st.account.trimmed().isEmpty()
-                ? st.account.trimmed()
-                : m_core.scrobbleSettings().setting(QStringLiteral("lastfm.username")).trimmed();
+            const QString acct = QString::fromStdString(st.account).trimmed();
+            const QString username = !acct.isEmpty()
+                ? acct
+                : QString::fromStdString(m_core.scrobbleSettings().setting("lastfm.username")).trimmed();
             QString msg;
             if (ok) {
                 msg = username.isEmpty()
@@ -1223,7 +1260,7 @@ Json RuntimeIpcV2::handleScrobblerTest(const Json &args)
         return Json::object();
     }
 
-    if (dest->apiRoot.isEmpty()) {
+    if (dest->apiRoot.empty()) {
         const QString msg = QStringLiteral("Server endpoint URL is required.");
         m_scrobbleLastErrors.insert(id, msg);
         return Json{
@@ -1233,7 +1270,7 @@ Json RuntimeIpcV2::handleScrobblerTest(const Json &args)
         };
     }
 
-    const auto sessStatus = m_core.m_scrobbleSessions->status(id);
+    const auto sessStatus = m_core.m_scrobbleSessions->status(idStd);
     const bool hasCredential = sessStatus.backend.has_value() || sessStatus.legacyActive || sessStatus.environmentActive;
     if (!hasCredential) {
         const QString msg = QStringLiteral("No token configured for this destination.");
@@ -1278,28 +1315,30 @@ Json RuntimeIpcV2::handleScrobblerTest(const Json &args)
 
     *conn = m_core.m_listenBrainzHub->tokenValidated.connectScoped(
         m_alive.token(),
-        [this, id, reqId, conn, timer, doneFlag, sharedReply](
-            const QString &destId, quint64 ansId, const ScrobbleTestResult &result) mutable {
-            if (*doneFlag || destId != id || ansId != reqId) return;
+        [this, id, idStd, reqId, conn, timer, doneFlag, sharedReply](
+            const std::string &destId, std::uint64_t ansId, const ScrobbleTestResult &result) mutable {
+            if (*doneFlag || destId != idStd || ansId != reqId) return;
             *doneFlag = true;
             conn->disconnect();
             timer->stop();
 
             bool passed = false;
             QString msg;
+            const QString userName = QString::fromStdString(result.userName);
+            const QString resErr = QString::fromStdString(result.error);
             switch (result.outcome) {
             case ScrobbleTestResult::Outcome::Accepted:
                 passed = true;
-                msg = result.userName.isEmpty()
+                msg = userName.isEmpty()
                     ? QStringLiteral("Credential accepted.")
-                    : QStringLiteral("Connected as %1").arg(result.userName);
+                    : QStringLiteral("Connected as %1").arg(userName);
                 m_scrobbleLastErrors.remove(id);
                 m_scrobbleLastTestStatus.insert(id, msg);
-                if (!result.userName.trimmed().isEmpty()) {
-                    const QString userKey = id == ScrobbleDestinationConfig::listenBrainzId()
-                        ? QStringLiteral("listenbrainz.username")
-                        : QStringLiteral("scrobble.destination.%1.username").arg(id);
-                    m_core.scrobbleSettings().setSetting(userKey, result.userName.trimmed());
+                if (!userName.trimmed().isEmpty()) {
+                    const std::string userKey = idStd == ScrobbleDestinationConfig::listenBrainzId()
+                        ? std::string("listenbrainz.username")
+                        : "scrobble.destination." + idStd + ".username";
+                    m_core.scrobbleSettings().setSetting(userKey, userName.trimmed().toStdString());
                 }
                 break;
             case ScrobbleTestResult::Outcome::Rejected:
@@ -1307,15 +1346,15 @@ Json RuntimeIpcV2::handleScrobblerTest(const Json &args)
                 m_scrobbleLastErrors.insert(id, msg);
                 break;
             case ScrobbleTestResult::Outcome::StorageUnavailable:
-                msg = result.error.isEmpty()
+                msg = resErr.isEmpty()
                     ? QStringLiteral("Credential storage is unavailable.")
-                    : result.error;
+                    : resErr;
                 m_scrobbleLastErrors.insert(id, msg);
                 break;
             case ScrobbleTestResult::Outcome::Unanswered:
-                msg = result.error.isEmpty()
+                msg = resErr.isEmpty()
                     ? QStringLiteral("No answer from server.")
-                    : result.error;
+                    : resErr;
                 m_scrobbleLastErrors.insert(id, msg);
                 break;
             }
@@ -1327,7 +1366,7 @@ Json RuntimeIpcV2::handleScrobblerTest(const Json &args)
                 (*sharedReply)(Json{
                     {"id", jsonqt::jstr(id)},
                     {"passed", passed},
-                    {"username", jsonqt::jstr(result.userName)},
+                    {"username", result.userName},
                     {"message", jsonqt::jstr(msg)},
                 });
             }
@@ -1352,7 +1391,7 @@ Json RuntimeIpcV2::handleScrobblerTest(const Json &args)
     });
     timer->start(15'000);
 
-    m_core.testScrobbleCredential(id, reqId, dest->apiRoot);
+    m_core.testScrobbleCredential(id, reqId, QString::fromStdString(dest->apiRoot));
     return Json::object();
 }
 

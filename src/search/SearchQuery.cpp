@@ -1,310 +1,309 @@
 #include "search/SearchQuery.h"
 
+#include "native/Utf8.h"
 #include "search/fold/Fold.h"
 
-#include <QString>
-#include <QStringList>
-
+#include <charconv>
 #include <limits>
+#include <optional>
 
 namespace Search {
 
 namespace {
 
-// Parse ">=96", "<=300", ">5", "<100", "=80", or bare "96" into (op, value).
-// Returns false if the value part cannot be parsed as a number.
-bool parseNumericToken(const QString &valueStr, CompareOp &op, qint64 &value)
+bool parseInt64Strict(std::string_view s, std::int64_t &out) noexcept
 {
-    QString rest = valueStr;
-    op = CompareOp::Ge; // default for bare number is >=
-
-    if (rest.startsWith(QStringLiteral(">="))) {
-        op   = CompareOp::Ge;
-        rest = rest.mid(2);
-    } else if (rest.startsWith(QStringLiteral("<="))) {
-        op   = CompareOp::Le;
-        rest = rest.mid(2);
-    } else if (rest.startsWith(QLatin1Char('>'))) {
-        op   = CompareOp::Gt;
-        rest = rest.mid(1);
-    } else if (rest.startsWith(QLatin1Char('<'))) {
-        op   = CompareOp::Lt;
-        rest = rest.mid(1);
-    } else if (rest.startsWith(QLatin1Char('='))) {
-        op   = CompareOp::Eq;
-        rest = rest.mid(1);
-    }
-
-    bool ok = false;
-    value = rest.toLongLong(&ok);
-    return ok;
+    const std::string_view trimmed = muzaiten::native::trim(s);
+    if (trimmed.empty()) return false;
+    std::int64_t value = 0;
+    const auto [ptr, ec] = std::from_chars(trimmed.data(), trimmed.data() + trimmed.size(), value);
+    if (ec != std::errc{} || ptr != trimmed.data() + trimmed.size()) return false;
+    out = value;
+    return true;
 }
 
-// Parse duration "m:ss" or "h:mm:ss" or bare seconds into milliseconds.
-// Returns -1 on failure or overflow.
-qint64 parseDurationMs(const QString &s)
+bool parseNumericToken(std::string_view valueStr, CompareOp &op, std::int64_t &value)
 {
-    constexpr qint64 kMaxSeconds = std::numeric_limits<qint64>::max() / 1000;
-    const QStringList parts = s.split(QLatin1Char(':'));
+    std::string_view rest = valueStr;
+    op = CompareOp::Ge;
+
+    if (rest.starts_with(">=")) {
+        op = CompareOp::Ge;
+        rest.remove_prefix(2);
+    } else if (rest.starts_with("<=")) {
+        op = CompareOp::Le;
+        rest.remove_prefix(2);
+    } else if (rest.starts_with(">")) {
+        op = CompareOp::Gt;
+        rest.remove_prefix(1);
+    } else if (rest.starts_with("<")) {
+        op = CompareOp::Lt;
+        rest.remove_prefix(1);
+    } else if (rest.starts_with("=")) {
+        op = CompareOp::Eq;
+        rest.remove_prefix(1);
+    }
+
+    return parseInt64Strict(rest, value);
+}
+
+std::int64_t parseDurationMs(std::string_view s)
+{
+    constexpr std::int64_t kMaxSeconds = std::numeric_limits<std::int64_t>::max() / 1000;
+    const auto parts = muzaiten::native::split(s, ':', true);
     if (parts.size() == 2) {
-        bool ok1 = false, ok2 = false;
-        const qint64 m = parts[0].toLongLong(&ok1);
-        const qint64 sec = parts[1].toLongLong(&ok2);
-        if (!ok1 || !ok2 || m < 0 || sec < 0) return -1;
+        std::int64_t m = 0, sec = 0;
+        if (!parseInt64Strict(parts[0], m) || !parseInt64Strict(parts[1], sec) || m < 0 || sec < 0) return -1;
         if (m > kMaxSeconds / 60) return -1;
-        const qint64 mSecs = m * 60;
+        const std::int64_t mSecs = m * 60;
         if (sec > kMaxSeconds - mSecs) return -1;
         return (mSecs + sec) * 1000;
     } else if (parts.size() == 3) {
-        bool ok1 = false, ok2 = false, ok3 = false;
-        const qint64 h = parts[0].toLongLong(&ok1);
-        const qint64 m = parts[1].toLongLong(&ok2);
-        const qint64 sec = parts[2].toLongLong(&ok3);
-        if (!ok1 || !ok2 || !ok3 || h < 0 || m < 0 || sec < 0) return -1;
+        std::int64_t h = 0, m = 0, sec = 0;
+        if (!parseInt64Strict(parts[0], h) || !parseInt64Strict(parts[1], m) || !parseInt64Strict(parts[2], sec)
+            || h < 0 || m < 0 || sec < 0) return -1;
         if (h > kMaxSeconds / 3600) return -1;
-        const qint64 hSecs = h * 3600;
+        const std::int64_t hSecs = h * 3600;
         if (m > (kMaxSeconds - hSecs) / 60) return -1;
-        const qint64 hmSecs = hSecs + m * 60;
+        const std::int64_t hmSecs = hSecs + m * 60;
         if (sec > kMaxSeconds - hmSecs) return -1;
         return (hmSecs + sec) * 1000;
     }
-    bool ok = false;
-    const qint64 secs = s.toLongLong(&ok);
-    if (!ok || secs < 0 || secs > kMaxSeconds) return -1;
+    std::int64_t secs = 0;
+    if (!parseInt64Strict(s, secs) || secs < 0 || secs > kMaxSeconds) return -1;
     return secs * 1000;
 }
 
-// Split a query into tokens, honoring "double-quoted" spans so a field value can
-// carry spaces (artist:"the beatles") and fzf's backslash-escaped spaces
-// ('rock\ roll'). A quote span runs to the next UNescaped '"' (or end of
-// string); \" and \\ are literal. Outside double quotes, `\ ` keeps a literal
-// space inside the current token, while unescaped whitespace splits.
-QStringList tokenizeQuery(const QString &s)
+std::vector<std::string> tokenizeQuery(std::string_view s)
 {
-    QStringList tokens;
-    QString cur;
+    std::vector<std::string> tokens;
+    std::string cur;
     bool have = false;
-    const int n = static_cast<int>(s.size());
-    int i = 0;
+    const std::size_t n = s.size();
+    std::size_t i = 0;
     while (i < n) {
-        const QChar c = s.at(i);
-        if (c.isSpace()) {
-            if (have) { tokens << cur; cur.clear(); have = false; }
-            ++i;
+        char32_t cp = 0;
+        const std::size_t step = muzaiten::native::decodeUtf8(s, i, cp);
+        if (muzaiten::native::isUnicodeSpace(cp)) {
+            if (have) {
+                tokens.push_back(std::move(cur));
+                cur.clear();
+                have = false;
+            }
+            i += step;
             continue;
         }
-        if (c == QLatin1Char('\\') && i + 1 < n && s.at(i + 1) == QLatin1Char(' ')) {
-            cur += QLatin1Char(' ');
+        if (cp == U'\\' && i + 1 < n && s[i + 1] == ' ') {
+            cur.push_back(' ');
             i += 2;
             have = true;
             continue;
         }
-        if (c == QLatin1Char('"')) {
-            cur += c;
+        if (cp == U'"') {
+            cur.push_back('"');
             ++i;
             have = true;
             while (i < n) {
-                const QChar q = s.at(i);
-                if (q == QLatin1Char('\\') && i + 1 < n) { cur += q; cur += s.at(i + 1); i += 2; continue; }
-                cur += q;
+                const char q = s[i];
+                if (q == '\\' && i + 1 < n) {
+                    cur.push_back(q);
+                    cur.push_back(s[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                cur.push_back(q);
                 ++i;
-                if (q == QLatin1Char('"')) { break; }
+                if (q == '"') break;
             }
             continue;
         }
-        cur += c;
-        ++i;
+        cur.append(s.data() + i, step);
+        i += step;
         have = true;
     }
-    if (have) { tokens << cur; }
+    if (have) tokens.push_back(std::move(cur));
     return tokens;
 }
 
-// Decode a strict key:"..." value (leading '"' present): unescape \" and \\, stop
-// at the closing unescaped '"', condense internal whitespace to single spaces and
-// trim. Quoting is explicit + intentional, so the value matches as one phrase
-// (still folded, since libraries mix diacritics/scripts).
-QString decodeQuoted(const QString &value)
+std::string decodeQuoted(std::string_view value)
 {
-    QString out;
-    const int n = static_cast<int>(value.size());
-    int i = 1;  // skip the leading '"'
+    std::string out;
+    out.reserve(value.size());
+    const std::size_t n = value.size();
+    std::size_t i = 1;  // skip leading '"'
     while (i < n) {
-        const QChar c = value.at(i);
-        if (c == QLatin1Char('\\') && i + 1 < n) { out += value.at(i + 1); i += 2; continue; }
-        if (c == QLatin1Char('"')) { break; }
-        out += c;
+        const char c = value[i];
+        if (c == '\\' && i + 1 < n) {
+            out.push_back(value[i + 1]);
+            i += 2;
+            continue;
+        }
+        if (c == '"') break;
+        out.push_back(c);
         ++i;
     }
-    return out.simplified();
+    return muzaiten::native::simplified(out);
 }
 
-// Fold a field value, decoding the strict key:"..." quoted form first.
-QString foldFieldValue(const QString &value)
+std::string foldFieldValue(std::string_view value)
 {
-    return value.startsWith(QLatin1Char('"')) ? Fold::foldText(decodeQuoted(value))
-                                              : Fold::foldText(value);
+    return value.starts_with('"') ? Fold::foldText(decodeQuoted(value))
+                                  : Fold::foldText(value);
 }
 
-// The text between the quotes of a `'word'` term, which `^` and `$` may
-// anchor from outside the quotes, or a null string when `s` is not one. As in
-// fzf, the quotes must enclose at least one character.
-QString boundaryInner(const QString &s)
+std::optional<std::string_view> boundaryInner(std::string_view s)
 {
-    const qsizetype start = s.startsWith(QLatin1Char('^')) ? 1 : 0;
-    const qsizetype end = s.size() > start && s.endsWith(QLatin1Char('$')) ? s.size() - 1 : s.size();
-    if (end - start < 3 || s.at(start) != QLatin1Char('\'') || s.at(end - 1) != QLatin1Char('\'')) {
-        return {};
+    const std::size_t start = s.starts_with('^') ? 1 : 0;
+    const std::size_t end = s.size() > start && s.ends_with('$') ? s.size() - 1 : s.size();
+    if (end - start < 3 || s[start] != '\'' || s[end - 1] != '\'') {
+        return std::nullopt;
     }
-    return s.mid(start + 1, end - start - 2);
+    return s.substr(start + 1, end - start - 2);
 }
 
-Term parseSingleToken(const QString &raw)
+Term parseSingleToken(std::string_view raw)
 {
     Term term;
-    term.rawText = raw;
-    QString s = raw;
+    term.rawText.assign(raw);
+    std::string_view s = raw;
 
-    // --- operator prefixes for free/text terms ---
-    if (s.startsWith(QLatin1Char('!'))) {
+    if (s.starts_with('!')) {
         term.negate = true;
-        s = s.mid(1);
+        s.remove_prefix(1);
     }
-    if (const QString inner = boundaryInner(s); !inner.isNull()) {
+    if (const auto inner = boundaryInner(s); inner.has_value()) {
         term.wordBoundary = true;
-        term.prefixAnchor = s.startsWith(QLatin1Char('^'));
-        term.suffixAnchor = s.endsWith(QLatin1Char('$'));
-        s = inner;
+        term.prefixAnchor = s.starts_with('^');
+        term.suffixAnchor = s.ends_with('$');
+        s = *inner;
     } else {
-        if (s.startsWith(QLatin1Char('\''))) {
+        if (s.starts_with('\'')) {
             term.forceExact = true;
-            s = s.mid(1);
+            s.remove_prefix(1);
         }
-        if (s.startsWith(QLatin1Char('^'))) {
+        if (s.starts_with('^')) {
             term.prefixAnchor = true;
-            s = s.mid(1);
+            s.remove_prefix(1);
         }
-        if (s.endsWith(QLatin1Char('$'))) {
+        if (s.ends_with('$')) {
             term.suffixAnchor = true;
-            s = s.chopped(1);
+            s.remove_suffix(1);
         }
     }
 
-    // --- field: prefix ---
-    // Detect "word:" followed by value (allow numeric op chars)
-    const int colonPos = static_cast<int>(s.indexOf(QLatin1Char(':')));
-    if (colonPos > 0) {
-        const QString field = s.left(colonPos).toLower();
-        const QString value = s.mid(colonPos + 1);
+    const std::size_t colonPos = s.find(':');
+    if (colonPos != std::string_view::npos && colonPos > 0) {
+        const std::string field = muzaiten::native::toLowerAscii(s.substr(0, colonPos));
+        const std::string_view value = s.substr(colonPos + 1);
 
-        if (field == QStringLiteral("artist")) {
+        if (field == "artist") {
             term.kind = TermKind::ArtistText;
             term.text = foldFieldValue(value);
             return term;
         }
-        if (field == QStringLiteral("albumartist") || field == QStringLiteral("aa")) {
+        if (field == "albumartist" || field == "aa") {
             term.kind = TermKind::AlbumArtistText;
             term.text = foldFieldValue(value);
             return term;
         }
-        if (field == QStringLiteral("album") || field == QStringLiteral("al")) {
+        if (field == "album" || field == "al") {
             term.kind = TermKind::AlbumText;
             term.text = foldFieldValue(value);
             return term;
         }
-        if (field == QStringLiteral("title") || field == QStringLiteral("t")) {
+        if (field == "title" || field == "t") {
             term.kind = TermKind::TitleText;
             term.text = foldFieldValue(value);
             return term;
         }
-        if (field == QStringLiteral("path") || field == QStringLiteral("p")) {
+        if (field == "path" || field == "p") {
             term.kind = TermKind::PathText;
             term.text = foldFieldValue(value);
             return term;
         }
-        if (field == QStringLiteral("file") || field == QStringLiteral("f")) {
+        if (field == "file" || field == "f") {
             term.kind = TermKind::FilenameText;
             term.text = foldFieldValue(value);
             return term;
         }
-        if (field == QStringLiteral("ext") || field == QStringLiteral("extension")) {
+        if (field == "ext" || field == "extension") {
             term.kind = TermKind::Extension;
             term.text = foldFieldValue(value);
             return term;
         }
-        if (field == QStringLiteral("codec")) {
+        if (field == "codec") {
             term.kind = TermKind::CodecText;
             term.text = foldFieldValue(value);
             return term;
         }
-        if (field == QStringLiteral("year") || field == QStringLiteral("y")) {
+        if (field == "year" || field == "y") {
             term.kind = TermKind::Year;
             if (!parseNumericToken(value, term.op, term.numericValue)) {
-                // Fallback: treat as text match on date field
                 term.kind = TermKind::FreeText;
                 term.text = foldFieldValue(value);
             }
             return term;
         }
-        if (field == QStringLiteral("rating") || field == QStringLiteral("r")) {
+        if (field == "rating" || field == "r") {
             term.kind = TermKind::Rating;
             if (!parseNumericToken(value, term.op, term.numericValue)) {
-                return {}; // ignore malformed
+                return {};
             }
             return term;
         }
-        if (field == QStringLiteral("dur") || field == QStringLiteral("duration")) {
+        if (field == "dur" || field == "duration") {
             term.kind = TermKind::DurationMs;
-            // Bare dur: defaults to >=, matching parseNumericToken.
             term.op = CompareOp::Ge;
-            QString durStr = value;
-            if (durStr.startsWith(QStringLiteral(">="))) { term.op = CompareOp::Ge; durStr = durStr.mid(2); }
-            else if (durStr.startsWith(QStringLiteral("<="))) { term.op = CompareOp::Le; durStr = durStr.mid(2); }
-            else if (durStr.startsWith(QLatin1Char('>'))) { term.op = CompareOp::Gt; durStr = durStr.mid(1); }
-            else if (durStr.startsWith(QLatin1Char('<'))) { term.op = CompareOp::Lt; durStr = durStr.mid(1); }
-            else if (durStr.startsWith(QLatin1Char('='))) { term.op = CompareOp::Eq; durStr = durStr.mid(1); }
-            const qint64 ms = parseDurationMs(durStr);
+            std::string_view durStr = value;
+            if (durStr.starts_with(">=")) { term.op = CompareOp::Ge; durStr.remove_prefix(2); }
+            else if (durStr.starts_with("<=")) { term.op = CompareOp::Le; durStr.remove_prefix(2); }
+            else if (durStr.starts_with(">")) { term.op = CompareOp::Gt; durStr.remove_prefix(1); }
+            else if (durStr.starts_with("<")) { term.op = CompareOp::Lt; durStr.remove_prefix(1); }
+            else if (durStr.starts_with("=")) { term.op = CompareOp::Eq; durStr.remove_prefix(1); }
+            const std::int64_t ms = parseDurationMs(durStr);
             if (ms < 0) return {};
             term.numericValue = ms;
             return term;
         }
-        if (field == QStringLiteral("khz") || field == QStringLiteral("sr")) {
-            // khz:>=96 compares sampleRateHz >= 96000.
+        if (field == "khz" || field == "sr") {
             term.kind = TermKind::SampleRateHz;
-            CompareOp op; qint64 val;
-            constexpr qint64 kMaxKhz = std::numeric_limits<qint64>::max() / 1000;
+            CompareOp op;
+            std::int64_t val = 0;
+            constexpr std::int64_t kMaxKhz = std::numeric_limits<std::int64_t>::max() / 1000;
             if (parseNumericToken(value, op, val) && val >= 0 && val <= kMaxKhz) {
                 term.op = op;
-                term.numericValue = val * 1000; // khz to hz
+                term.numericValue = val * 1000;
             } else return {};
             return term;
         }
-        if (field == QStringLiteral("hz")) {
+        if (field == "hz") {
             term.kind = TermKind::SampleRateHz;
-            CompareOp op; qint64 val;
+            CompareOp op;
+            std::int64_t val = 0;
             if (parseNumericToken(value, op, val)) {
                 term.op = op;
-                term.numericValue = val; // already hz
+                term.numericValue = val;
             } else return {};
             return term;
         }
-        if (field == QStringLiteral("kbps") || field == QStringLiteral("bitrate") || field == QStringLiteral("br")) {
+        if (field == "kbps" || field == "bitrate" || field == "br") {
             term.kind = TermKind::BitrateKbps;
-            CompareOp op; qint64 val;
+            CompareOp op;
+            std::int64_t val = 0;
             if (parseNumericToken(value, op, val)) { term.op = op; term.numericValue = val; }
             else return {};
             return term;
         }
-        if (field == QStringLiteral("ch") || field == QStringLiteral("channels")) {
+        if (field == "ch" || field == "channels") {
             term.kind = TermKind::Channels;
-            CompareOp op; qint64 val;
+            CompareOp op;
+            std::int64_t val = 0;
             if (parseNumericToken(value, op, val)) { term.op = op; term.numericValue = val; }
             else return {};
             return term;
         }
     }
 
-    // Plain free text (a bare "quoted phrase" matches as one folded phrase too).
     term.kind = TermKind::FreeText;
     term.text = foldFieldValue(s);
     return term;
@@ -312,28 +311,26 @@ Term parseSingleToken(const QString &raw)
 
 } // namespace
 
-SearchQuery SearchQuery::parse(const QString &queryString)
+SearchQuery SearchQuery::parse(std::string_view queryString)
 {
     SearchQuery q;
-    if (queryString.trimmed().isEmpty()) return q;
+    if (muzaiten::native::trimUnicode(queryString).empty()) return q;
 
-    // fzf's rule: a lone bar after a term, but not right after another bar,
-    // joins the next term that parses to the current group.
     bool joinNext = false;
     bool afterBar = false;
-    const QStringList tokens = tokenizeQuery(queryString);
-    for (const QString &token : tokens) {
-        if (token == QLatin1String("|") && !q.terms.isEmpty() && !afterBar) {
+    const auto tokens = tokenizeQuery(queryString);
+    for (const std::string &token : tokens) {
+        if (token == "|" && !q.terms.empty() && !afterBar) {
             joinNext = true;
             afterBar = true;
             continue;
         }
         afterBar = false;
         Term t = parseSingleToken(token);
-        if (!t.text.isEmpty() || t.kind >= TermKind::Year) {
+        if (!t.text.empty() || t.kind >= TermKind::Year) {
             t.orWithPrevious = joinNext;
             joinNext = false;
-            q.terms.append(t);
+            q.terms.push_back(std::move(t));
         }
     }
     return q;
@@ -344,7 +341,7 @@ bool narrows(const SearchQuery &before, const SearchQuery &after)
     if (before.isEmpty() || after.terms.size() < before.terms.size()
         || after.terms.size() > before.terms.size() + 1) return false;
     int changed = 0;
-    for (qsizetype i = 0; i < before.terms.size(); ++i) {
+    for (std::size_t i = 0; i < before.terms.size(); ++i) {
         const Term &oldTerm = before.terms[i];
         const Term &newTerm = after.terms[i];
         const bool same = oldTerm.kind == newTerm.kind && oldTerm.op == newTerm.op
@@ -363,22 +360,25 @@ bool narrows(const SearchQuery &before, const SearchQuery &after)
             || oldTerm.forceExact != newTerm.forceExact
             || oldTerm.numericValue != newTerm.numericValue
             || oldTerm.kind > TermKind::CodecText
-            || !newTerm.text.startsWith(oldTerm.text)
-            // A term holding '/' matches a path as a whole instead of per
-            // folder, which can match more.
-            || (newTerm.text.contains(QLatin1Char('/')) && !oldTerm.text.contains(QLatin1Char('/')))) {
+            || !newTerm.text.starts_with(oldTerm.text)
+            || (newTerm.text.find('/') != std::string::npos && oldTerm.text.find('/') == std::string::npos)) {
             return false;
         }
     }
     return after.terms.size() == before.terms.size() || !after.terms.back().orWithPrevious;
 }
 
-QString quoteFieldValue(const QString &raw)
+std::string quoteFieldValue(std::string_view raw)
 {
-    QString escaped = raw;
-    escaped.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
-    escaped.replace(QLatin1Char('"'), QStringLiteral("\\\""));
-    return QLatin1Char('"') + escaped + QLatin1Char('"');
+    std::string out;
+    out.reserve(raw.size() + 2);
+    out.push_back('"');
+    for (const char c : raw) {
+        if (c == '\\' || c == '"') out.push_back('\\');
+        out.push_back(c);
+    }
+    out.push_back('"');
+    return out;
 }
 
 } // namespace Search

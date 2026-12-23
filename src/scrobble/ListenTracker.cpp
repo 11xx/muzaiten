@@ -2,17 +2,19 @@
 
 #include "native/EventLoop.h"
 #include "native/Json.h"
+#include "native/Utf8.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <string>
 
 namespace {
 
 constexpr int kThresholdDocumentVersion = 1;
 
-qint64 currentWallSecs() noexcept
+std::int64_t currentWallSecs() noexcept
 {
     return std::chrono::duration_cast<std::chrono::seconds>(
                std::chrono::system_clock::now().time_since_epoch())
@@ -45,18 +47,17 @@ ListenTracker::ListenTracker(muzaiten::native::EventLoop *loop)
     m_progressTimer.onTimeout([this]() { checkListenProgress(); });
 }
 
-QString ListenTracker::thresholdSettingKey()
+std::string ListenTracker::thresholdSettingKey()
 {
-    return QStringLiteral("scrobble.threshold");
+    return "scrobble.threshold";
 }
 
-std::optional<ListenTracker::Policy> ListenTracker::policyFromJson(const QString &json)
+std::optional<ListenTracker::Policy> ListenTracker::policyFromJson(std::string_view json)
 {
-    if (json.trimmed().isEmpty()) {
+    if (muzaiten::native::trimUnicode(json).empty()) {
         return std::nullopt;
     }
-    const std::string utf8 = json.toStdString();
-    const auto parsed = muzaiten::native::parseJson(utf8);
+    const auto parsed = muzaiten::native::parseJson(json);
     if (!parsed || !parsed->is_object()) {
         return std::nullopt;
     }
@@ -70,7 +71,7 @@ std::optional<ListenTracker::Policy> ListenTracker::policyFromJson(const QString
     return policy;
 }
 
-QString ListenTracker::policyToJson(Policy policy)
+std::string ListenTracker::policyToJson(Policy policy)
 {
     if (!policy.isValid()) {
         policy = Policy{};
@@ -79,24 +80,24 @@ QString ListenTracker::policyToJson(Policy policy)
     obj["version"] = kThresholdDocumentVersion;
     obj["scrobble_percent"] = policy.percent;
     obj["scrobble_min_secs"] = policy.minSecs;
-    return QString::fromStdString(muzaiten::native::dumpJson(obj));
+    return muzaiten::native::dumpJson(obj);
 }
 
-ListenTracker::Policy ListenTracker::loadPolicy(const QString &json)
+ListenTracker::Policy ListenTracker::loadPolicy(std::string_view json)
 {
     return policyFromJson(json).value_or(Policy{});
 }
 
-qint64 ListenTracker::requiredListenMs(qint64 durationMs, Policy policy) noexcept
+std::int64_t ListenTracker::requiredListenMs(std::int64_t durationMs, Policy policy) noexcept
 {
     if (!policy.isValid()) {
         policy = Policy{};
     }
-    const qint64 capMs = static_cast<qint64>(policy.minSecs) * 1000;
+    const std::int64_t capMs = static_cast<std::int64_t>(policy.minSecs) * 1000;
     if (durationMs <= 0) {
         return capMs;
     }
-    const qint64 percentMs = (durationMs / 100) * policy.percent
+    const std::int64_t percentMs = (durationMs / 100) * policy.percent
         + ((durationMs % 100) * policy.percent) / 100;
     return std::min(percentMs, capMs);
 }
@@ -117,10 +118,10 @@ bool ListenTracker::setThreshold(int percent, int minSecs)
 
 bool ListenTracker::isTrackingTrack(const Track &track) const
 {
-    if (!m_hasCurrentTrack || m_currentTrack.path.isEmpty() || m_currentTrack.path != track.path) {
+    if (!m_hasCurrentTrack || m_currentTrack.path.empty() || m_currentTrack.path != track.path) {
         return false;
     }
-    if (!m_currentTrack.queueOccurrenceId.isEmpty() && !track.queueOccurrenceId.isEmpty()) {
+    if (!m_currentTrack.queueOccurrenceId.empty() && !track.queueOccurrenceId.empty()) {
         return m_currentTrack.queueOccurrenceId == track.queueOccurrenceId;
     }
     return true;
@@ -140,12 +141,12 @@ void ListenTracker::trackStarted(const Track &track)
     m_progressTimer.start();
 }
 
-void ListenTracker::resumeTrack(const Track &track, qint64 elapsedMs, bool playing)
+void ListenTracker::resumeTrack(const Track &track, std::int64_t elapsedMs, bool playing)
 {
     resumeTrack(track, elapsedMs, playing, ResumeState{});
 }
 
-void ListenTracker::resumeTrack(const Track &track, qint64 elapsedMs, bool playing, const ResumeState &state)
+void ListenTracker::resumeTrack(const Track &track, std::int64_t elapsedMs, bool playing, const ResumeState &state)
 {
     const bool sameActivePlay = isTrackingTrack(track);
     const bool wasReached = state.alreadyReached || (sameActivePlay && m_listenReached);
@@ -159,7 +160,7 @@ void ListenTracker::resumeTrack(const Track &track, qint64 elapsedMs, bool playi
     m_hasCurrentTrack = true;
     m_playing = playing;
     m_requiredMs = requiredListenMs(track, m_activePolicy);
-    m_accumulatedMs = std::max<qint64>(0, elapsedMs);
+    m_accumulatedMs = std::max<std::int64_t>(0, elapsedMs);
     // Anchor the timestamp to when the track originally began so the listen
     // reports the real start time.
     m_startedAtSecs = currentWallSecs() - m_accumulatedMs / 1000;
@@ -195,8 +196,8 @@ void ListenTracker::playbackStateChanged(bool playing)
     }
 }
 
-void ListenTracker::updateDuration(qint64 durationMs, bool accountProvenance,
-                                   const QString &supplierExtension, const QString &supplierAccount)
+void ListenTracker::updateDuration(std::int64_t durationMs, bool accountProvenance,
+                                   const std::string &supplierExtension, const std::string &supplierAccount)
 {
     if (!m_hasCurrentTrack || durationMs <= 0) {
         return;
@@ -230,13 +231,13 @@ void ListenTracker::checkListenProgress()
     }
 }
 
-qint64 ListenTracker::requiredListenMs(const Track &track, Policy policy) const
+std::int64_t ListenTracker::requiredListenMs(const Track &track, Policy policy) const
 {
-    const qint64 durationMs = track.persistedDisplayFields(Track::Destination::Private).durationMs;
+    const std::int64_t durationMs = track.persistedDisplayFields(Track::Destination::Private).durationMs;
     return requiredListenMs(durationMs, policy);
 }
 
-qint64 ListenTracker::playedMs() const
+std::int64_t ListenTracker::playedMs() const
 {
     return m_accumulatedMs + (m_playing && m_segmentTimer.isValid() ? m_segmentTimer.elapsedMs() : 0);
 }

@@ -1,22 +1,21 @@
 #pragma once
 
-#include <QString>
-#include <QStringList>
-#include <QVector>
+#include <string>
+#include <vector>
 
 namespace QualityRank {
 
 struct Copy {
-    QString path;
-    QString codec;
+    std::string path;
+    std::string codec;
     int bitDepth = 0;
     int sampleRateHz = 0;
     int bitrateKbps = 0;
-    QStringList mediaTags;
+    std::vector<std::string> mediaTags;
 };
 
-bool isVinylTagged(const QStringList &mediaTags);
+bool isVinylTagged(const std::vector<std::string> &mediaTags);
 int score(const Copy &copy);
-QString bestPath(const QVector<Copy> &copies, const QString &pinnedPath = {});
+std::string bestPath(const std::vector<Copy> &copies, const std::string &pinnedPath = {});
 
 } // namespace QualityRank

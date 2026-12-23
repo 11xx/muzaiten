@@ -55,7 +55,7 @@ void RadioProfileTest::init()
 {
     QVERIFY(m_temp.isValid());
     qputenv("MUZAITEN_CONFIG_DIR", m_temp.path().toUtf8());
-    QFile::remove(RadioProfileStore::storagePath());
+    QFile::remove(QString::fromStdString(RadioProfileStore::storagePath()));
 }
 
 void RadioProfileTest::jsonRoundTrip()
@@ -78,8 +78,8 @@ void RadioProfileTest::missingStorageFallsBack()
 {
     RadioProfileStore store;
     QVERIFY(store.load());
-    QCOMPARE(store.profiles().size(), 1);
-    QCOMPARE(store.activeProfileName(), QStringLiteral("Default"));
+    QCOMPARE(store.profiles().size(), std::size_t{1});
+    QCOMPARE(store.activeProfileName(), std::string("Default"));
 }
 
 void RadioProfileTest::legacyWeightsSeedDefaultOnce()
@@ -89,9 +89,9 @@ void RadioProfileTest::legacyWeightsSeedDefaultOnce()
 
     RadioProfileStore store;
     QVERIFY(store.load(TrackScorer::weightsToJson(legacyWeights)));
-    QCOMPARE(store.activeProfileName(), QStringLiteral("Default"));
+    QCOMPARE(store.activeProfileName(), std::string("Default"));
     QCOMPARE(store.activeProfile().weights.audioWeight, legacyWeights.audioWeight);
-    QVERIFY(QFile::exists(RadioProfileStore::storagePath()));
+    QVERIFY(QFile::exists(QString::fromStdString(RadioProfileStore::storagePath())));
 
     TrackScorer::Weights laterLegacyWeights = TrackScorer::defaultWeights();
     laterLegacyWeights.audioWeight = 9.75;
@@ -102,7 +102,7 @@ void RadioProfileTest::legacyWeightsSeedDefaultOnce()
 
 void RadioProfileTest::corruptStorageFallsBack()
 {
-    QFile file(RadioProfileStore::storagePath());
+    QFile file(QString::fromStdString(RadioProfileStore::storagePath()));
     QVERIFY(file.open(QIODevice::WriteOnly));
     file.write("not json");
     file.close();
@@ -119,24 +119,24 @@ void RadioProfileTest::corruptStorageFallsBack()
     QVERIFY(std::ranges::any_of(warnings, [](const QString &w) {
         return w.startsWith(QStringLiteral("Ignoring malformed radio profiles: "));
     }));
-    QCOMPARE(store.profiles().size(), 1);
-    QCOMPARE(store.activeProfileName(), QStringLiteral("Default"));
+    QCOMPARE(store.profiles().size(), std::size_t{1});
+    QCOMPARE(store.activeProfileName(), std::string("Default"));
 }
 
 void RadioProfileTest::writeReadRoundTrip()
 {
     RadioProfileStore store;
     RadioProfile first = store.activeProfile();
-    first.name = QStringLiteral("Warm");
+    first.name = "Warm";
     RadioProfile second = first;
-    second.name = QStringLiteral("Late night");
+    second.name = "Late night";
     second.weights.energyWeight = 2.4;
     QVERIFY(store.setProfiles({first, second}, second.name));
     QVERIFY(store.save());
 
     RadioProfileStore restored;
     QVERIFY(restored.load());
-    QCOMPARE(restored.profiles().size(), 2);
+    QCOMPARE(restored.profiles().size(), std::size_t{2});
     QCOMPARE(restored.activeProfileName(), second.name);
     QCOMPARE(restored.activeProfile(), second);
 }
@@ -185,17 +185,17 @@ void RadioProfileTest::profileManagementKeepsIndependentHistory()
     defaultProfile.weights.tempoWeight = 2.0;
     QVERIFY(store.previewActiveProfile(defaultProfile));
     QVERIFY(store.commitActivePreview());
-    QVERIFY(store.createProfile(QStringLiteral("Driving"), true));
-    QCOMPARE(store.activeProfileName(), QStringLiteral("Driving"));
+    QVERIFY(store.createProfile("Driving", true));
+    QCOMPARE(store.activeProfileName(), std::string("Driving"));
     RadioProfile driving = store.activeProfile();
     driving.weights.energyWeight = 4.0;
     QVERIFY(store.previewActiveProfile(driving));
     QVERIFY(store.commitActivePreview());
-    QVERIFY(store.setActiveProfileName(QStringLiteral("Default")));
+    QVERIFY(store.setActiveProfileName("Default"));
     QCOMPARE(store.activeProfile().weights.tempoWeight, 2.0);
     QVERIFY(store.undo());
     QCOMPARE(store.activeProfile().weights.tempoWeight, TrackScorer::defaultWeights().tempoWeight);
-    QVERIFY(store.setActiveProfileName(QStringLiteral("Driving")));
+    QVERIFY(store.setActiveProfileName("Driving"));
     QCOMPARE(store.activeProfile().weights.energyWeight, 4.0);
     QVERIFY(store.undo());
     QCOMPARE(store.activeProfile().weights.energyWeight, TrackScorer::defaultWeights().energyWeight);
@@ -204,32 +204,33 @@ void RadioProfileTest::profileManagementKeepsIndependentHistory()
 void RadioProfileTest::exchangeRoundTrip()
 {
     RadioProfile profile = RadioProfileStore::defaultProfile();
-    profile.name = QString::fromUcs4(U"Evening \U0001F319 \U0001D400");
+    profile.name = QString::fromUcs4(U"Evening \U0001F319 \U0001D400").toStdString();
     profile.weights.audioWeight = 4.25;
     profile.sessionDecay = {17, 1.0, 0.35, 0.6};
-    QByteArray first;
-    QString error;
-    QVERIFY2(RadioProfileExchange::encode(profile, false, &first, &error), qPrintable(error));
+    std::string first;
+    std::string error;
+    QVERIFY2(RadioProfileExchange::encode(profile, false, &first, &error), error.c_str());
     RadioProfile parsed;
-    QVERIFY2(RadioProfileExchange::parse(first, &parsed, &error), qPrintable(error));
+    QVERIFY2(RadioProfileExchange::parse(first, &parsed, &error), error.c_str());
     QCOMPARE(parsed.origin, RadioProfile::Origin::Manual);
     QCOMPARE(parsed.sessionDecay.decayStartTrack, 17);
     QCOMPARE(parsed.sessionDecay.decayCurve, 1.0);
     QCOMPARE(parsed.sessionDecay.noveltyDecayFloor, 0.35);
     QCOMPARE(parsed.sessionDecay.ratingDecayFloor, 0.6);
-    QVERIFY(parsed.createdAtUtc.isEmpty());
-    QByteArray second;
+    QVERIFY(parsed.createdAtUtc.empty());
+    std::string second;
     QVERIFY(RadioProfileExchange::encode(parsed, false, &second, &error));
     QCOMPARE(first, second);
-    QCOMPARE(QJsonDocument::fromJson(first).object().size(), 6);
+    QCOMPARE(QJsonDocument::fromJson(QByteArray::fromStdString(first)).object().size(), 6);
 }
 
 void RadioProfileTest::exchangeRejects_data()
 {
     QTest::addColumn<QByteArray>("bytes");
-    QByteArray valid;
-    QString error;
-    QVERIFY(RadioProfileExchange::encode(RadioProfileStore::defaultProfile(), false, &valid, &error));
+    std::string validStr;
+    std::string error;
+    QVERIFY(RadioProfileExchange::encode(RadioProfileStore::defaultProfile(), false, &validStr, &error));
+    const QByteArray valid = QByteArray::fromStdString(validStr);
     const QJsonObject original = QJsonDocument::fromJson(valid).object();
     const auto root = [&original](const QString &key, const QJsonValue &value) {
         QJsonObject changed = original;
@@ -299,15 +300,15 @@ void RadioProfileTest::exchangeRejects()
     QFETCH(QByteArray, bytes);
     RadioProfileStore store;
     QVERIFY(store.save());
-    QFile storage(RadioProfileStore::storagePath());
+    QFile storage(QString::fromStdString(RadioProfileStore::storagePath()));
     QVERIFY(storage.open(QIODevice::ReadOnly));
     const QByteArray before = storage.readAll();
     storage.close();
     RadioProfile parsed = store.activeProfile();
     const RadioProfile original = parsed;
-    QString error;
-    QVERIFY(!RadioProfileExchange::parse(bytes, &parsed, &error));
-    QVERIFY(!error.isEmpty());
+    std::string error;
+    QVERIFY(!RadioProfileExchange::parse(std::string_view(bytes.constData(), static_cast<std::size_t>(bytes.size())), &parsed, &error));
+    QVERIFY(!error.empty());
     QCOMPARE(parsed, original);
     QVERIFY(storage.open(QIODevice::ReadOnly));
     QCOMPARE(storage.readAll(), before);
@@ -318,10 +319,10 @@ void RadioProfileTest::learnedConsentAndOriginSurviveEdits()
     RadioProfileStore store;
     RadioProfile profile = store.activeProfile();
     profile.origin = RadioProfile::Origin::Learned;
-    QVERIFY(store.saveProfile(QStringLiteral("Learned"), profile));
-    QVERIFY(store.setActiveProfileName(QStringLiteral("Learned")));
-    QVERIFY(store.renameActiveProfile(QStringLiteral("Renamed")));
-    QVERIFY(store.createProfile(QStringLiteral("Copy"), true));
+    QVERIFY(store.saveProfile("Learned", profile));
+    QVERIFY(store.setActiveProfileName("Learned"));
+    QVERIFY(store.renameActiveProfile("Renamed"));
+    QVERIFY(store.createProfile("Copy", true));
     profile = store.activeProfile();
     profile.weights.energyWeight = 4.0;
     QVERIFY(store.previewActiveProfile(profile));
@@ -330,8 +331,8 @@ void RadioProfileTest::learnedConsentAndOriginSurviveEdits()
     RadioProfileStore restored;
     QVERIFY(restored.load());
     QCOMPARE(restored.activeProfile().origin, RadioProfile::Origin::Learned);
-    QByteArray bytes;
-    QString error;
+    std::string bytes;
+    std::string error;
     QVERIFY(!RadioProfileExchange::encode(restored.activeProfile(), false, &bytes, &error));
     QVERIFY(RadioProfileExchange::encode(restored.activeProfile(), true, &bytes, &error));
     QVERIFY(restored.resetActiveProfile());
@@ -346,9 +347,9 @@ void RadioProfileTest::learnedConsentAndOriginSurviveEdits()
 void RadioProfileTest::legacyOriginIsConservative()
 {
     RadioProfileStore store;
-    QVERIFY(store.createProfile(QStringLiteral("learned-20260101"), false));
+    QVERIFY(store.createProfile("learned-20260101", false));
     QVERIFY(store.save());
-    QFile file(RadioProfileStore::storagePath());
+    QFile file(QString::fromStdString(RadioProfileStore::storagePath()));
     QVERIFY(file.open(QIODevice::ReadOnly));
     QJsonObject root = QJsonDocument::fromJson(file.readAll()).object();
     file.close();
@@ -365,13 +366,13 @@ void RadioProfileTest::legacyOriginIsConservative()
     file.close();
     QVERIFY(store.load());
     QCOMPARE(store.activeProfile().origin, RadioProfile::Origin::Learned);
-    QVERIFY(store.setActiveProfileName(QStringLiteral("Default")));
+    QVERIFY(store.setActiveProfileName("Default"));
     QCOMPARE(store.activeProfile().origin, RadioProfile::Origin::Unknown);
-    QByteArray bytes;
-    QString error;
+    std::string bytes;
+    std::string error;
     QVERIFY(!RadioProfileExchange::encode(store.activeProfile(), false, &bytes, &error));
     QVERIFY(RadioProfileExchange::encode(store.activeProfile(), true, &bytes, &error));
-    QCOMPARE(QJsonDocument::fromJson(bytes).object().value(QStringLiteral("origin")).toString(), QStringLiteral("learned"));
+    QCOMPARE(QJsonDocument::fromJson(QByteArray::fromStdString(bytes)).object().value(QStringLiteral("origin")).toString(), QStringLiteral("learned"));
     QVERIFY(store.save());
     RadioProfileStore restored;
     QVERIFY(restored.load());
@@ -385,8 +386,8 @@ void RadioProfileTest::importPreviewAndReplace()
     RadioProfile imported = store.activeProfile();
     imported.weights.audioWeight = 8.0;
     imported.sessionDecay = {12, 1.0, 0.4, 0.7};
-    QString error;
-    QFile file(RadioProfileStore::storagePath());
+    std::string error;
+    QFile file(QString::fromStdString(RadioProfileStore::storagePath()));
     QVERIFY(file.open(QIODevice::ReadOnly));
     const QByteArray before = file.readAll();
     file.close();
@@ -403,12 +404,12 @@ void RadioProfileTest::importPreviewAndReplace()
     QCOMPARE(store.activeProfile().weights.audioWeight, 8.0);
     RadioProfileStore restored;
     QVERIFY(restored.load());
-    QByteArray first;
-    QByteArray second;
+    std::string first;
+    std::string second;
     QVERIFY(RadioProfileExchange::encode(imported, false, &first, &error));
     QVERIFY(RadioProfileExchange::encode(restored.activeProfile(), false, &second, &error));
     QCOMPARE(first, second);
-    imported.name = QStringLiteral("Other");
+    imported.name = "Other";
     QVERIFY(store.importProfile(imported, false, false, &error));
     QCOMPARE(store.activeProfileName(), original.name);
 }
@@ -417,10 +418,11 @@ void RadioProfileTest::failedImportKeepsMemoryAndStorage()
 {
     RadioProfileStore store;
     const RadioProfile original = store.activeProfile();
-    QVERIFY(QDir().mkdir(RadioProfileStore::storagePath()));
+    const QString storePathQ = QString::fromStdString(RadioProfileStore::storagePath());
+    QVERIFY(QDir().mkdir(storePathQ));
     RadioProfile imported = original;
-    imported.name = QStringLiteral("Other");
-    QString error;
+    imported.name = "Other";
+    std::string error;
     QStringList warnings;
     auto prevSink = muzaiten::native::setLogSink([&](muzaiten::native::LogLevel level, std::string_view, std::string_view msg) {
         if (level == muzaiten::native::LogLevel::Warn) {
@@ -433,31 +435,32 @@ void RadioProfileTest::failedImportKeepsMemoryAndStorage()
         return w.startsWith(QStringLiteral("Could not save radio profiles: "));
     }));
     QCOMPARE(store.activeProfile(), original);
-    QCOMPARE(store.profiles().size(), 1);
-    QVERIFY(QFileInfo(RadioProfileStore::storagePath()).isDir());
-    QVERIFY(QDir().rmdir(RadioProfileStore::storagePath()));
+    QCOMPARE(store.profiles().size(), std::size_t{1});
+    QVERIFY(QFileInfo(storePathQ).isDir());
+    QVERIFY(QDir().rmdir(storePathQ));
 }
 
 void RadioProfileTest::atomicExportAndConsent()
 {
     const QString path = m_temp.filePath(QStringLiteral("exchange.json"));
+    const std::string pathStd = path.toStdString();
     QFile::remove(path);
     RadioProfile profile = RadioProfileStore::defaultProfile();
-    QString error;
-    QVERIFY(RadioProfileExchange::write(path, profile, false, false, &error));
+    std::string error;
+    QVERIFY(RadioProfileExchange::write(pathStd, profile, false, false, &error));
     QFile file(path);
     QVERIFY(file.open(QIODevice::ReadOnly));
     const QByteArray before = file.readAll();
     file.close();
     profile.origin = RadioProfile::Origin::Learned;
-    QVERIFY(!RadioProfileExchange::write(path, profile, false, true, &error));
-    QVERIFY(!RadioProfileExchange::write(path, profile, true, false, &error));
+    QVERIFY(!RadioProfileExchange::write(pathStd, profile, false, true, &error));
+    QVERIFY(!RadioProfileExchange::write(pathStd, profile, true, false, &error));
     QVERIFY(file.open(QIODevice::ReadOnly));
     QCOMPARE(file.readAll(), before);
     file.close();
-    QVERIFY(RadioProfileExchange::write(path, profile, true, true, &error));
+    QVERIFY(RadioProfileExchange::write(pathStd, profile, true, true, &error));
     RadioProfile read;
-    QVERIFY(RadioProfileExchange::read(path, &read, &error));
+    QVERIFY(RadioProfileExchange::read(pathStd, &read, &error));
     QCOMPARE(read.origin, RadioProfile::Origin::Learned);
 }
 
@@ -467,11 +470,11 @@ void RadioProfileTest::exportPublishesCompleteFile()
     QDir().mkpath(directory);
     const QString path = QDir(directory).filePath(QStringLiteral("export.json"));
     const RadioProfile profile = RadioProfileStore::defaultProfile();
-    QString error;
-    QByteArray expected;
+    std::string error;
+    std::string expected;
     QVERIFY(RadioProfileExchange::encode(profile, false, &expected, &error));
-    QVERIFY(RadioProfileExchange::write(path, profile, false, false, &error));
-    QCOMPARE(contents(path), expected);
+    QVERIFY(RadioProfileExchange::write(path.toStdString(), profile, false, false, &error));
+    QCOMPARE(contents(path), QByteArray::fromStdString(expected));
     QCOMPARE(permissionBits(path), referencePermissionBits(m_temp.filePath(QStringLiteral("reference"))));
     QCOMPARE(entries(directory), QStringList{QStringLiteral("export.json")});
 }
@@ -484,9 +487,9 @@ void RadioProfileTest::exportRefusesExistingSymlink()
     const QString target = QDir(directory).filePath(QStringLiteral("target.json"));
     writeFile(target, foreignContent);
     QVERIFY(makeSymlink(target, path));
-    QString error;
-    QVERIFY(!RadioProfileExchange::write(path, RadioProfileStore::defaultProfile(), false, false, &error));
-    QCOMPARE(error, QStringLiteral("Export file already exists. Explicit replace is required."));
+    std::string error;
+    QVERIFY(!RadioProfileExchange::write(path.toStdString(), RadioProfileStore::defaultProfile(), false, false, &error));
+    QCOMPARE(error, std::string("Export file already exists. Explicit replace is required."));
     QVERIFY(QFileInfo(path).isSymLink());
     QCOMPARE(contents(target), foreignContent);
 }
@@ -498,9 +501,9 @@ void RadioProfileTest::exportRefusesDestinationAppearingBeforePublication()
     const QString path = QDir(directory).filePath(QStringLiteral("export.json"));
     SeamReset reset;
     FilePublish::setBeforePublishHookForTesting([path] { writeFile(path, foreignContent); });
-    QString error;
-    QVERIFY(!RadioProfileExchange::write(path, RadioProfileStore::defaultProfile(), false, false, &error));
-    QCOMPARE(error, QStringLiteral("Export file already exists. Explicit replace is required."));
+    std::string error;
+    QVERIFY(!RadioProfileExchange::write(path.toStdString(), RadioProfileStore::defaultProfile(), false, false, &error));
+    QCOMPARE(error, std::string("Export file already exists. Explicit replace is required."));
     QCOMPARE(contents(path), foreignContent);
     QCOMPARE(entries(directory), QStringList{QStringLiteral("export.json")});
 }
@@ -514,9 +517,9 @@ void RadioProfileTest::exportRefusesSymlinkAppearingBeforePublication()
     writeFile(target, foreignContent);
     SeamReset reset;
     FilePublish::setBeforePublishHookForTesting([path, target] { QVERIFY(makeSymlink(target, path)); });
-    QString error;
-    QVERIFY(!RadioProfileExchange::write(path, RadioProfileStore::defaultProfile(), false, false, &error));
-    QCOMPARE(error, QStringLiteral("Export file already exists. Explicit replace is required."));
+    std::string error;
+    QVERIFY(!RadioProfileExchange::write(path.toStdString(), RadioProfileStore::defaultProfile(), false, false, &error));
+    QCOMPARE(error, std::string("Export file already exists. Explicit replace is required."));
     QVERIFY(QFileInfo(path).isSymLink());
     QCOMPARE(contents(target), foreignContent);
     QCOMPARE(entries(directory), (QStringList{QStringLiteral("export.json"), QStringLiteral("target.json")}));
@@ -530,9 +533,9 @@ void RadioProfileTest::exportRefusesDestinationWithoutHardLinks()
     SeamReset reset;
     FilePublish::setLinkFunctionForTesting(linkWithoutHardLinks);
     FilePublish::setBeforePublishHookForTesting([path] { writeFile(path, foreignContent); });
-    QString error;
-    QVERIFY(!RadioProfileExchange::write(path, RadioProfileStore::defaultProfile(), false, false, &error));
-    QCOMPARE(error, QStringLiteral("Export file already exists. Explicit replace is required."));
+    std::string error;
+    QVERIFY(!RadioProfileExchange::write(path.toStdString(), RadioProfileStore::defaultProfile(), false, false, &error));
+    QCOMPARE(error, std::string("Export file already exists. Explicit replace is required."));
     QCOMPARE(contents(path), foreignContent);
     QCOMPARE(entries(directory), QStringList{QStringLiteral("export.json")});
 }
@@ -543,13 +546,13 @@ void RadioProfileTest::exportReplaceIsExplicitAfterDestinationAppeared()
     QDir().mkpath(directory);
     const QString path = QDir(directory).filePath(QStringLiteral("export.json"));
     const RadioProfile profile = RadioProfileStore::defaultProfile();
-    QString error;
-    QByteArray expected;
+    std::string error;
+    std::string expected;
     QVERIFY(RadioProfileExchange::encode(profile, false, &expected, &error));
     SeamReset reset;
     FilePublish::setBeforePublishHookForTesting([path] { writeFile(path, foreignContent); });
-    QVERIFY(RadioProfileExchange::write(path, profile, false, true, &error));
-    QCOMPARE(contents(path), expected);
+    QVERIFY(RadioProfileExchange::write(path.toStdString(), profile, false, true, &error));
+    QCOMPARE(contents(path), QByteArray::fromStdString(expected));
     QCOMPARE(entries(directory), QStringList{QStringLiteral("export.json")});
 }
 

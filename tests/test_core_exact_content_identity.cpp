@@ -153,8 +153,8 @@ QString coreDbFile(const AppPaths::Profile &profile, const domain::GenerationId 
 ScanRoot makeScanRoot(const QString &path)
 {
     ScanRoot root;
-    root.path = path;
-    root.name = QFileInfo(path).fileName();
+    root.path = path.toStdString();
+    root.name = QFileInfo(path).fileName().toStdString();
     root.scanEnabled = true;
     root.libraryEnabled = true;
     return root;

@@ -1,7 +1,9 @@
 #pragma once
 
 #include "extensions/ExtensionSecrets.h"
-#include <QByteArrayView>
+
+#include <string>
+#include <string_view>
 
 namespace ExtensionSecretVault {
 
@@ -13,14 +15,14 @@ struct Opened {
     Unlocked key;
 };
 
-ExtensionSecrets::Result lockedSlotStatus(const QString &stateRoot);
-Opened open(const QString &stateRoot, QByteArrayView scope, bool create, QByteArrayView passphrase,
+ExtensionSecrets::Result lockedSlotStatus(const std::string &stateRoot);
+Opened open(const std::string &stateRoot, std::string_view scope, bool create, std::string_view passphrase,
             const ExtensionSecrets::Active &current);
-ExtensionSecrets::Result access(const QString &stateRoot, QByteArrayView scope, const Unlocked &key,
-                                QByteArrayView slot, ExtensionSecrets::Operation operation, QByteArrayView value,
-                                QByteArray &output, const ExtensionSecrets::Active &current);
-ExtensionSecrets::Result access(const QString &stateRoot, QByteArrayView scope, const Unlocked &key,
-                                QByteArrayView slot, ExtensionSecrets::Operation operation, QByteArrayView value,
+ExtensionSecrets::Result access(const std::string &stateRoot, std::string_view scope, const Unlocked &key,
+                                std::string_view slot, ExtensionSecrets::Operation operation, std::string_view value,
+                                std::string &output, const ExtensionSecrets::Active &current);
+ExtensionSecrets::Result access(const std::string &stateRoot, std::string_view scope, const Unlocked &key,
+                                std::string_view slot, ExtensionSecrets::Operation operation, std::string_view value,
                                 ExtensionSecrets::Value &output, const ExtensionSecrets::Active &current);
 
 }

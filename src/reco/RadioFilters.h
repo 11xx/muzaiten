@@ -2,23 +2,23 @@
 
 #include "reco/TrackScorer.h"
 
-#include <QHash>
-#include <QSet>
-#include <QString>
-#include <QVector>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 namespace RadioFilters {
 
-QVector<TrackScorer::Candidate> excludeFlaggedCandidates(
-    const QVector<TrackScorer::Candidate> &candidates,
-    const QSet<QString> &flaggedPaths);
+std::vector<TrackScorer::Candidate> excludeFlaggedCandidates(
+    const std::vector<TrackScorer::Candidate> &candidates,
+    const std::unordered_set<std::string> &flaggedPaths);
 
-QHash<QString, TrackScorer::Affinity> excludeFlaggedAffinities(
-    const QHash<QString, TrackScorer::Affinity> &affinities,
-    const QSet<QString> &flaggedPaths);
+std::unordered_map<std::string, TrackScorer::Affinity> excludeFlaggedAffinities(
+    const std::unordered_map<std::string, TrackScorer::Affinity> &affinities,
+    const std::unordered_set<std::string> &flaggedPaths);
 
-QHash<QString, QString> excludeFlaggedPathMappings(
-    const QHash<QString, QString> &pathToSongKey,
-    const QSet<QString> &flaggedPaths);
+std::unordered_map<std::string, std::string> excludeFlaggedPathMappings(
+    const std::unordered_map<std::string, std::string> &pathToSongKey,
+    const std::unordered_set<std::string> &flaggedPaths);
 
 } // namespace RadioFilters

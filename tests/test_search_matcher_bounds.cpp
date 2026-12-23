@@ -18,30 +18,30 @@ private slots:
 
 void SearchMatcherBoundsTest::masksAndIndex()
 {
-    QVector<SearchRecord> records;
-    const QStringList artists = {QStringLiteral("amber river"), QStringLiteral("Борис Гребенщиков"),
-                                 QStringLiteral("Їжак Єнот"), QStringLiteral("東京 雨"),
-                                 QStringLiteral("alpha.beta"), QStringLiteral("résumé echo")};
-    const QStringList titles = {QStringLiteral("ab"), QStringLiteral("blue moon"),
-                                QStringLiteral("a/b + c"), QStringLiteral("Москва night"),
-                                QStringLiteral("星の歌"), QStringLiteral("green 42")};
+    std::vector<SearchRecord> records;
+    const std::vector<std::string> artists = {"amber river", "Борис Гребенщиков",
+                                              "Їжак Єнот", "東京 雨",
+                                              "alpha.beta", "résumé echo"};
+    const std::vector<std::string> titles = {"ab", "blue moon",
+                                             "a/b + c", "Москва night",
+                                             "星の歌", "green 42"};
     for (int i = 0; i < 2600; ++i) {
         SearchRecord rec;
-        rec.title = titles[i % titles.size()] + QStringLiteral(" ") + QString::number(i);
-        rec.artistName = artists[(i / 3) % artists.size()];
-        rec.albumArtistName = artists[(i / 5) % artists.size()];
-        rec.albumTitle = titles[(i / 7) % titles.size()];
-        rec.filename = QString::number(i) + QStringLiteral("-ab.flac");
-        rec.path = QStringLiteral("/music/") + rec.artistName + QLatin1Char('/') + rec.filename;
-        if (i % 11 == 0) rec.titleSort = QStringLiteral("other reading");
-        if (i % 13 == 0) rec.artistSort = QStringLiteral("ukrainian reading");
+        rec.title = titles[static_cast<std::size_t>(i) % titles.size()] + " " + std::to_string(i);
+        rec.artistName = artists[static_cast<std::size_t>(i / 3) % artists.size()];
+        rec.albumArtistName = artists[static_cast<std::size_t>(i / 5) % artists.size()];
+        rec.albumTitle = titles[static_cast<std::size_t>(i / 7) % titles.size()];
+        rec.filename = std::to_string(i) + "-ab.flac";
+        rec.path = "/music/" + rec.artistName + "/" + rec.filename;
+        if (i % 11 == 0) rec.titleSort = "other reading";
+        if (i % 13 == 0) rec.artistSort = "ukrainian reading";
         foldRecordNorms(rec);
         records.push_back(std::move(rec));
     }
     // A match across separate readings must not pass fuzzy membership.
     SearchRecord split;
-    split.title = QStringLiteral("a");
-    split.titleSort = QStringLiteral("b");
+    split.title = "a";
+    split.titleSort = "b";
     foldRecordNorms(split);
     records.push_back(split);
 
@@ -59,9 +59,10 @@ void SearchMatcherBoundsTest::masksAndIndex()
                            QStringLiteral("blue | 'night' !river")};
     std::mt19937 rng(20260927);
     for (int i = 0; i < 140; ++i) {
-        const auto &rec = records[static_cast<int>(rng() % records.size())];
-        const QStringList fields = {rec.normTitle, rec.normArtist, rec.normAlbum, rec.normPath};
-        const QString field = fields[static_cast<int>(rng() % fields.size())].split(Fold::kSegmentSeparator).first();
+        const auto &rec = records[static_cast<std::size_t>(rng() % records.size())];
+        const QStringList fields = {QString::fromStdString(rec.normTitle), QString::fromStdString(rec.normArtist),
+                                    QString::fromStdString(rec.normAlbum), QString::fromStdString(rec.normPath)};
+        const QString field = fields[static_cast<int>(rng() % fields.size())].split(QChar(Fold::kSegmentSeparator)).first();
         if (field.isEmpty()) continue;
         const int start = static_cast<int>(rng() % field.size());
         QString part = field.mid(start, 1 + static_cast<int>(rng() % 5)).trimmed();
@@ -71,12 +72,16 @@ void SearchMatcherBoundsTest::masksAndIndex()
     }
     SearchIndex built, appended, rebuilt;
     built.build(records);
-    for (int i = 0; i < records.size(); i += 73) appended.append(records.mid(i, 73));
-    rebuilt.build(records.mid(0, 2));
+    for (std::size_t i = 0; i < records.size(); i += 73) {
+        const std::size_t end = std::min(records.size(), i + 73);
+        appended.append(std::vector<SearchRecord>(records.begin() + static_cast<std::ptrdiff_t>(i),
+                                                  records.begin() + static_cast<std::ptrdiff_t>(end)));
+    }
+    rebuilt.build(std::vector<SearchRecord>(records.begin(), records.begin() + 2));
     rebuilt.clear();
     rebuilt.build(records);
     for (const QString &text : queries) {
-        const SearchQuery query = SearchQuery::parse(text);
+        const SearchQuery query = SearchQuery::parse(text.toStdString());
         const auto termMasks = termCharacterMasks(query);
         for (bool fuzzy : {false, true}) {
             for (const SearchRecord &rec : records) {
@@ -99,7 +104,7 @@ void SearchMatcherBoundsTest::masksAndIndex()
             QCOMPARE(rebuildCount, builtCount);
             QCOMPARE(b.size(), a.size());
             QCOMPARE(c.size(), a.size());
-            for (int i = 0; i < a.size(); ++i) {
+            for (std::size_t i = 0; i < a.size(); ++i) {
                 QCOMPARE(b[i].index, a[i].index);
                 QCOMPARE(c[i].index, a[i].index);
                 QCOMPARE(b[i].score, a[i].score);
@@ -108,7 +113,7 @@ void SearchMatcherBoundsTest::masksAndIndex()
         }
     }
     SearchRecord longRecord;
-    longRecord.title = QString(1'048'577, QLatin1Char('a'));
+    longRecord.title = std::string(1'048'577, 'a');
     foldRecordNorms(longRecord);
     const SearchQuery longQuery = SearchQuery::parse(longRecord.title);
     const auto longMasks = recordNormMasks(longRecord);
@@ -120,45 +125,43 @@ void SearchMatcherBoundsTest::masksAndIndex()
     QVERIFY(longScore != INT_MIN);
     QVERIFY(longBound >= longScore);
     QCOMPARE(scoreSearchRecord(longRecord, longMasks, longQuery, longTermMasks, true), longScore);
-    QVERIFY(normCharacterMask(split.normTitle) & (quint64{1} << 63));
+    QVERIFY(normCharacterMask(split.normTitle) & (std::uint64_t{1} << 63));
 }
 
 void SearchMatcherBoundsTest::rankedPruning()
 {
-    QVector<SearchRecord> records;
+    std::vector<SearchRecord> records;
     records.reserve(42000);
     for (int i = 0; i < 42000; ++i) {
         SearchRecord rec;
-        rec.title = i % 7 == 0 ? QStringLiteral("silver comet live") : QStringLiteral("silver comet");
-        rec.artistName = i % 5 == 0 ? QStringLiteral("quiet harbor") : QStringLiteral("quiet river");
-        rec.albumTitle = QStringLiteral("collection");
-        rec.filename = QString::number(i) + QStringLiteral(".flac");
-        rec.path = i % 11 == 0 ? QStringLiteral("/excluded/") + rec.filename
-                               : QStringLiteral("/music/") + rec.filename;
+        rec.title = i % 7 == 0 ? "silver comet live" : "silver comet";
+        rec.artistName = i % 5 == 0 ? "quiet harbor" : "quiet river";
+        rec.albumTitle = "collection";
+        rec.filename = std::to_string(i) + ".flac";
+        rec.path = i % 11 == 0 ? "/excluded/" + rec.filename
+                               : "/music/" + rec.filename;
         foldRecordNorms(rec);
         records.push_back(std::move(rec));
     }
     SearchIndex index;
     index.build(records);
-    const ExclusionSet excluded = compileExcludes({{QStringLiteral("*/excluded/*"), ExcludeScope::Path}});
-    const QStringList queries = {QStringLiteral("silver"), QStringLiteral("sver"),
-                                 QStringLiteral("title:silver"), QStringLiteral("!absent"),
-                                 QStringLiteral("nothingmatches")};
-    for (const QString &text : queries) {
+    const ExclusionSet excluded = compileExcludes({{"*/excluded/*", ExcludeScope::Path}});
+    const std::vector<std::string> queries = {"silver", "sver", "title:silver", "!absent", "nothingmatches"};
+    for (const std::string &text : queries) {
         const SearchQuery query = SearchQuery::parse(text);
         for (bool fuzzy : {false, true}) {
             for (bool useExclusion : {false, true}) {
                 const ExclusionSet &excludes = useExclusion ? excluded : ExclusionSet{};
                 struct Expected { int index; int score; };
                 std::vector<Expected> expected;
-                for (int i = 0; i < records.size(); ++i) {
+                for (std::size_t i = 0; i < records.size(); ++i) {
                     bool skip = false;
                     for (const ExcludeMatcher &ex : excludes) {
                         if (ex.matches(records[i])) { skip = true; break; }
                     }
                     if (skip) continue;
                     const int score = matchSearchRecord(records[i], query, fuzzy);
-                    if (score != INT_MIN) expected.push_back({i, score});
+                    if (score != INT_MIN) expected.push_back({static_cast<int>(i), score});
                 }
                 std::sort(expected.begin(), expected.end(), [](const Expected &a, const Expected &b) {
                     return a.score != b.score ? a.score > b.score : a.index < b.index;
@@ -167,10 +170,10 @@ void SearchMatcherBoundsTest::rankedPruning()
                 const auto actual = index.match(query, fuzzy, excludes, &total);
                 QCOMPARE(total, static_cast<int>(expected.size()));
                 const int retained = std::min(static_cast<int>(expected.size()), kMaxResults);
-                QCOMPARE(actual.size(), retained);
+                QCOMPARE(static_cast<int>(actual.size()), retained);
                 for (int i = 0; i < retained; ++i) {
-                    QCOMPARE(actual[i].index, expected[static_cast<std::size_t>(i)].index);
-                    QCOMPARE(actual[i].score, expected[static_cast<std::size_t>(i)].score);
+                    QCOMPARE(actual[static_cast<std::size_t>(i)].index, expected[static_cast<std::size_t>(i)].index);
+                    QCOMPARE(actual[static_cast<std::size_t>(i)].score, expected[static_cast<std::size_t>(i)].score);
                 }
             }
         }

@@ -5,9 +5,7 @@
 #include "search/IndexCache.h"
 #include "search/SearchSource.h"
 
-#include <QString>
-#include <QVector>
-
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -25,7 +23,7 @@ class CoreStore;
 namespace muzaiten::projections {
 
 // Resolves <cacheDir>/projections/catalogue-<gen>.idx for a CorePath.
-QString catalogueProjectionPath(const domain::CorePath &path);
+std::string catalogueProjectionPath(const domain::CorePath &path);
 
 // Builds the deterministic freshness stamp matching a Search::CacheSignature.
 std::string catalogueStampFromSignature(const Search::CacheSignature &signature);
@@ -42,16 +40,16 @@ std::string buildCatalogueStamp(const Database &profile,
 // CatalogueDelta overlays keyed by catalogue projection path.
 class CatalogueRegistry final {
 public:
-    static std::shared_ptr<const CatalogueSnapshot> openCached(const QString &cachePath,
+    static std::shared_ptr<const CatalogueSnapshot> openCached(const std::string &cachePath,
                                                                std::string_view expectedStamp,
                                                                OpenOptions options = {},
                                                                OpenFailure *failureOut = nullptr);
-    static void publishCached(const QString &cachePath,
+    static void publishCached(const std::string &cachePath,
                               std::shared_ptr<const CatalogueSnapshot> snapshot,
                               std::optional<std::uint64_t> clearDeltaIfVersion = std::nullopt,
                               bool clearDelta = true);
-    static void invalidate(const QString &cachePath);
-    static std::shared_ptr<CatalogueDelta> deltaFor(const QString &cachePath);
+    static void invalidate(const std::string &cachePath);
+    static std::shared_ptr<CatalogueDelta> deltaFor(const std::string &cachePath);
 };
 
 struct CatalogueCompileResult {
@@ -60,7 +58,7 @@ struct CatalogueCompileResult {
     std::string stamp;
     std::shared_ptr<const CatalogueSnapshot> snapshot;
     // Populated only when mmap publication is disabled or unavailable.
-    QVector<Search::SearchRecord> fallbackRecords;
+    std::vector<Search::SearchRecord> fallbackRecords;
 };
 
 CatalogueCompileResult compileCatalogueProjection(
@@ -81,7 +79,7 @@ CatalogueCompileResult compileCatalogueProjection(
     std::optional<std::string_view> preparedExcludedKey = std::nullopt);
 
 // Materializes a single BrowseAlbum (with its BrowseFile entries) directly from
-// a mapped CatalogueSnapshot without building a full BrowseIndex QMap.
+// a mapped CatalogueSnapshot without building a full BrowseIndex map.
 LocalCatalogue::BrowseAlbum browseAlbumFromSnapshot(const CatalogueSnapshot &snapshot,
                                                     std::uint32_t albumIndex);
 

@@ -5,7 +5,7 @@
 // Artwork and provider keys follow the extension that supplied them.
 inline void applyPublicListingRoute(Track &track, const ServiceRouteResult &route)
 {
-    if (route.uri.isEmpty() || route.uri == track.path) return;
+    if (route.uri.empty() || route.uri == track.path) return;
     const auto previous = MediaRef::fromUri(track.path);
     track.path = route.uri;
     if (previous && previous->extensionId != route.extensionId) {

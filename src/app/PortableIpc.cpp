@@ -1,6 +1,6 @@
 #include "app/AppCore.h"
 
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "domain/DomainCoordinator.h"
 #include "domain/HistoryStore.h"
 #include "domain/PortableMatch.h"

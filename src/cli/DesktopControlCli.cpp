@@ -1,7 +1,7 @@
 #include "cli/DesktopControlCli.h"
 #include "app/StoreGeneration.h"
 #include "app/TimingControl.h"
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "domain/CoreStore.h"
 #include "ipc/IpcSocket.h"
 #include "native/Deadline.h"

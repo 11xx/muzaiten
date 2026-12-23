@@ -1,6 +1,6 @@
 #include "db/PlaylistDatabase.h"
 #include "core/ThreadGuard.h"
-#include "db/SqlUtilQt.h"
+#include "db/SqlUtil.h"
 #include "native/Fs.h"
 #include "native/Json.h"
 
@@ -8,43 +8,47 @@
 #include <chrono>
 #include <filesystem>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace {
 
-QString statusToString(PlaylistItemStatus status)
+std::string statusToString(PlaylistItemStatus status)
 {
     switch (status) {
-    case PlaylistItemStatus::Matched:     return QStringLiteral("matched");
-    case PlaylistItemStatus::Missing:     return QStringLiteral("missing");
-    case PlaylistItemStatus::Pending:     return QStringLiteral("pending");
-    case PlaylistItemStatus::MultiMatch:  return QStringLiteral("multi");
-    case PlaylistItemStatus::Approximate: return QStringLiteral("approx");
+    case PlaylistItemStatus::Matched:     return "matched";
+    case PlaylistItemStatus::Missing:     return "missing";
+    case PlaylistItemStatus::Pending:     return "pending";
+    case PlaylistItemStatus::MultiMatch:  return "multi";
+    case PlaylistItemStatus::Approximate: return "approx";
     }
-    return QStringLiteral("matched");
+    return "matched";
 }
 
-PlaylistItemStatus statusFromString(const QString &value)
+PlaylistItemStatus statusFromString(std::string_view value)
 {
-    if (value == QStringLiteral("missing")) return PlaylistItemStatus::Missing;
-    if (value == QStringLiteral("pending")) return PlaylistItemStatus::Pending;
-    if (value == QStringLiteral("multi"))   return PlaylistItemStatus::MultiMatch;
-    if (value == QStringLiteral("approx"))  return PlaylistItemStatus::Approximate;
+    if (value == "missing") return PlaylistItemStatus::Missing;
+    if (value == "pending") return PlaylistItemStatus::Pending;
+    if (value == "multi")   return PlaylistItemStatus::MultiMatch;
+    if (value == "approx")  return PlaylistItemStatus::Approximate;
     return PlaylistItemStatus::Matched;
 }
 
-qint64 nowSecs()
+std::int64_t nowSecs()
 {
     return std::chrono::duration_cast<std::chrono::seconds>(
                std::chrono::system_clock::now().time_since_epoch())
         .count();
 }
 
-std::string sqliteFileUri(const QString &path, std::string_view query)
+std::string sqliteFileUri(const std::string &path, std::string_view query)
 {
     std::error_code ec;
-    std::filesystem::path abs = std::filesystem::absolute(SqlUtil::fsPath(path), ec);
-    const std::string raw = (ec ? SqlUtil::fsPath(path) : abs).lexically_normal().string();
+    const std::filesystem::path fsPath(path);
+    std::filesystem::path abs = std::filesystem::absolute(fsPath, ec);
+    const std::string raw = (ec ? fsPath : abs).lexically_normal().string();
     std::string encoded = "file://";
     encoded.reserve(raw.size() + 16 + query.size());
     static constexpr char kHex[] = "0123456789ABCDEF";
@@ -65,34 +69,34 @@ std::string sqliteFileUri(const QString &path, std::string_view query)
     return encoded;
 }
 
-// candidates column <-> QStringList. Stored as a JSON array of paths.
-QString candidatesToJson(const QStringList &paths)
+// candidates column <-> std::vector<std::string>. Stored as a JSON array of paths.
+std::string candidatesToJson(const std::vector<std::string> &paths)
 {
-    if (paths.isEmpty()) {
-        return QString();
-    }
-    muzaiten::native::Json array = muzaiten::native::Json::array();
-    for (const QString &path : paths) {
-        array.push_back(SqlUtil::toUtf8(path));
-    }
-    return SqlUtil::fromUtf8(muzaiten::native::dumpJson(array));
-}
-
-QStringList candidatesFromJson(const QString &json)
-{
-    if (json.isEmpty()) {
+    if (paths.empty()) {
         return {};
     }
-    const auto parsed = muzaiten::native::parseJson(SqlUtil::toUtf8(json));
+    muzaiten::native::Json array = muzaiten::native::Json::array();
+    for (const std::string &path : paths) {
+        array.push_back(path);
+    }
+    return muzaiten::native::dumpJson(array);
+}
+
+std::vector<std::string> candidatesFromJson(std::string_view json)
+{
+    if (json.empty()) {
+        return {};
+    }
+    const auto parsed = muzaiten::native::parseJson(json);
     if (!parsed || !parsed->is_array()) {
         return {};
     }
-    QStringList paths;
+    std::vector<std::string> paths;
     for (const auto &value : *parsed) {
         if (value.is_string()) {
-            const QString path = SqlUtil::fromUtf8(value.get_ref<const std::string &>());
-            if (!path.isEmpty()) {
-                paths.append(path);
+            const std::string &path = value.get_ref<const std::string &>();
+            if (!path.empty()) {
+                paths.push_back(path);
             }
         }
     }
@@ -101,7 +105,7 @@ QStringList candidatesFromJson(const QString &json)
 
 } // namespace
 
-PlaylistDatabase::PlaylistDatabase(QString connectionName)
+PlaylistDatabase::PlaylistDatabase(std::string connectionName)
     : m_connectionName(std::move(connectionName))
 {
 }
@@ -111,11 +115,12 @@ PlaylistDatabase::~PlaylistDatabase()
     m_db.close();
 }
 
-bool PlaylistDatabase::open(const QString &path)
+bool PlaylistDatabase::open(const std::string &path)
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::open");
     std::error_code ec;
-    const std::filesystem::path parent = std::filesystem::absolute(SqlUtil::fsPath(path), ec).parent_path();
+    const std::filesystem::path fsPath(path);
+    const std::filesystem::path parent = std::filesystem::absolute(fsPath, ec).parent_path();
     if (!parent.empty()) {
         (void)muzaiten::native::ensureDir(parent);
     }
@@ -128,9 +133,9 @@ bool PlaylistDatabase::open(const QString &path)
     opts.foreignKeys = true;
     opts.synchronousNormal = true;
     opts.busyTimeoutMs = 5000;
-    auto opened = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path), opts);
+    auto opened = muzaiten::native::SqliteDb::open(fsPath, opts);
     if (!opened) {
-        m_lastError = SqlUtil::fromUtf8(opened.error());
+        m_lastError = opened.error();
         return false;
     }
     m_db = std::move(*opened);
@@ -138,12 +143,13 @@ bool PlaylistDatabase::open(const QString &path)
     return migrate();
 }
 
-bool PlaylistDatabase::openReadOnly(const QString &path)
+bool PlaylistDatabase::openReadOnly(const std::string &path)
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::openReadOnly");
     std::error_code ec;
-    if (!std::filesystem::is_regular_file(SqlUtil::fsPath(path), ec) || ec) {
-        m_lastError = QStringLiteral("Playlist database not found");
+    const std::filesystem::path fsPath(path);
+    if (!std::filesystem::is_regular_file(fsPath, ec) || ec) {
+        m_lastError = "Playlist database not found";
         return false;
     }
     m_db.close();
@@ -154,23 +160,26 @@ bool PlaylistDatabase::openReadOnly(const QString &path)
     opts.foreignKeys = false;
     opts.synchronousNormal = false;
     opts.busyTimeoutMs = 5000;
-    auto opened = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path), opts);
-    if (!opened) { m_lastError = SqlUtil::fromUtf8(opened.error()); return false; }
+    auto opened = muzaiten::native::SqliteDb::open(fsPath, opts);
+    if (!opened) {
+        m_lastError = opened.error();
+        return false;
+    }
     m_db = std::move(*opened);
     if (!SqlUtil::exec(m_db, "PRAGMA query_only=ON;", &m_lastError)) {
-        m_lastError = QStringLiteral("Playlist schema is not current");
+        m_lastError = "Playlist schema is not current";
         return false;
     }
     auto stmt = SqlUtil::prepare(m_db, "SELECT MAX(version) FROM schema_migrations;", &m_lastError);
     if (!stmt || !SqlUtil::step(*stmt, &m_lastError)
         || stmt->columnInt(0) < 4 || stmt->columnInt(0) > currentSchemaVersion) {
-        m_lastError = QStringLiteral("Playlist schema is not current");
+        m_lastError = "Playlist schema is not current";
         return false;
     }
     return true;
 }
 
-bool PlaylistDatabase::openForScan(const QString &path, const QString &libraryPath)
+bool PlaylistDatabase::openForScan(const std::string &path, const std::string &libraryPath)
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::openForScan");
     m_db.close();
@@ -185,7 +194,7 @@ bool PlaylistDatabase::openForScan(const QString &path, const QString &libraryPa
     const std::string uri = sqliteFileUri(path, "?mode=rw");
     auto opened = muzaiten::native::SqliteDb::open(std::filesystem::path(uri), opts);
     if (!opened) {
-        m_lastError = SqlUtil::fromUtf8(opened.error());
+        m_lastError = opened.error();
         return false;
     }
     m_db = std::move(*opened);
@@ -248,8 +257,8 @@ void PlaylistDatabase::releaseCacheMemory()
 bool PlaylistDatabase::migrate()
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::migrate");
-    if (!SqlUtil::validateSchemaVersion(m_db, QStringLiteral("schema_migrations"), {}, currentSchemaVersion, &m_lastError)) return false;
-    SqlUtil::SavepointQt migration(m_db, &m_lastError);
+    if (!SqlUtil::validateSchemaVersion(m_db, "schema_migrations", {}, currentSchemaVersion, &m_lastError)) return false;
+    SqlUtil::Savepoint migration(m_db, &m_lastError);
     if (!migration.active()) return false;
 
     const char *const statements[] = {
@@ -289,8 +298,8 @@ bool PlaylistDatabase::migrate()
 
     // v2: candidates column (JSON array of paths) for MultiMatch import items.
     // Fresh databases get it from the CREATE above; v1 databases need the ALTER.
-    if (!SqlUtil::ensureColumn(m_db, QStringLiteral("playlist_items"), QStringLiteral("candidates"),
-                               QStringLiteral("candidates TEXT"), &m_lastError)) {
+    if (!SqlUtil::ensureColumn(m_db, "playlist_items", "candidates",
+                               "candidates TEXT", &m_lastError)) {
         return false;
     }
     if (!SqlUtil::exec(m_db,
@@ -301,8 +310,8 @@ bool PlaylistDatabase::migrate()
 
     // v3: external_id column (import source id, e.g. "youtube:ID") for link-back
     // and idempotent re-import. Same column-presence self-heal as v2.
-    if (!SqlUtil::ensureColumn(m_db, QStringLiteral("playlist_items"), QStringLiteral("external_id"),
-                               QStringLiteral("external_id TEXT"), &m_lastError)) {
+    if (!SqlUtil::ensureColumn(m_db, "playlist_items", "external_id",
+                               "external_id TEXT", &m_lastError)) {
         return false;
     }
     if (!SqlUtil::exec(m_db,
@@ -313,8 +322,8 @@ bool PlaylistDatabase::migrate()
 
     // v4: source_text column: the original import string, kept immutable even when
     // the item is later matched/replaced. Same column-presence self-heal.
-    if (!SqlUtil::ensureColumn(m_db, QStringLiteral("playlist_items"), QStringLiteral("source_text"),
-                               QStringLiteral("source_text TEXT"), &m_lastError)) {
+    if (!SqlUtil::ensureColumn(m_db, "playlist_items", "source_text",
+                               "source_text TEXT", &m_lastError)) {
         return false;
     }
     if (!SqlUtil::exec(m_db,
@@ -324,8 +333,8 @@ bool PlaylistDatabase::migrate()
     }
     // A scan mark can be reversed on sighting the same path. A missing
     // occurrence without that provenance requires explicit relinking.
-    if (!SqlUtil::ensureColumn(m_db, QStringLiteral("playlist_items"), QStringLiteral("scan_missing"),
-                               QStringLiteral("scan_missing INTEGER NOT NULL DEFAULT 0"), &m_lastError)) {
+    if (!SqlUtil::ensureColumn(m_db, "playlist_items", "scan_missing",
+                               "scan_missing INTEGER NOT NULL DEFAULT 0", &m_lastError)) {
         return false;
     }
     if (!SqlUtil::exec(m_db, "CREATE INDEX IF NOT EXISTS idx_playlist_items_path ON playlist_items(track_path);", &m_lastError)
@@ -342,7 +351,7 @@ bool PlaylistDatabase::migrate()
     return migration.commit();
 }
 
-bool PlaylistDatabase::touchPlaylist(qint64 playlistId)
+bool PlaylistDatabase::touchPlaylist(std::int64_t playlistId)
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::touchPlaylist");
     auto stmt = SqlUtil::prepare(m_db, "UPDATE playlists SET updated_at = ? WHERE id = ?;", &m_lastError);
@@ -352,10 +361,10 @@ bool PlaylistDatabase::touchPlaylist(qint64 playlistId)
     return SqlUtil::execStmt(*stmt, &m_lastError);
 }
 
-QVector<Playlist> PlaylistDatabase::playlists() const
+std::vector<Playlist> PlaylistDatabase::playlists() const
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::playlists");
-    QVector<Playlist> result;
+    std::vector<Playlist> result;
     auto stmt = SqlUtil::prepare(
         m_db,
         "SELECT p.id, p.name, p.comment, p.created_at, p.updated_at, "
@@ -371,12 +380,12 @@ QVector<Playlist> PlaylistDatabase::playlists() const
         playlist.createdAt = stmt->columnInt64(3);
         playlist.updatedAt = stmt->columnInt64(4);
         playlist.itemCount = stmt->columnInt(5);
-        result.push_back(playlist);
+        result.push_back(std::move(playlist));
     }
     return result;
 }
 
-Playlist PlaylistDatabase::playlist(qint64 id) const
+Playlist PlaylistDatabase::playlist(std::int64_t id) const
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::playlist");
     Playlist playlist;
@@ -402,17 +411,17 @@ Playlist PlaylistDatabase::playlist(qint64 id) const
     return playlist;
 }
 
-qint64 PlaylistDatabase::createPlaylist(const QString &name, const QString &comment)
+std::int64_t PlaylistDatabase::createPlaylist(const std::string &name, const std::string &comment)
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::createPlaylist");
-    const qint64 now = nowSecs();
+    const std::int64_t now = nowSecs();
     auto stmt = SqlUtil::prepare(
         m_db,
         "INSERT INTO playlists(name, comment, created_at, updated_at) VALUES(?, ?, ?, ?);",
         &m_lastError);
     if (!stmt) return 0;
     SqlUtil::bindText(*stmt, 1, name);
-    SqlUtil::bindText(*stmt, 2, comment);
+    SqlUtil::bindNullableText(*stmt, 2, comment);
     stmt->bind(3, now);
     stmt->bind(4, now);
     if (!SqlUtil::execStmt(*stmt, &m_lastError)) {
@@ -421,7 +430,7 @@ qint64 PlaylistDatabase::createPlaylist(const QString &name, const QString &comm
     return m_db.lastInsertRowId();
 }
 
-bool PlaylistDatabase::renamePlaylist(qint64 id, const QString &name)
+bool PlaylistDatabase::renamePlaylist(std::int64_t id, const std::string &name)
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::renamePlaylist");
     auto stmt = SqlUtil::prepare(m_db, "UPDATE playlists SET name = ?, updated_at = ? WHERE id = ?;", &m_lastError);
@@ -432,18 +441,18 @@ bool PlaylistDatabase::renamePlaylist(qint64 id, const QString &name)
     return SqlUtil::execStmt(*stmt, &m_lastError);
 }
 
-bool PlaylistDatabase::setPlaylistComment(qint64 id, const QString &comment)
+bool PlaylistDatabase::setPlaylistComment(std::int64_t id, const std::string &comment)
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::setPlaylistComment");
     auto stmt = SqlUtil::prepare(m_db, "UPDATE playlists SET comment = ?, updated_at = ? WHERE id = ?;", &m_lastError);
     if (!stmt) return false;
-    SqlUtil::bindText(*stmt, 1, comment);
+    SqlUtil::bindNullableText(*stmt, 1, comment);
     stmt->bind(2, nowSecs());
     stmt->bind(3, id);
     return SqlUtil::execStmt(*stmt, &m_lastError);
 }
 
-bool PlaylistDatabase::deletePlaylist(qint64 id)
+bool PlaylistDatabase::deletePlaylist(std::int64_t id)
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::deletePlaylist");
     auto stmt = SqlUtil::prepare(m_db, "DELETE FROM playlists WHERE id = ?;", &m_lastError);
@@ -453,35 +462,38 @@ bool PlaylistDatabase::deletePlaylist(qint64 id)
     return SqlUtil::execStmt(*stmt, &m_lastError);
 }
 
-QVector<PlaylistItem> PlaylistDatabase::items(qint64 playlistId) const
+std::vector<PlaylistItem> PlaylistDatabase::items(std::int64_t playlistId) const
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::items");
-    return itemsForPlaylists({playlistId}).value(playlistId);
+    auto map = itemsForPlaylists({playlistId});
+    const auto it = map.find(playlistId);
+    return it != map.end() ? std::move(it->second) : std::vector<PlaylistItem>{};
 }
 
-QHash<qint64, QVector<PlaylistItem>> PlaylistDatabase::itemsForPlaylists(const QVector<qint64> &playlistIds) const
+std::unordered_map<std::int64_t, std::vector<PlaylistItem>> PlaylistDatabase::itemsForPlaylists(
+    const std::vector<std::int64_t> &playlistIds) const
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::itemsForPlaylists");
-    QHash<qint64, QVector<PlaylistItem>> result;
-    QVector<qint64> uniqueIds;
+    std::unordered_map<std::int64_t, std::vector<PlaylistItem>> result;
+    std::vector<std::int64_t> uniqueIds;
     for (const auto id : playlistIds) {
         if (!result.contains(id)) {
-            result.insert(id, {});
+            result.emplace(id, std::vector<PlaylistItem>{});
             uniqueIds.push_back(id);
         }
     }
-    constexpr qsizetype chunkSize = 500;
-    for (qsizetype start = 0; start < uniqueIds.size(); start += chunkSize) {
+    constexpr std::size_t chunkSize = 500;
+    for (std::size_t start = 0; start < uniqueIds.size(); start += chunkSize) {
         const auto count = std::min(chunkSize, uniqueIds.size() - start);
-        const QString sql = QStringLiteral(
+        const std::string sql =
             "SELECT id, playlist_id, ordinal, track_path, title_snapshot, artist_snapshot, "
             "album_snapshot, duration_ms, added_at, modified_at, comment, query, status, candidates, external_id, source_text "
-            "FROM playlist_items WHERE playlist_id IN (%1) ORDER BY playlist_id,ordinal,id")
-            .arg(SqlUtil::sqlPlaceholdersQt(count));
+            "FROM playlist_items WHERE playlist_id IN (" + SqlUtil::sqlPlaceholders(count)
+            + ") ORDER BY playlist_id,ordinal,id";
         auto stmt = SqlUtil::prepare(m_db, sql, &m_lastError);
         if (!stmt) return {};
-        for (qsizetype i = 0; i < count; ++i) {
-            stmt->bind(static_cast<int>(i) + 1, uniqueIds.at(start + i));
+        for (std::size_t i = 0; i < count; ++i) {
+            stmt->bind(static_cast<int>(i) + 1, uniqueIds[start + i]);
         }
         bool hadError = false;
         while (SqlUtil::stepChecked(*stmt, &hadError, &m_lastError)) {
@@ -509,31 +521,32 @@ QHash<qint64, QVector<PlaylistItem>> PlaylistDatabase::itemsForPlaylists(const Q
     return result;
 }
 
-qint64 PlaylistDatabase::addItem(qint64 playlistId, const PlaylistItem &item)
+std::int64_t PlaylistDatabase::addItem(std::int64_t playlistId, const PlaylistItem &item)
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::addItem");
     const auto ids = appendItems(playlistId, {item});
-    return ids.isEmpty() ? 0 : ids.first();
+    return ids.empty() ? 0 : ids.front();
 }
 
-QVector<qint64> PlaylistDatabase::appendItems(qint64 playlistId, const QVector<PlaylistItem> &items)
+std::vector<std::int64_t> PlaylistDatabase::appendItems(std::int64_t playlistId, const std::vector<PlaylistItem> &items)
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::appendItems");
     const auto rows = appendItemsWithRows(playlistId, items);
-    QVector<qint64> ids;
+    std::vector<std::int64_t> ids;
     ids.reserve(rows.size());
     for (const auto &row : rows) ids.push_back(row.id);
     return ids;
 }
 
-QVector<PlaylistItem> PlaylistDatabase::appendItemsWithRows(qint64 playlistId, const QVector<PlaylistItem> &items, bool restoreIds)
+std::vector<PlaylistItem> PlaylistDatabase::appendItemsWithRows(
+    std::int64_t playlistId, const std::vector<PlaylistItem> &items, bool restoreIds)
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::appendItemsWithRows");
-    if (items.isEmpty()) return {};
+    if (items.empty()) return {};
     // Outside a batch this is the outermost transaction, so it takes the write
     // lock up front instead of upgrading after the ordinal read.
-    SqlUtil::SavepointQt transaction(m_db, &m_lastError,
-        m_batchActive ? SqlUtil::SavepointQt::Lock::Deferred : SqlUtil::SavepointQt::Lock::Immediate);
+    SqlUtil::Savepoint transaction(m_db, &m_lastError,
+        m_batchActive ? SqlUtil::Savepoint::Lock::Deferred : SqlUtil::Savepoint::Lock::Immediate);
     if (!transaction.active()) return {};
     int ordinal = 0;
     {
@@ -554,7 +567,7 @@ QVector<PlaylistItem> PlaylistDatabase::appendItemsWithRows(qint64 playlistId, c
         "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
         &m_lastError);
     if (!stmt) return {};
-    QVector<PlaylistItem> rows;
+    std::vector<PlaylistItem> rows;
     rows.reserve(items.size());
     for (const auto &source : items) {
         PlaylistItem item = source;
@@ -565,19 +578,19 @@ QVector<PlaylistItem> PlaylistDatabase::appendItemsWithRows(qint64 playlistId, c
         stmt->resetAndClear();
         stmt->bind(1, playlistId);
         stmt->bind(2, item.ordinal);
-        SqlUtil::bindText(*stmt, 3, item.trackPath);
-        SqlUtil::bindText(*stmt, 4, item.titleSnapshot);
-        SqlUtil::bindText(*stmt, 5, item.artistSnapshot);
-        SqlUtil::bindText(*stmt, 6, item.albumSnapshot);
+        SqlUtil::bindNullableText(*stmt, 3, item.trackPath);
+        SqlUtil::bindNullableText(*stmt, 4, item.titleSnapshot);
+        SqlUtil::bindNullableText(*stmt, 5, item.artistSnapshot);
+        SqlUtil::bindNullableText(*stmt, 6, item.albumSnapshot);
         stmt->bind(7, item.durationMs);
         stmt->bind(8, item.addedAt);
         stmt->bind(9, item.modifiedAt);
-        SqlUtil::bindText(*stmt, 10, item.comment);
-        SqlUtil::bindText(*stmt, 11, item.query);
+        SqlUtil::bindNullableText(*stmt, 10, item.comment);
+        SqlUtil::bindNullableText(*stmt, 11, item.query);
         SqlUtil::bindText(*stmt, 12, statusToString(item.status));
-        SqlUtil::bindText(*stmt, 13, candidatesToJson(item.candidatePaths));
-        SqlUtil::bindText(*stmt, 14, item.externalId);
-        SqlUtil::bindText(*stmt, 15, item.sourceText);
+        SqlUtil::bindNullableText(*stmt, 13, candidatesToJson(item.candidatePaths));
+        SqlUtil::bindNullableText(*stmt, 14, item.externalId);
+        SqlUtil::bindNullableText(*stmt, 15, item.sourceText);
         if (restoreIds) {
             stmt->bind(16, item.id);
         } else {
@@ -610,20 +623,20 @@ bool PlaylistDatabase::updateItem(const PlaylistItem &item)
         "THEN scan_missing ELSE 0 END WHERE id = ?;",
         &m_lastError);
     if (!stmt) return false;
-    const QString statusStr = statusToString(item.status);
-    SqlUtil::bindText(*stmt, 1, item.trackPath);
-    SqlUtil::bindText(*stmt, 2, item.titleSnapshot);
-    SqlUtil::bindText(*stmt, 3, item.artistSnapshot);
-    SqlUtil::bindText(*stmt, 4, item.albumSnapshot);
+    const std::string statusStr = statusToString(item.status);
+    SqlUtil::bindNullableText(*stmt, 1, item.trackPath);
+    SqlUtil::bindNullableText(*stmt, 2, item.titleSnapshot);
+    SqlUtil::bindNullableText(*stmt, 3, item.artistSnapshot);
+    SqlUtil::bindNullableText(*stmt, 4, item.albumSnapshot);
     stmt->bind(5, item.durationMs);
     stmt->bind(6, nowSecs());
-    SqlUtil::bindText(*stmt, 7, item.comment);
-    SqlUtil::bindText(*stmt, 8, item.query);
+    SqlUtil::bindNullableText(*stmt, 7, item.comment);
+    SqlUtil::bindNullableText(*stmt, 8, item.query);
     SqlUtil::bindText(*stmt, 9, statusStr);
-    SqlUtil::bindText(*stmt, 10, candidatesToJson(item.candidatePaths));
-    SqlUtil::bindText(*stmt, 11, item.externalId);
-    SqlUtil::bindText(*stmt, 12, item.sourceText);
-    SqlUtil::bindText(*stmt, 13, item.trackPath);
+    SqlUtil::bindNullableText(*stmt, 10, candidatesToJson(item.candidatePaths));
+    SqlUtil::bindNullableText(*stmt, 11, item.externalId);
+    SqlUtil::bindNullableText(*stmt, 12, item.sourceText);
+    SqlUtil::bindNullableText(*stmt, 13, item.trackPath);
     SqlUtil::bindText(*stmt, 14, statusStr);
     stmt->bind(15, item.id);
     if (!SqlUtil::execStmt(*stmt, &m_lastError)) {
@@ -636,16 +649,16 @@ bool PlaylistDatabase::updateItem(const PlaylistItem &item)
     return true;
 }
 
-bool PlaylistDatabase::removeItem(qint64 itemId)
+bool PlaylistDatabase::removeItem(std::int64_t itemId)
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::removeItem");
-    SqlUtil::SavepointQt transaction(m_db, &m_lastError);
+    SqlUtil::Savepoint transaction(m_db, &m_lastError);
     if (!transaction.active()) {
         return false;
     }
     // Find the owning playlist first so its ordinals can be compacted and its
     // updated_at bumped atomically within the same savepoint.
-    qint64 playlistId = 0;
+    std::int64_t playlistId = 0;
     int ordinal = 0;
     {
         auto lookup = SqlUtil::prepare(m_db, "SELECT playlist_id, ordinal FROM playlist_items WHERE id = ?;", &m_lastError);
@@ -686,18 +699,18 @@ bool PlaylistDatabase::removeItem(qint64 itemId)
     return transaction.commit();
 }
 
-int PlaylistDatabase::markItemsMissing(const QStringList &paths)
+int PlaylistDatabase::markItemsMissing(const std::vector<std::string> &paths)
 {
     return updateAvailability(paths, Availability::Removed);
 }
 
-int PlaylistDatabase::setItemsScanMissing(const QStringList &paths, bool missing)
+int PlaylistDatabase::setItemsScanMissing(const std::vector<std::string> &paths, bool missing)
 {
     return updateAvailability(paths, missing ? Availability::ScanMissing : Availability::ScanPresent);
 }
 
-std::optional<QStringList> PlaylistDatabase::scanPresenceMismatches(const QString &after, const QString &before,
-                                                                  bool missing, int limit) const
+std::optional<std::vector<std::string>> PlaylistDatabase::scanPresenceMismatches(
+    const std::string &after, const std::string &before, bool missing, int limit) const
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::scanPresenceMismatches");
     // The two directions start from different sparse indexes. Checking the
@@ -718,64 +731,64 @@ std::optional<QStringList> PlaylistDatabase::scanPresenceMismatches(const QStrin
     SqlUtil::bindText(*stmt, 1, after);
     SqlUtil::bindText(*stmt, 2, before);
     stmt->bind(3, limit);
-    QStringList paths;
+    std::vector<std::string> paths;
     bool hadError = false;
     while (SqlUtil::stepChecked(*stmt, &hadError, &m_lastError)) {
-        paths.append(SqlUtil::columnString(*stmt, 0));
+        paths.push_back(SqlUtil::columnString(*stmt, 0));
     }
     if (hadError) return std::nullopt;
     return paths;
 }
 
-int PlaylistDatabase::reconcileScanPresence(const QStringList &paths, bool missing)
+int PlaylistDatabase::reconcileScanPresence(const std::vector<std::string> &paths, bool missing)
 {
     return updateAvailability(paths, missing ? Availability::ScanMissing : Availability::ScanPresent, true);
 }
 
-int PlaylistDatabase::updateAvailability(const QStringList &paths, Availability change, bool checkLibrary)
+int PlaylistDatabase::updateAvailability(const std::vector<std::string> &paths, Availability change, bool checkLibrary)
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::updateAvailability");
-    if (paths.isEmpty()) return 0;
+    if (paths.empty()) return 0;
 
-    QString update;
-    QString predicate;
+    std::string update;
+    std::string predicate;
     switch (change) {
     case Availability::ScanMissing:
-        update = QStringLiteral("status = 'missing', scan_missing = 1");
-        predicate = QStringLiteral("status = 'matched'");
+        update = "status = 'missing', scan_missing = 1";
+        predicate = "status = 'matched'";
         break;
     case Availability::ScanPresent:
-        update = QStringLiteral("status = 'matched', scan_missing = 0");
-        predicate = QStringLiteral("status = 'missing' AND scan_missing = 1");
+        update = "status = 'matched', scan_missing = 0";
+        predicate = "status = 'missing' AND scan_missing = 1";
         break;
     case Availability::Removed:
-        update = QStringLiteral("status = 'missing', scan_missing = 0");
-        predicate = QStringLiteral("(status = 'matched' OR scan_missing = 1)");
+        update = "status = 'missing', scan_missing = 0";
+        predicate = "(status = 'matched' OR scan_missing = 1)";
         break;
     }
     if (checkLibrary) {
         // Recheck committed availability inside the playlist write. A
         // candidate can become obsolete between discovery and application.
-        predicate += QStringLiteral(
+        predicate +=
             " AND EXISTS (SELECT 1 FROM scan_library.tracks INDEXED BY idx_tracks_path "
-            "WHERE path = playlist_items.track_path AND missing = %1)")
-            .arg(change == Availability::ScanMissing ? 1 : 0);
+            "WHERE path = playlist_items.track_path AND missing = "
+            + std::string(change == Availability::ScanMissing ? "1" : "0") + ")";
     }
-    constexpr qsizetype chunkSize = 500;
+    constexpr std::size_t chunkSize = 500;
     int changed = 0;
-    SqlUtil::SavepointQt transaction(m_db, &m_lastError);
+    SqlUtil::Savepoint transaction(m_db, &m_lastError);
     if (!transaction.active()) return -1;
-    for (qsizetype start = 0; start < paths.size(); start += chunkSize) {
+    for (std::size_t start = 0; start < paths.size(); start += chunkSize) {
         const auto count = std::min(chunkSize, paths.size() - start);
         auto stmt = SqlUtil::prepare(
             m_db,
-            QStringLiteral("UPDATE playlist_items SET %1, modified_at = ? WHERE %2 AND track_path IN (%3)")
-                .arg(update, predicate, SqlUtil::sqlPlaceholdersQt(count)),
+            "UPDATE playlist_items SET " + update + ", modified_at = ? WHERE " + predicate
+                + " AND track_path IN (" + SqlUtil::sqlPlaceholders(count) + ")",
             &m_lastError);
         if (!stmt) return -1;
         stmt->bind(1, nowSecs());
-        for (qsizetype i = 0; i < count; ++i) {
-            SqlUtil::bindText(*stmt, static_cast<int>(i) + 2, paths.at(start + i));
+        for (std::size_t i = 0; i < count; ++i) {
+            SqlUtil::bindText(*stmt, static_cast<int>(i) + 2, paths[start + i]);
         }
         if (!SqlUtil::execStmt(*stmt, &m_lastError)) return -1;
         changed += m_db.changes();
@@ -783,10 +796,10 @@ int PlaylistDatabase::updateAvailability(const QStringList &paths, Availability 
     return transaction.commit() ? changed : -1;
 }
 
-bool PlaylistDatabase::reorderItems(qint64 playlistId, const QVector<qint64> &orderedItemIds)
+bool PlaylistDatabase::reorderItems(std::int64_t playlistId, const std::vector<std::int64_t> &orderedItemIds)
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::reorderItems");
-    SqlUtil::SavepointQt transaction(m_db, &m_lastError);
+    SqlUtil::Savepoint transaction(m_db, &m_lastError);
     if (!transaction.active()) return false;
     {
         auto stmt = SqlUtil::prepare(
@@ -795,7 +808,7 @@ bool PlaylistDatabase::reorderItems(qint64 playlistId, const QVector<qint64> &or
             &m_lastError);
         if (!stmt) return false;
         int ordinal = 0;
-        for (const qint64 itemId : orderedItemIds) {
+        for (const std::int64_t itemId : orderedItemIds) {
             stmt->resetAndClear();
             stmt->bind(1, ordinal++);
             stmt->bind(2, itemId);

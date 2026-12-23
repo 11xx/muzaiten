@@ -6,11 +6,13 @@
 #include <QString>
 #include <QVariant>
 #include <QVariantList>
+#include <QVector>
 
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace muzaiten::test {
 
@@ -26,6 +28,8 @@ QVariant toSpyVariant(const T &value)
         return QVariant::fromValue(QString::fromUtf8(value.data(), static_cast<qsizetype>(value.size())));
     } else if constexpr (std::is_same_v<Decayed, std::string_view>) {
         return QVariant::fromValue(QString::fromUtf8(value.data(), static_cast<qsizetype>(value.size())));
+    } else if constexpr (std::is_same_v<Decayed, std::vector<int>>) {
+        return QVariant::fromValue(QVector<int>(value.begin(), value.end()));
     } else {
         return QVariant::fromValue(value);
     }

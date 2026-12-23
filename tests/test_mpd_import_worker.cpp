@@ -1,7 +1,7 @@
 #include "MpdLoopbackFixture.h"
 #include "StoreFixtureFile.h"
 #include "db/Database.h"
-#include "db/SqlUtilQt.h"
+#include "TestSqlUtilQt.h"
 #include "mpd/MpdImportWorker.h"
 
 #include <QElapsedTimer>
@@ -79,8 +79,8 @@ void MpdImportWorkerTest::importWaitsForAnotherLibraryWriter()
     QTemporaryDir dir;
     const QString path = dir.filePath(QStringLiteral("library.sqlite"));
     {
-        Database setup(QStringLiteral("mpd-import-setup"));
-        QVERIFY2(setup.open(path), qPrintable(setup.lastError()));
+        Database setup("mpd-import-setup");
+        QVERIFY2(setup.open(path.toStdString()), setup.lastError().c_str());
     }
     quint16 port = 0;
     const int serverFd = makeLoopbackServer(&port);
@@ -131,10 +131,10 @@ void MpdImportWorkerTest::importWaitsForAnotherLibraryWriter()
         ::close(clientFd);
     });
 
-    MpdImportWorker worker(StoreFixtureFile::at(path), QStringLiteral("/etc/mpd.conf"), QStringLiteral("/music"),
-                           QStringLiteral("127.0.0.1"), port, 3000);
-    QVector<std::pair<int, QString>> finished;
-    auto finConn = worker.finished.connectScoped([&](int count, QString err) {
+    MpdImportWorker worker(StoreFixtureFile::at(path), "/etc/mpd.conf", "/music",
+                           "127.0.0.1", port, 3000);
+    QVector<std::pair<int, std::string>> finished;
+    auto finConn = worker.finished.connectScoped([&](int count, std::string err) {
         finished.push_back({count, std::move(err)});
     });
     worker.run();
@@ -143,12 +143,12 @@ void MpdImportWorkerTest::importWaitsForAnotherLibraryWriter()
 
     QVERIFY2(holderError.isEmpty(), qPrintable(holderError));
     QCOMPARE(finished.count(), 1);
-    QCOMPARE(finished.first().second, QString());
+    QCOMPARE(finished.first().second, std::string());
     QCOMPARE(finished.first().first, kTracks);
-    Database check(QStringLiteral("mpd-import-check"));
-    QVERIFY(check.open(path));
+    Database check("mpd-import-check");
+    QVERIFY(check.open(path.toStdString()));
     QCOMPARE(check.mpdTrackCount(check.mpdSourceId()), kTracks);
-    QCOMPARE(check.setting(QStringLiteral("holder")), QStringLiteral("kept"));
+    QCOMPARE(check.setting("holder"), std::string("kept"));
 }
 
 // A fully staged batch leaves the old catalogue searchable and releases the
@@ -158,10 +158,10 @@ void MpdImportWorkerTest::legacyEditWhileReplacementIsStaged()
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
     const auto path = dir.filePath(QStringLiteral("library.sqlite"));
-    Database library(QStringLiteral("mpd-stage-check"));
-    QVERIFY(library.open(path));
-    const auto source = library.upsertMediaSource(QStringLiteral("mpd"), QStringLiteral("local"), {}, {});
-    const auto other = library.upsertMediaSource(QStringLiteral("mpd"), QStringLiteral("other"), {}, {});
+    Database library("mpd-stage-check");
+    QVERIFY(library.open(path.toStdString()));
+    const auto source = library.upsertMediaSource("mpd", "local", {}, {});
+    const auto other = library.upsertMediaSource("mpd", "other", {}, {});
     QVERIFY(source > 0 && other > 0 && source != other);
     MpdTrack old;
     old.uri = "original.flac";
@@ -173,16 +173,16 @@ void MpdImportWorkerTest::legacyEditWhileReplacementIsStaged()
 
     MpdLoopbackFixture fixture;
     QVERIFY(fixture.listen());
-    auto worker = std::make_unique<MpdImportWorker>(StoreFixtureFile::at(path), QStringLiteral("private.conf"),
-        dir.path(), QStringLiteral("127.0.0.1"), fixture.port(), 3000);
+    auto worker = std::make_unique<MpdImportWorker>(StoreFixtureFile::at(path), "private.conf",
+        dir.path().toStdString(), "127.0.0.1", fixture.port(), 3000);
     std::mutex spyMutex;
     int progressCount = 0;
-    QVector<std::pair<int, QString>> finished;
+    QVector<std::pair<int, std::string>> finished;
     auto progConn = worker->progress.connectScoped([&](int, int) {
         std::lock_guard lock(spyMutex);
         ++progressCount;
     });
-    auto finConn = worker->finished.connectScoped([&](int imported, QString err) {
+    auto finConn = worker->finished.connectScoped([&](int imported, std::string err) {
         std::lock_guard lock(spyMutex);
         finished.push_back({imported, std::move(err)});
     });
@@ -197,12 +197,12 @@ void MpdImportWorkerTest::legacyEditWhileReplacementIsStaged()
     QTRY_VERIFY_WITH_TIMEOUT(([&] { std::lock_guard lock(spyMutex); return progressCount > 0; }()), 3000);
     QCOMPARE(library.mpdTrackCount(source), 1);
     QCOMPARE(library.searchContentState().revision, startRevision);
-    QCOMPARE(library.mpdTracksForArtist(QStringLiteral("Staged artist"), dir.path()).size(), 0);
+    QCOMPARE(library.mpdTracksForArtist("Staged artist", dir.path().toStdString()).size(), std::size_t{0});
 
     QElapsedTimer edit;
     edit.start();
-    const auto editedPath = dir.filePath(QStringLiteral("unrelated.flac"));
-    QVERIFY2(library.setTrackFlag(editedPath, Database::TrackFlag::NeverRadio, true), qPrintable(library.lastError()));
+    const std::string editedPath = dir.filePath(QStringLiteral("unrelated.flac")).toStdString();
+    QVERIFY2(library.setTrackFlag(editedPath, Database::TrackFlag::NeverRadio, true), library.lastError().c_str());
     QVERIFY(library.trackFlag(editedPath, Database::TrackFlag::NeverRadio));
     const auto editMs = edit.elapsed();
     QVERIFY(editMs < 1000);
@@ -211,11 +211,11 @@ void MpdImportWorkerTest::legacyEditWhileReplacementIsStaged()
         QStringLiteral("remaining")) + "OK\n");
     QTRY_COMPARE_WITH_TIMEOUT(([&] { std::lock_guard lock(spyMutex); return finished.size(); }()), 1, 3000);
     thread.join();
-    QCOMPARE(finished.front().second, QString());
+    QCOMPARE(finished.front().second, std::string());
     QCOMPARE(finished.front().first, count);
     QCOMPARE(library.mpdTrackCount(source), count);
     QCOMPARE(library.mpdTrackCount(other), 1);
-    QCOMPARE(library.mpdTracksForArtist(QStringLiteral("Original artist"), dir.path()).size(), 1);
+    QCOMPARE(library.mpdTracksForArtist("Original artist", dir.path().toStdString()).size(), std::size_t{1});
     QVERIFY(library.trackFlag(editedPath, Database::TrackFlag::NeverRadio));
     QVERIFY(library.searchContentState().revision > startRevision);
     qInfo() << "Legacy MPD" << count << "rows, edit ms" << editMs << "import ms" << elapsed.elapsed()

@@ -127,7 +127,8 @@ QString probePathReason(const QString &path,
                         const std::optional<std::vector<std::string>> &enabledRoots,
                         const RootAvailabilityFn &isRootAvailable)
 {
-    if (path.isEmpty() || TrackJson::publicPath(path) != path || isExtensionMedia(path)) {
+    const std::string pathStd = path.toStdString();
+    if (pathStd.empty() || TrackJson::publicPath(pathStd) != pathStd || isExtensionMedia(pathStd)) {
         return {};
     }
     std::error_code ec;

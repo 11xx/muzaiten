@@ -72,7 +72,8 @@ RowRef PlayerClient::rowRef(int row) const
     const auto &queue = m_client.snapshot().queue;
     if (row < 0 || row >= queue.tracks.size()) return {queue.revision, row, {}, {}, m_client.environment().storeGeneration};
     const auto &track = queue.tracks.at(row);
-    return {queue.revision, row, track.path, track.queueOccurrenceId, m_client.environment().storeGeneration};
+    return {queue.revision, row, QString::fromStdString(track.path),
+            QString::fromStdString(track.queueOccurrenceId), m_client.environment().storeGeneration};
 }
 void PlayerClient::playAt(int row, bool notify, bool paused, bool jump, bool user)
 { playAt(rowRef(row), notify, paused, jump, user); }
@@ -159,9 +160,9 @@ void PlayerClient::moveRows(const QVector<int> &rows, int destination)
         while (anchorIdx >= 0 && movedSet.contains(anchorIdx)) {
             --anchorIdx;
         }
-        if (anchorIdx >= 0 && !queue.tracks.at(anchorIdx).queueOccurrenceId.isEmpty()) {
+        if (anchorIdx >= 0 && !queue.tracks.at(anchorIdx).queueOccurrenceId.empty()) {
             command.moveTargetKind = CoreCommand::MoveTargetKind::AfterOccurrence;
-            command.afterOccurrenceId = queue.tracks.at(anchorIdx).queueOccurrenceId;
+            command.afterOccurrenceId = QString::fromStdString(queue.tracks.at(anchorIdx).queueOccurrenceId);
         } else if (anchorIdx < 0) {
             command.moveTargetKind = CoreCommand::MoveTargetKind::BeforeStart;
         }
@@ -293,7 +294,7 @@ void PlayerClient::resolveDsdTakeover(bool accepted)
 void PlayerClient::setPendingDsdResumePosition(qint64 position) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::SetPendingDsdResumePosition, .number = position}); }
 
 CoreClient::CoreClient(RuntimeHost &host)
-    : CoreClient(host, PlayerCore::defaultActorId())
+    : CoreClient(host, QString::fromStdString(PlayerCore::defaultActorId()))
 {
 }
 
@@ -301,7 +302,7 @@ CoreClient::CoreClient(RuntimeHost &host, QString actorId)
     : m_loop(&muzaiten::native::EventLoop::requireCurrent())
     , m_host(&host)
     , m_hostAlive(host.aliveToken())
-    , m_actorId(actorId.isEmpty() ? PlayerCore::defaultActorId() : std::move(actorId))
+    , m_actorId(actorId.isEmpty() ? QString::fromStdString(PlayerCore::defaultActorId()) : std::move(actorId))
     , m_player(std::make_unique<PlayerClient>(*this))
     , m_backend(std::make_unique<BackendClient>(*this))
 {
@@ -446,7 +447,7 @@ CommandAdmission CoreClient::submit(CoreCommand command)
     if (!hasHost()) {
         const quint64 cmdId = command.envelope.commandId != 0 ? command.envelope.commandId : request;
         return {CommandAdmission::Status::Refused, request, cmdId, 0, 0, command.envelope.actorId, {},
-                {QStringLiteral("runtime_gone"), QStringLiteral("Runtime is unavailable")}, false};
+                {"runtime_gone", "Runtime is unavailable"}, false};
     }
     return m_host->admitCommand(request, std::move(command));
 }
@@ -508,7 +509,7 @@ Async::RequestId CoreClient::post(CoreCommand command)
     const auto request = ++m_nextRequest;
     if (hasHost()) m_host->enqueue(request, std::move(command));
     else muzaiten::native::postGuarded(*m_loop, m_alive.token(), [this, request] {
-        commandFinished({request, 0, Async::Status::Canceled, {QStringLiteral("runtime_gone"), QStringLiteral("Runtime is unavailable")}});
+        commandFinished({request, 0, Async::Status::Canceled, {"runtime_gone", "Runtime is unavailable"}});
     });
     return request;
 }
@@ -522,7 +523,7 @@ Async::RequestId CoreClient::query(muzaiten::native::AliveToken context, std::fu
     else {
         muzaiten::native::postGuarded(*m_loop, receiver, [done = std::move(done), request] {
             if (done) done({request, 0, Async::Status::Canceled, {},
-                {QStringLiteral("runtime_gone"), QStringLiteral("Runtime is unavailable")}});
+                {"runtime_gone", "Runtime is unavailable"}});
         });
     }
     return request;
@@ -548,7 +549,7 @@ void CoreClient::sendCatalogue(QString route, quint64 serial, std::function<void
     }, [this, route, serial](Async::Result<bool> result) {
         if (result.ok() && *result.value) return;
         catalogueUpdated({route, serial, {0, 0, Async::Status::Failed, {},
-            {QStringLiteral("extension_unavailable"), {}}}});
+            {"extension_unavailable", {}}}});
     });
 }
 void CoreClient::importPortable(muzaiten::native::AliveToken context, muzaiten::domain::ImportPortable command,
@@ -630,7 +631,7 @@ void CoreClient::editGenreSettings(muzaiten::native::AliveToken context, muzaite
         });
         return muzaiten::native::Json::object();
     }, [finish](Async::Result<muzaiten::native::Json> result) {
-        if (!result.ok()) finish(result.error.message);
+        if (!result.ok()) finish(QString::fromStdString(result.error.message));
     });
 }
 
@@ -690,7 +691,7 @@ void CoreClient::updateLibraryRoots(LibraryWriter &writer, QVector<ScanRoot> exi
             if ((ui.isEmpty() || ui.alive()) && uiDone) {
                 Async::Result<bool> canceled;
                 canceled.status = Async::Status::Canceled;
-                canceled.error = {QStringLiteral("writer_gone"), QStringLiteral("Library writer is unavailable")};
+                canceled.error = {"writer_gone", "Library writer is unavailable"};
                 uiDone(std::move(canceled));
             }
             return;
@@ -701,13 +702,13 @@ void CoreClient::updateLibraryRoots(LibraryWriter &writer, QVector<ScanRoot> exi
                     const bool present = std::ranges::any_of(updated,
                         [&root](const auto &candidate) { return candidate.id == root.id; });
                     if (!present && !stores.library.removeScanRoot(root.id)) {
-                        error = stores.library.lastError();
+                        error = QString::fromStdString(stores.library.lastError());
                         return false;
                     }
                 }
                 for (const auto &root : updated) {
                     if (!stores.library.saveScanRoot(root)) {
-                        error = stores.library.lastError();
+                        error = QString::fromStdString(stores.library.lastError());
                         return false;
                     }
                 }
@@ -729,7 +730,7 @@ void CoreClient::updateLibraryRoots(LibraryWriter &writer, QVector<ScanRoot> exi
             if ((ui.isEmpty() || ui.alive()) && uiDone) {
                 Async::Result<bool> canceled;
                 canceled.status = Async::Status::Canceled;
-                canceled.error = {QStringLiteral("runtime_gone"), QStringLiteral("Runtime is unavailable")};
+                canceled.error = {"runtime_gone", "Runtime is unavailable"};
                 uiDone(std::move(canceled));
             }
             return;
@@ -760,7 +761,7 @@ void CoreClient::editContentGroupPin(muzaiten::native::AliveToken context, qint6
                 outcome.status = Async::Status::Ok;
                 outcome.value = true;
             } else {
-                outcome.error = Async::errorFromCore(result.error(), QStringLiteral("content_group_pin"));
+                outcome.error = Async::errorFromCore(result.error(), "content_group_pin");
                 outcome.status = outcome.error.kind == Async::ErrorKind::Cancelled
                     ? Async::Status::Canceled : Async::Status::Failed;
             }
@@ -774,7 +775,7 @@ void CoreClient::editContentGroupPin(muzaiten::native::AliveToken context, qint6
             outcome.revision = result.revision;
             outcome.status = result.status;
             outcome.error = result.error.kind == Async::ErrorKind::None
-                ? Async::classifyStorageMessage(result.error.message, QStringLiteral("content_group_pin"))
+                ? Async::classifyStorageMessage(result.error.message, "content_group_pin")
                 : std::move(result.error);
             finish(std::move(outcome));
         }
@@ -799,7 +800,7 @@ void CoreClient::readPair(
         m_host->enqueueReadPair(!context.isEmpty() ? std::move(context) : m_alive.token(), std::move(scan), std::move(done));
     } else if (done) {
         done({0, 0, Async::Status::Canceled, std::nullopt,
-              {QStringLiteral("runtime_gone"), QStringLiteral("Runtime is unavailable"),
+              {"runtime_gone", "Runtime is unavailable",
                Async::ErrorKind::Cancelled}});
     }
 }
@@ -835,8 +836,8 @@ void CoreClient::admitLocalFiles(muzaiten::native::AliveToken context, QStringLi
         return muzaiten::native::Json::object();
     }, [finish](Async::Result<muzaiten::native::Json> result) {
         if (!result.ok()) {
-            finish({{}, result.error.message.isEmpty()
-                ? QStringLiteral("Runtime is unavailable") : result.error.message});
+            finish({{}, result.error.message.empty()
+                ? QStringLiteral("Runtime is unavailable") : QString::fromStdString(result.error.message)});
         }
     });
 }
@@ -873,8 +874,8 @@ void CoreClient::admitExtensionTracks(muzaiten::native::AliveToken context, QVec
         return muzaiten::native::Json::object();
     }, [finish](Async::Result<muzaiten::native::Json> result) {
         if (!result.ok()) {
-            finish({{}, result.error.message.isEmpty()
-                ? QStringLiteral("Runtime is unavailable") : result.error.message});
+            finish({{}, result.error.message.empty()
+                ? QStringLiteral("Runtime is unavailable") : QString::fromStdString(result.error.message)});
         }
     });
 }
@@ -958,9 +959,9 @@ void CoreClient::submitDirectCatalogueAction(muzaiten::native::AliveToken contex
         return muzaiten::native::Json::object();
     }, [finish](Async::Result<muzaiten::native::Json> result) {
         if (!result.ok()) {
-            const QString msg = result.error.message.isEmpty()
-                ? QStringLiteral("Runtime is unavailable.") : result.error.message;
-            finish(muzaiten::native::Json{{"error", msg.toStdString()}});
+            const std::string msg = result.error.message.empty()
+                ? std::string("Runtime is unavailable.") : result.error.message;
+            finish(muzaiten::native::Json{{"error", msg}});
         }
     });
 }
@@ -985,8 +986,8 @@ void CoreClient::approveExtensionUpdate(muzaiten::native::AliveToken context, QS
         return muzaiten::native::Json::object();
     }, [finish](Async::Result<muzaiten::native::Json> result) {
         if (!result.ok()) {
-            finish(false, result.error.message.isEmpty()
-                ? QStringLiteral("Runtime is unavailable.") : result.error.message);
+            finish(false, result.error.message.empty()
+                ? QStringLiteral("Runtime is unavailable.") : QString::fromStdString(result.error.message));
         }
     });
 }
@@ -1008,7 +1009,7 @@ void CoreClient::listExtensionAccounts(muzaiten::native::AliveToken context, QSt
         if (auto *host = core.extensionHost())
             host->listAccounts(id, finish);
         else
-            finish({0, 0, Async::Status::Failed, {}, {QStringLiteral("extension_unavailable"), QStringLiteral("Extension host is unavailable")}});
+            finish({0, 0, Async::Status::Failed, {}, {"extension_unavailable", "Extension host is unavailable"}});
         return muzaiten::native::Json::object();
     }, [finish](Async::Result<muzaiten::native::Json> result) {
         if (!result.ok()) {
@@ -1034,7 +1035,7 @@ void CoreClient::switchExtensionAccount(muzaiten::native::AliveToken context, QS
         if (auto *host = core.extensionHost())
             host->switchAccount(id, accountId, label, handle, finish);
         else
-            finish({0, 0, Async::Status::Failed, {}, {QStringLiteral("extension_unavailable"), QStringLiteral("Extension host is unavailable")}});
+            finish({0, 0, Async::Status::Failed, {}, {"extension_unavailable", "Extension host is unavailable"}});
         return muzaiten::native::Json::object();
     }, [finish](Async::Result<muzaiten::native::Json> result) {
         if (!result.ok()) finish(result);
@@ -1061,7 +1062,7 @@ void CoreClient::acceptSnapshot(PlayerSnapshot snapshot)
     if (old.currentIndexSerial != current.currentIndexSerial)
         m_player->currentIndexChanged(current.queue.currentIndex, current.userInitiated);
     if (old.currentTrackSerial != current.currentTrackSerial) {
-        if (current.currentTrack.path.isEmpty()) m_player->playbackCleared();
+        if (current.currentTrack.path.empty()) m_player->playbackCleared();
         else m_player->currentTrackChanged(current.currentTrack, current.notifyScrobbler);
     } else if (old.currentTrackUpdateSerial != current.currentTrackUpdateSerial
                || old.unverifiedRendition != current.unverifiedRendition) {
@@ -1091,7 +1092,7 @@ void CoreClient::acceptSnapshot(PlayerSnapshot snapshot)
     if (old.technicalInfo != current.technicalInfo) m_backend->technicalInfoChanged(current.technicalInfo);
     if (!(old.output == current.output)) m_backend->outputStatusChanged();
     if (old.takeoverRequestId != current.takeoverRequestId && current.pendingDsdTakeover)
-        m_player->dsdTakeoverRequested(current.pendingDsdTakeover->track, current.pendingDsdTakeover->device);
+        m_player->dsdTakeoverRequested(current.pendingDsdTakeover->track, QString::fromStdString(current.pendingDsdTakeover->device));
     if (old.playbackArtwork != current.playbackArtwork) playbackArtworkChanged();
     snapshotChanged(current);
 }
@@ -1099,8 +1100,8 @@ void CoreClient::acceptSnapshot(PlayerSnapshot snapshot)
 ScrobbleDestinationSet CoreClient::scrobbleDestinations() const
 {
     const auto settings = m_environment.scrobbleSettings ? m_environment.scrobbleSettings : m_environment.librarySettings;
-    return ScrobbleDestinationConfig::load([settings](const QString &key) {
-        return settings ? settings->setting(key) : QString();
+    return ScrobbleDestinationConfig::load([settings](const std::string &key) {
+        return settings ? settings->setting(key) : std::string();
     });
 }
 
@@ -1115,7 +1116,7 @@ QString CoreClient::retainedLastFmApplicationSetting(const QString &key) const
     }
     if (m_environment.scrobbleSettings && m_environment.librarySettings
         && m_environment.scrobbleSettings != m_environment.librarySettings) {
-        return m_environment.librarySettings->setting(key).trimmed();
+        return QString::fromStdString(m_environment.librarySettings->setting(key.toStdString())).trimmed();
     }
     return {};
 }
@@ -1146,7 +1147,7 @@ QString CoreClient::scrobbleApplicationSetting(const QString &key) const
         return {};
     }
     const auto operational = m_environment.scrobbleSettings ? m_environment.scrobbleSettings : m_environment.librarySettings;
-    const QString configured = operational ? operational->setting(key) : QString();
+    const QString configured = operational ? QString::fromStdString(operational->setting(key.toStdString())) : QString();
     if (!configured.isEmpty()) return configured;
     return retainedLastFmApplicationSetting(key);
 }
@@ -1165,7 +1166,7 @@ QPair<QString, QString> CoreClient::lastFmApplicationCredentials() const
 void CoreClient::removeScrobbleDestination(const QString &id, LibraryWriter &writer)
 {
     using Stage = ScrobbleRemovalStatus::Stage;
-    if (!ScrobbleDestinationConfig::isCustomId(id)) return;
+    if (!ScrobbleDestinationConfig::isCustomId(id.toStdString())) return;
     const auto pending = m_scrobbleRemovals.constFind(id);
     if (pending != m_scrobbleRemovals.cend() && pending->stage == Stage::Removing) return;
     acceptScrobbleRemoval(id, {Stage::Removing});

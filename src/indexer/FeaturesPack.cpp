@@ -1,7 +1,7 @@
 #include "indexer/FeaturesPack.h"
 
 #include "app/StoreGeneration.h"
-#include "db/SqlUtilQt.h"
+#include "db/SqlUtil.h"
 #include "features/FeatureStoreLock.h"
 #include "fs/FilePublish.h"
 #include "indexer/DspVersion.h"
@@ -287,9 +287,9 @@ public:
         opts.foreignKeys = false;
         opts.synchronousNormal = false;
         opts.busyTimeoutMs = 5000;
-        auto opened = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(m_path), opts);
+        auto opened = muzaiten::native::SqliteDb::open(std::filesystem::path(toStdString(m_path)), opts);
         if (!opened) {
-            fail(4, QStringLiteral("Could not open feature store: %1").arg(SqlUtil::fromUtf8(opened.error())));
+            fail(4, QStringLiteral("Could not open feature store: %1").arg(toQString(opened.error())));
         }
         db = std::move(*opened);
     }
@@ -301,7 +301,7 @@ muzaiten::native::SqliteStmt prepareOrFail(const muzaiten::native::SqliteDb &db,
 {
     auto stmt = db.prepare(sql);
     if (!stmt) {
-        fail(4, QStringLiteral("Feature pack SQL failed: %1").arg(SqlUtil::fromUtf8(stmt.error())));
+        fail(4, QStringLiteral("Feature pack SQL failed: %1").arg(toQString(stmt.error())));
     }
     return std::move(*stmt);
 }
@@ -310,7 +310,7 @@ bool stepOrFail(muzaiten::native::SqliteStmt &stmt)
 {
     auto row = stmt.step();
     if (!row) {
-        fail(4, QStringLiteral("Feature pack SQL failed: %1").arg(SqlUtil::fromUtf8(row.error())));
+        fail(4, QStringLiteral("Feature pack SQL failed: %1").arg(toQString(row.error())));
     }
     return *row;
 }
@@ -318,7 +318,7 @@ bool stepOrFail(muzaiten::native::SqliteStmt &stmt)
 void execOrFail(muzaiten::native::SqliteStmt &stmt)
 {
     if (auto res = stmt.exec(); !res) {
-        fail(4, QStringLiteral("Feature pack SQL failed: %1").arg(SqlUtil::fromUtf8(res.error())));
+        fail(4, QStringLiteral("Feature pack SQL failed: %1").arg(toQString(res.error())));
     }
 }
 
@@ -367,7 +367,7 @@ std::vector<Group> loadGroups(const muzaiten::native::SqliteDb &db)
             Json scalar = nullptr;
             if (!query.columnIsNull(col)) {
                 bool ok = false;
-                const double number = SqlUtil::columnString(query, col).toDouble(&ok);
+                const double number = toQString(SqlUtil::columnString(query, col)).toDouble(&ok);
                 if (ok && std::isfinite(number)) {
                     scalar = number;
                 } else {
@@ -570,11 +570,10 @@ muzaiten::native::Json run(QStringList arguments)
     if (!std::filesystem::is_regular_file(std::filesystem::path(toStdString(featuresPath)), ec)) {
         fail(4, QStringLiteral("Feature store is absent; run refresh first."));
     }
-    const QString storePath = FeatureStoreLock::identity(featuresPath);
-    if (storePath.isEmpty()) {
+    const std::string storeStr = FeatureStoreLock::identity(toStdString(featuresPath));
+    if (storeStr.empty()) {
         fail(4, QStringLiteral("Feature store path cannot be resolved."));
     }
-    const std::string storeStr = toStdString(storePath);
     const std::filesystem::path packFs(toStdString(path));
     const std::filesystem::path packParent = packFs.has_parent_path() && !packFs.parent_path().empty()
         ? packFs.parent_path()
@@ -595,7 +594,7 @@ muzaiten::native::Json run(QStringList arguments)
         }
     }
     // Taken on the canonical identity, so every spelling of the store shares one writer lock.
-    FeatureStoreLock::FileLock lock(FeatureStoreLock::lockPath(storePath));
+    FeatureStoreLock::FileLock lock(FeatureStoreLock::lockPath(storeStr));
     if (!lock.tryLock(0)) {
         fail(5, QStringLiteral("Feature store is busy."));
     }

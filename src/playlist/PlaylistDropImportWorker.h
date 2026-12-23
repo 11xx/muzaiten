@@ -6,13 +6,13 @@
 #include "playlist/PlaylistImport.h"
 #include "search/SearchIndex.h"
 
-#include <QSet>
-#include <QString>
-#include <QVector>
-
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <unordered_set>
+#include <vector>
 
 class Database;
 class PlaylistDatabase;
@@ -30,29 +30,29 @@ public:
 
     // Thread-safe: asks the run loop to stop filling just this playlist (and
     // skip it if it hasn't started yet), leaving the rest of the batch running.
-    void skipPlaylist(qint64 playlistId);
+    void skipPlaylist(std::int64_t playlistId);
 
-    void runFiles(QStringList paths);
+    void runFiles(std::vector<std::string> paths);
 
     [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
 
-    muzaiten::native::Signal<QVector<Playlist>> playlistsCreated;
-    muzaiten::native::Signal<qint64, QVector<PlaylistItem>> itemsCommitted;
-    muzaiten::native::Signal<qint64> playlistFinished;
+    muzaiten::native::Signal<std::vector<Playlist>> playlistsCreated;
+    muzaiten::native::Signal<std::int64_t, std::vector<PlaylistItem>> itemsCommitted;
+    muzaiten::native::Signal<std::int64_t> playlistFinished;
     muzaiten::native::Signal<bool> finished;
-    muzaiten::native::Signal<QString> error;
+    muzaiten::native::Signal<std::string> error;
 
 private:
     struct Job {
-        qint64 playlistId;
-        QVector<PlaylistImport::ImportEntry> entries;
+        std::int64_t playlistId;
+        std::vector<PlaylistImport::ImportEntry> entries;
     };
 
-    void run(const QVector<Job> &jobs);
+    void run(const std::vector<Job> &jobs);
     bool ensureIndex();
-    bool isSkipped(qint64 playlistId);
+    bool isSkipped(std::int64_t playlistId);
     bool ensurePlaylists();
-    bool commitBatch(qint64 playlistId, QVector<PlaylistItem> &items);
+    bool commitBatch(std::int64_t playlistId, std::vector<PlaylistItem> &items);
 
     StoreFile m_dbPath;
     Search::SearchIndex m_index;
@@ -62,6 +62,6 @@ private:
     PlaylistDatabase *m_playlists = nullptr;
     std::shared_ptr<std::atomic_bool> m_stop = std::make_shared<std::atomic_bool>(false);
     std::mutex m_skipMutex;
-    QSet<qint64> m_skip;  // playlists to stop filling individually
+    std::unordered_set<std::int64_t> m_skip;  // playlists to stop filling individually
     muzaiten::native::AliveGuard m_alive;
 };

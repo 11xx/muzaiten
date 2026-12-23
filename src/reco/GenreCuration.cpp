@@ -2,55 +2,61 @@
 
 #include "core/GenreTags.h"
 #include "db/Database.h"
+#include "native/Utf8.h"
 #include "reco/SelectedRadioLibrary.h"
-
-#include <QHash>
-#include <QSet>
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 namespace {
 
-bool hasNonAsciiLetter(const QString &s)
+bool hasNonAsciiLetter(std::string_view s)
 {
-    for (const QChar c : s) {
-        if (c.isLetter() && c.unicode() > 127) {
+    std::size_t pos = 0;
+    while (pos < s.size()) {
+        char32_t cp = 0;
+        pos += muzaiten::native::decodeUtf8(s, pos, cp);
+        if (cp > 127 && muzaiten::native::isUnicodeLetter(cp)) {
             return true;
         }
     }
     return false;
 }
 
-QString punctuationFoldKey(const QString &s)
+std::string punctuationFoldKey(std::string_view s)
 {
-    QString out;
+    std::string out;
     out.reserve(s.size());
-    for (const QChar c : s) {
-        const char16_t u = c.unicode();
-        if ((u >= u'a' && u <= u'z') || (u >= u'0' && u <= u'9')) {
-            out.append(c);
+    for (const char ch : s) {
+        if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) {
+            out.push_back(ch);
         }
     }
     return out;
 }
 
-bool looksLikeClassifierToken(const QString &genre)
+bool looksLikeClassifierToken(std::string_view genre)
 {
-    const qsizetype colon = genre.indexOf(u':');
-    if (colon <= 0) {
+    const std::size_t colon = genre.find(':');
+    if (colon == std::string_view::npos || colon == 0) {
         return false;
     }
-    const QStringView prefix = QStringView(genre).left(colon);
-    const QStringView suffix = QStringView(genre).mid(colon + 1);
+    const std::string_view prefix = genre.substr(0, colon);
+    const std::string_view suffix = genre.substr(colon + 1);
 
     // Matches \d+_information:.*
-    constexpr QStringView kInfoSuffix = u"_information";
-    if (prefix.size() > kInfoSuffix.size() && prefix.endsWith(kInfoSuffix)) {
-        const QStringView digits = prefix.left(prefix.size() - kInfoSuffix.size());
-        bool allDigits = !digits.isEmpty();
-        for (const QChar c : digits) {
-            if (!(c >= u'0' && c <= u'9')) {
+    constexpr std::string_view kInfoSuffix = "_information";
+    if (prefix.size() > kInfoSuffix.size() && prefix.ends_with(kInfoSuffix)) {
+        const std::string_view digits = prefix.substr(0, prefix.size() - kInfoSuffix.size());
+        bool allDigits = !digits.empty();
+        for (const char c : digits) {
+            if (!(c >= '0' && c <= '9')) {
                 allDigits = false;
                 break;
             }
@@ -61,36 +67,46 @@ bool looksLikeClassifierToken(const QString &genre)
     }
 
     // Matches [a-z0-9_.-]{1,32}:[^\s].* (which also covers [a-z]{1,4}:[^\s].*)
-    if (prefix.size() <= 32 && !suffix.isEmpty() && !suffix.front().isSpace()) {
-        for (const QChar c : prefix) {
-            const char16_t u = c.unicode();
-            const bool ok = (u >= u'a' && u <= u'z')
-                || (u >= u'0' && u <= u'9')
-                || u == u'_' || u == u'.' || u == u'-';
-            if (!ok) {
-                return false;
+    if (prefix.size() <= 32 && !suffix.empty()) {
+        char32_t firstSuffixCp = 0;
+        (void)muzaiten::native::decodeUtf8(suffix, 0, firstSuffixCp);
+        if (!muzaiten::native::isUnicodeSpace(firstSuffixCp)) {
+            for (const char c : prefix) {
+                const bool ok = (c >= 'a' && c <= 'z')
+                    || (c >= '0' && c <= '9')
+                    || c == '_' || c == '.' || c == '-';
+                if (!ok) {
+                    return false;
+                }
             }
+            return true;
         }
-        return true;
     }
     return false;
+}
+
+int compareCaseInsensitive(std::string_view a, std::string_view b)
+{
+    const std::string la = muzaiten::native::toLowerUnicode(a);
+    const std::string lb = muzaiten::native::toLowerUnicode(b);
+    return la.compare(lb);
 }
 
 } // namespace
 
 namespace GenreCuration {
 
-AliasValidation validateAlias(const QString &alias, const QString &canonical)
+AliasValidation validateAlias(const std::string &alias, const std::string &canonical)
 {
     AliasValidation result;
-    result.aliasFolded = QString::fromStdString(GenreTags::folded(alias.toStdString()));
-    result.canonicalFolded = QString::fromStdString(GenreTags::folded(canonical.toStdString()));
-    if (result.aliasFolded.isEmpty()) {
-        result.error = QStringLiteral("Genre alias needs a non-empty alias");
-    } else if (result.canonicalFolded.isEmpty()) {
-        result.error = QStringLiteral("Genre alias needs a non-empty canonical genre");
+    result.aliasFolded = GenreTags::folded(alias);
+    result.canonicalFolded = GenreTags::folded(canonical);
+    if (result.aliasFolded.empty()) {
+        result.error = "Genre alias needs a non-empty alias";
+    } else if (result.canonicalFolded.empty()) {
+        result.error = "Genre alias needs a non-empty canonical genre";
     } else if (result.aliasFolded == result.canonicalFolded) {
-        result.error = QStringLiteral("Genre alias must point at a different canonical genre");
+        result.error = "Genre alias must point at a different canonical genre";
     }
     return result;
 }
@@ -98,38 +114,28 @@ AliasValidation validateAlias(const QString &alias, const QString &canonical)
 muzaiten::domain::GenreSettings legacySettings(const Database &db)
 {
     muzaiten::domain::GenreSettings out;
-    const auto qAliases = db.genreAliases();
-    out.aliases.reserve(static_cast<std::size_t>(qAliases.size()));
-    for (auto it = qAliases.cbegin(); it != qAliases.cend(); ++it) {
-        out.aliases.emplace(it.key().toStdString(), it.value().toStdString());
-    }
-    const auto qIgnored = db.ignoredRadioGenres();
-    out.ignored.reserve(static_cast<std::size_t>(qIgnored.size()));
-    for (const auto &g : qIgnored) {
-        out.ignored.insert(g.toStdString());
-    }
+    out.aliases = db.genreAliases();
+    out.ignored = db.ignoredRadioGenres();
     return out;
 }
 
-QString editLegacySettings(Database &db, const muzaiten::domain::GenreSettingsEdit &edit, QString &error)
+std::string editLegacySettings(Database &db, const muzaiten::domain::GenreSettingsEdit &edit, std::string &error)
 {
     using namespace muzaiten::domain;
     if (const auto *alias = std::get_if<EditGenreAlias>(&edit)) {
-        const QString aliasQ = QString::fromStdString(alias->alias);
         if ((!alias->previousAlias.empty() && alias->previousAlias != alias->alias
-                && !db.removeGenreAlias(QString::fromStdString(alias->previousAlias)))
-            || !(alias->canonical ? db.setGenreAlias(aliasQ, QString::fromStdString(*alias->canonical))
-                                  : db.removeGenreAlias(aliasQ))) {
+                && !db.removeGenreAlias(alias->previousAlias))
+            || !(alias->canonical ? db.setGenreAlias(alias->alias, *alias->canonical)
+                                  : db.removeGenreAlias(alias->alias))) {
             error = db.lastError();
             return {};
         }
-        return aliasQ;
+        return alias->alias;
     }
     const auto &change = std::get<EditIgnoredRadioGenre>(edit);
     const std::string folded = GenreTags::folded(change.genre);
     const auto settings = legacySettings(db);
-    const std::string canonicalStd = change.resolveAlias ? GenreTags::canonical(folded, settings.aliases) : folded;
-    const QString canonical = QString::fromStdString(canonicalStd);
+    const std::string canonical = change.resolveAlias ? GenreTags::canonical(folded, settings.aliases) : folded;
     if (!db.setRadioGenreIgnored(canonical, change.ignored)) {
         error = db.lastError();
         return {};
@@ -139,123 +145,139 @@ QString editLegacySettings(Database &db, const muzaiten::domain::GenreSettingsEd
 
 namespace {
 
-QVector<ReportRow> report(const muzaiten::domain::GenreSettings &settings, const QHash<QString, int> &counts, int total,
-    const std::function<QStringList(const QString &)> &sampleArtists)
+std::vector<ReportRow> report(
+    const muzaiten::domain::GenreSettings &settings,
+    const std::unordered_map<std::string, int> &counts,
+    int total,
+    const std::function<std::vector<std::string>(const std::string &)> &sampleArtists)
 {
     const auto &[aliases, ignored] = settings;
-    QHash<QString, int> canonicalDf;
-    for (auto it = counts.cbegin(); it != counts.cend(); ++it) {
-        const std::string canonicalStd = GenreTags::canonical(it.key().toStdString(), aliases);
-        const QString canonical = QString::fromStdString(canonicalStd);
-        if (canonical.isEmpty() || GenreTags::isNonGenre(canonicalStd)) {
+    std::unordered_map<std::string, int> canonicalDf;
+    for (const auto &[genre, count] : counts) {
+        const std::string canonical = GenreTags::canonical(genre, aliases);
+        if (canonical.empty() || GenreTags::isNonGenre(canonical)) {
             continue;
         }
-        canonicalDf[canonical] += it.value();
+        canonicalDf[canonical] += count;
     }
 
-    QHash<QString, QStringList> nearDupGroups;
-    for (auto it = counts.cbegin(); it != counts.cend(); ++it) {
-        const QString key = punctuationFoldKey(it.key());
-        if (!key.isEmpty()) {
-            nearDupGroups[key].append(it.key());
+    std::unordered_map<std::string, std::vector<std::string>> nearDupGroups;
+    for (const auto &[genre, count] : counts) {
+        const std::string key = punctuationFoldKey(genre);
+        if (!key.empty()) {
+            nearDupGroups[key].push_back(genre);
         }
     }
-    for (QStringList &group : nearDupGroups) {
-        group.sort(Qt::CaseInsensitive);
+    for (auto &[key, group] : nearDupGroups) {
+        std::sort(group.begin(), group.end(), [](const std::string &a, const std::string &b) {
+            return compareCaseInsensitive(a, b) < 0;
+        });
     }
 
-    QVector<ReportRow> rows;
+    std::vector<ReportRow> rows;
     rows.reserve(counts.size());
-    for (auto it = counts.cbegin(); it != counts.cend(); ++it) {
+    for (const auto &[genre, count] : counts) {
         ReportRow row;
-        row.genre = it.key();
-        row.df = it.value();
-        const std::string canonicalStd = GenreTags::canonical(row.genre.toStdString(), aliases);
-        row.canonical = QString::fromStdString(canonicalStd);
-        const bool stoplisted = GenreTags::isNonGenre(canonicalStd);
-        if (ignored.contains(canonicalStd)) {
-            row.status = QStringLiteral("ignored");
+        row.genre = genre;
+        row.df = count;
+        row.canonical = GenreTags::canonical(row.genre, aliases);
+        const bool stoplisted = GenreTags::isNonGenre(row.canonical);
+        if (ignored.contains(row.canonical)) {
+            row.status = "ignored";
         } else if (stoplisted) {
-            row.status = QStringLiteral("stoplist");
+            row.status = "stoplist";
         } else if (row.canonical != row.genre) {
-            row.status = QStringLiteral("alias");
+            row.status = "alias";
         } else {
-            row.status = QStringLiteral("ok");
+            row.status = "ok";
         }
 
-        const int dfForIdf = stoplisted ? row.df : canonicalDf.value(row.canonical, row.df);
+        int dfForIdf = row.df;
+        if (!stoplisted) {
+            if (const auto it = canonicalDf.find(row.canonical); it != canonicalDf.end()) {
+                dfForIdf = it->second;
+            }
+        }
         row.idf = std::log(std::max(2.0, static_cast<double>(total) / std::max(1, dfForIdf)));
         row.sampleArtists = sampleArtists(row.genre);
 
-        const QString key = punctuationFoldKey(row.genre);
-        const QStringList nearDups = nearDupGroups.value(key);
-        if (nearDups.size() > 1) {
-            for (const QString &other : nearDups) {
+        const std::string key = punctuationFoldKey(row.genre);
+        if (const auto it = nearDupGroups.find(key); it != nearDupGroups.end() && it->second.size() > 1) {
+            for (const std::string &other : it->second) {
                 if (other != row.genre) {
-                    row.flags.append(QStringLiteral("neardup:%1").arg(other));
+                    row.flags.push_back("neardup:" + other);
                     break;
                 }
             }
         }
         if (hasNonAsciiLetter(row.genre)) {
-            row.flags.append(QStringLiteral("nonascii"));
+            row.flags.push_back("nonascii");
         }
-        if (row.genre.contains(QLatin1Char('|')) || row.genre.contains(QLatin1Char(';'))
-            || row.genre.contains(QLatin1Char('/'))) {
-            row.flags.append(QStringLiteral("separator"));
+        if (row.genre.find('|') != std::string::npos || row.genre.find(';') != std::string::npos
+            || row.genre.find('/') != std::string::npos) {
+            row.flags.push_back("separator");
         }
         if (looksLikeClassifierToken(row.genre)) {
-            row.flags.append(QStringLiteral("classifier"));
+            row.flags.push_back("classifier");
         }
 
-        rows.append(std::move(row));
+        rows.push_back(std::move(row));
     }
 
     std::sort(rows.begin(), rows.end(), [](const ReportRow &a, const ReportRow &b) {
         if (a.df != b.df) {
             return a.df > b.df;
         }
-        return QString::compare(a.genre, b.genre, Qt::CaseInsensitive) < 0;
+        return compareCaseInsensitive(a.genre, b.genre) < 0;
     });
     return rows;
 }
 
-}
+} // namespace
 
-QVector<ReportRow> buildReportRows(Database &db, int *taggedTrackTotal)
+std::vector<ReportRow> buildReportRows(Database &db, int *taggedTrackTotal)
 {
     int total = 0;
     const auto counts = db.genreTrackCounts(&total);
     if (taggedTrackTotal) *taggedTrackTotal = total;
-    return report(legacySettings(db), counts, total, [&db](const QString &genre) {
+    return report(legacySettings(db), counts, total, [&db](const std::string &genre) {
         return db.sampleArtistsForGenre(genre, 3);
     });
 }
 
-muzaiten::domain::CoreResult<QVector<ReportRow>> buildReportRows(const muzaiten::domain::CoreStore &core,
-    const Database &library, const muzaiten::domain::GenreSettings &settings, int *taggedTrackTotal)
+muzaiten::domain::CoreResult<std::vector<ReportRow>> buildReportRows(
+    const muzaiten::domain::CoreStore &core,
+    const Database &library,
+    const muzaiten::domain::GenreSettings &settings,
+    int *taggedTrackTotal)
 {
     const auto files = SelectedRadioLibrary::read(core, library);
     if (!files) return std::unexpected(files.error());
     int total = 0;
-    QHash<QString, int> counts;
-    QHash<QString, QSet<QString>> artists;
-    for (const auto &file : *files) {
-        const QSet<QString> genres(file.foldedGenres.begin(), file.foldedGenres.end());
-        if (!genres.isEmpty()) ++total;
+    std::unordered_map<std::string, int> counts;
+    std::unordered_map<std::string, std::unordered_set<std::string>> artists;
+    for (const auto &[path, file] : *files) {
+        const std::unordered_set<std::string> genres(file.foldedGenres.begin(), file.foldedGenres.end());
+        if (!genres.empty()) ++total;
         for (const auto &genre : genres) {
             ++counts[genre];
-            if (!file.track.artistName.isEmpty()) artists[genre].insert(file.track.artistName);
+            if (!file.track.artistName.empty()) artists[genre].insert(file.track.artistName);
         }
     }
     if (taggedTrackTotal) *taggedTrackTotal = total;
-    return report(settings, counts, total, [&](const QString &genre) {
-        auto sample = artists.value(genre).values();
-        std::ranges::sort(sample, [](const QString &left, const QString &right) {
-            const int order = left.compare(right, Qt::CaseInsensitive);
-            return order ? order < 0 : left < right;
+    return report(settings, counts, total, [&](const std::string &genre) {
+        std::vector<std::string> sample;
+        if (const auto it = artists.find(genre); it != artists.end()) {
+            sample.assign(it->second.begin(), it->second.end());
+        }
+        std::ranges::sort(sample, [](const std::string &left, const std::string &right) {
+            const int order = compareCaseInsensitive(left, right);
+            return order != 0 ? order < 0 : left < right;
         });
-        return sample.mid(0, 3);
+        if (sample.size() > 3) {
+            sample.resize(3);
+        }
+        return sample;
     });
 }
 

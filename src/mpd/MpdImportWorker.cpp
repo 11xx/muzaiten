@@ -2,9 +2,8 @@
 
 #include "db/Database.h"
 #include "mpd/MpdClient.h"
-#include "native/Fs.h"
-
 #include "native/Crypto.h"
+#include "native/Fs.h"
 
 #include <cerrno>
 #include <fcntl.h>
@@ -62,12 +61,12 @@ private:
 } // namespace
 
 MpdImportWorker::MpdImportWorker(StoreFile databasePath,
-                                 QString configPath,
-                                 QString musicDirectory,
-                                 QString host,
-                                 quint16 port,
+                                 std::string configPath,
+                                 std::string musicDirectory,
+                                 std::string host,
+                                 std::uint16_t port,
                                  int timeoutMs,
-                                 Writer writer, QString password)
+                                 Writer writer, std::string password)
     : m_databasePath(std::move(databasePath))
     , m_configPath(std::move(configPath))
     , m_musicDirectory(std::move(musicDirectory))
@@ -81,37 +80,37 @@ MpdImportWorker::MpdImportWorker(StoreFile databasePath,
 
 void MpdImportWorker::run()
 {
-    QString error;
+    std::string error;
     const auto fail = [&](int imported = 0) {
         m_aborted = m_cancel->load();
-        finished(m_aborted ? 0 : imported, m_aborted ? QString{} : error);
+        finished(m_aborted ? 0 : imported, m_aborted ? std::string{} : error);
     };
     MpdClient client;
     client.setCancelFlag(m_cancel.get());
     std::string clientError;
-    if (!client.connectToServer(m_host.toStdString(), m_port, m_timeoutMs, &clientError)
-        || !client.authenticate(m_password.toStdString(), m_timeoutMs, &clientError)) {
-        error = QString::fromStdString(clientError);
+    if (!client.connectToServer(m_host, m_port, m_timeoutMs, &clientError)
+        || !client.authenticate(m_password, m_timeoutMs, &clientError)) {
+        error = std::move(clientError);
         fail();
         return;
     }
 
-    Database database(QStringLiteral("mpd-import-%1").arg(QString::fromStdString(muzaiten::native::randomUuidV4())));
+    Database database("mpd-import-" + muzaiten::native::randomUuidV4());
     AdvisoryFileLock importLock;
     auto writer = m_writer;
     if (!writer) {
         const std::filesystem::path lockPath(m_databasePath.path() + ".mpd-import.lock");
         if (!importLock.tryLock(lockPath)) {
-            error = QStringLiteral("Could not reserve the MPD import for this library");
+            error = "Could not reserve the MPD import for this library";
             fail();
             return;
         }
-        if (!database.open(QString::fromStdString(m_databasePath.path()))) {
+        if (!database.open(m_databasePath.path())) {
             error = database.lastError();
             fail();
             return;
         }
-        writer = [&database](MpdCatalogue::Step step, const auto &cancelled, bool &more, QString &failure) {
+        writer = [&database](MpdCatalogue::Step step, const auto &cancelled, bool &more, std::string &failure) {
             if (database.applyMpdImport(step, *cancelled, more)) return true;
             failure = database.lastError();
             return false;
@@ -144,7 +143,7 @@ void MpdImportWorker::run()
         const auto bytes = MpdCatalogue::bytes(track);
         if (bytes > MpdCatalogue::batchBytes
             || static_cast<std::size_t>(imported) > static_cast<std::size_t>(std::numeric_limits<int>::max()) - tracks.size() - 1) {
-            error = QStringLiteral("MPD catalogue exceeds the import size limit");
+            error = "MPD catalogue exceeds the import size limit";
             return false;
         }
         if (batchBytes + bytes > MpdCatalogue::batchBytes && !flush()) return false;
@@ -153,12 +152,12 @@ void MpdImportWorker::run()
         return tracks.size() < MpdCatalogue::batchRows || flush();
     };
     if (!client.streamListAllInfo(receive, &clientError)) {
-        if (error.isEmpty()) error = QString::fromStdString(clientError);
+        if (error.empty()) error = std::move(clientError);
         fail(imported);
         return;
     }
     if (!flush()
-        || !writer(MpdCatalogue::Publish{batchId, "local", m_musicDirectory.toStdString(), m_configPath.toStdString()},
+        || !writer(MpdCatalogue::Publish{batchId, "local", m_musicDirectory, m_configPath},
             m_cancel, more, error)) {
         fail(imported);
         return;

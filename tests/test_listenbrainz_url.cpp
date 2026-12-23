@@ -18,52 +18,52 @@ private slots:
 
 void ListenBrainzUrlTest::appendsVersionSegmentToServerRoot()
 {
-    const auto result = ListenBrainzUrl::normalizeBase(QStringLiteral("https://koito.example"));
+    const auto result = ListenBrainzUrl::normalizeBase("https://koito.example");
     QVERIFY(result.valid);
-    QCOMPARE(result.apiRoot, QStringLiteral("https://koito.example/1"));
+    QCOMPARE(result.apiRoot, std::string("https://koito.example/1"));
 
     // Surrounding whitespace and a trailing slash are noise, not meaning.
-    QCOMPARE(ListenBrainzUrl::normalizeBase(QStringLiteral("  https://koito.example/  ")).apiRoot,
-             QStringLiteral("https://koito.example/1"));
+    QCOMPARE(ListenBrainzUrl::normalizeBase("  https://koito.example/  ").apiRoot,
+             std::string("https://koito.example/1"));
 }
 
 void ListenBrainzUrlTest::absorbsExplicitVersionSegment()
 {
     // Pointing at the server root and at the API root must land on one root, so
     // that the same server entered either way stays a single destination.
-    QCOMPARE(ListenBrainzUrl::normalizeBase(QStringLiteral("https://api.listenbrainz.org/1")).apiRoot,
+    QCOMPARE(ListenBrainzUrl::normalizeBase("https://api.listenbrainz.org/1").apiRoot,
              ListenBrainzUrl::officialApiRoot());
-    QCOMPARE(ListenBrainzUrl::normalizeBase(QStringLiteral("https://api.listenbrainz.org")).apiRoot,
+    QCOMPARE(ListenBrainzUrl::normalizeBase("https://api.listenbrainz.org").apiRoot,
              ListenBrainzUrl::officialApiRoot());
-    QCOMPARE(ListenBrainzUrl::normalizeBase(QStringLiteral("https://api.listenbrainz.org/1/")).apiRoot,
+    QCOMPARE(ListenBrainzUrl::normalizeBase("https://api.listenbrainz.org/1/").apiRoot,
              ListenBrainzUrl::officialApiRoot());
 }
 
 void ListenBrainzUrlTest::preservesPathPrefix()
 {
-    QCOMPARE(ListenBrainzUrl::normalizeBase(QStringLiteral("https://example.test/music")).apiRoot,
-             QStringLiteral("https://example.test/music/1"));
-    QCOMPARE(ListenBrainzUrl::normalizeBase(QStringLiteral("https://example.test/music/1")).apiRoot,
-             QStringLiteral("https://example.test/music/1"));
-    QCOMPARE(ListenBrainzUrl::normalizeBase(QStringLiteral("https://example.test/a/b/c")).apiRoot,
-             QStringLiteral("https://example.test/a/b/c/1"));
+    QCOMPARE(ListenBrainzUrl::normalizeBase("https://example.test/music").apiRoot,
+             std::string("https://example.test/music/1"));
+    QCOMPARE(ListenBrainzUrl::normalizeBase("https://example.test/music/1").apiRoot,
+             std::string("https://example.test/music/1"));
+    QCOMPARE(ListenBrainzUrl::normalizeBase("https://example.test/a/b/c").apiRoot,
+             std::string("https://example.test/a/b/c/1"));
     // Only a trailing version segment is absorbed; one inside the prefix stays.
-    QCOMPARE(ListenBrainzUrl::normalizeBase(QStringLiteral("https://example.test/1/koito")).apiRoot,
-             QStringLiteral("https://example.test/1/koito/1"));
+    QCOMPARE(ListenBrainzUrl::normalizeBase("https://example.test/1/koito").apiRoot,
+             std::string("https://example.test/1/koito/1"));
 }
 
 void ListenBrainzUrlTest::preservesPort()
 {
-    QCOMPARE(ListenBrainzUrl::normalizeBase(QStringLiteral("http://127.0.0.1:4110")).apiRoot,
-             QStringLiteral("http://127.0.0.1:4110/1"));
-    QCOMPARE(ListenBrainzUrl::normalizeBase(QStringLiteral("http://127.0.0.1:4110/koito/1")).apiRoot,
-             QStringLiteral("http://127.0.0.1:4110/koito/1"));
+    QCOMPARE(ListenBrainzUrl::normalizeBase("http://127.0.0.1:4110").apiRoot,
+             std::string("http://127.0.0.1:4110/1"));
+    QCOMPARE(ListenBrainzUrl::normalizeBase("http://127.0.0.1:4110/koito/1").apiRoot,
+             std::string("http://127.0.0.1:4110/koito/1"));
 }
 
 void ListenBrainzUrlTest::lowercasesHost()
 {
-    QCOMPARE(ListenBrainzUrl::normalizeBase(QStringLiteral("https://Koito.EXAMPLE/Music")).apiRoot,
-             QStringLiteral("https://koito.example/Music/1"));
+    QCOMPARE(ListenBrainzUrl::normalizeBase("https://Koito.EXAMPLE/Music").apiRoot,
+             std::string("https://koito.example/Music/1"));
 }
 
 void ListenBrainzUrlTest::rejectsInvalidBases_data()
@@ -88,22 +88,22 @@ void ListenBrainzUrlTest::rejectsInvalidBases()
 {
     QFETCH(QString, input);
 
-    const auto result = ListenBrainzUrl::normalizeBase(input);
+    const auto result = ListenBrainzUrl::normalizeBase(input.toStdString());
     QVERIFY(!result.valid);
-    QVERIFY(result.apiRoot.isEmpty());
-    QVERIFY(!result.error.isEmpty());
+    QVERIFY(result.apiRoot.empty());
+    QVERIFY(!result.error.empty());
 }
 
 void ListenBrainzUrlTest::buildsEndpointsFromApiRoot()
 {
-    const QString root = ListenBrainzUrl::normalizeBase(QStringLiteral("https://example.test/music")).apiRoot;
-    QCOMPARE(ListenBrainzUrl::submitListensUrl(root), QStringLiteral("https://example.test/music/1/submit-listens"));
-    QCOMPARE(ListenBrainzUrl::validateTokenUrl(root), QStringLiteral("https://example.test/music/1/validate-token"));
+    const std::string root = ListenBrainzUrl::normalizeBase("https://example.test/music").apiRoot;
+    QCOMPARE(ListenBrainzUrl::submitListensUrl(root), std::string("https://example.test/music/1/submit-listens"));
+    QCOMPARE(ListenBrainzUrl::validateTokenUrl(root), std::string("https://example.test/music/1/validate-token"));
 
     QCOMPARE(ListenBrainzUrl::submitListensUrl(ListenBrainzUrl::officialApiRoot()),
-             QStringLiteral("https://api.listenbrainz.org/1/submit-listens"));
+             std::string("https://api.listenbrainz.org/1/submit-listens"));
     QCOMPARE(ListenBrainzUrl::validateTokenUrl(ListenBrainzUrl::officialApiRoot()),
-             QStringLiteral("https://api.listenbrainz.org/1/validate-token"));
+             std::string("https://api.listenbrainz.org/1/validate-token"));
 }
 
 QTEST_MAIN(ListenBrainzUrlTest)

@@ -5,6 +5,7 @@
 #include <QTemporaryDir>
 #include <QTest>
 
+#include <algorithm>
 #include <memory>
 
 #include "playlist/PlaylistImport.h"
@@ -15,26 +16,30 @@
 
 using namespace PlaylistImport;
 
-static Search::SearchRecord makeRecord(const QString &title,
-                                       const QString &artist,
-                                       const QString &album,
-                                       const QString &path,
-                                       qint64 durationMs = 0)
+static Search::SearchRecord makeRecord(const std::string &title,
+                                       const std::string &artist,
+                                       const std::string &album,
+                                       const std::string &path,
+                                       std::int64_t durationMs = 0)
 {
+    auto lowerAscii = [](const std::string &s) {
+        return QString::fromStdString(s).toLower().toStdString();
+    };
     Search::SearchRecord r;
     r.title           = title;
     r.artistName      = artist;
     r.albumArtistName = artist;
     r.albumTitle      = album;
-    r.filename        = path.section(QLatin1Char('/'), -1);
+    const auto slash  = path.rfind('/');
+    r.filename        = slash != std::string::npos ? path.substr(slash + 1) : path;
     r.path            = path;
     r.durationMs      = durationMs;
-    r.normTitle       = title.toLower();
-    r.normArtist      = artist.toLower();
-    r.normAlbumArtist = artist.toLower();
-    r.normAlbum       = album.toLower();
-    r.normFilename    = r.filename.toLower();
-    r.normPath        = path.toLower();
+    r.normTitle       = lowerAscii(title);
+    r.normArtist      = lowerAscii(artist);
+    r.normAlbumArtist = r.normArtist;
+    r.normAlbum       = lowerAscii(album);
+    r.normFilename    = lowerAscii(r.filename);
+    r.normPath        = lowerAscii(path);
     return r;
 }
 
@@ -47,79 +52,79 @@ private:
 private slots:
     void initTestCase()
     {
-        QVector<Search::SearchRecord> records;
-        records.append(makeRecord(QStringLiteral("So What"), QStringLiteral("Miles Davis"),
-                                  QStringLiteral("Kind of Blue"),
-                                  QStringLiteral("/music/miles/kind-of-blue/01 So What.flac"),
-                                  9 * 60000));
-        records.append(makeRecord(QStringLiteral("Blue in Green"), QStringLiteral("Miles Davis"),
-                                  QStringLiteral("Kind of Blue"),
-                                  QStringLiteral("/music/miles/kind-of-blue/03 Blue in Green.flac"),
-                                  5 * 60000 + 37000));
-        // Same song twice (different albums) → MultiMatch unless a tiebreaker decides.
-        records.append(makeRecord(QStringLiteral("Hey Jude"), QStringLiteral("The Beatles"),
-                                  QStringLiteral("Past Masters"),
-                                  QStringLiteral("/music/beatles/past-masters/hey jude.flac"),
-                                  7 * 60000 + 11000));
-        records.append(makeRecord(QStringLiteral("Hey Jude"), QStringLiteral("The Beatles"),
-                                  QStringLiteral("1967-1970"),
-                                  QStringLiteral("/music/beatles/1967-1970/hey jude.mp3"),
-                                  7 * 60000 + 5000));
-        records.append(makeRecord(QStringLiteral("Karma Police"), QStringLiteral("Radiohead"),
-                                  QStringLiteral("OK Computer"),
-                                  QStringLiteral("/music/radiohead/ok-computer/06 Karma Police.flac"),
-                                  4 * 60000 + 21000));
+        std::vector<Search::SearchRecord> records;
+        records.push_back(makeRecord("So What", "Miles Davis",
+                                     "Kind of Blue",
+                                     "/music/miles/kind-of-blue/01 So What.flac",
+                                     9 * 60000));
+        records.push_back(makeRecord("Blue in Green", "Miles Davis",
+                                     "Kind of Blue",
+                                     "/music/miles/kind-of-blue/03 Blue in Green.flac",
+                                     5 * 60000 + 37000));
+        // Same song twice (different albums) -> MultiMatch unless a tiebreaker decides.
+        records.push_back(makeRecord("Hey Jude", "The Beatles",
+                                     "Past Masters",
+                                     "/music/beatles/past-masters/hey jude.flac",
+                                     7 * 60000 + 11000));
+        records.push_back(makeRecord("Hey Jude", "The Beatles",
+                                     "1967-1970",
+                                     "/music/beatles/1967-1970/hey jude.mp3",
+                                     7 * 60000 + 5000));
+        records.push_back(makeRecord("Karma Police", "Radiohead",
+                                     "OK Computer",
+                                     "/music/radiohead/ok-computer/06 Karma Police.flac",
+                                     4 * 60000 + 21000));
         // Short, specific track for the radio-edit-noise + coverage cases.
-        records.append(makeRecord(QStringLiteral("Skinnyman"), QStringLiteral("Static-X"),
-                                  QStringLiteral("Start A War"),
-                                  QStringLiteral("/music/static-x/start-a-war/06 Skinnyman.flac"),
-                                  3 * 60000 + 12000));
+        records.push_back(makeRecord("Skinnyman", "Static-X",
+                                     "Start A War",
+                                     "/music/static-x/start-a-war/06 Skinnyman.flac",
+                                     3 * 60000 + 12000));
         // A long-title "magnet": its length makes it a fuzzy subsequence for almost
         // any short query, so the coverage guard must keep it from being claimed.
-        records.append(makeRecord(
-            QStringLiteral("Eugene Onegin Op 24 Act 3 Scene and Arioso Itak poidyom tebya predstavlyu ya Uzhel ta samaya Tatyana"),
-            QStringLiteral("Dmitri Hvorostovsky Nuccia Focile Orchestre de Paris Semyon Bychkov"),
-            QStringLiteral("Tchaikovsky Eugene Onegin"),
-            QStringLiteral("/music/classical/eugene-onegin/13 act 3.flac"),
+        records.push_back(makeRecord(
+            "Eugene Onegin Op 24 Act 3 Scene and Arioso Itak poidyom tebya predstavlyu ya Uzhel ta samaya Tatyana",
+            "Dmitri Hvorostovsky Nuccia Focile Orchestre de Paris Semyon Bychkov",
+            "Tchaikovsky Eugene Onegin",
+            "/music/classical/eugene-onegin/13 act 3.flac",
             6 * 60000));
         // Three versions of one track: a version tag in the source must pick the
         // right copy instead of collapsing to MultiMatch.
-        records.append(makeRecord(QStringLiteral("My Hood (Full Mix)"), QStringLiteral("Suni Clay"),
-                                  QStringLiteral("Suni Clay"),
-                                  QStringLiteral("/music/suni/01 my hood full.flac"), 4 * 60000));
-        records.append(makeRecord(QStringLiteral("My Hood (Instrumental)"), QStringLiteral("Suni Clay"),
-                                  QStringLiteral("Suni Clay"),
-                                  QStringLiteral("/music/suni/02 my hood inst.flac"), 4 * 60000));
-        records.append(makeRecord(QStringLiteral("My Hood (Acapella Mix)"), QStringLiteral("Suni Clay"),
-                                  QStringLiteral("Suni Clay"),
-                                  QStringLiteral("/music/suni/03 my hood aca.flac"), 4 * 60000));
+        records.push_back(makeRecord("My Hood (Full Mix)", "Suni Clay",
+                                     "Suni Clay",
+                                     "/music/suni/01 my hood full.flac", 4 * 60000));
+        records.push_back(makeRecord("My Hood (Instrumental)", "Suni Clay",
+                                     "Suni Clay",
+                                     "/music/suni/02 my hood inst.flac", 4 * 60000));
+        records.push_back(makeRecord("My Hood (Acapella Mix)", "Suni Clay",
+                                     "Suni Clay",
+                                     "/music/suni/03 my hood aca.flac", 4 * 60000));
         // Library tags the duo with "&"; sources often write "and" / "+".
-        records.append(makeRecord(QStringLiteral("The Sound of Silence"),
-                                  QStringLiteral("Simon & Garfunkel"), QStringLiteral("Sounds of Silence"),
-                                  QStringLiteral("/music/simon/01 sound of silence.flac"), 3 * 60000));
+        records.push_back(makeRecord("The Sound of Silence",
+                                     "Simon & Garfunkel", "Sounds of Silence",
+                                     "/music/simon/01 sound of silence.flac", 3 * 60000));
         // Credits written differently on each side: a terse library tag against a
         // feature-laden source credit, and the same title under an unrelated artist.
-        records.append(makeRecord(QStringLiteral("Yeah!"), QStringLiteral("Usher"),
-                                  QStringLiteral("Confessions"),
-                                  QStringLiteral("/music/usher/confessions/02 yeah.flac"), 4 * 60000 + 10000));
-        records.append(makeRecord(QStringLiteral("Get Low"),
-                                  QStringLiteral("Lil Jon & The East Side Boyz"),
-                                  QStringLiteral("Kings of Crunk"),
-                                  QStringLiteral("/music/liljon/kings-of-crunk/12 get low.flac"),
-                                  5 * 60000 + 34000));
-        records.append(makeRecord(QStringLiteral("Get Low"), QStringLiteral("Flo Rida"),
-                                  QStringLiteral("Wild Ones"),
-                                  QStringLiteral("/music/florida/wild-ones/05 get low.flac"),
-                                  3 * 60000 + 33000));
+        records.push_back(makeRecord("Yeah!", "Usher",
+                                     "Confessions",
+                                     "/music/usher/confessions/02 yeah.flac", 4 * 60000 + 10000));
+        records.push_back(makeRecord("Get Low",
+                                     "Lil Jon & The East Side Boyz",
+                                     "Kings of Crunk",
+                                     "/music/liljon/kings-of-crunk/12 get low.flac",
+                                     5 * 60000 + 34000));
+        records.push_back(makeRecord("Get Low", "Flo Rida",
+                                     "Wild Ones",
+                                     "/music/florida/wild-ones/05 get low.flac",
+                                     3 * 60000 + 33000));
         // Two copies whose credits both agree with a reordered source credit.
-        records.append(makeRecord(QStringLiteral("Turn Down for What"),
-                                  QStringLiteral("DJ Snake & Lil Jon"), QStringLiteral("Encore"),
-                                  QStringLiteral("/music/djsnake/encore/03 turn down for what.flac"),
-                                  3 * 60000 + 33000));
-        records.append(makeRecord(QStringLiteral("Turn Down for What"),
-                                  QStringLiteral("Lil Jon feat. DJ Snake"), QStringLiteral("Singles"),
-                                  QStringLiteral("/music/liljon/singles/turn down for what.mp3"),
-                                  3 * 60000 + 33000));
+        records.push_back(makeRecord("Turn Down for What",
+                                     "DJ Snake & Lil Jon", "Encore",
+                                     "/music/djsnake/encore/03 turn down for what.flac",
+                                     3 * 60000 + 33000));
+        records.push_back(makeRecord("Turn Down for What",
+                                     "Lil Jon feat. DJ Snake", "Singles",
+                                     "/music/liljon/singles/turn down for what.mp3",
+                                     3 * 60000 + 33000));
         m_index.build(records);
     }
 
@@ -127,133 +132,133 @@ private slots:
 
     void parseLine_artistTitle()
     {
-        const ImportEntry e = parseLine(QStringLiteral("Miles Davis - So What"));
-        QCOMPARE(e.artist, QStringLiteral("Miles Davis"));
-        QCOMPARE(e.title, QStringLiteral("So What"));
+        const ImportEntry e = parseLine("Miles Davis - So What");
+        QCOMPARE(e.artist, std::string("Miles Davis"));
+        QCOMPARE(e.title, std::string("So What"));
     }
 
     void parseLine_numberedWithDuration()
     {
-        const ImportEntry e = parseLine(QStringLiteral("07. Radiohead - Karma Police (4:21)"));
-        QCOMPARE(e.artist, QStringLiteral("Radiohead"));
-        QCOMPARE(e.title, QStringLiteral("Karma Police"));
+        const ImportEntry e = parseLine("07. Radiohead - Karma Police (4:21)");
+        QCOMPARE(e.artist, std::string("Radiohead"));
+        QCOMPARE(e.title, std::string("Karma Police"));
     }
 
     void parseLine_enDash()
     {
-        const ImportEntry e = parseLine(QStringLiteral("The Beatles – Hey Jude"));
-        QCOMPARE(e.artist, QStringLiteral("The Beatles"));
-        QCOMPARE(e.title, QStringLiteral("Hey Jude"));
+        const ImportEntry e = parseLine("The Beatles – Hey Jude");
+        QCOMPARE(e.artist, std::string("The Beatles"));
+        QCOMPARE(e.title, std::string("Hey Jude"));
     }
 
     void parseLine_noSeparator()
     {
-        const ImportEntry e = parseLine(QStringLiteral("Karma Police"));
-        QVERIFY(e.artist.isEmpty());
-        QCOMPARE(e.title, QStringLiteral("Karma Police"));
+        const ImportEntry e = parseLine("Karma Police");
+        QVERIFY(e.artist.empty());
+        QCOMPARE(e.title, std::string("Karma Police"));
     }
 
     void parse_plainTextSkipsBlanksAndComments()
     {
-        const auto entries = parse(QStringLiteral(
-            "Miles Davis - So What\n\n# a comment\nRadiohead - Karma Police\n"));
-        QCOMPARE(entries.size(), 2);
-        QCOMPARE(entries.at(1).title, QStringLiteral("Karma Police"));
+        const auto entries = parse(
+            "Miles Davis - So What\n\n# a comment\nRadiohead - Karma Police\n");
+        QCOMPARE(entries.size(), std::size_t{2});
+        QCOMPARE(entries.at(1).title, std::string("Karma Police"));
     }
 
     void parse_m3uExtinf()
     {
-        const auto entries = parse(QStringLiteral(
+        const auto entries = parse(
             "#EXTM3U\n"
             "#EXTINF:540,Miles Davis - So What\n"
             "/music/miles/kind-of-blue/01 So What.flac\n"
             "#EXTINF:261,Radiohead - Karma Police\n"
-            "/elsewhere/karma.flac\n"));
-        QCOMPARE(entries.size(), 2);
-        QCOMPARE(entries.first().artist, QStringLiteral("Miles Davis"));
-        QCOMPARE(entries.first().directPath,
-                 QStringLiteral("/music/miles/kind-of-blue/01 So What.flac"));
-        QCOMPARE(entries.first().durationMs, qint64(540000));
-        QCOMPARE(entries.at(1).title, QStringLiteral("Karma Police"));
+            "/elsewhere/karma.flac\n");
+        QCOMPARE(entries.size(), std::size_t{2});
+        QCOMPARE(entries.front().artist, std::string("Miles Davis"));
+        QCOMPARE(entries.front().directPath,
+                 std::string("/music/miles/kind-of-blue/01 So What.flac"));
+        QCOMPARE(entries.front().durationMs, std::int64_t(540000));
+        QCOMPARE(entries.at(1).title, std::string("Karma Police"));
     }
 
     void parse_csvOurExport()
     {
-        const auto entries = parse(QStringLiteral(
+        const auto entries = parse(
             "ordinal,title,artist,album,duration_ms,path,status,query,comment\n"
-            "1,\"So What\",\"Miles Davis\",\"Kind of Blue\",540000,\"/music/x.flac\",\"matched\",\"\",\"\"\n"));
-        QCOMPARE(entries.size(), 1);
-        QCOMPARE(entries.first().title, QStringLiteral("So What"));
-        QCOMPARE(entries.first().album, QStringLiteral("Kind of Blue"));
-        QCOMPARE(entries.first().durationMs, qint64(540000));
-        QCOMPARE(entries.first().directPath, QStringLiteral("/music/x.flac"));
+            "1,\"So What\",\"Miles Davis\",\"Kind of Blue\",540000,\"/music/x.flac\",\"matched\",\"\",\"\"\n");
+        QCOMPARE(entries.size(), std::size_t{1});
+        QCOMPARE(entries.front().title, std::string("So What"));
+        QCOMPARE(entries.front().album, std::string("Kind of Blue"));
+        QCOMPARE(entries.front().durationMs, std::int64_t(540000));
+        QCOMPARE(entries.front().directPath, std::string("/music/x.flac"));
     }
 
     void parse_csvForeignHeader()
     {
-        const auto entries = parse(QStringLiteral(
+        const auto entries = parse(
             "Track name,Artist name,Album,Duration\n"
-            "Karma Police,Radiohead,OK Computer,261\n"));
-        QCOMPARE(entries.size(), 1);
-        QCOMPARE(entries.first().artist, QStringLiteral("Radiohead"));
-        QCOMPARE(entries.first().durationMs, qint64(261000));  // seconds heuristic
+            "Karma Police,Radiohead,OK Computer,261\n");
+        QCOMPARE(entries.size(), std::size_t{1});
+        QCOMPARE(entries.front().artist, std::string("Radiohead"));
+        QCOMPARE(entries.front().durationMs, std::int64_t(261000));  // seconds heuristic
     }
 
     void parse_jsonlItems()
     {
         ImportHeader header;
-        const auto entries = parse(QStringLiteral(
+        const auto entries = parse(
             "{\"title\":\"So What\",\"artist\":\"Miles Davis\",\"album\":\"Kind of Blue\","
             "\"durationMs\":540000,\"externalId\":\"youtube:abc\",\"comment\":\"jazz\"}\n"
-            "{\"directPath\":\"/music/x.flac\"}\n"), Format::Auto, &header);
+            "{\"directPath\":\"/music/x.flac\"}\n", Format::Auto, &header);
         QVERIFY(!header.present);
-        QCOMPARE(entries.size(), 2);
-        QCOMPARE(entries.first().title, QStringLiteral("So What"));
-        QCOMPARE(entries.first().artist, QStringLiteral("Miles Davis"));
-        QCOMPARE(entries.first().album, QStringLiteral("Kind of Blue"));
-        QCOMPARE(entries.first().durationMs, qint64(540000));
-        QCOMPARE(entries.first().externalId, QStringLiteral("youtube:abc"));
-        QCOMPARE(entries.first().comment, QStringLiteral("jazz"));
-        QCOMPARE(entries.at(1).directPath, QStringLiteral("/music/x.flac"));
+        QCOMPARE(entries.size(), std::size_t{2});
+        QCOMPARE(entries.front().title, std::string("So What"));
+        QCOMPARE(entries.front().artist, std::string("Miles Davis"));
+        QCOMPARE(entries.front().album, std::string("Kind of Blue"));
+        QCOMPARE(entries.front().durationMs, std::int64_t(540000));
+        QCOMPARE(entries.front().externalId, std::string("youtube:abc"));
+        QCOMPARE(entries.front().comment, std::string("jazz"));
+        QCOMPARE(entries.at(1).directPath, std::string("/music/x.flac"));
     }
 
     void parse_jsonlHeaderAndTolerance()
     {
         ImportHeader header;
-        const auto entries = parse(QStringLiteral(
+        const auto entries = parse(
             "{\"playlist\":{\"name\":\"Mix 2019\",\"comment\":\"from takeout\"}}\n"
             "\n"
             "# a comment line\n"
             "{\"title\":\"Karma Police\",\"artist\":\"Radiohead\",\"durationMs\":\"261000\",\"addedAt\":1604954896}\n"
             "{ this is not valid json }\n"
             "{\"comment\":\"no title or path\"}\n"
-            "{\"title\":\"Hey Jude\",\"durationMs\":-5}\n"), Format::Auto, &header);
+            "{\"title\":\"Hey Jude\",\"durationMs\":-5}\n", Format::Auto, &header);
         QVERIFY(header.present);
-        QCOMPARE(header.name, QStringLiteral("Mix 2019"));
-        QCOMPARE(header.comment, QStringLiteral("from takeout"));
+        QCOMPARE(header.name, std::string("Mix 2019"));
+        QCOMPARE(header.comment, std::string("from takeout"));
         // Blank, comment, malformed and the title/path-less line are all skipped.
-        QCOMPARE(entries.size(), 2);
-        QCOMPARE(entries.first().title, QStringLiteral("Karma Police"));
-        QCOMPARE(entries.first().durationMs, qint64(261000));  // numeric string coerced
-        QCOMPARE(entries.first().addedAt, qint64(1604954896));
-        QCOMPARE(entries.at(1).title, QStringLiteral("Hey Jude"));
-        QCOMPARE(entries.at(1).durationMs, qint64(0));          // negative clamped
+        QCOMPARE(entries.size(), std::size_t{2});
+        QCOMPARE(entries.front().title, std::string("Karma Police"));
+        QCOMPARE(entries.front().durationMs, std::int64_t(261000));  // numeric string coerced
+        QCOMPARE(entries.front().addedAt, std::int64_t(1604954896));
+        QCOMPARE(entries.at(1).title, std::string("Hey Jude"));
+        QCOMPARE(entries.at(1).durationMs, std::int64_t(0));          // negative clamped
     }
 
     void parse_jsonlAddedAtNumericStringAndInvalidValues()
     {
-        const auto entries = parse(QStringLiteral(
+        const auto entries = parse(
             "{\"title\":\"String timestamp\",\"addedAt\":\"1604954896\"}\n"
             "{\"title\":\"Zero\",\"addedAt\":0}\n"
             "{\"title\":\"Negative\",\"addedAt\":-1}\n"
             "{\"title\":\"Fraction\",\"addedAt\":1604954896.5}\n"
             "{\"title\":\"Malformed\",\"addedAt\":\"1604.954896\"}\n"
             "{\"title\":\"Out of range\",\"addedAt\":253402300800}\n"
-            "{\"title\":\"Missing\"}\n"), Format::Jsonl);
-        QCOMPARE(entries.size(), 7);
-        QCOMPARE(entries.at(0).addedAt, qint64(1604954896));
-        for (qsizetype i = 1; i < entries.size(); ++i) {
-            QCOMPARE(entries.at(i).addedAt, qint64(0));
+            "{\"title\":\"Missing\"}\n", Format::Jsonl);
+        QCOMPARE(entries.size(), std::size_t{7});
+        QCOMPARE(entries.at(0).addedAt, std::int64_t(1604954896));
+        for (std::size_t i = 1; i < entries.size(); ++i) {
+            QCOMPARE(entries.at(i).addedAt, std::int64_t(0));
         }
     }
 
@@ -262,11 +267,11 @@ private slots:
         // A "playlist" object that is not the first content line is treated as a
         // (skipped) item, not a header.
         ImportHeader header;
-        const auto entries = parse(QStringLiteral(
+        const auto entries = parse(
             "{\"title\":\"So What\",\"artist\":\"Miles Davis\"}\n"
-            "{\"playlist\":{\"name\":\"Late\"}}\n"), Format::Auto, &header);
+            "{\"playlist\":{\"name\":\"Late\"}}\n", Format::Auto, &header);
         QVERIFY(!header.present);
-        QCOMPARE(entries.size(), 1);
+        QCOMPARE(entries.size(), std::size_t{1});
     }
 
     void parse_cancelled_data()
@@ -281,41 +286,42 @@ private slots:
     void parse_cancelled()
     {
         QFETCH(QString, text);
+        const std::string textStd = text.toStdString();
         std::atomic_bool cancelled{true};
-        ImportHeader header{true, QStringLiteral("Old"), {}};
-        QVERIFY(parse(text, Format::Auto, &header, &cancelled).isEmpty());
+        ImportHeader header{true, "Old", {}};
+        QVERIFY(parse(textStd, Format::Auto, &header, &cancelled).empty());
         QVERIFY(!header.present);
         cancelled.store(false);
-        QVERIFY(!parse(text, Format::Auto, &header, &cancelled).isEmpty());
+        QVERIFY(!parse(textStd, Format::Auto, &header, &cancelled).empty());
     }
 
     void parse_csvFallbackAndBlankFirstLine()
     {
-        const QString text = QStringLiteral("unusable,header\nArtist - Song\n");
+        const std::string text = "unusable,header\nArtist - Song\n";
         const auto entries = parse(text, Format::Csv);
-        QCOMPARE(entries.size(), 2);
-        QCOMPARE(entries.last().title, QStringLiteral("Song"));
-        const auto blankFirst = parse(QStringLiteral("\ntitle,artist\nSong,Artist\n"));
-        QCOMPARE(blankFirst.size(), 2);
-        QCOMPARE(blankFirst.first().title, QStringLiteral("title,artist"));
-        QVERIFY(parse(QString(), Format::Csv).isEmpty());
+        QCOMPARE(entries.size(), std::size_t{2});
+        QCOMPARE(entries.back().title, std::string("Song"));
+        const auto blankFirst = parse("\ntitle,artist\nSong,Artist\n");
+        QCOMPARE(blankFirst.size(), std::size_t{2});
+        QCOMPARE(blankFirst.front().title, std::string("title,artist"));
+        QVERIFY(parse("", Format::Csv).empty());
     }
 
     void stripTitleNoise_packaging()
     {
-        QCOMPARE(stripTitleNoise(QStringLiteral("Karma Police (Official Video) [Remastered 2017]")),
-                 QStringLiteral("Karma Police"));
-        QCOMPARE(stripTitleNoise(QStringLiteral("Hey Jude feat. Nobody")),
-                 QStringLiteral("Hey Jude"));
+        QCOMPARE(stripTitleNoise("Karma Police (Official Video) [Remastered 2017]"),
+                 std::string("Karma Police"));
+        QCOMPARE(stripTitleNoise("Hey Jude feat. Nobody"),
+                 std::string("Hey Jude"));
         // Meaningful parentheses survive.
-        QCOMPARE(stripTitleNoise(QStringLiteral("Time (Pink Floyd)")),
-                 QStringLiteral("Time (Pink Floyd)"));
+        QCOMPARE(stripTitleNoise("Time (Pink Floyd)"),
+                 std::string("Time (Pink Floyd)"));
     }
 
     void normalizeForMatch_strips()
     {
-        QCOMPARE(normalizeForMatch(QStringLiteral("  Beyoncé — HALO!! ")),
-                 QStringLiteral("beyonce halo"));
+        QCOMPARE(normalizeForMatch("  Beyoncé \xe2\x80\x94 HALO!! "),
+                 std::string("beyonce halo"));
     }
 
     // ---- matcher -----------------------------------------------------------
@@ -323,51 +329,51 @@ private slots:
     void match_uniqueTitleArtist()
     {
         const auto outcome = PlaylistMatcher::match(m_index,
-            parseLine(QStringLiteral("Miles Davis - So What")));
+            parseLine("Miles Davis - So What"));
         QCOMPARE(outcome.decision, PlaylistMatcher::Decision::Matched);
         QCOMPARE(outcome.best.path,
-                 QStringLiteral("/music/miles/kind-of-blue/01 So What.flac"));
-        QVERIFY(!outcome.queryUsed.isEmpty());
+                 std::string("/music/miles/kind-of-blue/01 So What.flac"));
+        QVERIFY(!outcome.queryUsed.empty());
     }
 
     void match_noisyTitleStillMatches()
     {
         const auto outcome = PlaylistMatcher::match(m_index,
-            parseLine(QStringLiteral("Radiohead - Karma Police (Official Video)")));
+            parseLine("Radiohead - Karma Police (Official Video)"));
         QCOMPARE(outcome.decision, PlaylistMatcher::Decision::Matched);
-        QCOMPARE(outcome.best.title, QStringLiteral("Karma Police"));
+        QCOMPARE(outcome.best.title, std::string("Karma Police"));
     }
 
     void match_duplicateTrackIsMultiMatch()
     {
         const auto outcome = PlaylistMatcher::match(m_index,
-            parseLine(QStringLiteral("The Beatles - Hey Jude")));
+            parseLine("The Beatles - Hey Jude"));
         QCOMPARE(outcome.decision, PlaylistMatcher::Decision::MultiMatch);
-        QCOMPARE(outcome.candidatePaths.size(), 2);
+        QCOMPARE(outcome.candidatePaths.size(), std::size_t{2});
     }
 
     void match_albumTiebreakerResolvesDuplicate()
     {
-        ImportEntry entry = parseLine(QStringLiteral("The Beatles - Hey Jude"));
-        entry.album = QStringLiteral("Past Masters");
+        ImportEntry entry = parseLine("The Beatles - Hey Jude");
+        entry.album = "Past Masters";
         const auto outcome = PlaylistMatcher::match(m_index, entry);
         QCOMPARE(outcome.decision, PlaylistMatcher::Decision::Matched);
         QCOMPARE(outcome.best.path,
-                 QStringLiteral("/music/beatles/past-masters/hey jude.flac"));
+                 std::string("/music/beatles/past-masters/hey jude.flac"));
     }
 
     void match_unknownIsPending()
     {
         const auto outcome = PlaylistMatcher::match(m_index,
-            parseLine(QStringLiteral("Aphex Twin - Windowlicker")));
+            parseLine("Aphex Twin - Windowlicker"));
         QCOMPARE(outcome.decision, PlaylistMatcher::Decision::Pending);
-        QVERIFY(!outcome.queryUsed.isEmpty());  // edit modal can still re-run it
+        QVERIFY(!outcome.queryUsed.empty());  // edit modal can still re-run it
     }
 
     void match_confidentHitIsMatched()
     {
         const auto outcome = PlaylistMatcher::match(m_index,
-            parseLine(QStringLiteral("Miles Davis - So What")));
+            parseLine("Miles Davis - So What"));
         QCOMPARE(outcome.decision, PlaylistMatcher::Decision::Matched);
         QVERIFY(outcome.confidence0To100 >= PlaylistMatcher::kMatchedConfidence);
     }
@@ -375,49 +381,49 @@ private slots:
     void match_relaxedFallbackIsApproximate()
     {
         // No "Artist - Title" separator, and the artist words live in the artist
-        // field, not the title — so the scoped query misses and only the relaxed
+        // field, not the title: the scoped query misses and only the relaxed
         // free-text fallback resolves it: a single auto-pick, flagged Approximate.
         const auto outcome = PlaylistMatcher::match(m_index,
-            parseLine(QStringLiteral("Miles Davis So What")));
+            parseLine("Miles Davis So What"));
         QCOMPARE(outcome.decision, PlaylistMatcher::Decision::Approximate);
-        QCOMPARE(outcome.best.title, QStringLiteral("So What"));
+        QCOMPARE(outcome.best.title, std::string("So What"));
         QVERIFY(outcome.confidence0To100 > 0
                 && outcome.confidence0To100 < PlaylistMatcher::kMatchedConfidence);
     }
 
     void match_radioEditNoiseStripped()
     {
-        // "(Clean Album Version) (Clean)" tags must not become title tokens — if
+        // "(Clean Album Version) (Clean)" tags must not become title tokens: if
         // they do, the real track is excluded (no such subsequence) and a long
         // magnet that does contain them wins. After stripping, Skinnyman matches.
         const auto outcome = PlaylistMatcher::match(m_index,
-            parseLine(QStringLiteral("Static-X - Skinnyman (Clean Album Version) (Clean)")));
+            parseLine("Static-X - Skinnyman (Clean Album Version) (Clean)"));
         QCOMPARE(outcome.decision, PlaylistMatcher::Decision::Matched);
         QCOMPARE(outcome.best.path,
-                 QStringLiteral("/music/static-x/start-a-war/06 Skinnyman.flac"));
+                 std::string("/music/static-x/start-a-war/06 Skinnyman.flac"));
     }
 
     void match_longFieldMagnetNotClaimed()
     {
         // A short query that only a long title could fuzzily subsequence must never
-        // be auto-matched to that magnet — better Pending than a confident-wrong
+        // be auto-matched to that magnet: better Pending than a confident-wrong
         // green. (This is the Eugene-Onegin false positive the coverage guard kills.)
         ImportEntry entry;
-        entry.artist = QStringLiteral("Aria");
-        entry.title = QStringLiteral("Stan");
+        entry.artist = "Aria";
+        entry.title = "Stan";
         const auto outcome = PlaylistMatcher::match(m_index, entry);
         // The title word "stan" appears in no real title, so the title-overlap gate
-        // also drops the long magnet → genuinely unmatched, not a multi of noise.
+        // also drops the long magnet -> genuinely unmatched, not a multi of noise.
         QCOMPARE(outcome.decision, PlaylistMatcher::Decision::Pending);
     }
 
     void match_noTitleOverlapIsNotMatched()
     {
         // Artist matches a real artist, but the title shares no real word with any
-        // track — must not latch onto an unrelated song via artist/fuzzy noise.
+        // track: must not latch onto an unrelated song via artist/fuzzy noise.
         ImportEntry entry;
-        entry.artist = QStringLiteral("Miles Davis");
-        entry.title = QStringLiteral("Galactic Penguins");
+        entry.artist = "Miles Davis";
+        entry.title = "Galactic Penguins";
         const auto outcome = PlaylistMatcher::match(m_index, entry);
         QCOMPARE(outcome.decision, PlaylistMatcher::Decision::Pending);
     }
@@ -428,19 +434,19 @@ private slots:
         // Mix)". Trying the full title before the noise-stripped one must pick the
         // Full Mix copy rather than collapse to MultiMatch.
         ImportEntry entry;
-        entry.artist = QStringLiteral("Suni Clay");
-        entry.title = QStringLiteral("My Hood (Full Mix)");
+        entry.artist = "Suni Clay";
+        entry.title = "My Hood (Full Mix)";
         const auto outcome = PlaylistMatcher::match(m_index, entry);
         QCOMPARE(outcome.decision, PlaylistMatcher::Decision::Matched);
-        QCOMPARE(outcome.best.path, QStringLiteral("/music/suni/01 my hood full.flac"));
+        QCOMPARE(outcome.best.path, std::string("/music/suni/01 my hood full.flac"));
     }
 
     void match_ambiguousVersionsStayMulti()
     {
         // Without a discriminator, the three versions are genuinely ambiguous.
         ImportEntry entry;
-        entry.artist = QStringLiteral("Suni Clay");
-        entry.title = QStringLiteral("My Hood");
+        entry.artist = "Suni Clay";
+        entry.title = "My Hood";
         const auto outcome = PlaylistMatcher::match(m_index, entry);
         QCOMPARE(outcome.decision, PlaylistMatcher::Decision::MultiMatch);
         QVERIFY(outcome.candidatePaths.size() >= 2);
@@ -451,9 +457,9 @@ private slots:
         // Source writes "and"; library has "&". The strict phrase tiers miss, but
         // the relaxed token fallback (separators drop out) still resolves it.
         const auto outcome = PlaylistMatcher::match(m_index,
-            parseLine(QStringLiteral("Simon and Garfunkel - The Sound of Silence")));
+            parseLine("Simon and Garfunkel - The Sound of Silence"));
         QVERIFY(outcome.decision != PlaylistMatcher::Decision::Pending);
-        QCOMPARE(outcome.best.path, QStringLiteral("/music/simon/01 sound of silence.flac"));
+        QCOMPARE(outcome.best.path, std::string("/music/simon/01 sound of silence.flac"));
     }
 
     void match_titleAnchoredArtistSubsetIsMatched()
@@ -462,9 +468,9 @@ private slots:
         // artist phrase misses, but the title anchors the hit and the credits agree
         // by token subset, so it resolves as a single pick at the tier's confidence.
         const auto outcome = PlaylistMatcher::match(m_index,
-            parseLine(QStringLiteral("Usher feat. Lil Jon & Ludacris - Yeah!")));
+            parseLine("Usher feat. Lil Jon & Ludacris - Yeah!"));
         QCOMPARE(outcome.decision, PlaylistMatcher::Decision::Matched);
-        QCOMPARE(outcome.best.path, QStringLiteral("/music/usher/confessions/02 yeah.flac"));
+        QCOMPARE(outcome.best.path, std::string("/music/usher/confessions/02 yeah.flac"));
         QCOMPARE(outcome.confidence0To100,
                  PlaylistMatcher::kConfidenceTitleAnchoredExact + PlaylistMatcher::kConfidenceUncontested);
     }
@@ -474,9 +480,9 @@ private slots:
         // A terse source credit against a longer library credit is a phrase
         // substring, so the scoped tier resolves it before title anchoring runs.
         const auto outcome = PlaylistMatcher::match(m_index,
-            parseLine(QStringLiteral("Lil Jon - Get Low")));
+            parseLine("Lil Jon - Get Low"));
         QCOMPARE(outcome.decision, PlaylistMatcher::Decision::Matched);
-        QCOMPARE(outcome.best.path, QStringLiteral("/music/liljon/kings-of-crunk/12 get low.flac"));
+        QCOMPARE(outcome.best.path, std::string("/music/liljon/kings-of-crunk/12 get low.flac"));
         QVERIFY(outcome.confidence0To100 > PlaylistMatcher::kConfidenceScopedExact);
     }
 
@@ -486,11 +492,11 @@ private slots:
         // the title anchors both copies but neither credit agrees, so the tier
         // admits nothing and no copy is auto-picked.
         const auto outcome = PlaylistMatcher::match(m_index,
-            parseLine(QStringLiteral("Ying Yang Twins - Get Low")));
+            parseLine("Ying Yang Twins - Get Low"));
         QVERIFY(outcome.decision != PlaylistMatcher::Decision::Matched);
         QVERIFY(outcome.decision != PlaylistMatcher::Decision::Approximate);
-        QVERIFY(!outcome.candidatePaths.contains(
-            QStringLiteral("/music/liljon/kings-of-crunk/12 get low.flac")));
+        QVERIFY(!std::ranges::contains(outcome.candidatePaths,
+            std::string("/music/liljon/kings-of-crunk/12 get low.flac")));
     }
 
     void match_titleAnchoredCloseCopiesStayMulti()
@@ -498,13 +504,13 @@ private slots:
         // Both copies agree with the reordered source credit; neither is a phrase
         // match. The tier must present both, not pick the first title hit blindly.
         const auto outcome = PlaylistMatcher::match(m_index,
-            parseLine(QStringLiteral("Lil Jon and DJ Snake - Turn Down for What")));
+            parseLine("Lil Jon and DJ Snake - Turn Down for What"));
         QCOMPARE(outcome.decision, PlaylistMatcher::Decision::MultiMatch);
-        QCOMPARE(outcome.candidatePaths.size(), 2);
-        QVERIFY(outcome.candidatePaths.contains(
-            QStringLiteral("/music/djsnake/encore/03 turn down for what.flac")));
-        QVERIFY(outcome.candidatePaths.contains(
-            QStringLiteral("/music/liljon/singles/turn down for what.mp3")));
+        QCOMPARE(outcome.candidatePaths.size(), std::size_t{2});
+        QVERIFY(std::ranges::contains(outcome.candidatePaths,
+            std::string("/music/djsnake/encore/03 turn down for what.flac")));
+        QVERIFY(std::ranges::contains(outcome.candidatePaths,
+            std::string("/music/liljon/singles/turn down for what.mp3")));
     }
 
     void match_titleAnchoredSkippedInExactOnly()
@@ -512,7 +518,7 @@ private slots:
         // Exact only means both artist and title match exactly: the token-subset
         // tolerance is a guess and stays off.
         const auto outcome = PlaylistMatcher::match(m_index,
-            parseLine(QStringLiteral("Usher feat. Lil Jon & Ludacris - Yeah!")), /*exactOnly=*/true);
+            parseLine("Usher feat. Lil Jon & Ludacris - Yeah!"), /*exactOnly=*/true);
         QCOMPARE(outcome.decision, PlaylistMatcher::Decision::Pending);
     }
 
@@ -520,43 +526,43 @@ private slots:
     {
         using PlaylistMatcher::artistCreditsAgree;
         // Subset in either direction, order-free, join words ignored.
-        QVERIFY(artistCreditsAgree(QStringLiteral("Lil Jon"),
-                                   QStringLiteral("Lil Jon & The East Side Boyz")));
-        QVERIFY(artistCreditsAgree(QStringLiteral("Lil Jon & The East Side Boyz"),
-                                   QStringLiteral("Lil Jon")));
-        QVERIFY(artistCreditsAgree(QStringLiteral("Simon and Garfunkel"),
-                                   QStringLiteral("Simon & Garfunkel")));
-        QVERIFY(artistCreditsAgree(QStringLiteral("Lil Jon feat. Ying Yang Twins"),
-                                   QStringLiteral("Lil Jon")));
-        QVERIFY(artistCreditsAgree(QStringLiteral("The Beatles"), QStringLiteral("Beatles")));
-        QVERIFY(artistCreditsAgree(QStringLiteral("Beyoncé"), QStringLiteral("Beyonce")));
+        QVERIFY(artistCreditsAgree("Lil Jon",
+                                   "Lil Jon & The East Side Boyz"));
+        QVERIFY(artistCreditsAgree("Lil Jon & The East Side Boyz",
+                                   "Lil Jon"));
+        QVERIFY(artistCreditsAgree("Simon and Garfunkel",
+                                   "Simon & Garfunkel"));
+        QVERIFY(artistCreditsAgree("Lil Jon feat. Ying Yang Twins",
+                                   "Lil Jon"));
+        QVERIFY(artistCreditsAgree("The Beatles", "Beatles"));
+        QVERIFY(artistCreditsAgree("Beyoncé", "Beyonce"));
         // Each side names someone the other does not: a feature credit is not a
         // subset of a different collaboration, whatever the lead they share.
-        QVERIFY(!artistCreditsAgree(QStringLiteral("Lil Jon feat. Ying Yang Twins"),
-                                    QStringLiteral("Lil Jon & The East Side Boyz")));
-        QVERIFY(!artistCreditsAgree(QStringLiteral("Ying Yang Twins"),
-                                    QStringLiteral("Lil Jon & The East Side Boyz")));
+        QVERIFY(!artistCreditsAgree("Lil Jon feat. Ying Yang Twins",
+                                    "Lil Jon & The East Side Boyz"));
+        QVERIFY(!artistCreditsAgree("Ying Yang Twins",
+                                    "Lil Jon & The East Side Boyz"));
         // A name made only of join words is still a name, and never a wildcard.
-        QVERIFY(artistCreditsAgree(QStringLiteral("The The"), QStringLiteral("The The")));
-        QVERIFY(!artistCreditsAgree(QStringLiteral("The The"), QStringLiteral("The Beatles")));
-        QVERIFY(!artistCreditsAgree(QStringLiteral("X"), QStringLiteral("Static-X")));
-        QVERIFY(!artistCreditsAgree(QString(), QStringLiteral("Lil Jon")));
+        QVERIFY(artistCreditsAgree("The The", "The The"));
+        QVERIFY(!artistCreditsAgree("The The", "The Beatles"));
+        QVERIFY(!artistCreditsAgree("X", "Static-X"));
+        QVERIFY(!artistCreditsAgree({}, "Lil Jon"));
     }
 
     void match_directPathWins()
     {
         ImportEntry entry;
-        entry.directPath = QStringLiteral("/music/radiohead/ok-computer/06 Karma Police.flac");
+        entry.directPath = "/music/radiohead/ok-computer/06 Karma Police.flac";
         const auto outcome = PlaylistMatcher::match(m_index, entry);
         QCOMPARE(outcome.decision, PlaylistMatcher::Decision::Matched);
-        QCOMPARE(outcome.best.title, QStringLiteral("Karma Police"));
+        QCOMPARE(outcome.best.title, std::string("Karma Police"));
     }
 
     // ---- youtube adapter (offline json parsing) ----------------------------
 
     void youtube_entriesFromJson()
     {
-        const QByteArray json = R"({
+        const std::string_view json = R"({
             "title": "Jazz Mix",
             "entries": [
                 {"id": "abc123", "title": "So What", "channel": "Miles Davis - Topic", "duration": 540.0},
@@ -564,35 +570,35 @@ private slots:
                 {"id": "gone", "title": "[Deleted video]", "channel": "", "duration": null}
             ]
         })";
-        QString title;
+        std::string title;
         const auto entries = YouTubePlaylistFetcher::entriesFromJson(json, &title);
-        QCOMPARE(title, QStringLiteral("Jazz Mix"));
-        QCOMPARE(entries.size(), 2);  // deleted video dropped
+        QCOMPARE(title, std::string("Jazz Mix"));
+        QCOMPARE(entries.size(), std::size_t{2});  // deleted video dropped
         // YT Music style: bare title, artist from the "- Topic" channel.
-        QCOMPARE(entries.at(0).title, QStringLiteral("So What"));
-        QCOMPARE(entries.at(0).artist, QStringLiteral("Miles Davis"));
-        QCOMPARE(entries.at(0).durationMs, qint64(540000));
-        QCOMPARE(entries.at(0).externalId, QStringLiteral("abc123"));
+        QCOMPARE(entries.at(0).title, std::string("So What"));
+        QCOMPARE(entries.at(0).artist, std::string("Miles Davis"));
+        QCOMPARE(entries.at(0).durationMs, std::int64_t(540000));
+        QCOMPARE(entries.at(0).externalId, std::string("abc123"));
         // Plain YouTube style: "Artist - Title" in the video title wins.
-        QCOMPARE(entries.at(1).artist, QStringLiteral("Radiohead"));
-        QCOMPARE(entries.at(1).title, QStringLiteral("Karma Police"));
+        QCOMPARE(entries.at(1).artist, std::string("Radiohead"));
+        QCOMPARE(entries.at(1).title, std::string("Karma Police"));
     }
 
     void youtube_urlDetection()
     {
-        QVERIFY(!YouTubePlaylistFetcher::looksLikePlaylistUrl(QStringLiteral("https://notyoutube.com/playlist?list=abc")));
-        QVERIFY(!YouTubePlaylistFetcher::looksLikePlaylistUrl(QStringLiteral("file://youtube.com/playlist?list=abc")));
-        QVERIFY(!YouTubePlaylistFetcher::looksLikePlaylistUrl(QStringLiteral("http://music.youtube.com/playlist?list=PLabc")));
-        QVERIFY(!YouTubePlaylistFetcher::looksLikePlaylistUrl(QStringLiteral("--exec=touch /tmp/should-not-run")));
-        QVERIFY(!YouTubePlaylistFetcher::looksLikePlaylistUrl(QStringLiteral("-f best https://youtube.com/playlist?list=PLabc")));
+        QVERIFY(!YouTubePlaylistFetcher::looksLikePlaylistUrl("https://notyoutube.com/playlist?list=abc"));
+        QVERIFY(!YouTubePlaylistFetcher::looksLikePlaylistUrl("file://youtube.com/playlist?list=abc"));
+        QVERIFY(!YouTubePlaylistFetcher::looksLikePlaylistUrl("http://music.youtube.com/playlist?list=PLabc"));
+        QVERIFY(!YouTubePlaylistFetcher::looksLikePlaylistUrl("--exec=touch /tmp/should-not-run"));
+        QVERIFY(!YouTubePlaylistFetcher::looksLikePlaylistUrl("-f best https://youtube.com/playlist?list=PLabc"));
         QVERIFY(YouTubePlaylistFetcher::looksLikePlaylistUrl(
-            QStringLiteral("https://music.youtube.com/playlist?list=PLabc")));
+            "https://music.youtube.com/playlist?list=PLabc"));
         QVERIFY(YouTubePlaylistFetcher::looksLikePlaylistUrl(
-            QStringLiteral("https://www.youtube.com/watch?v=x&list=PLabc")));
+            "https://www.youtube.com/watch?v=x&list=PLabc"));
         QVERIFY(!YouTubePlaylistFetcher::looksLikePlaylistUrl(
-            QStringLiteral("https://www.youtube.com/watch?v=x")));
+            "https://www.youtube.com/watch?v=x"));
         QVERIFY(!YouTubePlaylistFetcher::looksLikePlaylistUrl(
-            QStringLiteral("https://example.com/playlist?list=PLabc")));
+            "https://example.com/playlist?list=PLabc"));
     }
 
     void youtube_rejectsFlagInjectionAndPassesDoubleDash()
@@ -621,8 +627,8 @@ private slots:
         {
             YouTubePlaylistFetcher fetcher;
             int errorCount = 0;
-            auto ec = fetcher.error.connectScoped([&](const QString &) { ++errorCount; });
-            fetcher.fetch(QStringLiteral("--exec=touch ") + temp.filePath(QStringLiteral("pwned")));
+            auto ec = fetcher.error.connectScoped([&](const std::string &) { ++errorCount; });
+            fetcher.fetch("--exec=touch " + temp.filePath(QStringLiteral("pwned")).toStdString());
             QCOMPARE(errorCount, 1);
             QVERIFY(!fetcher.isFetching());
             QVERIFY(!QFileInfo::exists(argsLog));
@@ -633,8 +639,8 @@ private slots:
         {
             YouTubePlaylistFetcher fetcher;
             int errorCount = 0;
-            auto ec = fetcher.error.connectScoped([&](const QString &) { ++errorCount; });
-            fetcher.fetch(QStringLiteral("http://music.youtube.com/playlist?list=PLabc"));
+            auto ec = fetcher.error.connectScoped([&](const std::string &) { ++errorCount; });
+            fetcher.fetch("http://music.youtube.com/playlist?list=PLabc");
             QCOMPARE(errorCount, 1);
             QVERIFY(!fetcher.isFetching());
             QVERIFY(!QFileInfo::exists(argsLog));
@@ -645,12 +651,12 @@ private slots:
             YouTubePlaylistFetcher fetcher;
             int finishedCount = 0;
             int errorCount = 0;
-            auto fc = fetcher.finished.connectScoped([&](const QVector<PlaylistImport::ImportEntry> &, const QString &) {
+            auto fc = fetcher.finished.connectScoped([&](const std::vector<PlaylistImport::ImportEntry> &, const std::string &) {
                 ++finishedCount;
             });
-            auto ec = fetcher.error.connectScoped([&](const QString &) { ++errorCount; });
+            auto ec = fetcher.error.connectScoped([&](const std::string &) { ++errorCount; });
             const QString url = QStringLiteral("https://music.youtube.com/playlist?list=PLabc");
-            fetcher.fetch(url);
+            fetcher.fetch(url.toStdString());
             QVERIFY(QTest::qWaitFor([&] { return finishedCount > 0; }, 5000));
             QCOMPARE(errorCount, 0);
             QCOMPARE(finishedCount, 1);
@@ -673,7 +679,7 @@ private slots:
             QVERIFY(script.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
 
             auto fetcher = std::make_unique<YouTubePlaylistFetcher>();
-            fetcher->fetch(QStringLiteral("https://music.youtube.com/playlist?list=PLsleep"));
+            fetcher->fetch("https://music.youtube.com/playlist?list=PLsleep");
             QVERIFY(fetcher->isFetching());
             fetcher.reset();
         }
@@ -681,12 +687,12 @@ private slots:
 
     void match_foreignPathFallsBackToBasename()
     {
-        ImportEntry entry = parseLine(QStringLiteral("Radiohead - Karma Police"));
-        entry.directPath = QStringLiteral("C:/Users/other/Music/06 Karma Police.flac");
+        ImportEntry entry = parseLine("Radiohead - Karma Police");
+        entry.directPath = "C:/Users/other/Music/06 Karma Police.flac";
         const auto outcome = PlaylistMatcher::match(m_index, entry);
         QCOMPARE(outcome.decision, PlaylistMatcher::Decision::Matched);
         QCOMPARE(outcome.best.path,
-                 QStringLiteral("/music/radiohead/ok-computer/06 Karma Police.flac"));
+                 std::string("/music/radiohead/ok-computer/06 Karma Police.flac"));
     }
 };
 

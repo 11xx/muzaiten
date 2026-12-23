@@ -313,22 +313,27 @@ private slots:
 
         // Cold compile: builds history-affinity.idx and maps it.
         const auto compiled = openOrCompileHistoryAffinity(historyPath, *core, &pathToFile);
-        QVERIFY2(compiled.ok && compiled.snapshot != nullptr, qPrintable(compiled.error));
+        QVERIFY2(compiled.ok && compiled.snapshot != nullptr, compiled.error.c_str());
         QCOMPARE(countOpenFdsMatching(canonicalHistory), 0);
 
         const std::vector<AffinityTrackTarget> library = {
-            {QStringLiteral("/music/a.flac"), fileA, canonA, canonA, QStringLiteral("song-a")},
-            {QStringLiteral("/music/nolearn.flac"), fileNoLearn, canonA, canonA, QStringLiteral("song-a")},
-            {QStringLiteral("/music/imported.flac"), {}, recImported, recImported, QStringLiteral("song-imp")},
-            {QStringLiteral("/music/forgot.flac"), {}, recForgotten, recForgotten, QStringLiteral("song-fgt")},
+            {"/music/a.flac", fileA.toStdString(), canonA.toStdString(), canonA.toStdString(), "song-a"},
+            {"/music/nolearn.flac", fileNoLearn.toStdString(), canonA.toStdString(), canonA.toStdString(), "song-a"},
+            {"/music/imported.flac", {}, recImported.toStdString(), recImported.toStdString(), "song-imp"},
+            {"/music/forgot.flac", {}, recForgotten.toStdString(), recForgotten.toStdString(), "song-fgt"},
         };
-        const QSet<QString> noLearn = {QStringLiteral("/music/nolearn.flac")};
+        const std::unordered_set<std::string> noLearn = {"/music/nolearn.flac"};
+
+        const auto affAt = [](const auto &m, const std::string &k) {
+            const auto it = m.find(k);
+            return it != m.end() ? it->second : TrackScorer::Affinity{};
+        };
 
         const auto aff = compiled.snapshot->resolveForLibrary(library, noLearn);
-        QVERIFY(!aff.contains(QStringLiteral("/music/nolearn.flac")));
+        QVERIFY(!aff.contains("/music/nolearn.flac"));
 
         // Song A: 2 post-cutoff plays (1 finished, 1 early skip), 1 imported listen via recAlias, max baseline 11.
-        const auto aAff = aff.value(QStringLiteral("/music/a.flac"));
+        const auto aAff = affAt(aff, "/music/a.flac");
         QCOMPARE(aAff.playEvents, 2);
         QCOMPARE(aAff.finished, 1);
         QCOMPARE(aAff.skipped, 1);
@@ -337,18 +342,18 @@ private slots:
         QCOMPARE(aAff.lastPlayedAtSecs, qint64(1700002000));
 
         // Imported-only track: lastPlayedAtSecs MUST be populated from history_listen so Rediscovery works!
-        const auto impAff = aff.value(QStringLiteral("/music/imported.flac"));
+        const auto impAff = affAt(aff, "/music/imported.flac");
         QCOMPARE(impAff.playEvents, 0);
         QCOMPARE(impAff.listenCount, 1);
         QCOMPARE(impAff.lastPlayedAtSecs, oldImportedAt);
         TrackScorer::Candidate impCand;
-        impCand.path = QStringLiteral("/music/imported.flac");
+        impCand.path = "/music/imported.flac";
         impCand.effectiveRating0To100 = 80;
         impCand.hasUserRating = true;
         QVERIFY(RadioMix::isRediscoveryCandidate(impCand, impAff, oldImportedAt + 200 * 86400, 180));
 
         // Forgotten track: pre-cutoff play & pre-cutoff imported listen dropped; post-cutoff imported listen survives!
-        const auto fgtAff = aff.value(QStringLiteral("/music/forgot.flac"));
+        const auto fgtAff = affAt(aff, "/music/forgot.flac");
         QCOMPARE(fgtAff.playEvents, 0);
         QCOMPARE(fgtAff.listenCount, 1);
         QCOMPARE(fgtAff.lastPlayedAtSecs, qint64(1700005000));
@@ -364,9 +369,9 @@ private slots:
         HistoryAffinityDelta delta;
         delta.recordPlay("/music/imported.flac", "", recImported.toStdString(), 1700009999, true, false);
         const auto withDelta = warm.snapshot->resolveForLibrary(library, noLearn, &delta);
-        QCOMPARE(withDelta.value(QStringLiteral("/music/imported.flac")).playEvents, 1);
-        QCOMPARE(withDelta.value(QStringLiteral("/music/imported.flac")).finished, 1);
-        QCOMPARE(withDelta.value(QStringLiteral("/music/imported.flac")).lastPlayedAtSecs, qint64(1700009999));
+        QCOMPARE(affAt(withDelta, "/music/imported.flac").playEvents, 1);
+        QCOMPARE(affAt(withDelta, "/music/imported.flac").finished, 1);
+        QCOMPARE(affAt(withDelta, "/music/imported.flac").lastPlayedAtSecs, qint64(1700009999));
 
         // Direct CatalogueSnapshot zero-materialization resolver parity (resolveForCatalogue).
         {
@@ -374,13 +379,13 @@ private slots:
             catIn.catalogueRevision = 1;
             const auto addTrack = [&](const QString &path, const QString &fid, const QString &rec, const QString &canon) {
                 CatalogueBuildTrack bt;
-                bt.record.path = path;
-                bt.record.filename = QFileInfo(path).fileName();
-                bt.record.localFile = LocalFileIdentity{fid, 1, {}, false};
+                bt.record.path = path.toStdString();
+                bt.record.filename = QFileInfo(path).fileName().toStdString();
+                bt.record.localFile = LocalFileIdentity{fid.toStdString(), 1, {}, false};
                 LocalCatalogueIdentity lc;
-                lc.observedRecording = rec;
-                lc.recording = rec;
-                lc.canonicalRecording = canon;
+                lc.observedRecording = rec.toStdString();
+                lc.recording = rec.toStdString();
+                lc.canonicalRecording = canon.toStdString();
                 bt.record.localCatalogue = std::move(lc);
                 bt.supportedAudio = true;
                 bt.hasRadioSummary = true;
@@ -390,28 +395,28 @@ private slots:
             addTrack(QStringLiteral("/music/nolearn.flac"), fileNoLearn, canonA, canonA);
             addTrack(QStringLiteral("/music/imported.flac"), mintId("file"), recImported, recImported);
             addTrack(QStringLiteral("/music/forgot.flac"), mintId("file"), recForgotten, recForgotten);
-            const QString catPath = temp.filePath(QStringLiteral("test-cat.idx"));
+            const std::string catPath = temp.filePath(QStringLiteral("test-cat.idx")).toStdString();
             QVERIFY(writeCatalogueProjection(catPath, "cat-stamp-1", catIn));
             const auto catSnap = CatalogueSnapshot::open(catPath, "cat-stamp-1");
             QVERIFY(catSnap != nullptr);
-            const QHash<QString, QString> songKeys{
-                {QStringLiteral("/music/a.flac"), QStringLiteral("song-a")},
-                {QStringLiteral("/music/nolearn.flac"), QStringLiteral("song-a")},
-                {QStringLiteral("/music/imported.flac"), QStringLiteral("song-imp")},
-                {QStringLiteral("/music/forgot.flac"), QStringLiteral("song-fgt")},
+            const std::unordered_map<std::string, std::string> songKeys{
+                {"/music/a.flac", "song-a"},
+                {"/music/nolearn.flac", "song-a"},
+                {"/music/imported.flac", "song-imp"},
+                {"/music/forgot.flac", "song-fgt"},
             };
             const auto aliases = core->allRecordingAliases();
             QVERIFY(aliases.has_value());
             const auto catAff = warm.snapshot->resolveForCatalogue(*catSnap, songKeys, noLearn, &*aliases, &delta);
-            QVERIFY(!catAff.contains(QStringLiteral("/music/nolearn.flac")));
-            QCOMPARE(catAff.value(QStringLiteral("/music/a.flac")).playEvents, aAff.playEvents);
-            QCOMPARE(catAff.value(QStringLiteral("/music/a.flac")).listenCount, aAff.listenCount);
-            QCOMPARE(catAff.value(QStringLiteral("/music/a.flac")).baselineMax, aAff.baselineMax);
-            QCOMPARE(catAff.value(QStringLiteral("/music/a.flac")).lastPlayedAtSecs, aAff.lastPlayedAtSecs);
-            QCOMPARE(catAff.value(QStringLiteral("/music/imported.flac")).playEvents, 1);
-            QCOMPARE(catAff.value(QStringLiteral("/music/imported.flac")).listenCount, 1);
-            QCOMPARE(catAff.value(QStringLiteral("/music/imported.flac")).lastPlayedAtSecs, qint64(1700009999));
-            QCOMPARE(catAff.value(QStringLiteral("/music/forgot.flac")).listenCount, 1);
+            QVERIFY(!catAff.contains("/music/nolearn.flac"));
+            QCOMPARE(affAt(catAff, "/music/a.flac").playEvents, aAff.playEvents);
+            QCOMPARE(affAt(catAff, "/music/a.flac").listenCount, aAff.listenCount);
+            QCOMPARE(affAt(catAff, "/music/a.flac").baselineMax, aAff.baselineMax);
+            QCOMPARE(affAt(catAff, "/music/a.flac").lastPlayedAtSecs, aAff.lastPlayedAtSecs);
+            QCOMPARE(affAt(catAff, "/music/imported.flac").playEvents, 1);
+            QCOMPARE(affAt(catAff, "/music/imported.flac").listenCount, 1);
+            QCOMPARE(affAt(catAff, "/music/imported.flac").lastPlayedAtSecs, qint64(1700009999));
+            QCOMPARE(affAt(catAff, "/music/forgot.flac").listenCount, 1);
 
             // Live forget cutoff must scrub pre-existing snapshot rows in resolveForCatalogue
             // (matching resolveForLibrary) for both path-scoped and recording-scoped cutoffs.
@@ -421,22 +426,22 @@ private slots:
             const auto catPathForgot = warm.snapshot->resolveForCatalogue(
                 *catSnap, songKeys, noLearn, &*aliases, &pathForgetDelta);
             const auto libPathForgot = warm.snapshot->resolveForLibrary(library, noLearn, &pathForgetDelta);
-            QCOMPARE(catPathForgot.value(QStringLiteral("/music/a.flac")).playEvents, 0);
-            QCOMPARE(catPathForgot.value(QStringLiteral("/music/a.flac")).finished, 0);
-            QCOMPARE(catPathForgot.value(QStringLiteral("/music/a.flac")).skipped, 0);
-            QCOMPARE(catPathForgot.value(QStringLiteral("/music/a.flac")).listenCount, 0);
-            QCOMPARE(catPathForgot.value(QStringLiteral("/music/a.flac")).lastPlayedAtSecs, qint64(0));
-            QCOMPARE(catPathForgot.value(QStringLiteral("/music/a.flac")).baselineMax,
-                     libPathForgot.value(QStringLiteral("/music/a.flac")).baselineMax);
+            QCOMPARE(affAt(catPathForgot, "/music/a.flac").playEvents, 0);
+            QCOMPARE(affAt(catPathForgot, "/music/a.flac").finished, 0);
+            QCOMPARE(affAt(catPathForgot, "/music/a.flac").skipped, 0);
+            QCOMPARE(affAt(catPathForgot, "/music/a.flac").listenCount, 0);
+            QCOMPARE(affAt(catPathForgot, "/music/a.flac").lastPlayedAtSecs, qint64(0));
+            QCOMPARE(affAt(catPathForgot, "/music/a.flac").baselineMax,
+                     affAt(libPathForgot, "/music/a.flac").baselineMax);
 
             HistoryAffinityDelta recForgetDelta;
             const std::vector<std::string> forgetRec{canonA.toStdString()};
             recForgetDelta.recordForget({}, forgetRec, aAff.lastPlayedAtSecs + 10, /*includeImported=*/true);
             const auto catRecForgot = warm.snapshot->resolveForCatalogue(
                 *catSnap, songKeys, noLearn, &*aliases, &recForgetDelta);
-            QCOMPARE(catRecForgot.value(QStringLiteral("/music/a.flac")).playEvents, 0);
-            QCOMPARE(catRecForgot.value(QStringLiteral("/music/a.flac")).listenCount, 0);
-            QCOMPARE(catRecForgot.value(QStringLiteral("/music/a.flac")).lastPlayedAtSecs, qint64(0));
+            QCOMPARE(affAt(catRecForgot, "/music/a.flac").playEvents, 0);
+            QCOMPARE(affAt(catRecForgot, "/music/a.flac").listenCount, 0);
+            QCOMPARE(affAt(catRecForgot, "/music/a.flac").lastPlayedAtSecs, qint64(0));
         }
 
         // Fallback mode (mmap disabled): exact same resolved affinities.
@@ -444,11 +449,11 @@ private slots:
             historyPath, *core, &pathToFile, {}, /*writeProjectionFile=*/false);
         QVERIFY(fallbackCompiled.ok && fallbackCompiled.fallback != nullptr);
         const auto fbAff = resolveHistoryAffinityFallback(*fallbackCompiled.fallback, library, noLearn);
-        QCOMPARE(fbAff.value(QStringLiteral("/music/a.flac")).playEvents, aAff.playEvents);
-        QCOMPARE(fbAff.value(QStringLiteral("/music/a.flac")).listenCount, aAff.listenCount);
-        QCOMPARE(fbAff.value(QStringLiteral("/music/a.flac")).baselineMax, aAff.baselineMax);
-        QCOMPARE(fbAff.value(QStringLiteral("/music/imported.flac")).lastPlayedAtSecs, oldImportedAt);
-        QCOMPARE(fbAff.value(QStringLiteral("/music/forgot.flac")).listenCount, 1);
+        QCOMPARE(affAt(fbAff, "/music/a.flac").playEvents, aAff.playEvents);
+        QCOMPARE(affAt(fbAff, "/music/a.flac").listenCount, aAff.listenCount);
+        QCOMPARE(affAt(fbAff, "/music/a.flac").baselineMax, aAff.baselineMax);
+        QCOMPARE(affAt(fbAff, "/music/imported.flac").lastPlayedAtSecs, oldImportedAt);
+        QCOMPARE(affAt(fbAff, "/music/forgot.flac").listenCount, 1);
 
         // Adding a new SameAs alias in Core MUST invalidate the history-affinity stamp immediately.
         const QString recOther = mintId("recording");

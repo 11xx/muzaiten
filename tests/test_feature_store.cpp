@@ -1,4 +1,4 @@
-#include "db/SqlUtilQt.h"
+#include "TestSqlUtilQt.h"
 #include "features/AnalysisSource.h"
 #include "features/FeatureStore.h"
 
@@ -347,25 +347,25 @@ void FeatureStoreTest::absentFileIsClosed()
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
 
-    FeatureStore store(temp.filePath(QStringLiteral("missing.sqlite")));
+    FeatureStore store(temp.filePath(QStringLiteral("missing.sqlite")).toStdString());
     QVERIFY(!store.isOpen());
     QCOMPARE(store.schemaVersion(), -1);
-    QCOMPARE(store.contentGroupForPath(QStringLiteral("/music/a.flac")), -1);
-    QVERIFY(store.contentGroupsForPaths({QStringLiteral("/music/a.flac")}).isEmpty());
-    QVERIFY(store.pathsInGroup(10).isEmpty());
+    QCOMPARE(store.contentGroupForPath("/music/a.flac"), std::int64_t(-1));
+    QVERIFY(store.contentGroupsForPaths({"/music/a.flac"}).empty());
+    QVERIFY(store.pathsInGroup(10).empty());
     QVERIFY(!store.scalarsForGroup(10).valid);
-    QVERIFY(store.scalarsForGroups({10}).isEmpty());
+    QVERIFY(store.scalarsForGroups({10}).empty());
 
     const FeatureStore::Status status = store.status();
-    QCOMPARE(status.files, 0);
-    QCOMPARE(status.ok, 0);
-    QCOMPARE(status.failed, 0);
-    QCOMPARE(status.groups, 0);
-    QCOMPARE(status.featured, 0);
-    QCOMPARE(status.featuredFresh, 0);
-    QCOMPARE(status.featuredStale, 0);
-    QVERIFY(status.dspVersion.isEmpty());
-    QVERIFY(status.expectedDspVersion.isEmpty());
+    QCOMPARE(status.files, std::int64_t(0));
+    QCOMPARE(status.ok, std::int64_t(0));
+    QCOMPARE(status.failed, std::int64_t(0));
+    QCOMPARE(status.groups, std::int64_t(0));
+    QCOMPARE(status.featured, std::int64_t(0));
+    QCOMPARE(status.featuredFresh, std::int64_t(0));
+    QCOMPARE(status.featuredStale, std::int64_t(0));
+    QVERIFY(status.dspVersion.empty());
+    QVERIFY(status.expectedDspVersion.empty());
 }
 
 void FeatureStoreTest::versionMismatchIsClosed()
@@ -376,10 +376,10 @@ void FeatureStoreTest::versionMismatchIsClosed()
     QString error;
     const QString path = createFixture(temp, 6, &error);
     QVERIFY2(!path.isEmpty(), qPrintable(error));
-    FeatureStore store(path);
+    FeatureStore store(path.toStdString());
     QVERIFY(!store.isOpen());
     QCOMPARE(store.schemaVersion(), -1);
-    QCOMPARE(store.contentGroupForPath(QStringLiteral("/music/a.flac")), -1);
+    QCOMPARE(store.contentGroupForPath("/music/a.flac"), std::int64_t(-1));
 }
 
 void FeatureStoreTest::versionFourIsOpen()
@@ -392,7 +392,7 @@ void FeatureStoreTest::versionFourIsOpen()
     QString error;
     const QString path = createFixture(temp, 4, &error);
     QVERIFY2(!path.isEmpty(), qPrintable(error));
-    FeatureStore store(path);
+    FeatureStore store(path.toStdString());
     QVERIFY(store.isOpen());
     QCOMPARE(store.schemaVersion(), 4);
     QVERIFY(store.scalarsForGroup(10).valid);
@@ -415,25 +415,25 @@ void FeatureStoreTest::versionFiveReadsOnlyActiveGeneration()
             "INSERT INTO embeddings VALUES(10, 2, 2, x'000000000000803f')").has_value());
     }
     {
-        FeatureStore store(path);
+        FeatureStore store(path.toStdString());
         QVERIFY(store.isOpen());
         QCOMPARE(store.schemaVersion(), 5);
         QCOMPARE(store.embeddingForGroup(10).at(0), 1.0F);
-        QCOMPARE(store.neighborsOfGroup(10, 1).size(), 1);
+        QCOMPARE(store.neighborsOfGroup(10, 1).size(), std::size_t{1});
         const auto generation = store.activeSemanticGeneration();
         QVERIFY(generation.valid());
-        QCOMPARE(generation.model, QStringLiteral("fixture-model"));
+        QCOMPARE(generation.model, std::string("fixture-model"));
     }
     {
         auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path));
         QVERIFY(db.has_value());
         QVERIFY(db->exec("UPDATE semantic_generations SET active = (id = 2)").has_value());
     }
-    FeatureStore partial(path);
+    FeatureStore partial(path.toStdString());
     QCOMPARE(partial.embeddingForGroup(10).at(1), 1.0F);
-    QVERIFY(partial.embeddingForGroup(11).isEmpty());
-    QVERIFY(partial.neighborsOfGroup(10, 1).isEmpty());
-    QCOMPARE(partial.activeSemanticGeneration().featureRevision, QStringLiteral("new-revision"));
+    QVERIFY(partial.embeddingForGroup(11).empty());
+    QVERIFY(partial.neighborsOfGroup(10, 1).empty());
+    QCOMPARE(partial.activeSemanticGeneration().featureRevision, std::string("new-revision"));
 }
 
 void FeatureStoreTest::versionTwoIsOpen()
@@ -444,10 +444,10 @@ void FeatureStoreTest::versionTwoIsOpen()
     QString error;
     const QString path = createFixture(temp, 2, &error);
     QVERIFY2(!path.isEmpty(), qPrintable(error));
-    FeatureStore store(path);
+    FeatureStore store(path.toStdString());
     QVERIFY(store.isOpen());
     QCOMPARE(store.schemaVersion(), 2);
-    QCOMPARE(store.contentGroupForPath(QStringLiteral("/music/a.flac")), 10);
+    QCOMPARE(store.contentGroupForPath("/music/a.flac"), std::int64_t(10));
     QVERIFY(store.scalarsForGroup(10).valid);
 }
 
@@ -459,10 +459,10 @@ void FeatureStoreTest::versionThreeIsOpen()
     QString error;
     const QString path = createFixture(temp, 3, &error);
     QVERIFY2(!path.isEmpty(), qPrintable(error));
-    FeatureStore store(path);
+    FeatureStore store(path.toStdString());
     QVERIFY(store.isOpen());
     QCOMPARE(store.schemaVersion(), 3);
-    QCOMPARE(store.contentGroupForPath(QStringLiteral("/music/a.flac")), 10);
+    QCOMPARE(store.contentGroupForPath("/music/a.flac"), std::int64_t(10));
 
     const FeatureStore::Scalars groupA = store.scalarsForGroup(10);
     QVERIFY(groupA.valid);
@@ -480,20 +480,20 @@ void FeatureStoreTest::groupLookupsRoundTrip()
     QString error;
     const QString path = createFixture(temp, 1, &error);
     QVERIFY2(!path.isEmpty(), qPrintable(error));
-    FeatureStore store(path);
+    FeatureStore store(path.toStdString());
     QVERIFY(store.isOpen());
     QCOMPARE(store.schemaVersion(), 1);
-    QCOMPARE(store.contentGroupForPath(QStringLiteral("/music/a.flac")), 10);
-    QCOMPARE(store.contentGroupForPath(QStringLiteral("/music/a-copy.wav")), 10);
-    QCOMPARE(store.contentGroupForPath(QStringLiteral("/music/b.flac")), 11);
-    QCOMPARE(store.contentGroupForPath(QStringLiteral("/music/broken.flac")), -1);
-    QCOMPARE(store.contentGroupForPath(QStringLiteral("/music/missing.flac")), -1);
+    QCOMPARE(store.contentGroupForPath("/music/a.flac"), std::int64_t(10));
+    QCOMPARE(store.contentGroupForPath("/music/a-copy.wav"), std::int64_t(10));
+    QCOMPARE(store.contentGroupForPath("/music/b.flac"), std::int64_t(11));
+    QCOMPARE(store.contentGroupForPath("/music/broken.flac"), std::int64_t(-1));
+    QCOMPARE(store.contentGroupForPath("/music/missing.flac"), std::int64_t(-1));
 
-    const QStringList paths = store.pathsInGroup(10);
-    QCOMPARE(paths.size(), 2);
-    QVERIFY(paths.contains(QStringLiteral("/music/a-copy.wav")));
-    QVERIFY(paths.contains(QStringLiteral("/music/a.flac")));
-    QVERIFY(store.pathsInGroup(999).isEmpty());
+    const std::vector<std::string> paths = store.pathsInGroup(10);
+    QCOMPARE(paths.size(), std::size_t{2});
+    QVERIFY(std::find(paths.begin(), paths.end(), std::string("/music/a-copy.wav")) != paths.end());
+    QVERIFY(std::find(paths.begin(), paths.end(), std::string("/music/a.flac")) != paths.end());
+    QVERIFY(store.pathsInGroup(999).empty());
 }
 
 void FeatureStoreTest::batchLookupsAndScalarsRoundTrip()
@@ -504,15 +504,15 @@ void FeatureStoreTest::batchLookupsAndScalarsRoundTrip()
     QString error;
     const QString path = createFixture(temp, 1, &error);
     QVERIFY2(!path.isEmpty(), qPrintable(error));
-    FeatureStore store(path);
-    const QHash<QString, qint64> groups = store.contentGroupsForPaths({
-        QStringLiteral("/music/a.flac"),
-        QStringLiteral("/music/b.flac"),
-        QStringLiteral("/music/missing.flac"),
+    FeatureStore store(path.toStdString());
+    const std::unordered_map<std::string, std::int64_t> groups = store.contentGroupsForPaths({
+        "/music/a.flac",
+        "/music/b.flac",
+        "/music/missing.flac",
     });
-    QCOMPARE(groups.size(), 2);
-    QCOMPARE(groups.value(QStringLiteral("/music/a.flac")), 10);
-    QCOMPARE(groups.value(QStringLiteral("/music/b.flac")), 11);
+    QCOMPARE(groups.size(), std::size_t{2});
+    QCOMPARE(groups.at("/music/a.flac"), std::int64_t(10));
+    QCOMPARE(groups.at("/music/b.flac"), std::int64_t(11));
 
     const FeatureStore::Scalars groupA = store.scalarsForGroup(10);
     QVERIFY(groupA.valid);
@@ -529,12 +529,12 @@ void FeatureStoreTest::batchLookupsAndScalarsRoundTrip()
     QCOMPARE(groupB.brightness, -1.0);
     QVERIFY(!store.scalarsForGroup(999).valid);
 
-    const QHash<qint64, FeatureStore::Scalars> many = store.scalarsForGroups({10, 11, 999});
-    QCOMPARE(many.size(), 2);
-    QVERIFY(many.value(10).valid);
-    QCOMPARE(many.value(10).tempoBpm, 120.5);
-    QVERIFY(many.value(11).valid);
-    QCOMPARE(many.value(11).energy, -1.0);
+    const std::unordered_map<std::int64_t, FeatureStore::Scalars> many = store.scalarsForGroups({10, 11, 999});
+    QCOMPARE(many.size(), std::size_t{2});
+    QVERIFY(many.at(10).valid);
+    QCOMPARE(many.at(10).tempoBpm, 120.5);
+    QVERIFY(many.at(11).valid);
+    QCOMPARE(many.at(11).energy, -1.0);
 }
 
 void FeatureStoreTest::statusCountsRows()
@@ -545,19 +545,19 @@ void FeatureStoreTest::statusCountsRows()
     QString error;
     const QString path = createFixture(temp, 1, &error);
     QVERIFY2(!path.isEmpty(), qPrintable(error));
-    FeatureStore store(path);
+    FeatureStore store(path.toStdString());
     const FeatureStore::Status status = store.status();
-    QCOMPARE(status.files, 4);
-    QCOMPARE(status.ok, 3);
-    QCOMPARE(status.failed, 1);
-    QCOMPARE(status.groups, 2);
-    QCOMPARE(status.featured, 2);
-    QCOMPARE(status.featuredFresh, 2);
-    QCOMPARE(status.featuredStale, 0);
+    QCOMPARE(status.files, std::int64_t(4));
+    QCOMPARE(status.ok, std::int64_t(3));
+    QCOMPARE(status.failed, std::int64_t(1));
+    QCOMPARE(status.groups, std::int64_t(2));
+    QCOMPARE(status.featured, std::int64_t(2));
+    QCOMPARE(status.featuredFresh, std::int64_t(2));
+    QCOMPARE(status.featuredStale, std::int64_t(0));
     // Missing store metadata is diagnostic only. Per-row version is the
     // authority, so current rows remain safe to serve.
-    QVERIFY(status.dspVersion.isEmpty());
-    QCOMPARE(status.expectedDspVersion, QLatin1String(Dsp::kDspVersion));
+    QVERIFY(status.dspVersion.empty());
+    QCOMPARE(status.expectedDspVersion, std::string(Dsp::kDspVersion));
 }
 
 void FeatureStoreTest::contentGroupIdsHonorMinimumSize()
@@ -568,11 +568,11 @@ void FeatureStoreTest::contentGroupIdsHonorMinimumSize()
     QString error;
     const QString path = createFixture(temp, 1, &error);
     QVERIFY2(!path.isEmpty(), qPrintable(error));
-    FeatureStore store(path);
+    FeatureStore store(path.toStdString());
 
-    QCOMPARE(store.contentGroupIds(1), QVector<qint64>({10, 11}));
-    QCOMPARE(store.contentGroupIds(2), QVector<qint64>({10}));
-    QVERIFY(store.contentGroupIds(3).isEmpty());
+    QCOMPARE(store.contentGroupIds(1), std::vector<std::int64_t>({10, 11}));
+    QCOMPARE(store.contentGroupIds(2), std::vector<std::int64_t>({10}));
+    QVERIFY(store.contentGroupIds(3).empty());
 }
 
 void FeatureStoreTest::versionOneEmbeddingReadsAreEmpty()
@@ -583,11 +583,11 @@ void FeatureStoreTest::versionOneEmbeddingReadsAreEmpty()
     QString error;
     const QString path = createFixture(temp, 1, &error);
     QVERIFY2(!path.isEmpty(), qPrintable(error));
-    FeatureStore store(path);
+    FeatureStore store(path.toStdString());
     QVERIFY(store.isOpen());
-    QVERIFY(store.embeddingForGroup(10).isEmpty());
-    QVERIFY(store.embeddingsForGroups({10, 11}).isEmpty());
-    QVERIFY(store.neighborsOfGroup(10, 10).isEmpty());
+    QVERIFY(store.embeddingForGroup(10).empty());
+    QVERIFY(store.embeddingsForGroups({10, 11}).empty());
+    QVERIFY(store.neighborsOfGroup(10, 10).empty());
 }
 
 void FeatureStoreTest::embeddingsAndNeighborsRoundTrip()
@@ -598,27 +598,27 @@ void FeatureStoreTest::embeddingsAndNeighborsRoundTrip()
     QString error;
     const QString path = createFixture(temp, 2, &error);
     QVERIFY2(!path.isEmpty(), qPrintable(error));
-    FeatureStore store(path);
+    FeatureStore store(path.toStdString());
     QVERIFY(store.isOpen());
 
-    const QVector<float> groupA = store.embeddingForGroup(10);
-    QCOMPARE(groupA.size(), 2);
+    const std::vector<float> groupA = store.embeddingForGroup(10);
+    QCOMPARE(groupA.size(), std::size_t{2});
     QCOMPARE(groupA.at(0), 1.0F);
     QCOMPARE(groupA.at(1), 0.0F);
-    QVERIFY(store.embeddingForGroup(999).isEmpty());
+    QVERIFY(store.embeddingForGroup(999).empty());
 
-    const QHash<qint64, QVector<float>> embeddings = store.embeddingsForGroups({10, 11, 999});
-    QCOMPARE(embeddings.size(), 2);
-    QCOMPARE(embeddings.value(11).size(), 2);
-    QCOMPARE(embeddings.value(11).at(0), 0.0F);
-    QCOMPARE(embeddings.value(11).at(1), 1.0F);
+    const std::unordered_map<std::int64_t, std::vector<float>> embeddings = store.embeddingsForGroups({10, 11, 999});
+    QCOMPARE(embeddings.size(), std::size_t{2});
+    QCOMPARE(embeddings.at(11).size(), std::size_t{2});
+    QCOMPARE(embeddings.at(11).at(0), 0.0F);
+    QCOMPARE(embeddings.at(11).at(1), 1.0F);
 
-    const QList<QPair<qint64, double>> neighbors = store.neighborsOfGroup(10, 10);
-    QCOMPARE(neighbors.size(), 1);
-    QCOMPARE(neighbors.first().first, qint64(11));
-    QCOMPARE(neighbors.first().second, 0.5);
-    QVERIFY(store.neighborsOfGroup(10, 0).isEmpty());
-    QVERIFY(store.neighborsOfGroup(999, 10).isEmpty());
+    const std::vector<std::pair<std::int64_t, double>> neighbors = store.neighborsOfGroup(10, 10);
+    QCOMPARE(neighbors.size(), std::size_t{1});
+    QCOMPARE(neighbors.front().first, std::int64_t(11));
+    QCOMPARE(neighbors.front().second, 0.5);
+    QVERIFY(store.neighborsOfGroup(10, 0).empty());
+    QVERIFY(store.neighborsOfGroup(999, 10).empty());
 }
 
 void FeatureStoreTest::staleVersionRowsAreHiddenFromScalarReads()
@@ -635,22 +635,22 @@ void FeatureStoreTest::staleVersionRowsAreHiddenFromScalarReads()
                                 &error),
              qPrintable(error));
 
-    FeatureStore store(path);
+    FeatureStore store(path.toStdString());
     QVERIFY(store.isOpen());
     QVERIFY(!store.scalarsForGroup(10).valid);
     QVERIFY(store.scalarsForGroup(11).valid);
 
-    const QHash<qint64, FeatureStore::Scalars> many = store.scalarsForGroups({10, 11});
-    QCOMPARE(many.size(), 1);
+    const std::unordered_map<std::int64_t, FeatureStore::Scalars> many = store.scalarsForGroups({10, 11});
+    QCOMPARE(many.size(), std::size_t{1});
     QVERIFY(!many.contains(10));
-    QVERIFY(many.value(11).valid);
+    QVERIFY(many.at(11).valid);
 
     const FeatureStore::Status status = store.status();
-    QCOMPARE(status.featured, 2);
-    QCOMPARE(status.featuredFresh, 1);
-    QCOMPARE(status.featuredStale, 1);
-    QCOMPARE(status.dspVersion, QLatin1String(Dsp::kDspVersion));
-    QCOMPARE(status.expectedDspVersion, QLatin1String(Dsp::kDspVersion));
+    QCOMPARE(status.featured, std::int64_t(2));
+    QCOMPARE(status.featuredFresh, std::int64_t(1));
+    QCOMPARE(status.featuredStale, std::int64_t(1));
+    QCOMPARE(status.dspVersion, std::string(Dsp::kDspVersion));
+    QCOMPARE(status.expectedDspVersion, std::string(Dsp::kDspVersion));
 }
 
 void FeatureStoreTest::untouchedOldStoreServesNoScalars()
@@ -671,29 +671,29 @@ void FeatureStoreTest::untouchedOldStoreServesNoScalars()
     // stores without relying on an indexer open to stamp metadata first.
     QVERIFY2(setFixtureVersions(path, oldRows, QString(), &error), qPrintable(error));
     {
-        FeatureStore store(path);
+        FeatureStore store(path.toStdString());
         QVERIFY(store.isOpen());
         QVERIFY(!store.scalarsForGroup(10).valid);
-        QVERIFY(store.scalarsForGroups({10, 11}).isEmpty());
+        QVERIFY(store.scalarsForGroups({10, 11}).empty());
         const FeatureStore::Status status = store.status();
-        QVERIFY(status.dspVersion.isEmpty());
-        QCOMPARE(status.expectedDspVersion, QLatin1String(Dsp::kDspVersion));
-        QCOMPARE(status.featured, 2);
-        QCOMPARE(status.featuredFresh, 0);
-        QCOMPARE(status.featuredStale, 2);
+        QVERIFY(status.dspVersion.empty());
+        QCOMPARE(status.expectedDspVersion, std::string(Dsp::kDspVersion));
+        QCOMPARE(status.featured, std::int64_t(2));
+        QCOMPARE(status.featuredFresh, std::int64_t(0));
+        QCOMPARE(status.featuredStale, std::int64_t(2));
     }
 
     QVERIFY2(setFixtureVersions(path, {}, QStringLiteral("muzaiten-dsp-old"), &error), qPrintable(error));
-    FeatureStore store(path);
+    FeatureStore store(path.toStdString());
     QVERIFY(store.isOpen());
     QVERIFY(!store.scalarsForGroup(10).valid);
-    QVERIFY(store.scalarsForGroups({10, 11}).isEmpty());
+    QVERIFY(store.scalarsForGroups({10, 11}).empty());
     const FeatureStore::Status status = store.status();
-    QCOMPARE(status.dspVersion, QStringLiteral("muzaiten-dsp-old"));
-    QCOMPARE(status.expectedDspVersion, QLatin1String(Dsp::kDspVersion));
-    QCOMPARE(status.featured, 2);
-    QCOMPARE(status.featuredFresh, 0);
-    QCOMPARE(status.featuredStale, 2);
+    QCOMPARE(status.dspVersion, std::string("muzaiten-dsp-old"));
+    QCOMPARE(status.expectedDspVersion, std::string(Dsp::kDspVersion));
+    QCOMPARE(status.featured, std::int64_t(2));
+    QCOMPARE(status.featuredFresh, std::int64_t(0));
+    QCOMPARE(status.featuredStale, std::int64_t(2));
 }
 
 void FeatureStoreTest::openInspectedAndClosedHandleValidAndInvalidStores()
@@ -710,13 +710,13 @@ void FeatureStoreTest::openInspectedAndClosedHandleValidAndInvalidStores()
     const QString validPath = createFixture(temp, FeatureStore::maximumSchemaVersion, &error);
     QVERIFY2(!validPath.isEmpty(), qPrintable(error));
 
-    QString inspectError;
-    auto opened = FeatureStore::openInspected(validPath, &inspectError);
-    QVERIFY2(inspectError.isEmpty(), qPrintable(inspectError));
+    std::string inspectError;
+    auto opened = FeatureStore::openInspected(validPath.toStdString(), &inspectError);
+    QVERIFY2(inspectError.empty(), inspectError.c_str());
     QVERIFY(opened != nullptr);
     QVERIFY(opened->isOpen());
     QCOMPARE(opened->schemaVersion(), FeatureStore::maximumSchemaVersion);
-    QCOMPARE(opened->contentGroupForPath(QStringLiteral("/music/a.flac")), 10);
+    QCOMPARE(opened->contentGroupForPath("/music/a.flac"), std::int64_t(10));
 
     const QString corruptPath = temp.filePath(QStringLiteral("corrupt.sqlite"));
     {
@@ -725,18 +725,18 @@ void FeatureStoreTest::openInspectedAndClosedHandleValidAndInvalidStores()
         bad.write("not a sqlite database");
     }
     inspectError.clear();
-    auto badStore = FeatureStore::openInspected(corruptPath, &inspectError);
+    auto badStore = FeatureStore::openInspected(corruptPath.toStdString(), &inspectError);
     QVERIFY(badStore != nullptr);
     QVERIFY(!badStore->isOpen());
-    QVERIFY(!inspectError.isEmpty());
+    QVERIFY(!inspectError.empty());
 
     const QString futurePath = temp.filePath(QStringLiteral("future.sqlite"));
     QVERIFY2(createFixtureDatabase(futurePath, FeatureStore::maximumSchemaVersion + 1, &error), qPrintable(error));
     inspectError.clear();
-    auto futureStore = FeatureStore::openInspected(futurePath, &inspectError);
+    auto futureStore = FeatureStore::openInspected(futurePath.toStdString(), &inspectError);
     QVERIFY(futureStore != nullptr);
     QVERIFY(!futureStore->isOpen());
-    QVERIFY2(inspectError.contains(QStringLiteral("Unsupported schema version")), qPrintable(inspectError));
+    QVERIFY2(inspectError.find("Unsupported schema version") != std::string::npos, inspectError.c_str());
 }
 
 void FeatureStoreTest::selectedGroupPathsRecoversBothRenamedCopies()
@@ -760,13 +760,13 @@ void FeatureStoreTest::selectedGroupPathsRecoversBothRenamedCopies()
         QCOMPARE(file.write(other), other.size());
     }
 
-    const auto witnessOrigA = AnalysisSource::observe(origA);
-    const auto witnessOrigB = AnalysisSource::observe(origB);
+    const auto witnessOrigA = AnalysisSource::observe(origA.toStdString());
+    const auto witnessOrigB = AnalysisSource::observe(origB.toStdString());
     QVERIFY(witnessOrigA && witnessOrigB);
-    qint64 budget = AnalysisSource::maxFileBytes;
-    const QString contentKeyA = AnalysisSource::contentKey(origA, *witnessOrigA, budget);
-    const QString contentKeyB = AnalysisSource::contentKey(origB, *witnessOrigB, budget);
-    QVERIFY(!contentKeyA.isEmpty());
+    std::int64_t budget = AnalysisSource::maxFileBytes;
+    const std::string contentKeyA = AnalysisSource::contentKey(origA.toStdString(), *witnessOrigA, budget);
+    const std::string contentKeyB = AnalysisSource::contentKey(origB.toStdString(), *witnessOrigB, budget);
+    QVERIFY(!contentKeyA.empty());
     QCOMPARE(contentKeyA, contentKeyB);
 
     const QString dbPath = temp.filePath(QStringLiteral("renamed-group.sqlite"));
@@ -799,8 +799,8 @@ void FeatureStoreTest::selectedGroupPathsRecoversBothRenamedCopies()
             QVERIFY(insertFile->exec().has_value());
             insertSource->resetAndClear();
             SqlUtil::bindText(*insertSource, 1, path);
-            SqlUtil::bindText(*insertSource, 2, AnalysisSource::version(witness));
-            SqlUtil::bindText(*insertSource, 3, key);
+            insertSource->bind(2, AnalysisSource::version(witness));
+            insertSource->bind(3, key);
             QVERIFY(insertSource->exec().has_value());
         }
     }
@@ -810,43 +810,49 @@ void FeatureStoreTest::selectedGroupPathsRecoversBothRenamedCopies()
     const QString renamedB = temp.filePath(QStringLiteral("renamed-b.bin"));
     QVERIFY(QFile::rename(origA, renamedA));
     QVERIFY(QFile::rename(origB, renamedB));
-    const auto witnessRenamedA = AnalysisSource::observe(renamedA);
-    const auto witnessRenamedB = AnalysisSource::observe(renamedB);
-    const auto witnessUnrelated = AnalysisSource::observe(unrelated);
+    const std::string renamedAStd = renamedA.toStdString();
+    const std::string renamedBStd = renamedB.toStdString();
+    const std::string unrelatedStd = unrelated.toStdString();
+    const auto witnessRenamedA = AnalysisSource::observe(renamedAStd);
+    const auto witnessRenamedB = AnalysisSource::observe(renamedBStd);
+    const auto witnessUnrelated = AnalysisSource::observe(unrelatedStd);
     QVERIFY(witnessRenamedA && witnessRenamedB && witnessUnrelated);
 
-    FeatureStore store(dbPath);
+    FeatureStore store(dbPath.toStdString());
     QVERIFY(store.isOpen());
 
     const auto selectedView = store.forSelectedFiles({
-        {renamedA, *witnessRenamedA},
-        {renamedB, *witnessRenamedB},
-        {unrelated, *witnessUnrelated},
+        {renamedAStd, *witnessRenamedA},
+        {renamedBStd, *witnessRenamedB},
+        {unrelatedStd, *witnessUnrelated},
     });
     QVERIFY(selectedView && selectedView->isOpen());
     const auto workerPeers = selectedView->selectedGroupPeers();
-    QCOMPARE(workerPeers.value(42), QStringList({renamedA, renamedB}));
+    QCOMPARE(workerPeers.at(42), std::vector<std::string>({renamedAStd, renamedBStd}));
 
-    QHash<QString, ScanReadWitness> witnesses{
-        {renamedA, *witnessRenamedA},
-        {renamedB, *witnessRenamedB},
-        {unrelated, *witnessUnrelated},
+    std::unordered_map<std::string, ScanReadWitness> witnesses{
+        {renamedAStd, *witnessRenamedA},
+        {renamedBStd, *witnessRenamedB},
+        {unrelatedStd, *witnessUnrelated},
     };
-    QStringList observedKeys;
-    const QStringList resolved = store.selectedGroupPathsForFile(
-        {renamedA, *witnessRenamedA},
-        [&](const QString &path) -> std::optional<ScanReadWitness> {
-            const auto it = witnesses.constFind(path);
-            return it == witnesses.constEnd() ? std::nullopt : std::optional<ScanReadWitness>(*it);
+    std::vector<std::string> observedKeys;
+    const std::vector<std::string> resolved = store.selectedGroupPathsForFile(
+        {renamedAStd, *witnessRenamedA},
+        [&](const std::string &path) -> std::optional<ScanReadWitness> {
+            const auto it = witnesses.find(path);
+            return it == witnesses.end() ? std::nullopt : std::optional<ScanReadWitness>(it->second);
         },
-        [&](qint64 groupId, const QStringList &contentKeys) {
+        [&](std::int64_t groupId, const std::vector<std::string> &contentKeys) {
             observedKeys = contentKeys;
-            QStringList extra = workerPeers.value(groupId);
-            extra.push_back(unrelated);
+            std::vector<std::string> extra;
+            if (auto it = workerPeers.find(groupId); it != workerPeers.end()) {
+                extra = it->second;
+            }
+            extra.push_back(unrelatedStd);
             return extra;
         });
-    QCOMPARE(observedKeys, QStringList({contentKeyA}));
-    QCOMPARE(resolved, QStringList({renamedA, renamedB}));
+    QCOMPARE(observedKeys, std::vector<std::string>({contentKeyA}));
+    QCOMPARE(resolved, std::vector<std::string>({renamedAStd, renamedBStd}));
 }
 
 void FeatureStoreTest::embeddingsRejectMixedLegacyModelsDualActiveGenerationsAndDimMismatch()
@@ -870,13 +876,13 @@ void FeatureStoreTest::embeddingsRejectMixedLegacyModelsDualActiveGenerationsAnd
         }
 
         {
-            FeatureStore store(path);
+            FeatureStore store(path.toStdString());
             QVERIFY(store.isOpen());
             const auto embs = store.embeddingsForGroups({10, 11});
-            QCOMPARE(embs.size(), 1);
+            QCOMPARE(embs.size(), std::size_t{1});
             QVERIFY(embs.contains(10));
             QVERIFY(!embs.contains(11));
-            QVERIFY(store.embeddingForGroup(11).isEmpty());
+            QVERIFY(store.embeddingForGroup(11).empty());
         }
 
         // Activate a second generation simultaneously -> mixed active generations -> empty fallback.
@@ -888,11 +894,11 @@ void FeatureStoreTest::embeddingsRejectMixedLegacyModelsDualActiveGenerationsAnd
         }
 
         {
-            FeatureStore store(path);
+            FeatureStore store(path.toStdString());
             QVERIFY(store.isOpen());
             QVERIFY(!store.activeSemanticGeneration().valid());
-            QVERIFY(store.embeddingsForGroups({10, 11}).isEmpty());
-            QVERIFY(store.embeddingForGroup(10).isEmpty());
+            QVERIFY(store.embeddingsForGroups({10, 11}).empty());
+            QVERIFY(store.embeddingForGroup(10).empty());
         }
     }
 
@@ -911,9 +917,9 @@ void FeatureStoreTest::embeddingsRejectMixedLegacyModelsDualActiveGenerationsAnd
                 "UPDATE embeddings SET model = 'other-model', version = 'v2' WHERE content_group_id = 11").has_value());
         }
 
-        FeatureStore store(path);
+        FeatureStore store(path.toStdString());
         QVERIFY(store.isOpen());
-        QVERIFY(store.embeddingsForGroups({10, 11}).isEmpty());
+        QVERIFY(store.embeddingsForGroups({10, 11}).empty());
     }
 }
 
@@ -924,14 +930,16 @@ void FeatureStoreTest::selectedEmbeddingsRequireProvenanceAndLiveWitness()
 
     const QString fileA = temp.filePath(QStringLiteral("qualified-a.flac"));
     const QString fileB = temp.filePath(QStringLiteral("unprovenanced-b.flac"));
+    const std::string fileAStd = fileA.toStdString();
+    const std::string fileBStd = fileB.toStdString();
     const auto writeBytes = [](const QString &path, const QByteArray &data) {
         QFile f(path);
         return f.open(QIODevice::WriteOnly) && f.write(data) == data.size();
     };
     QVERIFY(writeBytes(fileA, QByteArrayLiteral("qualified-audio-a")));
     QVERIFY(writeBytes(fileB, QByteArrayLiteral("unprovenanced-audio-b")));
-    const auto witA = AnalysisSource::observe(fileA);
-    const auto witB = AnalysisSource::observe(fileB);
+    const auto witA = AnalysisSource::observe(fileAStd);
+    const auto witB = AnalysisSource::observe(fileBStd);
     QVERIFY(witA && witB);
 
     const QString dbPath = temp.filePath(QStringLiteral("qualified-embs.sqlite"));
@@ -986,7 +994,7 @@ void FeatureStoreTest::selectedEmbeddingsRequireProvenanceAndLiveWitness()
             QVERIFY(insFile->exec().has_value());
             insSrc->resetAndClear();
             SqlUtil::bindText(*insSrc, 1, p);
-            SqlUtil::bindText(*insSrc, 2, AnalysisSource::version(w));
+            insSrc->bind(2, AnalysisSource::version(w));
             QVERIFY(insSrc->exec().has_value());
         }
 
@@ -1001,7 +1009,7 @@ void FeatureStoreTest::selectedEmbeddingsRequireProvenanceAndLiveWitness()
         QVERIFY(insEmbSrc.has_value());
         insEmbSrc->bind(1, 10);
         SqlUtil::bindText(*insEmbSrc, 2, fileA);
-        SqlUtil::bindText(*insEmbSrc, 3, AnalysisSource::version(*witA));
+        insEmbSrc->bind(3, AnalysisSource::version(*witA));
         QVERIFY(insEmbSrc->exec().has_value());
         // Group 11 provenance has stale file_version and empty content_key -> must not match empty content_key.
         insEmbSrc->resetAndClear();
@@ -1011,20 +1019,20 @@ void FeatureStoreTest::selectedEmbeddingsRequireProvenanceAndLiveWitness()
         QVERIFY(insEmbSrc->exec().has_value());
     }
 
-    FeatureStore store(dbPath);
+    FeatureStore store(dbPath.toStdString());
     QVERIFY(store.isOpen());
-    const auto selected = store.forSelectedFiles({{fileA, *witA}, {fileB, *witB}});
+    const auto selected = store.forSelectedFiles({{fileAStd, *witA}, {fileBStd, *witB}});
     QVERIFY(selected && selected->isOpen());
     const auto embs = selected->embeddingsForGroups({10, 11});
-    QCOMPARE(embs.size(), 1);
+    QCOMPARE(embs.size(), std::size_t{1});
     QVERIFY(embs.contains(10));
     QVERIFY(!embs.contains(11));
 
     // Mutate fileA on disk -> stale live witness rejects group 10 as well.
     QVERIFY(writeBytes(fileA, QByteArrayLiteral("modified-audio-a-changed-size")));
-    const auto staleSelected = store.forSelectedFiles({{fileA, *witA}, {fileB, *witB}});
+    const auto staleSelected = store.forSelectedFiles({{fileAStd, *witA}, {fileBStd, *witB}});
     QVERIFY(staleSelected && staleSelected->isOpen());
-    QVERIFY(staleSelected->embeddingsForGroups({10, 11}).isEmpty());
+    QVERIFY(staleSelected->embeddingsForGroups({10, 11}).empty());
 }
 
 QTEST_MAIN(FeatureStoreTest)

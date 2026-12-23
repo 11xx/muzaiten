@@ -18,6 +18,7 @@ using namespace muzaiten::domain;
 namespace {
 
 Value value(const QString &input) { return {input.toStdString()}; }
+Value value(const std::string &input) { return {input}; }
 Value value(quint64 input) { return {std::uint64_t(input)}; }
 Value value(bool input) { return {input}; }
 
@@ -180,8 +181,7 @@ Value publicAttribution(const Reference &subjectRef, std::optional<std::string_v
 {
     auto body = object();
     setMember(body, "scope", stringValue("public"));
-    const std::string key = subjectRef.service.toStdString() + "/" + subjectRef.item.toStdString()
-        + ":" + subjectRef.key.toStdString();
+    const std::string key = subjectRef.service + "/" + subjectRef.item + ":" + subjectRef.key;
     setMember(body, "key", stringValue(key));
     if (listingId && !listingId->empty()) setMember(body, "ref", stringValue(*listingId));
     return body;
@@ -241,11 +241,11 @@ bool isPublicCatalogueSubject(const QStringList &declaredServices, const Item &i
 {
     if (item.isBatchWrapper() || item.source.reportedScope != ReportedScope::Public)
         return false;
-    if (!declaredServices.contains(item.source.ref.service))
+    if (!declaredServices.contains(QString::fromStdString(item.source.ref.service)))
         return false;
-    const auto service = item.source.ref.service.toStdString();
-    const auto itemKind = item.source.ref.item.toStdString();
-    const auto key = item.source.ref.key.toStdString();
+    const auto &service = item.source.ref.service;
+    const auto &itemKind = item.source.ref.item;
+    const auto &key = item.source.ref.key;
     const auto profile = registeredServiceItem(service, itemKind);
     if (!profile || !isCompatibleRegistrySubject(item.kind, profile->subject))
         return false;
@@ -256,11 +256,11 @@ bool isPublicCatalogueArtist(const QStringList &declaredServices, const Source &
 {
     if (artist.reportedScope != ReportedScope::Public)
         return false;
-    if (!declaredServices.contains(artist.ref.service))
+    if (!declaredServices.contains(QString::fromStdString(artist.ref.service)))
         return false;
-    const auto service = artist.ref.service.toStdString();
-    const auto itemKind = artist.ref.item.toStdString();
-    const auto key = artist.ref.key.toStdString();
+    const auto &service = artist.ref.service;
+    const auto &itemKind = artist.ref.item;
+    const auto &key = artist.ref.key;
     const auto profile = registeredServiceItem(service, itemKind);
     if (!profile || profile->subject != "artist")
         return false;
@@ -276,9 +276,9 @@ bool isPublicCatalogueListing(const QStringList &declaredServices, const Item &i
     const auto &listing = *item.listing;
     if (listing.source.reportedScope != ReportedScope::Public)
         return false;
-    if (!declaredServices.contains(listing.source.ref.service))
+    if (!declaredServices.contains(QString::fromStdString(listing.source.ref.service)))
         return false;
-    if (!isRegisteredService(listing.source.ref.service.toStdString()))
+    if (!isRegisteredService(listing.source.ref.service))
         return false;
     // Directly registered playable tuple stated on the listing matching the subject reference.
     if (listing.source.ref == item.source.ref)
@@ -286,8 +286,8 @@ bool isPublicCatalogueListing(const QStringList &declaredServices, const Item &i
     // Shared-key-space listing must explicitly state its owning-service listing identifier.
     if (listing.source.ref.key != item.source.ref.key)
         return false;
-    const std::string expectedRaw = item.source.ref.service.toStdString() + "/"
-        + item.source.ref.item.toStdString() + ":" + item.source.ref.key.toStdString();
+    const std::string expectedRaw = item.source.ref.service + "/"
+        + item.source.ref.item + ":" + item.source.ref.key;
     const auto expectedCanonical = normalizeIdentifier(expectedRaw, false);
     if (!expectedCanonical)
         return false;
@@ -333,7 +333,7 @@ PreparedObservation::PreparedObservation(Spec spec)
 
 std::optional<ObservationIdentity> PreparedObservation::artistIdentity(const Source &artist) const
 {
-    if (artist.ref.service.isEmpty() || artist.ref.item.isEmpty() || artist.ref.key.isEmpty())
+    if (artist.ref.service.empty() || artist.ref.item.empty() || artist.ref.key.empty())
         return std::nullopt;
     if (scope == ObservationScope::Public) {
         if (!isPublicCatalogueArtist(declaredServices, artist))
@@ -403,8 +403,7 @@ std::vector<PreparedObservation::DesiredIdentifiedBy> PreparedObservation::desir
         const auto &identity = required[i];
         if (identity.scope != ObservationScope::Public || identity.recordKind != RecordKind::Artist)
             continue;
-        const std::string raw = identity.ref.service.toStdString() + "/"
-            + identity.ref.item.toStdString() + ":" + identity.ref.key.toStdString();
+        const std::string raw = identity.ref.service + "/" + identity.ref.item + ":" + identity.ref.key;
         const auto canonical = normalizeIdentifier(raw, false);
         if (!canonical || !isCompatiblePublicIdentifier(*canonical, "artist")) continue;
         if (seen.emplace(i, *canonical).second)
@@ -422,8 +421,11 @@ Bytes PreparedObservation::encodeAct() const
         ordinals.insert(key, std::to_string(keys.size()));
         Value::Array parts;
         parts.push_back(Value{static_cast<std::uint64_t>(key.scope)});
-        for (const auto *text : {&key.extension, &key.account, &key.ref.service, &key.ref.item, &key.ref.key})
-            parts.push_back(value(*text));
+        parts.push_back(value(key.extension));
+        parts.push_back(value(key.account));
+        parts.push_back(value(key.ref.service));
+        parts.push_back(value(key.ref.item));
+        parts.push_back(value(key.ref.key));
         parts.push_back(stringValue(recordName(key.recordKind)));
         keys.push_back(Value{std::move(parts)});
     }
@@ -565,7 +567,7 @@ PreparedObservation::materialize(const ObservationAssignments &assignments, cons
             } else {
                 setMember(listing, "scope", stringValue("account"));
                 // Each segment is a checked token. The service and opaque key have their own members.
-                const QStringList instance{ownerExtension, ownerAccount, listingRef->item,
+                const QStringList instance{ownerExtension, ownerAccount, QString::fromStdString(listingRef->item),
                                            QString::fromUtf8(recordName(subject.recordKind))};
                 setMember(listing, "instance", value(instance.join(u'/')));
             }
@@ -596,7 +598,7 @@ PreparedObservation::materialize(const ObservationAssignments &assignments, cons
         if (scope == ObservationScope::Public) {
             auto observation = object();
             setMember(observation, "service", value(subject.ref.service));
-            if (!subject.ref.item.isEmpty()) setMember(observation, "item", value(subject.ref.item));
+            if (!subject.ref.item.empty()) setMember(observation, "item", value(subject.ref.item));
             setMember(observation, "key", value(subject.ref.key));
             putFact(observation, "supplier", item.supplier);
             setMember(observation, "fields", std::move(fieldsBody));
@@ -612,7 +614,8 @@ PreparedObservation::materialize(const ObservationAssignments &assignments, cons
                 setMember(source, "listing", stringValue(*listingIdOpt));
             } else {
                 const QString sourceKey = QStringList{ownerExtension, ownerAccount,
-                    subject.ref.service, subject.ref.item, subject.ref.key}.join(u'/');
+                    QString::fromStdString(subject.ref.service), QString::fromStdString(subject.ref.item),
+                    QString::fromStdString(subject.ref.key)}.join(u'/');
                 setMember(source, "key", value(sourceKey));
             }
             auto observation = object();
@@ -751,9 +754,9 @@ std::optional<muzaiten::domain::AdmitCatalogue> PreparedObservation::domainMater
         id.scope = static_cast<ObservationScope>(k.scope);
         id.extension = QString::fromStdString(k.extension);
         id.account = QString::fromStdString(k.account);
-        id.ref.service = QString::fromStdString(k.service);
-        id.ref.item = QString::fromStdString(k.item);
-        id.ref.key = QString::fromStdString(k.key);
+        id.ref.service = k.service;
+        id.ref.item = k.item;
+        id.ref.key = k.key;
         id.recordKind = k.recordKind;
         qtAssignments.insert(std::move(id), v);
     }

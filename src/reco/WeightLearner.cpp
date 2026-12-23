@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace {
 
@@ -26,9 +29,10 @@ double sampleWeight(const WeightLearner::Sample &sample)
     return std::isfinite(sample.weight) ? std::max(0.0, sample.weight) : 0.0;
 }
 
-double finiteFeature(const WeightLearner::Sample &sample, const QString &componentName)
+double finiteFeature(const WeightLearner::Sample &sample, const std::string &componentName)
 {
-    const double value = sample.features.value(componentName, 0.0);
+    const auto it = sample.features.find(componentName);
+    const double value = it != sample.features.end() ? it->second : 0.0;
     return std::isfinite(value) ? value : 0.0;
 }
 
@@ -47,29 +51,29 @@ double clampedMultiplier(double coefficient, double defaultWeight)
     return std::clamp(clampedExp(-coefficient), 0.25, 4.0);
 }
 
-void setComponentWeight(TrackScorer::Weights &weights, const QString &componentName, double value)
+void setComponentWeight(TrackScorer::Weights &weights, std::string_view componentName, double value)
 {
-    if (componentName == QLatin1String("genre")) {
+    if (componentName == "genre") {
         weights.genreWeight = value;
-    } else if (componentName == QLatin1String("era")) {
+    } else if (componentName == "era") {
         weights.eraWeight = value;
-    } else if (componentName == QLatin1String("tempo")) {
+    } else if (componentName == "tempo") {
         weights.tempoWeight = value;
-    } else if (componentName == QLatin1String("energy")) {
+    } else if (componentName == "energy") {
         weights.energyWeight = value;
-    } else if (componentName == QLatin1String("audio")) {
+    } else if (componentName == "audio") {
         weights.audioWeight = value;
-    } else if (componentName == QLatin1String("rating")) {
+    } else if (componentName == "rating") {
         weights.ratingWeight = value;
-    } else if (componentName == QLatin1String("history")) {
+    } else if (componentName == "history") {
         weights.historyWeight = value;
-    } else if (componentName == QLatin1String("novelty")) {
+    } else if (componentName == "novelty") {
         weights.noveltyWeight = value;
-    } else if (componentName == QLatin1String("recency")) {
+    } else if (componentName == "recency") {
         weights.recencyPenalty = value;
-    } else if (componentName == QLatin1String("skips")) {
+    } else if (componentName == "skips") {
         weights.skipPenalty = value;
-    } else if (componentName == QLatin1String("same-artist")) {
+    } else if (componentName == "same-artist") {
         weights.sameArtistPenalty = value;
     }
 }
@@ -78,48 +82,48 @@ void setComponentWeight(TrackScorer::Weights &weights, const QString &componentN
 
 namespace WeightLearner {
 
-QVector<ComponentSpec> componentSpecs()
+std::vector<ComponentSpec> componentSpecs()
 {
     const TrackScorer::Weights defaults = TrackScorer::defaultWeights();
     return {
-        {QStringLiteral("genre"), QStringLiteral("genreWeight"), defaults.genreWeight},
-        {QStringLiteral("era"), QStringLiteral("eraWeight"), defaults.eraWeight},
-        {QStringLiteral("tempo"), QStringLiteral("tempoWeight"), defaults.tempoWeight},
-        {QStringLiteral("energy"), QStringLiteral("energyWeight"), defaults.energyWeight},
-        {QStringLiteral("audio"), QStringLiteral("audioWeight"), defaults.audioWeight},
-        {QStringLiteral("rating"), QStringLiteral("ratingWeight"), defaults.ratingWeight},
-        {QStringLiteral("history"), QStringLiteral("historyWeight"), defaults.historyWeight},
-        {QStringLiteral("novelty"), QStringLiteral("noveltyWeight"), defaults.noveltyWeight},
-        {QStringLiteral("recency"), QStringLiteral("recencyPenalty"), defaults.recencyPenalty},
-        {QStringLiteral("skips"), QStringLiteral("skipPenalty"), defaults.skipPenalty},
-        {QStringLiteral("same-artist"), QStringLiteral("sameArtistPenalty"), defaults.sameArtistPenalty},
+        {"genre", "genreWeight", defaults.genreWeight},
+        {"era", "eraWeight", defaults.eraWeight},
+        {"tempo", "tempoWeight", defaults.tempoWeight},
+        {"energy", "energyWeight", defaults.energyWeight},
+        {"audio", "audioWeight", defaults.audioWeight},
+        {"rating", "ratingWeight", defaults.ratingWeight},
+        {"history", "historyWeight", defaults.historyWeight},
+        {"novelty", "noveltyWeight", defaults.noveltyWeight},
+        {"recency", "recencyPenalty", defaults.recencyPenalty},
+        {"skips", "skipPenalty", defaults.skipPenalty},
+        {"same-artist", "sameArtistPenalty", defaults.sameArtistPenalty},
     };
 }
 
-bool componentWeight(const TrackScorer::Weights &weights, const QString &componentName, double *weight)
+bool componentWeight(const TrackScorer::Weights &weights, std::string_view componentName, double *weight)
 {
     double value = 0.0;
-    if (componentName == QLatin1String("genre")) {
+    if (componentName == "genre") {
         value = weights.genreWeight;
-    } else if (componentName == QLatin1String("era")) {
+    } else if (componentName == "era") {
         value = weights.eraWeight;
-    } else if (componentName == QLatin1String("tempo")) {
+    } else if (componentName == "tempo") {
         value = weights.tempoWeight;
-    } else if (componentName == QLatin1String("energy")) {
+    } else if (componentName == "energy") {
         value = weights.energyWeight;
-    } else if (componentName == QLatin1String("audio")) {
+    } else if (componentName == "audio") {
         value = weights.audioWeight;
-    } else if (componentName == QLatin1String("rating")) {
+    } else if (componentName == "rating") {
         value = weights.ratingWeight;
-    } else if (componentName == QLatin1String("history")) {
+    } else if (componentName == "history") {
         value = weights.historyWeight;
-    } else if (componentName == QLatin1String("novelty")) {
+    } else if (componentName == "novelty") {
         value = weights.noveltyWeight;
-    } else if (componentName == QLatin1String("recency")) {
+    } else if (componentName == "recency") {
         value = weights.recencyPenalty;
-    } else if (componentName == QLatin1String("skips")) {
+    } else if (componentName == "skips") {
         value = weights.skipPenalty;
-    } else if (componentName == QLatin1String("same-artist")) {
+    } else if (componentName == "same-artist") {
         value = weights.sameArtistPenalty;
     } else {
         return false;
@@ -130,7 +134,7 @@ bool componentWeight(const TrackScorer::Weights &weights, const QString &compone
     return true;
 }
 
-Result learn(const QVector<Sample> &samples, Options options)
+Result learn(const std::vector<Sample> &samples, Options options)
 {
     Result result;
     result.sampleCount = static_cast<int>(samples.size());
@@ -147,21 +151,19 @@ Result learn(const QVector<Sample> &samples, Options options)
     options.l2Lambda = std::max(0.0, options.l2Lambda);
 
     if (result.sampleCount < options.minSamples) {
-        result.error = QStringLiteral("not enough listening data yet (have %1, need %2)")
-                           .arg(result.sampleCount)
-                           .arg(options.minSamples);
+        result.error = "not enough listening data yet (have " + std::to_string(result.sampleCount)
+            + ", need " + std::to_string(options.minSamples) + ")";
         return result;
     }
     if (result.positiveLabels < options.minPositiveLabels) {
-        result.error = QStringLiteral("not enough early-skip listening data yet (have %1, need %2)")
-                           .arg(result.positiveLabels)
-                           .arg(options.minPositiveLabels);
+        result.error = "not enough early-skip listening data yet (have " + std::to_string(result.positiveLabels)
+            + ", need " + std::to_string(options.minPositiveLabels) + ")";
         return result;
     }
 
-    const QVector<ComponentSpec> specs = componentSpecs();
-    QVector<double> coefficients(specs.size(), 0.0);
-    QVector<int> nonZeroSamples(specs.size(), 0);
+    const std::vector<ComponentSpec> specs = componentSpecs();
+    std::vector<double> coefficients(specs.size(), 0.0);
+    std::vector<int> nonZeroSamples(specs.size(), 0);
 
     // Weighted logistic regression: every per-sample term (the error, the
     // class balance behind the intercept, and the normalizer) is scaled by
@@ -175,32 +177,32 @@ Result learn(const QVector<Sample> &samples, Options options)
     }
     const double n = positive + negative;
     if (n <= 0.0) {
-        result.error = QStringLiteral("listening data carries no weight");
+        result.error = "listening data carries no weight";
         return result;
     }
     double intercept = std::log(std::max(1e-6, positive) / std::max(1.0, negative));
 
-    QVector<double> gradients(specs.size(), 0.0);
+    std::vector<double> gradients(specs.size(), 0.0);
     for (int iteration = 0; iteration < options.iterations; ++iteration) {
         std::fill(gradients.begin(), gradients.end(), 0.0);
         double interceptGradient = 0.0;
 
         for (const Sample &sample : samples) {
             double z = intercept;
-            for (qsizetype i = 0; i < specs.size(); ++i) {
+            for (std::size_t i = 0; i < specs.size(); ++i) {
                 z += coefficients[i] * finiteFeature(sample, specs[i].componentName);
             }
 
             const double prediction = sigmoid(z);
             const double error = sampleWeight(sample) * (prediction - (sample.earlySkip ? 1.0 : 0.0));
             interceptGradient += error;
-            for (qsizetype i = 0; i < specs.size(); ++i) {
+            for (std::size_t i = 0; i < specs.size(); ++i) {
                 gradients[i] += error * finiteFeature(sample, specs[i].componentName);
             }
         }
 
         intercept -= options.learningRate * interceptGradient / n;
-        for (qsizetype i = 0; i < specs.size(); ++i) {
+        for (std::size_t i = 0; i < specs.size(); ++i) {
             const double regularized = gradients[i] / n + (options.l2Lambda * coefficients[i]) / n;
             coefficients[i] -= options.learningRate * regularized;
         }
@@ -208,7 +210,7 @@ Result learn(const QVector<Sample> &samples, Options options)
 
     result.suggestedWeights = TrackScorer::defaultWeights();
     result.components.reserve(specs.size());
-    for (qsizetype i = 0; i < specs.size(); ++i) {
+    for (std::size_t i = 0; i < specs.size(); ++i) {
         for (const Sample &sample : samples) {
             if (finiteFeature(sample, specs[i].componentName) != 0.0) {
                 ++nonZeroSamples[i];

@@ -1,6 +1,6 @@
 #include "app/RecoveryFolder.h"
 #include "app/StoreGeneration.h"
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "domain/Checkpoint.h"
 #include "domain/ProcessCoordinator.h"
 #include "musicdata/TransformRecords.h"

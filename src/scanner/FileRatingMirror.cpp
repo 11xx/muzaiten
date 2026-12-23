@@ -2,12 +2,15 @@
 
 #include "core/ScanReadWitness.h"
 #include "native/Crypto.h"
+#include "native/Utf8.h"
 #include "scanner/FileRatingContainer.h"
 #include "scanner/TagReader.h"
 
 #include <cerrno>
 #include <fcntl.h>
 #include <filesystem>
+#include <span>
+#include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -41,14 +44,14 @@ bool absolutePath(const std::string &path)
     return !path.empty() && path.front() == '/' && path.find('\0') == path.npos;
 }
 
-QString extension(const std::string &path)
+std::string extension(const std::string &path)
 {
     const std::string name = std::filesystem::path(path).filename().string();
     const std::size_t dot = name.rfind('.');
     if (dot == std::string::npos) {
         return {};
     }
-    return QString::fromUtf8(name.data() + dot + 1, static_cast<qsizetype>(name.size() - dot - 1)).toLower();
+    return muzaiten::native::toLowerAscii(std::string_view(name).substr(dot + 1));
 }
 
 struct OwnedFd {
@@ -99,18 +102,17 @@ bool openSelected(OwnedFd &file, const std::string &path, const ScanReadWitness 
     return file.isOpen() && stillSelected(file.fd, path, witness);
 }
 
-bool writeAllFd(int fd, QByteArrayView bytes)
+bool writeAllFd(int fd, std::string_view bytes)
 {
-    qsizetype offset = 0;
+    std::size_t offset = 0;
     while (offset < bytes.size()) {
-        const ssize_t n = ::write(fd, bytes.data() + offset,
-                                  static_cast<std::size_t>(bytes.size() - offset));
+        const ssize_t n = ::write(fd, bytes.data() + offset, bytes.size() - offset);
         if (n < 0) {
             if (errno == EINTR) continue;
             return false;
         }
         if (n == 0) return false;
-        offset += static_cast<qsizetype>(n);
+        offset += static_cast<std::size_t>(n);
     }
     return true;
 }
@@ -140,12 +142,11 @@ struct StagingFile {
     }
 };
 
-QByteArray sha256OneShot(QByteArrayView data)
+std::string sha256OneShot(std::string_view data)
 {
     const auto digest = muzaiten::native::sha256Bytes(
-        std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(data.data()),
-                                 static_cast<std::size_t>(data.size())));
-    return QByteArray(reinterpret_cast<const char *>(digest.data()), static_cast<qsizetype>(digest.size()));
+        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(data.data()), data.size()));
+    return std::string(reinterpret_cast<const char *>(digest.data()), digest.size());
 }
 
 std::expected<RatingFileBytes, RatingLayoutError> hashFile(RawFdReader &file, const RatingContainerHeader &header,

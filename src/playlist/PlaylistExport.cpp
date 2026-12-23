@@ -4,30 +4,34 @@
 
 #include <filesystem>
 #include <string>
+#include <string_view>
 
 namespace PlaylistExport {
 
 namespace {
 
-void appendUtf8(std::string &out, const QString &text)
+void appendCsvField(std::string &out, std::string_view value)
 {
-    const QByteArray bytes = text.toUtf8();
-    out.append(bytes.constData(), static_cast<std::size_t>(bytes.size()));
+    out.push_back('"');
+    for (const char ch : value) {
+        if (ch == '"') {
+            out += "\"\"";
+        } else {
+            out.push_back(ch);
+        }
+    }
+    out.push_back('"');
 }
 
 } // namespace
 
-QString write(const QString &path, const QVector<PlaylistItem> &items, Format format)
+std::string write(const std::string &path, const std::vector<PlaylistItem> &items, Format format)
 {
     std::string out;
     if (format == Format::Csv) {
-        const auto field = [](QString value) {
-            value.replace(QLatin1Char('"'), QStringLiteral("\"\""));
-            return QStringLiteral("\"%1\"").arg(value);
-        };
         out += "ordinal,title,artist,album,duration_ms,path,status,query,comment,external_id,source_text\n";
         for (const auto &item : items) {
-            const auto status = [&] {
+            const std::string_view status = [&]() -> std::string_view {
                 switch (item.status) {
                 case PlaylistItemStatus::Matched: return "matched";
                 case PlaylistItemStatus::Missing: return "missing";
@@ -39,53 +43,57 @@ QString write(const QString &path, const QVector<PlaylistItem> &items, Format fo
             }();
             out += std::to_string(item.ordinal + 1);
             out.push_back(',');
-            appendUtf8(out, field(item.titleSnapshot));
+            appendCsvField(out, item.titleSnapshot);
             out.push_back(',');
-            appendUtf8(out, field(item.artistSnapshot));
+            appendCsvField(out, item.artistSnapshot);
             out.push_back(',');
-            appendUtf8(out, field(item.albumSnapshot));
+            appendCsvField(out, item.albumSnapshot);
             out.push_back(',');
             out += std::to_string(item.durationMs);
             out.push_back(',');
-            appendUtf8(out, field(item.trackPath));
+            appendCsvField(out, item.trackPath);
             out.push_back(',');
-            appendUtf8(out, field(QString::fromLatin1(status)));
+            appendCsvField(out, status);
             out.push_back(',');
-            appendUtf8(out, field(item.query));
+            appendCsvField(out, item.query);
             out.push_back(',');
-            appendUtf8(out, field(item.comment));
+            appendCsvField(out, item.comment);
             out.push_back(',');
-            appendUtf8(out, field(item.externalId));
+            appendCsvField(out, item.externalId);
             out.push_back(',');
-            appendUtf8(out, field(item.sourceText));
+            appendCsvField(out, item.sourceText);
             out.push_back('\n');
         }
     } else {
         out += "#EXTM3U\n";
         for (const auto &item : items) {
             if ((item.status != PlaylistItemStatus::Matched && item.status != PlaylistItemStatus::Approximate)
-                || item.routeIssue.kind != ListingRouteFailure::Kind::None || item.trackPath.isEmpty()
-                || item.trackPath.contains(QLatin1Char('\n')) || item.trackPath.contains(QLatin1Char('\r')))
+                || item.routeIssue.kind != ListingRouteFailure::Kind::None || item.trackPath.empty()
+                || item.trackPath.find('\n') != std::string::npos
+                || item.trackPath.find('\r') != std::string::npos) {
                 continue;
-            auto display = QStringLiteral("%1 - %2").arg(item.artistSnapshot, item.titleSnapshot);
-            display.replace(QLatin1Char('\n'), QLatin1Char(' ')).replace(QLatin1Char('\r'), QLatin1Char(' '));
+            }
+            std::string display = item.artistSnapshot + " - " + item.titleSnapshot;
+            for (char &ch : display) {
+                if (ch == '\n' || ch == '\r') {
+                    ch = ' ';
+                }
+            }
             out += "#EXTINF:";
             out += std::to_string(item.durationMs / 1000);
             out.push_back(',');
-            appendUtf8(out, display);
+            out += display;
             out.push_back('\n');
-            appendUtf8(out, item.trackPath);
+            out += item.trackPath;
             out.push_back('\n');
         }
     }
-    const QByteArray pathBytes = path.toUtf8();
-    const std::filesystem::path fsPath(
-        std::string(pathBytes.constData(), static_cast<std::size_t>(pathBytes.size())));
+    const std::filesystem::path fsPath(path);
     const auto written = muzaiten::native::atomicWriteFile(fsPath, out);
     if (!written) {
-        return QString::fromUtf8(written.error().data(), static_cast<qsizetype>(written.error().size()));
+        return written.error();
     }
     return {};
 }
 
-}
+} // namespace PlaylistExport

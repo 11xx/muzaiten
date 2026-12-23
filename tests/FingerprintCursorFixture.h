@@ -1,6 +1,6 @@
 #pragma once
 
-#include "db/SqlUtilQt.h"
+#include "TestSqlUtilQt.h"
 #include "native/SqliteDb.h"
 
 #include <QStringList>
@@ -15,7 +15,7 @@ inline QStringList faultColumns(const muzaiten::native::SqliteDb &connection, co
     while (true) {
         auto row = stmt->step();
         if (!row || !*row) break;
-        const QString column = SqlUtil::columnString(*stmt, 1);
+        const QString column = SqlUtil::columnStringQt(*stmt, 1);
         if (column == QLatin1String("file_mtime")) {
             columns.append(QStringLiteral(
                 "CASE WHEN id = (SELECT MAX(id) FROM %1) "

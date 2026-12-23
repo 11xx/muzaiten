@@ -1,46 +1,45 @@
 #include "search/Exclusion.h"
 
+#include "native/Utf8.h"
 #include "search/SearchRecord.h"
 #include "search/fold/Fold.h"
-
-#include <QVarLengthArray>
 
 namespace Search {
 
 ExcludeMatcher::ExcludeMatcher(const ExcludeRule &rule)
     : m_scope(rule.scope)
 {
-    const QString g = rule.glob.trimmed();
-    if (g.isEmpty()) {
+    const std::string g = muzaiten::native::trimUnicode(rule.glob);
+    if (g.empty()) {
         return;
     }
 
-    QVector<Token> tokens;
-    QString literalRun;
+    std::vector<Token> tokens;
+    std::string literalRun;
     const auto appendLiteralRun = [&] {
-        if (!literalRun.isEmpty()) {
-            const QString folded = Fold::foldText(literalRun);
-            if (!folded.isEmpty()) {
+        if (!literalRun.empty()) {
+            const std::string folded = Fold::foldText(literalRun);
+            if (!folded.empty()) {
                 tokens.push_back({TokenKind::Literal, folded});
             }
             literalRun.clear();
         }
     };
 
-    for (const QChar c : g) {
-        if (c == QLatin1Char('*') || c == QLatin1Char('?')) {
+    for (const char c : g) {
+        if (c == '*' || c == '?') {
             appendLiteralRun();
-            tokens.push_back({c == QLatin1Char('*') ? TokenKind::Star : TokenKind::Question, {}});
+            tokens.push_back({c == '*' ? TokenKind::Star : TokenKind::Question, {}});
         } else {
-            literalRun += c;
+            literalRun.push_back(c);
         }
     }
     appendLiteralRun();
 
     bool hasQuestion = false;
     bool hasInterior = false;
-    for (qsizetype i = 0; i < tokens.size(); ++i) {
-        const TokenKind kind = tokens.at(i).kind;
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        const TokenKind kind = tokens[i].kind;
         hasQuestion |= kind == TokenKind::Question;
         hasInterior |= kind != TokenKind::Literal && i > 0 && i + 1 < tokens.size();
     }
@@ -49,20 +48,20 @@ ExcludeMatcher::ExcludeMatcher(const ExcludeRule &rule)
     if (hasInterior) {
         m_kind = Kind::Glob;
         m_tokens = std::move(tokens);
-        m_valid = !m_tokens.isEmpty();
+        m_valid = !m_tokens.empty();
         return;
     }
 
-    const bool lead = !tokens.isEmpty() && tokens.first().kind == TokenKind::Star;
-    const bool trail = !tokens.isEmpty() && tokens.last().kind == TokenKind::Star;
-    const qsizetype first = lead ? 1 : 0;
-    const qsizetype last = tokens.size() - (trail ? 1 : 0);
-    QString core;
-    for (qsizetype i = first; i < last; ++i) {
-        core += tokens.at(i).text;
+    const bool lead = !tokens.empty() && tokens.front().kind == TokenKind::Star;
+    const bool trail = !tokens.empty() && tokens.back().kind == TokenKind::Star;
+    const std::size_t first = lead ? 1 : 0;
+    const std::size_t last = tokens.size() - (trail ? 1 : 0);
+    std::string core;
+    for (std::size_t i = first; i < last; ++i) {
+        core += tokens[i].text;
     }
 
-    if (core.isEmpty()) {
+    if (core.empty()) {
         return;  // pattern was just "*": matches everything; treat as invalid/no-op
     }
 
@@ -73,52 +72,57 @@ ExcludeMatcher::ExcludeMatcher(const ExcludeRule &rule)
     } else if (lead) {
         m_kind = Kind::Suffix;
     } else {
-        // Bare word (no wildcards): treat as substring ("exclude anything containing this").
         m_kind = Kind::Substring;
     }
-    m_needle = core;
+    m_needle = std::move(core);
     m_valid = true;
 }
 
-bool ExcludeMatcher::matchGlobUnanchored(QStringView segment) const
+bool ExcludeMatcher::matchGlobUnanchored(std::string_view segment) const
 {
-    const qsizetype n = segment.size();
-    const qsizetype m = m_tokens.size();
+    const std::size_t n = segment.size();
+    const std::size_t m = m_tokens.size();
     if (m == 0) {
         return true;
     }
 
-    const auto advanceOneCodePoint = [&](qsizetype pos) -> qsizetype {
-        if (pos >= n) {
-            return n;
-        }
-        if (segment.at(pos).isHighSurrogate() && pos + 1 < n && segment.at(pos + 1).isLowSurrogate()) {
-            return pos + 2;
-        }
-        return pos + 1;
+    const auto advanceOneCodePoint = [&](std::size_t pos) -> std::size_t {
+        if (pos >= n) return n;
+        char32_t cp = 0;
+        return pos + muzaiten::native::decodeUtf8(segment, pos, cp);
     };
 
-    const auto matchLiteralAt = [&](qsizetype pos, QStringView lit) -> bool {
+    // Norms and folded literals are already lowercased; compare directly, with
+    // case-insensitive fallback for any un-folded ASCII uppercase.
+    const auto matchLiteralAt = [&](std::size_t pos, std::string_view lit) -> bool {
         if (pos + lit.size() > n) {
             return false;
         }
-        for (qsizetype k = 0; k < lit.size(); ++k) {
-            if (segment.at(pos + k).toLower() != lit.at(k)) {
+        if (segment.substr(pos, lit.size()) == lit) {
+            return true;
+        }
+        // Fallback if segment contains uppercase characters.
+        std::size_t si = pos;
+        std::size_t li = 0;
+        while (li < lit.size() && si < n) {
+            char32_t sc = 0;
+            char32_t lc = 0;
+            si += muzaiten::native::decodeUtf8(segment, si, sc);
+            li += muzaiten::native::decodeUtf8(lit, li, lc);
+            if (muzaiten::native::toLowerCodePoint(sc) != lc) {
                 return false;
             }
         }
-        return true;
+        return li == lit.size();
     };
 
-    // Unanchored match is equivalent to matching `* <tokens> *`: start with an
-    // implicit star before token 0 and succeed as soon as all tokens match.
-    qsizetype ti = 0;
-    qsizetype si = 0;
-    qsizetype starTi = 0;
-    qsizetype starSi = 0;
+    std::size_t ti = 0;
+    std::size_t si = 0;
+    std::size_t starTi = 0;
+    std::size_t starSi = 0;
 
     while (ti < m) {
-        const Token &tok = m_tokens.at(ti);
+        const Token &tok = m_tokens[ti];
         if (tok.kind == TokenKind::Star) {
             ++ti;
             starTi = ti;
@@ -126,7 +130,7 @@ bool ExcludeMatcher::matchGlobUnanchored(QStringView segment) const
             continue;
         }
         if (tok.kind == TokenKind::Question) {
-            if (si < n && segment.at(si) != QLatin1Char('\n')) {
+            if (si < n && segment[si] != '\n') {
                 si = advanceOneCodePoint(si);
                 ++ti;
                 continue;
@@ -142,8 +146,7 @@ bool ExcludeMatcher::matchGlobUnanchored(QStringView segment) const
         if (starSi >= n) {
             return false;
         }
-        if (segment.at(starSi) == QLatin1Char('\n') && starTi > 0) {
-            // An explicit interior `*` does not cross a newline, matching wildcard regex `.`.
+        if (segment[starSi] == '\n' && starTi > 0) {
             return false;
         }
         starSi = advanceOneCodePoint(starSi);
@@ -153,57 +156,41 @@ bool ExcludeMatcher::matchGlobUnanchored(QStringView segment) const
     return true;
 }
 
-bool ExcludeMatcher::matchField(QStringView normField) const
+bool ExcludeMatcher::matchField(std::string_view normField) const
 {
-    if (normField.isEmpty()) return false;
+    if (normField.empty()) return false;
     switch (m_kind) {
-    case Kind::Substring: return normField.contains(m_needle);
+    case Kind::Substring: return normField.find(m_needle) != std::string_view::npos;
     case Kind::Prefix:
     case Kind::Suffix:
-    case Kind::Glob:
-        // A norm holds one segment per folded form; a glob matches a form, never
-        // a span across two of them.
-        for (const QStringView segment : normField.tokenize(Fold::kSegmentSeparator)) {
-            const bool hit = m_kind == Kind::Prefix ? segment.startsWith(m_needle)
-                           : m_kind == Kind::Suffix ? segment.endsWith(m_needle)
+    case Kind::Glob: {
+        std::size_t start = 0;
+        while (start <= normField.size()) {
+            std::size_t end = normField.find(Fold::kSegmentSeparator, start);
+            if (end == std::string_view::npos) end = normField.size();
+            const std::string_view segment = normField.substr(start, end - start);
+            const bool hit = m_kind == Kind::Prefix ? segment.starts_with(m_needle)
+                           : m_kind == Kind::Suffix ? segment.ends_with(m_needle)
                                                     : matchGlobUnanchored(segment);
             if (hit) return true;
+            if (end == normField.size()) break;
+            start = end + 1;
         }
         return false;
     }
+    }
     return false;
-}
-
-bool ExcludeMatcher::matchFieldUtf8(std::string_view normField) const
-{
-    if (normField.empty()) return false;
-    QVarLengthArray<char16_t, 256> asciiBuf;
-    asciiBuf.resize(static_cast<qsizetype>(normField.size()));
-    bool ascii = true;
-    for (std::size_t i = 0; i < normField.size(); ++i) {
-        const unsigned char c = static_cast<unsigned char>(normField[i]);
-        if (c >= 0x80) {
-            ascii = false;
-            break;
-        }
-        asciiBuf[static_cast<qsizetype>(i)] = c;
-    }
-    if (ascii) {
-        return matchField(QStringView(asciiBuf.constData(), asciiBuf.size()));
-    }
-    const QString wide = QString::fromUtf8(normField.data(), static_cast<qsizetype>(normField.size()));
-    return matchField(QStringView(wide));
 }
 
 bool ExcludeMatcher::matches(const SearchRecord &rec) const
 {
     if (!m_valid) return false;
-    if (matchField(QStringView(rec.normPath))) return true;
+    if (matchField(rec.normPath)) return true;
     if (m_scope == ExcludeScope::AnyField) {
-        return matchField(QStringView(rec.normTitle))
-            || matchField(QStringView(rec.normArtist))
-            || matchField(QStringView(rec.normAlbumArtist))
-            || matchField(QStringView(rec.normAlbum));
+        if (matchField(rec.normTitle))       return true;
+        if (matchField(rec.normArtist))      return true;
+        if (matchField(rec.normAlbumArtist)) return true;
+        if (matchField(rec.normAlbum))       return true;
     }
     return false;
 }
@@ -215,22 +202,22 @@ bool ExcludeMatcher::matchesUtf8(std::string_view normPath,
                                  std::string_view normAlbum) const
 {
     if (!m_valid) return false;
-    if (matchFieldUtf8(normPath)) return true;
+    if (matchField(normPath)) return true;
     if (m_scope == ExcludeScope::AnyField) {
-        return matchFieldUtf8(normTitle)
-            || matchFieldUtf8(normArtist)
-            || matchFieldUtf8(normAlbumArtist)
-            || matchFieldUtf8(normAlbum);
+        if (matchField(normTitle))       return true;
+        if (matchField(normArtist))      return true;
+        if (matchField(normAlbumArtist)) return true;
+        if (matchField(normAlbum))       return true;
     }
     return false;
 }
 
-ExclusionSet compileExcludes(const QVector<ExcludeRule> &rules)
+ExclusionSet compileExcludes(const std::vector<ExcludeRule> &rules)
 {
     ExclusionSet set;
     set.reserve(rules.size());
-    for (const ExcludeRule &rule : rules) {
-        ExcludeMatcher m(rule);
+    for (const ExcludeRule &r : rules) {
+        ExcludeMatcher m(r);
         if (m.isValid()) set.push_back(std::move(m));
     }
     return set;

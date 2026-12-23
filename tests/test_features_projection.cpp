@@ -1,6 +1,6 @@
 #include "app/AppPaths.h"
 #include "core/ScanReadWitness.h"
-#include "db/SqlUtilQt.h"
+#include "TestSqlUtilQt.h"
 #include "features/AnalysisSource.h"
 #include "features/FeatureStore.h"
 #include "features/FeatureStoreProvenance.h"
@@ -105,9 +105,9 @@ private slots:
         QVERIFY(createSampleAudioFile(fileB, QByteArray(2048, 'B')));
         QVERIFY(createSampleAudioFile(fileC, QByteArray(3072, 'C')));
 
-        const auto witA = AnalysisSource::observe(fileA);
-        const auto witB = AnalysisSource::observe(fileB);
-        const auto witC = AnalysisSource::observe(fileC);
+        const auto witA = AnalysisSource::observe(fileA.toStdString());
+        const auto witB = AnalysisSource::observe(fileB.toStdString());
+        const auto witC = AnalysisSource::observe(fileC.toStdString());
         QVERIFY(witA && witB && witC);
 
         const QString dbPath = dir.filePath(QStringLiteral("features.sqlite"));
@@ -216,13 +216,18 @@ private slots:
         }
 
         // Eligible for automatic one-time provenance backfill
-        QVERIFY(FeatureStoreProvenance::needsBackfill(dbPath));
-        const auto bf = FeatureStoreProvenance::backfill(dbPath, {
-            {fileA, *witA},
-            {fileB, *witB},
-            {fileC, *witC},
+        const std::string dbPathStd = dbPath.toStdString();
+        const std::string idxPathStd = idxPath.toStdString();
+        const std::string fileAStd = fileA.toStdString();
+        const std::string fileBStd = fileB.toStdString();
+        const std::string fileCStd = fileC.toStdString();
+        QVERIFY(FeatureStoreProvenance::needsBackfill(dbPathStd));
+        const auto bf = FeatureStoreProvenance::backfill(dbPathStd, {
+            {fileAStd, *witA},
+            {fileBStd, *witB},
+            {fileCStd, *witC},
         });
-        QVERIFY2(bf.error.isEmpty(), qPrintable(bf.error));
+        QVERIFY2(bf.error.empty(), bf.error.c_str());
         QVERIFY(bf.attempted);
         QCOMPARE(bf.matchedFiles, qint64{3});
         QCOMPARE(bf.matchedScalars, qint64{2});
@@ -230,16 +235,16 @@ private slots:
         QVERIFY(bf.matchedNeighborGraph);
 
         // Second check must be a no-op
-        QVERIFY(!FeatureStoreProvenance::needsBackfill(dbPath));
-        const auto bf2 = FeatureStoreProvenance::backfill(dbPath, {{fileA, *witA}});
+        QVERIFY(!FeatureStoreProvenance::needsBackfill(dbPathStd));
+        const auto bf2 = FeatureStoreProvenance::backfill(dbPathStd, {{fileAStd, *witA}});
         QVERIFY(!bf2.attempted);
         QVERIFY(bf2.skippedAlreadyDone);
 
         // Build and open qualified FeaturesProjection
-        QString buildErr;
-        QVERIFY2(FeaturesProjection::build(dbPath, idxPath, /*qualifiedMode=*/true, &buildErr), qPrintable(buildErr));
+        std::string buildErr;
+        QVERIFY2(FeaturesProjection::build(dbPathStd, idxPathStd, /*qualifiedMode=*/true, &buildErr), buildErr.c_str());
         OpenFailure failure = OpenFailure::None;
-        const auto proj = FeaturesProjection::open(dbPath, idxPath, /*qualifiedMode=*/true, {}, &failure);
+        const auto proj = FeaturesProjection::open(dbPathStd, idxPathStd, /*qualifiedMode=*/true, {}, &failure);
         QVERIFY(proj != nullptr);
         QCOMPARE(failure, OpenFailure::None);
         QCOMPARE(proj->groupCount(), std::size_t{3});
@@ -261,44 +266,44 @@ private slots:
 
         // CSR neighbors parity (<1e-6 precision) and top_k gate
         const auto neigh = proj->neighborsOfGroup(10, 10);
-        QCOMPARE(neigh.size(), 2);
-        QCOMPARE(neigh[0].first, qint64{20});
+        QCOMPARE(neigh.size(), std::size_t{2});
+        QCOMPARE(neigh[0].first, std::int64_t{20});
         QVERIFY(std::abs(neigh[0].second - 0.8) < 1e-6);
-        QCOMPARE(neigh[1].first, qint64{30});
+        QCOMPARE(neigh[1].first, std::int64_t{30});
         QVERIFY(std::abs(neigh[1].second - 0.0) < 1e-6);
-        QVERIFY(proj->neighborsOfGroup(10, 150).isEmpty()); // exceeds top_k = 100
+        QVERIFY(proj->neighborsOfGroup(10, 150).empty()); // exceeds top_k = 100
 
         // Rank query over float16 embeddings
         const auto ranked = proj->rankQuery(emb1, 3);
-        QCOMPARE(ranked.size(), 3);
-        QCOMPARE(ranked[0].groupId, qint64{10});
+        QCOMPARE(ranked.size(), std::size_t{3});
+        QCOMPARE(ranked[0].groupId, std::int64_t{10});
         QVERIFY(std::abs(ranked[0].score - 1.0F) < 1e-3F);
-        QCOMPARE(ranked[1].groupId, qint64{20});
+        QCOMPARE(ranked[1].groupId, std::int64_t{20});
         QVERIFY(std::abs(ranked[1].score - 0.8F) < 1e-3F);
-        QCOMPARE(ranked[2].groupId, qint64{30});
+        QCOMPARE(ranked[2].groupId, std::int64_t{30});
         QVERIFY(std::abs(ranked[2].score - 0.0F) < 1e-3F);
 
         // Verify FeatureStore::forSelectedFiles uses lazy lstat and catches disk overwrite!
-        FeatureStore store(dbPath);
+        FeatureStore store(dbPathStd);
         QVERIFY(store.isOpen());
         const auto selected = store.forSelectedFiles({
-            {fileA, *witA},
-            {fileB, *witB},
-            {fileC, *witC},
+            {fileAStd, *witA},
+            {fileBStd, *witB},
+            {fileCStd, *witC},
         });
         QVERIFY(selected && selected->isOpen());
-        QCOMPARE(selected->contentGroupForPath(fileA), qint64{10});
-        QCOMPARE(selected->contentGroupForPath(fileB), qint64{20});
+        QCOMPARE(selected->contentGroupForPath(fileAStd), std::int64_t{10});
+        QCOMPARE(selected->contentGroupForPath(fileBStd), std::int64_t{20});
         QVERIFY(selected->hasUsableEmbedding());
 
         // Overwrite fileC on disk -> a fresh selected view with stale captured witness rejects fileC lazily
         QVERIFY(createSampleAudioFile(fileC, QByteArray(3075, 'Z')));
         const auto selectedAfterChange = store.forSelectedFiles({
-            {fileA, *witA},
-            {fileC, *witC},
+            {fileAStd, *witA},
+            {fileCStd, *witC},
         });
-        QCOMPARE(selectedAfterChange->contentGroupForPath(fileA), qint64{10});
-        QCOMPARE(selectedAfterChange->contentGroupForPath(fileC), qint64{-1});
+        QCOMPARE(selectedAfterChange->contentGroupForPath(fileAStd), std::int64_t{10});
+        QCOMPARE(selectedAfterChange->contentGroupForPath(fileCStd), std::int64_t{-1});
     }
 
     void nativeStoreWithDeletedProvenanceIsNotBackfilled()
@@ -317,8 +322,9 @@ private slots:
             QVERIFY(db->exec("CREATE TABLE analysis_file_sources(path TEXT PRIMARY KEY, file_version TEXT NOT NULL, content_key TEXT, scalar_version TEXT)").has_value());
         }
 
-        QVERIFY(!FeatureStoreProvenance::needsBackfill(dbPath));
-        const auto res = FeatureStoreProvenance::backfill(dbPath, {});
+        const std::string dbPathStd = dbPath.toStdString();
+        QVERIFY(!FeatureStoreProvenance::needsBackfill(dbPathStd));
+        const auto res = FeatureStoreProvenance::backfill(dbPathStd, {});
         QVERIFY(!res.attempted);
         QVERIFY(res.skippedNative);
     }
@@ -399,46 +405,47 @@ private slots:
             QVERIFY(db->exec("COMMIT").has_value());
         }
 
-        QVector<float> query(kDim, 0.0F);
+        std::vector<float> query(kDim, 0.0F);
         query[0] = 1.0F;
+        const std::string dbPathStd = dbPath.toStdString();
 
         // 1. SQL fallback (no features.idx yet)
-        qsizetype fbCount = 0;
-        QVector<FeatureStore::SemanticRankMatch> fbMatches;
+        std::size_t fbCount = 0;
+        std::vector<FeatureStore::SemanticRankMatch> fbMatches;
         {
-            FeatureStore store(dbPath);
+            FeatureStore store(dbPathStd);
             QVERIFY(store.isOpen());
             QVERIFY(store.mappedProjection() == nullptr);
             fbMatches = store.rankSemantic(query, 20, &fbCount);
-            QCOMPARE(fbCount, qsizetype(kGroups));
-            QCOMPARE(fbMatches.size(), 20);
-            QCOMPARE(fbMatches.first().groupId, qint64(777));
-            QVERIFY(std::abs(fbMatches.first().score - 1.0) < 1e-4);
+            QCOMPARE(fbCount, std::size_t(kGroups));
+            QCOMPARE(fbMatches.size(), std::size_t{20});
+            QCOMPARE(fbMatches.front().groupId, std::int64_t(777));
+            QVERIFY(std::abs(fbMatches.front().score - 1.0) < 1e-4);
         }
 
         // 2. Build features.idx (unqualified) and verify mapped rankSemantic
-        const QString idxPath = FeaturesProjection::defaultIndexPath(
-            dbPath, QString::fromStdString(AppPaths::resolveProfile().cache));
-        QString buildErr;
-        QVERIFY2(FeaturesProjection::build(dbPath, idxPath, /*qualifiedMode=*/false, &buildErr), qPrintable(buildErr));
+        const std::string idxPath = FeaturesProjection::defaultIndexPath(
+            dbPathStd, AppPaths::resolveProfile().cache);
+        std::string buildErr;
+        QVERIFY2(FeaturesProjection::build(dbPathStd, idxPath, /*qualifiedMode=*/false, &buildErr), buildErr.c_str());
         {
-            FeatureStore store(dbPath);
+            FeatureStore store(dbPathStd);
             QVERIFY(store.isOpen());
             QVERIFY(store.mappedProjection() != nullptr);
             QElapsedTimer timer;
             timer.start();
-            qsizetype mappedCount = 0;
+            std::size_t mappedCount = 0;
             const auto mappedMatches = store.rankSemantic(query, 20, &mappedCount);
             const qint64 rankMs = timer.elapsed();
-            QCOMPARE(mappedCount, qsizetype(kGroups));
-            QCOMPARE(mappedMatches.size(), 20);
-            QCOMPARE(mappedMatches.first().groupId, qint64(777));
-            QVERIFY(std::abs(mappedMatches.first().score - 1.0) < 1e-3);
+            QCOMPARE(mappedCount, std::size_t(kGroups));
+            QCOMPARE(mappedMatches.size(), std::size_t{20});
+            QCOMPARE(mappedMatches.front().groupId, std::int64_t(777));
+            QVERIFY(std::abs(mappedMatches.front().score - 1.0) < 1e-3);
             qInfo("FeatureStore::rankSemantic (%d x %dd float16 mmap): %lld ms",
                   kGroups, kDim, static_cast<long long>(rankMs));
             QVERIFY(rankMs < 100);
         }
-        QFile::remove(idxPath);
+        QFile::remove(QString::fromStdString(idxPath));
     }
 };
 

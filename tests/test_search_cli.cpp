@@ -17,7 +17,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include "db/SqlUtilQt.h"
+#include "TestSqlUtilQt.h"
 
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -41,13 +41,13 @@ namespace {
 Track makeTrack(const QString &dir, const QString &filename, const QString &title, int rating)
 {
     Track track;
-    track.path = dir + QStringLiteral("/Artist/Album/") + filename;
-    track.parentDir = dir + QStringLiteral("/Artist/Album");
-    track.filename = filename;
-    track.title = title;
-    track.artistName = QStringLiteral("BEGIN");
-    track.albumArtistName = QStringLiteral("BEGIN");
-    track.albumTitle = QStringLiteral("Best");
+    track.path = (dir + QStringLiteral("/Artist/Album/") + filename).toStdString();
+    track.parentDir = (dir + QStringLiteral("/Artist/Album")).toStdString();
+    track.filename = filename.toStdString();
+    track.title = title.toStdString();
+    track.artistName = "BEGIN";
+    track.albumArtistName = "BEGIN";
+    track.albumTitle = "Best";
     track.trackNumber = filename.left(2).toInt();
     track.rating0To100 = rating;
     track.ratingSource = Rating::Source::VorbisRating;
@@ -223,31 +223,31 @@ QJsonDocument runJsonCommand(const QString &program, const QStringList &argument
 Track radioLearnTrack(const QString &path)
 {
     Track track;
-    track.path = path;
-    track.title = QFileInfo(path).completeBaseName();
-    track.artistName = QStringLiteral("Radio Fixture");
+    track.path = path.toStdString();
+    track.title = QFileInfo(path).completeBaseName().toStdString();
+    track.artistName = "Radio Fixture";
     track.albumArtistName = track.artistName;
-    track.albumTitle = QStringLiteral("Learn");
+    track.albumTitle = "Learn";
     track.durationMs = 240000;
     return track;
 }
 
-QVector<ListenHistoryStore::RadioPickComponent> pickComponents(const QString &name, double value)
+std::vector<ListenHistoryStore::RadioPickComponent> pickComponents(const QString &name, double value)
 {
-    return {{name, value}};
+    return {{name.toStdString(), value}};
 }
 
 void recordRadioPick(ListenHistoryStore &store,
                      const Track &track,
                      qint64 occurredAtSecs,
-                     const QVector<ListenHistoryStore::RadioPickComponent> &components)
+                     const std::vector<ListenHistoryStore::RadioPickComponent> &components)
 {
     ListenHistoryStore::RadioPickEvent pick;
     pick.occurredAtSecs = occurredAtSecs;
     pick.track = track;
-    pick.sessionKind = QStringLiteral("fixture");
+    pick.sessionKind = "fixture";
     pick.exploration0To100 = 30;
-    pick.weightsJson = QByteArrayLiteral("{}");
+    pick.weightsJson = "{}";
     pick.components = components;
     for (const ListenHistoryStore::RadioPickComponent &component : components) {
         pick.score += component.value;
@@ -283,10 +283,10 @@ void recordPlayEvent(ListenHistoryStore &store,
     event.endedAtSecs = startedAtSecs + 60;
     event.playedMs = playedMs;
     event.durationMs = durationMs;
-    event.outcome = outcome;
-    event.source = source;
-    event.shuffleMode = QStringLiteral("radio");
-    event.sessionId = QStringLiteral("radio-learn-fixture");
+    event.outcome = outcome.toStdString();
+    event.source = source.toStdString();
+    event.shuffleMode = "radio";
+    event.sessionId = "radio-learn-fixture";
     event.track = track;
     QVERIFY(store.recordPlayEvent(event) > 0);
 }
@@ -300,10 +300,10 @@ void createRadioLearnFixture(const QString &dataDir)
     QFile::remove(historyPath + QStringLiteral("-wal"));
     QFile::remove(historyPath + QStringLiteral("-shm"));
 
-    Database db(QStringLiteral("radio-learn-library-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    QVERIFY2(db.open(libraryPath), qPrintable(db.lastError()));
+    Database db("radio-learn-library-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString());
+    QVERIFY2(db.open(libraryPath.toStdString()), db.lastError().c_str());
 
-    ListenHistoryStore store(historyPath);
+    ListenHistoryStore store(historyPath.toStdString());
     QVERIFY(store.isOpen());
 
     const Track early = radioLearnTrack(dataDir + QStringLiteral("/early.flac"));
@@ -353,15 +353,15 @@ private slots:
 
     void buildsReusesAndRefreshes()
     {
-        const QString dbPath = QString::fromStdString(StoreGeneration::select().library().path());
+        const std::string dbPath = StoreGeneration::select().library().path();
         {
-            Database db(QStringLiteral("cli-setup-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-            QVERIFY2(db.open(dbPath), qPrintable(db.lastError()));
+            Database db("cli-setup-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString());
+            QVERIFY2(db.open(dbPath), db.lastError().c_str());
             Track t = makeTrack(m_temp.path(), QStringLiteral("01.flac"), QString::fromUtf8("三線の花"), 80);
-            t.titleSort = QStringLiteral("Sanshin no Hana");
-            QVERIFY2(db.upsertTrack(t), qPrintable(db.lastError()));
+            t.titleSort = "Sanshin no Hana";
+            QVERIFY2(db.upsertTrack(t), db.lastError().c_str());
             QVERIFY2(db.upsertTrack(makeTrack(m_temp.path(), QStringLiteral("02.flac"), QStringLiteral("Hello"), 60)),
-                     qPrintable(db.lastError()));
+                     db.lastError().c_str());
         }
 
         QVERIFY(!QFile::exists(SearchCli::cachePath())); // nothing cached yet
@@ -375,7 +375,7 @@ private slots:
         QCOMPARE(idx.size(), 2);
         QVERIFY(QFile::exists(SearchCli::cachePath()));
         int total = 0;
-        QCOMPARE(idx.match(Search::SearchQuery::parse(QStringLiteral("sanshin")), false, {}, &total).size(), 1);
+        QCOMPARE(idx.match(Search::SearchQuery::parse("sanshin"), false, {}, &total).size(), std::size_t{1});
 
         // Warm: loads from the cache, not stale.
         Search::SearchIndex idx2;
@@ -387,21 +387,21 @@ private slots:
         QCOMPARE(idx2.size(), 2);
 
         {
-            Database db(QStringLiteral("cli-retag-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+            Database db("cli-retag-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString());
             QVERIFY(db.open(dbPath));
             QVERIFY(db.upsertTrack(makeTrack(m_temp.path(), QStringLiteral("02.flac"), QStringLiteral("Changed"), 60)));
         }
         Search::SearchIndex retagged;
         const auto automatic = SearchCli::loadIndex(StoreGeneration::select().library(), retagged, false);
         QVERIFY(automatic.rebuilt);
-        QCOMPARE(retagged.match(Search::SearchQuery::parse(QStringLiteral("Changed")), false, {}).size(), 1);
+        QCOMPARE(retagged.match(Search::SearchQuery::parse("Changed"), false, {}).size(), std::size_t{1});
 
         // Adding a track refreshes the cache automatically.
         {
-            Database db(QStringLiteral("cli-add-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-            QVERIFY2(db.open(dbPath), qPrintable(db.lastError()));
+            Database db("cli-add-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString());
+            QVERIFY2(db.open(dbPath), db.lastError().c_str());
             QVERIFY2(db.upsertTrack(makeTrack(m_temp.path(), QStringLiteral("03.flac"), QStringLiteral("Third"), 40)),
-                     qPrintable(db.lastError()));
+                     db.lastError().c_str());
         }
         Search::SearchIndex idx3;
         const SearchCli::LoadResult stale = SearchCli::loadIndex(StoreGeneration::select().library(), idx3, false);
@@ -435,7 +435,7 @@ private slots:
             [&](const Search::SearchRecord &r) {
                 ++fromCache;
                 cachedRecords.push_back(r);
-                if (r.normTitle.contains(QStringLiteral("sanshin"))) {
+                if (r.normTitle.find("sanshin") != std::string::npos) {
                     sawSanshin = true;
                 }
             },
@@ -623,14 +623,13 @@ private slots:
 
     void streamRecordsRebuildsStaleCacheWithoutDuplicateRows()
     {
-        const QString dbPath = QString::fromStdString(StoreGeneration::select().library().path());
+        const std::string dbPath = StoreGeneration::select().library().path();
         {
-            Database db(QStringLiteral("cli-stream-stale-%1")
-                .arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-            QVERIFY2(db.open(dbPath), qPrintable(db.lastError()));
+            Database db("cli-stream-stale-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString());
+            QVERIFY2(db.open(dbPath), db.lastError().c_str());
             QVERIFY2(db.upsertTrack(makeTrack(m_temp.path(), QStringLiteral("04.flac"),
                                               QStringLiteral("Fourth"), 20)),
-                     qPrintable(db.lastError()));
+                     db.lastError().c_str());
         }
 
         QVector<Search::SearchRecord> records;
@@ -645,7 +644,7 @@ private slots:
         QCOMPARE(records.size(), 4);
         const auto fourthCount = std::count_if(records.cbegin(), records.cend(),
                                                [](const Search::SearchRecord &record) {
-            return record.title == QStringLiteral("Fourth");
+            return record.title == "Fourth";
         });
         QCOMPARE(static_cast<int>(fourthCount), 1);
     }
@@ -663,35 +662,35 @@ private slots:
 
     void semanticSearchRanksInjectedQueryVector()
     {
-        const QString dbPath = QString::fromStdString(StoreGeneration::select().library().path());
+        const std::string dbPath = StoreGeneration::select().library().path();
         Track warm = makeTrack(m_temp.path(), QStringLiteral("10.flac"), QStringLiteral("Warm Piano"), 70);
-        warm.artistName = QStringLiteral("Alpha");
-        warm.albumArtistName = QStringLiteral("Alpha");
-        warm.albumTitle = QStringLiteral("Late Room");
-        warm.codec = QStringLiteral("flac");
+        warm.artistName = "Alpha";
+        warm.albumArtistName = "Alpha";
+        warm.albumTitle = "Late Room";
+        warm.codec = "flac";
         warm.bitDepth = 24;
         warm.sampleRateHz = 96000;
 
         Track bright = makeTrack(m_temp.path(), QStringLiteral("11.flac"), QStringLiteral("Bright Synth"), 70);
-        bright.artistName = QStringLiteral("Beta");
-        bright.albumArtistName = QStringLiteral("Beta");
-        bright.albumTitle = QStringLiteral("Morning");
-        bright.codec = QStringLiteral("mp3");
+        bright.artistName = "Beta";
+        bright.albumArtistName = "Beta";
+        bright.albumTitle = "Morning";
+        bright.codec = "mp3";
         bright.bitrateKbps = 320;
 
         {
-            Database db(QStringLiteral("semantic-cli-setup-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-            QVERIFY2(db.open(dbPath), qPrintable(db.lastError()));
-            QVERIFY2(db.upsertTrack(warm), qPrintable(db.lastError()));
-            QVERIFY2(db.upsertTrack(bright), qPrintable(db.lastError()));
+            Database db("semantic-cli-setup-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString());
+            QVERIFY2(db.open(dbPath), db.lastError().c_str());
+            QVERIFY2(db.upsertTrack(warm), db.lastError().c_str());
+            QVERIFY2(db.upsertTrack(bright), db.lastError().c_str());
         }
 
         QString error;
         const QString featurePath = QDir(qEnvironmentVariable("MUZAITEN_DATA_DIR")).filePath(QStringLiteral("features.sqlite"));
         QVERIFY2(createSemanticFeatureFixture(featurePath,
                                               {
-                                                  {warm.path, 101, QByteArray::fromHex("0000803f00000000")},
-                                                  {bright.path, 102, QByteArray::fromHex("000000000000803f")},
+                                                  {QString::fromStdString(warm.path), 101, QByteArray::fromHex("0000803f00000000")},
+                                                  {QString::fromStdString(bright.path), 102, QByteArray::fromHex("000000000000803f")},
                                               },
                                               &error),
                  qPrintable(error));
@@ -723,8 +722,8 @@ private slots:
         QCOMPARE(results.size(), 1);
         const QJsonObject result = results.at(0).toObject();
         QCOMPARE(result.value(QStringLiteral("content_group_id")).toInt(), 101);
-        QCOMPARE(result.value(QStringLiteral("path")).toString(), warm.path);
-        QCOMPARE(result.value(QStringLiteral("title")).toString(), warm.title);
+        QCOMPARE(result.value(QStringLiteral("path")).toString(), QString::fromStdString(warm.path));
+        QCOMPARE(result.value(QStringLiteral("title")).toString(), QString::fromStdString(warm.title));
         QVERIFY(result.value(QStringLiteral("score")).toDouble() > 0.99);
     }
 
@@ -736,10 +735,9 @@ private slots:
         const QString isolatedDataDir = m_temp.path() + QStringLiteral("/no-embedder-data");
         QDir().mkpath(isolatedDataDir);
         {
-            Database db(QStringLiteral("semantic-no-embedder-%1")
-                .arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-            QVERIFY2(db.open(QDir(isolatedDataDir).filePath(QStringLiteral("library.sqlite"))),
-                     qPrintable(db.lastError()));
+            Database db("semantic-no-embedder-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString());
+            QVERIFY2(db.open(QDir(isolatedDataDir).filePath(QStringLiteral("library.sqlite")).toStdString()),
+                     db.lastError().c_str());
         }
         QString fixtureError;
         QVERIFY2(createSemanticFeatureFixture(
@@ -776,7 +774,7 @@ private slots:
     {
         const QString historyPath = m_temp.path() + QStringLiteral("/removals-history.sqlite");
         {
-            ListenHistoryStore store(historyPath);
+            ListenHistoryStore store(historyPath.toStdString());
             QVERIFY(store.isOpen());
             const QString root = m_temp.path() + QStringLiteral("/removals");
 
@@ -813,34 +811,34 @@ private slots:
         }
 
         const WeightLearnerData::LoadResult load = WeightLearnerData::loadSamplesFromFile(StoreFixtureFile::at(historyPath));
-        QVERIFY2(load.error.isEmpty(), qPrintable(load.error));
+        QVERIFY2(load.error.empty(), load.error.c_str());
         QCOMPARE(load.playSamples, 2);
         QCOMPARE(load.removalSamples, 1);
-        QCOMPARE(load.samples.size(), qsizetype(3));
+        QCOMPARE(load.samples.size(), std::size_t(3));
         QCOMPARE(load.skippedInvalidWeights, 0);
         QCOMPARE(load.skippedNoSignals, 0);
 
         // Play samples come first, in pick order; removal samples follow.
         QVERIFY(load.samples.at(0).earlySkip);
         QCOMPARE(load.samples.at(0).weight, 1.0);
-        QVERIFY(load.samples.at(0).features.contains(QStringLiteral("genre")));
+        QVERIFY(load.samples.at(0).features.contains("genre"));
         QVERIFY(!load.samples.at(1).earlySkip);
         QCOMPARE(load.samples.at(1).weight, 1.0);
         QVERIFY(load.samples.at(2).earlySkip);
         QCOMPARE(load.samples.at(2).weight, WeightLearnerData::kRemovalWeight);
         QCOMPARE(WeightLearnerData::kRemovalWeight, 0.5);
-        QVERIFY(load.samples.at(2).features.contains(QStringLiteral("rating")));
+        QVERIFY(load.samples.at(2).features.contains("rating"));
     }
 
     void radioLearnDryRunAndSaveUseJoinedTelemetry()
     {
         const QString dataDir = qEnvironmentVariable("MUZAITEN_DATA_DIR");
-        QFile::remove(RadioProfileStore::storagePath());
+        QFile::remove(QString::fromStdString(RadioProfileStore::storagePath()));
         createRadioLearnFixture(dataDir);
         const WeightLearnerData::LoadResult load =
             WeightLearnerData::loadSamplesFromFile(StoreFixtureFile::at(QDir(dataDir).filePath(QStringLiteral("history.sqlite"))));
-        QVERIFY2(load.error.isEmpty(), qPrintable(load.error));
-        QCOMPARE(load.samples.size(), qsizetype(4));
+        QVERIFY2(load.error.empty(), load.error.c_str());
+        QCOMPARE(load.samples.size(), std::size_t(4));
         QCOMPARE(load.playSamples, 3);
         QCOMPARE(load.removalSamples, 1);
         QCOMPARE(WeightLearnerData::kJoinWindowSecs, 12 * 60 * 60);
@@ -882,7 +880,7 @@ private slots:
         QCOMPARE(dry.value(QStringLiteral("join_window_seconds")).toInt(), 12 * 60 * 60);
         QVERIFY(dry.value(QStringLiteral("components")).toArray().size() > 0);
 
-        QVERIFY(!QFile::exists(RadioProfileStore::storagePath()));
+        QVERIFY(!QFile::exists(QString::fromStdString(RadioProfileStore::storagePath())));
 
         QProcess save;
         save.setProgram(ctlPath);
@@ -908,11 +906,12 @@ private slots:
 
         RadioProfileStore profiles;
         QVERIFY(profiles.load());
-        QCOMPARE(profiles.profiles().size(), 2);
-        QCOMPARE(profiles.activeProfileName(), QStringLiteral("Default"));
+        QCOMPARE(profiles.profiles().size(), std::size_t{2});
+        QCOMPARE(profiles.activeProfileName(), std::string("Default"));
+        const std::string savedProfileName = saved.value(QStringLiteral("profile")).toString().toStdString();
         const auto learned = std::find_if(profiles.profiles().cbegin(), profiles.profiles().cend(),
-                                          [&saved](const RadioProfile &profile) {
-            return profile.name == saved.value(QStringLiteral("profile")).toString();
+                                          [&savedProfileName](const RadioProfile &profile) {
+            return profile.name == savedProfileName;
         });
         QVERIFY(learned != profiles.profiles().cend());
         QCOMPARE(learned->origin, RadioProfile::Origin::Learned);
@@ -931,11 +930,11 @@ private slots:
         const QString recipient = isolated.filePath(QStringLiteral("recipient"));
         const QString input = isolated.filePath(QStringLiteral("profile.json"));
         RadioProfile profile = RadioProfileStore::defaultProfile();
-        profile.name = QStringLiteral("Evening");
+        profile.name = "Evening";
         profile.weights.audioWeight = 4.25;
         profile.sessionDecay = {14, 1.0, 0.3, 0.6};
-        QString error;
-        QVERIFY(RadioProfileExchange::write(input, profile, false, false, &error));
+        std::string error;
+        QVERIFY(RadioProfileExchange::write(input.toStdString(), profile, false, false, &error));
         QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
         for (const QString &key : {QStringLiteral("MUZAITEN_CONFIG_DIR"), QStringLiteral("MUZAITEN_DATA_DIR"),
                                   QStringLiteral("MUZAITEN_STATE_DIR"), QStringLiteral("MUZAITEN_CACHE_DIR"),
@@ -971,7 +970,7 @@ private slots:
                  QJsonDocument::fromJson(bytes(input)).object());
         QCOMPARE(run(sender, {QStringLiteral("import"), input}), 0);
         const QString exported = isolated.filePath(QStringLiteral("export.json"));
-        QCOMPARE(run(sender, {QStringLiteral("export"), exported, QStringLiteral("--profile"), profile.name}), 0);
+        QCOMPARE(run(sender, {QStringLiteral("export"), exported, QStringLiteral("--profile"), QString::fromStdString(profile.name)}), 0);
         QCOMPARE(run(recipient, {QStringLiteral("import"), exported}), 0);
         const QByteArray before = bytes(storage);
         const QString liveLockPath = recipient + QStringLiteral("/state/muzaiten.lock");
@@ -991,10 +990,10 @@ private slots:
         QCOMPARE(bytes(storage), before);
         QCOMPARE(run(recipient, {QStringLiteral("import"), exported, QStringLiteral("--replace")}), 0);
         const QString roundTrip = isolated.filePath(QStringLiteral("roundtrip.json"));
-        QCOMPARE(run(recipient, {QStringLiteral("export"), roundTrip, QStringLiteral("--profile"), profile.name}), 0);
+        QCOMPARE(run(recipient, {QStringLiteral("export"), roundTrip, QStringLiteral("--profile"), QString::fromStdString(profile.name)}), 0);
         QCOMPARE(bytes(exported), bytes(roundTrip));
-        QCOMPARE(run(recipient, {QStringLiteral("export"), roundTrip, QStringLiteral("--profile"), profile.name}), 1);
-        QCOMPARE(run(recipient, {QStringLiteral("export"), roundTrip, QStringLiteral("--profile"), profile.name,
+        QCOMPARE(run(recipient, {QStringLiteral("export"), roundTrip, QStringLiteral("--profile"), QString::fromStdString(profile.name)}), 1);
+        QCOMPARE(run(recipient, {QStringLiteral("export"), roundTrip, QStringLiteral("--profile"), QString::fromStdString(profile.name),
                                  QStringLiteral("--replace")}), 0);
         const QByteArray after = bytes(storage);
         const QJsonObject validObject = QJsonDocument::fromJson(bytes(exported)).object();
@@ -1024,18 +1023,18 @@ private slots:
             QCOMPARE(bytes(storage), after);
         }
         profile.origin = RadioProfile::Origin::Learned;
-        profile.name = QStringLiteral("Learned");
-        QVERIFY(RadioProfileExchange::write(input, profile, true, true, &error));
+        profile.name = "Learned";
+        QVERIFY(RadioProfileExchange::write(input.toStdString(), profile, true, true, &error));
         QCOMPARE(run(sender, {QStringLiteral("import"), input}), 0);
         const QString learned = isolated.filePath(QStringLiteral("learned.json"));
-        QCOMPARE(run(sender, {QStringLiteral("export"), learned, QStringLiteral("--profile"), profile.name}), 1);
+        QCOMPARE(run(sender, {QStringLiteral("export"), learned, QStringLiteral("--profile"), QString::fromStdString(profile.name)}), 1);
         QVERIFY(stderrOutput.contains("--allow-learned"));
         QVERIFY(!QFile::exists(learned));
-        QCOMPARE(run(sender, {QStringLiteral("export"), learned, QStringLiteral("--profile"), profile.name,
+        QCOMPARE(run(sender, {QStringLiteral("export"), learned, QStringLiteral("--profile"), QString::fromStdString(profile.name),
                              QStringLiteral("--allow-learned")}), 0);
         QCOMPARE(run(recipient, {QStringLiteral("import"), learned}), 0);
         const QString learnedRoundTrip = isolated.filePath(QStringLiteral("learned-roundtrip.json"));
-        QCOMPARE(run(recipient, {QStringLiteral("export"), learnedRoundTrip, QStringLiteral("--profile"), profile.name,
+        QCOMPARE(run(recipient, {QStringLiteral("export"), learnedRoundTrip, QStringLiteral("--profile"), QString::fromStdString(profile.name),
                                 QStringLiteral("--allow-learned")}), 0);
         QCOMPARE(bytes(learned), bytes(learnedRoundTrip));
     }
@@ -1043,15 +1042,13 @@ private slots:
     void radioWeightCommandsUseProfilesAndMigrateLegacyWeights()
     {
         const QString dataDir = qEnvironmentVariable("MUZAITEN_DATA_DIR");
-        QFile::remove(RadioProfileStore::storagePath());
+        QFile::remove(QString::fromStdString(RadioProfileStore::storagePath()));
 
         TrackScorer::Weights legacyWeights = TrackScorer::defaultWeights();
         legacyWeights.audioWeight = 3.5;
-        Database db(QStringLiteral("radio-weights-legacy-%1")
-                        .arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-        QVERIFY2(db.open(QDir(dataDir).filePath(QStringLiteral("library.sqlite"))), qPrintable(db.lastError()));
-        QVERIFY(db.setSetting(QStringLiteral("radio.scoringWeights"),
-                              QString::fromUtf8(TrackScorer::weightsToJson(legacyWeights))));
+        Database db("radio-weights-legacy-" + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString());
+        QVERIFY2(db.open(QDir(dataDir).filePath(QStringLiteral("library.sqlite")).toStdString()), db.lastError().c_str());
+        QVERIFY(db.setSetting("radio.scoringWeights", TrackScorer::weightsToJson(legacyWeights)));
         QObject flushed;
         bool finished = false;
         bool persisted = false;
@@ -1077,7 +1074,7 @@ private slots:
         TrackScorer::Weights editedWeights = legacyWeights;
         editedWeights.energyWeight = 6.25;
         run({QStringLiteral("--json"), QStringLiteral("radio-weights"), QStringLiteral("set"),
-             QString::fromUtf8(TrackScorer::weightsToJson(editedWeights))}, &document);
+             QString::fromStdString(TrackScorer::weightsToJson(editedWeights))}, &document);
         run({QStringLiteral("--json"), QStringLiteral("radio-weights"), QStringLiteral("save"),
              QStringLiteral("Night")}, &document);
         run({QStringLiteral("--json"), QStringLiteral("radio-weights"), QStringLiteral("apply"),
@@ -1098,11 +1095,10 @@ private slots:
 
         RadioProfileStore profiles;
         QVERIFY(profiles.load());
-        QCOMPARE(profiles.profiles().size(), 1);
-        QCOMPARE(profiles.activeProfileName(), QStringLiteral("Default"));
+        QCOMPARE(profiles.profiles().size(), std::size_t{1});
+        QCOMPARE(profiles.activeProfileName(), std::string("Default"));
         QCOMPARE(profiles.activeProfile().weights.energyWeight, editedWeights.energyWeight);
-        QCOMPARE(db.setting(QStringLiteral("radio.scoringWeights")),
-                 QString::fromUtf8(TrackScorer::weightsToJson(legacyWeights)));
+        QCOMPARE(db.setting("radio.scoringWeights"), TrackScorer::weightsToJson(legacyWeights));
     }
 };
 

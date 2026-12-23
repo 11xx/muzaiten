@@ -3,14 +3,14 @@
 #include "core/AsyncResult.h"
 #include "core/Track.h"
 
-#include <QHash>
-#include <QString>
-#include <QVector>
-
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace muzaiten::projections {
 
@@ -23,9 +23,9 @@ enum class RowState : std::uint8_t {
 };
 
 struct DomainManifestEntry {
-    QString domain;
-    quint64 baseGeneration = 0;
-    quint64 sequence = 0;
+    std::string domain;
+    std::uint64_t baseGeneration = 0;
+    std::uint64_t sequence = 0;
     bool stalled = false;
 
     bool operator==(const DomainManifestEntry &) const = default;
@@ -34,21 +34,21 @@ struct DomainManifestEntry {
 // Non-blocking immutable presentation manifest pinned by a frame for consistent
 // reads across domains without waiting on stalled background compactions.
 struct PresentationManifest {
-    quint64 manifestId = 0;
-    QString storeGeneration;
-    QHash<QString, DomainManifestEntry> domains;
+    std::uint64_t manifestId = 0;
+    std::string storeGeneration;
+    std::unordered_map<std::string, DomainManifestEntry> domains;
 
-    std::optional<DomainManifestEntry> domain(const QString &name) const
+    std::optional<DomainManifestEntry> domain(const std::string &name) const
     {
-        const auto it = domains.constFind(name);
-        return it == domains.cend() ? std::nullopt : std::optional<DomainManifestEntry>(it.value());
+        const auto it = domains.find(name);
+        return it == domains.end() ? std::nullopt : std::optional<DomainManifestEntry>(it->second);
     }
 };
 
 struct RowSlot {
     RowState state = RowState::Pending;
-    quint64 ticket = 0;
-    QString occurrenceId;
+    std::uint64_t ticket = 0;
+    std::string occurrenceId;
     std::optional<Track> track;
 };
 
@@ -59,7 +59,7 @@ class DerivedCrossDomainPublisher final {
 public:
     struct Snapshot {
         Async::Revision revision = 0;
-        QVector<Async::Revision> inputTokens;
+        std::vector<Async::Revision> inputTokens;
         T value{};
     };
 
@@ -73,7 +73,7 @@ public:
         return m_current.load(std::memory_order_acquire);
     }
 
-    Async::Revision publish(QVector<Async::Revision> inputTokens, T value)
+    Async::Revision publish(std::vector<Async::Revision> inputTokens, T value)
     {
         std::scoped_lock lock(m_mutex);
         const auto prev = m_current.load(std::memory_order_relaxed);

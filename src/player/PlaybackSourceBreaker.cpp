@@ -4,93 +4,88 @@
 
 namespace {
 
-bool isImmediateTerminalCode(const QString &code)
+bool isImmediateTerminalCode(std::string_view code)
 {
-    using namespace Qt::StringLiterals;
-    return code == "needs_sign_in"_L1
-        || code == "auth_expired"_L1
-        || code == "choose_account"_L1
-        || code == "extension_disabled"_L1
-        || code == "storage_unavailable"_L1;
+    return code == "needs_sign_in"
+        || code == "auth_expired"
+        || code == "choose_account"
+        || code == "extension_disabled"
+        || code == "storage_unavailable";
 }
 
-bool isSystemicToken(const QString &token)
+bool isSystemicToken(std::string_view token)
 {
-    using namespace Qt::StringLiterals;
-    return token == "challenge_solver_unavailable"_L1
-        || token == "player_js_missing"_L1
-        || token == "player_js_unsupported"_L1
-        || token == "sig_solve_failed"_L1
-        || token == "n_solve_failed"_L1
-        || token == "local_storage"_L1
-        || token == "extension_unavailable"_L1
-        || token == "extension_exited"_L1
-        || token == "extension_failed_to_start"_L1;
+    return token == "challenge_solver_unavailable"
+        || token == "player_js_missing"
+        || token == "player_js_unsupported"
+        || token == "sig_solve_failed"
+        || token == "n_solve_failed"
+        || token == "local_storage"
+        || token == "extension_unavailable"
+        || token == "extension_exited"
+        || token == "extension_failed_to_start";
 }
 
-bool isTransientToken(const QString &token)
+bool isTransientToken(std::string_view token)
 {
-    using namespace Qt::StringLiterals;
-    return token == "po_token_unavailable"_L1
-        || token == "upstream_unavailable"_L1
-        || token == "upstream_request_failed"_L1
-        || token == "timeout"_L1
-        || token == "sabr_error"_L1
-        || token == "unexpected_response"_L1
-        || token == "extension_busy"_L1
-        || token == "capacity_exhausted"_L1;
+    return token == "po_token_unavailable"
+        || token == "upstream_unavailable"
+        || token == "upstream_request_failed"
+        || token == "timeout"
+        || token == "sabr_error"
+        || token == "unexpected_response"
+        || token == "extension_busy"
+        || token == "capacity_exhausted";
 }
 
-QString causeDescription(const QString &code, const QString &reason, const QString &fallbackMessage)
+std::string causeDescription(std::string_view code, std::string_view reason, const std::string &fallbackMessage)
 {
-    using namespace Qt::StringLiterals;
-    const QString &primary = !reason.isEmpty() ? reason : code;
-    if (primary == "challenge_solver_unavailable"_L1) return QStringLiteral("challenge solver unavailable");
-    if (primary == "po_token_unavailable"_L1) return QStringLiteral("PO token unavailable");
-    if (primary == "player_js_missing"_L1) return QStringLiteral("player script missing");
-    if (primary == "player_js_unsupported"_L1) return QStringLiteral("player script unsupported");
-    if (primary == "sig_solve_failed"_L1) return QStringLiteral("signature solver failed");
-    if (primary == "n_solve_failed"_L1) return QStringLiteral("challenge solver failed");
-    if (primary == "local_storage"_L1) return QStringLiteral("local extension storage unavailable");
-    if (primary == "upstream_request_failed"_L1) return QStringLiteral("upstream request failed");
-    if (primary == "upstream_unavailable"_L1) return QStringLiteral("upstream service unavailable");
-    if (primary == "sabr_protection_blocked"_L1) return QStringLiteral("blocked by upstream protection");
-    if (primary == "sabr_error"_L1) return QStringLiteral("stream transport error");
-    if (primary == "unexpected_response"_L1) return QStringLiteral("unexpected upstream response");
-    if (primary == "timeout"_L1) return QStringLiteral("request timed out");
-    if (primary == "extension_busy"_L1) return QStringLiteral("extension is busy");
-    if (primary == "extension_unavailable"_L1 || primary == "extension_exited"_L1
-        || primary == "extension_failed_to_start"_L1) {
-        return QStringLiteral("extension process unavailable");
+    const std::string_view primary = !reason.empty() ? reason : code;
+    if (primary == "challenge_solver_unavailable") return "challenge solver unavailable";
+    if (primary == "po_token_unavailable") return "PO token unavailable";
+    if (primary == "player_js_missing") return "player script missing";
+    if (primary == "player_js_unsupported") return "player script unsupported";
+    if (primary == "sig_solve_failed") return "signature solver failed";
+    if (primary == "n_solve_failed") return "challenge solver failed";
+    if (primary == "local_storage") return "local extension storage unavailable";
+    if (primary == "upstream_request_failed") return "upstream request failed";
+    if (primary == "upstream_unavailable") return "upstream service unavailable";
+    if (primary == "sabr_protection_blocked") return "blocked by upstream protection";
+    if (primary == "sabr_error") return "stream transport error";
+    if (primary == "unexpected_response") return "unexpected upstream response";
+    if (primary == "timeout") return "request timed out";
+    if (primary == "extension_busy") return "extension is busy";
+    if (primary == "extension_unavailable" || primary == "extension_exited"
+        || primary == "extension_failed_to_start") {
+        return "extension process unavailable";
     }
-    if (primary == "player_declined"_L1) return QStringLiteral("items declined by upstream service");
-    if (primary == "bad_signature_cipher"_L1) return QStringLiteral("unsupported stream cipher");
-    if (primary == "below_floor"_L1 || primary == "rendition_unavailable"_L1)
-        return QStringLiteral("requested audio quality unavailable");
-    if (primary == "unknown_item"_L1) return QStringLiteral("items not found");
-    if (primary == "storage_unavailable"_L1) return QStringLiteral("extension report storage unavailable");
-    if (primary == "degraded"_L1) return QStringLiteral("service degraded");
-    if (!fallbackMessage.isEmpty()) return fallbackMessage;
-    return QStringLiteral("playback unavailable");
+    if (primary == "player_declined") return "items declined by upstream service";
+    if (primary == "bad_signature_cipher") return "unsupported stream cipher";
+    if (primary == "below_floor" || primary == "rendition_unavailable")
+        return "requested audio quality unavailable";
+    if (primary == "unknown_item") return "items not found";
+    if (primary == "storage_unavailable") return "extension report storage unavailable";
+    if (primary == "degraded") return "service degraded";
+    if (!fallbackMessage.empty()) return fallbackMessage;
+    return "playback unavailable";
 }
 
 } // namespace
 
-PlaybackFailureClass PlaybackSourceBreaker::classifyFailure(const QString &code, const QString &reason,
-                                                            std::optional<qint64> retryAfterMs)
+PlaybackFailureClass PlaybackSourceBreaker::classifyFailure(std::string_view code, std::string_view reason,
+                                                            std::optional<std::int64_t> retryAfterMs)
 {
-    using namespace Qt::StringLiterals;
     if (isImmediateTerminalCode(code)) {
         return PlaybackFailureClass::ImmediateTerminal;
     }
     if (isSystemicToken(code) || isSystemicToken(reason)) {
         return PlaybackFailureClass::Systemic;
     }
-    if (code == "sabr_protection_blocked"_L1) {
+    if (code == "sabr_protection_blocked") {
         return PlaybackFailureClass::ProtectionOrRetryHint;
     }
     if (retryAfterMs.has_value()
-        && (code == "upstream_unavailable"_L1 || reason == "upstream_request_failed"_L1)) {
+        && (code == "upstream_unavailable" || reason == "upstream_request_failed")) {
         return PlaybackFailureClass::ProtectionOrRetryHint;
     }
     if (isTransientToken(code) || isTransientToken(reason)) {
@@ -116,58 +111,57 @@ int PlaybackSourceBreaker::strikeThreshold(PlaybackFailureClass failureClass)
     return PlaybackBreakerPolicy::kPerItemStrikeThreshold;
 }
 
-QString PlaybackSourceBreaker::formatBlockMessage(const QString &sourceDisplayName, const QString &code,
-                                                  const QString &reason, const QString &fallbackMessage)
+std::string PlaybackSourceBreaker::formatBlockMessage(const std::string &sourceDisplayName, std::string_view code,
+                                                      std::string_view reason, const std::string &fallbackMessage)
 {
-    using namespace Qt::StringLiterals;
-    if (code == "needs_sign_in"_L1 || code == "auth_expired"_L1) {
-        return QStringLiteral("Sign-in required. Open Accounts and activity to connect or sign in.");
+    if (code == "needs_sign_in" || code == "auth_expired") {
+        return "Sign-in required. Open Accounts and activity to connect or sign in.";
     }
-    if (code == "storage_unavailable"_L1) {
-        return !fallbackMessage.isEmpty()
+    if (code == "storage_unavailable") {
+        return !fallbackMessage.empty()
             ? fallbackMessage
-            : QStringLiteral("Extension report storage is unavailable");
+            : "Extension report storage is unavailable";
     }
-    const QString cause = causeDescription(code, reason, fallbackMessage);
-    if (!sourceDisplayName.isEmpty()) {
-        return QStringLiteral("Paused %1 playback: %2.").arg(sourceDisplayName, cause);
+    const std::string cause = causeDescription(code, reason, fallbackMessage);
+    if (!sourceDisplayName.empty()) {
+        return "Paused " + sourceDisplayName + " playback: " + cause + ".";
     }
-    return QStringLiteral("Paused extension playback: %1.").arg(cause);
+    return "Paused extension playback: " + cause + ".";
 }
 
-qint64 PlaybackSourceBreaker::computeBackoffMs(int backoffTier, std::optional<qint64> retryAfterMs)
+std::int64_t PlaybackSourceBreaker::computeBackoffMs(int backoffTier, std::optional<std::int64_t> retryAfterMs)
 {
-    qint64 delayMs = PlaybackBreakerPolicy::kBackoffTier1Ms;
+    std::int64_t delayMs = PlaybackBreakerPolicy::kBackoffTier1Ms;
     if (backoffTier == 1) {
         delayMs = PlaybackBreakerPolicy::kBackoffTier2Ms;
     } else if (backoffTier >= 2) {
         delayMs = PlaybackBreakerPolicy::kBackoffMaxMs;
     }
     if (retryAfterMs.has_value()) {
-        const qint64 clampedHint = std::clamp(
+        const std::int64_t clampedHint = std::clamp(
             *retryAfterMs, PlaybackBreakerPolicy::kRetryAfterMinMs, PlaybackBreakerPolicy::kRetryAfterMaxMs);
         delayMs = std::max(delayMs, clampedHint);
     }
     return delayMs;
 }
 
-bool PlaybackSourceBreaker::isStateOpenAt(const SourceState &state, qint64 nowMs)
+bool PlaybackSourceBreaker::isStateOpenAt(const SourceState &state, std::int64_t nowMs)
 {
     if (!state.open) return false;
     if (state.latched) return true;
     return nowMs < state.openUntilMs;
 }
 
-bool PlaybackSourceBreaker::isOpen(const PlaybackSourceKey &key, qint64 nowMs) const
+bool PlaybackSourceBreaker::isOpen(const PlaybackSourceKey &key, std::int64_t nowMs) const
 {
     if (!key.valid()) return false;
-    if (const auto it = m_sources.constFind(key); it != m_sources.cend()) {
-        if (isStateOpenAt(it.value(), nowMs)) return true;
+    if (const auto it = m_sources.find(key); it != m_sources.end()) {
+        if (isStateOpenAt(it->second, nowMs)) return true;
     }
-    if (!key.connectionId.isEmpty()) {
+    if (!key.connectionId.empty()) {
         const PlaybackSourceKey extWide{key.extensionId, {}};
-        if (const auto it = m_sources.constFind(extWide); it != m_sources.cend()) {
-            if (isStateOpenAt(it.value(), nowMs)) return true;
+        if (const auto it = m_sources.find(extWide); it != m_sources.end()) {
+            if (isStateOpenAt(it->second, nowMs)) return true;
         }
     }
     return false;
@@ -176,21 +170,21 @@ bool PlaybackSourceBreaker::isOpen(const PlaybackSourceKey &key, qint64 nowMs) c
 std::optional<PlaybackSourceBreaker::SourceState> PlaybackSourceBreaker::state(const PlaybackSourceKey &key) const
 {
     if (!key.valid()) return std::nullopt;
-    if (const auto it = m_sources.constFind(key); it != m_sources.cend()) {
-        return it.value();
+    if (const auto it = m_sources.find(key); it != m_sources.end()) {
+        return it->second;
     }
-    if (!key.connectionId.isEmpty()) {
+    if (!key.connectionId.empty()) {
         const PlaybackSourceKey extWide{key.extensionId, {}};
-        if (const auto it = m_sources.constFind(extWide); it != m_sources.cend()) {
-            return it.value();
+        if (const auto it = m_sources.find(extWide); it != m_sources.end()) {
+            return it->second;
         }
     }
     return std::nullopt;
 }
 
 PlaybackSourceBreaker::FailureOutcome PlaybackSourceBreaker::recordFailure(
-    const PlaybackSourceKey &key, const QString &code, const QString &reason,
-    const QString &message, std::optional<qint64> retryAfterMs, qint64 nowMs,
+    const PlaybackSourceKey &key, const std::string &code, const std::string &reason,
+    const std::string &message, std::optional<std::int64_t> retryAfterMs, std::int64_t nowMs,
     bool halfOpenProbe)
 {
     FailureOutcome outcome;
@@ -228,7 +222,7 @@ PlaybackSourceBreaker::FailureOutcome PlaybackSourceBreaker::recordFailure(
 
     if (halfOpenProbe || wasExpiredOpen) {
         ++entry.consecutiveStrikes;
-        const qint64 cooldown = computeBackoffMs(entry.backoffTier, retryAfterMs);
+        const std::int64_t cooldown = computeBackoffMs(entry.backoffTier, retryAfterMs);
         entry.open = true;
         entry.latched = false;
         entry.openUntilMs = nowMs + cooldown;
@@ -243,7 +237,7 @@ PlaybackSourceBreaker::FailureOutcome PlaybackSourceBreaker::recordFailure(
     ++entry.consecutiveStrikes;
     const int threshold = strikeThreshold(outcome.failureClass);
     if (entry.consecutiveStrikes >= threshold) {
-        const qint64 cooldown = computeBackoffMs(entry.backoffTier, retryAfterMs);
+        const std::int64_t cooldown = computeBackoffMs(entry.backoffTier, retryAfterMs);
         entry.open = true;
         entry.latched = false;
         entry.openUntilMs = nowMs + cooldown;
@@ -256,8 +250,8 @@ PlaybackSourceBreaker::FailureOutcome PlaybackSourceBreaker::recordFailure(
     return outcome;
 }
 
-void PlaybackSourceBreaker::tripLatched(const PlaybackSourceKey &key, const QString &code,
-                                        const QString &reason, const QString &message)
+void PlaybackSourceBreaker::tripLatched(const PlaybackSourceKey &key, const std::string &code,
+                                        const std::string &reason, const std::string &message)
 {
     if (!key.valid()) return;
     auto &entry = m_sources[key];
@@ -272,20 +266,20 @@ void PlaybackSourceBreaker::tripLatched(const PlaybackSourceKey &key, const QStr
 void PlaybackSourceBreaker::recordSuccess(const PlaybackSourceKey &key)
 {
     if (!key.valid()) return;
-    m_sources.remove(key);
-    if (!key.connectionId.isEmpty()) {
-        m_sources.remove(PlaybackSourceKey{key.extensionId, {}});
+    m_sources.erase(key);
+    if (!key.connectionId.empty()) {
+        m_sources.erase(PlaybackSourceKey{key.extensionId, {}});
     }
 }
 
-void PlaybackSourceBreaker::clearForRecovery(const QString &extensionId, const QString &connectionId)
+void PlaybackSourceBreaker::clearForRecovery(const std::string &extensionId, const std::string &connectionId)
 {
-    if (extensionId.isEmpty()) return;
+    if (extensionId.empty()) return;
     for (auto it = m_sources.begin(); it != m_sources.end();) {
-        const bool extMatches = it.key().extensionId == extensionId;
-        const bool connMatches = connectionId.isEmpty()
-            || it.key().connectionId == connectionId
-            || it.key().connectionId.isEmpty();
+        const bool extMatches = it->first.extensionId == extensionId;
+        const bool connMatches = connectionId.empty()
+            || it->first.connectionId == connectionId
+            || it->first.connectionId.empty();
         if (extMatches && connMatches) {
             it = m_sources.erase(it);
         } else {

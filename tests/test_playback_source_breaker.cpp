@@ -75,9 +75,9 @@ private:
 };
 
 struct ResolveCall {
-    QString path;
-    QString extensionId;
-    QString connectionId;
+    std::string path;
+    std::string extensionId;
+    std::string connectionId;
     ResolvePurpose purpose;
     int depth = 0;
 };
@@ -86,8 +86,8 @@ class ScriptedMediaResolver final : public MediaResolver {
 public:
     std::function<Async::Result<PlayableSource>(const Track &, ResolvePurpose, int)> handler;
     std::shared_ptr<const ServiceRoutingTable> routing;
-    QHash<QString, PrefetchLimits> limitsByExtension;
-    QVector<ResolveCall> calls;
+    std::unordered_map<std::string, PrefetchLimits> limitsByExtension;
+    std::vector<ResolveCall> calls;
     SourceReadinessChanged readinessCallback;
 
     void setSourceReadinessChangedCallback(SourceReadinessChanged callback) override
@@ -95,8 +95,8 @@ public:
         readinessCallback = std::move(callback);
     }
 
-    void emitReadiness(const QString &extensionId, const QString &connectionId, bool ready,
-                       const QString &code = {}, const QString &reason = {})
+    void emitReadiness(const std::string &extensionId, const std::string &connectionId, bool ready,
+                       const std::string &code = {}, const std::string &reason = {})
     {
         if (readinessCallback) readinessCallback(extensionId, connectionId, ready, code, reason);
     }
@@ -104,7 +104,9 @@ public:
     PrefetchLimits prefetchLimits(const Track &track) const override
     {
         if (const auto ref = MediaRef::fromUri(track.path)) {
-            return limitsByExtension.value(ref->extensionId, PrefetchLimits{3, 0});
+            if (auto it = limitsByExtension.find(ref->extensionId); it != limitsByExtension.end()) {
+                return it->second;
+            }
         }
         return PrefetchLimits{3, 0};
     }
@@ -134,7 +136,7 @@ public:
     }
 
     Async::RequestId resolve(const Track &track, ResolvePurpose purpose,
-                             const QualityPolicy &, Done done, quint64) override
+                             const QualityPolicy &, Done done, std::uint64_t) override
     {
         return dispatch(track, purpose, 0, std::move(done));
     }
@@ -146,19 +148,19 @@ public:
 
     void cancel(Async::RequestId) override {}
 
-    int callsForExtension(const QString &extensionId, const QString &connectionId = {}) const
+    int callsForExtension(const std::string &extensionId, const std::string &connectionId = {}) const
     {
         int n = 0;
         for (const auto &c : calls) {
             if (c.extensionId == extensionId
-                && (connectionId.isEmpty() || c.connectionId == connectionId)) {
+                && (connectionId.empty() || c.connectionId == connectionId)) {
                 ++n;
             }
         }
         return n;
     }
 
-    int speculativeCallsForExtension(const QString &extensionId) const
+    int speculativeCallsForExtension(const std::string &extensionId) const
     {
         int n = 0;
         for (const auto &c : calls) {
@@ -175,7 +177,7 @@ private:
     {
         const Async::RequestId id = ++m_nextId;
         const auto ref = MediaRef::fromUri(track.path);
-        calls.push_back({track.path, ref ? ref->extensionId : QString{}, track.extensionConnectionId, purpose, depth});
+        calls.push_back({track.path, ref ? ref->extensionId : std::string{}, track.extensionConnectionId, purpose, depth});
         Async::Result<PlayableSource> res = handler
             ? handler(track, purpose, depth)
             : okSource(track);
@@ -188,9 +190,9 @@ private:
     {
         const auto ref = MediaRef::fromUri(track.path);
         PlayableSource src;
-        src.url = u"https://example.invalid/stream/"_s + (ref ? ref->item : u"item"_s);
+        src.url = "https://example.invalid/stream/" + (ref ? ref->item : std::string("item"));
         src.local = false;
-        src.extensionId = ref ? ref->extensionId : QString{};
+        src.extensionId = ref ? ref->extensionId : std::string{};
         src.connectionId = track.extensionConnectionId;
         src.mediaPath = track.path;
         src.queueOccurrenceId = track.queueOccurrenceId;
@@ -206,7 +208,7 @@ private:
     Async::RequestId m_nextId = 0;
 };
 
-Track makeExtTrack(const QString &extId, const QString &item, const QString &connId = u"conn-1"_s)
+Track makeExtTrack(const std::string &extId, const std::string &item, const std::string &connId = "conn-1")
 {
     Track t;
     t.path = MediaRef{extId, item}.toUri();
@@ -215,7 +217,7 @@ Track makeExtTrack(const QString &extId, const QString &item, const QString &con
     return t;
 }
 
-Track makeLocalTrack(const QString &path, const QString &title)
+Track makeLocalTrack(const std::string &path, const std::string &title)
 {
     Track t;
     t.localFile = LocalFileIdentity{path};
@@ -224,14 +226,14 @@ Track makeLocalTrack(const QString &path, const QString &title)
     return t;
 }
 
-Async::Result<PlayableSource> makeOkSource(const Track &track, qint64 nowMs = 1000000)
+Async::Result<PlayableSource> makeOkSource(const Track &track, std::int64_t nowMs = 1000000)
 {
     const auto ref = MediaRef::fromUri(track.path);
     PlayableSource src;
-    src.url = u"https://example.invalid/audio/"_s + (ref ? ref->item : u"item"_s);
+    src.url = "https://example.invalid/audio/" + (ref ? ref->item : std::string("item"));
     src.expiresAtMs = nowMs + 600000;
     src.local = false;
-    src.extensionId = ref ? ref->extensionId : QString{};
+    src.extensionId = ref ? ref->extensionId : std::string{};
     src.connectionId = track.extensionConnectionId;
     src.mediaPath = track.path;
     src.queueOccurrenceId = track.queueOccurrenceId;
@@ -244,21 +246,21 @@ Async::Result<PlayableSource> makeOkSource(const Track &track, qint64 nowMs = 10
     return out;
 }
 
-Async::Result<PlayableSource> makeFailedResult(const QString &code, const QString &reason = {},
-                                               const QString &message = {},
-                                               std::optional<qint64> retryAfterMs = std::nullopt)
+Async::Result<PlayableSource> makeFailedResult(const std::string &code, const std::string &reason = {},
+                                               const std::string &message = {},
+                                               std::optional<std::int64_t> retryAfterMs = std::nullopt)
 {
     Async::Result<PlayableSource> out;
     out.status = Async::Status::Failed;
-    out.error = {code, message.isEmpty() ? u"Extension playback is unavailable"_s : message};
+    out.error = {code, message.empty() ? std::string("Extension playback is unavailable") : message};
     out.error.reason = reason;
     out.error.retryAfterMs = retryAfterMs;
     return out;
 }
 
-bool containsEmDash(const QString &text)
+bool containsEmDash(std::string_view text)
 {
-    return text.contains(QChar(0x2014));
+    return text.find("\xe2\x80\x94") != std::string_view::npos;
 }
 
 QString writeInteractiveHelperScript(const QDir &dir);
@@ -445,46 +447,46 @@ for raw in sys.stdin:
 void PlaybackSourceBreakerTest::breakerPolicyClassificationAndBackoffMath()
 {
     using enum PlaybackFailureClass;
-    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"auth_expired"_s, {}), ImmediateTerminal);
-    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"needs_sign_in"_s, {}), ImmediateTerminal);
-    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"choose_account"_s, {}), ImmediateTerminal);
-    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"extension_disabled"_s, {}), ImmediateTerminal);
-    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"storage_unavailable"_s, {}), ImmediateTerminal);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure("auth_expired", {}), ImmediateTerminal);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure("needs_sign_in", {}), ImmediateTerminal);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure("choose_account", {}), ImmediateTerminal);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure("extension_disabled", {}), ImmediateTerminal);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure("storage_unavailable", {}), ImmediateTerminal);
 
-    for (const QString &code : {u"extension_unavailable"_s,
-                                u"extension_exited"_s, u"extension_failed_to_start"_s}) {
+    for (const std::string &code : {std::string("extension_unavailable"),
+                                    std::string("extension_exited"), std::string("extension_failed_to_start")}) {
         QCOMPARE(PlaybackSourceBreaker::classifyFailure(code, {}), Systemic);
     }
-    for (const QString &reason : {u"challenge_solver_unavailable"_s, u"player_js_missing"_s,
-                                  u"player_js_unsupported"_s, u"sig_solve_failed"_s,
-                                  u"n_solve_failed"_s, u"local_storage"_s}) {
-        QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"unavailable"_s, reason), Systemic);
+    for (const std::string &reason : {std::string("challenge_solver_unavailable"), std::string("player_js_missing"),
+                                      std::string("player_js_unsupported"), std::string("sig_solve_failed"),
+                                      std::string("n_solve_failed"), std::string("local_storage")}) {
+        QCOMPARE(PlaybackSourceBreaker::classifyFailure("unavailable", reason), Systemic);
     }
 
-    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"sabr_protection_blocked"_s, {}), ProtectionOrRetryHint);
-    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"upstream_unavailable"_s, {}, 20000), ProtectionOrRetryHint);
-    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"po_token_unavailable"_s, {}), Transient);
-    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"unavailable"_s, u"po_token_unavailable"_s), Transient);
-    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"upstream_unavailable"_s, {}), Transient);
-    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"unavailable"_s, u"upstream_request_failed"_s), Transient);
-    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"timeout"_s, {}), Transient);
-    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"sabr_error"_s, {}), Transient);
-    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"unavailable"_s, u"unexpected_response"_s), Transient);
-    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"extension_busy"_s, {}), Transient);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure("sabr_protection_blocked", {}), ProtectionOrRetryHint);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure("upstream_unavailable", {}, 20000), ProtectionOrRetryHint);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure("po_token_unavailable", {}), Transient);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure("unavailable", "po_token_unavailable"), Transient);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure("upstream_unavailable", {}), Transient);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure("unavailable", "upstream_request_failed"), Transient);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure("timeout", {}), Transient);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure("sabr_error", {}), Transient);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure("unavailable", "unexpected_response"), Transient);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure("extension_busy", {}), Transient);
 
-    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"unknown_item"_s, {}), PerItem);
-    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"unavailable"_s, u"player_declined"_s), PerItem);
-    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"rendition_unavailable"_s, u"below_floor"_s), PerItem);
-    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"unavailable"_s, u"bad_signature_cipher"_s), PerItem);
-    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"unavailable"_s, {}), PerItem);
-    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"resolve_failed"_s, {}), PerItem);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure("unknown_item", {}), PerItem);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure("unavailable", "player_declined"), PerItem);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure("rendition_unavailable", "below_floor"), PerItem);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure("unavailable", "bad_signature_cipher"), PerItem);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure("unavailable", {}), PerItem);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure("resolve_failed", {}), PerItem);
 
     // Verify bounded exponential backoff (15s -> 45s -> 120s) and retryAfterMs floor clamping [5s, 300s].
     PlaybackSourceBreaker breaker;
-    const PlaybackSourceKey key{u"ext.ytm"_s, u"conn-1"_s};
-    qint64 now = 100'000;
+    const PlaybackSourceKey key{"ext.ytm", "conn-1"};
+    std::int64_t now = 100'000;
 
-    auto out1 = breaker.recordFailure(key, u"sabr_protection_blocked"_s, {}, {}, std::nullopt, now);
+    auto out1 = breaker.recordFailure(key, "sabr_protection_blocked", {}, {}, std::nullopt, now);
     QVERIFY(out1.trippedNow && out1.open && !out1.latched);
     QCOMPARE(out1.cooldownMs, PlaybackBreakerPolicy::kBackoffTier1Ms);
     QVERIFY(breaker.isOpen(key, now + 14'999));
@@ -492,7 +494,7 @@ void PlaybackSourceBreakerTest::breakerPolicyClassificationAndBackoffMath()
 
     // Cooldown expired -> next failure immediately re-trips at tier 2 (45s).
     now += 15'000;
-    auto out2 = breaker.recordFailure(key, u"timeout"_s, {}, {}, std::nullopt, now);
+    auto out2 = breaker.recordFailure(key, "timeout", {}, {}, std::nullopt, now);
     QVERIFY(out2.trippedNow && out2.open);
     QCOMPARE(out2.cooldownMs, PlaybackBreakerPolicy::kBackoffTier2Ms);
     QVERIFY(breaker.isOpen(key, now + 44'999));
@@ -500,14 +502,14 @@ void PlaybackSourceBreakerTest::breakerPolicyClassificationAndBackoffMath()
 
     // Tier 3 caps at 120s.
     now += 45'000;
-    auto out3 = breaker.recordFailure(key, u"timeout"_s, {}, {}, std::nullopt, now);
+    auto out3 = breaker.recordFailure(key, "timeout", {}, {}, std::nullopt, now);
     QVERIFY(out3.trippedNow && out3.open);
     QCOMPARE(out3.cooldownMs, PlaybackBreakerPolicy::kBackoffMaxMs);
 
     // retryAfterMs clamped to [5s, 300s] acts as a floor.
     breaker.recordSuccess(key);
     QVERIFY(!breaker.isOpen(key, now));
-    auto outHint = breaker.recordFailure(key, u"upstream_unavailable"_s, {}, {}, 600'000, now);
+    auto outHint = breaker.recordFailure(key, "upstream_unavailable", {}, {}, 600'000, now);
     QVERIFY(outHint.trippedNow);
     QCOMPARE(outHint.cooldownMs, PlaybackBreakerPolicy::kRetryAfterMaxMs);
 
@@ -515,11 +517,11 @@ void PlaybackSourceBreakerTest::breakerPolicyClassificationAndBackoffMath()
     // and auto-recovers once cooldown expires.
     breaker.recordSuccess(key);
     QVERIFY(!breaker.isOpen(key, now));
-    auto po1 = breaker.recordFailure(key, u"po_token_unavailable"_s, {}, {}, std::nullopt, now);
+    auto po1 = breaker.recordFailure(key, "po_token_unavailable", {}, {}, std::nullopt, now);
     QCOMPARE(po1.failureClass, Transient);
     QVERIFY(!po1.trippedNow && !po1.open && !po1.latched);
     QVERIFY(!breaker.isOpen(key, now));
-    auto po2 = breaker.recordFailure(key, u"po_token_unavailable"_s, {}, {}, std::nullopt, now);
+    auto po2 = breaker.recordFailure(key, "po_token_unavailable", {}, {}, std::nullopt, now);
     QCOMPARE(po2.failureClass, Transient);
     QVERIFY(po2.trippedNow && po2.open && !po2.latched);
     QCOMPARE(po2.cooldownMs, PlaybackBreakerPolicy::kBackoffTier1Ms);
@@ -527,19 +529,19 @@ void PlaybackSourceBreakerTest::breakerPolicyClassificationAndBackoffMath()
     QVERIFY(!breaker.isOpen(key, now + PlaybackBreakerPolicy::kBackoffTier1Ms));
 
     // Formatted block messages contain no em-dashes.
-    const QString msg = PlaybackSourceBreaker::formatBlockMessage(
-        u"YouTube Music"_s, u"unavailable"_s, u"upstream_request_failed"_s);
-    QVERIFY(!msg.isEmpty());
+    const std::string msg = PlaybackSourceBreaker::formatBlockMessage(
+        "YouTube Music", "unavailable", "upstream_request_failed");
+    QVERIFY(!msg.empty());
     QVERIFY(!containsEmDash(msg));
-    QVERIFY(msg.contains(u"YouTube Music"_s));
-    QVERIFY(msg.contains(u"upstream request failed"_s));
+    QVERIFY(msg.contains("YouTube Music"));
+    QVERIFY(msg.contains("upstream request failed"));
 
-    const QString poMsg = PlaybackSourceBreaker::formatBlockMessage(
-        u"YouTube Music"_s, u"po_token_unavailable"_s, {});
-    QVERIFY(!poMsg.isEmpty());
+    const std::string poMsg = PlaybackSourceBreaker::formatBlockMessage(
+        "YouTube Music", "po_token_unavailable", {});
+    QVERIFY(!poMsg.empty());
     QVERIFY(!containsEmDash(poMsg));
-    QVERIFY(poMsg.contains(u"YouTube Music"_s));
-    QVERIFY(poMsg.contains(u"PO token unavailable"_s));
+    QVERIFY(poMsg.contains("YouTube Music"));
+    QVERIFY(poMsg.contains("PO token unavailable"));
 }
 
 void PlaybackSourceBreakerTest::pureExtensionQueueThresholdsAndCursorPreservation()
@@ -549,20 +551,20 @@ void PlaybackSourceBreakerTest::pureExtensionQueueThresholdsAndCursorPreservatio
         ScriptedMediaResolver resolver;
         auto *backend = new BreakerFakeBackend;
         PlayerCore player(backend);
-        qint64 clockMs = 1'000'000;
+        std::int64_t clockMs = 1'000'000;
         player.setClock([&] { return clockMs; });
 
         resolver.handler = [&](const Track &track, ResolvePurpose, int) {
-            if (track.title == u"t0"_s) return makeOkSource(track, clockMs);
-            return makeFailedResult(u"unavailable"_s, u"challenge_solver_unavailable"_s,
-                                    u"Extension playback is unavailable (challenge_solver_unavailable)"_s);
+            if (track.title == "t0") return makeOkSource(track, clockMs);
+            return makeFailedResult("unavailable", "challenge_solver_unavailable",
+                                    "Extension playback is unavailable (challenge_solver_unavailable)");
         };
         player.setMediaResolver(&resolver);
         player.resetQueue({
-            makeExtTrack(u"ext.ytm"_s, u"t0"_s),
-            makeExtTrack(u"ext.ytm"_s, u"t1"_s),
-            makeExtTrack(u"ext.ytm"_s, u"t2"_s),
-            makeExtTrack(u"ext.ytm"_s, u"t3"_s),
+            makeExtTrack("ext.ytm", "t0"),
+            makeExtTrack("ext.ytm", "t1"),
+            makeExtTrack("ext.ytm", "t2"),
+            makeExtTrack("ext.ytm", "t3"),
         });
         muzaiten::test::NativeSignalSpy blocked(player.trackStartBlocked);
         player.playAt(0);
@@ -570,16 +572,16 @@ void PlaybackSourceBreakerTest::pureExtensionQueueThresholdsAndCursorPreservatio
         resolver.calls.clear();
 
         backend->finishCurrent();
-        QCOMPARE(resolver.callsForExtension(u"ext.ytm"_s), 1);
+        QCOMPARE(resolver.callsForExtension("ext.ytm"), 1);
         QCOMPARE(player.queueIndex(), 1);
         QCOMPARE(backend->state(), PlaybackBackend::State::Stopped);
         QCOMPARE(blocked.count(), 1);
-        QVERIFY(!containsEmDash(blocked.first().first().toString()));
-        QVERIFY(player.isSourceBreakerOpen(u"ext.ytm"_s, u"conn-1"_s));
+        QVERIFY(!containsEmDash(blocked.first().first().value<std::string>()));
+        QVERIFY(player.isSourceBreakerOpen("ext.ytm", "conn-1"));
 
         // Latched systemic breaker does NOT expire after 10 minutes of monotonic clock advance.
         clockMs += 600'000;
-        QVERIFY(player.isSourceBreakerOpen(u"ext.ytm"_s, u"conn-1"_s));
+        QVERIFY(player.isSourceBreakerOpen("ext.ytm", "conn-1"));
     }
 
     // 2. Transient failure trips on strike 2, restores cursor to first failed track of the streak (index 1).
@@ -587,39 +589,39 @@ void PlaybackSourceBreakerTest::pureExtensionQueueThresholdsAndCursorPreservatio
         ScriptedMediaResolver resolver;
         auto *backend = new BreakerFakeBackend;
         PlayerCore player(backend);
-        qint64 clockMs = 1'000'000;
+        std::int64_t clockMs = 1'000'000;
         player.setClock([&] { return clockMs; });
 
         resolver.handler = [&](const Track &track, ResolvePurpose, int) {
-            if (track.title == u"t0"_s) return makeOkSource(track, clockMs);
-            return makeFailedResult(u"unavailable"_s, u"upstream_request_failed"_s,
-                                    u"Extension playback is unavailable (upstream_request_failed)"_s);
+            if (track.title == "t0") return makeOkSource(track, clockMs);
+            return makeFailedResult("unavailable", "upstream_request_failed",
+                                    "Extension playback is unavailable (upstream_request_failed)");
         };
         player.setMediaResolver(&resolver);
         player.resetQueue({
-            makeExtTrack(u"ext.ytm"_s, u"t0"_s),
-            makeExtTrack(u"ext.ytm"_s, u"t1"_s),
-            makeExtTrack(u"ext.ytm"_s, u"t2"_s),
-            makeExtTrack(u"ext.ytm"_s, u"t3"_s),
-            makeExtTrack(u"ext.ytm"_s, u"t4"_s),
+            makeExtTrack("ext.ytm", "t0"),
+            makeExtTrack("ext.ytm", "t1"),
+            makeExtTrack("ext.ytm", "t2"),
+            makeExtTrack("ext.ytm", "t3"),
+            makeExtTrack("ext.ytm", "t4"),
         });
         muzaiten::test::NativeSignalSpy blocked(player.trackStartBlocked);
         player.playAt(0);
         resolver.calls.clear();
 
         backend->finishCurrent();
-        QCOMPARE(resolver.callsForExtension(u"ext.ytm"_s), PlaybackBreakerPolicy::kTransientStrikeThreshold);
+        QCOMPARE(resolver.callsForExtension("ext.ytm"), PlaybackBreakerPolicy::kTransientStrikeThreshold);
         QCOMPARE(player.queueIndex(), 1);
-        QCOMPARE(player.currentTrack().title, u"t1"_s);
+        QCOMPARE(player.currentTrack().title, std::string("t1"));
         QCOMPARE(backend->state(), PlaybackBackend::State::Stopped);
         QCOMPARE(blocked.count(), 1);
-        QVERIFY(!containsEmDash(blocked.first().first().toString()));
+        QVERIFY(!containsEmDash(blocked.first().first().value<std::string>()));
 
         // Transient breaker expires deterministically after 15 s.
         clockMs += PlaybackBreakerPolicy::kBackoffTier1Ms - 1;
-        QVERIFY(player.isSourceBreakerOpen(u"ext.ytm"_s, u"conn-1"_s));
+        QVERIFY(player.isSourceBreakerOpen("ext.ytm", "conn-1"));
         clockMs += 1;
-        QVERIFY(!player.isSourceBreakerOpen(u"ext.ytm"_s, u"conn-1"_s));
+        QVERIFY(!player.isSourceBreakerOpen("ext.ytm", "conn-1"));
     }
 
     // 3. Per-item refusal trips on strike 4, restores cursor to first failed track of streak (index 1).
@@ -627,32 +629,32 @@ void PlaybackSourceBreakerTest::pureExtensionQueueThresholdsAndCursorPreservatio
         ScriptedMediaResolver resolver;
         auto *backend = new BreakerFakeBackend;
         PlayerCore player(backend);
-        qint64 clockMs = 1'000'000;
+        std::int64_t clockMs = 1'000'000;
         player.setClock([&] { return clockMs; });
 
         resolver.handler = [&](const Track &track, ResolvePurpose, int) {
-            if (track.title == u"t0"_s) return makeOkSource(track, clockMs);
-            return makeFailedResult(u"unavailable"_s, u"player_declined"_s,
-                                    u"This item is unavailable (unavailable: player_declined)"_s);
+            if (track.title == "t0") return makeOkSource(track, clockMs);
+            return makeFailedResult("unavailable", "player_declined",
+                                    "This item is unavailable (unavailable: player_declined)");
         };
         player.setMediaResolver(&resolver);
         player.resetQueue({
-            makeExtTrack(u"ext.ytm"_s, u"t0"_s),
-            makeExtTrack(u"ext.ytm"_s, u"t1"_s),
-            makeExtTrack(u"ext.ytm"_s, u"t2"_s),
-            makeExtTrack(u"ext.ytm"_s, u"t3"_s),
-            makeExtTrack(u"ext.ytm"_s, u"t4"_s),
-            makeExtTrack(u"ext.ytm"_s, u"t5"_s),
-            makeExtTrack(u"ext.ytm"_s, u"t6"_s),
+            makeExtTrack("ext.ytm", "t0"),
+            makeExtTrack("ext.ytm", "t1"),
+            makeExtTrack("ext.ytm", "t2"),
+            makeExtTrack("ext.ytm", "t3"),
+            makeExtTrack("ext.ytm", "t4"),
+            makeExtTrack("ext.ytm", "t5"),
+            makeExtTrack("ext.ytm", "t6"),
         });
         muzaiten::test::NativeSignalSpy blocked(player.trackStartBlocked);
         player.playAt(0);
         resolver.calls.clear();
 
         backend->finishCurrent();
-        QCOMPARE(resolver.callsForExtension(u"ext.ytm"_s), PlaybackBreakerPolicy::kPerItemStrikeThreshold);
+        QCOMPARE(resolver.callsForExtension("ext.ytm"), PlaybackBreakerPolicy::kPerItemStrikeThreshold);
         QCOMPARE(player.queueIndex(), 1);
-        QCOMPARE(player.currentTrack().title, u"t1"_s);
+        QCOMPARE(player.currentTrack().title, std::string("t1"));
         QCOMPARE(backend->state(), PlaybackBackend::State::Stopped);
         QCOMPARE(blocked.count(), 1);
     }
@@ -663,16 +665,16 @@ void PlaybackSourceBreakerTest::mixedSourceQueueBypassesTrippedSourceWithZeroRes
     ScriptedMediaResolver resolver;
     auto *backend = new BreakerFakeBackend;
     PlayerCore player(backend);
-    qint64 clockMs = 1'000'000;
+    std::int64_t clockMs = 1'000'000;
     player.setClock([&] { return clockMs; });
     player.setPathResolver([](const Track &t) { return t.path; });
 
     resolver.handler = [&](const Track &track, ResolvePurpose, int) {
         const auto ref = MediaRef::fromUri(track.path);
-        if (ref && ref->extensionId == u"ext.ytm"_s && track.extensionConnectionId == u"conn-bad"_s
-            && track.title != u"ytm-seed"_s) {
-            return makeFailedResult(u"unavailable"_s, u"challenge_solver_unavailable"_s,
-                                    u"Extension playback is unavailable (challenge_solver_unavailable)"_s);
+        if (ref && ref->extensionId == "ext.ytm" && track.extensionConnectionId == "conn-bad"
+            && track.title != "ytm-seed") {
+            return makeFailedResult("unavailable", "challenge_solver_unavailable",
+                                    "Extension playback is unavailable (challenge_solver_unavailable)");
         }
         return makeOkSource(track, clockMs);
     };
@@ -681,13 +683,13 @@ void PlaybackSourceBreakerTest::mixedSourceQueueBypassesTrippedSourceWithZeroRes
     // Queue mixes broken (ext.ytm, conn-bad) with local, healthy other extension (ext.other),
     // and healthy alternate connection (ext.ytm, conn-good).
     player.resetQueue({
-        makeExtTrack(u"ext.ytm"_s, u"ytm-seed"_s, u"conn-bad"_s),
-        makeExtTrack(u"ext.ytm"_s, u"ytm-fail-1"_s, u"conn-bad"_s),
-        makeExtTrack(u"ext.ytm"_s, u"ytm-bypass-2"_s, u"conn-bad"_s),
-        makeLocalTrack(u"/music/local-ok.flac"_s, u"Local OK"_s),
-        makeExtTrack(u"ext.ytm"_s, u"ytm-bypass-3"_s, u"conn-bad"_s),
-        makeExtTrack(u"ext.other"_s, u"other-ok"_s, u"conn-other"_s),
-        makeExtTrack(u"ext.ytm"_s, u"ytm-good-conn"_s, u"conn-good"_s),
+        makeExtTrack("ext.ytm", "ytm-seed", "conn-bad"),
+        makeExtTrack("ext.ytm", "ytm-fail-1", "conn-bad"),
+        makeExtTrack("ext.ytm", "ytm-bypass-2", "conn-bad"),
+        makeLocalTrack("/music/local-ok.flac", "Local OK"),
+        makeExtTrack("ext.ytm", "ytm-bypass-3", "conn-bad"),
+        makeExtTrack("ext.other", "other-ok", "conn-other"),
+        makeExtTrack("ext.ytm", "ytm-good-conn", "conn-good"),
     });
 
     player.playAt(0);
@@ -698,27 +700,27 @@ void PlaybackSourceBreakerTest::mixedSourceQueueBypassesTrippedSourceWithZeroRes
     // bypasses ytm-bypass-2 with ZERO resolves, and plays Local OK!
     backend->finishCurrent();
     QCOMPARE(player.queueIndex(), 3);
-    QCOMPARE(player.currentTrack().title, u"Local OK"_s);
+    QCOMPARE(player.currentTrack().title, std::string("Local OK"));
     QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
-    QCOMPARE(resolver.callsForExtension(u"ext.ytm"_s, u"conn-bad"_s), 1);
+    QCOMPARE(resolver.callsForExtension("ext.ytm", "conn-bad"), 1);
 
     // Advance from Local OK -> bypasses ytm-bypass-3 with ZERO resolves and plays other-ok!
     resolver.calls.clear();
     backend->finishCurrent();
     QCOMPARE(player.queueIndex(), 5);
-    QCOMPARE(player.currentTrack().title, u"other-ok"_s);
+    QCOMPARE(player.currentTrack().title, std::string("other-ok"));
     QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
-    QCOMPARE(resolver.callsForExtension(u"ext.ytm"_s, u"conn-bad"_s), 0);
-    QCOMPARE(resolver.callsForExtension(u"ext.other"_s, u"conn-other"_s), 1);
+    QCOMPARE(resolver.callsForExtension("ext.ytm", "conn-bad"), 0);
+    QCOMPARE(resolver.callsForExtension("ext.other", "conn-other"), 1);
 
     // Advance from other-ok -> plays (ext.ytm, conn-good) because breaker is scoped by (extensionId, connectionId)!
     resolver.calls.clear();
     backend->finishCurrent();
     QCOMPARE(player.queueIndex(), 6);
-    QCOMPARE(player.currentTrack().title, u"ytm-good-conn"_s);
+    QCOMPARE(player.currentTrack().title, std::string("ytm-good-conn"));
     QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
-    QCOMPARE(resolver.callsForExtension(u"ext.ytm"_s, u"conn-good"_s), 1);
-    QCOMPARE(resolver.callsForExtension(u"ext.ytm"_s, u"conn-bad"_s), 0);
+    QCOMPARE(resolver.callsForExtension("ext.ytm", "conn-good"), 1);
+    QCOMPARE(resolver.callsForExtension("ext.ytm", "conn-bad"), 0);
 }
 
 void PlaybackSourceBreakerTest::speculativePrefetchPrepareNextAndRadioRespectOpenBreaker()
@@ -726,60 +728,60 @@ void PlaybackSourceBreakerTest::speculativePrefetchPrepareNextAndRadioRespectOpe
     ScriptedMediaResolver resolver;
     auto *backend = new BreakerFakeBackend;
     PlayerCore player(backend);
-    qint64 clockMs = 1'000'000;
+    std::int64_t clockMs = 1'000'000;
     player.setClock([&] { return clockMs; });
     player.setPathResolver([](const Track &t) { return t.path; });
 
     resolver.handler = [&](const Track &track, ResolvePurpose, int) {
         const auto ref = MediaRef::fromUri(track.path);
-        if (ref && ref->extensionId == u"ext.ytm"_s) {
-            return makeFailedResult(u"unavailable"_s, u"challenge_solver_unavailable"_s,
-                                    u"Extension playback is unavailable (challenge_solver_unavailable)"_s);
+        if (ref && ref->extensionId == "ext.ytm") {
+            return makeFailedResult("unavailable", "challenge_solver_unavailable",
+                                    "Extension playback is unavailable (challenge_solver_unavailable)");
         }
         return makeOkSource(track, clockMs);
     };
     player.setMediaResolver(&resolver);
 
     // Trip ext.ytm via readiness loss first.
-    resolver.emitReadiness(u"ext.ytm"_s, u"conn-1"_s, false, u"unavailable"_s, u"challenge_solver_unavailable"_s);
-    QVERIFY(player.isSourceBreakerOpen(u"ext.ytm"_s, u"conn-1"_s));
+    resolver.emitReadiness("ext.ytm", "conn-1", false, "unavailable", "challenge_solver_unavailable");
+    QVERIFY(player.isSourceBreakerOpen("ext.ytm", "conn-1"));
 
     // 1. prepareNext and deeper prefetch issue 0 media.resolve calls while breaker is open.
     player.resetQueue({
-        makeLocalTrack(u"/music/local-0.flac"_s, u"Local 0"_s),
-        makeExtTrack(u"ext.ytm"_s, u"ytm-1"_s),
-        makeExtTrack(u"ext.ytm"_s, u"ytm-2"_s),
+        makeLocalTrack("/music/local-0.flac", "Local 0"),
+        makeExtTrack("ext.ytm", "ytm-1"),
+        makeExtTrack("ext.ytm", "ytm-2"),
     });
     player.playAt(0);
     QCoreApplication::processEvents();
-    QCOMPARE(resolver.speculativeCallsForExtension(u"ext.ytm"_s), 0);
-    QCOMPARE(resolver.callsForExtension(u"ext.ytm"_s), 0);
+    QCOMPARE(resolver.speculativeCallsForExtension("ext.ytm"), 0);
+    QCOMPARE(resolver.callsForExtension("ext.ytm"), 0);
 
     // 2. Boot prefetch respects open breaker with 0 media.resolve calls.
     player.stop();
-    player.resetQueue({makeExtTrack(u"ext.ytm"_s, u"boot-1"_s)}, 0, 1);
-    player.presentTrack(player.queue().first());
+    player.resetQueue({makeExtTrack("ext.ytm", "boot-1")}, 0, 1);
+    player.presentTrack(player.queue().front());
     player.armBootPrefetchForRestoredCurrent();
     QCoreApplication::processEvents();
-    QCOMPARE(resolver.callsForExtension(u"ext.ytm"_s), 0);
+    QCOMPARE(resolver.callsForExtension("ext.ytm"), 0);
 
     // 3. Radio / injected auto-next respects open breaker with 0 resolves, AND trips cleanly
     //    on a fresh failing radio source instead of looping 64 times.
-    resolver.emitReadiness(u"ext.ytm"_s, u"conn-1"_s, true);
-    QVERIFY(!player.isSourceBreakerOpen(u"ext.ytm"_s, u"conn-1"_s));
+    resolver.emitReadiness("ext.ytm", "conn-1", true);
+    QVERIFY(!player.isSourceBreakerOpen("ext.ytm", "conn-1"));
     int pickSeq = 0;
-    player.setRadioProvider([&](int, const QSet<QString> &) {
-        return QVector<Track>{makeExtTrack(u"ext.ytm"_s, QStringLiteral("radio-%1").arg(++pickSeq))};
+    player.setRadioProvider([&](int, const std::unordered_set<std::string> &) {
+        return std::vector<Track>{makeExtTrack("ext.ytm", "radio-" + std::to_string(++pickSeq))};
     });
     player.setRadioActive(true);
-    player.resetQueue({makeLocalTrack(u"/music/seed.flac"_s, u"Seed"_s)}, 0, 1);
+    player.resetQueue({makeLocalTrack("/music/seed.flac", "Seed")}, 0, 1);
     muzaiten::test::NativeSignalSpy blocked(player.trackStartBlocked);
     player.playAt(0);
     resolver.calls.clear();
 
     backend->finishCurrent();
     // Systemic challenge_solver_unavailable trips on strike 1 (NOT 64!) and stops with 0 further resolves.
-    QCOMPARE(resolver.callsForExtension(u"ext.ytm"_s), 1);
+    QCOMPARE(resolver.callsForExtension("ext.ytm"), 1);
     QCOMPARE(backend->state(), PlaybackBackend::State::Stopped);
     QCOMPARE(blocked.count(), 1);
 
@@ -787,7 +789,7 @@ void PlaybackSourceBreakerTest::speculativePrefetchPrepareNextAndRadioRespectOpe
     resolver.calls.clear();
     player.playAt(0);
     backend->finishCurrent();
-    QCOMPARE(resolver.callsForExtension(u"ext.ytm"_s), 0);
+    QCOMPARE(resolver.callsForExtension("ext.ytm"), 0);
     QCOMPARE(backend->state(), PlaybackBackend::State::Stopped);
 }
 
@@ -796,44 +798,44 @@ void PlaybackSourceBreakerTest::manualPlayAndNextRunSingleHalfOpenProbe()
     ScriptedMediaResolver resolver;
     auto *backend = new BreakerFakeBackend;
     PlayerCore player(backend);
-    qint64 clockMs = 1'000'000;
+    std::int64_t clockMs = 1'000'000;
     player.setClock([&] { return clockMs; });
     player.setPathResolver([](const Track &t) { return t.path; });
 
     bool extHealthy = false;
     resolver.handler = [&](const Track &track, ResolvePurpose, int) {
         if (!extHealthy) {
-            return makeFailedResult(u"unavailable"_s, u"challenge_solver_unavailable"_s,
-                                    u"Extension playback is unavailable (challenge_solver_unavailable)"_s);
+            return makeFailedResult("unavailable", "challenge_solver_unavailable",
+                                    "Extension playback is unavailable (challenge_solver_unavailable)");
         }
         return makeOkSource(track, clockMs);
     };
     player.setMediaResolver(&resolver);
 
     player.resetQueue({
-        makeExtTrack(u"ext.ytm"_s, u"t0"_s),
-        makeExtTrack(u"ext.ytm"_s, u"t1"_s),
-        makeLocalTrack(u"/music/local-2.flac"_s, u"Local 2"_s),
+        makeExtTrack("ext.ytm", "t0"),
+        makeExtTrack("ext.ytm", "t1"),
+        makeLocalTrack("/music/local-2.flac", "Local 2"),
     });
 
     // Trip the breaker on ext.ytm.
-    resolver.emitReadiness(u"ext.ytm"_s, u"conn-1"_s, false, u"unavailable"_s, u"challenge_solver_unavailable"_s);
-    QVERIFY(player.isSourceBreakerOpen(u"ext.ytm"_s, u"conn-1"_s));
+    resolver.emitReadiness("ext.ytm", "conn-1", false, "unavailable", "challenge_solver_unavailable");
+    QVERIFY(player.isSourceBreakerOpen("ext.ytm", "conn-1"));
 
     // 1. Manual playAt on tripped source runs a SINGLE half-open probe.
     //    Failure stays stopped on t0 and NEVER cascades to t1 or Local 2!
     muzaiten::test::NativeSignalSpy blocked(player.trackStartBlocked);
     player.playAt(0, true, false, true, /*userInitiated=*/true);
-    QCOMPARE(resolver.callsForExtension(u"ext.ytm"_s), 1);
+    QCOMPARE(resolver.callsForExtension("ext.ytm"), 1);
     QCOMPARE(player.queueIndex(), 0);
     QCOMPARE(backend->state(), PlaybackBackend::State::Stopped);
     QCOMPARE(blocked.count(), 1);
-    QVERIFY(!player.playbackErrorMessage().isEmpty());
+    QVERIFY(!player.playbackErrorMessage().empty());
 
     // 2. Manual Next onto t1 while tripped ALSO runs a single half-open probe and stays stopped on t1.
     resolver.calls.clear();
     player.next();
-    QCOMPARE(resolver.callsForExtension(u"ext.ytm"_s), 1);
+    QCOMPARE(resolver.callsForExtension("ext.ytm"), 1);
     QCOMPARE(player.queueIndex(), 1);
     QCOMPARE(backend->state(), PlaybackBackend::State::Stopped);
     QCOMPARE(blocked.count(), 2);
@@ -844,9 +846,9 @@ void PlaybackSourceBreakerTest::manualPlayAndNextRunSingleHalfOpenProbe()
     player.playAt(0, true, false, true, /*userInitiated=*/true);
     QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
     QCOMPARE(player.queueIndex(), 0);
-    QVERIFY(!player.isSourceBreakerOpen(u"ext.ytm"_s, u"conn-1"_s));
+    QVERIFY(!player.isSourceBreakerOpen("ext.ytm", "conn-1"));
     // prepareNext should have run for t1 now that breaker cleared!
-    QVERIFY(resolver.speculativeCallsForExtension(u"ext.ytm"_s) >= 1);
+    QVERIFY(resolver.speculativeCallsForExtension("ext.ytm") >= 1);
 
     backend->finishCurrent();
     QCOMPARE(player.queueIndex(), 1);
@@ -886,7 +888,7 @@ void PlaybackSourceBreakerTest::authExpiredStopsImmediatelyAndRefreshesRouting()
     }
 
     QVERIFY(QDir().mkpath(dir.filePath(u"state"_s)));
-    SettingsStore settings(dir.filePath(u"state/state.sqlite"_s));
+    SettingsStore settings(dir.filePath(u"state/state.sqlite"_s).toStdString());
     QVERIFY(settings.isOpen());
     ExtensionHost::Paths paths{
         {manifestDir},
@@ -906,7 +908,7 @@ void PlaybackSourceBreakerTest::authExpiredStopsImmediatelyAndRefreshesRouting()
              qPrintable(host.lastError()));
     QVERIFY(muzaiten::jsonqt::boolField(host.handleIpc(u"extensions-connect"_s, muzaiten::native::Json{{"id", "example.breaker"}}), "ok"));
     QVERIFY(QTest::qWaitFor([&] { return !host.activeConnectionId(u"example.breaker"_s).isEmpty(); }, 5000));
-    const QString connId = host.activeConnectionId(u"example.breaker"_s);
+    const std::string connId = host.activeConnectionId(u"example.breaker"_s).toStdString();
 
     // Switch helper to return auth_expired on media.resolve.
     bool ctrlDone = false;
@@ -918,8 +920,8 @@ void PlaybackSourceBreakerTest::authExpiredStopsImmediatelyAndRefreshesRouting()
     PlayerCore player(backend);
     player.setMediaResolver(&host.resolver());
 
-    const Track t0 = makeExtTrack(u"example.breaker"_s, u"item-1"_s, connId);
-    const Track t1 = makeExtTrack(u"example.breaker"_s, u"item-2"_s, connId);
+    const Track t0 = makeExtTrack("example.breaker", "item-1", connId);
+    const Track t1 = makeExtTrack("example.breaker", "item-2", connId);
     QCOMPARE(host.serviceRouting()->routeTrack(t0).status, ServiceRouteResult::Status::Routed);
 
     muzaiten::test::NativeSignalSpy routingSpy(host.serviceRoutingChanged);
@@ -990,32 +992,32 @@ void PlaybackSourceBreakerTest::wireReasonWordingRetryAfterAndDiagnosticsFidelit
     QVERIFY(setMode(u"upstream_reason"_s));
     const auto upRes = resolveOnce();
     QVERIFY(upRes.has_value() && !upRes->ok());
-    QCOMPARE(upRes->error.code, u"unavailable"_s);
-    QCOMPARE(upRes->error.reason, u"upstream_request_failed"_s);
-    QCOMPARE(upRes->error.message, u"Extension playback is unavailable (upstream_request_failed)"_s);
-    QCOMPARE(upRes->error.retryAfterMs, std::optional<qint64>{25000});
+    QCOMPARE(upRes->error.code, std::string("unavailable"));
+    QCOMPARE(upRes->error.reason, std::string("upstream_request_failed"));
+    QCOMPARE(upRes->error.message, std::string("Extension playback is unavailable (upstream_request_failed)"));
+    QCOMPARE(upRes->error.retryAfterMs, std::optional<std::int64_t>{25000});
     QVERIFY(!containsEmDash(upRes->error.message));
 
     // 2. challenge_solver_unavailable: accurate source-level copy.
     QVERIFY(setMode(u"solver_reason"_s));
     const auto solverRes = resolveOnce();
     QVERIFY(solverRes.has_value() && !solverRes->ok());
-    QCOMPARE(solverRes->error.code, u"unavailable"_s);
-    QCOMPARE(solverRes->error.reason, u"challenge_solver_unavailable"_s);
-    QCOMPARE(solverRes->error.message, u"Extension playback is unavailable (challenge_solver_unavailable)"_s);
+    QCOMPARE(solverRes->error.code, std::string("unavailable"));
+    QCOMPARE(solverRes->error.reason, std::string("challenge_solver_unavailable"));
+    QCOMPARE(solverRes->error.message, std::string("Extension playback is unavailable (challenge_solver_unavailable)"));
 
     // 3. po_token_unavailable and sabr_protection_blocked admitted directly.
     QVERIFY(setMode(u"po_token"_s));
     const auto poRes = resolveOnce();
     QVERIFY(poRes.has_value() && !poRes->ok());
-    QCOMPARE(poRes->error.code, u"po_token_unavailable"_s);
-    QCOMPARE(poRes->error.message, u"Extension playback is unavailable (po_token_unavailable)"_s);
+    QCOMPARE(poRes->error.code, std::string("po_token_unavailable"));
+    QCOMPARE(poRes->error.message, std::string("Extension playback is unavailable (po_token_unavailable)"));
 
     QVERIFY(setMode(u"sabr_blocked"_s));
     const auto sabrRes = resolveOnce();
     QVERIFY(sabrRes.has_value() && !sabrRes->ok());
-    QCOMPARE(sabrRes->error.code, u"sabr_protection_blocked"_s);
-    QCOMPARE(sabrRes->error.retryAfterMs, std::optional<qint64>{40000});
+    QCOMPARE(sabrRes->error.code, std::string("sabr_protection_blocked"));
+    QCOMPARE(sabrRes->error.retryAfterMs, std::optional<std::int64_t>{40000});
 
     // Diagnostics captured the allowlisted reasons without leaking secrets or URLs.
     QVERIFY(QTest::qWaitFor([&] {
@@ -1062,7 +1064,7 @@ void PlaybackSourceBreakerTest::mediaResolveReadinessTripsAndRecoversEndToEnd()
     }
 
     QVERIFY(QDir().mkpath(dir.filePath(u"state"_s)));
-    SettingsStore settings(dir.filePath(u"state/state.sqlite"_s));
+    SettingsStore settings(dir.filePath(u"state/state.sqlite"_s).toStdString());
     QVERIFY(settings.isOpen());
     ExtensionHost::Paths paths{
         {manifestDir},
@@ -1082,7 +1084,7 @@ void PlaybackSourceBreakerTest::mediaResolveReadinessTripsAndRecoversEndToEnd()
              qPrintable(host.lastError()));
     QVERIFY(muzaiten::jsonqt::boolField(host.handleIpc(u"extensions-connect"_s, muzaiten::native::Json{{"id", "example.breaker"}}), "ok"));
     QVERIFY(QTest::qWaitFor([&] { return !host.activeConnectionId(u"example.breaker"_s).isEmpty(); }, 5000));
-    const QString connId = host.activeConnectionId(u"example.breaker"_s);
+    const std::string connId = host.activeConnectionId(u"example.breaker"_s).toStdString();
 
     auto sendCtrl = [&](const QString &cmd) {
         bool done = false;
@@ -1094,13 +1096,13 @@ void PlaybackSourceBreakerTest::mediaResolveReadinessTripsAndRecoversEndToEnd()
     PlayerCore player(backend);
     player.setMediaResolver(&host.resolver());
 
-    const Track t0 = makeExtTrack(u"example.breaker"_s, u"item-a"_s, connId);
-    const Track t1 = makeExtTrack(u"example.breaker"_s, u"item-b"_s, connId);
+    const Track t0 = makeExtTrack("example.breaker", "item-a", connId);
+    const Track t1 = makeExtTrack("example.breaker", "item-b", connId);
     player.resetQueue({t0, t1});
 
     // Helper reports media.resolve readiness = unavailable -> trips breaker immediately!
     QVERIFY(sendCtrl(u"readiness:unavailable"_s));
-    QVERIFY(QTest::qWaitFor([&] { return player.isSourceBreakerOpen(u"example.breaker"_s, connId); }, 5000));
+    QVERIFY(QTest::qWaitFor([&] { return player.isSourceBreakerOpen("example.breaker", connId); }, 5000));
 
     // Attempting to resolve while readiness is unavailable is blocked immediately with ZERO wire resolves.
     muzaiten::test::NativeSignalSpy blocked(player.trackStartBlocked);
@@ -1112,7 +1114,7 @@ void PlaybackSourceBreakerTest::mediaResolveReadinessTripsAndRecoversEndToEnd()
 
     // Helper reports media.resolve readiness = ready -> clears latched breaker, playback succeeds!
     QVERIFY(sendCtrl(u"readiness:ready"_s));
-    QVERIFY(QTest::qWaitFor([&] { return !player.isSourceBreakerOpen(u"example.breaker"_s, connId); }, 5000));
+    QVERIFY(QTest::qWaitFor([&] { return !player.isSourceBreakerOpen("example.breaker", connId); }, 5000));
     player.playAt(0);
     QVERIFY(QTest::qWaitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
     QCOMPARE(player.queueIndex(), 0);
@@ -1127,19 +1129,19 @@ void PlaybackSourceBreakerTest::localMissingFileSkippingRegressionPreserved()
     auto *backend = new BreakerFakeBackend;
     PlayerCore player(backend);
     player.setPathResolver([](const Track &t) {
-        return t.path.startsWith(u"/missing/"_s) ? QString{} : t.path;
+        return t.path.starts_with("/missing/") ? std::string{} : t.path;
     });
 
     // 5 missing local tracks followed by 5 playable local tracks:
     // must skip all 5 missing tracks and play the remaining 5 tracks cleanly.
-    QVector<Track> queue;
+    std::vector<Track> queue;
     for (int i = 0; i < 5; ++i) {
-        queue.push_back(makeLocalTrack(QStringLiteral("/missing/track-%1.flac").arg(i),
-                                       QStringLiteral("Missing %1").arg(i)));
+        queue.push_back(makeLocalTrack("/missing/track-" + std::to_string(i) + ".flac",
+                                       "Missing " + std::to_string(i)));
     }
     for (int i = 0; i < 5; ++i) {
-        queue.push_back(makeLocalTrack(QStringLiteral("/music/track-%1.flac").arg(i),
-                                       QStringLiteral("Playable %1").arg(i)));
+        queue.push_back(makeLocalTrack("/music/track-" + std::to_string(i) + ".flac",
+                                       "Playable " + std::to_string(i)));
     }
 
     muzaiten::test::NativeSignalSpy unresolvable(player.trackUnresolvable);
@@ -1150,21 +1152,21 @@ void PlaybackSourceBreakerTest::localMissingFileSkippingRegressionPreserved()
     QCOMPARE(unresolvable.count(), 5);
     QCOMPARE(blocked.count(), 0);
     QCOMPARE(player.queueIndex(), 5);
-    QCOMPARE(player.currentTrack().title, u"Playable 0"_s);
+    QCOMPARE(player.currentTrack().title, std::string("Playable 0"));
     QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
 
     for (int i = 1; i < 5; ++i) {
         backend->finishCurrent();
         QCOMPARE(player.queueIndex(), 5 + i);
-        QCOMPARE(player.currentTrack().title, QStringLiteral("Playable %1").arg(i));
+        QCOMPARE(player.currentTrack().title, "Playable " + std::to_string(i));
         QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
     }
 
     // All-missing local queue still stops cleanly without spinning.
-    QVector<Track> allMissing;
+    std::vector<Track> allMissing;
     for (int i = 0; i < 5; ++i) {
-        allMissing.push_back(makeLocalTrack(QStringLiteral("/missing/only-%1.flac").arg(i),
-                                            QStringLiteral("Only Missing %1").arg(i)));
+        allMissing.push_back(makeLocalTrack("/missing/only-" + std::to_string(i) + ".flac",
+                                            "Only Missing " + std::to_string(i)));
     }
     player.resetQueue(allMissing);
     player.playAt(0);

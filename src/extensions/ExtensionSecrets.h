@@ -1,10 +1,16 @@
 #pragma once
 
-#include "extensions/ExtensionTypes.h"
+#include "extensions/SecretTypes.h"
 #include "native/Deadline.h"
-#include <optional>
+
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
 
 class ExtensionSecrets final {
 public:
@@ -13,27 +19,27 @@ public:
         Ok, Missing, Locked, Denied, Unavailable, Busy, Cancelled, ReadOnly,
         Damaged, Unsupported, AuthenticationFailed, InvalidPassphrase, WrongProfile, Conflict, VolatileDestination
     };
-    static inline const QString capability = QStringLiteral("secrets");
-    static constexpr qsizetype maxValueBytes = 16 * 1024;
-    static constexpr qsizetype maxPassphraseBytes = 1024;
+    static inline const std::string capability = "secrets";
+    static constexpr std::size_t maxValueBytes = 16 * 1024;
+    static constexpr std::size_t maxPassphraseBytes = 1024;
 
     struct Sensitive {
-        explicit Sensitive(QByteArray value);
-        explicit Sensitive(QByteArrayView value);
+        explicit Sensitive(std::string value);
+        explicit Sensitive(std::string_view value);
         ~Sensitive();
         Sensitive(const Sensitive &) = delete;
         Sensitive &operator=(const Sensitive &) = delete;
-        QByteArray bytes;
-        quint64 redactionHandle = 0;
+        std::string_view bytes;
+        std::uint64_t redactionHandle = 0;
     private:
         unsigned char *lockedData = nullptr;
-        qsizetype lockedSize = 0;
-        void initFromView(QByteArrayView value);
+        std::size_t lockedSize = 0;
+        std::string fallbackStorage;
+        void initFromView(std::string_view value);
     };
     using Value = std::shared_ptr<const Sensitive>;
-    static void wipe(QByteArray &bytes);
-    static void wipe(QString &text);
-    static Value passphrase(QString text);
+    static void wipe(std::string &bytes);
+    static Value passphrase(std::string text);
 
     struct VaultState {
         Result result = Result::Locked;
@@ -41,20 +47,21 @@ public:
         bool opening = false;
     };
     struct SlotTransfer {
-        QString slot;
+        std::string slot;
         Result result;
         std::optional<Result> sourceRemoval;
     };
     struct TransferReport {
         Result result = Result::Ok;
-        QList<SlotTransfer> entries;
+        std::vector<SlotTransfer> entries;
     };
 
     using Active = std::function<bool()>;
-    using Reply = std::function<void(Result, QByteArrayView)>;
+    using Reply = std::function<void(Result, std::string_view)>;
     using TransferReply = std::function<void(TransferReport)>;
 
-    explicit ExtensionSecrets(QStringList profilePaths, QString stateRoot, ExtensionSecretBackend backend);
+    explicit ExtensionSecrets(std::vector<std::string> profilePaths, std::string stateRoot,
+                              ExtensionSecretBackend backend);
     ~ExtensionSecrets();
 
     ExtensionSecrets(const ExtensionSecrets &) = delete;
@@ -65,17 +72,18 @@ public:
     bool vaultExists() const;
     void openVault(bool create, Value passphrase);
     void lockVault();
-    void transfer(const QString &extension, const QByteArray &fingerprint, const QString &connection,
-                  const QStringList &registeredSlots, ExtensionSecretBackend source, ExtensionSecretBackend destination,
-                  bool removeVaultSource, Active active, TransferReply reply);
-    void request(const QString &extension, const QByteArray &fingerprint, const QString &connection,
-                 const QString &slot, Operation operation, QByteArray value, muzaiten::native::Deadline deadline,
-                 Active active, Reply reply);
+    void transfer(const std::string &extension, std::string_view fingerprint, const std::string &connection,
+                  const std::vector<std::string> &registeredSlots, ExtensionSecretBackend source,
+                  ExtensionSecretBackend destination, bool removeVaultSource, Active active, TransferReply reply);
+    void request(const std::string &extension, std::string_view fingerprint, const std::string &connection,
+                 const std::string &slot, Operation operation, std::string value,
+                 muzaiten::native::Deadline deadline, Active active, Reply reply);
     enum class HostOperation { Get, Copy, Delete, Probe };
-    void requestScrobbler(ExtensionSecretBackend backend, const QString &destination, const QString &incarnation,
-                          HostOperation operation, Value value, Active active, Reply reply);
-    void discard(const QString &extension, const QByteArray &fingerprint, const QString &connection,
-                 const QString &slot, ExtensionSecretBackend backend, Reply reply);
+    void requestScrobbler(ExtensionSecretBackend backend, const std::string &destination,
+                          const std::string &incarnation, HostOperation operation, Value value,
+                          Active active, Reply reply);
+    void discard(const std::string &extension, std::string_view fingerprint, const std::string &connection,
+                 const std::string &slot, ExtensionSecretBackend backend, Reply reply);
     void stop();
     bool idle() const;
 

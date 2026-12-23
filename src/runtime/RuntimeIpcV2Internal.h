@@ -92,7 +92,7 @@
 #include "native/Crypto.h"
 #include "native/Fs.h"
 
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "native/Log.h"
 #include "native/ScopeGuard.h"
 #include "native/ThreadPool.h"

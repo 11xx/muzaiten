@@ -1,4 +1,4 @@
-#include "db/SqlUtilQt.h"
+#include "TestSqlUtilQt.h"
 #include "indexer/Dsp.h"
 
 #include <QCoreApplication>
@@ -379,7 +379,7 @@ QString decodeHashFor(const muzaiten::native::SqliteDb &db, const QString &path)
         QTest::qFail(message.constData(), __FILE__, __LINE__);
         return {};
     }
-    return SqlUtil::columnString(*query, 0);
+    return SqlUtil::columnStringQt(*query, 0);
 }
 
 QByteArray chromaprintFor(const muzaiten::native::SqliteDb &db, const QString &path)
@@ -399,7 +399,7 @@ QByteArray chromaprintFor(const muzaiten::native::SqliteDb &db, const QString &p
         QTest::qFail(message.constData(), __FILE__, __LINE__);
         return {};
     }
-    return SqlUtil::columnBytes(*query, 0);
+    return SqlUtil::columnBytesQt(*query, 0);
 }
 
 void replaceStoredFingerprint(muzaiten::native::SqliteDb &db, const QString &path, const QByteArray &fingerprint)
@@ -455,7 +455,7 @@ QStringList featureRows(const muzaiten::native::SqliteDb &db)
         if (!*r) break;
         QStringList columns;
         for (int index = 0; index < 6; ++index) {
-            columns << (query->columnIsNull(index) ? QStringLiteral("NULL") : SqlUtil::columnString(*query, index));
+            columns << (query->columnIsNull(index) ? QStringLiteral("NULL") : SqlUtil::columnStringQt(*query, index));
         }
         rows << columns.join(QLatin1Char('|'));
     }
@@ -521,7 +521,7 @@ QStringList storeSnapshot(const QString &featuresPath)
             for (int index = 0; index < colCount; ++index) {
                 columns << (query->columnIsNull(index)
                                 ? QStringLiteral("NULL")
-                                : SqlUtil::columnString(*query, index));
+                                : SqlUtil::columnStringQt(*query, index));
             }
             rows << columns.join(QLatin1Char('|'));
         }
@@ -1098,7 +1098,7 @@ void IndexerScanTest::contentGroupLookupIsIndexed()
         QVERIFY(plan.has_value());
         auto r = plan->step();
         QVERIFY(r.has_value() && *r);
-        const QString detail = SqlUtil::columnString(*plan, 3);
+        const QString detail = SqlUtil::columnStringQt(*plan, 3);
         // The planner names the index it chose; a scan says SCAN instead.
         QVERIFY2(detail.contains(QStringLiteral("idx_files_content_group")), qPrintable(detail));
     }

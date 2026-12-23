@@ -1,9 +1,8 @@
 #include "scanner/RatingFilePublication.h"
 
 #include "core/ScanReadWitness.h"
-#include "native/Crypto.h"
-
 #include "native/BinaryStream.h"
+#include "native/Crypto.h"
 #include "native/ScopeGuard.h"
 
 #include <sodium/crypto_hash_sha256.h>
@@ -15,17 +14,20 @@
 #include <linux/openat2.h>
 #include <map>
 #include <signal.h>
+#include <string>
+#include <string_view>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <sys/xattr.h>
 #include <unistd.h>
+#include <vector>
 
 namespace muzaiten::scanner {
 namespace {
 
 using State = RatingFilePublication::State;
-constexpr auto maxAttributes = 128 * 1024;
-constexpr auto maxAttributeNames = 64 * 1024;
+constexpr std::size_t maxAttributes = 128 * 1024;
+constexpr std::size_t maxAttributeNames = 64 * 1024;
 constexpr auto sourceFlags = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
 
 class Descriptor {
@@ -125,23 +127,23 @@ bool safeSide(const Descriptor &side, std::uint64_t device, std::uint64_t inode)
 struct Attributes {
     std::uint32_t owner, group, mode;
     int flags;
-    std::map<QByteArray, QByteArray> extended;
+    std::map<std::string, std::string> extended;
 
-    QByteArray fingerprint() const
+    std::string fingerprint() const
     {
         muzaiten::native::BinaryWriter stream;
         stream.writeBe32(owner);
         stream.writeBe32(group);
         stream.writeBe32(mode);
         for (const auto &[key, value] : extended) {
-            stream.writeBe32(static_cast<uint32_t>(key.size()));
-            stream.writeBytes(key.constData(), static_cast<std::size_t>(key.size()));
-            stream.writeBe32(static_cast<uint32_t>(value.size()));
-            stream.writeBytes(value.constData(), static_cast<std::size_t>(value.size()));
+            stream.writeBe32(static_cast<std::uint32_t>(key.size()));
+            stream.writeBytes(key.data(), key.size());
+            stream.writeBe32(static_cast<std::uint32_t>(value.size()));
+            stream.writeBytes(value.data(), value.size());
         }
-        if (flags & FS_NOCOMP_FL) stream.writeBe32(static_cast<uint32_t>(FS_NOCOMP_FL));
+        if (flags & FS_NOCOMP_FL) stream.writeBe32(static_cast<std::uint32_t>(FS_NOCOMP_FL));
         const auto hash = muzaiten::native::sha256Bytes(stream.bytes());
-        return QByteArray(reinterpret_cast<const char *>(hash.data()), static_cast<qsizetype>(hash.size()));
+        return std::string(reinterpret_cast<const char *>(hash.data()), hash.size());
     }
 };
 
@@ -153,20 +155,27 @@ std::optional<Attributes> metadata(const Descriptor &file)
     int flags = 0;
     if (ioctl(file, FS_IOC_GETFLAGS, &flags) < 0 || (flags & ~(FS_EXTENT_FL | FS_NOCOMP_FL))) return {};
     Attributes result{info->st_uid, info->st_gid, info->st_mode & 0777, flags, {}};
-    QByteArray list(maxAttributeNames, Qt::Uninitialized);
-    const auto length = flistxattr(file, list.data(), static_cast<std::size_t>(list.size()));
+    std::string list(maxAttributeNames, '\0');
+    const auto length = flistxattr(file, list.data(), list.size());
     if (length < 0) return {};
-    list.truncate(length);
-    qsizetype total = list.size();
-    for (const auto &key : list.split('\0')) {
-        if (key.isEmpty()) continue;
-        if (!key.startsWith("user.") && key != "system.posix_acl_access") return {};
-        const auto size = fgetxattr(file, key.constData(), nullptr, 0);
-        if (size < 0 || size > maxAttributes - total) return {};
-        QByteArray value(size, Qt::Uninitialized);
-        if (fgetxattr(file, key.constData(), value.data(), value.size()) != size) return {};
-        result.extended.emplace(key, std::move(value));
-        total += size;
+    list.resize(static_cast<std::size_t>(length));
+    std::size_t total = list.size();
+    std::size_t pos = 0;
+    while (pos < list.size()) {
+        const std::size_t nul = list.find('\0', pos);
+        const std::size_t end = nul == std::string::npos ? list.size() : nul;
+        if (end > pos) {
+            std::string key = list.substr(pos, end - pos);
+            if (!key.starts_with("user.") && key != "system.posix_acl_access") return {};
+            const auto size = fgetxattr(file, key.c_str(), nullptr, 0);
+            if (size < 0 || static_cast<std::size_t>(size) > maxAttributes - total) return {};
+            std::string value(static_cast<std::size_t>(size), '\0');
+            if (fgetxattr(file, key.c_str(), value.data(), value.size()) != size) return {};
+            result.extended.emplace(std::move(key), std::move(value));
+            total += static_cast<std::size_t>(size);
+        }
+        if (nul == std::string::npos) break;
+        pos = nul + 1;
     }
     return result;
 }
@@ -177,34 +186,34 @@ bool setMetadata(const Descriptor &file, const Attributes &source)
     const auto existing = metadata(file);
     if (!existing) return false;
     for (const auto &[key, value] : existing->extended)
-        if (!source.extended.contains(key) && fremovexattr(file, key.constData()) != 0) return false;
+        if (!source.extended.contains(key) && fremovexattr(file, key.c_str()) != 0) return false;
     for (const auto &[key, value] : source.extended)
-        if (fsetxattr(file, key.constData(), value.constData(), value.size(), 0) != 0) return false;
+        if (fsetxattr(file, key.c_str(), value.data(), value.size(), 0) != 0) return false;
     auto flags = (existing->flags & ~FS_NOCOMP_FL) | (source.flags & FS_NOCOMP_FL);
     if (flags != existing->flags && ioctl(file, FS_IOC_SETFLAGS, &flags) != 0) return false;
     const auto applied = metadata(file);
     return applied && applied->fingerprint() == source.fingerprint();
 }
 
-QByteArray digest(const Descriptor &source, int destination = -1)
+std::string digest(const Descriptor &source, int destination = -1)
 {
     crypto_hash_sha256_state state{};
     ::crypto_hash_sha256_init(&state);
-    QByteArray buffer(256 * 1024, Qt::Uninitialized);
+    std::vector<char> buffer(256 * 1024);
     for (;;) {
         const auto read = ::read(source, buffer.data(), buffer.size());
         if (read < 0 && errno == EINTR) continue;
         if (read < 0) return {};
         if (read == 0) {
-            QByteArray out(crypto_hash_sha256_BYTES, Qt::Uninitialized);
+            std::string out(crypto_hash_sha256_BYTES, '\0');
             ::crypto_hash_sha256_final(&state, reinterpret_cast<unsigned char *>(out.data()));
             return out;
         }
-        ::crypto_hash_sha256_update(&state, reinterpret_cast<const unsigned char *>(buffer.constData()),
+        ::crypto_hash_sha256_update(&state, reinterpret_cast<const unsigned char *>(buffer.data()),
                                     static_cast<unsigned long long>(read));
         if (destination < 0) continue;
         for (ssize_t offset = 0; offset < read;) {
-            const auto written = ::write(destination, buffer.constData() + offset, read - offset);
+            const auto written = ::write(destination, buffer.data() + offset, static_cast<std::size_t>(read - offset));
             if (written < 0 && errno == EINTR) continue;
             if (written <= 0) return {};
             offset += written;
@@ -217,11 +226,11 @@ bool verified(const Descriptor &file, const ScanReadWitness &identity, std::stri
 {
     const auto observed = file.witness();
     const auto attrs = metadata(file);
-    const QByteArray attrFp = attrs ? attrs->fingerprint() : QByteArray{};
-    const QByteArray fileDigest = digest(file);
+    const std::string attrFp = attrs ? attrs->fingerprint() : std::string{};
+    const std::string fileDigest = digest(file);
     return sameObject(observed, identity) && attrs
-        && std::string_view(attrFp.constData(), static_cast<std::size_t>(attrFp.size())) == fingerprint
-        && std::string_view(fileDigest.constData(), static_cast<std::size_t>(fileDigest.size())) == hash
+        && attrFp == fingerprint
+        && fileDigest == hash
         && file.witness() == observed;
 }
 
@@ -253,27 +262,23 @@ private:
     bool blocked = false;
 };
 
-
 }
 
-std::expected<RatingFilePublication, QString> RatingFilePublication::prepare(const CoreRatingStage &stage,
+std::expected<RatingFilePublication, std::string> RatingFilePublication::prepare(const CoreRatingStage &stage,
     domain::RatingPublicationProof::DirectoryMountStatFn statNode)
 {
     RatingFilePublication pending;
-    const auto bytesToStd = [](const QByteArray &b) {
-        return std::string(b.constData(), static_cast<std::size_t>(b.size()));
-    };
     pending.sourcePath = stage.claim().path;
     pending.before = stage.before().witness;
-    pending.beforeHash = bytesToStd(stage.before().bytes.whole);
-    pending.preservedHeader = bytesToStd(stage.before().bytes.nonRatingHeader);
-    pending.preservedTail = bytesToStd(stage.before().bytes.tail);
+    pending.beforeHash = stage.before().bytes.whole;
+    pending.preservedHeader = stage.before().bytes.nonRatingHeader;
+    pending.preservedTail = stage.before().bytes.tail;
     pending.previousFields = stage.before().fields;
     pending.intendedFields = stage.prepared().intended;
     const Target target(pending.sourcePath);
     const auto parent = target.parent.info();
     if (!target.present() || !parent || parent->st_dev != pending.before.device)
-        return std::unexpected(QStringLiteral("The file parent is unavailable, linked or on another device"));
+        return std::unexpected("The file parent is unavailable, linked or on another device");
     pending.parentDevice = parent->st_dev;
     pending.parentInode = parent->st_ino;
     if (!stage.rootPath().empty()) {
@@ -283,28 +288,26 @@ std::expected<RatingFilePublication, QString> RatingFilePublication::prepare(con
             pending.nestedMounts = std::move(*mounts);
         } else if (!verifyAnchoredParent(stage.rootPath(), pending.sourcePath,
                 pending.parentDevice, pending.parentInode)) {
-            return std::unexpected(QStringLiteral("The file scan root or parent changed during preparation"));
+            return std::unexpected("The file scan root or parent changed during preparation");
         }
     }
     const bool matching = stage.prepared().status == PreparedRatingMirror::Status::AlreadyMatching;
     const Descriptor source(openat(target.parent, target.name.c_str(),
         (matching ? O_RDONLY : O_RDWR) | sourceFlags));
     if (!source || source.witness() != pending.before)
-        return std::unexpected(QStringLiteral("The selected source changed or is read-only"));
+        return std::unexpected("The selected source changed or is read-only");
     const auto sourceInfo = source.info();
     if (!sourceInfo || (!matching && (!(sourceInfo->st_mode & S_IWUSR) || faccessat(target.parent,
         target.name.c_str(), W_OK, AT_EACCESS | AT_SYMLINK_NOFOLLOW) != 0)))
-        return std::unexpected(QStringLiteral("The selected source is read-only"));
+        return std::unexpected("The selected source is read-only");
     // Btrfs can set the no-compression flag while flushing file data.
     if (!matching && fsync(source) != 0)
-        return std::unexpected(QStringLiteral("Cannot sync the selected source"));
+        return std::unexpected("Cannot sync the selected source");
     const auto existing = metadata(source);
     if (!existing || source.witness() != pending.before)
-        return std::unexpected(QStringLiteral("The source links or attributes cannot be preserved"));
-    const QByteArray existingFp = existing->fingerprint();
-    pending.attributes.assign(existingFp.constData(), static_cast<std::size_t>(existingFp.size()));
-    pending.outputHash.assign(stage.prepared().file.bytes.whole.constData(),
-                              static_cast<std::size_t>(stage.prepared().file.bytes.whole.size()));
+        return std::unexpected("The source links or attributes cannot be preserved");
+    pending.attributes = existing->fingerprint();
+    pending.outputHash = stage.prepared().file.bytes.whole;
     if (matching) {
         pending.output = pending.before;
         return pending;
@@ -312,13 +315,13 @@ std::expected<RatingFilePublication, QString> RatingFilePublication::prepare(con
 
     pending.sideName = ".muzaiten-rating-" + stage.claim().attempt;
     if (!validName(pending.sideName) || mkdirat(target.parent, pending.sideName.c_str(), 0700) != 0)
-        return std::unexpected(QStringLiteral("The file parent cannot create private rating work"));
+        return std::unexpected("The file parent cannot create private rating work");
     const Descriptor side(openat(target.parent, pending.sideName.c_str(), O_DIRECTORY | O_RDONLY | sourceFlags));
     const auto sideInfo = side.info();
-    if (!sideInfo) return std::unexpected(QStringLiteral("Cannot open private rating work"));
+    if (!sideInfo) return std::unexpected("Cannot open private rating work");
     pending.sideInode = sideInfo->st_ino;
     if (!safeSide(side, pending.parentDevice, pending.sideInode))
-        return std::unexpected(QStringLiteral("Cannot secure private rating work"));
+        return std::unexpected("Cannot secure private rating work");
     auto remove = muzaiten::native::makeScopeGuard([&] {
         unlinkat(side, "output", 0);
         unlinkat(target.parent, pending.sideName.c_str(), AT_REMOVEDIR);
@@ -327,24 +330,24 @@ std::expected<RatingFilePublication, QString> RatingFilePublication::prepare(con
     const auto &staged = stage.prepared().file;
     const Descriptor input(open(staged.nativePath.c_str(), O_RDONLY | sourceFlags));
     const Descriptor output(openat(side, "output", O_WRONLY | O_CREAT | O_EXCL | sourceFlags, 0600));
-    const QByteArray copiedDigest = digest(input, output);
+    const std::string copiedDigest = digest(input, output);
     if (!input || !output || input.witness() != staged.witness
-        || std::string_view(copiedDigest.constData(), static_cast<std::size_t>(copiedDigest.size())) != pending.outputHash
+        || copiedDigest != pending.outputHash
         || input.witness() != staged.witness || fsync(output) != 0
         || !setMetadata(output, *existing) || fsync(output) != 0)
-        return std::unexpected(QStringLiteral("Cannot copy and verify the prepared rating on the source filesystem"));
+        return std::unexpected("Cannot copy and verify the prepared rating on the source filesystem");
     const auto outputWitness = output.witness();
     if (!outputWitness || source.witness() != pending.before || fsync(side) != 0 || fsync(target.parent) != 0)
-        return std::unexpected(QStringLiteral("The source changed or its filesystem could not sync the rating stage"));
+        return std::unexpected("The source changed or its filesystem could not sync the rating stage");
     pending.output = *outputWitness;
     remove.dismiss();
     return pending;
 }
 
-std::expected<RatingFilePublication, QString> RatingFilePublication::restore(std::string_view manifest)
+std::expected<RatingFilePublication, std::string> RatingFilePublication::restore(std::string_view manifest)
 {
     auto restored = domain::RatingPublicationProof::restore(manifest);
-    if (!restored) return std::unexpected(QString::fromStdString(restored.error()));
+    if (!restored) return std::unexpected(std::move(restored.error()));
     RatingFilePublication result;
     static_cast<domain::RatingPublicationProof &>(result) = std::move(*restored);
     return result;
@@ -367,9 +370,7 @@ State RatingFilePublication::publish() const
     if (!signal.watch(source) || !signal.watch(ready)) return State::Retry;
     const auto attrs = metadata(source), stageAttrs = metadata(ready);
     const auto fpMatches = [&](const auto &m) {
-        if (!m) return false;
-        const QByteArray fp = m->fingerprint();
-        return std::string_view(fp.constData(), static_cast<std::size_t>(fp.size())) == attributes;
+        return m && m->fingerprint() == attributes;
     };
     if (!fpMatches(attrs) || !fpMatches(stageAttrs)
         || source.witness() != before || named(target.parent, name) != before

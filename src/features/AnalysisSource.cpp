@@ -2,28 +2,29 @@
 
 #include "core/StereoWave.h"
 #include "features/Sha256Stream.h"
-
 #include "native/ScopeGuard.h"
-#include <QStringList>
 
 #include <algorithm>
 #include <array>
 #include <cerrno>
 #include <fcntl.h>
-#include <utility>
 #include <unistd.h>
+#include <utility>
 
 namespace AnalysisSource {
 
-QString version(const ScanReadWitness &witness)
+std::string version(const ScanReadWitness &witness)
 {
     if (!witness.signature.mtimeNanoseconds.has_value()) {
         return {};
     }
-    return QStringList{QString::number(witness.signature.size), QString::number(witness.signature.mtimeSeconds),
-        QString::number(*witness.signature.mtimeNanoseconds), QString::number(witness.device),
-        QString::number(witness.inode), QString::number(witness.ctimeSeconds), QString::number(witness.ctimeNanoseconds)}
-        .join(u':');
+    return std::to_string(witness.signature.size) + ":"
+        + std::to_string(witness.signature.mtimeSeconds) + ":"
+        + std::to_string(*witness.signature.mtimeNanoseconds) + ":"
+        + std::to_string(witness.device) + ":"
+        + std::to_string(witness.inode) + ":"
+        + std::to_string(witness.ctimeSeconds) + ":"
+        + std::to_string(witness.ctimeNanoseconds);
 }
 
 bool versionMatchesPersisted(std::string_view stored, std::string_view live) noexcept
@@ -51,40 +52,28 @@ bool versionMatchesPersisted(std::string_view stored, std::string_view live) noe
     return muzaiten::fs_identity::deviceStringsMatchPersisted(a[3], b[3]);
 }
 
-bool versionMatchesPersisted(const QString &stored, const QString &live)
+std::optional<ScanReadWitness> observe(const std::string &path)
 {
-    if (stored.isEmpty() || live.isEmpty()) return false;
-    if (stored == live) return true;
-    const QByteArray a = stored.toUtf8();
-    const QByteArray b = live.toUtf8();
-    return versionMatchesPersisted(
-        std::string_view(a.constData(), static_cast<std::size_t>(a.size())),
-        std::string_view(b.constData(), static_cast<std::size_t>(b.size())));
+    return scanPathWitness(path);
 }
 
-std::optional<ScanReadWitness> observe(const QString &path)
-{
-    return scanPathWitness(path.toUtf8().toStdString());
-}
-
-QString contentKey(const QString &path, const ScanReadWitness &expected, qint64 &budget)
+std::string contentKey(const std::string &path, const ScanReadWitness &expected, std::int64_t &budget)
 {
     const auto size = expected.signature.size;
     if (size <= 0 || size > maxFileBytes || size > budget) return {};
-    const QByteArray encodedPath = path.toUtf8();
-    const int fd = open(encodedPath.constData(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return {};
-    const auto closeFd = muzaiten::native::makeScopeGuard([fd] { close(fd); });
+    const auto closeFd = muzaiten::native::makeScopeGuard([fd] { ::close(fd); });
     const auto current = [fd] {
         struct stat info {};
-        return fstat(fd, &info) == 0 ? scanReadWitness(info) : std::nullopt;
+        return ::fstat(fd, &info) == 0 ? scanReadWitness(info) : std::nullopt;
     };
     if (current() != expected) return {};
 
     const auto read = [&](std::uint64_t offset, std::span<char> bytes) {
         while (!bytes.empty()) {
             if (std::cmp_greater(bytes.size(), budget)) return false;
-            const auto count = pread(fd, bytes.data(), bytes.size(), static_cast<off_t>(offset));
+            const auto count = ::pread(fd, bytes.data(), bytes.size(), static_cast<off_t>(offset));
             if (count < 0 && errno == EINTR) continue;
             if (count <= 0) return false;
             budget -= count;
@@ -95,22 +84,23 @@ QString contentKey(const QString &path, const ScanReadWitness &expected, qint64 
     };
 
     const auto stereo = StereoWave::payload(static_cast<std::uint64_t>(size), read);
-    const quint64 offset = stereo ? stereo->offset : 0;
-    quint64 remaining = stereo ? stereo->bytes : static_cast<quint64>(size);
-    quint64 position = offset;
+    const std::uint64_t offset = stereo ? stereo->offset : 0;
+    std::uint64_t remaining = stereo ? stereo->bytes : static_cast<std::uint64_t>(size);
+    std::uint64_t position = offset;
     muzaiten::features::Sha256Stream hash;
     std::array<char, 64 * 1024> buffer;
     while (remaining) {
-        const auto count = std::min<quint64>(remaining, buffer.size());
+        const auto count = std::min<std::uint64_t>(remaining, buffer.size());
         if (!read(position, std::span(buffer).first(count))) return {};
         hash.update(buffer.data(), static_cast<std::size_t>(count));
         position += count;
         remaining -= count;
     }
     if (current() != expected || observe(path) != expected) return {};
-    const auto digest = QString::fromStdString(hash.finalizeHex());
-    return stereo ? QStringLiteral("wave-stereo-pcm16/1:%1:%2:%3").arg(stereo->rate).arg(stereo->bytes / 4).arg(digest)
-                  : QStringLiteral("file-sha256/1:") + digest;
+    const std::string digest = hash.finalizeHex();
+    return stereo
+        ? ("wave-stereo-pcm16/1:" + std::to_string(stereo->rate) + ":" + std::to_string(stereo->bytes / 4) + ":" + digest)
+        : ("file-sha256/1:" + digest);
 }
 
 }

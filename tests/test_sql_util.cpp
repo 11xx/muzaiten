@@ -1,4 +1,4 @@
-#include "db/SqlUtilQt.h"
+#include "db/SqlUtil.h"
 
 #include <QTest>
 
@@ -11,12 +11,12 @@ private slots:
         auto opened = muzaiten::native::SqliteDb::openMemory();
         QVERIFY(opened.has_value());
         auto &db = *opened;
-        QString error;
+        std::string error;
         {
-            SqlUtil::SavepointQt outer(db, &error);
+            SqlUtil::Savepoint outer(db, &error);
             QVERIFY(outer.active());
             QVERIFY(SqlUtil::exec(db, "CREATE TABLE probe(value INTEGER)"));
-            SqlUtil::SavepointQt inner(db, &error);
+            SqlUtil::Savepoint inner(db, &error);
             QVERIFY(inner.active());
             QVERIFY(SqlUtil::exec(db, "INSERT INTO probe VALUES(1)"));
             QVERIFY(inner.commit());
@@ -43,7 +43,7 @@ void SqlUtilTest::likeEscaped()
     QFETCH(QString, input);
     QFETCH(QString, expected);
 
-    QCOMPARE(SqlUtil::likeEscaped(input), expected);
+    QCOMPARE(QString::fromStdString(SqlUtil::likeEscaped(input.toStdString())), expected);
 }
 
 QTEST_GUILESS_MAIN(SqlUtilTest)

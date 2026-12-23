@@ -1,5 +1,5 @@
 #include "extensions/ExtensionAuth.h"
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "native/EventLoop.h"
 #include "native/Url.h"
 #include "extensions/ExtensionSecrets.h"
@@ -26,6 +26,14 @@ constexpr int maxTickets = 16;
 constexpr qsizetype maxHttpBytes = 8192;
 
 QString token() { return QString::fromStdString(muzaiten::native::randomHex(16)); }
+
+void wipeQBytes(QByteArray &bytes)
+{
+    if (!bytes.isEmpty() && bytes.isDetached()) {
+        sodium_memzero(bytes.data(), static_cast<std::size_t>(bytes.size()));
+    }
+    bytes = QByteArray();
+}
 
 bool isValidLoopbackPath(QStringView path) noexcept
 {
@@ -91,8 +99,8 @@ bool parseCallbackQuery(QByteArrayView rawQuery, QStringList &states, QStringLis
             const std::string_view rawKey = (eq == std::string_view::npos) ? part : part.substr(0, eq);
             const std::string_view rawVal = (eq == std::string_view::npos) ? std::string_view{} : part.substr(eq + 1);
             if (!percentDecodeStrict(rawKey, keyBuf) || !percentDecodeStrict(rawVal, valBuf)) {
-                ExtensionSecrets::wipe(keyBuf);
-                ExtensionSecrets::wipe(valBuf);
+                wipeQBytes(keyBuf);
+                wipeQBytes(valBuf);
                 return false;
             }
             const QString key = QString::fromUtf8(keyBuf);
@@ -104,8 +112,8 @@ bool parseCallbackQuery(QByteArrayView rawQuery, QStringList &states, QStringLis
         if (amp == std::string_view::npos) break;
         pos = amp + 1;
     }
-    ExtensionSecrets::wipe(keyBuf);
-    ExtensionSecrets::wipe(valBuf);
+    wipeQBytes(keyBuf);
+    wipeQBytes(valBuf);
     return true;
 }
 
@@ -253,7 +261,7 @@ private:
         ~Conn()
         {
             timeoutTimer.stop();
-            ExtensionSecrets::wipe(buffer);
+            wipeQBytes(buffer);
             if (fd >= 0) {
                 ::close(fd);
                 fd = -1;
@@ -272,7 +280,7 @@ private:
             ::close(conn->fd);
             conn->fd = -1;
         }
-        ExtensionSecrets::wipe(conn->buffer);
+        wipeQBytes(conn->buffer);
     }
 
     void acceptPending()
@@ -342,7 +350,7 @@ private:
             ::close(conn->fd);
             conn->fd = -1;
         }
-        ExtensionSecrets::wipe(conn->buffer);
+        wipeQBytes(conn->buffer);
     }
 
     void read(const std::shared_ptr<Conn> &conn)
@@ -387,7 +395,7 @@ private:
         const auto startLine = bytes.left(bytes.indexOf("\r\n")).split(' ');
         if (!armed() || m_expiry.hasExpired() || end < 0 || end + 4 != bytes.size() || startLine.size() != 3 || startLine[0] != "GET"
             || (startLine[2] != "HTTP/1.1" && startLine[2] != "HTTP/1.0")) {
-            ExtensionSecrets::wipe(bytes);
+            wipeQBytes(bytes);
             m_conns.erase(conn);
             replyAndClose(conn, false);
             return;
@@ -396,7 +404,7 @@ private:
         QStringList states, codes, errors;
         if (target.indexOf('?') != m_path.size() || !target.startsWith(m_path) || target.contains('#')
             || !parseCallbackQuery(QByteArrayView(target).sliced(m_path.size() + 1), states, codes, errors)) {
-            ExtensionSecrets::wipe(bytes);
+            wipeQBytes(bytes);
             m_conns.erase(conn);
             replyAndClose(conn, false);
             return;
@@ -411,10 +419,10 @@ private:
             stateMatches = gotState.size() == expectedState.size() && !expectedState.isEmpty()
                 && sodium_memcmp(gotState.constData(), expectedState.constData(),
                                  static_cast<size_t>(expectedState.size())) == 0;
-            ExtensionSecrets::wipe(gotState);
-            ExtensionSecrets::wipe(expectedState);
+            wipeQBytes(gotState);
+            wipeQBytes(expectedState);
         }
-        ExtensionSecrets::wipe(bytes);
+        wipeQBytes(bytes);
         if (!stateMatches || (!denied && !succeeded)) {
             m_conns.erase(conn);
             replyAndClose(conn, false);

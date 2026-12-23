@@ -3,7 +3,7 @@
 #include "StoreFixtureFile.h"
 #include "runtime/AnalysisService.h"
 #include "db/Database.h"
-#include "db/SqlUtilQt.h"
+#include "TestSqlUtilQt.h"
 #include "domain/DomainCoordinator.h"
 #include "domain/HistoryStore.h"
 #include "musicdata/ReaderRules.h"
@@ -79,7 +79,7 @@ private slots:
 
 void TestScrobbleBackfill::lbPageWithMbidMapping()
 {
-    const QByteArray json = R"({"payload":{"count":2,"listens":[
+    const std::string_view json = R"({"payload":{"count":2,"listens":[
         {"listened_at":2000,"track_metadata":{"artist_name":"A","track_name":"T1",
             "release_name":"Rel","mbid_mapping":{"recording_mbid":"mbid-1"}}},
         {"listened_at":1000,"track_metadata":{"artist_name":"B","track_name":"T2",
@@ -87,29 +87,29 @@ void TestScrobbleBackfill::lbPageWithMbidMapping()
     ]}})";
     const BackfillParse::ListenBrainzPage page = BackfillParse::parseListenBrainzPage(json);
     QVERIFY(page.ok);
-    QCOMPARE(page.listens.size(), 2);
-    QCOMPARE(page.listens.at(0).artist, QStringLiteral("A"));
-    QCOMPARE(page.listens.at(0).title, QStringLiteral("T1"));
-    QCOMPARE(page.listens.at(0).album, QStringLiteral("Rel"));
-    QCOMPARE(page.listens.at(0).mbRecordingId, QStringLiteral("mbid-1"));
+    QCOMPARE(page.listens.size(), std::size_t{2});
+    QCOMPARE(page.listens.at(0).artist, std::string("A"));
+    QCOMPARE(page.listens.at(0).title, std::string("T1"));
+    QCOMPARE(page.listens.at(0).album, std::string("Rel"));
+    QCOMPARE(page.listens.at(0).mbRecordingId, std::string("mbid-1"));
     // Oldest listened_at across the page is the next max_ts cursor.
-    QCOMPARE(page.oldestListenedAt, static_cast<qint64>(1000));
+    QCOMPARE(page.oldestListenedAt, std::int64_t{1000});
 }
 
 void TestScrobbleBackfill::lbPageMbidAbsentOrNull()
 {
-    const QByteArray json = R"({"payload":{"listens":[
+    const std::string_view json = R"({"payload":{"listens":[
         {"listened_at":500,"track_metadata":{"artist_name":"A","track_name":"T"}},
         {"listened_at":400,"track_metadata":{"artist_name":"B","track_name":"U",
             "release_name":null,"mbid_mapping":null}}
     ]}})";
     const BackfillParse::ListenBrainzPage page = BackfillParse::parseListenBrainzPage(json);
     QVERIFY(page.ok);
-    QCOMPARE(page.listens.size(), 2);
-    QVERIFY(page.listens.at(0).mbRecordingId.isEmpty());
-    QVERIFY(page.listens.at(0).album.isEmpty());
-    QVERIFY(page.listens.at(1).mbRecordingId.isEmpty());
-    QVERIFY(page.listens.at(1).album.isEmpty());
+    QCOMPARE(page.listens.size(), std::size_t{2});
+    QVERIFY(page.listens.at(0).mbRecordingId.empty());
+    QVERIFY(page.listens.at(0).album.empty());
+    QVERIFY(page.listens.at(1).mbRecordingId.empty());
+    QVERIFY(page.listens.at(1).album.empty());
 }
 
 void TestScrobbleBackfill::lbPageEmpty()
@@ -117,8 +117,8 @@ void TestScrobbleBackfill::lbPageEmpty()
     const BackfillParse::ListenBrainzPage page =
         BackfillParse::parseListenBrainzPage(R"({"payload":{"count":0,"listens":[]}})");
     QVERIFY(page.ok);   // well-formed empty page: end-of-history signal
-    QVERIFY(page.listens.isEmpty());
-    QCOMPARE(page.oldestListenedAt, static_cast<qint64>(0));
+    QVERIFY(page.listens.empty());
+    QCOMPARE(page.oldestListenedAt, std::int64_t{0});
 }
 
 void TestScrobbleBackfill::lbPageMalformed()
@@ -131,7 +131,7 @@ void TestScrobbleBackfill::lbPageMalformed()
 
 void TestScrobbleBackfill::lbPageDropsIncompleteRows()
 {
-    const QByteArray json = R"({"payload":{"listens":[
+    const std::string_view json = R"({"payload":{"listens":[
         {"listened_at":900,"track_metadata":{"artist_name":"","track_name":"T"}},
         {"listened_at":800,"track_metadata":{"artist_name":"A","track_name":""}},
         {"listened_at":0,"track_metadata":{"artist_name":"A","track_name":"T"}},
@@ -139,9 +139,9 @@ void TestScrobbleBackfill::lbPageDropsIncompleteRows()
     ]}})";
     const BackfillParse::ListenBrainzPage page = BackfillParse::parseListenBrainzPage(json);
     QVERIFY(page.ok);
-    QCOMPARE(page.listens.size(), 1);
-    QCOMPARE(page.listens.at(0).artist, QStringLiteral("Good"));
-    QCOMPARE(page.oldestListenedAt, static_cast<qint64>(700));
+    QCOMPARE(page.listens.size(), std::size_t{1});
+    QCOMPARE(page.listens.at(0).artist, std::string("Good"));
+    QCOMPARE(page.oldestListenedAt, std::int64_t{700});
 }
 
 void TestScrobbleBackfill::tokenValidationBothShapes()
@@ -149,12 +149,12 @@ void TestScrobbleBackfill::tokenValidationBothShapes()
     const BackfillParse::TokenValidation valid =
         BackfillParse::parseTokenValidation(R"({"valid":true,"user_name":"alice"})");
     QVERIFY(valid.valid);
-    QCOMPARE(valid.username, QStringLiteral("alice"));
+    QCOMPARE(valid.username, std::string("alice"));
 
     const BackfillParse::TokenValidation invalid =
         BackfillParse::parseTokenValidation(R"({"valid":false,"message":"Token invalid."})");
     QVERIFY(!invalid.valid);
-    QVERIFY(invalid.username.isEmpty());
+    QVERIFY(invalid.username.empty());
 }
 
 void TestScrobbleBackfill::listenCountValid()
@@ -162,7 +162,7 @@ void TestScrobbleBackfill::listenCountValid()
     const BackfillParse::ListenCount count =
         BackfillParse::parseListenCount(R"({"payload":{"count":120345,"user_id":"alice"}})");
     QVERIFY(count.ok);
-    QCOMPARE(count.count, static_cast<qint64>(120345));
+    QCOMPARE(count.count, std::int64_t{120345});
 }
 
 void TestScrobbleBackfill::listenCountMissingPayload()
@@ -176,14 +176,14 @@ void TestScrobbleBackfill::listenCountMalformed()
     QVERIFY(!BackfillParse::parseListenCount("not json").ok);
     QVERIFY(!BackfillParse::parseListenCount("[]").ok);
     QVERIFY(!BackfillParse::parseListenCount("{}").ok);
-    QCOMPARE(BackfillParse::parseListenCount(QByteArray()).count, static_cast<qint64>(0));
+    QCOMPARE(BackfillParse::parseListenCount("").count, std::int64_t{0});
 }
 
 // --- BackfillParse: Last.fm ---------------------------------------------
 
 void TestScrobbleBackfill::lastFmTrackArray()
 {
-    const QByteArray json = R"({"toptracks":{"track":[
+    const std::string_view json = R"({"toptracks":{"track":[
         {"name":"T1","playcount":"10","mbid":"m1","artist":{"name":"A"}},
         {"name":"T2","playcount":"5","mbid":"","artist":{"name":"B"}}
     ],"@attr":{"page":"1","totalPages":"3"}}})";
@@ -192,36 +192,36 @@ void TestScrobbleBackfill::lastFmTrackArray()
     QCOMPARE(page.errorCode, 0);
     QCOMPARE(page.page, 1);
     QCOMPARE(page.totalPages, 3);
-    QCOMPARE(page.tracks.size(), 2);
-    QCOMPARE(page.tracks.at(0).title, QStringLiteral("T1"));
-    QCOMPARE(page.tracks.at(0).count, static_cast<qint64>(10));
-    QCOMPARE(page.tracks.at(0).artist, QStringLiteral("A"));
-    QCOMPARE(page.tracks.at(0).mbRecordingId, QStringLiteral("m1"));
+    QCOMPARE(page.tracks.size(), std::size_t{2});
+    QCOMPARE(page.tracks.at(0).title, std::string("T1"));
+    QCOMPARE(page.tracks.at(0).count, std::int64_t{10});
+    QCOMPARE(page.tracks.at(0).artist, std::string("A"));
+    QCOMPARE(page.tracks.at(0).mbRecordingId, std::string("m1"));
 }
 
 void TestScrobbleBackfill::lastFmSingleObjectTrack()
 {
-    const QByteArray json = R"({"toptracks":{"track":
+    const std::string_view json = R"({"toptracks":{"track":
         {"name":"Solo","playcount":"42","mbid":"m","artist":{"name":"X"}},
         "@attr":{"page":"1","totalPages":"1"}}})";
     const BackfillParse::LastFmTopTracksPage page = BackfillParse::parseLastFmTopTracks(json);
     QVERIFY(page.ok);
-    QCOMPARE(page.tracks.size(), 1);
-    QCOMPARE(page.tracks.at(0).title, QStringLiteral("Solo"));
-    QCOMPARE(page.tracks.at(0).count, static_cast<qint64>(42));
+    QCOMPARE(page.tracks.size(), std::size_t{1});
+    QCOMPARE(page.tracks.at(0).title, std::string("Solo"));
+    QCOMPARE(page.tracks.at(0).count, std::int64_t{42});
 }
 
 void TestScrobbleBackfill::lastFmStringNumbers()
 {
     // Numbers arrive as JSON strings; page/totalPages/playcount must parse.
-    const QByteArray json = R"({"toptracks":{"track":[
+    const std::string_view json = R"({"toptracks":{"track":[
         {"name":"T","playcount":"999","artist":{"name":"A"}}
     ],"@attr":{"page":"2","totalPages":"7"}}})";
     const BackfillParse::LastFmTopTracksPage page = BackfillParse::parseLastFmTopTracks(json);
     QVERIFY(page.ok);
     QCOMPARE(page.page, 2);
     QCOMPARE(page.totalPages, 7);
-    QCOMPARE(page.tracks.at(0).count, static_cast<qint64>(999));
+    QCOMPARE(page.tracks.at(0).count, std::int64_t{999});
 }
 
 void TestScrobbleBackfill::lastFmErrorShape()
@@ -230,13 +230,13 @@ void TestScrobbleBackfill::lastFmErrorShape()
         BackfillParse::parseLastFmTopTracks(R"({"error":6,"message":"User not found"})");
     QVERIFY(!page.ok);
     QCOMPARE(page.errorCode, 6);
-    QCOMPARE(page.errorMessage, QStringLiteral("User not found"));
+    QCOMPARE(page.errorMessage, std::string("User not found"));
 }
 
 // --- Store --------------------------------------------------------------
 
 namespace {
-ImportedListen makeImported(qint64 ts, const QString &artist, const QString &title)
+ImportedListen makeImported(std::int64_t ts, const std::string &artist, const std::string &title)
 {
     ImportedListen row;
     row.source = ListenHistoryStore::ListenBrainz;
@@ -250,18 +250,18 @@ ImportedListen makeImported(qint64 ts, const QString &artist, const QString &tit
 void TestScrobbleBackfill::importedRoundTripAndDedupe()
 {
     QTemporaryDir dir;
-    ListenHistoryStore store(dir.filePath(QStringLiteral("history.sqlite")));
+    ListenHistoryStore store(dir.filePath(QStringLiteral("history.sqlite")).toStdString());
     QVERIFY(store.isOpen());
 
-    QList<ImportedListen> rows{
-        makeImported(1000, QStringLiteral("A"), QStringLiteral("T1")),
-        makeImported(2000, QStringLiteral("B"), QStringLiteral("T2")),
+    std::vector<ImportedListen> rows{
+        makeImported(1000, "A", "T1"),
+        makeImported(2000, "B", "T2"),
     };
     QCOMPARE(store.recordImportedListens(rows), 2);
     QCOMPARE(store.importedListenCount(ListenHistoryStore::ListenBrainz), 2);
 
     // Re-inserting the same rows plus a new one: UNIQUE ignores duplicates.
-    rows.push_back(makeImported(3000, QStringLiteral("C"), QStringLiteral("T3")));
+    rows.push_back(makeImported(3000, "C", "T3"));
     QCOMPARE(store.recordImportedListens(rows), 1);
     QCOMPARE(store.importedListenCount(ListenHistoryStore::ListenBrainz), 3);
 }
@@ -269,45 +269,45 @@ void TestScrobbleBackfill::importedRoundTripAndDedupe()
 void TestScrobbleBackfill::localTupleDoesNotEraseAnImport()
 {
     QTemporaryDir dir;
-    ListenHistoryStore store(dir.filePath(QStringLiteral("history.sqlite")));
+    ListenHistoryStore store(dir.filePath(QStringLiteral("history.sqlite")).toStdString());
     QVERIFY(store.isOpen());
 
     // A local listen and a service observation can share a tuple.
     Track track;
-    track.path = QStringLiteral("/music/mine.flac");
-    track.title = QStringLiteral("Mine");
-    track.artistName = QStringLiteral("Me");
+    track.path = "/music/mine.flac";
+    track.title = "Mine";
+    track.artistName = "Me";
     QVERIFY(store.recordListen(track, 5000, {ListenHistoryStore::LastFm, ListenHistoryStore::ListenBrainz}) > 0);
 
-    QList<ImportedListen> rows{
-        makeImported(5000, QStringLiteral("Me"), QStringLiteral("Mine")),
-        makeImported(6000, QStringLiteral("Other"), QStringLiteral("Song")), // genuinely new
+    std::vector<ImportedListen> rows{
+        makeImported(5000, "Me", "Mine"),
+        makeImported(6000, "Other", "Song"), // genuinely new
     };
     QCOMPARE(store.recordImportedListens(rows), 2);
     QCOMPARE(store.importedListenCount(ListenHistoryStore::ListenBrainz), 2);
-    QCOMPARE(store.playcountBaselines(ListenHistoryStore::ListenBrainz).size(), 0);
+    QCOMPARE(store.playcountBaselines(ListenHistoryStore::ListenBrainz).size(), std::size_t{0});
 }
 
 void TestScrobbleBackfill::importedCoordinatesAreScopedAndAtomic()
 {
     QTemporaryDir dir;
-    const auto file = dir.filePath(u"history.sqlite"_s);
-    auto old = makeImported(1000, u"Artist"_s, u"Title"_s);
+    const std::string file = dir.filePath(u"history.sqlite"_s).toStdString();
+    auto old = makeImported(1000, "Artist", "Title");
     auto first = old;
-    first.providerAccount = u"first"_s;
-    first.providerRow = u"id:event"_s;
+    first.providerAccount = "first";
+    first.providerRow = "id:event";
     auto neighbor = first;
-    neighbor.providerAccount = u"neighbor"_s;
+    neighbor.providerAccount = "neighbor";
     auto otherProvider = first;
-    otherProvider.source = u"other-source"_s;
-    const QList rows{old, first, neighbor, otherProvider};
+    otherProvider.source = "other-source";
+    const std::vector<ImportedListen> rows{old, first, neighbor, otherProvider};
     {
         ListenHistoryStore store(file);
         QCOMPARE(store.recordImportedListens(rows), 4);
         QCOMPARE(store.importedListenCount(ListenHistoryStore::ListenBrainz), 3);
 
         auto valid = first;
-        valid.providerRow = u"id:next"_s;
+        valid.providerRow = "id:next";
         auto invalid = first;
         invalid.providerRow.clear();
         QCOMPARE(store.recordImportedListens({valid, invalid}), -1);
@@ -315,122 +315,122 @@ void TestScrobbleBackfill::importedCoordinatesAreScopedAndAtomic()
     }
     ListenHistoryStore reopened(file);
     QCOMPARE(reopened.recordImportedListens(rows), 0);
-    QCOMPARE(reopened.importedListenCount(u"other-source"_s), 1);
+    QCOMPARE(reopened.importedListenCount("other-source"), 1);
 }
 
 void TestScrobbleBackfill::playcountBaselineUpsert()
 {
     QTemporaryDir dir;
-    ListenHistoryStore store(dir.filePath(QStringLiteral("history.sqlite")));
+    ListenHistoryStore store(dir.filePath(QStringLiteral("history.sqlite")).toStdString());
     QVERIFY(store.isOpen());
 
     PlaycountBaseline row;
     row.source = ListenHistoryStore::LastFm;
-    row.artist = QStringLiteral("A");
-    row.title = QStringLiteral("T");
+    row.artist = "A";
+    row.title = "T";
     row.count = 10;
     row.syncedAtSecs = 100;
     QVERIFY(store.upsertPlaycountBaseline(row));
 
-    QList<PlaycountBaseline> first = store.playcountBaselines(ListenHistoryStore::LastFm);
-    QCOMPARE(first.size(), 1);
-    QCOMPARE(first.at(0).count, static_cast<qint64>(10));
+    std::vector<PlaycountBaseline> first = store.playcountBaselines(ListenHistoryStore::LastFm);
+    QCOMPARE(first.size(), std::size_t{1});
+    QCOMPARE(first.at(0).count, std::int64_t{10});
 
     // Same (source, artist, title): count and synced_at are overwritten.
     row.count = 25;
     row.syncedAtSecs = 200;
-    row.matchedTrackPath = QStringLiteral("/music/a.flac");
+    row.matchedTrackPath = "/music/a.flac";
     QVERIFY(store.upsertPlaycountBaseline(row));
 
-    QList<PlaycountBaseline> second = store.playcountBaselines(ListenHistoryStore::LastFm);
-    QCOMPARE(second.size(), 1);
-    QCOMPARE(second.at(0).count, static_cast<qint64>(25));
-    QCOMPARE(second.at(0).syncedAtSecs, static_cast<qint64>(200));
-    QCOMPARE(second.at(0).matchedTrackPath, QStringLiteral("/music/a.flac"));
+    std::vector<PlaycountBaseline> second = store.playcountBaselines(ListenHistoryStore::LastFm);
+    QCOMPARE(second.size(), std::size_t{1});
+    QCOMPARE(second.at(0).count, std::int64_t{25});
+    QCOMPARE(second.at(0).syncedAtSecs, std::int64_t{200});
+    QCOMPARE(second.at(0).matchedTrackPath, std::string("/music/a.flac"));
 }
 
 void TestScrobbleBackfill::metaCursorRoundTrip()
 {
     QTemporaryDir dir;
-    ListenHistoryStore store(dir.filePath(QStringLiteral("history.sqlite")));
+    ListenHistoryStore store(dir.filePath(QStringLiteral("history.sqlite")).toStdString());
     QVERIFY(store.isOpen());
 
-    QVERIFY(store.metaValue(QStringLiteral("backfill.listenbrainz.oldest_ts")).isEmpty());
-    store.setMetaValue(QStringLiteral("backfill.listenbrainz.oldest_ts"), QStringLiteral("12345"));
-    QCOMPARE(store.metaValue(QStringLiteral("backfill.listenbrainz.oldest_ts")), QStringLiteral("12345"));
-    store.setMetaValue(QStringLiteral("backfill.listenbrainz.oldest_ts"), QStringLiteral("999"));
-    QCOMPARE(store.metaValue(QStringLiteral("backfill.listenbrainz.oldest_ts")), QStringLiteral("999"));
+    QVERIFY(store.metaValue("backfill.listenbrainz.oldest_ts").empty());
+    store.setMetaValue("backfill.listenbrainz.oldest_ts", "12345");
+    QCOMPARE(store.metaValue("backfill.listenbrainz.oldest_ts"), std::string("12345"));
+    store.setMetaValue("backfill.listenbrainz.oldest_ts", "999");
+    QCOMPARE(store.metaValue("backfill.listenbrainz.oldest_ts"), std::string("999"));
 }
 
 void TestScrobbleBackfill::metaCanceledFlagRoundTrip()
 {
     QTemporaryDir dir;
-    ListenHistoryStore store(dir.filePath(QStringLiteral("history.sqlite")));
+    ListenHistoryStore store(dir.filePath(QStringLiteral("history.sqlite")).toStdString());
     QVERIFY(store.isOpen());
 
     // AppCore reads/writes this exact key (ScrobbleBackfill::CanceledMetaKey)
     // to implement cancel-vs-interrupt: empty means "eligible for auto-resume".
-    QCOMPARE(ScrobbleBackfill::CanceledMetaKey, QStringLiteral("backfill.listenbrainz.canceled"));
-    QVERIFY(store.metaValue(ScrobbleBackfill::CanceledMetaKey).isEmpty());
+    QCOMPARE(ScrobbleBackfill::CanceledMetaKey, std::string("backfill.listenbrainz.canceled"));
+    QVERIFY(store.metaValue(ScrobbleBackfill::CanceledMetaKey).empty());
 
-    store.setMetaValue(ScrobbleBackfill::CanceledMetaKey, QStringLiteral("1"));
-    QCOMPARE(store.metaValue(ScrobbleBackfill::CanceledMetaKey), QStringLiteral("1"));
+    store.setMetaValue(ScrobbleBackfill::CanceledMetaKey, "1");
+    QCOMPARE(store.metaValue(ScrobbleBackfill::CanceledMetaKey), std::string("1"));
 
-    // A fresh manual start clears the flag (AppCore::startBackfill's job) —
+    // A fresh manual start clears the flag (AppCore::startBackfill's job):
     // verify the store round-trips back to empty too.
-    store.setMetaValue(ScrobbleBackfill::CanceledMetaKey, QString());
-    QVERIFY(store.metaValue(ScrobbleBackfill::CanceledMetaKey).isEmpty());
+    store.setMetaValue(ScrobbleBackfill::CanceledMetaKey, {});
+    QVERIFY(store.metaValue(ScrobbleBackfill::CanceledMetaKey).empty());
 }
 
 void TestScrobbleBackfill::clearCompletedMarkerListenBrainz()
 {
     QTemporaryDir dir;
-    ListenHistoryStore store(dir.filePath(QStringLiteral("history.sqlite")));
+    ListenHistoryStore store(dir.filePath(QStringLiteral("history.sqlite")).toStdString());
     QVERIFY(store.isOpen());
 
     // The completed marker is what gates the early-stop optimization on re-run;
     // `reset listenbrainz` clears it so the next import re-walks full history.
-    QCOMPARE(ScrobbleBackfill::CompletedMetaKey, QStringLiteral("backfill.listenbrainz.completed_at"));
-    store.setMetaValue(ScrobbleBackfill::CompletedMetaKey, QStringLiteral("1700000000"));
-    // A stray cursor from an unrelated interrupted run must survive the reset —
+    QCOMPARE(ScrobbleBackfill::CompletedMetaKey, std::string("backfill.listenbrainz.completed_at"));
+    store.setMetaValue(ScrobbleBackfill::CompletedMetaKey, "1700000000");
+    // A stray cursor from an unrelated interrupted run must survive the reset:
     // reset only clears the completed marker, never the resume cursor.
-    store.setMetaValue(ScrobbleBackfill::OldestTsMetaKey, QStringLiteral("42"));
+    store.setMetaValue(ScrobbleBackfill::OldestTsMetaKey, "42");
 
-    QVERIFY(ScrobbleBackfill::clearCompletedMarker(store, QStringLiteral("listenbrainz")));
-    QVERIFY(store.metaValue(ScrobbleBackfill::CompletedMetaKey).isEmpty());
-    QCOMPARE(store.metaValue(ScrobbleBackfill::OldestTsMetaKey), QStringLiteral("42"));
+    QVERIFY(ScrobbleBackfill::clearCompletedMarker(store, "listenbrainz"));
+    QVERIFY(store.metaValue(ScrobbleBackfill::CompletedMetaKey).empty());
+    QCOMPARE(store.metaValue(ScrobbleBackfill::OldestTsMetaKey), std::string("42"));
 
     // Case-insensitive and idempotent.
-    QVERIFY(ScrobbleBackfill::clearCompletedMarker(store, QStringLiteral("ListenBrainz")));
-    QVERIFY(store.metaValue(ScrobbleBackfill::CompletedMetaKey).isEmpty());
+    QVERIFY(ScrobbleBackfill::clearCompletedMarker(store, "ListenBrainz"));
+    QVERIFY(store.metaValue(ScrobbleBackfill::CompletedMetaKey).empty());
 }
 
 void TestScrobbleBackfill::clearCompletedMarkerLastFm()
 {
     QTemporaryDir dir;
-    ListenHistoryStore store(dir.filePath(QStringLiteral("history.sqlite")));
+    ListenHistoryStore store(dir.filePath(QStringLiteral("history.sqlite")).toStdString());
     QVERIFY(store.isOpen());
 
-    QCOMPARE(ScrobbleBackfill::LastFmSyncedMetaKey, QStringLiteral("backfill.lastfm.synced_at"));
-    store.setMetaValue(ScrobbleBackfill::LastFmSyncedMetaKey, QStringLiteral("1700000000"));
+    QCOMPARE(ScrobbleBackfill::LastFmSyncedMetaKey, std::string("backfill.lastfm.synced_at"));
+    store.setMetaValue(ScrobbleBackfill::LastFmSyncedMetaKey, "1700000000");
 
-    QVERIFY(ScrobbleBackfill::clearCompletedMarker(store, QStringLiteral("lastfm")));
-    QVERIFY(store.metaValue(ScrobbleBackfill::LastFmSyncedMetaKey).isEmpty());
+    QVERIFY(ScrobbleBackfill::clearCompletedMarker(store, "lastfm"));
+    QVERIFY(store.metaValue(ScrobbleBackfill::LastFmSyncedMetaKey).empty());
 }
 
 void TestScrobbleBackfill::clearCompletedMarkerUnknownServiceNoop()
 {
     QTemporaryDir dir;
-    ListenHistoryStore store(dir.filePath(QStringLiteral("history.sqlite")));
+    ListenHistoryStore store(dir.filePath(QStringLiteral("history.sqlite")).toStdString());
     QVERIFY(store.isOpen());
 
-    store.setMetaValue(ScrobbleBackfill::CompletedMetaKey, QStringLiteral("keep-me"));
-    store.setMetaValue(ScrobbleBackfill::LastFmSyncedMetaKey, QStringLiteral("keep-me-too"));
+    store.setMetaValue(ScrobbleBackfill::CompletedMetaKey, "keep-me");
+    store.setMetaValue(ScrobbleBackfill::LastFmSyncedMetaKey, "keep-me-too");
 
     // Unknown service touches nothing and reports the miss.
-    QVERIFY(!ScrobbleBackfill::clearCompletedMarker(store, QStringLiteral("spotify")));
-    QCOMPARE(store.metaValue(ScrobbleBackfill::CompletedMetaKey), QStringLiteral("keep-me"));
-    QCOMPARE(store.metaValue(ScrobbleBackfill::LastFmSyncedMetaKey), QStringLiteral("keep-me-too"));
+    QVERIFY(!ScrobbleBackfill::clearCompletedMarker(store, "spotify"));
+    QCOMPARE(store.metaValue(ScrobbleBackfill::CompletedMetaKey), std::string("keep-me"));
+    QCOMPARE(store.metaValue(ScrobbleBackfill::LastFmSyncedMetaKey), std::string("keep-me-too"));
 }
 
 // --- Matching -----------------------------------------------------------
@@ -438,34 +438,34 @@ void TestScrobbleBackfill::clearCompletedMarkerUnknownServiceNoop()
 void TestScrobbleBackfill::matchMbidBeatsArtistTitle()
 {
     LibraryIndex index;
-    index.byRecordingMbid.insert(QStringLiteral("rec-1"), QStringLiteral("/by/mbid.flac"));
-    index.byArtistTitle.insert(ScrobbleBackfill::foldedArtistTitleKey(QStringLiteral("A"), QStringLiteral("T")),
-                               QStringLiteral("/by/name.flac"));
+    index.byRecordingMbid.emplace("rec-1", "/by/mbid.flac");
+    index.byArtistTitle.emplace(ScrobbleBackfill::foldedArtistTitleKey("A", "T"),
+                                "/by/name.flac");
     // MBID hit wins even though the artist+title would also match a different row.
-    QCOMPARE(ScrobbleBackfill::matchTrackPath(index, QStringLiteral("rec-1"), QStringLiteral("A"), QStringLiteral("T")),
-             QStringLiteral("/by/mbid.flac"));
+    QCOMPARE(ScrobbleBackfill::matchTrackPath(index, "rec-1", "A", "T"),
+             std::string("/by/mbid.flac"));
     // No MBID hit falls back to artist+title.
-    QCOMPARE(ScrobbleBackfill::matchTrackPath(index, QStringLiteral("nope"), QStringLiteral("A"), QStringLiteral("T")),
-             QStringLiteral("/by/name.flac"));
+    QCOMPARE(ScrobbleBackfill::matchTrackPath(index, "nope", "A", "T"),
+             std::string("/by/name.flac"));
 }
 
 void TestScrobbleBackfill::matchFoldedIsCaseAndWhitespaceInsensitive()
 {
     LibraryIndex index;
-    index.byArtistTitle.insert(ScrobbleBackfill::foldedArtistTitleKey(QStringLiteral("The Beatles"), QStringLiteral("Let It Be")),
-                               QStringLiteral("/beatles.flac"));
-    QCOMPARE(ScrobbleBackfill::matchTrackPath(index, QString(),
-                                              QStringLiteral("  the   BEATLES "), QStringLiteral("let it be")),
-             QStringLiteral("/beatles.flac"));
+    index.byArtistTitle.emplace(ScrobbleBackfill::foldedArtistTitleKey("The Beatles", "Let It Be"),
+                                "/beatles.flac");
+    QCOMPARE(ScrobbleBackfill::matchTrackPath(index, {},
+                                              "  the   BEATLES ", "let it be"),
+             std::string("/beatles.flac"));
 }
 
 void TestScrobbleBackfill::matchUnmatchedStaysEmpty()
 {
     LibraryIndex index;
-    index.byArtistTitle.insert(ScrobbleBackfill::foldedArtistTitleKey(QStringLiteral("A"), QStringLiteral("T")),
-                               QStringLiteral("/a.flac"));
-    QVERIFY(ScrobbleBackfill::matchTrackPath(index, QStringLiteral("x"),
-                                             QStringLiteral("Unknown"), QStringLiteral("Nope")).isEmpty());
+    index.byArtistTitle.emplace(ScrobbleBackfill::foldedArtistTitleKey("A", "T"),
+                                "/a.flac");
+    QVERIFY(ScrobbleBackfill::matchTrackPath(index, "x",
+                                             "Unknown", "Nope").empty());
 }
 
 namespace {
@@ -577,7 +577,8 @@ void TestScrobbleBackfill::nativeBackfill()
     QVERIFY(profile.isValid());
     qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(profile.path()));
     const auto stores = StoreGeneration::select();
-    const auto legacy = QString::fromStdString(stores.history(false).path());
+    const auto legacy = stores.history(false).path();
+    const auto legacyQ = QString::fromStdString(legacy);
     const auto generation = domain::GenerationId::mint();
     std::optional<domain::HistoryPath> historyPath;
     if (selected) {
@@ -592,8 +593,8 @@ void TestScrobbleBackfill::nativeBackfill()
         owner.close([&] { closed = true; });
         QTRY_VERIFY(closed);
     } else {
-        QVERIFY(seedHistoricalImport(legacy));
-        if (!evidence.isEmpty()) QVERIFY(QFile::copy(legacy, profile.filePath(u"prior-history8.sqlite"_s)));
+        QVERIFY(seedHistoricalImport(legacyQ));
+        if (!evidence.isEmpty()) QVERIFY(QFile::copy(legacyQ, profile.filePath(u"prior-history8.sqlite"_s)));
         ListenHistoryStore before(legacy, ListenHistoryStore::Access::ReadOnly);
         QVERIFY(before.isOpen());
         QCOMPARE(before.importedListenCount(ListenHistoryStore::ListenBrainz), 1);
@@ -615,13 +616,13 @@ void TestScrobbleBackfill::nativeBackfill()
             socket->disconnectFromHost();
         });
     });
-    const auto endpoint = u"http://127.0.0.1:%1"_s.arg(server.serverPort());
+    const std::string endpoint = "http://127.0.0.1:" + std::to_string(server.serverPort());
     const auto setup = [&](AppCore &core) {
         auto *worker = core.m_scrobbleBackfill;
-        worker->post([worker, endpoint] { worker->setEndpoints(endpoint, endpoint + u"/lastfm"_s); });
+        worker->post([worker, endpoint] { worker->setEndpoints(endpoint, endpoint + "/lastfm"); });
         core.database()->setSetting(ScrobbleSessions::legacyKey(ScrobbleDestinationConfig::listenBrainzId()),
-            u"fixture-backfill-token"_s);
-        core.database()->setSetting(u"lastfm.apiKey"_s, u"fixture-key"_s);
+            "fixture-backfill-token");
+        core.database()->setSetting("lastfm.apiKey", "fixture-key");
         ScrobbleDestinationSet disabled = ScrobbleDestinationConfig::defaults();
         for (auto &destination : disabled.items) destination.enabled = false;
         core.setScrobbleDestinations(disabled);
@@ -645,16 +646,16 @@ void TestScrobbleBackfill::nativeBackfill()
         RuntimeFixture runtime;
         QVERIFY2(start(runtime), qPrintable(runtime.startupError()));
         Track track;
-        track.path = u"/synthetic-media/01.flac"_s;
-        track.parentDir = u"/synthetic-media"_s;
-        track.filename = u"01.flac"_s;
-        track.albumTitle = u"Fixture release"_s;
-        track.title = u"Fixture track"_s;
-        track.artistName = u"Fixture artist"_s;
+        track.path = "/synthetic-media/01.flac";
+        track.parentDir = "/synthetic-media";
+        track.filename = "01.flac";
+        track.albumTitle = "Fixture release";
+        track.title = "Fixture track";
+        track.artistName = "Fixture artist";
         track.durationMs = 120000;
         if (!selected) {
             auto *library = runtime.core().database();
-            QVERIFY2(library->upsertTrack(track), qPrintable(library->lastError()));
+            QVERIFY2(library->upsertTrack(track), library->lastError().c_str());
         }
         runtime.core().listenTracker()->listenReached(track, collisionTime);
         if (!selected) QVERIFY(runtime.flushHistory());
@@ -692,8 +693,8 @@ void TestScrobbleBackfill::nativeBackfill()
 
         bool ready = false;
         runtime.core().m_scrobbleSessions->store(ScrobbleDestinationConfig::lastFmId(),
-            ExtensionSecretBackend::SessionMemory, ScrobbleSessions::secret(u"fixture-session"_s),
-            [&](auto result) { ready = result == ScrobbleSessions::Result::Ok; }, {}, u"lastfm-account"_s);
+            ExtensionSecretBackend::SessionMemory, ScrobbleSessions::secret("fixture-session"),
+            [&](auto result) { ready = result == ScrobbleSessions::Result::Ok; }, {}, "lastfm-account");
         QTRY_VERIFY(ready);
         QCOMPARE(runtime.core().startBackfill(u"lastfm"_s), u"started"_s);
         QTRY_VERIFY(!status(runtime).running);
@@ -708,7 +709,7 @@ void TestScrobbleBackfill::nativeBackfill()
         QCOMPARE(history->nativeListenCount().value(), 1u);
         QCOMPARE(history->importedListenCount().value(), 103u);
         QCOMPARE(history->lineages("imported", 10).value().size(), 3u);
-        const auto deliveryPath = ScrobbleDeliveryPath{stores.scrobbleDelivery(), QString::fromStdString(generation.text())};
+        const auto deliveryPath = ScrobbleDeliveryPath{stores.scrobbleDelivery(), generation.text()};
         ScrobbleDeliveryStore delivery(deliveryPath);
         QVERIFY(delivery.isOpen());
         std::size_t rowsAtCollision = 0, aggregates = 0, ambiguousRows = 0, decimalRows = 0, nullRows = 0;
@@ -717,7 +718,7 @@ void TestScrobbleBackfill::nativeBackfill()
             for (const auto &record : history->listens(*lineage.id, 128).value().records) {
                 const auto evidenceRows = history->evidenceFor(*record.id, "provider-row/1", 10).value();
                 QCOMPARE(evidenceRows.size(), 1u);
-                QVERIFY(delivery.deliveries(QString::fromStdString(*record.id)).isEmpty());
+                QVERIFY(delivery.deliveries(*record.id).empty());
                 const auto decoded = musicdata::decodeRecord(evidenceRows.front().body);
                 const auto *bytes = musicdata::get<musicdata::Bytes>(musicdata::member(decoded, "value"));
                 QVERIFY(bytes);
@@ -745,12 +746,12 @@ void TestScrobbleBackfill::nativeBackfill()
     } else {
         ListenHistoryStore history(legacy, ListenHistoryStore::Access::ReadOnly);
         QVERIFY(history.isOpen());
-        QCOMPARE(history.metaValue(u"schemaVersion"_s), u"9"_s);
-        QCOMPARE(history.historyRows(10).size(), 1);
-        QVERIFY(history.historyRows(10).front().deliveries.isEmpty());
+        QCOMPARE(history.metaValue("schemaVersion"), std::string("9"));
+        QCOMPARE(history.historyRows(10).size(), std::size_t{1});
+        QVERIFY(history.historyRows(10).front().deliveries.empty());
         const auto baseline = history.playcountBaselines(ListenHistoryStore::LastFm);
-        QCOMPARE(baseline.size(), 1);
-        QCOMPARE(baseline.front().count, 7);
+        QCOMPARE(baseline.size(), std::size_t{1});
+        QCOMPARE(baseline.front().count, std::int64_t{7});
     }
     if (!evidence.isEmpty()) {
         profile.setAutoRemove(false);
@@ -803,7 +804,7 @@ void TestScrobbleBackfill::failedDisconnectResumesInterruptedListenBrainzBackfil
         });
     });
 
-    const auto endpoint = u"http://127.0.0.1:%1"_s.arg(server.serverPort());
+    const std::string endpoint = "http://127.0.0.1:" + std::to_string(server.serverPort());
     RuntimeFixture runtime;
     QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
     auto &core = runtime.core();
@@ -811,13 +812,13 @@ void TestScrobbleBackfill::failedDisconnectResumesInterruptedListenBrainzBackfil
     {
         std::promise<void> endpointsSet;
         worker->post([worker, endpoint, &endpointsSet] {
-            worker->setEndpoints(endpoint, endpoint + u"/lastfm"_s);
+            worker->setEndpoints(endpoint, endpoint + "/lastfm");
             endpointsSet.set_value();
         });
         endpointsSet.get_future().wait();
     }
     const auto lbId = ScrobbleDestinationConfig::listenBrainzId();
-    core.database()->setSetting(ScrobbleSessions::legacyKey(lbId), u"fixture-backfill-token"_s);
+    core.database()->setSetting(ScrobbleSessions::legacyKey(lbId), "fixture-backfill-token");
     ScrobbleDestinationSet disabled = ScrobbleDestinationConfig::defaults();
     for (auto &destination : disabled.items) destination.enabled = false;
     core.setScrobbleDestinations(disabled);
@@ -842,7 +843,7 @@ void TestScrobbleBackfill::failedDisconnectResumesInterruptedListenBrainzBackfil
     QVERIFY(execTriggerSql(u"CREATE TRIGGER reject_lb_route_insert BEFORE INSERT ON scrobbler_session_routes "
                            "BEGIN SELECT RAISE(ABORT, 'route rejected'); END"_s));
     const auto disconnectResult = std::make_shared<std::optional<ScrobbleSessions::Result>>();
-    core.disconnectScrobbleCredential(lbId, [disconnectResult](ScrobbleSessions::Result r) { *disconnectResult = r; });
+    core.disconnectScrobbleCredential(QString::fromStdString(lbId), [disconnectResult](ScrobbleSessions::Result r) { *disconnectResult = r; });
     QTRY_VERIFY(disconnectResult->has_value());
     QCOMPARE(**disconnectResult, ScrobbleSessions::Result::Unavailable);
     QVERIFY(execTriggerSql(u"DROP TRIGGER reject_lb_route_insert"_s));
@@ -865,7 +866,7 @@ void TestScrobbleBackfill::failedDisconnectResumesInterruptedListenBrainzBackfil
     QVERIFY(execTriggerSql(u"CREATE TRIGGER reject_lb_route_insert BEFORE INSERT ON scrobbler_session_routes "
                            "BEGIN SELECT RAISE(ABORT, 'route rejected'); END"_s));
     const auto secondDisconnect = std::make_shared<std::optional<ScrobbleSessions::Result>>();
-    core.disconnectScrobbleCredential(lbId, [secondDisconnect](ScrobbleSessions::Result r) { *secondDisconnect = r; });
+    core.disconnectScrobbleCredential(QString::fromStdString(lbId), [secondDisconnect](ScrobbleSessions::Result r) { *secondDisconnect = r; });
     core.cancelBackfill();
     QTRY_VERIFY(secondDisconnect->has_value());
     QCOMPARE(**secondDisconnect, ScrobbleSessions::Result::Unavailable);
@@ -899,16 +900,16 @@ void TestScrobbleBackfill::lastFmCancelDoesNotPoisonListenBrainzAndResetClearsAl
     QVERIFY(core.listenHistory() != nullptr);
 
     // Seed an interrupted ListenBrainz cursor and ensure CanceledMetaKey is empty.
-    QVERIFY(core.listenHistory()->setMetaValue(ScrobbleBackfill::OldestTsMetaKey, QStringLiteral("1700001234")));
+    QVERIFY(core.listenHistory()->setMetaValue(ScrobbleBackfill::OldestTsMetaKey, "1700001234"));
     QVERIFY(core.listenHistory()->setMetaValue(ScrobbleBackfill::CanceledMetaKey, {}));
 
     // Canceling an active Last.fm backfill must NOT write ListenBrainz's CanceledMetaKey.
     core.m_backfillRunning = true;
     core.m_backfillStatus = AppCore::BackfillStatus{};
     core.m_backfillStatus.running = true;
-    core.m_backfillStatus.service = ListenHistoryStore::LastFm;
+    core.m_backfillStatus.service = QString::fromStdString(ListenHistoryStore::LastFm);
     core.cancelBackfill();
-    QCOMPARE(core.listenHistory()->metaValue(ScrobbleBackfill::CanceledMetaKey), QString{});
+    QCOMPARE(core.listenHistory()->metaValue(ScrobbleBackfill::CanceledMetaKey), std::string{});
 
     // Clear simulated running state and test credential-pending visibility & reset guard.
     core.m_backfillRunning = false;
@@ -923,14 +924,14 @@ void TestScrobbleBackfill::lastFmCancelDoesNotPoisonListenBrainzAndResetClearsAl
     // Canceling while ListenBrainz credential lookup is pending clears pending and marks canceled.
     core.cancelBackfill();
     QVERIFY(!core.m_backfillCredentialPending);
-    QCOMPARE(core.listenHistory()->metaValue(ScrobbleBackfill::CanceledMetaKey), QStringLiteral("1"));
+    QCOMPARE(core.listenHistory()->metaValue(ScrobbleBackfill::CanceledMetaKey), std::string("1"));
 
     // resetBackfill("listenbrainz") must clear CompletedMetaKey, CanceledMetaKey, AND OldestTsMetaKey.
-    QVERIFY(core.listenHistory()->setMetaValue(ScrobbleBackfill::CompletedMetaKey, QStringLiteral("1")));
+    QVERIFY(core.listenHistory()->setMetaValue(ScrobbleBackfill::CompletedMetaKey, "1"));
     QCOMPARE(core.resetBackfill(QStringLiteral("listenbrainz")), QStringLiteral("reset"));
-    QCOMPARE(core.listenHistory()->metaValue(ScrobbleBackfill::CompletedMetaKey), QString{});
-    QCOMPARE(core.listenHistory()->metaValue(ScrobbleBackfill::CanceledMetaKey), QString{});
-    QCOMPARE(core.listenHistory()->metaValue(ScrobbleBackfill::OldestTsMetaKey), QString{});
+    QCOMPARE(core.listenHistory()->metaValue(ScrobbleBackfill::CompletedMetaKey), std::string{});
+    QCOMPARE(core.listenHistory()->metaValue(ScrobbleBackfill::CanceledMetaKey), std::string{});
+    QCOMPARE(core.listenHistory()->metaValue(ScrobbleBackfill::OldestTsMetaKey), std::string{});
 
     QVERIFY(runtime.shutdown());
 }
@@ -1003,12 +1004,14 @@ void TestScrobbleBackfill::lastFmErrorRedactsApiKeyAndParses4xxJson()
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
     const QString historyPath = temp.filePath(QStringLiteral("history.sqlite"));
+    const std::string historyPathStd = historyPath.toStdString();
     {
-        ListenHistoryStore init(historyPath);
+        ListenHistoryStore init(historyPathStd);
         QVERIFY(init.isOpen());
     }
 
     const QString secretApiKey = QStringLiteral("SUPER_SECRET_LASTFM_KEY_98765");
+    const std::string secretApiKeyStd = secretApiKey.toStdString();
     static QStringList capturedLogs;
     capturedLogs.clear();
     const QtMessageHandler previousHandler = qInstallMessageHandler(
@@ -1046,10 +1049,10 @@ void TestScrobbleBackfill::lastFmErrorRedactsApiKeyAndParses4xxJson()
         });
 
         ScrobbleBackfill backfill;
-        const QString endpoint = QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort());
+        const std::string endpoint = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/2.0/";
         backfill.setEndpoints(endpoint, endpoint);
         muzaiten::test::NativeSignalSpy failedSpy(backfill.failed);
-        backfill.startLastFmCountSync(secretApiKey, QStringLiteral("testuser"),
+        backfill.startLastFmCountSync(secretApiKeyStd, "testuser",
                                       StoreFixtureFile::at(historyPath), LibraryIndex{});
         QTRY_COMPARE_WITH_TIMEOUT(failedSpy.count(), 1, 5000);
         QCOMPARE(requestCount, 1);
@@ -1080,10 +1083,10 @@ void TestScrobbleBackfill::lastFmErrorRedactsApiKeyAndParses4xxJson()
         });
 
         ScrobbleBackfill backfill;
-        const QString endpoint = QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort());
+        const std::string endpoint = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/2.0/";
         backfill.setEndpoints(endpoint, endpoint);
         muzaiten::test::NativeSignalSpy failedSpy(backfill.failed);
-        backfill.startLastFmCountSync(secretApiKey, QStringLiteral("testuser"),
+        backfill.startLastFmCountSync(secretApiKeyStd, "testuser",
                                       StoreFixtureFile::at(historyPath), LibraryIndex{});
         QTRY_VERIFY_WITH_TIMEOUT(!capturedLogs.isEmpty(), 5000);
         backfill.abort();
@@ -1121,15 +1124,15 @@ void TestScrobbleBackfill::lastFmErrorRedactsApiKeyAndParses4xxJson()
         });
 
         ScrobbleBackfill backfill;
-        const QString endpoint = QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort());
+        const std::string endpoint = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/2.0/";
         backfill.setEndpoints(endpoint, endpoint);
         muzaiten::test::NativeSignalSpy finishedSpy(backfill.finished);
-        backfill.startLastFmCountSync(secretApiKey, QStringLiteral("testuser"),
+        backfill.startLastFmCountSync(secretApiKeyStd, "testuser",
                                       StoreFixtureFile::at(historyPath), LibraryIndex{});
         QTRY_COMPARE_WITH_TIMEOUT(finishedSpy.count(), 1, 5000);
-        ListenHistoryStore verify(historyPath, ListenHistoryStore::Access::ReadOnly);
+        ListenHistoryStore verify(historyPathStd, ListenHistoryStore::Access::ReadOnly);
         QVERIFY(verify.isOpen());
-        QCOMPARE(verify.playcountBaselines(ListenHistoryStore::LastFm).size(), 2);
+        QCOMPARE(verify.playcountBaselines(ListenHistoryStore::LastFm).size(), std::size_t{2});
     }
 }
 

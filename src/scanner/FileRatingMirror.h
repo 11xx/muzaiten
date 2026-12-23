@@ -3,8 +3,9 @@
 #include "core/FileRatingObservation.h"
 #include "core/ScanFile.h"
 
-#include <QByteArray>
-
+#include <expected>
+#include <optional>
+#include <string>
 #include <variant>
 
 namespace muzaiten::scanner {
@@ -23,7 +24,7 @@ struct FileRatingMirrorFailure {
 };
 
 struct RatingFileBytes {
-    QByteArray whole, nonRatingHeader, tail;
+    std::string whole, nonRatingHeader, tail;
 };
 
 struct VerifiedRatingFile {

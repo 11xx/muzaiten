@@ -2,7 +2,7 @@
 #include "core/MetadataBlob.h"
 #include "db/Database.h"
 #include "db/Schema.h"
-#include "db/SqlUtilQt.h"
+#include "TestSqlUtilQt.h"
 #include "search/IndexCache.h"
 #include "search/SearchRecord.h"
 #include "FingerprintCursorFixture.h"
@@ -62,19 +62,24 @@ namespace {
 Track makeTrack(const QTemporaryDir &temp, const QString &filename, int rating)
 {
     Track track;
-    track.path = temp.filePath(QStringLiteral("Artist/Album/%1").arg(filename));
-    track.parentDir = temp.filePath(QStringLiteral("Artist/Album"));
-    track.filename = filename;
-    track.title = filename;
-    track.artistName = QStringLiteral("Artist");
-    track.albumArtistName = QStringLiteral("Album Artist");
-    track.albumTitle = QStringLiteral("Album");
+    track.path = temp.filePath(QStringLiteral("Artist/Album/%1").arg(filename)).toStdString();
+    track.parentDir = temp.filePath(QStringLiteral("Artist/Album")).toStdString();
+    track.filename = filename.toStdString();
+    track.title = filename.toStdString();
+    track.artistName = "Artist";
+    track.albumArtistName = "Album Artist";
+    track.albumTitle = "Album";
     track.trackNumber = filename.left(2).toInt();
     track.rating0To100 = rating;
     track.ratingSource = Rating::Source::VorbisRating;
     track.fileSize = 10;
     track.fileMtime = 20;
     return track;
+}
+
+std::string uniqueConn(const char *prefix)
+{
+    return std::string(prefix) + QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
 }
 
 } // namespace
@@ -89,23 +94,23 @@ void SchemaTest::failedMigrationRollsBackCreatedTables()
         QVERIFY(seed->exec("CREATE TABLE artists(id INTEGER, marker TEXT)").has_value());
         QVERIFY(seed->exec("INSERT INTO artists VALUES(42, 'preserve')").has_value());
     }
-    const QString connection = QUuid::createUuid().toString();
+    const std::string connection = QUuid::createUuid().toString().toStdString();
     Database db(connection);
-    QVERIFY(!db.open(path));
+    QVERIFY(!db.open(path.toStdString()));
     auto check = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path));
     QVERIFY(check.has_value());
     auto tables = check->prepare("SELECT name FROM sqlite_master WHERE type='table'");
     QVERIFY(tables.has_value());
     auto row = tables->step();
     QVERIFY(row.has_value() && *row);
-    QCOMPARE(SqlUtil::columnString(*tables, 0), QStringLiteral("artists"));
+    QCOMPARE(SqlUtil::columnString(*tables, 0), std::string("artists"));
     row = tables->step();
     QVERIFY(row.has_value() && !*row);
     auto marker = check->prepare("SELECT marker FROM artists WHERE id=42");
     QVERIFY(marker.has_value());
     row = marker->step();
     QVERIFY(row.has_value() && *row);
-    QCOMPARE(SqlUtil::columnString(*marker, 0), QStringLiteral("preserve"));
+    QCOMPARE(SqlUtil::columnString(*marker, 0), std::string("preserve"));
 }
 
 void SchemaTest::migratesFreshDatabase()
@@ -113,9 +118,8 @@ void SchemaTest::migratesFreshDatabase()
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
 
-    const QString connectionName = QStringLiteral("schema-test-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-    Database database(connectionName);
-    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
+    Database database(uniqueConn("schema-test-"));
+    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite")).toStdString()), database.lastError().c_str());
 
     auto query = database.sqliteDb().prepare("SELECT MAX(version) FROM schema_migrations");
     QVERIFY(query.has_value());
@@ -132,9 +136,8 @@ void SchemaTest::databaseCacheMemoryCanBeReleasedAndRestored()
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
 
-    const QString connectionName = QStringLiteral("schema-cache-test-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-    Database database(connectionName);
-    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
+    Database database(uniqueConn("schema-cache-test-"));
+    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite")).toStdString()), database.lastError().c_str());
 
     auto readCacheSize = [&]() -> int {
         auto q = database.sqliteDb().prepare("PRAGMA cache_size");
@@ -156,22 +159,22 @@ void SchemaTest::upsertsTrackAndQueriesArtist()
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
 
-    Database database(QStringLiteral("schema-track-test-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
+    Database database(uniqueConn("schema-track-test-"));
+    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite")).toStdString()), database.lastError().c_str());
 
     Track track = makeTrack(temp, QStringLiteral("01.flac"), 80);
-    track.title = QStringLiteral("Track");
+    track.title = "Track";
 
-    QVERIFY2(database.upsertTrack(track), qPrintable(database.lastError()));
-    const QVector<Artist> artists = database.albumArtists();
-    QCOMPARE(artists.size(), 1);
-    QCOMPARE(artists.first().name, QStringLiteral("Album Artist"));
-    QCOMPARE(artists.first().albumCount, 1);
+    QVERIFY2(database.upsertTrack(track), database.lastError().c_str());
+    const std::vector<Artist> artists = database.albumArtists();
+    QCOMPARE(artists.size(), std::size_t(1));
+    QCOMPARE(artists.front().name, std::string("Album Artist"));
+    QCOMPARE(artists.front().albumCount, 1);
 
-    const QVector<Track> tracks = database.tracksForArtist(QStringLiteral("Album Artist"));
-    QCOMPARE(tracks.size(), 1);
-    QCOMPARE(tracks.first().rating0To100, 80);
-    QCOMPARE(tracks.first().effectiveRating0To100, 80);
+    const std::vector<Track> tracks = database.tracksForArtist("Album Artist");
+    QCOMPARE(tracks.size(), std::size_t(1));
+    QCOMPARE(tracks.front().rating0To100, 80);
+    QCOMPARE(tracks.front().effectiveRating0To100, 80);
 }
 
 void SchemaTest::repeatedScanSessionsReuseArtistsAndAlbums()
@@ -179,17 +182,16 @@ void SchemaTest::repeatedScanSessionsReuseArtistsAndAlbums()
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
 
-    const QString connectionName = QStringLiteral("schema-rescan-idempotence-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-    Database database(connectionName);
-    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
+    Database database(uniqueConn("schema-rescan-idempotence-"));
+    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite")).toStdString()), database.lastError().c_str());
 
-    const QVector<Track> tracks = {
+    const std::vector<Track> tracks = {
         makeTrack(temp, QStringLiteral("01.flac"), 80),
         makeTrack(temp, QStringLiteral("02.flac"), 60),
     };
     database.beginScanSession();
     for (const Track &track : tracks) {
-        QVERIFY2(database.upsertTrack(track), qPrintable(database.lastError()));
+        QVERIFY2(database.upsertTrack(track), database.lastError().c_str());
     }
     database.endScanSession();
 
@@ -204,7 +206,7 @@ void SchemaTest::repeatedScanSessionsReuseArtistsAndAlbums()
 
     database.beginScanSession();
     for (const Track &track : tracks) {
-        QVERIFY2(database.upsertTrack(track), qPrintable(database.lastError()));
+        QVERIFY2(database.upsertTrack(track), database.lastError().c_str());
     }
     database.endScanSession();
 
@@ -219,12 +221,12 @@ void SchemaTest::dedupMigrationRepointsAndRemovesOnlyTwins()
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
     const QString dbPath = temp.filePath(QStringLiteral("library.sqlite"));
-    const QString connectionName = QStringLiteral("schema-dedup-migration-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+    const std::string connectionName = uniqueConn("schema-dedup-migration-");
 
     {
         Database database(connectionName);
-        QVERIFY2(database.open(dbPath), qPrintable(database.lastError()));
-        QVERIFY2(database.upsertTrack(makeTrack(temp, QStringLiteral("01.flac"), 80)), qPrintable(database.lastError()));
+        QVERIFY2(database.open(dbPath.toStdString()), database.lastError().c_str());
+        QVERIFY2(database.upsertTrack(makeTrack(temp, QStringLiteral("01.flac"), 80)), database.lastError().c_str());
     }
 
     qint64 keptArtistId = 0;
@@ -282,7 +284,7 @@ void SchemaTest::dedupMigrationRepointsAndRemovesOnlyTwins()
 
     {
         Database database(connectionName);
-        QVERIFY2(database.open(dbPath), qPrintable(database.lastError()));
+        QVERIFY2(database.open(dbPath.toStdString()), database.lastError().c_str());
         auto &db = database.sqliteDb();
         {
             auto q = db.prepare("SELECT COUNT(*), MIN(id) FROM artists WHERE name = 'Album Artist'");
@@ -333,7 +335,7 @@ void SchemaTest::dedupMigrationRepointsAndRemovesOnlyTwins()
     // Reopening with the marker present must leave the already-clean rows alone.
     {
         Database database(connectionName);
-        QVERIFY2(database.open(dbPath), qPrintable(database.lastError()));
+        QVERIFY2(database.open(dbPath.toStdString()), database.lastError().c_str());
         auto &db = database.sqliteDb();
         {
             auto q = db.prepare("SELECT COUNT(*) FROM artists");
@@ -358,18 +360,18 @@ void SchemaTest::dateZeroMigrationClearsLegacyDates()
     QVERIFY(temp.isValid());
 
     const QString dbPath = temp.filePath(QStringLiteral("library.sqlite"));
-    const QString connectionName = QStringLiteral("schema-date-zero-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+    const std::string connectionName = uniqueConn("schema-date-zero-");
     {
         Database database(connectionName);
-        QVERIFY2(database.open(dbPath), qPrintable(database.lastError()));
+        QVERIFY2(database.open(dbPath.toStdString()), database.lastError().c_str());
 
         Track dated = makeTrack(temp, QStringLiteral("01.flac"), 80);
-        dated.date = QStringLiteral("2001");
-        QVERIFY2(database.upsertTrack(dated), qPrintable(database.lastError()));
+        dated.date = "2001";
+        QVERIFY2(database.upsertTrack(dated), database.lastError().c_str());
 
         Track legacyZero = makeTrack(temp, QStringLiteral("02.flac"), 80);
-        legacyZero.date = QStringLiteral("0");
-        QVERIFY2(database.upsertTrack(legacyZero), qPrintable(database.lastError()));
+        legacyZero.date = "0";
+        QVERIFY2(database.upsertTrack(legacyZero), database.lastError().c_str());
     }
 
     {
@@ -380,20 +382,20 @@ void SchemaTest::dateZeroMigrationClearsLegacyDates()
 
     {
         Database database(connectionName);
-        QVERIFY2(database.open(dbPath), qPrintable(database.lastError()));
+        QVERIFY2(database.open(dbPath.toStdString()), database.lastError().c_str());
         auto query = database.sqliteDb().prepare("SELECT date FROM tracks WHERE filename = '02.flac'");
         QVERIFY(query.has_value());
         auto row = query->step();
         QVERIFY(row.has_value() && *row);
         QVERIFY(query->columnIsNull(0));
 
-        const QVector<Album> albums = database.albumsForArtist(QStringLiteral("Album Artist"));
-        QCOMPARE(albums.size(), 1);
-        QCOMPARE(albums.constFirst().date, QStringLiteral("2001"));
+        const std::vector<Album> albums = database.albumsForArtist("Album Artist");
+        QCOMPARE(albums.size(), std::size_t(1));
+        QCOMPARE(albums.front().date, std::string("2001"));
 
         Track unknownDate = makeTrack(temp, QStringLiteral("03.flac"), 80);
-        QVERIFY2(database.upsertTrack(unknownDate), qPrintable(database.lastError()));
-        QCOMPARE(database.albumsForArtist(QStringLiteral("Album Artist")).constFirst().date, QStringLiteral("2001"));
+        QVERIFY2(database.upsertTrack(unknownDate), database.lastError().c_str());
+        QCOMPARE(database.albumsForArtist("Album Artist").front().date, std::string("2001"));
     }
 }
 
@@ -402,21 +404,21 @@ void SchemaTest::sortTagsFoldIntoSearchIndex()
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
 
-    Database database(QStringLiteral("schema-sort-test-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
+    Database database(uniqueConn("schema-sort-test-"));
+    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite")).toStdString()), database.lastError().c_str());
 
     Track track = makeTrack(temp, QStringLiteral("01.flac"), 80);
-    track.title = QString::fromUtf8("花");
-    track.artistName = QString::fromUtf8("宇多田ヒカル");
-    track.artistSort = QStringLiteral("Utada, Hikaru");
-    QVERIFY2(database.upsertTrack(track), qPrintable(database.lastError()));
+    track.title = "花";
+    track.artistName = "宇多田ヒカル";
+    track.artistSort = "Utada, Hikaru";
+    QVERIFY2(database.upsertTrack(track), database.lastError().c_str());
 
-    const QVector<Search::SearchRecord> recs = database.allTracksForSearch();
-    QCOMPARE(recs.size(), 1);
+    const std::vector<Search::SearchRecord> recs = database.allTracksForSearch();
+    QCOMPARE(recs.size(), std::size_t(1));
     // The artist's romaji sort name is folded into the artist field, so "utada"
     // matches the original-script name; the kanji title romanizes via the dict.
-    QVERIFY(recs.first().normArtist.contains(QStringLiteral("utada")));
-    QVERIFY(recs.first().normTitle.contains(QStringLiteral("hana")));
+    QVERIFY(recs.front().normArtist.find("utada") != std::string::npos);
+    QVERIFY(recs.front().normTitle.find("hana") != std::string::npos);
 }
 
 void SchemaTest::scannedRatingOverridesUserRating()
@@ -424,23 +426,23 @@ void SchemaTest::scannedRatingOverridesUserRating()
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
 
-    Database database(QStringLiteral("schema-user-track-test-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
+    Database database(uniqueConn("schema-user-track-test-"));
+    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite")).toStdString()), database.lastError().c_str());
 
     const Track track = makeTrack(temp, QStringLiteral("01.flac"), 80);
-    QVERIFY2(database.upsertTrack(track), qPrintable(database.lastError()));
-    QVERIFY2(database.setUserTrackRating(track.path, 30), qPrintable(database.lastError()));
+    QVERIFY2(database.upsertTrack(track), database.lastError().c_str());
+    QVERIFY2(database.setUserTrackRating(track.path, 30), database.lastError().c_str());
 
-    QVector<Track> tracks = database.tracksForArtist(QStringLiteral("Album Artist"));
-    QCOMPARE(tracks.size(), 1);
-    QCOMPARE(tracks.first().rating0To100, 80);
-    QCOMPARE(tracks.first().effectiveRating0To100, 80);
-    QVERIFY(tracks.first().hasUserRating);
+    std::vector<Track> tracks = database.tracksForArtist("Album Artist");
+    QCOMPARE(tracks.size(), std::size_t(1));
+    QCOMPARE(tracks.front().rating0To100, 80);
+    QCOMPARE(tracks.front().effectiveRating0To100, 80);
+    QVERIFY(tracks.front().hasUserRating);
 
-    QVERIFY2(database.clearUserTrackRating(track.path), qPrintable(database.lastError()));
-    tracks = database.tracksForArtist(QStringLiteral("Album Artist"));
-    QCOMPARE(tracks.first().effectiveRating0To100, 80);
-    QVERIFY(!tracks.first().hasUserRating);
+    QVERIFY2(database.clearUserTrackRating(track.path), database.lastError().c_str());
+    tracks = database.tracksForArtist("Album Artist");
+    QCOMPARE(tracks.front().effectiveRating0To100, 80);
+    QVERIFY(!tracks.front().hasUserRating);
 }
 
 void SchemaTest::pendingUserRatingOverridesScannedRating()
@@ -448,22 +450,22 @@ void SchemaTest::pendingUserRatingOverridesScannedRating()
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
 
-    Database database(QStringLiteral("schema-pending-user-track-test-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
+    Database database(uniqueConn("schema-pending-user-track-test-"));
+    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite")).toStdString()), database.lastError().c_str());
 
     const Track track = makeTrack(temp, QStringLiteral("01.flac"), 80);
-    QVERIFY2(database.upsertTrack(track), qPrintable(database.lastError()));
-    QVERIFY2(database.setUserTrackRating(track.path, 30), qPrintable(database.lastError()));
-    QVERIFY2(database.setPendingTrackRatingWrite(track.path, 30, QStringLiteral("pending")), qPrintable(database.lastError()));
+    QVERIFY2(database.upsertTrack(track), database.lastError().c_str());
+    QVERIFY2(database.setUserTrackRating(track.path, 30), database.lastError().c_str());
+    QVERIFY2(database.setPendingTrackRatingWrite(track.path, 30, "pending"), database.lastError().c_str());
 
-    QVector<Track> tracks = database.tracksForArtist(QStringLiteral("Album Artist"));
-    QCOMPARE(tracks.size(), 1);
-    QCOMPARE(tracks.first().rating0To100, 80);
-    QCOMPARE(tracks.first().effectiveRating0To100, 30);
+    std::vector<Track> tracks = database.tracksForArtist("Album Artist");
+    QCOMPARE(tracks.size(), std::size_t(1));
+    QCOMPARE(tracks.front().rating0To100, 80);
+    QCOMPARE(tracks.front().effectiveRating0To100, 30);
 
-    QVERIFY2(database.clearPendingTrackRatingWrite(track.path), qPrintable(database.lastError()));
-    tracks = database.tracksForArtist(QStringLiteral("Album Artist"));
-    QCOMPARE(tracks.first().effectiveRating0To100, 80);
+    QVERIFY2(database.clearPendingTrackRatingWrite(track.path), database.lastError().c_str());
+    tracks = database.tracksForArtist("Album Artist");
+    QCOMPARE(tracks.front().effectiveRating0To100, 80);
 }
 
 void SchemaTest::trackFlagsRoundTrip()
@@ -471,29 +473,29 @@ void SchemaTest::trackFlagsRoundTrip()
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
 
-    Database database(QStringLiteral("schema-track-flags-test-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
+    Database database(uniqueConn("schema-track-flags-test-"));
+    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite")).toStdString()), database.lastError().c_str());
 
-    const QString pathA = temp.filePath(QStringLiteral("Artist/Album/01.flac"));
-    const QString pathB = temp.filePath(QStringLiteral("Artist/Album/02.flac"));
+    const std::string pathA = temp.filePath(QStringLiteral("Artist/Album/01.flac")).toStdString();
+    const std::string pathB = temp.filePath(QStringLiteral("Artist/Album/02.flac")).toStdString();
     QVERIFY(!database.trackFlag(pathA, Database::TrackFlag::NeverRadio));
     QVERIFY(!database.trackFlag(pathA, Database::TrackFlag::NoLearn));
 
-    QVERIFY2(database.setTrackFlag(pathA, Database::TrackFlag::NeverRadio, true), qPrintable(database.lastError()));
+    QVERIFY2(database.setTrackFlag(pathA, Database::TrackFlag::NeverRadio, true), database.lastError().c_str());
     QVERIFY(database.trackFlag(pathA, Database::TrackFlag::NeverRadio));
     QVERIFY(!database.trackFlag(pathA, Database::TrackFlag::NoLearn));
-    QCOMPARE(database.flaggedPaths(Database::TrackFlag::NeverRadio), QSet<QString>({pathA}));
-    QVERIFY(database.flaggedPaths(Database::TrackFlag::NoLearn).isEmpty());
+    QCOMPARE(database.flaggedPaths(Database::TrackFlag::NeverRadio), (std::unordered_set<std::string>{pathA}));
+    QVERIFY(database.flaggedPaths(Database::TrackFlag::NoLearn).empty());
 
-    QVERIFY2(database.setTrackFlag(pathA, Database::TrackFlag::NoLearn, true), qPrintable(database.lastError()));
-    QVERIFY2(database.setTrackFlag(pathB, Database::TrackFlag::NoLearn, true), qPrintable(database.lastError()));
+    QVERIFY2(database.setTrackFlag(pathA, Database::TrackFlag::NoLearn, true), database.lastError().c_str());
+    QVERIFY2(database.setTrackFlag(pathB, Database::TrackFlag::NoLearn, true), database.lastError().c_str());
     QVERIFY(database.trackFlag(pathA, Database::TrackFlag::NeverRadio));
-    QCOMPARE(database.flaggedPaths(Database::TrackFlag::NoLearn), QSet<QString>({pathA, pathB}));
+    QCOMPARE(database.flaggedPaths(Database::TrackFlag::NoLearn), (std::unordered_set<std::string>{pathA, pathB}));
 
-    QVERIFY2(database.setTrackFlag(pathA, Database::TrackFlag::NeverRadio, false), qPrintable(database.lastError()));
+    QVERIFY2(database.setTrackFlag(pathA, Database::TrackFlag::NeverRadio, false), database.lastError().c_str());
     QVERIFY(!database.trackFlag(pathA, Database::TrackFlag::NeverRadio));
     QVERIFY(database.trackFlag(pathA, Database::TrackFlag::NoLearn));
-    QVERIFY(database.flaggedPaths(Database::TrackFlag::NeverRadio).isEmpty());
+    QVERIFY(database.flaggedPaths(Database::TrackFlag::NeverRadio).empty());
 }
 
 void SchemaTest::searchTracksLikeUsesPendingRatingOverlay()
@@ -501,24 +503,24 @@ void SchemaTest::searchTracksLikeUsesPendingRatingOverlay()
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
 
-    Database database(QStringLiteral("schema-search-pending-rating-test-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
+    Database database(uniqueConn("schema-search-pending-rating-test-"));
+    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite")).toStdString()), database.lastError().c_str());
 
     Track track = makeTrack(temp, QStringLiteral("01.flac"), 80);
-    track.title = QStringLiteral("Searchable Song");
-    QVERIFY2(database.upsertTrack(track), qPrintable(database.lastError()));
-    QVERIFY2(database.setUserTrackRating(track.path, 30), qPrintable(database.lastError()));
-    QVERIFY2(database.setPendingTrackRatingWrite(track.path, 30, QStringLiteral("failed")), qPrintable(database.lastError()));
+    track.title = "Searchable Song";
+    QVERIFY2(database.upsertTrack(track), database.lastError().c_str());
+    QVERIFY2(database.setUserTrackRating(track.path, 30), database.lastError().c_str());
+    QVERIFY2(database.setPendingTrackRatingWrite(track.path, 30, "failed"), database.lastError().c_str());
 
-    QVector<Track> tracks = database.searchTracksLike(QStringLiteral("Searchable"), 10);
-    QCOMPARE(tracks.size(), 1);
-    QCOMPARE(tracks.first().rating0To100, 80);
-    QCOMPARE(tracks.first().effectiveRating0To100, 30);
+    std::vector<Track> tracks = database.searchTracksLike("Searchable", 10);
+    QCOMPARE(tracks.size(), std::size_t(1));
+    QCOMPARE(tracks.front().rating0To100, 80);
+    QCOMPARE(tracks.front().effectiveRating0To100, 30);
 
-    QVERIFY2(database.clearPendingTrackRatingWrite(track.path), qPrintable(database.lastError()));
-    tracks = database.searchTracksLike(QStringLiteral("Searchable"), 10);
-    QCOMPARE(tracks.size(), 1);
-    QCOMPARE(tracks.first().effectiveRating0To100, 80);
+    QVERIFY2(database.clearPendingTrackRatingWrite(track.path), database.lastError().c_str());
+    tracks = database.searchTracksLike("Searchable", 10);
+    QCOMPARE(tracks.size(), std::size_t(1));
+    QCOMPARE(tracks.front().effectiveRating0To100, 80);
 }
 
 void SchemaTest::pendingRatingWritesRoundTrip()
@@ -526,31 +528,31 @@ void SchemaTest::pendingRatingWritesRoundTrip()
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
 
-    Database database(QStringLiteral("schema-pending-rating-test-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
+    Database database(uniqueConn("schema-pending-rating-test-"));
+    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite")).toStdString()), database.lastError().c_str());
 
     const Track track = makeTrack(temp, QStringLiteral("01.flac"), Rating::unset);
-    QVERIFY2(database.upsertTrack(track), qPrintable(database.lastError()));
-    QVERIFY2(database.setPendingTrackRatingWrite(track.path, 70, QStringLiteral("pending")), qPrintable(database.lastError()));
+    QVERIFY2(database.upsertTrack(track), database.lastError().c_str());
+    QVERIFY2(database.setPendingTrackRatingWrite(track.path, 70, "pending"), database.lastError().c_str());
 
-    QVector<Track> tracks = database.tracksWithPendingRatingWrites();
-    QCOMPARE(tracks.size(), 1);
-    QCOMPARE(tracks.first().path, track.path);
-    QCOMPARE(tracks.first().effectiveRating0To100, 70);
+    std::vector<Track> tracks = database.tracksWithPendingRatingWrites();
+    QCOMPARE(tracks.size(), std::size_t(1));
+    QCOMPARE(tracks.front().path, track.path);
+    QCOMPARE(tracks.front().effectiveRating0To100, 70);
 
     QVERIFY(database.setUserTrackRating(track.path, 90));
-    QVERIFY(database.setPendingTrackRatingWrite(track.path, 90, QStringLiteral("pending")));
+    QVERIFY(database.setPendingTrackRatingWrite(track.path, 90, "pending"));
     QVERIFY(database.clearPendingTrackRatingWrite(track.path, 70));
-    QVERIFY(database.recordRatingWriteFailure(track.path, 70, QStringLiteral("failed"), QStringLiteral("old attempt")));
-    QCOMPARE(database.tracksWithPendingRatingWrites().first().effectiveRating0To100, 90);
+    QVERIFY(database.recordRatingWriteFailure(track.path, 70, "failed", "old attempt"));
+    QCOMPARE(database.tracksWithPendingRatingWrites().front().effectiveRating0To100, 90);
     QVERIFY(database.clearUserTrackRating(track.path));
     QVERIFY(database.clearPendingTrackRatingWrite(track.path));
-    QVERIFY(database.recordRatingWriteFailure(track.path, 90, QStringLiteral("failed"), QStringLiteral("canceled attempt")));
-    QVERIFY(database.tracksWithPendingRatingWrites().isEmpty());
+    QVERIFY(database.recordRatingWriteFailure(track.path, 90, "failed", "canceled attempt"));
+    QVERIFY(database.tracksWithPendingRatingWrites().empty());
 
-    QVERIFY2(database.clearPendingTrackRatingWrite(track.path), qPrintable(database.lastError()));
+    QVERIFY2(database.clearPendingTrackRatingWrite(track.path), database.lastError().c_str());
     tracks = database.tracksWithPendingRatingWrites();
-    QCOMPARE(tracks.size(), 0);
+    QCOMPARE(tracks.size(), std::size_t(0));
 }
 
 void SchemaTest::searchIndexRatingMatchesTrackRatingMatrix()
@@ -558,36 +560,35 @@ void SchemaTest::searchIndexRatingMatchesTrackRatingMatrix()
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
 
-    Database database(QStringLiteral("schema-search-rating-matrix-%1")
-                          .arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
+    Database database(uniqueConn("schema-search-rating-matrix-"));
+    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite")).toStdString()), database.lastError().c_str());
 
-    const QStringList statuses = {
-        QString(),
-        QStringLiteral("pending"),
-        QStringLiteral("failed"),
-        QStringLiteral("blocked_no_writable_path"),
-        QStringLiteral("synced"),
+    const std::vector<std::string> statuses = {
+        std::string(),
+        "pending",
+        "failed",
+        "blocked_no_writable_path",
+        "synced",
     };
     int trackNumber = 0;
-    for (const QString &status : statuses) {
+    for (const std::string &status : statuses) {
         for (int ratingShape = 0; ratingShape < 3; ++ratingShape) {
             const bool hasScanned = ratingShape != 1;
             const bool hasUser = ratingShape != 0;
             Track track = makeTrack(temp,
                                     QStringLiteral("%1.flac").arg(++trackNumber, 2, 10, QLatin1Char('0')),
                                     hasScanned ? 80 : Rating::unset);
-            QVERIFY2(database.upsertTrack(track), qPrintable(database.lastError()));
+            QVERIFY2(database.upsertTrack(track), database.lastError().c_str());
             if (hasUser) {
-                QVERIFY2(database.setUserTrackRating(track.path, 30), qPrintable(database.lastError()));
+                QVERIFY2(database.setUserTrackRating(track.path, 30), database.lastError().c_str());
             }
-            if (!status.isEmpty()) {
-                QVERIFY2(database.setPendingTrackRatingWrite(track.path, 30, status), qPrintable(database.lastError()));
+            if (!status.empty()) {
+                QVERIFY2(database.setPendingTrackRatingWrite(track.path, 30, status), database.lastError().c_str());
             }
         }
     }
 
-    const QVector<Search::SearchRecord> records = database.allTracksForSearch();
+    const std::vector<Search::SearchRecord> records = database.allTracksForSearch();
     QCOMPARE(records.size(), statuses.size() * 3);
     for (const Search::SearchRecord &record : records) {
         QCOMPARE(record.rating0To100, database.trackForPath(record.path).effectiveRating0To100);
@@ -599,22 +600,22 @@ void SchemaTest::tracksWithUserRatingsRoundTrip()
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
 
-    Database database(QStringLiteral("schema-user-ratings-test-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
+    Database database(uniqueConn("schema-user-ratings-test-"));
+    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite")).toStdString()), database.lastError().c_str());
 
     Track track = makeTrack(temp, QStringLiteral("01.flac"), Rating::unset);
-    QVERIFY2(database.upsertTrack(track), qPrintable(database.lastError()));
-    QVERIFY2(database.setUserTrackRating(track.path, 60), qPrintable(database.lastError()));
+    QVERIFY2(database.upsertTrack(track), database.lastError().c_str());
+    QVERIFY2(database.setUserTrackRating(track.path, 60), database.lastError().c_str());
 
-    QVector<Track> tracks = database.tracksWithUserRatings();
-    QCOMPARE(tracks.size(), 1);
-    QCOMPARE(tracks.first().path, track.path);
-    QCOMPARE(tracks.first().effectiveRating0To100, 60);
+    std::vector<Track> tracks = database.tracksWithUserRatings();
+    QCOMPARE(tracks.size(), std::size_t(1));
+    QCOMPARE(tracks.front().path, track.path);
+    QCOMPARE(tracks.front().effectiveRating0To100, 60);
 
-    QVERIFY2(database.updateScannedTrackRating(track.path, 90, Rating::Source::MusicBeeCompatible, 100, 200), qPrintable(database.lastError()));
+    QVERIFY2(database.updateScannedTrackRating(track.path, 90, Rating::Source::MusicBeeCompatible, 100, 200), database.lastError().c_str());
     tracks = database.tracksWithUserRatings();
-    QCOMPARE(tracks.first().rating0To100, 90);
-    QCOMPARE(tracks.first().effectiveRating0To100, 90);
+    QCOMPARE(tracks.front().rating0To100, 90);
+    QCOMPARE(tracks.front().effectiveRating0To100, 90);
 }
 
 void SchemaTest::missingTrackCleanupReturnsPaths()
@@ -622,22 +623,22 @@ void SchemaTest::missingTrackCleanupReturnsPaths()
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
 
-    Database database(QStringLiteral("schema-missing-cleanup-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
+    Database database(uniqueConn("schema-missing-cleanup-"));
+    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite")).toStdString()), database.lastError().c_str());
 
     const Track missing = makeTrack(temp, QStringLiteral("01.flac"), 80);
     const Track kept = makeTrack(temp, QStringLiteral("02.flac"), 60);
-    QVERIFY2(database.upsertTrack(missing), qPrintable(database.lastError()));
-    QVERIFY2(database.upsertTrack(kept), qPrintable(database.lastError()));
+    QVERIFY2(database.upsertTrack(missing), database.lastError().c_str());
+    QVERIFY2(database.upsertTrack(kept), database.lastError().c_str());
 
     QCOMPARE(database.markTracksMissing({missing.path}), 1);
-    QCOMPARE(database.missingTrackPaths(), QStringList{missing.path});
+    QCOMPARE(database.missingTrackPaths(), (std::vector<std::string>{missing.path}));
     QCOMPARE(database.missingTrackCount(), 1);
     QVERIFY(database.trackForPath(missing.path).missing);
 
     QCOMPARE(database.removeMissingTracks(), 1);
-    QVERIFY(database.missingTrackPaths().isEmpty());
-    QVERIFY(database.trackForPath(missing.path).path.isEmpty());
+    QVERIFY(database.missingTrackPaths().empty());
+    QVERIFY(database.trackForPath(missing.path).path.empty());
     QCOMPARE(database.trackForPath(kept.path).path, kept.path);
 }
 
@@ -646,20 +647,20 @@ void SchemaTest::userAlbumRatingOverridesAverageRating()
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
 
-    Database database(QStringLiteral("schema-user-album-test-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
+    Database database(uniqueConn("schema-user-album-test-"));
+    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite")).toStdString()), database.lastError().c_str());
 
-    QVERIFY2(database.upsertTrack(makeTrack(temp, QStringLiteral("01.flac"), 80)), qPrintable(database.lastError()));
-    QVERIFY2(database.upsertTrack(makeTrack(temp, QStringLiteral("02.flac"), 40)), qPrintable(database.lastError()));
+    QVERIFY2(database.upsertTrack(makeTrack(temp, QStringLiteral("01.flac"), 80)), database.lastError().c_str());
+    QVERIFY2(database.upsertTrack(makeTrack(temp, QStringLiteral("02.flac"), 40)), database.lastError().c_str());
 
-    QVector<Album> albums = database.albumsForArtist(QStringLiteral("Album Artist"));
-    QCOMPARE(albums.size(), 1);
-    QCOMPARE(albums.first().effectiveRating0To100, 60);
+    std::vector<Album> albums = database.albumsForArtist("Album Artist");
+    QCOMPARE(albums.size(), std::size_t(1));
+    QCOMPARE(albums.front().effectiveRating0To100, 60);
 
-    QVERIFY2(database.setUserAlbumRating(QStringLiteral("Album Artist"), QStringLiteral("Album"), 90), qPrintable(database.lastError()));
-    albums = database.albumsForArtist(QStringLiteral("Album Artist"));
-    QCOMPARE(albums.first().effectiveRating0To100, 90);
-    QVERIFY(albums.first().hasUserRating);
+    QVERIFY2(database.setUserAlbumRating("Album Artist", "Album", 90), database.lastError().c_str());
+    albums = database.albumsForArtist("Album Artist");
+    QCOMPARE(albums.front().effectiveRating0To100, 90);
+    QVERIFY(albums.front().hasUserRating);
 }
 
 void SchemaTest::pendingTrackRatingAffectsAlbumAverage()
@@ -667,23 +668,23 @@ void SchemaTest::pendingTrackRatingAffectsAlbumAverage()
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
 
-    Database database(QStringLiteral("schema-pending-album-average-test-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
+    Database database(uniqueConn("schema-pending-album-average-test-"));
+    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite")).toStdString()), database.lastError().c_str());
 
     const Track first = makeTrack(temp, QStringLiteral("01.flac"), 80);
     const Track second = makeTrack(temp, QStringLiteral("02.flac"), 40);
-    QVERIFY2(database.upsertTrack(first), qPrintable(database.lastError()));
-    QVERIFY2(database.upsertTrack(second), qPrintable(database.lastError()));
-    QVERIFY2(database.setUserTrackRating(first.path, 20), qPrintable(database.lastError()));
-    QVERIFY2(database.setPendingTrackRatingWrite(first.path, 20, QStringLiteral("pending")), qPrintable(database.lastError()));
+    QVERIFY2(database.upsertTrack(first), database.lastError().c_str());
+    QVERIFY2(database.upsertTrack(second), database.lastError().c_str());
+    QVERIFY2(database.setUserTrackRating(first.path, 20), database.lastError().c_str());
+    QVERIFY2(database.setPendingTrackRatingWrite(first.path, 20, "pending"), database.lastError().c_str());
 
-    QVector<Album> albums = database.albumsForArtist(QStringLiteral("Album Artist"));
-    QCOMPARE(albums.size(), 1);
-    QCOMPARE(albums.first().effectiveRating0To100, 30);
+    std::vector<Album> albums = database.albumsForArtist("Album Artist");
+    QCOMPARE(albums.size(), std::size_t(1));
+    QCOMPARE(albums.front().effectiveRating0To100, 30);
 
-    QVERIFY2(database.clearPendingTrackRatingWrite(first.path), qPrintable(database.lastError()));
-    albums = database.albumsForArtist(QStringLiteral("Album Artist"));
-    QCOMPARE(albums.first().effectiveRating0To100, 60);
+    QVERIFY2(database.clearPendingTrackRatingWrite(first.path), database.lastError().c_str());
+    albums = database.albumsForArtist("Album Artist");
+    QCOMPARE(albums.front().effectiveRating0To100, 60);
 }
 
 void SchemaTest::appSettingRoundTrips()
@@ -691,11 +692,11 @@ void SchemaTest::appSettingRoundTrips()
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
 
-    Database database(QStringLiteral("schema-setting-test-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
-    QCOMPARE(database.setting(QStringLiteral("missing"), QStringLiteral("fallback")), QStringLiteral("fallback"));
-    QVERIFY2(database.setSetting(QStringLiteral("trackTable.view"), QStringLiteral("{\"rowHeight\":24}")), qPrintable(database.lastError()));
-    QCOMPARE(database.setting(QStringLiteral("trackTable.view")), QStringLiteral("{\"rowHeight\":24}"));
+    Database database(uniqueConn("schema-setting-test-"));
+    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite")).toStdString()), database.lastError().c_str());
+    QCOMPARE(database.setting("missing", "fallback"), std::string("fallback"));
+    QVERIFY2(database.setSetting("trackTable.view", "{\"rowHeight\":24}"), database.lastError().c_str());
+    QCOMPARE(database.setting("trackTable.view"), std::string("{\"rowHeight\":24}"));
 }
 
 void SchemaTest::settingKeysUseLiteralPrefixes()
@@ -703,33 +704,25 @@ void SchemaTest::settingKeysUseLiteralPrefixes()
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
 
-    Database database(QStringLiteral("schema-setting-keys-test-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
+    Database database(uniqueConn("schema-setting-keys-test-"));
+    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite")).toStdString()), database.lastError().c_str());
 
-    QVERIFY2(database.setSetting(QStringLiteral("scrobble.destination.a.token"), QStringLiteral("a")),
-             qPrintable(database.lastError()));
-    QVERIFY2(database.setSetting(QStringLiteral("scrobble.destination.b.token"), QStringLiteral("b")),
-             qPrintable(database.lastError()));
-    QVERIFY2(database.setSetting(QStringLiteral("scrobble.destinations"), QStringLiteral("document")),
-             qPrintable(database.lastError()));
-    QVERIFY2(database.setSetting(QStringLiteral("scrobble.destination_x.token"), QStringLiteral("underscore")),
-             qPrintable(database.lastError()));
+    QVERIFY2(database.setSetting("scrobble.destination.a.token", "a"), database.lastError().c_str());
+    QVERIFY2(database.setSetting("scrobble.destination.b.token", "b"), database.lastError().c_str());
+    QVERIFY2(database.setSetting("scrobble.destinations", "document"), database.lastError().c_str());
+    QVERIFY2(database.setSetting("scrobble.destination_x.token", "underscore"), database.lastError().c_str());
 
-    QCOMPARE(database.settingKeys(QStringLiteral("scrobble.destination.")),
-             QStringList({QStringLiteral("scrobble.destination.a.token"),
-                          QStringLiteral("scrobble.destination.b.token")}));
+    QCOMPARE(database.settingKeys("scrobble.destination."),
+             (std::vector<std::string>{"scrobble.destination.a.token",
+                                       "scrobble.destination.b.token"}));
 
-    QVERIFY2(database.setSetting(QStringLiteral("percent_%_token"), QStringLiteral("literal")),
-             qPrintable(database.lastError()));
-    QVERIFY2(database.setSetting(QStringLiteral("percent_X_token"), QStringLiteral("wildcard")),
-             qPrintable(database.lastError()));
-    QCOMPARE(database.settingKeys(QStringLiteral("percent_%")), QStringList{QStringLiteral("percent_%_token")});
+    QVERIFY2(database.setSetting("percent_%_token", "literal"), database.lastError().c_str());
+    QVERIFY2(database.setSetting("percent_X_token", "wildcard"), database.lastError().c_str());
+    QCOMPARE(database.settingKeys("percent_%"), (std::vector<std::string>{"percent_%_token"}));
 
-    QVERIFY2(database.setSetting(QStringLiteral("under__token"), QStringLiteral("literal")),
-             qPrintable(database.lastError()));
-    QVERIFY2(database.setSetting(QStringLiteral("underX_token"), QStringLiteral("wildcard")),
-             qPrintable(database.lastError()));
-    QCOMPARE(database.settingKeys(QStringLiteral("under_")), QStringList{QStringLiteral("under__token")});
+    QVERIFY2(database.setSetting("under__token", "literal"), database.lastError().c_str());
+    QVERIFY2(database.setSetting("underX_token", "wildcard"), database.lastError().c_str());
+    QCOMPARE(database.settingKeys("under_"), (std::vector<std::string>{"under__token"}));
 }
 
 void SchemaTest::linkRootRoundTrips()
@@ -737,8 +730,8 @@ void SchemaTest::linkRootRoundTrips()
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
 
-    Database database(QStringLiteral("schema-link-root-test-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
+    Database database(uniqueConn("schema-link-root-test-"));
+    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite")).toStdString()), database.lastError().c_str());
 
     LinkRoot root;
     root.name = "Writable mirror";
@@ -747,17 +740,17 @@ void SchemaTest::linkRootRoundTrips()
     root.priority = 100;
     root.readable = true;
     root.writable = true;
-    QVERIFY2(database.saveLinkRoot(root), qPrintable(database.lastError()));
+    QVERIFY2(database.saveLinkRoot(root), database.lastError().c_str());
 
-    const QVector<LinkRoot> roots = database.linkRoots();
-    QCOMPARE(roots.size(), 1);
-    QCOMPARE(QString::fromStdString(roots.first().name), QStringLiteral("Writable mirror"));
-    QCOMPARE(QString::fromStdString(roots.first().sourcePrefix), QStringLiteral("/gak/music"));
-    QCOMPARE(QString::fromStdString(roots.first().targetPrefix), QStringLiteral("/gak/turak/music"));
-    QCOMPARE(roots.first().priority, 100);
-    QVERIFY(roots.first().readable);
-    QVERIFY(roots.first().writable);
-    QVERIFY(roots.first().enabled);
+    const std::vector<LinkRoot> roots = database.linkRoots();
+    QCOMPARE(roots.size(), std::size_t(1));
+    QCOMPARE(roots.front().name, std::string("Writable mirror"));
+    QCOMPARE(roots.front().sourcePrefix, std::string("/gak/music"));
+    QCOMPARE(roots.front().targetPrefix, std::string("/gak/turak/music"));
+    QCOMPARE(roots.front().priority, 100);
+    QVERIFY(roots.front().readable);
+    QVERIFY(roots.front().writable);
+    QVERIFY(roots.front().enabled);
 }
 
 void SchemaTest::sourceRootRoundTrips()
@@ -766,37 +759,37 @@ void SchemaTest::sourceRootRoundTrips()
     QVERIFY(temp.isValid());
     QVERIFY(QDir().mkpath(temp.filePath(QStringLiteral("music"))));
 
-    Database database(QStringLiteral("schema-source-root-test-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
+    Database database(uniqueConn("schema-source-root-test-"));
+    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite")).toStdString()), database.lastError().c_str());
 
     ScanRoot root;
-    root.name = QStringLiteral("Local Music");
-    root.path = temp.filePath(QStringLiteral("music/"));
+    root.name = "Local Music";
+    root.path = temp.filePath(QStringLiteral("music/")).toStdString();
     root.scanEnabled = true;
     root.libraryEnabled = false;
-    QVERIFY2(database.saveScanRoot(root), qPrintable(database.lastError()));
+    QVERIFY2(database.saveScanRoot(root), database.lastError().c_str());
 
-    QVector<ScanRoot> roots = database.scanRoots();
-    QCOMPARE(roots.size(), 1);
-    QCOMPARE(roots.first().name, QStringLiteral("Local Music"));
-    QCOMPARE(roots.first().path, QDir::cleanPath(temp.filePath(QStringLiteral("music"))));
-    QVERIFY(roots.first().scanEnabled);
-    QVERIFY(!roots.first().libraryEnabled);
+    std::vector<ScanRoot> roots = database.scanRoots();
+    QCOMPARE(roots.size(), std::size_t(1));
+    QCOMPARE(roots.front().name, std::string("Local Music"));
+    QCOMPARE(roots.front().path, QDir::cleanPath(temp.filePath(QStringLiteral("music"))).toStdString());
+    QVERIFY(roots.front().scanEnabled);
+    QVERIFY(!roots.front().libraryEnabled);
 
-    root = roots.first();
+    root = roots.front();
     root.scanEnabled = false;
     root.libraryEnabled = true;
-    QVERIFY2(database.saveScanRoot(root), qPrintable(database.lastError()));
-    QVERIFY2(database.setScanRootLastScanned(root.id), qPrintable(database.lastError()));
+    QVERIFY2(database.saveScanRoot(root), database.lastError().c_str());
+    QVERIFY2(database.setScanRootLastScanned(root.id), database.lastError().c_str());
 
     roots = database.scanRoots();
-    QCOMPARE(roots.size(), 1);
-    QVERIFY(!roots.first().scanEnabled);
-    QVERIFY(roots.first().libraryEnabled);
-    QVERIFY(!roots.first().lastScannedAt.isEmpty());
+    QCOMPARE(roots.size(), std::size_t(1));
+    QVERIFY(!roots.front().scanEnabled);
+    QVERIFY(roots.front().libraryEnabled);
+    QVERIFY(!roots.front().lastScannedAt.empty());
 
-    QVERIFY2(database.removeScanRoot(roots.first().id), qPrintable(database.lastError()));
-    QVERIFY(database.scanRoots().isEmpty());
+    QVERIFY2(database.removeScanRoot(roots.front().id), database.lastError().c_str());
+    QVERIFY(database.scanRoots().empty());
 }
 
 void SchemaTest::sourceRootVisibilityFiltersLocalLibrary()
@@ -806,44 +799,44 @@ void SchemaTest::sourceRootVisibilityFiltersLocalLibrary()
     QVERIFY(QDir().mkpath(temp.filePath(QStringLiteral("music/Artist/Album"))));
     QVERIFY(QDir().mkpath(temp.filePath(QStringLiteral("other/Other/Album"))));
 
-    Database database(QStringLiteral("schema-source-filter-test-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
+    Database database(uniqueConn("schema-source-filter-test-"));
+    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite")).toStdString()), database.lastError().c_str());
 
     Track visible = makeTrack(temp, QStringLiteral("01.flac"), 80);
-    visible.path = temp.filePath(QStringLiteral("music/Artist/Album/01.flac"));
-    visible.parentDir = temp.filePath(QStringLiteral("music/Artist/Album"));
+    visible.path = temp.filePath(QStringLiteral("music/Artist/Album/01.flac")).toStdString();
+    visible.parentDir = temp.filePath(QStringLiteral("music/Artist/Album")).toStdString();
     Track hidden = makeTrack(temp, QStringLiteral("02.flac"), 70);
-    hidden.path = temp.filePath(QStringLiteral("other/Other/Album/02.flac"));
-    hidden.parentDir = temp.filePath(QStringLiteral("other/Other/Album"));
-    hidden.albumArtistName = QStringLiteral("Other Artist");
-    hidden.artistName = QStringLiteral("Other Artist");
+    hidden.path = temp.filePath(QStringLiteral("other/Other/Album/02.flac")).toStdString();
+    hidden.parentDir = temp.filePath(QStringLiteral("other/Other/Album")).toStdString();
+    hidden.albumArtistName = "Other Artist";
+    hidden.artistName = "Other Artist";
 
-    QVERIFY2(database.upsertTrack(visible), qPrintable(database.lastError()));
-    QVERIFY2(database.upsertTrack(hidden), qPrintable(database.lastError()));
-    QCOMPARE(database.albumArtists().size(), 2);
+    QVERIFY2(database.upsertTrack(visible), database.lastError().c_str());
+    QVERIFY2(database.upsertTrack(hidden), database.lastError().c_str());
+    QCOMPARE(database.albumArtists().size(), std::size_t(2));
 
     ScanRoot root;
-    root.path = temp.filePath(QStringLiteral("music"));
+    root.path = temp.filePath(QStringLiteral("music")).toStdString();
     root.libraryEnabled = true;
-    QVERIFY2(database.saveScanRoot(root), qPrintable(database.lastError()));
+    QVERIFY2(database.saveScanRoot(root), database.lastError().c_str());
 
-    QVector<Artist> artists = database.albumArtists();
-    QCOMPARE(artists.size(), 1);
-    QCOMPARE(artists.first().name, QStringLiteral("Album Artist"));
-    QCOMPARE(database.tracksForArtist(QStringLiteral("Album Artist")).size(), 1);
-    QVERIFY(database.tracksForArtist(QStringLiteral("Other Artist")).isEmpty());
+    std::vector<Artist> artists = database.albumArtists();
+    QCOMPARE(artists.size(), std::size_t(1));
+    QCOMPARE(artists.front().name, std::string("Album Artist"));
+    QCOMPARE(database.tracksForArtist("Album Artist").size(), std::size_t(1));
+    QVERIFY(database.tracksForArtist("Other Artist").empty());
 
-    QVector<ScanRoot> roots = database.scanRoots();
-    roots.first().libraryEnabled = false;
-    QVERIFY2(database.saveScanRoot(roots.first()), qPrintable(database.lastError()));
-    QVERIFY(database.albumArtists().isEmpty());
+    std::vector<ScanRoot> roots = database.scanRoots();
+    roots.front().libraryEnabled = false;
+    QVERIFY2(database.saveScanRoot(roots.front()), database.lastError().c_str());
+    QVERIFY(database.albumArtists().empty());
 
     roots = database.scanRoots();
-    roots.first().libraryEnabled = true;
-    QVERIFY2(database.saveScanRoot(roots.first()), qPrintable(database.lastError()));
-    QCOMPARE(database.localLibraryDirectories().value(0), QDir::cleanPath(temp.filePath(QStringLiteral("music"))));
-    QCOMPARE(database.localLibraryDirectories(temp.filePath(QStringLiteral("music"))).value(0),
-             QDir::cleanPath(temp.filePath(QStringLiteral("music/Artist"))));
+    roots.front().libraryEnabled = true;
+    QVERIFY2(database.saveScanRoot(roots.front()), database.lastError().c_str());
+    QCOMPARE(database.localLibraryDirectories().at(0), QDir::cleanPath(temp.filePath(QStringLiteral("music"))).toStdString());
+    QCOMPARE(database.localLibraryDirectories(temp.filePath(QStringLiteral("music")).toStdString()).at(0),
+             QDir::cleanPath(temp.filePath(QStringLiteral("music/Artist"))).toStdString());
 }
 
 void SchemaTest::mpdTracksRoundTrip()
@@ -851,14 +844,14 @@ void SchemaTest::mpdTracksRoundTrip()
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
 
-    Database database(QStringLiteral("schema-mpd-track-test-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
+    Database database(uniqueConn("schema-mpd-track-test-"));
+    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite")).toStdString()), database.lastError().c_str());
 
-    const qint64 sourceId = database.upsertMediaSource(QStringLiteral("mpd"),
-                                                       QStringLiteral("local"),
-                                                       QStringLiteral("/gak/music"),
-                                                       QStringLiteral("/home/example/.config/mpd/mpd.conf"));
-    QVERIFY2(sourceId > 0, qPrintable(database.lastError()));
+    const qint64 sourceId = database.upsertMediaSource("mpd",
+                                                       "local",
+                                                       "/gak/music",
+                                                       "/home/example/.config/mpd/mpd.conf");
+    QVERIFY2(sourceId > 0, database.lastError().c_str());
 
     MpdTrack track;
     track.uri = "Artist/Album/01.flac";
@@ -869,30 +862,30 @@ void SchemaTest::mpdTracksRoundTrip()
     track.trackNumber = 1;
     track.durationMs = 123000;
     track.musicBrainz.recordingId = "recording-id";
-    QVERIFY2(database.upsertMpdTrack(sourceId, track), qPrintable(database.lastError()));
+    QVERIFY2(database.upsertMpdTrack(sourceId, track), database.lastError().c_str());
     QCOMPARE(database.mpdTrackCount(sourceId), 1);
     QCOMPARE(database.mpdSourceId(), sourceId);
 
-    const QVector<Artist> artists = database.mpdAlbumArtists();
-    QCOMPARE(artists.size(), 1);
-    QCOMPARE(artists.first().name, QStringLiteral("Album Artist"));
-    QCOMPARE(artists.first().albumCount, 1);
+    const std::vector<Artist> artists = database.mpdAlbumArtists();
+    QCOMPARE(artists.size(), std::size_t(1));
+    QCOMPARE(artists.front().name, std::string("Album Artist"));
+    QCOMPARE(artists.front().albumCount, 1);
 
-    const QVector<Album> albums = database.mpdAlbumsForArtist(QStringLiteral("Album Artist"), QStringLiteral("/gak/music"));
-    QCOMPARE(albums.size(), 1);
-    QCOMPARE(albums.first().title, QStringLiteral("Album"));
-    QCOMPARE(albums.first().representativeDir, QStringLiteral("/gak/music/Artist/Album"));
+    const std::vector<Album> albums = database.mpdAlbumsForArtist("Album Artist", "/gak/music");
+    QCOMPARE(albums.size(), std::size_t(1));
+    QCOMPARE(albums.front().title, std::string("Album"));
+    QCOMPARE(albums.front().representativeDir, std::string("/gak/music/Artist/Album"));
 
-    const QVector<Track> tracks = database.mpdTracksForArtist(QStringLiteral("Album Artist"), QStringLiteral("/gak/music"));
-    QCOMPARE(tracks.size(), 1);
-    QCOMPARE(tracks.first().path, QStringLiteral("/gak/music/Artist/Album/01.flac"));
-    QCOMPARE(tracks.first().title, QStringLiteral("Track"));
-    QCOMPARE(tracks.first().durationMs, 123000);
+    const std::vector<Track> tracks = database.mpdTracksForArtist("Album Artist", "/gak/music");
+    QCOMPARE(tracks.size(), std::size_t(1));
+    QCOMPARE(tracks.front().path, std::string("/gak/music/Artist/Album/01.flac"));
+    QCOMPARE(tracks.front().title, std::string("Track"));
+    QCOMPARE(tracks.front().durationMs, 123000);
 
     track.title = "Updated Track";
-    QVERIFY2(database.upsertMpdTrack(sourceId, track), qPrintable(database.lastError()));
+    QVERIFY2(database.upsertMpdTrack(sourceId, track), database.lastError().c_str());
     QCOMPARE(database.mpdTrackCount(sourceId), 1);
-    QVERIFY2(database.clearMpdTracksForSource(sourceId), qPrintable(database.lastError()));
+    QVERIFY2(database.clearMpdTracksForSource(sourceId), database.lastError().c_str());
     QCOMPARE(database.mpdTrackCount(sourceId), 0);
 }
 
@@ -900,9 +893,8 @@ void SchemaTest::enumeratedPlaceholdersStayIsolatedUntilScanned()
 {
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
-    const QString connectionName = QStringLiteral("schema-test-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-    Database database(connectionName);
-    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
+    Database database(uniqueConn("schema-test-"));
+    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite")).toStdString()), database.lastError().c_str());
 
     const Track full = makeTrack(temp, QStringLiteral("01 Song.flac"), 80);
     Track placeholder;
@@ -913,46 +905,46 @@ void SchemaTest::enumeratedPlaceholdersStayIsolatedUntilScanned()
     placeholder.fileSize = 111;
     placeholder.fileMtime = 222;
 
-    QVERIFY2(database.insertEnumeratedPlaceholders({placeholder}), qPrintable(database.lastError()));
+    QVERIFY2(database.insertEnumeratedPlaceholders({placeholder}), database.lastError().c_str());
 
     // Visible in the directory/file view...
-    const QVector<Track> dirTracks = database.tracksForDirectory(full.parentDir);
-    QCOMPARE(dirTracks.size(), 1);
-    QCOMPARE(dirTracks.first().path, full.path);
+    const std::vector<Track> dirTracks = database.tracksForDirectory(full.parentDir);
+    QCOMPARE(dirTracks.size(), std::size_t(1));
+    QCOMPARE(dirTracks.front().path, full.path);
     // ...but isolated from the artist/album browse and the search index.
-    QVERIFY(database.albumArtists().isEmpty());
-    QVERIFY(database.tracksForArtist(QStringLiteral("Album Artist")).isEmpty());
-    QVERIFY(database.allTracksForSearch().isEmpty());
+    QVERIFY(database.albumArtists().empty());
+    QVERIFY(database.tracksForArtist("Album Artist").empty());
+    QVERIFY(database.allTracksForSearch().empty());
 
     // A successful read of a root without tracks is a valid empty map.
-    const auto emptyRoot = database.trackFingerprints(temp.filePath(QStringLiteral("elsewhere")));
+    const auto emptyRoot = database.trackFingerprints(temp.filePath(QStringLiteral("elsewhere")).toStdString());
     QVERIFY(emptyRoot.has_value());
-    QVERIFY(emptyRoot->isEmpty());
+    QVERIFY(emptyRoot->empty());
 
     // The rescan diff must re-queue an enumerated-only placeholder.
     auto fingerprints = database.trackFingerprints();
     QVERIFY(fingerprints.has_value());
     QVERIFY(fingerprints->contains(full.path));
-    QVERIFY(!fingerprints->value(full.path).metadataScanned);
+    QVERIFY(!fingerprints->at(full.path).metadataScanned);
 
     // The metadata pass upserts full tags and flips the row to scanned.
-    QVERIFY2(database.upsertTrack(full), qPrintable(database.lastError()));
-    QCOMPARE(database.albumArtists().size(), 1);
-    QCOMPARE(database.tracksForArtist(QStringLiteral("Album Artist")).size(), 1);
+    QVERIFY2(database.upsertTrack(full), database.lastError().c_str());
+    QCOMPARE(database.albumArtists().size(), std::size_t(1));
+    QCOMPARE(database.tracksForArtist("Album Artist").size(), std::size_t(1));
     fingerprints = database.trackFingerprints();
-    QVERIFY(fingerprints->value(full.path).metadataScanned);
+    QVERIFY(fingerprints->at(full.path).metadataScanned);
 
     // A late placeholder for an already-scanned path must not reset it (DO NOTHING).
-    QVERIFY2(database.insertEnumeratedPlaceholders({placeholder}), qPrintable(database.lastError()));
-    QCOMPARE(database.albumArtists().size(), 1);
+    QVERIFY2(database.insertEnumeratedPlaceholders({placeholder}), database.lastError().c_str());
+    QCOMPARE(database.albumArtists().size(), std::size_t(1));
     fingerprints = database.trackFingerprints();
-    QVERIFY(fingerprints->value(full.path).metadataScanned);
+    QVERIFY(fingerprints->at(full.path).metadataScanned);
 
     // A failed read is reported, not mistaken for an empty root.
     QVERIFY(database.sqliteDb().exec("ALTER TABLE tracks RENAME COLUMN metadata_scanned TO metadata_scanned_fault").has_value());
     fingerprints = database.trackFingerprints();
     QVERIFY(!fingerprints.has_value());
-    QVERIFY2(fingerprints.error().contains(QStringLiteral("metadata_scanned")), qPrintable(fingerprints.error()));
+    QVERIFY2(fingerprints.error().find("metadata_scanned") != std::string::npos, fingerprints.error().c_str());
 }
 
 void SchemaTest::trackFingerprintsRejectsLateFetchError_data()
@@ -967,34 +959,32 @@ void SchemaTest::trackFingerprintsRejectsLateFetchError()
     QFETCH(bool, scoped);
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
-    const QString connectionName = QStringLiteral("fingerprint-cursor-%1")
-                                       .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-    Database database(connectionName);
-    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
+    Database database(uniqueConn("fingerprint-cursor-"));
+    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite")).toStdString()), database.lastError().c_str());
     const QString root = temp.filePath(QStringLiteral("music_%"));
-    const QString prefix = scoped ? root : QString();
+    const std::string prefix = scoped ? root.toStdString() : std::string();
     const auto empty = database.trackFingerprints(prefix);
     QVERIFY(empty.has_value());
-    QVERIFY(empty->isEmpty());
+    QVERIFY(empty->empty());
 
     Track first = makeTrack(temp, QStringLiteral("first.wav"), 0);
-    first.path = QDir(root).filePath(first.filename);
-    first.parentDir = root;
+    first.path = QDir(root).filePath(QString::fromStdString(first.filename)).toStdString();
+    first.parentDir = root.toStdString();
     Track late = first;
-    late.filename = QStringLiteral("late.wav");
-    late.path = QDir(root).filePath(late.filename);
+    late.filename = "late.wav";
+    late.path = QDir(root).filePath(QStringLiteral("late.wav")).toStdString();
     late.fileMtime = 30;
     late.fileSize = 40;
-    QVERIFY2(database.upsertTrack(first), qPrintable(database.lastError()));
-    QVERIFY2(database.upsertTrack(late), qPrintable(database.lastError()));
+    QVERIFY2(database.upsertTrack(first), database.lastError().c_str());
+    QVERIFY2(database.upsertTrack(late), database.lastError().c_str());
     const auto complete = database.trackFingerprints(prefix);
     QVERIFY(complete.has_value());
-    QCOMPARE(complete->size(), 2);
+    QCOMPARE(complete->size(), std::size_t(2));
     for (const Track &track : {first, late}) {
         QVERIFY(complete->contains(track.path));
-        QCOMPARE(complete->value(track.path).mtime, track.fileMtime);
-        QCOMPARE(complete->value(track.path).size, track.fileSize);
-        QVERIFY(complete->value(track.path).metadataScanned);
+        QCOMPARE(complete->at(track.path).mtime, track.fileMtime);
+        QCOMPARE(complete->at(track.path).size, track.fileSize);
+        QVERIFY(complete->at(track.path).metadataScanned);
     }
 
     auto &connection = database.sqliteDb();
@@ -1008,7 +998,7 @@ void SchemaTest::trackFingerprintsRejectsLateFetchError()
         QCOMPARE(count->columnInt(0), 2);
     }
 
-    QString terminalErrorText;
+    std::string terminalErrorText;
     {
         auto query = connection.prepare(scoped
             ? "SELECT path, file_mtime, file_size, metadata_scanned FROM tracks WHERE path = ? OR path LIKE ? ESCAPE '\\'"
@@ -1016,7 +1006,7 @@ void SchemaTest::trackFingerprintsRejectsLateFetchError()
         QVERIFY(query.has_value());
         if (scoped) {
             SqlUtil::bindText(*query, 1, root);
-            SqlUtil::bindText(*query, 2, SqlUtil::likeEscaped(root) + QStringLiteral("/%"));
+            SqlUtil::bindText(*query, 2, SqlUtil::likeEscaped(root.toStdString()) + "/%");
         }
         auto row1 = query->step();
         QVERIFY(row1.has_value() && *row1);
@@ -1025,18 +1015,18 @@ void SchemaTest::trackFingerprintsRejectsLateFetchError()
         auto row2 = query->step();
         QVERIFY(!row2.has_value());
         QCOMPARE(query->lastErrorCode(), 1);
-        terminalErrorText = SqlUtil::fromUtf8(row2.error());
-        QVERIFY2(terminalErrorText.contains(QStringLiteral("integer overflow")), qPrintable(terminalErrorText));
+        terminalErrorText = row2.error();
+        QVERIFY2(terminalErrorText.find("integer overflow") != std::string::npos, terminalErrorText.c_str());
     }
 
     // Scope filters exclude the faulty row before its expression is evaluated.
-    const auto emptyRoot = database.trackFingerprints(temp.filePath(QStringLiteral("elsewhere")));
+    const auto emptyRoot = database.trackFingerprints(temp.filePath(QStringLiteral("elsewhere")).toStdString());
     QVERIFY(emptyRoot.has_value());
-    QVERIFY(emptyRoot->isEmpty());
+    QVERIFY(emptyRoot->empty());
     const auto firstOnly = database.trackFingerprints(first.path);
     QVERIFY(firstOnly.has_value());
-    QCOMPARE(firstOnly->size(), 1);
-    QCOMPARE(firstOnly->value(first.path).mtime, first.fileMtime);
+    QCOMPARE(firstOnly->size(), std::size_t(1));
+    QCOMPARE(firstOnly->at(first.path).mtime, first.fileMtime);
 
     const auto failed = database.trackFingerprints(prefix);
     QVERIFY2(!failed.has_value(), "A terminal fetch error must not return a partial fingerprint map");
@@ -1046,85 +1036,84 @@ void SchemaTest::trackFingerprintsRejectsLateFetchError()
     const auto recovered = database.trackFingerprints(prefix);
     QVERIFY(recovered.has_value());
     QCOMPARE(recovered->size(), complete->size());
-    QCOMPARE(recovered->value(late.path).mtime, late.fileMtime);
+    QCOMPARE(recovered->at(late.path).mtime, late.fileMtime);
 }
 
 void SchemaTest::guessedPlaceholdersFollowVisibilitySetting()
 {
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
-    const QString connectionName = QStringLiteral("schema-test-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-    Database database(connectionName);
-    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
+    Database database(uniqueConn("schema-test-"));
+    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite")).toStdString()), database.lastError().c_str());
 
     // A path-guessed placeholder: enumerated-only (metadata_scanned=0) but carrying
     // a guessed album_artist_name.
     Track guessed;
-    guessed.path = temp.filePath(QStringLiteral("Guessed Artist/Guessed Album/01 Song.flac"));
-    guessed.parentDir = temp.filePath(QStringLiteral("Guessed Artist/Guessed Album"));
-    guessed.filename = QStringLiteral("01 Song.flac");
-    guessed.title = QStringLiteral("Song");
-    guessed.artistName = QStringLiteral("Guessed Artist");
-    guessed.albumArtistName = QStringLiteral("Guessed Artist");
-    guessed.albumTitle = QStringLiteral("Guessed Album");
+    guessed.path = temp.filePath(QStringLiteral("Guessed Artist/Guessed Album/01 Song.flac")).toStdString();
+    guessed.parentDir = temp.filePath(QStringLiteral("Guessed Artist/Guessed Album")).toStdString();
+    guessed.filename = "01 Song.flac";
+    guessed.title = "Song";
+    guessed.artistName = "Guessed Artist";
+    guessed.albumArtistName = "Guessed Artist";
+    guessed.albumTitle = "Guessed Album";
     guessed.trackNumber = 1;
     guessed.fileSize = 1;
     guessed.fileMtime = 1;
-    QVERIFY2(database.insertEnumeratedPlaceholders({guessed}), qPrintable(database.lastError()));
+    QVERIFY2(database.insertEnumeratedPlaceholders({guessed}), database.lastError().c_str());
 
     // A blank placeholder (no guessed artist) must never appear in the browse.
     Track blank;
-    blank.path = temp.filePath(QStringLiteral("loose/track.flac"));
-    blank.parentDir = temp.filePath(QStringLiteral("loose"));
-    blank.filename = QStringLiteral("track.flac");
-    blank.title = QStringLiteral("track");
+    blank.path = temp.filePath(QStringLiteral("loose/track.flac")).toStdString();
+    blank.parentDir = temp.filePath(QStringLiteral("loose")).toStdString();
+    blank.filename = "track.flac";
+    blank.title = "track";
     blank.fileSize = 1;
     blank.fileMtime = 1;
-    QVERIFY2(database.insertEnumeratedPlaceholders({blank}), qPrintable(database.lastError()));
+    QVERIFY2(database.insertEnumeratedPlaceholders({blank}), database.lastError().c_str());
 
     // Setting off (default): guessed rows are hidden from the artist/album browse.
-    QVERIFY(database.albumArtists().isEmpty());
+    QVERIFY(database.albumArtists().empty());
 
     // Setting on: the guessed row shows (the blank one still does not).
     database.setGuessedPlaceholdersVisible(true);
-    const QVector<Artist> artists = database.albumArtists();
-    QCOMPARE(artists.size(), 1);
-    QCOMPARE(artists.first().name, QStringLiteral("Guessed Artist"));
-    QCOMPARE(database.tracksForArtist(QStringLiteral("Guessed Artist")).size(), 1);
+    const std::vector<Artist> artists = database.albumArtists();
+    QCOMPARE(artists.size(), std::size_t(1));
+    QCOMPARE(artists.front().name, std::string("Guessed Artist"));
+    QCOMPARE(database.tracksForArtist("Guessed Artist").size(), std::size_t(1));
 
     // Back off: hidden again.
     database.setGuessedPlaceholdersVisible(false);
-    QVERIFY(database.albumArtists().isEmpty());
+    QVERIFY(database.albumArtists().empty());
 }
 
 void SchemaTest::searchRevisionTracksRelevantFields()
 {
     QTemporaryDir temp;
-    Database db(QUuid::createUuid().toString());
-    QVERIFY(db.open(temp.filePath(QStringLiteral("library.sqlite"))));
+    Database db(QUuid::createUuid().toString().toStdString());
+    QVERIFY(db.open(temp.filePath(QStringLiteral("library.sqlite")).toStdString()));
     auto track = makeTrack(temp, QStringLiteral("one.flac"), 80);
     QVERIFY(db.upsertTrack(track));
     auto previous = db.searchContentState().revision;
     QVERIFY(previous > 0);
-    QVERIFY(db.setSetting(QStringLiteral("playback.volume"), QStringLiteral("0.5")));
+    QVERIFY(db.setSetting("playback.volume", "0.5"));
     QVERIFY(db.upsertTrack(track));
     QCOMPARE(db.searchContentState().revision, previous);
-    track.title = QStringLiteral("Changed without changing mtime");
+    track.title = "Changed without changing mtime";
     QVERIFY(db.upsertTrack(track));
     QVERIFY(db.searchContentState().revision > previous);
     previous = db.searchContentState().revision;
     QVERIFY(db.setUserTrackRating(track.path, 30));
-    QVERIFY(db.setPendingTrackRatingWrite(track.path, 30, QStringLiteral("pending")));
+    QVERIFY(db.setPendingTrackRatingWrite(track.path, 30, "pending"));
     QVERIFY(db.searchContentState().revision > previous);
     previous = db.searchContentState().revision;
-    QVERIFY(db.setPendingTrackRatingWrite(track.path, 30, QStringLiteral("pending"), QStringLiteral("bookkeeping")));
+    QVERIFY(db.setPendingTrackRatingWrite(track.path, 30, "pending", "bookkeeping"));
     QCOMPARE(db.searchContentState().revision, previous);
     ScanRoot root;
-    root.path = temp.path();
+    root.path = temp.path().toStdString();
     QVERIFY(db.saveScanRoot(root));
-    root = db.scanRoots().first();
+    root = db.scanRoots().front();
     previous = db.searchContentState().revision;
-    root.name = QStringLiteral("Renamed");
+    root.name = "Renamed";
     root.scanEnabled = !root.scanEnabled;
     QVERIFY(db.saveScanRoot(root));
     QCOMPARE(db.searchContentState().revision, previous);
@@ -1136,13 +1125,13 @@ void SchemaTest::searchRevisionTracksRelevantFields()
 void SchemaTest::searchRevisionSnapshotsAndRollback()
 {
     QTemporaryDir temp;
-    const QString path = temp.filePath(QStringLiteral("library.sqlite"));
-    Database writer(QUuid::createUuid().toString()), reader(QUuid::createUuid().toString());
+    const std::string path = temp.filePath(QStringLiteral("library.sqlite")).toStdString();
+    Database writer(QUuid::createUuid().toString().toStdString()), reader(QUuid::createUuid().toString().toStdString());
     QVERIFY(writer.open(path));
     auto track = makeTrack(temp, QStringLiteral("one.flac"), 80);
-    track.title = QStringLiteral("Original");
+    track.title = "Original";
     QVERIFY(writer.upsertTrack(track));
-    const auto source = writer.upsertMediaSource(QStringLiteral("mpd"), QStringLiteral("fixture"), {}, {});
+    const auto source = writer.upsertMediaSource("mpd", "fixture", {}, {});
     MpdTrack mpd;
     mpd.uri = "remote.flac";
     mpd.title = "Remote original";
@@ -1151,7 +1140,7 @@ void SchemaTest::searchRevisionSnapshotsAndRollback()
     QVERIFY(reader.beginTransaction());
     const auto original = Search::IndexCache::currentSignature(reader);
     QVERIFY(writer.beginTransaction());
-    track.title = QStringLiteral("Changed");
+    track.title = "Changed";
     QVERIFY(writer.upsertTrack(track));
     QVERIFY(writer.rollbackTransaction());
     QVERIFY(Search::IndexCache::currentSignature(writer) == original);
@@ -1162,11 +1151,11 @@ void SchemaTest::searchRevisionSnapshotsAndRollback()
     QVERIFY(writer.commitTransaction());
     QVERIFY(Search::IndexCache::currentSignature(reader) == original);
     auto cursor = reader.beginTrackSearchStream();
-    QVector<Search::SearchRecord> batch;
-    QStringList titles;
-    while (cursor->nextBatch(1, batch)) for (const auto &record : batch) titles.append(record.title);
-    QVERIFY(cursor->lastError().isEmpty());
-    QCOMPARE(titles, QStringList({QStringLiteral("Original"), QStringLiteral("Remote original")}));
+    std::vector<Search::SearchRecord> batch;
+    std::vector<std::string> titles;
+    while (cursor->nextBatch(1, batch)) for (const auto &record : batch) titles.push_back(record.title);
+    QVERIFY(cursor->lastError().empty());
+    QCOMPARE(titles, (std::vector<std::string>{"Original", "Remote original"}));
     cursor.reset();
     QVERIFY(reader.rollbackTransaction());
     QVERIFY(Search::IndexCache::currentSignature(reader) != original);
@@ -1176,13 +1165,13 @@ void SchemaTest::searchRevisionSnapshotsAndRollback()
 void SchemaTest::missingSearchTriggerInvalidatesIdentity()
 {
     QTemporaryDir temp;
-    const QString path = temp.filePath(QStringLiteral("library.sqlite"));
-    const QString connection = QUuid::createUuid().toString();
+    const std::string path = temp.filePath(QStringLiteral("library.sqlite")).toStdString();
+    const std::string connection = QUuid::createUuid().toString().toStdString();
     Database db(connection);
     QVERIFY(db.open(path));
     const auto identity = db.searchContentState().databaseId;
     QVERIFY(db.sqliteDb().exec("DROP TRIGGER search_revision_tracks_update").has_value());
-    Database reopened(QUuid::createUuid().toString());
+    Database reopened(QUuid::createUuid().toString().toStdString());
     QVERIFY(reopened.open(path));
     QVERIFY(reopened.searchContentState().databaseId != identity);
 }
@@ -1191,50 +1180,50 @@ void SchemaTest::searchCacheRoundTrips()
 {
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
-    Database database(QStringLiteral("schema-cache-rt-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
+    Database database(uniqueConn("schema-cache-rt-"));
+    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite")).toStdString()), database.lastError().c_str());
 
     Track track = makeTrack(temp, QStringLiteral("01.flac"), 80);
-    track.title = QString::fromUtf8("三線の花");
-    track.titleSort = QStringLiteral("Sanshin no Hana");
-    QVERIFY2(database.upsertTrack(track), qPrintable(database.lastError()));
+    track.title = "三線の花";
+    track.titleSort = "Sanshin no Hana";
+    QVERIFY2(database.upsertTrack(track), database.lastError().c_str());
 
-    const QVector<Search::SearchRecord> records = database.allTracksForSearch();
-    QCOMPARE(records.size(), 1);
+    const std::vector<Search::SearchRecord> records = database.allTracksForSearch();
+    QCOMPARE(records.size(), std::size_t(1));
     const Search::CacheSignature sig = Search::IndexCache::currentSignature(database);
 
-    const QString path = temp.filePath(QStringLiteral("idx.cache"));
+    const std::string path = temp.filePath(QStringLiteral("idx.cache")).toStdString();
     QVERIFY(Search::IndexCache::write(path, sig, records));
 
     const Search::IndexCache::Loaded loaded = Search::IndexCache::read(path);
     QVERIFY(loaded.ok);
     QVERIFY(loaded.signature == sig);
-    QCOMPARE(loaded.records.size(), 1);
+    QCOMPARE(loaded.records.size(), std::size_t(1));
     // Folded norms survive the round-trip (so the romaji match still works).
-    QCOMPARE(loaded.records.first().path, records.first().path);
-    QCOMPARE(loaded.records.first().title, records.first().title);
-    QCOMPARE(loaded.records.first().normTitle, records.first().normTitle);
-    QVERIFY(loaded.records.first().normTitle.contains(QStringLiteral("sanshin")));
+    QCOMPARE(loaded.records.front().path, records.front().path);
+    QCOMPARE(loaded.records.front().title, records.front().title);
+    QCOMPARE(loaded.records.front().normTitle, records.front().normTitle);
+    QVERIFY(loaded.records.front().normTitle.find("sanshin") != std::string::npos);
 }
 
 void SchemaTest::searchCacheSignatureDetectsChange()
 {
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
-    Database database(QStringLiteral("schema-cache-sig-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
+    Database database(uniqueConn("schema-cache-sig-"));
+    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite")).toStdString()), database.lastError().c_str());
 
-    QVERIFY2(database.upsertTrack(makeTrack(temp, QStringLiteral("01.flac"), 80)), qPrintable(database.lastError()));
+    QVERIFY2(database.upsertTrack(makeTrack(temp, QStringLiteral("01.flac"), 80)), database.lastError().c_str());
     const Search::CacheSignature before = Search::IndexCache::currentSignature(database);
 
     // Adding a track must change the signature (count moves), so a stale cache
     // is detected and rebuilt.
-    QVERIFY2(database.upsertTrack(makeTrack(temp, QStringLiteral("02.flac"), 60)), qPrintable(database.lastError()));
+    QVERIFY2(database.upsertTrack(makeTrack(temp, QStringLiteral("02.flac"), 60)), database.lastError().c_str());
     const Search::CacheSignature after = Search::IndexCache::currentSignature(database);
     QVERIFY(!(before == after));
 
     // A read whose stored signature no longer matches the current one is stale.
-    const QString path = temp.filePath(QStringLiteral("idx.cache"));
+    const std::string path = temp.filePath(QStringLiteral("idx.cache")).toStdString();
     QVERIFY(Search::IndexCache::write(path, before, database.allTracksForSearch()));
     const Search::IndexCache::Loaded loaded = Search::IndexCache::read(path);
     QVERIFY(loaded.ok);
@@ -1246,8 +1235,8 @@ void SchemaTest::trackGenresPopulatedOnUpsert()
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
 
-    Database database(QStringLiteral("schema-genre-upsert-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
+    Database database(uniqueConn("schema-genre-upsert-"));
+    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite")).toStdString()), database.lastError().c_str());
 
     Track track = makeTrack(temp, QStringLiteral("01.flac"), 80);
     {
@@ -1258,20 +1247,22 @@ void SchemaTest::trackGenresPopulatedOnUpsert()
             "Rock/Post-Rock",
         });
         const MetadataBlob::Encoded encoded = MetadataBlob::encode(meta);
-        track.fullMetadataBlob = QByteArray(
-            reinterpret_cast<const char *>(encoded.data.data()), static_cast<qsizetype>(encoded.data.size()));
+        track.fullMetadataBlob = encoded.data;
         track.fullMetadataRawSize = encoded.rawSize;
     }
-    QVERIFY2(database.upsertTrack(track), qPrintable(database.lastError()));
+    QVERIFY2(database.upsertTrack(track), database.lastError().c_str());
 
-    QStringList genres = database.genresForTrack(track.path);
-    QCOMPARE(genres.size(), 4);
+    std::vector<std::string> genres = database.genresForTrack(track.path);
+    QCOMPARE(genres.size(), std::size_t(4));
+    auto hasGenre = [&](const char *g) {
+        return std::find(genres.begin(), genres.end(), g) != genres.end();
+    };
     // "Dream Pop" (first-seen casing) wins over the later lowercase duplicate.
-    QVERIFY(genres.contains(QStringLiteral("Dream Pop")));
-    QVERIFY(!genres.contains(QStringLiteral("dream pop")));
-    QVERIFY(genres.contains(QStringLiteral("Shoegaze")));
-    QVERIFY(genres.contains(QStringLiteral("Rock")));
-    QVERIFY(genres.contains(QStringLiteral("Post-Rock")));
+    QVERIFY(hasGenre("Dream Pop"));
+    QVERIFY(!hasGenre("dream pop"));
+    QVERIFY(hasGenre("Shoegaze"));
+    QVERIFY(hasGenre("Rock"));
+    QVERIFY(hasGenre("Post-Rock"));
 
     // Re-upserting the same path with a different GENRE tag must replace, not
     // merge with, the previous genre set (delete-then-insert).
@@ -1279,13 +1270,12 @@ void SchemaTest::trackGenresPopulatedOnUpsert()
         MetadataBlob::FullMetadata meta;
         meta.tags.emplace("GENRE", std::vector<std::string>{"Ambient"});
         const MetadataBlob::Encoded encoded = MetadataBlob::encode(meta);
-        track.fullMetadataBlob = QByteArray(
-            reinterpret_cast<const char *>(encoded.data.data()), static_cast<qsizetype>(encoded.data.size()));
+        track.fullMetadataBlob = encoded.data;
         track.fullMetadataRawSize = encoded.rawSize;
     }
-    QVERIFY2(database.upsertTrack(track), qPrintable(database.lastError()));
+    QVERIFY2(database.upsertTrack(track), database.lastError().c_str());
     genres = database.genresForTrack(track.path);
-    QCOMPARE(genres, QStringList{QStringLiteral("Ambient")});
+    QCOMPARE(genres, (std::vector<std::string>{"Ambient"}));
 }
 
 void SchemaTest::trackGenresBackfillOnceFromBlobs()
@@ -1293,23 +1283,22 @@ void SchemaTest::trackGenresBackfillOnceFromBlobs()
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
     const QString dbPath = temp.filePath(QStringLiteral("library.sqlite"));
-    const QString connectionName = QStringLiteral("schema-genre-backfill-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+    const std::string connectionName = uniqueConn("schema-genre-backfill-");
 
     Track track = makeTrack(temp, QStringLiteral("01.flac"), 80);
     {
         MetadataBlob::FullMetadata meta;
         meta.tags.emplace("GENRE", std::vector<std::string>{"Ambient"});
         const MetadataBlob::Encoded encoded = MetadataBlob::encode(meta);
-        track.fullMetadataBlob = QByteArray(
-            reinterpret_cast<const char *>(encoded.data.data()), static_cast<qsizetype>(encoded.data.size()));
+        track.fullMetadataBlob = encoded.data;
         track.fullMetadataRawSize = encoded.rawSize;
     }
 
     {
         Database database(connectionName);
-        QVERIFY2(database.open(dbPath), qPrintable(database.lastError()));
-        QVERIFY2(database.upsertTrack(track), qPrintable(database.lastError()));
-        QCOMPARE(database.genresForTrack(track.path), QStringList{QStringLiteral("Ambient")});
+        QVERIFY2(database.open(dbPath.toStdString()), database.lastError().c_str());
+        QVERIFY2(database.upsertTrack(track), database.lastError().c_str());
+        QCOMPARE(database.genresForTrack(track.path), (std::vector<std::string>{"Ambient"}));
     }
 
     // Simulate a pre-migration-10 database: wipe the genre rows and the
@@ -1324,8 +1313,8 @@ void SchemaTest::trackGenresBackfillOnceFromBlobs()
 
     {
         Database database(connectionName);
-        QVERIFY2(database.open(dbPath), qPrintable(database.lastError()));
-        QCOMPARE(database.genresForTrack(track.path), QStringList{QStringLiteral("Ambient")});
+        QVERIFY2(database.open(dbPath.toStdString()), database.lastError().c_str());
+        QCOMPARE(database.genresForTrack(track.path), (std::vector<std::string>{"Ambient"}));
     }
 
     // Now delete only the track_genres rows but leave the version-10 marker in
@@ -1338,8 +1327,8 @@ void SchemaTest::trackGenresBackfillOnceFromBlobs()
 
     {
         Database database(connectionName);
-        QVERIFY2(database.open(dbPath), qPrintable(database.lastError()));
-        QVERIFY(database.genresForTrack(track.path).isEmpty());
+        QVERIFY2(database.open(dbPath.toStdString()), database.lastError().c_str());
+        QVERIFY(database.genresForTrack(track.path).empty());
     }
 }
 
@@ -1347,30 +1336,28 @@ void SchemaTest::trackGenresCascadeOnTrackDelete()
 {
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
-    const QString connectionName = QStringLiteral("schema-genre-cascade-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-    Database database(connectionName);
-    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
+    Database database(uniqueConn("schema-genre-cascade-"));
+    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite")).toStdString()), database.lastError().c_str());
 
     Track track = makeTrack(temp, QStringLiteral("01.flac"), 80);
     {
         MetadataBlob::FullMetadata meta;
         meta.tags.emplace("GENRE", std::vector<std::string>{"Ambient"});
         const MetadataBlob::Encoded encoded = MetadataBlob::encode(meta);
-        track.fullMetadataBlob = QByteArray(
-            reinterpret_cast<const char *>(encoded.data.data()), static_cast<qsizetype>(encoded.data.size()));
+        track.fullMetadataBlob = encoded.data;
         track.fullMetadataRawSize = encoded.rawSize;
     }
-    QVERIFY2(database.upsertTrack(track), qPrintable(database.lastError()));
-    QCOMPARE(database.genresForTrack(track.path), QStringList{QStringLiteral("Ambient")});
+    QVERIFY2(database.upsertTrack(track), database.lastError().c_str());
+    QCOMPARE(database.genresForTrack(track.path), (std::vector<std::string>{"Ambient"}));
 
     {
         auto deleteTrack = database.sqliteDb().prepare("DELETE FROM tracks WHERE path = ?");
         QVERIFY(deleteTrack.has_value());
-        SqlUtil::bindText(*deleteTrack, 1, track.path);
+        deleteTrack->bind(1, track.path);
         QVERIFY(deleteTrack->exec().has_value());
     }
 
-    QVERIFY(database.genresForTrack(track.path).isEmpty());
+    QVERIFY(database.genresForTrack(track.path).empty());
 
     {
         auto countQuery = database.sqliteDb().prepare("SELECT COUNT(*) FROM track_genres");
@@ -1385,27 +1372,25 @@ void SchemaTest::genreAliasesRoundTripAndMigrationIsIdempotent()
 {
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
-    const QString connectionName = QStringLiteral("schema-genre-alias-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
-    Database database(connectionName);
-    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
+    Database database(uniqueConn("schema-genre-alias-"));
+    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite")).toStdString()), database.lastError().c_str());
 
-    QHash<QString, QString> aliases = database.genreAliases();
-    QCOMPARE(aliases.value(QStringLiteral("clássica")), QStringLiteral("classical"));
-    QCOMPARE(aliases.value(QStringLiteral("classique")), QStringLiteral("classical"));
+    std::unordered_map<std::string, std::string> aliases = database.genreAliases();
+    QCOMPARE(aliases.at("clássica"), std::string("classical"));
+    QCOMPARE(aliases.at("classique"), std::string("classical"));
 
-    QVERIFY2(database.setGenreAlias(QStringLiteral("  Électro  "), QStringLiteral(" Electronic ")),
-             qPrintable(database.lastError()));
+    QVERIFY2(database.setGenreAlias("  Électro  ", " Electronic "), database.lastError().c_str());
     aliases = database.genreAliases();
-    QCOMPARE(aliases.value(QStringLiteral("électro")), QStringLiteral("electronic"));
+    QCOMPARE(aliases.at("électro"), std::string("electronic"));
 
-    QVERIFY2(database.removeGenreAlias(QStringLiteral("Électro")), qPrintable(database.lastError()));
+    QVERIFY2(database.removeGenreAlias("Électro"), database.lastError().c_str());
     aliases = database.genreAliases();
-    QVERIFY(!aliases.contains(QStringLiteral("électro")));
+    QVERIFY(!aliases.contains("électro"));
 
-    QVERIFY2(database.migrate(), qPrintable(database.lastError()));
+    QVERIFY2(database.migrate(), database.lastError().c_str());
     aliases = database.genreAliases();
-    QCOMPARE(aliases.value(QStringLiteral("clássica")), QStringLiteral("classical"));
-    QCOMPARE(aliases.value(QStringLiteral("classique")), QStringLiteral("classical"));
+    QCOMPARE(aliases.at("clássica"), std::string("classical"));
+    QCOMPARE(aliases.at("classique"), std::string("classical"));
 }
 
 void SchemaTest::genreTagsSplitsAndFolds()
@@ -1445,18 +1430,18 @@ void SchemaTest::contentGroupPinsRoundTrip()
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
 
-    Database database(QStringLiteral("schema-content-group-pins-test-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
-    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite"))), qPrintable(database.lastError()));
+    Database database(uniqueConn("schema-content-group-pins-test-"));
+    QVERIFY2(database.open(temp.filePath(QStringLiteral("library.sqlite")).toStdString()), database.lastError().c_str());
 
-    QCOMPARE(database.contentGroupPin(42), QString());
-    QVERIFY(database.contentGroupPins().isEmpty());
-    QVERIFY2(database.setContentGroupPin(42, QStringLiteral("/music/best.flac")), qPrintable(database.lastError()));
-    QCOMPARE(database.contentGroupPin(42), QStringLiteral("/music/best.flac"));
-    QCOMPARE(database.contentGroupPins().value(42), QStringLiteral("/music/best.flac"));
-    QVERIFY2(database.setContentGroupPin(42, QStringLiteral("/music/pinned.dsf")), qPrintable(database.lastError()));
-    QCOMPARE(database.contentGroupPin(42), QStringLiteral("/music/pinned.dsf"));
-    QVERIFY2(database.removeContentGroupPin(42), qPrintable(database.lastError()));
-    QCOMPARE(database.contentGroupPin(42), QString());
+    QCOMPARE(database.contentGroupPin(42), std::string());
+    QVERIFY(database.contentGroupPins().empty());
+    QVERIFY2(database.setContentGroupPin(42, "/music/best.flac"), database.lastError().c_str());
+    QCOMPARE(database.contentGroupPin(42), std::string("/music/best.flac"));
+    QCOMPARE(database.contentGroupPins().at(42), std::string("/music/best.flac"));
+    QVERIFY2(database.setContentGroupPin(42, "/music/pinned.dsf"), database.lastError().c_str());
+    QCOMPARE(database.contentGroupPin(42), std::string("/music/pinned.dsf"));
+    QVERIFY2(database.removeContentGroupPin(42), database.lastError().c_str());
+    QCOMPARE(database.contentGroupPin(42), std::string());
 }
 
 QTEST_MAIN(SchemaTest)

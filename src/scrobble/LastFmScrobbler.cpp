@@ -1,12 +1,14 @@
 #include "scrobble/LastFmScrobbler.h"
 
-#include "native/EventLoop.h"
 #include "native/Crypto.h"
+#include "native/EventLoop.h"
 #include "native/Fs.h"
 #include "native/Log.h"
+#include "native/Utf8.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <string>
 #include <string_view>
 
@@ -17,56 +19,56 @@ constexpr int authPollIntervalMs = 3000;
 constexpr int maxAuthPollAttempts = 60;
 // Minimum seconds between "now playing" resubmissions on play/resume, to
 // prevent play-pause spam from flooding Last.fm with update requests.
-constexpr qint64 kNowPlayingResubmitMinSecs = 30;
+constexpr std::int64_t kNowPlayingResubmitMinSecs = 30;
 // Minimum seconds between eager "now playing" updates for new track starts.
 // Rapid skips are coalesced so only the latest selected track is submitted.
-constexpr qint64 kTrackStartNowPlayingMinSecs = 10;
+constexpr std::int64_t kTrackStartNowPlayingMinSecs = 10;
 constexpr int errorTokenNotAuthorized = 14;
 constexpr int errorTokenExpired = 15;
-constexpr auto authRootUrl = "https://www.last.fm/api/auth/";
+constexpr std::string_view authRootUrl = "https://www.last.fm/api/auth/";
 
 void addCommonTrackParams(LastFmApi::Params &params, const LastFmApi::Scrobble &scrobble)
 {
-    LastFmApi::addParam(params, QStringLiteral("artist"), scrobble.artist);
-    LastFmApi::addParam(params, QStringLiteral("track"), scrobble.track);
-    LastFmApi::addParamIfPresent(params, QStringLiteral("album"), scrobble.album);
-    if (!scrobble.albumArtist.trimmed().isEmpty()) {
-        LastFmApi::addParam(params, QStringLiteral("albumArtist"), scrobble.albumArtist.trimmed());
+    LastFmApi::addParam(params, "artist", scrobble.artist);
+    LastFmApi::addParam(params, "track", scrobble.track);
+    LastFmApi::addParamIfPresent(params, "album", scrobble.album);
+    if (std::string aa = muzaiten::native::trimUnicode(scrobble.albumArtist); !aa.empty()) {
+        LastFmApi::addParam(params, "albumArtist", std::move(aa));
     }
     if (scrobble.trackNumber > 0) {
-        LastFmApi::addParam(params, QStringLiteral("trackNumber"), QString::number(scrobble.trackNumber));
+        LastFmApi::addParam(params, "trackNumber", std::to_string(scrobble.trackNumber));
     }
-    LastFmApi::addParamIfPresent(params, QStringLiteral("mbid"), scrobble.mbid);
+    LastFmApi::addParamIfPresent(params, "mbid", scrobble.mbid);
     if (scrobble.durationSecs > 0) {
-        LastFmApi::addParam(params, QStringLiteral("duration"), QString::number(scrobble.durationSecs));
+        LastFmApi::addParam(params, "duration", std::to_string(scrobble.durationSecs));
     }
 }
 
-QString responseErrorText(const LastFmApi::Response &response, const QString &transportMessage)
+std::string responseErrorText(const LastFmApi::Response &response, const std::string &transportMessage)
 {
     if (response.parsed && !response.ok) {
-        return QStringLiteral("Last.fm error %1").arg(response.errorCode);
+        return "Last.fm error " + std::to_string(response.errorCode);
     }
-    return transportMessage.isEmpty() ? QStringLiteral("Last.fm request failed") : transportMessage;
+    return transportMessage.empty() ? std::string("Last.fm request failed") : transportMessage;
 }
 
 // Partitions submitted IDs into service-accepted and service-ignored groups so
 // partial local settlement retries preserve exact accepted vs. skipped counts.
-void classifyScrobbleDispositions(const QStringList &submittedIds, const LastFmApi::Response &response,
-                                  QStringList &acceptedIds, QStringList &skippedIds)
+void classifyScrobbleDispositions(const std::vector<std::string> &submittedIds, const LastFmApi::Response &response,
+                                  std::vector<std::string> &acceptedIds, std::vector<std::string> &skippedIds)
 {
     acceptedIds.clear();
     skippedIds.clear();
-    const qsizetype count = submittedIds.size();
+    const std::size_t count = submittedIds.size();
     if (count == 0) {
         return;
     }
     if (response.ignoredCodes.size() == count) {
-        for (qsizetype i = 0; i < count; ++i) {
-            if (response.ignoredCodes.at(i) != 0) {
-                skippedIds.push_back(submittedIds.at(i));
+        for (std::size_t i = 0; i < count; ++i) {
+            if (response.ignoredCodes[i] != 0) {
+                skippedIds.push_back(submittedIds[i]);
             } else {
-                acceptedIds.push_back(submittedIds.at(i));
+                acceptedIds.push_back(submittedIds[i]);
             }
         }
         return;
@@ -80,42 +82,44 @@ void classifyScrobbleDispositions(const QStringList &submittedIds, const LastFmA
         return;
     }
     if (response.ignored > 0) {
-        const qsizetype targetSkipped = std::clamp<qsizetype>(response.ignored, 0, count);
-        qsizetype skippedSoFar = 0;
-        QStringList unassigned;
-        const qsizetype known = std::min<qsizetype>(response.ignoredCodes.size(), count);
-        for (qsizetype i = 0; i < known; ++i) {
-            if (response.ignoredCodes.at(i) != 0) {
-                skippedIds.push_back(submittedIds.at(i));
+        const std::size_t targetSkipped = static_cast<std::size_t>(
+            std::clamp<std::ptrdiff_t>(response.ignored, 0, static_cast<std::ptrdiff_t>(count)));
+        std::size_t skippedSoFar = 0;
+        std::vector<std::string> unassigned;
+        const std::size_t known = std::min(response.ignoredCodes.size(), count);
+        for (std::size_t i = 0; i < known; ++i) {
+            if (response.ignoredCodes[i] != 0) {
+                skippedIds.push_back(submittedIds[i]);
                 ++skippedSoFar;
             } else {
-                acceptedIds.push_back(submittedIds.at(i));
+                acceptedIds.push_back(submittedIds[i]);
             }
         }
-        for (qsizetype i = known; i < count; ++i) {
-            unassigned.push_back(submittedIds.at(i));
+        for (std::size_t i = known; i < count; ++i) {
+            unassigned.push_back(submittedIds[i]);
         }
-        const qsizetype remainingToSkip = std::max<qsizetype>(0, targetSkipped - skippedSoFar);
-        const qsizetype takeAccepted = std::max<qsizetype>(0, unassigned.size() - remainingToSkip);
-        for (qsizetype i = 0; i < unassigned.size(); ++i) {
+        const std::size_t remainingToSkip = targetSkipped > skippedSoFar ? (targetSkipped - skippedSoFar) : 0;
+        const std::size_t takeAccepted = unassigned.size() > remainingToSkip
+            ? (unassigned.size() - remainingToSkip) : 0;
+        for (std::size_t i = 0; i < unassigned.size(); ++i) {
             if (i < takeAccepted) {
-                acceptedIds.push_back(unassigned.at(i));
+                acceptedIds.push_back(unassigned[i]);
             } else {
-                skippedIds.push_back(unassigned.at(i));
+                skippedIds.push_back(unassigned[i]);
             }
         }
         return;
     }
-    for (qsizetype i = 0; i < count; ++i) {
-        if (i < response.ignoredCodes.size() && response.ignoredCodes.at(i) != 0) {
-            skippedIds.push_back(submittedIds.at(i));
+    for (std::size_t i = 0; i < count; ++i) {
+        if (i < response.ignoredCodes.size() && response.ignoredCodes[i] != 0) {
+            skippedIds.push_back(submittedIds[i]);
         } else {
-            acceptedIds.push_back(submittedIds.at(i));
+            acceptedIds.push_back(submittedIds[i]);
         }
     }
 }
 
-qint64 currentWallSecs() noexcept
+std::int64_t currentWallSecs() noexcept
 {
     return std::chrono::duration_cast<std::chrono::seconds>(
                std::chrono::system_clock::now().time_since_epoch())
@@ -161,7 +165,7 @@ void LastFmScrobbler::post(muzaiten::native::EventLoop::Task fn)
     muzaiten::native::postGuarded(*m_loop, m_alive.token(), std::move(fn));
 }
 
-QString LastFmScrobbler::RouteKey::digest() const
+std::string LastFmScrobbler::RouteKey::digest() const
 {
     muzaiten::native::Sha256Hasher hash;
     const auto feed = [&hash](std::string_view bytes) {
@@ -171,21 +175,17 @@ QString LastFmScrobbler::RouteKey::digest() const
         hash.update(bytes);
         hash.update(";");
     };
-    const auto feedQ = [&feed](const QString &value) {
-        const QByteArray utf8 = value.toUtf8();
-        feed(std::string_view(utf8.constData(), static_cast<size_t>(utf8.size())));
-    };
     feed("muzaiten.scrobble.route.v1");
     feed("lastfm");
-    feedQ(apiEndpoint);
-    feedQ(apiKey);
-    feedQ(sharedSecret);
-    feedQ(sessionKey);
-    feedQ(historyPath);
+    feed(apiEndpoint);
+    feed(apiKey);
+    feed(sharedSecret);
+    feed(sessionKey);
+    feed(historyPath);
     feed(deliveryPath.file.path());
-    feedQ(deliveryPath.generation);
+    feed(deliveryPath.generation);
     feed(deliveryPath.legacyBridge ? "1" : "0");
-    return QString::fromStdString(hash.finalizeHex());
+    return hash.finalizeHex();
 }
 
 LastFmScrobbler::RouteKey LastFmScrobbler::currentRoute() const
@@ -193,8 +193,8 @@ LastFmScrobbler::RouteKey LastFmScrobbler::currentRoute() const
     return {m_apiEndpoint, m_apiKey, m_sharedSecret, m_sessionKey, m_historyPath, m_deliveryPath};
 }
 
-bool LastFmScrobbler::matchesPausedRoute(const QString &trimmedKey, const QString &trimmedSecret,
-                                         const QString &trimmedSession, const StoreFile &history,
+bool LastFmScrobbler::matchesPausedRoute(const std::string &trimmedKey, const std::string &trimmedSecret,
+                                         const std::string &trimmedSession, const StoreFile &history,
                                          const ScrobbleDeliveryPath &delivery) const
 {
     if (!m_inFlightScrobble) {
@@ -204,9 +204,9 @@ bool LastFmScrobbler::matchesPausedRoute(const QString &trimmedKey, const QStrin
     return route.apiEndpoint == m_apiEndpoint
         && route.historyPath == history.path()
         && route.deliveryPath == delivery
-        && (trimmedKey.isEmpty() || route.apiKey == trimmedKey)
-        && (trimmedSecret.isEmpty() || route.sharedSecret == trimmedSecret)
-        && (trimmedSession.isEmpty() || route.sessionKey == trimmedSession);
+        && (trimmedKey.empty() || route.apiKey == trimmedKey)
+        && (trimmedSecret.empty() || route.sharedSecret == trimmedSecret)
+        && (trimmedSession.empty() || route.sessionKey == trimmedSession);
 }
 
 void LastFmScrobbler::setSessionPermit(ScrobblePermit permit)
@@ -270,7 +270,7 @@ void LastFmScrobbler::retainUnpersistedAck(const std::shared_ptr<InFlightScrobbl
     if (!m_pendingAckRetryTimer.isActive()) {
         m_pendingAckRetryTimer.start();
     }
-    submissionFailed(QStringLiteral("Could not save scrobble delivery"));
+    submissionFailed("Could not save scrobble delivery");
 }
 
 void LastFmScrobbler::retryPendingAckPersistence()
@@ -310,7 +310,7 @@ bool LastFmScrobbler::settlePersistedAck()
     }
     const auto loaded = m_history.loadPendingAck(ListenHistoryStore::LastFm);
     if (!loaded) {
-        submissionFailed(QStringLiteral("Could not save scrobble delivery"));
+        submissionFailed("Could not save scrobble delivery");
         return false;
     }
     if (!*loaded) {
@@ -318,13 +318,13 @@ bool LastFmScrobbler::settlePersistedAck()
     }
     const auto currentEpoch = m_history.queueEpoch(ListenHistoryStore::LastFm);
     if (!currentEpoch) {
-        submissionFailed(QStringLiteral("Could not save scrobble delivery"));
+        submissionFailed("Could not save scrobble delivery");
         return false;
     }
     ScrobblePendingAck ack = **loaded;
     if (ack.isEmpty() || ack.routeDigest != currentRoute().digest() || ack.queueEpoch != *currentEpoch) {
         if (!m_history.clearPendingAck(ListenHistoryStore::LastFm)) {
-            submissionFailed(QStringLiteral("Could not save scrobble delivery"));
+            submissionFailed("Could not save scrobble delivery");
             return false;
         }
         return true;
@@ -333,14 +333,14 @@ bool LastFmScrobbler::settlePersistedAck()
         return false;
     }
     bool staleEpoch = false;
-    auto settlePart = [&](QStringList &remaining, int &settledTotal) -> bool {
-        if (remaining.isEmpty()) {
+    auto settlePart = [&](std::vector<std::string> &remaining, int &settledTotal) -> bool {
+        if (remaining.empty()) {
             return true;
         }
         int settledNow = 0;
-        QStringList unsettled = remaining;
+        std::vector<std::string> unsettled = remaining;
         if (!m_history.ensureOpen()) {
-            submissionFailed(QStringLiteral("Could not save scrobble delivery"));
+            submissionFailed("Could not save scrobble delivery");
             return false;
         }
         const DeliverySettlement outcome = m_history.settleDelivered(
@@ -376,7 +376,7 @@ bool LastFmScrobbler::settlePersistedAck()
                     m_pendingAckRetryTimer.start();
                 }
             }
-            submissionFailed(QStringLiteral("Could not save scrobble delivery"));
+            submissionFailed("Could not save scrobble delivery");
             return false;
         }
         settledTotal += settledNow;
@@ -387,7 +387,7 @@ bool LastFmScrobbler::settlePersistedAck()
         || !settlePart(ack.skippedIds, ack.settledSkippedCount)) {
         if (staleEpoch) {
             if (!m_history.clearPendingAck(ListenHistoryStore::LastFm)) {
-                submissionFailed(QStringLiteral("Could not save scrobble delivery"));
+                submissionFailed("Could not save scrobble delivery");
                 return false;
             }
             return canUpload();
@@ -397,26 +397,26 @@ bool LastFmScrobbler::settlePersistedAck()
     const int totalAccepted = ack.settledAcceptedCount;
     const int totalSkipped = ack.settledSkippedCount;
     if (!m_history.clearPendingAck(ListenHistoryStore::LastFm)) {
-        submissionFailed(QStringLiteral("Could not save scrobble delivery"));
+        submissionFailed("Could not save scrobble delivery");
         return false;
     }
     if (totalAccepted > 0 || totalSkipped > 0) {
         backlogProcessed(totalAccepted, totalSkipped,
-                              m_history.pendingCount(ListenHistoryStore::LastFm));
+                         m_history.pendingCount(ListenHistoryStore::LastFm));
     }
     return canUpload();
 }
 
 void LastFmScrobbler::applyConfiguration(ScrobblePermit permit, bool enabled, bool uploadAllowed,
-                                         const QString &apiKey, const QString &sharedSecret,
-                                         const QString &sessionKey, const StoreFile &history,
+                                         const std::string &apiKey, const std::string &sharedSecret,
+                                         const std::string &sessionKey, const StoreFile &history,
                                          const ScrobbleDeliveryPath &delivery, bool updatePermit,
                                          bool preserveSameRouteInFlight, bool credentialPending)
 {
-    const QString trimmedKey = apiKey.trimmed();
-    const QString trimmedSecret = sharedSecret.trimmed();
-    const QString trimmedSession = sessionKey.trimmed();
-    const QString historyStr = QString::fromStdString(history.path());
+    const std::string trimmedKey = muzaiten::native::trimUnicode(apiKey);
+    const std::string trimmedSecret = muzaiten::native::trimUnicode(sharedSecret);
+    const std::string trimmedSession = muzaiten::native::trimUnicode(sessionKey);
+    const std::string &historyStr = history.path();
     const RouteKey newRoute{m_apiEndpoint, trimmedKey, trimmedSecret, trimmedSession, historyStr, delivery};
     const ScrobblePermit effectivePermit = updatePermit ? permit : m_sessionPermit;
     const bool activeConfig = enabled && uploadAllowed && !credentialPending
@@ -495,8 +495,8 @@ void LastFmScrobbler::applyConfiguration(ScrobblePermit permit, bool enabled, bo
 }
 
 void LastFmScrobbler::configureWithPermit(ScrobblePermit permit, bool enabled, bool uploadAllowed,
-                                          const QString &apiKey, const QString &sharedSecret,
-                                          const QString &sessionKey, const StoreFile &history,
+                                          const std::string &apiKey, const std::string &sharedSecret,
+                                          const std::string &sessionKey, const StoreFile &history,
                                           const ScrobbleDeliveryPath &delivery, bool preserveSameRouteInFlight,
                                           bool credentialPending)
 {
@@ -504,7 +504,7 @@ void LastFmScrobbler::configureWithPermit(ScrobblePermit permit, bool enabled, b
                        history, delivery, /*updatePermit=*/true, preserveSameRouteInFlight, credentialPending);
 }
 
-void LastFmScrobbler::setApiEndpoint(QString endpoint)
+void LastFmScrobbler::setApiEndpoint(std::string endpoint)
 {
     if (m_apiEndpoint != endpoint) {
         m_inFlightScrobble.reset();
@@ -513,7 +513,9 @@ void LastFmScrobbler::setApiEndpoint(QString endpoint)
     m_apiEndpoint = std::move(endpoint);
 }
 
-void LastFmScrobbler::configure(bool enabled, bool uploadAllowed, const QString &apiKey, const QString &sharedSecret, const QString &sessionKey, const StoreFile &history, const ScrobbleDeliveryPath &delivery)
+void LastFmScrobbler::configure(bool enabled, bool uploadAllowed, const std::string &apiKey,
+                                const std::string &sharedSecret, const std::string &sessionKey,
+                                const StoreFile &history, const ScrobbleDeliveryPath &delivery)
 {
     applyConfiguration(m_sessionPermit, enabled, uploadAllowed, apiKey, sharedSecret, sessionKey,
                        history, delivery, /*updatePermit=*/false, /*preserveSameRouteInFlight=*/true,
@@ -528,9 +530,9 @@ void LastFmScrobbler::trackStarted(const Track &track)
     submitNowPlayingForTrackStart(track);
 }
 
-void LastFmScrobbler::resumeTrack(const Track &track, qint64 elapsedMs, bool playing)
+void LastFmScrobbler::resumeTrack(const Track &track, std::int64_t elapsedMs, bool playing)
 {
-    Q_UNUSED(elapsedMs);
+    (void)elapsedMs;
     adoptCurrentTrack(track, playing);
 }
 
@@ -565,20 +567,21 @@ void LastFmScrobbler::resendNowPlaying()
     }
     // Rate-limit to avoid flooding Last.fm when the user rapidly toggles
     // play/pause or the offline switch.
-    const qint64 now = currentWallSecs();
+    const std::int64_t now = currentWallSecs();
     if (now - m_lastNowPlayingSecs >= kNowPlayingResubmitMinSecs) {
         submitNowPlaying(m_currentTrack);
     }
 }
 
-void LastFmScrobbler::startAuthentication(const QString &apiKey, const QString &sharedSecret, quint64 attempt)
+void LastFmScrobbler::startAuthentication(const std::string &apiKey, const std::string &sharedSecret,
+                                          std::uint64_t attempt)
 {
     cancelAuthentication();
     m_authAttempt = attempt;
-    const QString trimmedApiKey = apiKey.trimmed();
-    const QString trimmedSecret = sharedSecret.trimmed();
-    if (trimmedApiKey.isEmpty() || trimmedSecret.isEmpty()) {
-        authenticationFailed(m_authAttempt, QStringLiteral("Last.fm API key and shared secret are required."));
+    const std::string trimmedApiKey = muzaiten::native::trimUnicode(apiKey);
+    const std::string trimmedSecret = muzaiten::native::trimUnicode(sharedSecret);
+    if (trimmedApiKey.empty() || trimmedSecret.empty()) {
+        authenticationFailed(m_authAttempt, "Last.fm API key and shared secret are required.");
         return;
     }
 
@@ -590,9 +593,9 @@ void LastFmScrobbler::startAuthentication(const QString &apiKey, const QString &
     m_pendingAuthSecret = trimmedSecret;
 
     LastFmApi::Params params;
-    LastFmApi::addParam(params, QStringLiteral("method"), QStringLiteral("auth.getToken"));
-    LastFmApi::addParam(params, QStringLiteral("api_key"), m_pendingAuthApiKey);
-    postParams(params, RequestKind::AuthToken);
+    LastFmApi::addParam(params, "method", "auth.getToken");
+    LastFmApi::addParam(params, "api_key", m_pendingAuthApiKey);
+    postParams(std::move(params), RequestKind::AuthToken);
 }
 
 void LastFmScrobbler::cancelAuthentication()
@@ -606,22 +609,22 @@ void LastFmScrobbler::cancelAuthentication()
 
 void LastFmScrobbler::pollAuthSession()
 {
-    if (m_authRequestInFlight || m_pendingAuthToken.isEmpty()) {
+    if (m_authRequestInFlight || m_pendingAuthToken.empty()) {
         return;
     }
     if (m_authPollAttempts >= maxAuthPollAttempts) {
         cancelAuthentication();
-        authenticationFailed(m_authAttempt, QStringLiteral("Timed out waiting for Last.fm authorization. Try logging in again."));
+        authenticationFailed(m_authAttempt, "Timed out waiting for Last.fm authorization. Try logging in again.");
         return;
     }
 
     ++m_authPollAttempts;
     m_authRequestInFlight = true;
     LastFmApi::Params params;
-    LastFmApi::addParam(params, QStringLiteral("method"), QStringLiteral("auth.getSession"));
-    LastFmApi::addParam(params, QStringLiteral("api_key"), m_pendingAuthApiKey);
-    LastFmApi::addParam(params, QStringLiteral("token"), m_pendingAuthToken);
-    postParams(params, RequestKind::AuthSession);
+    LastFmApi::addParam(params, "method", "auth.getSession");
+    LastFmApi::addParam(params, "api_key", m_pendingAuthApiKey);
+    LastFmApi::addParam(params, "token", m_pendingAuthToken);
+    postParams(std::move(params), RequestKind::AuthSession);
 }
 
 void LastFmScrobbler::uploadBacklog()
@@ -643,24 +646,24 @@ void LastFmScrobbler::uploadBacklog()
         return;
     }
 
-    QList<LastFmApi::Scrobble> batch;
-    QStringList submittedIds;
+    std::vector<LastFmApi::Scrobble> batch;
+    std::vector<std::string> submittedIds;
     ScrobbleQueueEpoch submittedEpoch;
     int staleRetries = 0;
-    while (batch.isEmpty()) {
+    while (batch.empty()) {
         if (!canUpload()) {
             return;
         }
         const auto batchRead = m_history.readUnsentBatch(ListenHistoryStore::LastFm, maxScrobblesPerBatch);
-        if (!batchRead || batchRead->rows.isEmpty() || !canUpload()) {
+        if (!batchRead || batchRead->rows.empty() || !canUpload()) {
             return;
         }
         submittedEpoch = batchRead->epoch;
-        const QList<ScrobbleDeliveryStore::Listen> &rows = batchRead->rows;
+        const auto &rows = batchRead->rows;
         // Rows the service can never accept (no artist/title, or tracks under
         // the 30s scrobble minimum) are marked sent up front; left unsent at
         // the head of the queue they would block every valid listen forever.
-        QStringList skippedIds;
+        std::vector<std::string> skippedIds;
         for (const ScrobbleDeliveryStore::Listen &row : rows) {
             if (!LastFmApi::hasMinimumMetadata(row.track) || LastFmApi::isKnownTooShortToScrobble(row.track)) {
                 skippedIds.push_back(row.id);
@@ -669,7 +672,7 @@ void LastFmScrobbler::uploadBacklog()
             batch.push_back(LastFmApi::scrobbleFromTrack(row.track, row.listenedAtSecs));
             submittedIds.push_back(row.id);
         }
-        if (!skippedIds.isEmpty()) {
+        if (!skippedIds.empty()) {
             int skippedSettled = 0;
             const auto skippedOutcome = m_history.settleDelivered(
                 ListenHistoryStore::LastFm, skippedIds, &skippedSettled, nullptr, submittedEpoch);
@@ -689,7 +692,7 @@ void LastFmScrobbler::uploadBacklog()
         if (!canUpload()) {
             return;
         }
-        if (!batch.isEmpty()) {
+        if (!batch.empty()) {
             const auto latestEpoch = m_history.queueEpoch(ListenHistoryStore::LastFm);
             if (!latestEpoch) {
                 return;
@@ -701,7 +704,7 @@ void LastFmScrobbler::uploadBacklog()
                 continue;
             }
         }
-        if (skippedIds.isEmpty() && batch.isEmpty()) {
+        if (skippedIds.empty() && batch.empty()) {
             return;
         }
     }
@@ -710,13 +713,13 @@ void LastFmScrobbler::uploadBacklog()
     }
 
     LastFmApi::Params params;
-    LastFmApi::addParam(params, QStringLiteral("method"), QStringLiteral("track.scrobble"));
-    LastFmApi::addParam(params, QStringLiteral("api_key"), m_apiKey);
-    LastFmApi::addParam(params, QStringLiteral("sk"), m_sessionKey);
-    for (int index = 0; index < batch.size(); ++index) {
-        LastFmApi::addScrobbleParams(params, batch.at(index), index);
+    LastFmApi::addParam(params, "method", "track.scrobble");
+    LastFmApi::addParam(params, "api_key", m_apiKey);
+    LastFmApi::addParam(params, "sk", m_sessionKey);
+    for (std::size_t index = 0; index < batch.size(); ++index) {
+        LastFmApi::addScrobbleParams(params, batch[index], static_cast<int>(index));
     }
-    postParams(params, RequestKind::Scrobble, submittedIds, submittedEpoch);
+    postParams(std::move(params), RequestKind::Scrobble, submittedIds, submittedEpoch);
 }
 
 void LastFmScrobbler::submitNowPlaying(const Track &track)
@@ -726,7 +729,7 @@ void LastFmScrobbler::submitNowPlaying(const Track &track)
     }
     if (!LastFmApi::hasMinimumMetadata(track)) {
         muzaiten::native::logWarn("muzaiten.lastfm",
-            "cannot submit Last.fm now-playing without tagged title and artist " + track.path.toStdString());
+            "cannot submit Last.fm now-playing without tagged title and artist " + track.path);
         return;
     }
     if (LastFmApi::isKnownTooShortToScrobble(track)) {
@@ -734,11 +737,11 @@ void LastFmScrobbler::submitNowPlaying(const Track &track)
     }
 
     LastFmApi::Params params;
-    LastFmApi::addParam(params, QStringLiteral("method"), QStringLiteral("track.updateNowPlaying"));
-    LastFmApi::addParam(params, QStringLiteral("api_key"), m_apiKey);
-    LastFmApi::addParam(params, QStringLiteral("sk"), m_sessionKey);
+    LastFmApi::addParam(params, "method", "track.updateNowPlaying");
+    LastFmApi::addParam(params, "api_key", m_apiKey);
+    LastFmApi::addParam(params, "sk", m_sessionKey);
     addCommonTrackParams(params, LastFmApi::scrobbleFromTrack(track, 0));
-    if (postParams(params, RequestKind::NowPlaying)) {
+    if (postParams(std::move(params), RequestKind::NowPlaying)) {
         m_lastNowPlayingSecs = currentWallSecs();
         m_announcedNowPlayingPath = track.path;
     }
@@ -746,7 +749,7 @@ void LastFmScrobbler::submitNowPlaying(const Track &track)
 
 void LastFmScrobbler::submitNowPlayingForTrackStart(const Track &track)
 {
-    const qint64 now = currentWallSecs();
+    const std::int64_t now = currentWallSecs();
     if (m_lastNowPlayingSecs == 0 || now - m_lastNowPlayingSecs >= kTrackStartNowPlayingMinSecs) {
         m_hasPendingTrackStartNowPlaying = false;
         m_trackStartNowPlayingTimer.stop();
@@ -756,7 +759,8 @@ void LastFmScrobbler::submitNowPlayingForTrackStart(const Track &track)
 
     m_pendingTrackStartNowPlaying = track;
     m_hasPendingTrackStartNowPlaying = true;
-    const qint64 delayMs = std::max<qint64>(1, (kTrackStartNowPlayingMinSecs - (now - m_lastNowPlayingSecs)) * 1000);
+    const std::int64_t delayMs = std::max<std::int64_t>(
+        1, (kTrackStartNowPlayingMinSecs - (now - m_lastNowPlayingSecs)) * 1000);
     m_trackStartNowPlayingTimer.start(static_cast<int>(delayMs));
 }
 
@@ -775,28 +779,29 @@ void LastFmScrobbler::submitPendingTrackStartNowPlaying()
     submitNowPlaying(track);
 }
 
-bool LastFmScrobbler::postParams(LastFmApi::Params params, RequestKind kind, const QStringList &submittedIds,
+bool LastFmScrobbler::postParams(LastFmApi::Params params, RequestKind kind,
+                                 const std::vector<std::string> &submittedIds,
                                  ScrobbleQueueEpoch submittedEpoch)
 {
     const bool auth = kind == RequestKind::AuthToken || kind == RequestKind::AuthSession;
-    const QString secret = auth ? m_pendingAuthSecret : m_sharedSecret;
-    LastFmApi::addParam(params, QStringLiteral("api_sig"), LastFmApi::signature(params, secret));
+    const std::string &secret = auth ? m_pendingAuthSecret : m_sharedSecret;
+    LastFmApi::addParam(params, "api_sig", LastFmApi::signature(params, secret));
 
-    const QByteArray requestBody = LastFmApi::formBody(params);
+    const std::string requestBody = LastFmApi::formBody(params);
     muzaiten::native::HttpRequest request;
     request.method = "POST";
-    request.url = m_apiEndpoint.toStdString();
+    request.url = m_apiEndpoint;
     request.timeout = std::chrono::milliseconds(30000);
     request.redirectPolicy = muzaiten::native::RedirectPolicy::SameOrigin;
     request.headers.push_back({"Content-Type", "application/x-www-form-urlencoded; charset=UTF-8"});
     request.headers.push_back({"Accept", "application/xml"});
-    if (!requestBody.isEmpty()) {
-        const auto *bytes = reinterpret_cast<const uint8_t *>(requestBody.constData());
+    if (!requestBody.empty()) {
+        const auto *bytes = reinterpret_cast<const uint8_t *>(requestBody.data());
         request.body.assign(bytes, bytes + requestBody.size());
     }
 
     const ScrobblePermit permit = m_sessionPermit;
-    const quint64 generation = m_authGeneration;
+    const std::uint64_t generation = m_authGeneration;
     std::shared_ptr<InFlightScrobble> inFlight;
 
     auto dispatch = [&](muzaiten::native::HttpRequest req) -> muzaiten::native::HttpClient::RequestId {
@@ -813,17 +818,16 @@ bool LastFmScrobbler::postParams(LastFmApi::Params params, RequestKind kind, con
                             }
                             inFlight->requestId = 0;
                             const int status = httpResp.statusCode;
-                            const QByteArray body = httpResp.body.empty()
-                                ? QByteArray()
-                                : QByteArray(reinterpret_cast<const char *>(httpResp.body.data()),
-                                             static_cast<qsizetype>(httpResp.body.size()));
+                            const std::string_view body = httpResp.body.empty()
+                                ? std::string_view{}
+                                : std::string_view(reinterpret_cast<const char *>(httpResp.body.data()),
+                                                   httpResp.body.size());
                             const LastFmApi::Response response = LastFmApi::parseXml(body);
-                            const QString errorString = httpResp.timedOut
-                                ? QStringLiteral("timeout")
-                                : QString::number(httpResp.curlErrorCode);
-                            const QString statusText = status > 0 ? QString::number(status) : QStringLiteral("network");
-                            const QString transportMessage = QStringLiteral("Last.fm request failed (%1): %2")
-                                                                 .arg(statusText, errorString);
+                            const std::string errorString = httpResp.timedOut
+                                ? std::string("timeout")
+                                : std::to_string(httpResp.curlErrorCode);
+                            const std::string statusText = status > 0 ? std::to_string(status) : std::string("network");
+                            const std::string transportMessage = "Last.fm request failed (" + statusText + "): " + errorString;
                             const bool networkError = (!httpResp.ok()) && !response.parsed;
                             m_scrobbleSubmissionInFlight = false;
                             CompletedScrobbleOutcome outcome;
@@ -892,19 +896,19 @@ bool LastFmScrobbler::postParams(LastFmApi::Params params, RequestKind kind, con
 }
 
 void LastFmScrobbler::handleRequestFinished(const muzaiten::native::HttpResponse &httpResponse,
-                                            RequestKind kind, const QStringList &submittedIds)
+                                            RequestKind kind, const std::vector<std::string> &submittedIds)
 {
     const int status = httpResponse.statusCode;
-    const QByteArray body = httpResponse.body.empty()
-        ? QByteArray()
-        : QByteArray(reinterpret_cast<const char *>(httpResponse.body.data()),
-                     static_cast<qsizetype>(httpResponse.body.size()));
+    const std::string_view body = httpResponse.body.empty()
+        ? std::string_view{}
+        : std::string_view(reinterpret_cast<const char *>(httpResponse.body.data()),
+                           httpResponse.body.size());
     const LastFmApi::Response response = LastFmApi::parseXml(body);
-    const QString errorString = httpResponse.timedOut
-        ? QStringLiteral("timeout")
-        : QString::number(httpResponse.curlErrorCode);
-    const QString statusText = status > 0 ? QString::number(status) : QStringLiteral("network");
-    const QString transportMessage = QStringLiteral("Last.fm request failed (%1): %2").arg(statusText, errorString);
+    const std::string errorString = httpResponse.timedOut
+        ? std::string("timeout")
+        : std::to_string(httpResponse.curlErrorCode);
+    const std::string statusText = status > 0 ? std::to_string(status) : std::string("network");
+    const std::string transportMessage = "Last.fm request failed (" + statusText + "): " + errorString;
     const bool networkError = (!httpResponse.ok()) && !response.parsed;
 
     if (kind == RequestKind::Scrobble) {
@@ -929,20 +933,16 @@ void LastFmScrobbler::handleRequestFinished(const muzaiten::native::HttpResponse
 
 void LastFmScrobbler::handleAuthTokenResponse(const LastFmApi::Response &response)
 {
-    if (!response.parsed || !response.ok || response.token.isEmpty()) {
-        authenticationFailed(m_authAttempt, responseErrorText(response, QStringLiteral("Last.fm could not create an authentication token.")));
+    if (!response.parsed || !response.ok || response.token.empty()) {
+        authenticationFailed(m_authAttempt, responseErrorText(response, "Last.fm could not create an authentication token."));
         return;
     }
 
     m_pendingAuthToken = response.token;
-    const QByteArray apiKeyUtf8 = m_pendingAuthApiKey.toUtf8();
-    const QByteArray tokenUtf8 = m_pendingAuthToken.toUtf8();
     const std::string authUrl = std::string(authRootUrl)
-        + "?api_key=" + muzaiten::native::urlEncodeComponent(
-            std::string_view(apiKeyUtf8.constData(), static_cast<size_t>(apiKeyUtf8.size())))
-        + "&token=" + muzaiten::native::urlEncodeComponent(
-            std::string_view(tokenUtf8.constData(), static_cast<size_t>(tokenUtf8.size())));
-    authenticationUrlReady(m_authAttempt, QString::fromStdString(authUrl));
+        + "?api_key=" + muzaiten::native::urlEncodeComponent(m_pendingAuthApiKey)
+        + "&token=" + muzaiten::native::urlEncodeComponent(m_pendingAuthToken);
+    authenticationUrlReady(m_authAttempt, authUrl);
 
     // Poll auth.getSession until the user authorizes in the browser, so the
     // session is picked up automatically with no further interaction.
@@ -954,9 +954,10 @@ void LastFmScrobbler::handleAuthSessionResponse(const LastFmApi::Response &respo
 {
     m_authRequestInFlight = false;
 
-    if (response.parsed && response.ok && !response.sessionKey.isEmpty()) {
-        const QString sessionName = response.sessionName.contains(response.sessionKey) ? QString() : response.sessionName;
-        const QString sessionKey = response.sessionKey;
+    if (response.parsed && response.ok && !response.sessionKey.empty()) {
+        const std::string sessionName = (response.sessionName.find(response.sessionKey) != std::string::npos)
+            ? std::string() : response.sessionName;
+        const std::string sessionKey = response.sessionKey;
         cancelAuthentication();
         authenticationSucceeded(m_authAttempt, sessionName, sessionKey);
         return;
@@ -971,19 +972,19 @@ void LastFmScrobbler::handleAuthSessionResponse(const LastFmApi::Response &respo
     // An expired token or any other hard failure ends the attempt.
     if (response.parsed && !response.ok && response.errorCode == errorTokenExpired) {
         cancelAuthentication();
-        authenticationFailed(m_authAttempt, QStringLiteral("Last.fm authorization expired before it completed. Try logging in again."));
+        authenticationFailed(m_authAttempt, "Last.fm authorization expired before it completed. Try logging in again.");
         return;
     }
     if (response.parsed && !response.ok) {
         cancelAuthentication();
-        authenticationFailed(m_authAttempt, responseErrorText(response, QStringLiteral("Last.fm authentication did not complete.")));
+        authenticationFailed(m_authAttempt, responseErrorText(response, "Last.fm authentication did not complete."));
         return;
     }
 
     // Unparsed/network errors are transient; let the poll timer try again.
 }
 
-void LastFmScrobbler::handleNowPlayingResponse(const LastFmApi::Response &response, const QString &transportMessage)
+void LastFmScrobbler::handleNowPlayingResponse(const LastFmApi::Response &response, const std::string &transportMessage)
 {
     if (response.parsed && response.ok) {
         return;
@@ -991,7 +992,7 @@ void LastFmScrobbler::handleNowPlayingResponse(const LastFmApi::Response &respon
 
     const LastFmApi::FailureAction action = LastFmApi::scrobbleFailureAction(response, !response.parsed);
     if (action == LastFmApi::FailureAction::Reauthenticate) {
-        disableScrobbling(QStringLiteral("Last.fm session was rejected. Re-authenticate Last.fm scrobbling."));
+        disableScrobbling("Last.fm session was rejected. Re-authenticate Last.fm scrobbling.");
         return;
     }
     if (action == LastFmApi::FailureAction::Disable) {
@@ -999,8 +1000,8 @@ void LastFmScrobbler::handleNowPlayingResponse(const LastFmApi::Response &respon
         return;
     }
 
-    const QString message = responseErrorText(response, transportMessage);
-    muzaiten::native::logWarn("muzaiten.lastfm", message.toStdString());
+    const std::string message = responseErrorText(response, transportMessage);
+    muzaiten::native::logWarn("muzaiten.lastfm", message);
     submissionFailed(message);
 }
 
@@ -1012,18 +1013,18 @@ void LastFmScrobbler::settleCompletedScrobble()
     }
     auto &outcome = *inFlight->completed;
     if (outcome.response.parsed && outcome.response.ok) {
-        const bool hasWork = !outcome.remainingAcceptedIds.isEmpty()
-            || !outcome.remainingSkippedIds.isEmpty()
+        const bool hasWork = !outcome.remainingAcceptedIds.empty()
+            || !outcome.remainingSkippedIds.empty()
             || outcome.settledAcceptedCount > 0
             || outcome.settledSkippedCount > 0;
         if (hasWork) {
             bool staleEpoch = false;
-            auto settlePart = [&](QStringList &remaining, int &settledTotal) -> bool {
-                if (remaining.isEmpty()) {
+            auto settlePart = [&](std::vector<std::string> &remaining, int &settledTotal) -> bool {
+                if (remaining.empty()) {
                     return true;
                 }
                 int settledNow = 0;
-                QStringList unsettled = remaining;
+                std::vector<std::string> unsettled = remaining;
                 if (!m_history.ensureOpen()) {
                     const PendingAckWriteResult saved =
                         persistPendingAck(inFlight->route, inFlight->queueEpoch, outcome);
@@ -1035,7 +1036,7 @@ void LastFmScrobbler::settleCompletedScrobble()
                     if (!inFlight->ackPersisted && !m_pendingAckRetryTimer.isActive()) {
                         m_pendingAckRetryTimer.start();
                     }
-                    submissionFailed(QStringLiteral("Could not save scrobble delivery"));
+                    submissionFailed("Could not save scrobble delivery");
                     return false;
                 }
                 const DeliverySettlement settled = m_history.settleDelivered(
@@ -1057,7 +1058,7 @@ void LastFmScrobbler::settleCompletedScrobble()
                     if (!inFlight->ackPersisted && !m_pendingAckRetryTimer.isActive()) {
                         m_pendingAckRetryTimer.start();
                     }
-                    submissionFailed(QStringLiteral("Could not save scrobble delivery"));
+                    submissionFailed("Could not save scrobble delivery");
                     return false;
                 }
                 settledTotal += settledNow;
@@ -1079,7 +1080,7 @@ void LastFmScrobbler::settleCompletedScrobble()
             const int totalSkipped = outcome.settledSkippedCount;
             m_pendingAckRetryTimer.stop();
             if (!clearDurablePendingAck()) {
-                submissionFailed(QStringLiteral("Could not save scrobble delivery"));
+                submissionFailed("Could not save scrobble delivery");
                 return;
             }
             if (m_inFlightScrobble == inFlight) {
@@ -1087,12 +1088,12 @@ void LastFmScrobbler::settleCompletedScrobble()
             }
             if (totalAccepted > 0 || totalSkipped > 0) {
                 backlogProcessed(totalAccepted, totalSkipped,
-                                      m_history.pendingCount(ListenHistoryStore::LastFm));
+                                 m_history.pendingCount(ListenHistoryStore::LastFm));
             }
         } else {
             m_pendingAckRetryTimer.stop();
             if (!clearDurablePendingAck()) {
-                submissionFailed(QStringLiteral("Could not save scrobble delivery"));
+                submissionFailed("Could not save scrobble delivery");
                 return;
             }
             if (m_inFlightScrobble == inFlight) {
@@ -1105,19 +1106,19 @@ void LastFmScrobbler::settleCompletedScrobble()
     }
 
     const LastFmApi::FailureAction action = LastFmApi::scrobbleFailureAction(outcome.response, outcome.networkError);
-    const QString message = responseErrorText(outcome.response, outcome.transportMessage);
-    muzaiten::native::logWarn("muzaiten.lastfm", message.toStdString());
+    const std::string message = responseErrorText(outcome.response, outcome.transportMessage);
+    muzaiten::native::logWarn("muzaiten.lastfm", message);
 
     if (action == LastFmApi::FailureAction::DropSubmitted) {
-        if (!outcome.submittedIds.isEmpty()) {
-            QStringList remainingIds = outcome.submittedIds;
+        if (!outcome.submittedIds.empty()) {
+            std::vector<std::string> remainingIds = outcome.submittedIds;
             const DeliverySettlement dropped = m_history.ensureOpen()
                 ? m_history.settleDelivered(ListenHistoryStore::LastFm, outcome.submittedIds,
                                             nullptr, &remainingIds, inFlight->queueEpoch)
                 : DeliverySettlement::Failed;
             if (dropped == DeliverySettlement::Failed) {
                 outcome.submittedIds = std::move(remainingIds);
-                submissionFailed(QStringLiteral("Could not save scrobble delivery"));
+                submissionFailed("Could not save scrobble delivery");
                 return;
             }
             outcome.submittedIds.clear();
@@ -1139,7 +1140,7 @@ void LastFmScrobbler::settleCompletedScrobble()
     case LastFmApi::FailureAction::DropSubmitted:
         return;
     case LastFmApi::FailureAction::Reauthenticate:
-        disableScrobbling(QStringLiteral("Last.fm session was rejected. Re-authenticate Last.fm scrobbling."));
+        disableScrobbling("Last.fm session was rejected. Re-authenticate Last.fm scrobbling.");
         return;
     case LastFmApi::FailureAction::Disable:
         disableScrobbling(message);
@@ -1151,28 +1152,28 @@ void LastFmScrobbler::settleCompletedScrobble()
 
 void LastFmScrobbler::handleScrobbleResponse(const LastFmApi::Response &response,
                                              bool networkError,
-                                             const QString &transportMessage,
-                                             const QStringList &submittedIds)
+                                             const std::string &transportMessage,
+                                             const std::vector<std::string> &submittedIds)
 {
     if (response.parsed && response.ok) {
         if (m_history.ensureOpen()) {
-            QStringList acceptedIds;
-            QStringList skippedIds;
+            std::vector<std::string> acceptedIds;
+            std::vector<std::string> skippedIds;
             classifyScrobbleDispositions(submittedIds, response, acceptedIds, skippedIds);
             int acceptedSettled = 0;
             int skippedSettled = 0;
-            if ((!acceptedIds.isEmpty()
+            if ((!acceptedIds.empty()
                  && m_history.settleDelivered(ListenHistoryStore::LastFm, acceptedIds, &acceptedSettled)
                      == DeliverySettlement::Failed)
-                || (!skippedIds.isEmpty()
+                || (!skippedIds.empty()
                     && m_history.settleDelivered(ListenHistoryStore::LastFm, skippedIds, &skippedSettled)
                         == DeliverySettlement::Failed)) {
-                submissionFailed(QStringLiteral("Could not save scrobble delivery"));
+                submissionFailed("Could not save scrobble delivery");
                 return;
             }
             if (acceptedSettled > 0 || skippedSettled > 0) {
                 backlogProcessed(acceptedSettled, skippedSettled,
-                                      m_history.pendingCount(ListenHistoryStore::LastFm));
+                                 m_history.pendingCount(ListenHistoryStore::LastFm));
             }
         }
         // Keep draining until the backlog is empty.
@@ -1181,8 +1182,8 @@ void LastFmScrobbler::handleScrobbleResponse(const LastFmApi::Response &response
     }
 
     const LastFmApi::FailureAction action = LastFmApi::scrobbleFailureAction(response, networkError);
-    const QString message = responseErrorText(response, transportMessage);
-    muzaiten::native::logWarn("muzaiten.lastfm", message.toStdString());
+    const std::string message = responseErrorText(response, transportMessage);
+    muzaiten::native::logWarn("muzaiten.lastfm", message);
 
     switch (action) {
     case LastFmApi::FailureAction::RetryLater:
@@ -1196,7 +1197,7 @@ void LastFmScrobbler::handleScrobbleResponse(const LastFmApi::Response &response
         submissionFailed(message);
         return;
     case LastFmApi::FailureAction::Reauthenticate:
-        disableScrobbling(QStringLiteral("Last.fm session was rejected. Re-authenticate Last.fm scrobbling."));
+        disableScrobbling("Last.fm session was rejected. Re-authenticate Last.fm scrobbling.");
         return;
     case LastFmApi::FailureAction::Disable:
         disableScrobbling(message);
@@ -1206,7 +1207,7 @@ void LastFmScrobbler::handleScrobbleResponse(const LastFmApi::Response &response
     }
 }
 
-void LastFmScrobbler::disableScrobbling(const QString &message)
+void LastFmScrobbler::disableScrobbling(const std::string &message)
 {
     m_enabled = false;
     m_retryTimer.stop();
@@ -1220,5 +1221,5 @@ bool LastFmScrobbler::canUpload() const
 
 bool LastFmScrobbler::hasCredentials() const
 {
-    return !m_apiKey.isEmpty() && !m_sharedSecret.isEmpty() && !m_sessionKey.isEmpty();
+    return !m_apiKey.empty() && !m_sharedSecret.empty() && !m_sessionKey.empty();
 }

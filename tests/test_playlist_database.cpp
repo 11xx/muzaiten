@@ -1,5 +1,5 @@
 #include "db/PlaylistDatabase.h"
-#include "db/SqlUtilQt.h"
+#include "TestSqlUtilQt.h"
 
 #include <QFile>
 #include <QFileInfo>
@@ -30,13 +30,13 @@ private slots:
     void appendWaitsForAnotherWriter();
 
 private:
-    static PlaylistItem makeItem(const QString &path, const QString &title,
-                                 const QString &query = {})
+    static PlaylistItem makeItem(const std::string &path, const std::string &title,
+                                 const std::string &query = {})
     {
         PlaylistItem item;
         item.trackPath = path;
         item.titleSnapshot = title;
-        item.artistSnapshot = QStringLiteral("Artist");
+        item.artistSnapshot = "Artist";
         item.query = query;
         return item;
     }
@@ -45,53 +45,53 @@ private:
 void TestPlaylistDatabase::createListRenameDelete()
 {
     QTemporaryDir dir;
-    PlaylistDatabase db(QStringLiteral("pl-test-1"));
-    QVERIFY(db.open(dir.filePath(QStringLiteral("playlists.sqlite"))));
+    PlaylistDatabase db("pl-test-1");
+    QVERIFY(db.open(dir.filePath(QStringLiteral("playlists.sqlite")).toStdString()));
 
-    QVERIFY(db.playlists().isEmpty());
-    const qint64 id = db.createPlaylist(QStringLiteral("Roadtrip"));
+    QVERIFY(db.playlists().empty());
+    const std::int64_t id = db.createPlaylist("Roadtrip");
     QVERIFY(id > 0);
 
-    QVector<Playlist> all = db.playlists();
-    QCOMPARE(all.size(), 1);
-    QCOMPARE(all.first().name, QStringLiteral("Roadtrip"));
-    QCOMPARE(all.first().itemCount, 0);
-    QVERIFY(all.first().createdAt > 0);
+    std::vector<Playlist> all = db.playlists();
+    QCOMPARE(all.size(), std::size_t{1});
+    QCOMPARE(all.front().name, std::string("Roadtrip"));
+    QCOMPARE(all.front().itemCount, 0);
+    QVERIFY(all.front().createdAt > 0);
 
-    QVERIFY(db.renamePlaylist(id, QStringLiteral("Roadtrip 2024")));
-    QCOMPARE(db.playlist(id).name, QStringLiteral("Roadtrip 2024"));
+    QVERIFY(db.renamePlaylist(id, "Roadtrip 2024"));
+    QCOMPARE(db.playlist(id).name, std::string("Roadtrip 2024"));
 
     QVERIFY(db.deletePlaylist(id));
-    QVERIFY(db.playlists().isEmpty());
+    QVERIFY(db.playlists().empty());
 }
 
 void TestPlaylistDatabase::itemOrderingAndRemoval()
 {
     QTemporaryDir dir;
-    PlaylistDatabase db(QStringLiteral("pl-test-2"));
-    QVERIFY(db.open(dir.filePath(QStringLiteral("playlists.sqlite"))));
-    const qint64 id = db.createPlaylist(QStringLiteral("Mix"));
+    PlaylistDatabase db("pl-test-2");
+    QVERIFY(db.open(dir.filePath(QStringLiteral("playlists.sqlite")).toStdString()));
+    const std::int64_t id = db.createPlaylist("Mix");
 
-    const qint64 a = db.addItem(id, makeItem(QStringLiteral("/a.flac"), QStringLiteral("A")));
-    const qint64 b = db.addItem(id, makeItem(QStringLiteral("/b.flac"), QStringLiteral("B")));
-    db.addItem(id, makeItem(QStringLiteral("/c.flac"), QStringLiteral("C")));
+    const std::int64_t a = db.addItem(id, makeItem("/a.flac", "A"));
+    const std::int64_t b = db.addItem(id, makeItem("/b.flac", "B"));
+    db.addItem(id, makeItem("/c.flac", "C"));
     QVERIFY(a > 0 && b > 0);
 
-    QVector<PlaylistItem> items = db.items(id);
-    QCOMPARE(items.size(), 3);
+    std::vector<PlaylistItem> items = db.items(id);
+    QCOMPARE(items.size(), std::size_t{3});
     QCOMPARE(items.at(0).ordinal, 0);
     QCOMPARE(items.at(1).ordinal, 1);
     QCOMPARE(items.at(2).ordinal, 2);
-    QCOMPARE(items.at(0).titleSnapshot, QStringLiteral("A"));
+    QCOMPARE(items.at(0).titleSnapshot, std::string("A"));
     QCOMPARE(db.playlist(id).itemCount, 3); // single-playlist lookup carries the live count
-    QCOMPARE(db.playlists().first().itemCount, 3);
+    QCOMPARE(db.playlists().front().itemCount, 3);
 
     // Removing the middle item compacts ordinals to stay contiguous.
     QVERIFY(db.removeItem(b));
     items = db.items(id);
-    QCOMPARE(items.size(), 2);
-    QCOMPARE(items.at(0).titleSnapshot, QStringLiteral("A"));
-    QCOMPARE(items.at(1).titleSnapshot, QStringLiteral("C"));
+    QCOMPARE(items.size(), std::size_t{2});
+    QCOMPARE(items.at(0).titleSnapshot, std::string("A"));
+    QCOMPARE(items.at(1).titleSnapshot, std::string("C"));
     QCOMPARE(items.at(0).ordinal, 0);
     QCOMPARE(items.at(1).ordinal, 1);
 }
@@ -99,83 +99,82 @@ void TestPlaylistDatabase::itemOrderingAndRemoval()
 void TestPlaylistDatabase::reorderItems()
 {
     QTemporaryDir dir;
-    PlaylistDatabase db(QStringLiteral("pl-test-3"));
-    QVERIFY(db.open(dir.filePath(QStringLiteral("playlists.sqlite"))));
-    const qint64 id = db.createPlaylist(QStringLiteral("Mix"));
-    const qint64 a = db.addItem(id, makeItem(QStringLiteral("/a.flac"), QStringLiteral("A")));
-    const qint64 b = db.addItem(id, makeItem(QStringLiteral("/b.flac"), QStringLiteral("B")));
-    const qint64 c = db.addItem(id, makeItem(QStringLiteral("/c.flac"), QStringLiteral("C")));
+    PlaylistDatabase db("pl-test-3");
+    QVERIFY(db.open(dir.filePath(QStringLiteral("playlists.sqlite")).toStdString()));
+    const std::int64_t id = db.createPlaylist("Mix");
+    const std::int64_t a = db.addItem(id, makeItem("/a.flac", "A"));
+    const std::int64_t b = db.addItem(id, makeItem("/b.flac", "B"));
+    const std::int64_t c = db.addItem(id, makeItem("/c.flac", "C"));
 
     QVERIFY(db.reorderItems(id, {c, a, b}));
-    const QVector<PlaylistItem> items = db.items(id);
-    QCOMPARE(items.at(0).titleSnapshot, QStringLiteral("C"));
-    QCOMPARE(items.at(1).titleSnapshot, QStringLiteral("A"));
-    QCOMPARE(items.at(2).titleSnapshot, QStringLiteral("B"));
+    const std::vector<PlaylistItem> items = db.items(id);
+    QCOMPARE(items.at(0).titleSnapshot, std::string("C"));
+    QCOMPARE(items.at(1).titleSnapshot, std::string("A"));
+    QCOMPARE(items.at(2).titleSnapshot, std::string("B"));
 }
 
 void TestPlaylistDatabase::updateItemFields()
 {
     QTemporaryDir dir;
-    PlaylistDatabase db(QStringLiteral("pl-test-4"));
-    QVERIFY(db.open(dir.filePath(QStringLiteral("playlists.sqlite"))));
-    const qint64 id = db.createPlaylist(QStringLiteral("Mix"));
-    const qint64 a = db.addItem(id, makeItem(QStringLiteral("/a.flac"), QStringLiteral("A"),
-                                             QStringLiteral("orig query")));
+    PlaylistDatabase db("pl-test-4");
+    QVERIFY(db.open(dir.filePath(QStringLiteral("playlists.sqlite")).toStdString()));
+    const std::int64_t id = db.createPlaylist("Mix");
+    const std::int64_t a = db.addItem(id, makeItem("/a.flac", "A", "orig query"));
 
-    PlaylistItem item = db.items(id).first();
+    PlaylistItem item = db.items(id).front();
     QCOMPARE(item.status, PlaylistItemStatus::Matched);
-    QCOMPARE(item.query, QStringLiteral("orig query"));
+    QCOMPARE(item.query, std::string("orig query"));
 
     item.id = a;
     item.playlistId = id;
-    item.comment = QStringLiteral("from youtube");
-    item.query = QStringLiteral("new query");
+    item.comment = "from youtube";
+    item.query = "new query";
     item.status = PlaylistItemStatus::Pending;
     QVERIFY(db.updateItem(item));
 
-    const PlaylistItem reloaded = db.items(id).first();
-    QCOMPARE(reloaded.comment, QStringLiteral("from youtube"));
-    QCOMPARE(reloaded.query, QStringLiteral("new query"));
+    const PlaylistItem reloaded = db.items(id).front();
+    QCOMPARE(reloaded.comment, std::string("from youtube"));
+    QCOMPARE(reloaded.query, std::string("new query"));
     QCOMPARE(reloaded.status, PlaylistItemStatus::Pending);
 }
 
 void TestPlaylistDatabase::addedAtRoundTrips()
 {
     QTemporaryDir dir;
-    PlaylistDatabase db(QStringLiteral("pl-test-added-at"));
-    QVERIFY(db.open(dir.filePath(QStringLiteral("playlists.sqlite"))));
-    const qint64 id = db.createPlaylist(QStringLiteral("Imported"));
+    PlaylistDatabase db("pl-test-added-at");
+    QVERIFY(db.open(dir.filePath(QStringLiteral("playlists.sqlite")).toStdString()));
+    const std::int64_t id = db.createPlaylist("Imported");
 
-    PlaylistItem item = makeItem(QStringLiteral("/a.flac"), QStringLiteral("A"));
+    PlaylistItem item = makeItem("/a.flac", "A");
     item.addedAt = 1604954896;
     QVERIFY(db.addItem(id, item) > 0);
 
-    QCOMPARE(db.items(id).first().addedAt, qint64(1604954896));
+    QCOMPARE(db.items(id).front().addedAt, std::int64_t(1604954896));
 }
 
 void TestPlaylistDatabase::markItemsMissingKeepsPlaylistRows()
 {
     QTemporaryDir dir;
-    PlaylistDatabase db(QStringLiteral("pl-test-missing"));
-    QVERIFY(db.open(dir.filePath(QStringLiteral("playlists.sqlite"))));
-    const qint64 id = db.createPlaylist(QStringLiteral("Mix"));
-    QVERIFY(db.addItem(id, makeItem(QStringLiteral("/missing.flac"), QStringLiteral("Missing"))) > 0);
-    QVERIFY(db.addItem(id, makeItem(QStringLiteral("/kept.flac"), QStringLiteral("Kept"))) > 0);
+    PlaylistDatabase db("pl-test-missing");
+    QVERIFY(db.open(dir.filePath(QStringLiteral("playlists.sqlite")).toStdString()));
+    const std::int64_t id = db.createPlaylist("Mix");
+    QVERIFY(db.addItem(id, makeItem("/missing.flac", "Missing")) > 0);
+    QVERIFY(db.addItem(id, makeItem("/kept.flac", "Kept")) > 0);
 
-    QCOMPARE(db.markItemsMissing({QStringLiteral("/missing.flac")}), 1);
+    QCOMPARE(db.markItemsMissing({"/missing.flac"}), 1);
 
-    const QVector<PlaylistItem> items = db.items(id);
-    QCOMPARE(items.size(), 2);
-    QCOMPARE(items.at(0).trackPath, QStringLiteral("/missing.flac"));
+    const std::vector<PlaylistItem> items = db.items(id);
+    QCOMPARE(items.size(), std::size_t{2});
+    QCOMPARE(items.at(0).trackPath, std::string("/missing.flac"));
     QCOMPARE(items.at(0).status, PlaylistItemStatus::Missing);
-    QCOMPARE(items.at(1).trackPath, QStringLiteral("/kept.flac"));
+    QCOMPARE(items.at(1).trackPath, std::string("/kept.flac"));
     QCOMPARE(items.at(1).status, PlaylistItemStatus::Matched);
 
-    const QStringList itemPaths{items.at(0).trackPath, items.at(1).trackPath};
-    const QStringList kept{items.at(1).trackPath};
+    const std::vector<std::string> itemPaths{items.at(0).trackPath, items.at(1).trackPath};
+    const std::vector<std::string> kept{items.at(1).trackPath};
     QCOMPARE(db.setItemsScanMissing(kept, true), 1);
     PlaylistItem edited = db.items(id).at(1);
-    edited.comment = QStringLiteral("Edited while missing");
+    edited.comment = "Edited while missing";
     QVERIFY(db.updateItem(edited));
     QCOMPARE(db.setItemsScanMissing(itemPaths, false), 1);
     QCOMPARE(db.items(id).at(1).comment, edited.comment);
@@ -211,27 +210,27 @@ void TestPlaylistDatabase::candidatesRoundTripAndV1Migration()
         QVERIFY(v1->exec("INSERT INTO schema_migrations(version, applied_at) VALUES(1, datetime('now'))").has_value());
     }
 
-    PlaylistDatabase db(QStringLiteral("pl-test-5"));
-    QVERIFY(db.open(dbPath));  // migrate() must add the candidates column
+    PlaylistDatabase db("pl-test-5");
+    QVERIFY(db.open(dbPath.toStdString()));  // migrate() must add the candidates column
 
-    const qint64 id = db.createPlaylist(QStringLiteral("Imported"));
-    PlaylistItem item = makeItem(QString(), QStringLiteral("Hey Jude"));
+    const std::int64_t id = db.createPlaylist("Imported");
+    PlaylistItem item = makeItem({}, "Hey Jude");
     item.status = PlaylistItemStatus::MultiMatch;
-    item.candidatePaths = {QStringLiteral("/a/hey jude.flac"), QStringLiteral("/b/hey jude.mp3")};
+    item.candidatePaths = {"/a/hey jude.flac", "/b/hey jude.mp3"};
     QVERIFY(db.addItem(id, item) > 0);
 
-    PlaylistItem reloaded = db.items(id).first();
+    PlaylistItem reloaded = db.items(id).front();
     QCOMPARE(reloaded.status, PlaylistItemStatus::MultiMatch);
     QCOMPARE(reloaded.candidatePaths,
-             QStringList({QStringLiteral("/a/hey jude.flac"), QStringLiteral("/b/hey jude.mp3")}));
+             (std::vector<std::string>{"/a/hey jude.flac", "/b/hey jude.mp3"}));
 
     // Resolving the pick clears the candidates.
     reloaded.playlistId = id;
-    reloaded.trackPath = reloaded.candidatePaths.first();
+    reloaded.trackPath = reloaded.candidatePaths.front();
     reloaded.status = PlaylistItemStatus::Matched;
     reloaded.candidatePaths.clear();
     QVERIFY(db.updateItem(reloaded));
-    QCOMPARE(db.items(id).first().candidatePaths, QStringList());
+    QCOMPARE(db.items(id).front().candidatePaths, std::vector<std::string>{});
 }
 
 void TestPlaylistDatabase::externalIdRoundTripAndV2Migration()
@@ -258,48 +257,48 @@ void TestPlaylistDatabase::externalIdRoundTripAndV2Migration()
         QVERIFY(v2->exec("INSERT INTO schema_migrations(version, applied_at) VALUES(2, datetime('now'))").has_value());
     }
 
-    PlaylistDatabase db(QStringLiteral("pl-test-extid"));
-    QVERIFY(db.open(dbPath));  // migrate() must add the external_id column
+    PlaylistDatabase db("pl-test-extid");
+    QVERIFY(db.open(dbPath.toStdString()));  // migrate() must add the external_id column
 
-    const qint64 id = db.createPlaylist(QStringLiteral("Imported"));
-    PlaylistItem item = makeItem(QStringLiteral("/a.flac"), QStringLiteral("Nightcall"));
-    item.externalId = QStringLiteral("youtube:MV_3Dpw");
+    const std::int64_t id = db.createPlaylist("Imported");
+    PlaylistItem item = makeItem("/a.flac", "Nightcall");
+    item.externalId = "youtube:MV_3Dpw";
     QVERIFY(db.addItem(id, item) > 0);
 
-    PlaylistItem reloaded = db.items(id).first();
-    QCOMPARE(reloaded.externalId, QStringLiteral("youtube:MV_3Dpw"));
+    PlaylistItem reloaded = db.items(id).front();
+    QCOMPARE(reloaded.externalId, std::string("youtube:MV_3Dpw"));
 
     // updateItem round-trips external_id too.
     reloaded.playlistId = id;
-    reloaded.externalId = QStringLiteral("youtube:changed");
+    reloaded.externalId = "youtube:changed";
     QVERIFY(db.updateItem(reloaded));
-    QCOMPARE(db.items(id).first().externalId, QStringLiteral("youtube:changed"));
+    QCOMPARE(db.items(id).front().externalId, std::string("youtube:changed"));
 }
 
 void TestPlaylistDatabase::sourceTextRoundTripAndImmutability()
 {
     QTemporaryDir dir;
-    PlaylistDatabase db(QStringLiteral("pl-test-src"));
-    QVERIFY(db.open(dir.filePath(QStringLiteral("playlists.sqlite"))));
-    const qint64 id = db.createPlaylist(QStringLiteral("Imported"));
+    PlaylistDatabase db("pl-test-src");
+    QVERIFY(db.open(dir.filePath(QStringLiteral("playlists.sqlite")).toStdString()));
+    const std::int64_t id = db.createPlaylist("Imported");
 
-    PlaylistItem item = makeItem(QStringLiteral("/a.flac"), QStringLiteral("Skinnyman"));
-    item.sourceText = QStringLiteral("Static-X - Skinnyman (Clean)");
+    PlaylistItem item = makeItem("/a.flac", "Skinnyman");
+    item.sourceText = "Static-X - Skinnyman (Clean)";
     QVERIFY(db.addItem(id, item) > 0);
 
-    PlaylistItem reloaded = db.items(id).first();
-    QCOMPARE(reloaded.sourceText, QStringLiteral("Static-X - Skinnyman (Clean)"));
+    PlaylistItem reloaded = db.items(id).front();
+    QCOMPARE(reloaded.sourceText, std::string("Static-X - Skinnyman (Clean)"));
 
     // Replacing the matched track must not drop the original imported string when
     // the caller carries it through (mirrors the edit modal's itemChosen path).
     reloaded.playlistId = id;
-    reloaded.trackPath = QStringLiteral("/b.flac");
-    reloaded.titleSnapshot = QStringLiteral("Different Title");
+    reloaded.trackPath = "/b.flac";
+    reloaded.titleSnapshot = "Different Title";
     QVERIFY(db.updateItem(reloaded));
 
-    const PlaylistItem after = db.items(id).first();
-    QCOMPARE(after.titleSnapshot, QStringLiteral("Different Title"));
-    QCOMPARE(after.sourceText, QStringLiteral("Static-X - Skinnyman (Clean)"));
+    const PlaylistItem after = db.items(id).front();
+    QCOMPARE(after.titleSnapshot, std::string("Different Title"));
+    QCOMPARE(after.sourceText, std::string("Static-X - Skinnyman (Clean)"));
 }
 
 // Claim: opening a current store leaves a WAL frame behind, so the session's
@@ -312,16 +311,16 @@ void TestPlaylistDatabase::openInitializesWalBeforeFirstEdit()
     const QString path = dir.filePath(QStringLiteral("playlists.sqlite"));
     const QString wal = path + QStringLiteral("-wal");
     {
-        PlaylistDatabase db(QStringLiteral("pl-test-wal-1"));
-        QVERIFY(db.open(path));
-        QVERIFY(db.createPlaylist(QStringLiteral("Kept")) > 0);
+        PlaylistDatabase db("pl-test-wal-1");
+        QVERIFY(db.open(path.toStdString()));
+        QVERIFY(db.createPlaylist("Kept") > 0);
     }
     QVERIFY2(!QFileInfo::exists(wal), "closing the last connection checkpoints and removes the WAL");
 
-    PlaylistDatabase db(QStringLiteral("pl-test-wal-2"));
-    QVERIFY(db.open(path));
+    PlaylistDatabase db("pl-test-wal-2");
+    QVERIFY(db.open(path.toStdString()));
     QVERIFY2(QFileInfo(wal).size() > 0, "the open must leave a WAL frame behind");
-    QCOMPARE(db.playlists().size(), 1);
+    QCOMPARE(db.playlists().size(), std::size_t{1});
 }
 
 // Claim: appending 2,000 items keeps the WAL near SQLite's automatic
@@ -334,9 +333,9 @@ void TestPlaylistDatabase::addingItemsKeepsTheWalCheckpointed()
 {
     QTemporaryDir dir;
     const QString path = dir.filePath(QStringLiteral("playlists.sqlite"));
-    PlaylistDatabase db(QStringLiteral("pl-test-wal-bound"));
-    QVERIFY(db.open(path));
-    const qint64 id = db.createPlaylist(QStringLiteral("Long"));
+    PlaylistDatabase db("pl-test-wal-bound");
+    QVERIFY(db.open(path.toStdString()));
+    const std::int64_t id = db.createPlaylist("Long");
     QVERIFY(id > 0);
 
     QFile wal(path + QStringLiteral("-wal"));
@@ -348,15 +347,15 @@ void TestPlaylistDatabase::addingItemsKeepsTheWalCheckpointed()
     const qint64 frameBytes = qFromBigEndian<quint32>(header.constData() + 8) + 24;
     qint64 mostFrames = 0;
     for (int i = 0; i < 2000; ++i) {
-        QVERIFY(db.addItem(id, makeItem(QStringLiteral("/music/%1.flac").arg(i), QStringLiteral("Song %1").arg(i))) > 0);
+        QVERIFY(db.addItem(id, makeItem("/music/" + std::to_string(i) + ".flac", "Song " + std::to_string(i))) > 0);
         mostFrames = std::max(mostFrames, (QFileInfo(wal.fileName()).size() - 32) / frameBytes);
     }
 
     QVERIFY2(mostFrames < 1100, qPrintable(QStringLiteral("the WAL reached %1 frames").arg(mostFrames)));
-    const QVector<PlaylistItem> items = db.items(id);
-    QCOMPARE(items.size(), 2000);
-    QCOMPARE(items.last().ordinal, 1999);
-    QCOMPARE(items.last().trackPath, QStringLiteral("/music/1999.flac"));
+    const std::vector<PlaylistItem> items = db.items(id);
+    QCOMPARE(items.size(), std::size_t{2000});
+    QCOMPARE(items.back().ordinal, 1999);
+    QCOMPARE(items.back().trackPath, std::string("/music/1999.flac"));
 }
 
 // Claim: an append that is its own transaction waits for another playlist
@@ -366,16 +365,17 @@ void TestPlaylistDatabase::appendWaitsForAnotherWriter()
 {
     QTemporaryDir dir;
     const QString path = dir.filePath(QStringLiteral("playlists.sqlite"));
-    PlaylistDatabase db(QStringLiteral("pl-test-append-wait"));
-    QVERIFY(db.open(path));
-    const qint64 id = db.createPlaylist(QStringLiteral("Mix"));
+    const std::string pathStd = path.toStdString();
+    PlaylistDatabase db("pl-test-append-wait");
+    QVERIFY(db.open(pathStd));
+    const std::int64_t id = db.createPlaylist("Mix");
     QVERIFY(id > 0);
 
     std::atomic_bool holding = false;
     std::atomic_bool release = false;
     std::thread locker([&] {
-        PlaylistDatabase lock(QStringLiteral("pl-test-append-lock"));
-        if (!lock.open(path) || !lock.beginBatch()) return;
+        PlaylistDatabase lock("pl-test-append-lock");
+        if (!lock.open(pathStd) || !lock.beginBatch()) return;
         holding = true;
         while (!release) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         lock.commitBatch();
@@ -389,13 +389,13 @@ void TestPlaylistDatabase::appendWaitsForAnotherWriter()
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
         release = true;
     });
-    const QVector<PlaylistItem> rows =
-        db.appendItemsWithRows(id, {makeItem(QStringLiteral("/late.flac"), QStringLiteral("Late"))});
+    const std::vector<PlaylistItem> rows =
+        db.appendItemsWithRows(id, {makeItem("/late.flac", "Late")});
     releaser.join();
     locker.join();
 
-    QCOMPARE(rows.size(), 1);
-    QCOMPARE(db.items(id).size(), 1);
+    QCOMPARE(rows.size(), std::size_t{1});
+    QCOMPARE(db.items(id).size(), std::size_t{1});
 }
 
 QTEST_MAIN(TestPlaylistDatabase)

@@ -73,9 +73,9 @@ public:
     void close() { m_server.close(); }
     quint16 serverPort() const { return m_server.serverPort(); }
 
-    QString apiRoot() const
+    std::string apiRoot() const
     {
-        return ListenBrainzUrl::normalizeBase(QStringLiteral("http://127.0.0.1:%1").arg(serverPort())).apiRoot;
+        return ListenBrainzUrl::normalizeBase("http://127.0.0.1:" + std::to_string(serverPort())).apiRoot;
     }
 
     int submitCount() const { return m_submitCount; }
@@ -90,13 +90,13 @@ private:
     QHash<muzaiten::test::NativeTestSocket *, QByteArray> m_buffers;
 };
 
-Track makeTrack(const QString &title)
+Track makeTrack(const std::string &title)
 {
     Track track;
     track.title = title;
-    track.artistName = QStringLiteral("Artist");
-    track.albumTitle = QStringLiteral("Album");
-    track.path = QStringLiteral("/music/%1.flac").arg(title);
+    track.artistName = "Artist";
+    track.albumTitle = "Album";
+    track.path = "/music/" + title + ".flac";
     track.durationMs = 200000;
     return track;
 }
@@ -149,14 +149,14 @@ void ListenBrainzMultiDestinationTest::aRejectedTokenDisablesOnlyItsOwnDestinati
     QVERIFY(rejecting.listen());
 
     ScrobbleDestinationSet destinations;
-    const QString goodId = destinations.addCustom(QStringLiteral("Healthy"), healthy.apiRoot(), true);
-    const QString badId = destinations.addCustom(QStringLiteral("Rejecting"), rejecting.apiRoot(), true);
+    const std::string goodId = destinations.addCustom("Healthy", healthy.apiRoot(), true);
+    const std::string badId = destinations.addCustom("Rejecting", rejecting.apiRoot(), true);
 
     {
-        ListenHistoryStore store(historyPath);
+        ListenHistoryStore store(historyPath.toStdString());
         QVERIFY(store.isOpen());
-        store.recordListen(makeTrack(QStringLiteral("One")), 1000, {goodId, badId});
-        store.recordListen(makeTrack(QStringLiteral("Two")), 2000, {goodId, badId});
+        store.recordListen(makeTrack("One"), 1000, {goodId, badId});
+        store.recordListen(makeTrack("Two"), 2000, {goodId, badId});
         QCOMPARE(store.pendingCount(goodId), 2);
         QCOMPARE(store.pendingCount(badId), 2);
     }
@@ -164,14 +164,14 @@ void ListenBrainzMultiDestinationTest::aRejectedTokenDisablesOnlyItsOwnDestinati
     ListenBrainzHub hub;
     muzaiten::test::NativeSignalSpy disabled(hub.disabledAfterFailures);
     hub.configure(
-        destinations, [](const QString &) { return QStringLiteral("token"); }, true, StoreFixtureFile::at(historyPath));
+        destinations, [](const std::string &) { return std::string("token"); }, true, StoreFixtureFile::at(historyPath));
 
     // The rejecting destination turns itself off, and says which one it was.
     QTRY_VERIFY_WITH_TIMEOUT(disabled.count() >= 1, 10000);
     QCOMPARE(disabled.count(), 1);
-    QCOMPARE(disabled.first().at(0).toString(), badId);
+    QCOMPARE(disabled.first().at(0).toString(), QString::fromStdString(badId));
 
-    ListenHistoryStore store(historyPath);
+    ListenHistoryStore store(historyPath.toStdString());
     // The healthy destination delivered both listens regardless.
     QTRY_COMPARE_WITH_TIMEOUT(store.pendingCount(goodId), 0, 10000);
     QCOMPARE(store.sentCount(goodId), 2);
@@ -192,32 +192,32 @@ void ListenBrainzMultiDestinationTest::anUnreachableDestinationDoesNotStallTheOt
     // than returning a status, which is the ordinary "server is down" case.
     FakeServer closed(200);
     QVERIFY(closed.listen());
-    const QString closedRoot = closed.apiRoot();
+    const std::string closedRoot = closed.apiRoot();
     closed.close();
 
     ScrobbleDestinationSet destinations;
-    const QString goodId = destinations.addCustom(QStringLiteral("Healthy"), healthy.apiRoot(), true);
-    const QString downId = destinations.addCustom(QStringLiteral("Down"), closedRoot, true);
+    const std::string goodId = destinations.addCustom("Healthy", healthy.apiRoot(), true);
+    const std::string downId = destinations.addCustom("Down", closedRoot, true);
 
     {
-        ListenHistoryStore store(historyPath);
-        store.recordListen(makeTrack(QStringLiteral("One")), 1000, {goodId, downId});
-        store.recordListen(makeTrack(QStringLiteral("Two")), 2000, {goodId, downId});
+        ListenHistoryStore store(historyPath.toStdString());
+        store.recordListen(makeTrack("One"), 1000, {goodId, downId});
+        store.recordListen(makeTrack("Two"), 2000, {goodId, downId});
     }
 
     ListenBrainzHub hub;
     muzaiten::test::NativeSignalSpy failed(hub.submissionFailed);
     hub.configure(
-        destinations, [](const QString &) { return QStringLiteral("token"); }, true, StoreFixtureFile::at(historyPath));
+        destinations, [](const std::string &) { return std::string("token"); }, true, StoreFixtureFile::at(historyPath));
 
-    ListenHistoryStore store(historyPath);
+    ListenHistoryStore store(historyPath.toStdString());
     QTRY_COMPARE_WITH_TIMEOUT(store.pendingCount(goodId), 0, 10000);
     QCOMPARE(store.sentCount(goodId), 2);
 
     // The unreachable one reported its own failure and kept its backlog to
     // retry, without ever holding up the healthy destination.
     QTRY_VERIFY_WITH_TIMEOUT(failed.count() >= 1, 10000);
-    QCOMPARE(failed.first().at(0).toString(), downId);
+    QCOMPARE(failed.first().at(0).toString(), QString::fromStdString(downId));
     QCOMPARE(store.pendingCount(downId), 2);
 }
 
@@ -236,21 +236,21 @@ void ListenBrainzMultiDestinationTest::transientFailuresDoNotDisableADestination
 
     FakeServer closed(status);
     QVERIFY(closed.listen());
-    const QString closedRoot = closed.apiRoot();
+    const std::string closedRoot = closed.apiRoot();
     if (status == 0) closed.close();
 
     ScrobbleDestinationSet destinations;
-    const QString downId = destinations.addCustom(QStringLiteral("Down"), closedRoot, true);
+    const std::string downId = destinations.addCustom("Down", closedRoot, true);
     {
-        ListenHistoryStore store(historyPath);
-        store.recordListen(makeTrack(QStringLiteral("One")), 1000, {downId});
+        ListenHistoryStore store(historyPath.toStdString());
+        store.recordListen(makeTrack("One"), 1000, {downId});
     }
 
     ListenBrainzHub hub;
     muzaiten::test::NativeSignalSpy failed(hub.submissionFailed);
     muzaiten::test::NativeSignalSpy disabled(hub.disabledAfterFailures);
     hub.configure(
-        destinations, [](const QString &) { return QStringLiteral("token"); }, true, StoreFixtureFile::at(historyPath));
+        destinations, [](const std::string &) { return std::string("token"); }, true, StoreFixtureFile::at(historyPath));
 
     // Repeated transient failures must preserve delivery obligations.
     for (int attempt = 0; attempt < 5; ++attempt) {
@@ -259,7 +259,7 @@ void ListenBrainzMultiDestinationTest::transientFailuresDoNotDisableADestination
     }
 
     QCOMPARE(disabled.count(), 0);
-    ListenHistoryStore store(historyPath);
+    ListenHistoryStore store(historyPath.toStdString());
     QCOMPARE(store.pendingCount(downId), 1);
 }
 
@@ -276,10 +276,10 @@ void ListenBrainzMultiDestinationTest::validationReportsPerDestination()
 
     // Neither destination is configured: testing a server the user has typed but
     // not saved is the normal case when adding one.
-    const QString acceptedId = QStringLiteral("c144daa3-617d-497d-82c4-f22d915aa354");
-    const QString rejectedId = QStringLiteral("d31ed0b2-1dd3-49d4-b659-7849e06d4b07");
-    hub.validateToken(acceptedId, 1, accepting.apiRoot(), QStringLiteral("token"));
-    hub.validateToken(rejectedId, 2, rejecting.apiRoot(), QStringLiteral("token"));
+    const std::string acceptedId = "c144daa3-617d-497d-82c4-f22d915aa354";
+    const std::string rejectedId = "d31ed0b2-1dd3-49d4-b659-7849e06d4b07";
+    hub.validateToken(acceptedId, 1, accepting.apiRoot(), "token");
+    hub.validateToken(rejectedId, 2, rejecting.apiRoot(), "token");
 
     QTRY_COMPARE_WITH_TIMEOUT(validated.count(), 2, 10000);
 
@@ -290,10 +290,10 @@ void ListenBrainzMultiDestinationTest::validationReportsPerDestination()
         results.insert(call.at(0).toString(), call.at(2).value<ScrobbleTestResult>().outcome);
         requests.insert(call.at(0).toString(), call.at(1).toULongLong());
     }
-    QCOMPARE(results.value(acceptedId), ScrobbleTestResult::Outcome::Accepted);
-    QCOMPARE(results.value(rejectedId), ScrobbleTestResult::Outcome::Rejected);
-    QCOMPARE(requests.value(acceptedId), 1u);
-    QCOMPARE(requests.value(rejectedId), 2u);
+    QCOMPARE(results.value(QString::fromStdString(acceptedId)), ScrobbleTestResult::Outcome::Accepted);
+    QCOMPARE(results.value(QString::fromStdString(rejectedId)), ScrobbleTestResult::Outcome::Rejected);
+    QCOMPARE(requests.value(QString::fromStdString(acceptedId)), 1u);
+    QCOMPARE(requests.value(QString::fromStdString(rejectedId)), 2u);
 }
 
 // A server that never answers is not a server that refused the token: the two
@@ -302,17 +302,17 @@ void ListenBrainzMultiDestinationTest::anUnansweredTestIsNotARejection()
 {
     FakeServer down(200);
     QVERIFY(down.listen());
-    const QString downRoot = down.apiRoot();
+    const std::string downRoot = down.apiRoot();
     down.close();
 
     ListenBrainzHub hub;
     muzaiten::test::NativeSignalSpy validated(hub.tokenValidated);
-    hub.validateToken(QStringLiteral("c144daa3-617d-497d-82c4-f22d915aa354"), 1, downRoot, QStringLiteral("token"));
+    hub.validateToken("c144daa3-617d-497d-82c4-f22d915aa354", 1, downRoot, "token");
 
     QTRY_COMPARE_WITH_TIMEOUT(validated.count(), 1, 10000);
     const ScrobbleTestResult result = validated.first().at(2).value<ScrobbleTestResult>();
     QCOMPARE(result.outcome, ScrobbleTestResult::Outcome::Unanswered);
-    QVERIFY(!result.error.isEmpty());
+    QVERIFY(!result.error.empty());
 }
 
 void ListenBrainzMultiDestinationTest::enablingMidTrackAnnouncesWhatIsPlaying()
@@ -324,14 +324,14 @@ void ListenBrainzMultiDestinationTest::enablingMidTrackAnnouncesWhatIsPlaying()
     QVERIFY(server.listen());
 
     ScrobbleDestinationSet destinations;
-    const QString id = destinations.addCustom(QStringLiteral("Server"), server.apiRoot(), false);
+    const std::string id = destinations.addCustom("Server", server.apiRoot(), false);
 
     ListenBrainzHub hub;
-    const auto tokenFor = [](const QString &) { return QStringLiteral("token"); };
+    const auto tokenFor = [](const std::string &) { return std::string("token"); };
     hub.configure(destinations, tokenFor, true, StoreFixtureFile::at(historyPath));
 
     // A track starts while the destination is off: nothing is sent.
-    hub.trackStarted(makeTrack(QStringLiteral("One")));
+    hub.trackStarted(makeTrack("One"));
     QTest::qWait(200);
     QCOMPARE(server.submitCount(), 0);
 
@@ -339,7 +339,7 @@ void ListenBrainzMultiDestinationTest::enablingMidTrackAnnouncesWhatIsPlaying()
     // waiting for the next track.
     QVERIFY(destinations.setEnabled(id, true));
     hub.configure(destinations, tokenFor, true, StoreFixtureFile::at(historyPath));
-    hub.adoptCurrentTrack(makeTrack(QStringLiteral("One")), true);
+    hub.adoptCurrentTrack(makeTrack("One"), true);
 
     QTRY_COMPARE_WITH_TIMEOUT(server.submitCount(), 1, 10000);
     const QJsonObject body = QJsonDocument::fromJson(server.submittedBodies().first()).object();
@@ -358,18 +358,18 @@ void ListenBrainzMultiDestinationTest::adoptingTheSameTrackTwiceAnnouncesItOnce(
     QVERIFY(server.listen());
 
     ScrobbleDestinationSet destinations;
-    destinations.addCustom(QStringLiteral("Server"), server.apiRoot(), true);
+    destinations.addCustom("Server", server.apiRoot(), true);
 
     ListenBrainzHub hub;
-    const auto tokenFor = [](const QString &) { return QStringLiteral("token"); };
+    const auto tokenFor = [](const std::string &) { return std::string("token"); };
     hub.configure(destinations, tokenFor, true, StoreFixtureFile::at(historyPath));
-    hub.adoptCurrentTrack(makeTrack(QStringLiteral("One")), true);
+    hub.adoptCurrentTrack(makeTrack("One"), true);
     QTRY_COMPARE_WITH_TIMEOUT(server.submitCount(), 1, 10000);
 
     // Saving settings again re-applies the same configuration; a destination
     // that has already announced this track must not announce it once more.
     hub.configure(destinations, tokenFor, true, StoreFixtureFile::at(historyPath));
-    hub.adoptCurrentTrack(makeTrack(QStringLiteral("One")), true);
+    hub.adoptCurrentTrack(makeTrack("One"), true);
     QTest::qWait(500);
     QCOMPARE(server.submitCount(), 1);
 }
@@ -464,14 +464,14 @@ void ListenBrainzMultiDestinationTest::inFlightListenBrainzDeduplicatesAcrossDis
     QVERIFY(dir.isValid());
     const QString historyPath = dir.filePath(QStringLiteral("history.sqlite"));
     const StoreFile historyFile = StoreFixtureFile::at(historyPath);
-    const QString destId = QStringLiteral("c144daa3-617d-497d-82c4-f22d915aa354");
+    const std::string destId = "c144daa3-617d-497d-82c4-f22d915aa354";
 
     HoldingHttpServer server;
     QVERIFY(server.listen(0));
-    const QString apiRoot = QStringLiteral("http://127.0.0.1:%1/lb/1").arg(server.serverPort());
-    const QString movedRoot = QStringLiteral("http://127.0.0.1:%1/lb-moved/1").arg(server.serverPort());
+    const std::string apiRoot = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/lb/1";
+    const std::string movedRoot = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/lb-moved/1";
 
-    ListenHistoryStore store(historyPath);
+    ListenHistoryStore store(historyPath.toStdString());
     QVERIFY(store.isOpen());
 
     ListenBrainzScrobbler scrobbler;
@@ -479,10 +479,10 @@ void ListenBrainzMultiDestinationTest::inFlightListenBrainzDeduplicatesAcrossDis
 
     // (a) HTTP 200 arrives while disconnect permit is invalidated, then same route is restored.
     {
-        QVERIFY(store.recordListen(makeTrack(QStringLiteral("PendingDisconnect")), 1000, {destId}) > 0);
+        QVERIFY(store.recordListen(makeTrack("PendingDisconnect"), 1000, {destId}) > 0);
         auto permit1 = makeScrobblePermit();
-        scrobbler.configureWithPermit(permit1, destId, QStringLiteral("LB"), apiRoot,
-                                      true, true, QStringLiteral("tok-1"), historyFile);
+        scrobbler.configureWithPermit(permit1, destId, "LB", apiRoot,
+                                      true, true, "tok-1", historyFile);
         QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
         QCOMPARE(server.paths.size(), 1);
 
@@ -496,8 +496,8 @@ void ListenBrainzMultiDestinationTest::inFlightListenBrainzDeduplicatesAcrossDis
         // Disconnect denied -> restore same route with a fresh permit: must settle
         // the retained HTTP 200 once and send zero second POST.
         auto permit2 = makeScrobblePermit();
-        scrobbler.configureWithPermit(permit2, destId, QStringLiteral("LB"), apiRoot,
-                                      true, true, QStringLiteral("tok-1"), historyFile, {},
+        scrobbler.configureWithPermit(permit2, destId, "LB", apiRoot,
+                                      true, true, "tok-1", historyFile, {},
                                       /*preserveSameRouteInFlight=*/true);
         QTRY_COMPARE_WITH_TIMEOUT(store.pendingCount(destId), 0, 10000);
         QTest::qWait(150);
@@ -507,14 +507,14 @@ void ListenBrainzMultiDestinationTest::inFlightListenBrainzDeduplicatesAcrossDis
     // (b) Going offline and back online while HTTP 200 is held sends zero duplicate POST.
     {
         const int before = server.paths.size();
-        QVERIFY(store.recordListen(makeTrack(QStringLiteral("OfflineToggle")), 2000, {destId}) > 0);
+        QVERIFY(store.recordListen(makeTrack("OfflineToggle"), 2000, {destId}) > 0);
         scrobbler.uploadBacklog();
         QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
         QCOMPARE(server.paths.size(), before + 1);
 
         // Toggle offline (including empty token as AppCore does) and back online.
-        scrobbler.configure(destId, QStringLiteral("LB"), apiRoot, true, false, QString(), historyFile);
-        scrobbler.configure(destId, QStringLiteral("LB"), apiRoot, true, true, QStringLiteral("tok-1"), historyFile);
+        scrobbler.configure(destId, "LB", apiRoot, true, false, std::string(), historyFile);
+        scrobbler.configure(destId, "LB", apiRoot, true, true, "tok-1", historyFile);
         QTest::qWait(200);
         QCOMPARE(server.paths.size(), before + 1);
         QCOMPARE(store.pendingCount(destId), 1);
@@ -528,10 +528,10 @@ void ListenBrainzMultiDestinationTest::inFlightListenBrainzDeduplicatesAcrossDis
     // discards the old outcome cleanly and delivers on the new route.
     {
         const int before = server.paths.size();
-        QVERIFY(store.recordListen(makeTrack(QStringLiteral("StaleControl")), 3000, {destId}) > 0);
+        QVERIFY(store.recordListen(makeTrack("StaleControl"), 3000, {destId}) > 0);
         auto permitOld = makeScrobblePermit();
-        scrobbler.configureWithPermit(permitOld, destId, QStringLiteral("LB"), apiRoot,
-                                      true, true, QStringLiteral("tok-1"), historyFile);
+        scrobbler.configureWithPermit(permitOld, destId, "LB", apiRoot,
+                                      true, true, "tok-1", historyFile);
         QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
         QCOMPARE(server.paths.size(), before + 1);
 
@@ -541,8 +541,8 @@ void ListenBrainzMultiDestinationTest::inFlightListenBrainzDeduplicatesAcrossDis
 
         server.hold = false;
         auto permitNew = makeScrobblePermit();
-        scrobbler.configureWithPermit(permitNew, destId, QStringLiteral("LB"), movedRoot,
-                                      true, true, QStringLiteral("tok-2"), historyFile);
+        scrobbler.configureWithPermit(permitNew, destId, "LB", movedRoot,
+                                      true, true, "tok-2", historyFile);
         QTRY_COMPARE_WITH_TIMEOUT(store.pendingCount(destId), 0, 10000);
         QCOMPARE(disabled.count(), 0);
         QVERIFY(server.paths.last().startsWith(QStringLiteral("/lb-moved/1/")));
@@ -555,18 +555,18 @@ void ListenBrainzMultiDestinationTest::inFlightLastFmDeduplicatesAcrossDisconnec
     QVERIFY(dir.isValid());
     const QString historyPath = dir.filePath(QStringLiteral("history.sqlite"));
     const StoreFile historyFile = StoreFixtureFile::at(historyPath);
-    const QString destId = ListenHistoryStore::LastFm;
+    const std::string destId = ListenHistoryStore::LastFm;
 
     HoldingHttpServer server;
     QVERIFY(server.listen(0));
-    const QString endpoint(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort()));
-    const QString movedEndpoint(QStringLiteral("http://127.0.0.1:%1/2.0/moved").arg(server.serverPort()));
+    const std::string endpoint = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/2.0/";
+    const std::string movedEndpoint = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/2.0/moved";
     const QByteArray okXml = QByteArrayLiteral(
         R"(<lfm status="ok"><scrobbles accepted="1" ignored="0"><scrobble><ignoredMessage code="0"/></scrobble></scrobbles></lfm>)");
     const QByteArray invalidSessionXml = QByteArrayLiteral(
         R"(<lfm status="failed"><error code="9">Invalid session key</error></lfm>)");
 
-    ListenHistoryStore store(historyPath);
+    ListenHistoryStore store(historyPath.toStdString());
     QVERIFY(store.isOpen());
 
     LastFmScrobbler scrobbler;
@@ -575,10 +575,10 @@ void ListenBrainzMultiDestinationTest::inFlightLastFmDeduplicatesAcrossDisconnec
 
     // (a) HTTP 200 arrives while disconnect permit is invalidated, then same route is restored.
     {
-        QVERIFY(store.recordListen(makeTrack(QStringLiteral("LastFmDisconnect")), 1000, {destId}) > 0);
+        QVERIFY(store.recordListen(makeTrack("LastFmDisconnect"), 1000, {destId}) > 0);
         auto permit1 = makeScrobblePermit();
-        scrobbler.configureWithPermit(permit1, true, true, QStringLiteral("key-1"), QStringLiteral("sec-1"),
-                                      QStringLiteral("sk-1"), historyFile);
+        scrobbler.configureWithPermit(permit1, true, true, "key-1", "sec-1",
+                                      "sk-1", historyFile);
         QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
         QCOMPARE(server.paths.size(), 1);
 
@@ -588,8 +588,8 @@ void ListenBrainzMultiDestinationTest::inFlightLastFmDeduplicatesAcrossDisconnec
         QCOMPARE(store.pendingCount(destId), 1);
 
         auto permit2 = makeScrobblePermit();
-        scrobbler.configureWithPermit(permit2, true, true, QStringLiteral("key-1"), QStringLiteral("sec-1"),
-                                      QStringLiteral("sk-1"), historyFile, {},
+        scrobbler.configureWithPermit(permit2, true, true, "key-1", "sec-1",
+                                      "sk-1", historyFile, {},
                                       /*preserveSameRouteInFlight=*/true);
         QTRY_COMPARE_WITH_TIMEOUT(store.pendingCount(destId), 0, 10000);
         QTest::qWait(150);
@@ -599,13 +599,13 @@ void ListenBrainzMultiDestinationTest::inFlightLastFmDeduplicatesAcrossDisconnec
     // (b) Going offline and back online while HTTP 200 is held sends zero duplicate POST.
     {
         const int before = server.paths.size();
-        QVERIFY(store.recordListen(makeTrack(QStringLiteral("LastFmOffline")), 2000, {destId}) > 0);
+        QVERIFY(store.recordListen(makeTrack("LastFmOffline"), 2000, {destId}) > 0);
         scrobbler.uploadBacklog();
         QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
         QCOMPARE(server.paths.size(), before + 1);
 
-        scrobbler.configure(true, false, QStringLiteral("key-1"), QStringLiteral("sec-1"), QString(), historyFile);
-        scrobbler.configure(true, true, QStringLiteral("key-1"), QStringLiteral("sec-1"), QStringLiteral("sk-1"), historyFile);
+        scrobbler.configure(true, false, "key-1", "sec-1", std::string(), historyFile);
+        scrobbler.configure(true, true, "key-1", "sec-1", "sk-1", historyFile);
         QTest::qWait(200);
         QCOMPARE(server.paths.size(), before + 1);
         QCOMPARE(store.pendingCount(destId), 1);
@@ -619,10 +619,10 @@ void ListenBrainzMultiDestinationTest::inFlightLastFmDeduplicatesAcrossDisconnec
     // buffered discards the old outcome cleanly and delivers on the new route.
     {
         const int before = server.paths.size();
-        QVERIFY(store.recordListen(makeTrack(QStringLiteral("LastFmStale")), 3000, {destId}) > 0);
+        QVERIFY(store.recordListen(makeTrack("LastFmStale"), 3000, {destId}) > 0);
         auto permitOld = makeScrobblePermit();
-        scrobbler.configureWithPermit(permitOld, true, true, QStringLiteral("key-1"), QStringLiteral("sec-1"),
-                                      QStringLiteral("sk-1"), historyFile);
+        scrobbler.configureWithPermit(permitOld, true, true, "key-1", "sec-1",
+                                      "sk-1", historyFile);
         QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
         QCOMPARE(server.paths.size(), before + 1);
 
@@ -633,8 +633,8 @@ void ListenBrainzMultiDestinationTest::inFlightLastFmDeduplicatesAcrossDisconnec
         server.hold = false;
         scrobbler.setApiEndpoint(movedEndpoint);
         auto permitNew = makeScrobblePermit();
-        scrobbler.configureWithPermit(permitNew, true, true, QStringLiteral("key-1"), QStringLiteral("sec-1"),
-                                      QStringLiteral("sk-2"), historyFile);
+        scrobbler.configureWithPermit(permitNew, true, true, "key-1", "sec-1",
+                                      "sk-2", historyFile);
         QTRY_COMPARE_WITH_TIMEOUT(store.pendingCount(destId), 0, 10000);
         QCOMPARE(disabled.count(), 0);
         QCOMPARE(server.paths.last(), QStringLiteral("/2.0/moved"));
@@ -654,11 +654,11 @@ void ListenBrainzMultiDestinationTest::pendingMarkOwedAcknowledgesOnceAcrossBoth
         QVERIFY(dir.isValid());
         const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
         const StoreFile ledgerFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("delivery.sqlite")));
-        const QString dst = ListenHistoryStore::LastFm;
-        const Track bridgedTrack = makeTrack(QStringLiteral("BridgedLastFm"));
-        const Track nativeTrack = makeTrack(QStringLiteral("NativeLastFm"));
+        const std::string dst = ListenHistoryStore::LastFm;
+        const Track bridgedTrack = makeTrack("BridgedLastFm");
+        const Track nativeTrack = makeTrack("NativeLastFm");
 
-        ListenHistoryStore writer(QString::fromStdString(historyFile.path()));
+        ListenHistoryStore writer(historyFile.path());
         QVERIFY(writer.isOpen());
         const qint64 bridged = writer.recordListen(bridgedTrack, 1700000188, {dst});
         const qint64 native = writer.recordListen(nativeTrack, 1700000199, {dst});
@@ -668,14 +668,14 @@ void ListenBrainzMultiDestinationTest::pendingMarkOwedAcknowledgesOnceAcrossBoth
             QVERIFY(dl.isOpen());
             QVERIFY(dl.seedLegacy(bridged, 1700000188, bridgedTrack, dst, false));
         }
-        writer.setBridgedDeliveriesPath(QString::fromStdString(ledgerFile.path()));
+        writer.setBridgedDeliveriesPath(ledgerFile.path());
         QCOMPARE(writer.clearPending(dst), 2);
 
         HoldingHttpServer server;
         QVERIFY(server.listen(0));
         LastFmScrobbler worker;
-        worker.setApiEndpoint(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort()));
-        worker.configure(true, true, QStringLiteral("key"), QStringLiteral("secret"), QStringLiteral("session"),
+        worker.setApiEndpoint("http://127.0.0.1:" + std::to_string(server.serverPort()) + "/2.0/");
+        worker.configure(true, true, "key", "secret", "session",
                          historyFile, {ledgerFile, {}, true});
         QCOMPARE(server.paths.size(), 0);
 
@@ -692,9 +692,9 @@ void ListenBrainzMultiDestinationTest::pendingMarkOwedAcknowledgesOnceAcrossBoth
         QTest::qWait(250);
         QCOMPARE(server.paths.size(), 1);
 
-        ListenHistoryStore recovered(QString::fromStdString(historyFile.path()));
+        ListenHistoryStore recovered(historyFile.path());
         QVERIFY(recovered.isOpen());
-        QVERIFY(recovered.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path())));
+        QVERIFY(recovered.bindBridgedDeliveries(ledgerFile.path()));
         QCOMPARE(recovered.pendingCount(dst), 0);
         QCOMPARE(recovered.sentCount(dst), 2);
     }
@@ -706,11 +706,11 @@ void ListenBrainzMultiDestinationTest::pendingMarkOwedAcknowledgesOnceAcrossBoth
         QVERIFY(dir.isValid());
         const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
         const StoreFile ledgerFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("delivery.sqlite")));
-        const QString dst = ListenHistoryStore::ListenBrainz;
-        const Track bridgedTrack = makeTrack(QStringLiteral("BridgedLB"));
-        const Track nativeTrack = makeTrack(QStringLiteral("NativeLB"));
+        const std::string dst = ListenHistoryStore::ListenBrainz;
+        const Track bridgedTrack = makeTrack("BridgedLB");
+        const Track nativeTrack = makeTrack("NativeLB");
 
-        ListenHistoryStore writer(QString::fromStdString(historyFile.path()));
+        ListenHistoryStore writer(historyFile.path());
         QVERIFY(writer.isOpen());
         const qint64 bridged = writer.recordListen(bridgedTrack, 1700000288, {dst});
         const qint64 native = writer.recordListen(nativeTrack, 1700000299, {dst});
@@ -720,15 +720,15 @@ void ListenBrainzMultiDestinationTest::pendingMarkOwedAcknowledgesOnceAcrossBoth
             QVERIFY(dl.isOpen());
             QVERIFY(dl.seedLegacy(bridged, 1700000288, bridgedTrack, dst, false));
         }
-        writer.setBridgedDeliveriesPath(QString::fromStdString(ledgerFile.path()));
+        writer.setBridgedDeliveriesPath(ledgerFile.path());
         QCOMPARE(writer.clearPending(dst), 2);
 
         HoldingHttpServer server;
         QVERIFY(server.listen(0));
-        const QString apiRoot = ListenBrainzUrl::normalizeBase(
-            QStringLiteral("http://127.0.0.1:%1/lb").arg(server.serverPort())).apiRoot;
+        const std::string apiRoot = ListenBrainzUrl::normalizeBase(
+            "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/lb").apiRoot;
         ListenBrainzScrobbler worker;
-        worker.configure(dst, QStringLiteral("LB"), apiRoot, true, true, QStringLiteral("tok"),
+        worker.configure(dst, "LB", apiRoot, true, true, "tok",
                          historyFile, {ledgerFile, {}, true});
         QCOMPARE(server.paths.size(), 0);
 
@@ -745,9 +745,9 @@ void ListenBrainzMultiDestinationTest::pendingMarkOwedAcknowledgesOnceAcrossBoth
         QTest::qWait(250);
         QCOMPARE(server.paths.size(), 1);
 
-        ListenHistoryStore recovered(QString::fromStdString(historyFile.path()));
+        ListenHistoryStore recovered(historyFile.path());
         QVERIFY(recovered.isOpen());
-        QVERIFY(recovered.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path())));
+        QVERIFY(recovered.bindBridgedDeliveries(ledgerFile.path()));
         QCOMPARE(recovered.pendingCount(dst), 0);
         QCOMPARE(recovered.sentCount(dst), 2);
     }
@@ -759,8 +759,8 @@ void ListenBrainzMultiDestinationTest::retainedHttpAcknowledgementSurvivesTempor
         R"(<lfm status="ok"><scrobbles accepted="1" ignored="0"><scrobble><ignoredMessage code="0"/></scrobble></scrobbles></lfm>)");
     const QByteArray okJson = QByteArrayLiteral(R"({"status":"ok"})");
 
-    auto execSql = [](const QString &dbPath, const QString &sql) {
-        auto db = muzaiten::native::SqliteDb::open(dbPath.toStdString());
+    auto execSql = [](const std::string &dbPath, const QString &sql) {
+        auto db = muzaiten::native::SqliteDb::open(dbPath);
         return db.has_value() && db->exec(sql.toStdString()).has_value();
     };
 
@@ -771,10 +771,10 @@ void ListenBrainzMultiDestinationTest::retainedHttpAcknowledgementSurvivesTempor
         QVERIFY(dir.isValid());
         const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
         const StoreFile ledgerFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("delivery.sqlite")));
-        const QString dst = ListenHistoryStore::LastFm;
-        const Track track = makeTrack(QStringLiteral("LastFmAckRetry"));
+        const std::string dst = ListenHistoryStore::LastFm;
+        const Track track = makeTrack("LastFmAckRetry");
 
-        ListenHistoryStore writer(QString::fromStdString(historyFile.path()));
+        ListenHistoryStore writer(historyFile.path());
         QVERIFY(writer.isOpen());
         const qint64 id = writer.recordListen(track, 1700000188, {dst});
         QVERIFY(id > 0);
@@ -787,12 +787,12 @@ void ListenBrainzMultiDestinationTest::retainedHttpAcknowledgementSurvivesTempor
         HoldingHttpServer server;
         QVERIFY(server.listen(0));
         LastFmScrobbler worker;
-        worker.setApiEndpoint(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort()));
+        worker.setApiEndpoint("http://127.0.0.1:" + std::to_string(server.serverPort()) + "/2.0/");
         muzaiten::test::NativeSignalSpy failed(worker.submissionFailed);
 
         auto configure = [&](bool online) {
-            worker.configure(true, online, QStringLiteral("key"), QStringLiteral("secret"),
-                             online ? QStringLiteral("session") : QString(), historyFile, {ledgerFile, {}, true});
+            worker.configure(true, online, "key", "secret",
+                             online ? "session" : std::string(), historyFile, {ledgerFile, {}, true});
         };
         configure(true);
         QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
@@ -800,7 +800,7 @@ void ListenBrainzMultiDestinationTest::retainedHttpAcknowledgementSurvivesTempor
         server.releaseOne(200, "application/xml", okXml);
         QTest::qWait(150);
 
-        QVERIFY(execSql(QString::fromStdString(ledgerFile.path()), QStringLiteral(
+        QVERIFY(execSql(ledgerFile.path(), QStringLiteral(
             "CREATE TRIGGER deny_lfm_ack BEFORE UPDATE OF sent ON scrobble_delivery "
             "BEGIN SELECT RAISE(ABORT, 'temporary refusal'); END")));
         configure(true);
@@ -808,14 +808,14 @@ void ListenBrainzMultiDestinationTest::retainedHttpAcknowledgementSurvivesTempor
         QCOMPARE(failed.first().first().toString(), QStringLiteral("Could not save scrobble delivery"));
         QCOMPARE(server.paths.size(), 1);
 
-        QVERIFY(execSql(QString::fromStdString(ledgerFile.path()), QStringLiteral("DROP TRIGGER deny_lfm_ack")));
+        QVERIFY(execSql(ledgerFile.path(), QStringLiteral("DROP TRIGGER deny_lfm_ack")));
         worker.uploadBacklog();
         QTest::qWait(200);
         QCOMPARE(server.paths.size(), 1);
 
-        ListenHistoryStore verify(QString::fromStdString(historyFile.path()));
+        ListenHistoryStore verify(historyFile.path());
         QVERIFY(verify.isOpen());
-        QVERIFY(verify.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path())));
+        QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path()));
         QCOMPARE(verify.pendingCount(dst), 0);
         QCOMPARE(verify.sentCount(dst), 1);
     }
@@ -827,11 +827,11 @@ void ListenBrainzMultiDestinationTest::retainedHttpAcknowledgementSurvivesTempor
         QVERIFY(dir.isValid());
         const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
         const StoreFile ledgerFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("delivery.sqlite")));
-        const QString dst = ListenHistoryStore::ListenBrainz;
-        const Track first = makeTrack(QStringLiteral("LBPausedAckRetry"));
-        const Track second = makeTrack(QStringLiteral("LBDirectAckRetry"));
+        const std::string dst = ListenHistoryStore::ListenBrainz;
+        const Track first = makeTrack("LBPausedAckRetry");
+        const Track second = makeTrack("LBDirectAckRetry");
 
-        ListenHistoryStore writer(QString::fromStdString(historyFile.path()));
+        ListenHistoryStore writer(historyFile.path());
         QVERIFY(writer.isOpen());
         const qint64 id1 = writer.recordListen(first, 1700000188, {dst});
         QVERIFY(id1 > 0);
@@ -843,14 +843,14 @@ void ListenBrainzMultiDestinationTest::retainedHttpAcknowledgementSurvivesTempor
 
         HoldingHttpServer server;
         QVERIFY(server.listen(0));
-        const QString apiRoot = ListenBrainzUrl::normalizeBase(
-            QStringLiteral("http://127.0.0.1:%1/lb").arg(server.serverPort())).apiRoot;
+        const std::string apiRoot = ListenBrainzUrl::normalizeBase(
+            "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/lb").apiRoot;
         ListenBrainzScrobbler worker;
         muzaiten::test::NativeSignalSpy failed(worker.submissionFailed);
 
         auto configure = [&](bool online) {
-            worker.configure(dst, QStringLiteral("LB"), apiRoot, true, online,
-                             online ? QStringLiteral("tok") : QString(), historyFile, {ledgerFile, {}, true});
+            worker.configure(dst, "LB", apiRoot, true, online,
+                             online ? "tok" : std::string(), historyFile, {ledgerFile, {}, true});
         };
         configure(true);
         QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
@@ -858,7 +858,7 @@ void ListenBrainzMultiDestinationTest::retainedHttpAcknowledgementSurvivesTempor
         server.releaseOne(200, "application/json", okJson);
         QTest::qWait(150);
 
-        QVERIFY(execSql(QString::fromStdString(ledgerFile.path()), QStringLiteral(
+        QVERIFY(execSql(ledgerFile.path(), QStringLiteral(
             "CREATE TRIGGER deny_lb_ack BEFORE UPDATE OF sent ON scrobble_delivery "
             "BEGIN SELECT RAISE(ABORT, 'temporary refusal'); END")));
         configure(true);
@@ -866,7 +866,7 @@ void ListenBrainzMultiDestinationTest::retainedHttpAcknowledgementSurvivesTempor
         QCOMPARE(failed.first().at(1).toString(), QStringLiteral("Could not save scrobble delivery"));
         QCOMPARE(server.paths.size(), 1);
 
-        QVERIFY(execSql(QString::fromStdString(ledgerFile.path()), QStringLiteral("DROP TRIGGER deny_lb_ack")));
+        QVERIFY(execSql(ledgerFile.path(), QStringLiteral("DROP TRIGGER deny_lb_ack")));
         worker.uploadBacklog();
         QTest::qWait(200);
         QCOMPARE(server.paths.size(), 1);
@@ -877,7 +877,7 @@ void ListenBrainzMultiDestinationTest::retainedHttpAcknowledgementSurvivesTempor
         QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
         QCOMPARE(server.paths.size(), 2);
 
-        QVERIFY(execSql(QString::fromStdString(historyFile.path()), QStringLiteral(
+        QVERIFY(execSql(historyFile.path(), QStringLiteral(
             "CREATE TRIGGER deny_hist_ack BEFORE UPDATE OF sent ON listen_deliveries "
             "BEGIN SELECT RAISE(ABORT, 'temporary history refusal'); END")));
         failed.clear();
@@ -886,14 +886,14 @@ void ListenBrainzMultiDestinationTest::retainedHttpAcknowledgementSurvivesTempor
         QCOMPARE(failed.first().at(1).toString(), QStringLiteral("Could not save scrobble delivery"));
         QCOMPARE(server.paths.size(), 2);
 
-        QVERIFY(execSql(QString::fromStdString(historyFile.path()), QStringLiteral("DROP TRIGGER deny_hist_ack")));
+        QVERIFY(execSql(historyFile.path(), QStringLiteral("DROP TRIGGER deny_hist_ack")));
         worker.uploadBacklog();
         QTest::qWait(200);
         QCOMPARE(server.paths.size(), 2);
 
-        ListenHistoryStore verify(QString::fromStdString(historyFile.path()));
+        ListenHistoryStore verify(historyFile.path());
         QVERIFY(verify.isOpen());
-        QVERIFY(verify.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path())));
+        QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path()));
         QCOMPARE(verify.pendingCount(dst), 0);
         QCOMPARE(verify.sentCount(dst), 2);
     }
@@ -911,29 +911,29 @@ void ListenBrainzMultiDestinationTest::credentialPendingAndRetryPreserveInFlight
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
         const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
-        const QString dst = ListenHistoryStore::LastFm;
-        ListenHistoryStore store(QString::fromStdString(historyFile.path()));
+        const std::string dst = ListenHistoryStore::LastFm;
+        ListenHistoryStore store(historyFile.path());
         QVERIFY(store.isOpen());
-        QVERIFY(store.recordListen(makeTrack(QStringLiteral("LfmBusy")), 1000, {dst}) > 0);
+        QVERIFY(store.recordListen(makeTrack("LfmBusy"), 1000, {dst}) > 0);
 
         HoldingHttpServer server;
         QVERIFY(server.listen(0));
         LastFmScrobbler worker;
-        worker.setApiEndpoint(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort()));
+        worker.setApiEndpoint("http://127.0.0.1:" + std::to_string(server.serverPort()) + "/2.0/");
 
         auto p1 = makeScrobblePermit();
-        worker.configureWithPermit(p1, true, true, QStringLiteral("key"), QStringLiteral("sec"),
-                                   QStringLiteral("sk"), historyFile);
+        worker.configureWithPermit(p1, true, true, "key", "sec",
+                                   "sk", historyFile);
         QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
         QCOMPARE(server.paths.size(), 1);
 
         // Simulate disconnect invalidation + offline toggle + online while Busy.
         revokeScrobblePermit(p1);
         auto p2 = makeScrobblePermit();
-        worker.configureWithPermit(p2, true, false, QStringLiteral("key"), QStringLiteral("sec"),
-                                   QString(), historyFile, {}, /*preserveSameRouteInFlight=*/true);
-        worker.configureWithPermit(p2, true, true, QStringLiteral("key"), QStringLiteral("sec"),
-                                   QString(), historyFile, {}, /*preserveSameRouteInFlight=*/true,
+        worker.configureWithPermit(p2, true, false, "key", "sec",
+                                   std::string(), historyFile, {}, /*preserveSameRouteInFlight=*/true);
+        worker.configureWithPermit(p2, true, true, "key", "sec",
+                                   std::string(), historyFile, {}, /*preserveSameRouteInFlight=*/true,
                                    /*credentialPending=*/true);
         server.releaseOne(200, "application/xml", okXml);
         QTest::qWait(150);
@@ -942,22 +942,22 @@ void ListenBrainzMultiDestinationTest::credentialPendingAndRetryPreserveInFlight
         // Restore surviving route: settles retained HTTP 200 with zero second POST.
         revokeScrobblePermit(p2);
         auto p3 = makeScrobblePermit();
-        worker.configureWithPermit(p3, true, true, QStringLiteral("key"), QStringLiteral("sec"),
-                                   QStringLiteral("sk"), historyFile, {}, /*preserveSameRouteInFlight=*/true);
+        worker.configureWithPermit(p3, true, true, "key", "sec",
+                                   "sk", historyFile, {}, /*preserveSameRouteInFlight=*/true);
         QTRY_COMPARE_WITH_TIMEOUT(store.pendingCount(dst), 0, 10000);
         QTest::qWait(150);
         QCOMPARE(server.paths.size(), 1);
 
         // Explicit retry while a POST is still held must not duplicate.
-        QVERIFY(store.recordListen(makeTrack(QStringLiteral("LfmRetry")), 2000, {dst}) > 0);
+        QVERIFY(store.recordListen(makeTrack("LfmRetry"), 2000, {dst}) > 0);
         worker.uploadBacklog();
         QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
         QCOMPARE(server.paths.size(), 2);
 
         revokeScrobblePermit(p3);
         auto p4 = makeScrobblePermit();
-        worker.configureWithPermit(p4, true, true, QStringLiteral("key"), QStringLiteral("sec"),
-                                   QStringLiteral("sk"), historyFile, {}, /*preserveSameRouteInFlight=*/true);
+        worker.configureWithPermit(p4, true, true, "key", "sec",
+                                   "sk", historyFile, {}, /*preserveSameRouteInFlight=*/true);
         QTest::qWait(200);
         QCOMPARE(server.paths.size(), 2);
 
@@ -972,29 +972,29 @@ void ListenBrainzMultiDestinationTest::credentialPendingAndRetryPreserveInFlight
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
         const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
-        const QString dst = ListenHistoryStore::ListenBrainz;
-        ListenHistoryStore store(QString::fromStdString(historyFile.path()));
+        const std::string dst = ListenHistoryStore::ListenBrainz;
+        ListenHistoryStore store(historyFile.path());
         QVERIFY(store.isOpen());
-        QVERIFY(store.recordListen(makeTrack(QStringLiteral("LbBusy")), 1000, {dst}) > 0);
+        QVERIFY(store.recordListen(makeTrack("LbBusy"), 1000, {dst}) > 0);
 
         HoldingHttpServer server;
         QVERIFY(server.listen(0));
-        const QString apiRoot = ListenBrainzUrl::normalizeBase(
-            QStringLiteral("http://127.0.0.1:%1/lb").arg(server.serverPort())).apiRoot;
+        const std::string apiRoot = ListenBrainzUrl::normalizeBase(
+            "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/lb").apiRoot;
         ListenBrainzScrobbler worker;
 
         auto p1 = makeScrobblePermit();
-        worker.configureWithPermit(p1, dst, QStringLiteral("LB"), apiRoot, true, true,
-                                   QStringLiteral("tok"), historyFile);
+        worker.configureWithPermit(p1, dst, "LB", apiRoot, true, true,
+                                   "tok", historyFile);
         QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
         QCOMPARE(server.paths.size(), 1);
 
         revokeScrobblePermit(p1);
         auto p2 = makeScrobblePermit();
-        worker.configureWithPermit(p2, dst, QStringLiteral("LB"), apiRoot, true, false,
-                                   QString(), historyFile, {}, /*preserveSameRouteInFlight=*/true);
-        worker.configureWithPermit(p2, dst, QStringLiteral("LB"), apiRoot, true, true,
-                                   QString(), historyFile, {}, /*preserveSameRouteInFlight=*/true,
+        worker.configureWithPermit(p2, dst, "LB", apiRoot, true, false,
+                                   std::string(), historyFile, {}, /*preserveSameRouteInFlight=*/true);
+        worker.configureWithPermit(p2, dst, "LB", apiRoot, true, true,
+                                   std::string(), historyFile, {}, /*preserveSameRouteInFlight=*/true,
                                    /*credentialPending=*/true);
         server.releaseOne(200, "application/json", okJson);
         QTest::qWait(150);
@@ -1002,8 +1002,8 @@ void ListenBrainzMultiDestinationTest::credentialPendingAndRetryPreserveInFlight
 
         revokeScrobblePermit(p2);
         auto p3 = makeScrobblePermit();
-        worker.configureWithPermit(p3, dst, QStringLiteral("LB"), apiRoot, true, true,
-                                   QStringLiteral("tok"), historyFile, {}, /*preserveSameRouteInFlight=*/true);
+        worker.configureWithPermit(p3, dst, "LB", apiRoot, true, true,
+                                   "tok", historyFile, {}, /*preserveSameRouteInFlight=*/true);
         QTRY_COMPARE_WITH_TIMEOUT(store.pendingCount(dst), 0, 10000);
         QTest::qWait(150);
         QCOMPARE(server.paths.size(), 1);
@@ -1022,33 +1022,33 @@ void ListenBrainzMultiDestinationTest::clearPendingWhilePostInFlightDoesNotStall
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
         const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
-        ListenHistoryStore store(QString::fromStdString(historyFile.path()));
+        ListenHistoryStore store(historyFile.path());
         QVERIFY(store.isOpen());
-        const QString dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
+        const std::string dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
 
         HoldingHttpServer server;
         QVERIFY(server.listen(0));
-        const QString baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
+        const std::string baseUrl = "http://127.0.0.1:" + std::to_string(server.serverPort());
 
         LastFmScrobbler fm;
         ListenBrainzScrobbler lb;
         muzaiten::test::NativeSignalSpy fmFail(fm.submissionFailed);
         muzaiten::test::NativeSignalSpy lbFail(lb.submissionFailed);
 
-        QVERIFY(store.recordListen(makeTrack(QStringLiteral("ClearedInFlight")), 1001, {dst}) > 0);
+        QVERIFY(store.recordListen(makeTrack("ClearedInFlight"), 1001, {dst}) > 0);
         if (lastfm) {
-            fm.setApiEndpoint(baseUrl + QStringLiteral("/2.0/"));
-            fm.configure(true, true, QStringLiteral("key"), QStringLiteral("secret"), QStringLiteral("session"),
+            fm.setApiEndpoint(baseUrl + "/2.0/");
+            fm.configure(true, true, "key", "secret", "session",
                          historyFile);
         } else {
-            lb.configure(dst, QStringLiteral("LB"), ListenBrainzUrl::normalizeBase(baseUrl).apiRoot,
-                         true, true, QStringLiteral("tok"), historyFile);
+            lb.configure(dst, "LB", ListenBrainzUrl::normalizeBase(baseUrl).apiRoot,
+                         true, true, "tok", historyFile);
         }
 
         QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
         QCOMPARE(server.paths.size(), 1);
         QCOMPARE(store.clearPending(dst), 1);
-        QVERIFY(store.recordListen(makeTrack(QStringLiteral("SubsequentAfterClear")), 1002, {dst}) > 0);
+        QVERIFY(store.recordListen(makeTrack("SubsequentAfterClear"), 1002, {dst}) > 0);
 
         if (lastfm) server.releaseOne(200, "application/xml", okXml);
         else server.releaseOne(200, "application/json", okJson);
@@ -1073,10 +1073,10 @@ void ListenBrainzMultiDestinationTest::clearPendingWhilePostInFlightDoesNotStall
         QVERIFY(dir.isValid());
         const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
         const StoreFile ledgerFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("delivery.sqlite")));
-        const QString dst = ListenHistoryStore::ListenBrainz;
-        const Track bridgedTrack = makeTrack(QStringLiteral("ClearedBridged"));
+        const std::string dst = ListenHistoryStore::ListenBrainz;
+        const Track bridgedTrack = makeTrack("ClearedBridged");
 
-        ListenHistoryStore store(QString::fromStdString(historyFile.path()));
+        ListenHistoryStore store(historyFile.path());
         QVERIFY(store.isOpen());
         const qint64 bridgedId = store.recordListen(bridgedTrack, 2001, {dst});
         QVERIFY(bridgedId > 0);
@@ -1085,20 +1085,20 @@ void ListenBrainzMultiDestinationTest::clearPendingWhilePostInFlightDoesNotStall
             QVERIFY(ledger.isOpen());
             QVERIFY(ledger.seedLegacy(bridgedId, 2001, bridgedTrack, dst, false));
         }
-        QVERIFY(store.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path())));
+        QVERIFY(store.bindBridgedDeliveries(ledgerFile.path()));
 
         HoldingHttpServer server;
         QVERIFY(server.listen(0));
-        const QString apiRoot = ListenBrainzUrl::normalizeBase(
-            QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort())).apiRoot;
+        const std::string apiRoot = ListenBrainzUrl::normalizeBase(
+            "http://127.0.0.1:" + std::to_string(server.serverPort())).apiRoot;
         ListenBrainzScrobbler lb;
         muzaiten::test::NativeSignalSpy lbFail(lb.submissionFailed);
-        lb.configure(dst, QStringLiteral("LB"), apiRoot, true, true, QStringLiteral("tok"),
+        lb.configure(dst, "LB", apiRoot, true, true, "tok",
                      historyFile, {ledgerFile, {}, true});
 
         QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
         QCOMPARE(store.clearPending(dst), 1);
-        QVERIFY(store.recordListen(makeTrack(QStringLiteral("SubsequentBridged")), 2002, {dst}) > 0);
+        QVERIFY(store.recordListen(makeTrack("SubsequentBridged"), 2002, {dst}) > 0);
 
         server.releaseOne(200, "application/json", okJson);
         QTRY_COMPARE_WITH_TIMEOUT(server.paths.size(), 2, 10000);
@@ -1117,8 +1117,8 @@ void ListenBrainzMultiDestinationTest::bridgedRaiseIgnoreTriggerRetainsHttp200Wi
         R"(<lfm status="ok"><scrobbles accepted="1" ignored="0"><scrobble><ignoredMessage code="0"/></scrobble></scrobbles></lfm>)");
     const QByteArray okJson = QByteArrayLiteral(R"({"status":"ok"})");
 
-    auto execSql = [](const QString &dbPath, const QString &sql) {
-        auto db = muzaiten::native::SqliteDb::open(dbPath.toStdString());
+    auto execSql = [](const std::string &dbPath, const QString &sql) {
+        auto db = muzaiten::native::SqliteDb::open(dbPath);
         return db.has_value() && db->exec(sql.toStdString()).has_value();
     };
 
@@ -1127,10 +1127,10 @@ void ListenBrainzMultiDestinationTest::bridgedRaiseIgnoreTriggerRetainsHttp200Wi
         QVERIFY(dir.isValid());
         const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
         const StoreFile ledgerFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("delivery.sqlite")));
-        const QString dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
-        const Track track = makeTrack(lastfm ? QStringLiteral("BridgedIgnoreFm") : QStringLiteral("BridgedIgnoreLb"));
+        const std::string dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
+        const Track track = makeTrack(lastfm ? "BridgedIgnoreFm" : "BridgedIgnoreLb");
 
-        ListenHistoryStore store(QString::fromStdString(historyFile.path()));
+        ListenHistoryStore store(historyFile.path());
         QVERIFY(store.isOpen());
         const qint64 id = store.recordListen(track, 1700000300, {dst});
         QVERIFY(id > 0);
@@ -1140,13 +1140,13 @@ void ListenBrainzMultiDestinationTest::bridgedRaiseIgnoreTriggerRetainsHttp200Wi
             QVERIFY(ledger.seedLegacy(id, 1700000300, track, dst, false));
         }
 
-        QVERIFY(execSql(QString::fromStdString(ledgerFile.path()), QStringLiteral(
+        QVERIFY(execSql(ledgerFile.path(), QStringLiteral(
             "CREATE TRIGGER skip_sent BEFORE UPDATE OF sent ON scrobble_delivery "
             "BEGIN SELECT RAISE(IGNORE); END")));
 
         HoldingHttpServer server;
         QVERIFY(server.listen(0));
-        const QString baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
+        const std::string baseUrl = "http://127.0.0.1:" + std::to_string(server.serverPort());
 
         LastFmScrobbler fm;
         ListenBrainzScrobbler lb;
@@ -1156,12 +1156,12 @@ void ListenBrainzMultiDestinationTest::bridgedRaiseIgnoreTriggerRetainsHttp200Wi
         muzaiten::test::NativeSignalSpy lbAck(lb.backlogProcessed);
 
         if (lastfm) {
-            fm.setApiEndpoint(baseUrl + QStringLiteral("/2.0/"));
-            fm.configure(true, true, QStringLiteral("key"), QStringLiteral("secret"), QStringLiteral("session"),
+            fm.setApiEndpoint(baseUrl + "/2.0/");
+            fm.configure(true, true, "key", "secret", "session",
                          historyFile, {ledgerFile, {}, true});
         } else {
-            lb.configure(dst, QStringLiteral("LB"), ListenBrainzUrl::normalizeBase(baseUrl).apiRoot,
-                         true, true, QStringLiteral("tok"), historyFile, {ledgerFile, {}, true});
+            lb.configure(dst, "LB", ListenBrainzUrl::normalizeBase(baseUrl).apiRoot,
+                         true, true, "tok", historyFile, {ledgerFile, {}, true});
         }
 
         QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
@@ -1175,7 +1175,7 @@ void ListenBrainzMultiDestinationTest::bridgedRaiseIgnoreTriggerRetainsHttp200Wi
         QCOMPARE(lastfm ? fmAck.count() : lbAck.count(), 0);
         QCOMPARE(server.paths.size(), 1);
 
-        QVERIFY(execSql(QString::fromStdString(ledgerFile.path()), QStringLiteral("DROP TRIGGER skip_sent")));
+        QVERIFY(execSql(ledgerFile.path(), QStringLiteral("DROP TRIGGER skip_sent")));
         if (lastfm) fm.uploadBacklog();
         else lb.uploadBacklog();
 
@@ -1183,9 +1183,9 @@ void ListenBrainzMultiDestinationTest::bridgedRaiseIgnoreTriggerRetainsHttp200Wi
         QTest::qWait(150);
         QCOMPARE(server.paths.size(), 1);
 
-        ListenHistoryStore verify(QString::fromStdString(historyFile.path()));
+        ListenHistoryStore verify(historyFile.path());
         QVERIFY(verify.isOpen());
-        QVERIFY(verify.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path())));
+        QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path()));
         QCOMPARE(verify.pendingCount(dst), 0);
         QCOMPARE(verify.sentCount(dst), 1);
     }
@@ -1207,28 +1207,28 @@ void ListenBrainzMultiDestinationTest::confirmedOfflineDisconnectRetiresInFlight
             QTemporaryDir dir;
             QVERIFY(dir.isValid());
             const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
-            const QString dst = ListenHistoryStore::ListenBrainz;
-            ListenHistoryStore store(QString::fromStdString(historyFile.path()));
+            const std::string dst = ListenHistoryStore::ListenBrainz;
+            ListenHistoryStore store(historyFile.path());
             QVERIFY(store.isOpen());
-            QVERIFY(store.recordListen(makeTrack(QStringLiteral("LbOfflineDisconnect")), 1001, {dst}) > 0);
+            QVERIFY(store.recordListen(makeTrack("LbOfflineDisconnect"), 1001, {dst}) > 0);
 
             HoldingHttpServer server;
             QVERIFY(server.listen(0));
-            const QString apiRoot = ListenBrainzUrl::normalizeBase(
-                QStringLiteral("http://127.0.0.1:%1/lb").arg(server.serverPort())).apiRoot;
+            const std::string apiRoot = ListenBrainzUrl::normalizeBase(
+                "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/lb").apiRoot;
 
             ListenBrainzScrobbler worker;
             muzaiten::test::NativeSignalSpy disabled(worker.disabledAfterFailures);
 
             auto p1 = makeScrobblePermit();
-            worker.configureWithPermit(p1, dst, QStringLiteral("LB"), apiRoot,
-                                       true, true, QStringLiteral("same-token"), historyFile);
+            worker.configureWithPermit(p1, dst, "LB", apiRoot,
+                                       true, true, "same-token", historyFile);
             QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
             QCOMPARE(server.paths.size(), 1);
 
             // Go offline while request is held (temporary pause).
-            worker.configureWithPermit(p1, dst, QStringLiteral("LB"), apiRoot,
-                                       true, false, QString(), historyFile, {},
+            worker.configureWithPermit(p1, dst, "LB", apiRoot,
+                                       true, false, std::string(), historyFile, {},
                                        /*preserveSameRouteInFlight=*/true);
 
             if (failureBeforeDisconnect) {
@@ -1239,8 +1239,8 @@ void ListenBrainzMultiDestinationTest::confirmedOfflineDisconnectRetiresInFlight
             // Confirmed disconnect while offline passes preserveSameRouteInFlight=false.
             revokeScrobblePermit(p1);
             auto p2 = makeScrobblePermit();
-            worker.configureWithPermit(p2, dst, QStringLiteral("LB"), apiRoot,
-                                       true, false, QString(), historyFile, {},
+            worker.configureWithPermit(p2, dst, "LB", apiRoot,
+                                       true, false, std::string(), historyFile, {},
                                        /*preserveSameRouteInFlight=*/false);
 
             if (!failureBeforeDisconnect) {
@@ -1251,8 +1251,8 @@ void ListenBrainzMultiDestinationTest::confirmedOfflineDisconnectRetiresInFlight
             // Reconnect with the same token and go back online.
             revokeScrobblePermit(p2);
             auto p3 = makeScrobblePermit();
-            worker.configureWithPermit(p3, dst, QStringLiteral("LB"), apiRoot,
-                                       true, true, QStringLiteral("same-token"), historyFile, {},
+            worker.configureWithPermit(p3, dst, "LB", apiRoot,
+                                       true, true, "same-token", historyFile, {},
                                        /*preserveSameRouteInFlight=*/true);
 
             QTRY_COMPARE_WITH_TIMEOUT(server.paths.size(), 2, 10000);
@@ -1271,26 +1271,26 @@ void ListenBrainzMultiDestinationTest::confirmedOfflineDisconnectRetiresInFlight
             QTemporaryDir dir;
             QVERIFY(dir.isValid());
             const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
-            const QString dst = ListenHistoryStore::LastFm;
-            ListenHistoryStore store(QString::fromStdString(historyFile.path()));
+            const std::string dst = ListenHistoryStore::LastFm;
+            ListenHistoryStore store(historyFile.path());
             QVERIFY(store.isOpen());
-            QVERIFY(store.recordListen(makeTrack(QStringLiteral("FmOfflineDisconnect")), 1001, {dst}) > 0);
+            QVERIFY(store.recordListen(makeTrack("FmOfflineDisconnect"), 1001, {dst}) > 0);
 
             HoldingHttpServer server;
             QVERIFY(server.listen(0));
 
             LastFmScrobbler worker;
-            worker.setApiEndpoint(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort()));
+            worker.setApiEndpoint("http://127.0.0.1:" + std::to_string(server.serverPort()) + "/2.0/");
             muzaiten::test::NativeSignalSpy disabled(worker.disabledAfterFailures);
 
             auto p1 = makeScrobblePermit();
-            worker.configureWithPermit(p1, true, true, QStringLiteral("key"), QStringLiteral("sec"),
-                                       QStringLiteral("same-sk"), historyFile);
+            worker.configureWithPermit(p1, true, true, "key", "sec",
+                                       "same-sk", historyFile);
             QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
             QCOMPARE(server.paths.size(), 1);
 
-            worker.configureWithPermit(p1, true, false, QStringLiteral("key"), QStringLiteral("sec"),
-                                       QString(), historyFile, {}, /*preserveSameRouteInFlight=*/true);
+            worker.configureWithPermit(p1, true, false, "key", "sec",
+                                       std::string(), historyFile, {}, /*preserveSameRouteInFlight=*/true);
 
             if (failureBeforeDisconnect) {
                 server.releaseOne(200, "application/xml", invalidSessionXml);
@@ -1299,8 +1299,8 @@ void ListenBrainzMultiDestinationTest::confirmedOfflineDisconnectRetiresInFlight
 
             revokeScrobblePermit(p1);
             auto p2 = makeScrobblePermit();
-            worker.configureWithPermit(p2, true, false, QStringLiteral("key"), QStringLiteral("sec"),
-                                       QString(), historyFile, {}, /*preserveSameRouteInFlight=*/false);
+            worker.configureWithPermit(p2, true, false, "key", "sec",
+                                       std::string(), historyFile, {}, /*preserveSameRouteInFlight=*/false);
 
             if (!failureBeforeDisconnect) {
                 server.releaseOne(200, "application/xml", invalidSessionXml);
@@ -1309,8 +1309,8 @@ void ListenBrainzMultiDestinationTest::confirmedOfflineDisconnectRetiresInFlight
 
             revokeScrobblePermit(p2);
             auto p3 = makeScrobblePermit();
-            worker.configureWithPermit(p3, true, true, QStringLiteral("key"), QStringLiteral("sec"),
-                                       QStringLiteral("same-sk"), historyFile, {},
+            worker.configureWithPermit(p3, true, true, "key", "sec",
+                                       "same-sk", historyFile, {},
                                        /*preserveSameRouteInFlight=*/true);
 
             QTRY_COMPARE_WITH_TIMEOUT(server.paths.size(), 2, 10000);
@@ -1331,13 +1331,13 @@ void ListenBrainzMultiDestinationTest::pendingMarkOwedReplayRaiseIgnorePreserves
         R"(<lfm status="ok"><scrobbles accepted="2" ignored="0"><scrobble><ignoredMessage code="0"/></scrobble></scrobbles></lfm>)");
     const QByteArray okJson = QByteArrayLiteral(R"({"status":"ok"})");
 
-    auto execSql = [](const QString &dbPath, const QString &sql) {
-        auto db = muzaiten::native::SqliteDb::open(dbPath.toStdString());
+    auto execSql = [](const std::string &dbPath, const QString &sql) {
+        auto db = muzaiten::native::SqliteDb::open(dbPath);
         return db.has_value() && db->exec(sql.toStdString()).has_value();
     };
-    auto pendingOps = [](const QString &dbPath) {
+    auto pendingOps = [](const std::string &dbPath) {
         int count = -1;
-        if (auto db = muzaiten::native::SqliteDb::open(dbPath.toStdString())) {
+        if (auto db = muzaiten::native::SqliteDb::open(dbPath)) {
             if (auto q = db->prepare("SELECT COUNT(*) FROM scrobble_bridge_pending_op")) {
                 if (auto r = q->step(); r && *r) count = q->columnInt(0);
             }
@@ -1350,11 +1350,11 @@ void ListenBrainzMultiDestinationTest::pendingMarkOwedReplayRaiseIgnorePreserves
         QVERIFY(dir.isValid());
         const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
         const StoreFile ledgerFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("delivery.sqlite")));
-        const QString dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
-        const Track bridgedTrack = makeTrack(QStringLiteral("MarkOwedBridged"));
-        const Track nativeTrack = makeTrack(QStringLiteral("MarkOwedNative"));
+        const std::string dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
+        const Track bridgedTrack = makeTrack("MarkOwedBridged");
+        const Track nativeTrack = makeTrack("MarkOwedNative");
 
-        ListenHistoryStore writer(QString::fromStdString(historyFile.path()));
+        ListenHistoryStore writer(historyFile.path());
         QVERIFY(writer.isOpen());
         const qint64 bridged = writer.recordListen(bridgedTrack, 1700000701, {dst});
         const qint64 native = writer.recordListen(nativeTrack, 1700000702, {dst});
@@ -1364,12 +1364,12 @@ void ListenBrainzMultiDestinationTest::pendingMarkOwedReplayRaiseIgnorePreserves
             QVERIFY(ledger.isOpen());
             QVERIFY(ledger.seedLegacy(bridged, 1700000701, bridgedTrack, dst, false));
         }
-        writer.setBridgedDeliveriesPath(QString::fromStdString(ledgerFile.path()));
+        writer.setBridgedDeliveriesPath(ledgerFile.path());
         QCOMPARE(writer.clearPending(dst), 2);
 
         HoldingHttpServer server;
         QVERIFY(server.listen(0));
-        const QString baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
+        const std::string baseUrl = "http://127.0.0.1:" + std::to_string(server.serverPort());
 
         LastFmScrobbler fm;
         ListenBrainzScrobbler lb;
@@ -1380,12 +1380,12 @@ void ListenBrainzMultiDestinationTest::pendingMarkOwedReplayRaiseIgnorePreserves
 
         // Open the worker before the pending mark_owed intent is created.
         if (lastfm) {
-            fm.setApiEndpoint(baseUrl + QStringLiteral("/2.0/"));
-            fm.configure(true, true, QStringLiteral("key"), QStringLiteral("secret"), QStringLiteral("session"),
+            fm.setApiEndpoint(baseUrl + "/2.0/");
+            fm.configure(true, true, "key", "secret", "session",
                          historyFile, {ledgerFile, {}, true});
         } else {
-            lb.configure(dst, QStringLiteral("LB"), ListenBrainzUrl::normalizeBase(baseUrl).apiRoot,
-                         true, true, QStringLiteral("tok"), historyFile, {ledgerFile, {}, true});
+            lb.configure(dst, "LB", ListenBrainzUrl::normalizeBase(baseUrl).apiRoot,
+                         true, true, "tok", historyFile, {ledgerFile, {}, true});
         }
         QTest::qWait(100);
         QCOMPARE(server.paths.size(), 0);
@@ -1394,7 +1394,7 @@ void ListenBrainzMultiDestinationTest::pendingMarkOwedReplayRaiseIgnorePreserves
         QVERIFY(writer.beginBatch());
         QCOMPARE(writer.markOwed(dst, {bridged, native}), 2);
         writer.rollbackBatch();
-        QCOMPARE(pendingOps(QString::fromStdString(ledgerFile.path())), 1);
+        QCOMPARE(pendingOps(ledgerFile.path()), 1);
 
         if (lastfm) fm.uploadBacklog();
         else lb.uploadBacklog();
@@ -1405,7 +1405,7 @@ void ListenBrainzMultiDestinationTest::pendingMarkOwedReplayRaiseIgnorePreserves
         QVERIFY(server.bodies.first().contains("MarkOwedNative"));
 
         // Suppress only the native INSERT during replay, then release HTTP 200.
-        QVERIFY(execSql(QString::fromStdString(historyFile.path()), QStringLiteral(
+        QVERIFY(execSql(historyFile.path(), QStringLiteral(
             "CREATE TRIGGER block_native_replay BEFORE INSERT ON listen_deliveries "
             "WHEN NEW.listen_id = %1 BEGIN SELECT RAISE(IGNORE); END").arg(native)));
 
@@ -1415,24 +1415,24 @@ void ListenBrainzMultiDestinationTest::pendingMarkOwedReplayRaiseIgnorePreserves
         QTRY_COMPARE_WITH_TIMEOUT(lastfm ? fmFail.count() : lbFail.count(), 1, 10000);
         QTest::qWait(150);
         QCOMPARE(lastfm ? fmAck.count() : lbAck.count(), 0);
-        QCOMPARE(pendingOps(QString::fromStdString(ledgerFile.path())), 1);
+        QCOMPARE(pendingOps(ledgerFile.path()), 1);
         QCOMPARE(server.paths.size(), 1);
 
         // Lift the trigger and retry settlement locally without re-posting.
-        QVERIFY(execSql(QString::fromStdString(historyFile.path()), QStringLiteral("DROP TRIGGER block_native_replay")));
+        QVERIFY(execSql(historyFile.path(), QStringLiteral("DROP TRIGGER block_native_replay")));
         if (lastfm) fm.uploadBacklog();
         else lb.uploadBacklog();
 
         QTRY_COMPARE_WITH_TIMEOUT(lastfm ? fmAck.count() : lbAck.count(), 1, 10000);
         QTest::qWait(150);
         QCOMPARE(server.paths.size(), 1);
-        QCOMPARE(pendingOps(QString::fromStdString(ledgerFile.path())), 0);
+        QCOMPARE(pendingOps(ledgerFile.path()), 0);
         const int reportedSent = lastfm ? fmAck.first().at(0).toInt() : lbAck.first().at(1).toInt();
         QCOMPARE(reportedSent, 2);
 
-        ListenHistoryStore verify(QString::fromStdString(historyFile.path()));
+        ListenHistoryStore verify(historyFile.path());
         QVERIFY(verify.isOpen());
-        QVERIFY(verify.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path())));
+        QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path()));
         QCOMPARE(verify.pendingCount(dst), 0);
         QCOMPARE(verify.sentCount(dst), 2);
     }
@@ -1444,8 +1444,8 @@ void ListenBrainzMultiDestinationTest::mixedBatchRetainsExactDeliveredCountAcros
         R"(<lfm status="ok"><scrobbles accepted="2" ignored="0"><scrobble><ignoredMessage code="0"/></scrobble></scrobbles></lfm>)");
     const QByteArray okJson = QByteArrayLiteral(R"({"status":"ok"})");
 
-    auto execSql = [](const QString &dbPath, const QString &sql) {
-        auto db = muzaiten::native::SqliteDb::open(dbPath.toStdString());
+    auto execSql = [](const std::string &dbPath, const QString &sql) {
+        auto db = muzaiten::native::SqliteDb::open(dbPath);
         return db.has_value() && db->exec(sql.toStdString()).has_value();
     };
 
@@ -1454,11 +1454,11 @@ void ListenBrainzMultiDestinationTest::mixedBatchRetainsExactDeliveredCountAcros
         QVERIFY(dir.isValid());
         const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
         const StoreFile ledgerFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("delivery.sqlite")));
-        const QString dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
-        const Track bridgedTrack = makeTrack(QStringLiteral("MixedBridged"));
-        const Track nativeTrack = makeTrack(QStringLiteral("MixedNative"));
+        const std::string dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
+        const Track bridgedTrack = makeTrack("MixedBridged");
+        const Track nativeTrack = makeTrack("MixedNative");
 
-        ListenHistoryStore store(QString::fromStdString(historyFile.path()));
+        ListenHistoryStore store(historyFile.path());
         QVERIFY(store.isOpen());
         const qint64 bridged = store.recordListen(bridgedTrack, 1700000801, {dst});
         const qint64 native = store.recordListen(nativeTrack, 1700000802, {dst});
@@ -1471,13 +1471,13 @@ void ListenBrainzMultiDestinationTest::mixedBatchRetainsExactDeliveredCountAcros
 
         // Suppress only the native sent UPDATE while letting the bridged
         // delivery acknowledgement commit cleanly.
-        QVERIFY(execSql(QString::fromStdString(historyFile.path()), QStringLiteral(
+        QVERIFY(execSql(historyFile.path(), QStringLiteral(
             "CREATE TRIGGER skip_native_sent BEFORE UPDATE OF sent ON listen_deliveries "
             "BEGIN SELECT RAISE(IGNORE); END")));
 
         HoldingHttpServer server;
         QVERIFY(server.listen(0));
-        const QString baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
+        const std::string baseUrl = "http://127.0.0.1:" + std::to_string(server.serverPort());
 
         LastFmScrobbler fm;
         ListenBrainzScrobbler lb;
@@ -1487,12 +1487,12 @@ void ListenBrainzMultiDestinationTest::mixedBatchRetainsExactDeliveredCountAcros
         muzaiten::test::NativeSignalSpy lbAck(lb.backlogProcessed);
 
         if (lastfm) {
-            fm.setApiEndpoint(baseUrl + QStringLiteral("/2.0/"));
-            fm.configure(true, true, QStringLiteral("key"), QStringLiteral("secret"), QStringLiteral("session"),
+            fm.setApiEndpoint(baseUrl + "/2.0/");
+            fm.configure(true, true, "key", "secret", "session",
                          historyFile, {ledgerFile, {}, true});
         } else {
-            lb.configure(dst, QStringLiteral("LB"), ListenBrainzUrl::normalizeBase(baseUrl).apiRoot,
-                         true, true, QStringLiteral("tok"), historyFile, {ledgerFile, {}, true});
+            lb.configure(dst, "LB", ListenBrainzUrl::normalizeBase(baseUrl).apiRoot,
+                         true, true, "tok", historyFile, {ledgerFile, {}, true});
         }
 
         QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
@@ -1509,7 +1509,7 @@ void ListenBrainzMultiDestinationTest::mixedBatchRetainsExactDeliveredCountAcros
         QCOMPARE(server.paths.size(), 1);
 
         // Lift the native write refusal and retry local settlement.
-        QVERIFY(execSql(QString::fromStdString(historyFile.path()), QStringLiteral("DROP TRIGGER skip_native_sent")));
+        QVERIFY(execSql(historyFile.path(), QStringLiteral("DROP TRIGGER skip_native_sent")));
         if (lastfm) fm.uploadBacklog();
         else lb.uploadBacklog();
 
@@ -1524,9 +1524,9 @@ void ListenBrainzMultiDestinationTest::mixedBatchRetainsExactDeliveredCountAcros
         QCOMPARE(reportedSkipped, 0);
         QCOMPARE(reportedRemaining, 0);
 
-        ListenHistoryStore verify(QString::fromStdString(historyFile.path()));
+        ListenHistoryStore verify(historyFile.path());
         QVERIFY(verify.isOpen());
-        QVERIFY(verify.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path())));
+        QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path()));
         QCOMPARE(verify.pendingCount(dst), 0);
         QCOMPARE(verify.sentCount(dst), 2);
     }
@@ -1544,16 +1544,16 @@ void ListenBrainzMultiDestinationTest::singleDestinationDisableAndReenableDoesNo
                 QTemporaryDir dir;
                 QVERIFY(dir.isValid());
                 const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
-                const QString dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
+                const std::string dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
 
-                ListenHistoryStore store(QString::fromStdString(historyFile.path()));
+                ListenHistoryStore store(historyFile.path());
                 QVERIFY(store.isOpen());
-                QVERIFY(store.recordListen(makeTrack(QStringLiteral("ToggleSingle")), 1700000901, {dst}) > 0);
+                QVERIFY(store.recordListen(makeTrack("ToggleSingle"), 1700000901, {dst}) > 0);
 
                 HoldingHttpServer server;
                 QVERIFY(server.listen(0));
-                const QString baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
-                const QString apiRoot = ListenBrainzUrl::normalizeBase(baseUrl).apiRoot;
+                const std::string baseUrl = "http://127.0.0.1:" + std::to_string(server.serverPort());
+                const std::string apiRoot = ListenBrainzUrl::normalizeBase(baseUrl).apiRoot;
 
                 LastFmScrobbler fm;
                 ListenBrainzScrobbler lb;
@@ -1561,10 +1561,10 @@ void ListenBrainzMultiDestinationTest::singleDestinationDisableAndReenableDoesNo
                 muzaiten::test::NativeSignalSpy lbAck(lb.backlogProcessed);
 
                 if (lastfm) {
-                    fm.setApiEndpoint(baseUrl + QStringLiteral("/2.0/"));
-                    fm.configure(true, true, QStringLiteral("key"), QStringLiteral("sec"), QStringLiteral("sk"), historyFile);
+                    fm.setApiEndpoint(baseUrl + "/2.0/");
+                    fm.configure(true, true, "key", "sec", "sk", historyFile);
                 } else {
-                    lb.configure(dst, QStringLiteral("LB"), apiRoot, true, true, QStringLiteral("tok"), historyFile);
+                    lb.configure(dst, "LB", apiRoot, true, true, "tok", historyFile);
                 }
 
                 QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
@@ -1572,11 +1572,11 @@ void ListenBrainzMultiDestinationTest::singleDestinationDisableAndReenableDoesNo
 
                 // Toggle this single destination off while uploadAllowed remains true.
                 if (lastfm) {
-                    fm.configure(false, true, QStringLiteral("key"), QStringLiteral("sec"),
-                                 emptyTokenOnDisable ? QString() : QStringLiteral("sk"), historyFile);
+                    fm.configure(false, true, "key", "sec",
+                                 emptyTokenOnDisable ? std::string() : "sk", historyFile);
                 } else {
-                    lb.configure(dst, QStringLiteral("LB"), apiRoot, false, true,
-                                 emptyTokenOnDisable ? QString() : QStringLiteral("tok"), historyFile);
+                    lb.configure(dst, "LB", apiRoot, false, true,
+                                 emptyTokenOnDisable ? std::string() : "tok", historyFile);
                 }
 
                 if (respondWhileDisabled) {
@@ -1590,9 +1590,9 @@ void ListenBrainzMultiDestinationTest::singleDestinationDisableAndReenableDoesNo
 
                 // Re-enable the same destination on the matching route.
                 if (lastfm) {
-                    fm.configure(true, true, QStringLiteral("key"), QStringLiteral("sec"), QStringLiteral("sk"), historyFile);
+                    fm.configure(true, true, "key", "sec", "sk", historyFile);
                 } else {
-                    lb.configure(dst, QStringLiteral("LB"), apiRoot, true, true, QStringLiteral("tok"), historyFile);
+                    lb.configure(dst, "LB", apiRoot, true, true, "tok", historyFile);
                 }
 
                 if (!respondWhileDisabled) {
@@ -1630,8 +1630,8 @@ void ListenBrainzMultiDestinationTest::lastFmTracksAcceptedAndIgnoredDisposition
         R"(<scrobble><ignoredMessage code="0"/></scrobble>)"
         R"(</scrobbles></lfm>)");
 
-    auto execSql = [](const QString &dbPath, const QString &sql) {
-        auto db = muzaiten::native::SqliteDb::open(dbPath.toStdString());
+    auto execSql = [](const std::string &dbPath, const QString &sql) {
+        auto db = muzaiten::native::SqliteDb::open(dbPath);
         return db.has_value() && db->exec(sql.toStdString()).has_value();
     };
 
@@ -1653,11 +1653,11 @@ void ListenBrainzMultiDestinationTest::lastFmTracksAcceptedAndIgnoredDisposition
         QVERIFY(dir.isValid());
         const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
         const StoreFile ledgerFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("delivery.sqlite")));
-        const QString dst = ListenHistoryStore::LastFm;
-        const Track bridgedTrack = makeTrack(QStringLiteral("DispBridged"));
-        const Track nativeTrack = makeTrack(QStringLiteral("DispNative"));
+        const std::string dst = ListenHistoryStore::LastFm;
+        const Track bridgedTrack = makeTrack("DispBridged");
+        const Track nativeTrack = makeTrack("DispNative");
 
-        ListenHistoryStore store(QString::fromStdString(historyFile.path()));
+        ListenHistoryStore store(historyFile.path());
         QVERIFY(store.isOpen());
         const qint64 bridged = store.recordListen(bridgedTrack, 1700001001, {dst});
         const qint64 native = store.recordListen(nativeTrack, 1700001002, {dst});
@@ -1669,7 +1669,7 @@ void ListenBrainzMultiDestinationTest::lastFmTracksAcceptedAndIgnoredDisposition
         }
 
         if (c.blockNativeFirst) {
-            QVERIFY(execSql(QString::fromStdString(historyFile.path()), QStringLiteral(
+            QVERIFY(execSql(historyFile.path(), QStringLiteral(
                 "CREATE TRIGGER skip_disp_native_sent BEFORE UPDATE OF sent ON listen_deliveries "
                 "BEGIN SELECT RAISE(IGNORE); END")));
         }
@@ -1679,8 +1679,8 @@ void ListenBrainzMultiDestinationTest::lastFmTracksAcceptedAndIgnoredDisposition
         LastFmScrobbler fm;
         muzaiten::test::NativeSignalSpy fmFail(fm.submissionFailed);
         muzaiten::test::NativeSignalSpy fmAck(fm.backlogProcessed);
-        fm.setApiEndpoint(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(server.serverPort()));
-        fm.configure(true, true, QStringLiteral("key"), QStringLiteral("secret"), QStringLiteral("session"),
+        fm.setApiEndpoint("http://127.0.0.1:" + std::to_string(server.serverPort()) + "/2.0/");
+        fm.configure(true, true, "key", "secret", "session",
                      historyFile, {ledgerFile, {}, true});
 
         QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
@@ -1693,7 +1693,7 @@ void ListenBrainzMultiDestinationTest::lastFmTracksAcceptedAndIgnoredDisposition
             QCOMPARE(fmAck.count(), 0);
             QCOMPARE(server.paths.size(), 1);
 
-            QVERIFY(execSql(QString::fromStdString(historyFile.path()), QStringLiteral("DROP TRIGGER skip_disp_native_sent")));
+            QVERIFY(execSql(historyFile.path(), QStringLiteral("DROP TRIGGER skip_disp_native_sent")));
             fm.uploadBacklog();
         }
 
@@ -1705,9 +1705,9 @@ void ListenBrainzMultiDestinationTest::lastFmTracksAcceptedAndIgnoredDisposition
         QCOMPARE(fmAck.first().at(1).toInt(), c.expectSkipped);
         QCOMPARE(fmAck.first().at(2).toInt(), 0);
 
-        ListenHistoryStore verify(QString::fromStdString(historyFile.path()));
+        ListenHistoryStore verify(historyFile.path());
         QVERIFY(verify.isOpen());
-        QVERIFY(verify.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path())));
+        QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path()));
         QCOMPARE(verify.pendingCount(dst), 0);
         QCOMPARE(verify.sentCount(dst), 2);
     }
@@ -1724,18 +1724,18 @@ void ListenBrainzMultiDestinationTest::permitRevokedAfterSkipSettlementPreventsP
         QVERIFY(dir.isValid());
         const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
         const StoreFile ledgerFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("delivery.sqlite")));
-        const QString dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
+        const std::string dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
 
-        Track skippedTrack = makeTrack(QStringLiteral("SkippedHead"));
+        Track skippedTrack = makeTrack("SkippedHead");
         if (lastfm) {
             skippedTrack.durationMs = 10000;
         } else {
             skippedTrack.artistName.clear();
             skippedTrack.albumArtistName.clear();
         }
-        const Track validTrack = makeTrack(QStringLiteral("ValidAfterSkip"));
+        const Track validTrack = makeTrack("ValidAfterSkip");
 
-        ListenHistoryStore store(QString::fromStdString(historyFile.path()));
+        ListenHistoryStore store(historyFile.path());
         QVERIFY(store.isOpen());
         const qint64 skipId = store.recordListen(skippedTrack, 1700001101, {dst});
         const qint64 validId = store.recordListen(validTrack, 1700001102, {dst});
@@ -1748,8 +1748,8 @@ void ListenBrainzMultiDestinationTest::permitRevokedAfterSkipSettlementPreventsP
 
         HoldingHttpServer server;
         QVERIFY(server.listen(0));
-        const QString baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
-        const QString apiRoot = ListenBrainzUrl::normalizeBase(baseUrl).apiRoot;
+        const std::string baseUrl = "http://127.0.0.1:" + std::to_string(server.serverPort());
+        const std::string apiRoot = ListenBrainzUrl::normalizeBase(baseUrl).apiRoot;
 
         LastFmScrobbler fm;
         ListenBrainzScrobbler lb;
@@ -1759,18 +1759,18 @@ void ListenBrainzMultiDestinationTest::permitRevokedAfterSkipSettlementPreventsP
         auto permit1 = makeScrobblePermit();
         muzaiten::native::ScopedConnection revokeOnSkip;
         if (lastfm) {
-            fm.setApiEndpoint(baseUrl + QStringLiteral("/2.0/"));
+            fm.setApiEndpoint(baseUrl + "/2.0/");
             revokeOnSkip = fm.backlogProcessed.connectScoped([permit1](int, int skipped, int) {
                 if (skipped > 0) revokeScrobblePermit(permit1);
             });
-            fm.configureWithPermit(permit1, true, true, QStringLiteral("key"), QStringLiteral("sec"),
-                                   QStringLiteral("sk"), historyFile, {ledgerFile, {}, true});
+            fm.configureWithPermit(permit1, true, true, "key", "sec",
+                                   "sk", historyFile, {ledgerFile, {}, true});
         } else {
-            revokeOnSkip = lb.backlogProcessed.connectScoped([permit1](const QString &, int, int skipped, int) {
+            revokeOnSkip = lb.backlogProcessed.connectScoped([permit1](const std::string &, int, int skipped, int) {
                 if (skipped > 0) revokeScrobblePermit(permit1);
             });
-            lb.configureWithPermit(permit1, dst, QStringLiteral("LB"), apiRoot, true, true,
-                                   QStringLiteral("tok"), historyFile, {ledgerFile, {}, true});
+            lb.configureWithPermit(permit1, dst, "LB", apiRoot, true, true,
+                                   "tok", historyFile, {ledgerFile, {}, true});
         }
 
         // Permit revoked right after skip settlement must stop dispatch before any POST starts.
@@ -1786,9 +1786,9 @@ void ListenBrainzMultiDestinationTest::permitRevokedAfterSkipSettlementPreventsP
         QCOMPARE(server.paths.size(), 0);
 
         {
-            ListenHistoryStore mid(QString::fromStdString(historyFile.path()));
+            ListenHistoryStore mid(historyFile.path());
             QVERIFY(mid.isOpen());
-            QVERIFY(mid.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path())));
+            QVERIFY(mid.bindBridgedDeliveries(ledgerFile.path()));
             QCOMPARE(mid.sentCount(dst), 1);
             QCOMPARE(mid.pendingCount(dst), 1);
         }
@@ -1797,11 +1797,11 @@ void ListenBrainzMultiDestinationTest::permitRevokedAfterSkipSettlementPreventsP
         revokeOnSkip.disconnect();
         auto permit2 = makeScrobblePermit();
         if (lastfm) {
-            fm.configureWithPermit(permit2, true, true, QStringLiteral("key"), QStringLiteral("sec"),
-                                   QStringLiteral("sk"), historyFile, {ledgerFile, {}, true});
+            fm.configureWithPermit(permit2, true, true, "key", "sec",
+                                   "sk", historyFile, {ledgerFile, {}, true});
         } else {
-            lb.configureWithPermit(permit2, dst, QStringLiteral("LB"), apiRoot, true, true,
-                                   QStringLiteral("tok"), historyFile, {ledgerFile, {}, true});
+            lb.configureWithPermit(permit2, dst, "LB", apiRoot, true, true,
+                                   "tok", historyFile, {ledgerFile, {}, true});
         }
 
         QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
@@ -1814,9 +1814,9 @@ void ListenBrainzMultiDestinationTest::permitRevokedAfterSkipSettlementPreventsP
         QTRY_COMPARE_WITH_TIMEOUT(lastfm ? fmAck.count() : lbAck.count(), 2, 10000);
         QCOMPARE(server.paths.size(), 1);
 
-        ListenHistoryStore verify(QString::fromStdString(historyFile.path()));
+        ListenHistoryStore verify(historyFile.path());
         QVERIFY(verify.isOpen());
-        QVERIFY(verify.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path())));
+        QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path()));
         QCOMPARE(verify.pendingCount(dst), 0);
         QCOMPARE(verify.sentCount(dst), 2);
     }
@@ -1831,12 +1831,12 @@ void ListenBrainzMultiDestinationTest::restartingWhileOfflineSettlesPersistedHtt
         R"(</scrobbles></lfm>)");
     const QByteArray okJson = QByteArrayLiteral(R"({"status":"ok"})");
 
-    auto metaValueSql = [](const QString &dbPath, const QString &key) {
+    auto metaValueSql = [](const std::string &dbPath, const std::string &key) {
         QString value;
-        if (auto db = muzaiten::native::SqliteDb::open(dbPath.toStdString())) {
+        if (auto db = muzaiten::native::SqliteDb::open(dbPath)) {
             if (auto q = db->prepare(
                     "SELECT value FROM scrobble_meta WHERE generation_id='legacy-installation' AND key=?")) {
-                q->bind(1, key.toStdString());
+                q->bind(1, key);
                 if (auto r = q->step(); r && *r) value = QString::fromStdString(q->columnText(0));
             }
         }
@@ -1851,12 +1851,12 @@ void ListenBrainzMultiDestinationTest::restartingWhileOfflineSettlesPersistedHtt
             QVERIFY(dir.isValid());
             const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
             const StoreFile ledgerFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("delivery.sqlite")));
-            const QString dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
-            const Track bridgedTrack = makeTrack(QStringLiteral("OfflineRestartBridged"));
-            const Track nativeTrack = makeTrack(QStringLiteral("OfflineRestartNative"));
+            const std::string dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
+            const Track bridgedTrack = makeTrack("OfflineRestartBridged");
+            const Track nativeTrack = makeTrack("OfflineRestartNative");
 
             {
-                ListenHistoryStore store(QString::fromStdString(historyFile.path()));
+                ListenHistoryStore store(historyFile.path());
                 QVERIFY(store.isOpen());
                 const qint64 bridgedId = store.recordListen(bridgedTrack, 1700001201, {dst});
                 const qint64 nativeId = store.recordListen(nativeTrack, 1700001202, {dst});
@@ -1868,9 +1868,9 @@ void ListenBrainzMultiDestinationTest::restartingWhileOfflineSettlesPersistedHtt
 
             HoldingHttpServer server;
             QVERIFY(server.listen(0));
-            const QString baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
-            const QString apiRoot = ListenBrainzUrl::normalizeBase(baseUrl).apiRoot;
-            const QString ackKey = QStringLiteral("pending-ack/") + dst;
+            const std::string baseUrl = "http://127.0.0.1:" + std::to_string(server.serverPort());
+            const std::string apiRoot = ListenBrainzUrl::normalizeBase(baseUrl).apiRoot;
+            const std::string ackKey = "pending-ack/" + dst;
 
             auto firstFm = std::make_unique<LastFmScrobbler>();
             auto firstLb = std::make_unique<ListenBrainzScrobbler>();
@@ -1879,12 +1879,12 @@ void ListenBrainzMultiDestinationTest::restartingWhileOfflineSettlesPersistedHtt
 
             auto p1 = makeScrobblePermit();
             if (lastfm) {
-                firstFm->setApiEndpoint(baseUrl + QStringLiteral("/2.0/"));
-                firstFm->configureWithPermit(p1, true, true, QStringLiteral("key"), QStringLiteral("secret-1"),
-                                             QStringLiteral("session-1"), historyFile, {ledgerFile, {}, true});
+                firstFm->setApiEndpoint(baseUrl + "/2.0/");
+                firstFm->configureWithPermit(p1, true, true, "key", "secret-1",
+                                             "session-1", historyFile, {ledgerFile, {}, true});
             } else {
-                firstLb->configureWithPermit(p1, dst, QStringLiteral("LB"), apiRoot, true, true,
-                                             QStringLiteral("token-1"), historyFile, {ledgerFile, {}, true});
+                firstLb->configureWithPermit(p1, dst, "LB", apiRoot, true, true,
+                                             "token-1", historyFile, {ledgerFile, {}, true});
             }
 
             QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
@@ -1896,12 +1896,12 @@ void ListenBrainzMultiDestinationTest::restartingWhileOfflineSettlesPersistedHtt
             revokeScrobblePermit(p1);
             auto pOffline = makeScrobblePermit();
             if (lastfm) {
-                firstFm->configureWithPermit(pOffline, true, false, QStringLiteral("key"), QStringLiteral("secret-1"),
-                                             QString(), historyFile, {ledgerFile, {}, true},
+                firstFm->configureWithPermit(pOffline, true, false, "key", "secret-1",
+                                             std::string(), historyFile, {ledgerFile, {}, true},
                                              /*preserveSameRouteInFlight=*/true);
             } else {
-                firstLb->configureWithPermit(pOffline, dst, QStringLiteral("LB"), apiRoot, true, false,
-                                             QString(), historyFile, {ledgerFile, {}, true},
+                firstLb->configureWithPermit(pOffline, dst, "LB", apiRoot, true, false,
+                                             std::string(), historyFile, {ledgerFile, {}, true},
                                              /*preserveSameRouteInFlight=*/true);
             }
 
@@ -1911,16 +1911,16 @@ void ListenBrainzMultiDestinationTest::restartingWhileOfflineSettlesPersistedHtt
 
             // Acceptance must be durably recorded without settling delivery rows while offline
             // and without storing raw credentials in SQLite.
-            const QString storedAck = metaValueSql(QString::fromStdString(ledgerFile.path()), ackKey);
+            const QString storedAck = metaValueSql(ledgerFile.path(), ackKey);
             QVERIFY(!storedAck.isEmpty());
             QVERIFY(!storedAck.contains(QStringLiteral("session-1")));
             QVERIFY(!storedAck.contains(QStringLiteral("secret-1")));
             QVERIFY(!storedAck.contains(QStringLiteral("token-1")));
             QCOMPARE(lastfm ? firstFmAck.count() : firstLbAck.count(), 0);
             {
-                ListenHistoryStore check(QString::fromStdString(historyFile.path()));
+                ListenHistoryStore check(historyFile.path());
                 QVERIFY(check.isOpen());
-                QVERIFY(check.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path())));
+                QVERIFY(check.bindBridgedDeliveries(ledgerFile.path()));
                 QCOMPARE(check.pendingCount(dst), 2);
                 QCOMPARE(check.sentCount(dst), 0);
             }
@@ -1929,19 +1929,19 @@ void ListenBrainzMultiDestinationTest::restartingWhileOfflineSettlesPersistedHtt
                 revokeScrobblePermit(pOffline);
                 auto pOnline = makeScrobblePermit();
                 if (lastfm) {
-                    firstFm->configureWithPermit(pOnline, true, true, QStringLiteral("key"), QStringLiteral("secret-1"),
-                                                 QStringLiteral("session-1"), historyFile, {ledgerFile, {}, true},
+                    firstFm->configureWithPermit(pOnline, true, true, "key", "secret-1",
+                                                 "session-1", historyFile, {ledgerFile, {}, true},
                                                  /*preserveSameRouteInFlight=*/true);
                 } else {
-                    firstLb->configureWithPermit(pOnline, dst, QStringLiteral("LB"), apiRoot, true, true,
-                                                 QStringLiteral("token-1"), historyFile, {ledgerFile, {}, true},
+                    firstLb->configureWithPermit(pOnline, dst, "LB", apiRoot, true, true,
+                                                 "token-1", historyFile, {ledgerFile, {}, true},
                                                  /*preserveSameRouteInFlight=*/true);
                 }
                 QTRY_COMPARE_WITH_TIMEOUT(lastfm ? firstFmAck.count() : firstLbAck.count(), 1, 10000);
                 QTest::qWait(150);
                 QCOMPARE(server.paths.size(), 1);
                 QCOMPARE(lastfm ? firstFmAck.first().at(0).toInt() : firstLbAck.first().at(1).toInt(), 2);
-                QVERIFY(metaValueSql(QString::fromStdString(ledgerFile.path()), ackKey).isEmpty());
+                QVERIFY(metaValueSql(ledgerFile.path(), ackKey).isEmpty());
             } else {
                 // Tear down the worker while still offline (simulating process restart).
                 revokeScrobblePermit(pOffline);
@@ -1956,29 +1956,29 @@ void ListenBrainzMultiDestinationTest::restartingWhileOfflineSettlesPersistedHtt
                 // Boot offline first, then come back online.
                 auto pBootOffline = makeScrobblePermit();
                 if (lastfm) {
-                    restartedFm.setApiEndpoint(baseUrl + QStringLiteral("/2.0/"));
-                    restartedFm.configureWithPermit(pBootOffline, true, false, QStringLiteral("key"),
-                                                    QStringLiteral("secret-1"), QString(),
+                    restartedFm.setApiEndpoint(baseUrl + "/2.0/");
+                    restartedFm.configureWithPermit(pBootOffline, true, false, "key",
+                                                    "secret-1", std::string(),
                                                     historyFile, {ledgerFile, {}, true});
                 } else {
-                    restartedLb.configureWithPermit(pBootOffline, dst, QStringLiteral("LB"), apiRoot, true, false,
-                                                    QString(), historyFile, {ledgerFile, {}, true});
+                    restartedLb.configureWithPermit(pBootOffline, dst, "LB", apiRoot, true, false,
+                                                    std::string(), historyFile, {ledgerFile, {}, true});
                 }
                 QTest::qWait(100);
                 QCOMPARE(server.paths.size(), 1);
-                QVERIFY(!metaValueSql(QString::fromStdString(ledgerFile.path()), ackKey).isEmpty());
+                QVERIFY(!metaValueSql(ledgerFile.path(), ackKey).isEmpty());
 
                 revokeScrobblePermit(pBootOffline);
                 auto pBootOnline = makeScrobblePermit();
-                const QString nextCred = (mode == Mode::RestartSameRoute)
-                    ? (lastfm ? QStringLiteral("session-1") : QStringLiteral("token-1"))
-                    : (lastfm ? QStringLiteral("session-2") : QStringLiteral("token-2"));
+                const std::string nextCred = (mode == Mode::RestartSameRoute)
+                    ? (lastfm ? std::string("session-1") : std::string("token-1"))
+                    : (lastfm ? std::string("session-2") : std::string("token-2"));
                 if (lastfm) {
-                    restartedFm.configureWithPermit(pBootOnline, true, true, QStringLiteral("key"),
-                                                    QStringLiteral("secret-1"), nextCred,
+                    restartedFm.configureWithPermit(pBootOnline, true, true, "key",
+                                                    "secret-1", nextCred,
                                                     historyFile, {ledgerFile, {}, true});
                 } else {
-                    restartedLb.configureWithPermit(pBootOnline, dst, QStringLiteral("LB"), apiRoot, true, true,
+                    restartedLb.configureWithPermit(pBootOnline, dst, "LB", apiRoot, true, true,
                                                     nextCred, historyFile, {ledgerFile, {}, true});
                 }
 
@@ -1987,20 +1987,20 @@ void ListenBrainzMultiDestinationTest::restartingWhileOfflineSettlesPersistedHtt
                     QTest::qWait(150);
                     QCOMPARE(server.paths.size(), 1);
                     QCOMPARE(lastfm ? restartedFmAck.first().at(0).toInt() : restartedLbAck.first().at(1).toInt(), 2);
-                    QVERIFY(metaValueSql(QString::fromStdString(ledgerFile.path()), ackKey).isEmpty());
+                    QVERIFY(metaValueSql(ledgerFile.path(), ackKey).isEmpty());
                 } else {
                     QTRY_COMPARE_WITH_TIMEOUT(server.paths.size(), 2, 10000);
                     QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
                     if (lastfm) server.releaseOne(200, "application/xml", okXml);
                     else server.releaseOne(200, "application/json", okJson);
                     QTRY_COMPARE_WITH_TIMEOUT(lastfm ? restartedFmAck.count() : restartedLbAck.count(), 1, 10000);
-                    QVERIFY(metaValueSql(QString::fromStdString(ledgerFile.path()), ackKey).isEmpty());
+                    QVERIFY(metaValueSql(ledgerFile.path(), ackKey).isEmpty());
                 }
             }
 
-            ListenHistoryStore verify(QString::fromStdString(historyFile.path()));
+            ListenHistoryStore verify(historyFile.path());
             QVERIFY(verify.isOpen());
-            QVERIFY(verify.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path())));
+            QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path()));
             QCOMPARE(verify.pendingCount(dst), 0);
             QCOMPARE(verify.sentCount(dst), 2);
         }
@@ -2009,8 +2009,8 @@ void ListenBrainzMultiDestinationTest::restartingWhileOfflineSettlesPersistedHtt
 
 void ListenBrainzMultiDestinationTest::oldFormatSparseMarkOwedDoesNotBlockUnrelatedBridgedWorker()
 {
-    auto execSql = [](const QString &dbPath, const QString &sql) {
-        auto db = muzaiten::native::SqliteDb::open(dbPath.toStdString());
+    auto execSql = [](const std::string &dbPath, const QString &sql) {
+        auto db = muzaiten::native::SqliteDb::open(dbPath);
         return db.has_value() && db->exec(sql.toStdString()).has_value();
     };
 
@@ -2018,45 +2018,45 @@ void ListenBrainzMultiDestinationTest::oldFormatSparseMarkOwedDoesNotBlockUnrela
     QVERIFY(dir.isValid());
     const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
     const StoreFile ledgerFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("delivery.sqlite")));
-    const QString blockedDst = ListenHistoryStore::LastFm;
-    const QString healthyDst = ListenHistoryStore::ListenBrainz;
+    const std::string blockedDst = ListenHistoryStore::LastFm;
+    const std::string healthyDst = ListenHistoryStore::ListenBrainz;
 
     qint64 idOlderOther = 0;
     qint64 idBridged = 0;
     qint64 idNative = 0;
     {
-        ListenHistoryStore seed(QString::fromStdString(historyFile.path()));
+        ListenHistoryStore seed(historyFile.path());
         QVERIFY(seed.isOpen());
-        idOlderOther = seed.recordListen(makeTrack(QStringLiteral("OlderOtherOnly")), 1700001301, {healthyDst});
-        idBridged = seed.recordListen(makeTrack(QStringLiteral("SparseBridged")), 1700001302, {blockedDst, healthyDst});
-        idNative = seed.recordListen(makeTrack(QStringLiteral("SparseNative")), 1700001303, {blockedDst, healthyDst});
+        idOlderOther = seed.recordListen(makeTrack("OlderOtherOnly"), 1700001301, {healthyDst});
+        idBridged = seed.recordListen(makeTrack("SparseBridged"), 1700001302, {blockedDst, healthyDst});
+        idNative = seed.recordListen(makeTrack("SparseNative"), 1700001303, {blockedDst, healthyDst});
         QVERIFY(idOlderOther > 0 && idBridged > 0 && idNative > 0);
         ScrobbleDeliveryStore ledger({ledgerFile, ScrobbleDeliveryStore::legacyGeneration});
         QVERIFY(ledger.isOpen());
-        QVERIFY(ledger.seedLegacy(idBridged, 1700001302, makeTrack(QStringLiteral("SparseBridged")), blockedDst, false));
-        QVERIFY(ledger.seedLegacy(idBridged, 1700001302, makeTrack(QStringLiteral("SparseBridged")), healthyDst, false));
-        QVERIFY(seed.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path())));
+        QVERIFY(ledger.seedLegacy(idBridged, 1700001302, makeTrack("SparseBridged"), blockedDst, false));
+        QVERIFY(ledger.seedLegacy(idBridged, 1700001302, makeTrack("SparseBridged"), healthyDst, false));
+        QVERIFY(seed.bindBridgedDeliveries(ledgerFile.path()));
         QCOMPARE(seed.clearPending(blockedDst), 2);
     }
 
     // Seed a valid old-format 4-column sparse mark_owed selecting {idBridged, idNative}
     // for Last.fm while older unrelated idOlderOther has no obligation for Last.fm.
-    QVERIFY(execSql(QString::fromStdString(ledgerFile.path()), QStringLiteral("DROP TABLE scrobble_bridge_pending_op")));
-    QVERIFY(execSql(QString::fromStdString(ledgerFile.path()), QStringLiteral(R"(CREATE TABLE scrobble_bridge_pending_op(
+    QVERIFY(execSql(ledgerFile.path(), QStringLiteral("DROP TABLE scrobble_bridge_pending_op")));
+    QVERIFY(execSql(ledgerFile.path(), QStringLiteral(R"(CREATE TABLE scrobble_bridge_pending_op(
         op_id TEXT PRIMARY KEY,
         kind TEXT NOT NULL CHECK(kind IN('clear_pending','forget_destination','mark_owed')),
         destination_id TEXT NOT NULL,
         cutoff_listen_id INTEGER NOT NULL) WITHOUT ROWID)")));
-    QVERIFY(execSql(QString::fromStdString(ledgerFile.path()), QStringLiteral(
+    QVERIFY(execSql(ledgerFile.path(), QStringLiteral(
         "UPDATE scrobble_delivery SET ready = 1 WHERE generation_id='legacy-installation' "
-        "AND listen_id='legacy:%1' AND destination_id='%2'").arg(idBridged).arg(blockedDst)));
-    QVERIFY(execSql(QString::fromStdString(ledgerFile.path()), QStringLiteral(
+        "AND listen_id='legacy:%1' AND destination_id='%2'").arg(idBridged).arg(QString::fromStdString(blockedDst))));
+    QVERIFY(execSql(ledgerFile.path(), QStringLiteral(
         "INSERT INTO scrobble_bridge_pending_op(op_id, kind, destination_id, cutoff_listen_id) "
-        "VALUES('op-old-sparse', 'mark_owed', '%1', %2)").arg(blockedDst).arg(idNative)));
+        "VALUES('op-old-sparse', 'mark_owed', '%1', %2)").arg(QString::fromStdString(blockedDst)).arg(idNative)));
     for (qint64 memberId : {idBridged, idNative}) {
-        QVERIFY(execSql(QString::fromStdString(ledgerFile.path()), QStringLiteral(
+        QVERIFY(execSql(ledgerFile.path(), QStringLiteral(
             "INSERT INTO scrobble_bridge_pending_listen(op_id, destination_id, listen_id) "
-            "VALUES('op-old-sparse', '%1', %2)").arg(blockedDst).arg(memberId)));
+            "VALUES('op-old-sparse', '%1', %2)").arg(QString::fromStdString(blockedDst)).arg(memberId)));
     }
 
     HoldingHttpServer lbServer;
@@ -2066,15 +2066,15 @@ void ListenBrainzMultiDestinationTest::oldFormatSparseMarkOwedDoesNotBlockUnrela
     QVERIFY(fmServer.listen(0));
 
     LastFmScrobbler fm;
-    fm.setApiEndpoint(QStringLiteral("http://127.0.0.1:%1/2.0/").arg(fmServer.serverPort()));
-    fm.configure(true, true, QStringLiteral("key"), QStringLiteral("sec"), QStringLiteral("sk"),
+    fm.setApiEndpoint("http://127.0.0.1:" + std::to_string(fmServer.serverPort()) + "/2.0/");
+    fm.configure(true, true, "key", "sec", "sk",
                  historyFile, {ledgerFile, {}, true});
 
     ListenBrainzScrobbler lb;
     muzaiten::test::NativeSignalSpy lbAck(lb.backlogProcessed);
-    lb.configure(healthyDst, QStringLiteral("LB"),
-                 ListenBrainzUrl::normalizeBase(QStringLiteral("http://127.0.0.1:%1").arg(lbServer.serverPort())).apiRoot,
-                 true, true, QStringLiteral("tok"), historyFile, {ledgerFile, {}, true});
+    lb.configure(healthyDst, "LB",
+                 ListenBrainzUrl::normalizeBase("http://127.0.0.1:" + std::to_string(lbServer.serverPort())).apiRoot,
+                 true, true, "tok", historyFile, {ledgerFile, {}, true});
 
     // Unrelated ListenBrainz worker opens and drains all 3 listens cleanly, while
     // Last.fm keeps its ambiguous old-format sparse intent safely withheld.
@@ -2083,12 +2083,12 @@ void ListenBrainzMultiDestinationTest::oldFormatSparseMarkOwedDoesNotBlockUnrela
     QTest::qWait(150);
     QCOMPARE(fmServer.paths.size(), 0);
 
-    ListenHistoryStore verify(QString::fromStdString(historyFile.path()));
+    ListenHistoryStore verify(historyFile.path());
     QVERIFY(verify.isOpen());
-    QVERIFY(verify.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path()), healthyDst));
+    QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path(), healthyDst));
     QCOMPARE(verify.pendingCount(healthyDst), 0);
     QCOMPARE(verify.sentCount(healthyDst), 3);
-    QVERIFY(!verify.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path()), blockedDst));
+    QVERIFY(!verify.bindBridgedDeliveries(ledgerFile.path(), blockedDst));
 }
 
 void ListenBrainzMultiDestinationTest::clearPendingWhileOfflineFencesHeldReplyAndRequeueAcrossBothScrobblers()
@@ -2100,14 +2100,14 @@ void ListenBrainzMultiDestinationTest::clearPendingWhileOfflineFencesHeldReplyAn
         R"(</scrobbles></lfm>)");
     const QByteArray okJson = QByteArrayLiteral(R"({"status":"ok"})");
 
-    auto metaValueSql = [](const QString &dbPath, bool bridged, const QString &key) {
+    auto metaValueSql = [](const std::string &dbPath, bool bridged, const std::string &key) {
         QString value;
-        if (auto db = muzaiten::native::SqliteDb::open(dbPath.toStdString())) {
+        if (auto db = muzaiten::native::SqliteDb::open(dbPath)) {
             const char *sql = bridged
                 ? "SELECT value FROM scrobble_meta WHERE generation_id='legacy-installation' AND key=?"
                 : "SELECT value FROM meta WHERE key=?";
             if (auto q = db->prepare(sql)) {
-                q->bind(1, key.toStdString());
+                q->bind(1, key);
                 if (auto r = q->step(); r && *r) value = QString::fromStdString(q->columnText(0));
             }
         }
@@ -2120,20 +2120,20 @@ void ListenBrainzMultiDestinationTest::clearPendingWhileOfflineFencesHeldReplyAn
             QVERIFY(dir.isValid());
             const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
             const StoreFile ledgerFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("delivery.sqlite")));
-            const QString dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
+            const std::string dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
             const ScrobbleDeliveryPath deliveryPath = bridged
                 ? ScrobbleDeliveryPath{ledgerFile, {}, true}
                 : ScrobbleDeliveryPath{};
-            const QString metaDbPath = bridged ? QString::fromStdString(ledgerFile.path()) : QString::fromStdString(historyFile.path());
-            const QString ackKey = QStringLiteral("pending-ack/") + dst;
+            const std::string metaDbPath = bridged ? ledgerFile.path() : historyFile.path();
+            const std::string ackKey = "pending-ack/" + dst;
 
             qint64 firstId = 0;
             qint64 secondId = 0;
             {
-                ListenHistoryStore seed(QString::fromStdString(historyFile.path()));
+                ListenHistoryStore seed(historyFile.path());
                 QVERIFY(seed.isOpen());
-                const Track t1 = makeTrack(QStringLiteral("FenceTrackOne"));
-                const Track t2 = makeTrack(QStringLiteral("FenceTrackTwo"));
+                const Track t1 = makeTrack("FenceTrackOne");
+                const Track t2 = makeTrack("FenceTrackTwo");
                 firstId = seed.recordListen(t1, 1700001401, {dst});
                 secondId = seed.recordListen(t2, 1700001402, {dst});
                 QVERIFY(firstId > 0 && secondId > 0);
@@ -2146,8 +2146,8 @@ void ListenBrainzMultiDestinationTest::clearPendingWhileOfflineFencesHeldReplyAn
 
             HoldingHttpServer server;
             QVERIFY(server.listen(0));
-            const QString baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
-            const QString apiRoot = ListenBrainzUrl::normalizeBase(baseUrl).apiRoot;
+            const std::string baseUrl = "http://127.0.0.1:" + std::to_string(server.serverPort());
+            const std::string apiRoot = ListenBrainzUrl::normalizeBase(baseUrl).apiRoot;
 
             auto firstFm = std::make_unique<LastFmScrobbler>();
             auto firstLb = std::make_unique<ListenBrainzScrobbler>();
@@ -2156,12 +2156,12 @@ void ListenBrainzMultiDestinationTest::clearPendingWhileOfflineFencesHeldReplyAn
 
             auto p1 = makeScrobblePermit();
             if (lastfm) {
-                firstFm->setApiEndpoint(baseUrl + QStringLiteral("/2.0/"));
-                firstFm->configureWithPermit(p1, true, true, QStringLiteral("key"), QStringLiteral("sec"),
-                                             QStringLiteral("sk"), historyFile, deliveryPath);
+                firstFm->setApiEndpoint(baseUrl + "/2.0/");
+                firstFm->configureWithPermit(p1, true, true, "key", "sec",
+                                             "sk", historyFile, deliveryPath);
             } else {
-                firstLb->configureWithPermit(p1, dst, QStringLiteral("LB"), apiRoot, true, true,
-                                             QStringLiteral("tok"), historyFile, deliveryPath);
+                firstLb->configureWithPermit(p1, dst, "LB", apiRoot, true, true,
+                                             "tok", historyFile, deliveryPath);
             }
 
             QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
@@ -2171,19 +2171,19 @@ void ListenBrainzMultiDestinationTest::clearPendingWhileOfflineFencesHeldReplyAn
             revokeScrobblePermit(p1);
             auto pOffline = makeScrobblePermit();
             if (lastfm) {
-                firstFm->configureWithPermit(pOffline, true, false, QStringLiteral("key"), QStringLiteral("sec"),
-                                             QString(), historyFile, deliveryPath, /*preserveSameRouteInFlight=*/true);
+                firstFm->configureWithPermit(pOffline, true, false, "key", "sec",
+                                             std::string(), historyFile, deliveryPath, /*preserveSameRouteInFlight=*/true);
             } else {
-                firstLb->configureWithPermit(pOffline, dst, QStringLiteral("LB"), apiRoot, true, false,
-                                             QString(), historyFile, deliveryPath, /*preserveSameRouteInFlight=*/true);
+                firstLb->configureWithPermit(pOffline, dst, "LB", apiRoot, true, false,
+                                             std::string(), historyFile, deliveryPath, /*preserveSameRouteInFlight=*/true);
             }
 
             // Clear Pending runs on the writer store while offline and before the
             // provider's HTTP 200 arrives.
             {
-                ListenHistoryStore writer(QString::fromStdString(historyFile.path()));
+                ListenHistoryStore writer(historyFile.path());
                 QVERIFY(writer.isOpen());
-                if (bridged) QVERIFY(writer.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path()), dst));
+                if (bridged) QVERIFY(writer.bindBridgedDeliveries(ledgerFile.path(), dst));
                 QCOMPARE(writer.clearPending(dst), 2);
             }
 
@@ -2198,9 +2198,9 @@ void ListenBrainzMultiDestinationTest::clearPendingWhileOfflineFencesHeldReplyAn
 
             // Explicitly requeue the exact same listen IDs and restart the worker.
             {
-                ListenHistoryStore writer(QString::fromStdString(historyFile.path()));
+                ListenHistoryStore writer(historyFile.path());
                 QVERIFY(writer.isOpen());
-                if (bridged) QVERIFY(writer.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path()), dst));
+                if (bridged) QVERIFY(writer.bindBridgedDeliveries(ledgerFile.path(), dst));
                 QCOMPARE(writer.markOwed(dst, {firstId, secondId}), 2);
                 QCOMPARE(writer.pendingCount(dst), 2);
                 QCOMPARE(writer.sentCount(dst), 0);
@@ -2217,12 +2217,12 @@ void ListenBrainzMultiDestinationTest::clearPendingWhileOfflineFencesHeldReplyAn
 
             auto pOnline = makeScrobblePermit();
             if (lastfm) {
-                restartedFm.setApiEndpoint(baseUrl + QStringLiteral("/2.0/"));
-                restartedFm.configureWithPermit(pOnline, true, true, QStringLiteral("key"), QStringLiteral("sec"),
-                                                QStringLiteral("sk"), historyFile, deliveryPath);
+                restartedFm.setApiEndpoint(baseUrl + "/2.0/");
+                restartedFm.configureWithPermit(pOnline, true, true, "key", "sec",
+                                                "sk", historyFile, deliveryPath);
             } else {
-                restartedLb.configureWithPermit(pOnline, dst, QStringLiteral("LB"), apiRoot, true, true,
-                                                QStringLiteral("tok"), historyFile, deliveryPath);
+                restartedLb.configureWithPermit(pOnline, dst, "LB", apiRoot, true, true,
+                                                "tok", historyFile, deliveryPath);
             }
 
             // Both requeued listens must be freshly POSTed rather than settled by the stale reply.
@@ -2235,9 +2235,9 @@ void ListenBrainzMultiDestinationTest::clearPendingWhileOfflineFencesHeldReplyAn
             else server.releaseOne(200, "application/json", okJson);
 
             QTRY_COMPARE_WITH_TIMEOUT(lastfm ? restartedFmAck.count() : restartedLbAck.count(), 1, 10000);
-            ListenHistoryStore verify(QString::fromStdString(historyFile.path()));
+            ListenHistoryStore verify(historyFile.path());
             QVERIFY(verify.isOpen());
-            if (bridged) QVERIFY(verify.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path()), dst));
+            if (bridged) QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path(), dst));
             QCOMPARE(verify.pendingCount(dst), 0);
             QCOMPARE(verify.sentCount(dst), 2);
         }
@@ -2250,8 +2250,8 @@ void ListenBrainzMultiDestinationTest::transientReceiptWriteFailureRetriesThroug
         R"(<lfm status="ok"><scrobbles accepted="1" ignored="0"><scrobble><ignoredMessage code="0"/></scrobble></scrobbles></lfm>)");
     const QByteArray okJson = QByteArrayLiteral(R"({"status":"ok"})");
 
-    auto execSql = [](const QString &dbPath, const QString &sql) {
-        auto db = muzaiten::native::SqliteDb::open(dbPath.toStdString());
+    auto execSql = [](const std::string &dbPath, const QString &sql) {
+        auto db = muzaiten::native::SqliteDb::open(dbPath);
         return db.has_value() && db->exec(sql.toStdString()).has_value();
     };
 
@@ -2261,17 +2261,17 @@ void ListenBrainzMultiDestinationTest::transientReceiptWriteFailureRetriesThroug
             QVERIFY(dir.isValid());
             const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
             const StoreFile ledgerFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("delivery.sqlite")));
-            const QString dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
+            const std::string dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
             const ScrobbleDeliveryPath deliveryPath = bridged
                 ? ScrobbleDeliveryPath{ledgerFile, {}, true}
                 : ScrobbleDeliveryPath{};
-            const QString metaDbPath = bridged ? QString::fromStdString(ledgerFile.path()) : QString::fromStdString(historyFile.path());
+            const std::string metaDbPath = bridged ? ledgerFile.path() : historyFile.path();
             const QString metaTable = bridged ? QStringLiteral("scrobble_meta") : QStringLiteral("meta");
 
             {
-                ListenHistoryStore seed(QString::fromStdString(historyFile.path()));
+                ListenHistoryStore seed(historyFile.path());
                 QVERIFY(seed.isOpen());
-                const Track t = makeTrack(QStringLiteral("ReceiptRetryTrack"));
+                const Track t = makeTrack("ReceiptRetryTrack");
                 const qint64 id = seed.recordListen(t, 1700001501, {dst});
                 QVERIFY(id > 0);
                 if (bridged) {
@@ -2283,8 +2283,8 @@ void ListenBrainzMultiDestinationTest::transientReceiptWriteFailureRetriesThroug
 
             HoldingHttpServer server;
             QVERIFY(server.listen(0));
-            const QString baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
-            const QString apiRoot = ListenBrainzUrl::normalizeBase(baseUrl).apiRoot;
+            const std::string baseUrl = "http://127.0.0.1:" + std::to_string(server.serverPort());
+            const std::string apiRoot = ListenBrainzUrl::normalizeBase(baseUrl).apiRoot;
 
             auto firstFm = std::make_unique<LastFmScrobbler>();
             auto firstLb = std::make_unique<ListenBrainzScrobbler>();
@@ -2293,12 +2293,12 @@ void ListenBrainzMultiDestinationTest::transientReceiptWriteFailureRetriesThroug
 
             auto p1 = makeScrobblePermit();
             if (lastfm) {
-                firstFm->setApiEndpoint(baseUrl + QStringLiteral("/2.0/"));
-                firstFm->configureWithPermit(p1, true, true, QStringLiteral("key"), QStringLiteral("sec"),
-                                             QStringLiteral("sk"), historyFile, deliveryPath);
+                firstFm->setApiEndpoint(baseUrl + "/2.0/");
+                firstFm->configureWithPermit(p1, true, true, "key", "sec",
+                                             "sk", historyFile, deliveryPath);
             } else {
-                firstLb->configureWithPermit(p1, dst, QStringLiteral("LB"), apiRoot, true, true,
-                                             QStringLiteral("tok"), historyFile, deliveryPath);
+                firstLb->configureWithPermit(p1, dst, "LB", apiRoot, true, true,
+                                             "tok", historyFile, deliveryPath);
             }
 
             QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
@@ -2313,11 +2313,11 @@ void ListenBrainzMultiDestinationTest::transientReceiptWriteFailureRetriesThroug
             revokeScrobblePermit(p1);
             auto pOffline = makeScrobblePermit();
             if (lastfm) {
-                firstFm->configureWithPermit(pOffline, true, false, QStringLiteral("key"), QStringLiteral("sec"),
-                                             QString(), historyFile, deliveryPath, /*preserveSameRouteInFlight=*/true);
+                firstFm->configureWithPermit(pOffline, true, false, "key", "sec",
+                                             std::string(), historyFile, deliveryPath, /*preserveSameRouteInFlight=*/true);
             } else {
-                firstLb->configureWithPermit(pOffline, dst, QStringLiteral("LB"), apiRoot, true, false,
-                                             QString(), historyFile, deliveryPath, /*preserveSameRouteInFlight=*/true);
+                firstLb->configureWithPermit(pOffline, dst, "LB", apiRoot, true, false,
+                                             std::string(), historyFile, deliveryPath, /*preserveSameRouteInFlight=*/true);
             }
 
             if (lastfm) server.releaseOne(200, "application/xml", okXml);
@@ -2341,21 +2341,21 @@ void ListenBrainzMultiDestinationTest::transientReceiptWriteFailureRetriesThroug
 
             auto pOnline = makeScrobblePermit();
             if (lastfm) {
-                restartedFm.setApiEndpoint(baseUrl + QStringLiteral("/2.0/"));
-                restartedFm.configureWithPermit(pOnline, true, true, QStringLiteral("key"), QStringLiteral("sec"),
-                                                QStringLiteral("sk"), historyFile, deliveryPath);
+                restartedFm.setApiEndpoint(baseUrl + "/2.0/");
+                restartedFm.configureWithPermit(pOnline, true, true, "key", "sec",
+                                                "sk", historyFile, deliveryPath);
             } else {
-                restartedLb.configureWithPermit(pOnline, dst, QStringLiteral("LB"), apiRoot, true, true,
-                                                QStringLiteral("tok"), historyFile, deliveryPath);
+                restartedLb.configureWithPermit(pOnline, dst, "LB", apiRoot, true, true,
+                                                "tok", historyFile, deliveryPath);
             }
 
             QTRY_COMPARE_WITH_TIMEOUT(lastfm ? restartedFmAck.count() : restartedLbAck.count(), 1, 10000);
             QTest::qWait(150);
             QCOMPARE(server.paths.size(), 1);
 
-            ListenHistoryStore verify(QString::fromStdString(historyFile.path()));
+            ListenHistoryStore verify(historyFile.path());
             QVERIFY(verify.isOpen());
-            if (bridged) QVERIFY(verify.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path()), dst));
+            if (bridged) QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path(), dst));
             QCOMPARE(verify.pendingCount(dst), 0);
             QCOMPARE(verify.sentCount(dst), 1);
         }
@@ -2414,29 +2414,29 @@ void ListenBrainzMultiDestinationTest::linearizedPermitRevocationAtDispatchBound
     {
         HoldingHttpServer server;
         QVERIFY(server.listen(0));
-        const QString apiRoot = ListenBrainzUrl::normalizeBase(
-            QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort())).apiRoot;
+        const std::string apiRoot = ListenBrainzUrl::normalizeBase(
+            "http://127.0.0.1:" + std::to_string(server.serverPort())).apiRoot;
 
         ListenBrainzScrobbler scrobbler;
         muzaiten::test::NativeSignalSpy validated(scrobbler.tokenValidated);
 
         auto revokedPermit = makeScrobblePermit();
         revokeScrobblePermit(revokedPermit);
-        scrobbler.validateToken(ListenHistoryStore::ListenBrainz, 1, apiRoot, QStringLiteral("tok"), revokedPermit);
+        scrobbler.validateToken(ListenHistoryStore::ListenBrainz, 1, apiRoot, "tok", revokedPermit);
         QTest::qWait(120);
         QCOMPARE(server.getPaths.size(), 0);
         QCOMPARE(server.held.size(), 0);
         QCOMPARE(validated.count(), 0);
 
         auto livePermit = makeScrobblePermit();
-        scrobbler.validateToken(ListenHistoryStore::ListenBrainz, 2, apiRoot, QStringLiteral("tok"), livePermit);
+        scrobbler.validateToken(ListenHistoryStore::ListenBrainz, 2, apiRoot, "tok", livePermit);
         QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
         QCOMPARE(server.getPaths.size(), 1);
         server.releaseOne(200, "application/json", R"({"valid":true,"user_name":"alice"})");
         QTRY_COMPARE_WITH_TIMEOUT(validated.count(), 1, 10000);
         const auto result = validated.first().at(2).value<ScrobbleTestResult>();
         QCOMPARE(result.outcome, ScrobbleTestResult::Outcome::Accepted);
-        QCOMPARE(result.userName, QStringLiteral("alice"));
+        QCOMPARE(result.userName, std::string("alice"));
     }
 }
 
@@ -2454,12 +2454,12 @@ void ListenBrainzMultiDestinationTest::bridgedEpochDriftDoesNotRepostFreshNative
             QVERIFY(dir.isValid());
             const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
             const StoreFile ledgerFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("delivery.sqlite")));
-            const QString dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
+            const std::string dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
 
             {
-                ListenHistoryStore seed(QString::fromStdString(historyFile.path()));
+                ListenHistoryStore seed(historyFile.path());
                 QVERIFY(seed.isOpen());
-                const Track bridgedTrack = makeTrack(QStringLiteral("DriftBridgedOld"));
+                const Track bridgedTrack = makeTrack("DriftBridgedOld");
                 const qint64 bridgedId = seed.recordListen(bridgedTrack, 1700001601, {dst});
                 QVERIFY(bridgedId > 0);
                 {
@@ -2472,14 +2472,14 @@ void ListenBrainzMultiDestinationTest::bridgedEpochDriftDoesNotRepostFreshNative
                     // Only the bridged row is pending (cutoffListenId == 0), so
                     // clearPending commits adopted deliveryEpoch=1 without writing a
                     // pending op, while rolling back main leaves legacyEpoch=0.
-                    QVERIFY(seed.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path()), dst));
+                    QVERIFY(seed.bindBridgedDeliveries(ledgerFile.path(), dst));
                     QVERIFY(seed.beginBatch());
                     QCOMPARE(seed.clearPending(dst), 1);
                     seed.rollbackBatch();
                 } else {
                     // A selected-history clear bumps deliveryEpoch=1 in delivery.sqlite
                     // independently of history.sqlite's legacyEpoch=0.
-                    ScrobbleDeliveryStore selected({ledgerFile, QStringLiteral("gen-selected-1"), true});
+                    ScrobbleDeliveryStore selected({ledgerFile, "gen-selected-1", true});
                     QVERIFY(selected.isOpen());
                     QCOMPARE(selected.clearPending(dst), 1);
                 }
@@ -2489,20 +2489,20 @@ void ListenBrainzMultiDestinationTest::bridgedEpochDriftDoesNotRepostFreshNative
                 QVERIFY(checkLedger.isOpen());
                 const auto delEpoch = checkLedger.queueEpoch(dst);
                 QVERIFY(delEpoch.has_value());
-                QCOMPARE(*delEpoch, qint64(1));
+                QCOMPARE(*delEpoch, std::int64_t(1));
                 const auto legEpoch = seed.queueEpoch(dst);
                 QVERIFY(legEpoch.has_value());
-                QCOMPARE(*legEpoch, qint64(0));
+                QCOMPARE(*legEpoch, std::int64_t(0));
 
                 // Record a fresh native listen after the clear.
-                const qint64 freshId = seed.recordListen(makeTrack(QStringLiteral("DriftFreshNative")), 1700001602, {dst});
+                const qint64 freshId = seed.recordListen(makeTrack("DriftFreshNative"), 1700001602, {dst});
                 QVERIFY(freshId > 0);
             }
 
             HoldingHttpServer server;
             QVERIFY(server.listen(0));
-            const QString baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
-            const QString apiRoot = ListenBrainzUrl::normalizeBase(baseUrl).apiRoot;
+            const std::string baseUrl = "http://127.0.0.1:" + std::to_string(server.serverPort());
+            const std::string apiRoot = ListenBrainzUrl::normalizeBase(baseUrl).apiRoot;
 
             LastFmScrobbler fm;
             ListenBrainzScrobbler lb;
@@ -2511,12 +2511,12 @@ void ListenBrainzMultiDestinationTest::bridgedEpochDriftDoesNotRepostFreshNative
 
             auto permit = makeScrobblePermit();
             if (lastfm) {
-                fm.setApiEndpoint(baseUrl + QStringLiteral("/2.0/"));
-                fm.configureWithPermit(permit, true, true, QStringLiteral("key"), QStringLiteral("sec"),
-                                       QStringLiteral("sk"), historyFile, {ledgerFile, {}, true});
+                fm.setApiEndpoint(baseUrl + "/2.0/");
+                fm.configureWithPermit(permit, true, true, "key", "sec",
+                                       "sk", historyFile, {ledgerFile, {}, true});
             } else {
-                lb.configureWithPermit(permit, dst, QStringLiteral("LB"), apiRoot, true, true,
-                                       QStringLiteral("tok"), historyFile, {ledgerFile, {}, true});
+                lb.configureWithPermit(permit, dst, "LB", apiRoot, true, true,
+                                       "tok", historyFile, {ledgerFile, {}, true});
             }
 
             QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
@@ -2531,9 +2531,9 @@ void ListenBrainzMultiDestinationTest::bridgedEpochDriftDoesNotRepostFreshNative
             // Must settle in exactly one POST with zero stale-epoch repost loop.
             QCOMPARE(server.paths.size(), 1);
 
-            ListenHistoryStore verify(QString::fromStdString(historyFile.path()));
+            ListenHistoryStore verify(historyFile.path());
             QVERIFY(verify.isOpen());
-            QVERIFY(verify.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path()), dst));
+            QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path(), dst));
             QCOMPARE(verify.pendingCount(dst), 0);
             QCOMPARE(verify.sentCount(dst), 1);
         }
@@ -2551,22 +2551,22 @@ void ListenBrainzMultiDestinationTest::coherentBacklogReadNeverSendsFreshObligat
         QVERIFY(dir.isValid());
         const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
         const StoreFile ledgerFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("delivery.sqlite")));
-        const QString dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
+        const std::string dst = lastfm ? ListenHistoryStore::LastFm : ListenHistoryStore::ListenBrainz;
 
-        Track skippedTrack = makeTrack(QStringLiteral("CoherentSkipHead"));
+        Track skippedTrack = makeTrack("CoherentSkipHead");
         if (lastfm) {
             skippedTrack.durationMs = 10000;
         } else {
             skippedTrack.artistName.clear();
             skippedTrack.albumArtistName.clear();
         }
-        const Track oldValidTrack = makeTrack(QStringLiteral("CoherentOldValid"));
-        const Track freshPostClearTrack = makeTrack(QStringLiteral("CoherentFreshAfterClear"));
+        const Track oldValidTrack = makeTrack("CoherentOldValid");
+        const Track freshPostClearTrack = makeTrack("CoherentFreshAfterClear");
 
         qint64 skipId = 0;
         qint64 oldValidId = 0;
         {
-            ListenHistoryStore seed(QString::fromStdString(historyFile.path()));
+            ListenHistoryStore seed(historyFile.path());
             QVERIFY(seed.isOpen());
             skipId = seed.recordListen(skippedTrack, 1700001701, {dst});
             oldValidId = seed.recordListen(oldValidTrack, 1700001702, {dst});
@@ -2578,8 +2578,8 @@ void ListenBrainzMultiDestinationTest::coherentBacklogReadNeverSendsFreshObligat
 
         HoldingHttpServer server;
         QVERIFY(server.listen(0));
-        const QString baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
-        const QString apiRoot = ListenBrainzUrl::normalizeBase(baseUrl).apiRoot;
+        const std::string baseUrl = "http://127.0.0.1:" + std::to_string(server.serverPort());
+        const std::string apiRoot = ListenBrainzUrl::normalizeBase(baseUrl).apiRoot;
 
         LastFmScrobbler fm;
         ListenBrainzScrobbler lb;
@@ -2593,9 +2593,9 @@ void ListenBrainzMultiDestinationTest::coherentBacklogReadNeverSendsFreshObligat
         auto runInterleave = [&] {
             if (interleaved) return;
             interleaved = true;
-            ListenHistoryStore writer(QString::fromStdString(historyFile.path()));
+            ListenHistoryStore writer(historyFile.path());
             QVERIFY(writer.isOpen());
-            QVERIFY(writer.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path()), dst));
+            QVERIFY(writer.bindBridgedDeliveries(ledgerFile.path(), dst));
             QCOMPARE(writer.clearPending(dst), 1);
             QVERIFY(writer.recordListen(freshPostClearTrack, 1700001703, {dst}) > 0);
         };
@@ -2603,18 +2603,18 @@ void ListenBrainzMultiDestinationTest::coherentBacklogReadNeverSendsFreshObligat
         auto permit = makeScrobblePermit();
         muzaiten::native::ScopedConnection interleaveConn;
         if (lastfm) {
-            fm.setApiEndpoint(baseUrl + QStringLiteral("/2.0/"));
+            fm.setApiEndpoint(baseUrl + "/2.0/");
             interleaveConn = fm.backlogProcessed.connectScoped([&](int, int skipped, int) {
                 if (skipped > 0) runInterleave();
             });
-            fm.configureWithPermit(permit, true, true, QStringLiteral("key"), QStringLiteral("sec"),
-                                   QStringLiteral("sk"), historyFile, {ledgerFile, {}, true});
+            fm.configureWithPermit(permit, true, true, "key", "sec",
+                                   "sk", historyFile, {ledgerFile, {}, true});
         } else {
-            interleaveConn = lb.backlogProcessed.connectScoped([&](const QString &, int, int skipped, int) {
+            interleaveConn = lb.backlogProcessed.connectScoped([&](const std::string &, int, int skipped, int) {
                 if (skipped > 0) runInterleave();
             });
-            lb.configureWithPermit(permit, dst, QStringLiteral("LB"), apiRoot, true, true,
-                                   QStringLiteral("tok"), historyFile, {ledgerFile, {}, true});
+            lb.configureWithPermit(permit, dst, "LB", apiRoot, true, true,
+                                   "tok", historyFile, {ledgerFile, {}, true});
         }
 
         QVERIFY(interleaved);
@@ -2631,9 +2631,9 @@ void ListenBrainzMultiDestinationTest::coherentBacklogReadNeverSendsFreshObligat
         // Settled on the first POST without stale-epoch discard or duplicate upload.
         QCOMPARE(server.paths.size(), 1);
 
-        ListenHistoryStore verify(QString::fromStdString(historyFile.path()));
+        ListenHistoryStore verify(historyFile.path());
         QVERIFY(verify.isOpen());
-        QVERIFY(verify.bindBridgedDeliveries(QString::fromStdString(ledgerFile.path()), dst));
+        QVERIFY(verify.bindBridgedDeliveries(ledgerFile.path(), dst));
         QCOMPARE(verify.pendingCount(dst), 0);
         QCOMPARE(verify.sentCount(dst), 2);
     }
@@ -2644,19 +2644,19 @@ void ListenBrainzMultiDestinationTest::listenBrainzSubmissionClientVersionUsesSc
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
     const StoreFile historyFile = StoreFixtureFile::at(dir.filePath(QStringLiteral("history.sqlite")));
-    const QString dst = ListenHistoryStore::ListenBrainz;
+    const std::string dst = ListenHistoryStore::ListenBrainz;
 
-    ListenHistoryStore store(QString::fromStdString(historyFile.path()));
+    ListenHistoryStore store(historyFile.path());
     QVERIFY(store.isOpen());
-    QVERIFY(store.recordListen(makeTrack(QStringLiteral("SchemaVersionCheck")), 1700001801, {dst}) > 0);
+    QVERIFY(store.recordListen(makeTrack("SchemaVersionCheck"), 1700001801, {dst}) > 0);
 
     HoldingHttpServer server;
     QVERIFY(server.listen(0));
-    const QString baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
-    const QString apiRoot = ListenBrainzUrl::normalizeBase(baseUrl).apiRoot;
+    const std::string baseUrl = "http://127.0.0.1:" + std::to_string(server.serverPort());
+    const std::string apiRoot = ListenBrainzUrl::normalizeBase(baseUrl).apiRoot;
 
     ListenBrainzScrobbler lb;
-    lb.configure(dst, QStringLiteral("LB"), apiRoot, true, true, QStringLiteral("tok"), historyFile);
+    lb.configure(dst, "LB", apiRoot, true, true, "tok", historyFile);
 
     QTRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1, 10000);
     const QJsonDocument doc = QJsonDocument::fromJson(server.bodies.first());

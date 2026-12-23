@@ -10,7 +10,7 @@
 #include <QTest>
 #include <QUuid>
 
-#include "db/SqlUtilQt.h"
+#include "TestSqlUtilQt.h"
 #include "extensions/ExtensionArtwork.h"
 #include "scanner/ArtworkCache.h"
 #include "scanner/ArtworkCodec.h"
@@ -119,18 +119,41 @@ struct TestImage {
     {
         if (img.isNull() || x < 0 || y < 0 || x >= img.width || y >= img.height) return 0;
         const int bpp = img.bytesPerPixel();
-        const auto *src = reinterpret_cast<const uchar *>(img.pixels.constData()) + static_cast<qsizetype>(y) * img.stride() + static_cast<qsizetype>(x) * bpp;
+        const auto *src = img.pixels.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(img.stride()) + static_cast<std::size_t>(x) * static_cast<std::size_t>(bpp);
         return bpp == 4 ? qRgba(src[0], src[1], src[2], src[3]) : qRgb(src[0], src[1], src[2]);
     }
 
     bool save(const QString &path) const
     {
-        const QByteArray bytes = ArtworkCodec::encodePng(img);
-        if (bytes.isEmpty()) return false;
+        const std::vector<std::uint8_t> bytes = ArtworkCodec::encodePng(img);
+        if (bytes.empty()) return false;
         QFile file(path);
-        return file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size();
+        return file.open(QIODevice::WriteOnly)
+            && file.write(reinterpret_cast<const char *>(bytes.data()), static_cast<qint64>(bytes.size()))
+                   == static_cast<qint64>(bytes.size());
     }
 };
+
+std::span<const std::uint8_t> asBytes(const QByteArray &data)
+{
+    return {reinterpret_cast<const std::uint8_t *>(data.constData()), static_cast<std::size_t>(data.size())};
+}
+
+std::span<const std::uint8_t> asBytes(QByteArrayView data)
+{
+    return {reinterpret_cast<const std::uint8_t *>(data.data()), static_cast<std::size_t>(data.size())};
+}
+
+std::vector<std::uint8_t> toVec(const QByteArray &data)
+{
+    const auto *p = reinterpret_cast<const std::uint8_t *>(data.constData());
+    return std::vector<std::uint8_t>(p, p + data.size());
+}
+
+QByteArray toQBytes(const std::vector<std::uint8_t> &data)
+{
+    return QByteArray(reinterpret_cast<const char *>(data.data()), static_cast<qsizetype>(data.size()));
+}
 
 QString source(const QTemporaryDir &root, const QString &name, QRgb color, bool noise = false)
 {
@@ -180,7 +203,7 @@ void waitInitialized(ArtworkCache &value)
 
 CachePtr cache(const QString &path, ArtworkRetentionLimits limits)
 {
-    CachePtr result(new ArtworkCache(path, limits));
+    CachePtr result(new ArtworkCache(path.toStdString(), limits));
     waitInitialized(*result);
     return result;
 }
@@ -195,14 +218,14 @@ TestImage request(ArtworkCache &cache, const QString &directory, quint64 generat
     bool got = false;
     quint64 gotGen = 0;
     ArtworkImage gotImage;
-    auto conn = cache.artworkReady.connectScoped([&](QString, ArtworkImage img, quint64 gen) {
+    auto conn = cache.artworkReady.connectScoped([&](std::string, ArtworkImage img, std::uint64_t gen) {
         if (!got) {
             got = true;
             gotGen = gen;
             gotImage = std::move(img);
         }
     });
-    cache.requestArtwork(QStringLiteral("cover"), directory, {}, size, generation);
+    cache.requestArtwork("cover", directory.toStdString(), {}, size, generation);
     if (!QTest::qWaitFor([&] { return got; }, 5000)) return {};
     if (gotGen != generation) return {};
     return TestImage(gotImage);
@@ -598,7 +621,7 @@ private slots:
         QVERIFY(db.exec(QStringLiteral(
             "CREATE TRIGGER reject_admission BEFORE INSERT ON artwork_retention BEGIN SELECT RAISE(ABORT, 'fixture failure'); END")));
         int errorsCount = 0;
-        auto errConn = worker->cacheUnavailable.connectScoped([&](QString, QString) { ++errorsCount; });
+        auto errConn = worker->cacheUnavailable.connectScoped([&](std::string, std::string) { ++errorsCount; });
         const QString blue = source(root, QStringLiteral("blue"), qRgb(0, 0, 255));
         QCOMPARE(request(*worker, blue).pixel(0, 0), qRgb(0, 0, 255));
         QTRY_COMPARE(errorsCount, 1);
@@ -645,7 +668,7 @@ private slots:
         QVERIFY(writer.exec(QStringLiteral("BEGIN IMMEDIATE")));
         auto worker = cache(path);
         int errorsCount = 0;
-        auto errConn = worker->cacheUnavailable.connectScoped([&](QString, QString) { ++errorsCount; });
+        auto errConn = worker->cacheUnavailable.connectScoped([&](std::string, std::string) { ++errorsCount; });
         const QString red = source(root, QStringLiteral("red"), qRgb(255, 0, 0));
         QCOMPARE(request(*worker, red).pixel(0, 0), qRgb(255, 0, 0));
         QVERIFY(writer.exec(QStringLiteral("COMMIT")));
@@ -808,7 +831,7 @@ private slots:
         QTemporaryDir root;
         QVERIFY(root.isValid());
         const QString path = root.filePath(QStringLiteral("artwork.sqlite"));
-        CachePtr worker(new ArtworkCache(path));
+        CachePtr worker(new ArtworkCache(path.toStdString()));
         QVector<ArtworkCacheUsage> usage;
         auto usageConn = worker->usageChanged.connectScoped([&](ArtworkCacheUsage u) { usage.push_back(std::move(u)); });
         worker->setBudgetInputs({.albumCount = 1000, .gridSize = 192, .nowPlayingSize = 1024});
@@ -842,7 +865,7 @@ private slots:
             QVERIFY(seed(db, 512, 0, 65536, 65536));
         }
         QVERIFY(QFileInfo(path).size() > 32 * 1024 * 1024);
-        CachePtr worker(new ArtworkCache(path));
+        CachePtr worker(new ArtworkCache(path.toStdString()));
         waitInitialized(*worker);
         Connection db(path);
         QTest::qWait(300);
@@ -887,9 +910,9 @@ private slots:
             const auto restorePerms = qScopeGuard([&] {
                 QFile::setPermissions(roPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
             });
-            CachePtr worker(new ArtworkCache(roPath));
+            CachePtr worker(new ArtworkCache(roPath.toStdString()));
             int errorsCount = 0;
-            auto errConn = worker->cacheUnavailable.connectScoped([&](QString, QString) { ++errorsCount; });
+            auto errConn = worker->cacheUnavailable.connectScoped([&](std::string, std::string) { ++errorsCount; });
             QTRY_COMPARE_WITH_TIMEOUT(errorsCount, 1, 5000);
             worker->setBudgetInputs({.albumCount = 10, .gridSize = 128, .nowPlayingSize = 256,
                                      .userBudgetBytes = 2 * 1024 * 1024});
@@ -920,7 +943,7 @@ private slots:
             "CREATE TRIGGER reject_runtime BEFORE INSERT ON artwork_retention "
             "BEGIN SELECT RAISE(ABORT, 'runtime failure'); END")));
         int errorsCount = 0;
-        auto errConn = worker->cacheUnavailable.connectScoped([&](QString, QString) { ++errorsCount; });
+        auto errConn = worker->cacheUnavailable.connectScoped([&](std::string, std::string) { ++errorsCount; });
         QCOMPARE(request(*worker, blue).pixel(0, 0), qRgb(0, 0, 255));
         QTRY_COMPARE_WITH_TIMEOUT(errorsCount, 1, 5000);
         const qint64 freeAfterDisable = db.scalar(QStringLiteral("PRAGMA freelist_count"));
@@ -992,8 +1015,8 @@ private slots:
         {
             QByteArray gray(4 * 4, static_cast<char>(120));
             const QByteArray png = encodeTestPng(4, 4, 8, PNG_COLOR_TYPE_GRAY, PNG_INTERLACE_NONE, gray);
-            QCOMPARE(ArtworkCodec::decodePngSize(png), std::optional<ArtworkSize>(ArtworkSize{4, 4}));
-            const ArtworkImage img = ArtworkCodec::decodeBytes(png, 128);
+            QCOMPARE(ArtworkCodec::decodePngSize(asBytes(png)), std::optional<ArtworkSize>(ArtworkSize{4, 4}));
+            const ArtworkImage img = ArtworkCodec::decodeBytes(asBytes(png), 128);
             QCOMPARE(img.format, ArtworkImage::Format::Rgb888);
             QCOMPARE(img.size(), (ArtworkSize{4, 4}));
             QCOMPARE(static_cast<uchar>(img.pixels.at(0)), uchar(120));
@@ -1008,7 +1031,7 @@ private slots:
             QByteArray idx(4 * 4, '\0');
             idx[1] = '\x01';
             const QByteArray png = encodeTestPng(4, 4, 8, PNG_COLOR_TYPE_PALETTE, PNG_INTERLACE_NONE, idx, pal, trns);
-            const ArtworkImage img = ArtworkCodec::decodeBytes(png, 128);
+            const ArtworkImage img = ArtworkCodec::decodeBytes(asBytes(png), 128);
             QCOMPARE(img.format, ArtworkImage::Format::Rgba8888);
             QCOMPARE(static_cast<uchar>(img.pixels.at(0)), uchar(200));
             QCOMPARE(static_cast<uchar>(img.pixels.at(1)), uchar(50));
@@ -1029,7 +1052,7 @@ private slots:
                 rgb16[i * 6 + 5] = static_cast<char>(0x11);
             }
             const QByteArray png = encodeTestPng(4, 4, 16, PNG_COLOR_TYPE_RGB, PNG_INTERLACE_ADAM7, rgb16);
-            const ArtworkImage img = ArtworkCodec::decodePng(png);
+            const ArtworkImage img = ArtworkCodec::decodePng(asBytes(png));
             QCOMPARE(img.format, ArtworkImage::Format::Rgb888);
             QCOMPARE(img.size(), (ArtworkSize{4, 4}));
             QCOMPARE(static_cast<uchar>(img.pixels.at(0)), uchar(0xaa));
@@ -1039,14 +1062,14 @@ private slots:
 
         // Decompression bomb header (30000x30000) and truncated PNG fail cleanly.
         {
-            QByteArray bomb = ArtworkCodec::encodePng(
-                ArtworkImage{4, 4, ArtworkImage::Format::Rgb888, QByteArray(4 * 4 * 3, '\x40')});
+            QByteArray bomb = toQBytes(ArtworkCodec::encodePng(
+                ArtworkImage{4, 4, ArtworkImage::Format::Rgb888, std::vector<std::uint8_t>(4 * 4 * 3, 0x40)}));
             QVERIFY(bomb.size() >= 33);
             qToBigEndian<quint32>(30000U, bomb.data() + 16);
             qToBigEndian<quint32>(30000U, bomb.data() + 20);
-            QCOMPARE(ArtworkCodec::decodePngSize(bomb), std::optional<ArtworkSize>(ArtworkSize{30000, 30000}));
-            QVERIFY(ArtworkCodec::decodePng(bomb).isNull());
-            QVERIFY(ArtworkCodec::decodePng(bomb.left(20)).isNull());
+            QCOMPARE(ArtworkCodec::decodePngSize(asBytes(bomb)), std::optional<ArtworkSize>(ArtworkSize{30000, 30000}));
+            QVERIFY(ArtworkCodec::decodePng(asBytes(bomb)).isNull());
+            QVERIFY(ArtworkCodec::decodePng(asBytes(bomb.left(20))).isNull());
         }
     }
 
@@ -1061,7 +1084,7 @@ private slots:
                 rgb[i * 3 + 2] = static_cast<char>(30);
             }
             const QByteArray jpg = encodeTestJpeg(1024, 1024, JCS_RGB, 3, rgb);
-            const ArtworkImage img = ArtworkCodec::decodeBytes(jpg, 128);
+            const ArtworkImage img = ArtworkCodec::decodeBytes(asBytes(jpg), 128);
             QVERIFY(!img.isNull());
             QCOMPARE(img.format, ArtworkImage::Format::Rgb888);
             QCOMPARE(img.size(), (ArtworkSize{128, 128}));
@@ -1074,7 +1097,7 @@ private slots:
         {
             QByteArray gray(32 * 32, static_cast<char>(140));
             const QByteArray jpg = encodeTestJpeg(32, 32, JCS_GRAYSCALE, 1, gray);
-            const ArtworkImage img = ArtworkCodec::decodeBytes(jpg, 128);
+            const ArtworkImage img = ArtworkCodec::decodeBytes(asBytes(jpg), 128);
             QVERIFY(!img.isNull());
             QCOMPARE(img.format, ArtworkImage::Format::Rgb888);
             QCOMPARE(img.size(), (ArtworkSize{32, 32}));
@@ -1093,7 +1116,7 @@ private slots:
                 cmyk[i * 4 + 3] = static_cast<char>(255);
             }
             const QByteArray jpg = encodeTestJpeg(32, 32, JCS_CMYK, 4, cmyk);
-            const ArtworkImage img = ArtworkCodec::decodeBytes(jpg, 128);
+            const ArtworkImage img = ArtworkCodec::decodeBytes(asBytes(jpg), 128);
             QVERIFY(!img.isNull());
             QCOMPARE(img.format, ArtworkImage::Format::Rgb888);
             QVERIFY(static_cast<uchar>(img.pixels.at(0)) >= 250);
@@ -1102,7 +1125,7 @@ private slots:
         }
 
         // Corrupt JPEG recovers cleanly via setjmp without aborting.
-        QVERIFY(ArtworkCodec::decodeBytes(QByteArray("\xff\xd8\xff\xe0\x00\x04" "bad", 9), 128).isNull());
+        QVERIFY(ArtworkCodec::decodeBytes(asBytes(QByteArray("\xff\xd8\xff\xe0\x00\x04" "bad", 9)), 128).isNull());
     }
 
     void nativeBmpDecodes24And32BitTopDownAndBottomUp()
@@ -1111,7 +1134,7 @@ private slots:
 
         for (const bool topDown : {false, true}) {
             const QByteArray bmp24 = makeTestBmp(5, 3, 24, topDown, rows);
-            const ArtworkImage img24 = ArtworkCodec::decodeBytes(bmp24, 128);
+            const ArtworkImage img24 = ArtworkCodec::decodeBytes(asBytes(bmp24), 128);
             QVERIFY(!img24.isNull());
             QCOMPARE(img24.format, ArtworkImage::Format::Rgb888);
             QCOMPARE(img24.size(), (ArtworkSize{5, 3}));
@@ -1119,17 +1142,17 @@ private slots:
             QCOMPARE(static_cast<uchar>(img24.pixels.at(0)), uchar(220));
             QCOMPARE(static_cast<uchar>(img24.pixels.at(1)), uchar(10));
             QCOMPARE(static_cast<uchar>(img24.pixels.at(2)), uchar(20));
-            const qsizetype row2 = 2 * img24.stride();
+            const std::size_t row2 = 2 * static_cast<std::size_t>(img24.stride());
             QCOMPARE(static_cast<uchar>(img24.pixels.at(row2 + 0)), uchar(20));
             QCOMPARE(static_cast<uchar>(img24.pixels.at(row2 + 1)), uchar(30));
             QCOMPARE(static_cast<uchar>(img24.pixels.at(row2 + 2)), uchar(230));
 
             const QByteArray bmp32 = makeTestBmp(5, 3, 32, topDown, rows);
-            const ArtworkImage img32 = ArtworkCodec::decodeBytes(bmp32, 128);
+            const ArtworkImage img32 = ArtworkCodec::decodeBytes(asBytes(bmp32), 128);
             QVERIFY(!img32.isNull());
             QCOMPARE(img32.format, ArtworkImage::Format::Rgba8888);
             QCOMPARE(img32.size(), (ArtworkSize{5, 3}));
-            const qsizetype row1 = img32.stride();
+            const std::size_t row1 = static_cast<std::size_t>(img32.stride());
             QCOMPARE(static_cast<uchar>(img32.pixels.at(row1 + 0)), uchar(10));
             QCOMPARE(static_cast<uchar>(img32.pixels.at(row1 + 1)), uchar(210));
             QCOMPARE(static_cast<uchar>(img32.pixels.at(row1 + 2)), uchar(30));
@@ -1138,7 +1161,7 @@ private slots:
 
         // Standard 32-bit BI_RGB XRGB (all alpha bytes zero) decodes opaque Rgb888.
         const QList<TestColor> xrgbRows{TestColor(11, 22, 33, 0), TestColor(44, 55, 66, 0)};
-        const ArtworkImage xrgb = ArtworkCodec::decodeBytes(makeTestBmp(4, 2, 32, false, xrgbRows), 128);
+        const ArtworkImage xrgb = ArtworkCodec::decodeBytes(asBytes(makeTestBmp(4, 2, 32, false, xrgbRows)), 128);
         QVERIFY(!xrgb.isNull());
         QCOMPARE(xrgb.format, ArtworkImage::Format::Rgb888);
         QCOMPARE(static_cast<uchar>(xrgb.pixels.at(0)), uchar(11));
@@ -1152,9 +1175,13 @@ private slots:
         QVERIFY(root.isValid());
         const QString dbPath = root.filePath(QStringLiteral("artwork.sqlite"));
         auto worker = cache(dbPath, 4 * 1024 * 1024, 20);
+        const auto hasExt = [](const char *ext) {
+            const auto exts = ArtworkCodec::supportedImageExtensions();
+            return std::find(exts.begin(), exts.end(), std::string(ext)) != exts.end();
+        };
 
 #ifdef MUZAITEN_HAVE_WEBP
-        QVERIFY(ArtworkCodec::supportedImageExtensions().contains(QStringLiteral("webp")));
+        QVERIFY(hasExt("webp"));
         {
             // Oversized 512x512 RGB WebP scales via WebPDecoderOptions::use_scaling.
             QByteArray rgb(512 * 512 * 3, '\0');
@@ -1169,7 +1196,7 @@ private slots:
             QVERIFY(encoded != nullptr && encodedSize > 0);
             const auto freeWebp = qScopeGuard([&] { WebPFree(encoded); });
             const QByteArrayView view(reinterpret_cast<const char *>(encoded), static_cast<qsizetype>(encodedSize));
-            const ArtworkImage scaled = ArtworkCodec::decodeBytes(view, 128);
+            const ArtworkImage scaled = ArtworkCodec::decodeBytes(asBytes(view), 128);
             QCOMPARE(scaled.format, ArtworkImage::Format::Rgb888);
             QCOMPARE(scaled.size(), (ArtworkSize{128, 128}));
             QCOMPARE(static_cast<uchar>(scaled.pixels.at(0)), uchar(35));
@@ -1190,7 +1217,7 @@ private slots:
 #endif
 
 #ifdef MUZAITEN_HAVE_JXL
-        QVERIFY(ArtworkCodec::supportedImageExtensions().contains(QStringLiteral("jxl")));
+        QVERIFY(hasExt("jxl"));
         {
             QByteArray rgba(16 * 16 * 4, '\0');
             for (qsizetype i = 0; i < 16 * 16; ++i) {
@@ -1201,7 +1228,7 @@ private slots:
             }
             const QByteArray jxl = encodeTestJxl(16, 16, true, rgba);
             QVERIFY(!jxl.isEmpty());
-            const ArtworkImage decoded = ArtworkCodec::decodeBytes(jxl, 128);
+            const ArtworkImage decoded = ArtworkCodec::decodeBytes(asBytes(jxl), 128);
             QCOMPARE(decoded.format, ArtworkImage::Format::Rgba8888);
             QCOMPARE(decoded.size(), (ArtworkSize{16, 16}));
             QCOMPARE(static_cast<uchar>(decoded.pixels.at(0)), uchar(180));
@@ -1222,7 +1249,7 @@ private slots:
 #endif
 
 #ifdef MUZAITEN_HAVE_TIFF
-        QVERIFY(ArtworkCodec::supportedImageExtensions().contains(QStringLiteral("tiff")));
+        QVERIFY(hasExt("tiff"));
         {
             const QString tiffPath = root.filePath(QStringLiteral("sample.tiff"));
             TIFF *tif = TIFFOpen(QFile::encodeName(tiffPath).constData(), "w");
@@ -1247,7 +1274,7 @@ private slots:
                 QCOMPARE(TIFFWriteScanline(tif, row, y, 0), 1);
             }
             TIFFClose(tif);
-            const ArtworkImage decoded = ArtworkCodec::decodeFile(tiffPath, 128);
+            const ArtworkImage decoded = ArtworkCodec::decodeFile(tiffPath.toStdString(), 128);
             QCOMPARE(decoded.format, ArtworkImage::Format::Rgba8888);
             QCOMPARE(decoded.size(), (ArtworkSize{8, 8}));
             QCOMPARE(static_cast<uchar>(decoded.pixels.at(0)), uchar(60));
@@ -1257,7 +1284,7 @@ private slots:
 #endif
 
 #ifdef MUZAITEN_HAVE_GIF
-        QVERIFY(ArtworkCodec::supportedImageExtensions().contains(QStringLiteral("gif")));
+        QVERIFY(hasExt("gif"));
         {
             const QString gifPath = root.filePath(QStringLiteral("sample.gif"));
             int err = 0;
@@ -1277,7 +1304,7 @@ private slots:
             GifFreeMapObject(cmap);
             QCOMPARE(EGifCloseFile(gif, &err), GIF_OK);
 
-            const ArtworkImage decoded = ArtworkCodec::decodeFile(gifPath, 128);
+            const ArtworkImage decoded = ArtworkCodec::decodeFile(gifPath.toStdString(), 128);
             QCOMPARE(decoded.format, ArtworkImage::Format::Rgba8888);
             QCOMPARE(decoded.size(), (ArtworkSize{4, 4}));
             QCOMPARE(static_cast<uchar>(decoded.pixels.at(3)), uchar(0));
@@ -1292,32 +1319,32 @@ private slots:
     void squareArtUpscaleDownscaleAndPremultipliedAlpha()
     {
         // Upscaling opaque RGBA 32x32 -> 128x128 strips alpha and encodes PNG color type 2.
-        ArtworkImage smallOpaque{32, 32, ArtworkImage::Format::Rgba8888, QByteArray(32 * 32 * 4, '\0')};
-        for (qsizetype i = 0; i < 32 * 32; ++i) {
-            smallOpaque.pixels[i * 4 + 0] = static_cast<char>(100);
-            smallOpaque.pixels[i * 4 + 1] = static_cast<char>(150);
-            smallOpaque.pixels[i * 4 + 2] = static_cast<char>(200);
-            smallOpaque.pixels[i * 4 + 3] = static_cast<char>(255);
+        ArtworkImage smallOpaque{32, 32, ArtworkImage::Format::Rgba8888, std::vector<std::uint8_t>(32 * 32 * 4, 0)};
+        for (std::size_t i = 0; i < 32 * 32; ++i) {
+            smallOpaque.pixels[i * 4 + 0] = 100;
+            smallOpaque.pixels[i * 4 + 1] = 150;
+            smallOpaque.pixels[i * 4 + 2] = 200;
+            smallOpaque.pixels[i * 4 + 3] = 255;
         }
         const ArtworkImage upscaled = ArtworkCodec::squareArt(smallOpaque, 128);
         QCOMPARE(upscaled.format, ArtworkImage::Format::Rgb888);
         QCOMPARE(upscaled.size(), (ArtworkSize{128, 128}));
-        const QByteArray opaquePng = ArtworkCodec::encodePng(upscaled);
+        const std::vector<std::uint8_t> opaquePng = ArtworkCodec::encodePng(upscaled);
         QCOMPARE(static_cast<uchar>(opaquePng.at(25)), uchar(2));
 
         // Downscaling 2x2 half opaque red / half transparent black keeps pure red without dark bleed.
-        ArtworkImage halfAlpha{2, 2, ArtworkImage::Format::Rgba8888, QByteArray(2 * 2 * 4, '\0')};
-        halfAlpha.pixels[0] = static_cast<char>(255);
-        halfAlpha.pixels[3] = static_cast<char>(255);
-        halfAlpha.pixels[8] = static_cast<char>(255);
-        halfAlpha.pixels[11] = static_cast<char>(255);
+        ArtworkImage halfAlpha{2, 2, ArtworkImage::Format::Rgba8888, std::vector<std::uint8_t>(2 * 2 * 4, 0)};
+        halfAlpha.pixels[0] = 255;
+        halfAlpha.pixels[3] = 255;
+        halfAlpha.pixels[8] = 255;
+        halfAlpha.pixels[11] = 255;
         const ArtworkImage averaged = ArtworkCodec::squareArt(halfAlpha, 1);
         QCOMPARE(averaged.format, ArtworkImage::Format::Rgba8888);
         QCOMPARE(static_cast<uchar>(averaged.pixels.at(0)), uchar(255));
         QCOMPARE(static_cast<uchar>(averaged.pixels.at(1)), uchar(0));
         QCOMPARE(static_cast<uchar>(averaged.pixels.at(2)), uchar(0));
         QCOMPARE(static_cast<uchar>(averaged.pixels.at(3)), uchar(128));
-        const QByteArray alphaPng = ArtworkCodec::encodePng(averaged);
+        const std::vector<std::uint8_t> alphaPng = ArtworkCodec::encodePng(averaged);
         QCOMPARE(static_cast<uchar>(alphaPng.at(25)), uchar(6));
     }
 
@@ -1331,29 +1358,29 @@ private slots:
         QVERIFY(QDir().mkpath(emptyDir));
         auto worker = cache(dbPath, 4 * 1024 * 1024, 16);
 
-        struct PngReadyItem { QString token; QString key; int w; int h; QByteArray png; quint64 gen; };
-        struct PngMissingItem { QString token; quint64 gen; };
+        struct PngReadyItem { std::string token; std::string key; int w; int h; std::vector<std::uint8_t> png; std::uint64_t gen; };
+        struct PngMissingItem { std::string token; std::uint64_t gen; };
         QVector<PngReadyItem> pngReady;
         QVector<PngMissingItem> pngMissing;
         auto pngReadyConn = worker->artworkPngReady.connectScoped(
-            [&](QString tok, QString k, int w, int h, QByteArray p, quint64 g) {
+            [&](std::string tok, std::string k, int w, int h, std::vector<std::uint8_t> p, std::uint64_t g) {
                 pngReady.push_back({std::move(tok), std::move(k), w, h, std::move(p), g});
             });
         auto pngMissingConn = worker->artworkPngMissing.connectScoped(
-            [&](QString tok, quint64 g) {
+            [&](std::string tok, std::uint64_t g) {
                 pngMissing.push_back({std::move(tok), g});
             });
 
         // Cache miss renders, stores, and returns encoded PNG bytes.
-        worker->requestArtworkPng(QStringLiteral("tok-1"), albumDir, {}, 128, 7);
+        worker->requestArtworkPng("tok-1", albumDir.toStdString(), {}, 128, 7);
         QTRY_COMPARE_WITH_TIMEOUT(pngReady.size(), 1, 5000);
-        const QString missKey = pngReady.first().key;
+        const std::string missKey = pngReady.first().key;
         const int missW = pngReady.first().w;
         const int missH = pngReady.first().h;
-        const QByteArray missPng = pngReady.first().png;
-        QCOMPARE(pngReady.first().token, QStringLiteral("tok-1"));
-        QCOMPARE(pngReady.first().gen, quint64(7));
-        QVERIFY(!missKey.isEmpty());
+        const std::vector<std::uint8_t> missPng = pngReady.first().png;
+        QCOMPARE(pngReady.first().token, std::string("tok-1"));
+        QCOMPARE(pngReady.first().gen, std::uint64_t(7));
+        QVERIFY(!missKey.empty());
         QCOMPARE(missW, 128);
         QCOMPARE(missH, 128);
         QCOMPARE(static_cast<uchar>(missPng.at(25)), uchar(2));
@@ -1369,54 +1396,54 @@ private slots:
         coverFile.close();
 
         pngReady.clear();
-        worker->requestArtworkPng(QStringLiteral("tok-2"), albumDir, {}, 128, 8);
+        worker->requestArtworkPng("tok-2", albumDir.toStdString(), {}, 128, 8);
         QTRY_COMPARE_WITH_TIMEOUT(pngReady.size(), 1, 5000);
         QCOMPARE(pngReady.first().key, missKey);
         QCOMPARE(pngReady.first().w, 128);
         QCOMPARE(pngReady.first().h, 128);
         QCOMPARE(pngReady.first().png, missPng);
-        QCOMPARE(pngReady.first().gen, quint64(8));
+        QCOMPARE(pngReady.first().gen, std::uint64_t(8));
 
         // Missing art emits artworkPngMissing.
-        worker->requestArtworkPng(QStringLiteral("tok-3"), emptyDir, {}, 128, 9);
+        worker->requestArtworkPng("tok-3", emptyDir.toStdString(), {}, 128, 9);
         QTRY_COMPARE_WITH_TIMEOUT(pngMissing.size(), 1, 5000);
-        QCOMPARE(pngMissing.first().token, QStringLiteral("tok-3"));
-        QCOMPARE(pngMissing.first().gen, quint64(9));
+        QCOMPARE(pngMissing.first().token, std::string("tok-3"));
+        QCOMPARE(pngMissing.first().gen, std::uint64_t(9));
 
         // Extension rendition PNG store/lookup round-trip.
-        const QString route = QStringLiteral("route-ext-1");
-        const ExtensionArtwork::CacheKey extKey{QStringLiteral("a1b2c3d4"), ExtensionArtwork::Size::Row};
-        const int side = static_cast<int>(extKey.size);
-        struct ExtPngItem { QString route; quint64 token; QString key; int w; int h; QByteArray png; };
+        const std::string route = "route-ext-1";
+        const ExtensionArtworkCacheKey extKey{"a1b2c3d4", static_cast<int>(ExtensionArtwork::Size::Row)};
+        const int side = extKey.side;
+        struct ExtPngItem { std::string route; std::uint64_t token; std::string key; int w; int h; std::vector<std::uint8_t> png; };
         QVector<ExtPngItem> extPngReady;
         auto extPngConn = worker->extensionRenditionPngReady.connectScoped(
-            [&](QString r, quint64 tok, QString k, int w, int h, QByteArray p) {
+            [&](std::string r, std::uint64_t tok, std::string k, int w, int h, std::vector<std::uint8_t> p) {
                 extPngReady.push_back({std::move(r), tok, std::move(k), w, h, std::move(p)});
             });
 
         // Miss first.
         worker->lookupExtensionRenditionPng(route, 1, extKey);
         QTRY_COMPARE_WITH_TIMEOUT(extPngReady.size(), 1, 5000);
-        QVERIFY(extPngReady.first().png.isEmpty());
+        QVERIFY(extPngReady.first().png.empty());
 
         // Store RGBA and look up directly as PNG.
-        QByteArray rgba(side * side * 4, '\0');
-        for (qsizetype i = 0; i < side * side; ++i) {
-            rgba[i * 4 + 0] = static_cast<char>(12);
-            rgba[i * 4 + 1] = static_cast<char>(34);
-            rgba[i * 4 + 2] = static_cast<char>(56);
-            rgba[i * 4 + 3] = static_cast<char>(255);
+        std::vector<std::uint8_t> rgba(static_cast<std::size_t>(side) * static_cast<std::size_t>(side) * 4, 0);
+        for (std::size_t i = 0; i < static_cast<std::size_t>(side) * static_cast<std::size_t>(side); ++i) {
+            rgba[i * 4 + 0] = 12;
+            rgba[i * 4 + 1] = 34;
+            rgba[i * 4 + 2] = 56;
+            rgba[i * 4 + 3] = 255;
         }
         worker->storeExtensionRenditionRgba(extKey, side, rgba);
         extPngReady.clear();
         worker->lookupExtensionRenditionPng(route, 2, extKey);
         QTRY_COMPARE_WITH_TIMEOUT(extPngReady.size(), 1, 5000);
         QCOMPARE(extPngReady.first().route, route);
-        QCOMPARE(extPngReady.first().token, quint64(2));
+        QCOMPARE(extPngReady.first().token, std::uint64_t(2));
         QCOMPARE(extPngReady.first().w, side);
         QCOMPARE(extPngReady.first().h, side);
-        const QByteArray extPng = extPngReady.first().png;
-        QVERIFY(!extPng.isEmpty());
+        const std::vector<std::uint8_t> extPng = extPngReady.first().png;
+        QVERIFY(!extPng.empty());
         QCOMPARE(ArtworkCodec::decodePngSize(extPng), std::optional<ArtworkSize>(ArtworkSize{side, side}));
     }
 };

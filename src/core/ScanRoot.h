@@ -2,16 +2,16 @@
 
 #include "core/ScanFile.h"
 
-#include <QString>
+#include <string>
 
 struct ScanRoot {
     int id = 0;
-    QString name;
-    QString path;
+    std::string name;
+    std::string path;
     bool scanEnabled = true;
     bool libraryEnabled = true;
-    QString createdAt;
-    QString updatedAt;
-    QString lastScannedAt;
-    QString lastError;
+    std::string createdAt;
+    std::string updatedAt;
+    std::string lastScannedAt;
+    std::string lastError;
 };

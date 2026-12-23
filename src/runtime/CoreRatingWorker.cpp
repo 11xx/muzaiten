@@ -3,7 +3,7 @@
 #include "core/ScanReadWitness.h"
 #include "domain/binding/FileContentProof.h"
 #include "musicdata/TypeId.h"
-#include "scanner/FileTagCaptureQt.h"
+#include "scanner/FileTagCapture.h"
 #include "scanner/TagReader.h"
 
 #include <cerrno>
@@ -26,7 +26,7 @@ Prepared prepareFile(const CorePath &path, const std::filesystem::path &director
 {
     if (mkdir(directory.c_str(), 0700) != 0 && errno != EEXIST)
         return error(RatingIntentState::Failed, QStringLiteral("Cannot create private rating staging"));
-    auto stage = prepareCoreRatingMirror(path, intent, attempt, QString::fromStdString(directory.string()));
+    auto stage = prepareCoreRatingMirror(path, intent, attempt, directory.string());
     if (!stage) {
         if (const auto *core = std::get_if<CoreError>(&stage.error())) {
             auto state = RatingIntentState::Failed;
@@ -49,7 +49,7 @@ Prepared prepareFile(const CorePath &path, const std::filesystem::path &director
         }
     }
     auto proof = RatingFilePublication::prepare(*stage);
-    if (!proof) return error(RatingIntentState::Blocked, std::move(proof.error()));
+    if (!proof) return error(RatingIntentState::Blocked, QString::fromStdString(proof.error()));
     return Attempt{stage->claim(), std::make_shared<RatingFilePublication>(std::move(*proof))};
 }
 
@@ -139,9 +139,7 @@ Settled verifyFile(const CorePath &corePath, std::int64_t intent, const RatingFi
             *postConflict};
     }
     const auto encoded = MetadataBlob::encode(metadata);
-    track.fullMetadataBlob = QByteArray(
-        reinterpret_cast<const char *>(encoded.data.data()),
-        static_cast<qsizetype>(encoded.data.size()));
+    track.fullMetadataBlob = encoded.data;
     track.fullMetadataRawSize = encoded.rawSize;
     std::shared_ptr<const binding::FileContentProof> content;
     if (!placement) {
@@ -254,7 +252,7 @@ void CoreRatingWorker::next()
             if (deferredJournals.contains(journal.intent)) return next();
             auto proof = Publication::restore(journal.manifest);
             if (!proof) {
-                notice(proof.error(), 10000);
+                notice(QString::fromStdString(proof.error()), 10000);
                 return next();
             }
             auto publication = std::make_shared<Publication>(std::move(*proof));

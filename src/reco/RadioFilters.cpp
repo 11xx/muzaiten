@@ -2,15 +2,15 @@
 
 namespace RadioFilters {
 
-QVector<TrackScorer::Candidate> excludeFlaggedCandidates(
-    const QVector<TrackScorer::Candidate> &candidates,
-    const QSet<QString> &flaggedPaths)
+std::vector<TrackScorer::Candidate> excludeFlaggedCandidates(
+    const std::vector<TrackScorer::Candidate> &candidates,
+    const std::unordered_set<std::string> &flaggedPaths)
 {
-    if (flaggedPaths.isEmpty()) {
+    if (flaggedPaths.empty()) {
         return candidates;
     }
 
-    QVector<TrackScorer::Candidate> filtered;
+    std::vector<TrackScorer::Candidate> filtered;
     filtered.reserve(candidates.size());
     for (const TrackScorer::Candidate &candidate : candidates) {
         if (!flaggedPaths.contains(candidate.path)) {
@@ -20,37 +20,37 @@ QVector<TrackScorer::Candidate> excludeFlaggedCandidates(
     return filtered;
 }
 
-QHash<QString, TrackScorer::Affinity> excludeFlaggedAffinities(
-    const QHash<QString, TrackScorer::Affinity> &affinities,
-    const QSet<QString> &flaggedPaths)
+std::unordered_map<std::string, TrackScorer::Affinity> excludeFlaggedAffinities(
+    const std::unordered_map<std::string, TrackScorer::Affinity> &affinities,
+    const std::unordered_set<std::string> &flaggedPaths)
 {
-    if (flaggedPaths.isEmpty()) {
+    if (flaggedPaths.empty()) {
         return affinities;
     }
 
-    QHash<QString, TrackScorer::Affinity> filtered;
+    std::unordered_map<std::string, TrackScorer::Affinity> filtered;
     filtered.reserve(affinities.size());
-    for (auto it = affinities.cbegin(); it != affinities.cend(); ++it) {
-        if (!flaggedPaths.contains(it.key())) {
-            filtered.insert(it.key(), it.value());
+    for (const auto &[path, affinity] : affinities) {
+        if (!flaggedPaths.contains(path)) {
+            filtered.emplace(path, affinity);
         }
     }
     return filtered;
 }
 
-QHash<QString, QString> excludeFlaggedPathMappings(
-    const QHash<QString, QString> &pathToSongKey,
-    const QSet<QString> &flaggedPaths)
+std::unordered_map<std::string, std::string> excludeFlaggedPathMappings(
+    const std::unordered_map<std::string, std::string> &pathToSongKey,
+    const std::unordered_set<std::string> &flaggedPaths)
 {
-    if (flaggedPaths.isEmpty()) {
+    if (flaggedPaths.empty()) {
         return pathToSongKey;
     }
 
-    QHash<QString, QString> filtered;
+    std::unordered_map<std::string, std::string> filtered;
     filtered.reserve(pathToSongKey.size());
-    for (auto it = pathToSongKey.cbegin(); it != pathToSongKey.cend(); ++it) {
-        if (!flaggedPaths.contains(it.key())) {
-            filtered.insert(it.key(), it.value());
+    for (const auto &[path, songKey] : pathToSongKey) {
+        if (!flaggedPaths.contains(path)) {
+            filtered.emplace(path, songKey);
         }
     }
     return filtered;

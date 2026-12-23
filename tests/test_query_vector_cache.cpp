@@ -7,11 +7,11 @@ namespace {
 
 QueryVectorCache::Identity identity()
 {
-    return {QStringLiteral("clap"), QStringLiteral("laion-clap-music-audioset"),
-            QStringLiteral("fae3e9c0"), QStringLiteral("clap-htsat-base-audio-window-v1"), 4};
+    return {"clap", "laion-clap-music-audioset",
+            "fae3e9c0", "clap-htsat-base-audio-window-v1", 4};
 }
 
-QVector<float> sampleVector()
+std::vector<float> sampleVector()
 {
     return {0.5F, -0.25F, 0.125F, 0.8125F};
 }
@@ -33,59 +33,59 @@ private slots:
 void TestQueryVectorCache::missThenStoreThenHit()
 {
     QTemporaryDir dir;
-    QueryVectorCache cache(dir.filePath(QStringLiteral("q.sqlite")));
+    QueryVectorCache cache(dir.filePath(QStringLiteral("q.sqlite")).toStdString());
     QVERIFY(cache.isOpen());
 
-    QVERIFY(cache.lookup(identity(), QStringLiteral("melancholic shoegaze")).isEmpty());
-    QVERIFY(cache.store(identity(), QStringLiteral("melancholic shoegaze"), sampleVector()));
-    QCOMPARE(cache.lookup(identity(), QStringLiteral("melancholic shoegaze")), sampleVector());
+    QVERIFY(cache.lookup(identity(), "melancholic shoegaze").empty());
+    QVERIFY(cache.store(identity(), "melancholic shoegaze", sampleVector()));
+    QCOMPARE(cache.lookup(identity(), "melancholic shoegaze"), sampleVector());
 }
 
 void TestQueryVectorCache::normalizesWhitespace()
 {
     QTemporaryDir dir;
-    QueryVectorCache cache(dir.filePath(QStringLiteral("q.sqlite")));
-    QVERIFY(cache.store(identity(), QStringLiteral("  piano   jazz  "), sampleVector()));
-    QCOMPARE(cache.lookup(identity(), QStringLiteral("piano jazz")), sampleVector());
+    QueryVectorCache cache(dir.filePath(QStringLiteral("q.sqlite")).toStdString());
+    QVERIFY(cache.store(identity(), "  piano   jazz  ", sampleVector()));
+    QCOMPARE(cache.lookup(identity(), "piano jazz"), sampleVector());
 }
 
 void TestQueryVectorCache::rejectsIdentityMismatch()
 {
     QTemporaryDir dir;
-    QueryVectorCache cache(dir.filePath(QStringLiteral("q.sqlite")));
-    QVERIFY(cache.store(identity(), QStringLiteral("dark ambient"), sampleVector()));
+    QueryVectorCache cache(dir.filePath(QStringLiteral("q.sqlite")).toStdString());
+    QVERIFY(cache.store(identity(), "dark ambient", sampleVector()));
 
     QueryVectorCache::Identity revised = identity();
-    revised.featureRevision = QStringLiteral("clap-htsat-base-audio-window-v2");
-    QVERIFY(cache.lookup(revised, QStringLiteral("dark ambient")).isEmpty());
+    revised.featureRevision = "clap-htsat-base-audio-window-v2";
+    QVERIFY(cache.lookup(revised, "dark ambient").empty());
 
     QueryVectorCache::Identity otherModel = identity();
-    otherModel.model = QStringLiteral("other-model");
-    QVERIFY(cache.lookup(otherModel, QStringLiteral("dark ambient")).isEmpty());
+    otherModel.model = "other-model";
+    QVERIFY(cache.lookup(otherModel, "dark ambient").empty());
 }
 
 void TestQueryVectorCache::rejectsWrongDimension()
 {
     QTemporaryDir dir;
-    QueryVectorCache cache(dir.filePath(QStringLiteral("q.sqlite")));
-    QVERIFY(!cache.store(identity(), QStringLiteral("dark ambient"), {0.5F, 0.5F}));
+    QueryVectorCache cache(dir.filePath(QStringLiteral("q.sqlite")).toStdString());
+    QVERIFY(!cache.store(identity(), "dark ambient", {0.5F, 0.5F}));
 
-    QVERIFY(cache.store(identity(), QStringLiteral("dark ambient"), sampleVector()));
+    QVERIFY(cache.store(identity(), "dark ambient", sampleVector()));
     QueryVectorCache::Identity wider = identity();
     wider.vectorDimension = 8;
-    QVERIFY(cache.lookup(wider, QStringLiteral("dark ambient")).isEmpty());
+    QVERIFY(cache.lookup(wider, "dark ambient").empty());
 }
 
 void TestQueryVectorCache::survivesReopen()
 {
     QTemporaryDir dir;
-    const QString path = dir.filePath(QStringLiteral("q.sqlite"));
+    const std::string path = dir.filePath(QStringLiteral("q.sqlite")).toStdString();
     {
         QueryVectorCache cache(path);
-        QVERIFY(cache.store(identity(), QStringLiteral("rainy morning"), sampleVector()));
+        QVERIFY(cache.store(identity(), "rainy morning", sampleVector()));
     }
     QueryVectorCache cache(path);
-    QCOMPARE(cache.lookup(identity(), QStringLiteral("rainy morning")), sampleVector());
+    QCOMPARE(cache.lookup(identity(), "rainy morning"), sampleVector());
 }
 
 QTEST_MAIN(TestQueryVectorCache)

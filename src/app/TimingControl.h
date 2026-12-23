@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "core/TimingHistory.h"
 #include "ipc/IpcServer.h"
 #include "native/EventLoop.h"

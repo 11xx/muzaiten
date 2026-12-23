@@ -15,34 +15,34 @@ namespace SearchCli {
 
 namespace {
 
-bool fileExists(const QString &p)
+bool fileExists(const std::string &p)
 {
     std::error_code ec;
-    return !p.isEmpty() && std::filesystem::exists(std::filesystem::path(p.toStdString()), ec);
+    return !p.empty() && std::filesystem::exists(std::filesystem::path(p), ec);
 }
 
-bool removeFile(const QString &p)
+bool removeFile(const std::string &p)
 {
     std::error_code ec;
-    return !p.isEmpty() && std::filesystem::remove(std::filesystem::path(p.toStdString()), ec) && !ec;
+    return !p.empty() && std::filesystem::remove(std::filesystem::path(p), ec) && !ec;
 }
 
 } // namespace
 
 QString cachePath(std::shared_ptr<const muzaiten::domain::CorePath> core)
 {
-    return Search::scopedCachePath(core.get());
+    return QString::fromStdString(Search::scopedCachePath(core.get()));
 }
 
 bool clearCache(QString *path, std::shared_ptr<const muzaiten::domain::CorePath> core)
 {
-    const QString file = cachePath(core);
+    const std::string file = Search::scopedCachePath(core.get());
     if (path) {
-        *path = file;
+        *path = QString::fromStdString(file);
     }
     bool removed = fileExists(file) && removeFile(file);
     if (core) {
-        const QString catPath = muzaiten::projections::catalogueProjectionPath(*core);
+        const std::string catPath = muzaiten::projections::catalogueProjectionPath(*core);
         muzaiten::projections::CatalogueRegistry::invalidate(catPath);
         if (fileExists(catPath) && removeFile(catPath)) removed = true;
     }
@@ -51,24 +51,24 @@ bool clearCache(QString *path, std::shared_ptr<const muzaiten::domain::CorePath>
 
 namespace {
 
-// Drain the streaming cursor synchronously into one vector — the CLI has no
+// Drain the streaming cursor synchronously into one vector: the CLI has no
 // event loop to interleave with, so a straight read is simplest.
-QVector<Search::SearchRecord> readAll(const Database &db, QString *error)
+std::vector<Search::SearchRecord> readAll(const Database &db, QString *error)
 {
-    QVector<Search::SearchRecord> all;
+    std::vector<Search::SearchRecord> all;
     auto cursor = db.beginTrackSearchStream();
     if (!cursor) {
         return all;
     }
-    QVector<Search::SearchRecord> batch;
+    std::vector<Search::SearchRecord> batch;
     while (cursor->nextBatch(4096, batch)) {
         all.reserve(all.size() + batch.size());
         for (Search::SearchRecord &rec : batch) {
             all.push_back(std::move(rec));
         }
     }
-    if (!cursor->lastError().isEmpty()) {
-        *error = cursor->lastError();
+    if (!cursor->lastError().empty()) {
+        *error = QString::fromStdString(cursor->lastError());
         return {};
     }
     return all;
@@ -80,14 +80,14 @@ LoadResult loadIndex(const StoreFile &library, Search::SearchIndex &index, bool 
     std::shared_ptr<const muzaiten::domain::CorePath> core)
 {
     LoadResult result;
-    const QString path = QString::fromStdString(library.path());
+    const std::string &path = library.path();
     if (!fileExists(path)) {
-        result.error = QStringLiteral("library database not found at %1").arg(path);
+        result.error = QStringLiteral("library database not found at %1").arg(QString::fromStdString(path));
         return result;
     }
-    Database db(QStringLiteral("search-load-") + QString::fromStdString(muzaiten::native::randomUuidV4()));
+    Database db("search-load-" + muzaiten::native::randomUuidV4());
     if (!(core ? db.openReadOnly(path) : db.open(path)) || !db.beginTransaction()) {
-        result.error = db.lastError();
+        result.error = QString::fromStdString(db.lastError());
         return result;
     }
     auto rollback = muzaiten::native::makeScopeGuard([&db] { db.rollbackTransaction(); });
@@ -97,8 +97,8 @@ LoadResult loadIndex(const StoreFile &library, Search::SearchIndex &index, bool 
             const auto current = source.signature();
             if (!current.valid()) throw std::runtime_error("Selected search content revision is unavailable");
             result.sourceRevision = current.catalogueRevision;
-            const QString cache = cachePath(core);
-            const QString catPath = muzaiten::projections::catalogueProjectionPath(*core);
+            const std::string cache = Search::scopedCachePath(core.get());
+            const std::string catPath = muzaiten::projections::catalogueProjectionPath(*core);
             const std::string expectedStamp = muzaiten::projections::catalogueStampFromSignature(current);
             bool legacyDisagrees = false;
             if (!forceRefresh && fileExists(cache)) {
@@ -120,7 +120,7 @@ LoadResult loadIndex(const StoreFile &library, Search::SearchIndex &index, bool 
             }
             auto cached = forceRefresh ? Search::IndexCache::Loaded{} : Search::IndexCache::read(cache);
             result.cacheReason = forceRefresh ? QStringLiteral("forced-refresh") : cached.ok
-                ? Search::IndexCache::mismatchReason(cached.signature, current)
+                ? QString::fromStdString(Search::IndexCache::mismatchReason(cached.signature, current))
                 : fileExists(cache) ? QStringLiteral("invalid-cache") : QStringLiteral("missing-cache");
             const bool hit = cached.ok && cached.signature == current;
             auto records = hit ? std::move(cached.records) : source.read([] { return false; });
@@ -148,10 +148,11 @@ LoadResult loadIndex(const StoreFile &library, Search::SearchIndex &index, bool 
     }
     result.sourceRevision = current.contentRevision;
     result.cacheReason = QStringLiteral("forced-refresh");
+    const std::string cache = Search::scopedCachePath(nullptr);
     if (!forceRefresh) {
-        auto cached = Search::IndexCache::read(cachePath());
-        result.cacheReason = cached.ok ? Search::IndexCache::mismatchReason(cached.signature, current)
-            : fileExists(cachePath()) ? QStringLiteral("invalid-cache") : QStringLiteral("missing-cache");
+        auto cached = Search::IndexCache::read(cache);
+        result.cacheReason = cached.ok ? QString::fromStdString(Search::IndexCache::mismatchReason(cached.signature, current))
+            : fileExists(cache) ? QStringLiteral("invalid-cache") : QStringLiteral("missing-cache");
         if (cached.ok && cached.signature == current) {
             result.usedCache = true;
             index.build(std::move(cached.records));
@@ -165,7 +166,7 @@ LoadResult loadIndex(const StoreFile &library, Search::SearchIndex &index, bool 
     if (!result.error.isEmpty()) return result;
     result.trackCount = static_cast<int>(records.size());
     index.build(std::move(records));
-    Search::IndexCache::write(cachePath(), current, index.records());
+    Search::IndexCache::write(cache, current, index.records());
     result.ok = true;
     result.rebuilt = true;
     return result;
@@ -183,14 +184,14 @@ LoadResult streamRecords(const StoreFile &library, const std::function<void(cons
         return result;
     }
     LoadResult result;
-    const QString path = QString::fromStdString(library.path());
+    const std::string &path = library.path();
     if (!fileExists(path)) {
-        result.error = QStringLiteral("library database not found at %1").arg(path);
+        result.error = QStringLiteral("library database not found at %1").arg(QString::fromStdString(path));
         return result;
     }
-    Database db(QStringLiteral("search-stream-") + QString::fromStdString(muzaiten::native::randomUuidV4()));
+    Database db("search-stream-" + muzaiten::native::randomUuidV4());
     if (!db.open(path) || !db.beginTransaction()) {
-        result.error = db.lastError();
+        result.error = QString::fromStdString(db.lastError());
         return result;
     }
     const auto rollback = muzaiten::native::makeScopeGuard([&db] { db.rollbackTransaction(); });
@@ -201,9 +202,10 @@ LoadResult streamRecords(const StoreFile &library, const std::function<void(cons
     }
     result.sourceRevision = current.contentRevision;
     result.cacheReason = QStringLiteral("forced-refresh");
+    const std::string cache = Search::scopedCachePath(nullptr);
     if (!forceRefresh) {
         Search::CacheSignature cached;
-        const bool ok = Search::IndexCache::forEachRecord(cachePath(), &cached,
+        const bool ok = Search::IndexCache::forEachRecord(cache, &cached,
             [&](Search::SearchRecord record) {
                 ++result.trackCount;
                 sink(record);
@@ -219,12 +221,12 @@ LoadResult streamRecords(const StoreFile &library, const std::function<void(cons
             return result;
         }
         result.wasStale = cached.valid() && cached != current;
-        result.cacheReason = result.wasStale ? Search::IndexCache::mismatchReason(cached, current)
-            : fileExists(cachePath()) ? QStringLiteral("invalid-cache") : QStringLiteral("missing-cache");
+        result.cacheReason = result.wasStale ? QString::fromStdString(Search::IndexCache::mismatchReason(cached, current))
+            : fileExists(cache) ? QStringLiteral("invalid-cache") : QStringLiteral("missing-cache");
     }
-    QVector<Search::SearchRecord> all;
+    std::vector<Search::SearchRecord> all;
     auto cursor = db.beginTrackSearchStream();
-    QVector<Search::SearchRecord> batch;
+    std::vector<Search::SearchRecord> batch;
     while (cursor->nextBatch(4096, batch)) {
         all.reserve(all.size() + batch.size());
         for (auto &record : batch) {
@@ -232,11 +234,11 @@ LoadResult streamRecords(const StoreFile &library, const std::function<void(cons
             all.push_back(std::move(record));
         }
     }
-    if (!cursor->lastError().isEmpty()) {
-        result.error = cursor->lastError();
+    if (!cursor->lastError().empty()) {
+        result.error = QString::fromStdString(cursor->lastError());
         return result;
     }
-    Search::IndexCache::write(cachePath(), current, all);
+    Search::IndexCache::write(cache, current, all);
     result.ok = true;
     result.rebuilt = true;
     result.trackCount = static_cast<int>(all.size());

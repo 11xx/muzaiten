@@ -3,17 +3,19 @@
 #include "core/AsyncResult.h"
 #include "native/EventLoop.h"
 
-#include <QHash>
-#include <QVector>
 #include <atomic>
+#include <cassert>
+#include <cstddef>
 #include <exception>
 #include <functional>
 #include <memory>
 #include <pthread.h>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 // A batch rejected its input or hit a configured resource limit; the lane's
 // open connections remain usable.
@@ -21,7 +23,7 @@ class AsyncStoreRejection final : public std::runtime_error {
 public:
     explicit AsyncStoreRejection(const std::string &message)
         : std::runtime_error(message)
-        , m_error(Async::classifyStorageMessage(QString::fromStdString(message)))
+        , m_error(Async::classifyStorageMessage(message))
     {
     }
     explicit AsyncStoreRejection(const char *message)
@@ -29,10 +31,10 @@ public:
     {
     }
     explicit AsyncStoreRejection(Async::Error error)
-        : std::runtime_error(error.message.toStdString())
+        : std::runtime_error(error.message)
         , m_error(std::move(error))
     {
-        if (m_error.code.isEmpty()) {
+        if (m_error.code.empty()) {
             m_error.code = Async::errorKindCode(m_error.kind);
         }
     }
@@ -47,10 +49,10 @@ private:
 class AsyncStoreFault final : public std::runtime_error {
 public:
     explicit AsyncStoreFault(Async::Error error)
-        : std::runtime_error(error.message.toStdString())
+        : std::runtime_error(error.message)
         , m_error(std::move(error))
     {
-        if (m_error.code.isEmpty()) {
+        if (m_error.code.empty()) {
             m_error.code = Async::errorKindCode(m_error.kind);
         }
     }
@@ -78,7 +80,7 @@ public:
         m_state->ownerTid = std::this_thread::get_id();
         m_state->acceptedWrites = policy == Policy::AcceptedWrite;
         m_state->remainingLanes = threads;
-        Q_ASSERT(threads > 0);
+        assert(threads > 0);
         for (int i = 0; i < threads; ++i) {
             auto lane = std::make_shared<Lane>();
             lane->factory = factory;
@@ -133,14 +135,14 @@ public:
         request->context = std::move(context);
         request->contextKey = request->context.identity();
         request->cancelOnStop = cancelOnStop;
-        m_state->requests.insert(request->id, request);
+        m_state->requests[request->id] = request;
         const auto state = m_state;
         auto deliver = [state, request, done = std::move(done)](Async::Status status,
                                                                 Async::Error error) mutable {
             if (!state->ownerAlive.alive() || state->ownerLoop == nullptr) return;
             muzaiten::native::postGuarded(*state->ownerLoop, state->ownerAlive,
                 [state, request, status, error = std::move(error), done = std::move(done)]() mutable {
-                    state->requests.remove(request->id);
+                    state->requests.erase(request->id);
                     if (!request->context.alive() && !state->acceptedWrites) return;
                     const auto fence = request->status.load(std::memory_order_acquire);
                     if (!state->acceptedWrites && fence != Async::Status::Ok
@@ -149,7 +151,7 @@ public:
                 });
         };
         if (m_stopping) {
-            deliver(Async::Status::Failed, {QStringLiteral("store_stopped"), QStringLiteral("Storage worker is stopped"),
+            deliver(Async::Status::Failed, {"store_stopped", "Storage worker is stopped",
                 Async::ErrorKind::Cancelled});
             return request->id;
         }
@@ -166,11 +168,11 @@ public:
             }
             try {
                 if (!lane->stores) lane->stores = lane->factory();
-                QString error;
+                std::string error;
                 if (!lane->stores->open(error))
                     throw AsyncStoreFault(Async::classifyStorageMessage(
-                        error.isEmpty() ? QStringLiteral("Storage could not be opened") : error,
-                        QStringLiteral("open_store")));
+                        error.empty() ? std::string("Storage could not be opened") : error,
+                        "open_store"));
                 work(*lane->stores, [request, acceptedWrites] {
                     return request->status.load(std::memory_order_acquire) != Async::Status::Ok
                         || (!acceptedWrites && !request->context.alive());
@@ -192,11 +194,11 @@ public:
             } catch (const std::exception &error) {
                 lane->stores.reset();
                 lane->failed = true;
-                deliver(Async::Status::Failed, Async::classifyStorageMessage(QString::fromUtf8(error.what())));
+                deliver(Async::Status::Failed, Async::classifyStorageMessage(error.what()));
             } catch (...) {
                 lane->stores.reset();
                 lane->failed = true;
-                deliver(Async::Status::Failed, {QStringLiteral("io_fault"), QStringLiteral("Storage operation failed"),
+                deliver(Async::Status::Failed, {"io_fault", "Storage operation failed",
                     Async::ErrorKind::IoFault});
             }
         });
@@ -217,7 +219,8 @@ public:
         }
         const void *key = context.identity();
         m_state->revisions[key] = {context, revision};
-        for (const auto &request : std::as_const(m_state->requests)) {
+        for (const auto &[id, request] : m_state->requests) {
+            (void)id;
             if (!request->context.alive()) {
                 request->status.store(Async::Status::Canceled, std::memory_order_release);
             } else if (request->contextKey == key && request->revision != revision) {
@@ -229,8 +232,10 @@ public:
     void cancel(Async::RequestId id)
     {
         assertOwner();
-        const auto request = m_state->requests.value(id);
-        if (request) request->status.store(Async::Status::Canceled, std::memory_order_release);
+        const auto it = m_state->requests.find(id);
+        if (it != m_state->requests.end() && it->second) {
+            it->second->status.store(Async::Status::Canceled, std::memory_order_release);
+        }
     }
 
     void forEachLane(std::function<void(Stores &)> work)
@@ -255,7 +260,7 @@ public:
             }
             return;
         }
-        auto pending = std::make_shared<int>(m_lanes.size());
+        auto pending = std::make_shared<int>(static_cast<int>(m_lanes.size()));
         auto ok = std::make_shared<bool>(true);
         const auto state = m_state;
         for (const auto &lane : m_lanes) {
@@ -285,7 +290,8 @@ public:
         if (m_stopping) return;
         m_stopping = true;
         if (!state->acceptedWrites) {
-            for (const auto &request : std::as_const(state->requests)) {
+            for (const auto &[id, request] : state->requests) {
+                (void)id;
                 if (request->cancelOnStop) request->status.store(Async::Status::Canceled, std::memory_order_release);
             }
         }
@@ -313,9 +319,9 @@ private:
         bool acceptedWrites = false;
         bool stopped = false;
         int remainingLanes = 0;
-        QVector<std::function<void()>> stopCallbacks;
+        std::vector<std::function<void()>> stopCallbacks;
         Async::RequestId lastRequest = 0;
-        QHash<Async::RequestId, std::shared_ptr<Request>> requests;
+        std::unordered_map<Async::RequestId, std::shared_ptr<Request>> requests;
         std::unordered_map<const void *, std::pair<muzaiten::native::AliveToken, Async::Revision>> revisions;
     };
     struct Lane {
@@ -325,9 +331,9 @@ private:
         std::unique_ptr<Stores> stores;
         bool failed = false;
     };
-    void assertOwner() const { Q_ASSERT(m_state->ownerTid == std::this_thread::get_id()); }
+    void assertOwner() const { assert(m_state->ownerTid == std::this_thread::get_id()); }
     std::shared_ptr<State> m_state;
-    QVector<std::shared_ptr<Lane>> m_lanes;
-    qsizetype m_nextLane = 0;
+    std::vector<std::shared_ptr<Lane>> m_lanes;
+    std::size_t m_nextLane = 0;
     bool m_stopping = false;
 };

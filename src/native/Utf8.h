@@ -16,17 +16,61 @@ namespace muzaiten::native {
 // invalid UTF-8 sequence.
 [[nodiscard]] std::optional<std::u16string> utf8ToUtf16Strict(std::string_view text);
 
-// Unicode NFC normalization via libutf8proc.
+// Decodes one UTF-8 code point starting at offset; invalid bytes yield U+FFFD
+// and advance by 1 byte. Returns the number of bytes consumed (0 at end).
+[[nodiscard]] size_t decodeUtf8(std::string_view text, size_t offset, char32_t &cp) noexcept;
+
+// Appends a Unicode scalar value encoded as UTF-8 (invalid surrogates or
+// out-of-range values are encoded as U+FFFD).
+void appendUtf8(std::string &out, char32_t cp);
+
+// Counts decoded UTF-8 code points (invalid bytes count as one U+FFFD each).
+[[nodiscard]] size_t countUtf8CodePoints(std::string_view text) noexcept;
+
+// Lossy UTF-8 <-> UTF-16 conversions (invalid sequences map to U+FFFD).
+[[nodiscard]] std::u16string utf8ToUtf16Lossy(std::string_view text);
+[[nodiscard]] std::string utf16ToUtf8(std::u16string_view text);
+
+// Unicode properties via libutf8proc (with ASCII fast paths).
+[[nodiscard]] int combiningClass(char32_t cp) noexcept;
+[[nodiscard]] char32_t toLowerCodePoint(char32_t cp) noexcept;
+[[nodiscard]] bool isUnicodeLower(char32_t cp) noexcept;
+[[nodiscard]] bool isUnicodeUpper(char32_t cp) noexcept;
+[[nodiscard]] bool isUnicodeLetter(char32_t cp) noexcept;
+[[nodiscard]] bool isUnicodeDigit(char32_t cp) noexcept;
+[[nodiscard]] bool isUnicodeLetterOrNumber(char32_t cp) noexcept;
+[[nodiscard]] bool isUnicodeMark(char32_t cp) noexcept;
+[[nodiscard]] bool isUnicodeNonSpacingMark(char32_t cp) noexcept;
+[[nodiscard]] bool isUnicodeSpacingCombiningMark(char32_t cp) noexcept;
+[[nodiscard]] bool isUnicodeControlOrFormat(char32_t cp) noexcept;
+[[nodiscard]] bool isUnicodePrintable(char32_t cp) noexcept;
+[[nodiscard]] bool isUnicodeSpace(char32_t cp) noexcept;
+
+// Unicode NFC / NFD / NFKD normalization via libutf8proc.
 [[nodiscard]] std::string normalizeNfc(std::string_view text);
+[[nodiscard]] std::string normalizeNfd(std::string_view text);
+[[nodiscard]] std::string normalizeNfkd(std::string_view text);
 
 // Unicode case folding with NFC composition via libutf8proc.
 [[nodiscard]] std::string caseFold(std::string_view text);
 
-// ASCII-only lowercase conversion (non-ASCII bytes preserved unchanged).
+// Unicode lowercase conversion (ASCII fast path, libutf8proc otherwise).
+[[nodiscard]] std::string toLowerUnicode(std::string_view text);
+
+// ASCII-only lowercase / uppercase conversions (non-ASCII bytes preserved).
 [[nodiscard]] std::string toLowerAscii(std::string_view text);
+[[nodiscard]] std::string toUpperAscii(std::string_view text);
+[[nodiscard]] bool equalsIgnoreCaseAscii(std::string_view a, std::string_view b) noexcept;
 
 // Trims leading and trailing ASCII whitespace.
 [[nodiscard]] std::string_view trim(std::string_view text) noexcept;
+
+// Trims leading and trailing Unicode whitespace.
+[[nodiscard]] std::string trimUnicode(std::string_view text);
+
+// Trims leading/trailing Unicode whitespace and collapses internal runs of
+// Unicode whitespace to a single ASCII space.
+[[nodiscard]] std::string simplified(std::string_view text);
 
 [[nodiscard]] std::vector<std::string_view> split(
     std::string_view text,

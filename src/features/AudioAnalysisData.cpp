@@ -3,33 +3,39 @@
 #include "core/MetadataBlob.h"
 #include "core/Track.h"
 #include "db/Database.h"
-#include "db/SqlUtilQt.h"
+#include "db/SqlUtil.h"
 #include "features/QualityRank.h"
 #include "native/SqliteDb.h"
+#include "native/Utf8.h"
 #include "reco/SelectedRadioLibrary.h"
 
-#include <QHash>
-
 #include <algorithm>
+#include <charconv>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
+#include <string>
+#include <string_view>
 #include <system_error>
+#include <unordered_map>
+#include <vector>
 
 namespace {
 
-QStringList mediaTagsForPath(const Database &db, const QString &path)
+std::vector<std::string> mediaTagsForPath(const Database &db, const std::string &path)
 {
-    QStringList media;
+    std::vector<std::string> media;
     const MetadataBlob::FullMetadata metadata = db.fullMetadata(path);
     for (const auto &[key, vals] : metadata.tags) {
-        if (QString::fromStdString(key).compare(QStringLiteral("MEDIA"), Qt::CaseInsensitive) == 0) {
-            for (const auto &v : vals) media.append(QString::fromStdString(v));
+        if (muzaiten::native::equalsIgnoreCaseAscii(key, "MEDIA")) {
+            for (const auto &v : vals) media.push_back(v);
         }
     }
     return media;
 }
 
-QualityRank::Copy qualityCopyForTrack(const Track &track, const QStringList &mediaTags)
+QualityRank::Copy qualityCopyForTrack(const Track &track, const std::vector<std::string> &mediaTags)
 {
     return QualityRank::Copy{
         track.path,
@@ -41,38 +47,50 @@ QualityRank::Copy qualityCopyForTrack(const Track &track, const QStringList &med
     };
 }
 
-QString qualitySummary(const Track &track, const QStringList &mediaTags, int qualityScore)
+std::string joinStrings(const std::vector<std::string> &parts, std::string_view sep)
 {
-    QStringList parts;
-    if (!track.codec.isEmpty()) {
-        parts << track.codec;
-    }
-    if (track.bitDepth > 0 || track.sampleRateHz > 0) {
-        QString rateDepth;
-        if (track.bitDepth > 0) {
-            rateDepth += QStringLiteral("%1bit").arg(track.bitDepth);
+    std::string out;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        if (i > 0) {
+            out.append(sep);
         }
-        if (track.sampleRateHz > 0) {
-            if (!rateDepth.isEmpty()) {
-                rateDepth += QLatin1Char('/');
-            }
-            rateDepth += QStringLiteral("%1Hz").arg(track.sampleRateHz);
-        }
-        parts << rateDepth;
+        out.append(parts[i]);
     }
-    if (track.bitrateKbps > 0) {
-        parts << QStringLiteral("%1kbps").arg(track.bitrateKbps);
-    }
-    if (!mediaTags.isEmpty()) {
-        parts << QStringLiteral("MEDIA=%1").arg(mediaTags.join(QLatin1Char('|')));
-    }
-    parts << QStringLiteral("score=%1").arg(qualityScore);
-    return parts.join(QLatin1Char(' '));
+    return out;
 }
 
-QHash<QString, QString> loadMetaRows(const QString &featuresPath)
+std::string qualitySummary(const Track &track, const std::vector<std::string> &mediaTags, int qualityScore)
 {
-    QHash<QString, QString> values;
+    std::vector<std::string> parts;
+    if (!track.codec.empty()) {
+        parts.push_back(track.codec);
+    }
+    if (track.bitDepth > 0 || track.sampleRateHz > 0) {
+        std::string rateDepth;
+        if (track.bitDepth > 0) {
+            rateDepth += std::to_string(track.bitDepth) + "bit";
+        }
+        if (track.sampleRateHz > 0) {
+            if (!rateDepth.empty()) {
+                rateDepth.push_back('/');
+            }
+            rateDepth += std::to_string(track.sampleRateHz) + "Hz";
+        }
+        parts.push_back(std::move(rateDepth));
+    }
+    if (track.bitrateKbps > 0) {
+        parts.push_back(std::to_string(track.bitrateKbps) + "kbps");
+    }
+    if (!mediaTags.empty()) {
+        parts.push_back("MEDIA=" + joinStrings(mediaTags, "|"));
+    }
+    parts.push_back("score=" + std::to_string(qualityScore));
+    return joinStrings(parts, " ");
+}
+
+std::unordered_map<std::string, std::string> loadMetaRows(const std::string &featuresPath)
+{
+    std::unordered_map<std::string, std::string> values;
     muzaiten::native::SqliteOpenOptions opts;
     opts.readOnly = true;
     opts.createIfMissing = false;
@@ -80,220 +98,256 @@ QHash<QString, QString> loadMetaRows(const QString &featuresPath)
     opts.foreignKeys = false;
     opts.synchronousNormal = false;
     opts.busyTimeoutMs = 5000;
-    auto opened = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(featuresPath), opts);
+    auto opened = muzaiten::native::SqliteDb::open(std::filesystem::path(featuresPath), opts);
     if (opened) {
         if (auto stmt = opened->prepare("SELECT key, value FROM meta;")) {
             while (auto row = stmt->step()) {
                 if (!*row) break;
-                values.insert(SqlUtil::columnString(*stmt, 0), SqlUtil::columnString(*stmt, 1));
+                values.insert_or_assign(SqlUtil::columnString(*stmt, 0),
+                                        SqlUtil::columnString(*stmt, 1));
             }
         }
     }
     return values;
 }
 
-int intMeta(const QHash<QString, QString> &meta, const QString &key)
+int intMeta(const std::unordered_map<std::string, std::string> &meta, const std::string &key)
 {
-    bool ok = false;
-    const int value = meta.value(key).toInt(&ok);
-    return ok ? value : 0;
+    const auto it = meta.find(key);
+    if (it == meta.end()) return 0;
+    const std::string_view sv = muzaiten::native::trim(it->second);
+    int value = 0;
+    const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), value);
+    return (ec == std::errc{} && ptr == sv.data() + sv.size()) ? value : 0;
 }
 
-double doubleMeta(const QHash<QString, QString> &meta, const QString &key)
+std::int64_t int64Meta(const std::unordered_map<std::string, std::string> &meta, const std::string &key)
 {
-    bool ok = false;
-    const double value = meta.value(key).toDouble(&ok);
-    return ok ? value : 0.0;
+    const auto it = meta.find(key);
+    if (it == meta.end()) return 0;
+    const std::string_view sv = muzaiten::native::trim(it->second);
+    std::int64_t value = 0;
+    const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), value);
+    return (ec == std::errc{} && ptr == sv.data() + sv.size()) ? value : 0;
+}
+
+double doubleMeta(const std::unordered_map<std::string, std::string> &meta, const std::string &key)
+{
+    const auto it = meta.find(key);
+    if (it == meta.end() || it->second.empty()) return 0.0;
+    char *end = nullptr;
+    const double value = std::strtod(it->second.c_str(), &end);
+    return (end != nullptr && end != it->second.c_str() && *end == '\0' && std::isfinite(value))
+        ? value : 0.0;
+}
+
+std::string formatFixed1(double value)
+{
+    char buf[64]{};
+    std::snprintf(buf, sizeof(buf), "%.1f", value);
+    return std::string(buf);
 }
 
 } // namespace
 
 namespace AudioAnalysisData {
 
-QString compactDuration(qint64 seconds)
+std::string compactDuration(std::int64_t seconds)
 {
-    seconds = std::max<qint64>(0, seconds);
-    const qint64 hours = seconds / 3600;
-    const qint64 minutes = (seconds % 3600) / 60;
-    const qint64 secs = seconds % 60;
+    seconds = std::max<std::int64_t>(0, seconds);
+    const std::int64_t hours = seconds / 3600;
+    const std::int64_t minutes = (seconds % 3600) / 60;
+    const std::int64_t secs = seconds % 60;
+    char buf[64]{};
     if (hours > 0) {
-        return QStringLiteral("%1h%2m").arg(hours).arg(minutes, 2, 10, QLatin1Char('0'));
+        std::snprintf(buf, sizeof(buf), "%lldh%02lldm",
+                      static_cast<long long>(hours), static_cast<long long>(minutes));
+        return std::string(buf);
     }
     if (minutes > 0) {
-        return QStringLiteral("%1m%2s").arg(minutes).arg(secs, 2, 10, QLatin1Char('0'));
+        std::snprintf(buf, sizeof(buf), "%lldm%02llds",
+                      static_cast<long long>(minutes), static_cast<long long>(secs));
+        return std::string(buf);
     }
-    return QStringLiteral("%1s").arg(secs);
+    return std::to_string(secs) + "s";
 }
 
-QString clockDuration(qint64 seconds)
+std::string clockDuration(std::int64_t seconds)
 {
-    seconds = std::max<qint64>(0, seconds);
-    const qint64 hours = seconds / 3600;
-    const qint64 minutes = (seconds % 3600) / 60;
-    const qint64 secs = seconds % 60;
+    seconds = std::max<std::int64_t>(0, seconds);
+    const std::int64_t hours = seconds / 3600;
+    const std::int64_t minutes = (seconds % 3600) / 60;
+    const std::int64_t secs = seconds % 60;
+    char buf[64]{};
     if (hours > 0) {
-        return QStringLiteral("%1:%2:%3")
-            .arg(hours)
-            .arg(minutes, 2, 10, QLatin1Char('0'))
-            .arg(secs, 2, 10, QLatin1Char('0'));
+        std::snprintf(buf, sizeof(buf), "%lld:%02lld:%02lld",
+                      static_cast<long long>(hours), static_cast<long long>(minutes),
+                      static_cast<long long>(secs));
+        return std::string(buf);
     }
-    return QStringLiteral("%1:%2")
-        .arg(minutes, 2, 10, QLatin1Char('0'))
-        .arg(secs, 2, 10, QLatin1Char('0'));
+    std::snprintf(buf, sizeof(buf), "%02lld:%02lld",
+                  static_cast<long long>(minutes), static_cast<long long>(secs));
+    return std::string(buf);
 }
 
-QString spacedDuration(qint64 seconds)
+std::string spacedDuration(std::int64_t seconds)
 {
-    seconds = std::max<qint64>(0, seconds);
-    const qint64 hours = seconds / 3600;
-    const qint64 minutes = (seconds % 3600) / 60;
-    const qint64 secs = seconds % 60;
+    seconds = std::max<std::int64_t>(0, seconds);
+    const std::int64_t hours = seconds / 3600;
+    const std::int64_t minutes = (seconds % 3600) / 60;
+    const std::int64_t secs = seconds % 60;
     if (hours > 0) {
-        return QStringLiteral("%1h %2m %3s").arg(hours).arg(minutes).arg(secs);
+        return std::to_string(hours) + "h " + std::to_string(minutes) + "m " + std::to_string(secs) + "s";
     }
     if (minutes > 0) {
-        return QStringLiteral("%1m %2s").arg(minutes).arg(secs);
+        return std::to_string(minutes) + "m " + std::to_string(secs) + "s";
     }
-    return QStringLiteral("%1s").arg(secs);
+    return std::to_string(secs) + "s";
 }
 
-QString phaseLabel(LiveStatus::Phase phase)
+std::string phaseLabel(LiveStatus::Phase phase)
 {
     switch (phase) {
     case LiveStatus::Phase::AnalyzingFiles:
-        return QStringLiteral("Analyzing files");
+        return "Analyzing files";
     case LiveStatus::Phase::Grouping:
-        return QStringLiteral("Grouping");
+        return "Grouping";
     case LiveStatus::Phase::WritingFeatures:
-        return QStringLiteral("Writing features");
+        return "Writing features";
     case LiveStatus::Phase::SemanticEmbeddings:
-        return QStringLiteral("Generating semantic embeddings");
+        return "Generating semantic embeddings";
     case LiveStatus::Phase::SemanticNeighbors:
-        return QStringLiteral("Building audio-similarity neighbors");
+        return "Building audio-similarity neighbors";
     case LiveStatus::Phase::ModelDownload:
-        return QStringLiteral("Downloading semantic model");
+        return "Downloading semantic model";
     case LiveStatus::Phase::ModelConvert:
-        return QStringLiteral("Preparing model");
+        return "Preparing model";
     case LiveStatus::Phase::Idle:
         break;
     }
-    return QStringLiteral("Idle");
+    return "Idle";
 }
 
-QString progressLabel(const LiveStatus &status)
+std::string progressLabel(const LiveStatus &status)
 {
-    QString label;
+    std::string label;
     if (status.phase == LiveStatus::Phase::ModelConvert) {
-        label = QStringLiteral("Preparing model… %1/%2 steps").arg(status.analyzed).arg(status.total);
+        label = "Preparing model\xE2\x80\xA6 " + std::to_string(status.analyzed)
+            + "/" + std::to_string(status.total) + " steps";
     } else if (status.phase == LiveStatus::Phase::ModelDownload) {
         // Byte counts read poorly at menu width; a percentage carries the
         // same information.
         const double percent = status.total > 0 ? status.analyzed * 100.0 / status.total : 0.0;
-        label = QStringLiteral("Downloading semantic model… %1%").arg(QString::number(percent, 'f', 1));
+        label = "Downloading semantic model\xE2\x80\xA6 " + formatFixed1(percent) + "%";
     } else if (status.phase == LiveStatus::Phase::SemanticEmbeddings) {
         // Each semantic phase names itself: "Writing features" for an
         // hours-long embedding pass reads as a scalar bookkeeping step and
         // hides what the machine is actually doing.
-        label = QStringLiteral("Generating semantic embeddings… %1/%2 groups").arg(status.analyzed).arg(status.total);
+        label = "Generating semantic embeddings\xE2\x80\xA6 " + std::to_string(status.analyzed)
+            + "/" + std::to_string(status.total) + " groups";
     } else if (status.phase == LiveStatus::Phase::SemanticNeighbors) {
-        label = QStringLiteral("Building similarity neighbors… %1/%2 groups").arg(status.analyzed).arg(status.total);
+        label = "Building similarity neighbors\xE2\x80\xA6 " + std::to_string(status.analyzed)
+            + "/" + std::to_string(status.total) + " groups";
     } else if (status.phase == LiveStatus::Phase::WritingFeatures) {
-        label = QStringLiteral("Writing features… %1/%2 groups").arg(status.analyzed).arg(status.total);
+        label = "Writing features\xE2\x80\xA6 " + std::to_string(status.analyzed)
+            + "/" + std::to_string(status.total) + " groups";
     } else if (status.phase == LiveStatus::Phase::Grouping) {
-        label = QStringLiteral("Grouping…");
+        label = "Grouping\xE2\x80\xA6";
     } else {
         // File-phase label is byte-stable for existing tests and menu UX.
-        label = QStringLiteral("Analyzing… %1/%2").arg(status.analyzed).arg(status.total);
+        label = "Analyzing\xE2\x80\xA6 " + std::to_string(status.analyzed)
+            + "/" + std::to_string(status.total);
     }
     if (status.rate >= 0.0) {
-        label += QStringLiteral(" · %1/s").arg(QString::number(status.rate, 'f', 1));
+        label += " \xC2\xB7 " + formatFixed1(status.rate) + "/s";
     }
     if (status.etaSecs.has_value()) {
-        label += QStringLiteral(" · ~%1 left").arg(compactDuration(*status.etaSecs));
+        label += " \xC2\xB7 ~" + compactDuration(*status.etaSecs) + " left";
     }
-    label += QStringLiteral(" · %1 elapsed").arg(clockDuration(static_cast<qint64>(std::llround(status.elapsedSecs))));
+    label += " \xC2\xB7 " + clockDuration(static_cast<std::int64_t>(std::llround(status.elapsedSecs))) + " elapsed";
     return label;
 }
 
-QString finalSummary(int scanned, int skipped, int failed, int groups, double elapsedSecs,
-                     int featuresWritten)
+std::string finalSummary(int scanned, int skipped, int failed, int groups, double elapsedSecs,
+                         int featuresWritten)
 {
     const double secsPerTrack = scanned > 0 ? elapsedSecs / static_cast<double>(scanned) : 0.0;
-    QString summary =
-        QStringLiteral("Audio analysis: scanned %1, skipped %2, failed %3, groups %4")
-            .arg(scanned)
-            .arg(skipped)
-            .arg(failed)
-            .arg(groups);
+    std::string summary = "Audio analysis: scanned " + std::to_string(scanned)
+        + ", skipped " + std::to_string(skipped)
+        + ", failed " + std::to_string(failed)
+        + ", groups " + std::to_string(groups);
     if (featuresWritten >= 0) {
-        summary += QStringLiteral(", features written %1").arg(featuresWritten);
+        summary += ", features written " + std::to_string(featuresWritten);
     }
-    summary += QStringLiteral(" in %1 (%2s/track)")
-                   .arg(spacedDuration(static_cast<qint64>(std::llround(elapsedSecs))))
-                   .arg(QString::number(secsPerTrack, 'f', 1));
+    summary += " in " + spacedDuration(static_cast<std::int64_t>(std::llround(elapsedSecs)))
+        + " (" + formatFixed1(secsPerTrack) + "s/track)";
     return summary;
 }
 
-StatusSummary loadStatus(const QString &featuresPath)
+StatusSummary loadStatus(const std::string &featuresPath)
 {
     StatusSummary summary;
     summary.path = featuresPath;
     std::error_code ec;
-    summary.found = std::filesystem::exists(SqlUtil::fsPath(featuresPath), ec);
+    summary.found = std::filesystem::exists(std::filesystem::path(featuresPath), ec);
     if (!summary.found) {
-        summary.message = QStringLiteral("features.sqlite not found");
+        summary.message = "features.sqlite not found";
         return summary;
     }
 
     FeatureStore store(featuresPath);
     summary.open = store.isOpen();
     if (!summary.open) {
-        summary.message = QStringLiteral("features.sqlite unsupported or unreadable");
+        summary.message = "features.sqlite unsupported or unreadable";
         return summary;
     }
 
     summary.schemaVersion = store.schemaVersion();
     summary.status = store.status();
-    const QHash<QString, QString> meta = loadMetaRows(featuresPath);
-    if (meta.contains(QStringLiteral("last_scan_finished_at"))) {
+    const std::unordered_map<std::string, std::string> meta = loadMetaRows(featuresPath);
+    if (meta.contains("last_scan_finished_at")) {
         summary.lastRun.present = true;
-        summary.lastRun.finishedAt = meta.value(QStringLiteral("last_scan_finished_at")).toLongLong();
-        summary.lastRun.elapsedSecs = doubleMeta(meta, QStringLiteral("last_scan_elapsed_secs"));
-        summary.lastRun.scanned = intMeta(meta, QStringLiteral("last_scan_scanned"));
-        summary.lastRun.skipped = intMeta(meta, QStringLiteral("last_scan_skipped"));
-        summary.lastRun.failed = intMeta(meta, QStringLiteral("last_scan_failed"));
-        summary.lastRun.meanMsPerTrack = doubleMeta(meta, QStringLiteral("last_scan_mean_ms_per_track"));
-        summary.lastRun.power = meta.value(QStringLiteral("last_scan_power"));
+        summary.lastRun.finishedAt = int64Meta(meta, "last_scan_finished_at");
+        summary.lastRun.elapsedSecs = doubleMeta(meta, "last_scan_elapsed_secs");
+        summary.lastRun.scanned = intMeta(meta, "last_scan_scanned");
+        summary.lastRun.skipped = intMeta(meta, "last_scan_skipped");
+        summary.lastRun.failed = intMeta(meta, "last_scan_failed");
+        summary.lastRun.meanMsPerTrack = doubleMeta(meta, "last_scan_mean_ms_per_track");
+        if (const auto it = meta.find("last_scan_power"); it != meta.end()) {
+            summary.lastRun.power = it->second;
+        }
     }
     return summary;
 }
 
-QVector<DuplicateGroup> loadDuplicateGroups(Database &db, const FeatureStore &features, int minSize, int limit)
+std::vector<DuplicateGroup> loadDuplicateGroups(Database &db, const FeatureStore &features, int minSize, int limit)
 {
-    QVector<DuplicateGroup> groups;
+    std::vector<DuplicateGroup> groups;
     if (!features.isOpen() || minSize < 1 || limit <= 0) {
         return groups;
     }
 
-    const QHash<qint64, QString> pins = db.contentGroupPins();
-    const QVector<qint64> groupIds = features.contentGroupIds(minSize);
-    groups.reserve(std::min(groupIds.size(), static_cast<qsizetype>(limit)));
-    for (qint64 groupId : groupIds) {
+    const std::unordered_map<std::int64_t, std::string> pins = db.contentGroupPins();
+    const std::vector<std::int64_t> groupIds = features.contentGroupIds(minSize);
+    groups.reserve(std::min(groupIds.size(), static_cast<std::size_t>(limit)));
+    for (std::int64_t groupId : groupIds) {
         DuplicateGroup group;
         group.groupId = groupId;
-        group.pinnedPath = pins.value(groupId);
+        if (const auto pit = pins.find(groupId); pit != pins.end()) {
+            group.pinnedPath = pit->second;
+        }
 
-        QVector<QualityRank::Copy> qualityCopies;
-        const QStringList paths = features.pathsInGroup(groupId);
+        std::vector<QualityRank::Copy> qualityCopies;
+        const std::vector<std::string> paths = features.pathsInGroup(groupId);
         group.copies.reserve(paths.size());
         qualityCopies.reserve(paths.size());
-        for (const QString &path : paths) {
+        for (const std::string &path : paths) {
             Track track = db.trackForPath(path);
-            if (track.path.isEmpty()) {
+            if (track.path.empty()) {
                 continue;
             }
             db.enrichTrackForStatus(track);
-            const QStringList mediaTags = mediaTagsForPath(db, path);
+            const std::vector<std::string> mediaTags = mediaTagsForPath(db, path);
             const QualityRank::Copy copy = qualityCopyForTrack(track, mediaTags);
             const int score = QualityRank::score(copy);
             qualityCopies.push_back(copy);
@@ -315,7 +369,7 @@ QVector<DuplicateGroup> loadDuplicateGroups(Database &db, const FeatureStore &fe
                 {},
             });
         }
-        if (group.copies.size() < static_cast<qsizetype>(minSize)) {
+        if (static_cast<int>(group.copies.size()) < minSize) {
             continue;
         }
 
@@ -334,19 +388,19 @@ QVector<DuplicateGroup> loadDuplicateGroups(Database &db, const FeatureStore &fe
         });
 
         groups.push_back(std::move(group));
-        if (groups.size() >= static_cast<qsizetype>(limit)) {
+        if (static_cast<int>(groups.size()) >= limit) {
             break;
         }
     }
     return groups;
 }
 
-muzaiten::domain::CoreResult<QVector<DuplicateGroup>> loadDuplicateGroups(
+muzaiten::domain::CoreResult<std::vector<DuplicateGroup>> loadDuplicateGroups(
     const muzaiten::domain::CoreStore &core, const Database &config, const FeatureStore &features,
     int minSize, int limit)
 {
     using namespace muzaiten::domain;
-    QVector<DuplicateGroup> groups;
+    std::vector<DuplicateGroup> groups;
     if (!features.isOpen() || minSize < 1 || limit <= 0) {
         return groups;
     }
@@ -360,28 +414,28 @@ muzaiten::domain::CoreResult<QVector<DuplicateGroup>> loadDuplicateGroups(
         return std::unexpected(CoreError{CoreErrorCode::Storage, "Selected analysis view is unavailable"});
     }
 
-    const QVector<qint64> groupIds = analysis->contentGroupIds(minSize);
-    groups.reserve(std::min(groupIds.size(), static_cast<qsizetype>(limit)));
-    for (qint64 groupId : groupIds) {
+    const std::vector<std::int64_t> groupIds = analysis->contentGroupIds(minSize);
+    groups.reserve(std::min(groupIds.size(), static_cast<std::size_t>(limit)));
+    for (std::int64_t groupId : groupIds) {
         DuplicateGroup group;
         group.groupId = groupId;
 
-        QVector<QualityRank::Copy> qualityCopies;
-        const QStringList paths = analysis->pathsInGroup(groupId);
+        std::vector<QualityRank::Copy> qualityCopies;
+        const std::vector<std::string> paths = analysis->pathsInGroup(groupId);
         group.copies.reserve(paths.size());
         qualityCopies.reserve(paths.size());
-        for (const QString &path : paths) {
-            const auto it = files->constFind(path);
-            if (it == files->cend() || !it->track.localFile) {
+        for (const std::string &path : paths) {
+            const auto it = files->find(path);
+            if (it == files->end() || !it->second.track.localFile) {
                 continue;
             }
-            const Track &track = it->track;
-            const QStringList &mediaTags = it->media;
-            const bool pinned = it->contentPin;
+            const Track &track = it->second.track;
+            const std::vector<std::string> &mediaTags = it->second.media;
+            const bool pinned = it->second.contentPin;
             const QualityRank::Copy copy = qualityCopyForTrack(track, mediaTags);
             const int score = QualityRank::score(copy);
             qualityCopies.push_back(copy);
-            if (pinned && group.pinnedPath.isEmpty()) {
+            if (pinned && group.pinnedPath.empty()) {
                 group.pinnedPath = track.path;
             }
             group.copies.push_back({
@@ -402,7 +456,7 @@ muzaiten::domain::CoreResult<QVector<DuplicateGroup>> loadDuplicateGroups(
                 track.localFile->id,
             });
         }
-        if (group.copies.size() < static_cast<qsizetype>(minSize)) {
+        if (static_cast<int>(group.copies.size()) < minSize) {
             continue;
         }
 
@@ -421,20 +475,20 @@ muzaiten::domain::CoreResult<QVector<DuplicateGroup>> loadDuplicateGroups(
         });
 
         groups.push_back(std::move(group));
-        if (groups.size() >= static_cast<qsizetype>(limit)) {
+        if (static_cast<int>(groups.size()) >= limit) {
             break;
         }
     }
     return groups;
 }
 
-QString copyDisplayTitle(const DuplicateCopy &copy)
+std::string copyDisplayTitle(const DuplicateCopy &copy)
 {
-    if (!copy.title.trimmed().isEmpty()) {
+    if (!muzaiten::native::trimUnicode(copy.title).empty()) {
         return copy.title;
     }
-    const std::string name = SqlUtil::fsPath(copy.path).filename().string();
-    return name.empty() ? copy.path : QString::fromUtf8(name.data(), static_cast<qsizetype>(name.size()));
+    const std::string name = std::filesystem::path(copy.path).filename().string();
+    return name.empty() ? copy.path : name;
 }
 
 } // namespace AudioAnalysisData

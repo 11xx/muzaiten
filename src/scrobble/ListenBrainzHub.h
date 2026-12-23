@@ -8,13 +8,13 @@
 #include "native/Signal.h"
 #include "scrobble/ScrobbleDestination.h"
 
-#include <QHash>
-#include <QString>
-
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 class ListenBrainzScrobbler;
@@ -43,18 +43,18 @@ public:
     // and in-flight state, so saving unrelated settings does not reset a
     // backing-off server. Destinations that disappeared are destroyed.
     void configure(const ScrobbleDestinationSet &destinations,
-                   const std::function<QString(const QString &destinationId)> &tokenFor,
+                   const std::function<std::string(const std::string &destinationId)> &tokenFor,
                    bool uploadAllowed, const StoreFile &history);
 
-    void configureDestination(const ScrobbleDestination &destination, bool uploadAllowed, const QString &token,
+    void configureDestination(const ScrobbleDestination &destination, bool uploadAllowed, const std::string &token,
                               const StoreFile &history, ScrobblePermit permit,
                               const ScrobbleDeliveryPath &delivery = {}, bool preserveSameRouteInFlight = false,
                               bool credentialPending = false);
-    void retireInFlight(const QString &id);
-    void removeDestination(const QString &id);
+    void retireInFlight(const std::string &id);
+    void removeDestination(const std::string &id);
 
     void trackStarted(const Track &track);
-    void resumeTrack(const Track &track, qint64 elapsedMs, bool playing);
+    void resumeTrack(const Track &track, std::int64_t elapsedMs, bool playing);
     // Tells every destination what is playing right now. Destinations that were
     // just enabled or added announce it; the rest, having announced it already,
     // send nothing.
@@ -62,20 +62,21 @@ public:
     void playbackStateChanged(bool playing);
     void resendNowPlaying();
     void uploadBacklog();
-    void uploadBacklog(const QString &destinationId);
+    void uploadBacklog(const std::string &destinationId);
 
     // Tests a URL and token that need not belong to a configured destination
     // yet, so the manager can validate before saving.
     // `requestId` is echoed back with the result, so a caller that issued more
     // than one test can tell which one an answer belongs to.
-    void validateToken(const QString &destinationId, quint64 requestId, const QString &apiRoot, const QString &token, ScrobblePermit permit = {});
+    void validateToken(const std::string &destinationId, std::uint64_t requestId, const std::string &apiRoot,
+                       const std::string &token, ScrobblePermit permit = {});
 
     [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
 
-    muzaiten::native::Signal<QString, QString> submissionFailed;
-    muzaiten::native::Signal<QString, int, int, int> backlogProcessed;
-    muzaiten::native::Signal<QString, QString> disabledAfterFailures;
-    muzaiten::native::Signal<QString, quint64, ScrobbleTestResult> tokenValidated;
+    muzaiten::native::Signal<std::string, std::string> submissionFailed;
+    muzaiten::native::Signal<std::string, int, int, int> backlogProcessed;
+    muzaiten::native::Signal<std::string, std::string> disabledAfterFailures;
+    muzaiten::native::Signal<std::string, std::uint64_t, ScrobbleTestResult> tokenValidated;
 
 private:
     std::shared_ptr<ListenBrainzScrobbler> createScrobbler();
@@ -87,7 +88,7 @@ private:
     bool m_stopping = false;
     bool m_workerFinished = false;
     std::vector<std::function<void()>> m_shutdownCallbacks;
-    QHash<QString, std::shared_ptr<ListenBrainzScrobbler>> m_scrobblers;
+    std::unordered_map<std::string, std::shared_ptr<ListenBrainzScrobbler>> m_scrobblers;
     // Serves validation requests for destinations that have no scrobbler yet.
     std::shared_ptr<ListenBrainzScrobbler> m_probe;
     std::jthread m_workerThread;

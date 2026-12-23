@@ -1,6 +1,7 @@
 #include "core/MediaRef.h"
 #include "core/TimingHistory.h"
 #include "player/PlaybackSessionTracker.h"
+#include "runtime/JsonQt.h"
 
 #include <QJsonObject>
 #include "NativeSignalSpy.h"
@@ -53,9 +54,9 @@ void RuntimeValuesTest::timingKeepsHelperRunsAndAttemptsSeparate()
 
 void RuntimeValuesTest::mediaIdentityPreservesOpaqueItem()
 {
-    const MediaRef original{QStringLiteral("example.provider"), QString::fromUtf8("disc/夜 ?#%")};
+    const MediaRef original{"example.provider", "disc/夜 ?#%"};
     const auto uri = original.toUri();
-    QVERIFY(uri.startsWith(QStringLiteral("muzaiten-ext:example.provider/")));
+    QVERIFY(uri.starts_with("muzaiten-ext:example.provider/"));
     const auto parsed = MediaRef::fromUri(uri);
     QVERIFY(parsed);
     QCOMPARE(parsed->extensionId, original.extensionId);
@@ -66,10 +67,10 @@ void RuntimeValuesTest::mediaIdentityPreservesOpaqueItem()
 void RuntimeValuesTest::malformedMediaIdentityIsRefused()
 {
     // Reject noncanonical escapes rather than assigning another opaque item.
-    QVERIFY(!MediaRef::fromUri(QStringLiteral("muzaiten-ext:example.provider/%QQ")));
-    QVERIFY(!MediaRef::fromUri(QStringLiteral("muzaiten-ext:example.provider/")));
-    QVERIFY(!MediaRef::fromUri(QStringLiteral("muzaiten-ext:EXAMPLE/item")));
-    QVERIFY(!MediaRef::fromUri(QStringLiteral("https://example.invalid/item")));
+    QVERIFY(!MediaRef::fromUri("muzaiten-ext:example.provider/%QQ"));
+    QVERIFY(!MediaRef::fromUri("muzaiten-ext:example.provider/"));
+    QVERIFY(!MediaRef::fromUri("muzaiten-ext:EXAMPLE/item"));
+    QVERIFY(!MediaRef::fromUri("https://example.invalid/item"));
 }
 
 void RuntimeValuesTest::seekingNeverCountsAsRenderedProgress()
@@ -77,7 +78,7 @@ void RuntimeValuesTest::seekingNeverCountsAsRenderedProgress()
     PlaybackSessionTracker tracker;
     muzaiten::test::NativeSignalSpy events(tracker.eventReady);
     Track track;
-    track.path = MediaRef{QStringLiteral("example.provider"), QStringLiteral("track")}.toUri();
+    track.path = MediaRef{"example.provider", "track"}.toUri();
     tracker.stage(track, muzaiten::native::Json{{"correlation", "one"}}, true);
     tracker.stateChanged(PlaybackBackend::State::Playing);
     tracker.sample(0);
@@ -92,7 +93,7 @@ void RuntimeValuesTest::seekingNeverCountsAsRenderedProgress()
     QCOMPARE(end.kind, PlaybackSessionEvent::Kind::Ended);
     QVERIFY(end.audibleMs >= 0);
     QVERIFY2(end.audibleMs <= 100, "Position jumps must not become listening duration");
-    QCOMPARE(end.accountingMethod, QStringLiteral("estimated-rendered-progress"));
+    QCOMPARE(end.accountingMethod, std::string("estimated-rendered-progress"));
     const auto count = events.count();
     tracker.end(PlaybackSessionEvent::EndReason::Shutdown);
     QCOMPARE(events.count(), count);
@@ -103,7 +104,7 @@ void RuntimeValuesTest::realPlaybackAccumulatesRenderedProgress()
     PlaybackSessionTracker tracker;
     muzaiten::test::NativeSignalSpy events(tracker.eventReady);
     Track track;
-    track.path = QStringLiteral("playing.flac");
+    track.path = "playing.flac";
     tracker.stage(track, muzaiten::native::Json::object(), true);
     tracker.stateChanged(PlaybackBackend::State::Playing);
     tracker.sample(0);
@@ -122,7 +123,7 @@ void RuntimeValuesTest::gaplessPairsNaturalEndWithNextSession()
     PlaybackSessionTracker tracker;
     muzaiten::test::NativeSignalSpy events(tracker.eventReady);
     Track first;
-    first.path = QStringLiteral("first.flac");
+    first.path = "first.flac";
     tracker.stage(first, muzaiten::native::Json::object(), false);
     tracker.stateChanged(PlaybackBackend::State::Playing);
     tracker.sample(0);
@@ -130,7 +131,7 @@ void RuntimeValuesTest::gaplessPairsNaturalEndWithNextSession()
     QCOMPARE(events.count(), 1);
     const auto outgoing = qvariant_cast<PlaybackSessionEvent>(events.first().at(0));
     Track second;
-    second.path = QStringLiteral("second.flac");
+    second.path = "second.flac";
     tracker.gapless(second, muzaiten::native::Json::object());
     QCOMPARE(events.count(), 3);
     const auto ended = qvariant_cast<PlaybackSessionEvent>(events.at(1).at(0));
@@ -148,7 +149,7 @@ void RuntimeValuesTest::pausedPrerollIsNotAStartedPlay()
     PlaybackSessionTracker tracker;
     muzaiten::test::NativeSignalSpy events(tracker.eventReady);
     Track track;
-    track.path = QStringLiteral("paused.flac");
+    track.path = "paused.flac";
     tracker.stage(track, muzaiten::native::Json::object(), false);
     tracker.stateChanged(PlaybackBackend::State::Paused);
     tracker.sample(0);

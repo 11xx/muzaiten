@@ -2,14 +2,14 @@
 
 #include "core/Rating.h"
 
-#include <QString>
+#include <string_view>
 
 namespace LegacyRating {
 
-inline int effective(int scanned, bool hasUser, int user, const QString &status)
+inline int effective(int scanned, bool hasUser, int user, std::string_view status)
 {
-    const bool overlay = status == QStringLiteral("pending") || status == QStringLiteral("failed")
-        || status == QStringLiteral("blocked_no_writable_path");
+    const bool overlay = status == "pending" || status == "failed"
+        || status == "blocked_no_writable_path";
     if (overlay && hasUser) return user;
     return scanned >= 0 ? scanned : (hasUser ? user : Rating::unset);
 }

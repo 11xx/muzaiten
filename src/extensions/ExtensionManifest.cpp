@@ -1,5 +1,5 @@
 #include "extensions/ExtensionManifest.h"
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "extensions/ExtensionArtwork.h"
 #include "extensions/ExtensionCatalogueWire.h"
 #include "extensions/ExtensionSecrets.h"
@@ -310,7 +310,7 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
         QStringLiteral("auth.interaction"), ExtensionCatalogue::capability, ExtensionArtwork::capability,
         QStringLiteral("lease"), QStringLiteral("library.read"), QStringLiteral("library.command"),
         QStringLiteral("playlists.write"), QStringLiteral("radio")};
-    const QStringList optionalOnly{ExtensionSecrets::capability, QStringLiteral("library.files")};
+    const QStringList optionalOnly{QString::fromStdString(ExtensionSecrets::capability), QStringLiteral("library.files")};
     QSet<QString> declared;
     for (const char *key : {"capabilities", "optional_capabilities"}) {
         const bool required = std::string_view(key) == "capabilities";
@@ -516,7 +516,8 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
                 hasTrack = true;
                 if (playable.value_or(false)) ++explicitPlayableCount;
             }
-            result.status.serviceItems.append(ExtensionServiceItem{subjectKey, serviceToken, itemToken, playable});
+            result.status.serviceItems.append(ExtensionServiceItem{
+                subjectKey.toStdString(), serviceToken.toStdString(), itemToken.toStdString(), playable});
         }
         if (hasRecording && hasTrack && explicitPlayableCount != 1)
             return fail(QStringLiteral("Extension service_items declaring both recording and track must mark exactly one as playable"));

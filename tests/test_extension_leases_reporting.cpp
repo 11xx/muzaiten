@@ -1,13 +1,13 @@
 #include "app/AppCore.h"
 #include "app/AppPaths.h"
 #include "app/StoreGeneration.h"
-#include "core/JsonQt.h"
+#include "runtime/JsonQt.h"
 #include "core/MediaRef.h"
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "db/SettingsMirror.h"
 #include "db/SettingsStore.h"
-#include "db/SqlUtilQt.h"
+#include "TestSqlUtilQt.h"
 #include "domain/CoreStore.h"
 #include "domain/DomainCoordinator.h"
 #include "extensions/ExtensionHost.h"
@@ -307,10 +307,10 @@ QVariant outboxQuery(const QString &path, const QString &statement, const QVaria
                         result = query->columnDouble(0);
                         break;
                     case SQLITE_BLOB:
-                        result = SqlUtil::columnBytes(*query, 0);
+                        result = SqlUtil::columnBytesQt(*query, 0);
                         break;
                     case SQLITE_TEXT:
-                        result = SqlUtil::columnString(*query, 0);
+                        result = SqlUtil::columnStringQt(*query, 0);
                         break;
                     default:
                         result = QVariant();
@@ -484,7 +484,7 @@ struct HostFixture {
 
     bool start(bool expectStorageReady = true)
     {
-        if (!settings) settings = std::make_unique<SettingsStore>(dir.filePath(u"settings.sqlite"_s));
+        if (!settings) settings = std::make_unique<SettingsStore>(dir.filePath(u"settings.sqlite"_s).toStdString());
         if (!settings->isOpen()) return false;
         host = std::make_unique<ExtensionHost>(paths, *settings, timing);
         if (!expectStorageReady) {
@@ -549,7 +549,7 @@ struct HostFixture {
         auto result = std::make_shared<std::optional<Async::Result<ActionResult>>>();
         host->invokeAction(id, action, fromQObj(input), [result](Async::Result<ActionResult> r) { *result = std::move(r); });
         if (!QTest::qWaitFor([result] { return result->has_value(); }, 5000)) return {};
-        if (!(*result)->ok()) return {{u"action_error"_s, (*result)->error.code}};
+        if (!(*result)->ok()) return {{u"action_error"_s, QString::fromStdString((*result)->error.code)}};
         return QJsonDocument::fromJson((*result)->value->message.toUtf8()).object();
     }
 
@@ -569,7 +569,7 @@ struct HostFixture {
                 while (true) {
                     auto row = q->step();
                     if (!row || !*row) break;
-                    rows.append(QJsonDocument::fromJson(SqlUtil::columnBytes(*q, 0)).object());
+                    rows.append(QJsonDocument::fromJson(SqlUtil::columnBytesQt(*q, 0)).object());
                 }
             }
         }
@@ -581,12 +581,12 @@ Track makeExtTrack(const QString &extId, const QString &item, const QString &tit
                    const QString &listing = {})
 {
     Track t;
-    t.path = MediaRef{extId, item}.toUri();
-    t.title = title;
-    t.artistName = u"Synthetic Artist"_s;
-    t.albumTitle = u"Synthetic Album"_s;
+    t.path = MediaRef{extId.toStdString(), item.toStdString()}.toUri();
+    t.title = title.toStdString();
+    t.artistName = "Synthetic Artist";
+    t.albumTitle = "Synthetic Album";
     t.durationMs = 180000;
-    t.extensionListingId = listing;
+    t.extensionListingId = listing.toStdString();
     return t;
 }
 
@@ -670,7 +670,7 @@ void ExtensionLeasesReportingTest::mediaResolveQualityPolicyAndPerTrackEntitleme
     //    but whose own entitlement is 16/44.1: resolves with actual 16/44.1 (never album quality).
     QualityPolicy bestPolicy;
     bestPolicy.mode = QualityPolicy::Mode::BestAvailable;
-    bestPolicy.requested = {.codec = u"flac"_s, .bitDepth = 24, .sampleRateHz = 96000, .channels = 2};
+    bestPolicy.requested = {.codec = "flac", .bitDepth = 24, .sampleRateHz = 96000, .channels = 2};
     player.setQualityPolicy(bestPolicy);
 
     const QString listingId = QString::fromStdString(TypeId::mint("listing").format());
@@ -682,9 +682,9 @@ void ExtensionLeasesReportingTest::mediaResolveQualityPolicyAndPerTrackEntitleme
     QCOMPARE(player.activeSource().actualRendition.sampleRateHz, 44100);
     QCOMPARE(player.activeSource().requestedRendition.bitDepth, 24);
     QVERIFY(player.activeSource().lease.valid());
-    QVERIFY(!player.activeSource().connectionId.isEmpty());
-    QCOMPARE(player.currentTrack().extensionArtworkRef, u"art-ref-track-cd-on-hires-album"_s);
-    QCOMPARE(player.currentTrack().sourceAttribution, u"Synthetic Provider Label"_s);
+    QVERIFY(!player.activeSource().connectionId.empty());
+    QCOMPARE(QString::fromStdString(player.currentTrack().extensionArtworkRef), u"art-ref-track-cd-on-hires-album"_s);
+    QCOMPARE(QString::fromStdString(player.currentTrack().sourceAttribution), u"Synthetic Provider Label"_s);
     QCOMPARE(player.currentTrack().extensionListingId, listingId);
 
     // Verify wire request carried occurrence, listing, connection, purpose=play, policy.
@@ -700,7 +700,7 @@ void ExtensionLeasesReportingTest::mediaResolveQualityPolicyAndPerTrackEntitleme
     player.stop();
     QualityPolicy strict24;
     strict24.mode = QualityPolicy::Mode::Strict;
-    strict24.requested = {.codec = u"flac"_s, .bitDepth = 24, .sampleRateHz = 96000, .channels = 2};
+    strict24.requested = {.codec = "flac", .bitDepth = 24, .sampleRateHz = 96000, .channels = 2};
     player.setQualityPolicy(strict24);
     muzaiten::test::NativeSignalSpy skipped(player.trackStartSkipped);
     player.resetQueue({makeExtTrack(id, u"track-cd-on-hires-album"_s, u"CD Only"_s)});
@@ -727,18 +727,18 @@ void ExtensionLeasesReportingTest::mediaResolveQualityPolicyAndPerTrackEntitleme
     player.stop();
     auto dishonestResult = std::make_shared<std::optional<Async::Result<PlayableSource>>>();
     Track dishonestTrack = makeExtTrack(dishonestId, u"track-cd-on-hires-album"_s);
-    dishonestTrack.queueOccurrenceId = QString::fromStdString(TypeId::mint("occurrence").format());
+    dishonestTrack.queueOccurrenceId = TypeId::mint("occurrence").format();
     fx.host->resolver().resolve(dishonestTrack, ResolvePurpose::Play, strict24,
         [dishonestResult](Async::Result<PlayableSource> r) { *dishonestResult = std::move(r); });
     QVERIFY(QTest::qWaitFor([dishonestResult] { return dishonestResult->has_value(); }, 5000));
     QVERIFY(!(*dishonestResult)->ok());
-    QCOMPARE((*dishonestResult)->error.code, u"rendition_unavailable"_s);
+    QCOMPARE((*dishonestResult)->error.code, std::string("rendition_unavailable"));
 
     // 5. Loopback-gateway delivery accepted; bad non-loopback HTTP, short TTL, and URL-in-context rejected.
     auto resolveDirect = [&](const QString &ext, const QString &item) -> std::optional<Async::Result<PlayableSource>> {
         auto out = std::make_shared<std::optional<Async::Result<PlayableSource>>>();
         Track t = makeExtTrack(ext, item);
-        t.queueOccurrenceId = QString::fromStdString(TypeId::mint("occurrence").format());
+        t.queueOccurrenceId = TypeId::mint("occurrence").format();
         fx.host->resolver().resolve(t, ResolvePurpose::Play, QualityPolicy{},
             [out](Async::Result<PlayableSource> r) { *out = std::move(r); });
         if (!QTest::qWaitFor([out] { return out->has_value(); }, 5000)) return std::nullopt;
@@ -799,15 +799,15 @@ void ExtensionLeasesReportingTest::renditionVerification()
     QFETCH(bool, strict);
     QFETCH(QString, errorCode);
     Track track = makeExtTrack(u"example.quality"_s, u"fixture-song"_s);
-    track.queueOccurrenceId = u"fixture-occurrence"_s;
+    track.queueOccurrenceId = "fixture-occurrence";
     const QualityPolicy policy{strict ? QualityPolicy::Mode::Strict : QualityPolicy::Mode::BestAvailable,
-                               {.codec = u"opus"_s, .bitrateKbps = 256}};
+                               {.codec = "opus", .bitrateKbps = 256}};
     QJsonObject rendition{{u"requested"_s, toQObj(policy.requested.toJson())}, {u"actual"_s, actual}};
     rendition.insert(u"verified"_s, verified);
     const QJsonObject handle{{u"url"_s, u"http://127.0.0.1/stream"_s}, {u"ttl_ms"_s, 600000},
                              {u"report_context"_s, QJsonObject{}}, {u"format"_s, format}};
     const QJsonObject reply{{u"rendition"_s, rendition}, {u"handle"_s, handle},
-                            {u"occurrence"_s, track.queueOccurrenceId}, {u"lease"_s, u"fixture-lease"_s}};
+                            {u"occurrence"_s, QString::fromStdString(track.queueOccurrenceId)}, {u"lease"_s, u"fixture-lease"_s}};
     QList<MediaLease> registered, released;
     ExtensionMediaHooks hooks;
     hooks.hasLeaseGrant = [](const QString &) { return true; };
@@ -828,8 +828,8 @@ void ExtensionLeasesReportingTest::renditionVerification()
         QCOMPARE(released.first().leaseId, u"fixture-lease"_s);
         QCOMPARE(released.first().occurrenceId, track.queueOccurrenceId);
         if (errorCode == u"rendition_unavailable"_s)
-            QVERIFY2(result.error.message.contains(u"unverified"_s, Qt::CaseInsensitive),
-                     qPrintable(result.error.message));
+            QVERIFY2(QString::fromStdString(result.error.message).contains(u"unverified"_s, Qt::CaseInsensitive),
+                     result.error.message.c_str());
         return;
     }
     QVERIFY(result.ok());
@@ -843,7 +843,7 @@ void ExtensionLeasesReportingTest::renditionVerification()
 void ExtensionLeasesReportingTest::streamModeContract()
 {
     Track track = makeExtTrack(u"example.stream"_s, u"fixture-song"_s);
-    track.queueOccurrenceId = u"stream-occurrence"_s;
+    track.queueOccurrenceId = "stream-occurrence";
     const auto expiry = QDateTime::currentMSecsSinceEpoch() + 600000;
     QJsonObject handle{{u"url"_s, u"http://127.0.0.1/stream"_s},
                        {u"expires_at_ms"_s, expiry}, {u"report_context"_s, QJsonObject{}}};
@@ -937,7 +937,7 @@ void ExtensionLeasesReportingTest::speculativeCapacityAndPushback()
     const auto resolve = [&](const QString &id, ResolvePurpose purpose, QString occurrence) {
         auto result = std::make_shared<std::optional<Async::Result<PlayableSource>>>();
         Track track = makeExtTrack(id, u"speculative-song"_s);
-        track.queueOccurrenceId = std::move(occurrence);
+        track.queueOccurrenceId = occurrence.toStdString();
         fx.host->resolver().resolve(track, purpose, QualityPolicy{},
             [result](auto reply) { *result = std::move(reply); });
         if (!QTest::qWaitFor([result] { return result->has_value(); }, 5000)) {
@@ -977,26 +977,26 @@ void ExtensionLeasesReportingTest::speculativeCapacityAndPushback()
     QVERIFY(!prepared->value->lease.speculative);
     auto read = resolver.beginRead(*prepared->value, true);
     QVERIFY(read);
-    resolver.endRead(multi, *adoptedRead);
+    resolver.endRead(multi.toStdString(), *adoptedRead);
     auto nextPlay = resolve(multi, ResolvePurpose::Play, u"other-occurrence"_s);
     QVERIFY(nextPlay && nextPlay->ok());
     QVERIFY(resolver.sourceIsCurrent(*prepared->value));
     const auto playingRead = resolver.beginRead(*nextPlay->value, false);
     QVERIFY(playingRead);
     QVERIFY(!resolver.beginRead(*prepared->value, true));
-    resolver.endRead(multi, *playingRead);
+    resolver.endRead(multi.toStdString(), *playingRead);
     QVERIFY(!resolver.beginRead(*prepared->value, true));
-    resolver.endRead(multi, *read);
+    resolver.endRead(multi.toStdString(), *read);
     const auto reopened = resolver.beginRead(*prepared->value, true);
     QVERIFY(reopened);
-    resolver.endRead(multi, *reopened);
+    resolver.endRead(multi.toStdString(), *reopened);
     resolver.releaseLease(prepared->value->lease);
     resolver.releaseLease(nextPlay->value->lease);
 
     // The foreground resolve owns a prospective lease before its wire reply.
     auto foreground = std::make_shared<std::optional<Async::Result<PlayableSource>>>();
     Track prospective = makeExtTrack(ordinary, u"speculative-song"_s);
-    prospective.queueOccurrenceId = u"prospective"_s;
+    prospective.queueOccurrenceId = "prospective";
     resolver.resolve(prospective, ResolvePurpose::Play, QualityPolicy{},
                      [foreground](auto result) { *foreground = std::move(result); });
     const auto denied = resolve(ordinary, ResolvePurpose::PrepareNext, u"while-resolving"_s);
@@ -1031,7 +1031,7 @@ void ExtensionLeasesReportingTest::speculativeCapacityAndPushback()
 
     // Fill the ordinary wire slots, then leave the speculative cancel unacknowledged.
     Track held = makeExtTrack(ordinary, u"held-prepare"_s);
-    held.queueOccurrenceId = u"held"_s;
+    held.queueOccurrenceId = "held";
     auto canceled = std::make_shared<bool>(false);
     resolver.resolve(held, ResolvePurpose::PrepareNext, QualityPolicy{},
                      [canceled](auto result) { *canceled = result.status == Async::Status::Canceled; });
@@ -1094,7 +1094,7 @@ void ExtensionLeasesReportingTest::rejectedTimelyMediaResponseReleasesAllocatedL
         //    the original request's occurrence and connection scope.
         auto directResult = std::make_shared<std::optional<Async::Result<PlayableSource>>>();
         Track directTrack = makeExtTrack(extId, u"item-direct"_s);
-        directTrack.queueOccurrenceId = QString::fromStdString(TypeId::mint("occurrence").format());
+        directTrack.queueOccurrenceId = TypeId::mint("occurrence").format();
         fx.host->resolver().resolve(directTrack, ResolvePurpose::Play, QualityPolicy{},
             [directResult](Async::Result<PlayableSource> r) { *directResult = std::move(r); });
         QVERIFY(QTest::qWaitFor([directResult] { return directResult->has_value(); }, 5000));
@@ -1112,7 +1112,7 @@ void ExtensionLeasesReportingTest::rejectedTimelyMediaResponseReleasesAllocatedL
         //    allocated lease is still released in the helper.
         muzaiten::test::NativeSignalSpy skipped(player.trackStartSkipped);
         player.resetQueue({makeExtTrack(extId, u"item-play"_s, u"Rejected Track"_s)});
-        const QString playOccurrence = player.queue().first().queueOccurrenceId;
+        const QString playOccurrence = QString::fromStdString(player.queue().front().queueOccurrenceId);
         QVERIFY(!playOccurrence.isEmpty());
         player.playAt(0);
         QVERIFY(QTest::qWaitFor([&] { return skipped.count() >= 1; }, 5000));
@@ -1137,19 +1137,19 @@ void ExtensionLeasesReportingTest::rejectedTimelyMediaResponseReleasesAllocatedL
     //    never release A's allocation in the helper or host lease table, and a
     //    wrong-connection-generation releaseLease call must also leave A live.
     Track trackA = makeExtTrack(collideId, u"item-live-a"_s);
-    trackA.queueOccurrenceId = QString::fromStdString(TypeId::mint("occurrence").format());
+    trackA.queueOccurrenceId = TypeId::mint("occurrence").format();
     auto resA = std::make_shared<std::optional<Async::Result<PlayableSource>>>();
     fx.host->resolver().resolve(trackA, ResolvePurpose::Play, QualityPolicy{},
         [resA](Async::Result<PlayableSource> r) { *resA = std::move(r); });
     QVERIFY(QTest::qWaitFor([resA] { return resA->has_value(); }, 5000));
     QVERIFY((*resA)->ok());
     const PlayableSource sourceA = *(*resA)->value;
-    QCOMPARE(sourceA.lease.leaseId, u"lease-1"_s);
+    QCOMPARE(sourceA.lease.leaseId, std::string("lease-1"));
     QVERIFY(fx.host->resolver().sourceIsCurrent(sourceA));
 
     const auto expectRejectedCollision = [&](const QString &item, const QString &expectedCode) {
         Track trackB = makeExtTrack(collideId, item);
-        trackB.queueOccurrenceId = QString::fromStdString(TypeId::mint("occurrence").format());
+        trackB.queueOccurrenceId = TypeId::mint("occurrence").format();
         auto resB = std::make_shared<std::optional<Async::Result<PlayableSource>>>();
         fx.host->resolver().resolve(trackB, ResolvePurpose::Play, QualityPolicy{},
             [resB](Async::Result<PlayableSource> r) { *resB = std::move(r); });
@@ -1221,8 +1221,8 @@ void ExtensionLeasesReportingTest::leaseLifecycleReleaseInvalidateRevalidateAndL
         return backend->state() == PlaybackBackend::State::Playing
             && readJsonl(QDir(fx.stateDir(id)).filePath(u"resolves.jsonl"_s)).size() >= 2;
     }, 5000));
-    const QString firstLease = player.activeSource().lease.leaseId;
-    const QString firstOcc = player.currentOccurrenceId();
+    const QString firstLease = QString::fromStdString(player.activeSource().lease.leaseId);
+    const QString firstOcc = QString::fromStdString(player.currentOccurrenceId());
 
     // Wait longer than idleMs (200ms) -> active lease MUST keep helper Ready (liveness).
     QTest::qWait(350);
@@ -1258,19 +1258,19 @@ void ExtensionLeasesReportingTest::leaseLifecycleReleaseInvalidateRevalidateAndL
 
     // 5. Extension-originated lease.invalidated triggers revalidation on active lease.
     QVERIFY(QTest::qWaitFor([&] { return player.activeSource().lease.valid(); }, 5000));
-    const QString secondLease = player.activeSource().lease.leaseId;
+    const QString secondLease = QString::fromStdString(player.activeSource().lease.leaseId);
     const auto invRes = fx.callAction(id, u"invalidate-lease"_s, {{u"lease"_s, secondLease}, {u"reason"_s, u"revoked"_s}});
     Q_UNUSED(invRes);
     QVERIFY(QTest::qWaitFor([&] {
-        return player.activeSource().lease.valid() && player.activeSource().lease.leaseId != secondLease;
+        return player.activeSource().lease.valid() && player.activeSource().lease.leaseId != secondLease.toStdString();
     }, 5000));
 
     // 5b. Quality policy change invalidates active & prepared leases and resolves under new policy.
     {
-        const QString beforeQualityLease = player.activeSource().lease.leaseId;
+        const QString beforeQualityLease = QString::fromStdString(player.activeSource().lease.leaseId);
         QualityPolicy changedPolicy;
         changedPolicy.mode = QualityPolicy::Mode::BestAvailable;
-        changedPolicy.requested = {.codec = u"flac"_s, .bitDepth = 16, .sampleRateHz = 44100, .channels = 2};
+        changedPolicy.requested = {.codec = "flac", .bitDepth = 16, .sampleRateHz = 44100, .channels = 2};
         player.setQualityPolicy(changedPolicy);
         QVERIFY(QTest::qWaitFor([&] {
             return player.activeSource().lease.valid() && player.activeSource().lease.leaseId != beforeQualityLease;
@@ -1290,23 +1290,23 @@ void ExtensionLeasesReportingTest::leaseLifecycleReleaseInvalidateRevalidateAndL
             {
                 return resolve(track, purpose, QualityPolicy{}, std::move(done));
             }
-            Async::RequestId resolve(const Track &track, ResolvePurpose purpose, const QualityPolicy &, Done done, quint64 = 0) override
+            Async::RequestId resolve(const Track &track, ResolvePurpose purpose, const QualityPolicy &, Done done, std::uint64_t = 0) override
             {
                 const Async::RequestId id = ++nextId;
-                if (purpose == ResolvePurpose::Play && track.path.endsWith(u"/slow-a"_s)) {
+                if (purpose == ResolvePurpose::Play && track.path.ends_with("/slow-a")) {
                     staleDone = std::move(done);
-                    staleOcc = track.queueOccurrenceId;
+                    staleOcc = QString::fromStdString(track.queueOccurrenceId);
                     return id;
                 }
                 PlayableSource src;
-                src.url = u"file:///tmp/fast-b.wav"_s;
+                src.url = "file:///tmp/fast-b.wav";
                 src.expiresAtMs = QDateTime::currentMSecsSinceEpoch() + 3600000;
-                src.lease = {u"example.guard"_s, u"lease-fast-"_s + QString::number(id), track.queueOccurrenceId, u"c1"_s, 1, 1, src.expiresAtMs};
+                src.lease = {"example.guard", "lease-fast-" + std::to_string(id), track.queueOccurrenceId, "c1", 1, 1, src.expiresAtMs};
                 done({id, 0, Async::Status::Ok, std::move(src), {}});
                 return id;
             }
             void cancel(Async::RequestId) override {}
-            void releaseLease(const MediaLease &lease) override { released.append(lease.leaseId); }
+            void releaseLease(const MediaLease &lease) override { released.append(QString::fromStdString(lease.leaseId)); }
             Async::RequestId nextId = 0;
             Done staleDone;
             QString staleOcc;
@@ -1327,9 +1327,9 @@ void ExtensionLeasesReportingTest::leaseLifecycleReleaseInvalidateRevalidateAndL
         QCOMPARE(guardBackend->m_current, u"file:///tmp/fast-b.wav"_s);
         // Now deliver the stale resolve for occurrence A: MUST NOT hijack occurrence B and MUST release its lease!
         PlayableSource staleSrc;
-        staleSrc.url = u"file:///tmp/stale-a.wav"_s;
+        staleSrc.url = "file:///tmp/stale-a.wav";
         staleSrc.expiresAtMs = QDateTime::currentMSecsSinceEpoch() + 3600000;
-        staleSrc.lease = {u"example.guard"_s, u"lease-stale-a"_s, guardResolver.staleOcc, u"c1"_s, 1, 1, staleSrc.expiresAtMs};
+        staleSrc.lease = {"example.guard", "lease-stale-a", guardResolver.staleOcc.toStdString(), "c1", 1, 1, staleSrc.expiresAtMs};
         guardResolver.staleDone({1, 0, Async::Status::Ok, std::move(staleSrc), {}});
         QCOMPARE(guardPlayer.queueIndex(), 1);
         QCOMPARE(guardBackend->m_current, u"file:///tmp/fast-b.wav"_s);
@@ -1389,12 +1389,12 @@ void ExtensionLeasesReportingTest::acknowledgementsAndPlaybackFollowTheRecordedA
     const auto resolvePath = QDir(fx.stateDir(id)).filePath(u"resolves.jsonl"_s);
     const auto record = [&](const ExtensionConnectionRef &account, const QString &item) {
         PlaybackSessionEvent event;
-        event.sessionId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        event.sessionId = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
         event.eventSeq = 1;
         event.kind = PlaybackSessionEvent::Kind::Ended;
         event.endReason = PlaybackSessionEvent::EndReason::Stopped;
         event.trackPath = makeExtTrack(id, item).path;
-        event.connectionId = account.id;
+        event.connectionId = account.id.toStdString();
         event.connectionGeneration = account.generation;
         event.atMs = QDateTime::currentMSecsSinceEpoch();
         fx.host->recordSessionEvent(event);
@@ -1418,7 +1418,7 @@ void ExtensionLeasesReportingTest::acknowledgementsAndPlaybackFollowTheRecordedA
     player.setMediaResolver(&fx.host->resolver());
     player.playbackSessionEvent.connect([host = fx.host.get()](const PlaybackSessionEvent &ev) { host->recordSessionEvent(ev); });
     auto track = makeExtTrack(id, u"retained-first"_s);
-    track.extensionConnectionId = first.id;
+    track.extensionConnectionId = first.id.toStdString();
     muzaiten::test::NativeSignalSpy blocked(player.trackStartBlocked);
     muzaiten::test::NativeSignalSpy skipped(player.trackStartSkipped);
     muzaiten::test::NativeSignalSpy attempts(player.playbackSessionEvent);
@@ -1433,7 +1433,7 @@ void ExtensionLeasesReportingTest::acknowledgementsAndPlaybackFollowTheRecordedA
     QVERIFY(readJsonl(resolvePath).isEmpty());
     QCOMPARE(fx.outboxEvents(id).size(), 3);
 
-    track.extensionConnectionId = second.id;
+    track.extensionConnectionId = second.id.toStdString();
     player.resetQueue({track});
     player.playAt(0);
     QTRY_COMPARE(backend->state(), PlaybackBackend::State::Playing);
@@ -1455,11 +1455,11 @@ void ExtensionLeasesReportingTest::acknowledgementsAndPlaybackFollowTheRecordedA
     muzaiten::test::NativeSignalSpy lazySkipped(lazyPlayer.trackStartSkipped);
     muzaiten::test::NativeSignalSpy lazyBlocked(lazyPlayer.trackStartBlocked);
     auto retained = makeExtTrack(lazyId, u"lazy-occurrence"_s);
-    retained.extensionConnectionId = stored.id;
+    retained.extensionConnectionId = stored.id.toStdString();
     lazyPlayer.resetQueue({retained});
     lazyPlayer.playAt(0);
     QTRY_COMPARE(lazyBackend->state(), PlaybackBackend::State::Playing);
-    QCOMPARE(lazyPlayer.activeSource().connectionId, stored.id);
+    QCOMPARE(QString::fromStdString(lazyPlayer.activeSource().connectionId), stored.id);
     QVERIFY(lazyPlayer.activeSource().connectionGeneration > stored.generation);
 
     QVERIFY(muzaiten::jsonqt::boolField(
@@ -1468,7 +1468,7 @@ void ExtensionLeasesReportingTest::acknowledgementsAndPlaybackFollowTheRecordedA
     QTRY_VERIFY(lazy.activeConnection(lazyId) && lazy.activeConnection(lazyId)->ref.id != stored.id);
     const auto replacement = lazy.activeConnection(lazyId)->ref;
     QTRY_COMPARE(lazy.status(lazyId)->state, ExtensionStatus::State::Stopped);
-    retained.extensionConnectionId = replacement.id;
+    retained.extensionConnectionId = replacement.id.toStdString();
     lazyPlayer.resetQueue({retained});
     lazyPlayer.playAt(0);
     QTRY_COMPARE(lazyBlocked.size(), 1);
@@ -1495,7 +1495,7 @@ void ExtensionLeasesReportingTest::qualityChangeCancelsWireResolveAndFencesPause
 
     player.playAt(0);
     QTRY_COMPARE(readJsonl(resolves).size(), 1);
-    QualityPolicy cd{QualityPolicy::Mode::Strict, {.codec = u"flac"_s, .bitDepth = 16}};
+    QualityPolicy cd{QualityPolicy::Mode::Strict, {.codec = "flac", .bitDepth = 16}};
     player.setQualityPolicy(cd);
     QVERIFY(touchFile(fixture.filePath(u"complete-resolve"_s)));
     QTRY_COMPARE(backend->state(), PlaybackBackend::State::Playing);
@@ -1507,8 +1507,8 @@ void ExtensionLeasesReportingTest::qualityChangeCancelsWireResolveAndFencesPause
 
     player.togglePlayPause();
     QCOMPARE(backend->state(), PlaybackBackend::State::Paused);
-    const QString session = player.currentPlaybackSessionId();
-    player.setQualityPolicy({QualityPolicy::Mode::Strict, {.codec = u"flac"_s, .bitDepth = 24}});
+    const QString session = QString::fromStdString(player.currentPlaybackSessionId());
+    player.setQualityPolicy({QualityPolicy::Mode::Strict, {.codec = "flac", .bitDepth = 24}});
     player.play();
     QCOMPARE(backend->state(), PlaybackBackend::State::Paused);
     QTRY_COMPARE(backend->state(), PlaybackBackend::State::Playing);
@@ -1577,7 +1577,7 @@ void ExtensionLeasesReportingTest::nativeDelayedServiceSource()
     player.setMediaResolver(&fx.host->resolver());
     player.setClock([&] { return clock; });
     const int initialDepth = grantLease ? 16 : 24;
-    player.setQualityPolicy({QualityPolicy::Mode::Strict, {.codec = u"flac"_s, .bitDepth = initialDepth}});
+    player.setQualityPolicy({QualityPolicy::Mode::Strict, {.codec = "flac", .bitDepth = initialDepth}});
     player.playbackSessionEvent.connect([host = fx.host.get()](const PlaybackSessionEvent &ev) { host->recordSessionEvent(ev); });
     muzaiten::test::NativeSignalSpy finished(backend->finished);
     player.resetQueue({makeExtTrack(id, u"native-delayed"_s)});
@@ -1601,7 +1601,7 @@ void ExtensionLeasesReportingTest::nativeDelayedServiceSource()
         backend->handleEndpointRemoved(endpoint);
         QCOMPARE(backend->state(), PlaybackBackend::State::Buffering);
     }
-    const auto session = player.currentPlaybackSessionId();
+    const QString session = QString::fromStdString(player.currentPlaybackSessionId());
     QVERIFY(!session.isEmpty());
     const auto storedStart = QJsonDocument::fromJson(outboxQuery(fx.paths.outboxPath,
         u"SELECT payload FROM events WHERE extension_id=? AND session=? AND event_seq=1"_s, {id, session}).toByteArray()).object();
@@ -1615,7 +1615,7 @@ void ExtensionLeasesReportingTest::nativeDelayedServiceSource()
             clock = QDateTime::currentMSecsSinceEpoch();
         });
     } else if (changeQuality) {
-        player.setQualityPolicy({QualityPolicy::Mode::Strict, {.codec = u"flac"_s, .bitDepth = 24}});
+        player.setQualityPolicy({QualityPolicy::Mode::Strict, {.codec = "flac", .bitDepth = 24}});
     } else {
         fx.callAction(id, u"invalidate-lease"_s, {{u"lease"_s, u"lease-1"_s}});
         QTRY_VERIFY(!player.activeSource().lease.valid());
@@ -1674,8 +1674,8 @@ void ExtensionLeasesReportingTest::lateResolveReservesReleaseAtProcessLimit()
     QString timedOut, reentrant;
     process.request(1, u"media.resolve"_s, params, 100, [&](auto result) {
         ++terminal;
-        timedOut = result.error.code;
-        process.request(17, u"media.resolve"_s, params, 2000, [&](auto again) { reentrant = again.error.code; });
+        timedOut = QString::fromStdString(result.error.code);
+        process.request(17, u"media.resolve"_s, params, 2000, [&](auto again) { reentrant = QString::fromStdString(again.error.code); });
     });
     for (int i = 2; i <= 16; ++i)
         process.request(i, u"fixture.fill"_s, {}, 2000, [](auto) {});
@@ -1722,7 +1722,7 @@ void ExtensionLeasesReportingTest::nativeAdvanceRequiresDurableStart()
         player.playAt(0);
     };
     run();
-    QTRY_VERIFY(player.currentTrack().path.endsWith(u"/native-second"_s));
+    QTRY_VERIFY(player.currentTrack().path.ends_with("/native-second"));
     QCOMPARE(preparedStarted.size(), 0);
     QVERIFY(std::ranges::any_of(readJsonl(resolves), [](const auto &row) {
         return row.value(u"item"_s).toString() == u"native-second"_s
@@ -1739,7 +1739,7 @@ void ExtensionLeasesReportingTest::nativeAdvanceRequiresDurableStart()
     run();
     QTRY_COMPARE(skipped.size(), 1);
     QCOMPARE(preparedStarted.size(), 0);
-    QVERIFY(player.currentTrack().path.endsWith(u"/native-first"_s));
+    QVERIFY(player.currentTrack().path.ends_with("/native-first"));
     QVERIFY(!backend->hasSource());
     QVERIFY(!fx.host->isStorageHealthy());
 }
@@ -1949,7 +1949,7 @@ void ExtensionLeasesReportingTest::nativeShutdownCorrelatesAcceptedHistory()
     app.player()->playAt(0);
     QTRY_COMPARE(backend->state(), PlaybackBackend::State::Playing);
     const auto session = app.player()->currentPlaybackSessionId();
-    QVERIFY(!session.isEmpty());
+    QVERIFY(!session.empty());
 
     auto release = std::make_shared<QSemaphore>();
     app.historyWriter()->write([release](auto &) -> qint64 { return release->tryAcquire(1, 2500) ? 0 : -1; });
@@ -2022,9 +2022,9 @@ void ExtensionLeasesReportingTest::selectedHistoryRecoversCommittedSessionCorrel
         app->player()->resetQueue({makeExtTrack(id, u"selected"_s)});
         app->player()->playAt(0);
         QTRY_COMPARE(app->backend()->state(), PlaybackBackend::State::Playing);
-        playbackSession = app->player()->currentPlaybackSessionId();
-        connection = app->player()->activeSource().connectionId;
-        occurrence = app->player()->currentTrack().queueOccurrenceId;
+        playbackSession = QString::fromStdString(app->player()->currentPlaybackSessionId());
+        connection = QString::fromStdString(app->player()->activeSource().connectionId);
+        occurrence = QString::fromStdString(app->player()->currentTrack().queueOccurrenceId);
         QVERIFY(!playbackSession.isEmpty() && !connection.isEmpty());
 
         QVERIFY(witness.block());
@@ -2064,8 +2064,8 @@ void ExtensionLeasesReportingTest::selectedHistoryRecoversCommittedSessionCorrel
     {
         ScrobbleDeliveryStore delivery(deliveryPath);
         QVERIFY(delivery.isOpen());
-        QVERIFY(delivery.stageSessionListen({QString::fromStdString(TypeId::mint("listen").format()),
-            id, u"rejected-session"_s, {}, {}, connection}));
+        QVERIFY(delivery.stageSessionListen({TypeId::mint("listen").format(),
+            id.toStdString(), "rejected-session", {}, {}, connection.toStdString()}));
     }
     QVERIFY(outboxQuery(fx.paths.outboxPath, uR"(CREATE TRIGGER reject_mapping BEFORE INSERT ON session_listens
         BEGIN SELECT RAISE(ABORT,'fixture correlation write fault'); END)"_s).isValid());
@@ -2104,7 +2104,8 @@ void ExtensionLeasesReportingTest::selectedHistoryRecoversCommittedSessionCorrel
             QVERIFY(recording.isValid());
             QCOMPARE(outboxQuery(fx.paths.outboxPath, u"SELECT occurrence_id FROM session_listens"_s).toString(), occurrence);
             ScrobbleDeliveryStore delivery(deliveryPath);
-            QVERIFY(delivery.stageSessionListen({listen, id, playbackSession, recording.toString(), occurrence, connection}));
+            QVERIFY(delivery.stageSessionListen({listen.toStdString(), id.toStdString(), playbackSession.toStdString(),
+                recording.toString().toStdString(), occurrence.toStdString(), connection.toStdString()}));
         }
     }
 }
@@ -2177,8 +2178,8 @@ void ExtensionLeasesReportingTest::selectedHistoryOwnsTheListen()
         auto *transport = static_cast<FakeBackend *>(app->backend());
         transport->advancePosition(1);
         transport->advancePosition(2);
-        session = app->player()->currentPlaybackSessionId();
-        connection = app->player()->activeSource().connectionId;
+        session = QString::fromStdString(app->player()->currentPlaybackSessionId());
+        connection = QString::fromStdString(app->player()->activeSource().connectionId);
         QVERIFY(!session.isEmpty() && !connection.isEmpty());
         QVERIFY(!app->player()->activeSource().lease.valid());
         QVERIFY(outboxQuery(delivery, uR"(CREATE TRIGGER refuse_session_stage BEFORE INSERT ON scrobble_meta
@@ -2306,7 +2307,7 @@ void ExtensionLeasesReportingTest::connectionlessBarePlaybackCreatesFlaggableCor
     QString connectedAccount;
     QTRY_VERIFY(!(connectedAccount = host->activeConnectionId(connectedId)).isEmpty());
 
-    const auto declared = host->serviceRouting()->extension(connlessId);
+    const auto declared = host->serviceRouting()->extension(connlessId.toStdString());
     QVERIFY(declared.has_value());
     QVERIFY(!declared->usesConnections);
     QCOMPARE(declared->primaryService(), u"youtube-music"_s);
@@ -2325,18 +2326,18 @@ void ExtensionLeasesReportingTest::connectionlessBarePlaybackCreatesFlaggableCor
     // Part 1: Connectionless bare playback commits under scope=1, account='@extension' with private-metadata/1,
     // accepted listing-of, zero identified-by, durable recording, and durable never_radio flag.
     Track connlessTrack;
-    connlessTrack.path = MediaRef{connlessId, connlessItem}.toUri();
-    QVERIFY(connlessTrack.extensionConnectionId.isEmpty());
-    QVERIFY(connlessTrack.extensionListingId.isEmpty());
+    connlessTrack.path = MediaRef{connlessId.toStdString(), connlessItem.toStdString()}.toUri();
+    QVERIFY(connlessTrack.extensionConnectionId.empty());
+    QVERIFY(connlessTrack.extensionListingId.empty());
     QVERIFY(!connlessTrack.extensionListing.has_value());
     QVERIFY(!connlessTrack.localCatalogue.has_value());
 
     app->player()->resetQueue({connlessTrack});
     app->player()->playAt(0);
     QTRY_COMPARE(app->backend()->state(), PlaybackBackend::State::Playing);
-    QCOMPARE(app->player()->currentTrack().title, u"Connectionless synthetic track"_s);
-    QVERIFY(app->player()->activeSource().connectionId.isEmpty());
-    QVERIFY(app->player()->activeSource().listingId.isEmpty());
+    QCOMPARE(QString::fromStdString(app->player()->currentTrack().title), u"Connectionless synthetic track"_s);
+    QVERIFY(app->player()->activeSource().connectionId.empty());
+    QVERIFY(app->player()->activeSource().listingId.empty());
 
     QString recId;
     QString lstId;
@@ -2380,17 +2381,17 @@ void ExtensionLeasesReportingTest::connectionlessBarePlaybackCreatesFlaggableCor
     }
 
     QStringList changed;
-    QVERIFY(app->setTrackFlagForSong(connlessTrack.path, u"never_radio"_s, true, &changed));
-    QCOMPARE(changed, QStringList{connlessTrack.path});
+    QVERIFY(app->setTrackFlagForSong(QString::fromStdString(connlessTrack.path), u"never_radio"_s, true, &changed));
+    QCOMPARE(changed, QStringList{QString::fromStdString(connlessTrack.path)});
 
     // Part 2 (Connected-extension control): A connected extension's bare playback lands on its active connection ID
     // and never on @extension; a signed-out connection-capable extension refuses admission instead of using @extension.
     Track connTrack;
-    connTrack.path = MediaRef{connectedId, connectedItem}.toUri();
+    connTrack.path = MediaRef{connectedId.toStdString(), connectedItem.toStdString()}.toUri();
     app->player()->resetQueue({connTrack});
     app->player()->playAt(0);
     QTRY_COMPARE(app->backend()->state(), PlaybackBackend::State::Playing);
-    QCOMPARE(app->player()->currentTrack().title, u"Connected synthetic track"_s);
+    QCOMPARE(QString::fromStdString(app->player()->currentTrack().title), u"Connected synthetic track"_s);
     QTRY_VERIFY(queryId(connectedId, connectedAccount, u"youtube"_s, u"video"_s, connectedItem, u"recording"_s)
                     .startsWith(u"recording_"_s));
     QTRY_VERIFY(queryId(connectedId, connectedAccount, u"youtube-music"_s, u"video"_s, connectedItem, u"listing"_s)
@@ -2400,8 +2401,8 @@ void ExtensionLeasesReportingTest::connectionlessBarePlaybackCreatesFlaggableCor
         {connectedId}).toInt(), 0);
 
     Track signedOutTrack;
-    signedOutTrack.path = MediaRef{signedOutId, u"OutVid_0001"_s}.toUri();
-    signedOutTrack.title = u"Signed-out synthetic track"_s;
+    signedOutTrack.path = MediaRef{signedOutId.toStdString(), "OutVid_0001"}.toUri();
+    signedOutTrack.title = "Signed-out synthetic track";
     const auto refused = host->prepareExtensionTrackObservation(signedOutTrack);
     QVERIFY(!refused.has_value());
     QCOMPARE(outboxQuery(file,
@@ -2460,13 +2461,13 @@ void ExtensionLeasesReportingTest::listingOwnershipEnforcesPublicManifestAndAcco
 
     auto *backend = new FakeBackend();
     PlayerCore player(backend);
-    Database library(u"ownership-library"_s);
-    PlaylistDatabase playlists(u"ownership-playlists"_s);
+    Database library("ownership-library");
+    PlaylistDatabase playlists("ownership-playlists");
     QueueSession session(player, library, playlists, *fx.settings, false);
     session.bindCore(coordinator);
     session.loadQueueState();
     fx.host->setQueueBridge({
-        .currentQueue = [&] { return player.queue(); },
+        .currentQueue = [&] { const auto &q = player.queue(); return QVector<Track>(q.begin(), q.end()); },
         .beginEnqueue = [&](bool playNext) { return session.beginExtensionEnqueue(playNext); },
     });
 
@@ -2782,17 +2783,17 @@ void ExtensionLeasesReportingTest::outboxDurabilityLocalFailureStopsAdmissionUps
     }, 5000));
 
     backend->advancePosition(20);
-    const QString sessionId = player.currentPlaybackSessionId();
+    const QString sessionId = QString::fromStdString(player.currentPlaybackSessionId());
     QVERIFY(!sessionId.isEmpty());
     QTest::qWait(40);
     backend->advancePosition(60);
 
     // Correlate completed listen with active outbox session.
     const QString listenId = QString::fromStdString(TypeId::mint("listen").format());
-    player.attachListenId(sessionId, listenId);
+    player.attachListenId(sessionId.toStdString(), listenId.toStdString());
     auto corrOk = std::make_shared<std::optional<bool>>();
-    fx.host->correlateSessionListen(id, sessionId, listenId, {}, player.currentOccurrenceId(),
-        player.activeSource().connectionId, [corrOk](bool ok, QString) { *corrOk = ok; });
+    fx.host->correlateSessionListen(id, sessionId, listenId, {}, QString::fromStdString(player.currentOccurrenceId()),
+        QString::fromStdString(player.activeSource().connectionId), [corrOk](bool ok, QString) { *corrOk = ok; });
     QVERIFY(QTest::qWaitFor([corrOk] { return corrOk->has_value() && **corrOk; }, 5000));
 
     // Output switch keeps the exact same logical sessionId and emits no EndReason::Replaced.
@@ -2812,8 +2813,8 @@ void ExtensionLeasesReportingTest::outboxDurabilityLocalFailureStopsAdmissionUps
     // Gapless transition: trailing outgoing sample followed by successor 0ms MUST NOT emit spurious seeked!
     player.stop();
     capturedEvents.clear();
-    Track localA; localA.path = u"/tmp/local-a.flac"_s; localA.title = u"A"_s; localA.durationMs = 10000;
-    Track localB; localB.path = u"/tmp/local-b.flac"_s; localB.title = u"B"_s; localB.durationMs = 10000;
+    Track localA; localA.path = "/tmp/local-a.flac"; localA.title = "A"; localA.durationMs = 10000;
+    Track localB; localB.path = "/tmp/local-b.flac"; localB.title = "B"; localB.durationMs = 10000;
     player.setPathResolver([](const Track &t) { return t.path; });
     player.resetQueue({localA, localB});
     player.playAt(0);
@@ -2881,8 +2882,8 @@ void ExtensionLeasesReportingTest::disableBehaviorAndBoundedShutdown()
     // Unrelated local playback continues uninterrupted when an extension is disabled.
     QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"lease"_s}));
     Track localTrack;
-    localTrack.path = u"/tmp/unrelated-local.flac"_s;
-    localTrack.title = u"Local Song"_s;
+    localTrack.path = "/tmp/unrelated-local.flac";
+    localTrack.title = "Local Song";
     player.resetQueue({localTrack});
     player.playAt(0);
     QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
@@ -2948,17 +2949,17 @@ void ExtensionLeasesReportingTest::libraryReadAndCommandTypedScopedAndIdempotent
     const std::string foreignListing = TypeId::mint("listing").format();
     auto *backend = new FakeBackend();
     PlayerCore player(backend);
-    Database library(u"fixture-library"_s);
-    PlaylistDatabase playlists(u"fixture-playlists"_s);
+    Database library("fixture-library");
+    PlaylistDatabase playlists("fixture-playlists");
     QueueSession session(player, library, playlists, *fx.settings, false);
     session.bindCore(coordinator);
     session.loadQueueState();
-    Track localRow; localRow.path = u"/fixture/private-local.flac"_s; localRow.title = u"Private Local"_s;
+    Track localRow; localRow.path = "/fixture/private-local.flac"; localRow.title = "Private Local";
     Track foreignRow = makeExtTrack(foreignId, u"foreign-item"_s, u"Foreign Track"_s);
     Track ambiguous = makeExtTrack(id, u"ambiguous"_s, u"Ambiguous"_s, QString::fromStdString(foreignListing));
     player.resetQueue({localRow, foreignRow, ambiguous});
     fx.host->setQueueBridge({
-        .currentQueue = [&] { return player.queue(); },
+        .currentQueue = [&] { const auto &q = player.queue(); return QVector<Track>(q.begin(), q.end()); },
         .beginEnqueue = [&](bool playNext) { return session.beginExtensionEnqueue(playNext); },
     });
 
@@ -3070,11 +3071,11 @@ void ExtensionLeasesReportingTest::libraryReadAndCommandTypedScopedAndIdempotent
     QVERIFY(fallback.contains(u"result"_s));
     QVERIFY(fallback.value(u"result"_s).toObject().value(u"items"_s).toArray().isEmpty());
 
-    const QVector<Track> originalQueue = player.queue();
+    const std::vector<Track> originalQueue = player.queue();
     auto large = makeExtTrack(id, u"large"_s, QString(12000, u'界'));
-    large.extensionConnectionId = fx.activeConnection(id)->ref.id;
-    QVector<Track> queue(128, ambiguous);
-    queue.append(QVector<Track>(64, large));
+    large.extensionConnectionId = fx.activeConnection(id)->ref.id.toStdString();
+    std::vector<Track> queue(128, ambiguous);
+    queue.insert(queue.end(), 64, large);
     player.resetQueue(queue);
     const auto pageLog = QDir(fx.stateDir(id)).filePath(u"library-pages.jsonl"_s);
     const QJsonObject queueRead{{u"query"_s, u"queue-occurrences"_s}, {u"limit"_s, 64}, {u"_capture"_s, true}};
@@ -3335,7 +3336,7 @@ void ExtensionLeasesReportingTest::libraryReadAndCommandTypedScopedAndIdempotent
     }
     const auto nativeOrder = [&] {
         QStringList order;
-        for (const auto &track : player.queue()) order.append(track.queueOccurrenceId);
+        for (const auto &track : player.queue()) order.append(QString::fromStdString(track.queueOccurrenceId));
         return order;
     };
     const auto storedOrder = [&] {
@@ -3411,7 +3412,7 @@ void ExtensionLeasesReportingTest::libraryReadAndCommandTypedScopedAndIdempotent
         QVERIFY(!admittedId.isEmpty());
         const auto native = makeExtTrack(id, replace ? u"native-replacement"_s : u"native-append"_s);
         fx.host->setQueueBridge({
-            .currentQueue = [&] { return player.queue(); },
+            .currentQueue = [&] { const auto &q = player.queue(); return QVector<Track>(q.begin(), q.end()); },
             .beginEnqueue = [&, replace, native](bool next) {
                 auto project = session.beginExtensionEnqueue(next);
                 return [&, replace, native, project = std::move(project)](const CoreCommandOutcome *outcome) {
@@ -3443,16 +3444,16 @@ void ExtensionLeasesReportingTest::libraryReadAndCommandTypedScopedAndIdempotent
         if (replace) {
             QVERIFY(!session.queueId().isEmpty());
             QVERIFY(session.queueId() != admittedId);
-            QCOMPARE(player.queue().size(), 1);
-            QCOMPARE(player.queue().first().path, native.path);
+            QCOMPARE(player.queue().size(), std::size_t(1));
+            QCOMPARE(player.queue().front().path, native.path);
         } else {
             QCOMPARE(session.queueId(), admittedId);
             const auto ids = reply.value(u"result"_s).toObject().value(u"occurrences"_s).toArray();
             QCOMPARE(ids.size(), 2);
-            QCOMPARE(player.queue().size(), before.size() + 3);
+            QCOMPARE(player.queue().size(), static_cast<std::size_t>(before.size() + 3));
             const auto &appended = player.queue().at(before.size());
             QCOMPARE(appended.path, native.path);
-            QCOMPARE(nativeOrder(), (before + QStringList{appended.queueOccurrenceId,
+            QCOMPARE(nativeOrder(), (before + QStringList{QString::fromStdString(appended.queueOccurrenceId),
                 ids.at(0).toString(), ids.at(1).toString()}));
         }
         saved->reset();
@@ -3610,7 +3611,7 @@ void ExtensionLeasesReportingTest::redactionReservedCapabilitiesAndV1Compatibili
     QVERIFY(QTest::qWaitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
     mpris.setTrack(player.currentTrack());
     const QByteArray mprisMeta1 = muzaiten::jsonqt::toJsonBytes(mpris.metadata());
-    const QByteArray mprisJson1 = mpris.currentTrackJson().toUtf8();
+    const QByteArray mprisJson1 = QByteArray::fromStdString(mpris.currentTrackJson());
     backend->advancePosition(20);
     player.next();
     QVERIFY(QTest::qWaitFor([&] {
@@ -3618,7 +3619,7 @@ void ExtensionLeasesReportingTest::redactionReservedCapabilitiesAndV1Compatibili
     }, 5000));
     mpris.setTrack(player.currentTrack());
     const QByteArray mprisMeta2 = muzaiten::jsonqt::toJsonBytes(mpris.metadata());
-    const QByteArray mprisJson2 = mpris.currentTrackJson().toUtf8();
+    const QByteArray mprisJson2 = QByteArray::fromStdString(mpris.currentTrackJson());
     backend->advancePosition(20);
     player.stop();
     QVERIFY(QTest::qWaitFor([&] { return fx.outboxEvents(id).size() >= 4; }, 5000));
@@ -3668,9 +3669,9 @@ void ExtensionLeasesReportingTest::listenTrackerUpdateDurationShortensThreshold(
     ListenTracker tracker;
     muzaiten::test::NativeSignalSpy reached(tracker.listenReached);
     Track extTrack;
-    extTrack.path = u"muzaiten-ext://org.muzaiten.ytm/item/abc123"_s;
-    extTrack.title = u"Unknown Upfront Duration"_s;
-    extTrack.artistName = u"Artist"_s;
+    extTrack.path = "muzaiten-ext://org.muzaiten.ytm/item/abc123";
+    extTrack.title = "Unknown Upfront Duration";
+    extTrack.artistName = "Artist";
     extTrack.durationMs = 0; // Missing upfront duration defaults to 240s threshold.
     tracker.resumeTrack(extTrack, 75000, true);
     QCOMPARE(reached.count(), 0);
@@ -3778,7 +3779,7 @@ void ExtensionLeasesReportingTest::coldStartScopedWaitsForSecrets()
         secretResult.insert(u"value"_s, QStringLiteral("\ufeff synthetic-credential-fixture-first") + QChar::Null + QStringLiteral(" \U0001f642 "));
         heldSecretReply(fromQObj(secretResult), {});
         QVERIFY(QTest::qWaitFor([&] { return okReply.has_value(); }, 5000));
-        QVERIFY2(okReply->ok(), qPrintable(okReply->error.code));
+        QVERIFY2(okReply->ok(), okReply->error.code.c_str());
         QCOMPARE(muzaiten::jsonqt::qstr(*okReply->value, "text"), u"loaded"_s);
 
         process.stop();
@@ -3997,8 +3998,8 @@ void ExtensionLeasesReportingTest::coldStartScopedWaitsForSecrets()
         fx.host->invokeAction(id, u"fixture"_s, muzaiten::native::Json{{"op", "use-secret"}, {"expect", "first"}},
             [&](auto r) { actionRes = std::move(r); });
         QVERIFY(QTest::qWaitFor([&] { return resolved.has_value() && actionRes.has_value(); }, 5000));
-        QVERIFY2(resolved->ok(), qPrintable(resolved->error.code + u": "_s + resolved->error.message));
-        QVERIFY2(actionRes->ok(), qPrintable(actionRes->error.code + u": "_s + actionRes->error.message));
+        QVERIFY2(resolved->ok(), (resolved->error.code + ": " + resolved->error.message).c_str());
+        QVERIFY2(actionRes->ok(), (actionRes->error.code + ": " + actionRes->error.message).c_str());
         QCOMPARE(actionRes->value->message, u"loaded"_s);
 
         // Verify trace shows secrets.get succeeded before both requests ran, with zero status barrier.
@@ -4193,7 +4194,7 @@ for raw in sys.stdin:
         seed.kind = u"item"_s;
         seed.id = u"t1"_s;
         fx.host->startExtensionRadio(id, seed, {}, [&](auto r) { finish(r.ok()); });
-        const auto pin = fx.host->serviceRouting()->extension(id)->activeConnectionId;
+        const auto pin = QString::fromStdString(fx.host->serviceRouting()->extension(id.toStdString())->activeConnectionId);
         fx.host->nextExtensionRadio(id, u"s1"_s, u"c1"_s, [&](auto r) { finish(r.ok()); }, pin);
         fx.host->tuneExtensionRadio(id, u"s1"_s, u"chill"_s, [&](auto r) { finish(r.ok()); }, pin);
         fx.host->listAccounts(id, [&](auto r) { finish(r.ok()); });
@@ -4397,9 +4398,9 @@ for raw in sys.stdin:
     client->write("open\n");
     client->flush();
     QVERIFY(QTest::qWaitFor([&] { return plReply.has_value() && acctReply.has_value() && actReply.has_value(); }, 5000));
-    QVERIFY2(plReply->ok(), qPrintable(plReply->error.code));
-    QVERIFY2(acctReply->ok(), qPrintable(acctReply->error.code));
-    QVERIFY2(actReply->ok(), qPrintable(actReply->error.code));
+    QVERIFY2(plReply->ok(), plReply->error.code.c_str());
+    QVERIFY2(acctReply->ok(), acctReply->error.code.c_str());
+    QVERIFY2(actReply->ok(), actReply->error.code.c_str());
 
     QHash<QString, qint64> observed;
     for (const auto &obj : readJsonl(QDir(fx.stateDir(id)).filePath(u"deadlines.jsonl"_s))) {
@@ -4486,7 +4487,7 @@ for raw in sys.stdin:
     client->write("open\n");
     client->flush();
     QVERIFY(QTest::qWaitFor([&] { return plReply.has_value(); }, 5000));
-    QVERIFY2(plReply->ok(), qPrintable(plReply->error.code));
+    QVERIFY2(plReply->ok(), plReply->error.code.c_str());
 
     // Part G: Sibling process replacement via approveUpdate (with session migration) while requests
     // are queued before connections.open fails every queued request immediately with extension_unavailable.
@@ -4619,8 +4620,8 @@ for raw in sys.stdin:
         client->flush();
         QVERIFY(QTest::qWaitFor([&] { return staleMedia.has_value() && liveAction.has_value(); }, 5000));
         QVERIFY(!staleMedia->ok());
-        QCOMPARE(staleMedia->error.code, u"timeout"_s);
-        QVERIFY2(liveAction->ok(), qPrintable(liveAction->error.code));
+        QCOMPARE(staleMedia->error.code, std::string("timeout"));
+        QVERIFY2(liveAction->ok(), liveAction->error.code.c_str());
 
         QHash<QString, qint64> flushSeen;
         for (const auto &obj : readJsonl(QDir(fxFlush.stateDir(flushId)).filePath(u"deadlines.jsonl"_s))) {
@@ -4636,7 +4637,7 @@ for raw in sys.stdin:
 void ExtensionLeasesReportingTest::mediaResolveParsesProvisionalArtworkFlag()
 {
     Track track = makeExtTrack(u"example.art"_s, u"fixture-song"_s);
-    track.queueOccurrenceId = u"art-occurrence"_s;
+    track.queueOccurrenceId = "art-occurrence";
     const auto expiry = QDateTime::currentMSecsSinceEpoch() + 600000;
     const QJsonObject handle{{u"url"_s, u"http://127.0.0.1/stream"_s},
                              {u"expires_at_ms"_s, expiry}, {u"report_context"_s, QJsonObject{}}};
@@ -5000,12 +5001,12 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
             return resolve(track, purpose, QualityPolicy{}, std::move(done));
         }
         Async::RequestId resolve(const Track &track, ResolvePurpose purpose, const QualityPolicy &, Done done,
-                                 quint64 = 0) override
+                                 std::uint64_t = 0) override
         {
             const Async::RequestId id = ++nextReqId;
             const int projected = liveLeases.size() + pending.size() + 1;
             maxProjectedLeases = std::max(maxProjectedLeases, projected);
-            resolvePurposes.append({track.queueOccurrenceId, purpose});
+            resolvePurposes.append({QString::fromStdString(track.queueOccurrenceId), purpose});
             pending.push_back({id, track, purpose, std::move(done)});
             return id;
         }
@@ -5023,39 +5024,41 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
         }
         bool sourceIsCurrent(const PlayableSource &source) const override
         {
-            return !source.lease.valid() || liveLeases.contains(source.lease.leaseId);
+            return !source.lease.valid() || liveLeases.contains(QString::fromStdString(source.lease.leaseId));
         }
         bool promoteSource(PlayableSource &source) override
         {
             if (!sourceIsCurrent(source)) return false;
             source.lease.speculative = false;
+            const QString leaseQ = QString::fromStdString(source.lease.leaseId);
             if (source.lease.valid()) {
-                liveLeases[source.lease.leaseId].speculative = false;
+                liveLeases[leaseQ].speculative = false;
             }
             for (auto it = liveReads.begin(); it != liveReads.end(); ++it) {
-                if (it->leaseId == source.lease.leaseId) it->speculative = false;
+                if (it->leaseId == leaseQ) it->speculative = false;
             }
             return true;
         }
         void releaseLease(const MediaLease &lease) override
         {
             if (!lease.valid()) return;
-            releasedLeases.append(lease.leaseId);
-            liveLeases.remove(lease.leaseId);
+            const QString leaseQ = QString::fromStdString(lease.leaseId);
+            releasedLeases.append(leaseQ);
+            liveLeases.remove(leaseQ);
         }
-        std::optional<quint64> beginRead(const PlayableSource &source, bool speculative) override
+        std::optional<std::uint64_t> beginRead(const PlayableSource &source, bool speculative) override
         {
             if (speculative) {
                 if (liveReads.size() >= concurrentReads) return std::nullopt;
                 const int specCount = std::ranges::count_if(liveReads, [](const ReadEntry &r) { return r.speculative; });
                 if (specCount >= concurrentReads - 1) return std::nullopt;
             }
-            const quint64 token = ++nextReadToken;
-            liveReads.insert(token, {source.lease.leaseId, speculative});
+            const std::uint64_t token = ++nextReadToken;
+            liveReads.insert(token, {QString::fromStdString(source.lease.leaseId), speculative});
             maxConcurrentReads = std::max<int>(maxConcurrentReads, liveReads.size());
             return token;
         }
-        void endRead(const QString &, quint64 reservation) override
+        void endRead(const std::string &, std::uint64_t reservation) override
         {
             liveReads.remove(reservation);
         }
@@ -5067,20 +5070,20 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
             pending.removeFirst();
             const QString leaseId = u"lease-"_s + QString::number(++nextLeaseNum);
             PlayableSource src;
-            src.url = url;
+            src.url = url.toStdString();
             src.expiresAtMs = expiresAtMs;
             src.local = false;
-            src.extensionId = u"example.refresh"_s;
-            src.connectionId = u"conn-1"_s;
+            src.extensionId = "example.refresh";
+            src.connectionId = "conn-1";
             src.connectionGeneration = 1;
             src.processGeneration = 1;
-            src.deliveryKind = u"loopback-gateway"_s;
+            src.deliveryKind = "loopback-gateway";
             src.mediaPath = req.track.path;
             src.queueOccurrenceId = req.track.queueOccurrenceId;
             src.reportContext = muzaiten::native::Json{
                 {"stream_id", muzaiten::jsonqt::jstr(streamTag.isEmpty() ? leaseId : streamTag)},
             };
-            src.lease = {src.extensionId, leaseId, req.track.queueOccurrenceId, src.connectionId, 1, 1, expiresAtMs,
+            src.lease = {src.extensionId, leaseId.toStdString(), req.track.queueOccurrenceId, src.connectionId, 1, 1, expiresAtMs,
                          req.purpose != ResolvePurpose::Play && req.purpose != ResolvePurpose::Revalidate};
             liveLeases.insert(leaseId, src.lease);
             maxConcurrentLeases = std::max<int>(maxConcurrentLeases, liveLeases.size());
@@ -5093,7 +5096,7 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
             Q_ASSERT(!pending.isEmpty());
             auto req = std::move(pending.front());
             pending.removeFirst();
-            req.done({req.id, 0, Async::Status::Failed, {}, {code, u"Refresh failed"_s}});
+            req.done({req.id, 0, Async::Status::Failed, {}, {code.toStdString(), "Refresh failed"}});
         }
 
         struct ReadEntry {
@@ -5136,13 +5139,13 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
             makeExtTrack(u"example.refresh"_s, u"track-a"_s, u"Track A"_s),
             makeExtTrack(u"example.refresh"_s, u"track-b"_s, u"Track B"_s),
         });
-        const QString occB = player.queue().at(1).queueOccurrenceId;
+        const QString occB = QString::fromStdString(player.queue().at(1).queueOccurrenceId);
         player.playAt(0);
         QCOMPARE(resolver.pending.size(), 1);
         const QString leaseA = resolver.completeNext(u"http://127.0.0.1/a"_s, fakeClock + 3'600'000);
         QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
         QCOMPARE(backend->playUrls.size(), 1);
-        const QString sessionA = player.currentPlaybackSessionId();
+        const QString sessionA = QString::fromStdString(player.currentPlaybackSessionId());
         QVERIFY(!sessionA.isEmpty());
 
         backend->triggerFirstAudio();
@@ -5158,8 +5161,8 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
         QVERIFY(player.hasArmedServiceHandoff());
         QCOMPARE(backend->armCalls, 1);
         QCOMPARE(resolver.admittedEvents.size(), 2); // Track A + prospective Track B
-        const QString sessionB = resolver.admittedEvents.last().sessionId;
-        QCOMPARE(resolver.admittedEvents.last().gaplessFrom, sessionA);
+        const QString sessionB = QString::fromStdString(resolver.admittedEvents.last().sessionId);
+        QCOMPARE(QString::fromStdString(resolver.admittedEvents.last().gaplessFrom), sessionA);
 
         // Time advances while armed so initialBExpiry is within the refresh lead window of requiredUntil.
         fakeClock += 12'000;
@@ -5229,7 +5232,7 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
             makeExtTrack(u"example.refresh"_s, u"long-a"_s, u"Long A"_s),
             makeExtTrack(u"example.refresh"_s, u"short-b"_s, u"Short B"_s),
         });
-        const QString occB = player.queue().at(1).queueOccurrenceId;
+        const QString occB = QString::fromStdString(player.queue().at(1).queueOccurrenceId);
         player.playAt(0);
         const QString leaseA = resolver.completeNext(u"http://127.0.0.1/long-a"_s, fakeClock + 3'600'000);
         backend->triggerFirstAudio();
@@ -5284,7 +5287,7 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
             makeExtTrack(u"example.refresh"_s, u"fail-a"_s, u"Fail A"_s),
             makeExtTrack(u"example.refresh"_s, u"fail-b"_s, u"Fail B"_s),
         });
-        const QString occB = player.queue().at(1).queueOccurrenceId;
+        const QString occB = QString::fromStdString(player.queue().at(1).queueOccurrenceId);
         player.playAt(0);
         const QString leaseA = resolver.completeNext(u"http://127.0.0.1/fail-a"_s, fakeClock + 3'600'000);
         backend->triggerFirstAudio();
@@ -5293,7 +5296,7 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
         fakeClock += 172'000;
         backend->advancePosition(172'000);
         QVERIFY(player.hasArmedServiceHandoff());
-        const QString abandonedSessionB = resolver.admittedEvents.last().sessionId;
+        const QString abandonedSessionB = QString::fromStdString(resolver.admittedEvents.last().sessionId);
 
         fakeClock += 12'000;
         backend->advancePosition(172'500);

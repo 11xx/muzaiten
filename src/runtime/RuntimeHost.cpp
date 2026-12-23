@@ -150,6 +150,10 @@ QByteArray computeCommandPayloadHash(const CoreCommand &command)
         addInt(utf8.size());
         hash.update(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())));
     };
+    const auto addStdStr = [&hash, &addInt](const std::string &s) {
+        addInt(static_cast<qint64>(s.size()));
+        hash.update(std::string_view(s.data(), s.size()));
+    };
     addInt(static_cast<qint64>(command.kind));
     addStr(command.row.occurrenceId);
     addStr(command.row.path);
@@ -167,9 +171,9 @@ QByteArray computeCommandPayloadHash(const CoreCommand &command)
     addInt(command.envelope.accessTier ? static_cast<qint64>(*command.envelope.accessTier) : -1);
     addInt(command.tracks.size());
     for (const auto &t : command.tracks) {
-        addStr(t.path);
-        addStr(t.queueOccurrenceId);
-        addStr(t.title);
+        addStdStr(t.path);
+        addStdStr(t.queueOccurrenceId);
+        addStdStr(t.title);
     }
     addInt(command.paths.size());
     for (const auto &p : command.paths) addStr(p);
@@ -220,7 +224,7 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
     }
 
     const QString effectiveActor = command.envelope.actorId.isEmpty()
-        ? PlayerCore::defaultActorId()
+        ? QString::fromStdString(PlayerCore::defaultActorId())
         : command.envelope.actorId;
     const quint64 effectiveCommandId = command.envelope.commandId != 0
         ? command.envelope.commandId
@@ -234,8 +238,8 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
         const auto tier = *command.envelope.accessTier;
         if (tier == muzaiten::ClientAccessTier::Diagnostic) {
             result.status = Async::Status::Failed;
-            result.error = {QStringLiteral("unauthorized-tier"),
-                            QStringLiteral("Diagnostic access tier cannot mutate runtime state")};
+            result.error = {"unauthorized-tier",
+                            "Diagnostic access tier cannot mutate runtime state"};
             return execOutcome;
         }
         if (tier == muzaiten::ClientAccessTier::Semantic) {
@@ -247,8 +251,8 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
             case Kind::ReleaseWindow:
             case Kind::Quit:
                 result.status = Async::Status::Failed;
-                result.error = {QStringLiteral("unauthorized-tier"),
-                                QStringLiteral("Semantic access tier is not authorized for administrative or desktop commands")};
+                result.error = {"unauthorized-tier",
+                                "Semantic access tier is not authorized for administrative or desktop commands"};
                 return execOutcome;
             default:
                 break;
@@ -286,16 +290,16 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
     }
     if (generationBad) {
         result.status = Async::Status::Failed;
-        result.error = {QStringLiteral("wrong-generation"),
-                        QStringLiteral("Command store generation does not match the running instance")};
+        result.error = {"wrong-generation",
+                        "Command store generation does not match the running instance"};
         return execOutcome;
     }
 
     // I8: Runtime incarnation check.
     if (command.envelope.incarnation != 0 && command.envelope.incarnation != hostIncarnation) {
         result.status = Async::Status::Failed;
-        result.error = {QStringLiteral("resync-required"),
-                        QStringLiteral("Runtime incarnation changed; client must resync")};
+        result.error = {"resync-required",
+                        "Runtime incarnation changed; client must resync"};
         return execOutcome;
     }
 
@@ -358,8 +362,8 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
         if (const auto it = window.entries.constFind(command.envelope.commandId); it != window.entries.cend()) {
             if (it->payloadHash != payloadHash) {
                 result.status = Async::Status::Failed;
-                result.error = {QStringLiteral("idempotency-conflict"),
-                                QStringLiteral("Command ID was reused with a different payload")};
+                result.error = {"idempotency-conflict",
+                                "Command ID was reused with a different payload"};
                 return execOutcome;
             }
             execOutcome.reply = it->reply;
@@ -371,8 +375,8 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
         }
         if (command.envelope.commandId <= window.evictedFloorId) {
             result.status = Async::Status::Failed;
-            result.error = {QStringLiteral("expired"),
-                            QStringLiteral("Command ID fell outside the deduplication window")};
+            result.error = {"expired",
+                            "Command ID fell outside the deduplication window"};
             return execOutcome;
         }
     }
@@ -380,8 +384,8 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
     // I8: Optional remote freshness fence (`not_after`).
     if (command.envelope.notAfterMs.has_value() && nowMs > *command.envelope.notAfterMs) {
         result.status = Async::Status::Failed;
-        result.error = {QStringLiteral("command-expired"),
-                        QStringLiteral("Command arrived after its freshness deadline")};
+        result.error = {"command-expired",
+                        "Command arrived after its freshness deadline"};
         return execOutcome;
     }
 
@@ -445,8 +449,8 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
             && activeState != muzaiten::PlayInstanceState::Refused;
         if (!activeAddressable || activePi != command.expectedPlayInstanceId) {
             result.status = Async::Status::Failed;
-            result.error = {QStringLiteral("stale-play-instance"),
-                            QStringLiteral("Target playback instance is no longer active")};
+            result.error = {"stale-play-instance",
+                            "Target playback instance is no longer active"};
             recordDedup(execOutcome);
             return execOutcome;
         }
@@ -461,8 +465,8 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
         resolvedPlayAtRow = publisher.resolveOccurrenceRow(command.row);
         if (resolvedPlayAtRow < 0) {
             result.status = Async::Status::Failed;
-            result.error = {QStringLiteral("not-found"),
-                            QStringLiteral("Target queue occurrence was not found")};
+            result.error = {"not-found",
+                            "Target queue occurrence was not found"};
             recordDedup(execOutcome);
             return execOutcome;
         }
@@ -471,8 +475,8 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
         resolvedRefreshRow = publisher.resolveOccurrenceRow(command.row);
         if (resolvedRefreshRow < 0) {
             result.status = Async::Status::Failed;
-            result.error = {QStringLiteral("not-found"),
-                            QStringLiteral("Target queue occurrence was not found")};
+            result.error = {"not-found",
+                            "Target queue occurrence was not found"};
             recordDedup(execOutcome);
             return execOutcome;
         }
@@ -483,8 +487,8 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
             const int resolved = publisher.resolveOccurrenceRow(rowRef);
             if (resolved < 0) {
                 result.status = Async::Status::Failed;
-                result.error = {QStringLiteral("not-found"),
-                                QStringLiteral("One or more target queue occurrences were not found")};
+                result.error = {"not-found",
+                                "One or more target queue occurrences were not found"};
                 recordDedup(execOutcome);
                 return execOutcome;
             }
@@ -494,26 +498,26 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
             if (command.moveTargetKind == CoreCommand::MoveTargetKind::BeforeStart) {
                 resolvedMoveDestination = 0;
             } else if (command.moveTargetKind == CoreCommand::MoveTargetKind::AfterOccurrence) {
-                const int anchorIdx = player->indexOfOccurrence(command.afterOccurrenceId);
+                const int anchorIdx = player->indexOfOccurrence(command.afterOccurrenceId.toStdString());
                 if (anchorIdx < 0) {
                     result.status = Async::Status::Failed;
-                    result.error = {QStringLiteral("anchor-missing"),
-                                    QStringLiteral("Move anchor occurrence was not found in the queue")};
+                    result.error = {"anchor-missing",
+                                    "Move anchor occurrence was not found in the queue"};
                     recordDedup(execOutcome);
                     return execOutcome;
                 }
                 if (rows.contains(anchorIdx)) {
                     result.status = Async::Status::Failed;
-                    result.error = {QStringLiteral("anchor-in-moved-set"),
-                                    QStringLiteral("Move anchor occurrence cannot be part of the moved set")};
+                    result.error = {"anchor-in-moved-set",
+                                    "Move anchor occurrence cannot be part of the moved set"};
                     recordDedup(execOutcome);
                     return execOutcome;
                 }
                 resolvedMoveDestination = anchorIdx + 1;
-            } else if (resolvedMoveDestination < 0 || resolvedMoveDestination > player->queue().size()) {
+            } else if (resolvedMoveDestination < 0 || resolvedMoveDestination > static_cast<int>(player->queue().size())) {
                 result.status = Async::Status::Failed;
-                result.error = {QStringLiteral("invalid_destination"),
-                                QStringLiteral("Queue destination is outside the queue")};
+                result.error = {"invalid_destination",
+                                "Queue destination is outside the queue"};
                 recordDedup(execOutcome);
                 return execOutcome;
             }
@@ -529,24 +533,24 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
     if (derivedReset) {
         if (command.kind == Kind::ReplaceQueueDerived && !command.expectedQueueRevision.has_value()) {
             result.status = Async::Status::Failed;
-            result.error = {QStringLiteral("missing-precondition"),
-                            QStringLiteral("Derived queue replacement requires a queue revision precondition")};
+            result.error = {"missing-precondition",
+                            "Derived queue replacement requires a queue revision precondition"};
             recordDedup(execOutcome);
             return execOutcome;
         }
         if (command.expectedQueueRevision.has_value()
             && *command.expectedQueueRevision != player->queueRevision()) {
             result.status = Async::Status::Failed;
-            result.error = {QStringLiteral("stale-precondition"),
-                            QStringLiteral("The queue changed before the derived replacement was applied")};
+            result.error = {"stale-precondition",
+                            "The queue changed before the derived replacement was applied"};
             recordDedup(execOutcome);
             return execOutcome;
         }
         if (command.expectedPlaylistRevision.has_value()
             && *command.expectedPlaylistRevision != core.queueSession()->playlistRevision()) {
             result.status = Async::Status::Failed;
-            result.error = {QStringLiteral("stale-precondition"),
-                            QStringLiteral("The backing playlist changed before the derived replacement was applied")};
+            result.error = {"stale-precondition",
+                            "The backing playlist changed before the derived replacement was applied"};
             recordDedup(execOutcome);
             return execOutcome;
         }
@@ -585,6 +589,7 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
         break;
     default: break;
     }
+    const std::string effectiveActorStd = effectiveActor.toStdString();
     switch (command.kind) {
     case Kind::Play: player->play(); break;
     case Kind::Pause: player->pause(); break;
@@ -607,7 +612,7 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
         if (!command.tracks.isEmpty()) {
             auto tracks = command.tracks;
             core.hydrateExtensionTracks(tracks);
-            player->appendAndPlay(tracks.first(), effectiveActor);
+            player->appendAndPlay(tracks.first(), effectiveActorStd);
             core.scheduleExtensionQueueBackfill();
         }
         break;
@@ -615,29 +620,30 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
     case Kind::AppendTracks: {
         auto tracks = command.tracks;
         core.hydrateExtensionTracks(tracks);
-        if (command.kind == Kind::PlayTracksNext) player->playTracksNext(tracks, effectiveActor);
-        else player->appendTracks(tracks, effectiveActor);
+        std::vector<Track> trackVec(tracks.begin(), tracks.end());
+        if (command.kind == Kind::PlayTracksNext) player->playTracksNext(trackVec, effectiveActorStd);
+        else player->appendTracks(trackVec, effectiveActorStd);
         core.scheduleExtensionQueueBackfill();
         break;
     }
     case Kind::InjectTracks: {
         auto tracks = command.tracks;
         core.hydrateExtensionTracks(tracks);
-        player->injectTracks(tracks);
+        player->injectTracks(std::vector<Track>(tracks.begin(), tracks.end()));
         core.scheduleExtensionQueueBackfill();
         break;
     }
     case Kind::InsertTracksAt: {
         auto tracks = command.tracks;
         core.hydrateExtensionTracks(tracks);
-        player->insertTracksAt(command.destination, tracks, effectiveActor);
+        player->insertTracksAt(command.destination, std::vector<Track>(tracks.begin(), tracks.end()), effectiveActorStd);
         core.scheduleExtensionQueueBackfill();
         break;
     }
-    case Kind::MoveRows: player->moveRows(rows, resolvedMoveDestination, effectiveActor); break;
-    case Kind::RemoveRows: core.recordUserQueueRemovals(rows); player->removeRows(rows, effectiveActor); break;
+    case Kind::MoveRows: player->moveRows(std::vector<int>(rows.begin(), rows.end()), resolvedMoveDestination, effectiveActorStd); break;
+    case Kind::RemoveRows: core.recordUserQueueRemovals(rows); player->removeRows(std::vector<int>(rows.begin(), rows.end()), effectiveActorStd); break;
     case Kind::DeduplicateQueue: {
-        const int removed = player->deduplicateQueue(effectiveActor);
+        const int removed = player->deduplicateQueue(effectiveActorStd);
         core.notice(removed > 0
             ? (removed == 1 ? QStringLiteral("Removed 1 duplicate track from queue")
                             : QStringLiteral("Removed %1 duplicate tracks from queue").arg(removed))
@@ -647,8 +653,8 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
     case Kind::UndoQueueEdit:
     case Kind::RedoQueueEdit: {
         const auto outcome = command.kind == Kind::UndoQueueEdit
-            ? player->undoQueueEditForActor(effectiveActor, command.undoPolicy)
-            : player->redoQueueEditForActor(effectiveActor, command.undoPolicy);
+            ? player->undoQueueEditForActor(effectiveActorStd, command.undoPolicy)
+            : player->redoQueueEditForActor(effectiveActorStd, command.undoPolicy);
         if (outcome.status == PlayerCore::UndoStatus::Applied) {
             core.notice(command.kind == Kind::UndoQueueEdit
                 ? QStringLiteral("Undid queue edit")
@@ -659,8 +665,8 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
         }
         break;
     }
-    case Kind::ClearKeepingCurrent: player->clearKeepingCurrent(effectiveActor); break;
-    case Kind::ClearAll: player->clearAll(effectiveActor); break;
+    case Kind::ClearKeepingCurrent: player->clearKeepingCurrent(effectiveActorStd); break;
+    case Kind::ClearAll: player->clearAll(effectiveActorStd); break;
     case Kind::CollapsePlayNext: player->collapsePlayNext(); break;
     case Kind::ResetQueue:
     case Kind::ReplaceQueueAbsolute:
@@ -672,17 +678,17 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
             : (command.kind == Kind::ReplaceQueueAbsolute
                 ? PlayerCore::QueueResetIntent::IntentionalReplace
                 : command.resetIntent);
-        player->resetQueue(tracks, command.index, command.boundary, intent, effectiveActor, command.recordUndo);
+        player->resetQueue(std::vector<Track>(tracks.begin(), tracks.end()), command.index, command.boundary, intent, effectiveActorStd, command.recordUndo);
         core.scheduleExtensionQueueBackfill();
         break;
     }
     case Kind::ReplaceAndPlay: {
         auto tracks = command.tracks;
         core.hydrateExtensionTracks(tracks);
-        player->resetQueue(tracks, command.index, command.boundary,
+        player->resetQueue(std::vector<Track>(tracks.begin(), tracks.end()), command.index, command.boundary,
                            PlayerCore::QueueResetIntent::IntentionalReplace,
-                           effectiveActor, command.recordUndo);
-        if (command.index >= 0 && command.index < player->queue().size())
+                           effectiveActorStd, command.recordUndo);
+        if (command.index >= 0 && command.index < static_cast<int>(player->queue().size()))
             player->playAt(command.index, command.notifyScrobbler, command.startPaused,
                            command.explicitJump, command.userInitiated);
         core.scheduleExtensionQueueBackfill();
@@ -696,8 +702,8 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
         };
         if (!pre.expectedPlaylistRevision.has_value()) {
             result.status = Async::Status::Failed;
-            result.error = {QStringLiteral("missing-precondition"),
-                            QStringLiteral("Playlist diff write requires a playlist revision precondition")};
+            result.error = {"missing-precondition",
+                            "Playlist diff write requires a playlist revision precondition"};
             break;
         }
         const auto status = core.queueSession()->applyTracksToBackingPlaylistFenced(
@@ -705,20 +711,26 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
         if (status == QueueSession::PreconditionStatus::StaleQueue
             || status == QueueSession::PreconditionStatus::StalePlaylist) {
             result.status = Async::Status::Failed;
-            result.error = {QStringLiteral("stale-precondition"),
-                            QStringLiteral("Playlist or queue changed before the diff action was applied")};
+            result.error = {"stale-precondition",
+                            "Playlist or queue changed before the diff action was applied"};
         } else if (status != QueueSession::PreconditionStatus::Ok) {
             result.status = Async::Status::Failed;
-            result.error = {QStringLiteral("playlist_write_failed"),
-                            QStringLiteral("Unable to update the backing playlist")};
+            result.error = {"playlist_write_failed",
+                            "Unable to update the backing playlist"};
         }
         break;
     }
     case Kind::PresentTrack: if (!command.tracks.isEmpty()) player->presentTrack(command.tracks.first()); break;
-    case Kind::PatchTracks: player->patchTracksFromMetadata(command.tracks); break;
-    case Kind::MarkMissing: player->markTracksMissing(command.paths); break;
-    case Kind::UpdateRating: player->updateTrackRating(command.text, static_cast<int>(command.number), command.flag, true, command.subject, command.ownerKey); break;
-    case Kind::ApplyRatingSync: player->applyRatingSync(command.text, static_cast<int>(command.number)); break;
+    case Kind::PatchTracks: player->patchTracksFromMetadata(std::vector<Track>(command.tracks.begin(), command.tracks.end())); break;
+    case Kind::MarkMissing: {
+        std::vector<std::string> pathVec;
+        pathVec.reserve(static_cast<std::size_t>(command.paths.size()));
+        for (const auto &p : command.paths) pathVec.push_back(p.toStdString());
+        player->markTracksMissing(pathVec);
+        break;
+    }
+    case Kind::UpdateRating: player->updateTrackRating(command.text.toStdString(), static_cast<int>(command.number), command.flag, true, command.subject.toStdString(), command.ownerKey); break;
+    case Kind::ApplyRatingSync: player->applyRatingSync(command.text.toStdString(), static_cast<int>(command.number)); break;
     case Kind::PrepareNext: player->prepareNext(); break;
     case Kind::ArmStopAfterMinutes: player->armStopAfterMinutes(static_cast<int>(command.number)); break;
     case Kind::ArmStopAfterDuration: player->armStopAfterDuration(std::chrono::milliseconds(command.number)); break;
@@ -729,7 +741,7 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
         const auto promptReply = output->resolveDsdTakeover(static_cast<quint64>(command.number), command.flag, tier);
         if (promptReply.status != muzaiten::PromptReplyStatus::Accepted) {
             result.status = Async::Status::Failed;
-            result.error = {QString::fromStdString(promptReply.errorCode), QString::fromStdString(promptReply.errorMessage)};
+            result.error = {promptReply.errorCode, promptReply.errorMessage};
         }
         break;
     }
@@ -739,7 +751,7 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
     case Kind::StartRadio:
         if (!core.startRadio(command.paths)) {
             result.status = Async::Status::Failed;
-            result.error = {QStringLiteral("radio_unavailable"), QStringLiteral("Start Radio: these tracks are unavailable in the library")};
+            result.error = {"radio_unavailable", "Start Radio: these tracks are unavailable in the library"};
         }
         break;
     case Kind::StartArtistRadio:
@@ -755,9 +767,9 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
         }, .stillAccepted = {}, .commitAcceptance = {}});
         if (started != AppCore::TasteRadioStart::Started) {
             result.status = Async::Status::Failed;
-            result.error = {QStringLiteral("taste_radio_unavailable"), started == AppCore::TasteRadioStart::TooLarge
-                ? QStringLiteral("Taste radio: this seed exceeds 64 KiB once your genre aliases are applied")
-                : QStringLiteral("Taste radio: seed or candidate pool is unavailable")};
+            result.error = {"taste_radio_unavailable", started == AppCore::TasteRadioStart::TooLarge
+                ? "Taste radio: this seed exceeds 64 KiB once your genre aliases are applied"
+                : "Taste radio: seed or candidate pool is unavailable"};
         }
         break;
     }
@@ -781,9 +793,9 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
     case Kind::Quit: core.quit(); break;
     }
     if (result.status == Async::Status::Failed) {
-        if (result.error.code.isEmpty())
-            result.error = {QStringLiteral("command_refused"), QStringLiteral("The requested action is unavailable")};
-        core.notice(result.error.message, 5000);
+        if (result.error.code.empty())
+            result.error = {"command_refused", "The requested action is unavailable"};
+        core.notice(QString::fromStdString(result.error.message), 5000);
     }
     publisher.publish();
     const Async::Revision watermark = publisher.revision();
@@ -929,7 +941,7 @@ CommandAdmission RuntimeHost::admitCommand(Async::RequestId request, CoreCommand
         ? command.envelope.commandId
         : request;
     const QString effectiveActor = command.envelope.actorId.isEmpty()
-        ? PlayerCore::defaultActorId()
+        ? QString::fromStdString(PlayerCore::defaultActorId())
         : command.envelope.actorId;
     quint64 hostIncarnation = 1;
     {
@@ -939,14 +951,14 @@ CommandAdmission RuntimeHost::admitCommand(Async::RequestId request, CoreCommand
 
     if (m_stopping || m_runtimeLoop == nullptr) {
         return {CommandAdmission::Status::Refused, request, effectiveCommandId, 0, hostIncarnation,
-                effectiveActor, {}, {QStringLiteral("runtime_unavailable"), QStringLiteral("Runtime is unavailable")}, false};
+                effectiveActor, {}, {"runtime_unavailable", "Runtime is unavailable"}, false};
     }
 
     const auto hostAlive = m_alive.token();
     if (m_mode == Mode::Inline && m_runtimeTid == std::this_thread::get_id()) {
         if (m_state->stopping || m_state->waitingForCatalogue || !m_state->core || !m_state->publisher) {
             return {CommandAdmission::Status::Refused, request, effectiveCommandId, 0, hostIncarnation,
-                    effectiveActor, {}, {QStringLiteral("runtime_unavailable"), QStringLiteral("Runtime is unavailable")}, false};
+                    effectiveActor, {}, {"runtime_unavailable", "Runtime is unavailable"}, false};
         }
         const Async::Revision atEpoch = m_state->publisher->revision();
         ExecutionOutcome outcome;
@@ -954,7 +966,7 @@ CommandAdmission RuntimeHost::admitCommand(Async::RequestId request, CoreCommand
             outcome = executeCommandWithMilestones(*m_state->core, *m_state->publisher, *m_state, request, command);
         } catch (...) {
             CommandReply failed{request, m_state->publisher->queueRevision(), Async::Status::Failed,
-                                {QStringLiteral("command_failed"), QStringLiteral("The runtime command failed")},
+                                {"command_failed", "The runtime command failed"},
                                 false, hostIncarnation, effectiveActor};
             deliverCommand(m_hostLoop, this, hostAlive, failed);
             return {CommandAdmission::Status::Refused, request, effectiveCommandId, atEpoch, hostIncarnation,
@@ -1009,8 +1021,8 @@ CommandAdmission RuntimeHost::admitCommand(Async::RequestId request, CoreCommand
             return {CommandAdmission::Status::Refused, request, effectiveCommandId,
                     m_state->latestSnapshotRevision.load(std::memory_order_acquire), hostIncarnation,
                     effectiveActor, {},
-                    {QStringLiteral("unauthorized-tier"),
-                     QStringLiteral("Client access tier is not authorized for this command")},
+                    {"unauthorized-tier",
+                     "Client access tier is not authorized for this command"},
                     false};
         }
     }
@@ -1027,24 +1039,24 @@ CommandAdmission RuntimeHost::admitCommand(Async::RequestId request, CoreCommand
         return {CommandAdmission::Status::Refused, request, effectiveCommandId,
                 m_state->latestSnapshotRevision.load(std::memory_order_acquire), hostIncarnation,
                 effectiveActor, {},
-                {QStringLiteral("wrong-generation"),
-                 QStringLiteral("Command store generation does not match the running instance")},
+                {"wrong-generation",
+                 "Command store generation does not match the running instance"},
                 false};
     }
     if (command.envelope.incarnation != 0 && command.envelope.incarnation != hostIncarnation) {
         return {CommandAdmission::Status::Refused, request, effectiveCommandId,
                 m_state->latestSnapshotRevision.load(std::memory_order_acquire), hostIncarnation,
                 effectiveActor, {},
-                {QStringLiteral("resync-required"),
-                 QStringLiteral("Runtime incarnation changed; client must resync")},
+                {"resync-required",
+                 "Runtime incarnation changed; client must resync"},
                 false};
     }
     if (command.envelope.notAfterMs.has_value() && m_state->nowMs() > *command.envelope.notAfterMs) {
         return {CommandAdmission::Status::Refused, request, effectiveCommandId,
                 m_state->latestSnapshotRevision.load(std::memory_order_acquire), hostIncarnation,
                 effectiveActor, {},
-                {QStringLiteral("command-expired"),
-                 QStringLiteral("Command arrived after its freshness deadline")},
+                {"command-expired",
+                 "Command arrived after its freshness deadline"},
                 false};
     }
     const Async::Revision atEpoch = m_state->latestSnapshotRevision.load(std::memory_order_acquire);
@@ -1149,7 +1161,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                 }));
             state->nativeConns.push_back(core.player()->playInstanceChanged.connectScoped(
                 runtimeAlive,
-                [runtimeLoop, runtimeAlive, state](const muzaiten::PlayInstanceId &playInstanceId, muzaiten::PlayInstanceState piState, const QString &) {
+                [runtimeLoop, runtimeAlive, state](const muzaiten::PlayInstanceId &playInstanceId, muzaiten::PlayInstanceState piState, const std::string &) {
                     if (playInstanceId.empty()) return;
                     const QString qId = QString::fromStdString(playInstanceId);
                     if (piState == muzaiten::PlayInstanceState::None) {
@@ -1184,7 +1196,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                 }));
             state->nativeConns.push_back(core.player()->playInstanceDurable.connectScoped(
                 runtimeAlive,
-                [hostLoop, receiver, hostAlive, state](const muzaiten::PlayInstanceId &playInstanceId, const QString &sessionId) {
+                [hostLoop, receiver, hostAlive, state](const muzaiten::PlayInstanceId &playInstanceId, const std::string &sessionId) {
                     auto it = state->trackedPlayInstances.find(QString::fromStdString(playInstanceId));
                     if (it == state->trackedPlayInstances.end() || it->terminalEmitted || it->durableEmitted) return;
                     it->durableEmitted = true;
@@ -1198,7 +1210,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                         playInstanceId,
                         {},
                         0,
-                        sessionId,
+                        QString::fromStdString(sessionId),
                         {},
                     };
                     if (state->inExecuteCommand) {
@@ -1278,7 +1290,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
             state->nativeConns.push_back(core.player()->playInstanceFailed.connectScoped(
                 runtimeAlive,
                 [hostLoop, receiver, hostAlive, state](const muzaiten::PlayInstanceId &playInstanceId,
-                                                       const QString &errorCode, const QString &errorMessage) {
+                                                       const std::string &errorCode, const std::string &errorMessage) {
                     auto it = state->trackedPlayInstances.find(QString::fromStdString(playInstanceId));
                     if (it == state->trackedPlayInstances.end() || it->terminalEmitted) return;
                     it->terminalEmitted = true;
@@ -1330,19 +1342,34 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
             forward(core.lastFmAuthenticationFailed, &RuntimeHost::lastFmAuthenticationFailed);
             forward(core.scrobbleCredentialsChanged, &RuntimeHost::scrobbleCredentialsChanged);
             forward(core.scrobbleRemovalChanged, &RuntimeHost::scrobbleRemovalChanged);
-            forward(core.listenBrainzHub()->tokenValidated, &RuntimeHost::scrobbleTokenValidated);
-            forward(core.listenBrainzHub()->backlogProcessed, &RuntimeHost::scrobbleBacklogProcessed);
-            forward(core.listenBrainzHub()->submissionFailed, &RuntimeHost::scrobbleSubmissionFailed);
+            state->nativeConns.push_back(core.listenBrainzHub()->tokenValidated.connectScoped(
+                runtimeAlive, [receiver, postHost](const std::string &dest, std::uint64_t id, ScrobbleTestResult res) {
+                    postHost([receiver, dest = QString::fromStdString(dest), id, res = std::move(res)]() mutable {
+                        receiver->scrobbleTokenValidated(dest, id, std::move(res));
+                    });
+                }));
+            state->nativeConns.push_back(core.listenBrainzHub()->backlogProcessed.connectScoped(
+                runtimeAlive, [receiver, postHost](const std::string &dest, int sent, int skipped, int remaining) {
+                    postHost([receiver, dest = QString::fromStdString(dest), sent, skipped, remaining] {
+                        receiver->scrobbleBacklogProcessed(dest, sent, skipped, remaining);
+                    });
+                }));
+            state->nativeConns.push_back(core.listenBrainzHub()->submissionFailed.connectScoped(
+                runtimeAlive, [receiver, postHost](const std::string &dest, const std::string &msg) {
+                    postHost([receiver, dest = QString::fromStdString(dest), msg = QString::fromStdString(msg)] {
+                        receiver->scrobbleSubmissionFailed(dest, msg);
+                    });
+                }));
             state->nativeConns.push_back(core.lastFmScrobbler()->backlogProcessed.connectScoped(
                 runtimeAlive, [receiver, postHost](int sent, int skipped, int remaining) {
                     postHost([receiver, sent, skipped, remaining] {
-                        receiver->scrobbleBacklogProcessed(ScrobbleDestinationConfig::lastFmId(), sent, skipped, remaining);
+                        receiver->scrobbleBacklogProcessed(QString::fromStdString(ScrobbleDestinationConfig::lastFmId()), sent, skipped, remaining);
                     });
                 }));
             state->nativeConns.push_back(core.lastFmScrobbler()->submissionFailed.connectScoped(
-                runtimeAlive, [receiver, postHost](const QString &message) {
-                    postHost([receiver, message] {
-                        receiver->scrobbleSubmissionFailed(ScrobbleDestinationConfig::lastFmId(), message);
+                runtimeAlive, [receiver, postHost](const std::string &message) {
+                    postHost([receiver, message = QString::fromStdString(message)] {
+                        receiver->scrobbleSubmissionFailed(QString::fromStdString(ScrobbleDestinationConfig::lastFmId()), message);
                     });
                 }));
             forward(core.extensionHost()->extensionsChanged, &RuntimeHost::extensionsChanged);
@@ -1383,8 +1410,8 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                     });
                 }));
             state->nativeConns.push_back(core.player()->trackStartSkipped.connectScoped(
-                runtimeAlive, [receiver, postHost](const Track &track, const QString &reason, QString code) {
-                    postHost([receiver, track, reason, code = std::move(code)] {
+                runtimeAlive, [receiver, postHost](const Track &track, const std::string &reason, std::string code) {
+                    postHost([receiver, track, reason = QString::fromStdString(reason), code = QString::fromStdString(code)] {
                         receiver->playerEvent(QStringLiteral("skipped"), track, reason, code);
                     });
                 }));
@@ -1585,7 +1612,7 @@ void RuntimeHost::enqueue(Async::RequestId request, CoreCommand command)
     const auto state = m_state;
     if (m_stopping || m_runtimeLoop == nullptr) {
         deliverCommand(hostLoop, this, hostAlive, {request, 0, Async::Status::Canceled,
-            {QStringLiteral("runtime_unavailable"), QStringLiteral("Runtime is unavailable")}});
+            {"runtime_unavailable", "Runtime is unavailable"}});
         return;
     }
     auto *receiver = this;
@@ -1593,7 +1620,7 @@ void RuntimeHost::enqueue(Async::RequestId request, CoreCommand command)
         [state, hostLoop, hostAlive, receiver, request, command = std::move(command)] {
             if (state->stopping || state->waitingForCatalogue || !state->core || !state->publisher) {
                 deliverCommand(hostLoop, receiver, hostAlive, {request, 0, Async::Status::Canceled,
-                    {QStringLiteral("runtime_unavailable"), QStringLiteral("Runtime is unavailable")}});
+                    {"runtime_unavailable", "Runtime is unavailable"}});
                 return;
             }
             try {
@@ -1636,7 +1663,7 @@ void RuntimeHost::enqueue(Async::RequestId request, CoreCommand command)
                 }
             } catch (...) {
                 deliverCommand(hostLoop, receiver, hostAlive, {request, state->publisher->queueRevision(), Async::Status::Failed,
-                    {QStringLiteral("command_failed"), QStringLiteral("The runtime command failed")}});
+                    {"command_failed", "The runtime command failed"}});
             }
         });
 }
@@ -1691,14 +1718,14 @@ void RuntimeHost::enqueueWork(Async::RequestId request, muzaiten::native::AliveT
     };
     if (m_stopping || m_runtimeLoop == nullptr) {
         finish({request, 0, Async::Status::Canceled, {},
-            {QStringLiteral("runtime_unavailable"), QStringLiteral("Runtime is unavailable")}});
+            {"runtime_unavailable", "Runtime is unavailable"}});
         return;
     }
     muzaiten::native::postGuarded(*m_runtimeLoop, state->runtimeAlive.token(),
         [state, request, work = std::move(work), finish] {
             if (state->stopping || state->waitingForCatalogue || !state->core || !state->publisher) {
                 finish({request, 0, Async::Status::Canceled, {},
-                    {QStringLiteral("runtime_unavailable"), QStringLiteral("Runtime is unavailable")}});
+                    {"runtime_unavailable", "Runtime is unavailable"}});
                 return;
             }
             Async::Result<muzaiten::native::Json> result;
@@ -1709,7 +1736,7 @@ void RuntimeHost::enqueueWork(Async::RequestId request, muzaiten::native::AliveT
                 result.status = Async::Status::Ok;
                 state->publisher->publish();
             } catch (...) {
-                result.error = {QStringLiteral("request_failed"), QStringLiteral("The runtime request failed")};
+                result.error = {"request_failed", "The runtime request failed"};
             }
             finish(std::move(result));
         });
@@ -1732,7 +1759,7 @@ void RuntimeHost::enqueueReadPair(
     };
     if (m_stopping || m_runtimeLoop == nullptr) {
         finish({0, 0, Async::Status::Canceled, std::nullopt,
-                {QStringLiteral("runtime_unavailable"), QStringLiteral("Runtime is unavailable"),
+                {"runtime_unavailable", "Runtime is unavailable",
                  Async::ErrorKind::Cancelled}});
         return;
     }
@@ -1741,7 +1768,7 @@ void RuntimeHost::enqueueReadPair(
         [state, scan = std::move(scan), finish]() mutable {
             if (state->stopping || state->waitingForCatalogue || !state->core || !state->core->m_catalogueOwner) {
                 finish({0, 0, Async::Status::Failed, std::nullopt,
-                        {QStringLiteral("catalogue_unavailable"), QStringLiteral("Domain coordinator is unavailable"),
+                        {"catalogue_unavailable", "Domain coordinator is unavailable",
                          Async::ErrorKind::None}});
                 return;
             }
@@ -1761,9 +1788,8 @@ void RuntimeHost::enqueueReadPair(
                                 cut.error().code == CoreErrorCode::Cancelled ? Async::Status::Canceled
                                                                              : Async::Status::Failed,
                                 std::nullopt,
-                                {cut.error().code == CoreErrorCode::Busy ? QStringLiteral("busy")
-                                                                         : QStringLiteral("read_pair_failed"),
-                                 QString::fromStdString(cut.error().detail), kind}});
+                                {cut.error().code == CoreErrorCode::Busy ? "busy" : "read_pair_failed",
+                                 cut.error().detail, kind}});
                     }
                 });
             if (!admitted) {
@@ -1771,9 +1797,8 @@ void RuntimeHost::enqueueReadPair(
                     ? Async::ErrorKind::Busy
                     : Async::ErrorKind::None;
                 finish({0, 0, Async::Status::Failed, std::nullopt,
-                        {admitted.error().code == CoreErrorCode::Busy ? QStringLiteral("busy")
-                                                                      : QStringLiteral("read_pair_refused"),
-                         QString::fromStdString(admitted.error().detail), kind}});
+                        {admitted.error().code == CoreErrorCode::Busy ? "busy" : "read_pair_refused",
+                         admitted.error().detail, kind}});
             }
         });
 }
