@@ -33,8 +33,8 @@ public:
         ready = true;
         return true;
     }
-    bool run(LibraryWriter::StoreMask stores, const std::function<bool(LibraryWriter::Stores &, QString &)> &batch,
-             QString &error)
+    bool run(LibraryWriter::StoreMask stores, const std::function<bool(LibraryWriter::Stores &, std::string &)> &batch,
+             std::string &error)
     {
         const bool writesLibrary = stores.testFlag(LibraryWriter::Store::Library);
         const bool writesPlaylists = stores.testFlag(LibraryWriter::Store::Playlists);
@@ -42,18 +42,18 @@ public:
         if (writesHistory && paths.history.isEmpty())
             throw AsyncStoreRejection("Legacy history store is unavailable");
         if (writesPlaylists && paths.playlists.isEmpty()) {
-            error = QStringLiteral("Legacy playlist store is unavailable");
+            error = "Legacy playlist store is unavailable";
             return false;
         }
         const bool writesDelivery = stores.testFlag(LibraryWriter::Store::ScrobbleDelivery);
         if (writesDelivery && !delivery) {
             if (paths.delivery.isEmpty()) {
-                error = QStringLiteral("Scrobble delivery store is unavailable");
+                error = "Scrobble delivery store is unavailable";
                 return false;
             }
             auto selected = std::make_unique<ScrobbleDeliveryStore>(paths.delivery);
             if (!selected->isOpen()) {
-                error = QString::fromStdString(selected->lastError());
+                error = selected->lastError();
                 return false;
             }
             delivery = std::move(selected);
@@ -68,21 +68,21 @@ public:
             if (writesLibrary) library.rollbackTransaction();
         };
         if (writesLibrary && !library.beginImmediateTransaction()) {
-            error = QString::fromStdString(library.lastError());
+            error = library.lastError();
             return false;
         }
         if (writesPlaylists && !playlists.beginBatch()) {
-            error = QString::fromStdString(playlists.lastError());
+            error = playlists.lastError();
             rollback();
             return false;
         }
         if (writesHistory && !history.beginBatch()) {
-            error = QString::fromStdString(history.lastError());
+            error = history.lastError();
             rollback();
             return false;
         }
         if (writesDelivery && !delivery->beginBatch()) {
-            error = QString::fromStdString(delivery->lastError());
+            error = delivery->lastError();
             rollback();
             return false;
         }
@@ -93,7 +93,7 @@ public:
             LibraryWriter::Stores written{library, playlists, history, delivery.get()};
             accepted = batch(written, error);
             if (!nativeFailures.error().empty()) {
-                error = QString::fromStdString(nativeFailures.error());
+                error = nativeFailures.error();
                 accepted = false;
                 sqlFault = true;
             }
@@ -102,30 +102,30 @@ public:
             throw;
         }
         if (!accepted) {
-            if (error.isEmpty()) error = QStringLiteral("Storage batch was rejected");
+            if (error.empty()) error = "Storage batch was rejected";
             rollback();
             if (!sqlFault) {
-                throw AsyncStoreRejection(Async::classifyStorageMessage(error.toStdString(), "library_write"));
+                throw AsyncStoreRejection(Async::classifyStorageMessage(error, "library_write"));
             }
             return false;
         }
         if (writesHistory && !history.commitBatch()) {
-            error = QString::fromStdString(history.lastError());
+            error = history.lastError();
             rollback();
             return false;
         }
         if (writesPlaylists && !playlists.commitBatch()) {
-            error = QString::fromStdString(playlists.lastError());
+            error = playlists.lastError();
             rollback();
             return false;
         }
         if (writesDelivery && !delivery->commitBatch()) {
-            error = QString::fromStdString(delivery->lastError());
+            error = delivery->lastError();
             rollback();
             return false;
         }
         if (writesLibrary && !library.commitTransaction()) {
-            error = QString::fromStdString(library.lastError());
+            error = library.lastError();
             rollback();
             return false;
         }
@@ -158,15 +158,15 @@ LibraryWriter::~LibraryWriter()
 }
 
 Async::RequestId LibraryWriter::write(muzaiten::native::AliveToken context, Async::Revision revision, StoreMask stores,
-    std::function<bool(Stores &, QString &)> batch, std::function<void(Async::Result<bool>)> done)
+    std::function<bool(Stores &, std::string &)> batch, std::function<void(Async::Result<bool>)> done)
 {
     const auto recipient = !context.isEmpty() ? context : m_alive.token();
     return m_impl->workers.submit(std::move(context), revision, [stores, batch = std::move(batch)](WriteStores &writes) {
-        QString error;
+        std::string error;
         if (!writes.run(stores, batch, error))
-            throw AsyncStoreFault(Async::classifyStorageMessage(error.toStdString(), "library_write"));
+            throw AsyncStoreFault(Async::classifyStorageMessage(error, "library_write"));
     }, [this, recipient, done = std::move(done)](Async::RequestId id, Async::Revision rev, Async::Status status, Async::Error error) mutable {
-        if (status == Async::Status::Failed) writeFailed(id, QString::fromStdString(error.message));
+        if (status == Async::Status::Failed) writeFailed(id, error.message);
         if (status == Async::Status::Ok) committed(id, rev);
         if (!recipient.alive() || !done) return;
         Async::Result<bool> result;
@@ -180,21 +180,19 @@ Async::RequestId LibraryWriter::write(muzaiten::native::AliveToken context, Asyn
 }
 
 Async::RequestId LibraryWriter::appendPlaylistItems(muzaiten::native::AliveToken context, Async::Revision revision,
-    qint64 playlistId, QVector<PlaylistItem> items,
-    std::function<void(Async::Result<QVector<qint64>>)> done)
+    std::int64_t playlistId, std::vector<PlaylistItem> items,
+    std::function<void(Async::Result<std::vector<std::int64_t>>)> done)
 {
-    auto ids = std::make_shared<QVector<qint64>>();
+    auto ids = std::make_shared<std::vector<std::int64_t>>();
     return write(std::move(context), revision, Store::Playlists,
-        [playlistId, items = std::move(items), ids](Stores &stores, QString &error) {
-            const std::vector<PlaylistItem> stdItems(items.begin(), items.end());
-            const auto appended = stores.playlists.appendItems(playlistId, stdItems);
-            *ids = QVector<qint64>(appended.begin(), appended.end());
+        [playlistId, items = std::move(items), ids](Stores &stores, std::string &error) {
+            *ids = stores.playlists.appendItems(playlistId, items);
             if (ids->size() == items.size()) return true;
-            error = QString::fromStdString(stores.playlists.lastError());
+            error = stores.playlists.lastError();
             return false;
         }, [ids, done = std::move(done)](Async::Result<bool> result) mutable {
             if (!done) return;
-            Async::Result<QVector<qint64>> reply;
+            Async::Result<std::vector<std::int64_t>> reply;
             reply.request = result.request;
             reply.revision = result.revision;
             reply.status = result.status;

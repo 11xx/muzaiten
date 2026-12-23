@@ -1,8 +1,17 @@
 #include "cli/IdentityCli.h"
+#include <cassert>
+#include <charconv>
+#include <cstdlib>
+#include <format>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #include "app/AppPaths.h"
 #include "app/StoreGeneration.h"
-#include "runtime/JsonQt.h"
+#include "native/Json.h"
+#include "native/Utf8.h"
 #include "core/ScanReadWitness.h"
 #include "domain/CoreSchema.h"
 #include "domain/CoreStore.h"
@@ -38,11 +47,11 @@ std::int64_t nowEpochMs()
         std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
-std::string absoluteNormalizedPath(const QString &input)
+std::string absoluteNormalizedPath(const std::string &input)
 {
-    if (input.isEmpty()) return {};
+    if (input.empty()) return {};
     std::error_code ec;
-    auto abs = std::filesystem::absolute(std::filesystem::path(input.toStdString()), ec).lexically_normal();
+    auto abs = std::filesystem::absolute(std::filesystem::path(input), ec).lexically_normal();
     std::string out = abs.string();
     while (out.size() > 1 && out.back() == '/') out.pop_back();
     return out;
@@ -52,18 +61,18 @@ using namespace muzaiten::domain;
 using namespace muzaiten::features;
 using namespace muzaiten::musicdata;
 using muzaiten::native::Json;
-namespace jsonqt = muzaiten::jsonqt;
+namespace nj = muzaiten::native;
 
-int printError(const QString &message, bool json)
+int printError(const std::string &message, bool json)
 {
     if (json) {
         const Json payload{
             {"ok", false},
-            {"error", jsonqt::jstr(message)},
+            {"error", message},
         };
         std::printf("%s\n", muzaiten::native::dumpJsonSafe(payload).c_str());
     } else {
-        std::fprintf(stderr, "muzaiten: %s\n", qPrintable(message));
+        std::fprintf(stderr, "muzaiten: %s\n", (message).c_str());
     }
     return 1;
 }
@@ -81,37 +90,37 @@ std::optional<ScanReadWitness> readNoSymlinkWitness(const std::string &nativePat
     return witness;
 }
 
-int runFingerprint(QStringList arguments, bool json)
+int runFingerprint(std::vector<std::string> arguments, bool json)
 {
     std::optional<std::string> fileFilter;
     std::optional<std::string> pathFilter;
-    QString featuresPath;
+    std::string featuresPath;
     bool all = false;
     bool force = false;
 
-    for (qsizetype i = 0; i < arguments.size(); ++i) {
-        const QString &arg = arguments[i];
-        if (arg == QLatin1String("--all")) {
+    for (std::size_t i = 0; i < arguments.size(); ++i) {
+        const std::string &arg = arguments[i];
+        if (arg == "--all") {
             all = true;
-        } else if (arg == QLatin1String("--force")) {
+        } else if (arg == "--force") {
             force = true;
-        } else if (arg == QLatin1String("--file")) {
+        } else if (arg == "--file") {
             if (i + 1 >= arguments.size()) {
-                return printError(QStringLiteral("--file requires a file ID"), json);
+                return printError("--file requires a file ID", json);
             }
-            fileFilter = arguments[++i].toStdString();
-        } else if (arg == QLatin1String("--path")) {
+            fileFilter = arguments[++i];
+        } else if (arg == "--path") {
             if (i + 1 >= arguments.size()) {
-                return printError(QStringLiteral("--path requires a filesystem path"), json);
+                return printError("--path requires a filesystem path", json);
             }
             pathFilter = absoluteNormalizedPath(arguments[++i]);
-        } else if (arg == QLatin1String("--features-db")) {
+        } else if (arg == "--features-db") {
             if (i + 1 >= arguments.size()) {
-                return printError(QStringLiteral("--features-db requires a database path"), json);
+                return printError("--features-db requires a database path", json);
             }
-            featuresPath = QString::fromStdString(absoluteNormalizedPath(arguments[++i]));
+            featuresPath = absoluteNormalizedPath(arguments[++i]);
         } else {
-            return printError(QStringLiteral("Unknown identity fingerprint option: %1").arg(arg), json);
+            return printError(std::format("Unknown identity fingerprint option: {}", arg), json);
         }
     }
 
@@ -120,29 +129,29 @@ int runFingerprint(QStringList arguments, bool json)
     if (selectors == 0) {
         all = true;
     } else if (selectors > 1) {
-        return printError(QStringLiteral("Specify only one of --all, --file, or --path"), json);
+        return printError("Specify only one of --all, --file, or --path", json);
     }
 
     const auto generation = StoreGeneration::process();
     const auto selected = generation.selectedHistory();
     if (!selected) {
-        return printError(QStringLiteral("Select an isolated Core library to fingerprint files"), json);
+        return printError("Select an isolated Core library to fingerprint files", json);
     }
-    if (featuresPath.isEmpty()) {
-        featuresPath = QString::fromStdString(generation.features(false));
+    if (featuresPath.empty()) {
+        featuresPath = generation.features(false);
     }
 
     std::vector<CoreStore::LocalChromaprintCandidate> candidates;
     {
         const auto store = CoreStore::open(selected->corePath());
         if (!store) {
-            return printError(QString::fromStdString(store.error().detail), json);
+            return printError(store.error().detail, json);
         }
         auto listed = store->localFilesForFingerprinting(
             fileFilter ? std::optional<std::string_view>(*fileFilter) : std::nullopt,
             pathFilter ? std::optional<std::string_view>(*pathFilter) : std::nullopt);
         if (!listed) {
-            return printError(QString::fromStdString(listed.error().detail), json);
+            return printError(listed.error().detail, json);
         }
         candidates = std::move(*listed);
     }
@@ -188,7 +197,7 @@ int runFingerprint(QStringList arguments, bool json)
         }
 
         std::optional<ChromaprintResult> fp = readFromFeaturesStore(
-            featuresPath.toStdString(),
+            featuresPath,
             candidate.nativePath,
             witness->signature.mtimeSeconds,
             witness->signature.size);
@@ -220,14 +229,14 @@ int runFingerprint(QStringList arguments, bool json)
         work.push_back(PendingSubmission{candidate, std::move(cmd), fp->fromFeaturesStore});
     }
 
-    QString coordinatorError;
+    std::string coordinatorError;
     if (!work.empty()) {
         muzaiten::native::EventLoop loop;
         muzaiten::native::EventLoopScope loopScope(&loop);
         std::size_t nextIndex = 0;
         DomainCoordinator owner(*selected, DomainOpen::ExistingPair, [&](CoreResult<void> opened) {
             if (!opened) {
-                coordinatorError = QString::fromStdString(opened.error().detail);
+                coordinatorError = opened.error().detail;
                 owner.close([&] { loop.quit(); });
                 return;
             }
@@ -290,7 +299,7 @@ int runFingerprint(QStringList arguments, bool json)
         loop.run();
     }
 
-    if (!coordinatorError.isEmpty()) {
+    if (!coordinatorError.empty()) {
         return printError(coordinatorError, json);
     }
 
@@ -316,35 +325,35 @@ int runFingerprint(QStringList arguments, bool json)
     return ok ? 0 : 1;
 }
 
-int runMatch(QStringList arguments, bool json)
+int runMatch(std::vector<std::string> arguments, bool json)
 {
     std::optional<std::string> fileFilter;
     bool all = false;
     bool allowAutoLink = true;
 
-    for (qsizetype i = 0; i < arguments.size(); ++i) {
-        const QString &arg = arguments[i];
-        if (arg == QLatin1String("--all")) {
+    for (std::size_t i = 0; i < arguments.size(); ++i) {
+        const std::string &arg = arguments[i];
+        if (arg == "--all") {
             all = true;
-        } else if (arg == QLatin1String("--no-auto-link")) {
+        } else if (arg == "--no-auto-link") {
             allowAutoLink = false;
-        } else if (arg == QLatin1String("--file")) {
+        } else if (arg == "--file") {
             if (i + 1 >= arguments.size()) {
-                return printError(QStringLiteral("--file requires a file ID"), json);
+                return printError("--file requires a file ID", json);
             }
-            fileFilter = arguments[++i].toStdString();
+            fileFilter = arguments[++i];
         } else {
-            return printError(QStringLiteral("Unknown identity match option: %1").arg(arg), json);
+            return printError(std::format("Unknown identity match option: {}", arg), json);
         }
     }
     if (all && fileFilter) {
-        return printError(QStringLiteral("Specify only one of --all or --file"), json);
+        return printError("Specify only one of --all or --file", json);
     }
 
     const auto generation = StoreGeneration::process();
     const auto selected = generation.selectedHistory();
     if (!selected) {
-        return printError(QStringLiteral("Select an isolated Core library to match audio fingerprints"), json);
+        return printError("Select an isolated Core library to match audio fingerprints", json);
     }
 
     struct MatchProposal {
@@ -357,12 +366,12 @@ int runMatch(QStringList arguments, bool json)
     {
         const auto store = CoreStore::open(selected->corePath());
         if (!store) {
-            return printError(QString::fromStdString(store.error().detail), json);
+            return printError(store.error().detail, json);
         }
         auto indexed = store->indexedChromaprints(
             fileFilter ? std::optional<std::string_view>(*fileFilter) : std::nullopt);
         if (!indexed) {
-            return printError(QString::fromStdString(indexed.error().detail), json);
+            return printError(indexed.error().detail, json);
         }
 
         std::map<std::string, std::vector<std::uint32_t>> unpackedCache;
@@ -379,7 +388,7 @@ int runMatch(QStringList arguments, bool json)
         for (const auto &source : *indexed) {
             auto peers = store->chromaprintLshCandidates(source.fileId, 64);
             if (!peers) {
-                return printError(QString::fromStdString(peers.error().detail), json);
+                return printError(peers.error().detail, json);
             }
             for (const auto &peer : *peers) {
                 if (source.fileId == peer.fileId) continue;
@@ -416,7 +425,7 @@ int runMatch(QStringList arguments, bool json)
     int blocked = 0;
     int failed = 0;
     Json matchArray = Json::array();
-    QString coordinatorError;
+    std::string coordinatorError;
 
     if (!proposals.empty()) {
         muzaiten::native::EventLoop loop;
@@ -424,7 +433,7 @@ int runMatch(QStringList arguments, bool json)
         std::size_t nextIndex = 0;
         DomainCoordinator owner(*selected, DomainOpen::ExistingPair, [&](CoreResult<void> opened) {
             if (!opened) {
-                coordinatorError = QString::fromStdString(opened.error().detail);
+                coordinatorError = opened.error().detail;
                 owner.close([&] { loop.quit(); });
                 return;
             }
@@ -489,7 +498,7 @@ int runMatch(QStringList arguments, bool json)
         loop.run();
     }
 
-    if (!coordinatorError.isEmpty()) {
+    if (!coordinatorError.empty()) {
         return printError(coordinatorError, json);
     }
 
@@ -514,33 +523,33 @@ int runMatch(QStringList arguments, bool json)
     return ok ? 0 : 1;
 }
 
-int runListMatches(QStringList arguments, bool json)
+int runListMatches(std::vector<std::string> arguments, bool json)
 {
     std::optional<std::string> stateFilter;
-    for (qsizetype i = 0; i < arguments.size(); ++i) {
-        const QString &arg = arguments[i];
-        if (arg == QLatin1String("--state")) {
+    for (std::size_t i = 0; i < arguments.size(); ++i) {
+        const std::string &arg = arguments[i];
+        if (arg == "--state") {
             if (i + 1 >= arguments.size()) {
-                return printError(QStringLiteral("--state requires candidate, accepted, rejected, retracted, or all"), json);
+                return printError("--state requires candidate, accepted, rejected, retracted, or all", json);
             }
-            stateFilter = arguments[++i].toStdString();
+            stateFilter = arguments[++i];
         } else {
-            return printError(QStringLiteral("Unknown identity matches option: %1").arg(arg), json);
+            return printError(std::format("Unknown identity matches option: {}", arg), json);
         }
     }
     const auto generation = StoreGeneration::process();
     const auto selected = generation.selectedHistory();
     if (!selected) {
-        return printError(QStringLiteral("Select an isolated Core library to inspect audio matches"), json);
+        return printError("Select an isolated Core library to inspect audio matches", json);
     }
     const auto store = CoreStore::open(selected->corePath());
     if (!store) {
-        return printError(QString::fromStdString(store.error().detail), json);
+        return printError(store.error().detail, json);
     }
     const auto links = store->audioMatchLinks(
         stateFilter ? std::optional<std::string_view>(*stateFilter) : std::nullopt);
     if (!links) {
-        return printError(QString::fromStdString(links.error().detail), json);
+        return printError(links.error().detail, json);
     }
     Json array = Json::array();
     for (const auto &item : *links) {
@@ -575,50 +584,50 @@ int runListMatches(QStringList arguments, bool json)
     return 0;
 }
 
-int runResolve(ResolveAudioMatch::Decision decision, QStringList arguments, bool json)
+int runResolve(ResolveAudioMatch::Decision decision, std::vector<std::string> arguments, bool json)
 {
     if (arguments.size() != 2) {
-        return printError(QStringLiteral("Usage: muzaiten [--json] identity accept|reject|retract <REC_A> <REC_B>"), json);
+        return printError("Usage: muzaiten [--json] identity accept|reject|retract <REC_A> <REC_B>", json);
     }
     const auto generation = StoreGeneration::process();
     const auto selected = generation.selectedHistory();
     if (!selected) {
-        return printError(QStringLiteral("Select an isolated Core library to update audio match links"), json);
+        return printError("Select an isolated Core library to update audio match links", json);
     }
 
     ResolveAudioMatch cmd;
-    cmd.recordingA = arguments[0].toStdString();
-    cmd.recordingB = arguments[1].toStdString();
+    cmd.recordingA = arguments[0];
+    cmd.recordingB = arguments[1];
     cmd.decision = decision;
     cmd.at = std::max<std::int64_t>(0, nowEpochMs());
 
     muzaiten::native::EventLoop loop;
     muzaiten::native::EventLoopScope loopScope(&loop);
-    QString error;
+    std::string error;
     std::string linkId;
     DomainCoordinator owner(*selected, DomainOpen::ExistingPair, [&](CoreResult<void> opened) {
         if (!opened) {
-            error = QString::fromStdString(opened.error().detail);
+            error = opened.error().detail;
             owner.close([&] { loop.quit(); });
             return;
         }
         CoreCommand coreCmd{TypeId::mint("cmd").format(), std::move(cmd), std::nullopt};
         const auto req = owner.submit({}, std::move(coreCmd), [&](CoreResult<CoreCommandOutcome> res) {
             if (!res) {
-                error = QString::fromStdString(res.error().detail);
+                error = res.error().detail;
             } else if (!res->revisions.empty()) {
                 linkId = res->revisions.front();
             }
             owner.close([&] { loop.quit(); });
         });
         if (!req) {
-            error = QString::fromStdString(req.error().detail);
+            error = req.error().detail;
             owner.close([&] { loop.quit(); });
         }
     });
     loop.run();
 
-    if (!error.isEmpty()) {
+    if (!error.empty()) {
         return printError(error, json);
     }
     const char *stateName = decision == ResolveAudioMatch::Decision::Accept ? "accepted"
@@ -673,7 +682,7 @@ int exitCodeForCoreError(CoreErrorCode code)
 
 int printCoreError(const CoreError &error, bool json)
 {
-    const QString message = QString::fromStdString(error.detail);
+    const std::string message = error.detail;
     if (json) {
         const Json payload{
             {"ok", false},
@@ -682,33 +691,38 @@ int printCoreError(const CoreError &error, bool json)
         };
         std::printf("%s\n", muzaiten::native::dumpJsonSafe(payload).c_str());
     } else {
-        std::fprintf(stderr, "muzaiten: %s (%s)\n", qPrintable(message), coreErrorCodeName(error.code));
+        std::fprintf(stderr, "muzaiten: %s (%s)\n", (message).c_str(), coreErrorCodeName(error.code));
     }
     return exitCodeForCoreError(error.code);
 }
 
 std::vector<ExtensionConversionManifest> discoverConversionManifests(
-    const AppPaths::Profile &profile, const QStringList &explicitPaths)
+    const AppPaths::Profile &profile, const std::vector<std::string> &explicitPaths)
 {
-    QStringList dirs;
-    if (!explicitPaths.isEmpty()) {
-        for (const QString &entry : explicitPaths) {
-            for (const QString &part : entry.split(QLatin1Char(':'), Qt::SkipEmptyParts)) {
-                dirs.append(part);
+    std::vector<std::string> dirs;
+    if (!explicitPaths.empty()) {
+        for (const std::string &entry : explicitPaths) {
+            for (const std::string_view part : muzaiten::native::split(entry, ':', false)) {
+                dirs.emplace_back(part);
             }
         }
     } else {
-        const QString root = QString::fromStdString(profile.root);
-        dirs.append(root.isEmpty()
-            ? QString::fromStdString((std::filesystem::path(AppPaths::dataDir(profile, false)) / "extensions").string())
-            : QString::fromStdString((std::filesystem::path(root.toStdString()) / "data/extensions").string()));
-        if (root.isEmpty()) {
-            const QString system = qEnvironmentVariable("XDG_DATA_DIRS", QStringLiteral("/usr/local/share:/usr/share"));
-            for (const auto &dir : system.split(QLatin1Char(':'), Qt::SkipEmptyParts)) {
-                dirs.append(QString::fromStdString((std::filesystem::path(dir.toStdString()) / "muzaiten/extensions").string()));
+        const std::string root = profile.root;
+        dirs.push_back(root.empty()
+            ? (std::filesystem::path(AppPaths::dataDir(profile, false)) / "extensions").string()
+            : (std::filesystem::path(root) / "data/extensions").string());
+        if (root.empty()) {
+            const char *xdg = std::getenv("XDG_DATA_DIRS");
+            const std::string system = (xdg != nullptr && xdg[0] != '\0') ? std::string(xdg) : std::string("/usr/local/share:/usr/share");
+            for (const auto &dir : muzaiten::native::split(system, ':', false)) {
+                dirs.push_back((std::filesystem::path(dir) / "muzaiten/extensions").string());
             }
         }
-        dirs.append(qEnvironmentVariable("MUZAITEN_EXTENSIONS_PATH").split(QLatin1Char(':'), Qt::SkipEmptyParts));
+        if (const char *extPath = std::getenv("MUZAITEN_EXTENSIONS_PATH"); extPath != nullptr && extPath[0] != '\0') {
+            for (const auto &dir : muzaiten::native::split(extPath, ':', false)) {
+                dirs.emplace_back(dir);
+            }
+        }
     }
 
     std::vector<ExtensionConversionManifest> result;
@@ -717,9 +731,9 @@ std::vector<ExtensionConversionManifest> discoverConversionManifests(
     for (const auto &manifest : discovered) {
         if (!manifest.valid) continue;
         ExtensionConversionManifest entry;
-        entry.id = manifest.status.id.toStdString();
-        for (const QString &svc : manifest.status.services) {
-            entry.services.push_back(svc.toStdString());
+        entry.id = manifest.status.id;
+        for (const std::string &svc : manifest.status.services) {
+            entry.services.push_back(svc);
         }
         for (const auto &si : manifest.status.serviceItems) {
             entry.serviceItems.push_back(ExtensionConversionServiceItem{
@@ -750,53 +764,53 @@ bool detectLiveInstanceReadOnly(const AppPaths::Profile &profile, const CorePath
     return false;
 }
 
-int runConvertExtensionObservations(QStringList arguments, bool json)
+int runConvertExtensionObservations(std::vector<std::string> arguments, bool json)
 {
     bool dryRunFlag = false;
     bool applyFlag = false;
     std::optional<std::string> confirmDigest;
-    QStringList extensionsPaths;
+    std::vector<std::string> extensionsPaths;
 
-    for (qsizetype i = 0; i < arguments.size(); ++i) {
-        const QString &arg = arguments[i];
-        if (arg == QLatin1String("--dry-run")) {
+    for (std::size_t i = 0; i < arguments.size(); ++i) {
+        const std::string &arg = arguments[i];
+        if (arg == "--dry-run") {
             dryRunFlag = true;
-        } else if (arg == QLatin1String("--apply")) {
+        } else if (arg == "--apply") {
             applyFlag = true;
-        } else if (arg == QLatin1String("--confirm-digest")) {
+        } else if (arg == "--confirm-digest") {
             if (i + 1 >= arguments.size()) {
-                return printError(QStringLiteral("--confirm-digest requires a 64-character lowercase SHA-256 hex digest"), json);
+                return printError("--confirm-digest requires a 64-character lowercase SHA-256 hex digest", json);
             }
-            confirmDigest = arguments[++i].toStdString();
-        } else if (arg == QLatin1String("--extensions-path")) {
+            confirmDigest = arguments[++i];
+        } else if (arg == "--extensions-path") {
             if (i + 1 >= arguments.size()) {
-                return printError(QStringLiteral("--extensions-path requires a directory path"), json);
+                return printError("--extensions-path requires a directory path", json);
             }
-            extensionsPaths.append(arguments[++i]);
+            extensionsPaths.push_back(arguments[++i]);
         } else {
-            return printError(QStringLiteral("Unknown convert-extension-observations option: %1").arg(arg), json);
+            return printError(std::format("Unknown convert-extension-observations option: {}", arg), json);
         }
     }
 
     if (dryRunFlag && applyFlag) {
-        return printError(QStringLiteral("Specify either --dry-run or --apply, not both"), json);
+        return printError("Specify either --dry-run or --apply, not both", json);
     }
     if (confirmDigest && !applyFlag) {
-        return printError(QStringLiteral("--confirm-digest requires --apply"), json);
+        return printError("--confirm-digest requires --apply", json);
     }
     if (applyFlag) {
         if (!confirmDigest) {
-            return printError(QStringLiteral("--apply requires --confirm-digest <sha256>"), json);
+            return printError("--apply requires --confirm-digest <sha256>", json);
         }
         if (!isValidConversionDigest(*confirmDigest)) {
-            return printError(QStringLiteral("--confirm-digest must be 64 lowercase hexadecimal characters"), json);
+            return printError("--confirm-digest must be 64 lowercase hexadecimal characters", json);
         }
     }
 
     const auto generation = StoreGeneration::process();
     const auto selected = generation.selectedHistory();
     if (!selected) {
-        return printError(QStringLiteral("Select an isolated Core library to convert extension observations"), json);
+        return printError("Select an isolated Core library to convert extension observations", json);
     }
     const auto manifests = discoverConversionManifests(selected->corePath().profilePaths(), extensionsPaths);
 
@@ -921,34 +935,35 @@ int runConvertExtensionObservations(QStringList arguments, bool json)
 
 } // namespace
 
-int runIdentityCli(QStringList arguments, bool json)
+int runIdentityCli(std::vector<std::string> arguments, bool json)
 {
-    if (arguments.isEmpty()) {
+    if (arguments.empty()) {
         return printError(
-            QStringLiteral("Usage: muzaiten [--json] identity fingerprint|match|matches|accept|reject|retract|convert-extension-observations ..."),
+            "Usage: muzaiten [--json] identity fingerprint|match|matches|accept|reject|retract|convert-extension-observations ...",
             json);
     }
-    const QString verb = arguments.takeFirst();
-    if (verb == QLatin1String("fingerprint")) {
+    const std::string verb = std::move(arguments.front());
+    arguments.erase(arguments.begin());
+    if (verb == "fingerprint") {
         return runFingerprint(std::move(arguments), json);
     }
-    if (verb == QLatin1String("match")) {
+    if (verb == "match") {
         return runMatch(std::move(arguments), json);
     }
-    if (verb == QLatin1String("matches")) {
+    if (verb == "matches") {
         return runListMatches(std::move(arguments), json);
     }
-    if (verb == QLatin1String("accept")) {
+    if (verb == "accept") {
         return runResolve(ResolveAudioMatch::Decision::Accept, std::move(arguments), json);
     }
-    if (verb == QLatin1String("reject")) {
+    if (verb == "reject") {
         return runResolve(ResolveAudioMatch::Decision::Reject, std::move(arguments), json);
     }
-    if (verb == QLatin1String("retract")) {
+    if (verb == "retract") {
         return runResolve(ResolveAudioMatch::Decision::Retract, std::move(arguments), json);
     }
-    if (verb == QLatin1String("convert-extension-observations")) {
+    if (verb == "convert-extension-observations") {
         return runConvertExtensionObservations(std::move(arguments), json);
     }
-    return printError(QStringLiteral("Unknown identity subcommand: %1").arg(verb), json);
+    return printError(std::format("Unknown identity subcommand: {}", verb), json);
 }

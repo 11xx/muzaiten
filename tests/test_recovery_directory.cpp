@@ -1,6 +1,6 @@
 #include "app/RecoveryFolder.h"
 #include "app/StoreGeneration.h"
-#include "runtime/JsonQt.h"
+#include "TestJsonQt.h"
 #include "domain/Checkpoint.h"
 #include "domain/ProcessCoordinator.h"
 #include "musicdata/TransformRecords.h"
@@ -180,8 +180,8 @@ void RecoveryDirectoryTest::acceptsExistingParent()
     QVERIFY(makeLink(parent, area.filePath(u"shortcut"_s)));
 
     RecoveryFolder recovery(*m_owner, m_profile);
-    const auto message = recovery.choose(area.path() + u"/"_s + selection);
-    QVERIFY2(message.isEmpty(), qPrintable(message));
+    const auto message = recovery.choose((area.path() + u"/"_s + selection).toStdString());
+    QVERIFY2(message.empty(), message.c_str());
     const auto destination = child(parent);
     QCOMPARE(muzaiten::jsonqt::qstr(recovery.status(), "folder"), destination);
 
@@ -247,22 +247,22 @@ void RecoveryDirectoryTest::refusesUnsafeChoices()
     QVERIFY(makeLink(marker(child(area.path())), marker(child(linkedMarker))));
 
     RecoveryFolder recovery(*m_owner, m_profile);
-    const auto accepted = recovery.choose(area.path());
-    QVERIFY2(accepted.isEmpty(), qPrintable(accepted));
+    const auto accepted = recovery.choose(area.path().toStdString());
+    QVERIFY2(accepted.empty(), accepted.c_str());
     QFile choice(m_choiceFile);
     QVERIFY(choice.open(QIODevice::ReadOnly));
     const auto before = choice.readAll();
     choice.close();
 
     for (const auto &parent : {missing, dangling + u"/"_s, regular})
-        QVERIFY(recovery.choose(parent).contains(u"another existing directory"_s));
+        QVERIFY(recovery.choose(parent.toStdString()).contains("another existing directory"));
     for (const auto &parent : {qstr(m_profile.state), stateAlias, ordinaryAlias})
-        QVERIFY(recovery.choose(parent).contains(u"outside application"_s));
+        QVERIFY(recovery.choose(parent.toStdString()).contains("outside application"));
     for (const auto &parent : {linkedChild, danglingChild})
-        QVERIFY(recovery.choose(parent).contains(u"symbolic link"_s));
-    QVERIFY(recovery.choose(sharedChild).contains(u"private directory owned by you"_s));
-    QVERIFY(recovery.choose(badMarker).contains(u"identity is missing or invalid"_s));
-    QVERIFY(recovery.choose(linkedMarker).contains(u"Cannot safely read the recovery identity file"_s));
+        QVERIFY(recovery.choose(parent.toStdString()).contains("symbolic link"));
+    QVERIFY(recovery.choose(sharedChild.toStdString()).contains("private directory owned by you"));
+    QVERIFY(recovery.choose(badMarker.toStdString()).contains("identity is missing or invalid"));
+    QVERIFY(recovery.choose(linkedMarker.toStdString()).contains("Cannot safely read the recovery identity file"));
 
     QCOMPARE(muzaiten::jsonqt::qstr(recovery.status(), "folder"), child(area.path()));
     QVERIFY(choice.open(QIODevice::ReadOnly));
@@ -287,8 +287,8 @@ void RecoveryDirectoryTest::detectsReplacementAtSavedPath()
     QVERIFY(makeLink(original, link));
     {
         RecoveryFolder recovery(*m_owner, m_profile);
-        const auto message = recovery.choose(link);
-        QVERIFY2(message.isEmpty(), qPrintable(message));
+        const auto message = recovery.choose(link.toStdString());
+        QVERIFY2(message.empty(), message.c_str());
     }
     QVERIFY(QFile::remove(link));
     QVERIFY(makeLink(other, link));
@@ -435,8 +435,8 @@ void RecoveryDirectoryTest::pausesAutomaticRetriesOnDeterministicFailure()
     QVERIFY(QDir().mkpath(area.path()));
 
     RecoveryFolder recovery(*m_owner, m_profile);
-    const auto chosen = recovery.choose(area.path());
-    QVERIFY2(chosen.isEmpty(), qPrintable(chosen));
+    const auto chosen = recovery.choose(area.path().toStdString());
+    QVERIFY2(chosen.empty(), chosen.c_str());
     QVERIFY(QTest::qWaitFor([&] { return muzaiten::jsonqt::boolField(recovery.status(), "current"); }, 15000));
 
     const fs::path folder = fs::path(QFile::encodeName(muzaiten::jsonqt::qstr(recovery.status(), "folder")).constData());
@@ -574,9 +574,9 @@ void RecoveryDirectoryTest::uiConfigSnapshotRoundTripAndStaleCleanup()
     QVERIFY(writeFileBytes(qstr(source.config) + u"/skins/readme.md"_s, QByteArrayLiteral("skip"), 0644U));
     QVERIFY(writeFileBytes(qstr(source.state) + u"/umber/workspace.state"_s, workspaceBytes, 0600U));
 
-    QString err;
-    QVERIFY2(RecoveryFolder::snapshotUiConfig(source, recoveryDir, &err), qPrintable(err));
-    QVERIFY(err.isEmpty());
+    std::string err;
+    QVERIFY2(RecoveryFolder::snapshotUiConfig(source, recoveryDir.toStdString(), &err), err.c_str());
+    QVERIFY(err.empty());
 
     const QString uiRoot = recoveryDir + u"/ui-config"_s;
     for (const auto &dirPath : {uiRoot, uiRoot + u"/config"_s, uiRoot + u"/config/layouts"_s,
@@ -612,8 +612,8 @@ void RecoveryDirectoryTest::uiConfigSnapshotRoundTripAndStaleCleanup()
         QCOMPARE(item.value(u"sha256"_s).toString(), hexSha256(expectedPayload.at(i)));
     }
 
-    QVERIFY2(RecoveryFolder::restoreUiConfigSnapshot(recoveryDir, target, &err), qPrintable(err));
-    QVERIFY(err.isEmpty());
+    QVERIFY2(RecoveryFolder::restoreUiConfigSnapshot(recoveryDir.toStdString(), target, &err), err.c_str());
+    QVERIFY(err.empty());
 
     QCOMPARE(readFileBytes(qstr(target.config) + u"/muzaiten.conf"_s), confBytes);
     QCOMPARE(readFileBytes(qstr(target.config) + u"/layouts/mine.layout"_s), layoutBytes);
@@ -635,7 +635,7 @@ void RecoveryDirectoryTest::uiConfigSnapshotRoundTripAndStaleCleanup()
     QVERIFY(QFile::remove(qstr(source.config) + u"/layouts/extra.json"_s));
     QVERIFY(QFile::remove(qstr(source.config) + u"/skins/custom.skin"_s));
     QVERIFY(writeFileBytes(qstr(source.config) + u"/muzaiten.conf"_s, updatedConf, 0644U));
-    QVERIFY2(RecoveryFolder::snapshotUiConfig(source, recoveryDir, &err), qPrintable(err));
+    QVERIFY2(RecoveryFolder::snapshotUiConfig(source, recoveryDir.toStdString(), &err), err.c_str());
 
     QVERIFY(!QFileInfo::exists(uiRoot + u"/config/layouts/extra.json"_s));
     QVERIFY(!QFileInfo::exists(uiRoot + u"/config/skins/custom.skin"_s));
@@ -660,8 +660,8 @@ void RecoveryDirectoryTest::uiConfigSnapshotRoundTripAndStaleCleanup()
     const QString liveParent = area.filePath(u"live-parent"_s);
     QVERIFY(QDir().mkpath(liveParent));
     RecoveryFolder recovery(*m_owner, m_profile);
-    const QString chosen = recovery.choose(liveParent);
-    QVERIFY2(chosen.isEmpty(), qPrintable(chosen));
+    const std::string chosen = recovery.choose(liveParent.toStdString());
+    QVERIFY2(chosen.empty(), chosen.c_str());
     QVERIFY(QTest::qWaitFor([&] { return muzaiten::jsonqt::boolField(recovery.status(), "current"); }, 15000));
 
     const QString liveManifestPath = child(liveParent) + u"/ui-config/manifest.json"_s;
@@ -691,8 +691,8 @@ void RecoveryDirectoryTest::uiConfigRestoreDetectsCorruptionWithoutOverwriting()
     QVERIFY(writeFileBytes(qstr(source.config) + u"/skins/custom.skin"_s, skinBytes));
     QVERIFY(writeFileBytes(qstr(source.state) + u"/umber/workspace.state"_s, QByteArrayLiteral("fresh-state\n")));
 
-    QString err;
-    QVERIFY2(RecoveryFolder::snapshotUiConfig(source, recoveryDir, &err), qPrintable(err));
+    std::string err;
+    QVERIFY2(RecoveryFolder::snapshotUiConfig(source, recoveryDir.toStdString(), &err), err.c_str());
 
     const QByteArray sentinelConf = QByteArrayLiteral("sentinel-conf\n");
     const QByteArray sentinelState = QByteArrayLiteral("sentinel-state\n");
@@ -704,8 +704,8 @@ void RecoveryDirectoryTest::uiConfigRestoreDetectsCorruptionWithoutOverwriting()
     tampered[0] = 'X';
     QVERIFY(writeFileBytes(snapshotSkin, tampered, 0600U));
 
-    QVERIFY(!RecoveryFolder::restoreUiConfigSnapshot(recoveryDir, target, &err));
-    QVERIFY2(err.contains(u"checksum"_s), qPrintable(err));
+    QVERIFY(!RecoveryFolder::restoreUiConfigSnapshot(recoveryDir.toStdString(), target, &err));
+    QVERIFY2(err.contains("checksum"), err.c_str());
     QCOMPARE(readFileBytes(qstr(target.config) + u"/muzaiten.conf"_s), sentinelConf);
     QCOMPARE(readFileBytes(qstr(target.state) + u"/umber/workspace.state"_s), sentinelState);
     QVERIFY(!QFileInfo::exists(qstr(target.config) + u"/layouts/mine.layout"_s));
@@ -719,8 +719,8 @@ void RecoveryDirectoryTest::uiConfigRestoreDetectsCorruptionWithoutOverwriting()
     QJsonObject badSchema = QJsonDocument::fromJson(originalManifest).object();
     badSchema.insert(u"schema"_s, u"muzaiten-ui-config-snapshot/99"_s);
     QVERIFY(writeFileBytes(manifestPath, QJsonDocument(badSchema).toJson(QJsonDocument::Indented), 0600U));
-    QVERIFY(!RecoveryFolder::restoreUiConfigSnapshot(recoveryDir, target, &err));
-    QVERIFY2(err.contains(u"schema"_s), qPrintable(err));
+    QVERIFY(!RecoveryFolder::restoreUiConfigSnapshot(recoveryDir.toStdString(), target, &err));
+    QVERIFY2(err.contains("schema"), err.c_str());
     QCOMPARE(readFileBytes(qstr(target.config) + u"/muzaiten.conf"_s), sentinelConf);
 
     QJsonObject duplicate = QJsonDocument::fromJson(originalManifest).object();
@@ -728,8 +728,8 @@ void RecoveryDirectoryTest::uiConfigRestoreDetectsCorruptionWithoutOverwriting()
     dupFiles.append(dupFiles.at(0));
     duplicate.insert(u"files"_s, dupFiles);
     QVERIFY(writeFileBytes(manifestPath, QJsonDocument(duplicate).toJson(QJsonDocument::Indented), 0600U));
-    QVERIFY(!RecoveryFolder::restoreUiConfigSnapshot(recoveryDir, target, &err));
-    QVERIFY2(err.contains(u"Duplicate"_s), qPrintable(err));
+    QVERIFY(!RecoveryFolder::restoreUiConfigSnapshot(recoveryDir.toStdString(), target, &err));
+    QVERIFY2(err.contains("Duplicate"), err.c_str());
     QCOMPARE(readFileBytes(qstr(target.config) + u"/muzaiten.conf"_s), sentinelConf);
 }
 
@@ -749,63 +749,63 @@ void RecoveryDirectoryTest::uiConfigRejectsSymlinksTraversalAndNonRegular()
     QCOMPARE(::mkdir(QFile::encodeName(recoveryDir).constData(), 0700U), 0);
     QVERIFY(QDir().mkpath(area.filePath(u"sub"_s)));
 
-    QString err;
+    std::string err;
 
     // 1. Export traversal checks.
     const auto cleanSource = makeTestProfile(area.filePath(u"clean-source"_s));
     QVERIFY(writeFileBytes(qstr(cleanSource.config) + u"/muzaiten.conf"_s, QByteArrayLiteral("ok=1\n")));
-    QVERIFY(!RecoveryFolder::snapshotUiConfig(cleanSource, area.filePath(u"sub/../recovery"_s), &err));
-    QVERIFY(!err.isEmpty());
+    QVERIFY(!RecoveryFolder::snapshotUiConfig(cleanSource, area.filePath(u"sub/../recovery"_s).toStdString(), &err));
+    QVERIFY(!err.empty());
 
     AppPaths::Profile traversalSource = cleanSource;
     traversalSource.config = area.filePath(u"sub/../clean-source/config"_s).toStdString();
-    QVERIFY(!RecoveryFolder::snapshotUiConfig(traversalSource, recoveryDir, &err));
-    QVERIFY(!err.isEmpty());
+    QVERIFY(!RecoveryFolder::snapshotUiConfig(traversalSource, recoveryDir.toStdString(), &err));
+    QVERIFY(!err.empty());
 
     // 2. Export symlinked muzaiten.conf.
     const auto symConf = makeTestProfile(area.filePath(u"sym-conf"_s));
     QVERIFY(QDir().mkpath(qstr(symConf.config)));
     QVERIFY(makeLink(outsideFile, qstr(symConf.config) + u"/muzaiten.conf"_s));
-    QVERIFY(!RecoveryFolder::snapshotUiConfig(symConf, recoveryDir, &err));
-    QVERIFY2(err.contains(u"symbolic link"_s), qPrintable(err));
+    QVERIFY(!RecoveryFolder::snapshotUiConfig(symConf, recoveryDir.toStdString(), &err));
+    QVERIFY2(err.contains("symbolic link"), err.c_str());
 
     // 3. Export symlinked layouts directory.
     const auto symLayoutsDir = makeTestProfile(area.filePath(u"sym-layouts-dir"_s));
     QVERIFY(QDir().mkpath(qstr(symLayoutsDir.config)));
     QVERIFY(makeLink(outsideDir, qstr(symLayoutsDir.config) + u"/layouts"_s));
-    QVERIFY(!RecoveryFolder::snapshotUiConfig(symLayoutsDir, recoveryDir, &err));
-    QVERIFY2(err.contains(u"symbolic link"_s), qPrintable(err));
+    QVERIFY(!RecoveryFolder::snapshotUiConfig(symLayoutsDir, recoveryDir.toStdString(), &err));
+    QVERIFY2(err.contains("symbolic link"), err.c_str());
 
     // 4. Export symlinked layout file.
     const auto symLayoutFile = makeTestProfile(area.filePath(u"sym-layout-file"_s));
     QVERIFY(QDir().mkpath(qstr(symLayoutFile.config) + u"/layouts"_s));
     QVERIFY(makeLink(outsideFile, qstr(symLayoutFile.config) + u"/layouts/evil.layout"_s));
-    QVERIFY(!RecoveryFolder::snapshotUiConfig(symLayoutFile, recoveryDir, &err));
-    QVERIFY2(err.contains(u"symbolic link"_s), qPrintable(err));
+    QVERIFY(!RecoveryFolder::snapshotUiConfig(symLayoutFile, recoveryDir.toStdString(), &err));
+    QVERIFY2(err.contains("symbolic link"), err.c_str());
 
     // 5. Export non-regular entry (directory with .skin suffix).
     const auto dirSkin = makeTestProfile(area.filePath(u"dir-skin"_s));
     QVERIFY(QDir().mkpath(qstr(dirSkin.config) + u"/skins/folder.skin"_s));
-    QVERIFY(!RecoveryFolder::snapshotUiConfig(dirSkin, recoveryDir, &err));
-    QVERIFY2(err.contains(u"non-regular"_s), qPrintable(err));
+    QVERIFY(!RecoveryFolder::snapshotUiConfig(dirSkin, recoveryDir.toStdString(), &err));
+    QVERIFY2(err.contains("non-regular"), err.c_str());
 
     // 6. Export symlinked umber/workspace.state.
     const auto symState = makeTestProfile(area.filePath(u"sym-state"_s));
     QVERIFY(QDir().mkpath(qstr(symState.state) + u"/umber"_s));
     QVERIFY(makeLink(outsideFile, qstr(symState.state) + u"/umber/workspace.state"_s));
-    QVERIFY(!RecoveryFolder::snapshotUiConfig(symState, recoveryDir, &err));
-    QVERIFY2(err.contains(u"symbolic link"_s), qPrintable(err));
+    QVERIFY(!RecoveryFolder::snapshotUiConfig(symState, recoveryDir.toStdString(), &err));
+    QVERIFY2(err.contains("symbolic link"), err.c_str());
 
     // 7. Export file exceeding the 1 MiB per-file limit.
     const auto hugeSource = makeTestProfile(area.filePath(u"huge-source"_s));
     QVERIFY(writeFileBytes(qstr(hugeSource.config) + u"/layouts/huge.layout"_s,
                            QByteArray(qsizetype{1024 * 1024 + 1}, 'a')));
-    QVERIFY(!RecoveryFolder::snapshotUiConfig(hugeSource, recoveryDir, &err));
-    QVERIFY2(err.contains(u"maximum"_s), qPrintable(err));
+    QVERIFY(!RecoveryFolder::snapshotUiConfig(hugeSource, recoveryDir.toStdString(), &err));
+    QVERIFY2(err.contains("maximum"), err.c_str());
 
     // Seed a valid snapshot for restore-side rejection checks.
     QVERIFY(writeFileBytes(qstr(cleanSource.state) + u"/umber/workspace.state"_s, QByteArrayLiteral("ws=1\n")));
-    QVERIFY2(RecoveryFolder::snapshotUiConfig(cleanSource, recoveryDir, &err), qPrintable(err));
+    QVERIFY2(RecoveryFolder::snapshotUiConfig(cleanSource, recoveryDir.toStdString(), &err), err.c_str());
 
     // 8. Restore rejects traversal paths in manifest.json.
     const QString manifestPath = recoveryDir + u"/ui-config/manifest.json"_s;
@@ -821,8 +821,8 @@ void RecoveryDirectoryTest::uiConfigRejectsSymlinksTraversalAndNonRegular()
         };
         QVERIFY(writeFileBytes(manifestPath, QJsonDocument(badManifest).toJson(QJsonDocument::Indented), 0600U));
         const auto unusedTarget = makeTestProfile(area.filePath(u"unused-target"_s));
-        QVERIFY2(!RecoveryFolder::restoreUiConfigSnapshot(recoveryDir, unusedTarget, &err), qPrintable(badRel));
-        QVERIFY2(err.contains(u"disallowed"_s), qPrintable(err));
+        QVERIFY2(!RecoveryFolder::restoreUiConfigSnapshot(recoveryDir.toStdString(), unusedTarget, &err), qPrintable(badRel));
+        QVERIFY2(err.contains("disallowed"), err.c_str());
     }
     QVERIFY(writeFileBytes(manifestPath, validManifest, 0600U));
 
@@ -832,8 +832,8 @@ void RecoveryDirectoryTest::uiConfigRejectsSymlinksTraversalAndNonRegular()
     QVERIFY(QFile::remove(snapConf));
     QVERIFY(makeLink(outsideFile, snapConf));
     const auto symSnapTarget = makeTestProfile(area.filePath(u"sym-snap-target"_s));
-    QVERIFY(!RecoveryFolder::restoreUiConfigSnapshot(recoveryDir, symSnapTarget, &err));
-    QVERIFY2(err.contains(u"symbolic link"_s), qPrintable(err));
+    QVERIFY(!RecoveryFolder::restoreUiConfigSnapshot(recoveryDir.toStdString(), symSnapTarget, &err));
+    QVERIFY2(err.contains("symbolic link"), err.c_str());
     QVERIFY(QFile::remove(snapConf));
     QVERIFY(writeFileBytes(snapConf, savedSnapConf, 0600U));
 
@@ -843,8 +843,8 @@ void RecoveryDirectoryTest::uiConfigRejectsSymlinksTraversalAndNonRegular()
     QVERIFY(writeFileBytes(qstr(linkedTargetDir.config) + u"/muzaiten.conf"_s, keepMe));
     QVERIFY(QDir().mkpath(qstr(linkedTargetDir.state)));
     QVERIFY(makeLink(outsideDir, qstr(linkedTargetDir.state) + u"/umber"_s));
-    QVERIFY(!RecoveryFolder::restoreUiConfigSnapshot(recoveryDir, linkedTargetDir, &err));
-    QVERIFY2(err.contains(u"symbolic link"_s), qPrintable(err));
+    QVERIFY(!RecoveryFolder::restoreUiConfigSnapshot(recoveryDir.toStdString(), linkedTargetDir, &err));
+    QVERIFY2(err.contains("symbolic link"), err.c_str());
     QCOMPARE(readFileBytes(qstr(linkedTargetDir.config) + u"/muzaiten.conf"_s), keepMe);
     QVERIFY(!QFileInfo::exists(outsideDir + u"/workspace.state"_s));
 
@@ -852,8 +852,8 @@ void RecoveryDirectoryTest::uiConfigRejectsSymlinksTraversalAndNonRegular()
     const auto linkedTargetFile = makeTestProfile(area.filePath(u"linked-target-file"_s));
     QVERIFY(QDir().mkpath(qstr(linkedTargetFile.config)));
     QVERIFY(makeLink(outsideFile, qstr(linkedTargetFile.config) + u"/muzaiten.conf"_s));
-    QVERIFY(!RecoveryFolder::restoreUiConfigSnapshot(recoveryDir, linkedTargetFile, &err));
-    QVERIFY2(err.contains(u"symbolic link"_s), qPrintable(err));
+    QVERIFY(!RecoveryFolder::restoreUiConfigSnapshot(recoveryDir.toStdString(), linkedTargetFile, &err));
+    QVERIFY2(err.contains("symbolic link"), err.c_str());
     QCOMPARE(readFileBytes(outsideFile), outsideBytes);
 }
 
@@ -864,7 +864,7 @@ void RecoveryDirectoryTest::uiConfigEmptyAndAbsentDirectoriesSucceed()
     const QDir area(QDir(m_root).filePath(u"ui-config-empty"_s));
     QVERIFY(QDir().mkpath(area.path()));
 
-    QString err;
+    std::string err;
 
     // Absent config and state directories.
     const auto absentSource = makeTestProfile(area.filePath(u"absent-source"_s));
@@ -872,8 +872,8 @@ void RecoveryDirectoryTest::uiConfigEmptyAndAbsentDirectoriesSucceed()
     const QString recoveryA = area.filePath(u"recovery-absent"_s);
     QCOMPARE(::mkdir(QFile::encodeName(recoveryA).constData(), 0700U), 0);
 
-    QVERIFY2(RecoveryFolder::snapshotUiConfig(absentSource, recoveryA, &err), qPrintable(err));
-    QVERIFY(err.isEmpty());
+    QVERIFY2(RecoveryFolder::snapshotUiConfig(absentSource, recoveryA.toStdString(), &err), err.c_str());
+    QVERIFY(err.empty());
     const QString manifestA = recoveryA + u"/ui-config/manifest.json"_s;
     QVERIFY(hasExactMode(recoveryA + u"/ui-config"_s, 0700U, true));
     QVERIFY(hasExactMode(manifestA, 0600U, false));
@@ -881,8 +881,8 @@ void RecoveryDirectoryTest::uiConfigEmptyAndAbsentDirectoriesSucceed()
     QCOMPARE(objA.value(u"schema"_s).toString(), u"muzaiten-ui-config-snapshot/1"_s);
     QVERIFY(objA.value(u"files"_s).isArray());
     QCOMPARE(objA.value(u"files"_s).toArray().size(), qsizetype(0));
-    QVERIFY2(RecoveryFolder::restoreUiConfigSnapshot(recoveryA, absentTarget, &err), qPrintable(err));
-    QVERIFY(err.isEmpty());
+    QVERIFY2(RecoveryFolder::restoreUiConfigSnapshot(recoveryA.toStdString(), absentTarget, &err), err.c_str());
+    QVERIFY(err.empty());
 
     // Existing but empty layouts, skins and umber directories.
     const auto emptySource = makeTestProfile(area.filePath(u"empty-source"_s));
@@ -893,13 +893,13 @@ void RecoveryDirectoryTest::uiConfigEmptyAndAbsentDirectoriesSucceed()
     const QString recoveryB = area.filePath(u"recovery-empty"_s);
     QCOMPARE(::mkdir(QFile::encodeName(recoveryB).constData(), 0700U), 0);
 
-    QVERIFY2(RecoveryFolder::snapshotUiConfig(emptySource, recoveryB, &err), qPrintable(err));
-    QVERIFY(err.isEmpty());
+    QVERIFY2(RecoveryFolder::snapshotUiConfig(emptySource, recoveryB.toStdString(), &err), err.c_str());
+    QVERIFY(err.empty());
     const QJsonObject objB = QJsonDocument::fromJson(readFileBytes(recoveryB + u"/ui-config/manifest.json"_s)).object();
     QCOMPARE(objB.value(u"schema"_s).toString(), u"muzaiten-ui-config-snapshot/1"_s);
     QCOMPARE(objB.value(u"files"_s).toArray().size(), qsizetype(0));
-    QVERIFY2(RecoveryFolder::restoreUiConfigSnapshot(recoveryB, emptyTarget, &err), qPrintable(err));
-    QVERIFY(err.isEmpty());
+    QVERIFY2(RecoveryFolder::restoreUiConfigSnapshot(recoveryB.toStdString(), emptyTarget, &err), err.c_str());
+    QVERIFY(err.empty());
 }
 
 // Isolated profile containment validates config/layouts, config/skins,

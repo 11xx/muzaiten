@@ -1104,11 +1104,11 @@ struct ScanRuntime {
     {
         conns.push_back(host.stopped.connectScoped(caller.aliveToken(), [&](bool clean) { stopped = clean; }));
         conns.push_back(host.scanFinished.connectScoped(caller.aliveToken(), [&](ScanOutcome outcome) { outcomes.push_back(outcome); }));
-        conns.push_back(host.notice.connectScoped(caller.aliveToken(), [&](const QString &message, int) {
-            notice = message;
-            notices.push_back(message);
+        conns.push_back(host.notice.connectScoped(caller.aliveToken(), [&](const std::string &message, int) {
+            notice = QString::fromStdString(message);
+            notices.push_back(notice);
         }));
-        conns.push_back(host.tracksCommitted.connectScoped(caller.aliveToken(), [&](const QVector<Track> &tracks) {
+        conns.push_back(host.tracksCommitted.connectScoped(caller.aliveToken(), [&](const std::vector<Track> &tracks) {
             for (const auto &track : tracks) committedPaths.push_back(QString::fromStdString(track.path));
         }));
         conns.push_back(host.startupFailed.connectScoped(caller.aliveToken(), [&](const auto &) { failure = u"Runtime startup failed"_s; }));
@@ -1160,9 +1160,9 @@ struct ScanRuntime {
                 configured.path = root.toStdString();
                 core.scanService()->scanSourceRoots({configured}, true);
             } else {
-                core.scanService()->startScan(root);
+                core.scanService()->startScan(root.toStdString());
             }
-            if (!priority.isEmpty()) core.scanService()->ensureDirectoryScanned(priority);
+            if (!priority.isEmpty()) core.scanService()->ensureDirectoryScanned(priority.toStdString());
             if (cancel) core.scanService()->cancel();
         });
         const bool finished = QTest::qWaitFor([&] {
@@ -1171,7 +1171,7 @@ struct ScanRuntime {
         require(finished, "Ordinary scan post never emitted a foreground receipt. Last notice: " + notice.toStdString());
         const auto found = std::ranges::find_if(outcomes, [](const auto &result) { return !result.background; });
         const auto outcome = *found;
-        require(outcome.error.isEmpty(), outcome.error.toStdString());
+        require(outcome.error.empty(), outcome.error);
         waitIdle();
         return outcome;
     }
@@ -1600,15 +1600,15 @@ std::pair<std::string, d::RatingIntentState> rateThroughRuntime(ScanRuntime &run
                 ack = std::move(reply);
             });
         };
-        ratings->selectTrackForRating(file, [ratings, score, done](Track selected, QString error) {
-            if (!error.isEmpty()) return done({std::move(error), {}, {}, {}, -1});
+        ratings->selectTrackForRating(file.toStdString(), [ratings, score, done](Track selected, std::string error) {
+            if (!error.empty()) return done({std::move(error), {}, {}, {}, -1});
             ratings->applyIsolatedRating(selected, score, done);
         });
     });
     require(QTest::qWaitFor([&] { return ack.has_value(); }, 10000), "Timed out waiting for rating acknowledgement");
-    require(ack->error.isEmpty() && !ack->edit.isEmpty(), "Rating failed: " + ack->error.toStdString());
-    const auto edit = ack->edit.toStdString();
-    const auto selectedFile = ack->file.toStdString();
+    require(ack->error.empty() && !ack->edit.empty(), "Rating failed: " + ack->error);
+    const auto edit = ack->edit;
+    const auto selectedFile = ack->file;
     std::optional<d::RatingIntentState> settledState;
     require(QTest::qWaitFor([&] {
         const auto reader = take(d::CoreStore::open(core));
@@ -2911,9 +2911,9 @@ int qualifyRatingIntents()
         // pinned paired read and its EditLocalRating write transaction.
         std::optional<Track> splitTrack;
         runtime.caller.post([&runtime, &splitTrack, fourth](AppCore &app) {
-            app.ratingSyncService()->selectTrackForRating(fourth, [&runtime, &splitTrack](Track selectedTrack, QString error) {
+            app.ratingSyncService()->selectTrackForRating(fourth.toStdString(), [&runtime, &splitTrack](Track selectedTrack, std::string error) {
                 muzaiten::native::postGuarded(*runtime.loop, runtime.caller.aliveToken(), [&splitTrack, selectedTrack = std::move(selectedTrack), error = std::move(error)]() mutable {
-                    require(error.isEmpty(), "Split-alias selection failed: " + error.toStdString());
+                    require(error.empty(), "Split-alias selection failed: " + error);
                     splitTrack = std::move(selectedTrack);
                 });
             });
@@ -2923,15 +2923,15 @@ int qualifyRatingIntents()
         splitTrack->localCatalogue.emplace().recording = displayedAlias;
 
         std::optional<RatingEditAck> splitAck;
-        std::optional<QString> splitError;
+        std::optional<std::string> splitError;
         runtime.caller.post([&runtime, &splitAck, &splitError, &runtimeSplitRevision, track = *splitTrack, runtimeAliasLink](AppCore &app) {
             auto *ratings = app.ratingSyncService();
             ratings->applyIsolatedRating(track, 77, [&runtime, &splitAck](RatingEditAck reply) {
                 muzaiten::native::postGuarded(*runtime.loop, runtime.caller.aliveToken(), [&splitAck, reply = std::move(reply)]() mutable {
                     splitAck = std::move(reply);
                 });
-            }, u"test"_s, {}, std::vector<std::string>{});
-            ratings->splitRecording(runtimeAliasLink, [&runtime, &splitError, &runtimeSplitRevision](std::string revision, QString error) {
+            }, "test", {}, std::vector<std::string>{});
+            ratings->splitRecording(runtimeAliasLink, [&runtime, &splitError, &runtimeSplitRevision](std::string revision, std::string error) {
                 muzaiten::native::postGuarded(*runtime.loop, runtime.caller.aliveToken(), [&splitError, &runtimeSplitRevision,
                     revision = std::move(revision), error = std::move(error)]() mutable {
                     runtimeSplitRevision = std::move(revision);
@@ -2941,23 +2941,23 @@ int qualifyRatingIntents()
         });
         require(QTest::qWaitFor([&] { return splitAck.has_value() && splitError.has_value(); }, 10000),
             "Interleaved alias split and rating did not settle");
-        require(splitError->isEmpty() && !runtimeSplitRevision.empty(),
-            "Interleaved alias split failed: " + splitError->toStdString());
-        require(!splitAck->error.isEmpty() && splitAck->error.contains(u"binding changed"_s) && splitAck->edit.isEmpty(),
-            "RatingSyncService committed across an unrated alias split: " + splitAck->error.toStdString());
+        require(splitError->empty() && !runtimeSplitRevision.empty(),
+            "Interleaved alias split failed: " + *splitError);
+        require(!splitAck->error.empty() && splitAck->error.contains("binding changed") && splitAck->edit.empty(),
+            "RatingSyncService committed across an unrated alias split: " + splitAck->error);
         require(prior(displayedAlias).heads.empty() && prior(splitTarget.capture.recording).heads.empty(),
             "Interleaved alias split leaked a rating to one of the unrated recordings");
 
         std::optional<int> acknowledged;
         auto ackConn = runtime.host.ratingChanged.connectScoped(runtime.caller.aliveToken(),
-            [&](const QString &changed, int value, bool user) {
-                if (changed == first && user) acknowledged = value;
+            [&](const std::string &changed, int value, bool user) {
+                if (changed == first.toStdString() && user) acknowledged = value;
             });
         runtime.caller.post([first](AppCore &app) {
             auto *ratings = app.ratingSyncService();
-            ratings->selectTrackForRating(first, [ratings](Track selectedTrack, QString error) {
-                require(error.isEmpty(), "Fresh rating selection failed: " + error.toStdString());
-                ratings->applyTrackRating(selectedTrack, 99, u"test"_s);
+            ratings->selectTrackForRating(first.toStdString(), [ratings](Track selectedTrack, std::string error) {
+                require(error.empty(), "Fresh rating selection failed: " + error);
+                ratings->applyTrackRating(selectedTrack, 99, "test");
             });
         });
         require(QTest::qWaitFor([&] { return acknowledged.has_value(); }, 10000) && acknowledged == 99,
@@ -2968,11 +2968,11 @@ int qualifyRatingIntents()
                 app.ratingSyncService()->retryPending();
                 app.ratingSyncService()->syncAll();
                 app.ratingSyncService()->schedulePending();
-                app.ratingSyncService()->applyAlbumRating(u"Synthetic artist"_s, u"Same Title"_s, 100);
+                app.ratingSyncService()->applyAlbumRating("Synthetic artist", "Same Title", 100);
                 return !app.database()->trackRatingSnapshot(first.toStdString()).hasUserRating
                     && app.database()->tracksWithPendingRatingWrites().empty()
                     && app.listenHistory() == nullptr
-                    && app.listenHistoryPath().isEmpty();
+                    && app.listenHistoryPath().empty();
             }, std::move(reply));
         });
         require(legacyClean.ok() && *legacyClean.value, "Isolated rating actions entered the legacy writer");
@@ -3111,16 +3111,16 @@ void useRatingReview(ScanRuntime &runtime, const QString &file, const QString &a
         runtime.caller.post([](AppCore &app) { app.scanService()->pumpMetadataFill(); });
         runtime.waitIdle();
         runtime.caller.post([anchor](AppCore &app) {
-            app.ratingSyncService()->selectTrackForRating(anchor, [&app](Track track, QString error) {
-                if (!error.isEmpty()) {
-                    qWarning("Cannot select the rating fixture for playback: %s", qPrintable(error));
+            app.ratingSyncService()->selectTrackForRating(anchor.toStdString(), [&app](Track track, std::string error) {
+                if (!error.empty()) {
+                    qWarning("Cannot select the rating fixture for playback: %s", error.c_str());
                     return;
                 }
                 app.player()->resetQueue({track}, 0);
                 app.player()->playAt(0, false);
             });
         });
-        require(QTest::qWaitFor([&] { return runtime.caller.player()->currentTrack().path == anchor; }, 5000),
+        require(QTest::qWaitFor([&] { return runtime.caller.player()->currentTrack().path == anchor.toStdString(); }, 5000),
             "The isolated player did not hold the selected recording");
     }
 
@@ -3138,10 +3138,10 @@ void useRatingReview(ScanRuntime &runtime, const QString &file, const QString &a
             runtime.caller.post([&](AppCore &app) {
                 app.ratingSyncService()->reviewRecording(currentTrack, recordingId, splitId,
                     [&](std::string id, std::vector<d::RatingReviewRow> result,
-                        std::vector<d::RatingSplitChoice> options, QString error) mutable {
+                        std::vector<d::RatingSplitChoice> options, std::string error) mutable {
                         muzaiten::native::postGuarded(*runtime.loop, runtime.caller.aliveToken(), [&, id = std::move(id), result = std::move(result),
                             options = std::move(options), error = std::move(error)]() mutable {
-                            if (error.isEmpty()) {
+                            if (error.empty()) {
                                 recordingId = std::move(id);
                                 splits = std::move(options);
                                 rows = std::move(result);
@@ -3149,7 +3149,7 @@ void useRatingReview(ScanRuntime &runtime, const QString &file, const QString &a
                                 rows.clear();
                                 splits.clear();
                             }
-                            errorOut = error;
+                            errorOut = QString::fromStdString(error);
                             done = true;
                         });
                     });
@@ -3157,10 +3157,10 @@ void useRatingReview(ScanRuntime &runtime, const QString &file, const QString &a
         } else {
             runtime.caller.post([&](AppCore &app) {
                 app.ratingSyncService()->review(std::nullopt,
-                    [&](std::vector<d::RatingReviewRow> result, QString error) mutable {
+                    [&](std::vector<d::RatingReviewRow> result, std::string error) mutable {
                         muzaiten::native::postGuarded(*runtime.loop, runtime.caller.aliveToken(), [&, result = std::move(result), error = std::move(error)]() mutable {
-                            rows = error.isEmpty() ? std::move(result) : std::vector<d::RatingReviewRow>{};
-                            errorOut = error;
+                            rows = error.empty() ? std::move(result) : std::vector<d::RatingReviewRow>{};
+                            errorOut = QString::fromStdString(error);
                             done = true;
                         });
                     });
@@ -3189,10 +3189,10 @@ void useRatingReview(ScanRuntime &runtime, const QString &file, const QString &a
             QString splitError;
             bool splitDone = false;
             runtime.caller.post([&, link = *chosenLink](AppCore &app) {
-                app.ratingSyncService()->splitRecording(link, [&](std::string id, QString error) mutable {
+                app.ratingSyncService()->splitRecording(link, [&](std::string id, std::string error) mutable {
                     muzaiten::native::postGuarded(*runtime.loop, runtime.caller.aliveToken(), [&, id = std::move(id), error = std::move(error)]() mutable {
-                        if (error.isEmpty()) splitId = std::move(id);
-                        splitError = error;
+                        if (error.empty()) splitId = std::move(id);
+                        splitError = QString::fromStdString(error);
                         splitDone = true;
                     });
                 });
@@ -3243,7 +3243,7 @@ void useRatingReview(ScanRuntime &runtime, const QString &file, const QString &a
         if (!anchor.isEmpty()) {
             std::optional<Track> current;
             runtime.caller.post([anchor, &runtime, &current](AppCore &app) {
-                app.ratingSyncService()->selectTrackForRating(anchor, [&runtime, &current](Track track, QString) {
+                app.ratingSyncService()->selectTrackForRating(anchor.toStdString(), [&runtime, &current](Track track, std::string) {
                     muzaiten::native::postGuarded(*runtime.loop, runtime.caller.aliveToken(), [&current, track = std::move(track)] { current = track; });
                 });
             });
@@ -3261,9 +3261,9 @@ void useRatingReview(ScanRuntime &runtime, const QString &file, const QString &a
         QString resolveError;
         bool resolveDone = false;
         runtime.caller.post([&, row = *matched, write](AppCore &app) {
-            app.ratingSyncService()->resolve(row, write, [&](QString error) {
+            app.ratingSyncService()->resolve(row, write, [&](std::string error) {
                 muzaiten::native::postGuarded(*runtime.loop, runtime.caller.aliveToken(), [&, error = std::move(error)] {
-                    resolveError = error;
+                    resolveError = QString::fromStdString(error);
                     resolveDone = true;
                 });
             });
@@ -3463,9 +3463,9 @@ int publicationRuntime(int argc, char **argv)
         const auto replacement = QString::fromUtf8(argv[5]);
         std::optional<Track> held;
         runtime.caller.post([&runtime, &held, file](AppCore &app) {
-            app.ratingSyncService()->selectTrackForRating(file, [&runtime, &held](Track track, QString error) {
+            app.ratingSyncService()->selectTrackForRating(file.toStdString(), [&runtime, &held](Track track, std::string error) {
                 muzaiten::native::postGuarded(*runtime.loop, runtime.caller.aliveToken(), [&held, track = std::move(track), error = std::move(error)] {
-                    require(error.isEmpty(), error.toStdString());
+                    require(error.empty(), error);
                     held = track;
                 });
             });
@@ -3481,7 +3481,7 @@ int publicationRuntime(int argc, char **argv)
             });
         });
         require(QTest::qWaitFor([&] { return result.has_value(); }, 5000)
-            && !result->error.isEmpty() && result->edit.isEmpty(), "The stale row rated the replacing file");
+            && !result->error.empty() && result->edit.empty(), "The stale row rated the replacing file");
         runtime.stop();
         return 0;
     }
@@ -3504,16 +3504,16 @@ int publicationRuntime(int argc, char **argv)
             const auto acknowledge = [&runtime, &result](RatingEditAck reply) {
                 muzaiten::native::postGuarded(*runtime.loop, runtime.caller.aliveToken(), [&result, reply = std::move(reply)]() mutable { result = std::move(reply); });
             };
-            ratings->selectTrackForRating(file, [ratings, score, acknowledge](Track selected, QString error) {
-                if (!error.isEmpty()) return acknowledge({std::move(error), {}, {}, {}, -1});
+            ratings->selectTrackForRating(file.toStdString(), [ratings, score, acknowledge](Track selected, std::string error) {
+                if (!error.empty()) return acknowledge({std::move(error), {}, {}, {}, -1});
                 ratings->applyIsolatedRating(selected, score, acknowledge);
             });
         });
         require(QTest::qWaitFor([&] { return result.has_value(); }, 8000), "No local rating edit acknowledgement");
-        require(result->error.isEmpty() && !result->edit.isEmpty() && !result->recording.isEmpty() && result->rating == score,
-            "Rating action failed: " + result->error.toStdString());
-        edit = result->edit.toStdString();
-        selectedFile = result->file.toStdString();
+        require(result->error.empty() && !result->edit.empty() && !result->recording.empty() && result->rating == score,
+            "Rating action failed: " + result->error);
+        edit = result->edit;
+        selectedFile = result->file;
         std::cout << "edit " << edit << std::endl;
     }
     std::optional<State> terminal;
@@ -7955,8 +7955,8 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                         ScanRuntime runtime(profile, generation);
                         runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
                         const auto scanOutcome = runtime.scan(trialRoot, true);
-                        require(scanOutcome.error.isEmpty(),
-                            "Forced scan on remount trial failed: " + scanOutcome.error.toStdString());
+                        require(scanOutcome.error.empty(),
+                            "Forced scan on remount trial failed: " + scanOutcome.error);
                         require(QTest::qWaitFor([&] {
                             const auto row = queryIntent(trialIntent);
                             return row.size() == 1 && row[0][0] == std::string("12") && row[0][1] == std::string("1");
@@ -9064,7 +9064,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                         ScanRuntime runtime(profile, generation);
                         runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
                         const auto outcome = runtime.scan(stubRoot, true);
-                        require(outcome.error.isEmpty(), "Forced rescan of substitute stub root returned scan error");
+                        require(outcome.error.empty(), "Forced rescan of substitute stub root returned scan error");
                         waitRatingIdle(runtime);
                         const auto walkState = coreSql(profile, generation,
                             "SELECT sr.succeeded, br.device, br.inode, "
@@ -9349,7 +9349,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     {
                         ScanRuntime runtime(profile, generation);
                         const auto scanRes = runtime.scan(artRoot);
-                        require(scanRes.error.isEmpty() && scanRes.enumerated == 1,
+                        require(scanRes.error.empty() && scanRes.enumerated == 1,
                             "Normal native scan failed to enumerate playable FLAC with > 9.5 MiB embedded artwork");
                         runtime.stop();
                     }
@@ -9517,7 +9517,7 @@ void qualifyMovedAndRatedBindings(const QDir &scratch)
                     {
                         ScanRuntime runtime(profile, generation);
                         const auto scanRes = runtime.scan(opusRoot);
-                        require(scanRes.error.isEmpty() && scanRes.enumerated == 1,
+                        require(scanRes.error.empty() && scanRes.enumerated == 1,
                             "Native scan failed on playable high pre-skip Opus");
                         runtime.stop();
                     }

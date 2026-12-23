@@ -78,12 +78,12 @@ check_pie_supported()
 
 option(BUILD_TESTING "Build the verification suite" OFF)
 include(CTest)
-find_package(Qt6 6.11 REQUIRED COMPONENTS Core)
 if(BUILD_TESTING)
-    find_package(Qt6 6.11 REQUIRED COMPONENTS Test)
+    find_package(Qt6 6.11 REQUIRED COMPONENTS Core Test)
 endif()
 find_package(PNG REQUIRED)
 find_package(JPEG REQUIRED)
+find_package(ZLIB REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(WEBP IMPORTED_TARGET libwebp)
 pkg_check_modules(JXL IMPORTED_TARGET libjxl)
@@ -267,7 +267,7 @@ target_link_libraries(mdm-conform PRIVATE muzaiten_musicdata_adapter)
 # crash costs a debugging session. A multi-module pkg-config lookup exposes each
 # module's version as <PREFIX>_<module>_VERSION.
 string(CONCAT MUZAITEN_TOOLCHAIN_ID
-    "${CMAKE_CXX_COMPILER_ID}-${CMAKE_CXX_COMPILER_VERSION}-Qt${Qt6_VERSION}"
+    "${CMAKE_CXX_COMPILER_ID}-${CMAKE_CXX_COMPILER_VERSION}"
     "-TagLib${TAGLIB_VERSION}"
     "-AVFormat${FFMPEG_libavformat_VERSION}"
     "-AVCodec${FFMPEG_libavcodec_VERSION}"
@@ -285,6 +285,9 @@ string(CONCAT MUZAITEN_TOOLCHAIN_ID
     "-GLib${GSTREAMER_glib-2.0_VERSION}"
     "-GObject${GSTREAMER_gobject-2.0_VERSION}"
     "-Allocator${MUZAITEN_ACTIVE_ALLOCATOR}")
+if(Qt6_FOUND)
+    string(APPEND MUZAITEN_TOOLCHAIN_ID "-Qt${Qt6_VERSION}")
+endif()
 if(PNG_VERSION_STRING)
     string(APPEND MUZAITEN_TOOLCHAIN_ID "-PNG${PNG_VERSION_STRING}")
 endif()
@@ -619,65 +622,6 @@ function(muzaiten_configure_executable target)
     )
 endfunction()
 
-# Shared precompiled header anchor for Qt6-bearing C++ libraries (-fPIC).
-# Kept as an OBJECT library so it produces no archive and stays out of
-# TestLibraries.cmake. The anchor source is written only when missing so
-# reconfiguring does not bump its timestamp and invalidate the PCH.
-set(MUZAITEN_QT_PCH_ANCHOR "${CMAKE_CURRENT_BINARY_DIR}/generated/qt_pch_anchor.cpp")
-if(NOT EXISTS "${MUZAITEN_QT_PCH_ANCHOR}")
-    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
-    file(WRITE "${MUZAITEN_QT_PCH_ANCHOR}"
-        "// Anchor translation unit for the shared Qt6 Core precompiled header.\n")
-endif()
-add_library(muzaiten_qt_pch OBJECT "${MUZAITEN_QT_PCH_ANCHOR}")
-muzaiten_configure_library(muzaiten_qt_pch)
-target_link_libraries(muzaiten_qt_pch PRIVATE Qt6::Core)
-target_compile_options(muzaiten_qt_pch PRIVATE
-    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU,Clang>>:-pthread>
-)
-target_precompile_headers(muzaiten_qt_pch PRIVATE
-    <QByteArray>
-    <QCryptographicHash>
-    <QDateTime>
-    <QDir>
-    <QFile>
-    <QFileInfo>
-    <QHash>
-    <QList>
-    <QMap>
-    <QRegularExpression>
-    <QSet>
-    <QString>
-    <QStringList>
-    <QUrl>
-    <QUuid>
-    <QVector>
-    <algorithm>
-    <cstdint>
-    <filesystem>
-    <functional>
-    <memory>
-    <optional>
-    <string>
-    <string_view>
-    <unordered_map>
-    <variant>
-    <vector>
-)
-if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_LAUNCHER MATCHES "ccache")
-    target_compile_options(muzaiten_qt_pch PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fpch-preprocess>)
-endif()
-
-function(muzaiten_use_qt_pch target)
-    target_precompile_headers(${target} REUSE_FROM muzaiten_qt_pch)
-    target_compile_options(${target} PRIVATE
-        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU,Clang>>:-pthread>
-    )
-    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_LAUNCHER MATCHES "ccache")
-        target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fpch-preprocess>)
-    endif()
-endfunction()
-
 add_library(muzaiten_version STATIC "${CMAKE_CURRENT_BINARY_DIR}/generated/Version.cpp")
 set_target_properties(muzaiten_version PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 target_include_directories(muzaiten_version PRIVATE src)
@@ -853,6 +797,7 @@ target_link_libraries(muzaiten_native
         PkgConfig::CURL
         PkgConfig::SODIUM
         PkgConfig::UTF8PROC
+        ZLIB::ZLIB
         pthread
 )
 muzaiten_require_qt_free(muzaiten_native "")
@@ -1101,11 +1046,6 @@ endif()
 muzaiten_require_qt_free(muzaiten_artwork "")
 muzaiten_require_headless(muzaiten_artwork "")
 
-# ExtensionSecrets.cpp must include <libsecret/secret.h> (GLib/GIO, whose
-# structs use a `signals` field) before Qt's keyword macros are defined.
-set_source_files_properties(src/extensions/ExtensionSecrets.cpp PROPERTIES
-    SKIP_PRECOMPILE_HEADERS ON
-)
 set(MUZAITEN_RELEASE_WORKER_EMBED "${CMAKE_CURRENT_BINARY_DIR}/generated/ExtensionReleaseWorkerEmbed.cpp")
 add_custom_command(
     OUTPUT "${MUZAITEN_RELEASE_WORKER_EMBED}"
@@ -1119,28 +1059,23 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_file.py"
     VERBATIM
 )
-set_source_files_properties("${MUZAITEN_RELEASE_WORKER_EMBED}" PROPERTIES
-    SKIP_PRECOMPILE_HEADERS ON
-    SKIP_AUTOMOC ON
-)
 add_library(muzaiten_runtime STATIC
     ${MUZAITEN_RUNTIME_SOURCES}
     "${MUZAITEN_RELEASE_WORKER_EMBED}"
 )
 muzaiten_configure_library(muzaiten_runtime)
-muzaiten_use_qt_pch(muzaiten_runtime)
 target_link_libraries(muzaiten_runtime PUBLIC
     muzaiten_artwork
     muzaiten_artwork_engine
     muzaiten_core muzaiten_audio_fingerprint muzaiten_catalogue_search muzaiten_db muzaiten_features muzaiten_ipc muzaiten_mpd
     muzaiten_mpris muzaiten_native muzaiten_player muzaiten_playback muzaiten_playlist
     muzaiten_reco muzaiten_scanner muzaiten_scrobble muzaiten_search
-    Qt6::Core
     PkgConfig::GSTREAMER PkgConfig::TAGLIB PkgConfig::ZSTD
     PRIVATE muzaiten_version muzaiten_lastfm_credentials PkgConfig::SECRET PkgConfig::SODIUM PkgConfig::SYSTEMD
             PNG::PNG JPEG::JPEG muzaiten_domain ${MUZAITEN_SQLITE_TARGET}
 )
 muzaiten_require_headless(muzaiten_runtime "")
+muzaiten_require_qt_free(muzaiten_runtime "")
 
 # Command-line client and multicall headless runtime (`muzaiten` / `muzaiten-runtime` /
 # `muzaiten features`). Shares the state-path resolution (AppPaths) so it always
@@ -1149,8 +1084,8 @@ muzaiten_require_headless(muzaiten_runtime "")
 # needed), so the binary links the DB and search engine alongside the IPC socket.
 add_library(muzaiten_cli STATIC src/cli/SearchCli.cpp)
 muzaiten_configure_library(muzaiten_cli)
-muzaiten_use_qt_pch(muzaiten_cli)
-target_link_libraries(muzaiten_cli PUBLIC muzaiten_catalogue_search muzaiten_native Qt6::Core)
+target_link_libraries(muzaiten_cli PUBLIC muzaiten_catalogue_search muzaiten_native)
+muzaiten_require_qt_free(muzaiten_cli "")
 
 add_executable(muzaiten
     src/app/RuntimeMain.cpp
@@ -1178,10 +1113,10 @@ target_link_libraries(muzaiten PRIVATE
     muzaiten_reco
     muzaiten_scrobble
     muzaiten_core
-    Qt6::Core
 
     PkgConfig::Chromaprint
 )
+muzaiten_require_qt_free(muzaiten "")
 
 # Build-tree multicall symlink so build/muzaiten-runtime invokes muzaiten as
 # muzaiten-runtime without duplicating a second linked binary.

@@ -364,16 +364,16 @@ private slots:
                      db.lastError().c_str());
         }
 
-        QVERIFY(!QFile::exists(SearchCli::cachePath())); // nothing cached yet
+        QVERIFY(!QFile::exists(QString::fromStdString(SearchCli::cachePath()))); // nothing cached yet
 
         // Cold: builds from the DB, writes the cache, romaji query matches kanji.
         Search::SearchIndex idx;
         const SearchCli::LoadResult cold = SearchCli::loadIndex(StoreGeneration::select().library(), idx, /*forceRefresh=*/false);
-        QVERIFY2(cold.ok, qPrintable(cold.error));
+        QVERIFY2(cold.ok, cold.error.c_str());
         QVERIFY(cold.rebuilt);
         QVERIFY(!cold.usedCache);
         QCOMPARE(idx.size(), 2);
-        QVERIFY(QFile::exists(SearchCli::cachePath()));
+        QVERIFY(QFile::exists(QString::fromStdString(SearchCli::cachePath())));
         int total = 0;
         QCOMPARE(idx.match(Search::SearchQuery::parse("sanshin"), false, {}, &total).size(), std::size_t{1});
 
@@ -592,7 +592,7 @@ private slots:
 
     void streamRecordsStopsAfterCorruptCacheOutput()
     {
-        QFile cache(SearchCli::cachePath());
+        QFile cache(QString::fromStdString(SearchCli::cachePath()));
         QVERIFY(cache.open(QIODevice::ReadOnly));
         QByteArray bytes = cache.readAll();
         QVERIFY(!bytes.isEmpty());
@@ -611,7 +611,7 @@ private slots:
         QVERIFY(!corrupt.rebuilt);
         QCOMPARE(corrupt.trackCount, 3);
         QCOMPARE(rows, 3);
-        QCOMPARE(corrupt.error, QStringLiteral("Search cache is corrupt; retry with --refresh"));
+        QCOMPARE(corrupt.error, std::string("Search cache is corrupt; retry with --refresh"));
 
         int refreshedRows = 0;
         const SearchCli::LoadResult refreshed = SearchCli::streamRecords(StoreGeneration::select().library(),
@@ -636,7 +636,7 @@ private slots:
         const SearchCli::LoadResult stale = SearchCli::streamRecords(StoreGeneration::select().library(),
             [&records](const Search::SearchRecord &record) { records.push_back(record); },
             /*forceRefresh=*/false);
-        QVERIFY2(stale.ok, qPrintable(stale.error));
+        QVERIFY2(stale.ok, stale.error.c_str());
         QVERIFY(stale.wasStale);
         QVERIFY(stale.rebuilt);
         QVERIFY(!stale.usedCache);
@@ -652,11 +652,11 @@ private slots:
     void clearCacheRemovesFile()
     {
         // The previous test left a cache in place.
-        QVERIFY(QFile::exists(SearchCli::cachePath()));
-        QString path;
+        QVERIFY(QFile::exists(QString::fromStdString(SearchCli::cachePath())));
+        std::string path;
         QVERIFY(SearchCli::clearCache(&path));
         QCOMPARE(path, SearchCli::cachePath());
-        QVERIFY(!QFile::exists(SearchCli::cachePath()));
+        QVERIFY(!QFile::exists(QString::fromStdString(SearchCli::cachePath())));
         QVERIFY(!SearchCli::clearCache(nullptr)); // already gone
     }
 

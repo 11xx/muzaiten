@@ -1,30 +1,32 @@
 #include "extensions/ExtensionReleaseStore.h"
-#include "runtime/JsonQt.h"
 #include "extensions/ExtensionReleaseWorkerEmbed.h"
 #include "core/Version.h"
-#include "native/EventLoop.h"
 #include "native/Crypto.h"
+#include "native/EventLoop.h"
 #include "native/Fs.h"
+#include "native/Json.h"
 #include "native/Process.h"
 #include "native/ThreadPool.h"
+#include "native/Utf8.h"
 
-#include <QHash>
-#include <QSet>
 #include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <dirent.h>
+#include <fcntl.h>
 #include <filesystem>
+#include <map>
 #include <mutex>
 #include <string>
 #include <string_view>
-#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
-
-using namespace Qt::StringLiterals;
+#include <unordered_set>
+#include <utility>
 
 namespace {
 struct ScopedFd {
@@ -49,71 +51,71 @@ struct ScopedFd {
     bool valid() const { return fd >= 0; }
 };
 
-constexpr bool isAsciiAlpha(char16_t u) noexcept
+constexpr bool isAsciiAlpha(char c) noexcept
 {
-    return (u >= u'A' && u <= u'Z') || (u >= u'a' && u <= u'z');
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
 }
 
-constexpr bool isAsciiDigit(char16_t u) noexcept
+constexpr bool isAsciiDigit(char c) noexcept
 {
-    return u >= u'0' && u <= u'9';
+    return c >= '0' && c <= '9';
 }
 
-constexpr bool isLowerAlnum(char16_t u) noexcept
+constexpr bool isLowerAlnum(char c) noexcept
 {
-    return (u >= u'a' && u <= u'z') || isAsciiDigit(u);
+    return (c >= 'a' && c <= 'z') || isAsciiDigit(c);
 }
 
-constexpr bool isLowerHex(char16_t u) noexcept
+constexpr bool isLowerHex(char c) noexcept
 {
-    return isAsciiDigit(u) || (u >= u'a' && u <= u'f');
+    return isAsciiDigit(c) || (c >= 'a' && c <= 'f');
 }
 
-bool isValidIdentifier(QStringView s) noexcept
+bool isValidIdentifier(std::string_view s) noexcept
 {
-    if (s.isEmpty() || s.size() > 64 || !isLowerAlnum(s[0].unicode())) return false;
-    for (qsizetype i = 1; i < s.size(); ++i) {
-        const char16_t u = s[i].unicode();
-        if (!isLowerAlnum(u) && u != u'.' && u != u'-') return false;
+    if (s.empty() || s.size() > 64 || !isLowerAlnum(s[0])) return false;
+    for (std::size_t i = 1; i < s.size(); ++i) {
+        const char c = s[i];
+        if (!isLowerAlnum(c) && c != '.' && c != '-') return false;
     }
     return true;
 }
 
-bool isValidVersionDir(QStringView s) noexcept
+bool isValidVersionDir(std::string_view s) noexcept
 {
     // \A[0-9.]{1,40}-[0-9a-f]{32}\z
-    const qsizetype dash = s.lastIndexOf(u'-');
-    if (dash < 1 || dash > 40 || s.size() - dash - 1 != 32) return false;
-    for (qsizetype i = 0; i < dash; ++i) {
-        const char16_t u = s[i].unicode();
-        if (!isAsciiDigit(u) && u != u'.') return false;
+    const std::size_t dash = s.rfind('-');
+    if (dash == std::string_view::npos || dash < 1 || dash > 40 || s.size() - dash - 1 != 32) return false;
+    for (std::size_t i = 0; i < dash; ++i) {
+        const char c = s[i];
+        if (!isAsciiDigit(c) && c != '.') return false;
     }
-    for (qsizetype i = dash + 1; i < s.size(); ++i) {
-        if (!isLowerHex(s[i].unicode())) return false;
+    for (std::size_t i = dash + 1; i < s.size(); ++i) {
+        if (!isLowerHex(s[i])) return false;
     }
     return true;
 }
 
-bool isLowerHex64(QStringView s) noexcept
+bool isLowerHex64(std::string_view s) noexcept
 {
     if (s.size() != 64) return false;
-    for (const QChar c : s) {
-        if (!isLowerHex(c.unicode())) return false;
+    for (const char c : s) {
+        if (!isLowerHex(c)) return false;
     }
     return true;
 }
 
-bool validSafeRelativePath(const QString &path)
+bool validSafeRelativePath(std::string_view path)
 {
-    if (path.isEmpty() || path.size() > 220) return false;
-    const auto parts = path.split(QLatin1Char('/'));
-    for (const auto &part : parts) {
-        if (part.isEmpty() || part.size() > 120) return false;
-        const char16_t first = part[0].unicode();
-        if (!isAsciiAlpha(first) && !isAsciiDigit(first) && first != u'_') return false;
-        for (qsizetype i = 1; i < part.size(); ++i) {
-            const char16_t u = part[i].unicode();
-            if (!isAsciiAlpha(u) && !isAsciiDigit(u) && u != u'.' && u != u'_' && u != u'+' && u != u'-') {
+    if (path.empty() || path.size() > 220) return false;
+    const auto parts = muzaiten::native::split(path, '/', true);
+    for (const auto part : parts) {
+        if (part.empty() || part.size() > 120) return false;
+        const char first = part[0];
+        if (!isAsciiAlpha(first) && !isAsciiDigit(first) && first != '_') return false;
+        for (std::size_t i = 1; i < part.size(); ++i) {
+            const char c = part[i];
+            if (!isAsciiAlpha(c) && !isAsciiDigit(c) && c != '.' && c != '_' && c != '+' && c != '-') {
                 return false;
             }
         }
@@ -121,15 +123,15 @@ bool validSafeRelativePath(const QString &path)
     return true;
 }
 
-bool readRegularFd(int fd, qint64 maxBytes, bool allowEmpty, QByteArray &out)
+bool readRegularFd(int fd, std::int64_t maxBytes, bool allowEmpty, std::string &out)
 {
     struct stat st {};
     if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > maxBytes)
         return false;
     out.clear();
-    out.reserve(static_cast<qsizetype>(st.st_size));
+    out.reserve(static_cast<std::size_t>(st.st_size));
     std::array<char, 16384> buf{};
-    qint64 total = 0;
+    std::int64_t total = 0;
     for (;;) {
         const ssize_t n = ::read(fd, buf.data(), buf.size());
         if (n < 0) {
@@ -139,7 +141,7 @@ bool readRegularFd(int fd, qint64 maxBytes, bool allowEmpty, QByteArray &out)
         if (n == 0) break;
         total += n;
         if (total > maxBytes) return false;
-        out.append(buf.data(), static_cast<qsizetype>(n));
+        out.append(buf.data(), static_cast<std::size_t>(n));
     }
     return allowEmpty || total > 0;
 }
@@ -148,52 +150,53 @@ struct ManagedDigestEntry {
     off_t size = 0;
     timespec mtim{};
     timespec ctim{};
-    qint64 recordedWallNs = 0;
-    QByteArray hexDigest;
+    std::int64_t recordedWallNs = 0;
+    std::string hexDigest;
 };
 
-qint64 realtimeNowNs()
+std::int64_t realtimeNowNs()
 {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
-qint64 timespecToNs(const timespec &ts)
+std::int64_t timespecToNs(const timespec &ts)
 {
-    return static_cast<qint64>(ts.tv_sec) * 1000000000LL + static_cast<qint64>(ts.tv_nsec);
+    return static_cast<std::int64_t>(ts.tv_sec) * 1000000000LL + static_cast<std::int64_t>(ts.tv_nsec);
 }
 
 bool managedStatMatches(const ManagedDigestEntry &entry, const struct stat &st)
 {
-    constexpr qint64 kRacyThresholdNs = 20LL * 1000 * 1000;
-    const qint64 latestTouchNs = std::max(timespecToNs(st.st_mtim), timespecToNs(st.st_ctim));
+    constexpr std::int64_t kRacyThresholdNs = 20LL * 1000 * 1000;
+    const std::int64_t latestTouchNs = std::max(timespecToNs(st.st_mtim), timespecToNs(st.st_ctim));
     if (entry.recordedWallNs - latestTouchNs < kRacyThresholdNs) return false;
     return entry.size == st.st_size
         && entry.mtim.tv_sec == st.st_mtim.tv_sec && entry.mtim.tv_nsec == st.st_mtim.tv_nsec
         && entry.ctim.tv_sec == st.st_ctim.tv_sec && entry.ctim.tv_nsec == st.st_ctim.tv_nsec;
 }
 
-bool hashRegularFd(int fd, qint64 maxBytes, QByteArray &hexDigest)
+bool hashRegularFd(int fd, std::int64_t maxBytes, std::string &hexDigest)
 {
     struct stat st {};
     if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > maxBytes)
         return false;
 
-    const QPair<quint64, quint64> key{static_cast<quint64>(st.st_dev), static_cast<quint64>(st.st_ino)};
+    const std::pair<std::uint64_t, std::uint64_t> key{
+        static_cast<std::uint64_t>(st.st_dev), static_cast<std::uint64_t>(st.st_ino)};
     static std::mutex cacheMutex;
-    static QHash<QPair<quint64, quint64>, ManagedDigestEntry> cache;
-    static QVector<QPair<quint64, quint64>> order;
+    static std::map<std::pair<std::uint64_t, std::uint64_t>, ManagedDigestEntry> cache;
+    static std::deque<std::pair<std::uint64_t, std::uint64_t>> order;
     {
         std::scoped_lock lock(cacheMutex);
-        if (const auto it = cache.constFind(key); it != cache.cend() && managedStatMatches(*it, st)) {
-            hexDigest = it->hexDigest;
+        if (const auto it = cache.find(key); it != cache.end() && managedStatMatches(it->second, st)) {
+            hexDigest = it->second.hexDigest;
             return true;
         }
     }
 
     muzaiten::native::Sha256Hasher hash;
     std::array<char, 65536> buf{};
-    qint64 total = 0;
+    std::int64_t total = 0;
     for (;;) {
         const ssize_t n = ::read(fd, buf.data(), buf.size());
         if (n < 0) {
@@ -210,23 +213,25 @@ bool hashRegularFd(int fd, qint64 maxBytes, QByteArray &hexDigest)
         && after.st_size == st.st_size && after.st_mtim.tv_sec == st.st_mtim.tv_sec
         && after.st_mtim.tv_nsec == st.st_mtim.tv_nsec && after.st_ctim.tv_sec == st.st_ctim.tv_sec
         && after.st_ctim.tv_nsec == st.st_ctim.tv_nsec;
-    const std::string hex = hash.finalizeHex();
-    hexDigest = QByteArray(hex.data(), static_cast<qsizetype>(hex.size()));
+    hexDigest = hash.finalizeHex();
     if (stable) {
-        const qint64 nowNs = realtimeNowNs();
+        const std::int64_t nowNs = realtimeNowNs();
         std::scoped_lock lock(cacheMutex);
         if (!cache.contains(key)) {
-            if (order.size() >= 1024) cache.remove(order.takeFirst());
-            order.append(key);
+            if (order.size() >= 1024) {
+                cache.erase(order.front());
+                order.pop_front();
+            }
+            order.push_back(key);
         }
-        cache.insert(key, ManagedDigestEntry{after.st_size, after.st_mtim, after.st_ctim, nowNs, hexDigest});
+        cache[key] = ManagedDigestEntry{after.st_size, after.st_mtim, after.st_ctim, nowNs, hexDigest};
     }
     return true;
 }
 
-bool verifyDirectoryTreeContainsOnlyExpected(int dirFd, const QString &prefix,
-                                             const QSet<QString> &expectedFiles,
-                                             const QSet<QString> &expectedDirs,
+bool verifyDirectoryTreeContainsOnlyExpected(int dirFd, const std::string &prefix,
+                                             const std::unordered_set<std::string> &expectedFiles,
+                                             const std::unordered_set<std::string> &expectedDirs,
                                              int depth, int &entryCount, int maxEntries)
 {
     if (depth > 16) return false;
@@ -247,8 +252,8 @@ bool verifyDirectoryTreeContainsOnlyExpected(int dirFd, const QString &prefix,
         }
         if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) continue;
         if (++entryCount > maxEntries) { ok = false; break; }
-        const QString name = QString::fromUtf8(ent->d_name);
-        const QString rel = prefix.isEmpty() ? name : (prefix + QLatin1Char('/') + name);
+        const std::string name(ent->d_name);
+        const std::string rel = prefix.empty() ? name : (prefix + '/' + name);
         struct stat st {};
         if (::fstatat(dirFd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) { ok = false; break; }
         if (S_ISDIR(st.st_mode)) {
@@ -261,8 +266,8 @@ bool verifyDirectoryTreeContainsOnlyExpected(int dirFd, const QString &prefix,
                 break;
             }
         } else if (S_ISREG(st.st_mode)) {
-            if (prefix == u".release"_s) {
-                if (name != u"metadata.json"_s && name != u"metadata.sig"_s && name != u"publisher.gpg"_s) {
+            if (prefix == ".release") {
+                if (name != "metadata.json" && name != "metadata.sig" && name != "publisher.gpg") {
                     ok = false;
                     break;
                 }
@@ -285,6 +290,14 @@ std::string canonicalString(const std::filesystem::path &path)
     const auto canon = std::filesystem::canonical(path, ec);
     return ec ? std::string{} : canon.string();
 }
+
+#ifdef MUZAITEN_RELEASE_FIXTURES
+std::string envString(const char *name)
+{
+    const char *v = std::getenv(name);
+    return v ? std::string(v) : std::string{};
+}
+#endif
 } // namespace
 
 ExtensionReleaseStore::~ExtensionReleaseStore()
@@ -292,68 +305,67 @@ ExtensionReleaseStore::~ExtensionReleaseStore()
     cancelDownload();
 }
 
-ExtensionReleaseStore::ExtensionReleaseStore(QString root) : m_root(std::move(root))
+ExtensionReleaseStore::ExtensionReleaseStore(std::string root) : m_root(std::move(root))
 {
-    if (m_root.isEmpty()) return;
+    if (m_root.empty()) return;
     std::error_code ec;
-    const std::filesystem::path rootFs(m_root.toStdString());
+    const std::filesystem::path rootFs(m_root);
     if (!std::filesystem::is_directory(rootFs, ec) || ec) return;
     for (const auto &entry : std::filesystem::directory_iterator(rootFs, ec)) {
         if (ec) break;
         std::error_code dirEc;
         if (!entry.is_directory(dirEc) || dirEc) continue;
-        const QString id = QString::fromStdString(entry.path().filename().string());
+        const std::string id = entry.path().filename().string();
         const auto activePath = entry.path() / "active.json";
         std::error_code existsEc;
         if (!std::filesystem::exists(activePath, existsEc) || existsEc) continue;
         const auto content = muzaiten::native::readFileText(activePath, 256 * 1024);
         if (content) {
             const auto parsed = muzaiten::native::parseJson(*content);
-            if (parsed && parsed->is_object() && !manifest(id, *parsed).isEmpty()) {
-                m_records[muzaiten::jsonqt::jstr(id)] = *parsed;
+            if (parsed && parsed->is_object() && !manifest(id, *parsed).empty()) {
+                m_records[id] = *parsed;
                 continue;
             }
         }
-        m_unreadable.append(id);
+        m_unreadable.push_back(id);
     }
 }
 
-QString ExtensionReleaseStore::manifestInRoot(const QString &root, const QString &id, const muzaiten::native::Json &record)
+std::string ExtensionReleaseStore::manifestInRoot(const std::string &root, const std::string &id, const muzaiten::native::Json &record)
 {
-    const auto directory = muzaiten::jsonqt::qstr(record, "directory");
-    if (root.isEmpty() || !isValidIdentifier(id) || !isValidVersionDir(directory))
+    const auto directory = muzaiten::native::getString(record, "directory");
+    if (root.empty() || !isValidIdentifier(id) || !isValidVersionDir(directory))
         return {};
-    const auto fsPath = std::filesystem::path(root.toStdString())
-        / id.toStdString() / directory.toStdString() / (id.toStdString() + ".extension.json");
+    const auto fsPath = std::filesystem::path(root)
+        / id / directory / (id + ".extension.json");
     const std::string expected = fsPath.string();
     if (canonicalString(fsPath) != expected) return {};
-    return QString::fromStdString(expected);
+    return expected;
 }
 
-QString ExtensionReleaseStore::manifest(const QString &id, const muzaiten::native::Json &record) const
+std::string ExtensionReleaseStore::manifest(const std::string &id, const muzaiten::native::Json &record) const
 {
     return manifestInRoot(m_root, id, record);
 }
 
-bool ExtensionReleaseStore::verifyManagedFiles(const QString &id, const muzaiten::native::Json &record) const
+bool ExtensionReleaseStore::verifyManagedFiles(const std::string &id, const muzaiten::native::Json &record) const
 {
     return verifyManagedFilesInRoot(m_root, id, record);
 }
 
-bool ExtensionReleaseStore::verifyManagedFilesInRoot(const QString &root, const QString &id, const muzaiten::native::Json &record)
+bool ExtensionReleaseStore::verifyManagedFilesInRoot(const std::string &root, const std::string &id, const muzaiten::native::Json &record)
 {
-    namespace jsonqt = muzaiten::jsonqt;
     using muzaiten::native::Json;
-    constexpr qint64 metaLimit = 256LL << 10;
-    constexpr qint64 entryLimit = 32LL << 20;
+    constexpr std::int64_t metaLimit = 256LL << 10;
+    constexpr std::int64_t entryLimit = 32LL << 20;
     constexpr int fileLimit = 256;
 
-    const QString manifestPath = manifestInRoot(root, id, record);
-    if (manifestPath.isEmpty()) return false;
-    const auto versionDirFs = std::filesystem::path(manifestPath.toStdString()).parent_path();
+    const std::string manifestPath = manifestInRoot(root, id, record);
+    if (manifestPath.empty()) return false;
+    const auto versionDirFs = std::filesystem::path(manifestPath).parent_path();
     if (canonicalString(versionDirFs) != versionDirFs.string()) return false;
 
-    const QString expectedMetaDigest = jsonqt::qstr(record, "installed_digest");
+    const std::string expectedMetaDigest = muzaiten::native::getString(record, "installed_digest");
     if (!isLowerHex64(expectedMetaDigest)) return false;
 
     ScopedFd versionDir(::open(versionDirFs.c_str(),
@@ -366,112 +378,108 @@ bool ExtensionReleaseStore::verifyManagedFilesInRoot(const QString &root, const 
     ScopedFd metaFd(::openat(releaseDir.fd, "metadata.json", O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC));
     if (!metaFd.valid()) return false;
 
-    QByteArray metaBytes;
+    std::string metaBytes;
     if (!readRegularFd(metaFd.fd, metaLimit, false, metaBytes)) return false;
-    const std::string actualMetaHex = muzaiten::native::sha256Hex(
-        std::string_view(metaBytes.constData(), static_cast<size_t>(metaBytes.size())));
-    if (QByteArray(actualMetaHex.data(), static_cast<qsizetype>(actualMetaHex.size()))
-        != expectedMetaDigest.toLatin1())
+    const std::string actualMetaHex = muzaiten::native::sha256Hex(metaBytes);
+    if (actualMetaHex != expectedMetaDigest)
         return false;
 
-    const auto parsedMeta = jsonqt::parseJsonObject(metaBytes);
+    const auto parsedMeta = muzaiten::native::parseJsonObject(metaBytes);
     if (!parsedMeta) return false;
     const Json &meta = *parsedMeta;
-    const QString expectedVersion = jsonqt::qstr(record, "version");
-    if (muzaiten::native::getString(meta, "format") != "muzaiten-release/1" || jsonqt::qstr(meta, "id") != id
-        || (!expectedVersion.isEmpty() && jsonqt::qstr(meta, "version") != expectedVersion))
+    const std::string expectedVersion = muzaiten::native::getString(record, "version");
+    if (muzaiten::native::getString(meta, "format") != "muzaiten-release/1"
+        || muzaiten::native::getString(meta, "id") != id
+        || (!expectedVersion.empty() && muzaiten::native::getString(meta, "version") != expectedVersion))
         return false;
 
     const Json *filesPtr = muzaiten::native::getObject(meta, "files");
     if (filesPtr == nullptr) return false;
     const Json &files = *filesPtr;
     if (files.empty() || static_cast<int>(files.size()) > fileLimit
-        || !files.contains(jsonqt::jstr(id + u".extension.json"_s)))
+        || !files.contains(id + ".extension.json"))
         return false;
 
-    QSet<QString> expectedFiles;
-    QSet<QString> expectedDirs{u".release"_s};
+    std::unordered_set<std::string> expectedFiles;
+    std::unordered_set<std::string> expectedDirs{".release"};
     for (auto it = files.begin(); it != files.end(); ++it) {
-        const QString relPath = QString::fromStdString(it.key());
+        const std::string &relPath = it.key();
         if (!validSafeRelativePath(relPath) || !it.value().is_string()) return false;
-        const QString expectedDigest = jsonqt::qstrVal(it.value());
+        const std::string &expectedDigest = it.value().get_ref<const std::string &>();
         if (!isLowerHex64(expectedDigest)) return false;
         expectedFiles.insert(relPath);
-
-        const QStringList parts = relPath.split(QLatin1Char('/'));
+        const auto parts = muzaiten::native::split(relPath, '/', true);
         int currentDirFd = versionDir.fd;
         ScopedFd ownedDir;
-        QString dirPrefix;
-        for (qsizetype i = 0; i + 1 < parts.size(); ++i) {
-            dirPrefix = dirPrefix.isEmpty() ? parts.at(i) : (dirPrefix + QLatin1Char('/') + parts.at(i));
+        std::string dirPrefix;
+        for (std::size_t i = 0; i + 1 < parts.size(); ++i) {
+            dirPrefix = dirPrefix.empty() ? std::string(parts[i]) : (dirPrefix + '/' + std::string(parts[i]));
             expectedDirs.insert(dirPrefix);
-            const QByteArray name = parts.at(i).toUtf8();
-            ScopedFd nextDir(::openat(currentDirFd, name.constData(),
+            const std::string name(parts[i]);
+            ScopedFd nextDir(::openat(currentDirFd, name.c_str(),
                                       O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
             if (!nextDir.valid()) return false;
             ownedDir = std::move(nextDir);
             currentDirFd = ownedDir.fd;
         }
-        const QByteArray leaf = parts.last().toUtf8();
-        ScopedFd fileFd(::openat(currentDirFd, leaf.constData(),
+        const std::string leaf(parts.back());
+        ScopedFd fileFd(::openat(currentDirFd, leaf.c_str(),
                                  O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC));
         if (!fileFd.valid()) return false;
 
-        QByteArray actualDigest;
+        std::string actualDigest;
         if (!hashRegularFd(fileFd.fd, entryLimit, actualDigest)) return false;
-        if (actualDigest != expectedDigest.toLatin1()) return false;
+        if (actualDigest != expectedDigest) return false;
     }
     int entryCount = 0;
     return verifyDirectoryTreeContainsOnlyExpected(
         versionDir.fd, {}, expectedFiles, expectedDirs, 0, entryCount, fileLimit + 64);
 }
 
-QStringList ExtensionReleaseStore::directories() const
+std::vector<std::string> ExtensionReleaseStore::directories() const
 {
-    QStringList result;
+    std::vector<std::string> result;
     if (!m_records.is_object()) return result;
     for (auto it = m_records.begin(); it != m_records.end(); ++it) {
-        const auto path = manifest(QString::fromStdString(it.key()), it.value());
-        if (!path.isEmpty()) {
-            result.append(QString::fromStdString(std::filesystem::path(path.toStdString()).parent_path().string()));
+        const auto path = manifest(it.key(), it.value());
+        if (!path.empty()) {
+            result.push_back(std::filesystem::path(path).parent_path().string());
         }
     }
     return result;
 }
 
-bool ExtensionReleaseStore::save(const QString &id, const muzaiten::native::Json &record)
+bool ExtensionReleaseStore::save(const std::string &id, const muzaiten::native::Json &record)
 {
-    namespace jsonqt = muzaiten::jsonqt;
     using muzaiten::native::Json;
-    if (manifest(id, record).isEmpty()) return false;
-    const std::string idKey = jsonqt::jstr(id);
-    const Json prior = jsonqt::fieldObject(m_records, idKey);
-    const auto extDir = std::filesystem::path(m_root.toStdString()) / idKey;
+    if (manifest(id, record).empty()) return false;
+    const Json prior = muzaiten::native::getObjectOrEmpty(m_records, id);
+    const auto extDir = std::filesystem::path(m_root) / id;
     const auto activeFs = extDir / "active.json";
     muzaiten::native::LockFile writer(extDir / "release.lock");
     writer.setStaleLockTimeMs(0);
     if (!writer.tryLock()) return false;
     std::error_code existsEc;
     if (std::filesystem::exists(activeFs, existsEc) && !existsEc) {
-        if (!m_records.contains(idKey)) return false;
+        if (!m_records.contains(id)) return false;
         const auto existing = muzaiten::native::readFileText(activeFs, 256 * 1024);
         if (!existing) return false;
         const auto parsed = muzaiten::native::parseJson(*existing);
         const Json parsedObj = (parsed && parsed->is_object()) ? *parsed : Json::object();
         if (parsedObj != prior) return false;
-    } else if (m_records.contains(idKey)) return false;
+    } else if (m_records.contains(id)) return false;
     if (prior == record) return true;
     const std::string data = muzaiten::native::dumpJson(record);
     const bool durable = muzaiten::native::atomicWriteFile(activeFs, std::string_view(data), 0644).has_value();
     if (!durable) return false;
-    m_records[idKey] = record;
-    const auto previous = jsonqt::qstr(prior, "previous");
-    if (!previous.isEmpty() && previous != jsonqt::qstr(record, "previous")
-        && previous != jsonqt::qstr(record, "directory")) {
-        const auto obsolete = manifest(id, Json{{"directory", jsonqt::jstr(previous)}});
-        if (!obsolete.isEmpty()) {
+    m_records[id] = record;
+    const auto previous = muzaiten::native::getString(prior, "previous");
+    if (!previous.empty() && previous != muzaiten::native::getString(record, "previous")
+        && previous != muzaiten::native::getString(record, "directory")) {
+        const auto obsolete = manifest(id, Json{{"directory", previous}});
+        if (!obsolete.empty()) {
             std::error_code rmEc;
-            std::filesystem::remove_all(std::filesystem::path(obsolete.toStdString()).parent_path(), rmEc);
+            std::filesystem::remove_all(std::filesystem::path(obsolete).parent_path(), rmEc);
         }
     }
     return true;
@@ -485,24 +493,23 @@ void ExtensionReleaseStore::cancelDownload()
     }
 }
 
-void ExtensionReleaseStore::prepare(muzaiten::native::AliveToken owner, QString operation, const muzaiten::native::Json &choices,
-                                    const QStringList &local, std::function<void(muzaiten::native::Json)> done)
+void ExtensionReleaseStore::prepare(muzaiten::native::AliveToken owner, std::string operation, const muzaiten::native::Json &choices,
+                                    const std::vector<std::string> &local, std::function<void(muzaiten::native::Json)> done)
 {
-    namespace jsonqt = muzaiten::jsonqt;
     using muzaiten::native::Json;
     const auto embedded = muzaiten::extensions::embeddedExtensionReleaseWorker();
-    const QByteArray scriptBytes(reinterpret_cast<const char *>(embedded.data()),
-                                 static_cast<qsizetype>(embedded.size()));
-    if (m_root.isEmpty() || scriptBytes.isEmpty()) {
+    if (m_root.empty() || embedded.empty()) {
         done(Json{{"error", "Managed extension installer unavailable"}});
         return;
     }
+    std::vector<std::string> allLocal = local;
+    allLocal.insert(allLocal.end(), m_unreadable.begin(), m_unreadable.end());
     Json req{
-        {"operation", jsonqt::jstr(operation)},
-        {"root", jsonqt::jstr(m_root)},
+        {"operation", operation},
+        {"root", m_root},
         {"records", m_records},
         {"host_version", std::string(muzaiten::buildVersion)},
-        {"local", jsonqt::toJsonStringArray(local + m_unreadable)},
+        {"local", muzaiten::native::toJsonStringArray(allLocal)},
     };
     for (const char *key : {"archive", "signature", "id", "confirm_key", "confirm_unsigned"}) {
         if (const Json *val = muzaiten::native::findField(choices, key); val != nullptr) {
@@ -511,24 +518,24 @@ void ExtensionReleaseStore::prepare(muzaiten::native::AliveToken owner, QString 
     }
 #ifdef MUZAITEN_RELEASE_FIXTURES
     req["policy"] = Json{
-        {"key", jsonqt::jstr(qEnvironmentVariable("MUZAITEN_FIXTURE_CERTIFICATE"))},
-        {"fingerprint", jsonqt::jstr(qEnvironmentVariable("MUZAITEN_FIXTURE_FINGERPRINT"))},
-        {"test_origin", jsonqt::jstr(qEnvironmentVariable("MUZAITEN_FIXTURE_RELEASE_ORIGIN"))},
-        {"interrupt_version", jsonqt::jstr(qEnvironmentVariable("MUZAITEN_FIXTURE_INTERRUPT_VERSION"))},
+        {"key", envString("MUZAITEN_FIXTURE_CERTIFICATE")},
+        {"fingerprint", envString("MUZAITEN_FIXTURE_FINGERPRINT")},
+        {"test_origin", envString("MUZAITEN_FIXTURE_RELEASE_ORIGIN")},
+        {"interrupt_version", envString("MUZAITEN_FIXTURE_INTERRUPT_VERSION")},
     };
 #endif
 
-    m_workerCancels.removeIf([](const std::shared_ptr<std::atomic<bool>> &f) {
+    std::erase_if(m_workerCancels, [](const std::shared_ptr<std::atomic<bool>> &f) {
         return !f || f->load(std::memory_order_acquire);
     });
     auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
-    m_workerCancels.append(cancelFlag);
+    m_workerCancels.push_back(cancelFlag);
 
     const bool hasOwner = !owner.isEmpty();
     auto *ownerLoop = &muzaiten::native::EventLoop::requireCurrent();
 
     std::string stdinStr = muzaiten::native::dumpJson(req);
-    std::string scriptStr(scriptBytes.constData(), static_cast<size_t>(scriptBytes.size()));
+    std::string scriptStr(reinterpret_cast<const char *>(embedded.data()), embedded.size());
 
     muzaiten::native::ThreadPool::global().submitDetached(
         [ownerLoop, owner = std::move(owner), hasOwner, cancelFlag, stdinStr = std::move(stdinStr),

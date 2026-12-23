@@ -2,11 +2,11 @@
 
 #include "native/Json.h"
 
-#include <QString>
-#include <QVector>
-
+#include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <string>
+#include <vector>
 
 enum class ExtensionSettingType : std::uint8_t {
     Bool,
@@ -16,18 +16,18 @@ enum class ExtensionSettingType : std::uint8_t {
 };
 
 struct ExtensionSettingChoice {
-    QString id;
-    QString label;
+    std::string id;
+    std::string label;
     bool operator==(const ExtensionSettingChoice &) const = default;
 };
 
 struct ExtensionSettingDefinition {
-    QString key;
+    std::string key;
     ExtensionSettingType type = ExtensionSettingType::Bool;
-    QString label;
-    QString description;
+    std::string label;
+    std::string description;
     muzaiten::native::Json defaultValue;
-    QVector<ExtensionSettingChoice> options;
+    std::vector<ExtensionSettingChoice> options;
     int min = 0;
     int max = 0;
     int step = 1;
@@ -37,35 +37,35 @@ struct ExtensionSettingDefinition {
 
 namespace ExtensionSettings {
 
-inline constexpr qsizetype kMaxFields = 24;
-inline constexpr qsizetype kKeyMaxLength = 48;
-inline constexpr qsizetype kLabelMaxBytes = 80;
-inline constexpr qsizetype kDescriptionMaxBytes = 240;
-inline constexpr qsizetype kChoiceMaxOptions = 24;
-inline constexpr qsizetype kChoiceIdMaxLength = 64;
+inline constexpr std::size_t kMaxFields = 24;
+inline constexpr std::size_t kKeyMaxLength = 48;
+inline constexpr std::size_t kLabelMaxBytes = 80;
+inline constexpr std::size_t kDescriptionMaxBytes = 240;
+inline constexpr std::size_t kChoiceMaxOptions = 24;
+inline constexpr std::size_t kChoiceIdMaxLength = 64;
 inline constexpr int kTextMaxBytes = 256;
-inline constexpr qint64 kMaxStoreFileBytes = 64 * 1024;
+inline constexpr std::int64_t kMaxStoreFileBytes = 64 * 1024;
 
-QString typeName(ExtensionSettingType type);
-bool isValidExtensionId(const QString &extensionId);
+std::string typeName(ExtensionSettingType type);
+bool isValidExtensionId(const std::string &extensionId);
 
-std::expected<QVector<ExtensionSettingDefinition>, QString> parseManifestSettings(const muzaiten::native::Json &raw);
+std::expected<std::vector<ExtensionSettingDefinition>, std::string> parseManifestSettings(const muzaiten::native::Json &raw);
 bool isValidValue(const ExtensionSettingDefinition &definition, const muzaiten::native::Json &value,
                   muzaiten::native::Json *canonicalOut = nullptr);
-std::expected<muzaiten::native::Json, QString> validateUpdate(const QVector<ExtensionSettingDefinition> &schema,
-                                                              const muzaiten::native::Json &updates);
+std::expected<muzaiten::native::Json, std::string> validateUpdate(const std::vector<ExtensionSettingDefinition> &schema,
+                                                                  const muzaiten::native::Json &updates);
 
-muzaiten::native::Json effectiveValues(const QVector<ExtensionSettingDefinition> &schema, const muzaiten::native::Json &stored);
-muzaiten::native::Json mergeStoredValues(const QVector<ExtensionSettingDefinition> &schema,
+muzaiten::native::Json effectiveValues(const std::vector<ExtensionSettingDefinition> &schema, const muzaiten::native::Json &stored);
+muzaiten::native::Json mergeStoredValues(const std::vector<ExtensionSettingDefinition> &schema,
                                          const muzaiten::native::Json &existingStored,
                                          const muzaiten::native::Json &validatedUpdates);
-muzaiten::native::Json schemaToJson(const QVector<ExtensionSettingDefinition> &schema);
+muzaiten::native::Json schemaToJson(const std::vector<ExtensionSettingDefinition> &schema);
 
-QString storeFilePath(const QString &settingsDir, const QString &extensionId);
-muzaiten::native::Json loadStoredValues(const QString &settingsDir, const QString &extensionId);
-bool saveStoredValues(const QString &settingsDir, const QString &extensionId,
-                      const muzaiten::native::Json &values, QString *errorOut = nullptr);
-bool resetStoredValues(const QString &settingsDir, const QString &extensionId,
-                       QString *errorOut = nullptr);
+std::string storeFilePath(const std::string &settingsDir, const std::string &extensionId);
+muzaiten::native::Json loadStoredValues(const std::string &settingsDir, const std::string &extensionId);
+bool saveStoredValues(const std::string &settingsDir, const std::string &extensionId,
+                      const muzaiten::native::Json &values, std::string *errorOut = nullptr);
+bool resetStoredValues(const std::string &settingsDir, const std::string &extensionId,
+                       std::string *errorOut = nullptr);
 
 } // namespace ExtensionSettings

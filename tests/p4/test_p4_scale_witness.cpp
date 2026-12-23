@@ -1,7 +1,7 @@
 #include "app/AppCore.h"
 #include "app/AppPaths.h"
 #include "app/StoreGeneration.h"
-#include "runtime/JsonQt.h"
+#include "../TestJsonQt.h"
 #include "core/MetadataBlob.h"
 #include "db/Database.h"
 #include "db/SettingsStore.h"
@@ -608,11 +608,11 @@ bool seedScaleFixture(const QString &rootPath, int trackCount, ScaleFixtureInfo 
         RuntimeHost primeHost(RuntimeHost::Mode::Inline, []() -> PlaybackBackend * {
             return new ContractFakeBackend();
         });
-        CoreClient primeClient(primeHost, QStringLiteral("p4-scale-prime"));
+        CoreClient primeClient(primeHost, "p4-scale-prime");
         QString primeErr;
         QEventLoop primeLoop;
         auto failConn = primeHost.startupFailed.connectScoped([&](const StartupStorage::Report &r) {
-            primeErr = r.summary();
+            primeErr = QString::fromStdString(r.summary());
             primeLoop.quit();
         });
         auto readyConn = primeClient.ready.connectScoped([&] { primeLoop.quit(); });
@@ -631,7 +631,7 @@ bool seedScaleFixture(const QString &rootPath, int trackCount, ScaleFixtureInfo 
             t.start();
             while (t.elapsed() < 5000
                    && !muzaiten::jsonqt::boolField(
-                       primeCore->extensionHost()->handleIpc(QStringLiteral("extensions-status"), muzaiten::native::Json::object()),
+                       primeCore->extensionHost()->handleIpc("extensions-status", muzaiten::native::Json::object()),
                        "storage_ready")) {
                 QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
             }
@@ -1037,12 +1037,12 @@ private slots:
         RuntimeHost host(RuntimeHost::Mode::Inline, []() -> PlaybackBackend * {
             return new ContractFakeBackend();
         });
-        CoreClient client(host, QStringLiteral("p4-scale-client"));
+        CoreClient client(host, "p4-scale-client");
 
         QString startupErr;
         QEventLoop startLoop;
         auto failConn = host.startupFailed.connectScoped([&](const StartupStorage::Report &r) {
-            startupErr = r.summary();
+            startupErr = QString::fromStdString(r.summary());
             startLoop.quit();
         });
         auto readyConn = client.ready.connectScoped([&] { startLoop.quit(); });
@@ -1061,7 +1061,7 @@ private slots:
         // Wait for ExtensionHost startup beginApprovalChecks() -> storage_ready + serviceRoutingChanged!
         QVERIFY(QTest::qWaitFor([&] {
             return muzaiten::jsonqt::boolField(
-                core->extensionHost()->handleIpc(QStringLiteral("extensions-status"), muzaiten::native::Json::object()),
+                core->extensionHost()->handleIpc("extensions-status", muzaiten::native::Json::object()),
                 "storage_ready");
         }, 5000));
         QCoreApplication::processEvents();
@@ -1105,7 +1105,7 @@ private slots:
         extTrack.artistName = "Service Artist";
         extTrack.durationMs = 200000;
         core->player()->resetQueue({extTrack}, 0, 1);
-        session->saveCurrentQueueAs(QStringLiteral("Extension Saved Queue"));
+        session->saveCurrentQueueAs("Extension Saved Queue");
         QTRY_COMPARE_WITH_TIMEOUT(static_cast<int>(muzaiten::jsonqt::fieldArray(client.queueSnapshots(), "saved").size()),
                                   fixture.savedQueueCount + 1, 5000);
         const auto countAfterExtSave = session->coreSnapshotRefreshCount();
@@ -1235,12 +1235,12 @@ private slots:
             RuntimeHost host(RuntimeHost::Mode::Threaded, []() -> PlaybackBackend * {
                 return new ContractFakeBackend();
             });
-            CoreClient client(host, QStringLiteral("p4-scale-bench"));
+            CoreClient client(host, "p4-scale-bench");
 
             QString startupErr;
             QEventLoop startLoop;
             auto failConn = host.startupFailed.connectScoped([&](const StartupStorage::Report &r) {
-                startupErr = r.summary();
+                startupErr = QString::fromStdString(r.summary());
                 startLoop.quit();
             });
             auto readyConn = client.ready.connectScoped([&] { startLoop.quit(); });
@@ -1293,7 +1293,7 @@ private slots:
             connect(&poll, &QTimer::timeout, this, [&] {
                 client.query(settleGuard.token(), [](AppCore &c) {
                     const bool storageReady = muzaiten::jsonqt::boolField(
-                        c.extensionHost()->handleIpc(QStringLiteral("extensions-status"), muzaiten::native::Json::object()),
+                        c.extensionHost()->handleIpc("extensions-status", muzaiten::native::Json::object()),
                         "storage_ready");
                     return muzaiten::native::Json{
                         {"storage_ready", storageReady},

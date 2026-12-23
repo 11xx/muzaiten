@@ -1,45 +1,48 @@
 #pragma once
 
-#include "runtime/JsonQt.h"
 #include "domain/CoreSchema.h"
 #include "domain/CoreSql.h"
 #include "domain/HistoryStore.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/SharingProjection.h"
 #include "native/Crypto.h"
+#include "native/Json.h"
+#include "native/Utf8.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <filesystem>
 #include <map>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <unordered_map>
 
 namespace ObservedArtwork {
 namespace sql = muzaiten::domain::detail;
 namespace domain = muzaiten::domain;
 namespace md = muzaiten::musicdata;
-namespace jsonqt = muzaiten::jsonqt;
-using namespace Qt::StringLiterals;
 using Object = muzaiten::native::Json;
 using Array = muzaiten::native::Json;
 using Db = sql::Database;
 
 // The archive owns its compact passage. The digest in an occurrence is
 // only an index into this profile and never grants access to a provider.
-inline QByteArray encoded(const Object &object)
+inline std::string encoded(const Object &object)
 {
-    return jsonqt::toJsonBytes(object);
+    return muzaiten::native::dumpJson(object);
 }
 
-inline QString digest(const QByteArray &bytes)
+inline std::string digest(std::string_view bytes)
 {
-    return QString::fromStdString(muzaiten::native::sha256Hex(std::span<const uint8_t>(
-        reinterpret_cast<const uint8_t *>(bytes.constData()), static_cast<size_t>(bytes.size()))));
+    return muzaiten::native::sha256Hex(bytes);
 }
 
 inline Object coordinate(const Object &row)
 {
     Object result = Object::object();
     for (std::string_view field : {"source", "listing", "source_extension", "source_account", "kind"}) {
-        if (const auto *v = jsonqt::findField(row, field)) {
+        if (const auto *v = muzaiten::native::findField(row, field)) {
             result[std::string(field)] = *v;
         }
     }
@@ -48,36 +51,40 @@ inline Object coordinate(const Object &row)
 
 inline bool safeKey(std::string_view spelling)
 {
-    const auto token = QString::fromUtf8(spelling).trimmed();
-    if (token.isEmpty() || token.startsWith(u"//") || token.contains(u"://") || token.contains(QChar::Null))
+    const std::string token = muzaiten::native::trimUnicode(spelling);
+    if (token.empty() || token.starts_with("//") || token.find("://") != std::string::npos
+        || token.find('\0') != std::string::npos)
         return false;
-    const qsizetype colon = token.indexOf(QLatin1Char(':'));
-    if (colon > 0) {
-        bool validScheme = token.at(0).isLetter();
-        for (qsizetype i = 1; validScheme && i < colon; ++i) {
-            const QChar c = token.at(i);
-            validScheme = c.isLetterOrNumber() || c == QLatin1Char('+') || c == QLatin1Char('-') || c == QLatin1Char('.');
+    const std::size_t colon = token.find(':');
+    if (colon != std::string::npos && colon > 0) {
+        const auto isAsciiAlpha = [](char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); };
+        const auto isAsciiAlnum = [&](char c) { return isAsciiAlpha(c) || (c >= '0' && c <= '9'); };
+        bool validScheme = isAsciiAlpha(token[0]);
+        for (std::size_t i = 1; validScheme && i < colon; ++i) {
+            const char c = token[i];
+            validScheme = isAsciiAlnum(c) || c == '+' || c == '-' || c == '.';
         }
         if (validScheme) {
-            const QString scheme = token.left(colon).toLower();
-            if (scheme == u"http" || scheme == u"https" || scheme == u"file" || scheme == u"data"
-                || scheme == u"blob" || scheme == u"ftp")
+            const std::string scheme = muzaiten::native::toLowerAscii(std::string_view(token).substr(0, colon));
+            if (scheme == "http" || scheme == "https" || scheme == "file" || scheme == "data"
+                || scheme == "blob" || scheme == "ftp")
                 return false;
         }
     }
     return true;
 }
 
-inline QString pack(md::ByteView bytes)
+inline std::string pack(md::ByteView bytes)
 {
-    return QString::fromLatin1(QByteArrayView(reinterpret_cast<const char *>(bytes.data()),
-                                              qsizetype(bytes.size())).toByteArray().toBase64());
+    return muzaiten::native::toBase64(std::span<const std::uint8_t>(bytes.data(), bytes.size()));
 }
 
 inline md::Value unpack(const muzaiten::native::Json &value)
 {
-    auto raw = QByteArray::fromBase64(jsonqt::qstrVal(value).toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
-    return md::decodeRecord({reinterpret_cast<const std::uint8_t *>(raw.constData()), size_t(raw.size())});
+    const std::string b64 = muzaiten::native::getString(value).value_or(std::string{});
+    const auto raw = muzaiten::native::fromBase64(b64, true);
+    if (!raw) throw md::CodecError("Invalid base64 artwork payload");
+    return md::decodeRecord({raw->data(), raw->size()});
 }
 
 // Keep the generation lease and schema verification of a normal Core reader.
@@ -117,28 +124,28 @@ struct Snapshot {
         return q.next();
     }
 
-    Object capture(const Object &owner, const QString &expected) const
+    Object capture(const Object &owner, const std::string &expected) const
     {
-        const auto source = jsonqt::fieldObject(owner, "source");
+        const auto source = muzaiten::native::getObjectOrEmpty(owner, "source");
         const auto *listingPtr = muzaiten::native::getObject(owner, "listing");
         const auto listing = listingPtr != nullptr ? *listingPtr : source;
-        const auto extension = jsonqt::qstr(owner, "source_extension").toStdString();
-        const auto account = jsonqt::qstr(owner, "source_account").toStdString();
-        const auto scope = jsonqt::qstr(listing, "scope");
-        const bool pub = scope == "public"_L1;
+        const auto extension = muzaiten::native::getString(owner, "source_extension");
+        const auto account = muzaiten::native::getString(owner, "source_account");
+        const auto scope = muzaiten::native::getString(listing, "scope");
+        const bool pub = scope == "public";
         const Object ambiguous = {{"state", "ambiguous"}};
         const Object excluded = {{"state", "excluded"}};
-        if (extension.empty() || account.empty() || !safeKey(jsonqt::qstr(source, "key").toStdString())
-            || !safeKey(jsonqt::qstr(listing, "key").toStdString()) || jsonqt::qstr(listing, "item").isEmpty()
-            || (!scope.isEmpty() && !pub && scope != "account"_L1 && scope != "unspecified"_L1)
-            || (pub && jsonqt::qstr(source, "scope") != "public"_L1)) return excluded;
+        if (extension.empty() || account.empty() || !safeKey(muzaiten::native::getString(source, "key"))
+            || !safeKey(muzaiten::native::getString(listing, "key")) || muzaiten::native::getString(listing, "item").empty()
+            || (!scope.empty() && !pub && scope != "account" && scope != "unspecified")
+            || (pub && muzaiten::native::getString(source, "scope") != "public")) return excluded;
         const auto identity = [&](const Object &ref, std::string_view kind, bool isPublic) {
             sql::Query q(db, R"(SELECT public_id FROM ops_observation_identity
                 WHERE scope=?1 AND extension=?2 AND account=?3 AND service=?4
                   AND item=?5 AND opaque_key=?6 AND record_kind=?7)",
                 isPublic ? 0 : 1, isPublic ? "" : extension, isPublic ? "" : account,
-                jsonqt::qstr(ref, "service").toStdString(), jsonqt::qstr(ref, "item").toStdString(),
-                jsonqt::qstr(ref, "key").toStdString(), kind);
+                muzaiten::native::getString(ref, "service"), muzaiten::native::getString(ref, "item"),
+                muzaiten::native::getString(ref, "key"), kind);
             return q.next() ? std::string(q.text(0)) : std::string{};
         };
         const auto id = identity(listing, "listing", pub);
@@ -155,22 +162,22 @@ struct Snapshot {
         const auto rec = std::string(binding.text(1));
         auto held = md::decodeRecord(binding.bytes(0));
         if (binding.next() || !rec.starts_with("recording_")) return ambiguous;
-        const auto subject = identity(source, "recording", jsonqt::qstr(source, "scope") == "public"_L1);
+        const auto subject = identity(source, "recording", muzaiten::native::getString(source, "scope") == "public");
         if ((!subject.empty() && subject != rec) || (subject.empty() && source != listing
-            && (jsonqt::fieldValue(source, "key") != jsonqt::fieldValue(listing, "key")
-                || jsonqt::fieldValue(source, "item") != jsonqt::fieldValue(listing, "item")
-                || jsonqt::fieldValue(source, "service") != jsonqt::fieldValue(listing, "service"))))
+            && (muzaiten::native::getValue(source, "key") != muzaiten::native::getValue(listing, "key")
+                || muzaiten::native::getValue(source, "item") != muzaiten::native::getValue(listing, "item")
+                || muzaiten::native::getValue(source, "service") != muzaiten::native::getValue(listing, "service"))))
             return ambiguous;
         if (md::textMember(held, "scope") != (pub ? "public" : "account")
-            || md::textMember(held, "key") != jsonqt::qstr(listing, "key").toStdString()
-            || md::textMember(held, "service") != jsonqt::qstr(listing, "service").toStdString())
+            || md::textMember(held, "key") != muzaiten::native::getString(listing, "key")
+            || md::textMember(held, "service") != muzaiten::native::getString(listing, "service"))
             return excluded;
         for (auto key : {"extensions", "quality", "form"}) md::eraseMember(held, key);
         Object result = {
             {"state", "pending"},
             {"recording", rec},
-            {"listing", jsonqt::jstr(pack(md::encodeRecord(held)))},
-            {"digest", jsonqt::jstr(expected)},
+            {"listing", pack(md::encodeRecord(held))},
+            {"digest", expected},
             {"derived", privateDerived(rec)},
         };
         sql::Query rows(db, R"(SELECT a.public_id,l.body,e.body
@@ -181,7 +188,7 @@ struct Snapshot {
             JOIN ops_artwork_index x ON x.artwork_rid=a.rid JOIN record e ON e.rid=x.evidence_rid
             WHERE i.public_id=? ORDER BY a.public_id,h.rid,x.evidence_rid LIMIT 129)", rec);
         Array observations = Array::array();
-        QString artwork, link, sha;
+        std::string artwork, link, sha;
         int count = 0;
         bool denied = false, measured = false;
         while (rows.next()) {
@@ -197,8 +204,8 @@ struct Snapshot {
             const auto *value = md::member(evidence, "value");
             const auto *bytes = md::get<md::Bytes>(md::member(value, "sha256"));
             if (!bytes || bytes->size() != 32) continue;
-            auto hex = QString::fromLatin1(QByteArray(reinterpret_cast<const char *>(bytes->data()), 32).toHex());
-            if (!expected.isEmpty() && expected != hex) continue;
+            auto hex = muzaiten::native::toHex(std::span<const std::uint8_t>(bytes->data(), 32));
+            if (!expected.empty() && expected != hex) continue;
             const bool catalogue = md::textMember(evidence, "kind") == "catalogue-image/1";
             const auto *image = catalogue ? value : md::member(md::member(value, "source"), "account");
             const auto key = md::text(md::member(image, "key"));
@@ -210,22 +217,22 @@ struct Snapshot {
                 denied = true;
                 continue;
             }
-            const auto art = QString::fromUtf8(rows.text(0));
-            if (!artwork.isEmpty() && (artwork != art || sha != hex)) return ambiguous;
-            if (link.isEmpty()) link = pack(rows.bytes(1));
+            const std::string art(rows.text(0));
+            if (!artwork.empty() && (artwork != art || sha != hex)) return ambiguous;
+            if (link.empty()) link = pack(rows.bytes(1));
             artwork = art;
             sha = hex;
             const auto *sigs = md::member(value, "signatures");
             measured |= md::member(sigs, "placeholder/1") && md::member(sigs, "palette/1");
-            const std::string raw = jsonqt::jstr(pack(rows.bytes(2)));
+            const std::string raw = pack(rows.bytes(2));
             if (std::ranges::find(observations, muzaiten::native::Json(raw)) == observations.end())
                 observations.push_back(raw);
         }
-        if (!artwork.isEmpty()) {
-            result["artwork"] = jsonqt::jstr(artwork);
-            result["digest"] = jsonqt::jstr(sha);
+        if (!artwork.empty()) {
+            result["artwork"] = artwork;
+            result["digest"] = sha;
             result["evidence"] = std::move(observations);
-            result["link"] = jsonqt::jstr(link);
+            result["link"] = link;
             result["state"] = "matched";
             result["measured"] = measured;
         } else if (denied) result["state"] = "excluded";
@@ -239,13 +246,12 @@ inline void capture(const AppPaths::Profile &profile, const Db &archive, const A
                     Array &items, const Array &prefix)
 {
     const auto snapshot = Snapshot::open(profile);
-    QHash<QByteArray, QString> receipts;
+    std::unordered_map<std::string, std::string> receipts;
     bool ready = false;
-    const auto isLowerHex64 = [](const QString &s) {
+    const auto isLowerHex64 = [](std::string_view s) {
         if (s.size() != 64) return false;
-        for (const QChar c : s) {
-            const ushort u = c.unicode();
-            if (!((u >= '0' && u <= '9') || (u >= 'a' && u <= 'f'))) return false;
+        for (const char c : s) {
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
         }
         return true;
     };
@@ -254,7 +260,7 @@ inline void capture(const AppPaths::Profile &profile, const Db &archive, const A
         auto &row = items[i];
         if (!row.is_object()) continue;
         if (i < prefixSize) {
-            if (const auto *receipt = jsonqt::findField(prefix[i], "artwork_receipt")) {
+            if (const auto *receipt = muzaiten::native::findField(prefix[i], "artwork_receipt")) {
                 row["artwork_receipt"] = *receipt;
             } else {
                 row.erase("artwork_receipt");
@@ -262,19 +268,19 @@ inline void capture(const AppPaths::Profile &profile, const Db &archive, const A
             continue;
         }
         const auto &input = raw.is_array() && i < raw.size() ? raw[i] : Object::object();
-        const auto image = jsonqt::fieldObject(input, "artwork");
-        const auto expected = jsonqt::qstr(image, "sha256").toLower();
-        const bool excluded = jsonqt::boolField(input, "exclude_artwork", false)
-            || jsonqt::boolField(image, "provisional", false)
+        const auto image = muzaiten::native::getObjectOrEmpty(input, "artwork");
+        const auto expected = muzaiten::native::toLowerAscii(muzaiten::native::getString(image, "sha256"));
+        const bool excluded = muzaiten::native::getBool(input, "exclude_artwork", false)
+            || muzaiten::native::getBool(image, "provisional", false)
             || (image.contains("sha256") && !isLowerHex64(expected));
         if (!snapshot && !excluded) continue;
-        const auto rowKind = jsonqt::qstr(row, "kind");
-        if (rowKind != "track"_L1 && rowKind != "recording"_L1) continue;
+        const auto rowKind = muzaiten::native::getString(row, "kind");
+        if (rowKind != "track" && rowKind != "recording") continue;
         const auto owner = coordinate(row);
-        const auto key = jsonqt::toJsonBytes(Array::array({owner, jsonqt::jstr(expected), excluded}));
+        const auto key = muzaiten::native::dumpJson(Array::array({owner, expected, excluded}));
         if (!receipts.contains(key)) {
             auto passage = excluded ? Object{{"state", "excluded"}} : snapshot->capture(owner, expected);
-            QString token;
+            std::string token;
             if (!passage.empty()) {
                 passage["owner"] = owner;
                 auto bytes = encoded(passage);
@@ -283,13 +289,12 @@ inline void capture(const AppPaths::Profile &profile, const Db &archive, const A
                     archive.exec("CREATE TABLE IF NOT EXISTS observed_artwork(token TEXT PRIMARY KEY,passage TEXT NOT NULL)");
                     ready = true;
                 }
-                sql::write(archive, "INSERT OR IGNORE INTO observed_artwork VALUES(?,?)",
-                           token.toStdString(), bytes.toStdString());
+                sql::write(archive, "INSERT OR IGNORE INTO observed_artwork VALUES(?,?)", token, bytes);
             }
-            receipts.insert(key, token);
+            receipts.emplace(key, std::move(token));
         }
-        if (!receipts[key].isEmpty()) {
-            row["artwork_receipt"] = jsonqt::jstr(receipts[key]);
+        if (!receipts[key].empty()) {
+            row["artwork_receipt"] = receipts[key];
         }
     }
 }
@@ -297,12 +302,12 @@ inline void capture(const AppPaths::Profile &profile, const Db &archive, const A
 struct Passage {
     using Key = std::pair<md::RecordKind, std::string>;
     std::map<Key, md::Bytes> records;
-    QHash<QString, QString> recordings, listings;
+    std::unordered_map<std::string, std::string> recordings, listings;
     Object counts = {{"matched", 0}, {"unbound", 0}, {"ambiguous", 0}, {"pending", 0},
                      {"excluded", 0}, {"placeholder", 0}, {"palette", 0}, {"pdq", 0}};
     void count(std::string_view field)
     {
-        counts[std::string(field)] = jsonqt::int64Field(counts, field, 0) + 1;
+        counts[std::string(field)] = muzaiten::native::getInt64(counts, field, 0) + 1;
     }
 
     void add(md::RecordKind kind, md::Value body)
@@ -311,66 +316,66 @@ struct Passage {
         if (!records.contains(key)) records.emplace(std::move(key), md::encodeNamed(kind, body));
     }
 
-    void entity(md::RecordKind kind, const QString &id)
+    void entity(md::RecordKind kind, const std::string &id)
     {
         auto body = md::object();
-        md::setMember(body, "id", md::stringValue(id.toStdString()));
+        md::setMember(body, "id", md::stringValue(id));
         add(kind, std::move(body));
     }
 
     void select(const Db &archive, const AppPaths::Profile &profile, const Array &items, bool sharing, bool includePersonal)
     {
         using enum md::RecordKind;
-        QHash<QString, Object> cache;
+        std::unordered_map<std::string, Object> cache;
         const auto snapshot = Snapshot::open(profile);
         if (!items.is_array()) return;
         for (const auto &row : items) {
             if (!row.is_object()) { count("unbound"); continue; }
-            const auto token = jsonqt::qstr(row, "artwork_receipt");
-            if (token.isEmpty()) { count("unbound"); continue; }
+            const auto token = muzaiten::native::getString(row, "artwork_receipt");
+            if (token.empty()) { count("unbound"); continue; }
             if (!cache.contains(token)) {
-                sql::Query q(archive, "SELECT passage FROM observed_artwork WHERE token=?", token.toStdString());
+                sql::Query q(archive, "SELECT passage FROM observed_artwork WHERE token=?", token);
                 if (!q.next()) sql::fail(domain::CoreErrorCode::Rejected, "Missing saved artwork");
-                const auto raw = QByteArray(q.text(0).data(), qsizetype(q.text(0).size()));
+                const std::string_view raw = q.text(0);
                 if (digest(raw) != token) sql::fail(domain::CoreErrorCode::Rejected, "Damaged saved artwork");
-                auto parsedSaved = jsonqt::parseJsonObject(raw);
+                auto parsedSaved = muzaiten::native::parseJsonObject(raw);
                 auto saved = parsedSaved ? std::move(*parsedSaved) : Object::object();
-                const auto sha = jsonqt::qstr(saved, "digest");
+                const auto sha = muzaiten::native::getString(saved, "digest");
                 // The descriptor pins the original before a signer finishes.
                 // An unpinned miss cannot acquire a later edition's image.
-                if (snapshot && !jsonqt::boolField(saved, "measured", false) && !sha.isEmpty()
-                    && jsonqt::qstr(saved, "state") != "excluded"_L1) {
-                    const auto held = snapshot->capture(jsonqt::fieldObject(saved, "owner"), sha);
-                    if (jsonqt::qstr(held, "state") == "matched"_L1
-                        && jsonqt::fieldValue(held, "recording") == jsonqt::fieldValue(saved, "recording")
-                        && jsonqt::fieldValue(held, "listing") == jsonqt::fieldValue(saved, "listing")
+                if (snapshot && !muzaiten::native::getBool(saved, "measured", false) && !sha.empty()
+                    && muzaiten::native::getString(saved, "state") != "excluded") {
+                    const auto held = snapshot->capture(muzaiten::native::getObjectOrEmpty(saved, "owner"), sha);
+                    if (muzaiten::native::getString(held, "state") == "matched"
+                        && muzaiten::native::getValue(held, "recording") == muzaiten::native::getValue(saved, "recording")
+                        && muzaiten::native::getValue(held, "listing") == muzaiten::native::getValue(saved, "listing")
                         && (!saved.contains("artwork")
-                            || (jsonqt::fieldValue(held, "artwork") == jsonqt::fieldValue(saved, "artwork")
-                                && jsonqt::fieldValue(held, "link") == jsonqt::fieldValue(saved, "link")))) {
-                        saved["artwork"] = jsonqt::fieldValue(held, "artwork");
-                        saved["evidence"] = jsonqt::fieldValue(held, "evidence");
-                        saved["link"] = jsonqt::fieldValue(held, "link");
+                            || (muzaiten::native::getValue(held, "artwork") == muzaiten::native::getValue(saved, "artwork")
+                                && muzaiten::native::getValue(held, "link") == muzaiten::native::getValue(saved, "link")))) {
+                        saved["artwork"] = muzaiten::native::getValue(held, "artwork");
+                        saved["evidence"] = muzaiten::native::getValue(held, "evidence");
+                        saved["link"] = muzaiten::native::getValue(held, "link");
                         saved["state"] = "matched";
                     }
                 }
-                cache.insert(token, std::move(saved));
+                cache.emplace(token, std::move(saved));
             }
-            const auto saved = cache.value(token);
-            if (jsonqt::fieldValue(saved, "owner") != coordinate(row)
-                || jsonqt::qstr(saved, "state") == "excluded"_L1) {
+            const auto &saved = cache.at(token);
+            if (muzaiten::native::getValue(saved, "owner") != coordinate(row)
+                || muzaiten::native::getString(saved, "state") == "excluded") {
                 count("excluded");
                 continue;
             }
-            if (jsonqt::qstr(saved, "state") == "ambiguous"_L1) { count("ambiguous"); continue; }
-            const auto rec = jsonqt::qstr(saved, "recording");
-            if (sharing && (jsonqt::boolField(saved, "derived", false)
-                            || (snapshot && snapshot->privateDerived(rec.toStdString()))))
+            if (muzaiten::native::getString(saved, "state") == "ambiguous") { count("ambiguous"); continue; }
+            const auto rec = muzaiten::native::getString(saved, "recording");
+            if (sharing && (muzaiten::native::getBool(saved, "derived", false)
+                            || (snapshot && snapshot->privateDerived(rec))))
                 throw md::CodecError("PRIV-SHARING-PRIVATE-DERIVED");
             entity(Recording, rec);
-            recordings.insert(jsonqt::qstr(row, "occurrence_id"), rec);
-            if (jsonqt::qstr(saved, "state") == "pending"_L1) { count("pending"); continue; }
+            recordings[muzaiten::native::getString(row, "occurrence_id")] = rec;
+            if (muzaiten::native::getString(saved, "state") == "pending") { count("pending"); continue; }
             bool admitted = false, placeholder = false, palette = false, pdq = false;
-            for (const auto &image : jsonqt::fieldArray(saved, "evidence")) {
+            for (const auto &image : muzaiten::native::getArrayOrEmpty(saved, "evidence")) {
                 auto evidence = unpack(image);
                 if (sharing && (!includePersonal || md::textMember(evidence, "kind") != "catalogue-image/1"
                     || md::textMember(evidence, "class") == "private")) continue;
@@ -382,11 +387,11 @@ struct Passage {
                 admitted = true;
             }
             if (!admitted) { count("excluded"); continue; }
-            auto listing = unpack(jsonqt::fieldValue(saved, "listing"));
-            listings.insert(jsonqt::qstr(row, "occurrence_id"), QString::fromUtf8(md::textMember(listing, "id")));
+            auto listing = unpack(muzaiten::native::getValue(saved, "listing"));
+            listings[muzaiten::native::getString(row, "occurrence_id")] = std::string(md::textMember(listing, "id"));
             add(Listing, std::move(listing));
-            entity(Artwork, jsonqt::qstr(saved, "artwork"));
-            add(Link, unpack(jsonqt::fieldValue(saved, "link")));
+            entity(Artwork, muzaiten::native::getString(saved, "artwork"));
+            add(Link, unpack(muzaiten::native::getValue(saved, "link")));
             count("matched");
             if (placeholder) count("placeholder");
             if (palette) count("palette");

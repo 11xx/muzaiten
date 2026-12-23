@@ -1,10 +1,19 @@
 #include "runtime/LibraryReader.h"
+#include <cassert>
+#include <charconv>
+#include <cstdlib>
+#include <format>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
 #include "runtime/CoreErrorClassify.h"
 #include "runtime/LocalCatalogue.h"
 
 #include "app/LegacyConversion.h"
 #include "core/AllocatorTuning.h"
-#include "runtime/JsonQt.h"
+#include "native/Json.h"
+#include "native/Utf8.h"
 #include "core/MediaRef.h"
 #include "core/ScanReadWitness.h"
 #include "db/AsyncStoreWorker.h"
@@ -28,10 +37,6 @@
 #include "scanner/DirectoryExclusion.h"
 #include "scrobble/ListenHistoryStore.h"
 
-#include <QHash>
-#include <QMap>
-#include <QSet>
-#include <QVarLengthArray>
 
 #include <mutex>
 #include <algorithm>
@@ -107,10 +112,10 @@ namespace {
 
 class ReadStores final {
 public:
-    ReadStores(LibraryReader::Paths storePaths, const QString &coreFile)
-        : importLane(coreFile.isEmpty() && storePaths.selectedHistory
+    ReadStores(LibraryReader::Paths storePaths, const std::string &coreFile)
+        : importLane(coreFile.empty() && storePaths.selectedHistory
                          ? storePaths.selectedHistory->corePath().filePath()
-                         : coreFile.toStdString(),
+                         : coreFile,
                      [this] { core.store.reset(); }), paths(std::move(storePaths)),
           library(muzaiten::native::randomUuidV4()),
           playlists(muzaiten::native::randomUuidV4()), m_featuresStamp(featureStamp(this->paths.features))
@@ -194,26 +199,26 @@ public:
     std::uint64_t browseScanEpoch = 0;
     LibraryReader::CoreCache core;
 private:
-    static qint64 featureStamp(const QString &path)
+    static std::int64_t featureStamp(const std::string &path)
     {
-        if (path.isEmpty()) return 0;
+        if (path.empty()) return 0;
         struct stat st{};
-        const std::string native = path.toStdString();
+        const std::string native = path;
         if (::stat(native.c_str(), &st) != 0) return 0;
-        const qint64 mtimeMs = static_cast<qint64>(st.st_mtim.tv_sec) * 1000
-            + static_cast<qint64>(st.st_mtim.tv_nsec) / 1'000'000;
-        return mtimeMs ^ static_cast<qint64>(st.st_size);
+        const std::int64_t mtimeMs = static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1000
+            + static_cast<std::int64_t>(st.st_mtim.tv_nsec) / 1'000'000;
+        return mtimeMs ^ static_cast<std::int64_t>(st.st_size);
     }
     void refreshFeatures()
     {
-        const qint64 stamp = featureStamp(paths.features);
+        const std::int64_t stamp = featureStamp(paths.features);
         if (!m_features || (!m_features->isOpen() && stamp != m_featuresStamp)) {
-            m_features = std::make_unique<FeatureStore>(paths.features.toStdString());
+            m_features = std::make_unique<FeatureStore>(paths.features);
             m_featuresStamp = stamp;
         }
     }
     std::unique_ptr<FeatureStore> m_features;
-    qint64 m_featuresStamp = 0;
+    std::int64_t m_featuresStamp = 0;
 };
 }
 
@@ -282,13 +287,13 @@ struct PublishBrowsePayload {
 
 class LibraryReader::Impl final {
 public:
-    Impl(muzaiten::native::EventLoop &loop, muzaiten::native::AliveToken ownerAlive, Paths paths, const QString &coreFile)
+    Impl(muzaiten::native::EventLoop &loop, muzaiten::native::AliveToken ownerAlive, Paths paths, const std::string &coreFile)
         : workers(loop, ownerAlive, 2, [paths, coreFile] { return std::make_unique<ReadStores>(paths, coreFile); })
         , budgets(std::make_shared<BudgetState>())
         , routing(std::make_shared<RoutingState>())
         , scanActivity(std::make_shared<ScanActivityState>())
     {
-        if (!coreFile.isEmpty()) catalogue = std::make_unique<AsyncStoreWorker<ReadStores>>(loop, std::move(ownerAlive), 1,
+        if (!coreFile.empty()) catalogue = std::make_unique<AsyncStoreWorker<ReadStores>>(loop, std::move(ownerAlive), 1,
             [paths = std::move(paths), coreFile] { return std::make_unique<ReadStores>(paths, coreFile); });
     }
     AsyncStoreWorker<ReadStores> workers;
@@ -371,7 +376,7 @@ LibraryReader::LibraryReader(Paths paths)
 LibraryReader::LibraryReader(Paths paths, std::shared_ptr<const muzaiten::domain::CorePath> catalogue)
     : m_catalogue(std::move(catalogue))
     , m_impl(std::make_unique<Impl>(muzaiten::native::EventLoop::requireCurrent(), m_alive.token(), std::move(paths),
-                                    m_catalogue ? QString::fromStdString(m_catalogue->filePath()) : QString()))
+                                    m_catalogue ? m_catalogue->filePath() : std::string()))
 {
 }
 
@@ -400,55 +405,55 @@ void LibraryReader::setScanRunning(bool running)
     m_impl->scanActivity->setRunning(running);
 }
 
-static std::optional<qint64> listenSeconds(const muzaiten::musicdata::Value &body)
+static std::optional<std::int64_t> listenSeconds(const muzaiten::musicdata::Value &body)
 {
     using namespace muzaiten::musicdata;
     const auto *utc = member(member(body, "at"), "utc");
     if (const auto *positive = get<std::uint64_t>(utc))
-        return static_cast<qint64>(*positive / 1000);
+        return static_cast<std::int64_t>(*positive / 1000);
     if (const auto *negative = get<Negative>(utc))
-        return -1 - static_cast<qint64>(negative->argument / 1000);
+        return -1 - static_cast<std::int64_t>(negative->argument / 1000);
     return std::nullopt;
 }
 
-std::expected<QList<ScrobbleDeliveryStore::Listen>, QString> LibraryReader::selectedListens(
-    const muzaiten::domain::HistoryPath &path, const QStringList &ids)
+std::expected<std::vector<ScrobbleDeliveryStore::Listen>, std::string> LibraryReader::selectedListens(
+    const muzaiten::domain::HistoryPath &path, const std::vector<std::string> &ids)
 {
     const auto history = muzaiten::domain::HistoryStore::open(path);
-    if (!history) return std::unexpected(QString::fromStdString(Async::errorFromCore(history.error()).message));
+    if (!history) return std::unexpected(Async::errorFromCore(history.error()).message);
     std::vector<std::string> keys;
-    for (const auto &id : ids) keys.push_back(id.toStdString());
+    for (const auto &id : ids) keys.push_back(id);
     const auto rows = history->nativeListens(keys);
-    if (!rows) return std::unexpected(QString::fromStdString(Async::errorFromCore(rows.error()).message));
-    QList<ScrobbleDeliveryStore::Listen> result;
+    if (!rows) return std::unexpected(Async::errorFromCore(rows.error()).message);
+    std::vector<ScrobbleDeliveryStore::Listen> result;
     try {
         for (const auto &row : *rows) {
             const auto seconds = listenSeconds(muzaiten::musicdata::decodeRecord(row.listen.body));
-            const auto snapshot = muzaiten::jsonqt::parseJsonObject(row.snapshot);
+            const auto snapshot = muzaiten::native::parseJsonObject(row.snapshot);
             if (!seconds || !snapshot || snapshot->empty())
-                return std::unexpected(QStringLiteral("Selected listen is missing its time or track"));
-            result.append({*row.listen.id, *seconds,
+                return std::unexpected("Selected listen is missing its time or track");
+            result.push_back({*row.listen.id, *seconds,
                            ListenHistoryStore::trackFromSnapshot(*snapshot)});
         }
     } catch (const muzaiten::musicdata::CodecError &) {
-        return std::unexpected(QStringLiteral("Could not decode the selected listen"));
+        return std::unexpected("Could not decode the selected listen");
     }
     return result;
 }
 
-QList<ListenHistoryStore::HistoryRow> LibraryReader::Stores::historyRows(int limit, int offset) const
+std::vector<ListenHistoryStore::HistoryRow> LibraryReader::Stores::historyRows(int limit, int offset) const
 {
     const int safeOffset = std::max(0, offset);
     if (!selectedHistory) {
         const int effectiveLimit = limit > 0 ? limit : history.totalCount();
         if (effectiveLimit <= 0) return {};
         const auto rows = history.historyRows(effectiveLimit, safeOffset);
-        return QList<ListenHistoryStore::HistoryRow>(rows.begin(), rows.end());
+        return std::vector<ListenHistoryStore::HistoryRow>(rows.begin(), rows.end());
     }
     using namespace muzaiten;
     const auto snapshot = domain::HistoryStore::open(*selectedHistory);
     if (!snapshot) throw AsyncStoreRejection(Async::errorFromCore(snapshot.error(), "listen_history"));
-    QList<ListenHistoryStore::HistoryRow> rows;
+    std::vector<ListenHistoryStore::HistoryRow> rows;
     std::optional<LibraryReader::CoreCache::Handle> cachedCore;
     std::optional<domain::CoreStore> fallbackCore;
     bool coreAttempted = false;
@@ -483,8 +488,7 @@ QList<ListenHistoryStore::HistoryRow> LibraryReader::Stores::historyRows(int lim
             row.timeKnown = seconds.has_value();
             row.listenId = *entry.listen.id;
             row.listenedAtSecs = seconds.value_or(0);
-            const auto parsedSnap = muzaiten::jsonqt::parseJsonObject(
-                QByteArray::fromRawData(entry.snapshot.data(), static_cast<qsizetype>(entry.snapshot.size())));
+            const auto parsedSnap = muzaiten::native::parseJsonObject(entry.snapshot);
             row.track = ListenHistoryStore::trackFromSnapshot(
                 parsedSnap ? *parsedSnap : muzaiten::native::Json::object());
             if (entry.snapshot.empty()) {
@@ -498,7 +502,7 @@ QList<ListenHistoryStore::HistoryRow> LibraryReader::Stores::historyRows(int lim
                 row.track.albumTitle = text("album");
                 if (const auto *duration = musicdata::get<std::uint64_t>(musicdata::member(display, "duration_ms"));
                         duration && *duration <= INT64_MAX)
-                    row.track.durationMs = static_cast<qint64>(*duration);
+                    row.track.durationMs = static_cast<std::int64_t>(*duration);
             }
             if (row.track.title.empty()) {
                 const auto id = musicdata::textMember(body, "recording");
@@ -529,9 +533,9 @@ int LibraryReader::Stores::totalListens() const
     return static_cast<int>(*count);
 }
 
-int LibraryReader::Stores::deliveryCount(const QString &destination, bool sent) const
+int LibraryReader::Stores::deliveryCount(const std::string &destination, bool sent) const
 {
-    const std::string dest = destination.toStdString();
+    const std::string dest = destination;
     ScrobbleDeliveryStore *activeDelivery = delivery ? delivery : (ensureDelivery ? ensureDelivery() : nullptr);
     if (activeDelivery) return activeDelivery->countWithLegacy(dest, sent);
     return sent ? history.sentCount(dest) : history.pendingCount(dest);
@@ -558,7 +562,7 @@ Async::RequestId LibraryReader::enqueue(muzaiten::native::AliveToken context, As
                 throw AsyncStoreFault(Async::classifyStorageMessage(nativeFailures.error(), "library_read"));
         }, [this, done = std::move(done)](Async::RequestId id, Async::Revision rev,
                                           Async::Status status, Async::Error error) mutable {
-            if (status == Async::Status::Failed) readFailed(id, QString::fromStdString(error.message));
+            if (status == Async::Status::Failed) readFailed(id, error.message);
             done(id, rev, status, std::move(error));
         });
 }
@@ -575,14 +579,14 @@ T requireRead(CoreResult<T> result, const std::string &operation = "library_read
 }
 
 struct DirectoryBudget {
-    qsizetype limit = 64 * 1024 * 1024;
+    std::size_t limit = 64 * 1024 * 1024;
     std::string operation = "local_directory";
     std::string message = "The local directory exceeds the explorer's memory limit";
-    qsizetype observed = 0;
+    std::size_t observed = 0;
 
-    void accept(qsizetype bytes)
+    void accept(std::ptrdiff_t bytes)
     {
-        observed += bytes;
+        if (bytes > 0) observed += static_cast<std::size_t>(bytes);
         if (observed > limit) {
             Async::Error err;
             err.kind = Async::ErrorKind::BudgetRefused;
@@ -590,8 +594,8 @@ struct DirectoryBudget {
             err.operation = operation;
             err.resourceKind = "memory";
             err.unit = "bytes";
-            err.budget = static_cast<qint64>(limit);
-            err.observed = static_cast<qint64>(observed);
+            err.budget = static_cast<std::int64_t>(limit);
+            err.observed = static_cast<std::int64_t>(observed);
             err.message = message;
             throw AsyncStoreRejection(std::move(err));
         }
@@ -599,34 +603,34 @@ struct DirectoryBudget {
 };
 
 LibraryReader::DirectoryRows selectedDirectory(const CorePath &path, ReadStores &owned,
-    const QString &directory, const LibraryReader::ReadBudgets &budgets, const std::function<bool()> &cancelled)
+    const std::string &directory, const LibraryReader::ReadBudgets &budgets, const std::function<bool()> &cancelled)
 {
-    const auto scope = configuredLocalRoots(owned.library, directory.toStdString());
+    const auto scope = configuredLocalRoots(owned.library, directory);
     const auto excluded = owned.library.effectiveExcludedDirectories();
     if (cancelled()) return {};
     auto [core, snapshot] = owned.core.acquire(path, "local_directory");
     LibraryReader::DirectoryRows rows;
-    QSet<QString> directories;
+    std::unordered_set<std::string> directories;
     std::unordered_set<std::string> files;
     DirectoryBudget budget{budgets.directoryMemoryBytes, "local_directory",
         "The local directory exceeds the explorer's memory limit"};
     const auto addDirectory = [&](std::string_view native) {
         const auto display = representablePath(native);
         if (display.empty()) {
-            budget.accept(sizeof(QString) + static_cast<qsizetype>(native.size()));
+            budget.accept(sizeof(std::string) + static_cast<std::ptrdiff_t>(native.size()));
             rows.hasUnrepresentableNames = true;
             return;
         }
-        const QString displayQ = QString::fromStdString(display);
+        const std::string displayQ = display;
         if (directories.contains(displayQ)) return;
         struct stat st{};
         if (::lstat(display.c_str(), &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) return;
-        budget.accept(sizeof(QString) + displayQ.size() * sizeof(QChar));
+        budget.accept(sizeof(std::string) + displayQ.size() * sizeof(char16_t));
         directories.insert(displayQ);
     };
-    const std::string name = directory.toStdString();
+    const std::string name = directory;
     struct stat parentSt{};
-    const bool canOpen = directory.isEmpty()
+    const bool canOpen = directory.empty()
         || (::lstat(name.c_str(), &parentSt) == 0 && !S_ISLNK(parentSt.st_mode) && S_ISDIR(parentSt.st_mode));
     if (canOpen) requireRead(core.visitLocalDirectory(name, scope, {addDirectory, [&](const LocalDirectoryFile &file) {
         const auto display = representablePath(file.path);
@@ -638,29 +642,29 @@ LibraryReader::DirectoryRows selectedDirectory(const CorePath &path, ReadStores 
         auto projected = projectLocalFile(file, display);
         auto &track = projected.first;
         applyLocalRating(core, track, std::string(file.recording), cancelled);
-        budget.accept(sizeof(Track) + static_cast<qsizetype>(display.size()) * sizeof(QChar) * 3
-            + std::max<qint64>(file.archiveSize, 0));
+        budget.accept(sizeof(Track) + static_cast<std::ptrdiff_t>(display.size()) * sizeof(char16_t) * 3
+            + std::max<std::int64_t>(file.archiveSize, 0));
         files.insert(display);
         rows.hasPendingFiles = rows.hasPendingFiles || file.pending;
         rows.tracks.push_back(std::move(track));
     }}, cancelled, &excluded));
-    const auto directoryLess = [](const QString &a, const QString &b) {
-        const auto order = QString::localeAwareCompare(a, b);
+    const auto directoryLess = [](const std::string &a, const std::string &b) {
+        const auto order = ::strcoll(a.c_str(), b.c_str());
         return order == 0 ? a < b : order < 0;
     };
     const auto sortDirectories = [&] {
-        auto result = directories.values();
+        std::vector<std::string> result(directories.begin(), directories.end());
         std::sort(result.begin(), result.end(), directoryLess);
         return result;
     };
     rows.directories = sortDirectories();
-    if (!directory.isEmpty() && rows.directories.isEmpty() && rows.tracks.isEmpty()) {
+    if (!directory.empty() && rows.directories.empty() && rows.tracks.empty()) {
         requireRead(core.visitLocalDirectory({}, configuredLocalRoots(owned.library, {}), {addDirectory, {}}, cancelled, &excluded));
         rows.rootDirectories = sortDirectories();
     }
     std::sort(rows.tracks.begin(), rows.tracks.end(), [](const Track &a, const Track &b) {
-        return std::tuple(a.discNumber, a.trackNumber, QString::fromStdString(a.filename).toLower(), a.path)
-            < std::tuple(b.discNumber, b.trackNumber, QString::fromStdString(b.filename).toLower(), b.path);
+        return std::tuple(a.discNumber, a.trackNumber, muzaiten::native::toLowerAscii(a.filename), a.path)
+            < std::tuple(b.discNumber, b.trackNumber, muzaiten::native::toLowerAscii(b.filename), b.path);
     });
     return rows;
 }
@@ -686,7 +690,7 @@ int yearOfSv(std::string_view originalDate, std::string_view date) noexcept
     return parseFourDigitYearSv(date);
 }
 
-int cmpInt64(qint64 a, qint64 b) noexcept
+int cmpInt64(std::int64_t a, std::int64_t b) noexcept
 {
     return a < b ? -1 : (a > b ? 1 : 0);
 }
@@ -718,22 +722,22 @@ struct TrackFilterMatcher {
     bool isEmpty = true;
     bool isAscii = true;
     std::string asciiLower;
-    QString wide;
+    std::string wide;
 
-    explicit TrackFilterMatcher(const QString &filter)
-        : isEmpty(filter.isEmpty())
+    explicit TrackFilterMatcher(const std::string &filter)
+        : isEmpty(filter.empty())
         , wide(filter)
     {
         if (isEmpty) return;
         asciiLower.reserve(static_cast<std::size_t>(filter.size()));
-        for (const QChar ch : filter) {
-            const ushort u = ch.unicode();
+        for (const char ch : filter) {
+            const unsigned char u = static_cast<unsigned char>(ch);
             if (u >= 0x80) {
                 isAscii = false;
                 asciiLower.clear();
                 break;
             }
-            char c = static_cast<char>(u);
+            char c = ch;
             if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
             asciiLower.push_back(c);
         }
@@ -744,8 +748,7 @@ struct TrackFilterMatcher {
         if (isEmpty) return true;
         if (fieldUtf8.empty()) return false;
         if (isAscii) return containsAsciiCi(fieldUtf8, asciiLower);
-        return QString::fromUtf8(fieldUtf8.data(), static_cast<qsizetype>(fieldUtf8.size()))
-            .contains(wide, Qt::CaseInsensitive);
+        return muzaiten::native::containsCaseInsensitive(fieldUtf8, wide);
     }
 };
 
@@ -914,7 +917,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
     auto [core, snapshot] = owned.core.acquire(path, "local_catalogue");
     auto revision = requireRead(core.localCatalogueRevision(), "local_catalogue");
     const bool reindexRequested = budgetState.consumeReindex();
-    const bool needsBrowse = query.selectedFiles.isEmpty();
+    const bool needsBrowse = query.selectedFiles.empty();
 
     // Shared zero-copy mmap path: when a fresh catalogue.idx covers the default
     // AlbumArtist browse view without placeholders, serve Artists / Albums / Tracks
@@ -995,7 +998,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
     if (query.page == Page::Artists) {
         if (mappedBrowse) {
             const auto artists = mappedBrowse->browseArtists();
-            result.artists.reserve(static_cast<qsizetype>(artists.size()));
+            result.artists.reserve(static_cast<std::ptrdiff_t>(artists.size()));
             for (std::size_t i = 0; i < artists.size(); ++i) {
                 result.artists.push_back(mappedBrowse->materializeBrowseArtist(static_cast<std::uint32_t>(i)));
             }
@@ -1012,7 +1015,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             });
         } else {
             std::stable_sort(result.artists.begin(), result.artists.end(), [](const Artist &a, const Artist &b) {
-                const int order = QString::localeAwareCompare(QString::fromStdString(a.name), QString::fromStdString(b.name));
+                const int order = ::strcoll(a.name.c_str(), b.name.c_str());
                 return order != 0 ? order < 0 : a.browseId < b.browseId;
             });
         }
@@ -1022,7 +1025,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
     DirectoryBudget budget{editions ? budgets.playlistMemoryBytes : budgets.directoryMemoryBytes, "local_catalogue_tracks",
         "The selected track list exceeds the memory limit"};
     std::unordered_set<std::string> acceptedKeys;
-    const std::string sourceFileStr(query.sourceFile.constData(), static_cast<std::size_t>(query.sourceFile.size()));
+    const std::string sourceFileStr(query.sourceFile.data(), static_cast<std::size_t>(query.sourceFile.size()));
     const auto matchesSelectedFile = [&](const LocalDirectoryFile &file, const Track &expected) {
         if (file.placementVersion == expected.localFile->placementVersion)
             return scanWitnessMatchesPersisted(expected.localFile->observed, file.observed);
@@ -1050,7 +1053,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                     if (expected && !matchesSelectedFile(file, *expected)) return;
                     auto track = projectBrowseFile(file, source, album);
                     if (!editions && acceptedKeys.contains(track.selectionKey())) return;
-                    budget.accept(sizeof(Track) + 6 * static_cast<qsizetype>(source.path.size()) + std::max<qint64>(file.archiveSize, 0));
+                    budget.accept(sizeof(Track) + 6 * static_cast<std::ptrdiff_t>(source.path.size()) + std::max<std::int64_t>(file.archiveSize, 0));
                     if (!editions) acceptedKeys.insert(track.selectionKey());
                     if (!source.slot.empty()) acceptedSlots.insert(source.slot);
                     result.tracks.push_back(std::move(track));
@@ -1082,12 +1085,12 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                 throw AsyncStoreRejection("Album edition is unavailable");
             const auto start = result.tracks.size();
             append(album, nullptr);
-            if (result.tracks.size() - start != album.display.trackCount)
+            if (static_cast<int>(result.tracks.size() - start) != album.display.trackCount)
                 throw AsyncStoreRejection("Album edition is incomplete");
         };
         for (const auto &keyQ : query.albums) {
             if (cancelled()) return {};
-            const std::string key = keyQ.toStdString();
+            const std::string key = keyQ;
             if (mappedBrowse) {
                 const auto index = mappedBrowse->findBrowseAlbum(key);
                 if (!index) throw AsyncStoreRejection("Album edition is unavailable");
@@ -1105,12 +1108,12 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
         }
         return result;
     }
-    const auto applyPendingRatings = [&](const std::vector<std::pair<qsizetype, std::string>> &pendingRatings) {
+    const auto applyPendingRatings = [&](const std::vector<std::pair<std::ptrdiff_t, std::string>> &pendingRatings) {
         if (cancelled() || pendingRatings.empty()) return;
         std::vector<std::string> subjects;
-        std::unordered_map<std::string, std::vector<qsizetype>> tracksBySubject;
+        std::unordered_map<std::string, std::vector<std::ptrdiff_t>> tracksBySubject;
         for (const auto &[trackIdx, rec] : pendingRatings) {
-            if (rec.empty() || trackIdx < 0 || trackIdx >= result.tracks.size()) continue;
+            if (rec.empty() || trackIdx < 0 || trackIdx >= static_cast<std::ptrdiff_t>(result.tracks.size())) continue;
             auto &indices = tracksBySubject[rec];
             if (indices.empty()) subjects.push_back(rec);
             indices.push_back(trackIdx);
@@ -1121,11 +1124,11 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
         for (std::size_t i = 0; i < subjects.size(); ++i) {
             const auto it = tracksBySubject.find(subjects[i]);
             if (it == tracksBySubject.end()) continue;
-            for (const qsizetype idx : it->second) applyActiveRating(result.tracks[idx], active[i]);
+            for (const std::ptrdiff_t idx : it->second) applyActiveRating(result.tracks[idx], active[i]);
         }
     };
-    if (!query.selectedFiles.isEmpty()) {
-        std::vector<std::pair<qsizetype, std::string>> pendingRatings;
+    if (!query.selectedFiles.empty()) {
+        std::vector<std::pair<std::ptrdiff_t, std::string>> pendingRatings;
         for (const auto &track : query.selectedFiles) {
             if (cancelled()) return {};
             if (!track.localFile) {
@@ -1140,7 +1143,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                 const auto before = result.tracks.size();
                 const auto album = owned.browse.albums.find(track.localCatalogue->albumKey);
                 if (album != owned.browse.albums.end()) append(album->second, &track);
-                for (qsizetype i = before; i < result.tracks.size(); ++i) {
+                for (std::ptrdiff_t i = before; i < static_cast<std::ptrdiff_t>(result.tracks.size()); ++i) {
                     if (result.tracks[i].localCatalogue)
                         pendingRatings.push_back({i, result.tracks[i].localCatalogue->recording});
                 }
@@ -1206,7 +1209,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
         applyPendingRatings(pendingRatings);
         return result;
     }
-    const bool allArtistsMode = query.allArtists && query.artist.isEmpty();
+    const bool allArtistsMode = query.allArtists && query.artist.empty();
     const TrackFilterMatcher filterMatcher(query.filter);
 
     if (mappedBrowse) {
@@ -1214,7 +1217,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
         const auto allArtistAlbums = mappedBrowse->browseArtistAlbums();
         std::span<const std::uint32_t> artistAlbums;
         if (!allArtistsMode) {
-            const std::string artistKeyUtf8 = query.artist.toStdString();
+            const std::string artistKeyUtf8 = query.artist;
             auto artIdxOpt = mappedBrowse->findBrowseArtist(artistKeyUtf8);
             if (!artIdxOpt && !artistKeyUtf8.empty()) {
                 const auto allArtists = mappedBrowse->browseArtists();
@@ -1246,18 +1249,18 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             : muzaiten::projections::CatalogueDelta::Snapshot{};
 
         if (query.page == Page::Albums) {
-            const auto attachMappedAlbumRatings = [&](const QVector<BrowseAlbum> &ownedAlbums) -> bool {
-                if (ownedAlbums.isEmpty()) return true;
+            const auto attachMappedAlbumRatings = [&](const std::vector<BrowseAlbum> &ownedAlbums) -> bool {
+                if (ownedAlbums.empty()) return true;
                 const auto install = requireRead(core.installation());
 
                 struct PersonalRatingSummary {
                     PersonalState state = PersonalState::Unobserved;
                     std::optional<unsigned> score;
                 };
-                QHash<qsizetype, PersonalRatingSummary> releaseRatings;
+                std::unordered_map<std::ptrdiff_t, PersonalRatingSummary> releaseRatings;
                 std::vector<std::string> releaseSubjects;
-                QVector<qsizetype> releaseRows;
-                for (qsizetype row = 0; row < result.albums.size(); ++row) {
+                std::vector<std::ptrdiff_t> releaseRows;
+                for (std::ptrdiff_t row = 0; row < static_cast<std::ptrdiff_t>(result.albums.size()); ++row) {
                     if (cancelled()) return false;
                     const auto &key = result.albums[row].browseId;
                     if (!key.starts_with("release_")) continue;
@@ -1266,22 +1269,22 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                 }
                 if (!releaseSubjects.empty()) {
                     const auto active = requireRead(core.activeRatings(install.listener, releaseSubjects, {}, {{}, cancelled}));
-                    for (qsizetype i = 0; i < releaseRows.size(); ++i) {
+                    for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(releaseRows.size()); ++i) {
                         const auto &rating = active[static_cast<std::size_t>(i)];
-                        releaseRatings.insert(releaseRows[i], {rating.state, rating.score});
+                        releaseRatings[releaseRows[i]] = {rating.state, rating.score};
                     }
                 }
                 if (cancelled()) return false;
 
                 struct TrackEntry {
-                    qsizetype albumRow = 0;
+                    std::ptrdiff_t albumRow = 0;
                     const BrowseFile *source = nullptr;
-                    qsizetype recordingIndex = -1;
+                    std::ptrdiff_t recordingIndex = -1;
                 };
                 std::vector<TrackEntry> entries;
                 std::vector<std::string> recordingSubjects;
-                std::unordered_map<std::string, qsizetype> recordingIndexById;
-                for (qsizetype row = 0; row < ownedAlbums.size(); ++row) {
+                std::unordered_map<std::string, std::ptrdiff_t> recordingIndexById;
+                for (std::ptrdiff_t row = 0; row < static_cast<std::ptrdiff_t>(ownedAlbums.size()); ++row) {
                     if (cancelled()) return false;
                     const auto &album = ownedAlbums[row];
                     const std::size_t count = album.sources.size();
@@ -1294,14 +1297,14 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                             if (seenSlots.contains(slotKey)) continue;
                             seenSlots.insert(slotKey);
                         }
-                        qsizetype recIdx = -1;
+                        std::ptrdiff_t recIdx = -1;
                         auto recording = album.recordingId(source);
                         if (!recording.empty()) {
                             const auto it = recordingIndexById.find(recording);
                             if (it != recordingIndexById.end()) {
                                 recIdx = it->second;
                             } else {
-                                recIdx = static_cast<qsizetype>(recordingSubjects.size());
+                                recIdx = static_cast<std::ptrdiff_t>(recordingSubjects.size());
                                 recordingIndexById.emplace(recording, recIdx);
                                 recordingSubjects.push_back(std::move(recording));
                             }
@@ -1318,16 +1321,16 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                 }
                 if (cancelled()) return false;
 
-                QVector<qint64> ratingSums(result.albums.size(), 0);
-                QVector<int> ratingCounts(result.albums.size(), 0);
+                std::vector<std::int64_t> ratingSums(result.albums.size(), 0);
+                std::vector<int> ratingCounts(result.albums.size(), 0);
                 std::vector<FilePlacementHandle> unobservedFiles;
-                std::vector<qsizetype> unobservedAlbumRows;
+                std::vector<std::ptrdiff_t> unobservedAlbumRows;
                 for (const auto &entry : entries) {
                     if (cancelled()) return false;
                     if (entry.recordingIndex >= 0) {
                         const auto &rating = recordingRatings[static_cast<std::size_t>(entry.recordingIndex)];
                         if (rating.state == PersonalState::Set && rating.score) {
-                            ratingSums[entry.albumRow] += static_cast<qint64>(*rating.score);
+                            ratingSums[entry.albumRow] += static_cast<std::int64_t>(*rating.score);
                             ++ratingCounts[entry.albumRow];
                             continue;
                         }
@@ -1340,7 +1343,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                     requireRead(core.visitLocalFileRatings(unobservedFiles,
                         [&](std::size_t index, int rating) {
                             if (rating >= 0) {
-                                const qsizetype albumRow = unobservedAlbumRows[index];
+                                const std::ptrdiff_t albumRow = unobservedAlbumRows[index];
                                 ratingSums[albumRow] += rating;
                                 ++ratingCounts[albumRow];
                             }
@@ -1348,22 +1351,22 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                         [&](std::size_t index, muzaiten::musicdata::ByteView archive, std::int64_t archiveSize) {
                             const int rating = capturedFileRating(archive, archiveSize);
                             if (rating >= 0) {
-                                const qsizetype albumRow = unobservedAlbumRows[index];
+                                const std::ptrdiff_t albumRow = unobservedAlbumRows[index];
                                 ratingSums[albumRow] += rating;
                                 ++ratingCounts[albumRow];
                             }
                         }, cancelled));
                     if (cancelled()) return false;
                 }
-                for (qsizetype row = 0; row < result.albums.size(); ++row) {
+                for (std::ptrdiff_t row = 0; row < static_cast<std::ptrdiff_t>(result.albums.size()); ++row) {
                     auto &album = result.albums[row];
                     album.knownRatingCount = ratingCounts[row];
                     album.averageRating0To100 = ratingCounts[row] > 0
-                        ? static_cast<int>((ratingSums[row] * 2 + ratingCounts[row]) / (static_cast<qint64>(ratingCounts[row]) * 2))
+                        ? static_cast<int>((ratingSums[row] * 2 + ratingCounts[row]) / (static_cast<std::int64_t>(ratingCounts[row]) * 2))
                         : Rating::unset;
-                    const auto explicitIt = releaseRatings.constFind(row);
+                    const auto explicitIt = releaseRatings.find(row);
                     if (explicitIt != releaseRatings.cend()) {
-                        const auto &release = explicitIt.value();
+                        const auto &release = explicitIt->second;
                         if (release.state == PersonalState::Set && release.score) {
                             album.hasUserRating = true;
                             album.effectiveRating0To100 = static_cast<int>(*release.score);
@@ -1384,17 +1387,17 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
 
             if (!query.applySlice) {
                 const std::size_t albumCount = allArtistsMode ? allBrowseAlbums.size() : artistAlbums.size();
-                QVector<BrowseAlbum> ownedAlbums;
-                ownedAlbums.reserve(static_cast<qsizetype>(albumCount));
-                result.albums.reserve(static_cast<qsizetype>(albumCount));
-                result.albumRepresentativePaths.reserve(static_cast<qsizetype>(albumCount));
+                std::vector<BrowseAlbum> ownedAlbums;
+                ownedAlbums.reserve(static_cast<std::ptrdiff_t>(albumCount));
+                result.albums.reserve(static_cast<std::ptrdiff_t>(albumCount));
+                result.albumRepresentativePaths.reserve(static_cast<std::ptrdiff_t>(albumCount));
                 for (std::size_t i = 0; i < albumCount; ++i) {
                     if (cancelled()) return {};
                     const std::uint32_t albIdx = allArtistsMode ? static_cast<std::uint32_t>(i) : artistAlbums[i];
                     ownedAlbums.push_back(muzaiten::projections::browseAlbumFromSnapshot(*mappedBrowse, albIdx));
                     result.albums.push_back(ownedAlbums.back().display);
                     result.albumRepresentativePaths.push_back(
-                        ownedAlbums.back().sources.empty() ? QString{} : QString::fromStdString(ownedAlbums.back().sources.front().path));
+                        ownedAlbums.back().sources.empty() ? std::string{} : ownedAlbums.back().sources.front().path);
                 }
                 if (!attachMappedAlbumRatings(ownedAlbums)) return {};
                 return result;
@@ -1460,7 +1463,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                 std::sort(ratedSlots.begin(), ratedSlots.end(), [](const RatedSlot &a, const RatedSlot &b) {
                     return std::tie(a.candRow, a.slotOff, a.slotLen) < std::tie(b.candRow, b.slotOff, b.slotLen);
                 });
-                std::vector<qint64> sums(candidates.size(), 0);
+                std::vector<std::int64_t> sums(candidates.size(), 0);
                 std::vector<int> counts(candidates.size(), 0);
                 for (std::size_t r = 0; r < ratedSlots.size(); ++r) {
                     if (r > 0 && ratedSlots[r].candRow == ratedSlots[r - 1].candRow
@@ -1473,7 +1476,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                 }
                 for (std::size_t row = 0; row < candidates.size(); ++row) {
                     candidates[row].display.effectiveRating0To100 = counts[row] > 0
-                        ? static_cast<int>((sums[row] * 2 + counts[row]) / (static_cast<qint64>(counts[row]) * 2))
+                        ? static_cast<int>((sums[row] * 2 + counts[row]) / (static_cast<std::int64_t>(counts[row]) * 2))
                         : Rating::unset;
                 }
                 if (!releaseSubjects.empty()) {
@@ -1505,8 +1508,8 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             }
             std::partial_sort(candidates.begin() + start, candidates.begin() + end, candidates.end(), cmpCand);
 
-            const qsizetype sliceLen = static_cast<qsizetype>(end - start);
-            QVector<BrowseAlbum> ownedAlbums;
+            const std::ptrdiff_t sliceLen = static_cast<std::ptrdiff_t>(end - start);
+            std::vector<BrowseAlbum> ownedAlbums;
             ownedAlbums.reserve(sliceLen);
             result.albums.reserve(sliceLen);
             result.albumRepresentativePaths.reserve(sliceLen);
@@ -1515,7 +1518,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                 ownedAlbums.push_back(muzaiten::projections::browseAlbumFromSnapshot(*mappedBrowse, candidates[static_cast<std::size_t>(i)].albIdx));
                 result.albums.push_back(ownedAlbums.back().display);
                 result.albumRepresentativePaths.push_back(
-                    ownedAlbums.back().sources.empty() ? QString{} : QString::fromStdString(ownedAlbums.back().sources.front().path));
+                    ownedAlbums.back().sources.empty() ? std::string{} : ownedAlbums.back().sources.front().path);
             }
             if (!attachMappedAlbumRatings(ownedAlbums)) return {};
             return result;
@@ -1526,14 +1529,14 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             bool filterByAlbumIds = false;
             if (!allArtistsMode) {
                 filterByAlbumIds = true;
-                if (query.albums.isEmpty()) {
+                if (query.albums.empty()) {
                     allowedAlbumBrowseIds.reserve(artistAlbums.size());
                     for (const std::uint32_t albIdx : artistAlbums) {
                         allowedAlbumBrowseIds.insert(mappedBrowse->string(allBrowseAlbums[albIdx].browseId));
                     }
                 } else {
                     for (const auto &keyQ : query.albums) {
-                        const std::string keyUtf8 = keyQ.toStdString();
+                        const std::string keyUtf8 = keyQ;
                         auto albIdxOpt = mappedBrowse->findBrowseAlbum(keyUtf8);
                         if (albIdxOpt && std::ranges::find(artistAlbums, *albIdxOpt) != artistAlbums.end()) {
                             allowedAlbumBrowseIds.insert(mappedBrowse->string(allBrowseAlbums[*albIdxOpt].browseId));
@@ -1547,10 +1550,10 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                         }
                     }
                 }
-            } else if (!query.albums.isEmpty()) {
+            } else if (!query.albums.empty()) {
                 filterByAlbumIds = true;
                 std::unordered_set<std::string> wanted;
-                for (const auto &a : query.albums) wanted.insert(a.toStdString());
+                for (const auto &a : query.albums) wanted.insert(a);
                 for (const auto &pba : allBrowseAlbums) {
                     if (wanted.contains(std::string(mappedBrowse->string(pba.key)))
                         || wanted.contains(std::string(mappedBrowse->string(pba.browseId)))
@@ -1609,9 +1612,9 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             }
             std::partial_sort(indices.begin() + start, indices.begin() + end, indices.end(), cmpIdx);
 
-            const qsizetype sliceLen = static_cast<qsizetype>(end - start);
+            const std::ptrdiff_t sliceLen = static_cast<std::ptrdiff_t>(end - start);
             result.tracks.reserve(sliceLen);
-            std::vector<std::pair<qsizetype, std::string>> pendingRatings;
+            std::vector<std::pair<std::ptrdiff_t, std::string>> pendingRatings;
             pendingRatings.reserve(static_cast<std::size_t>(sliceLen));
             for (int i = start; i < end; ++i) {
                 if (cancelled()) return {};
@@ -1628,14 +1631,14 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
         }
 
         if (allArtistsMode) {
-            if (query.albums.isEmpty()) {
+            if (query.albums.empty()) {
                 for (std::size_t i = 0; i < allBrowseAlbums.size(); ++i) {
                     const auto album = muzaiten::projections::browseAlbumFromSnapshot(*mappedBrowse, static_cast<std::uint32_t>(i));
                     append(album, nullptr);
                 }
             } else {
                 std::unordered_set<std::string> wanted;
-                for (const auto &a : query.albums) wanted.insert(a.toStdString());
+                for (const auto &a : query.albums) wanted.insert(a);
                 for (std::size_t i = 0; i < allBrowseAlbums.size(); ++i) {
                     const auto &pba = allBrowseAlbums[i];
                     if (wanted.contains(std::string(mappedBrowse->string(pba.key)))
@@ -1645,14 +1648,14 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                     }
                 }
             }
-        } else if (query.albums.isEmpty()) {
+        } else if (query.albums.empty()) {
             for (const std::uint32_t albIdx : artistAlbums) {
                 const auto album = muzaiten::projections::browseAlbumFromSnapshot(*mappedBrowse, albIdx);
                 append(album, nullptr);
             }
         } else {
             for (const auto &keyQ : query.albums) {
-                const std::string keyUtf8 = keyQ.toStdString();
+                const std::string keyUtf8 = keyQ;
                 auto albIdxOpt = mappedBrowse->findBrowseAlbum(keyUtf8);
                 if (albIdxOpt && std::ranges::find(artistAlbums, *albIdxOpt) != artistAlbums.end()) {
                     const auto album = muzaiten::projections::browseAlbumFromSnapshot(*mappedBrowse, *albIdxOpt);
@@ -1667,10 +1670,10 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                 }
             }
         }
-        if (!result.tracks.isEmpty()) {
-            std::vector<std::pair<qsizetype, std::string>> pendingRatings;
+        if (!result.tracks.empty()) {
+            std::vector<std::pair<std::ptrdiff_t, std::string>> pendingRatings;
             pendingRatings.reserve(static_cast<std::size_t>(result.tracks.size()));
-            for (qsizetype i = 0; i < result.tracks.size(); ++i) {
+            for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(result.tracks.size()); ++i) {
                 if (result.tracks[i].localCatalogue)
                     pendingRatings.push_back({i, result.tracks[i].localCatalogue->recording});
             }
@@ -1679,7 +1682,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
         return result;
     }
 
-    const std::string queryArtistStd = query.artist.toStdString();
+    const std::string queryArtistStd = query.artist;
     auto artist = allArtistsMode ? owned.browse.artists.cend() : owned.browse.artists.find(queryArtistStd);
     if (!allArtistsMode && artist == owned.browse.artists.cend() && !queryArtistStd.empty()) {
         for (auto it = owned.browse.artists.cbegin(); it != owned.browse.artists.cend(); ++it) {
@@ -1698,18 +1701,18 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             const BrowseAlbum *album = nullptr;
             const std::vector<std::size_t> *matching = nullptr;
         };
-        const auto attachHeapAlbumRatings = [&](const QVector<AlbumViewRef> &browseAlbums) -> bool {
-            if (browseAlbums.isEmpty()) return true;
+        const auto attachHeapAlbumRatings = [&](const std::vector<AlbumViewRef> &browseAlbums) -> bool {
+            if (browseAlbums.empty()) return true;
             const auto install = requireRead(core.installation());
 
             struct PersonalRatingSummary {
                 PersonalState state = PersonalState::Unobserved;
                 std::optional<unsigned> score;
             };
-            QHash<qsizetype, PersonalRatingSummary> releaseRatings;
+            std::unordered_map<std::ptrdiff_t, PersonalRatingSummary> releaseRatings;
             std::vector<std::string> releaseSubjects;
-            QVector<qsizetype> releaseRows;
-            for (qsizetype row = 0; row < result.albums.size(); ++row) {
+            std::vector<std::ptrdiff_t> releaseRows;
+            for (std::ptrdiff_t row = 0; row < static_cast<std::ptrdiff_t>(result.albums.size()); ++row) {
                 if (cancelled()) return false;
                 if (browseAlbums[row].matching) continue;
                 const auto &key = result.albums[row].browseId;
@@ -1719,22 +1722,22 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             }
             if (!releaseSubjects.empty()) {
                 const auto active = requireRead(core.activeRatings(install.listener, releaseSubjects, {}, {{}, cancelled}));
-                for (qsizetype i = 0; i < releaseRows.size(); ++i) {
+                for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(releaseRows.size()); ++i) {
                     const auto &rating = active[static_cast<std::size_t>(i)];
-                    releaseRatings.insert(releaseRows[i], {rating.state, rating.score});
+                    releaseRatings[releaseRows[i]] = {rating.state, rating.score};
                 }
             }
             if (cancelled()) return false;
 
             struct TrackEntry {
-                qsizetype albumRow = 0;
+                std::ptrdiff_t albumRow = 0;
                 const BrowseFile *source = nullptr;
-                qsizetype recordingIndex = -1;
+                std::ptrdiff_t recordingIndex = -1;
             };
             std::vector<TrackEntry> entries;
             std::vector<std::string> recordingSubjects;
-            std::unordered_map<std::string, qsizetype> recordingIndexById;
-            for (qsizetype row = 0; row < browseAlbums.size(); ++row) {
+            std::unordered_map<std::string, std::ptrdiff_t> recordingIndexById;
+            for (std::ptrdiff_t row = 0; row < static_cast<std::ptrdiff_t>(browseAlbums.size()); ++row) {
                 if (cancelled()) return false;
                 const auto &album = *browseAlbums[row].album;
                 const auto *matching = browseAlbums[row].matching;
@@ -1747,14 +1750,14 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                         if (seenSlots.contains(slotKey)) return;
                         seenSlots.insert(slotKey);
                     }
-                    qsizetype recIdx = -1;
+                    std::ptrdiff_t recIdx = -1;
                     auto recording = album.recordingId(source);
                     if (!recording.empty()) {
                         const auto it = recordingIndexById.find(recording);
                         if (it != recordingIndexById.end()) {
                             recIdx = it->second;
                         } else {
-                            recIdx = static_cast<qsizetype>(recordingSubjects.size());
+                            recIdx = static_cast<std::ptrdiff_t>(recordingSubjects.size());
                             recordingIndexById.emplace(recording, recIdx);
                             recordingSubjects.push_back(std::move(recording));
                         }
@@ -1783,16 +1786,16 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             }
             if (cancelled()) return false;
 
-            QVector<qint64> ratingSums(result.albums.size(), 0);
-            QVector<int> ratingCounts(result.albums.size(), 0);
+            std::vector<std::int64_t> ratingSums(result.albums.size(), 0);
+            std::vector<int> ratingCounts(result.albums.size(), 0);
             std::vector<FilePlacementHandle> unobservedFiles;
-            std::vector<qsizetype> unobservedAlbumRows;
+            std::vector<std::ptrdiff_t> unobservedAlbumRows;
             for (const auto &entry : entries) {
                 if (cancelled()) return false;
                 if (entry.recordingIndex >= 0) {
                     const auto &rating = recordingRatings[static_cast<std::size_t>(entry.recordingIndex)];
                     if (rating.state == PersonalState::Set && rating.score) {
-                        ratingSums[entry.albumRow] += static_cast<qint64>(*rating.score);
+                        ratingSums[entry.albumRow] += static_cast<std::int64_t>(*rating.score);
                         ++ratingCounts[entry.albumRow];
                         continue;
                     }
@@ -1808,7 +1811,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                 requireRead(core.visitLocalFileRatings(unobservedFiles,
                     [&](std::size_t index, int rating) {
                         if (rating >= 0) {
-                            const qsizetype albumRow = unobservedAlbumRows[index];
+                            const std::ptrdiff_t albumRow = unobservedAlbumRows[index];
                             ratingSums[albumRow] += rating;
                             ++ratingCounts[albumRow];
                         }
@@ -1816,7 +1819,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                     [&](std::size_t index, muzaiten::musicdata::ByteView archive, std::int64_t archiveSize) {
                         const int rating = capturedFileRating(archive, archiveSize);
                         if (rating >= 0) {
-                            const qsizetype albumRow = unobservedAlbumRows[index];
+                            const std::ptrdiff_t albumRow = unobservedAlbumRows[index];
                             ratingSums[albumRow] += rating;
                             ++ratingCounts[albumRow];
                         }
@@ -1824,15 +1827,15 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                 if (cancelled()) return false;
             }
 
-            for (qsizetype row = 0; row < result.albums.size(); ++row) {
+            for (std::ptrdiff_t row = 0; row < static_cast<std::ptrdiff_t>(result.albums.size()); ++row) {
                 auto &album = result.albums[row];
                 album.knownRatingCount = ratingCounts[row];
                 album.averageRating0To100 = ratingCounts[row] > 0
-                    ? static_cast<int>((ratingSums[row] * 2 + ratingCounts[row]) / (static_cast<qint64>(ratingCounts[row]) * 2))
+                    ? static_cast<int>((ratingSums[row] * 2 + ratingCounts[row]) / (static_cast<std::int64_t>(ratingCounts[row]) * 2))
                     : Rating::unset;
-                const auto explicitIt = releaseRatings.constFind(row);
+                const auto explicitIt = releaseRatings.find(row);
                 if (explicitIt != releaseRatings.cend()) {
-                    const auto &release = explicitIt.value();
+                    const auto &release = explicitIt->second;
                     if (release.state == PersonalState::Set && release.score) {
                         album.hasUserRating = true;
                         album.effectiveRating0To100 = static_cast<int>(*release.score);
@@ -1854,7 +1857,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
         struct HeapAlbumRow {
             AlbumViewRef ref;
             Album display;
-            QString repPath;
+            std::string repPath;
             std::size_t origOrder = 0;
         };
         std::vector<HeapAlbumRow> heapRows;
@@ -1864,7 +1867,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                 if (cancelled()) return {};
                 if (query.applySlice && !albumMatchesFilter(albumIt->second.display, filterMatcher)) continue;
                 heapRows.push_back({{&albumIt->second, nullptr}, albumIt->second.display,
-                    albumIt->second.sources.empty() ? QString{} : QString::fromStdString(albumIt->second.sources.front().path), heapRows.size()});
+                    albumIt->second.sources.empty() ? std::string{} : albumIt->second.sources.front().path, heapRows.size()});
             }
         } else {
             heapRows.reserve(artist->second.albums.size());
@@ -1874,19 +1877,19 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                 if (albumIt == owned.browse.albums.cend()) continue;
                 const auto *matching = it->second.empty() ? nullptr : &it->second;
                 Album display = albumIt->second.display;
-                QString repPath;
+                std::string repPath;
                 if (matching) {
                     std::unordered_set<std::string> slotsSeen;
                     slotsSeen.reserve(matching->size());
                     for (const std::size_t idx : *matching) {
                         if (idx >= albumIt->second.sources.size()) continue;
                         const auto &source = albumIt->second.sources[idx];
-                        if (repPath.isEmpty()) repPath = QString::fromStdString(source.path);
+                        if (repPath.empty()) repPath = source.path;
                         slotsSeen.insert(source.slot.empty() ? source.file : source.slot);
                     }
                     display.trackCount = static_cast<int>(slotsSeen.size());
                 } else if (!albumIt->second.sources.empty()) {
-                    repPath = QString::fromStdString(albumIt->second.sources.front().path);
+                    repPath = albumIt->second.sources.front().path;
                 }
                 if (query.applySlice && !albumMatchesFilter(display, filterMatcher)) continue;
                 heapRows.push_back({{&albumIt->second, matching}, std::move(display), std::move(repPath), heapRows.size()});
@@ -1894,10 +1897,10 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
         }
 
         if (!query.applySlice) {
-            QVector<AlbumViewRef> browseAlbums;
-            browseAlbums.reserve(static_cast<qsizetype>(heapRows.size()));
-            result.albums.reserve(static_cast<qsizetype>(heapRows.size()));
-            result.albumRepresentativePaths.reserve(static_cast<qsizetype>(heapRows.size()));
+            std::vector<AlbumViewRef> browseAlbums;
+            browseAlbums.reserve(static_cast<std::ptrdiff_t>(heapRows.size()));
+            result.albums.reserve(static_cast<std::ptrdiff_t>(heapRows.size()));
+            result.albumRepresentativePaths.reserve(static_cast<std::ptrdiff_t>(heapRows.size()));
             for (auto &row : heapRows) {
                 browseAlbums.push_back(row.ref);
                 result.albums.push_back(std::move(row.display));
@@ -1926,8 +1929,8 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                 std::nth_element(heapRows.begin(), heapRows.begin() + start, heapRows.end(), cmpRow);
             }
             std::partial_sort(heapRows.begin() + start, heapRows.begin() + end, heapRows.end(), cmpRow);
-            const qsizetype sliceLen = static_cast<qsizetype>(end - start);
-            QVector<AlbumViewRef> browseAlbums;
+            const std::ptrdiff_t sliceLen = static_cast<std::ptrdiff_t>(end - start);
+            std::vector<AlbumViewRef> browseAlbums;
             browseAlbums.reserve(sliceLen);
             result.albums.reserve(sliceLen);
             result.albumRepresentativePaths.reserve(sliceLen);
@@ -1941,19 +1944,19 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             return result;
         }
 
-        QVector<AlbumViewRef> browseAlbums;
-        browseAlbums.reserve(static_cast<qsizetype>(heapRows.size()));
-        result.albums.reserve(static_cast<qsizetype>(heapRows.size()));
-        result.albumRepresentativePaths.reserve(static_cast<qsizetype>(heapRows.size()));
+        std::vector<AlbumViewRef> browseAlbums;
+        browseAlbums.reserve(static_cast<std::ptrdiff_t>(heapRows.size()));
+        result.albums.reserve(static_cast<std::ptrdiff_t>(heapRows.size()));
+        result.albumRepresentativePaths.reserve(static_cast<std::ptrdiff_t>(heapRows.size()));
         for (auto &row : heapRows) {
             browseAlbums.push_back(row.ref);
             result.albums.push_back(std::move(row.display));
             result.albumRepresentativePaths.push_back(std::move(row.repPath));
         }
         if (!attachHeapAlbumRatings(browseAlbums)) return {};
-        std::vector<qsizetype> order(static_cast<std::size_t>(result.albums.size()));
-        for (std::size_t i = 0; i < order.size(); ++i) order[i] = static_cast<qsizetype>(i);
-        const auto cmpRated = [&](qsizetype a, qsizetype b) {
+        std::vector<std::ptrdiff_t> order(static_cast<std::size_t>(result.albums.size()));
+        for (std::size_t i = 0; i < order.size(); ++i) order[i] = static_cast<std::ptrdiff_t>(i);
+        const auto cmpRated = [&](std::ptrdiff_t a, std::ptrdiff_t b) {
             if (cmpAlbum(result.albums[a], result.albums[b])) return true;
             if (cmpAlbum(result.albums[b], result.albums[a])) return false;
             return a < b;
@@ -1962,12 +1965,12 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             std::nth_element(order.begin(), order.begin() + start, order.end(), cmpRated);
         }
         std::partial_sort(order.begin() + start, order.begin() + end, order.end(), cmpRated);
-        QVector<Album> slicedAlbums;
-        QVector<QString> slicedPaths;
-        slicedAlbums.reserve(static_cast<qsizetype>(end - start));
-        slicedPaths.reserve(static_cast<qsizetype>(end - start));
+        std::vector<Album> slicedAlbums;
+        std::vector<std::string> slicedPaths;
+        slicedAlbums.reserve(static_cast<std::ptrdiff_t>(end - start));
+        slicedPaths.reserve(static_cast<std::ptrdiff_t>(end - start));
         for (int i = start; i < end; ++i) {
-            const qsizetype idx = order[static_cast<std::size_t>(i)];
+            const std::ptrdiff_t idx = order[static_cast<std::size_t>(i)];
             slicedAlbums.push_back(std::move(result.albums[idx]));
             slicedPaths.push_back(std::move(result.albumRepresentativePaths[idx]));
         }
@@ -1983,21 +1986,21 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
         };
         std::vector<AlbumSelection> selectedAlbums;
         if (allArtistsMode) {
-            if (query.albums.isEmpty()) {
+            if (query.albums.empty()) {
                 selectedAlbums.reserve(owned.browse.albums.size());
                 for (auto it = owned.browse.albums.cbegin(); it != owned.browse.albums.cend(); ++it) {
                     selectedAlbums.push_back({&it->second, nullptr});
                 }
             } else {
                 std::unordered_set<std::string> wanted;
-                for (const auto &a : query.albums) wanted.insert(a.toStdString());
+                for (const auto &a : query.albums) wanted.insert(a);
                 for (auto it = owned.browse.albums.cbegin(); it != owned.browse.albums.cend(); ++it) {
                     if (wanted.contains(it->first) || wanted.contains(it->second.display.title)) {
                         selectedAlbums.push_back({&it->second, nullptr});
                     }
                 }
             }
-        } else if (query.albums.isEmpty()) {
+        } else if (query.albums.empty()) {
             selectedAlbums.reserve(artist->second.albums.size());
             for (auto it = artist->second.albums.cbegin(); it != artist->second.albums.cend(); ++it) {
                 const auto album = owned.browse.albums.find(it->first);
@@ -2007,7 +2010,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             }
         } else {
             for (const auto &keyQ : query.albums) {
-                const std::string key = keyQ.toStdString();
+                const std::string key = keyQ;
                 const auto matchIt = artist->second.albums.find(key);
                 if (matchIt != artist->second.albums.cend()) {
                     const auto album = owned.browse.albums.find(key);
@@ -2035,17 +2038,17 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                 append(*sel.album, nullptr, sel.matching);
                 if (cancelled()) return {};
             }
-            if (!result.tracks.isEmpty()) {
-                std::vector<std::pair<qsizetype, std::string>> pendingRatings;
+            if (!result.tracks.empty()) {
+                std::vector<std::pair<std::ptrdiff_t, std::string>> pendingRatings;
                 pendingRatings.reserve(static_cast<std::size_t>(result.tracks.size()));
-                for (qsizetype i = 0; i < result.tracks.size(); ++i) {
+                for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(result.tracks.size()); ++i) {
                     if (result.tracks[i].localCatalogue)
                         pendingRatings.push_back({i, result.tracks[i].localCatalogue->recording});
                 }
                 applyPendingRatings(pendingRatings);
             }
             if (!filterMatcher.isEmpty) {
-                QVector<Track> matched;
+                std::vector<Track> matched;
                 matched.reserve(result.tracks.size());
                 for (Track &t : result.tracks) {
                     if (trackMatchesFilter(t, filterMatcher)) matched.push_back(std::move(t));
@@ -2064,8 +2067,8 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                 result.tracks.clear();
                 return result;
             }
-            QVector<Track> sliced;
-            sliced.reserve(static_cast<qsizetype>(end - start));
+            std::vector<Track> sliced;
+            sliced.reserve(static_cast<std::ptrdiff_t>(end - start));
             for (int i = start; i < end; ++i) sliced.push_back(std::move(result.tracks[i]));
             result.tracks = std::move(sliced);
             return result;
@@ -2151,8 +2154,8 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
         }
         std::partial_sort(refs.begin() + start, refs.begin() + end, refs.end(), cmpRef);
 
-        result.tracks.reserve(static_cast<qsizetype>(end - start));
-        std::vector<std::pair<qsizetype, std::string>> pendingRatings;
+        result.tracks.reserve(static_cast<std::ptrdiff_t>(end - start));
+        std::vector<std::pair<std::ptrdiff_t, std::string>> pendingRatings;
         pendingRatings.reserve(static_cast<std::size_t>(end - start));
         for (int i = start; i < end; ++i) {
             if (cancelled()) return {};
@@ -2164,7 +2167,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                     if (file.pending && query.oneFilePerSlot) return;
                     auto track = projectBrowseFile(file, source, album);
                     if (acceptedKeys.contains(track.selectionKey())) return;
-                    budget.accept(sizeof(Track) + 6 * static_cast<qsizetype>(source.path.size()) + std::max<qint64>(file.archiveSize, 0));
+                    budget.accept(sizeof(Track) + 6 * static_cast<std::ptrdiff_t>(source.path.size()) + std::max<std::int64_t>(file.archiveSize, 0));
                     acceptedKeys.insert(track.selectionKey());
                     if (track.localCatalogue)
                         pendingRatings.push_back({result.tracks.size(), track.localCatalogue->recording});
@@ -2176,20 +2179,20 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
     }
 
     if (allArtistsMode) {
-        if (query.albums.isEmpty()) {
+        if (query.albums.empty()) {
             for (auto it = owned.browse.albums.cbegin(); it != owned.browse.albums.cend(); ++it) {
                 append(it->second, nullptr, nullptr);
             }
         } else {
             std::unordered_set<std::string> wanted;
-            for (const auto &a : query.albums) wanted.insert(a.toStdString());
+            for (const auto &a : query.albums) wanted.insert(a);
             for (auto it = owned.browse.albums.cbegin(); it != owned.browse.albums.cend(); ++it) {
                 if (wanted.contains(it->first) || wanted.contains(it->second.display.title)) {
                     append(it->second, nullptr, nullptr);
                 }
             }
         }
-    } else if (query.albums.isEmpty()) {
+    } else if (query.albums.empty()) {
         for (auto it = artist->second.albums.cbegin(); it != artist->second.albums.cend(); ++it) {
             const auto album = owned.browse.albums.find(it->first);
             if (album != owned.browse.albums.cend())
@@ -2197,7 +2200,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
         }
     } else {
         for (const auto &keyQ : query.albums) {
-            const std::string key = keyQ.toStdString();
+            const std::string key = keyQ;
             const auto matchIt = artist->second.albums.find(key);
             if (matchIt != artist->second.albums.cend()) {
                 const auto album = owned.browse.albums.find(key);
@@ -2212,10 +2215,10 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             }
         }
     }
-    if (!result.tracks.isEmpty()) {
-        std::vector<std::pair<qsizetype, std::string>> pendingRatings;
+    if (!result.tracks.empty()) {
+        std::vector<std::pair<std::ptrdiff_t, std::string>> pendingRatings;
         pendingRatings.reserve(static_cast<std::size_t>(result.tracks.size()));
-        for (qsizetype i = 0; i < result.tracks.size(); ++i) {
+        for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(result.tracks.size()); ++i) {
             if (result.tracks[i].localCatalogue)
                 pendingRatings.push_back({i, result.tracks[i].localCatalogue->recording});
         }
@@ -2270,7 +2273,7 @@ void readSelectedFile(const CorePath &path, ReadStores &owned, const Track &trac
         visit(std::move(details), file.pending);
     };
     requireRead(core.visitLocalFile(native, handle, project, /*allowNewerVersion=*/true));
-    if (!found && acceptCompletedCapture && handle.version < std::numeric_limits<qint64>::max() && !cancelled()) {
+    if (!found && acceptCompletedCapture && handle.version < std::numeric_limits<std::int64_t>::max() && !cancelled()) {
         ++handle.version;
         requireRead(core.visitLocalFile(native, handle, project, /*allowNewerVersion=*/true));
     }
@@ -2285,21 +2288,21 @@ Async::Result<T> localResult(Async::RequestId id, Async::Revision revision, Asyn
 
 } // namespace
 
-void LibraryReader::localDirectory(muzaiten::native::AliveToken context, Async::Revision revision, QString directory,
+void LibraryReader::localDirectory(muzaiten::native::AliveToken context, Async::Revision revision, std::string directory,
     std::function<void(Async::Result<DirectoryRows>)> done)
 {
     if (!m_catalogue) {
         read(context, revision, [directory](Stores &stores) {
             DirectoryRows rows;
-            const std::string dirStd = directory.toStdString();
+            const std::string dirStd = directory;
             for (const auto &d : stores.library.localLibraryDirectories(dirStd))
-                rows.directories.append(QString::fromStdString(d));
-            if (!directory.isEmpty()) {
+                rows.directories.push_back(d);
+            if (!directory.empty()) {
                 const auto tracks = stores.library.tracksForDirectory(dirStd);
-                rows.tracks = QVector<Track>(tracks.begin(), tracks.end());
-                if (rows.directories.isEmpty() && rows.tracks.isEmpty()) {
+                rows.tracks = std::vector<Track>(tracks.begin(), tracks.end());
+                if (rows.directories.empty() && rows.tracks.empty()) {
                     for (const auto &d : stores.library.localLibraryDirectories())
-                        rows.rootDirectories.append(QString::fromStdString(d));
+                        rows.rootDirectories.push_back(d);
                 }
             }
             return rows;
@@ -2318,7 +2321,7 @@ void LibraryReader::localDirectory(muzaiten::native::AliveToken context, Async::
 void LibraryReader::localFileDetails(muzaiten::native::AliveToken context, Track track,
     std::function<void(Async::Result<LocalFileDetails>)> done)
 {
-    Q_ASSERT(m_catalogue && track.localFile);
+    assert(m_catalogue && track.localFile);
     auto value = std::make_shared<LocalFileDetails>();
     m_impl->workers.submitCancellable(context, 1,
         [path = m_catalogue, value, track = std::move(track)](ReadStores &owned, const auto &cancelled) {
@@ -2332,7 +2335,7 @@ void LibraryReader::localFileDetails(muzaiten::native::AliveToken context, Track
 void LibraryReader::localFileForPlayback(muzaiten::native::AliveToken context, Async::Revision revision, Track track,
     std::function<void(Async::Result<std::optional<PlaybackFile>>)> done)
 {
-    Q_ASSERT(m_catalogue && track.localFile);
+    assert(m_catalogue && track.localFile);
     auto value = std::make_shared<std::optional<PlaybackFile>>();
     m_impl->workers.submitCancellable(context, revision,
         [path = m_catalogue, value, track = std::move(track)](ReadStores &owned, const auto &cancelled) {
@@ -2357,7 +2360,7 @@ auto readCoreStore(LibraryReader::CoreCache *cache, const CorePath &path, Call c
 }
 }
 
-qint64 LibraryReader::Stores::mpdSourceId() const
+std::int64_t LibraryReader::Stores::mpdSourceId() const
 {
     if (!selectedCatalogue) return library.mpdSourceId();
     return readCoreStore(coreCache, *selectedCatalogue, [](const CoreStore &core) {
@@ -2365,16 +2368,16 @@ qint64 LibraryReader::Stores::mpdSourceId() const
     });
 }
 
-QVector<Artist> LibraryReader::Stores::mpdAlbumArtists() const
+std::vector<Artist> LibraryReader::Stores::mpdAlbumArtists() const
 {
     if (!selectedCatalogue) {
         const auto v = library.mpdAlbumArtists();
-        return QVector<Artist>(v.begin(), v.end());
+        return std::vector<Artist>(v.begin(), v.end());
     }
     return readCoreStore(coreCache, *selectedCatalogue, [](const CoreStore &core) {
         const auto rows = requireRead(core.mpdAlbumArtists());
-        QVector<Artist> out;
-        out.reserve(static_cast<qsizetype>(rows.size()));
+        std::vector<Artist> out;
+        out.reserve(static_cast<std::ptrdiff_t>(rows.size()));
         for (const auto &r : rows) {
             Artist a;
             a.name = r.name;
@@ -2385,16 +2388,16 @@ QVector<Artist> LibraryReader::Stores::mpdAlbumArtists() const
     });
 }
 
-QVector<Album> LibraryReader::Stores::mpdAlbumsForArtist(const QString &artist, const QString &musicDirectory) const
+std::vector<Album> LibraryReader::Stores::mpdAlbumsForArtist(const std::string &artist, const std::string &musicDirectory) const
 {
     if (!selectedCatalogue) {
-        const auto v = library.mpdAlbumsForArtist(artist.toStdString(), musicDirectory.toStdString());
-        return QVector<Album>(v.begin(), v.end());
+        const auto v = library.mpdAlbumsForArtist(artist, musicDirectory);
+        return std::vector<Album>(v.begin(), v.end());
     }
     return readCoreStore(coreCache, *selectedCatalogue, [&](const CoreStore &core) {
-        const auto rows = requireRead(core.mpdAlbumsForArtist(artist.toStdString()));
-        QVector<Album> out;
-        out.reserve(static_cast<qsizetype>(rows.size()));
+        const auto rows = requireRead(core.mpdAlbumsForArtist(artist));
+        std::vector<Album> out;
+        out.reserve(static_cast<std::ptrdiff_t>(rows.size()));
         for (const auto &r : rows) {
             Album a;
             a.title = r.title;
@@ -2408,20 +2411,20 @@ QVector<Album> LibraryReader::Stores::mpdAlbumsForArtist(const QString &artist, 
     });
 }
 
-QVector<Track> LibraryReader::Stores::mpdTracksForArtist(const QString &artist, const QString &musicDirectory,
-    const QStringList &albums) const
+std::vector<Track> LibraryReader::Stores::mpdTracksForArtist(const std::string &artist, const std::string &musicDirectory,
+    const std::vector<std::string> &albums) const
 {
     std::vector<std::string> stdAlbums;
     stdAlbums.reserve(static_cast<std::size_t>(albums.size()));
-    for (const QString &a : albums) stdAlbums.push_back(a.toStdString());
+    for (const std::string &a : albums) stdAlbums.push_back(a);
     if (!selectedCatalogue) {
-        const auto v = library.mpdTracksForArtist(artist.toStdString(), musicDirectory.toStdString(), stdAlbums);
-        return QVector<Track>(v.begin(), v.end());
+        const auto v = library.mpdTracksForArtist(artist, musicDirectory, stdAlbums);
+        return std::vector<Track>(v.begin(), v.end());
     }
     return readCoreStore(coreCache, *selectedCatalogue, [&](const CoreStore &core) {
-        const auto rows = requireRead(core.mpdTracksForArtist(artist.toStdString(), stdAlbums));
-        QVector<Track> out;
-        out.reserve(static_cast<qsizetype>(rows.size()));
+        const auto rows = requireRead(core.mpdTracksForArtist(artist, stdAlbums));
+        std::vector<Track> out;
+        out.reserve(static_cast<std::ptrdiff_t>(rows.size()));
         for (const auto &r : rows) {
             Track t;
             t.path = r.path;
@@ -2449,7 +2452,7 @@ QVector<Track> LibraryReader::Stores::mpdTracksForArtist(const QString &artist, 
 void LibraryReader::localCatalogue(muzaiten::native::AliveToken context, Async::Revision revision, CatalogueQuery query,
     std::function<void(Async::Result<CatalogueRows>)> done)
 {
-    Q_ASSERT(m_catalogue);
+    assert(m_catalogue);
     auto value = std::make_shared<CatalogueRows>();
     auto toPublish = std::make_shared<std::optional<PublishBrowsePayload>>();
     m_impl->catalogue->submitCancellable(context, revision,
@@ -2464,10 +2467,10 @@ void LibraryReader::localCatalogue(muzaiten::native::AliveToken context, Async::
         });
 }
 
-void LibraryReader::corePlaylists(muzaiten::native::AliveToken context, Async::Revision revision, std::optional<QString> playlist,
+void LibraryReader::corePlaylists(muzaiten::native::AliveToken context, Async::Revision revision, std::optional<std::string> playlist,
     bool includeItems, std::function<void(Async::Result<PlaylistSnapshot>)> done)
 {
-    Q_ASSERT(m_catalogue);
+    assert(m_catalogue);
     auto snapshot = std::make_shared<PlaylistSnapshot>();
     m_impl->workers.submitCancellable(context, revision,
         [path = m_catalogue, budgets = m_impl->budgets, routing = m_impl->routing, snapshot, playlist = std::move(playlist), includeItems](ReadStores &owned, const auto &cancelled) {
@@ -2477,14 +2480,14 @@ void LibraryReader::corePlaylists(muzaiten::native::AliveToken context, Async::R
             const auto text = [](const Value &body, std::string_view key) {
                 return std::string(textMember(body, key));
             };
-            const auto number = [](const Value &body, std::string_view key) -> qint64 {
+            const auto number = [](const Value &body, std::string_view key) -> std::int64_t {
                 const auto *field = get<std::uint64_t>(member(body, key));
-                return field && std::in_range<qint64>(*field) ? static_cast<qint64>(*field) : 0;
+                return field && std::in_range<std::int64_t>(*field) ? static_cast<std::int64_t>(*field) : 0;
             };
             auto [core, coreSnapshot] = owned.core.acquire(*path, "core_playlists");
             std::vector<CorePlaylist> playlists;
             if (playlist) {
-                auto row = requireRead(core.playlist(playlist->toStdString()), "core_playlists");
+                auto row = requireRead(core.playlist(*playlist), "core_playlists");
                 if (row) playlists.push_back(std::move(*row));
             } else {
                 playlists = requireRead(core.playlists(), "core_playlists");
@@ -2504,7 +2507,7 @@ void LibraryReader::corePlaylists(muzaiten::native::AliveToken context, Async::R
                 if (!includeItems) continue;
                 auto &items = snapshot->items[row];
                 struct PendingResolved {
-                    qsizetype itemIndex = 0;
+                    std::ptrdiff_t itemIndex = 0;
                     std::string recording;
                     std::string boundSource;
                     std::string connectionId;
@@ -2517,7 +2520,7 @@ void LibraryReader::corePlaylists(muzaiten::native::AliveToken context, Async::R
                     const auto bytes = editorRow.body;
                     const auto privateMatch = editorRow.legacyMatch;
                     const auto editorMetadata = editorRow.editorMetadata;
-                    budget.accept(sizeof(PlaylistItem) + static_cast<qsizetype>(bytes.size() + privateMatch.size() + editorMetadata.size()));
+                    budget.accept(sizeof(PlaylistItem) + static_cast<std::ptrdiff_t>(bytes.size() + privateMatch.size() + editorMetadata.size()));
                     const auto body = decodeRecord(bytes);
                     const auto *display = member(body, "display");
                     const auto *extensions = member(body, "extensions");
@@ -2551,7 +2554,7 @@ void LibraryReader::corePlaylists(muzaiten::native::AliveToken context, Async::R
                             if (!member(details, "modified_at")) item.modifiedAt = number(*value, "modified_at");
                             for (const auto &candidate : muzaiten::musicdata::items(member(value, "candidates"))) {
                                 if (const auto *locator = get<std::string>(&candidate)) {
-                                    budget.accept(sizeof(std::string) + static_cast<qsizetype>(locator->size()));
+                                    budget.accept(sizeof(std::string) + static_cast<std::ptrdiff_t>(locator->size()));
                                     item.candidatePaths.push_back(*locator);
                                 }
                             }
@@ -2572,7 +2575,7 @@ void LibraryReader::corePlaylists(muzaiten::native::AliveToken context, Async::R
                                 item.candidatePaths.clear();
                                 for (const auto &candidate : *paths) {
                                     if (const auto *locator = get<std::string>(&candidate)) {
-                                        budget.accept(sizeof(std::string) + static_cast<qsizetype>(locator->size()));
+                                        budget.accept(sizeof(std::string) + static_cast<std::ptrdiff_t>(locator->size()));
                                         item.candidatePaths.push_back(*locator);
                                     }
                                 }
@@ -2589,7 +2592,7 @@ void LibraryReader::corePlaylists(muzaiten::native::AliveToken context, Async::R
                         }
                     }
                     if (editorRow.comment) {
-                        budget.accept(static_cast<qsizetype>(editorRow.comment->size()));
+                        budget.accept(static_cast<std::ptrdiff_t>(editorRow.comment->size()));
                         item.comment = *editorRow.comment;
                     }
                     if (display) {
@@ -2606,7 +2609,7 @@ void LibraryReader::corePlaylists(muzaiten::native::AliveToken context, Async::R
                     if (status == "unresolved" && (reviewStatus == "multi_match"
                         || (reviewStatus.empty() && !item.candidatePaths.empty())))
                         item.status = PlaylistItemStatus::MultiMatch;
-                    const qsizetype itemIndex = items.size();
+                    const std::ptrdiff_t itemIndex = items.size();
                     if (status == "resolved") {
                         const std::string connId(textMember(body, "connection"));
                         pendingResolved.push_back({itemIndex, item.recordingId,
@@ -2619,7 +2622,7 @@ void LibraryReader::corePlaylists(muzaiten::native::AliveToken context, Async::R
                 if (pendingResolved.empty()) continue;
 
                 struct ResolvedSlot {
-                    qsizetype itemIndex = 0;
+                    std::ptrdiff_t itemIndex = 0;
                     std::string canonical;
                     std::string connectionId;
                     Track track;
@@ -2641,7 +2644,7 @@ void LibraryReader::corePlaylists(muzaiten::native::AliveToken context, Async::R
                         const auto project = [&](const LocalDirectoryFile &file) {
                             const auto displayPath = representablePath(file.path);
                             if (displayPath.empty()) return;
-                            budget.accept(sizeof(Track) + 6 * static_cast<qsizetype>(displayPath.size()) + std::max<qint64>(0, file.archiveSize));
+                            budget.accept(sizeof(Track) + 6 * static_cast<std::ptrdiff_t>(displayPath.size()) + std::max<std::int64_t>(0, file.archiveSize));
                             track = projectLocalFile(file, displayPath).first;
                             auto &identity = track.localCatalogue.emplace();
                             identity.recording = item.recordingId;
@@ -2672,11 +2675,11 @@ void LibraryReader::corePlaylists(muzaiten::native::AliveToken context, Async::R
                             if (summary) {
                                 const auto displayPath = representablePath(summary->path);
                                 if (displayPath.empty()) return;
-                                const qint64 payloadBytes = summary->hasSummary
-                                    ? static_cast<qint64>((summary->title.size() + summary->artistName.size()
-                                        + summary->albumTitle.size()) * sizeof(QChar))
-                                    : std::max<qint64>(0, summary->archiveSize);
-                                budget.accept(sizeof(Track) + 6 * static_cast<qsizetype>(displayPath.size()) + payloadBytes);
+                                const std::int64_t payloadBytes = summary->hasSummary
+                                    ? static_cast<std::int64_t>((summary->title.size() + summary->artistName.size()
+                                        + summary->albumTitle.size()) * sizeof(char16_t))
+                                    : std::max<std::int64_t>(0, summary->archiveSize);
+                                budget.accept(sizeof(Track) + 6 * static_cast<std::ptrdiff_t>(displayPath.size()) + payloadBytes);
                                 slot.track = projectLocalSummary(*summary, displayPath);
                                 auto &identity = slot.track.localCatalogue.emplace();
                                 identity.recording = item.recordingId;
@@ -2684,7 +2687,7 @@ void LibraryReader::corePlaylists(muzaiten::native::AliveToken context, Async::R
                             } else if (adHoc) {
                                 const auto displayPath = representablePath(adHoc->path);
                                 if (displayPath.empty()) return;
-                                budget.accept(sizeof(Track) + 6 * static_cast<qsizetype>(displayPath.size()) + std::max<qint64>(0, adHoc->archiveSize));
+                                budget.accept(sizeof(Track) + 6 * static_cast<std::ptrdiff_t>(displayPath.size()) + std::max<std::int64_t>(0, adHoc->archiveSize));
                                 slot.track = projectLocalFile(*adHoc, displayPath).first;
                                 auto &identity = slot.track.localCatalogue.emplace();
                                 identity.recording = item.recordingId;
@@ -2823,7 +2826,7 @@ void LibraryReader::corePlaylists(muzaiten::native::AliveToken context, Async::R
                         item.routeIssue.kind = ListingRouteFailure::Kind::NoProvider;
                         item.routeIssue.message = wait;
                     }
-                    snapshot->tracks.insert(QString::fromStdString(item.occurrenceId), std::move(slot.track));
+                    snapshot->tracks[item.occurrenceId] = std::move(slot.track);
                 };
 
                 for (auto &slot : resolvedSlots) {
@@ -2847,7 +2850,7 @@ void LibraryReader::corePlaylists(muzaiten::native::AliveToken context, Async::R
                         item.localCatalogue = slot.track.localCatalogue;
                         item.trackPath = slot.track.path;
                         item.routeIssue = {};
-                        snapshot->tracks.insert(QString::fromStdString(item.occurrenceId), std::move(slot.track));
+                        snapshot->tracks[item.occurrenceId] = std::move(slot.track);
                     } else if (item.boundSourceId.starts_with("listing_")) {
                         const std::string &savedConnectionPin = slot.connectionId;
                         if (const auto routed = routeHeldListing(item.boundSourceId, /*allowAccount=*/true, savedConnectionPin)) {
@@ -2985,30 +2988,30 @@ void LibraryReader::corePlaylists(muzaiten::native::AliveToken context, Async::R
 }
 
 Async::RequestId LibraryReader::tracksForPaths(muzaiten::native::AliveToken context, Async::Revision revision,
-    QStringList paths, std::function<void(Async::Result<QVector<Track>>)> done)
+    std::vector<std::string> paths, std::function<void(Async::Result<std::vector<Track>>)> done)
 {
     return read(context, revision, [paths = std::move(paths)](Stores &stores) {
         std::vector<std::string> stdPaths;
         stdPaths.reserve(static_cast<std::size_t>(paths.size()));
-        for (const auto &p : paths) stdPaths.push_back(p.toStdString());
+        for (const auto &p : paths) stdPaths.push_back(p);
         const auto v = stores.library.tracksForPaths(stdPaths);
-        return QVector<Track>(v.begin(), v.end());
+        return std::vector<Track>(v.begin(), v.end());
     }, std::move(done));
 }
 
-void LibraryReader::localPlaylistCandidates(muzaiten::native::AliveToken context, Async::Revision revision, QStringList paths,
-    std::function<void(Async::Result<QVector<Track>>)> done)
+void LibraryReader::localPlaylistCandidates(muzaiten::native::AliveToken context, Async::Revision revision, std::vector<std::string> paths,
+    std::function<void(Async::Result<std::vector<Track>>)> done)
 {
     localPlaylistFiles(context, revision, std::move(paths), PlaylistLookup::Candidates,
         [done = std::move(done)](auto result, auto) { done(std::move(result)); });
 }
 
-void LibraryReader::localPlaylistFiles(muzaiten::native::AliveToken context, Async::Revision revision, QStringList paths,
-    PlaylistLookup lookup, std::function<void(Async::Result<QVector<Track>>, std::uint64_t)> done)
+void LibraryReader::localPlaylistFiles(muzaiten::native::AliveToken context, Async::Revision revision, std::vector<std::string> paths,
+    PlaylistLookup lookup, std::function<void(Async::Result<std::vector<Track>>, std::uint64_t)> done)
 {
-    Q_ASSERT(m_catalogue);
+    assert(m_catalogue);
     auto frontier = std::make_shared<std::uint64_t>();
-    auto result = std::make_shared<QVector<Track>>();
+    auto result = std::make_shared<std::vector<Track>>();
     m_impl->workers.submitCancellable(context, revision,
         [selected = m_catalogue, budgets = m_impl->budgets, result, frontier, lookup, paths = std::move(paths)](ReadStores &owned, const auto &cancelled) {
             const auto limits = budgets->snapshot();
@@ -3018,22 +3021,22 @@ void LibraryReader::localPlaylistFiles(muzaiten::native::AliveToken context, Asy
                 "The playlist candidates exceed the memory limit"};
             const bool complete = lookup == PlaylistLookup::Occurrences;
             if (complete) *frontier = requireRead(core.installation()).frontier;
-            QHash<QString, qsizetype> seen;
+            std::unordered_map<std::string, std::ptrdiff_t> seen;
             for (const auto &path : paths) {
                 if (cancelled()) return;
-                if (const auto it = seen.constFind(path); it != seen.cend()) {
+                if (const auto it = seen.find(path); it != seen.cend()) {
                     if (complete) {
                         budget.accept(sizeof(Track));
-                        const auto copy = result->at(*it);
+                        const auto copy = result->at(static_cast<std::size_t>(it->second));
                         result->push_back(copy);
                     }
                     continue;
                 }
-                seen.insert(path, result->size());
-                const auto native = path.toStdString();
+                seen[path] = static_cast<std::ptrdiff_t>(result->size());
+                const auto native = path;
                 std::string cleanedNative = std::filesystem::path(native).lexically_normal().string();
                 while (cleanedNative.size() > 1 && cleanedNative.back() == '/') cleanedNative.pop_back();
-                if (!path.startsWith('/') || path.contains(QChar::Null) || cleanedNative != native
+                if (!path.starts_with('/') || path.contains('\0') || cleanedNative != native
                     || native.size() > muzaiten::domain::detail::maxScanPathBytes || representablePath(native) != native) {
                     if (complete) throw AsyncStoreRejection("Invalid playlist path");
                     continue;
@@ -3046,7 +3049,7 @@ void LibraryReader::localPlaylistFiles(muzaiten::native::AliveToken context, Asy
                 }
                 const auto start = result->size();
                 requireRead(core.visitCapturedLocalFile(native, {}, [&](const LocalDirectoryFile &file) {
-                    budget.accept(sizeof(Track) + path.size() * sizeof(QChar) + file.archiveSize);
+                    budget.accept(sizeof(Track) + path.size() * sizeof(char16_t) + file.archiveSize);
                     auto track = projectLocalFile(file, native).first;
                     auto &identity = track.localCatalogue.emplace();
                     identity.observedRecording = std::string(file.recording);
@@ -3059,8 +3062,8 @@ void LibraryReader::localPlaylistFiles(muzaiten::native::AliveToken context, Asy
                     }
                     result->push_back(std::move(track));
                 }));
-                if (complete && (result->size() != start + 1 || !result->last().localFile
-                    || result->last().localFile->id.empty() || result->last().localCatalogue->recording.empty()))
+                if (complete && (result->size() != start + 1 || !result->back().localFile
+                    || result->back().localFile->id.empty() || result->back().localCatalogue->recording.empty()))
                     throw AsyncStoreRejection("Playlist file is missing or ambiguous");
             }
         }, [result, frontier, done = std::move(done)](auto id, auto finished, auto status, auto error) {
@@ -3068,7 +3071,7 @@ void LibraryReader::localPlaylistFiles(muzaiten::native::AliveToken context, Asy
         });
 }
 
-void LibraryReader::trackFlags(muzaiten::native::AliveToken context, Async::Revision revision, QVector<Track> tracks,
+void LibraryReader::trackFlags(muzaiten::native::AliveToken context, Async::Revision revision, std::vector<Track> tracks,
     std::function<void(Async::Result<TrackFlagBatch>)> done)
 {
     auto value = std::make_shared<TrackFlagBatch>();
@@ -3076,16 +3079,16 @@ void LibraryReader::trackFlags(muzaiten::native::AliveToken context, Async::Revi
         [path = m_catalogue, budgets = m_impl->budgets, routing = m_impl->routing, value, tracks = std::move(tracks)]
         (ReadStores &owned, const auto &cancelled) {
             const auto limits = budgets->snapshot();
-            const auto checkFlagBudget = [&](qsizetype observed) {
-                if (observed > limits.trackFlagEntries) {
+            const auto checkFlagBudget = [&](std::ptrdiff_t observed) {
+                if (observed > static_cast<std::ptrdiff_t>(limits.trackFlagEntries)) {
                     Async::Error err;
                     err.kind = Async::ErrorKind::BudgetRefused;
                     err.code = Async::errorKindCode(err.kind);
                     err.operation = "track_flags";
                     err.resourceKind = "entries";
                     err.unit = "tracks";
-                    err.budget = static_cast<qint64>(limits.trackFlagEntries);
-                    err.observed = static_cast<qint64>(observed);
+                    err.budget = static_cast<std::int64_t>(limits.trackFlagEntries);
+                    err.observed = static_cast<std::int64_t>(observed);
                     err.message = "Track flag lookup exceeded the entry limit";
                     throw AsyncStoreRejection(std::move(err));
                 }
@@ -3098,10 +3101,10 @@ void LibraryReader::trackFlags(muzaiten::native::AliveToken context, Async::Revi
                 for (const auto &track : tracks) {
                     if (cancelled()) return;
                     if (track.path.empty()) continue;
-                    const QString qPath = QString::fromStdString(track.path);
+                    const std::string qPath = track.path;
                     if (value->contains(qPath)) continue;
                     checkFlagBudget(value->size() + 1);
-                    value->insert(qPath, {owned.library.trackFlag(track.path, Database::TrackFlag::NeverRadio),
+                    value->insert_or_assign(qPath, TrackFlags{owned.library.trackFlag(track.path, Database::TrackFlag::NeverRadio),
                         owned.library.trackFlag(track.path, Database::TrackFlag::NoLearn)});
                 }
                 if (!errors.error().empty())
@@ -3113,12 +3116,12 @@ void LibraryReader::trackFlags(muzaiten::native::AliveToken context, Async::Revi
             const auto installation = requireRead(core.installation(), "track_flags");
             const auto roots = configuredLocalRoots(owned.library, {});
             const auto serviceRouting = routing->snapshot();
-            QSet<QString> resolved;
+            std::unordered_set<std::string> resolved;
             for (const auto &track : tracks) {
                 if (cancelled()) return;
                 if (track.path.empty()) continue;
-                const QString key = QString::fromStdString(trackFlagCacheKey(track, serviceRouting.get()));
-                if (key.isEmpty() || resolved.contains(key)) continue;
+                const std::string key = trackFlagCacheKey(track, serviceRouting.get());
+                if (key.empty() || resolved.contains(key)) continue;
                 checkFlagBudget(value->size() + 1);
                 auto subject = requireRead(SelectedRadioLibrary::observedRecording(core, track, roots),
                     "track_flags");
@@ -3149,7 +3152,7 @@ void LibraryReader::trackFlags(muzaiten::native::AliveToken context, Async::Revi
 }
 
 Async::RequestId LibraryReader::playlistItems(muzaiten::native::AliveToken context, Async::Revision revision,
-    qint64 playlistId, std::function<void(Async::Result<QVector<PlaylistItem>>)> done)
+    std::int64_t playlistId, std::function<void(Async::Result<std::vector<PlaylistItem>>)> done)
 {
     return read(context, revision, [playlistId](Stores &stores) {
         auto items = stores.playlists.items(playlistId);
@@ -3163,14 +3166,14 @@ Async::RequestId LibraryReader::playlistItems(muzaiten::native::AliveToken conte
             items[i].fileRating0To100 = tracks.at(i).rating0To100;
             items[i].effectiveRating0To100 = tracks.at(i).effectiveRating0To100;
         }
-        return QVector<PlaylistItem>(items.begin(), items.end());
+        return std::vector<PlaylistItem>(items.begin(), items.end());
     }, std::move(done));
 }
 
-void LibraryReader::personalAnnotations(muzaiten::native::AliveToken context, Async::Revision revision, QString subject, Track file,
+void LibraryReader::personalAnnotations(muzaiten::native::AliveToken context, Async::Revision revision, std::string subject, Track file,
     std::function<void(Async::Result<PersonalAnnotations>)> done)
 {
-    Q_ASSERT(m_catalogue);
+    assert(m_catalogue);
     auto result = std::make_shared<PersonalAnnotations>();
     m_impl->workers.submitCancellable(context, revision,
         [path = m_catalogue, routing = m_impl->routing, result, subject = std::move(subject), file = std::move(file)]
@@ -3178,7 +3181,7 @@ void LibraryReader::personalAnnotations(muzaiten::native::AliveToken context, As
             auto [core, snapshot] = owned.core.acquire(*path);
             const auto install = requireRead(core.installation());
             const auto serviceRouting = routing->snapshot();
-            auto original = subject.toStdString();
+            auto original = subject;
             if (original.empty() && file.hasServiceSource()) {
                 const auto match = resolveExtensionObservation(core, *serviceRouting, file);
                 if (match.found()) original = match.recordingId;

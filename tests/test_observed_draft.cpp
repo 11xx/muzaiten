@@ -7,7 +7,7 @@
 #include "extensions/ServiceRouting.h"
 #include "runtime/QueueSession.h"
 
-#include "runtime/JsonQt.h"
+#include "TestJsonQt.h"
 #include "native/Json.h"
 
 #include <QCoreApplication>
@@ -104,9 +104,9 @@ int main(int argc, char **argv)
     missing["playable"] = "unplayable";
     Array original = Array::array({row("same", "first"), missing, row("same", "second")});
     const auto source = store.observe(detail(original, true));
-    const auto id = jsonqt::qstr(source, "id");
-    CHECK(!id.isEmpty());
-    QString queueId;
+    const auto id = muzaiten::native::getString(source, "id");
+    CHECK(!id.empty());
+    std::string queueId;
     {
         SettingsStore state(dir.filePath("state.sqlite").toStdString());
         CHECK(state.isOpen());
@@ -125,18 +125,18 @@ int main(int argc, char **argv)
         tail["added_at_ms"] = 1700000000123LL;
         tail["release"] = Object{{"title", "Recorded release"}};
         session.setServiceRoutingProvider([&] { return routing("c1", "two"); });
-        CHECK(session.appendObservedPage(store, id, jsonqt::qstr(source, "revision"), detail(Array::array({tail}), false), {}, {}).isEmpty());
+        CHECK(session.appendObservedPage(store, id, muzaiten::native::getString(source, "revision"), detail(Array::array({tail}), false), {}, {}).empty());
         session.setServiceRoutingProvider([&] { return routing("c1", "one"); });
-        const auto accepted = session.appendObservedPage(store, id, jsonqt::qstr(source, "revision"),
-            detail(Array::array({tail}), false), {QString::fromStdString(player.queue().back().queueOccurrenceId)}, {0});
+        const auto accepted = session.appendObservedPage(store, id, muzaiten::native::getString(source, "revision"),
+            detail(Array::array({tail}), false), {player.queue().back().queueOccurrenceId}, {0});
         const auto archive = store.read(id);
-        CHECK(!accepted.isEmpty() && jsonqt::qstr(archive, "revision") == accepted && jsonqt::boolField(archive, "complete"));
+        CHECK(!accepted.empty() && muzaiten::native::getString(archive, "revision") == accepted && jsonqt::boolField(archive, "complete"));
         CHECK(jsonqt::int64Field(jsonqt::fieldArray(archive, "items").back(), "added_at_ms") == 1700000000123LL);
         CHECK(jsonqt::fieldObject(jsonqt::fieldArray(archive, "items").back(), "release") == tail["release"]);
         player.appendTracks({track("detour"), track("manual"), track("pick1"), track("pick2")});
-        session.markDetours({QString::fromStdString(player.queue().at(2).queueOccurrenceId)});
-        session.markGenerated({QString::fromStdString(player.queue().at(4).queueOccurrenceId),
-                               QString::fromStdString(player.queue().at(5).queueOccurrenceId)});
+        session.markDetours({player.queue().at(2).queueOccurrenceId});
+        session.markGenerated({player.queue().at(4).queueOccurrenceId,
+                               player.queue().at(5).queueOccurrenceId});
         auto changes = session.observedDiff(store, Object::object());
         CHECK(jsonqt::boolField(changes, "complete") && !jsonqt::boolField(changes, "stale"));
         CHECK(hunks(changes, "remove").size() == 1 && hunks(changes, "add").size() == 1);
@@ -187,22 +187,22 @@ int main(int argc, char **argv)
     changes = session.observedDiff(store, request(changes, "add", Object{{"queue_index", 0}}));
     CHECK(hunks(changes, "add").size() == 1);
     const auto saved = store.read(id);
-    CHECK(!store.commit(id, jsonqt::qstr(saved, "revision"), jsonqt::fieldArray(saved, "items"), nullptr, "Concurrent").empty());
+    CHECK(!store.commit(id, muzaiten::native::getString(saved, "revision"), jsonqt::fieldArray(saved, "items"), nullptr, "Concurrent").empty());
     CHECK(jsonqt::qstr(session.observedDiff(store, request(changes, "apply", Object{{"hunk_ids", hunks(changes, "remove")}})),
               "code") == "stale-precondition");
-    changes = session.observedDiff(store, Object{{"id", jsonqt::jstr(id)}});
+    changes = session.observedDiff(store, Object{{"id", id}});
     CHECK(jsonqt::boolField(changes, "stale"));
     CHECK(jsonqt::qstr(session.observedDiff(store, request(changes, "reset")), "title") == "Concurrent");
-    CHECK(jsonqt::intField(store.read(id, jsonqt::qstr(source, "revision")), "count") == 3);
+    CHECK(jsonqt::intField(store.read(id, muzaiten::native::getString(source, "revision")), "count") == 3);
 
     // Distinct occurrences of the same recording must survive replay in
     // draft order, even when a non-playing row occupies a source position.
     const auto replay = store.fork("Replay", Array::array({original[0], missing, original[2], row("tail", "tail")}));
-    const auto replayId = jsonqt::qstr(replay, "id");
+    const auto replayId = muzaiten::native::getString(replay, "id");
     const auto baseRows = jsonqt::fieldArray(replay, "items");
-    CHECK(!replayId.isEmpty() && baseRows.size() == 4);
-    const auto occurrence = [&](size_t i) { return jsonqt::qstr(baseRows[i], "occurrence_id"); };
-    const auto readReplay = [&] { return session.observedDiff(store, Object{{"id", jsonqt::jstr(replayId)}}); };
+    CHECK(!replayId.empty() && baseRows.size() == 4);
+    const auto occurrence = [&](size_t i) { return muzaiten::native::getString(baseRows[i], "occurrence_id"); };
+    const auto readReplay = [&] { return session.observedDiff(store, Object{{"id", replayId}}); };
     const auto startReplay = [&] {
         session.markQueueAsSpontaneous({}, /*preserveGenerated=*/false);
         player.resetQueue({track("same"), track("same"), track("tail")}, 0);
@@ -309,14 +309,14 @@ int main(int argc, char **argv)
     CHECK(jsonqt::fieldArray(byPosition, "hunks").empty());
 
     // A page with no playable tracks still contributes source coverage.
-    const auto other = jsonqt::qstr(independent, "id");
+    const auto other = muzaiten::native::getString(independent, "id");
     auto page = noKeys;
     page["total_count"] = 7;
     auto silent = missing;
     silent["occurrence_key"] = "silent";
     page["items"] = Array::array({silent});
-    auto revision = session.appendObservedPage(store, other, jsonqt::qstr(independent, "revision"), page, {}, {});
-    CHECK(!revision.isEmpty() && jsonqt::intField(store.read(other), "count") == 4 && !jsonqt::boolField(store.read(other), "complete"));
+    auto revision = session.appendObservedPage(store, other, muzaiten::native::getString(independent, "revision"), page, {}, {});
+    CHECK(!revision.empty() && jsonqt::intField(store.read(other), "count") == 4 && !jsonqt::boolField(store.read(other), "complete"));
     auto duplicate = row("same", "another");
     duplicate["added_at_ms"] = 1700000000000LL;
     auto unavailable = missing;
@@ -324,12 +324,12 @@ int main(int argc, char **argv)
     page["items"] = Array::array({duplicate, unavailable, row("same", "")});
     page["has_more"] = false;
     player.appendTracks({track("same"), track("same")});
-    const QStringList added{QString::fromStdString(player.queue().at(2).queueOccurrenceId),
-                            QString::fromStdString(player.queue().at(3).queueOccurrenceId)};
+    const std::vector<std::string> added{player.queue().at(2).queueOccurrenceId,
+                                         player.queue().at(3).queueOccurrenceId};
     const auto done = session.appendObservedPage(store, other, revision, page, added, {0, 2});
     const auto full = store.read(other);
     const auto reviewed = session.observedDiff(store, Object::object());
-    CHECK(jsonqt::qstr(full, "revision") == done && jsonqt::boolField(full, "complete") && jsonqt::intField(full, "count") == 7);
+    CHECK(muzaiten::native::getString(full, "revision") == done && jsonqt::boolField(full, "complete") && jsonqt::intField(full, "count") == 7);
     CHECK(!jsonqt::boolField(reviewed, "stale") && jsonqt::fieldArray(reviewed, "items") == jsonqt::fieldArray(full, "items") && jsonqt::fieldArray(reviewed, "hunks").empty());
     const auto rows = jsonqt::fieldArray(full, "items");
     CHECK(rows[0]["occurrence_id"] == jsonqt::fieldArray(independent, "items")[0]["occurrence_id"]);
@@ -344,17 +344,17 @@ int main(int argc, char **argv)
     // A separate refresh can supersede the queue's cursor. Late replies
     // and account mismatches must not manufacture additions or regress it.
     const auto shortRead = store.observe(noKeys);
-    CHECK(jsonqt::qstr(store.read(other), "revision") == done);
+    CHECK(muzaiten::native::getString(store.read(other), "revision") == done);
     player.appendTracks({track("same")});
     CHECK(session.appendObservedPage(store, other, revision, page,
-        {QString::fromStdString(player.queue().back().queueOccurrenceId)}, {0}).isEmpty());
-    CHECK(session.appendObservedPage(store, other, jsonqt::qstr(shortRead, "revision"),
-        detail(Array::array({row("same", "different-account")}), false), {}, {}).isEmpty());
+        {player.queue().back().queueOccurrenceId}, {0}).empty());
+    CHECK(session.appendObservedPage(store, other, muzaiten::native::getString(shortRead, "revision"),
+        detail(Array::array({row("same", "different-account")}), false), {}, {}).empty());
     CHECK(store.read(other)["latest_observation"] == shortRead["revision"]);
     CHECK(hunks(session.observedDiff(store, Object::object()), "add").empty());
     page["has_more"] = true;
-    revision = session.appendObservedPage(store, other, jsonqt::qstr(shortRead, "revision"), page, {}, {});
-    CHECK(!revision.isEmpty() && jsonqt::qstr(store.read(other), "revision") == done && jsonqt::intField(store.read(other, revision), "count") == 6);
+    revision = session.appendObservedPage(store, other, muzaiten::native::getString(shortRead, "revision"), page, {}, {});
+    CHECK(!revision.empty() && muzaiten::native::getString(store.read(other), "revision") == done && jsonqt::intField(store.read(other, revision), "count") == 6);
     CHECK(!jsonqt::boolField(session.observedDiff(store, Object::object()), "stale"));
     auto rename = session.observedDiff(store, request(session.observedDiff(store, Object::object()), "rename", Object{{"name", "Pinned"}}));
     const auto pinned = session.observedDiff(store, request(rename, "apply", Object{{"hunk_ids", hunks(rename, "rename")}}));
@@ -363,8 +363,8 @@ int main(int argc, char **argv)
     page["has_more"] = false;
     player.appendTracks({track("last")});
     const auto terminal = session.appendObservedPage(store, other, revision, page,
-        {QString::fromStdString(player.queue().back().queueOccurrenceId)}, {0});
-    CHECK(!terminal.isEmpty() && jsonqt::boolField(store.read(other, terminal), "complete"));
+        {player.queue().back().queueOccurrenceId}, {0});
+    CHECK(!terminal.empty() && jsonqt::boolField(store.read(other, terminal), "complete"));
     CHECK(store.read(other)["revision"] == pinned["revision"] && jsonqt::qstr(store.read(other), "title") == "Pinned");
     const auto afterPage = session.observedDiff(store, Object::object());
     CHECK(!jsonqt::boolField(afterPage, "stale") && afterPage["items"] == pinned["items"] && afterPage["hunks"] == pinned["hunks"]);
@@ -378,8 +378,8 @@ int main(int argc, char **argv)
         finiteP1["session"] = Object{{"extension_id", "music"}, {"connection_id", "c-fin"}, {"connection_generation", 1}};
         session.setServiceRoutingProvider([&] { return routing("c-fin", "stable-finite"); });
         const auto obs1 = store.observe(finiteP1);
-        const auto finId = jsonqt::qstr(obs1, "id");
-        CHECK(!finId.isEmpty());
+        const auto finId = muzaiten::native::getString(obs1, "id");
+        CHECK(!finId.empty());
         auto makeFinTrack = [](const QString &key) {
             Track t = track(key);
             t.extensionConnectionId = "c-fin";
@@ -389,16 +389,14 @@ int main(int argc, char **argv)
         player.resetQueue({makeFinTrack("a"), makeFinTrack("b")}, 0);
         session.linkObserved(obs1, {"k1", "k2"});
         CHECK(session.observedId() == finId);
-        const QString finQueueId = session.queueId();
+        const std::string finQueueId = session.queueId();
 
         // User enqueues X and Y manually before Page 2 arrives.
         player.appendTracks({makeFinTrack("manual-x"), makeFinTrack("manual-y")});
         CHECK(player.queue().size() == 4);
 
         // Page 2 arrives and splices at index 2 (after P1, before manual-x and manual-y).
-        const auto page2IdsStd = player.insertContinuationTracksAt(2, {makeFinTrack("c"), makeFinTrack("d")});
-        QStringList page2Ids;
-        for (const auto &occ : page2IdsStd) page2Ids.append(QString::fromStdString(occ));
+        const auto page2Ids = player.insertContinuationTracksAt(2, {makeFinTrack("c"), makeFinTrack("d")});
         CHECK(page2Ids.size() == 2 && player.queue().size() == 6);
         CHECK(player.queue().at(2).title == "c" && player.queue().at(3).title == "d");
         CHECK(player.queue().at(4).title == "manual-x" && player.queue().at(5).title == "manual-y");
@@ -407,12 +405,12 @@ int main(int argc, char **argv)
         finiteP2["items"] = Array::array({row("c", "k3"), row("d", "k4")});
         finiteP2["total_count"] = 5;
         finiteP2["has_more"] = false;
-        const auto obs2Rev = session.appendObservedPage(store, finId, jsonqt::qstr(obs1, "revision"),
+        const auto obs2Rev = session.appendObservedPage(store, finId, muzaiten::native::getString(obs1, "revision"),
                                                         finiteP2, page2Ids, {0, 1});
-        CHECK(!obs2Rev.isEmpty());
+        CHECK(!obs2Rev.empty());
         // Upstream observed playlist must contain ONLY provider items, never manual-x/manual-y.
         const auto upstream = store.read(finId);
-        CHECK(jsonqt::qstr(upstream, "revision") == obs2Rev && jsonqt::boolField(upstream, "complete") && jsonqt::intField(upstream, "count") == 5);
+        CHECK(muzaiten::native::getString(upstream, "revision") == obs2Rev && jsonqt::boolField(upstream, "complete") && jsonqt::intField(upstream, "count") == 5);
         const auto diff = session.observedDiff(store, Object::object());
         CHECK(!jsonqt::boolField(diff, "stale"));
         const auto diffItems = jsonqt::fieldArray(diff, "items");
@@ -430,12 +428,12 @@ int main(int argc, char **argv)
         CHECK(hunks(diff, "move").empty());
         CHECK(hunks(diff, "remove").empty());
         // Page 2 occurrences must not be misclassified as detours or generated picks.
-        for (const QString &occ : page2Ids) {
+        for (const std::string &occ : page2Ids) {
             CHECK(!session.ephemeralOccurrenceIds().contains(occ));
             CHECK(!session.generatedOccurrenceIds().contains(occ));
         }
-        CHECK(!session.generatedOccurrenceIds().contains(QString::fromStdString(player.queue().at(4).queueOccurrenceId)));
-        CHECK(!session.generatedOccurrenceIds().contains(QString::fromStdString(player.queue().at(5).queueOccurrenceId)));
+        CHECK(!session.generatedOccurrenceIds().contains(player.queue().at(4).queueOccurrenceId));
+        CHECK(!session.generatedOccurrenceIds().contains(player.queue().at(5).queueOccurrenceId));
 
         // Save and restore into a fresh PlayerCore + QueueSession.
         session.saveQueueState();
@@ -450,7 +448,7 @@ int main(int argc, char **argv)
         const auto restoredDiff = restoredSession.observedDiff(store, Object::object());
         CHECK(!jsonqt::boolField(restoredDiff, "stale") && hunks(restoredDiff, "add").size() == 2);
         CHECK(hunks(restoredDiff, "move").empty() && hunks(restoredDiff, "remove").empty());
-        CHECK(restoredSession.generatedOccurrenceIds().isEmpty());
+        CHECK(restoredSession.generatedOccurrenceIds().empty());
 
         // Direct supplied-track add to an unlinked observed playlist draft (no queue row required).
         PlayerCore unlinkedPlayer(new SilentBackend());
@@ -461,10 +459,10 @@ int main(int argc, char **argv)
         directPage["item"]["source"]["key"] = "PL-DIRECT";
         directPage["total_count"] = 1;
         const auto directObs = store.observe(directPage);
-        const QString directId = jsonqt::qstr(directObs, "id");
-        CHECK(!directId.isEmpty());
+        const std::string directId = muzaiten::native::getString(directObs, "id");
+        CHECK(!directId.empty());
         const auto addedNoToken = unlinkedSession.observedDiff(store, Object{
-            {"id", jsonqt::jstr(directId)},
+            {"id", directId},
             {"action", "add"},
             {"items", Array::array({
                 Object{
@@ -485,7 +483,7 @@ int main(int argc, char **argv)
         CHECK(jsonqt::fieldArray(store.read(directId), "items").size() == 1);
         // Stale explicit diff_token is still rejected even for direct add.
         const auto badTok = unlinkedSession.observedDiff(store, Object{
-            {"id", jsonqt::jstr(directId)},
+            {"id", directId},
             {"action", "add"},
             {"diff_token", "wrong-token"},
             {"paths", Array::array({MediaRef{"music", "ext-direct-2"}.toUri()})},

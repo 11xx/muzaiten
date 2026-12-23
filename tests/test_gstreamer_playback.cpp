@@ -9,7 +9,7 @@
 #include "core/TimingHistory.h"
 #include "playback/OutputEndpointMonitor.h"
 #include "player/PlayerCore.h"
-#include "runtime/JsonQt.h"
+#include "TestJsonQt.h"
 
 #include <QDataStream>
 #include <QElapsedTimer>

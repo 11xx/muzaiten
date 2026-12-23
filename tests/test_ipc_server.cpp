@@ -1,4 +1,4 @@
-#include "runtime/JsonQt.h"
+#include "TestJsonQt.h"
 #include "ipc/IpcServer.h"
 #include "ipc/IpcSocket.h"
 #include "ipc/RuntimeIpcClient.h"

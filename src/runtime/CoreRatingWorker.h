@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <set>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -29,7 +30,7 @@ public:
     void shutdown();
 
     muzaiten::native::Signal<> changed;
-    muzaiten::native::Signal<QString, int> notice;
+    muzaiten::native::Signal<std::string, int> notice;
     muzaiten::native::Signal<> stopped;
 
 private:

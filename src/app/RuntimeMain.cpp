@@ -1,12 +1,12 @@
+#include "app/RuntimeMain.h"
+
 #include "app/AppPaths.h"
 #include "app/ProfileArguments.h"
-#include "app/RuntimeMain.h"
 #include "app/ShutdownSignalGuard.h"
 #include "app/StartupStorage.h"
 #include "app/StoreGeneration.h"
 #include "core/AllocatorTuning.h"
 #include "core/ConsoleWriter.h"
-#include "runtime/JsonQt.h"
 #include "core/PlaybackTiming.h"
 #include "core/StartupTiming.h"
 #include "core/TimingHistory.h"
@@ -15,9 +15,11 @@
 #include "ipc/IpcServer.h"
 #include "native/EventLoop.h"
 #include "native/Fs.h"
+#include "native/Json.h"
 #include "native/Log.h"
 #include "native/Signal.h"
 #include "native/ThreadPool.h"
+#include "native/Utf8.h"
 #include "runtime/ArtworkTelemetry.h"
 #include "runtime/RuntimeHost.h"
 #include "scanner/TagReader.h"
@@ -25,11 +27,14 @@
 #include <taglib/tdebuglistener.h>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <fcntl.h>
+#include <format>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <unistd.h>
@@ -39,9 +44,9 @@ namespace {
 
 using namespace std::chrono;
 
-class TagLibQtDebugListener final : public TagLib::DebugListener {
+class TagLibDebugListener final : public TagLib::DebugListener {
 public:
-    explicit TagLibQtDebugListener(bool verbose)
+    explicit TagLibDebugListener(bool verbose)
         : m_verbose(verbose)
     {
     }
@@ -51,12 +56,12 @@ public:
         if (!m_verbose) {
             return;
         }
-        QString line = QStringLiteral("TagLib: %1").arg(QString::fromStdString(msg.to8Bit(true)).trimmed());
-        const QString file = QString::fromStdString(TagReader::currentScanFile());
-        if (!file.isEmpty()) {
-            line += QStringLiteral("  [while reading %1]").arg(file);
+        std::string line = std::format("TagLib: {}", muzaiten::native::trimUnicode(msg.to8Bit(true)));
+        const std::string file = TagReader::currentScanFile();
+        if (!file.empty()) {
+            line += std::format("  [while reading {}]", file);
         }
-        muzaiten::native::logWarn(line.toStdString());
+        muzaiten::native::logWarn(line);
     }
 
 private:
@@ -70,7 +75,7 @@ void configureLogging(bool verbose)
     } else {
         muzaiten::native::setLogFilterRules("muzaiten.*.debug=false\nmuzaiten.*.info=false");
     }
-    static auto *tagLibListener = new TagLibQtDebugListener(verbose);
+    static auto *tagLibListener = new TagLibDebugListener(verbose);
     TagLib::setDebugListener(tagLibListener);
 }
 
@@ -78,10 +83,14 @@ StartupTiming::Clock::time_point processStart(StartupTiming::Clock::time_point m
 {
     const auto text = muzaiten::native::readFileText("/proc/self/stat");
     if (!text) return {};
-    const QByteArray record(text->data(), static_cast<qsizetype>(text->size()));
-    const auto fields = record.mid(record.lastIndexOf(')') + 2).split(' ');
-    bool ok = false;
-    const auto ticks = fields.value(19).toLongLong(&ok);
+    const auto paren = text->rfind(')');
+    if (paren == std::string::npos || paren + 2 >= text->size()) return {};
+    const auto fields = muzaiten::native::split(text->substr(paren + 2), ' ');
+    if (fields.size() <= 19) return {};
+    std::int64_t ticks = 0;
+    const auto &f = fields[19];
+    const auto [ptr, ec] = std::from_chars(f.data(), f.data() + f.size(), ticks, 10);
+    const bool ok = (ec == std::errc{} && ptr == f.data() + f.size());
     const auto hz = sysconf(_SC_CLK_TCK);
     timespec boot{};
     if (!ok || hz <= 0 || clock_gettime(CLOCK_BOOTTIME, &boot) != 0) return {};
@@ -137,8 +146,13 @@ void startTiming(StartupTiming::Clock::time_point mainEntry)
     };
     PlaybackTiming::collecting = true;
     bool valid = false;
-    const auto ns = qgetenv("MUZAITEN_START_NS").toLongLong(&valid);
-    qunsetenv("MUZAITEN_START_NS");
+    std::int64_t ns = 0;
+    if (const char *env = std::getenv("MUZAITEN_START_NS"); env != nullptr && env[0] != '\0') {
+        const std::string_view sv(env);
+        const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), ns, 10);
+        valid = (ec == std::errc{} && ptr == sv.data() + sv.size());
+    }
+    ::unsetenv("MUZAITEN_START_NS");
     const StartupTiming::Clock::time_point supplied{nanoseconds(ns)};
     const auto origin = valid && ns > 0 && supplied <= mainEntry ? supplied : processStart(mainEntry);
     const bool known = origin != StartupTiming::Clock::time_point{};
@@ -152,7 +166,10 @@ void startTiming(StartupTiming::Clock::time_point mainEntry)
 int runMuzaitenRuntime(int argc, char *argv[])
 {
     const auto mainEntry = StartupTiming::Clock::now();
-    if (qgetenv("MUZAITEN_STARTUP_TIMING") == "1" && !enableTrace()) return 1;
+    if (const char *timing = std::getenv("MUZAITEN_STARTUP_TIMING");
+        timing != nullptr && std::string_view(timing) == "1" && !enableTrace()) {
+        return 1;
+    }
     startTiming(mainEntry);
     muzaiten::AllocatorTuning::configureProcess();
 
@@ -198,7 +215,7 @@ int runMuzaitenRuntime(int argc, char *argv[])
         }
     }
 
-    const bool verbose = optVerbose || qEnvironmentVariableIsSet("MUZAITEN_VERBOSE");
+    const bool verbose = optVerbose || std::getenv("MUZAITEN_VERBOSE") != nullptr;
     configureLogging(verbose);
     muzaiten::runtime::ArtworkTelemetry::setProcessDebugTelemetryEnabled(optDebugTelemetry);
 
@@ -222,17 +239,17 @@ int runMuzaitenRuntime(int argc, char *argv[])
         const std::string stateDir = AppPaths::stateDir(generation.profile(), true);
         IpcServer::ProfileLock profileLock;
         if (!profileLock.acquire(stateDir)) {
-            const QString msg = QStringLiteral(
-                "Cannot own this profile. Another instance or maintenance operation may own it.");
+            const std::string msg =
+                "Cannot own this profile. Another instance or maintenance operation may own it.";
             if (startupProbe) {
                 const muzaiten::native::Json report{
                     {"ok", false},
-                    {"error", muzaiten::jsonqt::jstr(msg)},
+                    {"error", msg},
                     {"phases", TimingHistory::instance().timeline()},
                 };
                 muzaiten::core::ConsoleWriter(stdout) << muzaiten::native::dumpJson(report) << '\n';
             }
-            muzaiten::core::ConsoleWriter(stderr) << msg.toStdString() << '\n';
+            muzaiten::core::ConsoleWriter(stderr) << msg << '\n';
             StartupTiming::mark("runtime_exit", false);
             return 1;
         }
@@ -286,7 +303,7 @@ int runMuzaitenRuntime(int argc, char *argv[])
                 if (startupProbe && probeResult.empty()) {
                     probeResult = muzaiten::native::Json{
                         {"ok", false},
-                        {"error", muzaiten::jsonqt::jstr(report.summary())},
+                        {"error", report.summary()},
                         {"phases", TimingHistory::instance().timeline()},
                     };
                 }
@@ -362,8 +379,8 @@ int runMuzaitenRuntime(int argc, char *argv[])
     } catch (const StoreGeneration::Refusal &failure) {
         StartupTiming::mark("generation_selected", false);
         const StartupStorage::Report report{
-            {{QStringLiteral("generation"), QString::fromStdString(failure.path), QString::fromUtf8(failure.what()), true}},
-            QStringLiteral("selection"),
+            {{"generation", failure.path, std::string(failure.what()), true}},
+            "selection",
         };
         muzaiten::core::ConsoleWriter(checkStorage ? stdout : stderr)
             << muzaiten::native::dumpJson(report.json()) << '\n';

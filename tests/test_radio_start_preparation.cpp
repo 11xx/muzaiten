@@ -172,7 +172,7 @@ private slots:
                 std::move(sessionSeed), exploration, nowSecs, &workerRng, weights,
                 std::move(sessionEmbeddings), decay);
         };
-        QVERIFY(core.startRadio(QString::fromStdString(seed.path)));
+        QVERIFY(core.startRadio(seed.path));
         QTRY_VERIFY_WITH_TIMEOUT(core.m_radioSession != nullptr && !core.radioLoading()
                                      && core.player()->queue().size() == 6, 10000);
         const std::vector<Track> queue = core.player()->queue();
@@ -201,15 +201,15 @@ private slots:
 
         Outcome first;
         Outcome second;
-        QVERIFY(core.startArtistRadio(artistName(0), first.hooks()));
-        QVERIFY(core.startArtistRadio(artistName(4), second.hooks()));
+        QVERIFY(core.startArtistRadio(artistName(0).toStdString(), first.hooks()));
+        QVERIFY(core.startArtistRadio(artistName(4).toStdString(), second.hooks()));
         QTRY_VERIFY_WITH_TIMEOUT(first.outcome && second.outcome && !core.radioLoading(), 10000);
 
         QCOMPARE(*first.outcome, AppCore::RadioStartOutcome::Canceled);
         QCOMPARE(first.queueReplacements, 0);
         QCOMPARE(*second.outcome, AppCore::RadioStartOutcome::Started);
         QCOMPARE(second.queueReplacements, 1);
-        QCOMPARE(core.m_radioSessionArtistName, artistName(4));
+        QCOMPARE(QString::fromStdString(core.m_radioSessionArtistName), artistName(4));
         const std::vector<Track> queue = core.player()->queue();
         QVERIFY(queue.front().path != sentinel.path);
         QCOMPARE(QString::fromStdString(queue.front().artistName), artistName(4));
@@ -235,7 +235,7 @@ private slots:
         const Track sentinel = sentinelQueue(core);
 
         Outcome start;
-        QVERIFY(core.startArtistRadio(artistName(1), start.hooks()));
+        QVERIFY(core.startArtistRadio(artistName(1).toStdString(), start.hooks()));
         QVERIFY(core.radioLoading());
         core.stopRadio();
         QVERIFY(!core.radioLoading());
@@ -266,7 +266,7 @@ private slots:
         const Track sentinel = sentinelQueue(core);
 
         Outcome start;
-        QVERIFY(core.startArtistRadio(artistName(2), start.hooks()));
+        QVERIFY(core.startArtistRadio(artistName(2).toStdString(), start.hooks()));
         // The preparation has read its snapshot and finished; its completion
         // waits for the event loop.
         QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers));
@@ -298,7 +298,7 @@ private slots:
         core.database()->setSetting("radio.batchSize", "4");
         const Track seed = tracks.at(9);
 
-        QVERIFY(core.startRadio(QString::fromStdString(seed.path)));
+        QVERIFY(core.startRadio(seed.path));
         QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers));
         QVERIFY(core.m_radioSession == nullptr);
         QCOMPARE(core.database()->markTracksMissing({seed.path}), 1);
@@ -344,7 +344,7 @@ private slots:
             QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
             AppCore &core = runtime.core();
             QTRY_VERIFY_WITH_TIMEOUT(core.player()->radioActive(), 10000);
-            QCOMPARE(core.m_radioSessionSeedPaths, QStringList{QString::fromStdString(tracks.at(1).path)});
+            QCOMPARE(core.m_radioSessionSeedPaths, (std::vector<std::string>{tracks.at(1).path}));
         }
 
         RuntimeFixture runtime([] { return new FakePlayback; });
@@ -381,7 +381,7 @@ private slots:
             addTrack(core, completions);
         };
 
-        QVERIFY(core.startRadio(QString::fromStdString(tracks.at(5).path)));
+        QVERIFY(core.startRadio(tracks.at(5).path));
         QTRY_VERIFY_WITH_TIMEOUT(core.m_radioSession != nullptr && !core.radioLoading(), 10000);
 
         QCOMPARE(completions, AppCore::kRadioPreparationRetries + 1);
@@ -409,7 +409,7 @@ private slots:
         };
 
         Outcome start;
-        QVERIFY(core.startArtistRadio(artistName(3), start.hooks()));
+        QVERIFY(core.startArtistRadio(artistName(3).toStdString(), start.hooks()));
         QTRY_VERIFY_WITH_TIMEOUT(start.outcome.has_value(), 10000);
 
         QCOMPARE(*start.outcome, AppCore::RadioStartOutcome::Started);
@@ -444,7 +444,7 @@ private slots:
             }
         };
 
-        QVERIFY(core.startRadio(QString::fromStdString(seed.path)));
+        QVERIFY(core.startRadio(seed.path));
         QTRY_VERIFY_WITH_TIMEOUT(!core.player()->radioActive(), 10000);
 
         QCOMPARE(completions, AppCore::kRadioPreparationRetries + 1);
@@ -501,7 +501,7 @@ private slots:
         };
 
         Outcome start;
-        QCOMPARE(core.startTasteRadio(name, start.hooks()), AppCore::TasteRadioStart::Started);
+        QCOMPARE(core.startTasteRadio(name.toStdString(), start.hooks()), AppCore::TasteRadioStart::Started);
         QTRY_VERIFY_WITH_TIMEOUT(start.outcome.has_value(), 10000);
 
         QCOMPARE(completions, AppCore::kRadioPreparationRetries + 1);
@@ -559,7 +559,7 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(core.player()->radioActive(), 10000);
 
         QCOMPARE(completions, AppCore::kRadioPreparationRetries + 1);
-        QCOMPARE(core.m_radioSessionSeedPaths, QStringList{QString::fromStdString(tracks.at(2).path)});
+        QCOMPARE(core.m_radioSessionSeedPaths, std::vector<std::string>{tracks.at(2).path});
         core.m_radioPreparationFinishedHook = {};
         core.stopRadio();
     }

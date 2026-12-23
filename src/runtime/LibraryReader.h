@@ -14,15 +14,17 @@
 #include "native/Signal.h"
 #include "runtime/LocalCatalogue.h"
 
-#include <QHash>
-#include <QString>
-#include <QStringList>
+#include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 class Database;
 class PlaylistDatabase;
@@ -39,7 +41,7 @@ public:
         StoreFile library;
         StoreFile playlists;
         StoreFile history;
-        QString features;
+        std::string features;
         std::shared_ptr<const muzaiten::domain::HistoryPath> selectedHistory = {};
         ScrobbleDeliveryPath delivery = {};
     };
@@ -55,19 +57,19 @@ public:
         CoreCache *coreCache = nullptr;
         std::function<ScrobbleDeliveryStore *()> ensureDelivery = {};
 
-        qint64 mpdSourceId() const;
-        QVector<Artist> mpdAlbumArtists() const;
-        QVector<Album> mpdAlbumsForArtist(const QString &artist, const QString &musicDirectory) const;
-        QVector<Track> mpdTracksForArtist(const QString &artist, const QString &musicDirectory,
-            const QStringList &albums) const;
+        std::int64_t mpdSourceId() const;
+        std::vector<Artist> mpdAlbumArtists() const;
+        std::vector<Album> mpdAlbumsForArtist(const std::string &artist, const std::string &musicDirectory) const;
+        std::vector<Track> mpdTracksForArtist(const std::string &artist, const std::string &musicDirectory,
+            const std::vector<std::string> &albums) const;
 
-        QList<ListenHistoryStore::HistoryRow> historyRows(int limit, int offset = 0) const;
+        std::vector<ListenHistoryStore::HistoryRow> historyRows(int limit, int offset = 0) const;
         int totalListens() const;
-        int deliveryCount(const QString &destination, bool sent) const;
+        int deliveryCount(const std::string &destination, bool sent) const;
     };
 
-    static std::expected<QList<ScrobbleDeliveryStore::Listen>, QString> selectedListens(
-        const muzaiten::domain::HistoryPath &path, const QStringList &ids);
+    static std::expected<std::vector<ScrobbleDeliveryStore::Listen>, std::string> selectedListens(
+        const muzaiten::domain::HistoryPath &path, const std::vector<std::string> &ids);
 
     explicit LibraryReader(Paths paths);
     LibraryReader(Paths paths, std::shared_ptr<const muzaiten::domain::CorePath> catalogue);
@@ -79,10 +81,10 @@ public:
     [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
 
     struct ReadBudgets {
-        qsizetype browseMemoryBytes = 128 * 1024 * 1024;
-        qsizetype directoryMemoryBytes = 64 * 1024 * 1024;
-        qsizetype playlistMemoryBytes = 64 * 1024 * 1024;
-        qsizetype trackFlagEntries = 100000;
+        std::size_t browseMemoryBytes = 128 * 1024 * 1024;
+        std::size_t directoryMemoryBytes = 64 * 1024 * 1024;
+        std::size_t playlistMemoryBytes = 64 * 1024 * 1024;
+        std::size_t trackFlagEntries = 100000;
     };
     void setReadBudgets(ReadBudgets budgets);
     ReadBudgets readBudgets() const;
@@ -91,9 +93,9 @@ public:
     void setScanRunning(bool running);
 
     struct DirectoryRows {
-        QStringList directories;
-        QVector<Track> tracks;
-        QStringList rootDirectories;
+        std::vector<std::string> directories;
+        std::vector<Track> tracks;
+        std::vector<std::string> rootDirectories;
         bool hasUnrepresentableNames = false;
         bool hasPendingFiles = false;
     };
@@ -104,7 +106,7 @@ public:
         bool pending;
     };
     bool readsLocalCatalogue() const { return bool(m_catalogue); }
-    void localDirectory(muzaiten::native::AliveToken context, Async::Revision revision, QString directory,
+    void localDirectory(muzaiten::native::AliveToken context, Async::Revision revision, std::string directory,
         std::function<void(Async::Result<DirectoryRows>)> done);
     void localFileDetails(muzaiten::native::AliveToken context, Track track, std::function<void(Async::Result<LocalFileDetails>)> done);
     void localFileForPlayback(muzaiten::native::AliveToken context, Async::Revision revision, Track track,
@@ -113,29 +115,29 @@ public:
     struct CatalogueQuery {
         enum class Page { Artists, Albums, Tracks, PlaylistEditions };
         Page page;
-        QString artist = {};
-        QStringList albums = {};
+        std::string artist = {};
+        std::vector<std::string> albums = {};
         bool oneFilePerSlot = false;
-        QVector<Track> selectedFiles = {};
+        std::vector<Track> selectedFiles = {};
         bool showPlaceholders = true;
         bool resolveSelectedRecordings = false;
         LocalCatalogue::BrowseGroupMode groupMode = LocalCatalogue::BrowseGroupMode::AlbumArtist;
         bool allArtists = false;
         std::optional<int> sliceOffset = std::nullopt;
         std::optional<int> sliceLimit = std::nullopt;
-        QString filter = {};
+        std::string filter = {};
         MusicSort::SortField sortField = MusicSort::SortField::Year;
         bool sortDescending = false;
         bool reverseGroups = false;
         bool applySlice = false;
-        QByteArray sourceFile = {};
+        std::string sourceFile = {};
     };
 
     struct CatalogueRows {
-        QVector<Artist> artists;
-        QVector<Album> albums;
-        QVector<Track> tracks;
-        QVector<QString> albumRepresentativePaths;
+        std::vector<Artist> artists;
+        std::vector<Album> albums;
+        std::vector<Track> tracks;
+        std::vector<std::string> albumRepresentativePaths;
         int totalCount = -1;
         std::optional<std::uint64_t> frontier = {};
     };
@@ -167,41 +169,41 @@ public:
             });
     }
 
-    Async::RequestId tracksForPaths(muzaiten::native::AliveToken context, Async::Revision revision, QStringList paths,
-        std::function<void(Async::Result<QVector<Track>>)> done);
-    void localPlaylistCandidates(muzaiten::native::AliveToken context, Async::Revision revision, QStringList paths,
-        std::function<void(Async::Result<QVector<Track>>)> done);
+    Async::RequestId tracksForPaths(muzaiten::native::AliveToken context, Async::Revision revision, std::vector<std::string> paths,
+        std::function<void(Async::Result<std::vector<Track>>)> done);
+    void localPlaylistCandidates(muzaiten::native::AliveToken context, Async::Revision revision, std::vector<std::string> paths,
+        std::function<void(Async::Result<std::vector<Track>>)> done);
     enum class PlaylistLookup { Candidates, Occurrences };
-    void localPlaylistFiles(muzaiten::native::AliveToken context, Async::Revision revision, QStringList paths, PlaylistLookup lookup,
-        std::function<void(Async::Result<QVector<Track>>, std::uint64_t)> done);
+    void localPlaylistFiles(muzaiten::native::AliveToken context, Async::Revision revision, std::vector<std::string> paths, PlaylistLookup lookup,
+        std::function<void(Async::Result<std::vector<Track>>, std::uint64_t)> done);
     struct TrackFlags {
         bool neverRadio = false;
         bool noLearn = false;
     };
-    using TrackFlagBatch = QHash<QString, TrackFlags>;
-    void trackFlags(muzaiten::native::AliveToken context, Async::Revision revision, QVector<Track> tracks,
+    using TrackFlagBatch = std::unordered_map<std::string, TrackFlags>;
+    void trackFlags(muzaiten::native::AliveToken context, Async::Revision revision, std::vector<Track> tracks,
         std::function<void(Async::Result<TrackFlagBatch>)> done);
-    Async::RequestId playlistItems(muzaiten::native::AliveToken context, Async::Revision revision, qint64 playlistId,
-        std::function<void(Async::Result<QVector<PlaylistItem>>)> done);
+    Async::RequestId playlistItems(muzaiten::native::AliveToken context, Async::Revision revision, std::int64_t playlistId,
+        std::function<void(Async::Result<std::vector<PlaylistItem>>)> done);
     struct PlaylistSnapshot {
         std::optional<std::uint64_t> frontier;
-        QVector<Playlist> playlists;
-        QHash<qint64, QVector<PlaylistItem>> items;
-        QHash<QString, Track> tracks;
+        std::vector<Playlist> playlists;
+        std::unordered_map<std::int64_t, std::vector<PlaylistItem>> items;
+        std::unordered_map<std::string, Track> tracks;
     };
-    void corePlaylists(muzaiten::native::AliveToken context, Async::Revision revision, std::optional<QString> playlist, bool includeItems,
+    void corePlaylists(muzaiten::native::AliveToken context, Async::Revision revision, std::optional<std::string> playlist, bool includeItems,
         std::function<void(Async::Result<PlaylistSnapshot>)> done);
     struct PersonalAnnotations {
         std::shared_ptr<const muzaiten::domain::PersonalView> view;
     };
-    void personalAnnotations(muzaiten::native::AliveToken context, Async::Revision revision, QString subject, Track file,
+    void personalAnnotations(muzaiten::native::AliveToken context, Async::Revision revision, std::string subject, Track file,
         std::function<void(Async::Result<PersonalAnnotations>)> done);
     void supersede(muzaiten::native::AliveToken context, Async::Revision revision);
     void cancel(Async::RequestId request);
     void releaseIdleMemory(bool dropBrowseIndex = true);
     void stop();
 
-    muzaiten::native::Signal<quint64, QString> readFailed;
+    muzaiten::native::Signal<std::uint64_t, std::string> readFailed;
     muzaiten::native::Signal<> stopped;
 
 private:

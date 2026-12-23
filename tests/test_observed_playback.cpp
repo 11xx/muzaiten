@@ -9,7 +9,7 @@
 #include "runtime/ObservedPlaylists.h"
 #include "runtime/QueueSession.h"
 
-#include "runtime/JsonQt.h"
+#include "TestJsonQt.h"
 #include "native/Json.h"
 
 #include <QCoreApplication>
@@ -74,24 +74,24 @@ int main(int argc, char **argv)
     const auto saved = store.observe(detail);
     const auto rows = jsonqt::fieldArray(saved, "items");
     CHECK(rows.size() == 3 && !rows[0].contains("path") && !rows[0].contains("action"));
-    const auto edited = store.commit(jsonqt::qstr(saved, "id"), jsonqt::qstr(saved, "revision"),
+    const auto edited = store.commit(muzaiten::native::getString(saved, "id"), muzaiten::native::getString(saved, "revision"),
                                      Array::array({rows[2], rows[1], rows[0]}));
     const auto copy = store.fork("Restored", jsonqt::fieldArray(edited, "items"));
     CHECK(jsonqt::boolField(copy, "independent") && jsonqt::qstr(copy, "account").isEmpty());
     CHECK(jsonqt::qstr(saved, "account") == "account" && jsonqt::qstr(rows[0], "source_account") == "account");
     std::optional<ExtensionCatalogue::Session> live = ExtensionCatalogue::Session{"provider", "fingerprint", 4, {"connection", 2}};
     auto ready = [&](const Track &) { return live; };
-    const auto play = [&](const Object &record, QString occurrence = {}) {
-        return ObservedPlayback::select(record, jsonqt::qstr(record, "revision"), occurrence, *routing, ready);
+    const auto play = [&](const Object &record, std::string occurrence = {}) {
+        return ObservedPlayback::select(record, muzaiten::native::getString(record, "revision"), occurrence, *routing, ready);
     };
     CHECK(play(saved) && play(edited));
-    CHECK(!ObservedPlayback::select(edited, jsonqt::qstr(saved, "revision"), {}, *routing, ready));
+    CHECK(!ObservedPlayback::select(edited, muzaiten::native::getString(saved, "revision"), {}, *routing, ready));
     const auto items = jsonqt::fieldArray(copy, "items");
-    const auto id = [&](size_t i) { return jsonqt::qstr(items[i], "occurrence_id"); };
+    const auto id = [&](size_t i) { return muzaiten::native::getString(items[i], "occurrence_id"); };
     CHECK(!play(copy, id(1)) && !play(copy, "missing"));
     const auto selected = play(copy, id(2));
     CHECK(selected && selected->tracks.size() == 2 && selected->start == 1);
-    CHECK(selected->rows == QVector<qsizetype>{0, 2} && selected->occurrences == QStringList{id(0), id(2)});
+    CHECK(selected->rows == (std::vector<std::size_t>{0, 2}) && selected->occurrences == (std::vector<std::string>{id(0), id(2)}));
     CHECK(selected->tracks[0].path == MediaRef{"provider", "delivery"}.toUri());
     CHECK(selected->tracks[0].extensionConnectionId == "connection");
     live->connection.generation = 3;
@@ -120,13 +120,13 @@ int main(int argc, char **argv)
     CHECK(!play(store.fork("Other account", Array::array({queued}))));
     CHECK(!play(store.fork("File", Array::array({Object{{"kind", "track"}, {"path", "/unverified"}, {"title", "File"}}}))));
 
-    const auto reconnect = [&](QString connection, QString account) {
-        provider.activeConnectionId = connection.toStdString();
-        provider.activeAccountId = account.toStdString();
-        provider.accountPinsByConnection[connection.toStdString()] = account.toStdString();
+    const auto reconnect = [&](const std::string &connection, const std::string &account) {
+        provider.activeConnectionId = connection;
+        provider.activeAccountId = account;
+        provider.accountPinsByConnection[connection] = account;
         routing = ServiceRoutingTable::build({provider});
         live->connection = {connection, 1};
-        detail["session"] = Object{{"extension_id", "provider"}, {"connection_id", jsonqt::jstr(connection)},
+        detail["session"] = Object{{"extension_id", "provider"}, {"connection_id", connection},
                                    {"connection_generation", 1}};
     };
     auto retired = detail;
@@ -142,7 +142,7 @@ int main(int argc, char **argv)
     CHECK(ObservedPlayback::bindObservation(detail, *routing));
     CHECK(store.observe(detail)["id"] == saved["id"] && store.list().size() == count);
     CHECK(store.lookup("music", "account", "PL")["revision"] == edited["revision"]);
-    CHECK(jsonqt::fieldArray(store.read(jsonqt::qstr(saved, "id"), jsonqt::qstr(saved, "revision")), "items") == rows);
+    CHECK(jsonqt::fieldArray(store.read(muzaiten::native::getString(saved, "id"), muzaiten::native::getString(saved, "revision")), "items") == rows);
     CHECK(!play(store.fork("Mixed", Array::array({rows[0], jsonqt::fieldArray(other, "items")[0]}))));
     auto mismatched = other;
     mismatched["items"] = rows;
@@ -163,23 +163,26 @@ int main(int argc, char **argv)
     CHECK(session.loadQueueState());
     std::vector<Track> selectedTracks(selected->tracks.begin(), selected->tracks.end());
     player.resetQueue(selectedTracks, selected->start);
+    std::vector<std::ptrdiff_t> selectedRowsSigned;
+    for (const auto r : selected->rows) selectedRowsSigned.push_back(static_cast<std::ptrdiff_t>(r));
     session.linkObserved(copy, selected->occurrences, {2, 0}, true);
     CHECK(!session.hasObservedLink());
-    session.linkObserved(copy, selected->occurrences, selected->rows, true);
-    CHECK(session.observedId() == jsonqt::qstr(copy, "id"));
+    session.linkObserved(copy, selected->occurrences, selectedRowsSigned, true);
+    CHECK(session.observedId() == muzaiten::native::getString(copy, "id"));
     player.removeRows({0});
     const auto diff = session.observedDiff(store, Object::object());
     CHECK(jsonqt::fieldArray(diff, "items") == Array::array({items[1], items[2]}));
-    CHECK(jsonqt::fieldArray(diff, "hunks").size() == 1 && jsonqt::qstr(jsonqt::fieldArray(diff, "hunks")[0], "occurrence_id") == id(0));
+    CHECK(jsonqt::fieldArray(diff, "hunks").size() == 1 && muzaiten::native::getString(jsonqt::fieldArray(diff, "hunks")[0], "occurrence_id") == id(0));
 
-    const auto exported = store.exportMzt(jsonqt::qstr(copy, "id"), jsonqt::qstr(copy, "revision"));
+    const auto exported = store.exportMzt(muzaiten::native::getString(copy, "id"), muzaiten::native::getString(copy, "revision"));
     const auto path = dir.filePath("saved.mzt");
+    const std::string pathStd = path.toStdString();
     CHECK(!ObservedExport::publish(exported, "relative.mzt"));
-    CHECK(!ObservedExport::publish(exported, dir.filePath("saved.txt")));
-    CHECK(!ObservedExport::publish(Object{{"mzt_base64", "YWJj"}}, path) && !QFile::exists(path));
-    CHECK(ObservedExport::publish(exported, path));
-    CHECK(!ObservedExport::publish(exported, path));
-    CHECK(QFile::link(path, dir.filePath("link.mzt")) && !ObservedExport::publish(exported, dir.filePath("link.mzt")));
+    CHECK(!ObservedExport::publish(exported, dir.filePath("saved.txt").toStdString()));
+    CHECK(!ObservedExport::publish(Object{{"mzt_base64", "YWJj"}}, pathStd) && !QFile::exists(path));
+    CHECK(ObservedExport::publish(exported, pathStd));
+    CHECK(!ObservedExport::publish(exported, pathStd));
+    CHECK(QFile::link(path, dir.filePath("link.mzt")) && !ObservedExport::publish(exported, dir.filePath("link.mzt").toStdString()));
     QFile file(path);
     CHECK(file.open(QIODevice::ReadOnly));
     CHECK(file.readAll() == QByteArray::fromBase64(jsonqt::qstr(exported, "mzt_base64").toLatin1()));

@@ -2,12 +2,9 @@
 
 #include "native/EventLoop.h"
 
-#include <QByteArray>
-#include <QString>
-#include <QStringList>
-
 #include <cerrno>
 #include <csignal>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -41,7 +38,7 @@ public:
     std::function<void()> onReadyReadStdout;
     std::function<void()> onReadyReadStderr;
     std::function<void(int exitCode, ExitStatus status)> onFinished;
-    std::function<void(const QString &error)> onFailedToStart;
+    std::function<void(const std::string &error)> onFailedToStart;
 
     SemanticStatusProcess() = default;
 
@@ -63,32 +60,32 @@ public:
     [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
 
     void setCreateNewSession(bool enable) { m_createNewSession = enable; }
-    void setProgram(const QString &program) { m_program = program; }
-    void setArguments(const QStringList &arguments) { m_arguments = arguments; }
+    void setProgram(const std::string &program) { m_program = program; }
+    void setArguments(const std::vector<std::string> &arguments) { m_arguments = arguments; }
 
     ProcessState state() const { return m_state; }
     ExitStatus exitStatus() const { return m_exitStatus; }
     int exitCode() const { return m_exitCode; }
-    qint64 processId() const { return m_pid > 0 ? static_cast<qint64>(m_pid) : 0; }
-    QString errorString() const { return m_errorString; }
+    std::int64_t processId() const { return m_pid > 0 ? static_cast<std::int64_t>(m_pid) : 0; }
+    std::string errorString() const { return m_errorString; }
 
-    QByteArray readAllStandardOutput()
+    std::string readAllStandardOutput()
     {
         drainPipe(m_stdoutFd, m_stdoutRegistered, m_stdoutBuf, false);
-        QByteArray out;
+        std::string out;
         out.swap(m_stdoutBuf);
         return out;
     }
 
-    QByteArray readAllStandardError()
+    std::string readAllStandardError()
     {
         drainPipe(m_stderrFd, m_stderrRegistered, m_stderrBuf, false);
-        QByteArray out;
+        std::string out;
         out.swap(m_stderrBuf);
         return out;
     }
 
-    void start(const QString &program, const QStringList &arguments)
+    void start(const std::string &program, const std::vector<std::string> &arguments)
     {
         m_program = program;
         m_arguments = arguments;
@@ -105,9 +102,9 @@ public:
         m_exitCode = 0;
         m_exitStatus = NormalExit;
 
-        const std::string resolved = resolveExecutable(m_program.toStdString());
+        const std::string resolved = resolveExecutable(m_program);
         if (resolved.empty()) {
-            scheduleStartFailure(QStringLiteral("Executable not found: %1").arg(m_program));
+            scheduleStartFailure("Executable not found: " + m_program);
             return;
         }
 
@@ -115,13 +112,13 @@ public:
         int stderrPipe[2] = {-1, -1};
         int errPipe[2] = {-1, -1};
         if (::pipe2(stdoutPipe, O_CLOEXEC) != 0) {
-            scheduleStartFailure(QString::fromLocal8Bit(std::strerror(errno)));
+            scheduleStartFailure(std::strerror(errno));
             return;
         }
         if (::pipe2(stderrPipe, O_CLOEXEC) != 0) {
             ::close(stdoutPipe[0]);
             ::close(stdoutPipe[1]);
-            scheduleStartFailure(QString::fromLocal8Bit(std::strerror(errno)));
+            scheduleStartFailure(std::strerror(errno));
             return;
         }
         if (::pipe2(errPipe, O_CLOEXEC) != 0) {
@@ -129,15 +126,15 @@ public:
             ::close(stdoutPipe[1]);
             ::close(stderrPipe[0]);
             ::close(stderrPipe[1]);
-            scheduleStartFailure(QString::fromLocal8Bit(std::strerror(errno)));
+            scheduleStartFailure(std::strerror(errno));
             return;
         }
 
         std::vector<std::string> argStorage;
-        argStorage.reserve(static_cast<size_t>(m_arguments.size()) + 1);
+        argStorage.reserve(m_arguments.size() + 1);
         argStorage.push_back(resolved);
-        for (const QString &a : m_arguments) {
-            argStorage.push_back(a.toStdString());
+        for (const std::string &a : m_arguments) {
+            argStorage.push_back(a);
         }
         std::vector<char *> argv;
         argv.reserve(argStorage.size() + 1);
@@ -155,7 +152,7 @@ public:
             ::close(stderrPipe[1]);
             ::close(errPipe[0]);
             ::close(errPipe[1]);
-            scheduleStartFailure(QString::fromLocal8Bit(std::strerror(err)));
+            scheduleStartFailure(std::strerror(err));
             return;
         }
 
@@ -200,7 +197,7 @@ public:
             ::close(stderrPipe[0]);
             int st = 0;
             while (::waitpid(child, &st, 0) < 0 && errno == EINTR) {}
-            scheduleStartFailure(QString::fromLocal8Bit(std::strerror(execErr)));
+            scheduleStartFailure(std::strerror(execErr));
             return;
         }
 
@@ -306,7 +303,7 @@ private:
         return {};
     }
 
-    void scheduleStartFailure(const QString &msg)
+    void scheduleStartFailure(const std::string &msg)
     {
         m_errorString = msg;
         m_state = NotRunning;
@@ -340,7 +337,7 @@ private:
         }
     }
 
-    void drainPipe(int &fd, bool &registered, QByteArray &buf, bool isStdout)
+    void drainPipe(int &fd, bool &registered, std::string &buf, bool isStdout)
     {
         if (fd < 0) return;
         bool gotData = false;
@@ -348,7 +345,7 @@ private:
         for (;;) {
             const ssize_t n = ::read(fd, tmp, sizeof(tmp));
             if (n > 0) {
-                buf.append(tmp, static_cast<qsizetype>(n));
+                buf.append(tmp, static_cast<std::size_t>(n));
                 gotData = true;
                 continue;
             }
@@ -435,14 +432,14 @@ private:
     }
 
     muzaiten::native::EventLoop *m_loop = nullptr;
-    QString m_program;
-    QStringList m_arguments;
+    std::string m_program;
+    std::vector<std::string> m_arguments;
     bool m_createNewSession = true;
     bool m_cancelRequested = false;
     ProcessState m_state = NotRunning;
     ExitStatus m_exitStatus = NormalExit;
     int m_exitCode = 0;
-    QString m_errorString;
+    std::string m_errorString;
     pid_t m_pid = -1;
     int m_stdoutFd = -1;
     int m_stderrFd = -1;
@@ -451,7 +448,7 @@ private:
     bool m_stderrRegistered = false;
     bool m_pidRegistered = false;
     muzaiten::native::NativeTimer m_pollTimer;
-    QByteArray m_stdoutBuf;
-    QByteArray m_stderrBuf;
+    std::string m_stdoutBuf;
+    std::string m_stderrBuf;
     muzaiten::native::AliveGuard m_alive;
 };

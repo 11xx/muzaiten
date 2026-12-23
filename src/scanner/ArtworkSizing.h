@@ -9,8 +9,7 @@
 // as pure functions of their inputs (Qt-free).
 namespace ArtworkSizing {
 
-// Use long long (64-bit signed, matching Qt's qint64 on all LP64/LLP64 ABIs)
-// so this header stays Qt-free while remaining type-identical to qint64 callers.
+// Use long long (64-bit signed on LP64/LLP64 ABIs) for cover size budgets.
 using Int64 = long long;
 static_assert(sizeof(Int64) == 8);
 

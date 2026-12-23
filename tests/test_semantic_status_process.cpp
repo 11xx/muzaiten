@@ -32,7 +32,7 @@ private slots:
         SemanticDescendantFixture fixture(state.path());
         QVERIFY(fixture.install());
         SemanticStatusProcess helper;
-        helper.start(fixture.binary, {QStringLiteral("status")});
+        helper.start(fixture.binary.toStdString(), {"status"});
         QTRY_VERIFY_WITH_TIMEOUT(fixture.ready(), 2'000);
         QTRY_VERIFY_WITH_TIMEOUT(!fixture.read(QStringLiteral("sentinel")).isEmpty(), 2'000);
         const qint64 helperPid =
@@ -91,13 +91,14 @@ private slots:
         });
         if (jsonl) qputenv("MUZAITEN_SEMANTIC_FIXTURE_JSONL", "1");
         SemanticStatusProcess helper;
-        helper.start(fixture.binary, {jsonl ? QStringLiteral("relay") : QStringLiteral("status")});
+        helper.start(fixture.binary.toStdString(), {jsonl ? std::string("relay") : std::string("status")});
         QTRY_VERIFY_WITH_TIMEOUT(fixture.ready(), 2'000);
         QVERIFY(fixture.release());
         QTRY_COMPARE_WITH_TIMEOUT(helper.state(), SemanticStatusProcess::NotRunning, 2'000);
         QCOMPARE(helper.exitStatus(), SemanticStatusProcess::NormalExit);
         QCOMPARE(helper.exitCode(), 0);
-        const QByteArray output = helper.readAllStandardOutput();
+        const std::string outputStd = helper.readAllStandardOutput();
+        const QByteArray output(outputStd.data(), static_cast<qsizetype>(outputStd.size()));
         QVERIFY(output.endsWith('\n'));
         QCOMPARE(output.count('\n'), jsonl ? 2 : 1);
         const auto lines = output.trimmed().split('\n');
@@ -113,7 +114,7 @@ private slots:
         QCOMPARE(semantic.value(QStringLiteral("state")).toString(), QStringLiteral("provider-ready"));
         QVERIFY(semantic.value(QStringLiteral("provider")).toObject()
                     .value(QStringLiteral("model")).toObject().value(QStringLiteral("valid")).toBool());
-        QVERIFY(helper.readAllStandardError().isEmpty());
+        QVERIFY(helper.readAllStandardError().empty());
         QVERIFY(fixture.sentinelAlive());
         QVERIFY(!fixture.providerExited()); // The helper reaped its child on normal completion.
     }

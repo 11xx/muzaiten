@@ -66,13 +66,13 @@ void scan(RuntimeFixture &runtime, const QDir &music)
     auto scanConn = runtime.client().scanFinished.connectScoped([&](const ScanOutcome &outcome) {
         finished.push_back(outcome);
     });
-    runtime.client().post([path = music.path()](AppCore &core) { core.scanService()->startScan(path); });
+    runtime.client().post([path = music.path().toStdString()](AppCore &core) { core.scanService()->startScan(path); });
     require(QTest::qWaitFor([&] {
         return !finished.isEmpty() && runtime.core().scanService()->idle();
     }, 10000), "scan: timed out waiting for committed metadata");
     for (const auto &outcome : finished) {
-        require(outcome.error.isEmpty() && !outcome.canceled && !outcome.enumerationIncomplete,
-                "scan: incomplete scan " + outcome.error);
+        require(outcome.error.empty() && !outcome.canceled && !outcome.enumerationIncomplete,
+                "scan: incomplete scan " + QString::fromStdString(outcome.error));
     }
 }
 
@@ -146,10 +146,10 @@ HistorySeed writeHistory(HistoryWriter &writer, const Track &track)
 void writeQueues(CoreClient &client, const Track &a, const Track &b, const Track &other)
 {
     client.player()->resetQueue({a, other, a, b}, 2, 4);
-    client.post([](AppCore &core) { core.queueSession()->saveCurrentQueueAs(QStringLiteral("Fixture saved queue")); });
+    client.post([](AppCore &core) { core.queueSession()->saveCurrentQueueAs("Fixture saved queue"); });
     client.player()->resetQueue({b, a, other, a}, 1, 3);
     client.post([](AppCore &core) {
-        core.queueSession()->setQueueIdentity(QStringLiteral("fixture-current"));
+        core.queueSession()->setQueueIdentity("fixture-current");
         core.queueSession()->scheduleQueueStateSave(true);
     });
 }
@@ -218,7 +218,7 @@ QJsonObject observeHistory(LibraryReader::Stores &stores, const QDir &music, con
 
 QJsonObject observeQueues(CoreClient &client, const QDir &music)
 {
-    const auto queueId = client.snapshot().queue.id;
+    const auto queueId = QString::fromStdString(client.snapshot().queue.id);
     const auto loadSnapshotsRoot = [&]() -> QJsonObject {
         if (client.environment().localCatalogue) {
             return QJsonDocument::fromJson(
@@ -314,7 +314,7 @@ QJsonObject observe(const QDir &music)
     result.insert("queue", observeQueues(client, music));
     const auto perFile = readFlags(client, music);
     const bool updated = await<bool>("flags: apply track menu command", [&](muzaiten::native::AliveToken context, auto done) {
-        client.queryValue(std::move(context), [path = music.filePath(copy)](AppCore &core) {
+        client.queryValue(std::move(context), [path = music.filePath(copy).toStdString()](AppCore &core) {
             return core.setTrackFlagForSong(path, neverRadio, false);
         }, std::move(done));
     });

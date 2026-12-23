@@ -659,7 +659,7 @@ void TestScrobbleBackfill::nativeBackfill()
         }
         runtime.core().listenTracker()->listenReached(track, collisionTime);
         if (!selected) QVERIFY(runtime.flushHistory());
-        QCOMPARE(runtime.core().startBackfill(u"listenbrainz"_s), u"started"_s);
+        QCOMPARE(runtime.core().startBackfill("listenbrainz"), std::string("started"));
         QTRY_COMPARE(status(runtime).reachedTs, collisionTime + 1);
         QCOMPARE(carrierCount(), 100 + oldRows);
         QVERIFY(runtime.shutdown());
@@ -669,7 +669,7 @@ void TestScrobbleBackfill::nativeBackfill()
     {
         RuntimeFixture runtime;
         QVERIFY2(start(runtime), qPrintable(runtime.startupError()));
-        QCOMPARE(runtime.core().startBackfill(u"listenbrainz"_s), u"started"_s);
+        QCOMPARE(runtime.core().startBackfill("listenbrainz"), std::string("started"));
         QTRY_VERIFY(!status(runtime).running);
         QCOMPARE(pages.cursors, (QList<qint64>{0, collisionTime + 1, collisionTime - 1}));
         QCOMPARE(status(runtime).inserted, 2);
@@ -677,15 +677,15 @@ void TestScrobbleBackfill::nativeBackfill()
 
         pages.cursors.clear();
         pages.reverse = true;
-        QCOMPARE(runtime.core().resetBackfill(u"listenbrainz"_s), u"reset"_s);
-        QCOMPARE(runtime.core().startBackfill(u"listenbrainz"_s), u"started"_s);
+        QCOMPARE(runtime.core().resetBackfill("listenbrainz"), std::string("reset"));
+        QCOMPARE(runtime.core().startBackfill("listenbrainz"), std::string("started"));
         QTRY_VERIFY(!status(runtime).running);
         QCOMPARE(status(runtime).inserted, 0);
         QCOMPARE(pages.cursors, (QList<qint64>{0, collisionTime + 1, collisionTime - 1}));
 
         pages.cursors.clear();
         pages.account = u"neighbor-account"_s;
-        QCOMPARE(runtime.core().startBackfill(u"listenbrainz"_s), u"started"_s);
+        QCOMPARE(runtime.core().startBackfill("listenbrainz"), std::string("started"));
         QTRY_VERIFY(!status(runtime).running);
         QCOMPARE(pages.cursors, (QList<qint64>{0, collisionTime}));
         QCOMPARE(status(runtime).inserted, 1);
@@ -696,7 +696,7 @@ void TestScrobbleBackfill::nativeBackfill()
             ExtensionSecretBackend::SessionMemory, ScrobbleSessions::secret("fixture-session"),
             [&](auto result) { ready = result == ScrobbleSessions::Result::Ok; }, {}, "lastfm-account");
         QTRY_VERIFY(ready);
-        QCOMPARE(runtime.core().startBackfill(u"lastfm"_s), u"started"_s);
+        QCOMPARE(runtime.core().startBackfill("lastfm"), std::string("started"));
         QTRY_VERIFY(!status(runtime).running);
         QCOMPARE(carrierCount(), 103 + oldRows);
         QVERIFY(runtime.shutdown());
@@ -824,7 +824,7 @@ void TestScrobbleBackfill::failedDisconnectResumesInterruptedListenBrainzBackfil
     core.setScrobbleDestinations(disabled);
     QVERIFY(runtime.drain());
 
-    const QString dbPath = core.databasePath();
+    const QString dbPath = QString::fromStdString(core.databasePath());
     auto execTriggerSql = [&](const QString &sql) {
         auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dbPath));
         return db.has_value() && db->exec(SqlUtil::toUtf8(sql)).has_value();
@@ -834,7 +834,7 @@ void TestScrobbleBackfill::failedDisconnectResumesInterruptedListenBrainzBackfil
     // when a failed disconnect aborts it, and verify automatic recovery completes
     // the remaining pages without any manual resume.
     holdSecondPage = true;
-    QCOMPARE(core.startBackfill(u"listenbrainz"_s), u"started"_s);
+    QCOMPARE(core.startBackfill("listenbrainz"), std::string("started"));
     QTRY_VERIFY_WITH_TIMEOUT(core.backfillStatus().reachedTs == collisionTime + 1 && !held.isEmpty(), 10000);
     QVERIFY(core.backfillStatus().running);
     QVERIFY(core.canResumeListenBrainzBackfill());
@@ -843,7 +843,7 @@ void TestScrobbleBackfill::failedDisconnectResumesInterruptedListenBrainzBackfil
     QVERIFY(execTriggerSql(u"CREATE TRIGGER reject_lb_route_insert BEFORE INSERT ON scrobbler_session_routes "
                            "BEGIN SELECT RAISE(ABORT, 'route rejected'); END"_s));
     const auto disconnectResult = std::make_shared<std::optional<ScrobbleSessions::Result>>();
-    core.disconnectScrobbleCredential(QString::fromStdString(lbId), [disconnectResult](ScrobbleSessions::Result r) { *disconnectResult = r; });
+    core.disconnectScrobbleCredential(lbId, [disconnectResult](ScrobbleSessions::Result r) { *disconnectResult = r; });
     QTRY_VERIFY(disconnectResult->has_value());
     QCOMPARE(**disconnectResult, ScrobbleSessions::Result::Unavailable);
     QVERIFY(execTriggerSql(u"DROP TRIGGER reject_lb_route_insert"_s));
@@ -857,16 +857,16 @@ void TestScrobbleBackfill::failedDisconnectResumesInterruptedListenBrainzBackfil
     // 2. Explicit user cancellation during failed-disconnect recovery must NOT
     // auto-resume the import.
     pages.cursors.clear();
-    QCOMPARE(core.resetBackfill(u"listenbrainz"_s), u"reset"_s);
+    QCOMPARE(core.resetBackfill("listenbrainz"), std::string("reset"));
     core.listenHistory()->setMetaValue(ScrobbleBackfill::OldestTsMetaKey, {});
     holdSecondPage = true;
-    QCOMPARE(core.startBackfill(u"listenbrainz"_s), u"started"_s);
+    QCOMPARE(core.startBackfill("listenbrainz"), std::string("started"));
     QTRY_VERIFY_WITH_TIMEOUT(core.backfillStatus().reachedTs == collisionTime + 1 && !held.isEmpty(), 10000);
 
     QVERIFY(execTriggerSql(u"CREATE TRIGGER reject_lb_route_insert BEFORE INSERT ON scrobbler_session_routes "
                            "BEGIN SELECT RAISE(ABORT, 'route rejected'); END"_s));
     const auto secondDisconnect = std::make_shared<std::optional<ScrobbleSessions::Result>>();
-    core.disconnectScrobbleCredential(QString::fromStdString(lbId), [secondDisconnect](ScrobbleSessions::Result r) { *secondDisconnect = r; });
+    core.disconnectScrobbleCredential(lbId, [secondDisconnect](ScrobbleSessions::Result r) { *secondDisconnect = r; });
     core.cancelBackfill();
     QTRY_VERIFY(secondDisconnect->has_value());
     QCOMPARE(**secondDisconnect, ScrobbleSessions::Result::Unavailable);
@@ -907,7 +907,7 @@ void TestScrobbleBackfill::lastFmCancelDoesNotPoisonListenBrainzAndResetClearsAl
     core.m_backfillRunning = true;
     core.m_backfillStatus = AppCore::BackfillStatus{};
     core.m_backfillStatus.running = true;
-    core.m_backfillStatus.service = QString::fromStdString(ListenHistoryStore::LastFm);
+    core.m_backfillStatus.service = ListenHistoryStore::LastFm;
     core.cancelBackfill();
     QCOMPARE(core.listenHistory()->metaValue(ScrobbleBackfill::CanceledMetaKey), std::string{});
 
@@ -916,10 +916,10 @@ void TestScrobbleBackfill::lastFmCancelDoesNotPoisonListenBrainzAndResetClearsAl
     core.m_backfillStatus.running = false;
     core.m_backfillCredentialPending = true;
     const muzaiten::native::Json pendingJobs = core.ipcActiveJobsJson();
-    QCOMPARE(muzaiten::jsonqt::boolField(pendingJobs, "backfill_running"), true);
-    QCOMPARE(muzaiten::jsonqt::qstr(pendingJobs, "backfill_text"),
-             QStringLiteral("Loading scrobble credentials..."));
-    QCOMPARE(core.resetBackfill(QStringLiteral("listenbrainz")), QStringLiteral("already-running"));
+    QCOMPARE(muzaiten::native::getBool(pendingJobs, "backfill_running"), true);
+    QCOMPARE(muzaiten::native::getString(pendingJobs, "backfill_text"),
+             std::string("Loading scrobble credentials..."));
+    QCOMPARE(core.resetBackfill("listenbrainz"), std::string("already-running"));
 
     // Canceling while ListenBrainz credential lookup is pending clears pending and marks canceled.
     core.cancelBackfill();
@@ -928,7 +928,7 @@ void TestScrobbleBackfill::lastFmCancelDoesNotPoisonListenBrainzAndResetClearsAl
 
     // resetBackfill("listenbrainz") must clear CompletedMetaKey, CanceledMetaKey, AND OldestTsMetaKey.
     QVERIFY(core.listenHistory()->setMetaValue(ScrobbleBackfill::CompletedMetaKey, "1"));
-    QCOMPARE(core.resetBackfill(QStringLiteral("listenbrainz")), QStringLiteral("reset"));
+    QCOMPARE(core.resetBackfill("listenbrainz"), std::string("reset"));
     QCOMPARE(core.listenHistory()->metaValue(ScrobbleBackfill::CompletedMetaKey), std::string{});
     QCOMPARE(core.listenHistory()->metaValue(ScrobbleBackfill::CanceledMetaKey), std::string{});
     QCOMPARE(core.listenHistory()->metaValue(ScrobbleBackfill::OldestTsMetaKey), std::string{});
@@ -963,11 +963,11 @@ void TestScrobbleBackfill::analysisServiceWaitingAndModelCancel()
     QVector<AnalysisStatus> statusEvents;
     auto statusConn = service->statusChanged.connectScoped([&](const AnalysisStatus &st) { statusEvents.push_back(st); });
     QStringList modelFinishedMessages;
-    auto modelFinishedConn = service->semanticModelFinished.connectScoped([&](const QString &msg) { modelFinishedMessages.push_back(msg); });
+    auto modelFinishedConn = service->semanticModelFinished.connectScoped([&](const std::string &msg) { modelFinishedMessages.push_back(QString::fromStdString(msg)); });
 
     // 1. Waiting behind index maintenance emits statusChanged on start() and cancel().
     service->setIndexMaintenanceRunning(true);
-    service->start(helperPath, 1);
+    service->start(helperPath.toStdString(), 1);
     QVERIFY(service->running());
     QCOMPARE(statusEvents.size(), 1);
     QVERIFY(statusEvents.last().running);
@@ -980,19 +980,19 @@ void TestScrobbleBackfill::analysisServiceWaitingAndModelCancel()
     // 2. Semantic model download is reflected in running(), status(), and ipcActiveJobsJson(),
     //    and cancel() terminates it cleanly with "Canceling analysis..." feedback.
     statusEvents.clear();
-    service->downloadSemanticModel(helperPath, QStringLiteral("audio"));
+    service->downloadSemanticModel(helperPath.toStdString(), "audio");
     QVERIFY(service->running());
     QVERIFY(service->modelRunning());
-    QCOMPARE(service->status().phase, QStringLiteral("model-download"));
-    QTRY_VERIFY_WITH_TIMEOUT(muzaiten::jsonqt::intField(service->status().progress, "completed") == 50, 5000);
+    QCOMPARE(service->status().phase, std::string("model-download"));
+    QTRY_VERIFY_WITH_TIMEOUT(muzaiten::native::getInt(service->status().progress, "completed") == 50, 5000);
     const muzaiten::native::Json jobsDuringDownload = core.ipcActiveJobsJson();
-    QCOMPARE(muzaiten::jsonqt::boolField(jobsDuringDownload, "analysis_running"), true);
-    QVERIFY(muzaiten::jsonqt::qstr(jobsDuringDownload, "analysis_text").contains(QStringLiteral("Downloading semantic model")));
+    QCOMPARE(muzaiten::native::getBool(jobsDuringDownload, "analysis_running"), true);
+    QVERIFY(muzaiten::native::getString(jobsDuringDownload, "analysis_text").contains("Downloading semantic model"));
 
     service->cancel();
     QVERIFY(service->status().cancelRequested);
-    QCOMPARE(muzaiten::jsonqt::qstr(core.ipcActiveJobsJson(), "analysis_text"),
-             QStringLiteral("Canceling analysis..."));
+    QCOMPARE(muzaiten::native::getString(core.ipcActiveJobsJson(), "analysis_text"),
+             std::string("Canceling analysis..."));
     QTRY_VERIFY_WITH_TIMEOUT(!service->running() && !service->modelRunning() && modelFinishedMessages.size() == 1, 5000);
     QCOMPARE(modelFinishedMessages.first(), QStringLiteral("Semantic model download canceled"));
     QTRY_VERIFY_WITH_TIMEOUT(service->idle(), 5000);

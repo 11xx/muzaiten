@@ -1,7 +1,7 @@
 #include "core/MediaRef.h"
 #include "core/TimingHistory.h"
 #include "player/PlaybackSessionTracker.h"
-#include "runtime/JsonQt.h"
+#include "TestJsonQt.h"
 
 #include <QJsonObject>
 #include "NativeSignalSpy.h"

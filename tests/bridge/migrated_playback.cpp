@@ -353,7 +353,8 @@ private slots:
                     QTRY_VERIFY_WITH_TIMEOUT(fenceReady.load(std::memory_order_acquire), 10000);
                     rootWriter.join();
 
-                    liveRuntime.client().endLibraryRootsUpdate(disabledRoots);
+                    liveRuntime.client().endLibraryRootsUpdate(
+                        std::vector<ScanRoot>(disabledRoots.begin(), disabledRoots.end()));
                     QTRY_VERIFY_WITH_TIMEOUT(liveRuntime.core().legacyIdentityReconciliationIdle(), 15000);
                     QVERIFY(liveRuntime.shutdown());
 
@@ -443,7 +444,7 @@ private slots:
                     });
 
                     writer.write({}, 1, LibraryWriter::Store::Library,
-                        [&](LibraryWriter::Stores &, QString &) {
+                        [&](LibraryWriter::Stores &, std::string &) {
                             std::unique_lock<std::mutex> lock(writerGateMutex);
                             writerBlocked = true;
                             writerGateCv.notify_all();
@@ -457,7 +458,9 @@ private slots:
 
                     auto simulatedWindow = std::make_unique<muzaiten::native::AliveGuard>();
                     std::atomic_bool uiCallbackRan{false};
-                    windowCloseRuntime.client().updateLibraryRoots(writer, existingRoots, disabledRoots,
+                    windowCloseRuntime.client().updateLibraryRoots(writer,
+                        std::vector<ScanRoot>(existingRoots.begin(), existingRoots.end()),
+                        std::vector<ScanRoot>(disabledRoots.begin(), disabledRoots.end()),
                         /*fenceCore=*/true, simulatedWindow->token(),
                         [&](Async::Result<bool>) { uiCallbackRan.store(true, std::memory_order_release); });
                     QTRY_VERIFY_WITH_TIMEOUT(windowCloseRuntime.core().libraryRootsUpdateActive(), 5000);
@@ -499,7 +502,7 @@ private slots:
                     windowCloseRuntime.client().post([&](AppCore &core) {
                         const auto &q = core.player()->queue();
                         Q_ASSERT(!q.empty());
-                        resolvedAfterClose = core.queueSession()->corePlaybackPath(q.front());
+                        resolvedAfterClose = QString::fromStdString(core.queueSession()->corePlaybackPath(q.front()));
                         checkedScope.store(true, std::memory_order_release);
                     });
                     QTRY_VERIFY_WITH_TIMEOUT(checkedScope.load(std::memory_order_acquire), 5000);
@@ -658,10 +661,10 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(runtime.core().legacyIdentityReconciliationIdle(), 15000);
         if (phase == u"scan"_s) {
             muzaiten::test::NativeSignalSpy finished(runtime.client().scanFinished);
-            runtime.client().post([root](AppCore &core) { core.scanService()->startScan(root); });
+            runtime.client().post([root = root.toStdString()](AppCore &core) { core.scanService()->startScan(root); });
             QTRY_VERIFY_WITH_TIMEOUT(!finished.isEmpty() && runtime.core().scanService()->idle(), 15000);
             const auto outcome = finished.last().first().value<ScanOutcome>();
-            QVERIFY2(outcome.error.isEmpty() && !outcome.canceled && !outcome.enumerationIncomplete, qPrintable(outcome.error));
+            QVERIFY2(outcome.error.empty() && !outcome.canceled && !outcome.enumerationIncomplete, outcome.error.c_str());
             QTRY_VERIFY_WITH_TIMEOUT(runtime.core().legacyIdentityReconciliationIdle(), 15000);
         }
 
@@ -840,10 +843,12 @@ private slots:
                 reader.stop();
                 QTRY_COMPARE_WITH_TIMEOUT(readerStopped.size(), 1, 10000);
                 QVERIFY(plSnap->ok());
-                const auto plItems = plSnap->value->items.value(plSnap->value->playlists.first().id);
+                const auto plItemsIt = plSnap->value->items.find(plSnap->value->playlists.front().id);
+                const auto plItems = plItemsIt != plSnap->value->items.end() ? plItemsIt->second : std::vector<PlaylistItem>{};
                 const auto plMigrated = std::ranges::find(plItems, bound, &PlaylistItem::boundSourceId);
                 QVERIFY(plMigrated != plItems.end());
-                const auto plTrack = plSnap->value->tracks.value(QString::fromStdString(plMigrated->occurrenceId));
+                const auto plTrackIt = plSnap->value->tracks.find(plMigrated->occurrenceId);
+                const auto plTrack = plTrackIt != plSnap->value->tracks.end() ? plTrackIt->second : Track{};
                 QVERIFY(plTrack.hasUserRating);
                 QCOMPARE(plTrack.effectiveRating0To100, 62);
             }
@@ -890,14 +895,16 @@ private slots:
         reader.stop();
         QTRY_COMPARE_WITH_TIMEOUT(readerStopped.size(), 1, 10000);
         QVERIFY(snapshot->ok());
-        QCOMPARE(snapshot->value->playlists.size(), 1);
-        const auto items = snapshot->value->items.value(snapshot->value->playlists.first().id);
+        QCOMPARE(snapshot->value->playlists.size(), std::size_t{1});
+        const auto itemsIt = snapshot->value->items.find(snapshot->value->playlists.front().id);
+        const auto items = itemsIt != snapshot->value->items.end() ? itemsIt->second : std::vector<PlaylistItem>{};
         const auto migrated = std::ranges::find(items, bound, &PlaylistItem::boundSourceId);
         QVERIFY(migrated != items.end());
         QCOMPARE(migrated->trackPath, available ? path.toStdString() : std::string{});
         QCOMPARE(migrated->status, available ? PlaylistItemStatus::Matched : PlaylistItemStatus::Missing);
         if (available) {
-            const auto track = snapshot->value->tracks.value(QString::fromStdString(migrated->occurrenceId));
+            const auto trackIt = snapshot->value->tracks.find(migrated->occurrenceId);
+            const auto track = trackIt != snapshot->value->tracks.end() ? trackIt->second : Track{};
             QVERIFY(track.localCatalogue && track.localFile && track.hasUserRating);
             QCOMPARE(track.localCatalogue->recording, recording);
             QCOMPARE(track.effectiveRating0To100, -1);
@@ -911,7 +918,7 @@ private slots:
             QVERIFY(textMember(saved.occurrences.at(1).body, "recording") == recording);
             QVERIFY(textMember(saved.occurrences.at(1).body, "bound_to") == bound);
             auto *session = runtime.core().queueSession();
-            const auto key = QString::fromStdString(saved.id);
+            const auto key = saved.id;
             const auto snapshot = session->queueSnapshotByKey(key);
             QVERIFY(!snapshot.empty());
             session->restoreSnapshot(snapshot, key, 1);

@@ -7,10 +7,11 @@
 #include "native/Json.h"
 #include "native/Signal.h"
 
-#include <QString>
-
+#include <cstdint>
+#include <filesystem>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 
 // Runtime-thread owner for the explicitly selected installation's recovery job.
@@ -20,20 +21,20 @@ public:
     ~RecoveryFolder();
 
     muzaiten::native::Json status() const;
-    QString choose(const QString &parent);
-    QString decline();
+    std::string choose(const std::string &parent);
+    std::string decline();
     void retry();
-    QString exportFile(const QString &path);
+    std::string exportFile(const std::string &path);
     void cancel();
     void stop();
     void setBulkActivity(bool active);
 
     // Publishes a verified companion UI configuration snapshot under <recoveryFolder>/ui-config/.
-    static bool snapshotUiConfig(const AppPaths::Profile &sourceProfile, const QString &recoveryFolder,
-                                 QString *error = nullptr);
+    static bool snapshotUiConfig(const AppPaths::Profile &sourceProfile, const std::string &recoveryFolder,
+                                 std::string *error = nullptr);
     // Verifies every entry in <recoveryFolder>/ui-config/manifest.json before atomically restoring it.
-    static bool restoreUiConfigSnapshot(const QString &recoveryFolder, const AppPaths::Profile &targetProfile,
-                                        QString *error = nullptr);
+    static bool restoreUiConfigSnapshot(const std::string &recoveryFolder, const AppPaths::Profile &targetProfile,
+                                        std::string *error = nullptr);
 
     muzaiten::native::Signal<> changed;
 
@@ -61,14 +62,14 @@ private:
 
     muzaiten::domain::DomainCoordinator &m_owner;
     const AppPaths::Profile m_profile;
-    const QString m_choiceFile;
+    const std::string m_choiceFile;
     muzaiten::native::Json m_choice = muzaiten::native::Json::object();
     muzaiten::native::Json m_lastPoint = muzaiten::native::Json::object();
     std::optional<Cut> m_live;
     std::optional<Cut> m_verified;
     std::optional<muzaiten::domain::DomainRequest> m_job;
-    QString m_error;
-    QString m_exportMessage;
+    std::string m_error;
+    std::string m_exportMessage;
     bool m_exporting = false;
     bool m_cancelled = false;
     bool m_unavailable = false;
@@ -77,9 +78,9 @@ private:
     bool m_stopped = false;
     int m_consecutiveFailures = 0;
     muzaiten::native::ElapsedTimer m_clock;
-    std::optional<qint64> m_firstDirty;
-    qint64 m_latestDirty = 0;
-    qint64 m_retryAfter = 0;
+    std::optional<std::int64_t> m_firstDirty;
+    std::int64_t m_latestDirty = 0;
+    std::int64_t m_retryAfter = 0;
     muzaiten::native::EventLoop *m_loop = nullptr;
     muzaiten::native::NativeTimer m_timer;
     int m_inotifyFd = -1;

@@ -48,7 +48,7 @@ public:
           m_client(m_host)
     {
         m_conns.push_back(m_host.startupFailed.connectScoped(m_alive.token(),
-            [this](const StartupStorage::Report &report) { m_startupError = report.summary(); }));
+            [this](const StartupStorage::Report &report) { m_startupError = QString::fromStdString(report.summary()); }));
         m_conns.push_back(m_host.stopped.connectScoped(m_alive.token(), [this](bool clean) {
             m_stopped = true; m_clean = clean;
         }));

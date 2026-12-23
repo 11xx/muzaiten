@@ -2,10 +2,10 @@
 
 #include "native/Json.h"
 
-#include <QString>
-#include <QVector>
 #include <memory>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 class FeatureStore;
 class StoreGeneration;
@@ -13,18 +13,18 @@ class StoreGeneration;
 namespace StartupStorage {
 
 struct Issue {
-    QString store;
-    QString path;
-    QString error;
+    std::string store;
+    std::string path;
+    std::string error;
     bool required = true;
 };
 
 struct Report {
-    QVector<Issue> issues;
-    QString phase = QStringLiteral("preflight");
+    std::vector<Issue> issues;
+    std::string phase = "preflight";
     bool ok() const;
     muzaiten::native::Json json() const;
-    QString summary() const;
+    std::string summary() const;
 };
 
 class Failure final : public std::runtime_error {
@@ -35,7 +35,6 @@ public:
 
 Report inspect(const StoreGeneration &generation, bool legacyStores = true,
     std::unique_ptr<FeatureStore> *openedFeatures = nullptr);
-[[noreturn]] void fail(const QString &store, const QString &path, const QString &error);
+[[noreturn]] void fail(const std::string &store, const std::string &path, const std::string &error);
 
 } // namespace StartupStorage
-

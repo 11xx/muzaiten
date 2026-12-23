@@ -83,12 +83,12 @@ public:
 
     HostFixture()
     {
-        paths.manifestDirs = {directory.filePath(QStringLiteral("manifests"))};
-        paths.dataRoot = directory.filePath(QStringLiteral("data"));
-        paths.stateRoot = directory.filePath(QStringLiteral("state"));
-        paths.cacheRoot = directory.filePath(QStringLiteral("cache"));
-        paths.outboxPath = directory.filePath(QStringLiteral("extensions.sqlite"));
-        QDir().mkpath(paths.manifestDirs.first());
+        paths.manifestDirs = {directory.filePath(QStringLiteral("manifests")).toStdString()};
+        paths.dataRoot = directory.filePath(QStringLiteral("data")).toStdString();
+        paths.stateRoot = directory.filePath(QStringLiteral("state")).toStdString();
+        paths.cacheRoot = directory.filePath(QStringLiteral("cache")).toStdString();
+        paths.outboxPath = directory.filePath(QStringLiteral("extensions.sqlite")).toStdString();
+        QDir().mkpath(QString::fromStdString(paths.manifestDirs.front()));
         QDir().mkpath(directory.filePath(QStringLiteral("bin")));
     }
 
@@ -123,17 +123,17 @@ public:
 
     QString extensionState(const QString &id) const
     {
-        return QDir(paths.stateRoot).filePath(id);
+        return QDir(QString::fromStdString(paths.stateRoot)).filePath(id);
     }
 
     QString hostLogPath(const QString &id) const
     {
-        return QDir(QDir(paths.cacheRoot).filePath(id)).filePath(QStringLiteral("host.log"));
+        return QDir(QDir(QString::fromStdString(paths.cacheRoot)).filePath(id)).filePath(QStringLiteral("host.log"));
     }
 
     QString manifestPath(const QString &id) const
     {
-        return QDir(paths.manifestDirs.first()).filePath(id + QStringLiteral(".extension.json"));
+        return QDir(QString::fromStdString(paths.manifestDirs.front())).filePath(id + QStringLiteral(".extension.json"));
     }
 
     bool writeManifest(const QString &id, const QString &fault = {})
@@ -183,8 +183,8 @@ public:
         if (!settings->isOpen()) return false;
         host = std::make_unique<ExtensionHost>(paths, *settings, timing);
         return QTest::qWaitFor([this] {
-            return muzaiten::jsonqt::boolField(
-                host->handleIpc(QStringLiteral("extensions-status"), muzaiten::native::Json::object()), "storage_ready");
+            return muzaiten::native::getBool(
+                host->handleIpc("extensions-status", muzaiten::native::Json::object()), "storage_ready");
         }, 5000);
     }
 
@@ -201,14 +201,15 @@ public:
     bool approveUpdate(const QString &id)
     {
         std::optional<bool> result;
-        host->approveUpdate(id, {}, [&](bool ok, QString) { result = ok; });
+        host->approveUpdate(id.toStdString(), {}, [&](bool ok, std::string) { result = ok; });
         return QTest::qWaitFor([&] { return result.has_value(); }, 5000) && *result;
     }
 
     std::optional<ExtensionStatus> status(const QString &id) const
     {
+        const std::string idStd = id.toStdString();
         for (const auto &value : host->extensions())
-            if (value.id == id) return value;
+            if (value.id == idStd) return value;
         return std::nullopt;
     }
 
@@ -221,9 +222,10 @@ public:
     std::pair<Async::RequestId, std::shared_ptr<ActionReplies>> invoke(const QString &id, const QJsonObject &input = {})
     {
         auto replies = std::make_shared<ActionReplies>();
-        const auto jsonInput = muzaiten::jsonqt::parseJsonObject(
-            QJsonDocument(input).toJson(QJsonDocument::Compact)).value_or(muzaiten::native::Json::object());
-        const auto reqId = host->invokeAction(id, QStringLiteral("fixture"), jsonInput,
+        const QByteArray raw = QJsonDocument(input).toJson(QJsonDocument::Compact);
+        const auto parsed = muzaiten::native::parseJson(std::string_view(raw.constData(), static_cast<std::size_t>(raw.size())));
+        const auto jsonInput = (parsed && parsed->is_object()) ? *parsed : muzaiten::native::Json::object();
+        const auto reqId = host->invokeAction(id.toStdString(), "fixture", jsonInput,
                                               [replies](Async::Result<ActionResult> result) {
                                                   replies->values.append(std::move(result));
                                               });
@@ -362,7 +364,7 @@ void ExtensionFaultModesTest::crashBeforeAckRedeliversUnackedAndSkipsAcked()
     const QString id = QStringLiteral("example.crash.ack");
     QVERIFY(fixture.add(id));
     QVERIFY(fixture.start());
-    QVERIFY(fixture.host->setEnabled(id, true));
+    QVERIFY(fixture.host->setEnabled(id.toStdString(), true));
 
     // Commit and acknowledge session 1 cleanly before introducing the fault.
     fixture.recordSession(id, QStringLiteral("acked"));
@@ -386,7 +388,7 @@ void ExtensionFaultModesTest::crashBeforeAckRedeliversUnackedAndSkipsAcked()
     QVERIFY(QTest::qWaitFor([&] {
         const auto st = fixture.status(id);
         return fixture.acceptedRows(id, true) >= 3 && st && st->state == ExtensionStatus::State::Stopped
-            && st->lastError == QStringLiteral("extension_exited");
+            && st->lastError == "extension_exited";
     }, 5000));
     QVERIFY(fixture.retained(id, 2));
 
@@ -439,7 +441,7 @@ void ExtensionFaultModesTest::ackAheadIsRefusedAndChangesNothing()
     fixture.recordSession(id);
     QVERIFY(QTest::qWaitFor([&] { return fixture.retained(id, 2); }, 5000));
 
-    QVERIFY(fixture.host->setEnabled(id, true));
+    QVERIFY(fixture.host->setEnabled(id.toStdString(), true));
     QVERIFY(QTest::qWaitFor([&] {
         const auto st = fixture.status(id);
         return st && st->state == ExtensionStatus::State::Refused;
@@ -447,7 +449,7 @@ void ExtensionFaultModesTest::ackAheadIsRefusedAndChangesNothing()
 
     const auto refused = fixture.status(id);
     QVERIFY(refused.has_value());
-    QCOMPARE(refused->lastError, QStringLiteral("extension_invalid_ack"));
+    QCOMPARE(refused->lastError, std::string("extension_invalid_ack"));
     QVERIFY(fixture.retained(id, 2));
     QVERIFY(notices.count() >= 1);
     const qint64 receiptsBeforeInvoke = fixture.acceptedRows(id, true);
@@ -481,17 +483,17 @@ void ExtensionFaultModesTest::threeConsecutiveCrashesBackOffAndEnterCrashed()
     fixture.recordSession(id);
     QVERIFY(QTest::qWaitFor([&] { return fixture.retained(id, 2); }, 5000));
 
-    QVERIFY(fixture.host->setEnabled(id, true));
+    QVERIFY(fixture.host->setEnabled(id.toStdString(), true));
 
     // Crash 1: enters Stopped with 1 s backoff.
     QVERIFY(QTest::qWaitFor([&] {
         const auto st = fixture.status(id);
         return fixture.acceptedRows(id, true) == 1 && st && st->state == ExtensionStatus::State::Stopped
-            && st->lastError == QStringLiteral("extension_exited");
+            && st->lastError == "extension_exited";
     }, 5000));
     QElapsedTimer sinceCrash1;
     sinceCrash1.start();
-    QCOMPARE(fixture.status(id)->message, QStringLiteral("Extension stopped; retry is delayed"));
+    QCOMPARE(fixture.status(id)->message, std::string("Extension stopped; retry is delayed"));
     QCOMPARE(notices.count(), 0);
 
     // During the 1 s backoff window, immediate launch requests are refused.
@@ -529,8 +531,8 @@ void ExtensionFaultModesTest::threeConsecutiveCrashesBackOffAndEnterCrashed()
     }, 7000));
     const qint64 gap2Ms = sinceCrash2.elapsed();
     QVERIFY2(gap2Ms >= 4500, qPrintable(QStringLiteral("Second backoff gap too short: %1 ms").arg(gap2Ms)));
-    QCOMPARE(fixture.status(id)->lastError, QStringLiteral("extension_exited"));
-    QCOMPARE(fixture.status(id)->message, QStringLiteral("Repeated failures; re-enable to retry"));
+    QCOMPARE(fixture.status(id)->lastError, std::string("extension_exited"));
+    QCOMPARE(fixture.status(id)->message, std::string("Repeated failures; re-enable to retry"));
     QVERIFY(notices.count() >= 1);
 
     // While Crashed, actions fail without starting a fourth process.
@@ -543,7 +545,7 @@ void ExtensionFaultModesTest::threeConsecutiveCrashesBackOffAndEnterCrashed()
     QCOMPARE(fixture.acceptedRows(id, true), qint64(3));
 
     // Explicit re-enabling clears the Crashed block and permits retry.
-    QVERIFY(fixture.host->setEnabled(id, true));
+    QVERIFY(fixture.host->setEnabled(id.toStdString(), true));
     QVERIFY(QTest::qWaitFor([&] { return fixture.acceptedRows(id, true) >= 4; }, 5000));
 }
 
@@ -556,7 +558,7 @@ void ExtensionFaultModesTest::hangOnShutdownCompletesWithinBudget()
     const QString id = QStringLiteral("example.hang.shutdown");
     QVERIFY(fixture.add(id, QStringLiteral("hang-on-shutdown")));
     QVERIFY(fixture.start());
-    QVERIFY(fixture.host->setEnabled(id, true));
+    QVERIFY(fixture.host->setEnabled(id.toStdString(), true));
 
     // Start the helper and verify it is live and ready.
     const auto [reqId, action] = fixture.invoke(id);
@@ -588,15 +590,16 @@ void ExtensionFaultModesTest::hangOnShutdownCompletesWithinBudget()
         ExtensionManifest manifest;
         manifest.valid = true;
         manifest.protocolVersions = {1};
-        manifest.status.id = id;
-        manifest.status.version = QStringLiteral("1.0");
-        manifest.status.executable = fixturePath();
-        manifest.arguments = {QStringLiteral("--id"), id, QStringLiteral("--fault"), QStringLiteral("hang-on-shutdown")};
-        manifest.status.capabilities = {QStringLiteral("actions"), QStringLiteral("media.resolve"), QStringLiteral("playback.report")};
+        manifest.status.id = id.toStdString();
+        manifest.status.version = "1.0";
+        manifest.status.executable = fixturePath().toStdString();
+        manifest.arguments = {"--id", id.toStdString(), "--fault", "hang-on-shutdown"};
+        manifest.status.capabilities = {"actions", "media.resolve", "playback.report"};
         manifest.status.granted = manifest.status.capabilities;
 
-        ExtensionProcess process(manifest, procDir.filePath(QStringLiteral("data")),
-                                 procDir.filePath(QStringLiteral("state")), procDir.filePath(QStringLiteral("cache")));
+        ExtensionProcess process(manifest, procDir.filePath(QStringLiteral("data")).toStdString(),
+                                 procDir.filePath(QStringLiteral("state")).toStdString(),
+                                 procDir.filePath(QStringLiteral("cache")).toStdString());
         QVERIFY(process.start());
         QVERIFY(QTest::qWaitFor([&] { return process.ready(); }, 5000));
         QElapsedTimer stopTimer;
@@ -621,7 +624,7 @@ void ExtensionFaultModesTest::helloTimeoutFailsPendingRequestAndRecordsError()
     const QString id = QStringLiteral("example.hello.timeout");
     QVERIFY(fixture.add(id, QStringLiteral("hello-timeout")));
     QVERIFY(fixture.start());
-    QVERIFY(fixture.host->setEnabled(id, true));
+    QVERIFY(fixture.host->setEnabled(id.toStdString(), true));
 
     QElapsedTimer elapsed;
     elapsed.start();
@@ -639,7 +642,7 @@ void ExtensionFaultModesTest::helloTimeoutFailsPendingRequestAndRecordsError()
     QVERIFY(QTest::qWaitFor([&] {
         const auto st = fixture.status(id);
         return st && st->state == ExtensionStatus::State::Stopped
-            && st->lastError == QStringLiteral("extension_hello_timeout");
+            && st->lastError == "extension_hello_timeout";
     }, 3000));
     QVERIFY(fixture.readHostLog(id).contains(QStringLiteral("extension_hello_timeout")));
 }
@@ -654,7 +657,7 @@ void ExtensionFaultModesTest::slowCancelTerminatesHelperOnCancelTimeout()
     const QString id = QStringLiteral("example.slow.cancel");
     QVERIFY(fixture.add(id, QStringLiteral("slow-cancel")));
     QVERIFY(fixture.start());
-    QVERIFY(fixture.host->setEnabled(id, true));
+    QVERIFY(fixture.host->setEnabled(id.toStdString(), true));
 
     const auto [reqId, replies] = fixture.invoke(id);
     QVERIFY(QTest::qWaitFor([&] {

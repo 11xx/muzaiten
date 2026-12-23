@@ -1,5 +1,6 @@
 #pragma once
 
-#include <QStringList>
+#include <string>
+#include <vector>
 
-int runAuthorityCli(QStringList arguments, bool json);
+int runAuthorityCli(std::vector<std::string> arguments, bool json);

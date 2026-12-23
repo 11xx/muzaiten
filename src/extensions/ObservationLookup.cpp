@@ -229,7 +229,7 @@ ExtensionObservationMatch resolveExtensionObservation(
                     out.recordingId = **rec;
                     out.listingId = heldListingId;
                     out.scope = listingCoord.scope;
-                    out.account = listingCoord.account.toStdString();
+                    out.account = listingCoord.account;
                     out.fromHeldListing = true;
                     return true;
                 }
@@ -257,7 +257,7 @@ ExtensionObservationMatch resolveExtensionObservation(
         if (!*recRes || (*recRes)->empty()) return false;
         out.recordingId = **recRes;
         out.scope = subjectCoord.scope;
-        out.account = subjectCoord.account.toStdString();
+        out.account = subjectCoord.account;
         if (!heldListingId.empty()) out.listingId = heldListingId;
         return true;
     };
@@ -356,12 +356,10 @@ ExtensionObservationMatch resolveExtensionObservation(
         allowLegacyMedia = true;
     }
 
-    const QString extIdQ = QString::fromStdString(ref->extensionId);
     ExtensionObservationMatch accountMatch;
     for (const std::string &account : authorizedAccounts) {
-        const QString accountQ = QString::fromStdString(account);
-        if (tryPair(ObservationIdentity::accountCoordinate(extIdQ, accountQ, refs.subjectRef, RecordKind::Recording),
-                    ObservationIdentity::accountCoordinate(extIdQ, accountQ, refs.listingRef, RecordKind::Listing),
+        if (tryPair(ObservationIdentity::accountCoordinate(ref->extensionId, account, refs.subjectRef, RecordKind::Recording),
+                    ObservationIdentity::accountCoordinate(ref->extensionId, account, refs.listingRef, RecordKind::Listing),
                     accountMatch)) {
             break;
         }
@@ -371,8 +369,8 @@ ExtensionObservationMatch resolveExtensionObservation(
     ExtensionObservationMatch legacyMatch;
     if (allowLegacyMedia) {
         const Reference legacyRef{ref->extensionId, "recording", ref->item};
-        (void)tryPair(ObservationIdentity::accountCoordinate(extIdQ, QStringLiteral("media"), legacyRef, RecordKind::Recording),
-                      ObservationIdentity::accountCoordinate(extIdQ, QStringLiteral("media"), legacyRef, RecordKind::Listing),
+        (void)tryPair(ObservationIdentity::accountCoordinate(ref->extensionId, "media", legacyRef, RecordKind::Recording),
+                      ObservationIdentity::accountCoordinate(ref->extensionId, "media", legacyRef, RecordKind::Listing),
                       legacyMatch);
         if (legacyMatch.collisionRefused) return legacyMatch;
     }
@@ -455,8 +453,8 @@ std::optional<std::string> resolveCatalogueItemObservation(
         return std::nullopt;
     };
 
-    const std::string sessionExtStd = session.extension.toStdString();
-    const std::string sessionConnStd = session.connection.id.toStdString();
+    const std::string &sessionExtStd = session.extension;
+    const std::string &sessionConnStd = session.connection.id;
     const auto ext = routing.extension(sessionExtStd);
     bool accountPinAuthorized = true;
     if (!sessionConnStd.empty()) {
@@ -465,24 +463,20 @@ std::optional<std::string> resolveCatalogueItemObservation(
             accountPinAuthorized = false;
         }
     }
-    QStringList sessionAccounts;
+    std::vector<std::string> sessionAccounts;
     if (accountPinAuthorized && !sessionConnStd.empty() && sessionConnStd != extensionOwnerAccountToken) {
-        sessionAccounts.append(session.connection.id);
+        sessionAccounts.push_back(sessionConnStd);
         if (ext && ext->activeConnectionId == sessionConnStd) {
             for (const std::string &connId : ext->activeAccountConnectionIds) {
-                const QString qConn = QString::fromStdString(connId);
-                if (!qConn.isEmpty() && !sessionAccounts.contains(qConn))
-                    sessionAccounts.append(qConn);
+                if (!connId.empty() && !containsStr(sessionAccounts, connId))
+                    sessionAccounts.push_back(connId);
             }
         }
     } else if (sessionConnStd.empty() && (!ext || !ext->hasAccountConnections())) {
-        sessionAccounts.append(QString::fromUtf8(extensionOwnerAccountToken.data(),
-                                                 static_cast<qsizetype>(extensionOwnerAccountToken.size())));
+        sessionAccounts.emplace_back(extensionOwnerAccountToken);
     }
 
-    QStringList declaredServices;
-    for (const std::string &svc : routing.declaredServices(sessionExtStd))
-        declaredServices.append(QString::fromStdString(svc));
+    const std::vector<std::string> declaredServices = routing.declaredServices(sessionExtStd);
     const bool publicListing = item.listing.has_value()
         && isEffectivePublicCatalogueSource(routing, sessionExtStd, item.source, item.listing->source.ref.service)
         && isPublicCatalogueListing(declaredServices, item);
@@ -499,7 +493,7 @@ std::optional<std::string> resolveCatalogueItemObservation(
             }
             if (collisionRefused && *collisionRefused) return std::nullopt;
         } else if (effectivePublic) {
-            for (const QString &account : sessionAccounts) {
+            for (const std::string &account : sessionAccounts) {
                 if (auto found = lookupListingRecording(ObservationIdentity::accountCoordinate(
                         session.extension, account, item.listing->source.ref, muzaiten::musicdata::RecordKind::Listing))) {
                     return found;
@@ -554,7 +548,7 @@ std::optional<std::string> resolveCatalogueItemObservation(
 
     std::optional<std::string> directAccount;
     if (recordKind == muzaiten::musicdata::RecordKind::Recording && item.listing.has_value()) {
-        for (const QString &account : sessionAccounts) {
+        for (const std::string &account : sessionAccounts) {
             directAccount = lookupListingRecording(ObservationIdentity::accountCoordinate(
                 session.extension, account, item.listing->source.ref, muzaiten::musicdata::RecordKind::Listing));
             if (collisionRefused && *collisionRefused) return std::nullopt;
@@ -562,7 +556,7 @@ std::optional<std::string> resolveCatalogueItemObservation(
         }
     }
     if (!directAccount) {
-        for (const QString &account : sessionAccounts) {
+        for (const std::string &account : sessionAccounts) {
             directAccount = lookup(ObservationIdentity::accountCoordinate(
                 session.extension, account, item.source.ref, recordKind));
             if (collisionRefused && *collisionRefused) return std::nullopt;
@@ -579,7 +573,7 @@ std::optional<std::string> resolveCatalogueItemObservation(
             if (allowLegacyMedia) {
                 const Reference legacyRef{sessionExtStd, "recording", fallbackKey};
                 const auto legacyRec = lookup(ObservationIdentity::accountCoordinate(
-                    session.extension, QStringLiteral("media"), legacyRef, muzaiten::musicdata::RecordKind::Recording));
+                    session.extension, "media", legacyRef, muzaiten::musicdata::RecordKind::Recording));
                 if (collisionRefused && *collisionRefused) return std::nullopt;
                 if (legacyRec && *legacyRec != *directAccount) {
                     const auto install = core.installation();

@@ -2,12 +2,12 @@
 
 #include "app/AppCore.h"
 #include "extensions/ExtensionHost.h"
+#include "runtime/AnalysisService.h"
+#include "runtime/ImportService.h"
 #include "runtime/OutputController.h"
 #include "runtime/QueueSession.h"
-#include "runtime/AnalysisService.h"
-#include "runtime/ScanService.h"
-#include "runtime/ImportService.h"
 #include "runtime/RatingSyncService.h"
+#include "runtime/ScanService.h"
 
 SnapshotPublisher::SnapshotPublisher(AppCore &core)
     : m_core(core)
@@ -47,21 +47,21 @@ SnapshotPublisher::SnapshotPublisher(AppCore &core)
     m_nativeConns.push_back(player->radioActiveChanged.connectScoped(alive, [pub](bool) { pub(); }));
     m_nativeConns.push_back(player->stopAfterChanged.connectScoped(alive, pub));
     m_nativeConns.push_back(backend->stateChanged.connectScoped(alive, [pub](PlaybackBackend::State) { pub(); }));
-    m_nativeConns.push_back(backend->positionChanged.connectScoped(alive, [pub](qint64) { pub(); }));
-    m_nativeConns.push_back(backend->durationChanged.connectScoped(alive, [pub](qint64) { pub(); }));
+    m_nativeConns.push_back(backend->positionChanged.connectScoped(alive, [pub](std::int64_t) { pub(); }));
+    m_nativeConns.push_back(backend->durationChanged.connectScoped(alive, [pub](std::int64_t) { pub(); }));
     m_nativeConns.push_back(backend->outputStatusChanged.connectScoped(alive, pub));
     m_nativeConns.push_back(backend->technicalInfoChanged.connectScoped(alive, [this](std::string text) {
-        m_technicalInfo = QString::fromStdString(text); publish();
+        m_technicalInfo = std::move(text); publish();
     }));
     m_nativeConns.push_back(core.extensionHost()->playbackArtworkChanged.connectScoped(alive, pub));
     m_nativeConns.push_back(core.scanService()->busyChanged.connectScoped(alive, [pub](bool) { pub(); }));
     m_nativeConns.push_back(core.analysisService()->statusChanged.connectScoped(alive, [pub](const AnalysisStatus &) { pub(); }));
     m_nativeConns.push_back(core.analysisService()->semanticModelProgress.connectScoped(alive, [pub](const muzaiten::native::Json &) { pub(); }));
-    m_nativeConns.push_back(core.analysisService()->semanticModelFinished.connectScoped(alive, [pub](const QString &) { pub(); }));
+    m_nativeConns.push_back(core.analysisService()->semanticModelFinished.connectScoped(alive, [pub](const std::string &) { pub(); }));
     m_nativeConns.push_back(core.importService()->mpdProgress.connectScoped(alive, [pub](int, int) { pub(); }));
-    m_nativeConns.push_back(core.importService()->mpdFinished.connectScoped(alive, [pub](int, const QString &, bool) { pub(); }));
+    m_nativeConns.push_back(core.importService()->mpdFinished.connectScoped(alive, [pub](int, const std::string &, bool) { pub(); }));
     m_nativeConns.push_back(core.ratingSyncService()->progress.connectScoped(alive, [pub](int, int) { pub(); }));
-    m_nativeConns.push_back(core.ratingSyncService()->finished.connectScoped(alive, [pub](const RatingTagSyncSummary &, const QString &) { pub(); }));
+    m_nativeConns.push_back(core.ratingSyncService()->finished.connectScoped(alive, [pub](const RatingTagSyncSummary &, const std::string &) { pub(); }));
     m_nativeConns.push_back(core.backfillStatusChanged.connectScoped(alive, pub));
     m_nativeConns.push_back(core.featureIndexMaintenanceFinished.connectScoped(alive, pub));
     m_nativeConns.push_back(core.radioLoadingChanged.connectScoped(alive, [pub](bool) { pub(); }));
@@ -72,8 +72,8 @@ SnapshotPublisher::SnapshotPublisher(AppCore &core)
     m_nativeConns.push_back(core.queueSession()->snapshotsChanged.connectScoped(alive, pub));
     if (auto *output = core.outputController()) {
         m_nativeConns.push_back(output->profileChanged.connectScoped(alive, [pub](const PlaybackProfile &) { pub(); }));
-        m_nativeConns.push_back(output->takeoverPromptChanged.connectScoped(alive, [pub](quint64, const QString &, int) { pub(); }));
-        m_nativeConns.push_back(output->takeoverPromptClosed.connectScoped(alive, [pub](quint64) { pub(); }));
+        m_nativeConns.push_back(output->takeoverPromptChanged.connectScoped(alive, [pub](std::uint64_t, const std::string &, int) { pub(); }));
+        m_nativeConns.push_back(output->takeoverPromptClosed.connectScoped(alive, [pub](std::uint64_t) { pub(); }));
         m_nativeConns.push_back(output->deviceActionsChanged.connectScoped(alive, [pub](bool, bool) { pub(); }));
     }
 }
@@ -92,14 +92,14 @@ void SnapshotPublisher::refreshPlaylistDiffIfNeeded() const
 {
     const auto *player = m_core.player();
     const auto *session = m_core.queueSession();
-    const QVector<Async::Revision> currentTokens{
+    const std::vector<Async::Revision> currentTokens{
         player->queueRevision(),
         session->playlistRevision(),
         static_cast<Async::Revision>(player->queueIndex() >= 0 ? player->queueIndex() + 1 : 0),
         static_cast<Async::Revision>(player->playNextInsertIndex() >= 0 ? player->playNextInsertIndex() : 0),
     };
-    const QString sourceKind = session->sourceKind();
-    const QString playNextBoundaryOcc = QString::fromStdString(player->playNextBoundaryOccurrenceId());
+    const std::string sourceKind = session->sourceKind();
+    const std::string playNextBoundaryOcc = player->playNextBoundaryOccurrenceId();
     if (!m_playlistDiffDirty && m_playlistDiff.valid
         && m_playlistDiff.inputTokens == currentTokens
         && m_lastDiffSourceKind == sourceKind
@@ -111,7 +111,7 @@ void SnapshotPublisher::refreshPlaylistDiffIfNeeded() const
     m_lastDiffPlayNextBoundaryOcc = playNextBoundaryOcc;
     m_playlistDiff.inputTokens = currentTokens;
     m_playlistDiff.valid = true;
-    if (sourceKind == QStringLiteral("playlist")) {
+    if (sourceKind == "playlist") {
         ++m_playlistDiffComputeCount;
         const auto diff = session->currentPlaylistDiff(/*includeEphemeral=*/false);
         m_playlistDiff.value = {diff.addedCount, diff.removedCount, diff.movedCount, diff.ephemeralCount};
@@ -134,12 +134,11 @@ PlayerSnapshot SnapshotPublisher::snapshot() const
     result.queue.playlistRevision = session->playlistRevision();
     result.queue.playlistDiffRevision = m_playlistDiff.revision;
     result.queue.resetSerial = m_queueResetSerial;
-    const auto &playerQueue = player->queue();
-    result.queue.tracks = QVector<Track>(playerQueue.begin(), playerQueue.end());
+    result.queue.tracks = player->queue();
     result.queue.currentIndex = player->queueIndex();
     result.queue.playNextInsertIndex = player->playNextInsertIndex();
-    result.queue.currentOccurrenceId = QString::fromStdString(player->currentOccurrenceId());
-    result.queue.playNextBoundaryOccurrenceId = QString::fromStdString(player->playNextBoundaryOccurrenceId());
+    result.queue.currentOccurrenceId = player->currentOccurrenceId();
+    result.queue.playNextBoundaryOccurrenceId = player->playNextBoundaryOccurrenceId();
     result.queue.canUndoEdit = player->canUndoQueueEdit();
     result.queue.canRedoEdit = player->canRedoQueueEdit();
     result.queue.id = session->queueId();
@@ -148,7 +147,7 @@ PlayerSnapshot SnapshotPublisher::snapshot() const
     result.queue.sourcePlaylistCoreId = session->sourcePlaylistCoreId();
     result.queue.sourceName = session->sourceName();
     result.queue.playlistLiveMirror = session->playlistSyncMode() == PlaylistSyncMode::LiveMirror;
-    if (result.queue.sourceKind == QStringLiteral("playlist")) {
+    if (result.queue.sourceKind == "playlist") {
         result.queue.playlistDiffAdded = m_playlistDiff.value.added;
         result.queue.playlistDiffRemoved = m_playlistDiff.value.removed;
         result.queue.playlistDiffMoved = m_playlistDiff.value.moved;
@@ -189,9 +188,9 @@ PlayerSnapshot SnapshotPublisher::snapshot() const
     result.scrobbleOffline = m_core.scrobbleOffline();
     result.stopAfter = player->stopAfterStatus();
     result.pendingDsdTakeover = player->pendingDsdTakeoverRequest();
-    result.playbackStallReason = QString::fromStdString(player->playbackStallReason());
-    result.playbackErrorCode = QString::fromStdString(player->playbackErrorCode());
-    result.playbackErrorMessage = QString::fromStdString(player->playbackErrorMessage());
+    result.playbackStallReason = player->playbackStallReason();
+    result.playbackErrorCode = player->playbackErrorCode();
+    result.playbackErrorMessage = player->playbackErrorMessage();
     result.state = backend->state();
     result.hasSource = backend->hasSource();
     result.positionMs = backend->position();
@@ -221,17 +220,16 @@ PlayerSnapshot SnapshotPublisher::snapshot() const
 int SnapshotPublisher::resolveOccurrenceRow(const RowRef &row) const
 {
     const auto &queue = m_core.player()->queue();
-    if (!row.occurrenceId.isEmpty()) {
-        const std::string occStd = row.occurrenceId.toStdString();
+    if (!row.occurrenceId.empty()) {
         for (int i = 0; i < static_cast<int>(queue.size()); ++i) {
-            if (queue[static_cast<std::size_t>(i)].queueOccurrenceId == occStd) {
+            if (queue[static_cast<std::size_t>(i)].queueOccurrenceId == row.occurrenceId) {
                 return i;
             }
         }
         return -1;
     }
     if (row.row >= 0 && row.row < static_cast<int>(queue.size())
-        && (row.path.isEmpty() || queue[static_cast<std::size_t>(row.row)].path == row.path.toStdString())) {
+        && (row.path.empty() || queue[static_cast<std::size_t>(row.row)].path == row.path)) {
         return row.row;
     }
     return -1;
@@ -242,7 +240,7 @@ bool SnapshotPublisher::accepts(const RowRef &row) const
     return resolveOccurrenceRow(row) >= 0;
 }
 
-bool SnapshotPublisher::accepts(const QVector<RowRef> &rows, Async::Revision /*revision*/) const
+bool SnapshotPublisher::accepts(const std::vector<RowRef> &rows, Async::Revision /*revision*/) const
 {
     for (const auto &row : rows) if (!accepts(row)) return false;
     return true;

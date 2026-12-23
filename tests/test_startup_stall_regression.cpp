@@ -162,7 +162,7 @@ private slots:
             RuntimeHost seedHost(RuntimeHost::Mode::Inline, []() -> PlaybackBackend * {
                 return new StubPlaybackBackend();
             });
-            CoreClient seedClient(seedHost, QStringLiteral("seed-client"));
+            CoreClient seedClient(seedHost, "seed-client");
             QEventLoop startLoop;
             auto readyConn = seedClient.ready.connectScoped([&startLoop] { startLoop.quit(); });
             seedHost.start(StoreGeneration::select(), gen);
@@ -185,8 +185,8 @@ private slots:
                 localTracks.push_back(std::move(t));
             }
             core->player()->resetQueue(localTracks, 0, 1);
-            core->queueSession()->saveCurrentQueueAs(QStringLiteral("Local Saved A"));
-            core->queueSession()->saveCurrentQueueAs(QStringLiteral("Local Saved B"));
+            core->queueSession()->saveCurrentQueueAs("Local Saved A");
+            core->queueSession()->saveCurrentQueueAs("Local Saved B");
 
             bool flushed = false;
             core->queueSession()->flushCoreQueue([&](bool ok) { flushed = ok; });
@@ -203,12 +203,12 @@ private slots:
         RuntimeHost host(RuntimeHost::Mode::Inline, []() -> PlaybackBackend * {
             return new StubPlaybackBackend();
         });
-        CoreClient client(host, QStringLiteral("stall-witness"));
+        CoreClient client(host, "stall-witness");
 
         QString startupErr;
         QEventLoop startLoop;
         auto failConn = host.startupFailed.connectScoped([&](const StartupStorage::Report &r) {
-            startupErr = r.summary();
+            startupErr = QString::fromStdString(r.summary());
             startLoop.quit();
         });
         auto readyConn = client.ready.connectScoped([&] { startLoop.quit(); });
@@ -252,8 +252,8 @@ private slots:
 
         // Wait for startup approval / outbox storage load to complete.
         QVERIFY(QTest::qWaitFor([&] {
-            return muzaiten::jsonqt::boolField(
-                extensions->handleIpc(QStringLiteral("extensions-status"), muzaiten::native::Json::object()),
+            return muzaiten::native::getBool(
+                extensions->handleIpc("extensions-status", muzaiten::native::Json::object()),
                 "storage_ready");
         }, 5000));
         QCoreApplication::processEvents();
@@ -263,7 +263,7 @@ private slots:
 
         // Hydrate saved queues once explicitly.
         const muzaiten::native::Json snapshots = session->loadQueueSnapshotsRoot();
-        QCOMPARE(static_cast<int>(muzaiten::jsonqt::fieldArray(snapshots, "saved").size()), 2);
+        QCOMPARE(static_cast<int>(muzaiten::native::getArrayOrEmpty(snapshots, "saved").size()), 2);
         QCOMPARE(session->coreSnapshotsLoaded(), true);
         QCOMPARE(session->coreSnapshotRefreshCount(), std::uint64_t{1});
 
@@ -288,18 +288,18 @@ private slots:
         // Genuine routing change (setting an operator preferred service route) MUST emit
         // serviceRoutingChanged on both ExtensionHost and CoreClient, and setting the same
         // route again must be suppressed.
-        QVERIFY(extensions->setServiceRoute(QStringLiteral("youtube-music"), QStringLiteral("example.ytm")));
+        QVERIFY(extensions->setServiceRoute("youtube-music", "example.ytm"));
         QTRY_COMPARE_WITH_TIMEOUT(hostRoutingSpy.count(), 1, 2000);
         QTRY_COMPARE_WITH_TIMEOUT(clientRoutingSpy.count(), 1, 2000);
 
         // Repeat identical setServiceRoute -> zero additional emissions.
-        QVERIFY(extensions->setServiceRoute(QStringLiteral("youtube-music"), QStringLiteral("example.ytm")));
+        QVERIFY(extensions->setServiceRoute("youtube-music", "example.ytm"));
         QCoreApplication::processEvents();
         QCOMPARE(hostRoutingSpy.count(), 1);
         QCOMPARE(clientRoutingSpy.count(), 1);
 
         // Genuine clearing of the preferred route -> emits once more.
-        QVERIFY(extensions->setServiceRoute(QStringLiteral("youtube-music"), QString()));
+        QVERIFY(extensions->setServiceRoute("youtube-music", ""));
         QTRY_COMPARE_WITH_TIMEOUT(hostRoutingSpy.count(), 2, 2000);
         QTRY_COMPARE_WITH_TIMEOUT(clientRoutingSpy.count(), 2, 2000);
 
@@ -411,13 +411,13 @@ private slots:
         }
         const qint64 cmd1Ms = timer.elapsed();
         QVERIFY(cmd1Reply.has_value());
-        QVERIFY(muzaiten::jsonqt::boolField(*cmd1Reply, "ok"));
+        QVERIFY(muzaiten::native::getBool(*cmd1Reply, "ok"));
         QVERIFY2(cmd1Ms < 50, qPrintable(QStringLiteral("Headless runtime cmd_1 stalled at %1 ms").arg(cmd1Ms)));
 
         std::optional<muzaiten::native::Json> shutdownReply;
         QVERIFY(client.requestRuntimeShutdown(true, [&](const muzaiten::native::Json &r) { shutdownReply = r; }));
         QTRY_VERIFY_WITH_TIMEOUT(shutdownReply.has_value(), 10000);
-        QVERIFY(muzaiten::jsonqt::boolField(*shutdownReply, "ok"));
+        QVERIFY(muzaiten::native::getBool(*shutdownReply, "ok"));
         if (proc.state() != QProcess::NotRunning) {
             QVERIFY(proc.waitForFinished(10000));
         }

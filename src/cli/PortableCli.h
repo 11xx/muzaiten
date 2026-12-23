@@ -1,8 +1,9 @@
 #pragma once
 
-#include <QStringList>
+#include <string>
+#include <vector>
 
-int runPortableImport(QStringList arguments, bool json);
-int runPortableExport(QStringList arguments, bool json);
-int runPortableMatches(QStringList arguments, bool json, bool decision);
-int runPortableProposals(QStringList arguments, bool json);
+int runPortableImport(std::vector<std::string> arguments, bool json);
+int runPortableExport(std::vector<std::string> arguments, bool json);
+int runPortableMatches(std::vector<std::string> arguments, bool json, bool decision);
+int runPortableProposals(std::vector<std::string> arguments, bool json);

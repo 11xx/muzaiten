@@ -2,6 +2,7 @@
 
 #include "core/MediaRef.h"
 #include "core/TrackJson.h"
+#include "native/Utf8.h"
 
 #include <cerrno>
 #include <cstring>
@@ -71,9 +72,9 @@ bool isLocalRootAvailable(std::string_view rootPath)
     return hasEntry;
 }
 
-QString classifyOpenError(int err, std::string_view nativePath,
-                          const std::optional<std::vector<std::string>> &enabledRoots,
-                          const RootAvailabilityFn &isRootAvailable)
+std::string classifyOpenError(int err, std::string_view nativePath,
+                              const std::optional<std::vector<std::string>> &enabledRoots,
+                              const RootAvailabilityFn &isRootAvailable)
 {
     switch (err) {
     case ENOENT:
@@ -83,64 +84,62 @@ QString classifyOpenError(int err, std::string_view nativePath,
                 ? isRootAvailable(*root)
                 : isLocalRootAvailable(*root);
             if (!available) {
-                return QStringLiteral("library folder isn't available (check if the drive or network share is mounted).");
+                return "library folder isn't available (check if the drive or network share is mounted).";
             }
         }
-        return QStringLiteral("file not found on disk (moved or deleted).");
+        return "file not found on disk (moved or deleted).";
     }
     case EACCES:
     case EPERM:
-        return QStringLiteral("permission denied.");
+        return "permission denied.";
     case ELOOP:
-        return QStringLiteral("symbolic links aren't supported.");
+        return "symbolic links aren't supported.";
     case ESTALE:
     case EHOSTUNREACH:
     case ENETUNREACH:
     case ETIMEDOUT:
     case EIO:
-        return QStringLiteral("storage or network share isn't responding.");
+        return "storage or network share isn't responding.";
     default:
-        return QStringLiteral("file couldn't be opened.");
+        return "file couldn't be opened.";
     }
 }
 
-QString unreadableRegularFileReason()
+std::string unreadableRegularFileReason()
 {
-    return QStringLiteral("path isn't a readable audio file.");
+    return "path isn't a readable audio file.";
 }
 
-QString formatPlaybackError(qsizetype requestedCount, const QString &reason)
+std::string formatPlaybackError(std::size_t requestedCount, const std::string &reason)
 {
     const bool multiple = requestedCount > 1;
-    const QString trimmed = reason.trimmed();
-    if (trimmed.isEmpty()) {
+    const std::string trimmed = muzaiten::native::trimUnicode(reason);
+    if (trimmed.empty()) {
         return multiple
-            ? QStringLiteral("Can't play tracks: none of the selected files are available.")
-            : QStringLiteral("Can't play track: file isn't available.");
+            ? "Can't play tracks: none of the selected files are available."
+            : "Can't play track: file isn't available.";
     }
     return multiple
-        ? QStringLiteral("Can't play tracks: %1").arg(trimmed)
-        : QStringLiteral("Can't play track: %1").arg(trimmed);
+        ? ("Can't play tracks: " + trimmed)
+        : ("Can't play track: " + trimmed);
 }
 
-QString probePathReason(const QString &path,
-                        const std::optional<std::vector<std::string>> &enabledRoots,
-                        const RootAvailabilityFn &isRootAvailable)
+std::string probePathReason(const std::string &path,
+                            const std::optional<std::vector<std::string>> &enabledRoots,
+                            const RootAvailabilityFn &isRootAvailable)
 {
-    const std::string pathStd = path.toStdString();
-    if (pathStd.empty() || TrackJson::publicPath(pathStd) != pathStd || isExtensionMedia(pathStd)) {
+    if (path.empty() || TrackJson::publicPath(path) != path || isExtensionMedia(path)) {
         return {};
     }
     std::error_code ec;
-    std::string native = std::filesystem::absolute(std::filesystem::path(path.toStdString()), ec).lexically_normal().string();
+    std::string native = std::filesystem::absolute(std::filesystem::path(path), ec).lexically_normal().string();
     while (native.size() > 1 && native.back() == '/') native.pop_back();
-    const QString cleaned = QString::fromStdString(native);
-    if (cleaned.isEmpty() || !cleaned.startsWith(u'/') || cleaned.startsWith(QLatin1String("//"))
-        || cleaned.contains(QChar::Null)) {
-        return QStringLiteral("invalid local file path.");
+    if (native.empty() || native.front() != '/' || native.starts_with("//")
+        || native.find('\0') != std::string::npos) {
+        return "invalid local file path.";
     }
-    if (native.empty() || native.size() > 4096) {
-        return QStringLiteral("file path isn't supported.");
+    if (native.size() > 4096) {
+        return "file path isn't supported.";
     }
     const open_how how{O_PATH | O_CLOEXEC, 0, RESOLVE_NO_SYMLINKS};
     const int fd = static_cast<int>(syscall(SYS_openat2, AT_FDCWD, native.c_str(), &how, sizeof how));
@@ -151,7 +150,7 @@ QString probePathReason(const QString &path,
     struct stat info{};
     const bool ok = (::fstat(fd, &info) == 0) && S_ISREG(info.st_mode) && info.st_size > 0;
     ::close(fd);
-    return ok ? QString{} : unreadableRegularFileReason();
+    return ok ? std::string{} : unreadableRegularFileReason();
 }
 
 } // namespace LocalFileError

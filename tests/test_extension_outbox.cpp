@@ -1,4 +1,4 @@
-#include "runtime/JsonQt.h"
+#include "TestJsonQt.h"
 #include "core/MediaRef.h"
 #include "db/SettingsMirror.h"
 #include "db/SettingsStore.h"
@@ -46,14 +46,15 @@ struct Backlogs {
 };
 class Box {
 public:
-    explicit Box(const QString &path) : outbox(std::make_unique<ExtensionOutbox>(path)) {}
+    explicit Box(const QString &path) : outbox(std::make_unique<ExtensionOutbox>(path.toStdString())) {}
+    explicit Box(const std::string &path) : outbox(std::make_unique<ExtensionOutbox>(path)) {}
     ~Box() { close(); }
     std::unique_ptr<ExtensionOutbox> outbox;
     std::shared_ptr<Completion> initialize()
     {
         auto result = std::make_shared<Completion>();
-        outbox->initialize([result](bool ok, QString error) {
-            result->ok = ok; result->error = std::move(error); result->done = true;
+        outbox->initialize([result](bool ok, std::string error) {
+            result->ok = ok; result->error = QString::fromStdString(error); result->done = true;
         });
         awaitCallback([&] { return result->done; });
         return result;
@@ -61,8 +62,8 @@ public:
     std::shared_ptr<Completion> append(const QString &extension, const muzaiten::native::Json &event)
     {
         auto result = std::make_shared<Completion>();
-        outbox->append(extension, event, [result](bool ok, QString error) {
-            result->ok = ok; result->error = std::move(error); result->done = true;
+        outbox->append(extension.toStdString(), event, [result](bool ok, std::string error) {
+            result->ok = ok; result->error = QString::fromStdString(error); result->done = true;
         });
         awaitCallback([&] { return result->done; });
         return result;
@@ -70,8 +71,9 @@ public:
     std::shared_ptr<Completion> acknowledge(const QString &extension, QVector<qint64> delivered)
     {
         auto result = std::make_shared<Completion>();
-        outbox->acknowledge(extension, std::move(delivered), [result](bool ok, QString error) {
-            result->ok = ok; result->error = std::move(error); result->done = true;
+        std::vector<std::int64_t> seqs(delivered.begin(), delivered.end());
+        outbox->acknowledge(extension.toStdString(), std::move(seqs), [result](bool ok, std::string error) {
+            result->ok = ok; result->error = QString::fromStdString(error); result->done = true;
         });
         awaitCallback([&] { return result->done; });
         return result;
@@ -79,8 +81,9 @@ public:
     std::shared_ptr<Pending> pending(const QString &extension, qint64 after = 0, int limit = 256)
     {
         auto result = std::make_shared<Pending>();
-        outbox->pending(extension, after, limit, [result](QVector<ExtensionOutboxEvent> events, QString error) {
-            result->events = std::move(events); result->error = std::move(error); result->done = true;
+        outbox->pending(extension.toStdString(), after, limit, [result](std::vector<ExtensionOutboxEvent> events, std::string error) {
+            result->events = QVector<ExtensionOutboxEvent>(events.begin(), events.end());
+            result->error = QString::fromStdString(error); result->done = true;
         });
         awaitCallback([&] { return result->done; });
         return result;
@@ -88,8 +91,9 @@ public:
     std::shared_ptr<Backlogs> backlogs()
     {
         auto result = std::make_shared<Backlogs>();
-        outbox->backlogs([result](QVector<ExtensionBacklog> values, QString error) {
-            result->values = std::move(values); result->error = std::move(error); result->done = true;
+        outbox->backlogs([result](std::vector<ExtensionBacklog> values, std::string error) {
+            result->values = QVector<ExtensionBacklog>(values.begin(), values.end());
+            result->error = QString::fromStdString(error); result->done = true;
         });
         awaitCallback([&] { return result->done; });
         return result;
@@ -98,8 +102,8 @@ public:
                 ExtensionConnectionRef current = {}, qsizetype connections = 0)
     {
         auto result = std::make_shared<Completion>();
-        outbox->manageReports(group, current, connections, action, [result](bool ok, QString error) {
-            result->ok = ok; result->error = std::move(error); result->done = true;
+        outbox->manageReports(group, current, connections, action, [result](bool ok, std::string error) {
+            result->ok = ok; result->error = QString::fromStdString(error); result->done = true;
         });
         awaitCallback([&] { return result->done; });
         return result->ok;
@@ -132,6 +136,7 @@ struct Connection {
     muzaiten::native::SqliteDb db;
     Connection() = default;
     explicit Connection(const QString &dbPath) : path(dbPath) {}
+    explicit Connection(const std::string &dbPath) : path(QString::fromStdString(dbPath)) {}
     bool open(bool readOnly = false, int busyTimeoutMs = 100)
     {
         muzaiten::native::SqliteOpenOptions opts;
@@ -166,12 +171,12 @@ public:
     HostFixture()
     {
         timing.maintenanceMs = 25;
-        paths.manifestDirs = {directory.filePath(QStringLiteral("manifests"))};
-        paths.dataRoot = directory.filePath(QStringLiteral("data"));
-        paths.stateRoot = directory.filePath(QStringLiteral("state"));
-        paths.cacheRoot = directory.filePath(QStringLiteral("cache"));
-        paths.outboxPath = directory.filePath(QStringLiteral("extensions.sqlite"));
-        QDir().mkpath(paths.manifestDirs.first());
+        paths.manifestDirs = {directory.filePath(QStringLiteral("manifests")).toStdString()};
+        paths.dataRoot = directory.filePath(QStringLiteral("data")).toStdString();
+        paths.stateRoot = directory.filePath(QStringLiteral("state")).toStdString();
+        paths.cacheRoot = directory.filePath(QStringLiteral("cache")).toStdString();
+        paths.outboxPath = directory.filePath(QStringLiteral("extensions.sqlite")).toStdString();
+        QDir().mkpath(QString::fromStdString(paths.manifestDirs.front()));
         QDir().mkpath(directory.filePath(QStringLiteral("bin")));
     }
     ~HostFixture()
@@ -195,7 +200,7 @@ public:
     {
         return directory.filePath(QStringLiteral("bin/") + id + QStringLiteral(".py"));
     }
-    QString extensionState(const QString &id) const { return QDir(paths.stateRoot).filePath(id); }
+    QString extensionState(const QString &id) const { return QDir(QString::fromStdString(paths.stateRoot)).filePath(id); }
     bool add(const QString &id)
     {
         const QString source = fixturePath();
@@ -219,7 +224,7 @@ public:
                 {QStringLiteral("label"), QStringLiteral("Fixture")},
                 {QStringLiteral("placement"), QStringLiteral("extensions-menu")},
                 {QStringLiteral("input"), QStringLiteral("none")}}}}};
-        QFile file(QDir(paths.manifestDirs.first()).filePath(id + QStringLiteral(".extension.json")));
+        QFile file(QDir(QString::fromStdString(paths.manifestDirs.front())).filePath(id + QStringLiteral(".extension.json")));
         if (!file.open(QIODevice::WriteOnly)) return false;
         const auto bytes = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
         return file.write(bytes) == bytes.size();
@@ -351,7 +356,7 @@ void ExtensionOutboxTest::reportDecisionsAreAtomicScopedAndDurable()
     QCOMPARE(snapshot.size(), 2);
     QCOMPARE(snapshot[0].groups.size(), 2);
     const auto group = snapshot[0].groups[0];
-    QVERIFY(group.connection.isEmpty());
+    QVERIFY(group.connection.empty());
     QVERIFY(!box.manage(snapshot[0].groups[1], ExtensionReportAction::ValidateRetry));
     QVERIFY(box.manage(group, ExtensionReportAction::Hide));
     QVERIFY(!box.manage(group, ExtensionReportAction::Discard));
@@ -600,8 +605,8 @@ void ExtensionOutboxTest::deliveryLimitNeverTruncatesUnacknowledgedRetention()
     const auto batch = std::make_shared<Batch>();
     for (int i = 1; i <= 300; ++i) {
         const QString kind = i == 1 ? QStringLiteral("started") : i == 300 ? QStringLiteral("ended") : QStringLiteral("progress");
-        first.outbox->append(QStringLiteral("example.a"), sessionEvent(QStringLiteral("long-session"), i, kind),
-                             [batch](bool ok, QString) { ++batch->done; batch->ok = batch->ok && ok; });
+        first.outbox->append("example.a", sessionEvent(QStringLiteral("long-session"), i, kind),
+                             [batch](bool ok, std::string) { ++batch->done; batch->ok = batch->ok && ok; });
     }
     QVERIFY(QTest::qWaitFor([batch] { return batch->done == 300; }, 15000));
     QVERIFY(batch->ok);
@@ -665,8 +670,8 @@ void ExtensionOutboxTest::callsAfterShutdownFailWithoutTheWorker()
     QVERIFY(QTest::qWaitFor([closed] { return *closed; }, 5000));
 
     auto initialized = std::make_shared<Completion>();
-    box.outbox->initialize([initialized](bool ok, QString error) {
-        initialized->ok = ok; initialized->error = std::move(error); initialized->done = true;
+    box.outbox->initialize([initialized](bool ok, std::string error) {
+        initialized->ok = ok; initialized->error = QString::fromStdString(error); initialized->done = true;
     });
     awaitCallback([&] { return initialized->done; });
     QVERIFY(!initialized->ok);
@@ -903,25 +908,27 @@ void ExtensionOutboxTest::schemaTwoMigrationPreservesConnectionsAndEnrichesEvent
     QVERIFY(pending->error.isEmpty());
     QCOMPARE(pending->events.size(), 1);
     QCOMPARE(pending->events.first().sequence, qint64(12));
-    QCOMPARE(pending->events.first().connectionId, QStringLiteral("conn-alpha"));
+    QCOMPARE(pending->events.first().connectionId, std::string("conn-alpha"));
     QCOMPARE(pending->events.first().connectionGeneration, qint64(2));
-    QCOMPARE(pending->events.first().occurrenceId, QStringLiteral("occurrence_01h00000000000000000000000"));
-    QCOMPARE(pending->events.first().leaseId, QStringLiteral("lease-42"));
+    QCOMPARE(pending->events.first().occurrenceId, std::string("occurrence_01h00000000000000000000000"));
+    QCOMPARE(pending->events.first().leaseId, std::string("lease-42"));
 
     // Connection-scoped pending query delivers only matching connection events.
     auto scoped = std::make_shared<Pending>();
-    migrated.outbox->pendingForConnection(QStringLiteral("example.a"), QStringLiteral("conn-beta"), false, 0, 32,
-        [scoped](QVector<ExtensionOutboxEvent> events, QString error) {
-            scoped->events = std::move(events); scoped->error = std::move(error); scoped->done = true;
+    migrated.outbox->pendingForConnection("example.a", "conn-beta", false, 0, 32,
+        [scoped](std::vector<ExtensionOutboxEvent> events, std::string error) {
+            scoped->events = QVector<ExtensionOutboxEvent>(events.begin(), events.end());
+            scoped->error = QString::fromStdString(error); scoped->done = true;
         });
     awaitCallback([&] { return scoped->done; });
     QVERIFY(scoped->error.isEmpty());
     QVERIFY(scoped->events.isEmpty());
 
     auto matching = std::make_shared<Pending>();
-    migrated.outbox->pendingForConnection(QStringLiteral("example.a"), QStringLiteral("conn-alpha"), false, 0, 32,
-        [matching](QVector<ExtensionOutboxEvent> events, QString error) {
-            matching->events = std::move(events); matching->error = std::move(error); matching->done = true;
+    migrated.outbox->pendingForConnection("example.a", "conn-alpha", false, 0, 32,
+        [matching](std::vector<ExtensionOutboxEvent> events, std::string error) {
+            matching->events = QVector<ExtensionOutboxEvent>(events.begin(), events.end());
+            matching->error = QString::fromStdString(error); matching->done = true;
         });
     awaitCallback([&] { return matching->done; });
     QVERIFY(matching->error.isEmpty());
@@ -1034,11 +1041,11 @@ void ExtensionOutboxTest::sessionListenCorrelationIsIdempotentAndRejectsConflict
 
     const auto correlate = [&](const QString &listenId, const QString &connection = QStringLiteral("conn-1")) {
         auto done = std::make_shared<Completion>();
-        box.outbox->correlateListen({QStringLiteral("example.a"), QStringLiteral("sess-1"), listenId,
-            QStringLiteral("recording_01h00000000000000000000000"),
-            QStringLiteral("occurrence_01h00000000000000000000000"),
-            connection, 5000},
-            [done](bool ok, QString err) { done->ok = ok; done->error = std::move(err); done->done = true; });
+        box.outbox->correlateListen({"example.a", "sess-1", listenId.toStdString(),
+            "recording_01h00000000000000000000000",
+            "occurrence_01h00000000000000000000000",
+            connection.toStdString(), 5000},
+            [done](bool ok, std::string err) { done->ok = ok; done->error = QString::fromStdString(err); done->done = true; });
         awaitCallback([&] { return done->done; });
         return done;
     };
@@ -1058,15 +1065,15 @@ void ExtensionOutboxTest::sessionListenCorrelationIsIdempotentAndRejectsConflict
     QVERIFY(reopened.initialize()->ok);
     struct Lookup { bool done = false; std::optional<ExtensionSessionListen> value; QString error; };
     auto lookup = std::make_shared<Lookup>();
-    reopened.outbox->listenForSession(QStringLiteral("example.a"), QStringLiteral("sess-1"),
-        [lookup](std::optional<ExtensionSessionListen> value, QString err) {
-            lookup->value = std::move(value); lookup->error = std::move(err); lookup->done = true;
+    reopened.outbox->listenForSession("example.a", "sess-1",
+        [lookup](std::optional<ExtensionSessionListen> value, std::string err) {
+            lookup->value = std::move(value); lookup->error = QString::fromStdString(err); lookup->done = true;
         });
     awaitCallback([&] { return lookup->done; });
     QVERIFY(lookup->error.isEmpty());
     QVERIFY(lookup->value.has_value());
-    QCOMPARE(lookup->value->listenId, QStringLiteral("listen_01h00000000000000000000001"));
-    QCOMPARE(lookup->value->connectionId, QStringLiteral("conn-1"));
+    QCOMPARE(lookup->value->listenId, std::string("listen_01h00000000000000000000001"));
+    QCOMPARE(lookup->value->connectionId, std::string("conn-1"));
 }
 
 void ExtensionOutboxTest::migrateFingerprintPreservesConnectionIdAndBumpsGeneration()
@@ -1077,11 +1084,11 @@ void ExtensionOutboxTest::migrateFingerprintPreservesConnectionIdAndBumpsGenerat
     Box box(path);
     QVERIFY(box.initialize()->ok);
 
-    struct ConnRes { bool done = false; QVector<ExtensionStoredConnection> rows; QString code; };
+    struct ConnRes { bool done = false; std::vector<ExtensionStoredConnection> rows; QString code; };
     auto runConn = [&](ExtensionConnectionOperation op) {
         auto res = std::make_shared<ConnRes>();
-        box.outbox->connections(std::move(op), [res](QVector<ExtensionStoredConnection> rows, QString code) {
-            res->rows = std::move(rows); res->code = std::move(code); res->done = true;
+        box.outbox->connections(std::move(op), [res](std::vector<ExtensionStoredConnection> rows, std::string code) {
+            res->rows = std::move(rows); res->code = QString::fromStdString(code); res->done = true;
         });
         awaitCallback([&] { return res->done; });
         return res;
@@ -1089,37 +1096,37 @@ void ExtensionOutboxTest::migrateFingerprintPreservesConnectionIdAndBumpsGenerat
 
     ExtensionConnectionOperation openOp;
     openOp.kind = ExtensionConnectionOperation::Kind::Open;
-    openOp.extension = QStringLiteral("org.muzaiten.ytm");
-    openOp.fingerprint = QByteArray("old-fp-hash");
-    openOp.accountHash = QByteArray("acct-hash");
+    openOp.extension = "org.muzaiten.ytm";
+    openOp.fingerprint = "old-fp-hash";
+    openOp.accountHash = "acct-hash";
     const auto opened = runConn(openOp);
     QVERIFY(opened->code.isEmpty());
-    QCOMPARE(opened->rows.size(), 1);
-    const auto origRef = opened->rows.first().status.ref;
+    QCOMPARE(opened->rows.size(), std::size_t{1});
+    const auto origRef = opened->rows.front().status.ref;
     QCOMPARE(origRef.generation, 1);
 
     ExtensionConnectionOperation migrateOp;
     migrateOp.kind = ExtensionConnectionOperation::Kind::MigrateFingerprint;
     migrateOp.extension = openOp.extension;
-    migrateOp.fingerprint = QByteArray("old-fp-hash");
-    migrateOp.newFingerprint = QByteArray("new-fp-hash");
+    migrateOp.fingerprint = "old-fp-hash";
+    migrateOp.newFingerprint = "new-fp-hash";
     migrateOp.ref = origRef;
     const auto migrated = runConn(migrateOp);
     QVERIFY(migrated->code.isEmpty());
-    QCOMPARE(migrated->rows.size(), 1);
-    QCOMPARE(migrated->rows.first().status.ref.id, origRef.id);
-    QCOMPARE(migrated->rows.first().status.ref.generation, 2);
-    QCOMPARE(migrated->rows.first().fingerprint, QByteArray("new-fp-hash"));
-    QCOMPARE(migrated->rows.first().credentialFingerprint, openOp.fingerprint);
-    QCOMPARE(runConn(openOp)->code, QStringLiteral("stale_connection"));
+    QCOMPARE(migrated->rows.size(), std::size_t{1});
+    QCOMPARE(migrated->rows.front().status.ref.id, origRef.id);
+    QCOMPARE(migrated->rows.front().status.ref.generation, 2);
+    QCOMPARE(migrated->rows.front().fingerprint, std::string("new-fp-hash"));
+    QCOMPARE(migrated->rows.front().credentialFingerprint, openOp.fingerprint);
+    QCOMPARE(runConn(openOp)->code, std::string("stale_connection"));
     openOp.fingerprint = migrateOp.newFingerprint;
-    openOp.accountHash = QByteArray("different-account");
-    QCOMPARE(runConn(openOp)->code, QStringLiteral("stale_connection"));
-    QVERIFY(!migrated->rows.first().status.retired);
+    openOp.accountHash = "different-account";
+    QCOMPARE(runConn(openOp)->code, std::string("stale_connection"));
+    QVERIFY(!migrated->rows.front().status.retired);
 
     // Replaying with stale generation/old fingerprint is cleanly rejected.
     const auto stale = runConn(migrateOp);
-    QCOMPARE(stale->code, QStringLiteral("stale_connection"));
+    QCOMPARE(stale->code, std::string("stale_connection"));
 }
 
 // Refusal of a newer operational schema happens before switching a real
@@ -1169,7 +1176,7 @@ void ExtensionOutboxTest::failedNonStartAppendsAreRetriedInOrderAndRecover()
     QVERIFY(fx.directory.isValid());
     QVERIFY(fx.add(id));
     QVERIFY(fx.start());
-    QVERIFY(fx.host->setEnabled(id, true));
+    QVERIFY(fx.host->setEnabled(id.toStdString(), true));
 
     const qint64 baseMs = QDateTime::currentMSecsSinceEpoch();
     auto admitted = std::make_shared<std::optional<bool>>();
@@ -1181,7 +1188,7 @@ void ExtensionOutboxTest::failedNonStartAppendsAreRetriedInOrderAndRecover()
     QVERIFY(QTest::qWaitFor([&] { return fx.acceptedEvents(id).size() == 1; }, 5000));
     QVERIFY(QTest::qWaitFor([&] {
         for (const auto &status : fx.host->extensions())
-            if (status.id == id) return status.outboxBacklog == 0;
+            if (status.id == id.toStdString()) return status.outboxBacklog == 0;
         return false;
     }, 5000));
 
@@ -1195,7 +1202,7 @@ void ExtensionOutboxTest::failedNonStartAppendsAreRetriedInOrderAndRecover()
     fx.host->recordSessionEvent(
         makePlaybackEvent(id, sessionId, 2, PlaybackSessionEvent::Kind::Paused, baseMs + 1000, 5000, 5000));
     QVERIFY(QTest::qWaitFor([&] { return !fx.host->isStorageHealthy(); }, 5000));
-    QVERIFY(!fx.host->canAdmitReportablePlayback(id));
+    QVERIFY(!fx.host->canAdmitReportablePlayback(id.toStdString()));
 
     fx.host->recordSessionEvent(
         makePlaybackEvent(id, sessionId, 3, PlaybackSessionEvent::Kind::Resumed, baseMs + 2000, 5000, 5000));
@@ -1235,11 +1242,11 @@ void ExtensionOutboxTest::failedNonStartAppendsAreRetriedInOrderAndRecover()
     // every event must deliver to the helper in exact order.
     QVERIFY(fx.execOutbox(QStringLiteral("DROP TRIGGER fail_ended")));
     QVERIFY(QTest::qWaitFor([&] { return fx.host->isStorageHealthy(); }, 5000));
-    QVERIFY(fx.host->canAdmitReportablePlayback(id));
+    QVERIFY(fx.host->canAdmitReportablePlayback(id.toStdString()));
     QVERIFY(QTest::qWaitFor([&] { return fx.acceptedEvents(id).size() == 5; }, 5000));
     QVERIFY(QTest::qWaitFor([&] {
         for (const auto &status : fx.host->extensions())
-            if (status.id == id) return status.outboxBacklog == 0;
+            if (status.id == id.toStdString()) return status.outboxBacklog == 0;
         return false;
     }, 5000));
 
@@ -1289,7 +1296,7 @@ void ExtensionOutboxTest::unrecoveredEndedAppendKeepsSessionOpenForRestartRecove
     QVERIFY(fx.directory.isValid());
     QVERIFY(fx.add(id));
     QVERIFY(fx.start());
-    QVERIFY(fx.host->setEnabled(id, true));
+    QVERIFY(fx.host->setEnabled(id.toStdString(), true));
 
     const qint64 baseMs = QDateTime::currentMSecsSinceEpoch();
     auto admitted = std::make_shared<std::optional<bool>>();
@@ -1310,7 +1317,7 @@ void ExtensionOutboxTest::unrecoveredEndedAppendKeepsSessionOpenForRestartRecove
         id, sessionId, 3, PlaybackSessionEvent::Kind::Ended, baseMs + 10000, 12000, 12000,
         PlaybackSessionEvent::EndReason::Natural));
     QVERIFY(QTest::qWaitFor([&] { return !fx.host->isStorageHealthy(); }, 5000));
-    QVERIFY(!fx.host->canAdmitReportablePlayback(id));
+    QVERIFY(!fx.host->canAdmitReportablePlayback(id.toStdString()));
 
     const auto clean = fx.close(std::chrono::milliseconds(1000));
     QVERIFY(clean.has_value());

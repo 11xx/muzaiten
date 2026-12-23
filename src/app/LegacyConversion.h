@@ -2,9 +2,18 @@
 
 #include "app/LegacySource.h"
 #include "app/StoreFile.h"
+#include "domain/CoreStore.h"
 #include "domain/DomainCommands.h"
 #include "domain/LegacyPreparation.h"
-#include "domain/CoreStore.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace muzaiten::domain::detail { class Database; class Query; }
 
@@ -34,20 +43,20 @@ muzaiten::domain::LegacyPreparedRecords convert(const Capture &source,
 void visitPlaylistMatches(const Capture &source, const muzaiten::domain::LegacyPreparation &request,
     const CaptureOptions &options, std::string_view origin, std::string_view sourceGeneration,
     const muzaiten::domain::LegacyMatchVisitor &visit);
-void verifyMedia(const muzaiten::domain::LegacyPreparation &request, const QString &digest,
+void verifyMedia(const muzaiten::domain::LegacyPreparation &request, const std::string &digest,
     const CaptureOptions &options);
-void copyLibraryScope(const Capture &source, const QString &runtimeLibrary, bool ordinaryInstallation,
+void copyLibraryScope(const Capture &source, const std::string &runtimeLibrary, bool ordinaryInstallation,
     const CaptureOptions &options);
-void copyInstallationSettings(const Capture &source, const QString &runtimeState, const CaptureOptions &options);
+void copyInstallationSettings(const Capture &source, const std::string &runtimeState, const CaptureOptions &options);
 void retainPlaybackWitnesses(const Capture &source, const muzaiten::domain::LegacyPreparation &request,
     const AppPaths::Profile &runtime, const CaptureOptions &options);
 void stageDeliveryContinuity(const Capture &source, const muzaiten::domain::LegacyPreparation &request,
-    const QString &runtimeLibrary, const StoreFile &delivery, const CaptureOptions &options);
+    const std::string &runtimeLibrary, const StoreFile &delivery, const CaptureOptions &options);
 
 muzaiten::domain::CoreResult<muzaiten::native::Json> previewLegacyRelink(const StoreGeneration &generation,
     bool includeDiffering, const std::function<bool()> &stopped);
 muzaiten::domain::CoreResult<muzaiten::native::Json> confirmLegacyRelink(const StoreGeneration &generation,
-    const QString &digest, bool includeDiffering, const std::function<bool()> &stopped);
+    const std::string &digest, bool includeDiffering, const std::function<bool()> &stopped);
 muzaiten::domain::CoreResult<LegacyIdentityReconciliationPlan> planLegacyIdentityReconciliation(
     const muzaiten::domain::CorePath &corePath,
     const std::optional<std::vector<std::string>> &enabledRoots,
@@ -74,4 +83,4 @@ private:
     std::unique_ptr<muzaiten::domain::detail::Query> m_reviewedQuery;
 };
 
-}
+} // namespace LegacySource

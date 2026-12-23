@@ -3,6 +3,7 @@
 #include "core/ScanReadWitness.h"
 #include "domain/binding/FileContentProof.h"
 #include "musicdata/TypeId.h"
+#include "native/Crypto.h"
 #include "scanner/FileTagCapture.h"
 #include "scanner/TagReader.h"
 
@@ -14,9 +15,9 @@ using namespace muzaiten::domain;
 using namespace muzaiten::scanner;
 
 using Attempt = std::pair<RatingMirrorClaim, std::shared_ptr<RatingFilePublication>>;
-using Prepared = std::expected<Attempt, std::pair<RatingIntentState, QString>>;
+using Prepared = std::expected<Attempt, std::pair<RatingIntentState, std::string>>;
 
-auto error(RatingIntentState state, QString message = {})
+auto error(RatingIntentState state, std::string message = {})
 {
     return std::unexpected(std::pair{state, std::move(message)});
 }
@@ -25,14 +26,14 @@ Prepared prepareFile(const CorePath &path, const std::filesystem::path &director
     std::int64_t intent, const std::string &attempt)
 {
     if (mkdir(directory.c_str(), 0700) != 0 && errno != EEXIST)
-        return error(RatingIntentState::Failed, QStringLiteral("Cannot create private rating staging"));
+        return error(RatingIntentState::Failed, "Cannot create private rating staging");
     auto stage = prepareCoreRatingMirror(path, intent, attempt, directory.string());
     if (!stage) {
         if (const auto *core = std::get_if<CoreError>(&stage.error())) {
             auto state = RatingIntentState::Failed;
             if (core->code == CoreErrorCode::StaleRevision) state = RatingIntentState::Stale;
             if (core->code == CoreErrorCode::UnsafePath) state = RatingIntentState::Blocked;
-            return error(state, QString::fromStdString(core->detail));
+            return error(state, core->detail);
         }
         using Code = FileRatingMirrorFailure::Code;
         switch (std::get<FileRatingMirrorFailure>(stage.error()).code) {
@@ -41,15 +42,15 @@ Prepared prepareFile(const CorePath &path, const std::filesystem::path &director
         case Code::ResourceLimit:
         case Code::PreservationMismatch:
         case Code::RatingMismatch:
-            return error(RatingIntentState::Unsupported, QStringLiteral("The file layout cannot preserve this rating edit"));
+            return error(RatingIntentState::Unsupported, "The file layout cannot preserve this rating edit");
         case Code::StaleSource:
-            return error(RatingIntentState::Stale, QStringLiteral("The file changed after it was selected"));
+            return error(RatingIntentState::Stale, "The file changed after it was selected");
         default:
-            return error(RatingIntentState::Failed, QStringLiteral("Could not verify a prepared file rating"));
+            return error(RatingIntentState::Failed, "Could not verify a prepared file rating");
         }
     }
     auto proof = RatingFilePublication::prepare(*stage);
-    if (!proof) return error(RatingIntentState::Blocked, QString::fromStdString(proof.error()));
+    if (!proof) return error(RatingIntentState::Blocked, proof.error());
     return Attempt{stage->claim(), std::make_shared<RatingFilePublication>(std::move(*proof))};
 }
 
@@ -153,8 +154,7 @@ Settled verifyFile(const CorePath &corePath, std::int64_t intent, const RatingFi
         const auto expectedPath = placedRoot + (placedRoot == "/" ? "" : "/") + relativePath;
         if (expectedPath == publication.path()) {
             const auto &digest = publication.outputDigest();
-            const std::string digestHex = QByteArray(
-                digest.data(), static_cast<qsizetype>(digest.size())).toHex().toStdString();
+            const std::string digestHex = muzaiten::native::toHex(digest);
             content = binding::FileContentProof::readVerified(placedRoot, relativePath, *actual, track, digestHex);
             if (!content && scanPathWitness(publication.path()) != *actual) {
                 if (!rootReachable())
@@ -252,7 +252,7 @@ void CoreRatingWorker::next()
             if (deferredJournals.contains(journal.intent)) return next();
             auto proof = Publication::restore(journal.manifest);
             if (!proof) {
-                notice(QString::fromStdString(proof.error()), 10000);
+                notice(proof.error(), 10000);
                 return next();
             }
             auto publication = std::make_shared<Publication>(std::move(*proof));
@@ -307,7 +307,7 @@ void CoreRatingWorker::prepare(std::int64_t intent, std::string attempt)
     },
         [this, intent, attempt](Prepared work) {
             if (!work) {
-                if (!work.error().second.isEmpty()) notice(work.error().second, 5000);
+                if (!work.error().second.empty()) notice(work.error().second, 5000);
                 return complete(intent, attempt, work.error().first);
             }
             auto &[claim, proof] = *work;
@@ -320,7 +320,7 @@ void CoreRatingWorker::prepare(std::int64_t intent, std::string attempt)
                         return true;
                     }, [this, error = result.error()](bool) {
                         if (error.code == CoreErrorCode::StaleRevision) {
-                            notice(QString::fromStdString(error.detail), 10000);
+                            notice(error.detail, 10000);
                             return next();
                         }
                         failed(error);
@@ -341,7 +341,7 @@ void CoreRatingWorker::publish(Claim claim, std::shared_ptr<Publication> proof)
     auto sent = owner.fenceRatingPublication(m_alive.token(), claim, [proof, state] {
         *state = proof->publish();
     }, [this, claim, proof, state](CoreResult<void> result) {
-        if (!result) notice(QString::fromStdString(result.error().detail), 5000);
+        if (!result) notice(result.error().detail, 5000);
         verify(claim.intent, claim.attempt, proof, *state);
     });
     if (!sent) failed(sent.error());
@@ -405,8 +405,7 @@ void CoreRatingWorker::complete(std::int64_t intent, std::string attempt, State 
                     return verify(intent, attempt, proof, retryOp);
                 }
                 if (!preserved.empty()) {
-                    notice(QStringLiteral("File changed during rating publication; preserved copy kept at %1")
-                        .arg(QString::fromStdString(preserved)), 10000);
+                    notice("File changed during rating publication; preserved copy kept at " + preserved, 10000);
                 }
                 if (saved.error().code == CoreErrorCode::StaleRevision)
                     return deferJournal(intent, saved.error());
@@ -415,8 +414,7 @@ void CoreRatingWorker::complete(std::int64_t intent, std::string attempt, State 
             if (retriedIntent == intent) retriedIntent = 0;
             changed();
             if (!saved->preservedOriginal.empty()) {
-                notice(QStringLiteral("File changed during rating publication; preserved copy kept at %1")
-                    .arg(QString::fromStdString(saved->preservedOriginal)), 10000);
+                notice("File changed during rating publication; preserved copy kept at " + saved->preservedOriginal, 10000);
             }
             if (proof && saved->disposition == State::Published)
                 return retire(intent, attempt, proof);
@@ -432,7 +430,7 @@ void CoreRatingWorker::retire(std::int64_t intent, std::string attempt, std::sha
     onFileLane([proof] { return proof->retireOriginal(); }, [this, intent, attempt = std::move(attempt)](bool removed) {
         if (!removed) {
             recoveryNeeded = true;
-            notice(QStringLiteral("The rating was written, but its recovery original needs attention"), 10000);
+            notice("The rating was written, but its recovery original needs attention", 10000);
             return next();
         }
         const auto done = owner.finishRatingRetirement(m_alive.token(), intent, attempt, [this, intent](CoreResult<void> result) {
@@ -454,7 +452,7 @@ void CoreRatingWorker::cleanup(std::int64_t intent, std::string attempt, std::sh
         [this, intent, attempt = std::move(attempt)](bool removed) {
             if (!removed) {
                 recoveryNeeded = true;
-                notice(QStringLiteral("Rating recovery staging needs attention"), 10000);
+                notice("Rating recovery staging needs attention", 10000);
                 return next();
             }
             const auto done = owner.finishRatingCleanup(m_alive.token(), intent, attempt, [this, intent](CoreResult<void> result) {
@@ -479,13 +477,12 @@ void CoreRatingWorker::recoverConflict(std::int64_t intent, std::string attempt,
     }, [this, intent, attempt = std::move(attempt)](std::pair<std::string, bool> result) {
         if (!result.first.empty()) {
             recoveryNeeded = true;
-            notice(QStringLiteral("File changed during rating publication; preserved copy kept at %1")
-                .arg(QString::fromStdString(result.first)), 10000);
+            notice("File changed during rating publication; preserved copy kept at " + result.first, 10000);
             return next();
         }
         if (!result.second) {
             recoveryNeeded = true;
-            notice(QStringLiteral("Rating recovery staging needs attention"), 10000);
+            notice("Rating recovery staging needs attention", 10000);
             return next();
         }
         const auto done = owner.finishRatingCleanup(m_alive.token(), intent, attempt, [this, intent](CoreResult<void> finished) {
@@ -506,14 +503,14 @@ void CoreRatingWorker::deferJournal(std::int64_t intent, const CoreError &error)
     retriedIntent = 0;
     deferredJournals.insert(intent);
     recoveryNeeded = true;
-    notice(QString::fromStdString(error.detail), 10000);
+    notice(error.detail, 10000);
     next();
 }
 
 void CoreRatingWorker::failed(const CoreError &error)
 {
     recoveryNeeded = true;
-    notice(QString::fromStdString(error.detail), 10000);
+    notice(error.detail, 10000);
     idle();
 }
 

@@ -4,7 +4,11 @@
 #include "native/EventLoop.h"
 #include "native/Signal.h"
 
-#include <QFlags>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
 
 class LibraryWriter final {
 public:
@@ -12,13 +16,42 @@ public:
     // The stores a batch writes. Declare every store the batch touches: only a
     // declared store opens a write transaction, so an undeclared write is not
     // atomic while an over-declared one queues behind that store's writers.
-    enum class Store : quint8 {
+    enum class Store : std::uint8_t {
         Library = 0x1,
         Playlists = 0x2,
         History = 0x4,
         ScrobbleDelivery = 0x8,
     };
-    Q_DECLARE_FLAGS(StoreMask, Store)
+
+    class StoreMask {
+    public:
+        constexpr StoreMask() noexcept = default;
+        constexpr StoreMask(Store flag) noexcept : m_bits(static_cast<std::uint8_t>(flag)) {}
+        constexpr explicit StoreMask(std::uint8_t bits) noexcept : m_bits(bits) {}
+
+        [[nodiscard]] constexpr bool testFlag(Store flag) const noexcept
+        {
+            return (m_bits & static_cast<std::uint8_t>(flag)) != 0;
+        }
+        [[nodiscard]] constexpr std::uint8_t bits() const noexcept { return m_bits; }
+        [[nodiscard]] constexpr explicit operator bool() const noexcept { return m_bits != 0; }
+
+        constexpr StoreMask &operator|=(StoreMask other) noexcept
+        {
+            m_bits |= other.m_bits;
+            return *this;
+        }
+        constexpr StoreMask &operator&=(StoreMask other) noexcept
+        {
+            m_bits &= other.m_bits;
+            return *this;
+        }
+        constexpr bool operator==(const StoreMask &) const noexcept = default;
+
+    private:
+        std::uint8_t m_bits = 0;
+    };
+
     struct Stores {
         Database &library;
         PlaylistDatabase &playlists;
@@ -37,11 +70,11 @@ public:
     // The callback is lifetime-guarded; committed/writeFailed remain observable.
     // A false batch rolls back all open savepoints. Commits are per file.
     Async::RequestId write(muzaiten::native::AliveToken context, Async::Revision revision, StoreMask stores,
-        std::function<bool(Stores &, QString &)> batch,
+        std::function<bool(Stores &, std::string &)> batch,
         std::function<void(Async::Result<bool>)> done = {});
     Async::RequestId appendPlaylistItems(muzaiten::native::AliveToken context, Async::Revision revision,
-        qint64 playlistId, QVector<PlaylistItem> items,
-        std::function<void(Async::Result<QVector<qint64>>)> done = {});
+        std::int64_t playlistId, std::vector<PlaylistItem> items,
+        std::function<void(Async::Result<std::vector<std::int64_t>>)> done = {});
     bool usesSelectedHistory() const { return m_selectedHistory; }
     void supersede(muzaiten::native::AliveToken context, Async::Revision revision);
     void cancel(Async::RequestId request);
@@ -49,8 +82,8 @@ public:
     void releaseIdleMemory();
     void stop();
 
-    muzaiten::native::Signal<quint64, QString> writeFailed;
-    muzaiten::native::Signal<quint64, quint64> committed;
+    muzaiten::native::Signal<std::uint64_t, std::string> writeFailed;
+    muzaiten::native::Signal<std::uint64_t, std::uint64_t> committed;
     muzaiten::native::Signal<> stopped;
 
 private:
@@ -60,4 +93,27 @@ private:
     std::unique_ptr<Impl> m_impl;
 };
 
-Q_DECLARE_OPERATORS_FOR_FLAGS(LibraryWriter::StoreMask)
+constexpr LibraryWriter::StoreMask operator|(LibraryWriter::Store a, LibraryWriter::Store b) noexcept
+{
+    return LibraryWriter::StoreMask(
+        static_cast<std::uint8_t>(static_cast<std::uint8_t>(a) | static_cast<std::uint8_t>(b)));
+}
+constexpr LibraryWriter::StoreMask operator|(LibraryWriter::StoreMask a, LibraryWriter::Store b) noexcept
+{
+    return LibraryWriter::StoreMask(
+        static_cast<std::uint8_t>(a.bits() | static_cast<std::uint8_t>(b)));
+}
+constexpr LibraryWriter::StoreMask operator|(LibraryWriter::Store a, LibraryWriter::StoreMask b) noexcept
+{
+    return LibraryWriter::StoreMask(
+        static_cast<std::uint8_t>(static_cast<std::uint8_t>(a) | b.bits()));
+}
+constexpr LibraryWriter::StoreMask operator|(LibraryWriter::StoreMask a, LibraryWriter::StoreMask b) noexcept
+{
+    return LibraryWriter::StoreMask(static_cast<std::uint8_t>(a.bits() | b.bits()));
+}
+constexpr LibraryWriter::StoreMask operator&(LibraryWriter::StoreMask a, LibraryWriter::Store b) noexcept
+{
+    return LibraryWriter::StoreMask(
+        static_cast<std::uint8_t>(a.bits() & static_cast<std::uint8_t>(b)));
+}

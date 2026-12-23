@@ -53,10 +53,9 @@ bool createStore(const QString &path)
 
 ExportResult exportPack(const QString &path, const QString &store, bool replace)
 {
-    QStringList arguments{QStringLiteral("export"), path, QStringLiteral("--features"), store,
-                          QStringLiteral("--json")};
+    std::vector<std::string> arguments{"export", path.toStdString(), "--features", store.toStdString(), "--json"};
     if (replace) {
-        arguments.append(QStringLiteral("--replace"));
+        arguments.emplace_back("--replace");
     }
     try {
         FeaturesPack::run(arguments);

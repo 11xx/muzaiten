@@ -10,28 +10,29 @@
 #include "extensions/ExtensionArtwork.h"
 #include "extensions/ExtensionCatalogue.h"
 #include "ipc/IpcServer.h"
+#include "native/Json.h"
+#include "native/LruCache.h"
 #include "playback/AudioDeviceControl.h"
 #include "runtime/ArtworkTelemetry.h"
 #include "runtime/ScanService.h"
 #include "scrobble/ScrobbleDestination.h"
-#include "native/Json.h"
-#include "native/LruCache.h"
 #include "search/SearchWorker.h"
 
-#include <QHash>
-#include <QPair>
-#include <QSet>
-#include <QString>
-#include <QStringList>
-#include <QVector>
-
 #include <condition_variable>
+#include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 namespace muzaiten::artwork { class ArtworkSignerClient; }
 namespace muzaiten::domain { class CorePath; class CoreStore; }
@@ -48,11 +49,11 @@ class RuntimeIpcV2 final {
 
 public:
     struct TrackJsonContext {
-        const QSet<QString> *radioPickPaths = nullptr;
-        const QSet<QString> *neverRadioPaths = nullptr;
-        const QSet<QString> *noLearnPaths = nullptr;
-        const QHash<QString, QString> *preferences = nullptr;
-        const QSet<QString> *generatedOccurrenceIds = nullptr;
+        const std::unordered_set<std::string> *radioPickPaths = nullptr;
+        const std::unordered_set<std::string> *neverRadioPaths = nullptr;
+        const std::unordered_set<std::string> *noLearnPaths = nullptr;
+        const std::unordered_map<std::string, std::string> *preferences = nullptr;
+        const std::unordered_set<std::string> *generatedOccurrenceIds = nullptr;
         const AppCore *core = nullptr;
     };
 
@@ -66,9 +67,9 @@ public:
 
     static constexpr int kProtocolVersion = 2;
     static muzaiten::native::Json v2Capabilities();
-    static QString artworkKeyForTrack(const Track &track);
-    static QString artworkTokenForAlbum(const QString &representativeDir, const QString &representativePath,
-                                        const QString &selectionKey);
+    static std::string artworkKeyForTrack(const Track &track);
+    static std::string artworkTokenForAlbum(const std::string &representativeDir, const std::string &representativePath,
+                                            const std::string &selectionKey);
     static muzaiten::native::Json trackToJson(const Track &track, int index = -1, const TrackJsonContext *ctx = nullptr);
 
     void addTrackNavigation(muzaiten::native::Json &json, const Track &track) const;
@@ -76,37 +77,37 @@ public:
                                  int current, int playNextEnd) const;
     void wireSignals();
     void onCoreCatalogueBound();
-    void notifyExtensionArtworkBound(const QString &uri, const QString &owner);
+    void notifyExtensionArtworkBound(const std::string &uri, const std::string &owner);
     void beginShutdown(std::function<void()> done);
 
     // Returns std::nullopt when `command` is not handled by the v2 surface.
     // Returns an empty Json object when the reply was deferred via IpcServer.
-    std::optional<muzaiten::native::Json> dispatch(const QString &command, const muzaiten::native::Json &args,
-                                                   const QString &effectiveActor, quint64 effectiveCommandId);
+    std::optional<muzaiten::native::Json> dispatch(const std::string &command, const muzaiten::native::Json &args,
+                                                   const std::string &effectiveActor, std::uint64_t effectiveCommandId);
 
-    void notifyRatingChanged(const QString &path, int effectiveRating, const QString &recordingSubject = {},
-                             const QString &extensionConnectionId = {});
+    void notifyRatingChanged(const std::string &path, int effectiveRating, const std::string &recordingSubject = {},
+                             const std::string &extensionConnectionId = {});
     void notifyCoreRatingsChanged();
     void notifyLibraryChanged();
     void notifyPlaylistsChanged();
     void notifyCurrentTrackChanged(const Track &track);
     void notifyCurrentTrackUpdated(const Track &track);
-    void notifyDurationChanged(qint64 durationMs);
+    void notifyDurationChanged(std::int64_t durationMs);
 
-    QString currentArtworkKey() const;
-    QString currentArtworkPath() const;
-    QString telemetrySessionId() const { return m_telemetry.sessionId(); }
+    std::string currentArtworkKey() const;
+    std::string currentArtworkPath() const;
+    std::string telemetrySessionId() const { return m_telemetry.sessionId(); }
     bool debugTelemetryEnabled() const { return m_telemetry.enabled(); }
     bool isIdleMemoryTrimTimerActiveForTest() const;
-    std::optional<Track> findCachedExtensionTrack(const QString &uri, const QString &connectionId = {}) const;
-    QVector<Track> findCachedExtensionTracks(const QString &uri, const QString &connectionId = {}) const;
+    std::optional<Track> findCachedExtensionTrack(const std::string &uri, const std::string &connectionId = {}) const;
+    std::vector<Track> findCachedExtensionTracks(const std::string &uri, const std::string &connectionId = {}) const;
 
 private:
     enum class SearchIndexState { Cold, Loading, Ready, Refreshing, Error };
 
     struct PendingSearchRequest {
-        quint64 queryId = 0;
-        QString query;
+        std::uint64_t queryId = 0;
+        std::string query;
         bool fuzzy = false;
         int offset = 0;
         int limit = 100;
@@ -118,13 +119,13 @@ private:
     // Requests sharing a subject version may deliver different rendition tiers.
     // A replacement invalidates every outstanding callback for the prior version.
     struct ArtworkVersion {
-        QString ref;
-        QString sha;
+        std::string ref;
+        std::string sha;
         bool provisional = false;
         bool current = true;
         int publishedTier = 0;
         struct Descriptor {
-            QString ref, sha;
+            std::string ref, sha;
             bool provisional;
         };
         std::optional<Descriptor> withdrawn = {};
@@ -140,101 +141,101 @@ private:
     using Version = std::shared_ptr<ArtworkVersion>;
 
     struct PendingExtensionArtworkRequest {
-        QString extensionId;
-        QString connectionId;
-        QString artworkRef;
-        QString sha256;
-        QString routeId;
-        QString artworkHandle;
-        quint64 catalogueSerial = 0;
+        std::string extensionId;
+        std::string connectionId;
+        std::string artworkRef;
+        std::string sha256;
+        std::string routeId;
+        std::string artworkHandle;
+        std::uint64_t catalogueSerial = 0;
         bool catalogueDetail = false;
         int tier = 256;
         bool allowNowPlaying1024 = false;
         muzaiten::artwork::Priority priority = muzaiten::artwork::Priority::Viewport;
-        QString negativeCacheKey;
-        QString delivery;
+        std::string negativeCacheKey;
+        std::string delivery;
         bool forceCheck = false;
         bool isCurrentTrack = false;
-        QString currentTrackIdentity;
+        std::string currentTrackIdentity;
         IpcServer::Reply reply;
-        quint64 syncClientId = 0;
-        QString syncKey;
-        QString recordingId;
-        QString releaseId;
-        QString listingId;
-        QString corePaletteHex;
-        QString corePlaceholderHex;
-        QString subjectUri;
-        QString mediaItem;
-        QString subjectConnectionId;
+        std::uint64_t syncClientId = 0;
+        std::string syncKey;
+        std::string recordingId;
+        std::string releaseId;
+        std::string listingId;
+        std::string corePaletteHex;
+        std::string corePlaceholderHex;
+        std::string subjectUri;
+        std::string mediaItem;
+        std::string subjectConnectionId;
         bool subjectProvisional = false;
         bool isAccountAvatar = false;
         Flight flight = {};
         Version version = {};
-        quint64 epoch = 0;
-        QString transport = {};
-        QString requestedRef = {};
+        std::uint64_t epoch = 0;
+        std::string transport = {};
+        std::string requestedRef = {};
         bool requestedProvisional = false;
         std::string evidenceDigest = {};
     };
 
     struct ArtworkSyncItem {
-        qint64 generation = -1;
+        std::int64_t generation = -1;
         Version version;
-        QString transport;
-        QString key;
-        QString source;
+        std::string transport;
+        std::string key;
+        std::string source;
         bool isCurrentTrack = false;
-        QString currentTrackIdentity;
+        std::string currentTrackIdentity;
         muzaiten::artwork::Priority priority = muzaiten::artwork::Priority::Viewport;
         int tier = 256;
         bool allowNowPlaying1024 = false;
         bool resident = false;
         bool forceCheck = false;
-        QString contentId;
-        QString directory;
-        QString filePath;
-        QString mediaUri;
-        QString extensionId;
-        QString connectionId;
-        QString artworkRef;
-        QString sha256;
-        QString subjectUri;
-        QString mediaItem;
-        QString subjectConnectionId;
+        std::string contentId;
+        std::string directory;
+        std::string filePath;
+        std::string mediaUri;
+        std::string extensionId;
+        std::string connectionId;
+        std::string artworkRef;
+        std::string sha256;
+        std::string subjectUri;
+        std::string mediaItem;
+        std::string subjectConnectionId;
         bool subjectProvisional = false;
         bool isAccountAvatar = false;
         bool metaCacheFilled = false;
         bool metaCacheBlockedByPin = false;
-        QString routeId;
-        QString artworkHandle;
-        quint64 catalogueSerial = 0;
+        std::string routeId;
+        std::string artworkHandle;
+        std::uint64_t catalogueSerial = 0;
         bool catalogueDetail = false;
-        QString recordingId;
-        QString releaseId;
-        QString listingId;
+        std::string recordingId;
+        std::string releaseId;
+        std::string listingId;
         bool preferRelease = true;
         bool isCoreFallbackLocal = false;
-        QString corePaletteHex;
-        QString corePlaceholderHex;
-        QString coreContentId;
-        QString negativeCacheKey;
+        std::string corePaletteHex;
+        std::string corePlaceholderHex;
+        std::string coreContentId;
+        std::string negativeCacheKey;
         std::string storeDedupKey;
     };
 
-    using ArtworkSubject = QPair<QString, QString>;
+    using ArtworkSubject = std::pair<std::string, std::string>;
     struct ArtworkSubjectHash {
         std::size_t operator()(const ArtworkSubject &s) const noexcept
         {
-            const std::size_t h1 = std::hash<QString>{}(s.first);
-            const std::size_t h2 = std::hash<QString>{}(s.second);
+            const std::size_t h1 = std::hash<std::string>{}(s.first);
+            const std::size_t h2 = std::hash<std::string>{}(s.second);
             return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
         }
     };
     struct ArtworkEvidenceSource {
-        quint64 original = 0;
+        std::uint64_t original = 0;
         std::string digest;
-        QString ref;
+        std::string ref;
         bool declaredPublic = false;
     };
     struct ArtworkSignJob {
@@ -247,8 +248,8 @@ private:
         std::shared_ptr<const muzaiten::domain::CorePath> corePath;
         std::string expectedSha256Hex;
         std::string dedupKey;
-        quint64 epoch = 0;
-        quint64 generation = 0;
+        std::uint64_t epoch = 0;
+        std::uint64_t generation = 0;
         ArtworkSubject subject;
         std::shared_ptr<const ServiceRoutingTable> routing;
         bool declaredPublic = false;
@@ -267,7 +268,7 @@ private:
 
     struct PendingArtworkObservation {
         muzaiten::domain::AdmitArtworkObservation observation;
-        QString dedupKey;
+        std::string dedupKey;
         bool singleRetry = false;
         std::shared_ptr<const ArtworkSignJob> proof;
     };
@@ -276,60 +277,60 @@ private:
         bool resolved = false;
         muzaiten::artwork::ProbeResult warmHit;
         bool warmHitIsExtension = false;
-        QString fallbackLocalPath;
-        QString paletteHex;
-        QString placeholderHex;
-        QString contentId;
+        std::string fallbackLocalPath;
+        std::string paletteHex;
+        std::string placeholderHex;
+        std::string contentId;
     };
 
     struct DesiredArtworkEntry {
         ArtworkSyncItem item;
-        qint64 firstSeenMs = 0;
+        std::int64_t firstSeenMs = 0;
         bool admitted = false;
         bool completed = false;
         Flight flight;
-        qint64 demandUs = 0;
-        qint64 admissionUs = 0;
-        qint64 dispatchUs = 0;
+        std::int64_t demandUs = 0;
+        std::int64_t admissionUs = 0;
+        std::int64_t dispatchUs = 0;
         bool sameDemand(const ArtworkSyncItem &next) const;
     };
 
     struct ClientArtworkSyncState {
-        quint64 clientId = 0;
-        qint64 lastSyncAtMs = 0;
-        qint64 reportedIdleMs = 0;
-        QHash<QString, DesiredArtworkEntry> desired;
-        QHash<QString, QByteArray> localDirectories;
-        QStringList rank;
-        quint64 lastTurn = 0;
-        QVector<muzaiten::native::Json> readyQueue;
+        std::uint64_t clientId = 0;
+        std::int64_t lastSyncAtMs = 0;
+        std::int64_t reportedIdleMs = 0;
+        std::unordered_map<std::string, DesiredArtworkEntry> desired;
+        std::unordered_map<std::string, std::string> localDirectories;
+        std::vector<std::string> rank;
+        std::uint64_t lastTurn = 0;
+        std::vector<muzaiten::native::Json> readyQueue;
         bool readyQueueBackpressured = false;
     };
 
     struct ClientTelemetryRowState {
         int index = -1;
-        QString artKey;
-        QString mediaUri;
-        QString clientStatus;
-        QString clientFallbackKind;
+        std::string artKey;
+        std::string mediaUri;
+        std::string clientStatus;
+        std::string clientFallbackKind;
         bool retryFrozen = false;
         bool skippedEmptyRef = false;
     };
 
     struct ClientTelemetryState {
-        quint64 clientId = 0;
+        std::uint64_t clientId = 0;
         bool reporting = false;
-        QString view;
-        qint64 updatedMs = 0;
-        QVector<ClientTelemetryRowState> rows;
+        std::string view;
+        std::int64_t updatedMs = 0;
+        std::vector<ClientTelemetryRowState> rows;
     };
 
     struct CatalogueRouteState {
         struct PendingQuery {
-            quint64 serial = 0;
+            std::uint64_t serial = 0;
             ExtensionCatalogue::Query query;
-            QString accountPin;
-            QVector<IpcServer::Reply> replies;
+            std::string accountPin;
+            std::vector<IpcServer::Reply> replies;
             bool queued = false;
             bool detail() const { return std::holds_alternative<ExtensionCatalogue::Detail>(query); }
             void finish(const muzaiten::native::Json &result) {
@@ -337,39 +338,39 @@ private:
             }
         };
 
-        QString routeId;
-        quint64 clientId = 0;
-        QString extensionId;
-        QString destination;
-        quint64 nextSerial = 1;
-        quint64 initialSerial = 1;
+        std::string routeId;
+        std::uint64_t clientId = 0;
+        std::string extensionId;
+        std::string destination;
+        std::uint64_t nextSerial = 1;
+        std::uint64_t initialSerial = 1;
         bool initialConsumed = false;
         bool opening = true;
         std::optional<ExtensionCatalogue::Update> cachedInitialUpdate;
         std::optional<ExtensionCatalogue::Session> lastSession;
-        quint64 lastPageSerial = 0;
-        quint64 lastDetailSerial = 0;
+        std::uint64_t lastPageSerial = 0;
+        std::uint64_t lastDetailSerial = 0;
         Async::RequestId lastPageRequestId = 0;
         Async::RequestId lastDetailRequestId = 0;
         std::optional<ExtensionCatalogue::Result> lastPageResult;
         std::optional<ExtensionCatalogue::Result> lastDetailResult;
         ExtensionCatalogue::Query pageQuery;
         ExtensionCatalogue::Detail detailQuery{};
-        QString observedRevision;
-        QVector<PendingQuery> pending;
+        std::string observedRevision;
+        std::vector<PendingQuery> pending;
         struct CatalogueArtworkMeta {
-            QString subjectUri;
-            QString mediaItem;
-            QString subjectConnectionId;
+            std::string subjectUri;
+            std::string mediaItem;
+            std::string subjectConnectionId;
             bool subjectProvisional = false;
         };
-        QHash<QString, CatalogueArtworkMeta> pageArtworkMeta;
-        QHash<QString, CatalogueArtworkMeta> detailArtworkMeta;
+        std::unordered_map<std::string, CatalogueArtworkMeta> pageArtworkMeta;
+        std::unordered_map<std::string, CatalogueArtworkMeta> detailArtworkMeta;
         void rebuildArtworkMeta(bool detail);
         void supersede(bool detailOnly);
-        const ExtensionCatalogue::Artwork *artwork(const QString &handle, bool detail) const;
-        const ExtensionCatalogue::Item *artworkItem(const QString &handle, bool detail) const;
-        CatalogueArtworkMeta artworkMeta(const QString &handle, bool detail) const;
+        const ExtensionCatalogue::Artwork *artwork(const std::string &handle, bool detail) const;
+        const ExtensionCatalogue::Item *artworkItem(const std::string &handle, bool detail) const;
+        CatalogueArtworkMeta artworkMeta(const std::string &handle, bool detail) const;
     };
 
     LibraryReader *ensureLibraryReader();
@@ -377,57 +378,57 @@ private:
     void refreshSearchRanking();
     muzaiten::artwork::ArtworkStore *ensureArtworkStore();
 
-    QString searchIndexStateName() const;
+    std::string searchIndexStateName() const;
     void dispatchOrQueueSearch(PendingSearchRequest req);
     void executeSearchRequest(PendingSearchRequest req);
     void flushPendingSearchRequests();
 
-    muzaiten::native::Json buildArtworkMissReply(const QString &missStatus,
-                                                 bool isCurrentTrack, const QString &currentTrackIdentity);
+    muzaiten::native::Json buildArtworkMissReply(const std::string &missStatus,
+                                                 bool isCurrentTrack, const std::string &currentTrackIdentity);
     muzaiten::native::Json buildArtworkStoreReply(const muzaiten::artwork::ResolveResult &res,
-                                                  const QString &delivery,
-                                                  bool isCurrentTrack, const QString &currentTrackIdentity,
-                                                  QString *cacheKeyOut = nullptr,
-                                                  QString *pathOut = nullptr);
+                                                  const std::string &delivery,
+                                                  bool isCurrentTrack, const std::string &currentTrackIdentity,
+                                                  std::string *cacheKeyOut = nullptr,
+                                                  std::string *pathOut = nullptr);
     muzaiten::native::Json buildArtworkStatusJson(const muzaiten::artwork::StoreStatus &st) const;
-    bool localArtworkMissCurrent(const QString &key, const QString &directory, const QString &file) const;
-    void rememberLocalArtworkMiss(const QString &key);
-    void rememberExtensionArtworkMiss(const QString &key);
-    void publishArtworkUpdatedEvent(const QString &cacheKey, const QString &path, bool invalidated,
-                                    const QString &contentId = {}, int tier = 0);
+    bool localArtworkMissCurrent(const std::string &key, const std::string &directory, const std::string &file) const;
+    void rememberLocalArtworkMiss(const std::string &key);
+    void rememberExtensionArtworkMiss(const std::string &key);
+    void publishArtworkUpdatedEvent(const std::string &cacheKey, const std::string &path, bool invalidated,
+                                    const std::string &contentId = {}, int tier = 0);
     void resolveExtensionArtworkViaCatalogueOrHelper(PendingExtensionArtworkRequest req);
     bool refreshCatalogueArtwork(PendingExtensionArtworkRequest &req);
     void pumpQueuedCatalogueArtwork();
     void onCatalogueArtworkUpdated(ExtensionArtwork::RouteImage update);
-    void failCatalogueArtworkForRoute(const QString &routeId);
+    void failCatalogueArtworkForRoute(const std::string &routeId);
     Async::RequestId resolveExtensionArtworkViaHelper(PendingExtensionArtworkRequest req);
     void ingestExtensionArtworkBytes(PendingExtensionArtworkRequest req,
                                      std::vector<std::uint8_t> encodedBytes,
-                                     const QString &verifiedSha256Hex);
+                                     const std::string &verifiedSha256Hex);
     void trackLegacyArtworkDedupKey(const std::string &dedupKey);
     void releaseLegacyArtworkDedupKey(const std::string &dedupKey);
-    Version artworkVersion(const QString &extension, const QString &owner, const QString &subject,
-                           const QString &ref, const QString &sha, bool provisional, bool force);
-    QString artworkTransport(const QString &extension) const;
-    bool artworkConsumerCurrent(quint64 clientId, const ArtworkSyncItem &item) const;
+    Version artworkVersion(const std::string &extension, const std::string &owner, const std::string &subject,
+                           const std::string &ref, const std::string &sha, bool provisional, bool force);
+    std::string artworkTransport(const std::string &extension) const;
+    bool artworkConsumerCurrent(std::uint64_t clientId, const ArtworkSyncItem &item) const;
     bool checkArtworkRequest(PendingExtensionArtworkRequest &req);
-    void reconcileAllArtworkSyncQueues(const QVector<Flight> &droppedJobs);
+    void reconcileAllArtworkSyncQueues(const std::vector<Flight> &droppedJobs);
     void invalidateArtworkSync();
     void markArtworkDispatch(const Flight &flight);
     void pumpArtworkSyncAdmissions();
-    void admitArtworkSyncEntry(quint64 clientId, DesiredArtworkEntry &entry);
+    void admitArtworkSyncEntry(std::uint64_t clientId, DesiredArtworkEntry &entry);
     void onArtworkSyncJobCompleted(const Flight &flight, const muzaiten::native::Json &resultItem);
-    void enqueueArtworkReadyItem(quint64 clientId, muzaiten::native::Json item);
+    void enqueueArtworkReadyItem(std::uint64_t clientId, muzaiten::native::Json item);
     void flushArtworkReadyQueues();
     bool hasPendingOrActiveHighPriorityArtworkSync() const;
-    void syncArtworkSyncDwellTimer(qint64 delayMs);
-    void cleanupClientArtworkSync(quint64 clientId);
+    void syncArtworkSyncDwellTimer(std::int64_t delayMs);
+    void cleanupClientArtworkSync(std::uint64_t clientId);
     muzaiten::domain::CoreStore *ensureArtworkSyncCoreReader();
     void resetArtworkSyncCoreReader();
 
     CoreArtworkLookup resolveArtworkViaCore(muzaiten::domain::CoreStore *coreReader,
-                                            const QString &recordingId,
-                                            const QString &releaseId,
+                                            const std::string &recordingId,
+                                            const std::string &releaseId,
                                             bool preferRelease,
                                             int tier,
                                             bool allowNowPlaying1024,
@@ -435,26 +436,26 @@ private:
                                             bool allowLowerTierFallback = false);
     CoreArtworkLookup resolveArtworkViaCoreReadOnly(muzaiten::domain::CoreStore *coreReader,
                                                     const muzaiten::artwork::ArtworkStore *store,
-                                                    const QString &recordingId,
-                                                    const QString &releaseId,
+                                                    const std::string &recordingId,
+                                                    const std::string &releaseId,
                                                     bool preferRelease,
                                                     int tier,
                                                     bool allowNowPlaying1024,
                                                     bool allowLowerTierFallback = true) const;
     bool isLibraryScanActive() const;
-    quint64 retainArtworkOriginal(const PendingExtensionArtworkRequest &req, const std::vector<std::uint8_t> &bytes);
-    void acceptExtensionArtwork(const PendingExtensionArtworkRequest &req, const std::string &digest, quint64 original);
-    void reconcileExtensionArtwork(const QString &uri, const QString &owner, const std::string &digest);
+    std::uint64_t retainArtworkOriginal(const PendingExtensionArtworkRequest &req, const std::vector<std::uint8_t> &bytes);
+    void acceptExtensionArtwork(const PendingExtensionArtworkRequest &req, const std::string &digest, std::uint64_t original);
+    void reconcileExtensionArtwork(const std::string &uri, const std::string &owner, const std::string &digest);
     void recoverArtworkOriginal(const ArtworkSyncItem &item, const muzaiten::artwork::ProbeResult &probe);
-    void reconcileLocalArtwork(const QString &directory, const QString &path, const std::string &digest,
+    void reconcileLocalArtwork(const std::string &directory, const std::string &path, const std::string &digest,
                                int tier, const muzaiten::artwork::ResolveResult *source = nullptr);
     void resetArtworkEvidence();
     bool artworkProofCurrent(const PendingArtworkObservation &pending);
     void enqueuePostDeliveryArtworkSigning(ArtworkSignJob job);
     void artworkSignWorkerLoop(muzaiten::native::EventLoop *ownerLoop, muzaiten::native::AliveToken guard);
-    void releaseArtworkSignKey(const QString &dedupKey, bool markAccepted = false);
+    void releaseArtworkSignKey(const std::string &dedupKey, bool markAccepted = false);
     void onSignedArtworkObservationReady(muzaiten::domain::AdmitArtworkObservation obs,
-                                         QString dedupKey = {},
+                                         std::string dedupKey = {},
                                          std::shared_ptr<const ArtworkSignJob> proof = {});
     void maybeFlushSignedArtworkObservations();
     void flushSignedArtworkObservationsNow();
@@ -462,19 +463,19 @@ private:
 
     void onCatalogueUpdated(const ExtensionCatalogue::Update &update);
     muzaiten::native::Json requestCataloguePage(const muzaiten::native::Json &args, ExtensionCatalogue::Query query);
-    muzaiten::native::Json serializeCatalogueResult(const QString &routeId, quint64 serial,
+    muzaiten::native::Json serializeCatalogueResult(const std::string &routeId, std::uint64_t serial,
                                                     const ExtensionCatalogue::Result &res) const;
-    void onClientDisconnected(quint64 clientId);
-    void onClientOutboundDrained(quint64 clientId);
-    static bool pathOverlapsProfile(const QString &candidatePath, const AppPaths::Profile &profile);
+    void onClientDisconnected(std::uint64_t clientId);
+    void onClientOutboundDrained(std::uint64_t clientId);
+    static bool pathOverlapsProfile(const std::string &candidatePath, const AppPaths::Profile &profile);
     void closeAllCatalogueRoutes();
-    void cancelClientSignIns(quint64 clientId);
+    void cancelClientSignIns(std::uint64_t clientId);
     void cancelAllSignIns();
-    void pruneClosedCatalogueErrors(qint64 nowMs);
-    muzaiten::native::Json closedCatalogueRouteError(const QString &routeId);
+    void pruneClosedCatalogueErrors(std::int64_t nowMs);
+    muzaiten::native::Json closedCatalogueRouteError(const std::string &routeId);
     muzaiten::native::Json extensionVaultStatusJson() const;
 
-    void publishDomainEvent(const QString &domain, const QStringList &changedKeys,
+    void publishDomainEvent(const std::string &domain, const std::vector<std::string> &changedKeys,
                             const muzaiten::native::Json &extra = muzaiten::native::Json::object());
 
     // Command family handlers.
@@ -511,23 +512,23 @@ private:
     muzaiten::native::Json handleDebugTelemetryClientState(const muzaiten::native::Json &args);
     muzaiten::native::Json handleDebugTelemetryExplainArtwork(const muzaiten::native::Json &args);
 
-    muzaiten::native::Json handleQueuePlayNext(const muzaiten::native::Json &args, const QString &effectiveActor);
-    muzaiten::native::Json handleQueueDeduplicate(const QString &effectiveActor);
+    muzaiten::native::Json handleQueuePlayNext(const muzaiten::native::Json &args, const std::string &effectiveActor);
+    muzaiten::native::Json handleQueueDeduplicate(const std::string &effectiveActor);
     muzaiten::native::Json handleQueueCollapsePlayNext();
     muzaiten::native::Json handleQueueSetAutoplay(const muzaiten::native::Json &args);
     muzaiten::native::Json handleQueueSetAutoplaySource(const muzaiten::native::Json &args);
     muzaiten::native::Json handleQueuePlayConfig(const muzaiten::native::Json &args);
     muzaiten::native::Json handleQueueSetLiveMirror(const muzaiten::native::Json &args);
     muzaiten::native::Json handleQueueLoadMore(const muzaiten::native::Json &args);
-    muzaiten::native::Json handleQueuePlaylistDiff(const muzaiten::native::Json &args, const QString &actor = {}, bool edit = false);
-    muzaiten::native::Json handleObservedDiff(const muzaiten::native::Json &args, const QString &actor = {});
-    muzaiten::native::Json queueRemoteDestinations(const QVector<Track> &tracks) const;
+    muzaiten::native::Json handleQueuePlaylistDiff(const muzaiten::native::Json &args, const std::string &actor = {}, bool edit = false);
+    muzaiten::native::Json handleObservedDiff(const muzaiten::native::Json &args, const std::string &actor = {});
+    muzaiten::native::Json queueRemoteDestinations(const std::vector<Track> &tracks) const;
     muzaiten::native::Json writableRemoteDestinations() const;
     struct RemoteReview;
     std::shared_ptr<RemoteReview> m_remoteReview;
     std::weak_ptr<void> m_remoteRequest;
     muzaiten::native::Json handleQueuePlaylistRemote(const muzaiten::native::Json &args);
-    muzaiten::native::Json handleQueuePlaylistSync(const muzaiten::native::Json &args, const QString &effectiveActor);
+    muzaiten::native::Json handleQueuePlaylistSync(const muzaiten::native::Json &args, const std::string &effectiveActor);
     muzaiten::native::Json handleStopAfterStatus();
     muzaiten::native::Json handleStopAfterSet(const muzaiten::native::Json &args);
     muzaiten::native::Json handleShufflePercent(const muzaiten::native::Json &args);
@@ -542,22 +543,22 @@ private:
 
     bool shouldAutoObservePlaylist(const ExtensionCatalogue::Result &result,
                                    const muzaiten::native::Json &payload) const;
-    muzaiten::native::Json observeCatalogueResult(const muzaiten::native::Json &result, QString *errorOut = nullptr);
-    muzaiten::native::Json handleObservedPlaylists(const muzaiten::native::Json &args, const QString &actor);
+    muzaiten::native::Json observeCatalogueResult(const muzaiten::native::Json &result, std::string *errorOut = nullptr);
+    muzaiten::native::Json handleObservedPlaylists(const muzaiten::native::Json &args, const std::string &actor);
     muzaiten::native::Json handlePlaylistsList(const muzaiten::native::Json &args);
     muzaiten::native::Json handlePlaylistTracks(const muzaiten::native::Json &args);
     struct PlaylistTrackInput {
-        QString path;
-        QString extensionConnectionId;
-        QString recordingId;
-        QString listingId;
-        QString title;
-        QString artist;
-        QString album;
-        qint64 durationMs = 0;
-        QString catalogueRouteId;
-        quint64 catalogueSerial = 0;
-        std::optional<qsizetype> catalogueRow;
+        std::string path;
+        std::string extensionConnectionId;
+        std::string recordingId;
+        std::string listingId;
+        std::string title;
+        std::string artist;
+        std::string album;
+        std::int64_t durationMs = 0;
+        std::string catalogueRouteId;
+        std::uint64_t catalogueSerial = 0;
+        std::optional<std::size_t> catalogueRow;
         bool hasCatalogueCoords = false;
         bool catalogueDetail = false;
         bool isExtension = false;
@@ -566,46 +567,46 @@ private:
         Track track;
         std::optional<ExtensionCatalogue::ObservationSelection> catalogueSelection;
     };
-    static bool parsePlaylistAddInputs(const muzaiten::native::Json &args, QVector<PlaylistTrackInput> &out, QString &errorOut);
+    static bool parsePlaylistAddInputs(const muzaiten::native::Json &args, std::vector<PlaylistTrackInput> &out, std::string &errorOut);
     ResolvedPlaylistExtensionCandidate buildExtensionPlaylistCandidate(const PlaylistTrackInput &input) const;
-    void resolveCorePlaylistInputs(QVector<PlaylistTrackInput> inputs,
-        std::function<void(QVector<Track>, std::optional<std::uint64_t>, bool admittedExtension)> done,
+    void resolveCorePlaylistInputs(std::vector<PlaylistTrackInput> inputs,
+        std::function<void(std::vector<Track>, std::optional<std::uint64_t>, bool admittedExtension)> done,
         std::function<void(muzaiten::native::Json)> reject);
-    bool resolveLegacyPlaylistInputs(const QVector<PlaylistTrackInput> &inputs, bool strictLocalFiles,
-        QVector<Track> &out, QString &errorOut) const;
+    bool resolveLegacyPlaylistInputs(const std::vector<PlaylistTrackInput> &inputs, bool strictLocalFiles,
+        std::vector<Track> &out, std::string &errorOut) const;
     muzaiten::native::Json enrichObservedAddArgs(const muzaiten::native::Json &args) const;
 
     void readPlaylistAlbums(const muzaiten::native::Json &args, bool create,
-        std::function<void(const QVector<Track> &, std::optional<std::uint64_t>)> apply,
+        std::function<void(const std::vector<Track> &, std::optional<std::uint64_t>)> apply,
         IpcServer::Reply reject);
     muzaiten::native::Json handlePlaylistCreate(const muzaiten::native::Json &args);
     muzaiten::native::Json handlePlaylistRename(const muzaiten::native::Json &args);
     muzaiten::native::Json handlePlaylistDelete(const muzaiten::native::Json &args);
-    muzaiten::native::Json handlePlaylistEdit(const QString &command, const muzaiten::native::Json &args, const QString &actor);
-    muzaiten::native::Json handlePlaylistPlayOrEnqueue(const muzaiten::native::Json &args, bool play, const QString &effectiveActor);
+    muzaiten::native::Json handlePlaylistEdit(const std::string &command, const muzaiten::native::Json &args, const std::string &actor);
+    muzaiten::native::Json handlePlaylistPlayOrEnqueue(const muzaiten::native::Json &args, bool play, const std::string &effectiveActor);
     muzaiten::native::Json handlePlaylistImportFile(const muzaiten::native::Json &args);
 
     struct PlaylistImportPreview {
-        QString token;
-        QString name;
-        QString comment;
+        std::string token;
+        std::string name;
+        std::string comment;
         bool exactOnly = false;
-        QVector<PlaylistItem> items;
+        std::vector<PlaylistItem> items;
         muzaiten::native::Json rows = muzaiten::native::Json::array();
     };
     struct PlaylistUndoState {
         Playlist playlist;
-        QVector<PlaylistItem> items;
+        std::vector<PlaylistItem> items;
     };
     struct PlaylistUndoEntry {
         PlaylistUndoState before, after;
     };
     struct PlaylistUndoHistory {
-        QVector<PlaylistUndoEntry> undo, redo;
+        std::vector<PlaylistUndoEntry> undo, redo;
     };
-    QHash<quint64, PlaylistImportPreview> m_playlistImportPreviews;
-    QHash<QPair<QString, QString>, PlaylistUndoHistory> m_playlistHistory;
-    QSet<QString> m_playlistEditsPending;
+    std::unordered_map<std::uint64_t, PlaylistImportPreview> m_playlistImportPreviews;
+    std::map<std::pair<std::string, std::string>, PlaylistUndoHistory> m_playlistHistory;
+    std::unordered_set<std::string> m_playlistEditsPending;
     void commitPlaylistImport(PlaylistImportPreview preview, const muzaiten::native::Json &overrides, IpcServer::Reply reply);
     muzaiten::native::Json handleQueueSnapshotsList();
     muzaiten::native::Json handleQueueSnapshotTracks(const muzaiten::native::Json &args);
@@ -619,7 +620,7 @@ private:
 
     muzaiten::native::Json handleHistoryList(const muzaiten::native::Json &args);
     muzaiten::native::Json handleHistoryStats();
-    void uploadScrobbleBacklog(const QStringList &ids);
+    void uploadScrobbleBacklog(const std::vector<std::string> &ids);
     muzaiten::native::Json handleHistoryScrobbleSelected(const muzaiten::native::Json &args);
     muzaiten::native::Json handleHistoryForgetBehavior(const muzaiten::native::Json &args);
     muzaiten::native::Json handleScrobblersStatus();
@@ -674,7 +675,7 @@ private:
 
     const Track *navigationTrack(const muzaiten::native::Json &args) const;
     muzaiten::native::Json handleTrackEntityDetail(const muzaiten::native::Json &args);
-    muzaiten::native::Json handleExtensionRadioStart(const muzaiten::native::Json &args, const QString &actor);
+    muzaiten::native::Json handleExtensionRadioStart(const muzaiten::native::Json &args, const std::string &actor);
     muzaiten::native::Json handleRadioStatus();
     muzaiten::native::Json handleRadioToggle(const muzaiten::native::Json &args);
     muzaiten::native::Json handleRadioRefresh(const muzaiten::native::Json &args);
@@ -692,9 +693,9 @@ private:
     muzaiten::native::Json handleGenreCurationStatus();
     muzaiten::native::Json handleGenreCurationSet(const muzaiten::native::Json &args);
 
-    QString m_mpdNotice;
-    QString m_semanticModelNotice;
-    quint64 m_semanticStatusSerial = 0;
+    std::string m_mpdNotice;
+    std::string m_semanticModelNotice;
+    std::uint64_t m_semanticStatusSerial = 0;
     muzaiten::native::Json handleSemanticProvider(const muzaiten::native::Json &args, bool download);
     muzaiten::native::Json handleAnalysisSemanticConfig(const muzaiten::native::Json &args);
     muzaiten::native::Json handleAnalysisStatus();
@@ -714,17 +715,17 @@ private:
     muzaiten::native::Json backfillStatusJson() const;
     muzaiten::native::Json stopAfterStatusJson() const;
     muzaiten::native::Json rankingConfigJson() const;
-    muzaiten::native::Json audioProfileJson(const QVector<AudioDeviceControl::DeviceState> &directDevices) const;
+    muzaiten::native::Json audioProfileJson(const std::vector<AudioDeviceControl::DeviceState> &directDevices) const;
     muzaiten::native::Json serializeScrobbleDestination(const ScrobbleDestination &d, int queuedCount, int sentCount,
                                                         bool offline) const;
-    QString scrobbleDestinationKind(const ScrobbleDestination &d) const;
-    QString scrobbleDestinationUsername(const ScrobbleDestination &d) const;
+    std::string scrobbleDestinationKind(const ScrobbleDestination &d) const;
+    std::string scrobbleDestinationUsername(const ScrobbleDestination &d) const;
     muzaiten::native::Json collectExclusionsJson() const;
     void replyWithLibraryRoots(IpcServer::Reply reply);
     void replyWithGenreCurationStatus(IpcServer::Reply reply);
-    void replyWithCheckpointsList(const QString &folderOverride, IpcServer::Reply reply);
+    void replyWithCheckpointsList(const std::string &folderOverride, IpcServer::Reply reply);
     muzaiten::native::Json serializeTrack(const Track &track, int index = -1) const;
-    bool parseTracksOrPathsArg(const muzaiten::native::Json &args, QVector<Track> &out, QString &errOut) const;
+    bool parseTracksOrPathsArg(const muzaiten::native::Json &args, std::vector<Track> &out, std::string &errOut) const;
 
     AppCore &m_core;
     muzaiten::native::EventLoop *m_loop = nullptr;
@@ -743,13 +744,13 @@ private:
 
     // Headless LibraryReader (lazy).
     std::unique_ptr<LibraryReader> m_libraryReader;
-    quint64 m_libraryRevision = 1;
-    quint64 m_playlistsRevision = 1;
+    std::uint64_t m_libraryRevision = 1;
+    std::uint64_t m_playlistsRevision = 1;
     muzaiten::native::NativeTimer m_libraryChangedTimer;
     muzaiten::native::NativeTimer m_idleMemoryTrimTimer;
     bool m_libraryChangedPending = false;
     bool m_deferredSearchRebuildAfterScan = false;
-    QHash<QPair<quint64, int>, LibraryReadSlot> m_libraryReadSlots;
+    std::map<std::pair<std::uint64_t, int>, LibraryReadSlot> m_libraryReadSlots;
 
     // Resident SearchWorker (lazy).
     struct SearchRunner {
@@ -762,50 +763,50 @@ private:
     Search::SearchWorker *m_searchWorker = nullptr;
     SearchIndexState m_searchState = SearchIndexState::Cold;
     int m_indexedTracks = 0;
-    QString m_searchLastError;
-    quint64 m_nextSearchQueryId = 1;
-    QVector<PendingSearchRequest> m_pendingSearchQueries;
+    std::string m_searchLastError;
+    std::uint64_t m_nextSearchQueryId = 1;
+    std::vector<PendingSearchRequest> m_pendingSearchQueries;
 
     // Pure Qt-free C++20 ArtworkStore (lazy).
     void deliverLocalArtworkChanges();
     void removeLocalArtworkWatch();
     std::unique_ptr<muzaiten::artwork::ArtworkStore> m_artworkStore;
     int m_localArtworkFd = -1;
-    quint64 m_artworkGeneration = 1;
-    quint64 m_nextArtworkToken = 1;
-    quint64 m_artworkTurn = 0;
+    std::uint64_t m_artworkGeneration = 1;
+    std::uint64_t m_nextArtworkToken = 1;
+    std::uint64_t m_artworkTurn = 0;
     bool m_pumpingArtwork = false;
-    QHash<QStringList, std::weak_ptr<ArtworkVersion>> m_artworkVersions;
-    QHash<quint64, PendingExtensionArtworkRequest> m_activeCatalogueArtwork;
-    QVector<PendingExtensionArtworkRequest> m_queuedCatalogueArtwork;
-    QString m_currentArtworkTrackIdentity;
-    QString m_currentArtworkKey;
-    QString m_currentArtworkPath;
-    QSet<QString> m_localArtworkMisses;
-    QSet<QString> m_extensionArtworkMisses;
-    QHash<QString, int> m_legacyArtworkDedupCounts;
-    QHash<quint64, ClientArtworkSyncState> m_artworkSyncClients;
+    std::map<std::vector<std::string>, std::weak_ptr<ArtworkVersion>> m_artworkVersions;
+    std::unordered_map<std::uint64_t, PendingExtensionArtworkRequest> m_activeCatalogueArtwork;
+    std::vector<PendingExtensionArtworkRequest> m_queuedCatalogueArtwork;
+    std::string m_currentArtworkTrackIdentity;
+    std::string m_currentArtworkKey;
+    std::string m_currentArtworkPath;
+    std::unordered_set<std::string> m_localArtworkMisses;
+    std::unordered_set<std::string> m_extensionArtworkMisses;
+    std::unordered_map<std::string, int> m_legacyArtworkDedupCounts;
+    std::unordered_map<std::uint64_t, ClientArtworkSyncState> m_artworkSyncClients;
     muzaiten::runtime::ArtworkTelemetry m_telemetry;
-    QHash<quint64, ClientTelemetryState> m_clientTelemetryStates;
+    std::unordered_map<std::uint64_t, ClientTelemetryState> m_clientTelemetryStates;
     muzaiten::native::NativeTimer m_artworkSyncDwellTimer;
     muzaiten::native::NativeTimer m_artworkReadyCoalesceTimer;
     bool m_flushingArtworkReadyQueues = false;
     std::optional<muzaiten::domain::CoreStore> m_artworkSyncCoreReader;
-    QString m_artworkSyncCoreFilePath;
+    std::string m_artworkSyncCoreFilePath;
     std::string m_artworkSyncCoreGeneration;
 
     // Bounded low-priority post-delivery artwork signing & batched Core crystallization.
     static constexpr std::size_t kMaxArtworkSignQueue = 256;
     static constexpr std::size_t kMaxArtworkSignBytes = 32 * 1024 * 1024;
     std::size_t m_artworkSignQueuedBytes = 0;
-    quint64 m_artworkEvidenceEpoch = 1;
-    quint64 m_nextArtworkOriginal = 0;
-    muzaiten::native::LruCache<quint64, std::vector<std::uint8_t>> m_artworkOriginals{kMaxArtworkSignBytes};
+    std::uint64_t m_artworkEvidenceEpoch = 1;
+    std::uint64_t m_nextArtworkOriginal = 0;
+    muzaiten::native::LruCache<std::uint64_t, std::vector<std::uint8_t>> m_artworkOriginals{kMaxArtworkSignBytes};
     muzaiten::native::LruCache<ArtworkSubject, ArtworkEvidenceSource, ArtworkSubjectHash> m_artworkEvidenceSources{1024};
     muzaiten::native::LruCache<ArtworkSubject, std::string, ArtworkSubjectHash> m_originalRecoveryAttempts{512};
-    muzaiten::native::LruCache<QString, qint64> m_deferredArtworkSigns{1024};
-    muzaiten::native::LruCache<QString, ArtworkSignJob> m_localArtworkSources{1024};
-    QSet<QString> m_localArtworkEvidenceLookups;
+    muzaiten::native::LruCache<std::string, std::int64_t> m_deferredArtworkSigns{1024};
+    muzaiten::native::LruCache<std::string, ArtworkSignJob> m_localArtworkSources{1024};
+    std::unordered_set<std::string> m_localArtworkEvidenceLookups;
     static constexpr int kArtworkObservationFlushDelayMs = 250;
     static constexpr std::size_t kArtworkObservationImmediateThreshold = 32;
     mutable std::mutex m_artworkSignMutex;
@@ -814,8 +815,8 @@ private:
     bool m_artworkSignStopping = false;
     std::thread m_artworkSignWorker;
     std::shared_ptr<muzaiten::artwork::ArtworkSignerClient> m_artworkSigner;
-    QSet<QString> m_inFlightArtworkSignKeys;
-    QSet<QString> m_submittedArtworkSignKeys;
+    std::unordered_set<std::string> m_inFlightArtworkSignKeys;
+    std::unordered_set<std::string> m_submittedArtworkSignKeys;
     std::deque<PendingArtworkObservation> m_pendingArtworkObservations;
     muzaiten::native::NativeTimer m_artworkObservationFlushTimer;
     bool m_artworkObservationSubmitInFlight = false;
@@ -828,38 +829,38 @@ private:
 
     // Last published playback timebase/duration for deduplicating playback deltas.
     std::optional<muzaiten::TimebaseSnapshot> m_lastPublishedTimebase;
-    qint64 m_lastPublishedDurationMs = -1;
+    std::int64_t m_lastPublishedDurationMs = -1;
 
     // Per-client open extension catalogue routes.
     struct ClosedCatalogueRouteError {
         Async::Error error;
-        qint64 closedAtMs = 0;
+        std::int64_t closedAtMs = 0;
     };
-    QHash<QString, CatalogueRouteState> m_catalogueRoutes;
-    QString m_openingCatalogueRoute;
+    std::unordered_map<std::string, CatalogueRouteState> m_catalogueRoutes;
+    std::string m_openingCatalogueRoute;
     std::optional<Async::Error> m_openingCatalogueError;
-    QHash<QString, ClosedCatalogueRouteError> m_closedCatalogueErrors;
+    std::unordered_map<std::string, ClosedCatalogueRouteError> m_closedCatalogueErrors;
 
     // Per-client extension sign-in owners keyed by (clientId, extensionId).
-    QHash<QPair<quint64, QString>, QString> m_clientSignInOwners;
+    std::map<std::pair<std::uint64_t, std::string>, std::string> m_clientSignInOwners;
 
     // Scrobbler runtime error/test tracking (non-secret status strings only).
-    QHash<QString, QString> m_scrobbleLastErrors;
-    QHash<QString, QString> m_scrobbleHealth;
-    QHash<QString, QString> m_scrobbleLastTestStatus;
-    quint64 m_nextScrobbleTestId = 1;
+    std::unordered_map<std::string, std::string> m_scrobbleLastErrors;
+    std::unordered_map<std::string, std::string> m_scrobbleHealth;
+    std::unordered_map<std::string, std::string> m_scrobbleLastTestStatus;
+    std::uint64_t m_nextScrobbleTestId = 1;
     std::function<void()> m_supersedeLastFmAuth;
 
     // Semantic label for the active stop-after mode ("off", "current", "count",
     // "album", "end", "minutes").
-    QString m_stopAfterModeLabel = QStringLiteral("off");
+    std::string m_stopAfterModeLabel = "off";
 
     // Monotonic notice sequence and playback-failure deduplication state.
-    quint64 m_nextNoticeId = 0;
-    QString m_lastPublishedStallReason;
-    QString m_lastPublishedStalledOccurrence;
-    QString m_lastPublishedFailedInstanceId;
-    QString m_lastPublishedFailedMessage;
+    std::uint64_t m_nextNoticeId = 0;
+    std::string m_lastPublishedStallReason;
+    std::string m_lastPublishedStalledOccurrence;
+    std::string m_lastPublishedFailedInstanceId;
+    std::string m_lastPublishedFailedMessage;
     muzaiten::native::ScopedConnection m_ipcDisconnectedConn;
     muzaiten::native::ScopedConnection m_ipcOutboundDrainedConn;
     std::vector<muzaiten::native::ScopedConnection> m_nativeConns;

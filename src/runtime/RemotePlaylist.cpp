@@ -1,40 +1,95 @@
 #include "runtime/RemotePlaylist.h"
-#include "runtime/JsonQt.h"
 
-#include <QHash>
-#include <QSet>
+#include "native/Json.h"
+#include "native/Utf8.h"
+
 #include <algorithm>
+#include <cstddef>
+#include <format>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 
 namespace RemotePlaylist {
-using namespace Qt::StringLiterals;
 using muzaiten::native::Json;
-namespace jsonqt = muzaiten::jsonqt;
+namespace nj = muzaiten::native;
 
-static Row rowOf(const ExtensionPlaylistItem &entry)
+namespace {
+
+Row rowOf(const ExtensionPlaylistItem &entry)
 {
-    return {entry.item, entry.occurrenceKey, QString::fromStdString(entry.track.title), entry.addedAtMs};
+    return {entry.item, entry.occurrenceKey, entry.track.title, entry.addedAtMs};
 }
 
-Json editableTargets(const ExtensionPlaylistList &list, const QString &only)
+bool offersManual(const ExtensionPlaylistDetail &before)
+{
+    return before.ordering != "manual"
+        && std::ranges::find(before.availableOrderings, std::string_view("manual")) != before.availableOrderings.end();
+}
+
+bool editable(const ExtensionPlaylistDetail &before)
+{
+    return complete(before) && before.editable
+        && (before.ordering == "newest-first" || before.ordering == "manual"
+            || before.ordering == "oldest-first" || before.ordering == "top-voted");
+}
+
+Plan refuse(std::string error)
+{
+    Plan invalid;
+    invalid.error = std::move(error);
+    return invalid;
+}
+
+std::string joinStrings(const std::vector<std::string> &parts, std::string_view sep)
+{
+    std::string out;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        if (i > 0) out += sep;
+        out += parts[i];
+    }
+    return out;
+}
+
+std::vector<Row> concatRows(const std::vector<Row> &a, const std::vector<Row> &b)
+{
+    std::vector<Row> out;
+    out.reserve(a.size() + b.size());
+    out.insert(out.end(), a.begin(), a.end());
+    out.insert(out.end(), b.begin(), b.end());
+    return out;
+}
+
+void moveRow(std::vector<Row> &vec, std::size_t from, std::size_t to)
+{
+    if (from == to) return;
+    Row item = std::move(vec[from]);
+    vec.erase(vec.begin() + static_cast<std::ptrdiff_t>(from));
+    vec.insert(vec.begin() + static_cast<std::ptrdiff_t>(to), std::move(item));
+}
+
+} // namespace
+
+Json editableTargets(const ExtensionPlaylistList &list, const std::string &only)
 {
     Json result = Json::array();
     for (const auto &row : list.playlists) {
-        if (row.editable && (only.isEmpty() || only == row.id))
-            result.push_back(Json{{"id", jsonqt::jstr(row.id)}, {"title", jsonqt::jstr(row.title)}, {"track_count", row.itemCount}});
+        if (row.editable && (only.empty() || only == row.id))
+            result.push_back(Json{{"id", row.id}, {"title", row.title}, {"track_count", row.itemCount}});
     }
     return result;
 }
 
 bool complete(const ExtensionPlaylistDetail &detail)
 {
-    if (!detail.complete || detail.collectionKind != u"finite" || !detail.nextCursor.isEmpty()
-        || detail.playlistId.isEmpty() || detail.revision.isEmpty() || detail.title.isEmpty()
-        || (detail.totalCount >= 0 && detail.totalCount != detail.items.size())) return false;
-    QSet<QString> keys;
+    if (!detail.complete || detail.collectionKind != "finite" || !detail.nextCursor.empty()
+        || detail.playlistId.empty() || detail.revision.empty() || detail.title.empty()
+        || (detail.totalCount >= 0 && static_cast<std::size_t>(detail.totalCount) != detail.items.size())) return false;
+    std::unordered_set<std::string> keys;
     for (const auto &entry : detail.items) {
         const auto &key = entry.occurrenceKey;
-        if (entry.item.trimmed().isEmpty() || key.trimmed().isEmpty() || keys.contains(key)
-            || key.startsWith(u"synthetic:"_s)) return false;
+        if (nj::trimUnicode(entry.item).empty() || nj::trimUnicode(key).empty() || keys.contains(key)
+            || key.starts_with("synthetic:")) return false;
         keys.insert(key);
     }
     return true;
@@ -49,312 +104,304 @@ bool sameSnapshot(const ExtensionPlaylistDetail &before, const ExtensionPlaylist
         && std::ranges::equal(before.items, fresh.items, {}, rowOf, rowOf);
 }
 
-bool Plan::switchOnly() const { return mode == u"switch-manual"; }
+bool Plan::switchOnly() const { return mode == "switch-manual"; }
 
-bool Plan::isCreate() const { return mode == u"create"; }
+bool Plan::isCreate() const { return mode == "create"; }
 
 bool Plan::confirmed(const Json &args) const
 {
-    return error.isEmpty() && !ops.isEmpty() && jsonqt::boolField(args, "confirmed", false)
-        && (!readded || jsonqt::boolField(args, "confirm_readd", false));
-}
-
-static bool offersManual(const ExtensionPlaylistDetail &before)
-{
-    return before.ordering != u"manual" && before.availableOrderings.contains(u"manual"_s);
+    return error.empty() && !ops.empty() && nj::getBool(args, "confirmed", false)
+        && (!readded || nj::getBool(args, "confirm_readd", false));
 }
 
 Json Plan::createPreview(int skipped) const
 {
-    QString summary;
-    if (added == 0) summary = u"Create an empty playlist \"%1\" on the service."_s.arg(newTitle);
-    else if (added == 1) summary = u"Create playlist \"%1\" with 1 track on the service."_s.arg(newTitle);
-    else summary = u"Create playlist \"%1\" with %2 tracks on the service."_s.arg(newTitle).arg(added);
-    QString warning;
-    if (skipped == 1) warning = u"1 track is local or from another account and will be skipped."_s;
-    else if (skipped > 1) warning = u"%1 tracks are local or from another account and will be skipped."_s.arg(skipped);
+    std::string summary;
+    if (added == 0) summary = std::format("Create an empty playlist \"{}\" on the service.", newTitle);
+    else if (added == 1) summary = std::format("Create playlist \"{}\" with 1 track on the service.", newTitle);
+    else summary = std::format("Create playlist \"{}\" with {} tracks on the service.", newTitle, added);
+    std::string warning;
+    if (skipped == 1) warning = "1 track is local or from another account and will be skipped.";
+    else if (skipped > 1) warning = std::format("{} tracks are local or from another account and will be skipped.", skipped);
     Json items = Json::array();
     for (const auto &row : expected) {
-        items.push_back(Json{{"item", jsonqt::jstr(row.item)}, {"title", jsonqt::jstr(row.title.isEmpty() ? row.item : row.title)}});
+        items.push_back(Json{{"item", row.item}, {"title", row.title.empty() ? row.item : row.title}});
     }
-    return Json{{"create", true}, {"remote_playlist", ""}, {"title", jsonqt::jstr(newTitle)},
-            {"new_title", jsonqt::jstr(newTitle)}, {"description", jsonqt::jstr(description)},
+    return Json{{"create", true}, {"remote_playlist", ""}, {"title", newTitle},
+            {"new_title", newTitle}, {"description", description},
             {"remote_revision", ""}, {"ordering", ""}, {"mode", "create"},
             {"added", added}, {"add_count", added}, {"moved", 0}, {"readded", 0},
             {"removed", 0}, {"skipped", skipped}, {"skipped_count", skipped},
-            {"items", std::move(items)}, {"can_commit", !ops.isEmpty() && error.isEmpty()},
+            {"items", std::move(items)}, {"can_commit", !ops.empty() && error.empty()},
             {"can_sync", false}, {"can_readd", false}, {"can_switch_manual", false},
-            {"can_manual", false}, {"summary", jsonqt::jstr(summary)}, {"warning", jsonqt::jstr(warning)},
+            {"can_manual", false}, {"summary", summary}, {"warning", warning},
             {"affected", Json::array()}, {"confirmation_required", false}};
 }
 
 Json Plan::preview(const ExtensionPlaylistDetail &before) const
 {
     if (isCreate()) return createPreview();
-    QString summary;
-    QString warning;
-    if (mode == u"selected") {
-        if (removed == 1) summary = u"Remove one selected entry from the service."_s;
-        else if (removed) summary = u"Remove %1 selected entries from the service."_s.arg(removed);
-        if (!newTitle.isEmpty()) {
-            if (!summary.isEmpty()) summary += u' ';
-            summary += u"Rename the playlist to \"%1\"."_s.arg(newTitle);
+    std::string summary;
+    std::string warning;
+    if (mode == "selected") {
+        if (removed == 1) summary = "Remove one selected entry from the service.";
+        else if (removed) summary = std::format("Remove {} selected entries from the service.", removed);
+        if (!newTitle.empty()) {
+            if (!summary.empty()) summary += ' ';
+            summary += std::format("Rename the playlist to \"{}\".", newTitle);
         }
         if (removed)
-            warning = u"A local copy preserves the original list. It cannot restore service entry dates or metadata."_s;
-    } else if (mode == u"sync") {
-        QStringList parts;
-        if (added == 1) parts.append(u"add 1 track"_s);
-        else if (added > 1) parts.append(u"add %1 tracks"_s.arg(added));
-        if (removed == 1) parts.append(u"remove 1 track"_s);
-        else if (removed > 1) parts.append(u"remove %1 tracks"_s.arg(removed));
-        if (moved == 1) parts.append(u"move 1 track"_s);
-        else if (moved > 1) parts.append(u"move %1 tracks"_s.arg(moved));
-        if (!newTitle.isEmpty()) parts.append(u"rename to \"%1\""_s.arg(newTitle));
-        if (parts.isEmpty()) {
+            warning = "A local copy preserves the original list. It cannot restore service entry dates or metadata.";
+    } else if (mode == "sync") {
+        std::vector<std::string> parts;
+        if (added == 1) parts.emplace_back("add 1 track");
+        else if (added > 1) parts.push_back(std::format("add {} tracks", added));
+        if (removed == 1) parts.emplace_back("remove 1 track");
+        else if (removed > 1) parts.push_back(std::format("remove {} tracks", removed));
+        if (moved == 1) parts.emplace_back("move 1 track");
+        else if (moved > 1) parts.push_back(std::format("move {} tracks", moved));
+        if (!newTitle.empty()) parts.push_back(std::format("rename to \"{}\"", newTitle));
+        if (parts.empty()) {
             summary = partialSource
-                ? u"No additions or rename to send. Removals require a complete local read."_s
-                : before.ordering == u"top-voted"
-                ? u"Vote order cannot predict the position of additions. Review a separate switch to Manual if available."_s
-                : u"Playlist is already in sync with the service."_s;
+                ? "No additions or rename to send. Removals require a complete local read."
+                : before.ordering == "top-voted"
+                ? "Vote order cannot predict the position of additions. Review a separate switch to Manual if available."
+                : "Playlist is already in sync with the service.";
         } else {
-            summary = u"Sync changes: %1."_s.arg(parts.join(u", "_s));
+            summary = std::format("Sync changes: {}.", joinStrings(parts, ", "));
         }
-        QStringList warnings;
+        std::vector<std::string> warnings;
         if (removed)
-            warnings.append(u"A local copy preserves the original list. It cannot restore service entry dates or metadata."_s);
+            warnings.emplace_back("A local copy preserves the original list. It cannot restore service entry dates or metadata.");
         if (partialSource)
-            warnings.append(u"Partial local read: removals are skipped until the full playlist is loaded."_s);
-        warning = warnings.join(u' ');
+            warnings.emplace_back("Partial local read: removals are skipped until the full playlist is loaded.");
+        warning = joinStrings(warnings, " ");
     } else if (switchOnly()) {
-        summary = u"Switch to Manual only. Review the revealed order before making further edits."_s;
-    } else if (mode == u"manual") {
-        summary = u"Move %1 existing entries in Manual order."_s.arg(moved);
-    } else if (mode == u"add" && before.ordering == u"top-voted") {
-        summary = u"Vote order cannot predict the position of additions. Review a separate switch to Manual if available."_s;
-    } else if (mode == u"readd") {
-        summary = u"Rebuild the newest entries. Add %1 new and re-add %2 existing tracks."_s.arg(added).arg(readded);
+        summary = "Switch to Manual only. Review the revealed order before making further edits.";
+    } else if (mode == "manual") {
+        summary = std::format("Move {} existing entries in Manual order.", moved);
+    } else if (mode == "add" && before.ordering == "top-voted") {
+        summary = "Vote order cannot predict the position of additions. Review a separate switch to Manual if available.";
+    } else if (mode == "readd") {
+        summary = std::format("Rebuild the newest entries. Add {} new and re-add {} existing tracks.", added, readded);
         if (readded)
-            warning = u"Removing and re-adding these tracks resets their upstream addition dates and may lose entry metadata. "
-                      "A local snapshot preserves the original list but cannot restore service dates, keys or metadata."_s;
+            warning = "Removing and re-adding these tracks resets their upstream addition dates and may lose entry metadata. "
+                      "A local snapshot preserves the original list but cannot restore service dates, keys or metadata.";
     } else {
-        summary = u"Add %1 missing tracks only. Keep existing entries and %2 ordering."_s.arg(added).arg(before.ordering);
+        summary = std::format("Add {} missing tracks only. Keep existing entries and {} ordering.", added, before.ordering);
         if (partialSource)
-            warning = u"Partial local read: removals require a complete local read."_s;
+            warning = "Partial local read: removals require a complete local read.";
     }
-    return Json{{"remote_playlist", jsonqt::jstr(before.playlistId)}, {"title", jsonqt::jstr(before.title)},
-            {"remote_revision", jsonqt::jstr(before.revision)}, {"ordering", jsonqt::jstr(before.ordering)},
-            {"mode", jsonqt::jstr(mode)},
+    return Json{{"remote_playlist", before.playlistId}, {"title", before.title},
+            {"remote_revision", before.revision}, {"ordering", before.ordering},
+            {"mode", mode},
             {"added", added}, {"moved", moved}, {"readded", readded},
-            {"removed", removed}, {"new_title", jsonqt::jstr(newTitle)}, {"partial_source", partialSource},
-            {"can_commit", !ops.isEmpty() && error.isEmpty()}, {"can_sync", true},
-            {"can_readd", before.ordering == u"newest-first"},
-            {"can_switch_manual", offersManual(before)}, {"can_manual", before.ordering == u"manual"},
-            {"summary", jsonqt::jstr(summary)}, {"warning", jsonqt::jstr(warning)}, {"affected", affected},
+            {"removed", removed}, {"new_title", newTitle}, {"partial_source", partialSource},
+            {"can_commit", !ops.empty() && error.empty()}, {"can_sync", true},
+            {"can_readd", before.ordering == "newest-first"},
+            {"can_switch_manual", offersManual(before)}, {"can_manual", before.ordering == "manual"},
+            {"summary", summary}, {"warning", warning}, {"affected", affected},
             {"confirmation_required", readded > 0}};
-}
-
-static bool editable(const ExtensionPlaylistDetail &before)
-{
-    return complete(before) && before.editable && (before.ordering == u"newest-first" || before.ordering == u"manual"
-        || before.ordering == u"oldest-first" || before.ordering == u"top-voted");
-}
-
-static Plan refuse(const QString &error)
-{
-    Plan invalid;
-    invalid.error = error;
-    return invalid;
 }
 
 Plan planSelected(const ExtensionPlaylistDetail &before, const Json &basis,
                   const Json &projection, const Json &hunkIds)
 {
-    const auto mismatch = u"The complete saved playlist must match the service. Refresh and review again."_s;
-    const auto invalid = u"Choose exact removals or a rename. Review additions and moves separately."_s;
-    const Json *itemsPtr = jsonqt::findField(basis, "items");
-    const Json *total = jsonqt::findField(basis, "total_count");
-    if (!editable(before) || !jsonqt::boolField(basis, "complete", false) || jsonqt::boolField(basis, "independent", false)
-        || jsonqt::qstr(basis, "collection_kind") != u"finite"_s || jsonqt::qstr(basis, "key") != before.playlistId
-        || jsonqt::qstr(basis, "title") != before.title || jsonqt::qstr(basis, "ordering") != before.ordering
-        || (jsonqt::hasField(basis, "provider_revision") && jsonqt::qstr(basis, "provider_revision") != before.revision)
-        || !itemsPtr || !itemsPtr->is_array() || static_cast<qsizetype>(itemsPtr->size()) != before.items.size()
-        || jsonqt::int64Field(basis, "count", -1) != static_cast<qint64>(itemsPtr->size())
-        || (total && !total->is_null() && jsonqt::int64Val(*total, -1) != static_cast<qint64>(itemsPtr->size()))
-        || jsonqt::qstr(basis, "revision").isEmpty() || jsonqt::qstr(basis, "service").isEmpty()
-        || !jsonqt::boolField(projection, "complete", false) || jsonqt::boolField(projection, "stale", true))
+    const std::string mismatch = "The complete saved playlist must match the service. Refresh and review again.";
+    const std::string invalid = "Choose exact removals or a rename. Review additions and moves separately.";
+    const Json *itemsPtr = nj::findField(basis, "items");
+    const Json *total = nj::findField(basis, "total_count");
+    if (!editable(before) || !nj::getBool(basis, "complete", false) || nj::getBool(basis, "independent", false)
+        || nj::getString(basis, "collection_kind") != "finite" || nj::getString(basis, "key") != before.playlistId
+        || nj::getString(basis, "title") != before.title || nj::getString(basis, "ordering") != before.ordering
+        || (nj::findField(basis, "provider_revision") != nullptr && nj::getString(basis, "provider_revision") != before.revision)
+        || !itemsPtr || !itemsPtr->is_array() || itemsPtr->size() != before.items.size()
+        || nj::getInt64(basis, "count", -1) != static_cast<std::int64_t>(itemsPtr->size())
+        || (total && !total->is_null() && nj::getInt64(*total).value_or(-1) != static_cast<std::int64_t>(itemsPtr->size()))
+        || nj::getString(basis, "revision").empty() || nj::getString(basis, "service").empty()
+        || !nj::getBool(projection, "complete", false) || nj::getBool(projection, "stale", true))
         return refuse(mismatch);
     const Json &items = *itemsPtr;
     for (std::string_view field : {"id", "revision", "extension", "account", "generation",
                                    "service", "key", "ordering", "collection_kind"})
-        if (jsonqt::fieldValue(basis, field) != jsonqt::fieldValue(projection, field)) return refuse(mismatch);
+        if (nj::getValue(basis, field) != nj::getValue(projection, field)) return refuse(mismatch);
 
     // Only named removal hunks authorize deletion. The projection is an
     // independent check of the entire result, including unplayed entries.
-    QSet<int> selected, removed;
+    std::unordered_set<int> selected, removed;
     if (!hunkIds.is_array()) return refuse(invalid);
     for (const auto &v : hunkIds) {
-        const int id = jsonqt::intVal(v, -1);
+        const int id = nj::getInt(v).value_or(-1);
         if (id <= 0 || selected.contains(id)) return refuse(invalid);
         selected.insert(id);
     }
-    if (selected.isEmpty()) return refuse(invalid);
+    if (selected.empty()) return refuse(invalid);
     Plan result;
-    result.mode = u"selected"_s;
-    QSet<int> seen;
-    for (const auto &h : jsonqt::fieldArray(projection, "hunks")) {
+    result.mode = "selected";
+    std::unordered_set<int> seen;
+    for (const auto &h : nj::getArrayOrEmpty(projection, "hunks")) {
         if (!h.is_object()) continue;
-        const int id = jsonqt::intField(h, "id", -1);
+        const int id = nj::getInt(h, "id", -1);
         if (!selected.contains(id)) continue;
-        if (seen.contains(id) || jsonqt::boolField(h, "recommendation", false)) return refuse(invalid);
+        if (seen.contains(id) || nj::getBool(h, "recommendation", false)) return refuse(invalid);
         seen.insert(id);
-        const QString kind = jsonqt::qstr(h, "kind");
-        if (kind == u"rename"_s) {
-            const auto title = jsonqt::qstr(h, "title");
-            if (!result.newTitle.isEmpty() || title.trimmed().isEmpty() || title == before.title
-                || title.contains(QChar::Null)) return refuse(invalid);
+        const std::string kind = nj::getString(h, "kind");
+        if (kind == "rename") {
+            const auto title = nj::getString(h, "title");
+            if (!result.newTitle.empty() || nj::trimUnicode(title).empty() || title == before.title
+                || title.find('\0') != std::string::npos) return refuse(invalid);
             result.newTitle = title;
-        } else if (kind == u"remove"_s) {
-            const int index = jsonqt::intField(h, "from", -1);
+        } else if (kind == "remove") {
+            const int index = nj::getInt(h, "from", -1);
             if (index < 0 || index >= static_cast<int>(items.size()) || removed.contains(index)
-                || jsonqt::intField(h, "to", 0) != -1
-                || jsonqt::fieldValue(h, "occurrence_id") != jsonqt::fieldValue(items[static_cast<size_t>(index)], "occurrence_id"))
+                || nj::getInt(h, "to", 0) != -1
+                || nj::getValue(h, "occurrence_id") != nj::getValue(items[static_cast<std::size_t>(index)], "occurrence_id"))
                 return refuse(invalid);
             removed.insert(index);
         } else return refuse(invalid);
     }
-    if (seen != selected || jsonqt::qstr(projection, "title") != (result.newTitle.isEmpty() ? before.title : result.newTitle))
+    if (seen != selected || nj::getString(projection, "title") != (result.newTitle.empty() ? before.title : result.newTitle))
         return refuse(invalid);
 
-    QSet<QString> ids;
+    std::unordered_set<std::string> ids;
     Json retained = Json::array();
     for (int i = 0; i < static_cast<int>(items.size()); ++i) {
-        const auto &local = items[static_cast<size_t>(i)];
-        const auto id = jsonqt::qstr(local, "occurrence_id");
-        const auto ref = jsonqt::hasField(local, "listing") ? jsonqt::fieldObject(local, "listing") : jsonqt::fieldObject(local, "source");
-        auto row = rowOf(before.items[i]);
-        if (id.trimmed().isEmpty() || ids.contains(id)
-            || jsonqt::fieldValue(ref, "service") != jsonqt::fieldValue(basis, "service")
-            || (jsonqt::hasField(local, "source_extension") && jsonqt::fieldValue(local, "source_extension") != jsonqt::fieldValue(basis, "extension"))
-            || (jsonqt::hasField(local, "source_account") && jsonqt::fieldValue(local, "source_account") != jsonqt::fieldValue(basis, "account"))
-            || (jsonqt::hasField(local, "source_generation") && jsonqt::fieldValue(local, "source_generation") != jsonqt::fieldValue(basis, "generation"))
-            || jsonqt::qstr(ref, "key") != row.item || jsonqt::qstr(local, "occurrence_key") != row.key) return refuse(mismatch);
+        const auto &local = items[static_cast<std::size_t>(i)];
+        const auto id = nj::getString(local, "occurrence_id");
+        const auto ref = nj::findField(local, "listing") != nullptr ? nj::getObjectOrEmpty(local, "listing") : nj::getObjectOrEmpty(local, "source");
+        auto row = rowOf(before.items[static_cast<std::size_t>(i)]);
+        if (nj::trimUnicode(id).empty() || ids.contains(id)
+            || nj::getValue(ref, "service") != nj::getValue(basis, "service")
+            || (nj::findField(local, "source_extension") != nullptr && nj::getValue(local, "source_extension") != nj::getValue(basis, "extension"))
+            || (nj::findField(local, "source_account") != nullptr && nj::getValue(local, "source_account") != nj::getValue(basis, "account"))
+            || (nj::findField(local, "source_generation") != nullptr && nj::getValue(local, "source_generation") != nj::getValue(basis, "generation"))
+            || nj::getString(ref, "key") != row.item || nj::getString(local, "occurrence_key") != row.key) return refuse(mismatch);
         ids.insert(id);
-        if (jsonqt::hasField(local, "added_at_ms")) {
-            const auto date = jsonqt::int64Field(local, "added_at_ms", 0);
+        if (nj::findField(local, "added_at_ms") != nullptr) {
+            const auto date = nj::getInt64(local, "added_at_ms", 0);
             if (date <= 0 || (row.addedAtMs && row.addedAtMs != date)) return refuse(mismatch);
             row.addedAtMs = date;
         }
         if (!removed.contains(i)) {
             retained.push_back(local);
-            result.expected.append(row);
+            result.expected.push_back(row);
             continue;
         }
-        auto &op = result.ops.emplaceBack();
-        op.op = u"remove"_s;
+        auto &op = result.ops.emplace_back();
+        op.op = "remove";
         op.item = row.item;
         op.occurrenceKey = row.key;
         ++result.removed;
-        Json affected = {{"item", jsonqt::jstr(row.item)},
-                         {"title", jsonqt::jstr(row.title.isEmpty() ? row.item : row.title)},
-                         {"position", i + 1}, {"occurrence_key", jsonqt::jstr(row.key)}};
+        Json affected = {{"item", row.item},
+                         {"title", row.title.empty() ? row.item : row.title},
+                         {"position", i + 1}, {"occurrence_key", row.key}};
         if (row.addedAtMs) affected["added_at_ms"] = *row.addedAtMs;
         result.affected.push_back(std::move(affected));
     }
-    if (jsonqt::fieldArray(projection, "items") != retained
-        || jsonqt::int64Field(projection, "count", -1) != static_cast<qint64>(retained.size()))
+    if (nj::getArrayOrEmpty(projection, "items") != retained
+        || nj::getInt64(projection, "count", -1) != static_cast<std::int64_t>(retained.size()))
         return refuse(invalid);
-    if (!result.newTitle.isEmpty()) {
-        auto &op = result.ops.emplaceBack();
-        op.op = u"rename"_s;
+    if (!result.newTitle.empty()) {
+        auto &op = result.ops.emplace_back();
+        op.op = "rename";
         op.title = result.newTitle;
     }
     return result;
 }
 
-Plan plan(const ExtensionPlaylistDetail &before, const QVector<Row> &desired, const QString &mode)
+Plan plan(const ExtensionPlaylistDetail &before, const std::vector<Row> &desired, const std::string &mode)
 {
     Plan result;
     result.mode = mode;
     if (!editable(before))
-        return refuse(u"Review needs a complete editable playlist with known ordering and exact entry identities."_s);
+        return refuse("Review needs a complete editable playlist with known ordering and exact entry identities.");
     if (result.switchOnly()) {
-        if (!offersManual(before)) return refuse(u"The service does not offer a switch to Manual."_s);
+        if (!offersManual(before)) return refuse("The service does not offer a switch to Manual.");
         ExtensionPlaylistDiffOp op;
-        op.op = u"set_ordering"_s;
-        op.ordering = u"manual"_s;
-        result.ops.append(op);
+        op.op = "set_ordering";
+        op.ordering = "manual";
+        result.ops.push_back(std::move(op));
         return result;
     }
-    const bool manual = mode == u"manual";
-    const bool rebuild = mode == u"readd";
-    if ((manual && before.ordering != u"manual") || (rebuild && before.ordering != u"newest-first")
-        || (!manual && !rebuild && mode != u"add"))
-        return refuse(u"That edit is unavailable in the current playlist order."_s);
-    if (desired.isEmpty()) return refuse(u"No eligible tracks for this extension account."_s);
+    const bool manual = mode == "manual";
+    const bool rebuild = mode == "readd";
+    if ((manual && before.ordering != "manual") || (rebuild && before.ordering != "newest-first")
+        || (!manual && !rebuild && mode != "add"))
+        return refuse("That edit is unavailable in the current playlist order.");
+    if (desired.empty()) return refuse("No eligible tracks for this extension account.");
 
-    QVector<Row> existing;
-    QHash<QString, qsizetype> byItem, byKey;
+    std::vector<Row> existing;
+    std::unordered_map<std::string, std::ptrdiff_t> byItem, byKey;
     for (const auto &entry : before.items) {
-        byKey.insert(entry.occurrenceKey, existing.size());
-        byItem.insert(entry.item, byItem.contains(entry.item) ? -1 : existing.size());
-        existing.append(rowOf(entry));
+        const auto idx = static_cast<std::ptrdiff_t>(existing.size());
+        byKey[entry.occurrenceKey] = idx;
+        byItem[entry.item] = byItem.contains(entry.item) ? -1 : idx;
+        existing.push_back(rowOf(entry));
     }
-    QVector<Row> target;
-    QSet<QString> selectedKeys, newItems;
+    std::vector<Row> target;
+    std::unordered_set<std::string> selectedKeys, newItems;
     for (const auto &row : desired) {
-        if (row.item.trimmed().isEmpty()) return refuse(u"Missing service track identity."_s);
-        const auto index = row.key.isEmpty() ? byItem.value(row.item, -2) : byKey.value(row.key, -1);
-        if (index == -2) {
-            if (newItems.contains(row.item)) return refuse(u"Cannot add duplicate tracks unambiguously."_s);
-            newItems.insert(row.item);
-            target.append(row);
-        } else if (index < 0 || existing[index].item != row.item || selectedKeys.contains(existing[index].key)) {
-            return refuse(u"Duplicate or changed playlist entries need exact matching identities."_s);
+        if (nj::trimUnicode(row.item).empty()) return refuse("Missing service track identity.");
+        std::ptrdiff_t index = -1;
+        if (row.key.empty()) {
+            const auto it = byItem.find(row.item);
+            index = it != byItem.end() ? it->second : -2;
         } else {
-            selectedKeys.insert(existing[index].key);
-            target.append(existing[index]);
+            const auto it = byKey.find(row.key);
+            index = it != byKey.end() ? it->second : -1;
+        }
+        if (index == -2) {
+            if (newItems.contains(row.item)) return refuse("Cannot add duplicate tracks unambiguously.");
+            newItems.insert(row.item);
+            target.push_back(row);
+        } else if (index < 0 || existing[static_cast<std::size_t>(index)].item != row.item
+                   || selectedKeys.contains(existing[static_cast<std::size_t>(index)].key)) {
+            return refuse("Duplicate or changed playlist entries need exact matching identities.");
+        } else {
+            const auto uIdx = static_cast<std::size_t>(index);
+            selectedKeys.insert(existing[uIdx].key);
+            target.push_back(existing[uIdx]);
         }
     }
     auto add = [&](const Row &row) {
         ExtensionPlaylistDiffOp op;
-        op.op = u"add"_s;
+        op.op = "add";
         op.item = row.item;
-        result.ops.append(op);
-        if (row.key.isEmpty()) ++result.added;
+        result.ops.push_back(std::move(op));
+        if (row.key.empty()) ++result.added;
     };
-    if (mode == u"add") {
-        QVector<Row> additions;
+    if (mode == "add") {
+        std::vector<Row> additions;
         for (const auto &row : target) {
-            if (!row.key.isEmpty()) continue;
-            additions.append(row);
+            if (!row.key.empty()) continue;
+            additions.push_back(row);
             add(row);
         }
-        if (before.ordering == u"top-voted") {
+        if (before.ordering == "top-voted") {
             result.ops.clear();
             result.added = 0;
             result.expected = existing;
             return result;
         }
-        result.expected = before.ordering == u"newest-first" ? additions + existing : existing + additions;
+        result.expected = before.ordering == "newest-first" ? concatRows(additions, existing) : concatRows(existing, additions);
         return result;
     }
 
     // Unselected upstream entries survive in their original relative order.
     for (const auto &row : existing)
-        if (!selectedKeys.contains(row.key)) target.append(row);
+        if (!selectedKeys.contains(row.key)) target.push_back(row);
     result.expected = target;
     if (manual) {
-        if (!newItems.isEmpty()) return refuse(u"Add missing tracks first, then review Manual moves."_s);
-        for (qsizetype i = 0; i < target.size(); ++i) {
+        if (!newItems.empty()) return refuse("Add missing tracks first, then review Manual moves.");
+        for (std::size_t i = 0; i < target.size(); ++i) {
             if (target[i].key == existing[i].key) continue;
             const auto found = std::ranges::find(existing, target[i].key, &Row::key);
             ExtensionPlaylistDiffOp op;
-            op.op = u"move_before"_s;
+            op.op = "move_before";
             op.occurrenceKey = target[i].key;
             op.beforeOccurrenceKey = existing[i].key;
-            result.ops.append(op);
-            existing.move(found - existing.begin(), i);
+            result.ops.push_back(std::move(op));
+            moveRow(existing, static_cast<std::size_t>(found - existing.begin()), i);
             ++result.moved;
         }
         return result;
@@ -362,170 +409,173 @@ Plan plan(const ExtensionPlaylistDetail &before, const QVector<Row> &desired, co
 
     // Removing a prefix's old occurrences leaves an ordered subsequence.
     // The longest such suffix gives the minimum number of head insertions.
-    qsizetype head = target.size();
-    for (auto it = existing.crbegin(); it != existing.crend() && head; ++it)
+    std::size_t head = target.size();
+    for (auto it = existing.crbegin(); it != existing.crend() && head > 0; ++it)
         if (it->key == target[head - 1].key) --head;
-    for (qsizetype i = 0; i < head; ++i) {
+    for (std::size_t i = 0; i < head; ++i) {
         const auto &row = target[i];
-        if (row.key.isEmpty()) continue;
-        if (byItem.value(row.item) < 0) return refuse(u"Cannot re-add a duplicated track safely."_s);
+        if (row.key.empty()) continue;
+        const auto itemIt = byItem.find(row.item);
+        if (itemIt != byItem.end() && itemIt->second < 0) return refuse("Cannot re-add a duplicated track safely.");
         ExtensionPlaylistDiffOp op;
-        op.op = u"remove"_s;
+        op.op = "remove";
         op.item = row.item;
         op.occurrenceKey = row.key;
-        result.ops.append(op);
-        Json affected = {{"item", jsonqt::jstr(row.item)},
-                         {"title", jsonqt::jstr(row.title.isEmpty() ? row.item : row.title)}};
+        result.ops.push_back(std::move(op));
+        Json affected = {{"item", row.item},
+                         {"title", row.title.empty() ? row.item : row.title}};
         if (row.addedAtMs) affected["added_at_ms"] = *row.addedAtMs;
         result.affected.push_back(std::move(affected));
         result.expected[i].key.clear();
         ++result.readded;
     }
-    for (qsizetype i = 0; i < head; ++i) add(target[i]);
+    for (std::size_t i = 0; i < head; ++i) add(target[i]);
     return result;
 }
 
-Plan planCreate(const QString &title, const QString &description, const QVector<Row> &desired)
+Plan planCreate(const std::string &title, const std::string &description, const std::vector<Row> &desired)
 {
-    const QString trimmed = title.trimmed();
-    if (trimmed.isEmpty() || trimmed.contains(QChar::Null))
-        return refuse(u"Enter a playlist title."_s);
-    if (description.contains(QChar::Null))
-        return refuse(u"Invalid playlist description."_s);
+    const std::string trimmed = nj::trimUnicode(title);
+    if (trimmed.empty() || trimmed.find('\0') != std::string::npos)
+        return refuse("Enter a playlist title.");
+    if (description.find('\0') != std::string::npos)
+        return refuse("Invalid playlist description.");
     Plan result;
-    result.mode = u"create"_s;
+    result.mode = "create";
     result.newTitle = trimmed;
     result.description = description;
     ExtensionPlaylistDiffOp op;
-    op.op = u"create"_s;
+    op.op = "create";
     op.title = trimmed;
     op.description = description;
     for (const auto &row : desired) {
-        if (row.item.trimmed().isEmpty() || row.item.contains(QChar::Null))
-            return refuse(u"Missing service track identity."_s);
-        op.items.append(row.item);
-        result.expected.append({row.item, {}, row.title, {}});
+        if (nj::trimUnicode(row.item).empty() || row.item.find('\0') != std::string::npos)
+            return refuse("Missing service track identity.");
+        op.items.push_back(row.item);
+        result.expected.push_back({row.item, {}, row.title, {}});
         ++result.added;
     }
-    result.ops.append(std::move(op));
+    result.ops.push_back(std::move(op));
     return result;
 }
 
-Plan planSync(const ExtensionPlaylistDetail &before, const QVector<Row> &desired,
-              const QString &desiredTitle, bool sourceComplete)
+Plan planSync(const ExtensionPlaylistDetail &before, const std::vector<Row> &desired,
+              const std::string &desiredTitle, bool sourceComplete)
 {
     if (!editable(before))
-        return refuse(u"Review needs a complete editable playlist with known ordering and exact entry identities."_s);
-    if (desiredTitle.contains(QChar::Null))
-        return refuse(u"Invalid playlist title."_s);
+        return refuse("Review needs a complete editable playlist with known ordering and exact entry identities.");
+    if (desiredTitle.find('\0') != std::string::npos)
+        return refuse("Invalid playlist title.");
     for (const auto &row : desired) {
-        if (row.item.trimmed().isEmpty() || row.item.contains(QChar::Null))
-            return refuse(u"Missing service track identity."_s);
+        if (nj::trimUnicode(row.item).empty() || row.item.find('\0') != std::string::npos)
+            return refuse("Missing service track identity.");
     }
 
     Plan result;
-    result.mode = u"sync"_s;
+    result.mode = "sync";
     result.partialSource = !sourceComplete;
 
-    QVector<Row> existing;
+    std::vector<Row> existing;
     existing.reserve(before.items.size());
-    QHash<QString, qsizetype> byKey;
-    QHash<QString, QVector<qsizetype>> byItem;
+    std::unordered_map<std::string, std::ptrdiff_t> byKey;
+    std::unordered_map<std::string, std::vector<std::ptrdiff_t>> byItem;
     for (const auto &entry : before.items) {
-        const qsizetype idx = existing.size();
-        byKey.insert(entry.occurrenceKey, idx);
-        byItem[entry.item].append(idx);
-        existing.append(rowOf(entry));
+        const auto idx = static_cast<std::ptrdiff_t>(existing.size());
+        byKey[entry.occurrenceKey] = idx;
+        byItem[entry.item].push_back(idx);
+        existing.push_back(rowOf(entry));
     }
 
-    QVector<qsizetype> matched(desired.size(), -1);
-    QVector<bool> used(existing.size(), false);
-    for (qsizetype i = 0; i < desired.size(); ++i) {
-        if (desired[i].key.isEmpty()) continue;
-        const qsizetype idx = byKey.value(desired[i].key, -1);
-        if (idx >= 0 && !used[idx] && existing[idx].item == desired[i].item) {
+    std::vector<std::ptrdiff_t> matched(desired.size(), -1);
+    std::vector<bool> used(existing.size(), false);
+    for (std::size_t i = 0; i < desired.size(); ++i) {
+        if (desired[i].key.empty()) continue;
+        const auto it = byKey.find(desired[i].key);
+        const std::ptrdiff_t idx = it != byKey.end() ? it->second : -1;
+        if (idx >= 0 && !used[static_cast<std::size_t>(idx)]
+            && existing[static_cast<std::size_t>(idx)].item == desired[i].item) {
             matched[i] = idx;
-            used[idx] = true;
+            used[static_cast<std::size_t>(idx)] = true;
         }
     }
-    for (qsizetype i = 0; i < desired.size(); ++i) {
+    for (std::size_t i = 0; i < desired.size(); ++i) {
         if (matched[i] >= 0) continue;
-        const auto it = byItem.constFind(desired[i].item);
-        if (it == byItem.cend()) continue;
-        for (const qsizetype idx : *it) {
-            if (!used[idx]) {
+        const auto it = byItem.find(desired[i].item);
+        if (it == byItem.end()) continue;
+        for (const std::ptrdiff_t idx : it->second) {
+            if (!used[static_cast<std::size_t>(idx)]) {
                 matched[i] = idx;
-                used[idx] = true;
+                used[static_cast<std::size_t>(idx)] = true;
                 break;
             }
         }
     }
 
     // Never generate removals from an incomplete local read.
-    QVector<Row> sim;
+    std::vector<Row> sim;
     sim.reserve(existing.size());
-    for (qsizetype j = 0; j < existing.size(); ++j) {
+    for (std::size_t j = 0; j < existing.size(); ++j) {
         if (used[j] || !sourceComplete) {
-            sim.append(existing[j]);
+            sim.push_back(existing[j]);
             continue;
         }
-        auto &op = result.ops.emplaceBack();
-        op.op = u"remove"_s;
+        auto &op = result.ops.emplace_back();
+        op.op = "remove";
         op.item = existing[j].item;
         op.occurrenceKey = existing[j].key;
         ++result.removed;
-        Json affected = {{"item", jsonqt::jstr(existing[j].item)},
-                         {"title", jsonqt::jstr(existing[j].title.isEmpty() ? existing[j].item : existing[j].title)},
-                         {"position", static_cast<qint64>(j + 1)},
-                         {"occurrence_key", jsonqt::jstr(existing[j].key)}};
+        Json affected = {{"item", existing[j].item},
+                         {"title", existing[j].title.empty() ? existing[j].item : existing[j].title},
+                         {"position", static_cast<std::int64_t>(j + 1)},
+                         {"occurrence_key", existing[j].key}};
         if (existing[j].addedAtMs) affected["added_at_ms"] = *existing[j].addedAtMs;
         result.affected.push_back(std::move(affected));
     }
 
-    QVector<Row> desiredSurvivors;
-    QVector<Row> additions;
-    for (qsizetype i = 0; i < desired.size(); ++i) {
-        if (matched[i] >= 0) desiredSurvivors.append(existing[matched[i]]);
-        else additions.append({desired[i].item, {}, desired[i].title, {}});
+    std::vector<Row> desiredSurvivors;
+    std::vector<Row> additions;
+    for (std::size_t i = 0; i < desired.size(); ++i) {
+        if (matched[i] >= 0) desiredSurvivors.push_back(existing[static_cast<std::size_t>(matched[i])]);
+        else additions.push_back({desired[i].item, {}, desired[i].title, {}});
     }
     if (!sourceComplete) {
-        for (qsizetype j = 0; j < existing.size(); ++j) {
-            if (!used[j]) desiredSurvivors.append(existing[j]);
+        for (std::size_t j = 0; j < existing.size(); ++j) {
+            if (!used[j]) desiredSurvivors.push_back(existing[j]);
         }
     }
 
-    if (before.ordering == u"manual") {
-        for (qsizetype i = 0; i < desiredSurvivors.size(); ++i) {
+    if (before.ordering == "manual") {
+        for (std::size_t i = 0; i < desiredSurvivors.size(); ++i) {
             if (desiredSurvivors[i].key == sim[i].key) continue;
             const auto found = std::ranges::find(sim, desiredSurvivors[i].key, &Row::key);
             if (found == sim.end()) continue;
             ExtensionPlaylistDiffOp op;
-            op.op = u"move_before"_s;
+            op.op = "move_before";
             op.occurrenceKey = desiredSurvivors[i].key;
             op.beforeOccurrenceKey = sim[i].key;
-            result.ops.append(std::move(op));
-            sim.move(found - sim.begin(), i);
+            result.ops.push_back(std::move(op));
+            moveRow(sim, static_cast<std::size_t>(found - sim.begin()), i);
             ++result.moved;
         }
     }
 
-    if (before.ordering == u"top-voted") {
+    if (before.ordering == "top-voted") {
         result.expected = sim;
     } else {
         for (const auto &row : additions) {
             ExtensionPlaylistDiffOp op;
-            op.op = u"add"_s;
+            op.op = "add";
             op.item = row.item;
-            result.ops.append(std::move(op));
+            result.ops.push_back(std::move(op));
             ++result.added;
         }
-        result.expected = before.ordering == u"newest-first" ? additions + sim : sim + additions;
+        result.expected = before.ordering == "newest-first" ? concatRows(additions, sim) : concatRows(sim, additions);
     }
 
-    const QString trimmedTitle = desiredTitle.trimmed();
-    if (!trimmedTitle.isEmpty() && trimmedTitle != before.title) {
-        auto &op = result.ops.emplaceBack();
-        op.op = u"rename"_s;
+    const std::string trimmedTitle = nj::trimUnicode(desiredTitle);
+    if (!trimmedTitle.empty() && trimmedTitle != before.title) {
+        auto &op = result.ops.emplace_back();
+        op.op = "rename";
         op.title = trimmedTitle;
         result.newTitle = trimmedTitle;
     }
@@ -534,32 +584,36 @@ Plan planSync(const ExtensionPlaylistDetail &before, const QVector<Row> &desired
 
 bool matchesEffects(const ExtensionPlaylistDetail &before, const Plan &plan, const ExtensionPlaylistDetail &after)
 {
-    if (!complete(before) || !complete(after) || !plan.error.isEmpty() || plan.ops.isEmpty()
+    if (!complete(before) || !complete(after) || !plan.error.empty() || plan.ops.empty()
         || after.playlistId != before.playlistId || after.revision == before.revision
-        || after.title != (plan.newTitle.isEmpty() ? before.title : plan.newTitle)
-        || ((plan.mode == u"selected" || plan.mode == u"sync") && !after.editable)
-        || after.ordering != (plan.switchOnly() ? u"manual"_s : before.ordering)) return false;
-    QHash<QString, Row> original;
-    for (const auto &row : before.items) original.insert(row.occurrenceKey, rowOf(row));
+        || after.title != (plan.newTitle.empty() ? before.title : plan.newTitle)
+        || ((plan.mode == "selected" || plan.mode == "sync") && !after.editable)
+        || after.ordering != (plan.switchOnly() ? std::string("manual") : before.ordering)) return false;
+    std::unordered_map<std::string, Row> original;
+    for (const auto &row : before.items) original.emplace(row.occurrenceKey, rowOf(row));
     if (plan.switchOnly()) {
         if (original.size() != after.items.size()) return false;
         for (const auto &row : after.items) {
-            const auto prior = original.constFind(row.occurrenceKey);
-            if (prior == original.cend() || prior->item != row.item
-                || (prior->addedAtMs && row.addedAtMs && prior->addedAtMs != row.addedAtMs)) return false;
+            const auto prior = original.find(row.occurrenceKey);
+            if (prior == original.end() || prior->second.item != row.item
+                || (prior->second.addedAtMs && row.addedAtMs && prior->second.addedAtMs != row.addedAtMs)) return false;
         }
         return true;
     }
     if (after.items.size() != plan.expected.size()) return false;
-    for (qsizetype i = 0; i < plan.expected.size(); ++i) {
+    for (std::size_t i = 0; i < plan.expected.size(); ++i) {
         const auto &row = after.items[i];
         const auto &expected = plan.expected[i];
         if (row.item != expected.item) return false;
-        if (expected.key.isEmpty()) {
+        if (expected.key.empty()) {
             if (original.contains(row.occurrenceKey)) return false;
-        } else if (row.occurrenceKey != expected.key
-                   || (plan.mode == u"selected" && original.value(expected.key).addedAtMs && !row.addedAtMs)
-                   || (expected.addedAtMs && row.addedAtMs && expected.addedAtMs != row.addedAtMs)) return false;
+        } else {
+            const auto origIt = original.find(expected.key);
+            const bool origHasAddedAt = origIt != original.end() && origIt->second.addedAtMs.has_value();
+            if (row.occurrenceKey != expected.key
+                || (plan.mode == "selected" && origHasAddedAt && !row.addedAtMs)
+                || (expected.addedAtMs && row.addedAtMs && expected.addedAtMs != row.addedAtMs)) return false;
+        }
     }
     return true;
 }
@@ -570,14 +624,14 @@ bool verified(const ExtensionPlaylistDetail &before, const Plan &plan,
     if (receipt.playlistId != before.playlistId || after.revision != receipt.revision
         || !matchesEffects(before, plan, after)) return false;
     const bool all = receipt.occurrenceKeys.size() == after.items.size();
-    if (plan.mode == u"selected" && !all) return false;
-    if (!all && receipt.occurrenceKeys.size() != plan.added + plan.readded) return false;
-    qsizetype index = 0;
-    for (qsizetype i = 0; i < after.items.size(); ++i) {
-        if (!all && (plan.switchOnly() || !plan.expected[i].key.isEmpty())) continue;
+    if (plan.mode == "selected" && !all) return false;
+    if (!all && static_cast<int>(receipt.occurrenceKeys.size()) != plan.added + plan.readded) return false;
+    std::size_t index = 0;
+    for (std::size_t i = 0; i < after.items.size(); ++i) {
+        if (!all && (plan.switchOnly() || !plan.expected[i].key.empty())) continue;
         const auto &row = after.items[i];
         if (index >= receipt.occurrenceKeys.size()
-            || receipt.occurrenceKeys[index++] != qMakePair(row.item, row.occurrenceKey)) return false;
+            || receipt.occurrenceKeys[index++] != std::pair<std::string, std::string>{row.item, row.occurrenceKey}) return false;
     }
     return index == receipt.occurrenceKeys.size();
 }
@@ -585,18 +639,18 @@ bool verified(const ExtensionPlaylistDetail &before, const Plan &plan,
 bool verifiedCreate(const Plan &plan, const ExtensionPlaylistApplyResult &receipt,
                     const ExtensionPlaylistDetail &after)
 {
-    if (!plan.isCreate() || !plan.error.isEmpty() || plan.ops.isEmpty()
-        || !complete(after) || !after.editable || receipt.playlistId.isEmpty()
+    if (!plan.isCreate() || !plan.error.empty() || plan.ops.empty()
+        || !complete(after) || !after.editable || receipt.playlistId.empty()
         || after.playlistId != receipt.playlistId || after.revision != receipt.revision
         || after.title != plan.newTitle || after.items.size() != plan.expected.size())
         return false;
-    for (qsizetype i = 0; i < plan.expected.size(); ++i) {
+    for (std::size_t i = 0; i < plan.expected.size(); ++i) {
         if (after.items[i].item != plan.expected[i].item) return false;
     }
     if (receipt.occurrenceKeys.size() != after.items.size()) return false;
-    for (qsizetype i = 0; i < after.items.size(); ++i) {
+    for (std::size_t i = 0; i < after.items.size(); ++i) {
         const auto &row = after.items[i];
-        if (receipt.occurrenceKeys[i] != qMakePair(row.item, row.occurrenceKey)) return false;
+        if (receipt.occurrenceKeys[i] != std::pair<std::string, std::string>{row.item, row.occurrenceKey}) return false;
     }
     return true;
 }

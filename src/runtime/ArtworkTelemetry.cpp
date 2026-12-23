@@ -1,33 +1,30 @@
 #include "runtime/ArtworkTelemetry.h"
 
-#include "runtime/JsonQt.h"
 #include "native/Crypto.h"
 #include "native/Fs.h"
+#include "native/Json.h"
+#include "native/Utf8.h"
 
 #include <chrono>
+#include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <string_view>
 #include <vector>
 
 namespace muzaiten::runtime {
 
 namespace {
 
-QByteArray randomBytesQ(size_t count)
-{
-    const auto bytes = muzaiten::native::randomBytes(count);
-    return QByteArray(reinterpret_cast<const char *>(bytes.data()), static_cast<qsizetype>(bytes.size()));
-}
-
-QString fallbackStateDir()
+std::string fallbackStateDir()
 {
     const auto xdgState = muzaiten::native::xdgStateHome();
     if (!xdgState.empty()) {
-        return QString::fromStdString((xdgState / "muzaiten").string());
+        return (xdgState / "muzaiten").string();
     }
     std::error_code ec;
-    return QString::fromStdString((std::filesystem::temp_directory_path(ec) / "muzaiten-state").string());
+    return (std::filesystem::temp_directory_path(ec) / "muzaiten-state").string();
 }
 
 std::atomic<bool> gProcessDebugTelemetryEnabled{false};
@@ -45,8 +42,8 @@ bool ArtworkTelemetry::processDebugTelemetryEnabled() noexcept
 }
 
 ArtworkTelemetry::ArtworkTelemetry()
-    : m_sessionId(QString::fromStdString(muzaiten::native::randomHex(8)))
-    , m_sessionSalt(randomBytesQ(32))
+    : m_sessionId(muzaiten::native::randomHex(8))
+    , m_sessionSalt(muzaiten::native::randomBytes(32))
 {
 }
 
@@ -55,28 +52,30 @@ ArtworkTelemetry::~ArtworkTelemetry()
     shutdown();
 }
 
-qint64 ArtworkTelemetry::monotonicUs() noexcept
+std::int64_t ArtworkTelemetry::monotonicUs() noexcept
 {
     struct timespec ts{};
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
         return 0;
     }
-    return static_cast<qint64>(ts.tv_sec) * 1'000'000LL + static_cast<qint64>(ts.tv_nsec) / 1'000LL;
+    return static_cast<std::int64_t>(ts.tv_sec) * 1'000'000LL + static_cast<std::int64_t>(ts.tv_nsec) / 1'000LL;
 }
 
-void ArtworkTelemetry::configureFromEnvironment(const QString &stateDir)
+void ArtworkTelemetry::configureFromEnvironment(const std::string &stateDir)
 {
     {
         std::scoped_lock lock(m_mutex);
-        m_stateDir = stateDir.trimmed();
-        if (m_tracePath.isEmpty()) {
+        m_stateDir = muzaiten::native::trimUnicode(stateDir);
+        if (m_tracePath.empty()) {
             m_tracePath = defaultTracePathLocked();
         }
     }
     bool envEnabled = false;
-    const QString envVal = qEnvironmentVariable("MUZAITEN_DEBUG_TELEMETRY").trimmed().toLower();
-    if (envVal == QLatin1String("1") || envVal == QLatin1String("true") || envVal == QLatin1String("yes")) {
-        envEnabled = true;
+    if (const char *rawEnv = std::getenv("MUZAITEN_DEBUG_TELEMETRY")) {
+        const std::string envVal = muzaiten::native::toLowerAscii(muzaiten::native::trim(rawEnv));
+        if (envVal == "1" || envVal == "true" || envVal == "yes") {
+            envEnabled = true;
+        }
     }
     if (!envEnabled && processDebugTelemetryEnabled()) {
         envEnabled = true;
@@ -86,36 +85,35 @@ void ArtworkTelemetry::configureFromEnvironment(const QString &stateDir)
     }
 }
 
-QString ArtworkTelemetry::sessionId() const
+std::string ArtworkTelemetry::sessionId() const
 {
     return m_sessionId;
 }
 
-QString ArtworkTelemetry::tracePath() const
+std::string ArtworkTelemetry::tracePath() const
 {
     std::scoped_lock lock(m_mutex);
-    return m_tracePath.isEmpty() ? defaultTracePathLocked() : m_tracePath;
+    return m_tracePath.empty() ? defaultTracePathLocked() : m_tracePath;
 }
 
-QString ArtworkTelemetry::hashAccountId(const QString &rawAccountId) const
+std::string ArtworkTelemetry::hashAccountId(const std::string &rawAccountId) const
 {
-    if (rawAccountId.isEmpty()) {
+    if (rawAccountId.empty()) {
         return {};
     }
     muzaiten::native::Sha256Hasher hash;
-    hash.update(std::string_view(m_sessionSalt.constData(), static_cast<size_t>(m_sessionSalt.size())));
+    hash.update(std::span<const std::uint8_t>(m_sessionSalt));
     hash.update(std::string_view(":", 1));
-    const QByteArray rawUtf8 = rawAccountId.toUtf8();
-    hash.update(std::string_view(rawUtf8.constData(), static_cast<size_t>(rawUtf8.size())));
+    hash.update(std::string_view(rawAccountId));
     const std::string hex = hash.finalizeHex();
-    return QStringLiteral("conn_") + QString::fromLatin1(hex.data(), 12);
+    return "conn_" + hex.substr(0, 12);
 }
 
-QString ArtworkTelemetry::defaultTracePathLocked() const
+std::string ArtworkTelemetry::defaultTracePathLocked() const
 {
-    const QString base = m_stateDir.isEmpty() ? fallbackStateDir() : m_stateDir;
-    const auto p = std::filesystem::path(base.toStdString()) / "telemetry" / (m_sessionId.toStdString() + "-runtime.jsonl");
-    return QString::fromStdString(p.string());
+    const std::string base = m_stateDir.empty() ? fallbackStateDir() : m_stateDir;
+    const auto p = std::filesystem::path(base) / "telemetry" / (m_sessionId + "-runtime.jsonl");
+    return p.string();
 }
 
 void ArtworkTelemetry::ensureWriterStartedLocked()
@@ -127,19 +125,19 @@ void ArtworkTelemetry::ensureWriterStartedLocked()
     m_writer = std::thread([this]() { writerLoop(); });
 }
 
-void ArtworkTelemetry::setEnabled(bool enable, const QString &pathOverride)
+void ArtworkTelemetry::setEnabled(bool enable, const std::string &pathOverride)
 {
     std::unique_lock lock(m_mutex);
     if (m_stopping) {
         return;
     }
-    if (!pathOverride.trimmed().isEmpty()) {
-        const QString cleaned = pathOverride.trimmed();
+    const std::string cleaned = muzaiten::native::trimUnicode(pathOverride);
+    if (!cleaned.empty()) {
         if (cleaned != m_tracePath) {
             m_tracePath = cleaned;
             m_pathDirty = true;
         }
-    } else if (m_tracePath.isEmpty()) {
+    } else if (m_tracePath.empty()) {
         m_tracePath = defaultTracePathLocked();
     }
 
@@ -209,22 +207,21 @@ ArtworkTelemetryStatus ArtworkTelemetry::status() const
     st.sessionId = m_sessionId;
     {
         std::scoped_lock lock(m_mutex);
-        st.tracePath = m_tracePath.isEmpty() ? defaultTracePathLocked() : m_tracePath;
+        st.tracePath = m_tracePath.empty() ? defaultTracePathLocked() : m_tracePath;
     }
     st.eventsWritten = m_eventsWritten.load(std::memory_order_relaxed);
     st.eventsDropped = m_eventsDropped.load(std::memory_order_relaxed);
     return st;
 }
 
-QByteArray ArtworkTelemetry::serializeRecord(const QueuedRecord &rec) const
+std::string ArtworkTelemetry::serializeRecord(const QueuedRecord &rec) const
 {
     using muzaiten::native::Json;
-    namespace jsonqt = muzaiten::jsonqt;
     Json fields = Json::object();
     const auto &e = rec.ev;
-    if (!e.source.isEmpty()) fields["source"] = jsonqt::jstr(e.source);
-    if (!e.extensionId.isEmpty()) fields["extension_id"] = jsonqt::jstr(e.extensionId);
-    if (!e.accountHash.isEmpty()) fields["account_hash"] = jsonqt::jstr(e.accountHash);
+    if (!e.source.empty()) fields["source"] = e.source;
+    if (!e.extensionId.empty()) fields["extension_id"] = e.extensionId;
+    if (!e.accountHash.empty()) fields["account_hash"] = e.accountHash;
     if (e.tier > 0) fields["tier"] = e.tier;
     if (e.deliveredTier > 0) fields["delivered_tier"] = e.deliveredTier;
     if (e.forceCheck) fields["force_check"] = true;
@@ -241,32 +238,32 @@ QByteArray ArtworkTelemetry::serializeRecord(const QueuedRecord &rec) const
 
     Json root = {
         {"proc", "runtime"},
-        {"subsystem", jsonqt::jstr(e.subsystem.isEmpty() ? QStringLiteral("artwork") : e.subsystem)},
-        {"event", jsonqt::jstr(e.event)},
+        {"subsystem", e.subsystem.empty() ? std::string("artwork") : e.subsystem},
+        {"event", e.event},
         {"ts_mono_us", rec.tsMonoUs},
         {"ts_wall_ms", rec.tsWallMs},
-        {"session_id", jsonqt::jstr(m_sessionId)},
+        {"session_id", m_sessionId},
         {"req_id", e.reqId},
-        {"subject_key", jsonqt::jstr(hashAccountId(e.subjectKey))},
-        {"verdict", jsonqt::jstr(e.verdict)},
-        {"reason_code", jsonqt::jstr(e.reasonCode)},
+        {"subject_key", hashAccountId(e.subjectKey)},
+        {"verdict", e.verdict},
+        {"reason_code", e.reasonCode},
         {"fields", std::move(fields)},
     };
-    QByteArray line = jsonqt::toJsonBytes(root);
-    line.append('\n');
+    std::string line = muzaiten::native::dumpJson(root);
+    line.push_back('\n');
     return line;
 }
 
 void ArtworkTelemetry::writerLoop()
 {
     std::ofstream file;
-    QString openPath;
+    std::string openPath;
     std::vector<QueuedRecord> batch;
     batch.reserve(256);
 
     for (;;) {
         bool closeAfterBatch = false;
-        QString targetPath;
+        std::string targetPath;
         bool pathDirty = false;
         {
             std::unique_lock lock(m_mutex);
@@ -277,7 +274,7 @@ void ArtworkTelemetry::writerLoop()
                 batch.push_back(std::move(m_queue.front()));
                 m_queue.pop_front();
             }
-            targetPath = m_tracePath.isEmpty() ? defaultTracePathLocked() : m_tracePath;
+            targetPath = m_tracePath.empty() ? defaultTracePathLocked() : m_tracePath;
             pathDirty = m_pathDirty;
             m_pathDirty = false;
             closeAfterBatch = m_closeFileRequested && m_queue.empty();
@@ -293,8 +290,8 @@ void ArtworkTelemetry::writerLoop()
         }
 
         if (!batch.empty()) {
-            if (!file.is_open() && !targetPath.isEmpty()) {
-                const std::filesystem::path targetFs(targetPath.toStdString());
+            if (!file.is_open() && !targetPath.empty()) {
+                const std::filesystem::path targetFs(targetPath);
                 if (targetFs.has_parent_path()) {
                     (void)muzaiten::native::ensureDir(targetFs.parent_path());
                 }
@@ -306,8 +303,8 @@ void ArtworkTelemetry::writerLoop()
             if (file.is_open()) {
                 std::uint64_t written = 0;
                 for (const auto &rec : batch) {
-                    const QByteArray line = serializeRecord(rec);
-                    file.write(line.constData(), line.size());
+                    const std::string line = serializeRecord(rec);
+                    file.write(line.data(), static_cast<std::streamsize>(line.size()));
                     if (file.good()) {
                         ++written;
                     }

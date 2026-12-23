@@ -1,28 +1,40 @@
 #include "app/AppCoreInternal.h"
+#include <cassert>
+#include <charconv>
+#include <cstdlib>
+#include <format>
+#include <map>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+#include "native/Utf8.h"
+#include "native/Json.h"
 
 namespace {
 
 using namespace muzaiten::app_core_detail;
 
-std::optional<Database::TrackFlag> trackFlagFromName(const QString &flag)
+std::optional<Database::TrackFlag> trackFlagFromName(const std::string &flag)
 {
-    if (flag == QStringLiteral("never_radio")) {
+    if (flag == "never_radio") {
         return Database::TrackFlag::NeverRadio;
     }
-    if (flag == QStringLiteral("no_learn")) {
+    if (flag == "no_learn") {
         return Database::TrackFlag::NoLearn;
     }
     return std::nullopt;
 }
 
-QSet<QString> stringSetFromJson(const muzaiten::native::Json &value)
+std::unordered_set<std::string> stringSetFromJson(const muzaiten::native::Json &value)
 {
-    QSet<QString> strings;
+    std::unordered_set<std::string> strings;
     if (!value.is_array()) return strings;
-    strings.reserve(static_cast<qsizetype>(value.size()));
+    strings.reserve(static_cast<std::ptrdiff_t>(value.size()));
     for (const auto &item : value) {
-        const QString text = muzaiten::jsonqt::qstrVal(item);
-        if (!text.isEmpty()) {
+        const std::string text = muzaiten::native::getStringOr(item);
+        if (!text.empty()) {
             strings.insert(text);
         }
     }
@@ -31,22 +43,22 @@ QSet<QString> stringSetFromJson(const muzaiten::native::Json &value)
 
 } // namespace
 
-QStringList AppCore::pathsForSongKeyOfTrack(const QString &trackPath) const
+std::vector<std::string> AppCore::pathsForSongKeyOfTrack(const std::string &trackPath) const
 {
-    if (m_database == nullptr || trackPath.isEmpty()) {
+    if (m_database == nullptr || trackPath.empty()) {
         return {};
     }
-    const std::string trackPathStd = trackPath.toStdString();
+    const std::string trackPathStd = trackPath;
 
     if (m_selectedHistory) {
         const auto keys = radioSources().resolvedSongKeys();
         const auto selected = keys.find(trackPathStd);
         if (selected == keys.end()) return {};
-        QStringList paths;
+        std::vector<std::string> paths;
         for (const auto &[p, key] : keys) {
-            if (key == selected->second) paths.push_back(QString::fromStdString(p));
+            if (key == selected->second) paths.push_back(p);
         }
-        paths.sort();
+        std::ranges::sort(paths);
         return paths;
     }
 
@@ -119,8 +131,8 @@ QStringList AppCore::pathsForSongKeyOfTrack(const QString &trackPath) const
     idList.reserve(identities.size());
     for (const auto &[_, id] : identities) idList.push_back(id);
     const auto stdPaths = SongIdentity::pathsConnectedToTrack(idList, trackPathStd);
-    if (stdPaths.empty()) return QStringList{trackPath};
-    return muzaiten::jsonqt::qstrListFromStd(stdPaths);
+    if (stdPaths.empty()) return std::vector<std::string>{trackPath};
+    return stdPaths;
 }
 
 RadioSources AppCore::radioSources() const
@@ -133,19 +145,19 @@ RadioStorePaths AppCore::radioStorePaths() const
 {
     return RadioStorePaths{
         m_stores.library(false),
-        featuresPath().toStdString(),
+        featuresPath(),
         legacyHistoryFile(),
         m_features != nullptr && m_features->isOpen(),
         m_selectedHistory,
     };
 }
 
-qint64 AppCore::liveLibraryRevision() const
+std::int64_t AppCore::liveLibraryRevision() const
 {
     return radioSources().revision();
 }
 
-bool AppCore::radioPreparationOutdated(qint64 snapshotRevision, int attempt) const
+bool AppCore::radioPreparationOutdated(std::int64_t snapshotRevision, int attempt) const
 {
     return attempt < kRadioPreparationRetries && snapshotRevision != liveLibraryRevision();
 }
@@ -181,9 +193,9 @@ void AppCore::applyActiveRadioProfile()
     }
 }
 
-bool AppCore::selectRadioProfile(const QString &name)
+bool AppCore::selectRadioProfile(const std::string &name)
 {
-    if (!m_radioProfileStore.setActiveProfileName(name.toStdString())) {
+    if (!m_radioProfileStore.setActiveProfileName(name)) {
         return false;
     }
     applyActiveRadioProfile();
@@ -237,18 +249,18 @@ bool AppCore::redoRadioProfile()
 bool AppCore::canUndoRadioProfile() const { return m_radioProfileStore.canUndo(); }
 bool AppCore::canRedoRadioProfile() const { return m_radioProfileStore.canRedo(); }
 
-bool AppCore::createRadioProfile(const QString &name, bool duplicateActive)
+bool AppCore::createRadioProfile(const std::string &name, bool duplicateActive)
 {
-    if (!m_radioProfileStore.createProfile(name.toStdString(), duplicateActive)) {
+    if (!m_radioProfileStore.createProfile(name, duplicateActive)) {
         return false;
     }
     applyActiveRadioProfile();
     return m_radioProfileStore.save();
 }
 
-bool AppCore::renameActiveRadioProfile(const QString &name)
+bool AppCore::renameActiveRadioProfile(const std::string &name)
 {
-    if (!m_radioProfileStore.renameActiveProfile(name.toStdString())) {
+    if (!m_radioProfileStore.renameActiveProfile(name)) {
         return false;
     }
     applyActiveRadioProfile();
@@ -273,11 +285,11 @@ bool AppCore::resetActiveRadioProfile()
     return m_radioProfileStore.save();
 }
 
-bool AppCore::importRadioProfile(const RadioProfile &profile, bool replace, QString *error)
+bool AppCore::importRadioProfile(const RadioProfile &profile, bool replace, std::string *error)
 {
     std::string stdError;
     if (!m_radioProfileStore.importProfile(profile, replace, false, error ? &stdError : nullptr)) {
-        if (error) *error = QString::fromStdString(stdError);
+        if (error) *error = stdError;
         return false;
     }
     applyActiveRadioProfile();
@@ -290,10 +302,10 @@ void AppCore::recordRadioPicks(const std::vector<Track> &picks)
         return;
     }
 
-    const qint64 nowSecs = nowEpochSecs();
-    const std::string sessionKind = m_radioSessionKind.isEmpty()
+    const std::int64_t nowSecs = nowEpochSecs();
+    const std::string sessionKind = m_radioSessionKind.empty()
         ? std::string("anchorless")
-        : m_radioSessionKind.toStdString();
+        : m_radioSessionKind;
     const std::string weightsJson = TrackScorer::weightsToJson(m_radioSessionWeights);
     std::vector<ListenHistoryStore::RadioPickEvent> events;
     for (const Track &track : picks) {
@@ -321,7 +333,7 @@ void AppCore::recordRadioPicks(const std::vector<Track> &picks)
     }
     if (m_selectedHistory) {
         using muzaiten::native::Json;
-        namespace jsonqt = muzaiten::jsonqt;
+        namespace nj = muzaiten::native;
         for (const auto &event : events) {
             Json components = Json::array();
             for (const auto &component : event.components)
@@ -333,7 +345,7 @@ void AppCore::recordRadioPicks(const std::vector<Track> &picks)
                 {"occurrence", event.track.queueOccurrenceId},
                 {"session_kind", event.sessionKind},
                 {"exploration", event.exploration0To100},
-                {"weights", jsonqt::parseJsonObject(QByteArray::fromStdString(event.weightsJson)).value_or(Json::object())},
+                {"weights", nj::parseJsonObject(event.weightsJson).value_or(Json::object())},
                 {"components", std::move(components)},
                 {"score", event.score},
             });
@@ -362,17 +374,17 @@ void AppCore::saveRadioSessionState()
     }
 
     using muzaiten::native::Json;
-    namespace jsonqt = muzaiten::jsonqt;
+    namespace nj = muzaiten::native;
     Json root = m_radioSession->constraintState();
     root["active"] = true;
-    root["kind"] = jsonqt::jstr(m_radioSessionKind.isEmpty() ? QStringLiteral("anchorless") : m_radioSessionKind);
-    root["seedPath"] = jsonqt::jstr(m_radioSessionSeedPath);
-    root["seedPaths"] = jsonqt::toJsonStringArray(m_radioSessionSeedPaths);
-    QStringList sortedRadioPickPaths = m_radioPickPaths.values();
-    sortedRadioPickPaths.sort();
-    root["radioPickPaths"] = jsonqt::toJsonStringArray(sortedRadioPickPaths);
-    root["anchorMode"] = jsonqt::jstr(m_radioSessionAnchorMode);
-    root["artistName"] = jsonqt::jstr(m_radioSessionArtistName);
+    root["kind"] = m_radioSessionKind.empty() ? "anchorless" : m_radioSessionKind;
+    root["seedPath"] = m_radioSessionSeedPath;
+    root["seedPaths"] = nj::toJsonStringArray(m_radioSessionSeedPaths);
+    std::vector<std::string> sortedRadioPickPaths(m_radioPickPaths.begin(), m_radioPickPaths.end());
+    std::ranges::sort(sortedRadioPickPaths);
+    root["radioPickPaths"] = nj::toJsonStringArray(sortedRadioPickPaths);
+    root["anchorMode"] = m_radioSessionAnchorMode;
+    root["artistName"] = m_radioSessionArtistName;
     root["exploration"] = m_radioSessionExploration;
     m_state->setSetting("radio.session.state", muzaiten::native::dumpJson(root));
 }
@@ -395,7 +407,7 @@ void AppCore::reconcileRadioPendingState()
     const int firstPendingRow = std::max(0, m_player->queueIndex() + 1);
     for (int row = firstPendingRow; row < static_cast<int>(queue.size()); ++row) {
         const std::string &path = queue[static_cast<std::size_t>(row)].path;
-        if (m_radioPickPaths.contains(QString::fromStdString(path))) {
+        if (m_radioPickPaths.contains(path)) {
             orderedPaths.push_back(path);
         }
     }
@@ -419,26 +431,26 @@ void AppCore::maybeRestoreRadioSession()
     if (rawState.empty()) {
         return;
     }
-    namespace jsonqt = muzaiten::jsonqt;
-    const auto parsedRoot = jsonqt::parseJsonObject(QByteArray::fromStdString(rawState));
+    namespace nj = muzaiten::native;
+    const auto parsedRoot = nj::parseJsonObject(rawState);
     if (!parsedRoot) {
         muzaiten::native::logInfof("radio-restore: clearing malformed session state JSON");
         clearRadioSessionState();
         return;
     }
     const auto &root = *parsedRoot;
-    if (!jsonqt::boolField(root, "active", false)) {
+    if (!nj::getBool(root, "active", false)) {
         clearRadioSessionState();
         return;
     }
 
     RestoredRadioRequest request;
     request.state = root;
-    request.kind = jsonqt::qstr(root, "kind").toStdString();
-    request.anchorMode = jsonqt::qstr(root, "anchorMode") == QLatin1String("drift")
+    request.kind = nj::getString(root, "kind");
+    request.anchorMode = nj::getString(root, "anchorMode") == "drift"
         ? std::string("drift")
         : std::string("pinned");
-    request.exploration = std::clamp(jsonqt::intField(root, "exploration", kDefaultRadioExploration),
+    request.exploration = std::clamp(nj::getInt(root, "exploration", kDefaultRadioExploration),
                                      0, 100);
     request.nowSecs = nowEpochSecs();
     request.weights = radioScoringWeights();
@@ -447,7 +459,7 @@ void AppCore::maybeRestoreRadioSession()
     prepareRestoredRadioSession(request, m_radioRequestId, 0);
 }
 
-void AppCore::prepareRestoredRadioSession(const RestoredRadioRequest &request, quint64 requestId,
+void AppCore::prepareRestoredRadioSession(const RestoredRadioRequest &request, std::uint64_t requestId,
                                           int attempt, int artistRevalidations)
 {
     prepareRadioOnWorker<RestoredRadio>(
@@ -528,30 +540,30 @@ void AppCore::finishRestoredRadioSession(const RestoredRadioRequest &request, Re
     }
 
     const muzaiten::native::Json &root = request.state;
-    namespace jsonqt = muzaiten::jsonqt;
+    namespace nj = muzaiten::native;
     replaceRadioSession(std::make_unique<RadioSession>(std::move(*restored.session)));
     if (!restored.groupPeers.empty()) {
         m_radioGroupPeers = std::make_shared<const RadioSources::GroupPeersMap>(std::move(restored.groupPeers));
     }
     m_radioSessionWeights = request.weights;
     m_radioSessionDecay = request.sessionDecay;
-    m_radioSessionKind = QString::fromStdString(request.kind);
-    m_radioSessionSeedPaths = jsonqt::qstrListFromStd(restored.seedPaths);
-    m_radioSessionSeedPath = QString::fromStdString(restored.seedPath);
-    m_radioSessionAnchorMode = QString::fromStdString(request.anchorMode);
-    m_radioSessionArtistName = QString::fromStdString(restored.artistName);
+    m_radioSessionKind = request.kind;
+    m_radioSessionSeedPaths = restored.seedPaths;
+    m_radioSessionSeedPath = restored.seedPath;
+    m_radioSessionAnchorMode = request.anchorMode;
+    m_radioSessionArtistName = restored.artistName;
     m_radioSessionExploration = request.exploration;
     m_radioAdventurous = false;
     m_radioShuffleSessionActive = false;
     m_radioPickPaths.clear();
-    const QSet<QString> persistedRadioPickPaths = jsonqt::hasField(root, "radioPickPaths")
-        ? stringSetFromJson(jsonqt::fieldArray(root, "radioPickPaths"))
-        : jsonqt::hasField(root, "pendingPaths")
-            ? stringSetFromJson(jsonqt::fieldArray(root, "pendingPaths"))
-            : stringSetFromJson(jsonqt::fieldArray(root, "usedPaths"));
+    const std::unordered_set<std::string> persistedRadioPickPaths = nj::hasField(root, "radioPickPaths")
+        ? stringSetFromJson(nj::getArrayOrEmpty(root, "radioPickPaths"))
+        : nj::hasField(root, "pendingPaths")
+            ? stringSetFromJson(nj::getArrayOrEmpty(root, "pendingPaths"))
+            : stringSetFromJson(nj::getArrayOrEmpty(root, "usedPaths"));
     const std::unordered_set<std::string> anchorPaths(restored.seedPaths.begin(), restored.seedPaths.end());
     for (const Track &track : m_player->queue()) {
-        const QString qPath = QString::fromStdString(track.path);
+        const std::string qPath = track.path;
         if (!anchorPaths.contains(track.path) && persistedRadioPickPaths.contains(qPath)) {
             m_radioPickPaths.insert(qPath);
         }
@@ -630,7 +642,7 @@ bool AppCore::commitRadioPicks(const Track &pick)
     recordRadioPicks(proposal->picks);
     if (proposal->markPicksAsRadio) {
         for (const Track &track : proposal->picks) {
-            m_radioPickPaths.insert(QString::fromStdString(track.path));
+            m_radioPickPaths.insert(track.path);
         }
     }
     // After the picks are marked, since the saved document carries the pick
@@ -655,7 +667,7 @@ void AppCore::syncRadioShuffleSession()
             m_radioSessionKind.clear();
             m_radioSessionSeedPaths.clear();
             m_radioSessionSeedPath.clear();
-            m_radioSessionAnchorMode = QStringLiteral("pinned");
+            m_radioSessionAnchorMode = "pinned";
             m_radioSessionArtistName.clear();
             m_player->setRadioProvider({});
         }
@@ -668,7 +680,7 @@ void AppCore::syncRadioShuffleSession()
     prepareRadioShuffleSession(currentPath, ++m_radioShuffleSyncId, 0);
 }
 
-void AppCore::prepareRadioShuffleSession(const std::string &currentPath, quint64 syncId, int attempt)
+void AppCore::prepareRadioShuffleSession(const std::string &currentPath, std::uint64_t syncId, int attempt)
 {
     prepareRadioOnWorker<ShuffleRadioInputs>(
         [currentPath](const RadioSources &sources) { return prepareShuffleRadio(sources, currentPath); },
@@ -703,7 +715,7 @@ void AppCore::finishRadioShuffleSession(ShuffleRadioInputs inputs)
         m_radioSessionKind.clear();
         m_radioSessionSeedPaths.clear();
         m_radioSessionSeedPath.clear();
-        m_radioSessionAnchorMode = QStringLiteral("pinned");
+        m_radioSessionAnchorMode = "pinned";
         m_radioSessionArtistName.clear();
         m_player->setRadioProvider({});
         return;
@@ -718,10 +730,10 @@ void AppCore::finishRadioShuffleSession(ShuffleRadioInputs inputs)
     if (!inputs.groupPeers.empty()) {
         m_radioGroupPeers = std::make_shared<const RadioSources::GroupPeersMap>(std::move(inputs.groupPeers));
     }
-    m_radioSessionKind = QStringLiteral("anchorless");
+    m_radioSessionKind = "anchorless";
     m_radioSessionSeedPaths.clear();
     m_radioSessionSeedPath.clear();
-    m_radioSessionAnchorMode = QStringLiteral("pinned");
+    m_radioSessionAnchorMode = "pinned";
     m_radioSessionArtistName.clear();
     m_radioSessionExploration = radioExploration();
     m_radioShuffleSessionActive = true;
@@ -731,12 +743,12 @@ void AppCore::finishRadioShuffleSession(ShuffleRadioInputs inputs)
     }
 }
 
-bool AppCore::startRadio(const QString &seedPath)
+bool AppCore::startRadio(const std::string &seedPath)
 {
-    return startRadio(QStringList{seedPath}, false);
+    return startRadio(std::vector<std::string>{seedPath}, false);
 }
 
-bool AppCore::startRadio(const QStringList &requestedSeedPaths, bool preserveQueueHistory)
+bool AppCore::startRadio(const std::vector<std::string> &requestedSeedPaths, bool preserveQueueHistory)
 {
     if (m_database == nullptr || m_player == nullptr) {
         return false;
@@ -747,8 +759,8 @@ bool AppCore::startRadio(const QStringList &requestedSeedPaths, bool preserveQue
     std::unordered_set<std::string> seenRequestedPaths;
     std::unordered_set<std::string> seenResolvedPaths;
     const auto sources = radioSources();
-    for (const QString &requestedPathQ : requestedSeedPaths) {
-        const std::string requestedPath = requestedPathQ.toStdString();
+    for (const std::string &requestedPathQ : requestedSeedPaths) {
+        const std::string requestedPath = requestedPathQ;
         if (requestedPath.empty() || seenRequestedPaths.contains(requestedPath)) {
             continue;
         }
@@ -770,24 +782,24 @@ bool AppCore::startRadio(const QStringList &requestedSeedPaths, bool preserveQue
     }
 
     m_queueSession->pushQueueSnapshotToBacklog(
-        m_queueSession->captureCurrentQueueSnapshot(QStringLiteral("radio")));
-    const quint64 requestId = ++m_radioRequestId;
+        m_queueSession->captureCurrentQueueSnapshot("radio"));
+    const std::uint64_t requestId = ++m_radioRequestId;
     ++m_radioQueueRevision;
     cancelRadioStartPreparation();
     replaceRadioSession({});
     m_radioPickPaths.clear();
     m_radioShuffleSessionActive = false;
-    m_radioSessionKind = QStringLiteral("seeded");
-    m_radioSessionSeedPaths = muzaiten::jsonqt::qstrListFromStd(seedPaths);
-    m_radioSessionSeedPath = QString::fromStdString(seedPaths.front());
+    m_radioSessionKind = "seeded";
+    m_radioSessionSeedPaths = seedPaths;
+    m_radioSessionSeedPath = seedPaths.front();
     m_radioSessionAnchorMode = radioAnchorMode();
     m_radioSessionArtistName.clear();
     m_radioBatchSize = std::clamp(
-        QString::fromStdString(m_database->setting("radio.batchSize", std::to_string(kDefaultRadioBatchSize))).toInt(),
+        parseIntOr(m_database->setting("radio.batchSize", std::to_string(kDefaultRadioBatchSize)), kDefaultRadioBatchSize),
         1, 100);
     m_radioRefillThreshold = std::clamp(
-        QString::fromStdString(m_database->setting("radio.refillThreshold",
-                                                   std::to_string(kDefaultRadioRefillThreshold))).toInt(),
+        parseIntOr(m_database->setting("radio.refillThreshold",
+                                       std::to_string(kDefaultRadioRefillThreshold)), kDefaultRadioRefillThreshold),
         0, 100);
 
     m_player->setRadioProvider({});
@@ -867,7 +879,7 @@ void AppCore::prepareRadioStart(Prepare prepare, Usable usable, Install install,
 
 template <typename Result, typename Prepare, typename Usable, typename Install>
 void AppCore::prepareRadioStartAttempt(Prepare prepare, Usable usable, Install install, RadioStartHooks hooks,
-                                       quint64 requestId, quint64 preparationId, int attempt)
+                                       std::uint64_t requestId, std::uint64_t preparationId, int attempt)
 {
     prepareRadioOnWorker<Result>(
         prepare,
@@ -907,7 +919,7 @@ void AppCore::prepareRadioStartAttempt(Prepare prepare, Usable usable, Install i
                 report(RadioStartOutcome::Unavailable);
                 return;
             }
-            const muzaiten::native::Json backlogSnapshot = m_queueSession->captureCurrentQueueSnapshot(QStringLiteral("radio"));
+            const muzaiten::native::Json backlogSnapshot = m_queueSession->captureCurrentQueueSnapshot("radio");
             if (m_radioPreparationBeforeCommitHook) {
                 m_radioPreparationBeforeCommitHook();
             }
@@ -928,7 +940,7 @@ void AppCore::prepareRadioStartAttempt(Prepare prepare, Usable usable, Install i
         });
 }
 
-void AppCore::prepareSeededRadioStart(const std::vector<std::string> &seedPaths, quint64 requestId, int attempt)
+void AppCore::prepareSeededRadioStart(const std::vector<std::string> &seedPaths, std::uint64_t requestId, int attempt)
 {
     prepareRadioOnWorker<SeededRadioInputs>(
         [seedPaths](const RadioSources &sources) { return prepareSeededRadio(sources, seedPaths); },
@@ -974,20 +986,20 @@ void AppCore::finishSeededRadioStart(SeededRadioInputs inputs)
     // An armed "adventurous" boost wins over the persisted value for this
     // session's start (one-shot: consumed below regardless of which branch fires).
     const int persistedExploration = std::clamp(
-        QString::fromStdString(m_database->setting("radio.exploration", std::to_string(kDefaultRadioExploration))).toInt(),
+        parseIntOr(m_database->setting("radio.exploration", std::to_string(kDefaultRadioExploration)), kDefaultRadioExploration),
         0, 100);
     const int exploration = m_radioAdventurous ? kAdventurousExploration : persistedExploration;
     m_radioAdventurous = false;
 
-    m_radioSessionSeedPaths = muzaiten::jsonqt::qstrListFromStd(inputs.seedPaths);
-    m_radioSessionSeedPath = QString::fromStdString(inputs.seedPaths.front());
+    m_radioSessionSeedPaths = inputs.seedPaths;
+    m_radioSessionSeedPath = inputs.seedPaths.front();
     m_radioSessionExploration = exploration;
     m_radioSessionWeights = radioScoringWeights();
     m_radioSessionDecay = radioSessionDecay();
-    const QString anchorMode = m_radioSessionAnchorMode == QLatin1String("drift")
-        ? QStringLiteral("drift")
-        : QStringLiteral("pinned");
-    if (anchorMode == QLatin1String("pinned") && inputs.anchors.size() == 1) {
+    const std::string anchorMode = m_radioSessionAnchorMode == "drift"
+        ? "drift"
+        : "pinned";
+    if (anchorMode == "pinned" && inputs.anchors.size() == 1) {
         replaceRadioSession(m_radioSessionFactory.makeSeeded
             ? m_radioSessionFactory.makeSeeded(
                   std::move(inputs.pool), std::move(inputs.affinities), std::move(inputs.genreIdf),
@@ -998,7 +1010,7 @@ void AppCore::finishSeededRadioStart(SeededRadioInputs inputs)
                   inputs.anchors.front(), exploration, nowEpochSecs(), nullptr,
                   m_radioSessionWeights, std::move(inputs.embeddings), m_radioSessionDecay));
     } else {
-        const RadioSession::ContextMode contextMode = anchorMode == QLatin1String("drift")
+        const RadioSession::ContextMode contextMode = anchorMode == "drift"
             ? RadioSession::ContextMode::MovingContext
             : RadioSession::ContextMode::PermanentAnchor;
         replaceRadioSession(std::make_unique<RadioSession>(
@@ -1030,13 +1042,13 @@ void AppCore::finishSeededRadioStart(SeededRadioInputs inputs)
     saveRadioSessionState();
 }
 
-bool AppCore::startArtistRadio(const QString &artistName, RadioStartHooks hooks)
+bool AppCore::startArtistRadio(const std::string &artistName, RadioStartHooks hooks)
 {
     if (m_database == nullptr || m_player == nullptr) {
         return false;
     }
-    const QString trimmedArtist = artistName.trimmed();
-    const std::string trimmedArtistStd = trimmedArtist.toStdString();
+    const std::string trimmedArtist = muzaiten::native::trimUnicode(artistName);
+    const std::string trimmedArtistStd = trimmedArtist;
     if (trimmedArtistStd.empty() || (!m_selectedHistory && radioSources().tracksForArtist(trimmedArtistStd).empty())) {
         return false;
     }
@@ -1057,25 +1069,25 @@ bool AppCore::startArtistRadio(const QString &artistName, RadioStartHooks hooks)
     return true;
 }
 
-void AppCore::finishArtistRadioStart(const QString &artistName, ArtistRadioInputs inputs)
+void AppCore::finishArtistRadioStart(const std::string &artistName, ArtistRadioInputs inputs)
 {
     ++m_radioRequestId;
     ++m_radioQueueRevision;
     setRadioLoading(false);
 
     const int persistedExploration = std::clamp(
-        QString::fromStdString(m_database->setting("radio.exploration", std::to_string(kDefaultRadioExploration))).toInt(),
+        parseIntOr(m_database->setting("radio.exploration", std::to_string(kDefaultRadioExploration)), kDefaultRadioExploration),
         0, 100);
     const int exploration = m_radioAdventurous ? kAdventurousExploration : persistedExploration;
     m_radioAdventurous = false;
 
     m_radioBatchSize = std::clamp(
-        QString::fromStdString(m_database->setting("radio.batchSize", std::to_string(kDefaultRadioBatchSize))).toInt(),
+        parseIntOr(m_database->setting("radio.batchSize", std::to_string(kDefaultRadioBatchSize)), kDefaultRadioBatchSize),
         1, 100);
     m_radioPickPaths.clear();
-    m_radioPickPaths.insert(QString::fromStdString(inputs.representative.path));
+    m_radioPickPaths.insert(inputs.representative.path);
     m_radioShuffleSessionActive = false;
-    m_radioSessionKind = QStringLiteral("artist");
+    m_radioSessionKind = "artist";
     m_radioSessionSeedPaths.clear();
     m_radioSessionSeedPath.clear();
     m_radioSessionAnchorMode = radioAnchorMode();
@@ -1084,7 +1096,7 @@ void AppCore::finishArtistRadioStart(const QString &artistName, ArtistRadioInput
 
     m_radioSessionWeights = radioScoringWeights();
     m_radioSessionDecay = radioSessionDecay();
-    if (m_radioSessionAnchorMode == QLatin1String("drift")) {
+    if (m_radioSessionAnchorMode == "drift") {
         replaceRadioSession(std::make_unique<RadioSession>(
             std::move(inputs.pool), std::move(inputs.affinities), std::move(inputs.genreIdf),
             std::vector<TrackScorer::Candidate>{inputs.seedCandidate}, RadioSession::ContextMode::MovingContext,
@@ -1111,16 +1123,16 @@ void AppCore::finishArtistRadioStart(const QString &artistName, ArtistRadioInput
     saveRadioSessionState();
 }
 
-QString AppCore::activeTasteSeedName() const
+std::string AppCore::activeTasteSeedName() const
 {
-    return m_radioSession == nullptr ? QString{} : QString::fromStdString(m_radioSession->tasteProfileName());
+    return m_radioSession == nullptr ? std::string{} : m_radioSession->tasteProfileName();
 }
 
-AppCore::TasteRadioStart AppCore::startTasteRadio(const QString &name, RadioStartHooks hooks)
+AppCore::TasteRadioStart AppCore::startTasteRadio(const std::string &name, RadioStartHooks hooks)
 {
     std::map<std::string, TasteProfile> profiles;
     std::string error;
-    const std::string nameStd = name.toStdString();
+    const std::string nameStd = name;
     if (!TasteProfiles::load(&profiles, &error) || !profiles.contains(nameStd) || m_database == nullptr) {
         return TasteRadioStart::Unavailable;
     }
@@ -1132,22 +1144,22 @@ AppCore::TasteRadioStart AppCore::startTasteRadio(const QString &name, RadioStar
     if (TasteProfiles::exceedsBound(TasteProfiles::withAliases(profiles[nameStd], aliases))) {
         return TasteRadioStart::TooLarge;
     }
-    return startPoolRadio(QStringLiteral("taste"), &profiles[nameStd], name, std::move(hooks))
+    return startPoolRadio("taste", &profiles[nameStd], name, std::move(hooks))
         ? TasteRadioStart::Started : TasteRadioStart::Unavailable;
 }
 
-bool AppCore::startMix(const QString &mode, RadioStartHooks hooks)
+bool AppCore::startMix(const std::string &mode, RadioStartHooks hooks)
 {
-    if (!RadioMix::modeFromString(mode.toStdString())) {
+    if (!RadioMix::modeFromString(mode)) {
         return false;
     }
     return startPoolRadio(mode, nullptr, {}, std::move(hooks));
 }
 
-bool AppCore::startPoolRadio(const QString &mode, const TasteProfile *taste, const QString &name,
+bool AppCore::startPoolRadio(const std::string &mode, const TasteProfile *taste, const std::string &name,
                              RadioStartHooks hooks)
 {
-    const std::string modeStd = mode.toStdString();
+    const std::string modeStd = mode;
     const std::optional<RadioMix::Mode> mixMode = RadioMix::modeFromString(modeStd);
     if ((!mixMode && taste == nullptr) || m_database == nullptr || m_player == nullptr) {
         return false;
@@ -1158,12 +1170,12 @@ bool AppCore::startPoolRadio(const QString &mode, const TasteProfile *taste, con
     if (taste != nullptr) {
         request.taste = *taste;
     }
-    request.tasteName = name.toStdString();
+    request.tasteName = name;
     request.batchSize = std::clamp(
-        QString::fromStdString(m_database->setting("radio.batchSize", std::to_string(kDefaultRadioBatchSize))).toInt(),
+        parseIntOr(m_database->setting("radio.batchSize", std::to_string(kDefaultRadioBatchSize)), kDefaultRadioBatchSize),
         1, 100);
     const int persistedExploration = std::clamp(
-        QString::fromStdString(m_database->setting("radio.exploration", std::to_string(kDefaultRadioExploration))).toInt(),
+        parseIntOr(m_database->setting("radio.exploration", std::to_string(kDefaultRadioExploration)), kDefaultRadioExploration),
         0, 100);
     request.exploration = m_radioAdventurous ? kAdventurousExploration : persistedExploration;
     request.weights = radioScoringWeights();
@@ -1216,10 +1228,10 @@ void AppCore::finishPoolRadioStart(const PoolRadioRequest &request, PoolRadioSta
     m_radioAdventurous = false;
     m_radioPickPaths.clear();
     m_radioShuffleSessionActive = false;
-    m_radioSessionKind = QString::fromStdString(request.mode).trimmed().toLower();
+    m_radioSessionKind = muzaiten::native::toLowerAscii(muzaiten::native::trimUnicode(request.mode));
     m_radioSessionSeedPaths.clear();
     m_radioSessionSeedPath.clear();
-    m_radioSessionAnchorMode = QStringLiteral("pinned");
+    m_radioSessionAnchorMode = "pinned";
     m_radioSessionArtistName.clear();
     m_radioSessionExploration = request.exploration;
     replaceRadioSession(std::make_unique<RadioSession>(std::move(*start.session)));
@@ -1229,7 +1241,7 @@ void AppCore::finishPoolRadioStart(const PoolRadioRequest &request, PoolRadioSta
     recordRadioPicks(start.picks);
     for (const Track &track : start.picks) {
         if (!track.path.empty()) {
-            m_radioPickPaths.insert(QString::fromStdString(track.path));
+            m_radioPickPaths.insert(track.path);
         }
     }
 
@@ -1237,7 +1249,7 @@ void AppCore::finishPoolRadioStart(const PoolRadioRequest &request, PoolRadioSta
     m_player->setRadioActive(true);
     m_radioTopUpInProgress = true;
     m_player->clearAll();
-    if (m_queueSession) m_queueSession->beginGeneratedBatch(QStringLiteral("radio"), true);
+    if (m_queueSession) m_queueSession->beginGeneratedBatch("radio", true);
     m_player->injectTracks(start.picks);
     m_player->playAt(0, true, false, /*explicitJump=*/true);
     m_radioTopUpInProgress = false;
@@ -1250,7 +1262,7 @@ void AppCore::cancelRadioStartPreparation()
     setRadioStartPreparing(false);
 }
 
-void AppCore::cancelRadioStartPreparation(quint64 preparationId)
+void AppCore::cancelRadioStartPreparation(std::uint64_t preparationId)
 {
     if (preparationId == 0 || preparationId != m_radioStartPreparationId) {
         return;
@@ -1274,7 +1286,7 @@ void AppCore::stopRadio()
     m_radioSessionKind.clear();
     m_radioSessionSeedPaths.clear();
     m_radioSessionSeedPath.clear();
-    m_radioSessionAnchorMode = QStringLiteral("pinned");
+    m_radioSessionAnchorMode = "pinned";
     m_radioSessionArtistName.clear();
     // "Resets when a session ends" -- see setRadioAdventurous's doc comment.
     m_radioAdventurous = false;
@@ -1300,40 +1312,40 @@ void AppCore::setRadioStartPreparing(bool preparing)
     if (m_player && m_player->radioActive()) dynamicQueueStateChanged();
 }
 
-QString AppCore::radioPickReason(const QString &path) const
+std::string AppCore::radioPickReason(const std::string &path) const
 {
     if (!m_radioSession) {
         return {};
     }
 
-    const auto components = m_radioSession->reasonComponentsFor(path.toStdString());
+    const auto components = m_radioSession->reasonComponentsFor(path);
     if (components.empty()) {
         return {};
     }
 
-    const QString sentence = QString::fromStdString(ReasonText::sentence(components));
-    const QString breakdown = QString::fromStdString(ReasonText::breakdown(components));
-    if (sentence.isEmpty()) {
+    const std::string sentence = ReasonText::sentence(components);
+    const std::string breakdown = ReasonText::breakdown(components);
+    if (sentence.empty()) {
         return breakdown;
     }
-    if (breakdown.isEmpty()) {
+    if (breakdown.empty()) {
         return sentence;
     }
-    return sentence + QLatin1Char('\n') + breakdown;
+    return sentence + '\n' + breakdown;
 }
 
-QHash<QString, QString> AppCore::radioPickReasonsForPaths(const QSet<QString> &paths) const
+std::unordered_map<std::string, std::string> AppCore::radioPickReasonsForPaths(const std::unordered_set<std::string> &paths) const
 {
-    QHash<QString, QString> reasons;
+    std::unordered_map<std::string, std::string> reasons;
     if (!m_radioSession) return reasons;
     for (const auto &path : paths) {
         const auto reason = radioPickReason(path);
-        if (!reason.isEmpty()) reasons.insert(path, reason);
+        if (!reason.empty()) reasons.insert_or_assign(path, reason);
     }
     return reasons;
 }
 
-bool AppCore::trackFlag(const QString &trackPath, const QString &flag) const
+bool AppCore::trackFlag(const std::string &trackPath, const std::string &flag) const
 {
     if (m_database == nullptr) {
         return false;
@@ -1342,11 +1354,11 @@ bool AppCore::trackFlag(const QString &trackPath, const QString &flag) const
     if (!parsed.has_value()) {
         return false;
     }
-    return radioSources().trackFlag(trackPath.toStdString(), *parsed);
+    return radioSources().trackFlag(trackPath, *parsed);
 }
 
 void AppCore::editGenreSettings(muzaiten::domain::GenreSettingsEdit edit, muzaiten::native::AliveToken requester,
-    std::function<void(muzaiten::domain::CoreResult<QString>)> reply)
+    std::function<void(muzaiten::domain::CoreResult<std::string>)> reply)
 {
     using namespace muzaiten::domain;
     if (!m_catalogueOwner || m_shutdownStarted) {
@@ -1355,13 +1367,13 @@ void AppCore::editGenreSettings(muzaiten::domain::GenreSettingsEdit edit, muzait
     }
     auto submitted = m_catalogueOwner->submit(std::move(requester), std::move(edit),
         [reply = std::move(reply)](CoreResult<std::string> res) {
-            if (res) reply(QString::fromStdString(*res));
+            if (res) reply(*res);
             else reply(std::unexpected(res.error()));
         });
     if (!submitted) reply(std::unexpected(submitted.error()));
 }
 
-void AppCore::editContentGroupPin(qint64 groupId, const QString &path, muzaiten::native::AliveToken requester,
+void AppCore::editContentGroupPin(std::int64_t groupId, const std::string &path, muzaiten::native::AliveToken requester,
     std::function<void(muzaiten::domain::CoreResult<void>)> reply)
 {
     using namespace muzaiten::domain;
@@ -1373,7 +1385,7 @@ void AppCore::editContentGroupPin(qint64 groupId, const QString &path, muzaiten:
         reply(std::unexpected(CoreError{CoreErrorCode::Rejected, "Content group id must be non-negative"}));
         return;
     }
-    FeatureStore features(featuresPath().toStdString());
+    FeatureStore features(featuresPath());
     if (!features.isOpen()) {
         reply(std::unexpected(CoreError{CoreErrorCode::Unopened, "Analysis features are unavailable"}));
         return;
@@ -1396,7 +1408,7 @@ void AppCore::editContentGroupPin(qint64 groupId, const QString &path, muzaiten:
     }
     EditRadioAnnotations edit{RadioAnnotation::ContentPin, nowEpochMs(), {}};
     std::unordered_set<std::string> seenFiles;
-    const std::string pathStd = path.toStdString();
+    const std::string pathStd = path;
     bool matched = pathStd.empty();
     for (const auto &member : analysis->pathsInGroup(groupId)) {
         const auto file = files->find(member);
@@ -1452,11 +1464,11 @@ std::string AppCore::resolveExtensionFlagRecording(const muzaiten::domain::CoreS
         return match.found() ? match.recordingId : std::string{};
     };
 
-    if (auto id = heldInCore(edit.recordingId.toStdString()); !id.empty()) return id;
+    if (auto id = heldInCore(edit.recordingId); !id.empty()) return id;
 
-    const std::string editListingStd = edit.extensionListingId.toStdString();
-    const std::string editOccStd = edit.queueOccurrenceId.toStdString();
-    const std::string editPathStd = edit.path.toStdString();
+    const std::string editListingStd = edit.extensionListingId;
+    const std::string editOccStd = edit.queueOccurrenceId;
+    const std::string editPathStd = edit.path;
     const bool hasExplicitOwner = edit.ownerKey.has_value()
         || !editListingStd.empty()
         || !editOccStd.empty();
@@ -1567,10 +1579,10 @@ std::string AppCore::resolveExtensionFlagRecording(const muzaiten::domain::CoreS
     return match.found() ? match.recordingId : std::string{};
 }
 
-bool AppCore::setTrackFlagForSong(const Track &track, const QString &flag, bool on, QStringList *changedPaths)
+bool AppCore::setTrackFlagForSong(const Track &track, const std::string &flag, bool on, std::vector<std::string> *changedPaths)
 {
     if (!track.hasServiceSource()) {
-        return setTrackFlagForSong(QString::fromStdString(track.path), flag, on, changedPaths);
+        return setTrackFlagForSong(track.path, flag, on, changedPaths);
     }
     if (m_database == nullptr) return false;
     const std::optional<Database::TrackFlag> parsed = trackFlagFromName(flag);
@@ -1582,16 +1594,16 @@ bool AppCore::setTrackFlagForSong(const Track &track, const QString &flag, bool 
     if (!core) return false;
     const auto routing = serviceRouting();
     TrackFlagEdit flagEdit;
-    flagEdit.path = QString::fromStdString(track.path);
+    flagEdit.path = track.path;
     flagEdit.on = on;
     flagEdit.ownerKey = extensionTrackOwnerKey(track, routing.get());
     if (track.localCatalogue) {
-        flagEdit.recordingId = QString::fromStdString(!track.localCatalogue->recording.empty()
+        flagEdit.recordingId = !track.localCatalogue->recording.empty()
             ? track.localCatalogue->recording
-            : track.localCatalogue->observedRecording);
+            : track.localCatalogue->observedRecording;
     }
-    flagEdit.extensionListingId = QString::fromStdString(track.extensionListingId);
-    flagEdit.queueOccurrenceId = QString::fromStdString(track.queueOccurrenceId);
+    flagEdit.extensionListingId = track.extensionListingId;
+    flagEdit.queueOccurrenceId = track.queueOccurrenceId;
     std::string recordingId = resolveExtensionFlagRecording(*core, *routing, flagEdit);
     if (recordingId.empty()) return false;
 
@@ -1610,11 +1622,11 @@ bool AppCore::setTrackFlagForSong(const Track &track, const QString &flag, bool 
     if (sent) {
         while (!finished) loop.runOnce(50);
     }
-    if (committed && changedPaths) *changedPaths = QStringList{QString::fromStdString(track.path)};
+    if (committed && changedPaths) *changedPaths = std::vector<std::string>{track.path};
     return committed;
 }
 
-bool AppCore::setTrackFlagForSong(const QString &trackPath, const QString &flag, bool on, QStringList *changedPaths)
+bool AppCore::setTrackFlagForSong(const std::string &trackPath, const std::string &flag, bool on, std::vector<std::string> *changedPaths)
 {
     if (m_database == nullptr) {
         return false;
@@ -1624,8 +1636,8 @@ bool AppCore::setTrackFlagForSong(const QString &trackPath, const QString &flag,
         return false;
     }
 
-    const QStringList paths = pathsForSongKeyOfTrack(trackPath);
-    if (paths.isEmpty() && !isExtensionMedia(trackPath.toStdString())) {
+    const std::vector<std::string> paths = pathsForSongKeyOfTrack(trackPath);
+    if (paths.empty() && !isExtensionMedia(trackPath)) {
         return false;
     }
     if (m_selectedHistory) {
@@ -1633,7 +1645,7 @@ bool AppCore::setTrackFlagForSong(const QString &trackPath, const QString &flag,
         if (!m_catalogueOwner || m_shutdownStarted) return false;
         const auto key = *parsed == Database::TrackFlag::NeverRadio ? RadioAnnotation::NeverRadio : RadioAnnotation::NoLearn;
         EditRadioAnnotations edit{key, nowEpochMs(), {}};
-        if (paths.isEmpty()) {
+        if (paths.empty()) {
             const auto core = CoreStore::open(m_selectedHistory->corePath());
             if (!core) return false;
             const auto routing = serviceRouting();
@@ -1647,7 +1659,7 @@ bool AppCore::setTrackFlagForSong(const QString &trackPath, const QString &flag,
             const auto sources = radioSources();
             std::unordered_set<std::string> subjects;
             for (const auto &path : paths) {
-                const auto track = sources.trackForPath(path.toStdString());
+                const auto track = sources.trackForPath(path);
                 if (!track.localCatalogue) return false;
                 const auto &recording = track.localCatalogue->observedRecording;
                 if (!subjects.contains(recording)) {
@@ -1667,11 +1679,11 @@ bool AppCore::setTrackFlagForSong(const QString &trackPath, const QString &flag,
         if (sent) {
             while (!finished) loop.runOnce(50);
         }
-        if (committed && changedPaths) *changedPaths = paths.isEmpty() ? QStringList{trackPath} : paths;
+        if (committed && changedPaths) *changedPaths = paths.empty() ? std::vector<std::string>{trackPath} : paths;
         return committed;
     }
-    for (const QString &path : paths) {
-        if (!m_database->setTrackFlag(path.toStdString(), parsed.value(), on)) {
+    for (const std::string &path : paths) {
+        if (!m_database->setTrackFlag(path, parsed.value(), on)) {
             return false;
         }
     }
@@ -1679,28 +1691,28 @@ bool AppCore::setTrackFlagForSong(const QString &trackPath, const QString &flag,
     return true;
 }
 
-void AppCore::setTrackFlagForSongAsync(const QString &trackPath, const QString &flag, bool on,
-                                       std::function<void(bool, QStringList)> reply)
+void AppCore::setTrackFlagForSongAsync(const std::string &trackPath, const std::string &flag, bool on,
+                                       std::function<void(bool, std::vector<std::string>)> reply)
 {
     setTrackFlagsForSongsAsync(flag, {{trackPath, on}},
-        [reply = std::move(reply)](QVector<TrackFlagEditResult> results) {
+        [reply = std::move(reply)](std::vector<TrackFlagEditResult> results) {
             if (!reply) return;
-            if (!results.isEmpty() && results.first().ok) reply(true, results.first().changedPaths);
+            if (!results.empty() && results.front().ok) reply(true, results.front().changedPaths);
             else reply(false, {});
         });
 }
 
-void AppCore::setTrackFlagsForSongsAsync(const QString &flag, const QVector<TrackFlagEdit> &edits,
-                                         std::function<void(QVector<TrackFlagEditResult>)> reply)
+void AppCore::setTrackFlagsForSongsAsync(const std::string &flag, const std::vector<TrackFlagEdit> &edits,
+                                         std::function<void(std::vector<TrackFlagEditResult>)> reply)
 {
     const auto failAll = [&] {
         if (!reply) return;
-        QVector<TrackFlagEditResult> results;
+        std::vector<TrackFlagEditResult> results;
         results.reserve(edits.size());
         for (const auto &edit : edits) results.push_back({edit.path, false, {}});
         reply(std::move(results));
     };
-    if (edits.isEmpty()) {
+    if (edits.empty()) {
         if (reply) reply({});
         return;
     }
@@ -1714,18 +1726,18 @@ void AppCore::setTrackFlagsForSongsAsync(const QString &flag, const QVector<Trac
         return;
     }
     if (!m_selectedHistory) {
-        QVector<TrackFlagEditResult> results;
+        std::vector<TrackFlagEditResult> results;
         results.reserve(edits.size());
         for (const auto &edit : edits) {
-            const QStringList paths = pathsForSongKeyOfTrack(edit.path);
-            bool ok = !paths.isEmpty();
-            for (const QString &path : paths) {
-                if (!m_database->setTrackFlag(path.toStdString(), parsed.value(), edit.on)) {
+            const std::vector<std::string> paths = pathsForSongKeyOfTrack(edit.path);
+            bool ok = !paths.empty();
+            for (const std::string &path : paths) {
+                if (!m_database->setTrackFlag(path, parsed.value(), edit.on)) {
                     ok = false;
                     break;
                 }
             }
-            results.push_back({edit.path, ok, ok ? paths : QStringList{}});
+            results.push_back({edit.path, ok, ok ? paths : std::vector<std::string>{}});
         }
         if (reply) reply(std::move(results));
         return;
@@ -1739,15 +1751,15 @@ void AppCore::setTrackFlagsForSongsAsync(const QString &flag, const QVector<Trac
 }
 
 struct AppCore::FlagBatchRun {
-    QString flag;
+    std::string flag;
     muzaiten::domain::RadioAnnotation key;
     std::vector<std::pair<std::string, bool>> values;
     std::size_t offset = 0;
     int busyRetries = 0;
-    QVector<TrackFlagEditResult> results;
-    QVector<qsizetype> validIndices;
-    QVector<QStringList> validChangedPaths;
-    std::function<void(QVector<TrackFlagEditResult>)> reply;
+    std::vector<TrackFlagEditResult> results;
+    std::vector<std::ptrdiff_t> validIndices;
+    std::vector<std::vector<std::string>> validChangedPaths;
+    std::function<void(std::vector<TrackFlagEditResult>)> reply;
 };
 
 void AppCore::pumpFlagBatches()
@@ -1761,7 +1773,7 @@ void AppCore::pumpFlagBatches()
         QueuedFlagBatch batch = std::move(*nextIt);
         m_queuedFlagBatches.erase(nextIt);
 
-        QVector<TrackFlagEditResult> results;
+        std::vector<TrackFlagEditResult> results;
         results.reserve(batch.edits.size());
         for (const auto &edit : batch.edits) results.push_back({edit.path, false, {}});
 
@@ -1775,31 +1787,31 @@ void AppCore::pumpFlagBatches()
             ? RadioAnnotation::NeverRadio : RadioAnnotation::NoLearn;
         const auto sources = radioSources();
         std::vector<std::pair<std::string, bool>> values;
-        QHash<QString, std::size_t> subjectIndex;
-        QVector<qsizetype> validIndices;
-        QVector<QStringList> validChangedPaths;
+        std::unordered_map<std::string, std::size_t> subjectIndex;
+        std::vector<std::ptrdiff_t> validIndices;
+        std::vector<std::vector<std::string>> validChangedPaths;
         validIndices.reserve(batch.edits.size());
         validChangedPaths.reserve(batch.edits.size());
 
-        for (qsizetype i = 0; i < batch.edits.size(); ++i) {
+        for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(batch.edits.size()); ++i) {
             const auto &edit = batch.edits.at(i);
-            const QStringList paths = pathsForSongKeyOfTrack(edit.path);
-            if (paths.isEmpty()) {
-                const bool isServiceEdit = isExtensionMedia(edit.path.toStdString())
+            const std::vector<std::string> paths = pathsForSongKeyOfTrack(edit.path);
+            if (paths.empty()) {
+                const bool isServiceEdit = isExtensionMedia(edit.path)
                     || edit.ownerKey.has_value()
-                    || !edit.extensionListingId.isEmpty()
-                    || !edit.recordingId.isEmpty();
+                    || !edit.extensionListingId.empty()
+                    || !edit.recordingId.empty();
                 if (isServiceEdit && m_selectedHistory) {
                     if (const auto core = CoreStore::open(m_selectedHistory->corePath())) {
                         const auto routing = serviceRouting();
                         std::string recordingId = resolveExtensionFlagRecording(*core, *routing, edit);
                         if (!recordingId.empty()) {
-                            const QString recId = QString::fromStdString(recordingId);
-                            const auto existing = subjectIndex.constFind(recId);
+                            const std::string recId = recordingId;
+                            const auto existing = subjectIndex.find(recId);
                             if (existing != subjectIndex.cend()) {
-                                values[*existing].second = edit.on;
+                                values[existing->second].second = edit.on;
                             } else {
-                                subjectIndex.insert(recId, values.size());
+                                subjectIndex.insert_or_assign(recId, values.size());
                                 values.emplace_back(std::move(recordingId), edit.on);
                             }
                             validIndices.push_back(i);
@@ -1813,7 +1825,7 @@ void AppCore::pumpFlagBatches()
             recordings.reserve(static_cast<std::size_t>(paths.size()));
             bool resolvedAll = true;
             for (const auto &path : paths) {
-                const auto track = sources.trackForPath(path.toStdString());
+                const auto track = sources.trackForPath(path);
                 if (!track.localCatalogue || track.localCatalogue->observedRecording.empty()) {
                     resolvedAll = false;
                     break;
@@ -1822,12 +1834,12 @@ void AppCore::pumpFlagBatches()
             }
             if (!resolvedAll) continue;
             for (const auto &recording : recordings) {
-                const QString recQ = QString::fromStdString(recording);
-                const auto existing = subjectIndex.constFind(recQ);
+                const std::string recQ = recording;
+                const auto existing = subjectIndex.find(recQ);
                 if (existing != subjectIndex.cend()) {
-                    values[*existing].second = edit.on;
+                    values[existing->second].second = edit.on;
                 } else {
-                    subjectIndex.insert(recQ, values.size());
+                    subjectIndex.insert_or_assign(recQ, values.size());
                     values.emplace_back(recording, edit.on);
                 }
             }
@@ -1863,7 +1875,7 @@ void AppCore::pumpFlagBatches()
 void AppCore::finishFlagBatchRun(const std::shared_ptr<FlagBatchRun> &run, bool ok)
 {
     if (ok) {
-        for (qsizetype idx = 0; idx < run->validIndices.size(); ++idx) {
+        for (std::ptrdiff_t idx = 0; idx < static_cast<std::ptrdiff_t>(run->validIndices.size()); ++idx) {
             auto &res = run->results[run->validIndices.at(idx)];
             res.ok = true;
             res.changedPaths = run->validChangedPaths.at(idx);
@@ -1872,8 +1884,8 @@ void AppCore::finishFlagBatchRun(const std::shared_ptr<FlagBatchRun> &run, bool 
     auto reply = std::move(run->reply);
     auto results = std::move(run->results);
     if (reply) reply(std::move(results));
-    m_inFlightFlagKinds.remove(run->flag);
-    Q_ASSERT(m_activeFlagSubmits > 0);
+    m_inFlightFlagKinds.erase(run->flag);
+    assert(m_activeFlagSubmits > 0);
     --m_activeFlagSubmits;
     pumpFlagBatches();
 }
@@ -1916,14 +1928,14 @@ void AppCore::submitFlagBatchChunk(std::shared_ptr<FlagBatchRun> run)
     }
 }
 
-int AppCore::forgetTrackBehaviorForSong(const QString &trackPath, bool includeImportedListens)
+int AppCore::forgetTrackBehaviorForSong(const std::string &trackPath, bool includeImportedListens)
 {
-    const QStringList paths = pathsForSongKeyOfTrack(trackPath);
-    if (paths.isEmpty()) return 0;
-    const auto stdPaths = muzaiten::jsonqt::stdListFromQStrList(paths);
+    const std::vector<std::string> paths = pathsForSongKeyOfTrack(trackPath);
+    if (paths.empty()) return 0;
+    const auto stdPaths = paths;
     if (m_selectedHistory) {
-        const auto track = radioSources().trackForPath(trackPath.toStdString());
-        const qint64 occurredAt = nowEpochSecs();
+        const auto track = radioSources().trackForPath(trackPath);
+        const std::int64_t occurredAt = nowEpochSecs();
         muzaiten::native::Json body{
             {"occurred_at", occurredAt},
             {"paths", stdPaths},
@@ -1953,8 +1965,8 @@ int AppCore::forgetTrackBehaviorForSong(const QString &trackPath, bool includeIm
 int AppCore::radioExploration() const
 {
     return m_database
-        ? std::clamp(QString::fromStdString(
-              m_database->setting("radio.exploration", std::to_string(kDefaultRadioExploration))).toInt(), 0, 100)
+        ? std::clamp(
+              parseIntOr(m_database->setting("radio.exploration", std::to_string(kDefaultRadioExploration)), kDefaultRadioExploration), 0, 100)
         : kDefaultRadioExploration;
 }
 
@@ -1999,22 +2011,22 @@ void AppCore::setRadioRefillThreshold(int value0To100)
     maybeTopUpRadioQueue();
 }
 
-QString AppCore::radioAnchorMode() const
+std::string AppCore::radioAnchorMode() const
 {
     if (m_database != nullptr
         && m_database->setting("radio.anchorMode") == "drift") {
-        return QStringLiteral("drift");
+        return "drift";
     }
-    return QStringLiteral("pinned");
+    return "pinned";
 }
 
-void AppCore::setRadioAnchorMode(const QString &mode)
+void AppCore::setRadioAnchorMode(const std::string &mode)
 {
     if (m_database == nullptr) {
         return;
     }
     m_database->setSetting("radio.anchorMode",
-                           mode == QLatin1String("drift") ? "drift" : "pinned");
+                           mode == "drift" ? "drift" : "pinned");
 }
 
 bool AppCore::radioAdventurous() const
@@ -2048,9 +2060,9 @@ void AppCore::appendRadioBatch(int count, bool automatic)
     for (const Track &track : queue) {
         exclude.insert(track.path);
     }
-    const quint64 requestId = m_radioRequestId;
-    const quint64 sessionRevision = m_radioSessionRevision;
-    const quint64 queueRevision = m_radioQueueRevision;
+    const std::uint64_t requestId = m_radioRequestId;
+    const std::uint64_t sessionRevision = m_radioSessionRevision;
+    const std::uint64_t queueRevision = m_radioQueueRevision;
     auto session = std::make_shared<RadioSession>(*m_radioSession);
     auto candidatePicks = std::make_shared<std::vector<Track>>();
     m_radioTopUpInProgress = true;
@@ -2097,7 +2109,7 @@ void AppCore::appendRadioBatch(int count, bool automatic)
         const int firstPendingRow = std::max(0, m_player->queueIndex() + 1);
         for (int row = firstPendingRow; row < static_cast<int>(liveQueue.size()); ++row) {
             const std::string &path = liveQueue[static_cast<std::size_t>(row)].path;
-            if (m_radioPickPaths.contains(QString::fromStdString(path))) {
+            if (m_radioPickPaths.contains(path)) {
                 orderedPendingPaths.push_back(path);
             }
         }
@@ -2120,12 +2132,12 @@ void AppCore::appendRadioBatch(int count, bool automatic)
         ++m_radioSessionRevision;
         recordRadioPicks(picks);
         for (const Track &track : picks) {
-            m_radioPickPaths.insert(QString::fromStdString(track.path));
+            m_radioPickPaths.insert(track.path);
         }
         if (!picks.empty()) {
             // Radio picks are queue-only: PlayerCore::injectTracks reuses the
             // single-JIT injection signal without mirroring into a playlist.
-            if (m_queueSession) m_queueSession->beginGeneratedBatch(QStringLiteral("radio"), false);
+            if (m_queueSession) m_queueSession->beginGeneratedBatch("radio", false);
             m_player->injectTracks(picks);
         }
         saveRadioSessionState();
@@ -2163,9 +2175,9 @@ bool AppCore::refreshRadioPicksBelow(int queueRow)
     }
 
     std::vector<int> staleRows;
-    QStringList stalePaths;
+    std::vector<std::string> stalePaths;
     for (int row = queueRow + 1; row < static_cast<int>(queue.size()); ++row) {
-        const QString qPath = QString::fromStdString(queue[static_cast<std::size_t>(row)].path);
+        const std::string qPath = queue[static_cast<std::size_t>(row)].path;
         if (m_radioPickPaths.contains(qPath)) {
             staleRows.push_back(row);
             stalePaths.push_back(qPath);
@@ -2175,8 +2187,8 @@ bool AppCore::refreshRadioPicksBelow(int queueRow)
         return false;
     }
 
-    for (const QString &path : stalePaths) {
-        m_radioPickPaths.remove(path);
+    for (const std::string &path : stalePaths) {
+        m_radioPickPaths.erase(path);
     }
     m_player->removeRows(staleRows);
     appendRadioBatch(static_cast<int>(staleRows.size()));
@@ -2184,44 +2196,44 @@ bool AppCore::refreshRadioPicksBelow(int queueRow)
 }
 
 
-Track AppCore::ipcPathTrack(const RadioSources &sources, const QString &input) const
+Track AppCore::ipcPathTrack(const RadioSources &sources, const std::string &input) const
 {
-    const std::string inputStd = input.toStdString();
+    const std::string inputStd = input;
     if (inputStd.empty() || TrackJson::publicPath(inputStd) != inputStd || isExtensionMedia(inputStd)) return {};
     if (!isRegularFile(input)) return {};
     const auto path = absoluteFilePath(input);
-    const std::string pathStd = path.toStdString();
+    const std::string pathStd = path;
     auto track = sources.trackForPath(pathStd);
     if (m_selectedHistory) return track;
     if (track.path.empty()) {
         track.path = pathStd;
-        track.parentDir = parentDirPath(path).toStdString();
-        track.filename = fileNameOf(path).toStdString();
-        track.title = completeBaseNameOf(path).toStdString();
+        track.parentDir = parentDirPath(path);
+        track.filename = fileNameOf(path);
+        track.title = completeBaseNameOf(path);
     }
     return track;
 }
 
-QString AppCore::queuePrecondition(const muzaiten::native::Json &args) const
+std::string AppCore::queuePrecondition(const muzaiten::native::Json &args) const
 {
-    const auto *expected = muzaiten::jsonqt::findField(args, "revision");
+    const auto *expected = muzaiten::native::findField(args, "revision");
     if (!expected) return {};
-    const auto revision = muzaiten::jsonqt::int64Val(*expected, -1);
-    if (revision < 0 || static_cast<quint64>(revision) != m_player->queueRevision())
-        return QStringLiteral("Queue revision is stale or invalid");
+    const auto revision = muzaiten::native::getInt64Or(*expected, -1);
+    if (revision < 0 || static_cast<std::uint64_t>(revision) != m_player->queueRevision())
+        return "Queue revision is stale or invalid";
     return {};
 }
 
-QVector<Track> AppCore::portableTracks(const QString &kind, const QString &id) const
+std::vector<Track> AppCore::portableTracks(const std::string &kind, const std::string &id) const
 {
     using namespace muzaiten::domain;
     using muzaiten::musicdata::textMember;
-    if (!m_selectedHistory || id.isEmpty() || id.size() > 128) return {};
-    const std::string idStd = id.toStdString();
-    if (kind == QLatin1String("occurrence")) {
+    if (!m_selectedHistory || id.empty() || id.size() > 128) return {};
+    const std::string idStd = id;
+    if (kind == "occurrence") {
         const auto &queue = m_player->queue();
         const auto row = std::ranges::find(queue, idStd, &Track::queueOccurrenceId);
-        return row == queue.end() || row->path.empty() ? QVector<Track>{} : QVector<Track>{*row};
+        return row == queue.end() || row->path.empty() ? std::vector<Track>{} : std::vector<Track>{*row};
     }
     const auto corePath = m_selectedHistory->corePath();
     const auto core = CoreStore::open(corePath);
@@ -2233,20 +2245,20 @@ QVector<Track> AppCore::portableTracks(const QString &kind, const QString &id) c
             || track.localCatalogue->canonicalRecording == recording
             || track.localCatalogue->observedRecording == recording);
     };
-    if (kind == QLatin1String("file") || kind == QLatin1String("recording")) {
+    if (kind == "file" || kind == "recording") {
         for (const auto &[_, file] : *files) {
             const auto &track = file.track;
-            if (!isRegularFile(QString::fromStdString(track.path))) continue;
-            if (kind == QLatin1String("file") ? (track.localFile && track.localFile->id == idStd) : recordingMatch(track, idStd))
+            if (!isRegularFile(track.path)) continue;
+            if (kind == "file" ? (track.localFile && track.localFile->id == idStd) : recordingMatch(track, idStd))
                 return {track};
         }
         return {};
     }
-    if (kind != QLatin1String("playlist")) return {};
+    if (kind != "playlist") return {};
     const auto rows = core->playlistOccurrences(idStd);
     if (!rows || rows->empty() || rows->size() > 5000) return {};
-    QVector<Track> tracks;
-    tracks.reserve(static_cast<qsizetype>(rows->size()));
+    std::vector<Track> tracks;
+    tracks.reserve(static_cast<std::ptrdiff_t>(rows->size()));
     const auto roots = LocalCatalogue::configuredLocalRoots(*m_database, {});
     for (const auto &row : *rows) {
         const auto recording = textMember(row.body, "recording");
@@ -2256,7 +2268,7 @@ QVector<Track> AppCore::portableTracks(const QString &kind, const QString &id) c
             roots, [&](const LocalDirectoryFile &capture) {
                 const auto path = LocalCatalogue::representablePath(capture.path);
                 const auto file = files->find(path);
-                if (file != files->end() && isRegularFile(QString::fromStdString(path))) track = file->second.track;
+                if (file != files->end() && isRegularFile(path)) track = file->second.track;
             }, {});
         if (!canonical || track.path.empty()) return {};
         tracks.push_back(std::move(track));
@@ -2270,29 +2282,29 @@ int AppCore::intendedAppendRow() const
     const auto &generated = m_queueSession->generatedOccurrenceIds();
     int row = static_cast<int>(queue.size());
     while (row > m_player->queueIndex() + 1
-           && generated.contains(QString::fromStdString(queue[static_cast<std::size_t>(row - 1)].queueOccurrenceId))) {
+           && generated.contains(queue[static_cast<std::size_t>(row - 1)].queueOccurrenceId)) {
         --row;
     }
     return row;
 }
 
-int AppCore::appendIntendedTracks(const QVector<Track> &tracks, const QString &actor)
+int AppCore::appendIntendedTracks(const std::vector<Track> &tracks, const std::string &actor)
 {
     const auto &queue = m_player->queue();
     const int row = intendedAppendRow();
     const std::vector<Track> stdTracks(tracks.cbegin(), tracks.cend());
-    if (row == static_cast<int>(queue.size())) m_player->appendTracks(stdTracks, actor.toStdString());
-    else m_player->insertTracksAt(row, stdTracks, actor.toStdString());
+    if (row == static_cast<int>(queue.size())) m_player->appendTracks(stdTracks, actor);
+    else m_player->insertTracksAt(row, stdTracks, actor);
     return row;
 }
 
-muzaiten::native::Json AppCore::submitQueueTracks(const QVector<Track> &tracks, QueuePlacement placement, bool play,
-                                                  int replaceStartIndex, const QString &actorId)
+muzaiten::native::Json AppCore::submitQueueTracks(const std::vector<Track> &tracks, QueuePlacement placement, bool play,
+                                                  int replaceStartIndex, const std::string &actorId)
 {
-    QVector<Track> hydrated = tracks;
+    std::vector<Track> hydrated = tracks;
     hydrateExtensionTracks(hydrated);
     const std::vector<Track> stdHydrated(hydrated.cbegin(), hydrated.cend());
-    const std::string actorStd = actorId.toStdString();
+    const std::string actorStd = actorId;
     const bool replace = placement == QueuePlacement::Replace;
     const bool next = placement == QueuePlacement::Next;
     const bool start = replace || placement == QueuePlacement::Play || play;
@@ -2308,7 +2320,7 @@ muzaiten::native::Json AppCore::submitQueueTracks(const QVector<Track> &tracks, 
         m_output->invalidatePendingTransport();
         m_playbackStateKeeper->invalidateResume();
     }
-    quint64 attempt = 0;
+    std::uint64_t attempt = 0;
     if (replace) {
         m_queueSession->snapshotCurrentQueueAsPrevious();
         stopRadio();
@@ -2321,7 +2333,7 @@ muzaiten::native::Json AppCore::submitQueueTracks(const QVector<Track> &tracks, 
         m_player->playTracksNext(stdHydrated, actorStd);
     } else {
         const int appendBase = appendIntendedTracks(hydrated, actorId);
-        const int offset = hydrated.isEmpty()
+        const int offset = hydrated.empty()
             ? 0
             : std::clamp(replaceStartIndex, 0, static_cast<int>(hydrated.size()) - 1);
         startIndex = appendBase + offset;
@@ -2342,7 +2354,7 @@ muzaiten::native::Json AppCore::submitQueueTracks(const QVector<Track> &tracks, 
 bool AppCore::dynamicQueueHasMore() const
 {
     return (m_serviceRadio.has_value() && resolveQueueAutoplay().continueServiceRadio)
-        || (m_dynamicQueueContinuation && !m_dynamicQueueContinuation->nextCursor.isEmpty());
+        || (m_dynamicQueueContinuation && !m_dynamicQueueContinuation->nextCursor.empty());
 }
 
 bool AppCore::dynamicQueueLoading() const
@@ -2352,16 +2364,16 @@ bool AppCore::dynamicQueueLoading() const
 
 bool AppCore::dynamicQueueIsGenerated() const
 {
-    return queueContinuationKind() == QLatin1String("generated");
+    return queueContinuationKind() == "generated";
 }
 
-QString AppCore::queueContinuationKind() const
+std::string AppCore::queueContinuationKind() const
 {
     if ((m_serviceRadio && resolveQueueAutoplay().continueServiceRadio)
         || (m_player && m_player->radioActive())) {
-        return QStringLiteral("generated");
+        return "generated";
     }
-    return m_dynamicQueueContinuation ? m_dynamicQueueContinuation->kind : QStringLiteral("none");
+    return m_dynamicQueueContinuation ? m_dynamicQueueContinuation->kind : "none";
 }
 
 int AppCore::queueGeneratedStartIndex() const
@@ -2376,10 +2388,10 @@ int AppCore::queueGeneratedStartIndex() const
     const auto *generated = m_queueSession != nullptr ? &m_queueSession->generatedOccurrenceIds() : nullptr;
     const auto isGenerated = [this, generated](const Track &track) {
         if (generated != nullptr && !track.queueOccurrenceId.empty()
-            && generated->contains(QString::fromStdString(track.queueOccurrenceId))) {
+            && generated->contains(track.queueOccurrenceId)) {
             return true;
         }
-        return !track.path.empty() && m_radioPickPaths.contains(QString::fromStdString(track.path));
+        return !track.path.empty() && m_radioPickPaths.contains(track.path);
     };
     bool prevGenerated = isGenerated(queue[0]);
     for (int i = 1; i < static_cast<int>(queue.size()); ++i) {
@@ -2392,30 +2404,30 @@ int AppCore::queueGeneratedStartIndex() const
     return -1;
 }
 
-std::optional<QString> AppCore::normalizeAutoplaySourcePreference(const QString &raw)
+std::optional<std::string> AppCore::normalizeAutoplaySourcePreference(const std::string &raw)
 {
-    const QString trimmed = raw.trimmed();
-    if (trimmed.isEmpty() || trimmed.compare(QLatin1String("auto"), Qt::CaseInsensitive) == 0) {
-        return QStringLiteral("auto");
+    const std::string trimmed = muzaiten::native::trimUnicode(raw);
+    if (trimmed.empty() || muzaiten::native::equalsIgnoreCaseAscii(trimmed, "auto")) {
+        return "auto";
     }
-    if (trimmed.compare(QLatin1String("local"), Qt::CaseInsensitive) == 0) {
-        return QStringLiteral("local");
+    if (muzaiten::native::equalsIgnoreCaseAscii(trimmed, "local")) {
+        return "local";
     }
-    if (trimmed.startsWith(QLatin1String("extension:"))) {
-        const QString extId = trimmed.mid(10);
-        if (extId.isEmpty() || extId.size() > 64) return std::nullopt;
-        const QChar first = extId.at(0);
-        const bool firstOk = (first >= QLatin1Char('a') && first <= QLatin1Char('z'))
-            || (first >= QLatin1Char('0') && first <= QLatin1Char('9'));
+    if (trimmed.starts_with("extension:")) {
+        const std::string extId = trimmed.substr(10);
+        if (extId.empty() || extId.size() > 64) return std::nullopt;
+        const char first = extId.at(0);
+        const bool firstOk = (first >= 'a' && first <= 'z')
+            || (first >= '0' && first <= '9');
         if (!firstOk) return std::nullopt;
-        for (qsizetype i = 1; i < extId.size(); ++i) {
-            const QChar c = extId.at(i);
-            const bool ok = (c >= QLatin1Char('a') && c <= QLatin1Char('z'))
-                || (c >= QLatin1Char('0') && c <= QLatin1Char('9'))
-                || c == QLatin1Char('.') || c == QLatin1Char('-');
+        for (std::size_t i = 1; i < extId.size(); ++i) {
+            const char c = extId.at(i);
+            const bool ok = (c >= 'a' && c <= 'z')
+                || (c >= '0' && c <= '9')
+                || c == '.' || c == '-';
             if (!ok) return std::nullopt;
         }
-        return QStringLiteral("extension:") + extId;
+        return "extension:" + extId;
     }
     return std::nullopt;
 }
@@ -2423,10 +2435,10 @@ std::optional<QString> AppCore::normalizeAutoplaySourcePreference(const QString 
 bool AppCore::isGeneratedQueueRow(const Track &track) const
 {
     if (m_queueSession != nullptr && !track.queueOccurrenceId.empty()
-        && m_queueSession->generatedOccurrenceIds().contains(QString::fromStdString(track.queueOccurrenceId))) {
+        && m_queueSession->generatedOccurrenceIds().contains(track.queueOccurrenceId)) {
         return true;
     }
-    return !track.path.empty() && m_radioPickPaths.contains(QString::fromStdString(track.path));
+    return !track.path.empty() && m_radioPickPaths.contains(track.path);
 }
 
 bool AppCore::isEligibleLocalAutoplaySeed(const Track &track) const
@@ -2439,42 +2451,42 @@ bool AppCore::isEligibleLocalAutoplaySeed(const Track &track) const
     return !local.path.empty() && !local.missing && !local.hasServiceSource();
 }
 
-QString AppCore::extensionIdForTrack(const Track &track) const
+std::string AppCore::extensionIdForTrack(const Track &track) const
 {
     if (const auto media = MediaRef::fromUri(track.path)) {
-        if (!media->extensionId.empty()) return QString::fromStdString(media->extensionId);
+        if (!media->extensionId.empty()) return media->extensionId;
     }
     if (track.extensionListing && !track.extensionListing->ownerExtension.empty()) {
-        return QString::fromStdString(track.extensionListing->ownerExtension);
+        return track.extensionListing->ownerExtension;
     }
     if (track.hasServiceSource() && m_extensions) {
-        if (const auto session = m_extensions->readyTrackSession(track, QStringLiteral("radio"))) {
+        if (const auto session = m_extensions->readyTrackSession(track, "radio")) {
             return session->extension;
         }
         const auto route = serviceRouting()->routeTrack(track);
-        if (!route.extensionId.empty()) return QString::fromStdString(route.extensionId);
-        if (const auto routed = MediaRef::fromUri(route.uri)) return QString::fromStdString(routed->extensionId);
+        if (!route.extensionId.empty()) return route.extensionId;
+        if (const auto routed = MediaRef::fromUri(route.uri)) return routed->extensionId;
     }
     return {};
 }
 
-QString AppCore::extensionDisplayName(const QString &extensionId) const
+std::string AppCore::extensionDisplayName(const std::string &extensionId) const
 {
-    if (extensionId.isEmpty()) return {};
+    if (extensionId.empty()) return {};
     if (m_extensions) {
         for (const auto &st : m_extensions->extensions()) {
             if (st.id == extensionId) {
-                const QString display = st.name.trimmed();
-                return display.isEmpty() ? extensionId : display;
+                const std::string display = muzaiten::native::trimUnicode(st.name);
+                return display.empty() ? extensionId : display;
             }
         }
     }
     return extensionId;
 }
 
-QString AppCore::extensionRecommendationLabel(const QString &extensionId) const
+std::string AppCore::extensionRecommendationLabel(const std::string &extensionId) const
 {
-    if (extensionId.isEmpty() || !m_extensions) return {};
+    if (extensionId.empty() || !m_extensions) return {};
     for (const auto &st : m_extensions->extensions()) {
         if (st.id == extensionId) return st.recommendationLabel;
     }
@@ -2489,13 +2501,13 @@ AppCore::AutoplayResolution AppCore::resolveQueueAutoplay() const
     if (m_player->radioActive()) {
         out.canGenerate = true;
         out.explicitStartRadio = true;
-        out.origin = QStringLiteral("local");
-        out.sourceName = QStringLiteral("Local Radio");
+        out.origin = "local";
+        out.sourceName = "Local Radio";
         return out;
     }
 
-    const auto extensionRadioProblem = [this](const QString &extId) -> QString {
-        if (!m_extensions) return QStringLiteral("Extensions are unavailable");
+    const auto extensionRadioProblem = [this](const std::string &extId) -> std::string {
+        if (!m_extensions) return "Extensions are unavailable";
         const auto statuses = m_extensions->extensions();
         const ExtensionStatus *found = nullptr;
         for (const auto &st : statuses) {
@@ -2505,76 +2517,76 @@ AppCore::AutoplayResolution AppCore::resolveQueueAutoplay() const
             }
         }
         if (!found) {
-            return QStringLiteral("Selected Autoplay source (%1) is not installed").arg(extId);
+            return std::format("Selected Autoplay source ({}) is not installed", extId);
         }
-        const QString name = found->name.trimmed().isEmpty() ? extId : found->name.trimmed();
+        const std::string name = muzaiten::native::trimUnicode(found->name).empty() ? extId : muzaiten::native::trimUnicode(found->name);
         if (!extensionCanInvokeActions(found->state)) {
             if (found->state == ExtensionStatus::State::Disabled) {
-                return QStringLiteral("%1 is disabled").arg(name);
+                return std::format("{} is disabled", name);
             }
             if (found->state == ExtensionStatus::State::NeedsApproval) {
-                return QStringLiteral("%1 needs approval").arg(name);
+                return std::format("{} needs approval", name);
             }
             if (found->state == ExtensionStatus::State::NeedsUpdate) {
-                return QStringLiteral("%1 needs an update").arg(name);
+                return std::format("{} needs an update", name);
             }
-            return QStringLiteral("%1 is unavailable").arg(name);
+            return std::format("{} is unavailable", name);
         }
-        if (!found->granted.contains(QStringLiteral("radio"))
-            || !found->granted.contains(QStringLiteral("media.resolve"))) {
-            return QStringLiteral("%1 does not provide radio recommendations").arg(name);
+        if (!vecContains(found->granted, "radio")
+            || !vecContains(found->granted, "media.resolve")) {
+            return std::format("{} does not provide radio recommendations", name);
         }
         if (found->state == ExtensionStatus::State::NeedsSignIn) {
-            return QStringLiteral("%1 needs sign-in").arg(name);
+            return std::format("{} needs sign-in", name);
         }
         for (const auto &r : found->readiness) {
-            if (r.capability != QLatin1String("radio") && r.capability != QLatin1String("media.resolve")) {
+            if (r.capability != "radio" && r.capability != "media.resolve") {
                 continue;
             }
             if (r.state == ExtensionReadiness::State::NeedsSignIn) {
-                return QStringLiteral("%1 needs sign-in").arg(name);
+                return std::format("{} needs sign-in", name);
             }
             if (r.state == ExtensionReadiness::State::Degraded
                 || r.state == ExtensionReadiness::State::Unavailable) {
-                return QStringLiteral("%1 recommendations are unavailable").arg(name);
+                return std::format("{} recommendations are unavailable", name);
             }
         }
-        if (found->granted.contains(QStringLiteral("connections"))
-            && m_extensions->activeConnectionId(extId).isEmpty()) {
-            return QStringLiteral("%1 is not connected").arg(name);
+        if (vecContains(found->granted, "connections")
+            && m_extensions->activeConnectionId(extId).empty()) {
+            return std::format("{} is not connected", name);
         }
         return {};
     };
 
     const auto &queue = m_player->queue();
     const bool explicitServiceRadio = m_radioAutoplay.has_value();
-    const QString &pref = m_queueAutoplaySourcePref;
-    const bool isAuto = pref.isEmpty() || pref == QLatin1String("auto");
-    const bool isLocalPref = pref == QLatin1String("local");
-    const QString prefExtId = pref.startsWith(QLatin1String("extension:")) ? pref.mid(10) : QString{};
+    const std::string &pref = m_queueAutoplaySourcePref;
+    const bool isAuto = pref.empty() || pref == "auto";
+    const bool isLocalPref = pref == "local";
+    const std::string prefExtId = pref.starts_with("extension:") ? pref.substr(10) : std::string{};
 
     // Explicit Start Radio stays explicit regardless of Autoplay source preference.
     if (explicitServiceRadio) {
         if (m_serviceRadio) {
-            const QString &extId = m_serviceRadio->session.extension;
+            const std::string &extId = m_serviceRadio->session.extension;
             out.canGenerate = true;
             out.continueServiceRadio = true;
             out.explicitStartRadio = true;
             out.seedIndex = m_player->continuationSeedIndex();
-            out.origin = QStringLiteral("extension:") + extId;
+            out.origin = "extension:" + extId;
             out.extensionId = extId;
             out.sourceName = extensionDisplayName(extId);
             out.label = extensionRecommendationLabel(extId);
             return out;
         }
-        if (m_dynamicQueueContinuation && m_dynamicQueueContinuation->kind == QLatin1String("generated")
-            && !m_dynamicQueueContinuation->extensionId.isEmpty()) {
-            const QString &extId = m_dynamicQueueContinuation->extensionId;
+        if (m_dynamicQueueContinuation && m_dynamicQueueContinuation->kind == "generated"
+            && !m_dynamicQueueContinuation->extensionId.empty()) {
+            const std::string &extId = m_dynamicQueueContinuation->extensionId;
             out.canGenerate = true;
             out.continueGeneratedCatalogue = true;
             out.explicitStartRadio = true;
             out.seedIndex = m_player->continuationSeedIndex();
-            out.origin = QStringLiteral("extension:") + extId;
+            out.origin = "extension:" + extId;
             out.extensionId = extId;
             out.sourceName = extensionDisplayName(extId);
             out.label = extensionRecommendationLabel(extId);
@@ -2583,28 +2595,28 @@ AppCore::AutoplayResolution AppCore::resolveQueueAutoplay() const
     }
 
     // Finite or unknown collection continuations run ahead of Autoplay generation.
-    if (m_dynamicQueueContinuation && m_dynamicQueueContinuation->kind != QLatin1String("generated")) {
+    if (m_dynamicQueueContinuation && m_dynamicQueueContinuation->kind != "generated") {
         return out;
     }
 
     // Continue an intact generated Autoplay session when compatible with current preference.
     if (m_serviceRadio) {
-        const QString &extId = m_serviceRadio->session.extension;
-        const QString radioOrigin = QStringLiteral("extension:") + extId;
+        const std::string &extId = m_serviceRadio->session.extension;
+        const std::string radioOrigin = "extension:" + extId;
         if (isAuto || pref == radioOrigin) {
             out.origin = radioOrigin;
             out.extensionId = extId;
             out.sourceName = extensionDisplayName(extId);
             out.label = extensionRecommendationLabel(extId);
-            const QString problem = extensionRadioProblem(extId);
-            if (!problem.isEmpty()) {
+            const std::string problem = extensionRadioProblem(extId);
+            if (!problem.empty()) {
                 out.reason = problem;
                 return out;
             }
             const int tailIdx = m_player->continuationSeedIndex();
             if (tailIdx >= 0 && tailIdx < static_cast<int>(queue.size())) {
                 const auto liveSession = m_extensions
-                    ? m_extensions->readyTrackSession(queue[static_cast<std::size_t>(tailIdx)], QStringLiteral("radio"))
+                    ? m_extensions->readyTrackSession(queue[static_cast<std::size_t>(tailIdx)], "radio")
                     : std::nullopt;
                 if (liveSession && *liveSession == m_serviceRadio->session) {
                     out.canGenerate = true;
@@ -2613,14 +2625,14 @@ AppCore::AutoplayResolution AppCore::resolveQueueAutoplay() const
                     return out;
                 }
             }
-            out.reason = QStringLiteral("%1 radio session is no longer active").arg(out.sourceName);
+            out.reason = std::format("{} radio session is no longer active", out.sourceName);
             return out;
         }
     }
-    if (m_dynamicQueueContinuation && m_dynamicQueueContinuation->kind == QLatin1String("generated")
-        && !m_dynamicQueueContinuation->extensionId.isEmpty()) {
-        const QString &extId = m_dynamicQueueContinuation->extensionId;
-        const QString contOrigin = QStringLiteral("extension:") + extId;
+    if (m_dynamicQueueContinuation && m_dynamicQueueContinuation->kind == "generated"
+        && !m_dynamicQueueContinuation->extensionId.empty()) {
+        const std::string &extId = m_dynamicQueueContinuation->extensionId;
+        const std::string contOrigin = "extension:" + extId;
         if (isAuto || pref == contOrigin) {
             out.canGenerate = true;
             out.continueGeneratedCatalogue = true;
@@ -2636,8 +2648,8 @@ AppCore::AutoplayResolution AppCore::resolveQueueAutoplay() const
     if (queue.empty()) return out;
 
     const int tailIdx = m_player->continuationSeedIndex();
-    const QString tailOcc = (tailIdx >= 0 && tailIdx < static_cast<int>(queue.size()))
-        ? QString::fromStdString(queue[static_cast<std::size_t>(tailIdx)].queueOccurrenceId) : QString{};
+    const std::string tailOcc = (tailIdx >= 0 && tailIdx < static_cast<int>(queue.size()))
+        ? queue[static_cast<std::size_t>(tailIdx)].queueOccurrenceId : std::string{};
 
     // Polling transport status normally needs just the tail. Iterate lazily
     // and visit the final shuffled row first without copying the whole queue.
@@ -2655,21 +2667,21 @@ AppCore::AutoplayResolution AppCore::resolveQueueAutoplay() const
     const auto isPlayableRow = [](const Track &track) {
         return !track.missing && !track.path.empty() && track.extensionListingError.empty();
     };
-    const auto originForTrack = [this](const Track &track) -> QString {
-        if (!track.hasServiceSource()) return QStringLiteral("local");
-        const QString extId = extensionIdForTrack(track);
-        return extId.isEmpty() ? QString{} : (QStringLiteral("extension:") + extId);
+    const auto originForTrack = [this](const Track &track) -> std::string {
+        if (!track.hasServiceSource()) return "local";
+        const std::string extId = extensionIdForTrack(track);
+        return extId.empty() ? std::string{} : ("extension:" + extId);
     };
-    const auto isExhausted = [&](const QString &origin, const QString &seedOcc) {
-        if (m_exhaustedTail.isEmpty() || tailOcc.isEmpty() || m_exhaustedTail != tailOcc) return false;
-        if (!m_exhaustedOrigin.isEmpty() && m_exhaustedOrigin != origin) return false;
-        if (!m_exhaustedSeed.isEmpty() && m_exhaustedSeed != seedOcc) return false;
+    const auto isExhausted = [&](const std::string &origin, const std::string &seedOcc) {
+        if (m_exhaustedTail.empty() || tailOcc.empty() || m_exhaustedTail != tailOcc) return false;
+        if (!m_exhaustedOrigin.empty() && m_exhaustedOrigin != origin) return false;
+        if (!m_exhaustedSeed.empty() && m_exhaustedSeed != seedOcc) return false;
         return true;
     };
 
     if (isLocalPref) {
-        out.origin = QStringLiteral("local");
-        out.sourceName = QStringLiteral("Local Radio");
+        out.origin = "local";
+        out.sourceName = "Local Radio";
         bool sawLocal = false;
         bool sawMissingLocal = false;
         for (int idx : scanOrder) {
@@ -2681,8 +2693,8 @@ AppCore::AutoplayResolution AppCore::resolveQueueAutoplay() const
                 continue;
             }
             if (!isEligibleLocalAutoplaySeed(track)) continue;
-            if (isExhausted(out.origin, QString::fromStdString(track.queueOccurrenceId))) {
-                out.reason = QStringLiteral("No more recommendations from Local Radio");
+            if (isExhausted(out.origin, track.queueOccurrenceId)) {
+                out.reason = "No more recommendations from Local Radio";
                 return out;
             }
             out.canGenerate = true;
@@ -2691,25 +2703,25 @@ AppCore::AutoplayResolution AppCore::resolveQueueAutoplay() const
         }
         if (sawLocal) {
             out.reason = sawMissingLocal
-                ? QStringLiteral("Local tracks in the queue are unavailable for Local Radio")
-                : QStringLiteral("Local tracks in the queue are not in the library");
+                ? "Local tracks in the queue are unavailable for Local Radio"
+                : "Local tracks in the queue are not in the library";
         } else {
-            out.reason = QStringLiteral("No local library track in the queue");
+            out.reason = "No local library track in the queue";
         }
         return out;
     }
 
-    if (!prefExtId.isEmpty()) {
+    if (!prefExtId.empty()) {
         out.origin = pref;
         out.extensionId = prefExtId;
         out.sourceName = extensionDisplayName(prefExtId);
         out.label = extensionRecommendationLabel(prefExtId);
-        const QString problem = extensionRadioProblem(prefExtId);
-        if (!problem.isEmpty()) {
+        const std::string problem = extensionRadioProblem(prefExtId);
+        if (!problem.empty()) {
             out.reason = problem;
             return out;
         }
-        const std::string activeConnId = m_extensions ? m_extensions->activeConnectionId(prefExtId).toStdString() : std::string{};
+        const std::string activeConnId = m_extensions ? m_extensions->activeConnectionId(prefExtId) : std::string{};
         bool sawOrigin = false;
         bool sawMissing = false;
         bool sawOtherAccount = false;
@@ -2723,8 +2735,8 @@ AppCore::AutoplayResolution AppCore::resolveQueueAutoplay() const
                 continue;
             }
             if (m_extensions && m_extensions->canStartTrackRadio(track)) {
-                if (isExhausted(out.origin, QString::fromStdString(track.queueOccurrenceId))) {
-                    out.reason = QStringLiteral("No more recommendations from %1").arg(out.sourceName);
+                if (isExhausted(out.origin, track.queueOccurrenceId)) {
+                    out.reason = std::format("No more recommendations from {}", out.sourceName);
                     return out;
                 }
                 out.canGenerate = true;
@@ -2737,13 +2749,13 @@ AppCore::AutoplayResolution AppCore::resolveQueueAutoplay() const
             }
         }
         if (sawOtherAccount) {
-            out.reason = QStringLiteral("%1 tracks in the queue belong to another account").arg(out.sourceName);
+            out.reason = std::format("{} tracks in the queue belong to another account", out.sourceName);
         } else if (sawOrigin && sawMissing) {
-            out.reason = QStringLiteral("%1 tracks in the queue are unavailable").arg(out.sourceName);
+            out.reason = std::format("{} tracks in the queue are unavailable", out.sourceName);
         } else if (sawOrigin) {
-            out.reason = QStringLiteral("No eligible %1 track in the queue").arg(out.sourceName);
+            out.reason = std::format("No eligible {} track in the queue", out.sourceName);
         } else {
-            out.reason = QStringLiteral("No %1 track in the queue").arg(out.sourceName);
+            out.reason = std::format("No {} track in the queue", out.sourceName);
         }
         return out;
     }
@@ -2759,9 +2771,9 @@ AppCore::AutoplayResolution AppCore::resolveQueueAutoplay() const
     int chosenIdx = tailIdx;
     if (explicitIdx >= 0 && tailIdx >= 0 && tailIdx < static_cast<int>(queue.size())
         && isGeneratedQueueRow(queue[static_cast<std::size_t>(tailIdx)])) {
-        const QString tailOrigin = originForTrack(queue[static_cast<std::size_t>(tailIdx)]);
-        const QString explicitOrigin = originForTrack(queue[static_cast<std::size_t>(explicitIdx)]);
-        if (!explicitOrigin.isEmpty() && tailOrigin != explicitOrigin) {
+        const std::string tailOrigin = originForTrack(queue[static_cast<std::size_t>(tailIdx)]);
+        const std::string explicitOrigin = originForTrack(queue[static_cast<std::size_t>(explicitIdx)]);
+        if (!explicitOrigin.empty() && tailOrigin != explicitOrigin) {
             chosenIdx = explicitIdx;
         }
     } else if (chosenIdx < 0 || chosenIdx >= static_cast<int>(queue.size())
@@ -2770,20 +2782,20 @@ AppCore::AutoplayResolution AppCore::resolveQueueAutoplay() const
     }
 
     if (chosenIdx < 0 || chosenIdx >= static_cast<int>(queue.size())) {
-        out.reason = QStringLiteral("No playable track in the queue");
+        out.reason = "No playable track in the queue";
         return out;
     }
     const Track &seed = queue[static_cast<std::size_t>(chosenIdx)];
-    const QString seedOrigin = originForTrack(seed);
+    const std::string seedOrigin = originForTrack(seed);
 
     if (seed.hasServiceSource()) {
-        const QString extId = extensionIdForTrack(seed);
+        const std::string extId = extensionIdForTrack(seed);
         out.origin = seedOrigin;
         out.extensionId = extId;
         out.sourceName = extensionDisplayName(extId);
         out.label = extensionRecommendationLabel(extId);
-        if (isExhausted(out.origin, QString::fromStdString(seed.queueOccurrenceId))) {
-            out.reason = QStringLiteral("No more recommendations from %1").arg(out.sourceName);
+        if (isExhausted(out.origin, seed.queueOccurrenceId)) {
+            out.reason = std::format("No more recommendations from {}", out.sourceName);
             return out;
         }
         if (m_extensions && m_extensions->canStartTrackRadio(seed)) {
@@ -2791,29 +2803,29 @@ AppCore::AutoplayResolution AppCore::resolveQueueAutoplay() const
             out.seedIndex = chosenIdx;
             return out;
         }
-        if (!extId.isEmpty()) {
-            const QString problem = extensionRadioProblem(extId);
-            if (!problem.isEmpty()) {
+        if (!extId.empty()) {
+            const std::string problem = extensionRadioProblem(extId);
+            if (!problem.empty()) {
                 out.reason = problem;
             } else {
-                const std::string activeConnId = m_extensions ? m_extensions->activeConnectionId(extId).toStdString() : std::string{};
+                const std::string activeConnId = m_extensions ? m_extensions->activeConnectionId(extId) : std::string{};
                 if (!seed.extensionConnectionId.empty() && !activeConnId.empty()
                     && seed.extensionConnectionId != activeConnId) {
-                    out.reason = QStringLiteral("%1 track belongs to another account").arg(out.sourceName);
+                    out.reason = std::format("{} track belongs to another account", out.sourceName);
                 } else {
-                    out.reason = QStringLiteral("%1 cannot start radio from this track").arg(out.sourceName);
+                    out.reason = std::format("{} cannot start radio from this track", out.sourceName);
                 }
             }
         } else {
-            out.reason = QStringLiteral("Extension radio is unavailable for this track");
+            out.reason = "Extension radio is unavailable for this track";
         }
         return out;
     }
 
-    out.origin = QStringLiteral("local");
-    out.sourceName = QStringLiteral("Local Radio");
-    if (isExhausted(out.origin, QString::fromStdString(seed.queueOccurrenceId))) {
-        out.reason = QStringLiteral("No more recommendations from Local Radio");
+    out.origin = "local";
+    out.sourceName = "Local Radio";
+    if (isExhausted(out.origin, seed.queueOccurrenceId)) {
+        out.reason = "No more recommendations from Local Radio";
         return out;
     }
     if (isEligibleLocalAutoplaySeed(seed)) {
@@ -2821,7 +2833,7 @@ AppCore::AutoplayResolution AppCore::resolveQueueAutoplay() const
         out.seedIndex = chosenIdx;
         return out;
     }
-    out.reason = QStringLiteral("Track is not in the library");
+    out.reason = "Track is not in the library";
     return out;
 }
 
@@ -2830,113 +2842,113 @@ bool AppCore::queueCanGenerate() const
     return resolveQueueAutoplay().canGenerate;
 }
 
-QString AppCore::queueAutoplaySource() const
+std::string AppCore::queueAutoplaySource() const
 {
     const auto resolved = resolveQueueAutoplay();
-    if (resolved.canGenerate && !resolved.sourceName.isEmpty()) {
+    if (resolved.canGenerate && !resolved.sourceName.empty()) {
         return resolved.sourceName;
     }
     if (m_serviceRadio && resolved.continueServiceRadio) {
         return extensionDisplayName(m_serviceRadio->session.extension);
     }
-    if (m_dynamicQueueContinuation && m_dynamicQueueContinuation->kind == QLatin1String("generated")
-        && !m_dynamicQueueContinuation->extensionId.isEmpty()) {
+    if (m_dynamicQueueContinuation && m_dynamicQueueContinuation->kind == "generated"
+        && !m_dynamicQueueContinuation->extensionId.empty()) {
         return extensionDisplayName(m_dynamicQueueContinuation->extensionId);
     }
     if (m_player && m_player->radioActive()) {
-        return QStringLiteral("Local Radio");
+        return "Local Radio";
     }
     if (m_player && m_queueSession) {
         const auto &generated = m_queueSession->generatedOccurrenceIds();
-        if (!generated.isEmpty()) {
+        if (!generated.empty()) {
             const auto &queue = m_player->queue();
             bool hasLocalGenerated = false;
             for (std::size_t i = queue.size(); i-- > 0;) {
                 const auto &track = queue[i];
                 if (track.queueOccurrenceId.empty()
-                    || !generated.contains(QString::fromStdString(track.queueOccurrenceId))) {
+                    || !generated.contains(track.queueOccurrenceId)) {
                     continue;
                 }
-                const QString extId = extensionIdForTrack(track);
-                if (!extId.isEmpty()) {
+                const std::string extId = extensionIdForTrack(track);
+                if (!extId.empty()) {
                     return extensionDisplayName(extId);
                 }
                 hasLocalGenerated = true;
             }
             if (hasLocalGenerated) {
-                return QStringLiteral("Local Radio");
+                return "Local Radio";
             }
         }
     }
-    if (m_player && !m_radioPickPaths.isEmpty()) {
+    if (m_player && !m_radioPickPaths.empty()) {
         for (const auto &track : m_player->queue()) {
-            if (m_radioPickPaths.contains(QString::fromStdString(track.path))) {
-                return QStringLiteral("Local Radio");
+            if (m_radioPickPaths.contains(track.path)) {
+                return "Local Radio";
             }
         }
     }
     return {};
 }
 
-QString AppCore::queueAutoplaySourceId() const
+std::string AppCore::queueAutoplaySourceId() const
 {
     const auto resolved = resolveQueueAutoplay();
-    if (resolved.canGenerate && !resolved.origin.isEmpty()) {
+    if (resolved.canGenerate && !resolved.origin.empty()) {
         return resolved.origin;
     }
     if (m_player && m_player->radioActive()) {
-        return QStringLiteral("local");
+        return "local";
     }
     if (m_player && m_queueSession) {
         const auto &generated = m_queueSession->generatedOccurrenceIds();
-        if (!generated.isEmpty()) {
+        if (!generated.empty()) {
             const auto &queue = m_player->queue();
             bool hasLocalGenerated = false;
             for (std::size_t i = queue.size(); i-- > 0;) {
                 const auto &track = queue[i];
                 if (track.queueOccurrenceId.empty()
-                    || !generated.contains(QString::fromStdString(track.queueOccurrenceId))) {
+                    || !generated.contains(track.queueOccurrenceId)) {
                     continue;
                 }
-                const QString extId = extensionIdForTrack(track);
-                if (!extId.isEmpty()) {
-                    return QStringLiteral("extension:") + extId;
+                const std::string extId = extensionIdForTrack(track);
+                if (!extId.empty()) {
+                    return "extension:" + extId;
                 }
                 hasLocalGenerated = true;
             }
-            if (hasLocalGenerated) return QStringLiteral("local");
+            if (hasLocalGenerated) return "local";
         }
     }
     return {};
 }
 
-QString AppCore::queueAutoplayLabel() const
+std::string AppCore::queueAutoplayLabel() const
 {
-    const QString sourceId = queueAutoplaySourceId();
-    if (sourceId.startsWith(QLatin1String("extension:"))) {
-        return extensionRecommendationLabel(sourceId.mid(10));
+    const std::string sourceId = queueAutoplaySourceId();
+    if (sourceId.starts_with("extension:")) {
+        return extensionRecommendationLabel(sourceId.substr(10));
     }
     return {};
 }
 
-QString AppCore::queueAutoplayReason() const
+std::string AppCore::queueAutoplayReason() const
 {
     const auto resolved = resolveQueueAutoplay();
-    return resolved.canGenerate ? QString{} : resolved.reason;
+    return resolved.canGenerate ? std::string{} : resolved.reason;
 }
 
 muzaiten::native::Json AppCore::queueAutoplaySourcesJson() const
 {
     using muzaiten::native::Json;
-    namespace jsonqt = muzaiten::jsonqt;
+    namespace nj = muzaiten::native;
     Json out = Json::array();
-    const QString &pref = m_queueAutoplaySourcePref;
+    const std::string &pref = m_queueAutoplaySourcePref;
     out.push_back(Json{
         {"id", "auto"},
         {"label", "Automatic"},
         {"recommendation_label", ""},
         {"available", true},
-        {"selected", pref.isEmpty() || pref == QLatin1String("auto")},
+        {"selected", pref.empty() || pref == "auto"},
         {"reason", ""},
     });
     out.push_back(Json{
@@ -2944,70 +2956,70 @@ muzaiten::native::Json AppCore::queueAutoplaySourcesJson() const
         {"label", "Local Radio"},
         {"recommendation_label", ""},
         {"available", true},
-        {"selected", pref == QLatin1String("local")},
+        {"selected", pref == "local"},
         {"reason", ""},
     });
-    const QString prefExtId = pref.startsWith(QLatin1String("extension:")) ? pref.mid(10) : QString{};
-    bool prefIncluded = pref.isEmpty() || pref == QLatin1String("auto") || pref == QLatin1String("local");
+    const std::string prefExtId = pref.starts_with("extension:") ? pref.substr(10) : std::string{};
+    bool prefIncluded = pref.empty() || pref == "auto" || pref == "local";
     if (m_extensions) {
         auto statuses = m_extensions->extensions();
         std::ranges::sort(statuses, [](const ExtensionStatus &a, const ExtensionStatus &b) {
-            const QString na = a.name.trimmed().isEmpty() ? a.id : a.name.trimmed();
-            const QString nb = b.name.trimmed().isEmpty() ? b.id : b.name.trimmed();
-            const int cmp = na.compare(nb, Qt::CaseInsensitive);
+            const std::string na = muzaiten::native::trimUnicode(a.name).empty() ? a.id : muzaiten::native::trimUnicode(a.name);
+            const std::string nb = muzaiten::native::trimUnicode(b.name).empty() ? b.id : muzaiten::native::trimUnicode(b.name);
+            const int cmp = muzaiten::native::toLowerAscii(na).compare(muzaiten::native::toLowerAscii(nb));
             return cmp != 0 ? cmp < 0 : a.id < b.id;
         });
         for (const auto &st : statuses) {
-            const bool isSelected = !prefExtId.isEmpty() && st.id == prefExtId;
+            const bool isSelected = !prefExtId.empty() && st.id == prefExtId;
             const bool enabled = extensionCanInvokeActions(st.state);
-            const bool hasRadio = st.granted.contains(QStringLiteral("radio"))
-                && st.granted.contains(QStringLiteral("media.resolve"));
+            const bool hasRadio = vecContains(st.granted, "radio")
+                && vecContains(st.granted, "media.resolve");
             if ((!enabled || !hasRadio) && !isSelected) continue;
-            const QString name = st.name.trimmed().isEmpty() ? st.id : st.name.trimmed();
-            QString reason;
+            const std::string name = muzaiten::native::trimUnicode(st.name).empty() ? st.id : muzaiten::native::trimUnicode(st.name);
+            std::string reason;
             if (!enabled) {
                 reason = st.state == ExtensionStatus::State::Disabled
-                    ? QStringLiteral("Disabled") : QStringLiteral("Unavailable");
+                    ? "Disabled" : "Unavailable";
             } else if (!hasRadio) {
-                reason = QStringLiteral("Radio not granted");
+                reason = "Radio not granted";
             } else if (st.state == ExtensionStatus::State::NeedsSignIn) {
-                reason = QStringLiteral("Needs sign-in");
+                reason = "Needs sign-in";
             } else {
                 for (const auto &r : st.readiness) {
-                    if (r.capability != QLatin1String("radio")
-                        && r.capability != QLatin1String("media.resolve")) {
+                    if (r.capability != "radio"
+                        && r.capability != "media.resolve") {
                         continue;
                     }
                     if (r.state == ExtensionReadiness::State::NeedsSignIn) {
-                        reason = QStringLiteral("Needs sign-in");
+                        reason = "Needs sign-in";
                         break;
                     }
                     if (r.state == ExtensionReadiness::State::Degraded
                         || r.state == ExtensionReadiness::State::Unavailable) {
-                        reason = QStringLiteral("Unavailable");
+                        reason = "Unavailable";
                         break;
                     }
                 }
-                if (reason.isEmpty() && st.granted.contains(QStringLiteral("connections"))
-                    && m_extensions->activeConnectionId(st.id).isEmpty()) {
-                    reason = QStringLiteral("Not connected");
+                if (reason.empty() && vecContains(st.granted, "connections")
+                    && m_extensions->activeConnectionId(st.id).empty()) {
+                    reason = "Not connected";
                 }
             }
             out.push_back(Json{
-                {"id", jsonqt::jstr(QStringLiteral("extension:") + st.id)},
-                {"label", jsonqt::jstr(name)},
-                {"recommendation_label", jsonqt::jstr(st.recommendationLabel)},
-                {"available", reason.isEmpty()},
+                {"id", "extension:" + st.id},
+                {"label", name},
+                {"recommendation_label", st.recommendationLabel},
+                {"available", reason.empty()},
                 {"selected", isSelected},
-                {"reason", jsonqt::jstr(reason)},
+                {"reason", reason},
             });
             if (isSelected) prefIncluded = true;
         }
     }
-    if (!prefIncluded && !prefExtId.isEmpty()) {
+    if (!prefIncluded && !prefExtId.empty()) {
         out.push_back(Json{
-            {"id", jsonqt::jstr(pref)},
-            {"label", jsonqt::jstr(prefExtId)},
+            {"id", pref},
+            {"label", prefExtId},
             {"recommendation_label", ""},
             {"available", false},
             {"selected", true},
@@ -3017,16 +3029,16 @@ muzaiten::native::Json AppCore::queueAutoplaySourcesJson() const
     return out;
 }
 
-bool AppCore::setQueueAutoplaySource(const QString &source, QString *error)
+bool AppCore::setQueueAutoplaySource(const std::string &source, std::string *error)
 {
     const auto normalized = normalizeAutoplaySourcePreference(source);
     if (!normalized) {
-        if (error) *error = QStringLiteral("Invalid Autoplay source");
+        if (error) *error = "Invalid Autoplay source";
         return false;
     }
     if (m_queueAutoplaySourcePref == *normalized) return true;
-    if (m_state && !m_state->setSetting("queue.autoplay.source", normalized->toStdString())) {
-        if (error) *error = QStringLiteral("Could not save the Autoplay source");
+    if (m_state && !m_state->setSetting("queue.autoplay.source", *normalized)) {
+        if (error) *error = "Could not save the Autoplay source";
         return false;
     }
     m_queueAutoplaySourcePref = *normalized;
@@ -3036,7 +3048,7 @@ bool AppCore::setQueueAutoplaySource(const QString &source, QString *error)
     m_exhaustedOrigin.clear();
     if (!m_radioAutoplay) {
         m_serviceRadio.reset();
-        if (m_dynamicQueueContinuation && m_dynamicQueueContinuation->kind == QLatin1String("generated")) {
+        if (m_dynamicQueueContinuation && m_dynamicQueueContinuation->kind == "generated") {
             m_dynamicQueueContinuation.reset();
             if (m_extensions) m_extensions->closeCatalogue(m_dynamicQueueOwner);
         }
@@ -3048,9 +3060,9 @@ bool AppCore::setQueueAutoplaySource(const QString &source, QString *error)
     return true;
 }
 
-QString AppCore::queueAutoplayRun() const
+std::string AppCore::queueAutoplayRun() const
 {
-    return m_queueSession ? m_queueSession->autoplayRun() : QString{};
+    return m_queueSession ? m_queueSession->autoplayRun() : std::string{};
 }
 
 void AppCore::startRadioAutoplay()
@@ -3097,12 +3109,12 @@ void AppCore::installDynamicQueueContinuation(DynamicQueueContinuation continuat
     clearDynamicQueueContinuation();
     continuation.continuationId = ++m_dynamicQueueContinuationSerial;
     const auto &queue = m_player->queue();
-    continuation.tail = QString::fromStdString(queue.back().queueOccurrenceId);
-    if (continuation.kind != QLatin1String("generated")) {
-        continuation.finiteOccurrences.reserve(static_cast<qsizetype>(queue.size()));
+    continuation.tail = queue.back().queueOccurrenceId;
+    if (continuation.kind != "generated") {
+        continuation.finiteOccurrences.reserve(static_cast<std::ptrdiff_t>(queue.size()));
         for (const Track &track : queue) {
             if (!track.queueOccurrenceId.empty()) {
-                continuation.finiteOccurrences.insert(QString::fromStdString(track.queueOccurrenceId));
+                continuation.finiteOccurrences.insert(track.queueOccurrenceId);
             }
         }
     }
@@ -3115,16 +3127,16 @@ int AppCore::lastFiniteOccurrenceIndex(const DynamicQueueContinuation &continuat
 {
     if (!m_player) return -1;
     const auto &queue = m_player->queue();
-    if (!continuation.finiteOccurrences.isEmpty()) {
+    if (!continuation.finiteOccurrences.empty()) {
         for (int i = static_cast<int>(queue.size()) - 1; i >= 0; --i) {
             if (continuation.finiteOccurrences.contains(
-                    QString::fromStdString(queue[static_cast<std::size_t>(i)].queueOccurrenceId))) {
+                    queue[static_cast<std::size_t>(i)].queueOccurrenceId)) {
                 return i;
             }
         }
         return -1;
     }
-    return continuation.tail.isEmpty() ? -1 : m_player->indexOfOccurrence(continuation.tail.toStdString());
+    return continuation.tail.empty() ? -1 : m_player->indexOfOccurrence(continuation.tail);
 }
 
 int AppCore::finiteContinuationInsertIndex(const DynamicQueueContinuation &continuation) const
@@ -3141,7 +3153,7 @@ int AppCore::finiteContinuationInsertIndex(const DynamicQueueContinuation &conti
             ++pos;
         } else if (cur >= 0 && pos <= cur
                    && continuation.playNextDetours.contains(
-                          QString::fromStdString(queue[static_cast<std::size_t>(pos)].queueOccurrenceId))) {
+                          queue[static_cast<std::size_t>(pos)].queueOccurrenceId)) {
             ++pos;
         } else {
             break;
@@ -3152,7 +3164,7 @@ int AppCore::finiteContinuationInsertIndex(const DynamicQueueContinuation &conti
 
 void AppCore::clearDynamicQueueContinuation()
 {
-    const bool changed = m_dynamicQueueContinuation || m_queueRequest || m_serviceRadio || !m_exhaustedTail.isEmpty();
+    const bool changed = m_dynamicQueueContinuation || m_queueRequest || m_serviceRadio || !m_exhaustedTail.empty();
     m_queueRequest.reset();
     m_serviceRadio.reset();
     m_exhaustedTail.clear();
@@ -3179,9 +3191,9 @@ void AppCore::maybeTopUpDynamicQueue(int currentIndex)
         || m_player->repeatMode() == RepeatMode::One
         || m_player->stopAfterStatus().mode != PlayerCore::StopAfterMode::None) return;
     if (m_dynamicQueueContinuation && (m_dynamicQueueContinuation->retryManually
-        || m_dynamicQueueContinuation->kind == QLatin1String("unknown"))) return;
+        || m_dynamicQueueContinuation->kind == "unknown")) return;
     if (m_serviceRadio && m_serviceRadio->retryManually) return;
-    const bool finite = queueContinuationKind() == QLatin1String("finite");
+    const bool finite = queueContinuationKind() == "finite";
     if (finite) {
         if (!m_dynamicQueueContinuation) return;
         const int lastFinite = lastFiniteOccurrenceIndex(*m_dynamicQueueContinuation);
@@ -3214,8 +3226,8 @@ void AppCore::requestQueueContinuation(bool automatic)
     // Finite membership is anchored to the collection. Recommendation
     // requests also pin the selected seed, which can precede the tail.
     const bool collection = m_dynamicQueueContinuation
-        && m_dynamicQueueContinuation->kind != QLatin1String("generated");
-    const bool finite = collection && m_dynamicQueueContinuation->kind == QLatin1String("finite");
+        && m_dynamicQueueContinuation->kind != "generated";
+    const bool finite = collection && m_dynamicQueueContinuation->kind == "finite";
     const int tailIndex = finite ? lastFiniteOccurrenceIndex(*m_dynamicQueueContinuation)
                                  : m_player->continuationSeedIndex();
     if (tailIndex < 0) {
@@ -3226,11 +3238,11 @@ void AppCore::requestQueueContinuation(bool automatic)
     const auto resolved = collection ? AutoplayResolution{} : resolveQueueAutoplay();
     if (!collection && !resolved.canGenerate) return;
     if (collection || resolved.continueGeneratedCatalogue) {
-        if (!m_dynamicQueueContinuation || m_dynamicQueueContinuation->nextCursor.isEmpty()) return;
+        if (!m_dynamicQueueContinuation || m_dynamicQueueContinuation->nextCursor.empty()) return;
         const auto request = ++m_queueRequestSerial;
-        const QString tailOccQ = QString::fromStdString(tailTrack.queueOccurrenceId);
+        const std::string tailOccQ = tailTrack.queueOccurrenceId;
         m_queueRequest = QueueRequest{request, m_player->queueRevision(), tailOccQ,
-                                      tailOccQ, QString::fromStdString(tailTrack.path), automatic,
+                                      tailOccQ, tailTrack.path, automatic,
                                       m_playbackIntent, m_queueAutoplaySourcePref, resolved.origin, true,
                                       m_dynamicQueueContinuation->continuationId, m_transportIntent};
         dynamicQueueStateChanged();
@@ -3241,23 +3253,23 @@ void AppCore::requestQueueContinuation(bool automatic)
     if (resolved.seedIndex < 0 || resolved.seedIndex >= static_cast<int>(m_player->queue().size())) return;
     const Track seed = m_player->queue()[static_cast<std::size_t>(resolved.seedIndex)];
     const auto request = ++m_queueRequestSerial;
-    m_queueRequest = QueueRequest{request, m_player->queueRevision(), QString::fromStdString(tailTrack.queueOccurrenceId),
-                                  QString::fromStdString(seed.queueOccurrenceId), QString::fromStdString(seed.path), automatic,
+    m_queueRequest = QueueRequest{request, m_player->queueRevision(), tailTrack.queueOccurrenceId,
+                                  seed.queueOccurrenceId, seed.path, automatic,
                                   m_playbackIntent, m_queueAutoplaySourcePref, resolved.origin, false, 0, m_transportIntent};
     dynamicQueueStateChanged();
     if (!acceptQueueRequest(request)) return finishQueueRequest(request);
-    if (resolved.continueServiceRadio || !resolved.extensionId.isEmpty()) {
+    if (resolved.continueServiceRadio || !resolved.extensionId.empty()) {
         requestServiceRecommendations(seed, request);
     } else {
         requestLocalRecommendations(seed, request);
     }
 }
 
-bool AppCore::acceptQueueRequest(quint64 request) const
+bool AppCore::acceptQueueRequest(std::uint64_t request) const
 {
     if (m_shutdownStarted || !m_player || !m_queueRequest || m_queueRequest->id != request
         || m_player->radioActive()) return false;
-    const bool finite = queueContinuationKind() == QLatin1String("finite");
+    const bool finite = queueContinuationKind() == "finite";
     if (finite) {
         if (!m_dynamicQueueContinuation
             || m_dynamicQueueContinuation->continuationId != m_queueRequest->continuationId
@@ -3286,14 +3298,14 @@ bool AppCore::acceptQueueRequest(quint64 request) const
         || !queueAutoplay())) return false;
     const int tailIndex = m_player->continuationSeedIndex();
     if (tailIndex < 0
-        || m_player->queue()[static_cast<std::size_t>(tailIndex)].queueOccurrenceId != m_queueRequest->tail.toStdString()) {
+        || m_player->queue()[static_cast<std::size_t>(tailIndex)].queueOccurrenceId != m_queueRequest->tail) {
         return false;
     }
     if (m_queueRequest->catalogueContinuation) {
         return m_dynamicQueueContinuation
             && m_dynamicQueueContinuation->continuationId == m_queueRequest->continuationId
             && m_queueRequest->preference == m_queueAutoplaySourcePref
-            && m_player->queue()[static_cast<std::size_t>(tailIndex)].path == m_queueRequest->path.toStdString();
+            && m_player->queue()[static_cast<std::size_t>(tailIndex)].path == m_queueRequest->path;
     }
     if (m_queueRequest->preference != m_queueAutoplaySourcePref) return false;
     const auto resolved = resolveQueueAutoplay();
@@ -3302,11 +3314,11 @@ bool AppCore::acceptQueueRequest(quint64 request) const
         return false;
     }
     const Track &liveSeed = m_player->queue()[static_cast<std::size_t>(resolved.seedIndex)];
-    return liveSeed.queueOccurrenceId == m_queueRequest->seedOccurrenceId.toStdString()
-        && liveSeed.path == m_queueRequest->path.toStdString();
+    return liveSeed.queueOccurrenceId == m_queueRequest->seedOccurrenceId
+        && liveSeed.path == m_queueRequest->path;
 }
 
-void AppCore::finishQueueRequest(quint64 request)
+void AppCore::finishQueueRequest(std::uint64_t request)
 {
     if (!m_queueRequest || m_queueRequest->id != request) return;
     const bool superseded = m_queueRequest->automatic
@@ -3317,26 +3329,26 @@ void AppCore::finishQueueRequest(quint64 request)
         muzaiten::native::postGuarded(*m_loop, m_alive.token(), [this] { maybeTopUpDynamicQueue(m_player->queueIndex()); });
 }
 
-QStringList AppCore::appendContinuation(QVector<Track> tracks, bool generated, int insertAt)
+std::vector<std::string> AppCore::appendContinuation(std::vector<Track> tracks, bool generated, int insertAt)
 {
-    if (tracks.isEmpty()) return {};
+    if (tracks.empty()) return {};
     muzaiten::native::ScopedValueRollback appending(m_appendingContinuation, true);
-    if (tracks.first().hasServiceSource()) hydrateExtensionTracks(tracks);
+    if (tracks.front().hasServiceSource()) hydrateExtensionTracks(tracks);
     m_queueSession->setPlaylistMirrorSuppressed(true);
-    QStringList ids;
+    std::vector<std::string> ids;
     const std::vector<Track> stdTracks(tracks.cbegin(), tracks.cend());
     if (generated) {
         m_player->injectTracks(stdTracks);
     } else {
         const int target = insertAt >= 0 ? insertAt : static_cast<int>(m_player->queue().size());
-        ids = muzaiten::jsonqt::qstrListFromStd(m_player->insertContinuationTracksAt(target, stdTracks));
+        ids = m_player->insertContinuationTracksAt(target, stdTracks);
     }
     m_queueSession->setPlaylistMirrorSuppressed(false);
-    if (tracks.first().hasServiceSource()) scheduleExtensionQueueBackfill();
+    if (tracks.front().hasServiceSource()) scheduleExtensionQueueBackfill();
     return ids;
 }
 
-void AppCore::requestLocalRecommendations(const Track &seed, quint64 request)
+void AppCore::requestLocalRecommendations(const Track &seed, std::uint64_t request)
 {
     std::unordered_set<std::string> excluded;
     for (const auto &track : m_player->queue()) {
@@ -3373,56 +3385,56 @@ void AppCore::requestLocalRecommendations(const Track &seed, quint64 request)
             });
             if (prepared.result.empty()) {
                 const int tailIdx = m_player->continuationSeedIndex();
-                m_exhaustedTail = QString::fromStdString((tailIdx >= 0 && tailIdx < static_cast<int>(m_player->queue().size()))
+                m_exhaustedTail = (tailIdx >= 0 && tailIdx < static_cast<int>(m_player->queue().size()))
                     ? m_player->queue()[static_cast<std::size_t>(tailIdx)].queueOccurrenceId
-                    : seed.queueOccurrenceId);
-                m_exhaustedSeed = QString::fromStdString(seed.queueOccurrenceId);
-                m_exhaustedOrigin = QStringLiteral("local");
+                    : seed.queueOccurrenceId;
+                m_exhaustedSeed = seed.queueOccurrenceId;
+                m_exhaustedOrigin = "local";
             }
-            if (m_queueSession) m_queueSession->beginGeneratedBatch(QStringLiteral("autoplay"), false);
-            QVector<Track> qtResult(prepared.result.begin(), prepared.result.end());
+            if (m_queueSession) m_queueSession->beginGeneratedBatch("autoplay", false);
+            std::vector<Track> qtResult(prepared.result.begin(), prepared.result.end());
             appendContinuation(std::move(qtResult), true);
             finishQueueRequest(request);
         });
 }
 
-muzaiten::native::Json AppCore::installServiceRadio(QVector<Track> tracks, QString seedPath,
+muzaiten::native::Json AppCore::installServiceRadio(std::vector<Track> tracks, std::string seedPath,
                                                     const ExtensionCatalogue::Session &session,
                                                     std::optional<DynamicQueueContinuation> cursor,
-                                                    const QString &actor)
+                                                    const std::string &actor)
 {
     using muzaiten::native::Json;
-    if (tracks.isEmpty() || m_shutdownStarted) return Json{{"error", "Empty radio"}};
+    if (tracks.empty() || m_shutdownStarted) return Json{{"error", "Empty radio"}};
     muzaiten::native::ScopedValueRollback setting(m_settingDynamicQueue, true);
     clearDynamicQueueContinuation();
-    const std::string seedPathStd = seedPath.toStdString();
+    const std::string seedPathStd = seedPath;
     const Track current = m_player->currentTrack();
     const bool keep = m_playback->hasSource() && m_playback->state() != PlaybackBackend::State::Stopped
-        && (current.path == seedPathStd || current.path == tracks.first().path)
-        && (m_extensions->readyTrackSession(current, QStringLiteral("radio")) == session
-            || m_extensions->readyTrackSession(current, QStringLiteral("catalogue")) == session);
+        && (current.path == seedPathStd || current.path == tracks.front().path)
+        && (m_extensions->readyTrackSession(current, "radio") == session
+            || m_extensions->readyTrackSession(current, "catalogue") == session);
     Json receipt = Json::object();
     if (keep) {
         if (!m_queueSession->detachObservedQueue())
             return Json{{"error", "Could not save the playlist draft."}};
         stopRadio();
         m_queueSession->pushQueueSnapshotToBacklog(
-            m_queueSession->captureCurrentQueueSnapshot(QStringLiteral("radio")));
-        m_player->clearKeepingCurrent(actor.toStdString());
-        tracks.removeIf([&](const Track &track) { return track.path == current.path; });
-        m_queueSession->beginGeneratedBatch(QStringLiteral("radio"), true);
+            m_queueSession->captureCurrentQueueSnapshot("radio"));
+        m_player->clearKeepingCurrent(actor);
+        std::erase_if(tracks, [&](const Track &track) { return track.path == current.path; });
+        m_queueSession->beginGeneratedBatch("radio", true);
         appendContinuation(std::move(tracks), true);
     } else {
         receipt = submitQueueTracks(tracks, QueuePlacement::Replace, true, 0, actor);
-        QStringList ids;
+        std::vector<std::string> ids;
         for (const auto &row : m_player->queue())
-            if (row.path != seedPathStd) ids.append(QString::fromStdString(row.queueOccurrenceId));
-        m_queueSession->beginGeneratedBatch(QStringLiteral("radio"), true);
+            if (row.path != seedPathStd) ids.push_back(row.queueOccurrenceId);
+        m_queueSession->beginGeneratedBatch("radio", true);
         m_queueSession->markGenerated(ids);
     }
     if (cursor && !m_player->queue().empty()) {
         cursor->continuationId = ++m_dynamicQueueContinuationSerial;
-        cursor->tail = QString::fromStdString(m_player->queue().back().queueOccurrenceId);
+        cursor->tail = m_player->queue().back().queueOccurrenceId;
         m_dynamicQueueContinuation = std::move(cursor);
     }
     startRadioAutoplay();
@@ -3434,20 +3446,20 @@ muzaiten::native::Json AppCore::installServiceRadio(QVector<Track> tracks, QStri
 }
 
 muzaiten::native::Json AppCore::startServiceRadioQueue(const ExtensionCatalogue::Session &session, const Track &seed,
-                                                       const ExtensionRadioPage &page, const QString &actor)
+                                                       const ExtensionRadioPage &page, const std::string &actor)
 {
     using muzaiten::native::Json;
     if (page.accountPin != session.connection.id)
         return Json{{"error", "Radio account changed"}};
-    auto receipt = installServiceRadio(page.tracks, QString::fromStdString(seed.path), session, {}, actor);
-    if (!muzaiten::jsonqt::hasField(receipt, "error") && !m_player->queue().empty()) {
-        const auto tail = QString::fromStdString(m_player->queue().back().queueOccurrenceId);
-        if (!page.nextCursor.isEmpty())
+    auto receipt = installServiceRadio(page.tracks, seed.path, session, {}, actor);
+    if (!muzaiten::native::hasField(receipt, "error") && !m_player->queue().empty()) {
+        const auto tail = m_player->queue().back().queueOccurrenceId;
+        if (!page.nextCursor.empty())
             m_serviceRadio = ServiceRadioContinuation{session, page.sessionId, page.nextCursor, tail};
         else {
             m_exhaustedTail = tail;
             m_exhaustedSeed = tail;
-            m_exhaustedOrigin = QStringLiteral("extension:") + session.extension;
+            m_exhaustedOrigin = "extension:" + session.extension;
         }
         dynamicQueueStateChanged();
         receipt["status"] = ipcStatus();
@@ -3455,13 +3467,13 @@ muzaiten::native::Json AppCore::startServiceRadioQueue(const ExtensionCatalogue:
     return receipt;
 }
 
-void AppCore::requestServiceRecommendations(const Track &seed, quint64 request)
+void AppCore::requestServiceRecommendations(const Track &seed, std::uint64_t request)
 {
     const auto media = MediaRef::fromUri(seed.path);
     if (!m_extensions || !media) return finishQueueRequest(request);
-    const auto initialSession = m_extensions->readyTrackSession(seed, QStringLiteral("radio"));
-    QString targetExtension;
-    QString targetConnectionId;
+    const auto initialSession = m_extensions->readyTrackSession(seed, "radio");
+    std::string targetExtension;
+    std::string targetConnectionId;
     if (initialSession) {
         if (m_serviceRadio && m_serviceRadio->session != *initialSession) {
             return finishQueueRequest(request);
@@ -3477,10 +3489,10 @@ void AppCore::requestServiceRecommendations(const Track &seed, quint64 request)
         if (route.status != ServiceRouteResult::Status::Routed || route.extensionId != media->extensionId) {
             return finishQueueRequest(request);
         }
-        targetExtension = QString::fromStdString(route.extensionId);
+        targetExtension = route.extensionId;
         targetConnectionId = m_extensions->extensionUsesConnections(targetExtension)
-            ? QString::fromStdString(routing->artworkConnection(route))
-            : QString{};
+            ? routing->artworkConnection(route)
+            : std::string{};
     }
     const auto alive = m_alive.token();
     auto done = [guard = this, alive, request, initialSession, targetExtension, targetConnectionId](Async::Result<ExtensionRadioPage> result) {
@@ -3488,11 +3500,11 @@ void AppCore::requestServiceRecommendations(const Track &seed, quint64 request)
         const auto finish = muzaiten::native::makeScopeGuard([&] { guard->finishQueueRequest(request); });
         if (!guard->acceptQueueRequest(request) || !result.ok() || !result.value) return;
         const auto &queue = guard->m_player->queue();
-        const QString seedOcc = guard->m_queueRequest->seedOccurrenceId;
-        const auto seedIt = std::ranges::find(queue, seedOcc.toStdString(), &Track::queueOccurrenceId);
+        const std::string seedOcc = guard->m_queueRequest->seedOccurrenceId;
+        const auto seedIt = std::ranges::find(queue, seedOcc, &Track::queueOccurrenceId);
         if (seedIt == queue.end()) return;
         const auto &live = *seedIt;
-        const auto liveSession = guard->m_extensions->readyTrackSession(live, QStringLiteral("radio"));
+        const auto liveSession = guard->m_extensions->readyTrackSession(live, "radio");
         if (!liveSession) return;
         if (initialSession) {
             if (*liveSession != *initialSession) return;
@@ -3505,7 +3517,7 @@ void AppCore::requestServiceRecommendations(const Track &seed, quint64 request)
             && (guard->m_serviceRadio->id != page.sessionId || guard->m_serviceRadio->cursor == page.nextCursor))) return;
         std::unordered_set<std::string> existing;
         for (const auto &row : queue) existing.insert(row.path);
-        page.tracks.removeIf([&](const Track &track) {
+        std::erase_if(page.tracks, [&](const Track &track) {
             if (existing.contains(track.path)) return true;
             existing.insert(track.path);
             return false;
@@ -3513,25 +3525,25 @@ void AppCore::requestServiceRecommendations(const Track &seed, quint64 request)
         const auto before = queue.size();
         if (guard->m_queueSession) {
             guard->m_queueSession->beginGeneratedBatch(
-                guard->m_serviceRadio ? QStringLiteral("radio") : QStringLiteral("autoplay"), false);
+                guard->m_serviceRadio ? "radio" : "autoplay", false);
         }
         guard->appendContinuation(std::move(page.tracks), true);
         guard->m_serviceRadio.reset();
         if (queue.empty()) return;
-        if (page.nextCursor.isEmpty()) {
-            const QString lastOcc = QString::fromStdString(queue.back().queueOccurrenceId);
+        if (page.nextCursor.empty()) {
+            const std::string lastOcc = queue.back().queueOccurrenceId;
             guard->m_exhaustedTail = lastOcc;
-            guard->m_exhaustedOrigin = QStringLiteral("extension:") + session.extension;
-            if (guard->m_queueAutoplaySourcePref.isEmpty()
-                || guard->m_queueAutoplaySourcePref == QLatin1String("auto")) {
+            guard->m_exhaustedOrigin = "extension:" + session.extension;
+            if (guard->m_queueAutoplaySourcePref.empty()
+                || guard->m_queueAutoplaySourcePref == "auto") {
                 guard->m_exhaustedSeed = lastOcc;
             } else {
-                QString explicitSeedOcc = seedOcc;
+                std::string explicitSeedOcc = seedOcc;
                 for (std::size_t i = queue.size(); i-- > 0;) {
                     const Track &row = queue[i];
                     if (!guard->isGeneratedQueueRow(row) && row.hasServiceSource()
                         && guard->extensionIdForTrack(row) == session.extension) {
-                        explicitSeedOcc = QString::fromStdString(row.queueOccurrenceId);
+                        explicitSeedOcc = row.queueOccurrenceId;
                         break;
                     }
                 }
@@ -3539,7 +3551,7 @@ void AppCore::requestServiceRecommendations(const Track &seed, quint64 request)
             }
         } else {
             guard->m_serviceRadio = ServiceRadioContinuation{session, page.sessionId, page.nextCursor,
-                                                            QString::fromStdString(queue.back().queueOccurrenceId)};
+                                                            queue.back().queueOccurrenceId};
             if (queue.size() == before) guard->m_serviceRadio->retryManually = true;
         }
     };
@@ -3548,20 +3560,20 @@ void AppCore::requestServiceRecommendations(const Track &seed, quint64 request)
                                          std::move(done), targetConnectionId);
     } else {
         ExtensionRadioSeed radioSeed;
-        radioSeed.kind = QStringLiteral("item");
-        radioSeed.id = QString::fromStdString(media->item);
+        radioSeed.kind = "item";
+        radioSeed.id = media->item;
         m_extensions->startExtensionRadio(targetExtension, radioSeed, {}, std::move(done), targetConnectionId);
     }
 }
 
-void AppCore::requestCataloguePage(quint64 request)
+void AppCore::requestCataloguePage(std::uint64_t request)
 {
     using namespace ExtensionCatalogue;
     const auto cont = *m_dynamicQueueContinuation;
     Query query;
     if (cont.detailRef) query = Detail{*cont.detailRef, cont.detailKind, cont.nextCursor, cont.limit};
-    else if (!cont.search.isNull()) query = ExtensionCatalogue::Search{cont.search, cont.nextCursor};
-    else if (!cont.destination.isEmpty()) query = Browse{cont.destination, cont.nextCursor};
+    else if (!cont.search.empty()) query = ExtensionCatalogue::Search{cont.search, cont.nextCursor};
+    else if (!cont.destination.empty()) query = Browse{cont.destination, cont.nextCursor};
     else return finishQueueRequest(request);
     const auto alive = m_alive.token();
     auto deliver = [guard = this, alive, request, cont](Async::Result<Result> reply) {
@@ -3577,7 +3589,7 @@ void AppCore::requestCataloguePage(quint64 request)
         if (!reply.ok() || !reply.value) return;
         const auto &res = *reply.value;
         if (res.session.extension != cont.extensionId || res.session.connection != cont.connection) return;
-        if (!cont.observedId.isEmpty()) {
+        if (!cont.observedId.empty()) {
             const auto *root = std::get_if<Item>(&res.content);
             if (res.session != cont.observedSession || !root || root->kind != SubjectKind::Playlist
                 || root->source.ref != cont.detailRef) return;
@@ -3586,24 +3598,24 @@ void AppCore::requestCataloguePage(quint64 request)
         const auto &items = page ? page->items : res.detailItems;
         const auto next = page ? page->next : res.detailNext;
         if (next == cont.nextCursor) return;
-        if (res.detailDynamic || res.collectionKind == QLatin1String("generated"))
-            live.kind = QStringLiteral("generated");
-        else if (live.kind == QLatin1String("unknown") && res.collectionKind == QLatin1String("finite"))
-            live.kind = QStringLiteral("finite");
-        const bool generated = live.kind == QLatin1String("generated");
+        if (res.detailDynamic || res.collectionKind == "generated")
+            live.kind = "generated";
+        else if (live.kind == "unknown" && res.collectionKind == "finite")
+            live.kind = "finite";
+        const bool generated = live.kind == "generated";
         // A successful host read consumes its cursor. Keep finite membership
         // buffered through a transport change. Discard superseded picks.
         if (!guard->acceptQueueRequest(request)) {
             if (!generated) {
                 live.bufferedPage = res;
                 live.retryManually = false;
-            } else if (!next.isNull()) {
+            } else if (!next.empty()) {
                 live.nextCursor = next;
                 live.retryManually = false;
             } else {
                 guard->m_exhaustedTail = live.tail;
                 guard->m_exhaustedSeed = live.tail;
-                guard->m_exhaustedOrigin = QStringLiteral("extension:") + cont.extensionId;
+                guard->m_exhaustedOrigin = "extension:" + cont.extensionId;
                 guard->m_dynamicQueueContinuation.reset();
                 guard->m_extensions->closeCatalogue(guard->m_dynamicQueueOwner);
             }
@@ -3616,9 +3628,9 @@ void AppCore::requestCataloguePage(quint64 request)
             for (const auto &track : guard->m_player->queue())
                 existing.insert(trackFlagCacheKey(track, routing.get()));
         }
-        QVector<Track> tracks;
-        QVector<qsizetype> sourceRows;
-        for (qsizetype row = 0; row < items.size(); ++row) {
+        std::vector<Track> tracks;
+        std::vector<std::ptrdiff_t> sourceRows;
+        for (std::ptrdiff_t row = 0; row < static_cast<std::ptrdiff_t>(items.size()); ++row) {
             const auto &item = items.at(row);
             auto track = projectTrackFromItem(cont.extensionId, cont.connection.id, routing.get(), item, true);
             if (!track) continue;
@@ -3627,39 +3639,39 @@ void AppCore::requestCataloguePage(quint64 request)
                 if (existing.contains(key)) continue;
                 existing.insert(key);
             }
-            tracks.append(std::move(*track));
-            sourceRows.append(row);
+            tracks.push_back(std::move(*track));
+            sourceRows.push_back(row);
         }
         live.nextCursor = next;
         live.retryManually = false;
-        live.consecutiveEmptyPages = tracks.isEmpty() ? live.consecutiveEmptyPages + 1 : 0;
-        const bool finite = live.kind == QLatin1String("finite");
-        const bool empty = tracks.isEmpty();
-        if (finite && empty && !next.isNull() && live.consecutiveEmptyPages >= 8) {
+        live.consecutiveEmptyPages = tracks.empty() ? live.consecutiveEmptyPages + 1 : 0;
+        const bool finite = live.kind == "finite";
+        const bool empty = tracks.empty();
+        if (finite && empty && !next.empty() && live.consecutiveEmptyPages >= 8) {
             muzaiten::native::logWarnf("Stopping finite queue continuation for %s after %d consecutive empty pages",
-                                       qPrintable(cont.extensionId), live.consecutiveEmptyPages);
+                                       (cont.extensionId).c_str(), live.consecutiveEmptyPages);
             live.retryManually = true;
             live.consecutiveEmptyPages = 0;
         }
         if (generated && empty) live.retryManually = true;
         const bool automatic = guard->m_queueRequest->automatic;
-        const bool follow = finite && empty && !next.isNull() && !live.retryManually;
+        const bool follow = finite && empty && !next.empty() && !live.retryManually;
         if (generated && guard->m_queueSession) {
-            guard->m_queueSession->beginGeneratedBatch(QStringLiteral("autoplay"), false);
+            guard->m_queueSession->beginGeneratedBatch("autoplay", false);
         }
         const int insertAt = finite ? guard->finiteContinuationInsertIndex(live) : -1;
         const auto ids = guard->appendContinuation(std::move(tracks), generated, insertAt);
         if (!guard->m_dynamicQueueContinuation || guard->m_player->queue().empty()
             || !guard->m_queueRequest || guard->m_queueRequest->id != request) return;
         if (!generated) {
-            if (live.finiteOccurrences.isEmpty() && !live.tail.isEmpty()) {
+            if (live.finiteOccurrences.empty() && !live.tail.empty()) {
                 live.finiteOccurrences.insert(live.tail);
             }
-            for (const QString &occId : ids) {
-                if (!occId.isEmpty()) live.finiteOccurrences.insert(occId);
+            for (const std::string &occId : ids) {
+                if (!occId.empty()) live.finiteOccurrences.insert(occId);
             }
         }
-        if (finite && !cont.observedRevision.isEmpty()) {
+        if (finite && !cont.observedRevision.empty()) {
             const auto accepted = guard->m_queueSession->appendObservedPage(
                 ObservedPlaylists(guard->m_stores.profile()), cont.observedId, cont.observedRevision,
                 catalogueObservation(res), ids, sourceRows);
@@ -3672,22 +3684,22 @@ void AppCore::requestCataloguePage(quint64 request)
         }
         if (finite) {
             const int lastFinite = guard->lastFiniteOccurrenceIndex(live);
-            live.tail = QString::fromStdString(lastFinite >= 0
+            live.tail = lastFinite >= 0
                 ? guard->m_player->queue()[static_cast<std::size_t>(lastFinite)].queueOccurrenceId
-                : guard->m_player->queue().back().queueOccurrenceId);
+                : guard->m_player->queue().back().queueOccurrenceId;
         } else {
-            live.tail = QString::fromStdString(guard->m_player->queue().back().queueOccurrenceId);
+            live.tail = guard->m_player->queue().back().queueOccurrenceId;
         }
-        if (next.isNull()) {
+        if (next.empty()) {
             if (generated) {
                 guard->m_exhaustedTail = live.tail;
                 guard->m_exhaustedSeed = live.tail;
-                guard->m_exhaustedOrigin = QStringLiteral("extension:") + cont.extensionId;
+                guard->m_exhaustedOrigin = "extension:" + cont.extensionId;
             }
             guard->m_dynamicQueueContinuation.reset();
             guard->m_extensions->closeCatalogue(guard->m_dynamicQueueOwner);
         }
-        if (follow || (automatic && finite && next.isNull())) {
+        if (follow || (automatic && finite && next.empty())) {
             muzaiten::native::postGuarded(*guard->m_loop, alive, [guard, follow, contId = cont.continuationId, next, automatic,
                                           revision = guard->m_player->queueRevision()] {
                 if (guard->m_shutdownStarted) return;
@@ -3705,14 +3717,14 @@ void AppCore::requestCataloguePage(quint64 request)
     };
     if (cont.bufferedPage) {
         // An intervening local append can put a different source at the tail.
-        const std::string contConnStd = cont.connection.id.toStdString();
+        const std::string contConnStd = cont.connection.id;
         if (!std::ranges::any_of(m_player->queue(), [&](const Track &track) {
-            if (!cont.finiteOccurrences.isEmpty()
-                && !cont.finiteOccurrences.contains(QString::fromStdString(track.queueOccurrenceId))) {
+            if (!cont.finiteOccurrences.empty()
+                && !cont.finiteOccurrences.contains(track.queueOccurrenceId)) {
                 return false;
             }
             return track.hasServiceSource() && track.extensionConnectionId == contConnStd
-                && m_extensions->readyTrackSession(track, QStringLiteral("catalogue")) == cont.bufferedPage->session;
+                && m_extensions->readyTrackSession(track, "catalogue") == cont.bufferedPage->session;
         })) return finishQueueRequest(request);
         deliver({0, 0, Async::Status::Ok, cont.bufferedPage, {}});
     } else {
@@ -3721,58 +3733,58 @@ void AppCore::requestCataloguePage(quint64 request)
     }
 }
 
-void AppCore::editPortableAnnotation(const Track &track, QString recording, const QString &preference,
+void AppCore::editPortableAnnotation(const Track &track, std::string recording, const std::string &preference,
     int rating, AnnotationReply reply, std::optional<muzaiten::QueueRevision::Fence> queueRevision)
 {
     using namespace muzaiten::domain;
     using muzaiten::native::Json;
-    namespace jsonqt = muzaiten::jsonqt;
-    const auto reject = [reply](const QString &why) { reply(Json{{"error", jsonqt::jstr(why)}}); };
-    if (!m_catalogueOwner || !m_selectedHistory) return reject(QStringLiteral("Core annotations are unavailable"));
+    namespace nj = muzaiten::native;
+    const auto reject = [reply](const std::string &why) { reply(Json{{"error", why}}); };
+    if (!m_catalogueOwner || !m_selectedHistory) return reject("Core annotations are unavailable");
     const auto stillCurrent = [queueRevision] { return !queueRevision || queueRevision->stillCurrent(); };
-    if (!stillCurrent()) return reject(QStringLiteral("Queue revision is stale or invalid"));
-    if (preference.isEmpty() && recording.isEmpty() && track.localFile && !track.localFile->adHoc) {
+    if (!stillCurrent()) return reject("Queue revision is stale or invalid");
+    if (preference.empty() && recording.empty() && track.localFile && !track.localFile->adHoc) {
         m_ratingSyncService->applyIsolatedRating(track, rating, [this, reply, reject, track](RatingEditAck result) {
-            if (!result.error.isEmpty()) return reject(result.error);
+            if (!result.error.empty()) return reject(result.error);
             Json receipt{
-                {"id", jsonqt::jstr(result.edit)},
-                {"file", jsonqt::jstr(result.file)},
-                {"recording", jsonqt::jstr(result.recording)},
+                {"id", result.edit},
+                {"file", result.file},
+                {"recording", result.recording},
                 {"value", result.rating < 0 ? Json(nullptr) : Json(result.rating)},
             };
             if (!track.path.empty()) receipt["path"] = TrackJson::publicPath(track.path);
             if (!track.extensionConnectionId.empty())
                 receipt["extension_connection_id"] = track.extensionConnectionId;
             reply(Json{{"status", ipcStatus()}, {"ratingEdit", std::move(receipt)}});
-        }, QStringLiteral("ipc"), stillCurrent);
+        }, "ipc", stillCurrent);
         return;
     }
 
-    const bool isRating = preference.isEmpty();
+    const bool isRating = preference.empty();
     const auto finish = [this, reply, reject, isRating, rating, preference]
-        (const Track &target, const QString &subject, const std::optional<ExtensionTrackOwnerKey> &owner,
-         QString id, QString error) {
-        if (!error.isEmpty()) return reject(error);
+        (const Track &target, const std::string &subject, const std::optional<ExtensionTrackOwnerKey> &owner,
+         std::string id, std::string error) {
+        if (!error.empty()) return reject(error);
         if (!isRating) {
             if (m_player != nullptr) {
-                m_player->updateTrackPreference(target.path, preference.toStdString(), subject.toStdString(), owner);
+                m_player->updateTrackPreference(target.path, preference, subject, owner);
             }
             propagatePreferenceToExtension(target, subject, preference, /*playbackCheckOnly=*/false);
         } else {
             if (m_player != nullptr && !target.path.empty()) {
                 m_player->updateTrackRating(target.path, rating, rating >= 0, /*useFileFallback=*/false,
-                                            subject.toStdString(), owner);
+                                            subject, owner);
             }
             if (m_runtimeIpcV2 != nullptr) {
-                m_runtimeIpcV2->notifyRatingChanged(QString::fromStdString(target.path), rating, subject,
-                                                    QString::fromStdString(target.extensionConnectionId));
+                m_runtimeIpcV2->notifyRatingChanged(target.path, rating, subject,
+                                                    target.extensionConnectionId);
             }
         }
         const Json value = isRating ? (rating < 0 ? Json(nullptr) : Json(rating))
-            : (preference == QLatin1String("clear") ? Json(nullptr) : Json(jsonqt::jstr(preference)));
+            : (preference == "clear" ? Json(nullptr) : Json(preference));
         Json receipt{
-            {"id", jsonqt::jstr(id)},
-            {isRating ? "recording" : "subject", jsonqt::jstr(subject)},
+            {"id", id},
+            {isRating ? "recording" : "subject", subject},
             {"value", value},
         };
         if (!target.path.empty()) receipt["path"] = TrackJson::publicPath(target.path);
@@ -3783,11 +3795,11 @@ void AppCore::editPortableAnnotation(const Track &track, QString recording, cons
     };
 
     Track target = track;
-    if (recording.isEmpty() && target.localCatalogue) recording = QString::fromStdString(target.localCatalogue->recording);
-    if (!recording.startsWith(QLatin1String("recording_"))
+    if (recording.empty() && target.localCatalogue) recording = target.localCatalogue->recording;
+    if (!recording.starts_with("recording_")
         && (target.hasServiceSource() || MediaRef::fromUri(target.path).has_value())) {
         auto prepared = prepareExtensionAdmission(std::move(target));
-        if (!stillCurrent()) return reject(QStringLiteral("Queue revision is stale or invalid"));
+        if (!stillCurrent()) return reject("Queue revision is stale or invalid");
         if (!prepared) return reject(prepared.error());
         if (prepared->command) {
             auto command = std::move(*prepared->command);
@@ -3795,29 +3807,29 @@ void AppCore::editPortableAnnotation(const Track &track, QString recording, cons
             const auto owner = prepared->owner;
             m_ratingSyncService->admitAndEditPersonalAnnotation(std::move(command), preference, rating,
                 owner, std::move(queueRevision), [this, finish, reject, prepared = std::move(*prepared)]
-                (QString id, CoreResult<CoreCommandOutcome> result) mutable {
-                    if (!result) return reject(QString::fromStdString(result.error().detail));
-                    Q_ASSERT(result->observation);
+                (std::string id, CoreResult<CoreCommandOutcome> result) mutable {
+                    if (!result) return reject(result.error().detail);
+                    assert(result->observation);
                     const auto &obs = *result->observation;
                     const auto core = CoreStore::open(m_selectedHistory->corePath());
                     assignExtensionIdentity(prepared.track, core ? &*core : nullptr, obs.subject, obs.listing);
                     patchAdmittedExtensionTrack(prepared);
-                    finish(prepared.track, QString::fromStdString(prepared.track.localCatalogue->recording),
+                    finish(prepared.track, prepared.track.localCatalogue->recording,
                            prepared.owner, std::move(id), {});
                 });
             return;
         }
         patchAdmittedExtensionTrack(*prepared);
         target = std::move(prepared->track);
-        recording = QString::fromStdString(target.localCatalogue->recording);
+        recording = target.localCatalogue->recording;
     }
-    if (!recording.startsWith(QLatin1String("recording_")))
-        return reject(QStringLiteral("Select an accepted Core recording"));
+    if (!recording.starts_with("recording_"))
+        return reject("Select an accepted Core recording");
     const auto ownerKey = target.hasServiceSource()
         ? extensionTrackOwnerKey(target, serviceRouting().get())
         : std::nullopt;
     m_ratingSyncService->editPersonalAnnotation(recording, preference, rating, {},
-        [finish, target, recording, ownerKey](QString id, QString error) {
+        [finish, target, recording, ownerKey](std::string id, std::string error) {
             finish(target, recording, ownerKey, std::move(id), std::move(error));
         }, ownerKey, std::move(queueRevision));
 }

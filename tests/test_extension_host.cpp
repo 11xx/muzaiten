@@ -1,4 +1,4 @@
-#include "runtime/JsonQt.h"
+#include "TestJsonQt.h"
 #include "core/MediaRef.h"
 #include "db/SettingsStore.h"
 #include "db/SettingsMirror.h"
@@ -36,6 +36,10 @@
 #include <optional>
 
 namespace {
+bool vecContains(const std::vector<std::string> &v, std::string_view needle)
+{
+    return std::ranges::find(v, needle) != v.end();
+}
 QJsonObject toQObj(const muzaiten::native::Json &j)
 {
     return QJsonDocument::fromJson(muzaiten::jsonqt::toJsonBytes(j)).object();
@@ -64,12 +68,12 @@ public:
     std::unique_ptr<ExtensionHost> host;
     Fixture()
     {
-        paths.manifestDirs = {directory.filePath(QStringLiteral("manifests"))};
-        paths.dataRoot = directory.filePath(QStringLiteral("data"));
-        paths.stateRoot = directory.filePath(QStringLiteral("state"));
-        paths.cacheRoot = directory.filePath(QStringLiteral("cache"));
-        paths.outboxPath = directory.filePath(QStringLiteral("extensions.sqlite"));
-        QDir().mkpath(paths.manifestDirs.first());
+        paths.manifestDirs = {directory.filePath(QStringLiteral("manifests")).toStdString()};
+        paths.dataRoot = directory.filePath(QStringLiteral("data")).toStdString();
+        paths.stateRoot = directory.filePath(QStringLiteral("state")).toStdString();
+        paths.cacheRoot = directory.filePath(QStringLiteral("cache")).toStdString();
+        paths.outboxPath = directory.filePath(QStringLiteral("extensions.sqlite")).toStdString();
+        QDir().mkpath(QString::fromStdString(paths.manifestDirs.front()));
         QDir().mkpath(directory.filePath(QStringLiteral("bin")));
     }
     ~Fixture()
@@ -94,10 +98,10 @@ public:
         return ok;
     }
     QString executable(const QString &id) const { return directory.filePath(QStringLiteral("bin/") + id + QStringLiteral(".py")); }
-    QString extensionState(const QString &id) const { return QDir(paths.stateRoot).filePath(id); }
+    QString extensionState(const QString &id) const { return QDir(QString::fromStdString(paths.stateRoot)).filePath(id); }
     QString manifestPath(const QString &id) const
     {
-        return QDir(paths.manifestDirs.first()).filePath(id + QStringLiteral(".extension.json"));
+        return QDir(QString::fromStdString(paths.manifestDirs.front())).filePath(id + QStringLiteral(".extension.json"));
     }
     bool add(const QString &id, const QString &fault = {}, QJsonArray optional = {},
              bool sessions = false, const QJsonArray &extraRequired = {})
@@ -135,7 +139,7 @@ public:
         host = std::make_unique<ExtensionHost>(paths, *settings, timing);
         return QTest::qWaitFor([this] {
             return muzaiten::jsonqt::boolField(
-                host->handleIpc(QStringLiteral("extensions-status"), muzaiten::native::Json::object()),
+                host->handleIpc("extensions-status", muzaiten::native::Json::object()),
                 "storage_ready");
         }, 5000);
     }
@@ -150,13 +154,14 @@ public:
     }
     std::optional<ExtensionStatus> status(const QString &id) const
     {
-        for (const auto &value : host->extensions()) if (value.id == id) return value;
+        const std::string target = id.toStdString();
+        for (const auto &value : host->extensions()) if (value.id == target) return value;
         return std::nullopt;
     }
     QJsonObject command(const QString &verb, const QString &id, QJsonObject args = {})
     {
         args.insert(QStringLiteral("id"), id);
-        return toQObj(host->handleIpc(QStringLiteral("extensions-") + verb, fromQObj(args)));
+        return toQObj(host->handleIpc(("extensions-" + verb.toStdString()), fromQObj(args)));
     }
     bool accepted(const QString &verb, const QString &id, QJsonObject args = {})
     {
@@ -165,7 +170,7 @@ public:
     bool update(const QString &id)
     {
         std::optional<bool> result;
-        host->approveUpdate(id, {}, [&](bool ok, QString) { result = ok; });
+        host->approveUpdate(id.toStdString(), {}, [&](bool ok, std::string) { result = ok; });
         return QTest::qWaitFor([&] { return result.has_value(); }) && *result;
     }
     int fixtureLines(const QString &id, const QString &fileName) const
@@ -188,7 +193,7 @@ public:
     std::shared_ptr<ActionReplies> invoke(const QString &id, const QJsonObject &input = {})
     {
         auto replies = std::make_shared<ActionReplies>();
-        host->invokeAction(id, QStringLiteral("fixture"), fromQObj(input), [replies](Async::Result<ActionResult> result) {
+        host->invokeAction(id.toStdString(), "fixture", fromQObj(input), [replies](Async::Result<ActionResult> result) {
             replies->values.append(std::move(result));
         });
         return replies;
@@ -270,45 +275,44 @@ void ExtensionHostTest::initTestCase()
 void ExtensionHostTest::finiteQueueReplay()
 {
     using namespace ExtensionCatalogue;
-    using namespace Qt::StringLiterals;
     using Step = Wire::QueueReplay::Step;
-    const auto member = [](QString key, QString occurrence) {
+    const auto member = [](const std::string &key, const std::string &occurrence) {
         Item item;
-        item.source.ref = {"example", "video", key.toStdString()};
+        item.source.ref = {"example", "video", key};
         item.occurrenceKey = occurrence;
         return item;
     };
-    const auto a = member(u"song"_s, u"a"_s), b = member(u"song"_s, u"b"_s);
-    const auto c = member(u"other"_s, {}), d = member(u"song"_s, u"d"_s);
-    const auto page = [](QVector<Item> items, QString next = {}) {
+    const auto a = member("song", "a"), b = member("song", "b");
+    const auto c = member("other", {}), d = member("song", "d");
+    const auto page = [](std::vector<Item> items, std::string next = {}) {
         Wire::Decoded result;
-        result.collectionKind = u"finite"_s;
-        result.ordering = u"manual"_s;
+        result.collectionKind = "finite";
+        result.ordering = "manual";
         result.content.emplace<Item>();
         result.detailItems = std::move(items);
-        result.next = next;
+        result.next = std::move(next);
         return result;
     };
     Wire::Pagination source;
-    auto first = page({a, b}, u"first"_s);
-    QVERIFY(source.accept(first).isEmpty());
+    auto first = page({a, b}, "first");
+    QVERIFY(source.accept(first).empty());
     QVERIFY(!source.canRestart());
     source.forkQueue(first.detailItems);
     // Removing an occurrence from Queue must never change the saved source prefix.
-    first.detailItems.removeFirst();
-    auto second = page({b, c, c}, u"expired"_s);
-    QVERIFY(source.accept(second).isEmpty());
+    first.detailItems.erase(first.detailItems.begin());
+    auto second = page({b, c, c}, "expired");
+    QVERIFY(source.accept(second).empty());
     QCOMPARE(source.rows, 4);
     QVERIFY(source.canRestart());
     Wire::QueueReplay replay;
-    auto start = page({a}, u"new1"_s);
+    auto start = page({a}, "new1");
     QCOMPARE(replay.advance(source, start), Step::More);
-    auto middle = page({a, b, c}, u"new2"_s);
+    auto middle = page({a, b, c}, "new2");
     QCOMPARE(replay.advance(source, middle), Step::More);
-    auto last = page({c, d}, u"new3"_s);
+    auto last = page({c, d}, "new3");
     QCOMPARE(replay.advance(source, last), Step::Deliver);
-    QCOMPARE(last.detailItems.size(), 1);
-    QCOMPARE(last.detailItems.first().occurrenceKey, d.occurrenceKey);
+    QCOMPARE(last.detailItems.size(), std::size_t(1));
+    QCOMPARE(last.detailItems.front().occurrenceKey, d.occurrenceKey);
     QVERIFY(replay.fresh.canRestart());
     QCOMPARE(replay.fresh.rows, 5);
     QCOMPARE(source.rows, 4);
@@ -320,18 +324,18 @@ void ExtensionHostTest::finiteQueueReplay()
     withoutKey.occurrenceKey.clear();
     for (auto bad : {page({b, a, c, c, d}), page({changed, b, c, c, d}),
                      page({withoutKey, b, c, c, d}), page({a, b, c, d}), page({a, b, c}),
-                     page({}, u"another"_s)}) {
+                     page({}, "another")}) {
         QCOMPARE(Wire::QueueReplay{}.advance(source, bad), Step::Reject);
     }
     auto same = page({a, b, c, c});
-    same.ordering = u"newest-first"_s;
+    same.ordering = "newest-first";
     QCOMPARE(Wire::QueueReplay{}.advance(source, same), Step::Reject);
-    same.ordering = u"manual"_s;
-    same.collectionKind = u"generated"_s;
+    same.ordering = "manual";
+    same.collectionKind = "generated";
     QCOMPARE(Wire::QueueReplay{}.advance(source, same), Step::Reject);
-    same.collectionKind = u"finite"_s;
+    same.collectionKind = "finite";
     QCOMPARE(Wire::QueueReplay{}.advance(source, same), Step::Deliver);
-    QVERIFY(same.detailItems.isEmpty());
+    QVERIFY(same.detailItems.empty());
 
     const ExtensionServiceItem playable{"recording", "example", "video"};
     const muzaiten::native::Json track{{"item", "song"}, {"occurrence_key", "a"}};
@@ -342,50 +346,49 @@ void ExtensionHostTest::finiteQueueReplay()
     QVERIFY(seed.canRestart());
     auto seeded = page({a, b, d});
     QCOMPARE(Wire::QueueReplay{}.advance(seed, seeded), Step::Deliver);
-    QCOMPARE(seeded.detailItems.size(), 1);
-    QCOMPARE(seeded.detailItems.first().occurrenceKey, d.occurrenceKey);
+    QCOMPARE(seeded.detailItems.size(), std::size_t(1));
+    QCOMPARE(seeded.detailItems.front().occurrenceKey, d.occurrenceKey);
 }
 
 void ExtensionHostTest::finiteQueueReplayBounds()
 {
     using namespace ExtensionCatalogue;
-    using namespace Qt::StringLiterals;
     using Step = Wire::QueueReplay::Step;
     Wire::Pagination source;
-    QVector<Item> items;
+    std::vector<Item> items;
     for (int i = 0; i < 700; ++i) {
         Item item;
         item.source.ref = {"example", "video", std::to_string(i)};
-        items.append(item);
+        items.push_back(std::move(item));
     }
-    const auto page = [&](int offset, int count, QString next) {
+    const auto page = [&](int offset, int count, std::string next) {
         Wire::Decoded result;
-        result.collectionKind = u"finite"_s;
-        std::get<Page>(result.content).items = items.sliced(offset, count);
-        result.next = next;
+        result.collectionKind = "finite";
+        std::get<Page>(result.content).items.assign(items.begin() + offset, items.begin() + offset + count);
+        result.next = std::move(next);
         return result;
     };
     for (int i = 0; i < 675; i += 25) {
-        auto part = page(i, 25, u"old%1"_s.arg(i));
-        QVERIFY(source.accept(part).isEmpty());
+        auto part = page(i, 25, "old" + std::to_string(i));
+        QVERIFY(source.accept(part).empty());
     }
-    source.forkQueue(items.first(675));
+    source.forkQueue(std::vector<Item>(items.begin(), items.begin() + 675));
     Wire::QueueReplay replay;
     for (int i = 0; i < 675; i += 25) {
-        auto part = page(i, 25, u"new%1"_s.arg(i));
+        auto part = page(i, 25, "new" + std::to_string(i));
         QCOMPARE(replay.advance(source, part), Step::More);
     }
     auto end = page(675, 25, {});
     QCOMPARE(replay.advance(source, end), Step::Deliver);
-    QCOMPARE(std::get<Page>(end.content).items.size(), 25);
+    QCOMPARE(std::get<Page>(end.content).items.size(), std::size_t(25));
     QCOMPARE(replay.fresh.rows, 700);
     Wire::QueueReplay repeating;
-    auto one = page(0, 1, u"same"_s), two = page(1, 1, u"same"_s);
+    auto one = page(0, 1, "same"), two = page(1, 1, "same");
     QCOMPARE(repeating.advance(source, one), Step::More);
     QCOMPARE(repeating.advance(source, two), Step::Reject);
     Wire::QueueReplay slow;
     for (int i = 0; i < Wire::QueueReplay::maxPages; ++i) {
-        auto part = page(i, 1, QString::number(i));
+        auto part = page(i, 1, std::to_string(i));
         QCOMPARE(slow.advance(source, part), i + 1 == Wire::QueueReplay::maxPages ? Step::Reject : Step::More);
     }
 }
@@ -402,14 +405,14 @@ void ExtensionHostTest::disabledIntrospectionDoesNotStartCode()
     const auto status = fixture.status(id);
     QVERIFY(status.has_value());
     QCOMPARE(status->state, ExtensionStatus::State::Disabled);
-    const auto listed = toQObj(fixture.host->handleIpc(QStringLiteral("extensions-list"), muzaiten::native::Json::object()));
+    const auto listed = toQObj(fixture.host->handleIpc("extensions-list", muzaiten::native::Json::object()));
     QVERIFY(listed.value(QStringLiteral("ok")).toBool());
     QCOMPARE(listed.value(QStringLiteral("extensions")).toArray().size(), 1);
     const auto rejected = fixture.invoke(id);
     QVERIFY(QTest::qWaitFor([&] { return rejected->values.size() == 1; }, 5000));
     QCOMPARE(rejected->values.first().status, Async::Status::Failed);
     QVERIFY(!QFileInfo::exists(fixture.extensionState(id)));
-    QVERIFY(!QFileInfo::exists(QDir(fixture.paths.dataRoot).filePath(id + QStringLiteral("/fixture.wav"))));
+    QVERIFY(!QFileInfo::exists(QDir(QString::fromStdString(fixture.paths.dataRoot)).filePath(id + QStringLiteral("/fixture.wav"))));
 }
 
 void ExtensionHostTest::compatibilityChangePreventsLaunch()
@@ -418,8 +421,8 @@ void ExtensionHostTest::compatibilityChangePreventsLaunch()
     const QString id = QStringLiteral("example.fixture");
     QVERIFY(fixture.add(id));
     QVERIFY(fixture.start());
-    QVERIFY(fixture.host->setEnabled(id, true));
-    QVERIFY(!fixture.host->needsCompatibilityReleaseCheck(id, true));
+    QVERIFY(fixture.host->setEnabled(id.toStdString(), true));
+    QVERIFY(!fixture.host->needsCompatibilityReleaseCheck(id.toStdString(), true));
 
     QFile file(fixture.manifestPath(id));
     QVERIFY(file.open(QIODevice::ReadOnly));
@@ -438,10 +441,10 @@ void ExtensionHostTest::compatibilityChangePreventsLaunch()
     const auto status = fixture.status(id);
     QVERIFY(status.has_value());
     QCOMPARE(status->state, ExtensionStatus::State::NeedsUpdate);
-    QCOMPARE(status->missingRequirements, (QStringList{QStringLiteral("presentation"), QStringLiteral("unknown-feature")}));
-    QVERIFY(!fixture.host->needsCompatibilityReleaseCheck(id, false));
-    QVERIFY(fixture.host->needsCompatibilityReleaseCheck(id, true));
-    QVERIFY(!fixture.host->setEnabled(id, true));
+    QCOMPARE(status->missingRequirements, (std::vector<std::string>{"presentation", "unknown-feature"}));
+    QVERIFY(!fixture.host->needsCompatibilityReleaseCheck(id.toStdString(), false));
+    QVERIFY(fixture.host->needsCompatibilityReleaseCheck(id.toStdString(), true));
+    QVERIFY(!fixture.host->setEnabled(id.toStdString(), true));
     QVERIFY(!QFileInfo::exists(fixture.extensionState(id)));
 }
 
@@ -455,7 +458,7 @@ void ExtensionHostTest::changedExecutableRequiresApprovalBeforeAction()
     const QString id = QStringLiteral("example.fixture");
     QVERIFY(fixture.add(id));
     QVERIFY(fixture.start());
-    QVERIFY(fixture.host->setEnabled(id, true));
+    QVERIFY(fixture.host->setEnabled(id.toStdString(), true));
     {
         QFile executable(fixture.executable(id));
         QVERIFY(executable.open(QIODevice::Append));
@@ -468,15 +471,15 @@ void ExtensionHostTest::changedExecutableRequiresApprovalBeforeAction()
     QVERIFY(fixture.status(id).has_value());
     QCOMPARE(fixture.status(id)->state, ExtensionStatus::State::NeedsApproval);
     QVERIFY(!QFileInfo::exists(fixture.extensionState(id)));
-    QVERIFY(!fixture.host->setEnabled(id, true));
+    QVERIFY(!fixture.host->setEnabled(id.toStdString(), true));
     QVERIFY(fixture.update(id));
     const auto accepted = fixture.invoke(id);
     QVERIFY(QTest::qWaitFor([&] { return accepted->values.size() == 1; }, 5000));
     QVERIFY(accepted->values.first().ok());
-    QCOMPARE(accepted->values.first().value->kind, QStringLiteral("enqueue"));
-    QCOMPARE(accepted->values.first().value->tracks.size(), 1);
+    QCOMPARE(accepted->values.first().value->kind, std::string("enqueue"));
+    QCOMPARE(accepted->values.first().value->tracks.size(), std::size_t(1));
     const std::string identity = MediaRef{id.toStdString(), "fixture"}.toUri();
-    QCOMPARE(accepted->values.first().value->tracks.first().path, identity);
+    QCOMPARE(accepted->values.first().value->tracks.front().path, identity);
 }
 
 void ExtensionHostTest::restartVerifiesBeforePublishingGrants()
@@ -485,12 +488,12 @@ void ExtensionHostTest::restartVerifiesBeforePublishingGrants()
     const QString id = QStringLiteral("example.fixture");
     QVERIFY(fixture.add(id));
     QVERIFY(fixture.start());
-    QVERIFY(fixture.host->setEnabled(id, true));
+    QVERIFY(fixture.host->setEnabled(id.toStdString(), true));
     QVERIFY(fixture.close());
     fixture.host = std::make_unique<ExtensionHost>(fixture.paths, *fixture.settings, fixture.timing);
-    QVERIFY(fixture.status(id)->granted.isEmpty());
+    QVERIFY(fixture.status(id)->granted.empty());
     QTRY_COMPARE(fixture.status(id)->state, ExtensionStatus::State::Stopped);
-    QVERIFY(fixture.status(id)->granted.contains(QStringLiteral("actions")));
+    QVERIFY(vecContains(fixture.status(id)->granted, "actions"));
     QVERIFY(fixture.close());
     QFile executable(fixture.executable(id));
     QVERIFY(executable.open(QIODevice::Append));
@@ -499,7 +502,7 @@ void ExtensionHostTest::restartVerifiesBeforePublishingGrants()
     QVERIFY(fixture.start());
     const auto status = fixture.status(id);
     QVERIFY(status && status->state == ExtensionStatus::State::NeedsApproval);
-    QVERIFY(status->updateAvailable && status->granted.isEmpty());
+    QVERIFY(status->updateAvailable && status->granted.empty());
     const auto refused = fixture.invoke(id);
     QTRY_COMPARE(refused->values.size(), 1);
     QVERIFY(!refused->values.first().ok());
@@ -512,9 +515,9 @@ void ExtensionHostTest::disabledChangedExecutableWithSavedConnectionApprovesClea
     const QString id = QStringLiteral("example.connected");
     QVERIFY(fixture.add(id, {}, {}, true, {QStringLiteral("connections")}));
     QVERIFY(fixture.start());
-    QVERIFY(fixture.host->setEnabled(id, true));
+    QVERIFY(fixture.host->setEnabled(id.toStdString(), true));
     QVERIFY(fixture.accepted(QStringLiteral("connect"), id));
-    QTRY_VERIFY(!fixture.host->activeConnectionId(id).isEmpty());
+    QTRY_VERIFY(!fixture.host->activeConnectionId(id.toStdString()).empty());
     QVERIFY(fixture.close());
 
     // Simulate a profile whose state.sqlite lacks the prior approval record while
@@ -531,10 +534,10 @@ void ExtensionHostTest::disabledChangedExecutableWithSavedConnectionApprovesClea
     const auto status = fixture.status(id);
     QVERIFY(status->updateAvailable);
     QVERIFY(status->hasMigratableSession);
-    QVERIFY(!fixture.host->setEnabled(id, true));
-    QVERIFY(fixture.host->lastError().contains(QStringLiteral("Local extension files changed since approval")));
+    QVERIFY(!fixture.host->setEnabled(id.toStdString(), true));
+    QVERIFY(fixture.host->lastError().contains("Local extension files changed since approval"));
     QVERIFY(fixture.update(id));
-    QTRY_VERIFY(!fixture.host->activeConnectionId(id).isEmpty());
+    QTRY_VERIFY(!fixture.host->activeConnectionId(id.toStdString()).empty());
     QVERIFY(fixture.close());
 }
 
@@ -556,10 +559,10 @@ void ExtensionHostTest::restartWaitsForAccountIdentity()
     const QString id = QStringLiteral("example.connected");
     QVERIFY(fixture.add(id, {}, {}, true, {QStringLiteral("connections")}));
     QVERIFY(fixture.start());
-    QVERIFY(fixture.host->setEnabled(id, true));
+    QVERIFY(fixture.host->setEnabled(id.toStdString(), true));
     QVERIFY(fixture.accepted(QStringLiteral("connect"), id));
-    QTRY_VERIFY(!fixture.host->activeConnectionId(id).isEmpty());
-    const QString account = fixture.host->activeConnectionId(id);
+    QTRY_VERIFY(!fixture.host->activeConnectionId(id.toStdString()).empty());
+    const QString account = QString::fromStdString(fixture.host->activeConnectionId(id.toStdString()));
     QVERIFY(fixture.close());
     fixture.host = std::make_unique<ExtensionHost>(fixture.paths, *fixture.settings, fixture.timing);
     Track track;
@@ -571,7 +574,7 @@ void ExtensionHostTest::restartWaitsForAccountIdentity()
     if (checkAdmission) {
         const auto observation = fixture.host->prepareExtensionTrackObservation(track);
         QVERIFY(!observation);
-        QCOMPARE(observation.error(), QStringLiteral("Extension account storage is not ready"));
+        QCOMPARE(observation.error(), std::string("Extension account storage is not ready"));
     } else {
         QVERIFY(!extensionTrackOwnerKey(track, routing.get()));
     }
@@ -598,19 +601,19 @@ void ExtensionHostTest::disableRequiresAcknowledgementAndRestartRetainsReports()
     QVERIFY(fixture.start());
     fixture.session(id);
     QVERIFY(QTest::qWaitFor([&] { return fixture.retained(id, 2); }, 5000));
-    QVERIFY(fixture.host->setEnabled(id, true));
+    QVERIFY(fixture.host->setEnabled(id.toStdString(), true));
     QVERIFY(QTest::qWaitFor([&] { return fixture.acceptedRows(id, true) == 2; }, 5000));
     QCOMPARE(fixture.acceptedRows(id), qint64(2));
-    QVERIFY(!fixture.host->setEnabled(id, false));
-    QVERIFY(!fixture.host->lastError().isEmpty());
+    QVERIFY(!fixture.host->setEnabled(id.toStdString(), false));
+    QVERIFY(!fixture.host->lastError().empty());
     QCOMPARE(fixture.status(id)->state, ExtensionStatus::State::Ready);
-    QVERIFY(fixture.host->setEnabled(id, false, true));
+    QVERIFY(fixture.host->setEnabled(id.toStdString(), false, true));
     QVERIFY(fixture.close());
     QVERIFY(fixture.start());
     QCOMPARE(fixture.status(id)->state, ExtensionStatus::State::Disabled);
     QVERIFY(fixture.retained(id, 2));
     QCOMPARE(fixture.acceptedRows(id, true), qint64(2));
-    QVERIFY(fixture.host->setEnabled(id, true));
+    QVERIFY(fixture.host->setEnabled(id.toStdString(), true));
     QVERIFY(QTest::qWaitFor([&] { return fixture.acceptedRows(id, true) == 4; }, 5000));
     QCOMPARE(fixture.acceptedRows(id), qint64(2));
     QVERIFY(fixture.retained(id, 2));
@@ -631,7 +634,7 @@ void ExtensionHostTest::foreignAckBelowCommittedOwnSequenceIsRejected()
     fixture.session(a);
     fixture.session(b);
     QVERIFY(QTest::qWaitFor([&] { return fixture.retained(a, 2) && fixture.retained(b, 2); }, 5000));
-    QVERIFY(fixture.host->setEnabled(b, true));
+    QVERIFY(fixture.host->setEnabled(b.toStdString(), true));
     QVERIFY(QTest::qWaitFor([&] {
         return fixture.retained(b, 0) && fixture.acceptedRows(b) == 2;
     }, 5000));
@@ -640,7 +643,7 @@ void ExtensionHostTest::foreignAckBelowCommittedOwnSequenceIsRejected()
         const auto value = fixture.status(b);
         return value && value->state == ExtensionStatus::State::Refused;
     }, 5000));
-    QCOMPARE(fixture.status(b)->lastError, QStringLiteral("extension_invalid_ack"));
+    QCOMPARE(fixture.status(b)->lastError, std::string("extension_invalid_ack"));
     QVERIFY(fixture.retained(a, 2));
     QVERIFY(fixture.retained(b, 0));
     QVERIFY(QTest::qWaitFor([&] { return invocation->values.size() == 1; }, 5000));
@@ -675,9 +678,9 @@ void ExtensionHostTest::optionalGrantsRequireExplicitApprovalForTheFingerprint()
     QVERIFY(fixture.add(refused, {}, {}, true, QJsonArray{reserved}));
     QVERIFY(fixture.add(duplicate, {}, QJsonArray{QStringLiteral("actions")}, true));
     fixture.settings = std::make_unique<SettingsStore>(fixture.directory.filePath(QStringLiteral("settings.sqlite")).toStdString());
-    const auto manifest = ExtensionManifestReader::read(fixture.manifestPath(id));
+    const auto manifest = ExtensionManifestReader::read(fixture.manifestPath(id).toStdString());
     QVERIFY(manifest.valid);
-    QVERIFY(fixture.settings->setSetting("extensions/approval/" + id.toStdString(), manifest.fingerprint.toStdString()));
+    QVERIFY(fixture.settings->setSetting("extensions/approval/" + id.toStdString(), manifest.fingerprint));
     QVERIFY(fixture.start());
     QVERIFY(!fixture.accepted(QStringLiteral("enable"), refused));
     QVERIFY(!fixture.accepted(QStringLiteral("enable"), duplicate));
@@ -691,16 +694,16 @@ void ExtensionHostTest::optionalGrantsRequireExplicitApprovalForTheFingerprint()
     const auto denied = fixture.invoke(id);
     QVERIFY(QTest::qWaitFor([&] { return denied->values.size() == 1; }, 5000));
     QVERIFY(denied->values.first().ok());
-    QCOMPARE(denied->values.first().value->message, QStringLiteral("capability_denied"));
+    QCOMPARE(denied->values.first().value->message, std::string("capability_denied"));
     QVERIFY(!fixture.connection(id));
     QVERIFY(!fixture.accepted(QStringLiteral("enable"), id, {{QStringLiteral("grants"), QJsonArray{reserved}}}));
     QVERIFY(fixture.accepted(QStringLiteral("enable"), id, {{QStringLiteral("grants"), QJsonArray{connections}}}));
-    QVERIFY(fixture.status(id)->granted.contains(connections));
-    QVERIFY(!fixture.status(id)->granted.contains(reserved));
+    QVERIFY(vecContains(fixture.status(id)->granted, connections.toStdString()));
+    QVERIFY(!vecContains(fixture.status(id)->granted, reserved.toStdString()));
     QVERIFY(fixture.close());
     QVERIFY(fixture.closeSettings());
     QVERIFY(fixture.start());
-    QVERIFY(fixture.status(id)->granted.contains(connections));
+    QVERIFY(vecContains(fixture.status(id)->granted, connections.toStdString()));
     QCOMPARE(fixture.launches(id), 1);
 
     QFile executable(fixture.executable(id));
@@ -713,7 +716,7 @@ void ExtensionHostTest::optionalGrantsRequireExplicitApprovalForTheFingerprint()
     QCOMPARE(fixture.launches(id), 1);
     QVERIFY(!fixture.accepted(QStringLiteral("enable"), id));
     QVERIFY(fixture.update(id));
-    QVERIFY(fixture.status(id)->granted.contains(connections));
+    QVERIFY(vecContains(fixture.status(id)->granted, connections.toStdString()));
 }
 
 void ExtensionHostTest::reportActionsPinBindingAndLetHeldHelpersSleep()
@@ -724,7 +727,7 @@ void ExtensionHostTest::reportActionsPinBindingAndLetHeldHelpersSleep()
     const QString id = "example.reporting";
     QVERIFY(fixture.add(id, "no-ack", {}, true, {"connections", "work.status"}));
     QVERIFY(fixture.start());
-    QVERIFY(fixture.host->setEnabled(id, true));
+    QVERIFY(fixture.host->setEnabled(id.toStdString(), true));
     QVERIFY(fixture.accepted("connect", id));
     QTRY_VERIFY(fixture.connection(id) && fixture.connection(id)->connected);
     const auto original = fixture.connection(id)->ref;
@@ -736,7 +739,7 @@ void ExtensionHostTest::reportActionsPinBindingAndLetHeldHelpersSleep()
         event.endReason = PlaybackSessionEvent::EndReason::Natural;
         event.atMs = QDateTime::currentMSecsSinceEpoch();
         event.trackPath = MediaRef{id.toStdString(), "fixture"}.toUri();
-        event.connectionId = ref.id.toStdString();
+        event.connectionId = ref.id;
         event.connectionGeneration = ref.generation;
         fixture.host->recordSessionEvent(event);
     };
@@ -799,7 +802,7 @@ void ExtensionHostTest::reportActionsPinBindingAndLetHeldHelpersSleep()
     const auto replacement = fixture.connection(id)->ref;
     QVERIFY(replacement.id != original.id);
     const auto beforeWake = fixture.host->serviceRouting()->extension(id.toStdString());
-    QVERIFY(beforeWake && beforeWake->activeConnectionId == replacement.id.toStdString());
+    QVERIFY(beforeWake && beforeWake->activeConnectionId == replacement.id);
     QVERIFY(QFile::remove(QDir(fixture.extensionState(id)).filePath("account")));
     record("disconnected", replacement);
     QTRY_COMPARE(fixture.launches(id), 2);
@@ -836,7 +839,7 @@ void ExtensionHostTest::directionalRequestsAndConnectionRetirement()
     const auto action = fixture.invoke(id);
     QVERIFY(QTest::qWaitFor([&] { return action->values.size() == 1; }, 5000));
     QVERIFY(action->values.first().ok());
-    QCOMPARE(action->values.first().value->message, QStringLiteral("shared-id"));
+    QCOMPARE(action->values.first().value->message, std::string("shared-id"));
     QVERIFY(fixture.connection(id).has_value());
     const auto first = fixture.connection(id)->ref;
     QVERIFY(fixture.connection(id)->connected);
@@ -852,25 +855,25 @@ void ExtensionHostTest::directionalRequestsAndConnectionRetirement()
     const auto unknown = invoke(QStringLiteral("unknown-method"));
     QVERIFY(QTest::qWaitFor([&] { return unknown->values.size() == 1; }, 5000));
     QVERIFY(unknown->values.first().ok());
-    QCOMPARE(unknown->values.first().value->message, QStringLiteral("unknown_method"));
+    QCOMPARE(unknown->values.first().value->message, std::string("unknown_method"));
 
     QVERIFY(fixture.accepted(QStringLiteral("connect"), other));
     QVERIFY(QTest::qWaitFor([&] { return fixture.connection(other).has_value(); }, 5000));
     const auto foreign = invoke(QStringLiteral("foreign"), {{QStringLiteral("foreign"), toQObj(fixture.connection(other)->ref.toJson())}});
     QVERIFY(QTest::qWaitFor([&] { return foreign->values.size() == 1; }, 5000));
     QVERIFY(foreign->values.first().ok());
-    QCOMPARE(foreign->values.first().value->message, QStringLiteral("stale_connection"));
+    QCOMPARE(foreign->values.first().value->message, std::string("stale_connection"));
     QVERIFY(!fixture.connection(id)->work.pending);
     QVERIFY(!fixture.connection(other)->work.pending);
 
     const auto status = invoke(QStringLiteral("readiness"));
     QVERIFY(QTest::qWaitFor([&] { return status->values.size() == 1 && fixture.status(id)->readiness.size() == 2; }, 5000));
     const auto readiness = fixture.status(id)->readiness;
-    QCOMPARE(readiness.back().capability, work);
+    QCOMPARE(readiness.back().capability, work.toStdString());
     QCOMPARE(readiness.back().state, ExtensionReadiness::State::NeedsSignIn);
-    QVERIFY(readiness.back().reason.isEmpty());
+    QVERIFY(readiness.back().reason.empty());
     QCOMPARE(fixture.status(id)->state, ExtensionStatus::State::NeedsSignIn);
-    QVERIFY(fixture.status(id)->granted.contains(work));
+    QVERIFY(vecContains(fixture.status(id)->granted, work.toStdString()));
 
     fixture.session(id);
     const qint64 scheduled = QDateTime::currentMSecsSinceEpoch() + 60000;
@@ -882,23 +885,23 @@ void ExtensionHostTest::directionalRequestsAndConnectionRetirement()
     }, 5000));
     const auto wrong = invoke(QStringLiteral("wrong-scope"));
     QVERIFY(QTest::qWaitFor([&] { return wrong->values.size() == 1; }, 5000));
-    QCOMPARE(wrong->values.first().error.code, QStringLiteral("stale_connection"));
+    QCOMPARE(wrong->values.first().error.code, std::string("stale_connection"));
 
     const auto reopen = invoke(QStringLiteral("reopen"));
     QVERIFY(QTest::qWaitFor([&] {
         return reopen->values.size() == 1 && fixture.connection(id)->ref.generation == first.generation + 1;
     }, 5000));
-    QCOMPARE(reopen->values.first().error.code, QStringLiteral("stale_connection"));
+    QCOMPARE(reopen->values.first().error.code, std::string("stale_connection"));
     QCOMPARE(fixture.connection(id)->ref.id, first.id);
     const auto replace = invoke(QStringLiteral("replace"));
     QVERIFY(QTest::qWaitFor([&] {
         return replace->values.size() == 1 && fixture.connection(id)->ref.id != first.id
             && fixture.status(id)->readiness.size() == 2;
     }, 5000));
-    QCOMPARE(replace->values.first().error.code, QStringLiteral("stale_connection"));
+    QCOMPARE(replace->values.first().error.code, std::string("stale_connection"));
     const auto replacement = fixture.connection(id)->ref;
     const auto rows = fixture.status(id)->connections;
-    QCOMPARE(rows.size(), 2);
+    QCOMPARE(rows.size(), std::size_t(2));
     const auto original = std::find_if(rows.cbegin(), rows.cend(), [&first](const auto &row) { return row.ref.id == first.id; });
     QVERIFY(original != rows.cend());
     QVERIFY(original->retired);
@@ -910,7 +913,7 @@ void ExtensionHostTest::directionalRequestsAndConnectionRetirement()
     QVERIFY(fixture.accepted(QStringLiteral("remove-connection"), id, toQObj(replacement.toJson())));
     QVERIFY(QTest::qWaitFor([&] {
         const auto readiness = fixture.status(id)->readiness;
-        return !fixture.connection(id) && readiness.size() == 1 && readiness.first().reason == QStringLiteral("storage_unavailable");
+        return !fixture.connection(id) && readiness.size() == 1 && readiness.front().reason == "storage_unavailable";
     }, 5000));
     QCOMPARE(fixture.launches(id), 1);
     QVERIFY(fixture.accepted(QStringLiteral("connect"), id));
@@ -1077,7 +1080,7 @@ for line in sys.stdin:
                });
     }, 5000));
 
-    const QString routeId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const std::string routeId = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
     bool openedOk = false;
     bool invalidated = false;
     auto catConn = fixture.host->catalogueUpdated.connectScoped(
@@ -1086,7 +1089,7 @@ for line in sys.stdin:
             if (update.serial == 1 && update.reply.ok()) openedOk = true;
             if (update.serial == 0) invalidated = true;
         });
-    fixture.host->openCatalogueRoute(routeId, 1, id, u"home"_s);
+    fixture.host->openCatalogueRoute(routeId, 1, id.toStdString(), "home");
     QVERIFY(QTest::qWaitFor([&] { return openedOk; }, 5000));
     QVERIFY(fixture.host->hasCatalogueRoute(routeId));
 
@@ -1129,15 +1132,15 @@ void ExtensionHostTest::manifestServicesAndServiceItemsValidation()
         const QByteArray bytes = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
         if (file.write(bytes) != bytes.size()) return {};
         file.close();
-        return ExtensionManifestReader::read(path);
+        return ExtensionManifestReader::read(path.toStdString());
     };
 
     // Manifests omitting services and service_items keep working.
     const auto bare = writeAndRead(QStringLiteral("example.bare"), {});
-    QVERIFY2(bare.valid, qPrintable(bare.status.message));
-    QVERIFY(bare.status.services.isEmpty());
-    QVERIFY(bare.status.serviceItems.isEmpty());
-    QVERIFY(bare.status.primaryService().isEmpty());
+    QVERIFY2(bare.valid, bare.status.message.c_str());
+    QVERIFY(bare.status.services.empty());
+    QVERIFY(bare.status.serviceItems.empty());
+    QVERIFY(bare.status.primaryService().empty());
     QVERIFY(!bare.status.playableServiceItem().has_value());
     QCOMPARE(bare.status.streamingCapacity.maxPrefetchDepth, 1);
     QVERIFY(!bare.status.streamingCapacity.declared);
@@ -1148,10 +1151,10 @@ void ExtensionHostTest::manifestServicesAndServiceItemsValidation()
                                {QStringLiteral("max_prefetch_depth"), 1}};
     const auto capped = writeAndRead(QStringLiteral("example.capped"),
                                      {{QStringLiteral("streaming_capacity"), capacity}});
-    QVERIFY2(capped.valid, qPrintable(capped.status.message));
+    QVERIFY2(capped.valid, capped.status.message.c_str());
     QVERIFY(capped.status.streamingCapacity.declared);
-    QVERIFY(capped.negotiatedFeatures.contains(ExtensionProtocol::prefetch));
-    QVERIFY(!bare.negotiatedFeatures.contains(ExtensionProtocol::prefetch));
+    QVERIFY(vecContains(capped.negotiatedFeatures, ExtensionProtocol::prefetch));
+    QVERIFY(!vecContains(bare.negotiatedFeatures, ExtensionProtocol::prefetch));
     QCOMPARE(capped.status.streamingCapacity.concurrentReads, 2);
     QCOMPARE(toQObj(extensionStatusJson(capped.status)).value(QStringLiteral("streaming_capacity")).toObject()
                  .value(QStringLiteral("min_speculative_resolve_interval_ms")).toInt(), 500);
@@ -1174,22 +1177,22 @@ void ExtensionHostTest::manifestServicesAndServiceItemsValidation()
         {QStringLiteral("services"), QJsonArray{QStringLiteral("youtube-music"), QStringLiteral("youtube")}},
         {QStringLiteral("service_items"), validItems},
     });
-    QVERIFY2(valid.valid, qPrintable(valid.status.message));
-    QCOMPARE(valid.negotiatedFeatures, (QStringList{QStringLiteral("stream-transport"), QStringLiteral("services"),
-                                                  QStringLiteral("streaming-capacity"), QStringLiteral("prefetch")}));
-    QCOMPARE(valid.status.services, (QStringList{QStringLiteral("youtube-music"), QStringLiteral("youtube")}));
-    QCOMPARE(valid.status.primaryService(), QStringLiteral("youtube-music"));
-    const auto recItem = valid.status.serviceItemFor(QStringLiteral("recording"));
+    QVERIFY2(valid.valid, valid.status.message.c_str());
+    QCOMPARE(valid.negotiatedFeatures, (std::vector<std::string>{"stream-transport", "services",
+                                                                 "streaming-capacity", "prefetch"}));
+    QCOMPARE(valid.status.services, (std::vector<std::string>{"youtube-music", "youtube"}));
+    QCOMPARE(valid.status.primaryService(), std::string("youtube-music"));
+    const auto recItem = valid.status.serviceItemFor("recording");
     QVERIFY(recItem.has_value());
-    QCOMPARE(recItem->service, QStringLiteral("youtube"));
-    QCOMPARE(recItem->item, QStringLiteral("video"));
-    const auto relItem = valid.status.serviceItemFor(QStringLiteral("release"));
+    QCOMPARE(recItem->service, std::string("youtube"));
+    QCOMPARE(recItem->item, std::string("video"));
+    const auto relItem = valid.status.serviceItemFor("release");
     QVERIFY(relItem.has_value());
-    QCOMPARE(relItem->service, QStringLiteral("youtube-music"));
-    QCOMPARE(relItem->item, QStringLiteral("album"));
+    QCOMPARE(relItem->service, std::string("youtube-music"));
+    QCOMPARE(relItem->item, std::string("album"));
     const auto playable = valid.status.playableServiceItem();
     QVERIFY(playable.has_value());
-    QCOMPARE(playable->subjectKind, QStringLiteral("recording"));
+    QCOMPARE(playable->subjectKind, std::string("recording"));
 
     // Changing services or service_items changes the manifest fingerprint.
     const auto changedServices = writeAndRead(QStringLiteral("example.valid"), {
@@ -1214,16 +1217,16 @@ void ExtensionHostTest::manifestServicesAndServiceItemsValidation()
             {QStringLiteral("track"), QJsonObject{{QStringLiteral("item"), QStringLiteral("track")}, {QStringLiteral("playable"), true}}},
         }},
     });
-    QVERIFY2(disambiguated.valid, qPrintable(disambiguated.status.message));
+    QVERIFY2(disambiguated.valid, disambiguated.status.message.c_str());
     QVERIFY(disambiguated.status.playableServiceItem().has_value());
-    QCOMPARE(disambiguated.status.playableServiceItem()->subjectKind, QStringLiteral("track"));
+    QCOMPARE(disambiguated.status.playableServiceItem()->subjectKind, std::string("track"));
 
     // Malformed services and service_items are rejected with clear reasons.
     auto expectRejected = [&](const char *label, QJsonObject extra) {
         const auto m = writeAndRead(QStringLiteral("example.bad"), std::move(extra));
         QVERIFY2(!m.valid, label);
         QCOMPARE(m.status.state, ExtensionStatus::State::Refused);
-        QVERIFY2(!m.status.message.isEmpty(), label);
+        QVERIFY2(!m.status.message.empty(), label);
     };
 
     expectRejected("services not an array", {{QStringLiteral("services"), QStringLiteral("youtube-music")}});
@@ -1306,19 +1309,19 @@ void ExtensionHostTest::manifestSettingsValidation()
 {
     // 1. Validate the shipped sample manifest directly.
     const QString samplePath = QFileInfo(fixturePath()).dir().filePath(QStringLiteral("extension_preferences_sample.extension.json"));
-    const auto sample = ExtensionManifestReader::read(samplePath);
-    QVERIFY2(sample.valid, qPrintable(sample.status.message));
-    QCOMPARE(sample.status.id, QStringLiteral("example.preferences"));
-    QCOMPARE(sample.status.settings.size(), 4);
+    const auto sample = ExtensionManifestReader::read(samplePath.toStdString());
+    QVERIFY2(sample.valid, sample.status.message.c_str());
+    QCOMPARE(sample.status.id, std::string("example.preferences"));
+    QCOMPARE(sample.status.settings.size(), std::size_t(4));
     QCOMPARE(sample.status.settings[0].type, ExtensionSettingType::Bool);
     QCOMPARE(sample.status.settings[1].type, ExtensionSettingType::Choice);
-    QCOMPARE(sample.status.settings[1].options.size(), 3);
+    QCOMPARE(sample.status.settings[1].options.size(), std::size_t(3));
     QCOMPARE(sample.status.settings[2].type, ExtensionSettingType::Int);
     QCOMPARE(sample.status.settings[2].min, 10);
     QCOMPARE(sample.status.settings[2].max, 200);
     QCOMPARE(sample.status.settings[2].step, 10);
     QCOMPARE(sample.status.settings[3].type, ExtensionSettingType::Text);
-    QVERIFY(sample.status.settings[3].description.isEmpty());
+    QVERIFY(sample.status.settings[3].description.empty());
     QCOMPARE(sample.status.settings[3].maxLength, 16);
 
     QTemporaryDir dir;
@@ -1347,7 +1350,7 @@ void ExtensionHostTest::manifestSettingsValidation()
         if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return {};
         f.write(QJsonDocument(obj).toJson(QJsonDocument::Compact));
         f.close();
-        return ExtensionManifestReader::read(path);
+        return ExtensionManifestReader::read(path.toStdString());
     };
 
     // 2. Boundary acceptance: 24 fields, 48-char key, 80-char label, 240-char description,
@@ -1389,8 +1392,8 @@ void ExtensionHostTest::manifestSettingsValidation()
             });
         }
         const auto m = readWithSettings(maxFields);
-        QVERIFY2(m.valid, qPrintable(m.status.message));
-        QCOMPARE(m.status.settings.size(), 24);
+        QVERIFY2(m.valid, m.status.message.c_str());
+        QCOMPARE(m.status.settings.size(), std::size_t(24));
     }
 
     // 3. Reject out-of-bounds, bad types, duplicates, unknown fields, and secrets.
@@ -1602,11 +1605,12 @@ void ExtensionHostTest::extensionSettingsPersistenceUpgradeAndRestart()
     QVERIFY(fx.start());
 
     // 1. Offline inspection, edit, validation rejection, and reset while disabled (zero launches).
+    const std::string declIdStd = declId.toStdString();
     QCOMPARE(fx.status(declId)->state, ExtensionStatus::State::Disabled);
-    const auto initial = fx.host->extensionSettings(declId);
+    const auto initial = fx.host->extensionSettings(declIdStd);
     QVERIFY(initial.ok);
-    QCOMPARE(initial.snapshot.extensionId, declId);
-    QCOMPARE(initial.snapshot.settings.size(), 4);
+    QCOMPARE(initial.snapshot.extensionId, declIdStd);
+    QCOMPARE(initial.snapshot.settings.size(), std::size_t(4));
     QCOMPARE(initial.snapshot.restartRequired, false);
     QCOMPARE(muzaiten::jsonqt::boolField(initial.snapshot.values, "prefer_high_quality"), true);
     QCOMPARE(muzaiten::jsonqt::qstr(initial.snapshot.values, "preferred_codec"), QStringLiteral("opus"));
@@ -1615,25 +1619,25 @@ void ExtensionHostTest::extensionSettingsPersistenceUpgradeAndRestart()
     QCOMPARE(fx.launches(declId), 0);
 
     // Invalid updates are rejected atomically without mutating disk.
-    QVERIFY(!fx.host->setExtensionSettings(declId, muzaiten::native::Json{{"unknown_key", true}}).ok);
-    QVERIFY(!fx.host->setExtensionSettings(declId, muzaiten::native::Json{{"prefer_high_quality", "yes"}}).ok);
-    QVERIFY(!fx.host->setExtensionSettings(declId, muzaiten::native::Json{{"preferred_codec", "flac"}}).ok);
-    QVERIFY(!fx.host->setExtensionSettings(declId, muzaiten::native::Json{{"catalogue_page_size", 55}}).ok);
-    QVERIFY(!fx.host->setExtensionSettings(declId, muzaiten::native::Json{{"catalogue_page_size", 250}}).ok);
-    QVERIFY(!fx.host->setExtensionSettings(declId, muzaiten::native::Json{{"content_region", std::string(17, 'x')}}).ok);
-    QVERIFY(!fx.host->setExtensionSettings(declId, muzaiten::native::Json{{"content_region", "US\nJP"}}).ok);
+    QVERIFY(!fx.host->setExtensionSettings(declIdStd, muzaiten::native::Json{{"unknown_key", true}}).ok);
+    QVERIFY(!fx.host->setExtensionSettings(declIdStd, muzaiten::native::Json{{"prefer_high_quality", "yes"}}).ok);
+    QVERIFY(!fx.host->setExtensionSettings(declIdStd, muzaiten::native::Json{{"preferred_codec", "flac"}}).ok);
+    QVERIFY(!fx.host->setExtensionSettings(declIdStd, muzaiten::native::Json{{"catalogue_page_size", 55}}).ok);
+    QVERIFY(!fx.host->setExtensionSettings(declIdStd, muzaiten::native::Json{{"catalogue_page_size", 250}}).ok);
+    QVERIFY(!fx.host->setExtensionSettings(declIdStd, muzaiten::native::Json{{"content_region", std::string(17, 'x')}}).ok);
+    QVERIFY(!fx.host->setExtensionSettings(declIdStd, muzaiten::native::Json{{"content_region", "US\nJP"}}).ok);
 
     QStringList changedEvents;
     auto settingsConn = fx.host->extensionSettingsChanged.connectScoped(
-        [&](const QString &id) { changedEvents.append(id); });
+        [&](const std::string &id) { changedEvents.append(QString::fromStdString(id)); });
 
-    const auto updated = fx.host->setExtensionSettings(declId, muzaiten::native::Json{
+    const auto updated = fx.host->setExtensionSettings(declIdStd, muzaiten::native::Json{
         {"prefer_high_quality", false},
         {"preferred_codec", "aac"},
         {"catalogue_page_size", 120},
         {"content_region", "JP"},
     });
-    QVERIFY2(updated.ok, qPrintable(updated.errorMessage));
+    QVERIFY2(updated.ok, updated.errorMessage.c_str());
     QCOMPARE(updated.snapshot.restartRequired, false);
     QCOMPARE(muzaiten::jsonqt::qstr(updated.snapshot.values, "preferred_codec"), QStringLiteral("aac"));
     QCOMPARE(muzaiten::jsonqt::intField(updated.snapshot.values, "catalogue_page_size"), 120);
@@ -1641,13 +1645,13 @@ void ExtensionHostTest::extensionSettingsPersistenceUpgradeAndRestart()
     QCOMPARE(fx.launches(declId), 0);
 
     // Persisted in isolated host-owned per-extension JSON file, not in state.sqlite.
-    const QString storeDir = QDir(QFileInfo(fx.paths.outboxPath).absolutePath()).filePath(QStringLiteral("extension-settings"));
-    const QString storeFile = ExtensionSettings::storeFilePath(storeDir, declId);
+    const QString storeDir = QDir(QFileInfo(QString::fromStdString(fx.paths.outboxPath)).absolutePath()).filePath(QStringLiteral("extension-settings"));
+    const QString storeFile = QString::fromStdString(ExtensionSettings::storeFilePath(storeDir.toStdString(), declIdStd));
     QVERIFY(QFileInfo::exists(storeFile));
-    QVERIFY(fx.settings->setting("extensions/settings/" + declId.toStdString()).empty());
+    QVERIFY(fx.settings->setting("extensions/settings/" + declIdStd).empty());
 
     // Offline reset while disabled clears overrides and returns defaults.
-    const auto resetOffline = fx.host->resetExtensionSettings(declId);
+    const auto resetOffline = fx.host->resetExtensionSettings(declIdStd);
     QVERIFY(resetOffline.ok);
     QCOMPARE(resetOffline.snapshot.restartRequired, false);
     QCOMPARE(muzaiten::jsonqt::qstr(resetOffline.snapshot.values, "preferred_codec"), QStringLiteral("opus"));
@@ -1655,7 +1659,7 @@ void ExtensionHostTest::extensionSettingsPersistenceUpgradeAndRestart()
     QCOMPARE(fx.launches(declId), 0);
 
     // Set non-default values before first startup so helper receives them at session open.
-    QVERIFY(fx.host->setExtensionSettings(declId, muzaiten::native::Json{
+    QVERIFY(fx.host->setExtensionSettings(declIdStd, muzaiten::native::Json{
         {"prefer_high_quality", false},
         {"preferred_codec", "aac"},
         {"catalogue_page_size", 100},
@@ -1665,12 +1669,12 @@ void ExtensionHostTest::extensionSettingsPersistenceUpgradeAndRestart()
     // 2. Enable and invoke action: declaring helper gets settings in hello; undeclared does not.
     auto invokeInspect = [&](const QString &extId) -> QJsonObject {
         QVector<Async::Result<ActionResult>> replies;
-        fx.host->invokeAction(extId, QStringLiteral("inspect-settings"), {}, [&](Async::Result<ActionResult> r) {
+        fx.host->invokeAction(extId.toStdString(), "inspect-settings", {}, [&](Async::Result<ActionResult> r) {
             replies.append(std::move(r));
         });
         if (!QTest::qWaitFor([&] { return !replies.isEmpty(); }, 5000)) return {};
         if (!replies.first().ok()) return {};
-        return QJsonDocument::fromJson(replies.first().value->message.toUtf8()).object();
+        return QJsonDocument::fromJson(QByteArray::fromStdString(replies.first().value->message)).object();
     };
 
     QVERIFY(fx.accepted(QStringLiteral("enable"), declId));
@@ -1690,12 +1694,12 @@ void ExtensionHostTest::extensionSettingsPersistenceUpgradeAndRestart()
     QVERIFY(undeclObserved.value(QStringLiteral("settings")).isNull());
 
     // 3. Running helper: edit sets restart_required=true without restarting helper; reverting clears it.
-    QCOMPARE(fx.host->extensionSettings(declId).snapshot.restartRequired, false);
-    const auto liveEdit = fx.host->setExtensionSettings(declId, muzaiten::native::Json{{"preferred_codec", "auto"}});
+    QCOMPARE(fx.host->extensionSettings(declIdStd).snapshot.restartRequired, false);
+    const auto liveEdit = fx.host->setExtensionSettings(declIdStd, muzaiten::native::Json{{"preferred_codec", "auto"}});
     QVERIFY(liveEdit.ok);
     QCOMPARE(liveEdit.snapshot.restartRequired, true);
     QCOMPARE(fx.launches(declId), 1);
-    QCOMPARE(fx.host->extensionSettings(declId).snapshot.restartRequired, true);
+    QCOMPARE(fx.host->extensionSettings(declIdStd).snapshot.restartRequired, true);
 
     // Active helper still holds original startup values (apply on next start).
     const QJsonObject stillOld = invokeInspect(declId);
@@ -1704,25 +1708,25 @@ void ExtensionHostTest::extensionSettingsPersistenceUpgradeAndRestart()
     QCOMPARE(fx.launches(declId), 1);
 
     // Reverting to delivered value clears restart_required.
-    const auto reverted = fx.host->setExtensionSettings(declId, muzaiten::native::Json{{"preferred_codec", "aac"}});
+    const auto reverted = fx.host->setExtensionSettings(declIdStd, muzaiten::native::Json{{"preferred_codec", "aac"}});
     QVERIFY(reverted.ok);
     QCOMPARE(reverted.snapshot.restartRequired, false);
 
     // Apply new edit, then restart helper (disable -> enable -> invoke) to verify next start delivers it.
-    QVERIFY(fx.host->setExtensionSettings(declId, muzaiten::native::Json{
+    QVERIFY(fx.host->setExtensionSettings(declIdStd, muzaiten::native::Json{
         {"preferred_codec", "auto"},
         {"catalogue_page_size", 180},
     }).snapshot.restartRequired);
     QVERIFY(fx.accepted(QStringLiteral("disable"), declId));
     QVERIFY(QTest::qWaitFor([&] { return fx.status(declId)->state == ExtensionStatus::State::Disabled; }, 5000));
-    QCOMPARE(fx.host->extensionSettings(declId).snapshot.restartRequired, false);
+    QCOMPARE(fx.host->extensionSettings(declIdStd).snapshot.restartRequired, false);
     QVERIFY(fx.accepted(QStringLiteral("enable"), declId));
     const QJsonObject secondObserved = invokeInspect(declId);
     QCOMPARE(fx.launches(declId), 2);
     QCOMPARE(secondObserved.value(QStringLiteral("settings")).toObject().value(QStringLiteral("preferred_codec")).toString(),
              QStringLiteral("auto"));
     QCOMPARE(secondObserved.value(QStringLiteral("settings")).toObject().value(QStringLiteral("catalogue_page_size")).toInt(), 180);
-    QCOMPARE(fx.host->extensionSettings(declId).snapshot.restartRequired, false);
+    QCOMPARE(fx.host->extensionSettings(declIdStd).snapshot.restartRequired, false);
 
     // 4. Safe upgrade defaults: remove "auto" choice, narrow int max to 100, add a new field, drop content_region.
     QJsonObject upgradedManifest = sampleManifest;
@@ -1768,7 +1772,7 @@ void ExtensionHostTest::extensionSettingsPersistenceUpgradeAndRestart()
     }
     QVERIFY(fx.update(declId));
 
-    const auto afterUpgrade = fx.host->extensionSettings(declId);
+    const auto afterUpgrade = fx.host->extensionSettings(declIdStd);
     QVERIFY(afterUpgrade.ok);
     // Still-valid override survives upgrade:
     QCOMPARE(muzaiten::jsonqt::boolField(afterUpgrade.snapshot.values, "prefer_high_quality"), false);
@@ -1788,10 +1792,10 @@ void ExtensionHostTest::extensionSettingsPersistenceUpgradeAndRestart()
         QVERIFY(corrupt.open(QIODevice::WriteOnly | QIODevice::Truncate));
         corrupt.write("{corrupt-json");
     }
-    const auto recovered = fx.host->extensionSettings(declId);
+    const auto recovered = fx.host->extensionSettings(declIdStd);
     QVERIFY(recovered.ok);
     QCOMPARE(muzaiten::jsonqt::boolField(recovered.snapshot.values, "prefer_high_quality"), true);
-    QVERIFY(fx.host->resetExtensionSettings(declId).ok);
+    QVERIFY(fx.host->resetExtensionSettings(declIdStd).ok);
     QVERIFY(!QFileInfo::exists(storeFile));
 }
 
@@ -1804,7 +1808,7 @@ void ExtensionHostTest::replaceProcessDuringIdleStoppingDrainsIdleMediaRequests(
     const QString id = QStringLiteral("example.idlereplace");
     QVERIFY(fx.add(id, {}, QJsonArray{QStringLiteral("work.status")}));
     QVERIFY(fx.start());
-    QVERIFY(fx.host->setEnabled(id, true));
+    QVERIFY(fx.host->setEnabled(id.toStdString(), true));
 
     Track track;
     track.path = MediaRef{id.toStdString(), "song-1"}.toUri();
@@ -1816,7 +1820,7 @@ void ExtensionHostTest::replaceProcessDuringIdleStoppingDrainsIdleMediaRequests(
     QVERIFY(QTest::qWaitFor([&] { return initial.has_value(); }, 5000));
     QVERIFY2(initial->ok(), initial->error.code.c_str());
 
-    auto *proc = fx.host->processForTest(id);
+    auto *proc = fx.host->processForTest(id.toStdString());
     QVERIFY(proc != nullptr);
     QElapsedTimer waitIdle;
     waitIdle.start();
@@ -1828,8 +1832,8 @@ void ExtensionHostTest::replaceProcessDuringIdleStoppingDrainsIdleMediaRequests(
     // Queue media.resolve during idleStopping, then immediately trigger replaceProcess().
     std::optional<Async::Result<PlayableSource>> queuedDuringIdleStop;
     fx.host->resolver().resolve(track, ResolvePurpose::Play, [&](auto r) { queuedDuringIdleStop = std::move(r); });
-    QVERIFY2(fx.host->setEnabled(id, true, false, {QStringLiteral("work.status")}),
-             qPrintable(fx.host->lastError()));
+    QVERIFY2(fx.host->setEnabled(id.toStdString(), true, false, {"work.status"}),
+             fx.host->lastError().c_str());
 
     QVERIFY(QTest::qWaitFor([&] { return queuedDuringIdleStop.has_value(); }, 5000));
     QCOMPARE(queuedDuringIdleStop->status, Async::Status::Failed);
@@ -1873,21 +1877,21 @@ void ExtensionHostTest::fingerprintIncludesScriptArgsAndCacheInvalidatesOnChange
     ::utime(QFile::encodeName(scriptPath).constData(), &past);
 #endif
 
-    const auto firstRead = ExtensionManifestReader::read(manifestPath);
-    QVERIFY2(firstRead.valid, qPrintable(firstRead.status.message));
-    const auto secondRead = ExtensionManifestReader::read(manifestPath);
+    const auto firstRead = ExtensionManifestReader::read(manifestPath.toStdString());
+    QVERIFY2(firstRead.valid, firstRead.status.message.c_str());
+    const auto secondRead = ExtensionManifestReader::read(manifestPath.toStdString());
     QVERIFY(secondRead.valid);
     QCOMPARE(secondRead.fingerprint, firstRead.fingerprint);
 
     // Same-length in-place modification immediately invalidates cached fingerprint.
     QVERIFY(writeBytes(scriptPath, "print('v2')\n"));
-    const auto thirdRead = ExtensionManifestReader::read(manifestPath);
+    const auto thirdRead = ExtensionManifestReader::read(manifestPath.toStdString());
     QVERIFY(thirdRead.valid);
     QVERIFY(thirdRead.fingerprint != firstRead.fingerprint);
 
     // Immediate second same-length write (within coarse timer tick) also invalidates.
     QVERIFY(writeBytes(scriptPath, "print('v3')\n"));
-    const auto fourthRead = ExtensionManifestReader::read(manifestPath);
+    const auto fourthRead = ExtensionManifestReader::read(manifestPath.toStdString());
     QVERIFY(fourthRead.valid);
     QVERIFY(fourthRead.fingerprint != thirdRead.fingerprint);
 }
@@ -1908,15 +1912,15 @@ void ExtensionHostTest::artworkPinRootAllowsSymlinkedAncestorAndRejectsSymlinkLe
     const QString throughSymlinkAncestor = QDir(symBase).filePath(QStringLiteral("ext-cache"));
 
     const ExtensionArtwork::Permit permit;
-    const auto root = ExtensionArtwork::pinRoot(throughSymlinkAncestor, permit);
+    const auto root = ExtensionArtwork::pinRoot(throughSymlinkAncestor.toStdString(), permit);
     QVERIFY2(root != nullptr, "pinRoot must succeed when an ancestor directory is a symlink");
-    QVERIFY(ExtensionArtwork::rootMatchesPath(*root, throughSymlinkAncestor));
-    QVERIFY(ExtensionArtwork::rootMatchesPath(*root, realCache));
+    QVERIFY(ExtensionArtwork::rootMatchesPath(*root, throughSymlinkAncestor.toStdString()));
+    QVERIFY(ExtensionArtwork::rootMatchesPath(*root, realCache.toStdString()));
 
     // A symlink at the cache directory leaf itself must still be rejected.
     const QString symLeaf = dir.filePath(QStringLiteral("leaf-link"));
     QVERIFY(QFile::link(realCache, symLeaf));
-    QVERIFY(ExtensionArtwork::pinRoot(symLeaf, permit) == nullptr);
+    QVERIFY(ExtensionArtwork::pinRoot(symLeaf.toStdString(), permit) == nullptr);
 #endif
 }
 

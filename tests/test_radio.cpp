@@ -1,6 +1,6 @@
 #include "core/FoldKey.h"
 #include "core/GenreTags.h"
-#include "runtime/JsonQt.h"
+#include "TestJsonQt.h"
 #include "core/MetadataBlob.h"
 #include "db/Database.h"
 #include "TestSqlUtilQt.h"

@@ -1,13 +1,16 @@
 #pragma once
 
-#include <QString>
+#include "native/Utf8.h"
 
+#include <charconv>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <string>
+#include <string_view>
 
 // Byte-budgeted read-ahead for the analysis scan. Reader threads stage the
 // compressed bytes of upcoming candidates in memory so a decode slot feeds
@@ -93,34 +96,35 @@ private:
 // Parses a byte count with an optional K, M, or G suffix (binary multiples,
 // case insensitive, optional trailing B). Returns nullopt for anything else,
 // including negatives, fractions, and values that overflow.
-inline std::optional<std::int64_t> parseByteSize(const QString &text)
+inline std::optional<std::int64_t> parseByteSize(std::string_view text)
 {
-    QString value = text.trimmed().toUpper();
-    if (value.endsWith(QLatin1Char('B'))) {
-        value.chop(1);
+    std::string value = muzaiten::native::toUpperAscii(muzaiten::native::trimUnicode(text));
+    if (value.ends_with('B')) {
+        value.pop_back();
     }
     std::int64_t multiplier = 1;
-    if (value.endsWith(QLatin1Char('K'))) {
+    if (value.ends_with('K')) {
         multiplier = std::int64_t{1} << 10;
-    } else if (value.endsWith(QLatin1Char('M'))) {
+    } else if (value.ends_with('M')) {
         multiplier = std::int64_t{1} << 20;
-    } else if (value.endsWith(QLatin1Char('G'))) {
+    } else if (value.ends_with('G')) {
         multiplier = std::int64_t{1} << 30;
     }
     if (multiplier != 1) {
-        value.chop(1);
+        value.pop_back();
     }
-    if (value.isEmpty()) {
+    if (value.empty()) {
         return std::nullopt;
     }
-    for (const QChar character : value) {
-        if (character < QLatin1Char('0') || character > QLatin1Char('9')) {
+    for (const char character : value) {
+        if (character < '0' || character > '9') {
             return std::nullopt;
         }
     }
-    bool ok = false;
-    const std::int64_t count = value.toLongLong(&ok, 10);
-    if (!ok || count > std::numeric_limits<std::int64_t>::max() / multiplier) {
+    std::int64_t count = 0;
+    const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), count, 10);
+    if (ec != std::errc{} || ptr != value.data() + value.size()
+        || count > std::numeric_limits<std::int64_t>::max() / multiplier) {
         return std::nullopt;
     }
     return count * multiplier;

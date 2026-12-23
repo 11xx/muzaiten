@@ -3,18 +3,21 @@
 #include "app/AppPaths.h"
 #include "app/StoreGeneration.h"
 #include "authority/AuthorityClient.h"
-#include "runtime/JsonQt.h"
 #include "domain/CoreStore.h"
 #include "domain/DomainCommands.h"
 #include "domain/DomainCoordinator.h"
 #include "musicdata/TypeId.h"
 #include "native/EventLoop.h"
 #include "native/Json.h"
+#include "native/Utf8.h"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
+#include <format>
 #include <optional>
 #include <string>
 #include <vector>
@@ -31,39 +34,45 @@ using namespace muzaiten::authority;
 using namespace muzaiten::domain;
 using namespace muzaiten::musicdata;
 using muzaiten::native::Json;
-namespace jsonqt = muzaiten::jsonqt;
 
-int printError(const QString &message, bool json)
+std::string takeFirst(std::vector<std::string> &v)
+{
+    std::string out = std::move(v.front());
+    v.erase(v.begin());
+    return out;
+}
+
+int printError(const std::string &message, bool json)
 {
     if (json) {
         const Json payload{
             {"ok", false},
-            {"error", jsonqt::jstr(message)},
+            {"error", message},
         };
         std::printf("%s\n", muzaiten::native::dumpJsonSafe(payload).c_str());
     } else {
-        std::fprintf(stderr, "muzaiten: %s\n", qPrintable(message));
+        std::fprintf(stderr, "muzaiten: %s\n", message.c_str());
     }
     return 1;
 }
 
-int runStatus(QStringList arguments, bool json)
+int runStatus(std::vector<std::string> arguments, bool json)
 {
-    if (!arguments.isEmpty()) {
-        return printError(QStringLiteral("authority status takes no arguments"), json);
+    if (!arguments.empty()) {
+        return printError("authority status takes no arguments", json);
     }
     const auto generation = StoreGeneration::process();
     const auto selected = generation.selectedHistory();
     if (!selected) {
-        return printError(QStringLiteral("Select an isolated Core library to inspect authority status"), json);
+        return printError("Select an isolated Core library to inspect authority status", json);
     }
     const auto store = CoreStore::open(selected->corePath());
     if (!store) {
-        return printError(QString::fromStdString(store.error().detail), json);
+        return printError(store.error().detail, json);
     }
     const auto status = store->authorityStatus();
     if (!status) {
-        return printError(QString::fromStdString(status.error().detail), json);
+        return printError(status.error().detail, json);
     }
     if (json) {
         const Json payload{
@@ -88,7 +97,7 @@ int runStatus(QStringList arguments, bool json)
     return 0;
 }
 
-int runResolve(QStringList arguments, bool json)
+int runResolve(std::vector<std::string> arguments, bool json)
 {
     std::vector<std::string> explicitKeys;
     bool pending = false;
@@ -96,53 +105,55 @@ int runResolve(QStringList arguments, bool json)
     unsigned limit = 100;
     MusicBrainzConfig config;
 
-    for (qsizetype i = 0; i < arguments.size(); ++i) {
-        const QString &arg = arguments[i];
-        if (arg == QLatin1String("--pending")) {
+    for (std::size_t i = 0; i < arguments.size(); ++i) {
+        const std::string &arg = arguments[i];
+        if (arg == "--pending") {
             pending = true;
-        } else if (arg == QLatin1String("--no-apply-bindings")) {
+        } else if (arg == "--no-apply-bindings") {
             applyBindings = false;
-        } else if (arg == QLatin1String("--mbid")) {
+        } else if (arg == "--mbid") {
             if (i + 1 >= arguments.size()) {
-                return printError(QStringLiteral("--mbid requires a recording UUID or musicbrainz-recording:<uuid>"), json);
+                return printError("--mbid requires a recording UUID or musicbrainz-recording:<uuid>", json);
             }
-            const auto normalized = AuthorityClient::normalizeMusicBrainzRecordingKey(arguments[++i].toStdString());
+            const auto normalized = AuthorityClient::normalizeMusicBrainzRecordingKey(arguments[++i]);
             if (!normalized) {
-                return printError(QStringLiteral("Invalid MusicBrainz recording identifier"), json);
+                return printError("Invalid MusicBrainz recording identifier", json);
             }
             explicitKeys.push_back(*normalized);
-        } else if (arg == QLatin1String("--base-url")) {
+        } else if (arg == "--base-url") {
             if (i + 1 >= arguments.size()) {
-                return printError(QStringLiteral("--base-url requires a URL"), json);
+                return printError("--base-url requires a URL", json);
             }
-            config.baseUrl = arguments[++i].toStdString();
-        } else if (arg == QLatin1String("--cache-dir")) {
+            config.baseUrl = arguments[++i];
+        } else if (arg == "--cache-dir") {
             if (i + 1 >= arguments.size()) {
-                return printError(QStringLiteral("--cache-dir requires a directory path"), json);
+                return printError("--cache-dir requires a directory path", json);
             }
-            config.cacheDir = arguments[++i].toStdString();
-        } else if (arg == QLatin1String("--min-interval-ms")) {
+            config.cacheDir = arguments[++i];
+        } else if (arg == "--min-interval-ms") {
             if (i + 1 >= arguments.size()) {
-                return printError(QStringLiteral("--min-interval-ms requires a non-negative integer"), json);
+                return printError("--min-interval-ms requires a non-negative integer", json);
             }
-            bool ok = false;
-            const int value = arguments[++i].toInt(&ok);
-            if (!ok || value < 0) {
-                return printError(QStringLiteral("Invalid --min-interval-ms value"), json);
+            const auto &raw = arguments[++i];
+            int value = -1;
+            const auto [ptr, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), value, 10);
+            if (ec != std::errc{} || ptr != raw.data() + raw.size() || value < 0) {
+                return printError("Invalid --min-interval-ms value", json);
             }
             config.minIntervalMs = value;
-        } else if (arg == QLatin1String("--limit")) {
+        } else if (arg == "--limit") {
             if (i + 1 >= arguments.size()) {
-                return printError(QStringLiteral("--limit requires a positive integer"), json);
+                return printError("--limit requires a positive integer", json);
             }
-            bool ok = false;
-            const unsigned value = arguments[++i].toUInt(&ok);
-            if (!ok || value == 0 || value > 10000) {
-                return printError(QStringLiteral("Invalid --limit value"), json);
+            const auto &raw = arguments[++i];
+            unsigned value = 0;
+            const auto [ptr, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), value, 10);
+            if (ec != std::errc{} || ptr != raw.data() + raw.size() || value == 0 || value > 10000) {
+                return printError("Invalid --limit value", json);
             }
             limit = value;
         } else {
-            return printError(QStringLiteral("Unknown authority resolve option: %1").arg(arg), json);
+            return printError(std::format("Unknown authority resolve option: {}", arg), json);
         }
     }
 
@@ -153,7 +164,7 @@ int runResolve(QStringList arguments, bool json)
     const auto generation = StoreGeneration::process();
     const auto selected = generation.selectedHistory();
     if (!selected) {
-        return printError(QStringLiteral("Select an isolated Core library to resolve authority records"), json);
+        return printError("Select an isolated Core library to resolve authority records", json);
     }
 
     if (config.cacheDir.empty()) {
@@ -165,12 +176,12 @@ int runResolve(QStringList arguments, bool json)
     {
         const auto store = CoreStore::open(selected->corePath());
         if (!store) {
-            return printError(QString::fromStdString(store.error().detail), json);
+            return printError(store.error().detail, json);
         }
         if (pending) {
             const auto queued = store->pendingAuthorityRecordingKeys(limit);
             if (!queued) {
-                return printError(QString::fromStdString(queued.error().detail), json);
+                return printError(queued.error().detail, json);
             }
             for (const auto &key : *queued) {
                 if (std::ranges::find(targets, key) == targets.end()) {
@@ -213,7 +224,7 @@ int runResolve(QStringList arguments, bool json)
     int bindingAdditions = 0;
     int bindingWithdrawals = 0;
     Json itemArray = Json::array();
-    QString coordinatorError;
+    std::string coordinatorError;
 
     if (!resolvedItems.empty()) {
         muzaiten::native::EventLoop loop;
@@ -223,7 +234,7 @@ int runResolve(QStringList arguments, bool json)
         int bindingPasses = 0;
         DomainCoordinator owner(*selected, DomainOpen::ExistingPair, [&](CoreResult<void> opened) {
             if (!opened) {
-                coordinatorError = QString::fromStdString(opened.error().detail);
+                coordinatorError = opened.error().detail;
                 owner.close([&] { loop.quit(); });
                 return;
             }
@@ -347,7 +358,7 @@ int runResolve(QStringList arguments, bool json)
         loop.run();
     }
 
-    if (!coordinatorError.isEmpty()) {
+    if (!coordinatorError.empty()) {
         return printError(coordinatorError, json);
     }
 
@@ -377,61 +388,65 @@ int runResolve(QStringList arguments, bool json)
     return ok ? 0 : 1;
 }
 
-int runLookupAcoustId(QStringList arguments, bool json)
+int runLookupAcoustId(std::vector<std::string> arguments, bool json)
 {
     std::optional<std::string> fileFilter;
     bool pending = false;
     unsigned limit = 100;
     AcoustIdConfig config;
-    config.apiKey = QString::fromUtf8(qgetenv("MUZAITEN_ACOUSTID_API_KEY")).trimmed().toStdString();
+    if (const char *envKey = std::getenv("MUZAITEN_ACOUSTID_API_KEY"); envKey != nullptr) {
+        config.apiKey = muzaiten::native::trimUnicode(envKey);
+    }
 
-    for (qsizetype i = 0; i < arguments.size(); ++i) {
-        const QString &arg = arguments[i];
-        if (arg == QLatin1String("--pending")) {
+    for (std::size_t i = 0; i < arguments.size(); ++i) {
+        const std::string &arg = arguments[i];
+        if (arg == "--pending") {
             pending = true;
-        } else if (arg == QLatin1String("--file")) {
+        } else if (arg == "--file") {
             if (i + 1 >= arguments.size()) {
-                return printError(QStringLiteral("--file requires a file ID"), json);
+                return printError("--file requires a file ID", json);
             }
-            fileFilter = arguments[++i].toStdString();
-        } else if (arg == QLatin1String("--api-key")) {
+            fileFilter = arguments[++i];
+        } else if (arg == "--api-key") {
             if (i + 1 >= arguments.size()) {
-                return printError(QStringLiteral("--api-key requires an AcoustID client key"), json);
+                return printError("--api-key requires an AcoustID client key", json);
             }
-            config.apiKey = arguments[++i].trimmed().toStdString();
-        } else if (arg == QLatin1String("--base-url")) {
+            config.apiKey = muzaiten::native::trimUnicode(arguments[++i]);
+        } else if (arg == "--base-url") {
             if (i + 1 >= arguments.size()) {
-                return printError(QStringLiteral("--base-url requires a URL"), json);
+                return printError("--base-url requires a URL", json);
             }
-            config.baseUrl = arguments[++i].toStdString();
-        } else if (arg == QLatin1String("--min-interval-ms")) {
+            config.baseUrl = arguments[++i];
+        } else if (arg == "--min-interval-ms") {
             if (i + 1 >= arguments.size()) {
-                return printError(QStringLiteral("--min-interval-ms requires a non-negative integer"), json);
+                return printError("--min-interval-ms requires a non-negative integer", json);
             }
-            bool ok = false;
-            const int value = arguments[++i].toInt(&ok);
-            if (!ok || value < 0) {
-                return printError(QStringLiteral("Invalid --min-interval-ms value"), json);
+            const auto &raw = arguments[++i];
+            int value = -1;
+            const auto [ptr, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), value, 10);
+            if (ec != std::errc{} || ptr != raw.data() + raw.size() || value < 0) {
+                return printError("Invalid --min-interval-ms value", json);
             }
             config.minIntervalMs = value;
-        } else if (arg == QLatin1String("--limit")) {
+        } else if (arg == "--limit") {
             if (i + 1 >= arguments.size()) {
-                return printError(QStringLiteral("--limit requires a positive integer"), json);
+                return printError("--limit requires a positive integer", json);
             }
-            bool ok = false;
-            const unsigned value = arguments[++i].toUInt(&ok);
-            if (!ok || value == 0 || value > 1000) {
-                return printError(QStringLiteral("Invalid --limit value"), json);
+            const auto &raw = arguments[++i];
+            unsigned value = 0;
+            const auto [ptr, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), value, 10);
+            if (ec != std::errc{} || ptr != raw.data() + raw.size() || value == 0 || value > 1000) {
+                return printError("Invalid --limit value", json);
             }
             limit = value;
         } else {
-            return printError(QStringLiteral("Unknown authority lookup-acoustid option: %1").arg(arg), json);
+            return printError(std::format("Unknown authority lookup-acoustid option: {}", arg), json);
         }
     }
 
     if (config.apiKey.empty()) {
         return printError(
-            QStringLiteral("AcoustID lookup is opt-in and requires --api-key or MUZAITEN_ACOUSTID_API_KEY"), json);
+            "AcoustID lookup is opt-in and requires --api-key or MUZAITEN_ACOUSTID_API_KEY", json);
     }
     if (!fileFilter && !pending) {
         pending = true;
@@ -440,19 +455,19 @@ int runLookupAcoustId(QStringList arguments, bool json)
     const auto generation = StoreGeneration::process();
     const auto selected = generation.selectedHistory();
     if (!selected) {
-        return printError(QStringLiteral("Select an isolated Core library to query AcoustID"), json);
+        return printError("Select an isolated Core library to query AcoustID", json);
     }
 
     std::vector<CoreStore::IndexedChromaprint> entries;
     {
         const auto store = CoreStore::open(selected->corePath());
         if (!store) {
-            return printError(QString::fromStdString(store.error().detail), json);
+            return printError(store.error().detail, json);
         }
         const auto listed = store->filesPendingAcoustIdLookup(
             fileFilter ? std::optional<std::string_view>(*fileFilter) : std::nullopt, limit);
         if (!listed) {
-            return printError(QString::fromStdString(listed.error().detail), json);
+            return printError(listed.error().detail, json);
         }
         entries = std::move(*listed);
     }
@@ -497,14 +512,14 @@ int runLookupAcoustId(QStringList arguments, bool json)
         work.push_back(PendingCandidates{entry.fileId, looked->bestScore, std::move(cmd)});
     }
 
-    QString coordinatorError;
+    std::string coordinatorError;
     if (!work.empty()) {
         muzaiten::native::EventLoop loop;
         muzaiten::native::EventLoopScope loopScope(&loop);
         std::size_t nextIndex = 0;
         DomainCoordinator owner(*selected, DomainOpen::ExistingPair, [&](CoreResult<void> opened) {
             if (!opened) {
-                coordinatorError = QString::fromStdString(opened.error().detail);
+                coordinatorError = opened.error().detail;
                 owner.close([&] { loop.quit(); });
                 return;
             }
@@ -558,7 +573,7 @@ int runLookupAcoustId(QStringList arguments, bool json)
         loop.run();
     }
 
-    if (!coordinatorError.isEmpty()) {
+    if (!coordinatorError.empty()) {
         return printError(coordinatorError, json);
     }
 
@@ -581,22 +596,22 @@ int runLookupAcoustId(QStringList arguments, bool json)
 
 } // namespace
 
-int runAuthorityCli(QStringList arguments, bool json)
+int runAuthorityCli(std::vector<std::string> arguments, bool json)
 {
-    if (arguments.isEmpty()) {
+    if (arguments.empty()) {
         return printError(
-            QStringLiteral("Usage: muzaiten [--json] authority status|resolve|lookup-acoustid ..."),
+            "Usage: muzaiten [--json] authority status|resolve|lookup-acoustid ...",
             json);
     }
-    const QString verb = arguments.takeFirst();
-    if (verb == QLatin1String("status")) {
+    const std::string verb = takeFirst(arguments);
+    if (verb == "status") {
         return runStatus(std::move(arguments), json);
     }
-    if (verb == QLatin1String("resolve")) {
+    if (verb == "resolve") {
         return runResolve(std::move(arguments), json);
     }
-    if (verb == QLatin1String("lookup-acoustid")) {
+    if (verb == "lookup-acoustid") {
         return runLookupAcoustId(std::move(arguments), json);
     }
-    return printError(QStringLiteral("Unknown authority subcommand: %1").arg(verb), json);
+    return printError(std::format("Unknown authority subcommand: {}", verb), json);
 }

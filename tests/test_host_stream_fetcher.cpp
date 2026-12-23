@@ -9,7 +9,7 @@
 #include "playback/StreamByteBuffer.h"
 #include "playback/StreamWatermarks.h"
 #include "player/PlayerCore.h"
-#include "runtime/JsonQt.h"
+#include "TestJsonQt.h"
 
 #include <QCoreApplication>
 #include <QDataStream>

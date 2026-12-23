@@ -1,31 +1,36 @@
 #pragma once
 
 #include "core/AsyncResult.h"
-#include "runtime/JsonQt.h"
 #include "core/Track.h"
 #include "extensions/ExtensionSettings.h"
 #include "extensions/SecretTypes.h"
 #include "extensions/ServiceTypes.h"
-#include <QPair>
-#include <QStringList>
+#include "native/Json.h"
+
+#include <cstddef>
+#include <cstdint>
 #include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 struct ExtensionActionField {
-    QString id, label;
+    std::string id, label;
     bool operator==(const ExtensionActionField &) const = default;
 };
 struct CatalogueInvocation {
-    QString outcome;
-    QVector<ExtensionActionField> fields;
+    std::string outcome;
+    std::vector<ExtensionActionField> fields;
     bool operator==(const CatalogueInvocation &) const = default;
 };
 struct ExtensionAction {
-    QString id, label, placement, input;
+    std::string id, label, placement, input;
     std::optional<CatalogueInvocation> catalogue = {};
     bool operator==(const ExtensionAction &) const = default;
 };
 struct ExtensionDestination {
-    QString id, label;
+    std::string id, label;
     bool operator==(const ExtensionDestination &) const = default;
 };
 struct ExtensionStreamingCapacity {
@@ -37,8 +42,8 @@ struct ExtensionStreamingCapacity {
     muzaiten::native::Json toJson() const;
 };
 struct ExtensionConnectionRef {
-    QString id;
-    qint64 generation = 0;
+    std::string id;
+    std::int64_t generation = 0;
     bool operator==(const ExtensionConnectionRef &) const = default;
     muzaiten::native::Json toJson() const;
     static std::optional<ExtensionConnectionRef> read(const muzaiten::native::Json &object);
@@ -46,15 +51,15 @@ struct ExtensionConnectionRef {
 struct ExtensionWorkStatus {
     int active = 0;
     std::optional<int> pending, unknown;
-    qint64 nextWakeMs = 0;
+    std::int64_t nextWakeMs = 0;
 };
 struct ExtensionArtworkDescriptor {
-    QString ref;
-    std::optional<QByteArray> sha256;
+    std::string ref;
+    std::optional<std::vector<std::uint8_t>> sha256;
     std::optional<int> width, height;
     bool provisional = false;
     bool operator==(const ExtensionArtworkDescriptor &) const = default;
-    QString sha256Hex() const;
+    std::string sha256Hex() const;
     muzaiten::native::Json toJson() const;
     static std::optional<ExtensionArtworkDescriptor> parse(const muzaiten::native::Json &value);
 };
@@ -63,14 +68,14 @@ struct ExtensionConnectionStatus {
     bool retired = false;
     bool connected = false;
     ExtensionWorkStatus work;
-    QString accountLabel;
-    QString accountHandle;
+    std::string accountLabel;
+    std::string accountHandle;
     std::optional<ExtensionArtworkDescriptor> accountAvatar;
 };
 struct ExtensionAccountEntry {
-    QString id;
-    QString label;
-    QString handle;
+    std::string id;
+    std::string label;
+    std::string handle;
     bool active = false;
     bool isBrand = false;
     std::optional<ExtensionArtworkDescriptor> avatar;
@@ -78,156 +83,154 @@ struct ExtensionAccountEntry {
 };
 struct ExtensionReadiness {
     enum class State { Ready, NeedsSignIn, Degraded, Unavailable };
-    QString capability;
+    std::string capability;
     State state;
     std::optional<ExtensionConnectionRef> connection;
-    QString reason;
-    static std::optional<State> parseState(const QString &name);
+    std::string reason;
+    static std::optional<State> parseState(std::string_view name);
 };
-QString extensionReadinessName(ExtensionReadiness::State state);
-bool extensionPositiveInteger(const muzaiten::native::Json &value, qint64 &out);
-inline constexpr qint64 extensionSafeInteger = 9007199254740991LL;
+std::string extensionReadinessName(ExtensionReadiness::State state);
+bool extensionPositiveInteger(const muzaiten::native::Json &value, std::int64_t &out);
+inline constexpr std::int64_t extensionSafeInteger = 9007199254740991LL;
 struct ExtensionStatus {
-    QString releaseSource = QStringLiteral("local"), releaseTrust = QStringLiteral("Unverified");
-    QString publisherFingerprint, remoteVersion, releaseHold, autoUpdateReason, failedVersion, rollbackReason, reviewDigest;
+    std::string releaseSource = "local", releaseTrust = "Unverified";
+    std::string publisherFingerprint, remoteVersion, releaseHold, autoUpdateReason, failedVersion, rollbackReason, reviewDigest;
     bool autoUpdate = false, autoUpdateEligible = false;
-    QString id, name, version, publisher, executable;
-    QString recommendationLabel;
-    QStringList capabilities, optionalCapabilities, availableOptional, granted;
-    QVector<ExtensionReadiness> readiness;
-    QVector<ExtensionConnectionStatus> connections;
+    std::string id, name, version, publisher, executable;
+    std::string recommendationLabel;
+    std::vector<std::string> capabilities, optionalCapabilities, availableOptional, granted;
+    std::vector<ExtensionReadiness> readiness;
+    std::vector<ExtensionConnectionStatus> connections;
     enum class State { Disabled, NeedsApproval, NeedsUpdate, Stopped, Starting, Ready, NeedsSignIn, NeedsAttention, Crashed, Refused };
     State state = State::Disabled;
-    QString message;
-    QVector<ExtensionAction> actions;
-    QVector<ExtensionDestination> destinations;
-    QVector<ExtensionSettingDefinition> settings;
-    QStringList services;
-    QVector<ExtensionServiceItem> serviceItems;
+    std::string message;
+    std::vector<ExtensionAction> actions;
+    std::vector<ExtensionDestination> destinations;
+    std::vector<ExtensionSettingDefinition> settings;
+    std::vector<std::string> services;
+    std::vector<ExtensionServiceItem> serviceItems;
     ExtensionStreamingCapacity streamingCapacity;
-    qint64 outboxBacklog = 0;
-    qint64 oldestUnackedMs = 0; // Unix time of the oldest retained event, zero when empty.
-    QString lastError;
-    QStringList missingRequirements;
+    std::int64_t outboxBacklog = 0;
+    std::int64_t oldestUnackedMs = 0; // Unix time of the oldest retained event, zero when empty.
+    std::string lastError;
+    std::vector<std::string> missingRequirements;
     muzaiten::native::Json compatibilityJson() const;
-    QString compatibilityMessage() const;
+    std::string compatibilityMessage() const;
     int diagnosticCount = 0;
     bool signInAvailable = false;
     bool updateAvailable = false;
-    QString cleanupError;
-    qsizetype cleanupPending = 0, cleanupUnindexed = 0;
+    std::string cleanupError;
+    std::size_t cleanupPending = 0, cleanupUnindexed = 0;
     std::optional<bool> capabilitiesChanged;
-    QString approvedVersion;
-    QByteArray approvedFingerprint;
-    QByteArray currentFingerprint;
-    QStringList previousOptionalGrants;
-    QStringList addedCapabilities;
+    std::string approvedVersion;
+    std::string approvedFingerprint;
+    std::string currentFingerprint;
+    std::vector<std::string> previousOptionalGrants;
+    std::vector<std::string> addedCapabilities;
     bool hasMigratableSession = false;
-    QString accountLabel;
-    QString accountHandle;
+    std::string accountLabel;
+    std::string accountHandle;
     std::optional<ExtensionArtworkDescriptor> accountAvatar;
 
-    QString primaryService() const { return services.isEmpty() ? QString{} : services.first(); }
-    std::optional<ExtensionServiceItem> serviceItemFor(QStringView subjectKind) const;
+    std::string primaryService() const { return services.empty() ? std::string{} : services.front(); }
+    std::optional<ExtensionServiceItem> serviceItemFor(std::string_view subjectKind) const;
     std::optional<ExtensionServiceItem> playableServiceItem() const;
 };
 struct ActionResult {
-    QString kind;
-    QVector<Track> tracks;
-    QString message;
+    std::string kind;
+    std::vector<Track> tracks;
+    std::string message;
 };
 struct ExtensionPlaylistSummary {
-    QString id;
-    QString title;
-    QString revision;
+    std::string id;
+    std::string title;
+    std::string revision;
     int itemCount = -1;
     bool editable = false;
 };
 struct ExtensionPlaylistList {
-    QVector<ExtensionPlaylistSummary> playlists;
-    QString nextCursor;
+    std::vector<ExtensionPlaylistSummary> playlists;
+    std::string nextCursor;
 };
 struct ExtensionPlaylistItem {
-    QString item;
-    QString occurrenceKey;
+    std::string item;
+    std::string occurrenceKey;
     Track track;
-    std::optional<qint64> addedAtMs;
+    std::optional<std::int64_t> addedAtMs;
 };
 struct ExtensionPlaylistDetail {
-    QString playlistId;
-    QString title;
-    QString revision;
+    std::string playlistId;
+    std::string title;
+    std::string revision;
     bool editable = false;
-    QVector<ExtensionPlaylistItem> items;
-    QString nextCursor;
+    std::vector<ExtensionPlaylistItem> items;
+    std::string nextCursor;
     bool complete = false;
-    QString collectionKind;
-    QString ordering;
-    QStringList availableOrderings;
+    std::string collectionKind;
+    std::string ordering;
+    std::vector<std::string> availableOrderings;
     int totalCount = -1;
 };
 struct ExtensionPlaylistDiffOp {
-    QString op; // "create", "rename", "add", "move_before", "remove", "set_ordering"
-    QString item;
-    QString occurrenceKey;
-    QString beforeOccurrenceKey;
-    QString afterOccurrenceKey;
-    QString title;
-    QString description;
-    QStringList items;
-    QString ordering;
+    std::string op; // "create", "rename", "add", "move_before", "remove", "set_ordering"
+    std::string item;
+    std::string occurrenceKey;
+    std::string beforeOccurrenceKey;
+    std::string afterOccurrenceKey;
+    std::string title;
+    std::string description;
+    std::vector<std::string> items;
+    std::string ordering;
 
     muzaiten::native::Json toJson() const
     {
-        namespace jsonqt = muzaiten::jsonqt;
-        muzaiten::native::Json obj{{"op", jsonqt::jstr(op)}};
-        if (!ordering.isEmpty()) obj["ordering"] = jsonqt::jstr(ordering);
-        if (!item.isEmpty()) obj["item"] = jsonqt::jstr(item);
-        if (!occurrenceKey.isEmpty()) obj["occurrence_key"] = jsonqt::jstr(occurrenceKey);
-        if (!beforeOccurrenceKey.isEmpty()) obj["before_occurrence_key"] = jsonqt::jstr(beforeOccurrenceKey);
-        if (!afterOccurrenceKey.isEmpty()) obj["after_occurrence_key"] = jsonqt::jstr(afterOccurrenceKey);
-        if (!title.isEmpty()) obj["title"] = jsonqt::jstr(title);
-        if (!description.isEmpty()) obj["description"] = jsonqt::jstr(description);
-        if (!items.isEmpty()) {
-            obj["items"] = jsonqt::toJsonStringArray(items);
+        muzaiten::native::Json obj{{"op", op}};
+        if (!ordering.empty()) obj["ordering"] = ordering;
+        if (!item.empty()) obj["item"] = item;
+        if (!occurrenceKey.empty()) obj["occurrence_key"] = occurrenceKey;
+        if (!beforeOccurrenceKey.empty()) obj["before_occurrence_key"] = beforeOccurrenceKey;
+        if (!afterOccurrenceKey.empty()) obj["after_occurrence_key"] = afterOccurrenceKey;
+        if (!title.empty()) obj["title"] = title;
+        if (!description.empty()) obj["description"] = description;
+        if (!items.empty()) {
+            obj["items"] = muzaiten::native::toJsonStringArray(items);
         }
         return obj;
     }
 };
 struct ExtensionPlaylistApplyResult {
-    QString playlistId;
-    QString revision;
-    QVector<QPair<QString, QString>> occurrenceKeys;
+    std::string playlistId;
+    std::string revision;
+    std::vector<std::pair<std::string, std::string>> occurrenceKeys;
 };
 struct ExtensionTrackFeedbackResult {
-    QString item;
-    QString feedback;
+    std::string item;
+    std::string feedback;
 };
 struct ExtensionRadioChip {
-    QString id;
-    QString label;
+    std::string id;
+    std::string label;
     bool active = false;
     bool operator==(const ExtensionRadioChip &) const = default;
 };
 struct ExtensionRadioSeed {
-    QString kind; // "item", "playlist", "artist", "mix", "track"
-    QString id;
-    QString title;
-    QString artist;
-    QString album;
-    QString isrc;
-    qint64 durationMs = 0;
+    std::string kind; // "item", "playlist", "artist", "mix", "track"
+    std::string id;
+    std::string title;
+    std::string artist;
+    std::string album;
+    std::string isrc;
+    std::int64_t durationMs = 0;
 
     muzaiten::native::Json toJson() const
     {
-        namespace jsonqt = muzaiten::jsonqt;
-        muzaiten::native::Json obj{{"kind", jsonqt::jstr(kind)}};
-        if (!id.isEmpty()) obj["id"] = jsonqt::jstr(id);
-        if (kind == QStringLiteral("track")) {
-            muzaiten::native::Json trackObj{{"title", jsonqt::jstr(title)}};
-            if (!artist.isEmpty()) trackObj["artist"] = jsonqt::jstr(artist);
-            if (!album.isEmpty()) trackObj["album"] = jsonqt::jstr(album);
-            if (!isrc.isEmpty()) trackObj["isrc"] = jsonqt::jstr(isrc);
+        muzaiten::native::Json obj{{"kind", kind}};
+        if (!id.empty()) obj["id"] = id;
+        if (kind == "track") {
+            muzaiten::native::Json trackObj{{"title", title}};
+            if (!artist.empty()) trackObj["artist"] = artist;
+            if (!album.empty()) trackObj["album"] = album;
+            if (!isrc.empty()) trackObj["isrc"] = isrc;
             if (durationMs > 0) trackObj["duration_ms"] = durationMs;
             obj["track"] = std::move(trackObj);
         }
@@ -235,14 +238,14 @@ struct ExtensionRadioSeed {
     }
 };
 struct ExtensionRadioPage {
-    QString sessionId;
-    QString title;
-    QVector<Track> tracks;
-    QVector<ExtensionRadioChip> chips;
-    QString nextCursor;
-    QString accountPin;
+    std::string sessionId;
+    std::string title;
+    std::vector<Track> tracks;
+    std::vector<ExtensionRadioChip> chips;
+    std::string nextCursor;
+    std::string accountPin;
 };
-QString extensionStateName(ExtensionStatus::State state);
+std::string extensionStateName(ExtensionStatus::State state);
 // An enabled extension keeps its actions available while its helper is idle;
 // invoking one starts the helper. Disabled, unapproved, crashed and refused
 // entries cannot run actions.
@@ -250,4 +253,4 @@ bool extensionCanInvokeActions(ExtensionStatus::State state);
 muzaiten::native::Json extensionStatusJson(const ExtensionStatus &status);
 
 // Return the validated process-scoped token from a media resolution reply.
-QString extensionLeaseToken(const muzaiten::native::Json &reply);
+std::string extensionLeaseToken(const muzaiten::native::Json &reply);

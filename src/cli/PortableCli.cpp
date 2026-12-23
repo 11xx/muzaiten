@@ -1,7 +1,6 @@
 #include "cli/PortableCli.h"
 
 #include "app/StoreGeneration.h"
-#include "runtime/JsonQt.h"
 #include "domain/DomainCoordinator.h"
 #include "domain/PortableMatch.h"
 #include "ipc/IpcSocket.h"
@@ -11,6 +10,8 @@
 #include "native/Json.h"
 #include "native/Sockets.h"
 
+#include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <filesystem>
 
@@ -19,28 +20,35 @@ namespace {
 using namespace muzaiten::domain;
 using namespace muzaiten::musicdata;
 using muzaiten::native::Json;
-namespace jsonqt = muzaiten::jsonqt;
+namespace nj = muzaiten::native;
 
-std::filesystem::path path(const QString &value) { return std::filesystem::path(value.toStdString()); }
+std::filesystem::path toPath(const std::string &value) { return std::filesystem::path(value); }
 
-QString absoluteNormalized(const QString &value)
+std::string takeFirst(std::vector<std::string> &v)
 {
-    if (value.isEmpty()) return {};
+    std::string out = std::move(v.front());
+    v.erase(v.begin());
+    return out;
+}
+
+std::string absoluteNormalized(const std::string &value)
+{
+    if (value.empty()) return {};
     std::error_code ec;
-    std::string out = std::filesystem::absolute(std::filesystem::path(value.toStdString()), ec).lexically_normal().string();
+    std::string out = std::filesystem::absolute(std::filesystem::path(value), ec).lexically_normal().string();
     while (out.size() > 1 && out.back() == '/') out.pop_back();
-    return QString::fromStdString(out);
+    return out;
 }
 
 int printResult(Json result, bool json)
 {
-    const bool ok = !jsonqt::hasField(result, "error");
+    const bool ok = nj::findField(result, "error") == nullptr;
     result["ok"] = ok;
     if (json || ok) {
-        const auto encoded = muzaiten::native::dumpJsonSafe(result);
+        const auto encoded = nj::dumpJsonSafe(result);
         std::printf("%s\n", encoded.c_str());
     } else {
-        std::fprintf(stderr, "muzaiten: %s\n", qPrintable(jsonqt::qstr(result, "error")));
+        std::fprintf(stderr, "muzaiten: %s\n", nj::getString(result, "error").c_str());
     }
     return ok ? 0 : 1;
 }
@@ -49,7 +57,7 @@ Json request(muzaiten::native::UnixClientSocket &socket, const char *verb, const
 {
     constexpr size_t kMaxPortableReplyBytes = 4 * 1024 * 1024;
     const Json payload{{"command", verb}, {"args", args}};
-    const std::string encoded = muzaiten::native::dumpJsonSafe(payload) + '\n';
+    const std::string encoded = nj::dumpJsonSafe(payload) + '\n';
     if (!socket.writeAll(encoded, 300000)) {
         return IpcSocket::portableError({CoreErrorCode::Storage, "No portable transfer reply from muzaiten"});
     }
@@ -60,7 +68,7 @@ Json request(muzaiten::native::UnixClientSocket &socket, const char *verb, const
         }
         return IpcSocket::portableError({CoreErrorCode::Storage, "No portable transfer reply from muzaiten"});
     }
-    const auto parsed = muzaiten::native::parseJson(*line);
+    const auto parsed = nj::parseJson(*line);
     if (!parsed || !parsed->is_object() || parsed->empty()) {
         return IpcSocket::portableError({CoreErrorCode::Storage, "Invalid portable transfer reply"});
     }
@@ -101,12 +109,12 @@ Json live(muzaiten::native::UnixClientSocket &socket, const HistoryPath &selecte
         {"ancestors", static_cast<int64_t>(input.ancestors.size())},
     };
     const auto reply = request(socket, "portable-prepare", args);
-    if (jsonqt::hasField(reply, "error")) return reply;
-    const QString stage = jsonqt::qstr(reply, "stage");
-    const QString op = jsonqt::qstr(reply, "operation");
-    if (!jsonqt::boolField(reply, "ok") || !stage.startsWith(QLatin1Char('/')) || op.isEmpty())
+    if (nj::findField(reply, "error") != nullptr) return reply;
+    const std::string stage = nj::getString(reply, "stage");
+    const std::string op = nj::getString(reply, "operation");
+    if (!nj::getBool(reply, "ok", false) || !stage.starts_with('/') || op.empty())
         return IpcSocket::portableError({CoreErrorCode::Storage, "Invalid portable transfer reservation"});
-    const std::filesystem::path directory(stage.toStdString());
+    const std::filesystem::path directory(stage);
     const auto target = [&](std::size_t index) { return directory / std::to_string(index); };
     std::uint64_t remaining = PortableInputLimits{}.chainBytes;
     try {
@@ -120,21 +128,21 @@ Json live(muzaiten::native::UnixClientSocket &socket, const HistoryPath &selecte
         return IpcSocket::portableError({code, error.what()});
     }
     args.erase("ancestors");
-    args["operation"] = jsonqt::jstr(op);
+    args["operation"] = op;
     return request(socket, "portable-import", args);
 }
 
-}
+} // namespace
 
-int runPortableImport(QStringList arguments, bool json)
+int runPortableImport(std::vector<std::string> arguments, bool json)
 {
     ImportPortable input;
-    if (!arguments.isEmpty()) input.file = path(arguments.takeFirst());
-    while (!arguments.isEmpty() && arguments.front() == QLatin1String("--base") && arguments.size() >= 2) {
-        arguments.removeFirst();
-        input.ancestors.push_back(path(arguments.takeFirst()));
+    if (!arguments.empty()) input.file = toPath(takeFirst(arguments));
+    while (!arguments.empty() && arguments.front() == "--base" && arguments.size() >= 2) {
+        arguments.erase(arguments.begin());
+        input.ancestors.push_back(toPath(takeFirst(arguments)));
     }
-    if (input.file.empty() || !arguments.isEmpty())
+    if (input.file.empty() || !arguments.empty())
         return printResult(IpcSocket::portableError({CoreErrorCode::Rejected,
             "Usage: muzaiten import FILE [--base ROOT --base PREDECESSOR ...]"}), json);
     if (input.ancestors.size() > PortableInputLimits{}.ancestors)
@@ -156,46 +164,45 @@ int runPortableImport(QStringList arguments, bool json)
     return printResult(offline(*selected, std::move(input)), json);
 }
 
-int runPortableExport(QStringList arguments, bool json)
+int runPortableExport(std::vector<std::string> arguments, bool json)
 {
     const auto usage = [&] {
         return printResult(IpcSocket::portableError({CoreErrorCode::Rejected,
             "Usage: muzaiten export playlist ID FILE [--sharing [--include personal|unclassified ...]], export history LISTENER FILE [--history ID ...] [--sharing [--include personal|unclassified ...]], or export library FILE [--sharing [--include personal|unclassified ...]]"}), json);
     };
-    const bool sharing = arguments.removeAll(QStringLiteral("--sharing")) != 0;
+    const bool sharing = std::erase(arguments, "--sharing") != 0;
     bool includePersonal = false;
     bool includeUnclassified = false;
-    QStringList remaining;
-    for (int i = 0; i < arguments.size(); ++i) {
-        if (arguments[i] == QLatin1String("--include")) {
+    std::vector<std::string> remaining;
+    for (std::size_t i = 0; i < arguments.size(); ++i) {
+        if (arguments[i] == "--include") {
             if (!sharing || i + 1 >= arguments.size()) return usage();
-            const auto cls = arguments[++i];
-            if (cls == QLatin1String("personal")) includePersonal = true;
-            else if (cls == QLatin1String("unclassified")) includeUnclassified = true;
+            const auto &cls = arguments[++i];
+            if (cls == "personal") includePersonal = true;
+            else if (cls == "unclassified") includeUnclassified = true;
             else return usage();
         } else {
-            remaining.push_back(arguments[i]);
+            remaining.push_back(std::move(arguments[i]));
         }
     }
     arguments = std::move(remaining);
-    if (arguments.isEmpty()) return usage();
-    const auto kind = arguments.takeFirst();
-    const bool playlist = kind == QLatin1String("playlist"), history = kind == QLatin1String("history");
-    if ((!playlist && !history && kind != QLatin1String("library")) || arguments.size() < (playlist || history ? 2 : 1))
+    if (arguments.empty()) return usage();
+    const auto kind = takeFirst(arguments);
+    const bool playlist = kind == "playlist", history = kind == "history";
+    if ((!playlist && !history && kind != "library") || arguments.size() < (playlist || history ? 2u : 1u))
         return usage();
-    const auto selection = playlist || history ? arguments.takeFirst() : QString{};
-    const auto file = absoluteNormalized(arguments.takeFirst());
+    const auto selection = playlist || history ? takeFirst(arguments) : std::string{};
+    const auto file = absoluteNormalized(takeFirst(arguments));
     ExportPortable output{playlist ? Carrier::Mzt : history ? Carrier::Mhm : Carrier::Mlb,
-        path(file), selection.toStdString(), {}, sharing, {}, includePersonal, includeUnclassified};
+        toPath(file), selection, {}, sharing, {}, includePersonal, includeUnclassified};
     Json histories = Json::array();
-    while (history && !arguments.isEmpty() && arguments.front() == QLatin1String("--history") && arguments.size() >= 2) {
-        arguments.removeFirst();
-        const auto id = arguments.takeFirst();
-        const std::string idStr = id.toStdString();
-        histories.push_back(idStr);
-        output.histories.push_back(idStr);
+    while (history && !arguments.empty() && arguments.front() == "--history" && arguments.size() >= 2) {
+        arguments.erase(arguments.begin());
+        const auto id = takeFirst(arguments);
+        histories.push_back(id);
+        output.histories.push_back(id);
     }
-    if (!arguments.isEmpty() || histories.size() > 128) return usage();
+    if (!arguments.empty() || histories.size() > 128) return usage();
 
     const auto generation = StoreGeneration::process();
     const auto selected = generation.selectedHistory();
@@ -207,8 +214,8 @@ int runPortableExport(QStringList arguments, bool json)
         const Json args{
             {"store_generation", selected->corePath().generationId().text()},
             {"format", playlist ? "mzt" : history ? "mhm" : "mlb"},
-            {"file", jsonqt::jstr(file)},
-            {"selection", jsonqt::jstr(selection)},
+            {"file", file},
+            {"selection", selection},
             {"histories", histories},
             {"sharing", sharing},
             {"include_personal", includePersonal},
@@ -236,14 +243,14 @@ int runPortableExport(QStringList arguments, bool json)
     return printResult(reply, json);
 }
 
-int runPortableMatches(QStringList arguments, bool json, bool decision)
+int runPortableMatches(std::vector<std::string> arguments, bool json, bool decision)
 {
     const auto generation = StoreGeneration::process();
     const auto selected = generation.selectedHistory();
     if (!selected) return printResult(IpcSocket::portableError({CoreErrorCode::Unopened,
         "Select an isolated library to inspect recording matches"}), json);
     if (!decision && arguments.size() == 1) {
-        const auto result = portableMatches(selected->corePath(), arguments.front().toStdString());
+        const auto result = portableMatches(selected->corePath(), arguments.front());
         if (!result) return printResult(IpcSocket::portableError(result.error()), json);
         Json offers = Json::array();
         for (const auto &item : *result) {
@@ -257,20 +264,20 @@ int runPortableMatches(QStringList arguments, bool json, bool decision)
         }
         return printResult(Json{{"matches", std::move(offers)}}, json);
     }
-    if (!decision || arguments.size() != 4 || (arguments.front() != QLatin1String("accept")
-            && arguments.front() != QLatin1String("withdraw")))
+    if (!decision || arguments.size() != 4 || (arguments.front() != "accept"
+            && arguments.front() != "withdraw"))
         return printResult(IpcSocket::portableError({CoreErrorCode::Rejected,
             "Usage: muzaiten matches RECORDING or muzaiten match accept|withdraw RECORDING OTHER BASIS"}), json);
 
-    const bool withdraw = arguments.front() == QLatin1String("withdraw");
+    const bool withdraw = arguments.front() == "withdraw";
     const std::string encodedSock = IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), true));
     muzaiten::native::UnixClientSocket socket;
     if (socket.connect(encodedSock, 2000)) {
         const Json args{
             {"store_generation", selected->corePath().generationId().text()},
-            {"recording", jsonqt::jstr(arguments[1])},
-            {"other", jsonqt::jstr(arguments[2])},
-            {"basis", jsonqt::jstr(arguments[3])},
+            {"recording", arguments[1]},
+            {"other", arguments[2]},
+            {"basis", arguments[3]},
             {"withdraw", withdraw},
         };
         return printResult(request(socket, "portable-match", args), json);
@@ -288,7 +295,7 @@ int runPortableMatches(QStringList arguments, bool json, bool decision)
             owner.close([&] { loop.quit(); });
         };
         if (!opened) return close(IpcSocket::portableError(opened.error()));
-        const PortableMatch choice{arguments[1].toStdString(), arguments[2].toStdString(), arguments[3].toStdString(), withdraw, {}};
+        const PortableMatch choice{arguments[1], arguments[2], arguments[3], withdraw, {}};
         auto command = portableMatchCommand(selected->corePath(), choice);
         if (!command) return close(IpcSocket::portableError(command.error()));
         const auto revision = command->id;
@@ -301,14 +308,14 @@ int runPortableMatches(QStringList arguments, bool json, bool decision)
     return printResult(reply, json);
 }
 
-int runPortableProposals(QStringList arguments, bool json)
+int runPortableProposals(std::vector<std::string> arguments, bool json)
 {
     const auto generation = StoreGeneration::process();
     const auto selected = generation.selectedCore();
     if (!selected) return printResult(IpcSocket::portableError({CoreErrorCode::Unopened,
         "Select an isolated library to inspect imported orders"}), json);
     if (arguments.size() == 1) {
-        const auto result = portableOrderProposals(*selected, arguments.front().toStdString());
+        const auto result = portableOrderProposals(*selected, arguments.front());
         if (!result) return printResult(IpcSocket::portableError(result.error()), json);
         Json entries = Json::array();
         for (const auto &item : *result) {
@@ -322,10 +329,15 @@ int runPortableProposals(QStringList arguments, bool json)
         return printResult(Json{{"orders", std::move(entries)}}, json);
     }
     if (arguments.size() == 2 || arguments.size() == 3) {
+        std::uint64_t first = 0;
         bool valid = true;
-        const auto first = arguments.size() == 3 ? arguments[2].toULongLong(&valid) : 0;
+        if (arguments.size() == 3) {
+            const auto &raw = arguments[2];
+            const auto [ptr, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), first, 10);
+            valid = (ec == std::errc{} && ptr == raw.data() + raw.size());
+        }
         if (valid) {
-            const auto result = portableProposalOrder(*selected, arguments[0].toStdString(), arguments[1].toStdString(), first);
+            const auto result = portableProposalOrder(*selected, arguments[0], arguments[1], first);
             if (!result) return printResult(IpcSocket::portableError(result.error()), json);
             Json entries = Json::array();
             for (const auto &item : *result) {

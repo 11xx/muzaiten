@@ -9,48 +9,60 @@
 #include "db/Database.h"
 #include "db/SettingsMirror.h"
 #include "native/Crypto.h"
+#include "native/Utf8.h"
 #include "runtime/CoreErrorClassify.h"
 #include "runtime/LibraryWriter.h"
 #include "runtime/OutputController.h"
 #include "runtime/QueueSession.h"
 #include "scrobble/LastFmCredentials.h"
+
 #include <algorithm>
+#include <cstdlib>
+#include <unordered_set>
+
+namespace {
+std::string envTrimmed(const char *name)
+{
+    const char *raw = std::getenv(name);
+    if (!raw) return {};
+    return muzaiten::native::trimUnicode(raw);
+}
+} // namespace
 
 BackendClient::BackendClient(CoreClient &client) : m_client(client) {}
 PlayerClient::PlayerClient(CoreClient &client) : m_client(client) {}
 
 PlaybackBackend::State BackendClient::state() const { return m_client.snapshot().state; }
 bool BackendClient::hasSource() const { return m_client.snapshot().hasSource; }
-qint64 BackendClient::position() const { return m_client.snapshot().positionMs; }
-qint64 BackendClient::duration() const { return m_client.snapshot().durationMs; }
+std::int64_t BackendClient::position() const { return m_client.snapshot().positionMs; }
+std::int64_t BackendClient::duration() const { return m_client.snapshot().durationMs; }
 OutputStatus BackendClient::outputStatus() const { return m_client.snapshot().output; }
 PlaybackBackend::DsdSupport BackendClient::dsdSupport() const { return m_client.snapshot().dsdSupport; }
 bool BackendClient::supportsSharedEndpoint() const { return m_client.snapshot().supportsSharedEndpoint; }
 void BackendClient::pause() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::Pause}); }
 void BackendClient::resume() { m_client.player()->play(); }
 void BackendClient::stop() { m_client.player()->stop(); }
-void BackendClient::seek(qint64 position) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::Seek, .number = position}); }
+void BackendClient::seek(std::int64_t position) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::Seek, .number = position}); }
 void BackendClient::setVolume(double volume) { m_client.player()->setVolume(volume); }
 void BackendClient::setProfile(const PlaybackProfile &profile)
 {
     CoreCommand command{.kind = CoreCommand::Kind::ApplyPlaybackProfile};
     command.profile = profile; m_client.post(std::move(command));
 }
-Async::RequestId BackendClient::sharedEndpoints(const QString &sink, muzaiten::native::AliveToken context,
-    std::function<void(Async::Result<QVector<OutputEndpoint>>)> done)
+Async::RequestId BackendClient::sharedEndpoints(const std::string &sink, muzaiten::native::AliveToken context,
+    std::function<void(Async::Result<std::vector<OutputEndpoint>>)> done)
 {
     return m_client.queryValue(std::move(context), [sink](AppCore &core) {
-        const auto nativeEndpoints = core.backend()->sharedEndpoints(sink.toStdString());
-        return QVector<OutputEndpoint>(nativeEndpoints.begin(), nativeEndpoints.end());
+        return core.backend()->sharedEndpoints(sink);
     }, std::move(done));
 }
 
 BackendClient *PlayerClient::backend() const { return m_client.backend(); }
-const QVector<Track> &PlayerClient::queue() const { return m_client.snapshot().queue.tracks; }
+const std::vector<Track> &PlayerClient::queue() const { return m_client.snapshot().queue.tracks; }
 int PlayerClient::queueIndex() const { return m_client.snapshot().queue.currentIndex; }
 int PlayerClient::playNextInsertIndex() const { return m_client.snapshot().queue.playNextInsertIndex; }
-QString PlayerClient::currentOccurrenceId() const { return m_client.snapshot().queue.currentOccurrenceId; }
-QString PlayerClient::playNextBoundaryOccurrenceId() const { return m_client.snapshot().queue.playNextBoundaryOccurrenceId; }
+std::string PlayerClient::currentOccurrenceId() const { return m_client.snapshot().queue.currentOccurrenceId; }
+std::string PlayerClient::playNextBoundaryOccurrenceId() const { return m_client.snapshot().queue.playNextBoundaryOccurrenceId; }
 muzaiten::PlayInstanceId PlayerClient::playInstanceId() const { return m_client.snapshot().playInstanceId; }
 muzaiten::PlayInstanceState PlayerClient::playInstanceState() const { return m_client.snapshot().playInstanceState; }
 muzaiten::TimebaseSnapshot PlayerClient::timebase() const { return m_client.snapshot().timebase; }
@@ -70,10 +82,10 @@ std::optional<PlayerCore::DsdTakeoverRequest> PlayerClient::pendingDsdTakeoverRe
 RowRef PlayerClient::rowRef(int row) const
 {
     const auto &queue = m_client.snapshot().queue;
-    if (row < 0 || row >= queue.tracks.size()) return {queue.revision, row, {}, {}, m_client.environment().storeGeneration};
-    const auto &track = queue.tracks.at(row);
-    return {queue.revision, row, QString::fromStdString(track.path),
-            QString::fromStdString(track.queueOccurrenceId), m_client.environment().storeGeneration};
+    if (row < 0 || static_cast<std::size_t>(row) >= queue.tracks.size())
+        return {queue.revision, row, {}, {}, m_client.environment().storeGeneration};
+    const auto &track = queue.tracks.at(static_cast<std::size_t>(row));
+    return {queue.revision, row, track.path, track.queueOccurrenceId, m_client.environment().storeGeneration};
 }
 void PlayerClient::playAt(int row, bool notify, bool paused, bool jump, bool user)
 { playAt(rowRef(row), notify, paused, jump, user); }
@@ -84,7 +96,7 @@ Async::RequestId PlayerClient::playAt(RowRef row, bool notify, bool paused, bool
     command.explicitJump = jump; command.userInitiated = user;
     return m_client.post(std::move(command));
 }
-Async::RequestId PlayerClient::playOccurrence(const QString &occurrenceId, bool notify, bool paused,
+Async::RequestId PlayerClient::playOccurrence(const std::string &occurrenceId, bool notify, bool paused,
                                               bool jump, bool user)
 {
     RowRef ref;
@@ -96,21 +108,21 @@ void PlayerClient::previous() { m_client.post(CoreCommand{.kind = CoreCommand::K
 void PlayerClient::togglePlayPause() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::TogglePlayPause}); }
 void PlayerClient::play() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::Play}); }
 void PlayerClient::stop() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::Stop}); }
-Async::RequestId PlayerClient::pauseInstance(const QString &playInstanceId, bool global)
+Async::RequestId PlayerClient::pauseInstance(const std::string &playInstanceId, bool global)
 {
     CoreCommand cmd{.kind = CoreCommand::Kind::Pause};
     cmd.expectedPlayInstanceId = playInstanceId;
     cmd.globalTransport = global;
     return m_client.post(std::move(cmd));
 }
-Async::RequestId PlayerClient::nextFromInstance(const QString &playInstanceId, bool global)
+Async::RequestId PlayerClient::nextFromInstance(const std::string &playInstanceId, bool global)
 {
     CoreCommand cmd{.kind = CoreCommand::Kind::Next};
     cmd.expectedPlayInstanceId = playInstanceId;
     cmd.globalTransport = global;
     return m_client.post(std::move(cmd));
 }
-Async::RequestId PlayerClient::seekInstance(qint64 positionMs, const QString &playInstanceId, bool global)
+Async::RequestId PlayerClient::seekInstance(std::int64_t positionMs, const std::string &playInstanceId, bool global)
 {
     CoreCommand cmd{.kind = CoreCommand::Kind::Seek};
     cmd.number = positionMs;
@@ -118,14 +130,14 @@ Async::RequestId PlayerClient::seekInstance(qint64 positionMs, const QString &pl
     cmd.globalTransport = global;
     return m_client.post(std::move(cmd));
 }
-Async::RequestId PlayerClient::resolveDsdTakeoverPrompt(quint64 requestId, bool accepted)
+Async::RequestId PlayerClient::resolveDsdTakeoverPrompt(std::uint64_t requestId, bool accepted)
 {
     CoreCommand cmd{.kind = CoreCommand::Kind::ResolveDsdTakeover};
-    cmd.number = static_cast<qint64>(requestId);
+    cmd.number = static_cast<std::int64_t>(requestId);
     cmd.flag = accepted;
     return m_client.post(std::move(cmd));
 }
-void PlayerClient::seekRelative(qint64 offset) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::SeekRelative, .number = offset}); }
+void PlayerClient::seekRelative(std::int64_t offset) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::SeekRelative, .number = offset}); }
 void PlayerClient::setVolume(double volume) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::SetVolume, .real = volume}); }
 void PlayerClient::setRepeatMode(RepeatMode mode) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::SetRepeatMode, .number = static_cast<int>(mode)}); }
 void PlayerClient::setShuffleMode(ShuffleMode mode) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::SetShuffleMode, .number = static_cast<int>(mode)}); }
@@ -133,50 +145,50 @@ void PlayerClient::setLibraryShufflePercent(int value) { m_client.post(CoreComma
 void PlayerClient::setRadioShufflePercent(int value) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::SetRadioShufflePercent, .number = value}); }
 void PlayerClient::setRadioActive(bool value) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::SetRadioActive, .flag = value}); }
 void PlayerClient::appendAndPlay(const Track &track) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::AppendAndPlay, .tracks = {track}}); }
-void PlayerClient::playTracksNext(const QVector<Track> &tracks) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::PlayTracksNext, .tracks = tracks}); }
-void PlayerClient::appendTracks(const QVector<Track> &tracks) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::AppendTracks, .tracks = tracks}); }
-void PlayerClient::injectTracks(const QVector<Track> &tracks) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::InjectTracks, .tracks = tracks}); }
-void PlayerClient::insertTracksAt(int destination, const QVector<Track> &tracks)
+void PlayerClient::playTracksNext(const std::vector<Track> &tracks) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::PlayTracksNext, .tracks = tracks}); }
+void PlayerClient::appendTracks(const std::vector<Track> &tracks) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::AppendTracks, .tracks = tracks}); }
+void PlayerClient::injectTracks(const std::vector<Track> &tracks) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::InjectTracks, .tracks = tracks}); }
+void PlayerClient::insertTracksAt(int destination, const std::vector<Track> &tracks)
 {
     CoreCommand command{.kind = CoreCommand::Kind::InsertTracksAt, .tracks = tracks};
     command.destination = destination;
     m_client.post(std::move(command));
 }
-void PlayerClient::moveRows(const QVector<int> &rows, int destination)
+void PlayerClient::moveRows(const std::vector<int> &rows, int destination)
 {
     CoreCommand command{.kind = CoreCommand::Kind::MoveRows};
     const auto &queue = m_client.snapshot().queue;
     command.row.queueRevision = queue.revision;
-    QSet<int> movedSet;
+    std::unordered_set<int> movedSet;
     for (int row : rows) {
-        command.rows.append(rowRef(row));
+        command.rows.push_back(rowRef(row));
         movedSet.insert(row);
     }
     command.destination = destination;
     if (destination == 0) {
         command.moveTargetKind = CoreCommand::MoveTargetKind::BeforeStart;
-    } else if (destination > 0 && destination <= queue.tracks.size()) {
+    } else if (destination > 0 && static_cast<std::size_t>(destination) <= queue.tracks.size()) {
         int anchorIdx = destination - 1;
         while (anchorIdx >= 0 && movedSet.contains(anchorIdx)) {
             --anchorIdx;
         }
-        if (anchorIdx >= 0 && !queue.tracks.at(anchorIdx).queueOccurrenceId.empty()) {
+        if (anchorIdx >= 0 && !queue.tracks.at(static_cast<std::size_t>(anchorIdx)).queueOccurrenceId.empty()) {
             command.moveTargetKind = CoreCommand::MoveTargetKind::AfterOccurrence;
-            command.afterOccurrenceId = QString::fromStdString(queue.tracks.at(anchorIdx).queueOccurrenceId);
+            command.afterOccurrenceId = queue.tracks.at(static_cast<std::size_t>(anchorIdx)).queueOccurrenceId;
         } else if (anchorIdx < 0) {
             command.moveTargetKind = CoreCommand::MoveTargetKind::BeforeStart;
         }
     }
     m_client.post(std::move(command));
 }
-Async::RequestId PlayerClient::moveOccurrences(const QStringList &occurrenceIds, const QString &afterOccurrenceId,
+Async::RequestId PlayerClient::moveOccurrences(const std::vector<std::string> &occurrenceIds, const std::string &afterOccurrenceId,
                                                bool beforeStart)
 {
     CoreCommand command{.kind = CoreCommand::Kind::MoveRows};
-    for (const QString &occ : occurrenceIds) {
+    for (const std::string &occ : occurrenceIds) {
         RowRef ref;
         ref.occurrenceId = occ;
-        command.rows.append(std::move(ref));
+        command.rows.push_back(std::move(ref));
     }
     if (beforeStart) {
         command.moveTargetKind = CoreCommand::MoveTargetKind::BeforeStart;
@@ -186,24 +198,24 @@ Async::RequestId PlayerClient::moveOccurrences(const QStringList &occurrenceIds,
     }
     return m_client.post(std::move(command));
 }
-void PlayerClient::removeRows(const QVector<int> &rows)
+void PlayerClient::removeRows(const std::vector<int> &rows)
 {
     CoreCommand command{.kind = CoreCommand::Kind::RemoveRows};
     command.row.queueRevision = m_client.snapshot().queue.revision;
-    for (int row : rows) command.rows.append(rowRef(row));
+    for (int row : rows) command.rows.push_back(rowRef(row));
     m_client.post(std::move(command));
 }
-Async::RequestId PlayerClient::removeOccurrences(const QStringList &occurrenceIds)
+Async::RequestId PlayerClient::removeOccurrences(const std::vector<std::string> &occurrenceIds)
 {
     CoreCommand command{.kind = CoreCommand::Kind::RemoveRows};
-    for (const QString &occ : occurrenceIds) {
+    for (const std::string &occ : occurrenceIds) {
         RowRef ref;
         ref.occurrenceId = occ;
-        command.rows.append(std::move(ref));
+        command.rows.push_back(std::move(ref));
     }
     return m_client.post(std::move(command));
 }
-Async::RequestId PlayerClient::refreshRadioPicksBelow(const QString &occurrenceId)
+Async::RequestId PlayerClient::refreshRadioPicksBelow(const std::string &occurrenceId)
 {
     CoreCommand command{.kind = CoreCommand::Kind::RefreshRadioPicks};
     command.row.occurrenceId = occurrenceId;
@@ -227,26 +239,26 @@ bool PlayerClient::canRedoQueueEdit() const { return m_client.snapshot().queue.c
 void PlayerClient::clearKeepingCurrent() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::ClearKeepingCurrent}); }
 void PlayerClient::clearAll() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::ClearAll}); }
 void PlayerClient::collapsePlayNext() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::CollapsePlayNext}); }
-void PlayerClient::patchTracksFromMetadata(const QVector<Track> &tracks) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::PatchTracks, .tracks = tracks}); }
-void PlayerClient::markTracksMissing(const QStringList &paths) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::MarkMissing, .paths = paths}); }
-void PlayerClient::updateTrackRating(const QString &path, int rating, bool user, const QString &recordingSubject,
+void PlayerClient::patchTracksFromMetadata(const std::vector<Track> &tracks) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::PatchTracks, .tracks = tracks}); }
+void PlayerClient::markTracksMissing(const std::vector<std::string> &paths) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::MarkMissing, .paths = paths}); }
+void PlayerClient::updateTrackRating(const std::string &path, int rating, bool user, const std::string &recordingSubject,
                                      const std::optional<ExtensionTrackOwnerKey> &ownerKey)
 {
     m_client.post(CoreCommand{.kind = CoreCommand::Kind::UpdateRating, .text = path, .subject = recordingSubject,
                               .ownerKey = ownerKey, .number = rating, .flag = user});
 }
-void PlayerClient::applyRatingSync(const QString &path, int rating)
+void PlayerClient::applyRatingSync(const std::string &path, int rating)
 { m_client.post(CoreCommand{.kind = CoreCommand::Kind::ApplyRatingSync, .text = path, .number = rating}); }
-void PlayerClient::resetQueue(const QVector<Track> &tracks, int index, int boundary)
+void PlayerClient::resetQueue(const std::vector<Track> &tracks, int index, int boundary)
 { m_client.post(CoreCommand{.kind = CoreCommand::Kind::ResetQueue, .tracks = tracks, .index = index, .boundary = boundary}); }
-Async::RequestId PlayerClient::replaceQueueAbsolute(const QVector<Track> &tracks, int index, int boundary)
+Async::RequestId PlayerClient::replaceQueueAbsolute(const std::vector<Track> &tracks, int index, int boundary)
 {
     CoreCommand command{.kind = CoreCommand::Kind::ReplaceQueueAbsolute, .tracks = tracks,
                         .index = index, .boundary = boundary};
     command.resetIntent = PlayerCore::QueueResetIntent::IntentionalReplace;
     return m_client.post(std::move(command));
 }
-Async::RequestId PlayerClient::replaceQueueDerived(const QVector<Track> &tracks,
+Async::RequestId PlayerClient::replaceQueueDerived(const std::vector<Track> &tracks,
                                                    Async::Revision expectedQueueRevision,
                                                    std::optional<Async::Revision> expectedPlaylistRevision,
                                                    int index, int boundary)
@@ -258,25 +270,25 @@ Async::RequestId PlayerClient::replaceQueueDerived(const QVector<Track> &tracks,
     command.expectedPlaylistRevision = expectedPlaylistRevision;
     return m_client.post(std::move(command));
 }
-Async::RequestId PlayerClient::applyPlaylistDiff(const QVector<Track> &tracks,
+Async::RequestId PlayerClient::applyPlaylistDiff(const std::vector<Track> &tracks,
                                                  Async::Revision expectedQueueRevision,
                                                  Async::Revision expectedPlaylistRevision,
-                                                 const QString &revisionLabel)
+                                                 const std::string &revisionLabel)
 {
     CoreCommand command{.kind = CoreCommand::Kind::ApplyPlaylistDiff, .tracks = tracks, .text = revisionLabel};
     command.expectedQueueRevision = expectedQueueRevision;
     command.expectedPlaylistRevision = expectedPlaylistRevision;
     return m_client.post(std::move(command));
 }
-Async::RequestId PlayerClient::restorePlaylistRevision(const QVector<Track> &tracks,
+Async::RequestId PlayerClient::restorePlaylistRevision(const std::vector<Track> &tracks,
                                                        Async::Revision expectedPlaylistRevision,
-                                                       const QString &revisionLabel)
+                                                       const std::string &revisionLabel)
 {
     CoreCommand command{.kind = CoreCommand::Kind::RestorePlaylistRevision, .tracks = tracks, .text = revisionLabel};
     command.expectedPlaylistRevision = expectedPlaylistRevision;
     return m_client.post(std::move(command));
 }
-void PlayerClient::replaceAndPlay(const QVector<Track> &tracks, int index, bool notify, bool paused, bool jump, bool user)
+void PlayerClient::replaceAndPlay(const std::vector<Track> &tracks, int index, bool notify, bool paused, bool jump, bool user)
 {
     CoreCommand command{.kind = CoreCommand::Kind::ReplaceAndPlay, .tracks = tracks, .index = index};
     command.notifyScrobbler = notify; command.startPaused = paused;
@@ -290,19 +302,19 @@ void PlayerClient::armStopAfterDuration(std::chrono::milliseconds duration) { m_
 void PlayerClient::armStopAfterCompletions(int count) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::ArmStopAfterCompletions, .number = count}); }
 void PlayerClient::cancelStopAfter() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::CancelStopAfter}); }
 void PlayerClient::resolveDsdTakeover(bool accepted)
-{ m_client.post(CoreCommand{.kind = CoreCommand::Kind::ResolveDsdTakeover, .number = static_cast<qint64>(m_client.snapshot().takeoverRequestId), .flag = accepted}); }
-void PlayerClient::setPendingDsdResumePosition(qint64 position) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::SetPendingDsdResumePosition, .number = position}); }
+{ m_client.post(CoreCommand{.kind = CoreCommand::Kind::ResolveDsdTakeover, .number = static_cast<std::int64_t>(m_client.snapshot().takeoverRequestId), .flag = accepted}); }
+void PlayerClient::setPendingDsdResumePosition(std::int64_t position) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::SetPendingDsdResumePosition, .number = position}); }
 
 CoreClient::CoreClient(RuntimeHost &host)
-    : CoreClient(host, QString::fromStdString(PlayerCore::defaultActorId()))
+    : CoreClient(host, PlayerCore::defaultActorId())
 {
 }
 
-CoreClient::CoreClient(RuntimeHost &host, QString actorId)
+CoreClient::CoreClient(RuntimeHost &host, std::string actorId)
     : m_loop(&muzaiten::native::EventLoop::requireCurrent())
     , m_host(&host)
     , m_hostAlive(host.aliveToken())
-    , m_actorId(actorId.isEmpty() ? QString::fromStdString(PlayerCore::defaultActorId()) : std::move(actorId))
+    , m_actorId(actorId.empty() ? PlayerCore::defaultActorId() : std::move(actorId))
     , m_player(std::make_unique<PlayerClient>(*this))
     , m_backend(std::make_unique<BackendClient>(*this))
 {
@@ -339,14 +351,14 @@ CoreClient::CoreClient(RuntimeHost &host, QString actorId)
     forward(host.showWindowRequested, &CoreClient::showWindowRequested);
     forward(host.releaseWindowRequested, &CoreClient::releaseWindowRequested);
     forward(host.quitRequested, &CoreClient::quitRequested);
-    m_hostConns.push_back(host.playerEvent.connectScoped(alive, [this](const QString &event, Track track, QString detail, QString code) {
-        if (event == QStringLiteral("unresolvable")) m_player->trackUnresolvable(track);
-        else if (event == QStringLiteral("skipped")) m_player->trackStartSkipped(track, detail, code);
-        else if (event == QStringLiteral("error")) m_backend->errorOccurred(detail);
-        else if (event == QStringLiteral("stop-after")) m_player->stopAfterTriggered();
+    m_hostConns.push_back(host.playerEvent.connectScoped(alive, [this](const std::string &event, Track track, std::string detail, std::string code) {
+        if (event == "unresolvable") m_player->trackUnresolvable(track);
+        else if (event == "skipped") m_player->trackStartSkipped(track, detail, code);
+        else if (event == "error") m_backend->errorOccurred(detail);
+        else if (event == "stop-after") m_player->stopAfterTriggered();
     }));
     forward(host.scrobbleCredentialsChanged, &CoreClient::scrobbleCredentialsChanged);
-    m_hostConns.push_back(host.scrobbleRemovalChanged.connectScoped(alive, [this](const QString &id, ScrobbleRemovalStatus status) {
+    m_hostConns.push_back(host.scrobbleRemovalChanged.connectScoped(alive, [this](const std::string &id, ScrobbleRemovalStatus status) {
         acceptScrobbleRemoval(id, status);
     }));
     forward(host.lastFmAuthenticationUrlReady, &CoreClient::lastFmAuthenticationUrlReady);
@@ -426,26 +438,26 @@ CommandAdmission CoreClient::submit(CoreCommand command)
         if (command.userInitiated) playbackIntentChanged();
         break;
     case Kind::PlayTracksNext:
-        if (m_snapshot.queue.currentIndex < 0 && !command.tracks.isEmpty()) playbackIntentChanged();
+        if (m_snapshot.queue.currentIndex < 0 && !command.tracks.empty()) playbackIntentChanged();
         break;
     default:
         break;
     }
-    if (command.envelope.actorId.isEmpty()) {
+    if (command.envelope.actorId.empty()) {
         command.envelope.actorId = m_actorId;
     }
     if (!command.envelope.accessTier.has_value()) {
         command.envelope.accessTier = m_accessTier;
     }
-    if (m_autoStampGeneration && command.storeGeneration.isEmpty() && command.envelope.storeGeneration.isEmpty()) {
-        QString gen = m_environment.storeGeneration;
-        if (gen.isEmpty() && hasHost()) gen = m_host->storeGeneration();
+    if (m_autoStampGeneration && command.storeGeneration.empty() && command.envelope.storeGeneration.empty()) {
+        std::string gen = m_environment.storeGeneration;
+        if (gen.empty() && hasHost()) gen = m_host->storeGeneration();
         command.storeGeneration = gen;
         command.envelope.storeGeneration = gen;
     }
     const auto request = ++m_nextRequest;
     if (!hasHost()) {
-        const quint64 cmdId = command.envelope.commandId != 0 ? command.envelope.commandId : request;
+        const std::uint64_t cmdId = command.envelope.commandId != 0 ? command.envelope.commandId : request;
         return {CommandAdmission::Status::Refused, request, cmdId, 0, 0, command.envelope.actorId, {},
                 {"runtime_gone", "Runtime is unavailable"}, false};
     }
@@ -489,20 +501,20 @@ Async::RequestId CoreClient::post(CoreCommand command)
         if (command.userInitiated) playbackIntentChanged();
         break;
     case Kind::PlayTracksNext:
-        if (m_snapshot.queue.currentIndex < 0 && !command.tracks.isEmpty()) playbackIntentChanged();
+        if (m_snapshot.queue.currentIndex < 0 && !command.tracks.empty()) playbackIntentChanged();
         break;
     default:
         break;
     }
-    if (command.envelope.actorId.isEmpty()) {
+    if (command.envelope.actorId.empty()) {
         command.envelope.actorId = m_actorId;
     }
     if (!command.envelope.accessTier.has_value()) {
         command.envelope.accessTier = m_accessTier;
     }
-    if (m_autoStampGeneration && command.storeGeneration.isEmpty() && command.envelope.storeGeneration.isEmpty()) {
-        QString gen = m_environment.storeGeneration;
-        if (gen.isEmpty() && hasHost()) gen = m_host->storeGeneration();
+    if (m_autoStampGeneration && command.storeGeneration.empty() && command.envelope.storeGeneration.empty()) {
+        std::string gen = m_environment.storeGeneration;
+        if (gen.empty() && hasHost()) gen = m_host->storeGeneration();
         command.storeGeneration = gen;
         command.envelope.storeGeneration = gen;
     }
@@ -540,7 +552,7 @@ Async::RequestId CoreClient::barrier(muzaiten::native::AliveToken context, std::
     return query(std::move(context), [](AppCore &) { return muzaiten::native::Json::object(); },
                  [done = std::move(done)](Async::Result<muzaiten::native::Json>) { if (done) done(); });
 }
-void CoreClient::sendCatalogue(QString route, quint64 serial, std::function<void(ExtensionHost &)> work)
+void CoreClient::sendCatalogue(std::string route, std::uint64_t serial, std::function<void(ExtensionHost &)> work)
 {
     queryValue(m_alive.token(), [work = std::move(work)](AppCore &core) {
         auto *host = core.extensionHost();
@@ -615,11 +627,11 @@ void CoreClient::exportPortable(muzaiten::native::AliveToken context, muzaiten::
 }
 
 void CoreClient::editGenreSettings(muzaiten::native::AliveToken context, muzaiten::domain::GenreSettingsEdit edit,
-    std::function<void(QString)> done)
+    std::function<void(std::string)> done)
 {
     const auto interest = !context.isEmpty() ? std::move(context) : m_alive.token();
     auto *loop = m_loop;
-    const auto finish = [loop, interest, done = std::move(done)](QString error) {
+    const auto finish = [loop, interest, done = std::move(done)](std::string error) {
         if (!interest.alive()) return;
         muzaiten::native::postGuarded(*loop, interest, [done, error = std::move(error)] {
             if (done) done(error);
@@ -627,11 +639,11 @@ void CoreClient::editGenreSettings(muzaiten::native::AliveToken context, muzaite
     };
     query(interest, [edit = std::move(edit), finish](AppCore &core) mutable {
         core.editGenreSettings(std::move(edit), core.aliveToken(), [finish](auto result) {
-            finish(result ? QString{} : QString::fromStdString(result.error().detail));
+            finish(result ? std::string{} : result.error().detail);
         });
         return muzaiten::native::Json::object();
     }, [finish](Async::Result<muzaiten::native::Json> result) {
-        if (!result.ok()) finish(QString::fromStdString(result.error.message));
+        if (!result.ok()) finish(result.error.message);
     });
 }
 
@@ -658,21 +670,21 @@ void CoreClient::beginLibraryRootsUpdate(muzaiten::native::AliveToken context, s
     });
 }
 
-void CoreClient::endLibraryRootsUpdate(std::optional<QVector<ScanRoot>> updated)
+void CoreClient::endLibraryRootsUpdate(std::optional<std::vector<ScanRoot>> updated)
 {
     post([updated = std::move(updated)](AppCore &core) mutable {
         core.endLibraryRootsUpdate(std::move(updated));
     });
 }
 
-void CoreClient::updateLibraryRoots(LibraryWriter &writer, QVector<ScanRoot> existing, QVector<ScanRoot> updated,
+void CoreClient::updateLibraryRoots(LibraryWriter &writer, std::vector<ScanRoot> existing, std::vector<ScanRoot> updated,
     bool fenceCore, muzaiten::native::AliveToken uiContext, std::function<void(Async::Result<bool>)> uiDone)
 {
     struct FenceSettlement {
         CoreClient *core = nullptr;
         muzaiten::native::AliveToken coreAlive;
         bool active = false;
-        void finish(std::optional<QVector<ScanRoot>> committed)
+        void finish(std::optional<std::vector<ScanRoot>> committed)
         {
             if (!std::exchange(active, false) || !core || !coreAlive.alive()) return;
             core->endLibraryRootsUpdate(std::move(committed));
@@ -697,18 +709,18 @@ void CoreClient::updateLibraryRoots(LibraryWriter &writer, QVector<ScanRoot> exi
             return;
         }
         writerPtr->write({}, 1, LibraryWriter::Store::Library,
-            [existing = std::move(existing), updated](LibraryWriter::Stores &stores, QString &error) {
+            [existing = std::move(existing), updated](LibraryWriter::Stores &stores, std::string &error) {
                 for (const auto &root : existing) {
                     const bool present = std::ranges::any_of(updated,
                         [&root](const auto &candidate) { return candidate.id == root.id; });
                     if (!present && !stores.library.removeScanRoot(root.id)) {
-                        error = QString::fromStdString(stores.library.lastError());
+                        error = stores.library.lastError();
                         return false;
                     }
                 }
                 for (const auto &root : updated) {
                     if (!stores.library.saveScanRoot(root)) {
-                        error = QString::fromStdString(stores.library.lastError());
+                        error = stores.library.lastError();
                         return false;
                     }
                 }
@@ -743,7 +755,7 @@ void CoreClient::updateLibraryRoots(LibraryWriter &writer, QVector<ScanRoot> exi
     });
 }
 
-void CoreClient::editContentGroupPin(muzaiten::native::AliveToken context, qint64 groupId, const QString &path,
+void CoreClient::editContentGroupPin(muzaiten::native::AliveToken context, std::int64_t groupId, const std::string &path,
     std::function<void(Async::Result<bool>)> done)
 {
     const auto interest = !context.isEmpty() ? std::move(context) : m_alive.token();
@@ -783,11 +795,11 @@ void CoreClient::editContentGroupPin(muzaiten::native::AliveToken context, qint6
 }
 
 void CoreClient::submitPlaylist(muzaiten::native::AliveToken context, muzaiten::domain::PlaylistCommand command,
-    std::function<void(QString, QStringList, QString)> done)
+    std::function<void(std::string, std::vector<std::string>, std::string)> done)
 {
     if (hasHost()) m_host->enqueuePlaylist(std::move(context), muzaiten::native::randomUuidV4(),
         std::move(command), std::move(done));
-    else if (done) done({}, {}, QStringLiteral("Runtime is unavailable"));
+    else if (done) done({}, {}, "Runtime is unavailable");
 }
 
 void CoreClient::readPair(
@@ -805,7 +817,7 @@ void CoreClient::readPair(
     }
 }
 
-void CoreClient::admitLocalFiles(muzaiten::native::AliveToken context, QStringList paths,
+void CoreClient::admitLocalFiles(muzaiten::native::AliveToken context, std::vector<std::string> paths,
     std::function<void(AppCore::LocalFileAdmissionResult)> done,
     std::shared_ptr<const std::atomic_bool> cancelled)
 {
@@ -825,7 +837,7 @@ void CoreClient::admitLocalFiles(muzaiten::native::AliveToken context, QStringLi
                 || (cancelled && cancelled->load(std::memory_order_acquire));
         };
         if (isCancelled()) {
-            finish({{}, QStringLiteral("Cancelled")});
+            finish({{}, "Cancelled"});
             return muzaiten::native::Json::object();
         }
         core.admitLocalFiles(core.aliveToken(), std::move(paths),
@@ -837,12 +849,12 @@ void CoreClient::admitLocalFiles(muzaiten::native::AliveToken context, QStringLi
     }, [finish](Async::Result<muzaiten::native::Json> result) {
         if (!result.ok()) {
             finish({{}, result.error.message.empty()
-                ? QStringLiteral("Runtime is unavailable") : QString::fromStdString(result.error.message)});
+                ? std::string("Runtime is unavailable") : result.error.message});
         }
     });
 }
 
-void CoreClient::admitExtensionTracks(muzaiten::native::AliveToken context, QVector<Track> tracks,
+void CoreClient::admitExtensionTracks(muzaiten::native::AliveToken context, std::vector<Track> tracks,
     std::function<void(AppCore::LocalFileAdmissionResult)> done,
     std::shared_ptr<const std::atomic_bool> cancelled)
 {
@@ -863,7 +875,7 @@ void CoreClient::admitExtensionTracks(muzaiten::native::AliveToken context, QVec
                 || (cancelled && cancelled->load(std::memory_order_acquire));
         };
         if (isCancelled()) {
-            finish({{}, QStringLiteral("Cancelled")});
+            finish({{}, "Cancelled"});
             return muzaiten::native::Json::object();
         }
         core.admitExtensionTracks(core.aliveToken(), std::move(tracks),
@@ -875,19 +887,19 @@ void CoreClient::admitExtensionTracks(muzaiten::native::AliveToken context, QVec
     }, [finish](Async::Result<muzaiten::native::Json> result) {
         if (!result.ok()) {
             finish({{}, result.error.message.empty()
-                ? QStringLiteral("Runtime is unavailable") : QString::fromStdString(result.error.message)});
+                ? std::string("Runtime is unavailable") : result.error.message});
         }
     });
 }
 
-void CoreClient::openCatalogue(QString route, quint64 serial, QString extension, QString destination)
+void CoreClient::openCatalogue(std::string route, std::uint64_t serial, std::string extension, std::string destination)
 {
     sendCatalogue(route, serial, [route, serial, extension = std::move(extension), destination = std::move(destination)](ExtensionHost &host) {
         host.openCatalogueRoute(route, serial, extension, destination);
     });
 }
-void CoreClient::queryCatalogue(QString route, quint64 serial, ExtensionCatalogue::Query request,
-                                const QString &accountPin)
+void CoreClient::queryCatalogue(std::string route, std::uint64_t serial, ExtensionCatalogue::Query request,
+                                const std::string &accountPin)
 {
     sendCatalogue(route, serial, [route, serial, request = std::move(request), accountPin](ExtensionHost &host) mutable {
         host.queryCatalogueRoute(route, serial, std::move(request), accountPin);
@@ -915,7 +927,7 @@ void CoreClient::admitCatalogue(muzaiten::native::AliveToken requester, Extensio
             finish(std::unexpected(CoreError{CoreErrorCode::Unopened, "Catalogue runtime is unavailable"}));
     });
 }
-void CoreClient::closeCatalogueDetail(QString route)
+void CoreClient::closeCatalogueDetail(std::string route)
 {
     post([route](AppCore &core) { if (auto *host = core.extensionHost()) host->closeCatalogueDetail(route); });
 }
@@ -931,13 +943,13 @@ void CoreClient::requestCatalogueArtwork(ExtensionArtwork::RouteRequest request)
         if (!result.ok() || !*result.value) catalogueArtworkUpdated({route, token, {}, {}});
     });
 }
-void CoreClient::requestPlaybackArtwork(QString handle, std::optional<ExtensionArtwork::CachedRendition> cached)
+void CoreClient::requestPlaybackArtwork(std::string handle, std::optional<ExtensionArtwork::CachedRendition> cached)
 {
     post([handle, cached = std::move(cached)](AppCore &core) mutable {
         core.extensionHost()->requestPlaybackArtwork(handle, std::move(cached));
     });
 }
-void CoreClient::closeCatalogue(QString route)
+void CoreClient::closeCatalogue(std::string route)
 {
     post([route](AppCore &core) { if (auto *host = core.extensionHost()) host->closeCatalogueRoute(route); });
 }
@@ -965,14 +977,14 @@ void CoreClient::submitDirectCatalogueAction(muzaiten::native::AliveToken contex
         }
     });
 }
-void CoreClient::approveExtensionUpdate(muzaiten::native::AliveToken context, QString id, QStringList optionalGrants,
-                                        std::function<void(bool, QString)> done)
+void CoreClient::approveExtensionUpdate(muzaiten::native::AliveToken context, std::string id, std::vector<std::string> optionalGrants,
+                                        std::function<void(bool, std::string)> done)
 {
     const auto interest = !context.isEmpty() ? std::move(context) : m_alive.token();
     auto *loop = m_loop;
     const auto alive = m_alive.token();
     auto settled = std::make_shared<std::atomic_bool>(false);
-    const auto finish = [loop, alive, interest, settled, done = std::move(done)](bool ok, QString err) {
+    const auto finish = [loop, alive, interest, settled, done = std::move(done)](bool ok, std::string err) {
         if (!alive.alive() || settled->exchange(true, std::memory_order_acq_rel)) return;
         muzaiten::native::postGuarded(*loop, alive, [interest, done, ok, err = std::move(err)]() mutable {
             if (interest.alive() && done) done(ok, std::move(err));
@@ -982,24 +994,24 @@ void CoreClient::approveExtensionUpdate(muzaiten::native::AliveToken context, QS
         if (auto *host = core.extensionHost())
             host->approveUpdate(id, optionalGrants, finish);
         else
-            finish(false, QStringLiteral("Extension host is unavailable."));
+            finish(false, "Extension host is unavailable.");
         return muzaiten::native::Json::object();
     }, [finish](Async::Result<muzaiten::native::Json> result) {
         if (!result.ok()) {
             finish(false, result.error.message.empty()
-                ? QStringLiteral("Runtime is unavailable.") : QString::fromStdString(result.error.message));
+                ? std::string("Runtime is unavailable.") : result.error.message);
         }
     });
 }
-void CoreClient::listExtensionAccounts(muzaiten::native::AliveToken context, QString id,
-                                       std::function<void(Async::Result<QVector<ExtensionAccountEntry>>)> done)
+void CoreClient::listExtensionAccounts(muzaiten::native::AliveToken context, std::string id,
+                                       std::function<void(Async::Result<std::vector<ExtensionAccountEntry>>)> done)
 {
     const auto interest = !context.isEmpty() ? std::move(context) : m_alive.token();
     auto *loop = m_loop;
     const auto alive = m_alive.token();
     auto settled = std::make_shared<std::atomic_bool>(false);
     const auto finish = [loop, alive, interest, settled, done = std::move(done)]
-        (Async::Result<QVector<ExtensionAccountEntry>> res) {
+        (Async::Result<std::vector<ExtensionAccountEntry>> res) {
         if (!alive.alive() || settled->exchange(true, std::memory_order_acq_rel)) return;
         muzaiten::native::postGuarded(*loop, alive, [interest, done, res = std::move(res)]() mutable {
             if (interest.alive() && done) done(std::move(res));
@@ -1017,7 +1029,7 @@ void CoreClient::listExtensionAccounts(muzaiten::native::AliveToken context, QSt
         }
     });
 }
-void CoreClient::switchExtensionAccount(muzaiten::native::AliveToken context, QString id, QString accountId, QString label, QString handle,
+void CoreClient::switchExtensionAccount(muzaiten::native::AliveToken context, std::string id, std::string accountId, std::string label, std::string handle,
                                         std::function<void(Async::Result<muzaiten::native::Json>)> done)
 {
     const auto interest = !context.isEmpty() ? std::move(context) : m_alive.token();
@@ -1055,8 +1067,8 @@ void CoreClient::acceptSnapshot(PlayerSnapshot snapshot)
     if (old.queue.resetSerial != current.queue.resetSerial) m_player->queueReset();
     else if (old.queue.revision != current.queue.revision) m_player->queueChanged();
     else if (old.queue.contentRevision != current.queue.contentRevision) {
-        QVector<int> rows; rows.reserve(current.queue.tracks.size());
-        for (qsizetype i = 0; i < current.queue.tracks.size(); ++i) rows.append(static_cast<int>(i));
+        std::vector<int> rows; rows.reserve(current.queue.tracks.size());
+        for (std::size_t i = 0; i < current.queue.tracks.size(); ++i) rows.push_back(static_cast<int>(i));
         m_player->queueTracksChanged(rows);
     }
     if (old.currentIndexSerial != current.currentIndexSerial)
@@ -1092,7 +1104,7 @@ void CoreClient::acceptSnapshot(PlayerSnapshot snapshot)
     if (old.technicalInfo != current.technicalInfo) m_backend->technicalInfoChanged(current.technicalInfo);
     if (!(old.output == current.output)) m_backend->outputStatusChanged();
     if (old.takeoverRequestId != current.takeoverRequestId && current.pendingDsdTakeover)
-        m_player->dsdTakeoverRequested(current.pendingDsdTakeover->track, QString::fromStdString(current.pendingDsdTakeover->device));
+        m_player->dsdTakeoverRequested(current.pendingDsdTakeover->track, current.pendingDsdTakeover->device);
     if (old.playbackArtwork != current.playbackArtwork) playbackArtworkChanged();
     snapshotChanged(current);
 }
@@ -1105,75 +1117,76 @@ ScrobbleDestinationSet CoreClient::scrobbleDestinations() const
     });
 }
 
-QString CoreClient::retainedLastFmApplicationSetting(const QString &key) const
+std::string CoreClient::retainedLastFmApplicationSetting(const std::string &key) const
 {
-    const bool isApiKey = (key == QLatin1String("lastfm.apiKey"));
-    const bool isSecret = (key == QLatin1String("lastfm.sharedSecret"));
+    const bool isApiKey = (key == "lastfm.apiKey");
+    const bool isSecret = (key == "lastfm.sharedSecret");
     if (!isApiKey && !isSecret) return {};
     if (m_environment.scrobbleDelivery.legacyBridge && m_environment.selectedHistory) {
-        return isApiKey ? m_environment.retainedLastFmApplication.apiKey.trimmed()
-                        : m_environment.retainedLastFmApplication.sharedSecret.trimmed();
+        return muzaiten::native::trimUnicode(isApiKey
+            ? m_environment.retainedLastFmApplication.apiKey
+            : m_environment.retainedLastFmApplication.sharedSecret);
     }
     if (m_environment.scrobbleSettings && m_environment.librarySettings
         && m_environment.scrobbleSettings != m_environment.librarySettings) {
-        return QString::fromStdString(m_environment.librarySettings->setting(key.toStdString())).trimmed();
+        return muzaiten::native::trimUnicode(m_environment.librarySettings->setting(key));
     }
     return {};
 }
 
-CoreClient::LastFmApplicationFallback CoreClient::lastFmApplicationFallback(const QString &key) const
+CoreClient::LastFmApplicationFallback CoreClient::lastFmApplicationFallback(const std::string &key) const
 {
-    const bool isApiKey = (key == QLatin1String("lastfm.apiKey"));
-    const bool isSecret = (key == QLatin1String("lastfm.sharedSecret"));
+    const bool isApiKey = (key == "lastfm.apiKey");
+    const bool isSecret = (key == "lastfm.sharedSecret");
     if (!isApiKey && !isSecret) return LastFmApplicationFallback::None;
-    if (!retainedLastFmApplicationSetting(key).isEmpty()) {
+    if (!retainedLastFmApplicationSetting(key).empty()) {
         return LastFmApplicationFallback::RetainedProfile;
     }
     const char *envVar = isApiKey ? "LASTFM_API_KEY" : "LASTFM_SHARED_SECRET";
-    if (!QString::fromLocal8Bit(qgetenv(envVar)).trimmed().isEmpty()) {
+    if (!envTrimmed(envVar).empty()) {
         return LastFmApplicationFallback::Environment;
     }
     const std::string buildDefault = isApiKey ? LastFmCredentials::defaultApiKey()
                                               : LastFmCredentials::defaultSharedSecret();
-    if (!QString::fromStdString(buildDefault).trimmed().isEmpty()) {
+    if (!muzaiten::native::trimUnicode(buildDefault).empty()) {
         return LastFmApplicationFallback::BuiltInDefault;
     }
     return LastFmApplicationFallback::None;
 }
 
-QString CoreClient::scrobbleApplicationSetting(const QString &key) const
+std::string CoreClient::scrobbleApplicationSetting(const std::string &key) const
 {
-    if (key != QLatin1String("lastfm.apiKey") && key != QLatin1String("lastfm.sharedSecret")) {
+    if (key != "lastfm.apiKey" && key != "lastfm.sharedSecret") {
         return {};
     }
     const auto operational = m_environment.scrobbleSettings ? m_environment.scrobbleSettings : m_environment.librarySettings;
-    const QString configured = operational ? QString::fromStdString(operational->setting(key.toStdString())) : QString();
-    if (!configured.isEmpty()) return configured;
+    const std::string configured = operational ? operational->setting(key) : std::string();
+    if (!configured.empty()) return configured;
     return retainedLastFmApplicationSetting(key);
 }
 
-QPair<QString, QString> CoreClient::lastFmApplicationCredentials() const
+std::pair<std::string, std::string> CoreClient::lastFmApplicationCredentials() const
 {
-    QString key = scrobbleApplicationSetting(QStringLiteral("lastfm.apiKey")).trimmed();
-    if (key.isEmpty()) key = QString::fromLocal8Bit(qgetenv("LASTFM_API_KEY")).trimmed();
-    if (key.isEmpty()) key = QString::fromStdString(LastFmCredentials::defaultApiKey()).trimmed();
-    QString secret = scrobbleApplicationSetting(QStringLiteral("lastfm.sharedSecret")).trimmed();
-    if (secret.isEmpty()) secret = QString::fromLocal8Bit(qgetenv("LASTFM_SHARED_SECRET")).trimmed();
-    if (secret.isEmpty()) secret = QString::fromStdString(LastFmCredentials::defaultSharedSecret()).trimmed();
+    std::string key = muzaiten::native::trimUnicode(scrobbleApplicationSetting("lastfm.apiKey"));
+    if (key.empty()) key = envTrimmed("LASTFM_API_KEY");
+    if (key.empty()) key = muzaiten::native::trimUnicode(LastFmCredentials::defaultApiKey());
+    std::string secret = muzaiten::native::trimUnicode(scrobbleApplicationSetting("lastfm.sharedSecret"));
+    if (secret.empty()) secret = envTrimmed("LASTFM_SHARED_SECRET");
+    if (secret.empty()) secret = muzaiten::native::trimUnicode(LastFmCredentials::defaultSharedSecret());
     return {key, secret};
 }
 
-void CoreClient::removeScrobbleDestination(const QString &id, LibraryWriter &writer)
+void CoreClient::removeScrobbleDestination(const std::string &id, LibraryWriter &writer)
 {
     using Stage = ScrobbleRemovalStatus::Stage;
-    if (!ScrobbleDestinationConfig::isCustomId(id.toStdString())) return;
-    const auto pending = m_scrobbleRemovals.constFind(id);
-    if (pending != m_scrobbleRemovals.cend() && pending->stage == Stage::Removing) return;
+    if (!ScrobbleDestinationConfig::isCustomId(id)) return;
+    const auto pending = m_scrobbleRemovals.find(id);
+    if (pending != m_scrobbleRemovals.end() && pending->second.stage == Stage::Removing) return;
     acceptScrobbleRemoval(id, {Stage::Removing});
     // Drain accepted History-tab writes before the runtime deletes delivery rows.
     const auto store = writer.usesSelectedHistory() ? LibraryWriter::Store::ScrobbleDelivery : LibraryWriter::Store::History;
     writer.write(m_alive.token(), 0, store,
-        [](LibraryWriter::Stores &, QString &) { return true; },
+        [](LibraryWriter::Stores &, std::string &) { return true; },
         [this, id](Async::Result<bool> barrier) {
             if (!barrier.ok()) {
                 acceptScrobbleRemoval(id, {Stage::HistoryQueueFailed});
@@ -1183,9 +1196,9 @@ void CoreClient::removeScrobbleDestination(const QString &id, LibraryWriter &wri
         });
 }
 
-void CoreClient::acceptScrobbleRemoval(const QString &id, ScrobbleRemovalStatus status)
+void CoreClient::acceptScrobbleRemoval(const std::string &id, ScrobbleRemovalStatus status)
 {
-    if (status.stage == ScrobbleRemovalStatus::Stage::Removed) m_scrobbleRemovals.remove(id);
-    else m_scrobbleRemovals.insert(id, status);
+    if (status.stage == ScrobbleRemovalStatus::Stage::Removed) m_scrobbleRemovals.erase(id);
+    else m_scrobbleRemovals.insert_or_assign(id, status);
     scrobbleRemovalChanged(id, status);
 }

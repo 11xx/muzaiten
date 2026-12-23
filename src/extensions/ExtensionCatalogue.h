@@ -1,11 +1,17 @@
 #pragma once
 
 #include "extensions/ExtensionTypes.h"
+
+#include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <optional>
+#include <string>
 #include <variant>
+#include <vector>
 
 namespace ExtensionCatalogue {
-inline const QString capability = QStringLiteral("catalogue");
+inline const std::string capability = "catalogue";
 
 // These values are part of the private Core observation coordinate.
 enum class SubjectKind { Track = 0, Recording = 1, Release = 2, ReleaseGroup = 3,
@@ -17,74 +23,74 @@ struct Null {};
 template<typename T> using Fact = std::variant<Absent, Null, PrivacyClass, T>;
 struct Credit {
     std::optional<Source> artist;
-    QString name;
-    std::optional<QString> join;
+    std::string name;
+    std::optional<std::string> join;
 };
 struct Role {
-    std::optional<QString> role, text;
+    std::optional<std::string> role, text;
 };
 struct Contributor {
-    QString name;
+    std::string name;
     std::optional<Source> artist;
-    QVector<Role> roles;
+    std::vector<Role> roles;
 };
 struct ReplayGain {
-    QString gainDb, peak;
+    std::string gainDb, peak;
 };
 struct Alternate {
     enum class Kind { Alias, Sort, Transliteration };
-    QString text;
+    std::string text;
     Kind kind = Kind::Alias;
-    std::optional<QString> locale, script;
+    std::optional<std::string> locale, script;
 };
 struct Fields {
-    Fact<QString> name, title, released, originalReleased, version, copyright, country, language, script, mediumFormat;
-    Fact<quint64> durationMs;
+    Fact<std::string> name, title, released, originalReleased, version, copyright, country, language, script, mediumFormat;
+    Fact<std::uint64_t> durationMs;
     Fact<bool> explicitContent;
-    Fact<QVector<Credit>> credits;
-    Fact<QVector<Contributor>> contributors;
-    Fact<QVector<QString>> labels, genres, identifiers, catalogueNumbers, releaseTypes;
+    Fact<std::vector<Credit>> credits;
+    Fact<std::vector<Contributor>> contributors;
+    Fact<std::vector<std::string>> labels, genres, identifiers, catalogueNumbers, releaseTypes;
     Fact<ReplayGain> replayGain;
-    Fact<QVector<Alternate>> alternates;
+    Fact<std::vector<Alternate>> alternates;
 };
 
 struct Rendition {
-    std::optional<QString> codec;
-    std::optional<quint64> bitDepth, sampleRateHz, channels, bitrateKbps;
+    std::optional<std::string> codec;
+    std::optional<std::uint64_t> bitDepth, sampleRateHz, channels, bitrateKbps;
 };
 struct Artwork {
-    QString ref;
-    std::optional<QByteArray> sha256;
+    std::string ref;
+    std::optional<std::vector<std::uint8_t>> sha256;
     std::optional<int> width, height;
-    QString handle;
+    std::string handle;
     bool provisional = false;
     bool operator==(const Artwork &) const = default;
 };
 struct ReleaseSummary {
-    QString title;
+    std::string title;
     std::optional<Reference> ref;
     bool operator==(const ReleaseSummary &) const = default;
 };
 struct Listing {
     Source source;
     Playability playable = Playability::Unknown;
-    Fact<QString> form;
-    Fact<QVector<Rendition>> quality;
-    QVector<QString> identifiers;
+    Fact<std::string> form;
+    Fact<std::vector<Rendition>> quality;
+    std::vector<std::string> identifiers;
 };
 struct Item {
     Source source;
     SubjectKind kind = SubjectKind::Track;
     Fields fields;
-    Fact<QString> supplier;
+    Fact<std::string> supplier;
     std::optional<Listing> listing;
     std::optional<Artwork> artwork;
     std::optional<ReleaseSummary> release;
     std::optional<int> trackNumber;
     std::optional<int> discNumber;
-    QString likeStatus;
-    QString occurrenceKey;
-    std::optional<qint64> addedAtMs;
+    std::string likeStatus;
+    std::string occurrenceKey;
+    std::optional<std::int64_t> addedAtMs;
     std::optional<bool> editable;
 
     [[nodiscard]] bool isTrackLike() const
@@ -106,28 +112,28 @@ struct Item {
             && !listing->source.ref.key.empty()
             && listing->playable != Playability::Unplayable;
     }
-    [[nodiscard]] QString deliveringKey() const
+    [[nodiscard]] std::string deliveringKey() const
     {
-        return listing ? QString::fromStdString(listing->source.ref.key) : QString{};
+        return listing ? listing->source.ref.key : std::string{};
     }
 };
 
 // Sources and descriptors in the result are scoped to this live account.
 struct Session {
-    QString extension;
-    QByteArray fingerprint;
-    quint64 processGeneration = 0;
+    std::string extension;
+    std::string fingerprint;
+    std::uint64_t processGeneration = 0;
     ExtensionConnectionRef connection;
     bool operator==(const Session &) const = default;
 };
-using Cursor = QString;
+using Cursor = std::string;
 struct Browse {
-    QString destination;
+    std::string destination;
     Cursor cursor;
     bool operator==(const Browse &) const = default;
 };
 struct Search {
-    QString query;
+    std::string query;
     Cursor cursor;
     bool operator==(const Search &) const = default;
 };
@@ -145,58 +151,58 @@ struct Component {
     enum class Kind { Group, Heading, Header, Text, List, Grid, Action };
     enum class Action { OpenDestination, Search, Enqueue, PlayNext, PlayNow, Rate, Prefer, Invoke, Unavailable };
     Kind kind = Kind::Text;
-    QString text, target;
+    std::string text, target;
     Action action = Action::Unavailable;
-    QVector<int> rows;
-    QVector<Component> children;
-    QString subtitle;
+    std::vector<int> rows;
+    std::vector<Component> children;
+    std::string subtitle;
     struct HeaderSubject { int row; bool cover; };
     std::optional<HeaderSubject> subject;
     int actionIndex = 0;
     int actionRow = -1;
     int rating = -1;
-    QString preference;
+    std::string preference;
 };
 struct Presentation {
     enum class Mode { Flat, Layout, Fallback };
     Mode mode = Mode::Flat;
-    QVector<Component> components;
+    std::vector<Component> components;
 };
 struct Page {
-    QVector<Item> items;
+    std::vector<Item> items;
     Cursor next;
     std::optional<int> totalCount;
 };
 struct Result {
     Session session;
     std::variant<Page, Item> content;
-    qsizetype retainedBytes = 0;
+    std::size_t retainedBytes = 0;
     Presentation presentation;
-    QVector<Item> detailItems;
+    std::vector<Item> detailItems;
     Cursor detailNext;
     std::optional<int> detailTotalCount;
     bool detailDynamic = false;
-    QString collectionKind = QStringLiteral("unknown");
-    QString ordering;
+    std::string collectionKind = "unknown";
+    std::string ordering;
 };
 using Reply = std::function<void(Async::Result<Result>)>;
 
 struct DirectActionListing {
     Source source;
-    QVector<QString> identifiers;
+    std::vector<std::string> identifiers;
     bool operator==(const DirectActionListing &) const = default;
 };
 
 struct DirectActionItem {
     Reference subject;
-    std::optional<qsizetype> row; // Page item index when !detail; detailItems index when detail (absent for detail root).
+    std::optional<std::size_t> row; // Page item index when !detail; detailItems index when detail (absent for detail root).
     std::optional<DirectActionListing> listing = {}; // Expected delivering listing identity when verifyListing is set.
     bool verifyListing = false;
-    QString occurrenceKey;
-    std::optional<qint64> addedAtMs;
+    std::string occurrenceKey;
+    std::optional<std::int64_t> addedAtMs;
     bool operator==(const DirectActionItem &) const = default;
 
-    [[nodiscard]] static DirectActionItem fromItem(const Item &item, std::optional<qsizetype> row)
+    [[nodiscard]] static DirectActionItem fromItem(const Item &item, std::optional<std::size_t> row)
     {
         DirectActionItem entry;
         entry.subject = item.source.ref;
@@ -212,33 +218,33 @@ struct DirectActionItem {
 };
 
 struct DirectActionSelection {
-    QString route;
-    quint64 serial = 0;
+    std::string route;
+    std::uint64_t serial = 0;
     bool detail = false;
     Session session;
-    QVector<DirectActionItem> items;
-    QString action; // "play_now", "play_next", "enqueue", or manifest catalogue action id
-    quint64 revision = 0;
+    std::vector<DirectActionItem> items;
+    std::string action; // "play_now", "play_next", "enqueue", or manifest catalogue action id
+    std::uint64_t revision = 0;
     int startIndex = 0;
-    QString continuationDestination;
+    std::string continuationDestination;
     std::optional<Reference> continuationDetailRef;
     SubjectKind continuationDetailKind = SubjectKind::Playlist;
     Cursor continuationNext;
     int continuationLimit = 50;
     bool continuationDynamic = false;
-    QString collectionKind = QStringLiteral("unknown");
-    QString ordering;
-    QString continuationSearch;
+    std::string collectionKind = "unknown";
+    std::string ordering;
+    std::string continuationSearch;
 };
 
 struct ActionSelection {
-    QString route;
-    quint64 serial;
+    std::string route;
+    std::uint64_t serial;
     bool detail;
     Session session;
     int index;
     Reference subject;
-    quint64 revision;
+    std::uint64_t revision;
 };
 
 struct CheckedAction {
@@ -250,10 +256,10 @@ using ActionReply = std::function<void(muzaiten::native::Json)>;
 
 // A serial of zero invalidates the whole route, including results already shown.
 struct Update {
-    QString route;
-    quint64 serial = 0;
+    std::string route;
+    std::uint64_t serial = 0;
     Async::Result<Result> reply;
     // The reply contains a page delta. Absolute selections use this checked prefix.
     std::optional<Result> accumulated = {};
 };
-}
+} // namespace ExtensionCatalogue

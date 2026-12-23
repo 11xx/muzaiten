@@ -1,5 +1,6 @@
 #pragma once
 
-#include <QStringList>
+#include <string>
+#include <vector>
 
-int runLegacyBridge(QStringList arguments, bool json);
+int runLegacyBridge(std::vector<std::string> arguments, bool json);

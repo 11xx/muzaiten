@@ -1,25 +1,25 @@
 #include "extensions/ExtensionActivationCheck.h"
 
-#include "runtime/JsonQt.h"
 #include "native/EventLoop.h"
 #include "native/Fs.h"
+#include "native/Json.h"
 #include "native/Process.h"
 #include "native/Utf8.h"
-
-#include <QSet>
 
 #include <atomic>
 #include <charconv>
 #include <condition_variable>
+#include <cstdlib>
 #include <filesystem>
 #include <future>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 
-#ifdef Q_OS_UNIX
+#ifdef __unix__
 #include <csignal>
 #include <pthread.h>
 #include <sys/stat.h>
@@ -27,9 +27,8 @@
 #endif
 
 namespace {
-using namespace Qt::StringLiterals;
 
-constexpr qsizetype maxStdoutBytes = 64 * 1024;
+constexpr std::size_t maxStdoutBytes = 64 * 1024;
 
 class CheckProcessLoop final {
 public:
@@ -141,47 +140,44 @@ private:
     bool m_stopped = false;
 };
 
-bool isAllowedDeferredReason(const QString &reason)
+bool isAllowedDeferredReason(std::string_view reason)
 {
-    static const QSet<QString> allowed{
-        u"offline"_s,
-        u"upstream_unavailable"_s,
-        u"player_js_missing"_s,
-        u"http_timeout"_s,
+    static const std::unordered_set<std::string_view> allowed{
+        "offline",
+        "upstream_unavailable",
+        "player_js_missing",
+        "http_timeout",
     };
     return allowed.contains(reason);
 }
 
-bool isValidReasonToken(QStringView s) noexcept
+bool isValidReasonToken(std::string_view s) noexcept
 {
-    if (s.isEmpty() || s.size() > 64) return false;
-    for (const QChar c : s) {
-        const char16_t u = c.unicode();
-        const bool ok = (u >= u'a' && u <= u'z') || (u >= u'0' && u <= u'9') || u == u'_';
+    if (s.empty() || s.size() > 64) return false;
+    for (const char c : s) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
         if (!ok) return false;
     }
     return true;
 }
 
-bool isValidRevisionToken(QStringView s) noexcept
+bool isValidRevisionToken(std::string_view s) noexcept
 {
-    if (s.isEmpty() || s.size() > 64) return false;
-    for (const QChar c : s) {
-        const char16_t u = c.unicode();
-        const bool ok = (u >= u'A' && u <= u'Z') || (u >= u'a' && u <= u'z')
-            || (u >= u'0' && u <= u'9') || u == u'.' || u == u'_' || u == u'-';
+    if (s.empty() || s.size() > 64) return false;
+    for (const char c : s) {
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
         if (!ok) return false;
     }
     return true;
 }
 
 #ifdef MUZAITEN_RELEASE_FIXTURES
-bool isValidLoopbackBaseUrl(const QString &raw) noexcept
+bool isValidLoopbackBaseUrl(std::string_view raw) noexcept
 {
-    const std::string utf8 = raw.toStdString();
     constexpr std::string_view kPrefix = "http://127.0.0.1:";
-    if (!std::string_view(utf8).starts_with(kPrefix)) return false;
-    const std::string_view portPart = std::string_view(utf8).substr(kPrefix.size());
+    if (!raw.starts_with(kPrefix)) return false;
+    const std::string_view portPart = raw.substr(kPrefix.size());
     if (portPart.empty() || portPart.size() > 5) return false;
     for (const char ch : portPart) {
         if (ch < '0' || ch > '9') return false;
@@ -194,8 +190,8 @@ bool isValidLoopbackBaseUrl(const QString &raw) noexcept
 
 ExtensionActivationCheckResult protocolFailure(int exitCode)
 {
-    return {ExtensionActivationCheckResult::Outcome::Failed, u"protocol_error"_s,
-            u"self_check_protocol_error"_s, {}, exitCode};
+    return {ExtensionActivationCheckResult::Outcome::Failed, "protocol_error",
+            "self_check_protocol_error", {}, exitCode};
 }
 
 bool makePrivateDirectory(const std::filesystem::path &path)
@@ -205,7 +201,7 @@ bool makePrivateDirectory(const std::filesystem::path &path)
 
 void killPgidNow(pid_t pgid) noexcept
 {
-#ifdef Q_OS_UNIX
+#ifdef __unix__
     if (pgid > 0 && pgid != ::getpid() && pgid != ::getpgrp()) {
         ::kill(-pgid, SIGKILL);
     }
@@ -241,23 +237,21 @@ ExtensionActivationCheckRunner::~ExtensionActivationCheckRunner()
 }
 
 ExtensionActivationCheckResult ExtensionActivationCheckRunner::parseOutput(
-    int exitCode, ExitStatus exitStatus, QByteArrayView stdoutBytes)
+    int exitCode, ExitStatus exitStatus, std::string_view stdoutBytes)
 {
     if (exitStatus != ExitStatus::Normal) {
-        return {ExtensionActivationCheckResult::Outcome::Failed, u"crashed"_s,
-                u"self_check_crashed"_s, {}, exitCode};
+        return {ExtensionActivationCheckResult::Outcome::Failed, "crashed",
+                "self_check_crashed", {}, exitCode};
     }
-    if (stdoutBytes.isEmpty() || stdoutBytes.size() > maxStdoutBytes)
+    if (stdoutBytes.empty() || stdoutBytes.size() > maxStdoutBytes)
         return protocolFailure(exitCode);
 
-    if (!muzaiten::native::isValidUtf8(
-            std::string_view(stdoutBytes.data(), static_cast<size_t>(stdoutBytes.size())))) {
+    if (!muzaiten::native::isValidUtf8(stdoutBytes)) {
         return protocolFailure(exitCode);
     }
 
     using muzaiten::native::Json;
-    namespace jsonqt = muzaiten::jsonqt;
-    const auto parsed = jsonqt::parseJsonObject(stdoutBytes);
+    const auto parsed = muzaiten::native::parseJsonObject(stdoutBytes);
     if (!parsed)
         return protocolFailure(exitCode);
 
@@ -271,33 +265,33 @@ ExtensionActivationCheckResult ExtensionActivationCheckRunner::parseOutput(
     if (statusVal == nullptr || !statusVal->is_string() || reasonVal == nullptr || !reasonVal->is_string())
         return protocolFailure(exitCode);
 
-    const QString status = jsonqt::qstrVal(*statusVal);
-    const QString reason = jsonqt::qstrVal(*reasonVal);
+    const std::string &status = statusVal->get_ref<const std::string &>();
+    const std::string &reason = reasonVal->get_ref<const std::string &>();
     if (!isValidReasonToken(reason))
         return protocolFailure(exitCode);
 
-    QString playerRevision;
+    std::string playerRevision;
     if (const Json *revisionVal = muzaiten::native::findField(obj, "player_revision");
         revisionVal != nullptr && revisionVal->is_string()) {
-        const QString rev = jsonqt::qstrVal(*revisionVal);
+        const std::string &rev = revisionVal->get_ref<const std::string &>();
         if (isValidRevisionToken(rev)) playerRevision = rev;
     }
 
     if (exitCode == 0) {
-        if (status != u"ok"_s) return protocolFailure(exitCode);
+        if (status != "ok") return protocolFailure(exitCode);
         return {ExtensionActivationCheckResult::Outcome::Passed, reason, {}, playerRevision, exitCode};
     }
     if (exitCode == 75) {
-        if (status != u"deferred"_s || !isAllowedDeferredReason(reason))
+        if (status != "deferred" || !isAllowedDeferredReason(reason))
             return protocolFailure(exitCode);
         return {ExtensionActivationCheckResult::Outcome::Deferred, reason, {}, playerRevision, exitCode};
     }
-    if (status != u"failed"_s) return protocolFailure(exitCode);
+    if (status != "failed") return protocolFailure(exitCode);
     return {ExtensionActivationCheckResult::Outcome::Failed, reason,
-            u"self_check_"_s + reason, playerRevision, exitCode};
+            "self_check_" + reason, playerRevision, exitCode};
 }
 
-void ExtensionActivationCheckRunner::start(const QString &executable, const ExtensionActivationCheck &check,
+void ExtensionActivationCheckRunner::start(const std::string &executable, const ExtensionActivationCheck &check,
                                            int timeoutOverrideMs,
                                            std::function<void(ExtensionActivationCheckResult)> done)
 {
@@ -309,9 +303,9 @@ void ExtensionActivationCheckRunner::start(const QString &executable, const Exte
     m_stdoutOverflow = false;
     m_canceled = false;
 
-    if (!check.declared || executable.isEmpty()) {
-        complete({ExtensionActivationCheckResult::Outcome::Failed, u"launch_failed"_s,
-                  u"self_check_launch_failed"_s, {}, -1});
+    if (!check.declared || executable.empty()) {
+        complete({ExtensionActivationCheckResult::Outcome::Failed, "launch_failed",
+                  "self_check_launch_failed", {}, -1});
         return;
     }
 
@@ -321,8 +315,8 @@ void ExtensionActivationCheckRunner::start(const QString &executable, const Exte
         ? std::nullopt
         : muzaiten::native::ScopedTempDir::create(tmpRoot, "muzaiten-ext-check-");
     if (!scopedTmp || !scopedTmp->isValid()) {
-        complete({ExtensionActivationCheckResult::Outcome::Failed, u"launch_failed"_s,
-                  u"self_check_launch_failed"_s, {}, -1});
+        complete({ExtensionActivationCheckResult::Outcome::Failed, "launch_failed",
+                  "self_check_launch_failed", {}, -1});
         return;
     }
     m_tempDir = std::make_unique<muzaiten::native::ScopedTempDir>(std::move(*scopedTmp));
@@ -336,17 +330,14 @@ void ExtensionActivationCheckRunner::start(const QString &executable, const Exte
     if (!makePrivateDirectory(root) || !makePrivateDirectory(homeDir) || !makePrivateDirectory(dataDir)
         || !makePrivateDirectory(stateDir) || !makePrivateDirectory(cacheDir) || !makePrivateDirectory(tmpDir)) {
         m_tempDir.reset();
-        complete({ExtensionActivationCheckResult::Outcome::Failed, u"launch_failed"_s,
-                  u"self_check_launch_failed"_s, {}, -1});
+        complete({ExtensionActivationCheckResult::Outcome::Failed, "launch_failed",
+                  "self_check_launch_failed", {}, -1});
         return;
     }
 
     muzaiten::native::ProcessSpec spec;
-    spec.executable = executable.toStdString();
-    spec.args.reserve(static_cast<size_t>(check.arguments.size()));
-    for (const QString &arg : check.arguments) {
-        spec.args.push_back(arg.toStdString());
-    }
+    spec.executable = executable;
+    spec.args = check.arguments;
     spec.workingDirectory = dataDir;
     spec.inheritEnvironment = false;
     spec.newProcessGroup = true;
@@ -367,15 +358,17 @@ void ExtensionActivationCheckRunner::start(const QString &executable, const Exte
         {"MUZAITEN_EXTENSION_CACHE_DIR", cacheDir.string()},
     };
 #ifdef MUZAITEN_RELEASE_FIXTURES
-    const QString fixtureBaseUrl = qEnvironmentVariable("MUZAITEN_FIXTURE_SELF_CHECK_BASE_URL");
-    if (isValidLoopbackBaseUrl(fixtureBaseUrl)) {
-        spec.env.emplace_back("MUZAITEN_FIXTURE_SELF_CHECK_BASE_URL", fixtureBaseUrl.toStdString());
+    if (const char *rawBaseUrl = std::getenv("MUZAITEN_FIXTURE_SELF_CHECK_BASE_URL")) {
+        const std::string_view fixtureBaseUrl(rawBaseUrl);
+        if (isValidLoopbackBaseUrl(fixtureBaseUrl)) {
+            spec.env.emplace_back("MUZAITEN_FIXTURE_SELF_CHECK_BASE_URL", std::string(fixtureBaseUrl));
+        }
     }
 #endif
 
     auto state = std::make_shared<RunState>();
     m_runState = state;
-    const quint64 gen = ++m_runGeneration;
+    const std::uint64_t gen = ++m_runGeneration;
     m_running = true;
 
     const int effectiveTimeoutMs = timeoutOverrideMs > 0 ? timeoutOverrideMs : check.timeoutMs;
@@ -390,7 +383,7 @@ void ExtensionActivationCheckRunner::start(const QString &executable, const Exte
         muzaiten::native::AsyncProcess::Callbacks callbacks;
         callbacks.onStdout = [this, ownerLoop, alive, state, gen](std::span<const uint8_t> data) {
             if (state->cancelled.load(std::memory_order_acquire) || data.empty()) return;
-            QByteArray chunk(reinterpret_cast<const char *>(data.data()), static_cast<qsizetype>(data.size()));
+            std::string chunk(reinterpret_cast<const char *>(data.data()), data.size());
             if (!alive.alive()) return;
             muzaiten::native::postGuarded(*ownerLoop, alive, [this, gen, chunk = std::move(chunk)]() {
                 if (m_runGeneration != gen || !m_running) return;
@@ -418,12 +411,12 @@ void ExtensionActivationCheckRunner::start(const QString &executable, const Exte
                 if (m_runGeneration != gen || !m_running) return;
                 m_processGroupId = 0;
                 if (m_canceled) {
-                    complete({ExtensionActivationCheckResult::Outcome::Canceled, u"canceled"_s, {}, {}, exitCode});
+                    complete({ExtensionActivationCheckResult::Outcome::Canceled, "canceled", {}, {}, exitCode});
                     return;
                 }
                 if (m_timedOut) {
-                    complete({ExtensionActivationCheckResult::Outcome::Failed, u"timeout"_s,
-                              u"self_check_timeout"_s, {}, exitCode});
+                    complete({ExtensionActivationCheckResult::Outcome::Failed, "timeout",
+                              "self_check_timeout", {}, exitCode});
                     return;
                 }
                 if (m_stdoutOverflow) {
@@ -440,8 +433,8 @@ void ExtensionActivationCheckRunner::start(const QString &executable, const Exte
             if (!alive.alive()) return;
             muzaiten::native::postGuarded(*ownerLoop, alive, [this, gen]() {
                 if (m_runGeneration != gen || !m_running) return;
-                complete({ExtensionActivationCheckResult::Outcome::Failed, u"launch_failed"_s,
-                          u"self_check_launch_failed"_s, {}, -1});
+                complete({ExtensionActivationCheckResult::Outcome::Failed, "launch_failed",
+                          "self_check_launch_failed", {}, -1});
             });
             return;
         }
@@ -457,7 +450,7 @@ void ExtensionActivationCheckRunner::start(const QString &executable, const Exte
         if (!alive.alive()) return;
         muzaiten::native::postGuarded(*ownerLoop, alive, [this, gen, pid]() {
             if (m_runGeneration == gen && m_running && pid > 0) {
-                m_processGroupId = static_cast<qint64>(pid);
+                m_processGroupId = static_cast<std::int64_t>(pid);
             }
         });
     });
@@ -507,7 +500,7 @@ void ExtensionActivationCheckRunner::cancel()
     m_tempDir.reset();
     auto done = std::exchange(m_done, {});
     if (wasRunning && done) {
-        done({ExtensionActivationCheckResult::Outcome::Canceled, u"canceled"_s, {}, {}, -1});
+        done({ExtensionActivationCheckResult::Outcome::Canceled, "canceled", {}, {}, -1});
     }
 }
 

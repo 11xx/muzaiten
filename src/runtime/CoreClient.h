@@ -13,9 +13,12 @@
 #include "native/Signal.h"
 
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -29,25 +32,25 @@ public:
     explicit BackendClient(CoreClient &client);
     PlaybackBackend::State state() const;
     bool hasSource() const;
-    qint64 position() const;
-    qint64 duration() const;
+    std::int64_t position() const;
+    std::int64_t duration() const;
     OutputStatus outputStatus() const;
     PlaybackBackend::DsdSupport dsdSupport() const;
     bool supportsSharedEndpoint() const;
     void pause();
     void resume();
     void stop();
-    void seek(qint64 positionMs);
+    void seek(std::int64_t positionMs);
     void setVolume(double volume);
     void setProfile(const PlaybackProfile &profile);
-    Async::RequestId sharedEndpoints(const QString &sink, muzaiten::native::AliveToken context,
-                                    std::function<void(Async::Result<QVector<OutputEndpoint>>)> done);
+    Async::RequestId sharedEndpoints(const std::string &sink, muzaiten::native::AliveToken context,
+                                    std::function<void(Async::Result<std::vector<OutputEndpoint>>)> done);
 
     muzaiten::native::Signal<PlaybackBackend::State> stateChanged;
-    muzaiten::native::Signal<qint64> positionChanged;
-    muzaiten::native::Signal<qint64> durationChanged;
-    muzaiten::native::Signal<QString> errorOccurred;
-    muzaiten::native::Signal<QString> technicalInfoChanged;
+    muzaiten::native::Signal<std::int64_t> positionChanged;
+    muzaiten::native::Signal<std::int64_t> durationChanged;
+    muzaiten::native::Signal<std::string> errorOccurred;
+    muzaiten::native::Signal<std::string> technicalInfoChanged;
     muzaiten::native::Signal<> outputStatusChanged;
 
 private:
@@ -59,11 +62,11 @@ class PlayerClient final {
 public:
     explicit PlayerClient(CoreClient &client);
     BackendClient *backend() const;
-    const QVector<Track> &queue() const;
+    const std::vector<Track> &queue() const;
     int queueIndex() const;
     int playNextInsertIndex() const;
-    QString currentOccurrenceId() const;
-    QString playNextBoundaryOccurrenceId() const;
+    std::string currentOccurrenceId() const;
+    std::string playNextBoundaryOccurrenceId() const;
     muzaiten::PlayInstanceId playInstanceId() const;
     muzaiten::PlayInstanceState playInstanceState() const;
     muzaiten::TimebaseSnapshot timebase() const;
@@ -84,62 +87,62 @@ public:
                 bool explicitJump = false, bool userInitiated = true);
     Async::RequestId playAt(RowRef row, bool notifyScrobbler = true, bool startPaused = false,
                             bool explicitJump = false, bool userInitiated = true);
-    Async::RequestId playOccurrence(const QString &occurrenceId, bool notifyScrobbler = true,
+    Async::RequestId playOccurrence(const std::string &occurrenceId, bool notifyScrobbler = true,
                                     bool startPaused = false, bool explicitJump = false,
                                     bool userInitiated = true);
     void next(); void previous(); void togglePlayPause(); void play(); void stop();
-    Async::RequestId pauseInstance(const QString &playInstanceId, bool global = false);
-    Async::RequestId nextFromInstance(const QString &playInstanceId, bool global = false);
-    Async::RequestId seekInstance(qint64 positionMs, const QString &playInstanceId, bool global = false);
-    Async::RequestId resolveDsdTakeoverPrompt(quint64 requestId, bool accepted);
-    void seekRelative(qint64 offsetMs); void setVolume(double volume);
+    Async::RequestId pauseInstance(const std::string &playInstanceId, bool global = false);
+    Async::RequestId nextFromInstance(const std::string &playInstanceId, bool global = false);
+    Async::RequestId seekInstance(std::int64_t positionMs, const std::string &playInstanceId, bool global = false);
+    Async::RequestId resolveDsdTakeoverPrompt(std::uint64_t requestId, bool accepted);
+    void seekRelative(std::int64_t offsetMs); void setVolume(double volume);
     void setRepeatMode(RepeatMode mode); void setShuffleMode(ShuffleMode mode);
     void setLibraryShufflePercent(int percent); void setRadioShufflePercent(int percent);
     void setRadioActive(bool active);
-    void appendAndPlay(const Track &track); void playTracksNext(const QVector<Track> &tracks);
-    void appendTracks(const QVector<Track> &tracks); void injectTracks(const QVector<Track> &tracks);
-    void insertTracksAt(int destinationRow, const QVector<Track> &tracks);
-    void moveRows(const QVector<int> &rows, int destinationRow);
-    Async::RequestId moveOccurrences(const QStringList &occurrenceIds, const QString &afterOccurrenceId,
+    void appendAndPlay(const Track &track); void playTracksNext(const std::vector<Track> &tracks);
+    void appendTracks(const std::vector<Track> &tracks); void injectTracks(const std::vector<Track> &tracks);
+    void insertTracksAt(int destinationRow, const std::vector<Track> &tracks);
+    void moveRows(const std::vector<int> &rows, int destinationRow);
+    Async::RequestId moveOccurrences(const std::vector<std::string> &occurrenceIds, const std::string &afterOccurrenceId,
                                      bool beforeStart = false);
-    void removeRows(const QVector<int> &rows);
-    Async::RequestId removeOccurrences(const QStringList &occurrenceIds);
-    Async::RequestId refreshRadioPicksBelow(const QString &occurrenceId);
+    void removeRows(const std::vector<int> &rows);
+    Async::RequestId removeOccurrences(const std::vector<std::string> &occurrenceIds);
+    Async::RequestId refreshRadioPicksBelow(const std::string &occurrenceId);
     void deduplicateQueue();
     Async::RequestId undoQueueEdit(PlayerCore::UndoPolicy policy = PlayerCore::UndoPolicy::PreserveActiveAround);
     Async::RequestId redoQueueEdit(PlayerCore::UndoPolicy policy = PlayerCore::UndoPolicy::PreserveActiveAround);
     bool canUndoQueueEdit() const;
     bool canRedoQueueEdit() const;
     void clearKeepingCurrent(); void clearAll(); void collapsePlayNext();
-    void patchTracksFromMetadata(const QVector<Track> &tracks);
-    void markTracksMissing(const QStringList &paths);
-    void updateTrackRating(const QString &path, int rating, bool hasUserRating, const QString &recordingSubject = {},
+    void patchTracksFromMetadata(const std::vector<Track> &tracks);
+    void markTracksMissing(const std::vector<std::string> &paths);
+    void updateTrackRating(const std::string &path, int rating, bool hasUserRating, const std::string &recordingSubject = {},
                            const std::optional<ExtensionTrackOwnerKey> &ownerKey = std::nullopt);
-    void applyRatingSync(const QString &path, int rating);
-    void resetQueue(const QVector<Track> &tracks, int index = -1, int boundary = -1);
-    Async::RequestId replaceQueueAbsolute(const QVector<Track> &tracks, int index = -1, int boundary = -1);
-    Async::RequestId replaceQueueDerived(const QVector<Track> &tracks,
+    void applyRatingSync(const std::string &path, int rating);
+    void resetQueue(const std::vector<Track> &tracks, int index = -1, int boundary = -1);
+    Async::RequestId replaceQueueAbsolute(const std::vector<Track> &tracks, int index = -1, int boundary = -1);
+    Async::RequestId replaceQueueDerived(const std::vector<Track> &tracks,
                                          Async::Revision expectedQueueRevision,
                                          std::optional<Async::Revision> expectedPlaylistRevision = std::nullopt,
                                          int index = -1, int boundary = -1);
-    Async::RequestId applyPlaylistDiff(const QVector<Track> &tracks,
+    Async::RequestId applyPlaylistDiff(const std::vector<Track> &tracks,
                                        Async::Revision expectedQueueRevision,
                                        Async::Revision expectedPlaylistRevision,
-                                       const QString &revisionLabel = {});
-    Async::RequestId restorePlaylistRevision(const QVector<Track> &tracks,
+                                       const std::string &revisionLabel = {});
+    Async::RequestId restorePlaylistRevision(const std::vector<Track> &tracks,
                                              Async::Revision expectedPlaylistRevision,
-                                             const QString &revisionLabel = {});
-    void replaceAndPlay(const QVector<Track> &tracks, int index = 0,
+                                             const std::string &revisionLabel = {});
+    void replaceAndPlay(const std::vector<Track> &tracks, int index = 0,
                         bool notifyScrobbler = true, bool startPaused = false,
                         bool explicitJump = false, bool userInitiated = true);
     void presentTrack(const Track &track); void prepareNext();
     void armStopAfterMinutes(int minutes); void armStopAfterDuration(std::chrono::milliseconds duration);
     void armStopAfterCompletions(int count); void cancelStopAfter();
-    void resolveDsdTakeover(bool accepted); void setPendingDsdResumePosition(qint64 positionMs);
+    void resolveDsdTakeover(bool accepted); void setPendingDsdResumePosition(std::int64_t positionMs);
 
     muzaiten::native::Signal<> queueChanged;
     muzaiten::native::Signal<> queueReset;
-    muzaiten::native::Signal<QVector<int>> queueTracksChanged;
+    muzaiten::native::Signal<std::vector<int>> queueTracksChanged;
     muzaiten::native::Signal<int, bool> currentIndexChanged;
     muzaiten::native::Signal<> playNextRangeChanged;
     muzaiten::native::Signal<Track, bool> currentTrackChanged;
@@ -154,8 +157,8 @@ public:
     muzaiten::native::Signal<> stopAfterChanged;
     muzaiten::native::Signal<> stopAfterTriggered;
     muzaiten::native::Signal<Track> trackUnresolvable;
-    muzaiten::native::Signal<Track, QString, QString> trackStartSkipped;
-    muzaiten::native::Signal<Track, QString> dsdTakeoverRequested;
+    muzaiten::native::Signal<Track, std::string, std::string> trackStartSkipped;
+    muzaiten::native::Signal<Track, std::string> dsdTakeoverRequested;
 
 private:
     friend class CoreClient;
@@ -165,7 +168,7 @@ private:
 class CoreClient final {
 public:
     explicit CoreClient(RuntimeHost &host);
-    CoreClient(RuntimeHost &host, QString actorId);
+    CoreClient(RuntimeHost &host, std::string actorId);
     ~CoreClient();
 
     CoreClient(const CoreClient &) = delete;
@@ -173,8 +176,8 @@ public:
 
     [[nodiscard]] muzaiten::native::AliveToken aliveToken() const noexcept { return m_alive.token(); }
 
-    QString actorId() const { return m_actorId; }
-    void setActorId(QString actorId) { m_actorId = std::move(actorId); }
+    std::string actorId() const { return m_actorId; }
+    void setActorId(std::string actorId) { m_actorId = std::move(actorId); }
     muzaiten::ClientAccessTier accessTier() const { return m_accessTier; }
     void setAccessTier(muzaiten::ClientAccessTier tier) { m_accessTier = tier; }
     bool isStateSubscribed() const { return m_stateSubscribed; }
@@ -205,12 +208,12 @@ public:
         BuiltInDefault,
     };
     ScrobbleDestinationSet scrobbleDestinations() const;
-    QString scrobbleApplicationSetting(const QString &key) const;
-    QString retainedLastFmApplicationSetting(const QString &key) const;
-    LastFmApplicationFallback lastFmApplicationFallback(const QString &key) const;
-    QPair<QString, QString> lastFmApplicationCredentials() const;
-    void removeScrobbleDestination(const QString &id, LibraryWriter &writer);
-    const QHash<QString, ScrobbleRemovalStatus> &scrobbleRemovals() const { return m_scrobbleRemovals; }
+    std::string scrobbleApplicationSetting(const std::string &key) const;
+    std::string retainedLastFmApplicationSetting(const std::string &key) const;
+    LastFmApplicationFallback lastFmApplicationFallback(const std::string &key) const;
+    std::pair<std::string, std::string> lastFmApplicationCredentials() const;
+    void removeScrobbleDestination(const std::string &id, LibraryWriter &writer);
+    const std::unordered_map<std::string, ScrobbleRemovalStatus> &scrobbleRemovals() const { return m_scrobbleRemovals; }
     AppCore::BackfillStatus backfillStatus() const { return m_snapshot.backfill; }
     bool scrobbleOffline() const { return m_snapshot.scrobbleOffline; }
     CommandAdmission submit(CoreCommand command);
@@ -249,54 +252,54 @@ public:
     void exportPortable(muzaiten::native::AliveToken context, muzaiten::domain::ExportPortable command,
         std::function<void(muzaiten::native::Json)> done);
     void editGenreSettings(muzaiten::native::AliveToken context, muzaiten::domain::GenreSettingsEdit edit,
-        std::function<void(QString)> done);
-    void editContentGroupPin(muzaiten::native::AliveToken context, qint64 groupId, const QString &path,
+        std::function<void(std::string)> done);
+    void editContentGroupPin(muzaiten::native::AliveToken context, std::int64_t groupId, const std::string &path,
         std::function<void(Async::Result<bool>)> done);
     void submitPlaylist(muzaiten::native::AliveToken context, muzaiten::domain::PlaylistCommand command,
-        std::function<void(QString, QStringList, QString)> done);
+        std::function<void(std::string, std::vector<std::string>, std::string)> done);
     void readPair(
         muzaiten::native::AliveToken context,
         std::function<muzaiten::domain::CoreResult<void>(const muzaiten::domain::PairedRead &,
                                                          const std::function<bool()> &)> scan,
         std::function<void(Async::Result<muzaiten::domain::PairedCut>)> done);
-    void admitLocalFiles(muzaiten::native::AliveToken context, QStringList paths,
+    void admitLocalFiles(muzaiten::native::AliveToken context, std::vector<std::string> paths,
         std::function<void(AppCore::LocalFileAdmissionResult)> done,
         std::shared_ptr<const std::atomic_bool> cancelled = {});
-    void admitExtensionTracks(muzaiten::native::AliveToken context, QVector<Track> tracks,
+    void admitExtensionTracks(muzaiten::native::AliveToken context, std::vector<Track> tracks,
         std::function<void(AppCore::LocalFileAdmissionResult)> done,
         std::shared_ptr<const std::atomic_bool> cancelled = {});
     void beginLibraryRootsUpdate(muzaiten::native::AliveToken context, std::function<void(bool)> done);
-    void endLibraryRootsUpdate(std::optional<QVector<ScanRoot>> updated = std::nullopt);
-    void updateLibraryRoots(LibraryWriter &writer, QVector<ScanRoot> existing, QVector<ScanRoot> updated,
+    void endLibraryRootsUpdate(std::optional<std::vector<ScanRoot>> updated = std::nullopt);
+    void updateLibraryRoots(LibraryWriter &writer, std::vector<ScanRoot> existing, std::vector<ScanRoot> updated,
         bool fenceCore, muzaiten::native::AliveToken uiContext, std::function<void(Async::Result<bool>)> uiDone = {});
-    void openCatalogue(QString route, quint64 serial, QString extension, QString destination);
-    void queryCatalogue(QString route, quint64 serial, ExtensionCatalogue::Query query,
-                        const QString &accountPin = {});
+    void openCatalogue(std::string route, std::uint64_t serial, std::string extension, std::string destination);
+    void queryCatalogue(std::string route, std::uint64_t serial, ExtensionCatalogue::Query query,
+                        const std::string &accountPin = {});
     void admitCatalogue(muzaiten::native::AliveToken requester, ExtensionCatalogue::AdmissionRequest request,
                         ExtensionCatalogue::AdmissionReply reply);
     void requestCatalogueArtwork(ExtensionArtwork::RouteRequest request);
-    void requestPlaybackArtwork(QString handle, std::optional<ExtensionArtwork::CachedRendition> cached);
-    void closeCatalogueDetail(QString route);
-    void closeCatalogue(QString route);
+    void requestPlaybackArtwork(std::string handle, std::optional<ExtensionArtwork::CachedRendition> cached);
+    void closeCatalogueDetail(std::string route);
+    void closeCatalogue(std::string route);
     void submitDirectCatalogueAction(muzaiten::native::AliveToken context, ExtensionCatalogue::DirectActionSelection selection,
                                      std::function<void(muzaiten::native::Json)> reply);
-    void approveExtensionUpdate(muzaiten::native::AliveToken context, QString id, QStringList optionalGrants,
-                                std::function<void(bool, QString)> done);
-    void listExtensionAccounts(muzaiten::native::AliveToken context, QString id,
-                               std::function<void(Async::Result<QVector<ExtensionAccountEntry>>)> done);
-    void switchExtensionAccount(muzaiten::native::AliveToken context, QString id, QString accountId, QString label, QString handle,
+    void approveExtensionUpdate(muzaiten::native::AliveToken context, std::string id, std::vector<std::string> optionalGrants,
+                                std::function<void(bool, std::string)> done);
+    void listExtensionAccounts(muzaiten::native::AliveToken context, std::string id,
+                               std::function<void(Async::Result<std::vector<ExtensionAccountEntry>>)> done);
+    void switchExtensionAccount(muzaiten::native::AliveToken context, std::string id, std::string accountId, std::string label, std::string handle,
                                 std::function<void(Async::Result<muzaiten::native::Json>)> done);
     void showWindow(); void releaseWindow(); void quit();
 
-    muzaiten::native::Signal<QString> scrobbleCredentialsChanged;
-    muzaiten::native::Signal<QString, ScrobbleRemovalStatus> scrobbleRemovalChanged;
-    muzaiten::native::Signal<QString> lastFmAuthenticationUrlReady;
-    muzaiten::native::Signal<QString> lastFmAuthenticationSucceeded;
-    muzaiten::native::Signal<QString> lastFmAuthenticationFailed;
-    muzaiten::native::Signal<QString, quint64, ScrobbleTestResult> scrobbleTokenValidated;
-    muzaiten::native::Signal<QString, int, int, int> scrobbleBacklogProcessed;
-    muzaiten::native::Signal<QString, QString> scrobbleSubmissionFailed;
-    muzaiten::native::Signal<QString, QString> scrobbleDestinationDisabled;
+    muzaiten::native::Signal<std::string> scrobbleCredentialsChanged;
+    muzaiten::native::Signal<std::string, ScrobbleRemovalStatus> scrobbleRemovalChanged;
+    muzaiten::native::Signal<std::string> lastFmAuthenticationUrlReady;
+    muzaiten::native::Signal<std::string> lastFmAuthenticationSucceeded;
+    muzaiten::native::Signal<std::string> lastFmAuthenticationFailed;
+    muzaiten::native::Signal<std::string, std::uint64_t, ScrobbleTestResult> scrobbleTokenValidated;
+    muzaiten::native::Signal<std::string, int, int, int> scrobbleBacklogProcessed;
+    muzaiten::native::Signal<std::string, std::string> scrobbleSubmissionFailed;
+    muzaiten::native::Signal<std::string, std::string> scrobbleDestinationDisabled;
     muzaiten::native::Signal<ScanProgress> scanProgress;
     muzaiten::native::Signal<ScanOutcome> scanFinished;
     muzaiten::native::Signal<> localCatalogueChanged;
@@ -305,25 +308,25 @@ public:
     muzaiten::native::Signal<> libraryChanged;
     muzaiten::native::Signal<> playlistsChanged;
     muzaiten::native::Signal<> queueSnapshotsChanged;
-    muzaiten::native::Signal<QVector<Track>> tracksCommitted;
-    muzaiten::native::Signal<QStringList> tracksMarkedMissing;
+    muzaiten::native::Signal<std::vector<Track>> tracksCommitted;
+    muzaiten::native::Signal<std::vector<std::string>> tracksMarkedMissing;
     muzaiten::native::Signal<int, int> importMpdProgress;
-    muzaiten::native::Signal<int, QString, bool> importMpdFinished;
-    muzaiten::native::Signal<QVector<Playlist>> importPlaylistsCreated;
-    muzaiten::native::Signal<qint64, QVector<PlaylistItem>> importPlaylistItemsAppended;
-    muzaiten::native::Signal<qint64> importPlaylistFinished;
-    muzaiten::native::Signal<bool, const QString &> importDropFinished;
-    muzaiten::native::Signal<QString, int, bool> ratingChanged;
+    muzaiten::native::Signal<int, std::string, bool> importMpdFinished;
+    muzaiten::native::Signal<std::vector<Playlist>> importPlaylistsCreated;
+    muzaiten::native::Signal<std::int64_t, std::vector<PlaylistItem>> importPlaylistItemsAppended;
+    muzaiten::native::Signal<std::int64_t> importPlaylistFinished;
+    muzaiten::native::Signal<bool, const std::string &> importDropFinished;
+    muzaiten::native::Signal<std::string, int, bool> ratingChanged;
     muzaiten::native::Signal<> ratingQueueChanged;
     muzaiten::native::Signal<int, int> ratingProgress;
-    muzaiten::native::Signal<RatingTagSyncSummary, QString> ratingFinished;
+    muzaiten::native::Signal<RatingTagSyncSummary, std::string> ratingFinished;
     muzaiten::native::Signal<> albumRatingChanged;
     muzaiten::native::Signal<> coreRatingsChanged;
     muzaiten::native::Signal<AnalysisStatus> analysisStatusChanged;
-    muzaiten::native::Signal<muzaiten::native::Json, QString, bool> analysisFinished;
-    muzaiten::native::Signal<quint64, muzaiten::native::Json, QString> semanticStatusFinished;
+    muzaiten::native::Signal<muzaiten::native::Json, std::string, bool> analysisFinished;
+    muzaiten::native::Signal<std::uint64_t, muzaiten::native::Json, std::string> semanticStatusFinished;
     muzaiten::native::Signal<muzaiten::native::Json> semanticModelProgress;
-    muzaiten::native::Signal<QString> semanticModelFinished;
+    muzaiten::native::Signal<std::string> semanticModelFinished;
     muzaiten::native::Signal<> backfillStatusChanged;
     muzaiten::native::Signal<> featureIndexMaintenanceFinished;
     muzaiten::native::Signal<> ready;
@@ -339,24 +342,24 @@ public:
     muzaiten::native::Signal<CommandReply> commandFinished;
     muzaiten::native::Signal<CommandMilestone> commandMilestone;
     muzaiten::native::Signal<> playbackIntentChanged;
-    muzaiten::native::Signal<QString, int> notice;
+    muzaiten::native::Signal<std::string, int> notice;
     muzaiten::native::Signal<bool> radioLoadingChanged;
     muzaiten::native::Signal<bool, bool> dynamicQueueStateChanged;
     muzaiten::native::Signal<bool> queueAutoplayChanged;
     muzaiten::native::Signal<> showWindowRequested;
-    muzaiten::native::Signal<quint64> releaseWindowRequested;
+    muzaiten::native::Signal<std::uint64_t> releaseWindowRequested;
     muzaiten::native::Signal<> quitRequested;
 
 private:
     bool hasHost() const noexcept { return m_host != nullptr && m_hostAlive.alive(); }
-    void sendCatalogue(QString route, quint64 serial, std::function<void(ExtensionHost &)> work);
+    void sendCatalogue(std::string route, std::uint64_t serial, std::function<void(ExtensionHost &)> work);
     void acceptSnapshot(PlayerSnapshot snapshot);
-    void acceptScrobbleRemoval(const QString &id, ScrobbleRemovalStatus status);
+    void acceptScrobbleRemoval(const std::string &id, ScrobbleRemovalStatus status);
 
     muzaiten::native::EventLoop *m_loop = nullptr;
     RuntimeHost *m_host = nullptr;
     muzaiten::native::AliveToken m_hostAlive;
-    QString m_actorId;
+    std::string m_actorId;
     muzaiten::ClientAccessTier m_accessTier = muzaiten::ClientAccessTier::Interactive;
     bool m_stateSubscribed = true;
     bool m_autoStampGeneration = true;
@@ -367,7 +370,7 @@ private:
     bool m_queueSnapshotsLoaded = false;
     bool m_queueSnapshotsRequested = false;
     bool m_queueSnapshotsRequestPending = false;
-    QHash<QString, ScrobbleRemovalStatus> m_scrobbleRemovals;
+    std::unordered_map<std::string, ScrobbleRemovalStatus> m_scrobbleRemovals;
     RuntimeEnvironment m_environment;
     std::shared_ptr<const ServiceRoutingTable> m_serviceRouting = ServiceRoutingTable::empty();
     Async::RequestId m_nextRequest = 0;

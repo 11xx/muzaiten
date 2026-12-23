@@ -129,18 +129,18 @@ void TestStagingBuffer::closeWakesWaiters()
 
 void TestStagingBuffer::parsesByteSizes()
 {
-    QCOMPARE(parseByteSize(QStringLiteral("0")), std::optional<std::int64_t>(0));
-    QCOMPARE(parseByteSize(QStringLiteral("4096")), std::optional<std::int64_t>(4096));
-    QCOMPARE(parseByteSize(QStringLiteral("12k")), std::optional<std::int64_t>(12 * 1024));
-    QCOMPARE(parseByteSize(QStringLiteral("256M")), std::optional<std::int64_t>(std::int64_t{256} << 20));
-    QCOMPARE(parseByteSize(QStringLiteral(" 2GB ")), std::optional<std::int64_t>(std::int64_t{2} << 30));
-    QCOMPARE(parseByteSize(QStringLiteral("1gb")), std::optional<std::int64_t>(std::int64_t{1} << 30));
-    QVERIFY(!parseByteSize(QString()).has_value());
-    QVERIFY(!parseByteSize(QStringLiteral("M")).has_value());
-    QVERIFY(!parseByteSize(QStringLiteral("-5")).has_value());
-    QVERIFY(!parseByteSize(QStringLiteral("1.5G")).has_value());
-    QVERIFY(!parseByteSize(QStringLiteral("10T")).has_value());
-    QVERIFY(!parseByteSize(QStringLiteral("99999999999999999999G")).has_value());
+    QCOMPARE(parseByteSize("0"), std::optional<std::int64_t>(0));
+    QCOMPARE(parseByteSize("4096"), std::optional<std::int64_t>(4096));
+    QCOMPARE(parseByteSize("12k"), std::optional<std::int64_t>(12 * 1024));
+    QCOMPARE(parseByteSize("256M"), std::optional<std::int64_t>(std::int64_t{256} << 20));
+    QCOMPARE(parseByteSize(" 2GB "), std::optional<std::int64_t>(std::int64_t{2} << 30));
+    QCOMPARE(parseByteSize("1gb"), std::optional<std::int64_t>(std::int64_t{1} << 30));
+    QVERIFY(!parseByteSize("").has_value());
+    QVERIFY(!parseByteSize("M").has_value());
+    QVERIFY(!parseByteSize("-5").has_value());
+    QVERIFY(!parseByteSize("1.5G").has_value());
+    QVERIFY(!parseByteSize("10T").has_value());
+    QVERIFY(!parseByteSize("99999999999999999999G").has_value());
 }
 
 QTEST_MAIN(TestStagingBuffer)

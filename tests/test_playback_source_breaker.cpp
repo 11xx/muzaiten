@@ -891,28 +891,28 @@ void PlaybackSourceBreakerTest::authExpiredStopsImmediatelyAndRefreshesRouting()
     SettingsStore settings(dir.filePath(u"state/state.sqlite"_s).toStdString());
     QVERIFY(settings.isOpen());
     ExtensionHost::Paths paths{
-        {manifestDir},
-        dir.filePath(u"data"_s),
-        dir.filePath(u"state"_s),
-        dir.filePath(u"cache"_s),
-        dir.filePath(u"state/extensions.sqlite"_s),
-        dir.path(),
-        dir.filePath(u"config"_s),
+        {manifestDir.toStdString()},
+        dir.filePath(u"data"_s).toStdString(),
+        dir.filePath(u"state"_s).toStdString(),
+        dir.filePath(u"cache"_s).toStdString(),
+        dir.filePath(u"state/extensions.sqlite"_s).toStdString(),
+        dir.path().toStdString(),
+        dir.filePath(u"config"_s).toStdString(),
     };
     ExtensionHost host(paths, settings);
     QVERIFY(QTest::qWaitFor([&] {
-        return !host.extensions().isEmpty()
-            && muzaiten::jsonqt::boolField(host.handleIpc(u"extensions-status"_s, muzaiten::native::Json::object()), "storage_ready");
+        return !host.extensions().empty()
+            && muzaiten::native::getBool(host.handleIpc("extensions-status", muzaiten::native::Json::object()), "storage_ready");
     }, 5000));
-    QVERIFY2(host.setEnabled(u"example.breaker"_s, true, false, {u"connections"_s}),
-             qPrintable(host.lastError()));
-    QVERIFY(muzaiten::jsonqt::boolField(host.handleIpc(u"extensions-connect"_s, muzaiten::native::Json{{"id", "example.breaker"}}), "ok"));
-    QVERIFY(QTest::qWaitFor([&] { return !host.activeConnectionId(u"example.breaker"_s).isEmpty(); }, 5000));
-    const std::string connId = host.activeConnectionId(u"example.breaker"_s).toStdString();
+    QVERIFY2(host.setEnabled("example.breaker", true, false, {"connections"}),
+             host.lastError().c_str());
+    QVERIFY(muzaiten::native::getBool(host.handleIpc("extensions-connect", muzaiten::native::Json{{"id", "example.breaker"}}), "ok"));
+    QVERIFY(QTest::qWaitFor([&] { return !host.activeConnectionId("example.breaker").empty(); }, 5000));
+    const std::string connId = host.activeConnectionId("example.breaker");
 
     // Switch helper to return auth_expired on media.resolve.
     bool ctrlDone = false;
-    host.invokeAction(u"example.breaker"_s, u"ctrl"_s, muzaiten::native::Json{{"cmd", "mode:auth_expired"}},
+    host.invokeAction("example.breaker", "ctrl", muzaiten::native::Json{{"cmd", "mode:auth_expired"}},
                       [&](auto) { ctrlDone = true; });
     QVERIFY(QTest::qWaitFor([&] { return ctrlDone; }, 5000));
 
@@ -941,7 +941,7 @@ void PlaybackSourceBreakerTest::authExpiredStopsImmediatelyAndRefreshesRouting()
     QCOMPARE(host.serviceRouting()->routeTrack(t1).status, ServiceRouteResult::Status::AccountNotSignedIn);
 
     // Verify only 1 media.resolve reached the helper (no cascade to item-2).
-    QFile logFile(QDir(paths.stateRoot).filePath(u"example.breaker/resolves.jsonl"_s));
+    QFile logFile(QDir(QString::fromStdString(paths.stateRoot)).filePath(u"example.breaker/resolves.jsonl"_s));
     QVERIFY(logFile.open(QIODevice::ReadOnly));
     const QList<QByteArray> lines = logFile.readAll().trimmed().split('\n');
     QCOMPARE(lines.size(), 1);
@@ -961,28 +961,28 @@ void PlaybackSourceBreakerTest::wireReasonWordingRetryAfterAndDiagnosticsFidelit
     ExtensionManifest manifest;
     manifest.valid = true;
     manifest.protocolVersions = {1};
-    manifest.status.id = u"example.breaker"_s;
-    manifest.status.version = u"1.0"_s;
-    manifest.status.executable = helperPath;
-    manifest.status.capabilities = {u"actions"_s, u"media.resolve"_s};
+    manifest.status.id = "example.breaker";
+    manifest.status.version = "1.0";
+    manifest.status.executable = helperPath.toStdString();
+    manifest.status.capabilities = {"actions", "media.resolve"};
     manifest.status.granted = manifest.status.capabilities;
 
     auto diagnostics = std::make_shared<ExtensionDiagnostics>();
-    ExtensionProcess proc(manifest, dir.filePath(u"data"_s), dir.filePath(u"state"_s),
-                          dir.filePath(u"cache"_s), diagnostics);
+    ExtensionProcess proc(manifest, dir.filePath(u"data"_s).toStdString(), dir.filePath(u"state"_s).toStdString(),
+                          dir.filePath(u"cache"_s).toStdString(), diagnostics);
     QVERIFY(proc.start());
     QVERIFY(QTest::qWaitFor([&] { return proc.ready(); }, 5000));
 
     auto setMode = [&](const QString &mode) {
         bool done = false;
-        proc.request(1, u"actions.invoke"_s,
-                     muzaiten::native::Json{{"action", "ctrl"}, {"input", muzaiten::native::Json{{"cmd", muzaiten::jsonqt::jstr(u"mode:"_s + mode)}}}},
+        proc.request(1, "actions.invoke",
+                     muzaiten::native::Json{{"action", "ctrl"}, {"input", muzaiten::native::Json{{"cmd", "mode:" + mode.toStdString()}}}},
                      2000, [&](auto) { done = true; });
         return QTest::qWaitFor([&] { return done; }, 5000);
     };
     auto resolveOnce = [&]() -> std::optional<Async::Result<muzaiten::native::Json>> {
         std::optional<Async::Result<muzaiten::native::Json>> out;
-        proc.request(2, u"media.resolve"_s, muzaiten::native::Json{{"item", "trk-1"}, {"purpose", "play"}},
+        proc.request(2, "media.resolve", muzaiten::native::Json{{"item", "trk-1"}, {"purpose", "play"}},
                      2000, [&](auto r) { out = std::move(r); });
         if (!QTest::qWaitFor([&] { return out.has_value(); }, 5000)) return std::nullopt;
         return out;
@@ -1021,12 +1021,13 @@ void PlaybackSourceBreakerTest::wireReasonWordingRetryAfterAndDiagnosticsFidelit
 
     // Diagnostics captured the allowlisted reasons without leaking secrets or URLs.
     QVERIFY(QTest::qWaitFor([&] {
-        return diagnostics->entries().contains(u"helper_stderr reason=upstream_request_failed"_s)
-            && diagnostics->entries().contains(u"helper_stderr reason=challenge_solver_unavailable"_s);
+        const auto entries = diagnostics->entries();
+        return std::ranges::find(entries, std::string_view("helper_stderr reason=upstream_request_failed")) != entries.end()
+            && std::ranges::find(entries, std::string_view("helper_stderr reason=challenge_solver_unavailable")) != entries.end();
     }, 5000));
-    for (const QString &line : diagnostics->entries()) {
-        QVERIFY(!line.contains(u"do_not_leak"_s));
-        QVERIFY(!line.contains(u"secret.invalid"_s));
+    for (const std::string &line : diagnostics->entries()) {
+        QVERIFY(!line.contains("do_not_leak"));
+        QVERIFY(!line.contains("secret.invalid"));
     }
     proc.stop();
 }
@@ -1067,28 +1068,28 @@ void PlaybackSourceBreakerTest::mediaResolveReadinessTripsAndRecoversEndToEnd()
     SettingsStore settings(dir.filePath(u"state/state.sqlite"_s).toStdString());
     QVERIFY(settings.isOpen());
     ExtensionHost::Paths paths{
-        {manifestDir},
-        dir.filePath(u"data"_s),
-        dir.filePath(u"state"_s),
-        dir.filePath(u"cache"_s),
-        dir.filePath(u"state/extensions.sqlite"_s),
-        dir.path(),
-        dir.filePath(u"config"_s),
+        {manifestDir.toStdString()},
+        dir.filePath(u"data"_s).toStdString(),
+        dir.filePath(u"state"_s).toStdString(),
+        dir.filePath(u"cache"_s).toStdString(),
+        dir.filePath(u"state/extensions.sqlite"_s).toStdString(),
+        dir.path().toStdString(),
+        dir.filePath(u"config"_s).toStdString(),
     };
     ExtensionHost host(paths, settings);
     QVERIFY(QTest::qWaitFor([&] {
-        return !host.extensions().isEmpty()
-            && muzaiten::jsonqt::boolField(host.handleIpc(u"extensions-status"_s, muzaiten::native::Json::object()), "storage_ready");
+        return !host.extensions().empty()
+            && muzaiten::native::getBool(host.handleIpc("extensions-status", muzaiten::native::Json::object()), "storage_ready");
     }, 5000));
-    QVERIFY2(host.setEnabled(u"example.breaker"_s, true, false, {u"connections"_s}),
-             qPrintable(host.lastError()));
-    QVERIFY(muzaiten::jsonqt::boolField(host.handleIpc(u"extensions-connect"_s, muzaiten::native::Json{{"id", "example.breaker"}}), "ok"));
-    QVERIFY(QTest::qWaitFor([&] { return !host.activeConnectionId(u"example.breaker"_s).isEmpty(); }, 5000));
-    const std::string connId = host.activeConnectionId(u"example.breaker"_s).toStdString();
+    QVERIFY2(host.setEnabled("example.breaker", true, false, {"connections"}),
+             host.lastError().c_str());
+    QVERIFY(muzaiten::native::getBool(host.handleIpc("extensions-connect", muzaiten::native::Json{{"id", "example.breaker"}}), "ok"));
+    QVERIFY(QTest::qWaitFor([&] { return !host.activeConnectionId("example.breaker").empty(); }, 5000));
+    const std::string connId = host.activeConnectionId("example.breaker");
 
     auto sendCtrl = [&](const QString &cmd) {
         bool done = false;
-        host.invokeAction(u"example.breaker"_s, u"ctrl"_s, muzaiten::native::Json{{"cmd", muzaiten::jsonqt::jstr(cmd)}}, [&](auto) { done = true; });
+        host.invokeAction("example.breaker", "ctrl", muzaiten::native::Json{{"cmd", cmd.toStdString()}}, [&](auto) { done = true; });
         return QTest::qWaitFor([&] { return done; }, 5000);
     };
 
@@ -1109,7 +1110,7 @@ void PlaybackSourceBreakerTest::mediaResolveReadinessTripsAndRecoversEndToEnd()
     player.playAt(0);
     QVERIFY(QTest::qWaitFor([&] { return blocked.count() == 1; }, 5000));
     QCOMPARE(backend->state(), PlaybackBackend::State::Stopped);
-    const QString logPath = QDir(paths.stateRoot).filePath(u"example.breaker/resolves.jsonl"_s);
+    const QString logPath = QDir(QString::fromStdString(paths.stateRoot)).filePath(u"example.breaker/resolves.jsonl"_s);
     QVERIFY(!QFile::exists(logPath));
 
     // Helper reports media.resolve readiness = ready -> clears latched breaker, playback succeeds!

@@ -1,4 +1,11 @@
 #include "app/ProfileArguments.h"
+#include <cassert>
+#include <charconv>
+#include <format>
+#include <map>
+#include <set>
+#include <unordered_map>
+#include <unordered_set>
 // muzaiten — command-line client for the muzaiten IPC socket.
 //
 // Talks newline-delimited JSON to the IpcServer inside a running muzaiten
@@ -23,7 +30,6 @@
 #include "domain/CheckpointRestore.h"
 #include "projections/CatalogueSnapshot.h"
 #include "reco/SelectedRadioLibrary.h"
-#include <QSet>
 #include "core/GenreTags.h"
 #include "core/MetadataBlob.h"
 #include "db/Database.h"
@@ -48,18 +54,16 @@
 #include "indexer/FeaturesMain.h"
 
 #include "core/ConsoleWriter.h"
-#include "runtime/JsonQt.h"
+#include "native/Json.h"
+#include "native/Utf8.h"
 #include "native/Crypto.h"
 #include "native/Deadline.h"
 #include "native/EventLoop.h"
 #include "native/Fs.h"
-#include "native/Json.h"
 #include "native/Process.h"
 #include "native/ScopeGuard.h"
 #include "native/Sockets.h"
 
-#include <QMap>
-#include <QStringList>
 
 #include <algorithm>
 #include <cerrno>
@@ -95,38 +99,154 @@ namespace {
 
 using namespace muzaiten::domain;
 using muzaiten::native::Json;
-namespace jsonqt = muzaiten::jsonqt;
+namespace nj = muzaiten::native;
 
-bool pathExists(const QString &p)
+bool pathExists(const std::string &p)
 {
-    if (p.isEmpty()) return false;
+    if (p.empty()) return false;
     std::error_code ec;
-    return std::filesystem::exists(std::filesystem::path(p.toStdString()), ec);
+    return std::filesystem::exists(std::filesystem::path(p), ec);
 }
 
-QString absoluteCleanPath(const QString &p)
+std::string absoluteCleanPath(const std::string &p)
 {
-    if (p.isEmpty()) return {};
+    if (p.empty()) return {};
     std::error_code ec;
-    std::string out = std::filesystem::absolute(std::filesystem::path(p.toStdString()), ec).lexically_normal().string();
+    std::string out = std::filesystem::absolute(std::filesystem::path(p), ec).lexically_normal().string();
     while (out.size() > 1 && out.back() == '/') out.pop_back();
-    return QString::fromStdString(out);
+    return out;
 }
 
-QString homeDirPath()
+std::string envVar(const char *name)
+{
+    const char *v = std::getenv(name);
+    return v != nullptr ? std::string(v) : std::string();
+}
+
+bool envVarIsSet(const char *name)
+{
+    return std::getenv(name) != nullptr;
+}
+
+std::string takeFirst(std::vector<std::string> &vec)
+{
+    std::string out = std::move(vec.front());
+    vec.erase(vec.begin());
+    return out;
+}
+
+void removeFirst(std::vector<std::string> &vec)
+{
+    vec.erase(vec.begin());
+}
+
+std::string takeAt(std::vector<std::string> &vec, std::size_t index)
+{
+    std::string out = std::move(vec[index]);
+    vec.erase(vec.begin() + static_cast<std::ptrdiff_t>(index));
+    return out;
+}
+
+void removeAt(std::vector<std::string> &vec, std::size_t index)
+{
+    vec.erase(vec.begin() + static_cast<std::ptrdiff_t>(index));
+}
+
+std::size_t removeAll(std::vector<std::string> &vec, std::string_view value)
+{
+    return std::erase(vec, value);
+}
+
+std::ptrdiff_t indexOf(const std::vector<std::string> &vec, std::string_view value)
+{
+    for (std::size_t i = 0; i < vec.size(); ++i) {
+        if (vec[i] == value) return static_cast<std::ptrdiff_t>(i);
+    }
+    return -1;
+}
+
+std::string vecValue(const std::vector<std::string> &vec, std::size_t index)
+{
+    return index < vec.size() ? vec[index] : std::string();
+}
+
+std::vector<std::string> sliceVec(const std::vector<std::string> &vec, std::size_t from)
+{
+    if (from >= vec.size()) return {};
+    return std::vector<std::string>(vec.begin() + static_cast<std::ptrdiff_t>(from), vec.end());
+}
+
+bool vecContains(const std::vector<std::string> &vec, std::string_view value)
+{
+    for (const auto &item : vec) {
+        if (item == value) return true;
+    }
+    return false;
+}
+
+void sortCaseInsensitive(std::vector<std::string> &vec)
+{
+    std::ranges::sort(vec, [](const std::string &a, const std::string &b) {
+        const std::string la = muzaiten::native::toLowerAscii(a);
+        const std::string lb = muzaiten::native::toLowerAscii(b);
+        return la != lb ? la < lb : a < b;
+    });
+}
+
+bool parseInt64Strict(std::string_view text, std::int64_t &out)
+{
+    std::string_view s = muzaiten::native::trim(text);
+    if (s.empty()) return false;
+    if (s.front() == '+' && s.size() > 1 && s[1] >= '0' && s[1] <= '9') {
+        s.remove_prefix(1);
+    }
+    std::int64_t val = 0;
+    const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), val);
+    if (ec != std::errc{} || ptr != s.data() + s.size()) return false;
+    out = val;
+    return true;
+}
+
+bool parseIntStrict(std::string_view text, int &out)
+{
+    std::int64_t val = 0;
+    if (!parseInt64Strict(text, val)
+        || val < std::numeric_limits<int>::min()
+        || val > std::numeric_limits<int>::max()) {
+        return false;
+    }
+    out = static_cast<int>(val);
+    return true;
+}
+
+bool parseDoubleStrict(std::string_view text, double &out)
+{
+    std::string_view s = muzaiten::native::trim(text);
+    if (s.empty()) return false;
+    if (s.front() == '+' && s.size() > 1 && ((s[1] >= '0' && s[1] <= '9') || s[1] == '.')) {
+        s.remove_prefix(1);
+    }
+    double val = 0.0;
+    const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), val);
+    if (ec != std::errc{} || ptr != s.data() + s.size()) return false;
+    out = val;
+    return true;
+}
+
+std::string homeDirPath()
 {
     if (const char *home = std::getenv("HOME"); home != nullptr && home[0] == '/') {
-        return QString::fromUtf8(home);
+        return std::string(home);
     }
     if (const passwd *pw = ::getpwuid(::getuid()); pw != nullptr && pw->pw_dir != nullptr && pw->pw_dir[0] == '/') {
-        return QString::fromUtf8(pw->pw_dir);
+        return std::string(pw->pw_dir);
     }
     return {};
 }
 
-QString findExecutableInPath(const QString &name)
+std::string findExecutableInPath(const std::string &name)
 {
-    const std::string target = name.toStdString();
+    const std::string target = name;
     if (target.empty()) return {};
     const auto isExecFile = [](const std::filesystem::path &candidate) {
         struct stat st{};
@@ -134,7 +254,7 @@ QString findExecutableInPath(const QString &name)
     };
     if (target.find('/') != std::string::npos) {
         std::filesystem::path p(target);
-        return isExecFile(p) ? QString::fromStdString(p.string()) : QString{};
+        return isExecFile(p) ? p.string() : std::string{};
     }
     const char *pathEnv = std::getenv("PATH");
     if (pathEnv == nullptr || pathEnv[0] == '\0') return {};
@@ -144,7 +264,7 @@ QString findExecutableInPath(const QString &name)
         const std::string_view dir = (sep == std::string_view::npos) ? remaining : remaining.substr(0, sep);
         const std::filesystem::path candidate = (dir.empty() ? std::filesystem::path(".") : std::filesystem::path(dir)) / target;
         if (isExecFile(candidate)) {
-            return QString::fromStdString(candidate.string());
+            return candidate.string();
         }
         if (sep == std::string_view::npos) break;
         remaining.remove_prefix(sep + 1);
@@ -152,23 +272,23 @@ QString findExecutableInPath(const QString &name)
     return {};
 }
 
-qint64 nowEpochMs()
+std::int64_t nowEpochMs()
 {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
-QString currentLocalDateCompact()
+std::string currentLocalDateCompact()
 {
     const std::time_t now = std::time(nullptr);
     struct tm local{};
     ::localtime_r(&now, &local);
     char buf[64]{};
     std::snprintf(buf, sizeof(buf), "%04d%02d%02d", local.tm_year + 1900, local.tm_mon + 1, local.tm_mday);
-    return QString::fromLatin1(buf);
+    return std::string(buf);
 }
 
-QString formatLocalIsoDateTime(qint64 epochSecs)
+std::string formatLocalIsoDateTime(std::int64_t epochSecs)
 {
     const std::time_t t = static_cast<std::time_t>(epochSecs);
     struct tm local{};
@@ -177,10 +297,10 @@ QString formatLocalIsoDateTime(qint64 epochSecs)
     std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02d",
                   local.tm_year + 1900, local.tm_mon + 1, local.tm_mday,
                   local.tm_hour, local.tm_min, local.tm_sec);
-    return QString::fromLatin1(buf);
+    return std::string(buf);
 }
 
-bool startDetachedNullIo(const std::string &executable, qint64 &outPid)
+bool startDetachedNullIo(const std::string &executable, std::int64_t &outPid)
 {
     outPid = 0;
     int pidPipe[2] = {-1, -1};
@@ -240,7 +360,7 @@ bool startDetachedNullIo(const std::string &executable, qint64 &outPid)
     if (errRead > 0 || pidRead != static_cast<ssize_t>(sizeof(grand)) || grand <= 0) {
         return false;
     }
-    outPid = static_cast<qint64>(grand);
+    outPid = static_cast<std::int64_t>(grand);
     return true;
 }
 
@@ -393,173 +513,181 @@ void printUsage()
         stderr);
 }
 
-QString formatSeconds(double seconds)
+std::string joinStd(const std::vector<std::string> &items, std::string_view sep)
 {
-    const int total = static_cast<int>(std::lround(std::max(0.0, seconds)));
-    return QStringLiteral("%1:%2").arg(total / 60).arg(total % 60, 2, 10, QLatin1Char('0'));
+    std::string out;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        if (i > 0) out.append(sep);
+        out.append(items[i]);
+    }
+    return out;
 }
 
-QString formatSampleRate(int hz)
+std::string formatSeconds(double seconds)
+{
+    const int total = static_cast<int>(std::lround(std::max(0.0, seconds)));
+    return std::format("{}:{:02}", total / 60, total % 60);
+}
+
+std::string formatSampleRate(int hz)
 {
     if (hz <= 0) {
         return {};
     }
-    QString khz = QString::number(hz / 1000.0, 'f', 1);
-    if (khz.endsWith(QStringLiteral(".0"))) {
-        khz.chop(2);
+    std::string khz = std::format("{:.1f}", hz / 1000.0);
+    if (khz.ends_with(".0")) {
+        khz.resize(khz.size() - 2);
     }
-    return khz + QStringLiteral("kHz");
+    return khz + "kHz";
 }
 
-QString starsText(int rating0To100)
+std::string starsText(int rating0To100)
 {
     // Mirror the in-app convention: 20 points per star, halves shown as ½.
     const int halves = (rating0To100 + 5) / 10;
-    QString out;
+    std::string out;
     for (int i = 0; i < halves / 2; ++i) {
-        out += QStringLiteral("★");
+        out += "★";
     }
     if (halves % 2 != 0) {
-        out += QStringLiteral("½");
+        out += "½";
     }
-    return out.isEmpty() ? QStringLiteral("unrated") : out;
+    return out.empty() ? "unrated" : out;
 }
 
 void printStatus(const Json &status)
 {
     // Canonical track JSON: the player state lives under "playback", the tags
     // under "track", and ratings under "library".
-    const Json playback = jsonqt::fieldObject(status, "playback");
-    const Json track = jsonqt::fieldObject(status, "track");
-    const Json library = jsonqt::fieldObject(status, "library");
-    const QString title = jsonqt::qstr(track, "title");
-    const QString artist = jsonqt::qstr(track, "artist");
-    const QString album = jsonqt::qstr(track, "album");
+    const Json playback = nj::getObjectOrEmpty(status, "playback");
+    const Json track = nj::getObjectOrEmpty(status, "track");
+    const Json library = nj::getObjectOrEmpty(status, "library");
+    const std::string title = nj::getString(track, "title");
+    const std::string artist = nj::getString(track, "artist");
+    const std::string album = nj::getString(track, "album");
 
-    const QString errorCode = jsonqt::qstr(playback, "error_code");
-    const QString errorText = jsonqt::qstr(playback, "error");
+    const std::string errorCode = nj::getString(playback, "error_code");
+    const std::string errorText = nj::getString(playback, "error");
     const auto printErrorLine = [&]() {
-        if (errorCode.isEmpty() && errorText.isEmpty()) return;
-        if (!errorText.isEmpty() && !errorCode.isEmpty() && errorText != errorCode) {
-            std::printf("error: %s (%s)\n", qPrintable(errorText), qPrintable(errorCode));
+        if (errorCode.empty() && errorText.empty()) return;
+        if (!errorText.empty() && !errorCode.empty() && errorText != errorCode) {
+            std::printf("error: %s (%s)\n", (errorText).c_str(), (errorCode).c_str());
         } else {
-            std::printf("error: %s\n", qPrintable(!errorText.isEmpty() ? errorText : errorCode));
+            std::printf("error: %s\n", (!errorText.empty() ? errorText : errorCode).c_str());
         }
     };
 
-    if (title.isEmpty() && artist.isEmpty()) {
-        std::printf("%s\n", qPrintable(jsonqt::qstr(playback, "state", QStringLiteral("stopped"))));
+    if (title.empty() && artist.empty()) {
+        std::printf("%s\n", (nj::getString(playback, "state", "stopped")).c_str());
         printErrorLine();
         return;
     }
     std::printf("%s: %s - %s%s\n",
-                qPrintable(jsonqt::qstr(playback, "state")),
-                qPrintable(artist.isEmpty() ? QStringLiteral("?") : artist),
-                qPrintable(title),
-                qPrintable(album.isEmpty() ? QString() : QStringLiteral(" [%1]").arg(album)));
+                (nj::getString(playback, "state")).c_str(),
+                (artist.empty() ? "?" : artist).c_str(),
+                (title).c_str(),
+                (album.empty() ? std::string() : std::format(" [{}]", album)).c_str());
     std::printf("%s/%s  vol %d%%  rating %s\n",
-                qPrintable(formatSeconds(jsonqt::doubleField(playback, "elapsed"))),
-                qPrintable(formatSeconds(jsonqt::doubleField(playback, "duration"))),
-                static_cast<int>(jsonqt::doubleField(playback, "volume")),
-                qPrintable(starsText(jsonqt::intField(library, "effective_rating", -1))));
+                (formatSeconds(nj::getDouble(playback, "elapsed"))).c_str(),
+                (formatSeconds(nj::getDouble(playback, "duration"))).c_str(),
+                static_cast<int>(nj::getDouble(playback, "volume")),
+                (starsText(nj::getInt(library, "effective_rating", -1))).c_str());
 
     // Tech/quality line, when the scanned audio props are available (muzaiten
     // populates them; plain MPRIS sources leave them out).
-    const Json audio = jsonqt::fieldObject(status, "audio");
-    const QString codec = jsonqt::qstr(audio, "codec");
-    const int bitDepth = jsonqt::intField(audio, "bit_depth");
-    const int bitrate = jsonqt::intField(audio, "bitrate_kbps");
-    QStringList quality;
-    if (!jsonqt::boolField(audio, "verified", true))
-        quality << QStringLiteral("Quality unverified");
-    if (!codec.isEmpty()) {
-        quality << codec;
+    const Json audio = nj::getObjectOrEmpty(status, "audio");
+    const std::string codec = nj::getString(audio, "codec");
+    const int bitDepth = nj::getInt(audio, "bit_depth");
+    const int bitrate = nj::getInt(audio, "bitrate_kbps");
+    std::vector<std::string> quality;
+    if (!nj::getBool(audio, "verified", true))
+        quality.push_back("Quality unverified");
+    if (!codec.empty()) {
+        quality.push_back(codec);
     }
-    QString rateDepth = formatSampleRate(jsonqt::intField(audio, "sample_rate_hz"));
+    std::string rateDepth = formatSampleRate(nj::getInt(audio, "sample_rate_hz"));
     if (bitDepth > 0) {
-        rateDepth += (rateDepth.isEmpty() ? QString() : QStringLiteral("/")) + QStringLiteral("%1bit").arg(bitDepth);
+        rateDepth += (rateDepth.empty() ? std::string() : "/") + std::format("{}bit", bitDepth);
     }
-    if (!rateDepth.isEmpty()) {
-        quality << rateDepth;
+    if (!rateDepth.empty()) {
+        quality.push_back(rateDepth);
     }
     if (bitrate > 0) {
-        quality << QStringLiteral("~%1kbps").arg(bitrate);
+        quality.push_back(std::format("~{}kbps", bitrate));
     }
-    if (!quality.isEmpty()) {
-        std::printf("%s\n", qPrintable(quality.join(QStringLiteral("  "))));
+    if (!quality.empty()) {
+        std::printf("%s\n", joinStd(quality, "  ").c_str());
     }
 
     // Only an output that needs attention earns a line.
-    const Json output = jsonqt::fieldObject(status, "output");
-    const QString route = jsonqt::qstr(output, "route");
-    QString preferred = jsonqt::qstr(output, "preferred_label");
-    if (preferred.isEmpty()) {
-        preferred = jsonqt::qstr(output, "preferred");
+    const Json output = nj::getObjectOrEmpty(status, "output");
+    const std::string route = nj::getString(output, "route");
+    std::string preferred = nj::getString(output, "preferred_label");
+    if (preferred.empty()) {
+        preferred = nj::getString(output, "preferred");
     }
-    if (route == QStringLiteral("waiting")) {
-        std::printf("output: waiting for %s\n", qPrintable(preferred));
-    } else if (route == QStringLiteral("fallback")) {
-        std::printf("output: %s missing, playing through the system output\n", qPrintable(preferred));
-    } else if (route == QStringLiteral("unsupported")) {
+    if (route == "waiting") {
+        std::printf("output: waiting for %s\n", (preferred).c_str());
+    } else if (route == "fallback") {
+        std::printf("output: %s missing, playing through the system output\n", (preferred).c_str());
+    } else if (route == "unsupported") {
         std::printf("output: %s cannot use the chosen output\n",
-                    qPrintable(jsonqt::qstr(output, "transport")));
+                    (nj::getString(output, "transport")).c_str());
     }
     printErrorLine();
 }
 
 // Returns -1 on parse failure. Accepts "90", "1:30"; a leading +/- marks the
 // value relative (sign kept, `relative` set).
-bool parseTime(QString text, double &seconds, bool &relative)
+bool parseTime(std::string text, double &seconds, bool &relative)
 {
-    relative = text.startsWith(QLatin1Char('+')) || text.startsWith(QLatin1Char('-'));
-    const double sign = text.startsWith(QLatin1Char('-')) ? -1.0 : 1.0;
+    relative = text.starts_with('+') || text.starts_with('-');
+    const double sign = text.starts_with('-') ? -1.0 : 1.0;
     if (relative) {
-        text.remove(0, 1);
+        text.erase(0, 1);
     }
-    bool ok = false;
-    if (text.contains(QLatin1Char(':'))) {
-        const QStringList parts = text.split(QLatin1Char(':'));
-        if (parts.size() != 2 || parts[0].startsWith(QLatin1Char('+')) || parts[0].startsWith(QLatin1Char('-'))
-            || parts[1].startsWith(QLatin1Char('+')) || parts[1].startsWith(QLatin1Char('-'))) {
+    if (text.contains(':')) {
+        const auto parts = muzaiten::native::split(text, ':');
+        if (parts.size() != 2 || parts[0].starts_with('+') || parts[0].starts_with('-')
+            || parts[1].starts_with('+') || parts[1].starts_with('-')) {
             return false;
         }
-        bool okMin = false;
-        bool okSec = false;
-        const double mins = parts[0].toDouble(&okMin);
-        const double secs = parts[1].toDouble(&okSec);
+        double mins = 0.0;
+        double secs = 0.0;
+        const bool okMin = parseDoubleStrict(parts[0], mins);
+        const bool okSec = parseDoubleStrict(parts[1], secs);
         if (!okMin || !okSec || !std::isfinite(mins) || !std::isfinite(secs) || mins < 0.0 || secs < 0.0 || secs >= 60.0) {
             return false;
         }
         seconds = sign * (mins * 60.0 + secs);
         return std::isfinite(seconds);
     }
-    const double raw = text.toDouble(&ok);
-    if (!ok || !std::isfinite(raw)) {
+    double raw = 0.0;
+    if (!parseDoubleStrict(text, raw) || !std::isfinite(raw)) {
         return false;
     }
     seconds = sign * raw;
     return std::isfinite(seconds);
 }
 
-QString trackLine(const Json &track)
+std::string trackLine(const Json &track)
 {
-    const QString artist = jsonqt::qstr(track, "artist");
-    const QString album = jsonqt::qstr(track, "album");
-    QString line = QStringLiteral("%1 - %2").arg(artist.isEmpty() ? QStringLiteral("?") : artist,
-                                                 jsonqt::qstr(track, "title"));
-    if (!album.isEmpty()) {
-        line += QStringLiteral(" [%1]").arg(album);
+    const std::string artist = nj::getString(track, "artist");
+    const std::string album = nj::getString(track, "album");
+    std::string line = std::format("{} - {}", artist.empty() ? "?" : artist, nj::getString(track, "title"));
+    if (!album.empty()) {
+        line += std::format(" [{}]", album);
     }
-    const double duration = jsonqt::doubleField(track, "duration");
+    const double duration = nj::getDouble(track, "duration");
     if (duration > 0) {
-        line += QStringLiteral("  %1").arg(formatSeconds(duration));
+        line += std::format("  {}", formatSeconds(duration));
     }
     return line;
 }
 
-int fail(const QString &message)
+int fail(const std::string &message)
 {
-    std::fprintf(stderr, "muzaiten: %s\n", qPrintable(message));
+    std::fprintf(stderr, "muzaiten: %s\n", (message).c_str());
     return 1;
 }
 
@@ -575,42 +703,32 @@ std::string tsvField(std::string_view value)
     return v;
 }
 
-std::string joinStd(const std::vector<std::string> &items, std::string_view sep)
+std::string searchHumanLine(const Search::SearchRecord &r)
 {
-    std::string out;
-    for (std::size_t i = 0; i < items.size(); ++i) {
-        if (i > 0) out.append(sep);
-        out.append(items[i]);
-    }
-    return out;
-}
-
-QString searchHumanLine(const Search::SearchRecord &r)
-{
-    const QString artist = r.artistName.empty() ? QStringLiteral("?") : QString::fromStdString(r.artistName);
-    QString line = QStringLiteral("%1 - %2").arg(artist, QString::fromStdString(r.title));
+    const std::string artist = r.artistName.empty() ? "?" : r.artistName;
+    std::string line = std::format("{} - {}", artist, r.title);
     if (!r.albumTitle.empty()) {
-        line += QStringLiteral(" [%1]").arg(QString::fromStdString(r.albumTitle));
+        line += std::format(" [{}]", r.albumTitle);
     }
     if (!r.date.empty()) {
-        line += QStringLiteral(" (%1)").arg(QString::fromStdString(r.date));
+        line += std::format(" ({})", r.date);
     }
     if (r.durationMs > 0) {
-        line += QStringLiteral("  %1").arg(formatSeconds(static_cast<double>(r.durationMs) / 1000.0));
+        line += std::format("  {}", formatSeconds(static_cast<double>(r.durationMs) / 1000.0));
     }
     return line;
 }
 
-QString featuresDbPath()
+std::string featuresDbPath()
 {
-    return QString::fromStdString(StoreGeneration::process().features());
+    return StoreGeneration::process().features();
 }
 
-Json featureStatusJson(const QString &path, bool found, bool open, const FeatureStore::Status &status,
-                       int schemaVersion, const QString &message = {})
+Json featureStatusJson(const std::string &path, bool found, bool open, const FeatureStore::Status &status,
+                       int schemaVersion, const std::string &message = {})
 {
     Json object{
-        {"path", jsonqt::jstr(path)},
+        {"path", path},
         {"found", found},
         {"open", open},
         {"files", static_cast<int64_t>(status.files)},
@@ -630,8 +748,8 @@ Json featureStatusJson(const QString &path, bool found, bool open, const Feature
     if (schemaVersion > 0) {
         object["schema_version"] = schemaVersion;
     }
-    if (!message.isEmpty()) {
-        object["message"] = jsonqt::jstr(message);
+    if (!message.empty()) {
+        object["message"] = message;
     }
     return object;
 }
@@ -641,7 +759,7 @@ std::vector<std::string> mediaTagsForPath(const Database &db, const std::string 
     std::vector<std::string> media;
     const MetadataBlob::FullMetadata metadata = db.fullMetadata(path);
     for (const auto &[k, vals] : metadata.tags) {
-        if (QString::fromStdString(k).compare(QStringLiteral("MEDIA"), Qt::CaseInsensitive) == 0) {
+        if (muzaiten::native::equalsIgnoreCaseAscii(k, "MEDIA")) {
             for (const auto &v : vals) media.push_back(v);
         }
     }
@@ -667,14 +785,14 @@ struct DuplicateMember {
     bool pinned = false;
 };
 
-QVector<DuplicateMember> duplicateMembers(Database &db, const FeatureStore &features,
-                                          qint64 groupId, const std::string &pinnedPath,
+std::vector<DuplicateMember> duplicateMembers(Database &db, const FeatureStore &features,
+                                          std::int64_t groupId, const std::string &pinnedPath,
                                           const SelectedRadioLibrary::Files *selected = nullptr,
                                           const SelectedRadioLibrary::SnapshotHandle *snapshot = nullptr)
 {
-    QVector<DuplicateMember> members;
+    std::vector<DuplicateMember> members;
     const std::vector<std::string> paths = features.pathsInGroup(groupId);
-    members.reserve(static_cast<qsizetype>(paths.size()));
+    members.reserve(static_cast<std::ptrdiff_t>(paths.size()));
     for (const std::string &path : paths) {
         Track track;
         std::vector<std::string> mediaTags;
@@ -734,8 +852,8 @@ DuplicateMember bestCopyForGroup(Database &db, const FeatureStore &features,
                                  const SelectedRadioLibrary::Files *files,
                                  const SelectedRadioLibrary::SnapshotHandle *snapshot = nullptr)
 {
-    const QVector<DuplicateMember> members = duplicateMembers(db, features, groupId, pinnedPath, files, snapshot);
-    if (members.isEmpty()) {
+    const std::vector<DuplicateMember> members = duplicateMembers(db, features, groupId, pinnedPath, files, snapshot);
+    if (members.empty()) {
         return {};
     }
 
@@ -750,39 +868,38 @@ DuplicateMember bestCopyForGroup(Database &db, const FeatureStore &features,
             return member;
         }
     }
-    return members.first();
+    return members.front();
 }
 
-QVector<SemanticSearchResult> rankSemanticMatches(const std::vector<float> &queryVector,
+std::vector<SemanticSearchResult> rankSemanticMatches(const std::vector<float> &queryVector,
                                                   FeatureStore &features,
                                                   Database &db,
                                                   int limit,
-                                                  QString *error,
+                                                  std::string *error,
                                                   const CoreStore *core,
                                                   const SelectedRadioLibrary::Files &files,
                                                   const SelectedRadioLibrary::SnapshotHandle *snapshot = nullptr)
 {
-    const int maxCandidates = static_cast<int>(std::max<qsizetype>(static_cast<qsizetype>(limit) * 20, 500));
+    const int maxCandidates = static_cast<int>(std::max<std::ptrdiff_t>(static_cast<std::ptrdiff_t>(limit) * 20, 500));
     std::size_t embeddingCount = 0;
     const auto ranked = features.rankSemantic(queryVector, maxCandidates, &embeddingCount);
     if (embeddingCount == 0) {
         if (error != nullptr) {
-            *error = QStringLiteral("features.sqlite has no active embeddings; run muzaiten features refresh --semantic");
+            *error = "features.sqlite has no active embeddings; run muzaiten features refresh --semantic";
         }
         return {};
     }
     if (ranked.empty()) {
         if (error != nullptr) {
-            *error = QStringLiteral("features.sqlite has no embeddings matching query dimension %1")
-                         .arg(queryVector.size());
+            *error = std::format("features.sqlite has no embeddings matching query dimension {}", queryVector.size());
         }
         return {};
     }
 
     const bool useSnapshot = core != nullptr && snapshot != nullptr && snapshot->snapshot != nullptr && !snapshot->hasBridged;
     const std::unordered_map<std::int64_t, std::string> pins = core ? std::unordered_map<std::int64_t, std::string>{} : db.contentGroupPins();
-    QVector<SemanticSearchResult> results;
-    results.reserve(static_cast<qsizetype>(std::min<std::size_t>(static_cast<std::size_t>(limit), ranked.size())));
+    std::vector<SemanticSearchResult> results;
+    results.reserve(static_cast<std::ptrdiff_t>(std::min<std::size_t>(static_cast<std::size_t>(limit), ranked.size())));
     for (const auto &match : ranked) {
         std::string pin;
         if (const auto pit = pins.find(match.groupId); pit != pins.end()) {
@@ -814,12 +931,12 @@ QVector<SemanticSearchResult> rankSemanticMatches(const std::vector<float> &quer
             continue;
         }
         results.push_back({match.groupId, match.score, member});
-        if (results.size() >= limit) {
+        if (static_cast<int>(results.size()) >= limit) {
             break;
         }
     }
-    if (results.isEmpty() && error != nullptr) {
-        *error = QStringLiteral("semantic search found embeddings, but no matching groups are present in library.sqlite");
+    if (results.empty() && error != nullptr) {
+        *error = "semantic search found embeddings, but no matching groups are present in library.sqlite";
     }
     return results;
 }
@@ -839,47 +956,48 @@ Json semanticResultJson(const SemanticSearchResult &result)
     return object;
 }
 
-QString qualitySummary(const DuplicateMember &member)
+std::string qualitySummary(const DuplicateMember &member)
 {
-    QStringList parts;
+    std::vector<std::string> parts;
     if (!member.track.codec.empty()) {
-        parts << QString::fromStdString(member.track.codec);
+        parts.push_back(member.track.codec);
     }
     if (member.track.bitDepth > 0 || member.track.sampleRateHz > 0) {
-        QString rateDepth;
+        std::string rateDepth;
         if (member.track.bitDepth > 0) {
-            rateDepth += QStringLiteral("%1bit").arg(member.track.bitDepth);
+            rateDepth += std::format("{}bit", member.track.bitDepth);
         }
         if (member.track.sampleRateHz > 0) {
-            if (!rateDepth.isEmpty()) {
-                rateDepth += QLatin1Char('/');
+            if (!rateDepth.empty()) {
+                rateDepth += '/';
             }
-            rateDepth += QStringLiteral("%1Hz").arg(member.track.sampleRateHz);
+            rateDepth += std::format("{}Hz", member.track.sampleRateHz);
         }
-        parts << rateDepth;
+        parts.push_back(rateDepth);
     }
     if (member.track.bitrateKbps > 0) {
-        parts << QStringLiteral("%1kbps").arg(member.track.bitrateKbps);
+        parts.push_back(std::format("{}kbps", member.track.bitrateKbps));
     }
     if (!member.mediaTags.empty()) {
-        parts << QStringLiteral("MEDIA=%1").arg(QString::fromStdString(joinStd(member.mediaTags, "|")));
+        parts.push_back(std::format("MEDIA={}", joinStd(member.mediaTags, "|")));
     }
-    parts << QStringLiteral("score=%1").arg(member.qualityScore);
-    return parts.join(QLatin1Char(' '));
+    parts.push_back(std::format("score={}", member.qualityScore));
+    return joinStd(parts, " ");
 }
 
-QString oneLine(const QString &value)
+std::string oneLine(const std::string &value)
 {
-    QString v = value;
-    v.replace(QLatin1Char('\n'), QLatin1Char(' '));
-    v.replace(QLatin1Char('\r'), QLatin1Char(' '));
+    std::string v = value;
+    for (char &ch : v) {
+        if (ch == '\n' || ch == '\r') ch = ' ';
+    }
     return v;
 }
 
-bool hasNonAscii(const QString &s)
+bool hasNonAscii(const std::string &s)
 {
-    for (const QChar c : s) {
-        if (c.unicode() > 127) {
+    for (const unsigned char c : s) {
+        if (c > 127) {
             return true;
         }
     }
@@ -909,30 +1027,30 @@ void printGenreReportTable(const std::vector<GenreCuration::ReportRow> &rows, in
     int canonicalWidth = 9;
     int sampleWidth = 14;
     for (const GenreCuration::ReportRow &row : rows) {
-        genreWidth = std::max(genreWidth, static_cast<int>(QString::fromStdString(row.genre).size()));
-        canonicalWidth = std::max(canonicalWidth, static_cast<int>(QString::fromStdString(row.canonical).size()));
-        sampleWidth = std::max(sampleWidth, static_cast<int>(QString::fromStdString(joinStd(row.sampleArtists, ", ")).size()));
+        genreWidth = std::max(genreWidth, static_cast<int>(row.genre.size()));
+        canonicalWidth = std::max(canonicalWidth, static_cast<int>(row.canonical.size()));
+        sampleWidth = std::max(sampleWidth, static_cast<int>(joinStd(row.sampleArtists, ", ").size()));
     }
 
     muzaiten::core::ConsoleWriter out(stdout);
     out << "genre-report: " << rows.size() << " genres, " << taggedTrackTotal << " tagged tracks\n";
-    out << QStringLiteral("%1  %2  %3  %4  %5  %6  %7\n")
-               .arg(QStringLiteral("genre"), -genreWidth)
-               .arg(QStringLiteral("df"), 6)
-               .arg(QStringLiteral("idf"), 6)
-               .arg(QStringLiteral("canonical"), -canonicalWidth)
-               .arg(QStringLiteral("status"), -8)
-               .arg(QStringLiteral("sample_artists"), -sampleWidth)
-               .arg(QStringLiteral("flags"));
+    out << std::format("{:<{}}  {:>6}  {:>6}  {:<{}}  {:<8}  {:<{}}  {}\n",
+                       "genre", genreWidth,
+                       "df",
+                       "idf",
+                       "canonical", canonicalWidth,
+                       "status",
+                       "sample_artists", sampleWidth,
+                       "flags");
     for (const GenreCuration::ReportRow &row : rows) {
-        out << QStringLiteral("%1  %2  %3  %4  %5  %6  %7\n")
-                   .arg(QString::fromStdString(row.genre), -genreWidth)
-                   .arg(row.df, 6)
-                   .arg(QString::number(row.idf, 'f', 3), 6)
-                   .arg(QString::fromStdString(row.canonical), -canonicalWidth)
-                   .arg(QString::fromStdString(row.status), -8)
-                   .arg(QString::fromStdString(joinStd(row.sampleArtists, ", ")), -sampleWidth)
-                   .arg(QString::fromStdString(joinStd(row.flags, ",")));
+        out << std::format("{:<{}}  {:6}  {:6.3f}  {:<{}}  {:<8}  {:<{}}  {}\n",
+                           row.genre, genreWidth,
+                           row.df,
+                           row.idf,
+                           row.canonical, canonicalWidth,
+                           row.status,
+                           joinStd(row.sampleArtists, ", "), sampleWidth,
+                           joinStd(row.flags, ","));
     }
     out << "genre-report: end, " << rows.size() << " genres, " << taggedTrackTotal << " tagged tracks\n";
 }
@@ -945,7 +1063,7 @@ void printGenreReportTsv(const std::vector<GenreCuration::ReportRow> &rows, int 
     for (const GenreCuration::ReportRow &row : rows) {
         out << tsvField(row.genre) << '\t'
             << row.df << '\t'
-            << QString::number(row.idf, 'f', 6) << '\t'
+            << std::format("{:.6f}", row.idf) << '\t'
             << tsvField(row.canonical) << '\t'
             << row.status << '\t'
             << tsvField(joinStd(row.sampleArtists, ", ")) << '\t'
@@ -958,35 +1076,34 @@ void printRadioReasons(const Json &response)
 {
     muzaiten::core::ConsoleWriter out(stdout);
 
-    if (!jsonqt::boolField(response, "active")) {
+    if (!nj::getBool(response, "active")) {
         out << "radio: inactive\n";
         return;
     }
 
-    const QString kind = jsonqt::qstr(response, "kind", QStringLiteral("radio"));
-    const Json picks = jsonqt::fieldArray(response, "picks");
-    out << "radio: " << (kind.isEmpty() ? QStringLiteral("active") : kind)
-        << " (" << static_cast<qsizetype>(picks.size()) << " explained picks)\n";
+    const std::string kind = nj::getString(response, "kind", "radio");
+    const Json picks = nj::getArrayOrEmpty(response, "picks");
+    out << "radio: " << (kind.empty() ? "active" : kind)
+        << " (" << static_cast<std::ptrdiff_t>(picks.size()) << " explained picks)\n";
     for (size_t i = 0; i < picks.size(); ++i) {
         const Json &pick = picks.at(i);
-        const QString path = jsonqt::qstr(pick, "path");
-        const QString artist = jsonqt::qstr(pick, "artist");
-        const QString title = jsonqt::qstr(pick, "title");
-        QString label = path;
-        if (!artist.isEmpty() || !title.isEmpty()) {
-            label = QStringLiteral("%1 - %2").arg(artist.isEmpty() ? QStringLiteral("?") : artist,
-                                                  title.isEmpty() ? QStringLiteral("?") : title);
+        const std::string path = nj::getString(pick, "path");
+        const std::string artist = nj::getString(pick, "artist");
+        const std::string title = nj::getString(pick, "title");
+        std::string label = path;
+        if (!artist.empty() || !title.empty()) {
+            label = std::format("{} - {}", artist.empty() ? "?" : artist, title.empty() ? "?" : title);
         }
-        out << QStringLiteral("%1. %2\n").arg(static_cast<int>(i + 1), 3).arg(label);
-        if (label != path && !path.isEmpty()) {
+        out << std::format("{:3}. {}\n", static_cast<int>(i + 1), label);
+        if (label != path && !path.empty()) {
             out << "    " << path << '\n';
         }
-        const QString sentence = jsonqt::qstr(pick, "sentence");
-        if (!sentence.isEmpty()) {
+        const std::string sentence = nj::getString(pick, "sentence");
+        if (!sentence.empty()) {
             out << "    " << sentence << '\n';
         }
-        const QString breakdown = jsonqt::qstr(pick, "breakdown");
-        if (!breakdown.isEmpty()) {
+        const std::string breakdown = nj::getString(pick, "breakdown");
+        if (!breakdown.empty()) {
             out << "    " << breakdown << '\n';
         }
     }
@@ -1000,19 +1117,19 @@ Json jsonObjectFromBytes(std::string_view json)
     return (parsed && parsed->is_object()) ? *parsed : Json::object();
 }
 
-QString prettyJson(std::string_view json)
+std::string prettyJson(std::string_view json)
 {
     const auto document = muzaiten::native::parseJson(json);
-    return document ? QString::fromStdString(muzaiten::native::dumpJson(*document, 4)).trimmed() : QString();
+    return document ? muzaiten::native::trimUnicode(muzaiten::native::dumpJson(*document, 4)) : std::string();
 }
 
-bool parseWeightsForCli(std::string_view json, TrackScorer::Weights *weights, QString *error)
+bool parseWeightsForCli(std::string_view json, TrackScorer::Weights *weights, std::string *error)
 {
     std::string parseError;
     const TrackScorer::Weights parsed = TrackScorer::weightsFromJson(json, &parseError);
     if (!parseError.empty()) {
         if (error != nullptr) {
-            *error = QString::fromStdString(parseError);
+            *error = parseError;
         }
         return false;
     }
@@ -1030,7 +1147,7 @@ bool loadRadioProfiles(const StoreGeneration &generation, RadioProfileStore *pro
 
     std::string legacyWeights;
     const std::string libraryPath = generation.library().path();
-    if (pathExists(QString::fromStdString(libraryPath))) {
+    if (pathExists(libraryPath)) {
         Database db("muzaiten-radio-profiles-" + muzaiten::native::randomUuidV4());
         if (!(generation.selectedCore() ? db.openReadOnly(libraryPath) : db.open(libraryPath))) {
             return false;
@@ -1042,12 +1159,12 @@ bool loadRadioProfiles(const StoreGeneration &generation, RadioProfileStore *pro
 
 bool loadRadioProfilesForExchange(const StoreGeneration &generation, RadioProfileStore *profiles)
 {
-    if (pathExists(QString::fromStdString(RadioProfileStore::storagePath()))) {
+    if (pathExists(RadioProfileStore::storagePath())) {
         return profiles->load();
     }
     std::string legacyWeights;
     const std::string libraryPath = generation.library().path();
-    if (pathExists(QString::fromStdString(libraryPath))) {
+    if (pathExists(libraryPath)) {
         muzaiten::native::SqliteOpenOptions opts;
         opts.readOnly = true;
         opts.createIfMissing = false;
@@ -1078,19 +1195,19 @@ Json weightsDiffJson(std::string_view activeJson, std::string_view suggestedJson
 {
     const Json active = jsonObjectFromBytes(activeJson);
     const Json suggested = jsonObjectFromBytes(suggestedJson);
-    QStringList keys = jsonqt::objectKeys(active);
-    for (const QString &key : jsonqt::objectKeys(suggested)) {
-        if (!keys.contains(key)) {
+    std::vector<std::string> keys = nj::objectKeys(active);
+    for (const std::string &key : nj::objectKeys(suggested)) {
+        if (!(std::ranges::find(keys, key) != keys.end())) {
             keys.push_back(key);
         }
     }
-    keys.sort(Qt::CaseInsensitive);
+    sortCaseInsensitive(keys);
 
     Json diff = Json::object();
-    for (const QString &key : keys) {
-        const std::string keyStr = jsonqt::jstr(key);
-        const Json *activePtr = jsonqt::findField(active, keyStr);
-        const Json *suggestedPtr = jsonqt::findField(suggested, keyStr);
+    for (const std::string &key : keys) {
+        const std::string keyStr = key;
+        const Json *activePtr = nj::findField(active, keyStr);
+        const Json *suggestedPtr = nj::findField(suggested, keyStr);
         bool changed = false;
         if (activePtr && suggestedPtr) {
             const bool bothNumeric = activePtr->is_number() && suggestedPtr->is_number();
@@ -1141,7 +1258,7 @@ void printRadioLearnPlain(const WeightLearner::Result &learned,
                           const TrackScorer::Weights &activeWeights,
                           std::string_view activeJson,
                           const WeightLearnerData::LoadResult &load,
-                          const QString &profileName,
+                          const std::string &profileName,
                           bool dryRun)
 {
     muzaiten::core::ConsoleWriter out(stdout);
@@ -1159,13 +1276,13 @@ void printRadioLearnPlain(const WeightLearner::Result &learned,
     for (const WeightLearner::ComponentResult &row : learned.components) {
         double activeWeight = 0.0;
         WeightLearner::componentWeight(activeWeights, row.componentName, &activeWeight);
-        out << QStringLiteral("%1  %2  %3  %4  %5  %6\n")
-                   .arg(QString::fromStdString(row.componentName), -14)
-                   .arg(QString::number(row.multiplier, 'f', 3), 10)
-                   .arg(QString::number(row.defaultWeight, 'f', 3), 8)
-                   .arg(QString::number(activeWeight, 'f', 3), 8)
-                   .arg(QString::number(row.suggestedWeight, 'f', 3), 9)
-                   .arg(row.nonZeroSamples, 7);
+        out << std::format("{:<14}  {:10.3f}  {:8.3f}  {:8.3f}  {:9.3f}  {:7}\n",
+                           row.componentName,
+                           row.multiplier,
+                           row.defaultWeight,
+                           activeWeight,
+                           row.suggestedWeight,
+                           row.nonZeroSamples);
     }
 
     out << "suggested weights:\n" << prettyJson(learned.suggestedWeightsJson) << '\n';
@@ -1175,10 +1292,10 @@ void printRadioLearnPlain(const WeightLearner::Result &learned,
         out << "  (none)\n";
     } else {
         for (const auto &[key, row] : diff.items()) {
-            out << "  " << QString::fromStdString(key) << ": "
-                << QString::number(jsonqt::doubleField(row, "active"), 'f', 6)
+            out << "  " << key << ": "
+                << std::format("{:.6f}", nj::getDouble(row, "active"))
                 << " -> "
-                << QString::number(jsonqt::doubleField(row, "suggested"), 'f', 6)
+                << std::format("{:.6f}", nj::getDouble(row, "suggested"))
                 << '\n';
         }
     }
@@ -1191,55 +1308,54 @@ void printRadioLearnPlain(const WeightLearner::Result &learned,
     }
 }
 
-int runRadioLearn(QStringList arguments, bool json)
+int runRadioLearn(std::vector<std::string> arguments, bool json)
 {
     bool dryRun = false;
     int minSamples = 200;
-    for (int i = 0; i < arguments.size(); ++i) {
-        const QString word = arguments.at(i);
-        if (word == QLatin1String("--dry-run")) {
+    for (int i = 0; i < static_cast<int>(arguments.size()); ++i) {
+        const std::string word = arguments.at(i);
+        if (word == "--dry-run") {
             dryRun = true;
-        } else if (word == QLatin1String("--min-samples")) {
-            bool ok = false;
-            if (i + 1 >= arguments.size() || (minSamples = arguments.at(++i).toInt(&ok)) <= 0 || !ok) {
-                return fail(QStringLiteral("radio-learn --min-samples needs a positive number"));
+        } else if (word == "--min-samples") {
+            if (i + 1 >= static_cast<int>(arguments.size()) || !parseIntStrict(arguments.at(++i), minSamples) || minSamples <= 0) {
+                return fail("radio-learn --min-samples needs a positive number");
             }
-        } else if (word.startsWith(QLatin1String("--"))) {
-            return fail(QStringLiteral("unknown radio-learn option \"%1\"").arg(word));
+        } else if (word.starts_with("--")) {
+            return fail(std::format("unknown radio-learn option \"{}\"", word));
         } else {
-            return fail(QStringLiteral("radio-learn does not take positional arguments"));
+            return fail("radio-learn does not take positional arguments");
         }
     }
 
     const auto generation = StoreGeneration::process();
     const auto selected = generation.selectedHistory();
     const auto history = generation.history(!selected);
-    const QString historyPath = QString::fromStdString(history.path());
+    const std::string historyPath = history.path();
     if (!selected && !pathExists(historyPath)) {
-        return fail(QStringLiteral("history database not found at %1").arg(historyPath));
+        return fail(std::format("history database not found at {}", historyPath));
     }
 
     RadioProfileStore profiles;
     if (!loadRadioProfiles(generation, &profiles)) {
-        return fail(QStringLiteral("could not load radio profiles"));
+        return fail("could not load radio profiles");
     }
     const std::string activeJson = activeWeightsJson(profiles);
     std::string activeError;
     const TrackScorer::Weights activeWeights = TrackScorer::weightsFromJson(activeJson, &activeError);
     if (!activeError.empty()) {
-        return fail(QString::fromStdString(activeError));
+        return fail(activeError);
     }
 
     WeightLearnerData::LoadResult load;
     if (selected) {
         const auto snapshot = HistoryStore::open(*selected);
-        if (!snapshot) return fail(QString::fromStdString(snapshot.error().detail));
+        if (!snapshot) return fail(snapshot.error().detail);
         load = WeightLearnerData::loadSamples(*snapshot);
     } else {
         load = WeightLearnerData::loadSamplesFromFile(history);
     }
     if (!load.error.empty()) {
-        return fail(QString::fromStdString(load.error));
+        return fail(load.error);
     }
 
     WeightLearner::Options options;
@@ -1247,26 +1363,26 @@ int runRadioLearn(QStringList arguments, bool json)
     options.minPositiveLabels = minSamples == 200 ? 20 : std::max(1, minSamples / 10);
     const WeightLearner::Result learned = WeightLearner::learn(load.samples, options);
     if (!learned.ok) {
-        return fail(QString::fromStdString(learned.error));
+        return fail(learned.error);
     }
 
-    QString profileName;
+    std::string profileName;
     if (!dryRun) {
-        profileName = QStringLiteral("learned-%1").arg(currentLocalDateCompact());
+        profileName = std::format("learned-{}", currentLocalDateCompact());
         RadioProfile learnedProfile = profiles.activeProfile();
         learnedProfile.weights = learned.suggestedWeights;
         learnedProfile.origin = RadioProfile::Origin::Learned;
-        if (!profiles.saveProfile(profileName.toStdString(), learnedProfile) || !profiles.save()) {
-            return fail(QStringLiteral("could not save radio profile"));
+        if (!profiles.saveProfile(profileName, learnedProfile) || !profiles.save()) {
+            return fail("could not save radio profile");
         }
     }
 
     if (json) {
         muzaiten::core::ConsoleWriter out(stdout);
-        out << jsonqt::toJsonQString(Json{
+        out << nj::dumpJson(Json{
             {"ok", true},
             {"dry_run", dryRun},
-            {"profile", profileName.isEmpty() ? Json(nullptr) : Json(jsonqt::jstr(profileName))},
+            {"profile", profileName.empty() ? Json(nullptr) : Json(profileName)},
             {"sample_count", learned.sampleCount},
             {"positive_labels", learned.positiveLabels},
             {"play_samples", load.playSamples},
@@ -1288,29 +1404,29 @@ int runRadioLearn(QStringList arguments, bool json)
     return 0;
 }
 
-int runRadioTaste(QStringList arguments)
+int runRadioTaste(std::vector<std::string> arguments)
 {
-    if (arguments.isEmpty()) {
-        return fail(QStringLiteral("radio-taste needs export, import, list or remove."));
+    if (arguments.empty()) {
+        return fail("radio-taste needs export, import, list or remove.");
     }
-    const QString verb = arguments.takeFirst();
+    const std::string verb = takeFirst(arguments);
     std::string error;
-    if (verb == QLatin1String("list") || verb == QLatin1String("remove")) {
-        if (verb == QLatin1String("remove")) {
-            if (arguments.size() != 1) return fail(QStringLiteral("radio-taste remove needs one seed name."));
+    if (verb == "list" || verb == "remove") {
+        if (verb == "remove") {
+            if (arguments.size() != 1) return fail("radio-taste remove needs one seed name.");
             StoreGeneration::process();
-            if (!TasteProfiles::remove(arguments.first().toStdString(), &error)) {
-                return fail(error.empty() ? QStringLiteral("radio-taste remove needs one seed name.") : QString::fromStdString(error));
+            if (!TasteProfiles::remove(arguments.front(), &error)) {
+                return fail(error.empty() ? "radio-taste remove needs one seed name." : error);
             }
             return 0;
         }
-        if (!arguments.isEmpty()) {
-            return fail(QStringLiteral("radio-taste list takes no arguments."));
+        if (!arguments.empty()) {
+            return fail("radio-taste list takes no arguments.");
         }
         StoreGeneration::process();
         std::map<std::string, TasteProfile> profiles;
         if (!TasteProfiles::load(&profiles, &error)) {
-            return fail(QString::fromStdString(error));
+            return fail(error);
         }
         muzaiten::core::ConsoleWriter out(stdout);
         for (const auto &[k, v] : profiles) {
@@ -1318,57 +1434,57 @@ int runRadioTaste(QStringList arguments)
         }
         return 0;
     }
-    const bool exporting = verb == QLatin1String("export");
-    if (!exporting && verb != QLatin1String("import")) {
-        return fail(QStringLiteral("Unknown radio-taste verb."));
+    const bool exporting = verb == "export";
+    if (!exporting && verb != "import") {
+        return fail("Unknown radio-taste verb.");
     }
     bool optIn = false;
     bool dryRun = false;
     bool replace = false;
     bool decades = false;
-    QString name;
-    QStringList files;
-    for (int i = 0; i < arguments.size(); ++i) {
-        const QString word = arguments.at(i);
-        if (word == QLatin1String("--dry-run")) {
+    std::string name;
+    std::vector<std::string> files;
+    for (int i = 0; i < static_cast<int>(arguments.size()); ++i) {
+        const std::string word = arguments.at(i);
+        if (word == "--dry-run") {
             dryRun = true;
-        } else if (word == QLatin1String("--replace")) {
+        } else if (word == "--replace") {
             replace = true;
-        } else if (exporting && word == QLatin1String("--opt-in")) {
+        } else if (exporting && word == "--opt-in") {
             optIn = true;
-        } else if (exporting && word == QLatin1String("--decades")) {
+        } else if (exporting && word == "--decades") {
             decades = true;
-        } else if (!exporting && word == QLatin1String("--name") && i + 1 < arguments.size()) {
+        } else if (!exporting && word == "--name" && i + 1 < static_cast<int>(arguments.size())) {
             name = arguments.at(++i);
-            if (name.startsWith(QLatin1String("--"))) {
-                return fail(QStringLiteral("radio-taste import --name needs a seed name."));
+            if (name.starts_with("--")) {
+                return fail("radio-taste import --name needs a seed name.");
             }
-        } else if (word.startsWith(QLatin1String("--"))) {
-            return fail(QStringLiteral("Unknown radio-taste option: %1.").arg(word));
+        } else if (word.starts_with("--")) {
+            return fail(std::format("Unknown radio-taste option: {}.", word));
         } else {
-            files.append(word);
+            files.push_back(word);
         }
     }
-    if (files.size() != 1 || files.first().isEmpty() || (!exporting && !TasteProfiles::validName(name.toStdString()))) {
-        return fail(QStringLiteral("radio-taste needs one local file; import also needs --name <seed>."));
+    if (files.size() != 1 || files.front().empty() || (!exporting && !TasteProfiles::validName(name))) {
+        return fail("radio-taste needs one local file; import also needs --name <seed>.");
     }
     TasteProfile profile;
     if (exporting) {
         if (!optIn) {
-            return fail(QStringLiteral("Taste export requires explicit opt-in on every invocation: --opt-in."));
+            return fail("Taste export requires explicit opt-in on every invocation: --opt-in.");
         }
         const auto generation = StoreGeneration::process();
         if (!TasteProfiles::fromLibrary(generation.library(), generation.features(), optIn,
                                        decades, &profile, &error, generation.selectedCore().get())) {
-            return fail(QString::fromStdString(error));
+            return fail(error);
         }
     } else {
         StoreGeneration::process();
-        if (!TasteProfiles::read(files.first().toStdString(), &profile, &error)) return fail(QString::fromStdString(error));
+        if (!TasteProfiles::read(files.front(), &profile, &error)) return fail(error);
     }
     std::string preview;
     if (!TasteProfiles::encode(profile, &preview, &error)) {
-        return fail(QString::fromStdString(error));
+        return fail(error);
     }
     muzaiten::core::ConsoleWriter out(stdout);
     out << preview;
@@ -1377,97 +1493,97 @@ int runRadioTaste(QStringList arguments)
     diagnostics << TasteProfiles::contentsDescription() << '\n';
     diagnostics.flush();
     if (exporting) {
-        if (!dryRun && !TasteProfiles::write(files.first().toStdString(), preview, replace, &error)) {
-            return fail(QString::fromStdString(error));
+        if (!dryRun && !TasteProfiles::write(files.front(), preview, replace, &error)) {
+            return fail(error);
         }
-    } else if (!TasteProfiles::importProfile(name.toStdString(), profile, replace, dryRun, &error)) {
-        return fail(QString::fromStdString(error));
+    } else if (!TasteProfiles::importProfile(name, profile, replace, dryRun, &error)) {
+        return fail(error);
     }
     diagnostics << (dryRun ? "Preview only; no file or seed saved.\n"
                           : exporting ? "Taste file saved locally.\n" : "Taste seed imported; selection is unchanged.\n");
     return 0;
 }
 
-int runRadioProfileExchange(const QString &verb, QStringList arguments, bool json)
+int runRadioProfileExchange(const std::string &verb, std::vector<std::string> arguments, bool json)
 {
-    const bool exporting = verb == QLatin1String("export");
+    const bool exporting = verb == "export";
     bool dryRun = false;
     bool replace = false;
     bool allowLearned = false;
-    QString profileName;
-    QStringList files;
-    for (int i = 0; i < arguments.size(); ++i) {
-        const QString word = arguments.at(i);
-        if (word == QLatin1String("--replace")) {
+    std::string profileName;
+    std::vector<std::string> files;
+    for (int i = 0; i < static_cast<int>(arguments.size()); ++i) {
+        const std::string word = arguments.at(i);
+        if (word == "--replace") {
             replace = true;
-        } else if (!exporting && word == QLatin1String("--dry-run")) {
+        } else if (!exporting && word == "--dry-run") {
             dryRun = true;
-        } else if (exporting && word == QLatin1String("--allow-learned")) {
+        } else if (exporting && word == "--allow-learned") {
             allowLearned = true;
-        } else if (exporting && word == QLatin1String("--profile")) {
-            if (++i >= arguments.size() || arguments.at(i).trimmed().isEmpty()
-                || arguments.at(i).startsWith(QLatin1String("--"))) {
-                return fail(QStringLiteral("radio-weights export --profile needs a profile name"));
+        } else if (exporting && word == "--profile") {
+            if (++i >= static_cast<int>(arguments.size()) || muzaiten::native::trimUnicode(arguments.at(i)).empty()
+                || arguments.at(i).starts_with("--")) {
+                return fail("radio-weights export --profile needs a profile name");
             }
             profileName = arguments.at(i);
-        } else if (word.startsWith(QLatin1String("--"))) {
-            return fail(QStringLiteral("unknown radio-weights %1 option: %2").arg(verb, word));
+        } else if (word.starts_with("--")) {
+            return fail(std::format("unknown radio-weights {} option: {}", verb, word));
         } else {
-            files.append(word);
+            files.push_back(word);
         }
     }
-    if (files.size() != 1 || files.first().isEmpty()) {
-        return fail(QStringLiteral("radio-weights %1 needs exactly one local file").arg(verb));
+    if (files.size() != 1 || files.front().empty()) {
+        return fail(std::format("radio-weights {} needs exactly one local file", verb));
     }
     RadioProfile profile;
     std::string error;
-    if (!exporting && !RadioProfileExchange::read(files.first().toStdString(), &profile, &error)) {
-        return fail(QString::fromStdString(error));
+    if (!exporting && !RadioProfileExchange::read(files.front(), &profile, &error)) {
+        return fail(error);
     }
     const auto generation = StoreGeneration::process();
     const std::string stateDir = AppPaths::stateDir(generation.profile(), true);
     muzaiten::native::LockFile instanceLock{std::filesystem::path(IpcSocket::lockPath(stateDir))};
     if (!exporting && !dryRun) {
         if (!muzaiten::native::ensureDir(std::filesystem::path(stateDir))) {
-            return fail(QStringLiteral("Could not prepare the muzaiten state directory"));
+            return fail("Could not prepare the muzaiten state directory");
         }
         if (!instanceLock.tryLock()) {
-            return fail(QStringLiteral("Close the running muzaiten app before importing a radio profile"));
+            return fail("Close the running muzaiten app before importing a radio profile");
         }
     }
     RadioProfileStore profiles;
     if (!loadRadioProfilesForExchange(generation, &profiles)) {
-        return fail(QStringLiteral("could not load radio profiles"));
+        return fail("could not load radio profiles");
     }
     bool exists = false;
     if (exporting) {
-        if (profileName.isEmpty()) {
-            profileName = QString::fromStdString(profiles.activeProfileName());
+        if (profileName.empty()) {
+            profileName = profiles.activeProfileName();
         }
-        const std::string profileNameStd = profileName.toStdString();
+        const std::string profileNameStd = profileName;
         const auto it = std::find_if(profiles.profiles().cbegin(), profiles.profiles().cend(),
                                     [&profileNameStd](const RadioProfile &entry) { return entry.name == profileNameStd; });
         if (it == profiles.profiles().cend()) {
-            return fail(QStringLiteral("radio-weights profile not found: %1").arg(profileName));
+            return fail(std::format("radio-weights profile not found: {}", profileName));
         }
         profile = *it;
-        if (!RadioProfileExchange::write(files.first().toStdString(), profile, allowLearned, replace, &error)) {
-            return fail(QString::fromStdString(error));
+        if (!RadioProfileExchange::write(files.front(), profile, allowLearned, replace, &error)) {
+            return fail(error);
         }
     } else {
         exists = std::any_of(profiles.profiles().cbegin(), profiles.profiles().cend(),
                              [&profile](const RadioProfile &entry) { return entry.name == profile.name; });
         if (!profiles.importProfile(profile, replace, dryRun, &error)) {
-            return fail(QString::fromStdString(error));
+            return fail(error);
         }
     }
     std::string preview;
     RadioProfileExchange::encode(profile, true, &preview, &error);
     muzaiten::core::ConsoleWriter out(stdout);
     if (json) {
-        out << jsonqt::toJsonQString(Json{
+        out << nj::dumpJson(Json{
             {"ok", true},
-            {"action", jsonqt::jstr(verb)},
+            {"action", verb},
             {"dry_run", dryRun},
             {"requires_replace", !exporting && exists},
             {"contents", RadioProfileExchange::contentsDescription()},
@@ -1490,48 +1606,48 @@ int runRadioProfileExchange(const QString &verb, QStringList arguments, bool jso
     return 0;
 }
 
-int runRadioWeights(QStringList arguments, bool json)
+int runRadioWeights(std::vector<std::string> arguments, bool json)
 {
-    if (arguments.isEmpty()) {
-        return fail(QStringLiteral("radio-weights needs a verb: get, set, save, apply, list, or remove"));
+    if (arguments.empty()) {
+        return fail("radio-weights needs a verb: get, set, save, apply, list, or remove");
     }
-    const QString verb = arguments.takeFirst();
-    if (verb == QLatin1String("export") || verb == QLatin1String("import")) {
+    const std::string verb = takeFirst(arguments);
+    if (verb == "export" || verb == "import") {
         return runRadioProfileExchange(verb, arguments, json);
     }
-    const QSet<QString> validVerbs{
-        QStringLiteral("get"),
-        QStringLiteral("set"),
-        QStringLiteral("save"),
-        QStringLiteral("apply"),
-        QStringLiteral("list"),
-        QStringLiteral("remove"),
+    const std::unordered_set<std::string> validVerbs{
+        "get",
+        "set",
+        "save",
+        "apply",
+        "list",
+        "remove",
     };
     if (!validVerbs.contains(verb)) {
-        return fail(QStringLiteral("radio-weights verb must be get, set, save, apply, list, or remove"));
+        return fail("radio-weights verb must be get, set, save, apply, list, or remove");
     }
-    if ((verb == QLatin1String("get") || verb == QLatin1String("list")) && !arguments.isEmpty()) {
-        return fail(QStringLiteral("radio-weights %1 does not take arguments").arg(verb));
+    if ((verb == "get" || verb == "list") && !arguments.empty()) {
+        return fail(std::format("radio-weights {} does not take arguments", verb));
     }
-    if ((verb == QLatin1String("save") || verb == QLatin1String("apply") || verb == QLatin1String("remove"))
+    if ((verb == "save" || verb == "apply" || verb == "remove")
         && arguments.size() != 1) {
-        return fail(QStringLiteral("radio-weights %1 needs exactly one profile name").arg(verb));
+        return fail(std::format("radio-weights {} needs exactly one profile name", verb));
     }
-    if (verb == QLatin1String("set") && arguments.size() != 1) {
-        return fail(QStringLiteral("radio-weights set needs exactly one JSON object"));
+    if (verb == "set" && arguments.size() != 1) {
+        return fail("radio-weights set needs exactly one JSON object");
     }
     const auto generation = StoreGeneration::process();
     RadioProfileStore profiles;
     if (!loadRadioProfiles(generation, &profiles)) {
-        return fail(QStringLiteral("could not load radio profiles"));
+        return fail("could not load radio profiles");
     }
 
     muzaiten::core::ConsoleWriter out(stdout);
 
-    if (verb == QLatin1String("get")) {
+    if (verb == "get") {
         const std::string active = activeWeightsJson(profiles);
         if (json) {
-            out << jsonqt::toJsonQString(Json{
+            out << nj::dumpJson(Json{
                 {"profile", profiles.activeProfileName()},
                 {"active", jsonObjectFromBytes(active)},
                 {"effective", jsonObjectFromBytes(active)},
@@ -1543,7 +1659,7 @@ int runRadioWeights(QStringList arguments, bool json)
         return 0;
     }
 
-    if (verb == QLatin1String("list")) {
+    if (verb == "list") {
         if (json) {
             Json array = Json::array();
             for (const RadioProfile &profile : profiles.profiles()) {
@@ -1554,7 +1670,7 @@ int runRadioWeights(QStringList arguments, bool json)
                     {"active", profile.name == profiles.activeProfileName()},
                 });
             }
-            out << jsonqt::toJsonQString(array) << '\n';
+            out << nj::dumpJson(array) << '\n';
         } else {
             for (const RadioProfile &profile : profiles.profiles()) {
                 out << (profile.name == profiles.activeProfileName() ? "* " : "  ")
@@ -1564,10 +1680,10 @@ int runRadioWeights(QStringList arguments, bool json)
         return 0;
     }
 
-    if (verb == QLatin1String("set")) {
-        const std::string raw = arguments.first().toStdString();
+    if (verb == "set") {
+        const std::string raw = arguments.front();
         TrackScorer::Weights weights;
-        QString error;
+        std::string error;
         if (!parseWeightsForCli(raw, &weights, &error)) {
             return fail(error);
         }
@@ -1576,11 +1692,11 @@ int runRadioWeights(QStringList arguments, bool json)
         if (!profiles.previewActiveProfile(activeProfile)
             || !profiles.commitActivePreview()
             || !profiles.save()) {
-            return fail(QStringLiteral("could not save radio profile"));
+            return fail("could not save radio profile");
         }
         const std::string compact = TrackScorer::weightsToJson(weights);
         if (json) {
-            out << jsonqt::toJsonQString(Json{
+            out << nj::dumpJson(Json{
                 {"ok", true},
                 {"action", "set"},
                 {"active", jsonObjectFromBytes(compact)},
@@ -1593,21 +1709,21 @@ int runRadioWeights(QStringList arguments, bool json)
         return 0;
     }
 
-    const QString profileName = arguments.first().trimmed();
-    if (profileName.isEmpty()) {
-        return fail(QStringLiteral("radio-weights %1 needs a non-empty profile name").arg(verb));
+    const std::string profileName = muzaiten::native::trimUnicode(arguments.front());
+    if (profileName.empty()) {
+        return fail(std::format("radio-weights {} needs a non-empty profile name", verb));
     }
 
-    if (verb == QLatin1String("save")) {
+    if (verb == "save") {
         const std::string snapshot = activeWeightsJson(profiles);
-        if (!profiles.saveProfile(profileName.toStdString(), profiles.activeProfile()) || !profiles.save()) {
-            return fail(QStringLiteral("could not save radio profile"));
+        if (!profiles.saveProfile(profileName, profiles.activeProfile()) || !profiles.save()) {
+            return fail("could not save radio profile");
         }
         if (json) {
-            out << jsonqt::toJsonQString(Json{
+            out << nj::dumpJson(Json{
                 {"ok", true},
                 {"action", "save"},
-                {"name", jsonqt::jstr(profileName)},
+                {"name", profileName},
                 {"weights", jsonObjectFromBytes(snapshot)},
             }) << '\n';
         } else {
@@ -1616,18 +1732,18 @@ int runRadioWeights(QStringList arguments, bool json)
         return 0;
     }
 
-    if (verb == QLatin1String("apply")) {
-        if (!profiles.setActiveProfileName(profileName.toStdString())) {
-            return fail(QStringLiteral("radio-weights profile not found: %1").arg(profileName));
+    if (verb == "apply") {
+        if (!profiles.setActiveProfileName(profileName)) {
+            return fail(std::format("radio-weights profile not found: {}", profileName));
         }
         if (!profiles.save()) {
-            return fail(QStringLiteral("could not save radio profile"));
+            return fail("could not save radio profile");
         }
         if (json) {
-            out << jsonqt::toJsonQString(Json{
+            out << nj::dumpJson(Json{
                 {"ok", true},
                 {"action", "apply"},
-                {"name", jsonqt::jstr(profileName)},
+                {"name", profileName},
                 {"active", jsonObjectFromBytes(activeWeightsJson(profiles))},
                 {"takes_effect", "next application launch"},
             }) << '\n';
@@ -1638,20 +1754,20 @@ int runRadioWeights(QStringList arguments, bool json)
         return 0;
     }
 
-    if (profileName == QLatin1String("Default")) {
-        return fail(QStringLiteral("radio-weights cannot remove the Default profile"));
+    if (profileName == "Default") {
+        return fail("radio-weights cannot remove the Default profile");
     }
-    if (!profiles.deleteProfile(profileName.toStdString())) {
-        return fail(QStringLiteral("radio-weights profile not found: %1").arg(profileName));
+    if (!profiles.deleteProfile(profileName)) {
+        return fail(std::format("radio-weights profile not found: {}", profileName));
     }
     if (!profiles.save()) {
-        return fail(QStringLiteral("could not save radio profile"));
+        return fail("could not save radio profile");
     }
     if (json) {
-        out << jsonqt::toJsonQString(Json{
+        out << nj::dumpJson(Json{
             {"ok", true},
             {"action", "remove"},
-            {"name", jsonqt::jstr(profileName)},
+            {"name", profileName},
         }) << '\n';
     } else {
         out << "radio-weights: removed profile " << profileName << '\n';
@@ -1667,41 +1783,40 @@ int runRadioWeights(QStringList arguments, bool json)
 // query match a kanji/accented row; for pure-ASCII rows the visible text already
 // matches, so we omit it to keep them clean. Colors use the standard 16-color
 // palette so they respect the terminal theme.
-QByteArray pickerRecord(const Search::SearchRecord &r)
+std::string pickerRecord(const Search::SearchRecord &r)
 {
-    const QString artist = oneLine(r.artistName.empty() ? QStringLiteral("Unknown Artist") : QString::fromStdString(r.artistName));
-    const QString album  = oneLine(r.albumTitle.empty() ? QStringLiteral("Unknown Album") : QString::fromStdString(r.albumTitle));
-    const QString title  = oneLine(r.title.empty() ? QString::fromStdString(r.filename) : QString::fromStdString(r.title));
-    const QString path   = oneLine(QString::fromStdString(r.path));
+    const std::string artist = oneLine(r.artistName.empty() ? "Unknown Artist" : r.artistName);
+    const std::string album  = oneLine(r.albumTitle.empty() ? "Unknown Album" : r.albumTitle);
+    const std::string title  = oneLine(r.title.empty() ? r.filename : r.title);
+    const std::string path   = oneLine(r.path);
 
     // ♪ and ▸ render one column wide, 💿 and 📁 two — so the narrow ones get an
     // extra space to align the text column across all rows (cf. ndl's
     // align_prefixes). The dim reading line is indented to match.
-    QString block = path + QLatin1Char('\n');                                 // line 1: hidden, for actions
-    block += QStringLiteral("\033[36m♪  %1\033[0m\n").arg(artist);            // cyan
-    block += QStringLiteral("\033[33m💿 %1\033[0m").arg(album);               // yellow
+    std::string block = path + '\n';                                 // line 1: hidden, for actions
+    block += std::format("\033[36m♪  {}\033[0m\n", artist);            // cyan
+    block += std::format("\033[33m💿 {}\033[0m", album);               // yellow
     if (!r.date.empty()) {
-        block += QStringLiteral(" \033[90m(%1)\033[0m").arg(oneLine(QString::fromStdString(r.date)));
+        block += std::format(" \033[90m({})\033[0m", oneLine(r.date));
     }
-    block += QLatin1Char('\n');
-    block += QStringLiteral("\033[32m▸  %1\033[0m").arg(title);               // green
+    block += '\n';
+    block += std::format("\033[32m▸  {}\033[0m", title);               // green
     if (r.durationMs > 0) {
-        block += QStringLiteral(" \033[90m[%1]\033[0m").arg(formatSeconds(static_cast<double>(r.durationMs) / 1000.0));
+        block += std::format(" \033[90m[{}]\033[0m", formatSeconds(static_cast<double>(r.durationMs) / 1000.0));
     }
-    block += QLatin1Char('\n');
-    block += QStringLiteral("\033[90m📁 %1\033[0m").arg(path);                // dim path (searchable)
+    block += '\n';
+    block += std::format("\033[90m📁 {}\033[0m", path);                // dim path (searchable)
 
     if (hasNonAscii(title + artist + album)) {
-        const QString norm = oneLine(QString::fromStdString(r.normTitle) + QLatin1Char(' ')
-                                     + QString::fromStdString(r.normArtist) + QLatin1Char(' ')
-                                     + QString::fromStdString(r.normAlbum)).replace(QChar(Search::Fold::kSegmentSeparator), QLatin1Char(' '));
-        if (!norm.trimmed().isEmpty()) {
-            block += QStringLiteral("\n\033[90m   %1\033[0m").arg(norm);      // dim romaji reading, aligned
+        std::string norm = oneLine(r.normTitle + ' ' + r.normArtist + ' ' + r.normAlbum);
+        std::ranges::replace(norm, Search::Fold::kSegmentSeparator, ' ');
+        if (!muzaiten::native::trimUnicode(norm).empty()) {
+            block += std::format("\n\033[90m   {}\033[0m", norm);      // dim romaji reading, aligned
         }
     }
 
-    QByteArray bytes = block.toUtf8();
-    bytes.append('\0');
+    std::string bytes = block;
+    bytes.push_back('\0');
     return bytes;
 }
 
@@ -1710,60 +1825,64 @@ QByteArray pickerRecord(const Search::SearchRecord &r)
 // selection, Alt-Return plays it — both via `muzaiten enqueue` over IPC.
 // fzf is launched before the index loads and records are streamed in, so the
 // TUI appears instantly and fills progressively.
-int runPicker(const QString &fzfPath, bool fuzzy, bool refresh)
+int runPicker(const std::string &fzfPath, bool fuzzy, bool refresh)
 {
     const auto generation = StoreGeneration::process();
     const auto library = generation.library();
-    const QString libraryPath = QString::fromStdString(library.path());
+    const std::string libraryPath = library.path();
     if (!pathExists(libraryPath)) {
-        return fail(QStringLiteral("library database not found at %1").arg(libraryPath));
+        return fail(std::format("library database not found at {}", libraryPath));
     }
-    const auto shellQuote = [](const QString &value) {
-        QString escaped = value;
-        escaped.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
-        return QLatin1Char('\'') + escaped + QLatin1Char('\'');
+    const auto shellQuote = [](const std::string &value) {
+        std::string escaped;
+        escaped.reserve(value.size() + 2);
+        escaped.push_back('\'');
+        for (char c : value) {
+            if (c == '\'') escaped.append("'\\''");
+            else escaped.push_back(c);
+        }
+        escaped.push_back('\'');
+        return escaped;
     };
     std::error_code selfEc;
     const auto selfExe = std::filesystem::read_symlink("/proc/self/exe", selfEc);
-    const QString selfPath = (!selfEc && !selfExe.empty())
-        ? QString::fromStdString(selfExe.string())
-        : QStringLiteral("muzaiten");
-    const QString quotedSelf = shellQuote(selfPath);
+    const std::string selfPath = (!selfEc && !selfExe.empty())
+        ? selfExe.string()
+        : "muzaiten";
+    const std::string quotedSelf = shellQuote(selfPath);
     // From the selected NUL records ({+f}), emit each path (line 1) NUL-separated
     // and pipe to `enqueue --stdin0`, so even thousands of marks fit (no ARG_MAX).
-    const QString extract = QStringLiteral(
-        "awk 'BEGIN{RS=\"\\0\"} NF{split($0,a,\"\\n\"); printf \"%s\\0\", a[1]}' {+f}");
-    const QString queueAction = QStringLiteral("execute-silent(%1 | %2 enqueue --stdin0)+clear-selection")
-                                    .arg(extract, quotedSelf);
-    const QString playAction = QStringLiteral("execute-silent(%1 | %2 enqueue --stdin0 --play)+clear-selection")
-                                   .arg(extract, quotedSelf);
+    const std::string extract = 
+        "awk 'BEGIN{RS=\"\\0\"} NF{split($0,a,\"\\n\"); printf \"%s\\0\", a[1]}' {+f}";
+    const std::string queueAction = std::format("execute-silent({} | {} enqueue --stdin0)+clear-selection", extract, quotedSelf);
+    const std::string playAction = std::format("execute-silent({} | {} enqueue --stdin0 --play)+clear-selection", extract, quotedSelf);
 
-    QStringList args{
-        QStringLiteral("--read0"), QStringLiteral("--ansi"), QStringLiteral("--multi"),
-        QStringLiteral("--height=100%"), QStringLiteral("--cycle"), QStringLiteral("--gap=1"),
-        QStringLiteral("--highlight-line"), QStringLiteral("--delimiter=\n"),
-        QStringLiteral("--with-nth=2.."),
-        QStringLiteral("--prompt=♪ "), QStringLiteral("--marker-multi-line=╻┃╹"),
-        QStringLiteral("--preview=printf '%s\\n' {} | tail -n +2"),
-        QStringLiteral("--preview-window=down:4:wrap:hidden"),
-        QStringLiteral("--bind=return:") + queueAction,
-        QStringLiteral("--bind=alt-return:") + playAction,
-        QStringLiteral("--bind=tab:toggle+down"),
-        QStringLiteral("--bind=ctrl-space:toggle"),
-        QStringLiteral("--bind=ctrl-a:select-all"),
-        QStringLiteral("--bind=ctrl-/:toggle-preview"),
-        QStringLiteral("--bind=esc:cancel"),
+    std::vector<std::string> args{
+        "--read0", "--ansi", "--multi",
+        "--height=100%", "--cycle", "--gap=1",
+        "--highlight-line", "--delimiter=\n",
+        "--with-nth=2..",
+        "--prompt=♪ ", "--marker-multi-line=╻┃╹",
+        "--preview=printf '%s\\n' {} | tail -n +2",
+        "--preview-window=down:4:wrap:hidden",
+        "--bind=return:" + queueAction,
+        "--bind=alt-return:" + playAction,
+        "--bind=tab:toggle+down",
+        "--bind=ctrl-space:toggle",
+        "--bind=ctrl-a:select-all",
+        "--bind=ctrl-/:toggle-preview",
+        "--bind=esc:cancel",
     };
     if (!fuzzy) {
-        args.prepend(QStringLiteral("--exact"));
+        args.insert(args.begin(), "--exact");
     }
 
-    const std::string fzfExe = fzfPath.toStdString();
+    const std::string fzfExe = fzfPath;
     std::vector<std::string> argStrings;
     argStrings.reserve(static_cast<size_t>(args.size()) + 1);
     argStrings.push_back(fzfExe);
-    for (const QString &a : args) {
-        argStrings.push_back(a.toStdString());
+    for (const std::string &a : args) {
+        argStrings.push_back(a);
     }
     std::vector<char *> argv;
     argv.reserve(argStrings.size() + 1);
@@ -1775,12 +1894,12 @@ int runPicker(const QString &fzfPath, bool fuzzy, bool refresh)
     int stdinPipe[2] = {-1, -1};
     int execErrPipe[2] = {-1, -1};
     if (::pipe2(stdinPipe, O_CLOEXEC) != 0) {
-        return fail(QStringLiteral("could not start fzf"));
+        return fail("could not start fzf");
     }
     if (::pipe2(execErrPipe, O_CLOEXEC) != 0) {
         ::close(stdinPipe[0]);
         ::close(stdinPipe[1]);
-        return fail(QStringLiteral("could not start fzf"));
+        return fail("could not start fzf");
     }
 
     const pid_t fzfPid = ::fork();
@@ -1789,7 +1908,7 @@ int runPicker(const QString &fzfPath, bool fuzzy, bool refresh)
         ::close(stdinPipe[1]);
         ::close(execErrPipe[0]);
         ::close(execErrPipe[1]);
-        return fail(QStringLiteral("could not start fzf"));
+        return fail("could not start fzf");
     }
     if (fzfPid == 0) {
         ::close(stdinPipe[1]);
@@ -1817,7 +1936,7 @@ int runPicker(const QString &fzfPath, bool fuzzy, bool refresh)
         ::close(stdinPipe[1]);
         int st = 0;
         while (::waitpid(fzfPid, &st, 0) < 0 && errno == EINTR) {}
-        return fail(QStringLiteral("could not start fzf"));
+        return fail("could not start fzf");
     }
 
     int stdinFd = stdinPipe[1];
@@ -1839,11 +1958,11 @@ int runPicker(const QString &fzfPath, bool fuzzy, bool refresh)
         if (pipeClosed || stdinFd < 0) {
             return; // user already quit; stop feeding
         }
-        const QByteArray payload = pickerRecord(r);
+        const std::string payload = pickerRecord(r);
         size_t offset = 0;
         const size_t total = static_cast<size_t>(payload.size());
         while (offset < total) {
-            const ssize_t n = ::write(stdinFd, payload.constData() + offset, total - offset);
+            const ssize_t n = ::write(stdinFd, payload.data() + offset, total - offset);
             if (n > 0) {
                 offset += static_cast<size_t>(n);
                 continue;
@@ -1881,30 +2000,29 @@ int runPicker(const QString &fzfPath, bool fuzzy, bool refresh)
 // required). With no query in a terminal it launches an fzf picker; piped, it
 // dumps the whole library. Default output is TSV; --plain a human block; --json
 // an array.
-int runSearch(QStringList arguments, bool json)
+int runSearch(std::vector<std::string> arguments, bool json)
 {
     bool refresh = false, plain = false, fuzzy = false, clearCache = false, cacheInfo = false;
     int limit = 0;
-    QStringList queryWords;
-    for (int i = 0; i < arguments.size(); ++i) {
-        const QString w = arguments.at(i);
-        if (w == QLatin1String("--limit")) {
-            bool ok = false;
-            if (i + 1 >= arguments.size() || (limit = arguments.at(++i).toInt(&ok)) <= 0 || !ok) {
-                return fail(QStringLiteral("search --limit needs a positive number"));
+    std::vector<std::string> queryWords;
+    for (int i = 0; i < static_cast<int>(arguments.size()); ++i) {
+        const std::string w = arguments.at(i);
+        if (w == "--limit") {
+            if (i + 1 >= static_cast<int>(arguments.size()) || !parseIntStrict(arguments.at(++i), limit) || limit <= 0) {
+                return fail("search --limit needs a positive number");
             }
-        } else if (w == QLatin1String("--refresh")) {
+        } else if (w == "--refresh") {
             refresh = true;
-        } else if (w == QLatin1String("--cache-info")) {
+        } else if (w == "--cache-info") {
             cacheInfo = true;
-        } else if (w == QLatin1String("--plain")) {
+        } else if (w == "--plain") {
             plain = true;
-        } else if (w == QLatin1String("--fuzzy")) {
+        } else if (w == "--fuzzy") {
             fuzzy = true;
-        } else if (w == QLatin1String("--clear-cache")) {
+        } else if (w == "--clear-cache") {
             clearCache = true;
-        } else if (w.startsWith(QLatin1String("--"))) {
-            return fail(QStringLiteral("unknown search option \"%1\"").arg(w));
+        } else if (w.starts_with("--")) {
+            return fail(std::format("unknown search option \"{}\"", w));
         } else {
             queryWords.push_back(w);
         }
@@ -1912,24 +2030,24 @@ int runSearch(QStringList arguments, bool json)
 
     if (clearCache) {
         const auto generation = StoreGeneration::process();
-        QString path;
+        std::string path;
         const bool removed = SearchCli::clearCache(&path, generation.selectedCore());
-        std::fprintf(stderr, removed ? "cleared cache: %s\n" : "no cache to clear: %s\n", qPrintable(path));
+        std::fprintf(stderr, removed ? "cleared cache: %s\n" : "no cache to clear: %s\n", (path).c_str());
         return 0;
     }
 
     // No query on a terminal with fzf → interactive picker. It loads (and streams)
     // its own data, so we dispatch before the blocking loadIndex below.
-    if (cacheInfo && !queryWords.isEmpty()) return fail(QStringLiteral("search --cache-info takes no query"));
-    if (queryWords.isEmpty() && !cacheInfo) {
+    if (cacheInfo && !queryWords.empty()) return fail("search --cache-info takes no query");
+    if (queryWords.empty() && !cacheInfo) {
         const bool isTty = ::isatty(fileno(stdout)) != 0;
-        const QString fzf = findExecutableInPath(QStringLiteral("fzf"));
-        if (isTty && !fzf.isEmpty() && !plain && !json) {
+        const std::string fzf = findExecutableInPath("fzf");
+        if (isTty && !fzf.empty() && !plain && !json) {
             return runPicker(fzf, fuzzy, refresh);
         }
-        if (isTty && fzf.isEmpty()) {
-            return fail(QStringLiteral("no query given and fzf not found; install fzf for the "
-                                       "interactive picker, pass a query, or pipe for a full dump"));
+        if (isTty && fzf.empty()) {
+            return fail("no query given and fzf not found; install fzf for the "
+                                       "interactive picker, pass a query, or pipe for a full dump");
         }
         // Piped / --plain / --json with no query → fall through to the full dump.
     }
@@ -1943,7 +2061,7 @@ int runSearch(QStringList arguments, bool json)
     if (cacheInfo) {
         const Json info{
             {"schema", "muzaiten-search-cache/1"},
-            {"reason", jsonqt::jstr(load.cacheReason)},
+            {"reason", load.cacheReason},
             {"used_cache", load.usedCache},
             {"rebuilt", load.rebuilt},
             {"source_revision", static_cast<int64_t>(load.sourceRevision)},
@@ -1955,21 +2073,21 @@ int runSearch(QStringList arguments, bool json)
 
     // Select which records to emit: the matched set, or the whole library (dump).
     std::vector<Search::ScoredResult> results; // owns the matched records; outlives the pointers below
-    QVector<const Search::SearchRecord *> records;
-    if (queryWords.isEmpty()) {
+    std::vector<const Search::SearchRecord *> records;
+    if (queryWords.empty()) {
         for (const Search::SearchRecord &r : index.records()) {
             records.push_back(&r);
         }
     } else {
-        const Search::SearchQuery query = Search::SearchQuery::parse(queryWords.join(QLatin1Char(' ')).toStdString());
+        const Search::SearchQuery query = Search::SearchQuery::parse(joinStd(queryWords, " "));
         int total = 0;
         results = index.match(query, fuzzy, {}, &total);
-        records.reserve(static_cast<qsizetype>(results.size()));
+        records.reserve(static_cast<std::ptrdiff_t>(results.size()));
         for (const Search::ScoredResult &sr : results) {
             records.push_back(&sr.rec);
         }
     }
-    if (limit > 0 && records.size() > limit) {
+    if (limit > 0 && static_cast<int>(records.size()) > limit) {
         records.resize(limit);
     }
 
@@ -1991,7 +2109,7 @@ int runSearch(QStringList arguments, bool json)
             if (!portable.empty()) row["portable"] = portable;
             array.push_back(std::move(row));
         }
-        out << jsonqt::toJsonQString(array) << '\n';
+        out << nj::dumpJson(array) << '\n';
         return 0;
     }
 
@@ -1999,7 +2117,7 @@ int runSearch(QStringList arguments, bool json)
         if (plain) {
             out << searchHumanLine(*r) << '\n' << "  " << r->path << '\n';
         } else {
-            const QString rating = r->rating0To100 >= 0 ? QString::number(r->rating0To100) : QString();
+            const std::string rating = r->rating0To100 >= 0 ? std::to_string(r->rating0To100) : std::string();
             out << tsvField(r->path) << '\t' << tsvField(r->title) << '\t' << tsvField(r->artistName) << '\t'
                 << tsvField(r->albumTitle) << '\t' << tsvField(r->date) << '\t'
                 << r->durationMs << '\t' << rating << '\n';
@@ -2008,83 +2126,82 @@ int runSearch(QStringList arguments, bool json)
     return 0;
 }
 
-int runSemanticSearch(QStringList arguments, bool json)
+int runSemanticSearch(std::vector<std::string> arguments, bool json)
 {
     bool jsonOut = json;
     bool useCache = true;
     int limit = defaultSemanticSearchLimit;
-    QByteArray queryVectorJson;
-    QStringList queryWords;
+    std::string queryVectorJson;
+    std::vector<std::string> queryWords;
 
-    for (int i = 0; i < arguments.size(); ++i) {
-        const QString word = arguments.at(i);
-        if (word == QLatin1String("--json")) {
+    for (int i = 0; i < static_cast<int>(arguments.size()); ++i) {
+        const std::string word = arguments.at(i);
+        if (word == "--json") {
             jsonOut = true;
-        } else if (word == QLatin1String("--no-cache")) {
+        } else if (word == "--no-cache") {
             useCache = false;
-        } else if (word == QLatin1String("--limit")) {
-            bool ok = false;
-            if (i + 1 >= arguments.size() || (limit = arguments.at(++i).toInt(&ok)) <= 0 || !ok) {
-                return fail(QStringLiteral("semantic-search --limit needs a positive number"));
+        } else if (word == "--limit") {
+            if (i + 1 >= static_cast<int>(arguments.size()) || !parseIntStrict(arguments.at(++i), limit) || limit <= 0) {
+                return fail("semantic-search --limit needs a positive number");
             }
-        } else if (word == QLatin1String("--query-vector-json")) {
-            if (i + 1 >= arguments.size()) {
-                return fail(QStringLiteral("semantic-search --query-vector-json needs a JSON vector"));
+        } else if (word == "--query-vector-json") {
+            if (i + 1 >= static_cast<int>(arguments.size())) {
+                return fail("semantic-search --query-vector-json needs a JSON vector");
             }
-            queryVectorJson = arguments.at(++i).toUtf8();
-        } else if (word.startsWith(QLatin1String("--"))) {
-            return fail(QStringLiteral("unknown semantic-search option \"%1\"").arg(word));
+            queryVectorJson = arguments.at(++i);
+        } else if (word.starts_with("--")) {
+            return fail(std::format("unknown semantic-search option \"{}\"", word));
         } else {
             queryWords.push_back(word);
         }
     }
 
-    if (queryWords.isEmpty()) {
-        return fail(QStringLiteral("semantic-search needs a text query"));
+    if (queryWords.empty()) {
+        return fail("semantic-search needs a text query");
     }
-    const QString queryText = queryWords.join(QLatin1Char(' ')).trimmed();
-    if (queryText.isEmpty()) {
-        return fail(QStringLiteral("semantic-search needs a non-empty text query"));
+    const std::string queryText = muzaiten::native::trimUnicode(joinStd(queryWords, " "));
+    if (queryText.empty()) {
+        return fail("semantic-search needs a non-empty text query");
     }
 
     const auto stores = StoreGeneration::process();
     const auto selected = stores.selectedCore();
-    const QString featurePath = QString::fromStdString(stores.features(false));
+    const std::string featurePath = stores.features(false);
     if (!pathExists(featurePath)) {
-        return fail(QStringLiteral("features.sqlite not found at %1").arg(featurePath));
+        return fail(std::format("features.sqlite not found at {}", featurePath));
     }
-    FeatureStore rawFeatures(featurePath.toStdString());
+    FeatureStore rawFeatures(featurePath);
     if (!rawFeatures.isOpen()) {
-        return fail(QStringLiteral("features.sqlite unsupported or unreadable at %1").arg(featurePath));
+        return fail(std::format("features.sqlite unsupported or unreadable at {}", featurePath));
     }
     const auto library = stores.library(false);
-    const QString libraryPath = QString::fromStdString(library.path());
+    const std::string libraryPath = library.path();
     if (!pathExists(libraryPath)) {
-        return fail(QStringLiteral("library database not found at %1").arg(libraryPath));
+        return fail(std::format("library database not found at {}", libraryPath));
     }
     Database db("muzaiten-semantic-search-" + muzaiten::native::randomUuidV4());
-    if (!(selected ? db.openReadOnly(library.path()) : db.open(library.path()))) return fail(QString::fromStdString(db.lastError()));
+    if (!(selected ? db.openReadOnly(library.path()) : db.open(library.path()))) return fail(db.lastError());
     std::optional<CoreStore> core;
     SelectedRadioLibrary::SnapshotHandle snapHandle;
     SelectedRadioLibrary::Files files;
     std::unique_ptr<FeatureStore> selectedFeatures;
     if (selected) {
         auto snapshot = CoreStore::open(*selected);
-        if (!snapshot) return fail(QString::fromStdString(snapshot.error().detail));
+        if (!snapshot) return fail(snapshot.error().detail);
         core.emplace(std::move(*snapshot));
         auto handle = SelectedRadioLibrary::openSnapshot(*core, db, *selected, /*allowCompile=*/true);
-        if (!handle) return fail(QString::fromStdString(handle.error().detail));
+        if (!handle) return fail(handle.error().detail);
         snapHandle = std::move(*handle);
         if (snapHandle.snapshot && !snapHandle.hasBridged) {
             selectedFeatures = SelectedRadioLibrary::analysis(rawFeatures, *snapHandle.snapshot);
         } else {
             auto available = SelectedRadioLibrary::read(*core, db, &*selected);
-            if (!available) return fail(QString::fromStdString(available.error().detail));
+            if (!available) return fail(available.error().detail);
             files = std::move(*available);
             selectedFeatures = SelectedRadioLibrary::analysis(rawFeatures, files);
         }
         if (!selectedFeatures->activeSemanticGeneration().valid() || !selectedFeatures->hasUsableEmbedding())
-            return fail(QStringLiteral("No qualified audio embeddings are available for the selected library"));
+            return fail("No qualified audio embeddings are available for the selected library");
     }
     auto &features = selectedFeatures ? *selectedFeatures : rawFeatures;
 
@@ -2104,37 +2221,37 @@ int runSemanticSearch(QStringList arguments, bool json)
     Json queryMetadata = Json::object();
     std::vector<float> queryVector;
     bool fromCache = false;
-    const std::string queryTextStd = queryText.toStdString();
-    if (!queryVectorJson.isEmpty()) {
+    const std::string queryTextStd = queryText;
+    if (!queryVectorJson.empty()) {
         queryVector = QueryEmbedding::parseVectorJson(
-            std::string_view(queryVectorJson.constData(), static_cast<std::size_t>(queryVectorJson.size())), &vectorError);
+            std::string_view(queryVectorJson.data(), static_cast<std::size_t>(queryVectorJson.size())), &vectorError);
     } else if (useCache && cacheIdentity.valid()) {
         QueryVectorCache cache(QueryVectorCache::defaultPath());
         queryVector = cache.lookup(cacheIdentity, queryTextStd);
         fromCache = !queryVector.empty();
     }
-    if (queryVector.empty() && queryVectorJson.isEmpty()) {
+    if (queryVector.empty() && queryVectorJson.empty()) {
         QueryEmbedding::Result embedded = QueryEmbedding::viaFeatures(queryTextStd, stores.settings(false),
-            featurePath.toStdString(), semanticQueryTimeoutMs);
+            featurePath, semanticQueryTimeoutMs);
         queryVector = std::move(embedded.vector);
         queryMetadata = std::move(embedded.metadata);
         vectorError = std::move(embedded.error);
     }
     if (queryVector.empty()) {
-        return fail(vectorError.empty() ? QStringLiteral("semantic-search could not build a query embedding")
-                                        : QString::fromStdString(vectorError));
+        return fail(vectorError.empty() ? "semantic-search could not build a query embedding"
+                                        : vectorError);
     }
-    if (queryVectorJson.isEmpty() && !fromCache && features.schemaVersion() >= 5) {
+    if (queryVectorJson.empty() && !fromCache && features.schemaVersion() >= 5) {
         const auto generation = features.activeSemanticGeneration();
         const bool matches = generation.valid()
-            && jsonqt::qstr(queryMetadata, "capability").toStdString() == generation.capability
-            && jsonqt::qstr(queryMetadata, "model").toStdString() == generation.model
-            && jsonqt::qstr(queryMetadata, "checkpoint_sha256").toStdString() == generation.checkpointSha256
-            && jsonqt::qstr(queryMetadata, "feature_revision").toStdString() == generation.featureRevision
-            && jsonqt::intField(queryMetadata, "dim") == generation.vectorDimension;
+            && nj::getString(queryMetadata, "capability") == generation.capability
+            && nj::getString(queryMetadata, "model") == generation.model
+            && nj::getString(queryMetadata, "checkpoint_sha256") == generation.checkpointSha256
+            && nj::getString(queryMetadata, "feature_revision") == generation.featureRevision
+            && nj::getInt(queryMetadata, "dim") == generation.vectorDimension;
         if (!matches) {
-            return fail(QStringLiteral(
-                "semantic query generation does not match the active features.sqlite generation; refresh semantic features"));
+            return fail(
+                "semantic query generation does not match the active features.sqlite generation; refresh semantic features");
         }
         if (useCache && cacheIdentity.valid()) {
             QueryVectorCache cache(QueryVectorCache::defaultPath());
@@ -2142,10 +2259,10 @@ int runSemanticSearch(QStringList arguments, bool json)
         }
     }
 
-    QString rankError;
-    const QVector<SemanticSearchResult> results = rankSemanticMatches(queryVector, features, db, limit, &rankError,
+    std::string rankError;
+    const std::vector<SemanticSearchResult> results = rankSemanticMatches(queryVector, features, db, limit, &rankError,
         core ? &*core : nullptr, files, core ? &snapHandle : nullptr);
-    if (results.isEmpty() && !rankError.isEmpty()) {
+    if (results.empty() && !rankError.empty()) {
         return fail(rankError);
     }
 
@@ -2155,13 +2272,13 @@ int runSemanticSearch(QStringList arguments, bool json)
         for (const SemanticSearchResult &result : results) {
             array.push_back(semanticResultJson(result));
         }
-        out << jsonqt::toJsonQString(array) << '\n';
+        out << nj::dumpJson(array) << '\n';
         return 0;
     }
 
     for (const SemanticSearchResult &result : results) {
         const Track &track = result.member.track;
-        out << QString::number(result.score, 'f', 6) << '\t'
+        out << std::format("{:.6f}", result.score) << '\t'
             << tsvField(track.path) << '\t'
             << tsvField(track.title) << '\t'
             << tsvField(track.artistName) << '\t'
@@ -2170,48 +2287,48 @@ int runSemanticSearch(QStringList arguments, bool json)
     return 0;
 }
 
-int runGenreReport(QStringList arguments, bool json)
+int runGenreReport(std::vector<std::string> arguments, bool json)
 {
     bool plain = false;
-    for (const QString &word : arguments) {
-        if (word == QLatin1String("--plain")) {
+    for (const std::string &word : arguments) {
+        if (word == "--plain") {
             plain = true;
-        } else if (word.startsWith(QLatin1String("--"))) {
-            return fail(QStringLiteral("unknown genre-report option \"%1\"").arg(word));
+        } else if (word.starts_with("--")) {
+            return fail(std::format("unknown genre-report option \"{}\"", word));
         } else {
-            return fail(QStringLiteral("genre-report does not take positional arguments"));
+            return fail("genre-report does not take positional arguments");
         }
     }
 
     const auto generation = StoreGeneration::process();
     const auto selected = generation.selectedCore();
     const auto library = generation.library();
-    const QString libraryPath = QString::fromStdString(library.path());
+    const std::string libraryPath = library.path();
     if (!pathExists(libraryPath)) {
-        return fail(QStringLiteral("library database not found at %1").arg(libraryPath));
+        return fail(std::format("library database not found at {}", libraryPath));
     }
 
     Database db("muzaiten-genre-report-" + muzaiten::native::randomUuidV4());
     if (!(selected ? db.openReadOnly(library.path()) : db.open(library.path()))) {
-        return fail(QString::fromStdString(db.lastError()));
+        return fail(db.lastError());
     }
 
     int taggedTrackTotal = 0;
     std::vector<GenreCuration::ReportRow> rows;
     if (selected) {
         const auto core = CoreStore::open(*selected);
-        if (!core) return fail(QString::fromStdString(core.error().detail));
+        if (!core) return fail(core.error().detail);
         const auto settings = core->genreSettings();
-        if (!settings) return fail(QString::fromStdString(settings.error().detail));
+        if (!settings) return fail(settings.error().detail);
         auto report = GenreCuration::buildReportRows(*core, db, *settings, &taggedTrackTotal);
-        if (!report) return fail(QString::fromStdString(report.error().detail));
+        if (!report) return fail(report.error().detail);
         rows = std::move(*report);
     } else {
         rows = GenreCuration::buildReportRows(db, &taggedTrackTotal);
     }
     if (json) {
         muzaiten::core::ConsoleWriter out(stdout);
-        out << jsonqt::toJsonQString(genreRowsToJson(rows)) << '\n';
+        out << nj::dumpJson(genreRowsToJson(rows)) << '\n';
     } else if (plain) {
         printGenreReportTsv(rows, taggedTrackTotal);
     } else {
@@ -2220,36 +2337,36 @@ int runGenreReport(QStringList arguments, bool json)
     return 0;
 }
 
-int runFeaturesStatus(QStringList arguments, bool json)
+int runFeaturesStatus(std::vector<std::string> arguments, bool json)
 {
-    if (!arguments.isEmpty()) {
-        return fail(QStringLiteral("features-status does not take arguments"));
+    if (!arguments.empty()) {
+        return fail("features-status does not take arguments");
     }
 
     muzaiten::core::ConsoleWriter out(stdout);
-    const QString path = featuresDbPath();
+    const std::string path = featuresDbPath();
     if (!pathExists(path)) {
-        const QString message = QStringLiteral("features.sqlite not found");
+        const std::string message = "features.sqlite not found";
         if (json) {
-            out << jsonqt::toJsonQString(featureStatusJson(path, false, false, {}, -1, message)) << '\n';
+            out << nj::dumpJson(featureStatusJson(path, false, false, {}, -1, message)) << '\n';
         } else {
             out << message << " at " << path << '\n';
         }
         return 0;
     }
 
-    FeatureStore store(path.toStdString());
+    FeatureStore store(path);
     if (!store.isOpen()) {
-        const QString message = QStringLiteral("features.sqlite unsupported or unreadable");
+        const std::string message = "features.sqlite unsupported or unreadable";
         if (json) {
-            out << jsonqt::toJsonQString(featureStatusJson(path, true, false, {}, -1, message)) << '\n';
+            out << nj::dumpJson(featureStatusJson(path, true, false, {}, -1, message)) << '\n';
         }
-        return fail(QStringLiteral("%1 at %2").arg(message, path));
+        return fail(std::format("{} at {}", message, path));
     }
 
     const FeatureStore::Status status = store.status();
     if (json) {
-        out << jsonqt::toJsonQString(featureStatusJson(path, true, true, status, store.schemaVersion())) << '\n';
+        out << nj::dumpJson(featureStatusJson(path, true, true, status, store.schemaVersion())) << '\n';
         return 0;
     }
 
@@ -2279,43 +2396,41 @@ int runFeaturesStatus(QStringList arguments, bool json)
     return 0;
 }
 
-int runDuplicateGroups(QStringList arguments, bool json)
+int runDuplicateGroups(std::vector<std::string> arguments, bool json)
 {
     int minSize = 2;
-    while (!arguments.isEmpty()) {
-        const QString word = arguments.takeFirst();
-        if (word == QLatin1String("--min-size")) {
-            if (arguments.isEmpty()) {
-                return fail(QStringLiteral("duplicate-groups --min-size needs a value"));
+    while (!arguments.empty()) {
+        const std::string word = takeFirst(arguments);
+        if (word == "--min-size") {
+            if (arguments.empty()) {
+                return fail("duplicate-groups --min-size needs a value");
             }
-            bool ok = false;
-            minSize = arguments.takeFirst().toInt(&ok);
-            if (!ok || minSize < 1) {
-                return fail(QStringLiteral("duplicate-groups --min-size needs a positive integer"));
+            if (!parseIntStrict(takeFirst(arguments), minSize) || minSize < 1) {
+                return fail("duplicate-groups --min-size needs a positive integer");
             }
         } else {
-            return fail(QStringLiteral("unknown duplicate-groups option \"%1\"").arg(word));
+            return fail(std::format("unknown duplicate-groups option \"{}\"", word));
         }
     }
 
-    const QString featurePath = featuresDbPath();
+    const std::string featurePath = featuresDbPath();
     if (!pathExists(featurePath)) {
-        return fail(QStringLiteral("features.sqlite not found at %1").arg(featurePath));
+        return fail(std::format("features.sqlite not found at {}", featurePath));
     }
-    FeatureStore features(featurePath.toStdString());
+    FeatureStore features(featurePath);
     if (!features.isOpen()) {
-        return fail(QStringLiteral("features.sqlite unsupported or unreadable at %1").arg(featurePath));
+        return fail(std::format("features.sqlite unsupported or unreadable at {}", featurePath));
     }
     const auto generation = StoreGeneration::process();
     const auto selected = generation.selectedCore();
     const auto library = generation.library();
-    const QString libraryPath = QString::fromStdString(library.path());
+    const std::string libraryPath = library.path();
     if (!pathExists(libraryPath)) {
-        return fail(QStringLiteral("library database not found at %1").arg(libraryPath));
+        return fail(std::format("library database not found at {}", libraryPath));
     }
     Database db("muzaiten-duplicate-groups-" + muzaiten::native::randomUuidV4());
     if (!(selected ? db.openReadOnly(library.path()) : db.open(library.path()))) {
-        return fail(QString::fromStdString(db.lastError()));
+        return fail(db.lastError());
     }
 
     muzaiten::core::ConsoleWriter out(stdout);
@@ -2324,10 +2439,10 @@ int runDuplicateGroups(QStringList arguments, bool json)
     std::unordered_map<std::int64_t, std::string> pins;
     if (selected) {
         auto snapshot = CoreStore::open(*selected);
-        if (!snapshot) return fail(QString::fromStdString(snapshot.error().detail));
+        if (!snapshot) return fail(snapshot.error().detail);
         core = std::move(*snapshot);
         auto read = SelectedRadioLibrary::read(*core, db, &*selected);
-        if (!read) return fail(QString::fromStdString(read.error().detail));
+        if (!read) return fail(read.error().detail);
         files = std::move(*read);
     } else {
         pins = db.contentGroupPins();
@@ -2350,7 +2465,7 @@ int runDuplicateGroups(QStringList arguments, bool json)
             }
         }
         const auto members = duplicateMembers(db, analysis, groupId, pinnedPath, core ? &files : nullptr);
-        if (members.size() < minSize) {
+        if (static_cast<int>(members.size()) < minSize) {
             continue;
         }
         std::vector<QualityRank::Copy> copies;
@@ -2388,34 +2503,34 @@ int runDuplicateGroups(QStringList arguments, bool json)
     }
 
     if (json) {
-        out << jsonqt::toJsonQString(groupsJson) << '\n';
+        out << nj::dumpJson(groupsJson) << '\n';
     } else if (printed == 0) {
         out << "duplicate-groups: no groups with at least " << minSize << " library members\n";
     }
     return 0;
 }
 
-QString editCoreContentPin(const StoreGeneration &generation, const FeatureStore &features,
-    qint64 groupId, const QString &path)
+std::string editCoreContentPin(const StoreGeneration &generation, const FeatureStore &features,
+    std::int64_t groupId, const std::string &path)
 {
     Database config("muzaiten-core-pin-" + muzaiten::native::randomUuidV4());
-    if (!config.openReadOnly(generation.library(false).path())) return QString::fromStdString(config.lastError());
-    const std::string pathStd = path.toStdString();
+    if (!config.openReadOnly(generation.library(false).path())) return config.lastError();
+    const std::string pathStd = path;
     muzaiten::native::EventLoop loop;
     muzaiten::native::EventLoopScope loopScope(&loop);
-    QString error;
+    std::string error;
     DomainCoordinator owner(*generation.selectedHistory(), DomainOpen::ExistingPair, [&](CoreResult<void> opened) {
-        const auto finish = [&](QString message) {
+        const auto finish = [&](std::string message) {
             error = std::move(message);
             owner.close([&] { loop.quit(); });
         };
-        if (!opened) return finish(QString::fromStdString(opened.error().detail));
+        if (!opened) return finish(opened.error().detail);
         const auto core = CoreStore::open(*generation.selectedCore());
-        if (!core) return finish(QString::fromStdString(core.error().detail));
+        if (!core) return finish(core.error().detail);
         const auto files = SelectedRadioLibrary::read(*core, config);
-        if (!files) return finish(QString::fromStdString(files.error().detail));
+        if (!files) return finish(files.error().detail);
         const auto installation = core->installation();
-        if (!installation) return finish(QString::fromStdString(installation.error().detail));
+        if (!installation) return finish(installation.error().detail);
         EditRadioAnnotations edit{RadioAnnotation::ContentPin, nowEpochMs(), {}};
         bool matched = pathStd.empty();
         const auto analysis = SelectedRadioLibrary::analysis(features, *files);
@@ -2426,14 +2541,14 @@ QString editCoreContentPin(const StoreGeneration &generation, const FeatureStore
             matched |= chosen;
             edit.values.emplace_back(file->second.track.localFile->id, chosen);
         }
-        if (!matched) return finish(QStringLiteral("The path is not a Core file in the content group"));
+        if (!matched) return finish("The path is not a Core file in the content group");
         if (edit.values.empty()) return finish({});
         const auto commandId = muzaiten::native::randomUuidV4();
         const auto sent = owner.submit({}, CoreCommand{commandId, std::move(edit), installation->frontier},
             [finish](CoreResult<CoreCommandOutcome> saved) {
-                finish(saved ? QString() : QString::fromStdString(saved.error().detail));
+                finish(saved ? std::string() : saved.error().detail);
             });
-        if (!sent) finish(QString::fromStdString(sent.error().detail));
+        if (!sent) finish(sent.error().detail);
     });
     loop.run();
     return error;
@@ -2450,10 +2565,9 @@ Json checkpointLineage(const CheckpointLineage &lineage)
 
 Json checkpointSegment(const muzaiten::musicdata::BundleRecoveryPoint &segment)
 {
-    const QByteArray digest(reinterpret_cast<const char *>(segment.digest.data()), segment.digest.size());
     return Json{
         {"generation", segment.generation},
-        {"sha256", digest.toHex().toStdString()},
+        {"sha256", muzaiten::native::toHex(std::span<const std::uint8_t>(segment.digest.data(), segment.digest.size()))},
     };
 }
 
@@ -2525,17 +2639,17 @@ Json recoveryScanSummary(const CheckpointRecoveryScan &scan)
 int checkpointError(const CoreError &error)
 {
     if (error.code == CoreErrorCode::ResourceRefused) {
-        fail(QStringLiteral("RESOURCE-REFUSED: %1").arg(QString::fromStdString(error.detail)));
+        fail(std::format("RESOURCE-REFUSED: {}", error.detail));
         return 3;
     }
-    return fail(QString::fromStdString(error.detail));
+    return fail(error.detail);
 }
 
 int recoveryInspectionError(const CoreError &error)
 {
     if (error.code != CoreErrorCode::Cancelled && error.code != CoreErrorCode::Busy)
         return checkpointError(error);
-    fail(QString::fromStdString(error.detail));
+    fail(error.detail);
     return error.code == CoreErrorCode::Cancelled ? 130 : 4;
 }
 
@@ -2554,31 +2668,32 @@ bool installRecoveryCancellation()
     return sigaction(SIGINT, &action, nullptr) == 0 && sigaction(SIGTERM, &action, nullptr) == 0;
 }
 
-std::optional<muzaiten::musicdata::BundleRecoveryPoint> checkpointChoice(const QStringList &args)
+std::optional<muzaiten::musicdata::BundleRecoveryPoint> checkpointChoice(const std::vector<std::string> &args)
 {
-    const auto encoded = args[6].toLatin1();
-    const auto digest = QByteArray::fromHex(encoded);
-    muzaiten::musicdata::BundleRecoveryPoint wanted{args[5].toStdString(), {}};
-    if (digest.size() != static_cast<qsizetype>(wanted.digest.size()) || digest.toHex() != encoded)
+    const auto &encoded = args[6];
+    const auto digest = muzaiten::native::fromHex(encoded);
+    muzaiten::musicdata::BundleRecoveryPoint wanted{args[5], {}};
+    if (!digest || digest->size() != wanted.digest.size()
+        || muzaiten::native::toHex(*digest) != encoded)
         return std::nullopt;
-    std::ranges::copy(digest, wanted.digest.begin());
+    std::ranges::copy(*digest, wanted.digest.begin());
     return wanted;
 }
 
-int runRecoveryInspection(const QStringList &args, const std::filesystem::path &directory)
+int runRecoveryInspection(const std::vector<std::string> &args, const std::filesystem::path &directory)
 {
     if (!installRecoveryCancellation())
-        return fail(QStringLiteral("Cannot install checkpoint cancellation handler"));
+        return fail("Cannot install checkpoint cancellation handler");
     const auto stopped = [] { return recoveryInterrupted != 0; };
     Json output = Json::object();
-    if (args[0] == QLatin1String("discover")) {
+    if (args[0] == "discover") {
         const auto scan = discoverCheckpoints(directory, {}, stopped);
         if (!scan) return recoveryInspectionError(scan.error());
         output = recoveryScanSummary(*scan);
     } else {
-        const CheckpointLineage lineage{args[2].toStdString(), args[3].toStdString(), args[4].toStdString()};
+        const CheckpointLineage lineage{args[2], args[3], args[4]};
         const auto wanted = checkpointChoice(args);
-        if (!wanted) return fail(QStringLiteral("Checkpoint SHA-256 must be 64 lowercase hexadecimal digits"));
+        if (!wanted) return fail("Checkpoint SHA-256 must be 64 lowercase hexadecimal digits");
         const auto point = inspectCheckpoint(directory, lineage, *wanted, {}, stopped);
         if (!point) return recoveryInspectionError(point.error());
         output = recoveryPointSummary(*point);
@@ -2588,26 +2703,26 @@ int runRecoveryInspection(const QStringList &args, const std::filesystem::path &
     return 0;
 }
 
-int runCheckpointRestore(QStringList args, const std::filesystem::path &source)
+int runCheckpointRestore(std::vector<std::string> args, const std::filesystem::path &source)
 {
-    if (args.size() < 10) return fail(QStringLiteral("Use checkpoint restore with an exact choice and --own-library"));
-    auto options = args.mid(9);
-    if (options.removeAll(QStringLiteral("--own-library")) != 1)
-        return fail(QStringLiteral("Confirm the source is your own library with --own-library"));
-    const auto prefix = options.removeAll(QStringLiteral("--accept-prefix"));
+    if (args.size() < 10) return fail("Use checkpoint restore with an exact choice and --own-library");
+    auto options = sliceVec(args, 9);
+    if (removeAll(options, "--own-library") != 1)
+        return fail("Confirm the source is your own library with --own-library");
+    const auto prefix = removeAll(options, "--accept-prefix");
     std::string listener;
-    if (options.size() == 2 && options[0] == QLatin1String("--listener")) {
-        listener = options[1].toStdString();
-        if (!listener.starts_with("listener_")) return fail(QStringLiteral("Invalid restore listener"));
+    if (options.size() == 2 && options[0] == "--listener") {
+        listener = options[1];
+        if (!listener.starts_with("listener_")) return fail("Invalid restore listener");
         options.clear();
     }
-    if (!options.empty() || prefix > 1) return fail(QStringLiteral("Invalid checkpoint restore options"));
+    if (!options.empty() || prefix > 1) return fail("Invalid checkpoint restore options");
     const auto point = checkpointChoice(args);
-    if (!point) return fail(QStringLiteral("Checkpoint SHA-256 must be 64 lowercase hexadecimal digits"));
-    if (!installRecoveryCancellation()) return fail(QStringLiteral("Cannot install checkpoint cancellation handler"));
-    const RestoreCheckpoint command{source, args[7].toStdString(),
-        {args[2].toStdString(), args[3].toStdString(), args[4].toStdString()}, *point,
-        args[8].toStdString(), std::move(listener), prefix == 1};
+    if (!point) return fail("Checkpoint SHA-256 must be 64 lowercase hexadecimal digits");
+    if (!installRecoveryCancellation()) return fail("Cannot install checkpoint cancellation handler");
+    const RestoreCheckpoint command{source, args[7],
+        {args[2], args[3], args[4]}, *point,
+        args[8], std::move(listener), prefix == 1};
     const auto result = restoreCheckpoint(command, {}, [] { return recoveryInterrupted != 0; });
     if (!result) return recoveryInspectionError(result.error());
     const Json output{
@@ -2622,31 +2737,31 @@ int runCheckpointRestore(QStringList args, const std::filesystem::path &source)
     return 0;
 }
 
-QString personalStateName(PersonalState state)
+std::string personalStateName(PersonalState state)
 {
     switch (state) {
-    case PersonalState::Unobserved: return QStringLiteral("unobserved");
-    case PersonalState::Set: return QStringLiteral("set");
-    case PersonalState::Cleared: return QStringLiteral("cleared");
-    case PersonalState::Erased: return QStringLiteral("erased");
-    case PersonalState::Withheld: return QStringLiteral("withheld");
+    case PersonalState::Unobserved: return "unobserved";
+    case PersonalState::Set: return "set";
+    case PersonalState::Cleared: return "cleared";
+    case PersonalState::Erased: return "erased";
+    case PersonalState::Withheld: return "withheld";
     }
-    return QStringLiteral("unobserved");
+    return "unobserved";
 }
 
-QString ratingReasonName(RatingReason reason)
+std::string ratingReasonName(RatingReason reason)
 {
     switch (reason) {
-    case RatingReason::None: return QStringLiteral("none");
-    case RatingReason::Causal: return QStringLiteral("causal");
-    case RatingReason::OriginPreference: return QStringLiteral("origin_preference");
-    case RatingReason::Time: return QStringLiteral("time");
-    case RatingReason::AllCleared: return QStringLiteral("all_cleared");
-    case RatingReason::NumberOverClear: return QStringLiteral("number_over_clear");
-    case RatingReason::Highest: return QStringLiteral("highest");
-    case RatingReason::Id: return QStringLiteral("id");
+    case RatingReason::None: return "none";
+    case RatingReason::Causal: return "causal";
+    case RatingReason::OriginPreference: return "origin_preference";
+    case RatingReason::Time: return "time";
+    case RatingReason::AllCleared: return "all_cleared";
+    case RatingReason::NumberOverClear: return "number_over_clear";
+    case RatingReason::Highest: return "highest";
+    case RatingReason::Id: return "id";
     }
-    return QStringLiteral("none");
+    return "none";
 }
 
 Json preferenceValueJson(const std::optional<Preference> &value)
@@ -2655,14 +2770,14 @@ Json preferenceValueJson(const std::optional<Preference> &value)
     return *value == Preference::Like ? Json("like") : Json("dislike");
 }
 
-QString reconciliationJsonName(ListenerReconciliation value)
+std::string reconciliationJsonName(ListenerReconciliation value)
 {
     switch (value) {
-    case ListenerReconciliation::None: return QStringLiteral("none");
-    case ListenerReconciliation::Link: return QStringLiteral("link");
-    case ListenerReconciliation::KeepSeparate: return QStringLiteral("keep-separate");
+    case ListenerReconciliation::None: return "none";
+    case ListenerReconciliation::Link: return "link";
+    case ListenerReconciliation::KeepSeparate: return "keep-separate";
     }
-    return QStringLiteral("none");
+    return "none";
 }
 
 Json restoreListenersJson(const std::vector<RestoreListenerSummary> &items)
@@ -2680,11 +2795,11 @@ Json restoreListenersJson(const std::vector<RestoreListenerSummary> &items)
     return out;
 }
 
-bool parseUsedCheckpointDestination(const QString &argument, std::filesystem::path &destination,
-    std::optional<AppPaths::Profile> &targetProfile, QString &error)
+bool parseUsedCheckpointDestination(const std::string &argument, std::filesystem::path &destination,
+    std::optional<AppPaths::Profile> &targetProfile, std::string &error)
 {
-    if (argument != QLatin1String("--ordinary")) {
-        destination = argument.toStdString();
+    if (argument != "--ordinary") {
+        destination = argument;
         targetProfile.reset();
         return true;
     }
@@ -2692,7 +2807,7 @@ bool parseUsedCheckpointDestination(const QString &argument, std::filesystem::pa
     const auto ordinary = AppPaths::ordinaryProfile();
     if (!resolved.root.empty() || resolved.data != ordinary.data || resolved.state != ordinary.state
         || resolved.cache != ordinary.cache || resolved.config != ordinary.config) {
-        error = QStringLiteral("Cannot use --ordinary with isolated or overridden storage paths");
+        error = "Cannot use --ordinary with isolated or overridden storage paths";
         return false;
     }
     destination.clear();
@@ -2700,44 +2815,44 @@ bool parseUsedCheckpointDestination(const QString &argument, std::filesystem::pa
     return true;
 }
 
-int runCheckpointPreview(const QStringList &args, const std::filesystem::path &source)
+int runCheckpointPreview(const std::vector<std::string> &args, const std::filesystem::path &source)
 {
     if (args.size() < 8)
-        return fail(QStringLiteral("Use checkpoint preview with an exact choice and existing private root or --ordinary"));
+        return fail("Use checkpoint preview with an exact choice and existing private root or --ordinary");
     const auto point = checkpointChoice(args);
-    if (!point) return fail(QStringLiteral("Checkpoint SHA-256 must be 64 lowercase hexadecimal digits"));
+    if (!point) return fail("Checkpoint SHA-256 must be 64 lowercase hexadecimal digits");
 
     std::filesystem::path destination;
     std::optional<AppPaths::Profile> targetProfile;
-    QString destinationError;
+    std::string destinationError;
     if (!parseUsedCheckpointDestination(args[7], destination, targetProfile, destinationError))
         return fail(destinationError);
 
-    QStringList options = args.mid(8);
+    std::vector<std::string> options = sliceVec(args, 8);
     bool acceptPrefix = false;
     std::string priorGeneration, listener;
-    while (!options.isEmpty()) {
-        const auto opt = options.takeFirst();
-        if (opt == QLatin1String("--accept-prefix")) {
-            if (acceptPrefix) return fail(QStringLiteral("Duplicate --accept-prefix option"));
+    while (!options.empty()) {
+        const auto opt = takeFirst(options);
+        if (opt == "--accept-prefix") {
+            if (acceptPrefix) return fail("Duplicate --accept-prefix option");
             acceptPrefix = true;
-        } else if (opt == QLatin1String("--prior-generation")) {
-            if (options.isEmpty() || !priorGeneration.empty())
-                return fail(QStringLiteral("Invalid --prior-generation option"));
-            priorGeneration = options.takeFirst().toStdString();
-        } else if (opt == QLatin1String("--listener")) {
-            if (options.isEmpty() || !listener.empty())
-                return fail(QStringLiteral("Invalid --listener option"));
-            listener = options.takeFirst().toStdString();
-            if (!listener.starts_with("listener_")) return fail(QStringLiteral("Invalid preview listener"));
+        } else if (opt == "--prior-generation") {
+            if (options.empty() || !priorGeneration.empty())
+                return fail("Invalid --prior-generation option");
+            priorGeneration = takeFirst(options);
+        } else if (opt == "--listener") {
+            if (options.empty() || !listener.empty())
+                return fail("Invalid --listener option");
+            listener = takeFirst(options);
+            if (!listener.starts_with("listener_")) return fail("Invalid preview listener");
         } else {
-            return fail(QStringLiteral("Invalid checkpoint preview option"));
+            return fail("Invalid checkpoint preview option");
         }
     }
 
-    if (!installRecoveryCancellation()) return fail(QStringLiteral("Cannot install checkpoint cancellation handler"));
+    if (!installRecoveryCancellation()) return fail("Cannot install checkpoint cancellation handler");
     const PreviewCheckpointRestore command{source, std::move(destination),
-        {args[2].toStdString(), args[3].toStdString(), args[4].toStdString()}, *point,
+        {args[2], args[3], args[4]}, *point,
         std::move(priorGeneration), std::move(listener), acceptPrefix, std::move(targetProfile)};
     const auto result = previewCheckpointRestore(command, {}, [] { return recoveryInterrupted != 0; });
     if (!result) return recoveryInspectionError(result.error());
@@ -2747,13 +2862,13 @@ int runCheckpointPreview(const QStringList &args, const std::filesystem::path &s
     for (const auto &row : result->ratings) {
         ratings.push_back(Json{
             {"subject", row.subject},
-            {"local_state", jsonqt::jstr(personalStateName(row.localState))},
+            {"local_state", personalStateName(row.localState)},
             {"local_score", row.localScore ? Json(static_cast<int>(*row.localScore)) : Json(nullptr)},
-            {"source_state", jsonqt::jstr(personalStateName(row.sourceState))},
+            {"source_state", personalStateName(row.sourceState)},
             {"source_score", row.sourceScore ? Json(static_cast<int>(*row.sourceScore)) : Json(nullptr)},
-            {"linked_active_state", jsonqt::jstr(personalStateName(row.linkedActiveState))},
+            {"linked_active_state", personalStateName(row.linkedActiveState)},
             {"linked_active_score", row.linkedActiveScore ? Json(static_cast<int>(*row.linkedActiveScore)) : Json(nullptr)},
-            {"linked_reason", jsonqt::jstr(ratingReasonName(row.linkedReason))},
+            {"linked_reason", ratingReasonName(row.linkedReason)},
             {"linked_conflict", row.linkedConflict},
             {"linked_competing_heads", static_cast<int64_t>(row.linkedCompetingHeads)},
             {"equal_score", row.equalScore},
@@ -2764,11 +2879,11 @@ int runCheckpointPreview(const QStringList &args, const std::filesystem::path &s
     for (const auto &row : result->preferences) {
         preferences.push_back(Json{
             {"subject", row.subject},
-            {"local_state", jsonqt::jstr(personalStateName(row.localState))},
+            {"local_state", personalStateName(row.localState)},
             {"local_value", preferenceValueJson(row.localValue)},
-            {"source_state", jsonqt::jstr(personalStateName(row.sourceState))},
+            {"source_state", personalStateName(row.sourceState)},
             {"source_value", preferenceValueJson(row.sourceValue)},
-            {"linked_state", jsonqt::jstr(personalStateName(row.linkedState))},
+            {"linked_state", personalStateName(row.linkedState)},
             {"linked_value", preferenceValueJson(row.linkedValue)},
             {"linked_conflict", row.linkedConflict},
             {"linked_competing_heads", static_cast<int64_t>(row.linkedCompetingHeads)},
@@ -2781,7 +2896,7 @@ int runCheckpointPreview(const QStringList &args, const std::filesystem::path &s
             {"listener", row.listener},
             {"subject", row.subject},
             {"kind", row.kind},
-            {"state", jsonqt::jstr(personalStateName(row.state))},
+            {"state", personalStateName(row.state)},
             {"score", row.score ? Json(static_cast<int>(*row.score)) : Json(nullptr)},
             {"preference", preferenceValueJson(row.preference)},
             {"origin", row.origin},
@@ -2820,62 +2935,62 @@ int runCheckpointPreview(const QStringList &args, const std::filesystem::path &s
     return 0;
 }
 
-int runCheckpointActivate(const QStringList &args, const std::filesystem::path &source)
+int runCheckpointActivate(const std::vector<std::string> &args, const std::filesystem::path &source)
 {
     if (args.size() < 11)
-        return fail(QStringLiteral("Use checkpoint activate with an exact choice, destination, prior generation, operation ID and --own-library"));
+        return fail("Use checkpoint activate with an exact choice, destination, prior generation, operation ID and --own-library");
     const auto point = checkpointChoice(args);
-    if (!point) return fail(QStringLiteral("Checkpoint SHA-256 must be 64 lowercase hexadecimal digits"));
+    if (!point) return fail("Checkpoint SHA-256 must be 64 lowercase hexadecimal digits");
 
-    QStringList options = args.mid(10);
+    std::vector<std::string> options = sliceVec(args, 10);
     bool ownLibrary = false;
     bool acceptPrefix = false;
     bool sawLink = false;
     bool sawKeepSeparate = false;
     std::string listener, legacyAdoption;
-    while (!options.isEmpty()) {
-        const auto opt = options.takeFirst();
-        if (opt == QLatin1String("--own-library")) {
-            if (ownLibrary) return fail(QStringLiteral("Duplicate --own-library option"));
+    while (!options.empty()) {
+        const auto opt = takeFirst(options);
+        if (opt == "--own-library") {
+            if (ownLibrary) return fail("Duplicate --own-library option");
             ownLibrary = true;
-        } else if (opt == QLatin1String("--accept-prefix")) {
-            if (acceptPrefix) return fail(QStringLiteral("Duplicate --accept-prefix option"));
+        } else if (opt == "--accept-prefix") {
+            if (acceptPrefix) return fail("Duplicate --accept-prefix option");
             acceptPrefix = true;
-        } else if (opt == QLatin1String("--link-listeners")) {
-            if (sawLink) return fail(QStringLiteral("Duplicate --link-listeners option"));
+        } else if (opt == "--link-listeners") {
+            if (sawLink) return fail("Duplicate --link-listeners option");
             sawLink = true;
-        } else if (opt == QLatin1String("--keep-separate")) {
-            if (sawKeepSeparate) return fail(QStringLiteral("Duplicate --keep-separate option"));
+        } else if (opt == "--keep-separate") {
+            if (sawKeepSeparate) return fail("Duplicate --keep-separate option");
             sawKeepSeparate = true;
-        } else if (opt == QLatin1String("--bridge-successor")) {
-            if (options.isEmpty() || !legacyAdoption.empty())
-                return fail(QStringLiteral("Invalid --bridge-successor option"));
-            legacyAdoption = options.takeFirst().toStdString();
-            if (!GenerationId::parse(legacyAdoption)) return fail(QStringLiteral("Invalid legacy adoption generation"));
-        } else if (opt == QLatin1String("--listener")) {
-            if (options.isEmpty() || !listener.empty())
-                return fail(QStringLiteral("Invalid --listener option"));
-            listener = options.takeFirst().toStdString();
-            if (!listener.starts_with("listener_")) return fail(QStringLiteral("Invalid activation listener"));
+        } else if (opt == "--bridge-successor") {
+            if (options.empty() || !legacyAdoption.empty())
+                return fail("Invalid --bridge-successor option");
+            legacyAdoption = takeFirst(options);
+            if (!GenerationId::parse(legacyAdoption)) return fail("Invalid legacy adoption generation");
+        } else if (opt == "--listener") {
+            if (options.empty() || !listener.empty())
+                return fail("Invalid --listener option");
+            listener = takeFirst(options);
+            if (!listener.starts_with("listener_")) return fail("Invalid activation listener");
         } else {
-            return fail(QStringLiteral("Invalid checkpoint activate option"));
+            return fail("Invalid checkpoint activate option");
         }
     }
-    if (!ownLibrary) return fail(QStringLiteral("Confirm the source is your own library with --own-library"));
+    if (!ownLibrary) return fail("Confirm the source is your own library with --own-library");
     if (sawLink && sawKeepSeparate)
-        return fail(QStringLiteral("Choose either --link-listeners or --keep-separate, not both"));
+        return fail("Choose either --link-listeners or --keep-separate, not both");
 
     const auto reconciliation = sawLink ? ListenerReconciliation::Link
         : sawKeepSeparate ? ListenerReconciliation::KeepSeparate : ListenerReconciliation::None;
-    if (!installRecoveryCancellation()) return fail(QStringLiteral("Cannot install checkpoint cancellation handler"));
+    if (!installRecoveryCancellation()) return fail("Cannot install checkpoint cancellation handler");
     std::filesystem::path destination;
     std::optional<AppPaths::Profile> targetProfile;
-    QString destinationError;
+    std::string destinationError;
     if (!parseUsedCheckpointDestination(args[7], destination, targetProfile, destinationError))
         return fail(destinationError);
     const ActivateCheckpointRestore command{source, std::move(destination),
-        {args[2].toStdString(), args[3].toStdString(), args[4].toStdString()}, *point,
-        args[8].toStdString(), args[9].toStdString(), std::move(listener), reconciliation, acceptPrefix,
+        {args[2], args[3], args[4]}, *point,
+        args[8], args[9], std::move(listener), reconciliation, acceptPrefix,
         std::move(legacyAdoption), std::move(targetProfile)};
     const auto result = activateCheckpointRestore(command, {}, [] { return recoveryInterrupted != 0; });
     if (!result) return recoveryInspectionError(result.error());
@@ -2885,7 +3000,7 @@ int runCheckpointActivate(const QStringList &args, const std::filesystem::path &
         {"prior_generation", result->priorGeneration},
         {"local_listener", result->localListener},
         {"reconciled_listener", result->reconciledListener ? Json(*result->reconciledListener) : Json(nullptr)},
-        {"reconciliation", jsonqt::jstr(reconciliationJsonName(result->reconciliation))},
+        {"reconciliation", reconciliationJsonName(result->reconciliation)},
         {"source", checkpointLineage(result->source)},
         {"tip", checkpointSegment(result->point)},
         {"installed", checkpointLineage(result->installed)},
@@ -2895,27 +3010,27 @@ int runCheckpointActivate(const QStringList &args, const std::filesystem::path &
     return 0;
 }
 
-int runCheckpoint(const QStringList &args)
+int runCheckpoint(const std::vector<std::string> &args)
 {
-    const auto verb = args.value(0);
-    const auto directory = std::filesystem::path(args.value(1).toStdString());
-    if (verb == QLatin1String("restore")) return runCheckpointRestore(args, directory);
-    if (verb == QLatin1String("survivor")) return runCheckpointSurvivor(args, directory);
-    if (verb == QLatin1String("preview")) return runCheckpointPreview(args, directory);
-    if (verb == QLatin1String("activate")) return runCheckpointActivate(args, directory);
-    if ((verb == QLatin1String("discover") && args.size() == 2)
-        || (verb == QLatin1String("inspect") && args.size() == 7))
+    const auto verb = vecValue(args, 0);
+    const auto directory = std::filesystem::path(vecValue(args, 1));
+    if (verb == "restore") return runCheckpointRestore(args, directory);
+    if (verb == "survivor") return runCheckpointSurvivor(args, directory);
+    if (verb == "preview") return runCheckpointPreview(args, directory);
+    if (verb == "activate") return runCheckpointActivate(args, directory);
+    if ((verb == "discover" && args.size() == 2)
+        || (verb == "inspect" && args.size() == 7))
         return runRecoveryInspection(args, directory);
     Json output = Json::object();
-    if (verb == QLatin1String("verify") && args.size() == 5) {
-        const CheckpointLineage lineage{args[2].toStdString(), args[3].toStdString(), args[4].toStdString()};
+    if (verb == "verify" && args.size() == 5) {
+        const CheckpointLineage lineage{args[2], args[3], args[4]};
         const auto manifest = verifyCheckpoint(directory, lineage);
         if (!manifest) return checkpointError(manifest.error());
         output = checkpointSummary(*manifest);
-    } else if ((verb == QLatin1String("advance") || verb == QLatin1String("compact")) && args.size() == 2) {
+    } else if ((verb == "advance" || verb == "compact") && args.size() == 2) {
         const auto path = StoreGeneration::process().selectedHistory();
-        if (!path) return fail(QStringLiteral("Checkpoint publication requires a selected isolated generation"));
-        const auto mode = verb == QLatin1String("compact") ? CheckpointMode::Compact : CheckpointMode::Advance;
+        if (!path) return fail("Checkpoint publication requires a selected isolated generation");
+        const auto mode = verb == "compact" ? CheckpointMode::Compact : CheckpointMode::Advance;
         muzaiten::native::EventLoop loop;
         muzaiten::native::EventLoopScope loopScope(&loop);
         CoreResult<CheckpointOutcome> written = std::unexpected(CoreError{CoreErrorCode::Unopened, "Checkpoint producer is unopened"});
@@ -2945,60 +3060,59 @@ int runCheckpoint(const QStringList &args)
             {"serialized_bytes", static_cast<int64_t>(metrics.serializedBytes)},
         };
     } else {
-        return fail(QStringLiteral("Use checkpoint advance, compact, verify, discover, inspect, restore, preview, activate or survivor with the required arguments"));
+        return fail("Use checkpoint advance, compact, verify, discover, inspect, restore, preview, activate or survivor with the required arguments");
     }
     std::printf("%s\n", muzaiten::native::dumpJsonSafe(output).c_str());
     return 0;
 }
 
-int runPinCopy(QStringList arguments, bool json)
+int runPinCopy(std::vector<std::string> arguments, bool json)
 {
     if (arguments.size() != 2) {
-        return fail(QStringLiteral("pin-copy needs <group-id> <path>"));
+        return fail("pin-copy needs <group-id> <path>");
     }
-    bool ok = false;
-    const qint64 groupId = arguments.at(0).toLongLong(&ok);
-    if (!ok || groupId < 0) {
-        return fail(QStringLiteral("pin-copy needs a non-negative group id"));
+    std::int64_t groupId = -1;
+    if (!parseInt64Strict(arguments.at(0), groupId) || groupId < 0) {
+        return fail("pin-copy needs a non-negative group id");
     }
-    const QString path = arguments.at(1);
+    const std::string path = arguments.at(1);
     const auto generation = StoreGeneration::process();
-    const QString featurePath = QString::fromStdString(generation.features());
+    const std::string featurePath = generation.features();
     if (!pathExists(featurePath)) {
-        return fail(QStringLiteral("features.sqlite not found at %1").arg(featurePath));
+        return fail(std::format("features.sqlite not found at {}", featurePath));
     }
-    FeatureStore features(featurePath.toStdString());
+    FeatureStore features(featurePath);
     if (!features.isOpen()) {
-        return fail(QStringLiteral("features.sqlite unsupported or unreadable at %1").arg(featurePath));
+        return fail(std::format("features.sqlite unsupported or unreadable at {}", featurePath));
     }
     if (generation.selectedCore()) {
         const auto error = editCoreContentPin(generation, features, groupId, path);
-        if (!error.isEmpty()) return fail(error);
+        if (!error.empty()) return fail(error);
     } else {
         const auto groupPaths = features.pathsInGroup(groupId);
-        const std::string pathStd = path.toStdString();
+        const std::string pathStd = path;
         if (std::find(groupPaths.begin(), groupPaths.end(), pathStd) == groupPaths.end())
-            return fail(QStringLiteral("path is not a member of content group %1").arg(groupId));
+            return fail(std::format("path is not a member of content group {}", groupId));
         const auto library = generation.library();
-        const QString libraryPath = QString::fromStdString(library.path());
+        const std::string libraryPath = library.path();
         if (!pathExists(libraryPath)) {
-            return fail(QStringLiteral("library database not found at %1").arg(libraryPath));
+            return fail(std::format("library database not found at {}", libraryPath));
         }
         Database db("muzaiten-pin-copy-" + muzaiten::native::randomUuidV4());
         if (!db.open(library.path())) {
-            return fail(QString::fromStdString(db.lastError()));
+            return fail(db.lastError());
         }
         if (!db.setContentGroupPin(groupId, pathStd)) {
-            return fail(QString::fromStdString(db.lastError()));
+            return fail(db.lastError());
         }
     }
 
     muzaiten::core::ConsoleWriter out(stdout);
     if (json) {
-        out << jsonqt::toJsonQString(Json{
+        out << nj::dumpJson(Json{
             {"ok", true},
             {"content_group_id", static_cast<int64_t>(groupId)},
-            {"pinned_path", jsonqt::jstr(path)},
+            {"pinned_path", path},
         }) << '\n';
     } else {
         out << "pin-copy: group " << groupId << " -> " << path << '\n';
@@ -3006,40 +3120,39 @@ int runPinCopy(QStringList arguments, bool json)
     return 0;
 }
 
-int runUnpinCopy(QStringList arguments, bool json)
+int runUnpinCopy(std::vector<std::string> arguments, bool json)
 {
     if (arguments.size() != 1) {
-        return fail(QStringLiteral("unpin-copy needs <group-id>"));
+        return fail("unpin-copy needs <group-id>");
     }
-    bool ok = false;
-    const qint64 groupId = arguments.at(0).toLongLong(&ok);
-    if (!ok || groupId < 0) {
-        return fail(QStringLiteral("unpin-copy needs a non-negative group id"));
+    std::int64_t groupId = -1;
+    if (!parseInt64Strict(arguments.at(0), groupId) || groupId < 0) {
+        return fail("unpin-copy needs a non-negative group id");
     }
     const auto generation = StoreGeneration::process();
     if (generation.selectedCore()) {
         FeatureStore features(generation.features(false));
-        if (!features.isOpen()) return fail(QStringLiteral("Analysis features are unavailable"));
+        if (!features.isOpen()) return fail("Analysis features are unavailable");
         const auto error = editCoreContentPin(generation, features, groupId, {});
-        if (!error.isEmpty()) return fail(error);
+        if (!error.empty()) return fail(error);
     } else {
         const auto library = generation.library();
-        const QString libraryPath = QString::fromStdString(library.path());
+        const std::string libraryPath = library.path();
         if (!pathExists(libraryPath)) {
-            return fail(QStringLiteral("library database not found at %1").arg(libraryPath));
+            return fail(std::format("library database not found at {}", libraryPath));
         }
         Database db("muzaiten-unpin-copy-" + muzaiten::native::randomUuidV4());
         if (!db.open(library.path())) {
-            return fail(QString::fromStdString(db.lastError()));
+            return fail(db.lastError());
         }
         if (!db.removeContentGroupPin(groupId)) {
-            return fail(QString::fromStdString(db.lastError()));
+            return fail(db.lastError());
         }
     }
 
     muzaiten::core::ConsoleWriter out(stdout);
     if (json) {
-        out << jsonqt::toJsonQString(Json{
+        out << nj::dumpJson(Json{
             {"ok", true},
             {"content_group_id", static_cast<int64_t>(groupId)},
         }) << '\n';
@@ -3054,42 +3167,42 @@ auto legacyGenreSettings(const StoreGeneration &generation, Read read)
 {
     using Result = decltype(read(std::declval<Database &>()));
     const auto library = generation.library();
-    const QString libraryPath = QString::fromStdString(library.path());
+    const std::string libraryPath = library.path();
     if (!pathExists(libraryPath)) {
-        return Result(std::unexpected(QStringLiteral("library database not found at %1").arg(libraryPath)));
+        return Result(std::unexpected(std::format("library database not found at {}", libraryPath)));
     }
-    if (!pathExists(QString::fromStdString(IpcSocket::lockPath(generation.profile().state)))) {
-        LegacySource::inspectForStartup(LegacySource::Store::Library, libraryPath, QString::fromStdString(generation.profile().cache));
+    if (!pathExists(IpcSocket::lockPath(generation.profile().state))) {
+        LegacySource::inspectForStartup(LegacySource::Store::Library, libraryPath, generation.profile().cache);
     }
     Database db("muzaiten-genre-settings-" + muzaiten::native::randomUuidV4());
-    if (!db.open(library.path())) return Result(std::unexpected(QString::fromStdString(db.lastError())));
+    if (!db.open(library.path())) return Result(std::unexpected(db.lastError()));
     return read(db);
 }
 
-std::expected<GenreSettings, QString> readGenreSettings(const StoreGeneration &generation)
+std::expected<GenreSettings, std::string> readGenreSettings(const StoreGeneration &generation)
 {
     if (const auto selected = generation.selectedCore()) {
         const auto core = CoreStore::open(*selected);
-        if (!core) return std::unexpected(QString::fromStdString(core.error().detail));
+        if (!core) return std::unexpected(core.error().detail);
         auto settings = core->genreSettings();
-        if (!settings) return std::unexpected(QString::fromStdString(settings.error().detail));
+        if (!settings) return std::unexpected(settings.error().detail);
         return std::move(*settings);
     }
-    return legacyGenreSettings(generation, [](Database &db) -> std::expected<GenreSettings, QString> {
+    return legacyGenreSettings(generation, [](Database &db) -> std::expected<GenreSettings, std::string> {
         return GenreCuration::legacySettings(db);
     });
 }
 
-std::expected<QString, QString> editGenreSettings(const StoreGeneration &generation, GenreSettingsEdit edit,
-    const QString &action, const QString &term, const QString &canonical = {})
+std::expected<std::string, std::string> editGenreSettings(const StoreGeneration &generation, GenreSettingsEdit edit,
+    const std::string &action, const std::string &term, const std::string &canonical = {})
 {
     const auto selected = generation.selectedHistory();
     if (!selected) {
-        return legacyGenreSettings(generation, [&](Database &db) -> std::expected<QString, QString> {
+        return legacyGenreSettings(generation, [&](Database &db) -> std::expected<std::string, std::string> {
             std::string error;
             auto saved = GenreCuration::editLegacySettings(db, edit, error);
-            if (saved.empty()) return std::unexpected(QString::fromStdString(error));
-            return QString::fromStdString(saved);
+            if (saved.empty()) return std::unexpected(error);
+            return saved;
         });
     }
 
@@ -3098,26 +3211,26 @@ std::expected<QString, QString> editGenreSettings(const StoreGeneration &generat
     if (socket.connect(encodedSock, connectTimeoutMs)) {
         const Json args{
             {"store_generation", selected->corePath().generationId().text()},
-            {"action", jsonqt::jstr(action)},
-            {"term", jsonqt::jstr(term)},
-            {"canonical", jsonqt::jstr(canonical)},
+            {"action", action},
+            {"term", term},
+            {"canonical", canonical},
         };
         const Json request{{"command", "genre-settings-edit"}, {"args", args}};
         const std::string encodedReq = muzaiten::native::dumpJsonSafe(request) + '\n';
         if (!socket.writeAll(encodedReq, replyTimeoutMs))
-            return std::unexpected(QStringLiteral("No genre settings reply from muzaiten"));
+            return std::unexpected("No genre settings reply from muzaiten");
         const auto replyLine = socket.readLine(4 * 1024 * 1024, replyTimeoutMs);
         if (!replyLine.has_value())
-            return std::unexpected(QStringLiteral("No genre settings reply from muzaiten"));
+            return std::unexpected("No genre settings reply from muzaiten");
         const auto parsed = muzaiten::native::parseJson(*replyLine);
         const Json reply = (parsed && parsed->is_object()) ? *parsed : Json::object();
-        if (!jsonqt::boolField(reply, "ok"))
-            return std::unexpected(jsonqt::qstr(reply, "error", QStringLiteral("Invalid genre settings reply")));
-        return jsonqt::qstr(reply, "term");
+        if (!nj::getBool(reply, "ok"))
+            return std::unexpected(nj::getString(reply, "error", "Invalid genre settings reply"));
+        return nj::getString(reply, "term");
     }
     if (socket.lastError() != muzaiten::native::SocketError::NotFound
         && socket.lastError() != muzaiten::native::SocketError::Refused)
-        return std::unexpected(QString::fromStdString(socket.lastErrorString()));
+        return std::unexpected(socket.lastErrorString());
 
     muzaiten::native::EventLoop loop;
     muzaiten::native::EventLoopScope loopScope(&loop);
@@ -3132,124 +3245,124 @@ std::expected<QString, QString> editGenreSettings(const StoreGeneration &generat
         if (!sent) finish(std::unexpected(sent.error()));
     });
     loop.run();
-    if (!result) return std::unexpected(QString::fromStdString(result.error().detail));
-    return QString::fromStdString(*result);
+    if (!result) return std::unexpected(result.error().detail);
+    return *result;
 }
 
-int runRadioGenre(QStringList arguments, bool json)
+int runRadioGenre(std::vector<std::string> arguments, bool json)
 {
-    if (arguments.isEmpty()) {
-        return fail(QStringLiteral("radio-genre needs a verb: ignore, unignore, or list"));
+    if (arguments.empty()) {
+        return fail("radio-genre needs a verb: ignore, unignore, or list");
     }
-    const QString verb = arguments.takeFirst();
-    if (verb != QLatin1String("ignore") && verb != QLatin1String("unignore") && verb != QLatin1String("list")) {
-        return fail(QStringLiteral("radio-genre verb must be ignore, unignore, or list"));
+    const std::string verb = takeFirst(arguments);
+    if (verb != "ignore" && verb != "unignore" && verb != "list") {
+        return fail("radio-genre verb must be ignore, unignore, or list");
     }
-    if (verb == QLatin1String("list") && !arguments.isEmpty()) {
-        return fail(QStringLiteral("radio-genre list does not take arguments"));
+    if (verb == "list" && !arguments.empty()) {
+        return fail("radio-genre list does not take arguments");
     }
-    if (verb != QLatin1String("list") && arguments.size() != 1) {
-        return fail(QStringLiteral("radio-genre %1 needs exactly one genre").arg(verb));
+    if (verb != "list" && arguments.size() != 1) {
+        return fail(std::format("radio-genre {} needs exactly one genre", verb));
     }
     const auto generation = StoreGeneration::process();
     muzaiten::core::ConsoleWriter out(stdout);
-    if (verb == QLatin1String("list")) {
+    if (verb == "list") {
         const auto settings = readGenreSettings(generation);
         if (!settings) return fail(settings.error());
-        QStringList ignored;
-        ignored.reserve(static_cast<qsizetype>(settings->ignored.size()));
-        for (const auto &g : settings->ignored) ignored.push_back(QString::fromStdString(g));
-        ignored.sort(Qt::CaseInsensitive);
+        std::vector<std::string> ignored;
+        ignored.reserve(static_cast<std::ptrdiff_t>(settings->ignored.size()));
+        for (const auto &g : settings->ignored) ignored.push_back(g);
+        sortCaseInsensitive(ignored);
         if (json) {
-            out << jsonqt::toJsonQString(jsonqt::toJsonStringArray(ignored)) << '\n';
+            out << nj::dumpJson(nj::toJsonStringArray(ignored)) << '\n';
         } else {
-            for (const QString &genre : ignored) {
+            for (const std::string &genre : ignored) {
                 out << genre << '\n';
             }
         }
         return 0;
     }
 
-    const std::string genreStd = GenreTags::folded(arguments.first().toStdString());
-    if (genreStd.empty()) return fail(QStringLiteral("radio-genre %1 needs a non-empty genre").arg(verb));
-    const QString genre = QString::fromStdString(genreStd);
-    const bool ignored = verb == QLatin1String("ignore");
+    const std::string genreStd = GenreTags::folded(arguments.front());
+    if (genreStd.empty()) return fail(std::format("radio-genre {} needs a non-empty genre", verb));
+    const std::string genre = genreStd;
+    const bool ignored = verb == "ignore";
     const auto saved = editGenreSettings(generation, EditIgnoredRadioGenre{genreStd, ignored, true}, verb, genre);
     if (!saved) return fail(saved.error());
     const auto &canonical = *saved;
     if (json) {
-        out << jsonqt::toJsonQString(Json{
+        out << nj::dumpJson(Json{
             {"ok", true},
             {"action", ignored ? "ignore" : "unignore"},
-            {"genre", jsonqt::jstr(canonical)},
+            {"genre", canonical},
         }) << '\n';
     } else {
-        out << "radio-genre: " << (ignored ? QStringLiteral("ignored ") : QStringLiteral("unignored "))
+        out << "radio-genre: " << (ignored ? "ignored " : "unignored ")
             << canonical << '\n';
     }
     return 0;
 }
 
-int runGenreAlias(QStringList arguments, bool json)
+int runGenreAlias(std::vector<std::string> arguments, bool json)
 {
-    if (arguments.isEmpty()) {
-        return fail(QStringLiteral("genre-alias needs a verb: set, remove, or list"));
+    if (arguments.empty()) {
+        return fail("genre-alias needs a verb: set, remove, or list");
     }
-    const QString verb = arguments.takeFirst();
-    if (verb != QLatin1String("set") && verb != QLatin1String("remove") && verb != QLatin1String("list")) {
-        return fail(QStringLiteral("genre-alias verb must be set, remove, or list"));
+    const std::string verb = takeFirst(arguments);
+    if (verb != "set" && verb != "remove" && verb != "list") {
+        return fail("genre-alias verb must be set, remove, or list");
     }
-    if (verb == QLatin1String("list") && !arguments.isEmpty()) {
-        return fail(QStringLiteral("genre-alias list does not take arguments"));
+    if (verb == "list" && !arguments.empty()) {
+        return fail("genre-alias list does not take arguments");
     }
-    if (verb == QLatin1String("remove") && arguments.size() != 1) {
-        return fail(QStringLiteral("genre-alias remove needs exactly one alias"));
+    if (verb == "remove" && arguments.size() != 1) {
+        return fail("genre-alias remove needs exactly one alias");
     }
-    if (verb == QLatin1String("set") && arguments.size() != 2) {
-        return fail(QStringLiteral("genre-alias set needs exactly alias and canonical arguments"));
+    if (verb == "set" && arguments.size() != 2) {
+        return fail("genre-alias set needs exactly alias and canonical arguments");
     }
     const auto generation = StoreGeneration::process();
     muzaiten::core::ConsoleWriter out(stdout);
-    if (verb == QLatin1String("list")) {
+    if (verb == "list") {
         const auto settings = readGenreSettings(generation);
         if (!settings) return fail(settings.error());
         const auto &aliases = settings->aliases;
-        QStringList keys;
-        keys.reserve(static_cast<qsizetype>(aliases.size()));
-        for (const auto &[k, v] : aliases) keys.push_back(QString::fromStdString(k));
-        keys.sort(Qt::CaseInsensitive);
+        std::vector<std::string> keys;
+        keys.reserve(static_cast<std::ptrdiff_t>(aliases.size()));
+        for (const auto &[k, v] : aliases) keys.push_back(k);
+        sortCaseInsensitive(keys);
         if (json) {
             Json array = Json::array();
-            for (const QString &alias : keys) {
-                const auto it = aliases.find(alias.toStdString());
+            for (const std::string &alias : keys) {
+                const auto it = aliases.find(alias);
                 array.push_back(Json{
-                    {"alias", jsonqt::jstr(alias)},
+                    {"alias", alias},
                     {"canonical", it != aliases.end() ? it->second : std::string{}},
                 });
             }
-            out << jsonqt::toJsonQString(array) << '\n';
+            out << nj::dumpJson(array) << '\n';
         } else {
-            for (const QString &alias : keys) {
-                const auto it = aliases.find(alias.toStdString());
-                out << alias << '\t' << (it != aliases.end() ? QString::fromStdString(it->second) : QString{}) << '\n';
+            for (const std::string &alias : keys) {
+                const auto it = aliases.find(alias);
+                out << alias << '\t' << (it != aliases.end() ? it->second : std::string{}) << '\n';
             }
         }
         return 0;
     }
 
-    const std::string aliasStd = GenreTags::folded(arguments.first().toStdString());
+    const std::string aliasStd = GenreTags::folded(arguments.front());
     if (aliasStd.empty()) {
-        return fail(QStringLiteral("genre-alias %1 needs a non-empty alias").arg(verb));
+        return fail(std::format("genre-alias {} needs a non-empty alias", verb));
     }
-    const QString alias = QString::fromStdString(aliasStd);
-    if (verb == QLatin1String("remove")) {
+    const std::string alias = aliasStd;
+    if (verb == "remove") {
         const auto saved = editGenreSettings(generation, EditGenreAlias{aliasStd, std::nullopt}, verb, alias);
         if (!saved) return fail(saved.error());
         if (json) {
-            out << jsonqt::toJsonQString(Json{
+            out << nj::dumpJson(Json{
                 {"ok", true},
                 {"action", "remove"},
-                {"alias", jsonqt::jstr(alias)},
+                {"alias", alias},
             }) << '\n';
         } else {
             out << "genre-alias: removed " << alias << '\n';
@@ -3257,16 +3370,16 @@ int runGenreAlias(QStringList arguments, bool json)
         return 0;
     }
 
-    const GenreCuration::AliasValidation validation = GenreCuration::validateAlias(arguments.first().toStdString(), arguments.at(1).toStdString());
+    const GenreCuration::AliasValidation validation = GenreCuration::validateAlias(arguments.front(), arguments.at(1));
     if (!validation.ok()) {
-        return fail(QString::fromStdString(validation.error));
+        return fail(validation.error);
     }
     const auto saved = editGenreSettings(
         generation, EditGenreAlias{validation.aliasFolded, validation.canonicalFolded},
-        verb, QString::fromStdString(validation.aliasFolded), QString::fromStdString(validation.canonicalFolded));
+        verb, validation.aliasFolded, validation.canonicalFolded);
     if (!saved) return fail(saved.error());
     if (json) {
-        out << jsonqt::toJsonQString(Json{
+        out << nj::dumpJson(Json{
             {"ok", true},
             {"action", "set"},
             {"alias", validation.aliasFolded},
@@ -3304,9 +3417,9 @@ bool waitPidFdExit(int pidFd, const muzaiten::native::Deadline &deadline)
     pollfd event{pidFd, POLLIN, 0};
     int ready = 0;
     do {
-        const qint64 remaining = deadline.remainingTimeMs();
+        const std::int64_t remaining = deadline.remainingTimeMs();
         if (remaining <= 0) return false;
-        ready = ::poll(&event, 1, static_cast<int>(std::min<qint64>(remaining, std::numeric_limits<int>::max())));
+        ready = ::poll(&event, 1, static_cast<int>(std::min<std::int64_t>(remaining, std::numeric_limits<int>::max())));
     } while (ready < 0 && errno == EINTR);
     return ready > 0 && (event.revents & POLLIN) != 0;
 }
@@ -3315,51 +3428,51 @@ bool waitPidFdExit(int pidFd, const muzaiten::native::Deadline &deadline)
 
 namespace {
 
-bool takeRevision(QStringList &arguments, Json &args)
+bool takeRevision(std::vector<std::string> &arguments, Json &args)
 {
-    const auto index = arguments.indexOf(QStringLiteral("--revision"));
+    const auto index = indexOf(arguments, "--revision");
     if (index < 0) return true;
-    arguments.removeAt(index);
-    if (index >= arguments.size()) return false;
-    bool ok = false;
-    const auto revision = arguments.takeAt(index).toLongLong(&ok);
-    if (!ok || revision < 0 || revision > 9007199254740991LL || arguments.contains(QStringLiteral("--revision")))
+    removeAt(arguments, static_cast<std::size_t>(index));
+    if (static_cast<std::size_t>(index) >= arguments.size()) return false;
+    std::int64_t revision = -1;
+    const bool ok = parseInt64Strict(takeAt(arguments, static_cast<std::size_t>(index)), revision);
+    if (!ok || revision < 0 || revision > 9007199254740991LL || vecContains(arguments, "--revision"))
         return false;
     args["revision"] = static_cast<int64_t>(revision);
     return true;
 }
 
-bool takeTarget(QStringList &arguments, Json &args, const QStringList &allowed)
+bool takeTarget(std::vector<std::string> &arguments, Json &args, const std::vector<std::string> &allowed)
 {
-    for (qsizetype pos = 0; pos < arguments.size(); ++pos) {
+    for (std::size_t pos = 0; pos < arguments.size(); ++pos) {
         const auto option = arguments[pos];
-        if (!option.startsWith(QStringLiteral("--")) || !allowed.contains(option.mid(2))) continue;
-        const auto key = option.mid(2);
-        for (const auto &other : allowed) if (args.contains(jsonqt::jstr(other))) return false;
-        if (pos + 1 == arguments.size() || arguments[pos + 1].isEmpty()
-            || arguments[pos + 1].startsWith(QStringLiteral("--"))) return false;
-        arguments.removeAt(pos);
-        args[jsonqt::jstr(key)] = jsonqt::jstr(arguments.takeAt(pos));
+        if (!option.starts_with("--") || !vecContains(allowed, option.substr(2))) continue;
+        const auto key = option.substr(2);
+        for (const auto &other : allowed) if (args.contains(other)) return false;
+        if (pos + 1 == arguments.size() || arguments[pos + 1].empty()
+            || arguments[pos + 1].starts_with("--")) return false;
+        removeAt(arguments, pos);
+        args[key] = takeAt(arguments, pos);
         --pos;
     }
     return true;
 }
 
-QString expandHomePath(const QString &path)
+std::string expandHomePath(const std::string &path)
 {
-    if (path == QLatin1String("~")) {
+    if (path == "~") {
         return homeDirPath();
     }
-    if (path.startsWith(QLatin1String("~/"))) {
-        return homeDirPath() + path.mid(1);
+    if (path.starts_with("~/")) {
+        return homeDirPath() + path.substr(1);
     }
     return path;
 }
 
-QString resolveLauncherConfigDir(int argc, char **argv, int guiCommand, const std::vector<bool> &skipArgs)
+std::string resolveLauncherConfigDir(int argc, char **argv, int guiCommand, const std::vector<bool> &skipArgs)
 {
-    QString cliConfigDir;
-    QString cliStateRoot;
+    std::string cliConfigDir;
+    std::string cliStateRoot;
     bool cliDevState = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -3371,106 +3484,106 @@ QString resolveLauncherConfigDir(int argc, char **argv, int guiCommand, const st
             break;
         }
         if (word == "--config-dir" && i + 1 < argc) {
-            cliConfigDir = QString::fromLocal8Bit(argv[++i]).trimmed();
+            cliConfigDir = muzaiten::native::trimUnicode(argv[++i]);
         } else if (word.starts_with("--config-dir=")) {
-            cliConfigDir = QString::fromLocal8Bit(argv[i] + 13).trimmed();
+            cliConfigDir = muzaiten::native::trimUnicode(argv[i] + 13);
         } else if (word == "--state-root" && i + 1 < argc) {
-            cliStateRoot = QString::fromLocal8Bit(argv[++i]).trimmed();
+            cliStateRoot = muzaiten::native::trimUnicode(argv[++i]);
         } else if (word.starts_with("--state-root=")) {
-            cliStateRoot = QString::fromLocal8Bit(argv[i] + 13).trimmed();
+            cliStateRoot = muzaiten::native::trimUnicode(argv[i] + 13);
         } else if (word == "--dev-state") {
             cliDevState = true;
         }
     }
 
-    if (!cliConfigDir.isEmpty()) {
+    if (!cliConfigDir.empty()) {
         return absoluteCleanPath(expandHomePath(cliConfigDir));
     }
-    const QString envConfigDir = qEnvironmentVariable("MUZAITEN_CONFIG_DIR").trimmed();
-    if (!envConfigDir.isEmpty()) {
+    const std::string envConfigDir = muzaiten::native::trimUnicode(envVar("MUZAITEN_CONFIG_DIR"));
+    if (!envConfigDir.empty()) {
         return absoluteCleanPath(expandHomePath(envConfigDir));
     }
 
-    QString root;
-    if (!cliStateRoot.isEmpty()) {
+    std::string root;
+    if (!cliStateRoot.empty()) {
         root = absoluteCleanPath(expandHomePath(cliStateRoot));
     } else {
-        const QString envRoot = qEnvironmentVariable("MUZAITEN_STATE_ROOT").trimmed();
-        if (!envRoot.isEmpty()) {
+        const std::string envRoot = muzaiten::native::trimUnicode(envVar("MUZAITEN_STATE_ROOT"));
+        if (!envRoot.empty()) {
             root = absoluteCleanPath(expandHomePath(envRoot));
-        } else if (cliDevState || qEnvironmentVariableIsSet("MUZAITEN_DEV_STATE")) {
-            root = absoluteCleanPath(QStringLiteral("dev-state"));
+        } else if (cliDevState || envVarIsSet("MUZAITEN_DEV_STATE")) {
+            root = absoluteCleanPath("dev-state");
         }
     }
-    if (!root.isEmpty()) {
-        return QString::fromStdString((std::filesystem::path(root.toStdString()) / "config").string());
+    if (!root.empty()) {
+        return (std::filesystem::path(root) / "config").string();
     }
 
-    const QString xdgConfig = qEnvironmentVariable("XDG_CONFIG_HOME").trimmed();
-    const QString base = !xdgConfig.isEmpty()
+    const std::string xdgConfig = muzaiten::native::trimUnicode(envVar("XDG_CONFIG_HOME"));
+    const std::string base = !xdgConfig.empty()
         ? absoluteCleanPath(expandHomePath(xdgConfig))
-        : homeDirPath() + QStringLiteral("/.config");
-    return QString::fromStdString((std::filesystem::path(base.toStdString()) / "muzaiten").string());
+        : homeDirPath() + "/.config";
+    return (std::filesystem::path(base) / "muzaiten").string();
 }
 
 struct ConfigUiEntry {
     bool present = false;
-    QString rawValue;
+    std::string rawValue;
 };
 
-ConfigUiEntry readUiFromConfigFile(const QString &configPath)
+ConfigUiEntry readUiFromConfigFile(const std::string &configPath)
 {
-    std::ifstream file(configPath.toStdString());
+    std::ifstream file(configPath);
     if (!file.is_open()) {
         return {};
     }
     ConfigUiEntry entry;
-    QString section;
+    std::string section;
     bool firstLine = true;
     for (std::string rawLine; std::getline(file, rawLine);) {
-        QString line = QString::fromUtf8(rawLine.data(), static_cast<qsizetype>(rawLine.size()));
+        std::string line = rawLine;
         if (firstLine) {
             firstLine = false;
-            if (line.startsWith(QChar(0xFEFF))) {
-                line.remove(0, 1);
+            if (line.starts_with("\xEF\xBB\xBF")) {
+                line.erase(0, 3);
             }
         }
-        line = line.trimmed();
-        if (line.isEmpty() || line.startsWith(QLatin1Char('#')) || line.startsWith(QLatin1Char(';'))) {
+        line = muzaiten::native::trimUnicode(line);
+        if (line.empty() || line.starts_with('#') || line.starts_with(';')) {
             continue;
         }
-        if (line.startsWith(QLatin1Char('['))) {
-            const qsizetype close = line.indexOf(QLatin1Char(']'));
-            if (close > 0) {
-                section = line.mid(1, close - 1).trimmed().toLower();
+        if (line.starts_with('[')) {
+            const std::size_t close = line.find(']');
+            if (close != std::string::npos && close > 0) {
+                section = muzaiten::native::toLowerAscii(muzaiten::native::trimUnicode(line.substr(1, close - 1)));
             }
             continue;
         }
-        if (!section.isEmpty() && section != QLatin1String("general") && section != QLatin1String("ui")) {
+        if (!section.empty() && section != "general" && section != "ui") {
             continue;
         }
-        const qsizetype eq = line.indexOf(QLatin1Char('='));
-        if (eq < 0) {
+        const std::size_t eq = line.find('=');
+        if (eq == std::string::npos) {
             continue;
         }
-        const QString key = line.left(eq).trimmed().toLower();
-        if (key != QLatin1String("ui")) {
+        const std::string key = muzaiten::native::toLowerAscii(muzaiten::native::trimUnicode(line.substr(0, eq)));
+        if (key != "ui") {
             continue;
         }
-        QString val = line.mid(eq + 1).trimmed();
-        if (!val.isEmpty() && (val.at(0) == QLatin1Char('"') || val.at(0) == QLatin1Char('\''))) {
-            const QChar quote = val.at(0);
-            const qsizetype endQuote = val.indexOf(quote, 1);
-            if (endQuote > 0) {
-                const QString rest = val.mid(endQuote + 1).trimmed();
-                if (rest.isEmpty() || rest.startsWith(QLatin1Char('#')) || rest.startsWith(QLatin1Char(';'))) {
-                    val = val.mid(1, endQuote - 1).trimmed();
+        std::string val = muzaiten::native::trimUnicode(line.substr(eq + 1));
+        if (!val.empty() && (val.at(0) == '"' || val.at(0) == '\'')) {
+            const char quote = val.at(0);
+            const std::size_t endQuote = val.find(quote, 1);
+            if (endQuote != std::string::npos && endQuote > 0) {
+                const std::string rest = muzaiten::native::trimUnicode(val.substr(endQuote + 1));
+                if (rest.empty() || rest.starts_with('#') || rest.starts_with(';')) {
+                    val = muzaiten::native::trimUnicode(val.substr(1, endQuote - 1));
                 }
             }
         } else {
-            for (qsizetype pos = 0; pos < val.size(); ++pos) {
-                if (val.at(pos) == QLatin1Char('#') || val.at(pos) == QLatin1Char(';')) {
-                    val = val.left(pos).trimmed();
+            for (std::size_t pos = 0; pos < val.size(); ++pos) {
+                if (val.at(pos) == '#' || val.at(pos) == ';') {
+                    val = muzaiten::native::trimUnicode(val.substr(0, pos));
                     break;
                 }
             }
@@ -3481,13 +3594,13 @@ ConfigUiEntry readUiFromConfigFile(const QString &configPath)
     return entry;
 }
 
-bool validateExplicitUi(const QString &value, const char *source)
+bool validateExplicitUi(const std::string &value, const char *source)
 {
-    if (value.compare(QLatin1String("umber"), Qt::CaseInsensitive) == 0) return true;
-    if (value.compare(QLatin1String("qt"), Qt::CaseInsensitive) == 0) {
+    if (muzaiten::native::equalsIgnoreCaseAscii(value, "umber")) return true;
+    if (muzaiten::native::equalsIgnoreCaseAscii(value, "qt")) {
         std::fprintf(stderr, "muzaiten: %s requests the retired Qt desktop. Use umber instead.\n", source);
     } else {
-        std::fprintf(stderr, "muzaiten: invalid %s value \"%s\" (expected umber)\n", source, qPrintable(value));
+        std::fprintf(stderr, "muzaiten: invalid %s value \"%s\" (expected umber)\n", source, (value).c_str());
     }
     return false;
 }
@@ -3502,16 +3615,16 @@ bool validateGuiSelectors(int argc, char **argv, int guiCommand, std::vector<boo
         if (word == "--") break;
         if (word != "--ui" && !word.starts_with("--ui=")) continue;
         skipArgs[i] = true;
-        QString ui;
+        std::string ui;
         if (word == "--ui") {
             if (++i < argc) {
                 skipArgs[i] = true;
-                ui = QString::fromLocal8Bit(argv[i]).trimmed();
+                ui = muzaiten::native::trimUnicode(argv[i]);
             }
         } else {
-            ui = QString::fromLocal8Bit(argv[i] + 5).trimmed();
+            ui = muzaiten::native::trimUnicode(argv[i] + 5);
         }
-        if (ui.isEmpty()) {
+        if (ui.empty()) {
             std::fputs("muzaiten: --ui requires a value (expected umber)\n", stderr);
             return false;
         }
@@ -3520,21 +3633,21 @@ bool validateGuiSelectors(int argc, char **argv, int guiCommand, std::vector<boo
     }
     if (explicitUi) return true;
 
-    const QString envUi = qEnvironmentVariable("MUZAITEN_UI").trimmed();
-    if (!envUi.isEmpty()) return validateExplicitUi(envUi, "MUZAITEN_UI");
+    const std::string envUi = muzaiten::native::trimUnicode(envVar("MUZAITEN_UI"));
+    if (!envUi.empty()) return validateExplicitUi(envUi, "MUZAITEN_UI");
 
-    const QString configDir = resolveLauncherConfigDir(argc, argv, guiCommand, skipArgs);
-    const QString configPath = QString::fromStdString((std::filesystem::path(configDir.toStdString()) / "muzaiten.conf").string());
+    const std::string configDir = resolveLauncherConfigDir(argc, argv, guiCommand, skipArgs);
+    const std::string configPath = (std::filesystem::path(configDir) / "muzaiten.conf").string();
     const ConfigUiEntry configured = readUiFromConfigFile(configPath);
-    if (!configured.present || configured.rawValue.compare(QLatin1String("umber"), Qt::CaseInsensitive) == 0)
+    if (!configured.present || muzaiten::native::equalsIgnoreCaseAscii(configured.rawValue, "umber"))
         return true;
-    if (configured.rawValue.compare(QLatin1String("qt"), Qt::CaseInsensitive) == 0) {
+    if (muzaiten::native::equalsIgnoreCaseAscii(configured.rawValue, "qt")) {
         std::fprintf(stderr, "muzaiten: warning: ui=qt in %s is obsolete. Using umber without changing the file.\n",
-                     qPrintable(configPath));
+                     (configPath).c_str());
         return true;
     }
     std::fprintf(stderr, "muzaiten: invalid ui value \"%s\" in %s (expected umber)\n",
-                 qPrintable(configured.rawValue), qPrintable(configPath));
+                 (configured.rawValue).c_str(), (configPath).c_str());
     return false;
 }
 
@@ -3582,31 +3695,29 @@ bool guiOnlyOption(std::string_view word)
     return word.starts_with("--demo-");
 }
 
-int runStartupProbe(const QString &desktop, int argc, char **argv, int guiCommand, const std::vector<bool> &skipArgs)
+int runStartupProbe(const std::string &desktop, int argc, char **argv, int guiCommand, const std::vector<bool> &skipArgs)
 {
     int samples = 1;
     bool json = false;
-    QStringList forwarded;
+    std::vector<std::string> forwarded;
     for (int i = 1; i < argc; ++i) {
         if (i == guiCommand || (static_cast<size_t>(i) < skipArgs.size() && skipArgs[static_cast<size_t>(i)])) continue;
-        const QString word = QString::fromLocal8Bit(argv[i]);
-        if (word == QStringLiteral("--samples")) {
+        const std::string word(argv[i]);
+        if (word == "--samples") {
             if (++i >= argc) { std::fputs("muzaiten: --samples needs a number\n", stderr); return 2; }
-            bool valid = false;
-            samples = QString::fromLocal8Bit(argv[i]).toInt(&valid);
-            if (!valid || samples < 1 || samples > 20) { std::fputs("muzaiten: samples must be 1 to 20\n", stderr); return 2; }
-        } else if (word == QStringLiteral("--json")) json = true;
-        else forwarded.append(word);
+            if (!parseIntStrict(argv[i], samples) || samples < 1 || samples > 20) { std::fputs("muzaiten: samples must be 1 to 20\n", stderr); return 2; }
+        } else if (word == "--json") json = true;
+        else forwarded.push_back(word);
     }
-    if (!forwarded.contains(QStringLiteral("--no-tray"))) forwarded.append(QStringLiteral("--no-tray"));
+    if (!vecContains(forwarded, "--no-tray")) forwarded.push_back("--no-tray");
     Json measurements = Json::array();
-    QVector<double> times;
+    std::vector<double> times;
     for (int sample = 0; sample < samples; ++sample) {
         muzaiten::native::ProcessSpec spec;
-        spec.executable = desktop.toStdString();
+        spec.executable = desktop;
         spec.args.reserve(static_cast<size_t>(forwarded.size()));
-        for (const QString &arg : forwarded) {
-            spec.args.push_back(arg.toStdString());
+        for (const std::string &arg : forwarded) {
+            spec.args.push_back(arg);
         }
         spec.env.emplace_back("MUZAITEN_REFUSE_SECOND_INSTANCE", "1");
         const auto child = muzaiten::native::runSync(spec, std::chrono::milliseconds{45000});
@@ -3616,7 +3727,7 @@ int runStartupProbe(const QString &desktop, int argc, char **argv, int guiComman
         }
         const auto parsed = muzaiten::native::parseJson(child.stdoutData);
         const Json result = (parsed && parsed->is_object()) ? *parsed : Json::object();
-        if (child.termSignal != 0 || child.exitCode != 0 || !jsonqt::boolField(result, "ok")) {
+        if (child.termSignal != 0 || child.exitCode != 0 || !nj::getBool(result, "ok")) {
             const Json refusal{
                 {"ok", false},
                 {"error", "Startup probe failed or profile is already owned"},
@@ -3627,29 +3738,29 @@ int runStartupProbe(const QString &desktop, int argc, char **argv, int guiComman
             return 1;
         }
         measurements.push_back(result);
-        for (const auto &row : jsonqt::fieldArray(result, "phases")) {
-            if (jsonqt::qstr(row, "phase") == QStringLiteral("runtime_ready") && jsonqt::boolField(row, "ok")) {
-                times.append(jsonqt::doubleField(row, "ms"));
+        for (const auto &row : nj::getArrayOrEmpty(result, "phases")) {
+            if (nj::getString(row, "phase") == "runtime_ready" && nj::getBool(row, "ok")) {
+                times.push_back(nj::getDouble(row, "ms"));
                 break;
             }
         }
     }
-    if (times.size() != samples) return 1;
+    if (static_cast<int>(times.size()) != samples) return 1;
     std::sort(times.begin(), times.end());
     const double median = samples % 2 ? times[samples / 2] : (times[samples / 2 - 1] + times[samples / 2]) / 2;
-    QMap<QString, QVector<double>> phases;
+    std::map<std::string, std::vector<double>> phases;
     for (const auto &sample : measurements) {
-        for (const auto &row : jsonqt::fieldArray(sample, "phases")) {
-            if (jsonqt::boolField(row, "ok"))
-                phases[jsonqt::qstr(row, "phase")].append(jsonqt::doubleField(row, "ms"));
+        for (const auto &row : nj::getArrayOrEmpty(sample, "phases")) {
+            if (nj::getBool(row, "ok"))
+                phases[nj::getString(row, "phase")].push_back(nj::getDouble(row, "ms"));
         }
     }
     Json medians = Json::object();
     for (auto it = phases.begin(); it != phases.end(); ++it) {
-        auto values = it.value();
-        if (values.size() != samples) continue;
+        auto values = it->second;
+        if (static_cast<int>(values.size()) != samples) continue;
         std::sort(values.begin(), values.end());
-        medians[jsonqt::jstr(it.key())] = samples % 2 ? values[samples / 2]
+        medians[it->first] = samples % 2 ? values[samples / 2]
             : (values[samples / 2 - 1] + values[samples / 2]) / 2;
     }
     const Json result{
@@ -3780,20 +3891,19 @@ std::optional<int> dispatchFront(int argc, char **argv, std::vector<char *> &cli
         constexpr auto exeName = "muzaiten-umber";
         muzaiten::helper_paths::ResolveOptions umberOpts;
         umberOpts.allowPathFallback = true;
-        const std::string resolvedUmber = muzaiten::helper_paths::resolveHelperExecutable(exeName, umberOpts);
-        const QString desktop = QString::fromLocal8Bit(resolvedUmber.c_str(), static_cast<qsizetype>(resolvedUmber.size()));
-        if (desktop.isEmpty()) {
+        const std::string desktop = muzaiten::helper_paths::resolveHelperExecutable(exeName, umberOpts);
+        if (desktop.empty()) {
             std::fprintf(stderr, "muzaiten: GUI is not installed (%s)\n", exeName);
             return 1;
         }
         if (probe) return runStartupProbe(desktop, argc, argv, command, skipArgs);
-        const QByteArray executable = desktop.toUtf8();
-        std::vector<char *> forwarded{const_cast<char *>(executable.constData())};
+        const std::string executable = desktop;
+        std::vector<char *> forwarded{const_cast<char *>(executable.data())};
         for (int i = 1; i < argc; ++i) {
             if (i != command && !skipArgs[static_cast<size_t>(i)]) forwarded.push_back(argv[i]);
         }
         forwarded.push_back(nullptr);
-        execv(executable.constData(), forwarded.data());
+        execv(executable.data(), forwarded.data());
         std::fprintf(stderr, "muzaiten: could not start %s: %s\n", exeName, std::strerror(errno));
         return 1;
     }
@@ -3862,234 +3972,231 @@ int main(int argc, char **argv) try
     muzaiten::native::EventLoop cliLoop;
     muzaiten::native::EventLoopScope cliLoopScope(&cliLoop);
     const int clientArgc = static_cast<int>(clientArguments.size() - 1);
-    QStringList arguments;
+    std::vector<std::string> arguments;
     arguments.reserve(std::max(0, clientArgc - 1));
     for (int i = 1; i < clientArgc; ++i) {
-        arguments.push_back(QString::fromLocal8Bit(clientArguments[static_cast<size_t>(i)]));
+        arguments.emplace_back(clientArguments[static_cast<size_t>(i)]);
     }
     // Answered locally from the compiled-in build identity, before any path,
     // store or socket is resolved: it describes this binary, not a running app.
-    if (arguments.size() == 1 && arguments.first() == QLatin1String("--version")) {
+    if (arguments.size() == 1 && arguments.front() == "--version") {
         std::printf("muzaiten %s\n", muzaiten::buildVersion);
         return 0;
     }
 
-    const bool json = arguments.removeAll(QStringLiteral("--json")) > 0;
-    if (arguments.isEmpty() || arguments.first() == QLatin1String("--help") || arguments.first() == QLatin1String("-h")) {
+    const bool json = removeAll(arguments, "--json") > 0;
+    if (arguments.empty() || arguments.front() == "--help" || arguments.front() == "-h") {
         printUsage();
-        return arguments.isEmpty() ? 1 : 0;
+        return arguments.empty() ? 1 : 0;
     }
 
-    QString command = arguments.takeFirst();
-    if (command == QLatin1String("ui")) {
-        if (arguments != QStringList{QStringLiteral("state")}) return 2;
-        command = QStringLiteral("ui-state");
+    std::string command = takeFirst(arguments);
+    if (command == "ui") {
+        if (arguments != std::vector<std::string>{"state"}) return 2;
+        command = "ui-state";
         arguments.clear();
     }
-    if (command == QLatin1String("instance") || command == QLatin1String("raise") || command == QLatin1String("startup")
-        || command == QLatin1String("quit") || command == QLatin1String("playback-timing")
-        || command == QLatin1String("navigate") || command == QLatin1String("ui-state"))
+    if (command == "instance" || command == "raise" || command == "startup"
+        || command == "quit" || command == "playback-timing"
+        || command == "navigate" || command == "ui-state")
         return runDesktopControlCli(command, arguments, json);
-    if (command == QLatin1String("import")) return runPortableImport(arguments, json);
-    if (command == QLatin1String("export")) return runPortableExport(arguments, json);
-    if (command == QLatin1String("matches")) return runPortableMatches(arguments, json, false);
-    if (command == QLatin1String("match")) return runPortableMatches(arguments, json, true);
-    if (command == QLatin1String("proposals")) return runPortableProposals(arguments, json);
-    if (command == QLatin1String("identity")) return runIdentityCli(arguments, json);
-    if (command == QLatin1String("authority")) return runAuthorityCli(arguments, json);
+    if (command == "import") return runPortableImport(arguments, json);
+    if (command == "export") return runPortableExport(arguments, json);
+    if (command == "matches") return runPortableMatches(arguments, json, false);
+    if (command == "match") return runPortableMatches(arguments, json, true);
+    if (command == "proposals") return runPortableProposals(arguments, json);
+    if (command == "identity") return runIdentityCli(arguments, json);
+    if (command == "authority") return runAuthorityCli(arguments, json);
     Json args = Json::object();
 
-    if (command == QLatin1String("toggle")) {
-        command = QStringLiteral("play-pause");
+    if (command == "toggle") {
+        command = "play-pause";
     }
-    if (command == QLatin1String("previous")) {
-        command = QStringLiteral("prev");
+    if (command == "previous") {
+        command = "prev";
     }
 
     // `search` is handled entirely client-side (opens the library DB directly),
     // so it works without a running instance and never touches the socket.
     // These offline commands can open a legacy library for migration or edits.
-    const QStringList legacyOwners{QStringLiteral("search"), QStringLiteral("semantic-search"), QStringLiteral("genre-report"),
-        QStringLiteral("duplicate-groups"), QStringLiteral("pin-copy"), QStringLiteral("unpin-copy"),
-        QStringLiteral("radio-genre"), QStringLiteral("radio-weights"), QStringLiteral("radio-learn"),
-        QStringLiteral("genre-alias")};
+    const std::vector<std::string> legacyOwners{"search", "semantic-search", "genre-report",
+        "duplicate-groups", "pin-copy", "unpin-copy",
+        "radio-genre", "radio-weights", "radio-learn",
+        "genre-alias"};
     std::optional<LegacySource::ProfileLease> legacyLease;
-    if (legacyOwners.contains(command)) legacyLease.emplace(StoreGeneration::process(), false);
-    if (command == QLatin1String("legacy-bridge")) return runLegacyBridge(arguments, json);
-    if (command == QLatin1String("checkpoint")) {
+    if ((std::ranges::find(legacyOwners, command) != legacyOwners.end())) legacyLease.emplace(StoreGeneration::process(), false);
+    if (command == "legacy-bridge") return runLegacyBridge(arguments, json);
+    if (command == "checkpoint") {
         return runCheckpoint(arguments);
     }
-    if (command == QLatin1String("search")) {
+    if (command == "search") {
         return runSearch(arguments, json);
     }
-    if (command == QLatin1String("semantic-search")) {
+    if (command == "semantic-search") {
         return runSemanticSearch(arguments, json);
     }
-    if (command == QLatin1String("genre-report")) {
+    if (command == "genre-report") {
         return runGenreReport(arguments, json);
     }
-    if (command == QLatin1String("features-status")) {
+    if (command == "features-status") {
         return runFeaturesStatus(arguments, json);
     }
-    if (command == QLatin1String("duplicate-groups")) {
+    if (command == "duplicate-groups") {
         return runDuplicateGroups(arguments, json);
     }
-    if (command == QLatin1String("pin-copy")) {
+    if (command == "pin-copy") {
         return runPinCopy(arguments, json);
     }
-    if (command == QLatin1String("unpin-copy")) {
+    if (command == "unpin-copy") {
         return runUnpinCopy(arguments, json);
     }
-    if (command == QLatin1String("radio-genre")) {
+    if (command == "radio-genre") {
         return runRadioGenre(arguments, json);
     }
-    if (command == QLatin1String("radio-taste")) {
+    if (command == "radio-taste") {
         return runRadioTaste(arguments);
     }
-    if (command == QLatin1String("radio-weights")) {
+    if (command == "radio-weights") {
         return runRadioWeights(arguments, json);
     }
-    if (command == QLatin1String("radio-learn")) {
+    if (command == "radio-learn") {
         return runRadioLearn(arguments, json);
     }
-    if (command == QLatin1String("genre-alias")) {
+    if (command == "genre-alias") {
         return runGenreAlias(arguments, json);
     }
 
-    if (command == QLatin1String("extensions")) {
-        const QString verb = arguments.isEmpty() ? QStringLiteral("status") : arguments.takeFirst();
-        if (verb == QLatin1String("list") || verb == QLatin1String("status")) {
-            if (arguments.size() > (verb == QLatin1String("status") ? 1 : 0))
-                return fail(QStringLiteral("extensions list takes no arguments; status accepts an optional id"));
-            if (!arguments.isEmpty()) args["id"] = jsonqt::jstr(arguments.takeFirst());
-        } else if (verb == QLatin1String("check-updates")) {
-            if (arguments.size() > 1) return fail(QStringLiteral("check-updates accepts an optional extension ID"));
-            if (!arguments.isEmpty()) args["id"] = jsonqt::jstr(arguments.takeFirst());
-        } else if (verb == QLatin1String("auto-update")) {
-            if (arguments.size() != 2 || (arguments[1] != QLatin1String("on") && arguments[1] != QLatin1String("off")))
-                return fail(QStringLiteral("Use extensions auto-update <id> on|off"));
-            args["id"] = jsonqt::jstr(arguments.first());
-            args["enabled"] = (arguments[1] == QLatin1String("on"));
-        } else if (verb == QLatin1String("online-checks")) {
-            if (arguments != QStringList{"on"} && arguments != QStringList{"off"})
-                return fail(QStringLiteral("Choose online-checks on or off"));
-            args["enabled"] = (arguments.first() == QLatin1String("on"));
-        } else if (verb == QLatin1String("install") || verb == QLatin1String("install-update")) {
-            const bool local = verb == QLatin1String("install");
-            if (arguments.isEmpty()) return fail(QStringLiteral("Supply the release archive or extension ID"));
-            if (local) args["archive"] = jsonqt::jstr(absoluteCleanPath(arguments.takeFirst()));
-            else args["id"] = jsonqt::jstr(arguments.takeFirst());
-            while (!arguments.isEmpty()) {
-                const auto option = arguments.takeFirst();
-                if (local && option == QLatin1String("--confirm-unsigned")) args["confirm_unsigned"] = true;
-                else if (local && option == QLatin1String("--adopt-local")) args["adopt_local"] = true;
-                else if (option == QLatin1String("--allow-offline-activation")) args["allow_offline_activation"] = true;
-                else if (local && option == QLatin1String("--signature") && !arguments.isEmpty())
-                    args["signature"] = jsonqt::jstr(absoluteCleanPath(arguments.takeFirst()));
-                else if (option == QLatin1String("--confirm-key") && !arguments.isEmpty())
-                    args["confirm_key"] = jsonqt::jstr(arguments.takeFirst().toUpper());
-                else return fail(QStringLiteral("Invalid extension install option"));
+    if (command == "extensions") {
+        const std::string verb = arguments.empty() ? "status" : takeFirst(arguments);
+        if (verb == "list" || verb == "status") {
+            if (arguments.size() > (verb == "status" ? 1 : 0))
+                return fail("extensions list takes no arguments; status accepts an optional id");
+            if (!arguments.empty()) args["id"] = takeFirst(arguments);
+        } else if (verb == "check-updates") {
+            if (arguments.size() > 1) return fail("check-updates accepts an optional extension ID");
+            if (!arguments.empty()) args["id"] = takeFirst(arguments);
+        } else if (verb == "auto-update") {
+            if (arguments.size() != 2 || (arguments[1] != "on" && arguments[1] != "off"))
+                return fail("Use extensions auto-update <id> on|off");
+            args["id"] = arguments.front();
+            args["enabled"] = (arguments[1] == "on");
+        } else if (verb == "online-checks") {
+            if (arguments != std::vector<std::string>{"on"} && arguments != std::vector<std::string>{"off"})
+                return fail("Choose online-checks on or off");
+            args["enabled"] = (arguments.front() == "on");
+        } else if (verb == "install" || verb == "install-update") {
+            const bool local = verb == "install";
+            if (arguments.empty()) return fail("Supply the release archive or extension ID");
+            if (local) args["archive"] = absoluteCleanPath(takeFirst(arguments));
+            else args["id"] = takeFirst(arguments);
+            while (!arguments.empty()) {
+                const auto option = takeFirst(arguments);
+                if (local && option == "--confirm-unsigned") args["confirm_unsigned"] = true;
+                else if (local && option == "--adopt-local") args["adopt_local"] = true;
+                else if (option == "--allow-offline-activation") args["allow_offline_activation"] = true;
+                else if (local && option == "--signature" && !arguments.empty())
+                    args["signature"] = absoluteCleanPath(takeFirst(arguments));
+                else if (option == "--confirm-key" && !arguments.empty())
+                    args["confirm_key"] = muzaiten::native::toUpperAscii(takeFirst(arguments));
+                else return fail("Invalid extension install option");
             }
-        } else if (verb == QLatin1String("enable") || verb == QLatin1String("update") || verb == QLatin1String("disable")) {
-            const bool enable = verb != QLatin1String("disable");
-            const bool acknowledge = !enable && arguments.removeAll(QStringLiteral("--acknowledge-backlog")) > 0;
-            if (arguments.isEmpty()) return fail(QStringLiteral("Extension id is required"));
-            args["id"] = jsonqt::jstr(arguments.takeFirst());
+        } else if (verb == "enable" || verb == "update" || verb == "disable") {
+            const bool enable = verb != "disable";
+            const bool acknowledge = !enable && removeAll(arguments, "--acknowledge-backlog") > 0;
+            if (arguments.empty()) return fail("Extension id is required");
+            args["id"] = takeFirst(arguments);
             args["acknowledge_backlog"] = acknowledge;
             Json grants = Json::array();
             if (enable) {
-                while (arguments.size() >= 2 && arguments.first() == QLatin1String("--grant")) {
-                    arguments.removeFirst();
-                    grants.push_back(jsonqt::jstr(arguments.takeFirst()));
+                while (arguments.size() >= 2 && arguments.front() == "--grant") {
+                    removeFirst(arguments);
+                    grants.push_back(takeFirst(arguments));
                 }
                 if (!grants.empty()) args["grants"] = std::move(grants);
             }
-            if (!arguments.isEmpty()) return fail(QStringLiteral("Invalid extension approval or disable option"));
-        } else if (verb == QLatin1String("connect")) {
-            if (arguments.size() != 1) return fail(QStringLiteral("extensions connect needs an id"));
-            args["id"] = jsonqt::jstr(arguments.first());
-        } else if (verb == QLatin1String("remove-connection")) {
+            if (!arguments.empty()) return fail("Invalid extension approval or disable option");
+        } else if (verb == "connect") {
+            if (arguments.size() != 1) return fail("extensions connect needs an id");
+            args["id"] = arguments.front();
+        } else if (verb == "remove-connection") {
             if (arguments.size() != 3)
-                return fail(QStringLiteral("extensions remove-connection needs an id, connection and generation"));
-            bool valid = false;
-            const qint64 generation = arguments.at(2).toLongLong(&valid);
-            if (!valid || generation <= 0 || generation > 9007199254740991LL)
-                return fail(QStringLiteral("Invalid connection generation"));
-            args["id"] = jsonqt::jstr(arguments.at(0));
-            args["connection"] = jsonqt::jstr(arguments.at(1));
+                return fail("extensions remove-connection needs an id, connection and generation");
+            std::int64_t generation = 0;
+            if (!parseInt64Strict(arguments.at(2), generation) || generation <= 0 || generation > 9007199254740991LL)
+                return fail("Invalid connection generation");
+            args["id"] = arguments.at(0);
+            args["connection"] = arguments.at(1);
             args["generation"] = static_cast<int64_t>(generation);
-        } else if (verb == QLatin1String("invoke")) {
+        } else if (verb == "invoke") {
             if (arguments.size() < 2 || arguments.size() > 3)
-                return fail(QStringLiteral("extensions invoke needs an id, action and optional JSON object"));
-            args["id"] = jsonqt::jstr(arguments.takeFirst());
-            args["action"] = jsonqt::jstr(arguments.takeFirst());
+                return fail("extensions invoke needs an id, action and optional JSON object");
+            args["id"] = takeFirst(arguments);
+            args["action"] = takeFirst(arguments);
             Json input = Json::object();
-            if (!arguments.isEmpty()) {
-                const auto parsed = jsonqt::parseJsonString(arguments.first());
+            if (!arguments.empty()) {
+                const auto parsed = nj::parseJson(arguments.front());
                 if (!parsed || !parsed->is_object())
-                    return fail(QStringLiteral("Extension input must be a JSON object"));
+                    return fail("Extension input must be a JSON object");
                 input = *parsed;
             }
             args["input"] = std::move(input);
-        } else return fail(QStringLiteral("Unknown extensions verb"));
-        command = QStringLiteral("extensions-") + verb;
+        } else return fail("Unknown extensions verb");
+        command = "extensions-" + verb;
     }
-    if (command == QLatin1String("extensions-log")) {
-        if (arguments.size() != 1) return fail(QStringLiteral("extensions-log needs an extension ID"));
-        args["id"] = jsonqt::jstr(arguments.takeFirst());
+    if (command == "extensions-log") {
+        if (arguments.size() != 1) return fail("extensions-log needs an extension ID");
+        args["id"] = takeFirst(arguments);
     }
 
-    if (command == QLatin1String("play-extension")) {
-        if (arguments.size() != 2) return fail(QStringLiteral("play-extension needs an extension ID and item ID"));
-        args["extension"] = jsonqt::jstr(arguments[0]);
-        args["item"] = jsonqt::jstr(arguments[1]);
+    if (command == "play-extension") {
+        if (arguments.size() != 2) return fail("play-extension needs an extension ID and item ID");
+        args["extension"] = arguments[0];
+        args["item"] = arguments[1];
     }
     bool runtimeStopWait = false;
     int runtimeStopTimeoutMs = 15000;
-    if (command == QLatin1String("runtime")) {
-        if (arguments.isEmpty()) {
-            return fail(QStringLiteral("runtime needs a subcommand: start, status, or stop"));
+    if (command == "runtime") {
+        if (arguments.empty()) {
+            return fail("runtime needs a subcommand: start, status, or stop");
         }
-        const QString verb = arguments.takeFirst();
-        if (verb == QLatin1String("start")) {
+        const std::string verb = takeFirst(arguments);
+        if (verb == "start") {
             bool wait = true;
             bool sawWaitFlag = false;
             int timeoutMs = 15000;
-            while (!arguments.isEmpty()) {
-                const QString opt = arguments.takeFirst();
-                if (opt == QLatin1String("--wait") && !sawWaitFlag) {
+            while (!arguments.empty()) {
+                const std::string opt = takeFirst(arguments);
+                if (opt == "--wait" && !sawWaitFlag) {
                     wait = true;
                     sawWaitFlag = true;
-                } else if (opt == QLatin1String("--no-wait") && !sawWaitFlag) {
+                } else if (opt == "--no-wait" && !sawWaitFlag) {
                     wait = false;
                     sawWaitFlag = true;
-                } else if (opt == QLatin1String("--timeout") && !arguments.isEmpty()) {
-                    bool ok = false;
-                    timeoutMs = arguments.takeFirst().toInt(&ok);
-                    if (!ok || timeoutMs < 0 || timeoutMs > 3600000) {
-                        return fail(QStringLiteral("runtime start --timeout must be 0 to 3600000 ms"));
+                } else if (opt == "--timeout" && !arguments.empty()) {
+                    if (!parseIntStrict(takeFirst(arguments), timeoutMs) || timeoutMs < 0 || timeoutMs > 3600000) {
+                        return fail("runtime start --timeout must be 0 to 3600000 ms");
                     }
                 } else {
-                    return fail(QStringLiteral("runtime start accepts [--wait | --no-wait] [--timeout MS]"));
+                    return fail("runtime start accepts [--wait | --no-wait] [--timeout MS]");
                 }
             }
-            const auto reportStartError = [json](const QString &message) {
+            const auto reportStartError = [json](const std::string &message) {
                 if (json) {
-                    const Json out{{"ok", false}, {"error", jsonqt::jstr(message)}};
+                    const Json out{{"ok", false}, {"error", message}};
                     std::printf("%s\n", muzaiten::native::dumpJsonSafe(out).c_str());
                     return 1;
                 }
                 return fail(message);
             };
             const auto generation = StoreGeneration::process();
-            const QString expectedGen = generation.selectedCore()
-                ? QString::fromStdString(generation.selectedCore()->generationId().text())
-                : QString();
+            const std::string expectedGen = generation.selectedCore()
+                ? generation.selectedCore()->generationId().text()
+                : std::string();
             const std::string stateDir = AppPaths::stateDir(generation.profile(), true);
-            const QString serverPath = QString::fromStdString(IpcSocket::serverPath(stateDir));
+            const std::string serverPath = IpcSocket::serverPath(stateDir);
 
             const auto probeRuntimeInfo = [&](Json &outInfo, int connectMs, int readMs) -> bool {
-                const std::string encodedServer = serverPath.toStdString();
+                const std::string encodedServer = serverPath;
                 muzaiten::native::UnixClientSocket probe;
                 if (!probe.connect(encodedServer, connectMs)) {
                     return false;
@@ -4105,14 +4212,14 @@ int main(int argc, char **argv) try
                 }
                 const auto parsed = muzaiten::native::parseJson(*line);
                 outInfo = (parsed && parsed->is_object()) ? *parsed : Json::object();
-                return jsonqt::boolField(outInfo, "ok");
+                return nj::getBool(outInfo, "ok");
             };
 
             Json existing = Json::object();
             if (probeRuntimeInfo(existing, 250, 1000)) {
-                const QString runningGen = jsonqt::qstr(existing, "generation");
-                if (!expectedGen.isEmpty() && !runningGen.isEmpty() && runningGen != expectedGen) {
-                    return reportStartError(QStringLiteral("The running instance has a different store generation"));
+                const std::string runningGen = nj::getString(existing, "generation");
+                if (!expectedGen.empty() && !runningGen.empty() && runningGen != expectedGen) {
+                    return reportStartError("The running instance has a different store generation");
                 }
                 existing["started"] = false;
                 existing["already_running"] = true;
@@ -4121,10 +4228,10 @@ int main(int argc, char **argv) try
                     std::printf("%s\n", muzaiten::native::dumpJsonSafe(existing).c_str());
                 } else {
                     std::printf("runtime already running (pid %lld, mode %s)\n",
-                                static_cast<long long>(jsonqt::int64Field(existing, "pid")),
-                                jsonqt::boolField(existing, "headless") ? "headless" : "desktop");
+                                static_cast<long long>(nj::getInt64(existing, "pid")),
+                                nj::getBool(existing, "headless") ? "headless" : "desktop");
                     std::printf("runtime_socket: %s\n",
-                                qPrintable(jsonqt::qstr(existing, "runtime_socket", serverPath)));
+                                (nj::getString(existing, "runtime_socket", serverPath)).c_str());
                 }
                 return 0;
             }
@@ -4134,15 +4241,13 @@ int main(int argc, char **argv) try
             runtimeOpts.allowPathFallback = true;
             const std::string resolvedRuntime = muzaiten::helper_paths::resolveHelperExecutable(
                 "muzaiten-runtime", runtimeOpts);
-            const QString runtimeBin = QString::fromLocal8Bit(
-                resolvedRuntime.c_str(), static_cast<qsizetype>(resolvedRuntime.size()));
-            if (runtimeBin.isEmpty()) {
-                return reportStartError(QStringLiteral("Runtime executable is not installed (muzaiten-runtime)"));
+            if (resolvedRuntime.empty()) {
+                return reportStartError("Runtime executable is not installed (muzaiten-runtime)");
             }
 
-            qint64 spawnedPid = 0;
+            std::int64_t spawnedPid = 0;
             if (!startDetachedNullIo(resolvedRuntime, spawnedPid) || spawnedPid <= 0) {
-                return reportStartError(QStringLiteral("Could not launch muzaiten-runtime"));
+                return reportStartError("Could not launch muzaiten-runtime");
             }
 
             if (!wait) {
@@ -4152,13 +4257,13 @@ int main(int argc, char **argv) try
                     {"already_running", false},
                     {"waited", false},
                     {"pid", static_cast<int64_t>(spawnedPid)},
-                    {"runtime_socket", jsonqt::jstr(serverPath)},
+                    {"runtime_socket", serverPath},
                 };
                 if (json) {
                     std::printf("%s\n", muzaiten::native::dumpJsonSafe(out).c_str());
                 } else {
                     std::printf("runtime started (pid %lld)\n", static_cast<long long>(spawnedPid));
-                    std::printf("runtime_socket: %s\n", qPrintable(serverPath));
+                    std::printf("runtime_socket: %s\n", (serverPath).c_str());
                 }
                 return 0;
             }
@@ -4168,21 +4273,21 @@ int main(int argc, char **argv) try
             bool becameReady = false;
             while (!waitDeadline.hasExpired()) {
                 if (probeRuntimeInfo(readyInfo, 200, 1000)
-                    && jsonqt::boolField(readyInfo, "startup_complete")) {
+                    && nj::getBool(readyInfo, "startup_complete")) {
                     becameReady = true;
                     break;
                 }
                 if (::kill(static_cast<pid_t>(spawnedPid), 0) != 0 && errno == ESRCH) {
-                    return reportStartError(QStringLiteral("muzaiten-runtime exited before becoming ready"));
+                    return reportStartError("muzaiten-runtime exited before becoming ready");
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(25));
             }
             if (!becameReady) {
-                return reportStartError(QStringLiteral("Timed out waiting for muzaiten-runtime to become ready"));
+                return reportStartError("Timed out waiting for muzaiten-runtime to become ready");
             }
-            const QString runningGen = jsonqt::qstr(readyInfo, "generation");
-            if (!expectedGen.isEmpty() && !runningGen.isEmpty() && runningGen != expectedGen) {
-                return reportStartError(QStringLiteral("The running instance has a different store generation"));
+            const std::string runningGen = nj::getString(readyInfo, "generation");
+            if (!expectedGen.empty() && !runningGen.empty() && runningGen != expectedGen) {
+                return reportStartError("The running instance has a different store generation");
             }
             readyInfo["started"] = true;
             readyInfo["already_running"] = false;
@@ -4191,161 +4296,157 @@ int main(int argc, char **argv) try
                 std::printf("%s\n", muzaiten::native::dumpJsonSafe(readyInfo).c_str());
             } else {
                 std::printf("runtime started (pid %lld, mode %s)\n",
-                            static_cast<long long>(jsonqt::int64Field(readyInfo, "pid", spawnedPid)),
-                            jsonqt::boolField(readyInfo, "headless") ? "headless" : "desktop");
+                            static_cast<long long>(nj::getInt64(readyInfo, "pid", spawnedPid)),
+                            nj::getBool(readyInfo, "headless") ? "headless" : "desktop");
                 std::printf("runtime_socket: %s\n",
-                            qPrintable(jsonqt::qstr(readyInfo, "runtime_socket", serverPath)));
+                            (nj::getString(readyInfo, "runtime_socket", serverPath)).c_str());
             }
             return 0;
-        } else if (verb == QLatin1String("status")) {
-            if (!arguments.isEmpty()) {
-                return fail(QStringLiteral("runtime status takes no arguments"));
+        } else if (verb == "status") {
+            if (!arguments.empty()) {
+                return fail("runtime status takes no arguments");
             }
-            command = QStringLiteral("runtime-info");
-        } else if (verb == QLatin1String("stop")) {
+            command = "runtime-info";
+        } else if (verb == "stop") {
             bool wait = true;
             bool sawWaitFlag = false;
-            while (!arguments.isEmpty()) {
-                const QString opt = arguments.takeFirst();
-                if (opt == QLatin1String("--wait") && !sawWaitFlag) {
+            while (!arguments.empty()) {
+                const std::string opt = takeFirst(arguments);
+                if (opt == "--wait" && !sawWaitFlag) {
                     wait = true;
                     sawWaitFlag = true;
-                } else if (opt == QLatin1String("--no-wait") && !sawWaitFlag) {
+                } else if (opt == "--no-wait" && !sawWaitFlag) {
                     wait = false;
                     sawWaitFlag = true;
-                } else if (opt == QLatin1String("--timeout") && !arguments.isEmpty()) {
-                    bool ok = false;
-                    runtimeStopTimeoutMs = arguments.takeFirst().toInt(&ok);
-                    if (!ok || runtimeStopTimeoutMs < 0 || runtimeStopTimeoutMs > 3600000) {
-                        return fail(QStringLiteral("runtime stop --timeout must be 0 to 3600000 ms"));
+                } else if (opt == "--timeout" && !arguments.empty()) {
+                    if (!parseIntStrict(takeFirst(arguments), runtimeStopTimeoutMs)
+                        || runtimeStopTimeoutMs < 0 || runtimeStopTimeoutMs > 3600000) {
+                        return fail("runtime stop --timeout must be 0 to 3600000 ms");
                     }
                 } else {
-                    return fail(QStringLiteral("runtime stop accepts [--wait | --no-wait] [--timeout MS]"));
+                    return fail("runtime stop accepts [--wait | --no-wait] [--timeout MS]");
                 }
             }
             runtimeStopWait = wait;
             args["wait"] = wait;
-            command = QStringLiteral("runtime-shutdown");
+            command = "runtime-shutdown";
         } else {
-            return fail(QStringLiteral("runtime needs a subcommand: start, status, or stop"));
+            return fail("runtime needs a subcommand: start, status, or stop");
         }
     }
 
-    const auto isQueueSliceArg = [](const QString &word) {
-        return word == QLatin1String("--offset")
-            || word == QLatin1String("--limit")
-            || word == QLatin1String("--around-current")
-            || word.startsWith(QLatin1String("--offset="))
-            || word.startsWith(QLatin1String("--limit="));
+    const auto isQueueSliceArg = [](const std::string &word) {
+        return word == "--offset"
+            || word == "--limit"
+            || word == "--around-current"
+            || word.starts_with("--offset=")
+            || word.starts_with("--limit=");
     };
-    if (command == QLatin1String("queue") && !arguments.isEmpty()
+    if (command == "queue" && !arguments.empty()
         && std::ranges::any_of(arguments, isQueueSliceArg)) {
         bool sawOffset = false;
         bool sawLimit = false;
         bool sawAround = false;
-        while (!arguments.isEmpty()) {
-            const QString opt = arguments.takeFirst();
-            if (opt == QLatin1String("--around-current") && !sawAround) {
+        while (!arguments.empty()) {
+            const std::string opt = takeFirst(arguments);
+            if (opt == "--around-current" && !sawAround) {
                 sawAround = true;
                 args["around_current"] = true;
-            } else if ((opt == QLatin1String("--offset") || opt.startsWith(QLatin1String("--offset="))) && !sawOffset) {
+            } else if ((opt == "--offset" || opt.starts_with("--offset=")) && !sawOffset) {
                 sawOffset = true;
-                QString value;
-                if (opt.startsWith(QLatin1String("--offset="))) {
-                    value = opt.mid(9);
+                std::string value;
+                if (opt.starts_with("--offset=")) {
+                    value = opt.substr(9);
                 } else {
-                    if (arguments.isEmpty()) {
-                        return fail(QStringLiteral("queue --offset needs a non-negative integer"));
+                    if (arguments.empty()) {
+                        return fail("queue --offset needs a non-negative integer");
                     }
-                    value = arguments.takeFirst();
+                    value = takeFirst(arguments);
                 }
-                bool ok = false;
-                const qint64 offset = value.toLongLong(&ok);
-                if (!ok || offset < 0 || offset > std::numeric_limits<int>::max()) {
-                    return fail(QStringLiteral("queue --offset needs a non-negative integer"));
+                std::int64_t offset = -1;
+                if (!parseInt64Strict(value, offset) || offset < 0 || offset > std::numeric_limits<int>::max()) {
+                    return fail("queue --offset needs a non-negative integer");
                 }
                 args["offset"] = static_cast<int64_t>(offset);
-            } else if ((opt == QLatin1String("--limit") || opt.startsWith(QLatin1String("--limit="))) && !sawLimit) {
+            } else if ((opt == "--limit" || opt.starts_with("--limit=")) && !sawLimit) {
                 sawLimit = true;
-                QString value;
-                if (opt.startsWith(QLatin1String("--limit="))) {
-                    value = opt.mid(8);
+                std::string value;
+                if (opt.starts_with("--limit=")) {
+                    value = opt.substr(8);
                 } else {
-                    if (arguments.isEmpty()) {
-                        return fail(QStringLiteral("queue --limit needs a non-negative integer"));
+                    if (arguments.empty()) {
+                        return fail("queue --limit needs a non-negative integer");
                     }
-                    value = arguments.takeFirst();
+                    value = takeFirst(arguments);
                 }
-                bool ok = false;
-                const qint64 limit = value.toLongLong(&ok);
-                if (!ok || limit < 0 || limit > std::numeric_limits<int>::max()) {
-                    return fail(QStringLiteral("queue --limit needs a non-negative integer"));
+                std::int64_t limit = -1;
+                if (!parseInt64Strict(value, limit) || limit < 0 || limit > std::numeric_limits<int>::max()) {
+                    return fail("queue --limit needs a non-negative integer");
                 }
                 args["limit"] = static_cast<int64_t>(limit);
             } else {
-                return fail(QStringLiteral("queue slice accepts --offset N, --limit N, and --around-current"));
+                return fail("queue slice accepts --offset N, --limit N, and --around-current");
             }
         }
-    } else if (command == QLatin1String("jump")
-               || (command == QLatin1String("queue") && !arguments.isEmpty())) {
+    } else if (command == "jump"
+               || (command == "queue" && !arguments.empty())) {
         if (!takeRevision(arguments, args) || arguments.size() != 1)
-            return fail(QStringLiteral("queue jump needs one row index or occurrence ID and an optional revision"));
-        command = QStringLiteral("queue-jump");
-        const auto target = arguments.first();
-        if (target.startsWith(QStringLiteral("occurrence_"))) {
-            args["occurrence"] = jsonqt::jstr(target);
+            return fail("queue jump needs one row index or occurrence ID and an optional revision");
+        command = "queue-jump";
+        const auto target = arguments.front();
+        if (target.starts_with("occurrence_")) {
+            args["occurrence"] = target;
         } else {
-            bool ok = false;
-            const int index = target.toInt(&ok);
-            if (!ok || index < 0) return fail(QStringLiteral("queue jump needs a row index or occurrence ID"));
+            int index = -1;
+            if (!parseIntStrict(target, index) || index < 0) return fail("queue jump needs a row index or occurrence ID");
             args["index"] = index;
         }
-    } else if (command == QLatin1String("enqueue")) {
-        if (!takeTarget(arguments, args, {QStringLiteral("recording"), QStringLiteral("file"),
-                                          QStringLiteral("playlist"), QStringLiteral("occurrence")})
-            || !takeRevision(arguments, args)) return fail(QStringLiteral("Invalid enqueue target or revision"));
+    } else if (command == "enqueue") {
+        if (!takeTarget(arguments, args, {"recording", "file",
+                                          "playlist", "occurrence"})
+            || !takeRevision(arguments, args)) return fail("Invalid enqueue target or revision");
         const bool portable = args.contains("recording") || args.contains("file")
             || args.contains("playlist") || args.contains("occurrence");
         Json paths = Json::array();
         bool play = false;
         bool next = false;
         bool stdin0 = false;
-        for (const QString &word : arguments) {
-            if (word == QLatin1String("--play")) {
+        for (const std::string &word : arguments) {
+            if (word == "--play") {
                 play = true;
-            } else if (word == QLatin1String("--next")) {
+            } else if (word == "--next") {
                 next = true;
-            } else if (word == QLatin1String("--stdin0")) {
+            } else if (word == "--stdin0") {
                 stdin0 = true; // read NUL-separated paths from stdin (used by the picker)
-            } else if (word.startsWith(QLatin1String("--"))) {
-                return fail(QStringLiteral("unknown enqueue option \"%1\"").arg(word));
+            } else if (word.starts_with("--")) {
+                return fail(std::format("unknown enqueue option \"{}\"", word));
             } else {
                 // Resolve against the client's cwd; the server has its own.
-                paths.push_back(jsonqt::jstr(absoluteCleanPath(word)));
+                paths.push_back(absoluteCleanPath(word));
             }
         }
         if (portable && (stdin0 || !paths.empty()))
-            return fail(QStringLiteral("Use a portable enqueue target or paths"));
+            return fail("Use a portable enqueue target or paths");
         if (stdin0) {
-            QByteArray raw;
+            std::string raw;
             char buf[8192];
             for (;;) {
                 const ssize_t n = ::read(STDIN_FILENO, buf, sizeof(buf));
                 if (n > 0) {
-                    raw.append(buf, static_cast<qsizetype>(n));
+                    raw.append(buf, static_cast<std::ptrdiff_t>(n));
                     continue;
                 }
                 if (n < 0 && errno == EINTR) continue;
                 break;
             }
-            const QList<QByteArray> chunks = raw.split('\0');
-            for (const QByteArray &chunk : chunks) {
-                if (!chunk.isEmpty()) {
-                    paths.push_back(std::string(chunk.constData(), static_cast<size_t>(chunk.size())));
+            const auto chunks = muzaiten::native::split(raw, '\0');
+            for (const std::string_view chunk : chunks) {
+                if (!chunk.empty()) {
+                    paths.push_back(std::string(chunk));
                 }
             }
         }
-        if (!portable && paths.empty()) return fail(QStringLiteral("enqueue needs paths or a portable target"));
+        if (!portable && paths.empty()) return fail("enqueue needs paths or a portable target");
         if (!portable) args["paths"] = std::move(paths);
         if (play) {
             args["play"] = true;
@@ -4353,218 +4454,217 @@ int main(int argc, char **argv) try
         if (next) {
             args["next"] = true;
         }
-    } else if (command == QLatin1String("scrobble-backfill")) {
-        if (arguments.isEmpty()) {
-            return fail(QStringLiteral("scrobble-backfill needs a service: listenbrainz, lastfm, status, or cancel"));
+    } else if (command == "scrobble-backfill") {
+        if (arguments.empty()) {
+            return fail("scrobble-backfill needs a service: listenbrainz, lastfm, status, or cancel");
         }
-        const QString service = arguments.first().toLower();
-        if (service == QLatin1String("reset")) {
+        const std::string service = muzaiten::native::toLowerAscii(arguments.front());
+        if (service == "reset") {
             if (arguments.size() < 2) {
-                return fail(QStringLiteral("scrobble-backfill reset needs a service: listenbrainz or lastfm"));
+                return fail("scrobble-backfill reset needs a service: listenbrainz or lastfm");
             }
-            const QString target = arguments.at(1).toLower();
-            if (target != QLatin1String("listenbrainz") && target != QLatin1String("lastfm")) {
-                return fail(QStringLiteral("scrobble-backfill reset service must be listenbrainz or lastfm"));
+            const std::string target = muzaiten::native::toLowerAscii(arguments.at(1));
+            if (target != "listenbrainz" && target != "lastfm") {
+                return fail("scrobble-backfill reset service must be listenbrainz or lastfm");
             }
-            args["service"] = jsonqt::jstr(service);
-            args["target"] = jsonqt::jstr(target);
-        } else if (service != QLatin1String("listenbrainz") && service != QLatin1String("lastfm")
-                   && service != QLatin1String("status") && service != QLatin1String("cancel")) {
-            return fail(QStringLiteral("scrobble-backfill service must be listenbrainz, lastfm, status, cancel, or reset"));
+            args["service"] = service;
+            args["target"] = target;
+        } else if (service != "listenbrainz" && service != "lastfm"
+                   && service != "status" && service != "cancel") {
+            return fail("scrobble-backfill service must be listenbrainz, lastfm, status, cancel, or reset");
         } else {
-            args["service"] = jsonqt::jstr(service);
+            args["service"] = service;
         }
-    } else if (command == QLatin1String("start-taste-radio")) {
-        if (arguments.size() != 1 || !TasteProfiles::validName(arguments.first().toStdString())) {
-            return fail(QStringLiteral("start-taste-radio needs one local taste seed name."));
+    } else if (command == "start-taste-radio") {
+        if (arguments.size() != 1 || !TasteProfiles::validName(arguments.front())) {
+            return fail("start-taste-radio needs one local taste seed name.");
         }
-        args["name"] = jsonqt::jstr(arguments.first());
-    } else if (command == QLatin1String("start-radio") || command == QLatin1String("play-file")) {
-        QStringList targets{QStringLiteral("recording"), QStringLiteral("file")};
-        if (command == QLatin1String("play-file")) targets << QStringLiteral("occurrence") << QStringLiteral("playlist");
+        args["name"] = arguments.front();
+    } else if (command == "start-radio" || command == "play-file") {
+        std::vector<std::string> targets{"recording", "file"};
+        if (command == "play-file") {
+            targets.push_back("occurrence");
+            targets.push_back("playlist");
+        }
         if (!takeTarget(arguments, args, targets))
-            return fail(QStringLiteral("Invalid portable playback target"));
+            return fail("Invalid portable playback target");
         const bool portable = !args.empty();
-        if (!takeRevision(arguments, args) || (portable ? !arguments.isEmpty() : arguments.size() != 1))
-            return fail(QStringLiteral("Use one library path or portable playback target"));
-        if (!portable) args["path"] = jsonqt::jstr(absoluteCleanPath(arguments.first()));
-    } else if (command == QLatin1String("start-artist-radio")) {
-        if (arguments.isEmpty()) {
-            return fail(QStringLiteral("start-artist-radio needs an artist name"));
+        if (!takeRevision(arguments, args) || (portable ? !arguments.empty() : arguments.size() != 1))
+            return fail("Use one library path or portable playback target");
+        if (!portable) args["path"] = absoluteCleanPath(arguments.front());
+    } else if (command == "start-artist-radio") {
+        if (arguments.empty()) {
+            return fail("start-artist-radio needs an artist name");
         }
-        args["artist"] = jsonqt::jstr(arguments.join(QLatin1Char(' ')));
-    } else if (command == QLatin1String("start-mix")) {
-        if (arguments.isEmpty()) {
-            return fail(QStringLiteral("start-mix needs a mode: rediscovery or deepcuts"));
+        args["artist"] = joinStd(arguments, " ");
+    } else if (command == "start-mix") {
+        if (arguments.empty()) {
+            return fail("start-mix needs a mode: rediscovery or deepcuts");
         }
-        args["mode"] = jsonqt::jstr(arguments.first().toLower());
-    } else if (command == QLatin1String("radio-reasons")) {
-        if (!arguments.isEmpty()) {
-            return fail(QStringLiteral("radio-reasons does not take arguments"));
+        args["mode"] = muzaiten::native::toLowerAscii(arguments.front());
+    } else if (command == "radio-reasons") {
+        if (!arguments.empty()) {
+            return fail("radio-reasons does not take arguments");
         }
-    } else if (command == QLatin1String("seek")) {
+    } else if (command == "seek") {
         double seconds = 0.0;
         bool relative = false;
-        if (arguments.isEmpty() || !parseTime(arguments.first(), seconds, relative)) {
-            return fail(QStringLiteral("seek needs a position: seconds, mm:ss, or +/-seconds"));
+        if (arguments.empty() || !parseTime(arguments.front(), seconds, relative)) {
+            return fail("seek needs a position: seconds, mm:ss, or +/-seconds");
         }
         args[relative ? "offset_ms" : "ms"] = seconds * 1000.0;
-    } else if (command == QLatin1String("volume")) {
-        if (arguments.isEmpty()) {
-            return fail(QStringLiteral("volume needs a value: 0-100 or +/-N"));
+    } else if (command == "volume") {
+        if (arguments.empty()) {
+            return fail("volume needs a value: 0-100 or +/-N");
         }
-        const QString value = arguments.first();
-        bool ok = false;
-        const double percent = value.toDouble(&ok);
-        if (!ok || !std::isfinite(percent)) {
-            return fail(QStringLiteral("volume value \"%1\" is not a number").arg(value));
+        const std::string value = arguments.front();
+        double percent = 0.0;
+        if (!parseDoubleStrict(value, percent) || !std::isfinite(percent)) {
+            return fail(std::format("volume value \"{}\" is not a number", value));
         }
-        const bool relative = value.startsWith(QLatin1Char('+')) || value.startsWith(QLatin1Char('-'));
+        const bool relative = value.starts_with('+') || value.starts_with('-');
         args[relative ? "delta_percent" : "percent"] = percent;
-    } else if (command == QLatin1String("repeat")) {
+    } else if (command == "repeat") {
         if (arguments.size() != 1) {
-            return fail(QStringLiteral("repeat needs one mode: off, one, or all"));
+            return fail("repeat needs one mode: off, one, or all");
         }
-        const QString mode = arguments.takeFirst().trimmed().toLower();
-        if (mode != QLatin1String("off") && mode != QLatin1String("one") && mode != QLatin1String("all")) {
-            return fail(QStringLiteral("repeat mode must be off, one, or all"));
+        const std::string mode = muzaiten::native::toLowerAscii(muzaiten::native::trimUnicode(takeFirst(arguments)));
+        if (mode != "off" && mode != "one" && mode != "all") {
+            return fail("repeat mode must be off, one, or all");
         }
-        args["mode"] = jsonqt::jstr(mode);
-    } else if (command == QLatin1String("shuffle")) {
+        args["mode"] = mode;
+    } else if (command == "shuffle") {
         if (arguments.size() != 1) {
-            return fail(QStringLiteral("shuffle needs one mode: off, queue, library, or radio"));
+            return fail("shuffle needs one mode: off, queue, library, or radio");
         }
-        const QString mode = arguments.takeFirst().trimmed().toLower();
-        if (mode != QLatin1String("off") && mode != QLatin1String("queue")
-            && mode != QLatin1String("library") && mode != QLatin1String("radio")) {
-            return fail(QStringLiteral("shuffle mode must be off, queue, library, or radio"));
+        const std::string mode = muzaiten::native::toLowerAscii(muzaiten::native::trimUnicode(takeFirst(arguments)));
+        if (mode != "off" && mode != "queue"
+            && mode != "library" && mode != "radio") {
+            return fail("shuffle mode must be off, queue, library, or radio");
         }
-        args["mode"] = jsonqt::jstr(mode);
-    } else if (command == QLatin1String("prefer") || command == QLatin1String("rate")) {
+        args["mode"] = mode;
+    } else if (command == "prefer" || command == "rate") {
         if (!takeRevision(arguments, args)
-            || !takeTarget(arguments, args, {QStringLiteral("recording"), QStringLiteral("file"), QStringLiteral("occurrence")}))
-            return fail(QStringLiteral("Invalid annotation target or revision"));
-        const bool prefer = command == QLatin1String("prefer");
+            || !takeTarget(arguments, args, {"recording", "file", "occurrence"}))
+            return fail("Invalid annotation target or revision");
+        const bool prefer = command == "prefer";
         if (prefer) {
-            if (arguments.size() != 1 || (arguments.first() != QLatin1String("like")
-                && arguments.first() != QLatin1String("dislike") && arguments.first() != QLatin1String("clear")))
-                return fail(QStringLiteral("prefer needs like, dislike, or clear"));
-            args["preference"] = jsonqt::jstr(arguments.takeFirst());
+            if (arguments.size() != 1 || (arguments.front() != "like"
+                && arguments.front() != "dislike" && arguments.front() != "clear"))
+                return fail("prefer needs like, dislike, or clear");
+            args["preference"] = takeFirst(arguments);
         } else {
-            if (arguments.isEmpty()) {
-                return fail(QStringLiteral("rate needs a value: 0-5 stars, \"raw <0-100>\", or \"clear\""));
+            if (arguments.empty()) {
+                return fail("rate needs a value: 0-5 stars, \"raw <0-100>\", or \"clear\"");
             }
-            QString value = arguments.takeFirst();
-            if (value == QLatin1String("clear")) {
+            std::string value = takeFirst(arguments);
+            if (value == "clear") {
                 args["clear"] = true;
             } else {
                 bool raw = false;
-                if (value == QLatin1String("raw")) {
+                if (value == "raw") {
                     raw = true;
-                    if (arguments.isEmpty()) {
-                        return fail(QStringLiteral("rate raw needs a 0-100 value"));
+                    if (arguments.empty()) {
+                        return fail("rate raw needs a 0-100 value");
                     }
-                    value = arguments.takeFirst();
+                    value = takeFirst(arguments);
                 }
-                bool ok = false;
-                const double number = value.toDouble(&ok);
+                double number = 0.0;
                 const double max = raw ? 100.0 : 5.0;
-                if (!ok || !std::isfinite(number) || number < 0.0 || number > max) {
-                    return fail(QStringLiteral("rate value \"%1\" must be 0-%2").arg(value).arg(max));
+                if (!parseDoubleStrict(value, number) || !std::isfinite(number) || number < 0.0 || number > max) {
+                    return fail(std::format("rate value \"{}\" must be 0-{}", value, max));
                 }
                 args["rating"] = static_cast<int>(std::lround(raw ? number : number * 20.0));
             }
         }
-        if (!arguments.isEmpty()) return fail(QStringLiteral("Unexpected annotation argument"));
-    } else if (command == QLatin1String("telemetry-query")) {
-        if (arguments.isEmpty()) {
-            return fail(QStringLiteral("telemetry-query needs a subcommand: status, enable, disable, or artwork"));
+        if (!arguments.empty()) return fail("Unexpected annotation argument");
+    } else if (command == "telemetry-query") {
+        if (arguments.empty()) {
+            return fail("telemetry-query needs a subcommand: status, enable, disable, or artwork");
         }
-        const QString sub = arguments.takeFirst().trimmed().toLower();
-        if (sub == QLatin1String("status")) {
-            if (!arguments.isEmpty()) {
-                return fail(QStringLiteral("telemetry-query status accepts only --json"));
+        const std::string sub = muzaiten::native::toLowerAscii(muzaiten::native::trimUnicode(takeFirst(arguments)));
+        if (sub == "status") {
+            if (!arguments.empty()) {
+                return fail("telemetry-query status accepts only --json");
             }
-            command = QStringLiteral("debug-telemetry-status");
-        } else if (sub == QLatin1String("enable") || sub == QLatin1String("disable")) {
-            const bool enable = (sub == QLatin1String("enable"));
+            command = "debug-telemetry-status";
+        } else if (sub == "enable" || sub == "disable") {
+            const bool enable = (sub == "enable");
             args["enabled"] = enable;
-            while (!arguments.isEmpty()) {
-                const QString opt = arguments.takeFirst();
-                if (enable && (opt == QLatin1String("--path") || opt.startsWith(QLatin1String("--path=")))) {
-                    QString value;
-                    if (opt.startsWith(QLatin1String("--path="))) {
-                        value = opt.mid(7);
+            while (!arguments.empty()) {
+                const std::string opt = takeFirst(arguments);
+                if (enable && (opt == "--path" || opt.starts_with("--path="))) {
+                    std::string value;
+                    if (opt.starts_with("--path=")) {
+                        value = opt.substr(7);
                     } else {
-                        if (arguments.isEmpty()) {
-                            return fail(QStringLiteral("telemetry-query enable --path needs a file path"));
+                        if (arguments.empty()) {
+                            return fail("telemetry-query enable --path needs a file path");
                         }
-                        value = arguments.takeFirst();
+                        value = takeFirst(arguments);
                     }
-                    if (value.trimmed().isEmpty()) {
-                        return fail(QStringLiteral("telemetry-query enable --path needs a non-empty file path"));
+                    if (muzaiten::native::trimUnicode(value).empty()) {
+                        return fail("telemetry-query enable --path needs a non-empty file path");
                     }
-                    args["path"] = jsonqt::jstr(absoluteCleanPath(value));
+                    args["path"] = absoluteCleanPath(value);
                 } else {
-                    return fail(QStringLiteral("unknown telemetry-query option \"%1\"").arg(opt));
+                    return fail(std::format("unknown telemetry-query option \"{}\"", opt));
                 }
             }
-            command = QStringLiteral("debug-telemetry-set");
-        } else if (sub == QLatin1String("artwork")) {
-            while (!arguments.isEmpty()) {
-                const QString opt = arguments.takeFirst();
-                if (opt == QLatin1String("--missing")) {
+            command = "debug-telemetry-set";
+        } else if (sub == "artwork") {
+            while (!arguments.empty()) {
+                const std::string opt = takeFirst(arguments);
+                if (opt == "--missing") {
                     args["only_missing"] = true;
-                } else if (opt == QLatin1String("--limit") || opt.startsWith(QLatin1String("--limit="))) {
-                    QString value;
-                    if (opt.startsWith(QLatin1String("--limit="))) {
-                        value = opt.mid(8);
+                } else if (opt == "--limit" || opt.starts_with("--limit=")) {
+                    std::string value;
+                    if (opt.starts_with("--limit=")) {
+                        value = opt.substr(8);
                     } else {
-                        if (arguments.isEmpty()) {
-                            return fail(QStringLiteral("telemetry-query artwork --limit needs a positive integer"));
+                        if (arguments.empty()) {
+                            return fail("telemetry-query artwork --limit needs a positive integer");
                         }
-                        value = arguments.takeFirst();
+                        value = takeFirst(arguments);
                     }
-                    bool ok = false;
-                    const qint64 limitVal = value.toLongLong(&ok);
-                    if (!ok || limitVal < 1 || limitVal > 500) {
-                        return fail(QStringLiteral("telemetry-query artwork --limit must be 1 to 500"));
+                    std::int64_t limitVal = 0;
+                    if (!parseInt64Strict(value, limitVal) || limitVal < 1 || limitVal > 500) {
+                        return fail("telemetry-query artwork --limit must be 1 to 500");
                     }
                     args["limit"] = static_cast<int64_t>(limitVal);
-                } else if (opt == QLatin1String("--offset") || opt.startsWith(QLatin1String("--offset="))) {
-                    QString value;
-                    if (opt.startsWith(QLatin1String("--offset="))) {
-                        value = opt.mid(9);
+                } else if (opt == "--offset" || opt.starts_with("--offset=")) {
+                    std::string value;
+                    if (opt.starts_with("--offset=")) {
+                        value = opt.substr(9);
                     } else {
-                        if (arguments.isEmpty()) {
-                            return fail(QStringLiteral("telemetry-query artwork --offset needs a non-negative integer"));
+                        if (arguments.empty()) {
+                            return fail("telemetry-query artwork --offset needs a non-negative integer");
                         }
-                        value = arguments.takeFirst();
+                        value = takeFirst(arguments);
                     }
-                    bool ok = false;
-                    const qint64 offsetVal = value.toLongLong(&ok);
-                    if (!ok || offsetVal < 0 || offsetVal > std::numeric_limits<int>::max()) {
-                        return fail(QStringLiteral("telemetry-query artwork --offset needs a non-negative integer"));
+                    std::int64_t offsetVal = -1;
+                    if (!parseInt64Strict(value, offsetVal) || offsetVal < 0 || offsetVal > std::numeric_limits<int>::max()) {
+                        return fail("telemetry-query artwork --offset needs a non-negative integer");
                     }
                     args["offset"] = static_cast<int64_t>(offsetVal);
-                } else if (opt == QLatin1String("--view") || opt.startsWith(QLatin1String("--view="))) {
-                    QString value;
-                    if (opt.startsWith(QLatin1String("--view="))) {
-                        value = opt.mid(7);
+                } else if (opt == "--view" || opt.starts_with("--view=")) {
+                    std::string value;
+                    if (opt.starts_with("--view=")) {
+                        value = opt.substr(7);
                     } else {
-                        if (arguments.isEmpty()) {
-                            return fail(QStringLiteral("telemetry-query artwork --view needs a view name"));
+                        if (arguments.empty()) {
+                            return fail("telemetry-query artwork --view needs a view name");
                         }
-                        value = arguments.takeFirst();
+                        value = takeFirst(arguments);
                     }
-                    args["view"] = jsonqt::jstr(value.trimmed().toLower());
+                    args["view"] = muzaiten::native::toLowerAscii(muzaiten::native::trimUnicode(value));
                 } else {
-                    return fail(QStringLiteral("unknown telemetry-query artwork option \"%1\"").arg(opt));
+                    return fail(std::format("unknown telemetry-query artwork option \"{}\"", opt));
                 }
             }
-            command = QStringLiteral("debug-telemetry-explain-artwork");
+            command = "debug-telemetry-explain-artwork";
         } else {
-            return fail(QStringLiteral("telemetry-query subcommand must be status, enable, disable, or artwork"));
+            return fail("telemetry-query subcommand must be status, enable, disable, or artwork");
         }
     }
 
@@ -4572,28 +4672,28 @@ int main(int argc, char **argv) try
     if (const auto core = generation.selectedCore())
         args["store_generation"] = core->generationId().text();
     const std::string stateDirStd = AppPaths::stateDir(generation.profile(), true);
-    const QString stateDir = QString::fromStdString(stateDirStd);
+    const std::string stateDir = stateDirStd;
     const std::string encodedServerPath = IpcSocket::serverPath(stateDirStd);
-    const QString serverPath = QString::fromStdString(encodedServerPath);
+    const std::string serverPath = encodedServerPath;
     const std::string_view serverPathView(encodedServerPath);
     const muzaiten::native::Deadline connectDeadline(connectTimeoutMs);
     muzaiten::native::UnixClientSocket socket;
     if (!socket.connect(serverPathView, connectTimeoutMs)) {
         muzaiten::native::UnixClientSocket owner;
-        const bool starting = connectToDesktopOwner(owner, stateDir, connectDeadline, true).isEmpty();
+        const bool starting = connectToDesktopOwner(owner, stateDir, connectDeadline, true).empty();
         socket.close();
         if (!socket.connect(serverPathView, static_cast<int>(connectDeadline.remainingTimeMs()))) {
-            if (!starting) return fail(QStringLiteral("cannot connect to %1 (is muzaiten running?)").arg(serverPath));
-            const QString message = QStringLiteral("The desktop is starting. Wait for startup --wait runtime_ready.");
+            if (!starting) return fail(std::format("cannot connect to {} (is muzaiten running?)", serverPath));
+            const std::string message = "The desktop is starting. Wait for startup --wait runtime_ready.";
             if (!json) return fail(message);
-            std::puts(muzaiten::native::dumpJsonSafe(Json{{"ok", false}, {"error", jsonqt::jstr(message)}}).c_str());
+            std::puts(muzaiten::native::dumpJsonSafe(Json{{"ok", false}, {"error", message}}).c_str());
             return 1;
         }
     }
 
-    const bool deferredRadioStart = command == QLatin1String("start-artist-radio")
-        || command == QLatin1String("start-mix")
-        || command == QLatin1String("start-taste-radio");
+    const bool deferredRadioStart = command == "start-artist-radio"
+        || command == "start-mix"
+        || command == "start-taste-radio";
     if (deferredRadioStart && !args.contains("timeout_ms")) {
         args["timeout_ms"] = radioStartServerTimeoutMs;
     }
@@ -4602,216 +4702,216 @@ int main(int argc, char **argv) try
     const auto closeRuntimePidFd = muzaiten::native::makeScopeGuard([&] {
         if (runtimePeerPidFd >= 0) ::close(runtimePeerPidFd);
     });
-    if (command == QLatin1String("runtime-shutdown") && runtimeStopWait) {
+    if (command == "runtime-shutdown" && runtimeStopWait) {
         runtimePeerPidFd = openPeerPidFd(socket.fd());
     }
 
-    const Json request{{"command", jsonqt::jstr(command)}, {"args", args}};
+    const Json request{{"command", command}, {"args", args}};
     const std::string encodedRequest = muzaiten::native::dumpJsonSafe(request) + '\n';
 
-    const bool releaseRequest = command == QLatin1String("extensions-install") || command == QLatin1String("extensions-install-update")
-        || command == QLatin1String("extensions-check-updates");
+    const bool releaseRequest = command == "extensions-install" || command == "extensions-install-update"
+        || command == "extensions-check-updates";
     const int waitTimeoutMs = releaseRequest ? 120000
-        : (command == QLatin1String("runtime-shutdown") && runtimeStopWait) ? runtimeStopTimeoutMs
+        : (command == "runtime-shutdown" && runtimeStopWait) ? runtimeStopTimeoutMs
         : deferredRadioStart ? radioStartClientTimeoutMs : replyTimeoutMs;
     muzaiten::native::Deadline deadline(waitTimeoutMs);
     if (!socket.writeAll(encodedRequest, waitTimeoutMs)) {
-        return fail(QStringLiteral("no reply from muzaiten"));
+        return fail("no reply from muzaiten");
     }
     const auto replyLine = socket.readLine(64 * 1024 * 1024, static_cast<int>(deadline.remainingTimeMs()));
     if (!replyLine.has_value()) {
-        return fail(QStringLiteral("no reply from muzaiten"));
+        return fail("no reply from muzaiten");
     }
 
     const auto parsedResponse = muzaiten::native::parseJson(*replyLine);
     Json response = (parsedResponse && parsedResponse->is_object()) ? *parsedResponse : Json::object();
-    if (command == QLatin1String("runtime-shutdown") && runtimeStopWait && jsonqt::boolField(response, "ok")) {
+    if (command == "runtime-shutdown" && runtimeStopWait && nj::getBool(response, "ok")) {
         socket.close();
         if (runtimePeerPidFd >= 0) {
             if (!waitPidFdExit(runtimePeerPidFd, deadline)) {
-                return fail(QStringLiteral("timed out waiting for runtime process exit"));
+                return fail("timed out waiting for runtime process exit");
             }
             response["exited"] = true;
         }
     }
     if (json) {
         std::printf("%s\n", muzaiten::native::dumpJsonSafe(response).c_str());
-        return jsonqt::boolField(response, "ok") ? 0 : 1;
+        return nj::getBool(response, "ok") ? 0 : 1;
     }
-    if (!jsonqt::boolField(response, "ok")) {
-        return fail(jsonqt::qstr(response, "error", QStringLiteral("unknown error")));
+    if (!nj::getBool(response, "ok")) {
+        return fail(nj::getString(response, "error", "unknown error"));
     }
-    if (command == QLatin1String("extensions-log")) {
-        for (const auto &line : jsonqt::fieldArray(response, "lines"))
-            std::puts(qPrintable(jsonqt::qstrVal(line)));
+    if (command == "extensions-log") {
+        for (const auto &line : nj::getArrayOrEmpty(response, "lines"))
+            std::puts((nj::getStringOr(line)).c_str());
         return 0;
     }
-    if (command.startsWith(QStringLiteral("extensions-"))) {
+    if (command.starts_with("extensions-")) {
         if (response.contains("extensions")) {
-            const Json values = jsonqt::fieldArray(response, "extensions");
+            const Json values = nj::getArrayOrEmpty(response, "extensions");
             for (const auto &extension : values) {
-                const qint64 oldest = jsonqt::int64Field(extension, "oldest_unacked_ms");
-                const qint64 age = oldest > 0 ? std::max<qint64>(0, nowEpochMs() - oldest) / 1000 : 0;
-                const QStringList granted = jsonqt::qstrList(extension, "granted");
+                const std::int64_t oldest = nj::getInt64(extension, "oldest_unacked_ms");
+                const std::int64_t age = oldest > 0 ? std::max<std::int64_t>(0, nowEpochMs() - oldest) / 1000 : 0;
+                const std::vector<std::string> granted = nj::getStringList(extension, "granted");
                 std::printf("%s\t%s\tbacklog=%lld\toldest=%llds\tdiagnostics=%d\t%s\tgranted=%s\n",
-                    qPrintable(jsonqt::qstr(extension, "id")),
-                    qPrintable(jsonqt::qstr(extension, "state")),
-                    static_cast<long long>(jsonqt::int64Field(extension, "outbox_backlog")),
-                    static_cast<long long>(age), jsonqt::intField(extension, "diagnostic_count"),
-                    qPrintable(jsonqt::qstr(extension, "last_error")),
-                    qPrintable(granted.join(QLatin1Char(','))));
-                const Json compatibility = jsonqt::fieldObject(extension, "compatibility");
-                const QStringList missing = jsonqt::qstrList(compatibility, "missing");
-                if (!missing.isEmpty()) std::printf("  missing: %s\n", qPrintable(missing.join(QStringLiteral(", "))));
-                std::printf("  %s, %s\n", jsonqt::qstr(extension, "source") == QLatin1String("managed") ? "Managed" : "Locally managed",
-                            qPrintable(jsonqt::qstr(extension, "trust")));
-                if (!jsonqt::qstr(extension, "remote_version").isEmpty())
-                    std::printf("  Update available: %s %s\n", qPrintable(jsonqt::qstr(extension, "remote_version")),
-                                qPrintable(jsonqt::qstr(extension, "release_hold")));
-                if (command != QLatin1String("extensions-status")) continue;
-                std::printf("  Auto-update: %s\n", jsonqt::boolField(extension, "auto_update") ? "on" : "off");
-                if (!jsonqt::qstr(extension, "auto_update_reason").isEmpty())
-                    std::printf("  %s\n", qPrintable(jsonqt::qstr(extension, "auto_update_reason")));
-                if (!jsonqt::qstr(extension, "failed_version").isEmpty())
-                    std::printf("  Rolled back version: %s (%s)\n", qPrintable(jsonqt::qstr(extension, "failed_version")),
-                                qPrintable(jsonqt::qstr(extension, "rollback_reason")));
-                const auto pending = jsonqt::int64Field(extension, "credential_cleanup_pending");
-                const auto unindexed = jsonqt::int64Field(extension, "credential_cleanup_unindexed");
+                    (nj::getString(extension, "id")).c_str(),
+                    (nj::getString(extension, "state")).c_str(),
+                    static_cast<long long>(nj::getInt64(extension, "outbox_backlog")),
+                    static_cast<long long>(age), nj::getInt(extension, "diagnostic_count"),
+                    (nj::getString(extension, "last_error")).c_str(),
+                    joinStd(granted, ",").c_str());
+                const Json compatibility = nj::getObjectOrEmpty(extension, "compatibility");
+                const std::vector<std::string> missing = nj::getStringList(compatibility, "missing");
+                if (!missing.empty()) std::printf("  missing: %s\n", joinStd(missing, ", ").c_str());
+                std::printf("  %s, %s\n", nj::getString(extension, "source") == "managed" ? "Managed" : "Locally managed",
+                            (nj::getString(extension, "trust")).c_str());
+                if (!nj::getString(extension, "remote_version").empty())
+                    std::printf("  Update available: %s %s\n", (nj::getString(extension, "remote_version")).c_str(),
+                                (nj::getString(extension, "release_hold")).c_str());
+                if (command != "extensions-status") continue;
+                std::printf("  Auto-update: %s\n", nj::getBool(extension, "auto_update") ? "on" : "off");
+                if (!nj::getString(extension, "auto_update_reason").empty())
+                    std::printf("  %s\n", (nj::getString(extension, "auto_update_reason")).c_str());
+                if (!nj::getString(extension, "failed_version").empty())
+                    std::printf("  Rolled back version: %s (%s)\n", (nj::getString(extension, "failed_version")).c_str(),
+                                (nj::getString(extension, "rollback_reason")).c_str());
+                const auto pending = nj::getInt64(extension, "credential_cleanup_pending");
+                const auto unindexed = nj::getInt64(extension, "credential_cleanup_unindexed");
                 if (pending || unindexed)
                     std::printf("  credential cleanup pending: %lld slots, %lld unindexed connections\n",
                                 static_cast<long long>(pending), static_cast<long long>(unindexed));
-                const auto cleanupError = jsonqt::qstr(extension, "credential_cleanup_error");
-                if (!cleanupError.isEmpty()) std::printf("  %s\n", qPrintable(cleanupError));
-                if (jsonqt::boolField(extension, "update_available")) {
-                    const Json *changed = jsonqt::findField(extension, "capabilities_changed");
-                    const auto oldVersion = jsonqt::qstr(extension, "approved_version");
+                const auto cleanupError = nj::getString(extension, "credential_cleanup_error");
+                if (!cleanupError.empty()) std::printf("  %s\n", (cleanupError).c_str());
+                if (nj::getBool(extension, "update_available")) {
+                    const Json *changed = nj::findField(extension, "capabilities_changed");
+                    const auto oldVersion = nj::getString(extension, "approved_version");
                     std::printf("  update: %s -> %s (capabilities %s)\n",
-                        oldVersion.isEmpty() ? "unknown" : qPrintable(oldVersion),
-                        qPrintable(jsonqt::qstr(extension, "version")),
-                        (!changed || changed->is_null()) ? "unknown" : jsonqt::boolVal(*changed) ? "changed" : "unchanged");
+                        oldVersion.empty() ? "unknown" : (oldVersion).c_str(),
+                        (nj::getString(extension, "version")).c_str(),
+                        (!changed || changed->is_null()) ? "unknown" : nj::getBoolOr(*changed) ? "changed" : "unchanged");
                 }
-                for (const auto &status : jsonqt::fieldArray(extension, "readiness")) {
-                    std::printf("  %s\t%s\t%s\t%s\n", qPrintable(jsonqt::qstr(status, "capability")),
-                        qPrintable(jsonqt::qstr(status, "state")),
-                        qPrintable(jsonqt::qstr(status, "connection")),
-                        qPrintable(jsonqt::qstr(status, "reason")));
+                for (const auto &status : nj::getArrayOrEmpty(extension, "readiness")) {
+                    std::printf("  %s\t%s\t%s\t%s\n", (nj::getString(status, "capability")).c_str(),
+                        (nj::getString(status, "state")).c_str(),
+                        (nj::getString(status, "connection")).c_str(),
+                        (nj::getString(status, "reason")).c_str());
                 }
-                for (const auto &connection : jsonqt::fieldArray(extension, "connections")) {
-                    const Json work = jsonqt::fieldObject(connection, "work");
+                for (const auto &connection : nj::getArrayOrEmpty(extension, "connections")) {
+                    const Json work = nj::getObjectOrEmpty(connection, "work");
                     const auto count = [&work](std::string_view key) {
-                        const Json *field = jsonqt::findField(work, key);
-                        return (field && field->is_number()) ? QString::number(jsonqt::int64Val(*field)) : QStringLiteral("unknown");
+                        const Json *field = nj::findField(work, key);
+                        return (field && field->is_number()) ? std::to_string(nj::getInt64Or(*field)) : "unknown";
                     };
-                    const Json *wake = jsonqt::findField(work, "next_wake_ms");
-                    const auto state = jsonqt::boolField(connection, "retired") ? "retired"
-                        : jsonqt::boolField(connection, "connected") ? "connected" : "disconnected";
+                    const Json *wake = nj::findField(work, "next_wake_ms");
+                    const auto state = nj::getBool(connection, "retired") ? "retired"
+                        : nj::getBool(connection, "connected") ? "connected" : "disconnected";
                     std::printf("  connection=%s\tgeneration=%lld\t%s\tactive=%s\tpending=%s\tunknown=%s\tnext_wake_ms=%s\n",
-                        qPrintable(jsonqt::qstr(connection, "connection")),
-                        static_cast<long long>(jsonqt::int64Field(connection, "generation")), state,
-                        qPrintable(count("active")), qPrintable(count("pending")),
-                        qPrintable(count("unknown")), (wake && wake->is_number()) ? qPrintable(QString::number(jsonqt::int64Val(*wake))) : "none");
+                        (nj::getString(connection, "connection")).c_str(),
+                        static_cast<long long>(nj::getInt64(connection, "generation")), state,
+                        (count("active")).c_str(), (count("pending")).c_str(),
+                        (count("unknown")).c_str(), (wake && wake->is_number()) ? (std::to_string(nj::getInt64Or(*wake))).c_str() : "none");
                 }
             }
-            const Json secrets = jsonqt::fieldObject(response, "secret_storage");
-            if (command == QLatin1String("extensions-status") && !secrets.empty())
-                std::printf("Credential storage: %s (%s)\n", qPrintable(jsonqt::qstr(secrets, "backend")),
-                            qPrintable(jsonqt::qstr(secrets, "state")));
+            const Json secrets = nj::getObjectOrEmpty(response, "secret_storage");
+            if (command == "extensions-status" && !secrets.empty())
+                std::printf("Credential storage: %s (%s)\n", (nj::getString(secrets, "backend")).c_str(),
+                            (nj::getString(secrets, "state")).c_str());
             if (values.empty()) std::printf("No extensions found\n");
-            if (!jsonqt::boolField(response, "storage_ready"))
-                std::printf("Report storage is not ready: %s\n", qPrintable(jsonqt::qstr(response, "storage_error")));
+            if (!nj::getBool(response, "storage_ready"))
+                std::printf("Report storage is not ready: %s\n", (nj::getString(response, "storage_error")).c_str());
         } else if (response.contains("trust")) {
-            std::printf("Installed %s %s (%s)\n", qPrintable(jsonqt::qstr(response, "id")),
-                        qPrintable(jsonqt::qstr(response, "version")), qPrintable(jsonqt::qstr(response, "trust")));
-            if (jsonqt::boolField(response, "review_required")) {
-                const QStringList added = jsonqt::qstrList(response, "added_capabilities");
-                std::printf("  Review required before activation: %s\n", qPrintable(added.join(QStringLiteral(", "))));
+            std::printf("Installed %s %s (%s)\n", (nj::getString(response, "id")).c_str(),
+                        (nj::getString(response, "version")).c_str(), (nj::getString(response, "trust")).c_str());
+            if (nj::getBool(response, "review_required")) {
+                const std::vector<std::string> added = nj::getStringList(response, "added_capabilities");
+                std::printf("  Review required before activation: %s\n", joinStd(added, ", ").c_str());
             }
-        } else if (command == QLatin1String("extensions-invoke")) {
-            std::printf("Action accepted: request %lld\n", static_cast<long long>(jsonqt::int64Field(response, "request")));
+        } else if (command == "extensions-invoke") {
+            std::printf("Action accepted: request %lld\n", static_cast<long long>(nj::getInt64(response, "request")));
         } else std::printf("Extension change accepted\n");
         return 0;
     }
-    if (command == QLatin1String("debug-telemetry-status") || command == QLatin1String("debug-telemetry-set")) {
-        std::printf("enabled: %s\n", jsonqt::boolField(response, "enabled") ? "yes" : "no");
-        std::printf("session_id: %s\n", qPrintable(jsonqt::qstr(response, "session_id")));
-        std::printf("trace_path: %s\n", qPrintable(jsonqt::qstr(response, "trace_path")));
+    if (command == "debug-telemetry-status" || command == "debug-telemetry-set") {
+        std::printf("enabled: %s\n", nj::getBool(response, "enabled") ? "yes" : "no");
+        std::printf("session_id: %s\n", (nj::getString(response, "session_id")).c_str());
+        std::printf("trace_path: %s\n", (nj::getString(response, "trace_path")).c_str());
         std::printf("events_written: %lld\n",
-                    static_cast<long long>(jsonqt::int64Field(response, "events_written")));
+                    static_cast<long long>(nj::getInt64(response, "events_written")));
         std::printf("events_dropped: %lld\n",
-                    static_cast<long long>(jsonqt::int64Field(response, "events_dropped")));
+                    static_cast<long long>(nj::getInt64(response, "events_dropped")));
         std::printf("umber_clients_reporting: %d\n",
-                    jsonqt::intField(response, "umber_clients_reporting"));
+                    nj::getInt(response, "umber_clients_reporting"));
         return 0;
     }
-    if (command == QLatin1String("debug-telemetry-explain-artwork")) {
+    if (command == "debug-telemetry-explain-artwork") {
         std::printf("session_id: %s  view: %s  tier: %d  inspected: %d  ready: %d  pending: %d  thumbhash_only: %d  fallback: %d\n",
-                    qPrintable(jsonqt::qstr(response, "session_id")),
-                    qPrintable(jsonqt::qstr(response, "view")),
-                    jsonqt::intField(response, "requested_tier"),
-                    jsonqt::intField(response, "total_inspected"),
-                    jsonqt::intField(response, "ready_count"),
-                    jsonqt::intField(response, "pending_count"),
-                    jsonqt::intField(response, "thumbhash_only_count"),
-                    jsonqt::intField(response, "fallback_count"));
-        const Json rows = jsonqt::fieldArray(response, "rows");
+                    (nj::getString(response, "session_id")).c_str(),
+                    (nj::getString(response, "view")).c_str(),
+                    nj::getInt(response, "requested_tier"),
+                    nj::getInt(response, "total_inspected"),
+                    nj::getInt(response, "ready_count"),
+                    nj::getInt(response, "pending_count"),
+                    nj::getInt(response, "thumbhash_only_count"),
+                    nj::getInt(response, "fallback_count"));
+        const Json rows = nj::getArrayOrEmpty(response, "rows");
         for (const auto &row : rows) {
-            const int highestDiskTier = jsonqt::intField(row, "highest_disk_tier");
-            const bool extSubjHit = jsonqt::boolField(row, "ext_subject_hit");
-            const int extSubjTier = jsonqt::intField(row, "ext_subject_tier");
-            const bool provisional = jsonqt::boolField(row, "ext_artwork_provisional");
-            const QString subjUri = jsonqt::qstr(row, "ext_subject_uri");
-            QStringList extras;
-            if (highestDiskTier > 0) extras.append(QStringLiteral("disk=%1").arg(highestDiskTier));
-            if (extSubjHit) extras.append(QStringLiteral("subj=%1").arg(extSubjTier));
-            if (provisional) extras.append(QStringLiteral("provisional"));
-            if (!subjUri.isEmpty()) extras.append(subjUri);
+            const int highestDiskTier = nj::getInt(row, "highest_disk_tier");
+            const bool extSubjHit = nj::getBool(row, "ext_subject_hit");
+            const int extSubjTier = nj::getInt(row, "ext_subject_tier");
+            const bool provisional = nj::getBool(row, "ext_artwork_provisional");
+            const std::string subjUri = nj::getString(row, "ext_subject_uri");
+            std::vector<std::string> extras;
+            if (highestDiskTier > 0) extras.push_back(std::format("disk={}", highestDiskTier));
+            if (extSubjHit) extras.push_back(std::format("subj={}", extSubjTier));
+            if (provisional) extras.push_back("provisional");
+            if (!subjUri.empty()) extras.push_back(subjUri);
             std::printf("%4d\t%s\t%s\t%s\t%s%s%s\n",
-                        jsonqt::intField(row, "index", -1),
-                        qPrintable(jsonqt::qstr(row, "verdict")),
-                        qPrintable(jsonqt::qstr(row, "reason_code")),
-                        qPrintable(jsonqt::qstr(row, "title")),
-                        qPrintable(jsonqt::qstr(row, "art_key")),
-                        extras.isEmpty() ? "" : "\t",
-                        qPrintable(extras.join(QLatin1Char(' '))));
+                        nj::getInt(row, "index", -1),
+                        (nj::getString(row, "verdict")).c_str(),
+                        (nj::getString(row, "reason_code")).c_str(),
+                        (nj::getString(row, "title")).c_str(),
+                        (nj::getString(row, "art_key")).c_str(),
+                        extras.empty() ? "" : "\t",
+                        joinStd(extras, " ").c_str());
         }
         return 0;
     }
-    if (command == QLatin1String("runtime-info")) {
-        std::printf("pid: %lld\n", static_cast<long long>(jsonqt::int64Field(response, "pid")));
-        std::printf("mode: %s\n", jsonqt::boolField(response, "headless") ? "headless" : "desktop");
-        std::printf("version: %s\n", qPrintable(jsonqt::qstr(response, "version")));
-        std::printf("profile: %s\n", qPrintable(jsonqt::qstr(response, "profile")));
-        const QString gen = jsonqt::qstr(response, "generation");
-        if (!gen.isEmpty()) {
-            std::printf("generation: %s\n", qPrintable(gen));
+    if (command == "runtime-info") {
+        std::printf("pid: %lld\n", static_cast<long long>(nj::getInt64(response, "pid")));
+        std::printf("mode: %s\n", nj::getBool(response, "headless") ? "headless" : "desktop");
+        std::printf("version: %s\n", (nj::getString(response, "version")).c_str());
+        std::printf("profile: %s\n", (nj::getString(response, "profile")).c_str());
+        const std::string gen = nj::getString(response, "generation");
+        if (!gen.empty()) {
+            std::printf("generation: %s\n", (gen).c_str());
         }
-        std::printf("incarnation: %lld\n", static_cast<long long>(jsonqt::int64Field(response, "incarnation")));
-        std::printf("startup_complete: %s\n", jsonqt::boolField(response, "startup_complete") ? "yes" : "no");
-        std::printf("runtime_socket: %s\n", qPrintable(jsonqt::qstr(response, "runtime_socket")));
-        std::printf("connected_clients: %d\n", jsonqt::intField(response, "connected_clients"));
-        std::printf("queue_total_count: %d\n", jsonqt::intField(response, "queue_total_count"));
+        std::printf("incarnation: %lld\n", static_cast<long long>(nj::getInt64(response, "incarnation")));
+        std::printf("startup_complete: %s\n", nj::getBool(response, "startup_complete") ? "yes" : "no");
+        std::printf("runtime_socket: %s\n", (nj::getString(response, "runtime_socket")).c_str());
+        std::printf("connected_clients: %d\n", nj::getInt(response, "connected_clients"));
+        std::printf("queue_total_count: %d\n", nj::getInt(response, "queue_total_count"));
         return 0;
     }
-    if (command == QLatin1String("runtime-shutdown")) {
-        const long long pid = static_cast<long long>(jsonqt::int64Field(response, "pid"));
-        if (jsonqt::boolField(response, "drained")) {
-            std::printf("runtime stopped (pid %lld, exit %d)\n", pid, jsonqt::intField(response, "exit_code"));
+    if (command == "runtime-shutdown") {
+        const long long pid = static_cast<long long>(nj::getInt64(response, "pid"));
+        if (nj::getBool(response, "drained")) {
+            std::printf("runtime stopped (pid %lld, exit %d)\n", pid, nj::getInt(response, "exit_code"));
         } else {
             std::printf("runtime shutdown requested (pid %lld)\n", pid);
         }
         return 0;
     }
-    if (command == QLatin1String("queue")) {
-        const Json tracks = jsonqt::fieldArray(response, "tracks");
-        const int current = jsonqt::intField(response, "index", -1);
-        const int offset = jsonqt::intField(response, "offset", 0);
-        const int totalCount = jsonqt::intField(response, "total_count", static_cast<int>(tracks.size()));
-        const bool sliced = jsonqt::boolField(response, "sliced", false);
+    if (command == "queue") {
+        const Json tracks = nj::getArrayOrEmpty(response, "tracks");
+        const int current = nj::getInt(response, "index", -1);
+        const int offset = nj::getInt(response, "offset", 0);
+        const int totalCount = nj::getInt(response, "total_count", static_cast<int>(tracks.size()));
+        const bool sliced = nj::getBool(response, "sliced", false);
         for (size_t i = 0; i < tracks.size(); ++i) {
             const Json &track = tracks.at(i);
-            const int row = jsonqt::intField(track, "index", offset + static_cast<int>(i));
+            const int row = nj::getInt(track, "index", offset + static_cast<int>(i));
             std::printf("%c %3d  %s\n", row == current ? '>' : ' ', row,
-                        qPrintable(trackLine(track)));
+                        (trackLine(track)).c_str());
         }
         if (tracks.empty()) {
             if (sliced && totalCount > 0) {
@@ -4822,62 +4922,62 @@ int main(int argc, char **argv) try
         } else if (sliced) {
             const int endRow = offset + static_cast<int>(tracks.size()) - 1;
             std::printf("showing rows %d..%d of %d%s\n", offset, endRow, totalCount,
-                        jsonqt::boolField(response, "has_more") ? " (more available)" : "");
+                        nj::getBool(response, "has_more") ? " (more available)" : "");
         }
         return 0;
     }
-    if (command == QLatin1String("scrobble-backfill")) {
+    if (command == "scrobble-backfill") {
         // "status" replies carry BackfillStatus fields directly (no "backfill"
         // key); "cancel" and the service starters reply with {"backfill": ...}.
         if (!response.contains("backfill")) {
-            const QString service = jsonqt::qstr(response, "service");
-            const bool running = jsonqt::boolField(response, "running");
-            std::printf("service: %s\n", qPrintable(service.isEmpty() ? QStringLiteral("(none)") : service));
+            const std::string service = nj::getString(response, "service");
+            const bool running = nj::getBool(response, "running");
+            std::printf("service: %s\n", (service.empty() ? "(none)" : service).c_str());
             std::printf("running: %s\n", running ? "yes" : "no");
-            std::printf("processed: %s\n", qPrintable(QString::number(jsonqt::doubleField(response, "processed"), 'f', 0)));
-            std::printf("stored: %s\n", qPrintable(QString::number(jsonqt::doubleField(response, "inserted"), 'f', 0)));
-            const qint64 reachedTs = static_cast<qint64>(jsonqt::doubleField(response, "reachedTs"));
+            std::printf("processed: %s\n", std::format("{:.0f}", nj::getDouble(response, "processed")).c_str());
+            std::printf("stored: %s\n", std::format("{:.0f}", nj::getDouble(response, "inserted")).c_str());
+            const std::int64_t reachedTs = static_cast<std::int64_t>(nj::getDouble(response, "reachedTs"));
             if (reachedTs > 0) {
-                std::printf("reached: %s\n", qPrintable(formatLocalIsoDateTime(reachedTs)));
+                std::printf("reached: %s\n", (formatLocalIsoDateTime(reachedTs)).c_str());
             }
-            const qint64 total = static_cast<qint64>(jsonqt::doubleField(response, "totalListens"));
+            const std::int64_t total = static_cast<std::int64_t>(nj::getDouble(response, "totalListens"));
             if (total > 0) {
-                std::printf("total: %s\n", qPrintable(QString::number(total)));
+                std::printf("total: %s\n", (std::to_string(total)).c_str());
             }
-            const QString message = jsonqt::qstr(response, "message");
-            if (!message.isEmpty()) {
-                std::printf("message: %s\n", qPrintable(message));
+            const std::string message = nj::getString(response, "message");
+            if (!message.empty()) {
+                std::printf("message: %s\n", (message).c_str());
             }
             return 0;
         }
-        const QString service = jsonqt::qstr(response, "service");
-        const QString state = jsonqt::qstr(response, "backfill", QStringLiteral("started"));
-        if (service.isEmpty()) {
-            std::printf("%s\n", qPrintable(state));
+        const std::string service = nj::getString(response, "service");
+        const std::string state = nj::getString(response, "backfill", "started");
+        if (service.empty()) {
+            std::printf("%s\n", (state).c_str());
         } else {
-            std::printf("%s: %s\n", qPrintable(service), qPrintable(state));
+            std::printf("%s: %s\n", (service).c_str(), (state).c_str());
         }
         return 0;
     }
-    if (command == QLatin1String("start-radio") || command == QLatin1String("start-artist-radio")
-        || command == QLatin1String("stop-radio") || command == QLatin1String("start-taste-radio")) {
-        std::printf("radio: %s\n", qPrintable(jsonqt::qstr(response, "radio")));
+    if (command == "start-radio" || command == "start-artist-radio"
+        || command == "stop-radio" || command == "start-taste-radio") {
+        std::printf("radio: %s\n", (nj::getString(response, "radio")).c_str());
         return 0;
     }
-    if (command == QLatin1String("start-mix")) {
-        std::printf("mix: %s\n", qPrintable(jsonqt::qstr(response, "mix")));
+    if (command == "start-mix") {
+        std::printf("mix: %s\n", (nj::getString(response, "mix")).c_str());
         return 0;
     }
-    if (command == QLatin1String("radio-reasons")) {
+    if (command == "radio-reasons") {
         printRadioReasons(response);
         return 0;
     }
     // Plain "status" replies carry the canonical track JSON at the top level,
     // while command replies wrap it under response["status"].
     Json statusObject = response;
-    const Json nestedStatus = jsonqt::fieldObject(response, "status");
-    if (jsonqt::fieldValue(nestedStatus, "playback").is_object()
-        || jsonqt::fieldValue(nestedStatus, "track").is_object()) {
+    const Json nestedStatus = nj::getObjectOrEmpty(response, "status");
+    if (nj::getValue(nestedStatus, "playback").is_object()
+        || nj::getValue(nestedStatus, "track").is_object()) {
         statusObject = nestedStatus;
     }
     printStatus(statusObject);
@@ -4885,6 +4985,6 @@ int main(int argc, char **argv) try
 } catch (const StartupStorage::Failure &failure) {
     return fail(failure.report.summary());
 } catch (const StoreGeneration::Refusal &refusal) {
-    const QString reason = QString::fromUtf8(refusal.what());
-    return fail(refusal.path.empty() ? reason : QStringLiteral("%1 (%2)").arg(reason, QString::fromStdString(refusal.path)));
+    const std::string reason(refusal.what());
+    return fail(refusal.path.empty() ? reason : std::format("{} ({})", reason, refusal.path));
 }

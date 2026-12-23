@@ -2,27 +2,32 @@
 
 #include "core/Track.h"
 #include "extensions/ExtensionCatalogue.h"
-#include <QHash>
-#include <QSet>
+
+#include <cstddef>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 class ServiceRoutingTable;
 
 namespace ExtensionCatalogue {
 [[nodiscard]] std::optional<Track> projectTrackFromItem(
-    const QString &extensionId,
-    const QString &connectionId,
+    const std::string &extensionId,
+    const std::string &connectionId,
     const ServiceRoutingTable *routing,
     const Item &item,
     bool requireDeliverable = true);
 }
 
 namespace ExtensionCatalogue::Wire {
-inline constexpr qsizetype maxNavigations = 32;
-inline constexpr qsizetype maxPending = 8;
+inline constexpr std::size_t maxNavigations = 32;
+inline constexpr std::size_t maxPending = 8;
 inline constexpr int deadlineMs = 8000;
 
 struct Request {
-    QString method;
+    std::string method;
     muzaiten::native::Json params = muzaiten::native::Json::object();
 };
 std::optional<CatalogueInvocation> invocation(const muzaiten::native::Json &value);
@@ -32,14 +37,14 @@ std::optional<Request> encode(const Query &query, const ExtensionConnectionRef &
 
 struct Decoded {
     std::variant<Page, Item> content;
-    QString next;
-    qsizetype retainedBytes = 0;
+    std::string next;
+    std::size_t retainedBytes = 0;
     Presentation presentation;
-    QVector<Item> detailItems;
+    std::vector<Item> detailItems;
     std::optional<int> detailTotalCount;
     bool detailDynamic = false;
-    QString collectionKind = QStringLiteral("unknown");
-    QString ordering;
+    std::string collectionKind = "unknown";
+    std::string ordering;
 };
 std::optional<Decoded> decode(const muzaiten::native::Json &response, const Query &query);
 
@@ -47,22 +52,22 @@ std::optional<Decoded> decode(const muzaiten::native::Json &response, const Quer
 struct Pagination {
     struct Member {
         Reference ref;
-        QString occurrenceKey;
+        std::string occurrenceKey;
         bool operator==(const Member &) const = default;
     };
-    static constexpr qsizetype maxRows = 5000;
-    QSet<QString> cursors;
-    QHash<QString, Reference> occurrences;
-    qsizetype rows = 0;
+    static constexpr std::size_t maxRows = 5000;
+    std::unordered_set<std::string> cursors;
+    std::unordered_map<std::string, Reference> occurrences;
+    std::size_t rows = 0;
     std::optional<int> total;
-    QString collectionKind = QStringLiteral("unknown");
-    QString ordering;
+    std::string collectionKind = "unknown";
+    std::string ordering;
     // Only Queue continuations need the source sequence independent of Queue edits.
-    std::optional<QVector<Member>> queuePrefix;
-    void forkQueue(const QVector<Item> &items);
+    std::optional<std::vector<Member>> queuePrefix;
+    void forkQueue(const std::vector<Item> &items);
     void seedQueue(const muzaiten::native::Json &items, const ExtensionServiceItem &playable);
     bool canRestart() const;
-    QString accept(Decoded &page);
+    std::string accept(Decoded &page);
 };
 
 struct QueueReplay {
@@ -71,4 +76,4 @@ struct QueueReplay {
     enum class Step { Reject, More, Deliver };
     Step advance(const Pagination &source, Decoded &page);
 };
-}
+} // namespace ExtensionCatalogue::Wire

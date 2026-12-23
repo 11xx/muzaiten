@@ -3,29 +3,29 @@
 #include "native/EventLoop.h"
 #include "native/Json.h"
 
-#include <QList>
-#include <QStringList>
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <string>
+#include <vector>
 
 class ExtensionReleaseStore {
 public:
-    explicit ExtensionReleaseStore(QString root);
+    explicit ExtensionReleaseStore(std::string root);
     ~ExtensionReleaseStore();
     const muzaiten::native::Json &records() const { return m_records; }
-    QStringList directories() const;
-    QString manifest(const QString &id, const muzaiten::native::Json &record) const;
-    static QString manifestInRoot(const QString &root, const QString &id, const muzaiten::native::Json &record);
-    bool verifyManagedFiles(const QString &id, const muzaiten::native::Json &record) const;
-    static bool verifyManagedFilesInRoot(const QString &root, const QString &id, const muzaiten::native::Json &record);
-    bool save(const QString &id, const muzaiten::native::Json &record);
+    std::vector<std::string> directories() const;
+    std::string manifest(const std::string &id, const muzaiten::native::Json &record) const;
+    static std::string manifestInRoot(const std::string &root, const std::string &id, const muzaiten::native::Json &record);
+    bool verifyManagedFiles(const std::string &id, const muzaiten::native::Json &record) const;
+    static bool verifyManagedFilesInRoot(const std::string &root, const std::string &id, const muzaiten::native::Json &record);
+    bool save(const std::string &id, const muzaiten::native::Json &record);
     void cancelDownload();
-    void prepare(muzaiten::native::AliveToken owner, QString operation, const muzaiten::native::Json &choices,
-                 const QStringList &local, std::function<void(muzaiten::native::Json)> done);
+    void prepare(muzaiten::native::AliveToken owner, std::string operation, const muzaiten::native::Json &choices,
+                 const std::vector<std::string> &local, std::function<void(muzaiten::native::Json)> done);
 private:
-    QString m_root;
+    std::string m_root;
     muzaiten::native::Json m_records = muzaiten::native::Json::object();
-    QStringList m_unreadable;
-    QList<std::shared_ptr<std::atomic<bool>>> m_workerCancels;
+    std::vector<std::string> m_unreadable;
+    std::vector<std::shared_ptr<std::atomic<bool>>> m_workerCancels;
 };

@@ -2,7 +2,6 @@
 
 #include "runtime/RuntimeIpcV2.h"
 
-#include "artwork/ArtworkSignerClient.h"
 #include "app/AppCore.h"
 #include "app/AppPaths.h"
 #include "app/LegacyConversion.h"
@@ -10,6 +9,7 @@
 #include "app/RecoveryFolder.h"
 #include "app/StoreGeneration.h"
 #include "app/StorePathChecks.h"
+#include "artwork/ArtworkSignerClient.h"
 #include "core/Album.h"
 #include "core/AllocatorTuning.h"
 #include "core/Artist.h"
@@ -18,11 +18,10 @@
 #include "core/MetadataBlob.h"
 #include "core/MusicSort.h"
 #include "core/Playlist.h"
-#include "native/EventLoop.h"
 #include "core/QueuePlaylistDiff.h"
 #include "core/Rating.h"
-#include "core/ScanRoot.h"
 #include "core/ScanReadWitness.h"
+#include "core/ScanRoot.h"
 #include "core/SecretRedactor.h"
 #include "core/TrackJson.h"
 #include "db/Database.h"
@@ -36,25 +35,35 @@
 #include "extensions/ExtensionArtwork.h"
 #include "extensions/ExtensionAuth.h"
 #include "extensions/ExtensionCatalogueWire.h"
-#include "extensions/ServiceRouting.h"
 #include "extensions/ExtensionHost.h"
 #include "extensions/ExtensionSecrets.h"
 #include "extensions/ExtensionSettings.h"
-#include "features/FeatureStore.h"
+#include "extensions/ServiceRouting.h"
 #include "features/AudioAnalysisData.h"
+#include "features/FeatureStore.h"
 #include "features/QueryEmbedding.h"
 #include "features/QueryVectorCache.h"
 #include "fs/LinkRoot.h"
 #include "musicdata/TypeId.h"
+#include "native/Crypto.h"
+#include "native/EventLoop.h"
+#include "native/Fs.h"
+#include "native/Json.h"
+#include "native/Log.h"
+#include "native/ScopeGuard.h"
+#include "native/ThreadPool.h"
+#include "native/Url.h"
+#include "native/Utf8.h"
+#include "native/Xml.h"
 #include "playback/AudioDeviceControl.h"
 #include "playback/PlaybackBackend.h"
 #include "playback/PlaybackProfileJson.h"
 #include "player/PlayerCore.h"
-#include "playlist/PlaylistImport.h"
 #include "playlist/PlaylistExport.h"
-#include "playlist/import/YouTubeImport.h"
-#include "playlist/PlaylistMatcher.h"
+#include "playlist/PlaylistImport.h"
 #include "playlist/PlaylistMatchIndex.h"
+#include "playlist/PlaylistMatcher.h"
+#include "playlist/import/YouTubeImport.h"
 #include "reco/GenreCuration.h"
 #include "reco/RadioProfile.h"
 #include "reco/RadioProfileExchange.h"
@@ -66,13 +75,13 @@
 #include "runtime/ImportService.h"
 #include "runtime/LibraryReader.h"
 #include "runtime/LocalCatalogue.h"
+#include "runtime/ObservedPlayback.h"
+#include "runtime/ObservedPlaylists.h"
 #include "runtime/OutputController.h"
 #include "runtime/PlaybackStateKeeper.h"
 #include "runtime/QueueSession.h"
-#include "runtime/ObservedPlaylists.h"
-#include "runtime/ObservedPlayback.h"
-#include "runtime/RemotePlaylist.h"
 #include "runtime/RatingSyncService.h"
+#include "runtime/RemotePlaylist.h"
 #include "scanner/ArtworkSizing.h"
 #include "scanner/LibraryScanner.h"
 #include "scanner/TagReader.h"
@@ -89,17 +98,6 @@
 #include "search/SearchRecord.h"
 #include "search/SearchSource.h"
 
-#include "native/Crypto.h"
-#include "native/Fs.h"
-
-#include "runtime/JsonQt.h"
-#include "native/Log.h"
-#include "native/ScopeGuard.h"
-#include "native/ThreadPool.h"
-#include "native/Url.h"
-#include "native/Utf8.h"
-#include "native/Xml.h"
-
 #include <pthread.h>
 #include <set>
 #include <sys/epoll.h>
@@ -107,20 +105,25 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <format>
 #include <limits>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
 
-#ifdef Q_OS_UNIX
+#if defined(__unix__) || defined(__APPLE__)
 #include <fcntl.h>
 #include <pwd.h>
 #include <sys/stat.h>
@@ -132,31 +135,31 @@ namespace muzaiten::runtime_ipc_detail {
 constexpr int kDefaultListLimit = 500;
 constexpr int kMaxCollectionLimit = 10'000'000;
 
-inline QString mintUuidString()
+inline std::string mintUuidString()
 {
-    return QString::fromStdString(muzaiten::native::randomUuidV4());
+    return muzaiten::native::randomUuidV4();
 }
 
-inline QString parseCanonicalUuid(const QString &raw)
+inline std::string parseCanonicalUuid(std::string_view raw)
 {
-    QStringView view(raw);
-    if (view.size() == 38 && view.front() == u'{' && view.back() == u'}') {
-        view = view.mid(1, 36);
+    std::string_view view = raw;
+    if (view.size() == 38 && view.front() == '{' && view.back() == '}') {
+        view = view.substr(1, 36);
     }
     if (view.size() != 36) return {};
-    QString out;
+    std::string out;
     out.reserve(36);
-    for (qsizetype i = 0; i < 36; ++i) {
-        const ushort c = view.at(i).unicode();
+    for (std::size_t i = 0; i < 36; ++i) {
+        const unsigned char c = static_cast<unsigned char>(view[i]);
         if (i == 8 || i == 13 || i == 18 || i == 23) {
-            if (c != u'-') return {};
-            out.append(u'-');
-        } else if (c >= u'0' && c <= u'9') {
-            out.append(QChar(c));
-        } else if (c >= u'a' && c <= u'f') {
-            out.append(QChar(c));
-        } else if (c >= u'A' && c <= u'F') {
-            out.append(QChar(c + (u'a' - u'A')));
+            if (c != '-') return {};
+            out.push_back('-');
+        } else if (c >= '0' && c <= '9') {
+            out.push_back(static_cast<char>(c));
+        } else if (c >= 'a' && c <= 'f') {
+            out.push_back(static_cast<char>(c));
+        } else if (c >= 'A' && c <= 'F') {
+            out.push_back(static_cast<char>(c + ('a' - 'A')));
         } else {
             return {};
         }
@@ -164,19 +167,19 @@ inline QString parseCanonicalUuid(const QString &raw)
     return out;
 }
 
-inline qint64 nowEpochMs()
+inline std::int64_t nowEpochMs()
 {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
-inline qint64 nowEpochSecs()
+inline std::int64_t nowEpochSecs()
 {
     return std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
-inline QString formatEpochLocalYmdHm(qint64 secs)
+inline std::string formatEpochLocalYmdHm(std::int64_t secs)
 {
     const std::time_t t = static_cast<std::time_t>(secs);
     std::tm tm{};
@@ -184,10 +187,10 @@ inline QString formatEpochLocalYmdHm(qint64 secs)
     char buf[64];
     std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d",
                   tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min);
-    return QString::fromLatin1(buf);
+    return std::string(buf);
 }
 
-inline QString formatEpochUtcYmdHm(qint64 secs)
+inline std::string formatEpochUtcYmdHm(std::int64_t secs)
 {
     const std::time_t t = static_cast<std::time_t>(secs);
     std::tm tm{};
@@ -195,61 +198,55 @@ inline QString formatEpochUtcYmdHm(qint64 secs)
     char buf[64];
     std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d UTC",
                   tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min);
-    return QString::fromLatin1(buf);
+    return std::string(buf);
 }
 
-inline QString sha256HexQ(std::string_view bytes)
+inline std::string sha256HexStr(std::string_view bytes)
 {
-    return QString::fromStdString(muzaiten::native::sha256Hex(bytes));
+    return muzaiten::native::sha256Hex(bytes);
 }
 
-inline QString sha256HexQ(const QByteArray &bytes)
+inline std::filesystem::path toFsPath(std::string_view path)
 {
-    return sha256HexQ(std::string_view(bytes.constData(), static_cast<std::size_t>(bytes.size())));
+    return std::filesystem::path(path);
 }
 
-inline std::filesystem::path toFsPath(const QString &path)
+inline std::string fromFsPath(const std::filesystem::path &path)
 {
-    return std::filesystem::path(path.toUtf8().toStdString());
+    return path.string();
 }
 
-inline QString fromFsPath(const std::filesystem::path &path)
+inline std::string cleanPath(std::string_view path)
 {
-    const std::string s = path.string();
-    return QString::fromUtf8(s.data(), static_cast<qsizetype>(s.size()));
-}
-
-inline QString cleanPathQ(const QString &path)
-{
-    if (path.isEmpty()) return {};
+    if (path.empty()) return {};
     std::string norm = toFsPath(path).lexically_normal().string();
     while (norm.size() > 1 && norm.back() == '/') norm.pop_back();
-    return QString::fromUtf8(norm.data(), static_cast<qsizetype>(norm.size()));
+    return norm;
 }
 
-inline QString absoluteFilePathQ(const QString &path)
+inline std::string absoluteFilePath(std::string_view path)
 {
-    if (path.isEmpty()) return {};
+    if (path.empty()) return {};
     std::error_code ec;
     std::filesystem::path p = toFsPath(path);
     if (p.is_relative()) p = std::filesystem::absolute(p, ec);
     return fromFsPath(p);
 }
 
-inline QString cleanAbsolutePathQ(const QString &path)
+inline std::string cleanAbsolutePath(std::string_view path)
 {
-    if (path.isEmpty()) return {};
+    if (path.empty()) return {};
     std::error_code ec;
     std::filesystem::path p = toFsPath(path);
     if (p.is_relative()) p = std::filesystem::absolute(p, ec);
     std::string norm = p.lexically_normal().string();
     while (norm.size() > 1 && norm.back() == '/') norm.pop_back();
-    return QString::fromUtf8(norm.data(), static_cast<qsizetype>(norm.size()));
+    return norm;
 }
 
-inline QString absoluteParentDirQ(const QString &path)
+inline std::string absoluteParentDir(std::string_view path)
 {
-    if (path.isEmpty()) return {};
+    if (path.empty()) return {};
     std::error_code ec;
     std::filesystem::path p = toFsPath(path);
     if (p.is_relative()) p = std::filesystem::absolute(p, ec);
@@ -257,105 +254,173 @@ inline QString absoluteParentDirQ(const QString &path)
     while (s.size() > 1 && s.back() == '/') s.pop_back();
     std::string parent = std::filesystem::path(s).parent_path().string();
     while (parent.size() > 1 && parent.back() == '/') parent.pop_back();
-    return QString::fromUtf8(parent.data(), static_cast<qsizetype>(parent.size()));
+    return parent;
 }
 
-inline QString canonicalFilePathQ(const QString &path)
+inline std::string canonicalFilePath(std::string_view path)
 {
-    if (path.isEmpty()) return {};
+    if (path.empty()) return {};
     std::error_code ec;
     const auto canon = std::filesystem::canonical(toFsPath(path), ec);
-    return ec ? QString{} : fromFsPath(canon);
+    return ec ? std::string{} : fromFsPath(canon);
 }
 
-inline QString fileNameQ(const QString &path)
+inline std::string fileName(std::string_view path)
 {
-    const qsizetype slash = path.lastIndexOf(u'/');
-    return slash >= 0 ? path.mid(slash + 1) : path;
+    const auto slash = path.rfind('/');
+    return std::string(slash != std::string_view::npos ? path.substr(slash + 1) : path);
 }
 
-inline QString completeBaseNameQ(const QString &path)
+inline std::string completeBaseName(std::string_view path)
 {
-    const QString name = fileNameQ(path);
-    const qsizetype dot = name.lastIndexOf(u'.');
-    return dot >= 0 ? name.left(dot) : name;
+    const std::string name = fileName(path);
+    const auto dot = name.rfind('.');
+    return dot != std::string::npos ? name.substr(0, dot) : name;
 }
 
-inline QString suffixLowerQ(const QString &path)
+inline std::string suffixLower(std::string_view path)
 {
-    const QString name = fileNameQ(path);
-    if (name.isEmpty() || name == QLatin1String(".") || name == QLatin1String("..")) return {};
-    const qsizetype dot = name.lastIndexOf(u'.');
-    return dot >= 0 ? name.mid(dot + 1).toLower() : QString{};
+    const std::string name = fileName(path);
+    if (name.empty() || name == "." || name == "..") return {};
+    const auto dot = name.rfind('.');
+    return dot != std::string::npos ? muzaiten::native::toLowerAscii(name.substr(dot + 1)) : std::string{};
 }
 
-inline bool pathExistsQ(const QString &path)
+inline bool pathExists(const std::string &path)
 {
-    if (path.isEmpty()) return false;
+    if (path.empty()) return false;
     struct stat st{};
-    return ::stat(path.toUtf8().constData(), &st) == 0;
+    return ::stat(path.c_str(), &st) == 0;
 }
 
-inline bool pathIsFileQ(const QString &path)
+inline bool pathIsFile(const std::string &path)
 {
-    if (path.isEmpty()) return false;
+    if (path.empty()) return false;
     struct stat st{};
-    return ::stat(path.toUtf8().constData(), &st) == 0 && S_ISREG(st.st_mode);
+    return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
 }
 
-inline bool pathIsDirQ(const QString &path)
+inline bool pathIsDir(const std::string &path)
 {
-    if (path.isEmpty()) return false;
+    if (path.empty()) return false;
     struct stat st{};
-    return ::stat(path.toUtf8().constData(), &st) == 0 && S_ISDIR(st.st_mode);
+    return ::stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
 
-inline bool pathIsReadableQ(const QString &path)
+inline bool pathIsReadable(const std::string &path)
 {
-    if (path.isEmpty()) return false;
-    return ::access(path.toUtf8().constData(), R_OK) == 0;
+    if (path.empty()) return false;
+    return ::access(path.c_str(), R_OK) == 0;
 }
 
-inline bool pathIsExecutableQ(const QString &path)
+inline bool pathIsExecutable(const std::string &path)
 {
-    if (path.isEmpty()) return false;
-    return ::access(path.toUtf8().constData(), X_OK) == 0;
+    if (path.empty()) return false;
+    return ::access(path.c_str(), X_OK) == 0;
 }
 
-inline qint64 pathFileSizeQ(const QString &path)
+inline std::int64_t pathFileSize(const std::string &path)
 {
-    if (path.isEmpty()) return 0;
+    if (path.empty()) return 0;
     struct stat st{};
-    return ::stat(path.toUtf8().constData(), &st) == 0 ? static_cast<qint64>(st.st_size) : 0;
+    return ::stat(path.c_str(), &st) == 0 ? static_cast<std::int64_t>(st.st_size) : 0;
 }
 
-inline QString homeDirQ()
+inline std::string homeDir()
 {
     if (const char *env = std::getenv("HOME"); env != nullptr && env[0] != '\0') {
-        return cleanPathQ(QString::fromUtf8(env));
+        return cleanPath(env);
     }
     if (const struct passwd *pw = ::getpwuid(::getuid()); pw != nullptr && pw->pw_dir != nullptr && pw->pw_dir[0] != '\0') {
-        return cleanPathQ(QString::fromUtf8(pw->pw_dir));
+        return cleanPath(pw->pw_dir);
     }
-    return QStringLiteral("/");
+    return "/";
 }
 
-inline QString joinPathQ(const QString &dir, const QString &child)
+inline std::string joinPath(const std::string &dir, const std::string &child)
 {
-    if (child.isEmpty()) return dir;
-    if (child.startsWith(u'/') || dir.isEmpty()) return child;
-    return dir.endsWith(u'/') ? (dir + child) : (dir + u'/' + child);
+    if (child.empty()) return dir;
+    if (child.starts_with('/') || dir.empty()) return child;
+    return dir.ends_with('/') ? (dir + child) : (dir + '/' + child);
 }
 
-muzaiten::native::Json makeError(const QString &message, const QString &code = {});
-int parseClampedInt(const muzaiten::native::Json &args, const QString &key, int fallback, int minVal, int maxVal);
+inline int parseIntOr(std::string_view text, int fallback = 0) noexcept
+{
+    text = muzaiten::native::trim(text);
+    if (text.empty()) return fallback;
+    int value = fallback;
+    const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), value, 10);
+    return (ec == std::errc{} && ptr == text.data() + text.size()) ? value : fallback;
+}
+
+inline std::int64_t parseInt64Or(std::string_view text, std::int64_t fallback = 0) noexcept
+{
+    text = muzaiten::native::trim(text);
+    if (text.empty()) return fallback;
+    std::int64_t value = fallback;
+    const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), value, 10);
+    return (ec == std::errc{} && ptr == text.data() + text.size()) ? value : fallback;
+}
+
+inline double parseDoubleOr(std::string_view text, double fallback = 0.0) noexcept
+{
+    text = muzaiten::native::trim(text);
+    if (text.empty()) return fallback;
+    double value = fallback;
+    const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+    return (ec == std::errc{} && ptr == text.data() + text.size()) ? value : fallback;
+}
+
+template <typename Map, typename Key, typename Val = typename Map::mapped_type>
+inline typename Map::mapped_type mapValue(const Map &m, const Key &k, Val fallback = {})
+{
+    const auto it = m.find(k);
+    return it != m.end() ? it->second : typename Map::mapped_type(std::move(fallback));
+}
+
+template <typename Map, typename Key>
+inline typename Map::mapped_type mapTake(Map &m, const Key &k)
+{
+    const auto it = m.find(k);
+    if (it == m.end()) return {};
+    auto val = std::move(it->second);
+    m.erase(it);
+    return val;
+}
+
+template <typename T, typename U>
+inline bool vecContains(const std::vector<T> &v, const U &value)
+{
+    return std::find(v.begin(), v.end(), value) != v.end();
+}
+
+template <typename T>
+inline T takeFirst(std::vector<T> &v)
+{
+    T out = std::move(v.front());
+    v.erase(v.begin());
+    return out;
+}
+
+inline std::string joinStrings(const std::vector<std::string> &parts, std::string_view sep)
+{
+    std::string out;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        if (i > 0) out += sep;
+        out += parts[i];
+    }
+    return out;
+}
+
+muzaiten::native::Json makeError(const std::string &message, const std::string &code = {});
+int parseClampedInt(const muzaiten::native::Json &args, std::string_view key, int fallback, int minVal, int maxVal);
 std::pair<int, int> computeCollectionSlice(int total, int offset, int limit) noexcept;
-QString hashHexShort(const QString &input);
-QString subjectKindName(ExtensionCatalogue::SubjectKind kind);
-void wipeQString(QString &text);
-QString vaultBackendRpcName(ExtensionSecretBackend backend);
-std::optional<ExtensionSecretBackend> parseVaultBackend(const QString &name);
+std::string hashHexShort(std::string_view input);
+std::string subjectKindName(ExtensionCatalogue::SubjectKind kind);
+void wipeString(std::string &text);
+std::string vaultBackendRpcName(ExtensionSecretBackend backend);
+std::optional<ExtensionSecretBackend> parseVaultBackend(std::string_view name);
 muzaiten::native::Json trackSessionJson(const ExtensionCatalogue::Session &session);
-muzaiten::native::Json catalogueResultToJson(const QString &routeId, quint64 serial, const ExtensionCatalogue::Result &res);
+muzaiten::native::Json catalogueResultToJson(const std::string &routeId, std::uint64_t serial, const ExtensionCatalogue::Result &res);
 
 } // namespace muzaiten::runtime_ipc_detail

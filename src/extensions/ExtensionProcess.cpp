@@ -1,17 +1,19 @@
 #include "extensions/ExtensionProcess.h"
-#include "runtime/JsonQt.h"
 #include "extensions/ExtensionSecrets.h"
 #include "core/PlaybackTiming.h"
 #include "core/Version.h"
 #include "native/Crypto.h"
 #include "native/EventLoop.h"
 #include "native/Fs.h"
+#include "native/Json.h"
 #include "native/Process.h"
 #include "native/Utf8.h"
 
 #include <sodium.h>
 #include <algorithm>
 #include <array>
+#include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
@@ -21,7 +23,7 @@
 #include <string_view>
 #include <thread>
 #include <utility>
-#ifdef Q_OS_UNIX
+#ifdef __unix__
 #include <csignal>
 #include <fcntl.h>
 #include <pthread.h>
@@ -32,22 +34,22 @@
 extern char **environ;
 
 namespace {
-constexpr qsizetype defaultLineLimit = 1024 * 1024;
-constexpr qsizetype bulkLineLimit = 16 * 1024 * 1024;
-constexpr int pendingLimit = 16;
-constexpr qint64 lateReplyMs = 120000;
+constexpr std::size_t defaultLineLimit = 1024 * 1024;
+constexpr std::size_t bulkLineLimit = 16 * 1024 * 1024;
+constexpr std::size_t pendingLimit = 16;
+constexpr std::int64_t lateReplyMs = 120000;
 constexpr int maxLogFramesPerSecond = 256;
 
-void wipeQBytes(QByteArray &bytes) noexcept
+void wipeString(std::string &bytes) noexcept
 {
-    if (!bytes.isEmpty() && bytes.isDetached()) {
-        sodium_memzero(bytes.data(), static_cast<size_t>(bytes.size()));
+    if (!bytes.empty()) {
+        sodium_memzero(bytes.data(), bytes.size());
     }
     bytes.clear();
 }
 
-qint64 now() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-qint64 wallNowMs() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count(); }
+std::int64_t now() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+std::int64_t wallNowMs() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count(); }
 
 class ExtensionProcessLoop final {
 public:
@@ -84,7 +86,7 @@ public:
                 return;
             }
             auto *loop = m_loop;
-            loop->post([loop, fn = std::move(fn), done = std::move(done)]() mutable {
+            m_loop->post([loop, fn = std::move(fn), done = std::move(done)]() mutable {
                 fn(*loop);
                 done.set_value();
             });
@@ -149,7 +151,7 @@ private:
 
 void killPgidNow(pid_t pgid) noexcept
 {
-#ifdef Q_OS_UNIX
+#ifdef __unix__
     if (pgid > 0 && pgid != ::getpid() && pgid != ::getpgrp()) {
         ::kill(-pgid, SIGTERM);
         ::kill(-pgid, SIGKILL);
@@ -211,48 +213,61 @@ bool isValidTimingLine(std::string_view line, std::string_view expectedExtId) no
 
     return fields[5] == "0" || fields[5] == "1";
 }
-void remember(QHash<qint64, qint64> &retired, qint64 id)
+
+void remember(std::unordered_map<std::int64_t, std::int64_t> &retired, std::int64_t id)
 {
     if (retired.size() >= 256) {
-        auto oldest = std::min_element(retired.begin(), retired.end());
+        auto oldest = std::min_element(retired.begin(), retired.end(),
+            [](const auto &a, const auto &b) { return a.second < b.second; });
         retired.erase(oldest);
     }
-    retired.insert(id, now() + lateReplyMs);
-}
-void forgetExpired(QHash<qint64, qint64> &retired)
-{
-    for (auto it = retired.begin(); it != retired.end();) {
-        if (it.value() <= now()) it = retired.erase(it); else ++it;
-    }
-}
-bool isSystemicOrUpstreamReason(const QString &reason)
-{
-    using namespace Qt::StringLiterals;
-    return reason == "upstream_request_failed"_L1
-        || reason == "player_js_missing"_L1
-        || reason == "player_js_unsupported"_L1
-        || reason == "challenge_solver_unavailable"_L1
-        || reason == "sig_solve_failed"_L1
-        || reason == "n_solve_failed"_L1
-        || reason == "unexpected_response"_L1
-        || reason == "local_storage"_L1;
-}
+    retired[id] = now() + lateReplyMs;
 }
 
-QString ExtensionProcess::publicReason(const QString &value)
+void forgetExpired(std::unordered_map<std::int64_t, std::int64_t> &retired)
 {
-    static constexpr std::array kPublicReasons = {
-        QLatin1StringView("below_floor"),
-        QLatin1StringView("player_declined"),
-        QLatin1StringView("upstream_request_failed"),
-        QLatin1StringView("player_js_missing"),
-        QLatin1StringView("player_js_unsupported"),
-        QLatin1StringView("challenge_solver_unavailable"),
-        QLatin1StringView("sig_solve_failed"),
-        QLatin1StringView("n_solve_failed"),
-        QLatin1StringView("bad_signature_cipher"),
-        QLatin1StringView("unexpected_response"),
-        QLatin1StringView("local_storage"),
+    const std::int64_t t = now();
+    for (auto it = retired.begin(); it != retired.end();) {
+        if (it->second <= t) it = retired.erase(it); else ++it;
+    }
+}
+
+bool isSystemicOrUpstreamReason(std::string_view reason)
+{
+    return reason == "upstream_request_failed"
+        || reason == "player_js_missing"
+        || reason == "player_js_unsupported"
+        || reason == "challenge_solver_unavailable"
+        || reason == "sig_solve_failed"
+        || reason == "n_solve_failed"
+        || reason == "unexpected_response"
+        || reason == "local_storage";
+}
+
+template <typename Map>
+std::vector<std::int64_t> mapKeys(const Map &m)
+{
+    std::vector<std::int64_t> out;
+    out.reserve(m.size());
+    for (const auto &[k, v] : m) out.push_back(k);
+    return out;
+}
+} // namespace
+
+std::string ExtensionProcess::publicReason(const std::string &value)
+{
+    static constexpr std::array<std::string_view, 11> kPublicReasons = {
+        "below_floor",
+        "player_declined",
+        "upstream_request_failed",
+        "player_js_missing",
+        "player_js_unsupported",
+        "challenge_solver_unavailable",
+        "sig_solve_failed",
+        "n_solve_failed",
+        "bad_signature_cipher",
+        "unexpected_response",
+        "local_storage",
     };
     for (const auto allowed : kPublicReasons) {
         if (value == allowed) return value;
@@ -260,45 +275,42 @@ QString ExtensionProcess::publicReason(const QString &value)
     return {};
 }
 
-QString ExtensionProcess::requestError(const QString &method, const muzaiten::native::Json &error,
-                                       const std::optional<ExtensionConnectionRef> &scope)
+std::string ExtensionProcess::requestError(const std::string &method, const muzaiten::native::Json &error,
+                                           const std::optional<ExtensionConnectionRef> &scope)
 {
-    using namespace Qt::StringLiterals;
-    namespace jsonqt = muzaiten::jsonqt;
-    const bool resource = method == "resource.fetch"_L1 || method == "resource.consumed"_L1;
-    const bool mediaOrLease = method == "media.resolve"_L1 || method == "lease.check"_L1 || method == "lease.release"_L1;
-    const bool playlistWrite = method == "playlists.list"_L1 || method == "playlists.read"_L1
-        || method == "playlists.apply_diff"_L1 || method == "track.feedback"_L1;
-    const bool radio = method == "radio.start"_L1 || method == "radio.next"_L1 || method == "radio.tune"_L1;
-    const bool accounts = method == "accounts.list"_L1 || method == "accounts.switch"_L1;
-    const bool actions = method == "actions.invoke"_L1;
-    const bool catalogue = method == "catalogue.page"_L1 || method == "catalogue.search"_L1 || method == "catalogue.detail"_L1;
-    if ((jsonqt::hasField(error, "connection") || jsonqt::hasField(error, "generation"))
-        && ExtensionConnectionRef::read(error) != scope) return QStringLiteral("stale_connection");
-    const auto code = jsonqt::qstr(error, "code");
-    if (code == "needs_sign_in"_L1 || code == "auth_expired"_L1) return code;
+    const bool resource = method == "resource.fetch" || method == "resource.consumed";
+    const bool mediaOrLease = method == "media.resolve" || method == "lease.check" || method == "lease.release";
+    const bool playlistWrite = method == "playlists.list" || method == "playlists.read"
+        || method == "playlists.apply_diff" || method == "track.feedback";
+    const bool radio = method == "radio.start" || method == "radio.next" || method == "radio.tune";
+    const bool accounts = method == "accounts.list" || method == "accounts.switch";
+    const bool actions = method == "actions.invoke";
+    const bool catalogue = method == "catalogue.page" || method == "catalogue.search" || method == "catalogue.detail";
+    if ((error.is_object() && (error.contains("connection") || error.contains("generation")))
+        && ExtensionConnectionRef::read(error) != scope) return "stale_connection";
+    const auto code = muzaiten::native::getString(error, "code");
+    if (code == "needs_sign_in" || code == "auth_expired") return code;
     if (resource || mediaOrLease || playlistWrite || radio || accounts || actions || catalogue) {
-        if (catalogue && code == "degraded"_L1) return code;
-        if (resource && (code == "resource_unavailable"_L1 || code == "stale_ticket"_L1)) return code;
-        if (mediaOrLease && (code == "rendition_unavailable"_L1 || code == "lease_unavailable"_L1
-                             || code == "source_unavailable"_L1 || code == "capacity_exhausted"_L1
-                             || code == "prefetch_declined"_L1 || code == "po_token_unavailable"_L1
-                             || code == "sabr_error"_L1 || code == "sabr_protection_blocked"_L1)) return code;
-        if (playlistWrite && (code == "revision_conflict"_L1 || code == "playlist_not_found"_L1
-                              || code == "read_only_playlist"_L1 || code == "invalid_diff"_L1)) return code;
-        if (radio && (code == "radio_unavailable"_L1 || code == "unknown_session"_L1
-                      || code == "invalid_chip"_L1)) return code;
-        for (const auto &known : {QStringLiteral("unknown_item"), QStringLiteral("stale_cursor"),
-                 QStringLiteral("stale_connection"),
-                 QStringLiteral("upstream_unavailable"),
-                 QStringLiteral("storage_unavailable"), QStringLiteral("unavailable"), QStringLiteral("canceled"),
-                 QStringLiteral("capability_denied"), QStringLiteral("busy"), QStringLiteral("unknown_destination")})
-            if (code == known) return known;
+        if (catalogue && code == "degraded") return code;
+        if (resource && (code == "resource_unavailable" || code == "stale_ticket")) return code;
+        if (mediaOrLease && (code == "rendition_unavailable" || code == "lease_unavailable"
+                             || code == "source_unavailable" || code == "capacity_exhausted"
+                             || code == "prefetch_declined" || code == "po_token_unavailable"
+                             || code == "sabr_error" || code == "sabr_protection_blocked")) return code;
+        if (playlistWrite && (code == "revision_conflict" || code == "playlist_not_found"
+                              || code == "read_only_playlist" || code == "invalid_diff")) return code;
+        if (radio && (code == "radio_unavailable" || code == "unknown_session"
+                      || code == "invalid_chip")) return code;
+        for (const std::string_view known : {"unknown_item", "stale_cursor", "stale_connection",
+                 "upstream_unavailable", "storage_unavailable", "unavailable", "canceled",
+                 "capability_denied", "busy", "unknown_destination"})
+            if (code == known) return std::string(known);
     }
-    return QStringLiteral("extension_request_failed");
+    return "extension_request_failed";
 }
-ExtensionProcess::Incoming::Incoming(qint64 deadlineMs) : deadline(now() + deadlineMs) {}
-qint64 ExtensionProcess::Incoming::remainingMs() const { return std::max<qint64>(0, deadline - now()); }
+
+ExtensionProcess::Incoming::Incoming(std::int64_t deadlineMs) : deadline(now() + deadlineMs) {}
+std::int64_t ExtensionProcess::Incoming::remainingMs() const { return std::max<std::int64_t>(0, deadline - now()); }
 bool ExtensionProcess::Incoming::active() const { return !canceled && remainingMs() > 0; }
 void ExtensionProcess::Incoming::retire()
 {
@@ -311,28 +323,29 @@ struct ExtensionProcess::RunState {
     std::atomic<pid_t> pgid{0};
     std::atomic<bool> cancelled{false};
     std::atomic<bool> exited{false};
-    std::atomic<qsizetype> pendingWriteBytes{0};
+    std::atomic<std::size_t> pendingWriteBytes{0};
     std::mutex stdoutMutex;
     std::condition_variable stdoutCv;
-    QByteArray stdoutPending;
+    std::string stdoutPending;
 
-    ~RunState() { wipeQBytes(stdoutPending); }
+    ~RunState() { wipeString(stdoutPending); }
 };
 
-ExtensionProcess::ExtensionProcess(ExtensionManifest manifest, QString data, QString state,
-                                   QString cache, std::shared_ptr<ExtensionDiagnostics> diagnostics,
+ExtensionProcess::ExtensionProcess(ExtensionManifest manifest, std::string data, std::string state,
+                                   std::string cache, std::shared_ptr<ExtensionDiagnostics> diagnostics,
                                    muzaiten::native::Json effectiveSettings, muzaiten::native::EventLoop *loop)
     : m_loop(loop != nullptr ? loop : &muzaiten::native::EventLoop::requireCurrent()),
       m_manifest(std::move(manifest)), m_data(std::move(data)),
       m_state(std::move(state)), m_cache(std::move(cache)), m_timer(*m_loop),
       m_diagnostics(std::move(diagnostics))
 {
-    if (!m_manifest.status.settings.isEmpty()) {
+    if (!m_manifest.status.settings.empty()) {
         m_effectiveSettings = ExtensionSettings::effectiveValues(m_manifest.status.settings, effectiveSettings);
     }
     m_timer.setInterval(100);
     m_timer.onTimeout([this]() { tick(); });
 }
+
 ExtensionProcess::~ExtensionProcess()
 {
     m_alive.invalidate();
@@ -344,7 +357,7 @@ ExtensionProcess::~ExtensionProcess()
         state->cancelled.store(true, std::memory_order_release);
         {
             std::scoped_lock lk(state->stdoutMutex);
-            wipeQBytes(state->stdoutPending);
+            wipeString(state->stdoutPending);
         }
         state->stdoutCv.notify_all();
         const pid_t pgid = state->pgid.exchange(0, std::memory_order_acq_rel);
@@ -359,7 +372,7 @@ ExtensionProcess::~ExtensionProcess()
         killPgidNow(static_cast<pid_t>(m_processGroupId));
     }
     m_processGroupId = 0;
-    wipeQBytes(m_input);
+    wipeString(m_input);
 }
 
 void ExtensionProcess::killProcessGroup()
@@ -381,21 +394,23 @@ void ExtensionProcess::killProcessGroup()
         });
     }
 }
+
 bool ExtensionProcess::running() const { return m_running; }
-bool ExtensionProcess::idle() const { return m_pending.isEmpty() && m_cancelOutstanding.isEmpty() && m_incoming.isEmpty(); }
+bool ExtensionProcess::idle() const { return m_pending.empty() && m_cancelOutstanding.empty() && m_incoming.empty(); }
+
 bool ExtensionProcess::start()
 {
     if (running()) return true;
     for (const auto &cap : m_manifest.status.granted) {
-        if (!m_manifest.status.capabilities.contains(cap)
-            && !m_manifest.status.availableOptional.contains(cap)) {
-            fail(QStringLiteral("undeclared_capability_grant"));
+        if (std::ranges::find(m_manifest.status.capabilities, cap) == m_manifest.status.capabilities.end()
+            && std::ranges::find(m_manifest.status.availableOptional, cap) == m_manifest.status.availableOptional.end()) {
+            fail("undeclared_capability_grant");
             return false;
         }
     }
     for (const auto &directory : {m_data, m_state, m_cache}) {
-        if (!muzaiten::native::ensureDir(std::filesystem::path(directory.toStdString()))) {
-            fail(QStringLiteral("extension_directory_failed"));
+        if (!muzaiten::native::ensureDir(std::filesystem::path(directory))) {
+            fail("extension_directory_failed");
             return false;
         }
     }
@@ -424,12 +439,9 @@ bool ExtensionProcess::start()
     m_readScheduled = false;
 
     muzaiten::native::ProcessSpec spec;
-    spec.executable = m_manifest.status.executable.toStdString();
-    spec.args.reserve(static_cast<size_t>(m_manifest.arguments.size()));
-    for (const QString &arg : m_manifest.arguments) {
-        spec.args.push_back(arg.toStdString());
-    }
-    spec.workingDirectory = std::filesystem::path(m_data.toStdString());
+    spec.executable = m_manifest.status.executable;
+    spec.args = m_manifest.arguments;
+    spec.workingDirectory = std::filesystem::path(m_data);
     spec.inheritEnvironment = false;
     spec.newProcessGroup = true;
     spec.killOnParentDeath = true;
@@ -445,10 +457,10 @@ bool ExtensionProcess::start()
             }
         }
     }
-    spec.env.emplace_back("MUZAITEN_EXTENSION_DATA_DIR", m_data.toStdString());
-    spec.env.emplace_back("MUZAITEN_EXTENSION_STATE_DIR", m_state.toStdString());
-    spec.env.emplace_back("MUZAITEN_EXTENSION_CACHE_DIR", m_cache.toStdString());
-    static std::atomic<quint64> nextRun{0};
+    spec.env.emplace_back("MUZAITEN_EXTENSION_DATA_DIR", m_data);
+    spec.env.emplace_back("MUZAITEN_EXTENSION_STATE_DIR", m_state);
+    spec.env.emplace_back("MUZAITEN_EXTENSION_CACHE_DIR", m_cache);
+    static std::atomic<std::uint64_t> nextRun{0};
     m_timingRun = ++nextRun;
     if (PlaybackTiming::collecting || PlaybackTiming::enabled()) {
         spec.env.emplace_back("MUZAITEN_PLAYBACK_TIMING", "1");
@@ -456,7 +468,7 @@ bool ExtensionProcess::start()
 
     auto state = std::make_shared<RunState>();
     m_runState = state;
-    const quint64 gen = ++m_runGeneration;
+    const std::uint64_t gen = ++m_runGeneration;
     m_running = true;
     m_helloDeadline = now() + 5000;
     m_timer.start();
@@ -478,13 +490,12 @@ bool ExtensionProcess::start()
             {
                 std::scoped_lock lk(state->stdoutMutex);
                 if (state->cancelled.load(std::memory_order_acquire)) return;
-                state->stdoutPending.append(reinterpret_cast<const char *>(data.data()),
-                                            static_cast<qsizetype>(data.size()));
+                state->stdoutPending.append(reinterpret_cast<const char *>(data.data()), data.size());
             }
             state->stdoutCv.notify_all();
             if (!alive.alive()) {
                 std::scoped_lock lk(state->stdoutMutex);
-                wipeQBytes(state->stdoutPending);
+                wipeString(state->stdoutPending);
                 return;
             }
             muzaiten::native::postGuarded(*ownerLoop, alive, [this, gen]() {
@@ -495,7 +506,7 @@ bool ExtensionProcess::start()
         };
         callbacks.onStderr = [this, ownerLoop, alive, state, gen](std::span<const uint8_t> data) {
             if (data.empty() || state->cancelled.load(std::memory_order_acquire)) return;
-            QByteArray chunk(reinterpret_cast<const char *>(data.data()), static_cast<qsizetype>(data.size()));
+            std::string chunk(reinterpret_cast<const char *>(data.data()), data.size());
             if (!alive.alive()) return;
             muzaiten::native::postGuarded(*ownerLoop, alive, [this, gen, chunk = std::move(chunk)]() {
                 if (m_runGeneration != gen) return;
@@ -522,7 +533,7 @@ bool ExtensionProcess::start()
             muzaiten::native::postGuarded(*ownerLoop, alive, [this, gen]() {
                 if (m_runGeneration != gen) return;
                 m_running = false;
-                fail(QStringLiteral("extension_failed_to_start"));
+                fail("extension_failed_to_start");
             });
             return;
         }
@@ -539,19 +550,18 @@ bool ExtensionProcess::start()
             if (m_runGeneration != gen || !m_running || m_stopping || m_failureReported) {
                 return;
             }
-            if (pid > 0) m_processGroupId = static_cast<qint64>(pid);
-            namespace jsonqt = muzaiten::jsonqt;
+            if (pid > 0) m_processGroupId = static_cast<std::int64_t>(pid);
             using muzaiten::native::Json;
             Json hello{
                 {"v", 1},
                 {"type", "hello"},
                 {"protocol_versions", ExtensionProtocol::versions},
-                {"host_features", jsonqt::toJsonStringArray(ExtensionProtocol::features)},
-                {"features", jsonqt::toJsonStringArray(m_manifest.negotiatedFeatures)},
+                {"host_features", muzaiten::native::toJsonStringArray(ExtensionProtocol::features)},
+                {"features", muzaiten::native::toJsonStringArray(m_manifest.negotiatedFeatures)},
                 {"host", Json{{"name", "muzaiten"}, {"version", std::string(muzaiten::buildVersion)}}},
-                {"granted", jsonqt::toJsonStringArray(m_manifest.status.granted)},
+                {"granted", muzaiten::native::toJsonStringArray(m_manifest.status.granted)},
             };
-            if (!m_manifest.status.settings.isEmpty()) {
+            if (!m_manifest.status.settings.empty()) {
                 hello["settings"] = m_effectiveSettings;
             }
             send(hello);
@@ -563,10 +573,10 @@ bool ExtensionProcess::start()
 void ExtensionProcess::drainPendingStdout()
 {
     if (!m_runState) return;
-    QByteArray chunk;
+    std::string chunk;
     {
         std::scoped_lock lk(m_runState->stdoutMutex);
-        if (m_runState->stdoutPending.isEmpty()) return;
+        if (m_runState->stdoutPending.empty()) return;
         chunk = std::exchange(m_runState->stdoutPending, {});
     }
     handleStdoutChunk(std::move(chunk));
@@ -582,11 +592,11 @@ bool ExtensionProcess::waitForReadyRead(int timeoutMs)
         state->stdoutCv.wait_for(
             lk, std::chrono::milliseconds(std::max(0, timeoutMs)),
             [&] {
-                return !state->stdoutPending.isEmpty()
+                return !state->stdoutPending.empty()
                     || state->cancelled.load(std::memory_order_acquire)
                     || state->exited.load(std::memory_order_acquire);
             });
-        hasData = !state->stdoutPending.isEmpty();
+        hasData = !state->stdoutPending.empty();
     }
     if (!hasData) return false;
     drainPendingStdout();
@@ -601,44 +611,47 @@ void ExtensionProcess::handleProcessExited()
     killProcessGroup();
     m_processGroupId = 0;
     clearIncoming();
-    const auto ids = m_pending.keys();
-    for (const auto id : ids) finish(id, Async::Status::Failed, muzaiten::native::Json::object(), QStringLiteral("extension_exited"));
+    const auto ids = mapKeys(m_pending);
+    for (const auto id : ids) finish(id, Async::Status::Failed, muzaiten::native::Json::object(), "extension_exited");
     if (!m_failureReported) {
         m_failureReported = true;
-        if (stopped) stopped(m_stopping ? QString() : QStringLiteral("extension_exited"), !m_stopping);
+        if (stopped) stopped(m_stopping ? std::string() : std::string("extension_exited"), !m_stopping);
     }
 }
 
-void ExtensionProcess::readTimingOutput(const QByteArray &bytes)
+void ExtensionProcess::readTimingOutput(std::string_view bytes)
 {
     // Keep partial lines bounded and preserve record boundaries across pipe reads.
-    const std::string extIdUtf8 = m_manifest.status.id.toStdString();
+    const std::string &extIdUtf8 = m_manifest.status.id;
     for (char c : bytes) {
         if (c == '\n') {
             bool timingRecord = false;
-            if (!m_dropStderrLine && m_stderrLine.startsWith("playback ")) {
-                const std::string_view lineView(m_stderrLine.constData(), static_cast<size_t>(m_stderrLine.size()));
-                if (isValidTimingLine(lineView, extIdUtf8)) {
+            if (!m_dropStderrLine && m_stderrLine.starts_with("playback ")) {
+                if (isValidTimingLine(m_stderrLine, extIdUtf8)) {
                     timingRecord = true;
                     if (PlaybackTiming::collecting) {
-                        const auto fields = m_stderrLine.split(' ');
-                        TimingHistory::instance().helper(m_timingRun, muzaiten::native::Json{
-                            {"ms", fields[1].toDouble()},
-                            {"process", muzaiten::jsonqt::jstr(fields[2])},
-                            {"correlation", muzaiten::jsonqt::jstr(fields[3])},
-                            {"stage", muzaiten::jsonqt::jstr(fields[4])},
-                            {"ok", fields[5] == "1"},
-                        });
+                        const auto fields = muzaiten::native::split(m_stderrLine, ' ', true);
+                        double msVal = 0.0;
+                        if (fields.size() >= 6) {
+                            std::from_chars(fields[1].data(), fields[1].data() + fields[1].size(), msVal);
+                            TimingHistory::instance().helper(m_timingRun, muzaiten::native::Json{
+                                {"ms", msVal},
+                                {"process", std::string(fields[2])},
+                                {"correlation", std::string(fields[3])},
+                                {"stage", std::string(fields[4])},
+                                {"ok", fields[5] == "1"},
+                            });
+                        }
                     }
-                    if (PlaybackTiming::enabled()) ::dprintf(PlaybackTiming::descriptor, "%s\n", m_stderrLine.constData());
+                    if (PlaybackTiming::enabled()) ::dprintf(PlaybackTiming::descriptor, "%s\n", m_stderrLine.c_str());
                 }
             }
-            if (!timingRecord && !m_dropStderrLine && !m_stderrLine.isEmpty()) {
-                QString summary = QStringLiteral("helper_stderr");
-                for (const auto &field : m_stderrLine.split(' ')) {
-                    if (!field.startsWith("reason=")) continue;
-                    const auto reason = publicReason(QString::fromLatin1(field.sliced(7)));
-                    if (!reason.isEmpty()) summary += QStringLiteral(" reason=") + reason;
+            if (!timingRecord && !m_dropStderrLine && !m_stderrLine.empty()) {
+                std::string summary = "helper_stderr";
+                for (const auto field : muzaiten::native::split(m_stderrLine, ' ', true)) {
+                    if (!field.starts_with("reason=")) continue;
+                    const auto reason = publicReason(std::string(field.substr(7)));
+                    if (!reason.empty()) summary += " reason=" + reason;
                     break;
                 }
                 m_diagnostics->append(std::move(summary));
@@ -648,68 +661,69 @@ void ExtensionProcess::readTimingOutput(const QByteArray &bytes)
         } else if (m_stderrLine.size() >= 512) {
             m_dropStderrLine = true;
         } else if (!m_dropStderrLine) {
-            m_stderrLine.append(c);
+            m_stderrLine.push_back(c);
         }
     }
 }
 
-bool ExtensionProcess::send(const muzaiten::native::Json &message, quint64 timingAttempt, bool sensitive)
+bool ExtensionProcess::send(const muzaiten::native::Json &message, std::uint64_t timingAttempt, bool sensitive)
 {
     const auto dispatched = [timingAttempt, &message](bool ok) {
-        if (timingAttempt) PlaybackTiming::record(timingAttempt, QByteArray::number(muzaiten::jsonqt::int64Field(message, "id", 0)),
-                                                 "resolve-dispatch", ok);
+        if (timingAttempt) PlaybackTiming::record(timingAttempt,
+            std::to_string(muzaiten::native::getInt64(message, "id", 0)),
+            "resolve-dispatch", ok);
         return ok;
     };
     auto state = m_runState;
     if (!running() || !state) return dispatched(false);
-    QByteArray line = muzaiten::jsonqt::toJsonBytes(message);
-    line.append('\n');
-    const qsizetype size = line.size();
+    std::string line = muzaiten::native::dumpJson(message);
+    line.push_back('\n');
+    const std::size_t size = line.size();
     if (size > defaultLineLimit || state->pendingWriteBytes.load(std::memory_order_acquire) + size > 4 * defaultLineLimit) {
-        if (sensitive) wipeQBytes(line);
+        if (sensitive) wipeString(line);
         dispatched(false);
-        fail(QStringLiteral("extension_output_limit"));
+        fail("extension_output_limit");
         return false;
     }
     state->pendingWriteBytes.fetch_add(size, std::memory_order_acq_rel);
-    const quint64 gen = m_runGeneration;
+    const std::uint64_t gen = m_runGeneration;
     auto *ownerLoop = m_loop;
     const auto alive = m_alive.token();
     ExtensionProcessLoop::instance().post(
         [this, ownerLoop, alive, state, gen, line = std::move(line), size, sensitive](muzaiten::native::EventLoop &) mutable {
             bool ok = false;
             if (!state->cancelled.load(std::memory_order_acquire) && state->proc) {
-                ok = state->proc->writeStdin(
-                    std::string_view(line.constData(), static_cast<size_t>(line.size())));
+                ok = state->proc->writeStdin(line);
             }
-            if (sensitive) wipeQBytes(line);
+            if (sensitive) wipeString(line);
             state->pendingWriteBytes.fetch_sub(size, std::memory_order_acq_rel);
             if (!ok && !state->cancelled.load(std::memory_order_acquire) && alive.alive()) {
                 muzaiten::native::postGuarded(*ownerLoop, alive, [this, gen]() {
                     if (m_runGeneration == gen && m_running && !m_stopping) {
-                        fail(QStringLiteral("extension_write_failed"));
+                        fail("extension_write_failed");
                     }
                 });
             }
         });
     return dispatched(true);
 }
-void ExtensionProcess::request(Async::RequestId id, QString method, muzaiten::native::Json params, int timeoutMs, Reply done, quint64 timingAttempt, bool speculativeCleanup)
+
+void ExtensionProcess::request(Async::RequestId id, std::string method, muzaiten::native::Json params, int timeoutMs,
+                               Reply done, std::uint64_t timingAttempt, bool speculativeCleanup)
 {
     if (m_stopping || m_failureReported) {
         done({id, 0, Async::Status::Failed, {}, {"extension_unavailable", "Extension is stopping or restarting"}});
         return;
     }
     if (!params.is_object()) params = muzaiten::native::Json::object();
-    const auto purpose = muzaiten::jsonqt::qstr(params, "purpose");
-    const bool media = method == QStringLiteral("media.resolve");
-    const bool speculative = speculativeCleanup || (media && (purpose == QStringLiteral("prefetch")
-        || purpose == QStringLiteral("prepare-next")));
+    const auto purpose = muzaiten::native::getString(params, "purpose");
+    const bool media = method == "media.resolve";
+    const bool speculative = speculativeCleanup || (media && (purpose == "prefetch" || purpose == "prepare-next"));
     const bool foreground = media && !speculative;
-    const auto leaseSlots = speculativeLeaseCount ? speculativeLeaseCount() : 0;
+    const auto leaseSlots = speculativeLeaseCount ? speculativeLeaseCount() : std::size_t{0};
     // Each speculative lease can exchange its credit for a release. One further
     // wire ID is available for playback while those releases or cancels settle.
-    const bool protectPlay = speculative || !m_speculativeWire.isEmpty() || leaseSlots > 0;
+    const bool protectPlay = speculative || !m_speculativeWire.empty() || leaseSlots > 0;
     const auto occupied = m_pending.size() + m_cancelOutstanding.size();
     if (occupied + leaseSlots + (protectPlay && !foreground && !speculativeCleanup ? 1 : 0) >= pendingLimit
         || m_nextId == extensionSafeInteger) {
@@ -718,65 +732,66 @@ void ExtensionProcess::request(Async::RequestId id, QString method, muzaiten::na
         done({id, 0, Async::Status::Failed, {}, {code, "Extension request limit reached"}});
         return;
     }
-    const qint64 wireId = ++m_nextId;
+    const std::int64_t wireId = ++m_nextId;
     if (speculative) m_speculativeWire.insert(wireId);
     if (timingAttempt) {
         if (PlaybackTiming::collecting)
             TimingHistory::instance().bind(timingAttempt, m_timingRun, std::to_string(wireId));
-        PlaybackTiming::record(timingAttempt, PlaybackTiming::attemptToken(timingAttempt) + "/ext:" + m_manifest.status.id.toStdString()
+        PlaybackTiming::record(timingAttempt, PlaybackTiming::attemptToken(timingAttempt) + "/ext:" + m_manifest.status.id
                                + "/" + std::to_string(wireId), "resolve-link", true);
     }
-    m_pending.insert(wireId, Pending{id, std::move(method), std::move(params), now() + timeoutMs, false, std::move(done), timingAttempt});
+    m_pending[wireId] = Pending{id, std::move(method), std::move(params), now() + timeoutMs, false, std::move(done), timingAttempt};
     dispatch();
 }
+
 void ExtensionProcess::dispatch()
 {
     if (!m_ready) return;
-    auto ids = m_pending.keys();
+    auto ids = mapKeys(m_pending);
     std::sort(ids.begin(), ids.end());
     for (const auto id : ids) {
         auto it = m_pending.find(id);
-        if (it == m_pending.end() || it->sent) continue;
-        if (now() >= it->deadline) {
-            finish(id, Async::Status::Failed, muzaiten::native::Json::object(), QStringLiteral("timeout"));
+        if (it == m_pending.end() || it->second.sent) continue;
+        if (now() >= it->second.deadline) {
+            finish(id, Async::Status::Failed, muzaiten::native::Json::object(), "timeout");
             continue;
         }
         const muzaiten::native::Json message{
             {"v", 1},
             {"type", "request"},
             {"id", id},
-            {"method", muzaiten::jsonqt::jstr(it->method)},
-            {"params", it->params},
-            {"deadline_ms", std::max<qint64>(1, it->deadline - now())},
+            {"method", it->second.method},
+            {"params", it->second.params},
+            {"deadline_ms", std::max<std::int64_t>(1, it->second.deadline - now())},
         };
-        it->sent = true;
-        const bool isAuthAnswer = it->method == QStringLiteral("auth.answer");
-        if (isAuthAnswer && it->params.is_object()) it->params.erase("answer");
-        if (!send(message, it->timingAttempt, isAuthAnswer)) return;
+        it->second.sent = true;
+        const bool isAuthAnswer = it->second.method == "auth.answer";
+        if (isAuthAnswer && it->second.params.is_object()) it->second.params.erase("answer");
+        if (!send(message, it->second.timingAttempt, isAuthAnswer)) return;
     }
 }
-void ExtensionProcess::finish(qint64 id, Async::Status status, muzaiten::native::Json value, QString code, QString reason,
-                              std::optional<qint64> retryAfterMs)
+
+void ExtensionProcess::finish(std::int64_t id, Async::Status status, muzaiten::native::Json value, std::string code,
+                              std::string reason, std::optional<std::int64_t> retryAfterMs)
 {
     auto it = m_pending.find(id);
     if (it == m_pending.end()) return;
-    auto pending = std::move(it.value());
+    auto pending = std::move(it->second);
     m_pending.erase(it);
-    if (pending.method == QStringLiteral("auth.answer") && pending.params.is_object()) pending.params.erase("answer");
-    if (!m_cancelOutstanding.contains(id)) m_speculativeWire.remove(id);
+    if (pending.method == "auth.answer" && pending.params.is_object()) pending.params.erase("answer");
+    if (!m_cancelOutstanding.contains(id)) m_speculativeWire.erase(id);
     if (pending.sent) remember(m_tombstones, id);
     if (pending.timingAttempt && PlaybackTiming::collecting && status == Async::Status::Ok) {
         const auto lease = extensionLeaseToken(value);
-        if (!lease.isEmpty()) {
-            const QByteArray leaseUtf8 = lease.toUtf8();
-            const std::string hex = muzaiten::native::sha256Hex(
-                std::string_view(leaseUtf8.constData(), static_cast<size_t>(leaseUtf8.size())));
+        if (!lease.empty()) {
+            const std::string hex = muzaiten::native::sha256Hex(lease);
             TimingHistory::instance().bind(pending.timingAttempt, m_timingRun,
-                                           "lease-" + QByteArray(hex.data(), 16));
+                                           "lease-" + hex.substr(0, 16));
         }
     }
     if (pending.timingAttempt)
-        PlaybackTiming::record(pending.timingAttempt, QByteArray::number(id), pending.sent ? "resolve-reply" : "resolve-dispatch",
+        PlaybackTiming::record(pending.timingAttempt, std::to_string(id),
+                               pending.sent ? "resolve-reply" : "resolve-dispatch",
                                status == Async::Status::Ok);
     Async::Result<muzaiten::native::Json> result;
     result.request = pending.caller;
@@ -785,221 +800,234 @@ void ExtensionProcess::finish(qint64 id, Async::Status status, muzaiten::native:
     else {
         // Cleanup replaces the retired wire request before the callback can
         // claim its slot for another resolve.
-        if ((code == QStringLiteral("timeout") || code == QStringLiteral("stale_connection"))
-            && pending.method == QStringLiteral("media.resolve")
-            && m_manifest.status.granted.contains(QStringLiteral("lease")))
+        if ((code == "timeout" || code == "stale_connection")
+            && pending.method == "media.resolve"
+            && std::ranges::find(m_manifest.status.granted, std::string("lease")) != m_manifest.status.granted.end())
             releaseAbandonedMedia(pending.params, value);
-        QString message;
-        if (code == QStringLiteral("needs_sign_in") || code == QStringLiteral("auth_expired"))
-            message = QStringLiteral("Sign-in required. Open Accounts and activity to connect or sign in.");
-        else if (pending.method == QStringLiteral("media.resolve")
-                 && (code != QStringLiteral("extension_request_failed") || !reason.isEmpty())) {
-            if (code == QStringLiteral("rendition_unavailable")) {
-                message = QStringLiteral("Audio at the requested quality is unavailable");
-                if (!reason.isEmpty()) message += QStringLiteral(" (%1: %2)").arg(code, reason);
-                else message += QStringLiteral(" (%1)").arg(code);
-            } else if (code == QStringLiteral("unavailable") && isSystemicOrUpstreamReason(reason)) {
-                message = QStringLiteral("Extension playback is unavailable (%1)").arg(reason);
-            } else if (code == QStringLiteral("unavailable")) {
-                message = QStringLiteral("This item is unavailable");
-                if (!reason.isEmpty()) message += QStringLiteral(" (%1: %2)").arg(code, reason);
-                else message += QStringLiteral(" (%1)").arg(code);
+        std::string message;
+        if (code == "needs_sign_in" || code == "auth_expired")
+            message = "Sign-in required. Open Accounts and activity to connect or sign in.";
+        else if (pending.method == "media.resolve"
+                 && (code != "extension_request_failed" || !reason.empty())) {
+            if (code == "rendition_unavailable") {
+                message = "Audio at the requested quality is unavailable";
+                if (!reason.empty()) message += " (" + code + ": " + reason + ")";
+                else message += " (" + code + ")";
+            } else if (code == "unavailable" && isSystemicOrUpstreamReason(reason)) {
+                message = "Extension playback is unavailable (" + reason + ")";
+            } else if (code == "unavailable") {
+                message = "This item is unavailable";
+                if (!reason.empty()) message += " (" + code + ": " + reason + ")";
+                else message += " (" + code + ")";
             } else {
-                message = QStringLiteral("Extension playback is unavailable");
-                if (!reason.isEmpty()) message += QStringLiteral(" (%1: %2)").arg(code, reason);
-                else message += QStringLiteral(" (%1)").arg(code);
+                message = "Extension playback is unavailable";
+                if (!reason.empty()) message += " (" + code + ": " + reason + ")";
+                else message += " (" + code + ")";
             }
-        } else message = QStringLiteral("Extension request did not complete");
-        result.error = {code.toStdString(), message.toStdString()};
-        result.error.reason = reason.toStdString();
+        } else message = "Extension request did not complete";
+        result.error = {std::move(code), std::move(message)};
+        result.error.reason = std::move(reason);
         result.error.retryAfterMs = retryAfterMs;
     }
     if (pending.done) pending.done(std::move(result));
 }
-void ExtensionProcess::terminate(qint64 id, Async::Status status, const QString &code)
+
+void ExtensionProcess::terminate(std::int64_t id, Async::Status status, const std::string &code)
 {
-    const auto it = m_pending.constFind(id);
-    if (it == m_pending.cend()) return;
-    const bool sent = it->sent;
+    const auto it = m_pending.find(id);
+    if (it == m_pending.end()) return;
+    const bool sent = it->second.sent;
     if (sent) {
-        m_cancelOutstanding.insert(id, now() + 2000);
-        if (it->method == QStringLiteral("media.resolve")
-            && m_manifest.status.granted.contains(QStringLiteral("lease")))
-            m_abandonedMedia.insert(id, it->params);
+        m_cancelOutstanding[id] = now() + 2000;
+        if (it->second.method == "media.resolve"
+            && std::ranges::find(m_manifest.status.granted, std::string("lease")) != m_manifest.status.granted.end())
+            m_abandonedMedia[id] = it->second.params;
     }
     finish(id, status, muzaiten::native::Json::object(), code);
     if (sent && m_ready) send(muzaiten::native::Json{{"v", 1}, {"type", "cancel"}, {"id", id}});
 }
+
 void ExtensionProcess::releaseAbandonedMedia(const muzaiten::native::Json &params, const muzaiten::native::Json &value)
 {
-    namespace jsonqt = muzaiten::jsonqt;
     using muzaiten::native::Json;
     if (!params.is_object() || params.empty() || !value.is_object() || value.empty()) return;
     const auto scope = ExtensionConnectionRef::read(params);
     const auto echoedScope = ExtensionConnectionRef::read(value);
-    const auto occurrence = jsonqt::qstr(params, "occurrence");
-    if (occurrence.isEmpty()) return;
+    const auto occurrence = muzaiten::native::getString(params, "occurrence");
+    if (occurrence.empty()) return;
     if (scope ? (echoedScope.has_value() && echoedScope != scope) : echoedScope.has_value()) return;
     const auto token = extensionLeaseToken(value);
-    if (token.isEmpty()) return;
-    const auto purpose = jsonqt::qstr(params, "purpose");
-    const bool speculative = purpose == QStringLiteral("prefetch") || purpose == QStringLiteral("prepare-next");
+    if (token.empty()) return;
+    const auto purpose = muzaiten::native::getString(params, "purpose");
+    const bool speculative = purpose == "prefetch" || purpose == "prepare-next";
     if (releaseAbandonedLease) {
         releaseAbandonedLease(token, occurrence, scope, speculative);
         return;
     }
     Json release = scope ? scope->toJson() : Json::object();
-    release["lease"] = jsonqt::jstr(token);
-    release["occurrence"] = jsonqt::jstr(occurrence);
-    request(0, QStringLiteral("lease.release"), std::move(release), 2000, [](auto) {}, 0, speculative);
+    release["lease"] = token;
+    release["occurrence"] = occurrence;
+    request(0, "lease.release", std::move(release), 2000, [](auto) {}, 0, speculative);
 }
+
 void ExtensionProcess::cancel(Async::RequestId request)
 {
-    for (const auto id : m_pending.keys()) {
-        if (m_pending.value(id).caller != request) continue;
-        terminate(id, Async::Status::Canceled, QStringLiteral("canceled"));
+    for (const auto id : mapKeys(m_pending)) {
+        const auto it = m_pending.find(id);
+        if (it == m_pending.end() || it->second.caller != request) continue;
+        terminate(id, Async::Status::Canceled, "canceled");
         return;
     }
 }
+
 void ExtensionProcess::retireConnection(const ExtensionConnectionRef &connection)
 {
     if (!m_ready) return;
     send(muzaiten::native::Json{{"v", 1}, {"type", "notify"}, {"name", "connection.retired"}, {"data", connection.toJson()}});
-    for (const auto id : m_pending.keys()) {
-        if (ExtensionConnectionRef::read(m_pending.value(id).params) == connection)
-            terminate(id, Async::Status::Failed, QStringLiteral("stale_connection"));
+    for (const auto id : mapKeys(m_pending)) {
+        const auto it = m_pending.find(id);
+        if (it != m_pending.end() && ExtensionConnectionRef::read(it->second.params) == connection)
+            terminate(id, Async::Status::Failed, "stale_connection");
     }
 }
+
 void ExtensionProcess::tick()
 {
-    if (!m_ready && now() >= m_helloDeadline) { fail(QStringLiteral("extension_hello_timeout")); return; }
-    for (const auto id : m_pending.keys()) {
-        const auto it = m_pending.constFind(id);
-        if (it != m_pending.cend() && now() >= it->deadline)
-            terminate(id, Async::Status::Failed, QStringLiteral("timeout"));
+    if (!m_ready && now() >= m_helloDeadline) { fail("extension_hello_timeout"); return; }
+    for (const auto id : mapKeys(m_pending)) {
+        const auto it = m_pending.find(id);
+        if (it != m_pending.end() && now() >= it->second.deadline)
+            terminate(id, Async::Status::Failed, "timeout");
     }
-    for (const auto id : m_incoming.keys()) {
-        const auto incoming = m_incoming.value(id);
-        if (incoming && !incoming->active()) finishIncoming(id, muzaiten::native::Json::object(), QStringLiteral("timeout"));
+    for (const auto id : mapKeys(m_incoming)) {
+        const auto it = m_incoming.find(id);
+        if (it != m_incoming.end() && it->second && !it->second->active())
+            finishIncoming(id, muzaiten::native::Json::object(), "timeout");
     }
     forgetExpired(m_tombstones);
     forgetExpired(m_incomingRetired);
-    for (const auto deadline : std::as_const(m_cancelOutstanding)) {
-        if (deadline <= now()) { fail(QStringLiteral("extension_cancel_timeout")); return; }
+    for (const auto &[id, deadline] : m_cancelOutstanding) {
+        if (deadline <= now()) { fail("extension_cancel_timeout"); return; }
     }
 }
+
 void ExtensionProcess::clearIncoming()
 {
-    for (const auto &incoming : std::as_const(m_incoming)) incoming->retire();
+    for (const auto &[id, incoming] : m_incoming) incoming->retire();
     m_incoming.clear();
     m_sensitiveIncoming.clear();
 }
-void ExtensionProcess::finishIncoming(qint64 id, muzaiten::native::Json value, QString code)
+
+void ExtensionProcess::finishIncoming(std::int64_t id, muzaiten::native::Json value, std::string code)
 {
     using muzaiten::native::Json;
-    const bool sensitive = m_sensitiveIncoming.remove(id);
-    const auto incoming = m_incoming.take(id);
+    const bool sensitive = m_sensitiveIncoming.erase(id) > 0;
+    const auto it = m_incoming.find(id);
+    if (it == m_incoming.end()) return;
+    auto incoming = std::move(it->second);
+    m_incoming.erase(it);
     if (!incoming) return;
-    if (!incoming->active() && code != QStringLiteral("canceled")) code = QStringLiteral("timeout");
+    if (!incoming->active() && code != "canceled") code = "timeout";
     incoming->retire();
     remember(m_incomingRetired, id);
     Json reply{{"v", 1}, {"type", "reply"}, {"id", id}};
-    if (code.isEmpty()) reply["result"] = value.is_object() ? std::move(value) : Json::object();
-    else reply["error"] = Json{{"code", muzaiten::jsonqt::jstr(code)}};
+    if (code.empty()) reply["result"] = value.is_object() ? std::move(value) : Json::object();
+    else reply["error"] = Json{{"code", code}};
     send(reply, 0, sensitive);
 }
+
 void ExtensionProcess::receiveRequest(const muzaiten::native::Json &message)
 {
-    namespace jsonqt = muzaiten::jsonqt;
     using muzaiten::native::Json;
-    qint64 id = 0, deadline = 0;
-    const auto method = jsonqt::qstr(message, "method");
+    std::int64_t id = 0, deadline = 0;
+    const auto method = muzaiten::native::getString(message, "method");
     const Json *params = muzaiten::native::findField(message, "params");
-    if (!extensionPositiveInteger(jsonqt::fieldValue(message, "id"), id) || id <= m_lastIncoming
-        || !extensionPositiveInteger(jsonqt::fieldValue(message, "deadline_ms"), deadline)
-        || method.isEmpty() || method.size() > 128 || params == nullptr || !params->is_object() || m_incoming.size() >= pendingLimit) {
-        fail(QStringLiteral("extension_protocol_error"));
+    if (!extensionPositiveInteger(muzaiten::native::getValue(message, "id"), id) || id <= m_lastIncoming
+        || !extensionPositiveInteger(muzaiten::native::getValue(message, "deadline_ms"), deadline)
+        || method.empty() || method.size() > 128 || params == nullptr || !params->is_object() || m_incoming.size() >= pendingLimit) {
+        fail("extension_protocol_error");
         return;
     }
     m_lastIncoming = id;
-    auto incoming = std::make_shared<Incoming>(std::min<qint64>(deadline, 8000));
-    m_incoming.insert(id, incoming);
-    if (method == QStringLiteral("secrets.get") || method == QStringLiteral("secrets.put"))
+    auto incoming = std::make_shared<Incoming>(std::min<std::int64_t>(deadline, 8000));
+    m_incoming[id] = incoming;
+    if (method == "secrets.get" || method == "secrets.put")
         m_sensitiveIncoming.insert(id);
-    if (!requested) { finishIncoming(id, Json::object(), QStringLiteral("unknown_method")); return; }
-    requested(method, *params, incoming, [this, alive = m_alive.token(), id, weak = std::weak_ptr(incoming)](Json data, QString code) {
-        if (alive.alive() && m_incoming.value(id) == weak.lock()) finishIncoming(id, std::move(data), std::move(code));
+    if (!requested) { finishIncoming(id, Json::object(), "unknown_method"); return; }
+    requested(method, *params, incoming, [this, alive = m_alive.token(), id, weak = std::weak_ptr(incoming)](Json data, std::string code) {
+        if (!alive.alive()) return;
+        const auto it = m_incoming.find(id);
+        if (it != m_incoming.end() && it->second == weak.lock()) finishIncoming(id, std::move(data), std::move(code));
     });
 }
-void ExtensionProcess::handleStdoutChunk(QByteArray chunk)
+
+void ExtensionProcess::handleStdoutChunk(std::string chunk)
 {
     if (m_stopping || m_failureReported) {
-        wipeQBytes(chunk);
-        wipeQBytes(m_input);
+        wipeString(chunk);
+        wipeString(m_input);
         m_inputOffset = 0;
         return;
     }
     const auto activeLineLimit = [&] {
-        for (const auto &p : m_pending) {
-            if (p.sent && (p.method == QStringLiteral("actions.invoke")
-                           || p.method == QStringLiteral("playlists.read"))) {
+        for (const auto &[wireId, p] : m_pending) {
+            if (p.sent && (p.method == "actions.invoke" || p.method == "playlists.read")) {
                 return bulkLineLimit;
             }
         }
         return defaultLineLimit;
     };
-    const qsizetype currentLimit = activeLineLimit();
-    const qsizetype buffered = m_input.size() - m_inputOffset;
+    const std::size_t currentLimit = activeLineLimit();
+    const std::size_t buffered = m_input.size() - m_inputOffset;
     if (chunk.size() + buffered > 2 * currentLimit) {
-        wipeQBytes(chunk);
-        wipeQBytes(m_input);
+        wipeString(chunk);
+        wipeString(m_input);
         m_inputOffset = 0;
-        fail(QStringLiteral("extension_protocol_error"));
+        fail("extension_protocol_error");
         return;
     }
     m_input.append(chunk);
-    wipeQBytes(chunk);
+    wipeString(chunk);
     readOutput();
 }
 
 void ExtensionProcess::readOutput()
 {
     if (m_stopping || m_failureReported) {
-        wipeQBytes(m_input);
+        wipeString(m_input);
         m_inputOffset = 0;
         return;
     }
     const auto activeLineLimit = [&] {
-        for (const auto &p : m_pending) {
-            if (p.sent && (p.method == QStringLiteral("actions.invoke")
-                           || p.method == QStringLiteral("playlists.read"))) {
+        for (const auto &[wireId, p] : m_pending) {
+            if (p.sent && (p.method == "actions.invoke" || p.method == "playlists.read")) {
                 return bulkLineLimit;
             }
         }
         return defaultLineLimit;
     };
     const auto compactInput = [&] {
-        if (m_inputOffset <= 0) return;
+        if (m_inputOffset == 0) return;
         if (m_inputOffset >= m_input.size()) {
             m_input.clear();
             m_inputOffset = 0;
         } else if (m_inputOffset >= 65536) {
-            m_input.remove(0, m_inputOffset);
+            m_input.erase(0, m_inputOffset);
             m_inputOffset = 0;
         }
     };
-    qsizetype consumed = 0;
-    qsizetype newline = -1;
-    while ((newline = m_input.indexOf('\n', m_inputOffset)) >= 0) {
-        const qsizetype lineStart = m_inputOffset;
-        const qsizetype lineLen = newline - lineStart;
+    std::size_t consumed = 0;
+    std::size_t newline = std::string::npos;
+    while ((newline = m_input.find('\n', m_inputOffset)) != std::string::npos) {
+        const std::size_t lineStart = m_inputOffset;
+        const std::size_t lineLen = newline - lineStart;
         if (lineLen + 1 > activeLineLimit()) {
-            wipeQBytes(m_input);
+            wipeString(m_input);
             m_inputOffset = 0;
-            fail(QStringLiteral("extension_protocol_error"));
+            fail("extension_protocol_error");
             return;
         }
-        const std::string_view lineSv(m_input.constData() + lineStart, static_cast<size_t>(lineLen));
+        const std::string_view lineSv(m_input.data() + lineStart, lineLen);
         const bool validUtf8 = muzaiten::native::isValidUtf8(lineSv);
         auto parsed = validUtf8
             ? muzaiten::native::parseJson(lineSv)
@@ -1008,24 +1036,24 @@ void ExtensionProcess::readOutput()
         m_inputOffset = newline + 1;
         consumed += lineLen + 1;
         if (!parsed || !parsed->is_object()) {
-            wipeQBytes(m_input);
+            wipeString(m_input);
             m_inputOffset = 0;
-            fail(QStringLiteral("extension_protocol_error"));
+            fail("extension_protocol_error");
             return;
         }
         const muzaiten::native::Json &obj = *parsed;
         if (muzaiten::native::getString(obj, "type") == "request"
             && muzaiten::native::getString(obj, "method") == "secrets.put"
-            && m_input.isDetached() && lineStart + lineLen <= m_input.size()) {
-            sodium_memzero(m_input.data() + lineStart, static_cast<size_t>(lineLen));
+            && lineStart + lineLen <= m_input.size()) {
+            sodium_memzero(m_input.data() + lineStart, lineLen);
         }
         receive(obj, lineLen + 1);
         if (m_failureReported || m_stopping) {
-            wipeQBytes(m_input);
+            wipeString(m_input);
             m_inputOffset = 0;
             return;
         }
-        if (consumed >= 256 * 1024 && m_input.indexOf('\n', m_inputOffset) >= 0) {
+        if (consumed >= 256 * 1024 && m_input.find('\n', m_inputOffset) != std::string::npos) {
             compactInput();
             if (!m_readScheduled) {
                 m_readScheduled = true;
@@ -1039,25 +1067,25 @@ void ExtensionProcess::readOutput()
     }
     compactInput();
     if (m_input.size() - m_inputOffset >= activeLineLimit()) {
-        wipeQBytes(m_input);
+        wipeString(m_input);
         m_inputOffset = 0;
-        fail(QStringLiteral("extension_protocol_error"));
+        fail("extension_protocol_error");
         return;
     }
 }
-void ExtensionProcess::receive(const muzaiten::native::Json &message, qsizetype lineBytes)
+
+void ExtensionProcess::receive(const muzaiten::native::Json &message, std::size_t lineBytes)
 {
-    namespace jsonqt = muzaiten::jsonqt;
     using muzaiten::native::Json;
     if (const Json *v = muzaiten::native::findField(message, "v");
         v == nullptr || !v->is_number() || muzaiten::native::getInt(*v) != 1) {
-        fail(QStringLiteral("extension_protocol_error"));
+        fail("extension_protocol_error");
         return;
     }
-    const QString type = jsonqt::qstr(message, "type");
+    const std::string type = muzaiten::native::getString(message, "type");
     if (!m_ready) {
-        if (lineBytes > defaultLineLimit) { fail(QStringLiteral("extension_protocol_error")); return; }
-        const Json identity = jsonqt::fieldObject(message, "extension");
+        if (lineBytes > defaultLineLimit) { fail("extension_protocol_error"); return; }
+        const Json identity = muzaiten::native::getObjectOrEmpty(message, "extension");
         const Json *selectedPtr = muzaiten::native::findField(message, "protocol_version");
         const auto selectedInt = selectedPtr != nullptr ? muzaiten::native::getInt(*selectedPtr) : std::nullopt;
         const auto containsVersion = [](const Json &arr, int ver) {
@@ -1066,127 +1094,136 @@ void ExtensionProcess::receive(const muzaiten::native::Json &message, qsizetype 
                 return muzaiten::native::getInt(el) == ver;
             });
         };
-        if (type != QStringLiteral("hello") || !selectedInt.has_value()
+        if (type != "hello" || !selectedInt.has_value()
             || !containsVersion(ExtensionProtocol::versions, *selectedInt)
             || !containsVersion(m_manifest.protocolVersions, *selectedInt)
-            || jsonqt::qstr(identity, "id") != m_manifest.status.id
-            || jsonqt::qstr(identity, "version") != m_manifest.status.version) {
-            fail(QStringLiteral("protocol_mismatch")); return;
+            || muzaiten::native::getString(identity, "id") != m_manifest.status.id
+            || muzaiten::native::getString(identity, "version") != m_manifest.status.version) {
+            fail("protocol_mismatch"); return;
         }
         const Json *capsPtr = muzaiten::native::getArray(message, "capabilities");
-        if (capsPtr == nullptr) { fail(QStringLiteral("protocol_mismatch")); return; }
-        QStringList capabilities;
-        for (const auto &v : *capsPtr) capabilities.append(jsonqt::qstrVal(v));
+        if (capsPtr == nullptr) { fail("protocol_mismatch"); return; }
+        std::vector<std::string> capabilities;
+        capabilities.reserve(capsPtr->size());
+        for (const auto &v : *capsPtr) capabilities.push_back(muzaiten::native::getString(v).value_or(std::string{}));
         auto expected = m_manifest.status.granted;
-        capabilities.sort(); expected.sort();
-        if (capabilities != expected) { fail(QStringLiteral("protocol_mismatch")); return; }
+        std::ranges::sort(capabilities);
+        std::ranges::sort(expected);
+        if (capabilities != expected) { fail("protocol_mismatch"); return; }
         m_ready = true;
         dispatch();
         if (m_ready && becameReady) becameReady();
         return;
     }
-    if (type == QStringLiteral("reply")) {
-        qint64 id = 0;
-        if (!extensionPositiveInteger(jsonqt::fieldValue(message, "id"), id)) { fail(QStringLiteral("extension_protocol_error")); return; }
+    if (type == "reply") {
+        std::int64_t id = 0;
+        if (!extensionPositiveInteger(muzaiten::native::getValue(message, "id"), id)) { fail("extension_protocol_error"); return; }
         const Json *resultField = muzaiten::native::findField(message, "result");
         const Json *errorField = muzaiten::native::findField(message, "error");
         if ((resultField != nullptr) == (errorField != nullptr)
             || (resultField != nullptr && !resultField->is_object())
             || (errorField != nullptr
-                && (!errorField->is_object() || jsonqt::qstr(*errorField, "code").isEmpty()))) {
-            fail(QStringLiteral("extension_protocol_error")); return;
+                && (!errorField->is_object() || muzaiten::native::getString(*errorField, "code").empty()))) {
+            fail("extension_protocol_error"); return;
         }
         const Json value = (resultField != nullptr && resultField->is_object()) ? *resultField : Json::object();
         if (m_tombstones.contains(id) || m_cancelOutstanding.contains(id)) {
-            m_cancelOutstanding.remove(id);
-            m_speculativeWire.remove(id);
-            releaseAbandonedMedia(m_abandonedMedia.take(id), value);
+            m_cancelOutstanding.erase(id);
+            m_speculativeWire.erase(id);
+            Json abandonedParams = Json::object();
+            if (const auto abIt = m_abandonedMedia.find(id); abIt != m_abandonedMedia.end()) {
+                abandonedParams = std::move(abIt->second);
+                m_abandonedMedia.erase(abIt);
+            }
+            releaseAbandonedMedia(abandonedParams, value);
             return;
         }
-        const auto pending = m_pending.value(id);
-        if (!pending.sent) { fail(QStringLiteral("extension_protocol_error")); return; }
-        const bool isBulkMethod = pending.method == QStringLiteral("actions.invoke")
-            || pending.method == QStringLiteral("playlists.read");
+        const auto pendingIt = m_pending.find(id);
+        if (pendingIt == m_pending.end() || !pendingIt->second.sent) { fail("extension_protocol_error"); return; }
+        const std::string pendingMethod = pendingIt->second.method;
+        const std::int64_t pendingDeadline = pendingIt->second.deadline;
+        const Json pendingParams = pendingIt->second.params;
+        const bool isBulkMethod = pendingMethod == "actions.invoke" || pendingMethod == "playlists.read";
         if (lineBytes > defaultLineLimit && !isBulkMethod) {
-            fail(QStringLiteral("extension_protocol_error"));
+            fail("extension_protocol_error");
             return;
         }
-        if (now() >= pending.deadline) {
-            finish(id, Async::Status::Failed, value, QStringLiteral("timeout"));
+        if (now() >= pendingDeadline) {
+            finish(id, Async::Status::Failed, value, "timeout");
             return;
         }
         const bool success = resultField != nullptr;
-        const auto scope = ExtensionConnectionRef::read(pending.params);
+        const auto scope = ExtensionConnectionRef::read(pendingParams);
         if (success && scope && ExtensionConnectionRef::read(value) != scope) {
-            finish(id, Async::Status::Failed, value, QStringLiteral("stale_connection"));
+            finish(id, Async::Status::Failed, value, "stale_connection");
             return;
         }
         const Json wireError = (errorField != nullptr && errorField->is_object()) ? *errorField : Json::object();
-        const auto code = success ? QString() : requestError(pending.method, wireError, scope);
-        std::optional<qint64> retryAfter;
+        const auto code = success ? std::string() : requestError(pendingMethod, wireError, scope);
+        std::optional<std::int64_t> retryAfter;
         if (!success && wireError.contains("retry_after_ms")) {
-            qint64 delay = 0;
-            if (code == QStringLiteral("capacity_exhausted")) {
-                if (!extensionPositiveInteger(jsonqt::fieldValue(wireError, "retry_after_ms"), delay)
+            std::int64_t delay = 0;
+            if (code == "capacity_exhausted") {
+                if (!extensionPositiveInteger(muzaiten::native::getValue(wireError, "retry_after_ms"), delay)
                     || delay > 60000) {
-                    fail(QStringLiteral("extension_protocol_error"));
+                    fail("extension_protocol_error");
                     return;
                 }
                 retryAfter = delay;
-            } else if (extensionPositiveInteger(jsonqt::fieldValue(wireError, "retry_after_ms"), delay)) {
-                constexpr qint64 kMaxNonCapacityRetryAfterMs = 300000;
+            } else if (extensionPositiveInteger(muzaiten::native::getValue(wireError, "retry_after_ms"), delay)) {
+                constexpr std::int64_t kMaxNonCapacityRetryAfterMs = 300000;
                 retryAfter = std::min(delay, kMaxNonCapacityRetryAfterMs);
             }
         }
-        if (accountReply && (success || code == QStringLiteral("needs_sign_in") || code == QStringLiteral("auth_expired")))
-            accountReply(pending.method, scope, code);
+        if (accountReply && (success || code == "needs_sign_in" || code == "auth_expired"))
+            accountReply(pendingMethod, scope, code);
         finish(id, success ? Async::Status::Ok : Async::Status::Failed, value, code,
-               success ? QString() : publicReason(jsonqt::qstr(wireError, "reason")), retryAfter);
+               success ? std::string() : publicReason(muzaiten::native::getString(wireError, "reason")), retryAfter);
     } else if (lineBytes > defaultLineLimit) {
-        fail(QStringLiteral("extension_protocol_error"));
-    } else if (type == QStringLiteral("ack")) {
-        qint64 sequence = 0;
-        if (!extensionPositiveInteger(jsonqt::fieldValue(message, "seq"), sequence)) { fail(QStringLiteral("extension_protocol_error")); return; }
+        fail("extension_protocol_error");
+    } else if (type == "ack") {
+        std::int64_t sequence = 0;
+        if (!extensionPositiveInteger(muzaiten::native::getValue(message, "seq"), sequence)) { fail("extension_protocol_error"); return; }
         if (acknowledged) acknowledged(sequence);
-    } else if (type == QStringLiteral("request")) {
+    } else if (type == "request") {
         receiveRequest(message);
-    } else if (type == QStringLiteral("cancel")) {
-        qint64 id = 0;
-        if (!extensionPositiveInteger(jsonqt::fieldValue(message, "id"), id)
+    } else if (type == "cancel") {
+        std::int64_t id = 0;
+        if (!extensionPositiveInteger(muzaiten::native::getValue(message, "id"), id)
             || (!m_incoming.contains(id) && !m_incomingRetired.contains(id))) {
-            fail(QStringLiteral("extension_protocol_error")); return;
+            fail("extension_protocol_error"); return;
         }
-        finishIncoming(id, Json::object(), QStringLiteral("canceled"));
-    } else if (type == QStringLiteral("notify")) {
-        const auto name = jsonqt::qstr(message, "name");
+        finishIncoming(id, Json::object(), "canceled");
+    } else if (type == "notify") {
+        const auto name = muzaiten::native::getString(message, "name");
         const Json *data = muzaiten::native::getObject(message, "data");
         if (data == nullptr
-            || (name != QStringLiteral("status") && name != QStringLiteral("work.status")
-                && name != QStringLiteral("lease.invalidated"))) {
-            fail(QStringLiteral("extension_protocol_error")); return;
+            || (name != "status" && name != "work.status" && name != "lease.invalidated")) {
+            fail("extension_protocol_error"); return;
         }
-        if (name == QStringLiteral("status") && !data->contains("capability")) {
-            const auto state = jsonqt::qstr(*data, "state");
-            if (state != QStringLiteral("ready") && state != QStringLiteral("needs-attention") && state != QStringLiteral("unavailable")) {
-                fail(QStringLiteral("extension_protocol_error")); return;
+        if (name == "status" && !data->contains("capability")) {
+            const auto state = muzaiten::native::getString(*data, "state");
+            if (state != "ready" && state != "needs-attention" && state != "unavailable") {
+                fail("extension_protocol_error"); return;
             }
         }
         if (notified) notified(name, *data);
-    } else if (type == QStringLiteral("log")) {
-        const qint64 t = now();
+    } else if (type == "log") {
+        const std::int64_t t = now();
         if (m_logWindowStart == 0 || t - m_logWindowStart >= 1000) {
             m_logWindowStart = t;
             m_logFrameCount = 0;
         }
         if (++m_logFrameCount > maxLogFramesPerSecond) {
-            fail(QStringLiteral("extension_protocol_error"));
+            fail("extension_protocol_error");
             return;
         }
     } else {
-        fail(QStringLiteral("extension_protocol_error"));
+        fail("extension_protocol_error");
     }
 }
-bool ExtensionProcess::sendEvent(qint64 sequence, const muzaiten::native::Json &data)
+
+bool ExtensionProcess::sendEvent(std::int64_t sequence, const muzaiten::native::Json &data)
 {
     return m_ready && send(muzaiten::native::Json{
         {"v", 1},
@@ -1196,7 +1233,8 @@ bool ExtensionProcess::sendEvent(qint64 sequence, const muzaiten::native::Json &
         {"data", data.is_object() ? data : muzaiten::native::Json::object()},
     });
 }
-void ExtensionProcess::fail(const QString &code)
+
+void ExtensionProcess::fail(const std::string &code)
 {
     if (m_failureReported) return;
     diagnostic(code);
@@ -1205,13 +1243,14 @@ void ExtensionProcess::fail(const QString &code)
     m_timer.stop();
     clearIncoming();
     if (running()) killProcessGroup();
-    const auto ids = m_pending.keys();
+    const auto ids = mapKeys(m_pending);
     for (const auto id : ids) finish(id, Async::Status::Failed, muzaiten::native::Json::object(), code);
     if (stopped) stopped(code, true);
 }
-void ExtensionProcess::diagnostic(const QString &code)
+
+void ExtensionProcess::diagnostic(const std::string &code)
 {
-    const auto logPath = std::filesystem::path(m_cache.toStdString()) / "host.log";
+    const auto logPath = std::filesystem::path(m_cache) / "host.log";
     std::string bytes;
     if (const int rfd = ::open(logPath.c_str(), O_RDONLY | O_CLOEXEC); rfd >= 0) {
         struct stat st{};
@@ -1229,7 +1268,7 @@ void ExtensionProcess::diagnostic(const QString &code)
         }
         ::close(rfd);
     }
-    bytes += std::to_string(wallNowMs()) + ' ' + code.toStdString() + '\n';
+    bytes += std::to_string(wallNowMs()) + ' ' + code + '\n';
     if (bytes.size() > 64 * 1024) {
         bytes.erase(0, bytes.size() - 64 * 1024);
     }
@@ -1246,13 +1285,14 @@ void ExtensionProcess::diagnostic(const QString &code)
         ::close(wfd);
     }
 }
+
 void ExtensionProcess::stop()
 {
     m_stopping = true;
     m_ready = false;
     m_timer.stop();
     clearIncoming();
-    const auto ids = m_pending.keys();
-    for (const auto id : ids) finish(id, Async::Status::Canceled, muzaiten::native::Json::object(), QStringLiteral("canceled"));
+    const auto ids = mapKeys(m_pending);
+    for (const auto id : ids) finish(id, Async::Status::Canceled, muzaiten::native::Json::object(), "canceled");
     if (running()) killProcessGroup();
 }

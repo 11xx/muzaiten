@@ -3,16 +3,19 @@
 #include "core/RuntimeIdentity.h"
 #include "extensions/ServiceRouting.h"
 #include "runtime/PlayerSnapshot.h"
-#include <QByteArray>
+
+#include <cstdint>
 #include <optional>
+#include <string>
+#include <vector>
 
 struct CommandEnvelope {
-    QString actorId;
-    QString storeGeneration;
-    quint64 incarnation = 0;
-    quint64 commandId = 0;
-    QByteArray payloadHash{};
-    std::optional<qint64> notAfterMs{};
+    std::string actorId;
+    std::string storeGeneration;
+    std::uint64_t incarnation = 0;
+    std::uint64_t commandId = 0;
+    std::string payloadHash{};
+    std::optional<std::int64_t> notAfterMs{};
     std::optional<muzaiten::ClientAccessTier> accessTier{};
 };
 
@@ -37,21 +40,21 @@ struct CoreCommand {
     enum class MoveTargetKind { Index, AfterOccurrence, BeforeStart };
     Kind kind = Kind::Play;
     CommandEnvelope envelope{};
-    QString storeGeneration{};
+    std::string storeGeneration{};
     RowRef row{};
-    QVector<RowRef> rows{};
+    std::vector<RowRef> rows{};
     MoveTargetKind moveTargetKind = MoveTargetKind::Index;
-    QString afterOccurrenceId{};
-    QString afterOccurrenceGeneration{};
-    QString expectedPlayInstanceId{};
-    QString expectedPlayInstanceGeneration{};
+    std::string afterOccurrenceId{};
+    std::string afterOccurrenceGeneration{};
+    std::string expectedPlayInstanceId{};
+    std::string expectedPlayInstanceGeneration{};
     bool globalTransport = false;
-    QVector<Track> tracks{};
-    QStringList paths{};
-    QString text{};
-    QString subject{};
+    std::vector<Track> tracks{};
+    std::vector<std::string> paths{};
+    std::string text{};
+    std::string subject{};
     std::optional<ExtensionTrackOwnerKey> ownerKey{};
-    qint64 number = 0;
+    std::int64_t number = 0;
     int destination = -1;
     int index = -1;
     int boundary = -1;
@@ -75,18 +78,18 @@ struct CommandReply {
     Async::Status status = Async::Status::Failed;
     Async::Error error{};
     bool deduplicated = false;
-    quint64 incarnation = 0;
-    QString actorId{};
+    std::uint64_t incarnation = 0;
+    std::string actorId{};
 };
 
 struct CommandAdmission {
     enum class Status { Admitted, Refused };
     Status status = Status::Refused;
     Async::RequestId request = 0;
-    quint64 commandId = 0;
+    std::uint64_t commandId = 0;
     Async::Revision atEpoch = 0;
-    quint64 incarnation = 0;
-    QString actorId{};
+    std::uint64_t incarnation = 0;
+    std::string actorId{};
     muzaiten::PlayInstanceId playInstanceId{};
     Async::Error error{};
     bool deduplicated = false;
@@ -103,14 +106,14 @@ struct CommandMilestone {
         Failed,
     };
     Async::RequestId request = 0;
-    quint64 commandId = 0;
-    QString actorId{};
+    std::uint64_t commandId = 0;
+    std::string actorId{};
     Stage stage = Stage::Executed;
     Async::Revision effectWatermark = 0;
     Async::Revision queueRevision = 0;
     muzaiten::PlayInstanceId playInstanceId{};
     muzaiten::PlayInstanceId supersededByPlayInstanceId{};
-    quint64 supersededByCommandId = 0;
-    QString reportingSessionId{};
+    std::uint64_t supersededByCommandId = 0;
+    std::string reportingSessionId{};
     Async::Error error{};
 };

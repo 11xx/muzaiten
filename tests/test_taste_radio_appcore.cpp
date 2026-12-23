@@ -125,11 +125,11 @@ private slots:
             core.setRadioRefillThreshold(0);
             QVERIFY2(TasteProfiles::importProfile(nameStd, source, false, false, &error), error.c_str());
             QVERIFY(!core.player()->radioActive());
-            QVERIFY(core.handleIpcCommand(QStringLiteral("start-taste-radio"), muzaiten::native::Json::object()).contains("error"));
-            QCOMPARE(muzaiten::jsonqt::qstr(core.handleIpcCommand(QStringLiteral("start-taste-radio"),
-                         muzaiten::native::Json{{"name", nameStd}}), "radio"), QStringLiteral("started"));
+            QVERIFY(core.handleIpcCommand("start-taste-radio", muzaiten::native::Json::object()).contains("error"));
+            QCOMPARE(muzaiten::native::getString(core.handleIpcCommand("start-taste-radio",
+                         muzaiten::native::Json{{"name", nameStd}}), "radio"), std::string("started"));
             QTRY_VERIFY_WITH_TIMEOUT(core.player()->radioActive() && !core.radioLoading(), 10000);
-            QCOMPARE(core.activeTasteSeedName(), name);
+            QCOMPARE(core.activeTasteSeedName(), nameStd);
             queue = core.player()->queue();
             QCOMPARE(queue.size(), std::size_t{2});
             saved = savedState(core);
@@ -141,11 +141,11 @@ private slots:
             QVERIFY(TasteProfiles::parse(std::string_view(seedBytes.constData(), static_cast<std::size_t>(seedBytes.size())), &canonical, &error));
             QCOMPARE(canonical.genres, (std::map<std::string, double>{{"rock'n'roll", 1.0}}));
             for (const Track &track : queue) {
-                QVERIFY(core.radioPickReason(QString::fromStdString(track.path)).contains(name));
+                QVERIFY(core.radioPickReason(track.path).contains(nameStd));
             }
             QVERIFY(writeBytes(m_root->filePath(QStringLiteral("saved-session.json")), QJsonDocument(saved).toJson()));
             QVERIFY(TasteProfiles::remove(nameStd, &error));
-            QCOMPARE(core.activeTasteSeedName(), name);
+            QCOMPARE(core.activeTasteSeedName(), nameStd);
         }
         {
             RuntimeFixture runtime([] { return new FakePlayback; });
@@ -154,7 +154,7 @@ private slots:
             core.player()->resetQueue(queue, 0);
             core.maybeRestoreRadioSession();
             QTRY_VERIFY_WITH_TIMEOUT(core.player()->radioActive(), 10000);
-            QCOMPARE(core.activeTasteSeedName(), name);
+            QCOMPARE(core.activeTasteSeedName(), nameStd);
             const QByteArray expectedProfile = QJsonDocument(saved.value(QStringLiteral("tasteSeed"))
                 .toObject().value(QStringLiteral("profile")).toObject()).toJson();
             QCOMPARE(core.m_radioSession->tasteProfileBytes(),
@@ -163,7 +163,7 @@ private slots:
                 return core.database()->trackForPath(path);
             });
             QCOMPARE(picks.size(), std::size_t{1});
-            QVERIFY(core.radioPickReason(QString::fromStdString(picks.front().path)).contains(name));
+            QVERIFY(core.radioPickReason(picks.front().path).contains(nameStd));
             core.recordRadioPicks(picks);
             QVERIFY(runtime.flushHistory());
             const auto history = core.listenHistory()->radioPickEvents();
@@ -175,9 +175,9 @@ private slots:
             }
             core.stopRadio();
             QVERIFY(!core.player()->radioActive());
-            QVERIFY(core.activeTasteSeedName().isEmpty());
+            QVERIFY(core.activeTasteSeedName().empty());
             QVERIFY(core.settings()->setting("radio.session.state").empty());
-            QCOMPARE(core.startTasteRadio(name), AppCore::TasteRadioStart::Unavailable);
+            QCOMPARE(core.startTasteRadio(nameStd), AppCore::TasteRadioStart::Unavailable);
             QVERIFY(runtime.flushHistory());
             QCOMPARE(core.listenHistory()->radioPickEvents().size(), history.size());
         }
@@ -247,25 +247,25 @@ private slots:
         const QString name = QStringLiteral("Near the bound");
         QVERIFY2(TasteProfiles::importProfile(name.toStdString(), seed, false, false, &error), error.c_str());
         const auto start = [&core, &name] {
-            return muzaiten::jsonqt::qstr(core.handleIpcCommand(QStringLiteral("start-taste-radio"),
-                muzaiten::native::Json{{"name", muzaiten::jsonqt::jstr(name)}}), "radio");
+            return muzaiten::native::getString(core.handleIpcCommand("start-taste-radio",
+                muzaiten::native::Json{{"name", name.toStdString()}}), "radio");
         };
         // Control: without the alias the same seed starts.
-        QCOMPARE(start(), QStringLiteral("started"));
+        QCOMPARE(start(), std::string("started"));
         QTRY_VERIFY_WITH_TIMEOUT(core.player()->radioActive(), 10000);
         core.stopRadio();
         QVERIFY(!core.player()->radioActive());
         const std::vector<Track> queue = core.player()->queue();
 
         QVERIFY(core.database()->setGenreAlias(dropped, "other"));
-        QCOMPARE(start(), QStringLiteral("taste-seed-too-large"));
+        QCOMPARE(start(), std::string("taste-seed-too-large"));
         QVERIFY(!core.player()->radioActive());
-        QVERIFY(core.activeTasteSeedName().isEmpty());
+        QVERIFY(core.activeTasteSeedName().empty());
         QCOMPARE(core.player()->queue().size(), queue.size());
         QVERIFY(core.settings()->setting("radio.session.state").empty());
-        QCOMPARE(muzaiten::jsonqt::qstr(core.handleIpcCommand(QStringLiteral("start-taste-radio"),
+        QCOMPARE(muzaiten::native::getString(core.handleIpcCommand("start-taste-radio",
                                        muzaiten::native::Json{{"name", "Absent seed"}}), "radio"),
-                 QStringLiteral("unavailable-taste-seed"));
+                 std::string("unavailable-taste-seed"));
     }
 
     void malformedState_data()
@@ -306,7 +306,7 @@ private slots:
         AppCore &core = runtime.core();
         QTRY_VERIFY_WITH_TIMEOUT(core.settings()->setting("radio.session.state").empty(), 10000);
         QVERIFY(!core.player()->radioActive());
-        QVERIFY(core.activeTasteSeedName().isEmpty());
+        QVERIFY(core.activeTasteSeedName().empty());
     }
 private:
     std::unique_ptr<QTemporaryDir> m_root;

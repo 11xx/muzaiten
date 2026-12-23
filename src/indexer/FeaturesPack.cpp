@@ -9,17 +9,18 @@
 #include "native/SqliteDb.h"
 #include "native/Utf8.h"
 
-#include <QSet>
-
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <format>
 #include <set>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
 #include <vector>
 
 #include <fcntl.h>
@@ -37,18 +38,14 @@ constexpr std::array<const char *, 9> kScalarKeys{{
     "onset_rate_hz", "energy",
 }};
 
-std::string toStdString(const QString &s)
+std::string takeFirst(std::vector<std::string> &v)
 {
-    const QByteArray utf8 = s.toUtf8();
-    return std::string(utf8.constData(), static_cast<std::size_t>(utf8.size()));
+    std::string out = std::move(v.front());
+    v.erase(v.begin());
+    return out;
 }
 
-QString toQString(std::string_view sv)
-{
-    return QString::fromUtf8(sv.data(), static_cast<qsizetype>(sv.size()));
-}
-
-[[noreturn]] void fail(int code, const QString &message)
+[[noreturn]] void fail(int code, const std::string &message)
 {
     throw FeaturesPack::Error(code, message);
 }
@@ -57,12 +54,12 @@ void exactKeys(const Json &object, const std::set<std::string> &keys)
 {
     for (auto it = object.begin(); it != object.end(); ++it) {
         if (!keys.contains(it.key())) {
-            fail(2, QStringLiteral("Unknown pack key: %1.").arg(toQString(it.key())));
+            fail(2, std::format("Unknown pack key: {}.", it.key()));
         }
     }
     for (const std::string &key : keys) {
         if (!object.contains(key)) {
-            fail(2, QStringLiteral("Missing pack key: %1.").arg(toQString(key)));
+            fail(2, std::format("Missing pack key: {}.", key));
         }
     }
 }
@@ -95,7 +92,7 @@ void uniqueKeys(std::string_view bytes)
                     ? parsedKey->get<std::string>()
                     : std::string{};
                 if (objects.back().contains(key)) {
-                    fail(2, QStringLiteral("Duplicate pack key: %1.").arg(toQString(key)));
+                    fail(2, std::format("Duplicate pack key: {}.", key));
                 }
                 objects.back().insert(key);
             }
@@ -105,15 +102,15 @@ void uniqueKeys(std::string_view bytes)
 
 Json parseObject(std::string_view line)
 {
-    if (static_cast<qint64>(line.size()) > FeaturesPack::MaximumLineBytes) {
-        fail(2, QStringLiteral("Pack line exceeds 16 KiB."));
+    if (static_cast<std::int64_t>(line.size()) > FeaturesPack::MaximumLineBytes) {
+        fail(2, "Pack line exceeds 16 KiB.");
     }
     if (!muzaiten::native::isValidUtf8(line)) {
-        fail(2, QStringLiteral("Each pack line must be a complete UTF-8 JSON object."));
+        fail(2, "Each pack line must be a complete UTF-8 JSON object.");
     }
     auto document = muzaiten::native::parseJson(line, static_cast<std::size_t>(FeaturesPack::MaximumLineBytes));
     if (!document || !document->is_object()) {
-        fail(2, QStringLiteral("Each pack line must be a complete UTF-8 JSON object."));
+        fail(2, "Each pack line must be a complete UTF-8 JSON object.");
     }
     uniqueKeys(line);
     return std::move(*document);
@@ -135,16 +132,16 @@ bool validHash(std::string_view hash)
 void validateToken(const Json &value)
 {
     if (!value.is_string()) {
-        fail(2, QStringLiteral("Extractor and version must be 1 to 128 ASCII token characters."));
+        fail(2, "Extractor and version must be 1 to 128 ASCII token characters.");
     }
     const std::string &token = value.get_ref<const std::string &>();
     if (token.empty() || token.size() > 128) {
-        fail(2, QStringLiteral("Extractor and version must be 1 to 128 ASCII token characters."));
+        fail(2, "Extractor and version must be 1 to 128 ASCII token characters.");
     }
     for (char ch : token) {
         if (!(ch >= 'a' && ch <= 'z') && !(ch >= 'A' && ch <= 'Z')
             && !(ch >= '0' && ch <= '9') && ch != '-' && ch != '_' && ch != '.') {
-            fail(2, QStringLiteral("Invalid extractor or version token."));
+            fail(2, "Invalid extractor or version token.");
         }
     }
 }
@@ -169,39 +166,38 @@ void validateRecord(const Json &record)
     exactKeys(record, {"decode_hash", "extractor", "version", "scalars"});
     const Json &hashVal = record.at("decode_hash");
     if (!hashVal.is_string() || !validHash(hashVal.get_ref<const std::string &>())) {
-        fail(2, QStringLiteral("decode_hash must be a lowercase SHA-256 hex string."));
+        fail(2, "decode_hash must be a lowercase SHA-256 hex string.");
     }
     validateToken(record.at("extractor"));
     validateToken(record.at("version"));
     const Json &scalars = record.at("scalars");
     if (!scalars.is_object()) {
-        fail(2, QStringLiteral("Pack scalars must be an object."));
+        fail(2, "Pack scalars must be an object.");
     }
     std::set<std::string> expectedScalars;
     for (const char *k : kScalarKeys) expectedScalars.insert(k);
     exactKeys(scalars, expectedScalars);
     for (const char *key : kScalarKeys) {
         if (!validScalar(key, scalars.at(key))) {
-            fail(2, QStringLiteral("Invalid scalar value: %1.").arg(toQString(key)));
+            fail(2, std::format("Invalid scalar value: {}.", key));
         }
     }
 }
 
-std::vector<Json> readPack(const QString &path)
+std::vector<Json> readPack(const std::string &path)
 {
-    const std::string fsPath = toStdString(path);
-    const int fd = ::open(fsPath.c_str(), O_RDONLY | O_CLOEXEC);
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
-        fail(4, QStringLiteral("Could not open feature pack."));
+        fail(4, "Could not open feature pack.");
     }
     struct stat st{};
     if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         ::close(fd);
-        fail(4, QStringLiteral("Could not open feature pack."));
+        fail(4, "Could not open feature pack.");
     }
     if (st.st_size > FeaturesPack::MaximumBytes) {
         ::close(fd);
-        fail(2, QStringLiteral("Feature pack exceeds 64 MiB."));
+        fail(2, "Feature pack exceeds 64 MiB.");
     }
     std::string bytes;
     if (st.st_size > 0) {
@@ -212,20 +208,20 @@ std::vector<Json> readPack(const QString &path)
         const ssize_t n = ::read(fd, buf, sizeof(buf));
         if (n > 0) {
             bytes.append(buf, static_cast<std::size_t>(n));
-            if (static_cast<qint64>(bytes.size()) > FeaturesPack::MaximumBytes) {
+            if (static_cast<std::int64_t>(bytes.size()) > FeaturesPack::MaximumBytes) {
                 ::close(fd);
-                fail(2, QStringLiteral("Pack must fit within 64 MiB and end with a newline."));
+                fail(2, "Pack must fit within 64 MiB and end with a newline.");
             }
             continue;
         }
         if (n == 0) break;
         if (errno == EINTR) continue;
         ::close(fd);
-        fail(4, QStringLiteral("Could not read feature pack."));
+        fail(4, "Could not read feature pack.");
     }
     ::close(fd);
     if (bytes.empty() || bytes.back() != '\n') {
-        fail(2, QStringLiteral("Pack must fit within 64 MiB and end with a newline."));
+        fail(2, "Pack must fit within 64 MiB and end with a newline.");
     }
     std::size_t offset = 0;
     const auto nextLine = [&]() {
@@ -239,38 +235,38 @@ std::vector<Json> readPack(const QString &path)
     const Json &verVal = header.at("version");
     if (muzaiten::native::getString(header, "format") != "muzaiten-features-pack"
         || !verVal.is_number() || verVal.get<double>() != 1.0) {
-        fail(2, QStringLiteral("Unsupported feature-pack format or version; expected muzaiten-features-pack v1."));
+        fail(2, "Unsupported feature-pack format or version; expected muzaiten-features-pack v1.");
     }
     const Json &countVal = header.at("records");
     const double number = countVal.is_number() ? countVal.get<double>() : -1.0;
     if (!countVal.is_number() || number < 0 || number > FeaturesPack::MaximumRecords || std::floor(number) != number) {
-        fail(2, QStringLiteral("Pack record count must be an integer from 0 to %1.").arg(FeaturesPack::MaximumRecords));
+        fail(2, std::format("Pack record count must be an integer from 0 to {}.", FeaturesPack::MaximumRecords));
     }
     std::vector<Json> records;
     std::set<std::string> hashes;
     while (offset < bytes.size()) {
         if (static_cast<int>(records.size()) >= FeaturesPack::MaximumRecords
             || static_cast<int>(records.size()) >= static_cast<int>(number)) {
-            fail(2, QStringLiteral("Pack has more records than declared or allowed."));
+            fail(2, "Pack has more records than declared or allowed.");
         }
         Json record = nextLine();
         validateRecord(record);
         const std::string &hash = record.at("decode_hash").get_ref<const std::string &>();
         if (!hashes.insert(hash).second) {
-            fail(2, QStringLiteral("Duplicate pack decode_hash."));
+            fail(2, "Duplicate pack decode_hash.");
         }
         records.push_back(std::move(record));
     }
     if (static_cast<int>(records.size()) != static_cast<int>(number)) {
-        fail(2, QStringLiteral("Pack record count does not match its header."));
+        fail(2, "Pack record count does not match its header.");
     }
     return records;
 }
 
 class Connection final {
 public:
-    explicit Connection(const QString &path)
-        : m_path(path)
+    explicit Connection(std::string path)
+        : m_path(std::move(path))
     {
     }
     ~Connection()
@@ -287,13 +283,13 @@ public:
         opts.foreignKeys = false;
         opts.synchronousNormal = false;
         opts.busyTimeoutMs = 5000;
-        auto opened = muzaiten::native::SqliteDb::open(std::filesystem::path(toStdString(m_path)), opts);
+        auto opened = muzaiten::native::SqliteDb::open(std::filesystem::path(m_path), opts);
         if (!opened) {
-            fail(4, QStringLiteral("Could not open feature store: %1").arg(toQString(opened.error())));
+            fail(4, std::format("Could not open feature store: {}", opened.error()));
         }
         db = std::move(*opened);
     }
-    QString m_path;
+    std::string m_path;
     muzaiten::native::SqliteDb db;
 };
 
@@ -301,7 +297,7 @@ muzaiten::native::SqliteStmt prepareOrFail(const muzaiten::native::SqliteDb &db,
 {
     auto stmt = db.prepare(sql);
     if (!stmt) {
-        fail(4, QStringLiteral("Feature pack SQL failed: %1").arg(toQString(stmt.error())));
+        fail(4, std::format("Feature pack SQL failed: {}", stmt.error()));
     }
     return std::move(*stmt);
 }
@@ -310,7 +306,7 @@ bool stepOrFail(muzaiten::native::SqliteStmt &stmt)
 {
     auto row = stmt.step();
     if (!row) {
-        fail(4, QStringLiteral("Feature pack SQL failed: %1").arg(toQString(row.error())));
+        fail(4, std::format("Feature pack SQL failed: {}", row.error()));
     }
     return *row;
 }
@@ -318,7 +314,7 @@ bool stepOrFail(muzaiten::native::SqliteStmt &stmt)
 void execOrFail(muzaiten::native::SqliteStmt &stmt)
 {
     if (auto res = stmt.exec(); !res) {
-        fail(4, QStringLiteral("Feature pack SQL failed: %1").arg(toQString(res.error())));
+        fail(4, std::format("Feature pack SQL failed: {}", res.error()));
     }
 }
 
@@ -326,7 +322,7 @@ void execOrFail(muzaiten::native::SqliteStmt &stmt)
 // successful path. `record` is that file's own per-file analysis, so its scalars
 // always describe the audio behind `hash`, whichever file filled the group row.
 struct Group {
-    qint64 id;
+    std::int64_t id;
     std::string hash;
     bool currentFeatures;
     bool hasAnalysis;
@@ -338,7 +334,7 @@ std::vector<Group> loadGroups(const muzaiten::native::SqliteDb &db)
 {
     auto schema = prepareOrFail(db, "SELECT value FROM meta WHERE key = 'schema_version'");
     if (!stepOrFail(schema) || schema.columnText(0) != "5") {
-        fail(2, QStringLiteral("Feature packs require schema 5; run refresh with this binary first."));
+        fail(2, "Feature packs require schema 5; run refresh with this binary first.");
     }
     std::string ffCols;
     for (std::size_t i = 0; i < kScalarKeys.size(); ++i) {
@@ -366,9 +362,10 @@ std::vector<Group> loadGroups(const muzaiten::native::SqliteDb &db)
             const int col = static_cast<int>(i) + 6;
             Json scalar = nullptr;
             if (!query.columnIsNull(col)) {
-                bool ok = false;
-                const double number = toQString(SqlUtil::columnString(query, col)).toDouble(&ok);
-                if (ok && std::isfinite(number)) {
+                const std::string raw = SqlUtil::columnString(query, col);
+                double number = 0.0;
+                const auto [ptr, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), number);
+                if (ec == std::errc{} && ptr == raw.data() + raw.size() && std::isfinite(number)) {
                     scalar = number;
                 } else {
                     valid = false;
@@ -400,18 +397,18 @@ bool compatible(const Json &record)
         && muzaiten::native::getString(record, "version") == std::string_view(Dsp::kDspVersion);
 }
 
-void writePack(const QString &path, const std::vector<Json> &records, bool replace, bool dryRun)
+void writePack(const std::string &path, const std::vector<Json> &records, bool replace, bool dryRun)
 {
     if (static_cast<int>(records.size()) > FeaturesPack::MaximumRecords) {
-        fail(2, QStringLiteral("Feature pack would exceed its size limits; nothing was written."));
+        fail(2, "Feature pack would exceed its size limits; nothing was written.");
     }
     std::error_code ec;
-    const auto st = std::filesystem::symlink_status(std::filesystem::path(toStdString(path)), ec);
+    const auto st = std::filesystem::symlink_status(std::filesystem::path(path), ec);
     const bool isSymLink = !ec && std::filesystem::is_symlink(st);
     const bool exists = !ec && std::filesystem::exists(st);
     const bool isFile = !ec && std::filesystem::is_regular_file(st);
     if (isSymLink || (exists && (!replace || !isFile))) {
-        fail(2, QStringLiteral("Export needs a regular file destination and --replace to overwrite it."));
+        fail(2, "Export needs a regular file destination and --replace to overwrite it.");
     }
     std::string bytes = muzaiten::native::dumpJson(Json{
         {"format", "muzaiten-features-pack"},
@@ -421,31 +418,31 @@ void writePack(const QString &path, const std::vector<Json> &records, bool repla
     for (const Json &record : records) {
         validateRecord(record);
         const std::string line = muzaiten::native::dumpJson(record) + '\n';
-        if (static_cast<qint64>(line.size()) - 1 > FeaturesPack::MaximumLineBytes
-            || static_cast<qint64>(bytes.size() + line.size()) > FeaturesPack::MaximumBytes) {
-            fail(2, QStringLiteral("Feature pack would exceed its size limits; nothing was written."));
+        if (static_cast<std::int64_t>(line.size()) - 1 > FeaturesPack::MaximumLineBytes
+            || static_cast<std::int64_t>(bytes.size() + line.size()) > FeaturesPack::MaximumBytes) {
+            fail(2, "Feature pack would exceed its size limits; nothing was written.");
         }
         bytes += line;
     }
     if (!dryRun) {
         const FilePublish::Outcome outcome = FilePublish::publish(
-            toStdString(path),
+            path,
             std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size()),
             replace);
         if (outcome == FilePublish::Outcome::Exists) {
-            fail(2, QStringLiteral("Export needs a regular file destination and --replace to overwrite it."));
+            fail(2, "Export needs a regular file destination and --replace to overwrite it.");
         }
         if (outcome == FilePublish::Outcome::Failed) {
-            fail(4, QStringLiteral("Could not atomically write feature pack."));
+            fail(4, "Could not atomically write feature pack.");
         }
     }
 }
 
-void adopt(muzaiten::native::SqliteDb &db, const std::vector<std::pair<qint64, Json>> &rows)
+void adopt(muzaiten::native::SqliteDb &db, const std::vector<std::pair<std::int64_t, Json>> &rows)
 {
     auto tx = muzaiten::native::SqliteTransaction::begin(db, muzaiten::native::SqliteTransaction::Mode::Deferred);
     if (!tx) {
-        fail(4, QStringLiteral("Could not begin feature pack import."));
+        fail(4, "Could not begin feature pack import.");
     }
     std::string cols;
     std::string updates;
@@ -499,7 +496,7 @@ void adopt(muzaiten::native::SqliteDb &db, const std::vector<std::pair<qint64, J
     }
     source.reset();
     if (!tx->commit()) {
-        fail(4, QStringLiteral("Could not commit feature pack import."));
+        fail(4, "Could not commit feature pack import.");
     }
 }
 
@@ -516,65 +513,65 @@ void writeStdoutLine(std::string_view line)
 
 namespace FeaturesPack {
 
-Error::Error(int code, const QString &message) : std::runtime_error(message.toStdString()), m_code(code) {}
+Error::Error(int code, const std::string &message) : std::runtime_error(message), m_code(code) {}
 
-QString contentsDescription()
+std::string contentsDescription()
 {
-    return QStringLiteral("Lists a content hash for every exported recording in this library; "
-                          "anyone with the same audio can tell you have it. "
-                          "No taste, history, paths, filenames, ratings, timestamps or embeddings.");
+    return "Lists a content hash for every exported recording in this library; "
+           "anyone with the same audio can tell you have it. "
+           "No taste, history, paths, filenames, ratings, timestamps or embeddings.";
 }
 
-muzaiten::native::Json run(QStringList arguments)
+muzaiten::native::Json run(std::vector<std::string> arguments)
 {
     if (arguments.size() < 2) {
-        fail(2, QStringLiteral("pack requires export|import FILE [--features PATH] [--dry-run] [--replace] [--json]."));
+        fail(2, "pack requires export|import FILE [--features PATH] [--dry-run] [--replace] [--json].");
     }
-    const QString operation = arguments.takeFirst();
-    if (operation != QLatin1String("export") && operation != QLatin1String("import")) {
-        fail(2, QStringLiteral("pack requires export or import."));
+    const std::string operation = takeFirst(arguments);
+    if (operation != "export" && operation != "import") {
+        fail(2, "pack requires export or import.");
     }
-    const QString path = arguments.takeFirst();
-    if (path.isEmpty() || path.startsWith(u'-')) {
-        fail(2, QStringLiteral("pack requires a local file path."));
+    const std::string path = takeFirst(arguments);
+    if (path.empty() || path.starts_with('-')) {
+        fail(2, "pack requires a local file path.");
     }
-    QString featuresPath;
+    std::string featuresPath;
     bool dryRun = false;
     bool replace = false;
     bool json = false;
-    for (qsizetype i = 0; i < arguments.size(); ++i) {
-        const QString option = arguments.at(i);
-        if (option == QLatin1String("--features") && i + 1 < arguments.size()) {
-            featuresPath = arguments.at(++i);
-            if (featuresPath.isEmpty() || featuresPath.startsWith(u'-')) {
-                fail(2, QStringLiteral("pack --features needs a path."));
+    for (std::size_t i = 0; i < arguments.size(); ++i) {
+        const std::string &option = arguments[i];
+        if (option == "--features" && i + 1 < arguments.size()) {
+            featuresPath = arguments[++i];
+            if (featuresPath.empty() || featuresPath.starts_with('-')) {
+                fail(2, "pack --features needs a path.");
             }
-        } else if (option == QLatin1String("--dry-run")) {
+        } else if (option == "--dry-run") {
             dryRun = true;
-        } else if (option == QLatin1String("--replace")) {
+        } else if (option == "--replace") {
             replace = true;
-        } else if (option == QLatin1String("--json")) {
+        } else if (option == "--json") {
             json = true;
         } else {
-            fail(2, QStringLiteral("Unknown pack option: %1.").arg(option));
+            fail(2, std::format("Unknown pack option: {}.", option));
         }
     }
     const auto generation = StoreGeneration::process(
-        {toStdString(featuresPath)}, StoreGeneration::DomainSelection::Unavailable);
+        {featuresPath}, StoreGeneration::DomainSelection::Unavailable);
     // Validate all input before even opening the store. Rejections cannot migrate it.
-    const std::vector<Json> incoming = operation == QLatin1String("import") ? readPack(path) : std::vector<Json>{};
-    if (featuresPath.isEmpty()) {
-        featuresPath = QString::fromStdString(generation.features());
+    const std::vector<Json> incoming = operation == "import" ? readPack(path) : std::vector<Json>{};
+    if (featuresPath.empty()) {
+        featuresPath = generation.features();
     }
     std::error_code ec;
-    if (!std::filesystem::is_regular_file(std::filesystem::path(toStdString(featuresPath)), ec)) {
-        fail(4, QStringLiteral("Feature store is absent; run refresh first."));
+    if (!std::filesystem::is_regular_file(std::filesystem::path(featuresPath), ec)) {
+        fail(4, "Feature store is absent; run refresh first.");
     }
-    const std::string storeStr = FeatureStoreLock::identity(toStdString(featuresPath));
+    const std::string storeStr = FeatureStoreLock::identity(featuresPath);
     if (storeStr.empty()) {
-        fail(4, QStringLiteral("Feature store path cannot be resolved."));
+        fail(4, "Feature store path cannot be resolved.");
     }
-    const std::filesystem::path packFs(toStdString(path));
+    const std::filesystem::path packFs(path);
     const std::filesystem::path packParent = packFs.has_parent_path() && !packFs.parent_path().empty()
         ? packFs.parent_path()
         : std::filesystem::path(".");
@@ -588,15 +585,15 @@ muzaiten::native::Json run(QStringList arguments)
     const std::string packCanonical = (!fileEc && !canonPackFile.empty()) ? canonPackFile.string() : std::string{};
     for (const char *suffix : {"", ".lock", "-wal", "-shm", "-journal"}) {
         const std::string storeCandidate = storeStr + suffix;
-        if (operation == QLatin1String("export")
+        if (operation == "export"
             && (packPath == storeCandidate || (!packCanonical.empty() && packCanonical == storeCandidate))) {
-            fail(2, QStringLiteral("Export destination must not be the feature store or its sidecars."));
+            fail(2, "Export destination must not be the feature store or its sidecars.");
         }
     }
     // Taken on the canonical identity, so every spelling of the store shares one writer lock.
     FeatureStoreLock::FileLock lock(FeatureStoreLock::lockPath(storeStr));
     if (!lock.tryLock(0)) {
-        fail(5, QStringLiteral("Feature store is busy."));
+        fail(5, "Feature store is busy.");
     }
     Connection connection(featuresPath);
     connection.open(true);
@@ -604,10 +601,10 @@ muzaiten::native::Json run(QStringList arguments)
     Json report{
         {"format", "muzaiten-features-pack"},
         {"version", 1},
-        {"operation", toStdString(operation)},
+        {"operation", operation},
         {"dry_run", dryRun},
         {"replace", replace},
-        {"contents", toStdString(contentsDescription())},
+        {"contents", contentsDescription()},
     };
     int skipped = 0;
     int mismatched = 0;
@@ -616,9 +613,9 @@ muzaiten::native::Json run(QStringList arguments)
     int invalid = 0;
     int adopted = 0;
     if (!json) {
-        writeStdoutLine(toStdString(contentsDescription()));
+        writeStdoutLine(contentsDescription());
     }
-    if (operation == QLatin1String("export")) {
+    if (operation == "export") {
         std::vector<Json> records;
         std::set<std::string> hashes;
         for (const Group &group : groups) {
@@ -632,7 +629,7 @@ muzaiten::native::Json run(QStringList arguments)
                 continue;
             }
             if (!hashes.insert(group.hash).second) {
-                fail(4, QStringLiteral("Feature store has ambiguous representative hashes; run refresh first."));
+                fail(4, "Feature store has ambiguous representative hashes; run refresh first.");
             }
             records.push_back(group.record);
         }
@@ -645,8 +642,8 @@ muzaiten::native::Json run(QStringList arguments)
         for (const Group &group : groups) {
             byHash[group.hash].push_back(&group);
         }
-        std::vector<std::pair<qint64, Json>> rows;
-        std::set<qint64> matchingGroups;
+        std::vector<std::pair<std::int64_t, Json>> rows;
+        std::set<std::int64_t> matchingGroups;
         std::set<std::string> compatibleHashes;
         for (const Json &record : incoming) {
             if (!compatible(record)) {
@@ -703,18 +700,18 @@ muzaiten::native::Json run(QStringList arguments)
     if (json) {
         writeStdoutLine(reportJson);
     } else {
-        std::string line = toStdString(operation) + (dryRun ? " preview" : "")
+        std::string line = operation + (dryRun ? " preview" : "")
             + ": records=" + std::to_string(muzaiten::native::getInt64(report, "records", 0))
             + " adopted=" + std::to_string(adopted)
             + " skipped=" + std::to_string(skipped)
             + " mismatched=" + std::to_string(mismatched)
             + " incompatible=" + std::to_string(incompatible)
             + " existing=" + std::to_string(existing);
-        if (operation == QLatin1String("export")) {
+        if (operation == "export") {
             line += " invalid=" + std::to_string(invalid);
         }
         writeStdoutLine(line);
-        if (operation == QLatin1String("import")) {
+        if (operation == "import") {
             const std::string destLine = "Destination: groups=" + std::to_string(groups.size())
                 + " unmatched_groups=" + std::to_string(muzaiten::native::getInt64(report, "destination_unmatched_groups", 0))
                 + " files=" + std::to_string(muzaiten::native::getInt64(report, "destination_files", 0))

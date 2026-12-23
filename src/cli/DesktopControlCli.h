@@ -1,13 +1,14 @@
 #pragma once
 
-#include <QStringList>
-
 #include "native/Deadline.h"
+
+#include <string>
+#include <vector>
 
 namespace muzaiten::native {
 class UnixClientSocket;
 }
 
-QString connectToDesktopOwner(muzaiten::native::UnixClientSocket &socket, const QString &stateDir,
-                              const muzaiten::native::Deadline &deadline, bool wait);
-int runDesktopControlCli(const QString &command, QStringList arguments, bool json);
+std::string connectToDesktopOwner(muzaiten::native::UnixClientSocket &socket, const std::string &stateDir,
+                                  const muzaiten::native::Deadline &deadline, bool wait);
+int runDesktopControlCli(const std::string &command, std::vector<std::string> arguments, bool json);

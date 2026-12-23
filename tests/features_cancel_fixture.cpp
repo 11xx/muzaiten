@@ -14,8 +14,9 @@ void featuresTestCheckpoint(const char *point, int completed)
 {
     // Both checkpoints run on the sole live thread; a process stop signal
     // cannot be handled by another thread while this one waits.
-    const QByteArray checkpoint = QByteArray(point) + ':' + QByteArray::number(completed);
-    if (qgetenv("MUZAITEN_TEST_CHECKPOINT") != checkpoint) {
+    const std::string checkpoint = std::string(point) + ':' + std::to_string(completed);
+    const char *envCheckpoint = std::getenv("MUZAITEN_TEST_CHECKPOINT");
+    if (!envCheckpoint || checkpoint != envCheckpoint) {
         return;
     }
 
@@ -25,9 +26,9 @@ void featuresTestCheckpoint(const char *point, int completed)
     sigaddset(&stopSignals, SIGINT);
     sigset_t previous;
     if (sigprocmask(SIG_BLOCK, &stopSignals, &previous) != 0) {
-        fail(QStringLiteral("could not block checkpoint signals"));
+        fail("could not block checkpoint signals");
     }
-    std::fprintf(stderr, "checkpoint %s\n", checkpoint.constData());
+    std::fprintf(stderr, "checkpoint %s\n", checkpoint.c_str());
     std::fflush(stderr);
     // Atomic unmask-and-wait prevents a signal between the stop check and
     // suspension from leaving the child blocked. The parent bounds its wait.
@@ -35,7 +36,7 @@ void featuresTestCheckpoint(const char *point, int completed)
         sigsuspend(&previous);
     }
     if (sigprocmask(SIG_SETMASK, &previous, nullptr) != 0) {
-        fail(QStringLiteral("could not restore checkpoint signals"));
+        fail("could not restore checkpoint signals");
     }
 }
 

@@ -3,6 +3,9 @@
 #include "native/EventLoop.h"
 #include "native/Signal.h"
 #include "runtime/PlayerSnapshot.h"
+
+#include <cstdint>
+#include <string>
 #include <vector>
 
 class AppCore;
@@ -21,10 +24,10 @@ public:
     Async::Revision revision() const { return m_revision; }
     Async::Revision queueRevision() const;
     Async::Revision playlistDiffRevision() const { return m_playlistDiff.revision; }
-    quint64 playlistDiffComputeCount() const { return m_playlistDiffComputeCount; }
+    std::uint64_t playlistDiffComputeCount() const { return m_playlistDiffComputeCount; }
     int resolveOccurrenceRow(const RowRef &row) const;
     bool accepts(const RowRef &row) const;
-    bool accepts(const QVector<RowRef> &rows, Async::Revision revision) const;
+    bool accepts(const std::vector<RowRef> &rows, Async::Revision revision) const;
     void publish();
 
     muzaiten::native::Signal<PlayerSnapshot> snapshotChanged;
@@ -43,18 +46,18 @@ private:
     AppCore &m_core;
     Async::Revision m_revision = 0;
     Async::Revision m_contentRevision = 1;
-    quint64 m_queueResetSerial = 0;
-    quint64 m_currentTrackSerial = 1;
-    quint64 m_currentTrackUpdateSerial = 0;
-    quint64 m_currentIndexSerial = 1;
+    std::uint64_t m_queueResetSerial = 0;
+    std::uint64_t m_currentTrackSerial = 1;
+    std::uint64_t m_currentTrackUpdateSerial = 0;
+    std::uint64_t m_currentIndexSerial = 1;
     bool m_notifyScrobbler = true;
     bool m_userInitiated = false;
-    QString m_technicalInfo;
+    std::string m_technicalInfo;
     mutable DerivedValue<PlaylistDiffCounts> m_playlistDiff{};
     mutable bool m_playlistDiffDirty = true;
-    mutable QString m_lastDiffSourceKind;
-    mutable QString m_lastDiffPlayNextBoundaryOcc;
-    mutable quint64 m_playlistDiffComputeCount = 0;
+    mutable std::string m_lastDiffSourceKind;
+    mutable std::string m_lastDiffPlayNextBoundaryOcc;
+    mutable std::uint64_t m_playlistDiffComputeCount = 0;
     muzaiten::native::AliveGuard m_alive;
     std::vector<muzaiten::native::ScopedConnection> m_nativeConns;
 };

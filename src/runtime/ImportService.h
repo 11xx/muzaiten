@@ -5,24 +5,27 @@
 #include "core/Playlist.h"
 #include "native/EventLoop.h"
 #include "native/Signal.h"
-#include <QSet>
-#include <QStringList>
+
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
+#include <unordered_set>
+#include <vector>
 
 class MpdImportWorker;
 class PlaylistDropImportWorker;
 namespace muzaiten::domain { class DomainCoordinator; }
 
 struct MpdImportRequest {
-    QString configPath;
-    QString musicDirectory;
-    QString host = QStringLiteral("127.0.0.1");
-    quint16 port = 6600;
+    std::string configPath;
+    std::string musicDirectory;
+    std::string host = "127.0.0.1";
+    std::uint16_t port = 6600;
     int timeoutMs = 5000;
-    QString password;
+    std::string password;
 };
 
 class ImportService final {
@@ -40,19 +43,19 @@ public:
     bool dropRunning() const;
     bool idle() const;
     void importMpd(MpdImportRequest request);
-    void importDroppedFiles(QStringList paths);
-    void stopPlaylistImport(qint64 playlistId);
+    void importDroppedFiles(std::vector<std::string> paths);
+    void stopPlaylistImport(std::int64_t playlistId);
     void cancelMpd();
     void cancelDrops();
     void shutdown();
 
     muzaiten::native::Signal<int, int> mpdProgress;
-    muzaiten::native::Signal<int, QString, bool> mpdFinished;
-    muzaiten::native::Signal<QVector<Playlist>> playlistsCreated;
-    muzaiten::native::Signal<qint64, QVector<PlaylistItem>> playlistItemsAppended;
-    muzaiten::native::Signal<qint64> playlistFinished;
-    muzaiten::native::Signal<bool, const QString &> dropFinished;
-    muzaiten::native::Signal<QString, int> notice;
+    muzaiten::native::Signal<int, std::string, bool> mpdFinished;
+    muzaiten::native::Signal<std::vector<Playlist>> playlistsCreated;
+    muzaiten::native::Signal<std::int64_t, std::vector<PlaylistItem>> playlistItemsAppended;
+    muzaiten::native::Signal<std::int64_t> playlistFinished;
+    muzaiten::native::Signal<bool, const std::string &> dropFinished;
+    muzaiten::native::Signal<std::string, int> notice;
     muzaiten::native::Signal<> stopped;
 
 private:
@@ -72,9 +75,9 @@ private:
     struct DropRunner;
     std::shared_ptr<DropRunner> m_dropRunner;
     PlaylistDropImportWorker *m_dropWorker = nullptr;
-    QStringList m_pendingFiles;
-    QString m_dropError;
-    QSet<qint64> m_importing;
+    std::vector<std::string> m_pendingFiles;
+    std::string m_dropError;
+    std::unordered_set<std::int64_t> m_importing;
     bool m_dropBusy = false;
     bool m_dropRetiring = false;
     muzaiten::domain::DomainCoordinator *m_mpdOwner = nullptr;

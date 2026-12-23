@@ -10,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace muzaiten::native {
 
@@ -211,6 +212,112 @@ inline constexpr size_t kDefaultMaxJsonBytes = 32 * 1024 * 1024;
         return *field;
     }
     return Json::array();
+}
+
+[[nodiscard]] inline std::expected<Json, std::string> parseJsonObject(
+    std::string_view input,
+    size_t maxBytes = kDefaultMaxJsonBytes) noexcept
+{
+    auto parsed = parseJson(input, maxBytes);
+    if (!parsed.has_value()) {
+        return std::unexpected(std::move(parsed.error()));
+    }
+    if (!parsed->is_object()) {
+        return std::unexpected(std::string("JSON value is not an object"));
+    }
+    return std::move(*parsed);
+}
+
+[[nodiscard]] inline std::expected<Json, std::string> parseJsonArray(
+    std::string_view input,
+    size_t maxBytes = kDefaultMaxJsonBytes) noexcept
+{
+    auto parsed = parseJson(input, maxBytes);
+    if (!parsed.has_value()) {
+        return std::unexpected(std::move(parsed.error()));
+    }
+    if (!parsed->is_array()) {
+        return std::unexpected(std::string("JSON value is not an array"));
+    }
+    return std::move(*parsed);
+}
+
+[[nodiscard]] inline std::vector<std::string> getStringList(const Json &arr)
+{
+    std::vector<std::string> out;
+    if (!arr.is_array()) {
+        return out;
+    }
+    out.reserve(arr.size());
+    for (const auto &entry : arr) {
+        if (entry.is_string()) {
+            out.push_back(entry.get<std::string>());
+        }
+    }
+    return out;
+}
+
+[[nodiscard]] inline std::vector<std::string> getStringList(const Json &obj, std::string_view key)
+{
+    if (const Json *arr = getArray(obj, key); arr != nullptr) {
+        return getStringList(*arr);
+    }
+    return {};
+}
+
+[[nodiscard]] inline bool hasField(const Json &obj, std::string_view key) noexcept
+{
+    return findField(obj, key) != nullptr;
+}
+
+[[nodiscard]] inline std::vector<std::string> objectKeys(const Json &obj)
+{
+    std::vector<std::string> out;
+    if (!obj.is_object()) {
+        return out;
+    }
+    out.reserve(obj.size());
+    for (auto it = obj.begin(); it != obj.end(); ++it) {
+        out.push_back(it.key());
+    }
+    return out;
+}
+
+[[nodiscard]] inline std::string getStringOr(const Json &value, std::string_view fallback = {})
+{
+    if (value.is_string()) {
+        return value.get<std::string>();
+    }
+    return std::string(fallback);
+}
+
+[[nodiscard]] inline int getIntOr(const Json &value, int fallback = 0) noexcept
+{
+    return getInt(value).value_or(fallback);
+}
+
+[[nodiscard]] inline int64_t getInt64Or(const Json &value, int64_t fallback = 0) noexcept
+{
+    return getInt64(value).value_or(fallback);
+}
+
+[[nodiscard]] inline double getDoubleOr(const Json &value, double fallback = 0.0) noexcept
+{
+    return getDouble(value).value_or(fallback);
+}
+
+[[nodiscard]] inline bool getBoolOr(const Json &value, bool fallback = false) noexcept
+{
+    return getBool(value).value_or(fallback);
+}
+
+[[nodiscard]] inline Json toJsonStringArray(const std::vector<std::string> &values)
+{
+    Json arr = Json::array();
+    for (const std::string &v : values) {
+        arr.push_back(v);
+    }
+    return arr;
 }
 
 } // namespace muzaiten::native

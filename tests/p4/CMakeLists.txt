@@ -31,7 +31,6 @@ target_link_libraries(muzaiten_p4_harness PUBLIC
     Qt6::Test
     ${MUZAITEN_SQLITE_TARGET}
 )
-muzaiten_use_qt_pch(muzaiten_p4_harness)
 
 # Pure in-process core, identity, undo, preconditions & prepared-advance stability
 add_executable(test_p4_core_undo test_p4_core_undo.cpp)

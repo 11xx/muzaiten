@@ -135,9 +135,9 @@ bool awaitScan(RuntimeFixture &fixture, const QString &root)
     auto conn = fixture.client().scanFinished.connectScoped([&](const ScanOutcome &outcome) {
         if (outcome.background) return;
         finished = true;
-        succeeded = outcome.error.isEmpty() && !outcome.canceled;
+        succeeded = outcome.error.empty() && !outcome.canceled;
     });
-    fixture.core().scanService()->startScan(root);
+    fixture.core().scanService()->startScan(root.toStdString());
     if (!QTest::qWaitFor([&] { return finished; }, 20000) || !succeeded) return false;
     return QTest::qWaitFor([&] { return fixture.core().scanService()->idle(); }, 20000);
 }

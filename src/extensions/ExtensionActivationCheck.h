@@ -3,17 +3,19 @@
 #include "extensions/ExtensionManifest.h"
 #include "native/EventLoop.h"
 #include "native/Fs.h"
-#include <QByteArrayView>
-#include <QString>
+
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
+#include <string_view>
 
 struct ExtensionActivationCheckResult {
     enum class Outcome { Passed, Deferred, Failed, Canceled };
     Outcome outcome = Outcome::Failed;
-    QString reason;
-    QString rollbackReason;
-    QString playerRevision;
+    std::string reason;
+    std::string rollbackReason;
+    std::string playerRevision;
     int exitCode = -1;
 };
 
@@ -28,9 +30,9 @@ public:
     ExtensionActivationCheckRunner &operator=(const ExtensionActivationCheckRunner &) = delete;
 
     static ExtensionActivationCheckResult parseOutput(int exitCode, ExitStatus exitStatus,
-                                                      QByteArrayView stdoutBytes);
+                                                      std::string_view stdoutBytes);
 
-    void start(const QString &executable, const ExtensionActivationCheck &check,
+    void start(const std::string &executable, const ExtensionActivationCheck &check,
                int timeoutOverrideMs, std::function<void(ExtensionActivationCheckResult)> done);
     void cancel();
     bool running() const { return m_running; }
@@ -44,11 +46,11 @@ private:
     muzaiten::native::EventLoop *m_loop = nullptr;
     muzaiten::native::AliveGuard m_alive;
     std::shared_ptr<RunState> m_runState;
-    quint64 m_runGeneration = 0;
+    std::uint64_t m_runGeneration = 0;
     muzaiten::native::NativeTimer m_timer;
     std::unique_ptr<muzaiten::native::ScopedTempDir> m_tempDir;
-    QByteArray m_stdout;
-    qint64 m_processGroupId = 0;
+    std::string m_stdout;
+    std::int64_t m_processGroupId = 0;
     bool m_running = false;
     bool m_timedOut = false;
     bool m_stdoutOverflow = false;

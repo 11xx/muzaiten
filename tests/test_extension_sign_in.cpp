@@ -1,4 +1,5 @@
 #include "RuntimeFixture.h"
+#include "TestJsonQt.h"
 #include "extensions/ExtensionAuth.h"
 #include "extensions/ExtensionHost.h"
 
@@ -53,8 +54,8 @@ public:
             if (!m_owner.isEmpty()) refresh();
         });
         if (host) {
-            m_signInConn = host->signInChanged.connectScoped(m_alive.token(), [this](const QString &id) {
-                if (!m_owner.isEmpty() && id == m_extension) refresh();
+            m_signInConn = host->signInChanged.connectScoped(m_alive.token(), [this](const std::string &id) {
+                if (!m_owner.isEmpty() && id == m_extension.toStdString()) refresh();
             });
         }
     }
@@ -73,7 +74,7 @@ public:
         m_owner = QUuid::createUuid().toString(QUuid::Id128);
         m_view = {};
         std::optional<bool> started;
-        m_client.queryValue(m_alive.token(), [id, ref, owner = m_owner](AppCore &core) {
+        m_client.queryValue(m_alive.token(), [id = id.toStdString(), ref, owner = m_owner.toStdString()](AppCore &core) {
             return core.extensionHost() && core.extensionHost()->beginSignIn(id, ref, owner);
         }, [this, owner = m_owner, &started](Async::Result<bool> result) {
             started = result.ok() && *result.value;
@@ -96,7 +97,7 @@ public:
         m_owner.clear();
         m_view = {};
         m_view.state = ExtensionSignIn::State::Cancelled;
-        m_client.post([id, owner](AppCore &core) {
+        m_client.post([id = id.toStdString(), owner = owner.toStdString()](AppCore &core) {
             if (auto *host = core.extensionHost()) host->cancelSignIn(id, owner);
         });
     }
@@ -104,10 +105,10 @@ public:
     void answer(const QString &value = {})
     {
         QVERIFY(hasPrompt());
-        const QString ticket = m_view.prompt->ticket;
-        const QString id = m_extension;
-        const QString owner = m_owner;
-        m_client.post([id, owner, ticket, value](AppCore &core) {
+        const std::string ticket = m_view.prompt->ticket;
+        const std::string id = m_extension.toStdString();
+        const std::string owner = m_owner.toStdString();
+        m_client.post([id, owner, ticket, value = value.toStdString()](AppCore &core) {
             if (auto *host = core.extensionHost()) host->answerSignIn(id, owner, ticket, value);
         });
     }
@@ -115,17 +116,17 @@ public:
     void launch()
     {
         QVERIFY(hasPrompt());
-        const QString ticket = m_view.prompt->ticket;
-        const QString id = m_extension;
-        const QString owner = m_owner;
+        const std::string ticket = m_view.prompt->ticket;
+        const std::string id = m_extension.toStdString();
+        const std::string owner = m_owner.toStdString();
         m_client.queryValue(m_alive.token(), [id, owner, ticket](AppCore &core) {
             auto *host = core.extensionHost();
             return host ? host->prepareSignInLaunch(id, owner, ticket) : std::shared_ptr<ExtensionSignIn::Launch>{};
         }, [this, id, owner, ticket](Async::Result<std::shared_ptr<ExtensionSignIn::Launch>> result) {
-            if (owner != m_owner) return;
+            if (owner != m_owner.toStdString()) return;
             const auto permit = result.ok() ? *result.value : std::shared_ptr<ExtensionSignIn::Launch>{};
             if (!permit) { refresh(); return; }
-            const QString url = permit->claim();
+            const QString url = QString::fromStdString(permit->claim());
             const bool opened = openSignInUrl(url);
             m_client.post([id, owner, ticket, opened](AppCore &core) {
                 if (auto *host = core.extensionHost()) host->signInLaunched(id, owner, ticket, opened);
@@ -138,7 +139,7 @@ public:
         if (m_owner.isEmpty()) return;
         if (m_querying) { m_dirty = true; return; }
         m_querying = true;
-        m_client.queryValue(m_alive.token(), [id = m_extension, owner = m_owner](AppCore &core) {
+        m_client.queryValue(m_alive.token(), [id = m_extension.toStdString(), owner = m_owner.toStdString()](AppCore &core) {
             return core.extensionHost() ? core.extensionHost()->signInView(id, owner) : ExtensionSignIn::View{};
         }, [this, owner = m_owner](Async::Result<ExtensionSignIn::View> result) {
             m_querying = false;
@@ -224,27 +225,29 @@ printf '%s\n' synthetic-url-sentinel >&2
         qputenv("MUZAITEN_STATE_ROOT", root.path().toUtf8());
         return runtime.start() && QTest::qWaitFor([this] {
             return muzaiten::jsonqt::boolField(
-                host()->handleIpc(u"extensions-status"_s, muzaiten::native::Json::object()), "storage_ready");
+                host()->handleIpc("extensions-status", muzaiten::native::Json::object()), "storage_ready");
         });
     }
     bool approveConnect(const QString &id, bool grant)
     {
-        return host()->setEnabled(id, true, false, grant ? QStringList{u"auth.interaction"_s} : QStringList{})
+        return host()->setEnabled(id.toStdString(), true, false,
+                grant ? std::vector<std::string>{"auth.interaction"} : std::vector<std::string>{})
             && muzaiten::jsonqt::boolField(
-                host()->handleIpc(u"extensions-connect"_s, muzaiten::native::Json{{"id", muzaiten::jsonqt::jstr(id)}}), "ok");
+                host()->handleIpc("extensions-connect", muzaiten::native::Json{{"id", id.toStdString()}}), "ok");
     }
     ExtensionStatus status(const QString &id = u"fixture.auth"_s)
     {
         const auto statuses = host()->extensions();
-        for (const auto &status : statuses) if (status.id == id) return status;
+        const auto target = id.toStdString();
+        for (const auto &status : statuses) if (status.id == target) return status;
         return {};
     }
     bool cleanDiagnostics()
     {
-        const auto status = host()->handleIpc(u"extensions-status"_s, muzaiten::native::Json::object());
+        const auto status = host()->handleIpc("extensions-status", muzaiten::native::Json::object());
         if (protectedValue(muzaiten::jsonqt::toJsonQString(status))) return false;
         for (const auto &extension : host()->extensions()) {
-            QFile diagnostic(root.filePath(u"cache/extensions/"_s + extension.id + u"/host.log"_s));
+            QFile diagnostic(root.filePath(u"cache/extensions/"_s + QString::fromStdString(extension.id) + u"/host.log"_s));
             if (diagnostic.open(QIODevice::ReadOnly) && protectedValue(QString::fromUtf8(diagnostic.readAll()))) return false;
         }
         return !leaked;
@@ -280,7 +283,9 @@ private slots:
         QVERIFY(fixture.add(id, u"confirm"_s));
         QVERIFY(fixture.start());
         QStringList notices;
-        auto noticeConn = fixture.runtime.host().notice.connectScoped([&](const QString &msg, int) { notices.push_back(msg); });
+        auto noticeConn = fixture.runtime.host().notice.connectScoped([&](const std::string &msg, int) {
+            notices.push_back(QString::fromStdString(msg));
+        });
         Track queued;
         queued.path = fixture.root.filePath(u"synthetic-track.flac"_s).toStdString();
         queued.title = "Queued before sign-in";
@@ -290,15 +295,15 @@ private slots:
         QTRY_VERIFY(fixture.checks().contains(u"capability_denied"_s));
         QVERIFY(!fixture.status(id).signInAvailable);
         QVERIFY(!muzaiten::jsonqt::boolField(
-            fixture.host()->handleIpc(u"extensions-sign-in"_s, muzaiten::native::Json{{"id", muzaiten::jsonqt::jstr(id)}}), "ok"));
+            fixture.host()->handleIpc("extensions-sign-in", muzaiten::native::Json{{"id", id.toStdString()}}), "ok"));
         QVERIFY(!fixture.checks().contains(u"begun"_s));
         QVERIFY(fixture.approveConnect(id, true));
         QTRY_VERIFY(fixture.checks().contains(u"interaction_unavailable"_s));
-        QTRY_VERIFY(fixture.status(id).signInAvailable && !fixture.status(id).connections.isEmpty());
+        QTRY_VERIFY(fixture.status(id).signInAvailable && !fixture.status(id).connections.empty());
 
         SignInDriver driver(fixture.runtime.client(), fixture.host());
         QVERIFY(!driver.hasPrompt());
-        QVERIFY(driver.begin(id, fixture.status(id).connections.first().ref));
+        QVERIFY(driver.begin(id, fixture.status(id).connections.front().ref));
         QTRY_VERIFY(driver.hasPrompt());
         QVERIFY(fixture.checks().contains(u"begun"_s));
         QVERIFY(fixture.checks().contains(u"foreign-flow"_s));
@@ -339,10 +344,10 @@ private slots:
         QVERIFY(fixture.add(id, mode));
         QVERIFY(fixture.start());
         QVERIFY(fixture.approveConnect(id, true));
-        QTRY_VERIFY(fixture.status(id).signInAvailable && !fixture.status(id).connections.isEmpty());
+        QTRY_VERIFY(fixture.status(id).signInAvailable && !fixture.status(id).connections.empty());
 
         SignInDriver driver(fixture.runtime.client(), fixture.host());
-        QVERIFY(driver.begin(id, fixture.status(id).connections.first().ref));
+        QVERIFY(driver.begin(id, fixture.status(id).connections.front().ref));
         QTRY_VERIFY(driver.hasPrompt());
 
         QString answerValue;
@@ -350,8 +355,8 @@ private slots:
         if (mode == u"choose"_s) {
             const auto *choices = std::get_if<ExtensionSignIn::Choose>(&driver.view().prompt->form);
             QVERIFY(choices != nullptr && choices->options.size() >= 2);
-            QCOMPARE(choices->options.at(0).label, u"<b>One</b>"_s);
-            answerValue = choices->options.at(1).id;
+            QCOMPARE(choices->options.at(0).label, std::string("<b>One</b>"));
+            answerValue = QString::fromStdString(choices->options.at(1).id);
         }
         if (mode == u"loopback"_s || mode == u"denied"_s) {
             QTRY_VERIFY(driver.hasPrompt() && std::holds_alternative<ExtensionSignIn::OpenUrl>(driver.view().prompt->form));
@@ -370,21 +375,21 @@ private slots:
         if (mode == u"masked-input"_s || mode == u"continued"_s) {
             QVERIFY(std::holds_alternative<ExtensionSignIn::MaskedInput>(driver.view().prompt->form));
             if (mode == u"masked-input"_s) {
-                QVERIFY(!ExtensionSignIn::validMaskedValue(QString(1025, u'x')));
-                QVERIFY(!ExtensionSignIn::validMaskedValue(QString(513, u'é')));
+                QVERIFY(!ExtensionSignIn::validMaskedValue(std::string(1025, 'x')));
+                QVERIFY(!ExtensionSignIn::validMaskedValue(QString(513, u'é').toStdString()));
                 auto value = u"synthetic-masked-sentinel👩\u200d💻"_s;
                 value += QString(1024 - value.toUtf8().size(), u'x');
-                QVERIFY(ExtensionSignIn::validMaskedValue(value));
+                QVERIFY(ExtensionSignIn::validMaskedValue(value.toStdString()));
                 answerValue = value;
             } else {
                 answerValue = u"synthetic-masked-sentinel"_s;
-                QVERIFY(ExtensionSignIn::validMaskedValue(answerValue));
+                QVERIFY(ExtensionSignIn::validMaskedValue(answerValue.toStdString()));
             }
         }
         if (mode == u"device-code"_s) {
             const auto *device = std::get_if<ExtensionSignIn::DeviceCode>(&driver.view().prompt->form);
             QVERIFY(device != nullptr);
-            QCOMPARE(device->code, u"synthetic-code-sentinel"_s);
+            QCOMPARE(device->code, std::string("synthetic-code-sentinel"));
         }
         QVERIFY(fixture.cleanDiagnostics());
         QVERIFY(fixture.launches().isEmpty());
@@ -413,11 +418,11 @@ private slots:
         QVERIFY(fixture.start());
         QVERIFY(fixture.approveConnect(first, true) && fixture.approveConnect(second, true));
         QTRY_VERIFY(fixture.status(first).signInAvailable && fixture.status(second).signInAvailable
-            && !fixture.status(first).connections.isEmpty() && !fixture.status(second).connections.isEmpty());
+            && !fixture.status(first).connections.empty() && !fixture.status(second).connections.empty());
 
         SignInDriver left(fixture.runtime.client(), fixture.host()), right(fixture.runtime.client(), fixture.host());
-        QVERIFY(left.begin(first, fixture.status(first).connections.first().ref));
-        QVERIFY(right.begin(second, fixture.status(second).connections.first().ref));
+        QVERIFY(left.begin(first, fixture.status(first).connections.front().ref));
+        QVERIFY(right.begin(second, fixture.status(second).connections.front().ref));
         QTRY_VERIFY(left.hasPrompt() && right.hasPrompt());
         left.cancel();
         right.answer();
@@ -452,8 +457,8 @@ private slots:
         QVERIFY(fixture.add(id, mode));
         QVERIFY(fixture.start());
         QVERIFY(fixture.approveConnect(id, true));
-        QTRY_VERIFY(fixture.status(id).signInAvailable && !fixture.status(id).connections.isEmpty());
-        const auto original = fixture.status().connections.first().ref;
+        QTRY_VERIFY(fixture.status(id).signInAvailable && !fixture.status(id).connections.empty());
+        const auto original = fixture.status().connections.front().ref;
         if (mode == u"open-url"_s) QVERIFY(QFile::remove(fixture.opener()));
 
         SignInDriver driver(fixture.runtime.client(), fixture.host());
@@ -475,20 +480,20 @@ private slots:
                 QTRY_VERIFY(driver.waitingForCallback());
             }
             if (mode == u"reopen"_s || mode == u"replace"_s || mode == u"exit"_s)
-                QVERIFY(muzaiten::jsonqt::boolField(fixture.host()->handleIpc(u"extensions-invoke"_s,
-                    muzaiten::native::Json{{"id", muzaiten::jsonqt::jstr(id)}, {"action", "change"}}), "ok"));
+                QVERIFY(muzaiten::jsonqt::boolField(fixture.host()->handleIpc("extensions-invoke",
+                    muzaiten::native::Json{{"id", id.toStdString()}, {"action", "change"}}), "ok"));
             if (mode == u"remove"_s) {
                 auto args = original.toJson();
-                args["id"] = muzaiten::jsonqt::jstr(id);
-                QVERIFY(muzaiten::jsonqt::boolField(fixture.host()->handleIpc(u"extensions-remove-connection"_s, args), "ok"));
+                args["id"] = id.toStdString();
+                QVERIFY(muzaiten::jsonqt::boolField(fixture.host()->handleIpc("extensions-remove-connection", args), "ok"));
             }
-            if (mode == u"disable"_s) QVERIFY(fixture.host()->setEnabled(id, false));
+            if (mode == u"disable"_s) QVERIFY(fixture.host()->setEnabled(id.toStdString(), false));
             if (mode == u"reapproval"_s) {
                 QVERIFY(fixture.add(id, u"choose"_s));
-                QVERIFY(!fixture.host()->setEnabled(id, true));
+                QVERIFY(!fixture.host()->setEnabled(id.toStdString(), true));
                 QVERIFY(driver.hasPrompt());
                 std::optional<bool> approved;
-                fixture.host()->approveUpdate(id, {}, [&](bool ok, QString) { approved = ok; });
+                fixture.host()->approveUpdate(id.toStdString(), {}, [&](bool ok, std::string) { approved = ok; });
                 QTRY_VERIFY(approved.has_value());
                 QVERIFY(*approved);
             }

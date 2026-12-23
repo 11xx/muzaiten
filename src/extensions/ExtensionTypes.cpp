@@ -1,22 +1,35 @@
 #include "extensions/ExtensionTypes.h"
-#include "runtime/JsonQt.h"
+#include "native/Crypto.h"
+#include "native/Utf8.h"
+
+#include <algorithm>
+#include <utility>
 
 namespace {
 using muzaiten::native::Json;
-namespace jsonqt = muzaiten::jsonqt;
 
-bool isLowerHexOfLength(QStringView s, qsizetype expectedLen) noexcept
+bool isLowerHexOfLength(std::string_view s, std::size_t expectedLen) noexcept
 {
     if (s.size() != expectedLen) return false;
-    for (const QChar c : s) {
-        const char16_t u = c.unicode();
-        if (!((u >= u'0' && u <= u'9') || (u >= u'a' && u <= u'f'))) return false;
+    for (const char c : s) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
     }
     return true;
 }
+
+bool hasControlChar(std::string_view text) noexcept
+{
+    std::size_t offset = 0;
+    char32_t cp = 0;
+    while (offset < text.size()) {
+        offset += muzaiten::native::decodeUtf8(text, offset, cp);
+        if (cp <= 0x1Fu || (cp >= 0x7Fu && cp <= 0x9Fu)) return true;
+    }
+    return false;
+}
 } // namespace
 
-bool extensionPositiveInteger(const Json &value, qint64 &out)
+bool extensionPositiveInteger(const Json &value, std::int64_t &out)
 {
     const auto parsed = muzaiten::native::getInt64(value);
     if (!parsed.has_value()) {
@@ -28,16 +41,16 @@ bool extensionPositiveInteger(const Json &value, qint64 &out)
 }
 Json ExtensionConnectionRef::toJson() const
 {
-    return {{"connection", jsonqt::jstr(id)}, {"generation", generation}};
+    return {{"connection", id}, {"generation", generation}};
 }
-QString ExtensionArtworkDescriptor::sha256Hex() const
+std::string ExtensionArtworkDescriptor::sha256Hex() const
 {
-    return (sha256 && sha256->size() == 32) ? QString::fromLatin1(sha256->toHex()) : QString{};
+    return (sha256 && sha256->size() == 32) ? muzaiten::native::toHex(*sha256) : std::string{};
 }
 Json ExtensionArtworkDescriptor::toJson() const
 {
-    Json obj{{"ref", jsonqt::jstr(ref)}};
-    if (const QString hex = sha256Hex(); !hex.isEmpty()) obj["sha256"] = jsonqt::jstr(hex);
+    Json obj{{"ref", ref}};
+    if (const std::string hex = sha256Hex(); !hex.empty()) obj["sha256"] = hex;
     if (width && *width > 0) obj["width"] = *width;
     if (height && *height > 0) obj["height"] = *height;
     if (provisional) obj["provisional"] = true;
@@ -48,22 +61,20 @@ std::optional<ExtensionArtworkDescriptor> ExtensionArtworkDescriptor::parse(cons
     if (!value.is_object()) return std::nullopt;
     const Json *refVal = muzaiten::native::findField(value, "ref");
     if (refVal == nullptr || !refVal->is_string()) return std::nullopt;
-    const QString ref = jsonqt::qstrVal(*refVal);
-    if (ref.isEmpty() || ref.toUtf8().size() > 512 || !ref.isValidUtf16()
-        || ref.contains(QChar::Null) || ref.contains(QStringLiteral("://"))) {
+    const std::string &ref = refVal->get_ref<const std::string &>();
+    if (ref.empty() || ref.size() > 512 || !muzaiten::native::isValidUtf8(ref)
+        || ref.find('\0') != std::string::npos || ref.find("://") != std::string::npos
+        || hasControlChar(ref)) {
         return std::nullopt;
-    }
-    for (const QChar c : ref) {
-        if (c.category() == QChar::Other_Control) return std::nullopt;
     }
     ExtensionArtworkDescriptor out;
     out.ref = ref;
     if (const Json *shaVal = muzaiten::native::findField(value, "sha256");
         shaVal != nullptr && !shaVal->is_null()) {
         if (!shaVal->is_string()) return std::nullopt;
-        const QString hex = jsonqt::qstrVal(*shaVal);
+        const std::string &hex = shaVal->get_ref<const std::string &>();
         if (!isLowerHexOfLength(hex, 64)) return std::nullopt;
-        out.sha256 = QByteArray::fromHex(hex.toLatin1());
+        out.sha256 = muzaiten::native::fromHex(hex);
     }
     const auto readDimension = [&](std::string_view key, std::optional<int> &target) -> bool {
         const Json *dimVal = muzaiten::native::findField(value, key);
@@ -89,24 +100,24 @@ std::optional<ExtensionArtworkDescriptor> ExtensionArtworkDescriptor::parse(cons
 }
 std::optional<ExtensionConnectionRef> ExtensionConnectionRef::read(const Json &object)
 {
-    const QString id = jsonqt::qstr(object, "connection");
-    qint64 generation = 0;
-    if (id == QLatin1String("@extension") || !isLowerHexOfLength(id, 32)
-        || !extensionPositiveInteger(jsonqt::fieldValue(object, "generation"), generation)) return {};
+    const std::string id = muzaiten::native::getString(object, "connection");
+    std::int64_t generation = 0;
+    if (id == "@extension" || !isLowerHexOfLength(id, 32)
+        || !extensionPositiveInteger(muzaiten::native::getValue(object, "generation"), generation)) return {};
     return ExtensionConnectionRef{id, generation};
 }
-QString extensionReadinessName(ExtensionReadiness::State state)
+std::string extensionReadinessName(ExtensionReadiness::State state)
 {
     using State = ExtensionReadiness::State;
     switch (state) {
-    case State::Ready: return QStringLiteral("ready");
-    case State::NeedsSignIn: return QStringLiteral("needs-sign-in");
-    case State::Degraded: return QStringLiteral("degraded");
-    case State::Unavailable: return QStringLiteral("unavailable");
+    case State::Ready: return "ready";
+    case State::NeedsSignIn: return "needs-sign-in";
+    case State::Degraded: return "degraded";
+    case State::Unavailable: return "unavailable";
     }
-    Q_UNREACHABLE();
+    std::unreachable();
 }
-std::optional<ExtensionReadiness::State> ExtensionReadiness::parseState(const QString &name)
+std::optional<ExtensionReadiness::State> ExtensionReadiness::parseState(std::string_view name)
 {
     using State = ExtensionReadiness::State;
     for (const auto state : {State::Ready, State::NeedsSignIn, State::Degraded, State::Unavailable})
@@ -114,21 +125,21 @@ std::optional<ExtensionReadiness::State> ExtensionReadiness::parseState(const QS
     return {};
 }
 
-QString extensionStateName(ExtensionStatus::State state)
+std::string extensionStateName(ExtensionStatus::State state)
 {
     switch (state) {
-    case ExtensionStatus::State::Disabled: return QStringLiteral("disabled");
-    case ExtensionStatus::State::NeedsApproval: return QStringLiteral("needs-approval");
-    case ExtensionStatus::State::NeedsUpdate: return QStringLiteral("needs-update");
-    case ExtensionStatus::State::Stopped: return QStringLiteral("stopped");
-    case ExtensionStatus::State::Starting: return QStringLiteral("starting");
-    case ExtensionStatus::State::Ready: return QStringLiteral("ready");
-    case ExtensionStatus::State::NeedsSignIn: return QStringLiteral("needs-sign-in");
-    case ExtensionStatus::State::NeedsAttention: return QStringLiteral("needs-attention");
-    case ExtensionStatus::State::Crashed: return QStringLiteral("crashed");
-    case ExtensionStatus::State::Refused: return QStringLiteral("refused");
+    case ExtensionStatus::State::Disabled: return "disabled";
+    case ExtensionStatus::State::NeedsApproval: return "needs-approval";
+    case ExtensionStatus::State::NeedsUpdate: return "needs-update";
+    case ExtensionStatus::State::Stopped: return "stopped";
+    case ExtensionStatus::State::Starting: return "starting";
+    case ExtensionStatus::State::Ready: return "ready";
+    case ExtensionStatus::State::NeedsSignIn: return "needs-sign-in";
+    case ExtensionStatus::State::NeedsAttention: return "needs-attention";
+    case ExtensionStatus::State::Crashed: return "crashed";
+    case ExtensionStatus::State::Refused: return "refused";
     }
-    return QStringLiteral("refused");
+    return "refused";
 }
 bool extensionCanInvokeActions(ExtensionStatus::State state)
 {
@@ -148,7 +159,7 @@ bool extensionCanInvokeActions(ExtensionStatus::State state)
     }
     return false;
 }
-std::optional<ExtensionServiceItem> ExtensionStatus::serviceItemFor(QStringView subjectKind) const
+std::optional<ExtensionServiceItem> ExtensionStatus::serviceItemFor(std::string_view subjectKind) const
 {
     for (const auto &entry : serviceItems) {
         if (entry.subjectKind == subjectKind) return entry;
@@ -162,7 +173,7 @@ std::optional<ExtensionServiceItem> ExtensionStatus::playableServiceItem() const
     int candidateCount = 0;
     for (const auto &entry : serviceItems) {
         if (entry.playable.value_or(false)) return entry;
-        if ((entry.subjectKind == QLatin1String("recording") || entry.subjectKind == QLatin1String("track"))
+        if ((entry.subjectKind == "recording" || entry.subjectKind == "track")
             && entry.playable != std::optional<bool>(false)) {
             soleCandidate = &entry;
             ++candidateCount;
@@ -184,13 +195,18 @@ Json ExtensionStreamingCapacity::toJson() const
 Json ExtensionStatus::compatibilityJson() const
 {
     if (state != State::NeedsUpdate) return Json::object();
-    return {{"reason", jsonqt::jstr(lastError)},
-            {"missing", jsonqt::toJsonStringArray(missingRequirements)}};
+    return {{"reason", lastError},
+            {"missing", muzaiten::native::toJsonStringArray(missingRequirements)}};
 }
 
-QString ExtensionStatus::compatibilityMessage() const
+std::string ExtensionStatus::compatibilityMessage() const
 {
-    return QStringLiteral("Needs an update (%1, %2)").arg(lastError, missingRequirements.join(QStringLiteral(", ")));
+    std::string joined;
+    for (std::size_t i = 0; i < missingRequirements.size(); ++i) {
+        if (i > 0) joined += ", ";
+        joined += missingRequirements[i];
+    }
+    return "Needs an update (" + lastError + ", " + joined + ")";
 }
 
 Json extensionStatusJson(const ExtensionStatus &status)
@@ -198,21 +214,21 @@ Json extensionStatusJson(const ExtensionStatus &status)
     Json actions = Json::array();
     for (const auto &a : status.actions) {
         Json actionObj{
-            {"id", jsonqt::jstr(a.id)},
-            {"label", jsonqt::jstr(a.label)},
-            {"placement", jsonqt::jstr(a.placement)},
-            {"input", jsonqt::jstr(a.input)},
+            {"id", a.id},
+            {"label", a.label},
+            {"placement", a.placement},
+            {"input", a.input},
         };
         if (a.catalogue.has_value()) {
             Json fields = Json::array();
             for (const auto &field : a.catalogue->fields) {
                 fields.push_back(Json{
-                    {"id", jsonqt::jstr(field.id)},
-                    {"label", jsonqt::jstr(field.label)},
+                    {"id", field.id},
+                    {"label", field.label},
                 });
             }
             actionObj["catalogue"] = Json{
-                {"outcome", jsonqt::jstr(a.catalogue->outcome)},
+                {"outcome", a.catalogue->outcome},
                 {"fields", std::move(fields)},
             };
         }
@@ -220,29 +236,29 @@ Json extensionStatusJson(const ExtensionStatus &status)
     }
     Json destinations = Json::array();
     for (const auto &d : status.destinations) {
-        destinations.push_back(Json{{"id", jsonqt::jstr(d.id)}, {"label", jsonqt::jstr(d.label)}});
+        destinations.push_back(Json{{"id", d.id}, {"label", d.label}});
     }
     Json serviceItems = Json::object();
     for (const auto &entry : status.serviceItems) {
-        Json itemObj{{"service", jsonqt::jstr(entry.service)}, {"item", jsonqt::jstr(entry.item)}};
+        Json itemObj{{"service", entry.service}, {"item", entry.item}};
         if (entry.playable.has_value()) itemObj["playable"] = *entry.playable;
-        serviceItems[jsonqt::jstr(entry.subjectKind)] = std::move(itemObj);
+        serviceItems[entry.subjectKind] = std::move(itemObj);
     }
     Json readiness = Json::array();
     Json connections = Json::array();
     for (const auto &value : status.readiness) {
         Json row = value.connection ? value.connection->toJson() : Json::object();
-        row["capability"] = jsonqt::jstr(value.capability);
-        row["state"] = jsonqt::jstr(extensionReadinessName(value.state));
-        if (!value.reason.isEmpty()) row["reason"] = jsonqt::jstr(value.reason);
+        row["capability"] = value.capability;
+        row["state"] = extensionReadinessName(value.state);
+        if (!value.reason.empty()) row["reason"] = value.reason;
         readiness.push_back(std::move(row));
     }
     for (const auto &value : status.connections) {
         Json row = value.ref.toJson();
         row["connected"] = value.connected;
         row["retired"] = value.retired;
-        if (!value.accountLabel.isEmpty()) row["account_label"] = jsonqt::jstr(value.accountLabel);
-        if (!value.accountHandle.isEmpty()) row["account_handle"] = jsonqt::jstr(value.accountHandle);
+        if (!value.accountLabel.empty()) row["account_label"] = value.accountLabel;
+        if (!value.accountHandle.empty()) row["account_handle"] = value.accountHandle;
         if (value.accountAvatar) row["account_avatar"] = value.accountAvatar->toJson();
         row["work"] = Json{
             {"active", value.work.active},
@@ -252,68 +268,74 @@ Json extensionStatusJson(const ExtensionStatus &status)
         };
         connections.push_back(std::move(row));
     }
+    const bool hasCatalogue = std::ranges::find(status.granted, std::string("catalogue")) != status.granted.end();
     Json out{
-        {"source", jsonqt::jstr(status.releaseSource)},
-        {"trust", jsonqt::jstr(status.releaseTrust)},
-        {"publisher_fingerprint", jsonqt::jstr(status.publisherFingerprint)},
-        {"remote_version", jsonqt::jstr(status.remoteVersion)},
-        {"release_hold", jsonqt::jstr(status.releaseHold)},
+        {"source", status.releaseSource},
+        {"trust", status.releaseTrust},
+        {"publisher_fingerprint", status.publisherFingerprint},
+        {"remote_version", status.remoteVersion},
+        {"release_hold", status.releaseHold},
         {"auto_update", status.autoUpdate},
         {"auto_update_eligible", status.autoUpdateEligible},
-        {"auto_update_reason", jsonqt::jstr(status.autoUpdateReason)},
-        {"failed_version", jsonqt::jstr(status.failedVersion)},
-        {"rollback_reason", jsonqt::jstr(status.rollbackReason)},
-        {"id", jsonqt::jstr(status.id)},
-        {"name", jsonqt::jstr(status.name)},
-        {"recommendation_label", jsonqt::jstr(status.recommendationLabel)},
-        {"version", jsonqt::jstr(status.version)},
-        {"publisher", jsonqt::jstr(status.publisher)},
-        {"executable", jsonqt::jstr(status.executable)},
-        {"capabilities", jsonqt::toJsonStringArray(status.capabilities)},
-        {"optional_capabilities", jsonqt::toJsonStringArray(status.optionalCapabilities)},
-        {"available_optional", jsonqt::toJsonStringArray(status.availableOptional)},
-        {"granted", jsonqt::toJsonStringArray(status.granted)},
-        {"services", jsonqt::toJsonStringArray(status.services)},
+        {"auto_update_reason", status.autoUpdateReason},
+        {"failed_version", status.failedVersion},
+        {"rollback_reason", status.rollbackReason},
+        {"id", status.id},
+        {"name", status.name},
+        {"recommendation_label", status.recommendationLabel},
+        {"version", status.version},
+        {"publisher", status.publisher},
+        {"executable", status.executable},
+        {"capabilities", muzaiten::native::toJsonStringArray(status.capabilities)},
+        {"optional_capabilities", muzaiten::native::toJsonStringArray(status.optionalCapabilities)},
+        {"available_optional", muzaiten::native::toJsonStringArray(status.availableOptional)},
+        {"granted", muzaiten::native::toJsonStringArray(status.granted)},
+        {"services", muzaiten::native::toJsonStringArray(status.services)},
         {"service_items", std::move(serviceItems)},
         {"streaming_capacity", status.streamingCapacity.toJson()},
         {"sign_in_available", status.signInAvailable},
-        {"credential_cleanup_error", jsonqt::jstr(status.cleanupError)},
-        {"credential_cleanup_pending", static_cast<qint64>(status.cleanupPending)},
-        {"credential_cleanup_unindexed", static_cast<qint64>(status.cleanupUnindexed)},
+        {"credential_cleanup_error", status.cleanupError},
+        {"credential_cleanup_pending", static_cast<std::int64_t>(status.cleanupPending)},
+        {"credential_cleanup_unindexed", static_cast<std::int64_t>(status.cleanupUnindexed)},
         {"capabilities_changed", status.capabilitiesChanged ? Json(*status.capabilitiesChanged) : Json(nullptr)},
         {"update_available", status.updateAvailable},
-        {"approved_version", jsonqt::jstr(status.approvedVersion)},
+        {"approved_version", status.approvedVersion},
         {"has_migratable_session", status.hasMigratableSession},
-        {"account_label", jsonqt::jstr(status.accountLabel)},
-        {"account_handle", jsonqt::jstr(status.accountHandle)},
+        {"account_label", status.accountLabel},
+        {"account_handle", status.accountHandle},
         {"readiness", std::move(readiness)},
         {"connections", std::move(connections)},
         {"compatibility", status.compatibilityJson()},
         {"enabled", extensionCanInvokeActions(status.state)},
         {"can_invoke_actions", extensionCanInvokeActions(status.state)},
-        {"has_catalogue", status.granted.contains(QStringLiteral("catalogue"))},
-        {"state", jsonqt::jstr(extensionStateName(status.state))},
-        {"message", jsonqt::jstr(status.message)},
+        {"has_catalogue", hasCatalogue},
+        {"state", extensionStateName(status.state)},
+        {"message", status.message},
         {"actions", std::move(actions)},
         {"destinations", std::move(destinations)},
         {"outbox_backlog", status.outboxBacklog},
         {"oldest_unacked_ms", status.oldestUnackedMs},
-        {"last_error", jsonqt::jstr(status.lastError)},
+        {"last_error", status.lastError},
         {"diagnostic_count", status.diagnosticCount},
     };
     if (status.accountAvatar) out["account_avatar"] = status.accountAvatar->toJson();
     return out;
 }
 
-QString extensionLeaseToken(const Json &reply)
+std::string extensionLeaseToken(const Json &reply)
 {
-    const Json &value = jsonqt::fieldValue(reply, "lease");
-    const QString token = value.is_object() ? jsonqt::qstr(value, "id") : jsonqt::qstrVal(value);
-    if (token.isEmpty() || token.toUtf8().size() > 512 || token.contains(QChar::Null)) return {};
-    if (token.contains(QStringLiteral("://")) || token.contains(QLatin1Char('?'))
-        || token.contains(QLatin1Char('&'))) return {};
-    for (const QChar c : token) {
-        if (c.isSpace() || c.category() == QChar::Other_Control) return {};
+    const Json &value = muzaiten::native::getValue(reply, "lease");
+    const std::string token = value.is_object()
+        ? muzaiten::native::getString(value, "id")
+        : muzaiten::native::getString(value).value_or(std::string{});
+    if (token.empty() || token.size() > 512 || token.find('\0') != std::string::npos) return {};
+    if (token.find("://") != std::string::npos || token.find('?') != std::string::npos
+        || token.find('&') != std::string::npos) return {};
+    std::size_t offset = 0;
+    char32_t cp = 0;
+    while (offset < token.size()) {
+        offset += muzaiten::native::decodeUtf8(token, offset, cp);
+        if (muzaiten::native::isUnicodeSpace(cp) || cp <= 0x1Fu || (cp >= 0x7Fu && cp <= 0x9Fu)) return {};
     }
     return token;
 }

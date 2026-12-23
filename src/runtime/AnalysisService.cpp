@@ -1,67 +1,101 @@
 #include "runtime/AnalysisService.h"
-#include "runtime/JsonQt.h"
 #include "features/FeatureStoreLock.h"
 #include "native/Fs.h"
+#include "native/Json.h"
 #include "native/SqliteDb.h"
+#include "native/Utf8.h"
+
 #include <algorithm>
+#include <cassert>
+#include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
+#include <string>
+#include <string_view>
 #include <utility>
 
 namespace {
-constexpr qsizetype maximumLineBytes = 1024 * 1024;
-constexpr qsizetype maximumDiagnosticBytes = 64 * 1024;
+constexpr std::size_t maximumLineBytes = 1024 * 1024;
+constexpr std::size_t maximumDiagnosticBytes = 64 * 1024;
 
-bool parseLegacyProgressLine(const QString &text, int &completedOut, int &totalOut,
+bool parseIntExact(std::string_view sv, int &out)
+{
+    if (sv.empty()) return false;
+    const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), out);
+    return ec == std::errc{} && ptr == sv.data() + sv.size();
+}
+
+bool parseInt64Exact(std::string_view sv, std::int64_t &out)
+{
+    if (sv.empty()) return false;
+    const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), out);
+    return ec == std::errc{} && ptr == sv.data() + sv.size();
+}
+
+bool parseDoubleExact(std::string_view sv, double &out)
+{
+    if (sv.empty()) return false;
+    const std::string buf(sv);
+    char *end = nullptr;
+    const double val = std::strtod(buf.c_str(), &end);
+    if (end != buf.c_str() + buf.size()) return false;
+    out = val;
+    return true;
+}
+
+bool parseLegacyProgressLine(std::string_view text, int &completedOut, int &totalOut,
                              bool &hasRate, double &rateOut, bool &hasEta, double &etaOut)
 {
-    const QStringList tokens = text.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+    const auto tokens = muzaiten::native::split(text, ' ', false);
     if (tokens.size() != 2 && tokens.size() != 5) return false;
-    if (tokens.at(0) != QLatin1String("progress")) return false;
-    const qsizetype slash = tokens.at(1).indexOf(QLatin1Char('/'));
-    if (slash <= 0 || slash + 1 >= tokens.at(1).size()) return false;
-    bool ok1 = false, ok2 = false;
-    completedOut = tokens.at(1).left(slash).toInt(&ok1);
-    totalOut = tokens.at(1).mid(slash + 1).toInt(&ok2);
-    if (!ok1 || !ok2 || completedOut < 0 || totalOut < 0) return false;
+    if (tokens[0] != "progress") return false;
+    const std::size_t slash = tokens[1].find('/');
+    if (slash == std::string_view::npos || slash == 0 || slash + 1 >= tokens[1].size()) return false;
+    if (!parseIntExact(tokens[1].substr(0, slash), completedOut)
+        || !parseIntExact(tokens[1].substr(slash + 1), totalOut)
+        || completedOut < 0 || totalOut < 0) return false;
     hasRate = false;
     hasEta = false;
     if (tokens.size() == 2) return true;
-    if (!tokens.at(2).startsWith(QLatin1String("elapsed="))
-        || !tokens.at(3).startsWith(QLatin1String("rate="))
-        || !tokens.at(4).startsWith(QLatin1String("eta="))) {
+    if (!tokens[2].starts_with("elapsed=")
+        || !tokens[3].starts_with("rate=")
+        || !tokens[4].starts_with("eta=")) {
         return false;
     }
-    bool elapsedOk = false;
-    (void)tokens.at(2).mid(8).toDouble(&elapsedOk);
-    if (!elapsedOk) return false;
-    const QString rateStr = tokens.at(3).mid(5);
-    if (rateStr != QLatin1String("-")) {
-        bool rateOk = false;
-        rateOut = rateStr.toDouble(&rateOk);
-        if (!rateOk) return false;
+    double elapsed = 0.0;
+    if (!parseDoubleExact(tokens[2].substr(8), elapsed)) return false;
+    const std::string_view rateStr = tokens[3].substr(5);
+    if (rateStr != "-") {
+        if (!parseDoubleExact(rateStr, rateOut)) return false;
         hasRate = true;
     }
-    const QString etaStr = tokens.at(4).mid(4);
-    if (etaStr != QLatin1String("-")) {
-        bool etaOk = false;
-        etaOut = static_cast<double>(etaStr.toLongLong(&etaOk));
-        if (!etaOk) return false;
+    const std::string_view etaStr = tokens[4].substr(4);
+    if (etaStr != "-") {
+        std::int64_t etaInt = 0;
+        if (!parseInt64Exact(etaStr, etaInt)) return false;
+        etaOut = static_cast<double>(etaInt);
         hasEta = true;
     }
     return true;
 }
 
-void checkpointFeaturesWalIfPresent(const QString &featuresPath)
+std::string tailBytes(std::string_view sv, std::size_t maxBytes)
 {
-    if (featuresPath.isEmpty()) return;
+    if (sv.size() <= maxBytes) return std::string(sv);
+    return std::string(sv.substr(sv.size() - maxBytes));
+}
+
+void checkpointFeaturesWalIfPresent(const std::string &featuresPath)
+{
+    if (featuresPath.empty()) return;
     std::error_code ec;
-    const std::filesystem::path walFs((featuresPath + QStringLiteral("-wal")).toStdString());
+    const std::filesystem::path walFs(featuresPath + "-wal");
     if (!std::filesystem::exists(walFs, ec) || std::filesystem::file_size(walFs, ec) == 0 || ec) return;
-    const std::filesystem::path dbFs = std::filesystem::absolute(std::filesystem::path(featuresPath.toStdString()), ec).lexically_normal();
+    const std::filesystem::path dbFs = std::filesystem::absolute(std::filesystem::path(featuresPath), ec).lexically_normal();
     if (!std::filesystem::is_regular_file(dbFs, ec)) return;
-    const std::string lockFile = FeatureStoreLock::lockPath(featuresPath.toStdString());
+    const std::string lockFile = FeatureStoreLock::lockPath(featuresPath);
     if (lockFile.empty()) return;
     muzaiten::native::LockFile lock{std::filesystem::path(lockFile)};
     if (!lock.tryLock()) return;
@@ -89,7 +123,7 @@ void checkpointFeaturesWalIfPresent(const QString &featuresPath)
 }
 } // namespace
 
-AnalysisService::AnalysisService(StoreFile database, StoreFile settings, QString featuresPath)
+AnalysisService::AnalysisService(StoreFile database, StoreFile settings, std::string featuresPath)
     : m_loop(&muzaiten::native::EventLoop::requireCurrent())
     , m_database(std::move(database))
     , m_settings(std::move(settings))
@@ -103,7 +137,7 @@ AnalysisService::~AnalysisService()
 {
     m_alive.invalidate();
     m_semanticTimeout.stop();
-    Q_ASSERT(idle());
+    assert(idle());
 }
 
 bool AnalysisService::running() const { return m_process != nullptr || m_model != nullptr || m_waiting; }
@@ -125,7 +159,7 @@ AnalysisStatus AnalysisService::status() const
     if (m_waiting) {
         AnalysisStatus waiting;
         waiting.running = true;
-        waiting.phase = QStringLiteral("waiting");
+        waiting.phase = "waiting";
         return waiting;
     }
     return {};
@@ -159,21 +193,21 @@ void AnalysisService::scheduleKill(SemanticStatusProcess *process, int graceMs)
     });
 }
 
-void AnalysisService::start(const QString &binary, int power)
+void AnalysisService::start(const std::string &binary, int power)
 {
     if (m_stopping) return;
-    if (running()) { notice(QStringLiteral("Audio analysis is already running"), 5000); return; }
+    if (running()) { notice("Audio analysis is already running", 5000); return; }
     m_binary = binary; m_power = std::clamp(power, 0, 2);
-    if (binary.isEmpty()) { notice(QStringLiteral("muzaiten was not found next to the app or on PATH"), 8000); return; }
+    if (binary.empty()) { notice("muzaiten was not found next to the app or on PATH", 8000); return; }
     if (m_indexes) {
         m_waiting = true;
         statusChanged(status());
-        notice(QStringLiteral("Starting audio analysis..."), 0);
+        notice("Starting audio analysis...", 0);
         return;
     }
     m_stdout.clear(); m_stderr.clear(); m_diagnostics.clear(); m_result = muzaiten::native::Json::object(); m_status = {};
     static const char *const powers[] = {"background", "balanced", "turbo"};
-    m_status.running = true; m_status.phase = QStringLiteral("files"); m_status.power = QString::fromLatin1(powers[m_power]);
+    m_status.running = true; m_status.phase = "files"; m_status.power = powers[m_power];
     m_clock.start();
     auto *process = trackProcess(std::make_unique<SemanticStatusProcess>());
     process->setCreateNewSession(false);
@@ -182,28 +216,30 @@ void AnalysisService::start(const QString &binary, int power)
     process->onReadyReadStderr = [this, process] {
         if (process != m_process) return;
         m_stderr += process->readAllStandardError();
-        for (qsizetype newline = m_stderr.indexOf('\n'); newline >= 0; newline = m_stderr.indexOf('\n')) {
-            const auto line = m_stderr.left(newline); m_stderr.remove(0, newline + 1); handleLine(line, true);
+        for (std::size_t newline = m_stderr.find('\n'); newline != std::string::npos; newline = m_stderr.find('\n')) {
+            const std::string line = m_stderr.substr(0, newline);
+            m_stderr.erase(0, newline + 1);
+            handleLine(line, true);
         }
-        if (m_stderr.size() > maximumLineBytes) m_stderr = m_stderr.right(maximumDiagnosticBytes);
+        if (m_stderr.size() > maximumLineBytes) m_stderr = tailBytes(m_stderr, maximumDiagnosticBytes);
     };
     process->onFinished = [this, process](int exitCode, SemanticStatusProcess::ExitStatus exitStatus) {
         if (process == m_process) finishAnalysis(exitCode, exitStatus);
         retireProcess(process);
     };
-    process->onFailedToStart = [this, process](const QString &err) {
+    process->onFailedToStart = [this, process](const std::string &err) {
         if (process == m_process) {
-            const QString failure = QStringLiteral("Audio analysis failed to start: %1").arg(err);
+            const std::string failure = "Audio analysis failed to start: " + err;
             m_process = nullptr; m_status = {}; m_restart = false;
             statusChanged(status()); finished(muzaiten::native::Json::object(), failure, false); notice(failure, 10000);
         }
         retireProcess(process);
     };
     process->setProgram(binary);
-    process->setArguments({QStringLiteral("features"), QStringLiteral("refresh"), QStringLiteral("--library"), QString::fromStdString(m_database.path()), QStringLiteral("--state"), QString::fromStdString(m_settings.path()), QStringLiteral("--features"), m_featuresPath,
-                           QStringLiteral("--power"), m_status.power, QStringLiteral("--progress=jsonl")});
+    process->setArguments({"features", "refresh", "--library", m_database.path(), "--state", m_settings.path(),
+                           "--features", m_featuresPath, "--power", m_status.power, "--progress=jsonl"});
     statusChanged(status());
-    notice(QStringLiteral("Starting audio analysis..."), 0);
+    notice("Starting audio analysis...", 0);
     process->start();
 }
 
@@ -214,7 +250,7 @@ void AnalysisService::cancel()
     if (m_process) {
         m_status.cancelRequested = true;
         m_process->terminate();
-        const bool featurePhase = m_status.phase == QStringLiteral("scalar-features") || m_status.phase == QStringLiteral("features");
+        const bool featurePhase = m_status.phase == "scalar-features" || m_status.phase == "features";
         const int grace = featurePhase ? 120000 : 3000;
         scheduleKill(m_process, grace);
         canceledProcess = true;
@@ -227,8 +263,7 @@ void AnalysisService::cancel()
     }
     if (wasWaiting || canceledProcess) {
         statusChanged(status());
-        notice(canceledProcess ? QStringLiteral("Canceling analysis...")
-                               : QStringLiteral("Audio analysis canceled"), 4000);
+        notice(canceledProcess ? "Canceling analysis..." : "Audio analysis canceled", 4000);
     }
 }
 
@@ -244,28 +279,31 @@ void AnalysisService::setIndexMaintenanceRunning(bool value)
     if (!value && std::exchange(m_waiting, false) && !m_stopping) start(m_binary, m_power);
 }
 
-void AnalysisService::readOutput(SemanticStatusProcess *process, QByteArray &buffer, bool analysis)
+void AnalysisService::readOutput(SemanticStatusProcess *process, std::string &buffer, bool analysis)
 {
     buffer += process->readAllStandardOutput();
-    for (qsizetype newline = buffer.indexOf('\n'); newline >= 0; newline = buffer.indexOf('\n')) {
-        const auto line = buffer.left(newline); buffer.remove(0, newline + 1); handleLine(line, analysis);
+    for (std::size_t newline = buffer.find('\n'); newline != std::string::npos; newline = buffer.find('\n')) {
+        const std::string line = buffer.substr(0, newline);
+        buffer.erase(0, newline + 1);
+        handleLine(line, analysis);
     }
-    if (buffer.size() > maximumLineBytes) { buffer.clear(); process->kill(); notice(QStringLiteral("Analysis returned an oversized progress record"), 10000); }
+    if (buffer.size() > maximumLineBytes) { buffer.clear(); process->kill(); notice("Analysis returned an oversized progress record", 10000); }
 }
 
-void AnalysisService::handleLine(const QByteArray &line, bool analysis)
+void AnalysisService::handleLine(std::string_view line, bool analysis)
 {
-    if (line.trimmed().isEmpty()) return;
-    if (const auto parsed = muzaiten::jsonqt::parseJsonObject(line); parsed.has_value()) {
+    if (muzaiten::native::trim(line).empty()) return;
+    if (const auto parsed = muzaiten::native::parseJsonObject(line); parsed.has_value()) {
         const auto &event = *parsed;
         if (!analysis) {
             if (m_model != nullptr) {
-                const QString phase = muzaiten::jsonqt::qstr(event, "phase").trimmed().toLower();
-                if (phase == QLatin1String("model-convert") || phase == QLatin1String("convert")) {
-                    m_modelStatus.phase = QStringLiteral("model-convert");
-                } else if (phase == QLatin1String("model-download") || phase == QLatin1String("download")) {
-                    m_modelStatus.phase = QStringLiteral("model-download");
-                } else if (!phase.isEmpty()) {
+                const std::string phase = muzaiten::native::toLowerAscii(
+                    muzaiten::native::trim(muzaiten::native::getString(event, "phase")));
+                if (phase == "model-convert" || phase == "convert") {
+                    m_modelStatus.phase = "model-convert";
+                } else if (phase == "model-download" || phase == "download") {
+                    m_modelStatus.phase = "model-download";
+                } else if (!phase.empty()) {
                     m_modelStatus.phase = phase;
                 }
                 m_modelStatus.progress = event;
@@ -274,16 +312,16 @@ void AnalysisService::handleLine(const QByteArray &line, bool analysis)
             semanticModelProgress(event);
             return;
         }
-        const auto kind = muzaiten::jsonqt::qstr(event, "event");
-        if (kind == QStringLiteral("result")) { m_result = muzaiten::jsonqt::fieldObject(event, "result"); return; }
-        if (kind == QStringLiteral("progress") || kind == QStringLiteral("phase")) {
-            m_status.phase = muzaiten::jsonqt::qstr(event, "phase", m_status.phase);
+        const auto kind = muzaiten::native::getString(event, "event");
+        if (kind == "result") { m_result = muzaiten::native::getObjectOrEmpty(event, "result"); return; }
+        if (kind == "progress" || kind == "phase") {
+            m_status.phase = muzaiten::native::getString(event, "phase", m_status.phase);
             m_status.progress = event;
             statusChanged(status()); return;
         }
     }
     if (!analysis) return;
-    const QString text = QString::fromUtf8(line).trimmed();
+    const std::string text = muzaiten::native::trimUnicode(line);
     int completed = 0, total = 0;
     bool hasRate = false, hasEta = false;
     double rate = 0.0, eta = 0.0;
@@ -293,11 +331,12 @@ void AnalysisService::handleLine(const QByteArray &line, bool analysis)
         if (hasEta) m_status.progress["eta_seconds"] = eta;
         statusChanged(status()); return;
     }
-    if (text == QStringLiteral("phase grouping") || text == QStringLiteral("phase features")) {
-        m_status.phase = text.mid(6); m_status.progress = muzaiten::native::Json::object(); statusChanged(status()); return;
+    if (text == "phase grouping" || text == "phase features") {
+        m_status.phase = text.substr(6); m_status.progress = muzaiten::native::Json::object(); statusChanged(status()); return;
     }
-    m_diagnostics += line + '\n';
-    if (m_diagnostics.size() > maximumDiagnosticBytes) m_diagnostics = m_diagnostics.right(maximumDiagnosticBytes);
+    m_diagnostics.append(line);
+    m_diagnostics.push_back('\n');
+    if (m_diagnostics.size() > maximumDiagnosticBytes) m_diagnostics = tailBytes(m_diagnostics, maximumDiagnosticBytes);
 }
 
 void AnalysisService::finishAnalysis(int exitCode, SemanticStatusProcess::ExitStatus exitStatus)
@@ -306,35 +345,35 @@ void AnalysisService::finishAnalysis(int exitCode, SemanticStatusProcess::ExitSt
     if (!process) return;
     readOutput(process, m_stdout, true);
     m_stderr += process->readAllStandardError();
-    for (const auto &line : m_stderr.split('\n')) handleLine(line, true);
-    if (!m_stdout.isEmpty()) handleLine(m_stdout, true);
-    const bool canceled = m_status.cancelRequested || muzaiten::jsonqt::boolField(m_result, "canceled", false);
-    QString error;
+    for (const auto line : muzaiten::native::split(m_stderr, '\n', true)) handleLine(line, true);
+    if (!m_stdout.empty()) handleLine(m_stdout, true);
+    const bool canceled = m_status.cancelRequested || muzaiten::native::getBool(m_result, "canceled", false);
+    std::string error;
     if (!canceled && (exitStatus != SemanticStatusProcess::NormalExit || exitCode != 0)) {
-        error = QString::fromUtf8(m_diagnostics).trimmed().right(240);
-        if (error.isEmpty()) error = QStringLiteral("exit code %1").arg(exitCode);
-    } else if (!canceled && m_result.empty()) error = QStringLiteral("Audio analysis finished but returned invalid JSON");
+        error = tailBytes(muzaiten::native::trimUnicode(m_diagnostics), 240);
+        if (error.empty()) error = "exit code " + std::to_string(exitCode);
+    } else if (!canceled && m_result.empty()) error = "Audio analysis finished but returned invalid JSON";
     const bool restart = std::exchange(m_restart, false) && !m_stopping;
-    if (!m_stopping && !restart && !canceled && error.isEmpty())
+    if (!m_stopping && !restart && !canceled && error.empty())
         checkpointFeaturesWalIfPresent(m_featuresPath);
     m_process = nullptr; m_status = {};
     statusChanged(status()); finished(m_result, error, canceled);
     if (restart) start(m_binary, m_power);
 }
 
-bool AnalysisService::requestSemanticStatus(const QString &binary, quint64 generation)
+bool AnalysisService::requestSemanticStatus(const std::string &binary, std::uint64_t generation)
 {
     if (m_stopping || generation <= m_semanticGeneration) return false;
     cancelSemanticStatus();
     m_semanticGeneration = generation;
-    if (binary.isEmpty()) {
-        semanticStatusFinished(generation, muzaiten::native::Json::object(), QStringLiteral("muzaiten was not found"));
+    if (binary.empty()) {
+        semanticStatusFinished(generation, muzaiten::native::Json::object(), "muzaiten was not found");
         return true;
     }
     auto *process = trackProcess(std::make_unique<SemanticStatusProcess>());
     m_semantic = process;
-    auto bytes = std::make_shared<QByteArray>();
-    auto failure = std::make_shared<QString>();
+    auto bytes = std::make_shared<std::string>();
+    auto failure = std::make_shared<std::string>();
     process->onReadyReadStdout = [this, process, generation, bytes, failure] {
         if (m_semantic != process || m_semanticGeneration != generation) {
             process->readAllStandardOutput();
@@ -343,7 +382,7 @@ bool AnalysisService::requestSemanticStatus(const QString &binary, quint64 gener
         *bytes += process->readAllStandardOutput();
         if (bytes->size() > maximumLineBytes) {
             bytes->clear();
-            *failure = QStringLiteral("Semantic provider status response is too large");
+            *failure = "Semantic provider status response is too large";
             process->cancel();
         }
     };
@@ -352,23 +391,23 @@ bool AnalysisService::requestSemanticStatus(const QString &binary, quint64 gener
             m_semanticTimeout.stop();
             m_semantic = nullptr;
             *bytes += process->readAllStandardOutput();
-            const auto parsed = muzaiten::jsonqt::parseJsonObject(*bytes);
-            const auto semantic = parsed ? muzaiten::jsonqt::fieldObject(*parsed, "semantic")
+            const auto parsed = muzaiten::native::parseJsonObject(*bytes);
+            const auto semantic = parsed ? muzaiten::native::getObjectOrEmpty(*parsed, "semantic")
                                          : muzaiten::native::Json::object();
-            QString error = *failure;
-            if (error.isEmpty() && (bytes->size() > maximumLineBytes || state != SemanticStatusProcess::NormalExit || code != 0
+            std::string error = *failure;
+            if (error.empty() && (bytes->size() > maximumLineBytes || state != SemanticStatusProcess::NormalExit || code != 0
                                    || !parsed.has_value() || semantic.empty()))
-                error = QStringLiteral("Semantic provider status check failed");
-            semanticStatusFinished(generation, error.isEmpty() ? semantic : muzaiten::native::Json::object(), error);
+                error = "Semantic provider status check failed";
+            semanticStatusFinished(generation, error.empty() ? semantic : muzaiten::native::Json::object(), error);
         }
         retireProcess(process);
     };
-    process->onFailedToStart = [this, process, generation](const QString &err) {
+    process->onFailedToStart = [this, process, generation](const std::string &err) {
         if (m_semantic == process && m_semanticGeneration == generation) {
             m_semanticTimeout.stop();
             m_semantic = nullptr;
             semanticStatusFinished(generation, muzaiten::native::Json::object(),
-                QStringLiteral("Could not start semantic provider status: %1").arg(err));
+                "Could not start semantic provider status: " + err);
         }
         retireProcess(process);
     };
@@ -377,21 +416,21 @@ bool AnalysisService::requestSemanticStatus(const QString &binary, quint64 gener
         if (!alive.alive() || m_semantic != process || m_semanticGeneration != generation) return;
         cancelSemanticStatus(generation);
         semanticStatusFinished(generation, muzaiten::native::Json::object(),
-            QStringLiteral("Semantic provider status check timed out after 45 seconds"));
+            "Semantic provider status check timed out after 45 seconds");
     });
     process->setProgram(binary);
-    process->setArguments({QStringLiteral("features"), QStringLiteral("status"), QStringLiteral("--semantic-only"), QStringLiteral("--state"), QString::fromStdString(m_settings.path()), QStringLiteral("--json")});
+    process->setArguments({"features", "status", "--semantic-only", "--state", m_settings.path(), "--json"});
     m_semanticTimeout.start(45'000);
     process->start();
     return true;
 }
 
-bool AnalysisService::semanticStatusRunning(quint64 generation) const
+bool AnalysisService::semanticStatusRunning(std::uint64_t generation) const
 {
     return m_semantic != nullptr && (generation == 0 || generation == m_semanticGeneration);
 }
 
-void AnalysisService::cancelSemanticStatus(quint64 generation)
+void AnalysisService::cancelSemanticStatus(std::uint64_t generation)
 {
     if (generation != 0 && generation != m_semanticGeneration) return;
     m_semanticTimeout.stop();
@@ -400,44 +439,45 @@ void AnalysisService::cancelSemanticStatus(quint64 generation)
     if (process) process->cancel();
 }
 
-void AnalysisService::downloadSemanticModel(const QString &binary, const QString &components)
+void AnalysisService::downloadSemanticModel(const std::string &binary, const std::string &components)
 {
-    if (m_stopping || m_model) { notice(QStringLiteral("Semantic model download is already running"), 5000); return; }
-    if (binary.isEmpty()) { semanticModelFinished(QStringLiteral("muzaiten was not found")); return; }
+    if (m_stopping || m_model) { notice("Semantic model download is already running", 5000); return; }
+    if (binary.empty()) { semanticModelFinished("muzaiten was not found"); return; }
     auto *process = trackProcess(std::make_unique<SemanticStatusProcess>());
     process->setCreateNewSession(false);
     m_model = process;
     m_modelOutput.clear(); m_modelError.clear();
     m_modelStatus = {};
     m_modelStatus.running = true;
-    m_modelStatus.phase = QStringLiteral("model-download");
+    m_modelStatus.phase = "model-download";
     m_modelClock.start();
     process->onReadyReadStdout = [this, process] { if (m_model == process) readOutput(process, m_modelOutput, false); };
     process->onReadyReadStderr = [this, process] {
         m_modelError += process->readAllStandardError();
-        if (m_modelError.size() > maximumDiagnosticBytes) m_modelError = m_modelError.right(maximumDiagnosticBytes);
+        if (m_modelError.size() > maximumDiagnosticBytes) m_modelError = tailBytes(m_modelError, maximumDiagnosticBytes);
     };
     process->onFinished = [this, process](int code, SemanticStatusProcess::ExitStatus state) {
         if (m_model == process) {
             readOutput(process, m_modelOutput, false);
-            if (!m_modelOutput.isEmpty()) handleLine(m_modelOutput, false);
+            if (!m_modelOutput.empty()) handleLine(m_modelOutput, false);
             m_modelError += process->readAllStandardError();
             const bool canceled = m_modelStatus.cancelRequested;
             m_model = nullptr;
             m_modelStatus = {};
-            QString failure;
+            std::string failure;
             if (canceled) {
-                failure = QStringLiteral("Semantic model download canceled");
+                failure = "Semantic model download canceled";
             } else if (state != SemanticStatusProcess::NormalExit || code != 0) {
-                failure = QString::fromUtf8(m_modelError).trimmed().left(240);
-                if (failure.isEmpty()) failure = QStringLiteral("exit code %1").arg(code);
+                const std::string trimmed = muzaiten::native::trimUnicode(m_modelError);
+                failure = trimmed.size() <= 240 ? trimmed : trimmed.substr(0, 240);
+                if (failure.empty()) failure = "exit code " + std::to_string(code);
             }
             statusChanged(status());
             semanticModelFinished(failure);
         }
         retireProcess(process);
     };
-    process->onFailedToStart = [this, process](const QString &err) {
+    process->onFailedToStart = [this, process](const std::string &err) {
         if (m_model == process) {
             m_model = nullptr;
             m_modelStatus = {};
@@ -447,10 +487,10 @@ void AnalysisService::downloadSemanticModel(const QString &binary, const QString
         retireProcess(process);
     };
     process->setProgram(binary);
-    process->setArguments({QStringLiteral("features"), QStringLiteral("model"), QStringLiteral("download"), QStringLiteral("--state"), QString::fromStdString(m_settings.path()),
-                           QStringLiteral("--features"), m_featuresPath, QStringLiteral("--components"), components, QStringLiteral("--progress=jsonl")});
+    process->setArguments({"features", "model", "download", "--state", m_settings.path(),
+                           "--features", m_featuresPath, "--components", components, "--progress=jsonl"});
     statusChanged(status());
-    notice(QStringLiteral("Starting semantic model download..."), 0);
+    notice("Starting semantic model download...", 0);
     semanticModelProgress(muzaiten::native::Json::object());
     process->start();
 }

@@ -1,37 +1,38 @@
 #include "runtime/RuntimeHost.h"
-#include "core/StartupTiming.h"
 
 #include "app/AppCore.h"
 #include "app/RecoveryFolder.h"
+#include "core/StartupTiming.h"
 #include "db/Database.h"
 #include "db/SettingsStore.h"
 #include "domain/DomainCoordinator.h"
 #include "extensions/ExtensionHost.h"
 #include "ipc/IpcServer.h"
 #include "ipc/IpcSocket.h"
+#include "native/Crypto.h"
+#include "native/ScopeGuard.h"
+#include "native/Signal.h"
+#include "native/Utf8.h"
 #include "playback/GStreamerInit.h"
-#include "scrobble/LastFmScrobbler.h"
-#include "scrobble/ListenBrainzHub.h"
 #include "runtime/CoreClient.h"
 #include "runtime/OutputController.h"
 #include "runtime/PlaybackStateKeeper.h"
 #include "runtime/QueueSession.h"
 #include "runtime/SnapshotPublisher.h"
 #include "scanner/CoreScanStore.h"
+#include "scrobble/LastFmScrobbler.h"
+#include "scrobble/ListenBrainzHub.h"
 
-#include "native/Crypto.h"
-#include "native/ScopeGuard.h"
-#include "native/Signal.h"
-
-#include <QHash>
-#include <atomic>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <deque>
 #include <exception>
+#include <format>
 #include <mutex>
 #include <pthread.h>
 #include <thread>
+#include <unordered_map>
 
 struct RuntimeHost::ThreadRunner {
     muzaiten::native::EventLoop loop;
@@ -40,22 +41,22 @@ struct RuntimeHost::ThreadRunner {
 
 struct RuntimeHost::State {
     struct DedupEntry {
-        quint64 commandId = 0;
-        QByteArray payloadHash;
-        qint64 recordedAtMs = 0;
+        std::uint64_t commandId = 0;
+        std::string payloadHash;
+        std::int64_t recordedAtMs = 0;
         CommandReply reply;
         muzaiten::PlayInstanceId playInstanceId;
         Async::Revision effectWatermark = 0;
     };
     struct ActorDedupWindow {
-        quint64 evictedFloorId = 0;
-        QHash<quint64, DedupEntry> entries;
-        std::deque<quint64> order;
+        std::uint64_t evictedFloorId = 0;
+        std::unordered_map<std::uint64_t, DedupEntry> entries;
+        std::deque<std::uint64_t> order;
     };
     struct TrackedPlayInstance {
         Async::RequestId request = 0;
-        quint64 commandId = 0;
-        QString actorId;
+        std::uint64_t commandId = 0;
+        std::string actorId;
         muzaiten::PlayInstanceId playInstanceId;
         bool durableEmitted = false;
         bool terminalEmitted = false;
@@ -71,50 +72,51 @@ struct RuntimeHost::State {
     std::atomic<bool> reported = false;
     std::atomic<Async::Revision> latestSnapshotRevision = 0;
     mutable std::mutex policyMutex;
-    QString storeGeneration;
-    quint64 incarnation = 1;
-    std::function<qint64()> clock;
-    qint64 dedupWindowMs = 60000;
+    std::string storeGeneration;
+    std::uint64_t incarnation = 1;
+    std::function<std::int64_t()> clock;
+    std::int64_t dedupWindowMs = 60000;
     int dedupMaxEntriesPerActor = 256;
-    QHash<QString, ActorDedupWindow> dedupWindows;
+    std::unordered_map<std::string, ActorDedupWindow> dedupWindows;
 
     // Runtime-thread-only causal milestone tracking (I10).
     bool inExecuteCommand = false;
     Async::RequestId activeRequest = 0;
-    quint64 activeCommandId = 0;
-    QString activeActorId;
+    std::uint64_t activeCommandId = 0;
+    std::string activeActorId;
     muzaiten::PlayInstanceId activeMintedPlayInstanceId;
-    QVector<CommandMilestone> deferredMilestones;
-    QHash<QString, TrackedPlayInstance> trackedPlayInstances;
+    std::vector<CommandMilestone> deferredMilestones;
+    std::unordered_map<std::string, TrackedPlayInstance> trackedPlayInstances;
 
-    qint64 nowMs() const
+    std::int64_t nowMs() const
     {
-        std::function<qint64()> fn;
+        std::function<std::int64_t()> fn;
         {
             std::scoped_lock lock(policyMutex);
             fn = clock;
         }
-        return fn ? fn() : static_cast<qint64>(
+        return fn ? fn() : static_cast<std::int64_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count());
     }
 };
 
 namespace {
+
 StartupStorage::Issue catalogueIssue(const muzaiten::domain::CoreError &error,
     const muzaiten::domain::HistoryPath *pair)
 {
     using muzaiten::domain::StoreOperation;
-    StartupStorage::Issue issue{QStringLiteral("catalogue"), {}, QString::fromStdString(error.detail)};
+    StartupStorage::Issue issue{"catalogue", {}, error.detail};
     if (pair && error.operation != StoreOperation::None) {
         const bool core = error.operation == StoreOperation::OpenCore;
-        issue.store = core ? QStringLiteral("Core") : QStringLiteral("History");
-        issue.path = QString::fromStdString(core ? pair->corePath().filePath() : pair->filePath());
-        issue.error.prepend(error.operation == StoreOperation::InspectHistory
-            ? QStringLiteral("Inspect existing database: ") : QStringLiteral("Open database: "));
+        issue.store = core ? "Core" : "History";
+        issue.path = core ? pair->corePath().filePath() : pair->filePath();
+        issue.error.insert(0, error.operation == StoreOperation::InspectHistory
+            ? "Inspect existing database: " : "Open database: ");
     }
     if (error.sqliteResult)
-        issue.error += QStringLiteral(" (SQLite result %1)").arg(error.sqliteResult);
+        issue.error += std::format(" (SQLite result {})", error.sqliteResult);
     return issue;
 }
 
@@ -136,46 +138,41 @@ void deliverMilestone(muzaiten::native::EventLoop *hostLoop, RuntimeHost *receiv
     });
 }
 
-QByteArray computeCommandPayloadHash(const CoreCommand &command)
+std::string computeCommandPayloadHash(const CoreCommand &command)
 {
     muzaiten::native::Sha256Hasher hash;
-    const auto addInt = [&hash](qint64 v) {
+    const auto addInt = [&hash](std::int64_t v) {
         hash.update(std::string_view(reinterpret_cast<const char *>(&v), sizeof(v)));
     };
     const auto addDouble = [&hash](double v) {
         hash.update(std::string_view(reinterpret_cast<const char *>(&v), sizeof(v)));
     };
-    const auto addStr = [&hash, &addInt](const QString &s) {
-        const QByteArray utf8 = s.toUtf8();
-        addInt(utf8.size());
-        hash.update(std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())));
-    };
-    const auto addStdStr = [&hash, &addInt](const std::string &s) {
-        addInt(static_cast<qint64>(s.size()));
+    const auto addStr = [&hash, &addInt](const std::string &s) {
+        addInt(static_cast<std::int64_t>(s.size()));
         hash.update(std::string_view(s.data(), s.size()));
     };
-    addInt(static_cast<qint64>(command.kind));
+    addInt(static_cast<std::int64_t>(command.kind));
     addStr(command.row.occurrenceId);
     addStr(command.row.path);
     addInt(command.row.row);
-    addInt(command.rows.size());
+    addInt(static_cast<std::int64_t>(command.rows.size()));
     for (const auto &r : command.rows) {
         addStr(r.occurrenceId);
         addStr(r.path);
         addInt(r.row);
     }
-    addInt(static_cast<qint64>(command.moveTargetKind));
+    addInt(static_cast<std::int64_t>(command.moveTargetKind));
     addStr(command.afterOccurrenceId);
     addStr(command.expectedPlayInstanceId);
     addInt(command.globalTransport ? 1 : 0);
-    addInt(command.envelope.accessTier ? static_cast<qint64>(*command.envelope.accessTier) : -1);
-    addInt(command.tracks.size());
+    addInt(command.envelope.accessTier ? static_cast<std::int64_t>(*command.envelope.accessTier) : -1);
+    addInt(static_cast<std::int64_t>(command.tracks.size()));
     for (const auto &t : command.tracks) {
-        addStdStr(t.path);
-        addStdStr(t.queueOccurrenceId);
-        addStdStr(t.title);
+        addStr(t.path);
+        addStr(t.queueOccurrenceId);
+        addStr(t.title);
     }
-    addInt(command.paths.size());
+    addInt(static_cast<std::int64_t>(command.paths.size()));
     for (const auto &p : command.paths) addStr(p);
     addStr(command.text);
     addStr(command.subject);
@@ -189,15 +186,15 @@ QByteArray computeCommandPayloadHash(const CoreCommand &command)
     addInt(command.startPaused ? 1 : 0);
     addInt(command.explicitJump ? 1 : 0);
     addInt(command.userInitiated ? 1 : 0);
-    addInt(static_cast<qint64>(command.resetIntent));
-    addInt(command.expectedQueueRevision ? static_cast<qint64>(*command.expectedQueueRevision) : -1);
-    addInt(command.expectedPlaylistRevision ? static_cast<qint64>(*command.expectedPlaylistRevision) : -1);
-    addInt(static_cast<qint64>(command.undoPolicy));
+    addInt(static_cast<std::int64_t>(command.resetIntent));
+    addInt(command.expectedQueueRevision ? static_cast<std::int64_t>(*command.expectedQueueRevision) : -1);
+    addInt(command.expectedPlaylistRevision ? static_cast<std::int64_t>(*command.expectedPlaylistRevision) : -1);
+    addInt(static_cast<std::int64_t>(command.undoPolicy));
     const auto digest = hash.finalizeBytes();
-    return QByteArray(reinterpret_cast<const char *>(digest.data()), static_cast<qsizetype>(digest.size()));
+    return std::string(reinterpret_cast<const char *>(digest.data()), digest.size());
 }
 
-}
+} // namespace
 
 CommandReply RuntimeHost::executeCommand(AppCore &core, SnapshotPublisher &publisher,
                                          RuntimeHost::State &hostState,
@@ -211,9 +208,9 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
     RuntimeHost::State &hostState,
     Async::RequestId request, const CoreCommand &command)
 {
-    QString hostGeneration;
-    quint64 hostIncarnation = 1;
-    qint64 dedupWindowMs = 60000;
+    std::string hostGeneration;
+    std::uint64_t hostIncarnation = 1;
+    std::int64_t dedupWindowMs = 60000;
     int dedupMaxEntries = 256;
     {
         std::scoped_lock lock(hostState.policyMutex);
@@ -223,10 +220,10 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
         dedupMaxEntries = hostState.dedupMaxEntriesPerActor;
     }
 
-    const QString effectiveActor = command.envelope.actorId.isEmpty()
-        ? QString::fromStdString(PlayerCore::defaultActorId())
+    const std::string effectiveActor = command.envelope.actorId.empty()
+        ? PlayerCore::defaultActorId()
         : command.envelope.actorId;
-    const quint64 effectiveCommandId = command.envelope.commandId != 0
+    const std::uint64_t effectiveCommandId = command.envelope.commandId != 0
         ? command.envelope.commandId
         : request;
     ExecutionOutcome execOutcome;
@@ -261,29 +258,29 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
     }
 
     // I1: Store generation fencing before dedup or any state mutation.
-    const QString cmdGeneration = !command.envelope.storeGeneration.isEmpty()
+    const std::string cmdGeneration = !command.envelope.storeGeneration.empty()
         ? command.envelope.storeGeneration
         : command.storeGeneration;
-    const auto generationMatches = [&hostGeneration](const QString &candidate) {
-        if (hostGeneration.isEmpty()) {
-            return candidate.isEmpty();
+    const auto generationMatches = [&hostGeneration](const std::string &candidate) {
+        if (hostGeneration.empty()) {
+            return candidate.empty();
         }
         return candidate == hostGeneration;
     };
     bool generationBad = !generationMatches(cmdGeneration);
-    if (!generationBad && !command.row.storeGeneration.isEmpty() && command.row.storeGeneration != hostGeneration) {
+    if (!generationBad && !command.row.storeGeneration.empty() && command.row.storeGeneration != hostGeneration) {
         generationBad = true;
     }
-    if (!generationBad && !command.afterOccurrenceGeneration.isEmpty()
+    if (!generationBad && !command.afterOccurrenceGeneration.empty()
         && command.afterOccurrenceGeneration != hostGeneration) {
         generationBad = true;
     }
-    if (!generationBad && !command.expectedPlayInstanceGeneration.isEmpty()
+    if (!generationBad && !command.expectedPlayInstanceGeneration.empty()
         && command.expectedPlayInstanceGeneration != hostGeneration) {
         generationBad = true;
     }
     for (const auto &r : command.rows) {
-        if (!r.storeGeneration.isEmpty() && r.storeGeneration != hostGeneration) {
+        if (!r.storeGeneration.empty() && r.storeGeneration != hostGeneration) {
             generationBad = true;
             break;
         }
@@ -304,28 +301,28 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
     }
 
     // I8: Bounded per-(actor, generation) command idempotency and expiry window.
-    const qint64 nowMs = hostState.nowMs();
+    const std::int64_t nowMs = hostState.nowMs();
     const bool hasCommandId = command.envelope.commandId != 0;
-    QString dedupKey;
-    QByteArray payloadHash;
+    std::string dedupKey;
+    std::string payloadHash;
     if (hasCommandId) {
-        dedupKey = effectiveActor + QLatin1Char('\x1f') + hostGeneration;
-        payloadHash = command.envelope.payloadHash.isEmpty()
+        dedupKey = effectiveActor + '\x1f' + hostGeneration;
+        payloadHash = command.envelope.payloadHash.empty()
             ? computeCommandPayloadHash(command)
             : command.envelope.payloadHash;
 
         std::scoped_lock lock(hostState.policyMutex);
         if (!hostState.dedupWindows.contains(dedupKey) && hostState.dedupWindows.size() >= 1024) {
             for (auto it = hostState.dedupWindows.begin(); it != hostState.dedupWindows.end(); ) {
-                auto &w = it.value();
+                auto &w = it->second;
                 while (!w.order.empty()) {
-                    const quint64 oldestId = w.order.front();
+                    const std::uint64_t oldestId = w.order.front();
                     const auto eIt = w.entries.find(oldestId);
                     if (eIt == w.entries.end()) {
                         w.order.pop_front();
                         continue;
                     }
-                    if (dedupWindowMs >= 0 && nowMs - eIt->recordedAtMs > dedupWindowMs) {
+                    if (dedupWindowMs >= 0 && nowMs - eIt->second.recordedAtMs > dedupWindowMs) {
                         w.evictedFloorId = std::max(w.evictedFloorId, oldestId);
                         w.entries.erase(eIt);
                         w.order.pop_front();
@@ -333,7 +330,7 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
                         break;
                     }
                 }
-                if (w.entries.isEmpty()) {
+                if (w.entries.empty()) {
                     it = hostState.dedupWindows.erase(it);
                 } else {
                     ++it;
@@ -345,13 +342,13 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
         }
         auto &window = hostState.dedupWindows[dedupKey];
         while (!window.order.empty()) {
-            const quint64 oldestId = window.order.front();
+            const std::uint64_t oldestId = window.order.front();
             const auto it = window.entries.find(oldestId);
             if (it == window.entries.end()) {
                 window.order.pop_front();
                 continue;
             }
-            if (dedupWindowMs >= 0 && nowMs - it->recordedAtMs > dedupWindowMs) {
+            if (dedupWindowMs >= 0 && nowMs - it->second.recordedAtMs > dedupWindowMs) {
                 window.evictedFloorId = std::max(window.evictedFloorId, oldestId);
                 window.entries.erase(it);
                 window.order.pop_front();
@@ -359,18 +356,18 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
                 break;
             }
         }
-        if (const auto it = window.entries.constFind(command.envelope.commandId); it != window.entries.cend()) {
-            if (it->payloadHash != payloadHash) {
+        if (const auto it = window.entries.find(command.envelope.commandId); it != window.entries.end()) {
+            if (it->second.payloadHash != payloadHash) {
                 result.status = Async::Status::Failed;
                 result.error = {"idempotency-conflict",
                                 "Command ID was reused with a different payload"};
                 return execOutcome;
             }
-            execOutcome.reply = it->reply;
+            execOutcome.reply = it->second.reply;
             execOutcome.reply.request = request;
             execOutcome.reply.deduplicated = true;
-            execOutcome.mintedPlayInstanceId = it->playInstanceId;
-            execOutcome.effectWatermark = it->effectWatermark;
+            execOutcome.mintedPlayInstanceId = it->second.playInstanceId;
+            execOutcome.effectWatermark = it->second.effectWatermark;
             return execOutcome;
         }
         if (command.envelope.commandId <= window.evictedFloorId) {
@@ -394,15 +391,15 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
         std::scoped_lock lock(hostState.policyMutex);
         if (!hostState.dedupWindows.contains(dedupKey) && hostState.dedupWindows.size() >= 1024) {
             for (auto it = hostState.dedupWindows.begin(); it != hostState.dedupWindows.end(); ) {
-                auto &w = it.value();
+                auto &w = it->second;
                 while (!w.order.empty()) {
-                    const quint64 oldestId = w.order.front();
+                    const std::uint64_t oldestId = w.order.front();
                     const auto eIt = w.entries.find(oldestId);
                     if (eIt == w.entries.end()) {
                         w.order.pop_front();
                         continue;
                     }
-                    if (dedupWindowMs >= 0 && nowMs - eIt->recordedAtMs > dedupWindowMs) {
+                    if (dedupWindowMs >= 0 && nowMs - eIt->second.recordedAtMs > dedupWindowMs) {
                         w.evictedFloorId = std::max(w.evictedFloorId, oldestId);
                         w.entries.erase(eIt);
                         w.order.pop_front();
@@ -410,7 +407,7 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
                         break;
                     }
                 }
-                if (w.entries.isEmpty()) {
+                if (w.entries.empty()) {
                     it = hostState.dedupWindows.erase(it);
                 } else {
                     ++it;
@@ -421,15 +418,15 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
             }
         }
         auto &window = hostState.dedupWindows[dedupKey];
-        window.entries.insert(command.envelope.commandId,
-                              {command.envelope.commandId, payloadHash, nowMs, finalOutcome.reply,
-                               finalOutcome.mintedPlayInstanceId, finalOutcome.effectWatermark});
+        window.entries[command.envelope.commandId] =
+            {command.envelope.commandId, payloadHash, nowMs, finalOutcome.reply,
+             finalOutcome.mintedPlayInstanceId, finalOutcome.effectWatermark};
         window.order.push_back(command.envelope.commandId);
-        const int cap = std::max(1, dedupMaxEntries);
+        const auto cap = static_cast<std::size_t>(std::max(1, dedupMaxEntries));
         while (window.entries.size() > cap && !window.order.empty()) {
-            const quint64 oldestId = window.order.front();
+            const std::uint64_t oldestId = window.order.front();
             window.order.pop_front();
-            if (window.entries.remove(oldestId) > 0) {
+            if (window.entries.erase(oldestId) > 0) {
                 window.evictedFloorId = std::max(window.evictedFloorId, oldestId);
             }
         }
@@ -440,10 +437,10 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
     using Kind = CoreCommand::Kind;
 
     // I9: Track-targeted play_instance fence vs expressly global hardware transport.
-    if (!command.globalTransport && !command.expectedPlayInstanceId.isEmpty()) {
-        const QString activePi = QString::fromStdString(player->playInstanceId());
+    if (!command.globalTransport && !command.expectedPlayInstanceId.empty()) {
+        const std::string activePi = player->playInstanceId();
         const auto activeState = player->playInstanceState();
-        const bool activeAddressable = !activePi.isEmpty()
+        const bool activeAddressable = !activePi.empty()
             && activeState != muzaiten::PlayInstanceState::None
             && activeState != muzaiten::PlayInstanceState::Ended
             && activeState != muzaiten::PlayInstanceState::Refused;
@@ -459,7 +456,7 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
     // I9: Class B occurrence/anchor resolution for row-addressed commands.
     int resolvedPlayAtRow = -1;
     int resolvedRefreshRow = -1;
-    QVector<int> rows;
+    std::vector<int> rows;
     int resolvedMoveDestination = command.destination;
     if (command.kind == Kind::PlayAt) {
         resolvedPlayAtRow = publisher.resolveOccurrenceRow(command.row);
@@ -492,13 +489,13 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
                 recordDedup(execOutcome);
                 return execOutcome;
             }
-            rows.append(resolved);
+            rows.push_back(resolved);
         }
         if (command.kind == Kind::MoveRows) {
             if (command.moveTargetKind == CoreCommand::MoveTargetKind::BeforeStart) {
                 resolvedMoveDestination = 0;
             } else if (command.moveTargetKind == CoreCommand::MoveTargetKind::AfterOccurrence) {
-                const int anchorIdx = player->indexOfOccurrence(command.afterOccurrenceId.toStdString());
+                const int anchorIdx = player->indexOfOccurrence(command.afterOccurrenceId);
                 if (anchorIdx < 0) {
                     result.status = Async::Status::Failed;
                     result.error = {"anchor-missing",
@@ -506,7 +503,7 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
                     recordDedup(execOutcome);
                     return execOutcome;
                 }
-                if (rows.contains(anchorIdx)) {
+                if (std::ranges::find(rows, anchorIdx) != rows.end()) {
                     result.status = Async::Status::Failed;
                     result.error = {"anchor-in-moved-set",
                                     "Move anchor occurrence cannot be part of the moved set"};
@@ -589,7 +586,7 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
         break;
     default: break;
     }
-    const std::string effectiveActorStd = effectiveActor.toStdString();
+
     switch (command.kind) {
     case Kind::Play: player->play(); break;
     case Kind::Pause: player->pause(); break;
@@ -609,10 +606,10 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
         player->playAt(resolvedPlayAtRow, command.notifyScrobbler, command.startPaused,
                        command.explicitJump, command.userInitiated); break;
     case Kind::AppendAndPlay:
-        if (!command.tracks.isEmpty()) {
+        if (!command.tracks.empty()) {
             auto tracks = command.tracks;
             core.hydrateExtensionTracks(tracks);
-            player->appendAndPlay(tracks.first(), effectiveActorStd);
+            player->appendAndPlay(tracks.front(), effectiveActor);
             core.scheduleExtensionQueueBackfill();
         }
         break;
@@ -620,53 +617,52 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
     case Kind::AppendTracks: {
         auto tracks = command.tracks;
         core.hydrateExtensionTracks(tracks);
-        std::vector<Track> trackVec(tracks.begin(), tracks.end());
-        if (command.kind == Kind::PlayTracksNext) player->playTracksNext(trackVec, effectiveActorStd);
-        else player->appendTracks(trackVec, effectiveActorStd);
+        if (command.kind == Kind::PlayTracksNext) player->playTracksNext(tracks, effectiveActor);
+        else player->appendTracks(tracks, effectiveActor);
         core.scheduleExtensionQueueBackfill();
         break;
     }
     case Kind::InjectTracks: {
         auto tracks = command.tracks;
         core.hydrateExtensionTracks(tracks);
-        player->injectTracks(std::vector<Track>(tracks.begin(), tracks.end()));
+        player->injectTracks(tracks);
         core.scheduleExtensionQueueBackfill();
         break;
     }
     case Kind::InsertTracksAt: {
         auto tracks = command.tracks;
         core.hydrateExtensionTracks(tracks);
-        player->insertTracksAt(command.destination, std::vector<Track>(tracks.begin(), tracks.end()), effectiveActorStd);
+        player->insertTracksAt(command.destination, tracks, effectiveActor);
         core.scheduleExtensionQueueBackfill();
         break;
     }
-    case Kind::MoveRows: player->moveRows(std::vector<int>(rows.begin(), rows.end()), resolvedMoveDestination, effectiveActorStd); break;
-    case Kind::RemoveRows: core.recordUserQueueRemovals(rows); player->removeRows(std::vector<int>(rows.begin(), rows.end()), effectiveActorStd); break;
+    case Kind::MoveRows: player->moveRows(rows, resolvedMoveDestination, effectiveActor); break;
+    case Kind::RemoveRows: core.recordUserQueueRemovals(rows); player->removeRows(rows, effectiveActor); break;
     case Kind::DeduplicateQueue: {
-        const int removed = player->deduplicateQueue(effectiveActorStd);
+        const int removed = player->deduplicateQueue(effectiveActor);
         core.notice(removed > 0
-            ? (removed == 1 ? QStringLiteral("Removed 1 duplicate track from queue")
-                            : QStringLiteral("Removed %1 duplicate tracks from queue").arg(removed))
-            : QStringLiteral("No duplicate tracks in queue"), 3000);
+            ? (removed == 1 ? std::string("Removed 1 duplicate track from queue")
+                            : std::format("Removed {} duplicate tracks from queue", removed))
+            : std::string("No duplicate tracks in queue"), 3000);
         break;
     }
     case Kind::UndoQueueEdit:
     case Kind::RedoQueueEdit: {
         const auto outcome = command.kind == Kind::UndoQueueEdit
-            ? player->undoQueueEditForActor(effectiveActorStd, command.undoPolicy)
-            : player->redoQueueEditForActor(effectiveActorStd, command.undoPolicy);
+            ? player->undoQueueEditForActor(effectiveActor, command.undoPolicy)
+            : player->redoQueueEditForActor(effectiveActor, command.undoPolicy);
         if (outcome.status == PlayerCore::UndoStatus::Applied) {
             core.notice(command.kind == Kind::UndoQueueEdit
-                ? QStringLiteral("Undid queue edit")
-                : QStringLiteral("Redid queue edit"), 2500);
+                ? "Undid queue edit"
+                : "Redid queue edit", 2500);
         } else if (outcome.status == PlayerCore::UndoStatus::Conflict) {
             result.status = Async::Status::Failed;
             result.error = {outcome.errorCode, outcome.errorMessage};
         }
         break;
     }
-    case Kind::ClearKeepingCurrent: player->clearKeepingCurrent(effectiveActorStd); break;
-    case Kind::ClearAll: player->clearAll(effectiveActorStd); break;
+    case Kind::ClearKeepingCurrent: player->clearKeepingCurrent(effectiveActor); break;
+    case Kind::ClearAll: player->clearAll(effectiveActor); break;
     case Kind::CollapsePlayNext: player->collapsePlayNext(); break;
     case Kind::ResetQueue:
     case Kind::ReplaceQueueAbsolute:
@@ -678,16 +674,16 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
             : (command.kind == Kind::ReplaceQueueAbsolute
                 ? PlayerCore::QueueResetIntent::IntentionalReplace
                 : command.resetIntent);
-        player->resetQueue(std::vector<Track>(tracks.begin(), tracks.end()), command.index, command.boundary, intent, effectiveActorStd, command.recordUndo);
+        player->resetQueue(tracks, command.index, command.boundary, intent, effectiveActor, command.recordUndo);
         core.scheduleExtensionQueueBackfill();
         break;
     }
     case Kind::ReplaceAndPlay: {
         auto tracks = command.tracks;
         core.hydrateExtensionTracks(tracks);
-        player->resetQueue(std::vector<Track>(tracks.begin(), tracks.end()), command.index, command.boundary,
+        player->resetQueue(tracks, command.index, command.boundary,
                            PlayerCore::QueueResetIntent::IntentionalReplace,
-                           effectiveActorStd, command.recordUndo);
+                           effectiveActor, command.recordUndo);
         if (command.index >= 0 && command.index < static_cast<int>(player->queue().size()))
             player->playAt(command.index, command.notifyScrobbler, command.startPaused,
                            command.explicitJump, command.userInitiated);
@@ -720,17 +716,11 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
         }
         break;
     }
-    case Kind::PresentTrack: if (!command.tracks.isEmpty()) player->presentTrack(command.tracks.first()); break;
-    case Kind::PatchTracks: player->patchTracksFromMetadata(std::vector<Track>(command.tracks.begin(), command.tracks.end())); break;
-    case Kind::MarkMissing: {
-        std::vector<std::string> pathVec;
-        pathVec.reserve(static_cast<std::size_t>(command.paths.size()));
-        for (const auto &p : command.paths) pathVec.push_back(p.toStdString());
-        player->markTracksMissing(pathVec);
-        break;
-    }
-    case Kind::UpdateRating: player->updateTrackRating(command.text.toStdString(), static_cast<int>(command.number), command.flag, true, command.subject.toStdString(), command.ownerKey); break;
-    case Kind::ApplyRatingSync: player->applyRatingSync(command.text.toStdString(), static_cast<int>(command.number)); break;
+    case Kind::PresentTrack: if (!command.tracks.empty()) player->presentTrack(command.tracks.front()); break;
+    case Kind::PatchTracks: player->patchTracksFromMetadata(command.tracks); break;
+    case Kind::MarkMissing: player->markTracksMissing(command.paths); break;
+    case Kind::UpdateRating: player->updateTrackRating(command.text, static_cast<int>(command.number), command.flag, true, command.subject, command.ownerKey); break;
+    case Kind::ApplyRatingSync: player->applyRatingSync(command.text, static_cast<int>(command.number)); break;
     case Kind::PrepareNext: player->prepareNext(); break;
     case Kind::ArmStopAfterMinutes: player->armStopAfterMinutes(static_cast<int>(command.number)); break;
     case Kind::ArmStopAfterDuration: player->armStopAfterDuration(std::chrono::milliseconds(command.number)); break;
@@ -738,7 +728,7 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
     case Kind::CancelStopAfter: player->cancelStopAfter(); break;
     case Kind::ResolveDsdTakeover: {
         const auto tier = command.envelope.accessTier.value_or(muzaiten::ClientAccessTier::Interactive);
-        const auto promptReply = output->resolveDsdTakeover(static_cast<quint64>(command.number), command.flag, tier);
+        const auto promptReply = output->resolveDsdTakeover(static_cast<std::uint64_t>(command.number), command.flag, tier);
         if (promptReply.status != muzaiten::PromptReplyStatus::Accepted) {
             result.status = Async::Status::Failed;
             result.error = {promptReply.errorCode, promptReply.errorMessage};
@@ -757,13 +747,13 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
     case Kind::StartArtistRadio:
         if (!core.startArtistRadio(command.text, {.beforeQueueReplaced = {}, .finished = [&core, coreAlive = core.aliveToken()](AppCore::RadioStartOutcome outcome) {
                 if (coreAlive.alive() && outcome == AppCore::RadioStartOutcome::Unavailable)
-                    core.notice(QStringLiteral("Start Artist Radio: artist or candidate pool is unavailable"), 5000);
+                    core.notice("Start Artist Radio: artist or candidate pool is unavailable", 5000);
             }, .stillAccepted = {}, .commitAcceptance = {}})) result.status = Async::Status::Failed;
         break;
     case Kind::StartTasteRadio: {
         const auto started = core.startTasteRadio(command.text, {.beforeQueueReplaced = {}, .finished = [&core, coreAlive = core.aliveToken()](AppCore::RadioStartOutcome outcome) {
             if (coreAlive.alive() && outcome == AppCore::RadioStartOutcome::Unavailable)
-                core.notice(QStringLiteral("Taste radio: seed or candidate pool is unavailable"), 5000);
+                core.notice("Taste radio: seed or candidate pool is unavailable", 5000);
         }, .stillAccepted = {}, .commitAcceptance = {}});
         if (started != AppCore::TasteRadioStart::Started) {
             result.status = Async::Status::Failed;
@@ -776,7 +766,7 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
     case Kind::StartMix:
         if (!core.startMix(command.text, {.beforeQueueReplaced = {}, .finished = [&core, coreAlive = core.aliveToken()](AppCore::RadioStartOutcome outcome) {
                 if (coreAlive.alive() && outcome == AppCore::RadioStartOutcome::Unavailable)
-                    core.notice(QStringLiteral("Not enough listening data for this mix yet"), 5000);
+                    core.notice("Not enough listening data for this mix yet", 5000);
             }, .stillAccepted = {}, .commitAcceptance = {}})) result.status = Async::Status::Failed;
         break;
     case Kind::StopRadio: core.stopRadio(); break;
@@ -795,7 +785,7 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
     if (result.status == Async::Status::Failed) {
         if (result.error.code.empty())
             result.error = {"command_refused", "The requested action is unavailable"};
-        core.notice(QString::fromStdString(result.error.message), 5000);
+        core.notice(result.error.message, 5000);
     }
     publisher.publish();
     const Async::Revision watermark = publisher.revision();
@@ -813,6 +803,7 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
 }
 
 RuntimeHost::RuntimeHost() : RuntimeHost(Mode::Threaded, {}) {}
+
 RuntimeHost::RuntimeHost(Mode mode, BackendFactory factory)
     : m_hostLoop(&muzaiten::native::EventLoop::requireCurrent())
     , m_state(std::make_shared<State>())
@@ -848,13 +839,13 @@ SnapshotPublisher *RuntimeHost::inlinePublisher() const
     return m_state->publisher.get();
 }
 
-QString RuntimeHost::storeGeneration() const
+std::string RuntimeHost::storeGeneration() const
 {
     std::scoped_lock lock(m_state->policyMutex);
     return m_state->storeGeneration;
 }
 
-void RuntimeHost::setStoreGeneration(QString generation)
+void RuntimeHost::setStoreGeneration(std::string generation)
 {
     {
         std::scoped_lock lock(m_state->policyMutex);
@@ -870,7 +861,7 @@ void RuntimeHost::setStoreGeneration(QString generation)
     }
 }
 
-quint64 RuntimeHost::incarnation() const
+std::uint64_t RuntimeHost::incarnation() const
 {
     std::scoped_lock lock(m_state->policyMutex);
     return m_state->incarnation;
@@ -893,7 +884,7 @@ void RuntimeHost::bumpIncarnation()
     }
 }
 
-void RuntimeHost::setClock(std::function<qint64()> clock)
+void RuntimeHost::setClock(std::function<std::int64_t()> clock)
 {
     {
         std::scoped_lock lock(m_state->policyMutex);
@@ -909,7 +900,7 @@ void RuntimeHost::setClock(std::function<qint64()> clock)
     }
 }
 
-void RuntimeHost::setDedupPolicy(qint64 windowMs, int maxEntriesPerActor)
+void RuntimeHost::setDedupPolicy(std::int64_t windowMs, int maxEntriesPerActor)
 {
     const int capped = std::max(1, maxEntriesPerActor);
     {
@@ -937,13 +928,13 @@ bool RuntimeHost::pollPromptDeadlines()
 
 CommandAdmission RuntimeHost::admitCommand(Async::RequestId request, CoreCommand command)
 {
-    const quint64 effectiveCommandId = command.envelope.commandId != 0
+    const std::uint64_t effectiveCommandId = command.envelope.commandId != 0
         ? command.envelope.commandId
         : request;
-    const QString effectiveActor = command.envelope.actorId.isEmpty()
-        ? QString::fromStdString(PlayerCore::defaultActorId())
+    const std::string effectiveActor = command.envelope.actorId.empty()
+        ? PlayerCore::defaultActorId()
         : command.envelope.actorId;
-    quint64 hostIncarnation = 1;
+    std::uint64_t hostIncarnation = 1;
     {
         std::scoped_lock lock(m_state->policyMutex);
         hostIncarnation = m_state->incarnation;
@@ -1026,15 +1017,15 @@ CommandAdmission RuntimeHost::admitCommand(Async::RequestId request, CoreCommand
                     false};
         }
     }
-    QString hostGeneration;
+    std::string hostGeneration;
     {
         std::scoped_lock lock(m_state->policyMutex);
         hostGeneration = m_state->storeGeneration;
     }
-    const QString cmdGeneration = !command.envelope.storeGeneration.isEmpty()
+    const std::string cmdGeneration = !command.envelope.storeGeneration.empty()
         ? command.envelope.storeGeneration
         : command.storeGeneration;
-    const bool genMismatch = hostGeneration.isEmpty() ? !cmdGeneration.isEmpty() : (cmdGeneration != hostGeneration);
+    const bool genMismatch = hostGeneration.empty() ? !cmdGeneration.empty() : (cmdGeneration != hostGeneration);
     if (genMismatch) {
         return {CommandAdmission::Status::Refused, request, effectiveCommandId,
                 m_state->latestSnapshotRevision.load(std::memory_order_acquire), hostIncarnation,
@@ -1087,15 +1078,15 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
         try {
             generation.checkIsolatedProfile();
         } catch (const StoreGeneration::Refusal &failure) {
-            const StartupStorage::Report report{{{QStringLiteral("catalogue"), QString::fromStdString(failure.path),
-                QString::fromUtf8(failure.what()), true}}, QStringLiteral("initialize")};
+            const StartupStorage::Report report{{{"catalogue", failure.path,
+                std::string(failure.what()), true}}, "initialize"};
             muzaiten::native::postGuarded(*hostLoop, hostAlive, [this, report] { startupFailed(report); });
             return;
         }
         auto path = HistoryPath::checked(generation.profile(), *catalogue);
         if (!path) {
-            const StartupStorage::Report report{{{QStringLiteral("catalogue"), {},
-                QString::fromStdString(path.error().detail), true}}, QStringLiteral("initialize")};
+            const StartupStorage::Report report{{{"catalogue", {},
+                path.error().detail, true}}, "initialize"};
             muzaiten::native::postGuarded(*hostLoop, hostAlive, [this, report] { startupFailed(report); });
             return;
         }
@@ -1103,8 +1094,8 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
     }
     if (pair) {
         std::scoped_lock lock(m_state->policyMutex);
-        if (m_state->storeGeneration.isEmpty()) {
-            m_state->storeGeneration = QString::fromStdString(pair->corePath().generationId().text());
+        if (m_state->storeGeneration.empty()) {
+            m_state->storeGeneration = pair->corePath().generationId().text();
         }
     }
     if (m_mode == Mode::Threaded) {
@@ -1130,10 +1121,10 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                 pair ? &*pair : nullptr, false);
             auto &core = *state->core;
             {
-                QString initialGen;
-                quint64 initialInc = 1;
-                std::function<qint64()> initialClock;
-                qint64 initialWindowMs = 60000;
+                std::string initialGen;
+                std::uint64_t initialInc = 1;
+                std::function<std::int64_t()> initialClock;
+                std::int64_t initialWindowMs = 60000;
                 int initialMaxEntries = 256;
                 {
                     std::scoped_lock lock(state->policyMutex);
@@ -1143,7 +1134,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                     initialWindowMs = state->dedupWindowMs;
                     initialMaxEntries = state->dedupMaxEntriesPerActor;
                 }
-                if (!initialGen.isEmpty()) core.setIpcStoreGeneration(initialGen);
+                if (!initialGen.empty()) core.setIpcStoreGeneration(initialGen);
                 while (core.ipcIncarnation() < initialInc) core.bumpIpcIncarnation();
                 if (initialClock) core.setIpcClock(std::move(initialClock));
                 core.setIpcDedupPolicy(initialWindowMs, initialMaxEntries);
@@ -1163,9 +1154,8 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                 runtimeAlive,
                 [runtimeLoop, runtimeAlive, state](const muzaiten::PlayInstanceId &playInstanceId, muzaiten::PlayInstanceState piState, const std::string &) {
                     if (playInstanceId.empty()) return;
-                    const QString qId = QString::fromStdString(playInstanceId);
                     if (piState == muzaiten::PlayInstanceState::None) {
-                        state->trackedPlayInstances.remove(qId);
+                        state->trackedPlayInstances.erase(playInstanceId);
                         return;
                     }
                     if (piState == muzaiten::PlayInstanceState::Ended
@@ -1174,8 +1164,8 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                         // after playInstanceChanged and erase the entry themselves. Defer
                         // fallback cleanup so terminal transitions that do not emit a milestone
                         // (such as Paused -> Ended) cannot leak tracked entries.
-                        muzaiten::native::postGuarded(*runtimeLoop, runtimeAlive, [state, qId] {
-                            state->trackedPlayInstances.remove(qId);
+                        muzaiten::native::postGuarded(*runtimeLoop, runtimeAlive, [state, playInstanceId] {
+                            state->trackedPlayInstances.erase(playInstanceId);
                         });
                         return;
                     }
@@ -1184,33 +1174,33 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                          || piState == muzaiten::PlayInstanceState::Audible)
                         && state->activeMintedPlayInstanceId.empty()) {
                         state->activeMintedPlayInstanceId = playInstanceId;
-                        state->trackedPlayInstances.insert(qId, RuntimeHost::State::TrackedPlayInstance{
+                        state->trackedPlayInstances[playInstanceId] = RuntimeHost::State::TrackedPlayInstance{
                             state->activeRequest,
                             state->activeCommandId,
                             state->activeActorId,
                             playInstanceId,
                             false,
                             false,
-                        });
+                        };
                     }
                 }));
             state->nativeConns.push_back(core.player()->playInstanceDurable.connectScoped(
                 runtimeAlive,
                 [hostLoop, receiver, hostAlive, state](const muzaiten::PlayInstanceId &playInstanceId, const std::string &sessionId) {
-                    auto it = state->trackedPlayInstances.find(QString::fromStdString(playInstanceId));
-                    if (it == state->trackedPlayInstances.end() || it->terminalEmitted || it->durableEmitted) return;
-                    it->durableEmitted = true;
+                    auto it = state->trackedPlayInstances.find(playInstanceId);
+                    if (it == state->trackedPlayInstances.end() || it->second.terminalEmitted || it->second.durableEmitted) return;
+                    it->second.durableEmitted = true;
                     CommandMilestone milestone{
-                        it->request,
-                        it->commandId,
-                        it->actorId,
+                        it->second.request,
+                        it->second.commandId,
+                        it->second.actorId,
                         CommandMilestone::Stage::Durable,
                         0,
                         0,
                         playInstanceId,
                         {},
                         0,
-                        QString::fromStdString(sessionId),
+                        sessionId,
                         {},
                     };
                     if (state->inExecuteCommand) {
@@ -1227,13 +1217,13 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
             state->nativeConns.push_back(core.player()->playInstanceFirstAudible.connectScoped(
                 runtimeAlive,
                 [hostLoop, receiver, hostAlive, state](const muzaiten::PlayInstanceId &playInstanceId) {
-                    auto it = state->trackedPlayInstances.find(QString::fromStdString(playInstanceId));
-                    if (it == state->trackedPlayInstances.end() || it->terminalEmitted) return;
-                    it->terminalEmitted = true;
+                    auto it = state->trackedPlayInstances.find(playInstanceId);
+                    if (it == state->trackedPlayInstances.end() || it->second.terminalEmitted) return;
+                    it->second.terminalEmitted = true;
                     CommandMilestone milestone{
-                        it->request,
-                        it->commandId,
-                        it->actorId,
+                        it->second.request,
+                        it->second.commandId,
+                        it->second.actorId,
                         CommandMilestone::Stage::FirstAudible,
                         0,
                         0,
@@ -1259,13 +1249,13 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                 runtimeAlive,
                 [hostLoop, receiver, hostAlive, state](const muzaiten::PlayInstanceId &playInstanceId,
                                                        const muzaiten::PlayInstanceId &supersededByPlayInstanceId) {
-                    auto it = state->trackedPlayInstances.find(QString::fromStdString(playInstanceId));
-                    if (it == state->trackedPlayInstances.end() || it->terminalEmitted) return;
-                    it->terminalEmitted = true;
+                    auto it = state->trackedPlayInstances.find(playInstanceId);
+                    if (it == state->trackedPlayInstances.end() || it->second.terminalEmitted) return;
+                    it->second.terminalEmitted = true;
                     CommandMilestone milestone{
-                        it->request,
-                        it->commandId,
-                        it->actorId,
+                        it->second.request,
+                        it->second.commandId,
+                        it->second.actorId,
                         CommandMilestone::Stage::Superseded,
                         0,
                         0,
@@ -1291,13 +1281,13 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                 runtimeAlive,
                 [hostLoop, receiver, hostAlive, state](const muzaiten::PlayInstanceId &playInstanceId,
                                                        const std::string &errorCode, const std::string &errorMessage) {
-                    auto it = state->trackedPlayInstances.find(QString::fromStdString(playInstanceId));
-                    if (it == state->trackedPlayInstances.end() || it->terminalEmitted) return;
-                    it->terminalEmitted = true;
+                    auto it = state->trackedPlayInstances.find(playInstanceId);
+                    if (it == state->trackedPlayInstances.end() || it->second.terminalEmitted) return;
+                    it->second.terminalEmitted = true;
                     CommandMilestone milestone{
-                        it->request,
-                        it->commandId,
-                        it->actorId,
+                        it->second.request,
+                        it->second.commandId,
+                        it->second.actorId,
                         CommandMilestone::Stage::Failed,
                         0,
                         0,
@@ -1344,32 +1334,32 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
             forward(core.scrobbleRemovalChanged, &RuntimeHost::scrobbleRemovalChanged);
             state->nativeConns.push_back(core.listenBrainzHub()->tokenValidated.connectScoped(
                 runtimeAlive, [receiver, postHost](const std::string &dest, std::uint64_t id, ScrobbleTestResult res) {
-                    postHost([receiver, dest = QString::fromStdString(dest), id, res = std::move(res)]() mutable {
+                    postHost([receiver, dest, id, res = std::move(res)]() mutable {
                         receiver->scrobbleTokenValidated(dest, id, std::move(res));
                     });
                 }));
             state->nativeConns.push_back(core.listenBrainzHub()->backlogProcessed.connectScoped(
                 runtimeAlive, [receiver, postHost](const std::string &dest, int sent, int skipped, int remaining) {
-                    postHost([receiver, dest = QString::fromStdString(dest), sent, skipped, remaining] {
+                    postHost([receiver, dest, sent, skipped, remaining] {
                         receiver->scrobbleBacklogProcessed(dest, sent, skipped, remaining);
                     });
                 }));
             state->nativeConns.push_back(core.listenBrainzHub()->submissionFailed.connectScoped(
                 runtimeAlive, [receiver, postHost](const std::string &dest, const std::string &msg) {
-                    postHost([receiver, dest = QString::fromStdString(dest), msg = QString::fromStdString(msg)] {
+                    postHost([receiver, dest, msg] {
                         receiver->scrobbleSubmissionFailed(dest, msg);
                     });
                 }));
             state->nativeConns.push_back(core.lastFmScrobbler()->backlogProcessed.connectScoped(
                 runtimeAlive, [receiver, postHost](int sent, int skipped, int remaining) {
                     postHost([receiver, sent, skipped, remaining] {
-                        receiver->scrobbleBacklogProcessed(QString::fromStdString(ScrobbleDestinationConfig::lastFmId()), sent, skipped, remaining);
+                        receiver->scrobbleBacklogProcessed(ScrobbleDestinationConfig::lastFmId(), sent, skipped, remaining);
                     });
                 }));
             state->nativeConns.push_back(core.lastFmScrobbler()->submissionFailed.connectScoped(
                 runtimeAlive, [receiver, postHost](const std::string &message) {
-                    postHost([receiver, message = QString::fromStdString(message)] {
-                        receiver->scrobbleSubmissionFailed(QString::fromStdString(ScrobbleDestinationConfig::lastFmId()), message);
+                    postHost([receiver, message] {
+                        receiver->scrobbleSubmissionFailed(ScrobbleDestinationConfig::lastFmId(), message);
                     });
                 }));
             forward(core.extensionHost()->extensionsChanged, &RuntimeHost::extensionsChanged);
@@ -1406,33 +1396,35 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
             state->nativeConns.push_back(core.player()->trackUnresolvable.connectScoped(
                 runtimeAlive, [receiver, postHost](const Track &track) {
                     postHost([receiver, track] {
-                        receiver->playerEvent(QStringLiteral("unresolvable"), track, {}, {});
+                        receiver->playerEvent("unresolvable", track, {}, {});
                     });
                 }));
             state->nativeConns.push_back(core.player()->trackStartSkipped.connectScoped(
                 runtimeAlive, [receiver, postHost](const Track &track, const std::string &reason, std::string code) {
-                    postHost([receiver, track, reason = QString::fromStdString(reason), code = QString::fromStdString(code)] {
-                        receiver->playerEvent(QStringLiteral("skipped"), track, reason, code);
+                    postHost([receiver, track, reason, code = std::move(code)] {
+                        receiver->playerEvent("skipped", track, reason, code);
                     });
                 }));
             state->nativeConns.push_back(core.player()->stopAfterTriggered.connectScoped(
                 runtimeAlive, [receiver, postHost] {
                     postHost([receiver] {
-                        receiver->playerEvent(QStringLiteral("stop-after"), {}, {}, {});
+                        receiver->playerEvent("stop-after", {}, {}, {});
                     });
                 }));
             state->nativeConns.push_back(core.backend()->errorOccurred.connectScoped(
                 runtimeAlive, [receiver, postHost](std::string reason) {
-                    postHost([receiver, reason = QString::fromStdString(reason)] {
-                        receiver->playerEvent(QStringLiteral("error"), {}, reason, {});
+                    postHost([receiver, reason = std::move(reason)] {
+                        receiver->playerEvent("error", {}, reason, {});
                     });
                 }));
             RetainedLastFmApplicationConfig retainedLastFm;
             if (core.m_deliveryPath.legacyBridge && core.m_selectedHistory) {
-                retainedLastFm.apiKey = core.m_retainedScrobbles.value(QStringLiteral("lastfm.apiKey")).trimmed();
-                retainedLastFm.sharedSecret = core.m_retainedScrobbles.value(QStringLiteral("lastfm.sharedSecret")).trimmed();
+                if (const auto it = core.m_retainedScrobbles.find("lastfm.apiKey"); it != core.m_retainedScrobbles.end())
+                    retainedLastFm.apiKey = muzaiten::native::trimUnicode(it->second);
+                if (const auto it = core.m_retainedScrobbles.find("lastfm.sharedSecret"); it != core.m_retainedScrobbles.end())
+                    retainedLastFm.sharedSecret = muzaiten::native::trimUnicode(it->second);
             }
-            QString activeGeneration;
+            std::string activeGeneration;
             {
                 std::scoped_lock lock(state->policyMutex);
                 activeGeneration = state->storeGeneration;
@@ -1440,7 +1432,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
             RuntimeEnvironment environment{core.settings()->mirror(), core.database()->settingsMirror(),
                 core.scrobbleSettings().settingsMirror(), std::move(retainedLastFm),
                 generation.library(false), pair ? StoreFile{} : generation.playlists(false), core.legacyHistoryFile(), generation.settings(false),
-                QString::fromStdString(generation.features(false)), QString::fromStdString(generation.artwork(false)), core.storageWarnings(),
+                generation.features(false), generation.artwork(false), core.storageWarnings(),
                 core.ratingSyncService()->isolated(),
                 pair ? std::make_shared<const CorePath>(pair->corePath()) : nullptr, core.m_selectedHistory, core.m_deliveryPath,
                 core.extensionHost()->serviceRouting(), activeGeneration};
@@ -1475,12 +1467,12 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                         StartupTiming::mark("recovery_ready");
                         state->core->restoreQueueSession();
                         if (!state->core->publishExternalControls() && state->core->isHeadlessRuntime()) {
-                            const QString err = state->core->ipc()
-                                ? QString::fromStdString(state->core->ipc()->lastError())
-                                : QStringLiteral("IPC socket unavailable");
-                            const StartupStorage::Report report{{{QStringLiteral("ipc"),
-                                QString::fromStdString(IpcSocket::serverPath(AppPaths::stateDir(state->core->stores().profile(), false))),
-                                err, true}}, QStringLiteral("initialize")};
+                            const std::string err = state->core->ipc()
+                                ? state->core->ipc()->lastError()
+                                : std::string("IPC socket unavailable");
+                            const StartupStorage::Report report{{{"ipc",
+                                IpcSocket::serverPath(AppPaths::stateDir(state->core->stores().profile(), false)),
+                                err, true}}, "initialize"};
                             postHost([receiver, report] {
                                 if (receiver->m_stopping) return;
                                 receiver->startupFailed(report);
@@ -1527,7 +1519,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                     if (receiver->m_stopping) return;
                     if (!opened) {
                         const StartupStorage::Report report{{catalogueIssue(opened.error(), pair.get())},
-                            QStringLiteral("initialize")};
+                            "initialize"};
                         receiver->startupFailed(report);
                         return;
                     }
@@ -1571,12 +1563,12 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
         } catch (const StartupStorage::Failure &failure) {
             postHost([receiver, report = failure.report] { receiver->startupFailed(report); });
         } catch (const std::exception &) {
-            const StartupStorage::Report report{{{QStringLiteral("runtime"), {},
-                QStringLiteral("Runtime initialization failed"), true}}, QStringLiteral("initialize")};
+            const StartupStorage::Report report{{{"runtime", {},
+                "Runtime initialization failed", true}}, "initialize"};
             postHost([receiver, report] { receiver->startupFailed(report); });
         } catch (...) {
-            const StartupStorage::Report report{{{QStringLiteral("runtime"), {},
-                QStringLiteral("Runtime initialization failed"), true}}, QStringLiteral("initialize")};
+            const StartupStorage::Report report{{{"runtime", {},
+                "Runtime initialization failed", true}}, "initialize"};
             postHost([receiver, report] { receiver->startupFailed(report); });
         }
     };
@@ -1624,7 +1616,7 @@ void RuntimeHost::enqueue(Async::RequestId request, CoreCommand command)
                 return;
             }
             try {
-                const quint64 effectiveCommandId = command.envelope.commandId != 0
+                const std::uint64_t effectiveCommandId = command.envelope.commandId != 0
                     ? command.envelope.commandId
                     : request;
                 auto outcome = RuntimeHost::executeCommandWithMilestones(*state->core, *state->publisher, *state, request, command);
@@ -1669,21 +1661,19 @@ void RuntimeHost::enqueue(Async::RequestId request, CoreCommand command)
 }
 
 void RuntimeHost::enqueuePlaylist(muzaiten::native::AliveToken context, std::string id, muzaiten::domain::PlaylistCommand command,
-    std::function<void(QString, QStringList, QString)> done)
+    std::function<void(std::string, std::vector<std::string>, std::string)> done)
 {
     using namespace muzaiten::domain;
     auto *callerLoop = &muzaiten::native::EventLoop::requireCurrent();
     const auto receiver = !context.isEmpty() ? std::move(context) : m_alive.token();
     const auto finish = [callerLoop, receiver, done = std::move(done)](CoreResult<CoreCommandOutcome> result) {
         if (!receiver.alive() || !done) return;
-        muzaiten::native::postGuarded(*callerLoop, receiver, [done, result = std::move(result)] {
+        muzaiten::native::postGuarded(*callerLoop, receiver, [done, result = std::move(result)]() mutable {
             if (!result) {
-                done({}, {}, QString::fromStdString(result.error().detail));
+                done({}, {}, result.error().detail);
                 return;
             }
-            QStringList occurrences;
-            for (const auto &occurrence : result->occurrenceIds) occurrences.push_back(QString::fromStdString(occurrence));
-            done(QString::fromStdString(result->playlistId.value_or("")), std::move(occurrences), {});
+            done(result->playlistId.value_or(""), std::move(result->occurrenceIds), {});
         });
     };
     const auto unavailable = std::unexpected(CoreError{CoreErrorCode::Unopened, "Core playlist store is unavailable"});
@@ -1854,7 +1844,7 @@ void RuntimeHost::shutdown(std::chrono::milliseconds budget)
         if (state->core) state->core->beginShutdown(stopOwner, budget);
         else stopOwner(true);
     });
-    const qint64 timeout = std::max<qint64>(0, budget.count());
+    const std::int64_t timeout = std::max<std::int64_t>(0, budget.count());
     hostLoop->scheduleAfter(std::chrono::milliseconds(timeout), [receiver, hostAlive] {
         if (!hostAlive.alive() || receiver->m_drained) return;
         receiver->m_shutdownDeadlineExceeded = true;

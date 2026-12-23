@@ -7,18 +7,23 @@
 #include "playback/PlaybackBackend.h"
 #include "player/PlayerCore.h"
 
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
 struct RowRef {
     Async::Revision queueRevision = 0;
     int row = -1;
-    QString path;
-    QString occurrenceId;
-    QString storeGeneration;
+    std::string path;
+    std::string occurrenceId;
+    std::string storeGeneration;
 };
 
 template <typename T>
 struct DerivedValue {
     Async::Revision revision = 0;
-    QVector<Async::Revision> inputTokens;
+    std::vector<Async::Revision> inputTokens;
     T value{};
     bool valid = false;
 };
@@ -28,19 +33,19 @@ struct QueueSnapshot {
     Async::Revision contentRevision = 0;
     Async::Revision playlistRevision = 0;
     Async::Revision playlistDiffRevision = 0;
-    quint64 resetSerial = 0;
-    QVector<Track> tracks;
+    std::uint64_t resetSerial = 0;
+    std::vector<Track> tracks;
     int currentIndex = -1;
     int playNextInsertIndex = -1;
-    QString currentOccurrenceId;
-    QString playNextBoundaryOccurrenceId;
+    std::string currentOccurrenceId;
+    std::string playNextBoundaryOccurrenceId;
     bool canUndoEdit = false;
     bool canRedoEdit = false;
-    QString id;
-    QString sourceKind = QStringLiteral("queue");
-    qint64 sourcePlaylistId = 0;
-    QString sourcePlaylistCoreId;
-    QString sourceName;
+    std::string id;
+    std::string sourceKind = "queue";
+    std::int64_t sourcePlaylistId = 0;
+    std::string sourcePlaylistCoreId;
+    std::string sourceName;
     bool playlistLiveMirror = false;
     int playlistDiffAdded = 0;
     int playlistDiffRemoved = 0;
@@ -54,9 +59,9 @@ struct PlayerSnapshot {
     Track currentTrack;
     std::optional<MediaRendition> unverifiedRendition;
     ExtensionArtwork::PlaybackOffer playbackArtwork;
-    quint64 currentTrackSerial = 0;
-    quint64 currentTrackUpdateSerial = 0;
-    quint64 currentIndexSerial = 0;
+    std::uint64_t currentTrackSerial = 0;
+    std::uint64_t currentTrackUpdateSerial = 0;
+    std::uint64_t currentIndexSerial = 0;
     bool notifyScrobbler = true;
     bool userInitiated = false;
     double volume = 1.0;
@@ -73,9 +78,9 @@ struct PlayerSnapshot {
     int radioExploration = 30;
     int radioBatchSize = 15;
     int radioRefillThreshold = 5;
-    QString radioAnchorMode;
+    std::string radioAnchorMode;
     bool radioAdventurous = false;
-    QString activeTasteSeedName;
+    std::string activeTasteSeedName;
     bool analysisRunning = false;
     bool semanticModelRunning = false;
     bool scanBusy = false;
@@ -88,25 +93,24 @@ struct PlayerSnapshot {
     std::optional<PlayerCore::DsdTakeoverRequest> pendingDsdTakeover;
     PlaybackBackend::State state = PlaybackBackend::State::Stopped;
     bool hasSource = false;
-    qint64 positionMs = 0;
-    qint64 durationMs = 0;
+    std::int64_t positionMs = 0;
+    std::int64_t durationMs = 0;
     muzaiten::PlayInstanceId playInstanceId;
     muzaiten::PlayInstanceState playInstanceState = muzaiten::PlayInstanceState::None;
     muzaiten::TimebaseSnapshot timebase;
-    QString playbackStallReason;
-    QString playbackErrorCode;
-    QString playbackErrorMessage;
-    QString technicalInfo;
+    std::string playbackStallReason;
+    std::string playbackErrorCode;
+    std::string playbackErrorMessage;
+    std::string technicalInfo;
     OutputStatus output;
     PlaybackProfile playbackProfile;
     PlaybackBackend::DsdSupport dsdSupport;
     bool supportsSharedEndpoint = false;
     bool canReleaseOutputDevice = false;
     bool canTakeOverOutputDevice = false;
-    quint64 takeoverRequestId = 0;
-    QString takeoverDeviceLabel;
-    qint64 takeoverDeadlineMonotonicMs = 0;
+    std::uint64_t takeoverRequestId = 0;
+    std::string takeoverDeviceLabel;
+    std::int64_t takeoverDeadlineMonotonicMs = 0;
     int takeoverSecondsRemaining = 0;
     std::optional<muzaiten::RuntimePrompt> activePrompt;
 };
-

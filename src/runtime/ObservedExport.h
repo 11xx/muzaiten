@@ -1,35 +1,36 @@
 #pragma once
 
-#include "runtime/JsonQt.h"
 #include "musicdata/DocumentReader.h"
 #include "musicdata/TransformIO.h"
+#include "native/Crypto.h"
+#include "native/Json.h"
+#include "native/Utf8.h"
 
 #include <filesystem>
 #include <string>
+#include <string_view>
 
 namespace ObservedExport {
-inline bool publish(const muzaiten::native::Json &result, const QString &file)
+inline bool publish(const muzaiten::native::Json &result, const std::string &file)
 {
-    using namespace Qt::StringLiterals;
     namespace md = muzaiten::musicdata;
-    if (!file.startsWith(u'/') || file.contains(QChar::Null) || file.size() > 4096
-        || !file.endsWith(".mzt"_L1, Qt::CaseInsensitive)) return false;
-    const std::string encoded = file.toUtf8().toStdString();
-    const std::filesystem::path filePath(encoded);
+    if (file.empty() || file.front() != '/' || file.find('\0') != std::string::npos || file.size() > 4096
+        || file.size() < 4 || !muzaiten::native::equalsIgnoreCaseAscii(std::string_view(file).substr(file.size() - 4), ".mzt"))
+        return false;
+    const std::filesystem::path filePath(file);
     std::string normalized = filePath.lexically_normal().string();
     while (normalized.size() > 1 && normalized.back() == '/') normalized.pop_back();
-    if (normalized != encoded) return false;
+    if (normalized != file) return false;
     const std::filesystem::path parent = filePath.parent_path();
     std::error_code ec;
     const std::filesystem::path canonicalParent = std::filesystem::canonical(parent, ec);
     if (ec || canonicalParent != parent) return false;
     try {
-        const auto bytes = QByteArray::fromBase64(muzaiten::jsonqt::qstr(result, "mzt_base64").toLatin1(),
-                                                 QByteArray::AbortOnBase64DecodingErrors);
-        if (bytes.isEmpty()) return false;
+        const auto bytes = muzaiten::native::fromBase64(muzaiten::native::getString(result, "mzt_base64"), true);
+        if (!bytes || bytes->empty()) return false;
         md::TransformContext context({});
-        md::OutputStage stage(encoded.c_str(), context);
-        stage.output().write(bytes.constData(), bytes.size());
+        md::OutputStage stage(file.c_str(), context);
+        stage.output().write(reinterpret_cast<const char *>(bytes->data()), static_cast<std::streamsize>(bytes->size()));
         if (md::readDocument(stage.rewind()).carrier != md::Carrier::Mzt) return false;
         stage.publish();
         return true;
@@ -39,4 +40,4 @@ inline bool publish(const muzaiten::native::Json &result, const QString &file)
         return false;
     }
 }
-}
+} // namespace ObservedExport

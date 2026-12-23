@@ -182,9 +182,9 @@ CoreCommand FaultInjectingTransport::withReplay(CoreCommand base, const QString 
                                                 const QString &storeGeneration, quint64 incarnation,
                                                 quint64 commandId)
 {
-    base.storeGeneration = storeGeneration;
-    base.envelope.actorId = actorId;
-    base.envelope.storeGeneration = storeGeneration;
+    base.storeGeneration = storeGeneration.toStdString();
+    base.envelope.actorId = actorId.toStdString();
+    base.envelope.storeGeneration = storeGeneration.toStdString();
     base.envelope.incarnation = incarnation;
     base.envelope.commandId = commandId;
     return base;

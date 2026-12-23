@@ -1,8 +1,10 @@
 #include "native/Crypto.h"
 
 #include <sodium.h>
+#include <zlib.h>
 
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <utility>
@@ -364,6 +366,198 @@ bool constantTimeEquals(std::string_view a, std::string_view b) noexcept
     return constantTimeEquals(
         std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(a.data()), a.size()),
         std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(b.data()), b.size()));
+}
+
+std::string toHex(std::span<const uint8_t> data)
+{
+    return toHexLower(data);
+}
+
+std::string toHex(std::string_view data)
+{
+    return toHexLower(std::span<const uint8_t>(
+        reinterpret_cast<const uint8_t *>(data.data()), data.size()));
+}
+
+std::optional<std::vector<uint8_t>> fromHex(std::string_view hex)
+{
+    if ((hex.size() & 1u) != 0) {
+        return std::nullopt;
+    }
+    auto nibble = [](char ch) -> int {
+        if (ch >= '0' && ch <= '9') return ch - '0';
+        if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
+        if (ch >= 'A' && ch <= 'F') return 10 + (ch - 'A');
+        return -1;
+    };
+    std::vector<uint8_t> out;
+    out.resize(hex.size() / 2);
+    for (size_t i = 0; i < out.size(); ++i) {
+        const int hi = nibble(hex[i * 2]);
+        const int lo = nibble(hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0) {
+            return std::nullopt;
+        }
+        out[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    return out;
+}
+
+std::string toBase64(std::span<const uint8_t> data)
+{
+    static constexpr char kTable[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((data.size() + 2) / 3) * 4);
+    size_t i = 0;
+    while (i + 3 <= data.size()) {
+        const uint32_t v = (static_cast<uint32_t>(data[i]) << 16u)
+            | (static_cast<uint32_t>(data[i + 1]) << 8u)
+            | static_cast<uint32_t>(data[i + 2]);
+        out.push_back(kTable[(v >> 18u) & 0x3Fu]);
+        out.push_back(kTable[(v >> 12u) & 0x3Fu]);
+        out.push_back(kTable[(v >> 6u) & 0x3Fu]);
+        out.push_back(kTable[v & 0x3Fu]);
+        i += 3;
+    }
+    const size_t rem = data.size() - i;
+    if (rem == 1) {
+        const uint32_t v = static_cast<uint32_t>(data[i]) << 16u;
+        out.push_back(kTable[(v >> 18u) & 0x3Fu]);
+        out.push_back(kTable[(v >> 12u) & 0x3Fu]);
+        out.push_back('=');
+        out.push_back('=');
+    } else if (rem == 2) {
+        const uint32_t v = (static_cast<uint32_t>(data[i]) << 16u)
+            | (static_cast<uint32_t>(data[i + 1]) << 8u);
+        out.push_back(kTable[(v >> 18u) & 0x3Fu]);
+        out.push_back(kTable[(v >> 12u) & 0x3Fu]);
+        out.push_back(kTable[(v >> 6u) & 0x3Fu]);
+        out.push_back('=');
+    }
+    return out;
+}
+
+std::string toBase64(std::string_view data)
+{
+    return toBase64(std::span<const uint8_t>(
+        reinterpret_cast<const uint8_t *>(data.data()), data.size()));
+}
+
+std::optional<std::vector<uint8_t>> fromBase64(std::string_view b64, bool strict)
+{
+    auto decodeChar = [](unsigned char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return 26 + (c - 'a');
+        if (c >= '0' && c <= '9') return 52 + (c - '0');
+        if (c == '+') return 62;
+        if (c == '/') return 63;
+        return -1;
+    };
+    std::vector<uint8_t> out;
+    out.reserve((b64.size() * 3) / 4);
+    uint32_t buf = 0;
+    int bits = 0;
+    int padCount = 0;
+    bool sawPad = false;
+    for (const char ch : b64) {
+        const unsigned char u = static_cast<unsigned char>(ch);
+        if (u == '=') {
+            sawPad = true;
+            ++padCount;
+            if (strict && padCount > 2) return std::nullopt;
+            continue;
+        }
+        const int val = decodeChar(u);
+        if (val < 0) {
+            if (strict) return std::nullopt;
+            continue;
+        }
+        if (sawPad) {
+            if (strict) return std::nullopt;
+            continue;
+        }
+        buf = (buf << 6u) | static_cast<uint32_t>(val);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back(static_cast<uint8_t>((buf >> static_cast<unsigned>(bits)) & 0xFFu));
+        }
+    }
+    if (strict) {
+        if ((b64.size() % 4u) != 0) return std::nullopt;
+        if (bits > 0) {
+            if (padCount == 0) return std::nullopt;
+            if (bits == 6) return std::nullopt;
+            if (bits == 2 && padCount != 1) return std::nullopt;
+            if (bits == 4 && padCount != 2) return std::nullopt;
+            if ((buf & ((1u << static_cast<unsigned>(bits)) - 1u)) != 0u) return std::nullopt;
+        } else if (padCount != 0) {
+            return std::nullopt;
+        }
+    }
+    return out;
+}
+
+std::vector<uint8_t> zlibCompressPrefixed(std::span<const uint8_t> data, int level)
+{
+    if (data.empty()) {
+        return {0, 0, 0, 0};
+    }
+    if (data.size() > std::numeric_limits<uint32_t>::max()) {
+        return {};
+    }
+    const uLongf srcLen = static_cast<uLongf>(data.size());
+    uLongf destLen = ::compressBound(srcLen);
+    std::vector<uint8_t> out(4 + static_cast<size_t>(destLen));
+    const uint32_t rawLen = static_cast<uint32_t>(data.size());
+    out[0] = static_cast<uint8_t>((rawLen >> 24u) & 0xFFu);
+    out[1] = static_cast<uint8_t>((rawLen >> 16u) & 0xFFu);
+    out[2] = static_cast<uint8_t>((rawLen >> 8u) & 0xFFu);
+    out[3] = static_cast<uint8_t>(rawLen & 0xFFu);
+    const int zlevel = (level < -1 || level > 9) ? Z_DEFAULT_COMPRESSION : level;
+    const int rc = ::compress2(out.data() + 4, &destLen, data.data(), srcLen, zlevel);
+    if (rc != Z_OK) {
+        return {};
+    }
+    out.resize(4 + static_cast<size_t>(destLen));
+    return out;
+}
+
+std::vector<uint8_t> zlibCompressPrefixed(std::string_view data, int level)
+{
+    return zlibCompressPrefixed(
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(data.data()), data.size()),
+        level);
+}
+
+std::optional<std::vector<uint8_t>> zlibUncompressPrefixed(
+    std::span<const uint8_t> data,
+    size_t maxUncompressedBytes)
+{
+    if (data.size() < 4) {
+        return std::nullopt;
+    }
+    const uint32_t expectedLen = (static_cast<uint32_t>(data[0]) << 24u)
+        | (static_cast<uint32_t>(data[1]) << 16u)
+        | (static_cast<uint32_t>(data[2]) << 8u)
+        | static_cast<uint32_t>(data[3]);
+    if (expectedLen == 0) {
+        return std::vector<uint8_t>{};
+    }
+    if (expectedLen > maxUncompressedBytes) {
+        return std::nullopt;
+    }
+    std::vector<uint8_t> out(expectedLen);
+    uLongf actualLen = static_cast<uLongf>(expectedLen);
+    const int rc = ::uncompress(
+        out.data(), &actualLen,
+        data.data() + 4, static_cast<uLong>(data.size() - 4));
+    if (rc != Z_OK) {
+        return std::nullopt;
+    }
+    out.resize(static_cast<size_t>(actualLen));
+    return out;
 }
 
 // ---------------------------------------------------------------------------

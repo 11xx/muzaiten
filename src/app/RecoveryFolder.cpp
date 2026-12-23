@@ -1,8 +1,16 @@
 #include "app/RecoveryFolder.h"
+#include <cassert>
+#include <charconv>
+#include <cstdlib>
+#include <format>
+#include <map>
+#include <unordered_map>
+#include <unordered_set>
 #include "core/ScanReadWitness.h"
 
 #include "app/StorePathChecks.h"
-#include "runtime/JsonQt.h"
+#include "native/Json.h"
+#include "native/Utf8.h"
 #include "core/SdBusLoopDriver.h"
 #include "domain/CoreStore.h"
 #include "fs/FilePublish.h"
@@ -26,18 +34,17 @@
 #include <unistd.h>
 #include <vector>
 
-using namespace Qt::StringLiterals;
 using namespace muzaiten::domain;
 using muzaiten::native::Json;
-namespace jsonqt = muzaiten::jsonqt;
+namespace nj = muzaiten::native;
 namespace fs = std::filesystem;
 
 namespace {
 
-constexpr qint64 quietMs = 2000;
-constexpr qint64 startupDelayMs = 15000;
-constexpr qint64 maximumDelayMs = 60000;
-constexpr qint64 retryDelayMs = 30000;
+constexpr std::int64_t quietMs = 2000;
+constexpr std::int64_t startupDelayMs = 15000;
+constexpr std::int64_t maximumDelayMs = 60000;
+constexpr std::int64_t retryDelayMs = 30000;
 
 bool isTransientResourceRefusal(const CoreError &error)
 {
@@ -46,7 +53,7 @@ bool isTransientResourceRefusal(const CoreError &error)
         || error.detail.find("time limit") != std::string::npos;
 }
 
-QString pathOf(const Json &choice) { return jsonqt::qstr(choice, "folder"); }
+std::string pathOf(const Json &choice) { return nj::getString(choice, "folder"); }
 
 bool sameCut(const PairedCut &a, const PairedCut &b)
 {
@@ -54,20 +61,20 @@ bool sameCut(const PairedCut &a, const PairedCut &b)
         && a.historyFrontier == b.historyFrontier && a.applied == b.applied;
 }
 
-QString nativeName(const fs::path &path) { return QString::fromStdString(path.string()); }
+std::string nativeName(const fs::path &path) { return path.string(); }
 
-bool isValidNonNullUuid36(const QString &value)
+bool isValidNonNullUuid36(const std::string &value)
 {
     if (value.size() != 36) return false;
     bool nonZero = false;
-    for (qsizetype i = 0; i < 36; ++i) {
-        const char16_t c = value.at(i).unicode();
+    for (std::size_t i = 0; i < 36; ++i) {
+        const unsigned char c = static_cast<unsigned char>(value.at(i));
         if (i == 8 || i == 13 || i == 18 || i == 23) {
-            if (c != u'-') return false;
+            if (c != '-') return false;
         } else {
-            const bool hex = (c >= u'0' && c <= u'9') || (c >= u'a' && c <= u'f') || (c >= u'A' && c <= u'F');
+            const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
             if (!hex) return false;
-            if (c != u'0') nonZero = true;
+            if (c != '0') nonZero = true;
         }
     }
     return nonZero;
@@ -79,21 +86,21 @@ bool isReadOnlyMount(const fs::path &folder)
     return ::statvfs(folder.c_str(), &vfs) == 0 && (vfs.f_flag & ST_RDONLY) != 0;
 }
 
-bool pathIsDir(const QString &p)
+bool pathIsDir(const std::string &p)
 {
-    if (p.isEmpty()) return false;
+    if (p.empty()) return false;
     std::error_code ec;
-    return fs::is_directory(fs::path(p.toStdString()), ec);
+    return fs::is_directory(fs::path(p), ec);
 }
 
-QString parentDirPath(const QString &p)
+std::string parentDirPath(const std::string &p)
 {
     std::error_code ec;
-    fs::path abs = fs::absolute(fs::path(p.toStdString()), ec).lexically_normal();
+    fs::path abs = fs::absolute(fs::path(p), ec).lexically_normal();
     std::string out = abs.parent_path().string();
     if (out.empty()) out = "/";
     while (out.size() > 1 && out.back() == '/') out.pop_back();
-    return QString::fromStdString(out);
+    return out;
 }
 
 bool overlapsProfile(const fs::path &folder, const AppPaths::Profile &profile)
@@ -109,20 +116,16 @@ bool overlapsProfile(const fs::path &folder, const AppPaths::Profile &profile)
 CheckpointDirectoryIdentity directoryIdentity(const fs::path &folder, bool writable)
 {
     const auto name = nativeName(folder);
-    const std::string nameStd = name.toStdString();
+    const std::string nameStd = name;
     struct stat info {};
     if (::lstat(folder.c_str(), &info) != 0)
-        throw StorePaths::Refusal(nameStd, u"The recovery directory at %1 is unavailable. "
-            "Reconnect its volume or choose another location."_s.arg(name).toStdString());
+        throw StorePaths::Refusal(nameStd, std::format("The recovery directory at {} is unavailable. Reconnect its volume or choose another location.", name));
     if (S_ISLNK(info.st_mode) || !folder.is_absolute() || StorePaths::resolvedPath(nameStd) != folder)
-        throw StorePaths::Refusal(nameStd, u"The recovery directory path %1 uses a symbolic link. "
-            "Choose another location."_s.arg(name).toStdString());
+        throw StorePaths::Refusal(nameStd, std::format("The recovery directory path {} uses a symbolic link. Choose another location.", name));
     if (!S_ISDIR(info.st_mode) || info.st_uid != geteuid() || (info.st_mode & 077))
-        throw StorePaths::Refusal(nameStd, u"%1 must be a private directory owned by you. "
-            "Check its type, ownership and permissions or choose another location."_s.arg(name).toStdString());
+        throw StorePaths::Refusal(nameStd, std::format("{} must be a private directory owned by you. Check its type, ownership and permissions or choose another location.", name));
     if (writable && (::access(folder.c_str(), W_OK | X_OK) != 0 || isReadOnlyMount(folder)))
-        throw StorePaths::Refusal(nameStd, u"The recovery directory at %1 is read-only. "
-            "Check its permissions or choose a writable location."_s.arg(name).toStdString());
+        throw StorePaths::Refusal(nameStd, std::format("The recovery directory at {} is read-only. Check its permissions or choose a writable location.", name));
     return {info.st_dev, info.st_ino};
 }
 
@@ -132,16 +135,15 @@ std::optional<struct stat> recoveryMarkerFile(const fs::path &path)
         return StorePaths::privateFile(path);
     } catch (const StorePaths::Refusal &) {
         const auto name = nativeName(path);
-        throw StorePaths::Refusal(name.toStdString(), u"Cannot safely read the recovery identity file at %1. "
-            "Check its type, ownership and permissions or choose another location."_s.arg(name).toStdString());
+        throw StorePaths::Refusal(name, std::format("Cannot safely read the recovery identity file at {}. Check its type, ownership and permissions or choose another location.", name));
     }
 }
 
-QString folderMarker(const fs::path &folder, bool create)
+std::string folderMarker(const fs::path &folder, bool create)
 {
     const auto path = folder / ".muzaiten-recovery-folder";
     const auto name = nativeName(path);
-    const std::string nameStd = name.toStdString();
+    const std::string nameStd = name;
     auto info = recoveryMarkerFile(path);
     if (!info && create) {
         const std::string identity = muzaiten::native::randomUuidV4();
@@ -166,12 +168,10 @@ QString folderMarker(const fs::path &folder, bool create)
     }
     if (info && info->st_size == 36) {
         if (const auto bytes = muzaiten::native::readFileText(path, 37)) {
-            const auto identity = QString::fromLatin1(bytes->data(), static_cast<qsizetype>(bytes->size()));
-            if (isValidNonNullUuid36(identity)) return identity;
+            if (isValidNonNullUuid36(*bytes)) return *bytes;
         }
     }
-    throw StorePaths::Refusal(nameStd, u"The recovery directory identity is missing or invalid at %1. "
-        "Reconnect the original volume or choose another location."_s.arg(name).toStdString());
+    throw StorePaths::Refusal(nameStd, std::format("The recovery directory identity is missing or invalid at {}. Reconnect the original volume or choose another location.", name));
 }
 
 bool outsideAppStorage(const fs::path &path, const AppPaths::Profile &profile)
@@ -185,7 +185,7 @@ Json pointStatus(const CheckpointManifest &manifest)
     const auto &tip = manifest.segments.back();
     return Json{
         {"generation", tip.generation},
-        {"sha256", QByteArray(reinterpret_cast<const char *>(tip.digest.data()), tip.digest.size()).toHex().toStdString()},
+        {"sha256", muzaiten::native::toHex(std::span<const std::uint8_t>(tip.digest.data(), tip.digest.size()))},
         {"completed", std::to_string(manifest.completedAtMs)},
         {"core", std::to_string(manifest.cut.coreFrontier)},
         {"history", std::to_string(manifest.cut.historyFrontier)},
@@ -197,9 +197,9 @@ Json pointStatus(const CheckpointManifest &manifest)
 bool meetsCut(const Json &point, const PairedCut &cut)
 {
     return point.is_object() && !point.empty() && cut.complete()
-        && jsonqt::qstr(point, "core") == QString::number(cut.coreFrontier)
-        && jsonqt::qstr(point, "history") == QString::number(cut.historyFrontier)
-        && jsonqt::qstr(point, "pair") == QString::number(cut.applied);
+        && nj::getString(point, "core") == std::to_string(cut.coreFrontier)
+        && nj::getString(point, "history") == std::to_string(cut.historyFrontier)
+        && nj::getString(point, "pair") == std::to_string(cut.applied);
 }
 
 void drainMountTable(int fd)
@@ -209,9 +209,9 @@ void drainMountTable(int fd)
         while (::read(fd, buffer, sizeof buffer) > 0) {}
 }
 
-constexpr qint64 kMaxUiConfigFileBytes = 1024 * 1024;
+constexpr std::int64_t kMaxUiConfigFileBytes = 1024 * 1024;
 constexpr std::size_t kMaxUiConfigFiles = 128;
-constexpr qint64 kMaxUiConfigManifestBytes = 256 * 1024;
+constexpr std::int64_t kMaxUiConfigManifestBytes = 256 * 1024;
 constexpr int kMaxUiConfigTreeDepth = 4;
 constexpr auto kUiConfigDirName = "ui-config";
 constexpr auto kUiConfigManifestName = "manifest.json";
@@ -264,9 +264,9 @@ private:
 };
 
 struct UiConfigEntry {
-    QString rel;
-    QByteArray bytes;
-    QString sha256;
+    std::string rel;
+    std::string bytes;
+    std::string sha256;
 };
 
 struct RelParts {
@@ -286,117 +286,115 @@ enum class DirOpenPresence {
     Failed,
 };
 
-bool failUiConfig(QString *error, const QString &message)
+bool failUiConfig(std::string *error, const std::string &message)
 {
     if (error) *error = message;
     return false;
 }
 
-bool hasUnsafeRawPath(const QString &path)
+bool hasUnsafeRawPath(const std::string &path)
 {
-    if (path.isEmpty() || path.contains(QChar(u'\\')) || path.contains(QChar(u'\0'))) return true;
-    const auto parts = path.split(QChar(u'/'));
+    if (path.empty() || path.contains('\\') || path.contains('\0')) return true;
+    const auto parts = muzaiten::native::split(path, '/');
     for (const auto &part : parts) {
-        if (part == u".."_s || part == u"."_s) return true;
+        if (part == ".." || part == ".") return true;
     }
     return false;
 }
 
-QString stripTrailingSlashes(QString path)
+std::string stripTrailingSlashes(std::string path)
 {
-    while (path.size() > 1 && path.endsWith(QChar(u'/'))) path.chop(1);
+    while (path.size() > 1 && path.ends_with('/')) path.pop_back();
     return path;
 }
 
-bool isSafeLeafName(const QString &name)
+bool isSafeLeafName(const std::string &name)
 {
-    if (name.isEmpty() || name.size() > 255 || name == u"."_s || name == u".."_s || name.startsWith(QChar(u'.')))
+    if (name.empty() || name.size() > 255 || name == "." || name == ".." || name.starts_with('.'))
         return false;
-    for (const QChar ch : name) {
-        const char16_t code = ch.unicode();
-        if (ch == QChar(u'/') || ch == QChar(u'\\') || code < char16_t{0x20} || code == char16_t{0x7f}) return false;
+    for (const unsigned char code : name) {
+        if (code == '/' || code == '\\' || code < 0x20 || code == 0x7f) return false;
     }
     return true;
 }
 
-bool isAllowedUiConfigRelPath(const QString &rel)
+bool isAllowedUiConfigRelPath(const std::string &rel)
 {
-    if (rel.isEmpty() || rel.startsWith(QChar(u'/')) || rel.endsWith(QChar(u'/')) || rel.contains(QChar(u'\\'))
-        || rel.contains(QChar(u'\0')))
+    if (rel.empty() || rel.starts_with('/') || rel.ends_with('/') || rel.contains('\\')
+        || rel.contains('\0'))
         return false;
-    if (rel == u"config/muzaiten.conf"_s || rel == u"state/umber/workspace.state"_s) return true;
-    const auto parts = rel.split(QChar(u'/'));
-    if (parts.size() != 3 || parts.at(0) != u"config"_s) return false;
-    const QString &dirName = parts.at(1);
-    const QString &fileName = parts.at(2);
-    if (!isSafeLeafName(fileName)) return false;
-    if (dirName == u"layouts"_s)
-        return fileName.endsWith(u".layout"_s) || fileName.endsWith(u".json"_s);
-    if (dirName == u"skins"_s)
-        return fileName.endsWith(u".skin"_s);
+    if (rel == "config/muzaiten.conf" || rel == "state/umber/workspace.state") return true;
+    const auto parts = muzaiten::native::split(rel, '/');
+    if (parts.size() != 3 || parts.at(0) != "config") return false;
+    const std::string_view dirName = parts.at(1);
+    const std::string_view fileName = parts.at(2);
+    if (!isSafeLeafName(std::string(fileName))) return false;
+    if (dirName == "layouts")
+        return fileName.ends_with(".layout") || fileName.ends_with(".json");
+    if (dirName == "skins")
+        return fileName.ends_with(".skin");
     return false;
 }
 
-bool isValidSha256Hex(const QString &hex)
+bool isValidSha256Hex(const std::string &hex)
 {
     if (hex.size() != 64) return false;
-    for (const QChar ch : hex) {
-        const char16_t code = ch.unicode();
-        const bool ok = (code >= u'0' && code <= u'9') || (code >= u'a' && code <= u'f');
+    for (const unsigned char code : hex) {
+        const bool ok = (code >= '0' && code <= '9') || (code >= 'a' && code <= 'f');
         if (!ok) return false;
     }
     return true;
 }
 
-QString sha256Hex(const QByteArray &bytes)
+std::string sha256Hex(const std::string &bytes)
 {
-    return QString::fromStdString(muzaiten::native::sha256Hex(
-        std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(bytes.constData()), static_cast<size_t>(bytes.size()))));
+    return muzaiten::native::sha256Hex(
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(bytes.data()), static_cast<size_t>(bytes.size())));
 }
 
-RelParts splitValidatedRel(const QString &rel)
+RelParts splitValidatedRel(const std::string &rel)
 {
-    const auto parts = rel.split(QChar(u'/'));
+    const auto parts = muzaiten::native::split(rel, '/');
     RelParts result;
-    for (qsizetype i = 0; i + 1 < parts.size(); ++i)
-        result.subdirs.push_back(parts.at(i).toStdString());
-    result.leafName = parts.constLast().toStdString();
+    for (std::size_t i = 0; i + 1 < parts.size(); ++i)
+        result.subdirs.emplace_back(parts.at(i));
+    result.leafName = std::string(parts.back());
     return result;
 }
 
-bool validateRecoveryRoot(const QString &recoveryFolder, bool writable, fs::path &outFolder, QString *error)
+bool validateRecoveryRoot(const std::string &recoveryFolder, bool writable, fs::path &outFolder, std::string *error)
 {
     if (hasUnsafeRawPath(recoveryFolder))
-        return failUiConfig(error, u"The recovery directory path contains unsafe traversal components."_s);
-    const QString trimmed = stripTrailingSlashes(recoveryFolder);
-    const fs::path folder = StorePaths::absolute(trimmed.toStdString());
+        return failUiConfig(error, "The recovery directory path contains unsafe traversal components.");
+    const std::string trimmed = stripTrailingSlashes(recoveryFolder);
+    const fs::path folder = StorePaths::absolute(trimmed);
     try {
         (void)directoryIdentity(folder, writable);
     } catch (const StorePaths::Refusal &failure) {
-        return failUiConfig(error, QString::fromUtf8(failure.what()));
+        return failUiConfig(error, failure.what());
     }
     outFolder = folder;
     return true;
 }
 
-bool validateProfileCategoryDir(const QString &rawPath, const char *label, fs::path &outPath, bool &exists,
-                                QString *error)
+bool validateProfileCategoryDir(const std::string &rawPath, const char *label, fs::path &outPath, bool &exists,
+                                std::string *error)
 {
     exists = false;
-    const QString labelText = QString::fromLatin1(label);
-    if (rawPath.isEmpty())
-        return failUiConfig(error, u"The %1 directory path is empty."_s.arg(labelText));
+    const std::string labelText(label);
+    if (rawPath.empty())
+        return failUiConfig(error, std::format("The {} directory path is empty.", labelText));
     if (hasUnsafeRawPath(rawPath))
-        return failUiConfig(error, u"The %1 directory path contains unsafe traversal components."_s.arg(labelText));
-    const QString trimmed = stripTrailingSlashes(rawPath);
-    const fs::path absPath = StorePaths::absolute(trimmed.toStdString());
+        return failUiConfig(error, std::format("The {} directory path contains unsafe traversal components.", labelText));
+    const std::string trimmed = stripTrailingSlashes(rawPath);
+    const fs::path absPath = StorePaths::absolute(trimmed);
     if (!absPath.is_absolute())
-        return failUiConfig(error, u"The %1 directory path must be absolute."_s.arg(labelText));
+        return failUiConfig(error, std::format("The {} directory path must be absolute.", labelText));
     try {
-        if (StorePaths::resolvedPath(trimmed.toStdString()) != absPath)
-            return failUiConfig(error, u"The %1 directory path uses a symbolic link or alias."_s.arg(labelText));
+        if (StorePaths::resolvedPath(trimmed) != absPath)
+            return failUiConfig(error, std::format("The {} directory path uses a symbolic link or alias.", labelText));
     } catch (const StorePaths::Refusal &failure) {
-        return failUiConfig(error, QString::fromUtf8(failure.what()));
+        return failUiConfig(error, failure.what());
     }
     struct stat info {};
     if (::lstat(absPath.c_str(), &info) != 0) {
@@ -404,165 +402,164 @@ bool validateProfileCategoryDir(const QString &rawPath, const char *label, fs::p
             outPath = absPath;
             return true;
         }
-        return failUiConfig(error, u"Cannot inspect the %1 directory at %2."_s.arg(labelText, trimmed));
+        return failUiConfig(error, std::format("Cannot inspect the {} directory at {}.", labelText, trimmed));
     }
     if (S_ISLNK(info.st_mode))
-        return failUiConfig(error, u"Refusing symbolic link for the %1 directory at %2."_s.arg(labelText, trimmed));
+        return failUiConfig(error, std::format("Refusing symbolic link for the {} directory at {}.", labelText, trimmed));
     if (!S_ISDIR(info.st_mode) || info.st_uid != ::geteuid())
-        return failUiConfig(error, u"The %1 directory at %2 must be a directory owned by you."_s
-            .arg(labelText, trimmed));
+        return failUiConfig(error, std::format("The {} directory at {} must be a directory owned by you.", labelText, trimmed));
     outPath = absPath;
     exists = true;
     return true;
 }
 
-ReadPresence readRegularFileAt(int parentFd, const char *name, const QString &displayPath,
-                               qint64 maxBytes, bool requirePrivate, QByteArray &outBytes, QString *error)
+ReadPresence readRegularFileAt(int parentFd, const char *name, const std::string &displayPath,
+                               std::int64_t maxBytes, bool requirePrivate, std::string &outBytes, std::string *error)
 {
     outBytes.clear();
     struct stat linfo {};
     if (::fstatat(parentFd, name, &linfo, AT_SYMLINK_NOFOLLOW) != 0) {
         if (errno == ENOENT) return ReadPresence::Missing;
-        failUiConfig(error, u"Cannot inspect %1."_s.arg(displayPath));
+        failUiConfig(error, std::format("Cannot inspect {}.", displayPath));
         return ReadPresence::Failed;
     }
     if (S_ISLNK(linfo.st_mode)) {
-        failUiConfig(error, u"Refusing symbolic link at %1."_s.arg(displayPath));
+        failUiConfig(error, std::format("Refusing symbolic link at {}.", displayPath));
         return ReadPresence::Failed;
     }
     if (!S_ISREG(linfo.st_mode)) {
-        failUiConfig(error, u"Refusing non-regular file at %1."_s.arg(displayPath));
+        failUiConfig(error, std::format("Refusing non-regular file at {}.", displayPath));
         return ReadPresence::Failed;
     }
 
     const ScopedFd fd(::openat(parentFd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
     if (!fd) {
         if (errno == ELOOP) {
-            failUiConfig(error, u"Refusing symbolic link at %1."_s.arg(displayPath));
+            failUiConfig(error, std::format("Refusing symbolic link at {}.", displayPath));
         } else {
-            failUiConfig(error, u"Cannot open %1 for reading."_s.arg(displayPath));
+            failUiConfig(error, std::format("Cannot open {} for reading.", displayPath));
         }
         return ReadPresence::Failed;
     }
 
     struct stat st {};
     if (::fstat(fd.get(), &st) != 0) {
-        failUiConfig(error, u"Cannot inspect open file %1."_s.arg(displayPath));
+        failUiConfig(error, std::format("Cannot inspect open file {}.", displayPath));
         return ReadPresence::Failed;
     }
     if (!S_ISREG(st.st_mode)) {
-        failUiConfig(error, u"Refusing non-regular file at %1."_s.arg(displayPath));
+        failUiConfig(error, std::format("Refusing non-regular file at {}.", displayPath));
         return ReadPresence::Failed;
     }
     if (st.st_uid != ::geteuid()) {
-        failUiConfig(error, u"Refusing file not owned by you at %1."_s.arg(displayPath));
+        failUiConfig(error, std::format("Refusing file not owned by you at {}.", displayPath));
         return ReadPresence::Failed;
     }
     if (requirePrivate && (st.st_nlink != 1 || (st.st_mode & 077U) != 0U)) {
-        failUiConfig(error, u"Refusing unsafe file permissions or link count at %1."_s.arg(displayPath));
+        failUiConfig(error, std::format("Refusing unsafe file permissions or link count at {}.", displayPath));
         return ReadPresence::Failed;
     }
-    if (st.st_size < 0 || static_cast<qint64>(st.st_size) > maxBytes) {
-        failUiConfig(error, u"File %1 exceeds the maximum UI configuration snapshot size."_s.arg(displayPath));
+    if (st.st_size < 0 || static_cast<std::int64_t>(st.st_size) > maxBytes) {
+        failUiConfig(error, std::format("File {} exceeds the maximum UI configuration snapshot size.", displayPath));
         return ReadPresence::Failed;
     }
 
-    QByteArray buffer;
-    buffer.reserve(static_cast<qsizetype>(st.st_size));
+    std::string buffer;
+    buffer.reserve(static_cast<std::ptrdiff_t>(st.st_size));
     std::array<char, 16384> chunk {};
     for (;;) {
         const ssize_t got = ::read(fd.get(), chunk.data(), chunk.size());
         if (got < 0) {
             if (errno == EINTR) continue;
-            failUiConfig(error, u"Failed reading %1."_s.arg(displayPath));
+            failUiConfig(error, std::format("Failed reading {}.", displayPath));
             return ReadPresence::Failed;
         }
         if (got == 0) break;
-        if (static_cast<qint64>(buffer.size()) + static_cast<qint64>(got) > maxBytes) {
-            failUiConfig(error, u"File %1 exceeds the maximum UI configuration snapshot size."_s.arg(displayPath));
+        if (static_cast<std::int64_t>(buffer.size()) + static_cast<std::int64_t>(got) > maxBytes) {
+            failUiConfig(error, std::format("File {} exceeds the maximum UI configuration snapshot size.", displayPath));
             return ReadPresence::Failed;
         }
-        buffer.append(chunk.data(), static_cast<qsizetype>(got));
+        buffer.append(chunk.data(), static_cast<std::ptrdiff_t>(got));
     }
     outBytes = std::move(buffer);
     return ReadPresence::Present;
 }
 
-DirOpenPresence openSubdirNoFollow(int parentFd, const char *name, const QString &displayPath,
-                                   bool requirePrivate, ScopedFd &outFd, QString *error)
+DirOpenPresence openSubdirNoFollow(int parentFd, const char *name, const std::string &displayPath,
+                                   bool requirePrivate, ScopedFd &outFd, std::string *error)
 {
     outFd.reset();
     struct stat linfo {};
     if (::fstatat(parentFd, name, &linfo, AT_SYMLINK_NOFOLLOW) != 0) {
         if (errno == ENOENT) return DirOpenPresence::Missing;
-        failUiConfig(error, u"Cannot inspect directory %1."_s.arg(displayPath));
+        failUiConfig(error, std::format("Cannot inspect directory {}.", displayPath));
         return DirOpenPresence::Failed;
     }
     if (S_ISLNK(linfo.st_mode)) {
-        failUiConfig(error, u"Refusing symbolic link directory at %1."_s.arg(displayPath));
+        failUiConfig(error, std::format("Refusing symbolic link directory at {}.", displayPath));
         return DirOpenPresence::Failed;
     }
     if (!S_ISDIR(linfo.st_mode)) {
-        failUiConfig(error, u"Expected a directory at %1."_s.arg(displayPath));
+        failUiConfig(error, std::format("Expected a directory at {}.", displayPath));
         return DirOpenPresence::Failed;
     }
 
     ScopedFd fd(::openat(parentFd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     if (!fd) {
         if (errno == ELOOP) {
-            failUiConfig(error, u"Refusing symbolic link directory at %1."_s.arg(displayPath));
+            failUiConfig(error, std::format("Refusing symbolic link directory at {}.", displayPath));
         } else {
-            failUiConfig(error, u"Cannot open directory %1."_s.arg(displayPath));
+            failUiConfig(error, std::format("Cannot open directory {}.", displayPath));
         }
         return DirOpenPresence::Failed;
     }
     struct stat st {};
     if (::fstat(fd.get(), &st) != 0) {
-        failUiConfig(error, u"Cannot inspect open directory %1."_s.arg(displayPath));
+        failUiConfig(error, std::format("Cannot inspect open directory {}.", displayPath));
         return DirOpenPresence::Failed;
     }
     if (!S_ISDIR(st.st_mode) || st.st_uid != ::geteuid()) {
-        failUiConfig(error, u"Directory %1 must be owned by you."_s.arg(displayPath));
+        failUiConfig(error, std::format("Directory {} must be owned by you.", displayPath));
         return DirOpenPresence::Failed;
     }
     if (requirePrivate && (st.st_mode & 077U) != 0U) {
-        failUiConfig(error, u"Directory %1 must have private 0700 permissions."_s.arg(displayPath));
+        failUiConfig(error, std::format("Directory {} must have private 0700 permissions.", displayPath));
         return DirOpenPresence::Failed;
     }
     outFd = std::move(fd);
     return DirOpenPresence::Present;
 }
 
-bool ensureSubdirNoFollow(int parentFd, const char *name, const QString &displayPath,
-                          bool requirePrivate, ScopedFd &outFd, QString *error)
+bool ensureSubdirNoFollow(int parentFd, const char *name, const std::string &displayPath,
+                          bool requirePrivate, ScopedFd &outFd, std::string *error)
 {
     bool created = false;
     if (::mkdirat(parentFd, name, 0700U) == 0) {
         created = true;
     } else if (errno != EEXIST) {
-        return failUiConfig(error, u"Cannot create directory %1."_s.arg(displayPath));
+        return failUiConfig(error, std::format("Cannot create directory {}.", displayPath));
     }
     const auto presence = openSubdirNoFollow(parentFd, name, displayPath, requirePrivate, outFd, error);
     if (presence != DirOpenPresence::Present) {
         if (presence == DirOpenPresence::Missing)
-            return failUiConfig(error, u"Directory %1 disappeared during creation."_s.arg(displayPath));
+            return failUiConfig(error, std::format("Directory {} disappeared during creation.", displayPath));
         return false;
     }
     if (created && ::fsync(parentFd) != 0)
-        return failUiConfig(error, u"Cannot sync parent directory for %1."_s.arg(displayPath));
+        return failUiConfig(error, std::format("Cannot sync parent directory for {}.", displayPath));
     return true;
 }
 
-bool listDirectoryNames(int dirFd, const QString &displayPath, std::vector<std::string> &outNames, QString *error)
+bool listDirectoryNames(int dirFd, const std::string &displayPath, std::vector<std::string> &outNames, std::string *error)
 {
     outNames.clear();
     const int dupFd = ::fcntl(dirFd, F_DUPFD_CLOEXEC, 0);
     if (dupFd < 0)
-        return failUiConfig(error, u"Cannot inspect directory %1."_s.arg(displayPath));
+        return failUiConfig(error, std::format("Cannot inspect directory {}.", displayPath));
     ScopedDir dir(::fdopendir(dupFd));
     if (!dir) {
         ::close(dupFd);
-        return failUiConfig(error, u"Cannot read directory %1."_s.arg(displayPath));
+        return failUiConfig(error, std::format("Cannot read directory {}.", displayPath));
     }
     ::rewinddir(dir.get());
     for (;;) {
@@ -570,7 +567,7 @@ bool listDirectoryNames(int dirFd, const QString &displayPath, std::vector<std::
         const dirent *item = ::readdir(dir.get());
         if (!item) {
             if (errno != 0)
-                return failUiConfig(error, u"Failed reading directory %1."_s.arg(displayPath));
+                return failUiConfig(error, std::format("Failed reading directory {}.", displayPath));
             break;
         }
         const std::string_view name(item->d_name);
@@ -581,8 +578,8 @@ bool listDirectoryNames(int dirFd, const QString &displayPath, std::vector<std::
     return true;
 }
 
-bool collectFilteredDir(int parentFd, const char *subdirName, const fs::path &parentPath, const QString &relDir,
-                        bool allowJson, std::vector<UiConfigEntry> &entries, QString *error)
+bool collectFilteredDir(int parentFd, const char *subdirName, const fs::path &parentPath, const std::string &relDir,
+                        bool allowJson, std::vector<UiConfigEntry> &entries, std::string *error)
 {
     const fs::path dirPath = parentPath / subdirName;
     ScopedFd subFd;
@@ -594,36 +591,33 @@ bool collectFilteredDir(int parentFd, const char *subdirName, const fs::path &pa
     if (!listDirectoryNames(subFd.get(), nativeName(dirPath), names, error)) return false;
 
     for (const auto &rawName : names) {
-        const QString name = QString::fromStdString(rawName);
+        const std::string name = rawName;
         const bool match = allowJson
-            ? (name.endsWith(u".layout"_s) || name.endsWith(u".json"_s))
-            : name.endsWith(u".skin"_s);
+            ? (name.ends_with(".layout") || name.ends_with(".json"))
+            : name.ends_with(".skin");
         if (!match) continue;
         if (!isSafeLeafName(name))
-            return failUiConfig(error, u"Refusing unsafe UI configuration filename %1."_s
-                .arg(nativeName(dirPath / rawName)));
+            return failUiConfig(error, std::format("Refusing unsafe UI configuration filename {}.", nativeName(dirPath / rawName)));
         if (entries.size() >= kMaxUiConfigFiles)
-            return failUiConfig(error, u"UI configuration snapshot exceeds the limit of %1 files."_s
-                .arg(static_cast<qulonglong>(kMaxUiConfigFiles)));
-        QByteArray bytes;
+            return failUiConfig(error, std::format("UI configuration snapshot exceeds the limit of {} files.", static_cast<unsigned long long>(kMaxUiConfigFiles)));
+        std::string bytes;
         const auto presence = readRegularFileAt(subFd.get(), rawName.c_str(), nativeName(dirPath / rawName),
                                                 kMaxUiConfigFileBytes, false, bytes, error);
         if (presence == ReadPresence::Failed) return false;
         if (presence == ReadPresence::Missing) continue;
-        const QString rel = relDir + u"/"_s + name;
+        const std::string rel = relDir + "/" + name;
         if (!isAllowedUiConfigRelPath(rel))
-            return failUiConfig(error, u"Refusing unexpected UI configuration relative path %1."_s.arg(rel));
-        const QString digest = sha256Hex(bytes);
+            return failUiConfig(error, std::format("Refusing unexpected UI configuration relative path {}.", rel));
+        const std::string digest = sha256Hex(bytes);
         entries.push_back({rel, std::move(bytes), digest});
     }
     return true;
 }
 
-bool rejectUnsafeUiConfigTree(int dirFd, const fs::path &dirPath, int depth, QString *error)
+bool rejectUnsafeUiConfigTree(int dirFd, const fs::path &dirPath, int depth, std::string *error)
 {
     if (depth > kMaxUiConfigTreeDepth)
-        return failUiConfig(error, u"UI configuration snapshot directory depth limit exceeded at %1."_s
-            .arg(nativeName(dirPath)));
+        return failUiConfig(error, std::format("UI configuration snapshot directory depth limit exceeded at {}.", nativeName(dirPath)));
     std::vector<std::string> names;
     if (!listDirectoryNames(dirFd, nativeName(dirPath), names, error)) return false;
 
@@ -631,91 +625,83 @@ bool rejectUnsafeUiConfigTree(int dirFd, const fs::path &dirPath, int depth, QSt
         const fs::path childPath = dirPath / rawName;
         struct stat st {};
         if (::fstatat(dirFd, rawName.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0)
-            return failUiConfig(error, u"Cannot inspect snapshot entry %1."_s.arg(nativeName(childPath)));
+            return failUiConfig(error, std::format("Cannot inspect snapshot entry {}.", nativeName(childPath)));
         if (S_ISLNK(st.st_mode))
-            return failUiConfig(error, u"Refusing symbolic link inside UI configuration snapshot at %1."_s
-                .arg(nativeName(childPath)));
+            return failUiConfig(error, std::format("Refusing symbolic link inside UI configuration snapshot at {}.", nativeName(childPath)));
         if (st.st_uid != ::geteuid())
-            return failUiConfig(error, u"Refusing snapshot entry not owned by you at %1."_s
-                .arg(nativeName(childPath)));
+            return failUiConfig(error, std::format("Refusing snapshot entry not owned by you at {}.", nativeName(childPath)));
         if (S_ISDIR(st.st_mode)) {
             if ((st.st_mode & 077U) != 0U)
-                return failUiConfig(error, u"Snapshot directory %1 must have private 0700 permissions."_s
-                    .arg(nativeName(childPath)));
+                return failUiConfig(error, std::format("Snapshot directory {} must have private 0700 permissions.", nativeName(childPath)));
             ScopedFd subFd;
             const auto opened = openSubdirNoFollow(dirFd, rawName.c_str(), nativeName(childPath), true, subFd, error);
             if (opened != DirOpenPresence::Present) return false;
             if (!rejectUnsafeUiConfigTree(subFd.get(), childPath, depth + 1, error)) return false;
         } else if (S_ISREG(st.st_mode)) {
             if (st.st_nlink != 1 || (st.st_mode & 077U) != 0U)
-                return failUiConfig(error, u"Snapshot file %1 must have private 0600 permissions."_s
-                    .arg(nativeName(childPath)));
+                return failUiConfig(error, std::format("Snapshot file {} must have private 0600 permissions.", nativeName(childPath)));
         } else {
-            return failUiConfig(error, u"Refusing non-regular file inside UI configuration snapshot at %1."_s
-                .arg(nativeName(childPath)));
+            return failUiConfig(error, std::format("Refusing non-regular file inside UI configuration snapshot at {}.", nativeName(childPath)));
         }
     }
     return true;
 }
 
 bool publishPrivateFile(int parentFd, const char *leafName, const fs::path &fullPath,
-                        const QByteArray &bytes, QString *error)
+                        const std::string &bytes, std::string *error)
 {
     struct stat existing {};
     if (::fstatat(parentFd, leafName, &existing, AT_SYMLINK_NOFOLLOW) == 0) {
         if (S_ISLNK(existing.st_mode))
-            return failUiConfig(error, u"Refusing to overwrite symbolic link at %1."_s.arg(nativeName(fullPath)));
+            return failUiConfig(error, std::format("Refusing to overwrite symbolic link at {}.", nativeName(fullPath)));
         if (!S_ISREG(existing.st_mode))
-            return failUiConfig(error, u"Refusing to overwrite non-regular file at %1."_s.arg(nativeName(fullPath)));
+            return failUiConfig(error, std::format("Refusing to overwrite non-regular file at {}.", nativeName(fullPath)));
         if (existing.st_uid != ::geteuid() || existing.st_nlink != 1)
-            return failUiConfig(error, u"Refusing to overwrite unsafe file at %1."_s.arg(nativeName(fullPath)));
+            return failUiConfig(error, std::format("Refusing to overwrite unsafe file at {}.", nativeName(fullPath)));
     } else if (errno != ENOENT) {
-        return failUiConfig(error, u"Cannot inspect destination file %1."_s.arg(nativeName(fullPath)));
+        return failUiConfig(error, std::format("Cannot inspect destination file {}.", nativeName(fullPath)));
     }
 
     if (FilePublish::publish(
             fullPath.string(),
-            std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(bytes.constData()),
+            std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(bytes.data()),
                                           static_cast<std::size_t>(bytes.size())),
             /*replace=*/true) != FilePublish::Outcome::Published)
-        return failUiConfig(error, u"Cannot atomically publish %1."_s.arg(nativeName(fullPath)));
+        return failUiConfig(error, std::format("Cannot atomically publish {}.", nativeName(fullPath)));
 
     const ScopedFd written(::openat(parentFd, leafName, O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
     if (!written)
-        return failUiConfig(error, u"Cannot verify published file %1."_s.arg(nativeName(fullPath)));
+        return failUiConfig(error, std::format("Cannot verify published file {}.", nativeName(fullPath)));
     struct stat after {};
     if (::fstat(written.get(), &after) != 0 || !S_ISREG(after.st_mode) || after.st_uid != ::geteuid()
         || after.st_nlink != 1)
-        return failUiConfig(error, u"Published file %1 failed ownership or type verification."_s
-            .arg(nativeName(fullPath)));
+        return failUiConfig(error, std::format("Published file {} failed ownership or type verification.", nativeName(fullPath)));
     if (::fchmod(written.get(), 0600U) != 0)
-        return failUiConfig(error, u"Cannot set private 0600 permissions on %1."_s.arg(nativeName(fullPath)));
+        return failUiConfig(error, std::format("Cannot set private 0600 permissions on {}.", nativeName(fullPath)));
     if (::fsync(written.get()) != 0)
-        return failUiConfig(error, u"Cannot sync published file %1."_s.arg(nativeName(fullPath)));
+        return failUiConfig(error, std::format("Cannot sync published file {}.", nativeName(fullPath)));
     return true;
 }
 
-bool pruneStaleUiConfig(int dirFd, const fs::path &dirPath, const QString &relPrefix,
-                        const std::set<QString> &keepRel, int depth, QString *error)
+bool pruneStaleUiConfig(int dirFd, const fs::path &dirPath, const std::string &relPrefix,
+                        const std::set<std::string> &keepRel, int depth, std::string *error)
 {
     if (depth > kMaxUiConfigTreeDepth)
-        return failUiConfig(error, u"UI configuration snapshot directory depth limit exceeded at %1."_s
-            .arg(nativeName(dirPath)));
+        return failUiConfig(error, std::format("UI configuration snapshot directory depth limit exceeded at {}.", nativeName(dirPath)));
     std::vector<std::string> names;
     if (!listDirectoryNames(dirFd, nativeName(dirPath), names, error)) return false;
 
     for (const auto &rawName : names) {
         const fs::path childPath = dirPath / rawName;
-        const QString decoded = QString::fromStdString(rawName);
-        const QString childRel = relPrefix.isEmpty() ? decoded : relPrefix + u"/"_s + decoded;
+        const std::string decoded = rawName;
+        const std::string childRel = relPrefix.empty() ? decoded : relPrefix + "/" + decoded;
         struct stat st {};
         if (::fstatat(dirFd, rawName.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
             if (errno == ENOENT) continue;
-            return failUiConfig(error, u"Cannot inspect snapshot entry %1 during cleanup."_s
-                .arg(nativeName(childPath)));
+            return failUiConfig(error, std::format("Cannot inspect snapshot entry {} during cleanup.", nativeName(childPath)));
         }
         if (S_ISLNK(st.st_mode))
-            return failUiConfig(error, u"Refusing symbolic link at %1 during cleanup."_s.arg(nativeName(childPath)));
+            return failUiConfig(error, std::format("Refusing symbolic link at {} during cleanup.", nativeName(childPath)));
         if (S_ISDIR(st.st_mode)) {
             ScopedFd subFd;
             const auto opened = openSubdirNoFollow(dirFd, rawName.c_str(), nativeName(childPath), true, subFd, error);
@@ -725,91 +711,89 @@ bool pruneStaleUiConfig(int dirFd, const fs::path &dirPath, const QString &relPr
             subFd.reset();
             if (::unlinkat(dirFd, rawName.c_str(), AT_REMOVEDIR) != 0 && errno != ENOTEMPTY && errno != EEXIST
                 && errno != ENOENT)
-                return failUiConfig(error, u"Cannot remove stale snapshot directory %1."_s
-                    .arg(nativeName(childPath)));
+                return failUiConfig(error, std::format("Cannot remove stale snapshot directory {}.", nativeName(childPath)));
         } else if (S_ISREG(st.st_mode)) {
             if (!keepRel.contains(childRel) && ::unlinkat(dirFd, rawName.c_str(), 0) != 0 && errno != ENOENT)
-                return failUiConfig(error, u"Cannot remove stale snapshot file %1."_s.arg(nativeName(childPath)));
+                return failUiConfig(error, std::format("Cannot remove stale snapshot file {}.", nativeName(childPath)));
         } else {
-            return failUiConfig(error, u"Refusing non-regular file at %1 during cleanup."_s
-                .arg(nativeName(childPath)));
+            return failUiConfig(error, std::format("Refusing non-regular file at {} during cleanup.", nativeName(childPath)));
         }
     }
     if (::fsync(dirFd) != 0)
-        return failUiConfig(error, u"Cannot sync snapshot directory %1."_s.arg(nativeName(dirPath)));
+        return failUiConfig(error, std::format("Cannot sync snapshot directory {}.", nativeName(dirPath)));
     return true;
 }
 
 bool precheckTargetFilePath(const fs::path &baseDir, const std::vector<std::string> &subdirs,
-                            const std::string &leafName, QString *error)
+                            const std::string &leafName, std::string *error)
 {
     fs::path cursor = baseDir;
     struct stat st {};
     if (::lstat(cursor.c_str(), &st) != 0) {
         if (errno == ENOENT) return true;
-        return failUiConfig(error, u"Cannot inspect target directory %1."_s.arg(nativeName(cursor)));
+        return failUiConfig(error, std::format("Cannot inspect target directory {}.", nativeName(cursor)));
     }
     if (S_ISLNK(st.st_mode))
-        return failUiConfig(error, u"Refusing symbolic link at %1."_s.arg(nativeName(cursor)));
+        return failUiConfig(error, std::format("Refusing symbolic link at {}.", nativeName(cursor)));
     if (!S_ISDIR(st.st_mode) || st.st_uid != ::geteuid())
-        return failUiConfig(error, u"Target path %1 must be a directory owned by you."_s.arg(nativeName(cursor)));
+        return failUiConfig(error, std::format("Target path {} must be a directory owned by you.", nativeName(cursor)));
 
     for (const auto &sub : subdirs) {
         cursor /= sub;
         if (::lstat(cursor.c_str(), &st) != 0) {
             if (errno == ENOENT) return true;
-            return failUiConfig(error, u"Cannot inspect target directory %1."_s.arg(nativeName(cursor)));
+            return failUiConfig(error, std::format("Cannot inspect target directory {}.", nativeName(cursor)));
         }
         if (S_ISLNK(st.st_mode))
-            return failUiConfig(error, u"Refusing symbolic link at %1."_s.arg(nativeName(cursor)));
+            return failUiConfig(error, std::format("Refusing symbolic link at {}.", nativeName(cursor)));
         if (!S_ISDIR(st.st_mode) || st.st_uid != ::geteuid())
-            return failUiConfig(error, u"Target path %1 must be a directory owned by you."_s.arg(nativeName(cursor)));
+            return failUiConfig(error, std::format("Target path {} must be a directory owned by you.", nativeName(cursor)));
     }
 
     cursor /= leafName;
     if (::lstat(cursor.c_str(), &st) != 0) {
         if (errno == ENOENT) return true;
-        return failUiConfig(error, u"Cannot inspect target file %1."_s.arg(nativeName(cursor)));
+        return failUiConfig(error, std::format("Cannot inspect target file {}.", nativeName(cursor)));
     }
     if (S_ISLNK(st.st_mode))
-        return failUiConfig(error, u"Refusing symbolic link at %1."_s.arg(nativeName(cursor)));
+        return failUiConfig(error, std::format("Refusing symbolic link at {}.", nativeName(cursor)));
     if (!S_ISREG(st.st_mode) || st.st_uid != ::geteuid() || st.st_nlink != 1)
-        return failUiConfig(error, u"Refusing unsafe destination file at %1."_s.arg(nativeName(cursor)));
+        return failUiConfig(error, std::format("Refusing unsafe destination file at {}.", nativeName(cursor)));
     return true;
 }
 
-bool ensureTargetDirChain(const fs::path &dir, ScopedFd &outFd, QString *error)
+bool ensureTargetDirChain(const fs::path &dir, ScopedFd &outFd, std::string *error)
 {
     outFd.reset();
     if (!dir.is_absolute())
-        return failUiConfig(error, u"Target directory path must be absolute."_s);
+        return failUiConfig(error, "Target directory path must be absolute.");
 
     ScopedFd cur(::open("/", O_PATH | O_DIRECTORY | O_CLOEXEC));
-    if (!cur) return failUiConfig(error, u"Cannot open root directory."_s);
+    if (!cur) return failUiConfig(error, "Cannot open root directory.");
 
     fs::path walked("/");
     for (const auto &part : dir.relative_path()) {
         const std::string comp = part.string();
         if (comp.empty() || comp == ".") continue;
         if (comp == "..")
-            return failUiConfig(error, u"Target directory path contains unsafe traversal components."_s);
+            return failUiConfig(error, "Target directory path contains unsafe traversal components.");
         walked /= part;
 
         ScopedFd next(::openat(cur.get(), comp.c_str(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
         if (!next) {
             if (errno == ENOENT) {
                 if (::mkdirat(cur.get(), comp.c_str(), 0700U) != 0 && errno != EEXIST)
-                    return failUiConfig(error, u"Cannot create target directory %1."_s.arg(nativeName(walked)));
+                    return failUiConfig(error, std::format("Cannot create target directory {}.", nativeName(walked)));
                 next.reset(::openat(cur.get(), comp.c_str(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
                 if (!next)
-                    return failUiConfig(error, u"Cannot open target directory %1."_s.arg(nativeName(walked)));
+                    return failUiConfig(error, std::format("Cannot open target directory {}.", nativeName(walked)));
             } else if (errno == ELOOP || errno == ENOTDIR) {
                 struct stat st {};
                 if (::fstatat(cur.get(), comp.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(st.st_mode))
-                    return failUiConfig(error, u"Refusing symbolic link at %1."_s.arg(nativeName(walked)));
-                return failUiConfig(error, u"Expected a directory at %1."_s.arg(nativeName(walked)));
+                    return failUiConfig(error, std::format("Refusing symbolic link at {}.", nativeName(walked)));
+                return failUiConfig(error, std::format("Expected a directory at {}.", nativeName(walked)));
             } else {
-                return failUiConfig(error, u"Cannot access target directory %1."_s.arg(nativeName(walked)));
+                return failUiConfig(error, std::format("Cannot access target directory {}.", nativeName(walked)));
             }
         }
         cur = std::move(next);
@@ -817,10 +801,10 @@ bool ensureTargetDirChain(const fs::path &dir, ScopedFd &outFd, QString *error)
 
     ScopedFd rdFd(::openat(cur.get(), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     if (!rdFd)
-        return failUiConfig(error, u"Cannot open target directory %1."_s.arg(nativeName(dir)));
+        return failUiConfig(error, std::format("Cannot open target directory {}.", nativeName(dir)));
     struct stat st {};
     if (::fstat(rdFd.get(), &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != ::geteuid())
-        return failUiConfig(error, u"Target directory %1 must be a directory owned by you."_s.arg(nativeName(dir)));
+        return failUiConfig(error, std::format("Target directory {} must be a directory owned by you.", nativeName(dir)));
     outFd = std::move(rdFd);
     return true;
 }
@@ -884,27 +868,27 @@ RecoveryFolder::RecoveryFolder(DomainCoordinator &owner, AppPaths::Profile profi
         }
     }
     try {
-        if (StorePaths::privateFile(StorePaths::absolute(m_choiceFile.toStdString()))) {
-            const auto content = muzaiten::native::readFile(fs::path(m_choiceFile.toStdString()), 16384);
+        if (StorePaths::privateFile(StorePaths::absolute(m_choiceFile))) {
+            const auto content = muzaiten::native::readFile(fs::path(m_choiceFile), 16384);
             if (!content)
-                throw StorePaths::Refusal(m_choiceFile.toStdString(), "Cannot read the saved recovery choice.");
-            m_choice = jsonqt::parseJsonObject(QByteArray(reinterpret_cast<const char *>(content->data()),
-                static_cast<qsizetype>(content->size()))).value_or(Json::object());
-            const QString decision = jsonqt::qstr(m_choice, "decision");
-            if (decision != u"declined"_s
-                && (decision != u"enabled"_s || pathOf(m_choice).isEmpty()))
-                throw StorePaths::Refusal(m_choiceFile.toStdString(), "The saved recovery choice is invalid.");
-            if (decision == u"enabled"_s
-                && jsonqt::qstr(m_choice, "stateDirectory") != nativeName(StorePaths::resolvedPath(m_profile.state)))
+                throw StorePaths::Refusal(m_choiceFile, "Cannot read the saved recovery choice.");
+            m_choice = nj::parseJsonObject(std::string(reinterpret_cast<const char *>(content->data()),
+                static_cast<std::ptrdiff_t>(content->size()))).value_or(Json::object());
+            const std::string decision = nj::getString(m_choice, "decision");
+            if (decision != "declined"
+                && (decision != "enabled" || pathOf(m_choice).empty()))
+                throw StorePaths::Refusal(m_choiceFile, "The saved recovery choice is invalid.");
+            if (decision == "enabled"
+                && nj::getString(m_choice, "stateDirectory") != nativeName(StorePaths::resolvedPath(m_profile.state)))
                 m_choice = Json::object();
-            m_lastPoint = jsonqt::fieldObject(m_choice, "last");
+            m_lastPoint = nj::getObjectOrEmpty(m_choice, "last");
         }
     } catch (const StorePaths::Refusal &failure) {
         m_choice = Json{{"decision", "invalid"}};
-        m_error = QString::fromUtf8(failure.what());
+        m_error = failure.what();
     }
     watchDestination();
-    if (!pathOf(m_choice).isEmpty()) {
+    if (!pathOf(m_choice).empty()) {
         m_owner.observeDurableFrontiers(m_alive.token(), [this](const Cut &cut) { observe(cut); });
         // Defer the initial launch check so startup UI and store initialization
         // do not immediately compete with a background checkpoint rollover.
@@ -923,17 +907,17 @@ Json RecoveryFolder::status() const
     Json out{
         {"available", true},
         {"newer", m_live && !meetsCut(m_lastPoint, *m_live)},
-        {"folder", jsonqt::jstr(pathOf(m_choice))},
+        {"folder", pathOf(m_choice)},
         {"busy", m_job.has_value()},
         {"current", current()},
         {"unavailable", m_unavailable},
         {"cancelled", m_cancelled},
-        {"error", jsonqt::jstr(m_error)},
+        {"error", m_error},
         {"last", m_lastPoint},
         {"exporting", m_exporting},
-        {"exportMessage", jsonqt::jstr(m_exportMessage)},
+        {"exportMessage", m_exportMessage},
     };
-    if (const Json *dec = jsonqt::findField(m_choice, "decision")) {
+    if (const Json *dec = nj::findField(m_choice, "decision")) {
         out["decision"] = *dec;
     }
     return out;
@@ -942,42 +926,40 @@ Json RecoveryFolder::status() const
 bool RecoveryFolder::save(const Json &choice)
 {
     try {
-        (void)StorePaths::privateFile(StorePaths::absolute(m_choiceFile.toStdString()));
+        (void)StorePaths::privateFile(StorePaths::absolute(m_choiceFile));
     } catch (const StorePaths::Refusal &) {
         return false;
     }
     const std::string bytes = muzaiten::native::dumpJsonSafe(choice);
     return muzaiten::native::atomicWriteFile(
-        fs::path(m_choiceFile.toStdString()),
+        fs::path(m_choiceFile),
         bytes,
         0600).has_value();
 }
 
-QString RecoveryFolder::choose(const QString &parent)
+std::string RecoveryFolder::choose(const std::string &parent)
 {
-    if (m_stopped || m_job) return u"Wait for the current recovery operation to finish."_s;
-    if (parent.isEmpty()) return u"Choose an existing directory for Muzaiten Recovery."_s;
+    if (m_stopped || m_job) return "Wait for the current recovery operation to finish.";
+    if (parent.empty()) return "Choose an existing directory for Muzaiten Recovery.";
     std::error_code error;
-    const auto location = fs::canonical(StorePaths::absolute(parent.toStdString()), error);
+    const auto location = fs::canonical(StorePaths::absolute(parent), error);
     if (error || !fs::is_directory(location, error))
-        return u"Cannot open %1 as a directory. "
-            "Reconnect its volume or choose another existing directory."_s.arg(parent);
+        return std::format("Cannot open {} as a directory. Reconnect its volume or choose another existing directory.", parent);
     try {
         const auto folder = location / "Muzaiten Recovery";
         if (!outsideAppStorage(folder, m_profile))
-            return u"Choose a location outside application data, cache, state and configuration."_s;
+            return "Choose a location outside application data, cache, state and configuration.";
         if (::mkdir(folder.c_str(), 0700) != 0 && errno != EEXIST)
-            return u"Cannot create the recovery directory at %1. "
-                "Check permissions and free space or choose another location."_s.arg(nativeName(folder));
+            return std::format("Cannot create the recovery directory at {}. Check permissions and free space or choose another location.", nativeName(folder));
         (void)directoryIdentity(folder, true);
         const auto identity = folderMarker(folder, true);
         const Json choice{
             {"decision", "enabled"},
-            {"folder", jsonqt::jstr(nativeName(folder))},
-            {"identity", jsonqt::jstr(identity)},
-            {"stateDirectory", jsonqt::jstr(nativeName(StorePaths::resolvedPath(m_profile.state)))},
+            {"folder", nativeName(folder)},
+            {"identity", identity},
+            {"stateDirectory", nativeName(StorePaths::resolvedPath(m_profile.state))},
         };
-        if (!save(choice)) return u"Cannot save the recovery directory choice."_s;
+        if (!save(choice)) return "Cannot save the recovery directory choice.";
         m_choice = choice;
         m_fileVersions.clear();
         m_owner.observeDurableFrontiers(m_alive.token(), [this](const Cut &cut) { observe(cut); });
@@ -992,15 +974,15 @@ QString RecoveryFolder::choose(const QString &parent)
         changed();
         return {};
     } catch (const StorePaths::Refusal &failure) {
-        return QString::fromUtf8(failure.what());
+        return failure.what();
     }
 }
 
-QString RecoveryFolder::decline()
+std::string RecoveryFolder::decline()
 {
-    if (m_stopped || m_job) return u"Wait for the current recovery operation to finish."_s;
+    if (m_stopped || m_job) return "Wait for the current recovery operation to finish.";
     const Json choice{{"decision", "declined"}};
-    if (!save(choice)) return u"Cannot save the recovery directory choice."_s;
+    if (!save(choice)) return "Cannot save the recovery directory choice.";
     m_choice = choice;
     m_fileVersions.clear();
     m_owner.observeDurableFrontiers({}, {});
@@ -1097,7 +1079,7 @@ void RecoveryFolder::watchDestination()
 
     const auto path = pathOf(m_choice);
     std::set<std::string> wantedDirs;
-    if (path.isEmpty()) {
+    if (path.empty()) {
         setMountWatchEnabled(false);
     } else {
         if (m_mounts < 0) {
@@ -1108,13 +1090,13 @@ void RecoveryFolder::watchDestination()
         }
         setMountWatchEnabled(true);
         auto directory = parentDirPath(path);
-        while (!pathIsDir(directory) && directory != u"/"_s)
+        while (!pathIsDir(directory) && directory != "/")
             directory = parentDirPath(directory);
-        wantedDirs.insert(directory.toStdString());
-        if (pathIsDir(path)) wantedDirs.insert(path.toStdString());
+        wantedDirs.insert(directory);
+        if (pathIsDir(path)) wantedDirs.insert(path);
         if (!m_fileVersions.empty()) {
             const auto lineage = nativeName(m_fileVersions.begin()->first.parent_path());
-            if (pathIsDir(lineage)) wantedDirs.insert(lineage.toStdString());
+            if (pathIsDir(lineage)) wantedDirs.insert(lineage);
         }
     }
 
@@ -1147,13 +1129,13 @@ void RecoveryFolder::watchDestination()
 
 CoreResult<CheckpointDirectoryIdentity> RecoveryFolder::destination() const
 {
-    const auto folder = StorePaths::absolute(pathOf(m_choice).toStdString());
+    const auto folder = StorePaths::absolute(pathOf(m_choice));
     try {
         const auto identity = directoryIdentity(folder, true);
         if (!outsideAppStorage(folder, m_profile))
             return std::unexpected(CoreError{CoreErrorCode::UnsafePath,
                 "The recovery directory overlaps application storage. Choose another location."});
-        if (folderMarker(folder, false) == jsonqt::qstr(m_choice, "identity")) return identity;
+        if (folderMarker(folder, false) == nj::getString(m_choice, "identity")) return identity;
         return std::unexpected(CoreError{CoreErrorCode::UnsafePath,
             "The selected recovery directory was replaced. Reconnect its volume or choose another location."});
     } catch (const StorePaths::Refusal &failure) {
@@ -1176,7 +1158,7 @@ bool RecoveryFolder::refreshFileVersions()
 
 void RecoveryFolder::destinationChanged()
 {
-    if (m_stopped || pathOf(m_choice).isEmpty()) return;
+    if (m_stopped || pathOf(m_choice).empty()) return;
     const auto selected = destination();
     if (selected) {
         const bool changedFiles = refreshFileVersions();
@@ -1192,7 +1174,7 @@ void RecoveryFolder::destinationChanged()
         changed();
     } else {
         m_timer.stop();
-        const auto error = QString::fromStdString(selected.error().detail);
+        const auto error = selected.error().detail;
         const bool changedStatus = !m_unavailable || m_error != error;
         m_unavailable = true;
         m_error = error;
@@ -1204,7 +1186,7 @@ void RecoveryFolder::destinationChanged()
 
 void RecoveryFolder::prepareForSleep(bool sleeping)
 {
-    if (sleeping || m_stopped || pathOf(m_choice).isEmpty()) return;
+    if (sleeping || m_stopped || pathOf(m_choice).empty()) return;
     destinationChanged();
     if (!m_unavailable && !current() && !m_cancelled && !m_pausedOnFailure) markDirty(true);
 }
@@ -1219,7 +1201,7 @@ void RecoveryFolder::observe(const Cut &cut)
     const auto wasCurrent = current();
     const auto hadNewer = m_live && !meetsCut(m_lastPoint, *m_live);
     m_live = cut;
-    if (pathOf(m_choice).isEmpty() || m_stopped) return;
+    if (pathOf(m_choice).empty() || m_stopped) return;
     if (!current() && !m_pausedOnFailure) markDirty();
     if (wasCurrent != current() || hadNewer != !meetsCut(m_lastPoint, cut)) changed();
 }
@@ -1247,24 +1229,24 @@ void RecoveryFolder::schedule()
 {
     if (m_stopped || m_job || m_unavailable || m_pausedOnFailure || m_bulkActive || !m_firstDirty) return;
     const auto deadline = std::max(m_retryAfter, std::min(m_latestDirty + quietMs, *m_firstDirty + maximumDelayMs));
-    m_timer.start(static_cast<int>(std::max<qint64>(0, deadline - m_clock.elapsedMs())));
+    m_timer.start(static_cast<int>(std::max<std::int64_t>(0, deadline - m_clock.elapsedMs())));
 }
 
 void RecoveryFolder::start()
 {
-    if (m_stopped || m_job || m_bulkActive || pathOf(m_choice).isEmpty() || !m_firstDirty) return;
+    if (m_stopped || m_job || m_bulkActive || pathOf(m_choice).empty() || !m_firstDirty) return;
     m_firstDirty.reset();
     if (current()) return;
     const auto selected = destination();
     if (!selected) {
         m_unavailable = true;
-        m_error = QString::fromStdString(selected.error().detail);
+        m_error = selected.error().detail;
         changed();
         return;
     }
     m_cancelled = false;
     m_error.clear();
-    const auto folder = StorePaths::absolute(pathOf(m_choice).toStdString());
+    const auto folder = StorePaths::absolute(pathOf(m_choice));
     auto sent = checkpoint(m_owner, m_alive.token(), folder, CheckpointMode::Rollover,
         [this](auto result) { finish(std::move(result)); }, {}, {}, *selected);
     if (sent) m_job = std::move(*sent);
@@ -1296,11 +1278,11 @@ void RecoveryFolder::finish(CoreResult<CheckpointOutcome> result)
         m_verified = result->manifest.cut;
         m_lastPoint = pointStatus(result->manifest);
         m_choice["last"] = m_lastPoint;
-        if (!save(m_choice)) m_error = u"The checkpoint was verified, but its status could not be saved."_s;
-        QString uiConfigError;
+        if (!save(m_choice)) m_error = "The checkpoint was verified, but its status could not be saved.";
+        std::string uiConfigError;
         if (!snapshotUiConfig(m_profile, pathOf(m_choice), &uiConfigError)) {
             muzaiten::native::logWarnf("RecoveryFolder: companion UI configuration snapshot skipped: %s",
-                qPrintable(uiConfigError));
+                (uiConfigError).c_str());
         }
         if (current()) m_firstDirty.reset();
         else if (!m_firstDirty) markDirty();
@@ -1308,7 +1290,7 @@ void RecoveryFolder::finish(CoreResult<CheckpointOutcome> result)
         const auto code = result.error().code;
         if (code == CoreErrorCode::RecoveryRequired) m_verified.reset();
         m_cancelled = code == CoreErrorCode::Cancelled && !m_unavailable;
-        if (!m_cancelled && !m_unavailable) m_error = QString::fromStdString(result.error().detail);
+        if (!m_cancelled && !m_unavailable) m_error = result.error().detail;
         if (m_cancelled) {
             m_firstDirty.reset();
         } else if (code == CoreErrorCode::Busy) {
@@ -1322,7 +1304,7 @@ void RecoveryFolder::finish(CoreResult<CheckpointOutcome> result)
             // Transient resource pressure or post-verification modification uses
             // bounded exponential backoff before pausing automatic retries.
             ++m_consecutiveFailures;
-            static constexpr std::array<qint64, 3> backoffMs{60000, 300000, 1800000};
+            static constexpr std::array<std::int64_t, 3> backoffMs{60000, 300000, 1800000};
             if (m_consecutiveFailures <= static_cast<int>(backoffMs.size())) {
                 m_retryAfter = m_clock.elapsedMs() + backoffMs[static_cast<std::size_t>(m_consecutiveFailures - 1)];
                 if (modifiedAfterVerify && !m_firstDirty) markDirty();
@@ -1345,7 +1327,7 @@ void RecoveryFolder::finish(CoreResult<CheckpointOutcome> result)
 
 void RecoveryFolder::retry()
 {
-    if (m_stopped || m_job || pathOf(m_choice).isEmpty()) return;
+    if (m_stopped || m_job || pathOf(m_choice).empty()) return;
     m_cancelled = false;
     resetFailureBackoff();
     m_verified.reset();
@@ -1354,31 +1336,31 @@ void RecoveryFolder::retry()
     changed();
 }
 
-QString RecoveryFolder::exportFile(const QString &path)
+std::string RecoveryFolder::exportFile(const std::string &path)
 {
-    if (m_stopped || m_job) return u"Wait for the current recovery operation to finish."_s;
-    const auto file = StorePaths::absolute(path.toStdString());
+    if (m_stopped || m_job) return "Wait for the current recovery operation to finish.";
+    const auto file = StorePaths::absolute(path);
     try {
-        const auto canonical = StorePaths::resolvedPath(path.toStdString());
+        const auto canonical = StorePaths::resolvedPath(path);
         if (!outsideAppStorage(canonical, m_profile))
-            return u"Choose an export location outside application data, cache, state and configuration."_s;
+            return "Choose an export location outside application data, cache, state and configuration.";
         const auto folder = pathOf(m_choice);
-        if (!folder.isEmpty() && StorePaths::within(canonical, StorePaths::absolute(folder.toStdString())))
-            return u"Choose an export location outside the automatic recovery directory."_s;
+        if (!folder.empty() && StorePaths::within(canonical, StorePaths::absolute(folder)))
+            return "Choose an export location outside the automatic recovery directory.";
     } catch (const StorePaths::Refusal &failure) {
-        return QString::fromUtf8(failure.what());
+        return failure.what();
     }
     auto sent = exportCheckpointFile(m_owner, m_alive.token(), file, [this](CoreResult<CheckpointFileExportOutcome> result) {
         m_job.reset();
         m_exporting = false;
         if (m_stopped) return;
-        if (result) m_exportMessage = u"Verified recovery file saved at %1."_s.arg(nativeName(result->file));
-        else if (result.error().code == CoreErrorCode::Cancelled) m_exportMessage = u"Export cancelled."_s;
-        else m_exportMessage = QString::fromStdString(result.error().detail);
+        if (result) m_exportMessage = std::format("Verified recovery file saved at {}.", nativeName(result->file));
+        else if (result.error().code == CoreErrorCode::Cancelled) m_exportMessage = "Export cancelled.";
+        else m_exportMessage = result.error().detail;
         changed();
         schedule();
     });
-    if (!sent) return QString::fromStdString(sent.error().detail);
+    if (!sent) return sent.error().detail;
     m_timer.stop();
     m_job = std::move(*sent);
     m_exporting = true;
@@ -1417,8 +1399,8 @@ void RecoveryFolder::stop()
     m_sleepMonitor.reset();
 }
 
-bool RecoveryFolder::snapshotUiConfig(const AppPaths::Profile &sourceProfile, const QString &recoveryFolder,
-                                      QString *error)
+bool RecoveryFolder::snapshotUiConfig(const AppPaths::Profile &sourceProfile, const std::string &recoveryFolder,
+                                      std::string *error)
 {
     if (error) error->clear();
 
@@ -1427,69 +1409,67 @@ bool RecoveryFolder::snapshotUiConfig(const AppPaths::Profile &sourceProfile, co
 
     fs::path configPath;
     bool configExists = false;
-    if (!validateProfileCategoryDir(QString::fromStdString(sourceProfile.config), "configuration", configPath, configExists, error))
+    if (!validateProfileCategoryDir(sourceProfile.config, "configuration", configPath, configExists, error))
         return false;
 
     fs::path statePath;
     bool stateExists = false;
-    if (!validateProfileCategoryDir(QString::fromStdString(sourceProfile.state), "state", statePath, stateExists, error))
+    if (!validateProfileCategoryDir(sourceProfile.state, "state", statePath, stateExists, error))
         return false;
 
     if (StorePaths::within(folder, configPath) || StorePaths::within(configPath, folder)
         || StorePaths::within(folder, statePath) || StorePaths::within(statePath, folder)) {
-        return failUiConfig(error, u"The recovery directory overlaps the source profile directories."_s);
+        return failUiConfig(error, "The recovery directory overlaps the source profile directories.");
     }
 
     std::vector<UiConfigEntry> entries;
     if (configExists) {
         const ScopedFd configFd(::open(configPath.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
         if (!configFd)
-            return failUiConfig(error, u"Cannot open configuration directory %1."_s.arg(nativeName(configPath)));
+            return failUiConfig(error, std::format("Cannot open configuration directory {}.", nativeName(configPath)));
         struct stat configStat {};
         if (::fstat(configFd.get(), &configStat) != 0 || !S_ISDIR(configStat.st_mode)
             || configStat.st_uid != ::geteuid())
-            return failUiConfig(error, u"Configuration directory %1 must be owned by you."_s
-                .arg(nativeName(configPath)));
+            return failUiConfig(error, std::format("Configuration directory {} must be owned by you.", nativeName(configPath)));
 
-        QByteArray confBytes;
+        std::string confBytes;
         const auto confPresence = readRegularFileAt(configFd.get(), "muzaiten.conf",
             nativeName(configPath / "muzaiten.conf"), kMaxUiConfigFileBytes, false, confBytes, error);
         if (confPresence == ReadPresence::Failed) return false;
         if (confPresence == ReadPresence::Present) {
-            const QString digest = sha256Hex(confBytes);
-            entries.push_back({u"config/muzaiten.conf"_s, std::move(confBytes), digest});
+            const std::string digest = sha256Hex(confBytes);
+            entries.push_back({"config/muzaiten.conf", std::move(confBytes), digest});
         }
 
-        if (!collectFilteredDir(configFd.get(), "layouts", configPath, u"config/layouts"_s, true, entries, error))
+        if (!collectFilteredDir(configFd.get(), "layouts", configPath, "config/layouts", true, entries, error))
             return false;
-        if (!collectFilteredDir(configFd.get(), "skins", configPath, u"config/skins"_s, false, entries, error))
+        if (!collectFilteredDir(configFd.get(), "skins", configPath, "config/skins", false, entries, error))
             return false;
     }
 
     if (stateExists) {
         const ScopedFd stateFd(::open(statePath.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
         if (!stateFd)
-            return failUiConfig(error, u"Cannot open state directory %1."_s.arg(nativeName(statePath)));
+            return failUiConfig(error, std::format("Cannot open state directory {}.", nativeName(statePath)));
         struct stat stateStat {};
         if (::fstat(stateFd.get(), &stateStat) != 0 || !S_ISDIR(stateStat.st_mode)
             || stateStat.st_uid != ::geteuid())
-            return failUiConfig(error, u"State directory %1 must be owned by you."_s.arg(nativeName(statePath)));
+            return failUiConfig(error, std::format("State directory {} must be owned by you.", nativeName(statePath)));
 
         ScopedFd umberFd;
         const auto umberPresence = openSubdirNoFollow(stateFd.get(), "umber", nativeName(statePath / "umber"),
                                                       false, umberFd, error);
         if (umberPresence == DirOpenPresence::Failed) return false;
         if (umberPresence == DirOpenPresence::Present) {
-            QByteArray stateBytes;
+            std::string stateBytes;
             const auto wsPresence = readRegularFileAt(umberFd.get(), "workspace.state",
                 nativeName(statePath / "umber" / "workspace.state"), kMaxUiConfigFileBytes, false, stateBytes, error);
             if (wsPresence == ReadPresence::Failed) return false;
             if (wsPresence == ReadPresence::Present) {
                 if (entries.size() >= kMaxUiConfigFiles)
-                    return failUiConfig(error, u"UI configuration snapshot exceeds the limit of %1 files."_s
-                        .arg(static_cast<qulonglong>(kMaxUiConfigFiles)));
-                const QString digest = sha256Hex(stateBytes);
-                entries.push_back({u"state/umber/workspace.state"_s, std::move(stateBytes), digest});
+                    return failUiConfig(error, std::format("UI configuration snapshot exceeds the limit of {} files.", static_cast<unsigned long long>(kMaxUiConfigFiles)));
+                const std::string digest = sha256Hex(stateBytes);
+                entries.push_back({"state/umber/workspace.state", std::move(stateBytes), digest});
             }
         }
     }
@@ -1501,25 +1481,24 @@ bool RecoveryFolder::snapshotUiConfig(const AppPaths::Profile &sourceProfile, co
     Json filesArray = Json::array();
     for (const auto &entry : entries) {
         filesArray.push_back(Json{
-            {"rel", jsonqt::jstr(entry.rel)},
+            {"rel", entry.rel},
             {"size", static_cast<int64_t>(entry.bytes.size())},
-            {"sha256", jsonqt::jstr(entry.sha256)},
+            {"sha256", entry.sha256},
         });
     }
     const Json manifest{
         {"schema", std::string(kUiConfigSchema)},
         {"files", std::move(filesArray)},
     };
-    const QByteArray manifestBytes = jsonqt::toJsonBytes(manifest, 4);
+    const std::string manifestBytes = nj::dumpJson(manifest, 4);
 
     const ScopedFd folderFd(::open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     if (!folderFd)
-        return failUiConfig(error, u"Cannot open recovery directory %1."_s.arg(nativeName(folder)));
+        return failUiConfig(error, std::format("Cannot open recovery directory {}.", nativeName(folder)));
     struct stat folderStat {};
     if (::fstat(folderFd.get(), &folderStat) != 0 || !S_ISDIR(folderStat.st_mode)
         || folderStat.st_uid != ::geteuid() || (folderStat.st_mode & 077U) != 0U)
-        return failUiConfig(error, u"Recovery directory %1 must have private 0700 permissions."_s
-            .arg(nativeName(folder)));
+        return failUiConfig(error, std::format("Recovery directory {} must have private 0700 permissions.", nativeName(folder)));
 
     const fs::path uiConfigPath = folder / kUiConfigDirName;
     ScopedFd uiConfigFd;
@@ -1527,7 +1506,7 @@ bool RecoveryFolder::snapshotUiConfig(const AppPaths::Profile &sourceProfile, co
         return false;
     if (!rejectUnsafeUiConfigTree(uiConfigFd.get(), uiConfigPath, 0, error)) return false;
 
-    std::set<QString> keepRel{QString::fromLatin1(kUiConfigManifestName)};
+    std::set<std::string> keepRel{std::string(kUiConfigManifestName)};
     for (const auto &entry : entries) {
         const RelParts parts = splitValidatedRel(entry.rel);
         ScopedFd stepFd;
@@ -1545,7 +1524,7 @@ bool RecoveryFolder::snapshotUiConfig(const AppPaths::Profile &sourceProfile, co
         if (!publishPrivateFile(parentFd, parts.leafName.c_str(), destPath, entry.bytes, error))
             return false;
         if (::fsync(parentFd) != 0)
-            return failUiConfig(error, u"Cannot sync snapshot directory %1."_s.arg(nativeName(currentPath)));
+            return failUiConfig(error, std::format("Cannot sync snapshot directory {}.", nativeName(currentPath)));
         keepRel.insert(entry.rel);
     }
 
@@ -1553,13 +1532,13 @@ bool RecoveryFolder::snapshotUiConfig(const AppPaths::Profile &sourceProfile, co
     if (!publishPrivateFile(uiConfigFd.get(), kUiConfigManifestName, manifestPath, manifestBytes, error))
         return false;
     if (::fsync(uiConfigFd.get()) != 0)
-        return failUiConfig(error, u"Cannot sync snapshot directory %1."_s.arg(nativeName(uiConfigPath)));
+        return failUiConfig(error, std::format("Cannot sync snapshot directory {}.", nativeName(uiConfigPath)));
 
     return pruneStaleUiConfig(uiConfigFd.get(), uiConfigPath, {}, keepRel, 0, error);
 }
 
-bool RecoveryFolder::restoreUiConfigSnapshot(const QString &recoveryFolder, const AppPaths::Profile &targetProfile,
-                                             QString *error)
+bool RecoveryFolder::restoreUiConfigSnapshot(const std::string &recoveryFolder, const AppPaths::Profile &targetProfile,
+                                             std::string *error)
 {
     if (error) error->clear();
 
@@ -1568,99 +1547,93 @@ bool RecoveryFolder::restoreUiConfigSnapshot(const QString &recoveryFolder, cons
 
     fs::path targetConfig;
     bool targetConfigExists = false;
-    if (!validateProfileCategoryDir(QString::fromStdString(targetProfile.config), "target configuration", targetConfig, targetConfigExists,
+    if (!validateProfileCategoryDir(targetProfile.config, "target configuration", targetConfig, targetConfigExists,
                                     error))
         return false;
 
     fs::path targetState;
     bool targetStateExists = false;
-    if (!validateProfileCategoryDir(QString::fromStdString(targetProfile.state), "target state", targetState, targetStateExists, error))
+    if (!validateProfileCategoryDir(targetProfile.state, "target state", targetState, targetStateExists, error))
         return false;
-    Q_UNUSED(targetConfigExists);
-    Q_UNUSED(targetStateExists);
+    (void)(targetConfigExists);
+    (void)(targetStateExists);
 
     if (StorePaths::within(folder, targetConfig) || StorePaths::within(targetConfig, folder)
         || StorePaths::within(folder, targetState) || StorePaths::within(targetState, folder)) {
-        return failUiConfig(error, u"The recovery directory overlaps the target profile directories."_s);
+        return failUiConfig(error, "The recovery directory overlaps the target profile directories.");
     }
 
     const ScopedFd folderFd(::open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     if (!folderFd)
-        return failUiConfig(error, u"Cannot open recovery directory %1."_s.arg(nativeName(folder)));
+        return failUiConfig(error, std::format("Cannot open recovery directory {}.", nativeName(folder)));
     struct stat folderStat {};
     if (::fstat(folderFd.get(), &folderStat) != 0 || !S_ISDIR(folderStat.st_mode)
         || folderStat.st_uid != ::geteuid() || (folderStat.st_mode & 077U) != 0U)
-        return failUiConfig(error, u"Recovery directory %1 must have private 0700 permissions."_s
-            .arg(nativeName(folder)));
+        return failUiConfig(error, std::format("Recovery directory {} must have private 0700 permissions.", nativeName(folder)));
 
     const fs::path uiConfigPath = folder / kUiConfigDirName;
     ScopedFd uiConfigFd;
     const auto uiDirPresence = openSubdirNoFollow(folderFd.get(), kUiConfigDirName, nativeName(uiConfigPath),
                                                   true, uiConfigFd, error);
     if (uiDirPresence == DirOpenPresence::Missing)
-        return failUiConfig(error, u"UI configuration snapshot directory is missing at %1."_s
-            .arg(nativeName(uiConfigPath)));
+        return failUiConfig(error, std::format("UI configuration snapshot directory is missing at {}.", nativeName(uiConfigPath)));
     if (uiDirPresence != DirOpenPresence::Present) return false;
     if (!rejectUnsafeUiConfigTree(uiConfigFd.get(), uiConfigPath, 0, error)) return false;
 
     const fs::path manifestPath = uiConfigPath / kUiConfigManifestName;
-    QByteArray manifestBytes;
+    std::string manifestBytes;
     const auto manifestPresence = readRegularFileAt(uiConfigFd.get(), kUiConfigManifestName, nativeName(manifestPath),
                                                     kMaxUiConfigManifestBytes, true, manifestBytes, error);
     if (manifestPresence == ReadPresence::Missing)
-        return failUiConfig(error, u"UI configuration snapshot manifest is missing at %1."_s
-            .arg(nativeName(manifestPath)));
+        return failUiConfig(error, std::format("UI configuration snapshot manifest is missing at {}.", nativeName(manifestPath)));
     if (manifestPresence != ReadPresence::Present) return false;
 
-    const auto parsedManifest = jsonqt::parseJsonObject(manifestBytes);
+    const auto parsedManifest = nj::parseJsonObject(manifestBytes);
     if (!parsedManifest)
-        return failUiConfig(error, u"UI configuration snapshot manifest is not valid JSON."_s);
+        return failUiConfig(error, "UI configuration snapshot manifest is not valid JSON.");
     const Json &manifest = *parsedManifest;
-    if (jsonqt::qstr(manifest, "schema") != QString::fromLatin1(kUiConfigSchema))
-        return failUiConfig(error, u"Unsupported UI configuration snapshot manifest schema."_s);
-    const Json *filesField = jsonqt::findField(manifest, "files");
+    if (nj::getString(manifest, "schema") != kUiConfigSchema)
+        return failUiConfig(error, "Unsupported UI configuration snapshot manifest schema.");
+    const Json *filesField = nj::findField(manifest, "files");
     if (!filesField || !filesField->is_array())
-        return failUiConfig(error, u"UI configuration snapshot manifest is missing its files list."_s);
+        return failUiConfig(error, "UI configuration snapshot manifest is missing its files list.");
     const Json &filesArray = *filesField;
     if (filesArray.size() > kMaxUiConfigFiles)
-        return failUiConfig(error, u"UI configuration snapshot manifest exceeds the limit of %1 files."_s
-            .arg(static_cast<qulonglong>(kMaxUiConfigFiles)));
+        return failUiConfig(error, std::format("UI configuration snapshot manifest exceeds the limit of {} files.", static_cast<unsigned long long>(kMaxUiConfigFiles)));
 
     struct VerifiedRestoreItem {
         fs::path targetBase;
         std::vector<std::string> targetSubdirs;
         std::string leafName;
-        QByteArray bytes;
+        std::string bytes;
     };
     std::vector<VerifiedRestoreItem> verified;
     verified.reserve(filesArray.size());
-    std::set<QString> seenRel;
+    std::set<std::string> seenRel;
 
     for (const auto &item : filesArray) {
         if (!item.is_object())
-            return failUiConfig(error, u"Invalid entry in UI configuration snapshot manifest."_s);
-        const Json *relValue = jsonqt::findField(item, "rel");
-        const Json *sizeValue = jsonqt::findField(item, "size");
-        const Json *shaValue = jsonqt::findField(item, "sha256");
+            return failUiConfig(error, "Invalid entry in UI configuration snapshot manifest.");
+        const Json *relValue = nj::findField(item, "rel");
+        const Json *sizeValue = nj::findField(item, "size");
+        const Json *shaValue = nj::findField(item, "sha256");
         if (!relValue || !relValue->is_string() || !sizeValue || !sizeValue->is_number() || !shaValue || !shaValue->is_string())
-            return failUiConfig(error, u"Malformed entry in UI configuration snapshot manifest."_s);
+            return failUiConfig(error, "Malformed entry in UI configuration snapshot manifest.");
 
-        const QString rel = jsonqt::qstrVal(*relValue);
+        const std::string rel = nj::getStringOr(*relValue);
         if (!isAllowedUiConfigRelPath(rel))
-            return failUiConfig(error, u"Refusing disallowed path %1 in UI configuration snapshot manifest."_s
-                .arg(rel));
+            return failUiConfig(error, std::format("Refusing disallowed path {} in UI configuration snapshot manifest.", rel));
         if (!seenRel.insert(rel).second)
-            return failUiConfig(error, u"Duplicate entry %1 in UI configuration snapshot manifest."_s.arg(rel));
+            return failUiConfig(error, std::format("Duplicate entry {} in UI configuration snapshot manifest.", rel));
 
-        const qint64 declaredSize = jsonqt::int64Val(*sizeValue, -1);
+        const std::int64_t declaredSize = nj::getInt64Or(*sizeValue, -1);
         if (declaredSize < 0 || declaredSize > kMaxUiConfigFileBytes
             || (sizeValue->is_number_float() && static_cast<double>(declaredSize) != sizeValue->get<double>()))
-            return failUiConfig(error, u"Invalid file size for %1 in UI configuration snapshot manifest."_s.arg(rel));
+            return failUiConfig(error, std::format("Invalid file size for {} in UI configuration snapshot manifest.", rel));
 
-        const QString expectedSha = jsonqt::qstrVal(*shaValue);
+        const std::string expectedSha = nj::getStringOr(*shaValue);
         if (!isValidSha256Hex(expectedSha))
-            return failUiConfig(error, u"Invalid SHA-256 digest for %1 in UI configuration snapshot manifest."_s
-                .arg(rel));
+            return failUiConfig(error, std::format("Invalid SHA-256 digest for {} in UI configuration snapshot manifest.", rel));
 
         const RelParts parts = splitValidatedRel(rel);
         ScopedFd stepFd;
@@ -1671,24 +1644,22 @@ bool RecoveryFolder::restoreUiConfigSnapshot(const QString &recoveryFolder, cons
             ScopedFd nextFd;
             const auto opened = openSubdirNoFollow(parentFd, sub.c_str(), nativeName(currentPath), true, nextFd, error);
             if (opened == DirOpenPresence::Missing)
-                return failUiConfig(error, u"UI configuration snapshot entry is missing at %1."_s
-                    .arg(nativeName(currentPath)));
+                return failUiConfig(error, std::format("UI configuration snapshot entry is missing at {}.", nativeName(currentPath)));
             if (opened != DirOpenPresence::Present) return false;
             stepFd = std::move(nextFd);
             parentFd = stepFd.get();
         }
         const fs::path filePath = currentPath / parts.leafName;
-        QByteArray bytes;
+        std::string bytes;
         const auto readState = readRegularFileAt(parentFd, parts.leafName.c_str(), nativeName(filePath),
                                                  kMaxUiConfigFileBytes, true, bytes, error);
         if (readState == ReadPresence::Missing)
-            return failUiConfig(error, u"UI configuration snapshot file is missing at %1."_s
-                .arg(nativeName(filePath)));
+            return failUiConfig(error, std::format("UI configuration snapshot file is missing at {}.", nativeName(filePath)));
         if (readState != ReadPresence::Present) return false;
-        if (static_cast<qint64>(bytes.size()) != declaredSize)
-            return failUiConfig(error, u"UI configuration snapshot size mismatch for %1."_s.arg(rel));
+        if (static_cast<std::int64_t>(bytes.size()) != declaredSize)
+            return failUiConfig(error, std::format("UI configuration snapshot size mismatch for {}.", rel));
         if (sha256Hex(bytes) != expectedSha)
-            return failUiConfig(error, u"UI configuration snapshot checksum mismatch for %1."_s.arg(rel));
+            return failUiConfig(error, std::format("UI configuration snapshot checksum mismatch for {}.", rel));
 
         const fs::path targetBase = parts.subdirs.front() == "config" ? targetConfig : targetState;
         std::vector<std::string> targetSubdirs(parts.subdirs.begin() + 1, parts.subdirs.end());
@@ -1721,7 +1692,7 @@ bool RecoveryFolder::restoreUiConfigSnapshot(const QString &recoveryFolder, cons
         if (!publishPrivateFile(parentFd, item.leafName.c_str(), destPath, item.bytes, error))
             return false;
         if (::fsync(parentFd) != 0)
-            return failUiConfig(error, u"Cannot sync target directory %1."_s.arg(nativeName(currentPath)));
+            return failUiConfig(error, std::format("Cannot sync target directory {}.", nativeName(currentPath)));
     }
 
     return true;

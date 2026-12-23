@@ -5,11 +5,10 @@
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
 
-#include <QSet>
 #include <algorithm>
 #include <set>
-
-using namespace Qt::StringLiterals;
+#include <unordered_set>
+#include <utility>
 
 namespace ExtensionCatalogue {
 using namespace muzaiten::musicdata;
@@ -17,9 +16,8 @@ using namespace muzaiten::domain;
 
 namespace {
 
-Value value(const QString &input) { return {input.toStdString()}; }
 Value value(const std::string &input) { return {input}; }
-Value value(quint64 input) { return {std::uint64_t(input)}; }
+Value value(std::uint64_t input) { return {input}; }
 Value value(bool input) { return {input}; }
 
 Value value(PrivacyClass classification)
@@ -30,7 +28,7 @@ Value value(PrivacyClass classification)
     case PrivacyClass::Private: return withholding("private");
     case PrivacyClass::Unclassified: return withholding("unclassified");
     }
-    Q_UNREACHABLE();
+    std::unreachable();
 }
 
 template<typename T, typename Convert>
@@ -48,10 +46,10 @@ void putOptional(Value &body, std::string_view name, const std::optional<T> &inp
 }
 
 template<typename T, typename Convert>
-Value array(const QVector<T> &input, Convert convert)
+Value array(const std::vector<T> &input, Convert convert)
 {
     Value::Array items;
-    items.reserve(static_cast<std::size_t>(input.size()));
+    items.reserve(input.size());
     for (const auto &entry : input) items.push_back(convert(entry));
     return {std::move(items)};
 }
@@ -95,7 +93,7 @@ Value value(const Role &role)
 }
 
 template<typename T>
-Value value(const QVector<T> &entries)
+Value value(const std::vector<T> &entries)
 {
     return array(entries, [](const T &entry) { return value(entry); });
 }
@@ -133,8 +131,8 @@ Value metadata(const Fields &fields, RecordKind subjectRecordKind,
     putFact(body, "alternates", fields.alternates);
     putFact(body, "credits", fields.credits, [&](const auto &entries) {
         Value::Array result;
-        result.reserve(static_cast<std::size_t>(entries.size()));
-        for (qsizetype i = 0; i < entries.size(); ++i) {
+        result.reserve(entries.size());
+        for (std::size_t i = 0; i < entries.size(); ++i) {
             const auto &credit = entries[i];
             auto entry = object();
             setMember(entry, "artist", stringValue(creditArtistId(i, credit)));
@@ -235,13 +233,18 @@ bool isCompatibleRegistrySubject(SubjectKind kind, std::string_view subject)
     return false;
 }
 
+bool containsStr(const std::vector<std::string> &vec, std::string_view target)
+{
+    return std::ranges::find(vec, target) != vec.end();
+}
+
 } // namespace
 
-bool isPublicCatalogueSubject(const QStringList &declaredServices, const Item &item)
+bool isPublicCatalogueSubject(const std::vector<std::string> &declaredServices, const Item &item)
 {
     if (item.isBatchWrapper() || item.source.reportedScope != ReportedScope::Public)
         return false;
-    if (!declaredServices.contains(QString::fromStdString(item.source.ref.service)))
+    if (!containsStr(declaredServices, item.source.ref.service))
         return false;
     const auto &service = item.source.ref.service;
     const auto &itemKind = item.source.ref.item;
@@ -252,11 +255,11 @@ bool isPublicCatalogueSubject(const QStringList &declaredServices, const Item &i
     return matchesRegisteredServiceKey(service, itemKind, key);
 }
 
-bool isPublicCatalogueArtist(const QStringList &declaredServices, const Source &artist)
+bool isPublicCatalogueArtist(const std::vector<std::string> &declaredServices, const Source &artist)
 {
     if (artist.reportedScope != ReportedScope::Public)
         return false;
-    if (!declaredServices.contains(QString::fromStdString(artist.ref.service)))
+    if (!containsStr(declaredServices, artist.ref.service))
         return false;
     const auto &service = artist.ref.service;
     const auto &itemKind = artist.ref.item;
@@ -267,7 +270,7 @@ bool isPublicCatalogueArtist(const QStringList &declaredServices, const Source &
     return matchesRegisteredServiceKey(service, itemKind, key);
 }
 
-bool isPublicCatalogueListing(const QStringList &declaredServices, const Item &item)
+bool isPublicCatalogueListing(const std::vector<std::string> &declaredServices, const Item &item)
 {
     if (!item.isTrackLike() || item.isBatchWrapper() || !item.listing)
         return false;
@@ -276,7 +279,7 @@ bool isPublicCatalogueListing(const QStringList &declaredServices, const Item &i
     const auto &listing = *item.listing;
     if (listing.source.reportedScope != ReportedScope::Public)
         return false;
-    if (!declaredServices.contains(QString::fromStdString(listing.source.ref.service)))
+    if (!containsStr(declaredServices, listing.source.ref.service))
         return false;
     if (!isRegisteredService(listing.source.ref.service))
         return false;
@@ -292,7 +295,7 @@ bool isPublicCatalogueListing(const QStringList &declaredServices, const Item &i
     if (!expectedCanonical)
         return false;
     for (const auto &raw : listing.identifiers) {
-        const auto canonical = normalizeIdentifier(raw.toStdString(), false);
+        const auto canonical = normalizeIdentifier(raw, false);
         if (!canonical || *canonical != *expectedCanonical) continue;
         if (const auto registered = matchRegisteredServiceIdentifier(*canonical);
             registered && registered->subject == "listing") {
@@ -316,16 +319,16 @@ PreparedObservation::PreparedObservation(Spec spec)
       listingIdentifiers(std::move(spec.listingIdentifiers))
 {
     if (scope == ObservationScope::Public) {
-        required.append(ObservationIdentity::publicCoordinate(spec.subjectRef, spec.subjectRecordKind));
+        required.push_back(ObservationIdentity::publicCoordinate(spec.subjectRef, spec.subjectRecordKind));
     } else {
-        required.append(ObservationIdentity::accountCoordinate(ownerExtension, ownerAccount, spec.subjectRef, spec.subjectRecordKind));
+        required.push_back(ObservationIdentity::accountCoordinate(ownerExtension, ownerAccount, spec.subjectRef, spec.subjectRecordKind));
     }
     if (listingRef) {
         listingIdentityIndex = required.size();
         if (*listingEffectiveScope == ObservationScope::Public) {
-            required.append(ObservationIdentity::publicCoordinate(*listingRef, RecordKind::Listing));
+            required.push_back(ObservationIdentity::publicCoordinate(*listingRef, RecordKind::Listing));
         } else {
-            required.append(ObservationIdentity::accountCoordinate(ownerExtension, ownerAccount, *listingRef, RecordKind::Listing));
+            required.push_back(ObservationIdentity::accountCoordinate(ownerExtension, ownerAccount, *listingRef, RecordKind::Listing));
         }
     }
     collectCreditAndContributorIdentities();
@@ -340,20 +343,20 @@ std::optional<ObservationIdentity> PreparedObservation::artistIdentity(const Sou
             return std::nullopt;
         return ObservationIdentity::publicCoordinate(artist.ref, RecordKind::Artist);
     }
-    if (ownerExtension.isEmpty() || ownerAccount.isEmpty()) return std::nullopt;
+    if (ownerExtension.empty() || ownerAccount.empty()) return std::nullopt;
     return ObservationIdentity::accountCoordinate(ownerExtension, ownerAccount, artist.ref, RecordKind::Artist);
 }
 
 void PreparedObservation::collectCreditAndContributorIdentities()
 {
-    QSet<ObservationIdentity> seen(required.begin(), required.end());
+    std::unordered_set<ObservationIdentity, ObservationIdentityHash> seen(required.begin(), required.end());
     const auto addArtist = [&](const ObservationIdentity &key) {
         if (seen.contains(key)) return;
         seen.insert(key);
-        required.append(key);
+        required.push_back(key);
     };
-    if (const auto *credits = std::get_if<QVector<Credit>>(&item.fields.credits)) {
-        for (qsizetype i = 0; i < credits->size(); ++i) {
+    if (const auto *credits = std::get_if<std::vector<Credit>>(&item.fields.credits)) {
+        for (std::size_t i = 0; i < credits->size(); ++i) {
             const auto &credit = (*credits)[i];
             if (credit.artist) {
                 if (const auto key = artistIdentity(*credit.artist)) {
@@ -361,10 +364,10 @@ void PreparedObservation::collectCreditAndContributorIdentities()
                     continue;
                 }
             }
-            localCredits.append(LocalCreditSlot{i, credit.name});
+            localCredits.push_back(LocalCreditSlot{i, credit.name});
         }
     }
-    if (const auto *contributors = std::get_if<QVector<Contributor>>(&item.fields.contributors)) {
+    if (const auto *contributors = std::get_if<std::vector<Contributor>>(&item.fields.contributors)) {
         for (const auto &contributor : *contributors) {
             if (!contributor.artist) continue;
             if (const auto key = artistIdentity(*contributor.artist))
@@ -377,29 +380,29 @@ std::vector<PreparedObservation::DesiredIdentifiedBy> PreparedObservation::desir
 {
     std::vector<DesiredIdentifiedBy> links;
     if (scope != ObservationScope::Public) return links;
-    std::set<std::pair<qsizetype, std::string>> seen;
+    std::set<std::pair<std::size_t, std::string>> seen;
     if (listingIdentityIndex && listingEffectiveScope == ObservationScope::Public) {
         const auto &listing = required[*listingIdentityIndex];
         for (const auto &raw : listingIdentifiers) {
-            const auto canonical = normalizeIdentifier(raw.toStdString(), false);
+            const auto canonical = normalizeIdentifier(raw, false);
             if (!canonical) continue;
             if (!isCompatiblePublicIdentifier(*canonical, "listing")) continue;
             if (seen.emplace(*listingIdentityIndex, *canonical).second)
                 links.push_back(DesiredIdentifiedBy{listing, *canonical});
         }
     }
-    if (const auto *identifiers = std::get_if<QVector<QString>>(&item.fields.identifiers)) {
+    if (const auto *identifiers = std::get_if<std::vector<std::string>>(&item.fields.identifiers)) {
         const auto &subject = subjectIdentity();
         const auto subjectKind = recordName(subject.recordKind);
         for (const auto &raw : *identifiers) {
-            const auto canonical = normalizeIdentifier(raw.toStdString(), false);
+            const auto canonical = normalizeIdentifier(raw, false);
             if (!canonical) continue;
             if (!isCompatiblePublicIdentifier(*canonical, subjectKind)) continue;
-            if (seen.emplace(0, *canonical).second)
+            if (seen.emplace(std::size_t{0}, *canonical).second)
                 links.push_back(DesiredIdentifiedBy{subject, *canonical});
         }
     }
-    for (qsizetype i = 1; i < required.size(); ++i) {
+    for (std::size_t i = 1; i < required.size(); ++i) {
         const auto &identity = required[i];
         if (identity.scope != ObservationScope::Public || identity.recordKind != RecordKind::Artist)
             continue;
@@ -414,11 +417,11 @@ std::vector<PreparedObservation::DesiredIdentifiedBy> PreparedObservation::desir
 
 Bytes PreparedObservation::encodeAct() const
 {
-    QHash<ObservationIdentity, std::string> ordinals;
+    std::unordered_map<ObservationIdentity, std::string, ObservationIdentityHash> ordinals;
     Value::Array keys;
-    keys.reserve(static_cast<std::size_t>(required.size()));
+    keys.reserve(required.size());
     for (const auto &key : required) {
-        ordinals.insert(key, std::to_string(keys.size()));
+        ordinals.emplace(key, std::to_string(keys.size()));
         Value::Array parts;
         parts.push_back(Value{static_cast<std::uint64_t>(key.scope)});
         parts.push_back(value(key.extension));
@@ -430,7 +433,7 @@ Bytes PreparedObservation::encodeAct() const
         keys.push_back(Value{std::move(parts)});
     }
     Value::Array localSlots;
-    localSlots.reserve(static_cast<std::size_t>(localCredits.size()));
+    localSlots.reserve(localCredits.size());
     for (const auto &slot : localCredits) {
         Value::Array entry;
         entry.push_back(Value{static_cast<std::uint64_t>(slot.slotIndex)});
@@ -449,7 +452,7 @@ Bytes PreparedObservation::encodeAct() const
         setMember(lref, "item", value(listingRef->item));
         setMember(lref, "key", value(listingRef->key));
         setMember(act, "listing_ref", std::move(lref));
-        if (!listingIdentifiers.isEmpty()) setMember(act, "listing_identifiers", value(listingIdentifiers));
+        if (!listingIdentifiers.empty()) setMember(act, "listing_identifiers", value(listingIdentifiers));
         setMember(act, "listing", listingDetails(item));
     }
     if (scope == ObservationScope::Public) {
@@ -461,16 +464,16 @@ Bytes PreparedObservation::encodeAct() const
     setMember(act, "fields", metadata(
         item.fields,
         subjectIdentity().recordKind,
-        [&](qsizetype slotIndex, const Credit &credit) -> std::string {
+        [&](std::size_t slotIndex, const Credit &credit) -> std::string {
             if (credit.artist) {
                 if (const auto key = artistIdentity(*credit.artist))
-                    return "id:" + *ordinals.constFind(*key);
+                    return "id:" + ordinals.at(*key);
             }
             return "local:" + std::to_string(slotIndex);
         },
         [&](const Source &artist) -> std::string {
             if (const auto key = artistIdentity(artist))
-                return "id:" + *ordinals.constFind(*key);
+                return "id:" + ordinals.at(*key);
             return {};
         }));
     return encodeRecord(act);
@@ -484,24 +487,24 @@ PreparedObservation::materialize(const ObservationAssignments &assignments, cons
     if (scope != ObservationScope::Public && listingEffectiveScope == ObservationScope::Public)
         return std::unexpected(ObservationError{ObservationError::InvalidFact});
     std::set<std::string_view> used;
-    for (qsizetype i = 0; i < required.size(); ++i) {
+    for (std::size_t i = 0; i < required.size(); ++i) {
         if (fact.omitListing && listingIdentityIndex && i == *listingIdentityIndex) continue;
         const auto &identity = required[i];
-        const auto id = assignments.constFind(identity);
-        if (id == assignments.cend())
+        const auto id = assignments.find(identity);
+        if (id == assignments.end())
             return std::unexpected(ObservationError{ObservationError::MissingAssignment, identity});
-        if (!validId(*id, recordName(identity.recordKind)))
+        if (!validId(id->second, recordName(identity.recordKind)))
             return std::unexpected(ObservationError{ObservationError::InvalidAssignment, identity});
-        if (!used.insert(*id).second)
+        if (!used.insert(id->second).second)
             return std::unexpected(ObservationError{ObservationError::ConflictingAssignment, identity});
     }
     for (const auto &slot : localCredits) {
-        const auto it = fact.localCreditArtists.constFind(slot.slotIndex);
-        if (it == fact.localCreditArtists.cend())
+        const auto it = fact.localCreditArtists.find(slot.slotIndex);
+        if (it == fact.localCreditArtists.end())
             return std::unexpected(ObservationError{ObservationError::MissingAssignment});
-        if (!validId(*it, "artist"))
+        if (!validId(it->second, "artist"))
             return std::unexpected(ObservationError{ObservationError::InvalidAssignment});
-        if (!used.insert(*it).second)
+        if (!used.insert(it->second).second)
             return std::unexpected(ObservationError{ObservationError::ConflictingAssignment});
     }
     if (fact.listingOfLink) {
@@ -520,12 +523,12 @@ PreparedObservation::materialize(const ObservationAssignments &assignments, cons
     }
 
     const auto resolved = [&](const ObservationIdentity &identity) -> const std::string & {
-        return *assignments.constFind(identity);
+        return assignments.at(identity);
     };
 
     AdmitCatalogue batch;
     batch.origin = fact.origin;
-    batch.records.reserve(static_cast<std::size_t>(required.size() + localCredits.size()) + 2 + fact.identifiedByLinks.size());
+    batch.records.reserve(required.size() + localCredits.size() + 2 + fact.identifiedByLinks.size());
     const auto add = [&](RecordKind kind, const Value &body) {
         checkRecordShape(kind, body, batch.carrier, batch.profile);
         checkSemanticRecord(kind, body);
@@ -551,9 +554,9 @@ PreparedObservation::materialize(const ObservationAssignments &assignments, cons
                 add(identity.recordKind, anchor(resolved(identity)));
 
         for (const auto &slot : localCredits) {
-            const auto &artistId = *fact.localCreditArtists.constFind(slot.slotIndex);
+            const auto &artistId = fact.localCreditArtists.at(slot.slotIndex);
             auto body = anchor(artistId);
-            if (!slot.name.isEmpty()) setMember(body, "name", value(slot.name));
+            if (!slot.name.empty()) setMember(body, "name", value(slot.name));
             add(RecordKind::Artist, body);
         }
 
@@ -567,9 +570,9 @@ PreparedObservation::materialize(const ObservationAssignments &assignments, cons
             } else {
                 setMember(listing, "scope", stringValue("account"));
                 // Each segment is a checked token. The service and opaque key have their own members.
-                const QStringList instance{ownerExtension, ownerAccount, QString::fromStdString(listingRef->item),
-                                           QString::fromUtf8(recordName(subject.recordKind))};
-                setMember(listing, "instance", value(instance.join(u'/')));
+                const std::string instance = ownerExtension + '/' + ownerAccount + '/'
+                    + listingRef->item + '/' + std::string(recordName(subject.recordKind));
+                setMember(listing, "instance", value(instance));
             }
             add(RecordKind::Listing, listing);
         }
@@ -577,12 +580,12 @@ PreparedObservation::materialize(const ObservationAssignments &assignments, cons
         auto fieldsBody = metadata(
             item.fields,
             subject.recordKind,
-            [&](qsizetype slotIndex, const Credit &credit) -> const std::string & {
+            [&](std::size_t slotIndex, const Credit &credit) -> const std::string & {
                 if (credit.artist) {
                     if (const auto key = artistIdentity(*credit.artist))
                         return resolved(*key);
                 }
-                return *fact.localCreditArtists.constFind(slotIndex);
+                return fact.localCreditArtists.at(slotIndex);
             },
             [&](const Source &artist) -> std::string_view {
                 if (const auto key = artistIdentity(artist))
@@ -613,9 +616,8 @@ PreparedObservation::materialize(const ObservationAssignments &assignments, cons
             if (listingIdOpt) {
                 setMember(source, "listing", stringValue(*listingIdOpt));
             } else {
-                const QString sourceKey = QStringList{ownerExtension, ownerAccount,
-                    QString::fromStdString(subject.ref.service), QString::fromStdString(subject.ref.item),
-                    QString::fromStdString(subject.ref.key)}.join(u'/');
+                const std::string sourceKey = ownerExtension + '/' + ownerAccount + '/'
+                    + subject.ref.service + '/' + subject.ref.item + '/' + subject.ref.key;
                 setMember(source, "key", value(sourceKey));
             }
             auto observation = object();
@@ -675,7 +677,7 @@ PreparedObservation::materialize(const ObservationAssignments &assignments, cons
 std::vector<muzaiten::domain::ObservationIdentity> PreparedObservation::domainRequiredIdentities() const
 {
     std::vector<muzaiten::domain::ObservationIdentity> out;
-    out.reserve(static_cast<std::size_t>(required.size()));
+    out.reserve(required.size());
     for (const auto &id : required) out.push_back(static_cast<muzaiten::domain::ObservationIdentity>(id));
     return out;
 }
@@ -721,9 +723,9 @@ bool PreparedObservation::domainAllowsLegacyMediaReuse() const
 std::vector<muzaiten::domain::ObservationLocalCreditSlot> PreparedObservation::domainLocalCreditSlots() const
 {
     std::vector<muzaiten::domain::ObservationLocalCreditSlot> out;
-    out.reserve(static_cast<std::size_t>(localCredits.size()));
+    out.reserve(localCredits.size());
     for (const auto &slot : localCredits) {
-        out.push_back({static_cast<std::size_t>(slot.slotIndex), slot.name.toStdString()});
+        out.push_back({slot.slotIndex, slot.name});
     }
     return out;
 }
@@ -748,36 +750,37 @@ std::optional<muzaiten::domain::AdmitCatalogue> PreparedObservation::domainMater
     const muzaiten::domain::ObservationAssignments &assignments,
     const muzaiten::domain::ObservationFact &fact) const
 {
-    ObservationAssignments qtAssignments;
+    ObservationAssignments localAssignments;
+    localAssignments.reserve(assignments.size());
     for (const auto &[k, v] : assignments) {
         ObservationIdentity id;
         id.scope = static_cast<ObservationScope>(k.scope);
-        id.extension = QString::fromStdString(k.extension);
-        id.account = QString::fromStdString(k.account);
+        id.extension = k.extension;
+        id.account = k.account;
         id.ref.service = k.service;
         id.ref.item = k.item;
         id.ref.key = k.key;
         id.recordKind = k.recordKind;
-        qtAssignments.insert(std::move(id), v);
+        localAssignments.emplace(std::move(id), v);
     }
-    ObservationFact qtFact;
-    qtFact.evidence = fact.evidence;
-    qtFact.origin = fact.origin;
-    qtFact.at = fact.at;
+    ObservationFact localFact;
+    localFact.evidence = fact.evidence;
+    localFact.origin = fact.origin;
+    localFact.at = fact.at;
     for (const auto &[idx, artistId] : fact.localCreditArtists) {
-        qtFact.localCreditArtists.insert(static_cast<qsizetype>(idx), artistId);
+        localFact.localCreditArtists.emplace(idx, artistId);
     }
     if (fact.listingOfLink) {
-        qtFact.listingOfLink = ObservationLinkAssignment{fact.listingOfLink->id, fact.listingOfLink->supersedes};
+        localFact.listingOfLink = ObservationLinkAssignment{fact.listingOfLink->id, fact.listingOfLink->supersedes};
     }
-    qtFact.identifiedByLinks.reserve(fact.identifiedByLinks.size());
+    localFact.identifiedByLinks.reserve(fact.identifiedByLinks.size());
     for (const auto &link : fact.identifiedByLinks) {
-        qtFact.identifiedByLinks.push_back(ObservationIdentifiedByAssignment{link.from, link.key, link.linkId});
+        localFact.identifiedByLinks.push_back(ObservationIdentifiedByAssignment{link.from, link.key, link.linkId});
     }
-    qtFact.reuseExistingListing = fact.reuseExistingListing;
-    qtFact.omitListing = fact.omitListing;
-    auto res = materialize(qtAssignments, qtFact);
+    localFact.reuseExistingListing = fact.reuseExistingListing;
+    localFact.omitListing = fact.omitListing;
+    auto res = materialize(localAssignments, localFact);
     if (!res) return std::nullopt;
     return std::move(*res);
 }
-}
+} // namespace ExtensionCatalogue

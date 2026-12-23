@@ -3,24 +3,30 @@
 #include "domain/DomainCommands.h"
 #include "extensions/ExtensionCatalogue.h"
 
-#include <QHash>
+#include <cstddef>
+#include <cstdint>
 #include <expected>
+#include <functional>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 class ExtensionHost;
 
 namespace ExtensionCatalogue {
 
 struct ObservationSelection {
-    QString route;
-    quint64 serial;
+    std::string route;
+    std::uint64_t serial;
     Async::RequestId request;
-    std::optional<qsizetype> row; // Absent for a detail result.
+    std::optional<std::size_t> row; // Absent for a detail result.
     Detail expected;
 };
 
 struct AdmissionRequest {
     ObservationSelection selection;
-    QString id; // Reused for retries of the same explicit act.
+    std::string id; // Reused for retries of the same explicit act.
 };
 using AdmissionResult = muzaiten::domain::CoreResult<muzaiten::domain::CoreCommandOutcome>;
 using AdmissionReply = std::function<void(AdmissionResult)>;
@@ -28,7 +34,7 @@ using AdmissionReply = std::function<void(AdmissionResult)>;
 // Durable lookup coordinate within the host profile.
 struct ObservationIdentity {
     ObservationScope scope = ObservationScope::Account;
-    QString extension, account;
+    std::string extension, account;
     Reference ref;
     muzaiten::musicdata::RecordKind recordKind = muzaiten::musicdata::RecordKind::Recording;
 
@@ -37,7 +43,7 @@ struct ObservationIdentity {
         return {ObservationScope::Public, {}, {}, ref, recordKind};
     }
 
-    static ObservationIdentity accountCoordinate(const QString &extension, const QString &account,
+    static ObservationIdentity accountCoordinate(const std::string &extension, const std::string &account,
                                                  const Reference &ref, muzaiten::musicdata::RecordKind recordKind)
     {
         return {ObservationScope::Account, extension, account, ref, recordKind};
@@ -46,8 +52,8 @@ struct ObservationIdentity {
     [[nodiscard]] bool valid() const
     {
         if (ref.service.empty() || ref.item.empty() || ref.key.empty()) return false;
-        if (scope == ObservationScope::Public) return extension.isEmpty() && account.isEmpty();
-        return !extension.isEmpty() && !account.isEmpty();
+        if (scope == ObservationScope::Public) return extension.empty() && account.empty();
+        return !extension.empty() && !account.empty();
     }
 
     bool operator==(const ObservationIdentity &) const = default;
@@ -55,29 +61,38 @@ struct ObservationIdentity {
     {
         return muzaiten::domain::ObservationIdentity{
             static_cast<muzaiten::domain::ObservationScope>(scope),
-            extension.toStdString(),
-            account.toStdString(),
+            extension,
+            account,
             ref.service,
             ref.item,
             ref.key,
             recordKind,
         };
     }
-    friend size_t qHash(const ObservationIdentity &key, size_t seed = 0) noexcept
+};
+
+struct ObservationIdentityHash {
+    std::size_t operator()(const ObservationIdentity &key) const noexcept
     {
-        return qHashMulti(seed, static_cast<int>(key.scope), key.extension, key.account,
-                          QByteArrayView(key.ref.service.data(), static_cast<qsizetype>(key.ref.service.size())),
-                          QByteArrayView(key.ref.item.data(), static_cast<qsizetype>(key.ref.item.size())),
-                          QByteArrayView(key.ref.key.data(), static_cast<qsizetype>(key.ref.key.size())),
-                          static_cast<int>(key.recordKind));
+        std::size_t h = std::hash<int>{}(static_cast<int>(key.scope));
+        auto combine = [&](std::size_t v) {
+            h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        };
+        combine(std::hash<std::string>{}(key.extension));
+        combine(std::hash<std::string>{}(key.account));
+        combine(std::hash<std::string>{}(key.ref.service));
+        combine(std::hash<std::string>{}(key.ref.item));
+        combine(std::hash<std::string>{}(key.ref.key));
+        combine(std::hash<int>{}(static_cast<int>(key.recordKind)));
+        return h;
     }
 };
 
-using ObservationAssignments = QHash<ObservationIdentity, std::string>;
+using ObservationAssignments = std::unordered_map<ObservationIdentity, std::string, ObservationIdentityHash>;
 
 struct LocalCreditSlot {
-    qsizetype slotIndex = 0;
-    QString name;
+    std::size_t slotIndex = 0;
+    std::string name;
     bool operator==(const LocalCreditSlot &) const = default;
 };
 
@@ -95,7 +110,7 @@ struct ObservationIdentifiedByAssignment {
 struct ObservationFact {
     std::string evidence, origin;
     std::int64_t at; // Unix milliseconds of the observation.
-    QHash<qsizetype, std::string> localCreditArtists = {};
+    std::unordered_map<std::size_t, std::string> localCreditArtists = {};
     std::optional<ObservationLinkAssignment> listingOfLink = {};
     std::vector<ObservationIdentifiedByAssignment> identifiedByLinks = {};
     bool reuseExistingListing = false;
@@ -119,7 +134,7 @@ public:
     };
 
     [[nodiscard]] const Item &checkedItem() const { return item; }
-    [[nodiscard]] const QList<ObservationIdentity> &requiredIdentities() const { return required; }
+    [[nodiscard]] const std::vector<ObservationIdentity> &requiredIdentities() const { return required; }
     [[nodiscard]] ObservationScope effectiveScope() const { return scope; }
     [[nodiscard]] std::optional<ObservationScope> listingScope() const { return listingEffectiveScope; }
     [[nodiscard]] const ObservationIdentity &subjectIdentity() const { return required.front(); }
@@ -130,7 +145,7 @@ public:
     }
     [[nodiscard]] bool emitsListingOf() const { return emitListingOf && listingIdentityIndex.has_value(); }
     [[nodiscard]] bool allowsLegacyMediaReuse() const { return legacyMediaReuse; }
-    [[nodiscard]] const QVector<LocalCreditSlot> &localCreditSlots() const { return localCredits; }
+    [[nodiscard]] const std::vector<LocalCreditSlot> &localCreditSlots() const { return localCredits; }
     [[nodiscard]] std::vector<DesiredIdentifiedBy> desiredIdentifiedBy() const;
 
     // Encodes the durable act before the writer allocates IDs or timestamps it.
@@ -161,14 +176,14 @@ private:
     struct Spec {
         ObservationScope subjectScope = ObservationScope::Account;
         std::optional<ObservationScope> listingScope = {};
-        QStringList declaredServices = {};
-        QString extension;
-        QString account;
+        std::vector<std::string> declaredServices = {};
+        std::string extension;
+        std::string account;
         Reference subjectRef;
         std::optional<Reference> listingRef = {};
         Item item;
         muzaiten::musicdata::RecordKind subjectRecordKind = muzaiten::musicdata::RecordKind::Recording;
-        QVector<QString> listingIdentifiers = {};
+        std::vector<std::string> listingIdentifiers = {};
         bool emitListingOf = false;
         bool allowLegacyMediaReuse = false;
     };
@@ -181,23 +196,31 @@ private:
     std::optional<ObservationScope> listingEffectiveScope;
     bool emitListingOf = false;
     bool legacyMediaReuse = false;
-    QStringList declaredServices;
-    QString ownerExtension;
-    QString ownerAccount;
+    std::vector<std::string> declaredServices;
+    std::string ownerExtension;
+    std::string ownerAccount;
     Item item;
     std::optional<Reference> listingRef;
-    QVector<QString> listingIdentifiers;
-    QList<ObservationIdentity> required;
-    std::optional<qsizetype> listingIdentityIndex;
-    QVector<LocalCreditSlot> localCredits;
+    std::vector<std::string> listingIdentifiers;
+    std::vector<ObservationIdentity> required;
+    std::optional<std::size_t> listingIdentityIndex;
+    std::vector<LocalCreditSlot> localCredits;
 };
 
-[[nodiscard]] bool isPublicCatalogueSubject(const QStringList &declaredServices, const Item &item);
-[[nodiscard]] bool isPublicCatalogueListing(const QStringList &declaredServices, const Item &item);
-[[nodiscard]] bool isPublicCatalogueArtist(const QStringList &declaredServices, const Source &artist);
+[[nodiscard]] bool isPublicCatalogueSubject(const std::vector<std::string> &declaredServices, const Item &item);
+[[nodiscard]] bool isPublicCatalogueListing(const std::vector<std::string> &declaredServices, const Item &item);
+[[nodiscard]] bool isPublicCatalogueArtist(const std::vector<std::string> &declaredServices, const Source &artist);
 
 using PrepareObservation = std::expected<PreparedObservation, ObservationError>;
-}
+} // namespace ExtensionCatalogue
+
+template <>
+struct std::hash<ExtensionCatalogue::ObservationIdentity> {
+    std::size_t operator()(const ExtensionCatalogue::ObservationIdentity &key) const noexcept
+    {
+        return ExtensionCatalogue::ObservationIdentityHash{}(key);
+    }
+};
 
 class ServiceRoutingTable;
 

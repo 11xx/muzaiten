@@ -1,4 +1,4 @@
-#include "runtime/JsonQt.h"
+#include "TestJsonQt.h"
 #include "extensions/ExtensionProcess.h"
 
 #include <QCoreApplication>
@@ -30,14 +30,14 @@ ExtensionManifest fixtureManifest(const QString &fault, bool bidirectional)
     ExtensionManifest manifest;
     manifest.valid = true;
     manifest.protocolVersions = {1};
-    manifest.status.id = QStringLiteral("example.fixture");
-    manifest.status.version = QStringLiteral("1.0");
-    manifest.status.executable = bidirectional ? QFileInfo(fixturePath()).dir().filePath(QStringLiteral("extension_session_fixture.py"))
-                                               : fixturePath();
-    manifest.status.capabilities = {QStringLiteral("actions"), QStringLiteral("media.resolve"), QStringLiteral("playback.report")};
-    if (bidirectional) manifest.status.capabilities.append(QStringLiteral("connections"));
+    manifest.status.id = "example.fixture";
+    manifest.status.version = "1.0";
+    manifest.status.executable = (bidirectional ? QFileInfo(fixturePath()).dir().filePath(QStringLiteral("extension_session_fixture.py"))
+                                                : fixturePath()).toStdString();
+    manifest.status.capabilities = {"actions", "media.resolve", "playback.report"};
+    if (bidirectional) manifest.status.capabilities.push_back("connections");
     manifest.status.granted = manifest.status.capabilities;
-    if (!fault.isEmpty()) manifest.arguments = {QStringLiteral("--fault"), fault};
+    if (!fault.isEmpty()) manifest.arguments = {"--fault", fault.toStdString()};
     return manifest;
 }
 struct Observations {
@@ -51,13 +51,14 @@ struct Session {
     ExtensionProcess process;
     std::shared_ptr<Observations> observed = std::make_shared<Observations>();
     explicit Session(const QString &fault, bool bidirectional = false)
-        : process(fixtureManifest(fault, bidirectional), directory.filePath(QStringLiteral("data")),
-                  directory.filePath(QStringLiteral("state")), directory.filePath(QStringLiteral("cache")))
+        : process(fixtureManifest(fault, bidirectional), directory.filePath(QStringLiteral("data")).toStdString(),
+                  directory.filePath(QStringLiteral("state")).toStdString(),
+                  directory.filePath(QStringLiteral("cache")).toStdString())
     {
         process.becameReady = [state = observed] { ++state->ready; };
-        process.notified = [state = observed](QString, muzaiten::native::Json) { ++state->status; };
-        process.stopped = [state = observed](QString reason, bool crashed) {
-            ++state->stops; state->stopReason = std::move(reason); state->crashed = crashed;
+        process.notified = [state = observed](std::string, muzaiten::native::Json) { ++state->status; };
+        process.stopped = [state = observed](std::string reason, bool crashed) {
+            ++state->stops; state->stopReason = QString::fromStdString(reason); state->crashed = crashed;
         };
     }
     ExtensionProcess::Reply reply() const
@@ -106,7 +107,7 @@ void ExtensionProtocolTest::validHandshakeAndDuplicateReply()
     QVERIFY(session.directory.isValid());
     QVERIFY(session.process.start());
     QVERIFY(QTest::qWaitFor([&] { return session.observed->ready == 1; }, 5000));
-    session.process.request(42, QStringLiteral("actions.invoke"), muzaiten::native::Json::object(), 2000, session.reply());
+    session.process.request(42, "actions.invoke", muzaiten::native::Json::object(), 2000, session.reply());
     QVERIFY(QTest::qWaitFor([&] { return session.observed->status == 1; }, 5000));
     QCOMPARE(session.observed->replies.size(), 1);
     QCOMPARE(session.observed->replies.first().request, Async::RequestId(42));
@@ -137,7 +138,7 @@ void ExtensionProtocolTest::malformedMessagesFailPendingRequests()
     Session session(fault);
     QVERIFY(session.directory.isValid());
     QVERIFY(session.process.start());
-    session.process.request(7, QStringLiteral("actions.invoke"), muzaiten::native::Json::object(), 4000, session.reply());
+    session.process.request(7, "actions.invoke", muzaiten::native::Json::object(), 4000, session.reply());
     QVERIFY(QTest::qWaitFor([&] { return session.observed->stops == 1 && !session.process.running(); }, 5000));
     QCOMPARE(session.observed->replies.size(), 1);
     QCOMPARE(session.observed->replies.first().status, Async::Status::Failed);
@@ -155,13 +156,13 @@ void ExtensionProtocolTest::cancelHasOneTerminalResultAndLateReplyKeepsProcessUs
     QVERIFY(session.directory.isValid());
     QVERIFY(session.process.start());
     QVERIFY(QTest::qWaitFor([&] { return session.process.ready(); }, 5000));
-    session.process.request(11, QStringLiteral("actions.invoke"), muzaiten::native::Json{{"hold", true}}, 4000, session.reply());
+    session.process.request(11, "actions.invoke", muzaiten::native::Json{{"hold", true}}, 4000, session.reply());
     session.process.cancel(11);
     QCOMPARE(session.observed->replies.size(), 1);
     QCOMPARE(session.observed->replies.first().status, Async::Status::Canceled);
     QVERIFY(QTest::qWaitFor([&] { return session.observed->status == 1; }, 5000));
     QCOMPARE(session.observed->replies.size(), 1);
-    session.process.request(12, QStringLiteral("actions.invoke"), muzaiten::native::Json::object(), 2000, session.reply());
+    session.process.request(12, "actions.invoke", muzaiten::native::Json::object(), 2000, session.reply());
     QVERIFY(QTest::qWaitFor([&] { return session.observed->status == 2; }, 5000));
     QCOMPARE(session.observed->replies.size(), 2);
     QCOMPARE(session.observed->replies.last().request, Async::RequestId(12));
@@ -177,7 +178,7 @@ void ExtensionProtocolTest::deadlineHasOneTerminalResultAfterCancelReply()
     QVERIFY(session.directory.isValid());
     QVERIFY(session.process.start());
     QVERIFY(QTest::qWaitFor([&] { return session.process.ready(); }, 5000));
-    session.process.request(21, QStringLiteral("actions.invoke"), muzaiten::native::Json::object(), 100, session.reply());
+    session.process.request(21, "actions.invoke", muzaiten::native::Json::object(), 100, session.reply());
     QVERIFY(QTest::qWaitFor([&] { return session.observed->status == 1; }, 5000));
     QCOMPARE(session.observed->replies.size(), 1);
     QCOMPARE(session.observed->replies.first().status, Async::Status::Failed);
@@ -194,7 +195,7 @@ void ExtensionProtocolTest::processExitFailsPendingRequest()
     QVERIFY(session.directory.isValid());
     QVERIFY(session.process.start());
     QVERIFY(QTest::qWaitFor([&] { return session.process.ready(); }, 5000));
-    session.process.request(31, QStringLiteral("media.resolve"), muzaiten::native::Json::object(), 4000, session.reply());
+    session.process.request(31, "media.resolve", muzaiten::native::Json::object(), 4000, session.reply());
     QVERIFY(QTest::qWaitFor([&] { return session.observed->stops == 1 && !session.process.running(); }, 5000));
     QCOMPARE(session.observed->replies.size(), 1);
     QCOMPARE(session.observed->replies.first().error.code, QStringLiteral("extension_exited"));
@@ -216,9 +217,9 @@ void ExtensionProtocolTest::helperRequestsRespectCancelAndDeadline()
     Session session(fault, true);
     ExtensionProcess::IncomingReply reply;
     std::shared_ptr<ExtensionProcess::Incoming> incoming;
-    session.process.requested = [&](QString method, muzaiten::native::Json, auto token, auto callback) {
-        QCOMPARE(method, QStringLiteral("connections.open"));
-        if (incoming) { callback(muzaiten::native::Json::object(), QStringLiteral("connection_removed")); return; }
+    session.process.requested = [&](std::string method, muzaiten::native::Json, auto token, auto callback) {
+        QCOMPARE(method, std::string("connections.open"));
+        if (incoming) { callback(muzaiten::native::Json::object(), "connection_removed"); return; }
         incoming = std::move(token);
         reply = std::move(callback);
     };
@@ -229,7 +230,7 @@ void ExtensionProtocolTest::helperRequestsRespectCancelAndDeadline()
     reply(muzaiten::native::Json::object(), {});
     // A second result for the same request makes the fixture exit. The
     // observable pipe survives through a harmless host notification.
-    session.process.retireConnection({QStringLiteral("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), 1});
+    session.process.retireConnection({"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 1});
     QVERIFY(QTest::qWaitFor([&] { return session.observed->status == 2; }, 5000));
     QVERIFY(session.process.ready());
     QCOMPARE(session.observed->stops, 0);
@@ -250,7 +251,7 @@ void ExtensionProtocolTest::helperDirectionRejectsRepeatedAndOverLimitIds()
     QFETCH(int, admitted);
     Session session(fault, true);
     QVector<std::shared_ptr<ExtensionProcess::Incoming>> admittedRequests;
-    session.process.requested = [&](QString, muzaiten::native::Json, auto token, auto) { admittedRequests.append(std::move(token)); };
+    session.process.requested = [&](std::string, muzaiten::native::Json, auto token, auto) { admittedRequests.append(std::move(token)); };
     QVERIFY(session.process.start());
     QVERIFY(QTest::qWaitFor([&] { return session.observed->stops == 1; }, 5000));
     QCOMPARE(session.observed->stopReason, QStringLiteral("extension_protocol_error"));
@@ -274,7 +275,7 @@ void ExtensionProtocolTest::publicReasonAndRequestErrorAllowlist()
         QStringLiteral("local_storage"),
     };
     for (const QString &reason : allowedReasons) {
-        QCOMPARE(ExtensionProcess::publicReason(reason), reason);
+        QCOMPARE(ExtensionProcess::publicReason(reason.toStdString()), reason.toStdString());
     }
     for (const QString &rejected : {
              QStringLiteral("https://secret.invalid/token=123"),
@@ -283,7 +284,7 @@ void ExtensionProtocolTest::publicReasonAndRequestErrorAllowlist()
              QStringLiteral("below_floor extra"),
              QString(),
          }) {
-        QVERIFY(ExtensionProcess::publicReason(rejected).isEmpty());
+        QVERIFY(ExtensionProcess::publicReason(rejected.toStdString()).empty());
     }
 
     for (const QString &code : {
@@ -296,20 +297,20 @@ void ExtensionProtocolTest::publicReasonAndRequestErrorAllowlist()
              QStringLiteral("needs_sign_in"),
          }) {
         QCOMPARE(ExtensionProcess::requestError(
-                     QStringLiteral("media.resolve"),
+                     "media.resolve",
                      muzaiten::native::Json{{"code", muzaiten::jsonqt::jstr(code)}}),
-                 code);
+                 code.toStdString());
     }
     // Non-media methods do not admit media-only codes.
     QCOMPARE(ExtensionProcess::requestError(
-                 QStringLiteral("actions.invoke"),
+                 "actions.invoke",
                  muzaiten::native::Json{{"code", "po_token_unavailable"}}),
-             QStringLiteral("extension_request_failed"));
+             std::string("extension_request_failed"));
     // Unrecognized / secret codes collapse to extension_request_failed.
     QCOMPARE(ExtensionProcess::requestError(
-                 QStringLiteral("media.resolve"),
+                 "media.resolve",
                  muzaiten::native::Json{{"code", "secret_token_xyz"}}),
-             QStringLiteral("extension_request_failed"));
+             std::string("extension_request_failed"));
 }
 
 // Claim: declaring helpers receive validated effective settings in the startup
@@ -326,21 +327,22 @@ void ExtensionProtocolTest::settingsStartupDeliveryOptIn()
         ExtensionManifest manifest;
         manifest.valid = true;
         manifest.protocolVersions = {1};
-        manifest.status.id = QStringLiteral("example.undeclared");
-        manifest.status.version = QStringLiteral("1.0");
-        manifest.status.executable = prefsFixture;
-        manifest.arguments = {QStringLiteral("--id"), manifest.status.id, QStringLiteral("--version"), manifest.status.version};
-        manifest.status.capabilities = {QStringLiteral("actions")};
+        manifest.status.id = "example.undeclared";
+        manifest.status.version = "1.0";
+        manifest.status.executable = prefsFixture.toStdString();
+        manifest.arguments = {"--id", manifest.status.id, "--version", manifest.status.version};
+        manifest.status.capabilities = {"actions"};
         manifest.status.granted = manifest.status.capabilities;
 
-        ExtensionProcess process(manifest, dir.filePath(QStringLiteral("data")),
-                                 dir.filePath(QStringLiteral("state")), dir.filePath(QStringLiteral("cache")));
+        ExtensionProcess process(manifest, dir.filePath(QStringLiteral("data")).toStdString(),
+                                 dir.filePath(QStringLiteral("state")).toStdString(),
+                                 dir.filePath(QStringLiteral("cache")).toStdString());
         auto observed = std::make_shared<Observations>();
         process.becameReady = [observed] { ++observed->ready; };
-        process.notified = [observed](QString, muzaiten::native::Json) { ++observed->status; };
+        process.notified = [observed](std::string, muzaiten::native::Json) { ++observed->status; };
         QVERIFY(process.start());
         QVERIFY(QTest::qWaitFor([&] { return observed->ready == 1; }, 5000));
-        process.request(1, QStringLiteral("actions.invoke"),
+        process.request(1, "actions.invoke",
                         muzaiten::native::Json{{"action", "inspect-settings"}, {"input", muzaiten::native::Json::object()}},
                         2000, [observed](Async::Result<muzaiten::native::Json> r) { observed->replies.append(std::move(r)); });
         QVERIFY(QTest::qWaitFor([&] { return observed->replies.size() == 1; }, 5000));
@@ -358,8 +360,8 @@ void ExtensionProtocolTest::settingsStartupDeliveryOptIn()
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
         const QString samplePath = QFileInfo(fixturePath()).dir().filePath(QStringLiteral("extension_preferences_sample.extension.json"));
-        ExtensionManifest manifest = ExtensionManifestReader::read(samplePath);
-        QVERIFY2(manifest.valid, qPrintable(manifest.status.message));
+        ExtensionManifest manifest = ExtensionManifestReader::read(samplePath.toStdString());
+        QVERIFY2(manifest.valid, manifest.status.message.c_str());
         manifest.status.granted = manifest.status.capabilities;
 
         const muzaiten::native::Json supplied{
@@ -368,15 +370,16 @@ void ExtensionProtocolTest::settingsStartupDeliveryOptIn()
             {"catalogue_page_size", 120},
             {"content_region", "JP"},
         };
-        ExtensionProcess process(manifest, dir.filePath(QStringLiteral("data")),
-                                 dir.filePath(QStringLiteral("state")), dir.filePath(QStringLiteral("cache")),
+        ExtensionProcess process(manifest, dir.filePath(QStringLiteral("data")).toStdString(),
+                                 dir.filePath(QStringLiteral("state")).toStdString(),
+                                 dir.filePath(QStringLiteral("cache")).toStdString(),
                                  std::make_shared<ExtensionDiagnostics>(), supplied);
         auto observed = std::make_shared<Observations>();
         process.becameReady = [observed] { ++observed->ready; };
-        process.notified = [observed](QString, muzaiten::native::Json) { ++observed->status; };
+        process.notified = [observed](std::string, muzaiten::native::Json) { ++observed->status; };
         QVERIFY(process.start());
         QVERIFY(QTest::qWaitFor([&] { return observed->ready == 1; }, 5000));
-        process.request(2, QStringLiteral("actions.invoke"),
+        process.request(2, "actions.invoke",
                         muzaiten::native::Json{{"action", "inspect-settings"}, {"input", muzaiten::native::Json::object()}},
                         2000, [observed](Async::Result<muzaiten::native::Json> r) { observed->replies.append(std::move(r)); });
         QVERIFY(QTest::qWaitFor([&] { return observed->replies.size() == 1; }, 5000));
@@ -448,20 +451,21 @@ for raw in sys.stdin:
     ExtensionManifest manifest;
     manifest.valid = true;
     manifest.protocolVersions = {1};
-    manifest.status.id = QStringLiteral("example.pg");
-    manifest.status.version = QStringLiteral("1.0");
-    manifest.status.executable = scriptPath;
-    manifest.status.capabilities = {QStringLiteral("actions")};
+    manifest.status.id = "example.pg";
+    manifest.status.version = "1.0";
+    manifest.status.executable = scriptPath.toStdString();
+    manifest.status.capabilities = {"actions"};
     manifest.status.granted = manifest.status.capabilities;
 
-    ExtensionProcess process(manifest, dir.filePath(QStringLiteral("data")),
-                             dir.filePath(QStringLiteral("state")), dir.filePath(QStringLiteral("cache")));
+    ExtensionProcess process(manifest, dir.filePath(QStringLiteral("data")).toStdString(),
+                             dir.filePath(QStringLiteral("state")).toStdString(),
+                             dir.filePath(QStringLiteral("cache")).toStdString());
     auto observed = std::make_shared<Observations>();
     process.becameReady = [observed] { ++observed->ready; };
     QVERIFY(process.start());
     QVERIFY(QTest::qWaitFor([&] { return observed->ready == 1; }, 5000));
 
-    process.request(1, QStringLiteral("actions.invoke"),
+    process.request(1, "actions.invoke",
                     muzaiten::native::Json{{"action", "probe"}, {"input", muzaiten::native::Json::object()}},
                     3000, [observed](Async::Result<muzaiten::native::Json> r) { observed->replies.append(std::move(r)); });
     QVERIFY(QTest::qWaitFor([&] { return observed->replies.size() == 1; }, 5000));
@@ -513,18 +517,19 @@ for raw in sys.stdin:
     ExtensionManifest manifest;
     manifest.valid = true;
     manifest.protocolVersions = {1};
-    manifest.status.id = QStringLiteral("example.flood");
-    manifest.status.version = QStringLiteral("1.0");
-    manifest.status.executable = scriptPath;
-    manifest.status.capabilities = {QStringLiteral("actions")};
+    manifest.status.id = "example.flood";
+    manifest.status.version = "1.0";
+    manifest.status.executable = scriptPath.toStdString();
+    manifest.status.capabilities = {"actions"};
     manifest.status.granted = manifest.status.capabilities;
 
-    ExtensionProcess process(manifest, dir.filePath(QStringLiteral("data")),
-                             dir.filePath(QStringLiteral("state")), dir.filePath(QStringLiteral("cache")));
+    ExtensionProcess process(manifest, dir.filePath(QStringLiteral("data")).toStdString(),
+                             dir.filePath(QStringLiteral("state")).toStdString(),
+                             dir.filePath(QStringLiteral("cache")).toStdString());
     auto observed = std::make_shared<Observations>();
-    process.stopped = [observed](QString reason, bool crashed) {
+    process.stopped = [observed](std::string reason, bool crashed) {
         ++observed->stops;
-        observed->stopReason = std::move(reason);
+        observed->stopReason = QString::fromStdString(reason);
         observed->crashed = crashed;
     };
     QVERIFY(process.start());

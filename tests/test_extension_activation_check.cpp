@@ -1,4 +1,4 @@
-#include "runtime/JsonQt.h"
+#include "TestJsonQt.h"
 #include "db/SettingsMirror.h"
 #include "db/SettingsStore.h"
 #include "extensions/ExtensionActivationCheck.h"
@@ -136,14 +136,14 @@ public:
 
     HostFixture()
     {
-        paths.manifestDirs = {temp.filePath(u"manifests"_s)};
-        paths.managedRoot = temp.filePath(u"managed"_s);
-        paths.dataRoot = temp.filePath(u"data"_s);
-        paths.stateRoot = temp.filePath(u"state"_s);
-        paths.cacheRoot = temp.filePath(u"cache"_s);
-        paths.outboxPath = temp.filePath(u"extensions.sqlite"_s);
-        QDir().mkpath(paths.manifestDirs.first());
-        QDir().mkpath(paths.managedRoot);
+        paths.manifestDirs = {temp.filePath(u"manifests"_s).toStdString()};
+        paths.managedRoot = temp.filePath(u"managed"_s).toStdString();
+        paths.dataRoot = temp.filePath(u"data"_s).toStdString();
+        paths.stateRoot = temp.filePath(u"state"_s).toStdString();
+        paths.cacheRoot = temp.filePath(u"cache"_s).toStdString();
+        paths.outboxPath = temp.filePath(u"extensions.sqlite"_s).toStdString();
+        QDir().mkpath(QString::fromStdString(paths.manifestDirs.front()));
+        QDir().mkpath(QString::fromStdString(paths.managedRoot));
     }
 
     ~HostFixture()
@@ -159,7 +159,7 @@ public:
         host = std::make_unique<ExtensionHost>(paths, *settings, timing);
         auto storageReady = [&] {
             return muzaiten::jsonqt::boolField(
-                host->handleIpc(u"extensions-status"_s, muzaiten::native::Json::object()), "storage_ready");
+                host->handleIpc("extensions-status", muzaiten::native::Json::object()), "storage_ready");
         };
         if (storageReady()) return true;
         QEventLoop loop;
@@ -249,7 +249,7 @@ public:
         QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
         const auto extraJson = muzaiten::jsonqt::parseJsonObject(
             QJsonDocument(extra).toJson(QJsonDocument::Compact)).value_or(muzaiten::native::Json::object());
-        host->releaseCommand(u"install"_s, extraJson, [&](muzaiten::native::Json res) {
+        host->releaseCommand("install", extraJson, [&](muzaiten::native::Json res) {
             reply = QJsonDocument::fromJson(muzaiten::jsonqt::toJsonBytes(res)).object();
             loop.quit();
         });
@@ -263,8 +263,9 @@ public:
 
     std::optional<ExtensionStatus> status(const QString &id) const
     {
+        const std::string idStd = id.toStdString();
         for (const auto &ext : host->extensions())
-            if (ext.id == id) return ext;
+            if (ext.id == idStd) return ext;
         return std::nullopt;
     }
 };
@@ -328,7 +329,7 @@ void ExtensionActivationCheckTest::manifestValidation()
         const QString path = dir.filePath(u"example.check.extension.json"_s);
         if (!writeFile(path, QJsonDocument(obj).toJson(QJsonDocument::Compact)))
             return ExtensionManifest{};
-        return ExtensionManifestReader::read(path);
+        return ExtensionManifestReader::read(path.toStdString());
     };
 
     // Omitted activation_check is valid with declared == false.
@@ -336,7 +337,7 @@ void ExtensionActivationCheckTest::manifestValidation()
         const auto m = readWith(QJsonValue::Undefined);
         QVERIFY(m.valid);
         QVERIFY(!m.activationCheck.declared);
-        QVERIFY(m.negotiatedFeatures.contains(u"activation-check"_s));
+        QVERIFY(std::ranges::find(m.negotiatedFeatures, std::string_view("activation-check")) != m.negotiatedFeatures.end());
     }
 
     // Valid defaults (timeout_ms defaults to 15000, requires_network to false).
@@ -347,7 +348,7 @@ void ExtensionActivationCheckTest::manifestValidation()
         });
         QVERIFY(m.valid);
         QVERIFY(m.activationCheck.declared);
-        QCOMPARE(m.activationCheck.arguments, (QStringList{u"self-check"_s, u"--json"_s}));
+        QCOMPARE(m.activationCheck.arguments, (std::vector<std::string>{"self-check", "--json"}));
         QCOMPARE(m.activationCheck.timeoutMs, 15000);
         QCOMPARE(m.activationCheck.requiresNetwork, false);
     }
@@ -402,49 +403,49 @@ void ExtensionActivationCheckTest::runnerProtocolAndIsolation()
         const auto ok = ExtensionActivationCheckRunner::parseOutput(
             0, ES::Normal, R"({"v":1,"status":"ok","reason":"ok","player_revision":"05692067"})");
         QCOMPARE(ok.outcome, ExtensionActivationCheckResult::Outcome::Passed);
-        QCOMPARE(ok.playerRevision, u"05692067"_s);
+        QCOMPARE(ok.playerRevision, std::string("05692067"));
 
         const auto badExit0 = ExtensionActivationCheckRunner::parseOutput(
             0, ES::Normal, R"({"v":1,"status":"failed","reason":"broken"})");
         QCOMPARE(badExit0.outcome, ExtensionActivationCheckResult::Outcome::Failed);
-        QCOMPARE(badExit0.rollbackReason, u"self_check_protocol_error"_s);
+        QCOMPARE(badExit0.rollbackReason, std::string("self_check_protocol_error"));
 
         const auto deferred = ExtensionActivationCheckRunner::parseOutput(
             75, ES::Normal, R"({"v":1,"status":"deferred","reason":"http_timeout"})");
         QCOMPARE(deferred.outcome, ExtensionActivationCheckResult::Outcome::Deferred);
-        QCOMPARE(deferred.reason, u"http_timeout"_s);
+        QCOMPARE(deferred.reason, std::string("http_timeout"));
 
         const auto badDeferredReason = ExtensionActivationCheckRunner::parseOutput(
             75, ES::Normal, R"({"v":1,"status":"deferred","reason":"synthetic_failed"})");
         QCOMPARE(badDeferredReason.outcome, ExtensionActivationCheckResult::Outcome::Failed);
-        QCOMPARE(badDeferredReason.rollbackReason, u"self_check_protocol_error"_s);
+        QCOMPARE(badDeferredReason.rollbackReason, std::string("self_check_protocol_error"));
 
         const auto deferredWrongExit = ExtensionActivationCheckRunner::parseOutput(
             1, ES::Normal, R"({"v":1,"status":"deferred","reason":"offline"})");
         QCOMPARE(deferredWrongExit.outcome, ExtensionActivationCheckResult::Outcome::Failed);
-        QCOMPARE(deferredWrongExit.rollbackReason, u"self_check_protocol_error"_s);
+        QCOMPARE(deferredWrongExit.rollbackReason, std::string("self_check_protocol_error"));
 
         const auto failed = ExtensionActivationCheckRunner::parseOutput(
             1, ES::Normal, R"({"v":1,"status":"failed","reason":"player_js_unsupported"})");
         QCOMPARE(failed.outcome, ExtensionActivationCheckResult::Outcome::Failed);
-        QCOMPARE(failed.rollbackReason, u"self_check_player_js_unsupported"_s);
+        QCOMPARE(failed.rollbackReason, std::string("self_check_player_js_unsupported"));
 
         const auto badVersion = ExtensionActivationCheckRunner::parseOutput(
             0, ES::Normal, R"({"v":2,"status":"ok","reason":"ok"})");
-        QCOMPARE(badVersion.rollbackReason, u"self_check_protocol_error"_s);
+        QCOMPARE(badVersion.rollbackReason, std::string("self_check_protocol_error"));
 
         const auto badReasonChars = ExtensionActivationCheckRunner::parseOutput(
             1, ES::Normal, R"({"v":1,"status":"failed","reason":"bad/reason"})");
-        QCOMPARE(badReasonChars.rollbackReason, u"self_check_protocol_error"_s);
+        QCOMPARE(badReasonChars.rollbackReason, std::string("self_check_protocol_error"));
 
         const auto invalidUtf8 = ExtensionActivationCheckRunner::parseOutput(
-            0, ES::Normal, QByteArray("\xff\xfe", 2));
-        QCOMPARE(invalidUtf8.rollbackReason, u"self_check_protocol_error"_s);
+            0, ES::Normal, std::string("\xff\xfe", 2));
+        QCOMPARE(invalidUtf8.rollbackReason, std::string("self_check_protocol_error"));
 
         const auto crashed = ExtensionActivationCheckRunner::parseOutput(
             11, ES::Crashed, {});
         QCOMPARE(crashed.outcome, ExtensionActivationCheckResult::Outcome::Failed);
-        QCOMPARE(crashed.rollbackReason, u"self_check_crashed"_s);
+        QCOMPARE(crashed.rollbackReason, std::string("self_check_crashed"));
     }
 
     QTemporaryDir dir;
@@ -488,13 +489,13 @@ void ExtensionActivationCheckTest::runnerProtocolAndIsolation()
 
     auto runCheck = [&](const QStringList &args, int timeoutOverrideMs = 0) -> std::optional<ExtensionActivationCheckResult> {
         ExtensionActivationCheckRunner runner;
-        ExtensionActivationCheck spec{true, args, 15000, false};
+        ExtensionActivationCheck spec{true, muzaiten::jsonqt::stdListFromQStrList(args), 15000, false};
         QEventLoop loop;
         std::optional<ExtensionActivationCheckResult> out;
         QTimer timeout;
         timeout.setSingleShot(true);
         QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
-        runner.start(script, spec, timeoutOverrideMs, [&](ExtensionActivationCheckResult r) {
+        runner.start(script.toStdString(), spec, timeoutOverrideMs, [&](ExtensionActivationCheckResult r) {
             out = std::move(r);
             loop.quit();
         });
@@ -588,8 +589,9 @@ void ExtensionActivationCheckTest::siblingTamperDetection()
 {
     HostFixture fx;
     const QString ext = u"example.tamper"_s;
+    const std::string extStd = ext.toStdString();
     const QString versionDirName = u"1-0123456789abcdef0123456789abcdef"_s;
-    const QString versionDir = QDir(fx.paths.managedRoot).filePath(ext + u"/"_s + versionDirName);
+    const QString versionDir = QDir(QString::fromStdString(fx.paths.managedRoot)).filePath(ext + u"/"_s + versionDirName);
 
     const QByteArray helperBytes = shellHelperScript();
     const QByteArray siblingBytes = "export const solver = 1;\n";
@@ -625,70 +627,70 @@ void ExtensionActivationCheckTest::siblingTamperDetection()
     }).toJson(QJsonDocument::Compact);
     QVERIFY(writeFile(QDir(versionDir).filePath(u".release/metadata.json"_s), metaBytes));
 
-    const auto manifest = ExtensionManifestReader::read(QDir(versionDir).filePath(ext + u".extension.json"_s));
+    const auto manifest = ExtensionManifestReader::read(QDir(versionDir).filePath(ext + u".extension.json"_s).toStdString());
     QVERIFY(manifest.valid);
 
     const QJsonObject record{
         {u"version"_s, u"1"_s},
         {u"directory"_s, versionDirName},
         {u"installed_digest"_s, QString::fromLatin1(sha256Hex(metaBytes))},
-        {u"approved_files"_s, QString::fromLatin1(manifest.fingerprint)},
+        {u"approved_files"_s, QString::fromStdString(manifest.fingerprint)},
         {u"highest"_s, u"1"_s},
         {u"highest_digest"_s, QString::fromLatin1(sha256Hex(metaBytes))},
         {u"trust"_s, u"unsigned"_s},
     };
-    QVERIFY(writeFile(QDir(fx.paths.managedRoot).filePath(ext + u"/active.json"_s),
+    QVERIFY(writeFile(QDir(QString::fromStdString(fx.paths.managedRoot)).filePath(ext + u"/active.json"_s),
                       QJsonDocument(record).toJson(QJsonDocument::Compact)));
 
     const auto recordJson = muzaiten::jsonqt::parseJsonObject(
         QJsonDocument(record).toJson(QJsonDocument::Compact)).value_or(muzaiten::native::Json::object());
     ExtensionReleaseStore store(fx.paths.managedRoot);
-    QVERIFY(store.verifyManagedFiles(ext, recordJson));
+    QVERIFY(store.verifyManagedFiles(extStd, recordJson));
 
     // Modify sibling file bytes -> verifyManagedFiles rejects and ExtensionHost refuses enable.
     const QString siblingPath = QDir(versionDir).filePath(u"solver.js"_s);
     QVERIFY(writeFile(siblingPath, "export const solver = 999;\n"));
-    QVERIFY(!store.verifyManagedFiles(ext, recordJson));
+    QVERIFY(!store.verifyManagedFiles(extStd, recordJson));
 
     QVERIFY(fx.start());
-    QVERIFY(!fx.host->setEnabled(ext, true));
-    QVERIFY(fx.host->lastError().contains(u"Managed files changed"_s));
+    QVERIFY(!fx.host->setEnabled(extStd, true));
+    QVERIFY(fx.host->lastError().contains("Managed files changed"));
 
     // Replace sibling with symlink to identical bytes -> O_NOFOLLOW still rejects.
     const QString externalCopy = fx.temp.filePath(u"outside.js"_s);
     QVERIFY(writeFile(externalCopy, siblingBytes));
     QVERIFY(QFile::remove(siblingPath));
     QVERIFY(QFile::link(externalCopy, siblingPath));
-    QVERIFY(!store.verifyManagedFiles(ext, recordJson));
+    QVERIFY(!store.verifyManagedFiles(extStd, recordJson));
 
     // Restore regular file, tamper with .release/metadata.json -> installed_digest rejects.
     QVERIFY(QFile::remove(siblingPath));
     QVERIFY(writeFile(siblingPath, siblingBytes));
-    QVERIFY(store.verifyManagedFiles(ext, recordJson));
+    QVERIFY(store.verifyManagedFiles(extStd, recordJson));
 
     // Unlisted extra file in version directory is rejected.
     const QString extraFile = QDir(versionDir).filePath(u"sitecustomize.py"_s);
     QVERIFY(writeFile(extraFile, "print('shadow')\n"));
-    QVERIFY(!store.verifyManagedFiles(ext, recordJson));
+    QVERIFY(!store.verifyManagedFiles(extStd, recordJson));
     QVERIFY(QFile::remove(extraFile));
-    QVERIFY(store.verifyManagedFiles(ext, recordJson));
+    QVERIFY(store.verifyManagedFiles(extStd, recordJson));
 
     // Unlisted extra file in .release directory is rejected.
     const QString extraReceipt = QDir(versionDir).filePath(u".release/extra.txt"_s);
     QVERIFY(writeFile(extraReceipt, "unexpected\n"));
-    QVERIFY(!store.verifyManagedFiles(ext, recordJson));
+    QVERIFY(!store.verifyManagedFiles(extStd, recordJson));
     QVERIFY(QFile::remove(extraReceipt));
-    QVERIFY(store.verifyManagedFiles(ext, recordJson));
+    QVERIFY(store.verifyManagedFiles(extStd, recordJson));
 
     // Unlisted extra subdirectory in version directory is rejected.
     const QString extraDir = QDir(versionDir).filePath(u"extra_dir"_s);
     QVERIFY(QDir().mkpath(extraDir));
-    QVERIFY(!store.verifyManagedFiles(ext, recordJson));
+    QVERIFY(!store.verifyManagedFiles(extStd, recordJson));
     QVERIFY(QDir().rmdir(extraDir));
-    QVERIFY(store.verifyManagedFiles(ext, recordJson));
+    QVERIFY(store.verifyManagedFiles(extStd, recordJson));
 
     QVERIFY(writeFile(QDir(versionDir).filePath(u".release/metadata.json"_s), metaBytes + " "));
-    QVERIFY(!store.verifyManagedFiles(ext, recordJson));
+    QVERIFY(!store.verifyManagedFiles(extStd, recordJson));
 }
 
 void ExtensionActivationCheckTest::hostLifecycleAndManualRollback()
@@ -729,7 +731,7 @@ void ExtensionActivationCheckTest::hostLifecycleAndManualRollback()
     };
 
     auto activeJson = [&] {
-        QFile f(QDir(fx.paths.managedRoot).filePath(ext + u"/active.json"_s));
+        QFile f(QDir(QString::fromStdString(fx.paths.managedRoot)).filePath(ext + u"/active.json"_s));
         if (!f.open(QIODevice::ReadOnly)) return QJsonObject{};
         return QJsonDocument::fromJson(f.readAll()).object();
     };
@@ -745,7 +747,7 @@ void ExtensionActivationCheckTest::hostLifecycleAndManualRollback()
     QCOMPARE(st1->state, ExtensionStatus::State::Disabled);
 
     // Enable v1 so subsequent upgrades trigger Stage 1 + Stage 2.
-    QVERIFY2(fx.host->setEnabled(ext, true), qPrintable(fx.host->lastError()));
+    QVERIFY2(fx.host->setEnabled(ext.toStdString(), true), fx.host->lastError().c_str());
     QCOMPARE(activeJson().value(u"version"_s).toString(), u"1"_s);
 
     // 2. Stage 1 fail keeps LKG v1, sets failed_version & rollback_reason, cleans up staged dir.
@@ -759,7 +761,7 @@ void ExtensionActivationCheckTest::hostLifecycleAndManualRollback()
     QCOMPARE(a2.value(u"version"_s).toString(), u"1"_s);
     QCOMPARE(a2.value(u"failed_version"_s).toString(), u"2"_s);
     QCOMPARE(a2.value(u"rollback_reason"_s).toString(), u"self_check_player_js_unsupported"_s);
-    const QStringList dirsAfterV2 = QDir(QDir(fx.paths.managedRoot).filePath(ext))
+    const QStringList dirsAfterV2 = QDir(QDir(QString::fromStdString(fx.paths.managedRoot)).filePath(ext))
         .entryList(QDir::Dirs | QDir::NoDotAndDotDot);
     QCOMPARE(dirsAfterV2.size(), 1);
     QCOMPARE(dirsAfterV2.first(), a2.value(u"directory"_s).toString());

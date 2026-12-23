@@ -4,7 +4,7 @@
 set(QT_SKIP_DEFAULT_TESTCASE_DIRS TRUE)
 
 add_library(startup_comparisons MODULE startup/OccurrenceComparisons.cpp)
-target_link_libraries(startup_comparisons PRIVATE Qt6::Core ${CMAKE_DL_LIBS} ${MUZAITEN_SQLITE_TARGET})
+target_link_libraries(startup_comparisons PRIVATE ${CMAKE_DL_LIBS} ${MUZAITEN_SQLITE_TARGET})
 set(boot_check "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/startup/check.py"
     "${PROJECT_BINARY_DIR}" "$<TARGET_FILE:startup_comparisons>")
 add_test(NAME test_startup_long_queue COMMAND ${boot_check} queue
@@ -378,7 +378,7 @@ add_executable(test_staging_buffer
     test_staging_buffer.cpp
 )
 target_include_directories(test_staging_buffer PRIVATE ../src)
-target_link_libraries(test_staging_buffer PRIVATE Qt6::Core Qt6::Test)
+target_link_libraries(test_staging_buffer PRIVATE muzaiten_native Qt6::Core Qt6::Test)
 target_compile_features(test_staging_buffer PRIVATE cxx_std_26)
 add_test(NAME test_staging_buffer COMMAND test_staging_buffer)
 set_tests_properties(test_staging_buffer PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

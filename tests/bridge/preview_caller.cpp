@@ -1,22 +1,26 @@
 #include "preview_caller.h"
 
 #include "domain/binding/RecordingBinding.h"
+#include "native/Json.h"
 
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
 #include <sqlite3.h>
 #include <sys/resource.h>
 
 #include <chrono>
+#include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 
 namespace {
 
 using namespace muzaiten::domain;
 using namespace muzaiten::domain::binding;
 using Clock = std::chrono::steady_clock;
+using muzaiten::native::Json;
+namespace nj = muzaiten::native;
 
 template<class T>
 T take(CoreResult<T> value)
@@ -25,72 +29,86 @@ T take(CoreResult<T> value)
     return std::move(*value);
 }
 
-QString qstr(std::string_view value)
+std::string str(std::string_view value)
 {
-    return QString::fromUtf8(value.data(), static_cast<qsizetype>(value.size()));
+    return std::string(value);
 }
 
-QJsonArray array(const auto &values, auto project)
+Json array(const auto &values, auto project)
 {
-    QJsonArray result;
-    for (const auto &value : values) result.append(project(value));
+    Json result = Json::array();
+    for (const auto &value : values) result.push_back(project(value));
     return result;
 }
 
-QJsonObject duration(const Duration &value)
+Json duration(const Duration &value)
 {
-    return {{"ms", value.milliseconds ? QJsonValue(qstr(std::to_string(*value.milliseconds))) : QJsonValue{}},
-        {"basis", qstr(value.basis)}, {"conflicts", array(value.conflicts, qstr)}};
+    return Json{
+        {"ms", value.milliseconds ? Json(std::to_string(*value.milliseconds)) : Json(nullptr)},
+        {"basis", value.basis},
+        {"conflicts", array(value.conflicts, str)},
+    };
 }
 
-QJsonArray link(const LinkKey &key)
+Json link(const LinkKey &key)
 {
     const auto target = std::visit([](const auto &to) {
-        if constexpr (std::is_same_v<std::decay_t<decltype(to)>, EntityTarget>) return qstr(to.id);
-        else return qstr(to.text);
+        if constexpr (std::is_same_v<std::decay_t<decltype(to)>, EntityTarget>) return to.id;
+        else return to.text;
     }, key.to);
-    return {qstr(key.from), qstr(key.relation), target};
+    return Json::array({key.from, key.relation, target});
 }
 
-QJsonObject decision(const Decision &value)
+Json decision(const Decision &value)
 {
-    return {{"revision", qstr(value.revision)}, {"key", link(value.key)}};
+    return Json{{"revision", value.revision}, {"key", link(value.key)}};
 }
 
-QJsonObject encode(const RecordingPreview &outcome)
+Json encode(const RecordingPreview &outcome)
 {
-    return {
-        {"frontier", static_cast<qint64>(outcome.frontier)},
-        {"members", array(outcome.members, qstr)},
+    return Json{
+        {"frontier", static_cast<std::int64_t>(outcome.frontier)},
+        {"members", array(outcome.members, str)},
         {"copies", array(outcome.copies, [](const CopyRead &copy) {
             constexpr const char *states[]{"member", "other-key", "no-key", "malformed", "ambiguous", "unverified"};
-            return QJsonObject{{"file", qstr(copy.witness.file)}, {"recording", qstr(copy.witness.recording)},
-                {"evidence", qstr(copy.witness.evidence)}, {"state", states[static_cast<unsigned>(copy.state)]},
-                {"duration", duration(copy.duration)}};
+            return Json{
+                {"file", copy.witness.file},
+                {"recording", copy.witness.recording},
+                {"evidence", copy.witness.evidence},
+                {"state", states[static_cast<unsigned>(copy.state)]},
+                {"duration", duration(copy.duration)},
+            };
         })},
         {"destinations", array(outcome.destinations, [](const Destination &destination) {
-            return QJsonObject{{"recording", qstr(destination.recording)},
-                {"component", array(destination.component, qstr)}, {"duration", duration(destination.duration)},
-                {"authority", array(destination.authority, decision)}, {"human", array(destination.human, decision)},
-                {"authority_evidence", array(destination.authorityEvidence, qstr)}};
+            return Json{
+                {"recording", destination.recording},
+                {"component", array(destination.component, str)},
+                {"duration", duration(destination.duration)},
+                {"authority", array(destination.authority, decision)},
+                {"human", array(destination.human, decision)},
+                {"authority_evidence", array(destination.authorityEvidence, str)},
+            };
         })},
         {"owned", array(outcome.owned, decision)},
         {"independent", array(outcome.independent, decision)},
         {"objections", array(outcome.objections, decision)},
-        {"objection_evidence", array(outcome.objectionEvidence, qstr)},
-        {"reasons", array(outcome.reasons, [](Reason reason) { return qstr(reasonName(reason)); })},
+        {"objection_evidence", array(outcome.objectionEvidence, str)},
+        {"reasons", array(outcome.reasons, [](Reason reason) { return std::string(reasonName(reason)); })},
         {"additions", array(outcome.additions, link)},
         {"retractions", array(outcome.retractions, decision)},
         {"deferred_withdrawals", array(outcome.deferredWithdrawals, [](const DeferredWithdrawal &deferred) {
-            return QJsonObject{{"key", link(deferred.key)}, {"owned", array(deferred.owned, qstr)},
-                {"other_acceptances", array(deferred.otherAcceptances, qstr)}};
+            return Json{
+                {"key", link(deferred.key)},
+                {"owned", array(deferred.owned, str)},
+                {"other_acceptances", array(deferred.otherAcceptances, str)},
+            };
         })},
-        {"change_count", static_cast<qint64>(outcome.changeCount)}
+        {"change_count", static_cast<std::int64_t>(outcome.changeCount)},
     };
 }
 
 struct SqlCost {
-    qint64 reads = 0, writes = 0, steps = 0, fullScanSteps = 0;
+    std::int64_t reads = 0, writes = 0, steps = 0, fullScanSteps = 0;
 };
 
 SqlCost cost;
@@ -107,16 +125,16 @@ int trace(sqlite3 *db, char **, const sqlite3_api_routines *)
     }, nullptr);
 }
 
-void print(const QJsonObject &object)
+void print(const Json &object)
 {
-    std::cout << QJsonDocument(object).toJson(QJsonDocument::Compact).toStdString() << std::endl;
+    std::cout << nj::dumpJson(object) << std::endl;
 }
 
 }
 
 void recordingBindingPreview(const char *root, const char *generation)
 {
-    qputenv("MUZAITEN_STATE_ROOT", root);
+    ::setenv("MUZAITEN_STATE_ROOT", root ? root : "", 1);
     if (sqlite3_auto_extension(reinterpret_cast<void (*)()>(trace)) != SQLITE_OK)
         throw std::runtime_error("Cannot instrument the test connection");
     const auto path = take(CorePath::checked(AppPaths::resolveProfile(), take(GenerationId::parse(generation))));
@@ -124,41 +142,44 @@ void recordingBindingPreview(const char *root, const char *generation)
 
     for (std::string line; std::getline(std::cin, line);) {
         if (line == "pin") {
-            print({{"frontier", static_cast<qint64>(take(store.installation()).frontier)}});
+            print(Json{{"frontier", static_cast<std::int64_t>(take(store.installation()).frontier)}});
             continue;
         }
-        const auto request = QJsonDocument::fromJson(QByteArray::fromStdString(line)).object();
-        if (request.isEmpty()) throw std::runtime_error("Expected a recording binding fixture request");
-        const auto key = request["key"].toString().toStdString();
+        const auto parsed = nj::parseJson(line);
+        if (!parsed || !parsed->is_object() || parsed->empty())
+            throw std::runtime_error("Expected a recording binding fixture request");
+        const Json &request = *parsed;
+        const auto key = nj::getString(request, "key");
         std::vector<CopyWitness> copies;
-        for (const auto &entry : request["copies"].toArray()) {
-            const auto row = entry.toObject();
-            copies.push_back({row["file"].toString().toStdString(), row["recording"].toString().toStdString(),
-                row["evidence"].toString().toStdString()});
+        for (const auto &entry : nj::getArrayOrEmpty(request, "copies")) {
+            copies.push_back({nj::getString(entry, "file"), nj::getString(entry, "recording"),
+                nj::getString(entry, "evidence")});
         }
-        std::vector<std::string> owned;
-        for (const auto &entry : request["owned"].toArray()) owned.push_back(entry.toString().toStdString());
+        std::vector<std::string> owned = nj::getStringList(request, "owned");
         std::vector<HumanDecision> human;
-        for (const auto &entry : request["human"].toArray()) {
-            const auto row = entry.toObject();
-            human.push_back({row["revision"].toString().toStdString(), row["destination"].toString().toStdString()});
+        for (const auto &entry : nj::getArrayOrEmpty(request, "human")) {
+            human.push_back({nj::getString(entry, "revision"), nj::getString(entry, "destination")});
         }
-        const RecordingBucket bucket{key, copies, owned, human, request["complete"].toBool(),
-            request["enabled"].toBool(), request["approved"].toBool(),
-            static_cast<std::size_t>(request["limit"].toInteger())};
+        const RecordingBucket bucket{key, copies, owned, human, nj::getBool(request, "complete"),
+            nj::getBool(request, "enabled"), nj::getBool(request, "approved"),
+            static_cast<std::size_t>(nj::getInt64(request, "limit"))};
 
         cost = {};
         const auto begin = Clock::now();
-        const auto result = take(store.previewRecordingBinding(bucket, [&] { return request["cancel"].toBool(); }));
+        const auto result = take(store.previewRecordingBinding(bucket, [&] { return nj::getBool(request, "cancel"); }));
         const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - begin);
         auto object = encode(result);
-        if (request["measure"].toBool()) {
+        if (nj::getBool(request, "measure")) {
             struct rusage usage {};
             if (getrusage(RUSAGE_SELF, &usage) != 0) throw std::runtime_error("Cannot measure preview memory");
-            object["measurement"] = QJsonObject{{"us", static_cast<qint64>(elapsed.count())},
-                {"peak_kib", static_cast<qint64>(usage.ru_maxrss)}, {"reads", cost.reads},
-                {"writes", cost.writes}, {"steps", cost.steps},
-                {"full_scan_steps", cost.fullScanSteps}};
+            object["measurement"] = Json{
+                {"us", static_cast<std::int64_t>(elapsed.count())},
+                {"peak_kib", static_cast<std::int64_t>(usage.ru_maxrss)},
+                {"reads", cost.reads},
+                {"writes", cost.writes},
+                {"steps", cost.steps},
+                {"full_scan_steps", cost.fullScanSteps},
+            };
         }
         if (cost.writes != 0) throw std::runtime_error("Preview executed a writable SQLite statement");
         print(object);

@@ -56,6 +56,22 @@ private:
 [[nodiscard]] bool constantTimeEquals(std::span<const uint8_t> a, std::span<const uint8_t> b) noexcept;
 [[nodiscard]] bool constantTimeEquals(std::string_view a, std::string_view b) noexcept;
 
+[[nodiscard]] std::string toHex(std::span<const uint8_t> data);
+[[nodiscard]] std::string toHex(std::string_view data);
+[[nodiscard]] std::optional<std::vector<uint8_t>> fromHex(std::string_view hex);
+
+[[nodiscard]] std::string toBase64(std::span<const uint8_t> data);
+[[nodiscard]] std::string toBase64(std::string_view data);
+[[nodiscard]] std::optional<std::vector<uint8_t>> fromBase64(std::string_view b64, bool strict = false);
+
+// Wire-compatible with Qt's qCompress/qUncompress: 4-byte big-endian
+// uncompressed length prefix followed by standard zlib deflate stream.
+[[nodiscard]] std::vector<uint8_t> zlibCompressPrefixed(std::span<const uint8_t> data, int level = -1);
+[[nodiscard]] std::vector<uint8_t> zlibCompressPrefixed(std::string_view data, int level = -1);
+[[nodiscard]] std::optional<std::vector<uint8_t>> zlibUncompressPrefixed(
+    std::span<const uint8_t> data,
+    size_t maxUncompressedBytes = 64 * 1024 * 1024);
+
 // Non-copyable, move-only secret buffer allocated with libsodium's guarded
 // allocator (sodium_malloc) and wiped with sodium_memzero on destruction.
 class LockedBuffer {

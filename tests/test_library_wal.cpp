@@ -251,7 +251,7 @@ void LibraryWalTest::windowConnectionOpensWithAFrameAndHandsItsCheckpointsOff()
         RuntimeFixture runtime([] { return new FakePlayback; });
         QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
         AppCore &core = runtime.core();
-        path = core.databasePath();
+        path = QString::fromStdString(core.databasePath());
     }
     QVERIFY2(!QFileInfo::exists(path + QStringLiteral("-wal")), "closing the last connection removes the WAL");
 

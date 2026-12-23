@@ -1,4 +1,11 @@
 #include "app/AppPaths.h"
+#include <cassert>
+#include <charconv>
+#include <format>
+#include <set>
+#include <unordered_map>
+#include <unordered_set>
+#include "native/Utf8.h"
 #include "app/StoreGeneration.h"
 #include "core/AllocatorTuning.h"
 #include "db/SqlUtil.h"
@@ -26,8 +33,6 @@
 #include "native/BinaryStream.h"
 #include "native/ScopeGuard.h"
 
-#include <QByteArray>
-#include <QSet>
 
 #include <algorithm>
 #include <array>
@@ -64,7 +69,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 
-#ifdef Q_OS_LINUX
+#ifdef __linux__
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -83,18 +88,18 @@ constexpr std::size_t kStagingReaders = 4;
 // four-minute track reserves about 36 MB and an hour-long one about 470 MB,
 // so ordinary music is never held back below about 28 workers while hour-long
 // tracks run two at a time.
-constexpr qint64 kDefaultDecodeBudgetBytes = qint64{1} << 30;
+constexpr std::int64_t kDefaultDecodeBudgetBytes = std::int64_t{1} << 30;
 // Canonical PCM one track may decode before it is reported oversized: about
 // 6.8 hours of audio at 22,050 Hz mono f32, over twice a three-hour track.
-constexpr qint64 kDefaultDecodeCeilingBytes = qint64{2} << 30;
+constexpr std::int64_t kDefaultDecodeCeilingBytes = std::int64_t{2} << 30;
 // Decoded PCM a running decode reserves beyond its estimate at a time.
-constexpr qint64 kDecodeGrowthBytes = qint64{8} << 20;
+constexpr std::int64_t kDecodeGrowthBytes = std::int64_t{8} << 20;
 // Chromaprint reads at most this much of each track.
 constexpr int kFingerprintSeconds = 120;
 constexpr int kProviderStatusTimeoutMs = 30'000;
 constexpr double kChromaprintBerThreshold = 0.15;
 constexpr int kChromaprintOffsetFrames = 3;
-constexpr qint64 kDurationBucketMs = 2'000;
+constexpr std::int64_t kDurationBucketMs = 2'000;
 constexpr const char *kExtractor = "muzaiten-dsp";
 constexpr const char *kSemanticModel = "laion-clap-music-audioset";
 constexpr const char *kSemanticCheckpoint = "music_audioset_epoch_15_esc_90.14.pt";
@@ -102,7 +107,7 @@ constexpr const char *kSemanticCheckpointSha256 = "fae3e9c087f2909c28a09dc31c8df
 constexpr const char *kSemanticFeatureRevision = "clap-htsat-base-audio-window-v1";
 std::atomic_bool g_stopRequested = false;
 bool g_progressJsonl = false;
-QString g_progressRequestId;
+std::string g_progressRequestId;
 
 enum class Stage {
     Identity,
@@ -119,9 +124,9 @@ enum class Power {
 
 struct RefreshOptions {
     StoreFile libraryPath;
-    QString featuresPath;
+    std::string featuresPath;
     StoreFile statePath;
-    QString providerPath;
+    std::string providerPath;
     Stage stage = Stage::All;
     Power power = Power::Unspecified;
     int limit = -1;
@@ -129,11 +134,11 @@ struct RefreshOptions {
     std::optional<int> semanticDecodeWorkers;
     // Byte budget for staging compressed files ahead of decode; 0 disables
     // staging. Unset means the state setting decides.
-    std::optional<qint64> stagingBytes;
+    std::optional<std::int64_t> stagingBytes;
     // Decoded-memory budget (0 disables it) and per-track PCM ceiling. Unset
     // means the state setting, then the built-in default, decides.
-    std::optional<qint64> decodeBudgetBytes;
-    std::optional<qint64> decodeCeilingBytes;
+    std::optional<std::int64_t> decodeBudgetBytes;
+    std::optional<std::int64_t> decodeCeilingBytes;
     bool json = false;
     bool progress = false;
     bool verbose = false;
@@ -146,53 +151,53 @@ struct EffectivePower {
 };
 
 struct StatusOptions {
-    QString featuresPath;
+    std::string featuresPath;
     StoreFile statePath;
-    QString providerPath;
+    std::string providerPath;
     bool json = false;
     // Only the provider: no feature-store path is resolved or opened.
     bool semanticOnly = false;
 };
 
 struct IndexesOptions {
-    QString featuresPath;
+    std::string featuresPath;
     bool json = false;
 };
 
 struct ProviderOptions {
-    QString featuresPath;
+    std::string featuresPath;
     StoreFile statePath;
-    QString providerPath;
-    QString device = QStringLiteral("auto");
-    QString components = QStringLiteral("full");
-    QString text;
+    std::string providerPath;
+    std::string device = "auto";
+    std::string components = "full";
+    std::string text;
     bool json = false;
     bool progress = false;
     bool force = false;
 };
 
 struct Candidate {
-    QString path;
-    qint64 mtime = 0;
-    qint64 size = 0;
+    std::string path;
+    std::int64_t mtime = 0;
+    std::int64_t size = 0;
     // Group membership before this path was selected for re-analysis. The
     // file upsert clears content_group_id; retaining the old id in memory
     // lets the normal scan recompute only the component whose changed member
     // may have split or merged. -1 means a genuinely new/previously
     // ungrouped path.
-    qint64 previousGroupId = -1;
+    std::int64_t previousGroupId = -1;
     // The library's tag duration, 0 when unknown. Only sizes the decode
     // buffer up front; identity and features come from the decode itself.
-    qint64 durationMs = 0;
+    std::int64_t durationMs = 0;
 };
 
 struct DecodedAudio {
     PcmBuffer pcm;
     // Hex SHA-256 of ffmpeg's raw f32le output; empty when not requested.
-    QString decodeHash;
-    qint64 durationMs = 0;
+    std::string decodeHash;
+    std::int64_t durationMs = 0;
     // Time spent hashing, a part of the decode's wall time.
-    qint64 hashMs = 0;
+    std::int64_t hashMs = 0;
 
     std::span<const float> samples() const { return pcm.samples(); }
 };
@@ -200,19 +205,19 @@ struct DecodedAudio {
 struct StageTimings {
     // Time the decode slot waited for the file's staged bytes; 0 when the
     // file is read from its path.
-    qint64 stageWaitMs = 0;
-    qint64 decodeMs = 0;
-    qint64 hashMs = 0;
-    qint64 dspMs = 0;
-    qint64 fpMs = 0;
+    std::int64_t stageWaitMs = 0;
+    std::int64_t decodeMs = 0;
+    std::int64_t hashMs = 0;
+    std::int64_t dspMs = 0;
+    std::int64_t fpMs = 0;
 };
 
 struct TimingAccumulator {
-    std::vector<qint64> stageWait;
-    std::vector<qint64> decode;
-    std::vector<qint64> hash;
-    std::vector<qint64> dsp;
-    std::vector<qint64> fp;
+    std::vector<std::int64_t> stageWait;
+    std::vector<std::int64_t> decode;
+    std::vector<std::int64_t> hash;
+    std::vector<std::int64_t> dsp;
+    std::vector<std::int64_t> fp;
 
     void reserve(std::size_t count)
     {
@@ -234,27 +239,27 @@ struct TimingAccumulator {
 };
 
 struct FileAnalysis {
-    QString sourceVersion, sourceKey;
+    std::string sourceVersion, sourceKey;
     Candidate candidate;
-    qint64 durationMs = -1;
-    QString decodeHash;
-    QByteArray chromaprint;
+    std::int64_t durationMs = -1;
+    std::string decodeHash;
+    std::string chromaprint;
     std::optional<Dsp::ScalarFeatures> scalars;
-    QString status = QStringLiteral("decode_failed");
+    std::string status = "decode_failed";
     StageTimings timings;
     // Where ffmpeg read the file from: "path", "pipe" (staged bytes), or
     // "fallback" (staged bytes failed, path succeeded).
-    QString decodeInput = QStringLiteral("path");
+    std::string decodeInput = "path";
     // A stop interrupted the analysis; nothing of it is written.
     bool canceled = false;
 };
 
 struct GroupRow {
-    QString path;
-    qint64 durationMs = 0;
-    QString decodeHash;
-    std::vector<qint32> chromaprint;
-    qint64 oldGroupId = -1; // pre-regroup content_group_id; -1 = none
+    std::string path;
+    std::int64_t durationMs = 0;
+    std::string decodeHash;
+    std::vector<std::int32_t> chromaprint;
+    std::int64_t oldGroupId = -1; // pre-regroup content_group_id; -1 = none
 };
 
 struct ScalarExtraction {
@@ -270,52 +275,110 @@ using muzaiten::native::SqliteDb;
 using muzaiten::native::SqliteOpenOptions;
 using muzaiten::native::SqliteStmt;
 
-std::string toStdString(const QString &s)
+std::string toStdString(const std::string &s)
 {
-    const QByteArray utf8 = s.toUtf8();
-    return std::string(utf8.constData(), static_cast<std::size_t>(utf8.size()));
+    const std::string utf8 = s;
+    return std::string(utf8.data(), static_cast<std::size_t>(utf8.size()));
 }
 
-QString toQString(std::string_view sv)
+std::string toQString(std::string_view sv)
 {
-    return QString::fromUtf8(sv.data(), static_cast<qsizetype>(sv.size()));
+    return std::string(sv);
 }
 
-std::filesystem::path qtFsPath(const QString &path)
+bool vecContains(const std::vector<std::string> &v, std::string_view needle)
+{
+    return std::ranges::any_of(v, [needle](const std::string &s) { return s == needle; });
+}
+
+std::string joinStrings(const std::vector<std::string> &v, std::string_view sep)
+{
+    std::string out;
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        if (i > 0) out.append(sep);
+        out.append(v[i]);
+    }
+    return out;
+}
+
+std::string takeFirst(std::vector<std::string> &v)
+{
+    std::string first = std::move(v.front());
+    v.erase(v.begin());
+    return first;
+}
+
+bool parseIntStrict(std::string_view text, int &out) noexcept
+{
+    const auto trimmed = muzaiten::native::trim(text);
+    if (trimmed.empty()) return false;
+    int value = 0;
+    const auto [ptr, ec] = std::from_chars(trimmed.data(), trimmed.data() + trimmed.size(), value);
+    if (ec != std::errc{} || ptr != trimmed.data() + trimmed.size()) return false;
+    out = value;
+    return true;
+}
+
+std::int64_t parseInt64Or(std::string_view text, std::int64_t fallback = 0) noexcept
+{
+    const auto trimmed = muzaiten::native::trim(text);
+    if (trimmed.empty()) return fallback;
+    std::int64_t value = fallback;
+    const auto [ptr, ec] = std::from_chars(trimmed.data(), trimmed.data() + trimmed.size(), value);
+    return (ec == std::errc{} && ptr == trimmed.data() + trimmed.size()) ? value : fallback;
+}
+
+double parseDoubleOr(std::string_view text, double fallback = 0.0) noexcept
+{
+    const auto trimmed = muzaiten::native::trim(text);
+    if (trimmed.empty()) return fallback;
+    double value = fallback;
+    const auto [ptr, ec] = std::from_chars(trimmed.data(), trimmed.data() + trimmed.size(), value);
+    return (ec == std::errc{} && ptr == trimmed.data() + trimmed.size()) ? value : fallback;
+}
+
+template <typename Map, typename Key>
+auto mapValue(const Map &m, const Key &key) -> typename Map::mapped_type
+{
+    const auto it = m.find(key);
+    return it != m.end() ? it->second : typename Map::mapped_type{};
+}
+
+std::filesystem::path qtFsPath(const std::string &path)
 {
     return std::filesystem::path(toStdString(path));
 }
 
-QString colQString(const SqliteStmt &stmt, int col)
+std::string colQString(const SqliteStmt &stmt, int col)
 {
     if (stmt.columnIsNull(col)) return {};
     return toQString(stmt.columnTextView(col));
 }
 
-bool bindQText(SqliteStmt &stmt, int index, const QString &value)
+bool bindQText(SqliteStmt &stmt, int index, const std::string &value)
 {
-    if (value.isNull()) return stmt.bindNull(index);
+    if (value.empty()) return stmt.bindNull(index);
     return stmt.bind(index, toStdString(value));
 }
 
-bool bindQBlob(SqliteStmt &stmt, int index, const QByteArray &value)
+bool bindQBlob(SqliteStmt &stmt, int index, const std::string &value)
 {
-    if (value.isNull()) return stmt.bindNull(index);
+    if (value.empty()) return stmt.bindNull(index);
     return stmt.bindBlob(index, std::span<const std::uint8_t>(
-        reinterpret_cast<const std::uint8_t *>(value.constData()), static_cast<std::size_t>(value.size())));
+        reinterpret_cast<const std::uint8_t *>(value.data()), static_cast<std::size_t>(value.size())));
 }
 
-qint64 currentEpochSeconds()
+std::int64_t currentEpochSeconds()
 {
     return std::chrono::duration_cast<std::chrono::seconds>(
                std::chrono::system_clock::now().time_since_epoch())
         .count();
 }
 
-Json stringListToJsonArray(const QStringList &list)
+Json stringListToJsonArray(const std::vector<std::string> &list)
 {
     Json arr = Json::array();
-    for (const QString &item : list) {
+    for (const std::string &item : list) {
         arr.push_back(toStdString(item));
     }
     return arr;
@@ -330,7 +393,7 @@ void writeLine(FILE *stream, std::string_view line)
     std::fflush(stream);
 }
 
-std::string canonicalPathOrAbsolute(const QString &path)
+std::string canonicalPathOrAbsolute(const std::string &path)
 {
     const std::filesystem::path fsPath = qtFsPath(path);
     if (fsPath.empty()) return {};
@@ -362,9 +425,9 @@ std::string sqliteImmutableFileUri(std::string_view canonicalPath)
     return uri;
 }
 
-QString readStateSetting(const StoreFile &state, const QString &key, const QString &fallback = {})
+std::string readStateSetting(const StoreFile &state, const std::string &key, const std::string &fallback = {})
 {
-    const QString statePath = QString::fromStdString(state.path());
+    const std::string statePath = state.path();
     std::error_code ec;
     if (!std::filesystem::exists(qtFsPath(statePath), ec)) {
         return fallback;
@@ -389,22 +452,22 @@ QString readStateSetting(const StoreFile &state, const QString &key, const QStri
     return row && *row ? colQString(*stmt, 0) : fallback;
 }
 
-bool settingEnabled(const QString &value)
+bool settingEnabled(const std::string &value)
 {
-    const QString normalized = value.trimmed().toLower();
-    return normalized == QLatin1String("1") || normalized == QLatin1String("true")
-        || normalized == QLatin1String("yes") || normalized == QLatin1String("on");
+    const std::string normalized = muzaiten::native::toLowerAscii(muzaiten::native::trimUnicode(value));
+    return normalized == "1" || normalized == "true"
+        || normalized == "yes" || normalized == "on";
 }
 
-[[noreturn]] void fail(const QString &message)
+[[noreturn]] void fail(const std::string &message)
 {
-    throw std::runtime_error(message.toStdString());
+    throw std::runtime_error(message);
 }
 
 class CommandError final : public std::runtime_error {
 public:
-    CommandError(int code, const QString &message)
-        : std::runtime_error(message.toStdString())
+    CommandError(int code, const std::string &message)
+        : std::runtime_error(message)
         , m_code(code)
     {
     }
@@ -415,7 +478,7 @@ private:
     int m_code;
 };
 
-[[noreturn]] void failWithCode(int code, const QString &message)
+[[noreturn]] void failWithCode(int code, const std::string &message)
 {
     throw CommandError(code, message);
 }
@@ -435,18 +498,18 @@ std::size_t hardwareThreads()
     return std::max<std::size_t>(1, std::thread::hardware_concurrency());
 }
 
-QString powerName(Power power)
+std::string powerName(Power power)
 {
     switch (power) {
     case Power::Background:
-        return QStringLiteral("background");
+        return "background";
     case Power::Balanced:
-        return QStringLiteral("balanced");
+        return "balanced";
     case Power::Turbo:
     case Power::Unspecified:
-        return QStringLiteral("turbo");
+        return "turbo";
     }
-    return QStringLiteral("turbo");
+    return "turbo";
 }
 
 EffectivePower resolvePower(const RefreshOptions &options)
@@ -467,7 +530,7 @@ EffectivePower resolvePower(const RefreshOptions &options)
 
 void applyPowerPriority(Power power)
 {
-#ifdef Q_OS_LINUX
+#ifdef __linux__
     if (power == Power::Background) {
         setpriority(PRIO_PROCESS, 0, 19);
         constexpr int ioprioWhoProcess = 1;
@@ -478,28 +541,28 @@ void applyPowerPriority(Power power)
         setpriority(PRIO_PROCESS, 0, 10);
     }
 #else
-    Q_UNUSED(power);
+    (void)(power);
 #endif
 }
 
-qint64 elapsedMs(std::chrono::steady_clock::time_point started)
+std::int64_t elapsedMs(std::chrono::steady_clock::time_point started)
 {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::steady_clock::now() - started)
         .count();
 }
 
-void execSql(SqliteDb &database, const QString &sql)
+void execSql(SqliteDb &database, const std::string &sql)
 {
     if (auto res = database.exec(toStdString(sql)); !res) {
-        fail(toQString(res.error()) + QStringLiteral(": ") + sql);
+        fail(toQString(res.error()) + ": " + sql);
     }
 }
 
 void execSql(SqliteDb &database, std::string_view sql)
 {
     if (auto res = database.exec(sql); !res) {
-        fail(toQString(res.error()) + QStringLiteral(": ") + toQString(sql));
+        fail(toQString(res.error()) + ": " + toQString(sql));
     }
 }
 
@@ -512,7 +575,7 @@ SqliteStmt prepareOrFail(const SqliteDb &database, std::string_view sql)
 {
     auto stmt = database.prepare(sql);
     if (!stmt) {
-        fail(toQString(stmt.error()) + QStringLiteral(": ") + toQString(sql));
+        fail(toQString(stmt.error()) + ": " + toQString(sql));
     }
     return std::move(*stmt);
 }
@@ -522,9 +585,9 @@ SqliteStmt prepareOrFail(const SqliteDb &database, const char *sql)
     return prepareOrFail(database, std::string_view(sql ? sql : ""));
 }
 
-SqliteStmt prepareOrFail(const SqliteDb &database, const QString &sql)
+SqliteStmt prepareOrFail(const SqliteDb &database, const std::string &sql)
 {
-    return prepareOrFail(database, toStdString(sql));
+    return prepareOrFail(database, std::string_view(sql));
 }
 
 void execPrepared(SqliteStmt &stmt)
@@ -545,12 +608,12 @@ bool stepOrFail(SqliteStmt &stmt)
 
 class SqlTransaction final {
 public:
-    explicit SqlTransaction(SqliteDb &database, const QString &context)
+    explicit SqlTransaction(SqliteDb &database, const std::string &context)
         : m_database(database)
         , m_context(context)
     {
         if (auto res = m_database.exec("BEGIN;"); !res) {
-            fail(QStringLiteral("starting %1: %2").arg(m_context, toQString(res.error())));
+            fail(std::format("starting {}: {}", m_context, toQString(res.error())));
         }
     }
 
@@ -564,14 +627,14 @@ public:
     void commit()
     {
         if (auto res = m_database.exec("COMMIT;"); !res) {
-            fail(QStringLiteral("committing %1: %2").arg(m_context, toQString(res.error())));
+            fail(std::format("committing {}: {}", m_context, toQString(res.error())));
         }
         m_committed = true;
     }
 
 private:
     SqliteDb &m_database;
-    QString m_context;
+    std::string m_context;
     bool m_committed = false;
 };
 
@@ -613,26 +676,26 @@ void bindScalarFieldsAfterKey(SqliteStmt &stmt, const std::optional<Dsp::ScalarF
     stmt.bind(bindIndex, std::string_view(Dsp::kDspVersion));
 }
 
-void bindScalarRow(SqliteStmt &stmt, qint64 groupId, const std::optional<Dsp::ScalarFeatures> &features)
+void bindScalarRow(SqliteStmt &stmt, std::int64_t groupId, const std::optional<Dsp::ScalarFeatures> &features)
 {
     stmt.resetAndClear();
     stmt.bind(1, groupId);
     bindScalarFieldsAfterKey(stmt, features);
 }
 
-void bindScalarRow(SqliteStmt &stmt, const QString &path, const std::optional<Dsp::ScalarFeatures> &features)
+void bindScalarRow(SqliteStmt &stmt, const std::string &path, const std::optional<Dsp::ScalarFeatures> &features)
 {
     stmt.resetAndClear();
     bindQText(stmt, 1, path);
     bindScalarFieldsAfterKey(stmt, features);
 }
 
-SqliteDb openFeaturesDatabase(const QString &path)
+SqliteDb openFeaturesDatabase(const std::string &path)
 {
     const std::filesystem::path fsPath = qtFsPath(path);
     const std::filesystem::path parentDir = fsPath.parent_path();
     if (!parentDir.empty() && !muzaiten::native::ensureDir(parentDir)) {
-        fail(QStringLiteral("could not create %1").arg(toQString(parentDir.string())));
+        fail(std::format("could not create {}", toQString(parentDir.string())));
     }
 
     SqliteOpenOptions opts;
@@ -644,15 +707,15 @@ SqliteDb openFeaturesDatabase(const QString &path)
     opts.busyTimeoutMs = 5000;
     auto opened = SqliteDb::open(qtFsPath(path), opts);
     if (!opened) {
-        fail(QStringLiteral("opening %1: %2").arg(path, toQString(opened.error())));
+        fail(std::format("opening {}: {}", path, toQString(opened.error())));
     }
     return std::move(*opened);
 }
 
-QStringList tableColumns(const SqliteDb &database, const QString &table)
+std::vector<std::string> tableColumns(const SqliteDb &database, const std::string &table)
 {
-    auto query = prepareOrFail(database, QStringLiteral("PRAGMA table_info(%1)").arg(table));
-    QStringList columns;
+    auto query = prepareOrFail(database, std::format("PRAGMA table_info({})", table));
+    std::vector<std::string> columns;
     while (stepOrFail(query)) {
         columns.push_back(colQString(query, 1));
     }
@@ -661,27 +724,27 @@ QStringList tableColumns(const SqliteDb &database, const QString &table)
 
 bool featuresTableHasCurrentShape(const SqliteDb &database)
 {
-    const QStringList columns = tableColumns(database, QStringLiteral("features"));
-    const QStringList expected{
-        QStringLiteral("content_group_id"),
-        QStringLiteral("tempo_bpm"),
-        QStringLiteral("loudness_lufs"),
-        QStringLiteral("loudness_std_db"),
-        QStringLiteral("spectral_centroid_mean_hz"),
-        QStringLiteral("spectral_centroid_std_hz"),
-        QStringLiteral("spectral_flatness_mean"),
-        QStringLiteral("zero_crossing_rate"),
-        QStringLiteral("onset_rate_hz"),
-        QStringLiteral("energy"),
-        QStringLiteral("extractor"),
-        QStringLiteral("version"),
+    const std::vector<std::string> columns = tableColumns(database, "features");
+    const std::vector<std::string> expected{
+        "content_group_id",
+        "tempo_bpm",
+        "loudness_lufs",
+        "loudness_std_db",
+        "spectral_centroid_mean_hz",
+        "spectral_centroid_std_hz",
+        "spectral_flatness_mean",
+        "zero_crossing_rate",
+        "onset_rate_hz",
+        "energy",
+        "extractor",
+        "version",
     };
     return columns == expected;
 }
 
 void initSemanticSchema(SqliteDb &database)
 {
-    SqlTransaction transaction(database, QStringLiteral("semantic schema migration"));
+    SqlTransaction transaction(database, "semantic schema migration");
     execSql(database,
             "CREATE TABLE IF NOT EXISTS semantic_generations("
             " id INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -698,9 +761,9 @@ void initSemanticSchema(SqliteDb &database)
             " UNIQUE(capability, model, checkpoint_sha256, feature_revision, vector_dim));");
 
     const bool legacyEmbeddings = database.hasTable("embeddings")
-        && !tableColumns(database, QStringLiteral("embeddings")).contains(QStringLiteral("generation_id"));
+        && !vecContains(tableColumns(database, "embeddings"), "generation_id");
     const bool legacyNeighbors = database.hasTable("track_neighbors")
-        && !tableColumns(database, QStringLiteral("track_neighbors")).contains(QStringLiteral("generation_id"));
+        && !vecContains(tableColumns(database, "track_neighbors"), "generation_id");
     if (legacyEmbeddings) {
         execSql(database, "ALTER TABLE embeddings RENAME TO embeddings_v4;");
     }
@@ -746,20 +809,20 @@ void initSemanticSchema(SqliteDb &database)
             "SELECT COUNT(DISTINCT model || char(0) || version || char(0) || dim),"
             " MIN(model), MIN(version), MIN(dim), COUNT(*) FROM embeddings_v4;");
         if (!stepOrFail(provenance)) {
-            fail(QStringLiteral("embeddings_v4 summary returned no row"));
+            fail("embeddings_v4 summary returned no row");
         }
         dimension = provenance.columnInt(3);
         rowCount = provenance.columnInt(4);
         known = provenance.columnInt(0) == 1
-            && colQString(provenance, 1) == QLatin1String(kSemanticModel)
-            && colQString(provenance, 2) == QLatin1String(kSemanticCheckpoint)
+            && colQString(provenance, 1) == kSemanticModel
+            && colQString(provenance, 2) == kSemanticCheckpoint
             && dimension == 512;
     }
     if (rowCount > 0) {
-        const QString model = known ? QLatin1String(kSemanticModel) : QStringLiteral("legacy-unknown");
-        const QString checkpoint = known ? QLatin1String(kSemanticCheckpointSha256) : QStringLiteral("unknown");
-        const QString revision = known ? QLatin1String(kSemanticFeatureRevision) : QStringLiteral("unknown");
-        qint64 generationId = -1;
+        const std::string model = known ? kSemanticModel : "legacy-unknown";
+        const std::string checkpoint = known ? kSemanticCheckpointSha256 : "unknown";
+        const std::string revision = known ? kSemanticFeatureRevision : "unknown";
+        std::int64_t generationId = -1;
         {
             auto existing = prepareOrFail(
                 database,
@@ -779,7 +842,7 @@ void initSemanticSchema(SqliteDb &database)
                 "INSERT INTO semantic_generations(capability, model, checkpoint_sha256, feature_revision,"
                 " vector_dim, provider_path, provider_version, created_at, completed_at, active)"
                 " VALUES('clap', ?, ?, ?, ?, 'legacy-v4-migration', NULL, ?, ?, ?);");
-            const qint64 now = currentEpochSeconds();
+            const std::int64_t now = currentEpochSeconds();
             bindQText(generation, 1, model);
             bindQText(generation, 2, checkpoint);
             bindQText(generation, 3, revision);
@@ -795,39 +858,27 @@ void initSemanticSchema(SqliteDb &database)
             generationId = database.lastInsertRowId();
         }
 
-        execSql(database, QStringLiteral("UPDATE semantic_generations SET active = CASE WHEN id = %1 THEN %2 ELSE 0 END")
-                              .arg(generationId)
-                              .arg(known ? 1 : 0));
-        const auto countRows = [&](const QString &sql) {
+        execSql(database, std::format("UPDATE semantic_generations SET active = CASE WHEN id = {} THEN {} ELSE 0 END", generationId, known ? 1 : 0));
+        const auto countRows = [&](const std::string &sql) {
             auto query = prepareOrFail(database, sql);
             if (!stepOrFail(query)) {
-                fail(QStringLiteral("count query returned no row"));
+                fail("count query returned no row");
             }
             return query.columnInt64(0);
         };
-        if (countRows(QStringLiteral("SELECT COUNT(*) FROM embeddings WHERE generation_id = %1").arg(generationId))
+        if (countRows(std::format("SELECT COUNT(*) FROM embeddings WHERE generation_id = {}", generationId))
             != rowCount) {
-            execSql(database, QStringLiteral("DELETE FROM track_neighbors WHERE generation_id = %1").arg(generationId));
-            execSql(database, QStringLiteral("DELETE FROM embeddings WHERE generation_id = %1").arg(generationId));
-            execSql(database, QStringLiteral(
-                                  "INSERT INTO embeddings(content_group_id, generation_id, dim, vector)"
-                                  " SELECT content_group_id, %1, dim, vector FROM embeddings_v4")
-                                  .arg(generationId));
+            execSql(database, std::format("DELETE FROM track_neighbors WHERE generation_id = {}", generationId));
+            execSql(database, std::format("DELETE FROM embeddings WHERE generation_id = {}", generationId));
+            execSql(database, 
+                                  std::format("INSERT INTO embeddings(content_group_id, generation_id, dim, vector) SELECT content_group_id, {}, dim, vector FROM embeddings_v4", generationId));
         }
         if (known && hasLegacyNeighbors) {
-            const qint64 legacyNeighborCount = countRows(QStringLiteral("SELECT COUNT(*) FROM track_neighbors_v4"));
-            if (countRows(QStringLiteral("SELECT COUNT(*) FROM track_neighbors WHERE generation_id = %1")
-                              .arg(generationId)) != legacyNeighborCount) {
-                execSql(database, QStringLiteral("DELETE FROM track_neighbors WHERE generation_id = %1")
-                                      .arg(generationId));
-                execSql(database, QStringLiteral(
-                                      "INSERT INTO track_neighbors(content_group_id, neighbor_group_id, rank, cosine,"
-                                      " generation_id, algorithm_revision, top_k)"
-                                      " SELECT content_group_id, neighbor_group_id, rank, cosine, %1,"
-                                      " 'cosine-blockwise-v1',"
-                                      " (SELECT COALESCE(MAX(rank), 0) FROM track_neighbors_v4)"
-                                      " FROM track_neighbors_v4")
-                                      .arg(generationId));
+            const std::int64_t legacyNeighborCount = countRows("SELECT COUNT(*) FROM track_neighbors_v4");
+            if (countRows(std::format("SELECT COUNT(*) FROM track_neighbors WHERE generation_id = {}", generationId)) != legacyNeighborCount) {
+                execSql(database, std::format("DELETE FROM track_neighbors WHERE generation_id = {}", generationId));
+                execSql(database, 
+                                      std::format("INSERT INTO track_neighbors(content_group_id, neighbor_group_id, rank, cosine, generation_id, algorithm_revision, top_k) SELECT content_group_id, neighbor_group_id, rank, cosine, {}, 'cosine-blockwise-v1', (SELECT COALESCE(MAX(rank), 0) FROM track_neighbors_v4) FROM track_neighbors_v4", generationId));
             }
         }
     }
@@ -839,17 +890,17 @@ void initSemanticSchema(SqliteDb &database)
 }
 
 // The FeatureStoreIndexes entries the store lacks, in list order. Reads only.
-QStringList missingStoreIndexes(const SqliteDb &database)
+std::vector<std::string> missingStoreIndexes(const SqliteDb &database)
 {
     auto list = prepareOrFail(database, "SELECT name FROM sqlite_master WHERE type = 'index';");
-    QSet<QString> present;
+    std::unordered_set<std::string> present;
     while (stepOrFail(list)) {
         present.insert(colQString(list, 0));
     }
-    QStringList missing;
+    std::vector<std::string> missing;
     for (const FeatureStoreIndexes::Index &index : FeatureStoreIndexes::all) {
-        if (!present.contains(QLatin1String(index.name))) {
-            missing.push_back(QString::fromLatin1(index.name));
+        if (!present.contains(index.name)) {
+            missing.emplace_back(index.name);
         }
     }
     return missing;
@@ -857,9 +908,9 @@ QStringList missingStoreIndexes(const SqliteDb &database)
 
 // Creates every FeatureStoreIndexes entry the store lacks and returns their
 // names; the statements change no rows and leave existing indexes alone.
-QStringList createStoreIndexes(SqliteDb &database)
+std::vector<std::string> createStoreIndexes(SqliteDb &database)
 {
-    const QStringList missing = missingStoreIndexes(database);
+    const std::vector<std::string> missing = missingStoreIndexes(database);
     for (const FeatureStoreIndexes::Index &index : FeatureStoreIndexes::all) {
         execSql(database, std::string_view(index.definition));
     }
@@ -941,27 +992,23 @@ void initSchema(SqliteDb &database)
     execSql(database,
             "CREATE TRIGGER IF NOT EXISTS analysis_source_file_delete AFTER DELETE ON files"
             " BEGIN DELETE FROM analysis_file_sources WHERE path = OLD.path; END;");
-    for (const auto &operation : {QStringLiteral("update"), QStringLiteral("delete")}) {
-        execSql(database, QStringLiteral(
-            "CREATE TRIGGER IF NOT EXISTS analysis_source_scalar_%1 AFTER %1 ON file_features"
-            " BEGIN UPDATE analysis_file_sources SET scalar_version = NULL WHERE path = OLD.path; END")
-            .arg(operation));
+    for (const auto &operation : {"update", "delete"}) {
+        execSql(database, 
+            std::format("CREATE TRIGGER IF NOT EXISTS analysis_source_scalar_{0} AFTER {0} ON file_features BEGIN UPDATE analysis_file_sources SET scalar_version = NULL WHERE path = OLD.path; END", operation));
     }
     execSql(database,
             "CREATE TABLE IF NOT EXISTS analysis_scalar_adoptions("
             " content_group_id INTEGER PRIMARY KEY, path TEXT NOT NULL, file_version TEXT NOT NULL);");
-    for (const auto &operation : {QStringLiteral("update"), QStringLiteral("delete")}) {
-        execSql(database, QStringLiteral(
-            "CREATE TRIGGER IF NOT EXISTS analysis_scalar_adoption_%1 AFTER %1 ON features"
-            " BEGIN DELETE FROM analysis_scalar_adoptions WHERE content_group_id = OLD.content_group_id; END")
-            .arg(operation));
+    for (const auto &operation : {"update", "delete"}) {
+        execSql(database, 
+            std::format("CREATE TRIGGER IF NOT EXISTS analysis_scalar_adoption_{0} AFTER {0} ON features BEGIN DELETE FROM analysis_scalar_adoptions WHERE content_group_id = OLD.content_group_id; END", operation));
     }
     initSemanticSchema(database);
     createStoreIndexes(database);
 
     {
         auto created = prepareOrFail(database, "INSERT OR IGNORE INTO meta(key, value) VALUES('created_at', ?);");
-        bindQText(created, 1, QString::number(currentEpochSeconds()));
+        bindQText(created, 1, std::to_string(currentEpochSeconds()));
         execPrepared(created);
     }
     {
@@ -969,7 +1016,7 @@ void initSchema(SqliteDb &database)
             database,
             "INSERT INTO meta(key, value) VALUES('schema_version', ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value;");
-        bindQText(schema, 1, QString::number(kSchemaVersion));
+        bindQText(schema, 1, std::to_string(kSchemaVersion));
         execPrepared(schema);
     }
     execSql(database,
@@ -989,7 +1036,7 @@ void initSchema(SqliteDb &database)
 
 std::vector<Candidate> loadCandidates(const StoreFile &library, int limit)
 {
-    const QString libraryPath = QString::fromStdString(library.path());
+    const std::string libraryPath = library.path();
     SqliteOpenOptions opts;
     opts.readOnly = true;
     opts.createIfMissing = false;
@@ -999,24 +1046,24 @@ std::vector<Candidate> loadCandidates(const StoreFile &library, int limit)
     opts.busyTimeoutMs = 5000;
     auto opened = SqliteDb::open(qtFsPath(libraryPath), opts);
     if (!opened) {
-        fail(QStringLiteral("opening library %1: %2").arg(libraryPath, toQString(opened.error())));
+        fail(std::format("opening library {}: {}", libraryPath, toQString(opened.error())));
     }
     SqliteDb &database = *opened;
 
     // The tag duration only sizes each decode buffer ahead of time, so a
     // library without the column still analyzes, one growth step at a time.
     const bool hasDuration = database.tableHasColumn("tracks", "duration_ms");
-    QString sql = QStringLiteral(
-        "SELECT path, file_mtime, file_size, %1 FROM tracks "
+    std::string sql = std::format(
+        "SELECT path, file_mtime, file_size, {} FROM tracks "
         "WHERE COALESCE(missing, 0) = 0 AND path IS NOT NULL AND path <> '' "
         // A file the scanner could not read as audio is not worth a decode
         // attempt. Not a duration test: TagLib reports no length for a valid
         // FLAC stream in an Ogg container.
         "AND COALESCE(scan_error, '') = '' "
-        "ORDER BY path")
-                      .arg(hasDuration ? QStringLiteral("duration_ms") : QStringLiteral("NULL"));
+        "ORDER BY path",
+        hasDuration ? "duration_ms" : "NULL");
     if (limit > 0) {
-        sql += QStringLiteral(" LIMIT %1").arg(limit);
+        sql += std::format(" LIMIT {}", limit);
     }
 
     auto query = prepareOrFail(database, sql);
@@ -1027,7 +1074,7 @@ std::vector<Candidate> loadCandidates(const StoreFile &library, int limit)
             query.columnInt64(1),
             query.columnInt64(2),
         };
-        candidate.durationMs = std::max<qint64>(0, query.columnInt64(3));
+        candidate.durationMs = std::max<std::int64_t>(0, query.columnInt64(3));
         candidates.push_back(std::move(candidate));
     }
     return candidates;
@@ -1037,19 +1084,19 @@ std::pair<std::vector<Candidate>, int> splitPending(const SqliteDb &database,
                                                     const std::vector<Candidate> &candidates)
 {
     struct KnownFile {
-        qint64 mtime = 0;
-        qint64 size = 0;
-        qint64 groupId = -1;
-        QString version;
+        std::int64_t mtime = 0;
+        std::int64_t size = 0;
+        std::int64_t groupId = -1;
+        std::string version;
         bool ok = false;
     };
-    QHash<QString, KnownFile> known;
+    std::unordered_map<std::string, KnownFile> known;
     auto existing = prepareOrFail(
         database,
         "SELECT f.path, f.mtime, f.size, f.content_group_id, s.file_version, f.status = 'ok'"
         " FROM files f LEFT JOIN analysis_file_sources s ON s.path = f.path;");
     while (stepOrFail(existing)) {
-        known.insert(colQString(existing, 0), {
+        known.insert_or_assign(colQString(existing, 0), KnownFile{
             existing.columnInt64(1),
             existing.columnInt64(2),
             existing.columnIsNull(3) ? -1 : existing.columnInt64(3),
@@ -1061,28 +1108,28 @@ std::pair<std::vector<Candidate>, int> splitPending(const SqliteDb &database,
     std::vector<Candidate> pending;
     int skipped = 0;
     for (const Candidate &candidate : candidates) {
-        const auto it = known.constFind(candidate.path);
-        if (it != known.constEnd() && it->mtime == candidate.mtime && it->size == candidate.size) {
+        const auto it = known.find(candidate.path);
+        if (it != known.cend() && it->second.mtime == candidate.mtime && it->second.size == candidate.size) {
             const auto current = AnalysisSource::observe(toStdString(candidate.path));
-            if (!it->ok || (current && AnalysisSource::versionMatchesPersisted(toStdString(it->version), AnalysisSource::version(*current)))) {
+            if (!it->second.ok || (current && AnalysisSource::versionMatchesPersisted(toStdString(it->second.version), AnalysisSource::version(*current)))) {
                 ++skipped;
                 continue;
             }
         }
         Candidate pendingCandidate = candidate;
-        if (it != known.constEnd()) pendingCandidate.previousGroupId = it->groupId;
+        if (it != known.cend()) pendingCandidate.previousGroupId = it->second.groupId;
         pending.push_back(std::move(pendingCandidate));
     }
     return {pending, skipped};
 }
 
-QString compactProcessErrorText(std::string_view stderrBytes)
+std::string compactProcessErrorText(std::string_view stderrBytes)
 {
-    QString value = QString::fromUtf8(stderrBytes.data(), static_cast<qsizetype>(stderrBytes.size())).trimmed();
-    value.replace(QLatin1Char('\n'), QLatin1Char(' '));
-    value.replace(QLatin1Char('\r'), QLatin1Char(' '));
+    std::string value = muzaiten::native::trimUnicode(stderrBytes);
+    std::ranges::replace(value, '\n', ' ');
+    std::ranges::replace(value, '\r', ' ');
     if (value.size() > 500) {
-        value = value.left(500).trimmed() + QStringLiteral("...");
+        value = muzaiten::native::trimUnicode(value.substr(0, 500)) + "...";
     }
     return value;
 }
@@ -1098,17 +1145,17 @@ void appendBoundedProcessStderr(std::string &target, std::span<const uint8_t> ch
 }
 
 // Bytes of canonical f32 PCM for `durationMs` of audio.
-qint64 pcmBytesForDuration(qint64 durationMs)
+std::int64_t pcmBytesForDuration(std::int64_t durationMs)
 {
-    return durationMs * static_cast<qint64>(Dsp::kSampleRateHz) / 1000 * static_cast<qint64>(sizeof(float));
+    return durationMs * static_cast<std::int64_t>(Dsp::kSampleRateHz) / 1000 * static_cast<std::int64_t>(sizeof(float));
 }
 
 struct DecodeLimits {
     // Decoded bytes the pool's admitted tracks may reserve together; 0
     // admits every track at once.
-    qint64 budgetBytes = kDefaultDecodeBudgetBytes;
+    std::int64_t budgetBytes = kDefaultDecodeBudgetBytes;
     // Canonical PCM one track may decode; a longer stream is oversized.
-    qint64 ceilingBytes = kDefaultDecodeCeilingBytes;
+    std::int64_t ceilingBytes = kDefaultDecodeCeilingBytes;
 };
 
 // A decode stopped by its memory admission or a stop request rather than by
@@ -1140,40 +1187,40 @@ public:
 // again with what it had already decoded as the new estimate.
 class DecodeYield final : public DecodeInterrupted {
 public:
-    explicit DecodeYield(qint64 pcmBytes)
+    explicit DecodeYield(std::int64_t pcmBytes)
         : DecodeInterrupted("decode yielded its memory reservation")
         , m_pcmBytes(pcmBytes)
     {
     }
 
-    qint64 pcmBytes() const { return m_pcmBytes; }
+    std::int64_t pcmBytes() const { return m_pcmBytes; }
 
 private:
-    qint64 m_pcmBytes;
+    std::int64_t m_pcmBytes;
 };
 
 // Decoded memory a track reserves for `pcmBytes` of canonical PCM: the
 // samples, the analysis buffers that scale with them and, on the identity
 // path, Chromaprint's 16-bit copy of its window.
-qint64 decodeReservation(qint64 pcmBytes, bool fingerprint)
+std::int64_t decodeReservation(std::int64_t pcmBytes, bool fingerprint)
 {
-    const qint64 fingerprintBytes = fingerprint
-        ? qint64{kFingerprintSeconds} * Dsp::kSampleRateHz * static_cast<qint64>(sizeof(int16_t))
+    const std::int64_t fingerprintBytes = fingerprint
+        ? std::int64_t{kFingerprintSeconds} * Dsp::kSampleRateHz * static_cast<std::int64_t>(sizeof(int16_t))
         : 0;
-    return pcmBytes + static_cast<qint64>(Dsp::analysisBytes(static_cast<std::size_t>(pcmBytes) / sizeof(float)))
+    return pcmBytes + static_cast<std::int64_t>(Dsp::analysisBytes(static_cast<std::size_t>(pcmBytes) / sizeof(float)))
         + fingerprintBytes;
 }
 
 // The library's duration as a PCM estimate, a little over the stated length
 // because tags round and decoders pad. 0 when unknown: the decode then
 // reserves as its output arrives.
-qint64 expectedPcmBytes(qint64 durationMs, const DecodeLimits &limits)
+std::int64_t expectedPcmBytes(std::int64_t durationMs, const DecodeLimits &limits)
 {
     if (durationMs <= 0) {
         return 0;
     }
-    const qint64 ceilingMs = limits.ceilingBytes / static_cast<qint64>(sizeof(float)) * 1000 / Dsp::kSampleRateHz;
-    const qint64 boundedMs = std::min(durationMs, ceilingMs);
+    const std::int64_t ceilingMs = limits.ceilingBytes / static_cast<std::int64_t>(sizeof(float)) * 1000 / Dsp::kSampleRateHz;
+    const std::int64_t boundedMs = std::min(durationMs, ceilingMs);
     return std::min(pcmBytesForDuration(boundedMs + boundedMs / 100 + 1000), limits.ceilingBytes);
 }
 
@@ -1181,7 +1228,7 @@ qint64 expectedPcmBytes(qint64 durationMs, const DecodeLimits &limits)
 // arrives: it grows the permit ahead of the samples and enforces the ceiling.
 class DecodeAllowance final {
 public:
-    DecodeAllowance(DecodeGate::Permit &permit, const DecodeLimits &limits, qint64 pcmBytes, bool fingerprint)
+    DecodeAllowance(DecodeGate::Permit &permit, const DecodeLimits &limits, std::int64_t pcmBytes, bool fingerprint)
         : m_permit(permit)
         , m_limits(limits)
         , m_pcmBytes(pcmBytes)
@@ -1190,11 +1237,11 @@ public:
     }
 
     // PCM the permit covers.
-    qint64 pcmBytes() const { return m_pcmBytes; }
+    std::int64_t pcmBytes() const { return m_pcmBytes; }
 
     // Makes room for `pcmBytes` of PCM, or throws the reason it may not
     // have it.
-    void require(qint64 pcmBytes)
+    void require(std::int64_t pcmBytes)
     {
         if (pcmBytes > m_limits.ceilingBytes) {
             throw DecodeOversized();
@@ -1202,7 +1249,7 @@ public:
         if (pcmBytes <= m_pcmBytes) {
             return;
         }
-        const qint64 target = std::min(m_limits.ceilingBytes,
+        const std::int64_t target = std::min(m_limits.ceilingBytes,
                                        std::max(pcmBytes, m_pcmBytes + std::max(m_pcmBytes / 4, kDecodeGrowthBytes)));
         switch (m_permit.resize(decodeReservation(target, m_fingerprint), stopRequested)) {
         case DecodeGate::Growth::Granted:
@@ -1216,7 +1263,7 @@ public:
     }
 
     // Returns what the finished decode did not use.
-    void settle(qint64 pcmBytes)
+    void settle(std::int64_t pcmBytes)
     {
         m_pcmBytes = pcmBytes;
         m_permit.resize(decodeReservation(pcmBytes, m_fingerprint), stopRequested);
@@ -1225,7 +1272,7 @@ public:
 private:
     DecodeGate::Permit &m_permit;
     const DecodeLimits &m_limits;
-    qint64 m_pcmBytes;
+    std::int64_t m_pcmBytes;
     bool m_fingerprint;
 };
 
@@ -1240,8 +1287,8 @@ private:
 // from its stdin instead of opening the path. Formats that need a seekable
 // input (an mp4 whose moov atom trails the samples) fail on the pipe; the
 // caller decides whether to retry from the path.
-DecodedAudio decodeCanonical(const QString &path, bool hashPcm, DecodeAllowance &allowance,
-                             const QByteArray *staged = nullptr)
+DecodedAudio decodeCanonical(const std::string &path, bool hashPcm, DecodeAllowance &allowance,
+                             const std::string *staged = nullptr)
 {
     EventLoop loop;
     DecodedAudio decoded;
@@ -1282,7 +1329,7 @@ DecodedAudio decodeCanonical(const QString &path, bool hashPcm, DecodeAllowance 
             return;
         }
         try {
-            allowance.require(static_cast<qint64>(decoded.pcm.sizeBytes() + chunk.size()));
+            allowance.require(static_cast<std::int64_t>(decoded.pcm.sizeBytes() + chunk.size()));
             decoded.pcm.reserve(static_cast<std::size_t>(allowance.pcmBytes()));
             char *tail = decoded.pcm.appendSpace(chunk.size());
             std::memcpy(tail, chunk.data(), chunk.size());
@@ -1312,13 +1359,13 @@ DecodedAudio decodeCanonical(const QString &path, bool hashPcm, DecodeAllowance 
 
     auto started = AsyncProcess::start(loop, spec, std::move(callbacks));
     if (!started) {
-        fail(QStringLiteral("spawning ffmpeg for %1").arg(path));
+        fail(std::format("spawning ffmpeg for {}", path));
     }
     proc = std::move(*started);
     if (staged != nullptr) {
         (void)proc->writeStdin(std::span<const uint8_t>(
-            reinterpret_cast<const uint8_t *>(staged->constData()),
-            static_cast<std::size_t>(staged->size())));
+            reinterpret_cast<const uint8_t *>(staged->data()),
+            staged->size()));
         proc->closeStdin();
     } else {
         proc->closeStdin();
@@ -1352,18 +1399,18 @@ DecodedAudio decodeCanonical(const QString &path, bool hashPcm, DecodeAllowance 
         std::rethrow_exception(interrupted);
     }
     if (timedOut) {
-        fail(QStringLiteral("ffmpeg timed out for %1").arg(path));
+        fail(std::format("ffmpeg timed out for {}", path));
     }
     if (childTermSignal != 0 || childExitCode != 0) {
-        const QString detail = compactProcessErrorText(stderrBuf);
-        fail(QStringLiteral("ffmpeg failed for %1%2").arg(path, detail.isEmpty() ? QString() : QStringLiteral(": ") + detail));
+        const std::string detail = compactProcessErrorText(stderrBuf);
+        fail(std::format("ffmpeg failed for {}{}", path, detail.empty() ? std::string() : ": " + detail));
     }
 
     const std::size_t byteCount = decoded.pcm.sizeBytes();
     if (byteCount == 0 || byteCount % sizeof(float) != 0) {
-        fail(QStringLiteral("ffmpeg produced invalid f32le PCM for %1").arg(path));
+        fail(std::format("ffmpeg produced invalid f32le PCM for {}", path));
     }
-    allowance.settle(static_cast<qint64>(byteCount));
+    allowance.settle(static_cast<std::int64_t>(byteCount));
     if (hashPcm) {
         decoded.decodeHash = toQString(hash.finalizeHex());
         decoded.hashMs = std::chrono::duration_cast<std::chrono::milliseconds>(hashTime).count();
@@ -1379,19 +1426,19 @@ DecodedAudio decodeCanonical(const QString &path, bool hashPcm, DecodeAllowance 
             std::memcpy(sample, &value, sizeof(value));
         }
     }
-    decoded.durationMs = static_cast<qint64>(
+    decoded.durationMs = static_cast<std::int64_t>(
         std::llround(static_cast<double>(sampleCount) * 1000.0 / static_cast<double>(Dsp::kSampleRateHz)));
     return decoded;
 }
 
-QByteArray chromaprintFingerprint(std::span<const float> samples, int sampleRate)
+std::string chromaprintFingerprint(std::span<const float> samples, int sampleRate)
 {
     const auto result = muzaiten::features::fingerprintFromFloatPcm(samples, sampleRate, kFingerprintSeconds);
     if (!result) {
-        fail(QString::fromStdString(result.error()));
+        fail(result.error());
     }
-    return QByteArray(reinterpret_cast<const char *>(result->rawFingerprint.data()),
-                      static_cast<qsizetype>(result->rawFingerprint.size()));
+    return std::string(reinterpret_cast<const char *>(result->rawFingerprint.data()),
+                      static_cast<std::ptrdiff_t>(result->rawFingerprint.size()));
 }
 
 // Extensions whose staged decode failed while a path decode of the same file
@@ -1400,42 +1447,42 @@ QByteArray chromaprintFingerprint(std::span<const float> samples, int sampleRate
 class StagingFallbacks final
 {
 public:
-    bool contains(const QString &extension) const
+    bool contains(const std::string &extension) const
     {
         std::lock_guard lock(m_mutex);
         return m_extensions.contains(extension);
     }
 
-    void add(const QString &extension)
+    void add(const std::string &extension)
     {
         std::lock_guard lock(m_mutex);
         m_extensions.insert(extension);
     }
 
-    QStringList sorted() const
+    std::vector<std::string> sorted() const
     {
         std::lock_guard lock(m_mutex);
-        QStringList list(m_extensions.cbegin(), m_extensions.cend());
-        list.sort();
+        std::vector<std::string> list(m_extensions.cbegin(), m_extensions.cend());
+        std::ranges::sort(list);
         return list;
     }
 
 private:
     mutable std::mutex m_mutex;
-    QSet<QString> m_extensions;
+    std::unordered_set<std::string> m_extensions;
 };
 
 struct StagedInput {
-    QByteArray bytes; // compressed file bytes; empty when ffmpeg opens the path
+    std::string bytes; // compressed file bytes; empty when ffmpeg opens the path
     std::optional<ScanReadWitness> source;
-    qint64 granted = 0; // budget held for these bytes
+    std::int64_t granted = 0; // budget held for these bytes
     bool ready = false; // the reader is done with this candidate
 };
 
 // One scan's staging state: the byte budget, one input per pending
 // candidate, and the formats that fell back to the path.
 struct Staging {
-    Staging(qint64 budgetBytes, std::size_t count)
+    Staging(std::int64_t budgetBytes, std::size_t count)
         : buffer(budgetBytes)
         , inputs(count)
     {
@@ -1475,7 +1522,7 @@ struct Staging {
     // done with them, before DSP, so readers refill while the slot computes.
     void consume(StagedInput &input)
     {
-        input.bytes = QByteArray();
+        input.bytes = std::string();
         if (input.granted > 0) {
             buffer.release(input.granted);
             input.granted = 0;
@@ -1483,14 +1530,14 @@ struct Staging {
     }
 };
 
-QString fileExtension(const QString &path)
+std::string fileExtension(const std::string &path)
 {
-    const qsizetype slash = path.lastIndexOf(u'/');
-    const qsizetype dot = path.lastIndexOf(u'.');
-    if (dot < 0 || dot <= slash) {
+    const auto slash = path.rfind('/');
+    const auto dot = path.rfind('.');
+    if (dot == std::string::npos || (slash != std::string::npos && dot <= slash)) {
         return {};
     }
-    return path.mid(dot + 1).toLower();
+    return muzaiten::native::toLowerAscii(path.substr(dot + 1));
 }
 
 // Reader loop for one staging thread. Candidates are claimed in order and
@@ -1506,13 +1553,13 @@ void stageCandidates(const std::vector<Candidate> &pending, std::atomic_size_t &
         const Candidate &candidate = pending[index];
         StagedInput &input = staging.inputs[index];
         int fd = -1;
-        qint64 size = 0;
+        std::int64_t size = 0;
         if (!staging.fallbacks.contains(fileExtension(candidate.path))) {
             fd = ::open(toStdString(candidate.path).c_str(), O_RDONLY | O_CLOEXEC);
             if (fd >= 0) {
                 struct stat st{};
                 if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
-                    size = static_cast<qint64>(st.st_size);
+                    size = static_cast<std::int64_t>(st.st_size);
                 } else {
                     ::close(fd);
                     fd = -1;
@@ -1532,14 +1579,14 @@ void stageCandidates(const std::vector<Candidate> &pending, std::atomic_size_t &
             struct stat before {}, after {};
             const auto source = ::fstat(fd, &before) == 0 ? scanReadWitness(before) : std::nullopt;
             if (size > 0) {
-                input.bytes.reserve(static_cast<qsizetype>(size));
+                input.bytes.reserve(static_cast<std::ptrdiff_t>(size));
             }
             char buf[65536];
             bool readOk = true;
             for (;;) {
                 const ssize_t n = ::read(fd, buf, sizeof(buf));
                 if (n > 0) {
-                    input.bytes.append(buf, static_cast<qsizetype>(n));
+                    input.bytes.append(buf, static_cast<std::ptrdiff_t>(n));
                     continue;
                 }
                 if (n == 0) break;
@@ -1551,11 +1598,11 @@ void stageCandidates(const std::vector<Candidate> &pending, std::atomic_size_t &
                 input.bytes.clear();
             }
             if (readOk && source && ::fstat(fd, &after) == 0 && source == scanReadWitness(after)
-                && source == AnalysisSource::observe(toStdString(candidate.path)) && input.bytes.size() == source->signature.size) {
+                && source == AnalysisSource::observe(toStdString(candidate.path)) && static_cast<std::int64_t>(input.bytes.size()) == source->signature.size) {
                 input.source = source;
             }
             input.granted = size;
-            if (input.bytes.isEmpty()) {
+            if (input.bytes.empty()) {
                 staging.consume(input);
             }
         }
@@ -1573,11 +1620,11 @@ void analyzeAdmitted(FileAnalysis &analysis, DecodeAllowance &allowance, Staging
         const auto decodeStarted = std::chrono::steady_clock::now();
         auto source = AnalysisSource::observe(toStdString(candidate.path));
         DecodedAudio decoded;
-        if (staged != nullptr && !staged->bytes.isEmpty()) {
+        if (staged != nullptr && !staged->bytes.empty()) {
             try {
                 decoded = decodeCanonical(candidate.path, true, allowance, &staged->bytes);
                 source = staged->source;
-                analysis.decodeInput = QStringLiteral("pipe");
+                analysis.decodeInput = "pipe";
             } catch (const DecodeInterrupted &) {
                 throw;
             } catch (const std::exception &) {
@@ -1586,7 +1633,7 @@ void analyzeAdmitted(FileAnalysis &analysis, DecodeAllowance &allowance, Staging
                 // succeeds: a corrupt file must not disable staging for
                 // every other file of its format.
                 decoded = decodeCanonical(candidate.path, true, allowance);
-                analysis.decodeInput = QStringLiteral("fallback");
+                analysis.decodeInput = "fallback";
                 staging->fallbacks.add(fileExtension(candidate.path));
             }
             staging->consume(*staged);
@@ -1614,14 +1661,14 @@ void analyzeAdmitted(FileAnalysis &analysis, DecodeAllowance &allowance, Staging
             const auto fpStarted = std::chrono::steady_clock::now();
             analysis.chromaprint = chromaprintFingerprint(decoded.samples(), Dsp::kSampleRateHz);
             analysis.timings.fpMs = elapsedMs(fpStarted);
-            analysis.status = QStringLiteral("ok");
+            analysis.status = "ok";
         } catch (const std::exception &) {
-            analysis.status = QStringLiteral("fp_failed");
+            analysis.status = "fp_failed";
         }
     } catch (const DecodeInterrupted &) {
         throw;
     } catch (const std::exception &) {
-        analysis.status = QStringLiteral("decode_failed");
+        analysis.status = "decode_failed";
     }
 }
 
@@ -1633,7 +1680,7 @@ FileAnalysis analyzeCandidate(const Candidate &candidate, DecodeGate &gate, cons
 {
     FileAnalysis analysis;
     analysis.candidate = candidate;
-    qint64 pcmBytes = expectedPcmBytes(candidate.durationMs, limits);
+    std::int64_t pcmBytes = expectedPcmBytes(candidate.durationMs, limits);
     while (true) {
         std::optional<DecodeGate::Permit> permit = gate.admit(decodeReservation(pcmBytes, true), stopRequested);
         if (!permit) {
@@ -1647,7 +1694,7 @@ FileAnalysis analyzeCandidate(const Candidate &candidate, DecodeGate &gate, cons
         } catch (const DecodeYield &yield) {
             pcmBytes = yield.pcmBytes();
         } catch (const DecodeOversized &) {
-            analysis.status = QStringLiteral("oversized");
+            analysis.status = "oversized";
             break;
         } catch (const DecodeCanceled &) {
             analysis.canceled = true;
@@ -1716,7 +1763,7 @@ void analyzePending(const std::vector<Candidate> &pending, int jobs, DecodeGate 
                     break;
                 }
                 StagedInput *staged = nullptr;
-                qint64 stageWaitMs = 0;
+                std::int64_t stageWaitMs = 0;
                 if (staging != nullptr) {
                     const auto waitStarted = std::chrono::steady_clock::now();
                     staged = staging->waitFor(index);
@@ -1805,12 +1852,12 @@ void upsertFile(SqliteDb &database, const FileAnalysis &analysis)
     } else {
         query.bindNull(4);
     }
-    if (!analysis.decodeHash.isEmpty()) {
+    if (!analysis.decodeHash.empty()) {
         bindQText(query, 5, analysis.decodeHash);
     } else {
         query.bindNull(5);
     }
-    if (!analysis.chromaprint.isEmpty()) {
+    if (!analysis.chromaprint.empty()) {
         bindQBlob(query, 6, analysis.chromaprint);
     } else {
         query.bindNull(6);
@@ -1822,7 +1869,7 @@ void upsertFile(SqliteDb &database, const FileAnalysis &analysis)
 
 void writeAnalysisSource(SqliteDb &database, const FileAnalysis &analysis)
 {
-    if (analysis.sourceVersion.isEmpty()) return;
+    if (analysis.sourceVersion.empty()) return;
     {
         auto query = prepareOrFail(
             database,
@@ -1831,7 +1878,7 @@ void writeAnalysisSource(SqliteDb &database, const FileAnalysis &analysis)
             " content_key = excluded.content_key, scalar_version = excluded.scalar_version;");
         bindQText(query, 1, analysis.candidate.path);
         bindQText(query, 2, analysis.sourceVersion);
-        if (!analysis.sourceKey.isEmpty()) {
+        if (!analysis.sourceKey.empty()) {
             bindQText(query, 3, analysis.sourceKey);
         } else {
             query.bindNull(3);
@@ -1873,24 +1920,24 @@ SqliteStmt prepareFileFeaturesUpsert(const SqliteDb &database)
 // decoding the file again. The caller owns one prepared statement for the whole
 // phase; preparing this upsert once per file would add avoidable SQLite work
 // to the hot completion path.
-void upsertFileFeatures(SqliteStmt &query, const QString &path,
+void upsertFileFeatures(SqliteStmt &query, const std::string &path,
                         const std::optional<Dsp::ScalarFeatures> &features)
 {
     bindScalarRow(query, path, features);
     execPrepared(query);
 }
 
-std::vector<qint32> decodeFingerprint(std::span<const std::uint8_t> blob)
+std::vector<std::int32_t> decodeFingerprint(std::span<const std::uint8_t> blob)
 {
-    std::vector<qint32> values;
-    if (blob.size() % sizeof(qint32) != 0) {
+    std::vector<std::int32_t> values;
+    if (blob.size() % sizeof(std::int32_t) != 0) {
         return values;
     }
-    const std::size_t count = blob.size() / sizeof(qint32);
+    const std::size_t count = blob.size() / sizeof(std::int32_t);
     values.reserve(count);
     for (std::size_t index = 0; index < count; ++index) {
-        values.push_back(static_cast<qint32>(muzaiten::native::readLe32(
-            blob.data() + index * sizeof(qint32))));
+        values.push_back(static_cast<std::int32_t>(muzaiten::native::readLe32(
+            blob.data() + index * sizeof(std::int32_t))));
     }
     return values;
 }
@@ -1911,16 +1958,16 @@ std::vector<GroupRow> loadGroupRows(const SqliteDb &database)
     while (stepOrFail(query)) {
         rows.push_back({
             colQString(query, 0),
-            static_cast<qint64>(query.columnInt64(1)),
+            static_cast<std::int64_t>(query.columnInt64(1)),
             colQString(query, 2),
             decodeFingerprint(SqlUtil::columnBytes(query, 3)),
-            query.columnIsNull(4) ? qint64(-1) : static_cast<qint64>(query.columnInt64(4)),
+            query.columnIsNull(4) ? std::int64_t(-1) : static_cast<std::int64_t>(query.columnInt64(4)),
         });
     }
     return rows;
 }
 
-bool groupRowAffected(const GroupRow &row, const QSet<qint64> &affectedGroupIds)
+bool groupRowAffected(const GroupRow &row, const std::unordered_set<std::int64_t> &affectedGroupIds)
 {
     return row.oldGroupId < 0 || affectedGroupIds.contains(row.oldGroupId);
 }
@@ -1931,7 +1978,7 @@ bool groupRowAffected(const GroupRow &row, const QSet<qint64> &affectedGroupIds)
 // the blobs alone occupy roughly 339 MiB; materializing all of them after five
 // changes would throw away most of the incremental path's memory advantage.
 std::vector<GroupRow> loadIncrementalGroupRows(
-    const SqliteDb &database, const QSet<qint64> &affectedGroupIds)
+    const SqliteDb &database, const std::unordered_set<std::int64_t> &affectedGroupIds)
 {
     std::vector<GroupRow> rows;
     {
@@ -1947,10 +1994,10 @@ std::vector<GroupRow> loadIncrementalGroupRows(
         while (stepOrFail(metadata)) {
             rows.push_back({
                 colQString(metadata, 0),
-                static_cast<qint64>(metadata.columnInt64(1)),
+                static_cast<std::int64_t>(metadata.columnInt64(1)),
                 colQString(metadata, 2),
                 {},
-                metadata.columnIsNull(3) ? qint64(-1) : static_cast<qint64>(metadata.columnInt64(3)),
+                metadata.columnIsNull(3) ? std::int64_t(-1) : static_cast<std::int64_t>(metadata.columnInt64(3)),
             });
         }
     }
@@ -1969,11 +2016,11 @@ std::vector<GroupRow> loadIncrementalGroupRows(
         if (!groupRowAffected(rows[affected], affectedGroupIds)) {
             continue;
         }
-        const qint64 minimum = rows[affected].durationMs - kDurationBucketMs;
-        const qint64 maximum = rows[affected].durationMs + kDurationBucketMs;
+        const std::int64_t minimum = rows[affected].durationMs - kDurationBucketMs;
+        const std::int64_t maximum = rows[affected].durationMs + kDurationBucketMs;
         auto candidate = std::lower_bound(
             byDuration.begin(), byDuration.end(), minimum,
-            [&rows](std::size_t index, qint64 duration) {
+            [&rows](std::size_t index, std::int64_t duration) {
                 return rows[index].durationMs < duration;
             });
         for (; candidate != byDuration.end()
@@ -2008,7 +2055,7 @@ std::vector<GroupRow> loadIncrementalGroupRows(
             ++index;
         }
         if (index != rows.size()) {
-            fail(QStringLiteral("incremental fingerprint row count changed during grouping"));
+            fail("incremental fingerprint row count changed during grouping");
         }
         return rows;
     }
@@ -2021,14 +2068,14 @@ std::vector<GroupRow> loadIncrementalGroupRows(
         fingerprint.resetAndClear();
         bindQText(fingerprint, 1, rows[index].path);
         if (!stepOrFail(fingerprint)) {
-            fail(QStringLiteral("incremental fingerprint row disappeared during grouping"));
+            fail("incremental fingerprint row disappeared during grouping");
         }
         rows[index].chromaprint = decodeFingerprint(SqlUtil::columnBytes(fingerprint, 0));
     }
     return rows;
 }
 
-double bitErrorRate(const std::vector<qint32> &left, const std::vector<qint32> &right, int offset)
+double bitErrorRate(const std::vector<std::int32_t> &left, const std::vector<std::int32_t> &right, int offset)
 {
     const std::size_t leftStart = offset >= 0 ? static_cast<std::size_t>(offset) : 0;
     const std::size_t rightStart = offset < 0 ? static_cast<std::size_t>(-offset) : 0;
@@ -2040,7 +2087,7 @@ double bitErrorRate(const std::vector<qint32> &left, const std::vector<qint32> &
         return std::numeric_limits<double>::infinity();
     }
 
-    quint64 errors = 0;
+    std::uint64_t errors = 0;
     for (std::size_t index = 0; index < overlap; ++index) {
         const std::uint32_t diff = static_cast<std::uint32_t>(
             left[leftStart + index] ^ right[rightStart + index]);
@@ -2049,7 +2096,7 @@ double bitErrorRate(const std::vector<qint32> &left, const std::vector<qint32> &
     return static_cast<double>(errors) / (static_cast<double>(overlap) * 32.0);
 }
 
-double bestBitErrorRate(const std::vector<qint32> &left, const std::vector<qint32> &right)
+double bestBitErrorRate(const std::vector<std::int32_t> &left, const std::vector<std::int32_t> &right)
 {
     double best = std::numeric_limits<double>::infinity();
     for (int offset = -kChromaprintOffsetFrames; offset <= kChromaprintOffsetFrames; ++offset) {
@@ -2118,7 +2165,7 @@ std::vector<std::vector<std::size_t>> collectGroups(const std::vector<GroupRow> 
 std::vector<std::vector<std::size_t>> groupedRows(const std::vector<GroupRow> &rows)
 {
     UnionFind unionFind(rows.size());
-    std::map<QString, std::size_t> byHash;
+    std::map<std::string, std::size_t> byHash;
     for (std::size_t index = 0; index < rows.size(); ++index) {
         const auto [it, inserted] = byHash.emplace(rows[index].decodeHash, index);
         if (!inserted) {
@@ -2157,29 +2204,29 @@ std::vector<std::vector<std::size_t>> groupedRows(const std::vector<GroupRow> &r
 // least one affected row still use the exact full-regroup predicates, so a
 // changed bridge can split its former group and a new bridge can merge groups.
 std::vector<std::vector<std::size_t>> incrementallyGroupedRows(
-    const std::vector<GroupRow> &rows, const QSet<qint64> &affectedGroupIds)
+    const std::vector<GroupRow> &rows, const std::unordered_set<std::int64_t> &affectedGroupIds)
 {
     UnionFind unionFind(rows.size());
     std::vector<bool> affected(rows.size(), false);
-    QHash<qint64, std::size_t> stableGroupRepresentative;
+    std::unordered_map<std::int64_t, std::size_t> stableGroupRepresentative;
     for (std::size_t index = 0; index < rows.size(); ++index) {
-        const qint64 oldGroupId = rows[index].oldGroupId;
+        const std::int64_t oldGroupId = rows[index].oldGroupId;
         affected[index] = groupRowAffected(rows[index], affectedGroupIds);
         if (affected[index]) {
             continue;
         }
-        const auto it = stableGroupRepresentative.constFind(oldGroupId);
-        if (it == stableGroupRepresentative.constEnd()) {
-            stableGroupRepresentative.insert(oldGroupId, index);
+        const auto it = stableGroupRepresentative.find(oldGroupId);
+        if (it == stableGroupRepresentative.cend()) {
+            stableGroupRepresentative.insert_or_assign(oldGroupId, index);
         } else {
-            unionFind.unite(it.value(), index);
+            unionFind.unite(it->second, index);
         }
     }
 
     // Exact decoded identity is cheap to index and authoritative. Unioning it
     // globally also heals any historical duplicate groups without adding a
     // quadratic pass.
-    std::map<QString, std::size_t> byHash;
+    std::map<std::string, std::size_t> byHash;
     for (std::size_t index = 0; index < rows.size(); ++index) {
         const auto [it, inserted] = byHash.emplace(rows[index].decodeHash, index);
         if (!inserted) {
@@ -2221,38 +2268,38 @@ std::vector<std::vector<std::size_t>> incrementallyGroupedRows(
 // expensive to recompute. A group that keeps (part of) its membership keeps
 // its id; only genuinely new content gets a new id, and rows keyed to ids
 // that no longer exist are removed.
-std::vector<qint64> assignStableGroupIds(const std::vector<GroupRow> &rows,
+std::vector<std::int64_t> assignStableGroupIds(const std::vector<GroupRow> &rows,
                                          const std::vector<std::vector<std::size_t>> &groups,
-                                         qint64 reservedMaxId)
+                                         std::int64_t reservedMaxId)
 {
     // The old representative (first path in load order, which is sorted) is
     // the tie-breaker when an old group's members end up split across new
     // groups: the half holding the old representative keeps the id.
-    QHash<qint64, QString> oldRepresentative;
-    qint64 maxOldId = 0;
+    std::unordered_map<std::int64_t, std::string> oldRepresentative;
+    std::int64_t maxOldId = 0;
     for (const GroupRow &row : rows) {
         if (row.oldGroupId < 0) {
             continue;
         }
         maxOldId = std::max(maxOldId, row.oldGroupId);
         if (!oldRepresentative.contains(row.oldGroupId)) {
-            oldRepresentative.insert(row.oldGroupId, row.path);
+            oldRepresentative.insert_or_assign(row.oldGroupId, row.path);
         }
     }
 
-    std::vector<qint64> assigned(groups.size(), -1);
-    QSet<qint64> claimed;
+    std::vector<std::int64_t> assigned(groups.size(), -1);
+    std::unordered_set<std::int64_t> claimed;
 
     // Pass 1: a group that contains an old group's representative keeps that
     // old id (smallest such id on merges, for determinism).
     for (std::size_t g = 0; g < groups.size(); ++g) {
-        qint64 best = -1;
+        std::int64_t best = -1;
         for (std::size_t member : groups[g]) {
-            const qint64 oldId = rows[member].oldGroupId;
+            const std::int64_t oldId = rows[member].oldGroupId;
             if (oldId < 0 || claimed.contains(oldId)) {
                 continue;
             }
-            if (oldRepresentative.value(oldId) == rows[member].path && (best < 0 || oldId < best)) {
+            if (mapValue(oldRepresentative, oldId) == rows[member].path && (best < 0 || oldId < best)) {
                 best = oldId;
             }
         }
@@ -2268,9 +2315,9 @@ std::vector<qint64> assignStableGroupIds(const std::vector<GroupRow> &rows,
         if (assigned[g] >= 0) {
             continue;
         }
-        qint64 best = -1;
+        std::int64_t best = -1;
         for (std::size_t member : groups[g]) {
-            const qint64 oldId = rows[member].oldGroupId;
+            const std::int64_t oldId = rows[member].oldGroupId;
             if (oldId >= 0 && !claimed.contains(oldId) && (best < 0 || oldId < best)) {
                 best = oldId;
             }
@@ -2285,8 +2332,8 @@ std::vector<qint64> assignStableGroupIds(const std::vector<GroupRow> &rows,
     // reservedMaxId covers ids held by rows outside the regroup input
     // (surviving features/embeddings/neighbors rows), so a fresh id can never
     // collide with — and silently inherit — a stale row's data.
-    qint64 nextId = std::max(maxOldId, reservedMaxId) + 1;
-    for (qint64 &id : assigned) {
+    std::int64_t nextId = std::max(maxOldId, reservedMaxId) + 1;
+    for (std::int64_t &id : assigned) {
         if (id < 0) {
             id = nextId++;
         }
@@ -2317,14 +2364,14 @@ void deleteOrphanedGroupRows(SqliteDb &database)
             "(SELECT path FROM files WHERE status = 'ok');");
 }
 
-qint64 countScalar(const SqliteDb &database, std::string_view sql);
+std::int64_t countScalar(const SqliteDb &database, std::string_view sql);
 
 // Highest group id referenced anywhere in the store, including rows the
 // regroup input does not see (features/embeddings/neighbors whose files
 // changed or vanished). Fresh ids must start past ALL of them.
-qint64 maxReservedGroupId(const SqliteDb &database)
+std::int64_t maxReservedGroupId(const SqliteDb &database)
 {
-    qint64 maxId = 0;
+    std::int64_t maxId = 0;
     const auto consider = [&](std::string_view sql) {
         maxId = std::max(maxId, countScalar(database, sql));
     };
@@ -2349,9 +2396,9 @@ int regroupContent(SqliteDb &database)
 {
     const std::vector<GroupRow> rows = loadGroupRows(database);
     const std::vector<std::vector<std::size_t>> groups = groupedRows(rows);
-    const std::vector<qint64> groupIds = assignStableGroupIds(rows, groups, maxReservedGroupId(database));
+    const std::vector<std::int64_t> groupIds = assignStableGroupIds(rows, groups, maxReservedGroupId(database));
 
-    SqlTransaction tx(database, QStringLiteral("regroup"));
+    SqlTransaction tx(database, "regroup");
     execSql(database, "UPDATE files SET content_group_id = NULL;");
     execSql(database, "DELETE FROM content_groups;");
 
@@ -2377,15 +2424,15 @@ int regroupContent(SqliteDb &database)
 }
 
 int regroupContentIncrementally(SqliteDb &database,
-                                const QSet<qint64> &affectedGroupIds)
+                                const std::unordered_set<std::int64_t> &affectedGroupIds)
 {
     const std::vector<GroupRow> rows = loadIncrementalGroupRows(database, affectedGroupIds);
     const std::vector<std::vector<std::size_t>> groups =
         incrementallyGroupedRows(rows, affectedGroupIds);
-    const std::vector<qint64> groupIds =
+    const std::vector<std::int64_t> groupIds =
         assignStableGroupIds(rows, groups, maxReservedGroupId(database));
 
-    SqlTransaction tx(database, QStringLiteral("incremental regroup"));
+    SqlTransaction tx(database, "incremental regroup");
     {
         auto insertGroup = prepareOrFail(database, "INSERT OR IGNORE INTO content_groups(id) VALUES(?);");
         auto updateFile = prepareOrFail(database, "UPDATE files SET content_group_id = ? WHERE path = ?;");
@@ -2422,9 +2469,9 @@ int regroupContentIncrementally(SqliteDb &database,
     return static_cast<int>(groups.size());
 }
 
-void recordScalarExtraction(QHash<QString, ScalarExtraction> &extracted, const FileAnalysis &analysis)
+void recordScalarExtraction(std::unordered_map<std::string, ScalarExtraction> &extracted, const FileAnalysis &analysis)
 {
-    if (analysis.status != QLatin1String("ok")) {
+    if (analysis.status != "ok") {
         return;
     }
     ScalarExtraction row;
@@ -2432,27 +2479,27 @@ void recordScalarExtraction(QHash<QString, ScalarExtraction> &extracted, const F
     if (analysis.scalars) {
         row.features = *analysis.scalars;
     }
-    extracted.insert(analysis.candidate.path, row);
+    extracted.insert_or_assign(analysis.candidate.path, row);
 }
 
 struct StaleRep {
-    qint64 groupId = 0;
-    QString path;
+    std::int64_t groupId = 0;
+    std::string path;
     // The representative's decoded duration from its files row.
-    qint64 durationMs = 0;
+    std::int64_t durationMs = 0;
 };
 
 // Throws DecodeOversized or DecodeCanceled when admission stops the decode.
 std::optional<Dsp::ScalarFeatures> scalarsForRepresentative(const StaleRep &representative,
-                                                            const QHash<QString, ScalarExtraction> &extracted,
+                                                            const std::unordered_map<std::string, ScalarExtraction> &extracted,
                                                             StageTimings &timings, DecodeGate &gate,
                                                             const DecodeLimits &limits)
 {
-    const auto it = extracted.constFind(representative.path);
-    if (it != extracted.constEnd()) {
-        return it->known ? std::optional<Dsp::ScalarFeatures>(it->features) : std::nullopt;
+    const auto it = extracted.find(representative.path);
+    if (it != extracted.cend()) {
+        return it->second.known ? std::optional<Dsp::ScalarFeatures>(it->second.features) : std::nullopt;
     }
-    qint64 pcmBytes = expectedPcmBytes(representative.durationMs, limits);
+    std::int64_t pcmBytes = expectedPcmBytes(representative.durationMs, limits);
     while (true) {
         std::optional<DecodeGate::Permit> permit = gate.admit(decodeReservation(pcmBytes, false), stopRequested);
         if (!permit) {
@@ -2487,7 +2534,7 @@ struct FeatureFillResult {
 
 struct FeatureAnalysis {
     StaleRep representative;
-    QString sourceVersion;
+    std::string sourceVersion;
     std::optional<Dsp::ScalarFeatures> scalars;
     bool failed = false;
     // A failure because the decoded stream passed the per-track ceiling.
@@ -2500,7 +2547,7 @@ struct FeatureAnalysis {
 void emitVerboseFeatureRepresentative(const FeatureAnalysis &analysis);
 
 FeatureAnalysis analyzeFeatureRepresentative(const StaleRep &representative,
-                                             const QHash<QString, ScalarExtraction> &extracted,
+                                             const std::unordered_map<std::string, ScalarExtraction> &extracted,
                                              DecodeGate &gate, const DecodeLimits &limits)
 {
     FeatureAnalysis analysis;
@@ -2522,7 +2569,7 @@ FeatureAnalysis analyzeFeatureRepresentative(const StaleRep &representative,
 }
 
 void analyzeFeatureRepresentatives(const std::vector<StaleRep> &representatives,
-                                   const QHash<QString, ScalarExtraction> &extracted, int jobs,
+                                   const std::unordered_map<std::string, ScalarExtraction> &extracted, int jobs,
                                    DecodeGate &gate, const DecodeLimits &limits,
                                    const std::function<void(FeatureAnalysis &&, int, int)> &completion)
 {
@@ -2622,8 +2669,8 @@ void analyzeFeatureRepresentatives(const std::vector<StaleRep> &representatives,
 class FeatureProgressRate final {
 public:
     struct Snapshot {
-        QString rateText = QStringLiteral("-");
-        QString etaText = QStringLiteral("-");
+        std::string rateText = "-";
+        std::string etaText = "-";
     };
 
     Snapshot update(double phaseElapsedSecs, int processed, int total)
@@ -2639,12 +2686,12 @@ public:
         }
         const double rate = static_cast<double>(processed - oldest.processed) / span;
         Snapshot snapshot;
-        snapshot.rateText = QString::number(rate, 'f', 1);
+        snapshot.rateText = std::format("{:.1f}", rate);
         if (rate > 0.0 && total > processed) {
             snapshot.etaText =
-                QString::number(static_cast<qint64>(std::ceil(static_cast<double>(total - processed) / rate)));
+                std::to_string(static_cast<std::int64_t>(std::ceil(static_cast<double>(total - processed) / rate)));
         } else if (total <= processed) {
-            snapshot.etaText = QStringLiteral("0");
+            snapshot.etaText = "0";
         }
         return snapshot;
     }
@@ -2678,19 +2725,16 @@ void emitFeatureProgress(int processed, int total,
             {"total", total},
             {"unit", "groups"},
         };
-        if (snapshot.rateText != QLatin1String("-")) {
-            payload["rate"] = snapshot.rateText.toDouble();
+        if (snapshot.rateText != "-") {
+            payload["rate"] = parseDoubleOr(snapshot.rateText, 0.0);
         }
-        if (snapshot.etaText != QLatin1String("-")) {
-            payload["eta_seconds"] = static_cast<int64_t>(snapshot.etaText.toLongLong());
+        if (snapshot.etaText != "-") {
+            payload["eta_seconds"] = static_cast<int64_t>(parseInt64Or(snapshot.etaText, 0));
         }
         writeLine(stdout, muzaiten::native::dumpJson(payload));
         return;
     }
-    const QString line = QStringLiteral("progress %1/%2 elapsed=%3 rate=%4 eta=%5")
-        .arg(processed)
-        .arg(total)
-        .arg(QString::number(elapsedSecs, 'f', 1), snapshot.rateText, snapshot.etaText);
+    const std::string line = std::format("progress {}/{} elapsed={:.1f} rate={} eta={}", processed, total, elapsedSecs, snapshot.rateText, snapshot.etaText);
     writeLine(stderr, toStdString(line));
 }
 
@@ -2698,9 +2742,9 @@ void emitFeatureProgress(int processed, int total,
 // the group row is written by copying these values, with no decode. The nine
 // optional doubles and extractor string are preserved as stored in file_features.
 struct StaleRepCopy {
-    qint64 groupId = 0;
+    std::int64_t groupId = 0;
     std::array<std::optional<double>, 9> scalars;
-    QString extractor;
+    std::string extractor;
 };
 
 struct MaterializedStaleReps {
@@ -2765,12 +2809,12 @@ void loadRepresentativeDurations(const SqliteDb &database, std::vector<StaleRep>
     for (StaleRep &representative : representatives) {
         query.resetAndClear();
         bindQText(query, 1, representative.path);
-        representative.durationMs = stepOrFail(query) ? std::max<qint64>(0, query.columnInt64(0)) : 0;
+        representative.durationMs = stepOrFail(query) ? std::max<std::int64_t>(0, query.columnInt64(0)) : 0;
     }
 }
 
 FeatureFillResult ensureFeatureRows(SqliteDb &database,
-                                    const QHash<QString, ScalarExtraction> &extracted,
+                                    const std::unordered_map<std::string, ScalarExtraction> &extracted,
                                     int jobs, const DecodeLimits &limits, bool progress, bool verbose,
                                     std::chrono::steady_clock::time_point scanStarted)
 {
@@ -2847,7 +2891,7 @@ FeatureFillResult ensureFeatureRows(SqliteDb &database,
                 break;
             }
             if (!tx.has_value()) {
-                tx.emplace(database, QStringLiteral("feature copy batch"));
+                tx.emplace(database, "feature copy batch");
             }
             upsert.resetAndClear();
             upsert.bind(1, copy.groupId);
@@ -2904,12 +2948,12 @@ FeatureFillResult ensureFeatureRows(SqliteDb &database,
             }
         } else {
             if (!decodeTx.has_value()) {
-                decodeTx.emplace(database, QStringLiteral("feature decode batch"));
+                decodeTx.emplace(database, "feature decode batch");
             }
             bindScalarRow(upsert, analysis.representative.groupId, analysis.scalars);
             execPrepared(upsert);
             upsertFileFeatures(fileUpsert, analysis.representative.path, analysis.scalars);
-            if (!analysis.sourceVersion.isEmpty()) {
+            if (!analysis.sourceVersion.empty()) {
                 sourceUpsert.resetAndClear();
                 sourceUpsert.bind(1, std::string_view(Dsp::kDspVersion));
                 bindQText(sourceUpsert, 2, analysis.representative.path);
@@ -2938,7 +2982,7 @@ FeatureFillResult ensureFeatureRows(SqliteDb &database,
     return result;
 }
 
-qint64 countScalar(const SqliteDb &database, std::string_view sql)
+std::int64_t countScalar(const SqliteDb &database, std::string_view sql)
 {
     auto query = database.prepare(sql);
     if (!query) {
@@ -2954,7 +2998,7 @@ qint64 countScalar(const SqliteDb &database, std::string_view sql)
 // Feature rows written by a different analyzer version than this binary's;
 // they are recomputed on the next scan and, until then, hidden from the
 // app-side read path (FeatureStore filters by expected version).
-qint64 staleFeatureCount(const SqliteDb &database)
+std::int64_t staleFeatureCount(const SqliteDb &database)
 {
     auto query = prepareOrFail(database, "SELECT COUNT(*) FROM features WHERE version != ?;");
     query.bind(1, std::string_view(Dsp::kDspVersion));
@@ -2964,11 +3008,11 @@ qint64 staleFeatureCount(const SqliteDb &database)
 Json statusJson(const SqliteDb &database)
 {
     Json statuses = Json::object();
-    qint64 files = 0;
+    std::int64_t files = 0;
     {
         auto statusQuery = prepareOrFail(database, "SELECT status, COUNT(*) FROM files GROUP BY status ORDER BY status;");
         while (stepOrFail(statusQuery)) {
-            const qint64 count = statusQuery.columnInt64(1);
+            const std::int64_t count = statusQuery.columnInt64(1);
             files += count;
             statuses[statusQuery.columnText(0)] = count;
         }
@@ -2978,13 +3022,13 @@ Json statusJson(const SqliteDb &database)
     const auto strictCount = [&database](std::string_view sql) {
         auto query = prepareOrFail(database, sql);
         if (!stepOrFail(query)) {
-            fail(QStringLiteral("count query returned no row"));
+            fail("count query returned no row");
         }
         return query.columnInt64(0);
     };
-    const qint64 groups = strictCount("SELECT COUNT(*) FROM content_groups;");
-    const qint64 featured = strictCount("SELECT COUNT(*) FROM features;");
-    const qint64 featuredStale = staleFeatureCount(database);
+    const std::int64_t groups = strictCount("SELECT COUNT(*) FROM content_groups;");
+    const std::int64_t featured = strictCount("SELECT COUNT(*) FROM features;");
+    const std::int64_t featuredStale = staleFeatureCount(database);
     return Json{
         {"schema_version", kSchemaVersion},
         {"dsp_version", Dsp::kDspVersion},
@@ -3000,7 +3044,7 @@ Json statusJson(const SqliteDb &database)
     };
 }
 
-Json timingStatsJson(std::vector<qint64> values)
+Json timingStatsJson(std::vector<std::int64_t> values)
 {
     if (values.empty()) {
         return Json{
@@ -3011,8 +3055,8 @@ Json timingStatsJson(std::vector<qint64> values)
         };
     }
     std::sort(values.begin(), values.end());
-    qint64 total = 0;
-    for (const qint64 value : values) {
+    std::int64_t total = 0;
+    for (const std::int64_t value : values) {
         total += value;
     }
     const auto percentile = [&](double fraction) {
@@ -3052,7 +3096,7 @@ Json featureFillTimingsJson(const TimingAccumulator &timings)
 
 Json scanJson(int scanned, int skipped, int failed, int groups, int featured,
               int featuredStale, double elapsedSecs = 0.0, const Json &timings = Json::object(),
-              bool canceled = false, const QString &power = QStringLiteral("turbo"),
+              bool canceled = false, const std::string &power = "turbo",
               int jobs = 1, const FeatureFillResult *featureFill = nullptr)
 {
     Json object{
@@ -3105,7 +3149,7 @@ void commitTransaction(SqliteDb &database)
     execSql(database, "COMMIT;");
 }
 
-void upsertMeta(SqliteDb &database, const QString &key, const QString &value)
+void upsertMeta(SqliteDb &database, const std::string &key, const std::string &value)
 {
     auto query = prepareOrFail(
         database,
@@ -3117,19 +3161,19 @@ void upsertMeta(SqliteDb &database, const QString &key, const QString &value)
 }
 
 void writeLastScanSummary(SqliteDb &database, int scanned, int skipped, int failed,
-                          double elapsedSecs, const QString &power)
+                          double elapsedSecs, const std::string &power)
 {
     const double meanMsPerTrack = scanned > 0
         ? elapsedSecs * 1000.0 / static_cast<double>(scanned)
         : 0.0;
-    upsertMeta(database, QStringLiteral("last_scan_finished_at"),
-               QString::number(currentEpochSeconds()));
-    upsertMeta(database, QStringLiteral("last_scan_elapsed_secs"), QString::number(elapsedSecs, 'f', 3));
-    upsertMeta(database, QStringLiteral("last_scan_scanned"), QString::number(scanned));
-    upsertMeta(database, QStringLiteral("last_scan_skipped"), QString::number(skipped));
-    upsertMeta(database, QStringLiteral("last_scan_failed"), QString::number(failed));
-    upsertMeta(database, QStringLiteral("last_scan_mean_ms_per_track"), QString::number(meanMsPerTrack, 'f', 3));
-    upsertMeta(database, QStringLiteral("last_scan_power"), power);
+    upsertMeta(database, "last_scan_finished_at",
+               std::to_string(currentEpochSeconds()));
+    upsertMeta(database, "last_scan_elapsed_secs", std::format("{:.3f}", elapsedSecs));
+    upsertMeta(database, "last_scan_scanned", std::to_string(scanned));
+    upsertMeta(database, "last_scan_skipped", std::to_string(skipped));
+    upsertMeta(database, "last_scan_failed", std::to_string(failed));
+    upsertMeta(database, "last_scan_mean_ms_per_track", std::format("{:.3f}", meanMsPerTrack));
+    upsertMeta(database, "last_scan_power", power);
 }
 
 void emitJson(const Json &object)
@@ -3153,7 +3197,7 @@ void emitPlain(const Json &object)
         } else if (it.value().is_number_unsigned()) {
             valueText = std::to_string(it.value().get<uint64_t>());
         } else if (it.value().is_number_float()) {
-            valueText = toStdString(QString::number(it.value().get<double>()));
+            valueText = toStdString(std::to_string(it.value().get<double>()));
         }
         writeLine(stdout, it.key() + ": " + valueText);
     }
@@ -3161,25 +3205,14 @@ void emitPlain(const Json &object)
 
 void emitVerboseFile(const FileAnalysis &analysis)
 {
-    const QString line = QStringLiteral("file %1 stage_wait=%2 decode=%3 hash=%4 dsp=%5 fp=%6 input=%7 %8")
-        .arg(analysis.status)
-        .arg(analysis.timings.stageWaitMs)
-        .arg(analysis.timings.decodeMs)
-        .arg(analysis.timings.hashMs)
-        .arg(analysis.timings.dspMs)
-        .arg(analysis.timings.fpMs)
-        .arg(analysis.decodeInput, analysis.candidate.path);
+    const std::string line = std::format("file {} stage_wait={} decode={} hash={} dsp={} fp={} input={} {}", analysis.status, analysis.timings.stageWaitMs, analysis.timings.decodeMs, analysis.timings.hashMs, analysis.timings.dspMs, analysis.timings.fpMs, analysis.decodeInput, analysis.candidate.path);
     writeLine(stderr, toStdString(line));
 }
 
 void emitVerboseFeatureRepresentative(const FeatureAnalysis &analysis)
 {
-    const QString line = QStringLiteral("representative %1 decode=%2 dsp=%3 %4")
-        .arg(analysis.oversized ? QStringLiteral("oversized")
-                                : (analysis.failed ? QStringLiteral("decode_failed") : QStringLiteral("ok")))
-        .arg(analysis.timings.decodeMs)
-        .arg(analysis.timings.dspMs)
-        .arg(analysis.representative.path);
+    const std::string line = std::format("representative {} decode={} dsp={} {}", analysis.oversized ? "oversized"
+                                : (analysis.failed ? "decode_failed" : "ok"), analysis.timings.decodeMs, analysis.timings.dspMs, analysis.representative.path);
     writeLine(stderr, toStdString(line));
 }
 
@@ -3217,9 +3250,9 @@ void emitProgress(int analyzed, int total, std::chrono::steady_clock::time_point
 {
     const double elapsedSecs = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     const double rate = recentRate.update(elapsedSecs, analyzed);
-    const QString eta = rate > 0.0
-        ? QString::number(static_cast<qint64>(std::ceil(static_cast<double>(total - analyzed) / rate)))
-        : QStringLiteral("-");
+    const std::string eta = rate > 0.0
+        ? std::to_string(static_cast<std::int64_t>(std::ceil(static_cast<double>(total - analyzed) / rate)))
+        : "-";
     if (g_progressJsonl) {
         Json payload{
             {"protocol_version", 1},
@@ -3231,20 +3264,17 @@ void emitProgress(int analyzed, int total, std::chrono::steady_clock::time_point
             {"unit", "files"},
             {"rate", rate},
         };
-        if (eta != QLatin1String("-")) {
-            payload["eta_seconds"] = static_cast<int64_t>(eta.toLongLong());
+        if (eta != "-") {
+            payload["eta_seconds"] = static_cast<int64_t>(parseInt64Or(eta, 0));
         }
         writeLine(stdout, muzaiten::native::dumpJson(payload));
         return;
     }
-    const QString line = QStringLiteral("progress %1/%2 elapsed=%3 rate=%4 eta=%5")
-        .arg(analyzed)
-        .arg(total)
-        .arg(QString::number(elapsedSecs, 'f', 1), QString::number(rate, 'f', 1), eta);
+    const std::string line = std::format("progress {}/{} elapsed={:.1f} rate={:.1f} eta={}", analyzed, total, elapsedSecs, rate, eta);
     writeLine(stderr, toStdString(line));
 }
 
-void emitPhase(const QString &phase)
+void emitPhase(const std::string &phase)
 {
     if (g_progressJsonl) {
         const Json payload{
@@ -3283,8 +3313,8 @@ Json decodeBudgetJson(const DecodeLimits &limits, const DecodeGate::AdmissionSta
 
 // A refresh's value for a byte-size option: the flag, then the state
 // setting, then the built-in default.
-qint64 resolveByteOption(const std::optional<qint64> &flag, const StoreFile &statePath, const QString &key,
-                         qint64 fallback)
+std::int64_t resolveByteOption(const std::optional<std::int64_t> &flag, const StoreFile &statePath, const std::string &key,
+                         std::int64_t fallback)
 {
     if (flag) {
         return *flag;
@@ -3311,7 +3341,7 @@ void checkpointFeaturesWal(SqliteDb &database, bool nonBlocking = false)
     (void)database.exec("PRAGMA wal_checkpoint(PASSIVE);");
 }
 
-void checkpointFeaturesWalFile(const QString &featuresPath, bool nonBlocking = false)
+void checkpointFeaturesWalFile(const std::string &featuresPath, bool nonBlocking = false)
 {
     std::error_code ec;
     const std::filesystem::path fsPath = qtFsPath(featuresPath);
@@ -3342,16 +3372,16 @@ Json runNativeRefresh(const RefreshOptions &options)
     if (options.power != Power::Unspecified) {
         applyPowerPriority(effective.power);
     }
-    const QString effectivePowerName = powerName(effective.power);
-    const qint64 stagingBytes = options.stagingBytes.value_or(
-        parseByteSize(readStateSetting(options.statePath, QStringLiteral("analysis.stagingBytes"),
-                                       QStringLiteral("0")))
+    const std::string effectivePowerName = powerName(effective.power);
+    const std::int64_t stagingBytes = options.stagingBytes.value_or(
+        parseByteSize(readStateSetting(options.statePath, "analysis.stagingBytes",
+                                       "0"))
             .value_or(0));
     DecodeLimits limits;
     limits.budgetBytes = resolveByteOption(options.decodeBudgetBytes, options.statePath,
-                                           QStringLiteral("analysis.decodeBudgetBytes"), kDefaultDecodeBudgetBytes);
+                                           "analysis.decodeBudgetBytes", kDefaultDecodeBudgetBytes);
     limits.ceilingBytes = resolveByteOption(options.decodeCeilingBytes, options.statePath,
-                                            QStringLiteral("analysis.decodeCeilingBytes"), kDefaultDecodeCeilingBytes);
+                                            "analysis.decodeCeilingBytes", kDefaultDecodeCeilingBytes);
     if (limits.ceilingBytes <= 0) {
         limits.ceilingBytes = kDefaultDecodeCeilingBytes;
     }
@@ -3362,7 +3392,7 @@ Json runNativeRefresh(const RefreshOptions &options)
 
     if (options.stage == Stage::Features) {
         if (options.progress) {
-            emitPhase(QStringLiteral("grouping"));
+            emitPhase("grouping");
         }
         // Identity scans leave every successful file grouped before they
         // return. A feature-only refresh must not rebuild 99k-file
@@ -3374,7 +3404,7 @@ Json runNativeRefresh(const RefreshOptions &options)
             ? regroupContent(database)
             : currentGroupCount(database);
         if (options.progress) {
-            emitPhase(QStringLiteral("features"));
+            emitPhase("features");
         }
         const FeatureFillResult fill = ensureFeatureRows(database, {}, effective.jobs, limits, options.progress,
                                                          options.verbose, scanStarted);
@@ -3408,12 +3438,12 @@ Json runNativeRefresh(const RefreshOptions &options)
         if (options.stage == Stage::All) {
             if (hasUngroupedOkRows(database)) {
                 if (options.progress) {
-                    emitPhase(QStringLiteral("grouping"));
+                    emitPhase("grouping");
                 }
                 regroupContent(database);
             }
             if (options.progress) {
-                emitPhase(QStringLiteral("features"));
+                emitPhase("features");
             }
             fill = ensureFeatureRows(database, {}, effective.jobs, limits, options.progress, options.verbose,
                                      scanStarted);
@@ -3441,8 +3471,8 @@ Json runNativeRefresh(const RefreshOptions &options)
     auto lastProgressEmit = scanStarted;
     TimingAccumulator timings;
     timings.reserve(pending.size());
-    QHash<QString, ScalarExtraction> extracted;
-    QSet<qint64> affectedGroupIds;
+    std::unordered_map<std::string, ScalarExtraction> extracted;
+    std::unordered_set<std::int64_t> affectedGroupIds;
     for (const Candidate &candidate : pending) {
         if (candidate.previousGroupId >= 0) {
             affectedGroupIds.insert(candidate.previousGroupId);
@@ -3486,16 +3516,16 @@ Json runNativeRefresh(const RefreshOptions &options)
                 lastProgressEmit = now;
             }
         }
-        if (analysis.status != QLatin1String("ok")) {
+        if (analysis.status != "ok") {
             ++failed;
         }
-        if (analysis.status == QLatin1String("oversized")) {
+        if (analysis.status == "oversized") {
             ++oversized;
         }
         timings.add(analysis.timings);
         recordScalarExtraction(extracted, analysis);
         upsertFile(database, analysis);
-        if (analysis.status == QLatin1String("ok")) {
+        if (analysis.status == "ok") {
             upsertFileFeatures(fileFeaturesUpsert, analysis.candidate.path, analysis.scalars);
             writeAnalysisSource(database, analysis);
         } else {
@@ -3532,7 +3562,7 @@ Json runNativeRefresh(const RefreshOptions &options)
         return Json{
             {"budget_bytes", stagingBytes},
             {"fallback_extensions",
-             stringListToJsonArray(staging ? staging->fallbacks.sorted() : QStringList())},
+             stringListToJsonArray(staging ? staging->fallbacks.sorted() : std::vector<std::string>())},
         };
     };
     commitIfNeeded(true);
@@ -3555,7 +3585,7 @@ Json runNativeRefresh(const RefreshOptions &options)
     }
 
     if (options.progress) {
-        emitPhase(QStringLiteral("grouping"));
+        emitPhase("grouping");
     }
     const int groups = hadUngroupedOkRows
         ? regroupContent(database)
@@ -3564,7 +3594,7 @@ Json runNativeRefresh(const RefreshOptions &options)
     const FeatureFillResult *fillPtr = nullptr;
     if (options.stage == Stage::All) {
         if (options.progress) {
-            emitPhase(QStringLiteral("features"));
+            emitPhase("features");
         }
         fill = ensureFeatureRows(database, extracted, effective.jobs, limits, options.progress, options.verbose,
                                  scanStarted);
@@ -3620,18 +3650,18 @@ int providerFailureCode(const FeatureProvider::Invocation &invocation)
 int runRefresh(const RefreshOptions &options)
 {
     g_progressJsonl = options.progress;
-    g_progressRequestId = QString::fromStdString(muzaiten::native::randomUuidV4());
+    g_progressRequestId = muzaiten::native::randomUuidV4();
 
     // The lock file lives beside the store, so its directory must exist before
     // the lock is taken; the store itself is created later, under the lock.
     const std::string featuresPathStd = toStdString(options.featuresPath);
     const std::string lockFile = FeatureStoreLock::lockPath(featuresPathStd);
     if (lockFile.empty() || !FeatureStoreLock::prepareDirectory(featuresPathStd)) {
-        failWithCode(4, QStringLiteral("could not prepare the feature store at %1").arg(options.featuresPath));
+        failWithCode(4, std::format("could not prepare the feature store at {}", options.featuresPath));
     }
     FeatureStoreLock::FileLock lock(lockFile);
     if (!lock.tryLock(0)) {
-        failWithCode(5, QStringLiteral("feature store is busy: %1").arg(toQString(lock.errorString())));
+        failWithCode(5, std::format("feature store is busy: {}", toQString(lock.errorString())));
     }
 
     Json result = runNativeRefresh(options);
@@ -3645,7 +3675,7 @@ int runRefresh(const RefreshOptions &options)
     }
 
     const bool semanticEnabled = options.semantic.value_or(settingEnabled(readStateSetting(
-        options.statePath, QStringLiteral("analysis.semantic.enabled"), QStringLiteral("false"))));
+        options.statePath, "analysis.semantic.enabled", "false")));
     const auto refreshProjection = [&] {
         if (stopRequested()) return;
         const std::string cacheDir = AppPaths::resolveProfile().cache;
@@ -3661,8 +3691,8 @@ int runRefresh(const RefreshOptions &options)
         return 0;
     }
 
-    const QString savedProvider = readStateSetting(
-        options.statePath, QStringLiteral("analysis.semantic.providerPath"));
+    const std::string savedProvider = readStateSetting(
+        options.statePath, "analysis.semantic.providerPath");
     const auto provider = FeatureProvider::discover(toStdString(options.providerPath), toStdString(savedProvider));
     if (stopRequested()) {
         result["canceled"] = true;
@@ -3670,10 +3700,10 @@ int runRefresh(const RefreshOptions &options)
         return 130;
     }
     if (!provider) {
-        failWithCode(3, QStringLiteral("semantic analysis is enabled but muzaiten-features-clap was not found or failed its capability handshake"));
+        failWithCode(3, "semantic analysis is enabled but muzaiten-features-clap was not found or failed its capability handshake");
     }
-    const QString device = readStateSetting(
-        options.statePath, QStringLiteral("analysis.semantic.device"), QStringLiteral("auto"));
+    const std::string device = readStateSetting(
+        options.statePath, "analysis.semantic.device", "auto");
     Json scanParameters{
         {"features", featuresPathStd},
         {"device", toStdString(device)},
@@ -3714,8 +3744,7 @@ int runRefresh(const RefreshOptions &options)
     }
     if (scan.exitCode != 0) {
         failWithCode(providerFailureCode(scan),
-                     QStringLiteral("CLAP provider scan failed (%1): %2")
-                         .arg(toQString(scan.errorCode), toQString(scan.errorMessage)));
+                     std::format("CLAP provider scan failed ({}): {}", toQString(scan.errorCode), toQString(scan.errorMessage)));
     }
 
     Json semantic{
@@ -3747,8 +3776,7 @@ int runRefresh(const RefreshOptions &options)
         }
         if (neighbor.exitCode != 0) {
             failWithCode(providerFailureCode(neighbor),
-                         QStringLiteral("CLAP provider neighbor rebuild failed (%1): %2")
-                             .arg(toQString(neighbor.errorCode), toQString(neighbor.errorMessage)));
+                         std::format("CLAP provider neighbor rebuild failed ({}): {}", toQString(neighbor.errorCode), toQString(neighbor.errorMessage)));
         }
         semantic["neighbors"] = neighbor.result;
     } else {
@@ -3769,59 +3797,56 @@ int runRefresh(const RefreshOptions &options)
 // Why a store SQLite can read differs from what initSchema() produces for this
 // build, judged through read-only queries; empty when it matches. A failing
 // query throws instead: a read failure is never a schema verdict.
-QString unsupportedSchemaCause(const SqliteDb &database)
+std::string unsupportedSchemaCause(const SqliteDb &database)
 {
     auto list = prepareOrFail(database, "SELECT name FROM sqlite_master WHERE type = 'table';");
-    QSet<QString> tables;
+    std::unordered_set<std::string> tables;
     while (stepOrFail(list)) {
         tables.insert(colQString(list, 0));
     }
-    if (!tables.contains(QStringLiteral("meta"))) {
-        return QStringLiteral("lacks the meta table");
+    if (!tables.contains("meta")) {
+        return "lacks the meta table";
     }
     auto version = prepareOrFail(database, "SELECT value FROM meta WHERE key = 'schema_version';");
     if (!stepOrFail(version)) {
-        return QStringLiteral("records no schema version");
+        return "records no schema version";
     }
-    const QString recorded = colQString(version, 0);
-    bool numeric = false;
-    const int schemaVersion = recorded.toInt(&numeric);
+    const std::string recorded = colQString(version, 0);
+    int schemaVersion = 0;
+    const bool numeric = parseIntStrict(recorded, schemaVersion);
     if (!numeric) {
-        return QStringLiteral("records schema version \"%1\"").arg(recorded);
+        return std::format("records schema version \"{}\"", recorded);
     }
     if (schemaVersion != kSchemaVersion) {
-        return QStringLiteral("has schema version %1, %2 than this build's %3")
-            .arg(QString::number(schemaVersion),
-                 schemaVersion < kSchemaVersion ? QStringLiteral("older") : QStringLiteral("newer"),
-                 QString::number(kSchemaVersion));
+        return std::format("has schema version {}, {} than this build's {}", std::to_string(schemaVersion), schemaVersion < kSchemaVersion ? "older" : "newer", std::to_string(kSchemaVersion));
     }
-    for (const QString &table : {QStringLiteral("files"), QStringLiteral("content_groups"),
-                                 QStringLiteral("features"), QStringLiteral("file_features"),
-                                 QStringLiteral("semantic_generations"), QStringLiteral("embeddings"),
-                                 QStringLiteral("track_neighbors")}) {
+    for (const char *table : {"files", "content_groups",
+                              "features", "file_features",
+                              "semantic_generations", "embeddings",
+                              "track_neighbors"}) {
         if (!tables.contains(table)) {
-            return QStringLiteral("lacks the %1 table").arg(table);
+            return std::format("lacks the {} table", table);
         }
     }
-    for (const QString &legacy : {QStringLiteral("embeddings_v4"), QStringLiteral("track_neighbors_v4")}) {
+    for (const char *legacy : {"embeddings_v4", "track_neighbors_v4"}) {
         if (tables.contains(legacy)) {
-            return QStringLiteral("has an unfinished %1 migration").arg(legacy);
+            return std::format("has an unfinished {} migration", legacy);
         }
     }
     if (!featuresTableHasCurrentShape(database)) {
-        return QStringLiteral("has an incompatible features table");
+        return "has an incompatible features table";
     }
-    for (const QString &table : {QStringLiteral("embeddings"), QStringLiteral("track_neighbors")}) {
-        if (!tableColumns(database, table).contains(QStringLiteral("generation_id"))) {
-            return QStringLiteral("lacks %1.generation_id").arg(table);
+    for (const char *table : {"embeddings", "track_neighbors"}) {
+        if (!vecContains(tableColumns(database, table), "generation_id")) {
+            return std::format("lacks {}.generation_id", table);
         }
     }
     return {};
 }
 
-[[noreturn]] void failUnreadableStore(const QString &path, const QString &cause)
+[[noreturn]] void failUnreadableStore(const std::string &path, const std::string &cause)
 {
-    failWithCode(4, QStringLiteral("feature store unreadable: %1: %2").arg(path, cause));
+    failWithCode(4, std::format("feature store unreadable: {}: {}", path, cause));
 }
 
 // Diagnostics read only a store with this build's schema, through a read-only
@@ -3829,16 +3854,16 @@ QString unsupportedSchemaCause(const SqliteDb &database)
 // an active writer, and read-only media work. Any other store is a data error
 // (exit 4) naming its state; diagnostics never create, initialize or migrate
 // one, so nothing here falls back to the writer's openFeaturesDatabase().
-SqliteDb openCurrentStoreReadOnly(const QString &path)
+SqliteDb openCurrentStoreReadOnly(const std::string &path)
 {
     const std::filesystem::path fsPath = qtFsPath(path);
     std::error_code ec;
     const auto st = std::filesystem::status(fsPath, ec);
     if (ec || !std::filesystem::exists(st)) {
-        failWithCode(4, QStringLiteral("feature store absent: %1 does not exist").arg(path));
+        failWithCode(4, std::format("feature store absent: {} does not exist", path));
     }
     if (!std::filesystem::is_regular_file(st)) {
-        failUnreadableStore(path, QStringLiteral("not a file"));
+        failUnreadableStore(path, "not a file");
     }
     const std::string canonicalPath = canonicalPathOrAbsolute(path);
     const std::filesystem::path canonicalFs(canonicalPath);
@@ -3876,14 +3901,14 @@ SqliteDb openCurrentStoreReadOnly(const QString &path)
     if (auto res = database.exec("PRAGMA query_only=ON;"); !res) {
         failUnreadableStore(path, toQString(res.error()));
     }
-    QString unsupported;
+    std::string unsupported;
     try {
         unsupported = unsupportedSchemaCause(database);
     } catch (const std::runtime_error &error) {
-        failUnreadableStore(path, QString::fromUtf8(error.what()));
+        failUnreadableStore(path, std::string(error.what()));
     }
-    if (!unsupported.isEmpty()) {
-        failWithCode(4, QStringLiteral("feature store unsupported: %1 %2").arg(path, unsupported));
+    if (!unsupported.empty()) {
+        failWithCode(4, std::format("feature store unsupported: {} {}", path, unsupported));
     }
     return database;
 }
@@ -3893,10 +3918,10 @@ SqliteDb openCurrentStoreReadOnly(const QString &path)
 Json semanticStatusJson(const StatusOptions &options)
 {
     const bool enabled = settingEnabled(readStateSetting(
-        options.statePath, QStringLiteral("analysis.semantic.enabled"), QStringLiteral("false")));
+        options.statePath, "analysis.semantic.enabled", "false"));
     Json semantic{{"enabled", enabled}};
-    const QString savedProvider = readStateSetting(
-        options.statePath, QStringLiteral("analysis.semantic.providerPath"));
+    const std::string savedProvider = readStateSetting(
+        options.statePath, "analysis.semantic.providerPath");
     if (const auto provider = FeatureProvider::discover(toStdString(options.providerPath), toStdString(savedProvider))) {
         semantic["state"] = "provider-ready";
         semantic["provider_path"] = provider->path;
@@ -3941,7 +3966,7 @@ int runStatus(const StatusOptions &options)
         try {
             payload = statusJson(database);
         } catch (const std::runtime_error &error) {
-            failUnreadableStore(options.featuresPath, QString::fromUtf8(error.what()));
+            failUnreadableStore(options.featuresPath, std::string(error.what()));
         }
     }
     payload["semantic"] = semanticStatusJson(options);
@@ -3960,21 +3985,21 @@ int runIndexes(const IndexesOptions &options)
     std::error_code ec;
     const auto st = std::filesystem::status(fsPath, ec);
     if (ec || !std::filesystem::exists(st)) {
-        failWithCode(4, QStringLiteral("feature store absent: %1 does not exist").arg(options.featuresPath));
+        failWithCode(4, std::format("feature store absent: {} does not exist", options.featuresPath));
     }
     if (!std::filesystem::is_regular_file(st)) {
-        failUnreadableStore(options.featuresPath, QStringLiteral("not a file"));
+        failUnreadableStore(options.featuresPath, "not a file");
     }
     const std::string lockFile = FeatureStoreLock::lockPath(toStdString(options.featuresPath));
     if (lockFile.empty()) {
-        failWithCode(4, QStringLiteral("could not resolve the feature store at %1").arg(options.featuresPath));
+        failWithCode(4, std::format("could not resolve the feature store at {}", options.featuresPath));
     }
     FeatureStoreLock::FileLock lock(lockFile);
     if (!lock.tryLock(0)) {
         if (lock.error() == FeatureStoreLock::FileLock::Error::LockFailed) {
-            failWithCode(5, QStringLiteral("feature store is busy"));
+            failWithCode(5, "feature store is busy");
         }
-        failWithCode(4, QStringLiteral("could not take the writer lock %1").arg(toQString(lockFile)));
+        failWithCode(4, std::format("could not take the writer lock {}", toQString(lockFile)));
     }
 
     // createIfMissing = false opens the file only if it still exists: never a new, empty store.
@@ -3992,18 +4017,18 @@ int runIndexes(const IndexesOptions &options)
         failUnreadableStore(options.featuresPath, toQString(opened.error()));
     }
     SqliteDb &database = *opened;
-    QString unsupported;
+    std::string unsupported;
     try {
         unsupported = unsupportedSchemaCause(database);
     } catch (const std::runtime_error &error) {
-        failUnreadableStore(options.featuresPath, QString::fromUtf8(error.what()));
+        failUnreadableStore(options.featuresPath, std::string(error.what()));
     }
-    if (!unsupported.isEmpty()) {
-        failWithCode(4, QStringLiteral("feature store unsupported: %1 %2").arg(options.featuresPath, unsupported));
+    if (!unsupported.empty()) {
+        failWithCode(4, std::format("feature store unsupported: {} {}", options.featuresPath, unsupported));
     }
-    QStringList created;
-    if (!missingStoreIndexes(database).isEmpty()) {
-        SqlTransaction transaction(database, QStringLiteral("index maintenance"));
+    std::vector<std::string> created;
+    if (!missingStoreIndexes(database).empty()) {
+        SqlTransaction transaction(database, "index maintenance");
         created = createStoreIndexes(database);
         transaction.commit();
         checkpointFeaturesWal(database);
@@ -4019,107 +4044,107 @@ int runIndexes(const IndexesOptions &options)
     if (options.json) {
         emitJson(Json{{"created", stringListToJsonArray(created)}});
     } else {
-        const QString line = created.isEmpty()
-            ? QStringLiteral("indexes up to date")
-            : QStringLiteral("created: %1").arg(created.join(QStringLiteral(", ")));
+        const std::string line = created.empty()
+            ? "indexes up to date"
+            : std::format("created: {}", joinStrings(created, ", "));
         writeLine(stdout, toStdString(line));
     }
     return 0;
 }
 
-IndexesOptions parseIndexes(QStringList arguments)
+IndexesOptions parseIndexes(std::vector<std::string> arguments)
 {
     IndexesOptions options;
-    for (int index = 0; index < arguments.size(); ++index) {
-        const QString word = arguments.at(index);
-        if (word == QLatin1String("--features")) {
+    for (std::size_t index = 0; index < arguments.size(); ++index) {
+        const std::string word = arguments.at(index);
+        if (word == "--features") {
             if (index + 1 >= arguments.size()) {
-                failWithCode(2, QStringLiteral("indexes --features needs a path"));
+                failWithCode(2, "indexes --features needs a path");
             }
             options.featuresPath = arguments.at(++index);
-        } else if (word == QLatin1String("--json")) {
+        } else if (word == "--json") {
             options.json = true;
         } else {
-            failWithCode(2, QStringLiteral("unknown indexes option \"%1\"").arg(word));
+            failWithCode(2, std::format("unknown indexes option \"{}\"", word));
         }
     }
     // The store must already exist, so resolving the default creates no directory.
     const auto generation = StoreGeneration::process({toStdString(options.featuresPath)});
-    if (options.featuresPath.isEmpty()) {
-        options.featuresPath = QString::fromStdString(generation.features(false));
+    if (options.featuresPath.empty()) {
+        options.featuresPath = generation.features(false);
     }
     return options;
 }
 
-ProviderOptions parseProviderOptions(QStringList arguments, bool queryCommand)
+ProviderOptions parseProviderOptions(std::vector<std::string> arguments, bool queryCommand)
 {
     ProviderOptions options;
-    QString statePath;
-    for (int index = 0; index < arguments.size(); ++index) {
-        const QString word = arguments.at(index);
-        if (word == QLatin1String("--features") || word == QLatin1String("--state")
-            || word == QLatin1String("--provider") || word == QLatin1String("--device")
-            || word == QLatin1String("--components")) {
+    std::string statePath;
+    for (std::size_t index = 0; index < arguments.size(); ++index) {
+        const std::string word = arguments.at(index);
+        if (word == "--features" || word == "--state"
+            || word == "--provider" || word == "--device"
+            || word == "--components") {
             if (index + 1 >= arguments.size()) {
-                failWithCode(2, QStringLiteral("%1 needs a value").arg(word));
+                failWithCode(2, std::format("{} needs a value", word));
             }
-            const QString value = arguments.at(++index);
-            if (word == QLatin1String("--features")) {
+            const std::string value = arguments.at(++index);
+            if (word == "--features") {
                 options.featuresPath = value;
-            } else if (word == QLatin1String("--state")) {
+            } else if (word == "--state") {
                 statePath = value;
-            } else if (word == QLatin1String("--provider")) {
+            } else if (word == "--provider") {
                 options.providerPath = value;
-            } else if (word == QLatin1String("--components")) {
-                if (value != QLatin1String("full") && value != QLatin1String("audio")) {
-                    failWithCode(2, QStringLiteral("--components must be full or audio"));
+            } else if (word == "--components") {
+                if (value != "full" && value != "audio") {
+                    failWithCode(2, "--components must be full or audio");
                 }
                 options.components = value;
             } else {
-                if (value != QLatin1String("auto") && value != QLatin1String("cuda")
-                    && value != QLatin1String("cpu")) {
-                    failWithCode(2, QStringLiteral("--device must be auto, cuda, or cpu"));
+                if (value != "auto" && value != "cuda"
+                    && value != "cpu") {
+                    failWithCode(2, "--device must be auto, cuda, or cpu");
                 }
                 options.device = value;
             }
-        } else if (word == QLatin1String("--json")) {
+        } else if (word == "--json") {
             options.json = true;
-        } else if (word == QLatin1String("--progress=jsonl")) {
+        } else if (word == "--progress=jsonl") {
             options.progress = true;
-        } else if (word == QLatin1String("--force")) {
+        } else if (word == "--force") {
             options.force = true;
-        } else if (queryCommand && !word.startsWith(QLatin1String("--")) && options.text.isEmpty()) {
+        } else if (queryCommand && !word.starts_with("--") && options.text.empty()) {
             options.text = word;
         } else {
-            failWithCode(2, QStringLiteral("unknown option \"%1\"").arg(word));
+            failWithCode(2, std::format("unknown option \"{}\"", word));
         }
     }
     if (options.json && options.progress) {
-        failWithCode(2, QStringLiteral("accepts only one of --json and --progress=jsonl"));
+        failWithCode(2, "accepts only one of --json and --progress=jsonl");
     }
-    if (queryCommand && options.text.trimmed().isEmpty()) {
-        failWithCode(2, QStringLiteral("query needs non-empty text"));
+    if (queryCommand && muzaiten::native::trimUnicode(options.text).empty()) {
+        failWithCode(2, "query needs non-empty text");
     }
     const auto domain = queryCommand ? StoreGeneration::DomainSelection::Enabled : StoreGeneration::DomainSelection::Unavailable;
     const auto generation = StoreGeneration::process({toStdString(options.featuresPath), toStdString(statePath)}, domain);
-    if (options.featuresPath.isEmpty()) options.featuresPath = QString::fromStdString(generation.features(false));
-    options.statePath = statePath.isEmpty() ? generation.settings() : generation.inputFile(toStdString(statePath));
+    if (options.featuresPath.empty()) options.featuresPath = generation.features(false);
+    options.statePath = statePath.empty() ? generation.settings() : generation.inputFile(toStdString(statePath));
     return options;
 }
 
 FeatureProvider::Resolved requireProvider(const ProviderOptions &options)
 {
-    const QString saved = readStateSetting(
-        options.statePath, QStringLiteral("analysis.semantic.providerPath"));
+    const std::string saved = readStateSetting(
+        options.statePath, "analysis.semantic.providerPath");
     const auto provider = FeatureProvider::discover(toStdString(options.providerPath), toStdString(saved));
     if (!provider) {
-        failWithCode(3, QStringLiteral("muzaiten-features-clap was not found or failed its capability handshake"));
+        failWithCode(3, "muzaiten-features-clap was not found or failed its capability handshake");
     }
     return *provider;
 }
 
 int runProviderOperation(const ProviderOptions &options,
-                         const QString &operation,
+                         const std::string &operation,
                          const Json &parameters,
                          bool lockStore)
 {
@@ -4127,24 +4152,24 @@ int runProviderOperation(const ProviderOptions &options,
     std::signal(SIGTERM, requestStop);
     std::signal(SIGINT, requestStop);
     g_progressJsonl = options.progress;
-    g_progressRequestId = QString::fromStdString(muzaiten::native::randomUuidV4());
+    g_progressRequestId = muzaiten::native::randomUuidV4();
     std::optional<FeatureStoreLock::FileLock> lock;
     if (lockStore) {
         const std::string featuresPathStd = toStdString(options.featuresPath);
         const std::string lockFile = FeatureStoreLock::lockPath(featuresPathStd);
         if (lockFile.empty() || !FeatureStoreLock::prepareDirectory(featuresPathStd)) {
-            failWithCode(4, QStringLiteral("could not prepare the feature store at %1").arg(options.featuresPath));
+            failWithCode(4, std::format("could not prepare the feature store at {}", options.featuresPath));
         }
         lock.emplace(lockFile);
         if (!lock->tryLock(0)) {
-            failWithCode(5, QStringLiteral("feature store is busy"));
+            failWithCode(5, "feature store is busy");
         }
     }
     // Interactive queries skip the capabilities handshake: it doubles the
     // provider process count for an operation whose result is provenance-
     // checked downstream anyway. When the trusted candidate fails, fall back
     // to full discovery once in case a later candidate is the working one.
-    const bool fastResolve = operation == QLatin1String("query");
+    const bool fastResolve = operation == "query";
     const std::string opStd = toStdString(operation);
     const int timeoutMs = fastResolve ? kProcessTimeoutMs : 0;
     FeatureProvider::Resolved provider;
@@ -4152,7 +4177,7 @@ int runProviderOperation(const ProviderOptions &options,
     if (fastResolve) {
         const auto trusted = FeatureProvider::resolveTrusted(
             toStdString(options.providerPath),
-            toStdString(readStateSetting(options.statePath, QStringLiteral("analysis.semantic.providerPath"))));
+            toStdString(readStateSetting(options.statePath, "analysis.semantic.providerPath")));
         if (trusted) {
             provider = *trusted;
             invocation = FeatureProvider::invoke(
@@ -4176,8 +4201,7 @@ int runProviderOperation(const ProviderOptions &options,
     }
     if (invocation.exitCode != 0) {
         failWithCode(providerFailureCode(invocation),
-                     QStringLiteral("provider %1 failed (%2): %3")
-                         .arg(operation, toQString(invocation.errorCode), toQString(invocation.errorMessage)));
+                     std::format("provider {} failed ({}): {}", operation, toQString(invocation.errorCode), toQString(invocation.errorMessage)));
     }
     Json result = invocation.result.is_object() ? invocation.result : Json::object();
     result["provider_path"] = provider.path;
@@ -4190,7 +4214,7 @@ int runModelDownload(const ProviderOptions &options)
 {
     // "audio" skips the ~500 MB text tower: radio and the analysis scan only
     // need the audio graph; free-text semantic queries need the full bundle.
-    return runProviderOperation(options, QStringLiteral("model-download"),
+    return runProviderOperation(options, "model-download",
                                 Json{{"components", toStdString(options.components)}}, false);
 }
 
@@ -4198,7 +4222,7 @@ int runQuery(const ProviderOptions &options)
 {
     return runProviderOperation(
         options,
-        QStringLiteral("query"),
+        "query",
         Json{{"text", toStdString(options.text)}, {"device", toStdString(options.device)}},
         false);
 }
@@ -4206,11 +4230,11 @@ int runQuery(const ProviderOptions &options)
 int runNeighbors(const ProviderOptions &options)
 {
     if (!options.force) {
-        failWithCode(2, QStringLiteral("neighbors requires --force"));
+        failWithCode(2, "neighbors requires --force");
     }
     return runProviderOperation(
         options,
-        QStringLiteral("neighbors"),
+        "neighbors",
         Json{{"features", toStdString(options.featuresPath)}},
         true);
 }
@@ -4238,198 +4262,196 @@ void printUsage()
         stderr);
 }
 
-Stage parseStage(const QString &value)
+Stage parseStage(const std::string &value)
 {
-    if (value == QLatin1String("identity")) {
+    if (value == "identity") {
         return Stage::Identity;
     }
-    if (value == QLatin1String("features")) {
+    if (value == "features") {
         return Stage::Features;
     }
-    if (value == QLatin1String("all")) {
+    if (value == "all") {
         return Stage::All;
     }
-    failWithCode(2, QStringLiteral("--stage must be identity, features, or all"));
+    failWithCode(2, "--stage must be identity, features, or all");
 }
 
-Power parsePower(const QString &value)
+Power parsePower(const std::string &value)
 {
-    if (value == QLatin1String("background")) {
+    if (value == "background") {
         return Power::Background;
     }
-    if (value == QLatin1String("balanced")) {
+    if (value == "balanced") {
         return Power::Balanced;
     }
-    if (value == QLatin1String("turbo")) {
+    if (value == "turbo") {
         return Power::Turbo;
     }
-    failWithCode(2, QStringLiteral("--power must be background, balanced, or turbo"));
+    failWithCode(2, "--power must be background, balanced, or turbo");
 }
 
-RefreshOptions parseRefresh(QStringList arguments)
+RefreshOptions parseRefresh(std::vector<std::string> arguments)
 {
     RefreshOptions options;
-    QString libraryPath, statePath;
-    for (int index = 0; index < arguments.size(); ++index) {
-        const QString word = arguments.at(index);
-        if (word == QLatin1String("--library")) {
+    std::string libraryPath, statePath;
+    for (std::size_t index = 0; index < arguments.size(); ++index) {
+        const std::string word = arguments.at(index);
+        if (word == "--library") {
             if (index + 1 >= arguments.size()) {
-                failWithCode(2, QStringLiteral("refresh --library needs a path"));
+                failWithCode(2, "refresh --library needs a path");
             }
             libraryPath = arguments.at(++index);
-        } else if (word == QLatin1String("--features")) {
+        } else if (word == "--features") {
             if (index + 1 >= arguments.size()) {
-                failWithCode(2, QStringLiteral("refresh --features needs a path"));
+                failWithCode(2, "refresh --features needs a path");
             }
             options.featuresPath = arguments.at(++index);
-        } else if (word == QLatin1String("--state")) {
+        } else if (word == "--state") {
             if (index + 1 >= arguments.size()) {
-                failWithCode(2, QStringLiteral("refresh --state needs a path"));
+                failWithCode(2, "refresh --state needs a path");
             }
             statePath = arguments.at(++index);
-        } else if (word == QLatin1String("--provider")) {
+        } else if (word == "--provider") {
             if (index + 1 >= arguments.size()) {
-                failWithCode(2, QStringLiteral("refresh --provider needs a path"));
+                failWithCode(2, "refresh --provider needs a path");
             }
             options.providerPath = arguments.at(++index);
-        } else if (word == QLatin1String("--limit")) {
+        } else if (word == "--limit") {
             if (index + 1 >= arguments.size()) {
-                failWithCode(2, QStringLiteral("refresh --limit needs a positive integer"));
+                failWithCode(2, "refresh --limit needs a positive integer");
             }
-            bool ok = false;
-            options.limit = arguments.at(++index).toInt(&ok);
+            const bool ok = parseIntStrict(arguments.at(++index), options.limit);
             if (!ok || options.limit <= 0) {
-                failWithCode(2, QStringLiteral("refresh --limit needs a positive integer"));
+                failWithCode(2, "refresh --limit needs a positive integer");
             }
-        } else if (word == QLatin1String("--jobs")) {
+        } else if (word == "--jobs") {
             if (index + 1 >= arguments.size()) {
-                failWithCode(2, QStringLiteral("refresh --jobs needs a positive integer"));
+                failWithCode(2, "refresh --jobs needs a positive integer");
             }
-            bool ok = false;
-            options.jobs = arguments.at(++index).toInt(&ok);
+            const bool ok = parseIntStrict(arguments.at(++index), options.jobs);
             if (!ok || options.jobs <= 0) {
-                failWithCode(2, QStringLiteral("refresh --jobs needs a positive integer"));
+                failWithCode(2, "refresh --jobs needs a positive integer");
             }
-        } else if (word == QLatin1String("--staging-bytes")) {
-            const QString message = QStringLiteral(
-                "refresh --staging-bytes needs a byte count such as 256M (0 disables staging)");
+        } else if (word == "--staging-bytes") {
+            const std::string message = 
+                "refresh --staging-bytes needs a byte count such as 256M (0 disables staging)";
             if (index + 1 >= arguments.size()) {
                 failWithCode(2, message);
             }
-            const std::optional<qint64> bytes = parseByteSize(arguments.at(++index));
+            const std::optional<std::int64_t> bytes = parseByteSize(arguments.at(++index));
             if (!bytes) {
                 failWithCode(2, message);
             }
             options.stagingBytes = *bytes;
-        } else if (word == QLatin1String("--decode-budget")) {
-            const QString message = QStringLiteral(
-                "refresh --decode-budget needs a byte count such as 2G (0 disables the budget)");
+        } else if (word == "--decode-budget") {
+            const std::string message = 
+                "refresh --decode-budget needs a byte count such as 2G (0 disables the budget)";
             if (index + 1 >= arguments.size()) {
                 failWithCode(2, message);
             }
-            const std::optional<qint64> bytes = parseByteSize(arguments.at(++index));
+            const std::optional<std::int64_t> bytes = parseByteSize(arguments.at(++index));
             if (!bytes) {
                 failWithCode(2, message);
             }
             options.decodeBudgetBytes = *bytes;
-        } else if (word == QLatin1String("--decode-ceiling")) {
-            const QString message = QStringLiteral("refresh --decode-ceiling needs a positive byte count such as 2G");
+        } else if (word == "--decode-ceiling") {
+            const std::string message = "refresh --decode-ceiling needs a positive byte count such as 2G";
             if (index + 1 >= arguments.size()) {
                 failWithCode(2, message);
             }
-            const std::optional<qint64> bytes = parseByteSize(arguments.at(++index));
+            const std::optional<std::int64_t> bytes = parseByteSize(arguments.at(++index));
             if (!bytes || *bytes <= 0) {
                 failWithCode(2, message);
             }
             options.decodeCeilingBytes = *bytes;
-        } else if (word == QLatin1String("--semantic-decode-workers")) {
+        } else if (word == "--semantic-decode-workers") {
             if (index + 1 >= arguments.size()) {
-                failWithCode(2, QStringLiteral("refresh --semantic-decode-workers needs a positive integer"));
+                failWithCode(2, "refresh --semantic-decode-workers needs a positive integer");
             }
-            bool ok = false;
-            const int workers = arguments.at(++index).toInt(&ok);
+            int workers = 0;
+            const bool ok = parseIntStrict(arguments.at(++index), workers);
             if (!ok || workers <= 0) {
-                failWithCode(2, QStringLiteral("refresh --semantic-decode-workers needs a positive integer"));
+                failWithCode(2, "refresh --semantic-decode-workers needs a positive integer");
             }
             options.semanticDecodeWorkers = workers;
-        } else if (word == QLatin1String("--stage")) {
+        } else if (word == "--stage") {
             if (index + 1 >= arguments.size()) {
-                failWithCode(2, QStringLiteral("refresh --stage needs a value"));
+                failWithCode(2, "refresh --stage needs a value");
             }
             options.stage = parseStage(arguments.at(++index));
-        } else if (word == QLatin1String("--power")) {
+        } else if (word == "--power") {
             if (index + 1 >= arguments.size()) {
-                failWithCode(2, QStringLiteral("refresh --power needs a value"));
+                failWithCode(2, "refresh --power needs a value");
             }
             options.power = parsePower(arguments.at(++index));
-        } else if (word == QLatin1String("--json")) {
+        } else if (word == "--json") {
             options.json = true;
-        } else if (word == QLatin1String("--progress=jsonl")) {
+        } else if (word == "--progress=jsonl") {
             options.progress = true;
-        } else if (word == QLatin1String("--semantic")) {
+        } else if (word == "--semantic") {
             options.semantic = true;
-        } else if (word == QLatin1String("--no-semantic")) {
+        } else if (word == "--no-semantic") {
             options.semantic = false;
-        } else if (word == QLatin1String("--verbose")) {
+        } else if (word == "--verbose") {
             options.verbose = true;
         } else {
-            failWithCode(2, QStringLiteral("unknown refresh option \"%1\"").arg(word));
+            failWithCode(2, std::format("unknown refresh option \"{}\"", word));
         }
     }
     if (options.json && options.progress) {
-        failWithCode(2, QStringLiteral("refresh accepts only one of --json and --progress=jsonl"));
+        failWithCode(2, "refresh accepts only one of --json and --progress=jsonl");
     }
     const auto generation = StoreGeneration::process(
         {toStdString(options.featuresPath), toStdString(libraryPath), toStdString(statePath)},
         StoreGeneration::DomainSelection::Unavailable);
-    if (options.featuresPath.isEmpty()) options.featuresPath = QString::fromStdString(generation.features());
-    options.libraryPath = libraryPath.isEmpty() ? generation.library() : generation.inputFile(toStdString(libraryPath));
-    options.statePath = statePath.isEmpty() ? generation.settings() : generation.inputFile(toStdString(statePath));
+    if (options.featuresPath.empty()) options.featuresPath = generation.features();
+    options.libraryPath = libraryPath.empty() ? generation.library() : generation.inputFile(toStdString(libraryPath));
+    options.statePath = statePath.empty() ? generation.settings() : generation.inputFile(toStdString(statePath));
     return options;
 }
 
-StatusOptions parseStatus(QStringList arguments, bool semanticOnlyAllowed)
+StatusOptions parseStatus(std::vector<std::string> arguments, bool semanticOnlyAllowed)
 {
     StatusOptions options;
-    QString statePath;
+    std::string statePath;
     bool featuresGiven = false;
-    for (int index = 0; index < arguments.size(); ++index) {
-        const QString word = arguments.at(index);
-        if (word == QLatin1String("--features")) {
+    for (std::size_t index = 0; index < arguments.size(); ++index) {
+        const std::string word = arguments.at(index);
+        if (word == "--features") {
             if (index + 1 >= arguments.size()) {
-                failWithCode(2, QStringLiteral("status --features needs a path"));
+                failWithCode(2, "status --features needs a path");
             }
             options.featuresPath = arguments.at(++index);
             featuresGiven = true;
-        } else if (word == QLatin1String("--json")) {
+        } else if (word == "--json") {
             options.json = true;
-        } else if (word == QLatin1String("--semantic-only") && semanticOnlyAllowed) {
+        } else if (word == "--semantic-only" && semanticOnlyAllowed) {
             options.semanticOnly = true;
-        } else if (word == QLatin1String("--state")) {
+        } else if (word == "--state") {
             if (index + 1 >= arguments.size()) {
-                failWithCode(2, QStringLiteral("status --state needs a path"));
+                failWithCode(2, "status --state needs a path");
             }
             statePath = arguments.at(++index);
-        } else if (word == QLatin1String("--provider")) {
+        } else if (word == "--provider") {
             if (index + 1 >= arguments.size()) {
-                failWithCode(2, QStringLiteral("status --provider needs a path"));
+                failWithCode(2, "status --provider needs a path");
             }
             options.providerPath = arguments.at(++index);
         } else {
-            failWithCode(2, QStringLiteral("unknown status option \"%1\"").arg(word));
+            failWithCode(2, std::format("unknown status option \"{}\"", word));
         }
     }
     if (options.semanticOnly && featuresGiven) {
-        failWithCode(2, QStringLiteral("status --semantic-only does not read a feature store; omit --features"));
+        failWithCode(2, "status --semantic-only does not read a feature store; omit --features");
     }
     // Diagnostics only read, so resolving their defaults creates no directory.
     const auto generation = StoreGeneration::process(
         {toStdString(options.featuresPath), toStdString(statePath)},
         StoreGeneration::DomainSelection::Unavailable);
-    if (options.featuresPath.isEmpty() && !options.semanticOnly) {
-        options.featuresPath = QString::fromStdString(generation.features(false));
+    if (options.featuresPath.empty() && !options.semanticOnly) {
+        options.featuresPath = generation.features(false);
     }
-    options.statePath = statePath.isEmpty() ? generation.settings(false) : generation.inputFile(toStdString(statePath));
+    options.statePath = statePath.empty() ? generation.settings(false) : generation.inputFile(toStdString(statePath));
     return options;
 }
 
@@ -4438,57 +4460,57 @@ StatusOptions parseStatus(QStringList arguments, bool semanticOnlyAllowed)
 int runFeatures(int argc, char **argv)
 {
     muzaiten::AllocatorTuning::configureProcess();
-    QStringList arguments;
+    std::vector<std::string> arguments;
     arguments.reserve(std::max(0, argc - 1));
     for (int i = 1; i < argc; ++i) {
-        arguments.push_back(QString::fromLocal8Bit(argv[i]));
+        arguments.emplace_back(argv[i]);
     }
     // Answered from the compiled-in build identity before any store, state or
     // provider path is resolved.
-    if (arguments.size() == 1 && arguments.first() == QLatin1String("--version")) {
+    if (arguments.size() == 1 && arguments.front() == "--version") {
         std::printf("muzaiten features %s\n", muzaiten::buildVersion);
         return 0;
     }
-    if (arguments.isEmpty()) {
+    if (arguments.empty()) {
         printUsage();
         return 2;
     }
 
-    const QString command = arguments.takeFirst();
+    const std::string command = takeFirst(arguments);
     try {
-        if (command == QLatin1String("refresh")) {
+        if (command == "refresh") {
             return runRefresh(parseRefresh(arguments));
         }
-        if (command == QLatin1String("pack")) {
+        if (command == "pack") {
             FeaturesPack::run(arguments);
             return 0;
         }
-        if (command == QLatin1String("status")) {
+        if (command == "status") {
             return runStatus(parseStatus(arguments, true));
         }
-        if (command == QLatin1String("doctor")) {
+        if (command == "doctor") {
             return runStatus(parseStatus(arguments, false));
         }
-        if (command == QLatin1String("indexes")) {
+        if (command == "indexes") {
             return runIndexes(parseIndexes(arguments));
         }
-        if (command == QLatin1String("model")) {
-            if (arguments.isEmpty() || arguments.takeFirst() != QLatin1String("download")) {
-                failWithCode(2, QStringLiteral("model requires the download subcommand"));
+        if (command == "model") {
+            if (arguments.empty() || takeFirst(arguments) != "download") {
+                failWithCode(2, "model requires the download subcommand");
             }
             return runModelDownload(parseProviderOptions(arguments, false));
         }
-        if (command == QLatin1String("query")) {
+        if (command == "query") {
             return runQuery(parseProviderOptions(arguments, true));
         }
-        if (command == QLatin1String("neighbors")) {
+        if (command == "neighbors") {
             return runNeighbors(parseProviderOptions(arguments, false));
         }
-        if (command == QLatin1String("--help") || command == QLatin1String("-h")) {
+        if (command == "--help" || command == "-h") {
             printUsage();
             return 0;
         }
-        failWithCode(2, QStringLiteral("unknown command \"%1\"").arg(command));
+        failWithCode(2, std::format("unknown command \"{}\"", command));
     } catch (const FeaturesPack::Error &error) {
         std::fprintf(stderr, "muzaiten features: %s\n", error.what());
         return error.code();
@@ -4496,8 +4518,8 @@ int runFeatures(int argc, char **argv)
         std::fprintf(stderr, "muzaiten features: %s\n", error.what());
         return error.code();
     } catch (const StoreGeneration::Refusal &error) {
-        const QString suffix = error.path.empty() ? QString() : QStringLiteral(" (%1)").arg(QString::fromStdString(error.path));
-        std::fprintf(stderr, "muzaiten features: %s%s\n", error.what(), qPrintable(suffix));
+        const std::string suffix = error.path.empty() ? std::string() : std::format(" ({})", error.path);
+        std::fprintf(stderr, "muzaiten features: %s%s\n", error.what(), (suffix).c_str());
         return 2;
     } catch (const std::exception &error) {
         std::fprintf(stderr, "muzaiten features: %s\n", error.what());

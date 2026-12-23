@@ -1,5 +1,6 @@
 #pragma once
 
-#include <QStringList>
+#include <string>
+#include <vector>
 
-int runIdentityCli(QStringList arguments, bool json);
+int runIdentityCli(std::vector<std::string> arguments, bool json);

@@ -9,6 +9,7 @@
 #include "native/EventLoop.h"
 #include "native/Signal.h"
 #include "native/ThreadPool.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -32,12 +33,12 @@ struct RatingChange {
     int oldUserRating0To100 = -1;
     int oldEffectiveRating0To100 = -1;
     int newRating0To100 = -1;
-    QString sourceSurface;
-    QString annotation = {};
+    std::string sourceSurface;
+    std::string annotation = {};
 };
 
 struct RatingEditAck {
-    QString error, edit, file, recording;
+    std::string error, edit, file, recording;
     int rating = -1;
     std::vector<std::string> revisions = {};
 };
@@ -57,28 +58,28 @@ public:
     std::uint64_t publicationPasses() const;
     void bindCoreOwner(muzaiten::domain::DomainCoordinator &owner);
     void startCoreRatingWorker();
-    void selectTrackForRating(QString path, std::function<void(Track, QString)> reply);
+    void selectTrackForRating(std::string path, std::function<void(Track, std::string)> reply);
     void applyIsolatedRating(const Track &track, int rating, std::function<void(RatingEditAck)> reply,
-                             QString surface = {}, std::function<bool()> stillCurrent = {},
+                             std::string surface = {}, std::function<bool()> stillCurrent = {},
                              std::optional<std::vector<std::string>> expectedHeads = {},
-                             QString expectedSubject = {}, bool immediateRead = false,
-                             quint64 editToken = 0);
-    void editPersonalAnnotation(QString subject, const QString &preference, int rating,
-        std::optional<std::vector<std::string>> expectedHeads, std::function<void(QString, QString)> reply,
+                             std::string expectedSubject = {}, bool immediateRead = false,
+                             std::uint64_t editToken = 0);
+    void editPersonalAnnotation(std::string subject, const std::string &preference, int rating,
+        std::optional<std::vector<std::string>> expectedHeads, std::function<void(std::string, std::string)> reply,
         std::optional<ExtensionTrackOwnerKey> ownerKey = std::nullopt,
         std::optional<muzaiten::QueueRevision::Fence> queueRevision = {});
-    void editPersonalAnnotation(QString subject, const QString &preference, int rating,
+    void editPersonalAnnotation(std::string subject, const std::string &preference, int rating,
         std::optional<std::vector<std::string>> expectedHeads,
-        std::function<void(QString, std::vector<std::string>, QString)> reply,
-        quint64 editToken = 0, std::optional<ExtensionTrackOwnerKey> ownerKey = std::nullopt);
-    using ObservationAnnotationReply = std::function<void(QString, muzaiten::domain::CoreResult<muzaiten::domain::CoreCommandOutcome>)>;
+        std::function<void(std::string, std::vector<std::string>, std::string)> reply,
+        std::uint64_t editToken = 0, std::optional<ExtensionTrackOwnerKey> ownerKey = std::nullopt);
+    using ObservationAnnotationReply = std::function<void(std::string, muzaiten::domain::CoreResult<muzaiten::domain::CoreCommandOutcome>)>;
     void admitAndEditPersonalAnnotation(muzaiten::domain::AdmitObservation admission,
-        const QString &preference, int rating, std::optional<ExtensionTrackOwnerKey> ownerKey,
+        const std::string &preference, int rating, std::optional<ExtensionTrackOwnerKey> ownerKey,
         std::optional<muzaiten::QueueRevision::Fence> queueRevision,
         ObservationAnnotationReply reply);
     struct PendingFlushEdit {
         Track track;
-        QString rawSubject;
+        std::string rawSubject;
         std::optional<ExtensionTrackOwnerKey> ownerKey;
         bool isPreference = false;
         bool isRelease = false;
@@ -87,20 +88,20 @@ public:
         bool waitForIdle = false;
         bool hasExpectedHeads = false;
         std::vector<std::string> expectedHeads;
-        QString preference;
+        std::string preference;
         int rating = -1;
-        QString source;
+        std::string source;
         int busyRetries = 0;
     };
     struct FailedFlushEdit {
-        QString subject;
+        std::string subject;
         bool isPreference = false;
-        QString error;
+        std::string error;
     };
     void flushEdits(std::vector<PendingFlushEdit> edits,
-                    std::vector<quint64> inFlightTokens = {},
-                    std::vector<quint64> supersededTokens = {});
-    void acknowledgeEditFailure(quint64 editToken);
+                    std::vector<std::uint64_t> inFlightTokens = {},
+                    std::vector<std::uint64_t> supersededTokens = {});
+    void acknowledgeEditFailure(std::uint64_t editToken);
     struct TrackedTokenCounts {
         std::size_t active = 0;
         std::size_t unackedFailures = 0;
@@ -112,30 +113,30 @@ public:
     bool shutdownClean() const { return m_failedFlushEdits.empty(); }
     const std::vector<FailedFlushEdit> &failedFlushEdits() const { return m_failedFlushEdits; }
     bool isolated() const { return m_isolated; }
-    using ReviewReply = std::function<void(std::vector<muzaiten::domain::RatingReviewRow>, QString)>;
+    using ReviewReply = std::function<void(std::vector<muzaiten::domain::RatingReviewRow>, std::string)>;
     void review(std::optional<std::int64_t> before, ReviewReply reply);
     using RecordingReviewReply = std::function<void(std::string, std::vector<muzaiten::domain::RatingReviewRow>,
-        std::vector<muzaiten::domain::RatingSplitChoice>, QString)>;
+        std::vector<muzaiten::domain::RatingSplitChoice>, std::string)>;
     void reviewRecording(Track track, std::string recording, std::optional<std::string> split, RecordingReviewReply reply);
-    void splitRecording(std::string link, std::function<void(std::string, QString)> reply);
-    void resolve(const muzaiten::domain::RatingReviewRow &row, bool apply, std::function<void(QString)> reply);
-    void applyTrackRating(const Track &track, int rating0To100, const QString &sourceSurface);
-    void applyAlbumRating(const QString &artist, const QString &album, int rating0To100);
-    void start(QVector<Track> tracks, RatingTagSyncRequest::Scope scope);
+    void splitRecording(std::string link, std::function<void(std::string, std::string)> reply);
+    void resolve(const muzaiten::domain::RatingReviewRow &row, bool apply, std::function<void(std::string)> reply);
+    void applyTrackRating(const Track &track, int rating0To100, const std::string &sourceSurface);
+    void applyAlbumRating(const std::string &artist, const std::string &album, int rating0To100);
+    void start(std::vector<Track> tracks, RatingTagSyncRequest::Scope scope);
     void syncCurrentTrack();
-    void syncArtist(const QString &artist);
+    void syncArtist(const std::string &artist);
     void syncAll();
     void retryPending();
     void schedulePending();
     void setLocalSource(bool local);
     void shutdown();
-    muzaiten::native::Signal<QString, int, bool> ratingChanged;
+    muzaiten::native::Signal<std::string, int, bool> ratingChanged;
     muzaiten::native::Signal<RatingChange> ratingEvent;
     muzaiten::native::Signal<> albumRatingChanged;
     muzaiten::native::Signal<int, int> progress;
-    muzaiten::native::Signal<RatingTagSyncSummary, QString> finished;
+    muzaiten::native::Signal<RatingTagSyncSummary, std::string> finished;
     muzaiten::native::Signal<> queueChanged;
-    muzaiten::native::Signal<QString, int> notice;
+    muzaiten::native::Signal<std::string, int> notice;
     muzaiten::native::Signal<bool> stopped;
 
 private:
@@ -145,23 +146,23 @@ private:
     void submitPreparedRating(std::shared_ptr<LocalRatingAttempt> attempt,
                               std::shared_ptr<PreparedRating> prepared,
                               bool retried, bool *syncBusy, bool allowDuringShutdown);
-    void recordFlushFailure(const QString &subject, bool isPreference, const QString &error);
-    void eraseUnackedFailure(quint64 editToken);
-    void recordTrackedEditOutcome(quint64 editToken, const QString &subject, bool isPreference,
-                                  const QString &error, bool allowDuringShutdown);
+    void recordFlushFailure(const std::string &subject, bool isPreference, const std::string &error);
+    void eraseUnackedFailure(std::uint64_t editToken);
+    void recordTrackedEditOutcome(std::uint64_t editToken, const std::string &subject, bool isPreference,
+                                  const std::string &error, bool allowDuringShutdown);
     bool legacySyncAvailable();
     void applyIsolatedRatingInternal(const Track &track, int rating, std::function<void(RatingEditAck)> reply,
-                                     QString surface, std::optional<std::vector<std::string>> expectedHeads,
-                                     QString expectedSubject, bool immediateRead, bool allowDuringShutdown,
-                                     bool *busyOut = nullptr, quint64 editToken = 0);
-    void editPersonalAnnotationInternal(QString subject, const QString &preference, int rating,
+                                     std::string surface, std::optional<std::vector<std::string>> expectedHeads,
+                                     std::string expectedSubject, bool immediateRead, bool allowDuringShutdown,
+                                     bool *busyOut = nullptr, std::uint64_t editToken = 0);
+    void editPersonalAnnotationInternal(std::string subject, const std::string &preference, int rating,
                                         std::optional<std::vector<std::string>> expectedHeads,
-                                        std::function<void(QString, std::vector<std::string>, QString)> reply,
+                                        std::function<void(std::string, std::vector<std::string>, std::string)> reply,
                                         bool allowDuringShutdown, bool *busyOut = nullptr,
-                                        quint64 editToken = 0,
+                                        std::uint64_t editToken = 0,
                                         std::optional<ExtensionTrackOwnerKey> ownerKey = std::nullopt,
                                         std::optional<muzaiten::QueueRevision::Fence> queueRevision = {});
-    void projectPersonalRating(const QString &subject, int rating, const std::optional<ExtensionTrackOwnerKey> &ownerKey);
+    void projectPersonalRating(const std::string &subject, int rating, const std::optional<ExtensionTrackOwnerKey> &ownerKey);
     void pumpFlushQueue();
     void maybeEmitStopped();
     bool hasCoreOwner() const noexcept { return m_coreOwner != nullptr && m_coreOwnerAlive.alive(); }
@@ -181,13 +182,13 @@ private:
     std::vector<FailedFlushEdit> m_failedFlushEdits;
     struct UnackedEditFailure {
         FailedFlushEdit edit;
-        std::list<quint64>::iterator orderIt;
+        std::list<std::uint64_t>::iterator orderIt;
     };
-    std::map<quint64, UnackedEditFailure> m_unackedEditFailures;
-    std::list<quint64> m_unackedFailureOrder;
-    std::set<quint64> m_activeTrackedTokens;
-    std::set<quint64> m_shutdownWatchedTokens;
-    std::set<quint64> m_supersededTokens;
+    std::map<std::uint64_t, UnackedEditFailure> m_unackedEditFailures;
+    std::list<std::uint64_t> m_unackedFailureOrder;
+    std::set<std::uint64_t> m_activeTrackedTokens;
+    std::set<std::uint64_t> m_shutdownWatchedTokens;
+    std::set<std::uint64_t> m_supersededTokens;
     bool m_flushRetryScheduled = false;
     bool m_stoppedEmitted = false;
     std::jthread m_thread;

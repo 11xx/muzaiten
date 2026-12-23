@@ -17,6 +17,7 @@
 #include "runtime/OutputController.h"
 #include "runtime/RuntimeHost.h"
 #include "../AudioDeviceFixtures.h"
+#include "../TestJsonQt.h"
 
 #include <QCoreApplication>
 #include <QElapsedTimer>
@@ -266,19 +267,19 @@ private slots:
             m_backend = new ContractFakeBackend();
             return m_backend;
         });
-        m_client = std::make_unique<CoreClient>(*m_host, QStringLiteral("desktop-inline"));
+        m_client = std::make_unique<CoreClient>(*m_host, "desktop-inline");
 
         QString startupErr;
         QEventLoop startLoop;
         auto failConn = m_host->startupFailed.connectScoped(
                 [&startupErr, &startLoop](const StartupStorage::Report &r) {
-                    startupErr = r.summary();
+                    startupErr = QString::fromStdString(r.summary());
                     startLoop.quit();
                 });
         auto readyConn = m_client->ready.connectScoped([&startLoop] { startLoop.quit(); });
 
         m_host->setClock(m_clock.monotonicProvider());
-        m_host->setStoreGeneration(QStringLiteral("gen-ipc-1"));
+        m_host->setStoreGeneration("gen-ipc-1");
         m_host->start(StoreGeneration::select());
         if (!m_client->isReady() && startupErr.isEmpty()) {
             QTimer::singleShot(10000, &startLoop, &QEventLoop::quit);
@@ -320,7 +321,7 @@ private slots:
     {
         m_clock.setNowMs(50000);
         m_clock.setWallMs(1750000000000LL);
-        m_host->setStoreGeneration(QStringLiteral("gen-ipc-1"));
+        m_host->setStoreGeneration("gen-ipc-1");
         m_host->setDedupPolicy(5000, 64);
         core().setIpcDedupBounds(128, 2 * 1024 * 1024);
         m_host->bumpIncarnation();
@@ -1011,7 +1012,7 @@ private slots:
         {
             QTemporaryDir ctlDir;
             QVERIFY(ctlDir.isValid());
-            DesktopControl desktopCtl(ctlDir.path(), gen);
+            DesktopControl desktopCtl(ctlDir.path().toStdString(), gen.toStdString());
             QVERIFY(desktopCtl.listen());
             const QString ctlSock = QString::fromStdString(IpcSocket::controlPath(ctlDir.path().toStdString()));
 
@@ -1598,10 +1599,10 @@ private slots:
         // 2. DesktopControl deferring callers (`navigate` wait=true and `quit` wait=true) execute zero side effects on refusal.
         QTemporaryDir ctlDir;
         QVERIFY(ctlDir.isValid());
-        DesktopControl desktopCtl(ctlDir.path(), QStringLiteral("gen-ipc-1"));
+        DesktopControl desktopCtl(ctlDir.path().toStdString(), "gen-ipc-1");
         int navigateCalls = 0;
         int shutdownCalls = 0;
-        desktopCtl.navigate = [&](const QString &) {
+        desktopCtl.navigate = [&](const std::string &) {
             ++navigateCalls;
             return false;
         };

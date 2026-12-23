@@ -731,7 +731,7 @@ void RebootFsIdentityTest::checkpointStageOwnershipAndLegacyCutSurviveAnonymousD
             m.close();
             QCOMPARE(::chmod(QFile::encodeName(shiftedMarker).constData(), 0600), 0);
         }
-        LegacySource::inspectForStartup(LegacySource::Store::Library, libPath, scratchDir, true);
+        LegacySource::inspectForStartup(LegacySource::Store::Library, libPath.toStdString(), scratchDir.toStdString(), true);
         QVERIFY(!QFileInfo::exists(cutDir));
 
         // Foreign non-anonymous v1 marker -> inspectForStartup must refuse and keep the directory intact.
@@ -749,7 +749,7 @@ void RebootFsIdentityTest::checkpointStageOwnershipAndLegacyCutSurviveAnonymousD
         }
         bool refused = false;
         try {
-            LegacySource::inspectForStartup(LegacySource::Store::Library, libPath, scratchDir, true);
+            LegacySource::inspectForStartup(LegacySource::Store::Library, libPath.toStdString(), scratchDir.toStdString(), true);
         } catch (const StartupStorage::Failure &) {
             refused = true;
         }

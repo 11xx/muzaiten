@@ -1,10 +1,12 @@
 #include "extensions/ExtensionAuth.h"
-#include "runtime/JsonQt.h"
-#include "native/EventLoop.h"
-#include "native/Url.h"
 #include "extensions/ExtensionSecrets.h"
 #include "native/Crypto.h"
+#include "native/EventLoop.h"
+#include "native/Json.h"
 #include "native/Sockets.h"
+#include "native/Url.h"
+#include "native/Utf8.h"
+
 #include <sodium.h>
 
 #include <algorithm>
@@ -23,31 +25,31 @@ namespace {
 constexpr int maxInteractionMs = 120000;
 constexpr int maxFlowMs = 300000;
 constexpr int maxTickets = 16;
-constexpr qsizetype maxHttpBytes = 8192;
+constexpr std::size_t maxHttpBytes = 8192;
 
-QString token() { return QString::fromStdString(muzaiten::native::randomHex(16)); }
+std::string token() { return muzaiten::native::randomHex(16); }
 
-void wipeQBytes(QByteArray &bytes)
+void wipeString(std::string &bytes)
 {
-    if (!bytes.isEmpty() && bytes.isDetached()) {
-        sodium_memzero(bytes.data(), static_cast<std::size_t>(bytes.size()));
+    if (!bytes.empty()) {
+        sodium_memzero(bytes.data(), bytes.size());
     }
-    bytes = QByteArray();
+    bytes.clear();
 }
 
-bool isValidLoopbackPath(QStringView path) noexcept
+bool isValidLoopbackPath(std::string_view path) noexcept
 {
-    if (path.size() < 2 || path[0] != u'/') return false;
+    if (path.size() < 2 || path[0] != '/') return false;
     bool prevSlash = true;
-    for (qsizetype i = 1; i < path.size(); ++i) {
-        const char16_t u = path[i].unicode();
-        if (u == u'/') {
+    for (std::size_t i = 1; i < path.size(); ++i) {
+        const char c = path[i];
+        if (c == '/') {
             if (prevSlash) return false;
             prevSlash = true;
             continue;
         }
-        const bool ok = (u >= u'A' && u <= u'Z') || (u >= u'a' && u <= u'z')
-            || (u >= u'0' && u <= u'9') || u == u'_' || u == u'-';
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9') || c == '_' || c == '-';
         if (!ok) return false;
         prevSlash = false;
     }
@@ -62,34 +64,34 @@ int hexNibble(char c) noexcept
     return -1;
 }
 
-bool percentDecodeStrict(std::string_view input, QByteArray &out)
+bool percentDecodeStrict(std::string_view input, std::string &out)
 {
     out.clear();
-    out.reserve(static_cast<qsizetype>(input.size()));
+    out.reserve(input.size());
     for (size_t i = 0; i < input.size(); ++i) {
         if (input[i] == '%') {
             if (i + 2 >= input.size()) return false;
             const int hi = hexNibble(input[i + 1]);
             const int lo = hexNibble(input[i + 2]);
             if (hi < 0 || lo < 0) return false;
-            out.append(static_cast<char>((hi << 4) | lo));
+            out.push_back(static_cast<char>((hi << 4) | lo));
             i += 2;
         } else {
-            out.append(input[i]);
+            out.push_back(input[i]);
         }
     }
     return true;
 }
 
-bool parseCallbackQuery(QByteArrayView rawQuery, QStringList &states, QStringList &codes, QStringList &errors)
+bool parseCallbackQuery(std::string_view sv, std::vector<std::string> &states,
+                        std::vector<std::string> &codes, std::vector<std::string> &errors)
 {
-    const std::string_view sv(rawQuery.data(), static_cast<size_t>(rawQuery.size()));
     for (const char ch : sv) {
         const auto u = static_cast<unsigned char>(ch);
         if (u <= 0x20 || u >= 0x7F || ch == '#') return false;
     }
-    QByteArray keyBuf;
-    QByteArray valBuf;
+    std::string keyBuf;
+    std::string valBuf;
     size_t pos = 0;
     while (pos <= sv.size()) {
         const size_t amp = sv.find('&', pos);
@@ -99,94 +101,93 @@ bool parseCallbackQuery(QByteArrayView rawQuery, QStringList &states, QStringLis
             const std::string_view rawKey = (eq == std::string_view::npos) ? part : part.substr(0, eq);
             const std::string_view rawVal = (eq == std::string_view::npos) ? std::string_view{} : part.substr(eq + 1);
             if (!percentDecodeStrict(rawKey, keyBuf) || !percentDecodeStrict(rawVal, valBuf)) {
-                wipeQBytes(keyBuf);
-                wipeQBytes(valBuf);
+                wipeString(keyBuf);
+                wipeString(valBuf);
                 return false;
             }
-            const QString key = QString::fromUtf8(keyBuf);
-            const QString val = QString::fromUtf8(valBuf);
-            if (key == QLatin1String("state")) states.append(val);
-            else if (key == QLatin1String("code")) codes.append(val);
-            else if (key == QLatin1String("error")) errors.append(val);
+            if (keyBuf == "state") states.push_back(valBuf);
+            else if (keyBuf == "code") codes.push_back(valBuf);
+            else if (keyBuf == "error") errors.push_back(valBuf);
         }
         if (amp == std::string_view::npos) break;
         pos = amp + 1;
     }
-    wipeQBytes(keyBuf);
-    wipeQBytes(valBuf);
+    wipeString(keyBuf);
+    wipeString(valBuf);
     return true;
 }
 
-QString bounded(const muzaiten::native::Json &object, std::string_view key, qsizetype limit)
+std::string bounded(const muzaiten::native::Json &object, std::string_view key, std::size_t limit)
 {
-    const auto value = muzaiten::jsonqt::qstr(object, key);
-    if (value.isEmpty() || value.toUtf8().size() > limit) return {};
-    for (const auto ch : value)
-        if (ch.category() == QChar::Other_Control || ch.category() == QChar::Other_Format) return {};
+    const auto value = muzaiten::native::getString(object, key);
+    if (value.empty() || value.size() > limit || !muzaiten::native::isValidUtf8(value)) return {};
+    std::size_t offset = 0;
+    char32_t cp = 0;
+    while (offset < value.size()) {
+        offset += muzaiten::native::decodeUtf8(value, offset, cp);
+        if (muzaiten::native::isUnicodeControlOrFormat(cp)) return {};
+    }
     return value;
 }
 
-QString httpsUrl(const muzaiten::native::Json &params)
+std::string httpsUrl(const muzaiten::native::Json &params)
 {
-    const QString raw = bounded(params, "url", 4096);
-    const auto parsed = muzaiten::native::parseUrl(raw.toStdString());
+    const std::string raw = bounded(params, "url", 4096);
+    const auto parsed = muzaiten::native::parseUrl(raw);
     if (!parsed || parsed->scheme != "https" || parsed->host.empty()
         || parsed->authority.find('@') != std::string::npos) return {};
-    return QString::fromStdString(parsed->toString());
+    return parsed->toString();
 }
 
 std::optional<Form> parseForm(const muzaiten::native::Json &params)
 {
-    namespace jsonqt = muzaiten::jsonqt;
-    const auto kind = jsonqt::qstr(params, "kind");
-    if (kind == QStringLiteral("confirm")) return Confirm{};
-    if (kind == QStringLiteral("choose")) {
+    const auto kind = muzaiten::native::getString(params, "kind");
+    if (kind == "confirm") return Confirm{};
+    if (kind == "choose") {
         Choose choose;
-        const auto choices = jsonqt::fieldArray(params, "choices");
+        const auto choices = muzaiten::native::getArrayOrEmpty(params, "choices");
         if (choices.empty() || choices.size() > 8) return {};
         for (const auto &choice : choices) {
             Choice item{bounded(choice, "id", 64), bounded(choice, "label", 160)};
-            if (item.id.isEmpty() || item.label.isEmpty() || std::ranges::any_of(choose.options,
+            if (item.id.empty() || item.label.empty() || std::ranges::any_of(choose.options,
                     [&item](const auto &other) { return other.id == item.id; })) return {};
-            choose.options.append(std::move(item));
+            choose.options.push_back(std::move(item));
         }
         return choose;
     }
-    if (kind == QStringLiteral("open-url")) {
+    if (kind == "open-url") {
         const auto url = httpsUrl(params);
         const auto callback = bounded(params, "callback_ticket", 32);
-        if (url.isEmpty() || (jsonqt::hasField(params, "callback_ticket") && callback.isEmpty())) return {};
+        if (url.empty() || (params.is_object() && params.contains("callback_ticket") && callback.empty())) return {};
         return OpenUrl{url, callback};
     }
-    if (kind == QStringLiteral("loopback-wait")) {
+    if (kind == "loopback-wait") {
         const auto path = bounded(params, "path", 128);
         if (!isValidLoopbackPath(path)) return {};
         return Loopback{path};
     }
-    if (kind == QStringLiteral("device-code")) {
+    if (kind == "device-code") {
         const auto url = httpsUrl(params);
         const auto code = bounded(params, "code", 64);
-        if (url.isEmpty() || code.isEmpty() || !jsonqt::hasField(params, "expires_in_ms")) return {};
+        if (url.empty() || code.empty() || !params.is_object() || !params.contains("expires_in_ms")) return {};
         return DeviceCode{url, code};
     }
-    if (kind == QStringLiteral("masked-input")) {
-        const auto credential = jsonqt::qstr(params, "credential");
-        if (credential != QStringLiteral("password") && credential != QStringLiteral("token")
-            && credential != QStringLiteral("one-time-code")) return {};
+    if (kind == "masked-input") {
+        const auto credential = muzaiten::native::getString(params, "credential");
+        if (credential != "password" && credential != "token" && credential != "one-time-code") return {};
         return MaskedInput{credential};
     }
     return {};
 }
-}
+} // namespace
 
-bool ExtensionSignIn::validMaskedValue(const QString &value)
+bool ExtensionSignIn::validMaskedValue(const std::string &value)
 {
-    constexpr qsizetype byteLimit = 1024;
-    return !value.isEmpty() && value.size() <= byteLimit && value.isValidUtf16()
-        && value.toUtf8().size() <= byteLimit;
+    constexpr std::size_t byteLimit = 1024;
+    return !value.empty() && value.size() <= byteLimit && muzaiten::native::isValidUtf8(value);
 }
 
-QString Launch::claim()
+std::string Launch::claim()
 {
     auto expected = Status::Pending;
     if (m_expires.hasExpired() || !m_status.compare_exchange_strong(expected, Status::Claimed)) return {};
@@ -201,9 +202,9 @@ void Launch::revoke()
 
 class ExtensionAuth::Callback final : public std::enable_shared_from_this<ExtensionAuth::Callback> {
 public:
-    Callback(muzaiten::native::EventLoop &loop, QString path, muzaiten::native::Deadline expiry,
-             std::function<bool(QString, muzaiten::native::Json)> terminal)
-        : m_loop(loop), m_path(path.toLatin1()), m_state(token()), m_expiry(expiry), m_terminal(std::move(terminal))
+    Callback(muzaiten::native::EventLoop &loop, std::string path, muzaiten::native::Deadline expiry,
+             std::function<bool(std::string, muzaiten::native::Json)> terminal)
+        : m_loop(loop), m_path(std::move(path)), m_state(token()), m_expiry(expiry), m_terminal(std::move(terminal))
     {
     }
 
@@ -225,9 +226,8 @@ public:
 
     void describe(muzaiten::native::Json &reply) const
     {
-        reply["redirect_uri"] = muzaiten::jsonqt::jstr(
-            QStringLiteral("http://127.0.0.1:%1%2").arg(m_server.port()).arg(QString::fromLatin1(m_path)));
-        reply["state"] = muzaiten::jsonqt::jstr(m_state);
+        reply["redirect_uri"] = "http://127.0.0.1:" + std::to_string(m_server.port()) + m_path;
+        reply["state"] = m_state;
     }
 
     void stop()
@@ -249,7 +249,7 @@ public:
 private:
     struct Conn final {
         int fd = -1;
-        QByteArray buffer;
+        std::string buffer;
         muzaiten::native::NativeTimer timeoutTimer;
 
         Conn(int socketFd, muzaiten::native::EventLoop &loop)
@@ -261,7 +261,7 @@ private:
         ~Conn()
         {
             timeoutTimer.stop();
-            wipeQBytes(buffer);
+            wipeString(buffer);
             if (fd >= 0) {
                 ::close(fd);
                 fd = -1;
@@ -280,7 +280,7 @@ private:
             ::close(conn->fd);
             conn->fd = -1;
         }
-        wipeQBytes(conn->buffer);
+        wipeString(conn->buffer);
     }
 
     void acceptPending()
@@ -350,7 +350,7 @@ private:
             ::close(conn->fd);
             conn->fd = -1;
         }
-        wipeQBytes(conn->buffer);
+        wipeString(conn->buffer);
     }
 
     void read(const std::shared_ptr<Conn> &conn)
@@ -361,10 +361,10 @@ private:
         bool peerClosed = false;
         while (conn->buffer.size() < maxHttpBytes) {
             char chunk[2048];
-            const size_t space = static_cast<size_t>(maxHttpBytes - conn->buffer.size());
+            const size_t space = maxHttpBytes - conn->buffer.size();
             const ssize_t n = ::recv(conn->fd, chunk, std::min(sizeof(chunk), space), 0);
             if (n > 0) {
-                conn->buffer.append(chunk, static_cast<qsizetype>(n));
+                conn->buffer.append(chunk, static_cast<size_t>(n));
                 continue;
             }
             if (n == 0) {
@@ -382,8 +382,8 @@ private:
             return;
         }
 
-        const auto end = conn->buffer.indexOf("\r\n\r\n");
-        if (end < 0 && conn->buffer.size() < maxHttpBytes) {
+        const auto end = conn->buffer.find("\r\n\r\n");
+        if (end == std::string::npos && conn->buffer.size() < maxHttpBytes) {
             if (peerClosed) {
                 m_conns.erase(conn);
                 replyAndClose(conn, false);
@@ -391,38 +391,40 @@ private:
             return;
         }
 
-        QByteArray bytes = std::exchange(conn->buffer, {});
-        const auto startLine = bytes.left(bytes.indexOf("\r\n")).split(' ');
-        if (!armed() || m_expiry.hasExpired() || end < 0 || end + 4 != bytes.size() || startLine.size() != 3 || startLine[0] != "GET"
+        std::string bytes = std::exchange(conn->buffer, {});
+        const auto crlf = bytes.find("\r\n");
+        const std::string_view firstLine = crlf == std::string::npos
+            ? std::string_view(bytes)
+            : std::string_view(bytes).substr(0, crlf);
+        const auto startLine = muzaiten::native::split(firstLine, ' ', true);
+        if (!armed() || m_expiry.hasExpired() || end == std::string::npos || end + 4 != bytes.size()
+            || startLine.size() != 3 || startLine[0] != "GET"
             || (startLine[2] != "HTTP/1.1" && startLine[2] != "HTTP/1.0")) {
-            wipeQBytes(bytes);
+            wipeString(bytes);
             m_conns.erase(conn);
             replyAndClose(conn, false);
             return;
         }
-        const auto target = startLine[1];
-        QStringList states, codes, errors;
-        if (target.indexOf('?') != m_path.size() || !target.startsWith(m_path) || target.contains('#')
-            || !parseCallbackQuery(QByteArrayView(target).sliced(m_path.size() + 1), states, codes, errors)) {
-            wipeQBytes(bytes);
+        const std::string_view target = startLine[1];
+        std::vector<std::string> states, codes, errors;
+        if (target.find('?') != m_path.size() || !target.starts_with(m_path)
+            || target.find('#') != std::string_view::npos
+            || !parseCallbackQuery(target.substr(m_path.size() + 1), states, codes, errors)) {
+            wipeString(bytes);
             m_conns.erase(conn);
             replyAndClose(conn, false);
             return;
         }
-        const bool denied = codes.isEmpty() && errors.size() == 1 && !errors.first().isEmpty();
-        const bool succeeded = errors.isEmpty() && codes.size() == 1
-            && !bounded(muzaiten::native::Json{{"code", muzaiten::jsonqt::jstr(codes.first())}}, "code", 2048).isEmpty();
+        const bool denied = codes.empty() && errors.size() == 1 && !errors.front().empty();
+        const bool succeeded = errors.empty() && codes.size() == 1
+            && !bounded(muzaiten::native::Json{{"code", codes.front()}}, "code", 2048).empty();
         bool stateMatches = false;
         if (states.size() == 1) {
-            QByteArray gotState = states.first().toUtf8();
-            QByteArray expectedState = m_state.toUtf8();
-            stateMatches = gotState.size() == expectedState.size() && !expectedState.isEmpty()
-                && sodium_memcmp(gotState.constData(), expectedState.constData(),
-                                 static_cast<size_t>(expectedState.size())) == 0;
-            wipeQBytes(gotState);
-            wipeQBytes(expectedState);
+            stateMatches = states.front().size() == m_state.size() && !m_state.empty()
+                && sodium_memcmp(states.front().data(), m_state.data(), m_state.size()) == 0;
+            wipeString(states.front());
         }
-        wipeQBytes(bytes);
+        wipeString(bytes);
         if (!stateMatches || (!denied && !succeeded)) {
             m_conns.erase(conn);
             replyAndClose(conn, false);
@@ -430,8 +432,8 @@ private:
         }
         // Completing the ticket closes the listener and its other sockets.
         m_conns.erase(conn);
-        const bool accepted = m_terminal(denied ? QStringLiteral("denied") : QStringLiteral("callback"),
-            succeeded ? muzaiten::native::Json{{"code", muzaiten::jsonqt::jstr(codes.first())}} : muzaiten::native::Json::object());
+        const bool accepted = m_terminal(denied ? "denied" : "callback",
+            succeeded ? muzaiten::native::Json{{"code", codes.front()}} : muzaiten::native::Json::object());
         replyAndClose(conn, accepted);
     }
 
@@ -439,11 +441,11 @@ private:
     muzaiten::native::AliveGuard m_alive;
     muzaiten::native::LoopbackTcpServer m_server;
     std::unordered_set<std::shared_ptr<Conn>> m_conns;
-    const QByteArray m_path;
-    const QString m_state;
+    const std::string m_path;
+    const std::string m_state;
     const muzaiten::native::Deadline m_expiry;
     std::shared_ptr<Launch> m_launch;
-    std::function<bool(QString, muzaiten::native::Json)> m_terminal;
+    std::function<bool(std::string, muzaiten::native::Json)> m_terminal;
     bool m_armed = false;
 };
 
@@ -459,8 +461,8 @@ struct ExtensionAuth::Ticket {
     }
 };
 
-ExtensionAuth::ExtensionAuth(ExtensionProcess &process, ExtensionConnectionRef connection, QString name,
-                             QString owner, Async::RequestId beginRequest, std::function<void()> changed,
+ExtensionAuth::ExtensionAuth(ExtensionProcess &process, ExtensionConnectionRef connection, std::string name,
+                             std::string owner, Async::RequestId beginRequest, std::function<void()> changed,
                              muzaiten::native::EventLoop *loop)
     : m_loop(loop != nullptr ? loop : &muzaiten::native::EventLoop::requireCurrent()),
       m_process(&process), m_processAlive(process.aliveToken()), m_connection(std::move(connection)),
@@ -482,11 +484,11 @@ bool ExtensionAuth::live() const { return m_process != nullptr && m_processAlive
 void ExtensionAuth::begin()
 {
     auto params = m_connection.toJson();
-    params["flow"] = muzaiten::jsonqt::jstr(m_flow);
-    m_process->request(m_beginRequest, QStringLiteral("auth.begin"), std::move(params), 8000, [this, alive = m_alive.token()](auto result) {
+    params["flow"] = m_flow;
+    m_process->request(m_beginRequest, "auth.begin", std::move(params), 8000, [this, alive = m_alive.token()](auto result) {
         if (!alive.alive() || !active()) return;
-        if (!result.ok() || m_firstTicket.isEmpty()
-            || muzaiten::jsonqt::qstr(*result.value, "ticket") != m_firstTicket) {
+        if (!result.ok() || m_firstTicket.empty()
+            || muzaiten::native::getString(*result.value, "ticket") != m_firstTicket) {
             end(!live() ? State::Invalidated
                 : m_nativeUnavailable ? State::Unavailable : State::Failed);
             return;
@@ -510,9 +512,9 @@ View ExtensionAuth::view() const
     if (auto *ticket = visible(); active() && m_beginAccepted && ticket && !ticket->launch) {
         result.prompt = ticket->prompt;
         if (ticket->callback) result.prompt->waiting = ticket->callback->armed();
-        const auto destinationOnly = [](QString &url) {
-            if (const auto parsed = muzaiten::native::parseUrl(url.toStdString())) {
-                url = QString::fromStdString(parsed->origin());
+        const auto destinationOnly = [](std::string &url) {
+            if (const auto parsed = muzaiten::native::parseUrl(url)) {
+                url = parsed->origin();
             }
         };
         if (auto *browser = std::get_if<OpenUrl>(&result.prompt->form)) destinationOnly(browser->url);
@@ -524,57 +526,56 @@ View ExtensionAuth::view() const
 void ExtensionAuth::request(const muzaiten::native::Json &params, const std::shared_ptr<ExtensionProcess::Incoming> &incoming,
                             IncomingReply reply)
 {
-    namespace jsonqt = muzaiten::jsonqt;
     using muzaiten::native::Json;
     if (!active() || ExtensionConnectionRef::read(params) != m_connection
-        || jsonqt::qstr(params, "flow") != m_flow || m_deadline.hasExpired()) {
-        reply(Json::object(), QStringLiteral("stale_interaction"));
+        || muzaiten::native::getString(params, "flow") != m_flow || m_deadline.hasExpired()) {
+        reply(Json::object(), "stale_interaction");
         return;
     }
     const auto purpose = bounded(params, "purpose", 512);
     auto form = parseForm(params);
-    qint64 lifetime = maxInteractionMs;
-    if (!form || purpose.isEmpty() || (jsonqt::hasField(params, "expires_in_ms")
-        && (!extensionPositiveInteger(jsonqt::fieldValue(params, "expires_in_ms"), lifetime)
+    std::int64_t lifetime = maxInteractionMs;
+    if (!form || purpose.empty() || (params.is_object() && params.contains("expires_in_ms")
+        && (!extensionPositiveInteger(muzaiten::native::getValue(params, "expires_in_ms"), lifetime)
             || lifetime > maxInteractionMs))) {
-        reply(Json::object(), QStringLiteral("invalid_interaction"));
+        reply(Json::object(), "invalid_interaction");
         return;
     }
     const auto *open = std::get_if<OpenUrl>(&*form);
-    const bool paired = open && !open->callbackTicket.isEmpty();
+    const bool paired = open && !open->callbackTicket.empty();
     if (paired && (!m_loopback || open->callbackTicket != m_loopback->prompt.ticket
         || m_loopback->expiry.hasExpired())) {
-        reply(Json::object(), QStringLiteral("stale_interaction"));
+        reply(Json::object(), "stale_interaction");
         return;
     }
     if (m_issued >= maxTickets || m_foreground || (m_loopback && !paired)
-        || (!m_firstTicket.isEmpty() && !paired && (!m_continue || m_answers != 0))) {
-        reply(Json::object(), QStringLiteral("interaction_busy"));
+        || (!m_firstTicket.empty() && !paired && (!m_continue || m_answers != 0))) {
+        reply(Json::object(), "interaction_busy");
         return;
     }
     const auto id = token();
-    const auto interval = std::min(lifetime, static_cast<qint64>(m_deadline.remainingTimeMs()));
-    if (interval <= 0 || !incoming->active()) { reply(Json::object(), QStringLiteral("timeout")); return; }
+    const auto interval = std::min(lifetime, static_cast<std::int64_t>(m_deadline.remainingTimeMs()));
+    if (interval <= 0 || !incoming->active()) { reply(Json::object(), "timeout"); return; }
     auto ticket = std::make_unique<Ticket>();
     ticket->prompt = {id, purpose, std::move(*form), false};
     ticket->expiry = muzaiten::native::Deadline(interval);
-    Json details{{"ticket", jsonqt::jstr(id)}, {"expires_in_ms", interval}};
+    Json details{{"ticket", id}, {"expires_in_ms", interval}};
     if (const auto *loop = std::get_if<Loopback>(&ticket->prompt.form)) {
         auto callback = std::make_shared<Callback>(*m_loop, loop->path, ticket->expiry,
-                                                   [this, alive = m_alive.token(), id](QString outcome, Json answer) {
+                                                   [this, alive = m_alive.token(), id](std::string outcome, Json answer) {
             return alive.alive() && complete(id, outcome, std::move(answer));
         });
         ticket->callback = callback;
         if (!callback->listen()) {
             m_nativeUnavailable = true;
-            reply(Json::object(), QStringLiteral("interaction_unavailable"));
+            reply(Json::object(), "interaction_unavailable");
             return;
         }
         callback->describe(details);
     }
-    if (!incoming->active()) { reply(Json::object(), QStringLiteral("timeout")); return; }
+    if (!incoming->active()) { reply(Json::object(), "timeout"); return; }
     m_nativeUnavailable = false;
-    if (m_firstTicket.isEmpty()) m_firstTicket = id;
+    if (m_firstTicket.empty()) m_firstTicket = id;
     if (!paired) m_continue = false;
     ++m_issued;
     if (ticket->callback) m_loopback = std::move(ticket);
@@ -586,43 +587,43 @@ void ExtensionAuth::request(const muzaiten::native::Json &params, const std::sha
     });
 }
 
-void ExtensionAuth::answer(const QString &id, const QString &value)
+void ExtensionAuth::answer(const std::string &id, const std::string &value)
 {
     auto *ticket = visible();
     if (!active() || !m_beginAccepted || !live() || !ticket || ticket->prompt.ticket != id
         || ticket->launch) return;
     if (ticket->expiry.hasExpired() || m_deadline.hasExpired()) { checkDeadline(); return; }
     const auto &form = ticket->prompt.form;
-    if (std::holds_alternative<Confirm>(form) && value.isEmpty()) {
-        complete(id, QStringLiteral("confirmed"));
+    if (std::holds_alternative<Confirm>(form) && value.empty()) {
+        complete(id, "confirmed");
     } else if (const auto *choice = std::get_if<Choose>(&form)) {
         if (std::ranges::any_of(choice->options, [&value](const auto &option) { return option.id == value; }))
-            complete(id, QStringLiteral("chosen"), muzaiten::native::Json{{"id", muzaiten::jsonqt::jstr(value)}});
+            complete(id, "chosen", muzaiten::native::Json{{"id", value}});
     } else if (std::holds_alternative<MaskedInput>(form)) {
         if (validMaskedValue(value))
-            complete(id, QStringLiteral("submitted"), muzaiten::native::Json{{"value", muzaiten::jsonqt::jstr(value)}});
-    } else if (ticket->callback && value.isEmpty()) {
+            complete(id, "submitted", muzaiten::native::Json{{"value", value}});
+    } else if (ticket->callback && value.empty()) {
         ticket->callback->arm();
         m_changed();
     }
 }
 
-std::shared_ptr<Launch> ExtensionAuth::prepareLaunch(const QString &id)
+std::shared_ptr<Launch> ExtensionAuth::prepareLaunch(const std::string &id)
 {
     auto *ticket = visible();
     if (!active() || !m_beginAccepted || !live() || !ticket || ticket->prompt.ticket != id
         || ticket->launch || ticket->expiry.hasExpired() || m_deadline.hasExpired()) return {};
-    QString url;
+    std::string url;
     if (const auto *open = std::get_if<OpenUrl>(&ticket->prompt.form)) {
         url = open->url;
-        if (!open->callbackTicket.isEmpty()) {
+        if (!open->callbackTicket.empty()) {
             if (!m_loopback || m_loopback->expiry.hasExpired()
                 || m_loopback->prompt.ticket != open->callbackTicket) return {};
         }
     } else if (const auto *device = std::get_if<DeviceCode>(&ticket->prompt.form)) {
         url = device->url;
     }
-    if (url.isEmpty()) return {};
+    if (url.empty()) return {};
     auto expiry = ticket->expiry;
     if (m_loopback && m_loopback->expiry < expiry) expiry = m_loopback->expiry;
     ticket->launch = std::make_shared<Launch>(url, expiry);
@@ -630,7 +631,7 @@ std::shared_ptr<Launch> ExtensionAuth::prepareLaunch(const QString &id)
     return ticket->launch;
 }
 
-void ExtensionAuth::launched(const QString &id, bool opened)
+void ExtensionAuth::launched(const std::string &id, bool opened)
 {
     if (!active() || !m_foreground || m_foreground->prompt.ticket != id || !m_foreground->launch) return;
     opened = opened && m_foreground->launch->claimed();
@@ -638,7 +639,7 @@ void ExtensionAuth::launched(const QString &id, bool opened)
         if (opened) m_loopback->callback->arm();
         m_loopback->callback->setLaunch({});
     }
-    if (opened) complete(id, QStringLiteral("opened"));
+    if (opened) complete(id, "opened");
     else end(State::Unavailable);
 }
 
@@ -648,34 +649,33 @@ void ExtensionAuth::checkDeadline()
     if (!live()) { end(State::Invalidated, false); return; }
     if (m_deadline.hasExpired()) { end(State::TimedOut); return; }
     if (!m_beginAccepted && visible() && visible()->expiry.hasExpired()) { end(State::TimedOut); return; }
-    if (m_loopback && m_loopback->expiry.hasExpired()) complete(m_loopback->prompt.ticket, QStringLiteral("timed_out"));
-    if (m_foreground && m_foreground->expiry.hasExpired()) complete(m_foreground->prompt.ticket, QStringLiteral("timed_out"));
+    if (m_loopback && m_loopback->expiry.hasExpired()) complete(m_loopback->prompt.ticket, "timed_out");
+    if (m_foreground && m_foreground->expiry.hasExpired()) complete(m_foreground->prompt.ticket, "timed_out");
     if (!active()) return;
     auto remaining = m_deadline.remainingTimeMs();
     if (m_loopback) remaining = std::min(remaining, m_loopback->expiry.remainingTimeMs());
     if (m_foreground) remaining = std::min(remaining, m_foreground->expiry.remainingTimeMs());
-    m_timer.start(static_cast<int>(std::max<qint64>(1, remaining)));
+    m_timer.start(static_cast<int>(std::max<std::int64_t>(1, remaining)));
 }
 
-void ExtensionAuth::sendAnswer(const QString &id, const QString &outcome, const muzaiten::native::Json &answer,
+void ExtensionAuth::sendAnswer(const std::string &id, const std::string &outcome, const muzaiten::native::Json &answer,
                                ExtensionProcess::Reply done)
 {
-    namespace jsonqt = muzaiten::jsonqt;
     auto params = m_connection.toJson();
-    params["flow"] = jsonqt::jstr(m_flow);
-    params["ticket"] = jsonqt::jstr(id);
-    params["outcome"] = jsonqt::jstr(outcome);
+    params["flow"] = m_flow;
+    params["ticket"] = id;
+    params["outcome"] = outcome;
     if (answer.is_object() && !answer.empty()) params["answer"] = answer;
-    m_process->request(0, QStringLiteral("auth.answer"), std::move(params), 8000, std::move(done));
+    m_process->request(0, "auth.answer", std::move(params), 8000, std::move(done));
 }
 
-bool ExtensionAuth::complete(const QString &id, const QString &outcome, muzaiten::native::Json answer)
+bool ExtensionAuth::complete(const std::string &id, const std::string &outcome, muzaiten::native::Json answer)
 {
     if (!active() || !live()) return false;
     const auto ticketId = id;
     auto &slot = m_loopback && m_loopback->prompt.ticket == ticketId ? m_loopback : m_foreground;
     if (!slot || slot->prompt.ticket != ticketId) return false;
-    if (slot->expiry.hasExpired() || m_deadline.hasExpired() || outcome == QStringLiteral("timed_out")) {
+    if (slot->expiry.hasExpired() || m_deadline.hasExpired() || outcome == "timed_out") {
         end(State::TimedOut);
         return false;
     }
@@ -685,12 +685,12 @@ bool ExtensionAuth::complete(const QString &id, const QString &outcome, muzaiten
         if (!alive.alive() || !active()) return;
         --m_answers;
         if (!result.ok()
-            || !muzaiten::jsonqt::boolField(*result.value, "accepted", false)
-            || muzaiten::jsonqt::qstr(*result.value, "ticket") != ticketId) {
+            || !muzaiten::native::getBool(*result.value, "accepted", false)
+            || muzaiten::native::getString(*result.value, "ticket") != ticketId) {
             end(live() ? State::Failed : State::Invalidated);
             return;
         }
-        m_continue = muzaiten::jsonqt::boolField(*result.value, "continue", false);
+        m_continue = muzaiten::native::getBool(*result.value, "continue", false);
         settle();
     });
     if (active()) m_changed();
@@ -709,15 +709,15 @@ void ExtensionAuth::end(State state, bool deliver)
     if (!active()) return;
     m_state = state;
     m_timer.stop();
-    const auto first = m_foreground ? m_foreground->prompt.ticket : QString();
-    const auto callback = m_loopback ? m_loopback->prompt.ticket : QString();
+    const auto first = m_foreground ? m_foreground->prompt.ticket : std::string();
+    const auto callback = m_loopback ? m_loopback->prompt.ticket : std::string();
     m_foreground.reset();
     m_loopback.reset();
     if (deliver && live()) {
-        const auto outcome = state == State::TimedOut ? QStringLiteral("timed_out")
-            : state == State::Cancelled ? QStringLiteral("cancelled") : QStringLiteral("interaction_unavailable");
-        if (!first.isEmpty()) sendAnswer(first, outcome, muzaiten::native::Json::object());
-        if (!callback.isEmpty() && live()) sendAnswer(callback, outcome, muzaiten::native::Json::object());
+        const std::string outcome = state == State::TimedOut ? "timed_out"
+            : state == State::Cancelled ? "cancelled" : "interaction_unavailable";
+        if (!first.empty()) sendAnswer(first, outcome, muzaiten::native::Json::object());
+        if (!callback.empty() && live()) sendAnswer(callback, outcome, muzaiten::native::Json::object());
         if (!m_beginAccepted && live()) m_process->cancel(m_beginRequest);
     }
     m_changed();

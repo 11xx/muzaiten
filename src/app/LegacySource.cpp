@@ -2,34 +2,40 @@
 
 #include "app/StoreGeneration.h"
 #include "core/FileIdentity.h"
-#include "runtime/JsonQt.h"
 #include "domain/LegacyPreparation.h"
 #include "domain/SqliteWalHeader.h"
 #include "ipc/IpcSocket.h"
+#include "native/BinaryStream.h"
 #include "native/Crypto.h"
 #include "native/Fs.h"
 #include "native/Json.h"
-
-#include <QSet>
-#include "native/BinaryStream.h"
 #include "native/Log.h"
+#include "native/Utf8.h"
 
 #include <sqlite3.h>
 
 #include <algorithm>
 #include <array>
+#include <cassert>
+#include <cctype>
 #include <cerrno>
+#include <charconv>
+#include <cstdlib>
 #include <dirent.h>
 #include <fcntl.h>
 #include <filesystem>
+#include <format>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #ifdef __linux__
@@ -41,52 +47,85 @@ namespace {
 
 constexpr off_t pendingByte = 0x40000000;
 constexpr off_t shmLocks = 120;
-constexpr qint64 maxCopyBytes = 16LL * 1024 * 1024 * 1024;
-constexpr qint64 freeReserve = 64LL * 1024 * 1024;
-constexpr qsizetype chunkBytes = 256 * 1024;
+constexpr std::int64_t maxCopyBytes = 16LL * 1024 * 1024 * 1024;
+constexpr std::int64_t freeReserve = 64LL * 1024 * 1024;
+constexpr std::ptrdiff_t chunkBytes = 256 * 1024;
 constexpr std::array stores{Store::Library, Store::Playlists, Store::History, Store::State};
 
-QString mainName(Store store)
+std::string replaceAll(std::string text, std::string_view from, std::string_view to)
+{
+    if (from.empty()) return text;
+    std::size_t pos = 0;
+    while ((pos = text.find(from, pos)) != std::string::npos) {
+        text.replace(pos, from.size(), to);
+        pos += to.size();
+    }
+    return text;
+}
+
+std::string simplifyWhitespace(std::string_view text)
+{
+    std::string out;
+    out.reserve(text.size());
+    bool inSpace = true;
+    for (unsigned char ch : text) {
+        if (std::isspace(ch)) {
+            if (!inSpace) {
+                out.push_back(' ');
+                inSpace = true;
+            }
+        } else {
+            out.push_back(static_cast<char>(ch));
+            inSpace = false;
+        }
+    }
+    if (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+std::string mainName(Store store)
 {
     switch (store) {
-    case Store::Library: return QStringLiteral("library.sqlite");
-    case Store::Playlists: return QStringLiteral("playlists.sqlite");
-    case Store::History: return QStringLiteral("history.sqlite");
-    case Store::State: return QStringLiteral("state.sqlite");
+    case Store::Library: return "library.sqlite";
+    case Store::Playlists: return "playlists.sqlite";
+    case Store::History: return "history.sqlite";
+    case Store::State: return "state.sqlite";
     }
-    qFatal("Unknown legacy store");
+    std::abort();
 }
 
-QString name(Store store)
+std::string name(Store store)
 {
-    return mainName(store).chopped(7);
+    std::string n = mainName(store);
+    n.resize(n.size() - 7);
+    return n;
 }
 
-QString pathIn(const QString &dir, const QString &file)
+std::string pathIn(const std::string &dir, const std::string &file)
 {
-    if (dir.isEmpty()) return file;
-    if (file.isEmpty()) return dir;
-    if (file.startsWith(QLatin1Char('/'))) return file;
-    return dir.endsWith(QLatin1Char('/')) ? (dir + file) : (dir + QLatin1Char('/') + file);
+    if (dir.empty()) return file;
+    if (file.empty()) return dir;
+    if (file.starts_with('/')) return file;
+    return dir.ends_with('/') ? (dir + file) : (dir + '/' + file);
 }
 
-QString sourcePath(const StoreGeneration &profile, Store store)
+std::string sourcePath(const StoreGeneration &profile, Store store)
 {
     switch (store) {
-    case Store::Library: return QString::fromStdString(profile.library(false).path());
-    case Store::Playlists: return QString::fromStdString(profile.playlists(false).path());
-    case Store::History: return QString::fromStdString(profile.history(false).path());
-    case Store::State: return QString::fromStdString(profile.settings(false).path());
+    case Store::Library: return profile.library(false).path();
+    case Store::Playlists: return profile.playlists(false).path();
+    case Store::History: return profile.history(false).path();
+    case Store::State: return profile.settings(false).path();
     }
-    qFatal("Unknown legacy store");
+    std::abort();
 }
 
-[[noreturn]] void refuse(const QString &store, const QString &path, const QString &reason)
+[[noreturn]] void refuse(const std::string &store, const std::string &path, const std::string &reason)
 {
-    throw StartupStorage::Failure({{{store, path, reason, true}}, QStringLiteral("legacy-source")});
+    throw StartupStorage::Failure({{{store, path, reason, true}}, "legacy-source"});
 }
 
-[[noreturn]] void refuse(Store store, const QString &path, const QString &reason)
+[[noreturn]] void refuse(Store store, const std::string &path, const std::string &reason)
 {
     refuse(name(store), path, reason);
 }
@@ -107,40 +146,40 @@ private:
     int m_fd;
 };
 
-Fd exclusiveDirectoryLock(const QString &path)
+Fd exclusiveDirectoryLock(const std::string &path)
 {
-    const std::string encoded = path.toStdString();
+    const std::string encoded = path;
     Fd fd(::open(encoded.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     if (fd.get() < 0 || ::flock(fd.get(), LOCK_EX | LOCK_NB) != 0)
-        refuse(QStringLiteral("profile"), path, QStringLiteral("Cannot acquire the profile lease. Close Muzaiten and offline tools."));
+        refuse("profile", path, "Cannot acquire the profile lease. Close Muzaiten and offline tools.");
     return fd;
 }
 
-bool exists(const QString &path)
+bool exists(const std::string &path)
 {
     struct stat info{};
-    const std::string encoded = path.toStdString();
+    const std::string encoded = path;
     if (::lstat(encoded.c_str(), &info) == 0) return true;
     if (errno == ENOENT) return false;
-    refuse(QStringLiteral("profile"), path, QStringLiteral("Cannot inspect the source path"));
+    refuse("profile", path, "Cannot inspect the source path");
 }
 
 void checkCancel(const CaptureOptions &options)
 {
     if (options.stopped && options.stopped())
-        refuse(QStringLiteral("profile"), {}, QStringLiteral("Legacy source inspection cancelled"));
+        refuse("profile", {}, "Legacy source inspection cancelled");
 }
 
 class SourceFile {
 public:
-    SourceFile(Store store, QString path, bool lockable)
+    SourceFile(Store store, std::string path, bool lockable)
         : m_store(store), m_path(std::move(path)),
-          m_fd(::open(m_path.toUtf8().constData(),
+          m_fd(::open(m_path.data(),
               (lockable ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK))
     {
         if (m_fd.get() < 0 || ::fstat(m_fd.get(), &m_original) != 0 ||
             !S_ISREG(m_original.st_mode) || m_original.st_nlink != 1 || m_original.st_uid != ::geteuid())
-            fail(QStringLiteral("Expected a regular, user-owned source file with a single link"));
+            fail("Expected a regular, user-owned source file with a single link");
     }
 
     void lock(off_t first, off_t length) const
@@ -153,44 +192,45 @@ public:
         // Open-file-description locks conflict with SQLite's POSIX locks and
         // survive opening and closing another descriptor for the same inode.
         if (::fcntl(m_fd.get(), F_OFD_SETLK, &range) != 0)
-            fail(errno == EAGAIN || errno == EACCES ? QStringLiteral("An active SQLite connection owns the source")
-                                                  : QStringLiteral("Cannot acquire the SQLite source lock"));
+            fail(errno == EAGAIN || errno == EACCES ? "An active SQLite connection owns the source"
+                                                  : "Cannot acquire the SQLite source lock");
     }
 
-    void readAt(char *destination, qsizetype length, qint64 offset) const
+    void readAt(char *destination, std::ptrdiff_t length, std::int64_t offset) const
     {
-        for (qsizetype done = 0; done < length;) {
+        for (std::ptrdiff_t done = 0; done < length;) {
             const auto read = ::pread(m_fd.get(), destination + done, static_cast<size_t>(length - done), offset + done);
             if (read < 0 && errno == EINTR) continue;
-            if (read <= 0) fail(QStringLiteral("Cannot read the complete source file"));
+            if (read <= 0) fail("Cannot read the complete source file");
             done += read;
         }
     }
 
-    QByteArray header(qsizetype length) const
+    std::string header(std::ptrdiff_t length) const
     {
-        QByteArray bytes(length, Qt::Uninitialized);
+        std::string bytes(static_cast<std::size_t>(length), '\0');
         readAt(bytes.data(), length, 0);
         return bytes;
     }
 
-    qint64 size() const { return m_original.st_size; }
+    std::int64_t size() const { return m_original.st_size; }
     const struct stat &statInfo() const { return m_original; }
     std::uint64_t filesystemId() const { return muzaiten::fs_identity::filesystemIdForFd(m_fd.get()); }
-    QByteArray identity() const
+    std::string identity() const
     {
         struct statfs sfs{};
         if (m_fd.get() >= 0 && ::fstatfs(m_fd.get(), &sfs) == 0) {
             const auto hi = static_cast<std::uint64_t>(static_cast<std::uint32_t>(sfs.f_fsid.__val[0]));
             const auto lo = static_cast<std::uint64_t>(static_cast<std::uint32_t>(sfs.f_fsid.__val[1]));
             if (const auto fsid = (hi << 32) | lo; fsid != 0) {
-                return QByteArrayLiteral("fsid:")
-                    + QByteArray::number(qulonglong(fsid), 16).rightJustified(16, '0')
-                    + ':' + QByteArray::number(qulonglong(m_original.st_ino));
+                return std::format("fsid:{:016x}:{}",
+                    static_cast<unsigned long long>(fsid),
+                    static_cast<unsigned long long>(m_original.st_ino));
             }
         }
-        return QByteArray::number(qulonglong(m_original.st_dev)) + ':' +
-               QByteArray::number(qulonglong(m_original.st_ino));
+        return std::format("{}:{}",
+            static_cast<unsigned long long>(m_original.st_dev),
+            static_cast<unsigned long long>(m_original.st_ino));
     }
 
     void checkUnchanged() const
@@ -202,34 +242,34 @@ public:
                 info.st_ctim.tv_sec == m_original.st_ctim.tv_sec && info.st_ctim.tv_nsec == m_original.st_ctim.tv_nsec;
         };
         struct stat current{}, entry{};
-        const QByteArray encodedPath = m_path.toUtf8();
-        if (::fstat(m_fd.get(), &current) != 0 || ::lstat(encodedPath.constData(), &entry) != 0 ||
+        const std::string encodedPath = m_path;
+        if (::fstat(m_fd.get(), &current) != 0 || ::lstat(encodedPath.data(), &entry) != 0 ||
             !same(current) || !same(entry))
-            fail(QStringLiteral("Source changed during inspection"));
+            fail("Source changed during inspection");
     }
 
-    QByteArray copy(const QString &to, const CaptureOptions &options, bool computeHash = true) const
+    std::string copy(const std::string &to, const CaptureOptions &options, bool computeHash = true) const
     {
-        if (!computeHash && !to.isEmpty()) {
-            const Fd dst(::open(to.toUtf8().constData(),
+        if (!computeHash && !to.empty()) {
+            const Fd dst(::open(to.data(),
                 O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
-            if (dst.get() < 0) fail(QStringLiteral("Cannot create the private copy"));
+            if (dst.get() < 0) fail("Cannot create the private copy");
 #ifdef FICLONE
             if (::ioctl(dst.get(), FICLONE, m_fd.get()) == 0) {
                 struct stat cloned{};
                 if (::fstat(dst.get(), &cloned) == 0 && cloned.st_size == size()) return {};
-                if (::ftruncate(dst.get(), 0) != 0) fail(QStringLiteral("Cannot reset the private copy"));
+                if (::ftruncate(dst.get(), 0) != 0) fail("Cannot reset the private copy");
             }
 #endif
-            QByteArray buffer(chunkBytes, Qt::Uninitialized);
-            for (qint64 offset = 0; offset < size();) {
+            std::string buffer(static_cast<std::size_t>(chunkBytes), '\0');
+            for (std::int64_t offset = 0; offset < size();) {
                 checkCancel(options);
-                const auto count = std::min<qint64>(buffer.size(), size() - offset);
-                readAt(buffer.data(), count, offset);
-                for (qint64 written = 0; written < count;) {
-                    const auto out = ::write(dst.get(), buffer.constData() + written, static_cast<size_t>(count - written));
+                const auto count = std::min<std::int64_t>(static_cast<std::int64_t>(buffer.size()), size() - offset);
+                readAt(buffer.data(), static_cast<std::ptrdiff_t>(count), offset);
+                for (std::int64_t written = 0; written < count;) {
+                    const auto out = ::write(dst.get(), buffer.data() + written, static_cast<size_t>(count - written));
                     if (out < 0 && errno == EINTR) continue;
-                    if (out <= 0) fail(QStringLiteral("Cannot write the private copy"));
+                    if (out <= 0) fail("Cannot write the private copy");
                     written += out;
                 }
                 offset += count;
@@ -237,36 +277,36 @@ public:
             return {};
         }
         Fd output;
-        if (!to.isEmpty()) {
-            output = Fd(::open(to.toUtf8().constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+        if (!to.empty()) {
+            output = Fd(::open(to.data(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
             if (output.get() < 0 || ::fchmod(output.get(), 0600) != 0)
-                fail(QStringLiteral("Cannot create the private copy"));
+                fail("Cannot create the private copy");
         }
-        QByteArray buffer(chunkBytes, Qt::Uninitialized);
+        std::string buffer(static_cast<std::size_t>(chunkBytes), '\0');
         muzaiten::native::Sha256Hasher hash;
-        for (qint64 offset = 0; offset < size();) {
+        for (std::int64_t offset = 0; offset < size();) {
             checkCancel(options);
-            const auto count = std::min<qint64>(buffer.size(), size() - offset);
-            readAt(buffer.data(), count, offset);
+            const auto count = std::min<std::int64_t>(static_cast<std::int64_t>(buffer.size()), size() - offset);
+            readAt(buffer.data(), static_cast<std::ptrdiff_t>(count), offset);
             if (output.get() >= 0) {
-                for (qint64 written = 0; written < count;) {
-                    const auto out = ::write(output.get(), buffer.constData() + written, static_cast<size_t>(count - written));
+                for (std::int64_t written = 0; written < count;) {
+                    const auto out = ::write(output.get(), buffer.data() + written, static_cast<size_t>(count - written));
                     if (out < 0 && errno == EINTR) continue;
-                    if (out <= 0) fail(QStringLiteral("Cannot write the private copy"));
+                    if (out <= 0) fail("Cannot write the private copy");
                     written += out;
                 }
             }
-            hash.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(buffer.constData()), static_cast<size_t>(count)));
+            hash.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(buffer.data()), static_cast<size_t>(count)));
             offset += count;
         }
-        return QByteArray::fromStdString(hash.finalizeHex());
+        return hash.finalizeHex();
     }
 
-    [[noreturn]] void fail(const QString &reason) const { refuse(m_store, m_path, reason); }
+    [[noreturn]] void fail(const std::string &reason) const { refuse(m_store, m_path, reason); }
 
 private:
     Store m_store;
-    QString m_path;
+    std::string m_path;
     Fd m_fd;
     struct stat m_original{};
 };
@@ -274,97 +314,98 @@ private:
 void validateWal(const SourceFile &wal, const SourceFile &source, int pageSize, const CaptureOptions &options)
 {
     using muzaiten::domain::detail::SqliteWalHeader;
-    const QByteArray header = wal.header(SqliteWalHeader::size);
+    const std::string header = wal.header(SqliteWalHeader::size);
     const auto headerBytes = std::span<const std::uint8_t>(
-        reinterpret_cast<const std::uint8_t *>(header.constData()),
+        reinterpret_cast<const std::uint8_t *>(header.data()),
         static_cast<std::size_t>(header.size()));
     const auto parsed = SqliteWalHeader::parse(headerBytes);
-    if (!parsed || parsed->pageSize != static_cast<quint32>(pageSize))
-        source.fail(QStringLiteral("Invalid SQLite WAL header"));
+    if (!parsed || parsed->pageSize != static_cast<std::uint32_t>(pageSize))
+        source.fail("Invalid SQLite WAL header");
     auto checksum = parsed->checksum;
 
     // A reused WAL may retain frames from a previous salt. Within the
     // current salt, a complete frame with a bad checksum is ambiguous.
-    QByteArray frame(24 + pageSize, Qt::Uninitialized);
-    const QByteArrayView salt(header.constData() + 16, 8);
-    for (qint64 offset = 32; frame.size() <= wal.size() - offset; offset += frame.size()) {
+    std::string frame(static_cast<std::size_t>(24 + pageSize), '\0');
+    const std::string_view salt(header.data() + 16, 8);
+    const auto frameSize = static_cast<std::int64_t>(frame.size());
+    for (std::int64_t offset = 32; frameSize <= wal.size() - offset; offset += frameSize) {
         checkCancel(options);
-        wal.readAt(frame.data(), frame.size(), offset);
-        if (QByteArrayView(frame.constData() + 8, 8) != salt) break;
+        wal.readAt(frame.data(), static_cast<std::ptrdiff_t>(frame.size()), offset);
+        if (std::string_view(frame.data() + 8, 8) != salt) break;
         const auto frameBytes = std::span<const std::uint8_t>(
-            reinterpret_cast<const std::uint8_t *>(frame.constData()),
+            reinterpret_cast<const std::uint8_t *>(frame.data()),
             static_cast<std::size_t>(frame.size()));
         checksum.add(frameBytes.first(8));
         checksum.add(frameBytes.subspan(24));
-        if (frame.size() < 24 || !muzaiten::native::readBe32(frameBytes.data()) || !checksum.matches(frame.constData() + 16))
-            source.fail(QStringLiteral("Invalid frame in the current SQLite WAL"));
+        if (frame.size() < 24 || !muzaiten::native::readBe32(frameBytes.data()) || !checksum.matches(frame.data() + 16))
+            source.fail("Invalid frame in the current SQLite WAL");
     }
 }
 
 struct LockedStore {
-    LockedStore(Store kind, const QString &source)
+    LockedStore(Store kind, const std::string &source)
         : store(kind), path(source), main(kind, source, true)
     {
         main.lock(pendingByte, 512);
         main.checkUnchanged();
         if (main.size()) {
-            const QByteArray header = main.header(100);
-            if (!header.startsWith(QByteArrayView("SQLite format 3\0", 16)) ||
+            const std::string header = main.header(100);
+            if (!header.starts_with(std::string_view("SQLite format 3\0", 16)) ||
                 (header[18] != 1 && header[18] != 2) || header[18] != header[19])
-                main.fail(QStringLiteral("Invalid SQLite database header"));
+                main.fail("Invalid SQLite database header");
             walMode = header[18] == 2;
-            pageSize = muzaiten::native::readBe16(header.constData() + 16);
+            pageSize = muzaiten::native::readBe16(header.data() + 16);
             if (pageSize == 1) pageSize = 65536;
             if (pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1)))
-                main.fail(QStringLiteral("Invalid SQLite page size"));
+                main.fail("Invalid SQLite page size");
         }
-        walPresent = exists(path + QStringLiteral("-wal"));
-        shmPresent = exists(path + QStringLiteral("-shm"));
+        walPresent = exists(path + "-wal");
+        shmPresent = exists(path + "-shm");
         if ((!walMode && (walPresent || shmPresent)) || (shmPresent && !walPresent))
-            main.fail(QStringLiteral("Inconsistent SQLite WAL companions"));
+            main.fail("Inconsistent SQLite WAL companions");
         if (shmPresent) {
-            shm.emplace(store, path + QStringLiteral("-shm"), true);
+            shm.emplace(store, path + "-shm", true);
             shm->lock(shmLocks, 8);
         }
-        if (walPresent) wal.emplace(store, path + QStringLiteral("-wal"), false);
+        if (walPresent) wal.emplace(store, path + "-wal", false);
         checkUnchanged();
     }
 
     void checkUnchanged() const
     {
-        if (exists(path + QStringLiteral("-journal")))
-            main.fail(QStringLiteral("A rollback journal is present. Close SQLite cleanly before inspection."));
-        if (exists(path + QStringLiteral("-wal")) != walPresent ||
-            exists(path + QStringLiteral("-shm")) != shmPresent)
-            main.fail(QStringLiteral("SQLite companions changed during inspection"));
+        if (exists(path + "-journal"))
+            main.fail("A rollback journal is present. Close SQLite cleanly before inspection.");
+        if (exists(path + "-wal") != walPresent ||
+            exists(path + "-shm") != shmPresent)
+            main.fail("SQLite companions changed during inspection");
         main.checkUnchanged();
         if (wal) wal->checkUnchanged();
         if (shm) shm->checkUnchanged();
     }
 
-    qint64 bytes() const
+    std::int64_t bytes() const
     {
         if (main.size() > maxCopyBytes || (wal && wal->size() > maxCopyBytes))
-            main.fail(QStringLiteral("The source exceeds the private copy size limit"));
+            main.fail("The source exceeds the private copy size limit");
         return main.size() + (wal ? wal->size() : 0);
     }
 
-    muzaiten::native::Json copy(const QString &destination, const CaptureOptions &options, bool computeHash = true) const
+    muzaiten::native::Json copy(const std::string &destination, const CaptureOptions &options, bool computeHash = true) const
     {
         auto result = muzaiten::native::Json::object();
         const auto mainHash = main.copy(destination, options, computeHash);
-        if (computeHash) result["main_sha256"] = mainHash.toStdString();
+        if (computeHash) result["main_sha256"] = mainHash;
         if (wal) {
-            const auto walPath = destination + QStringLiteral("-wal");
+            const auto walPath = destination + "-wal";
             const auto walHash = wal->copy(walPath, options, computeHash);
-            if (computeHash) result["wal_sha256"] = walHash.toStdString();
+            if (computeHash) result["wal_sha256"] = walHash;
             if (wal->size()) validateWal(SourceFile(store, walPath, false), *wal, pageSize, options);
         }
         return result;
     }
 
     Store store;
-    QString path;
+    std::string path;
     SourceFile main;
     int pageSize = 0;
     bool walMode = false, walPresent = false, shmPresent = false;
@@ -373,29 +414,29 @@ struct LockedStore {
 
 class Scratch {
 public:
-    Scratch(const QString &parent, const QString &purpose, qint64 bytes)
-        : m_root(pathIn(parent, purpose)), m_path(pathIn(m_root, QStringLiteral("cut")))
+    Scratch(const std::string &parent, const std::string &purpose, std::int64_t bytes)
+        : m_root(pathIn(parent, purpose)), m_path(pathIn(m_root, "cut"))
     {
         if (bytes > maxCopyBytes)
-            fail(QStringLiteral("The source exceeds the private copy size limit"));
-        if (parent.isEmpty() || !muzaiten::native::ensureDir(std::filesystem::path(parent.toStdString())))
-            fail(QStringLiteral("Cannot prepare the scratch parent directory"));
+            fail("The source exceeds the private copy size limit");
+        if (parent.empty() || !muzaiten::native::ensureDir(std::filesystem::path(parent)))
+            fail("Cannot prepare the scratch parent directory");
         mkdirPrivate(m_root);
         m_lock = exclusiveDirectoryLock(m_root);
         removeCut();
         struct statvfs vfs{};
-        const std::string rootNative = m_root.toStdString();
+        const std::string rootNative = m_root;
         const bool spaceValid = ::statvfs(rootNative.c_str(), &vfs) == 0;
         const std::uint64_t availBytes = spaceValid
             ? static_cast<std::uint64_t>(vfs.f_bavail) * static_cast<std::uint64_t>(vfs.f_frsize)
             : 0;
         if (!spaceValid || availBytes < static_cast<std::uint64_t>(2 * bytes + freeReserve))
-            fail(QStringLiteral("Insufficient free space for the private SQLite copies"));
+            fail("Insufficient free space for the private SQLite copies");
         mkdirPrivate(m_path);
-        const std::string markerPath = pathIn(m_path, ownerMarker()).toStdString();
+        const std::string markerPath = pathIn(m_path, ownerMarker());
         const Fd marker(::open(markerPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
         if (marker.get() < 0 || ::fchmod(marker.get(), 0600) != 0)
-            fail(QStringLiteral("Cannot mark the private scratch cut as owned"));
+            fail("Cannot mark the private scratch cut as owned");
     }
 
     ~Scratch()
@@ -407,151 +448,159 @@ public:
         }
     }
 
-    QString path(Store store) const { return pathIn(m_path, mainName(store)); }
+    std::string path(Store store) const { return pathIn(m_path, mainName(store)); }
 
 private:
-    void mkdirPrivate(const QString &path) const
+    void mkdirPrivate(const std::string &path) const
     {
-        const auto encoded = path.toUtf8();
-        if (::mkdir(encoded.constData(), 0700) != 0 && errno != EEXIST)
-            fail(QStringLiteral("Cannot create private scratch space"));
+        const auto encoded = path;
+        if (::mkdir(encoded.data(), 0700) != 0 && errno != EEXIST)
+            fail("Cannot create private scratch space");
         struct stat info{};
-        if (::lstat(encoded.constData(), &info) != 0 || !S_ISDIR(info.st_mode) ||
+        if (::lstat(encoded.data(), &info) != 0 || !S_ISDIR(info.st_mode) ||
             info.st_uid != ::geteuid() || (info.st_mode & 077))
-            fail(QStringLiteral("Scratch space must be a private directory owned by your user"));
+            fail("Scratch space must be a private directory owned by your user");
     }
 
-    QString ownerMarker() const
+    std::string ownerMarker() const
     {
-        const auto encoded = m_path.toUtf8();
+        const auto encoded = m_path;
         struct stat info{};
-        if (::lstat(encoded.constData(), &info) != 0 ||
+        if (::lstat(encoded.data(), &info) != 0 ||
             !S_ISDIR(info.st_mode) || info.st_uid != ::geteuid() || (info.st_mode & 077))
-            fail(QStringLiteral("The scratch cut directory is unsafe"));
-        if (const auto fsid = muzaiten::fs_identity::filesystemIdForPath(encoded.constData()); fsid != 0) {
-            return QStringLiteral(".muzaiten-legacy-cut-v2-%1-%2")
-                .arg(qulonglong(fsid), 16, 16, QLatin1Char('0'))
-                .arg(qulonglong(info.st_ino));
+            fail("The scratch cut directory is unsafe");
+        if (const auto fsid = muzaiten::fs_identity::filesystemIdForPath(encoded.data()); fsid != 0) {
+            return std::format(".muzaiten-legacy-cut-v2-{:016x}-{}",
+                static_cast<unsigned long long>(fsid),
+                static_cast<unsigned long long>(info.st_ino));
         }
-        return QStringLiteral(".muzaiten-legacy-cut-v1-%1-%2")
-            .arg(qulonglong(info.st_dev)).arg(qulonglong(info.st_ino));
+        return std::format(".muzaiten-legacy-cut-v1-{}-{}",
+            static_cast<unsigned long long>(info.st_dev),
+            static_cast<unsigned long long>(info.st_ino));
     }
 
     void removeCut() const
     {
         if (!exists(m_path)) return;
-        const std::string encodedPath = m_path.toStdString();
+        const std::string encodedPath = m_path;
         const Fd cutFd(::open(encodedPath.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
         struct stat dirInfo{};
         if (cutFd.get() < 0 || ::fstat(cutFd.get(), &dirInfo) != 0 ||
             !S_ISDIR(dirInfo.st_mode) || dirInfo.st_uid != ::geteuid() || (dirInfo.st_mode & 077))
-            fail(QStringLiteral("The scratch cut directory is unsafe"));
+            fail("The scratch cut directory is unsafe");
         const auto fsid = muzaiten::fs_identity::filesystemIdForFd(cutFd.get());
         const auto v2Marker = fsid != 0
-            ? QStringLiteral(".muzaiten-legacy-cut-v2-%1-%2")
-                .arg(qulonglong(fsid), 16, 16, QLatin1Char('0'))
-                .arg(qulonglong(dirInfo.st_ino))
-            : QString();
-        const auto v1Marker = QStringLiteral(".muzaiten-legacy-cut-v1-%1-%2")
-            .arg(qulonglong(dirInfo.st_dev)).arg(qulonglong(dirInfo.st_ino));
-        QStringList entries;
+            ? std::format(".muzaiten-legacy-cut-v2-{:016x}-{}",
+                static_cast<unsigned long long>(fsid),
+                static_cast<unsigned long long>(dirInfo.st_ino))
+            : std::string();
+        const auto v1Marker = std::format(".muzaiten-legacy-cut-v1-{}-{}",
+            static_cast<unsigned long long>(dirInfo.st_dev),
+            static_cast<unsigned long long>(dirInfo.st_ino));
+        std::vector<std::string> entries;
         const int dupFd = ::fcntl(cutFd.get(), F_DUPFD_CLOEXEC, 3);
-        if (dupFd < 0) fail(QStringLiteral("Cannot inspect the scratch cut directory"));
+        if (dupFd < 0) fail("Cannot inspect the scratch cut directory");
         DIR *dirStream = ::fdopendir(dupFd);
         if (!dirStream) {
             ::close(dupFd);
-            fail(QStringLiteral("Cannot inspect the scratch cut directory"));
+            fail("Cannot inspect the scratch cut directory");
         }
         while (const dirent *ent = ::readdir(dirStream)) {
             const std::string_view name(ent->d_name);
             if (name == "." || name == "..") continue;
-            entries.append(QString::fromUtf8(name.data(), static_cast<qsizetype>(name.size())));
+            entries.emplace_back(name);
         }
         ::closedir(dirStream);
-        if (entries.isEmpty()) return; // Process exit between mkdir and marker creation, or after final unlink.
-        QString marker;
-        if (!v2Marker.isEmpty() && entries.contains(v2Marker)) {
+        if (entries.empty()) return; // Process exit between mkdir and marker creation, or after final unlink.
+        std::string marker;
+        if (!v2Marker.empty() && (std::ranges::find(entries, v2Marker) != entries.end())) {
             marker = v2Marker;
-        } else if (entries.contains(v1Marker)) {
+        } else if ((std::ranges::find(entries, v1Marker) != entries.end())) {
             marker = v1Marker;
         } else if (muzaiten::fs_identity::isAnonymousDevice(static_cast<std::uint64_t>(dirInfo.st_dev))) {
-            const QString prefix = QStringLiteral(".muzaiten-legacy-cut-v1-");
-            const QString suffix = QStringLiteral("-%1").arg(qulonglong(dirInfo.st_ino));
-            QStringList matched;
+            const std::string prefix = ".muzaiten-legacy-cut-v1-";
+            const std::string suffix = std::format("-{}", static_cast<unsigned long long>(dirInfo.st_ino));
+            std::vector<std::string> matched;
             for (const auto &entry : entries) {
                 if (entry.size() <= prefix.size() + suffix.size()
-                    || !entry.startsWith(prefix) || !entry.endsWith(suffix))
+                    || !entry.starts_with(prefix) || !entry.ends_with(suffix))
                     continue;
-                const QByteArray devText = entry.mid(prefix.size(), entry.size() - prefix.size() - suffix.size()).toLatin1();
+                const std::string devText = entry.substr(prefix.size(), entry.size() - prefix.size() - suffix.size());
                 const auto devVal = muzaiten::fs_identity::parseDecimalU64(
-                    std::string_view(devText.constData(), static_cast<std::size_t>(devText.size())));
+                    std::string_view(devText.data(), static_cast<std::size_t>(devText.size())));
                 if (devVal && muzaiten::fs_identity::isAnonymousDevice(*devVal))
-                    matched.append(entry);
+                    matched.push_back(entry);
             }
             if (matched.size() == 1) marker = matched.front();
         }
-        const auto markerEncoded = marker.toUtf8();
+        const auto markerEncoded = marker;
         struct stat info{};
-        if (marker.isEmpty() || !entries.removeOne(marker)
-            || ::fstatat(cutFd.get(), markerEncoded.constData(), &info, AT_SYMLINK_NOFOLLOW) != 0 ||
+        const auto removeOne = [&](const std::string &target) {
+            const auto it = std::ranges::find(entries, target);
+            if (it == entries.end()) return false;
+            entries.erase(it);
+            return true;
+        };
+        if (marker.empty() || !removeOne(marker)
+            || ::fstatat(cutFd.get(), markerEncoded.data(), &info, AT_SYMLINK_NOFOLLOW) != 0 ||
             !S_ISREG(info.st_mode) || info.st_uid != ::geteuid() || info.st_size != 0 ||
             info.st_nlink != 1 || (info.st_mode & 07777) != 0600)
-            fail(QStringLiteral("The existing scratch cut has no valid Muzaiten ownership marker"));
-        QStringList known{QStringLiteral("conversion.sqlite"), QStringLiteral("lineage.sqlite"),
-            QStringLiteral("lineage.sqlite-journal"), QString::fromLatin1(muzaiten::domain::legacySelectionStageName),
-            QStringLiteral("scrobble-delivery.sqlite"), QStringLiteral("scrobble-delivery.sqlite-wal"),
-            QStringLiteral("scrobble-delivery.sqlite-shm"), QStringLiteral("scrobble-delivery.sqlite-journal")};
+            fail("The existing scratch cut has no valid Muzaiten ownership marker");
+        std::vector<std::string> known{"conversion.sqlite", "lineage.sqlite",
+            "lineage.sqlite-journal", std::string(muzaiten::domain::legacySelectionStageName),
+            "scrobble-delivery.sqlite", "scrobble-delivery.sqlite-wal",
+            "scrobble-delivery.sqlite-shm", "scrobble-delivery.sqlite-journal"};
         for (Store store : stores) {
-            for (const auto &suffix : {QString(), QStringLiteral("-wal"), QStringLiteral("-shm"), QStringLiteral("-journal")})
-                known.append(mainName(store) + suffix);
+            for (const auto &suffix : {std::string(), std::string("-wal"), std::string("-shm"), std::string("-journal")})
+                known.push_back(mainName(store) + suffix);
         }
-        const auto isLegacyPlaybackStageName = [](const QString &entry) {
-            QStringView stem(entry);
-            if (stem.endsWith(QStringLiteral("-journal"))) stem.chop(8);
-            if (!stem.startsWith(QStringLiteral("playback.")) || stem.size() != 15) return false;
-            for (const QChar ch : stem.sliced(9)) {
-                const auto u = ch.unicode();
+        const auto isLegacyPlaybackStageName = [](const std::string &entry) {
+            std::string_view stem(entry);
+            if (stem.ends_with("-journal")) stem.remove_suffix(8);
+            if (!stem.starts_with("playback.") || stem.size() != 15) return false;
+            for (const char ch : stem.substr(9)) {
+                const auto u = static_cast<unsigned char>(ch);
                 if (!((u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') || (u >= '0' && u <= '9') || u == '_' || u == '-'))
                     return false;
             }
             return true;
         };
-        const auto isOwnedCutFile = [&](const QString &entry) {
+        const auto isOwnedCutFile = [&](const std::string &entry) {
             struct stat entryInfo{};
-            const QByteArray name = entry.toUtf8();
-            return ::fstatat(cutFd.get(), name.constData(), &entryInfo, AT_SYMLINK_NOFOLLOW) == 0 &&
+            const std::string name = entry;
+            return ::fstatat(cutFd.get(), name.data(), &entryInfo, AT_SYMLINK_NOFOLLOW) == 0 &&
                 S_ISREG(entryInfo.st_mode) && entryInfo.st_uid == ::geteuid() && entryInfo.st_nlink == 1 &&
                 (entryInfo.st_mode & 07777) == 0600;
         };
         for (const auto &entry : entries)
-            if ((!known.contains(entry) && !isLegacyPlaybackStageName(entry)) || !isOwnedCutFile(entry))
-                fail(QStringLiteral("Unexpected files in the scratch cut directory"));
+            if ((!(std::ranges::find(known, entry) != known.end()) && !isLegacyPlaybackStageName(entry)) || !isOwnedCutFile(entry))
+                fail("Unexpected files in the scratch cut directory");
         for (const auto &entry : entries) {
-            const QByteArray name = entry.toUtf8();
-            if (::unlinkat(cutFd.get(), name.constData(), 0) != 0)
-                fail(QStringLiteral("Cannot remove the private SQLite copy"));
+            const std::string name = entry;
+            if (::unlinkat(cutFd.get(), name.data(), 0) != 0)
+                fail("Cannot remove the private SQLite copy");
         }
-        if (::unlinkat(cutFd.get(), markerEncoded.constData(), 0) != 0 || ::rmdir(encodedPath.c_str()) != 0)
-            fail(QStringLiteral("Cannot remove the scratch cut directory"));
+        if (::unlinkat(cutFd.get(), markerEncoded.data(), 0) != 0 || ::rmdir(encodedPath.c_str()) != 0)
+            fail("Cannot remove the scratch cut directory");
     }
 
-    [[noreturn]] void fail(const QString &message) const { refuse(QStringLiteral("scratch"), m_root, message); }
+    [[noreturn]] void fail(const std::string &message) const { refuse("scratch", m_root, message); }
 
-    QString m_root, m_path;
+    std::string m_root, m_path;
     Fd m_lock;
 };
 
 class ReadStore {
 public:
-    ReadStore(Store store, const QString &source, const QString &file, bool immutable,
+    ReadStore(Store store, const std::string &source, const std::string &file, bool immutable,
               const CaptureOptions &options = {})
         : m_store(store), m_source(source), m_options(options)
     {
         sqlite3 *raw = nullptr;
-        const std::string uri = muzaiten::native::fileUrlFromLocalPath(file.toStdString()) + (immutable ? "?immutable=1" : "");
+        const std::string uri = muzaiten::native::fileUrlFromLocalPath(file) + (immutable ? "?immutable=1" : "");
         const int result = sqlite3_open_v2(uri.c_str(), &raw, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, "unix");
         m_db.reset(raw);
-        if (result != SQLITE_OK) fail(QStringLiteral("Cannot open SQLite for source inspection"));
+        if (result != SQLITE_OK) fail("Cannot open SQLite for source inspection");
         sqlite3_db_config(raw, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr);
         sqlite3_db_config(raw, SQLITE_DBCONFIG_DQS_DML, 0, nullptr);
         if (options.stopped)
@@ -563,12 +612,12 @@ public:
 
     using Query = std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)>;
 
-    Query prepare(const QByteArray &sql) const
+    Query prepare(const std::string &sql) const
     {
         sqlite3_stmt *raw = nullptr;
-        const auto result = sqlite3_prepare_v3(m_db.get(), sql.constData(), -1, SQLITE_PREPARE_NO_VTAB, &raw, nullptr);
+        const auto result = sqlite3_prepare_v3(m_db.get(), sql.data(), -1, SQLITE_PREPARE_NO_VTAB, &raw, nullptr);
         Query query(raw, sqlite3_finalize);
-        if (result != SQLITE_OK) fail(QStringLiteral("Unrecognized database schema or unreadable SQLite contents"));
+        if (result != SQLITE_OK) fail("Unrecognized database schema or unreadable SQLite contents");
         return query;
     }
 
@@ -578,64 +627,65 @@ public:
         if (result == SQLITE_ROW) return true;
         if (result != SQLITE_DONE) {
             checkCancel(m_options);
-            fail(QStringLiteral("Cannot read the SQLite source contents"));
+            fail("Cannot read the SQLite source contents");
         }
         return false;
     }
 
-    bool object(const QByteArray &type, const QByteArray &table) const
+    bool object(const std::string &type, const std::string &table) const
     {
         return next(prepare("SELECT 1 FROM sqlite_master WHERE type='" + type + "' AND name='" + table + "'"));
     }
 
-    void table(const QByteArray &name, const QByteArray &columns) const
+    void table(const std::string &name, const std::string &columns) const
     {
-        if (!object("table", name)) fail(QStringLiteral("Unrecognized database schema. Expected table %1.").arg(QString::fromLatin1(name)));
+        if (!object("table", name)) fail(std::format("Unrecognized database schema. Expected table {}.", name));
         next(prepare("SELECT " + columns + " FROM main." + name + " LIMIT 0"));
     }
 
-    void tableSchema(const QByteArray &name, const QByteArray &columns) const
+    void tableSchema(const std::string &name, const std::string &columns) const
     {
-        if (!object("table", name)) fail(QStringLiteral("Unrecognized database schema. Expected table %1.").arg(QString::fromLatin1(name)));
-        QSet<QByteArray> actual;
+        if (!object("table", name)) fail(std::format("Unrecognized database schema. Expected table {}.", name));
+        std::unordered_set<std::string> actual;
         const auto query = prepare("PRAGMA main.table_info(" + name + ")");
         while (next(query)) {
             const auto *column = reinterpret_cast<const char *>(sqlite3_column_text(query.get(), 1));
             if (column != nullptr) {
-                actual.insert(QByteArray(column, sqlite3_column_bytes(query.get(), 1)).toLower());
+                actual.insert(muzaiten::native::toLowerAscii(
+                    std::string_view(column, static_cast<std::size_t>(sqlite3_column_bytes(query.get(), 1)))));
             }
         }
-        for (const auto &raw : columns.split(',')) {
-            const auto column = raw.trimmed().toLower();
-            if (!column.isEmpty() && !actual.contains(column)) {
-                fail(QStringLiteral("Unrecognized database schema or unreadable SQLite contents"));
+        for (const auto raw : muzaiten::native::split(columns, ',')) {
+            const auto column = muzaiten::native::toLowerAscii(muzaiten::native::trimUnicode(raw));
+            if (!column.empty() && !actual.contains(column)) {
+                fail("Unrecognized database schema or unreadable SQLite contents");
             }
         }
     }
 
-    qint64 count(const QByteArray &sql) const
+    std::int64_t count(const std::string &sql) const
     {
         const auto query = prepare(sql);
-        if (!next(query)) fail(QStringLiteral("Cannot count source rows"));
+        if (!next(query)) fail("Cannot count source rows");
         return sqlite3_column_int64(query.get(), 0);
     }
 
     void checkIntegrity() const
     {
         const auto query = prepare("PRAGMA quick_check");
-        if (!next(query) || QByteArrayView(reinterpret_cast<const char *>(sqlite3_column_text(query.get(), 0))) != "ok"
+        if (!next(query) || std::string_view(reinterpret_cast<const char *>(sqlite3_column_text(query.get(), 0))) != "ok"
             || next(query))
-            fail(QStringLiteral("The SQLite copy did not pass its quick integrity check"));
+            fail("The SQLite copy did not pass its quick integrity check");
     }
 
     int version(bool allowEmpty, bool legacyStores = true) const;
     muzaiten::native::Json counts(int version) const;
 
-    [[noreturn]] void fail(const QString &reason) const { refuse(m_store, m_source, reason); }
+    [[noreturn]] void fail(const std::string &reason) const { refuse(m_store, m_source, reason); }
 
 private:
     Store m_store;
-    QString m_source;
+    std::string m_source;
     CaptureOptions m_options;
     std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)> m_db{nullptr, sqlite3_close_v2};
 };
@@ -645,21 +695,28 @@ int ReadStore::version(bool allowEmpty, bool legacyStores) const
     if (allowEmpty && !next(prepare("SELECT 1 FROM sqlite_master LIMIT 1"))) return 0;
     const bool migrations = m_store == Store::Library || m_store == Store::Playlists;
     const auto versionTable = migrations ? "schema_migrations" : "meta";
-    if (!object("table", versionTable)) fail(QStringLiteral("Missing schema version metadata"));
+    if (!object("table", versionTable)) fail("Missing schema version metadata");
     auto query = prepare(migrations ? "SELECT MAX(version) FROM schema_migrations"
                                     : "SELECT value FROM meta WHERE key='schemaVersion'");
     const bool row = next(query);
     const int type = row ? sqlite3_column_type(query.get(), 0) : SQLITE_NULL;
     const auto *text = row ? reinterpret_cast<const char *>(sqlite3_column_text(query.get(), 0)) : nullptr;
+    const std::string_view textView = (row && text != nullptr)
+        ? std::string_view(text, static_cast<std::size_t>(sqlite3_column_bytes(query.get(), 0)))
+        : std::string_view{};
+    std::int64_t value = 0;
     bool valid = false;
-    const auto value = QByteArray(text, row ? sqlite3_column_bytes(query.get(), 0) : 0).toLongLong(&valid);
+    if (!textView.empty()) {
+        const auto [ptr, ec] = std::from_chars(textView.data(), textView.data() + textView.size(), value);
+        valid = (ec == std::errc{} && ptr == textView.data() + textView.size());
+    }
     if (!valid || (type != SQLITE_TEXT && type != SQLITE_INTEGER) ||
-        (migrations && type != SQLITE_INTEGER) || QByteArray::number(value) != text || next(query))
-        fail(QStringLiteral("Invalid schema version metadata"));
+        (migrations && type != SQLITE_INTEGER) || std::to_string(value) != textView || next(query))
+        fail("Invalid schema version metadata");
     query.reset();
 
     if (m_store == Store::Library && value == 18)
-        fail(QStringLiteral("Library schema 18 requires a preparatory release. Open a verified copy with Muzaiten 2026.10.11 and close it cleanly."));
+        fail("Library schema 18 requires a preparatory release. Open a verified copy with Muzaiten 2026.10.11 and close it cleanly.");
     const bool supported = [&] {
         switch (m_store) {
         case Store::Library: return value == 19 || value == 20;
@@ -669,7 +726,7 @@ int ReadStore::version(bool allowEmpty, bool legacyStores) const
         }
         return false;
     }();
-    if (!supported) fail(QStringLiteral("Unsupported schema version %1").arg(value));
+    if (!supported) fail(std::format("Unsupported schema version {}", value));
 
     switch (m_store) {
     case Store::Library: {
@@ -706,11 +763,11 @@ int ReadStore::version(bool allowEmpty, bool legacyStores) const
             table("mpd_import_tracks", "batch, uri, title, payload_bytes");
             table("mpd_catalogues", "id, source, batch, music_directory, config_path");
             if (!object("view", "published_mpd_catalogue") || !object("view", "visible_mpd_tracks"))
-                fail(QStringLiteral("Library schema 20 is missing its MPD publication views"));
+                fail("Library schema 20 is missing its MPD publication views");
         } else if (object("table", "mpd_import_batches") || object("table", "mpd_import_tracks") ||
                    object("table", "mpd_catalogues") || object("view", "published_mpd_catalogue") ||
                    object("view", "visible_mpd_tracks")) {
-            fail(QStringLiteral("Library schema 19 has schema 20 MPD objects"));
+            fail("Library schema 19 has schema 20 MPD objects");
         }
         break;
     }
@@ -723,9 +780,9 @@ int ReadStore::version(bool allowEmpty, bool legacyStores) const
         const auto columns = prepare("PRAGMA main.table_xinfo(playlist_items)");
         while (next(columns)) {
             const auto *column = reinterpret_cast<const char *>(sqlite3_column_text(columns.get(), 1));
-            if (QByteArrayView(column) == "scan_missing") scanMissing = true;
+            if (std::string_view(column) == "scan_missing") scanMissing = true;
         }
-        if (scanMissing != (value == 5)) fail(QStringLiteral("Playlist schema and scan-missing provenance disagree"));
+        if (scanMissing != (value == 5)) fail("Playlist schema and scan-missing provenance disagree");
         break;
     }
     case Store::History: {
@@ -741,64 +798,64 @@ int ReadStore::version(bool allowEmpty, bool legacyStores) const
         table("radio_picks", "id, occurred_at, track_path, session_kind, exploration, weights_json, components_json, score");
         table("imported_listens", "id, source, listened_at, title, artist, album, mb_recording_id, matched_track_path");
         const auto field = [](const Query &statement, int index) {
-            return QByteArray(reinterpret_cast<const char *>(sqlite3_column_text(statement.get(), index)),
-                sqlite3_column_bytes(statement.get(), index));
+            const auto *p = reinterpret_cast<const char *>(sqlite3_column_text(statement.get(), index));
+            const int len = sqlite3_column_bytes(statement.get(), index);
+            return (p != nullptr && len > 0) ? std::string(p, static_cast<std::size_t>(len)) : std::string{};
         };
         int providerColumns = 0;
         bool localId = false;
         const auto columns = prepare("PRAGMA main.table_xinfo(imported_listens)");
         while (next(columns)) {
             const auto key = field(columns, 1);
-            if (key == "id") localId = field(columns, 2).toUpper() == "INTEGER" &&
+            if (key == "id") localId = muzaiten::native::toUpperAscii(field(columns, 2)) == "INTEGER" &&
                 sqlite3_column_int(columns.get(), 5) == 1 && sqlite3_column_int(columns.get(), 6) == 0;
             const bool evidence = key == "provider_evidence";
             if (key != "provider_account" && key != "provider_row" && !evidence) continue;
-            if (field(columns, 2).toUpper() != (evidence ? "BLOB" : "TEXT") ||
+            if (muzaiten::native::toUpperAscii(field(columns, 2)) != (evidence ? "BLOB" : "TEXT") ||
                 sqlite3_column_int(columns.get(), 3) || sqlite3_column_int(columns.get(), 5) ||
                 sqlite3_column_int(columns.get(), 6))
-                fail(QStringLiteral("Imported History provider columns do not match the native shape"));
+                fail("Imported History provider columns do not match the native shape");
             ++providerColumns;
         }
-        const QList<QByteArray> localKey{"source", "listened_at", "artist", "title"};
-        const QList<QByteArray> providerKey{"source", "provider_account", "provider_row"};
+        const std::vector<std::string> localKey{"source", "listened_at", "artist", "title"};
+        const std::vector<std::string> providerKey{"source", "provider_account", "provider_row"};
         bool hasLocalKey = false, hasProviderKey = false;
         const auto indexes = prepare("PRAGMA main.index_list(imported_listens)");
         while (next(indexes)) {
             if (!sqlite3_column_int(indexes.get(), 2)) continue;
-            auto name = field(indexes, 1);
-            name.replace("'", "''");
+            auto name = replaceAll(field(indexes, 1), "'", "''");
             const auto members = prepare("PRAGMA main.index_xinfo('" + name + "')");
-            QList<QByteArray> key;
+            std::vector<std::string> key;
             while (next(members)) {
                 if (!sqlite3_column_int(members.get(), 5)) continue;
-                if (field(members, 4).toUpper() != "BINARY")
-                    fail(QStringLiteral("Imported History has an incompatible identity collation"));
-                key.append(field(members, 2));
+                if (muzaiten::native::toUpperAscii(field(members, 4)) != "BINARY")
+                    fail("Imported History has an incompatible identity collation");
+                key.push_back(field(members, 2));
             }
             const bool partial = sqlite3_column_int(indexes.get(), 4) != 0;
             if (key == localKey && !hasLocalKey && partial == (value == 9)) hasLocalKey = true;
             else if (value == 9 && key == providerKey && !hasProviderKey && !partial) hasProviderKey = true;
             else
-                fail(QStringLiteral("Imported History has an incompatible uniqueness constraint"));
+                fail("Imported History has an incompatible uniqueness constraint");
             if (partial) {
                 const auto definition = prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='" + name + "'");
-                if (!next(definition)) fail(QStringLiteral("Imported History is missing its provider index definition"));
-                auto sql = field(definition, 0).toLower().simplified();
-                const auto predicate = sql.indexOf(" where ");
-                if (predicate < 0) fail(QStringLiteral("Imported History is missing its provider index predicate"));
-                sql = sql.mid(predicate + 7).replace(" ", "").replace("(", "").replace(")", "");
+                if (!next(definition)) fail("Imported History is missing its provider index definition");
+                auto sql = simplifyWhitespace(muzaiten::native::toLowerAscii(field(definition, 0)));
+                const auto predicate = sql.find(" where ");
+                if (predicate == std::string::npos) fail("Imported History is missing its provider index predicate");
+                sql = replaceAll(replaceAll(replaceAll(sql.substr(predicate + 7), " ", ""), "(", ""), ")", "");
                 if (sql != "provider_rowisnull")
-                    fail(QStringLiteral("Imported History has an incompatible provider index predicate"));
+                    fail("Imported History has an incompatible provider index predicate");
             }
         }
         if (!localId || providerColumns != (value == 9 ? 3 : 0) || !hasLocalKey || hasProviderKey != (value == 9))
-            fail(QStringLiteral("Imported History does not match its schema version"));
+            fail("Imported History does not match its schema version");
         if (value == 9) {
             const auto definition = prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='imported_listens'");
-            if (!next(definition)) fail(QStringLiteral("Imported History is missing its table definition"));
-            const auto sql = field(definition, 0).toLower().simplified().replace(" ", "");
+            if (!next(definition)) fail("Imported History is missing its table definition");
+            const auto sql = replaceAll(simplifyWhitespace(muzaiten::native::toLowerAscii(field(definition, 0))), " ", "");
             if (!sql.contains(",check((provider_accountisnull)=(provider_rowisnull))"))
-                fail(QStringLiteral("Imported History is missing paired provider nullability"));
+                fail("Imported History is missing paired provider nullability");
         }
         table("playcount_baselines", "source, artist, title, mb_recording_id, matched_track_path, count, synced_at");
         break;
@@ -859,11 +916,11 @@ muzaiten::native::Json ReadStore::counts(int version) const
 
 } // namespace
 
-void inspectForStartup(Store store, const QString &path, const QString &scratchParent, bool legacyStores)
+void inspectForStartup(Store store, const std::string &path, const std::string &scratchParent, bool legacyStores)
 {
     LockedStore source(store, path);
     if (source.walPresent && source.wal->size()) {
-        Scratch scratch(scratchParent, QStringLiteral("legacy-startup"), source.bytes());
+        Scratch scratch(scratchParent, "legacy-startup", source.bytes());
         source.copy(scratch.path(store), {}, false);
         ReadStore(store, path, scratch.path(store), false).version(true, legacyStores);
     } else {
@@ -878,15 +935,15 @@ struct Capture::Data {
     std::vector<LockedStore> locked;
     std::unique_ptr<Scratch> scratch;
     muzaiten::native::Json preview = muzaiten::native::Json::object();
-    QString originIdentity;
+    std::string originIdentity;
 };
 
 Capture::Capture() : m_data(std::make_unique<Data>()) {}
 Capture::~Capture() = default;
 
-QString Capture::path(Store store) const { return m_data->scratch->path(store); }
+std::string Capture::path(Store store) const { return m_data->scratch->path(store); }
 const muzaiten::native::Json &Capture::preview() const { return m_data->preview; }
-const QString &Capture::originIdentity() const { return m_data->originIdentity; }
+const std::string &Capture::originIdentity() const { return m_data->originIdentity; }
 void Capture::recheck() const
 {
     for (const auto &store : m_data->locked) store.checkUnchanged();
@@ -896,61 +953,61 @@ std::unique_ptr<Capture> capture(const StoreGeneration &generation, const Captur
 {
     checkCancel(options);
     const std::string stateDirStd = AppPaths::stateDir(generation.profile(), false);
-    const QString stateDir = QString::fromStdString(stateDirStd);
+    const std::string stateDir = stateDirStd;
     if (!exists(stateDir))
-        refuse(Store::State, sourcePath(generation, Store::State), QStringLiteral("The legacy source database is missing"));
+        refuse(Store::State, sourcePath(generation, Store::State), "The legacy source database is missing");
     const std::string instancePathStd = IpcSocket::lockPath(stateDirStd);
-    const QString instancePath = QString::fromStdString(instancePathStd);
+    const std::string instancePath = instancePathStd;
     auto lease = exclusiveDirectoryLock(stateDir);
     if (exists(instancePath)) {
         struct stat info{};
         if (::lstat(instancePathStd.c_str(), &info) != 0 ||
             !S_ISREG(info.st_mode) || info.st_nlink != 1 || info.st_uid != ::geteuid())
-            refuse(QStringLiteral("profile"), instancePath, QStringLiteral("The runtime ownership file is unsafe"));
+            refuse("profile", instancePath, "The runtime ownership file is unsafe");
     }
     auto instance = std::make_unique<muzaiten::native::LockFile>(std::filesystem::path(instancePathStd));
     instance->setStaleLockTimeMs(0);
     if (!instance->tryLock())
-        refuse(QStringLiteral("profile"), instancePath, QStringLiteral("Muzaiten or an offline owner holds the profile lock"));
+        refuse("profile", instancePath, "Muzaiten or an offline owner holds the profile lock");
 
     std::vector<LockedStore> locked;
     locked.reserve(stores.size());
-    qint64 bytes = 0;
+    std::int64_t bytes = 0;
     for (Store store : stores) {
         const auto path = sourcePath(generation, store);
-        if (!exists(path)) refuse(store, path, QStringLiteral("The legacy source database is missing"));
+        if (!exists(path)) refuse(store, path, "The legacy source database is missing");
         locked.emplace_back(store, path);
         bytes += locked.back().bytes();
     }
     for (const auto &store : locked) store.checkUnchanged();
 
-    const QString parent = options.scratchParent.isEmpty()
-        ? QString::fromStdString(generation.profile().cache)
+    const std::string parent = options.scratchParent.empty()
+        ? generation.profile().cache
         : options.scratchParent;
-    const auto scratchPath = StorePaths::resolvedPath(pathIn(parent, QStringLiteral("legacy-bridge")).toStdString());
+    const auto scratchPath = StorePaths::resolvedPath(pathIn(parent, "legacy-bridge"));
     for (const auto &dir : {generation.profile().state, generation.profile().data}) {
         const auto sourceDir = StorePaths::resolvedPath(dir);
         if (StorePaths::within(scratchPath, sourceDir) || StorePaths::within(sourceDir, scratchPath))
-            refuse(QStringLiteral("scratch"), parent, QStringLiteral("Choose scratch space outside the source data and state directories"));
+            refuse("scratch", parent, "Choose scratch space outside the source data and state directories");
     }
     auto cut = std::unique_ptr<Capture>(new Capture);
-    cut->m_data->scratch = std::make_unique<Scratch>(parent, QStringLiteral("legacy-bridge"), bytes);
+    cut->m_data->scratch = std::make_unique<Scratch>(parent, "legacy-bridge", bytes);
     auto copies = muzaiten::native::Json::object();
     muzaiten::native::Sha256Hasher digest;
     muzaiten::native::Sha256Hasher identity;
     for (const auto &store : locked) {
         const auto hashes = store.copy(cut->path(store.store), options);
-        const QByteArray storePathUtf8 = store.path.toUtf8();
-        identity.update(std::string_view(storePathUtf8.constData(), static_cast<size_t>(storePathUtf8.size())));
+        const std::string storePathUtf8 = store.path;
+        identity.update(std::string_view(storePathUtf8.data(), static_cast<size_t>(storePathUtf8.size())));
         identity.update(std::string_view("\0", 1));
-        const QByteArray mainId = store.main.identity();
-        identity.update(std::string_view(mainId.constData(), static_cast<size_t>(mainId.size())));
+        const std::string mainId = store.main.identity();
+        identity.update(std::string_view(mainId.data(), static_cast<size_t>(mainId.size())));
         identity.update(std::string_view("\0", 1));
         for (const char *key : {"main_sha256", "wal_sha256"}) {
             const std::string h = muzaiten::native::getString(hashes, key, std::string(64, '-'));
             digest.update(h);
         }
-        copies[muzaiten::jsonqt::jstr(name(store.store))] = hashes;
+        copies[name(store.store)] = hashes;
     }
     for (const auto &store : locked) store.checkUnchanged();
     if (options.retainOwners) {
@@ -966,12 +1023,12 @@ std::unique_ptr<Capture> capture(const StoreGeneration &generation, const Captur
         ReadStore db(store, sourcePath(generation, store), cut->path(store), false, options);
         const auto version = db.version(false);
         db.checkIntegrity();
-        const std::string storeKey = muzaiten::jsonqt::jstr(name(store));
+        const std::string storeKey = name(store);
         versions[storeKey] = version;
         counts[storeKey] = db.counts(version);
     }
     checkCancel(options);
-    cut->m_data->originIdentity = QString::fromStdString(identity.finalizeHex());
+    cut->m_data->originIdentity = identity.finalizeHex();
     cut->m_data->preview = muzaiten::native::Json{
         {"schema", "muzaiten-legacy-source/1"},
         {"ok", true},
@@ -985,32 +1042,32 @@ std::unique_ptr<Capture> capture(const StoreGeneration &generation, const Captur
     return cut;
 }
 
-void withPairSeal(const QString &core, const QString &history, const CaptureOptions &options,
-    const std::function<void(const QString &)> &use)
+void withPairSeal(const std::string &core, const std::string &history, const CaptureOptions &options,
+    const std::function<void(const std::string &)> &use)
 {
     const LockedStore coreStore(Store::Library, core);
     const LockedStore historyStore(Store::History, history);
     if (coreStore.bytes() + historyStore.bytes() > maxCopyBytes)
-        refuse(QStringLiteral("prepared"), core, QStringLiteral("The prepared pair exceeds the sealing size limit"));
+        refuse("prepared", core, "The prepared pair exceeds the sealing size limit");
     muzaiten::native::Sha256Hasher hash;
     for (const auto *held : {&coreStore, &historyStore}) {
-        const QByteArray mainHash = held->main.copy({}, options);
-        hash.update(std::string_view(mainHash.constData(), static_cast<size_t>(mainHash.size())));
-        const QByteArray walHash = held->wal && held->wal->size() ? held->wal->copy({}, options) : QByteArray(64, '-');
-        hash.update(std::string_view(walHash.constData(), static_cast<size_t>(walHash.size())));
-        const auto witness = SourceFile(held->store, held->path + QStringLiteral(".accepted"), false);
-        if (witness.size() > 4096) witness.fail(QStringLiteral("Invalid prepared write witness"));
-        const QByteArray witnessHash = witness.copy({}, options);
-        hash.update(std::string_view(witnessHash.constData(), static_cast<size_t>(witnessHash.size())));
+        const std::string mainHash = held->main.copy({}, options);
+        hash.update(std::string_view(mainHash.data(), static_cast<size_t>(mainHash.size())));
+        const std::string walHash = held->wal && held->wal->size() ? held->wal->copy({}, options) : std::string(64, '-');
+        hash.update(std::string_view(walHash.data(), static_cast<size_t>(walHash.size())));
+        const auto witness = SourceFile(held->store, held->path + ".accepted", false);
+        if (witness.size() > 4096) witness.fail("Invalid prepared write witness");
+        const std::string witnessHash = witness.copy({}, options);
+        hash.update(std::string_view(witnessHash.data(), static_cast<size_t>(witnessHash.size())));
         held->checkUnchanged();
         witness.checkUnchanged();
     }
-    use(QString::fromStdString(hash.finalizeHex()));
+    use(hash.finalizeHex());
 }
 
 namespace {
 
-constexpr qsizetype scrobbleCacheMaxBytes = 4 * 1024 * 1024;
+constexpr std::ptrdiff_t scrobbleCacheMaxBytes = 4 * 1024 * 1024;
 
 muzaiten::native::Json statWitnessJson(const SourceFile &file)
 {
@@ -1035,8 +1092,8 @@ bool statWitnessJsonMatches(const muzaiten::native::Json &stored, const muzaiten
     if (stored == expected) return true;
     if (stored.size() != expected.size()) return false;
     for (const char *key : {"ino", "size", "mtime_sec", "mtime_nsec", "ctime_sec", "ctime_nsec"}) {
-        const auto *sv = muzaiten::jsonqt::findField(stored, key);
-        const auto *ev = muzaiten::jsonqt::findField(expected, key);
+        const auto *sv = muzaiten::native::findField(stored, key);
+        const auto *ev = muzaiten::native::findField(expected, key);
         if (!sv || !ev || *sv != *ev) return false;
     }
     const std::string storedDev = muzaiten::native::getString(stored, "dev");
@@ -1052,31 +1109,31 @@ bool statWitnessJsonMatches(const muzaiten::native::Json &stored, const muzaiten
 
 bool scrobbleWitnessMatches(const muzaiten::native::Json &stored, const muzaiten::native::Json &expected)
 {
-    namespace jsonqt = muzaiten::jsonqt;
+    namespace nj = muzaiten::native;
     if (!stored.is_object() || !expected.is_object()) return false;
     if (stored == expected) return true;
     if (stored.size() != expected.size()) return false;
-    const auto *sLib = jsonqt::findField(stored, "library");
-    const auto *eLib = jsonqt::findField(expected, "library");
+    const auto *sLib = nj::findField(stored, "library");
+    const auto *eLib = nj::findField(expected, "library");
     if (!sLib || !eLib || *sLib != *eLib) return false;
-    const auto *sWalPres = jsonqt::findField(stored, "wal_present");
-    const auto *eWalPres = jsonqt::findField(expected, "wal_present");
+    const auto *sWalPres = nj::findField(stored, "wal_present");
+    const auto *eWalPres = nj::findField(expected, "wal_present");
     if (!sWalPres || !eWalPres || *sWalPres != *eWalPres) return false;
-    if (!statWitnessJsonMatches(jsonqt::fieldObject(stored, "main"),
-                                jsonqt::fieldObject(expected, "main")))
+    if (!statWitnessJsonMatches(nj::getObjectOrEmpty(stored, "main"),
+                                nj::getObjectOrEmpty(expected, "main")))
         return false;
-    const bool hasWal = jsonqt::hasField(expected, "wal");
-    if (jsonqt::hasField(stored, "wal") != hasWal) return false;
-    if (hasWal && !statWitnessJsonMatches(jsonqt::fieldObject(stored, "wal"),
-                                          jsonqt::fieldObject(expected, "wal")))
+    const bool hasWal = nj::hasField(expected, "wal");
+    if (nj::hasField(stored, "wal") != hasWal) return false;
+    if (hasWal && !statWitnessJsonMatches(nj::getObjectOrEmpty(stored, "wal"),
+                                          nj::getObjectOrEmpty(expected, "wal")))
         return false;
     return true;
 }
 
-muzaiten::native::Json scrobbleSourceWitness(const QString &library, const LockedStore &source)
+muzaiten::native::Json scrobbleSourceWitness(const std::string &library, const LockedStore &source)
 {
     std::error_code ec;
-    std::string absLib = std::filesystem::absolute(std::filesystem::path(library.toStdString()), ec).lexically_normal().string();
+    std::string absLib = std::filesystem::absolute(std::filesystem::path(library), ec).lexically_normal().string();
     while (absLib.size() > 1 && absLib.back() == '/') absLib.pop_back();
     muzaiten::native::Json witness{
         {"library", absLib},
@@ -1087,53 +1144,53 @@ muzaiten::native::Json scrobbleSourceWitness(const QString &library, const Locke
     return witness;
 }
 
-std::optional<QHash<QString, QString>> readScrobbleSettingsCache(const QString &cachePath, const muzaiten::native::Json &expectedWitness)
+std::optional<std::unordered_map<std::string, std::string>> readScrobbleSettingsCache(const std::string &cachePath, const muzaiten::native::Json &expectedWitness)
 {
-    namespace jsonqt = muzaiten::jsonqt;
-    if (cachePath.isEmpty()) return std::nullopt;
-    const auto encoded = cachePath.toUtf8();
-    const Fd fd(::open(encoded.constData(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+    namespace nj = muzaiten::native;
+    if (cachePath.empty()) return std::nullopt;
+    const auto encoded = cachePath;
+    const Fd fd(::open(encoded.data(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
     if (fd.get() < 0) return std::nullopt;
     struct stat info{};
     if (::fstat(fd.get(), &info) != 0 || !S_ISREG(info.st_mode) || info.st_uid != ::geteuid()
         || info.st_nlink != 1 || (info.st_mode & 077) != 0
         || info.st_size <= 0 || info.st_size > scrobbleCacheMaxBytes)
         return std::nullopt;
-    QByteArray bytes(static_cast<qsizetype>(info.st_size), Qt::Uninitialized);
-    for (qsizetype done = 0; done < bytes.size();) {
-        const auto got = ::read(fd.get(), bytes.data() + done, static_cast<size_t>(bytes.size() - done));
+    std::string bytes(static_cast<std::size_t>(info.st_size), '\0');
+    for (std::size_t done = 0; done < bytes.size();) {
+        const auto got = ::read(fd.get(), bytes.data() + done, bytes.size() - done);
         if (got < 0 && errno == EINTR) continue;
         if (got <= 0) return std::nullopt;
-        done += got;
+        done += static_cast<std::size_t>(got);
     }
     char extra = 0;
     if (::read(fd.get(), &extra, 1) != 0) return std::nullopt;
-    const auto parsedRoot = jsonqt::parseJsonObject(bytes);
+    const auto parsedRoot = nj::parseJsonObject(bytes);
     if (!parsedRoot) return std::nullopt;
     const auto &root = *parsedRoot;
-    if (jsonqt::intField(root, "version", 0) != 1) return std::nullopt;
-    if (!scrobbleWitnessMatches(jsonqt::fieldObject(root, "witness"), expectedWitness)) return std::nullopt;
-    const auto *settingsVal = jsonqt::findField(root, "settings");
+    if (nj::getInt(root, "version", 0) != 1) return std::nullopt;
+    if (!scrobbleWitnessMatches(nj::getObjectOrEmpty(root, "witness"), expectedWitness)) return std::nullopt;
+    const auto *settingsVal = nj::findField(root, "settings");
     if (!settingsVal || !settingsVal->is_object()) return std::nullopt;
-    QHash<QString, QString> result;
-    qsizetype remaining = scrobbleCacheMaxBytes;
+    std::unordered_map<std::string, std::string> result;
+    std::ptrdiff_t remaining = scrobbleCacheMaxBytes;
     for (auto it = settingsVal->begin(); it != settingsVal->end(); ++it) {
         if (!it.value().is_string()) return std::nullopt;
         const auto &valStr = it.value().get_ref<const std::string &>();
-        const auto keyBytes = static_cast<qsizetype>(it.key().size());
-        const auto valueBytes = static_cast<qsizetype>(valStr.size());
+        const auto keyBytes = static_cast<std::ptrdiff_t>(it.key().size());
+        const auto valueBytes = static_cast<std::ptrdiff_t>(valStr.size());
         if (keyBytes > 512 || valueBytes > 16 * 1024 || keyBytes + valueBytes > remaining) return std::nullopt;
         remaining -= keyBytes + valueBytes;
-        result.insert(QString::fromUtf8(it.key().data(), keyBytes), QString::fromUtf8(valStr.data(), valueBytes));
+        result.insert_or_assign(it.key(), valStr);
     }
     return result;
 }
 
-void writeScrobbleSettingsCache(const QString &cachePath, const muzaiten::native::Json &witness, const QHash<QString, QString> &settings)
+void writeScrobbleSettingsCache(const std::string &cachePath, const muzaiten::native::Json &witness, const std::unordered_map<std::string, std::string> &settings)
 {
-    if (cachePath.isEmpty()) return;
+    if (cachePath.empty()) return;
     std::error_code ec;
-    const std::filesystem::path targetFs = std::filesystem::absolute(std::filesystem::path(cachePath.toStdString()), ec).lexically_normal();
+    const std::filesystem::path targetFs = std::filesystem::absolute(std::filesystem::path(cachePath), ec).lexically_normal();
     const std::string dirPath = targetFs.parent_path().string();
     const Fd dirFd(::open(dirPath.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     struct stat dirInfo{};
@@ -1142,31 +1199,31 @@ void writeScrobbleSettingsCache(const QString &cachePath, const muzaiten::native
         return;
 
     auto settingsObj = muzaiten::native::Json::object();
-    for (auto it = settings.constBegin(); it != settings.constEnd(); ++it)
-        settingsObj[muzaiten::jsonqt::jstr(it.key())] = muzaiten::jsonqt::jstr(it.value());
+    for (const auto &[k, v] : settings)
+        settingsObj[k] = v;
     const muzaiten::native::Json payload{
         {"version", 1},
         {"witness", witness},
         {"settings", std::move(settingsObj)},
     };
-    const QByteArray bytes = muzaiten::jsonqt::toJsonBytes(payload);
-    if (bytes.size() > scrobbleCacheMaxBytes) return;
+    const std::string bytes = muzaiten::native::dumpJson(payload);
+    if (static_cast<std::ptrdiff_t>(bytes.size()) > scrobbleCacheMaxBytes) return;
 
-    const QByteArray baseName = QByteArray::fromStdString(targetFs.filename().string());
-    const QByteArray tempName = baseName + ".tmp." + QByteArray::fromStdString(muzaiten::native::randomHex(16));
-    Fd tempFd(::openat(dirFd.get(), tempName.constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+    const std::string baseName = targetFs.filename().string();
+    const std::string tempName = baseName + ".tmp." + muzaiten::native::randomHex(16);
+    Fd tempFd(::openat(dirFd.get(), tempName.data(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
     if (tempFd.get() < 0) return;
     bool ok = ::fchmod(tempFd.get(), 0600) == 0;
-    for (qsizetype written = 0; ok && written < bytes.size();) {
-        const auto out = ::write(tempFd.get(), bytes.constData() + written, static_cast<size_t>(bytes.size() - written));
+    for (std::size_t written = 0; ok && written < bytes.size();) {
+        const auto out = ::write(tempFd.get(), bytes.data() + written, bytes.size() - written);
         if (out < 0 && errno == EINTR) continue;
         if (out <= 0) ok = false;
-        else written += out;
+        else written += static_cast<std::size_t>(out);
     }
     if (ok) ok = ::fsync(tempFd.get()) == 0;
     tempFd = Fd();
-    if (!ok || ::renameat(dirFd.get(), tempName.constData(), dirFd.get(), baseName.constData()) != 0) {
-        ::unlinkat(dirFd.get(), tempName.constData(), 0);
+    if (!ok || ::renameat(dirFd.get(), tempName.data(), dirFd.get(), baseName.data()) != 0) {
+        ::unlinkat(dirFd.get(), tempName.data(), 0);
         return;
     }
     (void)::fsync(dirFd.get());
@@ -1174,12 +1231,12 @@ void writeScrobbleSettingsCache(const QString &cachePath, const muzaiten::native
 
 } // namespace
 
-QHash<QString, QString> readOriginalScrobbleSettings(const QString &library, const QString &scratchParent,
-    const QString &cachePath)
+std::unordered_map<std::string, std::string> readOriginalScrobbleSettings(const std::string &library, const std::string &scratchParent,
+    const std::string &cachePath)
 {
     const LockedStore source(Store::Library, library);
-    const auto witness = cachePath.isEmpty() ? muzaiten::native::Json::object() : scrobbleSourceWitness(library, source);
-    if (!cachePath.isEmpty()) {
+    const auto witness = cachePath.empty() ? muzaiten::native::Json::object() : scrobbleSourceWitness(library, source);
+    if (!cachePath.empty()) {
         if (auto cached = readScrobbleSettingsCache(cachePath, witness)) {
             source.checkUnchanged();
             return std::move(*cached);
@@ -1189,7 +1246,7 @@ QHash<QString, QString> readOriginalScrobbleSettings(const QString &library, con
     std::unique_ptr<Scratch> scratch;
     auto path = library;
     if (hasWal) {
-        scratch = std::make_unique<Scratch>(scratchParent, QStringLiteral("legacy-scrobble-settings"), source.bytes());
+        scratch = std::make_unique<Scratch>(scratchParent, "legacy-scrobble-settings", source.bytes());
         path = scratch->path(Store::Library);
         source.copy(path, {}, false);
     }
@@ -1198,21 +1255,22 @@ QHash<QString, QString> readOriginalScrobbleSettings(const QString &library, con
     const auto rows = db.prepare("SELECT key,value FROM app_settings WHERE key IN ("
         "'lastfm.sessionKey','lastfm.username','lastfm.apiKey','lastfm.sharedSecret','listenbrainz.token')"
         " OR key GLOB 'scrobble.destination.*.token'");
-    QHash<QString, QString> result;
-    qsizetype remaining = scrobbleCacheMaxBytes;
+    std::unordered_map<std::string, std::string> result;
+    std::ptrdiff_t remaining = scrobbleCacheMaxBytes;
     while (db.next(rows)) {
         const auto keyBytes = sqlite3_column_bytes(rows.get(), 0);
         const auto valueBytes = sqlite3_column_bytes(rows.get(), 1);
         if (keyBytes > 512 || valueBytes > 16 * 1024 || keyBytes + valueBytes > remaining)
-            db.fail(QStringLiteral("The original scrobbler settings exceed their private read limit"));
+            db.fail("The original scrobbler settings exceed their private read limit");
         remaining -= keyBytes + valueBytes;
         const auto text = [&](int column, int length) {
-            return QString::fromUtf8(reinterpret_cast<const char *>(sqlite3_column_text(rows.get(), column)), length);
+            const auto *p = reinterpret_cast<const char *>(sqlite3_column_text(rows.get(), column));
+            return (p != nullptr && length > 0) ? std::string(p, static_cast<std::size_t>(length)) : std::string{};
         };
-        result.insert(text(0, keyBytes), text(1, valueBytes));
+        result.insert_or_assign(text(0, keyBytes), text(1, valueBytes));
     }
     source.checkUnchanged();
-    if (!cachePath.isEmpty()) writeScrobbleSettingsCache(cachePath, witness, result);
+    if (!cachePath.empty()) writeScrobbleSettingsCache(cachePath, witness, result);
     return result;
 }
 

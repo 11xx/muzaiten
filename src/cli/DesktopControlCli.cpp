@@ -1,15 +1,17 @@
 #include "cli/DesktopControlCli.h"
+
 #include "app/StoreGeneration.h"
 #include "app/TimingControl.h"
-#include "runtime/JsonQt.h"
 #include "domain/CoreStore.h"
 #include "ipc/IpcSocket.h"
 #include "native/Deadline.h"
 #include "native/Json.h"
 #include "native/ScopeGuard.h"
 #include "native/Sockets.h"
+#include "native/Utf8.h"
 
 #include <cerrno>
+#include <charconv>
 #include <cstdio>
 #include <fcntl.h>
 #include <filesystem>
@@ -25,53 +27,53 @@
 #include <sys/pidfd.h>
 #endif
 
-using namespace Qt::StringLiterals;
 using muzaiten::native::Json;
-namespace jsonqt = muzaiten::jsonqt;
+namespace nj = muzaiten::native;
 
 namespace {
+
 int printResult(const Json &result, bool json)
 {
-    const bool ok = jsonqt::boolField(result, "ok");
+    const bool ok = nj::getBool(result, "ok", false);
     if (json) {
-        std::puts(muzaiten::native::dumpJsonSafe(result).c_str());
+        std::puts(nj::dumpJsonSafe(result).c_str());
     } else if (!ok) {
-        std::fprintf(stderr, "muzaiten: %s\n", qPrintable(jsonqt::qstr(result, "error")));
-    } else if (jsonqt::hasField(result, "phases")) {
-        for (const auto &row : jsonqt::fieldArray(result, "phases")) {
-            std::printf("%s %.3f %d\n", qPrintable(jsonqt::qstr(row, "phase")),
-                jsonqt::doubleField(row, "ms"), jsonqt::boolField(row, "ok") ? 1 : 0);
+        std::fprintf(stderr, "muzaiten: %s\n", nj::getString(result, "error").c_str());
+    } else if (nj::findField(result, "phases") != nullptr) {
+        for (const auto &row : nj::getArrayOrEmpty(result, "phases")) {
+            std::printf("%s %.3f %d\n", nj::getString(row, "phase").c_str(),
+                nj::getDouble(row, "ms", 0.0), nj::getBool(row, "ok", false) ? 1 : 0);
         }
-    } else if (jsonqt::hasField(result, "plays")) {
-        for (const auto &play : jsonqt::fieldArray(result, "plays"))
-            for (const auto &row : jsonqt::fieldArray(play, "rows")) {
-                std::printf("playback %.3f %s %s %s %d\n", jsonqt::doubleField(row, "ms"),
-                    qPrintable(jsonqt::qstr(row, "process")), qPrintable(jsonqt::qstr(row, "correlation")),
-                    qPrintable(jsonqt::qstr(row, "stage")), jsonqt::boolField(row, "ok") ? 1 : 0);
+    } else if (nj::findField(result, "plays") != nullptr) {
+        for (const auto &play : nj::getArrayOrEmpty(result, "plays"))
+            for (const auto &row : nj::getArrayOrEmpty(play, "rows")) {
+                std::printf("playback %.3f %s %s %s %d\n", nj::getDouble(row, "ms", 0.0),
+                    nj::getString(row, "process").c_str(), nj::getString(row, "correlation").c_str(),
+                    nj::getString(row, "stage").c_str(), nj::getBool(row, "ok", false) ? 1 : 0);
             }
     } else {
-        std::puts(muzaiten::native::dumpJsonSafe(result, 4).c_str());
+        std::puts(nj::dumpJsonSafe(result, 4).c_str());
     }
     return ok ? 0 : 1;
 }
 
 bool validPlaybackReply(const Json &result, const Json &args)
 {
-    const Json *playsVal = jsonqt::findField(result, "plays");
-    if (!playsVal || !playsVal->is_array() || jsonqt::hasField(result, "error")) return false;
+    const Json *playsVal = nj::findField(result, "plays");
+    if (!playsVal || !playsVal->is_array() || nj::findField(result, "error") != nullptr) return false;
     const auto &plays = *playsVal;
-    const auto id = jsonqt::qstr(args, "correlation");
-    const auto stage = jsonqt::qstr(args, "wait");
-    if ((!id.isEmpty() || !stage.isEmpty()) && plays.size() != 1) return false;
-    if (jsonqt::boolField(args, "last") && plays.size() > 1) return false;
+    const auto id = nj::getString(args, "correlation");
+    const auto stage = nj::getString(args, "wait");
+    if ((!id.empty() || !stage.empty()) && plays.size() != 1) return false;
+    if (nj::getBool(args, "last", false) && plays.size() > 1) return false;
     for (const auto &play : plays) {
         if (!play.is_object()) return false;
-        const auto correlation = jsonqt::qstr(play, "correlation");
-        if (correlation.isEmpty() || (!id.isEmpty() && correlation != id)) return false;
-        const auto rows = jsonqt::fieldArray(play, "rows");
+        const auto correlation = nj::getString(play, "correlation");
+        if (correlation.empty() || (!id.empty() && correlation != id)) return false;
+        const auto rows = nj::getArrayOrEmpty(play, "rows");
         if (rows.empty()) return false;
-        if (!stage.isEmpty() && !TimingControl::reached(rows, "stage", stage,
-                                                       TimingControl::hostStage(stage)).value_or(false))
+        if (!stage.empty() && !TimingControl::reached(rows, "stage", stage,
+                                                      TimingControl::hostStage(stage)).value_or(false))
             return false;
     }
     return true;
@@ -102,21 +104,28 @@ std::optional<int> exitStatus(int process, int statFd)
     // Procfs retains field 52 (the wait status) while the exited process is a zombie.
     // A masked field reads as zero, so only a nonzero value overrides the desktop receipt.
     if (statFd >= 0) {
-        QByteArray record;
+        std::string record;
         char buf[4096];
         for (;;) {
             const ssize_t n = ::read(statFd, buf, sizeof(buf));
             if (n > 0) {
-                record.append(buf, static_cast<qsizetype>(n));
+                record.append(buf, static_cast<std::size_t>(n));
                 continue;
             }
             if (n < 0 && errno == EINTR) continue;
             break;
         }
-        const auto fields = record.mid(record.lastIndexOf(')') + 2).simplified().split(' ');
-        bool valid = false;
-        const int status = fields.value(49).toInt(&valid);
-        if (valid && fields.value(0) == "Z" && status != 0) return decode(status);
+        const auto paren = record.rfind(')');
+        if (paren != std::string::npos && paren + 2 < record.size()) {
+            const auto fields = nj::split(nj::simplified(record.substr(paren + 2)), ' ');
+            if (fields.size() > 49 && fields[0] == "Z") {
+                int status = 0;
+                const auto &f = fields[49];
+                const auto [ptr, ec] = std::from_chars(f.data(), f.data() + f.size(), status, 10);
+                if (ec == std::errc{} && ptr == f.data() + f.size() && status != 0)
+                    return decode(status);
+            }
+        }
     }
 #ifdef PIDFD_GET_INFO
     // After reaping, pidfs can retain the wait status independently of procfs.
@@ -124,24 +133,32 @@ std::optional<int> exitStatus(int process, int statFd)
     info.mask = PIDFD_INFO_EXIT;
     if (::ioctl(process, PIDFD_GET_INFO, &info) == 0 && (info.mask & PIDFD_INFO_EXIT)) return decode(info.exit_code);
 #else
-    Q_UNUSED(process);
+    (void)process;
 #endif
     return {};
 }
+
+std::string takeFirst(std::vector<std::string> &v)
+{
+    std::string out = std::move(v.front());
+    v.erase(v.begin());
+    return out;
 }
 
-QString connectToDesktopOwner(muzaiten::native::UnixClientSocket &socket, const QString &stateDir,
-                              const muzaiten::native::Deadline &deadline, bool wait)
+} // namespace
+
+std::string connectToDesktopOwner(muzaiten::native::UnixClientSocket &socket, const std::string &stateDir,
+                                  const muzaiten::native::Deadline &deadline, bool wait)
 {
-    const std::string encodedPath = IpcSocket::controlPath(stateDir.toStdString());
+    const std::string encodedPath = IpcSocket::controlPath(stateDir);
     std::string socketError;
-    if (!IpcSocket::validateSocketPath(encodedPath, &socketError)) return QString::fromStdString(socketError);
+    if (!IpcSocket::validateSocketPath(encodedPath, &socketError)) return socketError;
     int inotifyFd = -1;
     const auto closeInotify = muzaiten::native::makeScopeGuard([&] {
         if (inotifyFd >= 0) ::close(inotifyFd);
     });
     if (wait) {
-        if (!IpcSocket::ensureSocketDirectory(encodedPath, &socketError)) return QString::fromStdString(socketError);
+        if (!IpcSocket::ensureSocketDirectory(encodedPath, &socketError)) return socketError;
         std::error_code ec;
         const auto watchDir = std::filesystem::absolute(std::filesystem::path(encodedPath), ec).parent_path();
         inotifyFd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
@@ -155,19 +172,19 @@ QString connectToDesktopOwner(muzaiten::native::UnixClientSocket &socket, const 
     }
     for (;;) {
         if (socket.connect(encodedPath, static_cast<int>(deadline.remainingTimeMs()))) return {};
-        if (!wait) return u"No running desktop owns this profile"_s;
+        if (!wait) return "No running desktop owns this profile";
         const auto remaining = deadline.remainingTimeMs();
-        if (deadline.hasExpired() || remaining <= 0) return u"Timed out waiting for the profile owner"_s;
-        if (inotifyFd < 0) return u"The profile runtime directory is unavailable"_s;
+        if (deadline.hasExpired() || remaining <= 0) return "Timed out waiting for the profile owner";
+        if (inotifyFd < 0) return "The profile runtime directory is unavailable";
         socket.close();
         pollfd pfd{inotifyFd, POLLIN, 0};
         int ready = 0;
         do {
             const auto left = deadline.remainingTimeMs();
-            if (left <= 0) return u"Timed out waiting for the profile owner"_s;
+            if (left <= 0) return "Timed out waiting for the profile owner";
             ready = ::poll(&pfd, 1, static_cast<int>(left));
         } while (ready < 0 && errno == EINTR);
-        if (ready <= 0) return u"Timed out waiting for the profile owner"_s;
+        if (ready <= 0) return "Timed out waiting for the profile owner";
         alignas(struct inotify_event) char buf[4096];
         for (;;) {
             const ssize_t n = ::read(inotifyFd, buf, sizeof(buf));
@@ -178,61 +195,71 @@ QString connectToDesktopOwner(muzaiten::native::UnixClientSocket &socket, const 
     }
 }
 
-int runDesktopControlCli(const QString &command, QStringList arguments, bool json)
+int runDesktopControlCli(const std::string &command, std::vector<std::string> arguments, bool json)
 {
-    const auto fail = [json](const QString &message) {
-        return printResult(Json{{"ok", false}, {"error", jsonqt::jstr(message)}}, json);
+    const auto fail = [json](std::string_view message) {
+        return printResult(Json{{"ok", false}, {"error", std::string(message)}}, json);
     };
-    const bool playback = command == u"playback-timing";
-    const bool navigation = command == u"navigate";
-    const bool phaseWait = playback || command == u"startup";
+    const bool playback = command == "playback-timing";
+    const bool navigation = command == "navigate";
+    const bool phaseWait = playback || command == "startup";
     bool wait = false;
     int timeout = 5000;
     Json args = Json::object();
     if (navigation) {
-        if (arguments.isEmpty() || arguments.first().startsWith(u"--")) return fail(u"navigate needs a target"_s);
-        args["target"] = jsonqt::jstr(arguments.takeFirst());
+        if (arguments.empty() || arguments.front().starts_with("--")) return fail("navigate needs a target");
+        args["target"] = takeFirst(arguments);
     }
-    while (!arguments.isEmpty()) {
-        const auto flag = arguments.takeFirst();
-        if (flag == u"--wait" && !wait) {
+    while (!arguments.empty()) {
+        const auto flag = takeFirst(arguments);
+        if (flag == "--wait" && !wait) {
             wait = true;
             if (phaseWait) {
-                if (arguments.isEmpty() || arguments.first().isEmpty() || arguments.first().startsWith(u"--"))
-                    return fail(u"--wait needs a stage or phase name"_s);
-                args["wait"] = jsonqt::jstr(arguments.takeFirst());
+                if (arguments.empty() || arguments.front().empty() || arguments.front().starts_with("--"))
+                    return fail("--wait needs a stage or phase name");
+                args["wait"] = takeFirst(arguments);
             } else {
                 args["wait"] = true;
             }
-        } else if (flag == u"--timeout" && !arguments.isEmpty()) {
-            bool ok = false;
-            timeout = arguments.takeFirst().toInt(&ok);
-            if (!ok || timeout < 0 || timeout > 3600000) return fail(u"Timeout must be 0 to 3600000 ms"_s);
-        } else if (playback && flag == u"--correlation" && !arguments.isEmpty()
-            && !jsonqt::hasField(args, "last") && !jsonqt::hasField(args, "correlation")) {
-            const auto id = arguments.takeFirst();
-            if (!id.startsWith(u"attempt-") || id.mid(8).toULongLong() == 0) return fail(u"Expected an attempt ID"_s);
-            args["correlation"] = jsonqt::jstr(id);
-        } else if (playback && flag == u"--last" && !jsonqt::hasField(args, "correlation") && !jsonqt::hasField(args, "last")) {
+        } else if (flag == "--timeout" && !arguments.empty()) {
+            const auto raw = takeFirst(arguments);
+            int parsed = 0;
+            const auto [ptr, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), parsed, 10);
+            if (ec != std::errc{} || ptr != raw.data() + raw.size() || parsed < 0 || parsed > 3600000)
+                return fail("Timeout must be 0 to 3600000 ms");
+            timeout = parsed;
+        } else if (playback && flag == "--correlation" && !arguments.empty()
+            && nj::findField(args, "last") == nullptr && nj::findField(args, "correlation") == nullptr) {
+            const auto id = takeFirst(arguments);
+            std::uint64_t attemptNum = 0;
+            bool validId = id.starts_with("attempt-") && id.size() > 8;
+            if (validId) {
+                const auto [ptr, ec] = std::from_chars(id.data() + 8, id.data() + id.size(), attemptNum, 10);
+                validId = (ec == std::errc{} && ptr == id.data() + id.size() && attemptNum != 0);
+            }
+            if (!validId) return fail("Expected an attempt ID");
+            args["correlation"] = id;
+        } else if (playback && flag == "--last" && nj::findField(args, "correlation") == nullptr
+            && nj::findField(args, "last") == nullptr) {
             args["last"] = true;
         } else {
-            return fail(u"Invalid desktop control arguments"_s);
+            return fail("Invalid desktop control arguments");
         }
     }
-    if (command == u"ui-state" && (wait || timeout != 5000)) return fail(u"ui state takes no options"_s);
+    if (command == "ui-state" && (wait || timeout != 5000)) return fail("ui state takes no options");
     muzaiten::native::Deadline deadline(timeout);
     const auto generation = StoreGeneration::process();
     if (const auto core = generation.selectedCore())
         args["store_generation"] = core->generationId().text();
     const std::string stateDir = AppPaths::stateDir(generation.profile(), false);
     muzaiten::native::UnixClientSocket socket;
-    const bool awaitOwner = wait && (command == u"instance" || command == u"startup");
+    const bool awaitOwner = wait && (command == "instance" || command == "startup");
     if (playback) {
         args["profile"] = IpcSocket::profileId(stateDir);
         const std::string encodedServer = IpcSocket::serverPath(stateDir);
         if (!socket.connect(encodedServer, static_cast<int>(deadline.remainingTimeMs())))
-            return fail(u"No running runtime owns this profile"_s);
-    } else if (const auto error = connectToDesktopOwner(socket, QString::fromStdString(stateDir), deadline, awaitOwner); !error.isEmpty()) {
+            return fail("No running runtime owns this profile");
+    } else if (const auto error = connectToDesktopOwner(socket, stateDir, deadline, awaitOwner); !error.empty()) {
         return fail(error);
     }
     int statFd = -1;
@@ -242,9 +269,9 @@ int runDesktopControlCli(const QString &command, QStringList arguments, bool jso
         if (statFd >= 0) ::close(statFd);
         if (process >= 0) ::close(process);
     });
-    if (command == u"quit" && wait) {
+    if (command == "quit" && wait) {
         process = peerProcess(socket.fd(), pid);
-        if (process < 0) return fail(u"Could not identify the desktop process"_s);
+        if (process < 0) return fail("Could not identify the desktop process");
         const std::string statPath = "/proc/" + std::to_string(pid) + "/stat";
         statFd = ::open(statPath.c_str(), O_RDONLY | O_CLOEXEC);
         if (statFd >= 0) {
@@ -256,22 +283,22 @@ int runDesktopControlCli(const QString &command, QStringList arguments, bool jso
         }
     }
     args["timeout_ms"] = static_cast<int64_t>(deadline.remainingTimeMs());
-    const Json request{{"command", jsonqt::jstr(command)}, {"args", args}};
-    const std::string encodedRequest = muzaiten::native::dumpJsonSafe(request) + '\n';
+    const Json request{{"command", command}, {"args", args}};
+    const std::string encodedRequest = nj::dumpJsonSafe(request) + '\n';
     (void)socket.writeAll(encodedRequest, static_cast<int>(deadline.remainingTimeMs()));
     const auto replyLine = socket.readLine(16 * 1024 * 1024, static_cast<int>(deadline.remainingTimeMs()));
     Json result = Json::object();
     if (replyLine.has_value()) {
-        const auto parsed = muzaiten::native::parseJson(*replyLine);
+        const auto parsed = nj::parseJson(*replyLine);
         if (parsed && parsed->is_object()) result = *parsed;
-        const Json *okVal = jsonqt::findField(result, "ok");
-        if (!okVal || !okVal->is_boolean()) return fail(playback ? u"Invalid runtime reply"_s : u"Invalid desktop reply"_s);
+        const Json *okVal = nj::findField(result, "ok");
+        if (!okVal || !okVal->is_boolean()) return fail(playback ? "Invalid runtime reply" : "Invalid desktop reply");
         if (!okVal->get<bool>()) return printResult(result, json);
-        if (playback && !validPlaybackReply(result, args)) return fail(u"Invalid playback timing reply"_s);
+        if (playback && !validPlaybackReply(result, args)) return fail("Invalid playback timing reply");
     } else if (deadline.hasExpired() || socket.lastError() == muzaiten::native::SocketError::Timeout) {
-        return fail(playback ? u"Timed out waiting for playback timing"_s : u"Timed out waiting for the desktop"_s);
+        return fail(playback ? "Timed out waiting for playback timing" : "Timed out waiting for the desktop");
     } else if (process < 0) {
-        return fail(playback ? u"Runtime disconnected before replying"_s : u"Desktop disconnected before replying"_s);
+        return fail(playback ? "Runtime disconnected before replying" : "Desktop disconnected before replying");
     }
     if (process >= 0) {
         pollfd event{process, POLLIN, 0};
@@ -279,12 +306,12 @@ int runDesktopControlCli(const QString &command, QStringList arguments, bool jso
         do {
             ready = ::poll(&event, 1, static_cast<int>(deadline.remainingTimeMs()));
         } while (ready < 0 && errno == EINTR);
-        if (ready <= 0 || !(event.revents & POLLIN)) return fail(u"Timed out waiting for process exit"_s);
-        const auto code = exitStatus(process, statFd).value_or(jsonqt::intField(result, "exit_code", -1));
+        if (ready <= 0 || !(event.revents & POLLIN)) return fail("Timed out waiting for process exit");
+        const auto code = exitStatus(process, statFd).value_or(nj::getInt(result, "exit_code", -1));
         result["pid"] = static_cast<int64_t>(pid);
         result["exit_code"] = code >= 0 ? Json(code) : Json(nullptr);
         result["exited"] = true;
-        if (code != 0 || !jsonqt::boolField(result, "ok")) {
+        if (code != 0 || !nj::getBool(result, "ok", false)) {
             result["ok"] = false;
             result["error"] = "Desktop shutdown failed";
         }

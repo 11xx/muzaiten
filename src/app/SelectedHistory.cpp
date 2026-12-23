@@ -1,30 +1,29 @@
 #include "app/AppCore.h"
 
-#include "runtime/JsonQt.h"
 #include "core/MediaRef.h"
 #include "domain/DomainCoordinator.h"
 #include "extensions/ExtensionHost.h"
-#include "native/Crypto.h"
-#include "native/Json.h"
-#include "player/PlayerCore.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
+#include "native/Crypto.h"
+#include "native/Json.h"
+#include "native/ScopeGuard.h"
+#include "player/PlayerCore.h"
 #include "projections/HistoryAffinityProjection.h"
 
-#include "native/ScopeGuard.h"
-
 #include <algorithm>
+#include <format>
 
 StoreFile AppCore::legacyHistoryFile() const
 {
     return m_selectedHistory ? StoreFile{} : m_stores.history(false);
 }
 
-void AppCore::historyFailed(const QString &error)
+void AppCore::historyFailed(const std::string &error)
 {
     m_historyStorageFailed = true;
-    notice(QStringLiteral("Listening history write failed: %1").arg(error), 15000);
+    notice(std::format("Listening history write failed: {}", error), 15000);
 }
 
 void AppCore::recoverScrobbleDelivery()
@@ -32,7 +31,7 @@ void AppCore::recoverScrobbleDelivery()
     using namespace muzaiten;
     const auto snapshot = domain::HistoryStore::open(*m_selectedHistory);
     if (!snapshot) {
-        historyFailed(QString::fromStdString(snapshot.error().detail));
+        historyFailed(snapshot.error().detail);
         return;
     }
     for (;;) {
@@ -41,12 +40,12 @@ void AppCore::recoverScrobbleDelivery()
         for (const auto &id : staged) {
             const auto row = snapshot->find(id);
             if (!row) {
-                historyFailed(QString::fromStdString(row.error().detail));
+                historyFailed(row.error().detail);
                 return;
             }
             const bool native = *row && musicdata::textMember(musicdata::decodeRecord((*row)->body), "witness") == "native-player";
             if (!(native ? m_delivery->accept(id) : m_delivery->discard(id))) {
-                historyFailed(QString::fromStdString(m_delivery->lastError()));
+                historyFailed(m_delivery->lastError());
                 return;
             }
         }
@@ -58,40 +57,38 @@ void AppCore::recoverSelectedSessionListens()
     using namespace muzaiten::domain;
     if (m_shutdownStarted) return;
     const auto snapshot = HistoryStore::open(*m_selectedHistory);
-    if (!snapshot) return historyFailed(QString::fromStdString(snapshot.error().detail));
+    if (!snapshot) return historyFailed(snapshot.error().detail);
     if (!m_startupListenFrontier) {
         const auto installed = snapshot->installation();
-        if (!installed) return historyFailed(QString::fromStdString(installed.error().detail));
+        if (!installed) return historyFailed(installed.error().detail);
         // Only the startup owner has reconciled these receipts with its write
         // witness. Live writes publish their association after acknowledgement.
         m_startupListenFrontier = installed->frontier;
     }
     const auto pending = snapshot->nextNativeListenAssociation(*m_startupListenFrontier);
-    if (!pending) return historyFailed(QString::fromStdString(pending.error().detail));
+    if (!pending) return historyFailed(pending.error().detail);
     if (*pending) {
-        publishSelectedSessionListen(QString::fromStdString((*pending)->listen), (*pending)->scope, true);
+        publishSelectedSessionListen((*pending)->listen, (*pending)->scope, true);
         return;
     }
     for (;;) {
         auto staged = m_delivery->nextSessionListen();
-        if (!staged) return historyFailed(QString::fromStdString(staged.error()));
+        if (!staged) return historyFailed(staged.error());
         if (!*staged) return;
         const auto &row = **staged;
         const auto accepted = snapshot->hasNativeListenReceipt(row.listen);
-        if (!accepted) return historyFailed(QString::fromStdString(accepted.error().detail));
+        if (!accepted) return historyFailed(accepted.error().detail);
         if (!*accepted) {
             if (!m_delivery->retireSessionListen(row.listen))
-                return historyFailed(QString::fromStdString(m_delivery->lastError()));
+                return historyFailed(m_delivery->lastError());
             continue;
         }
         m_extensions->correlateSessionListen(
-            QString::fromStdString(row.extension), QString::fromStdString(row.session),
-            QString::fromStdString(row.listen), QString::fromStdString(row.recording),
-            QString::fromStdString(row.occurrence), QString::fromStdString(row.connection),
-            [this, id = row.listen](bool ok, const QString &problem) {
+            row.extension, row.session, row.listen, row.recording, row.occurrence, row.connection,
+            [this, id = row.listen](bool ok, const std::string &problem) {
                 if (!ok) return historyFailed(problem);
                 if (!m_delivery->retireSessionListen(id))
-                    return historyFailed(QString::fromStdString(m_delivery->lastError()));
+                    return historyFailed(m_delivery->lastError());
                 recoverSelectedSessionListens();
             });
         return;
@@ -105,35 +102,35 @@ void AppCore::finishSelectedListen()
     }
 }
 
-void AppCore::publishSelectedSessionListen(const QString &id, const muzaiten::domain::NativeListenAssociation &scope,
+void AppCore::publishSelectedSessionListen(const std::string &id, const muzaiten::domain::NativeListenAssociation &scope,
     bool recovering)
 {
     using namespace muzaiten::domain;
     ++m_pendingSelectedListens;
     const auto retired = [this, recovering](CoreResult<void> result) {
-        if (!result) historyFailed(QString::fromStdString(result.error().detail));
+        if (!result) historyFailed(result.error().detail);
         finishSelectedListen();
         if (result && recovering) recoverSelectedSessionListens();
     };
-    m_extensions->correlateSessionListen(QString::fromStdString(scope.extension), QString::fromStdString(scope.session), id,
-        QString::fromStdString(scope.recording), QString::fromStdString(scope.occurrence), QString::fromStdString(scope.connection),
-        [this, id, retired](bool ok, const QString &problem) {
+    m_extensions->correlateSessionListen(scope.extension, scope.session, id,
+        scope.recording, scope.occurrence, scope.connection,
+        [this, id, retired](bool ok, const std::string &problem) {
             if (!ok) {
                 historyFailed(problem);
                 finishSelectedListen();
                 return;
             }
-            const auto sent = m_catalogueOwner->submit(m_alive.token(), RetireNativeListenAssociation{id.toStdString()}, retired);
+            const auto sent = m_catalogueOwner->submit(m_alive.token(), RetireNativeListenAssociation{id}, retired);
             if (!sent) retired(std::unexpected(sent.error()));
         });
 }
 
-void AppCore::recordSelectedListen(const Track &track, qint64 startedAt, const QStringList &owed,
+void AppCore::recordSelectedListen(const Track &track, std::int64_t startedAt, const std::vector<std::string> &owed,
     std::function<void()> accepted)
 {
     using namespace muzaiten::domain;
     using namespace muzaiten::musicdata;
-    if (!m_catalogueOwner) return historyFailed(QStringLiteral("History writer is unavailable"));
+    if (!m_catalogueOwner) return historyFailed("History writer is unavailable");
     ListenCommand command{TypeId::mint("listen").format(), {}, {}, {}, {}};
     auto at = object();
     setMember(at, "utc", Value{static_cast<std::uint64_t>(startedAt) * 1000});
@@ -209,8 +206,7 @@ void AppCore::recordSelectedListen(const Track &track, qint64 startedAt, const Q
         if (!get<Value::Map>(&source)->empty()) command.source = encodeRecord(source);
     }
     command.snapshot = muzaiten::native::dumpJson(ListenHistoryStore::trackSnapshot(track));
-    const std::string idStd = command.id;
-    const auto id = QString::fromStdString(idStd);
+    const std::string id = command.id;
     if (m_player && m_extensions && track.hasServiceSource()) {
         if (const auto scope = m_player->admittedReportScope(track)) {
             std::string extId = m_player->activeSource().extensionId;
@@ -227,25 +223,25 @@ void AppCore::recordSelectedListen(const Track &track, qint64 startedAt, const Q
             }
         }
     }
-    const bool staged = m_delivery->owe({idStd, startedAt, track}, muzaiten::jsonqt::stdListFromQStrList(owed), false) >= 0;
-    if (!staged) historyFailed(QString::fromStdString(m_delivery->lastError()));
+    const bool staged = m_delivery->owe({id, startedAt, track}, owed, false) >= 0;
+    if (!staged) historyFailed(m_delivery->lastError());
     ++m_pendingSelectedListens;
     const std::string listenFileId = track.localFile ? track.localFile->id : std::string{};
     const std::string listenRecId = !command.recording.empty()
         ? command.recording
         : (track.localCatalogue ? track.localCatalogue->canonicalRecording : std::string{});
-    const auto done = [this, id, idStd, association = command.association, accepted = std::move(accepted), staged,
+    const auto done = [this, id, association = command.association, accepted = std::move(accepted), staged,
                        listenFileId, listenRecId, startedAt](CoreResult<NativeListenOutcome> result) {
         const auto drained = muzaiten::native::makeScopeGuard([this] { finishSelectedListen(); });
         if (!result) {
             // An ambiguous write leaves the private effects for recovery at
             // the next acknowledged History cut.
-            historyFailed(QString::fromStdString(result.error().detail));
+            historyFailed(result.error().detail);
             return;
         }
         if (m_playingListenId == id) m_acceptedPlayingListenId = id;
         if (association) {
-            if (m_player) m_player->attachListenId(association->session, idStd);
+            if (m_player) m_player->attachListenId(association->session, id);
             publishSelectedSessionListen(id, *association);
         }
         if (m_selectedHistory) {
@@ -254,15 +250,15 @@ void AppCore::recordSelectedListen(const Track &track, qint64 startedAt, const Q
                 delta->recordListen(listenFileId, listenRecId, startedAt, /*isImported=*/false);
             }
         }
-        if (staged && !m_delivery->accept(idStd)) {
-            historyFailed(QString::fromStdString(m_delivery->lastError()));
+        if (staged && !m_delivery->accept(id)) {
+            historyFailed(m_delivery->lastError());
             return;
         }
         accepted();
     };
     auto sent = m_catalogueOwner->submit(m_alive.token(), std::move(command), done);
     if (!sent) {
-        m_delivery->discard(idStd);
+        m_delivery->discard(id);
         done(std::unexpected(sent.error()));
         return;
     }
@@ -276,9 +272,9 @@ bool AppCore::recordSelectedHistoryEvent(std::string kind, const muzaiten::nativ
     if (!m_catalogueOwner) return false;
     auto sent = m_catalogueOwner->submit(m_alive.token(), HistoryRuntimeRecord{TypeId::mint("evidence").format(),
         std::move(kind), muzaiten::native::dumpJson(body)}, [this](CoreResult<void> result) {
-            if (!result) historyFailed(QString::fromStdString(result.error().detail));
+            if (!result) historyFailed(result.error().detail);
         });
-    if (!sent) historyFailed(QString::fromStdString(sent.error().detail));
+    if (!sent) historyFailed(sent.error().detail);
     return bool(sent);
 }
 
@@ -310,7 +306,7 @@ muzaiten::musicdata::Value backfillEvidence(std::string_view id, std::string_vie
     return body;
 }
 
-}
+} // namespace
 
 void AppCore::publishBackfillPage(std::string account, ScrobbleBackfill::Observations rows,
     ScrobbleBackfill::PageReply reply)
@@ -381,7 +377,7 @@ void AppCore::publishBackfillPage(std::string account, ScrobbleBackfill::Observa
                 {"artist", row.artist},
                 {"album", row.album},
                 {"recording_mbid", row.mbRecordingId},
-                {"source_row", muzaiten::jsonqt::parseJsonObject(QByteArray::fromStdString(row.providerEvidence)).value_or(Json::object())},
+                {"source_row", muzaiten::native::parseJsonObject(row.providerEvidence).value_or(Json::object())},
             });
             const Bytes provider(reinterpret_cast<const std::uint8_t *>(providerJson.data()),
                                  reinterpret_cast<const std::uint8_t *>(providerJson.data() + providerJson.size()));
@@ -410,34 +406,31 @@ void AppCore::publishBackfillPage(std::string account, ScrobbleBackfill::Observa
         [this, reply](CoreResult<HistoryCommit> result) {
             if (result) reply(static_cast<int>(result->insertedObservations), {});
             else {
-                historyFailed(QString::fromStdString(result.error().detail));
+                historyFailed(result.error().detail);
                 reply(0, result.error().detail);
             }
         });
     if (!submitted) reply(0, submitted.error().detail);
 }
 
-QString AppCore::backfillMeta(const QString &key) const
+std::string AppCore::backfillMeta(const std::string &key) const
 {
-    const std::string k = key.toStdString();
-    if (m_delivery) return QString::fromStdString(m_delivery->metaValue(k));
-    if (m_listenHistory) return QString::fromStdString(m_listenHistory->metaValue(k));
+    if (m_delivery) return m_delivery->metaValue(key);
+    if (m_listenHistory) return m_listenHistory->metaValue(key);
     return {};
 }
 
-void AppCore::setBackfillMeta(const QString &key, const QString &value)
+void AppCore::setBackfillMeta(const std::string &key, const std::string &value)
 {
-    const std::string k = key.toStdString();
-    const std::string v = value.toStdString();
     if (m_delivery) {
-        if (!m_delivery->setMetaValue(k, v)) historyFailed(QString::fromStdString(m_delivery->lastError()));
-    } else if (m_listenHistory && !m_listenHistory->setMetaValue(k, v)) {
-        historyFailed(QString::fromStdString(m_listenHistory->lastError()));
+        if (!m_delivery->setMetaValue(key, value)) historyFailed(m_delivery->lastError());
+    } else if (m_listenHistory && !m_listenHistory->setMetaValue(key, value)) {
+        historyFailed(m_listenHistory->lastError());
     }
 }
 
 bool AppCore::canResumeListenBrainzBackfill() const
 {
-    return !backfillMeta(QString::fromStdString(ScrobbleBackfill::OldestTsMetaKey)).isEmpty()
-        && backfillMeta(QString::fromStdString(ScrobbleBackfill::CanceledMetaKey)).isEmpty();
+    return !backfillMeta(ScrobbleBackfill::OldestTsMetaKey).empty()
+        && backfillMeta(ScrobbleBackfill::CanceledMetaKey).empty();
 }

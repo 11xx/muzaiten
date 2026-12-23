@@ -105,9 +105,19 @@ QStringList historyPaths(RuntimeFixture &runtime)
 
 QStringList usedPaths(AppCore &core)
 {
-    QStringList paths = muzaiten::jsonqt::qstrList(core.m_radioSession->constraintState(), "usedPaths");
+    QStringList paths;
+    for (const auto &s : muzaiten::native::getStringList(core.m_radioSession->constraintState(), "usedPaths")) {
+        paths.append(QString::fromStdString(s));
+    }
     paths.sort();
     return paths;
+}
+
+std::unordered_set<std::string> toStdSet(const QStringList &items)
+{
+    std::unordered_set<std::string> out;
+    for (const auto &s : items) out.insert(s.toStdString());
+    return out;
 }
 
 } // namespace
@@ -162,7 +172,7 @@ private slots:
         const QStringList played = pathsOf(m_core->player()->queue(), 1);
         QCOMPARE(played.size(), 5);
         QCOMPARE(historyPaths(*m_runtime), played);
-        QCOMPARE(m_core->m_radioPickPaths, QSet<QString>(played.cbegin(), played.cend()));
+        QCOMPARE(m_core->m_radioPickPaths, toStdSet(played));
     }
 
     // Caller-visible claim: a pick that never plays leaves the repeat and
@@ -256,7 +266,7 @@ private slots:
         const QVector<LibraryTrack> library = pool(2);
         startSession(library);
         for (const LibraryTrack &entry : library) {
-            QVERIFY(m_core->setTrackFlagForSong(QString::fromStdString(entry.track.path), QStringLiteral("never_radio"), true));
+            QVERIFY(m_core->setTrackFlagForSong(entry.track.path, "never_radio", true));
         }
 
         emit m_playback->finished();
@@ -294,7 +304,7 @@ private slots:
         QCOMPARE(m_playback->state(), PlaybackBackend::State::Stopped);
         QVERIFY(historyPaths(*m_runtime).isEmpty());
         QCOMPARE(usedPaths(*m_core), QStringList{QString::fromStdString(m_seed.path)});
-        QVERIFY(m_core->m_radioPickPaths.isEmpty());
+        QVERIFY(m_core->m_radioPickPaths.empty());
 
         skipCandidate = false;
         m_core->player()->playAt(0);
@@ -306,7 +316,7 @@ private slots:
         QStringList expectedSingle{QString::fromStdString(m_seed.path), singlePathQ};
         expectedSingle.sort();
         QCOMPARE(usedPaths(*m_core), expectedSingle);
-        QCOMPARE(m_core->m_radioPickPaths, QSet<QString>{singlePathQ});
+        QCOMPARE(m_core->m_radioPickPaths, toStdSet({singlePathQ}));
 
         // Two same-artist candidates: skipping the prepared pick leaves the
         // artist unthrottled so the fallback plays and commits once.
@@ -336,7 +346,7 @@ private slots:
         QStringList expectedFallback{QString::fromStdString(m_seed.path), fallbackPathQ};
         expectedFallback.sort();
         QCOMPARE(usedPaths(*m_core), expectedFallback);
-        QCOMPARE(m_core->m_radioPickPaths, QSet<QString>{fallbackPathQ});
+        QCOMPARE(m_core->m_radioPickPaths, toStdSet({fallbackPathQ}));
     }
 
     // Caller-visible claim: a JIT pick deferred for DSD takeover is not
@@ -396,7 +406,7 @@ private slots:
         QCOMPARE(pathsOf(m_core->player()->queue()), QStringList{QString::fromStdString(m_seed.path)});
         QVERIFY(historyPaths(*m_runtime).isEmpty());
         QCOMPARE(usedPaths(*m_core), QStringList{QString::fromStdString(m_seed.path)});
-        QVERIFY(m_core->m_radioPickPaths.isEmpty());
+        QVERIFY(m_core->m_radioPickPaths.empty());
 
         m_core->player()->resolveDsdTakeover(false);
 
@@ -407,7 +417,7 @@ private slots:
         QStringList expectedDecline{QString::fromStdString(m_seed.path), declinePcmQ};
         expectedDecline.sort();
         QCOMPARE(usedPaths(*m_core), expectedDecline);
-        QCOMPARE(m_core->m_radioPickPaths, QSet<QString>{declinePcmQ});
+        QCOMPARE(m_core->m_radioPickPaths, toStdSet({declinePcmQ}));
 
         // 2. Accepted takeover control: commits once and plays in NativeDsd mode.
         m_core->player()->setPlaybackStartPlanner({});
@@ -421,7 +431,7 @@ private slots:
         QVERIFY(m_core->player()->pendingDsdTakeoverRequest().has_value());
         QCOMPARE(historyPaths(*m_runtime).size(), historyBeforeAccept);
         QCOMPARE(usedPaths(*m_core), QStringList{QString::fromStdString(m_seed.path)});
-        QVERIFY(m_core->m_radioPickPaths.isEmpty());
+        QVERIFY(m_core->m_radioPickPaths.empty());
 
         m_core->player()->resolveDsdTakeover(true);
 
@@ -436,7 +446,7 @@ private slots:
         QStringList expectedAccept{QString::fromStdString(m_seed.path), acceptDsdQ};
         expectedAccept.sort();
         QCOMPARE(usedPaths(*m_core), expectedAccept);
-        QCOMPARE(m_core->m_radioPickPaths, QSet<QString>{acceptDsdQ});
+        QCOMPARE(m_core->m_radioPickPaths, toStdSet({acceptDsdQ}));
 
         // 3. Superseded while deferred: stop() cancels pending takeover and late
         // resolveDsdTakeover(true) is a no-op with zero commit.
@@ -456,7 +466,7 @@ private slots:
         QCOMPARE(pathsOf(m_core->player()->queue()), QStringList{QString::fromStdString(m_seed.path)});
         QCOMPARE(historyPaths(*m_runtime).size(), historyBeforeSupersede);
         QCOMPARE(usedPaths(*m_core), QStringList{QString::fromStdString(m_seed.path)});
-        QVERIFY(m_core->m_radioPickPaths.isEmpty());
+        QVERIFY(m_core->m_radioPickPaths.empty());
     }
 
     // Caller-visible claim: in a permanent single-anchor JIT session, an
@@ -510,10 +520,10 @@ private slots:
         preState["albumGroupCounts"] = muzaiten::native::Json{{"album:shared-pinned", 1}};
         pinnedSession->restoreConstraintState(preState);
         m_core->m_radioSession = std::move(pinnedSession);
-        m_core->m_radioSessionKind = QStringLiteral("seeded");
-        m_core->m_radioSessionSeedPath = QString::fromStdString(m_seed.path);
-        m_core->m_radioSessionSeedPaths = {QString::fromStdString(m_seed.path)};
-        m_core->m_radioSessionAnchorMode = QStringLiteral("pinned");
+        m_core->m_radioSessionKind = "seeded";
+        m_core->m_radioSessionSeedPath = m_seed.path;
+        m_core->m_radioSessionSeedPaths = {m_seed.path};
+        m_core->m_radioSessionAnchorMode = "pinned";
         m_core->setRadioBatchSize(1);
         m_core->player()->setRadioActive(true);
         m_core->installRadioProvider(/*markPicksAsRadio=*/true);
@@ -529,10 +539,10 @@ private slots:
         const muzaiten::native::Json stateAfter = m_core->m_radioSession->constraintState();
         QVERIFY(!usedPaths(*m_core).contains(missingPathQ));
         QVERIFY(usedPaths(*m_core).contains(playablePathQ));
-        const QStringList usedKeys = muzaiten::jsonqt::qstrList(stateAfter, "usedSongKeys");
-        QVERIFY(!usedKeys.contains(QString::fromStdString(missing.candidate.songKey)));
-        QVERIFY(usedKeys.contains(QString::fromStdString(playable.candidate.songKey)));
-        QCOMPARE(muzaiten::jsonqt::intField(muzaiten::jsonqt::fieldObject(stateAfter, "albumGroupCounts"),
+        const auto usedKeys = muzaiten::native::getStringList(stateAfter, "usedSongKeys");
+        QVERIFY(std::ranges::find(usedKeys, missing.candidate.songKey) == usedKeys.end());
+        QVERIFY(std::ranges::find(usedKeys, playable.candidate.songKey) != usedKeys.end());
+        QCOMPARE(muzaiten::native::getInt(muzaiten::native::getObjectOrEmpty(stateAfter, "albumGroupCounts"),
                      "album:shared-pinned"), 2);
         QVERIFY(m_core->m_radioSession->reasonFor(missing.track.path).empty());
 
@@ -645,10 +655,10 @@ private:
         m_core->player()->resetQueue({m_seed}, 0);
         m_rng.seed(kSessionSeed);
         m_core->m_radioSession = std::make_unique<RadioSession>(session(library, &m_rng, exploration));
-        m_core->m_radioSessionKind = QStringLiteral("seeded");
-        m_core->m_radioSessionSeedPath = QString::fromStdString(m_seed.path);
-        m_core->m_radioSessionSeedPaths = {QString::fromStdString(m_seed.path)};
-        m_core->m_radioSessionAnchorMode = QStringLiteral("drift");
+        m_core->m_radioSessionKind = "seeded";
+        m_core->m_radioSessionSeedPath = m_seed.path;
+        m_core->m_radioSessionSeedPaths = {m_seed.path};
+        m_core->m_radioSessionAnchorMode = "drift";
         m_core->setRadioBatchSize(1);
         m_core->player()->setRadioActive(true);
         m_core->installRadioProvider(/*markPicksAsRadio=*/true);

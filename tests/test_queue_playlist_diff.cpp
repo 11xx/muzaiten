@@ -168,9 +168,8 @@ private slots:
         QCOMPARE(session.playlistSyncMode(), PlaylistSyncMode::Staged);
 
         player.resetQueue(base, 0);
-        session.setQueueIdentity(QStringLiteral("queue:pl-1"), QStringLiteral("playlist"),
-                                 playlistId, QStringLiteral("Road Trip"));
-        session.setBasePlaylistTracks(QVector<Track>(base.begin(), base.end()));
+        session.setQueueIdentity("queue:pl-1", "playlist", playlistId, "Road Trip");
+        session.setBasePlaylistTracks(base);
 
         // Staged mode: appending D and moving C to top does NOT mutate the backing playlist yet!
         player.appendTracks({makeTrack("D")});
@@ -191,21 +190,19 @@ private slots:
         const std::vector<Track> baseStd(baseVec.begin(), baseVec.end());
         const std::vector<Track> appliedStd = applySelectedDiffHunks(
             baseStd, player.queue(), stagedDiff, allSubstantive);
-        const QVector<Track> applied(appliedStd.begin(), appliedStd.end());
-        QVERIFY(session.applyTracksToBackingPlaylist(applied, QStringLiteral("Before apply")));
-        QCOMPARE(session.playlistRevisions().size(), 1);
+        QVERIFY(session.applyTracksToBackingPlaylist(appliedStd, "Before apply"));
+        QCOMPARE(session.playlistRevisions().size(), std::size_t{1});
 
         QStringList storedTitles;
         for (const PlaylistItem &item : playlists.items(playlistId)) storedTitles << QString::fromStdString(item.titleSnapshot);
         QCOMPARE(storedTitles.join(QString()), QStringLiteral("CABD"));
 
         // Fork current live queue (including radio pick) as a brand new playlist.
-        const QVector<Track> liveQueueQt(player.queue().begin(), player.queue().end());
-        QVERIFY(session.forkQueueAsNewPlaylist(QStringLiteral("Road Trip (fork)"), liveQueueQt));
+        QVERIFY(session.forkQueueAsNewPlaylist("Road Trip (fork)", player.queue()));
         QCOMPARE(playlists.playlists().size(), std::size_t{2});
 
         // Restore earlier revision rolls backing playlist back to ABC!
-        QVERIFY(session.applyTracksToBackingPlaylist(session.playlistRevisions().first().tracks, QStringLiteral("Restore")));
+        QVERIFY(session.applyTracksToBackingPlaylist(session.playlistRevisions().front().tracks, "Restore"));
         storedTitles.clear();
         for (const PlaylistItem &item : playlists.items(playlistId)) storedTitles << QString::fromStdString(item.titleSnapshot);
         QCOMPARE(storedTitles.join(QString()), QStringLiteral("ABC"));

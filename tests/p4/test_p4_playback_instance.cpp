@@ -147,13 +147,13 @@ private slots:
             m_backend = new ContractFakeBackend();
             return m_backend;
         });
-        m_client = std::make_unique<CoreClient>(*m_host, QStringLiteral("desktop-1"));
+        m_client = std::make_unique<CoreClient>(*m_host, std::string("desktop-1"));
 
         QString startupErr;
         QEventLoop startLoop;
         auto failConn = m_host->startupFailed.connectScoped(
                 [&startupErr, &startLoop](const StartupStorage::Report &r) {
-                    startupErr = r.summary();
+                    startupErr = QString::fromStdString(r.summary());
                     startLoop.quit();
                 });
         auto readyConn = m_client->ready.connectScoped([&startLoop] {
@@ -161,7 +161,7 @@ private slots:
         });
 
         m_host->setClock(m_clock.monotonicProvider());
-        m_host->setStoreGeneration(QStringLiteral("gen-1"));
+        m_host->setStoreGeneration("gen-1");
         m_host->start(StoreGeneration::select());
         if (!m_client->isReady() && startupErr.isEmpty()) {
             QTimer::singleShot(10000, &startLoop, &QEventLoop::quit);
@@ -201,10 +201,10 @@ private slots:
     {
         m_clock.setNowMs(10000);
         m_clock.setWallMs(1700000000000LL);
-        m_host->setStoreGeneration(QStringLiteral("gen-1"));
+        m_host->setStoreGeneration("gen-1");
         m_host->setDedupPolicy(60000, 256);
         m_host->bumpIncarnation();
-        m_client->setActorId(QStringLiteral("desktop-1"));
+        m_client->setActorId("desktop-1");
         m_client->setAccessTier(ClientAccessTier::Interactive);
         m_client->setStateSubscribed(true);
         m_client->setAutoStampGeneration(true);
@@ -332,7 +332,7 @@ private slots:
         // Issue cold extension playOccurrence(B) synchronously via RuntimeHost::admitCommand.
         CoreCommand playB;
         playB.kind = CoreCommand::Kind::PlayAt;
-        playB.row.occurrenceId = QStringLiteral("occ-b");
+        playB.row.occurrenceId = "occ-b";
         const CommandAdmission adm = m_client->submit(std::move(playB));
         QVERIFY(adm.admitted());
 
@@ -373,14 +373,14 @@ private slots:
         // Delayed track-targeted commands naming P1 are refused while B is Pending.
         CoreCommand stalePause;
         stalePause.kind = CoreCommand::Kind::Pause;
-        stalePause.expectedPlayInstanceId = QString::fromStdString(p1);
+        stalePause.expectedPlayInstanceId = p1;
         const auto stalePauseReply = submitAndAwait(*m_client, stalePause);
         QCOMPARE(stalePauseReply.status, Async::Status::Failed);
         QCOMPARE(stalePauseReply.error.code, QStringLiteral("stale-play-instance"));
 
         CoreCommand staleNext;
         staleNext.kind = CoreCommand::Kind::Next;
-        staleNext.expectedPlayInstanceId = QString::fromStdString(p1);
+        staleNext.expectedPlayInstanceId = p1;
         const auto staleNextReply = submitAndAwait(*m_client, staleNext);
         QCOMPARE(staleNextReply.status, Async::Status::Failed);
         QCOMPARE(staleNextReply.error.code, QStringLiteral("stale-play-instance"));
@@ -389,7 +389,7 @@ private slots:
         // Track-targeted pause naming P2 targets Pending B cleanly.
         CoreCommand pauseP2;
         pauseP2.kind = CoreCommand::Kind::Pause;
-        pauseP2.expectedPlayInstanceId = QString::fromStdString(p2);
+        pauseP2.expectedPlayInstanceId = p2;
         QCOMPARE(submitAndAwait(*m_client, pauseP2).status, Async::Status::Ok);
         // Clear pending pause back to play via global transport so B finishes audible.
         CoreCommand globalPlay;
@@ -543,7 +543,7 @@ private slots:
         // Stale command referencing P1 is refused cleanly.
         CoreCommand staleP1;
         staleP1.kind = CoreCommand::Kind::Pause;
-        staleP1.expectedPlayInstanceId = QString::fromStdString(p1);
+        staleP1.expectedPlayInstanceId = p1;
         const auto r1 = submitAndAwait(*m_client, staleP1);
         QCOMPARE(r1.status, Async::Status::Failed);
         QCOMPARE(r1.error.code, QStringLiteral("stale-play-instance"));
@@ -562,7 +562,7 @@ private slots:
         CoreCommand staleP2;
         staleP2.kind = CoreCommand::Kind::Seek;
         staleP2.number = 5000;
-        staleP2.expectedPlayInstanceId = QString::fromStdString(p2);
+        staleP2.expectedPlayInstanceId = p2;
         const auto r2 = submitAndAwait(*m_client, staleP2);
         QCOMPARE(r2.status, Async::Status::Failed);
         QCOMPARE(r2.error.code, QStringLiteral("stale-play-instance"));
@@ -570,7 +570,7 @@ private slots:
         CoreCommand validP3;
         validP3.kind = CoreCommand::Kind::Seek;
         validP3.number = 5000;
-        validP3.expectedPlayInstanceId = QString::fromStdString(p3);
+        validP3.expectedPlayInstanceId = p3;
         const auto r3 = submitAndAwait(*m_client, validP3);
         QCOMPARE(r3.status, Async::Status::Ok);
         QCOMPARE(m_backend->position(), qint64{5000});
@@ -750,14 +750,14 @@ private slots:
         // Stale pause, next, and seek targeting P1 all refuse cleanly with zero backend side effects.
         {
             CoreCommand cmd{.kind = CoreCommand::Kind::Pause};
-            cmd.expectedPlayInstanceId = QString::fromStdString(p1);
+            cmd.expectedPlayInstanceId = p1;
             const auto r = submitAndAwait(*m_client, cmd);
             QCOMPARE(r.status, Async::Status::Failed);
             QCOMPARE(r.error.code, QStringLiteral("stale-play-instance"));
         }
         {
             CoreCommand cmd{.kind = CoreCommand::Kind::Next};
-            cmd.expectedPlayInstanceId = QString::fromStdString(p1);
+            cmd.expectedPlayInstanceId = p1;
             const auto r = submitAndAwait(*m_client, cmd);
             QCOMPARE(r.status, Async::Status::Failed);
             QCOMPARE(r.error.code, QStringLiteral("stale-play-instance"));
@@ -765,7 +765,7 @@ private slots:
         {
             CoreCommand cmd{.kind = CoreCommand::Kind::Seek};
             cmd.number = 12000;
-            cmd.expectedPlayInstanceId = QString::fromStdString(p1);
+            cmd.expectedPlayInstanceId = p1;
             const auto r = submitAndAwait(*m_client, cmd);
             QCOMPARE(r.status, Async::Status::Failed);
             QCOMPARE(r.error.code, QStringLiteral("stale-play-instance"));
@@ -779,13 +779,13 @@ private slots:
         {
             CoreCommand cmd{.kind = CoreCommand::Kind::Seek};
             cmd.number = 12000;
-            cmd.expectedPlayInstanceId = QString::fromStdString(p2);
+            cmd.expectedPlayInstanceId = p2;
             QCOMPARE(submitAndAwait(*m_client, cmd).status, Async::Status::Ok);
             QCOMPARE(m_backend->position(), qint64{12000});
         }
         {
             CoreCommand cmd{.kind = CoreCommand::Kind::Pause};
-            cmd.expectedPlayInstanceId = QString::fromStdString(p2);
+            cmd.expectedPlayInstanceId = p2;
             QCOMPARE(submitAndAwait(*m_client, cmd).status, Async::Status::Ok);
             QCOMPARE(player().playInstanceState(), PlayInstanceState::Paused);
         }
@@ -812,7 +812,7 @@ private slots:
         {
             CoreCommand cmd{.kind = CoreCommand::Kind::Seek};
             cmd.number = 3000;
-            cmd.expectedPlayInstanceId = QString::fromStdString(p3);
+            cmd.expectedPlayInstanceId = p3;
             const auto r = submitAndAwait(*m_client, cmd);
             QCOMPARE(r.status, Async::Status::Failed);
             QCOMPARE(r.error.code, QStringLiteral("stale-play-instance"));
@@ -924,7 +924,7 @@ private slots:
             });
 
         // Unsubscribed / paged client holds a stalled page read on FaultInjectingTransport.
-        CoreClient pagedClient(*m_host, QStringLiteral("paged-agent"));
+        CoreClient pagedClient(*m_host, std::string("paged-agent"));
         pagedClient.setStateSubscribed(false);
         FaultInjectingTransport pagedTransport(QStringLiteral("gen-1"));
         pagedTransport.setRowPageLatencyEnabled(true);
@@ -942,7 +942,7 @@ private slots:
         // Submit cold extension playOccurrence(B) synchronously!
         CoreCommand playB;
         playB.kind = CoreCommand::Kind::PlayAt;
-        playB.row.occurrenceId = QStringLiteral("occ-m-b");
+        playB.row.occurrenceId = "occ-m-b";
         playB.envelope.commandId = 101;
         const Async::Revision epochBefore = publisher().revision();
         const CommandAdmission admB = m_client->submit(std::move(playB));
@@ -974,7 +974,7 @@ private slots:
         QCOMPARE(pagedMilestones.size(), 2);
         QCOMPARE(pagedMilestones.last().commandId, quint64{101});
         QCOMPARE(pagedMilestones.last().stage, CommandMilestone::Stage::Durable);
-        QVERIFY(!pagedMilestones.last().reportingSessionId.isEmpty());
+        QVERIFY(!pagedMilestones.last().reportingSessionId.empty());
         QVERIFY(pagedMilestones.last().effectWatermark >= wExecuted);
         const Async::Revision wDurable = pagedMilestones.last().effectWatermark;
 
@@ -991,7 +991,7 @@ private slots:
         // Superseded milestone: start C (cmd 102), supersede with D (cmd 103) while C is Pending.
         CoreCommand playC;
         playC.kind = CoreCommand::Kind::PlayAt;
-        playC.row.occurrenceId = QStringLiteral("occ-m-c");
+        playC.row.occurrenceId = "occ-m-c";
         playC.envelope.commandId = 102;
         const CommandAdmission admC = m_client->submit(std::move(playC));
         QVERIFY(admC.admitted());
@@ -999,7 +999,7 @@ private slots:
 
         CoreCommand playD;
         playD.kind = CoreCommand::Kind::PlayAt;
-        playD.row.occurrenceId = QStringLiteral("occ-m-d");
+        playD.row.occurrenceId = "occ-m-d";
         playD.envelope.commandId = 103;
         const CommandAdmission admD = m_client->submit(std::move(playD));
         QVERIFY(admD.admitted());
@@ -1118,9 +1118,9 @@ private slots:
             return plan;
         });
 
-        CoreClient clientB(*m_host, QStringLiteral("desktop-2"));
+        CoreClient clientB(*m_host, std::string("desktop-2"));
         clientB.setAccessTier(ClientAccessTier::Interactive);
-        CoreClient semanticAgent(*m_host, QStringLiteral("agent:cli-1"));
+        CoreClient semanticAgent(*m_host, std::string("agent:cli-1"));
         semanticAgent.setAccessTier(ClientAccessTier::Semantic);
 
         Track dsd = makeDsdTrack(QStringLiteral("concerto"), QStringLiteral("occ-dsd-2"));
