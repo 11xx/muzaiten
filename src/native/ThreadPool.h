@@ -2,6 +2,7 @@
 
 #include "native/EventLoop.h"
 
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <deque>
@@ -40,14 +41,17 @@ public:
     // true, already-queued tasks finish before workers exit.
     void shutdown(bool drainPending = true);
 
-    [[nodiscard]] size_t workerCount() const noexcept { return workers_.size(); }
+    [[nodiscard]] size_t workerCount() const noexcept
+    {
+        return workerCount_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] size_t pendingCount() const;
     [[nodiscard]] size_t activeCount() const;
 
     // Blocks until all queued and currently executing tasks complete.
     void waitForIdle();
 
-    void submitDetached(Task task);
+    bool submitDetached(Task task);
 
     template <class Fn>
     auto submit(Fn &&fn) -> std::future<std::invoke_result_t<std::decay_t<Fn>>>
@@ -65,10 +69,10 @@ public:
     }
 
     template <class WorkFn, class DoneFn>
-    void submitTo(EventLoop &loop, WorkFn &&workFn, DoneFn &&onDoneFn)
+    bool submitTo(EventLoop &loop, WorkFn &&workFn, DoneFn &&onDoneFn)
     {
         using Result = std::invoke_result_t<std::decay_t<WorkFn>>;
-        enqueue([&loop, work = std::forward<WorkFn>(workFn), done = std::forward<DoneFn>(onDoneFn)]() mutable {
+        return enqueue([&loop, work = std::forward<WorkFn>(workFn), done = std::forward<DoneFn>(onDoneFn)]() mutable {
             if constexpr (std::is_void_v<Result>) {
                 work();
                 loop.post([done = std::move(done)]() mutable { done(); });
@@ -82,16 +86,16 @@ public:
     }
 
     template <class WorkFn, class DoneFn>
-    void submitTo(EventLoop &loop, AliveToken token, WorkFn &&workFn, DoneFn &&onDoneFn)
+    bool submitTo(EventLoop &loop, AliveToken token, WorkFn &&workFn, DoneFn &&onDoneFn)
     {
         if (!token.alive()) {
-            return;
+            return false;
         }
         using Result = std::invoke_result_t<std::decay_t<WorkFn>>;
-        enqueue([&loop,
-                 token = std::move(token),
-                 work = std::forward<WorkFn>(workFn),
-                 done = std::forward<DoneFn>(onDoneFn)]() mutable {
+        return enqueue([&loop,
+                        token = std::move(token),
+                        work = std::forward<WorkFn>(workFn),
+                        done = std::forward<DoneFn>(onDoneFn)]() mutable {
             if (!token.alive()) {
                 return;
             }
@@ -126,6 +130,7 @@ private:
     size_t inFlight_ = 0;
     bool stopping_ = false;
     bool drainPending_ = true;
+    std::atomic<size_t> workerCount_{0};
     std::vector<std::jthread> workers_;
 };
 

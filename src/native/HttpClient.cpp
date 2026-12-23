@@ -1,12 +1,12 @@
 #include "native/HttpClient.h"
 
+#include "native/ScopeGuard.h"
 #include "native/Utf8.h"
 
 #include <curl/curl.h>
 
 #include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
@@ -31,21 +31,6 @@ void ensureCurlGlobalInit()
     if (!ok) {
         throw std::runtime_error("curl_global_init failed");
     }
-}
-
-bool iequalsAscii(std::string_view a, std::string_view b) noexcept
-{
-    if (a.size() != b.size()) {
-        return false;
-    }
-    for (size_t i = 0; i < a.size(); ++i) {
-        const unsigned char ca = static_cast<unsigned char>(a[i]);
-        const unsigned char cb = static_cast<unsigned char>(b[i]);
-        if (std::tolower(ca) != std::tolower(cb)) {
-            return false;
-        }
-    }
-    return true;
 }
 
 bool isRedirectStatus(int code) noexcept
@@ -116,9 +101,9 @@ std::string resolveRedirectUrl(const std::string &baseUrl, const std::string &lo
 
 bool isSensitiveHeader(std::string_view name) noexcept
 {
-    return iequalsAscii(name, "Authorization")
-        || iequalsAscii(name, "Proxy-Authorization")
-        || iequalsAscii(name, "Cookie");
+    return equalsIgnoreCaseAscii(name, "Authorization")
+        || equalsIgnoreCaseAscii(name, "Proxy-Authorization")
+        || equalsIgnoreCaseAscii(name, "Cookie");
 }
 
 bool isSensitiveQueryKey(std::string_view key) noexcept
@@ -161,7 +146,7 @@ std::optional<std::string_view> findHttpHeader(
     const std::vector<HttpHeader> &headers, std::string_view name) noexcept
 {
     for (const auto &h : headers) {
-        if (iequalsAscii(h.name, name)) {
+        if (equalsIgnoreCaseAscii(h.name, name)) {
             return std::string_view(h.value);
         }
     }
@@ -381,13 +366,13 @@ struct HttpClient::Impl {
             ::curl_easy_setopt(eh, CURLOPT_BUFFERSIZE, clamped);
         }
 
-        if (iequalsAscii(tr.currentMethod, "HEAD")) {
+        if (equalsIgnoreCaseAscii(tr.currentMethod, "HEAD")) {
             ::curl_easy_setopt(eh, CURLOPT_NOBODY, 1L);
-        } else if (iequalsAscii(tr.currentMethod, "POST")) {
+        } else if (equalsIgnoreCaseAscii(tr.currentMethod, "POST")) {
             ::curl_easy_setopt(eh, CURLOPT_POST, 1L);
             ::curl_easy_setopt(eh, CURLOPT_POSTFIELDS, tr.currentBody.empty() ? "" : reinterpret_cast<const char *>(tr.currentBody.data()));
             ::curl_easy_setopt(eh, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(tr.currentBody.size()));
-        } else if (!iequalsAscii(tr.currentMethod, "GET")) {
+        } else if (!equalsIgnoreCaseAscii(tr.currentMethod, "GET")) {
             ::curl_easy_setopt(eh, CURLOPT_CUSTOMREQUEST, tr.currentMethod.c_str());
             if (!tr.currentBody.empty()) {
                 ::curl_easy_setopt(eh, CURLOPT_POSTFIELDS, reinterpret_cast<const char *>(tr.currentBody.data()));
@@ -397,7 +382,7 @@ struct HttpClient::Impl {
 
         bool hasExpectHeader = false;
         for (const auto &h : tr.currentHeaders) {
-            if (iequalsAscii(h.name, "Expect")) {
+            if (equalsIgnoreCaseAscii(h.name, "Expect")) {
                 hasExpectHeader = true;
             }
             const std::string line = h.name + ": " + h.value;
@@ -458,10 +443,21 @@ struct HttpClient::Impl {
         if (loop_.isOnLoopThread() && !inCurlCallback_) {
             startFn();
         } else {
-            pendingStarts_.fetch_add(1, std::memory_order_acq_rel);
-            postGuarded(loop_, alive_.token(), [this, startFn = std::move(startFn)]() mutable {
-                pendingStarts_.fetch_sub(1, std::memory_order_acq_rel);
+            {
+                std::scoped_lock lock(pendingMutex_);
+                pendingStartIds_.insert(id);
+            }
+            postGuarded(loop_, alive_.token(), [this, id, startFn = std::move(startFn)]() mutable {
+                bool noPendingLeft = false;
+                {
+                    std::scoped_lock lock(pendingMutex_);
+                    pendingStartIds_.erase(id);
+                    noPendingLeft = pendingStartIds_.empty();
+                }
                 startFn();
+                if (noPendingLeft) {
+                    earlyCancelled_.clear();
+                }
             });
         }
         return id;
@@ -503,7 +499,12 @@ struct HttpClient::Impl {
     {
         auto it = transfers_.find(id);
         if (it == transfers_.end()) {
-            if (pendingStarts_.load(std::memory_order_acquire) > 0) {
+            bool isPendingStart = false;
+            {
+                std::scoped_lock lock(pendingMutex_);
+                isPendingStart = pendingStartIds_.contains(id);
+            }
+            if (isPendingStart) {
                 earlyCancelled_.insert(id);
             }
             return;
@@ -538,14 +539,16 @@ struct HttpClient::Impl {
             return;
         }
         tr.paused = false;
-        inCurlCallback_ = true;
-        ::curl_easy_pause(tr.easy, CURLPAUSE_CONT);
-        inCurlCallback_ = false;
+        {
+            ScopedValueRollback guard(inCurlCallback_, true);
+            ::curl_easy_pause(tr.easy, CURLPAUSE_CONT);
+        }
 
         int stillRunning = 0;
-        inCurlCallback_ = true;
-        ::curl_multi_socket_action(multi_, CURL_SOCKET_TIMEOUT, 0, &stillRunning);
-        inCurlCallback_ = false;
+        {
+            ScopedValueRollback guard(inCurlCallback_, true);
+            ::curl_multi_socket_action(multi_, CURL_SOCKET_TIMEOUT, 0, &stillRunning);
+        }
         drainMultiInfo();
     }
 
@@ -645,7 +648,7 @@ struct HttpClient::Impl {
             if (tr->request.redirectPolicy != RedirectPolicy::None && isRedirectStatus(tr->statusCode)) {
                 std::string location;
                 for (const auto &h : tr->responseHeaders) {
-                    if (iequalsAscii(h.name, "Location")) {
+                    if (equalsIgnoreCaseAscii(h.name, "Location")) {
                         location = h.value;
                         break;
                     }
@@ -734,7 +737,7 @@ struct HttpClient::Impl {
 
         // Convert method per RFC 9110: 303 always becomes GET; 301/302 convert POST to GET.
         if (tr.statusCode == 303
-            || ((tr.statusCode == 301 || tr.statusCode == 302) && iequalsAscii(tr.currentMethod, "POST"))) {
+            || ((tr.statusCode == 301 || tr.statusCode == 302) && equalsIgnoreCaseAscii(tr.currentMethod, "POST"))) {
             tr.currentMethod = "GET";
             tr.currentBody.clear();
         }
@@ -819,18 +822,20 @@ struct HttpClient::Impl {
             evBitmask |= CURL_CSELECT_ERR;
         }
         int stillRunning = 0;
-        inCurlCallback_ = true;
-        ::curl_multi_socket_action(multi_, static_cast<curl_socket_t>(fd), evBitmask, &stillRunning);
-        inCurlCallback_ = false;
+        {
+            ScopedValueRollback guard(inCurlCallback_, true);
+            ::curl_multi_socket_action(multi_, static_cast<curl_socket_t>(fd), evBitmask, &stillRunning);
+        }
         drainMultiInfo();
     }
 
     void onMultiTimeout()
     {
         int stillRunning = 0;
-        inCurlCallback_ = true;
-        ::curl_multi_socket_action(multi_, CURL_SOCKET_TIMEOUT, 0, &stillRunning);
-        inCurlCallback_ = false;
+        {
+            ScopedValueRollback guard(inCurlCallback_, true);
+            ::curl_multi_socket_action(multi_, CURL_SOCKET_TIMEOUT, 0, &stillRunning);
+        }
         drainMultiInfo();
     }
 
@@ -874,7 +879,7 @@ struct HttpClient::Impl {
             }
             bool hasLocation = false;
             for (const auto &h : tr->responseHeaders) {
-                if (iequalsAscii(h.name, "Location") && !h.value.empty()) {
+                if (equalsIgnoreCaseAscii(h.name, "Location") && !h.value.empty()) {
                     hasLocation = true;
                     break;
                 }
@@ -967,9 +972,10 @@ struct HttpClient::Impl {
     std::unordered_set<int> trackedSockets_;
     std::unordered_map<RequestId, std::unique_ptr<Transfer>> transfers_;
     std::unordered_set<RequestId> earlyCancelled_;
+    std::mutex pendingMutex_;
+    std::unordered_set<RequestId> pendingStartIds_;
     std::atomic<RequestId> nextId_{1};
     std::atomic<size_t> activeCount_{0};
-    std::atomic<size_t> pendingStarts_{0};
     bool inCurlCallback_ = false;
 };
 

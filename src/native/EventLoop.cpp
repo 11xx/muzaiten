@@ -108,7 +108,13 @@ bool EventLoop::isOnLoopThread() const noexcept
     return ownerTid_.load(std::memory_order_acquire) == currentTid();
 }
 
-void EventLoop::wakeup() noexcept
+size_t EventLoop::timerHeapSize() const
+{
+    std::scoped_lock lock(timerMutex_);
+    return timerHeap_.size();
+}
+
+void EventLoop::writeWakeupFd() noexcept
 {
     if (wakeupFd_ < 0) {
         return;
@@ -127,6 +133,17 @@ void EventLoop::wakeup() noexcept
     }
 }
 
+void EventLoop::wakeup() noexcept
+{
+    if (wakeupFd_ < 0) {
+        return;
+    }
+    if (wakeupPending_.exchange(true, std::memory_order_seq_cst)) {
+        return;
+    }
+    writeWakeupFd();
+}
+
 void EventLoop::drainWakeupFd() noexcept
 {
     if (wakeupFd_ < 0) {
@@ -142,6 +159,10 @@ void EventLoop::drainWakeupFd() noexcept
             break;
         }
     }
+    // Clear pending flag after draining eventfd so any concurrent writer that
+    // observed wakeupPending_ == true before this store has already published
+    // its task/timer/quit state, which runOnce() inspects before epoll_wait.
+    wakeupPending_.store(false, std::memory_order_seq_cst);
 }
 
 void EventLoop::post(Task task)
@@ -153,7 +174,9 @@ void EventLoop::post(Task task)
         std::scoped_lock lock(postMutex_);
         postQueue_.push_back(std::move(task));
     }
-    wakeup();
+    if (!(isRunning() && isOnLoopThread())) {
+        wakeup();
+    }
 }
 
 EventLoop::TimerId EventLoop::scheduleAfter(Duration delay, Task callback)
@@ -174,12 +197,52 @@ EventLoop::TimerId EventLoop::scheduleEvery(Duration interval, Task callback)
     return scheduleTimerImpl(clamped, clamped, true, std::move(callback));
 }
 
+void EventLoop::maybeCompactTimerHeapLocked()
+{
+    if (timerHeap_.size() <= 64 || cancelledTimers_ * 2 < timerHeap_.size()) {
+        return;
+    }
+    std::vector<TimerHeapItem> live;
+    live.reserve(timers_.size());
+    while (!timerHeap_.empty()) {
+        const auto item = timerHeap_.top();
+        timerHeap_.pop();
+        auto it = timers_.find(item.id);
+        if (it != timers_.end()
+            && !it->second->cancelled.load(std::memory_order_acquire)
+            && item.due == it->second->due) {
+            live.push_back(item);
+        }
+    }
+    timerHeap_ = std::priority_queue<TimerHeapItem, std::vector<TimerHeapItem>, TimerHeapCompare>(
+        TimerHeapCompare{}, std::move(live));
+    cancelledTimers_ = 0;
+}
+
 EventLoop::TimerId EventLoop::scheduleTimerImpl(Duration delay, Duration interval, bool repeating, Task callback)
 {
     const auto due = Clock::now() + delay;
     TimerId id = 0;
+    bool needWakeup = true;
     {
         std::scoped_lock lock(timerMutex_);
+        bool hadEarlierLiveTimer = false;
+        while (!timerHeap_.empty()) {
+            const auto &top = timerHeap_.top();
+            auto it = timers_.find(top.id);
+            if (it == timers_.end()
+                || it->second->cancelled.load(std::memory_order_acquire)
+                || top.due != it->second->due) {
+                timerHeap_.pop();
+                if (cancelledTimers_ > 0) {
+                    --cancelledTimers_;
+                }
+                continue;
+            }
+            hadEarlierLiveTimer = (top.due <= due);
+            break;
+        }
+
         id = nextTimerId_++;
         auto entry = std::make_shared<TimerEntry>();
         entry->id = id;
@@ -189,8 +252,15 @@ EventLoop::TimerId EventLoop::scheduleTimerImpl(Duration delay, Duration interva
         entry->callback = std::move(callback);
         timers_.emplace(id, std::move(entry));
         timerHeap_.push(TimerHeapItem{due, id, nextTimerSeq_++});
+        maybeCompactTimerHeapLocked();
+
+        if ((isRunning() && isOnLoopThread()) || hadEarlierLiveTimer) {
+            needWakeup = false;
+        }
     }
-    wakeup();
+    if (needWakeup) {
+        wakeup();
+    }
     return id;
 }
 
@@ -204,8 +274,10 @@ bool EventLoop::cancelTimer(TimerId id)
     if (it == timers_.end()) {
         return false;
     }
-    it->second->cancelled = true;
+    it->second->cancelled.store(true, std::memory_order_release);
     timers_.erase(it);
+    ++cancelledTimers_;
+    maybeCompactTimerHeapLocked();
     return true;
 }
 
@@ -244,7 +316,7 @@ bool EventLoop::updateFd(int fd, uint32_t events)
     }
     std::scoped_lock lock(fdMutex_);
     auto it = fdWatches_.find(fd);
-    if (it == fdWatches_.end() || it->second->removed) {
+    if (it == fdWatches_.end() || it->second->removed.load(std::memory_order_acquire)) {
         return false;
     }
 
@@ -271,7 +343,7 @@ bool EventLoop::removeFd(int fd)
             return false;
         }
         removed = std::move(it->second);
-        removed->removed = true;
+        removed->removed.store(true, std::memory_order_release);
         fdWatches_.erase(it);
         watchesByGen_.erase(removed->generation);
         // Best-effort removal: the caller may already have closed fd.
@@ -282,7 +354,7 @@ bool EventLoop::removeFd(int fd)
 
 void EventLoop::quit()
 {
-    quitRequested_.store(true, std::memory_order_release);
+    quitRequested_.store(true, std::memory_order_seq_cst);
     wakeup();
 }
 
@@ -298,13 +370,25 @@ bool EventLoop::drainPostedTasks()
     }
 
     bool didWork = false;
-    for (auto &task : batch) {
+    while (!batch.empty()) {
+        Task task = std::move(batch.front());
+        batch.pop_front();
         if (task) {
             didWork = true;
             task();
         }
         if (quitRequested_.load(std::memory_order_acquire)) {
             break;
+        }
+    }
+
+    if (!batch.empty()) {
+        std::scoped_lock lock(postMutex_);
+        // Preserve FIFO order: remaining tasks from this batch stay ahead of
+        // any newly posted tasks so nothing is silently dropped on quit().
+        while (!batch.empty()) {
+            postQueue_.push_front(std::move(batch.back()));
+            batch.pop_back();
         }
     }
     return didWork;
@@ -320,13 +404,19 @@ bool EventLoop::drainDueTimers()
         while (!timerHeap_.empty()) {
             const auto &top = timerHeap_.top();
             auto it = timers_.find(top.id);
-            if (it == timers_.end() || it->second->cancelled) {
+            if (it == timers_.end() || it->second->cancelled.load(std::memory_order_acquire)) {
                 timerHeap_.pop();
+                if (cancelledTimers_ > 0) {
+                    --cancelledTimers_;
+                }
                 continue;
             }
             if (top.due != it->second->due) {
                 // Stale heap entry.
                 timerHeap_.pop();
+                if (cancelledTimers_ > 0) {
+                    --cancelledTimers_;
+                }
                 continue;
             }
             if (top.due > now) {
@@ -345,13 +435,14 @@ bool EventLoop::drainDueTimers()
         return false;
     }
 
-    for (auto &entry : dueEntries) {
-        if (!entry->cancelled && entry->callback) {
+    for (size_t i = 0; i < dueEntries.size(); ++i) {
+        auto &entry = dueEntries[i];
+        if (!entry->cancelled.load(std::memory_order_acquire) && entry->callback) {
             entry->callback();
         }
         if (entry->repeating) {
             std::scoped_lock lock(timerMutex_);
-            if (!entry->cancelled && timers_.contains(entry->id)) {
+            if (!entry->cancelled.load(std::memory_order_acquire) && timers_.contains(entry->id)) {
                 const auto after = Clock::now();
                 auto nextDue = entry->due + entry->interval;
                 if (nextDue <= after) {
@@ -362,6 +453,21 @@ bool EventLoop::drainDueTimers()
             }
         }
         if (quitRequested_.load(std::memory_order_acquire)) {
+            if (i + 1 < dueEntries.size()) {
+                std::scoped_lock lock(timerMutex_);
+                for (size_t j = i + 1; j < dueEntries.size(); ++j) {
+                    auto &rem = dueEntries[j];
+                    if (rem->cancelled.load(std::memory_order_acquire)) {
+                        continue;
+                    }
+                    if (!rem->repeating) {
+                        timers_.emplace(rem->id, rem);
+                    }
+                    if (timers_.contains(rem->id)) {
+                        timerHeap_.push(TimerHeapItem{rem->due, rem->id, nextTimerSeq_++});
+                    }
+                }
+            }
             break;
         }
     }
@@ -374,8 +480,13 @@ int EventLoop::nextTimeoutMs() const
     while (!timerHeap_.empty()) {
         const auto &top = timerHeap_.top();
         auto it = timers_.find(top.id);
-        if (it == timers_.end() || it->second->cancelled || top.due != it->second->due) {
+        if (it == timers_.end()
+            || it->second->cancelled.load(std::memory_order_acquire)
+            || top.due != it->second->due) {
             timerHeap_.pop();
+            if (cancelledTimers_ > 0) {
+                --cancelledTimers_;
+            }
             continue;
         }
         const auto now = Clock::now();
@@ -392,7 +503,7 @@ int EventLoop::nextTimeoutMs() const
 
 int EventLoop::computePollTimeoutMs(int callerTimeoutMs, bool alreadyDidWork)
 {
-    if (alreadyDidWork || quitRequested_.load(std::memory_order_acquire)) {
+    if (alreadyDidWork || quitRequested_.load(std::memory_order_seq_cst)) {
         return 0;
     }
 
@@ -426,6 +537,14 @@ bool EventLoop::runOnce(int timeoutMs)
         {
             if (self->runningCount_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                 self->ownerTid_.store(prevTid, std::memory_order_release);
+                bool hasPendingPosts = false;
+                {
+                    std::scoped_lock lock(self->postMutex_);
+                    hasPendingPosts = !self->postQueue_.empty();
+                }
+                if (hasPendingPosts) {
+                    self->wakeup();
+                }
             }
         }
     } guard{this, prevTid};
@@ -481,12 +600,12 @@ bool EventLoop::runOnce(int timeoutMs)
         {
             std::scoped_lock lock(fdMutex_);
             auto it = watchesByGen_.find(token);
-            if (it != watchesByGen_.end() && !it->second->removed) {
+            if (it != watchesByGen_.end() && !it->second->removed.load(std::memory_order_acquire)) {
                 watch = it->second;
             }
         }
 
-        if (watch != nullptr && !watch->removed && watch->callback) {
+        if (watch != nullptr && !watch->removed.load(std::memory_order_acquire) && watch->callback) {
             didWork = true;
             watch->callback(events[i].events);
         }

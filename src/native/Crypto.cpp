@@ -3,6 +3,7 @@
 #include <sodium.h>
 #include <zlib.h>
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -548,15 +549,64 @@ std::optional<std::vector<uint8_t>> zlibUncompressPrefixed(
     if (expectedLen > maxUncompressedBytes) {
         return std::nullopt;
     }
-    std::vector<uint8_t> out(expectedLen);
-    uLongf actualLen = static_cast<uLongf>(expectedLen);
-    const int rc = ::uncompress(
-        out.data(), &actualLen,
-        data.data() + 4, static_cast<uLong>(data.size() - 4));
-    if (rc != Z_OK) {
+    if (data.size() == 4) {
         return std::nullopt;
     }
-    out.resize(static_cast<size_t>(actualLen));
+
+    z_stream strm{};
+    if (::inflateInit(&strm) != Z_OK) {
+        return std::nullopt;
+    }
+    struct InflateGuard {
+        z_stream *s;
+        ~InflateGuard() { ::inflateEnd(s); }
+    } guard{&strm};
+
+    const uint8_t *inPtr = data.data() + 4;
+    size_t inRemaining = data.size() - 4;
+
+    // Grow incrementally instead of allocating expectedLen upfront so a tiny
+    // corrupt header claiming 64 MiB cannot trigger a huge transient allocation.
+    constexpr size_t kChunkSize = 16 * 1024;
+    std::vector<uint8_t> out;
+    out.reserve(std::min<size_t>(expectedLen, kChunkSize));
+
+    uint8_t chunk[kChunkSize];
+    int rc = Z_OK;
+    while (rc != Z_STREAM_END) {
+        if (strm.avail_in == 0) {
+            if (inRemaining == 0) {
+                return std::nullopt;
+            }
+            const uInt feed = static_cast<uInt>(std::min<size_t>(
+                inRemaining, std::numeric_limits<uInt>::max()));
+            strm.next_in = const_cast<Bytef *>(reinterpret_cast<const Bytef *>(inPtr));
+            strm.avail_in = feed;
+            inPtr += feed;
+            inRemaining -= feed;
+        }
+
+        strm.next_out = reinterpret_cast<Bytef *>(chunk);
+        strm.avail_out = static_cast<uInt>(sizeof(chunk));
+        rc = ::inflate(&strm, Z_NO_FLUSH);
+        if (rc != Z_OK && rc != Z_STREAM_END) {
+            return std::nullopt;
+        }
+
+        const size_t produced = sizeof(chunk) - static_cast<size_t>(strm.avail_out);
+        if (produced > 0) {
+            if (out.size() + produced > expectedLen || out.size() + produced > maxUncompressedBytes) {
+                return std::nullopt;
+            }
+            out.insert(out.end(), chunk, chunk + produced);
+        } else if (rc == Z_OK && strm.avail_in == 0 && inRemaining == 0) {
+            return std::nullopt;
+        }
+    }
+
+    if (out.size() != expectedLen) {
+        return std::nullopt;
+    }
     return out;
 }
 

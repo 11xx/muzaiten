@@ -17,16 +17,58 @@ namespace muzaiten::native {
 using Json = nlohmann::json;
 
 inline constexpr size_t kDefaultMaxJsonBytes = 32 * 1024 * 1024;
+inline constexpr size_t kDefaultMaxJsonDepth = 1024;
 
-// Parses UTF-8 JSON with a hard byte-size limit. Never throws.
+namespace detail {
+
+[[nodiscard]] inline bool jsonDepthWithinLimit(std::string_view input, size_t maxDepth) noexcept
+{
+    size_t depth = 0;
+    bool inString = false;
+    bool escaped = false;
+    for (const char ch : input) {
+        if (inString) {
+            if (escaped) {
+                escaped = false;
+            } else if (ch == '\\') {
+                escaped = true;
+            } else if (ch == '"') {
+                inString = false;
+            }
+            continue;
+        }
+        if (ch == '"') {
+            inString = true;
+        } else if (ch == '[' || ch == '{') {
+            ++depth;
+            if (depth > maxDepth) {
+                return false;
+            }
+        } else if (ch == ']' || ch == '}') {
+            if (depth > 0) {
+                --depth;
+            }
+        }
+    }
+    return true;
+}
+
+} // namespace detail
+
+// Parses UTF-8 JSON with hard byte-size and nesting-depth limits. Never throws.
 [[nodiscard]] inline std::expected<Json, std::string> parseJson(
     std::string_view input,
-    size_t maxBytes = kDefaultMaxJsonBytes) noexcept
+    size_t maxBytes = kDefaultMaxJsonBytes,
+    size_t maxDepth = kDefaultMaxJsonDepth) noexcept
 {
     if (input.size() > maxBytes) {
         return std::unexpected(
             "JSON input size " + std::to_string(input.size())
             + " exceeds limit " + std::to_string(maxBytes));
+    }
+    if (!detail::jsonDepthWithinLimit(input, maxDepth)) {
+        return std::unexpected(
+            "JSON nesting depth exceeds limit " + std::to_string(maxDepth));
     }
     try {
         return Json::parse(input.begin(), input.end());
@@ -216,9 +258,10 @@ inline constexpr size_t kDefaultMaxJsonBytes = 32 * 1024 * 1024;
 
 [[nodiscard]] inline std::expected<Json, std::string> parseJsonObject(
     std::string_view input,
-    size_t maxBytes = kDefaultMaxJsonBytes) noexcept
+    size_t maxBytes = kDefaultMaxJsonBytes,
+    size_t maxDepth = kDefaultMaxJsonDepth) noexcept
 {
-    auto parsed = parseJson(input, maxBytes);
+    auto parsed = parseJson(input, maxBytes, maxDepth);
     if (!parsed.has_value()) {
         return std::unexpected(std::move(parsed.error()));
     }
@@ -230,9 +273,10 @@ inline constexpr size_t kDefaultMaxJsonBytes = 32 * 1024 * 1024;
 
 [[nodiscard]] inline std::expected<Json, std::string> parseJsonArray(
     std::string_view input,
-    size_t maxBytes = kDefaultMaxJsonBytes) noexcept
+    size_t maxBytes = kDefaultMaxJsonBytes,
+    size_t maxDepth = kDefaultMaxJsonDepth) noexcept
 {
-    auto parsed = parseJson(input, maxBytes);
+    auto parsed = parseJson(input, maxBytes, maxDepth);
     if (!parsed.has_value()) {
         return std::unexpected(std::move(parsed.error()));
     }

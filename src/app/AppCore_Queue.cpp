@@ -1612,18 +1612,23 @@ bool AppCore::setTrackFlagForSong(const Track &track, const std::string &flag, b
     edit.values.emplace_back(std::move(recordingId), on);
 
     auto &loop = muzaiten::native::EventLoop::requireCurrent();
-    bool committed = false;
-    bool finished = false;
+    struct WaitState {
+        bool committed = false;
+        bool finished = false;
+    };
+    auto waitState = std::make_shared<WaitState>();
     const auto command = CoreCommand{muzaiten::native::randomUuidV4(), std::move(edit), {}};
-    const auto sent = m_catalogueOwner->submit(m_alive.token(), command, [&](CoreResult<CoreCommandOutcome> outcome) {
-        committed = outcome.has_value();
-        finished = true;
+    const auto sent = m_catalogueOwner->submit(m_alive.token(), command, [waitState](CoreResult<CoreCommandOutcome> outcome) {
+        waitState->committed = outcome.has_value();
+        waitState->finished = true;
     });
     if (sent) {
-        while (!finished) loop.runOnce(50);
+        while (!waitState->finished && !loop.quitRequested()) {
+            loop.runOnce(50);
+        }
     }
-    if (committed && changedPaths) *changedPaths = std::vector<std::string>{track.path};
-    return committed;
+    if (waitState->committed && changedPaths) *changedPaths = std::vector<std::string>{track.path};
+    return waitState->committed;
 }
 
 bool AppCore::setTrackFlagForSong(const std::string &trackPath, const std::string &flag, bool on, std::vector<std::string> *changedPaths)
@@ -1669,18 +1674,23 @@ bool AppCore::setTrackFlagForSong(const std::string &trackPath, const std::strin
             }
         }
         auto &loop = muzaiten::native::EventLoop::requireCurrent();
-        bool committed = false;
-        bool finished = false;
+        struct WaitState {
+            bool committed = false;
+            bool finished = false;
+        };
+        auto waitState = std::make_shared<WaitState>();
         const auto command = CoreCommand{muzaiten::native::randomUuidV4(), std::move(edit), {}};
-        const auto sent = m_catalogueOwner->submit(m_alive.token(), command, [&](CoreResult<CoreCommandOutcome> outcome) {
-            committed = outcome.has_value();
-            finished = true;
+        const auto sent = m_catalogueOwner->submit(m_alive.token(), command, [waitState](CoreResult<CoreCommandOutcome> outcome) {
+            waitState->committed = outcome.has_value();
+            waitState->finished = true;
         });
         if (sent) {
-            while (!finished) loop.runOnce(50);
+            while (!waitState->finished && !loop.quitRequested()) {
+                loop.runOnce(50);
+            }
         }
-        if (committed && changedPaths) *changedPaths = paths.empty() ? std::vector<std::string>{trackPath} : paths;
-        return committed;
+        if (waitState->committed && changedPaths) *changedPaths = paths.empty() ? std::vector<std::string>{trackPath} : paths;
+        return waitState->committed;
     }
     for (const std::string &path : paths) {
         if (!m_database->setTrackFlag(path, parsed.value(), on)) {

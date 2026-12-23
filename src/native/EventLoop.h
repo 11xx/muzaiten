@@ -131,12 +131,20 @@ public:
     // Signals run() to exit cleanly. Safe to call from any thread.
     void quit();
 
+    [[nodiscard]] bool quitRequested() const noexcept
+    {
+        return quitRequested_.load(std::memory_order_acquire);
+    }
+
     [[nodiscard]] bool isRunning() const noexcept
     {
         return runningCount_.load(std::memory_order_acquire) > 0;
     }
 
     [[nodiscard]] bool isOnLoopThread() const noexcept;
+
+    // Returns the current number of entries in the internal timer min-heap.
+    [[nodiscard]] size_t timerHeapSize() const;
 
     // Returns the underlying epoll file descriptor for external polling
     // (for example, bridging into another outer event loop).
@@ -186,7 +194,7 @@ private:
         Clock::time_point due{};
         Duration interval{0};
         bool repeating = false;
-        bool cancelled = false;
+        std::atomic<bool> cancelled{false};
         Task callback;
     };
 
@@ -210,13 +218,15 @@ private:
         int fd = -1;
         uint32_t events = 0;
         uint64_t generation = 0;
-        bool removed = false;
+        std::atomic<bool> removed{false};
         FdCallback callback;
     };
 
+    void writeWakeupFd() noexcept;
     void drainWakeupFd() noexcept;
     bool drainPostedTasks();
     bool drainDueTimers();
+    void maybeCompactTimerHeapLocked();
     int computePollTimeoutMs(int callerTimeoutMs, bool alreadyDidWork);
     TimerId scheduleTimerImpl(Duration delay, Duration interval, bool repeating, Task callback);
 
@@ -226,6 +236,7 @@ private:
     std::atomic<int> ownerTid_{0};
     std::atomic<int> runningCount_{0};
     std::atomic<bool> quitRequested_{false};
+    std::atomic<bool> wakeupPending_{false};
 
     std::mutex postMutex_;
     std::deque<Task> postQueue_;
@@ -233,6 +244,7 @@ private:
     mutable std::mutex timerMutex_;
     TimerId nextTimerId_ = 1;
     uint64_t nextTimerSeq_ = 1;
+    mutable size_t cancelledTimers_ = 0;
     std::unordered_map<TimerId, std::shared_ptr<TimerEntry>> timers_;
     mutable std::priority_queue<TimerHeapItem, std::vector<TimerHeapItem>, TimerHeapCompare> timerHeap_;
 

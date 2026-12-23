@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <charconv>
+#include <cstring>
 #include <limits>
 #include <utility>
 
@@ -190,8 +191,18 @@ int SqliteStmt::parameterIndex(std::string_view name) const noexcept
     if (stmt_ == nullptr || name.empty()) {
         return 0;
     }
-    const std::string nullTerminated(name);
-    return ::sqlite3_bind_parameter_index(stmt_, nullTerminated.c_str());
+    char stackBuf[128];
+    if (name.size() < sizeof(stackBuf)) {
+        std::memcpy(stackBuf, name.data(), name.size());
+        stackBuf[name.size()] = '\0';
+        return ::sqlite3_bind_parameter_index(stmt_, stackBuf);
+    }
+    try {
+        const std::string nullTerminated(name);
+        return ::sqlite3_bind_parameter_index(stmt_, nullTerminated.c_str());
+    } catch (...) {
+        return 0;
+    }
 }
 
 bool SqliteStmt::bind(std::string_view name, int64_t value) noexcept
@@ -241,11 +252,15 @@ std::expected<bool, std::string> SqliteStmt::step()
 
 std::expected<void, std::string> SqliteStmt::exec()
 {
-    auto res = step();
-    if (!res) {
-        return std::unexpected(std::move(res.error()));
+    for (;;) {
+        auto res = step();
+        if (!res) {
+            return std::unexpected(std::move(res.error()));
+        }
+        if (!*res) {
+            return {};
+        }
     }
-    return {};
 }
 
 bool SqliteStmt::reset() noexcept

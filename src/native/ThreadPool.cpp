@@ -1,6 +1,9 @@
 #include "native/ThreadPool.h"
 
+#include "native/Log.h"
+
 #include <algorithm>
+#include <exception>
 #include <pthread.h>
 
 namespace muzaiten::native {
@@ -34,6 +37,7 @@ ThreadPool::ThreadPool(size_t workerCount, std::string namePrefix)
     for (size_t i = 0; i < count; ++i) {
         workers_.emplace_back([this, i](std::stop_token) { workerMain(i); });
     }
+    workerCount_.store(workers_.size(), std::memory_order_release);
 }
 
 ThreadPool::~ThreadPool()
@@ -49,6 +53,7 @@ ThreadPool &ThreadPool::global()
 
 void ThreadPool::shutdown(bool drainPending)
 {
+    std::vector<std::jthread> toJoin;
     {
         std::scoped_lock lock(mutex_);
         if (!stopping_) {
@@ -57,10 +62,26 @@ void ThreadPool::shutdown(bool drainPending)
             if (!drainPending_) {
                 queue_.clear();
             }
+        } else if (!drainPending && drainPending_) {
+            drainPending_ = false;
+            queue_.clear();
         }
+        toJoin.swap(workers_);
+        workerCount_.store(0, std::memory_order_release);
     }
     cv_.notify_all();
-    workers_.clear();
+
+    const auto selfId = std::this_thread::get_id();
+    for (auto &w : toJoin) {
+        if (!w.joinable()) {
+            continue;
+        }
+        if (w.get_id() == selfId) {
+            w.detach();
+        } else {
+            w.join();
+        }
+    }
 }
 
 size_t ThreadPool::pendingCount() const
@@ -81,9 +102,9 @@ void ThreadPool::waitForIdle()
     idleCv_.wait(lock, [this]() { return queue_.empty() && inFlight_ == 0; });
 }
 
-void ThreadPool::submitDetached(Task task)
+bool ThreadPool::submitDetached(Task task)
 {
-    enqueue(std::move(task));
+    return enqueue(std::move(task));
 }
 
 bool ThreadPool::enqueue(Task task)
@@ -135,7 +156,13 @@ void ThreadPool::workerMain(size_t index)
         } guard{this};
 
         if (task) {
-            task();
+            try {
+                task();
+            } catch (const std::exception &e) {
+                logErrorf("ThreadPool worker caught unhandled exception: %s", e.what());
+            } catch (...) {
+                logError("ThreadPool worker caught unknown unhandled exception");
+            }
         }
     }
 }

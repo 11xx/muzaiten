@@ -2000,6 +2000,293 @@ void testLruCacheAndBinaryStreamAndLog()
     }
 }
 
+void testNativeRuntimeHardening()
+{
+    // 1. JSON nesting depth limit (pre-parse scanner with string/escape handling).
+    {
+        // Depth 1024 passes; 1025 fails; deep bomb fails fast without stack overflow.
+        const std::string depth1024 = std::string(1024, '[') + std::string(1024, ']');
+        CHECK(parseJson(depth1024).has_value());
+
+        const std::string depth1025 = std::string(1025, '[') + std::string(1025, ']');
+        const auto tooDeep = parseJson(depth1025);
+        CHECK(!tooDeep.has_value());
+
+        const std::string deepBomb = std::string(100000, '[') + std::string(100000, ']');
+        CHECK(!parseJson(deepBomb).has_value());
+        CHECK(!parseJsonArray(deepBomb).has_value());
+
+        // Custom depth cap enforced on parseJsonObject as well.
+        CHECK(parseJsonObject(R"({"a":{"b":1}})", kDefaultMaxJsonBytes, 2).has_value());
+        CHECK(!parseJsonObject(R"({"a":{"b":{"c":1}}})", kDefaultMaxJsonBytes, 2).has_value());
+
+        // Valid JSON strings containing thousands of brackets and escaped quotes/backslashes pass.
+        const std::string bracketsInString = R"({"payload":")" + std::string(2500, '[')
+            + R"(\"\\\\\"{{{{{{{{)" + R"("})";
+        const auto parsedStr = parseJson(bracketsInString);
+        CHECK_MSG(parsedStr.has_value(), parsedStr.has_value() ? "" : parsedStr.error());
+        CHECK(getString(*parsedStr, "payload").size() > 2500);
+
+        // Escaped trailing backslash before closing quote closes the string properly,
+        // so brackets after it DO count toward nesting depth.
+        const std::string afterEscapedBackslash = R"(["\\",)" + std::string(1024, '[')
+            + std::string(1024, ']') + "]";
+        CHECK(!parseJson(afterEscapedBackslash).has_value());
+    }
+
+    // 2. EventLoop hardening: quit task preservation, timer heap compaction,
+    //    wakeup coalescing, and concurrent timer/FD cancellation.
+    {
+        // Quit preserves remaining queued tasks in FIFO order instead of dropping them.
+        EventLoop loop;
+        std::vector<int> executed;
+        loop.post([&]() {
+            executed.push_back(1);
+            loop.quit();
+            CHECK(loop.quitRequested());
+        });
+        loop.post([&]() { executed.push_back(2); });
+        loop.post([&]() { executed.push_back(3); });
+        loop.run();
+        CHECK((executed == std::vector<int>{1}));
+        CHECK(!loop.quitRequested());
+
+        // Subsequent run drains preserved tasks in original order before newer posts.
+        loop.post([&]() {
+            executed.push_back(4);
+            loop.quit();
+        });
+        loop.run();
+        CHECK((executed == std::vector<int>{1, 2, 3, 4}));
+
+        // Timer heap compaction bounds heap growth under repeated debounce cancel/reschedule.
+        EventLoop::TimerId lastTimer = 0;
+        for (int i = 0; i < 500; ++i) {
+            if (lastTimer != 0) {
+                CHECK(loop.cancelTimer(lastTimer));
+            }
+            lastTimer = loop.scheduleAfter(std::chrono::milliseconds(60000), []() {});
+        }
+        CHECK(loop.timerHeapSize() <= 64);
+        CHECK(loop.cancelTimer(lastTimer));
+
+        // Cross-thread wakeup coalescing burst: all posted tasks delivered without lost wakeups.
+        std::atomic<int> burstDelivered{0};
+        constexpr int kBurstCount = 500;
+        std::jthread producer([&]() {
+            for (int i = 0; i < kBurstCount; ++i) {
+                loop.post([&]() {
+                    if (burstDelivered.fetch_add(1, std::memory_order_acq_rel) + 1 == kBurstCount) {
+                        loop.quit();
+                    }
+                });
+            }
+        });
+        loop.run();
+        producer.join();
+        CHECK(burstDelivered.load() == kBurstCount);
+
+        // Concurrent timer and FD cancellation from another thread while loop runs.
+        int pipeFds[2] = {-1, -1};
+        CHECK(::pipe2(pipeFds, O_NONBLOCK | O_CLOEXEC) == 0);
+        std::atomic<int> fdCallbacks{0};
+        CHECK(loop.addFd(pipeFds[0], EPOLLIN, [&](uint32_t) {
+            char buf[32];
+            (void)::read(pipeFds[0], buf, sizeof(buf));
+            fdCallbacks.fetch_add(1, std::memory_order_relaxed);
+        }));
+        const char byte = 'x';
+        CHECK(::write(pipeFds[1], &byte, 1) == 1);
+
+        std::vector<EventLoop::TimerId> timerIds;
+        for (int i = 0; i < 64; ++i) {
+            timerIds.push_back(loop.scheduleAfter(std::chrono::milliseconds(i % 5), []() {}));
+        }
+
+        std::jthread canceller([&]() {
+            for (auto id : timerIds) {
+                (void)loop.cancelTimer(id);
+            }
+            (void)loop.removeFd(pipeFds[0]);
+            loop.post([&]() { loop.quit(); });
+        });
+        loop.run();
+        canceller.join();
+        ::close(pipeFds[0]);
+        ::close(pipeFds[1]);
+    }
+
+    // 3. ThreadPool hardening: worker exception safety, submitTo return bool,
+    //    and concurrent/self shutdown safety.
+    {
+        ThreadPool pool(2, "mzt-hard");
+        std::atomic<int> ranAfterThrow{0};
+        CHECK(pool.submitDetached([]() {
+            throw std::runtime_error("intentional test exception");
+        }));
+        CHECK(pool.submitDetached([]() {
+            throw 42;
+        }));
+        CHECK(pool.submitDetached([&]() {
+            ranAfterThrow.fetch_add(1, std::memory_order_release);
+        }));
+        pool.waitForIdle();
+        CHECK(ranAfterThrow.load(std::memory_order_acquire) == 1);
+
+        EventLoop loop;
+        AliveGuard deadGuard;
+        deadGuard.invalidate();
+        CHECK(!pool.submitTo(loop, deadGuard.token(), []() { return 1; }, [](int) {}));
+
+        // Concurrent shutdown from two threads does not race or crash.
+        std::jthread s1([&]() { pool.shutdown(true); });
+        std::jthread s2([&]() { pool.shutdown(true); });
+        s1.join();
+        s2.join();
+        CHECK(pool.workerCount() == 0);
+        CHECK(!pool.submitDetached([]() {}));
+        CHECK(!pool.submitTo(loop, []() { return 1; }, [](int) {}));
+
+        // Self-shutdown from inside a worker thread detaches cleanly without deadlock.
+        auto selfPool = std::make_unique<ThreadPool>(2, "mzt-self");
+        std::atomic<bool> selfShutdownDone{false};
+        CHECK(selfPool->submitDetached([p = selfPool.get(), &selfShutdownDone]() {
+            p->shutdown(false);
+            selfShutdownDone.store(true, std::memory_order_release);
+        }));
+        for (int i = 0; i < 200 && !selfShutdownDone.load(std::memory_order_acquire); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(selfShutdownDone.load(std::memory_order_acquire));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+
+    // 4. SqliteDb hardening: exec() drains row-returning statements; parameterIndex()
+    //    works for both short (stack buffer) and long (>128B) parameter names.
+    {
+        auto dbRes = SqliteDb::openMemory();
+        CHECK(dbRes.has_value());
+        SqliteDb db = std::move(*dbRes);
+        CHECK(db.exec("CREATE TABLE nums (v INTEGER PRIMARY KEY);").has_value());
+        CHECK(db.exec("INSERT INTO nums(v) VALUES (1),(2),(3);").has_value());
+
+        // Row-returning INSERT ... RETURNING drained to SQLITE_DONE by exec().
+        {
+            auto ins = db.prepare("INSERT INTO nums(v) VALUES (4),(5) RETURNING v;");
+            CHECK(ins.has_value());
+            CHECK_MSG(ins->exec().has_value(), "SqliteStmt::exec() should drain RETURNING rows");
+            // Statement is at SQLITE_DONE, so DROP TABLE succeeds immediately without reset().
+            CHECK(db.exec("CREATE TABLE extra (x INTEGER);").has_value());
+        }
+        {
+            auto sel = db.prepare("SELECT v FROM nums;");
+            CHECK(sel.has_value());
+            CHECK(sel->exec().has_value());
+            CHECK(db.exec("DROP TABLE nums;").has_value());
+        }
+
+        // Short and long (>128 bytes) named parameter lookup.
+        const std::string longParam = ":" + std::string(180, 'p');
+        auto stmt = db.prepare("SELECT :short_p, " + longParam + ";");
+        CHECK(stmt.has_value());
+        CHECK(stmt->parameterIndex(":short_p") == 1);
+        CHECK(stmt->parameterIndex(longParam) == 2);
+        CHECK(stmt->bind(":short_p", 11));
+        CHECK(stmt->bind(longParam, 22));
+        auto row = stmt->step();
+        CHECK(row.has_value() && *row);
+        CHECK(stmt->columnInt(0) == 11);
+        CHECK(stmt->columnInt(1) == 22);
+    }
+
+    // 5. Sockets hardening: hostname resolution respects cancelFlag_ and timeoutMs,
+    //    and connects cleanly to localhost.
+    {
+        LoopbackTcpServer server;
+        CHECK(server.listen(0));
+
+        // Pre-cancelled connect fails immediately with Cancelled.
+        std::atomic<bool> cancel{true};
+        TcpClientSocket cancelledSock;
+        cancelledSock.setCancelFlag(&cancel);
+        CHECK(!cancelledSock.connect("localhost", server.port(), 2000));
+        CHECK(cancelledSock.lastError() == SocketError::Cancelled);
+
+        // Zero-timeout hostname connect fails promptly with Timeout without blocking.
+        TcpClientSocket zeroTimeoutSock;
+        CHECK(!zeroTimeoutSock.connect("nonexistent.invalid", 80, 0));
+        CHECK(zeroTimeoutSock.lastError() == SocketError::Timeout);
+
+        // Hostname "localhost" resolves and connects to loopback server.
+        TcpClientSocket hostSock;
+        CHECK_MSG(hostSock.connect("localhost", server.port(), 2000), hostSock.lastErrorString());
+        CHECK(hostSock.isOpen());
+    }
+
+    // 6. Fs hardening: ensurePrivateDir symlink rejection (with/without trailing slash)
+    //    and non-directory rejection via O_NOFOLLOW + fchmod.
+    {
+        TempDir tmp;
+        const auto realDir = tmp.path / "real";
+        CHECK(ensureDir(realDir, 0755).has_value());
+        ::chmod(realDir.c_str(), 0755);
+
+        const auto symDir = tmp.path / "sym-dir";
+        std::filesystem::create_symlink(realDir, symDir);
+        CHECK(!ensurePrivateDir(symDir).has_value());
+        // Trailing slash must NOT bypass O_NOFOLLOW.
+        CHECK(!ensurePrivateDir(symDir / "").has_value());
+
+        const auto danglingSym = tmp.path / "dangling-sym";
+        std::filesystem::create_symlink(tmp.path / "missing-target", danglingSym);
+        CHECK(!ensurePrivateDir(danglingSym).has_value());
+
+        const auto regFile = tmp.path / "regular-file";
+        CHECK(atomicWriteFile(regFile, std::string_view("hi"), 0644).has_value());
+        CHECK(!ensurePrivateDir(regFile).has_value());
+
+        // Real directory gets tightened to 0700 and realDir was untouched by symlink attempts.
+        struct stat st{};
+        CHECK(::lstat(realDir.c_str(), &st) == 0);
+        CHECK((st.st_mode & 0777) == 0755);
+        CHECK(ensurePrivateDir(realDir).has_value());
+        CHECK(::lstat(realDir.c_str(), &st) == 0);
+        CHECK((st.st_mode & 0777) == 0700);
+    }
+
+    // 7. Crypto hardening: streaming zlibUncompressPrefixed rejects corrupt-header bombs
+    //    and length mismatches, and round-trips multi-chunk payloads cleanly.
+    {
+        // Multi-chunk (>64 KiB) round-trip.
+        std::string largePayload(100 * 1024, '\0');
+        for (size_t i = 0; i < largePayload.size(); ++i) {
+            largePayload[i] = static_cast<char>((i * 31u + 17u) & 0xFFu);
+        }
+        const auto compressed = zlibCompressPrefixed(largePayload);
+        CHECK(compressed.size() > 4);
+        const auto restored = zlibUncompressPrefixed(compressed);
+        CHECK(restored.has_value());
+        CHECK(restored->size() == largePayload.size());
+        CHECK(std::memcmp(restored->data(), largePayload.data(), largePayload.size()) == 0);
+
+        // 10-byte corrupt-header bomb claiming 64 MiB uncompressed length.
+        const std::vector<uint8_t> bomb{0x04, 0x00, 0x00, 0x00, 'b', 'a', 'd', 'z', 'i', 'p'};
+        CHECK(!zlibUncompressPrefixed(bomb).has_value());
+
+        // Valid compressed stream with inflated length prefix must be rejected.
+        auto mismatched = zlibCompressPrefixed(std::string_view("hello world"));
+        mismatched[0] = 0x00;
+        mismatched[1] = 0x10;
+        mismatched[2] = 0x00;
+        mismatched[3] = 0x00; // claims 1 MiB for an 11-byte stream
+        CHECK(!zlibUncompressPrefixed(mismatched).has_value());
+
+        // Truncated stream rejected.
+        std::vector<uint8_t> truncated(compressed.begin(), compressed.begin() + 12);
+        CHECK(!zlibUncompressPrefixed(truncated).has_value());
+    }
+}
+
 } // namespace
 
 int main()
@@ -2026,6 +2313,7 @@ int main()
         {"EventLoop additions and NativeTimer", &testEventLoopAdditionsAndNativeTimer},
         {"ScopeGuard and Deadline", &testScopeGuardAndDeadline},
         {"LruCache, BinaryStream, and Log", &testLruCacheAndBinaryStreamAndLog},
+        {"Native runtime hardening", &testNativeRuntimeHardening},
     };
 
     for (const auto &tc : cases) {

@@ -13,7 +13,12 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <memory>
+#include <mutex>
+#include <system_error>
+#include <thread>
 
 namespace muzaiten::native {
 
@@ -511,20 +516,113 @@ bool TcpClientSocket::connect(std::string_view host, uint16_t port, int timeoutM
     const std::string hostStr(host);
     const std::string portStr = std::to_string(port);
 
-    addrinfo hints{};
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
+    const bool infinite = timeoutMs < 0;
+    const auto deadline = SteadyClock::now() + std::chrono::milliseconds(std::max(0, timeoutMs));
 
     addrinfo *res = nullptr;
-    const int gaiRc = ::getaddrinfo(hostStr.c_str(), portStr.c_str(), &hints, &res);
+    int gaiRc = 0;
+
+    // Fast path: resolve numeric IPv4/IPv6 literals synchronously without DNS.
+    {
+        addrinfo numericHints{};
+        numericHints.ai_family = AF_UNSPEC;
+        numericHints.ai_socktype = SOCK_STREAM;
+        numericHints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
+        gaiRc = ::getaddrinfo(hostStr.c_str(), portStr.c_str(), &numericHints, &res);
+    }
+
+    if (gaiRc == EAI_NONAME) {
+        // Hostname lookup: run getaddrinfo on a short-lived detached helper so
+        // connect() respects timeoutMs and cancelFlag_ instead of blocking
+        // indefinitely on slow or unreachable DNS resolvers.
+        if (isCancelled()) {
+            lastError_ = SocketError::Cancelled;
+            lastErrorString_ = "TCP connect cancelled";
+            return false;
+        }
+        if (!infinite && remainingMs(deadline, infinite) <= 0) {
+            lastError_ = SocketError::Timeout;
+            lastErrorString_ = "Timed out resolving TCP host";
+            return false;
+        }
+
+        struct ResolveState {
+            std::mutex mutex;
+            std::condition_variable cv;
+            bool done = false;
+            bool abandoned = false;
+            int rc = 0;
+            addrinfo *result = nullptr;
+        };
+
+        auto state = std::make_shared<ResolveState>();
+        try {
+            std::thread([state, hostCopy = hostStr, portCopy = portStr]() {
+                addrinfo hints{};
+                hints.ai_family = AF_UNSPEC;
+                hints.ai_socktype = SOCK_STREAM;
+                hints.ai_flags = AI_NUMERICSERV;
+                addrinfo *localRes = nullptr;
+                const int rc = ::getaddrinfo(hostCopy.c_str(), portCopy.c_str(), &hints, &localRes);
+                {
+                    std::scoped_lock lock(state->mutex);
+                    if (state->abandoned) {
+                        if (localRes != nullptr) {
+                            ::freeaddrinfo(localRes);
+                        }
+                        return;
+                    }
+                    state->rc = rc;
+                    state->result = localRes;
+                    state->done = true;
+                }
+                state->cv.notify_one();
+            }).detach();
+        } catch (const std::system_error &e) {
+            lastError_ = SocketError::Other;
+            lastErrorString_ = e.what();
+            return false;
+        }
+
+        std::unique_lock lock(state->mutex);
+        for (;;) {
+            if (state->done) {
+                break;
+            }
+            if (isCancelled()) {
+                state->abandoned = true;
+                lastError_ = SocketError::Cancelled;
+                lastErrorString_ = "TCP connect cancelled";
+                return false;
+            }
+            int slice = remainingMs(deadline, infinite);
+            if (!infinite && slice <= 0) {
+                state->abandoned = true;
+                lastError_ = SocketError::Timeout;
+                lastErrorString_ = "Timed out resolving TCP host";
+                return false;
+            }
+            if (cancelFlag_ != nullptr) {
+                slice = (slice < 0) ? 25 : std::min(slice, 25);
+            }
+            if (slice < 0) {
+                state->cv.wait(lock, [&]() { return state->done; });
+            } else {
+                state->cv.wait_for(lock, std::chrono::milliseconds(slice), [&]() { return state->done; });
+            }
+        }
+        gaiRc = state->rc;
+        res = state->result;
+    }
+
     if (gaiRc != 0 || res == nullptr) {
+        if (res != nullptr) {
+            ::freeaddrinfo(res);
+        }
         lastError_ = SocketError::InvalidAddress;
         lastErrorString_ = gaiRc != 0 ? ::gai_strerror(gaiRc) : "Could not resolve host";
         return false;
     }
-
-    const bool infinite = timeoutMs < 0;
-    const auto deadline = SteadyClock::now() + std::chrono::milliseconds(std::max(0, timeoutMs));
 
     for (addrinfo *ai = res; ai != nullptr; ai = ai->ai_next) {
         if (isCancelled()) {

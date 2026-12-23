@@ -126,32 +126,54 @@ std::expected<void, std::string> ensurePrivateDir(const std::filesystem::path &p
         return std::unexpected(std::string("ensurePrivateDir: empty path"));
     }
 
-    const auto parent = path.parent_path();
+    // Strip trailing slashes so O_NOFOLLOW checks the leaf entry rather than
+    // following a symlink leaf.
+    std::filesystem::path cleanPath = path;
+    while (cleanPath.has_relative_path() && cleanPath.filename().empty()) {
+        cleanPath = cleanPath.parent_path();
+    }
+
+    const auto parent = cleanPath.parent_path();
     if (!parent.empty()) {
         if (auto res = ensureDir(parent, 0755); !res) {
             return res;
         }
     }
 
-    if (::mkdir(path.c_str(), 0700) != 0) {
+    if (::mkdir(cleanPath.c_str(), 0700) != 0) {
         const int err = errno;
         if (err != EEXIST) {
-            return std::unexpected(errnoMessage("mkdir", path, err));
+            return std::unexpected(errnoMessage("mkdir", cleanPath, err));
         }
     }
 
+    const int fd = ::open(cleanPath.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        const int err = errno;
+        if (err == ELOOP || err == ENOTDIR) {
+            return std::unexpected("ensurePrivateDir: '" + cleanPath.string() + "' is not a real directory");
+        }
+        return std::unexpected(errnoMessage("open", cleanPath, err));
+    }
+
     struct stat st{};
-    if (::lstat(path.c_str(), &st) != 0) {
-        return std::unexpected(errnoMessage("lstat", path, errno));
+    if (::fstat(fd, &st) != 0) {
+        const int err = errno;
+        ::close(fd);
+        return std::unexpected(errnoMessage("fstat", cleanPath, err));
     }
     if (!S_ISDIR(st.st_mode)) {
-        return std::unexpected("ensurePrivateDir: '" + path.string() + "' is not a real directory");
+        ::close(fd);
+        return std::unexpected("ensurePrivateDir: '" + cleanPath.string() + "' is not a real directory");
     }
     if ((st.st_mode & 0777) != 0700) {
-        if (::chmod(path.c_str(), 0700) != 0) {
-            return std::unexpected(errnoMessage("chmod", path, errno));
+        if (::fchmod(fd, 0700) != 0) {
+            const int err = errno;
+            ::close(fd);
+            return std::unexpected(errnoMessage("fchmod", cleanPath, err));
         }
     }
+    ::close(fd);
     return {};
 }
 
@@ -627,12 +649,16 @@ bool LockFile::tryLock()
             }
             return false;
         }
-        if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        struct stat st{};
+        if (::fstat(fd, &st) != 0) {
+            (void)::unlink(path_.c_str());
             ::close(fd);
             return false;
         }
-        struct stat st{};
-        if (::fstat(fd, &st) != 0) {
+        if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            if (sameFileNode(path_, st)) {
+                (void)::unlink(path_.c_str());
+            }
             ::close(fd);
             return false;
         }
