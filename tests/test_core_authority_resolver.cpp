@@ -13,39 +13,42 @@
 #include "app/AppCore.h"
 #undef private
 
+#include "native/EventLoop.h"
+#include "native/Json.h"
+#include "native/Utf8.h"
+#include "native_test/NativeRuntimeFixture.h"
+#include "native_test/NativeSockets.h"
+#include "native_test/NativeTest.h"
+#include "native_test/NativeTestSupport.h"
 #include "runtime/CoreClient.h"
 #include "runtime/ScanService.h"
-
-#include "NativeTestSockets.h"
-#include "RuntimeFixture.h"
-
-#include <QDateTime>
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
-#include <QHash>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QProcess>
-#include <QScopeGuard>
-#include <QStandardPaths>
-#include <QTemporaryDir>
-#include <QThread>
-#include <QUrlQuery>
-#include <QtTest>
 
 #include <taglib/fileref.h>
 #include <taglib/tpropertymap.h>
 
+#include <array>
 #include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <future>
+#include <memory>
+#include <optional>
 #include <sqlite3.h>
+#include <string>
+#include <string_view>
 #include <sys/stat.h>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
-using namespace Qt::StringLiterals;
 namespace authority = muzaiten::authority;
 namespace domain = muzaiten::domain;
 namespace md = muzaiten::musicdata;
+using muzaiten::native::Json;
 
 namespace {
 
@@ -57,119 +60,222 @@ constexpr auto kUuidNotFound = "55555555-6666-4777-8888-999999999999";
 constexpr auto kUuidUnavailable = "66666666-7777-4888-8999-aaaaaaaaaaaa";
 constexpr auto kAcoustIdTrack = "77777777-8888-4999-8aaa-bbbbbbbbbbbb";
 
-// Loopback HTTP server running on its own thread so synchronous CLI or client calls
-// never deadlock waiting for the test main thread.
+std::int64_t currentEpochMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+std::string envStr(const char *name)
+{
+    const char *v = std::getenv(name);
+    return v != nullptr ? std::string(v) : std::string{};
+}
+
+std::string trimAscii(std::string_view sv)
+{
+    std::size_t first = 0;
+    while (first < sv.size() && (sv[first] == ' ' || sv[first] == '\t' || sv[first] == '\r' || sv[first] == '\n')) {
+        ++first;
+    }
+    std::size_t last = sv.size();
+    while (last > first && (sv[last - 1] == ' ' || sv[last - 1] == '\t' || sv[last - 1] == '\r' || sv[last - 1] == '\n')) {
+        --last;
+    }
+    return std::string(sv.substr(first, last - first));
+}
+
+std::vector<std::string_view> splitLines(std::string_view text)
+{
+    std::vector<std::string_view> lines;
+    std::size_t pos = 0;
+    while (pos <= text.size()) {
+        const std::size_t nl = text.find('\n', pos);
+        if (nl == std::string_view::npos) {
+            lines.push_back(text.substr(pos));
+            break;
+        }
+        lines.push_back(text.substr(pos, nl - pos));
+        pos = nl + 1;
+    }
+    return lines;
+}
+
+std::string percentDecodeForm(std::string_view sv)
+{
+    auto hexVal = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    std::string out;
+    out.reserve(sv.size());
+    for (std::size_t i = 0; i < sv.size(); ++i) {
+        if (sv[i] == '+') {
+            out.push_back(' ');
+        } else if (sv[i] == '%' && i + 2 < sv.size()) {
+            const int hi = hexVal(sv[i + 1]);
+            const int lo = hexVal(sv[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+            out.push_back(sv[i]);
+        } else {
+            out.push_back(sv[i]);
+        }
+    }
+    return out;
+}
+
+std::unordered_map<std::string, std::string> parseFormQuery(std::string_view body)
+{
+    std::unordered_map<std::string, std::string> out;
+    std::size_t pos = 0;
+    while (pos < body.size()) {
+        const std::size_t amp = body.find('&', pos);
+        const std::string_view pair = (amp == std::string_view::npos) ? body.substr(pos) : body.substr(pos, amp - pos);
+        const std::size_t eq = pair.find('=');
+        if (eq != std::string_view::npos) {
+            out[percentDecodeForm(pair.substr(0, eq))] = percentDecodeForm(pair.substr(eq + 1));
+        } else if (!pair.empty()) {
+            out[percentDecodeForm(pair)] = {};
+        }
+        if (amp == std::string_view::npos) {
+            break;
+        }
+        pos = amp + 1;
+    }
+    return out;
+}
+
+// Loopback HTTP server running on its own thread with a native EventLoop so
+// synchronous CLI or client calls never deadlock waiting for the test main thread.
 class MockAuthorityServer final {
 public:
     MockAuthorityServer()
     {
-        m_worker = new QObject();
-        m_worker->moveToThread(&m_thread);
-        m_thread.start();
-        QMetaObject::invokeMethod(
-            m_worker,
-            [this] {
-                m_server = new muzaiten::test::NativeTestTcpServer(m_worker);
-                m_server->onNewConnection([this] {
-                    while (auto *socket = m_server->nextPendingConnection()) {
-                        auto buffer = std::make_shared<QByteArray>();
-                        socket->onReadyRead([this, socket, buffer] {
-                            buffer->append(socket->readAll());
-                            const qsizetype headerEnd = buffer->indexOf("\r\n\r\n");
-                            if (headerEnd < 0) return;
-                            const QByteArray headerBlock = buffer->left(headerEnd);
-                            qsizetype contentLength = 0;
-                            for (const QByteArray &line : headerBlock.split('\n')) {
-                                if (line.toLower().startsWith("content-length:")) {
-                                    contentLength = line.mid(15).trimmed().toLongLong();
-                                }
+        std::promise<std::uint16_t> ready;
+        auto fut = ready.get_future();
+        m_thread = std::thread([this, ready = std::move(ready)]() mutable {
+            muzaiten::native::EventLoop loop;
+            muzaiten::native::EventLoopScope scope(&loop);
+            m_loop.store(&loop, std::memory_order_release);
+
+            nt::TestTcpServer server;
+            std::vector<std::unique_ptr<nt::TestSocket>> clients;
+            server.onNewConnection([&] {
+                while (auto peer = server.nextPendingConnection()) {
+                    nt::TestSocket *socket = peer.get();
+                    clients.push_back(std::move(peer));
+                    auto buffer = std::make_shared<std::string>();
+                    socket->onReadyRead([this, socket, buffer] {
+                        buffer->append(socket->readAll());
+                        const std::size_t headerEnd = buffer->find("\r\n\r\n");
+                        if (headerEnd == std::string::npos) {
+                            return;
+                        }
+                        const std::string headerBlock = buffer->substr(0, headerEnd);
+                        std::size_t contentLength = 0;
+                        for (const std::string_view line : splitLines(headerBlock)) {
+                            const std::string lower = muzaiten::native::toLowerAscii(trimAscii(line));
+                            if (lower.starts_with("content-length:")) {
+                                contentLength = static_cast<std::size_t>(std::strtoull(lower.c_str() + 15, nullptr, 10));
                             }
-                            if (buffer->size() < headerEnd + 4 + contentLength) return;
-                            const QByteArray body = buffer->mid(headerEnd + 4, contentLength);
-                            handleRequest(socket, headerBlock, body);
-                            socket->disconnectFromHost();
-                            socket->deleteLater();
-                        });
-                    }
-                });
-                m_server->listen(0);
-                m_port.store(m_server->serverPort());
-            },
-            Qt::BlockingQueuedConnection);
+                        }
+                        if (buffer->size() < headerEnd + 4 + contentLength) {
+                            return;
+                        }
+                        const std::string body = buffer->substr(headerEnd + 4, contentLength);
+                        handleRequest(socket, headerBlock, body);
+                        socket->disconnectFromHost();
+                    });
+                }
+            });
+            (void)server.listen(0);
+            const std::uint16_t boundPort = server.serverPort();
+            m_port.store(boundPort, std::memory_order_release);
+            ready.set_value(boundPort);
+
+            loop.run();
+            server.close();
+            clients.clear();
+            m_loop.store(nullptr, std::memory_order_release);
+        });
+        (void)fut.get();
     }
 
     ~MockAuthorityServer()
     {
-        QMetaObject::invokeMethod(
-            m_worker,
-            [this] {
-                if (m_server) {
-                    m_server->close();
-                    delete m_server;
-                    m_server = nullptr;
-                }
-                delete m_worker;
-                m_worker = nullptr;
-            },
-            Qt::BlockingQueuedConnection);
-        m_thread.quit();
-        m_thread.wait();
+        if (auto *loop = m_loop.load(std::memory_order_acquire)) {
+            loop->quit();
+        }
+        if (m_thread.joinable()) {
+            m_thread.join();
+        }
     }
 
-    quint16 port() const { return m_port.load(); }
-    QString musicBrainzBaseUrl() const { return QStringLiteral("http://127.0.0.1:%1/ws/2").arg(port()); }
-    QString acoustIdUrl() const { return QStringLiteral("http://127.0.0.1:%1/v2/lookup").arg(port()); }
+    std::uint16_t port() const { return m_port.load(std::memory_order_acquire); }
+    std::string musicBrainzBaseUrl() const { return "http://127.0.0.1:" + std::to_string(port()) + "/ws/2"; }
+    std::string acoustIdUrl() const { return "http://127.0.0.1:" + std::to_string(port()) + "/v2/lookup"; }
     int rateLimitHits() const { return m_rateLimitHits.load(); }
     int etagNotModifiedHits() const { return m_etagHits.load(); }
 
 private:
-    void writeResponse(muzaiten::test::NativeTestSocket *socket, int status, const QByteArray &reason,
-        const QByteArray &body, const QList<QPair<QByteArray, QByteArray>> &extraHeaders = {})
+    void writeResponse(nt::TestSocket *socket, int status, std::string_view reason,
+        std::string_view body, const std::vector<std::pair<std::string, std::string>> &extraHeaders = {})
     {
-        QByteArray out = "HTTP/1.1 " + QByteArray::number(status) + " " + reason + "\r\n";
+        std::string out = "HTTP/1.1 " + std::to_string(status) + " " + std::string(reason) + "\r\n";
         out += "Content-Type: application/json\r\n";
-        out += "Content-Length: " + QByteArray::number(body.size()) + "\r\n";
+        out += "Content-Length: " + std::to_string(body.size()) + "\r\n";
         out += "Connection: close\r\n";
         for (const auto &[k, v] : extraHeaders) {
             out += k + ": " + v + "\r\n";
         }
         out += "\r\n";
-        out += body;
+        out.append(body.data(), body.size());
         socket->write(out);
         socket->flush();
     }
 
-    void handleRequest(muzaiten::test::NativeTestSocket *socket, const QByteArray &headerBlock, const QByteArray &body)
+    void handleRequest(nt::TestSocket *socket, std::string_view headerBlock, std::string_view body)
     {
-        const QList<QByteArray> lines = headerBlock.split('\n');
-        if (lines.isEmpty()) {
+        const auto lines = splitLines(headerBlock);
+        if (lines.empty()) {
             writeResponse(socket, 400, "Bad Request", R"({"error":"bad request"})");
             return;
         }
-        const QList<QByteArray> parts = lines.first().trimmed().split(' ');
-        if (parts.size() < 2) {
+        const std::string firstLine = trimAscii(lines.front());
+        const std::size_t sp1 = firstLine.find(' ');
+        if (sp1 == std::string::npos) {
             writeResponse(socket, 400, "Bad Request", R"({"error":"bad request"})");
             return;
         }
-        const QByteArray method = parts[0];
-        const QByteArray target = parts[1];
-        QByteArray ifNoneMatch;
-        for (qsizetype i = 1; i < lines.size(); ++i) {
-            const QByteArray line = lines[i].trimmed();
-            if (line.toLower().startsWith("if-none-match:")) {
-                ifNoneMatch = line.mid(14).trimmed();
+        const std::size_t sp2 = firstLine.find(' ', sp1 + 1);
+        const std::string method = firstLine.substr(0, sp1);
+        const std::string target = (sp2 == std::string::npos) ? firstLine.substr(sp1 + 1) : firstLine.substr(sp1 + 1, sp2 - sp1 - 1);
+
+        std::string ifNoneMatch;
+        for (std::size_t i = 1; i < lines.size(); ++i) {
+            const std::string line = trimAscii(lines[i]);
+            if (muzaiten::native::toLowerAscii(line).starts_with("if-none-match:")) {
+                ifNoneMatch = trimAscii(std::string_view(line).substr(14));
             }
         }
 
-        if (method == "POST" && target.startsWith("/v2/lookup")) {
-            const QUrlQuery form(QString::fromUtf8(body));
-            if (form.queryItemValue(u"client"_s) != u"test-key"_s
-                || form.queryItemValue(u"fingerprint"_s).isEmpty()) {
+        if (method == "POST" && target.starts_with("/v2/lookup")) {
+            const auto form = parseFormQuery(body);
+            const auto clientIt = form.find("client");
+            const auto fpIt = form.find("fingerprint");
+            if (clientIt == form.end() || clientIt->second != "test-key"
+                || fpIt == form.end() || fpIt->second.empty()) {
                 writeResponse(socket, 200, "OK",
                     R"({"status":"error","error":{"code":4,"message":"invalid API key"}})");
                 return;
             }
-            const QByteArray resp = QByteArray(R"({"status":"ok","results":[{"id":")")
+            const std::string resp = std::string(R"({"status":"ok","results":[{"id":")")
                 + kAcoustIdTrack
                 + R"(","score":0.97,"recordings":[{"id":")"
                 + kUuidSame
@@ -178,41 +284,41 @@ private:
             return;
         }
 
-        const qsizetype qPos = target.indexOf('?');
-        const QByteArray path = qPos >= 0 ? target.left(qPos) : target;
-        if (method == "GET" && path == QByteArray("/ws/2/recording/") + kUuidSame) {
+        const std::size_t qPos = target.find('?');
+        const std::string path = (qPos != std::string::npos) ? target.substr(0, qPos) : target;
+        if (method == "GET" && path == std::string("/ws/2/recording/") + kUuidSame) {
             if (ifNoneMatch == "\"mb-same-v1\"") {
                 ++m_etagHits;
                 writeResponse(socket, 304, "Not Modified", {}, {{"ETag", "\"mb-same-v1\""}});
                 return;
             }
-            const QByteArray resp = QByteArray(R"({"id":")") + kUuidSame
+            const std::string resp = std::string(R"({"id":")") + kUuidSame
                 + R"(","title":"Authority Canonical Song","length":12000,"isrcs":["USRC17607839"]})";
             writeResponse(socket, 200, "OK", resp, {{"ETag", "\"mb-same-v1\""}});
             return;
         }
-        if (method == "GET" && path == QByteArray("/ws/2/recording/") + kUuidRedirectOld) {
-            const QByteArray resp = QByteArray(R"({"id":")") + kUuidRedirectNew
+        if (method == "GET" && path == std::string("/ws/2/recording/") + kUuidRedirectOld) {
+            const std::string resp = std::string(R"({"id":")") + kUuidRedirectNew
                 + R"(","title":"Merged Canonical Recording","length":12000,"isrcs":["GBAYE0601498"]})";
             writeResponse(socket, 200, "OK", resp);
             return;
         }
-        if (method == "GET" && path == QByteArray("/ws/2/recording/") + kUuidRateLimited) {
+        if (method == "GET" && path == std::string("/ws/2/recording/") + kUuidRateLimited) {
             const int hit = ++m_rateLimitHits;
             if (hit == 1) {
                 writeResponse(socket, 429, "Too Many Requests", R"({"error":"slow down"})", {{"Retry-After", "0"}});
                 return;
             }
-            const QByteArray resp = QByteArray(R"({"id":")") + kUuidRateLimited
+            const std::string resp = std::string(R"({"id":")") + kUuidRateLimited
                 + R"(","title":"Recovered After 429","length":12000})";
             writeResponse(socket, 200, "OK", resp);
             return;
         }
-        if (method == "GET" && path == QByteArray("/ws/2/recording/") + kUuidNotFound) {
+        if (method == "GET" && path == std::string("/ws/2/recording/") + kUuidNotFound) {
             writeResponse(socket, 404, "Not Found", R"({"error":"Not Found"})");
             return;
         }
-        if (method == "GET" && path == QByteArray("/ws/2/recording/") + kUuidUnavailable) {
+        if (method == "GET" && path == std::string("/ws/2/recording/") + kUuidUnavailable) {
             writeResponse(socket, 503, "Service Unavailable", R"({"error":"Service Unavailable"})",
                 {{"Retry-After", "0"}});
             return;
@@ -220,148 +326,180 @@ private:
         writeResponse(socket, 404, "Not Found", R"({"error":"unknown path"})");
     }
 
-    QThread m_thread;
-    QObject *m_worker = nullptr;
-    muzaiten::test::NativeTestTcpServer *m_server = nullptr;
-    std::atomic<quint16> m_port{0};
+    std::thread m_thread;
+    std::atomic<muzaiten::native::EventLoop *> m_loop{nullptr};
+    std::atomic<std::uint16_t> m_port{0};
     std::atomic<int> m_rateLimitHits{0};
     std::atomic<int> m_etagHits{0};
 };
 
-QString melodyExpr()
+std::string melodyExpr()
 {
-    return u"aevalsrc='0.3*(between(t,0,3)*sin(2*PI*261.63*t)+between(t,3,6)*sin(2*PI*293.66*t)+between(t,6,9)*sin(2*PI*220.00*t)+between(t,9,12)*sin(2*PI*196.00*t))"
+    return "aevalsrc='0.3*(between(t,0,3)*sin(2*PI*261.63*t)+between(t,3,6)*sin(2*PI*293.66*t)+between(t,6,9)*sin(2*PI*220.00*t)+between(t,9,12)*sin(2*PI*196.00*t))"
            "+0.25*(between(t,0,3)*sin(2*PI*329.63*t)+between(t,3,6)*sin(2*PI*369.99*t)+between(t,6,9)*sin(2*PI*261.63*t)+between(t,9,12)*sin(2*PI*246.94*t))"
-           "+0.2*(between(t,0,3)*sin(2*PI*392.00*t)+between(t,3,6)*sin(2*PI*440.00*t)+between(t,6,9)*sin(2*PI*329.63*t)+between(t,9,12)*sin(2*PI*293.66*t))':s=48000:d=12"_s;
+           "+0.2*(between(t,0,3)*sin(2*PI*392.00*t)+between(t,3,6)*sin(2*PI*440.00*t)+between(t,6,9)*sin(2*PI*329.63*t)+between(t,9,12)*sin(2*PI*293.66*t))':s=48000:d=12";
 }
 
-bool renderAudio(const QString &path, const QStringList &codecArgs,
-    const QString &title, const QString &artist, const QString &album, const QString &mbid = {})
+bool renderAudio(const std::filesystem::path &path, const std::vector<std::string> &codecArgs,
+    std::string_view title, std::string_view artist, std::string_view album, std::string_view mbid = {})
 {
-    if (!QDir().mkpath(QFileInfo(path).absolutePath())) return false;
-    QStringList args{u"-y"_s, u"-v"_s, u"error"_s, u"-f"_s, u"lavfi"_s, u"-i"_s, melodyExpr(),
-        u"-ac"_s, u"2"_s, u"-threads"_s, u"1"_s};
-    args << codecArgs << path;
-    QProcess ffmpeg;
-    ffmpeg.start(u"ffmpeg"_s, args);
-    if (!ffmpeg.waitForFinished(30000) || ffmpeg.exitCode() != 0) {
-        qWarning() << "ffmpeg failed:" << ffmpeg.readAllStandardError();
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec) {
         return false;
     }
-    const auto native = QFile::encodeName(path);
-    TagLib::FileRef ref(native.constData(), false);
-    if (ref.isNull() || !ref.file()) return false;
+    std::vector<std::string> args{"-y", "-v", "error", "-f", "lavfi", "-i", melodyExpr(),
+        "-ac", "2", "-threads", "1"};
+    for (const auto &ca : codecArgs) {
+        args.push_back(ca);
+    }
+    args.push_back(path.string());
+    const auto res = nt::runProcess("ffmpeg", std::move(args), 30000);
+    if (!res.ok()) {
+        std::fprintf(stderr, "ffmpeg failed: %s\n", res.stderrData.c_str());
+        return false;
+    }
+    TagLib::FileRef ref(path.c_str(), false);
+    if (ref.isNull() || !ref.file()) {
+        return false;
+    }
     TagLib::PropertyMap props;
-    props.insert("TITLE", TagLib::String(title.toUtf8().constData(), TagLib::String::UTF8));
-    props.insert("ARTIST", TagLib::String(artist.toUtf8().constData(), TagLib::String::UTF8));
-    props.insert("ALBUMARTIST", TagLib::String(artist.toUtf8().constData(), TagLib::String::UTF8));
-    props.insert("ALBUM", TagLib::String(album.toUtf8().constData(), TagLib::String::UTF8));
+    props.insert("TITLE", TagLib::String(std::string(title), TagLib::String::UTF8));
+    props.insert("ARTIST", TagLib::String(std::string(artist), TagLib::String::UTF8));
+    props.insert("ALBUMARTIST", TagLib::String(std::string(artist), TagLib::String::UTF8));
+    props.insert("ALBUM", TagLib::String(std::string(album), TagLib::String::UTF8));
     props.insert("TRACKNUMBER", TagLib::String("1"));
     props.insert("DISCNUMBER", TagLib::String("1"));
-    if (!mbid.isEmpty()) {
-        props.insert("MUSICBRAINZ_TRACKID", TagLib::String(mbid.toUtf8().constData(), TagLib::String::UTF8));
+    if (!mbid.empty()) {
+        props.insert("MUSICBRAINZ_TRACKID", TagLib::String(std::string(mbid), TagLib::String::UTF8));
     }
     return ref.file()->setProperties(props).isEmpty() && ref.file()->save();
 }
 
 bool initializePair(const AppPaths::Profile &profile, const domain::GenerationId &generation)
 {
-    QDir().mkpath(QString::fromStdString(profile.data));
-    QDir().mkpath(QString::fromStdString(profile.state));
-    QDir().mkpath(QString::fromStdString(profile.cache));
-    QDir().mkpath(QString::fromStdString(profile.config));
+    std::error_code ec;
+    std::filesystem::create_directories(profile.data, ec);
+    std::filesystem::create_directories(profile.state, ec);
+    std::filesystem::create_directories(profile.cache, ec);
+    std::filesystem::create_directories(profile.config, ec);
     ::chmod(profile.data.c_str(), 0700);
     ::chmod(profile.state.c_str(), 0700);
     ::chmod(profile.cache.c_str(), 0700);
     ::chmod(profile.config.c_str(), 0700);
     const auto path = domain::HistoryPath::checked(profile, generation);
-    if (!path) return false;
+    if (!path) {
+        return false;
+    }
     std::optional<domain::CoreResult<void>> ready;
     domain::DomainCoordinator owner(*path, domain::DomainOpen::InitializePair, [&](auto value) { ready = std::move(value); });
-    if (!QTest::qWaitFor([&] { return ready.has_value(); }, 10000) || !ready->has_value()) return false;
+    if (!nt::waitFor([&] { return ready.has_value(); }, 10000) || !ready->has_value()) {
+        return false;
+    }
     bool stopped = false;
     owner.close([&] { stopped = true; });
-    return QTest::qWaitFor([&] { return stopped; }, 10000);
+    return nt::waitFor([&] { return stopped; }, 10000);
 }
 
-QString coreDbFile(const AppPaths::Profile &profile, const domain::GenerationId &generation)
+std::string coreDbFile(const AppPaths::Profile &profile, const domain::GenerationId &generation)
 {
-    return QString::fromStdString(profile.data) + u"/generations/"_s + QString::fromStdString(generation.text()) + u"/core.sqlite"_s;
+    return profile.data + "/generations/" + generation.text() + "/core.sqlite";
 }
 
-ScanRoot makeScanRoot(const QString &path)
+ScanRoot makeScanRoot(const std::filesystem::path &path)
 {
     ScanRoot root;
-    root.path = path.toStdString();
-    root.name = QFileInfo(path).fileName().toStdString();
+    root.path = path.string();
+    root.name = path.filename().string();
     root.scanEnabled = true;
     root.libraryEnabled = true;
     return root;
 }
 
-bool awaitScan(RuntimeFixture &fixture, const QString &root)
+bool awaitScan(nt::RuntimeFixture &fixture, const std::filesystem::path &root)
 {
     bool finished = false;
     bool succeeded = false;
     auto conn = fixture.client().scanFinished.connectScoped([&](const ScanOutcome &outcome) {
-        if (outcome.background) return;
+        if (outcome.background) {
+            return;
+        }
         finished = true;
         succeeded = outcome.error.empty() && !outcome.canceled;
     });
-    fixture.core().scanService()->startScan(root.toStdString());
-    if (!QTest::qWaitFor([&] { return finished; }, 20000) || !succeeded) return false;
-    return QTest::qWaitFor([&] { return fixture.core().scanService()->idle(); }, 20000);
+    fixture.core().scanService()->startScan(root.string());
+    if (!nt::waitFor([&] { return finished; }, 20000) || !succeeded) {
+        return false;
+    }
+    return nt::waitFor([&] { return fixture.core().scanService()->idle(); }, 20000);
 }
 
-domain::CoreResult<domain::CoreCommandOutcome> submitCoreCommand(RuntimeFixture &fixture, domain::CoreCommand command)
+domain::CoreResult<domain::CoreCommandOutcome> submitCoreCommand(nt::RuntimeFixture &fixture, domain::CoreCommand command)
 {
     std::optional<domain::CoreResult<domain::CoreCommandOutcome>> out;
     const auto req = fixture.core().m_catalogueOwner->submit(
         fixture.core().m_catalogueOwner->aliveToken(), std::move(command), [&](auto res) { out = std::move(res); }, {});
-    if (!req.has_value()) return std::unexpected(req.error());
-    if (!QTest::qWaitFor([&] { return out.has_value(); }, 10000)) {
+    if (!req.has_value()) {
+        return std::unexpected(req.error());
+    }
+    if (!nt::waitFor([&] { return out.has_value(); }, 10000)) {
         return std::unexpected(domain::CoreError{domain::CoreErrorCode::Storage, "Timed out"});
     }
     return std::move(*out);
 }
 
-QString sqlText(const QString &dbPath, const char *sql, const QString &arg = {})
+std::string sqlText(const std::string &dbPath, const char *sql, std::string_view arg = {})
 {
     sqlite3 *db = nullptr;
-    if (sqlite3_open_v2(QFile::encodeName(dbPath).constData(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
-        if (db) sqlite3_close(db);
+    if (sqlite3_open_v2(dbPath.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+        if (db != nullptr) {
+            sqlite3_close(db);
+        }
         return {};
     }
-    const QScopeGuard closeDb([&] { sqlite3_close(db); });
+    const auto closeDb = nt::makeScopeGuard([&] { sqlite3_close(db); });
     sqlite3_stmt *stmt = nullptr;
-    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) return {};
-    const QScopeGuard fin([&] { sqlite3_finalize(stmt); });
-    const QByteArray utf8 = arg.toUtf8();
-    if (!arg.isEmpty()) sqlite3_bind_text(stmt, 1, utf8.constData(), utf8.size(), SQLITE_TRANSIENT);
-    if (sqlite3_step(stmt) != SQLITE_ROW || sqlite3_column_type(stmt, 0) == SQLITE_NULL) return {};
-    return QString::fromUtf8(reinterpret_cast<const char *>(sqlite3_column_text(stmt, 0)), sqlite3_column_bytes(stmt, 0));
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+        return {};
+    }
+    const auto fin = nt::makeScopeGuard([&] { sqlite3_finalize(stmt); });
+    if (!arg.empty()) {
+        sqlite3_bind_text(stmt, 1, arg.data(), static_cast<int>(arg.size()), SQLITE_TRANSIENT);
+    }
+    if (sqlite3_step(stmt) != SQLITE_ROW || sqlite3_column_type(stmt, 0) == SQLITE_NULL) {
+        return {};
+    }
+    return std::string(reinterpret_cast<const char *>(sqlite3_column_text(stmt, 0)),
+        static_cast<std::size_t>(sqlite3_column_bytes(stmt, 0)));
 }
 
-int runTool(const QString &binary, const QStringList &args, QByteArray &stdOut, QByteArray &stdErr)
+int runTool(const std::string &binary, const std::vector<std::string> &args, std::string &stdOut, std::string &stdErr)
 {
-    QProcess proc;
-    proc.start(binary, args);
-    if (!proc.waitForFinished(60000)) {
-        proc.kill();
-        proc.waitForFinished(5000);
+    const auto res = nt::runProcess(binary, args, 60000);
+    stdOut = res.stdoutData;
+    stdErr = res.stderrData;
+    if (res.timedOut || res.termSignal != 0 || !res.error.empty()) {
         return -1;
     }
-    stdOut = proc.readAllStandardOutput();
-    stdErr = proc.readAllStandardError();
-    return proc.exitCode();
+    return res.exitCode;
+}
+
+Json parseObj(std::string_view text)
+{
+    const auto parsed = muzaiten::native::parseJsonObject(text);
+    return parsed ? *parsed : Json::object();
 }
 
 } // namespace
 
-class CoreAuthorityResolverTest final : public QObject {
-    Q_OBJECT
+class CoreAuthorityResolverTest final {
+public:
+    NT_SUITE(CoreAuthorityResolverTest)
+        NT_CASE(musicBrainzFourOutcomesRetryAndEtagCache)
+        NT_CASE(picardTaggedMultiCodecUnifiesUnderAuthorityUuidV8AndMahafInterop)
+        NT_CASE(optInAcoustIdLookupEmitsCandidateLinksOnly)
+    NT_END_SUITE()
 
-private slots:
     void musicBrainzFourOutcomesRetryAndEtagCache();
     void picardTaggedMultiCodecUnifiesUnderAuthorityUuidV8AndMahafInterop();
     void optInAcoustIdLookupEmitsCandidateLinksOnly();
@@ -370,232 +508,227 @@ private slots:
 void CoreAuthorityResolverTest::musicBrainzFourOutcomesRetryAndEtagCache()
 {
     MockAuthorityServer server;
-    QVERIFY(server.port() > 0);
+    NT_VERIFY(server.port() > 0);
 
-    const QString ctlBin = QString::fromLocal8Bit(qgetenv("MUZAITEN_BINARY"));
-    QVERIFY2(!ctlBin.isEmpty() && QFileInfo::exists(ctlBin), "MUZAITEN_BINARY required");
+    const std::string ctlBin = envStr("MUZAITEN_BINARY");
+    NT_VERIFY2(!ctlBin.empty() && nt::fileExists(ctlBin), "MUZAITEN_BINARY required");
 
-    const auto prevRoot = qgetenv("MUZAITEN_STATE_ROOT");
-    const auto prevGen = qgetenv("MUZAITEN_STORE_GENERATION");
-    const QScopeGuard restore([prevRoot, prevGen] {
-        qputenv("MUZAITEN_STATE_ROOT", prevRoot);
-        if (prevGen.isEmpty()) qunsetenv("MUZAITEN_STORE_GENERATION");
-        else qputenv("MUZAITEN_STORE_GENERATION", prevGen);
-    });
-
-    QTemporaryDir state;
-    QVERIFY(state.isValid());
-    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
-    qunsetenv("MUZAITEN_STORE_GENERATION");
+    nt::TempDir state;
+    NT_VERIFY(state.isValid());
+    nt::ScopedEnv rootEnv("MUZAITEN_STATE_ROOT", state.pathString());
+    auto genEnv = nt::ScopedEnv::unset("MUZAITEN_STORE_GENERATION");
 
     const auto generation = domain::GenerationId::mint();
     const auto stores = StoreGeneration::select();
-    QVERIFY(initializePair(stores.profile(), generation));
-    qputenv("MUZAITEN_STORE_GENERATION", QByteArray::fromStdString(generation.text()));
+    NT_VERIFY(initializePair(stores.profile(), generation));
+    ::setenv("MUZAITEN_STORE_GENERATION", generation.text().c_str(), 1);
     const auto pair = domain::HistoryPath::checked(stores.profile(), generation);
-    QVERIFY(pair);
+    NT_VERIFY(pair.has_value());
 
-    const QString cacheDir = state.filePath(u"mb-cache"_s);
-    QByteArray out, err;
+    const std::string cacheDir = state.filePathString("mb-cache");
+    std::string out;
+    std::string err;
 
     // 1. same (200 OK with ETag)
-    QCOMPARE(runTool(ctlBin, {u"--json"_s, u"authority"_s, u"resolve"_s,
-        u"--mbid"_s, QString::fromLatin1(kUuidSame),
-        u"--base-url"_s, server.musicBrainzBaseUrl(),
-        u"--cache-dir"_s, cacheDir, u"--min-interval-ms"_s, u"0"_s}, out, err), 0);
-    QJsonObject resJson = QJsonDocument::fromJson(out).object();
-    QVERIFY2(resJson.value(u"ok"_s).toBool(), out.constData());
-    QCOMPARE(resJson.value(u"same"_s).toInt(), 1);
-    QCOMPARE(resJson.value(u"from_cache"_s).toInt(), 0);
-    const QJsonObject firstItem = resJson.value(u"results"_s).toArray().first().toObject();
-    const QString expectedAuthEntity = QString::fromStdString(
-        md::TypeId::forAuthorityRecord(std::string("musicbrainz-recording:") + kUuidSame).format());
-    QCOMPARE(firstItem.value(u"requested_entity"_s).toString(), expectedAuthEntity);
-    QVERIFY(!firstItem.value(u"metadata_evidence"_s).toString().isEmpty());
+    NT_COMPARE(runTool(ctlBin, {"--json", "authority", "resolve",
+        "--mbid", kUuidSame,
+        "--base-url", server.musicBrainzBaseUrl(),
+        "--cache-dir", cacheDir, "--min-interval-ms", "0"}, out, err), 0);
+    Json resJson = parseObj(out);
+    NT_VERIFY2(muzaiten::native::getBool(resJson, "ok"), out);
+    NT_COMPARE(muzaiten::native::getInt(resJson, "same"), 1);
+    NT_COMPARE(muzaiten::native::getInt(resJson, "from_cache"), 0);
+    const auto firstArr = muzaiten::native::getArrayOrEmpty(resJson, "results");
+    NT_VERIFY(!firstArr.empty());
+    const Json &firstItem = firstArr.front();
+    const std::string expectedAuthEntity =
+        md::TypeId::forAuthorityRecord(std::string("musicbrainz-recording:") + kUuidSame).format();
+    NT_COMPARE(muzaiten::native::getString(firstItem, "requested_entity"), expectedAuthEntity);
+    NT_VERIFY(!muzaiten::native::getString(firstItem, "metadata_evidence").empty());
 
     // 2. second call hits 304 Not Modified via ETag cache.
-    QCOMPARE(runTool(ctlBin, {u"--json"_s, u"authority"_s, u"resolve"_s,
-        u"--mbid"_s, QString::fromLatin1(kUuidSame),
-        u"--base-url"_s, server.musicBrainzBaseUrl(),
-        u"--cache-dir"_s, cacheDir, u"--min-interval-ms"_s, u"0"_s}, out, err), 0);
-    resJson = QJsonDocument::fromJson(out).object();
-    QCOMPARE(resJson.value(u"same"_s).toInt(), 1);
-    QCOMPARE(resJson.value(u"from_cache"_s).toInt(), 1);
-    QCOMPARE(server.etagNotModifiedHits(), 1);
+    NT_COMPARE(runTool(ctlBin, {"--json", "authority", "resolve",
+        "--mbid", kUuidSame,
+        "--base-url", server.musicBrainzBaseUrl(),
+        "--cache-dir", cacheDir, "--min-interval-ms", "0"}, out, err), 0);
+    resJson = parseObj(out);
+    NT_COMPARE(muzaiten::native::getInt(resJson, "same"), 1);
+    NT_COMPARE(muzaiten::native::getInt(resJson, "from_cache"), 1);
+    NT_COMPARE(server.etagNotModifiedHits(), 1);
 
     // 3. redirect (old MBID -> merged new MBID with retractable same-as link)
-    QCOMPARE(runTool(ctlBin, {u"--json"_s, u"authority"_s, u"resolve"_s,
-        u"--mbid"_s, QString::fromLatin1(kUuidRedirectOld),
-        u"--base-url"_s, server.musicBrainzBaseUrl(),
-        u"--cache-dir"_s, cacheDir, u"--min-interval-ms"_s, u"0"_s}, out, err), 0);
-    resJson = QJsonDocument::fromJson(out).object();
-    QCOMPARE(resJson.value(u"redirect"_s).toInt(), 1);
-    const QJsonObject redirItem = resJson.value(u"results"_s).toArray().first().toObject();
-    QVERIFY(!redirItem.value(u"redirect_link"_s).toString().isEmpty());
+    NT_COMPARE(runTool(ctlBin, {"--json", "authority", "resolve",
+        "--mbid", kUuidRedirectOld,
+        "--base-url", server.musicBrainzBaseUrl(),
+        "--cache-dir", cacheDir, "--min-interval-ms", "0"}, out, err), 0);
+    resJson = parseObj(out);
+    NT_COMPARE(muzaiten::native::getInt(resJson, "redirect"), 1);
+    const auto redirArr = muzaiten::native::getArrayOrEmpty(resJson, "results");
+    NT_VERIFY(!redirArr.empty());
+    NT_VERIFY(!muzaiten::native::getString(redirArr.front(), "redirect_link").empty());
     const std::string oldEntity = md::TypeId::forAuthorityRecord(std::string("musicbrainz-recording:") + kUuidRedirectOld).format();
     const std::string newEntity = md::TypeId::forAuthorityRecord(std::string("musicbrainz-recording:") + kUuidRedirectNew).format();
     {
         const auto store = domain::CoreStore::open(pair->corePath());
-        QVERIFY(store);
+        NT_VERIFY(store.has_value());
         const auto gOld = store->canonical(domain::AliasRelation::SameAs, oldEntity);
         const auto gNew = store->canonical(domain::AliasRelation::SameAs, newEntity);
-        QVERIFY(gOld && gNew);
-        QCOMPARE(gOld->canonical, gNew->canonical);
-        QCOMPARE(gOld->members.size(), std::size_t(2));
+        NT_VERIFY(gOld.has_value() && gNew.has_value());
+        NT_COMPARE(gOld->canonical, gNew->canonical);
+        NT_COMPARE(gOld->members.size(), std::size_t{2});
     }
 
     // 4. 429 Too Many Requests with Retry-After -> automatic backoff & recovery
-    QCOMPARE(runTool(ctlBin, {u"--json"_s, u"authority"_s, u"resolve"_s,
-        u"--mbid"_s, QString::fromLatin1(kUuidRateLimited),
-        u"--base-url"_s, server.musicBrainzBaseUrl(),
-        u"--cache-dir"_s, cacheDir, u"--min-interval-ms"_s, u"0"_s}, out, err), 0);
-    resJson = QJsonDocument::fromJson(out).object();
-    QCOMPARE(resJson.value(u"same"_s).toInt(), 1);
-    QCOMPARE(server.rateLimitHits(), 2);
-    QCOMPARE(resJson.value(u"results"_s).toArray().first().toObject().value(u"retries"_s).toInt(), 1);
+    NT_COMPARE(runTool(ctlBin, {"--json", "authority", "resolve",
+        "--mbid", kUuidRateLimited,
+        "--base-url", server.musicBrainzBaseUrl(),
+        "--cache-dir", cacheDir, "--min-interval-ms", "0"}, out, err), 0);
+    resJson = parseObj(out);
+    NT_COMPARE(muzaiten::native::getInt(resJson, "same"), 1);
+    NT_COMPARE(server.rateLimitHits(), 2);
+    const auto rlArr = muzaiten::native::getArrayOrEmpty(resJson, "results");
+    NT_VERIFY(!rlArr.empty());
+    NT_COMPARE(muzaiten::native::getInt(rlArr.front(), "retries"), 1);
 
     // 5. 404 -> not-found (no resolved, no identified-by link)
-    QCOMPARE(runTool(ctlBin, {u"--json"_s, u"authority"_s, u"resolve"_s,
-        u"--mbid"_s, QString::fromLatin1(kUuidNotFound),
-        u"--base-url"_s, server.musicBrainzBaseUrl(),
-        u"--cache-dir"_s, cacheDir, u"--min-interval-ms"_s, u"0"_s}, out, err), 0);
-    resJson = QJsonDocument::fromJson(out).object();
-    QCOMPARE(resJson.value(u"not_found"_s).toInt(), 1);
-    QVERIFY(resJson.value(u"results"_s).toArray().first().toObject().value(u"link"_s).toString().isEmpty());
+    NT_COMPARE(runTool(ctlBin, {"--json", "authority", "resolve",
+        "--mbid", kUuidNotFound,
+        "--base-url", server.musicBrainzBaseUrl(),
+        "--cache-dir", cacheDir, "--min-interval-ms", "0"}, out, err), 0);
+    resJson = parseObj(out);
+    NT_COMPARE(muzaiten::native::getInt(resJson, "not_found"), 1);
+    const auto nfArr = muzaiten::native::getArrayOrEmpty(resJson, "results");
+    NT_VERIFY(!nfArr.empty());
+    NT_VERIFY(muzaiten::native::getString(nfArr.front(), "link").empty());
 
     // 6. 503 -> unavailable after retries
-    QCOMPARE(runTool(ctlBin, {u"--json"_s, u"authority"_s, u"resolve"_s,
-        u"--mbid"_s, QString::fromLatin1(kUuidUnavailable),
-        u"--base-url"_s, server.musicBrainzBaseUrl(),
-        u"--cache-dir"_s, cacheDir, u"--min-interval-ms"_s, u"0"_s}, out, err), 0);
-    resJson = QJsonDocument::fromJson(out).object();
-    QCOMPARE(resJson.value(u"unavailable"_s).toInt(), 1);
+    NT_COMPARE(runTool(ctlBin, {"--json", "authority", "resolve",
+        "--mbid", kUuidUnavailable,
+        "--base-url", server.musicBrainzBaseUrl(),
+        "--cache-dir", cacheDir, "--min-interval-ms", "0"}, out, err), 0);
+    resJson = parseObj(out);
+    NT_COMPARE(muzaiten::native::getInt(resJson, "unavailable"), 1);
 
     // Verify authority status counts all four outcomes accurately.
-    QCOMPARE(runTool(ctlBin, {u"--json"_s, u"authority"_s, u"status"_s}, out, err), 0);
-    const QJsonObject statusJson = QJsonDocument::fromJson(out).object();
-    QVERIFY(statusJson.value(u"ok"_s).toBool());
-    QVERIFY(statusJson.value(u"resolved_same"_s).toInt() >= 3); // kUuidSame, kUuidRedirectNew, kUuidRateLimited
-    QCOMPARE(statusJson.value(u"resolved_redirect"_s).toInt(), 1);
-    QCOMPARE(statusJson.value(u"resolved_not_found"_s).toInt(), 1);
-    QCOMPARE(statusJson.value(u"resolved_unavailable"_s).toInt(), 1);
+    NT_COMPARE(runTool(ctlBin, {"--json", "authority", "status"}, out, err), 0);
+    const Json statusJson = parseObj(out);
+    NT_VERIFY(muzaiten::native::getBool(statusJson, "ok"));
+    NT_VERIFY(muzaiten::native::getInt(statusJson, "resolved_same") >= 3); // kUuidSame, kUuidRedirectNew, kUuidRateLimited
+    NT_COMPARE(muzaiten::native::getInt(statusJson, "resolved_redirect"), 1);
+    NT_COMPARE(muzaiten::native::getInt(statusJson, "resolved_not_found"), 1);
+    NT_COMPARE(muzaiten::native::getInt(statusJson, "resolved_unavailable"), 1);
 }
 
 void CoreAuthorityResolverTest::picardTaggedMultiCodecUnifiesUnderAuthorityUuidV8AndMahafInterop()
 {
     MockAuthorityServer server;
-    QVERIFY(server.port() > 0);
+    NT_VERIFY(server.port() > 0);
 
-    const QString ctlBin = QString::fromLocal8Bit(qgetenv("MUZAITEN_BINARY"));
-    const QString conformBin = QString::fromLocal8Bit(qgetenv("MDM_CONFORM_BINARY"));
-    QVERIFY2(!ctlBin.isEmpty() && QFileInfo::exists(ctlBin), "MUZAITEN_BINARY required");
-    QVERIFY2(!conformBin.isEmpty() && QFileInfo::exists(conformBin), "MDM_CONFORM_BINARY required");
+    const std::string ctlBin = envStr("MUZAITEN_BINARY");
+    const std::string conformBin = envStr("MDM_CONFORM_BINARY");
+    NT_VERIFY2(!ctlBin.empty() && nt::fileExists(ctlBin), "MUZAITEN_BINARY required");
+    NT_VERIFY2(!conformBin.empty() && nt::fileExists(conformBin), "MDM_CONFORM_BINARY required");
 
-    const auto prevRoot = qgetenv("MUZAITEN_STATE_ROOT");
-    const auto prevGen = qgetenv("MUZAITEN_STORE_GENERATION");
-    const QScopeGuard restore([prevRoot, prevGen] {
-        qputenv("MUZAITEN_STATE_ROOT", prevRoot);
-        if (prevGen.isEmpty()) qunsetenv("MUZAITEN_STORE_GENERATION");
-        else qputenv("MUZAITEN_STORE_GENERATION", prevGen);
-    });
-
-    QTemporaryDir state, media;
-    QVERIFY(state.isValid() && media.isValid());
-    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
-    qunsetenv("MUZAITEN_STORE_GENERATION");
+    nt::TempDir state;
+    nt::TempDir media;
+    NT_VERIFY(state.isValid() && media.isValid());
+    nt::ScopedEnv rootEnv("MUZAITEN_STATE_ROOT", state.pathString());
+    auto genEnv = nt::ScopedEnv::unset("MUZAITEN_STORE_GENERATION");
 
     const auto generation = domain::GenerationId::mint();
     const auto stores = StoreGeneration::select();
-    QVERIFY(initializePair(stores.profile(), generation));
-    qputenv("MUZAITEN_STORE_GENERATION", QByteArray::fromStdString(generation.text()));
+    NT_VERIFY(initializePair(stores.profile(), generation));
+    ::setenv("MUZAITEN_STORE_GENERATION", generation.text().c_str(), 1);
     const auto pair = domain::HistoryPath::checked(stores.profile(), generation);
-    QVERIFY(pair);
-    const QString coreDb = coreDbFile(stores.profile(), generation);
+    NT_VERIFY(pair.has_value());
+    const std::string coreDb = coreDbFile(stores.profile(), generation);
 
-    const QString root = media.filePath(u"Music"_s);
-    const QString flacPath = root + u"/AlbumA/canonical.flac"_s;
-    const QString mp3Path = root + u"/AlbumB/canonical.mp3"_s;
-    QVERIFY(renderAudio(flacPath, {u"-c:a"_s, u"flac"_s},
-        u"Authority Canonical Song"_s, u"Authority Artist"_s, u"FLAC Pressing"_s, QString::fromLatin1(kUuidSame)));
-    QVERIFY(renderAudio(mp3Path, {u"-c:a"_s, u"libmp3lame"_s, u"-b:a"_s, u"192k"_s},
-        u"Authority Canonical Song"_s, u"Authority Artist"_s, u"MP3 Pressing"_s, QString::fromLatin1(kUuidSame)));
+    const auto root = media.filePath("Music");
+    const auto flacPath = root / "AlbumA" / "canonical.flac";
+    const auto mp3Path = root / "AlbumB" / "canonical.mp3";
+    NT_VERIFY(renderAudio(flacPath, {"-c:a", "flac"},
+        "Authority Canonical Song", "Authority Artist", "FLAC Pressing", kUuidSame));
+    NT_VERIFY(renderAudio(mp3Path, {"-c:a", "libmp3lame", "-b:a", "192k"},
+        "Authority Canonical Song", "Authority Artist", "MP3 Pressing", kUuidSame));
 
-    QString recFlac, recMp3;
+    std::string recFlac;
+    std::string recMp3;
     {
-        RuntimeFixture fixture;
-        QVERIFY(fixture.start({}, 10000, &generation));
-        QVERIFY(fixture.core().database()->saveScanRoot(makeScanRoot(root)));
-        QVERIFY(awaitScan(fixture, root));
+        nt::RuntimeFixture fixture;
+        NT_VERIFY(fixture.start({}, 10000, &generation));
+        NT_VERIFY(fixture.core().database()->saveScanRoot(makeScanRoot(root)));
+        NT_VERIFY(awaitScan(fixture, root));
 
         recFlac = sqlText(coreDb, R"(SELECT c.recording FROM ops_file_capture c
-            JOIN ops_file_placement p ON p.file_rid=c.file_rid WHERE p.relative_path=?1)", u"AlbumA/canonical.flac"_s);
+            JOIN ops_file_placement p ON p.file_rid=c.file_rid WHERE p.relative_path=?1)", "AlbumA/canonical.flac");
         recMp3 = sqlText(coreDb, R"(SELECT c.recording FROM ops_file_capture c
-            JOIN ops_file_placement p ON p.file_rid=c.file_rid WHERE p.relative_path=?1)", u"AlbumB/canonical.mp3"_s);
-        QVERIFY(!recFlac.isEmpty() && !recMp3.isEmpty() && recFlac != recMp3);
-        QVERIFY(fixture.shutdown());
+            JOIN ops_file_placement p ON p.file_rid=c.file_rid WHERE p.relative_path=?1)", "AlbumB/canonical.mp3");
+        NT_VERIFY(!recFlac.empty() && !recMp3.empty() && recFlac != recMp3);
+        NT_VERIFY(fixture.shutdown());
     }
 
-    QByteArray out, err;
-    QCOMPARE(runTool(ctlBin, {u"--json"_s, u"authority"_s, u"status"_s}, out, err), 0);
-    QCOMPARE(QJsonDocument::fromJson(out).object().value(u"pending_recording_mbids"_s).toInt(), 1);
+    std::string out;
+    std::string err;
+    NT_COMPARE(runTool(ctlBin, {"--json", "authority", "status"}, out, err), 0);
+    NT_COMPARE(muzaiten::native::getInt(parseObj(out), "pending_recording_mbids"), 1);
 
     // Resolve pending MBIDs and apply bindings so recording-mbid-bucket/1 unifies both local files
     // directly under deterministic UUIDv8 TypeId::forAuthorityRecord("musicbrainz-recording:" + kUuidSame).
-    QCOMPARE(runTool(ctlBin, {u"--json"_s, u"authority"_s, u"resolve"_s, u"--pending"_s,
-        u"--base-url"_s, server.musicBrainzBaseUrl(), u"--min-interval-ms"_s, u"0"_s}, out, err), 0);
-    const QJsonObject resJson = QJsonDocument::fromJson(out).object();
-    QVERIFY2(resJson.value(u"ok"_s).toBool(), out.constData());
-    QCOMPARE(resJson.value(u"same"_s).toInt(), 1);
-    QVERIFY2(resJson.value(u"binding_additions"_s).toInt() >= 2, out.constData());
+    NT_COMPARE(runTool(ctlBin, {"--json", "authority", "resolve", "--pending",
+        "--base-url", server.musicBrainzBaseUrl(), "--min-interval-ms", "0"}, out, err), 0);
+    const Json resJson = parseObj(out);
+    NT_VERIFY2(muzaiten::native::getBool(resJson, "ok"), out);
+    NT_COMPARE(muzaiten::native::getInt(resJson, "same"), 1);
+    NT_VERIFY2(muzaiten::native::getInt(resJson, "binding_additions") >= 2, out);
 
     const std::string authorityEntity = md::TypeId::forAuthorityRecord(
         std::string("musicbrainz-recording:") + kUuidSame).format();
     {
         const auto store = domain::CoreStore::open(pair->corePath());
-        QVERIFY(store);
-        const auto groupA = store->canonical(domain::AliasRelation::SameAs, recFlac.toStdString());
-        const auto groupB = store->canonical(domain::AliasRelation::SameAs, recMp3.toStdString());
+        NT_VERIFY(store.has_value());
+        const auto groupA = store->canonical(domain::AliasRelation::SameAs, recFlac);
+        const auto groupB = store->canonical(domain::AliasRelation::SameAs, recMp3);
         const auto groupAuth = store->canonical(domain::AliasRelation::SameAs, authorityEntity);
-        QVERIFY(groupA && groupB && groupAuth);
-        QCOMPARE(groupA->canonical, groupB->canonical);
-        QCOMPARE(groupA->canonical, groupAuth->canonical);
-        QCOMPARE(groupA->members.size(), std::size_t(3)); // recFlac + recMp3 + authorityEntity
+        NT_VERIFY(groupA.has_value() && groupB.has_value() && groupAuth.has_value());
+        NT_COMPARE(groupA->canonical, groupB->canonical);
+        NT_COMPARE(groupA->canonical, groupAuth->canonical);
+        NT_COMPARE(groupA->members.size(), std::size_t{3}); // recFlac + recMp3 + authorityEntity
 
         // Both files remain distinct playable sources under the unified recording.
         const auto sources = store->recordingSources(authorityEntity);
-        QVERIFY(sources && sources->size() == 2);
+        NT_VERIFY(sources.has_value() && sources->size() == 2);
 
         // Catalogue metadata (title + ISRC) was admitted on the authority recording.
         const auto catEv = store->evidenceFor(authorityEntity, "catalogue-metadata/1", 10);
-        QVERIFY(catEv && !catEv->empty());
+        NT_VERIFY(catEv.has_value() && !catEv->empty());
     }
 
     // Create a playlist referencing the authority UUIDv8 recording and rate one copy -> propagates to all 3.
-    QString playlistId;
+    std::string playlistId;
     {
-        RuntimeFixture fixture;
-        QVERIFY(fixture.start({}, 10000, &generation));
+        nt::RuntimeFixture fixture;
+        NT_VERIFY(fixture.start({}, 10000, &generation));
         const auto store = domain::CoreStore::open(pair->corePath());
-        QVERIFY(store);
+        NT_VERIFY(store.has_value());
         const auto install = store->installation();
-        QVERIFY(install);
+        NT_VERIFY(install.has_value());
 
         domain::EditAnnotation edit;
         edit.listener = install->listener;
-        edit.subject = recFlac.toStdString();
-        edit.at = QDateTime::currentMSecsSinceEpoch();
+        edit.subject = recFlac;
+        edit.at = currentEpochMs();
         edit.value = domain::RatingEdit{80};
         const auto rated = submitCoreCommand(fixture,
             domain::CoreCommand{md::TypeId::mint("edit").format(), std::move(edit), std::nullopt});
-        QVERIFY(rated.has_value());
+        NT_VERIFY(rated.has_value());
 
         const auto fresh = domain::CoreStore::open(pair->corePath());
-        QVERIFY(fresh);
-        const std::array<std::string, 3> subjects{recFlac.toStdString(), recMp3.toStdString(), authorityEntity};
+        NT_VERIFY(fresh.has_value());
+        const std::array<std::string, 3> subjects{recFlac, recMp3, authorityEntity};
         const auto views = fresh->personalViews(install->listener, subjects);
-        QVERIFY(views && views->size() == 3);
+        NT_VERIFY(views.has_value() && views->size() == 3);
         for (const auto &view : *views) {
-            QCOMPARE(view.active.score, std::optional<int>(80));
+            NT_COMPARE(view.active.score, std::optional<int>(80));
         }
 
         md::Value occ = md::object();
@@ -611,43 +744,48 @@ void CoreAuthorityResolverTest::picardTaggedMultiCodecUnifiesUnderAuthorityUuidV
         create.occurrences.push_back(domain::PlaylistOccurrenceInput{md::encodeRecord(occ)});
         const auto created = submitCoreCommand(fixture,
             domain::CoreCommand{md::TypeId::mint("cmd").format(), domain::PlaylistCommand{std::move(create)}, std::nullopt});
-        QVERIFY(created.has_value() && created->playlistId.has_value());
-        playlistId = QString::fromStdString(*created->playlistId);
-        QVERIFY(fixture.shutdown());
+        NT_VERIFY(created.has_value() && created->playlistId.has_value());
+        playlistId = *created->playlistId;
+        NT_VERIFY(fixture.shutdown());
     }
 
     // Export .mzt and validate with mdm-conform --profile muzaiten.
-    const QString mztPath = state.filePath(u"authority-interop.mzt"_s);
-    QCOMPARE(runTool(ctlBin, {u"--json"_s, u"export"_s, u"playlist"_s, playlistId, mztPath}, out, err), 0);
-    QCOMPARE(runTool(conformBin, {u"--profile"_s, u"muzaiten"_s, mztPath}, out, err), 0);
-    const QJsonObject confJson = QJsonDocument::fromJson(out).object();
-    QCOMPARE(confJson.value(u"format"_s).toString(), u"mzt"_s);
-    QCOMPARE(confJson.value(u"diagnostics"_s).toArray().size(), 0);
+    const std::string mztPath = state.filePathString("authority-interop.mzt");
+    NT_COMPARE(runTool(ctlBin, {"--json", "export", "playlist", playlistId, mztPath}, out, err), 0);
+    NT_COMPARE(runTool(conformBin, {"--profile", "muzaiten", mztPath}, out, err), 0);
+    const Json confJson = parseObj(out);
+    NT_COMPARE(muzaiten::native::getString(confJson, "format"), std::string("mzt"));
+    NT_COMPARE(muzaiten::native::getArrayOrEmpty(confJson, "diagnostics").size(), std::size_t{0});
 
     // Cross-implementation lab verification: if `mahaf` is installed locally, import the
     // exported .mzt into an isolated Mahaf store and verify Mahaf holds the exact same
     // deterministic UUIDv8 authority recording ID and authority-resolution/1 evidence!
-    QString mahafBin = QStandardPaths::findExecutable(u"mahaf"_s);
-    if (mahafBin.isEmpty()) {
-        const QString cabalMahaf = QDir::homePath() + u"/.local/share/cabal/bin/mahaf"_s;
-        if (QFileInfo::exists(cabalMahaf)) mahafBin = cabalMahaf;
+    std::string mahafBin;
+    if (const auto found = nt::findExecutable("mahaf")) {
+        mahafBin = found->string();
+    } else if (const std::string home = envStr("HOME"); !home.empty()) {
+        const auto cabalMahaf = std::filesystem::path(home) / ".local/share/cabal/bin/mahaf";
+        if (nt::fileExists(cabalMahaf)) {
+            mahafBin = cabalMahaf.string();
+        }
     }
-    if (!mahafBin.isEmpty()) {
-        const QString mahafState = state.filePath(u"mahaf-state"_s);
-        const QString mahafStore = state.filePath(u"mahaf-store"_s);
-        QVERIFY(QDir().mkpath(mahafState));
-        const int impRc = runTool(mahafBin, {u"--state-root"_s, mahafState,
-            u"import"_s, u"--format"_s, u"mzt"_s, mahafStore, mztPath}, out, err);
-        if (impRc != 0 && (out.contains("DRAFT-MISMATCH") || err.contains("DRAFT-MISMATCH"))) {
-            qInfo("Skipping optional external mahaf cross-check: installed mahaf rejected Draft 6 with DRAFT-MISMATCH (%s)",
-                (err.isEmpty() ? out : err).trimmed().constData());
+    if (!mahafBin.empty()) {
+        const std::string mahafState = state.filePathString("mahaf-state");
+        const std::string mahafStore = state.filePathString("mahaf-store");
+        NT_VERIFY(state.mkpath("mahaf-state"));
+        const int impRc = runTool(mahafBin, {"--state-root", mahafState,
+            "import", "--format", "mzt", mahafStore, mztPath}, out, err);
+        if (impRc != 0 && (out.find("DRAFT-MISMATCH") != std::string::npos || err.find("DRAFT-MISMATCH") != std::string::npos)) {
+            const std::string msg = trimAscii(err.empty() ? out : err);
+            std::fprintf(stderr, "Skipping optional external mahaf cross-check: installed mahaf rejected Draft 6 with DRAFT-MISMATCH (%s)\n",
+                msg.c_str());
         } else {
-            QVERIFY2(impRc == 0, QByteArray("mahaf import failed: out=" + out + " err=" + err).constData());
+            NT_VERIFY2(impRc == 0, "mahaf import failed: out=" + out + " err=" + err);
 
-            const int recRc = runTool(mahafBin, {u"--state-root"_s, mahafState, u"recordings"_s, mahafStore}, out, err);
-            QVERIFY2(recRc == 0, QByteArray("mahaf recordings failed: out=" + out + " err=" + err).constData());
-            QVERIFY2(out.contains(QByteArray::fromStdString(authorityEntity)),
-                QByteArray("Mahaf recordings output missing deterministic authority UUIDv8: " + out).constData());
+            const int recRc = runTool(mahafBin, {"--state-root", mahafState, "recordings", mahafStore}, out, err);
+            NT_VERIFY2(recRc == 0, "mahaf recordings failed: out=" + out + " err=" + err);
+            NT_VERIFY2(out.find(authorityEntity) != std::string::npos,
+                "Mahaf recordings output missing deterministic authority UUIDv8: " + out);
         }
     }
 }
@@ -655,88 +793,78 @@ void CoreAuthorityResolverTest::picardTaggedMultiCodecUnifiesUnderAuthorityUuidV
 void CoreAuthorityResolverTest::optInAcoustIdLookupEmitsCandidateLinksOnly()
 {
     MockAuthorityServer server;
-    QVERIFY(server.port() > 0);
+    NT_VERIFY(server.port() > 0);
 
-    const QString ctlBin = QString::fromLocal8Bit(qgetenv("MUZAITEN_BINARY"));
-    QVERIFY2(!ctlBin.isEmpty() && QFileInfo::exists(ctlBin), "MUZAITEN_BINARY required");
+    const std::string ctlBin = envStr("MUZAITEN_BINARY");
+    NT_VERIFY2(!ctlBin.empty() && nt::fileExists(ctlBin), "MUZAITEN_BINARY required");
 
-    const auto prevRoot = qgetenv("MUZAITEN_STATE_ROOT");
-    const auto prevGen = qgetenv("MUZAITEN_STORE_GENERATION");
-    const auto prevKey = qgetenv("MUZAITEN_ACOUSTID_API_KEY");
-    const QScopeGuard restore([prevRoot, prevGen, prevKey] {
-        qputenv("MUZAITEN_STATE_ROOT", prevRoot);
-        if (prevGen.isEmpty()) qunsetenv("MUZAITEN_STORE_GENERATION");
-        else qputenv("MUZAITEN_STORE_GENERATION", prevGen);
-        if (prevKey.isEmpty()) qunsetenv("MUZAITEN_ACOUSTID_API_KEY");
-        else qputenv("MUZAITEN_ACOUSTID_API_KEY", prevKey);
-    });
-
-    QTemporaryDir state, media;
-    QVERIFY(state.isValid() && media.isValid());
-    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
-    qunsetenv("MUZAITEN_STORE_GENERATION");
-    qunsetenv("MUZAITEN_ACOUSTID_API_KEY");
+    nt::TempDir state;
+    nt::TempDir media;
+    NT_VERIFY(state.isValid() && media.isValid());
+    nt::ScopedEnv rootEnv("MUZAITEN_STATE_ROOT", state.pathString());
+    auto genEnv = nt::ScopedEnv::unset("MUZAITEN_STORE_GENERATION");
+    auto keyEnv = nt::ScopedEnv::unset("MUZAITEN_ACOUSTID_API_KEY");
 
     const auto generation = domain::GenerationId::mint();
     const auto stores = StoreGeneration::select();
-    QVERIFY(initializePair(stores.profile(), generation));
-    qputenv("MUZAITEN_STORE_GENERATION", QByteArray::fromStdString(generation.text()));
+    NT_VERIFY(initializePair(stores.profile(), generation));
+    ::setenv("MUZAITEN_STORE_GENERATION", generation.text().c_str(), 1);
     const auto pair = domain::HistoryPath::checked(stores.profile(), generation);
-    QVERIFY(pair);
-    const QString coreDb = coreDbFile(stores.profile(), generation);
+    NT_VERIFY(pair.has_value());
+    const std::string coreDb = coreDbFile(stores.profile(), generation);
 
-    const QString root = media.filePath(u"Music"_s);
-    const QString flacPath = root + u"/Untagged/mystery.flac"_s;
-    QVERIFY(renderAudio(flacPath, {u"-c:a"_s, u"flac"_s},
-        u"Mystery Track"_s, u"Unknown Performer"_s, u"Demo Tape"_s));
+    const auto root = media.filePath("Music");
+    const auto flacPath = root / "Untagged" / "mystery.flac";
+    NT_VERIFY(renderAudio(flacPath, {"-c:a", "flac"},
+        "Mystery Track", "Unknown Performer", "Demo Tape"));
 
-    QString recId;
+    std::string recId;
     {
-        RuntimeFixture fixture;
-        QVERIFY(fixture.start({}, 10000, &generation));
-        QVERIFY(fixture.core().database()->saveScanRoot(makeScanRoot(root)));
-        QVERIFY(awaitScan(fixture, root));
+        nt::RuntimeFixture fixture;
+        NT_VERIFY(fixture.start({}, 10000, &generation));
+        NT_VERIFY(fixture.core().database()->saveScanRoot(makeScanRoot(root)));
+        NT_VERIFY(awaitScan(fixture, root));
         recId = sqlText(coreDb, R"(SELECT c.recording FROM ops_file_capture c
-            JOIN ops_file_placement p ON p.file_rid=c.file_rid WHERE p.relative_path=?1)", u"Untagged/mystery.flac"_s);
-        QVERIFY(!recId.isEmpty());
-        QVERIFY(fixture.shutdown());
+            JOIN ops_file_placement p ON p.file_rid=c.file_rid WHERE p.relative_path=?1)", "Untagged/mystery.flac");
+        NT_VERIFY(!recId.empty());
+        NT_VERIFY(fixture.shutdown());
     }
 
-    QByteArray out, err;
-    QCOMPARE(runTool(ctlBin, {u"--json"_s, u"identity"_s, u"fingerprint"_s, u"--all"_s}, out, err), 0);
+    std::string out;
+    std::string err;
+    NT_COMPARE(runTool(ctlBin, {"--json", "identity", "fingerprint", "--all"}, out, err), 0);
 
     // Without API key, lookup-acoustid refuses cleanly (opt-in only).
-    QCOMPARE(runTool(ctlBin, {u"--json"_s, u"authority"_s, u"lookup-acoustid"_s, u"--pending"_s,
-        u"--base-url"_s, server.acoustIdUrl(), u"--min-interval-ms"_s, u"0"_s}, out, err), 1);
+    NT_COMPARE(runTool(ctlBin, {"--json", "authority", "lookup-acoustid", "--pending",
+        "--base-url", server.acoustIdUrl(), "--min-interval-ms", "0"}, out, err), 1);
 
     // With explicit API key, emits strictly candidate identified-by links (never accepted).
-    QCOMPARE(runTool(ctlBin, {u"--json"_s, u"authority"_s, u"lookup-acoustid"_s, u"--pending"_s,
-        u"--api-key"_s, u"test-key"_s, u"--base-url"_s, server.acoustIdUrl(),
-        u"--min-interval-ms"_s, u"0"_s}, out, err), 0);
-    const QJsonObject lookupJson = QJsonDocument::fromJson(out).object();
-    QVERIFY2(lookupJson.value(u"ok"_s).toBool(), out.constData());
-    QCOMPARE(lookupJson.value(u"looked_up"_s).toInt(), 1);
-    QCOMPARE(lookupJson.value(u"candidate_links_added"_s).toInt(), 2);
+    NT_COMPARE(runTool(ctlBin, {"--json", "authority", "lookup-acoustid", "--pending",
+        "--api-key", "test-key", "--base-url", server.acoustIdUrl(),
+        "--min-interval-ms", "0"}, out, err), 0);
+    const Json lookupJson = parseObj(out);
+    NT_VERIFY2(muzaiten::native::getBool(lookupJson, "ok"), out);
+    NT_COMPARE(muzaiten::native::getInt(lookupJson, "looked_up"), 1);
+    NT_COMPARE(muzaiten::native::getInt(lookupJson, "candidate_links_added"), 2);
 
     {
         const auto store = domain::CoreStore::open(pair->corePath());
-        QVERIFY(store);
+        NT_VERIFY(store.has_value());
         const std::string acoustKey = std::string("acoustid/track:") + kAcoustIdTrack;
         const std::string mbidKey = std::string("musicbrainz-recording:") + kUuidSame;
         const auto acoustHeads = store->linkHeads(
-            domain::LinkKey{recId.toStdString(), "identified-by", domain::LiteralTarget{acoustKey}});
+            domain::LinkKey{recId, "identified-by", domain::LiteralTarget{acoustKey}});
         const auto mbidHeads = store->linkHeads(
-            domain::LinkKey{recId.toStdString(), "identified-by", domain::LiteralTarget{mbidKey}});
-        QVERIFY(acoustHeads && mbidHeads);
-        QCOMPARE(acoustHeads->state, domain::LinkState::Candidate);
-        QCOMPARE(mbidHeads->state, domain::LinkState::Candidate);
+            domain::LinkKey{recId, "identified-by", domain::LiteralTarget{mbidKey}});
+        NT_VERIFY(acoustHeads.has_value() && mbidHeads.has_value());
+        NT_COMPARE(acoustHeads->state, domain::LinkState::Candidate);
+        NT_COMPARE(mbidHeads->state, domain::LinkState::Candidate);
 
         // Candidate AcoustID links do NOT auto-merge or auto-accept recordings.
         const auto status = store->authorityStatus();
-        QVERIFY(status);
-        QCOMPARE(status->candidateAcoustIdLinks, std::size_t(2));
+        NT_VERIFY(status.has_value());
+        NT_COMPARE(status->candidateAcoustIdLinks, std::size_t{2});
     }
 }
 
-QTEST_MAIN(CoreAuthorityResolverTest)
-#include "test_core_authority_resolver.moc"
+NT_MAIN(CoreAuthorityResolverTest)

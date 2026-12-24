@@ -1,158 +1,187 @@
-#include "TestJsonQt.h"
 #include "ipc/IpcSocket.h"
 #include "ipc/RuntimeIpcClient.h"
+#include "native/Json.h"
+#include "native_test/NativeTest.h"
+#include "native_test/NativeTestSupport.h"
 
-#include <QCoreApplication>
-#include <QDataStream>
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QProcess>
-#include <QProcessEnvironment>
-#include <QScopeGuard>
-#include <QSignalSpy>
-#include <QStandardPaths>
-#include <QTemporaryDir>
-#include <QTest>
-#include <QVector>
-
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <sys/stat.h>
+#include <vector>
+
+extern char **environ;
 
 namespace {
 
-bool writeSilentWav(const QString &path, int durationMs = 4000)
-{
-    constexpr quint32 sampleRate = 8000;
-    constexpr quint16 channels = 1;
-    constexpr quint16 bitsPerSample = 16;
-    const quint32 sampleCount = sampleRate * static_cast<quint32>(durationMs) / 1000;
-    const quint32 dataBytes = sampleCount * channels * (bitsPerSample / 8);
+using muzaiten::native::Json;
 
-    QFile file(path);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        return false;
-    }
-    QDataStream out(&file);
-    out.setByteOrder(QDataStream::LittleEndian);
-    out.writeRawData("RIFF", 4);
-    out << quint32{36 + dataBytes};
-    out.writeRawData("WAVEfmt ", 8);
-    out << quint32{16} << quint16{1} << channels << sampleRate;
-    out << quint32{sampleRate * channels * (bitsPerSample / 8)};
-    out << quint16{channels * (bitsPerSample / 8)} << bitsPerSample;
-    out.writeRawData("data", 4);
-    out << dataBytes;
-    const QByteArray silence(static_cast<qsizetype>(dataBytes), '\0');
-    return file.write(silence) == silence.size();
+void appendLe16(std::string &out, std::uint16_t v)
+{
+    out.push_back(static_cast<char>(v & 0xffu));
+    out.push_back(static_cast<char>((v >> 8u) & 0xffu));
 }
 
-QString runtimeBinaryPath()
+void appendLe32(std::string &out, std::uint32_t v)
 {
-    const QString fromEnv = qEnvironmentVariable("MUZAITEN_RUNTIME_BINARY").trimmed();
-    if (!fromEnv.isEmpty() && QFileInfo::exists(fromEnv)) {
-        return fromEnv;
+    out.push_back(static_cast<char>(v & 0xffu));
+    out.push_back(static_cast<char>((v >> 8u) & 0xffu));
+    out.push_back(static_cast<char>((v >> 16u) & 0xffu));
+    out.push_back(static_cast<char>((v >> 24u) & 0xffu));
+}
+
+bool writeSilentWav(const std::filesystem::path &path, int durationMs = 4000)
+{
+    constexpr std::uint32_t sampleRate = 8000;
+    constexpr std::uint16_t channels = 1;
+    constexpr std::uint16_t bitsPerSample = 16;
+    const std::uint32_t sampleCount = sampleRate * static_cast<std::uint32_t>(durationMs) / 1000;
+    const std::uint32_t dataBytes = sampleCount * channels * (bitsPerSample / 8);
+
+    std::string buf;
+    buf.reserve(44 + dataBytes);
+    buf.append("RIFF", 4);
+    appendLe32(buf, 36 + dataBytes);
+    buf.append("WAVEfmt ", 8);
+    appendLe32(buf, 16);
+    appendLe16(buf, 1);
+    appendLe16(buf, channels);
+    appendLe32(buf, sampleRate);
+    appendLe32(buf, sampleRate * channels * (bitsPerSample / 8));
+    appendLe16(buf, static_cast<std::uint16_t>(channels * (bitsPerSample / 8)));
+    appendLe16(buf, bitsPerSample);
+    buf.append("data", 4);
+    appendLe32(buf, dataBytes);
+    buf.append(dataBytes, '\0');
+    return nt::writeFile(path, buf);
+}
+
+std::string trimAscii(std::string_view sv)
+{
+    std::size_t first = 0;
+    while (first < sv.size() && (sv[first] == ' ' || sv[first] == '\t' || sv[first] == '\r' || sv[first] == '\n')) {
+        ++first;
     }
-    const QString adjacent = QDir(QCoreApplication::applicationDirPath())
-        .filePath(QStringLiteral("../muzaiten-runtime"));
-    if (QFileInfo::exists(adjacent)) {
-        return QDir::cleanPath(QFileInfo(adjacent).absoluteFilePath());
+    std::size_t last = sv.size();
+    while (last > first && (sv[last - 1] == ' ' || sv[last - 1] == '\t' || sv[last - 1] == '\r' || sv[last - 1] == '\n')) {
+        --last;
+    }
+    return std::string(sv.substr(first, last - first));
+}
+
+std::string runtimeBinaryPath()
+{
+    if (const char *fromEnvRaw = std::getenv("MUZAITEN_RUNTIME_BINARY"); fromEnvRaw != nullptr) {
+        const std::string fromEnv = trimAscii(fromEnvRaw);
+        if (!fromEnv.empty() && nt::fileExists(fromEnv)) {
+            return fromEnv;
+        }
+    }
+    const auto adjacent = nt::executableDir() / ".." / "muzaiten-runtime";
+    if (nt::fileExists(adjacent)) {
+        std::error_code ec;
+        const auto abs = std::filesystem::weakly_canonical(adjacent, ec);
+        return ec ? adjacent.lexically_normal().string() : abs.string();
     }
     return {};
 }
 
 bool inIsolatedTestSession()
 {
-    return qEnvironmentVariable("HOME") == QLatin1String("/tmp/home")
-        && qEnvironmentVariable("MUZAITEN_STATE_ROOT") == QLatin1String("/tmp/profile");
+    const char *home = std::getenv("HOME");
+    const char *root = std::getenv("MUZAITEN_STATE_ROOT");
+    return home != nullptr && std::string_view(home) == "/tmp/home"
+        && root != nullptr && std::string_view(root) == "/tmp/profile";
 }
 
 struct IsolatedRuntimeFixture {
-    QTemporaryDir tempDir;
-    QString homeDir;
-    QString runDir;
-    QString stateRoot;
-    QString stateDir;
-    QString socketPath;
-    QByteArray prevRuntimeDir;
-    bool hasPrevRuntimeDir = false;
-    QProcess process;
+    nt::TempDir tempDir;
+    std::string homeDir;
+    std::string runDir;
+    std::string stateRoot;
+    std::string stateDir;
+    std::string socketPath;
+    std::optional<nt::ScopedEnv> runtimeDirEnv;
+    nt::AsyncProcess process;
 
-    bool start(const QString &binary, const QStringList &extraArgs = {}, bool startupTiming = false)
+    bool start(const std::string &binary, const std::vector<std::string> &extraArgs = {}, bool startupTiming = false)
     {
-        if (!tempDir.isValid() || binary.isEmpty()) {
+        if (!tempDir.isValid() || binary.empty()) {
             return false;
         }
-        const QDir root(tempDir.path());
-        homeDir = root.filePath(QStringLiteral("home"));
-        runDir = root.filePath(QStringLiteral("run"));
-        stateRoot = root.filePath(QStringLiteral("profile"));
-        stateDir = QDir(stateRoot).filePath(QStringLiteral("state"));
-        for (const QString &dir : {homeDir, runDir, stateRoot,
-                                   root.filePath(QStringLiteral("xdg-data")),
-                                   root.filePath(QStringLiteral("xdg-state")),
-                                   root.filePath(QStringLiteral("xdg-cache")),
-                                   root.filePath(QStringLiteral("xdg-config"))}) {
-            if (!QDir().mkpath(dir)) {
+        homeDir = tempDir.filePathString("home");
+        runDir = tempDir.filePathString("run");
+        stateRoot = tempDir.filePathString("profile");
+        stateDir = (tempDir.filePath("profile") / "state").string();
+        for (const char *rel : {"home", "run", "profile", "xdg-data", "xdg-state", "xdg-cache", "xdg-config"}) {
+            if (!tempDir.mkpath(rel)) {
                 return false;
             }
         }
-        ::chmod(QFile::encodeName(runDir).constData(), 0700);
+        ::chmod(runDir.c_str(), 0700);
 
-        hasPrevRuntimeDir = qEnvironmentVariableIsSet("XDG_RUNTIME_DIR");
-        prevRuntimeDir = qgetenv("XDG_RUNTIME_DIR");
-        qputenv("XDG_RUNTIME_DIR", QFile::encodeName(runDir));
-        socketPath = QString::fromStdString(IpcSocket::serverPath(stateDir.toStdString()));
+        runtimeDirEnv.emplace("XDG_RUNTIME_DIR", runDir);
+        socketPath = IpcSocket::serverPath(stateDir);
 
-        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-        const QStringList keys = env.keys();
-        for (const QString &k : keys) {
-            if (k.startsWith(QLatin1String("MUZAITEN_")) || k.startsWith(QLatin1String("XDG_"))
-                || k == QLatin1String("HOME")) {
-                env.remove(k);
+        nt::ProcessSpec spec;
+        spec.inheritEnvironment = true;
+        if (environ != nullptr) {
+            for (char **p = environ; *p != nullptr; ++p) {
+                const std::string_view entry(*p);
+                const std::size_t eq = entry.find('=');
+                if (eq == std::string_view::npos) {
+                    continue;
+                }
+                const std::string_view k = entry.substr(0, eq);
+                if (k.starts_with("MUZAITEN_") || k.starts_with("XDG_") || k == "HOME") {
+                    spec.unsetEnv.emplace_back(k);
+                }
             }
         }
-        env.insert(QStringLiteral("HOME"), homeDir);
-        env.insert(QStringLiteral("XDG_RUNTIME_DIR"), runDir);
-        env.insert(QStringLiteral("XDG_DATA_HOME"), root.filePath(QStringLiteral("xdg-data")));
-        env.insert(QStringLiteral("XDG_STATE_HOME"), root.filePath(QStringLiteral("xdg-state")));
-        env.insert(QStringLiteral("XDG_CACHE_HOME"), root.filePath(QStringLiteral("xdg-cache")));
-        env.insert(QStringLiteral("XDG_CONFIG_HOME"), root.filePath(QStringLiteral("xdg-config")));
-        env.insert(QStringLiteral("MUZAITEN_STATE_ROOT"), stateRoot);
-        env.insert(QStringLiteral("MUZAITEN_DEMO_SILENT_AUDIO"), QStringLiteral("1"));
-        env.insert(QStringLiteral("MUZAITEN_AUDIO_SINK"), QStringLiteral("fakesink"));
-        env.insert(QStringLiteral("QT_QPA_PLATFORM"), QStringLiteral("offscreen"));
+        spec.env = {
+            {"HOME", homeDir},
+            {"XDG_RUNTIME_DIR", runDir},
+            {"XDG_DATA_HOME", tempDir.filePathString("xdg-data")},
+            {"XDG_STATE_HOME", tempDir.filePathString("xdg-state")},
+            {"XDG_CACHE_HOME", tempDir.filePathString("xdg-cache")},
+            {"XDG_CONFIG_HOME", tempDir.filePathString("xdg-config")},
+            {"MUZAITEN_STATE_ROOT", stateRoot},
+            {"MUZAITEN_DEMO_SILENT_AUDIO", "1"},
+            {"MUZAITEN_AUDIO_SINK", "fakesink"},
+            {"QT_QPA_PLATFORM", "offscreen"},
+        };
         if (startupTiming) {
-            env.insert(QStringLiteral("MUZAITEN_STARTUP_TIMING"), QStringLiteral("1"));
+            spec.env.emplace_back("MUZAITEN_STARTUP_TIMING", "1");
         }
 
-        QString program = binary;
-        QStringList args{QStringLiteral("--state-root"), stateRoot};
-        args.append(extraArgs);
-        const QString dbusSession = QStandardPaths::findExecutable(QStringLiteral("dbus-run-session"));
-        if (!inIsolatedTestSession() && !dbusSession.isEmpty()) {
-            args.prepend(binary);
-            args.prepend(QStringLiteral("--"));
-            program = dbusSession;
+        spec.executable = binary;
+        spec.args = {"--state-root", stateRoot};
+        for (const auto &a : extraArgs) {
+            spec.args.push_back(a);
+        }
+        const auto dbusSession = nt::findExecutable("dbus-run-session");
+        if (!inIsolatedTestSession() && dbusSession.has_value()) {
+            spec.args.insert(spec.args.begin(), binary);
+            spec.args.insert(spec.args.begin(), "--");
+            spec.executable = dbusSession->string();
         }
 
-        process.setProcessEnvironment(env);
-        process.setProcessChannelMode(QProcess::SeparateChannels);
-        process.start(program, args);
-        return process.waitForStarted(5000);
+        return process.start(spec) && process.waitForStarted(5000);
     }
 
     bool waitReady(int timeoutMs = 15000)
     {
-        return QTest::qWaitFor([this] {
-            if (process.state() != QProcess::Running) {
+        return nt::waitFor([this] {
+            if (!process.isRunning()) {
                 return false;
             }
-            if (!QFileInfo::exists(socketPath)) {
+            if (!nt::fileExists(socketPath)) {
                 return false;
             }
             RuntimeIpcClient probe;
@@ -160,38 +189,34 @@ struct IsolatedRuntimeFixture {
             opts.clientId = "readiness-probe";
             opts.autoSubscribe = false;
             probe.setOptions(opts);
-            std::optional<muzaiten::native::Json> info;
-            probe.connectToRuntime(stateDir.toStdString());
-            if (!QTest::qWaitFor([&] { return probe.isReady() || probe.state() == RuntimeIpcClient::State::Disconnected; }, 1000)) {
+            std::optional<Json> info;
+            probe.connectToRuntime(stateDir);
+            if (!nt::waitFor([&] { return probe.isReady() || probe.state() == RuntimeIpcClient::State::Disconnected; }, 1000)) {
                 return false;
             }
             if (!probe.isReady()) {
                 return false;
             }
-            probe.requestRuntimeInfo([&](const muzaiten::native::Json &reply) { info.emplace(reply); });
-            if (!QTest::qWaitFor([&] { return info.has_value(); }, 1000)) {
+            probe.requestRuntimeInfo([&](const Json &reply) { info.emplace(reply); });
+            if (!nt::waitFor([&] { return info.has_value(); }, 1000)) {
                 return false;
             }
             probe.disconnectFromRuntime();
-            return muzaiten::jsonqt::boolField(*info, "ok")
-                && muzaiten::jsonqt::boolField(*info, "startup_complete");
+            return muzaiten::native::getBool(*info, "ok")
+                && muzaiten::native::getBool(*info, "startup_complete");
         }, timeoutMs);
     }
 
     void stop()
     {
-        if (process.state() != QProcess::NotRunning) {
-            process.terminate();
-            if (!process.waitForFinished(5000)) {
+        if (process.isRunning()) {
+            process.terminate(5000);
+            if (process.isRunning()) {
                 process.kill();
-                process.waitForFinished(5000);
+                (void)process.waitForFinished(5000);
             }
         }
-        if (hasPrevRuntimeDir) {
-            qputenv("XDG_RUNTIME_DIR", prevRuntimeDir);
-        } else {
-            qunsetenv("XDG_RUNTIME_DIR");
-        }
+        runtimeDirEnv.reset();
     }
 
     ~IsolatedRuntimeFixture()
@@ -200,37 +225,50 @@ struct IsolatedRuntimeFixture {
     }
 };
 
-std::optional<muzaiten::native::Json> waitCommand(RuntimeIpcClient &client,
-                                                  const QString &command,
-                                                  const muzaiten::native::Json &args = muzaiten::native::Json::object(),
-                                                  int timeoutMs = 5000)
+std::optional<Json> waitCommand(RuntimeIpcClient &client,
+                                const std::string &command,
+                                const Json &args = Json::object(),
+                                int timeoutMs = 5000)
 {
-    std::optional<muzaiten::native::Json> out;
-    if (!client.sendCommand(command.toStdString(), args, [&](const muzaiten::native::Json &reply) { out.emplace(reply); })) {
-        (void)QTest::qWaitFor([&] { return out.has_value(); }, 500);
+    std::optional<Json> out;
+    if (!client.sendCommand(command, args, [&](const Json &reply) { out.emplace(reply); })) {
+        (void)nt::waitFor([&] { return out.has_value(); }, 500);
         return out;
     }
-    (void)QTest::qWaitFor([&] { return out.has_value(); }, timeoutMs);
+    (void)nt::waitFor([&] { return out.has_value(); }, timeoutMs);
     return out;
+}
+
+std::string padInt(int value, int width)
+{
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%0*d", width, value);
+    return buf;
 }
 
 } // namespace
 
-class RuntimeIpcClientTest final : public QObject {
-    Q_OBJECT
+class RuntimeIpcClientTest final {
+public:
+    NT_SUITE(RuntimeIpcClientTest)
+        NT_CASE(connectHelloSubscribePipeliningAndSlicedViews)
+        NT_CASE(disconnectReconnectPreservesI12ActorUndoContinuity)
+        NT_CASE(rebaseRequiredTriggersAutomaticSlicedSyncRecovery)
+        NT_CASE(lazyGStreamerDefersInitUntilFirstPlayback)
+        NT_CASE(repeatShuffleAndHeadlessRaiseSemantics)
+    NT_END_SUITE()
 
-private slots:
     void connectHelloSubscribePipeliningAndSlicedViews()
     {
-        const QString bin = runtimeBinaryPath();
-        QVERIFY2(!bin.isEmpty(), "MUZAITEN_RUNTIME_BINARY not found");
+        const std::string bin = runtimeBinaryPath();
+        NT_VERIFY2(!bin.empty(), "MUZAITEN_RUNTIME_BINARY not found");
 
         IsolatedRuntimeFixture fx;
-        QVERIFY(fx.start(bin));
-        QVERIFY2(fx.waitReady(), qPrintable(QString::fromUtf8(fx.process.readAllStandardError())));
+        NT_VERIFY(fx.start(bin));
+        NT_VERIFY2(fx.waitReady(), fx.process.readAllStandardError());
 
-        const QString wav = QDir(fx.tempDir.path()).filePath(QStringLiteral("tone.wav"));
-        QVERIFY(writeSilentWav(wav, 4000));
+        const std::string wav = fx.tempDir.filePathString("tone.wav");
+        NT_VERIFY(writeSilentWav(wav, 4000));
 
         RuntimeIpcClient::Options opts;
         opts.clientId = "qt-client-main";
@@ -240,32 +278,29 @@ private slots:
         opts.subscribeDomains = {"queue", "playback", "milestones"};
         RuntimeIpcClient client(opts);
 
-        using muzaiten::native::Json;
-        namespace jsonqt = muzaiten::jsonqt;
-
-        QVector<Json> events;
+        std::vector<Json> events;
         client.eventReceived.connect([&](const Json &ev) {
-            events.append(ev);
+            events.push_back(ev);
         });
 
         // Queue a command before ready to verify queued-during-handshake flushing.
         std::optional<Json> earlyInfo;
-        client.connectToRuntime(fx.stateDir.toStdString());
-        QVERIFY(client.requestRuntimeInfo([&](const Json &reply) { earlyInfo.emplace(reply); }));
+        client.connectToRuntime(fx.stateDir);
+        NT_VERIFY(client.requestRuntimeInfo([&](const Json &reply) { earlyInfo.emplace(reply); }));
 
-        QTRY_VERIFY_WITH_TIMEOUT(client.isReady(), 5000);
-        QVERIFY(client.isSubscribed());
-        QCOMPARE(QString::fromStdString(client.clientId()), QStringLiteral("qt-client-main"));
-        QCOMPARE(QString::fromStdString(client.actorId()), QStringLiteral("actor-main"));
-        QVERIFY(client.incarnation() >= 1);
+        NT_TRY_VERIFY_WITH_TIMEOUT(client.isReady(), 5000);
+        NT_VERIFY(client.isSubscribed());
+        NT_COMPARE(client.clientId(), std::string("qt-client-main"));
+        NT_COMPARE(client.actorId(), std::string("actor-main"));
+        NT_VERIFY(client.incarnation() >= 1);
 
-        QTRY_VERIFY_WITH_TIMEOUT(earlyInfo.has_value(), 5000);
-        QVERIFY(jsonqt::boolField(*earlyInfo, "ok"));
-        QVERIFY(jsonqt::boolField(*earlyInfo, "headless"));
-        QVERIFY(jsonqt::boolField(*earlyInfo, "startup_complete"));
+        NT_TRY_VERIFY_WITH_TIMEOUT(earlyInfo.has_value(), 5000);
+        NT_VERIFY(muzaiten::native::getBool(*earlyInfo, "ok"));
+        NT_VERIFY(muzaiten::native::getBool(*earlyInfo, "headless"));
+        NT_VERIFY(muzaiten::native::getBool(*earlyInfo, "startup_complete"));
 
         // Pipelined multi-command batch: 5 x 50 tracks (= 250 rows) + jump to 125.
-        QVector<Json> pipelinedReplies;
+        std::vector<Json> pipelinedReplies;
         constexpr int kBatches = 5;
         constexpr int kBatchSize = 50;
         for (int b = 0; b < kBatches; ++b) {
@@ -273,112 +308,111 @@ private slots:
             for (int i = 0; i < kBatchSize; ++i) {
                 const int idx = b * kBatchSize + i;
                 batch.push_back(Json{
-                    {"path", jsonqt::jstr(wav)},
-                    {"title", jsonqt::jstr(QStringLiteral("Track-%1").arg(idx, 3, 10, QLatin1Char('0')))},
+                    {"path", wav},
+                    {"title", "Track-" + padInt(idx, 3)},
                     {"artist", "ClientArtist"},
                     {"duration_ms", 4000},
                 });
             }
-            QVERIFY(client.sendCommand("queue-append",
-                                       Json{{"tracks", batch}},
-                                       [&](const Json &reply) { pipelinedReplies.append(reply); }));
+            NT_VERIFY(client.sendCommand("queue-append",
+                                         Json{{"tracks", batch}},
+                                         [&](const Json &reply) { pipelinedReplies.push_back(reply); }));
         }
-        QVERIFY(client.sendCommand("queue-jump",
-                                   Json{{"index", 125}},
-                                   [&](const Json &reply) { pipelinedReplies.append(reply); }));
+        NT_VERIFY(client.sendCommand("queue-jump",
+                                     Json{{"index", 125}},
+                                     [&](const Json &reply) { pipelinedReplies.push_back(reply); }));
 
-        QTRY_COMPARE_WITH_TIMEOUT(pipelinedReplies.size(), kBatches + 1, 10000);
+        NT_TRY_COMPARE_WITH_TIMEOUT(pipelinedReplies.size(), static_cast<std::size_t>(kBatches + 1), 10000);
         for (const Json &r : pipelinedReplies) {
-            QVERIFY2(jsonqt::boolField(r, "ok"),
-                     qPrintable(jsonqt::toJsonQString(r)));
+            NT_VERIFY2(muzaiten::native::getBool(r, "ok"), muzaiten::native::dumpJsonSafe(r));
         }
 
         // Verify server push events arrived separately without corrupting FIFO replies.
-        QTRY_VERIFY_WITH_TIMEOUT(!events.isEmpty(), 5000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(!events.empty(), 5000);
         bool sawQueueDelta = false;
         for (const Json &ev : events) {
-            QVERIFY(!jsonqt::hasField(ev, "ok"));
-            if (jsonqt::qstr(ev, "type") == QLatin1String("delta")
-                && jsonqt::qstr(ev, "actor_id") == QLatin1String("actor-main")) {
+            NT_VERIFY(!ev.contains("ok"));
+            if (muzaiten::native::getString(ev, "type") == "delta"
+                && muzaiten::native::getString(ev, "actor_id") == "actor-main") {
                 sawQueueDelta = true;
             }
         }
-        QVERIFY(sawQueueDelta);
+        NT_VERIFY(sawQueueDelta);
 
         // Sliced queue by offset + limit.
         std::optional<Json> sliceReply;
-        QVERIFY(client.requestQueueSlice(10, 20, /*aroundCurrent=*/false,
-                                         [&](const Json &r) { sliceReply.emplace(r); }));
-        QTRY_VERIFY_WITH_TIMEOUT(sliceReply.has_value(), 5000);
-        QVERIFY(jsonqt::boolField(*sliceReply, "ok"));
-        QVERIFY(jsonqt::boolField(*sliceReply, "sliced"));
-        QCOMPARE(jsonqt::intField(*sliceReply, "total_count"), 250);
-        QCOMPARE(jsonqt::intField(*sliceReply, "offset"), 10);
-        QCOMPARE(jsonqt::intField(*sliceReply, "limit"), 20);
-        QVERIFY(jsonqt::boolField(*sliceReply, "has_more"));
-        const Json sliceTracks = jsonqt::fieldArray(*sliceReply, "tracks");
-        QCOMPARE(static_cast<int>(sliceTracks.size()), 20);
-        QCOMPARE(jsonqt::intField(sliceTracks.front(), "index"), 10);
-        QCOMPARE(jsonqt::qstr(sliceTracks.front(), "title"), QStringLiteral("Track-010"));
-        QCOMPARE(jsonqt::intField(sliceTracks.back(), "index"), 29);
+        NT_VERIFY(client.requestQueueSlice(10, 20, /*aroundCurrent=*/false,
+                                           [&](const Json &r) { sliceReply.emplace(r); }));
+        NT_TRY_VERIFY_WITH_TIMEOUT(sliceReply.has_value(), 5000);
+        NT_VERIFY(muzaiten::native::getBool(*sliceReply, "ok"));
+        NT_VERIFY(muzaiten::native::getBool(*sliceReply, "sliced"));
+        NT_COMPARE(muzaiten::native::getInt(*sliceReply, "total_count"), 250);
+        NT_COMPARE(muzaiten::native::getInt(*sliceReply, "offset"), 10);
+        NT_COMPARE(muzaiten::native::getInt(*sliceReply, "limit"), 20);
+        NT_VERIFY(muzaiten::native::getBool(*sliceReply, "has_more"));
+        const auto sliceTracks = muzaiten::native::getArrayOrEmpty(*sliceReply, "tracks");
+        NT_COMPARE(sliceTracks.size(), std::size_t{20});
+        NT_COMPARE(muzaiten::native::getInt(sliceTracks.front(), "index"), 10);
+        NT_COMPARE(muzaiten::native::getString(sliceTracks.front(), "title"), std::string("Track-010"));
+        NT_COMPARE(muzaiten::native::getInt(sliceTracks.back(), "index"), 29);
 
         // Sliced queue around_current=true (current index = 125 -> offset 115..134).
         std::optional<Json> aroundReply;
-        QVERIFY(client.requestQueueSlice(0, 20, /*aroundCurrent=*/true,
-                                         [&](const Json &r) { aroundReply.emplace(r); }));
-        QTRY_VERIFY_WITH_TIMEOUT(aroundReply.has_value(), 5000);
-        QVERIFY(jsonqt::boolField(*aroundReply, "ok"));
-        QVERIFY(jsonqt::boolField(*aroundReply, "sliced"));
-        QCOMPARE(jsonqt::intField(*aroundReply, "offset"), 115);
-        QCOMPARE(jsonqt::intField(*aroundReply, "index"), 125);
-        QCOMPARE(static_cast<int>(jsonqt::fieldArray(*aroundReply, "tracks").size()), 20);
+        NT_VERIFY(client.requestQueueSlice(0, 20, /*aroundCurrent=*/true,
+                                           [&](const Json &r) { aroundReply.emplace(r); }));
+        NT_TRY_VERIFY_WITH_TIMEOUT(aroundReply.has_value(), 5000);
+        NT_VERIFY(muzaiten::native::getBool(*aroundReply, "ok"));
+        NT_VERIFY(muzaiten::native::getBool(*aroundReply, "sliced"));
+        NT_COMPARE(muzaiten::native::getInt(*aroundReply, "offset"), 115);
+        NT_COMPARE(muzaiten::native::getInt(*aroundReply, "index"), 125);
+        NT_COMPARE(muzaiten::native::getArrayOrEmpty(*aroundReply, "tracks").size(), std::size_t{20});
 
         // Sliced sync around_current=true.
         std::optional<Json> syncReply;
-        QVERIFY(client.requestSyncSlice(0, 20, /*aroundCurrent=*/true,
-                                        [&](const Json &r) { syncReply.emplace(r); }));
-        QTRY_VERIFY_WITH_TIMEOUT(syncReply.has_value(), 5000);
-        QVERIFY(jsonqt::boolField(*syncReply, "ok"));
-        QVERIFY(jsonqt::boolField(*syncReply, "rebased"));
-        QVERIFY(jsonqt::boolField(*syncReply, "sliced"));
-        QVERIFY(jsonqt::fieldValue(*syncReply, "status").is_object());
-        QCOMPARE(static_cast<int>(jsonqt::fieldArray(*syncReply, "tracks").size()), 20);
+        NT_VERIFY(client.requestSyncSlice(0, 20, /*aroundCurrent=*/true,
+                                          [&](const Json &r) { syncReply.emplace(r); }));
+        NT_TRY_VERIFY_WITH_TIMEOUT(syncReply.has_value(), 5000);
+        NT_VERIFY(muzaiten::native::getBool(*syncReply, "ok"));
+        NT_VERIFY(muzaiten::native::getBool(*syncReply, "rebased"));
+        NT_VERIFY(muzaiten::native::getBool(*syncReply, "sliced"));
+        NT_VERIFY(muzaiten::native::getObject(*syncReply, "status") != nullptr);
+        NT_COMPARE(muzaiten::native::getArrayOrEmpty(*syncReply, "tracks").size(), std::size_t{20});
 
         // Explicit revision ack.
-        const quint64 revToAck = client.lastSeenRevision();
-        QVERIFY(revToAck > 0);
+        const std::uint64_t revToAck = client.lastSeenRevision();
+        NT_VERIFY(revToAck > 0);
         std::optional<Json> ackReply;
-        QVERIFY(client.acknowledgeRevision(revToAck, [&](const Json &r) { ackReply.emplace(r); }));
-        QTRY_VERIFY_WITH_TIMEOUT(ackReply.has_value(), 5000);
-        QVERIFY(jsonqt::boolField(*ackReply, "ok"));
-        QCOMPARE(jsonqt::boolField(*ackReply, "rebase_required", true), false);
-        QVERIFY(client.lastAcknowledgedRevision() >= revToAck);
+        NT_VERIFY(client.acknowledgeRevision(revToAck, [&](const Json &r) { ackReply.emplace(r); }));
+        NT_TRY_VERIFY_WITH_TIMEOUT(ackReply.has_value(), 5000);
+        NT_VERIFY(muzaiten::native::getBool(*ackReply, "ok"));
+        NT_COMPARE(muzaiten::native::getBool(*ackReply, "rebase_required", true), false);
+        NT_VERIFY(client.lastAcknowledgedRevision() >= revToAck);
 
         // Clean admin shutdown with wait=true.
         std::optional<Json> shutdownReply;
-        QVERIFY(client.requestRuntimeShutdown(/*wait=*/true, [&](const Json &r) { shutdownReply.emplace(r); }));
-        QTRY_VERIFY_WITH_TIMEOUT(shutdownReply.has_value(), 10000);
-        QVERIFY(jsonqt::boolField(*shutdownReply, "ok"));
-        QVERIFY(jsonqt::boolField(*shutdownReply, "drained"));
-        QVERIFY(jsonqt::boolField(*shutdownReply, "clean"));
-        if (fx.process.state() != QProcess::NotRunning) {
-            QVERIFY(fx.process.waitForFinished(10000));
+        NT_VERIFY(client.requestRuntimeShutdown(/*wait=*/true, [&](const Json &r) { shutdownReply.emplace(r); }));
+        NT_TRY_VERIFY_WITH_TIMEOUT(shutdownReply.has_value(), 10000);
+        NT_VERIFY(muzaiten::native::getBool(*shutdownReply, "ok"));
+        NT_VERIFY(muzaiten::native::getBool(*shutdownReply, "drained"));
+        NT_VERIFY(muzaiten::native::getBool(*shutdownReply, "clean"));
+        if (fx.process.isRunning()) {
+            NT_VERIFY(fx.process.waitForFinished(10000));
         }
-        QCOMPARE(fx.process.exitStatus(), QProcess::NormalExit);
-        QCOMPARE(fx.process.exitCode(), 0);
+        NT_VERIFY(fx.process.exitedNormally());
+        NT_COMPARE(fx.process.exitCode(), 0);
     }
 
     void disconnectReconnectPreservesI12ActorUndoContinuity()
     {
-        const QString bin = runtimeBinaryPath();
-        QVERIFY2(!bin.isEmpty(), "MUZAITEN_RUNTIME_BINARY not found");
+        const std::string bin = runtimeBinaryPath();
+        NT_VERIFY2(!bin.empty(), "MUZAITEN_RUNTIME_BINARY not found");
 
         IsolatedRuntimeFixture fx;
-        QVERIFY(fx.start(bin));
-        QVERIFY(fx.waitReady());
+        NT_VERIFY(fx.start(bin));
+        NT_VERIFY(fx.waitReady());
 
-        const QString wav = QDir(fx.tempDir.path()).filePath(QStringLiteral("undo.wav"));
-        QVERIFY(writeSilentWav(wav, 3000));
+        const std::string wav = fx.tempDir.filePathString("undo.wav");
+        NT_VERIFY(writeSilentWav(wav, 3000));
 
         RuntimeIpcClient::Options optsA;
         optsA.clientId = "shell-alpha";
@@ -392,90 +426,87 @@ private slots:
         optsB.accessTier = muzaiten::AccessTier::Interactive;
         RuntimeIpcClient clientB(optsB);
 
-        using muzaiten::native::Json;
-        namespace jsonqt = muzaiten::jsonqt;
-
-        QVector<Json> eventsB;
+        std::vector<Json> eventsB;
         clientB.eventReceived.connect([&](const Json &ev) {
-            eventsB.append(ev);
+            eventsB.push_back(ev);
         });
 
-        clientA.connectToRuntime(fx.stateDir.toStdString());
-        clientB.connectToRuntime(fx.stateDir.toStdString());
-        QTRY_VERIFY_WITH_TIMEOUT(clientA.isReady() && clientB.isReady(), 5000);
+        clientA.connectToRuntime(fx.stateDir);
+        clientB.connectToRuntime(fx.stateDir);
+        NT_TRY_VERIFY_WITH_TIMEOUT(clientA.isReady() && clientB.isReady(), 5000);
 
         // Non-admin tier must be refused on runtime-shutdown.
         std::optional<Json> refusedShutdown;
-        QVERIFY(clientA.requestRuntimeShutdown(false, [&](const Json &r) { refusedShutdown.emplace(r); }));
-        QTRY_VERIFY_WITH_TIMEOUT(refusedShutdown.has_value(), 5000);
-        QCOMPARE(jsonqt::boolField(*refusedShutdown, "ok", true), false);
-        QCOMPARE(jsonqt::qstr(*refusedShutdown, "code"), QStringLiteral("unauthorized-tier"));
+        NT_VERIFY(clientA.requestRuntimeShutdown(false, [&](const Json &r) { refusedShutdown.emplace(r); }));
+        NT_TRY_VERIFY_WITH_TIMEOUT(refusedShutdown.has_value(), 5000);
+        NT_COMPARE(muzaiten::native::getBool(*refusedShutdown, "ok", true), false);
+        NT_COMPARE(muzaiten::native::getString(*refusedShutdown, "code"), std::string("unauthorized-tier"));
 
         // Seed base track, then clientA appends AlphaSong and clientB appends BetaSong.
-        const auto addA = waitCommand(clientA, QStringLiteral("queue-append"), Json{{"tracks", Json::array({
-            Json{{"path", jsonqt::jstr(wav)}, {"title", "AlphaSong"}, {"duration_ms", 3000}}
+        const auto addA = waitCommand(clientA, "queue-append", Json{{"tracks", Json::array({
+            Json{{"path", wav}, {"title", "AlphaSong"}, {"duration_ms", 3000}}
         })}});
-        QVERIFY(addA && jsonqt::boolField(*addA, "ok"));
+        NT_VERIFY(addA && muzaiten::native::getBool(*addA, "ok"));
 
-        const auto addB = waitCommand(clientB, QStringLiteral("queue-append"), Json{{"tracks", Json::array({
-            Json{{"path", jsonqt::jstr(wav)}, {"title", "BetaSong"}, {"duration_ms", 3000}}
+        const auto addB = waitCommand(clientB, "queue-append", Json{{"tracks", Json::array({
+            Json{{"path", wav}, {"title", "BetaSong"}, {"duration_ms", 3000}}
         })}});
-        QVERIFY(addB && jsonqt::boolField(*addB, "ok"));
+        NT_VERIFY(addB && muzaiten::native::getBool(*addB, "ok"));
 
-        QTRY_VERIFY_WITH_TIMEOUT(std::ranges::any_of(eventsB, [](const Json &ev) {
-            return jsonqt::qstr(ev, "type") == QLatin1String("delta")
-                && jsonqt::qstr(ev, "actor_id") == QLatin1String("actor-alpha");
+        NT_TRY_VERIFY_WITH_TIMEOUT(std::ranges::any_of(eventsB, [](const Json &ev) {
+            return muzaiten::native::getString(ev, "type") == "delta"
+                && muzaiten::native::getString(ev, "actor_id") == "actor-alpha";
         }), 5000);
 
         // Disconnect clientA completely, then reconnect preserving persistent (client_id, actor_id).
         int disconnectedCount = 0;
         clientA.disconnected.connect([&]() { ++disconnectedCount; });
         clientA.disconnectFromRuntime();
-        QCOMPARE(clientA.state(), RuntimeIpcClient::State::Disconnected);
-        QCOMPARE(disconnectedCount, 1);
-        QCOMPARE(QString::fromStdString(clientA.clientId()), QStringLiteral("shell-alpha"));
-        QCOMPARE(QString::fromStdString(clientA.actorId()), QStringLiteral("actor-alpha"));
+        NT_COMPARE(clientA.state(), RuntimeIpcClient::State::Disconnected);
+        NT_COMPARE(disconnectedCount, 1);
+        NT_COMPARE(clientA.clientId(), std::string("shell-alpha"));
+        NT_COMPARE(clientA.actorId(), std::string("actor-alpha"));
 
-        QVERIFY(clientA.reconnect());
-        QTRY_VERIFY_WITH_TIMEOUT(clientA.isReady(), 5000);
-        QCOMPARE(QString::fromStdString(clientA.clientId()), QStringLiteral("shell-alpha"));
-        QCOMPARE(QString::fromStdString(clientA.actorId()), QStringLiteral("actor-alpha"));
-        QVERIFY(clientA.isSubscribed());
+        NT_VERIFY(clientA.reconnect());
+        NT_TRY_VERIFY_WITH_TIMEOUT(clientA.isReady(), 5000);
+        NT_COMPARE(clientA.clientId(), std::string("shell-alpha"));
+        NT_COMPARE(clientA.actorId(), std::string("actor-alpha"));
+        NT_VERIFY(clientA.isSubscribed());
 
         // Reconnected clientA undoes ONLY its own edit (AlphaSong), leaving BetaSong intact (I12).
-        const auto undoA = waitCommand(clientA, QStringLiteral("queue-undo"));
-        QVERIFY(undoA && jsonqt::boolField(*undoA, "ok"));
-        QVERIFY(jsonqt::boolField(*undoA, "applied"));
+        const auto undoA = waitCommand(clientA, "queue-undo");
+        NT_VERIFY(undoA && muzaiten::native::getBool(*undoA, "ok"));
+        NT_VERIFY(muzaiten::native::getBool(*undoA, "applied"));
 
         std::optional<Json> afterUndoA;
-        QVERIFY(clientB.requestQueueSlice(0, 50, false, [&](const Json &r) { afterUndoA.emplace(r); }));
-        QTRY_VERIFY_WITH_TIMEOUT(afterUndoA.has_value(), 5000);
-        const Json remainingA = jsonqt::fieldArray(*afterUndoA, "tracks");
-        QCOMPARE(static_cast<int>(remainingA.size()), 1);
-        QCOMPARE(jsonqt::qstr(remainingA.front(), "title"), QStringLiteral("BetaSong"));
+        NT_VERIFY(clientB.requestQueueSlice(0, 50, false, [&](const Json &r) { afterUndoA.emplace(r); }));
+        NT_TRY_VERIFY_WITH_TIMEOUT(afterUndoA.has_value(), 5000);
+        const auto remainingA = muzaiten::native::getArrayOrEmpty(*afterUndoA, "tracks");
+        NT_COMPARE(remainingA.size(), std::size_t{1});
+        NT_COMPARE(muzaiten::native::getString(remainingA.front(), "title"), std::string("BetaSong"));
 
         // clientB undoes its own edit (BetaSong).
-        const auto undoB = waitCommand(clientB, QStringLiteral("queue-undo"));
-        QVERIFY(undoB && jsonqt::boolField(*undoB, "ok"));
-        QVERIFY(jsonqt::boolField(*undoB, "applied"));
+        const auto undoB = waitCommand(clientB, "queue-undo");
+        NT_VERIFY(undoB && muzaiten::native::getBool(*undoB, "ok"));
+        NT_VERIFY(muzaiten::native::getBool(*undoB, "applied"));
 
         std::optional<Json> afterUndoB;
-        QVERIFY(clientA.requestQueueSlice(0, 50, false, [&](const Json &r) { afterUndoB.emplace(r); }));
-        QTRY_VERIFY_WITH_TIMEOUT(afterUndoB.has_value(), 5000);
-        QCOMPARE(jsonqt::intField(*afterUndoB, "total_count"), 0);
+        NT_VERIFY(clientA.requestQueueSlice(0, 50, false, [&](const Json &r) { afterUndoB.emplace(r); }));
+        NT_TRY_VERIFY_WITH_TIMEOUT(afterUndoB.has_value(), 5000);
+        NT_COMPARE(muzaiten::native::getInt(*afterUndoB, "total_count"), 0);
     }
 
     void rebaseRequiredTriggersAutomaticSlicedSyncRecovery()
     {
-        const QString bin = runtimeBinaryPath();
-        QVERIFY2(!bin.isEmpty(), "MUZAITEN_RUNTIME_BINARY not found");
+        const std::string bin = runtimeBinaryPath();
+        NT_VERIFY2(!bin.empty(), "MUZAITEN_RUNTIME_BINARY not found");
 
         IsolatedRuntimeFixture fx;
-        QVERIFY(fx.start(bin));
-        QVERIFY(fx.waitReady());
+        NT_VERIFY(fx.start(bin));
+        NT_VERIFY(fx.waitReady());
 
-        const QString wav = QDir(fx.tempDir.path()).filePath(QStringLiteral("rebase.wav"));
-        QVERIFY(writeSilentWav(wav, 2000));
+        const std::string wav = fx.tempDir.filePathString("rebase.wav");
+        NT_VERIFY(writeSilentWav(wav, 2000));
 
         RuntimeIpcClient::Options writerOpts;
         writerOpts.clientId = "writer-cli";
@@ -495,152 +526,152 @@ private slots:
         slowOpts.rebaseSliceAroundCurrent = true;
         RuntimeIpcClient slowClient(slowOpts);
 
-        writer.connectToRuntime(fx.stateDir.toStdString());
-        slowClient.connectToRuntime(fx.stateDir.toStdString());
-        QTRY_VERIFY_WITH_TIMEOUT(writer.isReady() && slowClient.isReady(), 5000);
-
-        using muzaiten::native::Json;
-        namespace jsonqt = muzaiten::jsonqt;
+        writer.connectToRuntime(fx.stateDir);
+        slowClient.connectToRuntime(fx.stateDir);
+        NT_TRY_VERIFY_WITH_TIMEOUT(writer.isReady() && slowClient.isReady(), 5000);
 
         // Seed 40 queue rows so the automatic rebase sync returns a 15-row slice.
         Json rows = Json::array();
         for (int i = 0; i < 40; ++i) {
             rows.push_back(Json{
-                {"path", jsonqt::jstr(wav)},
-                {"title", jsonqt::jstr(QStringLiteral("Rebase-%1").arg(i, 2, 10, QLatin1Char('0')))},
+                {"path", wav},
+                {"title", "Rebase-" + padInt(i, 2)},
                 {"duration_ms", 2000},
             });
         }
-        const auto seeded = waitCommand(writer, QStringLiteral("queue-append"), Json{{"tracks", rows}});
-        QVERIFY(seeded && jsonqt::boolField(*seeded, "ok"));
+        const auto seeded = waitCommand(writer, "queue-append", Json{{"tracks", rows}});
+        NT_VERIFY(seeded && muzaiten::native::getBool(*seeded, "ok"));
 
         int rebaseReqCount = 0;
-        slowClient.rebaseRequired.connect([&](quint64, quint64, quint64) { ++rebaseReqCount; });
+        slowClient.rebaseRequired.connect([&](std::uint64_t, std::uint64_t, std::uint64_t) { ++rebaseReqCount; });
         std::optional<Json> rebasedSync;
         slowClient.rebased.connect([&](const Json &reply) {
             rebasedSync.emplace(reply);
         });
 
         // Drive enough mutations without acks to exceed the server's configured max_delta_backlog.
-        const auto diag = waitCommand(writer, QStringLiteral("ipc-diagnostics"));
-        QVERIFY(diag && jsonqt::boolField(*diag, "ok"));
-        const int maxBacklog = jsonqt::intField(
-            jsonqt::fieldObject(jsonqt::fieldObject(*diag, "ipc"), "limits"),
+        const auto diag = waitCommand(writer, "ipc-diagnostics");
+        NT_VERIFY(diag && muzaiten::native::getBool(*diag, "ok"));
+        const int maxBacklog = muzaiten::native::getInt(
+            muzaiten::native::getObjectOrEmpty(muzaiten::native::getObjectOrEmpty(*diag, "ipc"), "limits"),
             "max_delta_backlog", 64);
         const int mutationBurst = std::max(45, maxBacklog);
         int completedWrites = 0;
         for (int i = 0; i < mutationBurst; ++i) {
-            QVERIFY(writer.sendCommand("volume",
-                                       Json{{"percent", 20 + (i % 60)}},
-                                       [&](const Json &r) {
-                                           if (jsonqt::boolField(r, "ok")) {
-                                               ++completedWrites;
-                                           }
-                                       }));
+            NT_VERIFY(writer.sendCommand("volume",
+                                         Json{{"percent", 20 + (i % 60)}},
+                                         [&](const Json &r) {
+                                             if (muzaiten::native::getBool(r, "ok")) {
+                                                 ++completedWrites;
+                                             }
+                                         }));
         }
-        QTRY_COMPARE_WITH_TIMEOUT(completedWrites, mutationBurst, 15000);
+        NT_TRY_COMPARE_WITH_TIMEOUT(completedWrites, mutationBurst, 15000);
 
         // Slow client must emit rebaseRequired AND automatically recover via sliced sync.
-        QTRY_VERIFY_WITH_TIMEOUT(rebaseReqCount >= 1, 10000);
-        QTRY_VERIFY_WITH_TIMEOUT(rebasedSync.has_value(), 10000);
-        QVERIFY(jsonqt::boolField(*rebasedSync, "ok"));
-        QVERIFY(jsonqt::boolField(*rebasedSync, "rebased"));
-        QCOMPARE(jsonqt::boolField(*rebasedSync, "rebase_required", true), false);
-        QVERIFY(jsonqt::int64Field(*rebasedSync, "dropped_deltas", 0) >= 1);
-        QVERIFY(jsonqt::boolField(*rebasedSync, "sliced"));
-        QCOMPARE(jsonqt::intField(*rebasedSync, "total_count"), 40);
-        QCOMPARE(jsonqt::intField(*rebasedSync, "limit"), 15);
-        QCOMPARE(static_cast<int>(jsonqt::fieldArray(*rebasedSync, "tracks").size()), 15);
+        NT_TRY_VERIFY_WITH_TIMEOUT(rebaseReqCount >= 1, 10000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(rebasedSync.has_value(), 10000);
+        NT_VERIFY(muzaiten::native::getBool(*rebasedSync, "ok"));
+        NT_VERIFY(muzaiten::native::getBool(*rebasedSync, "rebased"));
+        NT_COMPARE(muzaiten::native::getBool(*rebasedSync, "rebase_required", true), false);
+        NT_VERIFY(muzaiten::native::getInt64(*rebasedSync, "dropped_deltas", 0) >= 1);
+        NT_VERIFY(muzaiten::native::getBool(*rebasedSync, "sliced"));
+        NT_COMPARE(muzaiten::native::getInt(*rebasedSync, "total_count"), 40);
+        NT_COMPARE(muzaiten::native::getInt(*rebasedSync, "limit"), 15);
+        NT_COMPARE(muzaiten::native::getArrayOrEmpty(*rebasedSync, "tracks").size(), std::size_t{15});
 
         // Confirm live events resume flowing cleanly after automatic rebase recovery.
-        QVector<Json> postRebaseEvents;
+        std::vector<Json> postRebaseEvents;
         slowClient.eventReceived.connect([&](const Json &ev) {
-            postRebaseEvents.append(ev);
+            postRebaseEvents.push_back(ev);
         });
-        const auto postMut = waitCommand(writer, QStringLiteral("volume"), Json{{"percent", 77}});
-        QVERIFY(postMut && jsonqt::boolField(*postMut, "ok"));
-        const quint64 targetWm = static_cast<quint64>(jsonqt::int64Field(*postMut, "effect_watermark", 0));
-        QTRY_VERIFY_WITH_TIMEOUT(std::ranges::any_of(postRebaseEvents, [targetWm](const Json &ev) {
-            return jsonqt::qstr(ev, "type") == QLatin1String("delta")
-                && static_cast<quint64>(jsonqt::int64Field(ev, "revision", 0)) >= targetWm;
+        const auto postMut = waitCommand(writer, "volume", Json{{"percent", 77}});
+        NT_VERIFY(postMut && muzaiten::native::getBool(*postMut, "ok"));
+        const auto targetWm = static_cast<std::uint64_t>(muzaiten::native::getInt64(*postMut, "effect_watermark", 0));
+        NT_TRY_VERIFY_WITH_TIMEOUT(std::ranges::any_of(postRebaseEvents, [targetWm](const Json &ev) {
+            return muzaiten::native::getString(ev, "type") == "delta"
+                && static_cast<std::uint64_t>(muzaiten::native::getInt64(ev, "revision", 0)) >= targetWm;
         }), 5000);
     }
 
     void lazyGStreamerDefersInitUntilFirstPlayback()
     {
-        const QString bin = runtimeBinaryPath();
-        QVERIFY2(!bin.isEmpty(), "MUZAITEN_RUNTIME_BINARY not found");
+        const std::string bin = runtimeBinaryPath();
+        NT_VERIFY2(!bin.empty(), "MUZAITEN_RUNTIME_BINARY not found");
 
         // 1. Verify --startup-probe reaches runtime_ready WITHOUT gst_init_start or runtime_gst_wait.
         {
             IsolatedRuntimeFixture probeFx;
-            QVERIFY(probeFx.start(bin, {QStringLiteral("--startup-probe")}, /*startupTiming=*/true));
-            QVERIFY2(probeFx.process.waitForFinished(30000),
-                     qPrintable(QString::fromUtf8(probeFx.process.readAllStandardError())));
-            QCOMPARE(probeFx.process.exitCode(), 0);
-            const QJsonDocument doc = QJsonDocument::fromJson(probeFx.process.readAllStandardOutput().trimmed());
-            QVERIFY(doc.isObject());
-            const QJsonObject report = doc.object();
-            QVERIFY(report.value(QStringLiteral("ok")).toBool());
+            NT_VERIFY(probeFx.start(bin, {"--startup-probe"}, /*startupTiming=*/true));
+            NT_VERIFY2(probeFx.process.waitForFinished(30000), probeFx.process.readAllStandardError());
+            NT_COMPARE(probeFx.process.exitCode(), 0);
+            const auto reportOpt = muzaiten::native::parseJsonObject(trimAscii(probeFx.process.readAllStandardOutput()));
+            NT_VERIFY(reportOpt.has_value());
+            const Json &report = *reportOpt;
+            NT_VERIFY(muzaiten::native::getBool(report, "ok"));
             bool sawRuntimeReady = false;
             bool sawGstInit = false;
             bool sawGstWait = false;
-            for (const QJsonValue &v : report.value(QStringLiteral("phases")).toArray()) {
-                const QString phase = v.toObject().value(QStringLiteral("phase")).toString();
-                if (phase == QLatin1String("runtime_ready")) sawRuntimeReady = true;
-                if (phase == QLatin1String("gst_init_start") || phase == QLatin1String("gst_init_done")) sawGstInit = true;
-                if (phase == QLatin1String("runtime_gst_wait")) sawGstWait = true;
+            for (const Json &v : muzaiten::native::getArrayOrEmpty(report, "phases")) {
+                const std::string phase = muzaiten::native::getString(v, "phase");
+                if (phase == "runtime_ready") {
+                    sawRuntimeReady = true;
+                }
+                if (phase == "gst_init_start" || phase == "gst_init_done") {
+                    sawGstInit = true;
+                }
+                if (phase == "runtime_gst_wait") {
+                    sawGstWait = true;
+                }
             }
-            QVERIFY(sawRuntimeReady);
-            QVERIFY2(!sawGstWait, "Headless runtime must not block startup on GStreamerInit");
-            QVERIFY2(!sawGstInit, "Cold headless startup must not run gst_init before playback");
+            NT_VERIFY(sawRuntimeReady);
+            NT_VERIFY2(!sawGstWait, "Headless runtime must not block startup on GStreamerInit");
+            NT_VERIFY2(!sawGstInit, "Cold headless startup must not run gst_init before playback");
         }
 
         // 2. Verify first playback lazily initializes GStreamer and reaches playing state.
         IsolatedRuntimeFixture fx;
-        QVERIFY(fx.start(bin));
-        QVERIFY(fx.waitReady());
+        NT_VERIFY(fx.start(bin));
+        NT_VERIFY(fx.waitReady());
 
-        const QString wav = QDir(fx.tempDir.path()).filePath(QStringLiteral("lazy-play.wav"));
-        QVERIFY(writeSilentWav(wav, 6000));
+        const std::string wav = fx.tempDir.filePathString("lazy-play.wav");
+        NT_VERIFY(writeSilentWav(wav, 6000));
 
         RuntimeIpcClient::Options opts;
         opts.clientId = "lazy-play-client";
         opts.accessTier = muzaiten::AccessTier::Administrative;
         RuntimeIpcClient client(opts);
-        client.connectToRuntime(fx.stateDir.toStdString());
-        QTRY_VERIFY_WITH_TIMEOUT(client.isReady(), 5000);
+        client.connectToRuntime(fx.stateDir);
+        NT_TRY_VERIFY_WITH_TIMEOUT(client.isReady(), 5000);
 
-        const auto playRep = waitCommand(client, QStringLiteral("play-file"),
-                                         muzaiten::native::Json{{"path", muzaiten::jsonqt::jstr(wav)}});
-        QVERIFY(playRep && muzaiten::jsonqt::boolField(*playRep, "ok"));
+        const auto playRep = waitCommand(client, "play-file", Json{{"path", wav}});
+        NT_VERIFY(playRep && muzaiten::native::getBool(*playRep, "ok"));
 
         bool playing = false;
-        muzaiten::native::Json lastStatus = muzaiten::native::Json::object();
+        Json lastStatus = Json::object();
         for (int attempt = 0; attempt < 80; ++attempt) {
-            const auto st = waitCommand(client, QStringLiteral("status"), muzaiten::native::Json::object(), 2000);
+            const auto st = waitCommand(client, "status", Json::object(), 2000);
             if (st) {
                 lastStatus = *st;
-                if (muzaiten::jsonqt::boolField(*st, "ok")
-                    && muzaiten::jsonqt::qstr(muzaiten::jsonqt::fieldObject(*st, "playback"), "state")
-                           == QLatin1String("playing")) {
+                if (muzaiten::native::getBool(*st, "ok")
+                    && muzaiten::native::getString(muzaiten::native::getObjectOrEmpty(*st, "playback"), "state") == "playing") {
                     playing = true;
                     break;
                 }
             }
-            QTest::qWait(50);
+            NT_WAIT(50);
         }
-        QVERIFY2(playing, qPrintable(muzaiten::jsonqt::toJsonQString(lastStatus)));
+        NT_VERIFY2(playing, muzaiten::native::dumpJsonSafe(lastStatus));
     }
 
     void repeatShuffleAndHeadlessRaiseSemantics()
     {
-        const QString bin = runtimeBinaryPath();
-        QVERIFY2(!bin.isEmpty(), "MUZAITEN_RUNTIME_BINARY not found");
+        const std::string bin = runtimeBinaryPath();
+        NT_VERIFY2(!bin.empty(), "MUZAITEN_RUNTIME_BINARY not found");
 
         IsolatedRuntimeFixture fx;
-        QVERIFY(fx.start(bin));
-        QVERIFY(fx.waitReady());
+        NT_VERIFY(fx.start(bin));
+        NT_VERIFY(fx.waitReady());
 
         RuntimeIpcClient::Options adminOpts;
         adminOpts.clientId = "repeat-shuffle-admin";
@@ -648,58 +679,61 @@ private slots:
         adminOpts.autoSubscribe = true;
         adminOpts.autoAckEvents = true;
         RuntimeIpcClient admin(adminOpts);
-        admin.connectToRuntime(fx.stateDir.toStdString());
-        QTRY_VERIFY_WITH_TIMEOUT(admin.isReady(), 5000);
+        admin.connectToRuntime(fx.stateDir);
+        NT_TRY_VERIFY_WITH_TIMEOUT(admin.isReady(), 5000);
 
-        using muzaiten::native::Json;
-        namespace jsonqt = muzaiten::jsonqt;
-
-        QVector<Json> events;
+        std::vector<Json> events;
         admin.eventReceived.connect([&](const Json &ev) {
-            events.append(ev);
+            events.push_back(ev);
         });
 
         // 1. Headless raise returns coded error headless-runtime instead of pretending a window was raised.
-        const auto raiseRep = waitCommand(admin, QStringLiteral("raise"));
-        QVERIFY(raiseRep.has_value());
-        QCOMPARE(jsonqt::boolField(*raiseRep, "ok"), false);
-        QCOMPARE(jsonqt::qstr(*raiseRep, "code"), QStringLiteral("headless-runtime"));
+        const auto raiseRep = waitCommand(admin, "raise");
+        NT_VERIFY(raiseRep.has_value());
+        NT_COMPARE(muzaiten::native::getBool(*raiseRep, "ok"), false);
+        NT_COMPARE(muzaiten::native::getString(*raiseRep, "code"), std::string("headless-runtime"));
 
         // 2. Valid repeat and shuffle modes update status and publish playback deltas.
-        for (const QString &mode : {QStringLiteral("one"), QStringLiteral("all"), QStringLiteral("off")}) {
+        for (const std::string &mode : {std::string("one"), std::string("all"), std::string("off")}) {
             std::optional<Json> rep;
-            QVERIFY(admin.setRepeatMode(mode.toStdString(), [&](const Json &r) { rep.emplace(r); }));
-            QTRY_VERIFY_WITH_TIMEOUT(rep.has_value(), 5000);
-            QVERIFY(jsonqt::boolField(*rep, "ok"));
-            QCOMPARE(jsonqt::qstr(jsonqt::fieldObject(jsonqt::fieldObject(*rep, "status"), "playback"), "repeat"),
-                     mode);
+            NT_VERIFY(admin.setRepeatMode(mode, [&](const Json &r) { rep.emplace(r); }));
+            NT_TRY_VERIFY_WITH_TIMEOUT(rep.has_value(), 5000);
+            NT_VERIFY(muzaiten::native::getBool(*rep, "ok"));
+            NT_COMPARE(
+                muzaiten::native::getString(
+                    muzaiten::native::getObjectOrEmpty(muzaiten::native::getObjectOrEmpty(*rep, "status"), "playback"),
+                    "repeat"),
+                mode);
         }
-        for (const QString &mode : {QStringLiteral("queue"), QStringLiteral("library"), QStringLiteral("radio"), QStringLiteral("off")}) {
+        for (const std::string &mode : {std::string("queue"), std::string("library"), std::string("radio"), std::string("off")}) {
             std::optional<Json> rep;
-            QVERIFY(admin.setShuffleMode(mode.toStdString(), [&](const Json &r) { rep.emplace(r); }));
-            QTRY_VERIFY_WITH_TIMEOUT(rep.has_value(), 5000);
-            QVERIFY(jsonqt::boolField(*rep, "ok"));
-            QCOMPARE(jsonqt::qstr(jsonqt::fieldObject(jsonqt::fieldObject(*rep, "status"), "playback"), "shuffle"),
-                     mode);
+            NT_VERIFY(admin.setShuffleMode(mode, [&](const Json &r) { rep.emplace(r); }));
+            NT_TRY_VERIFY_WITH_TIMEOUT(rep.has_value(), 5000);
+            NT_VERIFY(muzaiten::native::getBool(*rep, "ok"));
+            NT_COMPARE(
+                muzaiten::native::getString(
+                    muzaiten::native::getObjectOrEmpty(muzaiten::native::getObjectOrEmpty(*rep, "status"), "playback"),
+                    "shuffle"),
+                mode);
         }
-        QTRY_VERIFY_WITH_TIMEOUT(std::ranges::any_of(events, [](const Json &ev) {
-            return jsonqt::qstr(ev, "type") == QLatin1String("delta")
-                && jsonqt::qstr(ev, "domain") == QLatin1String("playback");
+        NT_TRY_VERIFY_WITH_TIMEOUT(std::ranges::any_of(events, [](const Json &ev) {
+            return muzaiten::native::getString(ev, "type") == "delta"
+                && muzaiten::native::getString(ev, "domain") == "playback";
         }), 5000);
 
         // 3. Invalid repeat and shuffle modes fail with coded error invalid-mode.
         {
             std::optional<Json> badRepeat;
-            QVERIFY(admin.setRepeatMode("bogus", [&](const Json &r) { badRepeat.emplace(r); }));
-            QTRY_VERIFY_WITH_TIMEOUT(badRepeat.has_value(), 5000);
-            QCOMPARE(jsonqt::boolField(*badRepeat, "ok"), false);
-            QCOMPARE(jsonqt::qstr(*badRepeat, "code"), QStringLiteral("invalid-mode"));
+            NT_VERIFY(admin.setRepeatMode("bogus", [&](const Json &r) { badRepeat.emplace(r); }));
+            NT_TRY_VERIFY_WITH_TIMEOUT(badRepeat.has_value(), 5000);
+            NT_COMPARE(muzaiten::native::getBool(*badRepeat, "ok"), false);
+            NT_COMPARE(muzaiten::native::getString(*badRepeat, "code"), std::string("invalid-mode"));
 
             std::optional<Json> badShuffle;
-            QVERIFY(admin.setShuffleMode("bogus", [&](const Json &r) { badShuffle.emplace(r); }));
-            QTRY_VERIFY_WITH_TIMEOUT(badShuffle.has_value(), 5000);
-            QCOMPARE(jsonqt::boolField(*badShuffle, "ok"), false);
-            QCOMPARE(jsonqt::qstr(*badShuffle, "code"), QStringLiteral("invalid-mode"));
+            NT_VERIFY(admin.setShuffleMode("bogus", [&](const Json &r) { badShuffle.emplace(r); }));
+            NT_TRY_VERIFY_WITH_TIMEOUT(badShuffle.has_value(), 5000);
+            NT_COMPARE(muzaiten::native::getBool(*badShuffle, "ok"), false);
+            NT_COMPARE(muzaiten::native::getString(*badShuffle, "code"), std::string("invalid-mode"));
         }
 
         // 4. Diagnostic-tier client is denied repeat and shuffle writes.
@@ -708,22 +742,21 @@ private slots:
         diagOpts.accessTier = muzaiten::AccessTier::Diagnostic;
         diagOpts.autoSubscribe = false;
         RuntimeIpcClient diag(diagOpts);
-        diag.connectToRuntime(fx.stateDir.toStdString());
-        QTRY_VERIFY_WITH_TIMEOUT(diag.isReady(), 5000);
+        diag.connectToRuntime(fx.stateDir);
+        NT_TRY_VERIFY_WITH_TIMEOUT(diag.isReady(), 5000);
 
         std::optional<Json> deniedRepeat;
-        QVERIFY(diag.setRepeatMode("one", [&](const Json &r) { deniedRepeat.emplace(r); }));
-        QTRY_VERIFY_WITH_TIMEOUT(deniedRepeat.has_value(), 5000);
-        QCOMPARE(jsonqt::boolField(*deniedRepeat, "ok"), false);
-        QCOMPARE(jsonqt::qstr(*deniedRepeat, "code"), QStringLiteral("unauthorized-tier"));
+        NT_VERIFY(diag.setRepeatMode("one", [&](const Json &r) { deniedRepeat.emplace(r); }));
+        NT_TRY_VERIFY_WITH_TIMEOUT(deniedRepeat.has_value(), 5000);
+        NT_COMPARE(muzaiten::native::getBool(*deniedRepeat, "ok"), false);
+        NT_COMPARE(muzaiten::native::getString(*deniedRepeat, "code"), std::string("unauthorized-tier"));
 
         std::optional<Json> deniedShuffle;
-        QVERIFY(diag.setShuffleMode("queue", [&](const Json &r) { deniedShuffle.emplace(r); }));
-        QTRY_VERIFY_WITH_TIMEOUT(deniedShuffle.has_value(), 5000);
-        QCOMPARE(jsonqt::boolField(*deniedShuffle, "ok"), false);
-        QCOMPARE(jsonqt::qstr(*deniedShuffle, "code"), QStringLiteral("unauthorized-tier"));
+        NT_VERIFY(diag.setShuffleMode("queue", [&](const Json &r) { deniedShuffle.emplace(r); }));
+        NT_TRY_VERIFY_WITH_TIMEOUT(deniedShuffle.has_value(), 5000);
+        NT_COMPARE(muzaiten::native::getBool(*deniedShuffle, "ok"), false);
+        NT_COMPARE(muzaiten::native::getString(*deniedShuffle, "code"), std::string("unauthorized-tier"));
     }
 };
 
-QTEST_GUILESS_MAIN(RuntimeIpcClientTest)
-#include "test_runtime_ipc_client.moc"
+NT_MAIN(RuntimeIpcClientTest)

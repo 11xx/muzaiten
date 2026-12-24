@@ -1,5 +1,8 @@
 #include "app/AppPaths.h"
 #include "db/Database.h"
+#include "native/Utf8.h"
+#include "native_test/NativeTest.h"
+#include "native_test/NativeTestSupport.h"
 #include "projections/CatalogueCompiler.h"
 #include "projections/CatalogueSnapshot.h"
 #include "search/Exclusion.h"
@@ -8,13 +11,14 @@
 #include "search/SearchQuery.h"
 #include "search/SearchRecord.h"
 
-#include <QDir>
-#include <QElapsedTimer>
-#include <QFile>
-#include <QTemporaryDir>
-#include <QtTest>
-
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <optional>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -101,15 +105,22 @@ CatalogueBuildTrack makeTrack(const std::string &path,
 
 } // namespace
 
-class TestCatalogueProjection : public QObject {
-    Q_OBJECT
+class TestCatalogueProjection final {
+public:
+    NT_SUITE(TestCatalogueProjection)
+        NT_CASE(searchIndexMappedBitForBitParity)
+        NT_CASE(ratingOverridesAtomicRewriteAndDelta)
+        NT_CASE(staleStampFallbackAndConcurrentSwap)
+        NT_CASE(syntheticScale50kBenchmark)
+        NT_CASE(canonicalRadioFlagsPropagateWhileObservedStaysPerFile)
+        NT_CASE(rejectsCorruptFolderAndOffsetSections)
+    NT_END_SUITE()
 
-private slots:
     void searchIndexMappedBitForBitParity()
     {
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        const std::string idxPath = dir.filePath(QStringLiteral("catalogue.idx")).toStdString();
+        nt::TempDir dir;
+        NT_VERIFY(dir.isValid());
+        const std::string idxPath = dir.filePathString("catalogue.idx");
 
         CatalogueBuildInput input;
         input.searchCacheFormatVersion = IndexCache::kFormatVersion;
@@ -175,46 +186,48 @@ private slots:
 
         std::vector<SearchRecord> heapRecords;
         heapRecords.reserve(input.tracks.size());
-        for (const auto &t : input.tracks) heapRecords.push_back(t.record);
+        for (const auto &t : input.tracks) {
+            heapRecords.push_back(t.record);
+        }
 
         std::string err;
-        QVERIFY2(writeCatalogueProjection(idxPath, "stamp-v1", input, {}, &err), err.c_str());
+        NT_VERIFY2(writeCatalogueProjection(idxPath, "stamp-v1", input, {}, &err), err);
 
         auto snap = CatalogueSnapshot::open(idxPath, "stamp-v1");
-        QVERIFY(snap != nullptr);
-        QCOMPARE(snap->trackCount(), input.tracks.size());
-        QVERIFY(snap->hasBrowseSection());
-        QCOMPARE(snap->browseArtists().size(), std::size_t(1));
-        QCOMPARE(snap->browseAlbums().size(), std::size_t(1));
+        NT_VERIFY(snap != nullptr);
+        NT_COMPARE(snap->trackCount(), input.tracks.size());
+        NT_VERIFY(snap->hasBrowseSection());
+        NT_COMPARE(snap->browseArtists().size(), std::size_t{1});
+        NT_COMPARE(snap->browseAlbums().size(), std::size_t{1});
         const auto foundArt = snap->findBrowseArtist("core-artist/a1");
-        QVERIFY(foundArt.has_value());
-        QCOMPARE(snap->materializeBrowseArtist(*foundArt).name, std::string("Miles Davis"));
+        NT_VERIFY(foundArt.has_value());
+        NT_COMPARE(snap->materializeBrowseArtist(*foundArt).name, std::string("Miles Davis"));
         const auto foundAlb = snap->findBrowseAlbum("core-obs-album/alb1");
-        QVERIFY(foundAlb.has_value());
-        QCOMPARE(snap->materializeBrowseAlbum(*foundAlb).title, std::string("Kind of Blue"));
+        NT_VERIFY(foundAlb.has_value());
+        NT_COMPARE(snap->materializeBrowseAlbum(*foundAlb).title, std::string("Kind of Blue"));
 
         // Verify lossless SearchRecord materialization including witness & LocalCatalogueIdentity.
         for (std::size_t i = 0; i < input.tracks.size(); ++i) {
             const SearchRecord mat = snap->materializeSearchRecord(static_cast<std::uint32_t>(i));
             const SearchRecord &exp = heapRecords[i];
-            QCOMPARE(mat.path, exp.path);
-            QCOMPARE(mat.title, exp.title);
-            QCOMPARE(mat.artistName, exp.artistName);
-            QCOMPARE(mat.albumArtistName, exp.albumArtistName);
-            QCOMPARE(mat.albumTitle, exp.albumTitle);
-            QCOMPARE(mat.normTitle, exp.normTitle);
-            QCOMPARE(mat.normPath, exp.normPath);
-            QCOMPARE(mat.codec, exp.codec);
-            QCOMPARE(mat.rating0To100, exp.rating0To100);
-            QCOMPARE(mat.source, exp.source);
-            QCOMPARE(mat.localFile, exp.localFile);
-            QCOMPARE(mat.localCatalogue, exp.localCatalogue);
+            NT_COMPARE(mat.path, exp.path);
+            NT_COMPARE(mat.title, exp.title);
+            NT_COMPARE(mat.artistName, exp.artistName);
+            NT_COMPARE(mat.albumArtistName, exp.albumArtistName);
+            NT_COMPARE(mat.albumTitle, exp.albumTitle);
+            NT_COMPARE(mat.normTitle, exp.normTitle);
+            NT_COMPARE(mat.normPath, exp.normPath);
+            NT_COMPARE(mat.codec, exp.codec);
+            NT_COMPARE(mat.rating0To100, exp.rating0To100);
+            NT_COMPARE(mat.source, exp.source);
+            NT_VERIFY(mat.localFile == exp.localFile);
+            NT_VERIFY(mat.localCatalogue == exp.localCatalogue);
             if (exp.localCatalogue && !exp.localCatalogue->slot.empty()) {
                 const Track playing = snap->materializeRadioTrack(static_cast<std::uint32_t>(i));
-                QVERIFY(playing.localCatalogue);
-                QCOMPARE(playing.localCatalogue->albumKey, exp.localCatalogue->albumKey);
-                QCOMPARE(playing.localCatalogue->release, exp.localCatalogue->release);
-                QCOMPARE(playing.localCatalogue->slot, exp.localCatalogue->slot);
+                NT_VERIFY(playing.localCatalogue.has_value());
+                NT_COMPARE(playing.localCatalogue->albumKey, exp.localCatalogue->albumKey);
+                NT_COMPARE(playing.localCatalogue->release, exp.localCatalogue->release);
+                NT_COMPARE(playing.localCatalogue->slot, exp.localCatalogue->slot);
             }
         }
 
@@ -222,8 +235,8 @@ private slots:
         heapIndex.build(heapRecords);
         SearchIndex mappedIndex;
         mappedIndex.attachMapped(snap);
-        QVERIFY(mappedIndex.isMapped());
-        QCOMPARE(mappedIndex.size(), heapIndex.size());
+        NT_VERIFY(mappedIndex.isMapped());
+        NT_COMPARE(mappedIndex.size(), heapIndex.size());
 
         const std::vector<std::string> queries = {
             "miles",
@@ -260,46 +273,50 @@ private slots:
             const SearchQuery q = SearchQuery::parse(qStr);
             for (const bool fuzzy : {false, true}) {
                 for (const ExclusionSet *ex : {&noExcludes, &pathExcludes, &anyExcludes}) {
-                    int heapTotal = 0, heapHidden = 0;
+                    int heapTotal = 0;
+                    int heapHidden = 0;
                     std::vector<int> heapIdx;
                     const auto heapRes = heapIndex.match(q, fuzzy, *ex, &heapTotal, &heapIdx, nullptr, {}, &heapHidden);
 
-                    int mapTotal = 0, mapHidden = 0;
+                    int mapTotal = 0;
+                    int mapHidden = 0;
                     std::vector<int> mapIdx;
                     const auto mapRes = mappedIndex.match(q, fuzzy, *ex, &mapTotal, &mapIdx, nullptr, {}, &mapHidden);
 
-                    QCOMPARE(mapTotal, heapTotal);
-                    QCOMPARE(mapHidden, heapHidden);
-                    QCOMPARE(mapIdx, heapIdx);
-                    QCOMPARE(mapRes.size(), heapRes.size());
+                    NT_COMPARE(mapTotal, heapTotal);
+                    NT_COMPARE(mapHidden, heapHidden);
+                    NT_COMPARE(mapIdx, heapIdx);
+                    NT_COMPARE(mapRes.size(), heapRes.size());
                     for (std::size_t k = 0; k < heapRes.size(); ++k) {
-                        QCOMPARE(mapRes[k].index, heapRes[k].index);
-                        QCOMPARE(mapRes[k].score, heapRes[k].score);
-                        QCOMPARE(mapRes[k].rec.path, heapRes[k].rec.path);
+                        NT_COMPARE(mapRes[k].index, heapRes[k].index);
+                        NT_COMPARE(mapRes[k].score, heapRes[k].score);
+                        NT_COMPARE(mapRes[k].rec.path, heapRes[k].rec.path);
                     }
                 }
             }
         }
 
         // Verify NarrowingCache works seamlessly over mapped SearchIndex.
-        NarrowingCache heapNarrow, mapNarrow;
-        int ht = 0, mt = 0;
+        NarrowingCache heapNarrow;
+        NarrowingCache mapNarrow;
+        int ht = 0;
+        int mt = 0;
         const auto hr1 = heapNarrow.run(heapIndex, SearchQuery::parse("mi"), true, noExcludes, 1, &ht);
         const auto mr1 = mapNarrow.run(mappedIndex, SearchQuery::parse("mi"), true, noExcludes, 1, &mt);
-        QCOMPARE(mt, ht);
-        QCOMPARE(mr1.size(), hr1.size());
+        NT_COMPARE(mt, ht);
+        NT_COMPARE(mr1.size(), hr1.size());
         const auto hr2 = heapNarrow.run(heapIndex, SearchQuery::parse("miles"), true, noExcludes, 1, &ht);
         const auto mr2 = mapNarrow.run(mappedIndex, SearchQuery::parse("miles"), true, noExcludes, 1, &mt);
-        QCOMPARE(mt, ht);
-        QCOMPARE(mr2.size(), hr2.size());
-        QCOMPARE(mr2.front().rec.path, hr2.front().rec.path);
+        NT_COMPARE(mt, ht);
+        NT_COMPARE(mr2.size(), hr2.size());
+        NT_COMPARE(mr2.front().rec.path, hr2.front().rec.path);
     }
 
     void ratingOverridesAtomicRewriteAndDelta()
     {
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        const std::string idxPath = dir.filePath(QStringLiteral("catalogue.idx")).toStdString();
+        nt::TempDir dir;
+        NT_VERIFY(dir.isValid());
+        const std::string idxPath = dir.filePathString("catalogue.idx");
 
         CatalogueBuildInput input;
         input.catalogueRevision = 7;
@@ -309,47 +326,47 @@ private slots:
             40, 120000, 44100, 900, 2, {}, {},
             "recording_a", "recording_canon_a", "recording_obs_a"));
 
-        QVERIFY(writeCatalogueProjection(idxPath, "stamp-r1", input));
+        NT_VERIFY(writeCatalogueProjection(idxPath, "stamp-r1", input));
         auto snap = CatalogueSnapshot::open(idxPath, "stamp-r1");
-        QVERIFY(snap != nullptr);
+        NT_VERIFY(snap != nullptr);
 
         SearchIndex idx;
         idx.attachMapped(snap);
         // Update by canonical recording alias (not path!).
-        QVERIFY(idx.updateTrackRating({}, 80, "recording_canon_a"));
-        QVERIFY(!idx.updateTrackRating({}, 80, "recording_canon_a")); // no-op second time
+        NT_VERIFY(idx.updateTrackRating({}, 80, "recording_canon_a"));
+        NT_VERIFY(!idx.updateTrackRating({}, 80, "recording_canon_a")); // no-op second time
 
         int total = 0;
         const auto res = idx.match(SearchQuery::parse("rating:=80"), false, {}, &total);
-        QCOMPARE(total, 1);
-        QCOMPARE(res.front().rec.rating0To100, 80);
+        NT_COMPARE(total, 1);
+        NT_COMPARE(res.front().rec.rating0To100, 80);
 
         // Atomic rewrite preserves stamp & updates rating on disk without re-folding.
-        QVERIFY(snap->writeUpdatedRatings(idxPath, idx.mappedRatingOverrides()));
+        NT_VERIFY(snap->writeUpdatedRatings(idxPath, idx.mappedRatingOverrides()));
         auto reopened = CatalogueSnapshot::open(idxPath, "stamp-r1");
-        QVERIFY(reopened != nullptr);
-        QCOMPARE(reopened->tracks()[0].effectiveRating, 80);
-        QVERIFY((reopened->tracks()[0].flags & TrackFlagHasUserRating) != 0);
+        NT_VERIFY(reopened != nullptr);
+        NT_COMPARE(reopened->tracks()[0].effectiveRating, 80);
+        NT_VERIFY((reopened->tracks()[0].flags & TrackFlagHasUserRating) != 0);
 
         // Verify CatalogueDelta live overlay on materializeTrack + flags.
         CatalogueDelta delta;
-        QVERIFY(delta.isEmpty());
+        NT_VERIFY(delta.isEmpty());
         delta.setRatingByRecording("recording_canon_a", 100, true);
         delta.setFlagBySubject("recording_obs_a", true, std::nullopt, std::nullopt);
-        QVERIFY(!delta.isEmpty());
+        NT_VERIFY(!delta.isEmpty());
         const Track tr = reopened->materializeTrack(0, &delta);
-        QCOMPARE(tr.effectiveRating0To100, 100);
-        QVERIFY(tr.hasUserRating);
+        NT_COMPARE(tr.effectiveRating0To100, 100);
+        NT_VERIFY(tr.hasUserRating);
         const auto fl = delta.flagsFor("", "recording_a", "recording_canon_a", "recording_obs_a");
-        QCOMPARE(fl.neverRadio, std::optional<bool>(true));
-        QCOMPARE(fl.noLearn, std::optional<bool>(std::nullopt));
+        NT_COMPARE(fl.neverRadio, std::optional<bool>(true));
+        NT_COMPARE(fl.noLearn, std::optional<bool>(std::nullopt));
     }
 
     void staleStampFallbackAndConcurrentSwap()
     {
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        const std::string idxPath = dir.filePath(QStringLiteral("catalogue.idx")).toStdString();
+        nt::TempDir dir;
+        NT_VERIFY(dir.isValid());
+        const std::string idxPath = dir.filePathString("catalogue.idx");
 
         CatalogueBuildInput input;
         input.catalogueRevision = 1;
@@ -357,121 +374,131 @@ private slots:
             "/music/one.flac", "One", "A",
             "A", "Alb", "2021", "flac",
             60, 100000, 44100, 900, 2));
-        QVERIFY(writeCatalogueProjection(idxPath, "stamp-1", input));
+        NT_VERIFY(writeCatalogueProjection(idxPath, "stamp-1", input));
 
         OpenFailure failure = OpenFailure::None;
-        QVERIFY(!CatalogueSnapshot::open(idxPath, "stamp-2", {}, &failure));
-        QCOMPARE(failure, OpenFailure::StampMismatch);
+        NT_VERIFY(!CatalogueSnapshot::open(idxPath, "stamp-2", {}, &failure));
+        NT_COMPARE(failure, OpenFailure::StampMismatch);
 
         OpenOptions rejectFs;
         rejectFs.forceRejectFilesystem = true;
-        QVERIFY(!CatalogueSnapshot::open(idxPath, "stamp-1", rejectFs, &failure));
-        QCOMPARE(failure, OpenFailure::NonLocalFilesystem);
+        NT_VERIFY(!CatalogueSnapshot::open(idxPath, "stamp-1", rejectFs, &failure));
+        NT_COMPARE(failure, OpenFailure::NonLocalFilesystem);
 
         // Concurrent atomic swap while reader continuously reads old snapshot (zero SIGBUS).
         auto held = CatalogueSnapshot::open(idxPath, "stamp-1");
-        QVERIFY(held != nullptr);
+        NT_VERIFY(held != nullptr);
         std::atomic<bool> stop{false};
+        std::atomic<bool> readerMismatch{false};
         std::thread reader([&] {
             while (!stop.load(std::memory_order_relaxed)) {
-                QCOMPARE(held->tracks()[0].effectiveRating, 60);
-                QCOMPARE(held->string(held->tracks()[0].title), std::string_view("One"));
+                if (held->tracks()[0].effectiveRating != 60
+                    || held->string(held->tracks()[0].title) != std::string_view("One")) {
+                    readerMismatch.store(true, std::memory_order_relaxed);
+                    break;
+                }
             }
         });
         for (int iter = 2; iter <= 12; ++iter) {
             input.tracks[0].record.rating0To100 = iter * 5;
-            QVERIFY(writeCatalogueProjection(idxPath, "stamp-" + std::to_string(iter), input));
+            NT_VERIFY(writeCatalogueProjection(idxPath, "stamp-" + std::to_string(iter), input));
         }
         stop.store(true, std::memory_order_relaxed);
         reader.join();
+        NT_VERIFY(!readerMismatch.load());
 
         auto latest = CatalogueSnapshot::open(idxPath, "stamp-12");
-        QVERIFY(latest != nullptr);
-        QCOMPARE(latest->tracks()[0].effectiveRating, 60);
+        NT_VERIFY(latest != nullptr);
+        NT_COMPARE(latest->tracks()[0].effectiveRating, 60);
     }
 
     void syntheticScale50kBenchmark()
     {
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        const std::string idxPath = dir.filePath(QStringLiteral("catalogue-50k.idx")).toStdString();
+        nt::TempDir dir;
+        NT_VERIFY(dir.isValid());
+        const std::string idxPath = dir.filePathString("catalogue-50k.idx");
 
         constexpr int kCount = 50000;
         CatalogueBuildInput input;
         input.catalogueRevision = 100;
         input.tracks.reserve(kCount);
         for (int i = 0; i < kCount; ++i) {
-            const QString artist = QStringLiteral("Artist %1").arg(i / 50);
-            const QString album = QStringLiteral("Album %1").arg(i / 12);
-            const QString title = (i == 37123)
-                ? QStringLiteral("Quantum Midnight Resonance")
-                : QStringLiteral("Track Number %1").arg(i);
-            const QString path = QStringLiteral("/library/%1/%2/%3.flac").arg(artist, album).arg(i);
+            const std::string artist = "Artist " + std::to_string(i / 50);
+            const std::string album = "Album " + std::to_string(i / 12);
+            const std::string title = (i == 37123)
+                ? std::string("Quantum Midnight Resonance")
+                : ("Track Number " + std::to_string(i));
+            const std::string path = "/library/" + artist + "/" + album + "/" + std::to_string(i) + ".flac";
             CatalogueBuildTrack t;
-            t.record.path = path.toStdString();
+            t.record.path = path;
             t.record.filename = std::to_string(i) + ".flac";
-            t.record.title = title.toStdString();
-            t.record.artistName = artist.toStdString();
-            t.record.albumArtistName = t.record.artistName;
-            t.record.albumTitle = album.toStdString();
+            t.record.title = title;
+            t.record.artistName = artist;
+            t.record.albumArtistName = artist;
+            t.record.albumTitle = album;
             t.record.date = "2020";
             t.record.codec = "flac";
             t.record.rating0To100 = (i % 5) * 20;
             t.record.durationMs = 200000;
             // Fast pre-folded ASCII norms for synthetic scale benchmark.
-            t.record.normTitle = title.toLower().toStdString();
-            t.record.normArtist = artist.toLower().toStdString();
+            t.record.normTitle = muzaiten::native::toLowerAscii(title);
+            t.record.normArtist = muzaiten::native::toLowerAscii(artist);
             t.record.normAlbumArtist = t.record.normArtist;
-            t.record.normAlbum = album.toLower().toStdString();
+            t.record.normAlbum = muzaiten::native::toLowerAscii(album);
             t.record.normFilename = t.record.filename;
-            t.record.normPath = path.toLower().toStdString();
+            t.record.normPath = muzaiten::native::toLowerAscii(path);
             t.fileRating = t.record.rating0To100;
             t.supportedAudio = true;
             input.tracks.push_back(std::move(t));
         }
 
-        QElapsedTimer timer;
-        timer.start();
+        auto t0 = std::chrono::steady_clock::now();
         std::string err;
-        QVERIFY2(writeCatalogueProjection(idxPath, "bench-50k", input, {}, &err), err.c_str());
-        const qint64 writeMs = timer.elapsed();
+        NT_VERIFY2(writeCatalogueProjection(idxPath, "bench-50k", input, {}, &err), err);
+        const auto writeMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
 
-        timer.restart();
+        t0 = std::chrono::steady_clock::now();
         auto snap = CatalogueSnapshot::open(idxPath, "bench-50k");
-        const qint64 openUs = timer.nsecsElapsed() / 1000;
-        QVERIFY(snap != nullptr);
-        QCOMPARE(snap->trackCount(), std::size_t(kCount));
+        const auto openUs = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        NT_VERIFY(snap != nullptr);
+        NT_COMPARE(snap->trackCount(), static_cast<std::size_t>(kCount));
 
         SearchIndex idx;
         idx.attachMapped(snap);
 
-        timer.restart();
+        t0 = std::chrono::steady_clock::now();
         int totalExact = 0;
         const auto resExact = idx.match(SearchQuery::parse("quantum midnight"), false, {}, &totalExact);
-        const qint64 exactMs = timer.elapsed();
-        QCOMPARE(totalExact, 1);
-        QCOMPARE(resExact.front().index, 37123);
+        const auto exactMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        NT_COMPARE(totalExact, 1);
+        NT_COMPARE(resExact.front().index, 37123);
 
-        timer.restart();
+        t0 = std::chrono::steady_clock::now();
         int totalFuzzy = 0;
         const auto resFuzzy = idx.match(SearchQuery::parse("qntmmdnght"), true, {}, &totalFuzzy);
-        const qint64 fuzzyMs = timer.elapsed();
-        QCOMPARE(totalFuzzy, 1);
-        QCOMPARE(resFuzzy.front().index, 37123);
+        const auto fuzzyMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        NT_COMPARE(totalFuzzy, 1);
+        NT_COMPARE(resFuzzy.front().index, 37123);
 
-        qInfo() << "50K catalogue.idx:" << (snap->totalBytes() / (1024 * 1024)) << "MiB,"
-                << "write=" << writeMs << "ms,"
-                << "open=" << openUs << "us,"
-                << "exact=" << exactMs << "ms,"
-                << "fuzzy=" << fuzzyMs << "ms";
-        QVERIFY2(openUs < 50000, "Warm mmap open should be well under 50 ms");
+        std::fprintf(stderr,
+            "50K catalogue.idx: %zu MiB, write=%lld ms, open=%lld us, exact=%lld ms, fuzzy=%lld ms\n",
+            snap->totalBytes() / (1024 * 1024),
+            static_cast<long long>(writeMs),
+            static_cast<long long>(openUs),
+            static_cast<long long>(exactMs),
+            static_cast<long long>(fuzzyMs));
+        NT_VERIFY2(openUs < 50000, "Warm mmap open should be well under 50 ms");
     }
 
     void canonicalRadioFlagsPropagateWhileObservedStaysPerFile()
     {
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        const std::string idxPath = dir.filePath(QStringLiteral("canon-flags.idx")).toStdString();
+        nt::TempDir dir;
+        NT_VERIFY(dir.isValid());
+        const std::string idxPath = dir.filePathString("canon-flags.idx");
 
         CatalogueBuildInput input;
         input.catalogueRevision = 7;
@@ -499,29 +526,32 @@ private slots:
         input.tracks.push_back(std::move(t2));
 
         std::string err;
-        QVERIFY2(writeCatalogueProjection(idxPath, "canon-flags-1", input, {}, &err), err.c_str());
+        NT_VERIFY2(writeCatalogueProjection(idxPath, "canon-flags-1", input, {}, &err), err);
         auto snap = CatalogueSnapshot::open(idxPath, "canon-flags-1");
-        QVERIFY(snap != nullptr);
+        NT_VERIFY(snap != nullptr);
 
         const auto idxA = snap->findFirstTrackByPath("/music/a.flac");
         const auto idxB = snap->findFirstTrackByPath("/music/b.flac");
-        QVERIFY(idxA.has_value() && idxB.has_value());
+        NT_VERIFY(idxA.has_value() && idxB.has_value());
 
-        bool obsNever = false, obsNoLearn = false, pin = false;
-        bool canonNever = false, canonNoLearn = false;
+        bool obsNever = false;
+        bool obsNoLearn = false;
+        bool pin = false;
+        bool canonNever = false;
+        bool canonNoLearn = false;
         snap->resolveRadioFlags(*idxB, nullptr, obsNever, obsNoLearn, pin);
         snap->resolveCanonicalRadioFlags(*idxB, nullptr, canonNever, canonNoLearn, pin);
-        QVERIFY(!obsNever);
-        QVERIFY(obsNoLearn);
-        QVERIFY(canonNever);
-        QVERIFY(canonNoLearn);
+        NT_VERIFY(!obsNever);
+        NT_VERIFY(obsNoLearn);
+        NT_VERIFY(canonNever);
+        NT_VERIFY(canonNoLearn);
 
         snap->resolveRadioFlags(*idxA, nullptr, obsNever, obsNoLearn, pin);
         snap->resolveCanonicalRadioFlags(*idxA, nullptr, canonNever, canonNoLearn, pin);
-        QVERIFY(obsNever);
-        QVERIFY(!obsNoLearn);
-        QVERIFY(canonNever);
-        QVERIFY(!canonNoLearn);
+        NT_VERIFY(obsNever);
+        NT_VERIFY(!obsNoLearn);
+        NT_VERIFY(canonNever);
+        NT_VERIFY(!canonNoLearn);
 
         // Canonical OR union semantics in CatalogueDelta::Snapshot::flagsFor:
         // clearing observed neverRadio must not mask canonical neverRadio = true.
@@ -529,15 +559,15 @@ private slots:
         delta.setFlagBySubject("recording_b", false, std::nullopt, std::nullopt);
         delta.setFlagBySubject("recording_canon", true, std::nullopt, std::nullopt);
         const auto merged = delta.flagsFor("", "recording_b", "recording_canon", "recording_b");
-        QCOMPARE(merged.neverRadio, std::optional<bool>(true));
+        NT_COMPARE(merged.neverRadio, std::optional<bool>(true));
     }
 
     void rejectsCorruptFolderAndOffsetSections()
     {
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        const QString idxPathQ = dir.filePath(QStringLiteral("corrupt-cat.idx"));
-        const std::string idxPath = idxPathQ.toStdString();
+        nt::TempDir dir;
+        NT_VERIFY(dir.isValid());
+        const auto idxFilePath = dir.filePath("corrupt-cat.idx");
+        const std::string idxPath = idxFilePath.string();
 
         CatalogueBuildInput input;
         input.catalogueRevision = 1;
@@ -545,34 +575,30 @@ private slots:
             "/music/sub/one.flac", "One", "A",
             "A", "Alb", "2021", "flac",
             60, 100000, 44100, 900, 2));
-        QVERIFY(writeCatalogueProjection(idxPath, "corrupt-stamp", input));
+        NT_VERIFY(writeCatalogueProjection(idxPath, "corrupt-stamp", input));
         auto baseline = CatalogueSnapshot::open(idxPath, "corrupt-stamp");
-        QVERIFY(baseline != nullptr);
-        QVERIFY(baseline->folderNodes().size() >= 2);
+        NT_VERIFY(baseline != nullptr);
+        NT_VERIFY(baseline->folderNodes().size() >= 2);
 
         // Corrupt folder[0].parent to create a self-cycle (parent == 0) in CatSecFolderNodes.
-        QFile file(idxPathQ);
-        QVERIFY(file.open(QIODevice::ReadWrite));
-        QByteArray bytes = file.readAll();
-        const auto *origFolders = baseline->folderNodes().data();
+        auto bytesOpt = nt::readFileBytes(idxFilePath);
+        NT_VERIFY(bytesOpt.has_value());
+        auto bytes = std::move(*bytesOpt);
+        const auto *origFolders = reinterpret_cast<const std::uint8_t *>(baseline->folderNodes().data());
         const std::size_t folderBytesLen = baseline->folderNodes().size_bytes();
-        const QByteArray folderNeedle(reinterpret_cast<const char *>(origFolders),
-                                      static_cast<qsizetype>(folderBytesLen));
-        const qsizetype offset = bytes.indexOf(folderNeedle);
-        QVERIFY(offset > 0);
+        const auto pos = std::search(bytes.begin(), bytes.end(), origFolders, origFolders + folderBytesLen);
+        NT_VERIFY(pos != bytes.end() && pos > bytes.begin());
+        const auto offset = static_cast<std::size_t>(pos - bytes.begin());
         std::vector<PackedFolderNode> badFolders(baseline->folderNodes().begin(), baseline->folderNodes().end());
         badFolders[0].parent = 0; // invalid self-cycle
         std::memcpy(bytes.data() + offset, badFolders.data(), folderBytesLen);
         baseline.reset();
-        QVERIFY(file.seek(0));
-        QCOMPARE(file.write(bytes), bytes.size());
-        file.close();
+        NT_VERIFY(nt::writeFile(idxFilePath, std::span<const std::uint8_t>(bytes)));
 
         OpenFailure failure = OpenFailure::None;
-        QVERIFY(CatalogueSnapshot::open(idxPath, "corrupt-stamp", {}, &failure) == nullptr);
-        QCOMPARE(failure, OpenFailure::CorruptSectionTable);
+        NT_VERIFY(CatalogueSnapshot::open(idxPath, "corrupt-stamp", {}, &failure) == nullptr);
+        NT_COMPARE(failure, OpenFailure::CorruptSectionTable);
     }
 };
 
-QTEST_GUILESS_MAIN(TestCatalogueProjection)
-#include "test_catalogue_projection.moc"
+NT_MAIN(TestCatalogueProjection)

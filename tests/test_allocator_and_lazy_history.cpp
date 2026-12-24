@@ -4,51 +4,61 @@
 #include "domain/HistoryStore.h"
 #include "musicdata/Cbor.h"
 #include "musicdata/TypeId.h"
+#include "native_test/NativeTest.h"
+#include "native_test/NativeTestSupport.h"
 #include "scrobble/ScrobbleDeliveryStore.h"
 
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
-#include <QScopeGuard>
-#include <QTemporaryDir>
-#include <QtTest>
-
+#include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 class StoreFixtureFile {
 public:
-    static StoreFile make(const QString &path) { return StoreFile(path.toStdString()); }
+    static StoreFile make(std::string path) { return StoreFile(std::move(path)); }
 };
 
 namespace {
 
-int countOpenFdsMatching(const QString &canonicalPath)
+std::string canonicalPathString(const std::filesystem::path &path)
+{
+    std::error_code ec;
+    const auto canon = std::filesystem::canonical(path, ec);
+    return ec ? std::string{} : canon.string();
+}
+
+int countOpenFdsMatching(std::string_view canonicalPath)
 {
     int count = 0;
-    const QDir fdDir(QStringLiteral("/proc/self/fd"));
-    const QStringList entries = fdDir.entryList(QDir::AllEntries | QDir::NoDotAndDotDot);
-    for (const QString &entry : entries) {
-        const QString target = QFile::symLinkTarget(fdDir.filePath(entry));
-        if (target == canonicalPath) {
+    std::error_code ec;
+    for (const auto &entry : std::filesystem::directory_iterator("/proc/self/fd", ec)) {
+        std::error_code linkEc;
+        const auto target = std::filesystem::read_symlink(entry.path(), linkEc);
+        if (!linkEc && target.string() == canonicalPath) {
             ++count;
         }
     }
     return count;
 }
 
-bool mapsContainPath(const QString &canonicalPath)
+bool mapsContainPath(std::string_view canonicalPath)
 {
-    QFile maps(QStringLiteral("/proc/self/maps"));
-    if (!maps.open(QIODevice::ReadOnly | QIODevice::Text)) {
+    std::ifstream maps("/proc/self/maps");
+    if (!maps) {
         return false;
     }
-    const QByteArray needle = canonicalPath.toUtf8();
-    while (!maps.atEnd()) {
-        const QByteArray line = maps.readLine().trimmed();
-        if (line.endsWith(needle)
-            && (line.size() == needle.size() || line.at(line.size() - needle.size() - 1) == ' ')) {
+    std::string line;
+    while (std::getline(maps, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) {
+            line.pop_back();
+        }
+        if (line.ends_with(canonicalPath)
+            && (line.size() == canonicalPath.size()
+                || line[line.size() - canonicalPath.size() - 1] == ' ')) {
             return true;
         }
     }
@@ -57,27 +67,25 @@ bool mapsContainPath(const QString &canonicalPath)
 
 } // namespace
 
-class AllocatorAndLazyHistoryTest final : public QObject {
-    Q_OBJECT
+class AllocatorAndLazyHistoryTest final {
+public:
+    NT_SUITE(AllocatorAndLazyHistoryTest)
+        NT_CASE(allocatorConfiguredAndReclaims)
+        NT_CASE(scrobbleDeliveryIsolatesSiblingTransactions)
+        NT_CASE(historyStoreNoMmapAndLazyIdleCloseReopen)
+    NT_END_SUITE()
 
-private slots:
     void allocatorConfiguredAndReclaims()
     {
         muzaiten::AllocatorTuning::configureProcess();
 #if defined(MUZAITEN_HAVE_MIMALLOC)
-        QCOMPARE(QString::fromLatin1(muzaiten::AllocatorTuning::activeAllocatorName().data(),
-                                     static_cast<qsizetype>(muzaiten::AllocatorTuning::activeAllocatorName().size())),
-                 QStringLiteral("mimalloc"));
+        NT_COMPARE(muzaiten::AllocatorTuning::activeAllocatorName(), std::string_view("mimalloc"));
 #elif defined(MUZAITEN_HAVE_JEMALLOC)
-        QCOMPARE(QString::fromLatin1(muzaiten::AllocatorTuning::activeAllocatorName().data(),
-                                     static_cast<qsizetype>(muzaiten::AllocatorTuning::activeAllocatorName().size())),
-                 QStringLiteral("jemalloc"));
+        NT_COMPARE(muzaiten::AllocatorTuning::activeAllocatorName(), std::string_view("jemalloc"));
 #else
-        QCOMPARE(QString::fromLatin1(muzaiten::AllocatorTuning::activeAllocatorName().data(),
-                                     static_cast<qsizetype>(muzaiten::AllocatorTuning::activeAllocatorName().size())),
-                 QStringLiteral("system"));
+        NT_COMPARE(muzaiten::AllocatorTuning::activeAllocatorName(), std::string_view("system"));
 #endif
-        std::vector<QByteArray> chunks;
+        std::vector<std::string> chunks;
         chunks.reserve(64);
         for (int i = 0; i < 64; ++i) {
             chunks.emplace_back(256 * 1024, static_cast<char>(i));
@@ -89,37 +97,37 @@ private slots:
 
     void scrobbleDeliveryIsolatesSiblingTransactions()
     {
-        QTemporaryDir temp;
-        QVERIFY(temp.isValid());
-        const QString dbPath = temp.filePath(QStringLiteral("scrobble-delivery.sqlite"));
-        const QString dbPath2 = temp.filePath(QStringLiteral("scrobble-delivery-other.sqlite"));
-        const StoreFile file = StoreFixtureFile::make(dbPath);
-        const StoreFile file2 = StoreFixtureFile::make(dbPath2);
-        QString canonical;
+        nt::TempDir temp;
+        NT_VERIFY(temp.isValid());
+        const auto dbPath = temp.filePath("scrobble-delivery.sqlite");
+        const auto dbPath2 = temp.filePath("scrobble-delivery-other.sqlite");
+        const StoreFile file = StoreFixtureFile::make(dbPath.string());
+        const StoreFile file2 = StoreFixtureFile::make(dbPath2.string());
+        std::string canonical;
         {
             ScrobbleDeliveryStore first({file, "gen-a", false});
-            QVERIFY2(first.isOpen(), first.lastError().c_str());
-            canonical = QFileInfo(dbPath).canonicalFilePath();
-            QCOMPARE(countOpenFdsMatching(canonical), 1);
+            NT_VERIFY2(first.isOpen(), first.lastError());
+            canonical = canonicalPathString(dbPath);
+            NT_COMPARE(countOpenFdsMatching(canonical), 1);
 
             ScrobbleDeliveryStore second({file, "gen-b", false});
-            QVERIFY2(second.isOpen(), second.lastError().c_str());
+            NT_VERIFY2(second.isOpen(), second.lastError());
             ScrobbleDeliveryStore third({file, std::string(ScrobbleDeliveryStore::legacyGeneration), true});
-            QVERIFY2(third.isOpen(), third.lastError().c_str());
+            NT_VERIFY2(third.isOpen(), third.lastError());
 
             // Sibling stores pointing at the same file on the same thread must
             // hold isolated SQLite transactions: a readUnsentBatch (BEGIN DEFERRED
             // + ROLLBACK) on `second` must neither collide with nor roll back an
             // open BEGIN IMMEDIATE write transaction on `first`.
-            QVERIFY2(first.beginBatch(), first.lastError().c_str());
-            QVERIFY2(first.setMetaValue("k", "va"), first.lastError().c_str());
+            NT_VERIFY2(first.beginBatch(), first.lastError());
+            NT_VERIFY2(first.setMetaValue("k", "va"), first.lastError());
             const auto unsent = second.readUnsentBatch(ListenHistoryStore::ListenBrainz, 10);
-            QVERIFY2(unsent.has_value(), unsent ? "" : unsent.error().c_str());
-            QVERIFY2(first.commitBatch(), first.lastError().c_str());
+            NT_VERIFY2(unsent.has_value(), unsent ? "" : unsent.error());
+            NT_VERIFY2(first.commitBatch(), first.lastError());
 
-            QVERIFY(second.setMetaValue("k", "vb"));
-            QCOMPARE(first.metaValue("k"), std::string("va"));
-            QCOMPARE(second.metaValue("k"), std::string("vb"));
+            NT_VERIFY(second.setMetaValue("k", "vb"));
+            NT_COMPARE(first.metaValue("k"), std::string("va"));
+            NT_COMPARE(second.metaValue("k"), std::string("vb"));
             first.releaseCacheMemory();
 
             // Heap allocation/reuse churn must never collide connection names
@@ -127,44 +135,39 @@ private slots:
             for (int i = 0; i < 16; ++i) {
                 auto ephemeralA = std::make_unique<ScrobbleDeliveryStore>(
                     ScrobbleDeliveryPath{file, "gen-churn-a", false});
-                QVERIFY(ephemeralA->isOpen());
+                NT_VERIFY(ephemeralA->isOpen());
                 ephemeralA.reset();
                 auto ephemeralB = std::make_unique<ScrobbleDeliveryStore>(
                     ScrobbleDeliveryPath{file2, "gen-churn-b", false});
-                QVERIFY(ephemeralB->isOpen());
-                QVERIFY(ephemeralB->setMetaValue("churn", std::to_string(i)));
-                QCOMPARE(first.metaValue("k"), std::string("va"));
+                NT_VERIFY(ephemeralB->isOpen());
+                NT_VERIFY(ephemeralB->setMetaValue("churn", std::to_string(i)));
+                NT_COMPARE(first.metaValue("k"), std::string("va"));
             }
         }
-        QCOMPARE(countOpenFdsMatching(canonical), 0);
+        NT_COMPARE(countOpenFdsMatching(canonical), 0);
     }
 
     void historyStoreNoMmapAndLazyIdleCloseReopen()
     {
-        QTemporaryDir temp;
-        QVERIFY(temp.isValid());
-        const QByteArray prevIdle = qgetenv("MZT_HISTORY_IDLE_CLOSE_MS");
-        qputenv("MZT_HISTORY_IDLE_CLOSE_MS", "60");
-        const auto restoreEnv = qScopeGuard([&] {
-            if (prevIdle.isNull()) qunsetenv("MZT_HISTORY_IDLE_CLOSE_MS");
-            else qputenv("MZT_HISTORY_IDLE_CLOSE_MS", prevIdle);
-        });
+        nt::TempDir temp;
+        NT_VERIFY(temp.isValid());
+        nt::ScopedEnv idleEnv("MZT_HISTORY_IDLE_CLOSE_MS", "60");
 
         using namespace muzaiten::domain;
         AppPaths::Profile profile;
-        profile.root = temp.path().toStdString();
-        profile.data = temp.filePath(QStringLiteral("data")).toStdString();
-        profile.state = temp.filePath(QStringLiteral("state")).toStdString();
-        profile.cache = temp.filePath(QStringLiteral("cache")).toStdString();
-        profile.config = temp.filePath(QStringLiteral("config")).toStdString();
-        QDir().mkpath(QString::fromStdString(profile.data));
-        QDir().mkpath(QString::fromStdString(profile.state));
-        QDir().mkpath(QString::fromStdString(profile.cache));
-        QDir().mkpath(QString::fromStdString(profile.config));
+        profile.root = temp.pathString();
+        profile.data = temp.filePathString("data");
+        profile.state = temp.filePathString("state");
+        profile.cache = temp.filePathString("cache");
+        profile.config = temp.filePathString("config");
+        NT_VERIFY(temp.mkpath("data"));
+        NT_VERIFY(temp.mkpath("state"));
+        NT_VERIFY(temp.mkpath("cache"));
+        NT_VERIFY(temp.mkpath("config"));
 
         const auto generation = GenerationId::mint();
         const auto historyPath = HistoryPath::checked(profile, generation);
-        QVERIFY2(historyPath.has_value(), historyPath ? "" : historyPath.error().detail.c_str());
+        NT_VERIFY2(historyPath.has_value(), historyPath ? "" : historyPath.error().detail);
 
         bool ready = false;
         bool ok = false;
@@ -173,23 +176,22 @@ private slots:
             ok = res.has_value();
         });
         bool closed = false;
-        const auto closeCoordinator = qScopeGuard([&] {
+        const auto closeCoordinator = nt::makeScopeGuard([&] {
             if (!closed) {
                 coordinator.close([&] { closed = true; });
-                (void)QTest::qWaitFor([&] { return closed; }, 10000);
+                (void)nt::waitFor([&] { return closed; }, 10000);
             }
         });
-        QVERIFY(QTest::qWaitFor([&] { return ready; }, 10000));
-        QVERIFY(ok);
+        NT_VERIFY(nt::waitFor([&] { return ready; }, 10000));
+        NT_VERIFY(ok);
 
-        const QString historyFile = QStringLiteral("%1/generations/%2/history.sqlite")
-            .arg(QString::fromStdString(profile.data), QString::fromStdString(generation.text()));
-        const QString canonicalHistory = QFileInfo(historyFile).canonicalFilePath();
-        QVERIFY(!canonicalHistory.isEmpty());
-        QVERIFY2(!mapsContainPath(canonicalHistory), "history.sqlite should not be memory-mapped");
+        const auto historyFile = std::filesystem::path(profile.data) / "generations" / generation.text() / "history.sqlite";
+        const std::string canonicalHistory = canonicalPathString(historyFile);
+        NT_VERIFY(!canonicalHistory.empty());
+        NT_VERIFY2(!mapsContainPath(canonicalHistory), "history.sqlite should not be memory-mapped");
 
         // After idle timeout, the History writer lane closes history.sqlite cleanly.
-        QVERIFY(QTest::qWaitFor([&] { return countOpenFdsMatching(canonicalHistory) == 0; }, 5000));
+        NT_VERIFY(nt::waitFor([&] { return countOpenFdsMatching(canonicalHistory) == 0; }, 5000));
 
         // Subsequent History write lazily reopens history.sqlite and succeeds.
         HistoryRuntimeRecord event{
@@ -203,15 +205,17 @@ private slots:
         auto req = coordinator.submit(coordinator.aliveToken(), std::move(event), [&](CoreResult<void> res) {
             wrote = true;
             writeOk = res.has_value();
-            if (!res) writeErr = res.error().detail;
+            if (!res) {
+                writeErr = res.error().detail;
+            }
         });
-        QVERIFY(req.has_value());
-        QVERIFY(QTest::qWaitFor([&] { return wrote; }, 10000));
-        QVERIFY2(writeOk, writeErr.c_str());
-        QVERIFY(!mapsContainPath(canonicalHistory));
+        NT_VERIFY(req.has_value());
+        NT_VERIFY(nt::waitFor([&] { return wrote; }, 10000));
+        NT_VERIFY2(writeOk, writeErr);
+        NT_VERIFY(!mapsContainPath(canonicalHistory));
 
         // And closes idle again after the write settles.
-        QVERIFY(QTest::qWaitFor([&] { return countOpenFdsMatching(canonicalHistory) == 0; }, 5000));
+        NT_VERIFY(nt::waitFor([&] { return countOpenFdsMatching(canonicalHistory) == 0; }, 5000));
 
         // ListenCommand (scrobble + native listen history) must also lazily reopen
         // HistoryStore after idle-close AND after explicit releaseIdleMemory().
@@ -229,30 +233,31 @@ private slots:
             listen.id = TypeId::mint("listen").format();
             listen.at = encodeRecord(Value{std::move(at)});
             listen.display = encodeRecord(Value{std::move(display)});
-            listen.snapshot = QByteArrayLiteral("{\"title\":\"Lazy Listen\",\"artist\":\"Test Artist\",\"durationMs\":180000}");
+            listen.snapshot = "{\"title\":\"Lazy Listen\",\"artist\":\"Test Artist\",\"durationMs\":180000}";
             bool done = false;
             bool okListen = false;
             std::string errListen;
             auto reqListen = coordinator.submit(coordinator.aliveToken(), std::move(listen), [&](CoreResult<NativeListenOutcome> res) {
                 done = true;
                 okListen = res.has_value();
-                if (!res) errListen = res.error().detail;
+                if (!res) {
+                    errListen = res.error().detail;
+                }
             });
-            QVERIFY(reqListen.has_value());
-            QVERIFY(QTest::qWaitFor([&] { return done; }, 10000));
-            QVERIFY2(okListen, errListen.c_str());
+            NT_VERIFY(reqListen.has_value());
+            NT_VERIFY(nt::waitFor([&] { return done; }, 10000));
+            NT_VERIFY2(okListen, errListen);
         };
         submitListenAfterClose("After Idle Timeout");
-        QVERIFY(QTest::qWaitFor([&] { return countOpenFdsMatching(canonicalHistory) == 0; }, 5000));
+        NT_VERIFY(nt::waitFor([&] { return countOpenFdsMatching(canonicalHistory) == 0; }, 5000));
         coordinator.releaseIdleMemory();
         submitListenAfterClose("After Release Idle Memory");
-        QVERIFY(QTest::qWaitFor([&] { return countOpenFdsMatching(canonicalHistory) == 0; }, 5000));
+        NT_VERIFY(nt::waitFor([&] { return countOpenFdsMatching(canonicalHistory) == 0; }, 5000));
 
         coordinator.close([&] { closed = true; });
-        QVERIFY(QTest::qWaitFor([&] { return closed; }, 10000));
-        QCOMPARE(countOpenFdsMatching(canonicalHistory), 0);
+        NT_VERIFY(nt::waitFor([&] { return closed; }, 10000));
+        NT_COMPARE(countOpenFdsMatching(canonicalHistory), 0);
     }
 };
 
-QTEST_MAIN(AllocatorAndLazyHistoryTest)
-#include "test_allocator_and_lazy_history.moc"
+NT_MAIN(AllocatorAndLazyHistoryTest)

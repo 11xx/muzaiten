@@ -15,6 +15,7 @@
 #include "features/AudioFingerprint.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
+#include "native/Json.h"
 #include "scanner/FileTagCapture.h"
 #include "scanner/FileTagObservation.h"
 
@@ -25,76 +26,93 @@
 #include "runtime/CoreClient.h"
 #include "runtime/ScanService.h"
 
-#include "RuntimeFixture.h"
-
-#include <QCryptographicHash>
-#include <QDateTime>
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QProcess>
-#include <QScopeGuard>
-#include <QTemporaryDir>
-#include <QtTest>
+#include "native_test/NativeRuntimeFixture.h"
+#include "native_test/NativeTest.h"
+#include "native_test/NativeTestSupport.h"
 
 #include <taglib/fileref.h>
 #include <taglib/tpropertymap.h>
 
 #include <sqlite3.h>
 #include <sys/stat.h>
-#include <cmath>
 
-using namespace Qt::StringLiterals;
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <functional>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
 namespace domain = muzaiten::domain;
 namespace features = muzaiten::features;
 namespace md = muzaiten::musicdata;
 namespace scanner = muzaiten::scanner;
+using muzaiten::native::Json;
 
 namespace {
 
-bool writeChordFlac(const QString &path, const QString &title, const QString &artist,
-    const QString &album, const QString &acoustId = {})
+std::string getEnvString(const char *name)
 {
-    if (!QDir().mkpath(QFileInfo(path).absolutePath())) return false;
-    QProcess ffmpeg;
-    ffmpeg.start(u"ffmpeg"_s, {
-        u"-y"_s, u"-v"_s, u"error"_s,
-        u"-f"_s, u"lavfi"_s,
-        u"-i"_s, u"aevalsrc=0.35*sin(2*PI*261.63*t)+0.25*sin(2*PI*329.63*t+0.5*sin(2*PI*2*t))+0.2*sin(2*PI*392.00*t+sin(2*PI*0.5*t)):s=44100:d=8"_s,
-        u"-ac"_s, u"2"_s, u"-threads"_s, u"1"_s,
-        u"-c:a"_s, u"flac"_s, path,
-    });
-    if (!ffmpeg.waitForFinished(20000) || ffmpeg.exitCode() != 0) return false;
-    const auto native = QFile::encodeName(path);
-    TagLib::FileRef ref(native.constData(), false);
+    const char *v = std::getenv(name);
+    return v ? std::string(v) : std::string();
+}
+
+bool containsCaseInsensitive(std::string_view haystack, std::string_view needle)
+{
+    if (needle.empty()) return true;
+    auto it = std::search(
+        haystack.begin(), haystack.end(),
+        needle.begin(), needle.end(),
+        [](unsigned char a, unsigned char b) {
+            return std::tolower(a) == std::tolower(b);
+        });
+    return it != haystack.end();
+}
+
+bool writeChordFlac(const std::filesystem::path &path, const std::string &title, const std::string &artist,
+    const std::string &album, const std::string &acoustId = {})
+{
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec) return false;
+    const auto res = nt::runProcess("ffmpeg", {
+        "-y", "-v", "error",
+        "-f", "lavfi",
+        "-i", "aevalsrc=0.35*sin(2*PI*261.63*t)+0.25*sin(2*PI*329.63*t+0.5*sin(2*PI*2*t))+0.2*sin(2*PI*392.00*t+sin(2*PI*0.5*t)):s=44100:d=8",
+        "-ac", "2", "-threads", "1",
+        "-c:a", "flac", path.string(),
+    }, 20000);
+    if (!res.ok()) return false;
+    TagLib::FileRef ref(path.c_str(), false);
     if (ref.isNull() || !ref.file()) return false;
     TagLib::PropertyMap props;
-    props.insert("TITLE", TagLib::String(title.toUtf8().constData(), TagLib::String::UTF8));
-    props.insert("ARTIST", TagLib::String(artist.toUtf8().constData(), TagLib::String::UTF8));
-    props.insert("ALBUMARTIST", TagLib::String(artist.toUtf8().constData(), TagLib::String::UTF8));
-    props.insert("ALBUM", TagLib::String(album.toUtf8().constData(), TagLib::String::UTF8));
+    props.insert("TITLE", TagLib::String(title.c_str(), TagLib::String::UTF8));
+    props.insert("ARTIST", TagLib::String(artist.c_str(), TagLib::String::UTF8));
+    props.insert("ALBUMARTIST", TagLib::String(artist.c_str(), TagLib::String::UTF8));
+    props.insert("ALBUM", TagLib::String(album.c_str(), TagLib::String::UTF8));
     props.insert("TRACKNUMBER", TagLib::String("1"));
     props.insert("DISCNUMBER", TagLib::String("1"));
-    if (!acoustId.isEmpty()) {
-        props.insert("ACOUSTID_ID", TagLib::String(acoustId.toUtf8().constData(), TagLib::String::UTF8));
+    if (!acoustId.empty()) {
+        props.insert("ACOUSTID_ID", TagLib::String(acoustId.c_str(), TagLib::String::UTF8));
     }
     return ref.file()->setProperties(props).isEmpty() && ref.file()->save();
 }
 
-ScanRoot makeScanRoot(const QString &path)
+ScanRoot makeScanRoot(const std::filesystem::path &path)
 {
     ScanRoot root;
-    root.path = path.toStdString();
-    root.name = QFileInfo(path).fileName().toStdString();
+    root.path = path.string();
+    root.name = path.filename().string();
     root.scanEnabled = true;
     root.libraryEnabled = true;
     return root;
 }
 
-bool awaitScan(RuntimeFixture &fixture, const QString &root)
+bool awaitScan(nt::RuntimeFixture &fixture, const std::filesystem::path &root)
 {
     bool finished = false;
     bool succeeded = false;
@@ -103,12 +121,12 @@ bool awaitScan(RuntimeFixture &fixture, const QString &root)
         finished = true;
         succeeded = outcome.error.empty() && !outcome.canceled;
     });
-    fixture.core().scanService()->startScan(root.toStdString());
-    if (!QTest::qWaitFor([&] { return finished; }, 20000) || !succeeded) return false;
-    return QTest::qWaitFor([&] { return fixture.core().scanService()->idle(); }, 20000);
+    fixture.core().scanService()->startScan(root.string());
+    if (!nt::waitFor([&] { return finished; }, 20000) || !succeeded) return false;
+    return nt::waitFor([&] { return fixture.core().scanService()->idle(); }, 20000);
 }
 
-domain::CoreResult<domain::CoreCommandOutcome> submitCoreCommand(RuntimeFixture &fixture, domain::CoreCommand command)
+domain::CoreResult<domain::CoreCommandOutcome> submitCoreCommand(nt::RuntimeFixture &fixture, domain::CoreCommand command)
 {
     std::optional<domain::CoreResult<domain::CoreCommandOutcome>> out;
     const auto req = fixture.core().m_catalogueOwner->submit(
@@ -116,32 +134,31 @@ domain::CoreResult<domain::CoreCommandOutcome> submitCoreCommand(RuntimeFixture 
     if (!req.has_value()) {
         return std::unexpected(req.error());
     }
-    if (!QTest::qWaitFor([&] { return out.has_value(); }, 10000)) {
+    if (!nt::waitFor([&] { return out.has_value(); }, 10000)) {
         return std::unexpected(domain::CoreError{domain::CoreErrorCode::Storage, "Timed out waiting for command"});
     }
     return std::move(*out);
 }
 
-QByteArray fileSha256(const QString &path)
+std::string fileSha256(const std::filesystem::path &path)
 {
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly)) return {};
-    QCryptographicHash hash(QCryptographicHash::Sha256);
-    hash.addData(&file);
-    return hash.result();
+    const auto bytes = nt::readFileBytes(path);
+    if (!bytes) return {};
+    return nt::sha256Hex(*bytes);
 }
 
-QString coreDbFile(const AppPaths::Profile &profile, const domain::GenerationId &generation)
+std::string coreDbFile(const AppPaths::Profile &profile, const domain::GenerationId &generation)
 {
-    return QString::fromStdString(profile.data) + u"/generations/"_s + QString::fromStdString(generation.text()) + u"/core.sqlite"_s;
+    return profile.data + "/generations/" + generation.text() + "/core.sqlite";
 }
 
 bool initializePair(const AppPaths::Profile &profile, const domain::GenerationId &generation)
 {
-    QDir().mkpath(QString::fromStdString(profile.data));
-    QDir().mkpath(QString::fromStdString(profile.state));
-    QDir().mkpath(QString::fromStdString(profile.cache));
-    QDir().mkpath(QString::fromStdString(profile.config));
+    std::error_code ec;
+    std::filesystem::create_directories(profile.data, ec);
+    std::filesystem::create_directories(profile.state, ec);
+    std::filesystem::create_directories(profile.cache, ec);
+    std::filesystem::create_directories(profile.config, ec);
     ::chmod(profile.data.c_str(), 0700);
     ::chmod(profile.state.c_str(), 0700);
     ::chmod(profile.cache.c_str(), 0700);
@@ -150,51 +167,52 @@ bool initializePair(const AppPaths::Profile &profile, const domain::GenerationId
     if (!path) return false;
     std::optional<domain::CoreResult<void>> ready;
     domain::DomainCoordinator owner(*path, domain::DomainOpen::InitializePair, [&](auto value) { ready = std::move(value); });
-    if (!QTest::qWaitFor([&] { return ready.has_value(); }, 10000) || !ready->has_value()) return false;
+    if (!nt::waitFor([&] { return ready.has_value(); }, 10000) || !ready->has_value()) return false;
     bool stopped = false;
     owner.close([&] { stopped = true; });
-    return QTest::qWaitFor([&] { return stopped; }, 10000);
+    return nt::waitFor([&] { return stopped; }, 10000);
 }
 
-QString sqlText(const QString &dbPath, const char *sql)
+std::string sqlText(const std::string &dbPath, const std::string &sql)
 {
     sqlite3 *db = nullptr;
-    if (sqlite3_open_v2(QFile::encodeName(dbPath).constData(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+    if (sqlite3_open_v2(dbPath.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
         if (db) sqlite3_close(db);
         return {};
     }
-    const QScopeGuard closeDb([&] { sqlite3_close(db); });
+    const auto closeDb = nt::makeScopeGuard([&] { sqlite3_close(db); });
     sqlite3_stmt *stmt = nullptr;
-    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) return {};
-    const QScopeGuard fin([&] { sqlite3_finalize(stmt); });
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return {};
+    const auto fin = nt::makeScopeGuard([&] { sqlite3_finalize(stmt); });
     if (sqlite3_step(stmt) != SQLITE_ROW || sqlite3_column_type(stmt, 0) == SQLITE_NULL) return {};
-    return QString::fromUtf8(reinterpret_cast<const char *>(sqlite3_column_text(stmt, 0)), sqlite3_column_bytes(stmt, 0));
+    return std::string(reinterpret_cast<const char *>(sqlite3_column_text(stmt, 0)),
+        static_cast<std::size_t>(sqlite3_column_bytes(stmt, 0)));
 }
 
-int sqlInt(const QString &dbPath, const char *sql)
+int sqlInt(const std::string &dbPath, const std::string &sql)
 {
     sqlite3 *db = nullptr;
-    if (sqlite3_open_v2(QFile::encodeName(dbPath).constData(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+    if (sqlite3_open_v2(dbPath.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
         if (db) sqlite3_close(db);
         return -1;
     }
-    const QScopeGuard closeDb([&] { sqlite3_close(db); });
+    const auto closeDb = nt::makeScopeGuard([&] { sqlite3_close(db); });
     sqlite3_stmt *stmt = nullptr;
-    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) return -1;
-    const QScopeGuard fin([&] { sqlite3_finalize(stmt); });
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return -1;
+    const auto fin = nt::makeScopeGuard([&] { sqlite3_finalize(stmt); });
     if (sqlite3_step(stmt) != SQLITE_ROW) return -1;
     return sqlite3_column_int(stmt, 0);
 }
 
-bool createSyntheticFeaturesDb(const QString &dbPath, const QString &audioPath,
-    qint64 mtimeSeconds, qint64 fileSize, qint64 durationMs, const std::vector<std::uint8_t> &rawFp)
+bool createSyntheticFeaturesDb(const std::string &dbPath, const std::string &audioPath,
+    std::int64_t mtimeSeconds, std::int64_t fileSize, std::int64_t durationMs, const std::vector<std::uint8_t> &rawFp)
 {
     sqlite3 *db = nullptr;
-    if (sqlite3_open(QFile::encodeName(dbPath).constData(), &db) != SQLITE_OK) {
+    if (sqlite3_open(dbPath.c_str(), &db) != SQLITE_OK) {
         if (db) sqlite3_close(db);
         return false;
     }
-    const QScopeGuard closeDb([&] { sqlite3_close(db); });
+    const auto closeDb = nt::makeScopeGuard([&] { sqlite3_close(db); });
     const char *ddl =
         "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);"
         "INSERT INTO meta VALUES('schema_version', '5');"
@@ -208,9 +226,8 @@ bool createSyntheticFeaturesDb(const QString &dbPath, const QString &audioPath,
     const char *ins = "INSERT INTO files(path, mtime, size, duration_ms, chromaprint_fp, analyzed_at, status) "
                       "VALUES(?1, ?2, ?3, ?4, ?5, 1, 'ok')";
     if (sqlite3_prepare_v2(db, ins, -1, &stmt, nullptr) != SQLITE_OK) return false;
-    const QScopeGuard fin([&] { sqlite3_finalize(stmt); });
-    const QByteArray utf8 = audioPath.toUtf8();
-    sqlite3_bind_text(stmt, 1, utf8.constData(), utf8.size(), SQLITE_TRANSIENT);
+    const auto fin = nt::makeScopeGuard([&] { sqlite3_finalize(stmt); });
+    sqlite3_bind_text(stmt, 1, audioPath.c_str(), static_cast<int>(audioPath.size()), SQLITE_TRANSIENT);
     sqlite3_bind_int64(stmt, 2, mtimeSeconds);
     sqlite3_bind_int64(stmt, 3, fileSize);
     sqlite3_bind_int64(stmt, 4, durationMs);
@@ -218,35 +235,35 @@ bool createSyntheticFeaturesDb(const QString &dbPath, const QString &audioPath,
     return sqlite3_step(stmt) == SQLITE_DONE;
 }
 
+std::int64_t nowEpochMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
 } // namespace
 
-class CoreChromaprintEvidenceTest final : public QObject {
-    Q_OBJECT
+class CoreChromaprintEvidenceTest final {
+public:
+    NT_SUITE(CoreChromaprintEvidenceTest)
+        NT_CASE(lazyChromaprintParityAndMissingLibraryDiagnostics)
+        NT_CASE(acoustIdTagExtractionAndLink)
+        NT_CASE(admitChromaprintIdempotentStaleAndFeaturesImport)
+        NT_CASE(cliIdentityFingerprintAndMdmConformExport)
+        NT_CASE(artworkPdqListingChromaprintAndCatalogueTable)
+        NT_CASE(draft6ArtworkIndexBatchAndResolution)
+        NT_CASE(artworkDraft5LegacyMigrationAndCheckpointRoundTrip)
+    NT_END_SUITE()
 
-private slots:
-    void lazyChromaprintParityAndMissingLibraryDiagnostics();
-    void acoustIdTagExtractionAndLink();
-    void admitChromaprintIdempotentStaleAndFeaturesImport();
-    void cliIdentityFingerprintAndMdmConformExport();
-    void artworkPdqListingChromaprintAndCatalogueTable();
-    void draft6ArtworkIndexBatchAndResolution();
-    void artworkDraft5LegacyMigrationAndCheckpointRoundTrip();
-};
-
-void CoreChromaprintEvidenceTest::lazyChromaprintParityAndMissingLibraryDiagnostics()
+    void lazyChromaprintParityAndMissingLibraryDiagnostics()
 {
-    const auto previousLib = qgetenv("MUZAITEN_CHROMAPRINT_LIB");
-    const QScopeGuard restoreLib([previousLib] {
-        if (previousLib.isEmpty()) qunsetenv("MUZAITEN_CHROMAPRINT_LIB");
-        else qputenv("MUZAITEN_CHROMAPRINT_LIB", previousLib);
-    });
-    qunsetenv("MUZAITEN_CHROMAPRINT_LIB");
+    auto envLib = nt::ScopedEnv::unset("MUZAITEN_CHROMAPRINT_LIB");
 
     std::string availErr = "stale";
-    QVERIFY2(features::AudioFingerprint::preload(&availErr), availErr.c_str());
-    QVERIFY(availErr.empty());
-    QVERIFY2(features::AudioFingerprint::isAvailable(&availErr), availErr.c_str());
-    QVERIFY(availErr.empty());
+    NT_VERIFY2(features::AudioFingerprint::preload(&availErr), availErr.c_str());
+    NT_VERIFY(availErr.empty());
+    NT_VERIFY2(features::AudioFingerprint::isAvailable(&availErr), availErr.c_str());
+    NT_VERIFY(availErr.empty());
 
     // Build deterministic 8s multi-chord mono PCM at 22,050 Hz and verify raw +
     // AcoustID encoded parity across int16, float, and StreamingChromaprint.
@@ -266,85 +283,85 @@ void CoreChromaprintEvidenceTest::lazyChromaprintParityAndMissingLibraryDiagnost
     }
 
     const auto int16Fp = features::fingerprintFromInt16Pcm(pcm16, kRate);
-    QVERIFY2(int16Fp.has_value(), int16Fp.has_value() ? "" : int16Fp.error().c_str());
-    QVERIFY(!int16Fp->rawFingerprint.empty());
-    QCOMPARE(int16Fp->rawFingerprint.size() % 4, std::size_t{0});
+    NT_VERIFY2(int16Fp.has_value(), int16Fp.has_value() ? "" : int16Fp.error().c_str());
+    NT_VERIFY(!int16Fp->rawFingerprint.empty());
+    NT_COMPARE(int16Fp->rawFingerprint.size() % 4, std::size_t{0});
 
     const auto floatFp = features::fingerprintFromFloatPcm(pcmFloat, kRate);
-    QVERIFY2(floatFp.has_value(), floatFp.has_value() ? "" : floatFp.error().c_str());
-    QCOMPARE(floatFp->rawFingerprint, int16Fp->rawFingerprint);
+    NT_VERIFY2(floatFp.has_value(), floatFp.has_value() ? "" : floatFp.error().c_str());
+    NT_COMPARE(floatFp->rawFingerprint, int16Fp->rawFingerprint);
 
     features::StreamingChromaprint streaming;
-    QVERIFY(!streaming.active());
-    QVERIFY(streaming.start(kRate));
-    QVERIFY(streaming.active());
+    NT_VERIFY(!streaming.active());
+    NT_VERIFY(streaming.start(kRate));
+    NT_VERIFY(streaming.active());
     constexpr std::size_t kFeedStep = 4096;
     for (std::size_t off = 0; off < pcm16.size(); off += kFeedStep) {
         const std::size_t count = std::min(kFeedStep, pcm16.size() - off);
         streaming.feedMonoInt16(std::span<const std::int16_t>(pcm16.data() + off, count));
     }
     const auto streamFp = streaming.finish();
-    QVERIFY2(streamFp.has_value(), streamFp.has_value() ? "" : streamFp.error().c_str());
-    QCOMPARE(streamFp->rawFingerprint, int16Fp->rawFingerprint);
+    NT_VERIFY2(streamFp.has_value(), streamFp.has_value() ? "" : streamFp.error().c_str());
+    NT_COMPARE(streamFp->rawFingerprint, int16Fp->rawFingerprint);
 
     const auto encodedBatch = features::encodeForAcoustId(int16Fp->rawFingerprint, int16Fp->algorithm);
     const auto encodedStream = features::encodeForAcoustId(streamFp->rawFingerprint, streamFp->algorithm);
-    QVERIFY2(encodedBatch.has_value(), encodedBatch.has_value() ? "" : encodedBatch.error().c_str());
-    QVERIFY2(encodedStream.has_value(), encodedStream.has_value() ? "" : encodedStream.error().c_str());
-    QVERIFY(!encodedBatch->empty());
-    QCOMPARE(*encodedStream, *encodedBatch);
+    NT_VERIFY2(encodedBatch.has_value(), encodedBatch.has_value() ? "" : encodedBatch.error().c_str());
+    NT_VERIFY2(encodedStream.has_value(), encodedStream.has_value() ? "" : encodedStream.error().c_str());
+    NT_VERIFY(!encodedBatch->empty());
+    NT_COMPARE(*encodedStream, *encodedBatch);
 
-    QTemporaryDir media;
-    QVERIFY(media.isValid());
-    const QString flac = media.filePath(u"chord.flac"_s);
-    QVERIFY(writeChordFlac(flac, u"Chord"_s, u"Artist"_s, u"Album"_s));
+    nt::TempDir media;
+    NT_VERIFY(media.isValid());
+    const auto flac = media.filePath("chord.flac");
+    NT_VERIFY(writeChordFlac(flac, "Chord", "Artist", "Album"));
 
     // Deterministic missing-library path: every entrypoint must fail with a
     // clear diagnostic instead of silently producing empty fingerprints.
-    const QByteArray missingLib = "/nonexistent/libchromaprint.so.1";
-    qputenv("MUZAITEN_CHROMAPRINT_LIB", missingLib);
+    const std::string missingLib = "/nonexistent/libchromaprint.so.1";
+    ::setenv("MUZAITEN_CHROMAPRINT_LIB", missingLib.c_str(), 1);
 
     std::string missingErr;
-    QVERIFY(!features::AudioFingerprint::isAvailable(&missingErr));
-    QVERIFY2(missingErr.find("MUZAITEN_CHROMAPRINT_LIB") != std::string::npos
+    NT_VERIFY(!features::AudioFingerprint::isAvailable(&missingErr));
+    NT_VERIFY2(missingErr.find("MUZAITEN_CHROMAPRINT_LIB") != std::string::npos
         && missingErr.find("/nonexistent/libchromaprint.so.1") != std::string::npos,
         missingErr.c_str());
 
     const auto missingInt16 = features::fingerprintFromInt16Pcm(pcm16, kRate);
-    QVERIFY(!missingInt16.has_value());
-    QVERIFY2(missingInt16.error().find("MUZAITEN_CHROMAPRINT_LIB") != std::string::npos,
+    NT_VERIFY(!missingInt16.has_value());
+    NT_VERIFY2(missingInt16.error().find("MUZAITEN_CHROMAPRINT_LIB") != std::string::npos,
         missingInt16.error().c_str());
 
     const auto missingFloat = features::fingerprintFromFloatPcm(pcmFloat, kRate);
-    QVERIFY(!missingFloat.has_value());
-    QVERIFY2(missingFloat.error().find("MUZAITEN_CHROMAPRINT_LIB") != std::string::npos,
+    NT_VERIFY(!missingFloat.has_value());
+    NT_VERIFY2(missingFloat.error().find("MUZAITEN_CHROMAPRINT_LIB") != std::string::npos,
         missingFloat.error().c_str());
 
     const auto missingEncode = features::encodeForAcoustId(int16Fp->rawFingerprint, int16Fp->algorithm);
-    QVERIFY(!missingEncode.has_value());
-    QVERIFY2(missingEncode.error().find("MUZAITEN_CHROMAPRINT_LIB") != std::string::npos,
+    NT_VERIFY(!missingEncode.has_value());
+    NT_VERIFY2(missingEncode.error().find("MUZAITEN_CHROMAPRINT_LIB") != std::string::npos,
         missingEncode.error().c_str());
 
-    const auto missingFile = features::decodeAndFingerprintFile(QFile::encodeName(flac).toStdString());
-    QVERIFY(!missingFile.has_value());
-    QVERIFY2(missingFile.error().find("MUZAITEN_CHROMAPRINT_LIB") != std::string::npos,
+    const auto missingFile = features::decodeAndFingerprintFile(flac.string());
+    NT_VERIFY(!missingFile.has_value());
+    NT_VERIFY2(missingFile.error().find("MUZAITEN_CHROMAPRINT_LIB") != std::string::npos,
         missingFile.error().c_str());
 
     features::StreamingChromaprint unavailableStream;
-    QVERIFY(!unavailableStream.start(kRate));
-    QVERIFY(!unavailableStream.active());
+    NT_VERIFY(!unavailableStream.start(kRate));
+    NT_VERIFY(!unavailableStream.active());
 
     // Offline features CLI must also fail explicitly with a diagnostic when
     // Chromaprint cannot be loaded.
-    const QString ctlBin = QString::fromLocal8Bit(qgetenv("MUZAITEN_BINARY"));
-    if (!ctlBin.isEmpty() && QFileInfo::exists(ctlBin)) {
-        const QString libDbPath = media.filePath(u"library.sqlite"_s);
-        const QString featDbPath = media.filePath(u"features.sqlite"_s);
+    const std::string ctlBin = getEnvString("MUZAITEN_BINARY");
+    if (!ctlBin.empty() && nt::fileExists(ctlBin)) {
+        const std::string libDbPath = media.filePathString("library.sqlite");
+        const std::string featDbPath = media.filePathString("features.sqlite");
         {
             sqlite3 *db = nullptr;
-            QCOMPARE(sqlite3_open(QFile::encodeName(libDbPath).constData(), &db), SQLITE_OK);
-            const QScopeGuard closeDb([&] { sqlite3_close(db); });
-            QCOMPARE(sqlite3_exec(db,
+            NT_COMPARE(sqlite3_open(libDbPath.c_str(), &db), SQLITE_OK);
+            const auto closeDb = nt::makeScopeGuard([&] { sqlite3_close(db); });
+            NT_COMPARE(sqlite3_exec(db,
                 "CREATE TABLE tracks("
                 " path TEXT PRIMARY KEY,"
                 " file_mtime INTEGER NOT NULL,"
@@ -354,52 +371,54 @@ void CoreChromaprintEvidenceTest::lazyChromaprintParityAndMissingLibraryDiagnost
                 " missing INTEGER NOT NULL DEFAULT 0)",
                 nullptr, nullptr, nullptr), SQLITE_OK);
             struct stat st{};
-            QCOMPARE(::stat(QFile::encodeName(flac).constData(), &st), 0);
+            NT_COMPARE(::stat(flac.c_str(), &st), 0);
             sqlite3_stmt *stmt = nullptr;
-            QCOMPARE(sqlite3_prepare_v2(db,
+            NT_COMPARE(sqlite3_prepare_v2(db,
                 "INSERT INTO tracks(path, file_mtime, file_size, duration_ms, missing) VALUES(?1, ?2, ?3, 8000, 0)",
                 -1, &stmt, nullptr), SQLITE_OK);
-            const QScopeGuard fin([&] { sqlite3_finalize(stmt); });
-            const QByteArray utf8 = flac.toUtf8();
-            sqlite3_bind_text(stmt, 1, utf8.constData(), utf8.size(), SQLITE_TRANSIENT);
+            const auto fin = nt::makeScopeGuard([&] { sqlite3_finalize(stmt); });
+            const std::string flacStr = flac.string();
+            sqlite3_bind_text(stmt, 1, flacStr.c_str(), static_cast<int>(flacStr.size()), SQLITE_TRANSIENT);
             sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(st.st_mtime));
             sqlite3_bind_int64(stmt, 3, static_cast<sqlite3_int64>(st.st_size));
-            QCOMPARE(sqlite3_step(stmt), SQLITE_DONE);
+            NT_COMPARE(sqlite3_step(stmt), SQLITE_DONE);
         }
 
-        QProcess proc;
-        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-        env.remove(u"MUZAITEN_STORE_GENERATION"_s);
-        env.insert(u"MUZAITEN_STATE_ROOT"_s, media.filePath(u"state"_s));
-        env.insert(u"MUZAITEN_CHROMAPRINT_LIB"_s, QString::fromLatin1(missingLib));
-        proc.setProcessEnvironment(env);
-        proc.start(ctlBin, {
-            u"features"_s, u"refresh"_s,
-            u"--library"_s, libDbPath,
-            u"--features"_s, featDbPath,
-            u"--stage"_s, u"identity"_s,
-            u"--jobs"_s, u"1"_s,
-        });
-        QVERIFY(proc.waitForFinished(30000));
-        const QString stderrText = QString::fromUtf8(proc.readAllStandardError());
-        QVERIFY2(proc.exitCode() != 0,
-            qPrintable(u"Expected non-zero exit when Chromaprint is missing, stderr: "_s + stderrText));
-        QVERIFY2(stderrText.contains(u"Chromaprint"_s, Qt::CaseInsensitive)
-            && stderrText.contains(u"/nonexistent/libchromaprint.so.1"_s),
-            qPrintable(u"Expected missing-Chromaprint diagnostic, got: "_s + stderrText));
-        if (QFileInfo::exists(featDbPath)) {
-            QCOMPARE(sqlInt(featDbPath, "SELECT count(*) FROM files"), 0);
+        nt::ProcessSpec spec;
+        spec.executable = ctlBin;
+        spec.args = {
+            "features", "refresh",
+            "--library", libDbPath,
+            "--features", featDbPath,
+            "--stage", "identity",
+            "--jobs", "1",
+        };
+        spec.unsetEnv = {"MUZAITEN_STORE_GENERATION"};
+        spec.env = {
+            {"MUZAITEN_STATE_ROOT", media.filePathString("state")},
+            {"MUZAITEN_CHROMAPRINT_LIB", missingLib},
+        };
+        const auto proc = nt::runProcess(spec, 30000);
+        NT_VERIFY(proc.error.empty() && !proc.timedOut);
+        const std::string stderrText = proc.stderrData;
+        NT_VERIFY2(proc.exitCode != 0,
+            ("Expected non-zero exit when Chromaprint is missing, stderr: " + stderrText).c_str());
+        NT_VERIFY2(containsCaseInsensitive(stderrText, "Chromaprint")
+            && stderrText.find("/nonexistent/libchromaprint.so.1") != std::string::npos,
+            ("Expected missing-Chromaprint diagnostic, got: " + stderrText).c_str());
+        if (nt::fileExists(featDbPath)) {
+            NT_COMPARE(sqlInt(featDbPath, "SELECT count(*) FROM files"), 0);
         }
     }
 
     // Clearing the override restores normal fingerprinting in the same process.
-    qunsetenv("MUZAITEN_CHROMAPRINT_LIB");
+    ::unsetenv("MUZAITEN_CHROMAPRINT_LIB");
     const auto restoredFp = features::fingerprintFromInt16Pcm(pcm16, kRate);
-    QVERIFY2(restoredFp.has_value(), restoredFp.has_value() ? "" : restoredFp.error().c_str());
-    QCOMPARE(restoredFp->rawFingerprint, int16Fp->rawFingerprint);
+    NT_VERIFY2(restoredFp.has_value(), restoredFp.has_value() ? "" : restoredFp.error().c_str());
+    NT_COMPARE(restoredFp->rawFingerprint, int16Fp->rawFingerprint);
 }
 
-void CoreChromaprintEvidenceTest::acoustIdTagExtractionAndLink()
+    void acoustIdTagExtractionAndLink()
 {
     const auto hasResidualAcoustId = [](const scanner::PreparedFileObservation &prepared) -> bool {
         scanner::FileObservationIds ids;
@@ -440,16 +459,16 @@ void CoreChromaprintEvidenceTest::acoustIdTagExtractionAndLink()
         track.fullMetadataRawSize = encoded.rawSize;
 
         const auto prepared = scanner::prepareFileObservation(scanner::fileTagCaptureFromTrack(track));
-        QVERIFY(prepared.has_value());
+        NT_VERIFY(prepared.has_value());
         const auto *ids = md::member(prepared->recordingFields(), "identifiers");
-        QVERIFY(ids != nullptr);
+        NT_VERIFY(ids != nullptr);
         const auto *arr = md::get<md::Value::Array>(ids);
-        QVERIFY(arr != nullptr);
-        QCOMPARE(arr->size(), std::size_t(1));
-        QCOMPARE(QString::fromStdString(std::string(md::asText(arr->front()))),
-                 u"acoustid/track:a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"_s);
+        NT_VERIFY(arr != nullptr);
+        NT_COMPARE(arr->size(), std::size_t(1));
+        NT_COMPARE(std::string(md::asText(arr->front())),
+                 std::string("acoustid/track:a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"));
         // Lossless single canonical frame is covered and omitted from residual tags.
-        QVERIFY(!hasResidualAcoustId(*prepared));
+        NT_VERIFY(!hasResidualAcoustId(*prepared));
     }
 
     {
@@ -474,215 +493,193 @@ void CoreChromaprintEvidenceTest::acoustIdTagExtractionAndLink()
         track.fullMetadataRawSize = encoded.rawSize;
 
         const auto prepared = scanner::prepareFileObservation(scanner::fileTagCaptureFromTrack(track));
-        QVERIFY(prepared.has_value());
+        NT_VERIFY(prepared.has_value());
         const auto *arr = md::get<md::Value::Array>(md::member(prepared->recordingFields(), "identifiers"));
-        QVERIFY(arr != nullptr);
-        QCOMPARE(arr->size(), std::size_t(1));
-        QCOMPARE(QString::fromStdString(std::string(md::asText(arr->front()))),
-                 u"acoustid/track:22222222-3333-4444-8555-666666666666"_s);
+        NT_VERIFY(arr != nullptr);
+        NT_COMPARE(arr->size(), std::size_t(1));
+        NT_COMPARE(std::string(md::asText(arr->front())),
+                 std::string("acoustid/track:22222222-3333-4444-8555-666666666666"));
         // Because invalid values were dropped, the raw frame remains preserved in residual tags.
-        QVERIFY(hasResidualAcoustId(*prepared));
+        NT_VERIFY(hasResidualAcoustId(*prepared));
     }
 
     // End-to-end scan + binding emits accepted identified-by link for acoustid/track:<uuid>.
-    const auto previous = qgetenv("MUZAITEN_STATE_ROOT");
-    const auto previousGen = qgetenv("MUZAITEN_STORE_GENERATION");
-    const QScopeGuard restore([previous, previousGen] {
-        qputenv("MUZAITEN_STATE_ROOT", previous);
-        if (previousGen.isEmpty()) qunsetenv("MUZAITEN_STORE_GENERATION");
-        else qputenv("MUZAITEN_STORE_GENERATION", previousGen);
-    });
-    QTemporaryDir state, media;
-    QVERIFY(state.isValid() && media.isValid());
-    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
-    qunsetenv("MUZAITEN_STORE_GENERATION");
+    nt::TempDir state, media;
+    NT_VERIFY(state.isValid() && media.isValid());
+    const nt::ScopedEnv envRoot("MUZAITEN_STATE_ROOT", state.pathString());
+    auto envGen = nt::ScopedEnv::unset("MUZAITEN_STORE_GENERATION");
 
     const auto generation = domain::GenerationId::mint();
     const auto stores = StoreGeneration::select();
-    QVERIFY(initializePair(stores.profile(), generation));
-    qputenv("MUZAITEN_STORE_GENERATION", QByteArray::fromStdString(generation.text()));
+    NT_VERIFY(initializePair(stores.profile(), generation));
+    ::setenv("MUZAITEN_STORE_GENERATION", generation.text().c_str(), 1);
     const auto pair = domain::HistoryPath::checked(stores.profile(), generation);
-    QVERIFY(pair);
+    NT_VERIFY(pair.has_value());
 
-    const QString root = media.filePath(u"Music"_s);
-    const QString flac = root + u"/acoust.flac"_s;
-    QVERIFY(writeChordFlac(flac, u"Tagged Track"_s, u"Chord Artist"_s, u"Chord LP"_s,
-        u"F0E1D2C3-B4A5-4968-8776-655443322110"_s));
+    const auto root = media.filePath("Music");
+    const auto flac = root / "acoust.flac";
+    NT_VERIFY(writeChordFlac(flac, "Tagged Track", "Chord Artist", "Chord LP",
+        "F0E1D2C3-B4A5-4968-8776-655443322110"));
 
-    RuntimeFixture fixture;
-    QVERIFY(fixture.start({}, 10000, &generation));
-    QVERIFY(fixture.core().database()->saveScanRoot(makeScanRoot(root)));
-    QVERIFY(awaitScan(fixture, root));
+    nt::RuntimeFixture fixture;
+    NT_VERIFY(fixture.start({}, 10000, &generation));
+    NT_VERIFY(fixture.core().database()->saveScanRoot(makeScanRoot(root)));
+    NT_VERIFY(awaitScan(fixture, root));
 
     const auto store = domain::CoreStore::open(pair->corePath());
-    QVERIFY(store);
+    NT_VERIFY(store.has_value());
     const auto lookup = store->identifierLookup("acoustid/track:f0e1d2c3-b4a5-4968-8776-655443322110");
-    QVERIFY(lookup);
-    QCOMPARE(lookup->state, domain::IdentifierLookupState::Unique);
-    QCOMPARE(lookup->matches.size(), std::size_t(1));
-    QVERIFY(fixture.shutdown());
+    NT_VERIFY(lookup.has_value());
+    NT_COMPARE(lookup->state, domain::IdentifierLookupState::Unique);
+    NT_COMPARE(lookup->matches.size(), std::size_t(1));
+    NT_VERIFY(fixture.shutdown());
 }
 
-void CoreChromaprintEvidenceTest::admitChromaprintIdempotentStaleAndFeaturesImport()
+    void admitChromaprintIdempotentStaleAndFeaturesImport()
 {
-    const auto previous = qgetenv("MUZAITEN_STATE_ROOT");
-    const auto previousGen = qgetenv("MUZAITEN_STORE_GENERATION");
-    const QScopeGuard restore([previous, previousGen] {
-        qputenv("MUZAITEN_STATE_ROOT", previous);
-        if (previousGen.isEmpty()) qunsetenv("MUZAITEN_STORE_GENERATION");
-        else qputenv("MUZAITEN_STORE_GENERATION", previousGen);
-    });
-    QTemporaryDir state, media;
-    QVERIFY(state.isValid() && media.isValid());
-    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
-    qunsetenv("MUZAITEN_STORE_GENERATION");
+    nt::TempDir state, media;
+    NT_VERIFY(state.isValid() && media.isValid());
+    const nt::ScopedEnv envRoot("MUZAITEN_STATE_ROOT", state.pathString());
+    auto envGen = nt::ScopedEnv::unset("MUZAITEN_STORE_GENERATION");
 
     const auto generation = domain::GenerationId::mint();
     const auto stores = StoreGeneration::select();
-    QVERIFY(initializePair(stores.profile(), generation));
-    qputenv("MUZAITEN_STORE_GENERATION", QByteArray::fromStdString(generation.text()));
-    const QString coreDb = coreDbFile(stores.profile(), generation);
+    NT_VERIFY(initializePair(stores.profile(), generation));
+    ::setenv("MUZAITEN_STORE_GENERATION", generation.text().c_str(), 1);
+    const std::string coreDb = coreDbFile(stores.profile(), generation);
 
-    const QString root = media.filePath(u"Music"_s);
-    const QString flac = root + u"/chord.flac"_s;
-    QVERIFY(writeChordFlac(flac, u"Chord Song"_s, u"Chord Artist"_s, u"Chord Album"_s));
+    const auto root = media.filePath("Music");
+    const auto flac = root / "chord.flac";
+    NT_VERIFY(writeChordFlac(flac, "Chord Song", "Chord Artist", "Chord Album"));
 
-    const QByteArray digestBefore = fileSha256(flac);
-    const auto witnessBefore = scanPathWitness(QFile::encodeName(flac).toStdString());
-    QVERIFY(witnessBefore.has_value());
+    const std::string digestBefore = fileSha256(flac);
+    const auto witnessBefore = scanPathWitness(flac.string());
+    NT_VERIFY(witnessBefore.has_value());
 
     // Decode and verify raw chromaprint + AcoustID base64 encoding + self-alignment.
-    const auto decoded = features::decodeAndFingerprintFile(QFile::encodeName(flac).toStdString(), 8000);
-    QVERIFY2(decoded.has_value(), decoded.has_value() ? "" : decoded.error().c_str());
-    QCOMPARE(decoded->algorithm, features::kChromaprintAlgorithm);
-    QCOMPARE(decoded->durationMs, std::uint64_t(8000));
-    QVERIFY(decoded->rawFingerprint.size() >= 16);
-    QCOMPARE(decoded->rawFingerprint.size() % 4, std::size_t(0));
-    QVERIFY(!decoded->fromFeaturesStore);
+    const auto decoded = features::decodeAndFingerprintFile(flac.string(), 8000);
+    NT_VERIFY2(decoded.has_value(), decoded.has_value() ? "" : decoded.error().c_str());
+    NT_COMPARE(decoded->algorithm, features::kChromaprintAlgorithm);
+    NT_COMPARE(decoded->durationMs, std::uint64_t(8000));
+    NT_VERIFY(decoded->rawFingerprint.size() >= 16);
+    NT_COMPARE(decoded->rawFingerprint.size() % 4, std::size_t(0));
+    NT_VERIFY(!decoded->fromFeaturesStore);
 
     const auto encodedAcoust = features::encodeForAcoustId(decoded->rawFingerprint, decoded->algorithm);
-    QVERIFY2(encodedAcoust.has_value(), encodedAcoust.has_value() ? "" : encodedAcoust.error().c_str());
-    QVERIFY(!encodedAcoust->empty());
+    NT_VERIFY2(encodedAcoust.has_value(), encodedAcoust.has_value() ? "" : encodedAcoust.error().c_str());
+    NT_VERIFY(!encodedAcoust->empty());
 
     const auto frames = features::unpackRawFingerprint(decoded->rawFingerprint);
     const auto selfAlign = features::alignFingerprints(frames, frames);
-    QCOMPARE(selfAlign.score, std::uint32_t(10000));
-    QCOMPARE(selfAlign.offsetMs, std::int64_t(0));
-    QVERIFY(selfAlign.overlapMs > 2000);
+    NT_COMPARE(selfAlign.score, std::uint32_t(10000));
+    NT_COMPARE(selfAlign.offsetMs, std::int64_t(0));
+    NT_VERIFY(selfAlign.overlapMs > 2000);
 
     // Fast-import from features.sqlite matches (path, mtime, size) and rejects mismatches.
-    const QString featuresDb = state.filePath(u"synthetic-features.sqlite"_s);
-    QVERIFY(createSyntheticFeaturesDb(featuresDb, flac,
+    const std::string featuresDb = state.filePathString("synthetic-features.sqlite");
+    const std::string flacNative = flac.string();
+    NT_VERIFY(createSyntheticFeaturesDb(featuresDb, flacNative,
         witnessBefore->signature.mtimeSeconds, witnessBefore->signature.size, 8000, decoded->rawFingerprint));
-    const std::string featuresDbNative = QFile::encodeName(featuresDb).toStdString();
-    const std::string flacNative = QFile::encodeName(flac).toStdString();
     const auto imported = features::readFromFeaturesStore(
-        featuresDbNative, flacNative, witnessBefore->signature.mtimeSeconds, witnessBefore->signature.size);
-    QVERIFY(imported.has_value());
-    QVERIFY(imported->fromFeaturesStore);
-    QCOMPARE(imported->rawFingerprint, decoded->rawFingerprint);
-    QVERIFY(!features::readFromFeaturesStore(
-        featuresDbNative, flacNative, witnessBefore->signature.mtimeSeconds + 1, witnessBefore->signature.size).has_value());
-    QVERIFY(!features::readFromFeaturesStore(
-        featuresDbNative, flacNative, witnessBefore->signature.mtimeSeconds, witnessBefore->signature.size + 1).has_value());
+        featuresDb, flacNative, witnessBefore->signature.mtimeSeconds, witnessBefore->signature.size);
+    NT_VERIFY(imported.has_value());
+    NT_VERIFY(imported->fromFeaturesStore);
+    NT_COMPARE(imported->rawFingerprint, decoded->rawFingerprint);
+    NT_VERIFY(!features::readFromFeaturesStore(
+        featuresDb, flacNative, witnessBefore->signature.mtimeSeconds + 1, witnessBefore->signature.size).has_value());
+    NT_VERIFY(!features::readFromFeaturesStore(
+        featuresDb, flacNative, witnessBefore->signature.mtimeSeconds, witnessBefore->signature.size + 1).has_value());
 
-    RuntimeFixture fixture;
-    QVERIFY(fixture.start({}, 10000, &generation));
-    QVERIFY(fixture.core().database()->saveScanRoot(makeScanRoot(root)));
-    QVERIFY(awaitScan(fixture, root));
+    nt::RuntimeFixture fixture;
+    NT_VERIFY(fixture.start({}, 10000, &generation));
+    NT_VERIFY(fixture.core().database()->saveScanRoot(makeScanRoot(root)));
+    NT_VERIFY(awaitScan(fixture, root));
 
-    const QString fileId = sqlText(coreDb,
+    const std::string fileId = sqlText(coreDb,
         "SELECT i.public_id FROM ops_file_placement p JOIN identity i ON i.rid=p.file_rid WHERE p.present=1");
-    QVERIFY(fileId.startsWith(u"file_"_s));
+    NT_VERIFY(fileId.starts_with("file_"));
 
     // Admit chromaprint/1 evidence.
     domain::AdmitFileChromaprint admitCmd;
-    admitCmd.file = fileId.toStdString();
+    admitCmd.file = fileId;
     admitCmd.witness = *witnessBefore;
     admitCmd.algorithm = decoded->algorithm;
     admitCmd.durationMs = decoded->durationMs;
     admitCmd.fingerprint = decoded->rawFingerprint;
-    admitCmd.at = QDateTime::currentMSecsSinceEpoch();
+    admitCmd.at = nowEpochMs();
 
     const auto first = submitCoreCommand(fixture,
         domain::CoreCommand{md::TypeId::mint("cmd").format(), admitCmd, std::nullopt});
-    QVERIFY2(first.has_value(), first.has_value() ? "" : first.error().detail.c_str());
-    QVERIFY(first->changed);
-    QVERIFY(first->evidenceId.has_value());
+    NT_VERIFY2(first.has_value(), first.has_value() ? "" : first.error().detail.c_str());
+    NT_VERIFY(first->changed);
+    NT_VERIFY(first->evidenceId.has_value());
     const std::string evidenceId = *first->evidenceId;
-    QCOMPARE(sqlInt(coreDb, "SELECT count(*) FROM evidence WHERE kind='chromaprint/1'"), 1);
+    NT_COMPARE(sqlInt(coreDb, "SELECT count(*) FROM evidence WHERE kind='chromaprint/1'"), 1);
 
     // Identical re-admission under a fresh command ID is idempotent.
     const auto second = submitCoreCommand(fixture,
         domain::CoreCommand{md::TypeId::mint("cmd").format(), admitCmd, std::nullopt});
-    QVERIFY2(second.has_value(), second.has_value() ? "" : second.error().detail.c_str());
-    QVERIFY(!second->changed);
-    QCOMPARE(second->evidenceId, std::optional<std::string>(evidenceId));
-    QCOMPARE(sqlInt(coreDb, "SELECT count(*) FROM evidence WHERE kind='chromaprint/1'"), 1);
+    NT_VERIFY2(second.has_value(), second.has_value() ? "" : second.error().detail.c_str());
+    NT_VERIFY(!second->changed);
+    NT_COMPARE(second->evidenceId, std::optional<std::string>(evidenceId));
+    NT_COMPARE(sqlInt(coreDb, "SELECT count(*) FROM evidence WHERE kind='chromaprint/1'"), 1);
 
     // Stale witness is rejected.
     auto staleCmd = admitCmd;
     staleCmd.witness.signature.size += 1;
     const auto stale = submitCoreCommand(fixture,
         domain::CoreCommand{md::TypeId::mint("cmd").format(), std::move(staleCmd), std::nullopt});
-    QVERIFY(!stale.has_value());
-    QCOMPARE(stale.error().code, domain::CoreErrorCode::StaleRevision);
+    NT_VERIFY(!stale.has_value());
+    NT_COMPARE(stale.error().code, domain::CoreErrorCode::StaleRevision);
 
     // Audio file bytes and mtime remain completely untouched.
-    QCOMPARE(fileSha256(flac), digestBefore);
-    QCOMPARE(scanPathWitness(QFile::encodeName(flac).toStdString()), witnessBefore);
+    NT_COMPARE(fileSha256(flac), digestBefore);
+    NT_COMPARE(scanPathWitness(flacNative), witnessBefore);
 
-    QVERIFY(fixture.shutdown());
+    NT_VERIFY(fixture.shutdown());
 }
 
-void CoreChromaprintEvidenceTest::cliIdentityFingerprintAndMdmConformExport()
+    void cliIdentityFingerprintAndMdmConformExport()
 {
-    const QString ctlBin = QString::fromLocal8Bit(qgetenv("MUZAITEN_BINARY"));
-    const QString conformBin = QString::fromLocal8Bit(qgetenv("MDM_CONFORM_BINARY"));
-    QVERIFY2(!ctlBin.isEmpty() && QFileInfo::exists(ctlBin), "MUZAITEN_BINARY must point to muzaiten");
-    QVERIFY2(!conformBin.isEmpty() && QFileInfo::exists(conformBin), "MDM_CONFORM_BINARY must point to mdm-conform");
+    const std::string ctlBin = getEnvString("MUZAITEN_BINARY");
+    const std::string conformBin = getEnvString("MDM_CONFORM_BINARY");
+    NT_VERIFY2(!ctlBin.empty() && nt::fileExists(ctlBin), "MUZAITEN_BINARY must point to muzaiten");
+    NT_VERIFY2(!conformBin.empty() && nt::fileExists(conformBin), "MDM_CONFORM_BINARY must point to mdm-conform");
 
-    const auto previous = qgetenv("MUZAITEN_STATE_ROOT");
-    const auto previousGen = qgetenv("MUZAITEN_STORE_GENERATION");
-    const QScopeGuard restore([previous, previousGen] {
-        qputenv("MUZAITEN_STATE_ROOT", previous);
-        if (previousGen.isEmpty()) qunsetenv("MUZAITEN_STORE_GENERATION");
-        else qputenv("MUZAITEN_STORE_GENERATION", previousGen);
-    });
-    QTemporaryDir state, media;
-    QVERIFY(state.isValid() && media.isValid());
-    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
-    qunsetenv("MUZAITEN_STORE_GENERATION");
+    nt::TempDir state, media;
+    NT_VERIFY(state.isValid() && media.isValid());
+    const nt::ScopedEnv envRoot("MUZAITEN_STATE_ROOT", state.pathString());
+    auto envGen = nt::ScopedEnv::unset("MUZAITEN_STORE_GENERATION");
 
     const auto generation = domain::GenerationId::mint();
     const auto stores = StoreGeneration::select();
-    QVERIFY(initializePair(stores.profile(), generation));
-    qputenv("MUZAITEN_STORE_GENERATION", QByteArray::fromStdString(generation.text()));
-    const QString coreDb = coreDbFile(stores.profile(), generation);
+    NT_VERIFY(initializePair(stores.profile(), generation));
+    ::setenv("MUZAITEN_STORE_GENERATION", generation.text().c_str(), 1);
+    const std::string coreDb = coreDbFile(stores.profile(), generation);
 
-    const QString root = media.filePath(u"Music"_s);
-    const QString flac = root + u"/exportable.flac"_s;
-    QVERIFY(writeChordFlac(flac, u"Exportable Chord"_s, u"Export Artist"_s, u"Export Album"_s,
-        u"11223344-5566-4778-899a-aabbccddeeff"_s));
+    const auto root = media.filePath("Music");
+    const auto flac = root / "exportable.flac";
+    NT_VERIFY(writeChordFlac(flac, "Exportable Chord", "Export Artist", "Export Album",
+        "11223344-5566-4778-899a-aabbccddeeff"));
 
-    QString playlistId;
+    std::string playlistId;
     {
-        RuntimeFixture fixture;
-        QVERIFY(fixture.start({}, 10000, &generation));
-        QVERIFY(fixture.core().database()->saveScanRoot(makeScanRoot(root)));
-        QVERIFY(awaitScan(fixture, root));
+        nt::RuntimeFixture fixture;
+        NT_VERIFY(fixture.start({}, 10000, &generation));
+        NT_VERIFY(fixture.core().database()->saveScanRoot(makeScanRoot(root)));
+        NT_VERIFY(awaitScan(fixture, root));
 
-        const QString recordingId = sqlText(coreDb, "SELECT recording FROM ops_file_capture");
-        const QString fileId = sqlText(coreDb,
+        const std::string recordingId = sqlText(coreDb, "SELECT recording FROM ops_file_capture");
+        const std::string fileId = sqlText(coreDb,
             "SELECT i.public_id FROM ops_file_placement p JOIN identity i ON i.rid=p.file_rid WHERE p.present=1");
-        QVERIFY(recordingId.startsWith(u"recording_"_s));
-        QVERIFY(fileId.startsWith(u"file_"_s));
+        NT_VERIFY(recordingId.starts_with("recording_"));
+        NT_VERIFY(fileId.starts_with("file_"));
 
         // Create a playlist referencing the recording + file so MZT export carries chromaprint/1 & acoustid/track.
         auto occBody = md::object();
         md::setMember(occBody, "status", md::stringValue("resolved"));
-        md::setMember(occBody, "recording", md::stringValue(recordingId.toStdString()));
-        md::setMember(occBody, "bound_to", md::stringValue(fileId.toStdString()));
+        md::setMember(occBody, "recording", md::stringValue(recordingId));
+        md::setMember(occBody, "bound_to", md::stringValue(fileId));
         auto display = md::object();
         md::setMember(display, "title", md::stringValue("Exportable Chord"));
         md::setMember(display, "artist", md::stringValue("Export Artist"));
@@ -693,54 +690,53 @@ void CoreChromaprintEvidenceTest::cliIdentityFingerprintAndMdmConformExport()
         createPl.occurrences.push_back(domain::PlaylistOccurrenceInput{md::encodeRecord(occBody)});
         const auto created = submitCoreCommand(fixture,
             domain::CoreCommand{md::TypeId::mint("cmd").format(), domain::PlaylistCommand{std::move(createPl)}, std::nullopt});
-        QVERIFY2(created.has_value(), created.has_value() ? "" : created.error().detail.c_str());
-        QVERIFY(created->playlistId.has_value());
-        playlistId = QString::fromStdString(*created->playlistId);
+        NT_VERIFY2(created.has_value(), created.has_value() ? "" : created.error().detail.c_str());
+        NT_VERIFY(created->playlistId.has_value());
+        playlistId = *created->playlistId;
 
-        QVERIFY(fixture.shutdown());
+        NT_VERIFY(fixture.shutdown());
     }
 
-    auto runTool = [](const QString &program, const QStringList &args, QByteArray &out, QByteArray &err) -> int {
-        QProcess proc;
-        proc.start(program, args);
-        if (!proc.waitForFinished(30000)) return -1;
-        out = proc.readAllStandardOutput();
-        err = proc.readAllStandardError();
-        return proc.exitStatus() == QProcess::NormalExit ? proc.exitCode() : -1;
+    auto runTool = [](const std::string &program, const std::vector<std::string> &args,
+                      std::string &out, std::string &err) -> int {
+        const auto res = nt::runProcess(program, args, 30000);
+        out = res.stdoutData;
+        err = res.stderrData;
+        return (res.error.empty() && !res.timedOut && res.termSignal == 0) ? res.exitCode : -1;
     };
 
     // First CLI run decodes & admits chromaprint/1.
-    QByteArray out, err;
-    const int rc1 = runTool(ctlBin, {u"--json"_s, u"identity"_s, u"fingerprint"_s, u"--all"_s}, out, err);
-    QVERIFY2(rc1 == 0, QByteArray("rc=" + QByteArray::number(rc1) + " out=" + out + " err=" + err).constData());
-    const QJsonObject firstJson = QJsonDocument::fromJson(out).object();
-    QVERIFY2(firstJson.value(u"ok"_s).toBool(), out.constData());
-    QCOMPARE(firstJson.value(u"admitted"_s).toInt(), 1);
-    QCOMPARE(firstJson.value(u"decoded"_s).toInt(), 1);
-    QCOMPARE(firstJson.value(u"skipped"_s).toInt(), 0);
+    std::string out, err;
+    const int rc1 = runTool(ctlBin, {"--json", "identity", "fingerprint", "--all"}, out, err);
+    NT_VERIFY2(rc1 == 0, ("rc=" + std::to_string(rc1) + " out=" + out + " err=" + err).c_str());
+    const auto firstJson = muzaiten::native::parseJsonObject(out).value_or(Json::object());
+    NT_VERIFY2(muzaiten::native::getBool(firstJson, "ok"), out.c_str());
+    NT_COMPARE(muzaiten::native::getInt(firstJson, "admitted", -1), 1);
+    NT_COMPARE(muzaiten::native::getInt(firstJson, "decoded", -1), 1);
+    NT_COMPARE(muzaiten::native::getInt(firstJson, "skipped", -1), 0);
 
     // Second CLI run skips already-fingerprinted file.
-    const int rc2 = runTool(ctlBin, {u"--json"_s, u"identity"_s, u"fingerprint"_s, u"--all"_s}, out, err);
-    QVERIFY2(rc2 == 0, QByteArray("rc=" + QByteArray::number(rc2) + " out=" + out + " err=" + err).constData());
-    const QJsonObject secondJson = QJsonDocument::fromJson(out).object();
-    QVERIFY(secondJson.value(u"ok"_s).toBool());
-    QCOMPARE(secondJson.value(u"admitted"_s).toInt(), 0);
-    QCOMPARE(secondJson.value(u"skipped"_s).toInt(), 1);
+    const int rc2 = runTool(ctlBin, {"--json", "identity", "fingerprint", "--all"}, out, err);
+    NT_VERIFY2(rc2 == 0, ("rc=" + std::to_string(rc2) + " out=" + out + " err=" + err).c_str());
+    const auto secondJson = muzaiten::native::parseJsonObject(out).value_or(Json::object());
+    NT_VERIFY(muzaiten::native::getBool(secondJson, "ok"));
+    NT_COMPARE(muzaiten::native::getInt(secondJson, "admitted", -1), 0);
+    NT_COMPARE(muzaiten::native::getInt(secondJson, "skipped", -1), 1);
 
     // Export playlist as .mzt and validate with mdm-conform --profile muzaiten.
-    const QString mztPath = state.filePath(u"chromaprint-export.mzt"_s);
-    const int rc3 = runTool(ctlBin, {u"--json"_s, u"export"_s, u"playlist"_s, playlistId, mztPath}, out, err);
-    QVERIFY2(rc3 == 0, QByteArray("rc=" + QByteArray::number(rc3) + " out=" + out + " err=" + err).constData());
-    QVERIFY2(QFileInfo::exists(mztPath), out.constData());
+    const std::string mztPath = state.filePathString("chromaprint-export.mzt");
+    const int rc3 = runTool(ctlBin, {"--json", "export", "playlist", playlistId, mztPath}, out, err);
+    NT_VERIFY2(rc3 == 0, ("rc=" + std::to_string(rc3) + " out=" + out + " err=" + err).c_str());
+    NT_VERIFY2(nt::fileExists(mztPath), out.c_str());
 
-    const int rc4 = runTool(conformBin, {u"--profile"_s, u"muzaiten"_s, mztPath}, out, err);
-    QVERIFY2(rc4 == 0, QByteArray("rc=" + QByteArray::number(rc4) + " out=" + out + " err=" + err).constData());
-    const QJsonObject conformJson = QJsonDocument::fromJson(out).object();
-    QCOMPARE(conformJson.value(u"format"_s).toString(), u"mzt"_s);
-    QCOMPARE(conformJson.value(u"diagnostics"_s).toArray().size(), 0);
+    const int rc4 = runTool(conformBin, {"--profile", "muzaiten", mztPath}, out, err);
+    NT_VERIFY2(rc4 == 0, ("rc=" + std::to_string(rc4) + " out=" + out + " err=" + err).c_str());
+    const auto conformJson = muzaiten::native::parseJsonObject(out).value_or(Json::object());
+    NT_COMPARE(muzaiten::native::getString(conformJson, "format"), std::string("mzt"));
+    NT_COMPARE(muzaiten::native::getArrayOrEmpty(conformJson, "diagnostics").size(), std::size_t{0});
 }
 
-void CoreChromaprintEvidenceTest::artworkPdqListingChromaprintAndCatalogueTable()
+    void artworkPdqListingChromaprintAndCatalogueTable()
 {
     // 1. In-RAM Mahaf-compatible PDQ2 perceptual hash + letterbox bar cropping.
     auto makePatternRgb = [](int w, int h, bool alt) {
@@ -779,21 +775,21 @@ void CoreChromaprintEvidenceTest::artworkPdqListingChromaprintAndCatalogueTable(
         }
     }
     const auto cropped = features::cropArtworkBarsRgb888(224, 128, wideA);
-    QCOMPARE(cropped.x, 48);
-    QCOMPARE(cropped.y, 0);
-    QCOMPARE(cropped.width, 128);
-    QCOMPARE(cropped.height, 128);
+    NT_COMPARE(cropped.x, 48);
+    NT_COMPARE(cropped.y, 0);
+    NT_COMPARE(cropped.width, 128);
+    NT_COMPARE(cropped.height, 128);
     const auto pdqA = features::computeArtworkPdq2Rgb888(128, 128, coverA);
     const auto pdqWideA = features::computeArtworkPdq2Rgb888(224, 128, wideA);
     const auto pdqB = features::computeArtworkPdq2Rgb888(128, 128, coverB);
-    QCOMPARE(features::pdqHammingDistance(pdqA.encoded, pdqWideA.encoded), 0);
-    QVERIFY(pdqA.quality() >= features::kPdqMinimumQuality);
-    QVERIFY(features::pdqAreClose(pdqA.encoded, pdqWideA.encoded));
-    QVERIFY(!features::pdqAreClose(pdqA.encoded, pdqB.encoded));
+    NT_COMPARE(features::pdqHammingDistance(pdqA.encoded, pdqWideA.encoded), 0);
+    NT_VERIFY(pdqA.quality() >= features::kPdqMinimumQuality);
+    NT_VERIFY(features::pdqAreClose(pdqA.encoded, pdqWideA.encoded));
+    NT_VERIFY(!features::pdqAreClose(pdqA.encoded, pdqB.encoded));
 
     // 2. StreamingChromaprint in-RAM accumulator (no disk file needed).
     features::StreamingChromaprint streamer;
-    QVERIFY(streamer.start(44100));
+    NT_VERIFY(streamer.start(44100));
     constexpr int sampleRate = 44100;
     std::vector<std::int16_t> chunk(sampleRate);
     for (int sec = 0; sec < 16; ++sec) {
@@ -807,54 +803,47 @@ void CoreChromaprintEvidenceTest::artworkPdqListingChromaprintAndCatalogueTable(
         streamer.feedMonoInt16(chunk);
     }
     const auto streamFp = streamer.finish(16000);
-    QVERIFY2(streamFp.has_value(), streamFp.has_value() ? "" : streamFp.error().c_str());
-    QVERIFY(!streamFp->rawFingerprint.empty());
-    QCOMPARE(streamFp->rawFingerprint.size() % 4U, 0U);
+    NT_VERIFY2(streamFp.has_value(), streamFp.has_value() ? "" : streamFp.error().c_str());
+    NT_VERIFY(!streamFp->rawFingerprint.empty());
+    NT_COMPARE(streamFp->rawFingerprint.size() % 4U, 0U);
 
     // 3. Domain admission: AdmitArtworkObservation (private-image/1 + depicted-by + similar-cover)
     //    and AdmitListingChromaprint (chromaprint/1 + listing-of + LSH + cross-subject audio-match/1).
-    const auto previous = qgetenv("MUZAITEN_STATE_ROOT");
-    const auto previousGen = qgetenv("MUZAITEN_STORE_GENERATION");
-    const QScopeGuard restore([previous, previousGen] {
-        qputenv("MUZAITEN_STATE_ROOT", previous);
-        if (previousGen.isEmpty()) qunsetenv("MUZAITEN_STORE_GENERATION");
-        else qputenv("MUZAITEN_STORE_GENERATION", previousGen);
-    });
-    QTemporaryDir state, media;
-    QVERIFY(state.isValid() && media.isValid());
-    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
-    qunsetenv("MUZAITEN_STORE_GENERATION");
+    nt::TempDir state, media;
+    NT_VERIFY(state.isValid() && media.isValid());
+    const nt::ScopedEnv envRoot("MUZAITEN_STATE_ROOT", state.pathString());
+    auto envGen = nt::ScopedEnv::unset("MUZAITEN_STORE_GENERATION");
 
     const auto generation = domain::GenerationId::mint();
     const auto stores = StoreGeneration::select();
-    QVERIFY(initializePair(stores.profile(), generation));
-    qputenv("MUZAITEN_STORE_GENERATION", QByteArray::fromStdString(generation.text()));
+    NT_VERIFY(initializePair(stores.profile(), generation));
+    ::setenv("MUZAITEN_STORE_GENERATION", generation.text().c_str(), 1);
     const auto pair = domain::HistoryPath::checked(stores.profile(), generation);
-    QVERIFY(pair);
-    const QString coreDb = coreDbFile(stores.profile(), generation);
+    NT_VERIFY(pair.has_value());
+    const std::string coreDb = coreDbFile(stores.profile(), generation);
 
-    const QString rootPath = media.filePath(u"music"_s);
-    const QString flacPath = rootPath + u"/Artist/Album/01-stream-match.flac"_s;
-    QVERIFY(writeChordFlac(flacPath, u"Stream Match"_s, u"Artist"_s, u"Album"_s));
+    const auto rootPath = media.filePath("music");
+    const auto flacPath = rootPath / "Artist/Album/01-stream-match.flac";
+    NT_VERIFY(writeChordFlac(flacPath, "Stream Match", "Artist", "Album"));
 
-    RuntimeFixture fixture;
-    QVERIFY2(fixture.start({}, 10000, &generation), qPrintable(fixture.startupError()));
-    QVERIFY(fixture.core().database()->saveScanRoot(makeScanRoot(rootPath)));
-    QVERIFY(awaitScan(fixture, rootPath));
+    nt::RuntimeFixture fixture;
+    NT_VERIFY2(fixture.start({}, 10000, &generation), fixture.startupError().c_str());
+    NT_VERIFY(fixture.core().database()->saveScanRoot(makeScanRoot(rootPath)));
+    NT_VERIFY(awaitScan(fixture, rootPath));
 
     const std::string fileId = sqlText(coreDb,
-        "SELECT i.public_id FROM ops_file_placement p JOIN identity i ON i.rid=p.file_rid WHERE p.present=1").toStdString();
-    QVERIFY(!fileId.empty());
+        "SELECT i.public_id FROM ops_file_placement p JOIN identity i ON i.rid=p.file_rid WHERE p.present=1");
+    NT_VERIFY(!fileId.empty());
     const std::string fileRecordingId = sqlText(coreDb,
         "SELECT ri.public_id FROM ops_file_placement p "
         "JOIN link_key k ON k.from_rid=p.file_rid AND k.relation='file-of' AND k.state=3 "
-        "JOIN identity ri ON ri.rid=k.to_rid WHERE p.present=1").toStdString();
-    QVERIFY(!fileRecordingId.empty());
+        "JOIN identity ri ON ri.rid=k.to_rid WHERE p.present=1");
+    NT_VERIFY(!fileRecordingId.empty());
 
-    const auto witness = scanPathWitness(QFile::encodeName(flacPath).toStdString());
-    QVERIFY(witness.has_value());
-    const auto localFp = features::decodeAndFingerprintFile(QFile::encodeName(flacPath).toStdString(), 8000);
-    QVERIFY(localFp.has_value());
+    const auto witness = scanPathWitness(flacPath.string());
+    NT_VERIFY(witness.has_value());
+    const auto localFp = features::decodeAndFingerprintFile(flacPath.string(), 8000);
+    NT_VERIFY(localFp.has_value());
     domain::AdmitFileChromaprint admitLocalFp;
     admitLocalFp.file = fileId;
     admitLocalFp.witness = *witness;
@@ -864,16 +853,16 @@ void CoreChromaprintEvidenceTest::artworkPdqListingChromaprintAndCatalogueTable(
     admitLocalFp.at = 1700000100000LL;
     const auto localFpRes = submitCoreCommand(fixture,
         domain::CoreCommand{md::TypeId::mint("cmd").format(), std::move(admitLocalFp), std::nullopt});
-    QVERIFY2(localFpRes.has_value(), localFpRes.has_value() ? "" : localFpRes.error().detail.c_str());
+    NT_VERIFY2(localFpRes.has_value(), localFpRes.has_value() ? "" : localFpRes.error().detail.c_str());
 
     // Mint an extension recording + listing in Core.
     const std::string extRecId = md::TypeId::mint("recording").format();
     const std::string extListingId = md::TypeId::mint("listing").format();
     {
         auto core = domain::CoreStore::open(pair->corePath());
-        QVERIFY(core.has_value());
+        NT_VERIFY(core.has_value());
         const auto inst = core->installation();
-        QVERIFY(inst.has_value());
+        NT_VERIFY(inst.has_value());
         domain::AdmitCatalogue seed;
         seed.origin = inst->writerOrigin;
         auto recObj = md::object();
@@ -888,12 +877,12 @@ void CoreChromaprintEvidenceTest::artworkPdqListingChromaprintAndCatalogueTable(
         seed.records.push_back({md::RecordKind::Listing, md::encodeRecord(lstObj)});
         const auto seeded = submitCoreCommand(fixture,
             domain::CoreCommand{md::TypeId::mint("cmd").format(), std::move(seed), std::nullopt});
-        QVERIFY2(seeded.has_value(), seeded.has_value() ? "" : seeded.error().detail.c_str());
+        NT_VERIFY2(seeded.has_value(), seeded.has_value() ? "" : seeded.error().detail.c_str());
     }
 
     const auto revision = [&] { return sqlText(coreDb, "SELECT revision FROM ops_catalogue_revision"); };
     const auto beforeArtwork = revision();
-    QVERIFY(!beforeArtwork.isEmpty());
+    NT_VERIFY(!beforeArtwork.empty());
 
     // Admit two perceptually identical artworks (different sha256) and confirm similar-cover link.
     domain::AdmitArtworkObservation art1;
@@ -909,13 +898,13 @@ void CoreChromaprintEvidenceTest::artworkPdqListingChromaprintAndCatalogueTable(
     const std::string art1CmdId = md::TypeId::mint("cmd").format();
     const auto art1Res = submitCoreCommand(fixture,
         domain::CoreCommand{art1CmdId, art1, std::nullopt});
-    QVERIFY2(art1Res.has_value(), art1Res.has_value() ? "" : art1Res.error().detail.c_str());
-    QVERIFY(art1Res->evidenceId.has_value());
+    NT_VERIFY2(art1Res.has_value(), art1Res.has_value() ? "" : art1Res.error().detail.c_str());
+    NT_VERIFY(art1Res->evidenceId.has_value());
     // Receipt replay for AdmitArtworkObservation must return the original evidenceId cleanly.
     const auto art1Replay = submitCoreCommand(fixture,
         domain::CoreCommand{art1CmdId, art1, std::nullopt});
-    QVERIFY2(art1Replay.has_value(), art1Replay.has_value() ? "" : art1Replay.error().detail.c_str());
-    QCOMPARE(art1Replay->evidenceId, art1Res->evidenceId);
+    NT_VERIFY2(art1Replay.has_value(), art1Replay.has_value() ? "" : art1Replay.error().detail.c_str());
+    NT_COMPARE(art1Replay->evidenceId, art1Res->evidenceId);
 
     domain::AdmitArtworkObservation art2 = art1;
     art2.recording = extRecId;
@@ -926,9 +915,9 @@ void CoreChromaprintEvidenceTest::artworkPdqListingChromaprintAndCatalogueTable(
     art2.at = 1700000102000LL;
     const auto art2Res = submitCoreCommand(fixture,
         domain::CoreCommand{md::TypeId::mint("cmd").format(), art2, std::nullopt});
-    QVERIFY2(art2Res.has_value(), art2Res.has_value() ? "" : art2Res.error().detail.c_str());
+    NT_VERIFY2(art2Res.has_value(), art2Res.has_value() ? "" : art2Res.error().detail.c_str());
 
-    QCOMPARE(revision(), beforeArtwork);
+    NT_COMPARE(revision(), beforeArtwork);
 
     // Admit live-playback chromaprint on the extension listing (matching local file audio).
     domain::AdmitListingChromaprint listFp;
@@ -941,15 +930,15 @@ void CoreChromaprintEvidenceTest::artworkPdqListingChromaprintAndCatalogueTable(
     const std::string listFpCmdId = md::TypeId::mint("cmd").format();
     const auto listFpRes = submitCoreCommand(fixture,
         domain::CoreCommand{listFpCmdId, listFp, std::nullopt});
-    QVERIFY2(listFpRes.has_value(), listFpRes.has_value() ? "" : listFpRes.error().detail.c_str());
-    QVERIFY(listFpRes->evidenceId.has_value());
+    NT_VERIFY2(listFpRes.has_value(), listFpRes.has_value() ? "" : listFpRes.error().detail.c_str());
+    NT_VERIFY(listFpRes->evidenceId.has_value());
     // Receipt replay for AdmitListingChromaprint must return the original evidenceId cleanly.
     const auto listFpReplay = submitCoreCommand(fixture,
         domain::CoreCommand{listFpCmdId, listFp, std::nullopt});
-    QVERIFY2(listFpReplay.has_value(), listFpReplay.has_value() ? "" : listFpReplay.error().detail.c_str());
-    QCOMPARE(listFpReplay->evidenceId, listFpRes->evidenceId);
+    NT_VERIFY2(listFpReplay.has_value(), listFpReplay.has_value() ? "" : listFpReplay.error().detail.c_str());
+    NT_COMPARE(listFpReplay->evidenceId, listFpRes->evidenceId);
 
-    QCOMPARE(revision(), beforeArtwork);
+    NT_COMPARE(revision(), beforeArtwork);
 
     // AdmitAcoustIdCandidates accepts an active listing_* subject and rejects unknown/inactive listings.
     {
@@ -960,25 +949,25 @@ void CoreChromaprintEvidenceTest::artworkPdqListingChromaprintAndCatalogueTable(
         listingCand.at = 1700000103500LL;
         const auto listingCandRes = submitCoreCommand(fixture,
             domain::CoreCommand{md::TypeId::mint("cmd").format(), listingCand, std::nullopt});
-        QVERIFY2(listingCandRes.has_value(),
+        NT_VERIFY2(listingCandRes.has_value(),
                  listingCandRes.has_value() ? "" : listingCandRes.error().detail.c_str());
-        QCOMPARE(listingCandRes->revisions.size(), std::size_t{2});
+        NT_COMPARE(listingCandRes->revisions.size(), std::size_t{2});
 
         // Unknown listing_* must be rejected as unheld.
         domain::AdmitAcoustIdCandidates unknownListingCand = listingCand;
         unknownListingCand.file = md::TypeId::mint("listing").format();
         const auto unknownRes = submitCoreCommand(fixture,
             domain::CoreCommand{md::TypeId::mint("cmd").format(), unknownListingCand, std::nullopt});
-        QVERIFY(!unknownRes.has_value());
-        QCOMPARE(unknownRes.error().code, domain::CoreErrorCode::Unheld);
+        NT_VERIFY(!unknownRes.has_value());
+        NT_COMPARE(unknownRes.error().code, domain::CoreErrorCode::Unheld);
 
         // Inactive listing_* (held without an accepted listing-of link) must be rejected as unheld.
         const std::string unlinkedListingId = md::TypeId::mint("listing").format();
         {
             auto core = domain::CoreStore::open(pair->corePath());
-            QVERIFY(core.has_value());
+            NT_VERIFY(core.has_value());
             const auto inst = core->installation();
-            QVERIFY(inst.has_value());
+            NT_VERIFY(inst.has_value());
             domain::AdmitCatalogue seedUnlinked;
             seedUnlinked.origin = inst->writerOrigin;
             auto lstObj = md::object();
@@ -990,26 +979,26 @@ void CoreChromaprintEvidenceTest::artworkPdqListingChromaprintAndCatalogueTable(
             seedUnlinked.records.push_back({md::RecordKind::Listing, md::encodeRecord(lstObj)});
             const auto seeded = submitCoreCommand(fixture,
                 domain::CoreCommand{md::TypeId::mint("cmd").format(), std::move(seedUnlinked), std::nullopt});
-            QVERIFY2(seeded.has_value(), seeded.has_value() ? "" : seeded.error().detail.c_str());
+            NT_VERIFY2(seeded.has_value(), seeded.has_value() ? "" : seeded.error().detail.c_str());
         }
         domain::AdmitAcoustIdCandidates unlinkedCand = listingCand;
         unlinkedCand.file = unlinkedListingId;
         const auto unlinkedRes = submitCoreCommand(fixture,
             domain::CoreCommand{md::TypeId::mint("cmd").format(), unlinkedCand, std::nullopt});
-        QVERIFY(!unlinkedRes.has_value());
-        QCOMPARE(unlinkedRes.error().code, domain::CoreErrorCode::Unheld);
+        NT_VERIFY(!unlinkedRes.has_value());
+        NT_COMPARE(unlinkedRes.error().code, domain::CoreErrorCode::Unheld);
     }
 
     // Verify LSH candidate lookup finds the local file from the listing and AdmitAudioMatch links them.
     {
         auto core = domain::CoreStore::open(pair->corePath());
-        QVERIFY(core.has_value());
+        NT_VERIFY(core.has_value());
         const auto candidates = core->chromaprintLshCandidates(extListingId, 16);
-        QVERIFY(candidates.has_value());
+        NT_VERIFY(candidates.has_value());
         const bool foundLocal = std::ranges::any_of(*candidates, [&](const auto &c) {
             return c.fileId == fileId && c.recordingId == fileRecordingId;
         });
-        QVERIFY(foundLocal);
+        NT_VERIFY(foundLocal);
     }
 
     const auto localFrames = features::unpackRawFingerprint(localFp->rawFingerprint);
@@ -1025,66 +1014,59 @@ void CoreChromaprintEvidenceTest::artworkPdqListingChromaprintAndCatalogueTable(
     matchCmd.at = 1700000104000LL;
     const auto matchRes = submitCoreCommand(fixture,
         domain::CoreCommand{md::TypeId::mint("cmd").format(), matchCmd, std::nullopt});
-    QVERIFY2(matchRes.has_value(), matchRes.has_value() ? "" : matchRes.error().detail.c_str());
-    QVERIFY(matchRes->audioMatch.has_value());
-    QCOMPARE(matchRes->audioMatch->disposition, std::string("auto-accepted"));
+    NT_VERIFY2(matchRes.has_value(), matchRes.has_value() ? "" : matchRes.error().detail.c_str());
+    NT_VERIFY(matchRes->audioMatch.has_value());
+    NT_COMPARE(matchRes->audioMatch->disposition, std::string("auto-accepted"));
 
-    QVERIFY(revision().toLongLong() > beforeArtwork.toLongLong());
+    NT_VERIFY(std::stoll(revision()) > std::stoll(beforeArtwork));
 
     // Verify similar-cover link exists in SQLite.
     {
         sqlite3 *sql = nullptr;
-        QCOMPARE(sqlite3_open_v2(QFile::encodeName(coreDb).constData(), &sql, SQLITE_OPEN_READONLY, nullptr), SQLITE_OK);
+        NT_COMPARE(sqlite3_open_v2(coreDb.c_str(), &sql, SQLITE_OPEN_READONLY, nullptr), SQLITE_OK);
         sqlite3_stmt *st = nullptr;
-        QCOMPARE(sqlite3_prepare_v2(sql, "SELECT count(*) FROM link_key WHERE relation='similar-cover' AND state=3", -1, &st, nullptr), SQLITE_OK);
-        QCOMPARE(sqlite3_step(st), SQLITE_ROW);
-        QCOMPARE(sqlite3_column_int(st, 0), 1);
+        NT_COMPARE(sqlite3_prepare_v2(sql, "SELECT count(*) FROM link_key WHERE relation='similar-cover' AND state=3", -1, &st, nullptr), SQLITE_OK);
+        NT_COMPARE(sqlite3_step(st), SQLITE_ROW);
+        NT_COMPARE(sqlite3_column_int(st, 0), 1);
         sqlite3_finalize(st);
         sqlite3_close(sql);
     }
 
     // 4. Unified CatalogueTrackTable: strictly manual Art width, zero right-edge gap,
-    QVERIFY(fixture.shutdown());
+    NT_VERIFY(fixture.shutdown());
 }
 
-void CoreChromaprintEvidenceTest::draft6ArtworkIndexBatchAndResolution()
+    void draft6ArtworkIndexBatchAndResolution()
 {
-    const auto previous = qgetenv("MUZAITEN_STATE_ROOT");
-    const auto previousGen = qgetenv("MUZAITEN_STORE_GENERATION");
-    const QScopeGuard restore([previous, previousGen] {
-        qputenv("MUZAITEN_STATE_ROOT", previous);
-        if (previousGen.isEmpty()) qunsetenv("MUZAITEN_STORE_GENERATION");
-        else qputenv("MUZAITEN_STORE_GENERATION", previousGen);
-    });
-    QTemporaryDir state, media;
-    QVERIFY(state.isValid() && media.isValid());
-    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
-    qunsetenv("MUZAITEN_STORE_GENERATION");
+    nt::TempDir state, media;
+    NT_VERIFY(state.isValid() && media.isValid());
+    const nt::ScopedEnv envRoot("MUZAITEN_STATE_ROOT", state.pathString());
+    auto envGen = nt::ScopedEnv::unset("MUZAITEN_STORE_GENERATION");
 
     const auto generation = domain::GenerationId::mint();
     const auto stores = StoreGeneration::select();
-    QVERIFY(initializePair(stores.profile(), generation));
-    qputenv("MUZAITEN_STORE_GENERATION", QByteArray::fromStdString(generation.text()));
+    NT_VERIFY(initializePair(stores.profile(), generation));
+    ::setenv("MUZAITEN_STORE_GENERATION", generation.text().c_str(), 1);
     const auto pair = domain::HistoryPath::checked(stores.profile(), generation);
-    QVERIFY(pair);
-    const QString coreDb = coreDbFile(stores.profile(), generation);
+    NT_VERIFY(pair.has_value());
+    const std::string coreDb = coreDbFile(stores.profile(), generation);
 
-    const QString rootPath = media.filePath(u"music"_s);
-    const QString flacPath = rootPath + u"/Artist/Album/01-art-res.flac"_s;
-    QVERIFY(writeChordFlac(flacPath, u"Art Res"_s, u"Artist"_s, u"Album"_s));
+    const auto rootPath = media.filePath("music");
+    const auto flacPath = rootPath / "Artist/Album/01-art-res.flac";
+    NT_VERIFY(writeChordFlac(flacPath, "Art Res", "Artist", "Album"));
 
-    RuntimeFixture fixture;
-    QVERIFY2(fixture.start({}, 10000, &generation), qPrintable(fixture.startupError()));
-    QVERIFY(fixture.core().database()->saveScanRoot(makeScanRoot(rootPath)));
-    QVERIFY(awaitScan(fixture, rootPath));
+    nt::RuntimeFixture fixture;
+    NT_VERIFY2(fixture.start({}, 10000, &generation), fixture.startupError().c_str());
+    NT_VERIFY(fixture.core().database()->saveScanRoot(makeScanRoot(rootPath)));
+    NT_VERIFY(awaitScan(fixture, rootPath));
 
     const std::string fileId = sqlText(coreDb,
-        "SELECT i.public_id FROM ops_file_placement p JOIN identity i ON i.rid=p.file_rid WHERE p.present=1").toStdString();
+        "SELECT i.public_id FROM ops_file_placement p JOIN identity i ON i.rid=p.file_rid WHERE p.present=1");
     const std::string fileRecId = sqlText(coreDb,
         "SELECT ri.public_id FROM ops_file_placement p "
         "JOIN link_key k ON k.from_rid=p.file_rid AND k.relation='file-of' AND k.state=3 "
-        "JOIN identity ri ON ri.rid=k.to_rid WHERE p.present=1").toStdString();
-    QVERIFY(!fileId.empty() && !fileRecId.empty());
+        "JOIN identity ri ON ri.rid=k.to_rid WHERE p.present=1");
+    NT_VERIFY(!fileId.empty() && !fileRecId.empty());
 
     // Seed release A, release B (same-as alias of release A), recording B, public listing, and a multi-observation artwork
     // to test the mark-after-distance fix.
@@ -1130,24 +1112,24 @@ void CoreChromaprintEvidenceTest::draft6ArtworkIndexBatchAndResolution()
     const auto sigA = features::computeArtworkSignaturesRgb888(160, 160, makeCover(160, 160, 0));
     const auto sigB = features::computeArtworkSignaturesRgb888(160, 160, makeCover(160, 160, 1));
     const auto sigC = features::computeArtworkSignaturesRgb888(160, 160, makeCover(160, 160, 2));
-    QVERIFY(sigA.valid() && sigB.valid() && sigC.valid());
-    QVERIFY(features::pdq2AreClose(sigA.pdq2, 160, 160, sigA.pdq2, 160, 160));
-    QVERIFY(!features::pdq2AreClose(sigA.pdq2, 160, 160, sigB.pdq2, 160, 160));
-    QVERIFY(!features::pdq2AreClose(sigA.pdq2, 160, 160, sigC.pdq2, 160, 160));
+    NT_VERIFY(sigA.valid() && sigB.valid() && sigC.valid());
+    NT_VERIFY(features::pdq2AreClose(sigA.pdq2, 160, 160, sigA.pdq2, 160, 160));
+    NT_VERIFY(!features::pdq2AreClose(sigA.pdq2, 160, 160, sigB.pdq2, 160, 160));
+    NT_VERIFY(!features::pdq2AreClose(sigA.pdq2, 160, 160, sigC.pdq2, 160, 160));
 
     // Close variant of sigA (10 flipped bits <= 29) and distant variant (30 disjoint flipped bits > 29 from both sigA and sigAClose).
     auto sigAClose = sigA.pdq2;
     for (int i = 0; i < 10; ++i) sigAClose[static_cast<std::size_t>(i / 8)] ^= static_cast<std::uint8_t>(1U << (i % 8));
     auto sigADistant = sigA.pdq2;
     for (int i = 10; i < 40; ++i) sigADistant[static_cast<std::size_t>(i / 8)] ^= static_cast<std::uint8_t>(1U << (i % 8));
-    QVERIFY(features::pdq2AreClose(sigA.pdq2, 160, 160, sigAClose, 160, 160));
-    QVERIFY(!features::pdq2AreClose(sigA.pdq2, 160, 160, sigADistant, 160, 160));
+    NT_VERIFY(features::pdq2AreClose(sigA.pdq2, 160, 160, sigAClose, 160, 160));
+    NT_VERIFY(!features::pdq2AreClose(sigA.pdq2, 160, 160, sigADistant, 160, 160));
 
     {
         auto core = domain::CoreStore::open(pair->corePath());
-        QVERIFY(core.has_value());
+        NT_VERIFY(core.has_value());
         const auto inst = core->installation();
-        QVERIFY(inst.has_value());
+        NT_VERIFY(inst.has_value());
         domain::AdmitCatalogue seed;
         seed.origin = inst->writerOrigin;
 
@@ -1222,11 +1204,11 @@ void CoreChromaprintEvidenceTest::draft6ArtworkIndexBatchAndResolution()
 
         const auto seeded = submitCoreCommand(fixture,
             domain::CoreCommand{md::TypeId::mint("cmd").format(), std::move(seed), std::nullopt});
-        QVERIFY2(seeded.has_value(), seeded.has_value() ? "" : seeded.error().detail.c_str());
+        NT_VERIFY2(seeded.has_value(), seeded.has_value() ? "" : seeded.error().detail.c_str());
     }
 
     // Confirm ops_artwork_index automatically indexed the 2 seeded observations!
-    QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index"), u"2"_s);
+    NT_COMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index"), std::string("2"));
 
     // Batched AdmitArtworkObservations:
     //  [0] catalogue-image/1 on relAlias (should link depicted-by to relAlias, emit similar-cover to multiArtId via multiEvClose!)
@@ -1306,70 +1288,70 @@ void CoreChromaprintEvidenceTest::draft6ArtworkIndexBatchAndResolution()
 
     const std::string batchCmdId = md::TypeId::mint("cmd").format();
     const auto batchRes = submitCoreCommand(fixture, domain::CoreCommand{batchCmdId, batch, std::nullopt});
-    QVERIFY2(batchRes.has_value(), batchRes.has_value() ? "" : batchRes.error().detail.c_str());
-    QCOMPARE(batchRes->evidenceIds.size(), std::size_t{5});
+    NT_VERIFY2(batchRes.has_value(), batchRes.has_value() ? "" : batchRes.error().detail.c_str());
+    NT_COMPARE(batchRes->evidenceIds.size(), std::size_t{5});
     // obs2 reused obs0's exact sha256 evidenceId (zero duplicate artwork!).
-    QCOMPARE(batchRes->evidenceIds[2], batchRes->evidenceIds[0]);
+    NT_COMPARE(batchRes->evidenceIds[2], batchRes->evidenceIds[0]);
 
     // Receipt replay of batched AdmitArtworkObservations returns identical evidenceIds!
     const auto batchReplay = submitCoreCommand(fixture, domain::CoreCommand{batchCmdId, batch, std::nullopt});
-    QVERIFY2(batchReplay.has_value(), batchReplay.has_value() ? "" : batchReplay.error().detail.c_str());
-    QVERIFY(batchReplay->replayed);
-    QCOMPARE(batchReplay->evidenceIds, batchRes->evidenceIds);
+    NT_VERIFY2(batchReplay.has_value(), batchReplay.has_value() ? "" : batchReplay.error().detail.c_str());
+    NT_VERIFY(batchReplay->replayed);
+    NT_COMPARE(batchReplay->evidenceIds, batchRes->evidenceIds);
 
     // Confirm ops_artwork_index now has 2 seeded + 4 unique batch rows = 6 rows (NOT 7!), and 5 distinct artworks.
-    QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index"), u"6"_s);
-    QCOMPARE(sqlText(coreDb, "SELECT count(DISTINCT artwork_rid) FROM ops_artwork_index"), u"5"_s);
-    QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index WHERE source_kind='catalogue'"), u"1"_s);
-    QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index WHERE source_kind='embedded'"), u"1"_s);
-    QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index WHERE source_kind='sidecar'"), u"1"_s);
-    QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index WHERE source_kind='url'"), u"2"_s);
-    QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index WHERE source_kind='account'"), u"1"_s);
+    NT_COMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index"), std::string("6"));
+    NT_COMPARE(sqlText(coreDb, "SELECT count(DISTINCT artwork_rid) FROM ops_artwork_index"), std::string("5"));
+    NT_COMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index WHERE source_kind='catalogue'"), std::string("1"));
+    NT_COMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index WHERE source_kind='embedded'"), std::string("1"));
+    NT_COMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index WHERE source_kind='sidecar'"), std::string("1"));
+    NT_COMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index WHERE source_kind='url'"), std::string("2"));
+    NT_COMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index WHERE source_kind='account'"), std::string("1"));
 
     // Confirm mark-after-distance fix: obs0's artwork MUST have an accepted pdq-close/2 similar-cover link to multiArtId,
     // and neither obs3 (1600x900) nor obs4 (distance 30) may have any similar-cover links!
-    QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM link_key WHERE relation='similar-cover' AND state=3"), u"1"_s);
+    NT_COMPARE(sqlText(coreDb, "SELECT count(*) FROM link_key WHERE relation='similar-cover' AND state=3"), std::string("1"));
 
     // Test CoreStore::resolveArtworkForSubject (preferRelease true & false, SameAs walking, localFilePaths, similarNeighbors)!
     {
         auto core = domain::CoreStore::open(pair->corePath());
-        QVERIFY(core.has_value());
+        NT_VERIFY(core.has_value());
 
         // Resolve (fileRecId, relA, preferRelease=true):
         // relA is same-as relAlias -> finds obs0 (sha256 0xa1...) FIRST, then fileRecId's obs1 (0xb2...) SECOND!
         const auto resRelFirst = core->resolveArtworkForSubject(fileRecId, relA, true);
-        QVERIFY2(resRelFirst.has_value(), resRelFirst.has_value() ? "" : resRelFirst.error().detail.c_str());
-        QCOMPARE(resRelFirst->direct.size(), std::size_t{2});
-        QCOMPARE(resRelFirst->direct[0].sha256Hex, std::string(64, 'a').replace(0, 64, std::string("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1")));
-        QCOMPARE(resRelFirst->direct[0].placeholderBytes, sigA.placeholder);
-        QCOMPARE(resRelFirst->direct[0].paletteBytes, sigA.palette);
-        QCOMPARE(resRelFirst->direct[1].sha256Hex, std::string("b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"));
-        QCOMPARE(resRelFirst->direct[1].placeholderBytes, sigB.placeholder);
-        QCOMPARE(resRelFirst->direct[1].paletteBytes, sigB.palette);
+        NT_VERIFY2(resRelFirst.has_value(), resRelFirst.has_value() ? "" : resRelFirst.error().detail.c_str());
+        NT_COMPARE(resRelFirst->direct.size(), std::size_t{2});
+        NT_COMPARE(resRelFirst->direct[0].sha256Hex, std::string("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"));
+        NT_COMPARE(resRelFirst->direct[0].placeholderBytes, sigA.placeholder);
+        NT_COMPARE(resRelFirst->direct[0].paletteBytes, sigA.palette);
+        NT_COMPARE(resRelFirst->direct[1].sha256Hex, std::string("b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"));
+        NT_COMPARE(resRelFirst->direct[1].placeholderBytes, sigB.placeholder);
+        NT_COMPARE(resRelFirst->direct[1].paletteBytes, sigB.palette);
         // Active local file path collected from recordingSources(fileRecId)!
-        QCOMPARE(resRelFirst->localFilePaths.size(), std::size_t{1});
-        QCOMPARE(QString::fromStdString(resRelFirst->localFilePaths[0]), flacPath);
+        NT_COMPARE(resRelFirst->localFilePaths.size(), std::size_t{1});
+        NT_COMPARE(resRelFirst->localFilePaths[0], flacPath.string());
         // One-hop accepted similar-cover neighbor multiArtId collected with its sha256/placeholder/palette!
-        QVERIFY(!resRelFirst->similarNeighbors.empty());
-        QCOMPARE(resRelFirst->similarNeighbors[0].artworkId, multiArtId);
-        QVERIFY(!resRelFirst->similarNeighbors[0].placeholderBytes.empty());
-        QVERIFY(!resRelFirst->similarNeighbors[0].paletteBytes.empty());
+        NT_VERIFY(!resRelFirst->similarNeighbors.empty());
+        NT_COMPARE(resRelFirst->similarNeighbors[0].artworkId, multiArtId);
+        NT_VERIFY(!resRelFirst->similarNeighbors[0].placeholderBytes.empty());
+        NT_VERIFY(!resRelFirst->similarNeighbors[0].paletteBytes.empty());
 
         // Resolve with preferRelease=false: fileRecId's obs1 (0xb2...) comes BEFORE relA's obs0 (0xa1...)!
         const auto resRecFirst = core->resolveArtworkForSubject(fileRecId, relA, false);
-        QVERIFY(resRecFirst.has_value());
-        QCOMPARE(resRecFirst->direct.size(), std::size_t{2});
-        QCOMPARE(resRecFirst->direct[0].sha256Hex, std::string("b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"));
-        QCOMPARE(resRecFirst->direct[1].sha256Hex, std::string("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"));
+        NT_VERIFY(resRecFirst.has_value());
+        NT_COMPARE(resRecFirst->direct.size(), std::size_t{2});
+        NT_COMPARE(resRecFirst->direct[0].sha256Hex, std::string("b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"));
+        NT_COMPARE(resRecFirst->direct[1].sha256Hex, std::string("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"));
     }
 
-    QVERIFY(fixture.shutdown());
+    NT_VERIFY(fixture.shutdown());
 
     // Schema v32 -> current migration backfill check: drop v33+ tables, set user_version=32, reopen writable -> repopulated!
     {
         sqlite3 *raw = nullptr;
-        QCOMPARE(sqlite3_open(coreDb.toUtf8().constData(), &raw), SQLITE_OK);
-        QVERIFY(sqlite3_exec(raw,
+        NT_COMPARE(sqlite3_open(coreDb.c_str(), &raw), SQLITE_OK);
+        NT_VERIFY(sqlite3_exec(raw,
             "DROP TABLE IF EXISTS ops_retired_listing_owner;"
             "DROP TABLE IF EXISTS ops_observation_identity_conversion;"
             "DROP TABLE IF EXISTS ops_observation_identity_v29_retired;"
@@ -1377,64 +1359,47 @@ void CoreChromaprintEvidenceTest::draft6ArtworkIndexBatchAndResolution()
         sqlite3_close(raw);
     }
     {
-        RuntimeFixture upgraded;
-        QVERIFY2(upgraded.start({}, 10000, &generation), qPrintable(upgraded.startupError()));
-        QVERIFY(upgraded.shutdown());
+        nt::RuntimeFixture upgraded;
+        NT_VERIFY2(upgraded.start({}, 10000, &generation), upgraded.startupError().c_str());
+        NT_VERIFY(upgraded.shutdown());
     }
-    QCOMPARE(sqlText(coreDb, "PRAGMA user_version"), u"34"_s);
-    QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index"), u"6"_s);
+    NT_COMPARE(sqlText(coreDb, "PRAGMA user_version"), std::string("34"));
+    NT_COMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index"), std::string("6"));
 }
 
-void CoreChromaprintEvidenceTest::artworkDraft5LegacyMigrationAndCheckpointRoundTrip()
+    void artworkDraft5LegacyMigrationAndCheckpointRoundTrip()
 {
-    const auto previous = qgetenv("MUZAITEN_STATE_ROOT");
-    const auto restore = qScopeGuard([&] {
-        if (previous.isNull()) qunsetenv("MUZAITEN_STATE_ROOT");
-        else qputenv("MUZAITEN_STATE_ROOT", previous);
-    });
-
-    QTemporaryDir temp;
-    QVERIFY(temp.isValid());
-    const QString root = temp.filePath(u"profile"_s);
-    QVERIFY(QDir().mkpath(root));
-    ::chmod(QFile::encodeName(root).constData(), 0700);
-    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(root));
+    nt::TempDir temp;
+    NT_VERIFY(temp.isValid());
+    const auto root = temp.filePath("profile");
+    std::error_code ec;
+    NT_VERIFY(std::filesystem::create_directories(root, ec) || std::filesystem::exists(root));
+    ::chmod(root.c_str(), 0700);
+    const nt::ScopedEnv envRoot("MUZAITEN_STATE_ROOT", root.string());
 
     const auto profile = AppPaths::resolveProfile();
     const auto generation = domain::GenerationId::mint();
     const auto pair = domain::HistoryPath::checked(profile, generation);
-    QVERIFY(pair.has_value());
+    NT_VERIFY(pair.has_value());
 
     // 1. Initialize a real paired Core+History store, capture its installation identity, and close it.
     std::string writerOrigin;
     std::string localListener;
     {
         std::optional<domain::CoreResult<void>> opened;
-        QEventLoop loop;
         domain::DomainCoordinator coord(*pair, domain::DomainOpen::InitializePair, [&](domain::CoreResult<void> res) {
             opened = std::move(res);
-            loop.quit();
         });
-        if (!opened.has_value()) {
-            QTimer::singleShot(10000, &loop, &QEventLoop::quit);
-            loop.exec();
-        }
-        QVERIFY(opened.has_value() && opened->has_value());
+        NT_VERIFY(nt::waitFor([&] { return opened.has_value(); }, 10000));
+        NT_VERIFY(opened.has_value() && opened->has_value());
         const auto id = coord.identity();
-        QVERIFY(id.has_value());
+        NT_VERIFY(id.has_value());
         writerOrigin = id->coreOrigin;
         localListener = id->localListener;
 
         bool closed = false;
-        coord.close([&] {
-            closed = true;
-            loop.quit();
-        });
-        if (!closed) {
-            QTimer::singleShot(5000, &loop, &QEventLoop::quit);
-            loop.exec();
-        }
-        QVERIFY(closed);
+        coord.close([&] { closed = true; });
+        NT_VERIFY(nt::waitFor([&] { return closed; }, 5000));
     }
 
     // 2. Downgrade Core to schema v32 and seed Draft 5 legacy artwork records exactly as v32 wrote them:
@@ -1443,7 +1408,7 @@ void CoreChromaprintEvidenceTest::artworkDraft5LegacyMigrationAndCheckpointRound
     //    - catalogue-image/1 ev3 with signatures: {"pdq": <33 bytes>}
     //    - depicted-by link relId -> art1
     //    - similar-cover link art1 -> art2 with rule: "pdq-close/1"
-    const QString coreDb = QString::fromStdString(pair->corePath().filePath());
+    const std::string coreDb = pair->corePath().filePath();
     const std::string relId = md::TypeId::mint("release").format();
     const std::string listingId = md::TypeId::mint("listing").format();
     std::string artA = md::TypeId::mint("artwork").format();
@@ -1467,14 +1432,14 @@ void CoreChromaprintEvidenceTest::artworkDraft5LegacyMigrationAndCheckpointRound
         }
     }
     const auto validSig = features::computeArtworkSignaturesRgb888(64, 64, sampleRgb);
-    QVERIFY(validSig.valid() && !validSig.placeholder.empty());
+    NT_VERIFY(validSig.valid() && !validSig.placeholder.empty());
 
     const md::Bytes legacyPdq(33, std::uint8_t{0x5A});
     {
         sqlite3 *sql = nullptr;
-        QCOMPARE(sqlite3_open(QFile::encodeName(coreDb).constData(), &sql), SQLITE_OK);
-        const QScopeGuard closeSql([&] { sqlite3_close(sql); });
-        QCOMPARE(sqlite3_exec(sql,
+        NT_COMPARE(sqlite3_open(coreDb.c_str(), &sql), SQLITE_OK);
+        const auto closeSql = nt::makeScopeGuard([&] { sqlite3_close(sql); });
+        NT_COMPARE(sqlite3_exec(sql,
             "PRAGMA foreign_keys=ON;"
             "DROP TABLE IF EXISTS ops_retired_listing_owner;"
             "DROP TABLE IF EXISTS ops_observation_identity_conversion;"
@@ -1485,19 +1450,19 @@ void CoreChromaprintEvidenceTest::artworkDraft5LegacyMigrationAndCheckpointRound
         const auto execBind = [&](const char *query, const std::function<void(sqlite3_stmt *)> &bind) -> sqlite3_int64 {
             sqlite3_stmt *st = nullptr;
             if (sqlite3_prepare_v2(sql, query, -1, &st, nullptr) != SQLITE_OK) {
-                qFatal("sqlite3_prepare_v2 failed: %s (%s)", sqlite3_errmsg(sql), query);
+                throw std::runtime_error(std::string("sqlite3_prepare_v2 failed: ") + sqlite3_errmsg(sql) + " (" + query + ")");
             }
-            const QScopeGuard fin([&] { sqlite3_finalize(st); });
+            const auto fin = nt::makeScopeGuard([&] { sqlite3_finalize(st); });
             bind(st);
             if (sqlite3_step(st) != SQLITE_DONE) {
-                qFatal("sqlite3_step failed: %s (%s)", sqlite3_errmsg(sql), query);
+                throw std::runtime_error(std::string("sqlite3_step failed: ") + sqlite3_errmsg(sql) + " (" + query + ")");
             }
             return sqlite3_last_insert_rowid(sql);
         };
         const auto getOrInsertIdentity = [&](const std::string &pubId, const char *reqKind) -> sqlite3_int64 {
             sqlite3_stmt *st = nullptr;
             if (sqlite3_prepare_v2(sql, "SELECT rid FROM identity WHERE public_id=?1", -1, &st, nullptr) != SQLITE_OK) {
-                qFatal("prepare identity failed: %s", sqlite3_errmsg(sql));
+                throw std::runtime_error(std::string("prepare identity failed: ") + sqlite3_errmsg(sql));
             }
             sqlite3_bind_text(st, 1, pubId.c_str(), static_cast<int>(pubId.size()), SQLITE_TRANSIENT);
             sqlite3_int64 rid = 0;
@@ -1667,68 +1632,63 @@ void CoreChromaprintEvidenceTest::artworkDraft5LegacyMigrationAndCheckpointRound
         if (simCites[0].second > simCites[1].second) std::swap(simCites[0], simCites[1]);
         insertAcceptedLink(simLinkId, artARid, artA, "similar-cover", artBRid, artB,
                            "pdq-close/1", simCites);
-        QCOMPARE(sqlite3_exec(sql, "PRAGMA wal_checkpoint(TRUNCATE);", nullptr, nullptr, nullptr), SQLITE_OK);
+        NT_COMPARE(sqlite3_exec(sql, "PRAGMA wal_checkpoint(TRUNCATE);", nullptr, nullptr, nullptr), SQLITE_OK);
 
         // 3. NB6 guard check on the un-upgraded read-only v32 store (while WAL shm is active):
         //    legacy pdq-close/1 similar-cover links must NEVER leak through similarCovers or resolveArtworkForSubject.
         {
             const auto ro = domain::CoreStore::open(pair->corePath());
-            QVERIFY2(ro.has_value(), ro.has_value() ? "" : ro.error().detail.c_str());
+            NT_VERIFY2(ro.has_value(), ro.has_value() ? "" : ro.error().detail.c_str());
             const auto covers = ro->similarCovers(artA);
-            QVERIFY(covers.has_value());
-            QVERIFY(covers->empty());
+            NT_VERIFY(covers.has_value());
+            NT_VERIFY(covers->empty());
             const auto resolved = ro->resolveArtworkForSubject({}, relId, true);
-            QVERIFY(resolved.has_value());
-            QCOMPARE(resolved->direct.size(), std::size_t{1});
-            QVERIFY(resolved->similarNeighbors.empty());
+            NT_VERIFY(resolved.has_value());
+            NT_COMPARE(resolved->direct.size(), std::size_t{1});
+            NT_VERIFY(resolved->similarNeighbors.empty());
         }
     }
 
     // 4. Open paired store writable as v33 -> triggers v32->v33 migration, then publish & verify a real Draft 6 checkpoint!
-    const std::filesystem::path recoveryDir = std::filesystem::path(QFile::encodeName(temp.filePath(u"recovery"_s)).constData());
-    QVERIFY(QDir().mkpath(QString::fromStdString(recoveryDir.string())));
+    const std::filesystem::path recoveryDir = temp.filePath("recovery");
+    NT_VERIFY(std::filesystem::create_directories(recoveryDir, ec) || std::filesystem::exists(recoveryDir));
     ::chmod(recoveryDir.c_str(), 0700);
 
     domain::CheckpointManifest publishedManifest;
     {
         std::optional<domain::CoreResult<void>> opened;
-        QEventLoop loop;
         domain::DomainCoordinator coord(*pair, domain::DomainOpen::ExistingPair, [&](domain::CoreResult<void> res) {
             opened = std::move(res);
-            loop.quit();
         });
-        if (!opened.has_value()) {
-            QTimer::singleShot(10000, &loop, &QEventLoop::quit);
-            loop.exec();
-        }
-        QVERIFY2(opened.has_value() && opened->has_value(),
+        NT_VERIFY(nt::waitFor([&] { return opened.has_value(); }, 10000));
+        NT_VERIFY2(opened.has_value() && opened->has_value(),
                  opened.has_value() && !opened->has_value() ? opened->error().detail.c_str() : "open timed out");
 
         // Verify current schema & migrated records.
-        QCOMPARE(sqlText(coreDb, "PRAGMA user_version"), u"34"_s);
-        QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index"), u"3"_s);
-        QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index WHERE pdq2 IS NOT NULL"), u"0"_s);
-        QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index WHERE placeholder IS NOT NULL"), u"1"_s);
-        QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM link_key WHERE relation='similar-cover'"), u"0"_s);
-        QCOMPARE(sqlText(coreDb, "SELECT count(*) FROM record r JOIN identity i ON i.rid=r.rid WHERE i.public_id='"
-                                 + QByteArray::fromStdString(simLinkId) + "'"), u"0"_s);
+        NT_COMPARE(sqlText(coreDb, "PRAGMA user_version"), std::string("34"));
+        NT_COMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index"), std::string("3"));
+        NT_COMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index WHERE pdq2 IS NOT NULL"), std::string("0"));
+        NT_COMPARE(sqlText(coreDb, "SELECT count(*) FROM ops_artwork_index WHERE placeholder IS NOT NULL"), std::string("1"));
+        NT_COMPARE(sqlText(coreDb, "SELECT count(*) FROM link_key WHERE relation='similar-cover'"), std::string("0"));
+        NT_COMPARE(sqlText(coreDb, "SELECT count(*) FROM record r JOIN identity i ON i.rid=r.rid WHERE i.public_id='"
+                                 + simLinkId + "'"), std::string("0"));
 
         // Inspect decoded CBOR bodies of ev1, ev2, ev3: "pdq" must be gone and NEVER relabeled to "pdq/2".
         const auto readEvidenceBody = [&](const std::string &evId) -> md::Value {
             sqlite3 *sql = nullptr;
-            if (sqlite3_open_v2(QFile::encodeName(coreDb).constData(), &sql, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
-                qFatal("sqlite3_open_v2 failed");
+            if (sqlite3_open_v2(coreDb.c_str(), &sql, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+                throw std::runtime_error("sqlite3_open_v2 failed");
             }
-            const QScopeGuard closeSql([&] { sqlite3_close(sql); });
+            const auto closeSql = nt::makeScopeGuard([&] { sqlite3_close(sql); });
             sqlite3_stmt *st = nullptr;
             if (sqlite3_prepare_v2(sql, "SELECT r.body FROM record r JOIN identity i ON i.rid=r.rid WHERE i.public_id=?1",
                                    -1, &st, nullptr) != SQLITE_OK) {
-                qFatal("prepare readEvidenceBody failed: %s", sqlite3_errmsg(sql));
+                throw std::runtime_error(std::string("prepare readEvidenceBody failed: ") + sqlite3_errmsg(sql));
             }
-            const QScopeGuard fin([&] { sqlite3_finalize(st); });
+            const auto fin = nt::makeScopeGuard([&] { sqlite3_finalize(st); });
             sqlite3_bind_text(st, 1, evId.c_str(), static_cast<int>(evId.size()), SQLITE_TRANSIENT);
             if (sqlite3_step(st) != SQLITE_ROW) {
-                qFatal("evidence row not found: %s", evId.c_str());
+                throw std::runtime_error("evidence row not found: " + evId);
             }
             const auto *ptr = static_cast<const std::uint8_t *>(sqlite3_column_blob(st, 0));
             const int len = sqlite3_column_bytes(st, 0);
@@ -1736,17 +1696,17 @@ void CoreChromaprintEvidenceTest::artworkDraft5LegacyMigrationAndCheckpointRound
         };
 
         const auto body1 = readEvidenceBody(ev1Id);
-        QVERIFY(md::member(md::member(body1, "value"), "signatures") == nullptr);
+        NT_VERIFY(md::member(md::member(body1, "value"), "signatures") == nullptr);
 
         const auto body2 = readEvidenceBody(ev2Id);
         const auto *sigs2 = md::member(md::member(body2, "value"), "signatures");
-        QVERIFY(sigs2 != nullptr);
-        QVERIFY(md::member(*sigs2, "pdq") == nullptr);
-        QVERIFY(md::member(*sigs2, "pdq/2") == nullptr);
-        QVERIFY(md::member(*sigs2, "placeholder/1") != nullptr);
+        NT_VERIFY(sigs2 != nullptr);
+        NT_VERIFY(md::member(*sigs2, "pdq") == nullptr);
+        NT_VERIFY(md::member(*sigs2, "pdq/2") == nullptr);
+        NT_VERIFY(md::member(*sigs2, "placeholder/1") != nullptr);
 
         const auto body3 = readEvidenceBody(ev3Id);
-        QVERIFY(md::member(md::member(body3, "value"), "signatures") == nullptr);
+        NT_VERIFY(md::member(md::member(body3, "value"), "signatures") == nullptr);
 
         // Publish a real Draft 6 checkpoint (runs full DocumentReader + Draft 6 verification!).
         std::optional<domain::CoreResult<domain::CheckpointOutcome>> ckptRes;
@@ -1754,36 +1714,25 @@ void CoreChromaprintEvidenceTest::artworkDraft5LegacyMigrationAndCheckpointRound
             coord, coord.aliveToken(), recoveryDir, domain::CheckpointMode::Advance,
             [&](domain::CoreResult<domain::CheckpointOutcome> res) {
                 ckptRes = std::move(res);
-                loop.quit();
             });
-        QVERIFY2(req.has_value(), req.has_value() ? "" : req.error().detail.c_str());
-        if (!ckptRes.has_value()) {
-            QTimer::singleShot(15000, &loop, &QEventLoop::quit);
-            loop.exec();
-        }
-        QVERIFY2(ckptRes.has_value() && ckptRes->has_value(),
+        NT_VERIFY2(req.has_value(), req.has_value() ? "" : req.error().detail.c_str());
+        NT_VERIFY(nt::waitFor([&] { return ckptRes.has_value(); }, 15000));
+        NT_VERIFY2(ckptRes.has_value() && ckptRes->has_value(),
                  ckptRes.has_value() && !ckptRes->has_value() ? ckptRes->error().detail.c_str() : "checkpoint timed out");
-        QVERIFY(ckptRes.value()->published);
+        NT_VERIFY(ckptRes.value()->published);
         publishedManifest = ckptRes.value()->manifest;
-        QVERIFY(!publishedManifest.segments.empty());
+        NT_VERIFY(!publishedManifest.segments.empty());
 
         bool closed = false;
-        coord.close([&] {
-            closed = true;
-            loop.quit();
-        });
-        if (!closed) {
-            QTimer::singleShot(5000, &loop, &QEventLoop::quit);
-            loop.exec();
-        }
-        QVERIFY(closed);
+        coord.close([&] { closed = true; });
+        NT_VERIFY(nt::waitFor([&] { return closed; }, 5000));
     }
 
     // 5. Verify checkpoint chain standalone and restore into a brand-new fresh store!
     const auto verified = domain::verifyCheckpoint(recoveryDir, publishedManifest.lineage);
-    QVERIFY2(verified.has_value(), verified.has_value() ? "" : verified.error().detail.c_str());
+    NT_VERIFY2(verified.has_value(), verified.has_value() ? "" : verified.error().detail.c_str());
 
-    const std::filesystem::path restoreDest = std::filesystem::path(QFile::encodeName(temp.filePath(u"restored"_s)).constData());
+    const std::filesystem::path restoreDest = temp.filePath("restored");
 
     domain::RestoreCheckpoint restoreCmd;
     restoreCmd.source = recoveryDir;
@@ -1794,11 +1743,11 @@ void CoreChromaprintEvidenceTest::artworkDraft5LegacyMigrationAndCheckpointRound
     restoreCmd.listener = localListener;
 
     const auto restored = domain::restoreCheckpoint(restoreCmd);
-    QVERIFY2(restored.has_value(), restored.has_value() ? "" : restored.error().detail.c_str());
+    NT_VERIFY2(restored.has_value(), restored.has_value() ? "" : restored.error().detail.c_str());
 
     // Open the restored Core store and confirm migrated artworks survived intact without legacy links.
     const auto restoredGen = domain::GenerationId::parse(restored->installed.installation);
-    QVERIFY(restoredGen.has_value());
+    NT_VERIFY(restoredGen.has_value());
     AppPaths::Profile restoredProfile;
     restoredProfile.root = restoreDest.string();
     restoredProfile.data = (restoreDest / "data").string();
@@ -1806,45 +1755,33 @@ void CoreChromaprintEvidenceTest::artworkDraft5LegacyMigrationAndCheckpointRound
     restoredProfile.cache = (restoreDest / "cache").string();
     restoredProfile.config = (restoreDest / "config").string();
     const auto restoredPair = domain::HistoryPath::checked(restoredProfile, *restoredGen);
-    QVERIFY(restoredPair.has_value());
+    NT_VERIFY(restoredPair.has_value());
 
     {
         std::optional<domain::CoreResult<void>> openedRestored;
-        QEventLoop loop;
         domain::DomainCoordinator restoredCoord(*restoredPair, domain::DomainOpen::ExistingPair,
                                                 [&](domain::CoreResult<void> res) {
                                                     openedRestored = std::move(res);
-                                                    loop.quit();
                                                 });
-        if (!openedRestored.has_value()) {
-            QTimer::singleShot(10000, &loop, &QEventLoop::quit);
-            loop.exec();
-        }
-        QVERIFY2(openedRestored.has_value() && openedRestored->has_value(),
+        NT_VERIFY(nt::waitFor([&] { return openedRestored.has_value(); }, 10000));
+        NT_VERIFY2(openedRestored.has_value() && openedRestored->has_value(),
                  openedRestored.has_value() && !openedRestored->has_value()
                      ? openedRestored->error().detail.c_str()
                      : "restored open timed out");
 
         const auto restoredCore = domain::CoreStore::open(restoredPair->corePath());
-        QVERIFY2(restoredCore.has_value(), restoredCore.has_value() ? "" : restoredCore.error().detail.c_str());
+        NT_VERIFY2(restoredCore.has_value(), restoredCore.has_value() ? "" : restoredCore.error().detail.c_str());
         const auto restoredArt = restoredCore->resolveArtworkForSubject({}, relId, true);
-        QVERIFY(restoredArt.has_value());
-        QCOMPARE(restoredArt->direct.size(), std::size_t{1});
-        QCOMPARE(restoredArt->direct[0].artworkId, artA);
-        QVERIFY(restoredArt->similarNeighbors.empty());
+        NT_VERIFY(restoredArt.has_value());
+        NT_COMPARE(restoredArt->direct.size(), std::size_t{1});
+        NT_COMPARE(restoredArt->direct[0].artworkId, artA);
+        NT_VERIFY(restoredArt->similarNeighbors.empty());
 
         bool closed = false;
-        restoredCoord.close([&] {
-            closed = true;
-            loop.quit();
-        });
-        if (!closed) {
-            QTimer::singleShot(5000, &loop, &QEventLoop::quit);
-            loop.exec();
-        }
-        QVERIFY(closed);
+        restoredCoord.close([&] { closed = true; });
+        NT_VERIFY(nt::waitFor([&] { return closed; }, 5000));
     }
 }
 
-QTEST_MAIN(CoreChromaprintEvidenceTest)
-#include "test_core_chromaprint_evidence.moc"
+};
+NT_MAIN(CoreChromaprintEvidenceTest)

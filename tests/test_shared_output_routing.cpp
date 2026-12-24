@@ -1,20 +1,20 @@
-#include "PrivateAudioGraph.h"
-
-#include <QDataStream>
-#include <QProcess>
-#include <QStandardPaths>
-#include <QElapsedTimer>
-#include <QMutex>
-#include "NativeSignalSpy.h"
-#include <QSignalSpy>
-#include <QTimer>
-#include <QUrl>
-#include <QtTest/QtTest>
+#include "native/Fs.h"
+#include "native_test/NativePrivateAudioGraph.h"
+#include "native_test/NativeTest.h"
+#include "native_test/NativeTestSupport.h"
 
 #include <gst/gst.h>
 
+#include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
 #include <memory>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
 
 #define private public
 #include "playback/GStreamerPlaybackBackend.h"
@@ -24,33 +24,48 @@
 
 namespace {
 
-bool writeToneWav(const QString &path, quint32 sampleRate, int durationMs)
+void appendLe16(std::string &out, std::uint16_t v)
 {
-    constexpr quint16 channels = 1;
-    constexpr quint16 bitsPerSample = 16;
-    const quint32 sampleCount = sampleRate * static_cast<quint32>(durationMs) / 1000;
-    const quint32 dataBytes = sampleCount * channels * (bitsPerSample / 8);
+    out.push_back(static_cast<char>(v & 0xffu));
+    out.push_back(static_cast<char>((v >> 8u) & 0xffu));
+}
 
-    QFile file(path);
-    if (!file.open(QIODevice::WriteOnly)) {
-        return false;
-    }
-    QDataStream out(&file);
-    out.setByteOrder(QDataStream::LittleEndian);
-    out.writeRawData("RIFF", 4);
-    out << quint32{36 + dataBytes};
-    out.writeRawData("WAVEfmt ", 8);
-    out << quint32{16} << quint16{1} << channels << sampleRate;
-    out << quint32{sampleRate * channels * (bitsPerSample / 8)};
-    out << quint16{channels * (bitsPerSample / 8)} << bitsPerSample;
-    out.writeRawData("data", 4);
-    out << dataBytes;
+void appendLe32(std::string &out, std::uint32_t v)
+{
+    out.push_back(static_cast<char>(v & 0xffu));
+    out.push_back(static_cast<char>((v >> 8u) & 0xffu));
+    out.push_back(static_cast<char>((v >> 16u) & 0xffu));
+    out.push_back(static_cast<char>((v >> 24u) & 0xffu));
+}
+
+bool writeToneWav(const std::filesystem::path &path, std::uint32_t sampleRate, int durationMs)
+{
+    constexpr std::uint16_t channels = 1;
+    constexpr std::uint16_t bitsPerSample = 16;
+    const std::uint32_t sampleCount = sampleRate * static_cast<std::uint32_t>(durationMs) / 1000;
+    const std::uint32_t dataBytes = sampleCount * channels * (bitsPerSample / 8);
+
+    std::string buf;
+    buf.reserve(44 + dataBytes);
+    buf.append("RIFF", 4);
+    appendLe32(buf, 36 + dataBytes);
+    buf.append("WAVEfmt ", 8);
+    appendLe32(buf, 16);
+    appendLe16(buf, 1);
+    appendLe16(buf, channels);
+    appendLe32(buf, sampleRate);
+    appendLe32(buf, sampleRate * channels * (bitsPerSample / 8));
+    appendLe16(buf, static_cast<std::uint16_t>(channels * (bitsPerSample / 8)));
+    appendLe16(buf, bitsPerSample);
+    buf.append("data", 4);
+    appendLe32(buf, dataBytes);
     constexpr double tau = 6.2831853071795864769;
-    for (quint32 sample = 0; sample < sampleCount; ++sample) {
+    for (std::uint32_t sample = 0; sample < sampleCount; ++sample) {
         const double phase = tau * 440.0 * static_cast<double>(sample) / static_cast<double>(sampleRate);
-        out << static_cast<qint16>(std::sin(phase) * 12000.0);
+        const auto s = static_cast<std::int16_t>(std::sin(phase) * 12000.0);
+        appendLe16(buf, static_cast<std::uint16_t>(s));
     }
-    return out.status() == QDataStream::Ok;
+    return nt::writeFile(path, buf);
 }
 
 PlaybackProfile pulseProfile()
@@ -62,10 +77,10 @@ PlaybackProfile pulseProfile()
 }
 
 // A profile on the named transport ("pulse" or "pipewire").
-PlaybackProfile transportProfile(const QString &transport)
+PlaybackProfile transportProfile(const std::string &transport)
 {
     PlaybackProfile profile;
-    profile.sink = transport.toStdString();
+    profile.sink = transport;
     profile.sharedSink = profile.sink;
     return profile;
 }
@@ -80,41 +95,69 @@ bool sinkInstalled(const char *factoryName)
     return true;
 }
 
+std::string takeModule(std::unordered_map<std::string, std::string> &modules, const std::string &key)
+{
+    const auto it = modules.find(key);
+    if (it == modules.end()) {
+        return {};
+    }
+    std::string val = std::move(it->second);
+    modules.erase(it);
+    return val;
+}
+
 // The native transport needs GStreamer's PipeWire plugin, which may be absent.
 #define SKIP_UNLESS_TRANSPORT(transport)                                                        \
-    if ((transport) == QStringLiteral("pipewire") && !sinkInstalled("pipewiresink")) {          \
-        QSKIP("GStreamer's PipeWire plugin (pipewiresink) is not installed");                    \
+    if ((transport) == "pipewire" && !sinkInstalled("pipewiresink")) {                          \
+        NT_SKIP("GStreamer's PipeWire plugin (pipewiresink) is not installed");                 \
     }
 
 } // namespace
 
 // Exercises the real GStreamer backend and pulsesink against a private
 // PipeWire graph, asserting where streams are actually linked.
-class SharedOutputRoutingTest final : public QObject {
-    Q_OBJECT
+class SharedOutputRoutingTest final {
+public:
+    NT_SUITE(SharedOutputRoutingTest)
+        NT_CASE(requestedTargetDistinguishesAbsentStreamFromUntargetedStream)
+        NT_CASE(appOpenedStreamDoesNotInheritFallback)
+        NT_CASE(formatReopenDoesNotInheritFallback)
+        NT_DATA_CASE(mixerMoveSurvivesReopen)
+        NT_CASE(preferredEndpointHoldsThroughDeviceChurn)
+        NT_DATA_CASE(missingPreferredEndpointWaits)
+        NT_DATA_CASE(fallbackPlaysUntilPreferredReturns)
+        NT_DATA_CASE(endpointLostDuringStartup)
+        NT_DATA_CASE(mixerMoveOffPreferredIsAdopted)
+        NT_DATA_CASE(mixerMoveHoldsAtImmediateReopen)
+        NT_CASE(mixerMoveHoldsAtImmediateFormatChange)
+        NT_DATA_CASE(forcedFallbackAtImmediateReopenIsNotAdopted)
+        NT_CASE(nativeStreamWatchFollowsLinks)
+        NT_DATA_CASE(nativeStreamWatchDropsEndedRuns)
+        NT_CASE(endpointMonitorDropsEventsOfEndedRuns)
+        NT_DATA_CASE(outputChangeDropsQueuedObservations)
+    NT_END_SUITE()
 
-private slots:
     void initTestCase()
     {
-        qunsetenv("MUZAITEN_DEMO_SILENT_AUDIO");
-        m_graph = std::make_unique<PrivateAudioGraph>();
-        QString reason;
+        ::unsetenv("MUZAITEN_DEMO_SILENT_AUDIO");
+        m_graph = std::make_unique<nt::PrivateAudioGraph>();
+        std::string reason;
         if (!m_graph->start(&reason)) {
             m_graph.reset();
-            QSKIP(qPrintable(reason));
+            NT_SKIP(reason);
         }
         gst_init(nullptr, nullptr);
         GstElementFactory *pulse = gst_element_factory_find("pulsesink");
         if (pulse == nullptr) {
             m_graph.reset();
-            QSKIP("GStreamer pulsesink is not installed");
+            NT_SKIP("GStreamer pulsesink is not installed");
         }
         gst_object_unref(pulse);
-        QVERIFY(m_dir.isValid());
-        QVERIFY(writeToneWav(path("long-a"), 8000, 30'000));
-        QVERIFY(writeToneWav(path("long-b"), 8000, 30'000));
-        QVERIFY(writeToneWav(path("short-8k"), 8000, 3'000));
-        QVERIFY(writeToneWav(path("long-16k"), 16000, 30'000));
+        NT_VERIFY(m_dir.isValid());
+        NT_VERIFY(writeToneWav(path("long-a"), 8000, 30'000));
+        NT_VERIFY(writeToneWav(path("long-b"), 8000, 30'000));
+        NT_VERIFY(writeToneWav(path("short-8k"), 8000, 3'000));
+        NT_VERIFY(writeToneWav(path("long-16k"), 16000, 30'000));
     }
 
     void cleanupTestCase()
@@ -127,38 +170,39 @@ private slots:
         // WirePlumber remembers this application's last chosen sink by name;
         // fresh names keep one test's mixer move out of the next test.
         ++m_round;
-        m_main = QStringLiteral("muz_main_%1").arg(m_round);
-        m_other = QStringLiteral("muz_other_%1").arg(m_round);
+        m_main = "muz_main_" + std::to_string(m_round);
+        m_other = "muz_other_" + std::to_string(m_round);
         m_modules.clear();
-        m_modules.insert(m_main, m_graph->addSink(m_main));
-        m_modules.insert(m_other, m_graph->addSink(m_other));
-        QVERIFY(m_graph->setDefaultSink(m_main));
+        m_modules[m_main] = m_graph->addSink(m_main);
+        m_modules[m_other] = m_graph->addSink(m_other);
+        NT_VERIFY(m_graph->setDefaultSink(m_main));
     }
 
     void cleanup()
     {
-        for (const QString &module : std::as_const(m_modules)) {
+        for (const auto &[k, module] : m_modules) {
+            (void)k;
             m_graph->removeModule(module);
         }
-        QVERIFY(PrivateAudioGraph::waitFor([&] { return m_graph->streams().isEmpty(); }));
+        NT_VERIFY(nt::PrivateAudioGraph::waitFor([&] { return m_graph->streams().empty(); }));
     }
 
     // Observing no playback stream must be distinguishable from observing an
     // untargeted playback stream.
     void requestedTargetDistinguishesAbsentStreamFromUntargetedStream()
     {
-        QVERIFY(m_graph->streams().isEmpty());
-        QVERIFY(!m_graph->requestedTarget(150).has_value());
+        NT_VERIFY(m_graph->streams().empty());
+        NT_VERIFY(!m_graph->requestedTarget(150).has_value());
 
         GStreamerPlaybackBackend backend;
         backend.setProfile(pulseProfile());
         backend.play(url("long-a"));
-        QCOMPARE(awaitRoute(m_main), m_main);
-        QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
+        NT_COMPARE(awaitRoute(m_main), m_main);
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
 
         const auto target = m_graph->requestedTarget();
-        QVERIFY2(target.has_value(), "expected an active playback stream");
-        QCOMPARE(*target, QString());
+        NT_VERIFY2(target.has_value(), "expected an active playback stream");
+        NT_COMPARE(*target, std::string());
         backend.stop();
     }
 
@@ -169,28 +213,28 @@ private slots:
     {
         GStreamerPlaybackBackend backend;
         backend.setProfile(pulseProfile());
-        muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
+        nt::SignalSpy errors(backend.errorOccurred);
         backend.play(url("long-a"));
-        QCOMPARE(awaitRoute(m_main), m_main);
-        QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
+        NT_COMPARE(awaitRoute(m_main), m_main);
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
 
-        m_graph->removeModule(m_modules.take(m_main));
-        QCOMPARE(awaitRoute(m_other), m_other);
+        m_graph->removeModule(takeModule(m_modules, m_main));
+        NT_COMPARE(awaitRoute(m_other), m_other);
 
         const int fallbackStream = m_graph->streamIndex();
         backend.play(url("long-b"));
-        QVERIFY(QTest::qWaitFor([&] {
+        NT_VERIFY(nt::waitFor([&] {
             const int index = m_graph->streamIndex();
             return index >= 0 && index != fallbackStream;
         }, 8000));
         const auto target = m_graph->requestedTarget();
-        QVERIFY2(target.has_value(), "expected an active playback stream");
-        QCOMPARE(*target, QString());
+        NT_VERIFY2(target.has_value(), "expected an active playback stream");
+        NT_COMPARE(*target, std::string());
 
-        m_modules.insert(m_main, m_graph->addSink(m_main));
-        QCOMPARE(awaitRoute(m_main), m_main);
-        QVERIFY(m_graph->carriesAudio(m_main));
-        QCOMPARE(errors.count(), 0);
+        m_modules[m_main] = m_graph->addSink(m_main);
+        NT_COMPARE(awaitRoute(m_main), m_main);
+        NT_VERIFY(m_graph->carriesAudio(m_main));
+        NT_COMPARE(errors.count(), std::size_t{0});
         backend.stop();
     }
 
@@ -200,37 +244,36 @@ private slots:
     {
         GStreamerPlaybackBackend backend;
         backend.setProfile(pulseProfile());
-        muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
-        muzaiten::test::NativeSignalSpy advanced(backend.preparedTrackStarted);
+        nt::SignalSpy errors(backend.errorOccurred);
+        nt::SignalSpy advanced(backend.preparedTrackStarted);
         backend.play(url("short-8k"));
         backend.prepareNext(url("long-16k"));
-        QCOMPARE(awaitRoute(m_main), m_main);
-        QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
+        NT_COMPARE(awaitRoute(m_main), m_main);
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
 
-        m_graph->removeModule(m_modules.take(m_main));
-        QCOMPARE(awaitRoute(m_other), m_other);
+        m_graph->removeModule(takeModule(m_modules, m_main));
+        NT_COMPARE(awaitRoute(m_other), m_other);
 
         const int fallbackStream = m_graph->streamIndex();
-        QTRY_COMPARE_WITH_TIMEOUT(advanced.count(), 1, 10000);
-        QVERIFY(QTest::qWaitFor([&] {
+        NT_TRY_COMPARE_WITH_TIMEOUT(advanced.count(), std::size_t{1}, 10000);
+        NT_VERIFY(nt::waitFor([&] {
             const int index = m_graph->streamIndex();
             return index >= 0 && index != fallbackStream;
         }, 8000));
         const auto target = m_graph->requestedTarget();
-        QVERIFY2(target.has_value(), "expected an active playback stream");
-        QCOMPARE(*target, QString());
+        NT_VERIFY2(target.has_value(), "expected an active playback stream");
+        NT_COMPARE(*target, std::string());
 
-        m_modules.insert(m_main, m_graph->addSink(m_main));
-        QCOMPARE(awaitRoute(m_main), m_main);
-        QCOMPARE(errors.count(), 0);
+        m_modules[m_main] = m_graph->addSink(m_main);
+        NT_COMPARE(awaitRoute(m_main), m_main);
+        NT_COMPARE(errors.count(), std::size_t{0});
         backend.stop();
     }
 
     void mixerMoveSurvivesReopen_data()
     {
-        QTest::addColumn<bool>("wiremix");
-        QTest::newRow("wiremix metadata move") << true;
-        QTest::newRow("pulse protocol move") << false;
+        nt::addRow("wiremix metadata move", true);
+        nt::addRow("pulse protocol move", false);
     }
 
     // A deliberate mixer move is the session manager's remembered choice for
@@ -239,33 +282,33 @@ private slots:
     // memory can miss a move, and it must not decide the route.
     void mixerMoveSurvivesReopen()
     {
-        QFETCH(bool, wiremix);
+        const bool wiremix = nt::fetch<bool>();
         PlaybackProfile profile = pulseProfile();
         profile.releaseSinkOnPause = true;
         profile.sharedReleaseSinkOnPause = true;
         GStreamerPlaybackBackend backend;
         backend.setProfile(profile);
-        muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
+        nt::SignalSpy errors(backend.errorOccurred);
         backend.play(url("long-a"));
-        QCOMPARE(awaitRoute(m_main), m_main);
-        QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
+        NT_COMPARE(awaitRoute(m_main), m_main);
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
 
-        QVERIFY(wiremix ? m_graph->mixerMove(m_other) : m_graph->pulseMove(m_other));
+        NT_VERIFY(wiremix ? m_graph->mixerMove(m_other) : m_graph->pulseMove(m_other));
 
         backend.pause();
-        QVERIFY(QTest::qWaitFor([&] { return m_graph->streams().isEmpty(); }, 8000));
+        NT_VERIFY(nt::waitFor([&] { return m_graph->streams().empty(); }, 8000));
         // No stream exists while soft-paused, so this only rewrites what the
         // element remembers; it moves nothing.
-        g_object_set(G_OBJECT(backend.m_audioSink), "device", m_main.toUtf8().constData(), nullptr);
+        g_object_set(G_OBJECT(backend.m_audioSink), "device", m_main.c_str(), nullptr);
 
         backend.resume();
-        QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
-        QCOMPARE(awaitRoute(m_other), m_other);
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
+        NT_COMPARE(awaitRoute(m_other), m_other);
         const auto target = m_graph->requestedTarget();
-        QVERIFY2(target.has_value(), "expected an active playback stream");
-        QCOMPARE(*target, QString());
-        QVERIFY(m_graph->carriesAudio(m_other));
-        QCOMPARE(errors.count(), 0);
+        NT_VERIFY2(target.has_value(), "expected an active playback stream");
+        NT_COMPARE(*target, std::string());
+        NT_VERIFY(m_graph->carriesAudio(m_other));
+        NT_COMPARE(errors.count(), std::size_t{0});
         backend.stop();
     }
 
@@ -273,48 +316,48 @@ private slots:
     // stream, whatever happens to the default output and to other devices.
     void preferredEndpointHoldsThroughDeviceChurn()
     {
-        const QString virtualSink = QStringLiteral("muz_virtual_%1").arg(m_round);
-        m_modules.insert(virtualSink, m_graph->addSink(virtualSink, QStringLiteral("Virtual mix")));
+        const std::string virtualSink = "muz_virtual_" + std::to_string(m_round);
+        m_modules[virtualSink] = m_graph->addSink(virtualSink, "Virtual mix");
         PlaybackProfile profile = pulseProfile();
-        profile.sharedEndpoint = virtualSink.toStdString();
+        profile.sharedEndpoint = virtualSink;
         GStreamerPlaybackBackend backend;
         backend.setProfile(profile);
-        muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
-        muzaiten::test::NativeSignalSpy adopted(backend.sharedEndpointChosenExternally);
-        muzaiten::test::NativeSignalSpy advanced(backend.preparedTrackStarted);
+        nt::SignalSpy errors(backend.errorOccurred);
+        nt::SignalSpy adopted(backend.sharedEndpointChosenExternally);
+        nt::SignalSpy advanced(backend.preparedTrackStarted);
         backend.play(url("short-8k"));
         backend.prepareNext(url("long-16k"));
-        QCOMPARE(awaitRoute(virtualSink), virtualSink);
-        QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
+        NT_COMPARE(awaitRoute(virtualSink), virtualSink);
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
         const auto initialTarget = m_graph->requestedTarget();
-        QVERIFY2(initialTarget.has_value(), "expected an active playback stream");
-        QCOMPARE(*initialTarget, virtualSink);
-        QCOMPARE(backend.outputStatus().route, OutputStatus::Route::Preferred);
-        QCOMPARE(QString::fromStdString(backend.outputStatus().preferredLabel), QStringLiteral("Virtual mix"));
-        QVERIFY(m_graph->carriesAudio(virtualSink));
+        NT_VERIFY2(initialTarget.has_value(), "expected an active playback stream");
+        NT_COMPARE(*initialTarget, virtualSink);
+        NT_COMPARE(backend.outputStatus().route, OutputStatus::Route::Preferred);
+        NT_COMPARE(backend.outputStatus().preferredLabel, std::string("Virtual mix"));
+        NT_VERIFY(m_graph->carriesAudio(virtualSink));
 
         // A new device becomes the default, and a capture-only one appears.
-        const QString newcomer = QStringLiteral("muz_new_%1").arg(m_round);
-        m_modules.insert(newcomer, m_graph->addSink(newcomer));
-        QVERIFY(m_graph->setDefaultSink(newcomer));
-        m_modules.insert(QStringLiteral("source"),
-                         m_graph->run({QStringLiteral("pactl"), QStringLiteral("load-module"),
-                                       QStringLiteral("module-null-source"),
-                                       QStringLiteral("source_name=muz_capture_%1").arg(m_round)}));
+        const std::string newcomer = "muz_new_" + std::to_string(m_round);
+        m_modules[newcomer] = m_graph->addSink(newcomer);
+        NT_VERIFY(m_graph->setDefaultSink(newcomer));
+        m_modules["source"] = m_graph->run({
+            "pactl", "load-module", "module-null-source",
+            "source_name=muz_capture_" + std::to_string(m_round),
+        });
 
         // The next track has another sample rate, so the sink reopens.
         const int firstStream = m_graph->streamIndex();
-        QTRY_COMPARE_WITH_TIMEOUT(advanced.count(), 1, 10000);
-        QVERIFY(QTest::qWaitFor([&] {
+        NT_TRY_COMPARE_WITH_TIMEOUT(advanced.count(), std::size_t{1}, 10000);
+        NT_VERIFY(nt::waitFor([&] {
             const int index = m_graph->streamIndex();
             return index >= 0 && index != firstStream;
         }, 8000));
-        QCOMPARE(awaitRoute(virtualSink), virtualSink);
+        NT_COMPARE(awaitRoute(virtualSink), virtualSink);
         const auto reopenedTarget = m_graph->requestedTarget();
-        QVERIFY2(reopenedTarget.has_value(), "expected an active playback stream");
-        QCOMPARE(*reopenedTarget, virtualSink);
-        QCOMPARE(adopted.count(), 0);
-        QCOMPARE(errors.count(), 0);
+        NT_VERIFY2(reopenedTarget.has_value(), "expected an active playback stream");
+        NT_COMPARE(*reopenedTarget, virtualSink);
+        NT_COMPARE(adopted.count(), std::size_t{0});
+        NT_COMPARE(errors.count(), std::size_t{0});
         backend.stop();
     }
 
@@ -322,61 +365,60 @@ private slots:
     // elsewhere, keeps its position, and resumes only if it was meant to play.
     void missingPreferredEndpointWaits_data()
     {
-        QTest::addColumn<QString>("transport");
-        QTest::newRow("pulse") << QStringLiteral("pulse");
-        QTest::newRow("native") << QStringLiteral("pipewire");
+        nt::addRow("pulse", std::string("pulse"));
+        nt::addRow("native", std::string("pipewire"));
     }
 
     void missingPreferredEndpointWaits()
     {
-        QFETCH(QString, transport);
+        const auto &transport = nt::fetch<std::string>();
         SKIP_UNLESS_TRANSPORT(transport);
-        const QString late = QStringLiteral("muz_late_%1").arg(m_round);
+        const std::string late = "muz_late_" + std::to_string(m_round);
         PlaybackProfile profile = transportProfile(transport);
-        profile.sharedEndpoint = late.toStdString();
+        profile.sharedEndpoint = late;
         profile.sharedEndpointLabel = "Late device";
         GStreamerPlaybackBackend backend;
         backend.setProfile(profile);
-        muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
+        nt::SignalSpy errors(backend.errorOccurred);
 
         backend.play(url("long-a"));
-        QCOMPARE(backend.state(), PlaybackBackend::State::Buffering);
-        QCOMPARE(backend.outputStatus().route, OutputStatus::Route::Waiting);
-        QCOMPARE(QString::fromStdString(backend.outputStatus().preferredLabel), QStringLiteral("Late device"));
-        QTest::qWait(500);
-        QVERIFY(m_graph->streams().isEmpty());
+        NT_COMPARE(backend.state(), PlaybackBackend::State::Buffering);
+        NT_COMPARE(backend.outputStatus().route, OutputStatus::Route::Waiting);
+        NT_COMPARE(backend.outputStatus().preferredLabel, std::string("Late device"));
+        NT_WAIT(500);
+        NT_VERIFY(m_graph->streams().empty());
         // Another track picked while waiting replaces the held one.
         backend.play(url("long-b"));
-        QCOMPARE(backend.state(), PlaybackBackend::State::Buffering);
-        QVERIFY(m_graph->streams().isEmpty());
+        NT_COMPARE(backend.state(), PlaybackBackend::State::Buffering);
+        NT_VERIFY(m_graph->streams().empty());
 
-        m_modules.insert(late, m_graph->addSink(late));
-        QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
-        QVERIFY(backend.m_playingUri.ends_with("long-b.wav"));
-        QCOMPARE(awaitRoute(late), late);
-        QTRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 8000);
+        m_modules[late] = m_graph->addSink(late);
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
+        NT_VERIFY(backend.m_playingUri.ends_with("long-b.wav"));
+        NT_COMPARE(awaitRoute(late), late);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 8000);
 
-        m_graph->removeModule(m_modules.take(late));
-        QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Buffering, 8000);
-        QVERIFY(QTest::qWaitFor([&] { return m_graph->streams().isEmpty(); }, 8000));
-        QVERIFY(backend.outputStatus().currentEndpoint.empty());
-        const qint64 held = backend.position();
-        QVERIFY2(held >= 1500, qPrintable(QString::number(held)));
+        m_graph->removeModule(takeModule(m_modules, late));
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Buffering, 8000);
+        NT_VERIFY(nt::waitFor([&] { return m_graph->streams().empty(); }, 8000));
+        NT_VERIFY(backend.outputStatus().currentEndpoint.empty());
+        const std::int64_t held = backend.position();
+        NT_VERIFY2(held >= 1500, std::to_string(held));
 
         // Paused while waiting: the endpoint's return must not start playback.
         backend.pause();
-        QCOMPARE(backend.state(), PlaybackBackend::State::Paused);
-        m_modules.insert(late, m_graph->addSink(late));
-        QTest::qWait(1000);
-        QCOMPARE(backend.state(), PlaybackBackend::State::Paused);
-        QVERIFY(m_graph->streams().isEmpty());
+        NT_COMPARE(backend.state(), PlaybackBackend::State::Paused);
+        m_modules[late] = m_graph->addSink(late);
+        NT_WAIT(1000);
+        NT_COMPARE(backend.state(), PlaybackBackend::State::Paused);
+        NT_VERIFY(m_graph->streams().empty());
 
         backend.resume();
-        QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
-        QCOMPARE(awaitRoute(late), late);
-        QVERIFY2(backend.position() >= held - 250, qPrintable(QString::number(backend.position())));
-        QCOMPARE(QString::fromStdString(backend.outputStatus().preferredEndpoint), late);
-        QCOMPARE(errors.count(), 0);
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
+        NT_COMPARE(awaitRoute(late), late);
+        NT_VERIFY2(backend.position() >= held - 250, std::to_string(backend.position()));
+        NT_COMPARE(backend.outputStatus().preferredEndpoint, late);
+        NT_COMPARE(errors.count(), std::size_t{0});
         backend.stop();
     }
 
@@ -385,132 +427,125 @@ private slots:
     // fallback is never recorded as the preference.
     void fallbackPlaysUntilPreferredReturns_data()
     {
-        QTest::addColumn<QString>("transport");
-        QTest::newRow("pulse") << QStringLiteral("pulse");
-        QTest::newRow("native") << QStringLiteral("pipewire");
+        nt::addRow("pulse", std::string("pulse"));
+        nt::addRow("native", std::string("pipewire"));
     }
 
     void fallbackPlaysUntilPreferredReturns()
     {
-        QFETCH(QString, transport);
+        const auto &transport = nt::fetch<std::string>();
         SKIP_UNLESS_TRANSPORT(transport);
-        const QString preferred = QStringLiteral("muz_pref_%1").arg(m_round);
-        m_modules.insert(preferred, m_graph->addSink(preferred));
+        const std::string preferred = "muz_pref_" + std::to_string(m_round);
+        m_modules[preferred] = m_graph->addSink(preferred);
         PlaybackProfile profile = transportProfile(transport);
-        profile.sharedEndpoint = preferred.toStdString();
+        profile.sharedEndpoint = preferred;
         profile.sharedEndpointFallback = true;
         GStreamerPlaybackBackend backend;
         backend.setProfile(profile);
-        muzaiten::test::NativeSignalSpy adopted(backend.sharedEndpointChosenExternally);
-        muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
+        nt::SignalSpy adopted(backend.sharedEndpointChosenExternally);
+        nt::SignalSpy errors(backend.errorOccurred);
         backend.play(url("long-a"));
-        QCOMPARE(awaitRoute(preferred), preferred);
-        QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
-        QTRY_COMPARE_WITH_TIMEOUT(QString::fromStdString(backend.outputStatus().currentEndpoint), preferred, 8000);
+        NT_COMPARE(awaitRoute(preferred), preferred);
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.outputStatus().currentEndpoint, preferred, 8000);
 
-        m_graph->removeModule(m_modules.take(preferred));
-        QCOMPARE(awaitRoute(m_main), m_main);
-        QTRY_COMPARE_WITH_TIMEOUT(QString::fromStdString(backend.outputStatus().currentEndpoint), m_main, 8000);
-        QTRY_COMPARE_WITH_TIMEOUT(backend.outputStatus().route, OutputStatus::Route::Fallback, 8000);
-        QCOMPARE(backend.state(), PlaybackBackend::State::Playing);
-        QTest::qWait(1500);
+        m_graph->removeModule(takeModule(m_modules, preferred));
+        NT_COMPARE(awaitRoute(m_main), m_main);
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.outputStatus().currentEndpoint, m_main, 8000);
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.outputStatus().route, OutputStatus::Route::Fallback, 8000);
+        NT_COMPARE(backend.state(), PlaybackBackend::State::Playing);
+        NT_WAIT(1500);
 
-        m_modules.insert(preferred, m_graph->addSink(preferred));
-        QCOMPARE(awaitRoute(preferred), preferred);
-        QTRY_COMPARE_WITH_TIMEOUT(backend.outputStatus().route, OutputStatus::Route::Preferred, 8000);
-        QTest::qWait(1500);
-        QCOMPARE(adopted.count(), 0);
-        QCOMPARE(QString::fromStdString(backend.outputStatus().preferredEndpoint), preferred);
-        QCOMPARE(errors.count(), 0);
+        m_modules[preferred] = m_graph->addSink(preferred);
+        NT_COMPARE(awaitRoute(preferred), preferred);
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.outputStatus().route, OutputStatus::Route::Preferred, 8000);
+        NT_WAIT(1500);
+        NT_COMPARE(adopted.count(), std::size_t{0});
+        NT_COMPARE(backend.outputStatus().preferredEndpoint, preferred);
+        NT_COMPARE(errors.count(), std::size_t{0});
         backend.stop();
     }
 
     void endpointLostDuringStartup_data()
     {
-        QTest::addColumn<bool>("fallback");
-        QTest::addColumn<QString>("transport");
-        QTest::newRow("fallback, pulse") << true << QStringLiteral("pulse");
-        QTest::newRow("wait, pulse") << false << QStringLiteral("pulse");
-        QTest::newRow("fallback, native") << true << QStringLiteral("pipewire");
-        QTest::newRow("wait, native") << false << QStringLiteral("pipewire");
+        nt::addRow("fallback, pulse", true, std::string("pulse"));
+        nt::addRow("wait, pulse", false, std::string("pulse"));
+        nt::addRow("fallback, native", true, std::string("pipewire"));
+        nt::addRow("wait, native", false, std::string("pipewire"));
     }
 
     // The preferred endpoint vanishing while the stream is still starting
     // must neither wedge the transport nor lose the intent to play.
     void endpointLostDuringStartup()
     {
-        QFETCH(bool, fallback);
-        QFETCH(QString, transport);
+        const auto &[fallback, transport] = nt::fetch<bool, std::string>();
         SKIP_UNLESS_TRANSPORT(transport);
-        const QString preferred = QStringLiteral("muz_pref_%1").arg(m_round);
-        m_modules.insert(preferred, m_graph->addSink(preferred));
+        const std::string preferred = "muz_pref_" + std::to_string(m_round);
+        m_modules[preferred] = m_graph->addSink(preferred);
         PlaybackProfile profile = transportProfile(transport);
-        profile.sharedEndpoint = preferred.toStdString();
+        profile.sharedEndpoint = preferred;
         profile.sharedEndpointFallback = fallback;
         GStreamerPlaybackBackend backend;
         backend.setProfile(profile);
         backend.play(url("long-a"));
-        m_graph->removeModule(m_modules.take(preferred));
+        m_graph->removeModule(takeModule(m_modules, preferred));
         if (fallback) {
-            QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 10000);
-            QCOMPARE(awaitRoute(m_main), m_main);
+            NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 10000);
+            NT_COMPARE(awaitRoute(m_main), m_main);
         } else {
-            QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Buffering, 10000);
-            QVERIFY(QTest::qWaitFor([&] { return m_graph->streams().isEmpty(); }, 8000));
+            NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Buffering, 10000);
+            NT_VERIFY(nt::waitFor([&] { return m_graph->streams().empty(); }, 8000));
         }
-        m_modules.insert(preferred, m_graph->addSink(preferred));
-        QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 10000);
-        QCOMPARE(awaitRoute(preferred), preferred);
+        m_modules[preferred] = m_graph->addSink(preferred);
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 10000);
+        NT_COMPARE(awaitRoute(preferred), preferred);
         backend.stop();
     }
 
     void mixerMoveOffPreferredIsAdopted_data()
     {
-        QTest::addColumn<bool>("wiremix");
-        QTest::newRow("wiremix metadata move") << true;
-        QTest::newRow("pulse protocol move") << false;
+        nt::addRow("wiremix metadata move", true);
+        nt::addRow("pulse protocol move", false);
     }
 
     // Moving the stream off an available preferred endpoint in a mixer is a
     // choice made outside the app; it becomes the preference.
     void mixerMoveOffPreferredIsAdopted()
     {
-        QFETCH(bool, wiremix);
-        const QString preferred = QStringLiteral("muz_pref_%1").arg(m_round);
-        m_modules.insert(preferred, m_graph->addSink(preferred));
+        const bool wiremix = nt::fetch<bool>();
+        const std::string preferred = "muz_pref_" + std::to_string(m_round);
+        m_modules[preferred] = m_graph->addSink(preferred);
         PlaybackProfile profile = pulseProfile();
-        profile.sharedEndpoint = preferred.toStdString();
+        profile.sharedEndpoint = preferred;
         profile.releaseSinkOnPause = true;
         GStreamerPlaybackBackend backend;
         backend.setProfile(profile);
-        muzaiten::test::NativeSignalSpy adopted(backend.sharedEndpointChosenExternally);
+        nt::SignalSpy adopted(backend.sharedEndpointChosenExternally);
         backend.play(url("long-a"));
-        QCOMPARE(awaitRoute(preferred), preferred);
-        QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
+        NT_COMPARE(awaitRoute(preferred), preferred);
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
 
-        QVERIFY(wiremix ? m_graph->mixerMove(m_other) : m_graph->pulseMove(m_other));
-        QTRY_COMPARE_WITH_TIMEOUT(adopted.count(), 1, 8000);
-        QCOMPARE(adopted.first().at(0).toString(), m_other);
-        QCOMPARE(QString::fromStdString(backend.outputStatus().preferredEndpoint), m_other);
+        NT_VERIFY(wiremix ? m_graph->mixerMove(m_other) : m_graph->pulseMove(m_other));
+        NT_TRY_COMPARE_WITH_TIMEOUT(adopted.count(), std::size_t{1}, 8000);
+        NT_COMPARE(adopted.arg<0>(0), m_other);
+        NT_COMPARE(backend.outputStatus().preferredEndpoint, m_other);
 
         backend.pause();
-        QVERIFY(QTest::qWaitFor([&] { return m_graph->streams().isEmpty(); }, 8000));
+        NT_VERIFY(nt::waitFor([&] { return m_graph->streams().empty(); }, 8000));
         backend.resume();
-        QCOMPARE(awaitRoute(m_other), m_other);
+        NT_COMPARE(awaitRoute(m_other), m_other);
         const auto target = m_graph->requestedTarget();
-        QVERIFY2(target.has_value(), "expected an active playback stream");
-        QCOMPARE(*target, m_other);
+        NT_VERIFY2(target.has_value(), "expected an active playback stream");
+        NT_COMPARE(*target, m_other);
         backend.stop();
     }
 
     void mixerMoveHoldsAtImmediateReopen_data()
     {
-        QTest::addColumn<bool>("wiremix");
-        QTest::addColumn<QString>("transport");
-        QTest::newRow("wiremix move, pulse") << true << QStringLiteral("pulse");
-        QTest::newRow("pulse protocol move, pulse") << false << QStringLiteral("pulse");
-        QTest::newRow("wiremix move, native") << true << QStringLiteral("pipewire");
-        QTest::newRow("pulse protocol move, native") << false << QStringLiteral("pipewire");
+        nt::addRow("wiremix move, pulse", true, std::string("pulse"));
+        nt::addRow("pulse protocol move, pulse", false, std::string("pulse"));
+        nt::addRow("wiremix move, native", true, std::string("pipewire"));
+        nt::addRow("pulse protocol move, native", false, std::string("pipewire"));
     }
 
     // A mixer move off the preferred endpoint holds for a stream opened the
@@ -518,36 +553,35 @@ private slots:
     // the preference.
     void mixerMoveHoldsAtImmediateReopen()
     {
-        QFETCH(bool, wiremix);
-        QFETCH(QString, transport);
+        const auto &[wiremix, transport] = nt::fetch<bool, std::string>();
         SKIP_UNLESS_TRANSPORT(transport);
-        const QString preferred = QStringLiteral("muz_pref_%1").arg(m_round);
-        m_modules.insert(preferred, m_graph->addSink(preferred));
+        const std::string preferred = "muz_pref_" + std::to_string(m_round);
+        m_modules[preferred] = m_graph->addSink(preferred);
         PlaybackProfile profile = transportProfile(transport);
-        profile.sharedEndpoint = preferred.toStdString();
+        profile.sharedEndpoint = preferred;
         GStreamerPlaybackBackend backend;
         backend.setProfile(profile);
-        muzaiten::test::NativeSignalSpy adopted(backend.sharedEndpointChosenExternally);
+        nt::SignalSpy adopted(backend.sharedEndpointChosenExternally);
         backend.play(url("long-a"));
-        QCOMPARE(awaitRoute(preferred), preferred);
-        QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
+        NT_COMPARE(awaitRoute(preferred), preferred);
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
 
         // No event processing from the move until the next stream is open.
-        QVERIFY(wiremix ? m_graph->mixerMove(m_other) : m_graph->pulseMove(m_other));
+        NT_VERIFY(wiremix ? m_graph->mixerMove(m_other) : m_graph->pulseMove(m_other));
         const int movedStream = m_graph->streamIndex();
         backend.play(url("long-b"));
-        QVERIFY(PrivateAudioGraph::waitFor([&] {
+        NT_VERIFY(nt::PrivateAudioGraph::waitFor([&] {
             const int index = m_graph->streamIndex();
             return index >= 0 && index != movedStream;
         }));
         const auto target = m_graph->requestedTarget();
-        QVERIFY2(target.has_value(), "expected an active playback stream");
-        QCOMPARE(*target, m_other);
-        QVERIFY(PrivateAudioGraph::waitFor([&] { return m_graph->route() == m_other; }));
+        NT_VERIFY2(target.has_value(), "expected an active playback stream");
+        NT_COMPARE(*target, m_other);
+        NT_VERIFY(nt::PrivateAudioGraph::waitFor([&] { return m_graph->route() == m_other; }));
 
-        QTRY_COMPARE_WITH_TIMEOUT(adopted.count(), 1, 5000);
-        QCOMPARE(adopted.first().at(0).toString(), m_other);
-        QCOMPARE(m_graph->route(), m_other);
+        NT_TRY_COMPARE_WITH_TIMEOUT(adopted.count(), std::size_t{1}, 5000);
+        NT_COMPARE(adopted.arg<0>(0), m_other);
+        NT_COMPARE(m_graph->route(), m_other);
         backend.stop();
     }
 
@@ -556,46 +590,46 @@ private slots:
     // owner thread is busy.
     void mixerMoveHoldsAtImmediateFormatChange()
     {
-        const QString preferred = QStringLiteral("muz_pref_%1").arg(m_round);
-        m_modules.insert(preferred, m_graph->addSink(preferred));
+        const std::string preferred = "muz_pref_" + std::to_string(m_round);
+        m_modules[preferred] = m_graph->addSink(preferred);
         PlaybackProfile profile = pulseProfile();
-        profile.sharedEndpoint = preferred.toStdString();
+        profile.sharedEndpoint = preferred;
         GStreamerPlaybackBackend backend;
         backend.setProfile(profile);
-        muzaiten::test::NativeSignalSpy adopted(backend.sharedEndpointChosenExternally);
-        QElapsedTimer started;
-        started.start();
+        nt::SignalSpy adopted(backend.sharedEndpointChosenExternally);
+        const auto started = std::chrono::steady_clock::now();
         backend.play(url("short-8k"));
         backend.prepareNext(url("long-16k"));
-        QCOMPARE(awaitRoute(preferred), preferred);
-        QTRY_VERIFY_WITH_TIMEOUT(started.elapsed() >= 2300, 8000);
+        NT_COMPARE(awaitRoute(preferred), preferred);
+        NT_TRY_VERIFY_WITH_TIMEOUT(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - started).count() >= 2300,
+            8000);
 
         // From the move until the reopened stream is checked, the owner
         // thread runs nothing: only the sink-side reopen can keep the move.
-        QVERIFY(m_graph->mixerMove(m_other));
+        NT_VERIFY(m_graph->mixerMove(m_other));
         const int movedStream = m_graph->streamIndex();
-        QVERIFY(PrivateAudioGraph::waitFor([&] {
+        NT_VERIFY(nt::PrivateAudioGraph::waitFor([&] {
             const int index = m_graph->streamIndex();
             return index >= 0 && index != movedStream;
         }, 6000));
         const auto target = m_graph->requestedTarget();
-        QVERIFY2(target.has_value(), "expected an active playback stream");
-        QCOMPARE(*target, m_other);
-        QVERIFY(PrivateAudioGraph::waitFor([&] { return m_graph->route() == m_other; }));
+        NT_VERIFY2(target.has_value(), "expected an active playback stream");
+        NT_COMPARE(*target, m_other);
+        NT_VERIFY(nt::PrivateAudioGraph::waitFor([&] { return m_graph->route() == m_other; }));
 
-        QTRY_COMPARE_WITH_TIMEOUT(adopted.count(), 1, 5000);
-        QCOMPARE(QString::fromStdString(backend.outputStatus().preferredEndpoint), m_other);
+        NT_TRY_COMPARE_WITH_TIMEOUT(adopted.count(), std::size_t{1}, 5000);
+        NT_COMPARE(backend.outputStatus().preferredEndpoint, m_other);
         backend.stop();
     }
 
     void forcedFallbackAtImmediateReopenIsNotAdopted_data()
     {
-        QTest::addColumn<bool>("fallback");
-        QTest::addColumn<QString>("transport");
-        QTest::newRow("fallback, pulse") << true << QStringLiteral("pulse");
-        QTest::newRow("wait, pulse") << false << QStringLiteral("pulse");
-        QTest::newRow("fallback, native") << true << QStringLiteral("pipewire");
-        QTest::newRow("wait, native") << false << QStringLiteral("pipewire");
+        nt::addRow("fallback, pulse", true, std::string("pulse"));
+        nt::addRow("wait, pulse", false, std::string("pulse"));
+        nt::addRow("fallback, native", true, std::string("pipewire"));
+        nt::addRow("wait, native", false, std::string("pipewire"));
     }
 
     // The preferred endpoint vanishes and a stream opens before the endpoint
@@ -603,39 +637,38 @@ private slots:
     // the fallback never becomes the preference.
     void forcedFallbackAtImmediateReopenIsNotAdopted()
     {
-        QFETCH(bool, fallback);
-        QFETCH(QString, transport);
+        const auto &[fallback, transport] = nt::fetch<bool, std::string>();
         SKIP_UNLESS_TRANSPORT(transport);
-        const QString preferred = QStringLiteral("muz_pref_%1").arg(m_round);
-        m_modules.insert(preferred, m_graph->addSink(preferred));
+        const std::string preferred = "muz_pref_" + std::to_string(m_round);
+        m_modules[preferred] = m_graph->addSink(preferred);
         PlaybackProfile profile = transportProfile(transport);
-        profile.sharedEndpoint = preferred.toStdString();
+        profile.sharedEndpoint = preferred;
         profile.sharedEndpointFallback = fallback;
         GStreamerPlaybackBackend backend;
         backend.setProfile(profile);
-        muzaiten::test::NativeSignalSpy adopted(backend.sharedEndpointChosenExternally);
+        nt::SignalSpy adopted(backend.sharedEndpointChosenExternally);
         backend.play(url("long-a"));
-        QCOMPARE(awaitRoute(preferred), preferred);
-        QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
+        NT_COMPARE(awaitRoute(preferred), preferred);
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
 
-        m_graph->removeModule(m_modules.take(preferred));
-        QVERIFY(PrivateAudioGraph::waitFor([&] { return m_graph->route() == m_main; }));
+        m_graph->removeModule(takeModule(m_modules, preferred));
+        NT_VERIFY(nt::PrivateAudioGraph::waitFor([&] { return m_graph->route() == m_main; }));
         backend.play(url("long-b"));
 
         if (fallback) {
-            QTRY_COMPARE_WITH_TIMEOUT(backend.outputStatus().route, OutputStatus::Route::Fallback, 8000);
-            QCOMPARE(awaitRoute(m_main), m_main);
+            NT_TRY_COMPARE_WITH_TIMEOUT(backend.outputStatus().route, OutputStatus::Route::Fallback, 8000);
+            NT_COMPARE(awaitRoute(m_main), m_main);
         } else {
-            QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Buffering, 8000);
-            QVERIFY(QTest::qWaitFor([&] { return m_graph->streams().isEmpty(); }, 8000));
+            NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Buffering, 8000);
+            NT_VERIFY(nt::waitFor([&] { return m_graph->streams().empty(); }, 8000));
         }
-        QTest::qWait(2000);
-        QCOMPARE(adopted.count(), 0);
-        QCOMPARE(QString::fromStdString(backend.outputStatus().preferredEndpoint), preferred);
+        NT_WAIT(2000);
+        NT_COMPARE(adopted.count(), std::size_t{0});
+        NT_COMPARE(backend.outputStatus().preferredEndpoint, preferred);
 
-        m_modules.insert(preferred, m_graph->addSink(preferred));
-        QCOMPARE(awaitRoute(preferred, 12000), preferred);
-        QCOMPARE(adopted.count(), 0);
+        m_modules[preferred] = m_graph->addSink(preferred);
+        NT_COMPARE(awaitRoute(preferred, 12000), preferred);
+        NT_COMPARE(adopted.count(), std::size_t{0});
         backend.stop();
     }
 
@@ -644,70 +677,67 @@ private slots:
     void nativeStreamWatchFollowsLinks()
     {
         if (!PipeWireStreamWatch::supported()) {
-            QSKIP("built without PipeWire support");
+            NT_SKIP("built without PipeWire support");
         }
-        if (QStandardPaths::findExecutable(QStringLiteral("pw-cat")).isEmpty()) {
-            QSKIP("pw-cat is not installed");
+        if (!nt::findExecutable("pw-cat").has_value()) {
+            NT_SKIP("pw-cat is not installed");
         }
-        const QString name = QStringLiteral("muz-watch-%1").arg(m_round);
+        const std::string name = "muz-watch-" + std::to_string(m_round);
         PipeWireStreamWatch watch;
-        muzaiten::test::NativeSignalSpy changed(watch.linkedSinkChanged);
-        QVERIFY(watch.start(name.toStdString()));
-        QProcess player;
-        player.start(QStringLiteral("pw-cat"),
-                     {QStringLiteral("--playback"), QStringLiteral("--target"), m_main,
-                      QStringLiteral("-P"), QStringLiteral("{ node.name = \"%1\" }").arg(name), path("long-a")});
-        QVERIFY(player.waitForStarted(3000));
-        QTRY_COMPARE_WITH_TIMEOUT(QString::fromStdString(watch.linkedSink()), m_main, 8000);
-        QVERIFY(m_graph->mixerMove(m_other));
-        QTRY_COMPARE_WITH_TIMEOUT(QString::fromStdString(watch.linkedSink()), m_other, 8000);
-        QTRY_VERIFY_WITH_TIMEOUT(!changed.isEmpty() && changed.last().first().toString() == m_other, 3000);
+        nt::SignalSpy changed(watch.linkedSinkChanged);
+        NT_VERIFY(watch.start(name));
+        nt::AsyncProcess player;
+        NT_VERIFY(player.start("pw-cat",
+            {"--playback", "--target", m_main, "-P", "{ node.name = \"" + name + "\" }", path("long-a").string()}));
+        NT_VERIFY(player.waitForStarted(3000));
+        NT_TRY_COMPARE_WITH_TIMEOUT(watch.linkedSink(), m_main, 8000);
+        NT_VERIFY(m_graph->mixerMove(m_other));
+        NT_TRY_COMPARE_WITH_TIMEOUT(watch.linkedSink(), m_other, 8000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(!changed.empty() && std::get<0>(changed.last()) == m_other, 3000);
         player.kill();
-        player.waitForFinished(3000);
-        QTRY_COMPARE_WITH_TIMEOUT(QString::fromStdString(watch.linkedSink()), QString(), 8000);
+        (void)player.waitForFinished(3000);
+        NT_TRY_COMPARE_WITH_TIMEOUT(watch.linkedSink(), std::string(), 8000);
         watch.stop();
     }
 
     void nativeStreamWatchDropsEndedRuns_data()
     {
-        QTest::addColumn<bool>("replaced");
-        QTest::newRow("stopped") << false;
-        QTest::newRow("replaced by another run") << true;
+        nt::addRow("stopped", false);
+        nt::addRow("replaced by another run", true);
     }
 
     // A report the watch queued before it was stopped, or before a new run
     // replaced it, is never delivered.
     void nativeStreamWatchDropsEndedRuns()
     {
-        QFETCH(bool, replaced);
+        const bool replaced = nt::fetch<bool>();
         if (!PipeWireStreamWatch::supported()) {
-            QSKIP("built without PipeWire support");
+            NT_SKIP("built without PipeWire support");
         }
-        if (QStandardPaths::findExecutable(QStringLiteral("pw-cat")).isEmpty()) {
-            QSKIP("pw-cat is not installed");
+        if (!nt::findExecutable("pw-cat").has_value()) {
+            NT_SKIP("pw-cat is not installed");
         }
-        const QString name = QStringLiteral("muz-watch-%1").arg(m_round);
+        const std::string name = "muz-watch-" + std::to_string(m_round);
         PipeWireStreamWatch watch;
-        muzaiten::test::NativeSignalSpy changed(watch.linkedSinkChanged);
-        QVERIFY(watch.start(name.toStdString()));
-        QProcess player;
-        player.start(QStringLiteral("pw-cat"),
-                     {QStringLiteral("--playback"), QStringLiteral("--target"), m_main,
-                      QStringLiteral("-P"), QStringLiteral("{ node.name = \"%1\" }").arg(name), path("long-a")});
-        QVERIFY(player.waitForStarted(3000));
+        nt::SignalSpy changed(watch.linkedSinkChanged);
+        NT_VERIFY(watch.start(name));
+        nt::AsyncProcess player;
+        NT_VERIFY(player.start("pw-cat",
+            {"--playback", "--target", m_main, "-P", "{ node.name = \"" + name + "\" }", path("long-a").string()}));
+        NT_VERIFY(player.waitForStarted(3000));
         // The route is known to the watch, and its report is still queued.
-        QVERIFY(PrivateAudioGraph::waitFor([&] { return QString::fromStdString(watch.linkedSink()) == m_main; }));
+        NT_VERIFY(nt::PrivateAudioGraph::waitFor([&] { return watch.linkedSink() == m_main; }));
         if (replaced) {
-            QVERIFY(watch.start((name + QStringLiteral("-other")).toStdString()));
+            NT_VERIFY(watch.start(name + "-other"));
         } else {
             watch.stop();
         }
-        QTest::qWait(500);
-        for (const QList<QVariant> &report : std::as_const(changed)) {
-            QVERIFY2(report.first().toString() != m_main, "a report from an ended run was delivered");
+        NT_WAIT(500);
+        for (const auto &report : changed) {
+            NT_VERIFY2(std::get<0>(report) != m_main, "a report from an ended run was delivered");
         }
         player.kill();
-        player.waitForFinished(3000);
+        (void)player.waitForFinished(3000);
         watch.stop();
     }
 
@@ -717,29 +747,28 @@ private slots:
     void endpointMonitorDropsEventsOfEndedRuns()
     {
         OutputEndpointMonitor monitor;
-        QVERIFY(monitor.start("pulsesink"));
-        QVERIFY(monitor.contains(m_other.toStdString()));
-        muzaiten::test::NativeSignalSpy removed(monitor.endpointRemoved);
+        NT_VERIFY(monitor.start("pulsesink"));
+        NT_VERIFY(monitor.contains(m_other));
+        nt::SignalSpy removed(monitor.endpointRemoved);
 
-        m_graph->removeModule(m_modules.take(m_other));
+        m_graph->removeModule(takeModule(m_modules, m_other));
         // The provider reports the removal on its own thread; it is queued here.
-        QThread::msleep(800);
+        std::this_thread::sleep_for(std::chrono::milliseconds(800));
         monitor.stop();
-        m_modules.insert(m_other, m_graph->addSink(m_other));
-        QVERIFY(monitor.start("pulsesink"));
-        QVERIFY(monitor.contains(m_other.toStdString()));
+        m_modules[m_other] = m_graph->addSink(m_other);
+        NT_VERIFY(monitor.start("pulsesink"));
+        NT_VERIFY(monitor.contains(m_other));
 
-        QTest::qWait(500);
-        QVERIFY(monitor.contains(m_other.toStdString()));
-        QCOMPARE(removed.count(), 0);
+        NT_WAIT(500);
+        NT_VERIFY(monitor.contains(m_other));
+        NT_COMPARE(removed.count(), std::size_t{0});
         monitor.stop();
     }
 
     void outputChangeDropsQueuedObservations_data()
     {
-        QTest::addColumn<QString>("transport");
-        QTest::newRow("pulse") << QStringLiteral("pulse");
-        QTest::newRow("native") << QStringLiteral("pipewire");
+        nt::addRow("pulse", std::string("pulse"));
+        nt::addRow("native", std::string("pipewire"));
     }
 
     // A mixer move is seen but not yet delivered when the user picks another
@@ -747,40 +776,40 @@ private slots:
     // the newer choice.
     void outputChangeDropsQueuedObservations()
     {
-        QFETCH(QString, transport);
+        const auto &transport = nt::fetch<std::string>();
         SKIP_UNLESS_TRANSPORT(transport);
-        const QString preferred = QStringLiteral("muz_pref_%1").arg(m_round);
-        const QString chosen = QStringLiteral("muz_chosen_%1").arg(m_round);
-        m_modules.insert(preferred, m_graph->addSink(preferred));
-        m_modules.insert(chosen, m_graph->addSink(chosen));
+        const std::string preferred = "muz_pref_" + std::to_string(m_round);
+        const std::string chosen = "muz_chosen_" + std::to_string(m_round);
+        m_modules[preferred] = m_graph->addSink(preferred);
+        m_modules[chosen] = m_graph->addSink(chosen);
         PlaybackProfile profile = transportProfile(transport);
-        profile.sharedEndpoint = preferred.toStdString();
+        profile.sharedEndpoint = preferred;
         GStreamerPlaybackBackend backend;
         backend.setProfile(profile);
-        muzaiten::test::NativeSignalSpy adopted(backend.sharedEndpointChosenExternally);
+        nt::SignalSpy adopted(backend.sharedEndpointChosenExternally);
         backend.play(url("long-a"));
-        QCOMPARE(awaitRoute(preferred), preferred);
-        QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
+        NT_COMPARE(awaitRoute(preferred), preferred);
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 8000);
 
         // No event processing from the move until the new output is chosen.
-        QVERIFY(m_graph->mixerMove(m_other));
-        QThread::msleep(300);
-        profile.sharedEndpoint = chosen.toStdString();
+        NT_VERIFY(m_graph->mixerMove(m_other));
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        profile.sharedEndpoint = chosen;
         backend.setProfile(profile);
 
         // As after an output change in the app, events run before the track
         // is reopened on the new output.
-        QTest::qWait(1500);
-        QCOMPARE(adopted.count(), 0);
-        QCOMPARE(QString::fromStdString(backend.outputStatus().preferredEndpoint), chosen);
+        NT_WAIT(1500);
+        NT_COMPARE(adopted.count(), std::size_t{0});
+        NT_COMPARE(backend.outputStatus().preferredEndpoint, chosen);
         backend.play(url("long-b"));
-        QCOMPARE(awaitRoute(chosen), chosen);
+        NT_COMPARE(awaitRoute(chosen), chosen);
         const auto target = m_graph->requestedTarget();
-        QVERIFY2(target.has_value(), "expected an active playback stream");
-        QCOMPARE(*target, chosen);
-        QTest::qWait(1500);
-        QCOMPARE(adopted.count(), 0);
-        QCOMPARE(m_graph->route(), chosen);
+        NT_VERIFY2(target.has_value(), "expected an active playback stream");
+        NT_COMPARE(*target, chosen);
+        NT_WAIT(1500);
+        NT_COMPARE(adopted.count(), std::size_t{0});
+        NT_COMPARE(m_graph->route(), chosen);
         backend.stop();
     }
 
@@ -789,35 +818,33 @@ private:
     // route seen when |ms| pass first. The sink element opens short-lived
     // streams of its own (a format probe before each stream, a reopen at a
     // sample-rate change), so two graph reads in a row can differ. The verdict
-    // comes from a single read: QTRY_* reads again to confirm a match and to
+    // comes from a single read: NT_TRY_* reads again to confirm a match and to
     // report a miss, and that read can land between two such streams.
-    QString awaitRoute(const QString &sink, int ms = 8000) const
+    std::string awaitRoute(const std::string &sink, int ms = 8000) const
     {
-        QString seen;
-        return QTest::qWaitFor([&] {
+        std::string seen;
+        return nt::waitFor([&] {
             seen = m_graph->route();
             return seen == sink;
         }, ms) ? sink : seen;
     }
 
-    QString path(const char *name) const
+    std::filesystem::path path(const char *name) const
     {
-        return m_dir.filePath(QString::fromLatin1(name) + QStringLiteral(".wav"));
+        return m_dir.filePath(std::string(name) + ".wav");
     }
 
     std::string url(const char *name) const
     {
-        return QUrl::fromLocalFile(path(name)).toEncoded().toStdString();
+        return muzaiten::native::fileUrlFromLocalPath(path(name).string());
     }
 
-    std::unique_ptr<PrivateAudioGraph> m_graph;
-    QTemporaryDir m_dir;
-    QHash<QString, QString> m_modules;
-    QString m_main;
-    QString m_other;
+    std::unique_ptr<nt::PrivateAudioGraph> m_graph;
+    nt::TempDir m_dir;
+    std::unordered_map<std::string, std::string> m_modules;
+    std::string m_main;
+    std::string m_other;
     int m_round = 0;
 };
 
-QTEST_GUILESS_MAIN(SharedOutputRoutingTest)
-
-#include "test_shared_output_routing.moc"
+NT_MAIN(SharedOutputRoutingTest)

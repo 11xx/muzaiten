@@ -967,58 +967,47 @@ add_test(NAME test_fold_han_data
 add_test(NAME test_fold_han_rare
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_fold_han_rare.py)
 
-add_executable(test_allocator_and_lazy_history
-    test_allocator_and_lazy_history.cpp
+muzaiten_add_native_test(
+    TARGET test_allocator_and_lazy_history
+    SOURCES test_allocator_and_lazy_history.cpp
+    LIBS testlib::core testlib::domain testlib::scrobble
 )
-target_include_directories(test_allocator_and_lazy_history PRIVATE ../src)
-target_link_libraries(test_allocator_and_lazy_history PRIVATE testlib::core testlib::domain testlib::scrobble Qt6::Core Qt6::Test)
-target_compile_features(test_allocator_and_lazy_history PRIVATE cxx_std_26)
-add_test(NAME test_allocator_and_lazy_history COMMAND test_allocator_and_lazy_history)
 
-add_executable(test_player_core
-    test_player_core.cpp
+muzaiten_add_native_test(
+    TARGET test_player_core
+    SOURCES test_player_core.cpp
+    LIBS testlib::player testlib::playback
 )
-target_include_directories(test_player_core PRIVATE ../src)
-target_link_libraries(test_player_core PRIVATE testlib::player testlib::playback Qt6::Core Qt6::Test)
-target_compile_features(test_player_core PRIVATE cxx_std_26)
-add_test(NAME test_player_core COMMAND test_player_core)
-set_tests_properties(test_player_core PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 add_test(NAME test_s0_fresh_like_state COMMAND test_player_core freshServiceLikeStateReplacesExisting)
-set_tests_properties(test_s0_fresh_like_state PROPERTIES TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+set_tests_properties(test_s0_fresh_like_state PROPERTIES TIMEOUT 30)
 
-add_executable(test_playback_analysis test_playback_analysis.cpp)
-target_include_directories(test_playback_analysis PRIVATE ../src)
-target_link_libraries(test_playback_analysis PRIVATE testlib::playback Qt6::Core Qt6::Test PkgConfig::GSTREAMER)
-target_compile_features(test_playback_analysis PRIVATE cxx_std_26)
-add_test(NAME test_playback_analysis COMMAND test_playback_analysis)
-set_tests_properties(test_playback_analysis PROPERTIES ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1")
-
-add_executable(test_gstreamer_playback
-    test_gstreamer_playback.cpp
+muzaiten_add_native_test(
+    TARGET test_playback_analysis
+    SOURCES test_playback_analysis.cpp
+    LIBS testlib::playback PkgConfig::GSTREAMER
+    ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
-target_include_directories(test_gstreamer_playback PRIVATE ../src)
-target_link_libraries(test_gstreamer_playback PRIVATE testlib::player testlib::playback Qt6::Core Qt6::Test PkgConfig::GSTREAMER)
-target_compile_features(test_gstreamer_playback PRIVATE cxx_std_26)
-add_test(NAME test_gstreamer_playback COMMAND test_gstreamer_playback)
-set_tests_properties(test_gstreamer_playback PROPERTIES TIMEOUT 300 ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1")
 
-add_executable(test_host_stream_fetcher
-    test_host_stream_fetcher.cpp
+muzaiten_add_native_test(
+    TARGET test_gstreamer_playback
+    SOURCES test_gstreamer_playback.cpp
+    LIBS testlib::player testlib::playback PkgConfig::GSTREAMER
+    TIMEOUT 300
+    ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
-target_include_directories(test_host_stream_fetcher PRIVATE ../src)
-target_link_libraries(test_host_stream_fetcher PRIVATE testlib::player testlib::playback Qt6::Core Qt6::Test PkgConfig::GSTREAMER)
-target_compile_features(test_host_stream_fetcher PRIVATE cxx_std_26)
-add_test(NAME test_host_stream_fetcher COMMAND test_host_stream_fetcher)
-set_tests_properties(test_host_stream_fetcher PROPERTIES ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1")
 
-add_executable(test_audio_device_control
-    test_audio_device_control.cpp
-    AudioDeviceFixtures.h
+muzaiten_add_native_test(
+    TARGET test_host_stream_fetcher
+    SOURCES test_host_stream_fetcher.cpp
+    LIBS testlib::player testlib::playback PkgConfig::GSTREAMER
+    ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
-target_include_directories(test_audio_device_control PRIVATE ../src)
-target_link_libraries(test_audio_device_control PRIVATE testlib::playback Qt6::Core Qt6::Test)
-target_compile_features(test_audio_device_control PRIVATE cxx_std_26)
-add_test(NAME test_audio_device_control COMMAND test_audio_device_control)
+
+muzaiten_add_native_test(
+    TARGET test_audio_device_control
+    SOURCES test_audio_device_control.cpp
+    LIBS testlib::playback
+)
 
 add_test(NAME test_ordinary_checkpoint_successor
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/test_ordinary_checkpoint_successor.py"
@@ -1027,41 +1016,32 @@ add_test(NAME test_ordinary_checkpoint_successor
 set_tests_properties(test_ordinary_checkpoint_successor PROPERTIES TIMEOUT 120 LABELS publication
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QPA_PLATFORMTHEME=")
 
-add_executable(test_shared_output_routing
-    test_shared_output_routing.cpp
-    PrivateAudioGraph.h
+muzaiten_add_native_test(
+    TARGET test_shared_output_routing
+    SOURCES
+        test_shared_output_routing.cpp
+        native_test/NativePrivateAudioGraph.h
+    LIBS testlib::playback PkgConfig::GSTREAMER
 )
-target_include_directories(test_shared_output_routing PRIVATE ../src)
-target_link_libraries(test_shared_output_routing PRIVATE testlib::playback Qt6::Core Qt6::Test PkgConfig::GSTREAMER)
-target_compile_features(test_shared_output_routing PRIVATE cxx_std_26)
-add_test(NAME test_shared_output_routing COMMAND test_shared_output_routing)
 
-add_executable(test_ipc_server
-    test_ipc_server.cpp
+muzaiten_add_native_test(
+    TARGET test_ipc_server
+    SOURCES test_ipc_server.cpp
+    LIBS testlib::ipc
 )
-target_include_directories(test_ipc_server PRIVATE ../src)
-target_link_libraries(test_ipc_server PRIVATE testlib::ipc Qt6::Core Qt6::Test)
-target_compile_features(test_ipc_server PRIVATE cxx_std_26)
-add_test(NAME test_ipc_server COMMAND test_ipc_server)
-set_tests_properties(test_ipc_server PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
-add_executable(test_shutdown_signal_guard
-    test_shutdown_signal_guard.cpp
+muzaiten_add_native_test(
+    TARGET test_shutdown_signal_guard
+    SOURCES test_shutdown_signal_guard.cpp
+    LIBS testlib::core
 )
-target_include_directories(test_shutdown_signal_guard PRIVATE ../src)
-target_link_libraries(test_shutdown_signal_guard PRIVATE testlib::core Qt6::Core Qt6::Test)
-target_compile_features(test_shutdown_signal_guard PRIVATE cxx_std_26)
-add_test(NAME test_shutdown_signal_guard COMMAND test_shutdown_signal_guard)
 
-add_executable(semantic_status_fixture
-    semantic_status_fixture.cpp
-    ../src/features/ProviderClient.cpp
-)
-target_include_directories(semantic_status_fixture PRIVATE ../src)
-target_link_libraries(semantic_status_fixture PRIVATE muzaiten_native Qt6::Core)
-target_compile_features(semantic_status_fixture PRIVATE cxx_std_26)
-target_compile_options(semantic_status_fixture PRIVATE
-    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+muzaiten_add_native_helper(
+    TARGET semantic_status_fixture
+    SOURCES
+        semantic_status_fixture.cpp
+        ../src/features/ProviderClient.cpp
+    LIBS muzaiten_native
 )
 muzaiten_add_native_test(
     TARGET test_semantic_status_process
@@ -1071,11 +1051,12 @@ muzaiten_add_native_test(
     TIMEOUT 30
 )
 
-add_executable(test_recovery_directory test_recovery_directory.cpp)
-target_link_libraries(test_recovery_directory PRIVATE testlib::runtime testlib::domain Qt6::Test)
-target_compile_features(test_recovery_directory PRIVATE cxx_std_26)
-add_test(NAME test_recovery_directory COMMAND test_recovery_directory)
-set_tests_properties(test_recovery_directory PROPERTIES TIMEOUT 30)
+muzaiten_add_native_test(
+    TARGET test_recovery_directory
+    SOURCES test_recovery_directory.cpp
+    LIBS testlib::runtime testlib::domain
+    TIMEOUT 30
+)
 
 # Offline matcher benchmark tool (dev only; not a registered test). Needs a real
 # library.sqlite copy: ./playlist_match_bench <library.sqlite> <playlist.jsonl ...>
@@ -1083,12 +1064,11 @@ set_tests_properties(test_recovery_directory PROPERTIES TIMEOUT 30)
 #   cmake -DMUZAITEN_BUILD_MATCH_BENCH=ON
 option(MUZAITEN_BUILD_MATCH_BENCH "Build the offline playlist-matcher benchmark tool" OFF)
 if(MUZAITEN_BUILD_MATCH_BENCH)
-add_executable(playlist_match_bench
-    ../tools/playlist-import/match_bench.cpp
+muzaiten_add_native_helper(
+    TARGET playlist_match_bench
+    SOURCES ../tools/playlist-import/match_bench.cpp
+    LIBS testlib::playlist
 )
-target_include_directories(playlist_match_bench PRIVATE ../src)
-target_link_libraries(playlist_match_bench PRIVATE testlib::playlist Qt6::Core)
-target_compile_features(playlist_match_bench PRIVATE cxx_std_26)
 endif()
 
 add_test(NAME test_headless_runtime_sliced_ipc
@@ -1102,28 +1082,20 @@ set_tests_properties(test_headless_runtime_sliced_ipc PROPERTIES
     ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
 
-add_executable(test_runtime_ipc_client test_runtime_ipc_client.cpp)
-add_dependencies(test_runtime_ipc_client muzaiten-runtime)
-target_include_directories(test_runtime_ipc_client PRIVATE ../src)
-target_link_libraries(test_runtime_ipc_client PRIVATE testlib::ipc Qt6::Core Qt6::Test)
-target_compile_features(test_runtime_ipc_client PRIVATE cxx_std_26)
-add_test(NAME test_runtime_ipc_client COMMAND test_runtime_ipc_client)
-set_tests_properties(test_runtime_ipc_client PROPERTIES
+muzaiten_add_native_test(
+    TARGET test_runtime_ipc_client
+    SOURCES test_runtime_ipc_client.cpp
+    LIBS testlib::ipc
+    DEPENDS muzaiten-runtime
     TIMEOUT 120
     ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
 
-add_executable(test_runtime_ipc_v2 test_runtime_ipc_v2.cpp)
-add_dependencies(test_runtime_ipc_v2 muzaiten-runtime muzaiten-artwork-signer)
-target_include_directories(test_runtime_ipc_v2 PRIVATE ../src)
-target_link_libraries(test_runtime_ipc_v2 PRIVATE testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core Qt6::Core Qt6::Test PkgConfig::TAGLIB)
-target_compile_features(test_runtime_ipc_v2 PRIVATE cxx_std_26)
-target_compile_options(test_runtime_ipc_v2 PRIVATE
-    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
-)
-add_test(NAME test_runtime_ipc_v2 COMMAND test_runtime_ipc_v2)
-# The end-to-end cases start separate legacy and Core runtimes and wait for clean shutdown.
-set_tests_properties(test_runtime_ipc_v2 PROPERTIES
+muzaiten_add_native_test(
+    TARGET test_runtime_ipc_v2
+    SOURCES test_runtime_ipc_v2.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime muzaiten-artwork-signer
     TIMEOUT 150
     ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_ARTWORK_SIGNER_BIN=$<TARGET_FILE:muzaiten-artwork-signer>;MUZAITEN_PREFERENCES_SAMPLE_MANIFEST=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_preferences_sample.extension.json;MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
@@ -1144,13 +1116,11 @@ add_test(NAME test_library_compact_restart COMMAND test_runtime_ipc_v2 libraryPr
 set_tests_properties(test_library_compact_restart PROPERTIES TIMEOUT 120
     ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1;MUZAITEN_LIBRARY_SCALE=2100")
 
-add_executable(test_startup_stall_regression test_startup_stall_regression.cpp)
-add_dependencies(test_startup_stall_regression muzaiten-runtime)
-target_include_directories(test_startup_stall_regression PRIVATE ../src)
-target_link_libraries(test_startup_stall_regression PRIVATE testlib::runtime testlib::ipc testlib::playback testlib::domain Qt6::Core Qt6::Test)
-target_compile_features(test_startup_stall_regression PRIVATE cxx_std_26)
-add_test(NAME test_startup_stall_regression COMMAND test_startup_stall_regression)
-set_tests_properties(test_startup_stall_regression PROPERTIES
+muzaiten_add_native_test(
+    TARGET test_startup_stall_regression
+    SOURCES test_startup_stall_regression.cpp
+    LIBS testlib::runtime testlib::ipc testlib::playback testlib::domain
+    DEPENDS muzaiten-runtime
     TIMEOUT 120
     ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
@@ -1173,79 +1143,76 @@ foreach(registered_test IN LISTS MUZAITEN_REGISTERED_TESTS)
     endif()
 endforeach()
 
-add_executable(test_taste_profile test_taste_profile.cpp)
-target_include_directories(test_taste_profile PRIVATE ../src)
-target_link_libraries(test_taste_profile PRIVATE testlib::db testlib::features testlib::reco Qt6::Core Qt6::Test)
-target_compile_features(test_taste_profile PRIVATE cxx_std_26)
-add_dependencies(test_taste_profile muzaiten)
-add_test(NAME test_taste_profile COMMAND test_taste_profile)
+muzaiten_add_native_test(
+    TARGET test_taste_profile
+    SOURCES test_taste_profile.cpp
+    LIBS testlib::db testlib::features testlib::reco
+    DEPENDS muzaiten
+)
 
-add_executable(test_taste_radio_appcore test_taste_radio_appcore.cpp)
-target_include_directories(test_taste_radio_appcore PRIVATE ../src)
-target_link_libraries(test_taste_radio_appcore PRIVATE testlib::runtime Qt6::Test)
-target_compile_features(test_taste_radio_appcore PRIVATE cxx_std_26)
-add_test(NAME test_taste_radio_appcore COMMAND test_taste_radio_appcore)
-set_tests_properties(test_taste_radio_appcore PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 45)
+muzaiten_add_native_test(
+    TARGET test_taste_radio_appcore
+    SOURCES test_taste_radio_appcore.cpp
+    LIBS testlib::runtime
+    TIMEOUT 45
+)
 
-add_executable(test_core_exact_content_identity test_core_exact_content_identity.cpp)
-target_include_directories(test_core_exact_content_identity PRIVATE ../src)
-target_link_libraries(test_core_exact_content_identity PRIVATE testlib::runtime testlib::domain Qt6::Test PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET})
-target_compile_features(test_core_exact_content_identity PRIVATE cxx_std_26)
-add_test(NAME test_core_exact_content_identity COMMAND test_core_exact_content_identity)
-set_tests_properties(test_core_exact_content_identity PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 90)
+muzaiten_add_native_test(
+    TARGET test_core_exact_content_identity
+    SOURCES test_core_exact_content_identity.cpp
+    LIBS testlib::runtime testlib::domain PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET}
+    TIMEOUT 90
+)
 
-add_executable(test_core_chromaprint_evidence test_core_chromaprint_evidence.cpp)
-target_include_directories(test_core_chromaprint_evidence PRIVATE ../src)
-target_link_libraries(test_core_chromaprint_evidence PRIVATE testlib::runtime testlib::domain testlib::audio_fingerprint Qt6::Test PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET})
-target_compile_features(test_core_chromaprint_evidence PRIVATE cxx_std_26)
-add_dependencies(test_core_chromaprint_evidence muzaiten mdm-conform)
-add_test(NAME test_core_chromaprint_evidence COMMAND test_core_chromaprint_evidence)
-set_tests_properties(test_core_chromaprint_evidence PROPERTIES
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_BINARY=$<TARGET_FILE:muzaiten>;MDM_CONFORM_BINARY=$<TARGET_FILE:mdm-conform>"
-    TIMEOUT 120)
+muzaiten_add_native_test(
+    TARGET test_core_chromaprint_evidence
+    SOURCES test_core_chromaprint_evidence.cpp
+    LIBS testlib::runtime testlib::domain testlib::audio_fingerprint PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET}
+    DEPENDS muzaiten mdm-conform
+    TIMEOUT 120
+    ENVIRONMENT "MUZAITEN_BINARY=$<TARGET_FILE:muzaiten>;MDM_CONFORM_BINARY=$<TARGET_FILE:mdm-conform>"
+)
 
-add_executable(test_core_local_audio_match test_core_local_audio_match.cpp)
-target_include_directories(test_core_local_audio_match PRIVATE ../src)
-target_link_libraries(test_core_local_audio_match PRIVATE testlib::runtime testlib::domain testlib::audio_fingerprint Qt6::Test PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET})
-target_compile_features(test_core_local_audio_match PRIVATE cxx_std_26)
-add_dependencies(test_core_local_audio_match muzaiten mdm-conform)
-add_test(NAME test_core_local_audio_match COMMAND test_core_local_audio_match)
-set_tests_properties(test_core_local_audio_match PROPERTIES
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_BINARY=$<TARGET_FILE:muzaiten>;MDM_CONFORM_BINARY=$<TARGET_FILE:mdm-conform>"
-    TIMEOUT 120)
+muzaiten_add_native_test(
+    TARGET test_core_local_audio_match
+    SOURCES test_core_local_audio_match.cpp
+    LIBS testlib::runtime testlib::domain testlib::audio_fingerprint PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET}
+    DEPENDS muzaiten mdm-conform
+    TIMEOUT 120
+    ENVIRONMENT "MUZAITEN_BINARY=$<TARGET_FILE:muzaiten>;MDM_CONFORM_BINARY=$<TARGET_FILE:mdm-conform>"
+)
 
-add_executable(test_core_authority_resolver test_core_authority_resolver.cpp)
-target_include_directories(test_core_authority_resolver PRIVATE ../src)
-target_link_libraries(test_core_authority_resolver PRIVATE testlib::runtime testlib::domain testlib::authority testlib::audio_fingerprint Qt6::Test PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET})
-target_compile_features(test_core_authority_resolver PRIVATE cxx_std_26)
-add_dependencies(test_core_authority_resolver muzaiten mdm-conform)
-add_test(NAME test_core_authority_resolver COMMAND test_core_authority_resolver)
-set_tests_properties(test_core_authority_resolver PROPERTIES
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_BINARY=$<TARGET_FILE:muzaiten>;MDM_CONFORM_BINARY=$<TARGET_FILE:mdm-conform>"
-    TIMEOUT 120)
+muzaiten_add_native_test(
+    TARGET test_core_authority_resolver
+    SOURCES test_core_authority_resolver.cpp
+    LIBS testlib::runtime testlib::domain testlib::authority testlib::audio_fingerprint PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET}
+    DEPENDS muzaiten mdm-conform
+    TIMEOUT 120
+    ENVIRONMENT "MUZAITEN_BINARY=$<TARGET_FILE:muzaiten>;MDM_CONFORM_BINARY=$<TARGET_FILE:mdm-conform>"
+)
 
-add_executable(test_radio_jit test_radio_jit.cpp)
-target_include_directories(test_radio_jit PRIVATE ../src)
-target_link_libraries(test_radio_jit PRIVATE testlib::runtime Qt6::Test)
-target_compile_features(test_radio_jit PRIVATE cxx_std_26)
-add_test(NAME test_radio_jit COMMAND test_radio_jit)
-set_tests_properties(test_radio_jit PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 45)
+muzaiten_add_native_test(
+    TARGET test_radio_jit
+    SOURCES test_radio_jit.cpp
+    LIBS testlib::runtime
+    TIMEOUT 45
+)
 
-add_executable(test_queue_autoplay test_queue_autoplay.cpp)
-target_include_directories(test_queue_autoplay PRIVATE ../src)
-target_link_libraries(test_queue_autoplay PRIVATE testlib::runtime Qt6::Test)
-target_compile_features(test_queue_autoplay PRIVATE cxx_std_26)
-add_dependencies(test_queue_autoplay muzaiten)
-add_test(NAME test_queue_autoplay COMMAND test_queue_autoplay)
-set_tests_properties(test_queue_autoplay PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)
+muzaiten_add_native_test(
+    TARGET test_queue_autoplay
+    SOURCES test_queue_autoplay.cpp
+    LIBS testlib::runtime
+    DEPENDS muzaiten
+    TIMEOUT 60
+)
 
-add_executable(test_radio_start_preparation test_radio_start_preparation.cpp)
-target_include_directories(test_radio_start_preparation PRIVATE ../src)
-target_link_libraries(test_radio_start_preparation PRIVATE testlib::runtime Qt6::Test)
-target_compile_features(test_radio_start_preparation PRIVATE cxx_std_26)
-add_dependencies(test_radio_start_preparation muzaiten)
-add_test(NAME test_radio_start_preparation COMMAND test_radio_start_preparation)
-set_tests_properties(test_radio_start_preparation PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)
+muzaiten_add_native_test(
+    TARGET test_radio_start_preparation
+    SOURCES test_radio_start_preparation.cpp
+    LIBS testlib::runtime
+    DEPENDS muzaiten
+    TIMEOUT 60
+)
 
 add_executable(test_lastfm_build_credentials test_lastfm_build_credentials.cpp)
 set_target_properties(test_lastfm_build_credentials PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
@@ -1263,22 +1230,24 @@ set_tests_properties(test_lastfm_build_inputs PROPERTIES TIMEOUT 120)
 add_test(NAME test_fold_han_notice
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_fold_han_notice.py)
 
-add_executable(test_catalogue_projection test_catalogue_projection.cpp)
-target_include_directories(test_catalogue_projection PRIVATE ../src)
-target_link_libraries(test_catalogue_projection PRIVATE testlib::catalogue_search Qt6::Core Qt6::Test)
-target_compile_features(test_catalogue_projection PRIVATE cxx_std_26)
-add_test(NAME test_catalogue_projection COMMAND test_catalogue_projection)
+muzaiten_add_native_test(
+    TARGET test_catalogue_projection
+    SOURCES test_catalogue_projection.cpp
+    LIBS testlib::catalogue_search
+)
 
-add_executable(test_history_affinity_projection test_history_affinity_projection.cpp)
-target_include_directories(test_history_affinity_projection PRIVATE ../src)
-target_link_libraries(test_history_affinity_projection PRIVATE testlib::reco testlib::search testlib::domain testlib::musicdata Qt6::Core Qt6::Test)
-target_compile_features(test_history_affinity_projection PRIVATE cxx_std_26)
-add_test(NAME test_history_affinity_projection COMMAND test_history_affinity_projection)
+muzaiten_add_native_test(
+    TARGET test_history_affinity_projection
+    SOURCES test_history_affinity_projection.cpp
+    LIBS testlib::reco testlib::search testlib::domain testlib::musicdata
+)
 
-add_executable(test_local_catalogue_browse_scale test_local_catalogue_browse_scale.cpp)
-target_include_directories(test_local_catalogue_browse_scale PRIVATE ../src)
-target_link_libraries(test_local_catalogue_browse_scale PRIVATE testlib::runtime testlib::domain testlib::musicdata testlib::core Qt6::Core Qt6::Test ${MUZAITEN_SQLITE_TARGET})
-target_compile_features(test_local_catalogue_browse_scale PRIVATE cxx_std_26)
+muzaiten_add_native_test(
+    TARGET test_local_catalogue_browse_scale
+    SOURCES test_local_catalogue_browse_scale.cpp
+    LIBS testlib::runtime testlib::domain testlib::musicdata testlib::core ${MUZAITEN_SQLITE_TARGET}
+    NO_CTEST
+)
 add_test(NAME test_local_catalogue_browse_scale COMMAND test_local_catalogue_browse_scale
     highMetadataBrowseInvariants rejectTrailingEvidence)
 

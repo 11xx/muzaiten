@@ -4,99 +4,122 @@
 #include "app/AppCore.h"
 #include "runtime/QueueSession.h"
 #undef private
-#include "RuntimeFixture.h"
-#include "TestJsonQt.h"
+
 #include "core/MediaRef.h"
 #include "db/Database.h"
 #include "db/SettingsStore.h"
 #include "extensions/ExtensionHost.h"
 #include "extensions/ExtensionManifest.h"
 #include "musicdata/TypeId.h"
+#include "native/Fs.h"
+#include "native/Json.h"
 #include "player/PlayerCore.h"
 #include "runtime/RuntimeIpcV2.h"
 
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QTemporaryDir>
-#include <QUrl>
+#include "native_test/NativeRuntimeFixture.h"
+#include "native_test/NativeTest.h"
+#include "native_test/NativeTestSupport.h"
+
+#include <sys/stat.h>
+
+#include <cstdlib>
+#include <filesystem>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <unordered_set>
+#include <vector>
 
 namespace {
-QJsonObject toQObj(const muzaiten::native::Json &j)
+
+using muzaiten::native::Json;
+
+std::vector<std::string> splitNonEmptyLines(const std::string &text)
 {
-    return QJsonDocument::fromJson(muzaiten::jsonqt::toJsonBytes(j)).object();
+    std::vector<std::string> out;
+    std::size_t start = 0;
+    while (start < text.size()) {
+        const auto nl = text.find('\n', start);
+        const std::size_t end = (nl == std::string::npos) ? text.size() : nl;
+        if (end > start) {
+            out.emplace_back(text.substr(start, end - start));
+        }
+        if (nl == std::string::npos) break;
+        start = nl + 1;
+    }
+    return out;
 }
-QJsonArray toQArr(const muzaiten::native::Json &j)
-{
-    return QJsonDocument::fromJson(muzaiten::jsonqt::toJsonBytes(j)).array();
-}
-muzaiten::native::Json fromQObj(const QJsonObject &o)
-{
-    return muzaiten::jsonqt::parseJsonObject(QJsonDocument(o).toJson(QJsonDocument::Compact))
-        .value_or(muzaiten::native::Json::object());
-}
-muzaiten::native::Json fromQArr(const QJsonArray &a)
-{
-    return muzaiten::jsonqt::parseJsonArray(QJsonDocument(a).toJson(QJsonDocument::Compact))
-        .value_or(muzaiten::native::Json::array());
-}
+
 } // namespace
 
-using namespace Qt::StringLiterals;
+class QueueAutoplayTest final {
+public:
+    NT_SUITE(QueueAutoplayTest)
+        NT_CASE(manualSingleSeedPreservesOccurrenceAndPosition)
+        NT_CASE(staleTailAndPlayNextCancelPreparedBatch)
+        NT_CASE(repeatAndStopAfterFenceAutomaticWork)
+        NT_CASE(looseFileAndUnknownCursorStayManual)
+        NT_CASE(explicitRadioUsesTemporaryAutoplay)
+        NT_CASE(mixedQueueUsesOnlyTheTailAccountAndHonorsPaging)
+        NT_CASE(finiteEnqueueStaysAfterSelectionAcrossTimingAndInFlight)
+        NT_CASE(finitePlayPlayNextDuplicatesEditsAndUndo)
+        NT_CASE(finiteRepeatExpiredCursorRetryExhaustionAndStaleContext)
+        NT_CASE(additiveActionsPreserveGeneratedSeparatorAndExactBoundary)
+        NT_CASE(corruptPersistedAutoplayRunIsIgnored)
+        NT_CASE(manifestRecommendationLabelValidation)
+        NT_CASE(multiSourceMixedQueuePreferenceAndLabels)
+        NT_CASE(perOccurrenceGeneratedProvenanceSurvivesRestartAndRejectsMalformedOrManual)
+    NT_END_SUITE()
 
-class QueueAutoplayTest final : public QObject {
-    Q_OBJECT
-    std::unique_ptr<QTemporaryDir> root;
-    std::unique_ptr<RuntimeFixture> runtime;
-    QVector<Track> library;
+private:
+    std::unique_ptr<nt::TempDir> root;
+    std::unique_ptr<nt::RuntimeFixture> runtime;
+    std::vector<Track> library;
 
     void start()
     {
-        runtime = std::make_unique<RuntimeFixture>();
-        QVERIFY2(runtime->start(), qPrintable(runtime->startupError()));
+        runtime = std::make_unique<nt::RuntimeFixture>();
+        NT_VERIFY2(runtime->start(), runtime->startupError().c_str());
         auto &core = runtime->core();
         for (int i = 0; i < 18; ++i) {
             Track t;
-            const QString fname = u"track-%1.flac"_s.arg(i);
-            const QString fpath = root->filePath(fname);
-            t.parentDir = root->path().toStdString();
-            t.filename = fname.toStdString();
-            t.path = fpath.toStdString();
+            const std::string fname = "track-" + std::to_string(i) + ".flac";
+            const std::string fpath = root->filePathString(fname);
+            t.parentDir = root->pathString();
+            t.filename = fname;
+            t.path = fpath;
             t.artistName = t.albumArtistName = "Artist " + std::to_string(i);
             t.albumTitle = "Album " + std::to_string(i);
             t.title = "Song " + std::to_string(i);
             t.codec = "flac";
             t.durationMs = 180000;
-            QFile file(fpath);
-            QVERIFY(file.open(QIODevice::WriteOnly));
-            QVERIFY(core.database()->upsertTrack(t));
-            library.append(t);
+            NT_VERIFY(nt::writeFile(fpath, ""));
+            NT_VERIFY(core.database()->upsertTrack(t));
+            library.push_back(t);
         }
         core.setRadioBatchSize(4);
     }
 
-    QJsonObject load(const QJsonObject &args = {})
+    Json load(const Json &args = Json::object())
     {
-        return toQObj(runtime->core().m_runtimeIpcV2->dispatch("queue-load-more", fromQObj(args), "test", 1).value());
+        return runtime->core().m_runtimeIpcV2->dispatch("queue-load-more", args, "test", 1).value();
     }
 
-    QString extensionMediaUri(const QString &extensionId)
+    std::string extensionMediaUri(const std::string &extensionId)
     {
-        const QString mediaDir = root->filePath(u"data/extensions-data/"_s + extensionId);
-        if (!QDir().mkpath(mediaDir)) return {};
-        const QString mediaPath = QDir(mediaDir).filePath(u"track-0.flac"_s);
-        QFile mediaFile(mediaPath);
-        if (!mediaFile.open(QIODevice::WriteOnly)) return {};
-        mediaFile.close();
-        return QUrl::fromLocalFile(mediaPath).toString();
+        const std::string relDir = "data/extensions-data/" + extensionId;
+        if (!root->mkpath(relDir)) return {};
+        const auto mediaPath = root->filePath(relDir + "/track-0.flac");
+        if (!nt::writeFile(mediaPath, "")) return {};
+        return muzaiten::native::fileUrlFromLocalPath(mediaPath.string());
     }
 
-private slots:
+public:
     void init()
     {
-        root = std::make_unique<QTemporaryDir>();
-        QVERIFY(root->isValid());
-        qputenv("MUZAITEN_STATE_ROOT", root->path().toUtf8());
+        root = std::make_unique<nt::TempDir>();
+        NT_VERIFY(root->isValid());
+        ::setenv("MUZAITEN_STATE_ROOT", root->pathString().c_str(), 1);
     }
 
     void cleanup()
@@ -111,54 +134,54 @@ private slots:
         start();
         auto &core = runtime->core();
         auto *player = core.player();
-        QCOMPARE(core.queueAutoplaySource(), std::string{});
+        NT_COMPARE(core.queueAutoplaySource(), std::string{});
         player->appendAndPlay(library[0]);
         player->backend()->seek(24000);
         const auto id = player->currentTrack().queueOccurrenceId;
         const auto playback = player->currentPlaybackSessionId();
-        QVERIFY(!core.queueAutoplay());
-        QCOMPARE(core.queueAutoplaySource(), std::string("Local Radio"));
-        const auto stBefore = toQObj(core.ipcStatus());
-        QVERIFY(stBefore[u"queue_can_generate"_s].toBool());
-        QCOMPARE(stBefore[u"queue"_s].toObject()[u"queue_autoplay_source"_s].toString(), u"Local Radio"_s);
-        QVERIFY(!load({{u"paging"_s, true}})[u"loading"_s].toBool());
-        QCOMPARE(player->queue().size(), std::size_t{1});
+        NT_VERIFY(!core.queueAutoplay());
+        NT_COMPARE(core.queueAutoplaySource(), std::string("Local Radio"));
+        const auto stBefore = core.ipcStatus();
+        NT_VERIFY(stBefore.value("queue_can_generate", false));
+        NT_COMPARE(stBefore["queue"].value("queue_autoplay_source", std::string()), std::string("Local Radio"));
+        NT_VERIFY(!load({{"paging", true}}).value("loading", false));
+        NT_COMPARE(player->queue().size(), std::size_t{1});
         const auto loadStart = load();
-        QVERIFY(loadStart[u"loading"_s].toBool());
-        QCOMPARE(loadStart[u"queue_autoplay_source"_s].toString(), u"Local Radio"_s);
+        NT_VERIFY(loadStart.value("loading", false));
+        NT_COMPARE(loadStart.value("queue_autoplay_source", std::string()), std::string("Local Radio"));
         load();
-        QTRY_VERIFY(!core.dynamicQueueLoading());
-        QCOMPARE(player->queue().size(), std::size_t{5});
-        QCOMPARE(player->currentTrack().queueOccurrenceId, id);
-        QCOMPARE(player->currentPlaybackSessionId(), playback);
-        QCOMPARE(player->backend()->position(), 24000);
-        QCOMPARE(player->backend()->state(), PlaybackBackend::State::Playing);
-        QVERIFY(!player->radioActive());
+        NT_TRY_VERIFY(!core.dynamicQueueLoading());
+        NT_COMPARE(player->queue().size(), std::size_t{5});
+        NT_COMPARE(player->currentTrack().queueOccurrenceId, id);
+        NT_COMPARE(player->currentPlaybackSessionId(), playback);
+        NT_COMPARE(player->backend()->position(), std::int64_t{24000});
+        NT_COMPARE(player->backend()->state(), PlaybackBackend::State::Playing);
+        NT_VERIFY(!player->radioActive());
         const auto &generated = core.m_queueSession->generatedOccurrenceIds();
-        QVERIFY(!generated.contains(id));
+        NT_VERIFY(!generated.contains(id));
         for (std::size_t i = 1; i < player->queue().size(); ++i) {
             const auto &row = player->queue()[i];
-            QVERIFY(generated.contains(row.queueOccurrenceId));
-            QVERIFY(row.path != library[0].path);
+            NT_VERIFY(generated.contains(row.queueOccurrenceId));
+            NT_VERIFY(row.path != library[0].path);
         }
         const Track firstPickTrack = player->queue()[1];
         const auto firstPick = firstPickTrack.queueOccurrenceId;
         // User-queueing a track with the same path as an existing generated pick
         // must keep is_generated scoped strictly per occurrence_id.
         core.submitQueueTracks({firstPickTrack}, AppCore::QueuePlacement::Append);
-        QCOMPARE(player->queue()[1].path, firstPickTrack.path);
-        QVERIFY(!generated.contains(player->queue()[1].queueOccurrenceId));
-        QCOMPARE(player->queue()[2].queueOccurrenceId, firstPick);
+        NT_COMPARE(player->queue()[1].path, firstPickTrack.path);
+        NT_VERIFY(!generated.contains(player->queue()[1].queueOccurrenceId));
+        NT_COMPARE(player->queue()[2].queueOccurrenceId, firstPick);
 
-        const auto queueResp = toQObj(core.dispatchIpcCommand("queue", muzaiten::native::Json::object(), "test", 1));
-        QCOMPARE(queueResp[u"queue_autoplay_source"_s].toString(), u"Local Radio"_s);
-        const auto tracksJson = queueResp[u"tracks"_s].toArray();
-        QCOMPARE(static_cast<std::size_t>(tracksJson.size()), player->queue().size());
-        QVERIFY(!tracksJson[0].toObject().value(u"is_generated"_s).toBool());
-        QVERIFY(!tracksJson[1].toObject().value(u"is_generated"_s).toBool());
-        QCOMPARE(tracksJson[1].toObject().value(u"path"_s).toString(), QString::fromStdString(firstPickTrack.path));
-        QCOMPARE(tracksJson[2].toObject().value(u"path"_s).toString(), QString::fromStdString(firstPickTrack.path));
-        QVERIFY(tracksJson[2].toObject().value(u"is_generated"_s).toBool());
+        const auto queueResp = core.dispatchIpcCommand("queue", Json::object(), "test", 1);
+        NT_COMPARE(queueResp.value("queue_autoplay_source", std::string()), std::string("Local Radio"));
+        const auto &tracksJson = queueResp["tracks"];
+        NT_COMPARE(tracksJson.size(), player->queue().size());
+        NT_VERIFY(!tracksJson[0].value("is_generated", false));
+        NT_VERIFY(!tracksJson[1].value("is_generated", false));
+        NT_COMPARE(tracksJson[1].value("path", std::string()), firstPickTrack.path);
+        NT_COMPARE(tracksJson[2].value("path", std::string()), firstPickTrack.path);
+        NT_VERIFY(tracksJson[2].value("is_generated", false));
     }
 
     void staleTailAndPlayNextCancelPreparedBatch()
@@ -168,20 +191,20 @@ private slots:
         auto *player = core.player();
         player->appendAndPlay(library[0]);
         core.requestMoreDynamicQueueTracks();
-        QVERIFY(core.dynamicQueueLoading());
+        NT_VERIFY(core.dynamicQueueLoading());
         player->appendTracks({library[1]});
-        QTRY_VERIFY(!core.dynamicQueueLoading());
-        QCOMPARE(player->queue().size(), std::size_t{2});
+        NT_TRY_VERIFY(!core.dynamicQueueLoading());
+        NT_COMPARE(player->queue().size(), std::size_t{2});
         core.requestMoreDynamicQueueTracks();
         player->playTracksNext({library[2]});
-        QTRY_VERIFY(!core.dynamicQueueLoading());
-        QCOMPARE(player->queue().size(), std::size_t{3});
-        QCOMPARE(player->queue()[1].path, library[2].path);
-        QCOMPARE(player->queue().back().path, library[1].path);
+        NT_TRY_VERIFY(!core.dynamicQueueLoading());
+        NT_COMPARE(player->queue().size(), std::size_t{3});
+        NT_COMPARE(player->queue()[1].path, library[2].path);
+        NT_COMPARE(player->queue().back().path, library[1].path);
         core.setQueueAutoplay(true);
-        QTRY_COMPARE(player->queue().size(), std::size_t{7});
-        QCOMPARE(player->queue()[1].path, library[2].path);
-        QCOMPARE(player->queue()[2].path, library[1].path);
+        NT_TRY_COMPARE(player->queue().size(), std::size_t{7});
+        NT_COMPARE(player->queue()[1].path, library[2].path);
+        NT_COMPARE(player->queue()[2].path, library[1].path);
     }
 
     void repeatAndStopAfterFenceAutomaticWork()
@@ -191,18 +214,18 @@ private slots:
         auto *player = core.player();
         player->appendAndPlay(library[0]);
         core.setQueueAutoplay(true);
-        QVERIFY(core.dynamicQueueLoading());
+        NT_VERIFY(core.dynamicQueueLoading());
         player->setRepeatMode(RepeatMode::All);
-        QTRY_VERIFY(!core.dynamicQueueLoading());
-        QCOMPARE(player->queue().size(), std::size_t{1});
+        NT_TRY_VERIFY(!core.dynamicQueueLoading());
+        NT_COMPARE(player->queue().size(), std::size_t{1});
         player->setRepeatMode(RepeatMode::Off);
         core.maybeTopUpDynamicQueue(0);
-        QVERIFY(core.dynamicQueueLoading());
+        NT_VERIFY(core.dynamicQueueLoading());
         player->armStopAfterCompletions(1);
-        QTRY_VERIFY(!core.dynamicQueueLoading());
-        QCOMPARE(player->queue().size(), std::size_t{1});
+        NT_TRY_VERIFY(!core.dynamicQueueLoading());
+        NT_COMPARE(player->queue().size(), std::size_t{1});
         player->cancelStopAfter();
-        QTRY_COMPARE(player->queue().size(), std::size_t{5});
+        NT_TRY_COMPARE(player->queue().size(), std::size_t{5});
     }
 
     void looseFileAndUnknownCursorStayManual()
@@ -210,23 +233,23 @@ private slots:
         start();
         auto &core = runtime->core();
         Track loose;
-        loose.path = root->filePath(u"loose.flac"_s).toStdString();
+        loose.path = root->filePathString("loose.flac");
         core.player()->resetQueue({loose}, 0);
-        QVERIFY(!core.queueCanGenerate());
-        QVERIFY(!load()[u"loading"_s].toBool());
+        NT_VERIFY(!core.queueCanGenerate());
+        NT_VERIFY(!load().value("loading", false));
         core.player()->resetQueue({library[0]}, 0);
         core.player()->playAt(0);
         AppCore::DynamicQueueContinuation cont;
         cont.kind = "unknown";
-        cont.nextCursor = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+        cont.nextCursor = nt::randomUuid();
         cont.tail = core.player()->queue()[0].queueOccurrenceId;
         core.m_dynamicQueueContinuation = cont;
         core.setQueueAutoplay(true);
         const auto serial = core.m_queueRequestSerial;
-        QVERIFY(!load({{u"paging"_s, true}})[u"loading"_s].toBool());
-        QCOMPARE(core.m_queueRequestSerial, serial);
+        NT_VERIFY(!load({{"paging", true}}).value("loading", false));
+        NT_COMPARE(core.m_queueRequestSerial, serial);
         load();
-        QCOMPARE(core.m_queueRequestSerial, serial + 1);
+        NT_COMPARE(core.m_queueRequestSerial, serial + 1);
     }
 
     void explicitRadioUsesTemporaryAutoplay()
@@ -235,30 +258,28 @@ private slots:
         auto &core = runtime->core();
         core.player()->appendAndPlay(library[0]);
         const auto id = core.player()->currentTrack().queueOccurrenceId;
-        QVERIFY(core.startRadio(library[0].path));
-        QVERIFY(core.queueAutoplay());
+        NT_VERIFY(core.startRadio(library[0].path));
+        NT_VERIFY(core.queueAutoplay());
         core.setQueueAutoplay(false);
-        QTRY_VERIFY(!core.radioLoading());
-        QCOMPARE(core.player()->currentTrack().queueOccurrenceId, id);
-        QCOMPARE(core.player()->queue().size(), std::size_t{4});
+        NT_TRY_VERIFY(!core.radioLoading());
+        NT_COMPARE(core.player()->currentTrack().queueOccurrenceId, id);
+        NT_COMPARE(core.player()->queue().size(), std::size_t{4});
         for (std::size_t i = 1; i < core.player()->queue().size(); ++i)
-            QVERIFY(core.m_queueSession->generatedOccurrenceIds().contains(
+            NT_VERIFY(core.m_queueSession->generatedOccurrenceIds().contains(
                 core.player()->queue()[i].queueOccurrenceId));
         core.maybeTopUpRadioQueue();
-        QVERIFY(!core.radioLoading());
+        NT_VERIFY(!core.radioLoading());
         core.setQueueAutoplay(true);
         core.stopRadio();
-        QVERIFY(!core.queueAutoplay());
+        NT_VERIFY(!core.queueAutoplay());
     }
 
     void mixedQueueUsesOnlyTheTailAccountAndHonorsPaging()
     {
-        const auto id = u"fixture.queue.radio"_s;
-        const auto dir = root->filePath(u"data/extensions"_s);
-        QVERIFY(QDir().mkpath(dir));
-        QFile script(root->filePath(u"radio.py"_s));
-        QVERIFY(script.open(QIODevice::WriteOnly));
-        script.write(R"PY(#!/usr/bin/python3
+        const std::string id = "fixture.queue.radio";
+        NT_VERIFY(root->mkpath("data/extensions"));
+        const std::string scriptPath = root->filePathString("radio.py");
+        NT_VERIFY(nt::writeFile(scriptPath, R"PY(#!/usr/bin/python3
 import json, sys
 owner, log = sys.argv[1:]
 failed = False
@@ -297,97 +318,93 @@ for line in sys.stdin:
             break
         else:
             send("reply", id=rid, error=dict(context, code="unavailable"))
-)PY");
-        script.close();
-        QVERIFY(script.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
-        QFile log(root->filePath(u"radio.log"_s));
-        const auto service = u"test-music"_s;
-        const QJsonObject manifest{
-            {u"manifest_version"_s, 1}, {u"id"_s, id}, {u"name"_s, u"Radio fixture"_s}, {u"version"_s, u"1.0.0"_s},
-            {u"executable"_s, script.fileName()}, {u"args"_s, QJsonArray{id, log.fileName()}},
-            {u"protocol_versions"_s, QJsonArray{1}},
-            {u"capabilities"_s, QJsonArray{u"connections"_s, u"catalogue"_s, u"media.resolve"_s}},
-            {u"optional_capabilities"_s, QJsonArray{u"radio"_s}},
-            {u"services"_s, QJsonArray{service}},
-            {u"service_items"_s, QJsonObject{
-                {u"recording"_s, QJsonObject{{u"service"_s, service}, {u"item"_s, u"recording"_s}, {u"playable"_s, true}}},
-                {u"playlist"_s, QJsonObject{{u"service"_s, service}, {u"item"_s, u"playlist"_s}}},
+)PY"));
+        NT_COMPARE(::chmod(scriptPath.c_str(), 0700), 0);
+        const std::string logPath = root->filePathString("radio.log");
+        const std::string service = "test-music";
+        const Json manifest{
+            {"manifest_version", 1}, {"id", id}, {"name", "Radio fixture"}, {"version", "1.0.0"},
+            {"executable", scriptPath}, {"args", Json::array({id, logPath})},
+            {"protocol_versions", Json::array({1})},
+            {"capabilities", Json::array({"connections", "catalogue", "media.resolve"})},
+            {"optional_capabilities", Json::array({"radio"})},
+            {"services", Json::array({service})},
+            {"service_items", Json{
+                {"recording", Json{{"service", service}, {"item", "recording"}, {"playable", true}}},
+                {"playlist", Json{{"service", service}, {"item", "playlist"}}},
             }},
-            {u"destinations"_s, QJsonArray{QJsonObject{{u"id"_s, u"home"_s}, {u"label"_s, u"Home"_s}}}},
+            {"destinations", Json::array({Json{{"id", "home"}, {"label", "Home"}}})},
         };
-        QFile file(QDir(dir).filePath(id + u".extension.json"_s));
-        QVERIFY(file.open(QIODevice::WriteOnly));
-        file.write(QJsonDocument(manifest).toJson());
-        file.close();
+        NT_VERIFY(nt::writeFile(root->filePath("data/extensions/" + id + ".extension.json"), manifest.dump()));
         start();
         auto &core = runtime->core();
         auto *host = core.extensionHost();
         auto *player = core.player();
-        const std::string idStd = id.toStdString();
-        QTRY_VERIFY(toQObj(host->handleIpc("extensions-status", muzaiten::native::Json::object()))[u"storage_ready"_s].toBool());
-        QVERIFY(host->setEnabled(idStd, true, false, {"radio"}));
-        QVERIFY(toQObj(host->handleIpc("extensions-connect", fromQObj({{u"id"_s, id}})))[u"ok"_s].toBool());
-        QTRY_VERIFY(!host->activeConnectionId(idStd).empty());
+        NT_TRY_VERIFY(host->handleIpc("extensions-status", Json::object()).value("storage_ready", false));
+        NT_VERIFY(host->setEnabled(id, true, false, {"radio"}));
+        NT_VERIFY(host->handleIpc("extensions-connect", Json{{"id", id}}).value("ok", false));
+        NT_TRY_VERIFY(!host->activeConnectionId(id).empty());
         Track remote;
-        remote.path = MediaRef{idStd, "seed"}.toUri();
+        remote.path = MediaRef{id, "seed"}.toUri();
         remote.title = "Seed";
-        remote.extensionConnectionId = host->activeConnectionId(idStd);
-        QTRY_VERIFY(host->readyTrackSession(remote, "catalogue"));
-        QTRY_VERIFY(host->readyTrackSession(remote, "radio"));
+        remote.extensionConnectionId = host->activeConnectionId(id);
+        NT_TRY_VERIFY(host->readyTrackSession(remote, "catalogue"));
+        NT_TRY_VERIFY(host->readyTrackSession(remote, "radio"));
         player->resetQueue({remote, library[1]}, 0);
-        QCOMPARE(core.queueAutoplaySource(), std::string("Local Radio"));
+        NT_COMPARE(core.queueAutoplaySource(), std::string("Local Radio"));
         load();
-        QTRY_COMPARE(player->queue().size(), std::size_t{6});
-        QVERIFY(!log.exists());
+        NT_TRY_COMPARE(player->queue().size(), std::size_t{6});
+        NT_VERIFY(!nt::fileExists(logPath));
         player->resetQueue({library[1], remote}, 0);
-        QCOMPARE(core.queueAutoplaySource(), std::string("Radio fixture"));
+        NT_COMPARE(core.queueAutoplaySource(), std::string("Radio fixture"));
         const auto seed = player->queue().back().queueOccurrenceId;
         const auto extLoad = load();
-        QVERIFY(extLoad[u"loading"_s].toBool());
-        QCOMPARE(extLoad[u"queue_autoplay_source"_s].toString(), u"Radio fixture"_s);
-        QTRY_VERIFY(!core.dynamicQueueLoading());
-        QCOMPARE(player->queue().size(), std::size_t{2});
-        QVERIFY(core.queueCanGenerate());
+        NT_VERIFY(extLoad.value("loading", false));
+        NT_COMPARE(extLoad.value("queue_autoplay_source", std::string()), std::string("Radio fixture"));
+        NT_TRY_VERIFY(!core.dynamicQueueLoading());
+        NT_COMPARE(player->queue().size(), std::size_t{2});
+        NT_VERIFY(core.queueCanGenerate());
         load();
         load();
-        QTRY_COMPARE(player->queue().size(), std::size_t{3});
-        QCOMPARE(player->queue()[1].queueOccurrenceId, seed);
-        QCOMPARE(player->queue().back().title, std::string("One"));
-        QCOMPARE(core.queueContinuationKind(), std::string("generated"));
-        QCOMPARE(core.queueAutoplaySource(), std::string("Radio fixture"));
-        const auto extQueue = toQObj(core.dispatchIpcCommand("queue", muzaiten::native::Json::object(), "test", 1));
-        QCOMPARE(extQueue[u"queue_autoplay_source"_s].toString(), u"Radio fixture"_s);
-        QVERIFY(!extQueue[u"tracks"_s].toArray()[1].toObject().value(u"is_generated"_s).toBool());
-        QVERIFY(extQueue[u"tracks"_s].toArray()[2].toObject().value(u"is_generated"_s).toBool());
-        QVERIFY(!load({{u"paging"_s, true}})[u"loading"_s].toBool());
+        NT_TRY_COMPARE(player->queue().size(), std::size_t{3});
+        NT_COMPARE(player->queue()[1].queueOccurrenceId, seed);
+        NT_COMPARE(player->queue().back().title, std::string("One"));
+        NT_COMPARE(core.queueContinuationKind(), std::string("generated"));
+        NT_COMPARE(core.queueAutoplaySource(), std::string("Radio fixture"));
+        const auto extQueue = core.dispatchIpcCommand("queue", Json::object(), "test", 1);
+        NT_COMPARE(extQueue.value("queue_autoplay_source", std::string()), std::string("Radio fixture"));
+        NT_VERIFY(!extQueue["tracks"][1].value("is_generated", false));
+        NT_VERIFY(extQueue["tracks"][2].value("is_generated", false));
+        NT_VERIFY(!load({{"paging", true}}).value("loading", false));
         load();
-        QTRY_COMPARE(player->queue().size(), std::size_t{4});
-        QCOMPARE(player->queue().back().title, std::string("Two"));
-        QVERIFY(!core.queueCanGenerate());
-        QVERIFY(!core.dynamicQueueHasMore());
-        QCOMPARE(core.queueAutoplaySource(), std::string("Radio fixture"));
-        QVERIFY(log.open(QIODevice::ReadOnly));
-        QCOMPARE(log.readAll(), QByteArray("radio.start\nradio.start\nradio.next\n"));
+        NT_TRY_COMPARE(player->queue().size(), std::size_t{4});
+        NT_COMPARE(player->queue().back().title, std::string("Two"));
+        NT_VERIFY(!core.queueCanGenerate());
+        NT_VERIFY(!core.dynamicQueueHasMore());
+        NT_COMPARE(core.queueAutoplaySource(), std::string("Radio fixture"));
+        const auto logContents = nt::readFile(logPath);
+        NT_VERIFY(logContents.has_value());
+        NT_COMPARE(*logContents, std::string("radio.start\nradio.start\nradio.next\n"));
 
         const auto session = host->readyTrackSession(remote, "catalogue").value();
         player->resetQueue({remote}, 0);
         AppCore::DynamicQueueContinuation cont;
         cont.kind = "finite";
         cont.tail = player->queue().back().queueOccurrenceId;
-        cont.extensionId = idStd;
+        cont.extensionId = id;
         cont.connection = session.connection;
-        cont.detailRef = ExtensionCatalogue::Reference{service.toStdString(), "playlist", "list"};
+        cont.detailRef = ExtensionCatalogue::Reference{service, "playlist", "list"};
         cont.nextCursor = host->seedDetailContinuationCursor(core.m_dynamicQueueOwner, session, *cont.detailRef,
                                                              cont.detailKind, cont.limit, "more");
-        QVERIFY(!cont.nextCursor.empty());
+        NT_VERIFY(!cont.nextCursor.empty());
         core.m_dynamicQueueContinuation = cont;
-        QVERIFY(!core.queueAutoplay());
-        QCOMPARE(core.queueAutoplaySource(), std::string{});
-        QVERIFY(load({{u"paging"_s, true}})[u"loading"_s].toBool());
-        QTRY_COMPARE(player->queue().size(), std::size_t{3});
-        QCOMPARE(player->queue()[1].path, player->queue()[2].path);
-        QVERIFY(player->queue()[1].queueOccurrenceId != player->queue()[2].queueOccurrenceId);
-        QVERIFY(!core.m_queueSession->generatedOccurrenceIds().contains(player->queue()[2].queueOccurrenceId));
+        NT_VERIFY(!core.queueAutoplay());
+        NT_COMPARE(core.queueAutoplaySource(), std::string{});
+        NT_VERIFY(load({{"paging", true}}).value("loading", false));
+        NT_TRY_COMPARE(player->queue().size(), std::size_t{3});
+        NT_COMPARE(player->queue()[1].path, player->queue()[2].path);
+        NT_VERIFY(player->queue()[1].queueOccurrenceId != player->queue()[2].queueOccurrenceId);
+        NT_VERIFY(!core.m_queueSession->generatedOccurrenceIds().contains(player->queue()[2].queueOccurrenceId));
 
         // A finite cursor follows the collection through deliberate Queue edits.
         player->resetQueue({library[0], remote}, 0);
@@ -396,42 +413,40 @@ for line in sys.stdin:
         cont.tail = player->queue().back().queueOccurrenceId;
         cont.nextCursor = host->seedDetailContinuationCursor(core.m_dynamicQueueOwner, session, *cont.detailRef,
                                                              cont.detailKind, cont.limit, "more");
-        QVERIFY(!cont.nextCursor.empty());
+        NT_VERIFY(!cont.nextCursor.empty());
         core.m_dynamicQueueContinuation = cont;
         player->appendTracks({library[1]});
-        QVERIFY(core.dynamicQueueHasMore());
+        NT_VERIFY(core.dynamicQueueHasMore());
         player->moveRows({2}, 1);
-        QVERIFY(core.dynamicQueueHasMore());
+        NT_VERIFY(core.dynamicQueueHasMore());
         player->removeRows({1});
         player->appendTracks({library[2]});
-        QVERIFY(core.dynamicQueueHasMore());
+        NT_VERIFY(core.dynamicQueueHasMore());
         core.maybeTopUpDynamicQueue(0);
-        QVERIFY(!core.dynamicQueueLoading());
+        NT_VERIFY(!core.dynamicQueueLoading());
         player->setRepeatMode(RepeatMode::All);
-        QTRY_COMPARE(player->queue().size(), std::size_t{5});
-        QCOMPARE(player->queue()[2].title, std::string("Member"));
-        QCOMPARE(player->queue()[3].title, std::string("Member"));
-        QCOMPARE(player->queue()[4].path, library[2].path);
-        QVERIFY(!core.dynamicQueueHasMore());
-        QVERIFY(!core.queueAutoplay());
+        NT_TRY_COMPARE(player->queue().size(), std::size_t{5});
+        NT_COMPARE(player->queue()[2].title, std::string("Member"));
+        NT_COMPARE(player->queue()[3].title, std::string("Member"));
+        NT_COMPARE(player->queue()[4].path, library[2].path);
+        NT_VERIFY(!core.dynamicQueueHasMore());
+        NT_VERIFY(!core.queueAutoplay());
         core.m_dynamicQueueContinuation = cont;
         player->resetQueue({library[3]}, 0);
-        QVERIFY(!core.dynamicQueueHasMore());
+        NT_VERIFY(!core.dynamicQueueHasMore());
     }
 
     void finiteEnqueueStaysAfterSelectionAcrossTimingAndInFlight()
     {
-        const auto id = u"fixture.queue.finite.timing"_s;
-        const auto service = u"test-music"_s;
-        const auto dir = root->filePath(u"data/extensions"_s);
-        QVERIFY(QDir().mkpath(dir));
-        const QString gatePath = root->filePath(u"gate.go"_s);
-        const QString logPath = root->filePath(u"finite-timing.log"_s);
-        const QString mediaUri = extensionMediaUri(id);
-        QVERIFY(!mediaUri.isEmpty());
-        QFile script(root->filePath(u"finite_timing.py"_s));
-        QVERIFY(script.open(QIODevice::WriteOnly));
-        script.write(R"PY(#!/usr/bin/python3
+        const std::string id = "fixture.queue.finite.timing";
+        const std::string service = "test-music";
+        NT_VERIFY(root->mkpath("data/extensions"));
+        const std::string gatePath = root->filePathString("gate.go");
+        const std::string logPath = root->filePathString("finite-timing.log");
+        const std::string mediaUri = extensionMediaUri(id);
+        NT_VERIFY(!mediaUri.empty());
+        const std::string scriptPath = root->filePathString("finite_timing.py");
+        NT_VERIFY(nt::writeFile(scriptPath, R"PY(#!/usr/bin/python3
 import json, os, sys, time
 owner, log_path, gate_path, media_uri = sys.argv[1:]
 def send(kind, **body):
@@ -474,56 +489,51 @@ for line in sys.stdin:
             break
         else:
             send("reply", id=rid, error=dict(context, code="unavailable"))
-)PY");
-        script.close();
-        QVERIFY(script.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
-        const QJsonObject manifest{
-            {u"manifest_version"_s, 1}, {u"id"_s, id}, {u"name"_s, u"Finite fixture"_s}, {u"version"_s, u"1.0.0"_s},
-            {u"executable"_s, script.fileName()}, {u"args"_s, QJsonArray{id, logPath, gatePath, mediaUri}},
-            {u"protocol_versions"_s, QJsonArray{1}},
-            {u"capabilities"_s, QJsonArray{u"connections"_s, u"catalogue"_s, u"media.resolve"_s}},
-            {u"services"_s, QJsonArray{service}},
-            {u"service_items"_s, QJsonObject{
-                {u"recording"_s, QJsonObject{{u"service"_s, service}, {u"item"_s, u"recording"_s}, {u"playable"_s, true}}},
-                {u"playlist"_s, QJsonObject{{u"service"_s, service}, {u"item"_s, u"playlist"_s}}},
+)PY"));
+        NT_COMPARE(::chmod(scriptPath.c_str(), 0700), 0);
+        const Json manifest{
+            {"manifest_version", 1}, {"id", id}, {"name", "Finite fixture"}, {"version", "1.0.0"},
+            {"executable", scriptPath}, {"args", Json::array({id, logPath, gatePath, mediaUri})},
+            {"protocol_versions", Json::array({1})},
+            {"capabilities", Json::array({"connections", "catalogue", "media.resolve"})},
+            {"services", Json::array({service})},
+            {"service_items", Json{
+                {"recording", Json{{"service", service}, {"item", "recording"}, {"playable", true}}},
+                {"playlist", Json{{"service", service}, {"item", "playlist"}}},
             }},
-            {u"destinations"_s, QJsonArray{QJsonObject{{u"id"_s, u"home"_s}, {u"label"_s, u"Home"_s}}}},
+            {"destinations", Json::array({Json{{"id", "home"}, {"label", "Home"}}})},
         };
-        QFile file(QDir(dir).filePath(id + u".extension.json"_s));
-        QVERIFY(file.open(QIODevice::WriteOnly));
-        file.write(QJsonDocument(manifest).toJson());
-        file.close();
+        NT_VERIFY(nt::writeFile(root->filePath("data/extensions/" + id + ".extension.json"), manifest.dump()));
         start();
         auto &core = runtime->core();
         auto *host = core.extensionHost();
         auto *player = core.player();
-        const std::string idStd = id.toStdString();
-        QTRY_VERIFY(toQObj(host->handleIpc("extensions-status", muzaiten::native::Json::object()))[u"storage_ready"_s].toBool());
-        QVERIFY(host->setEnabled(idStd, true, false));
-        QVERIFY(toQObj(host->handleIpc("extensions-connect", fromQObj({{u"id"_s, id}})))[u"ok"_s].toBool());
-        QTRY_VERIFY(!host->activeConnectionId(idStd).empty());
-        const auto makeExt = [&](const QString &key, const QString &title) {
+        NT_TRY_VERIFY(host->handleIpc("extensions-status", Json::object()).value("storage_ready", false));
+        NT_VERIFY(host->setEnabled(id, true, false));
+        NT_VERIFY(host->handleIpc("extensions-connect", Json{{"id", id}}).value("ok", false));
+        NT_TRY_VERIFY(!host->activeConnectionId(id).empty());
+        const auto makeExt = [&](const std::string &key, const std::string &title) {
             Track t;
-            t.path = MediaRef{idStd, key.toStdString()}.toUri();
-            t.title = title.toStdString();
-            t.extensionConnectionId = host->activeConnectionId(idStd);
+            t.path = MediaRef{id, key}.toUri();
+            t.title = title;
+            t.extensionConnectionId = host->activeConnectionId(id);
             return t;
         };
-        const std::vector<Track> page1{makeExt(u"p1-1"_s, u"P1-1"_s), makeExt(u"p1-2"_s, u"P1-2"_s),
-                                       makeExt(u"p1-3"_s, u"P1-3"_s), makeExt(u"p1-4"_s, u"P1-4"_s)};
-        QTRY_VERIFY(host->readyTrackSession(page1.front(), "catalogue"));
+        const std::vector<Track> page1{makeExt("p1-1", "P1-1"), makeExt("p1-2", "P1-2"),
+                                       makeExt("p1-3", "P1-3"), makeExt("p1-4", "P1-4")};
+        NT_TRY_VERIFY(host->readyTrackSession(page1.front(), "catalogue"));
         const auto session = host->readyTrackSession(page1.front(), "catalogue").value();
-        const auto installPage1 = [&](const QString &cursor) {
+        const auto installPage1 = [&](const std::string &cursor) {
             player->resetQueue(page1, 0);
             player->playAt(0);
             AppCore::DynamicQueueContinuation cont;
             cont.kind = "finite";
-            cont.extensionId = idStd;
+            cont.extensionId = id;
             cont.connection = session.connection;
-            cont.detailRef = ExtensionCatalogue::Reference{service.toStdString(), "playlist", "pl-timing"};
+            cont.detailRef = ExtensionCatalogue::Reference{service, "playlist", "pl-timing"};
             cont.nextCursor = host->seedDetailContinuationCursor(core.m_dynamicQueueOwner, session,
-                                                                 *cont.detailRef, cont.detailKind, cont.limit, cursor.toStdString());
-            QVERIFY(!cont.nextCursor.empty());
+                                                                 *cont.detailRef, cont.detailKind, cont.limit, cursor);
+            NT_VERIFY(!cont.nextCursor.empty());
             core.installDynamicQueueContinuation(std::move(cont));
         };
         const auto queuePaths = [&] {
@@ -533,64 +543,60 @@ for line in sys.stdin:
         };
 
         // 1. Enqueue X, Y before Page 2 arrives (no eager downloading while playing P1-1).
-        installPage1(u"p2"_s);
-        QTRY_COMPARE(player->backend()->state(), PlaybackBackend::State::Playing);
-        QVERIFY(!core.dynamicQueueLoading());
-        QVERIFY(!QFile::exists(logPath));
-        core.dispatchIpcCommand("queue-append", fromQObj({{u"paths"_s, QJsonArray{QString::fromStdString(library[0].path)}}}), "ui", 1);
-        core.dispatchIpcCommand("queue-append", fromQObj({{u"paths"_s, QJsonArray{QString::fromStdString(library[1].path)}}}), "ui", 2);
-        QCoreApplication::processEvents();
-        QVERIFY(!core.dynamicQueueLoading());
-        QCOMPARE(player->queue().size(), std::size_t{6});
-        QVERIFY(load({{u"paging"_s, true}})[u"loading"_s].toBool());
-        QTRY_COMPARE(player->queue().size(), std::size_t{8});
-        QVERIFY(!core.dynamicQueueHasMore());
+        installPage1("p2");
+        NT_TRY_COMPARE(player->backend()->state(), PlaybackBackend::State::Playing);
+        NT_VERIFY(!core.dynamicQueueLoading());
+        NT_VERIFY(!nt::fileExists(logPath));
+        core.dispatchIpcCommand("queue-append", Json{{"paths", Json::array({library[0].path})}}, "ui", 1);
+        core.dispatchIpcCommand("queue-append", Json{{"paths", Json::array({library[1].path})}}, "ui", 2);
+        NT_WAIT(10);
+        NT_VERIFY(!core.dynamicQueueLoading());
+        NT_COMPARE(player->queue().size(), std::size_t{6});
+        NT_VERIFY(load({{"paging", true}}).value("loading", false));
+        NT_TRY_COMPARE(player->queue().size(), std::size_t{8});
+        NT_VERIFY(!core.dynamicQueueHasMore());
         const std::vector<std::string> beforeArrivalPaths = queuePaths();
-        QCOMPARE(beforeArrivalPaths, (std::vector<std::string>{
+        NT_COMPARE(beforeArrivalPaths, (std::vector<std::string>{
             page1[0].path, page1[1].path, page1[2].path, page1[3].path,
-            MediaRef{idStd, "p2-1"}.toUri(), MediaRef{idStd, "p2-2"}.toUri(),
+            MediaRef{id, "p2-1"}.toUri(), MediaRef{id, "p2-2"}.toUri(),
             library[0].path, library[1].path,
         }));
-        QVERIFY(core.m_queueSession->generatedOccurrenceIds().empty());
+        NT_VERIFY(core.m_queueSession->generatedOccurrenceIds().empty());
 
         // 2. Compare against enqueueing X, Y after Page 2 has already arrived: order must match identically.
-        installPage1(u"p2"_s);
-        QVERIFY(load({{u"paging"_s, true}})[u"loading"_s].toBool());
-        QTRY_COMPARE(player->queue().size(), std::size_t{6});
-        core.dispatchIpcCommand("queue-append", fromQObj({{u"paths"_s, QJsonArray{QString::fromStdString(library[0].path)}}}), "ui", 3);
-        core.dispatchIpcCommand("queue-append", fromQObj({{u"paths"_s, QJsonArray{QString::fromStdString(library[1].path)}}}), "ui", 4);
-        QCOMPARE(queuePaths(), beforeArrivalPaths);
+        installPage1("p2");
+        NT_VERIFY(load({{"paging", true}}).value("loading", false));
+        NT_TRY_COMPARE(player->queue().size(), std::size_t{6});
+        core.dispatchIpcCommand("queue-append", Json{{"paths", Json::array({library[0].path})}}, "ui", 3);
+        core.dispatchIpcCommand("queue-append", Json{{"paths", Json::array({library[1].path})}}, "ui", 4);
+        NT_COMPARE(queuePaths(), beforeArrivalPaths);
 
         // 3. Enqueue X, Y while Page 2 is in flight: consumed cursor delivers directly before X, Y.
-        QFile::remove(gatePath);
-        installPage1(u"gated-p2"_s);
-        QVERIFY(load({{u"paging"_s, true}})[u"loading"_s].toBool());
-        QVERIFY(core.dynamicQueueLoading());
-        core.dispatchIpcCommand("queue-append", fromQObj({{u"paths"_s, QJsonArray{QString::fromStdString(library[0].path)}}}), "ui", 5);
-        core.dispatchIpcCommand("queue-append", fromQObj({{u"paths"_s, QJsonArray{QString::fromStdString(library[1].path)}}}), "ui", 6);
-        QCOMPARE(player->queue().size(), std::size_t{6});
-        {
-            QFile gate(gatePath);
-            QVERIFY(gate.open(QIODevice::WriteOnly));
-        }
-        QTRY_COMPARE(player->queue().size(), std::size_t{8});
-        QTRY_VERIFY(!core.dynamicQueueLoading());
-        QVERIFY(!core.dynamicQueueHasMore());
-        QCOMPARE(queuePaths(), beforeArrivalPaths);
-        QVERIFY(core.m_queueSession->generatedOccurrenceIds().empty());
+        std::error_code ec;
+        std::filesystem::remove(gatePath, ec);
+        installPage1("gated-p2");
+        NT_VERIFY(load({{"paging", true}}).value("loading", false));
+        NT_VERIFY(core.dynamicQueueLoading());
+        core.dispatchIpcCommand("queue-append", Json{{"paths", Json::array({library[0].path})}}, "ui", 5);
+        core.dispatchIpcCommand("queue-append", Json{{"paths", Json::array({library[1].path})}}, "ui", 6);
+        NT_COMPARE(player->queue().size(), std::size_t{6});
+        NT_VERIFY(nt::writeFile(gatePath, ""));
+        NT_TRY_COMPARE(player->queue().size(), std::size_t{8});
+        NT_TRY_VERIFY(!core.dynamicQueueLoading());
+        NT_VERIFY(!core.dynamicQueueHasMore());
+        NT_COMPARE(queuePaths(), beforeArrivalPaths);
+        NT_VERIFY(core.m_queueSession->generatedOccurrenceIds().empty());
     }
 
     void finitePlayPlayNextDuplicatesEditsAndUndo()
     {
-        const auto id = u"fixture.queue.finite.edits"_s;
-        const auto service = u"test-music"_s;
-        const auto dir = root->filePath(u"data/extensions"_s);
-        QVERIFY(QDir().mkpath(dir));
-        const QString mediaUri = extensionMediaUri(id);
-        QVERIFY(!mediaUri.isEmpty());
-        QFile script(root->filePath(u"finite_edits.py"_s));
-        QVERIFY(script.open(QIODevice::WriteOnly));
-        script.write(R"PY(#!/usr/bin/python3
+        const std::string id = "fixture.queue.finite.edits";
+        const std::string service = "test-music";
+        NT_VERIFY(root->mkpath("data/extensions"));
+        const std::string mediaUri = extensionMediaUri(id);
+        NT_VERIFY(!mediaUri.empty());
+        const std::string scriptPath = root->filePathString("finite_edits.py");
+        NT_VERIFY(nt::writeFile(scriptPath, R"PY(#!/usr/bin/python3
 import json, sys
 owner, media_uri = sys.argv[1:]
 def send(kind, **body):
@@ -630,170 +636,172 @@ for line in sys.stdin:
             break
         else:
             send("reply", id=rid, error=dict(context, code="unavailable"))
-)PY");
-        script.close();
-        QVERIFY(script.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
-        const QJsonObject manifest{
-            {u"manifest_version"_s, 1}, {u"id"_s, id}, {u"name"_s, u"Finite edits"_s}, {u"version"_s, u"1.0.0"_s},
-            {u"executable"_s, script.fileName()}, {u"args"_s, QJsonArray{id, mediaUri}},
-            {u"protocol_versions"_s, QJsonArray{1}},
-            {u"capabilities"_s, QJsonArray{u"connections"_s, u"catalogue"_s, u"media.resolve"_s}},
-            {u"services"_s, QJsonArray{service}},
-            {u"service_items"_s, QJsonObject{
-                {u"recording"_s, QJsonObject{{u"service"_s, service}, {u"item"_s, u"recording"_s}, {u"playable"_s, true}}},
-                {u"playlist"_s, QJsonObject{{u"service"_s, service}, {u"item"_s, u"playlist"_s}}},
+)PY"));
+        NT_COMPARE(::chmod(scriptPath.c_str(), 0700), 0);
+        const Json manifest{
+            {"manifest_version", 1}, {"id", id}, {"name", "Finite edits"}, {"version", "1.0.0"},
+            {"executable", scriptPath}, {"args", Json::array({id, mediaUri})},
+            {"protocol_versions", Json::array({1})},
+            {"capabilities", Json::array({"connections", "catalogue", "media.resolve"})},
+            {"services", Json::array({service})},
+            {"service_items", Json{
+                {"recording", Json{{"service", service}, {"item", "recording"}, {"playable", true}}},
+                {"playlist", Json{{"service", service}, {"item", "playlist"}}},
             }},
-            {u"destinations"_s, QJsonArray{QJsonObject{{u"id"_s, u"home"_s}, {u"label"_s, u"Home"_s}}}},
+            {"destinations", Json::array({Json{{"id", "home"}, {"label", "Home"}}})},
         };
-        QFile file(QDir(dir).filePath(id + u".extension.json"_s));
-        QVERIFY(file.open(QIODevice::WriteOnly));
-        file.write(QJsonDocument(manifest).toJson());
-        file.close();
+        NT_VERIFY(nt::writeFile(root->filePath("data/extensions/" + id + ".extension.json"), manifest.dump()));
         start();
         auto &core = runtime->core();
         auto *host = core.extensionHost();
         auto *player = core.player();
-        const std::string idStd = id.toStdString();
-        QTRY_VERIFY(toQObj(host->handleIpc("extensions-status", muzaiten::native::Json::object()))[u"storage_ready"_s].toBool());
-        QVERIFY(host->setEnabled(idStd, true, false));
-        QVERIFY(toQObj(host->handleIpc("extensions-connect", fromQObj({{u"id"_s, id}})))[u"ok"_s].toBool());
-        QTRY_VERIFY(!host->activeConnectionId(idStd).empty());
-        const auto makeExt = [&](const QString &key, const QString &title) {
+        NT_TRY_VERIFY(host->handleIpc("extensions-status", Json::object()).value("storage_ready", false));
+        NT_VERIFY(host->setEnabled(id, true, false));
+        NT_VERIFY(host->handleIpc("extensions-connect", Json{{"id", id}}).value("ok", false));
+        NT_TRY_VERIFY(!host->activeConnectionId(id).empty());
+        const auto makeExt = [&](const std::string &key, const std::string &title) {
             Track t;
-            t.path = MediaRef{idStd, key.toStdString()}.toUri();
-            t.title = title.toStdString();
-            t.extensionConnectionId = host->activeConnectionId(idStd);
+            t.path = MediaRef{id, key}.toUri();
+            t.title = title;
+            t.extensionConnectionId = host->activeConnectionId(id);
             return t;
         };
-        const std::vector<Track> page1{makeExt(u"p1-1"_s, u"P1-1"_s), makeExt(u"p1-2"_s, u"P1-2"_s),
-                                       makeExt(u"p1-3"_s, u"P1-3"_s), makeExt(u"p1-4"_s, u"P1-4"_s)};
-        QTRY_VERIFY(host->readyTrackSession(page1.front(), "catalogue"));
+        const std::vector<Track> page1{makeExt("p1-1", "P1-1"), makeExt("p1-2", "P1-2"),
+                                       makeExt("p1-3", "P1-3"), makeExt("p1-4", "P1-4")};
+        NT_TRY_VERIFY(host->readyTrackSession(page1.front(), "catalogue"));
         const auto session = host->readyTrackSession(page1.front(), "catalogue").value();
-        const auto seed = [&](const std::vector<Track> &initial, int startIdx, const QString &cursor) {
+        const auto seed = [&](const std::vector<Track> &initial, int startIdx, const std::string &cursor) {
             player->resetQueue(initial, startIdx);
             if (startIdx >= 0) player->playAt(startIdx);
             AppCore::DynamicQueueContinuation cont;
             cont.kind = "finite";
-            cont.extensionId = idStd;
+            cont.extensionId = id;
             cont.connection = session.connection;
-            cont.detailRef = ExtensionCatalogue::Reference{service.toStdString(), "playlist", "pl-edits"};
+            cont.detailRef = ExtensionCatalogue::Reference{service, "playlist", "pl-edits"};
             cont.nextCursor = host->seedDetailContinuationCursor(core.m_dynamicQueueOwner, session,
-                                                                 *cont.detailRef, cont.detailKind, cont.limit, cursor.toStdString());
-            QVERIFY(!cont.nextCursor.empty());
+                                                                 *cont.detailRef, cont.detailKind, cont.limit, cursor);
+            NT_VERIFY(!cont.nextCursor.empty());
             core.installDynamicQueueContinuation(std::move(cont));
         };
 
         // 1. Explicit Play starts Z immediately, does not eagerly download Page 2,
         // and keeps Z playing undisturbed when Page 2 splices before X, Z.
-        seed(page1, 0, u"p2"_s);
-        QTRY_COMPARE(player->backend()->state(), PlaybackBackend::State::Playing);
+        seed(page1, 0, "p2");
+        NT_TRY_COMPARE(player->backend()->state(), PlaybackBackend::State::Playing);
         core.submitQueueTracks({library[0]}, AppCore::QueuePlacement::Append, false, 0, "ui");
         core.submitQueueTracks({library[1]}, AppCore::QueuePlacement::Play, true, 0, "ui");
-        QCOMPARE(player->queueIndex(), 5);
-        QCOMPARE(player->currentTrack().path, library[1].path);
-        QCOMPARE(player->backend()->state(), PlaybackBackend::State::Playing);
+        NT_COMPARE(player->queueIndex(), 5);
+        NT_COMPARE(player->currentTrack().path, library[1].path);
+        NT_COMPARE(player->backend()->state(), PlaybackBackend::State::Playing);
         player->backend()->seek(15000);
         const std::string playingOcc = player->currentOccurrenceId();
         const std::string playbackSession = player->currentPlaybackSessionId();
-        QCoreApplication::processEvents();
-        QVERIFY(!core.dynamicQueueLoading());
-        QVERIFY(load({{u"paging"_s, true}})[u"loading"_s].toBool());
-        QTRY_COMPARE(player->queue().size(), std::size_t{8});
-        QCOMPARE(player->queueIndex(), 7);
-        QCOMPARE(player->currentOccurrenceId(), playingOcc);
-        QCOMPARE(player->currentPlaybackSessionId(), playbackSession);
-        QCOMPARE(player->backend()->position(), 15000);
-        QCOMPARE(player->queue()[4].title, std::string("P2-1"));
-        QCOMPARE(player->queue()[5].title, std::string("P2-2"));
-        QCOMPARE(player->queue()[6].path, library[0].path);
-        QCOMPARE(player->queue()[7].path, library[1].path);
+        NT_WAIT(10);
+        NT_VERIFY(!core.dynamicQueueLoading());
+        NT_VERIFY(load({{"paging", true}}).value("loading", false));
+        NT_TRY_COMPARE(player->queue().size(), std::size_t{8});
+        NT_COMPARE(player->queueIndex(), 7);
+        NT_COMPARE(player->currentOccurrenceId(), playingOcc);
+        NT_COMPARE(player->currentPlaybackSessionId(), playbackSession);
+        NT_COMPARE(player->backend()->position(), std::int64_t{15000});
+        NT_COMPARE(player->queue()[4].title, std::string("P2-1"));
+        NT_COMPARE(player->queue()[5].title, std::string("P2-2"));
+        NT_COMPARE(player->queue()[6].path, library[0].path);
+        NT_COMPARE(player->queue()[7].path, library[1].path);
 
         // 2. Play Next keeps priority right at the finite tail ahead of Page 2 and manual X, Y.
         player->setRepeatMode(RepeatMode::One); // hold automatic top-up while staging the boundary
-        seed({page1[0], page1[1]}, 1, u"p2"_s); // playing P1-2 (tail of Page 1)
-        QTRY_COMPARE(player->backend()->state(), PlaybackBackend::State::Playing);
+        seed({page1[0], page1[1]}, 1, "p2"); // playing P1-2 (tail of Page 1)
+        NT_TRY_COMPARE(player->backend()->state(), PlaybackBackend::State::Playing);
         core.submitQueueTracks({library[0], library[1]}, AppCore::QueuePlacement::Append, false, 0, "ui");
         core.submitQueueTracks({library[2]}, AppCore::QueuePlacement::Next, false, 0, "ui");
-        QCOMPARE(player->playNextInsertIndex(), 3);
-        QCOMPARE(player->queue()[2].path, library[2].path);
+        NT_COMPARE(player->playNextInsertIndex(), 3);
+        NT_COMPARE(player->queue()[2].path, library[2].path);
         player->setRepeatMode(RepeatMode::Off);
-        QTRY_COMPARE(player->queue().size(), std::size_t{7});
-        QCOMPARE(player->queue()[2].path, library[2].path); // Play Next detour stays before Page 2
-        QCOMPARE(player->playNextInsertIndex(), 3);         // Page 2 is NOT absorbed into Play Next
-        QCOMPARE(player->queue()[3].title, std::string("P2-1"));
-        QCOMPARE(player->queue()[4].title, std::string("P2-2"));
-        QCOMPARE(player->queue()[5].path, library[0].path);
-        QCOMPARE(player->queue()[6].path, library[1].path);
+        NT_TRY_COMPARE(player->queue().size(), std::size_t{7});
+        NT_COMPARE(player->queue()[2].path, library[2].path); // Play Next detour stays before Page 2
+        NT_COMPARE(player->playNextInsertIndex(), 3);         // Page 2 is NOT absorbed into Play Next
+        NT_COMPARE(player->queue()[3].title, std::string("P2-1"));
+        NT_COMPARE(player->queue()[4].title, std::string("P2-2"));
+        NT_COMPARE(player->queue()[5].path, library[0].path);
+        NT_COMPARE(player->queue()[6].path, library[1].path);
 
         // 3. Identical recordings with distinct occurrences use occurrence identity for the boundary.
-        const Track dup = makeExt(u"dup"_s, u"Dup"_s);
-        seed({page1[0], page1[1], page1[2], dup}, 0, u"dup-p2"_s);
+        const Track dup = makeExt("dup", "Dup");
+        seed({page1[0], page1[1], page1[2], dup}, 0, "dup-p2");
         const std::string p1DupOcc = player->queue()[3].queueOccurrenceId;
         core.submitQueueTracks({dup}, AppCore::QueuePlacement::Append, false, 0, "ui");
         const std::string manualDupOcc = player->queue()[4].queueOccurrenceId;
-        QVERIFY(p1DupOcc != manualDupOcc);
-        QVERIFY(load({{u"paging"_s, true}})[u"loading"_s].toBool());
-        QTRY_COMPARE(player->queue().size(), std::size_t{6});
-        QCOMPARE(player->queue()[3].queueOccurrenceId, p1DupOcc);
-        QCOMPARE(player->queue()[4].path, dup.path);
-        QVERIFY(player->queue()[4].queueOccurrenceId != p1DupOcc);
-        QVERIFY(player->queue()[4].queueOccurrenceId != manualDupOcc);
-        QCOMPARE(player->queue()[5].queueOccurrenceId, manualDupOcc);
-        QVERIFY(core.m_queueSession->generatedOccurrenceIds().empty());
+        NT_VERIFY(p1DupOcc != manualDupOcc);
+        NT_VERIFY(load({{"paging", true}}).value("loading", false));
+        NT_TRY_COMPARE(player->queue().size(), std::size_t{6});
+        NT_COMPARE(player->queue()[3].queueOccurrenceId, p1DupOcc);
+        NT_COMPARE(player->queue()[4].path, dup.path);
+        NT_VERIFY(player->queue()[4].queueOccurrenceId != p1DupOcc);
+        NT_VERIFY(player->queue()[4].queueOccurrenceId != manualDupOcc);
+        NT_COMPARE(player->queue()[5].queueOccurrenceId, manualDupOcc);
+        NT_VERIFY(core.m_queueSession->generatedOccurrenceIds().empty());
 
         // 4. Tail remove + Undo, tail move, and Enqueue Undo/Redo across Page 2 arrival.
-        seed(page1, 0, u"p2"_s);
+        seed(page1, 0, "p2");
         core.submitQueueTracks({library[0]}, AppCore::QueuePlacement::Append, false, 0, "ui");
         const std::string removedTailOcc = player->queue()[3].queueOccurrenceId;
         player->removeRows({3}, "ui");
-        QCOMPARE(player->queue().size(), std::size_t{4});
-        QVERIFY(core.dynamicQueueHasMore());
-        QVERIFY(load({{u"paging"_s, true}})[u"loading"_s].toBool());
-        QTRY_COMPARE(player->queue().size(), std::size_t{6});
-        QCOMPARE(player->queue()[3].title, std::string("P2-1"));
-        QCOMPARE(player->queue()[4].title, std::string("P2-2"));
-        QCOMPARE(player->queue()[5].path, library[0].path);
+        NT_COMPARE(player->queue().size(), std::size_t{4});
+        NT_VERIFY(core.dynamicQueueHasMore());
+        NT_VERIFY(load({{"paging", true}}).value("loading", false));
+        NT_TRY_COMPARE(player->queue().size(), std::size_t{6});
+        NT_COMPARE(player->queue()[3].title, std::string("P2-1"));
+        NT_COMPARE(player->queue()[4].title, std::string("P2-2"));
+        NT_COMPARE(player->queue()[5].path, library[0].path);
         // Undo restores P1-4 in its exact original slot before P2-1.
-        QCOMPARE(player->undoQueueEditForActor("ui").status, PlayerCore::UndoStatus::Applied);
-        QCOMPARE(player->queue().size(), std::size_t{7});
-        QCOMPARE(player->queue()[3].queueOccurrenceId, removedTailOcc);
-        QCOMPARE(player->queue()[4].title, std::string("P2-1"));
-        QCOMPARE(player->queue()[6].path, library[0].path);
+        {
+            const auto undo1 = player->undoQueueEditForActor("ui");
+            NT_COMPARE(undo1.status, PlayerCore::UndoStatus::Applied);
+        }
+        NT_COMPARE(player->queue().size(), std::size_t{7});
+        NT_COMPARE(player->queue()[3].queueOccurrenceId, removedTailOcc);
+        NT_COMPARE(player->queue()[4].title, std::string("P2-1"));
+        NT_COMPARE(player->queue()[6].path, library[0].path);
         // Next Undo removes only manual library[0], never Page 2; Redo restores it after Page 2.
-        QCOMPARE(player->undoQueueEditForActor("ui").status, PlayerCore::UndoStatus::Applied);
-        QCOMPARE(player->queue().size(), std::size_t{6});
-        QCOMPARE(player->queue().back().title, std::string("P2-2"));
-        QCOMPARE(player->redoQueueEditForActor("ui").status, PlayerCore::UndoStatus::Applied);
-        QCOMPARE(player->queue().size(), std::size_t{7});
-        QCOMPARE(player->queue().back().path, library[0].path);
+        {
+            const auto undo2 = player->undoQueueEditForActor("ui");
+            NT_COMPARE(undo2.status, PlayerCore::UndoStatus::Applied);
+        }
+        NT_COMPARE(player->queue().size(), std::size_t{6});
+        NT_COMPARE(player->queue().back().title, std::string("P2-2"));
+        {
+            const auto redo1 = player->redoQueueEditForActor("ui");
+            NT_COMPARE(redo1.status, PlayerCore::UndoStatus::Applied);
+        }
+        NT_COMPARE(player->queue().size(), std::size_t{7});
+        NT_COMPARE(player->queue().back().path, library[0].path);
 
         // Moving the loaded tail earlier keeps finite paging intact and splices after the remaining finite tail.
-        seed(page1, 0, u"p2"_s);
+        seed(page1, 0, "p2");
         core.submitQueueTracks({library[0]}, AppCore::QueuePlacement::Append, false, 0, "ui");
         player->moveRows({3}, 0, "ui"); // [P1-4, P1-1, P1-2, P1-3, X]
-        QVERIFY(core.dynamicQueueHasMore());
-        QVERIFY(load({{u"paging"_s, true}})[u"loading"_s].toBool());
-        QTRY_COMPARE(player->queue().size(), std::size_t{7});
-        QCOMPARE(player->queue()[0].title, std::string("P1-4"));
-        QCOMPARE(player->queue()[3].title, std::string("P1-3"));
-        QCOMPARE(player->queue()[4].title, std::string("P2-1"));
-        QCOMPARE(player->queue()[5].title, std::string("P2-2"));
-        QCOMPARE(player->queue()[6].path, library[0].path);
+        NT_VERIFY(core.dynamicQueueHasMore());
+        NT_VERIFY(load({{"paging", true}}).value("loading", false));
+        NT_TRY_COMPARE(player->queue().size(), std::size_t{7});
+        NT_COMPARE(player->queue()[0].title, std::string("P1-4"));
+        NT_COMPARE(player->queue()[3].title, std::string("P1-3"));
+        NT_COMPARE(player->queue()[4].title, std::string("P2-1"));
+        NT_COMPARE(player->queue()[5].title, std::string("P2-2"));
+        NT_COMPARE(player->queue()[6].path, library[0].path);
     }
 
     void finiteRepeatExpiredCursorRetryExhaustionAndStaleContext()
     {
-        const auto id = u"fixture.queue.finite.recovery"_s;
-        const auto service = u"test-music"_s;
-        const auto dir = root->filePath(u"data/extensions"_s);
-        QVERIFY(QDir().mkpath(dir));
-        const QString gatePath = root->filePath(u"recovery-gate.go"_s);
-        const QString logPath = root->filePath(u"finite-recovery.log"_s);
-        const QString mediaUri = extensionMediaUri(id);
-        QVERIFY(!mediaUri.isEmpty());
-        QFile script(root->filePath(u"finite_recovery.py"_s));
-        QVERIFY(script.open(QIODevice::WriteOnly));
-        script.write(R"PY(#!/usr/bin/python3
+        const std::string id = "fixture.queue.finite.recovery";
+        const std::string service = "test-music";
+        NT_VERIFY(root->mkpath("data/extensions"));
+        const std::string gatePath = root->filePathString("recovery-gate.go");
+        const std::string logPath = root->filePathString("finite-recovery.log");
+        const std::string mediaUri = extensionMediaUri(id);
+        NT_VERIFY(!mediaUri.empty());
+        const std::string scriptPath = root->filePathString("finite_recovery.py");
+        NT_VERIFY(nt::writeFile(scriptPath, R"PY(#!/usr/bin/python3
 import json, os, sys, time
 owner, log_path, gate_path, media_uri = sys.argv[1:]
 failed_once = False
@@ -869,200 +877,186 @@ for line in sys.stdin:
             break
         else:
             send("reply", id=rid, error=dict(context, code="unavailable"))
-)PY");
-        script.close();
-        QVERIFY(script.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
-        const QJsonObject manifest{
-            {u"manifest_version"_s, 1}, {u"id"_s, id}, {u"name"_s, u"Finite recovery"_s}, {u"version"_s, u"1.0.0"_s},
-            {u"executable"_s, script.fileName()}, {u"args"_s, QJsonArray{id, logPath, gatePath, mediaUri}},
-            {u"protocol_versions"_s, QJsonArray{1}},
-            {u"capabilities"_s, QJsonArray{u"connections"_s, u"catalogue"_s, u"media.resolve"_s}},
-            {u"services"_s, QJsonArray{service}},
-            {u"service_items"_s, QJsonObject{
-                {u"recording"_s, QJsonObject{{u"service"_s, service}, {u"item"_s, u"recording"_s}, {u"playable"_s, true}}},
-                {u"playlist"_s, QJsonObject{{u"service"_s, service}, {u"item"_s, u"playlist"_s}}},
+)PY"));
+        NT_COMPARE(::chmod(scriptPath.c_str(), 0700), 0);
+        const Json manifest{
+            {"manifest_version", 1}, {"id", id}, {"name", "Finite recovery"}, {"version", "1.0.0"},
+            {"executable", scriptPath}, {"args", Json::array({id, logPath, gatePath, mediaUri})},
+            {"protocol_versions", Json::array({1})},
+            {"capabilities", Json::array({"connections", "catalogue", "media.resolve"})},
+            {"services", Json::array({service})},
+            {"service_items", Json{
+                {"recording", Json{{"service", service}, {"item", "recording"}, {"playable", true}}},
+                {"playlist", Json{{"service", service}, {"item", "playlist"}}},
             }},
-            {u"destinations"_s, QJsonArray{QJsonObject{{u"id"_s, u"home"_s}, {u"label"_s, u"Home"_s}}}},
+            {"destinations", Json::array({Json{{"id", "home"}, {"label", "Home"}}})},
         };
-        QFile file(QDir(dir).filePath(id + u".extension.json"_s));
-        QVERIFY(file.open(QIODevice::WriteOnly));
-        file.write(QJsonDocument(manifest).toJson());
-        file.close();
+        NT_VERIFY(nt::writeFile(root->filePath("data/extensions/" + id + ".extension.json"), manifest.dump()));
         start();
         auto &core = runtime->core();
         auto *host = core.extensionHost();
         auto *player = core.player();
-        const std::string idStd = id.toStdString();
-        QTRY_VERIFY(toQObj(host->handleIpc("extensions-status", muzaiten::native::Json::object()))[u"storage_ready"_s].toBool());
-        QVERIFY(host->setEnabled(idStd, true, false));
-        QVERIFY(toQObj(host->handleIpc("extensions-connect", fromQObj({{u"id"_s, id}})))[u"ok"_s].toBool());
-        QTRY_VERIFY(!host->activeConnectionId(idStd).empty());
-        const auto makeExt = [&](const QString &key, const QString &title) {
+        NT_TRY_VERIFY(host->handleIpc("extensions-status", Json::object()).value("storage_ready", false));
+        NT_VERIFY(host->setEnabled(id, true, false));
+        NT_VERIFY(host->handleIpc("extensions-connect", Json{{"id", id}}).value("ok", false));
+        NT_TRY_VERIFY(!host->activeConnectionId(id).empty());
+        const auto makeExt = [&](const std::string &key, const std::string &title) {
             Track t;
-            t.path = MediaRef{idStd, key.toStdString()}.toUri();
-            t.title = title.toStdString();
-            t.extensionConnectionId = host->activeConnectionId(idStd);
+            t.path = MediaRef{id, key}.toUri();
+            t.title = title;
+            t.extensionConnectionId = host->activeConnectionId(id);
             return t;
         };
-        const std::vector<Track> page1{makeExt(u"p1-1"_s, u"P1-1"_s), makeExt(u"p1-2"_s, u"P1-2"_s),
-                                       makeExt(u"p1-3"_s, u"P1-3"_s), makeExt(u"p1-4"_s, u"P1-4"_s)};
-        QTRY_VERIFY(host->readyTrackSession(page1.front(), "catalogue"));
+        const std::vector<Track> page1{makeExt("p1-1", "P1-1"), makeExt("p1-2", "P1-2"),
+                                       makeExt("p1-3", "P1-3"), makeExt("p1-4", "P1-4")};
+        NT_TRY_VERIFY(host->readyTrackSession(page1.front(), "catalogue"));
         const auto session = host->readyTrackSession(page1.front(), "catalogue").value();
         const auto readLog = [&] {
-            QFile f(logPath);
-            return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()).split(u'\n', Qt::SkipEmptyParts)
-                                               : QStringList{};
+            const auto content = nt::readFile(logPath);
+            return content ? splitNonEmptyLines(*content) : std::vector<std::string>{};
         };
-        const auto seed = [&](int startIdx, const QString &cursor, const QJsonObject &outcome = {}) {
+        const auto seed = [&](int startIdx, const std::string &cursor, const Json &outcome = Json::object()) {
             player->resetQueue(page1, startIdx);
             if (startIdx >= 0) player->playAt(startIdx);
             AppCore::DynamicQueueContinuation cont;
             cont.kind = "finite";
-            cont.extensionId = idStd;
+            cont.extensionId = id;
             cont.connection = session.connection;
-            cont.detailRef = ExtensionCatalogue::Reference{service.toStdString(), "playlist", "pl-recovery"};
+            cont.detailRef = ExtensionCatalogue::Reference{service, "playlist", "pl-recovery"};
             cont.nextCursor = host->seedDetailContinuationCursor(core.m_dynamicQueueOwner, session,
-                                                                 *cont.detailRef, cont.detailKind, cont.limit, cursor.toStdString(),
-                                                                 fromQObj(outcome));
-            QVERIFY(!cont.nextCursor.empty());
+                                                                 *cont.detailRef, cont.detailKind, cont.limit, cursor,
+                                                                 outcome);
+            NT_VERIFY(!cont.nextCursor.empty());
             core.installDynamicQueueContinuation(std::move(cont));
         };
 
         // 1. Repeat One buffers an in-flight consumed finite page; Repeat All delivers it before X, Y without re-fetching.
-        QFile::remove(gatePath);
-        QFile::remove(logPath);
-        seed(0, u"buf-p2"_s);
-        QTRY_COMPARE(player->backend()->state(), PlaybackBackend::State::Playing);
+        std::error_code ec;
+        std::filesystem::remove(gatePath, ec);
+        std::filesystem::remove(logPath, ec);
+        seed(0, "buf-p2");
+        NT_TRY_COMPARE(player->backend()->state(), PlaybackBackend::State::Playing);
         core.submitQueueTracks({library[0], library[1]}, AppCore::QueuePlacement::Append, false, 0, "ui");
         // Advancing playback to P1-3 (index 2, within 2 of finite boundary 3) triggers automatic top-up despite X, Y.
         player->playAt(2);
-        QTRY_COMPARE(player->backend()->state(), PlaybackBackend::State::Playing);
-        QTRY_VERIFY(core.dynamicQueueLoading());
+        NT_TRY_COMPARE(player->backend()->state(), PlaybackBackend::State::Playing);
+        NT_TRY_VERIFY(core.dynamicQueueLoading());
         player->setRepeatMode(RepeatMode::One);
-        {
-            QFile gate(gatePath);
-            QVERIFY(gate.open(QIODevice::WriteOnly));
-        }
-        QTRY_VERIFY(!core.dynamicQueueLoading());
-        QCOMPARE(player->queue().size(), std::size_t{6}); // buffered, not dropped
-        QVERIFY(core.dynamicQueueHasMore());
-        const int callsAfterBuffer = readLog().size();
-        QCOMPARE(callsAfterBuffer, 1);
+        NT_VERIFY(nt::writeFile(gatePath, ""));
+        NT_TRY_VERIFY(!core.dynamicQueueLoading());
+        NT_COMPARE(player->queue().size(), std::size_t{6}); // buffered, not dropped
+        NT_VERIFY(core.dynamicQueueHasMore());
+        const auto callsAfterBuffer = readLog().size();
+        NT_COMPARE(callsAfterBuffer, std::size_t{1});
         player->setRepeatMode(RepeatMode::All);
-        QTRY_COMPARE(player->queue().size(), std::size_t{8});
-        QCOMPARE(readLog().size(), callsAfterBuffer); // delivered from buffer, no duplicate provider fetch
-        QCOMPARE(player->queue()[4].title, std::string("P2-1"));
-        QCOMPARE(player->queue()[5].title, std::string("P2-2"));
-        QCOMPARE(player->queue()[6].path, library[0].path);
-        QCOMPARE(player->queue()[7].path, library[1].path);
+        NT_TRY_COMPARE(player->queue().size(), std::size_t{8});
+        NT_COMPARE(readLog().size(), callsAfterBuffer); // delivered from buffer, no duplicate provider fetch
+        NT_COMPARE(player->queue()[4].title, std::string("P2-1"));
+        NT_COMPARE(player->queue()[5].title, std::string("P2-2"));
+        NT_COMPARE(player->queue()[6].path, library[0].path);
+        NT_COMPARE(player->queue()[7].path, library[1].path);
         player->setRepeatMode(RepeatMode::Off);
 
         // 2. All-unavailable page follows automatically and splices Page 3 before X, Y.
-        seed(0, u"empty-p2"_s);
+        seed(0, "empty-p2");
         core.submitQueueTracks({library[0], library[1]}, AppCore::QueuePlacement::Append, false, 0, "ui");
-        QVERIFY(load({{u"paging"_s, true}})[u"loading"_s].toBool());
-        QTRY_COMPARE(player->queue().size(), std::size_t{7});
-        QCOMPARE(player->queue()[4].title, std::string("P3-1"));
-        QCOMPARE(player->queue()[5].path, library[0].path);
-        QCOMPARE(player->queue()[6].path, library[1].path);
+        NT_VERIFY(load({{"paging", true}}).value("loading", false));
+        NT_TRY_COMPARE(player->queue().size(), std::size_t{7});
+        NT_COMPARE(player->queue()[4].title, std::string("P3-1"));
+        NT_COMPARE(player->queue()[5].path, library[0].path);
+        NT_COMPARE(player->queue()[6].path, library[1].path);
 
         // 3. Failed continuation sets manual retry without losing X, Y or cursor; manual retry succeeds.
-        seed(0, u"fail-once"_s);
+        seed(0, "fail-once");
         core.submitQueueTracks({library[0], library[1]}, AppCore::QueuePlacement::Append, false, 0, "ui");
-        QVERIFY(load({{u"paging"_s, true}})[u"loading"_s].toBool());
-        QTRY_VERIFY(!core.dynamicQueueLoading());
-        QCOMPARE(player->queue().size(), std::size_t{6});
-        QVERIFY(core.dynamicQueueHasMore());
-        QVERIFY(core.m_dynamicQueueContinuation && core.m_dynamicQueueContinuation->retryManually);
-        QVERIFY(load({{u"paging"_s, true}})[u"loading"_s].toBool());
-        QTRY_COMPARE(player->queue().size(), std::size_t{8});
-        QCOMPARE(player->queue()[4].title, std::string("P2-1"));
-        QCOMPARE(player->queue()[5].title, std::string("P2-2"));
-        QCOMPARE(player->queue()[6].path, library[0].path);
-        QCOMPARE(player->queue()[7].path, library[1].path);
+        NT_VERIFY(load({{"paging", true}}).value("loading", false));
+        NT_TRY_VERIFY(!core.dynamicQueueLoading());
+        NT_COMPARE(player->queue().size(), std::size_t{6});
+        NT_VERIFY(core.dynamicQueueHasMore());
+        NT_VERIFY(core.m_dynamicQueueContinuation && core.m_dynamicQueueContinuation->retryManually);
+        NT_VERIFY(load({{"paging", true}}).value("loading", false));
+        NT_TRY_COMPARE(player->queue().size(), std::size_t{8});
+        NT_COMPARE(player->queue()[4].title, std::string("P2-1"));
+        NT_COMPARE(player->queue()[5].title, std::string("P2-2"));
+        NT_COMPARE(player->queue()[6].path, library[0].path);
+        NT_COMPARE(player->queue()[7].path, library[1].path);
 
         // 4. Expired cursor (stale_cursor) replays Page 1 prefix and delivers only unseen Page 2 before X, Y.
-        const QJsonObject p1Outcome{
-            {u"collection_kind"_s, u"finite"_s},
-            {u"is_dynamic"_s, false},
-            {u"next"_s, u"expired-p2"_s},
-            {u"items"_s, QJsonArray{
-                QJsonObject{{u"item"_s, u"p1-1"_s}, {u"occurrence_key"_s, u"o1"_s}},
-                QJsonObject{{u"item"_s, u"p1-2"_s}, {u"occurrence_key"_s, u"o2"_s}},
-                QJsonObject{{u"item"_s, u"p1-3"_s}, {u"occurrence_key"_s, u"o3"_s}},
-                QJsonObject{{u"item"_s, u"p1-4"_s}, {u"occurrence_key"_s, u"o4"_s}},
-            }},
+        const Json p1Outcome{
+            {"collection_kind", "finite"},
+            {"is_dynamic", false},
+            {"next", "expired-p2"},
+            {"items", Json::array({
+                Json{{"item", "p1-1"}, {"occurrence_key", "o1"}},
+                Json{{"item", "p1-2"}, {"occurrence_key", "o2"}},
+                Json{{"item", "p1-3"}, {"occurrence_key", "o3"}},
+                Json{{"item", "p1-4"}, {"occurrence_key", "o4"}},
+            })},
         };
-        seed(0, u"expired-p2"_s, p1Outcome);
+        seed(0, "expired-p2", p1Outcome);
         core.submitQueueTracks({library[0], library[1]}, AppCore::QueuePlacement::Append, false, 0, "ui");
-        QVERIFY(load({{u"paging"_s, true}})[u"loading"_s].toBool());
-        QTRY_COMPARE(player->queue().size(), std::size_t{8});
-        QVERIFY(!core.dynamicQueueHasMore());
-        QCOMPARE(player->queue()[3].title, std::string("P1-4"));
-        QCOMPARE(player->queue()[4].title, std::string("P2-1"));
-        QCOMPARE(player->queue()[5].title, std::string("P2-2"));
-        QCOMPARE(player->queue()[6].path, library[0].path);
-        QCOMPARE(player->queue()[7].path, library[1].path);
+        NT_VERIFY(load({{"paging", true}}).value("loading", false));
+        NT_TRY_COMPARE(player->queue().size(), std::size_t{8});
+        NT_VERIFY(!core.dynamicQueueHasMore());
+        NT_COMPARE(player->queue()[3].title, std::string("P1-4"));
+        NT_COMPARE(player->queue()[4].title, std::string("P2-1"));
+        NT_COMPARE(player->queue()[5].title, std::string("P2-2"));
+        NT_COMPARE(player->queue()[6].path, library[0].path);
+        NT_COMPARE(player->queue()[7].path, library[1].path);
 
         // 5. After finite exhaustion on a mixed queue: Autoplay off adds nothing; Autoplay on generates
         // recommendations after local Y; subsequent Enqueue and explicit Play stay BEFORE recommendations.
-        QVERIFY(!core.queueAutoplay());
-        QVERIFY(core.m_queueSession->generatedOccurrenceIds().empty());
+        NT_VERIFY(!core.queueAutoplay());
+        NT_VERIFY(core.m_queueSession->generatedOccurrenceIds().empty());
         core.setQueueAutoplay(true);
         player->playAt(7); // playing local Y at the tail
-        QTRY_VERIFY(player->queue().size() > 8);
-        QTRY_VERIFY(!core.dynamicQueueLoading());
-        QCOMPARE(core.queueGeneratedStartIndex(), 8);
+        NT_TRY_VERIFY(player->queue().size() > 8);
+        NT_TRY_VERIFY(!core.dynamicQueueLoading());
+        NT_COMPARE(core.queueGeneratedStartIndex(), 8);
         const auto unusedLibraryTrack = [&] {
             std::unordered_set<std::string> queuedPaths;
             for (const auto &row : player->queue()) queuedPaths.insert(row.path);
             for (const auto &cand : library) {
                 if (!queuedPaths.contains(cand.path)) return cand;
             }
-            return library.last();
+            return library.back();
         };
         const Track manualAppend = unusedLibraryTrack();
         core.submitQueueTracks({manualAppend}, AppCore::QueuePlacement::Append, false, 0, "ui");
-        QCOMPARE(player->queue()[8].path, manualAppend.path);
-        QVERIFY(!core.m_queueSession->generatedOccurrenceIds().contains(player->queue()[8].queueOccurrenceId));
-        QCOMPARE(core.queueGeneratedStartIndex(), 9);
+        NT_COMPARE(player->queue()[8].path, manualAppend.path);
+        NT_VERIFY(!core.m_queueSession->generatedOccurrenceIds().contains(player->queue()[8].queueOccurrenceId));
+        NT_COMPARE(core.queueGeneratedStartIndex(), 9);
         const Track manualPlay = unusedLibraryTrack();
         core.submitQueueTracks({manualPlay}, AppCore::QueuePlacement::Play, true, 0, "ui");
-        QCOMPARE(player->queue()[9].path, manualPlay.path);
-        QCOMPARE(player->queueIndex(), 9);
-        QVERIFY(!core.m_queueSession->generatedOccurrenceIds().contains(player->queue()[9].queueOccurrenceId));
-        QCOMPARE(core.queueGeneratedStartIndex(), 10);
+        NT_COMPARE(player->queue()[9].path, manualPlay.path);
+        NT_COMPARE(player->queueIndex(), 9);
+        NT_VERIFY(!core.m_queueSession->generatedOccurrenceIds().contains(player->queue()[9].queueOccurrenceId));
+        NT_COMPARE(core.queueGeneratedStartIndex(), 10);
         core.setQueueAutoplay(false);
 
         // 6. Stale context: replacing Queue or removing every finite occurrence drops an in-flight page safely.
-        QFile::remove(gatePath);
-        seed(0, u"stale-p2"_s);
-        QVERIFY(load({{u"paging"_s, true}})[u"loading"_s].toBool());
-        QVERIFY(core.dynamicQueueLoading());
+        std::filesystem::remove(gatePath, ec);
+        seed(0, "stale-p2");
+        NT_VERIFY(load({{"paging", true}}).value("loading", false));
+        NT_VERIFY(core.dynamicQueueLoading());
         core.submitQueueTracks({library[7]}, AppCore::QueuePlacement::Replace, true, 0, "ui");
-        QVERIFY(!core.dynamicQueueHasMore());
-        {
-            QFile gate(gatePath);
-            QVERIFY(gate.open(QIODevice::WriteOnly));
-        }
-        QTest::qWait(50);
-        QCOMPARE(player->queue().size(), std::size_t{1});
-        QCOMPARE(player->queue()[0].path, library[7].path);
+        NT_VERIFY(!core.dynamicQueueHasMore());
+        NT_VERIFY(nt::writeFile(gatePath, ""));
+        NT_WAIT(50);
+        NT_COMPARE(player->queue().size(), std::size_t{1});
+        NT_COMPARE(player->queue()[0].path, library[7].path);
 
         // Removing all finite rows while manual X remains clears continuation without delivering stale pages.
-        QFile::remove(gatePath);
-        seed(0, u"stale-p2"_s);
+        std::filesystem::remove(gatePath, ec);
+        seed(0, "stale-p2");
         core.submitQueueTracks({library[8]}, AppCore::QueuePlacement::Append, false, 0, "ui");
-        QVERIFY(load({{u"paging"_s, true}})[u"loading"_s].toBool());
+        NT_VERIFY(load({{"paging", true}}).value("loading", false));
         player->removeRows({0, 1, 2, 3}, "ui");
-        QVERIFY(!core.dynamicQueueHasMore());
-        {
-            QFile gate(gatePath);
-            QVERIFY(gate.open(QIODevice::WriteOnly));
-        }
-        QTest::qWait(50);
-        QCOMPARE(player->queue().size(), std::size_t{1});
-        QCOMPARE(player->queue()[0].path, library[8].path);
+        NT_VERIFY(!core.dynamicQueueHasMore());
+        NT_VERIFY(nt::writeFile(gatePath, ""));
+        NT_WAIT(50);
+        NT_COMPARE(player->queue().size(), std::size_t{1});
+        NT_COMPARE(player->queue()[0].path, library[8].path);
     }
 
     void additiveActionsPreserveGeneratedSeparatorAndExactBoundary()
@@ -1071,74 +1065,76 @@ for line in sys.stdin:
         auto &core = runtime->core();
         auto *player = core.player();
         auto *session = core.m_queueSession;
-        QVERIFY(session != nullptr);
+        NT_VERIFY(session != nullptr);
 
         // Single user track -> no generated boundary yet.
         player->appendAndPlay(library[0]);
-        QCOMPARE(core.queueGeneratedStartIndex(), -1);
-        QCOMPARE(core.queueAutoplayRun(), std::string{});
-        QCOMPARE(toQObj(core.ipcStatus())[u"queue"_s].toObject()[u"queue_generated_start_index"_s].toInt(), -1);
-        QCOMPARE(toQObj(core.ipcStatus())[u"queue"_s].toObject()[u"queue_autoplay_run"_s].toString(), QString{});
-        QCOMPARE(toQObj(core.dispatchIpcCommand("queue", muzaiten::native::Json::object(), "test", 1))[u"queue_generated_start_index"_s].toInt(), -1);
-        QCOMPARE(toQObj(core.dispatchIpcCommand("queue", muzaiten::native::Json::object(), "test", 1))[u"queue_autoplay_run"_s].toString(), QString{});
+        NT_COMPARE(core.queueGeneratedStartIndex(), -1);
+        NT_COMPARE(core.queueAutoplayRun(), std::string{});
+        NT_COMPARE(core.ipcStatus()["queue"].value("queue_generated_start_index", -99), -1);
+        NT_COMPARE(core.ipcStatus()["queue"].value("queue_autoplay_run", std::string()), std::string{});
+        NT_COMPARE(core.dispatchIpcCommand("queue", Json::object(), "test", 1).value("queue_generated_start_index", -99), -1);
+        NT_COMPARE(core.dispatchIpcCommand("queue", Json::object(), "test", 1).value("queue_autoplay_run", std::string()), std::string{});
 
         // Load generated autoplay picks -> boundary at index 1 and run_... TypeID minted.
         const auto loadStart = load();
-        QVERIFY(loadStart[u"loading"_s].toBool());
-        QTRY_VERIFY(!core.dynamicQueueLoading());
-        QCOMPARE(player->queue().size(), std::size_t{5});
-        QCOMPARE(session->generatedOccurrenceIds().size(), std::size_t{4});
-        QCOMPARE(core.queueGeneratedStartIndex(), 1);
-        const std::string runIdStd = core.queueAutoplayRun();
-        const QString runId = QString::fromStdString(runIdStd);
-        QVERIFY2(!runIdStd.empty(), "Expected opaque run_... TypeID after Autoplay generation");
-        QCOMPARE(QString::fromStdString(muzaiten::musicdata::TypeId::parse(runIdStd).prefix), u"run"_s);
-        QCOMPARE(toQObj(core.ipcStatus())[u"queue"_s].toObject()[u"queue_generated_start_index"_s].toInt(), 1);
-        QCOMPARE(toQObj(core.ipcStatus())[u"queue"_s].toObject()[u"queue_autoplay_run"_s].toString(), runId);
-        QCOMPARE(toQObj(core.ipcStatus())[u"queue_autoplay_run"_s].toString(), runId);
-        QCOMPARE(toQObj(core.dispatchIpcCommand("queue", muzaiten::native::Json::object(), "test", 1))[u"queue_generated_start_index"_s].toInt(), 1);
-        QCOMPARE(toQObj(core.dispatchIpcCommand("queue", muzaiten::native::Json::object(), "test", 1))[u"queue_autoplay_run"_s].toString(), runId);
-        QCOMPARE(toQObj(core.dispatchIpcCommand("queue-slice", fromQObj({{u"offset"_s, 0}, {u"limit"_s, 2}}), "test", 1))
-                     [u"queue_generated_start_index"_s].toInt(), 1);
-        QCOMPARE(toQObj(core.dispatchIpcCommand("queue-slice", fromQObj({{u"offset"_s, 0}, {u"limit"_s, 2}}), "test", 1))
-                     [u"queue_autoplay_run"_s].toString(), runId);
+        NT_VERIFY(loadStart.value("loading", false));
+        NT_TRY_VERIFY(!core.dynamicQueueLoading());
+        NT_COMPARE(player->queue().size(), std::size_t{5});
+        NT_COMPARE(session->generatedOccurrenceIds().size(), std::size_t{4});
+        NT_COMPARE(core.queueGeneratedStartIndex(), 1);
+        const std::string runId = core.queueAutoplayRun();
+        NT_VERIFY2(!runId.empty(), "Expected opaque run_... TypeID after Autoplay generation");
+        {
+            const auto parsed = muzaiten::musicdata::TypeId::parse(runId);
+            NT_COMPARE(parsed.prefix, std::string("run"));
+        }
+        NT_COMPARE(core.ipcStatus()["queue"].value("queue_generated_start_index", -99), 1);
+        NT_COMPARE(core.ipcStatus()["queue"].value("queue_autoplay_run", std::string()), runId);
+        NT_COMPARE(core.ipcStatus().value("queue_autoplay_run", std::string()), runId);
+        NT_COMPARE(core.dispatchIpcCommand("queue", Json::object(), "test", 1).value("queue_generated_start_index", -99), 1);
+        NT_COMPARE(core.dispatchIpcCommand("queue", Json::object(), "test", 1).value("queue_autoplay_run", std::string()), runId);
+        NT_COMPARE(core.dispatchIpcCommand("queue-slice", Json{{"offset", 0}, {"limit", 2}}, "test", 1)
+                     .value("queue_generated_start_index", -99), 1);
+        NT_COMPARE(core.dispatchIpcCommand("queue-slice", Json{{"offset", 0}, {"limit", 2}}, "test", 1)
+                     .value("queue_autoplay_run", std::string()), runId);
 
         // markQueueAsSpontaneous() on an existing spontaneous queue must NOT mint a new UUID or wipe generated IDs.
         const std::string originalQueueId = session->queueId();
-        QVERIFY(!originalQueueId.empty());
+        NT_VERIFY(!originalQueueId.empty());
         session->markQueueAsSpontaneous();
-        QCOMPARE(session->queueId(), originalQueueId);
-        QCOMPARE(session->generatedOccurrenceIds().size(), std::size_t{4});
-        QCOMPARE(core.queueGeneratedStartIndex(), 1);
-        QCOMPARE(core.queueAutoplayRun(), runIdStd);
+        NT_COMPARE(session->queueId(), originalQueueId);
+        NT_COMPARE(session->generatedOccurrenceIds().size(), std::size_t{4});
+        NT_COMPARE(core.queueGeneratedStartIndex(), 1);
+        NT_COMPARE(core.queueAutoplayRun(), runId);
 
         // Transitioning from "album" to "queue" via Play Next preserves generated IDs and shifts boundary to 2.
         session->setQueueIdentity("album:test", "album", 0, "Album 0", {}, /*preserveGenerated=*/true);
-        QCOMPARE(session->sourceKind(), std::string("album"));
-        QCOMPARE(session->generatedOccurrenceIds().size(), std::size_t{4});
+        NT_COMPARE(session->sourceKind(), std::string("album"));
+        NT_COMPARE(session->generatedOccurrenceIds().size(), std::size_t{4});
         player->playTracksNext({library[10]});
-        QCOMPARE(session->sourceKind(), std::string("queue"));
-        QCOMPARE(session->generatedOccurrenceIds().size(), std::size_t{4});
-        QCOMPARE(player->queue().size(), std::size_t{6});
-        QCOMPARE(core.queueGeneratedStartIndex(), 2);
-        QCOMPARE(core.queueAutoplayRun(), runIdStd);
+        NT_COMPARE(session->sourceKind(), std::string("queue"));
+        NT_COMPARE(session->generatedOccurrenceIds().size(), std::size_t{4});
+        NT_COMPARE(player->queue().size(), std::size_t{6});
+        NT_COMPARE(core.queueGeneratedStartIndex(), 2);
+        NT_COMPARE(core.queueAutoplayRun(), runId);
 
         // Enqueuing another intended track inserts before the generated tail and shifts boundary to 3.
         core.submitQueueTracks({library[11]}, AppCore::QueuePlacement::Append);
-        QCOMPARE(player->queue().size(), std::size_t{7});
-        QCOMPARE(session->generatedOccurrenceIds().size(), std::size_t{4});
-        QCOMPARE(core.queueGeneratedStartIndex(), 3);
-        QCOMPARE(toQObj(core.ipcStatus())[u"queue"_s].toObject()[u"queue_generated_start_index"_s].toInt(), 3);
-        QCOMPARE(toQObj(core.ipcStatus())[u"queue"_s].toObject()[u"queue_autoplay_run"_s].toString(), runId);
+        NT_COMPARE(player->queue().size(), std::size_t{7});
+        NT_COMPARE(session->generatedOccurrenceIds().size(), std::size_t{4});
+        NT_COMPARE(core.queueGeneratedStartIndex(), 3);
+        NT_COMPARE(core.ipcStatus()["queue"].value("queue_generated_start_index", -99), 3);
+        NT_COMPARE(core.ipcStatus()["queue"].value("queue_autoplay_run", std::string()), runId);
 
         // Replacing the queue DOES clear generated IDs and resets boundary and autoplay run.
         core.submitQueueTracks({library[12]}, AppCore::QueuePlacement::Replace);
-        QCOMPARE(player->queue().size(), std::size_t{1});
-        QVERIFY(session->generatedOccurrenceIds().empty());
-        QCOMPARE(core.queueGeneratedStartIndex(), -1);
-        QCOMPARE(core.queueAutoplayRun(), std::string{});
-        QCOMPARE(toQObj(core.ipcStatus())[u"queue"_s].toObject()[u"queue_generated_start_index"_s].toInt(), -1);
-        QCOMPARE(toQObj(core.ipcStatus())[u"queue"_s].toObject()[u"queue_autoplay_run"_s].toString(), QString{});
+        NT_COMPARE(player->queue().size(), std::size_t{1});
+        NT_VERIFY(session->generatedOccurrenceIds().empty());
+        NT_COMPARE(core.queueGeneratedStartIndex(), -1);
+        NT_COMPARE(core.queueAutoplayRun(), std::string{});
+        NT_COMPARE(core.ipcStatus()["queue"].value("queue_generated_start_index", -99), -1);
+        NT_COMPARE(core.ipcStatus()["queue"].value("queue_autoplay_run", std::string()), std::string{});
     }
 
     void corruptPersistedAutoplayRunIsIgnored()
@@ -1147,88 +1143,89 @@ for line in sys.stdin:
         auto &core = runtime->core();
         auto *player = core.player();
         auto *session = core.m_queueSession;
-        QVERIFY(session != nullptr);
+        NT_VERIFY(session != nullptr);
 
         player->appendAndPlay(library[0]);
         const auto loadStart = load();
-        QVERIFY(loadStart[u"loading"_s].toBool());
-        QTRY_VERIFY(!core.dynamicQueueLoading());
-        QVERIFY(player->queue().size() >= 2);
-        const QString liveOcc = QString::fromStdString(player->queue().back().queueOccurrenceId);
-        QVERIFY(!liveOcc.isEmpty());
+        NT_VERIFY(loadStart.value("loading", false));
+        NT_TRY_VERIFY(!core.dynamicQueueLoading());
+        NT_VERIFY(player->queue().size() >= 2);
+        const std::string liveOcc = player->queue().back().queueOccurrenceId;
+        NT_VERIFY(!liveOcc.empty());
 
-        const auto ids = fromQArr(QJsonArray{liveOcc});
+        const Json ids = Json::array({liveOcc});
         // Non-TypeID string is discarded.
         session->restoreEphemeralIds(ids, ids, "not-a-typeid", "autoplay");
-        QCOMPARE(session->autoplayRun(), std::string{});
-        QCOMPARE(core.queueAutoplayRun(), std::string{});
+        NT_COMPARE(session->autoplayRun(), std::string{});
+        NT_COMPARE(core.queueAutoplayRun(), std::string{});
 
         // Valid TypeID with wrong prefix (not "run") is discarded.
         session->restoreEphemeralIds(ids, ids, "playlist_00000000000000000000000001", "autoplay");
-        QCOMPARE(session->autoplayRun(), std::string{});
-        QCOMPARE(core.queueAutoplayRun(), std::string{});
+        NT_COMPARE(session->autoplayRun(), std::string{});
+        NT_COMPARE(core.queueAutoplayRun(), std::string{});
 
         // Valid canonical run_... TypeID is accepted.
         const std::string validRun = muzaiten::musicdata::TypeId::mint("run").format();
         session->restoreEphemeralIds(ids, ids, validRun, "autoplay");
-        QCOMPARE(session->autoplayRun(), validRun);
-        QCOMPARE(core.queueAutoplayRun(), validRun);
+        NT_COMPARE(session->autoplayRun(), validRun);
+        NT_COMPARE(core.queueAutoplayRun(), validRun);
     }
 
     void manifestRecommendationLabelValidation()
     {
-        QFile helper(root->filePath(u"helper.sh"_s));
-        QVERIFY(helper.open(QIODevice::WriteOnly));
-        helper.write("#!/bin/sh\nexit 0\n");
-        helper.close();
-        QVERIFY(helper.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        const std::string helperPath = root->filePathString("helper.sh");
+        NT_VERIFY(nt::writeFile(helperPath, "#!/bin/sh\nexit 0\n"));
+        NT_COMPARE(::chmod(helperPath.c_str(), 0700), 0);
 
-        auto readManifest = [&](const QString &name, const QJsonObject &extra) {
-            QJsonObject obj{
-                {u"manifest_version"_s, 1},
-                {u"id"_s, name},
-                {u"name"_s, u"Label Fixture"_s},
-                {u"version"_s, u"1.0.0"_s},
-                {u"executable"_s, helper.fileName()},
-                {u"protocol_versions"_s, QJsonArray{1}},
-                {u"capabilities"_s, QJsonArray{u"media.resolve"_s}},
-                {u"optional_capabilities"_s, QJsonArray{u"radio"_s}},
+        auto readManifest = [&](const std::string &name, const Json &extra) {
+            Json obj{
+                {"manifest_version", 1},
+                {"id", name},
+                {"name", "Label Fixture"},
+                {"version", "1.0.0"},
+                {"executable", helperPath},
+                {"protocol_versions", Json::array({1})},
+                {"capabilities", Json::array({"media.resolve"})},
+                {"optional_capabilities", Json::array({"radio"})},
             };
-            for (auto it = extra.constBegin(); it != extra.constEnd(); ++it) obj.insert(it.key(), it.value());
-            const QString path = root->filePath(name + u".extension.json"_s);
-            QFile file(path);
-            const QByteArray data = QJsonDocument(obj).toJson();
-            if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size())
-                qFatal("Cannot prepare test extension manifest");
-            file.close();
-            return ExtensionManifestReader::read(path.toStdString());
+            if (extra.is_object()) {
+                for (auto it = extra.begin(); it != extra.end(); ++it) {
+                    obj[it.key()] = it.value();
+                }
+            }
+            const std::string path = root->filePathString(name + ".extension.json");
+            if (!nt::writeFile(path, obj.dump())) {
+                throw std::runtime_error("Cannot prepare test extension manifest");
+            }
+            return ExtensionManifestReader::read(path);
         };
 
-        const auto omitted = readManifest(u"label.omitted"_s, {});
-        QVERIFY(omitted.valid);
-        QCOMPARE(omitted.status.recommendationLabel, std::string{});
-        QCOMPARE(toQObj(extensionStatusJson(omitted.status)).value(u"recommendation_label"_s).toString(), QString{});
+        const auto omitted = readManifest("label.omitted", Json::object());
+        NT_VERIFY(omitted.valid);
+        NT_COMPARE(omitted.status.recommendationLabel, std::string{});
+        NT_COMPARE(extensionStatusJson(omitted.status).value("recommendation_label", std::string()), std::string{});
 
-        const auto bounded = readManifest(u"label.valid"_s, {{u"recommendation_label"_s, u"  Similar tracks  "_s}});
-        QVERIFY(bounded.valid);
-        QCOMPARE(bounded.status.recommendationLabel, std::string("Similar tracks"));
-        QCOMPARE(toQObj(extensionStatusJson(bounded.status)).value(u"recommendation_label"_s).toString(), u"Similar tracks"_s);
+        const auto bounded = readManifest("label.valid", Json{{"recommendation_label", "  Similar tracks  "}});
+        NT_VERIFY(bounded.valid);
+        NT_COMPARE(bounded.status.recommendationLabel, std::string("Similar tracks"));
+        NT_COMPARE(extensionStatusJson(bounded.status).value("recommendation_label", std::string()), std::string("Similar tracks"));
 
-        QVERIFY(!readManifest(u"label.nonstring"_s, {{u"recommendation_label"_s, 42}}).valid);
-        QVERIFY(!readManifest(u"label.empty"_s, {{u"recommendation_label"_s, u"   "_s}}).valid);
-        QVERIFY(!readManifest(u"label.toolong"_s, {{u"recommendation_label"_s, QString(49, QLatin1Char('a'))}}).valid);
-        QVERIFY(!readManifest(u"label.utf8bytes"_s, {{u"recommendation_label"_s, QString(28, QChar(0x3042))}}).valid);
-        QVERIFY(!readManifest(u"label.newline"_s, {{u"recommendation_label"_s, u"Similar\ntracks"_s}}).valid);
-        QVERIFY(!readManifest(u"label.bidi"_s, {{u"recommendation_label"_s, u"Similar \u202Etracks"_s}}).valid);
+        std::string utf8TooLong;
+        for (int i = 0; i < 28; ++i) utf8TooLong += "\xE3\x81\x82";
+
+        NT_VERIFY(!readManifest("label.nonstring", Json{{"recommendation_label", 42}}).valid);
+        NT_VERIFY(!readManifest("label.empty", Json{{"recommendation_label", "   "}}).valid);
+        NT_VERIFY(!readManifest("label.toolong", Json{{"recommendation_label", std::string(49, 'a')}}).valid);
+        NT_VERIFY(!readManifest("label.utf8bytes", Json{{"recommendation_label", utf8TooLong}}).valid);
+        NT_VERIFY(!readManifest("label.newline", Json{{"recommendation_label", "Similar\ntracks"}}).valid);
+        NT_VERIFY(!readManifest("label.bidi", Json{{"recommendation_label", "Similar \xE2\x80\xAEtracks"}}).valid);
     }
 
     void multiSourceMixedQueuePreferenceAndLabels()
     {
-        const auto dir = root->filePath(u"data/extensions"_s);
-        QVERIFY(QDir().mkpath(dir));
-        QFile script(root->filePath(u"multi_radio.py"_s));
-        QVERIFY(script.open(QIODevice::WriteOnly));
-        script.write(R"PY(#!/usr/bin/python3
+        NT_VERIFY(root->mkpath("data/extensions"));
+        const std::string scriptPath = root->filePathString("multi_radio.py");
+        NT_VERIFY(nt::writeFile(scriptPath, R"PY(#!/usr/bin/python3
 import json, sys, time
 owner, log, tag, delay_ms = sys.argv[1:]
 delay = int(delay_ms) / 1000.0
@@ -1268,159 +1265,154 @@ for line in sys.stdin:
             break
         else:
             send("reply", id=rid, error=dict(context, code="unavailable"))
-)PY");
-        script.close();
-        QVERIFY(script.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+)PY"));
+        NT_COMPARE(::chmod(scriptPath.c_str(), 0700), 0);
 
-        const auto idAlpha = u"fixture.ext.alpha"_s;
-        const auto idBeta = u"fixture.ext.beta"_s;
-        const QString logAlphaPath = root->filePath(u"alpha.log"_s);
-        const QString logBetaPath = root->filePath(u"beta.log"_s);
+        const std::string idAlpha = "fixture.ext.alpha";
+        const std::string idBeta = "fixture.ext.beta";
+        const std::string logAlphaPath = root->filePathString("alpha.log");
+        const std::string logBetaPath = root->filePathString("beta.log");
 
-        auto writeExt = [&](const QString &extId, const QString &displayName, const QString &tag,
-                            const QString &logPath, const QString &recLabel, int delayMs) {
-            const QString service = u"svc-"_s + tag;
-            QJsonObject manifest{
-                {u"manifest_version"_s, 1}, {u"id"_s, extId}, {u"name"_s, displayName}, {u"version"_s, u"1.0.0"_s},
-                {u"executable"_s, script.fileName()},
-                {u"args"_s, QJsonArray{extId, logPath, tag, QString::number(delayMs)}},
-                {u"protocol_versions"_s, QJsonArray{1}},
-                {u"capabilities"_s, QJsonArray{u"connections"_s, u"catalogue"_s, u"media.resolve"_s}},
-                {u"optional_capabilities"_s, QJsonArray{u"radio"_s}},
-                {u"services"_s, QJsonArray{service}},
-                {u"service_items"_s, QJsonObject{
-                    {u"recording"_s, QJsonObject{{u"service"_s, service}, {u"item"_s, u"recording"_s}, {u"playable"_s, true}}},
-                    {u"playlist"_s, QJsonObject{{u"service"_s, service}, {u"item"_s, u"playlist"_s}}},
+        auto writeExt = [&](const std::string &extId, const std::string &displayName, const std::string &tag,
+                            const std::string &logPath, const std::string &recLabel, int delayMs) {
+            const std::string service = "svc-" + tag;
+            Json manifest{
+                {"manifest_version", 1}, {"id", extId}, {"name", displayName}, {"version", "1.0.0"},
+                {"executable", scriptPath},
+                {"args", Json::array({extId, logPath, tag, std::to_string(delayMs)})},
+                {"protocol_versions", Json::array({1})},
+                {"capabilities", Json::array({"connections", "catalogue", "media.resolve"})},
+                {"optional_capabilities", Json::array({"radio"})},
+                {"services", Json::array({service})},
+                {"service_items", Json{
+                    {"recording", Json{{"service", service}, {"item", "recording"}, {"playable", true}}},
+                    {"playlist", Json{{"service", service}, {"item", "playlist"}}},
                 }},
-                {u"destinations"_s, QJsonArray{QJsonObject{{u"id"_s, u"home"_s}, {u"label"_s, u"Home"_s}}}},
+                {"destinations", Json::array({Json{{"id", "home"}, {"label", "Home"}}})},
             };
-            if (!recLabel.isEmpty()) manifest.insert(u"recommendation_label"_s, recLabel);
-            QFile file(QDir(dir).filePath(extId + u".extension.json"_s));
-            QVERIFY(file.open(QIODevice::WriteOnly));
-            file.write(QJsonDocument(manifest).toJson());
-            file.close();
+            if (!recLabel.empty()) manifest["recommendation_label"] = recLabel;
+            NT_VERIFY(nt::writeFile(root->filePath("data/extensions/" + extId + ".extension.json"), manifest.dump()));
         };
 
-        writeExt(idAlpha, u"Alpha Stream"_s, u"alpha"_s, logAlphaPath, u"Similar tracks"_s, 0);
-        writeExt(idBeta, u"Beta Wave"_s, u"beta"_s, logBetaPath, {}, 250);
+        writeExt(idAlpha, "Alpha Stream", "alpha", logAlphaPath, "Similar tracks", 0);
+        writeExt(idBeta, "Beta Wave", "beta", logBetaPath, {}, 250);
 
         start();
         auto &core = runtime->core();
         auto *host = core.extensionHost();
         auto *player = core.player();
-        auto setSource = [&](const QString &src) {
-            return toQObj(core.m_runtimeIpcV2->dispatch(
-                "queue-set-autoplay-source", fromQObj({{u"source"_s, src}}), "test", 1).value());
+        auto setSource = [&](const std::string &src) {
+            return core.m_runtimeIpcV2->dispatch(
+                "queue-set-autoplay-source", Json{{"source", src}}, "test", 1).value();
         };
-        auto readLogLines = [](const QString &path) {
-            QFile f(path);
-            if (!f.open(QIODevice::ReadOnly)) return QStringList{};
-            return QString::fromUtf8(f.readAll()).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+        auto readLogLines = [](const std::string &path) {
+            const auto content = nt::readFile(path);
+            return content ? splitNonEmptyLines(*content) : std::vector<std::string>{};
         };
 
-        const std::string idAlphaStd = idAlpha.toStdString();
-        const std::string idBetaStd = idBeta.toStdString();
-        QTRY_VERIFY(toQObj(host->handleIpc("extensions-status", muzaiten::native::Json::object()))[u"storage_ready"_s].toBool());
-        QVERIFY(host->setEnabled(idAlphaStd, true, false, {"radio"}));
-        QVERIFY(host->setEnabled(idBetaStd, true, false, {"radio"}));
-        QVERIFY(toQObj(host->handleIpc("extensions-connect", fromQObj({{u"id"_s, idAlpha}})))[u"ok"_s].toBool());
-        QVERIFY(toQObj(host->handleIpc("extensions-connect", fromQObj({{u"id"_s, idBeta}})))[u"ok"_s].toBool());
-        QTRY_VERIFY(!host->activeConnectionId(idAlphaStd).empty());
-        QTRY_VERIFY(!host->activeConnectionId(idBetaStd).empty());
+        NT_TRY_VERIFY(host->handleIpc("extensions-status", Json::object()).value("storage_ready", false));
+        NT_VERIFY(host->setEnabled(idAlpha, true, false, {"radio"}));
+        NT_VERIFY(host->setEnabled(idBeta, true, false, {"radio"}));
+        NT_VERIFY(host->handleIpc("extensions-connect", Json{{"id", idAlpha}}).value("ok", false));
+        NT_VERIFY(host->handleIpc("extensions-connect", Json{{"id", idBeta}}).value("ok", false));
+        NT_TRY_VERIFY(!host->activeConnectionId(idAlpha).empty());
+        NT_TRY_VERIFY(!host->activeConnectionId(idBeta).empty());
 
         Track alpha1, alpha2, beta1;
-        alpha1.path = MediaRef{idAlphaStd, "seed-a1"}.toUri();
+        alpha1.path = MediaRef{idAlpha, "seed-a1"}.toUri();
         alpha1.title = "Alpha One";
-        alpha1.extensionConnectionId = host->activeConnectionId(idAlphaStd);
-        alpha2.path = MediaRef{idAlphaStd, "seed-a2"}.toUri();
+        alpha1.extensionConnectionId = host->activeConnectionId(idAlpha);
+        alpha2.path = MediaRef{idAlpha, "seed-a2"}.toUri();
         alpha2.title = "Alpha Two";
-        alpha2.extensionConnectionId = host->activeConnectionId(idAlphaStd);
-        beta1.path = MediaRef{idBetaStd, "seed-b1"}.toUri();
+        alpha2.extensionConnectionId = host->activeConnectionId(idAlpha);
+        beta1.path = MediaRef{idBeta, "seed-b1"}.toUri();
         beta1.title = "Beta One";
-        beta1.extensionConnectionId = host->activeConnectionId(idBetaStd);
-        QTRY_VERIFY(host->readyTrackSession(alpha1, "radio"));
-        QTRY_VERIFY(host->readyTrackSession(beta1, "radio"));
+        beta1.extensionConnectionId = host->activeConnectionId(idBeta);
+        NT_TRY_VERIFY(host->readyTrackSession(alpha1, "radio"));
+        NT_TRY_VERIFY(host->readyTrackSession(beta1, "radio"));
 
         // 1. Default Automatic picks last eligible explicit origin and exposes bounded recommendation_label.
-        QCOMPARE(core.queueAutoplayPreference(), std::string("auto"));
+        NT_COMPARE(core.queueAutoplayPreference(), std::string("auto"));
         player->resetQueue({alpha1, beta1, library[1]}, 0);
-        QCOMPARE(core.queueAutoplaySource(), std::string("Local Radio"));
-        QCOMPARE(core.queueAutoplayLabel(), std::string{});
+        NT_COMPARE(core.queueAutoplaySource(), std::string("Local Radio"));
+        NT_COMPARE(core.queueAutoplayLabel(), std::string{});
         player->resetQueue({library[1], beta1, alpha1}, 0);
-        QCOMPARE(core.queueAutoplaySource(), std::string("Alpha Stream"));
-        QCOMPARE(core.queueAutoplayLabel(), std::string("Similar tracks"));
-        const auto sources = toQArr(core.queueAutoplaySourcesJson());
-        QCOMPARE(sources.size(), 4);
-        QCOMPARE(sources[0].toObject()[u"id"_s].toString(), u"auto"_s);
-        QCOMPARE(sources[1].toObject()[u"id"_s].toString(), u"local"_s);
-        QCOMPARE(sources[2].toObject()[u"id"_s].toString(), u"extension:fixture.ext.alpha"_s);
-        QCOMPARE(sources[2].toObject()[u"recommendation_label"_s].toString(), u"Similar tracks"_s);
-        QCOMPARE(sources[3].toObject()[u"id"_s].toString(), u"extension:fixture.ext.beta"_s);
-        QCOMPARE(sources[3].toObject()[u"recommendation_label"_s].toString(), QString{});
+        NT_COMPARE(core.queueAutoplaySource(), std::string("Alpha Stream"));
+        NT_COMPARE(core.queueAutoplayLabel(), std::string("Similar tracks"));
+        const auto sources = core.queueAutoplaySourcesJson();
+        NT_COMPARE(sources.size(), std::size_t{4});
+        NT_COMPARE(sources[0].value("id", std::string()), std::string("auto"));
+        NT_COMPARE(sources[1].value("id", std::string()), std::string("local"));
+        NT_COMPARE(sources[2].value("id", std::string()), std::string("extension:fixture.ext.alpha"));
+        NT_COMPARE(sources[2].value("recommendation_label", std::string()), std::string("Similar tracks"));
+        NT_COMPARE(sources[3].value("id", std::string()), std::string("extension:fixture.ext.beta"));
+        NT_COMPARE(sources[3].value("recommendation_label", std::string()), std::string{});
 
         // 2. Reject invalid source preferences without mutating stored preference.
-        QCOMPARE(setSource(u"bogus"_s)[u"code"_s].toString(), u"invalid-request"_s);
-        QCOMPARE(setSource(u"extension:INVALID!"_s)[u"code"_s].toString(), u"invalid-request"_s);
-        QCOMPARE(core.queueAutoplayPreference(), std::string("auto"));
+        NT_COMPARE(setSource("bogus").value("code", std::string()), std::string("invalid-request"));
+        NT_COMPARE(setSource("extension:INVALID!").value("code", std::string()), std::string("invalid-request"));
+        NT_COMPARE(core.queueAutoplayPreference(), std::string("auto"));
 
         // 3. Explicit Local Radio preference on mixed queue ending in service tracks uses latest explicit local seed.
         player->resetQueue({library[2], alpha1, beta1}, 0);
-        const auto pinLocal = setSource(u"local"_s);
-        QCOMPARE(pinLocal[u"source"_s].toString(), u"local"_s);
-        QCOMPARE(core.queueAutoplayPreference(), std::string("local"));
-        QCOMPARE(core.m_state->setting("queue.autoplay.source"), std::string("local"));
-        QCOMPARE(core.queueAutoplaySource(), std::string("Local Radio"));
-        QCOMPARE(core.queueAutoplayLabel(), std::string{});
-        QVERIFY(load()[u"loading"_s].toBool());
-        QTRY_VERIFY(!core.dynamicQueueLoading());
-        QCOMPARE(player->queue().size(), std::size_t{7});
-        QVERIFY(readLogLines(logAlphaPath).isEmpty());
-        QVERIFY(readLogLines(logBetaPath).isEmpty());
+        const auto pinLocal = setSource("local");
+        NT_COMPARE(pinLocal.value("source", std::string()), std::string("local"));
+        NT_COMPARE(core.queueAutoplayPreference(), std::string("local"));
+        NT_COMPARE(core.m_state->setting("queue.autoplay.source"), std::string("local"));
+        NT_COMPARE(core.queueAutoplaySource(), std::string("Local Radio"));
+        NT_COMPARE(core.queueAutoplayLabel(), std::string{});
+        NT_VERIFY(load().value("loading", false));
+        NT_TRY_VERIFY(!core.dynamicQueueLoading());
+        NT_COMPARE(player->queue().size(), std::size_t{7});
+        NT_VERIFY(readLogLines(logAlphaPath).empty());
+        NT_VERIFY(readLogLines(logBetaPath).empty());
         for (std::size_t i = 3; i < player->queue().size(); ++i) {
             const auto &row = player->queue()[i];
-            QVERIFY(!row.hasServiceSource());
-            QVERIFY(core.m_queueSession->generatedOccurrenceIds().contains(row.queueOccurrenceId));
+            NT_VERIFY(!row.hasServiceSource());
+            NT_VERIFY(core.m_queueSession->generatedOccurrenceIds().contains(row.queueOccurrenceId));
         }
 
         // 4. Explicit provider preference finds that provider's own latest playable explicit seed in mixed queue.
         player->resetQueue({alpha1, library[2], alpha2, beta1, library[3]}, 0);
-        const auto pinAlpha = setSource(u"extension:fixture.ext.alpha"_s);
-        QCOMPARE(pinAlpha[u"source"_s].toString(), u"extension:fixture.ext.alpha"_s);
-        QCOMPARE(core.queueAutoplaySource(), std::string("Alpha Stream"));
-        QCOMPARE(core.queueAutoplayLabel(), std::string("Similar tracks"));
-        QVERIFY(load()[u"loading"_s].toBool());
-        QTRY_VERIFY(!core.dynamicQueueLoading());
-        QCOMPARE(player->queue().size(), std::size_t{6});
-        QCOMPARE(player->queue().back().title, std::string("alpha Rec 1 from seed-a2"));
-        QVERIFY(core.m_queueSession->generatedOccurrenceIds().contains(player->queue().back().queueOccurrenceId));
-        const QStringList alphaLog = readLogLines(logAlphaPath);
-        QCOMPARE(alphaLog.size(), 1);
-        QCOMPARE(QJsonDocument::fromJson(alphaLog.first().toUtf8()).object()[u"seed"_s].toObject()[u"id"_s].toString(),
-                 u"seed-a2"_s);
-        QVERIFY(readLogLines(logBetaPath).isEmpty());
+        const auto pinAlpha = setSource("extension:fixture.ext.alpha");
+        NT_COMPARE(pinAlpha.value("source", std::string()), std::string("extension:fixture.ext.alpha"));
+        NT_COMPARE(core.queueAutoplaySource(), std::string("Alpha Stream"));
+        NT_COMPARE(core.queueAutoplayLabel(), std::string("Similar tracks"));
+        NT_VERIFY(load().value("loading", false));
+        NT_TRY_VERIFY(!core.dynamicQueueLoading());
+        NT_COMPARE(player->queue().size(), std::size_t{6});
+        NT_COMPARE(player->queue().back().title, std::string("alpha Rec 1 from seed-a2"));
+        NT_VERIFY(core.m_queueSession->generatedOccurrenceIds().contains(player->queue().back().queueOccurrenceId));
+        const auto alphaLog = readLogLines(logAlphaPath);
+        NT_COMPARE(alphaLog.size(), std::size_t{1});
+        {
+            const auto parsed = muzaiten::native::parseJsonObject(alphaLog.front()).value_or(Json::object());
+            NT_COMPARE(parsed["seed"].value("id", std::string()), std::string("seed-a2"));
+        }
+        NT_VERIFY(readLogLines(logBetaPath).empty());
 
         // 5. Reselecting another provider mid-session drops previous Autoplay continuation and uses new provider's seed.
-        QVERIFY(core.m_serviceRadio.has_value());
-        const auto pinBeta = setSource(u"extension:fixture.ext.beta"_s);
-        QCOMPARE(pinBeta[u"source"_s].toString(), u"extension:fixture.ext.beta"_s);
-        QVERIFY(!core.m_serviceRadio.has_value());
-        QCOMPARE(core.queueAutoplaySource(), std::string("Beta Wave"));
-        QCOMPARE(core.queueAutoplayLabel(), std::string{});
-        QVERIFY(load()[u"loading"_s].toBool());
-        QTRY_VERIFY(!core.dynamicQueueLoading());
-        QCOMPARE(player->queue().size(), std::size_t{7});
-        QCOMPARE(player->queue().back().title, std::string("beta Rec 1 from seed-b1"));
-        QCOMPARE(readLogLines(logAlphaPath).size(), 1);
-        QCOMPARE(readLogLines(logBetaPath).size(), 1);
+        NT_VERIFY(core.m_serviceRadio.has_value());
+        const auto pinBeta = setSource("extension:fixture.ext.beta");
+        NT_COMPARE(pinBeta.value("source", std::string()), std::string("extension:fixture.ext.beta"));
+        NT_VERIFY(!core.m_serviceRadio.has_value());
+        NT_COMPARE(core.queueAutoplaySource(), std::string("Beta Wave"));
+        NT_COMPARE(core.queueAutoplayLabel(), std::string{});
+        NT_VERIFY(load().value("loading", false));
+        NT_TRY_VERIFY(!core.dynamicQueueLoading());
+        NT_COMPARE(player->queue().size(), std::size_t{7});
+        NT_COMPARE(player->queue().back().title, std::string("beta Rec 1 from seed-b1"));
+        NT_COMPARE(readLogLines(logAlphaPath).size(), std::size_t{1});
+        NT_COMPARE(readLogLines(logBetaPath).size(), std::size_t{1});
 
         // 6. Stale reply rejection when switching preference while a recommendation request is in flight.
         player->resetQueue({library[3], beta1, alpha2}, 0);
-        QCOMPARE(setSource(u"extension:fixture.ext.beta"_s)[u"source"_s].toString(), u"extension:fixture.ext.beta"_s);
+        NT_COMPARE(setSource("extension:fixture.ext.beta").value("source", std::string()), std::string("extension:fixture.ext.beta"));
         const std::size_t beforeStale = player->queue().size();
-        QVERIFY(load()[u"loading"_s].toBool());
-        QCOMPARE(setSource(u"extension:fixture.ext.alpha"_s)[u"source"_s].toString(), u"extension:fixture.ext.alpha"_s);
-        QTRY_VERIFY(!core.dynamicQueueLoading());
-        QCOMPARE(player->queue().size(), beforeStale);
+        NT_VERIFY(load().value("loading", false));
+        NT_COMPARE(setSource("extension:fixture.ext.alpha").value("source", std::string()), std::string("extension:fixture.ext.alpha"));
+        NT_TRY_VERIFY(!core.dynamicQueueLoading());
+        NT_COMPARE(player->queue().size(), beforeStale);
 
         // 7. Account/binding isolation + missing/ineligible skip with visible reason + return to Automatic.
         Track alphaWrongAccount = alpha1;
@@ -1428,46 +1420,46 @@ for line in sys.stdin:
         Track alphaMissing = alpha2;
         alphaMissing.missing = true;
         player->resetQueue({alphaWrongAccount, alphaMissing, library[3]}, 0);
-        QCOMPARE(setSource(u"extension:fixture.ext.alpha"_s)[u"source"_s].toString(), u"extension:fixture.ext.alpha"_s);
-        QVERIFY(!core.queueCanGenerate());
-        QVERIFY(core.queueAutoplayReason().contains("another account"));
-        QVERIFY(!load()[u"loading"_s].toBool());
-        QCOMPARE(readLogLines(logAlphaPath).size(), 1);
+        NT_COMPARE(setSource("extension:fixture.ext.alpha").value("source", std::string()), std::string("extension:fixture.ext.alpha"));
+        NT_VERIFY(!core.queueCanGenerate());
+        NT_VERIFY(core.queueAutoplayReason().contains("another account"));
+        NT_VERIFY(!load().value("loading", false));
+        NT_COMPARE(readLogLines(logAlphaPath).size(), std::size_t{1});
 
         player->resetQueue({library[3]}, 0);
-        QVERIFY(!core.queueCanGenerate());
-        QCOMPARE(core.queueAutoplayReason(), std::string("No Alpha Stream track in the queue"));
+        NT_VERIFY(!core.queueCanGenerate());
+        NT_COMPARE(core.queueAutoplayReason(), std::string("No Alpha Stream track in the queue"));
 
-        QVERIFY(host->setEnabled(idAlphaStd, false, false, {}));
-        QVERIFY(!core.queueCanGenerate());
-        QCOMPARE(core.queueAutoplayReason(), std::string("Alpha Stream is disabled"));
+        NT_VERIFY(host->setEnabled(idAlpha, false, false, {}));
+        NT_VERIFY(!core.queueCanGenerate());
+        NT_COMPARE(core.queueAutoplayReason(), std::string("Alpha Stream is disabled"));
         // Switching back to Automatic restores local Autoplay immediately.
-        QCOMPARE(setSource(u"auto"_s)[u"source"_s].toString(), u"auto"_s);
-        QVERIFY(core.queueCanGenerate());
-        QCOMPARE(core.queueAutoplaySource(), std::string("Local Radio"));
-        QCOMPARE(core.queueAutoplayReason(), std::string{});
+        NT_COMPARE(setSource("auto").value("source", std::string()), std::string("auto"));
+        NT_VERIFY(core.queueCanGenerate());
+        NT_COMPARE(core.queueAutoplaySource(), std::string("Local Radio"));
+        NT_COMPARE(core.queueAutoplayReason(), std::string{});
 
         // 8. Explicit Start Radio stays explicit and finite pages run before Autoplay even with local preference pinned.
-        QVERIFY(host->setEnabled(idAlphaStd, true, false, {"radio"}));
-        QVERIFY(toQObj(host->handleIpc("extensions-connect", fromQObj({{u"id"_s, idAlpha}})))[u"ok"_s].toBool());
-        QTRY_VERIFY(!host->activeConnectionId(idAlphaStd).empty());
-        alpha2.extensionConnectionId = host->activeConnectionId(idAlphaStd);
-        QTRY_VERIFY(host->readyTrackSession(alpha2, "radio"));
-        QCOMPARE(setSource(u"local"_s)[u"source"_s].toString(), u"local"_s);
+        NT_VERIFY(host->setEnabled(idAlpha, true, false, {"radio"}));
+        NT_VERIFY(host->handleIpc("extensions-connect", Json{{"id", idAlpha}}).value("ok", false));
+        NT_TRY_VERIFY(!host->activeConnectionId(idAlpha).empty());
+        alpha2.extensionConnectionId = host->activeConnectionId(idAlpha);
+        NT_TRY_VERIFY(host->readyTrackSession(alpha2, "radio"));
+        NT_COMPARE(setSource("local").value("source", std::string()), std::string("local"));
         const auto alphaSession = host->readyTrackSession(alpha2, "radio").value();
         ExtensionRadioPage startPage;
         startPage.sessionId = "explicit-radio";
         startPage.nextCursor = "cur-exp";
         startPage.accountPin = alphaSession.connection.id;
         Track expTrack = alpha2;
-        expTrack.path = MediaRef{idAlphaStd, "exp-1"}.toUri();
+        expTrack.path = MediaRef{idAlpha, "exp-1"}.toUri();
         expTrack.title = "Explicit Radio 1";
         startPage.tracks = {alpha2, expTrack};
         const auto started = core.startServiceRadioQueue(alphaSession, alpha2, startPage, "test");
-        QVERIFY(!started.contains("error"));
-        QCOMPARE(core.queueAutoplaySource(), std::string("Alpha Stream"));
-        QCOMPARE(core.queueAutoplayLabel(), std::string("Similar tracks"));
-        QVERIFY(core.queueCanGenerate());
+        NT_VERIFY(!started.contains("error"));
+        NT_COMPARE(core.queueAutoplaySource(), std::string("Alpha Stream"));
+        NT_COMPARE(core.queueAutoplayLabel(), std::string("Similar tracks"));
+        NT_VERIFY(core.queueCanGenerate());
 
         // Finite continuation takes precedence over Autoplay generation.
         const auto catSession = host->readyTrackSession(alpha2, "catalogue").value();
@@ -1475,244 +1467,242 @@ for line in sys.stdin:
         AppCore::DynamicQueueContinuation finiteCont;
         finiteCont.kind = "finite";
         finiteCont.tail = player->queue().back().queueOccurrenceId;
-        finiteCont.extensionId = idAlphaStd;
+        finiteCont.extensionId = idAlpha;
         finiteCont.connection = catSession.connection;
         finiteCont.detailRef = ExtensionCatalogue::Reference{"svc-alpha", "playlist", "list"};
         finiteCont.nextCursor = host->seedDetailContinuationCursor(
             core.m_dynamicQueueOwner, catSession, *finiteCont.detailRef,
             finiteCont.detailKind, finiteCont.limit, "p2");
-        QVERIFY(!finiteCont.nextCursor.empty());
+        NT_VERIFY(!finiteCont.nextCursor.empty());
         core.m_dynamicQueueContinuation = finiteCont;
-        QCOMPARE(core.queueContinuationKind(), std::string("finite"));
-        QVERIFY(!core.queueCanGenerate());
-        QVERIFY(load({{u"paging"_s, true}})[u"loading"_s].toBool());
-        QTRY_COMPARE(player->queue().size(), std::size_t{3});
-        QCOMPARE(player->queue().back().title, std::string("alpha Member"));
-        QVERIFY(!core.m_queueSession->generatedOccurrenceIds().contains(player->queue().back().queueOccurrenceId));
+        NT_COMPARE(core.queueContinuationKind(), std::string("finite"));
+        NT_VERIFY(!core.queueCanGenerate());
+        NT_VERIFY(load({{"paging", true}}).value("loading", false));
+        NT_TRY_COMPARE(player->queue().size(), std::size_t{3});
+        NT_COMPARE(player->queue().back().title, std::string("alpha Member"));
+        NT_VERIFY(!core.m_queueSession->generatedOccurrenceIds().contains(player->queue().back().queueOccurrenceId));
         // Once finite pages finish, pinned Local Radio becomes eligible again.
-        QVERIFY(core.queueCanGenerate());
-        QCOMPARE(core.queueAutoplaySource(), std::string("Local Radio"));
-        QCOMPARE(toQObj(core.m_runtimeIpcV2->dispatch("ui-legacy-settings-export", muzaiten::native::Json::object(), "test", 1)
-                     .value())[u"settings"_s].toObject()[u"queue.autoplay.source"_s].toString(),
-                 u"local"_s);
+        NT_VERIFY(core.queueCanGenerate());
+        NT_COMPARE(core.queueAutoplaySource(), std::string("Local Radio"));
+        {
+            const auto exported = core.m_runtimeIpcV2->dispatch("ui-legacy-settings-export", Json::object(), "test", 1).value();
+            NT_COMPARE(exported["settings"].value("queue.autoplay.source", std::string()), std::string("local"));
+        }
     }
 
     void perOccurrenceGeneratedProvenanceSurvivesRestartAndRejectsMalformedOrManual()
     {
         start();
-        QString manual0Occ, radio1Occ, radio2Occ, manual1Occ, detourOcc, auto1Occ, auto2Occ, manual2Occ, deadOcc;
-        QString run1, run2;
-        QString persistedQueueId;
+        std::string manual0Occ, radio1Occ, radio2Occ, manual1Occ, detourOcc, auto1Occ, auto2Occ, manual2Occ, deadOcc;
+        std::string run1, run2;
+        std::string persistedQueueId;
         {
             auto &core = runtime->core();
             auto *player = core.player();
             auto *session = core.m_queueSession;
-            QVERIFY(session != nullptr);
+            NT_VERIFY(session != nullptr);
 
             // 1. Manual seed track.
             player->appendAndPlay(library[0]);
-            manual0Occ = QString::fromStdString(player->queue().at(0).queueOccurrenceId);
-            QVERIFY(!manual0Occ.isEmpty());
+            manual0Occ = player->queue().at(0).queueOccurrenceId;
+            NT_VERIFY(!manual0Occ.empty());
 
             // 2. First generated run (via = "radio").
             session->beginGeneratedBatch("radio", /*newRun=*/true);
             player->injectTracks({library[1], library[2]});
-            QCOMPARE(player->queue().size(), std::size_t{3});
-            radio1Occ = QString::fromStdString(player->queue().at(1).queueOccurrenceId);
-            radio2Occ = QString::fromStdString(player->queue().at(2).queueOccurrenceId);
-            run1 = QString::fromStdString(session->autoplayRun());
-            QVERIFY(QueueSession::isValidEntryRunId(run1.toStdString()));
+            NT_COMPARE(player->queue().size(), std::size_t{3});
+            radio1Occ = player->queue().at(1).queueOccurrenceId;
+            radio2Occ = player->queue().at(2).queueOccurrenceId;
+            run1 = session->autoplayRun();
+            NT_VERIFY(QueueSession::isValidEntryRunId(run1));
 
             // 3. Manual neighbor + explicit non-generated manual detour between runs.
             player->appendTracks({library[3]});
-            manual1Occ = QString::fromStdString(player->queue().at(3).queueOccurrenceId);
+            manual1Occ = player->queue().at(3).queueOccurrenceId;
             const std::vector<std::string> detourIds = session->enqueueEphemeral({library[4]}, /*playNext=*/false, "test");
-            QCOMPARE(detourIds.size(), std::size_t{1});
-            detourOcc = QString::fromStdString(detourIds.at(0));
+            NT_COMPARE(detourIds.size(), std::size_t{1});
+            detourOcc = detourIds.at(0);
 
             // 4. Second generated run (via = "autoplay", distinct run ID).
             session->beginGeneratedBatch("autoplay", /*newRun=*/true);
             player->injectTracks({library[5], library[6]});
-            auto1Occ = QString::fromStdString(player->queue().at(5).queueOccurrenceId);
-            auto2Occ = QString::fromStdString(player->queue().at(6).queueOccurrenceId);
-            run2 = QString::fromStdString(session->autoplayRun());
-            QVERIFY(QueueSession::isValidEntryRunId(run2.toStdString()));
-            QVERIFY(run2 != run1);
+            auto1Occ = player->queue().at(5).queueOccurrenceId;
+            auto2Occ = player->queue().at(6).queueOccurrenceId;
+            run2 = session->autoplayRun();
+            NT_VERIFY(QueueSession::isValidEntryRunId(run2));
+            NT_VERIFY(run2 != run1);
 
             // 5. Trailing manual neighbor + a generated track that is removed before save.
             player->appendTracks({library[7]});
-            manual2Occ = QString::fromStdString(player->queue().at(7).queueOccurrenceId);
+            manual2Occ = player->queue().at(7).queueOccurrenceId;
             player->injectTracks({library[8]});
-            deadOcc = QString::fromStdString(player->queue().at(8).queueOccurrenceId);
-            QVERIFY(session->generatedOccurrenceIds().contains(deadOcc.toStdString()));
+            deadOcc = player->queue().at(8).queueOccurrenceId;
+            NT_VERIFY(session->generatedOccurrenceIds().contains(deadOcc));
             player->removeRows({8});
-            QCOMPARE(player->queue().size(), std::size_t{8});
+            NT_COMPARE(player->queue().size(), std::size_t{8});
 
             // Persist queue state and verify live-only per-occurrence provenance in both queue.state and queue.ephemeral.
             session->saveQueueState();
             session->saveCoreEphemeralIds();
-            QVERIFY(RuntimeFixture::flushSettings(*core.settings()));
-            persistedQueueId = QString::fromStdString(session->queueId());
+            NT_VERIFY(nt::RuntimeFixture::flushSettings(*core.settings()));
+            persistedQueueId = session->queueId();
 
-            const QJsonObject persistedEphemeral = QJsonDocument::fromJson(
-                QByteArray::fromStdString(core.settings()->setting("queue.ephemeral"))).object();
-            QCOMPARE(persistedEphemeral.value(u"key"_s).toString(), persistedQueueId);
-            const QJsonObject persistedProv = persistedEphemeral.value(u"generated_provenance"_s).toObject();
-            QCOMPARE(persistedProv.size(), 4);
-            QVERIFY(!persistedProv.contains(manual0Occ));
-            QVERIFY(!persistedProv.contains(manual1Occ));
-            QVERIFY(!persistedProv.contains(detourOcc));
-            QVERIFY(!persistedProv.contains(manual2Occ));
-            QVERIFY(!persistedProv.contains(deadOcc));
-            QCOMPARE(persistedProv.value(radio1Occ).toObject().value(u"via"_s).toString(), u"radio"_s);
-            QCOMPARE(persistedProv.value(radio1Occ).toObject().value(u"run"_s).toString(), run1);
-            QCOMPARE(persistedProv.value(radio2Occ).toObject().value(u"via"_s).toString(), u"radio"_s);
-            QCOMPARE(persistedProv.value(radio2Occ).toObject().value(u"run"_s).toString(), run1);
-            QCOMPARE(persistedProv.value(auto1Occ).toObject().value(u"via"_s).toString(), u"autoplay"_s);
-            QCOMPARE(persistedProv.value(auto1Occ).toObject().value(u"run"_s).toString(), run2);
-            QCOMPARE(persistedProv.value(auto2Occ).toObject().value(u"via"_s).toString(), u"autoplay"_s);
-            QCOMPARE(persistedProv.value(auto2Occ).toObject().value(u"run"_s).toString(), run2);
-            QCOMPARE(persistedEphemeral.value(u"autoplay_run"_s).toString(), run2);
-            QCOMPARE(persistedEphemeral.value(u"autoplay_via"_s).toString(), u"autoplay"_s);
+            const auto persistedEphemeral = muzaiten::native::parseJsonObject(
+                core.settings()->setting("queue.ephemeral")).value_or(Json::object());
+            NT_COMPARE(persistedEphemeral.value("key", std::string()), persistedQueueId);
+            const auto &persistedProv = persistedEphemeral["generated_provenance"];
+            NT_COMPARE(persistedProv.size(), std::size_t{4});
+            NT_VERIFY(!persistedProv.contains(manual0Occ));
+            NT_VERIFY(!persistedProv.contains(manual1Occ));
+            NT_VERIFY(!persistedProv.contains(detourOcc));
+            NT_VERIFY(!persistedProv.contains(manual2Occ));
+            NT_VERIFY(!persistedProv.contains(deadOcc));
+            NT_COMPARE(persistedProv[radio1Occ].value("via", std::string()), std::string("radio"));
+            NT_COMPARE(persistedProv[radio1Occ].value("run", std::string()), run1);
+            NT_COMPARE(persistedProv[radio2Occ].value("via", std::string()), std::string("radio"));
+            NT_COMPARE(persistedProv[radio2Occ].value("run", std::string()), run1);
+            NT_COMPARE(persistedProv[auto1Occ].value("via", std::string()), std::string("autoplay"));
+            NT_COMPARE(persistedProv[auto1Occ].value("run", std::string()), run2);
+            NT_COMPARE(persistedProv[auto2Occ].value("via", std::string()), std::string("autoplay"));
+            NT_COMPARE(persistedProv[auto2Occ].value("run", std::string()), run2);
+            NT_COMPARE(persistedEphemeral.value("autoplay_run", std::string()), run2);
+            NT_COMPARE(persistedEphemeral.value("autoplay_via", std::string()), std::string("autoplay"));
         }
 
         // Full restart against the same isolated state root.
-        QVERIFY(runtime->shutdown());
+        NT_VERIFY(runtime->shutdown());
         runtime.reset();
-        runtime = std::make_unique<RuntimeFixture>();
-        QVERIFY2(runtime->start(), qPrintable(runtime->startupError()));
+        runtime = std::make_unique<nt::RuntimeFixture>();
+        NT_VERIFY2(runtime->start(), runtime->startupError().c_str());
 
         auto &core = runtime->core();
         auto *player = core.player();
         auto *session = core.m_queueSession;
-        QVERIFY(session != nullptr);
-        QCOMPARE(session->queueId(), persistedQueueId.toStdString());
-        QCOMPARE(player->queue().size(), std::size_t{8});
-        QCOMPARE(session->generatedOccurrenceIds().size(), std::size_t{4});
-        QVERIFY(!session->generatedOccurrenceIds().contains(manual0Occ.toStdString()));
-        QVERIFY(!session->generatedOccurrenceIds().contains(manual1Occ.toStdString()));
-        QVERIFY(!session->generatedOccurrenceIds().contains(detourOcc.toStdString()));
-        QVERIFY(!session->generatedOccurrenceIds().contains(manual2Occ.toStdString()));
-        QVERIFY(!session->generatedOccurrenceIds().contains(deadOcc.toStdString()));
-        QCOMPARE(session->autoplayRun(), run2.toStdString());
-        QCOMPARE(core.queueAutoplayRun(), run2.toStdString());
+        NT_VERIFY(session != nullptr);
+        NT_COMPARE(session->queueId(), persistedQueueId);
+        NT_COMPARE(player->queue().size(), std::size_t{8});
+        NT_COMPARE(session->generatedOccurrenceIds().size(), std::size_t{4});
+        NT_VERIFY(!session->generatedOccurrenceIds().contains(manual0Occ));
+        NT_VERIFY(!session->generatedOccurrenceIds().contains(manual1Occ));
+        NT_VERIFY(!session->generatedOccurrenceIds().contains(detourOcc));
+        NT_VERIFY(!session->generatedOccurrenceIds().contains(manual2Occ));
+        NT_VERIFY(!session->generatedOccurrenceIds().contains(deadOcc));
+        NT_COMPARE(session->autoplayRun(), run2);
+        NT_COMPARE(core.queueAutoplayRun(), run2);
 
-        const auto trackByOcc = [&](const QString &occ) -> Track {
-            const std::string occStd = occ.toStdString();
+        const auto trackByOcc = [&](const std::string &occ) -> Track {
             for (const Track &t : player->queue()) {
-                if (t.queueOccurrenceId == occStd) return t;
+                if (t.queueOccurrenceId == occ) return t;
             }
             return {};
         };
 
         // Verify per-occurrence playlist (act:listener) and queue (act:generated) provenance across restart.
-        for (const QString &manualOcc : {manual0Occ, manual1Occ, detourOcc, manual2Occ}) {
+        for (const std::string &manualOcc : {manual0Occ, manual1Occ, detourOcc, manual2Occ}) {
             const Track t = trackByOcc(manualOcc);
-            QVERIFY(!t.queueOccurrenceId.empty());
+            NT_VERIFY(!t.queueOccurrenceId.empty());
             const auto plProv = session->entryProvenanceForTrack(t);
-            QVERIFY(plProv.has_value());
-            QCOMPARE(QString::fromStdString(plProv->act), u"listener"_s);
-            QVERIFY(!plProv->via.has_value());
-            QVERIFY(!plProv->run.has_value());
-            QVERIFY(!session->queueEntryProvenanceForTrack(t).has_value());
+            NT_VERIFY(plProv.has_value());
+            NT_COMPARE(plProv->act, std::string("listener"));
+            NT_VERIFY(!plProv->via.has_value());
+            NT_VERIFY(!plProv->run.has_value());
+            NT_VERIFY(!session->queueEntryProvenanceForTrack(t).has_value());
         }
-        for (const QString &rOcc : {radio1Occ, radio2Occ}) {
+        for (const std::string &rOcc : {radio1Occ, radio2Occ}) {
             const Track t = trackByOcc(rOcc);
             const auto plProv = session->entryProvenanceForTrack(t);
-            QVERIFY(plProv.has_value());
-            QCOMPARE(QString::fromStdString(plProv->act), u"listener"_s);
-            QVERIFY(plProv->via.has_value() && *plProv->via == "radio");
-            QVERIFY(plProv->run.has_value() && QString::fromStdString(*plProv->run) == run1);
+            NT_VERIFY(plProv.has_value());
+            NT_COMPARE(plProv->act, std::string("listener"));
+            NT_VERIFY(plProv->via.has_value() && *plProv->via == "radio");
+            NT_VERIFY(plProv->run.has_value() && *plProv->run == run1);
             const auto qProv = session->queueEntryProvenanceForTrack(t);
-            QVERIFY(qProv.has_value());
-            QCOMPARE(QString::fromStdString(qProv->act), u"generated"_s);
-            QVERIFY(qProv->via.has_value() && *qProv->via == "radio");
-            QVERIFY(qProv->run.has_value() && QString::fromStdString(*qProv->run) == run1);
+            NT_VERIFY(qProv.has_value());
+            NT_COMPARE(qProv->act, std::string("generated"));
+            NT_VERIFY(qProv->via.has_value() && *qProv->via == "radio");
+            NT_VERIFY(qProv->run.has_value() && *qProv->run == run1);
         }
-        for (const QString &aOcc : {auto1Occ, auto2Occ}) {
+        for (const std::string &aOcc : {auto1Occ, auto2Occ}) {
             const Track t = trackByOcc(aOcc);
             const auto plProv = session->entryProvenanceForTrack(t);
-            QVERIFY(plProv.has_value());
-            QCOMPARE(QString::fromStdString(plProv->act), u"listener"_s);
-            QVERIFY(plProv->via.has_value() && *plProv->via == "autoplay");
-            QVERIFY(plProv->run.has_value() && QString::fromStdString(*plProv->run) == run2);
+            NT_VERIFY(plProv.has_value());
+            NT_COMPARE(plProv->act, std::string("listener"));
+            NT_VERIFY(plProv->via.has_value() && *plProv->via == "autoplay");
+            NT_VERIFY(plProv->run.has_value() && *plProv->run == run2);
             const auto qProv = session->queueEntryProvenanceForTrack(t);
-            QVERIFY(qProv.has_value());
-            QCOMPARE(QString::fromStdString(qProv->act), u"generated"_s);
-            QVERIFY(qProv->via.has_value() && *qProv->via == "autoplay");
-            QVERIFY(qProv->run.has_value() && QString::fromStdString(*qProv->run) == run2);
+            NT_VERIFY(qProv.has_value());
+            NT_COMPARE(qProv->act, std::string("generated"));
+            NT_VERIFY(qProv->via.has_value() && *qProv->via == "autoplay");
+            NT_VERIFY(qProv->run.has_value() && *qProv->run == run2);
         }
 
         // Verify legacy settings restore (no generated_provenance key): valid via, empty via default, and corrupt via.
-        const auto allEphemeral = fromQArr(QJsonArray{radio1Occ, radio2Occ, detourOcc, auto1Occ, auto2Occ, deadOcc});
-        const auto allGenerated = fromQArr(QJsonArray{radio1Occ, radio2Occ, auto1Occ, auto2Occ, deadOcc});
+        const Json allEphemeral = Json::array({radio1Occ, radio2Occ, detourOcc, auto1Occ, auto2Occ, deadOcc});
+        const Json allGenerated = Json::array({radio1Occ, radio2Occ, auto1Occ, auto2Occ, deadOcc});
         const std::string legacyRun = muzaiten::musicdata::TypeId::mint("run").format();
 
         session->restoreEphemeralIds(allEphemeral, allGenerated, legacyRun, "radio");
-        QCOMPARE(session->autoplayRun(), legacyRun);
-        QCOMPARE(session->generatedOccurrenceIds().size(), std::size_t{4});
-        QVERIFY(!session->queueEntryProvenanceForTrack(trackByOcc(manual0Occ)).has_value());
-        QVERIFY(!session->queueEntryProvenanceForTrack(trackByOcc(detourOcc)).has_value());
+        NT_COMPARE(session->autoplayRun(), legacyRun);
+        NT_COMPARE(session->generatedOccurrenceIds().size(), std::size_t{4});
+        NT_VERIFY(!session->queueEntryProvenanceForTrack(trackByOcc(manual0Occ)).has_value());
+        NT_VERIFY(!session->queueEntryProvenanceForTrack(trackByOcc(detourOcc)).has_value());
         {
             const auto qProv = session->queueEntryProvenanceForTrack(trackByOcc(radio1Occ));
-            QVERIFY(qProv.has_value() && qProv->via == "radio" && qProv->run == legacyRun);
+            NT_VERIFY(qProv.has_value() && qProv->via == "radio" && qProv->run == legacyRun);
         }
 
         session->restoreEphemeralIds(allEphemeral, allGenerated, legacyRun, {});
         {
             const auto qProv = session->queueEntryProvenanceForTrack(trackByOcc(auto1Occ));
-            QVERIFY(qProv.has_value() && qProv->via == "autoplay" && qProv->run == legacyRun);
+            NT_VERIFY(qProv.has_value() && qProv->via == "autoplay" && qProv->run == legacyRun);
         }
 
         session->restoreEphemeralIds(allEphemeral, allGenerated, legacyRun, "INVALID VIA!");
         {
             const auto qProv = session->queueEntryProvenanceForTrack(trackByOcc(auto1Occ));
-            QVERIFY(qProv.has_value() && !qProv->via.has_value() && qProv->run == legacyRun);
+            NT_VERIFY(qProv.has_value() && !qProv->via.has_value() && qProv->run == legacyRun);
         }
 
         // Verify malformed generated_provenance shapes (non-object, bad run/via, manual/detour/dead rows).
-        const muzaiten::native::Json nullProv(nullptr);
+        const Json nullProv(nullptr);
         session->restoreEphemeralIds(allEphemeral, allGenerated, legacyRun, "radio", &nullProv);
-        QVERIFY(session->autoplayRun().empty());
-        const muzaiten::native::Json corruptProv("corrupt");
+        NT_VERIFY(session->autoplayRun().empty());
+        const Json corruptProv("corrupt");
         session->restoreEphemeralIds(allEphemeral, allGenerated, legacyRun, "radio", &corruptProv);
-        QCOMPARE(session->autoplayRun(), std::string{});
+        NT_COMPARE(session->autoplayRun(), std::string{});
         {
             const auto qProv = session->queueEntryProvenanceForTrack(trackByOcc(radio1Occ));
-            QVERIFY(qProv.has_value() && qProv->act == "generated" && !qProv->via.has_value() && !qProv->run.has_value());
+            NT_VERIFY(qProv.has_value() && qProv->act == "generated" && !qProv->via.has_value() && !qProv->run.has_value());
         }
 
-        const QJsonObject mixedProv{
-            {radio1Occ, QJsonObject{{u"via"_s, u"radio"_s}, {u"run"_s, run1}}},
-            {radio2Occ, QJsonObject{{u"via"_s, u"org.example.mix"_s}, {u"run"_s, run1}}},
-            {auto1Occ, QJsonObject{{u"via"_s, u"autoplay"_s}, {u"run"_s, u"playlist_00000000000000000000000001"_s}}},
-            {auto2Occ, QJsonObject{{u"via"_s, u"Bad Via!"_s}, {u"run"_s, run2}}},
-            {manual0Occ, QJsonObject{{u"via"_s, u"radio"_s}, {u"run"_s, run1}}},
-            {detourOcc, QJsonObject{{u"via"_s, u"radio"_s}, {u"run"_s, run1}}},
-            {deadOcc, QJsonObject{{u"via"_s, u"radio"_s}, {u"run"_s, run1}}},
+        const Json mixedProv{
+            {radio1Occ, Json{{"via", "radio"}, {"run", run1}}},
+            {radio2Occ, Json{{"via", "org.example.mix"}, {"run", run1}}},
+            {auto1Occ, Json{{"via", "autoplay"}, {"run", "playlist_00000000000000000000000001"}}},
+            {auto2Occ, Json{{"via", "Bad Via!"}, {"run", run2}}},
+            {manual0Occ, Json{{"via", "radio"}, {"run", run1}}},
+            {detourOcc, Json{{"via", "radio"}, {"run", run1}}},
+            {deadOcc, Json{{"via", "radio"}, {"run", run1}}},
         };
-        const auto mixedProvJson = fromQObj(mixedProv);
-        session->restoreEphemeralIds(allEphemeral, allGenerated, run2.toStdString(), "autoplay", &mixedProvJson);
-        QCOMPARE(session->autoplayRun(), run2.toStdString());
-        QVERIFY(!session->generatedOccurrenceIds().contains(manual0Occ.toStdString()));
-        QVERIFY(!session->generatedOccurrenceIds().contains(detourOcc.toStdString()));
-        QVERIFY(!session->generatedOccurrenceIds().contains(deadOcc.toStdString()));
-        QVERIFY(!session->queueEntryProvenanceForTrack(trackByOcc(manual0Occ)).has_value());
-        QVERIFY(!session->queueEntryProvenanceForTrack(trackByOcc(detourOcc)).has_value());
+        session->restoreEphemeralIds(allEphemeral, allGenerated, run2, "autoplay", &mixedProv);
+        NT_COMPARE(session->autoplayRun(), run2);
+        NT_VERIFY(!session->generatedOccurrenceIds().contains(manual0Occ));
+        NT_VERIFY(!session->generatedOccurrenceIds().contains(detourOcc));
+        NT_VERIFY(!session->generatedOccurrenceIds().contains(deadOcc));
+        NT_VERIFY(!session->queueEntryProvenanceForTrack(trackByOcc(manual0Occ)).has_value());
+        NT_VERIFY(!session->queueEntryProvenanceForTrack(trackByOcc(detourOcc)).has_value());
         {
             const auto r1 = session->entryProvenanceForTrack(trackByOcc(radio1Occ));
-            QVERIFY(r1 && r1->act == "listener" && r1->via == "radio" && r1->run == run1.toStdString());
+            NT_VERIFY(r1 && r1->act == "listener" && r1->via == "radio" && r1->run == run1);
             const auto r2 = session->entryProvenanceForTrack(trackByOcc(radio2Occ));
-            QVERIFY(r2 && r2->act == "listener" && r2->via == "org.example.mix" && r2->run == run1.toStdString());
+            NT_VERIFY(r2 && r2->act == "listener" && r2->via == "org.example.mix" && r2->run == run1);
             // Wrong-prefix run dropped without inheriting another run; valid via retained.
             const auto a1 = session->entryProvenanceForTrack(trackByOcc(auto1Occ));
-            QVERIFY(a1 && a1->act == "listener" && a1->via == "autoplay" && !a1->run.has_value());
+            NT_VERIFY(a1 && a1->act == "listener" && a1->via == "autoplay" && !a1->run.has_value());
             // Invalid via dropped; valid run retained.
             const auto a2 = session->entryProvenanceForTrack(trackByOcc(auto2Occ));
-            QVERIFY(a2 && a2->act == "listener" && !a2->via.has_value() && a2->run == run2.toStdString());
+            NT_VERIFY(a2 && a2->act == "listener" && !a2->via.has_value() && a2->run == run2);
         }
     }
-};
 
-QTEST_MAIN(QueueAutoplayTest)
-#include "test_queue_autoplay.moc"
+};
+NT_MAIN(QueueAutoplayTest)

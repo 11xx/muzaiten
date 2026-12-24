@@ -1,17 +1,17 @@
-#include <sstream>
 #include <any>
+#include <sstream>
 #define private public
 #include "app/AppCore.h"
 #undef private
-#include "RuntimeFixture.h"
 
-#include "core/MetadataBlob.h"
 #include "core/GenreTags.h"
+#include "core/MetadataBlob.h"
 #include "db/Database.h"
 #include "db/SettingsStore.h"
-#include "TestSqlUtilQt.h"
 #include "features/FeatureStore.h"
 #include "ipc/IpcServer.h"
+#include "native/Json.h"
+#include "db/SqlUtil.h"
 #include "playback/PlaybackBackend.h"
 #include "player/PlayerCore.h"
 #include "reco/ArtistRadio.h"
@@ -19,34 +19,39 @@
 #include "reco/TasteProfile.h"
 #include "scrobble/ListenHistoryStore.h"
 
-#include <QCoreApplication>
-#include <QDir>
-#include <QFile>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include "NativeTestSockets.h"
-#include <QProcess>
-#include <QProcessEnvironment>
-#include <random>
-#include <QScopeGuard>
-#include <QTemporaryDir>
-#include <QtEndian>
-#include <QtTest>
+#include "native_test/NativeRuntimeFixture.h"
+#include "native_test/NativeSockets.h"
+#include "native_test/NativeTest.h"
+#include "native_test/NativeTestSupport.h"
+
+#include <unistd.h>
 
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <iomanip>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
+#include <span>
+#include <string>
+#include <thread>
+#include <vector>
+
+extern char **environ;
 
 namespace {
+
+using muzaiten::native::Json;
 
 class FakePlayback final : public PlaybackBackend {
 public:
     void setProfile(const PlaybackProfile &) override {}
-    void play(const std::string &url) override { m_source = QString::fromStdString(url); m_state = State::Playing; }
+    void play(const std::string &url) override { m_source = url; m_state = State::Playing; }
     void prepareNext(const std::string &) override {}
     void pause() override { m_state = State::Paused; }
     void resume() override { m_state = State::Playing; }
@@ -54,29 +59,44 @@ public:
     void seek(std::int64_t) override {}
     void setVolume(double) override {}
     State state() const override { return m_state; }
-    bool hasSource() const override { return !m_source.isEmpty(); }
+    bool hasSource() const override { return !m_source.empty(); }
     std::int64_t position() const override { return 0; }
     std::int64_t duration() const override { return 180000; }
 private:
-    QString m_source;
+    std::string m_source;
     State m_state = State::Stopped;
 };
 
 constexpr int kArtists = 6;
 constexpr int kTracksPerArtist = 8;
 
-QString artistName(int artist)
+std::string artistName(int artist)
 {
-    return QStringLiteral("Preparation artist %1").arg(artist);
+    return "Preparation artist " + std::to_string(artist);
 }
 
-QStringList componentList(const std::vector<TrackScorer::Component> &components)
+std::vector<std::string> componentList(const std::vector<TrackScorer::Component> &components)
 {
-    QStringList listed;
+    std::vector<std::string> listed;
     for (const TrackScorer::Component &component : components) {
-        listed.push_back(QStringLiteral("%1=%2").arg(QString::fromStdString(component.name)).arg(component.value, 0, 'g', 17));
+        std::ostringstream oss;
+        oss << component.name << '=' << std::setprecision(17) << component.value;
+        listed.push_back(oss.str());
     }
     return listed;
+}
+
+std::int64_t nowEpochSecs()
+{
+    return std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+std::string trimCopy(std::string_view sv)
+{
+    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
+    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
+    return std::string(sv);
 }
 
 } // namespace
@@ -87,24 +107,49 @@ QStringList componentList(const std::vector<TrackScorer::Component> &components)
 // queue or the listening history. A library that changes on every completion
 // (a scan importing tracks) still starts after a bounded number of
 // preparations, and what the start queues at once is checked live.
-class RadioStartPreparationTest final : public QObject {
-    Q_OBJECT
-private slots:
+class RadioStartPreparationTest final {
+public:
+    NT_SUITE(RadioStartPreparationTest)
+        NT_CASE(seededStartMatchesSynchronousPreparation)
+        NT_CASE(secondStartDiscardsEarlierPreparation)
+        NT_CASE(stopDiscardsPreparation)
+        NT_CASE(libraryChangeDiscardsArtistPreparation)
+        NT_CASE(libraryChangeDiscardsSeededPreparation)
+        NT_CASE(stopDuringRestoreKeepsRadioOff)
+        NT_CASE(seededStartFinishesWhileLibraryKeepsChanging)
+        NT_CASE(artistStartFinishesWhileLibraryKeepsChanging)
+        NT_CASE(seedRemovedAfterLastSnapshotEndsStart)
+        NT_CASE(openingPickRemovedAfterSnapshotIsNotQueued)
+        NT_CASE(restoreFinishesWhileLibraryKeepsChanging)
+        NT_CASE(delayedIpcStartSucceedsBeyondDefaultCliTimeout)
+        NT_CASE(disconnectedOrTimedOutIpcStartNeverReplacesQueue)
+        NT_CASE(expandedNeighborCandidatePathsFindsTwoHopNeighborsAndPrefersSonicPool)
+        NT_CASE(artistRadioPreparationAndRestoreShareMultiRecordingCentroidAndFallbacks)
+    NT_END_SUITE()
+
     void initTestCase()
     {
-        const auto environment = QProcessEnvironment::systemEnvironment();
-        for (const QString &key : environment.keys()) {
-            if (key.startsWith(QLatin1String("MUZAITEN_"))) {
-                qunsetenv(key.toUtf8().constData());
+        std::vector<std::string> toUnset;
+        for (char **env = environ; env && *env; ++env) {
+            std::string_view entry(*env);
+            const auto eq = entry.find('=');
+            if (eq != std::string_view::npos) {
+                const auto key = entry.substr(0, eq);
+                if (key.starts_with("MUZAITEN_")) {
+                    toUnset.emplace_back(key);
+                }
             }
+        }
+        for (const auto &key : toUnset) {
+            ::unsetenv(key.c_str());
         }
     }
 
     void init()
     {
-        m_root = std::make_unique<QTemporaryDir>(QDir::tempPath() + QStringLiteral("/radio-preparation-XXXXXX"));
-        QVERIFY(m_root->isValid());
-        qputenv("MUZAITEN_STATE_ROOT", m_root->path().toUtf8());
+        m_root = std::make_unique<nt::TempDir>("radio-preparation-");
+        NT_VERIFY(m_root->isValid());
+        ::setenv("MUZAITEN_STATE_ROOT", m_root->pathString().c_str(), 1);
     }
 
     void cleanup()
@@ -119,14 +164,14 @@ private slots:
     // inputs (seed genres, aliases, neighbours), which moves picks or scores.
     void seededStartMatchesSynchronousPreparation()
     {
-        RuntimeFixture runtime([] { return new FakePlayback; });
-        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        nt::RuntimeFixture runtime([] { return new FakePlayback; });
+        NT_VERIFY2(runtime.start(), runtime.startupError().c_str());
         AppCore &core = runtime.core();
         std::vector<Track> tracks;
         populateLibrary(core, &tracks);
         core.database()->setSetting("radio.batchSize", "6");
         const Track seed = core.database()->trackForPath(tracks.at(3).path);
-        QVERIFY(!seed.path.empty());
+        NT_VERIFY(!seed.path.empty());
 
         // The synchronous preparation, step for step as Start Radio ran it on
         // the GUI thread.
@@ -146,20 +191,20 @@ private slots:
         std::mt19937_64 synchronousRng(20261019);
         RadioSession synchronous(std::move(pool), sources.affinities(resolvedSongKeys),
                                  sources.genreIdf(genreAliases, ignoredRadioGenres), anchor, core.radioExploration(),
-                                 QDateTime::currentSecsSinceEpoch(), &synchronousRng, core.radioScoringWeights(),
+                                 nowEpochSecs(), &synchronousRng, core.radioScoringWeights(),
                                  std::move(embeddings), core.radioSessionDecay());
         synchronous.notePlayed(seed);
         const std::vector<Track> expected = synchronous.nextTracks(5, {seed.path}, [&sources, &seed](const std::string &path) {
             return sources.resolvePick(path, {seed.path});
         });
-        QCOMPARE(expected.size(), std::size_t(5));
+        NT_COMPARE(expected.size(), std::size_t(5));
 
         {
             // The worker reads the same library snapshot through its own
             // read-only connections.
             const RadioWorkerStores stores(core.radioStorePaths());
-            QVERIFY2(stores.isOpen(), stores.error().c_str());
-            QCOMPARE(stores.libraryRevision(), core.liveLibraryRevision());
+            NT_VERIFY2(stores.isOpen(), stores.error().c_str());
+            NT_COMPARE(stores.libraryRevision(), core.liveLibraryRevision());
         }
         std::mt19937_64 workerRng(20261019);
         core.m_radioSessionFactory.makeSeeded = [&workerRng](
@@ -172,15 +217,15 @@ private slots:
                 std::move(sessionSeed), exploration, nowSecs, &workerRng, weights,
                 std::move(sessionEmbeddings), decay);
         };
-        QVERIFY(core.startRadio(seed.path));
-        QTRY_VERIFY_WITH_TIMEOUT(core.m_radioSession != nullptr && !core.radioLoading()
+        NT_VERIFY(core.startRadio(seed.path));
+        NT_TRY_VERIFY_WITH_TIMEOUT(core.m_radioSession != nullptr && !core.radioLoading()
                                      && core.player()->queue().size() == 6, 10000);
         const std::vector<Track> queue = core.player()->queue();
-        QCOMPARE(queue.front().path, seed.path);
+        NT_COMPARE(queue.front().path, seed.path);
         for (std::size_t index = 0; index < expected.size(); ++index) {
             const std::string &path = expected.at(index).path;
-            QCOMPARE(queue.at(index + 1).path, path);
-            QCOMPARE(componentList(core.m_radioSession->reasonComponentsFor(path)),
+            NT_COMPARE(queue.at(index + 1).path, path);
+            NT_COMPARE(componentList(core.m_radioSession->reasonComponentsFor(path)),
                      componentList(synchronous.reasonComponentsFor(path)));
         }
         core.stopRadio();
@@ -192,8 +237,8 @@ private slots:
     // Rejects a superseded preparation that still installs its session.
     void secondStartDiscardsEarlierPreparation()
     {
-        RuntimeFixture runtime([] { return new FakePlayback; });
-        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        nt::RuntimeFixture runtime([] { return new FakePlayback; });
+        NT_VERIFY2(runtime.start(), runtime.startupError().c_str());
         AppCore &core = runtime.core();
         populateLibrary(core);
         core.database()->setSetting("radio.batchSize", "3");
@@ -201,23 +246,23 @@ private slots:
 
         Outcome first;
         Outcome second;
-        QVERIFY(core.startArtistRadio(artistName(0).toStdString(), first.hooks()));
-        QVERIFY(core.startArtistRadio(artistName(4).toStdString(), second.hooks()));
-        QTRY_VERIFY_WITH_TIMEOUT(first.outcome && second.outcome && !core.radioLoading(), 10000);
+        NT_VERIFY(core.startArtistRadio(artistName(0), first.hooks()));
+        NT_VERIFY(core.startArtistRadio(artistName(4), second.hooks()));
+        NT_TRY_VERIFY_WITH_TIMEOUT(first.outcome && second.outcome && !core.radioLoading(), 10000);
 
-        QCOMPARE(*first.outcome, AppCore::RadioStartOutcome::Canceled);
-        QCOMPARE(first.queueReplacements, 0);
-        QCOMPARE(*second.outcome, AppCore::RadioStartOutcome::Started);
-        QCOMPARE(second.queueReplacements, 1);
-        QCOMPARE(QString::fromStdString(core.m_radioSessionArtistName), artistName(4));
+        NT_COMPARE(*first.outcome, AppCore::RadioStartOutcome::Canceled);
+        NT_COMPARE(first.queueReplacements, 0);
+        NT_COMPARE(*second.outcome, AppCore::RadioStartOutcome::Started);
+        NT_COMPARE(second.queueReplacements, 1);
+        NT_COMPARE(core.m_radioSessionArtistName, artistName(4));
         const std::vector<Track> queue = core.player()->queue();
-        QVERIFY(queue.front().path != sentinel.path);
-        QCOMPARE(QString::fromStdString(queue.front().artistName), artistName(4));
-        QVERIFY(runtime.flushHistory());
+        NT_VERIFY(queue.front().path != sentinel.path);
+        NT_COMPARE(queue.front().artistName, artistName(4));
+        NT_VERIFY(runtime.flushHistory());
         const auto events = core.listenHistory()->radioPickEvents();
-        QVERIFY(!events.empty());
+        NT_VERIFY(!events.empty());
         for (const auto &event : events) {
-            QVERIFY2(!core.m_radioSession->reasonComponentsFor(event.track.path).empty(),
+            NT_VERIFY2(!core.m_radioSession->reasonComponentsFor(event.track.path).empty(),
                      event.track.path.c_str());
         }
         core.stopRadio();
@@ -228,27 +273,27 @@ private slots:
     // preparation that installs after Stop.
     void stopDiscardsPreparation()
     {
-        RuntimeFixture runtime([] { return new FakePlayback; });
-        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        nt::RuntimeFixture runtime([] { return new FakePlayback; });
+        NT_VERIFY2(runtime.start(), runtime.startupError().c_str());
         AppCore &core = runtime.core();
         populateLibrary(core);
         const Track sentinel = sentinelQueue(core);
 
         Outcome start;
-        QVERIFY(core.startArtistRadio(artistName(1).toStdString(), start.hooks()));
-        QVERIFY(core.radioLoading());
+        NT_VERIFY(core.startArtistRadio(artistName(1), start.hooks()));
+        NT_VERIFY(core.radioLoading());
         core.stopRadio();
-        QVERIFY(!core.radioLoading());
-        QTRY_VERIFY_WITH_TIMEOUT(start.outcome.has_value(), 10000);
+        NT_VERIFY(!core.radioLoading());
+        NT_TRY_VERIFY_WITH_TIMEOUT(start.outcome.has_value(), 10000);
 
-        QCOMPARE(*start.outcome, AppCore::RadioStartOutcome::Canceled);
-        QCOMPARE(start.queueReplacements, 0);
-        QVERIFY(!core.player()->radioActive());
-        QVERIFY(core.m_radioSession == nullptr);
-        QCOMPARE(core.player()->queue().size(), std::size_t(1));
-        QCOMPARE(core.player()->queue().front().path, sentinel.path);
-        QVERIFY(runtime.flushHistory());
-        QVERIFY(core.listenHistory()->radioPickEvents().empty());
+        NT_COMPARE(*start.outcome, AppCore::RadioStartOutcome::Canceled);
+        NT_COMPARE(start.queueReplacements, 0);
+        NT_VERIFY(!core.player()->radioActive());
+        NT_VERIFY(core.m_radioSession == nullptr);
+        NT_COMPARE(core.player()->queue().size(), std::size_t(1));
+        NT_COMPARE(core.player()->queue().front().path, sentinel.path);
+        NT_VERIFY(runtime.flushHistory());
+        NT_VERIFY(core.listenHistory()->radioPickEvents().empty());
     }
 
     // Claim: a library change after an artist start's preparation read its
@@ -258,30 +303,30 @@ private slots:
     // which would queue tracks that have left the library.
     void libraryChangeDiscardsArtistPreparation()
     {
-        RuntimeFixture runtime([] { return new FakePlayback; });
-        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        nt::RuntimeFixture runtime([] { return new FakePlayback; });
+        NT_VERIFY2(runtime.start(), runtime.startupError().c_str());
         AppCore &core = runtime.core();
         std::vector<Track> tracks;
         populateLibrary(core, &tracks);
         const Track sentinel = sentinelQueue(core);
 
         Outcome start;
-        QVERIFY(core.startArtistRadio(artistName(2).toStdString(), start.hooks()));
+        NT_VERIFY(core.startArtistRadio(artistName(2), start.hooks()));
         // The preparation has read its snapshot and finished; its completion
         // waits for the event loop.
-        QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers));
-        QVERIFY(!start.outcome);
+        NT_VERIFY(nt::RuntimeFixture::waitForThreads(core.m_radioWorkers));
+        NT_VERIFY(!start.outcome);
         removeArtist(core, tracks, artistName(2));
-        QTRY_VERIFY_WITH_TIMEOUT(start.outcome.has_value(), 10000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(start.outcome.has_value(), 10000);
 
-        QCOMPARE(*start.outcome, AppCore::RadioStartOutcome::Unavailable);
-        QCOMPARE(start.queueReplacements, 0);
-        QVERIFY(!core.radioLoading());
-        QVERIFY(!core.player()->radioActive());
-        QCOMPARE(core.player()->queue().size(), std::size_t(1));
-        QCOMPARE(core.player()->queue().front().path, sentinel.path);
-        QVERIFY(runtime.flushHistory());
-        QVERIFY(core.listenHistory()->radioPickEvents().empty());
+        NT_COMPARE(*start.outcome, AppCore::RadioStartOutcome::Unavailable);
+        NT_COMPARE(start.queueReplacements, 0);
+        NT_VERIFY(!core.radioLoading());
+        NT_VERIFY(!core.player()->radioActive());
+        NT_COMPARE(core.player()->queue().size(), std::size_t(1));
+        NT_COMPARE(core.player()->queue().front().path, sentinel.path);
+        NT_VERIFY(runtime.flushHistory());
+        NT_VERIFY(core.listenHistory()->radioPickEvents().empty());
     }
 
     // Claim: a seeded start whose seed leaves the library after the
@@ -290,27 +335,27 @@ private slots:
     // stale preparation, which would queue and record picks.
     void libraryChangeDiscardsSeededPreparation()
     {
-        RuntimeFixture runtime([] { return new FakePlayback; });
-        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        nt::RuntimeFixture runtime([] { return new FakePlayback; });
+        NT_VERIFY2(runtime.start(), runtime.startupError().c_str());
         AppCore &core = runtime.core();
         std::vector<Track> tracks;
         populateLibrary(core, &tracks);
         core.database()->setSetting("radio.batchSize", "4");
         const Track seed = tracks.at(9);
 
-        QVERIFY(core.startRadio(seed.path));
-        QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers));
-        QVERIFY(core.m_radioSession == nullptr);
-        QCOMPARE(core.database()->markTracksMissing({seed.path}), 1);
-        QCOMPARE(core.database()->removeMissingTracks(), 1);
-        QTRY_VERIFY_WITH_TIMEOUT(!core.player()->radioActive(), 10000);
+        NT_VERIFY(core.startRadio(seed.path));
+        NT_VERIFY(nt::RuntimeFixture::waitForThreads(core.m_radioWorkers));
+        NT_VERIFY(core.m_radioSession == nullptr);
+        NT_COMPARE(core.database()->markTracksMissing({seed.path}), 1);
+        NT_COMPARE(core.database()->removeMissingTracks(), 1);
+        NT_TRY_VERIFY_WITH_TIMEOUT(!core.player()->radioActive(), 10000);
 
-        QVERIFY(core.m_radioSession == nullptr);
-        QVERIFY(!core.radioLoading());
-        QCOMPARE(core.player()->queue().size(), std::size_t(1));
-        QCOMPARE(core.player()->queue().front().path, seed.path);
-        QVERIFY(runtime.flushHistory());
-        QVERIFY(core.listenHistory()->radioPickEvents().empty());
+        NT_VERIFY(core.m_radioSession == nullptr);
+        NT_VERIFY(!core.radioLoading());
+        NT_COMPARE(core.player()->queue().size(), std::size_t(1));
+        NT_COMPARE(core.player()->queue().front().path, seed.path);
+        NT_VERIFY(runtime.flushHistory());
+        NT_VERIFY(core.listenHistory()->radioPickEvents().empty());
     }
 
     // Claim: Stop while the saved session is still being rebuilt at startup
@@ -320,47 +365,46 @@ private slots:
     {
         std::vector<Track> tracks;
         {
-            RuntimeFixture runtime([] { return new FakePlayback; });
-            QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+            nt::RuntimeFixture runtime([] { return new FakePlayback; });
+            NT_VERIFY2(runtime.start(), runtime.startupError().c_str());
             AppCore &core = runtime.core();
             populateLibrary(core, &tracks);
         }
-        const QJsonObject saved{
-            {QStringLiteral("active"), true},
-            {QStringLiteral("kind"), QStringLiteral("seeded")},
-            {QStringLiteral("seedPaths"), QJsonArray{QString::fromStdString(tracks.at(1).path)}},
+        const Json saved{
+            {"active", true},
+            {"kind", "seeded"},
+            {"seedPaths", Json::array({tracks.at(1).path})},
         };
         {
-            SettingsStore state(QDir(m_root->path()).filePath(QStringLiteral("state/state.sqlite")).toStdString());
-            QVERIFY(state.isOpen());
-            QVERIFY(state.setSetting("radio.session.state",
-                                     QJsonDocument(saved).toJson(QJsonDocument::Compact).toStdString()));
-            QVERIFY(RuntimeFixture::flushSettings(state));
+            SettingsStore state(m_root->filePathString("state/state.sqlite"));
+            NT_VERIFY(state.isOpen());
+            NT_VERIFY(state.setSetting("radio.session.state", saved.dump()));
+            NT_VERIFY(nt::RuntimeFixture::flushSettings(state));
         }
 
         {
             // Control: left alone, the saved session comes back.
-            RuntimeFixture runtime([] { return new FakePlayback; });
-            QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+            nt::RuntimeFixture runtime([] { return new FakePlayback; });
+            NT_VERIFY2(runtime.start(), runtime.startupError().c_str());
             AppCore &core = runtime.core();
-            QTRY_VERIFY_WITH_TIMEOUT(core.player()->radioActive(), 10000);
-            QCOMPARE(core.m_radioSessionSeedPaths, (std::vector<std::string>{tracks.at(1).path}));
+            NT_TRY_VERIFY_WITH_TIMEOUT(core.player()->radioActive(), 10000);
+            NT_COMPARE(core.m_radioSessionSeedPaths, (std::vector<std::string>{tracks.at(1).path}));
         }
 
-        RuntimeFixture runtime([] { return new FakePlayback; });
+        nt::RuntimeFixture runtime([] { return new FakePlayback; });
         bool preparationPending = false;
-        QVERIFY2(runtime.start([&preparationPending](AppCore &value) {
+        NT_VERIFY2(runtime.start([&preparationPending](AppCore &value) {
             preparationPending = value.m_radioSession == nullptr && !value.m_radioWorkers.empty();
             value.stopRadio();
-        }), qPrintable(runtime.startupError()));
+        }), runtime.startupError().c_str());
         AppCore &core = runtime.core();
-        QVERIFY(preparationPending);
-        QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers));
-        QTest::qWait(50);
+        NT_VERIFY(preparationPending);
+        NT_VERIFY(nt::RuntimeFixture::waitForThreads(core.m_radioWorkers));
+        NT_WAIT(50);
 
-        QVERIFY(!core.player()->radioActive());
-        QVERIFY(core.m_radioSession == nullptr);
-        QVERIFY(core.settings()->setting("radio.session.state").empty());
+        NT_VERIFY(!core.player()->radioActive());
+        NT_VERIFY(core.m_radioSession == nullptr);
+        NT_VERIFY(core.settings()->setting("radio.session.state").empty());
     }
 
     // Claim: a seeded start finishes after kRadioPreparationRetries
@@ -370,8 +414,8 @@ private slots:
     void seededStartFinishesWhileLibraryKeepsChanging()
     {
         int completions = 0;
-        RuntimeFixture runtime([] { return new FakePlayback; });
-        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        nt::RuntimeFixture runtime([] { return new FakePlayback; });
+        NT_VERIFY2(runtime.start(), runtime.startupError().c_str());
         AppCore &core = runtime.core();
         std::vector<Track> tracks;
         populateLibrary(core, &tracks);
@@ -381,13 +425,13 @@ private slots:
             addTrack(core, completions);
         };
 
-        QVERIFY(core.startRadio(tracks.at(5).path));
-        QTRY_VERIFY_WITH_TIMEOUT(core.m_radioSession != nullptr && !core.radioLoading(), 10000);
+        NT_VERIFY(core.startRadio(tracks.at(5).path));
+        NT_TRY_VERIFY_WITH_TIMEOUT(core.m_radioSession != nullptr && !core.radioLoading(), 10000);
 
-        QCOMPARE(completions, AppCore::kRadioPreparationRetries + 1);
-        QVERIFY(core.player()->radioActive());
-        QCOMPARE(core.player()->queue().front().path, tracks.at(5).path);
-        QVERIFY(core.player()->queue().size() > 1);
+        NT_COMPARE(completions, AppCore::kRadioPreparationRetries + 1);
+        NT_VERIFY(core.player()->radioActive());
+        NT_COMPARE(core.player()->queue().front().path, tracks.at(5).path);
+        NT_VERIFY(core.player()->queue().size() > 1);
         core.m_radioPreparationFinishedHook = {};
         core.stopRadio();
     }
@@ -398,8 +442,8 @@ private slots:
     void artistStartFinishesWhileLibraryKeepsChanging()
     {
         int completions = 0;
-        RuntimeFixture runtime([] { return new FakePlayback; });
-        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        nt::RuntimeFixture runtime([] { return new FakePlayback; });
+        NT_VERIFY2(runtime.start(), runtime.startupError().c_str());
         AppCore &core = runtime.core();
         populateLibrary(core);
         sentinelQueue(core);
@@ -409,12 +453,12 @@ private slots:
         };
 
         Outcome start;
-        QVERIFY(core.startArtistRadio(artistName(3).toStdString(), start.hooks()));
-        QTRY_VERIFY_WITH_TIMEOUT(start.outcome.has_value(), 10000);
+        NT_VERIFY(core.startArtistRadio(artistName(3), start.hooks()));
+        NT_TRY_VERIFY_WITH_TIMEOUT(start.outcome.has_value(), 10000);
 
-        QCOMPARE(*start.outcome, AppCore::RadioStartOutcome::Started);
-        QCOMPARE(completions, AppCore::kRadioPreparationRetries + 1);
-        QCOMPARE(QString::fromStdString(core.player()->queue().front().artistName), artistName(3));
+        NT_COMPARE(*start.outcome, AppCore::RadioStartOutcome::Started);
+        NT_COMPARE(completions, AppCore::kRadioPreparationRetries + 1);
+        NT_COMPARE(core.player()->queue().front().artistName, artistName(3));
         core.m_radioPreparationFinishedHook = {};
         core.stopRadio();
     }
@@ -427,8 +471,8 @@ private slots:
     void seedRemovedAfterLastSnapshotEndsStart()
     {
         int completions = 0;
-        RuntimeFixture runtime([] { return new FakePlayback; });
-        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        nt::RuntimeFixture runtime([] { return new FakePlayback; });
+        NT_VERIFY2(runtime.start(), runtime.startupError().c_str());
         AppCore &core = runtime.core();
         std::vector<Track> tracks;
         populateLibrary(core, &tracks);
@@ -437,23 +481,23 @@ private slots:
         core.m_radioPreparationFinishedHook = [this, &core, &completions, &seed]() {
             ++completions;
             if (completions == AppCore::kRadioPreparationRetries + 1) {
-                QCOMPARE(core.database()->markTracksMissing({seed.path}), 1);
-                QCOMPARE(core.database()->removeMissingTracks(), 1);
+                NT_COMPARE(core.database()->markTracksMissing({seed.path}), 1);
+                NT_COMPARE(core.database()->removeMissingTracks(), 1);
             } else {
                 addTrack(core, completions);
             }
         };
 
-        QVERIFY(core.startRadio(seed.path));
-        QTRY_VERIFY_WITH_TIMEOUT(!core.player()->radioActive(), 10000);
+        NT_VERIFY(core.startRadio(seed.path));
+        NT_TRY_VERIFY_WITH_TIMEOUT(!core.player()->radioActive(), 10000);
 
-        QCOMPARE(completions, AppCore::kRadioPreparationRetries + 1);
-        QVERIFY(core.m_radioSession == nullptr);
-        QVERIFY(!core.radioLoading());
-        QCOMPARE(core.player()->queue().size(), std::size_t(1));
-        QCOMPARE(core.player()->queue().front().path, seed.path);
-        QVERIFY(runtime.flushHistory());
-        QVERIFY(core.listenHistory()->radioPickEvents().empty());
+        NT_COMPARE(completions, AppCore::kRadioPreparationRetries + 1);
+        NT_VERIFY(core.m_radioSession == nullptr);
+        NT_VERIFY(!core.radioLoading());
+        NT_COMPARE(core.player()->queue().size(), std::size_t(1));
+        NT_COMPARE(core.player()->queue().front().path, seed.path);
+        NT_VERIFY(runtime.flushHistory());
+        NT_VERIFY(core.listenHistory()->radioPickEvents().empty());
         core.m_radioPreparationFinishedHook = {};
     }
 
@@ -464,8 +508,8 @@ private slots:
     void openingPickRemovedAfterSnapshotIsNotQueued()
     {
         int completions = 0;
-        RuntimeFixture runtime([] { return new FakePlayback; });
-        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        nt::RuntimeFixture runtime([] { return new FakePlayback; });
+        NT_VERIFY2(runtime.start(), runtime.startupError().c_str());
         AppCore &core = runtime.core();
         std::vector<Track> tracks;
         populateLibrary(core, &tracks);
@@ -474,9 +518,9 @@ private slots:
         core.setRadioRefillThreshold(0);
         TasteProfile taste;
         taste.genres = {{"bebop", 0.5}, {"krautrock", 0.5}};
-        const QString name = QStringLiteral("Preparation seed");
+        const std::string name = "Preparation seed";
         std::string error;
-        QVERIFY2(TasteProfiles::importProfile(name.toStdString(), taste, false, false, &error), error.c_str());
+        NT_VERIFY2(TasteProfiles::importProfile(name, taste, false, false, &error), error.c_str());
         std::mt19937_64 rng(20261019);
         core.m_radioSessionFactory.makeAnchorless = [&rng](
             std::vector<TrackScorer::Candidate> sessionPool, std::unordered_map<std::string, TrackScorer::Affinity> sessionAffinities,
@@ -501,21 +545,21 @@ private slots:
         };
 
         Outcome start;
-        QCOMPARE(core.startTasteRadio(name.toStdString(), start.hooks()), AppCore::TasteRadioStart::Started);
-        QTRY_VERIFY_WITH_TIMEOUT(start.outcome.has_value(), 10000);
+        NT_COMPARE(core.startTasteRadio(name, start.hooks()), AppCore::TasteRadioStart::Started);
+        NT_TRY_VERIFY_WITH_TIMEOUT(start.outcome.has_value(), 10000);
 
-        QCOMPARE(completions, AppCore::kRadioPreparationRetries + 1);
-        QCOMPARE(*start.outcome, AppCore::RadioStartOutcome::Started);
+        NT_COMPARE(completions, AppCore::kRadioPreparationRetries + 1);
+        NT_COMPARE(*start.outcome, AppCore::RadioStartOutcome::Started);
         const std::vector<Track> queue = core.player()->queue();
-        QVERIFY(!queue.empty());
+        NT_VERIFY(!queue.empty());
         for (const Track &track : queue) {
-            QVERIFY2(!core.database()->trackForPath(track.path).path.empty(), track.path.c_str());
+            NT_VERIFY2(!core.database()->trackForPath(track.path).path.empty(), track.path.c_str());
         }
-        QVERIFY(runtime.flushHistory());
+        NT_VERIFY(runtime.flushHistory());
         const auto events = core.listenHistory()->radioPickEvents();
-        QCOMPARE(events.size(), queue.size());
+        NT_COMPARE(events.size(), queue.size());
         for (const auto &event : events) {
-            QVERIFY2(!core.database()->trackForPath(event.track.path).path.empty(), event.track.path.c_str());
+            NT_VERIFY2(!core.database()->trackForPath(event.track.path).path.empty(), event.track.path.c_str());
         }
         core.m_radioPreparationFinishedHook = {};
         core.stopRadio();
@@ -529,37 +573,36 @@ private slots:
     {
         std::vector<Track> tracks;
         {
-            RuntimeFixture runtime([] { return new FakePlayback; });
-            QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+            nt::RuntimeFixture runtime([] { return new FakePlayback; });
+            NT_VERIFY2(runtime.start(), runtime.startupError().c_str());
             AppCore &core = runtime.core();
             populateLibrary(core, &tracks);
         }
-        const QJsonObject saved{
-            {QStringLiteral("active"), true},
-            {QStringLiteral("kind"), QStringLiteral("seeded")},
-            {QStringLiteral("seedPaths"), QJsonArray{QString::fromStdString(tracks.at(2).path)}},
+        const Json saved{
+            {"active", true},
+            {"kind", "seeded"},
+            {"seedPaths", Json::array({tracks.at(2).path})},
         };
         {
-            SettingsStore state(QDir(m_root->path()).filePath(QStringLiteral("state/state.sqlite")).toStdString());
-            QVERIFY(state.isOpen());
-            QVERIFY(state.setSetting("radio.session.state",
-                                     QJsonDocument(saved).toJson(QJsonDocument::Compact).toStdString()));
-            QVERIFY(RuntimeFixture::flushSettings(state));
+            SettingsStore state(m_root->filePathString("state/state.sqlite"));
+            NT_VERIFY(state.isOpen());
+            NT_VERIFY(state.setSetting("radio.session.state", saved.dump()));
+            NT_VERIFY(nt::RuntimeFixture::flushSettings(state));
         }
 
         int completions = 0;
-        RuntimeFixture runtime([] { return new FakePlayback; });
-        QVERIFY2(runtime.start([this, &completions](AppCore &value) {
+        nt::RuntimeFixture runtime([] { return new FakePlayback; });
+        NT_VERIFY2(runtime.start([this, &completions](AppCore &value) {
             value.m_radioPreparationFinishedHook = [this, &value, &completions] {
                 ++completions;
                 addTrack(value, completions);
             };
-        }), qPrintable(runtime.startupError()));
+        }), runtime.startupError().c_str());
         AppCore &core = runtime.core();
-        QTRY_VERIFY_WITH_TIMEOUT(core.player()->radioActive(), 10000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(core.player()->radioActive(), 10000);
 
-        QCOMPARE(completions, AppCore::kRadioPreparationRetries + 1);
-        QCOMPARE(core.m_radioSessionSeedPaths, std::vector<std::string>{tracks.at(2).path});
+        NT_COMPARE(completions, AppCore::kRadioPreparationRetries + 1);
+        NT_COMPARE(core.m_radioSessionSeedPaths, std::vector<std::string>{tracks.at(2).path});
         core.m_radioPreparationFinishedHook = {};
         core.stopRadio();
     }
@@ -569,11 +612,11 @@ private slots:
     // queue replacement.
     void delayedIpcStartSucceedsBeyondDefaultCliTimeout()
     {
-        RuntimeFixture runtime([] { return new FakePlayback; });
-        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        nt::RuntimeFixture runtime([] { return new FakePlayback; });
+        NT_VERIFY2(runtime.start(), runtime.startupError().c_str());
         AppCore &core = runtime.core();
         if (core.ipc() == nullptr || core.ipc()->serverPath().empty()) {
-            QSKIP("IPC server socket is unavailable in this environment");
+            NT_SKIP("IPC server socket is unavailable in this environment");
         }
         populateLibrary(core);
         const Track sentinel = sentinelQueue(core);
@@ -581,7 +624,7 @@ private slots:
         std::mutex gateMutex;
         std::condition_variable gateCv;
         bool abortDelay = false;
-        const auto releaseDelay = qScopeGuard([&] {
+        const auto releaseDelay = nt::makeScopeGuard([&] {
             {
                 std::lock_guard lock(gateMutex);
                 abortDelay = true;
@@ -594,30 +637,26 @@ private slots:
             gateCv.wait_for(lock, std::chrono::milliseconds(5300), [&] { return abortDelay; });
         };
 
-        const QString cliBinary = QCoreApplication::applicationDirPath() + QStringLiteral("/../muzaiten");
-        QVERIFY2(QFileInfo::exists(cliBinary), qPrintable(cliBinary));
+        const auto cliBinary = (nt::executableDir() / "../muzaiten").lexically_normal();
+        NT_VERIFY2(nt::fileExists(cliBinary), cliBinary.string().c_str());
 
-        QProcess cli;
-        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-        env.insert(QStringLiteral("MUZAITEN_STATE_ROOT"), m_root->path());
-        cli.setProcessEnvironment(env);
-        cli.start(cliBinary, {QStringLiteral("--json"), QStringLiteral("start-artist-radio"), artistName(0)});
-        QVERIFY(cli.waitForStarted(5000));
-        QTRY_VERIFY_WITH_TIMEOUT(cli.state() == QProcess::NotRunning, 20000);
+        nt::AsyncProcess cli;
+        NT_VERIFY(cli.start(cliBinary.string(), {"--json", "start-artist-radio", artistName(0)},
+                            {{"MUZAITEN_STATE_ROOT", m_root->pathString()}}));
+        NT_VERIFY(cli.waitForStarted(5000));
+        NT_TRY_VERIFY_WITH_TIMEOUT(cli.hasFinished(), 20000);
 
-        const QByteArray stdoutBytes = cli.readAllStandardOutput().trimmed();
-        const QByteArray stderrBytes = cli.readAllStandardError().trimmed();
-        QVERIFY2(cli.exitStatus() == QProcess::NormalExit && cli.exitCode() == 0,
-                 qPrintable(QStringLiteral("exit=%1 stdout=%2 stderr=%3")
-                                .arg(cli.exitCode())
-                                .arg(QString::fromUtf8(stdoutBytes), QString::fromUtf8(stderrBytes))));
-        const QJsonObject reply = QJsonDocument::fromJson(stdoutBytes).object();
-        QVERIFY(reply.value(QStringLiteral("ok")).toBool());
-        QCOMPARE(reply.value(QStringLiteral("radio")).toString(), QStringLiteral("started"));
-        QVERIFY(core.player()->radioActive());
-        QVERIFY(!core.player()->queue().empty());
-        QVERIFY(core.player()->queue().front().path != sentinel.path);
-        QCOMPARE(QString::fromStdString(core.player()->queue().front().artistName), artistName(0));
+        const std::string stdoutBytes = trimCopy(cli.readAllStandardOutput());
+        const std::string stderrBytes = trimCopy(cli.readAllStandardError());
+        NT_VERIFY2(cli.exitedNormally() && cli.exitCode() == 0,
+                 ("exit=" + std::to_string(cli.exitCode()) + " stdout=" + stdoutBytes + " stderr=" + stderrBytes).c_str());
+        const auto reply = muzaiten::native::parseJsonObject(stdoutBytes).value_or(Json::object());
+        NT_VERIFY(muzaiten::native::getBool(reply, "ok"));
+        NT_COMPARE(muzaiten::native::getString(reply, "radio"), std::string("started"));
+        NT_VERIFY(core.player()->radioActive());
+        NT_VERIFY(!core.player()->queue().empty());
+        NT_VERIFY(core.player()->queue().front().path != sentinel.path);
+        NT_COMPARE(core.player()->queue().front().artistName, artistName(0));
         core.stopRadio();
     }
 
@@ -626,17 +665,17 @@ private slots:
     // canceled and never mutates the queue or history.
     void disconnectedOrTimedOutIpcStartNeverReplacesQueue()
     {
-        RuntimeFixture runtime([] { return new FakePlayback; });
-        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        nt::RuntimeFixture runtime([] { return new FakePlayback; });
+        NT_VERIFY2(runtime.start(), runtime.startupError().c_str());
         AppCore &core = runtime.core();
         if (core.ipc() == nullptr || core.ipc()->serverPath().empty()) {
-            QSKIP("IPC server socket is unavailable in this environment");
+            NT_SKIP("IPC server socket is unavailable in this environment");
         }
         populateLibrary(core);
         const Track sentinel = sentinelQueue(core);
-        const QString serverPath = QString::fromStdString(core.ipc()->serverPath());
-        const QString cliBinary = QCoreApplication::applicationDirPath() + QStringLiteral("/../muzaiten");
-        QVERIFY2(QFileInfo::exists(cliBinary), qPrintable(cliBinary));
+        const std::string serverPath = core.ipc()->serverPath();
+        const auto cliBinary = (nt::executableDir() / "../muzaiten").lexically_normal();
+        NT_VERIFY2(nt::fileExists(cliBinary), cliBinary.string().c_str());
 
         struct Gate {
             std::mutex mutex;
@@ -659,7 +698,7 @@ private slots:
             }
             bool waitArrived()
             {
-                return QTest::qWaitFor([this] {
+                return nt::waitFor([this] {
                     std::lock_guard lock(mutex);
                     return arrived;
                 }, 5000);
@@ -674,7 +713,7 @@ private slots:
             }
         } gate;
 
-        const auto cleanupHook = qScopeGuard([&] {
+        const auto cleanupHook = nt::makeScopeGuard([&] {
             gate.release();
             core.m_radioPreparationWorkerHook = {};
         });
@@ -684,180 +723,178 @@ private slots:
         // preparation and late worker completion never touches the queue.
         {
             gate.reset();
-            QProcess cli;
-            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-            env.insert(QStringLiteral("MUZAITEN_STATE_ROOT"), m_root->path());
-            cli.setProcessEnvironment(env);
-            cli.start(cliBinary, {QStringLiteral("--json"), QStringLiteral("start-artist-radio"), artistName(1)});
-            QVERIFY(cli.waitForStarted(5000));
-            QVERIFY(gate.waitArrived());
-            QVERIFY(core.radioLoading());
+            nt::AsyncProcess cli;
+            NT_VERIFY(cli.start(cliBinary.string(), {"--json", "start-artist-radio", artistName(1)},
+                                {{"MUZAITEN_STATE_ROOT", m_root->pathString()}}));
+            NT_VERIFY(cli.waitForStarted(5000));
+            NT_VERIFY(gate.waitArrived());
+            NT_VERIFY(core.radioLoading());
 
             cli.kill();
-            QVERIFY(cli.waitForFinished(5000));
-            QTRY_VERIFY_WITH_TIMEOUT(!core.radioLoading(), 5000);
+            NT_VERIFY(cli.waitForFinished(5000));
+            NT_TRY_VERIFY_WITH_TIMEOUT(!core.radioLoading(), 5000);
 
             gate.release();
-            QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers));
-            QTest::qWait(50);
+            NT_VERIFY(nt::RuntimeFixture::waitForThreads(core.m_radioWorkers));
+            NT_WAIT(50);
 
-            QVERIFY(!core.player()->radioActive());
-            QVERIFY(core.m_radioSession == nullptr);
-            QCOMPARE(core.player()->queue().size(), std::size_t(1));
-            QCOMPARE(core.player()->queue().front().path, sentinel.path);
-            QVERIFY(runtime.flushHistory());
-            QVERIFY(core.listenHistory()->radioPickEvents().empty());
+            NT_VERIFY(!core.player()->radioActive());
+            NT_VERIFY(core.m_radioSession == nullptr);
+            NT_COMPARE(core.player()->queue().size(), std::size_t(1));
+            NT_COMPARE(core.player()->queue().front().path, sentinel.path);
+            NT_VERIFY(runtime.flushHistory());
+            NT_VERIFY(core.listenHistory()->radioPickEvents().empty());
         }
 
         // 2. Disconnect race before the event loop delivers disconnected():
         // synchronous socket liveness check blocks late queue replacement.
         {
             gate.reset();
-            muzaiten::test::NativeTestSocket socket;
+            nt::TestSocket socket;
             socket.connectToServer(serverPath);
-            QVERIFY(QTest::qWaitFor([&] { return socket.isConnected(); }, 2000));
-            const QJsonObject req{
-                {QStringLiteral("command"), QStringLiteral("start-mix")},
-                {QStringLiteral("args"), QJsonObject{{QStringLiteral("mode"), QStringLiteral("rediscovery")}}},
+            NT_VERIFY(nt::waitFor([&] { return socket.isConnected(); }, 2000));
+            const Json req{
+                {"command", "start-mix"},
+                {"args", Json{{"mode", "rediscovery"}}},
             };
-            socket.write(QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n');
+            socket.write(req.dump() + '\n');
             socket.flush();
-            QVERIFY(gate.waitArrived());
+            NT_VERIFY(gate.waitArrived());
 
             socket.abort();
             gate.release();
-            QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers));
-            QTest::qWait(50);
+            NT_VERIFY(nt::RuntimeFixture::waitForThreads(core.m_radioWorkers));
+            NT_WAIT(50);
 
-            QVERIFY(!core.player()->radioActive());
-            QVERIFY(core.m_radioSession == nullptr);
-            QVERIFY(!core.radioLoading());
-            QCOMPARE(core.player()->queue().size(), std::size_t(1));
-            QCOMPARE(core.player()->queue().front().path, sentinel.path);
-            QVERIFY(runtime.flushHistory());
-            QVERIFY(core.listenHistory()->radioPickEvents().empty());
+            NT_VERIFY(!core.player()->radioActive());
+            NT_VERIFY(core.m_radioSession == nullptr);
+            NT_VERIFY(!core.radioLoading());
+            NT_COMPARE(core.player()->queue().size(), std::size_t(1));
+            NT_COMPARE(core.player()->queue().front().path, sentinel.path);
+            NT_VERIFY(runtime.flushHistory());
+            NT_VERIFY(core.listenHistory()->radioPickEvents().empty());
         }
 
         // 3. Server-side deadline expires before worker finishes: client gets a
         // definitive timeout error and late completion leaves the queue intact.
         {
             gate.reset();
-            muzaiten::test::NativeTestSocket socket;
+            nt::TestSocket socket;
             socket.connectToServer(serverPath);
-            QVERIFY(QTest::qWaitFor([&] { return socket.isConnected(); }, 2000));
-            const QJsonObject req{
-                {QStringLiteral("command"), QStringLiteral("start-artist-radio")},
-                {QStringLiteral("args"), QJsonObject{
-                    {QStringLiteral("artist"), artistName(2)},
-                    {QStringLiteral("timeout_ms"), 150},
+            NT_VERIFY(nt::waitFor([&] { return socket.isConnected(); }, 2000));
+            const Json req{
+                {"command", "start-artist-radio"},
+                {"args", Json{
+                    {"artist", artistName(2)},
+                    {"timeout_ms", 150},
                 }},
             };
-            socket.write(QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n');
+            socket.write(req.dump() + '\n');
             socket.flush();
-            QVERIFY(gate.waitArrived());
+            NT_VERIFY(gate.waitArrived());
 
-            QByteArray rawReply;
-            QVERIFY(QTest::qWaitFor([&] {
+            std::string rawReply;
+            NT_VERIFY(nt::waitFor([&] {
                 rawReply += socket.readAll();
-                return rawReply.contains('\n');
+                return rawReply.find('\n') != std::string::npos;
             }, 3000));
-            const QJsonObject reply = QJsonDocument::fromJson(rawReply.left(rawReply.indexOf('\n'))).object();
-            QVERIFY(!reply.value(QStringLiteral("ok")).toBool());
-            QCOMPARE(reply.value(QStringLiteral("error")).toString(), QStringLiteral("radio start timed out"));
-            QVERIFY(!core.radioLoading());
+            const auto reply = muzaiten::native::parseJsonObject(rawReply.substr(0, rawReply.find('\n'))).value_or(Json::object());
+            NT_VERIFY(!muzaiten::native::getBool(reply, "ok", true));
+            NT_COMPARE(muzaiten::native::getString(reply, "error"), std::string("radio start timed out"));
+            NT_VERIFY(!core.radioLoading());
 
             gate.release();
-            QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers));
-            QTest::qWait(50);
+            NT_VERIFY(nt::RuntimeFixture::waitForThreads(core.m_radioWorkers));
+            NT_WAIT(50);
 
-            QVERIFY(!core.player()->radioActive());
-            QVERIFY(core.m_radioSession == nullptr);
-            QCOMPARE(core.player()->queue().size(), std::size_t(1));
-            QCOMPARE(core.player()->queue().front().path, sentinel.path);
-            QVERIFY(runtime.flushHistory());
-            QVERIFY(core.listenHistory()->radioPickEvents().empty());
+            NT_VERIFY(!core.player()->radioActive());
+            NT_VERIFY(core.m_radioSession == nullptr);
+            NT_COMPARE(core.player()->queue().size(), std::size_t(1));
+            NT_COMPARE(core.player()->queue().front().path, sentinel.path);
+            NT_VERIFY(runtime.flushHistory());
+            NT_VERIFY(core.listenHistory()->radioPickEvents().empty());
         }
 
         // 4. Completion dispatched after the monotonic deadline elapsed before
-        // the overdue QTimer fires: final boundary rejects queue mutation and
+        // the overdue timer fires: final boundary rejects queue mutation and
         // replies with the timeout error.
         {
             core.m_radioPreparationWorkerHook = {};
-            const auto clearFinishedHook = qScopeGuard([&] { core.m_radioPreparationFinishedHook = {}; });
+            const auto clearFinishedHook = nt::makeScopeGuard([&] { core.m_radioPreparationFinishedHook = {}; });
             core.m_radioPreparationFinishedHook = []() {
-                QThread::msleep(220);
+                std::this_thread::sleep_for(std::chrono::milliseconds(220));
             };
-            muzaiten::test::NativeTestSocket socket;
+            nt::TestSocket socket;
             socket.connectToServer(serverPath);
-            QVERIFY(QTest::qWaitFor([&] { return socket.isConnected(); }, 2000));
-            const QJsonObject req{
-                {QStringLiteral("command"), QStringLiteral("start-artist-radio")},
-                {QStringLiteral("args"), QJsonObject{
-                    {QStringLiteral("artist"), artistName(3)},
-                    {QStringLiteral("timeout_ms"), 120},
+            NT_VERIFY(nt::waitFor([&] { return socket.isConnected(); }, 2000));
+            const Json req{
+                {"command", "start-artist-radio"},
+                {"args", Json{
+                    {"artist", artistName(3)},
+                    {"timeout_ms", 120},
                 }},
             };
-            socket.write(QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n');
+            socket.write(req.dump() + '\n');
             socket.flush();
 
-            QByteArray rawReply;
-            QVERIFY(QTest::qWaitFor([&] {
+            std::string rawReply;
+            NT_VERIFY(nt::waitFor([&] {
                 rawReply += socket.readAll();
-                return rawReply.contains('\n');
+                return rawReply.find('\n') != std::string::npos;
             }, 5000));
-            const QJsonObject reply = QJsonDocument::fromJson(rawReply.left(rawReply.indexOf('\n'))).object();
-            QVERIFY(!reply.value(QStringLiteral("ok")).toBool());
-            QCOMPARE(reply.value(QStringLiteral("error")).toString(), QStringLiteral("radio start timed out"));
-            QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers));
-            QTest::qWait(50);
+            const auto reply = muzaiten::native::parseJsonObject(rawReply.substr(0, rawReply.find('\n'))).value_or(Json::object());
+            NT_VERIFY(!muzaiten::native::getBool(reply, "ok", true));
+            NT_COMPARE(muzaiten::native::getString(reply, "error"), std::string("radio start timed out"));
+            NT_VERIFY(nt::RuntimeFixture::waitForThreads(core.m_radioWorkers));
+            NT_WAIT(50);
 
-            QVERIFY(!core.radioLoading());
-            QVERIFY(!core.player()->radioActive());
-            QVERIFY(core.m_radioSession == nullptr);
-            QCOMPARE(core.player()->queue().size(), std::size_t(1));
-            QCOMPARE(core.player()->queue().front().path, sentinel.path);
-            QVERIFY(runtime.flushHistory());
-            QVERIFY(core.listenHistory()->radioPickEvents().empty());
+            NT_VERIFY(!core.radioLoading());
+            NT_VERIFY(!core.player()->radioActive());
+            NT_VERIFY(core.m_radioSession == nullptr);
+            NT_COMPARE(core.player()->queue().size(), std::size_t(1));
+            NT_COMPARE(core.player()->queue().front().path, sentinel.path);
+            NT_VERIFY(runtime.flushHistory());
+            NT_VERIFY(core.listenHistory()->radioPickEvents().empty());
         }
 
         // 5. Invalid timeout_ms overrides (non-numeric, non-positive, oversized)
         // are rejected explicitly without starting preparation or touching the queue.
         {
             core.m_radioPreparationWorkerHook = {};
-            const QList<QJsonValue> badTimeouts{
-                QJsonValue(0),
-                QJsonValue(-50),
-                QJsonValue(QStringLiteral("500")),
-                QJsonValue(QJsonValue::Null),
-                QJsonValue(true),
-                QJsonValue(9999999),
+            const std::vector<Json> badTimeouts{
+                Json(0),
+                Json(-50),
+                Json("500"),
+                Json(nullptr),
+                Json(true),
+                Json(9999999),
             };
-            for (const QJsonValue &bad : badTimeouts) {
-                muzaiten::test::NativeTestSocket socket;
+            for (const Json &bad : badTimeouts) {
+                nt::TestSocket socket;
                 socket.connectToServer(serverPath);
-                QVERIFY(QTest::qWaitFor([&] { return socket.isConnected(); }, 2000));
-                const QJsonObject req{
-                    {QStringLiteral("command"), QStringLiteral("start-artist-radio")},
-                    {QStringLiteral("args"), QJsonObject{
-                        {QStringLiteral("artist"), artistName(4)},
-                        {QStringLiteral("timeout_ms"), bad},
+                NT_VERIFY(nt::waitFor([&] { return socket.isConnected(); }, 2000));
+                const Json req{
+                    {"command", "start-artist-radio"},
+                    {"args", Json{
+                        {"artist", artistName(4)},
+                        {"timeout_ms", bad},
                     }},
                 };
-                socket.write(QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n');
+                socket.write(req.dump() + '\n');
                 socket.flush();
 
-                QByteArray rawReply;
-                QVERIFY(QTest::qWaitFor([&] {
+                std::string rawReply;
+                NT_VERIFY(nt::waitFor([&] {
                     rawReply += socket.readAll();
-                    return rawReply.contains('\n');
+                    return rawReply.find('\n') != std::string::npos;
                 }, 3000));
-                const QJsonObject reply = QJsonDocument::fromJson(rawReply.left(rawReply.indexOf('\n'))).object();
-                QVERIFY(!reply.value(QStringLiteral("ok")).toBool());
-                QVERIFY(!reply.value(QStringLiteral("error")).toString().isEmpty());
-                QVERIFY(!core.radioLoading());
-                QVERIFY(!core.player()->radioActive());
-                QCOMPARE(core.player()->queue().size(), std::size_t(1));
-                QCOMPARE(core.player()->queue().front().path, sentinel.path);
+                const auto reply = muzaiten::native::parseJsonObject(rawReply.substr(0, rawReply.find('\n'))).value_or(Json::object());
+                NT_VERIFY(!muzaiten::native::getBool(reply, "ok", true));
+                NT_VERIFY(!muzaiten::native::getString(reply, "error").empty());
+                NT_VERIFY(!core.radioLoading());
+                NT_VERIFY(!core.player()->radioActive());
+                NT_COMPARE(core.player()->queue().size(), std::size_t(1));
+                NT_COMPARE(core.player()->queue().front().path, sentinel.path);
             }
         }
 
@@ -865,38 +902,38 @@ private slots:
         {
             gate.reset();
             core.m_radioPreparationWorkerHook = [&gate]() { gate.enter(); };
-            muzaiten::test::NativeTestSocket socket;
+            nt::TestSocket socket;
             socket.connectToServer(serverPath);
-            QVERIFY(QTest::qWaitFor([&] { return socket.isConnected(); }, 2000));
-            const QJsonObject req{
-                {QStringLiteral("command"), QStringLiteral("start-artist-radio")},
-                {QStringLiteral("args"), QJsonObject{
-                    {QStringLiteral("artist"), artistName(4)},
+            NT_VERIFY(nt::waitFor([&] { return socket.isConnected(); }, 2000));
+            const Json req{
+                {"command", "start-artist-radio"},
+                {"args", Json{
+                    {"artist", artistName(4)},
                 }},
             };
-            socket.write(QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n');
+            socket.write(req.dump() + '\n');
             socket.flush();
-            QVERIFY(gate.waitArrived());
+            NT_VERIFY(gate.waitArrived());
 
             bool foundBoundedTimer = false;
             for (const auto &[prepId, intervalMs] : core.m_activeDeferredRadioDeadlines) {
-                Q_UNUSED(prepId);
+                (void)prepId;
                 if (intervalMs > 0 && intervalMs <= 30000) {
                     foundBoundedTimer = true;
                     break;
                 }
             }
-            QVERIFY2(foundBoundedTimer, "Expected bounded default deadline timer when timeout_ms is omitted");
+            NT_VERIFY2(foundBoundedTimer, "Expected bounded default deadline timer when timeout_ms is omitted");
 
             gate.release();
-            QByteArray rawReply;
-            QVERIFY(QTest::qWaitFor([&] {
+            std::string rawReply;
+            NT_VERIFY(nt::waitFor([&] {
                 rawReply += socket.readAll();
-                return rawReply.contains('\n');
+                return rawReply.find('\n') != std::string::npos;
             }, 5000));
-            const QJsonObject reply = QJsonDocument::fromJson(rawReply.left(rawReply.indexOf('\n'))).object();
-            QVERIFY(reply.value(QStringLiteral("ok")).toBool());
-            QCOMPARE(reply.value(QStringLiteral("radio")).toString(), QStringLiteral("started"));
+            const auto reply = muzaiten::native::parseJsonObject(rawReply.substr(0, rawReply.find('\n'))).value_or(Json::object());
+            NT_VERIFY(muzaiten::native::getBool(reply, "ok"));
+            NT_COMPARE(muzaiten::native::getString(reply, "radio"), std::string("started"));
             core.stopRadio();
         }
 
@@ -906,39 +943,39 @@ private slots:
         {
             core.m_radioPreparationWorkerHook = {};
             const Track freshSentinel = sentinelQueue(core);
-            const auto clearCommitHook = qScopeGuard([&] { core.m_radioPreparationBeforeCommitHook = {}; });
+            const auto clearCommitHook = nt::makeScopeGuard([&] { core.m_radioPreparationBeforeCommitHook = {}; });
             core.m_radioPreparationBeforeCommitHook = []() {
-                QThread::msleep(220);
+                std::this_thread::sleep_for(std::chrono::milliseconds(220));
             };
-            muzaiten::test::NativeTestSocket socket;
+            nt::TestSocket socket;
             socket.connectToServer(serverPath);
-            QVERIFY(QTest::qWaitFor([&] { return socket.isConnected(); }, 2000));
-            const QJsonObject req{
-                {QStringLiteral("command"), QStringLiteral("start-artist-radio")},
-                {QStringLiteral("args"), QJsonObject{
-                    {QStringLiteral("artist"), artistName(1)},
-                    {QStringLiteral("timeout_ms"), 120},
+            NT_VERIFY(nt::waitFor([&] { return socket.isConnected(); }, 2000));
+            const Json req{
+                {"command", "start-artist-radio"},
+                {"args", Json{
+                    {"artist", artistName(1)},
+                    {"timeout_ms", 120},
                 }},
             };
-            socket.write(QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n');
+            socket.write(req.dump() + '\n');
             socket.flush();
 
-            QByteArray rawReply;
-            QVERIFY(QTest::qWaitFor([&] {
+            std::string rawReply;
+            NT_VERIFY(nt::waitFor([&] {
                 rawReply += socket.readAll();
-                return rawReply.contains('\n');
+                return rawReply.find('\n') != std::string::npos;
             }, 5000));
-            const QJsonObject reply = QJsonDocument::fromJson(rawReply.left(rawReply.indexOf('\n'))).object();
-            QVERIFY(!reply.value(QStringLiteral("ok")).toBool());
-            QCOMPARE(reply.value(QStringLiteral("error")).toString(), QStringLiteral("radio start timed out"));
-            QVERIFY(RuntimeFixture::waitForThreads(core.m_radioWorkers));
-            QTest::qWait(50);
+            const auto reply = muzaiten::native::parseJsonObject(rawReply.substr(0, rawReply.find('\n'))).value_or(Json::object());
+            NT_VERIFY(!muzaiten::native::getBool(reply, "ok", true));
+            NT_COMPARE(muzaiten::native::getString(reply, "error"), std::string("radio start timed out"));
+            NT_VERIFY(nt::RuntimeFixture::waitForThreads(core.m_radioWorkers));
+            NT_WAIT(50);
 
-            QVERIFY(!core.radioLoading());
-            QVERIFY(!core.player()->radioActive());
-            QVERIFY(core.m_radioSession == nullptr);
-            QCOMPARE(core.player()->queue().size(), std::size_t(1));
-            QCOMPARE(core.player()->queue().front().path, freshSentinel.path);
+            NT_VERIFY(!core.radioLoading());
+            NT_VERIFY(!core.player()->radioActive());
+            NT_VERIFY(core.m_radioSession == nullptr);
+            NT_COMPARE(core.player()->queue().size(), std::size_t(1));
+            NT_COMPARE(core.player()->queue().front().path, freshSentinel.path);
         }
 
         // 8. Deadline crossed inside a synchronous observer after the commit
@@ -954,129 +991,125 @@ private slots:
                 [&stalledOnActivate](bool active) {
                     if (active && !stalledOnActivate) {
                         stalledOnActivate = true;
-                        QThread::msleep(220);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(220));
                     }
                 });
 
-            muzaiten::test::NativeTestSocket socket;
+            nt::TestSocket socket;
             socket.connectToServer(serverPath);
-            QVERIFY(QTest::qWaitFor([&] { return socket.isConnected(); }, 2000));
-            const QJsonObject req{
-                {QStringLiteral("command"), QStringLiteral("start-artist-radio")},
-                {QStringLiteral("args"), QJsonObject{
-                    {QStringLiteral("artist"), artistName(2)},
-                    {QStringLiteral("timeout_ms"), 120},
+            NT_VERIFY(nt::waitFor([&] { return socket.isConnected(); }, 2000));
+            const Json req{
+                {"command", "start-artist-radio"},
+                {"args", Json{
+                    {"artist", artistName(2)},
+                    {"timeout_ms", 120},
                 }},
             };
-            socket.write(QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n');
+            socket.write(req.dump() + '\n');
             socket.flush();
 
-            QByteArray rawReply;
-            QVERIFY(QTest::qWaitFor([&] {
+            std::string rawReply;
+            NT_VERIFY(nt::waitFor([&] {
                 rawReply += socket.readAll();
-                return rawReply.contains('\n');
+                return rawReply.find('\n') != std::string::npos;
             }, 5000));
-            const QJsonObject reply = QJsonDocument::fromJson(rawReply.left(rawReply.indexOf('\n'))).object();
-            QVERIFY(stalledOnActivate);
-            QVERIFY(reply.value(QStringLiteral("ok")).toBool());
-            QCOMPARE(reply.value(QStringLiteral("radio")).toString(), QStringLiteral("started"));
-            QVERIFY(core.player()->radioActive());
-            QVERIFY(!core.player()->queue().empty());
-            QVERIFY(core.player()->queue().front().path != freshSentinel.path);
+            const auto reply = muzaiten::native::parseJsonObject(rawReply.substr(0, rawReply.find('\n'))).value_or(Json::object());
+            NT_VERIFY(stalledOnActivate);
+            NT_VERIFY(muzaiten::native::getBool(reply, "ok"));
+            NT_COMPARE(muzaiten::native::getString(reply, "radio"), std::string("started"));
+            NT_VERIFY(core.player()->radioActive());
+            NT_VERIFY(!core.player()->queue().empty());
+            NT_VERIFY(core.player()->queue().front().path != freshSentinel.path);
             core.stopRadio();
         }
     }
 
     void expandedNeighborCandidatePathsFindsTwoHopNeighborsAndPrefersSonicPool()
     {
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        Database db(QStringLiteral("radio-two-hop-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)).toStdString());
-        QVERIFY2(db.open(dir.filePath(QStringLiteral("library.sqlite")).toStdString()), db.lastError().c_str());
+        nt::TempDir dir;
+        NT_VERIFY(dir.isValid());
+        Database db("radio-two-hop-" + nt::randomUuid());
+        NT_VERIFY2(db.open(dir.filePathString("library.sqlite")), db.lastError().c_str());
 
-        const auto addFileTrack = [&](const QString &name, const QStringList &genres,
-                                      const QString &rgMbid = {}) -> Track {
+        const auto addFileTrack = [&](const std::string &name, const std::vector<std::string> &genres,
+                                      const std::string &rgMbid = {}) -> Track {
             Track t;
-            t.parentDir = dir.path().toStdString();
-            t.filename = name.toStdString();
-            t.path = dir.filePath(name).toStdString();
-            t.title = name.toStdString();
-            t.artistName = t.albumArtistName = (QStringLiteral("Artist ") + name).toStdString();
-            t.albumTitle = (QStringLiteral("Album ") + name).toStdString();
-            t.musicBrainz.releaseGroupId = rgMbid.toStdString();
+            t.parentDir = dir.pathString();
+            t.filename = name;
+            t.path = dir.filePathString(name);
+            t.title = name;
+            t.artistName = t.albumArtistName = "Artist " + name;
+            t.albumTitle = "Album " + name;
+            t.musicBrainz.releaseGroupId = rgMbid;
             t.codec = "flac";
             t.durationMs = 180000;
             MetadataBlob::FullMetadata md;
-            if (!genres.isEmpty()) {
-                std::vector<std::string> gs;
-                for (const QString &g : genres) gs.push_back(g.toStdString());
-                md.tags.emplace("GENRE", std::move(gs));
+            if (!genres.empty()) {
+                md.tags.emplace("GENRE", genres);
             }
             const auto enc = MetadataBlob::encode(md);
             t.fullMetadataBlob = enc.data;
             t.fullMetadataRawSize = enc.rawSize;
-            QFile f(QString::fromStdString(t.path));
-            if (!f.open(QIODevice::WriteOnly)) return {};
-            f.write("x");
+            if (!nt::writeFile(t.path, "x")) return {};
             if (!db.upsertTrack(t)) return {};
             return t;
         };
 
-        const Track anchor = addFileTrack(QStringLiteral("anchor.flac"), {QStringLiteral("Rock")}, QStringLiteral("rg-anchor"));
-        const Track hop1 = addFileTrack(QStringLiteral("hop1.flac"), {});
-        const Track hop2 = addFileTrack(QStringLiteral("hop2.flac"), {});
-        const Track unrelated = addFileTrack(QStringLiteral("unrelated.flac"), {QStringLiteral("Rock")});
-        QVERIFY(!anchor.path.empty() && !hop1.path.empty() && !hop2.path.empty() && !unrelated.path.empty());
+        const Track anchor = addFileTrack("anchor.flac", {"Rock"}, "rg-anchor");
+        const Track hop1 = addFileTrack("hop1.flac", {});
+        const Track hop2 = addFileTrack("hop2.flac", {});
+        const Track unrelated = addFileTrack("unrelated.flac", {"Rock"});
+        NT_VERIFY(!anchor.path.empty() && !hop1.path.empty() && !hop2.path.empty() && !unrelated.path.empty());
 
         // Build a minimal v3 FeatureStore with 1-hop (100 -> 200) and 2-hop (200 -> 300) edges.
-        const QString featuresPath = dir.filePath(QStringLiteral("features.sqlite"));
+        const auto featuresPath = dir.filePath("features.sqlite");
         {
-            auto fdb = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(featuresPath));
-            QVERIFY(fdb.has_value());
-            QVERIFY(fdb->exec("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)").has_value());
-            QVERIFY(fdb->exec("INSERT INTO meta VALUES('schema_version','3')").has_value());
-            QVERIFY(fdb->exec("CREATE TABLE content_groups(id INTEGER PRIMARY KEY)").has_value());
-            QVERIFY(fdb->exec("CREATE TABLE files(path TEXT PRIMARY KEY, content_group_id INTEGER, status TEXT DEFAULT 'ok')").has_value());
-            QVERIFY(fdb->exec("CREATE TABLE track_neighbors(content_group_id INTEGER, neighbor_group_id INTEGER, rank INTEGER, cosine REAL, PRIMARY KEY(content_group_id, neighbor_group_id))").has_value());
+            auto fdb = muzaiten::native::SqliteDb::open(featuresPath);
+            NT_VERIFY(fdb.has_value());
+            NT_VERIFY(fdb->exec("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)").has_value());
+            NT_VERIFY(fdb->exec("INSERT INTO meta VALUES('schema_version','3')").has_value());
+            NT_VERIFY(fdb->exec("CREATE TABLE content_groups(id INTEGER PRIMARY KEY)").has_value());
+            NT_VERIFY(fdb->exec("CREATE TABLE files(path TEXT PRIMARY KEY, content_group_id INTEGER, status TEXT DEFAULT 'ok')").has_value());
+            NT_VERIFY(fdb->exec("CREATE TABLE track_neighbors(content_group_id INTEGER, neighbor_group_id INTEGER, rank INTEGER, cosine REAL, PRIMARY KEY(content_group_id, neighbor_group_id))").has_value());
             for (int g : {100, 200, 300, 400}) {
-                QVERIFY(fdb->exec("INSERT INTO content_groups VALUES(" + std::to_string(g) + ")").has_value());
+                NT_VERIFY(fdb->exec("INSERT INTO content_groups VALUES(" + std::to_string(g) + ")").has_value());
             }
             const std::vector<std::pair<std::string, int>> fileGroups{
                 {anchor.path, 100}, {hop1.path, 200}, {hop2.path, 300}, {unrelated.path, 400},
             };
             auto q = fdb->prepare("INSERT INTO files(path, content_group_id, status) VALUES(?, ?, 'ok')");
-            QVERIFY(q.has_value());
+            NT_VERIFY(q.has_value());
             for (const auto &[p, g] : fileGroups) {
                 q->resetAndClear();
                 q->bind(1, p);
                 q->bind(2, g);
-                QVERIFY(q->exec().has_value());
+                NT_VERIFY(q->exec().has_value());
             }
             q->reset();
-            QVERIFY(fdb->exec("INSERT INTO track_neighbors VALUES(100, 200, 1, 0.92)").has_value());
-            QVERIFY(fdb->exec("INSERT INTO track_neighbors VALUES(200, 100, 1, 0.92)").has_value());
-            QVERIFY(fdb->exec("INSERT INTO track_neighbors VALUES(200, 300, 2, 0.85)").has_value());
+            NT_VERIFY(fdb->exec("INSERT INTO track_neighbors VALUES(100, 200, 1, 0.92)").has_value());
+            NT_VERIFY(fdb->exec("INSERT INTO track_neighbors VALUES(200, 100, 1, 0.92)").has_value());
+            NT_VERIFY(fdb->exec("INSERT INTO track_neighbors VALUES(200, 300, 2, 0.85)").has_value());
         }
 
-        FeatureStore features(featuresPath.toStdString());
-        QVERIFY(features.isOpen());
+        FeatureStore features(featuresPath.string());
+        NT_VERIFY(features.isOpen());
         const RadioSources sources(&db, &features, static_cast<const ListenHistoryStore *>(nullptr));
 
         // 1-hop helper stays 1-hop; expanded helper reaches hop2 via hop1.
-        QCOMPARE(sources.neighborCandidatePaths({anchor.path}), (std::vector<std::string>{hop1.path}));
-        QCOMPARE(sources.expandedNeighborCandidatePaths({anchor.path}, 10),
+        NT_COMPARE(sources.neighborCandidatePaths({anchor.path}), (std::vector<std::string>{hop1.path}));
+        NT_COMPARE(sources.expandedNeighborCandidatePaths({anchor.path}, 10),
                  (std::vector<std::string>{hop1.path, hop2.path}));
 
         // seedCandidate uses unified albumGroupKey (rg:<mbid>).
         const TrackScorer::Candidate seedCand = sources.seedCandidate(anchor, {"rock"}, {});
-        QCOMPARE(seedCand.albumKey, std::string("rg:rg-anchor"));
+        NT_COMPARE(seedCand.albumKey, std::string("rg:rg-anchor"));
 
         // candidatePool puts 1-hop + 2-hop sonic neighbors ahead of genre rows.
         const std::vector<TrackScorer::Candidate> pool = sources.candidatePool(
             {"rock"}, {}, {}, {}, {anchor.path});
-        QVERIFY(pool.size() >= 2);
-        QCOMPARE(pool.at(0).path, hop1.path);
-        QCOMPARE(pool.at(1).path, hop2.path);
+        NT_VERIFY(pool.size() >= 2);
+        NT_COMPARE(pool.at(0).path, hop1.path);
+        NT_COMPARE(pool.at(1).path, hop2.path);
     }
 
     // Claim: prepareArtistRadio and prepareRestoredRadio both build the same
@@ -1087,49 +1120,48 @@ private slots:
     // and fall back cleanly when embeddings are absent or mixed incompatible.
     void artistRadioPreparationAndRestoreShareMultiRecordingCentroidAndFallbacks()
     {
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        Database db(QStringLiteral("artist-centroid-prep-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)).toStdString());
-        QVERIFY2(db.open(dir.filePath(QStringLiteral("library.sqlite")).toStdString()), db.lastError().c_str());
+        nt::TempDir dir;
+        NT_VERIFY(dir.isValid());
+        Database db("artist-centroid-prep-" + nt::randomUuid());
+        NT_VERIFY2(db.open(dir.filePathString("library.sqlite")), db.lastError().c_str());
 
         const auto encodeFloats = [](std::initializer_list<float> values) {
-            QByteArray blob(static_cast<qsizetype>(values.size() * sizeof(float)), Qt::Uninitialized);
-            auto *dst = reinterpret_cast<uchar *>(blob.data());
-            qsizetype i = 0;
+            std::vector<std::uint8_t> blob;
+            blob.reserve(values.size() * sizeof(float));
             for (float v : values) {
-                quint32 bits = 0;
+                std::uint32_t bits = 0;
                 std::memcpy(&bits, &v, sizeof(bits));
-                qToLittleEndian(bits, dst + i * static_cast<qsizetype>(sizeof(quint32)));
-                ++i;
+                blob.push_back(static_cast<std::uint8_t>(bits & 0xFFu));
+                blob.push_back(static_cast<std::uint8_t>((bits >> 8) & 0xFFu));
+                blob.push_back(static_cast<std::uint8_t>((bits >> 16) & 0xFFu));
+                blob.push_back(static_cast<std::uint8_t>((bits >> 24) & 0xFFu));
             }
             return blob;
         };
 
-        const auto addFileTrack = [&](const QString &name, const QString &artist, const QString &title,
-                                      int rating, bool userRating, const QString &genre = QStringLiteral("Rock"),
-                                      const QString &mbid = {}) -> Track {
+        const auto addFileTrack = [&](const std::string &name, const std::string &artist, const std::string &title,
+                                      int rating, bool userRating, const std::string &genre = "Rock",
+                                      const std::string &mbid = {}) -> Track {
             Track t;
-            t.parentDir = dir.path().toStdString();
-            t.filename = name.toStdString();
-            t.path = dir.filePath(name).toStdString();
-            t.title = title.toStdString();
-            t.artistName = t.albumArtistName = artist.toStdString();
-            t.albumTitle = (QStringLiteral("Album ") + name).toStdString();
+            t.parentDir = dir.pathString();
+            t.filename = name;
+            t.path = dir.filePathString(name);
+            t.title = title;
+            t.artistName = t.albumArtistName = artist;
+            t.albumTitle = "Album " + name;
             t.date = "2005";
-            t.musicBrainz.recordingId = mbid.toStdString();
+            t.musicBrainz.recordingId = mbid;
             t.codec = "flac";
             t.durationMs = 200000;
             t.rating0To100 = rating;
             t.effectiveRating0To100 = rating;
             t.hasUserRating = userRating;
             MetadataBlob::FullMetadata md;
-            md.tags.emplace("GENRE", std::vector<std::string>{genre.toStdString()});
+            md.tags.emplace("GENRE", std::vector<std::string>{genre});
             const auto enc = MetadataBlob::encode(md);
             t.fullMetadataBlob = enc.data;
             t.fullMetadataRawSize = enc.rawSize;
-            QFile f(QString::fromStdString(t.path));
-            if (!f.open(QIODevice::WriteOnly)) return {};
-            f.write(name.toUtf8());
+            if (!nt::writeFile(t.path, name)) return {};
             if (!db.upsertTrack(t)) return {};
             if (userRating && rating >= 0) {
                 if (!db.setUserTrackRating(t.path, rating)) return {};
@@ -1137,68 +1169,62 @@ private slots:
             return db.trackForPath(t.path);
         };
 
-        const QString targetArtist = QStringLiteral("Centroid Band");
+        const std::string targetArtist = "Centroid Band";
         // Representative (rating 100) is an outlier along [1, 0], duplicated by repDup in the same group.
-        const Track rep = addFileTrack(QStringLiteral("a-rep.flac"), targetArtist, QStringLiteral("Ballad Intro"),
-                                       100, true, QStringLiteral("Rock"), QStringLiteral("mbid-rep"));
-        const Track repDup = addFileTrack(QStringLiteral("a-rep-dup.flac"), targetArtist, QStringLiteral("Ballad Intro"),
-                                          98, true, QStringLiteral("Rock"), QStringLiteral("mbid-rep"));
+        const Track rep = addFileTrack("a-rep.flac", targetArtist, "Ballad Intro", 100, true, "Rock", "mbid-rep");
+        const Track repDup = addFileTrack("a-rep-dup.flac", targetArtist, "Ballad Intro", 98, true, "Rock", "mbid-rep");
         // NeverRadio track (rating 99) points along [1, 0] and must be excluded from the centroid.
-        const Track neverTrack = addFileTrack(QStringLiteral("a-never.flac"), targetArtist, QStringLiteral("Excluded Skit"),
-                                              99, true);
-        QVERIFY(db.setTrackFlag(neverTrack.path, Database::TrackFlag::NeverRadio, true));
+        const Track neverTrack = addFileTrack("a-never.flac", targetArtist, "Excluded Skit", 99, true);
+        NT_VERIFY(db.setTrackFlag(neverTrack.path, Database::TrackFlag::NeverRadio, true));
         // Unanalyzed sparse track (rating 97) must not block analyzed lower-rated tracks.
-        const Track sparseTrack = addFileTrack(QStringLiteral("a-sparse.flac"), targetArtist, QStringLiteral("Unanalyzed"),
-                                               97, true);
+        const Track sparseTrack = addFileTrack("a-sparse.flac", targetArtist, "Unanalyzed", 97, true);
         // Three core tracks point along [0, 1].
-        const Track core1 = addFileTrack(QStringLiteral("a-core1.flac"), targetArtist, QStringLiteral("Core 1"), 95, true);
-        const Track core2 = addFileTrack(QStringLiteral("a-core2.flac"), targetArtist, QStringLiteral("Core 2"), 90, true);
-        const Track core3 = addFileTrack(QStringLiteral("a-core3.flac"), targetArtist, QStringLiteral("Core 3"), 85, true);
+        const Track core1 = addFileTrack("a-core1.flac", targetArtist, "Core 1", 95, true);
+        const Track core2 = addFileTrack("a-core2.flac", targetArtist, "Core 2", 90, true);
+        const Track core3 = addFileTrack("a-core3.flac", targetArtist, "Core 3", 85, true);
 
         // Two contrasting candidate pool tracks with identical metadata/ratings:
-        const Track outlierCandidate = addFileTrack(QStringLiteral("cand-outlier.flac"), QStringLiteral("Other Outlier"),
-                                                    QStringLiteral("Outlier Match"), 70, false);
-        const Track coreCandidate = addFileTrack(QStringLiteral("cand-core.flac"), QStringLiteral("Other Core"),
-                                                 QStringLiteral("Core Match"), 70, false);
-        QVERIFY(!rep.path.empty() && !repDup.path.empty() && !neverTrack.path.empty()
+        const Track outlierCandidate = addFileTrack("cand-outlier.flac", "Other Outlier", "Outlier Match", 70, false);
+        const Track coreCandidate = addFileTrack("cand-core.flac", "Other Core", "Core Match", 70, false);
+        NT_VERIFY(!rep.path.empty() && !repDup.path.empty() && !neverTrack.path.empty()
                 && !sparseTrack.path.empty() && !core1.path.empty() && !core2.path.empty()
                 && !core3.path.empty() && !outlierCandidate.path.empty() && !coreCandidate.path.empty());
 
-        const QString featuresPath = dir.filePath(QStringLiteral("features.sqlite"));
+        const auto featuresPath = dir.filePath("features.sqlite");
         {
-            auto fdb = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(featuresPath));
-            QVERIFY(fdb.has_value());
-            QVERIFY(fdb->exec("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)").has_value());
-            QVERIFY(fdb->exec("INSERT INTO meta VALUES('schema_version','5')").has_value());
-            QVERIFY(fdb->exec("CREATE TABLE content_groups(id INTEGER PRIMARY KEY)").has_value());
-            QVERIFY(fdb->exec(
+            auto fdb = muzaiten::native::SqliteDb::open(featuresPath);
+            NT_VERIFY(fdb.has_value());
+            NT_VERIFY(fdb->exec("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)").has_value());
+            NT_VERIFY(fdb->exec("INSERT INTO meta VALUES('schema_version','5')").has_value());
+            NT_VERIFY(fdb->exec("CREATE TABLE content_groups(id INTEGER PRIMARY KEY)").has_value());
+            NT_VERIFY(fdb->exec(
                 "CREATE TABLE files(path TEXT PRIMARY KEY, mtime INTEGER NOT NULL DEFAULT 0,"
                 " size INTEGER NOT NULL DEFAULT 0, content_group_id INTEGER,"
                 " analyzed_at INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'ok')").has_value());
-            QVERIFY(fdb->exec(
+            NT_VERIFY(fdb->exec(
                 "CREATE TABLE features(content_group_id INTEGER PRIMARY KEY, tempo_bpm REAL, loudness_lufs REAL,"
                 " spectral_centroid_mean_hz REAL, energy REAL, extractor TEXT NOT NULL, version TEXT NOT NULL)").has_value());
-            QVERIFY(fdb->exec(
+            NT_VERIFY(fdb->exec(
                 "CREATE TABLE semantic_generations(id INTEGER PRIMARY KEY, capability TEXT, model TEXT,"
                 " checkpoint_sha256 TEXT, feature_revision TEXT, vector_dim INTEGER, active INTEGER)").has_value());
-            QVERIFY(fdb->exec(
+            NT_VERIFY(fdb->exec(
                 "CREATE TABLE embeddings(content_group_id INTEGER, generation_id INTEGER, dim INTEGER,"
                 " vector BLOB, PRIMARY KEY(content_group_id, generation_id))").has_value());
-            QVERIFY(fdb->exec(
+            NT_VERIFY(fdb->exec(
                 "CREATE TABLE track_neighbors(content_group_id INTEGER, neighbor_group_id INTEGER, rank INTEGER,"
                 " cosine REAL, generation_id INTEGER, algorithm_revision TEXT, top_k INTEGER,"
                 " PRIMARY KEY(content_group_id, generation_id, rank))").has_value());
-            const QString sha = QString(64, u'a');
+            const std::string sha(64, 'a');
             {
                 auto q = fdb->prepare(
                     "INSERT INTO semantic_generations VALUES(1, 'clap', 'fixture-clap', ?, 'rev1', 2, 1)");
-                QVERIFY(q.has_value());
-                SqlUtil::bindText(*q, 1, sha);
-                QVERIFY(q->exec().has_value());
+                NT_VERIFY(q.has_value());
+                NT_VERIFY(q->bind(1, sha));
+                NT_VERIFY(q->exec().has_value());
             }
 
             for (int g : {10, 11, 12, 13, 14, 100, 200}) {
-                QVERIFY(fdb->exec("INSERT INTO content_groups VALUES(" + std::to_string(g) + ")").has_value());
+                NT_VERIFY(fdb->exec("INSERT INTO content_groups VALUES(" + std::to_string(g) + ")").has_value());
             }
             const std::vector<std::pair<std::string, int>> fileGroups{
                 {rep.path, 10},
@@ -1212,15 +1238,15 @@ private slots:
             };
             {
                 auto q = fdb->prepare("INSERT INTO files(path, content_group_id, status) VALUES(?, ?, 'ok')");
-                QVERIFY(q.has_value());
+                NT_VERIFY(q.has_value());
                 for (const auto &[p, g] : fileGroups) {
                     q->resetAndClear();
                     q->bind(1, p);
                     q->bind(2, g);
-                    QVERIFY(q->exec().has_value());
+                    NT_VERIFY(q->exec().has_value());
                 }
             }
-            const QList<QPair<int, QByteArray>> embRows{
+            const std::vector<std::pair<int, std::vector<std::uint8_t>>> embRows{
                 {10, encodeFloats({2.0F, 0.0F})},  // non-unit outlier rep
                 {11, encodeFloats({1.0F, 0.0F})},  // NeverRadio excluded
                 {12, encodeFloats({0.0F, 3.0F})},  // non-unit core 1
@@ -1231,12 +1257,12 @@ private slots:
             };
             {
                 auto q = fdb->prepare("INSERT INTO embeddings VALUES(?, 1, 2, ?)");
-                QVERIFY(q.has_value());
+                NT_VERIFY(q.has_value());
                 for (const auto &[g, blob] : embRows) {
                     q->resetAndClear();
                     q->bind(1, g);
-                    SqlUtil::bindBlob(*q, 2, blob);
-                    QVERIFY(q->exec().has_value());
+                    NT_VERIFY(q->bindBlob(2, std::span<const std::uint8_t>(blob)));
+                    NT_VERIFY(q->exec().has_value());
                 }
             }
         }
@@ -1251,26 +1277,26 @@ private slots:
 
         // 1. Fresh preparation produces the normalized 4-group centroid ([1, 3] / sqrt(10)),
         //    preserves synthetic seed identity, and scores coreCandidate above outlierCandidate.
-        FeatureStore features(featuresPath.toStdString());
-        QVERIFY(features.isOpen());
+        FeatureStore features(featuresPath.string());
+        NT_VERIFY(features.isOpen());
         const RadioSources sources(&db, &features, static_cast<const ListenHistoryStore *>(nullptr));
-        const ArtistRadioInputs inputs = prepareArtistRadio(sources, targetArtist.toStdString());
-        QCOMPARE(inputs.representative.path, rep.path);
-        QVERIFY(inputs.seedCandidate.path.empty());
-        QVERIFY(inputs.seedCandidate.songKey.empty());
-        QCOMPARE(inputs.seedCandidate.contentGroupId, std::int64_t(-1));
-        QCOMPARE(inputs.seedCandidate.audioCentroid.size(), std::size_t(2));
+        const ArtistRadioInputs inputs = prepareArtistRadio(sources, targetArtist);
+        NT_COMPARE(inputs.representative.path, rep.path);
+        NT_VERIFY(inputs.seedCandidate.path.empty());
+        NT_VERIFY(inputs.seedCandidate.songKey.empty());
+        NT_COMPARE(inputs.seedCandidate.contentGroupId, std::int64_t(-1));
+        NT_COMPARE(inputs.seedCandidate.audioCentroid.size(), std::size_t(2));
         const float expectedX = static_cast<float>(1.0 / std::sqrt(10.0));
         const float expectedY = static_cast<float>(3.0 / std::sqrt(10.0));
-        QVERIFY(std::abs(inputs.seedCandidate.audioCentroid.at(0) - expectedX) < 1e-5F);
-        QVERIFY(std::abs(inputs.seedCandidate.audioCentroid.at(1) - expectedY) < 1e-5F);
+        NT_VERIFY(std::abs(inputs.seedCandidate.audioCentroid.at(0) - expectedX) < 1e-5F);
+        NT_VERIFY(std::abs(inputs.seedCandidate.audioCentroid.at(1) - expectedY) < 1e-5F);
 
         // Compare matching session modes. A drifting session updates its
         // musical context as it selects tracks, unlike a pinned session.
-        const muzaiten::native::Json savedArtistState{
+        const Json savedArtistState{
             {"active", true},
             {"kind", "artist"},
-            {"artistName", targetArtist.toStdString()},
+            {"artistName", targetArtist},
         };
         for (const std::string &anchorMode : {std::string("pinned"), std::string("drift")}) {
             RestoredRadioRequest req;
@@ -1289,38 +1315,38 @@ private slots:
                 : std::make_unique<RadioSession>(inputs.pool, inputs.affinities, inputs.genreIdf,
                     std::vector<TrackScorer::Candidate>{inputs.seedCandidate}, RadioSession::ContextMode::MovingContext,
                     req.exploration, req.nowSecs, &rng, req.weights, inputs.embeddings, req.sessionDecay);
-            QCOMPARE(fresh->nextTracks(2, {}, resolve).size(), std::size_t(2));
+            NT_COMPARE(fresh->nextTracks(2, {}, resolve).size(), std::size_t(2));
             const double freshCoreAudio = audioComponent(fresh->reasonComponentsFor(coreCandidate.path));
             const double freshOutlierAudio = audioComponent(fresh->reasonComponentsFor(outlierCandidate.path));
-            QVERIFY(freshCoreAudio > freshOutlierAudio + 0.5);
+            NT_VERIFY(freshCoreAudio > freshOutlierAudio + 0.5);
             const RestoredRadio restored = prepareRestoredRadio(sources, req);
-            QVERIFY2(restored.session != nullptr, restored.discardReason.c_str());
-            QCOMPARE(restored.representativePath, rep.path);
+            NT_VERIFY2(restored.session != nullptr, restored.discardReason.c_str());
+            NT_COMPARE(restored.representativePath, rep.path);
             const std::vector<Track> picks = restored.session->nextTracks(2, {}, resolve);
-            QCOMPARE(picks.size(), std::size_t(2));
+            NT_COMPARE(picks.size(), std::size_t(2));
             const double restoredCoreAudio = audioComponent(restored.session->reasonComponentsFor(coreCandidate.path));
             const double restoredOutlierAudio = audioComponent(restored.session->reasonComponentsFor(outlierCandidate.path));
-            QVERIFY(restoredCoreAudio > restoredOutlierAudio + 0.5);
-            QVERIFY(std::abs(restoredCoreAudio - freshCoreAudio) < 1e-5);
-            QVERIFY(std::abs(restoredOutlierAudio - freshOutlierAudio) < 1e-5);
+            NT_VERIFY(restoredCoreAudio > restoredOutlierAudio + 0.5);
+            NT_VERIFY(std::abs(restoredCoreAudio - freshCoreAudio) < 1e-5);
+            NT_VERIFY(std::abs(restoredOutlierAudio - freshOutlierAudio) < 1e-5);
         }
 
         // 3. Mixed incompatible active generations in v5 fall back cleanly to genre/era scoring.
         {
-            auto fdb = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(featuresPath));
-            QVERIFY(fdb.has_value());
-            QVERIFY(fdb->exec(SqlUtil::toUtf8(QStringLiteral(
-                "INSERT INTO semantic_generations VALUES(2, 'clap', 'other-clap', '%1', 'rev2', 2, 1)")
-                .arg(QString(64, u'b')))).has_value());
+            auto fdb = muzaiten::native::SqliteDb::open(featuresPath);
+            NT_VERIFY(fdb.has_value());
+            NT_VERIFY(fdb->exec(
+                "INSERT INTO semantic_generations VALUES(2, 'clap', 'other-clap', '"
+                + std::string(64, 'b') + "', 'rev2', 2, 1)").has_value());
         }
         {
-            FeatureStore mixedFeatures(featuresPath.toStdString());
-            QVERIFY(mixedFeatures.isOpen());
+            FeatureStore mixedFeatures(featuresPath.string());
+            NT_VERIFY(mixedFeatures.isOpen());
             const RadioSources mixedSources(&db, &mixedFeatures, static_cast<const ListenHistoryStore *>(nullptr));
-            const ArtistRadioInputs fallbackInputs = prepareArtistRadio(mixedSources, targetArtist.toStdString());
-            QCOMPARE(fallbackInputs.representative.path, rep.path);
-            QVERIFY(fallbackInputs.seedCandidate.audioCentroid.empty());
-            QCOMPARE(fallbackInputs.seedCandidate.contentGroupId, std::int64_t(-1));
+            const ArtistRadioInputs fallbackInputs = prepareArtistRadio(mixedSources, targetArtist);
+            NT_COMPARE(fallbackInputs.representative.path, rep.path);
+            NT_VERIFY(fallbackInputs.seedCandidate.audioCentroid.empty());
+            NT_COMPARE(fallbackInputs.seedCandidate.contentGroupId, std::int64_t(-1));
         }
     }
 
@@ -1340,53 +1366,52 @@ private:
 
     void populateLibrary(AppCore &core, std::vector<Track> *tracks = nullptr)
     {
-        const QStringList genres{QStringLiteral("Bebop"), QStringLiteral("Hard Bop"), QStringLiteral("Krautrock")};
-        QVERIFY(QDir(m_root->path()).mkpath(QStringLiteral("music")));
+        const std::vector<std::string> genres{"Bebop", "Hard Bop", "Krautrock"};
+        NT_VERIFY(m_root->mkpath("music"));
         for (int artist = 0; artist < kArtists; ++artist) {
             for (int number = 0; number < kTracksPerArtist; ++number) {
                 Track track;
-                track.parentDir = m_root->filePath(QStringLiteral("music")).toStdString();
-                track.filename = QStringLiteral("a%1-t%2.flac").arg(artist).arg(number).toStdString();
+                track.parentDir = m_root->filePathString("music");
+                track.filename = "a" + std::to_string(artist) + "-t" + std::to_string(number) + ".flac";
                 track.path = track.parentDir + "/" + track.filename;
-                track.title = QStringLiteral("Track %1 by %2").arg(number).arg(artist).toStdString();
-                track.artistName = track.albumArtistName = artistName(artist).toStdString();
-                track.albumTitle = QStringLiteral("Album %1-%2").arg(artist).arg(number % 2).toStdString();
+                track.title = "Track " + std::to_string(number) + " by " + std::to_string(artist);
+                track.artistName = track.albumArtistName = artistName(artist);
+                track.albumTitle = "Album " + std::to_string(artist) + "-" + std::to_string(number % 2);
                 track.trackNumber = number + 1;
                 track.date = std::to_string(1960 + artist * 7 + number);
                 track.durationMs = 180000 + number * 1000;
                 track.codec = "flac";
                 MetadataBlob::FullMetadata metadata;
-                std::vector<std::string> trackGenres{genres.at(artist % genres.size()).toStdString()};
+                std::vector<std::string> trackGenres{genres.at(static_cast<std::size_t>(artist) % genres.size())};
                 if (number % 3 == 0) {
-                    trackGenres.push_back(genres.at((artist + 1) % genres.size()).toStdString());
+                    trackGenres.push_back(genres.at(static_cast<std::size_t>(artist + 1) % genres.size()));
                 }
                 metadata.tags.emplace("GENRE", std::move(trackGenres));
                 const auto encoded = MetadataBlob::encode(metadata);
                 track.fullMetadataBlob = encoded.data;
                 track.fullMetadataRawSize = encoded.rawSize;
-                QFile file(QString::fromStdString(track.path));
-                QVERIFY(file.open(QIODevice::WriteOnly));
-                QVERIFY2(core.database()->upsertTrack(track), core.database()->lastError().c_str());
+                NT_VERIFY(nt::writeFile(track.path, ""));
+                NT_VERIFY2(core.database()->upsertTrack(track), core.database()->lastError().c_str());
                 if (tracks != nullptr) {
                     tracks->push_back(track);
                 }
             }
         }
-        QVERIFY(core.database()->setGenreAlias("hard bop", "bebop"));
+        NT_VERIFY(core.database()->setGenreAlias("hard bop", "bebop"));
     }
 
     // A track the library did not have, which moves its revision.
     void addTrack(AppCore &core, int number)
     {
         Track track;
-        track.parentDir = m_root->filePath(QStringLiteral("music")).toStdString();
-        track.filename = QStringLiteral("added-%1.flac").arg(number).toStdString();
+        track.parentDir = m_root->filePathString("music");
+        track.filename = "added-" + std::to_string(number) + ".flac";
         track.path = track.parentDir + "/" + track.filename;
-        track.title = QStringLiteral("Added track %1").arg(number).toStdString();
+        track.title = "Added track " + std::to_string(number);
         track.artistName = track.albumArtistName = "Added artist";
         track.durationMs = 180000;
         track.codec = "flac";
-        QVERIFY2(core.database()->upsertTrack(track), core.database()->lastError().c_str());
+        NT_VERIFY2(core.database()->upsertTrack(track), core.database()->lastError().c_str());
     }
 
     Track sentinelQueue(AppCore &core)
@@ -1397,21 +1422,18 @@ private:
         return sentinel;
     }
 
-    void removeArtist(AppCore &core, const std::vector<Track> &tracks, const QString &artist)
+    void removeArtist(AppCore &core, const std::vector<Track> &tracks, const std::string &artist)
     {
-        const std::string artistStd = artist.toStdString();
         std::vector<std::string> paths;
         for (const Track &track : tracks) {
-            if (track.artistName == artistStd) {
+            if (track.artistName == artist) {
                 paths.push_back(track.path);
             }
         }
-        QCOMPARE(core.database()->markTracksMissing(paths), static_cast<int>(paths.size()));
-        QCOMPARE(core.database()->removeMissingTracks(), static_cast<int>(paths.size()));
+        NT_COMPARE(core.database()->markTracksMissing(paths), static_cast<int>(paths.size()));
+        NT_COMPARE(core.database()->removeMissingTracks(), static_cast<int>(paths.size()));
     }
 
-    std::unique_ptr<QTemporaryDir> m_root;
+    std::unique_ptr<nt::TempDir> m_root;
 };
-
-QTEST_MAIN(RadioStartPreparationTest)
-#include "test_radio_start_preparation.moc"
+NT_MAIN(RadioStartPreparationTest)

@@ -2,6 +2,9 @@
 #include "core/PlaybackTiming.h"
 #include "core/StreamRepresentation.h"
 #include "core/TimingHistory.h"
+#include "native/EventLoop.h"
+#include "native/Json.h"
+#include "native/Log.h"
 #include "playback/GStreamerPlaybackBackend.h"
 #include "playback/HostStreamFetcher.h"
 #include "playback/OpeningCache.h"
@@ -9,130 +12,210 @@
 #include "playback/StreamByteBuffer.h"
 #include "playback/StreamWatermarks.h"
 #include "player/PlayerCore.h"
-#include "TestJsonQt.h"
 
-#include <QCoreApplication>
-#include <QDataStream>
-#include <QDateTime>
-#include <QDir>
-#include <QElapsedTimer>
-#include <QFile>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QMutex>
-#include <QProcess>
-#include <QRegularExpression>
-#include <QScopeGuard>
-#include "NativeSignalSpy.h"
-#include <QSignalSpy>
-#include "NativeTestSockets.h"
-#include <QTemporaryDir>
-#include <QTimer>
-#include <QUrl>
-#include <QtTest/QtTest>
+#include "native_test/NativeSockets.h"
+#include "native_test/NativeTest.h"
+#include "native_test/NativeTestSupport.h"
 
 #include <gst/app/gstappsrc.h>
 #include <gst/gst.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
-
-using namespace Qt::StringLiterals;
-using muzaiten::test::NativeTestSocket;
-using muzaiten::test::NativeTestTcpServer;
+#include <filesystem>
+#include <functional>
+#include <iomanip>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace {
 
-QByteArray makeWebmOpusBytes(int durationSeconds, bool withCues)
+struct ByteRange {
+    std::int64_t first = 0;
+    std::optional<std::int64_t> last;
+};
+
+std::string toLowerAscii(std::string_view sv)
 {
-    QStringList args{u"-nostdin"_s, u"-y"_s, u"-v"_s, u"error"_s,
-                     u"-f"_s, u"lavfi"_s, u"-i"_s,
-                     QStringLiteral("sine=frequency=440:duration=%1").arg(durationSeconds),
-                     u"-c:a"_s, u"libopus"_s, u"-b:a"_s, u"96k"_s};
-    QProcess proc;
-    proc.setStandardInputFile(QProcess::nullDevice());
-    if (!withCues) {
-        args << u"-f"_s << u"webm"_s << u"pipe:1"_s;
-        proc.start(u"ffmpeg"_s, args);
-        if (!proc.waitForFinished(30000) || proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
-            return {};
+    std::string out(sv);
+    for (char &c : out) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return out;
+}
+
+std::optional<ByteRange> parseRangeHeader(std::string_view req)
+{
+    const std::string lower = toLowerAscii(req);
+    const std::string_view needle = "range: bytes=";
+    std::size_t pos = 0;
+    while ((pos = lower.find(needle, pos)) != std::string::npos) {
+        if (pos == 0 || lower[pos - 1] == '\n') {
+            std::size_t p = pos + needle.size();
+            std::size_t dash = lower.find('-', p);
+            if (dash == std::string::npos || dash == p) return std::nullopt;
+            ByteRange r;
+            r.first = std::stoll(std::string(lower.substr(p, dash - p)));
+            std::size_t q = dash + 1;
+            std::size_t end = q;
+            while (end < lower.size() && lower[end] >= '0' && lower[end] <= '9') ++end;
+            if (end > q) {
+                r.last = std::stoll(std::string(lower.substr(q, end - q)));
+            }
+            return r;
         }
-        return proc.readAllStandardOutput();
+        pos += needle.size();
     }
-    QTemporaryDir dir;
-    if (!dir.isValid()) return {};
-    const QString outPath = dir.filePath(u"out.webm"_s);
-    args << u"-f"_s << u"webm"_s << outPath;
-    proc.start(u"ffmpeg"_s, args);
-    if (!proc.waitForFinished(30000) || proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
-        return {};
-    }
-    QFile f(outPath);
-    return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray{};
+    return std::nullopt;
 }
 
-QByteArray makeDashMp4Bytes(int durationSeconds)
+std::string toHex(std::size_t v)
 {
-    QTemporaryDir dir;
-    if (!dir.isValid()) return {};
-    const QString outPath = dir.filePath(u"dash.m4a"_s);
-    QProcess proc;
-    proc.setStandardInputFile(QProcess::nullDevice());
-    proc.start(u"ffmpeg"_s, {
-        u"-nostdin"_s, u"-y"_s, u"-v"_s, u"error"_s,
-        u"-f"_s, u"lavfi"_s, u"-i"_s,
-        QStringLiteral("anoisesrc=d=%1:c=pink:r=44100").arg(durationSeconds),
-        u"-c:a"_s, u"aac"_s, u"-b:a"_s, u"256k"_s,
-        u"-movflags"_s, u"+dash+frag_keyframe+empty_moov"_s,
-        u"-frag_duration"_s, u"5000000"_s,
-        u"-f"_s, u"mp4"_s, outPath,
-    });
-    if (!proc.waitForFinished(30000) || proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
-        return {};
-    }
-    QFile f(outPath);
-    return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray{};
+    std::ostringstream oss;
+    oss << std::hex << v;
+    return oss.str();
 }
 
-QByteArray makeToneWavBytes(double frequencyHz, int durationMs, quint32 sampleRate = 8000,
-                            quint16 channels = 1, quint16 bitsPerSample = 16)
+struct ElapsedTimer {
+    std::chrono::steady_clock::time_point t0{};
+    void start() { t0 = std::chrono::steady_clock::now(); }
+    std::int64_t elapsed() const
+    {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+    }
+};
+
+class OwnedTcpServer final {
+public:
+    bool listen(std::uint16_t port = 0) { return m_server.listen(port); }
+    std::uint16_t serverPort() const { return m_server.serverPort(); }
+    bool hasPendingConnections() const { return m_server.hasPendingConnections(); }
+    void onNewConnection(std::function<void()> cb) { m_server.onNewConnection(std::move(cb)); }
+    nt::TestSocket *nextPendingConnection()
+    {
+        auto sock = m_server.nextPendingConnection();
+        if (!sock) return nullptr;
+        auto *raw = sock.get();
+        m_sockets.push_back(std::move(sock));
+        return raw;
+    }
+    muzaiten::native::AliveToken aliveToken() const { return m_alive.token(); }
+
+private:
+    muzaiten::native::AliveGuard m_alive;
+    nt::TestTcpServer m_server;
+    std::vector<std::unique_ptr<nt::TestSocket>> m_sockets;
+};
+
+std::int64_t nowEpochMs()
 {
-    const quint32 sampleCount = sampleRate * static_cast<quint32>(durationMs) / 1000;
-    const quint32 dataBytes = sampleCount * channels * (bitsPerSample / 8);
-    QByteArray out;
-    out.reserve(static_cast<qsizetype>(44 + dataBytes));
-    QDataStream stream(&out, QIODevice::WriteOnly);
-    stream.setByteOrder(QDataStream::LittleEndian);
-    stream.writeRawData("RIFF", 4);
-    stream << quint32{36 + dataBytes};
-    stream.writeRawData("WAVEfmt ", 8);
-    stream << quint32{16} << quint16{1} << channels << sampleRate;
-    stream << quint32{sampleRate * channels * (bitsPerSample / 8)};
-    stream << static_cast<quint16>(channels * (bitsPerSample / 8)) << bitsPerSample;
-    stream.writeRawData("data", 4);
-    stream << dataBytes;
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+std::string makeWebmOpusBytes(int durationSeconds, bool withCues)
+{
+    std::vector<std::string> args{
+        "-nostdin", "-y", "-v", "error",
+        "-f", "lavfi", "-i",
+        "sine=frequency=440:duration=" + std::to_string(durationSeconds),
+        "-c:a", "libopus", "-b:a", "96k",
+    };
+    if (!withCues) {
+        args.push_back("-f");
+        args.push_back("webm");
+        args.push_back("pipe:1");
+        const auto res = nt::runProcess("ffmpeg", std::move(args), 30000);
+        return res.ok() ? res.stdoutData : std::string{};
+    }
+    nt::TempDir dir;
+    if (!dir.isValid()) return {};
+    const std::string outPath = dir.filePathString("out.webm");
+    args.push_back("-f");
+    args.push_back("webm");
+    args.push_back(outPath);
+    const auto res = nt::runProcess("ffmpeg", std::move(args), 30000);
+    if (!res.ok()) return {};
+    return nt::readFile(outPath).value_or(std::string{});
+}
+
+std::string makeDashMp4Bytes(int durationSeconds)
+{
+    nt::TempDir dir;
+    if (!dir.isValid()) return {};
+    const std::string outPath = dir.filePathString("dash.m4a");
+    const auto res = nt::runProcess("ffmpeg", {
+        "-nostdin", "-y", "-v", "error",
+        "-f", "lavfi", "-i",
+        "anoisesrc=d=" + std::to_string(durationSeconds) + ":c=pink:r=44100",
+        "-c:a", "aac", "-b:a", "256k",
+        "-movflags", "+dash+frag_keyframe+empty_moov",
+        "-frag_duration", "5000000",
+        "-f", "mp4", outPath,
+    }, 30000);
+    if (!res.ok()) return {};
+    return nt::readFile(outPath).value_or(std::string{});
+}
+
+std::string makeToneWavBytes(double frequencyHz, int durationMs, std::uint32_t sampleRate = 8000,
+                             std::uint16_t channels = 1, std::uint16_t bitsPerSample = 16)
+{
+    const std::uint32_t sampleCount = sampleRate * static_cast<std::uint32_t>(durationMs) / 1000;
+    const std::uint32_t dataBytes = sampleCount * channels * (bitsPerSample / 8);
+    std::string out;
+    out.reserve(44 + dataBytes);
+    auto put16 = [&](std::uint16_t v) {
+        out.push_back(static_cast<char>(v & 0xFFu));
+        out.push_back(static_cast<char>((v >> 8) & 0xFFu));
+    };
+    auto put32 = [&](std::uint32_t v) {
+        out.push_back(static_cast<char>(v & 0xFFu));
+        out.push_back(static_cast<char>((v >> 8) & 0xFFu));
+        out.push_back(static_cast<char>((v >> 16) & 0xFFu));
+        out.push_back(static_cast<char>((v >> 24) & 0xFFu));
+    };
+    out.append("RIFF", 4);
+    put32(36 + dataBytes);
+    out.append("WAVEfmt ", 8);
+    put32(16);
+    put16(1);
+    put16(channels);
+    put32(sampleRate);
+    put32(sampleRate * channels * (bitsPerSample / 8));
+    put16(static_cast<std::uint16_t>(channels * (bitsPerSample / 8)));
+    put16(bitsPerSample);
+    out.append("data", 4);
+    put32(dataBytes);
 
     constexpr double tau = 6.2831853071795864769;
-    for (quint32 i = 0; i < sampleCount; ++i) {
+    for (std::uint32_t i = 0; i < sampleCount; ++i) {
         const double phase = tau * frequencyHz * static_cast<double>(i) / static_cast<double>(sampleRate);
-        const qint16 sample = static_cast<qint16>(std::sin(phase) * 12000.0);
-        for (quint16 ch = 0; ch < channels; ++ch) {
-            stream << sample;
+        const auto sample = static_cast<std::int16_t>(std::sin(phase) * 12000.0);
+        for (std::uint16_t ch = 0; ch < channels; ++ch) {
+            put16(static_cast<std::uint16_t>(sample));
         }
     }
     return out;
 }
 
-bool hasTimingStage(quint64 attempt, QStringView stage, std::optional<bool> expectedOk = std::nullopt)
+bool hasTimingStage(std::uint64_t attempt, std::string_view stage, std::optional<bool> expectedOk = std::nullopt)
 {
-    const auto plays = muzaiten::jsonqt::fieldArray(TimingHistory::instance().playback(
+    const auto plays = muzaiten::native::getArrayOrEmpty(TimingHistory::instance().playback(
         PlaybackTiming::attemptToken(attempt), false), "plays");
     if (plays.empty()) return false;
-    for (const auto &row : muzaiten::jsonqt::fieldArray(plays.front(), "rows")) {
-        if (muzaiten::jsonqt::qstr(row, "stage") == stage) {
-            if (!expectedOk.has_value() || muzaiten::jsonqt::boolField(row, "ok") == *expectedOk) {
+    for (const auto &row : muzaiten::native::getArrayOrEmpty(plays.front(), "rows")) {
+        if (muzaiten::native::getString(row, "stage") == stage) {
+            if (!expectedOk.has_value() || muzaiten::native::getBool(row, "ok") == *expectedOk) {
                 return true;
             }
         }
@@ -141,13 +224,13 @@ bool hasTimingStage(quint64 attempt, QStringView stage, std::optional<bool> expe
 }
 
 struct TrackedResolver final : MediaResolver {
-    QString currentUrl;
-    QString revalidateUrl;
+    std::string currentUrl;
+    std::string revalidateUrl;
     StreamRepresentation representation;
     std::optional<StreamRepresentation> revalidateRepresentation;
-    QString deliveryKind = QStringLiteral("loopback-gateway");
+    std::string deliveryKind = "loopback-gateway";
     int bitrateKbps = 0;
-    qint64 durationMs = 0;
+    std::int64_t durationMs = 0;
     bool requireAdmission = false;
     bool holdAdmission = false;
     AdmissionDone admission;
@@ -156,9 +239,9 @@ struct TrackedResolver final : MediaResolver {
     int activeReads = 0;
     int totalBegunReads = 0;
     int totalEndedReads = 0;
-    QStringList issuedLeases;
-    QStringList releasedLeases;
-    QVector<ResolvePurpose> purposes;
+    std::vector<std::string> issuedLeases;
+    std::vector<std::string> releasedLeases;
+    std::vector<ResolvePurpose> purposes;
     bool allowBootRoute = false;
     LeaseInvalidated invalidateCb;
 
@@ -178,15 +261,15 @@ struct TrackedResolver final : MediaResolver {
 
     Async::RequestId resolve(const Track &track, ResolvePurpose purpose, Done done) override
     {
-        purposes.append(purpose);
+        purposes.push_back(purpose);
         const auto id = static_cast<Async::RequestId>(++resolutions);
         PlayableSource source;
-        source.url = (purpose == ResolvePurpose::Revalidate && !revalidateUrl.isEmpty())
-            ? revalidateUrl.toStdString() : currentUrl.toStdString();
+        source.url = (purpose == ResolvePurpose::Revalidate && !revalidateUrl.empty())
+            ? revalidateUrl : currentUrl;
         source.local = false;
-        source.deliveryKind = deliveryKind.toStdString();
+        source.deliveryKind = deliveryKind;
         source.extensionId = "example.fetcher";
-        source.expiresAtMs = QDateTime::currentMSecsSinceEpoch() + 60000;
+        source.expiresAtMs = nowEpochMs() + 60000;
         source.representation = purpose == ResolvePurpose::Revalidate && revalidateRepresentation
             ? *revalidateRepresentation : representation;
         source.actualRendition.bitrateKbps = bitrateKbps;
@@ -197,7 +280,7 @@ struct TrackedResolver final : MediaResolver {
         source.connectionId = "acct-1";
         source.connectionGeneration = 1;
         source.processGeneration = 1;
-        issuedLeases.append(QString::fromStdString(leaseId));
+        issuedLeases.push_back(leaseId);
         done({id, 0, Async::Status::Ok, source, {}});
         return id;
     }
@@ -206,7 +289,7 @@ struct TrackedResolver final : MediaResolver {
 
     void releaseLease(const MediaLease &lease) override
     {
-        if (lease.valid()) releasedLeases.append(QString::fromStdString(lease.leaseId));
+        if (lease.valid()) releasedLeases.push_back(lease.leaseId);
     }
 
     std::optional<std::uint64_t> beginRead(const PlayableSource &, bool) override
@@ -232,14 +315,44 @@ struct TrackedResolver final : MediaResolver {
 
 } // namespace
 
-class HostStreamFetcherTest final : public QObject {
-    Q_OBJECT
+class HostStreamFetcherTest final {
+public:
+    NT_SUITE(HostStreamFetcherTest)
+        NT_CASE(canceledReaderReleasesCapacityAfterClose)
+        NT_CASE(openingCacheBudgetPriorityAndPurge)
+        NT_CASE(preparedSequentialReaderIsAdopted)
+        NT_CASE(closedSequentialReaderIsNotAdopted)
+        NT_CASE(rangedOpeningCacheJoinsOnlyMatchingValidator)
+        NT_CASE(nextTrackUsesPreparedOpeningWithoutAnotherResolve)
+        NT_DATA_CASE(bootPrefetchIsConsumedOrReleasedByPlay)
+        NT_CASE(rangedBootPrefetchCachesWholeTrackWithinBudget)
+        NT_CASE(closedBootSequentialReaderReResolves)
+        NT_CASE(cachedRangedMismatchReResolvesFreshStream)
+        NT_CASE(watermarksTimeBasedAndCapacityBounded)
+        NT_CASE(watermarkBehaviorUnderDrip)
+        NT_CASE(heldContinuationDetectedWhileBufferIsFull)
+        NT_CASE(rangedJoinAndValidatorMismatchRefused)
+        NT_CASE(concurrentSeekPushDeliversOnlyPostSeekOffsets)
+        NT_CASE(deadContinuationDetectedWhilePausedAtHighWatermark)
+        NT_CASE(truncatedSequentialResponseRecoversOrFailsPromptly)
+        NT_CASE(sequentialSeekWithinAndBeyondBuffer)
+        NT_CASE(leaseReleaseOnEveryExitPath)
+        NT_CASE(noUrlOrTokenInLogsOrErrors)
+        NT_CASE(loopbackProxyBypassAndAdaptiveRefusal)
+        NT_CASE(profileSettingAndEnvSwitch)
+        NT_CASE(sequentialWebmCuesEndOversizedAndUnindexedSeeks)
+        NT_CASE(rangedFragmentedDashSeeksAfterOpeningEviction)
+        NT_CASE(adoptedPreparedSessionRebindsRuntimeHooks)
+        NT_CASE(seekPastEndFinishesCleanlyAndClampsWhenPaused)
+        NT_CASE(unrecoverableServiceSeekEmitsExplicitErrorCode)
+        NT_CASE(backwardSeekDuringReadAndSmallBufferForwardSkipNeverDropBytes)
+        NT_CASE(purgeServiceOpeningsRevokesActiveRangeContinuation)
+    NT_END_SUITE()
 
-private slots:
     void canceledReaderReleasesCapacityAfterClose()
     {
-        NativeTestTcpServer server;
-        QVERIFY(server.listen());
+        OwnedTcpServer server;
+        NT_VERIFY(server.listen());
         std::atomic<int> closed{-1};
         std::shared_ptr<HostStreamSession> session;
         HostStreamFetcher fetcher;
@@ -247,10 +360,10 @@ private slots:
         request.url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/held";
         request.readFinished = [&] { closed.store(session->readerOpen() ? 0 : 1); };
         session = fetcher.open(std::move(request));
-        QTRY_VERIFY(server.hasPendingConnections());
-        QVERIFY(session->readerOpen());
+        NT_TRY_VERIFY(server.hasPendingConnections());
+        NT_VERIFY(session->readerOpen());
         session->cancel();
-        QTRY_COMPARE(closed.load(), 1);
+        NT_TRY_COMPARE(closed.load(), 1);
     }
 
     void openingCacheBudgetPriorityAndPurge()
@@ -262,47 +375,46 @@ private slots:
                   OpeningCache::Priority::Previous);
         cache.put("next", std::string(4, 'n'), "ext", "one", "ln",
                   OpeningCache::Priority::Next);
-        QCOMPARE(cache.usedBytes(), 12);
+        NT_COMPARE(cache.usedBytes(), 12);
         cache.put("current", std::string(4, 'c'), "ext", "one", "lc",
                   OpeningCache::Priority::Current);
-        QVERIFY(!cache.get("spec"));
-        QVERIFY(cache.get("prev"));
-        QVERIFY(cache.get("next"));
-        QVERIFY(cache.get("current"));
+        NT_VERIFY(!cache.get("spec"));
+        NT_VERIFY(cache.get("prev"));
+        NT_VERIFY(cache.get("next"));
+        NT_VERIFY(cache.get("current"));
         cache.setBudgetBytes(8);
-        QVERIFY(!cache.get("prev"));
-        QCOMPARE(cache.usedBytes(), 8);
+        NT_VERIFY(!cache.get("prev"));
+        NT_COMPARE(cache.usedBytes(), 8);
         cache.purge("ext", "one", "ln");
-        QVERIFY(!cache.get("next"));
-        QCOMPARE(cache.usedBytes(), 4);
+        NT_VERIFY(!cache.get("next"));
+        NT_COMPARE(cache.usedBytes(), 4);
         cache.put("other", std::string(4, 'o'), "ext", "two", "lo",
                   OpeningCache::Priority::Speculative);
         cache.purge("ext", "one");
-        QCOMPARE(cache.usedBytes(), 4);
-        QVERIFY(cache.get("other"));
+        NT_COMPARE(cache.usedBytes(), 4);
+        NT_VERIFY(cache.get("other"));
         cache.purge("ext");
-        QCOMPARE(cache.usedBytes(), 0);
-        QCOMPARE(cache.entryCount(), std::size_t{0});
+        NT_COMPARE(cache.usedBytes(), 0);
+        NT_COMPARE(cache.entryCount(), std::size_t{0});
     }
 
     void preparedSequentialReaderIsAdopted()
     {
-        const QByteArray wav = makeToneWavBytes(440.0, 20000);
-        NativeTestTcpServer server;
-        QVERIFY(server.listen());
+        const std::string wav = makeToneWavBytes(440.0, 20000);
+        OwnedTcpServer server;
+        NT_VERIFY(server.listen());
         int requests = 0;
-        NativeTestSocket *held = nullptr;
+        nt::TestSocket *held = nullptr;
         server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            socket->onDisconnected([socket] { socket->deleteLater(); });
             socket->onReadyRead([&, socket] {
-                if (!socket->peek(4096).contains("\r\n\r\n")) return;
-                socket->readAll();
+                if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                (void)socket->readAll();
                 ++requests;
                 if (requests == 1) held = socket;
                 socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "
-                              + QByteArray::number(wav.size()) + "\r\nConnection: keep-alive\r\n\r\n"
-                              + wav.left(12 * 16000 + 44));
+                              + std::to_string(wav.size()) + "\r\nConnection: keep-alive\r\n\r\n"
+                              + wav.substr(0, 12 * 16000 + 44));
                 socket->flush();
             });
         });
@@ -319,38 +431,37 @@ private slots:
         info.bitrateKbps = 128;
         info.durationMs = 20000;
         backend.prepareServiceOpening(url, info, false);
-        QTRY_VERIFY_WITH_TIMEOUT(backend.preparedServiceOpeningUsable(url), 3000);
-        QTRY_VERIFY_WITH_TIMEOUT(backend.serviceOpeningCacheBytes() > 100000, 3000);
-        QCOMPARE(requests, 1);
-        QVERIFY(held && held->isConnected());
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.preparedServiceOpeningUsable(url), 3000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.serviceOpeningCacheBytes() > 100000, 3000);
+        NT_COMPARE(requests, 1);
+        NT_VERIFY(held && held->isConnected());
 
-        QElapsedTimer elapsed;
+        ElapsedTimer elapsed;
         elapsed.start();
         backend.setSourceIdentity(MediaRef{"example.fetcher", "seq"}.toUri(), url);
         backend.setServiceStreamInfo(url, info);
         backend.play(url);
-        QTRY_VERIFY_WITH_TIMEOUT(backend.position() >= 100, 2500);
-        QVERIFY2(elapsed.elapsed() < 1000, "Prepared reader took too long to render");
-        QCOMPARE(requests, 1);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 100, 2500);
+        NT_VERIFY2(elapsed.elapsed() < 1000, "Prepared reader took too long to render");
+        NT_COMPARE(requests, 1);
         backend.stop();
     }
 
     void closedSequentialReaderIsNotAdopted()
     {
-        const QByteArray wav = makeToneWavBytes(440.0, 20000);
-        NativeTestTcpServer server;
-        QVERIFY(server.listen());
+        const std::string wav = makeToneWavBytes(440.0, 20000);
+        OwnedTcpServer server;
+        NT_VERIFY(server.listen());
         int requests = 0;
         server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            socket->onDisconnected([socket] { socket->deleteLater(); });
             socket->onReadyRead([&, socket] {
-                if (!socket->peek(4096).contains("\r\n\r\n")) return;
-                socket->readAll();
+                if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                (void)socket->readAll();
                 ++requests;
                 socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "
-                              + QByteArray::number(wav.size()) + "\r\nConnection: close\r\n\r\n"
-                              + wav.left(4 * 16000 + 44));
+                              + std::to_string(wav.size()) + "\r\nConnection: close\r\n\r\n"
+                              + wav.substr(0, 4 * 16000 + 44));
                 socket->disconnectFromHost();
             });
         });
@@ -364,52 +475,49 @@ private slots:
         info.extensionId = "example.fetcher";
         info.bitrateKbps = 128;
         backend.prepareServiceOpening(url, info, false);
-        QTRY_COMPARE_WITH_TIMEOUT(requests, 1, 3000);
-        QTRY_VERIFY_WITH_TIMEOUT(!backend.preparedServiceOpeningUsable(url), 3000);
+        NT_TRY_COMPARE_WITH_TIMEOUT(requests, 1, 3000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(!backend.preparedServiceOpeningUsable(url), 3000);
         backend.setSourceIdentity(MediaRef{"example.fetcher", "seq"}.toUri(), url);
         backend.setServiceStreamInfo(url, info);
         backend.play(url);
-        QTRY_VERIFY_WITH_TIMEOUT(requests >= 2, 3000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(requests >= 2, 3000);
         backend.stop();
     }
 
     void rangedOpeningCacheJoinsOnlyMatchingValidator()
     {
         for (const bool mismatch : {false, true}) {
-            const QByteArray wav = makeToneWavBytes(440.0, 20000);
-            NativeTestTcpServer server;
-            QVERIFY(server.listen());
+            const std::string wav = makeToneWavBytes(440.0, 20000);
+            OwnedTcpServer server;
+            NT_VERIFY(server.listen());
             int initialRequests = 0;
             int rangeRequests = 0;
-            qint64 continuationStart = -1;
+            std::int64_t continuationStart = -1;
             server.onNewConnection([&] {
                 auto *socket = server.nextPendingConnection();
-                socket->onDisconnected([socket] { socket->deleteLater(); });
                 socket->onReadyRead([&, socket] {
-                    if (!socket->peek(4096).contains("\r\n\r\n")) return;
-                    const QByteArray request = socket->readAll();
-                    const QRegularExpression rangeRe(u"Range: bytes=(\\d+)-"_s,
-                                                     QRegularExpression::CaseInsensitiveOption);
-                    const auto match = rangeRe.match(QString::fromLatin1(request));
-                    if (!match.hasMatch()) {
+                    if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                    const std::string request = socket->readAll();
+                    const auto range = parseRangeHeader(request);
+                    if (!range) {
                         ++initialRequests;
                         socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nETag: \"v1\"\r\n"
                                       "Accept-Ranges: bytes\r\nContent-Length: "
-                                      + QByteArray::number(wav.size()) + "\r\nConnection: keep-alive\r\n\r\n"
-                                      + wav.left(12 * 16000 + 44));
+                                      + std::to_string(wav.size()) + "\r\nConnection: keep-alive\r\n\r\n"
+                                      + wav.substr(0, 12 * 16000 + 44));
                         socket->flush();
                         return;
                     }
                     ++rangeRequests;
-                    continuationStart = match.captured(1).toLongLong();
-                    const QByteArray remainder = wav.mid(continuationStart);
+                    continuationStart = range->first;
+                    const std::string remainder = wav.substr(continuationStart);
                     socket->write("HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\nETag: "
-                                  + QByteArray(mismatch ? "\"other\"" : "\"v1\"")
+                                  + std::string(mismatch ? "\"other\"" : "\"v1\"")
                                   + "\r\nAccept-Ranges: bytes\r\nContent-Range: bytes "
-                                  + QByteArray::number(continuationStart) + "-"
-                                  + QByteArray::number(wav.size() - 1) + "/"
-                                  + QByteArray::number(wav.size()) + "\r\nContent-Length: "
-                                  + QByteArray::number(remainder.size()) + "\r\nConnection: close\r\n\r\n"
+                                  + std::to_string(continuationStart) + "-"
+                                  + std::to_string(wav.size() - 1) + "/"
+                                  + std::to_string(wav.size()) + "\r\nContent-Length: "
+                                  + std::to_string(remainder.size()) + "\r\nConnection: close\r\n\r\n"
                                   + remainder);
                     socket->disconnectFromHost();
                 });
@@ -430,21 +538,21 @@ private slots:
             info.representation.contentLength = wav.size();
             info.representation.etag = "\"v1\"";
             backend.prepareServiceOpening(url, info, false);
-            QTRY_VERIFY_WITH_TIMEOUT(backend.serviceOpeningCacheBytes() > 100000, 3000);
+            NT_TRY_VERIFY_WITH_TIMEOUT(backend.serviceOpeningCacheBytes() > 100000, 3000);
             backend.discardPreparedServiceOpening();
-            muzaiten::test::NativeSignalSpy blocked(backend.serviceSourceOpenBlocked);
+            nt::SignalSpy blocked(backend.serviceSourceOpenBlocked);
             backend.setSourceIdentity(MediaRef{"example.fetcher", "range"}.toUri(), url);
             backend.setServiceStreamInfo(url, info);
             backend.play(url);
-            QTRY_COMPARE_WITH_TIMEOUT(rangeRequests, 1, 3000);
-            QCOMPARE(initialRequests, 1);
-            QVERIFY(continuationStart > 100000 && continuationStart < wav.size());
+            NT_TRY_COMPARE_WITH_TIMEOUT(rangeRequests, 1, 3000);
+            NT_COMPARE(initialRequests, 1);
+            NT_VERIFY(continuationStart > 100000 && continuationStart < wav.size());
             if (mismatch) {
-                QTRY_VERIFY_WITH_TIMEOUT(!blocked.isEmpty(), 3000);
-                QCOMPARE(backend.serviceOpeningCacheBytes(), 0);
+                NT_TRY_VERIFY_WITH_TIMEOUT(!blocked.empty(), 3000);
+                NT_COMPARE(backend.serviceOpeningCacheBytes(), 0);
             } else {
-                QTRY_VERIFY_WITH_TIMEOUT(backend.position() >= 100, 3000);
-                QVERIFY(blocked.isEmpty());
+                NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 100, 3000);
+                NT_VERIFY(blocked.empty());
             }
             backend.stop();
         }
@@ -452,25 +560,24 @@ private slots:
 
     void nextTrackUsesPreparedOpeningWithoutAnotherResolve()
     {
-        const QByteArray wav = makeToneWavBytes(440.0, 20000);
-        NativeTestTcpServer server;
-        QVERIFY(server.listen());
+        const std::string wav = makeToneWavBytes(440.0, 20000);
+        OwnedTcpServer server;
+        NT_VERIFY(server.listen());
         int requests = 0;
         server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            socket->onDisconnected([socket] { socket->deleteLater(); });
             socket->onReadyRead([&, socket] {
-                if (!socket->peek(4096).contains("\r\n\r\n")) return;
-                socket->readAll();
+                if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                (void)socket->readAll();
                 ++requests;
                 socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "
-                              + QByteArray::number(wav.size()) + "\r\nConnection: keep-alive\r\n\r\n"
-                              + wav.left(12 * 16000 + 44));
+                              + std::to_string(wav.size()) + "\r\nConnection: keep-alive\r\n\r\n"
+                              + wav.substr(0, 12 * 16000 + 44));
                 socket->flush();
             });
         });
         TrackedResolver resolver;
-        resolver.currentUrl = QString(u"http://127.0.0.1:"_s + QString::number(server.serverPort()) + u"/stream"_s);
+        resolver.currentUrl = std::string(std::string("http://127.0.0.1:") + std::to_string(server.serverPort()) + std::string("/stream"));
         resolver.representation.mode = StreamRepresentation::Mode::Sequential;
         resolver.bitrateKbps = 128;
         resolver.durationMs = 20000;
@@ -482,57 +589,53 @@ private slots:
         first.path = MediaRef{"example.fetcher", "one"}.toUri();
         next.path = MediaRef{"example.fetcher", "two"}.toUri();
         player.resetQueue({first, next});
-        muzaiten::test::NativeSignalSpy rendered(backend->firstAudioRendered);
+        nt::SignalSpy rendered(backend->firstAudioRendered);
         player.playAt(0);
-        QTRY_VERIFY_WITH_TIMEOUT(!rendered.isEmpty(), 3000);
-        QTRY_COMPARE_WITH_TIMEOUT(resolver.resolutions, 2, 3000);
-        QCOMPARE(resolver.purposes.at(1), ResolvePurpose::PrepareNext);
-        QTRY_VERIFY_WITH_TIMEOUT(backend->preparedServiceOpeningUsable(resolver.currentUrl.toStdString()), 3000);
-        QCOMPARE(requests, 2);
+        NT_TRY_VERIFY_WITH_TIMEOUT(!rendered.empty(), 3000);
+        NT_TRY_COMPARE_WITH_TIMEOUT(resolver.resolutions, 2, 3000);
+        NT_COMPARE(resolver.purposes.at(1), ResolvePurpose::PrepareNext);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend->preparedServiceOpeningUsable(resolver.currentUrl), 3000);
+        NT_COMPARE(requests, 2);
         const int priorRenderCount = rendered.size();
-        QElapsedTimer elapsed;
+        ElapsedTimer elapsed;
         elapsed.start();
         player.next();
-        QTRY_VERIFY_WITH_TIMEOUT(rendered.size() > priorRenderCount, 3000);
-        QCOMPARE(player.queueIndex(), 1);
-        QCOMPARE(resolver.resolutions, 2);
-        QCOMPARE(requests, 2);
-        QVERIFY2(elapsed.elapsed() < 500, "Prepared successor missed the first-audio floor");
+        NT_TRY_VERIFY_WITH_TIMEOUT(rendered.size() > priorRenderCount, 3000);
+        NT_COMPARE(player.queueIndex(), 1);
+        NT_COMPARE(resolver.resolutions, 2);
+        NT_COMPARE(requests, 2);
+        NT_VERIFY2(elapsed.elapsed() < 500, "Prepared successor missed the first-audio floor");
         player.stop();
-        QTRY_COMPARE(resolver.activeReads, 0);
+        NT_TRY_COMPARE(resolver.activeReads, 0);
     }
 
     void bootPrefetchIsConsumedOrReleasedByPlay_data()
     {
-        QTest::addColumn<bool>("sameTrack");
-        QTest::addColumn<bool>("restorePaused");
-        QTest::newRow("play current") << true << false;
-        QTest::newRow("play other") << false << false;
-        QTest::newRow("restore paused") << true << true;
+        nt::addRow("play current", true, false);
+        nt::addRow("play other", false, false);
+        nt::addRow("restore paused", true, true);
     }
 
     void bootPrefetchIsConsumedOrReleasedByPlay()
     {
-        QFETCH(bool, sameTrack);
-        QFETCH(bool, restorePaused);
-        const QByteArray wav = makeToneWavBytes(440.0, 20000);
-        NativeTestTcpServer server;
-        QVERIFY(server.listen());
+        const auto [sameTrack, restorePaused] = nt::fetch<bool, bool>();
+        const std::string wav = makeToneWavBytes(440.0, 20000);
+        OwnedTcpServer server;
+        NT_VERIFY(server.listen());
         int requests = 0;
         server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            socket->onDisconnected([socket] { socket->deleteLater(); });
             socket->onReadyRead([&, socket] {
-                if (!socket->peek(4096).contains("\r\n\r\n")) return;
-                socket->readAll();
+                if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                (void)socket->readAll();
                 ++requests;
                 socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "
-                              + QByteArray::number(wav.size()) + "\r\nConnection: keep-alive\r\n\r\n"
-                              + wav.left(12 * 16000 + 44));
+                              + std::to_string(wav.size()) + "\r\nConnection: keep-alive\r\n\r\n"
+                              + wav.substr(0, 12 * 16000 + 44));
                 socket->flush();
             });
         });
-        const QString url(u"http://127.0.0.1:"_s + QString::number(server.serverPort()) + u"/boot"_s);
+        const std::string url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/boot";
         const auto makeTrack = [](std::string item) {
             Track track;
             track.path = MediaRef{"example.fetcher", std::move(item)}.toUri();
@@ -555,61 +658,60 @@ private slots:
         else player.resetQueue({first, other}, 0);
         player.presentTrack(player.queue().at(0));
         player.armBootPrefetchForRestoredCurrent();
-        QTRY_COMPARE_WITH_TIMEOUT(resolver.resolutions, 1, 3000);
-        QCOMPARE(resolver.purposes.at(0), ResolvePurpose::Prefetch);
-        QTRY_VERIFY_WITH_TIMEOUT(backend->preparedServiceOpeningUsable(url.toStdString()), 3000);
+        NT_TRY_COMPARE_WITH_TIMEOUT(resolver.resolutions, 1, 3000);
+        NT_COMPARE(resolver.purposes.at(0), ResolvePurpose::Prefetch);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend->preparedServiceOpeningUsable(url), 3000);
         const int before = requests;
-        QElapsedTimer elapsed;
+        ElapsedTimer elapsed;
         elapsed.start();
         if (restorePaused) {
             player.restoreServicePaused(0, 3000);
-            QTRY_COMPARE(backend->state(), PlaybackBackend::State::Paused);
-            QTRY_COMPARE(backend->position(), 3000);
-            QCOMPARE(resolver.admissions, 0);
-            QCOMPARE(requests, before);
+            NT_TRY_COMPARE(backend->state(), PlaybackBackend::State::Paused);
+            NT_TRY_COMPARE(backend->position(), 3000);
+            NT_COMPARE(resolver.admissions, 0);
+            NT_COMPARE(requests, before);
             player.play();
             player.play();
-            QCOMPARE(resolver.admissions, 1);
-            QVERIFY(resolver.admission);
-            QCOMPARE(backend->state(), PlaybackBackend::State::Paused);
+            NT_COMPARE(resolver.admissions, 1);
+            NT_VERIFY(resolver.admission);
+            NT_COMPARE(backend->state(), PlaybackBackend::State::Paused);
             player.pause();
             resolver.admission(true, {});
-            QCOMPARE(backend->state(), PlaybackBackend::State::Paused);
+            NT_COMPARE(backend->state(), PlaybackBackend::State::Paused);
             player.play();
-            QTRY_VERIFY_WITH_TIMEOUT(backend->position() > 3100, 3000);
-            QCOMPARE(resolver.admissions, 1);
+            NT_TRY_VERIFY_WITH_TIMEOUT(backend->position() > 3100, 3000);
+            NT_COMPARE(resolver.admissions, 1);
         } else {
             player.playAt(sameTrack ? 0 : 1);
-            QVERIFY2(elapsed.elapsed() < 300, "An idle prefetch delayed an explicit play");
+            NT_VERIFY2(elapsed.elapsed() < 300, "An idle prefetch delayed an explicit play");
         }
         if (sameTrack) {
-            QTRY_VERIFY_WITH_TIMEOUT(backend->position() >= 100, 3000);
-            QCOMPARE(resolver.resolutions, 1);
+            NT_TRY_VERIFY_WITH_TIMEOUT(backend->position() >= 100, 3000);
+            NT_COMPARE(resolver.resolutions, 1);
             // The explicit Pause releases the sink, so its next Play reopens the same lease.
-            QCOMPARE(requests, before + (restorePaused ? 1 : 0));
+            NT_COMPARE(requests, before + (restorePaused ? 1 : 0));
         } else {
-            QTRY_VERIFY_WITH_TIMEOUT(resolver.resolutions >= 2, 3000);
-            QCOMPARE(resolver.purposes.at(1), ResolvePurpose::Play);
-            QVERIFY(resolver.releasedLeases.contains(u"lease-1"_s));
-            QTRY_VERIFY_WITH_TIMEOUT(requests > before, 3000);
+            NT_TRY_VERIFY_WITH_TIMEOUT(resolver.resolutions >= 2, 3000);
+            NT_COMPARE(resolver.purposes.at(1), ResolvePurpose::Play);
+            NT_VERIFY(std::ranges::contains(resolver.releasedLeases, std::string("lease-1")));
+            NT_TRY_VERIFY_WITH_TIMEOUT(requests > before, 3000);
         }
         player.stop();
-        QTRY_COMPARE(resolver.activeReads, 0);
+        NT_TRY_COMPARE(resolver.activeReads, 0);
     }
 
     void rangedBootPrefetchCachesWholeTrackWithinBudget()
     {
-        const QByteArray wav = makeToneWavBytes(440.0, 40000);
-        NativeTestTcpServer server;
-        QVERIFY(server.listen());
+        const std::string wav = makeToneWavBytes(440.0, 40000);
+        OwnedTcpServer server;
+        NT_VERIFY(server.listen());
         server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            socket->onDisconnected([socket] { socket->deleteLater(); });
             socket->onReadyRead([&, socket] {
-                if (!socket->peek(4096).contains("\r\n\r\n")) return;
-                socket->readAll();
+                if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                (void)socket->readAll();
                 socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nETag: \"boot\"\r\n"
-                              "Content-Length: " + QByteArray::number(wav.size())
+                              "Content-Length: " + std::to_string(wav.size())
                               + "\r\nConnection: close\r\n\r\n" + wav);
                 socket->disconnectFromHost();
             });
@@ -627,32 +729,31 @@ private slots:
         info.representation.contentLength = wav.size();
         info.representation.etag = "\"boot\"";
         backend.prepareServiceOpening(url, info, true);
-        QTRY_COMPARE_WITH_TIMEOUT(backend.serviceOpeningCacheBytes(), qint64(wav.size()), 3000);
-        QCOMPARE(backend.serviceOpeningCacheBudgetBytes(), 32LL * 1024 * 1024);
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.serviceOpeningCacheBytes(), std::int64_t(wav.size()), 3000);
+        NT_COMPARE(backend.serviceOpeningCacheBudgetBytes(), 32LL * 1024 * 1024);
         backend.discardPreparedServiceOpening();
     }
 
     void closedBootSequentialReaderReResolves()
     {
-        const QByteArray wav = makeToneWavBytes(440.0, 20000);
-        NativeTestTcpServer server;
-        QVERIFY(server.listen());
+        const std::string wav = makeToneWavBytes(440.0, 20000);
+        OwnedTcpServer server;
+        NT_VERIFY(server.listen());
         int requests = 0;
         server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            socket->onDisconnected([socket] { socket->deleteLater(); });
             socket->onReadyRead([&, socket] {
-                if (!socket->peek(4096).contains("\r\n\r\n")) return;
-                socket->readAll();
+                if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                (void)socket->readAll();
                 ++requests;
                 socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "
-                              + QByteArray::number(wav.size()) + "\r\nConnection: keep-alive\r\n\r\n"
-                              + wav.left(12 * 16000 + 44));
+                              + std::to_string(wav.size()) + "\r\nConnection: keep-alive\r\n\r\n"
+                              + wav.substr(0, 12 * 16000 + 44));
                 socket->flush();
             });
         });
         TrackedResolver resolver;
-        resolver.currentUrl = QString(u"http://127.0.0.1:"_s + QString::number(server.serverPort()) + u"/seq"_s);
+        resolver.currentUrl = std::string(std::string("http://127.0.0.1:") + std::to_string(server.serverPort()) + std::string("/seq"));
         resolver.allowBootRoute = true;
         resolver.bitrateKbps = 128;
         resolver.durationMs = 20000;
@@ -665,63 +766,60 @@ private slots:
         player.resetQueue({track}, 0);
         player.presentTrack(player.queue().at(0));
         player.armBootPrefetchForRestoredCurrent();
-        QTRY_VERIFY_WITH_TIMEOUT(backend->preparedServiceOpeningUsable(resolver.currentUrl.toStdString()), 3000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend->preparedServiceOpeningUsable(resolver.currentUrl), 3000);
         backend->discardPreparedServiceOpening();
-        QVERIFY(!backend->preparedServiceOpeningUsable(resolver.currentUrl.toStdString()));
+        NT_VERIFY(!backend->preparedServiceOpeningUsable(resolver.currentUrl));
         player.playAt(0);
-        QTRY_COMPARE_WITH_TIMEOUT(resolver.resolutions, 2, 3000);
-        QCOMPARE(resolver.purposes, (QVector<ResolvePurpose>{ResolvePurpose::Prefetch, ResolvePurpose::Play}));
-        QTRY_VERIFY_WITH_TIMEOUT(requests >= 2, 3000);
+        NT_TRY_COMPARE_WITH_TIMEOUT(resolver.resolutions, 2, 3000);
+        NT_COMPARE(resolver.purposes, (std::vector<ResolvePurpose>{ResolvePurpose::Prefetch, ResolvePurpose::Play}));
+        NT_TRY_VERIFY_WITH_TIMEOUT(requests >= 2, 3000);
         player.stop();
-        QTRY_COMPARE(resolver.activeReads, 0);
+        NT_TRY_COMPARE(resolver.activeReads, 0);
     }
 
     void cachedRangedMismatchReResolvesFreshStream()
     {
-        const QByteArray wav = makeToneWavBytes(440.0, 20000);
-        NativeTestTcpServer server;
-        QVERIFY(server.listen());
+        const std::string wav = makeToneWavBytes(440.0, 20000);
+        OwnedTcpServer server;
+        NT_VERIFY(server.listen());
         int oldInitial = 0, oldRanges = 0, freshInitial = 0;
         server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            socket->onDisconnected([socket] { socket->deleteLater(); });
             socket->onReadyRead([&, socket] {
-                if (!socket->peek(4096).contains("\r\n\r\n")) return;
-                const QByteArray request = socket->readAll();
-                const bool fresh = request.contains("GET /fresh ");
-                const QRegularExpression rangeRe(u"Range: bytes=(\\d+)-"_s,
-                                                 QRegularExpression::CaseInsensitiveOption);
-                const auto match = rangeRe.match(QString::fromLatin1(request));
+                if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                const std::string request = socket->readAll();
+                const bool fresh = request.find("GET /fresh ") != std::string::npos;
+                const auto range = parseRangeHeader(request);
                 if (fresh) {
                     ++freshInitial;
                     socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nETag: \"v2\"\r\n"
-                                  "Content-Length: " + QByteArray::number(wav.size())
+                                  "Content-Length: " + std::to_string(wav.size())
                                   + "\r\nConnection: close\r\n\r\n" + wav);
                     socket->disconnectFromHost();
-                } else if (match.hasMatch()) {
+                } else if (range) {
                     ++oldRanges;
-                    const qint64 start = match.captured(1).toLongLong();
+                    const std::int64_t start = range->first;
                     socket->write("HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\n"
-                                  "ETag: \"v2\"\r\nContent-Range: bytes " + QByteArray::number(start)
-                                  + "-" + QByteArray::number(wav.size() - 1) + "/"
-                                  + QByteArray::number(wav.size()) + "\r\nContent-Length: "
-                                  + QByteArray::number(wav.size() - start) + "\r\nConnection: close\r\n\r\n"
-                                  + wav.mid(start));
+                                  "ETag: \"v2\"\r\nContent-Range: bytes " + std::to_string(start)
+                                  + "-" + std::to_string(wav.size() - 1) + "/"
+                                  + std::to_string(wav.size()) + "\r\nContent-Length: "
+                                  + std::to_string(wav.size() - start) + "\r\nConnection: close\r\n\r\n"
+                                  + wav.substr(start));
                     socket->disconnectFromHost();
                 } else {
                     ++oldInitial;
                     socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nETag: \"v1\"\r\n"
-                                  "Content-Length: " + QByteArray::number(wav.size())
+                                  "Content-Length: " + std::to_string(wav.size())
                                   + "\r\nConnection: keep-alive\r\n\r\n"
-                                  + wav.left(12 * 16000 + 44));
+                                  + wav.substr(0, 12 * 16000 + 44));
                     socket->flush();
                 }
             });
         });
         TrackedResolver resolver;
-        const QString origin = u"http://127.0.0.1:"_s + QString::number(server.serverPort());
-        resolver.currentUrl = QString(origin + u"/old"_s);
-        resolver.revalidateUrl = QString(origin + u"/fresh"_s);
+        const std::string origin = std::string("http://127.0.0.1:") + std::to_string(server.serverPort());
+        resolver.currentUrl = std::string(origin + std::string("/old"));
+        resolver.revalidateUrl = std::string(origin + std::string("/fresh"));
         resolver.allowBootRoute = true;
         resolver.bitrateKbps = 128;
         resolver.durationMs = 20000;
@@ -739,27 +837,27 @@ private slots:
         player.resetQueue({track}, 0);
         player.presentTrack(player.queue().at(0));
         player.armBootPrefetchForRestoredCurrent();
-        QTRY_VERIFY_WITH_TIMEOUT(backend->serviceOpeningCacheBytes() > 100000, 3000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend->serviceOpeningCacheBytes() > 100000, 3000);
         backend->discardPreparedServiceOpening();
         player.playAt(0);
-        QTRY_VERIFY_WITH_TIMEOUT(oldRanges >= 1, 3000);
-        QTRY_VERIFY_WITH_TIMEOUT(resolver.resolutions >= 3, 4000);
-        QTRY_VERIFY_WITH_TIMEOUT(freshInitial >= 1, 4000);
-        QCOMPARE(oldInitial, 1);
-        QCOMPARE(resolver.purposes.at(2), ResolvePurpose::Revalidate);
-        QCOMPARE(player.activeSource().representation.etag, std::string("\"v2\""));
+        NT_TRY_VERIFY_WITH_TIMEOUT(oldRanges >= 1, 3000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(resolver.resolutions >= 3, 4000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(freshInitial >= 1, 4000);
+        NT_COMPARE(oldInitial, 1);
+        NT_COMPARE(resolver.purposes.at(2), ResolvePurpose::Revalidate);
+        NT_COMPARE(player.activeSource().representation.etag, std::string("\"v2\""));
         player.stop();
-        QTRY_COMPARE(resolver.activeReads, 0);
+        NT_TRY_COMPARE(resolver.activeReads, 0);
     }
 
     void initTestCase()
     {
-        qputenv("MUZAITEN_DEMO_SILENT_AUDIO", "1");
+        ::setenv("MUZAITEN_DEMO_SILENT_AUDIO", "1", 1);
     }
 
     void cleanupTestCase()
     {
-        qunsetenv("MUZAITEN_DEMO_SILENT_AUDIO");
+        ::unsetenv("MUZAITEN_DEMO_SILENT_AUDIO");
     }
 
     void watermarksTimeBasedAndCapacityBounded()
@@ -771,125 +869,127 @@ private slots:
         StreamWatermarks lossless;
         lossless.setHandleHint(1411, 0, 0, 0, "flac", 0, 0);
 
-        QCOMPARE(lossy.bytesPerSecond(), 16000.0);
-        QCOMPARE(lossless.bytesPerSecond(), 176375.0);
-        QCOMPARE(lossy.lowWatermarkSec(), lossless.lowWatermarkSec());
-        QCOMPARE(lossy.highWatermarkSec(), lossless.highWatermarkSec());
+        NT_COMPARE(lossy.bytesPerSecond(), 16000.0);
+        NT_COMPARE(lossless.bytesPerSecond(), 176375.0);
+        NT_COMPARE(lossy.lowWatermarkSec(), lossless.lowWatermarkSec());
+        NT_COMPARE(lossy.highWatermarkSec(), lossless.highWatermarkSec());
 
         // 80 KB is 5.0 s at 128 kbps (above low watermark), but only 0.45 s at 1411 kbps (below low watermark).
-        QVERIFY(lossy.crossedLowWatermark(80000, false));
-        QVERIFY(!lossless.crossedLowWatermark(80000, false));
+        NT_VERIFY(lossy.crossedLowWatermark(80000, false));
+        NT_VERIFY(!lossless.crossedLowWatermark(80000, false));
 
         // Decoder progress refines bitrate when handle omits bitrate hints.
         StreamWatermarks unknown;
         unknown.observeDecoderProgress(0, 0);
         unknown.observeDecoderProgress(40000, 1000);
-        QVERIFY(std::abs(unknown.bytesPerSecond() - 40000.0) < 100.0);
+        NT_VERIFY(std::abs(unknown.bytesPerSecond() - 40000.0) < 100.0);
 
         // WAV header parsing derives exact container byte rate.
-        const QByteArray wav = makeToneWavBytes(440.0, 2000, 16000, 2, 16); // 64000 bytes/s
+        const std::string wav = makeToneWavBytes(440.0, 2000, 16000, 2, 16); // 64000 bytes/s
         StreamWatermarks wavWm;
-        wavWm.observeWavHeader(wav.left(64));
-        QCOMPARE(wavWm.bytesPerSecond(), 64000.0);
+        wavWm.observeWavHeader(wav.substr(0, 64));
+        NT_COMPARE(wavWm.bytesPerSecond(), 64000.0);
 
         // Jitter and slow drip widen watermarks upward; underrun boosts further.
         const double baseLow = lossy.lowWatermarkSec();
         const double baseHigh = lossy.highWatermarkSec();
         lossy.noteReadResumed(0);
-        qint64 t = 0;
+        std::int64_t t = 0;
         for (int i = 0; i < 12; ++i) {
             t += (i % 2 == 0) ? 40 : 420; // strong jittery drip
             lossy.noteNetworkChunk(2048, t);
         }
-        QVERIFY(lossy.jitterSec() > 0.05);
-        QVERIFY(lossy.lowWatermarkSec() > baseLow);
-        QVERIFY(lossy.highWatermarkSec() > baseHigh);
+        NT_VERIFY(lossy.jitterSec() > 0.05);
+        NT_VERIFY(lossy.lowWatermarkSec() > baseLow);
+        NT_VERIFY(lossy.highWatermarkSec() > baseHigh);
 
         const double beforeUnderrunHigh = lossy.highWatermarkSec();
         lossy.noteUnderrun(t + 50);
-        QVERIFY(lossy.highWatermarkSec() > beforeUnderrunHigh);
+        NT_VERIFY(lossy.highWatermarkSec() > beforeUnderrunHigh);
 
         // Tight capacity budget clamps watermarks so the buffer never deadlocks.
         StreamWatermarks::Config tightCfg;
         tightCfg.capacityBytes = 256 * 1024; // 256 KiB (~1.45 s at 1411 kbps)
         StreamWatermarks tight(tightCfg);
         tight.setHandleHint(1411, 0, 0, 0, "flac", 0, 0);
-        QVERIFY(tight.highWatermarkSec() < tight.capacitySeconds());
-        QVERIFY(tight.lowWatermarkSec() < tight.highWatermarkSec());
+        NT_VERIFY(tight.highWatermarkSec() < tight.capacitySeconds());
+        NT_VERIFY(tight.lowWatermarkSec() < tight.highWatermarkSec());
 
         // StreamByteBuffer strictly respects capacity, dynamic growth, eviction, and opening snapshot.
         StreamByteBuffer buf(32 * 1024);
-        QCOMPARE(buf.storedBytes(), 0);
+        NT_COMPARE(buf.storedBytes(), 0);
         const std::string a(16 * 1024, 'A');
         const std::string b(16 * 1024, 'B');
         const std::string c(16 * 1024, 'C');
-        QCOMPARE(buf.append(a), static_cast<std::int64_t>(a.size()));
-        QCOMPARE(buf.append(b), static_cast<std::int64_t>(b.size()));
+        NT_COMPARE(buf.append(a), static_cast<std::int64_t>(a.size()));
+        NT_COMPARE(buf.append(b), static_cast<std::int64_t>(b.size()));
         // Unread bytes cannot be evicted; append returns 0 at capacity.
-        QCOMPARE(buf.append(c), 0);
-        QCOMPARE(buf.storedBytes(), 32 * 1024);
-        QCOMPARE(buf.snapshotOpening(8), std::string(8, 'A'));
+        NT_COMPARE(buf.append(c), 0);
+        NT_COMPARE(buf.storedBytes(), 32 * 1024);
+        NT_COMPARE(buf.snapshotOpening(8), std::string(8, 'A'));
         // Consume 'a', making it evictable behind readOffset.
         std::int64_t off = -1;
-        QCOMPARE(buf.read(16 * 1024, &off), a);
-        QCOMPARE(off, 0);
+        NT_COMPARE(buf.read(16 * 1024, &off), a);
+        NT_COMPARE(off, 0);
         // Seeking back to 0 still works while 'a' is retained.
-        QVERIFY(buf.seekWithinBuffer(0));
-        QCOMPARE(buf.read(16 * 1024, &off), a);
+        NT_VERIFY(buf.seekWithinBuffer(0));
+        NT_COMPARE(buf.read(16 * 1024, &off), a);
         // Now appending 'c' evicts 'a' behind readOffset while keeping 'b' intact.
-        QCOMPARE(buf.append(c), static_cast<std::int64_t>(c.size()));
-        QCOMPARE(buf.storedBytes(), 32 * 1024);
-        QCOMPARE(buf.windowStart(), 16 * 1024);
-        QVERIFY(!buf.canSeekWithinBuffer(0));
-        QCOMPARE(buf.read(16 * 1024, &off), b);
-        QCOMPARE(off, 16 * 1024);
-        QCOMPARE(buf.read(16 * 1024, &off), c);
-        QCOMPARE(off, 32 * 1024);
+        NT_COMPARE(buf.append(c), static_cast<std::int64_t>(c.size()));
+        NT_COMPARE(buf.storedBytes(), 32 * 1024);
+        NT_COMPARE(buf.windowStart(), 16 * 1024);
+        NT_VERIFY(!buf.canSeekWithinBuffer(0));
+        NT_COMPARE(buf.read(16 * 1024, &off), b);
+        NT_COMPARE(off, 16 * 1024);
+        NT_COMPARE(buf.read(16 * 1024, &off), c);
+        NT_COMPARE(off, 32 * 1024);
     }
 
     void watermarkBehaviorUnderDrip()
     {
         // 15 s of 8 kHz 16-bit mono WAV = 16000 bytes/s (~240 KB total).
-        const QByteArray wav = makeToneWavBytes(440.0, 15000);
-        NativeTestTcpServer server;
-        QVERIFY(server.listen());
+        const std::string wav = makeToneWavBytes(440.0, 15000);
+        OwnedTcpServer server;
+        NT_VERIFY(server.listen());
 
         server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            socket->onDisconnected([socket] { socket->deleteLater(); });
             socket->onReadyRead([&, socket] {
-                if (!socket->peek(4096).contains("\r\n\r\n")) return;
-                socket->readAll();
+                if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                (void)socket->readAll();
                 socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "
-                              + QByteArray::number(wav.size()) + "\r\nConnection: close\r\n\r\n");
+                              + std::to_string(wav.size()) + "\r\nConnection: close\r\n\r\n");
                 // Deliver immediately enough for preroll (4 KiB), then drip with jittery gaps.
-                socket->write(wav.left(4096));
+                socket->write(wav.substr(0, 4096));
                 socket->flush();
-                auto offset = std::make_shared<qsizetype>(4096);
+                auto offset = std::make_shared<std::size_t>(4096);
                 auto step = std::make_shared<int>(0);
-                auto *timer = new QTimer(socket);
-                timer->setSingleShot(true);
-                connect(timer, &QTimer::timeout, socket, [socket, wav, offset, step, timer]() {
+                auto tok = server.aliveToken();
+                auto tick = std::make_shared<std::function<void()>>();
+                *tick = [socket, wav, offset, step, tok, tick]() {
+                    if (!tok.alive()) return;
                     if (!socket->isConnected() || *offset >= wav.size()) {
                         socket->disconnectFromHost();
                         return;
                     }
-                    const qsizetype chunk = std::min<qsizetype>(8192, wav.size() - *offset);
-                    socket->write(wav.mid(*offset, chunk));
+                    const std::size_t chunk = std::min<std::size_t>(8192, wav.size() - *offset);
+                    socket->write(wav.substr(*offset, chunk));
                     socket->flush();
                     *offset += chunk;
                     ++(*step);
                     // Alternating short/long intervals create measurable delivery jitter while staying above realtime.
                     const int delayMs = (*step % 2 == 0) ? 15 : 140;
-                    timer->start(delayMs);
-                });
-                timer->start(40);
+                    muzaiten::native::EventLoop::requireCurrent().scheduleAfter(
+                        std::chrono::milliseconds(delayMs), [tick] { (*tick)(); });
+                };
+                muzaiten::native::EventLoop::requireCurrent().scheduleAfter(
+                    std::chrono::milliseconds(40), [tick] { (*tick)(); });
             });
         });
 
         const bool previousCollecting = PlaybackTiming::collecting;
         PlaybackTiming::collecting = true;
-        const auto restoreCollecting = qScopeGuard([previousCollecting] {
+        const auto restoreCollecting = nt::makeScopeGuard([previousCollecting] {
             PlaybackTiming::collecting = previousCollecting;
         });
 
@@ -904,30 +1004,30 @@ private slots:
         backend.setTimingAttempt(attempt);
         backend.setSourceIdentity(MediaRef{"example.drip", "song"}.toUri(), url);
 
-        QElapsedTimer startTimer;
+        ElapsedTimer startTimer;
         startTimer.start();
         backend.play(url);
 
         // Playback starts as soon as preroll is possible — well before high watermark (~7.2 s) fills.
-        QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
         const auto statsAtStart = backend.activeHostStreamStats();
-        QVERIFY(statsAtStart.has_value());
-        QVERIFY(statsAtStart->bufferedSeconds < statsAtStart->highWatermarkSec);
-        QVERIFY(statsAtStart->storedBytes <= 128 * 1024);
+        NT_VERIFY(statsAtStart.has_value());
+        NT_VERIFY(statsAtStart->bufferedSeconds < statsAtStart->highWatermarkSec);
+        NT_VERIFY(statsAtStart->storedBytes <= 128 * 1024);
 
         // Observe jitter adaptation and low-watermark crossing while drip continues.
-        QTRY_VERIFY_WITH_TIMEOUT(hasTimingStage(attempt, u"fetcher-low-watermark", true), 5000);
-        QTRY_VERIFY_WITH_TIMEOUT([&]() {
+        NT_TRY_VERIFY_WITH_TIMEOUT(hasTimingStage(attempt, "fetcher-low-watermark", true), 5000);
+        NT_TRY_VERIFY_WITH_TIMEOUT([&]() {
             const auto st = backend.activeHostStreamStats();
             return st.has_value() && st->jitterSec > 0.01 && st->storedBytes <= 128 * 1024;
         }(), 5000);
 
         const auto midStats = backend.activeHostStreamStats();
-        QVERIFY(midStats.has_value());
-        QVERIFY(std::abs(midStats->bytesPerSecond - 16000.0) < 10.0);
-        QVERIFY(midStats->storedBytes <= 128 * 1024);
-        QVERIFY(midStats->highWatermarkSec < (128.0 * 1024.0 / 16000.0));
-        QVERIFY(hasTimingStage(attempt, u"first-audio-rendered", true));
+        NT_VERIFY(midStats.has_value());
+        NT_VERIFY(std::abs(midStats->bytesPerSecond - 16000.0) < 10.0);
+        NT_VERIFY(midStats->storedBytes <= 128 * 1024);
+        NT_VERIFY(midStats->highWatermarkSec < (128.0 * 1024.0 / 16000.0));
+        NT_VERIFY(hasTimingStage(attempt, "first-audio-rendered", true));
 
         backend.stop();
     }
@@ -936,30 +1036,32 @@ private slots:
     {
         // 20 s WAV (320 KB). Server sends 8.5 seconds (136 KB) immediately — well
         // above low watermark (3.5 s) and below high watermark (10 s) — then holds!
-        const QByteArray wav = makeToneWavBytes(520.0, 20000);
-        NativeTestTcpServer server;
-        QVERIFY(server.listen());
-        QPointer<NativeTestSocket> heldSocket;
+        const std::string wav = makeToneWavBytes(520.0, 20000);
+        OwnedTcpServer server;
+        NT_VERIFY(server.listen());
+        nt::TestSocket * heldSocket;
 
         server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
             heldSocket = socket;
-            socket->onDisconnected([socket] { socket->deleteLater(); });
             socket->onReadyRead([&, socket] {
-                if (!socket->peek(4096).contains("\r\n\r\n")) return;
-                socket->readAll();
+                if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                (void)socket->readAll();
                 socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "
-                              + QByteArray::number(wav.size()) + "\r\nConnection: close\r\n\r\n"
-                              + wav.left(64044));
+                              + std::to_string(wav.size()) + "\r\nConnection: close\r\n\r\n"
+                              + wav.substr(0, 64044));
                 socket->flush();
-                QTimer::singleShot(70, socket, [socket, &wav] { socket->write(wav.mid(64044, 32000)); });
-                QTimer::singleShot(150, socket, [socket, &wav] { socket->write(wav.mid(96044, 40000)); });
+                const auto tok = server.aliveToken();
+                muzaiten::native::EventLoop::requireCurrent().scheduleAfter(std::chrono::milliseconds(70),
+                    [socket, tok, &wav] { if (tok.alive()) socket->write(wav.substr(64044, 32000)); });
+                muzaiten::native::EventLoop::requireCurrent().scheduleAfter(std::chrono::milliseconds(150),
+                    [socket, tok, &wav] { if (tok.alive()) socket->write(wav.substr(96044, 40000)); });
             });
         });
 
         const bool previousCollecting = PlaybackTiming::collecting;
         PlaybackTiming::collecting = true;
-        const auto restoreCollecting = qScopeGuard([previousCollecting] {
+        const auto restoreCollecting = nt::makeScopeGuard([previousCollecting] {
             PlaybackTiming::collecting = previousCollecting;
         });
 
@@ -968,8 +1070,8 @@ private slots:
         backend.setContinuationStallTimeoutMs(450);
         backend.setServiceSourceCheck([](const std::string &) { return true; });
 
-        muzaiten::test::NativeSignalSpy continuationStalled(backend.serviceContinuationStalled);
-        muzaiten::test::NativeSignalSpy deliveryStalled(backend.serviceDeliveryStalled);
+        nt::SignalSpy continuationStalled(backend.serviceContinuationStalled);
+        nt::SignalSpy deliveryStalled(backend.serviceDeliveryStalled);
 
         const std::string url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/held";
         const auto attempt = PlaybackTiming::request();
@@ -978,26 +1080,26 @@ private slots:
         backend.play(url);
 
         // Continuation stall must surface quickly WHILE the buffer is still full and audio is still playing!
-        QTRY_COMPARE_WITH_TIMEOUT(continuationStalled.size(), 1, 3000);
-        QCOMPARE(deliveryStalled.size(), 0);
-        QCOMPARE(backend.state(), PlaybackBackend::State::Playing);
-        QVERIFY(hasTimingStage(attempt, u"fetcher-continuation-stalled", false));
+        NT_TRY_COMPARE_WITH_TIMEOUT(continuationStalled.size(), 1, 3000);
+        NT_COMPARE(deliveryStalled.size(), 0);
+        NT_COMPARE(backend.state(), PlaybackBackend::State::Playing);
+        NT_VERIFY(hasTimingStage(attempt, "fetcher-continuation-stalled", false));
 
         const auto st = backend.activeHostStreamStats();
-        QVERIFY(st.has_value());
-        QCOMPARE(st->continuationState, StreamContinuationState::Stalled);
+        NT_VERIFY(st.has_value());
+        NT_COMPARE(st->continuationState, StreamContinuationState::Stalled);
         // Still multiple seconds buffered ahead when the dead continuation surfaced!
-        QVERIFY(st->bufferedSeconds >= 2.0);
-        QVERIFY(backend.position() < 3000);
+        NT_VERIFY(st->bufferedSeconds >= 2.0);
+        NT_VERIFY(backend.position() < 3000);
 
         // Unblocking the gateway recovers the stream without interrupting playback.
         // Because 11.5 s remain, the fetcher either resumes into high-watermark pause or completes.
-        QVERIFY(heldSocket != nullptr);
-        heldSocket->write(wav.mid(136044));
+        NT_VERIFY(heldSocket != nullptr);
+        heldSocket->write(wav.substr(136044));
         heldSocket->flush();
         heldSocket->disconnectFromHost();
 
-        QTRY_VERIFY_WITH_TIMEOUT([&]() {
+        NT_TRY_VERIFY_WITH_TIMEOUT([&]() {
             const auto after = backend.activeHostStreamStats();
             return after.has_value()
                 && after->totalBytesReceived > 136044
@@ -1005,42 +1107,39 @@ private slots:
                     || after->continuationState == StreamContinuationState::PausedAtHighWatermark
                     || after->continuationState == StreamContinuationState::Completed);
         }(), 3000);
-        QCOMPARE(deliveryStalled.size(), 0);
+        NT_COMPARE(deliveryStalled.size(), 0);
         backend.stop();
     }
 
     void rangedJoinAndValidatorMismatchRefused()
     {
-        const QByteArray payload = makeToneWavBytes(660.0, 4000); // 64044 bytes
-        const qint64 splitOffset = 16044;
+        const std::string payload = makeToneWavBytes(660.0, 4000); // 64044 bytes
+        const std::int64_t splitOffset = 16044;
 
         // A. Byte-exact ranged join with strong ETag after initial connection drops mid-body.
         {
-            NativeTestTcpServer server;
-            QVERIFY(server.listen());
+            OwnedTcpServer server;
+            NT_VERIFY(server.listen());
             int rangeRequests = 0;
             server.onNewConnection([&] {
                 auto *socket = server.nextPendingConnection();
-                socket->onDisconnected([socket] { socket->deleteLater(); });
                 socket->onReadyRead([&, socket] {
-                    if (!socket->peek(4096).contains("\r\n\r\n")) return;
-                    const QString req = QString::fromLatin1(socket->readAll());
-                    static const QRegularExpression re(QStringLiteral("^Range: bytes=(\\d+)-"),
-                        QRegularExpression::CaseInsensitiveOption | QRegularExpression::MultilineOption);
-                    const auto m = re.match(req);
-                    if (m.hasMatch()) {
+                    if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                    const std::string req = socket->readAll();
+                    const auto range = parseRangeHeader(req);
+                    if (range) {
                         ++rangeRequests;
-                        const qint64 start = m.captured(1).toLongLong();
-                        const QByteArray tail = payload.mid(static_cast<qsizetype>(start));
+                        const std::int64_t start = range->first;
+                        const std::string tail = payload.substr(static_cast<std::size_t>(start));
                         socket->write("HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\n"
                                       "ETag: \"exact-v1\"\r\nContent-Range: bytes "
-                                      + QByteArray::number(start) + "-" + QByteArray::number(payload.size() - 1)
-                                      + "/" + QByteArray::number(payload.size()) + "\r\nContent-Length: "
-                                      + QByteArray::number(tail.size()) + "\r\nConnection: close\r\n\r\n" + tail);
+                                      + std::to_string(start) + "-" + std::to_string(payload.size() - 1)
+                                      + "/" + std::to_string(payload.size()) + "\r\nContent-Length: "
+                                      + std::to_string(tail.size()) + "\r\nConnection: close\r\n\r\n" + tail);
                     } else {
                         socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nETag: \"exact-v1\"\r\n"
-                                      "Content-Length: " + QByteArray::number(payload.size())
-                                      + "\r\nConnection: close\r\n\r\n" + payload.left(splitOffset));
+                                      "Content-Length: " + std::to_string(payload.size())
+                                      + "\r\nConnection: close\r\n\r\n" + payload.substr(0, splitOffset));
                     }
                     socket->disconnectFromHost();
                 });
@@ -1055,45 +1154,42 @@ private slots:
             req.representation.etag = "\"exact-v1\"";
             auto session = fetcher.open(std::move(req));
 
-            QTRY_VERIFY_WITH_TIMEOUT(session->stats().eof, 3000);
-            QVERIFY(rangeRequests >= 1);
-            QByteArray joined;
+            NT_TRY_VERIFY_WITH_TIMEOUT(session->stats().eof, 3000);
+            NT_VERIFY(rangeRequests >= 1);
+            std::string joined;
             while (true) {
                 const std::string part = session->readBytes(16384);
                 if (part.empty()) break;
-                joined.append(part.data(), static_cast<qsizetype>(part.size()));
+                joined.append(part);
             }
-            QCOMPARE(joined, payload);
+            NT_COMPARE(joined, payload);
         }
 
         // B. Byte-exact ranged join with X-Muzaiten-Representation-Id.
         {
-            NativeTestTcpServer server;
-            QVERIFY(server.listen());
+            OwnedTcpServer server;
+            NT_VERIFY(server.listen());
             int rangeRequests = 0;
             server.onNewConnection([&] {
                 auto *socket = server.nextPendingConnection();
-                socket->onDisconnected([socket] { socket->deleteLater(); });
                 socket->onReadyRead([&, socket] {
-                    if (!socket->peek(4096).contains("\r\n\r\n")) return;
-                    const QString req = QString::fromLatin1(socket->readAll());
-                    static const QRegularExpression re(QStringLiteral("^Range: bytes=(\\d+)-"),
-                        QRegularExpression::CaseInsensitiveOption | QRegularExpression::MultilineOption);
-                    const auto m = re.match(req);
-                    if (m.hasMatch()) {
+                    if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                    const std::string req = socket->readAll();
+                    const auto range = parseRangeHeader(req);
+                    if (range) {
                         ++rangeRequests;
-                        const qint64 start = m.captured(1).toLongLong();
-                        const QByteArray tail = payload.mid(static_cast<qsizetype>(start));
+                        const std::int64_t start = range->first;
+                        const std::string tail = payload.substr(static_cast<std::size_t>(start));
                         socket->write("HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\n"
                                       "X-Muzaiten-Representation-Id: rep_abc.123\r\nContent-Range: bytes "
-                                      + QByteArray::number(start) + "-" + QByteArray::number(payload.size() - 1)
-                                      + "/" + QByteArray::number(payload.size()) + "\r\nContent-Length: "
-                                      + QByteArray::number(tail.size()) + "\r\nConnection: close\r\n\r\n" + tail);
+                                      + std::to_string(start) + "-" + std::to_string(payload.size() - 1)
+                                      + "/" + std::to_string(payload.size()) + "\r\nContent-Length: "
+                                      + std::to_string(tail.size()) + "\r\nConnection: close\r\n\r\n" + tail);
                     } else {
                         socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\n"
                                       "X-Muzaiten-Representation-Id: rep_abc.123\r\nContent-Length: "
-                                      + QByteArray::number(payload.size()) + "\r\nConnection: close\r\n\r\n"
-                                      + payload.left(splitOffset));
+                                      + std::to_string(payload.size()) + "\r\nConnection: close\r\n\r\n"
+                                      + payload.substr(0, splitOffset));
                     }
                     socket->disconnectFromHost();
                 });
@@ -1108,43 +1204,42 @@ private slots:
             req.representation.identity = "rep_abc.123";
             auto session = fetcher.open(std::move(req));
 
-            QTRY_VERIFY_WITH_TIMEOUT(session->stats().eof, 3000);
-            QVERIFY(rangeRequests >= 1);
-            QByteArray joined;
+            NT_TRY_VERIFY_WITH_TIMEOUT(session->stats().eof, 3000);
+            NT_VERIFY(rangeRequests >= 1);
+            std::string joined;
             while (true) {
                 const std::string part = session->readBytes(16384);
                 if (part.empty()) break;
-                joined.append(part.data(), static_cast<qsizetype>(part.size()));
+                joined.append(part);
             }
-            QCOMPARE(joined, payload);
+            NT_COMPARE(joined, payload);
         }
 
         // C. Validator mismatch (changed ETag, wrong total, wrong status 200) refuses join with 0 mismatched bytes appended.
-        for (const QByteArray &badContinuationHeaders : {
-                 QByteArray("HTTP/1.1 206 Partial Content\r\nETag: \"changed-v2\"\r\nContent-Range: bytes "
-                            + QByteArray::number(splitOffset) + "-" + QByteArray::number(payload.size() - 1)
-                            + "/" + QByteArray::number(payload.size())),
-                 QByteArray("HTTP/1.1 206 Partial Content\r\nETag: \"exact-v1\"\r\nContent-Range: bytes "
-                            + QByteArray::number(splitOffset) + "-" + QByteArray::number(payload.size() - 1)
-                            + "/" + QByteArray::number(payload.size() + 10)),
-                 QByteArray("HTTP/1.1 200 OK\r\nETag: \"exact-v1\""),
+        for (const std::string &badContinuationHeaders : {
+                 std::string("HTTP/1.1 206 Partial Content\r\nETag: \"changed-v2\"\r\nContent-Range: bytes "
+                            + std::to_string(splitOffset) + "-" + std::to_string(payload.size() - 1)
+                            + "/" + std::to_string(payload.size())),
+                 std::string("HTTP/1.1 206 Partial Content\r\nETag: \"exact-v1\"\r\nContent-Range: bytes "
+                            + std::to_string(splitOffset) + "-" + std::to_string(payload.size() - 1)
+                            + "/" + std::to_string(payload.size() + 10)),
+                 std::string("HTTP/1.1 200 OK\r\nETag: \"exact-v1\""),
              }) {
-            NativeTestTcpServer server;
-            QVERIFY(server.listen());
+            OwnedTcpServer server;
+            NT_VERIFY(server.listen());
             server.onNewConnection([&] {
                 auto *socket = server.nextPendingConnection();
-                socket->onDisconnected([socket] { socket->deleteLater(); });
                 socket->onReadyRead([&, socket] {
-                    if (!socket->peek(4096).contains("\r\n\r\n")) return;
-                    const QByteArray req = socket->readAll();
-                    if (req.toLower().contains("\nrange:")) {
-                        const QByteArray badBody(payload.size() - splitOffset, 'Z');
+                    if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                    const std::string req = socket->readAll();
+                    if (toLowerAscii(req).find("\nrange:") != std::string::npos) {
+                        const std::string badBody(payload.size() - splitOffset, 'Z');
                         socket->write(badContinuationHeaders + "\r\nContent-Length: "
-                                      + QByteArray::number(badBody.size()) + "\r\nConnection: close\r\n\r\n" + badBody);
+                                      + std::to_string(badBody.size()) + "\r\nConnection: close\r\n\r\n" + badBody);
                     } else {
                         socket->write("HTTP/1.1 200 OK\r\nETag: \"exact-v1\"\r\nContent-Length: "
-                                      + QByteArray::number(payload.size()) + "\r\nConnection: close\r\n\r\n"
-                                      + payload.left(splitOffset));
+                                      + std::to_string(payload.size()) + "\r\nConnection: close\r\n\r\n"
+                                      + payload.substr(0, splitOffset));
                     }
                     socket->disconnectFromHost();
                 });
@@ -1161,42 +1256,41 @@ private slots:
             req.continuationRejected = [&](const std::string &) { rejected.store(true); };
             auto session = fetcher.open(std::move(req));
 
-            QTRY_VERIFY_WITH_TIMEOUT(rejected.load(), 3000);
+            NT_TRY_VERIFY_WITH_TIMEOUT(rejected.load(), 3000);
             const auto st = session->stats();
-            QCOMPARE(st.continuationState, StreamContinuationState::Rejected);
+            NT_COMPARE(st.continuationState, StreamContinuationState::Rejected);
             // Only the opening bytes before splitOffset were ever accepted; 0 corrupt bytes joined!
-            QCOMPARE(st.windowEnd, splitOffset);
-            QVERIFY(!st.eof);
+            NT_COMPARE(st.windowEnd, splitOffset);
+            NT_VERIFY(!st.eof);
         }
 
         // D. Ranged handle naming ETag or representation_id refuses an initial 200 that omits
         // the validator even when a later 206 continuation would echo it.
         for (const bool useEtag : {true, false}) {
-            NativeTestTcpServer server;
-            QVERIFY(server.listen());
+            OwnedTcpServer server;
+            NT_VERIFY(server.listen());
             int rangeRequests = 0;
             server.onNewConnection([&] {
                 auto *socket = server.nextPendingConnection();
-                socket->onDisconnected([socket] { socket->deleteLater(); });
                 socket->onReadyRead([&, socket] {
-                    if (!socket->peek(4096).contains("\r\n\r\n")) return;
-                    const QByteArray req = socket->readAll();
-                    if (req.toLower().contains("\nrange:")) {
+                    if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                    const std::string req = socket->readAll();
+                    if (toLowerAscii(req).find("\nrange:") != std::string::npos) {
                         ++rangeRequests;
-                        const QByteArray tail = payload.mid(static_cast<qsizetype>(splitOffset));
-                        const QByteArray validatorHdr = useEtag
-                            ? QByteArray("ETag: \"exact-v1\"\r\n")
-                            : QByteArray("X-Muzaiten-Representation-Id: rep_abc.123\r\n");
+                        const std::string tail = payload.substr(static_cast<std::size_t>(splitOffset));
+                        const std::string validatorHdr = useEtag
+                            ? std::string("ETag: \"exact-v1\"\r\n")
+                            : std::string("X-Muzaiten-Representation-Id: rep_abc.123\r\n");
                         socket->write("HTTP/1.1 206 Partial Content\r\n" + validatorHdr
-                                      + "Content-Range: bytes " + QByteArray::number(splitOffset) + "-"
-                                      + QByteArray::number(payload.size() - 1) + "/"
-                                      + QByteArray::number(payload.size()) + "\r\nContent-Length: "
-                                      + QByteArray::number(tail.size()) + "\r\nConnection: close\r\n\r\n" + tail);
+                                      + "Content-Range: bytes " + std::to_string(splitOffset) + "-"
+                                      + std::to_string(payload.size() - 1) + "/"
+                                      + std::to_string(payload.size()) + "\r\nContent-Length: "
+                                      + std::to_string(tail.size()) + "\r\nConnection: close\r\n\r\n" + tail);
                     } else {
                         // Missing ETag / X-Muzaiten-Representation-Id on initial 200 OK.
                         socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "
-                                      + QByteArray::number(payload.size()) + "\r\nConnection: close\r\n\r\n"
-                                      + payload.left(splitOffset));
+                                      + std::to_string(payload.size()) + "\r\nConnection: close\r\n\r\n"
+                                      + payload.substr(0, splitOffset));
                     }
                     socket->disconnectFromHost();
                 });
@@ -1214,56 +1308,59 @@ private slots:
             req.fatalError = [&](const std::string &) { failed.store(true); };
             auto session = fetcher.open(std::move(req));
 
-            QTRY_VERIFY_WITH_TIMEOUT(failed.load(), 3000);
+            NT_TRY_VERIFY_WITH_TIMEOUT(failed.load(), 3000);
             const auto st = session->stats();
-            QCOMPARE(st.continuationState, StreamContinuationState::Failed);
-            QCOMPARE(st.windowEnd, qint64{0});
-            QCOMPARE(rangeRequests, 0);
+            NT_COMPARE(st.continuationState, StreamContinuationState::Failed);
+            NT_COMPARE(st.windowEnd, std::int64_t{0});
+            NT_COMPARE(rangeRequests, 0);
         }
     }
 
     void concurrentSeekPushDeliversOnlyPostSeekOffsets()
     {
         gst_init(nullptr, nullptr);
-        constexpr qint64 kTotalBytes = 512 * 1024;
-        QByteArray payload(static_cast<qsizetype>(kTotalBytes), Qt::Uninitialized);
-        for (qint64 off = 0; off < kTotalBytes; off += 4) {
-            const quint32 word = static_cast<quint32>(off / 4);
-            payload[static_cast<qsizetype>(off + 0)] = static_cast<char>((word >> 24) & 0xFF);
-            payload[static_cast<qsizetype>(off + 1)] = static_cast<char>((word >> 16) & 0xFF);
-            payload[static_cast<qsizetype>(off + 2)] = static_cast<char>((word >> 8) & 0xFF);
-            payload[static_cast<qsizetype>(off + 3)] = static_cast<char>(word & 0xFF);
+        constexpr std::int64_t kTotalBytes = 512 * 1024;
+        std::string payload(static_cast<std::size_t>(kTotalBytes), '\0');
+        for (std::int64_t off = 0; off < kTotalBytes; off += 4) {
+            const std::uint32_t word = static_cast<std::uint32_t>(off / 4);
+            payload[static_cast<std::size_t>(off + 0)] = static_cast<char>((word >> 24) & 0xFF);
+            payload[static_cast<std::size_t>(off + 1)] = static_cast<char>((word >> 16) & 0xFF);
+            payload[static_cast<std::size_t>(off + 2)] = static_cast<char>((word >> 8) & 0xFF);
+            payload[static_cast<std::size_t>(off + 3)] = static_cast<char>(word & 0xFF);
         }
 
         // Stream rapidly in 4 KiB chunks so the fetcher worker continuously pushes to appsrc
         // while the main thread executes concurrent flushing seeks.
-        NativeTestTcpServer server;
-        QVERIFY(server.listen());
+        OwnedTcpServer server;
+        NT_VERIFY(server.listen());
         server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            socket->onDisconnected([socket] { socket->deleteLater(); });
             socket->onReadyRead([&, socket] {
-                if (!socket->peek(4096).contains("\r\n\r\n")) return;
-                socket->readAll();
+                if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                (void)socket->readAll();
                 socket->write("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: "
-                              + QByteArray::number(payload.size()) + "\r\nConnection: close\r\n\r\n"
-                              + payload.left(131072));
+                              + std::to_string(payload.size()) + "\r\nConnection: close\r\n\r\n"
+                              + payload.substr(0, 131072));
                 socket->flush();
-                auto sent = std::make_shared<qint64>(131072);
-                auto *timer = new QTimer(socket);
-                timer->setInterval(1);
-                connect(timer, &QTimer::timeout, socket, [socket, &payload, sent, timer]() {
-                    if (!socket->isConnected() || *sent >= payload.size()) {
-                        timer->stop();
-                        socket->disconnectFromHost();
-                        return;
-                    }
-                    const qint64 n = std::min<qint64>(4096, payload.size() - *sent);
-                    socket->write(payload.mid(static_cast<qsizetype>(*sent), static_cast<qsizetype>(n)));
-                    socket->flush();
-                    *sent += n;
-                });
-                timer->start();
+                auto sent = std::make_shared<std::int64_t>(131072);
+                auto tok = server.aliveToken();
+                auto timerId = std::make_shared<muzaiten::native::EventLoop::TimerId>(0);
+                *timerId = muzaiten::native::EventLoop::requireCurrent().scheduleEvery(
+                    std::chrono::milliseconds(1), [socket, &payload, sent, tok, timerId]() {
+                        if (!tok.alive()) {
+                            muzaiten::native::EventLoop::requireCurrent().cancelTimer(*timerId);
+                            return;
+                        }
+                        if (!socket->isConnected() || static_cast<std::size_t>(*sent) >= payload.size()) {
+                            muzaiten::native::EventLoop::requireCurrent().cancelTimer(*timerId);
+                            socket->disconnectFromHost();
+                            return;
+                        }
+                        const std::int64_t n = std::min<std::int64_t>(4096, static_cast<std::int64_t>(payload.size()) - *sent);
+                        socket->write(payload.substr(static_cast<std::size_t>(*sent), static_cast<std::size_t>(n)));
+                        socket->flush();
+                        *sent += n;
+                    });
             });
         });
 
@@ -1274,33 +1371,33 @@ private slots:
         req.representation.mode = StreamRepresentation::Mode::Sequential;
         req.bitrateKbps = 4096;
         auto session = fetcher.open(std::move(req));
-        QTRY_VERIFY_WITH_TIMEOUT(session->stats().windowEnd >= 131072, 3000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(session->stats().windowEnd >= 131072, 3000);
 
         GstElement *pipeline = gst_pipeline_new("seek-push-race");
         GstElement *appsrc = gst_element_factory_make("appsrc", "src");
         GstElement *sink = gst_element_factory_make("fakesink", "sink");
-        QVERIFY(pipeline != nullptr && appsrc != nullptr && sink != nullptr);
+        NT_VERIFY(pipeline != nullptr && appsrc != nullptr && sink != nullptr);
         g_object_set(G_OBJECT(sink), "sync", FALSE, nullptr);
         gst_bin_add_many(GST_BIN(pipeline), appsrc, sink, nullptr);
-        QVERIFY(gst_element_link(appsrc, sink));
+        NT_VERIFY(gst_element_link(appsrc, sink));
 
         session->attachAppsrc(appsrc);
 
         struct Observer {
             std::mutex mutex;
-            qint64 expectedNextOffset = -1;
+            std::int64_t expectedNextOffset = -1;
             int segmentsObserved = 0;
             int buffersVerified = 0;
             int offsetMismatches = 0;
             int payloadMismatches = 0;
-            qint64 firstMismatchGot = -1;
-            qint64 firstMismatchExpected = -1;
-            const QByteArray *payload = nullptr;
+            std::int64_t firstMismatchGot = -1;
+            std::int64_t firstMismatchExpected = -1;
+            const std::string *payload = nullptr;
         } obs;
         obs.payload = &payload;
 
         GstPad *sinkPad = gst_element_get_static_pad(sink, "sink");
-        QVERIFY(sinkPad != nullptr);
+        NT_VERIFY(sinkPad != nullptr);
         gst_pad_add_probe(
             sinkPad,
             static_cast<GstPadProbeType>(GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM),
@@ -1314,15 +1411,15 @@ private slots:
                         gst_event_parse_segment(ev, &seg);
                         if (seg != nullptr && seg->format == GST_FORMAT_BYTES) {
                             std::lock_guard lock(o->mutex);
-                            o->expectedNextOffset = static_cast<qint64>(seg->start);
+                            o->expectedNextOffset = static_cast<std::int64_t>(seg->start);
                             ++o->segmentsObserved;
                         }
                     }
                 } else if ((t & GST_PAD_PROBE_TYPE_BUFFER) != 0) {
                     GstBuffer *buf = GST_PAD_PROBE_INFO_BUFFER(info);
                     if (buf != nullptr) {
-                        const qint64 off = static_cast<qint64>(GST_BUFFER_OFFSET(buf));
-                        const qint64 sz = static_cast<qint64>(gst_buffer_get_size(buf));
+                        const std::int64_t off = static_cast<std::int64_t>(GST_BUFFER_OFFSET(buf));
+                        const std::int64_t sz = static_cast<std::int64_t>(gst_buffer_get_size(buf));
                         std::lock_guard lock(o->mutex);
                         if (o->expectedNextOffset >= 0) {
                             if (off != o->expectedNextOffset) {
@@ -1335,8 +1432,8 @@ private slots:
                                 GstMapInfo map{};
                                 if (gst_buffer_map(buf, &map, GST_MAP_READ)) {
                                     if (std::memcmp(map.data,
-                                                    o->payload->constData() + off,
-                                                    static_cast<size_t>(std::min<qint64>(sz, 64))) != 0) {
+                                                    o->payload->data() + off,
+                                                    static_cast<size_t>(std::min<std::int64_t>(sz, 64))) != 0) {
                                         ++o->payloadMismatches;
                                     }
                                     gst_buffer_unmap(buf, &map);
@@ -1353,23 +1450,23 @@ private slots:
         gst_object_unref(sinkPad);
 
         gst_element_set_state(pipeline, GST_STATE_PLAYING);
-        QTRY_VERIFY_WITH_TIMEOUT([&]() {
+        NT_TRY_VERIFY_WITH_TIMEOUT([&]() {
             std::lock_guard lock(obs.mutex);
             return obs.buffersVerified >= 4;
         }(), 3000);
 
-        const QList<qint64> targets = {
+        const std::vector<std::int64_t> targets = {
             65536, 4096, 98304, 16384, 114688, 0, 81920, 32768, 122880, 8192,
             49152, 106496, 24576, 73728, 12288, 90112, 40960, 118784, 20480, 57344
         };
-        for (const qint64 target : targets) {
+        for (const std::int64_t target : targets) {
             int segsBefore = 0;
             {
                 std::lock_guard lock(obs.mutex);
                 segsBefore = obs.segmentsObserved;
             }
-            QVERIFY(gst_element_seek_simple(pipeline, GST_FORMAT_BYTES, GST_SEEK_FLAG_FLUSH, target));
-            QTRY_VERIFY_WITH_TIMEOUT([&]() {
+            NT_VERIFY(gst_element_seek_simple(pipeline, GST_FORMAT_BYTES, GST_SEEK_FLAG_FLUSH, target));
+            NT_TRY_VERIFY_WITH_TIMEOUT([&]() {
                 std::lock_guard lock(obs.mutex);
                 return obs.segmentsObserved > segsBefore && obs.expectedNextOffset > target;
             }(), 3000);
@@ -1381,36 +1478,36 @@ private slots:
         session->cancel();
 
         std::lock_guard lock(obs.mutex);
-        QVERIFY(obs.segmentsObserved >= targets.size());
-        QVERIFY(obs.buffersVerified >= targets.size());
-        QVERIFY2(obs.offsetMismatches == 0,
-                 qPrintable(QStringLiteral("Offset mismatch after seek: got %1 expected %2 (total mismatches %3)")
-                                .arg(obs.firstMismatchGot).arg(obs.firstMismatchExpected).arg(obs.offsetMismatches)));
-        QCOMPARE(obs.payloadMismatches, 0);
+        NT_VERIFY(obs.segmentsObserved >= targets.size());
+        NT_VERIFY(obs.buffersVerified >= targets.size());
+        NT_VERIFY2(obs.offsetMismatches == 0,
+                 ("Offset mismatch after seek: got " + std::to_string(obs.firstMismatchGot)
+                  + " expected " + std::to_string(obs.firstMismatchExpected)
+                  + " (total mismatches " + std::to_string(obs.offsetMismatches) + ")").c_str());
+        NT_COMPARE(obs.payloadMismatches, 0);
     }
 
     void deadContinuationDetectedWhilePausedAtHighWatermark()
     {
-        const QByteArray wav = makeToneWavBytes(520.0, 30000); // 480,044 bytes (16 KB/s)
+        const std::string wav = makeToneWavBytes(520.0, 30000); // 480,044 bytes (16 KB/s)
 
         // A. Healthy server fills past the 10 s high watermark and fills the 64 KiB
         // worker read buffer: intentional backpressure must NOT be reported as a stall.
         {
-            NativeTestTcpServer server;
-            QVERIFY(server.listen());
-            QPointer<NativeTestSocket> openSocket;
+            OwnedTcpServer server;
+            NT_VERIFY(server.listen());
+            nt::TestSocket * openSocket;
             server.onNewConnection([&] {
                 auto *socket = server.nextPendingConnection();
                 openSocket = socket;
-                socket->onDisconnected([socket] { socket->deleteLater(); });
                 socket->onReadyRead([&, socket] {
-                    if (!socket->peek(4096).contains("\r\n\r\n")) return;
-                    socket->readAll();
+                    if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                    (void)socket->readAll();
                     // Send 18 s (288 KB): fills the 10 s high watermark (160 KB) plus > 64 KiB
                     // into the worker read buffer, keeping the socket healthy and open.
                     socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "
-                                  + QByteArray::number(wav.size()) + "\r\nConnection: close\r\n\r\n"
-                                  + wav.left(288044));
+                                  + std::to_string(wav.size()) + "\r\nConnection: close\r\n\r\n"
+                                  + wav.substr(0, 288044));
                     socket->flush();
                 });
             });
@@ -1419,45 +1516,44 @@ private slots:
             backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
             backend.setContinuationStallTimeoutMs(350);
             backend.setServiceSourceCheck([](const std::string &) { return true; });
-            muzaiten::test::NativeSignalSpy stalled(backend.serviceContinuationStalled);
+            nt::SignalSpy stalled(backend.serviceContinuationStalled);
 
             const std::string url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/backpressure";
             backend.setSourceIdentity(MediaRef{"example.hwm", "bp"}.toUri(), url);
             backend.play(url);
 
-            QTRY_VERIFY_WITH_TIMEOUT([&]() {
+            NT_TRY_VERIFY_WITH_TIMEOUT([&]() {
                 const auto st = backend.activeHostStreamStats();
                 return st.has_value() && st->pausedAtHighWatermark;
             }(), 4000);
 
-            QTest::qWait(800);
-            QCOMPARE(stalled.size(), 0);
+            NT_WAIT(800);
+            NT_COMPARE(stalled.size(), 0);
             backend.stop();
         }
 
         // B. Silent hold right after filling the 10 s high watermark (the 64 KiB worker
         // buffer is not full): stall surfaces promptly while paused at high watermark.
         {
-            NativeTestTcpServer server;
-            QVERIFY(server.listen());
+            OwnedTcpServer server;
+            NT_VERIFY(server.listen());
             server.onNewConnection([&] {
                 auto *socket = server.nextPendingConnection();
-                socket->onDisconnected([socket] { socket->deleteLater(); });
                 socket->onReadyRead([&, socket] {
-                    if (!socket->peek(4096).contains("\r\n\r\n")) return;
-                    socket->readAll();
+                    if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                    (void)socket->readAll();
                     // Send 13.0 s (208 KB): after GStreamer preroll pulls ~2 s, > 10 s remains
                     // buffered ahead (triggering pausedAtHighWatermark) while < 64 KiB sits in reply.
                     socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "
-                                  + QByteArray::number(wav.size()) + "\r\nConnection: close\r\n\r\n"
-                                  + wav.left(208044));
+                                  + std::to_string(wav.size()) + "\r\nConnection: close\r\n\r\n"
+                                  + wav.substr(0, 208044));
                     socket->flush();
                 });
             });
 
             const bool previousCollecting = PlaybackTiming::collecting;
             PlaybackTiming::collecting = true;
-            const auto restoreCollecting = qScopeGuard([previousCollecting] {
+            const auto restoreCollecting = nt::makeScopeGuard([previousCollecting] {
                 PlaybackTiming::collecting = previousCollecting;
             });
 
@@ -1465,7 +1561,7 @@ private slots:
             backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
             backend.setContinuationStallTimeoutMs(400);
             backend.setServiceSourceCheck([](const std::string &) { return true; });
-            muzaiten::test::NativeSignalSpy stalled(backend.serviceContinuationStalled);
+            nt::SignalSpy stalled(backend.serviceContinuationStalled);
 
             const std::string url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/hwm-hold";
             const auto attempt = PlaybackTiming::request();
@@ -1473,36 +1569,35 @@ private slots:
             backend.setSourceIdentity(MediaRef{"example.hwm", "hold"}.toUri(), url);
             backend.play(url);
 
-            QTRY_VERIFY_WITH_TIMEOUT([&]() {
+            NT_TRY_VERIFY_WITH_TIMEOUT([&]() {
                 const auto st = backend.activeHostStreamStats();
                 return st.has_value() && st->pausedAtHighWatermark;
             }(), 4000);
-            QTRY_COMPARE_WITH_TIMEOUT(stalled.size(), 1, 2500);
-            QCOMPARE(stalled.first().first().toBool(), false);
-            QVERIFY(hasTimingStage(attempt, u"fetcher-continuation-stalled", false));
+            NT_TRY_COMPARE_WITH_TIMEOUT(stalled.size(), 1, 2500);
+            NT_COMPARE(std::get<0>(stalled.first()), false);
+            NT_VERIFY(hasTimingStage(attempt, "fetcher-continuation-stalled", false));
             const auto st = backend.activeHostStreamStats();
-            QVERIFY(st.has_value());
-            QVERIFY(st->bufferedSeconds >= 5.0);
+            NT_VERIFY(st.has_value());
+            NT_VERIFY(st->bufferedSeconds >= 5.0);
             backend.stop();
         }
 
         // C. Premature socket close while paused at high watermark (even with > 64 KiB
         // sitting unread in the worker buffer): dead continuation surfaces immediately as terminal.
         {
-            NativeTestTcpServer server;
-            QVERIFY(server.listen());
-            QPointer<NativeTestSocket> peerSocket;
+            OwnedTcpServer server;
+            NT_VERIFY(server.listen());
+            nt::TestSocket * peerSocket;
             server.onNewConnection([&] {
                 auto *socket = server.nextPendingConnection();
                 peerSocket = socket;
-                socket->onDisconnected([socket] { socket->deleteLater(); });
                 socket->onReadyRead([&, socket] {
-                    if (!socket->peek(4096).contains("\r\n\r\n")) return;
-                    socket->readAll();
+                    if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                    (void)socket->readAll();
                     // Send 16 s (256 KB) of a 30 s (480 KB) track to engage backpressure at high watermark.
                     socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "
-                                  + QByteArray::number(wav.size()) + "\r\nConnection: close\r\n\r\n"
-                                  + wav.left(256044));
+                                  + std::to_string(wav.size()) + "\r\nConnection: close\r\n\r\n"
+                                  + wav.substr(0, 256044));
                     socket->flush();
                 });
             });
@@ -1511,60 +1606,59 @@ private slots:
             backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
             backend.setContinuationStallTimeoutMs(2500);
             backend.setServiceSourceCheck([](const std::string &) { return true; });
-            muzaiten::test::NativeSignalSpy stalled(backend.serviceContinuationStalled);
-            muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
+            nt::SignalSpy stalled(backend.serviceContinuationStalled);
+            nt::SignalSpy errors(backend.errorOccurred);
 
             const std::string url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/hwm-close";
             backend.setSourceIdentity(MediaRef{"example.hwm", "close"}.toUri(), url);
             backend.play(url);
 
-            QTRY_VERIFY_WITH_TIMEOUT([&]() {
+            NT_TRY_VERIFY_WITH_TIMEOUT([&]() {
                 const auto st = backend.activeHostStreamStats();
                 return st.has_value() && st->pausedAtHighWatermark;
             }(), 4000);
-            QCOMPARE(stalled.size(), 0);
-            QVERIFY(peerSocket != nullptr);
+            NT_COMPARE(stalled.size(), 0);
+            NT_VERIFY(peerSocket != nullptr);
             peerSocket->disconnectFromHost();
 
-            QTRY_COMPARE_WITH_TIMEOUT(stalled.size(), 1, 2000);
-            QCOMPARE(stalled.first().first().toBool(), true);
-            QTRY_COMPARE_WITH_TIMEOUT(errors.size(), 1, 2000);
+            NT_TRY_COMPARE_WITH_TIMEOUT(stalled.size(), 1, 2000);
+            NT_COMPARE(std::get<0>(stalled.first()), true);
+            NT_TRY_COMPARE_WITH_TIMEOUT(errors.size(), 1, 2000);
             backend.stop();
         }
     }
 
     void truncatedSequentialResponseRecoversOrFailsPromptly()
     {
-        const QByteArray wav = makeToneWavBytes(440.0, 20000); // 320,044 bytes (20 s @ 16 KB/s)
+        const std::string wav = makeToneWavBytes(440.0, 20000); // 320,044 bytes (20 s @ 16 KB/s)
 
         // A. Truncated Content-Length sequential stream recovers via re-resolve and time seek
         // without Range headers and well under the 10 s decoded-progress watchdog.
         {
-            NativeTestTcpServer server;
-            QVERIFY(server.listen());
-            QList<QByteArray> requests;
+            OwnedTcpServer server;
+            NT_VERIFY(server.listen());
+            std::vector<std::string> requests;
             server.onNewConnection([&] {
                 auto *socket = server.nextPendingConnection();
-                socket->onDisconnected([socket] { socket->deleteLater(); });
                 socket->onReadyRead([&, socket] {
-                    if (!socket->peek(4096).contains("\r\n\r\n")) return;
-                    const QByteArray req = socket->readAll();
-                    requests.append(req);
-                    if (req.contains("/trunc-1")) {
+                    if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                    const std::string req = socket->readAll();
+                    requests.push_back(req);
+                    if (req.find("/trunc-1") != std::string::npos) {
                         socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "
-                                      + QByteArray::number(wav.size()) + "\r\nConnection: close\r\n\r\n"
-                                      + wav.left(48044)); // only 3 s before premature close
+                                      + std::to_string(wav.size()) + "\r\nConnection: close\r\n\r\n"
+                                      + wav.substr(0, 48044)); // only 3 s before premature close
                     } else {
                         socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "
-                                      + QByteArray::number(wav.size()) + "\r\nConnection: close\r\n\r\n" + wav);
+                                      + std::to_string(wav.size()) + "\r\nConnection: close\r\n\r\n" + wav);
                     }
                     socket->disconnectFromHost();
                 });
             });
 
             TrackedResolver resolver;
-            resolver.currentUrl = QString(QStringLiteral("http://127.0.0.1:%1/trunc-1").arg(server.serverPort()));
-            resolver.revalidateUrl = QString(QStringLiteral("http://127.0.0.1:%1/trunc-2").arg(server.serverPort()));
+            resolver.currentUrl = std::string("http://127.0.0.1:" + std::to_string(server.serverPort()) + "/trunc-1");
+            resolver.revalidateUrl = std::string("http://127.0.0.1:" + std::to_string(server.serverPort()) + "/trunc-2");
             resolver.representation.mode = StreamRepresentation::Mode::Sequential;
 
             auto *backend = new GStreamerPlaybackBackend;
@@ -1575,16 +1669,16 @@ private slots:
             t.path = MediaRef{"example.trunc", "recover"}.toUri();
             player.resetQueue({t});
 
-            QElapsedTimer elapsed;
+            ElapsedTimer elapsed;
             elapsed.start();
             player.playAt(0);
-            QTRY_COMPARE_WITH_TIMEOUT(resolver.resolutions, 2, 4000);
-            QVERIFY2(elapsed.elapsed() < 4000, "Truncated sequential stream waited too long to recover");
-            QTRY_VERIFY_WITH_TIMEOUT(backend->position() >= 800, 4000);
-            QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
-            QVERIFY(player.playbackStallReason().empty());
-            for (const QByteArray &r : requests) {
-                QVERIFY(!r.toLower().contains("\nrange:"));
+            NT_TRY_COMPARE_WITH_TIMEOUT(resolver.resolutions, 2, 4000);
+            NT_VERIFY2(elapsed.elapsed() < 4000, "Truncated sequential stream waited too long to recover");
+            NT_TRY_VERIFY_WITH_TIMEOUT(backend->position() >= 800, 4000);
+            NT_COMPARE(backend->state(), PlaybackBackend::State::Playing);
+            NT_VERIFY(player.playbackStallReason().empty());
+            for (const std::string &r : requests) {
+                NT_VERIFY(toLowerAscii(r).find("\nrange:") == std::string::npos);
             }
             player.stop();
         }
@@ -1592,76 +1686,74 @@ private slots:
         // B. Repeatedly truncated sequential stream fails promptly with a clear error instead
         // of looping or hanging until the 10 s decoded-progress watchdog.
         {
-            NativeTestTcpServer server;
-            QVERIFY(server.listen());
+            OwnedTcpServer server;
+            NT_VERIFY(server.listen());
             server.onNewConnection([&] {
                 auto *socket = server.nextPendingConnection();
-                socket->onDisconnected([socket] { socket->deleteLater(); });
                 socket->onReadyRead([&, socket] {
-                    if (!socket->peek(4096).contains("\r\n\r\n")) return;
-                    socket->readAll();
+                    if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                    (void)socket->readAll();
                     socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "
-                                  + QByteArray::number(wav.size()) + "\r\nConnection: close\r\n\r\n"
-                                  + wav.left(48044));
+                                  + std::to_string(wav.size()) + "\r\nConnection: close\r\n\r\n"
+                                  + wav.substr(0, 48044));
                     socket->disconnectFromHost();
                 });
             });
 
             TrackedResolver resolver;
             resolver.requireAdmission = true;
-            resolver.currentUrl = QString(QStringLiteral("http://127.0.0.1:%1/trunc-fail-1").arg(server.serverPort()));
-            resolver.revalidateUrl = QString(QStringLiteral("http://127.0.0.1:%1/trunc-fail-2").arg(server.serverPort()));
+            resolver.currentUrl = std::string("http://127.0.0.1:" + std::to_string(server.serverPort()) + "/trunc-fail-1");
+            resolver.revalidateUrl = std::string("http://127.0.0.1:" + std::to_string(server.serverPort()) + "/trunc-fail-2");
             resolver.representation.mode = StreamRepresentation::Mode::Sequential;
 
             auto *backend = new GStreamerPlaybackBackend;
             backend->setStreamFetcherModeOverride(StreamFetcherMode::Host);
             PlayerCore player(backend);
             player.setMediaResolver(&resolver);
-            muzaiten::test::NativeSignalSpy reports(player.playbackSessionEvent);
+            nt::SignalSpy reports(player.playbackSessionEvent);
             Track t;
             t.path = MediaRef{"example.trunc", "fail"}.toUri();
             player.resetQueue({t});
 
-            QElapsedTimer elapsed;
+            ElapsedTimer elapsed;
             elapsed.start();
             player.playAt(0);
-            QTRY_VERIFY_WITH_TIMEOUT(!player.playbackStallReason().empty(), 4000);
-            QVERIFY2(elapsed.elapsed() < 4000, "Repeated truncation hung toward the 10 s watchdog");
-            QCOMPARE(resolver.resolutions, 2);
-            QCOMPARE(player.playbackStallReason(), QStringLiteral("Stream connection closed unexpectedly"));
-            QTRY_COMPARE(resolver.activeReads, 0);
+            NT_TRY_VERIFY_WITH_TIMEOUT(!player.playbackStallReason().empty(), 4000);
+            NT_VERIFY2(elapsed.elapsed() < 4000, "Repeated truncation hung toward the 10 s watchdog");
+            NT_COMPARE(resolver.resolutions, 2);
+            NT_COMPARE(player.playbackStallReason(), std::string("Stream connection closed unexpectedly"));
+            NT_TRY_COMPARE(resolver.activeReads, 0);
             bool sawTruncatedError = false;
             for (const auto &entry : reports) {
-                const auto ev = entry.front().value<PlaybackSessionEvent>();
+                const auto ev = std::get<0>(entry);
                 if (ev.kind == PlaybackSessionEvent::Kind::Ended
                     && ev.endReason == PlaybackSessionEvent::EndReason::Error
-                    && ev.error == QLatin1String("stream_truncated")) {
+                    && ev.error == std::string_view("stream_truncated")) {
                     sawTruncatedError = true;
                 }
             }
-            QVERIFY(sawTruncatedError);
+            NT_VERIFY(sawTruncatedError);
         }
 
         // C. Truncated chunked unknown-length sequential stream (no Content-Length, closed
         // without terminating 0-chunk) also triggers immediate recovery without Range headers.
         {
-            NativeTestTcpServer server;
-            QVERIFY(server.listen());
-            QList<QByteArray> requests;
-            const auto writeChunk = [](NativeTestSocket *s, const QByteArray &data) {
-                s->write(QByteArray::number(data.size(), 16) + "\r\n" + data + "\r\n");
+            OwnedTcpServer server;
+            NT_VERIFY(server.listen());
+            std::vector<std::string> requests;
+            const auto writeChunk = [](nt::TestSocket *s, const std::string &data) {
+                s->write(toHex(data.size()) + "\r\n" + data + "\r\n");
             };
             server.onNewConnection([&] {
                 auto *socket = server.nextPendingConnection();
-                socket->onDisconnected([socket] { socket->deleteLater(); });
                 socket->onReadyRead([&, socket] {
-                    if (!socket->peek(4096).contains("\r\n\r\n")) return;
-                    const QByteArray req = socket->readAll();
-                    requests.append(req);
+                    if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                    const std::string req = socket->readAll();
+                    requests.push_back(req);
                     socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nAccept-Ranges: none\r\n"
                                   "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
-                    if (req.contains("/chunk-1")) {
-                        writeChunk(socket, wav.left(48044));
+                    if (req.find("/chunk-1") != std::string::npos) {
+                        writeChunk(socket, wav.substr(0, 48044));
                         socket->flush();
                         // Deliberately omit terminating "0\r\n\r\n" chunk.
                         socket->disconnectFromHost();
@@ -1674,8 +1766,8 @@ private slots:
             });
 
             TrackedResolver resolver;
-            resolver.currentUrl = QString(QStringLiteral("http://127.0.0.1:%1/chunk-1").arg(server.serverPort()));
-            resolver.revalidateUrl = QString(QStringLiteral("http://127.0.0.1:%1/chunk-2").arg(server.serverPort()));
+            resolver.currentUrl = std::string("http://127.0.0.1:" + std::to_string(server.serverPort()) + "/chunk-1");
+            resolver.revalidateUrl = std::string("http://127.0.0.1:" + std::to_string(server.serverPort()) + "/chunk-2");
             resolver.representation.mode = StreamRepresentation::Mode::Sequential;
 
             auto *backend = new GStreamerPlaybackBackend;
@@ -1686,15 +1778,15 @@ private slots:
             t.path = MediaRef{"example.trunc", "chunked"}.toUri();
             player.resetQueue({t});
 
-            QElapsedTimer elapsed;
+            ElapsedTimer elapsed;
             elapsed.start();
             player.playAt(0);
-            QTRY_COMPARE_WITH_TIMEOUT(resolver.resolutions, 2, 4000);
-            QVERIFY2(elapsed.elapsed() < 4000, "Truncated chunked stream waited too long to recover");
-            QTRY_VERIFY_WITH_TIMEOUT(backend->position() >= 800, 4000);
-            QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
-            for (const QByteArray &r : requests) {
-                QVERIFY(!r.toLower().contains("\nrange:"));
+            NT_TRY_COMPARE_WITH_TIMEOUT(resolver.resolutions, 2, 4000);
+            NT_VERIFY2(elapsed.elapsed() < 4000, "Truncated chunked stream waited too long to recover");
+            NT_TRY_VERIFY_WITH_TIMEOUT(backend->position() >= 800, 4000);
+            NT_COMPARE(backend->state(), PlaybackBackend::State::Playing);
+            for (const std::string &r : requests) {
+                NT_VERIFY(toLowerAscii(r).find("\nrange:") == std::string::npos);
             }
             player.stop();
         }
@@ -1702,39 +1794,38 @@ private slots:
 
     void sequentialSeekWithinAndBeyondBuffer()
     {
-        const QByteArray wav = makeToneWavBytes(440.0, 20000);
-        NativeTestTcpServer server;
-        QVERIFY(server.listen());
-        QList<QByteArray> allRequests;
+        const std::string wav = makeToneWavBytes(440.0, 20000);
+        OwnedTcpServer server;
+        NT_VERIFY(server.listen());
+        std::vector<std::string> allRequests;
         int requestsFirst = 0;
         int requestsSecond = 0;
 
         server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            socket->onDisconnected([socket] { socket->deleteLater(); });
             socket->onReadyRead([&, socket] {
-                if (!socket->peek(4096).contains("\r\n\r\n")) return;
-                const QByteArray req = socket->readAll();
-                allRequests.append(req);
-                if (req.contains("/first")) {
+                if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                const std::string req = socket->readAll();
+                allRequests.push_back(req);
+                if (req.find("/first") != std::string::npos) {
                     ++requestsFirst;
                     // Deliver 3.0 s (48044 bytes) and keep original sequential reader open.
                     socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "
-                                  + QByteArray::number(wav.size()) + "\r\nConnection: close\r\n\r\n"
-                                  + wav.left(48044));
+                                  + std::to_string(wav.size()) + "\r\nConnection: close\r\n\r\n"
+                                  + wav.substr(0, 48044));
                     socket->flush();
                 } else {
                     ++requestsSecond;
                     socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "
-                                  + QByteArray::number(wav.size()) + "\r\nConnection: close\r\n\r\n" + wav);
+                                  + std::to_string(wav.size()) + "\r\nConnection: close\r\n\r\n" + wav);
                     socket->disconnectFromHost();
                 }
             });
         });
 
         TrackedResolver resolver;
-        resolver.currentUrl = QString(QStringLiteral("http://127.0.0.1:%1/first").arg(server.serverPort()));
-        resolver.revalidateUrl = QString(QStringLiteral("http://127.0.0.1:%1/second").arg(server.serverPort()));
+        resolver.currentUrl = std::string("http://127.0.0.1:" + std::to_string(server.serverPort()) + "/first");
+        resolver.revalidateUrl = std::string("http://127.0.0.1:" + std::to_string(server.serverPort()) + "/second");
         resolver.representation.mode = StreamRepresentation::Mode::Sequential;
 
         auto *backend = new GStreamerPlaybackBackend;
@@ -1745,47 +1836,47 @@ private slots:
         track.path = MediaRef{"example.fetcher", "seq"}.toUri();
         player.resetQueue({track});
         player.playAt(0);
-        QTRY_VERIFY_WITH_TIMEOUT(backend->position() >= 800, 4000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend->position() >= 800, 4000);
 
         // Seek within the 3.0 s buffer keeps original reader and does NOT re-resolve.
         player.seekTo(200);
-        QTRY_VERIFY_WITH_TIMEOUT(backend->position() >= 200 && backend->position() < 1500, 3000);
-        QCOMPARE(resolver.resolutions, 1);
-        QCOMPARE(requestsFirst, 1);
-        QCOMPARE(requestsSecond, 0);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend->position() >= 200 && backend->position() < 1500, 3000);
+        NT_COMPARE(resolver.resolutions, 1);
+        NT_COMPARE(requestsFirst, 1);
+        NT_COMPARE(requestsSecond, 0);
 
         // Seek beyond the 3.0 s buffer re-resolves and seeks by time with 0 Range headers.
         player.seekTo(14000);
-        QTRY_COMPARE_WITH_TIMEOUT(resolver.resolutions, 2, 4000);
-        QTRY_VERIFY_WITH_TIMEOUT(backend->position() >= 14100, 5000);
-        QCOMPARE(requestsSecond, 1);
-        QVERIFY(resolver.releasedLeases.contains(QStringLiteral("lease-1")));
-        for (const QByteArray &req : allRequests) {
-            QVERIFY(!req.toLower().contains("\nrange:"));
+        NT_TRY_COMPARE_WITH_TIMEOUT(resolver.resolutions, 2, 4000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend->position() >= 14100, 5000);
+        NT_COMPARE(requestsSecond, 1);
+        NT_VERIFY(std::ranges::contains(resolver.releasedLeases, std::string("lease-1")));
+        for (const std::string &req : allRequests) {
+            NT_VERIFY(toLowerAscii(req).find("\nrange:") == std::string::npos);
         }
         player.stop();
-        QTRY_COMPARE(resolver.activeReads, 0);
+        NT_TRY_COMPARE(resolver.activeReads, 0);
     }
 
     void leaseReleaseOnEveryExitPath()
     {
-        const QByteArray wav = makeToneWavBytes(440.0, 20000);
-        NativeTestTcpServer server;
-        QVERIFY(server.listen());
+        const std::string wav = makeToneWavBytes(440.0, 20000);
+        OwnedTcpServer server;
+        NT_VERIFY(server.listen());
         int disconnectedSockets = 0;
 
         server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
             socket->onDisconnected([&, socket] {
                 ++disconnectedSockets;
-                socket->deleteLater();
+                
             });
             socket->onReadyRead([&, socket] {
-                if (!socket->peek(4096).contains("\r\n\r\n")) return;
-                socket->readAll();
+                if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                (void)socket->readAll();
                 socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "
-                              + QByteArray::number(wav.size()) + "\r\nConnection: close\r\n\r\n"
-                              + wav.left(48044));
+                              + std::to_string(wav.size()) + "\r\nConnection: close\r\n\r\n"
+                              + wav.substr(0, 48044));
                 socket->flush();
             });
         });
@@ -1798,10 +1889,10 @@ private slots:
         };
 
         TrackedResolver resolver;
-        resolver.currentUrl = QString(QStringLiteral("http://127.0.0.1:%1/stream").arg(server.serverPort()));
+        resolver.currentUrl = std::string("http://127.0.0.1:" + std::to_string(server.serverPort()) + "/stream");
 
-        QString leaseShutdown;
-        QString leasePreparedAtShutdown;
+        std::string leaseShutdown;
+        std::string leasePreparedAtShutdown;
         {
             auto *backend = new GStreamerPlaybackBackend;
             backend->setStreamFetcherModeOverride(StreamFetcherMode::Host);
@@ -1811,94 +1902,93 @@ private slots:
 
             // 1. Stop
             player.playAt(0);
-            QTRY_VERIFY_WITH_TIMEOUT(backend->position() >= 150, 4000);
-            const QString leaseStop = QString::fromStdString(player.activeSource().lease.leaseId);
-            QVERIFY(!leaseStop.isEmpty());
+            NT_TRY_VERIFY_WITH_TIMEOUT(backend->position() >= 150, 4000);
+            const std::string leaseStop = (player.activeSource().lease.leaseId);
+            NT_VERIFY(!leaseStop.empty());
             player.stop();
-            QVERIFY(resolver.releasedLeases.contains(leaseStop));
-            QTRY_COMPARE(resolver.activeReads, 0);
+            NT_VERIFY(std::ranges::contains(resolver.releasedLeases, leaseStop));
+            NT_TRY_COMPARE(resolver.activeReads, 0);
 
             // 2. Skip (Next)
             player.playAt(0);
-            QTRY_VERIFY_WITH_TIMEOUT(backend->position() >= 150, 4000);
-            const QString leaseSkip = QString::fromStdString(player.activeSource().lease.leaseId);
+            NT_TRY_VERIFY_WITH_TIMEOUT(backend->position() >= 150, 4000);
+            const std::string leaseSkip = (player.activeSource().lease.leaseId);
             player.next();
-            QVERIFY(resolver.releasedLeases.contains(leaseSkip));
-            QTRY_COMPARE_WITH_TIMEOUT(player.queueIndex(), 1, 4000);
-            QTRY_VERIFY_WITH_TIMEOUT(backend->position() >= 150, 4000);
+            NT_VERIFY(std::ranges::contains(resolver.releasedLeases, leaseSkip));
+            NT_TRY_COMPARE_WITH_TIMEOUT(player.queueIndex(), 1, 4000);
+            NT_TRY_VERIFY_WITH_TIMEOUT(backend->position() >= 150, 4000);
 
             // 3. Replace (explicit jump to another track)
-            const QString leaseReplace = QString::fromStdString(player.activeSource().lease.leaseId);
+            const std::string leaseReplace = (player.activeSource().lease.leaseId);
             player.playAt(2);
-            QVERIFY(resolver.releasedLeases.contains(leaseReplace));
-            QTRY_COMPARE_WITH_TIMEOUT(player.queueIndex(), 2, 4000);
-            QTRY_VERIFY_WITH_TIMEOUT(backend->position() >= 150, 4000);
+            NT_VERIFY(std::ranges::contains(resolver.releasedLeases, leaseReplace));
+            NT_TRY_COMPARE_WITH_TIMEOUT(player.queueIndex(), 2, 4000);
+            NT_TRY_VERIFY_WITH_TIMEOUT(backend->position() >= 150, 4000);
 
             // 4. Disable (extension_disabled invalidation)
-            const QString leaseDisable = QString::fromStdString(player.activeSource().lease.leaseId);
-            QVERIFY(resolver.invalidateCb);
+            const std::string leaseDisable = (player.activeSource().lease.leaseId);
+            NT_VERIFY(resolver.invalidateCb);
             resolver.invalidateCb("example.fetcher", "acct-1", {}, "extension_disabled");
-            QTRY_COMPARE(backend->state(), PlaybackBackend::State::Stopped);
-            QTRY_COMPARE(resolver.activeReads, 0);
-            QVERIFY(!player.activeSource().lease.valid());
-            Q_UNUSED(leaseDisable);
+            NT_TRY_COMPARE(backend->state(), PlaybackBackend::State::Stopped);
+            NT_TRY_COMPARE(resolver.activeReads, 0);
+            NT_VERIFY(!player.activeSource().lease.valid());
+            (void)(leaseDisable);
 
             // 5. Shutdown (PlayerCore + backend destruction while stream is active)
             player.playAt(0);
-            QTRY_VERIFY_WITH_TIMEOUT(backend->position() >= 150, 4000);
-            leaseShutdown = QString::fromStdString(player.activeSource().lease.leaseId);
-            leasePreparedAtShutdown = resolver.issuedLeases.last();
-            QVERIFY(!leaseShutdown.isEmpty());
-            QVERIFY(!resolver.releasedLeases.contains(leaseShutdown));
+            NT_TRY_VERIFY_WITH_TIMEOUT(backend->position() >= 150, 4000);
+            leaseShutdown = (player.activeSource().lease.leaseId);
+            leasePreparedAtShutdown = resolver.issuedLeases.back();
+            NT_VERIFY(!leaseShutdown.empty());
+            NT_VERIFY(!std::ranges::contains(resolver.releasedLeases, leaseShutdown));
         }
 
         // After PlayerCore scope exit (shutdown), active & prepared leases and read reservation must be released.
-        QVERIFY(resolver.releasedLeases.contains(leaseShutdown));
-        QVERIFY(resolver.releasedLeases.contains(leasePreparedAtShutdown));
-        QCOMPARE(resolver.activeReads, 0);
-        QTRY_VERIFY(disconnectedSockets >= 5);
+        NT_VERIFY(std::ranges::contains(resolver.releasedLeases, leaseShutdown));
+        NT_VERIFY(std::ranges::contains(resolver.releasedLeases, leasePreparedAtShutdown));
+        NT_COMPARE(resolver.activeReads, 0);
+        NT_TRY_VERIFY(disconnectedSockets >= 5);
     }
 
     void noUrlOrTokenInLogsOrErrors()
     {
-        static QMutex logMutex;
-        static QStringList capturedLogs;
+        static std::mutex logMutex;
+        static std::vector<std::string> capturedLogs;
         {
-            QMutexLocker lock(&logMutex);
+            std::lock_guard lock(logMutex);
             capturedLogs.clear();
         }
-        const QtMessageHandler prevHandler = qInstallMessageHandler([](QtMsgType, const QMessageLogContext &, const QString &msg) {
-            QMutexLocker lock(&logMutex);
-            capturedLogs.append(msg);
+        const auto prevSink = muzaiten::native::setLogSink([](muzaiten::native::LogLevel, std::string_view, std::string_view msg) {
+            std::lock_guard lock(logMutex);
+            capturedLogs.emplace_back(msg);
         });
-        const auto restoreHandler = qScopeGuard([prevHandler] { qInstallMessageHandler(prevHandler); });
+        const auto restoreHandler = nt::makeScopeGuard([prevSink] { muzaiten::native::setLogSink(prevSink); });
 
         const bool previousCollecting = PlaybackTiming::collecting;
         PlaybackTiming::collecting = true;
-        const auto restoreCollecting = qScopeGuard([previousCollecting] {
+        const auto restoreCollecting = nt::makeScopeGuard([previousCollecting] {
             PlaybackTiming::collecting = previousCollecting;
         });
 
-        const QByteArray wav = makeToneWavBytes(440.0, 500);
-        NativeTestTcpServer server;
-        QVERIFY(server.listen());
+        const std::string wav = makeToneWavBytes(440.0, 500);
+        OwnedTcpServer server;
+        NT_VERIFY(server.listen());
 
         server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            socket->onDisconnected([socket] { socket->deleteLater(); });
             socket->onReadyRead([&, socket] {
-                if (!socket->peek(4096).contains("\r\n\r\n")) return;
-                const QByteArray req = socket->readAll();
-                if (req.contains("/ok")) {
+                if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                const std::string req = socket->readAll();
+                if (req.find("/ok") != std::string::npos) {
                     socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "
-                                  + QByteArray::number(wav.size()) + "\r\nConnection: close\r\n\r\n" + wav);
-                } else if (req.contains("/redir")) {
+                                  + std::to_string(wav.size()) + "\r\nConnection: close\r\n\r\n" + wav);
+                } else if (req.find("/redir") != std::string::npos) {
                     socket->write("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/evil?secret=REDIRECT_SECRET_111\r\n"
                                   "Content-Length: 0\r\nConnection: close\r\n\r\n");
-                } else if (req.contains("/hls")) {
-                    const QByteArray body("#EXTM3U\n#EXT-X-VERSION:3\n");
+                } else if (req.find("/hls") != std::string::npos) {
+                    const std::string body("#EXTM3U\n#EXT-X-VERSION:3\n");
                     socket->write("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: "
-                                  + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+                                  + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
                 } else {
                     socket->write("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                 }
@@ -1906,101 +1996,95 @@ private slots:
             });
         });
 
-        const QString secretToken = QStringLiteral("SUPER_SECRET_STREAM_TOKEN_987654");
-        const QString endpointToken = QStringLiteral("127.0.0.1:%1").arg(server.serverPort());
-        QStringList observedErrors;
-        QStringList observedTech;
+        const std::string secretToken = "SUPER_SECRET_STREAM_TOKEN_987654";
+        const std::string endpointToken = "127.0.0.1:" + std::to_string(server.serverPort());
+        std::vector<std::string> observedErrors;
+        std::vector<std::string> observedTech;
 
         GStreamerPlaybackBackend backend;
         backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
         backend.setServiceSourceCheck([](const std::string &) { return true; });
         backend.errorOccurred.connect([&](const std::string &msg) {
-            observedErrors.append(QString::fromStdString(msg));
+            observedErrors.push_back((msg));
         });
         backend.technicalInfoChanged.connect([&](const std::string &msg) {
-            observedTech.append(QString::fromStdString(msg));
+            observedTech.push_back((msg));
         });
 
-        QList<quint64> attempts;
-        for (const QString &path : {QStringLiteral("/ok"), QStringLiteral("/redir"),
-                                    QStringLiteral("/hls"), QStringLiteral("/err500")}) {
-            const std::string url = QStringLiteral("http://127.0.0.1:%1%2?token=%3").arg(server.serverPort()).arg(path, secretToken).toStdString();
+        std::vector<std::uint64_t> attempts;
+        for (const std::string &path : {std::string("/ok"), std::string("/redir"),
+                                    std::string("/hls"), std::string("/err500")}) {
+            const std::string url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + path + "?token=" + secretToken;
             const auto attempt = PlaybackTiming::request();
-            attempts.append(attempt);
+            attempts.push_back(attempt);
             backend.setTimingAttempt(attempt);
-            backend.setSourceIdentity(MediaRef{"example.secret", path.toStdString()}.toUri(), url);
-            muzaiten::test::NativeSignalSpy finished(backend.finished);
+            backend.setSourceIdentity(MediaRef{"example.secret", path}.toUri(), url);
+            nt::SignalSpy finished(backend.finished);
             const int errBefore = observedErrors.size();
             backend.play(url);
-            if (path == QLatin1String("/ok")) {
-                QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 4000);
+            if (path == std::string_view("/ok")) {
+                NT_TRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 4000);
             } else {
-                QTRY_VERIFY_WITH_TIMEOUT(observedErrors.size() > errBefore, 4000);
+                NT_TRY_VERIFY_WITH_TIMEOUT(observedErrors.size() > errBefore, 4000);
             }
             backend.stop();
         }
 
-        QCOMPARE(observedErrors.size(), 3);
-        const auto checkClean = [&](const QString &surface, const QString &text) {
-            QVERIFY2(!text.contains(secretToken), qPrintable(surface + u": leaked secret token"_s));
-            QVERIFY2(!text.contains(endpointToken), qPrintable(surface + u": leaked URL endpoint"_s));
-            QVERIFY2(!text.contains(QStringLiteral("REDIRECT_SECRET_111")), qPrintable(surface + u": leaked redirect URL"_s));
-            QVERIFY2(!text.contains(QStringLiteral("http://")), qPrintable(surface + u": leaked raw http:// URL"_s));
+        NT_COMPARE(observedErrors.size(), 3);
+        const auto checkClean = [&](const std::string &surface, const std::string &text) {
+            NT_VERIFY2(text.find(secretToken) == std::string::npos, (surface + ": leaked secret token").c_str());
+            NT_VERIFY2(text.find(endpointToken) == std::string::npos, (surface + ": leaked URL endpoint").c_str());
+            NT_VERIFY2(text.find("REDIRECT_SECRET_111") == std::string::npos, (surface + ": leaked redirect URL").c_str());
+            NT_VERIFY2(text.find("http://") == std::string::npos, (surface + ": leaked raw http:// URL").c_str());
         };
-        for (const QString &err : observedErrors) checkClean(QStringLiteral("errorOccurred"), err);
-        for (const QString &info : observedTech) checkClean(QStringLiteral("technicalInfo"), info);
+        for (const std::string &err : observedErrors) checkClean(std::string("errorOccurred"), err);
+        for (const std::string &info : observedTech) checkClean(std::string("technicalInfo"), info);
         {
-            QMutexLocker lock(&logMutex);
-            for (const QString &line : capturedLogs) checkClean(QStringLiteral("Qt log"), line);
+            std::lock_guard lock(logMutex);
+            for (const std::string &line : capturedLogs) checkClean(std::string("native log"), line);
         }
-        for (const quint64 attempt : attempts) {
-            const QString json = muzaiten::jsonqt::toJsonQString(
+        for (const std::uint64_t attempt : attempts) {
+            const std::string json = muzaiten::native::dumpJson(
                 TimingHistory::instance().playback(
                     PlaybackTiming::attemptToken(attempt), false));
-            checkClean(QStringLiteral("TimingHistory"), json);
+            checkClean(std::string("TimingHistory"), json);
         }
     }
 
     void loopbackProxyBypassAndAdaptiveRefusal()
     {
-        const QByteArray wav = makeToneWavBytes(440.0, 500);
-        NativeTestTcpServer origin, decoyProxy, redirectTarget;
-        QVERIFY(origin.listen());
-        QVERIFY(decoyProxy.listen());
-        QVERIFY(redirectTarget.listen());
+        const std::string wav = makeToneWavBytes(440.0, 500);
+        OwnedTcpServer origin, decoyProxy, redirectTarget;
+        NT_VERIFY(origin.listen());
+        NT_VERIFY(decoyProxy.listen());
+        NT_VERIFY(redirectTarget.listen());
 
         origin.onNewConnection([&] {
             auto *socket = origin.nextPendingConnection();
-            socket->onDisconnected([socket] { socket->deleteLater(); });
             socket->onReadyRead([&, socket] {
-                if (!socket->peek(4096).contains("\r\n\r\n")) return;
-                const QByteArray req = socket->readAll();
-                if (req.contains("/sniff-hls")) {
-                    const QByteArray body("#EXTM3U\n#EXT-X-TARGETDURATION:10\n");
+                if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                const std::string req = socket->readAll();
+                if (req.find("/sniff-hls") != std::string::npos) {
+                    const std::string body("#EXTM3U\n#EXT-X-TARGETDURATION:10\n");
                     socket->write("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: "
-                                  + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
-                } else if (req.contains("/dash")) {
-                    const QByteArray body("<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\"></MPD>");
+                                  + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+                } else if (req.find("/dash") != std::string::npos) {
+                    const std::string body("<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\"></MPD>");
                     socket->write("HTTP/1.1 200 OK\r\nContent-Type: application/dash+xml\r\nContent-Length: "
-                                  + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
-                } else if (req.contains("/redir")) {
+                                  + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+                } else if (req.find("/redir") != std::string::npos) {
                     socket->write("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:"
-                                  + QByteArray::number(redirectTarget.serverPort())
+                                  + std::to_string(redirectTarget.serverPort())
                                   + "/other.wav\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                 } else {
                     socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "
-                                  + QByteArray::number(wav.size()) + "\r\nConnection: close\r\n\r\n" + wav);
+                                  + std::to_string(wav.size()) + "\r\nConnection: close\r\n\r\n" + wav);
                 }
                 socket->disconnectFromHost();
             });
         });
 
-        const QByteArray oldProxy = qgetenv("http_proxy");
-        qputenv("http_proxy", "http://127.0.0.1:" + QByteArray::number(decoyProxy.serverPort()));
-        const auto restoreProxy = qScopeGuard([oldProxy] {
-            if (oldProxy.isNull()) qunsetenv("http_proxy");
-            else qputenv("http_proxy", oldProxy);
-        });
+        const nt::ScopedEnv envProxy("http_proxy", "http://127.0.0.1:" + std::to_string(decoyProxy.serverPort()));
 
         int proxyHits = 0;
         int redirectHits = 0;
@@ -2015,99 +2099,90 @@ private slots:
         {
             const std::string url = "http://localhost:" + std::to_string(origin.serverPort()) + "/good";
             backend.setSourceIdentity(MediaRef{"example.proxy", "good"}.toUri(), url);
-            muzaiten::test::NativeSignalSpy finished(backend.finished);
+            nt::SignalSpy finished(backend.finished);
             backend.play(url);
-            QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 4000);
+            NT_TRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 4000);
         }
 
         // Redirect, DASH MIME, and sniffed #EXTM3U are all refused.
-        for (const QString &path : {QStringLiteral("/redir"), QStringLiteral("/dash"), QStringLiteral("/sniff-hls")}) {
-            const std::string url = QStringLiteral("http://127.0.0.1:%1%2").arg(origin.serverPort()).arg(path).toStdString();
-            backend.setSourceIdentity(MediaRef{"example.proxy", path.toStdString()}.toUri(), url);
-            muzaiten::test::NativeSignalSpy errors(backend.errorOccurred);
+        for (const std::string &path : {std::string("/redir"), std::string("/dash"), std::string("/sniff-hls")}) {
+            const std::string url = "http://127.0.0.1:" + std::to_string(origin.serverPort()) + path;
+            backend.setSourceIdentity(MediaRef{"example.proxy", path}.toUri(), url);
+            nt::SignalSpy errors(backend.errorOccurred);
             backend.play(url);
-            QTRY_VERIFY_WITH_TIMEOUT(!errors.isEmpty(), 4000);
+            NT_TRY_VERIFY_WITH_TIMEOUT(!errors.empty(), 4000);
             backend.stop();
         }
 
-        QCOMPARE(proxyHits, 0);
-        QCOMPARE(redirectHits, 0);
+        NT_COMPARE(proxyHits, 0);
+        NT_COMPARE(redirectHits, 0);
     }
 
     void profileSettingAndEnvSwitch()
     {
         PlaybackProfile p;
-        QCOMPARE(p.streamFetcher, std::string("auto"));
-        QCOMPARE(p.streamBufferMb, kDefaultStreamBufferMb);
-        QCOMPARE(p.openingCacheMb, 32);
-        QCOMPARE(kDefaultStreamBufferMb, 16);
+        NT_COMPARE(p.streamFetcher, std::string("auto"));
+        NT_COMPARE(p.streamBufferMb, kDefaultStreamBufferMb);
+        NT_COMPARE(p.openingCacheMb, 32);
+        NT_COMPARE(kDefaultStreamBufferMb, 16);
 
         p.streamFetcher = "host";
         p.streamBufferMb = 24;
         p.openingCacheMb = 48;
         const PlaybackProfile roundTripped = playbackProfileFromJson(playbackProfileToJson(p));
-        QCOMPARE(roundTripped.streamFetcher, std::string("host"));
-        QCOMPARE(roundTripped.streamBufferMb, 24);
-        QCOMPARE(roundTripped.openingCacheMb, 48);
+        NT_COMPARE(roundTripped.streamFetcher, std::string("host"));
+        NT_COMPARE(roundTripped.streamBufferMb, 24);
+        NT_COMPARE(roundTripped.openingCacheMb, 48);
 
         const PlaybackProfile clamped = playbackProfileFromJson(
             R"({"streamFetcher":"invalid","streamBufferMb":9999,"openingCacheMb":9999})");
-        QCOMPARE(clamped.streamFetcher, std::string("auto"));
-        QCOMPARE(clamped.streamBufferMb, 256);
-        QCOMPARE(clamped.openingCacheMb, 256);
+        NT_COMPARE(clamped.streamFetcher, std::string("auto"));
+        NT_COMPARE(clamped.streamBufferMb, 256);
+        NT_COMPARE(clamped.openingCacheMb, 256);
 
-        const QByteArray oldFetcher = qgetenv("MUZAITEN_STREAM_FETCHER");
-        const QByteArray oldBuf = qgetenv("MUZAITEN_STREAM_BUFFER_MB");
-        const auto restore = qScopeGuard([oldFetcher, oldBuf] {
-            if (oldFetcher.isNull()) qunsetenv("MUZAITEN_STREAM_FETCHER");
-            else qputenv("MUZAITEN_STREAM_FETCHER", oldFetcher);
-            if (oldBuf.isNull()) qunsetenv("MUZAITEN_STREAM_BUFFER_MB");
-            else qputenv("MUZAITEN_STREAM_BUFFER_MB", oldBuf);
-        });
+        auto envFetcher = nt::ScopedEnv::unset("MUZAITEN_STREAM_FETCHER");
+        auto envBuf = nt::ScopedEnv::unset("MUZAITEN_STREAM_BUFFER_MB");
 
-        qunsetenv("MUZAITEN_STREAM_FETCHER");
-        QCOMPARE(defaultStreamFetcherMode(), StreamFetcherMode::Host);
-        QCOMPARE(resolveStreamFetcherMode("host"), StreamFetcherMode::Host);
-        QCOMPARE(resolveStreamFetcherMode("gstreamer"), StreamFetcherMode::GStreamer);
-        QCOMPARE(resolveStreamFetcherMode("auto"), defaultStreamFetcherMode());
+        NT_COMPARE(defaultStreamFetcherMode(), StreamFetcherMode::Host);
+        NT_COMPARE(resolveStreamFetcherMode("host"), StreamFetcherMode::Host);
+        NT_COMPARE(resolveStreamFetcherMode("gstreamer"), StreamFetcherMode::GStreamer);
+        NT_COMPARE(resolveStreamFetcherMode("auto"), defaultStreamFetcherMode());
 
-        qputenv("MUZAITEN_STREAM_FETCHER", "host");
-        QCOMPARE(resolveStreamFetcherMode("gstreamer"), StreamFetcherMode::Host);
-        qputenv("MUZAITEN_STREAM_FETCHER", "gstreamer");
-        QCOMPARE(resolveStreamFetcherMode("host"), StreamFetcherMode::GStreamer);
+        ::setenv("MUZAITEN_STREAM_FETCHER", "host", 1);
+        NT_COMPARE(resolveStreamFetcherMode("gstreamer"), StreamFetcherMode::Host);
+        ::setenv("MUZAITEN_STREAM_FETCHER", "gstreamer", 1);
+        NT_COMPARE(resolveStreamFetcherMode("host"), StreamFetcherMode::GStreamer);
 
-        qunsetenv("MUZAITEN_STREAM_BUFFER_MB");
-        QCOMPARE(resolveStreamBufferBytes(16), qint64(16) * 1024 * 1024);
-        qputenv("MUZAITEN_STREAM_BUFFER_MB", "8");
-        QCOMPARE(resolveStreamBufferBytes(16), qint64(8) * 1024 * 1024);
+        NT_COMPARE(resolveStreamBufferBytes(16), std::int64_t(16) * 1024 * 1024);
+        ::setenv("MUZAITEN_STREAM_BUFFER_MB", "8", 1);
+        NT_COMPARE(resolveStreamBufferBytes(16), std::int64_t(8) * 1024 * 1024);
     }
 
     void sequentialWebmCuesEndOversizedAndUnindexedSeeks()
     {
-        const QByteArray cuesEnd = makeWebmOpusBytes(60, /*withCues=*/true);
-        const QByteArray noCues = makeWebmOpusBytes(60, /*withCues=*/false);
-        QVERIFY2(cuesEnd.size() > 300 * 1024, "Expected synthetic cues-end WebM/Opus bytes");
-        QVERIFY2(noCues.size() > 300 * 1024, "Expected synthetic unindexed WebM/Opus bytes");
+        const std::string cuesEnd = makeWebmOpusBytes(60, /*withCues=*/true);
+        const std::string noCues = makeWebmOpusBytes(60, /*withCues=*/false);
+        NT_VERIFY2(cuesEnd.size() > 300 * 1024, "Expected synthetic cues-end WebM/Opus bytes");
+        NT_VERIFY2(noCues.size() > 300 * 1024, "Expected synthetic unindexed WebM/Opus bytes");
 
-        NativeTestTcpServer server;
-        QVERIFY(server.listen());
-        QList<QByteArray> allRequests;
+        OwnedTcpServer server;
+        NT_VERIFY(server.listen());
+        std::vector<std::string> allRequests;
 
         server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            socket->onDisconnected([socket] { socket->deleteLater(); });
             socket->onReadyRead([&, socket] {
-                if (!socket->peek(4096).contains("\r\n\r\n")) return;
-                const QByteArray req = socket->readAll();
-                allRequests.append(req);
-                if (req.contains("/fail-500")) {
+                if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                const std::string req = socket->readAll();
+                allRequests.push_back(req);
+                if (req.find("/fail-500") != std::string::npos) {
                     socket->write("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                     socket->disconnectFromHost();
                     return;
                 }
-                const QByteArray &body = req.contains("/no-cues") ? noCues : cuesEnd;
+                const std::string &body = req.find("/no-cues") != std::string::npos ? noCues : cuesEnd;
                 socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/webm\r\nAccept-Ranges: bytes\r\nContent-Length: "
-                              + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+                              + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
                 socket->disconnectFromHost();
             });
         });
@@ -2116,7 +2191,7 @@ private slots:
         {
             allRequests.clear();
             TrackedResolver resolver;
-            resolver.currentUrl = QString(QStringLiteral("http://127.0.0.1:%1/cues-end").arg(server.serverPort()));
+            resolver.currentUrl = std::string("http://127.0.0.1:" + std::to_string(server.serverPort()) + "/cues-end");
             resolver.revalidateUrl = resolver.currentUrl;
             resolver.representation.mode = StreamRepresentation::Mode::Sequential;
 
@@ -2130,15 +2205,15 @@ private slots:
             track.durationMs = 60000;
             player.resetQueue({track});
             player.playAt(0);
-            QTRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing && backend->position() >= 250, 5000);
+            NT_TRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing && backend->position() >= 250, 5000);
 
             player.seekTo(25000);
-            QTRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing
+            NT_TRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing
                                          && backend->position() >= 25200 && backend->position() < 35000,
                                      10000);
-            QVERIFY(player.playbackErrorCode().empty());
-            for (const QByteArray &req : allRequests) {
-                QVERIFY2(!req.toLower().contains("\nrange:"), "Sequential oversized seek must not send Range");
+            NT_VERIFY(player.playbackErrorCode().empty());
+            for (const std::string &req : allRequests) {
+                NT_VERIFY2(toLowerAscii(req).find("\nrange:") == std::string::npos, "Sequential oversized seek must not send Range");
             }
             player.stop();
         }
@@ -2147,7 +2222,7 @@ private slots:
         for (const StreamFetcherMode mode : {StreamFetcherMode::Host, StreamFetcherMode::GStreamer}) {
             allRequests.clear();
             TrackedResolver resolver;
-            resolver.currentUrl = QString(QStringLiteral("http://127.0.0.1:%1/no-cues").arg(server.serverPort()));
+            resolver.currentUrl = std::string("http://127.0.0.1:" + std::to_string(server.serverPort()) + "/no-cues");
             resolver.revalidateUrl = resolver.currentUrl;
             resolver.representation.mode = StreamRepresentation::Mode::Sequential;
 
@@ -2160,20 +2235,20 @@ private slots:
             track.durationMs = 60000;
             player.resetQueue({track});
             player.playAt(0);
-            QTRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing && backend->position() >= 250, 5000);
+            NT_TRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing && backend->position() >= 250, 5000);
 
             player.seekTo(20000);
-            QTRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing
+            NT_TRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing
                                          && backend->position() >= 20200 && backend->position() < 28000,
                                      8000);
             player.seekTo(8000);
-            QTRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing
+            NT_TRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing
                                          && backend->position() >= 8200 && backend->position() < 15000,
                                      8000);
-            QVERIFY(player.playbackErrorCode().empty());
+            NT_VERIFY(player.playbackErrorCode().empty());
             if (mode == StreamFetcherMode::Host) {
-                for (const QByteArray &req : allRequests) {
-                    QVERIFY2(!req.toLower().contains("\nrange:"), "Host sequential unindexed seek must not send Range");
+                for (const std::string &req : allRequests) {
+                    NT_VERIFY2(toLowerAscii(req).find("\nrange:") == std::string::npos, "Host sequential unindexed seek must not send Range");
                 }
             }
             player.stop();
@@ -2183,10 +2258,10 @@ private slots:
         {
             const bool prevCollecting = PlaybackTiming::collecting;
             PlaybackTiming::collecting = true;
-            const auto restoreTiming = qScopeGuard([prevCollecting] { PlaybackTiming::collecting = prevCollecting; });
+            const auto restoreTiming = nt::makeScopeGuard([prevCollecting] { PlaybackTiming::collecting = prevCollecting; });
 
             TrackedResolver resolver;
-            resolver.currentUrl = QString(QStringLiteral("http://127.0.0.1:%1/fail-500").arg(server.serverPort()));
+            resolver.currentUrl = std::string("http://127.0.0.1:" + std::to_string(server.serverPort()) + "/fail-500");
             resolver.representation.mode = StreamRepresentation::Mode::Sequential;
 
             auto *backend = new GStreamerPlaybackBackend;
@@ -2196,72 +2271,69 @@ private slots:
             Track track;
             track.path = MediaRef{"example.fetcher", "fail-500"}.toUri();
             player.resetQueue({track});
-            const quint64 attempt = PlaybackTiming::request();
+            const std::uint64_t attempt = PlaybackTiming::request();
             player.playAt(0, true, false, false, true, ResolvePurpose::Play, attempt);
 
-            QTRY_COMPARE_WITH_TIMEOUT(backend->state(), PlaybackBackend::State::Error, 5000);
-            QCOMPARE(backend->lastErrorCode(), std::string("source_open_failed"));
-            QCOMPARE(player.playbackErrorCode(), std::string("source_open_failed"));
-            QVERIFY(!player.playbackErrorMessage().empty());
+            NT_TRY_COMPARE_WITH_TIMEOUT(backend->state(), PlaybackBackend::State::Error, 5000);
+            NT_COMPARE(backend->lastErrorCode(), std::string("source_open_failed"));
+            NT_COMPARE(player.playbackErrorCode(), std::string("source_open_failed"));
+            NT_VERIFY(!player.playbackErrorMessage().empty());
 
             const muzaiten::native::Json timing = TimingHistory::instance().playback(
                 PlaybackTiming::attemptToken(attempt), false);
             bool sawReason = false;
-            for (const auto &playVal : muzaiten::jsonqt::fieldArray(timing, "plays")) {
-                for (const auto &row : muzaiten::jsonqt::fieldArray(playVal, "rows")) {
-                    if (!muzaiten::jsonqt::boolField(row, "ok", true)
-                        && muzaiten::jsonqt::qstr(row, "reason") == QLatin1String("source_open_failed")) {
+            for (const auto &playVal : muzaiten::native::getArrayOrEmpty(timing, "plays")) {
+                for (const auto &row : muzaiten::native::getArrayOrEmpty(playVal, "rows")) {
+                    if (!muzaiten::native::getBool(row, "ok", true)
+                        && muzaiten::native::getString(row, "reason") == "source_open_failed") {
                         sawReason = true;
                     }
                 }
             }
-            QVERIFY2(sawReason, "Expected TimingHistory failed row with reason=source_open_failed");
+            NT_VERIFY2(sawReason, "Expected TimingHistory failed row with reason=source_open_failed");
             player.stop();
-            QVERIFY(player.playbackErrorCode().empty());
+            NT_VERIFY(player.playbackErrorCode().empty());
         }
     }
 
     void rangedFragmentedDashSeeksAfterOpeningEviction()
     {
-        const QByteArray dash = makeDashMp4Bytes(60);
-        QVERIFY2(dash.size() > 1024 * 1024, "Expected fragmented DASH MP4 larger than small test buffer");
+        const std::string dash = makeDashMp4Bytes(60);
+        NT_VERIFY2(dash.size() > 1024 * 1024, "Expected fragmented DASH MP4 larger than small test buffer");
 
-        NativeTestTcpServer server;
-        QVERIFY(server.listen());
+        OwnedTcpServer server;
+        NT_VERIFY(server.listen());
         int rangeRequests = 0;
 
         server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            socket->onDisconnected([socket] { socket->deleteLater(); });
             socket->onReadyRead([&, socket] {
-                if (!socket->peek(4096).contains("\r\n\r\n")) return;
-                const QByteArray req = socket->readAll();
-                const QRegularExpression rangeRe(u"Range: bytes=(\\d+)-(\\d*)"_s,
-                                                 QRegularExpression::CaseInsensitiveOption);
-                const auto m = rangeRe.match(QString::fromLatin1(req));
-                if (m.hasMatch()) {
+                if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                const std::string req = socket->readAll();
+                const auto range = parseRangeHeader(req);
+                if (range) {
                     ++rangeRequests;
-                    const qint64 start = m.captured(1).toLongLong();
-                    const qint64 end = m.captured(2).isEmpty()
-                        ? dash.size() - 1
-                        : std::min<qint64>(m.captured(2).toLongLong(), dash.size() - 1);
-                    const QByteArray slice = dash.mid(start, end - start + 1);
+                    const std::int64_t start = range->first;
+                    const std::int64_t end = !range->last
+                        ? static_cast<std::int64_t>(dash.size()) - 1
+                        : std::min<std::int64_t>(*range->last, static_cast<std::int64_t>(dash.size()) - 1);
+                    const std::string slice = dash.substr(start, end - start + 1);
                     socket->write("HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mp4\r\n"
                                   "ETag: \"dash-v1\"\r\nAccept-Ranges: bytes\r\nContent-Range: bytes "
-                                  + QByteArray::number(start) + "-" + QByteArray::number(end) + "/"
-                                  + QByteArray::number(dash.size()) + "\r\nContent-Length: "
-                                  + QByteArray::number(slice.size()) + "\r\nConnection: close\r\n\r\n" + slice);
+                                  + std::to_string(start) + "-" + std::to_string(end) + "/"
+                                  + std::to_string(dash.size()) + "\r\nContent-Length: "
+                                  + std::to_string(slice.size()) + "\r\nConnection: close\r\n\r\n" + slice);
                 } else {
                     socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/mp4\r\n"
                                   "ETag: \"dash-v1\"\r\nAccept-Ranges: bytes\r\nContent-Length: "
-                                  + QByteArray::number(dash.size()) + "\r\nConnection: close\r\n\r\n" + dash);
+                                  + std::to_string(dash.size()) + "\r\nConnection: close\r\n\r\n" + dash);
                 }
                 socket->disconnectFromHost();
             });
         });
 
         TrackedResolver resolver;
-        resolver.currentUrl = QString(QStringLiteral("http://127.0.0.1:%1/dash.m4a").arg(server.serverPort()));
+        resolver.currentUrl = std::string("http://127.0.0.1:" + std::to_string(server.serverPort()) + "/dash.m4a");
         resolver.representation.mode = StreamRepresentation::Mode::Ranged;
         resolver.representation.contentLength = dash.size();
         resolver.representation.etag = "\"dash-v1\"";
@@ -2277,69 +2349,66 @@ private slots:
         track.durationMs = 60000;
         player.resetQueue({track});
         player.playAt(0);
-        QTRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing && backend->position() >= 250, 5000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing && backend->position() >= 250, 5000);
 
         player.seekTo(15000);
-        QTRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing
                                      && backend->position() >= 15200 && backend->position() < 23000,
                                  8000);
         // Advance far enough to push the 256 KiB sliding buffer past byte 0.
         player.seekTo(45000);
-        QTRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing
                                      && backend->position() >= 45200 && backend->position() < 53000,
                                  8000);
         // Backward seek after opening eviction must rewind via opening cache / Range without re-resolving.
         player.seekTo(20000);
-        QTRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing
                                      && backend->position() >= 20200 && backend->position() < 28000,
                                  8000);
-        QCOMPARE(resolver.resolutions, 1);
-        QVERIFY(rangeRequests >= 1);
-        QVERIFY(player.playbackErrorCode().empty());
+        NT_COMPARE(resolver.resolutions, 1);
+        NT_VERIFY(rangeRequests >= 1);
+        NT_VERIFY(player.playbackErrorCode().empty());
         player.stop();
     }
 
     void adoptedPreparedSessionRebindsRuntimeHooks()
     {
-        const QByteArray wav = makeToneWavBytes(440.0, 20000);
-        NativeTestTcpServer server;
-        QVERIFY(server.listen());
+        const std::string wav = makeToneWavBytes(440.0, 20000);
+        OwnedTcpServer server;
+        NT_VERIFY(server.listen());
         int requests = 0;
-        NativeTestSocket *firstSocket = nullptr;
+        nt::TestSocket *firstSocket = nullptr;
 
         server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            socket->onDisconnected([socket] { socket->deleteLater(); });
             socket->onReadyRead([&, socket] {
-                if (!socket->peek(4096).contains("\r\n\r\n")) return;
-                const QByteArray req = socket->readAll();
+                if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                const std::string req = socket->readAll();
                 ++requests;
-                const QRegularExpression rangeRe(u"Range: bytes=(\\d+)-"_s,
-                                                 QRegularExpression::CaseInsensitiveOption);
-                const auto m = rangeRe.match(QString::fromLatin1(req));
-                if (!m.hasMatch()) {
+                const auto range = parseRangeHeader(req);
+                if (!range) {
                     firstSocket = socket;
                     socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nETag: \"v1\"\r\n"
                                   "Accept-Ranges: bytes\r\nContent-Length: "
-                                  + QByteArray::number(wav.size()) + "\r\nConnection: keep-alive\r\n\r\n"
-                                  + wav.left(12 * 16000 + 44));
+                                  + std::to_string(wav.size()) + "\r\nConnection: keep-alive\r\n\r\n"
+                                  + wav.substr(0, 12 * 16000 + 44));
                     socket->flush();
                     return;
                 }
-                const qint64 start = m.captured(1).toLongLong();
-                const QByteArray tail = wav.mid(start);
+                const std::int64_t start = range->first;
+                const std::string tail = wav.substr(start);
                 socket->write("HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\nETag: \"v2-mismatch\"\r\n"
                               "Accept-Ranges: bytes\r\nContent-Range: bytes "
-                              + QByteArray::number(start) + "-" + QByteArray::number(wav.size() - 1) + "/"
-                              + QByteArray::number(wav.size()) + "\r\nContent-Length: "
-                              + QByteArray::number(tail.size()) + "\r\nConnection: close\r\n\r\n" + tail);
+                              + std::to_string(start) + "-" + std::to_string(wav.size() - 1) + "/"
+                              + std::to_string(wav.size()) + "\r\nContent-Length: "
+                              + std::to_string(tail.size()) + "\r\nConnection: close\r\n\r\n" + tail);
                 socket->disconnectFromHost();
             });
         });
 
         const bool prevCollecting = PlaybackTiming::collecting;
         PlaybackTiming::collecting = true;
-        const auto restoreTiming = qScopeGuard([prevCollecting] { PlaybackTiming::collecting = prevCollecting; });
+        const auto restoreTiming = nt::makeScopeGuard([prevCollecting] { PlaybackTiming::collecting = prevCollecting; });
 
         GStreamerPlaybackBackend backend;
         backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
@@ -2357,50 +2426,49 @@ private slots:
         info.representation.etag = "\"v1\"";
 
         backend.prepareServiceOpening(url, info, false);
-        QTRY_VERIFY_WITH_TIMEOUT(backend.preparedServiceOpeningUsable(url), 3000);
-        QTRY_VERIFY_WITH_TIMEOUT(backend.serviceOpeningCacheBytes() > 100000, 3000);
-        QVERIFY(firstSocket != nullptr);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.preparedServiceOpeningUsable(url), 3000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.serviceOpeningCacheBytes() > 100000, 3000);
+        NT_VERIFY(firstSocket != nullptr);
 
-        const quint64 attempt = PlaybackTiming::request();
+        const std::uint64_t attempt = PlaybackTiming::request();
         backend.setTimingAttempt(attempt);
         backend.setSourceIdentity(MediaRef{"example.fetcher", "adopt"}.toUri(), url);
         backend.setServiceStreamInfo(url, info);
         backend.play(url);
-        QTRY_VERIFY_WITH_TIMEOUT(backend.state() == PlaybackBackend::State::Playing && backend.position() >= 100, 3000);
-        QVERIFY(hasTimingStage(attempt, u"prepared-hit", true));
-        QCOMPARE(requests, 1);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.state() == PlaybackBackend::State::Playing && backend.position() >= 100, 3000);
+        NT_VERIFY(hasTimingStage(attempt, "prepared-hit", true));
+        NT_COMPARE(requests, 1);
 
         // Dropping the upstream socket after adoption forces a Range continuation whose validator mismatches.
         // Without rebindRuntimeHooks(), continuationRejected would remain unbound and never surface an error.
         firstSocket->disconnectFromHost();
-        QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Error, 5000);
-        QCOMPARE(backend.lastErrorCode(), std::string("continuation_rejected"));
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Error, 5000);
+        NT_COMPARE(backend.lastErrorCode(), std::string("continuation_rejected"));
         backend.stop();
     }
 
     void seekPastEndFinishesCleanlyAndClampsWhenPaused()
     {
-        const QByteArray webm = makeWebmOpusBytes(30, /*withCues=*/false);
-        QVERIFY(!webm.isEmpty());
-        NativeTestTcpServer server;
-        QVERIFY(server.listen());
+        const std::string webm = makeWebmOpusBytes(30, /*withCues=*/false);
+        NT_VERIFY(!webm.empty());
+        OwnedTcpServer server;
+        NT_VERIFY(server.listen());
         int requests = 0;
 
         server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            socket->onDisconnected([socket] { socket->deleteLater(); });
             socket->onReadyRead([&, socket] {
-                if (!socket->peek(4096).contains("\r\n\r\n")) return;
-                socket->readAll();
+                if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                (void)socket->readAll();
                 ++requests;
                 socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/webm\r\nAccept-Ranges: bytes\r\nContent-Length: "
-                              + QByteArray::number(webm.size()) + "\r\nConnection: close\r\n\r\n" + webm);
+                              + std::to_string(webm.size()) + "\r\nConnection: close\r\n\r\n" + webm);
                 socket->disconnectFromHost();
             });
         });
 
         TrackedResolver resolver;
-        resolver.currentUrl = QString(QStringLiteral("http://127.0.0.1:%1/past-end").arg(server.serverPort()));
+        resolver.currentUrl = std::string("http://127.0.0.1:" + std::to_string(server.serverPort()) + "/past-end");
         resolver.representation.mode = StreamRepresentation::Mode::Sequential;
         resolver.durationMs = 30000;
 
@@ -2419,50 +2487,49 @@ private slots:
         // 1. Playing single track: seek past end stops cleanly with no error and no extra fetch.
         player.resetQueue({t1});
         player.playAt(0);
-        QTRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing && backend->position() >= 250, 5000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing && backend->position() >= 250, 5000);
         const int reqBefore = requests;
         player.seekTo(30000000);
-        QTRY_COMPARE_WITH_TIMEOUT(backend->state(), PlaybackBackend::State::Stopped, 4000);
-        QVERIFY(player.playbackErrorCode().empty());
-        QCOMPARE(requests, reqBefore);
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend->state(), PlaybackBackend::State::Stopped, 4000);
+        NT_VERIFY(player.playbackErrorCode().empty());
+        NT_COMPARE(requests, reqBefore);
 
         // 2. Playing 2-track queue: seek past end advances cleanly to track 2.
         player.resetQueue({t1, t2});
         player.playAt(0);
-        QTRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing && backend->position() >= 250, 5000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing && backend->position() >= 250, 5000);
         player.seekTo(30000000);
-        QTRY_VERIFY_WITH_TIMEOUT(player.queueIndex() == 1
+        NT_TRY_VERIFY_WITH_TIMEOUT(player.queueIndex() == 1
                                      && backend->state() == PlaybackBackend::State::Playing
                                      && backend->position() >= 150,
                                  5000);
-        QVERIFY(player.playbackErrorCode().empty());
+        NT_VERIFY(player.playbackErrorCode().empty());
 
         // 3. Paused track: seek past end clamps near duration without error.
         player.pause();
-        QTRY_COMPARE_WITH_TIMEOUT(backend->state(), PlaybackBackend::State::Paused, 3000);
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend->state(), PlaybackBackend::State::Paused, 3000);
         player.seekTo(30000000);
-        QTRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Paused
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Paused
                                      && backend->position() >= 28000 && backend->position() <= 30000,
                                  5000);
-        QVERIFY(player.playbackErrorCode().empty());
+        NT_VERIFY(player.playbackErrorCode().empty());
         player.stop();
     }
 
     void unrecoverableServiceSeekEmitsExplicitErrorCode()
     {
-        const QByteArray webm = makeWebmOpusBytes(60, /*withCues=*/false);
-        QVERIFY(webm.size() > 300 * 1024);
-        NativeTestTcpServer server;
-        QVERIFY(server.listen());
+        const std::string webm = makeWebmOpusBytes(60, /*withCues=*/false);
+        NT_VERIFY(webm.size() > 300 * 1024);
+        OwnedTcpServer server;
+        NT_VERIFY(server.listen());
 
         server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            socket->onDisconnected([socket] { socket->deleteLater(); });
             socket->onReadyRead([&, socket] {
-                if (!socket->peek(4096).contains("\r\n\r\n")) return;
-                socket->readAll();
+                if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                (void)socket->readAll();
                 socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/webm\r\nAccept-Ranges: bytes\r\nContent-Length: "
-                              + QByteArray::number(webm.size()) + "\r\nConnection: close\r\n\r\n" + webm);
+                              + std::to_string(webm.size()) + "\r\nConnection: close\r\n\r\n" + webm);
                 socket->disconnectFromHost();
             });
         });
@@ -2482,63 +2549,65 @@ private slots:
         backend.setSourceIdentity(MediaRef{"example.fetcher", "no-reresolve"}.toUri(), url);
         backend.setServiceStreamInfo(url, info);
         backend.play(url);
-        QTRY_VERIFY_WITH_TIMEOUT(backend.state() == PlaybackBackend::State::Playing && backend.position() >= 250, 5000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.state() == PlaybackBackend::State::Playing && backend.position() >= 250, 5000);
 
         backend.seek(45000);
-        QTRY_VERIFY_WITH_TIMEOUT(backend.state() == PlaybackBackend::State::Playing
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.state() == PlaybackBackend::State::Playing
                                      && backend.position() >= 45200 && backend.position() < 54000,
                                  8000);
 
         backend.seek(10000);
-        QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Error, 5000);
-        QCOMPARE(backend.lastErrorCode(), std::string("seek_failed"));
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Error, 5000);
+        NT_COMPARE(backend.lastErrorCode(), std::string("seek_failed"));
         backend.stop();
     }
 
     void backwardSeekDuringReadAndSmallBufferForwardSkipNeverDropBytes()
     {
         // Build deterministic 320 KiB payload where every 4-byte word encodes its index.
-        constexpr qint64 kTotalBytes = 320 * 1024;
-        QByteArray payload(static_cast<qsizetype>(kTotalBytes), Qt::Uninitialized);
-        for (qint64 i = 0; i < kTotalBytes / 4; ++i) {
-            const quint32 v = static_cast<quint32>(i);
+        constexpr std::int64_t kTotalBytes = 320 * 1024;
+        std::string payload(static_cast<std::size_t>(kTotalBytes), '\0');
+        for (std::int64_t i = 0; i < kTotalBytes / 4; ++i) {
+            const std::uint32_t v = static_cast<std::uint32_t>(i);
             std::memcpy(payload.data() + i * 4, &v, 4);
         }
 
         // 1. Concurrent backward in-buffer seeks while chunks trickle into a small buffer
         //    must retain spillover bytes and deliver an exact byte-for-byte stream.
         {
-            NativeTestTcpServer server;
-            QVERIFY(server.listen());
-            QPointer<NativeTestSocket> activeSocket;
-            qint64 sent = 0;
-            QTimer trickle;
-            trickle.setInterval(2);
+            OwnedTcpServer server;
+            NT_VERIFY(server.listen());
+            nt::TestSocket *activeSocket = nullptr;
+            std::int64_t sent = 0;
+            muzaiten::native::EventLoop::TimerId trickleId = 0;
+            const auto stopTrickle = nt::makeScopeGuard([&] {
+                if (trickleId != 0) muzaiten::native::EventLoop::requireCurrent().cancelTimer(trickleId);
+            });
             server.onNewConnection([&] {
                 auto *socket = server.nextPendingConnection();
                 activeSocket = socket;
-                socket->onDisconnected([socket] { socket->deleteLater(); });
                 socket->onReadyRead([&, socket] {
-                    if (!socket->peek(4096).contains("\r\n\r\n")) return;
-                    socket->readAll();
+                    if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                    (void)socket->readAll();
                     socket->write("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: "
-                                  + QByteArray::number(payload.size()) + "\r\nConnection: close\r\n\r\n");
+                                  + std::to_string(payload.size()) + "\r\nConnection: close\r\n\r\n");
                     // Send initial 48 KiB immediately, then trickle 16 KiB per tick.
-                    const qint64 first = 48 * 1024;
-                    socket->write(payload.constData(), first);
+                    const std::int64_t first = 48 * 1024;
+                    socket->write(std::string_view(payload.data(), static_cast<std::size_t>(first)));
                     sent = first;
-                    trickle.start();
+                    trickleId = muzaiten::native::EventLoop::requireCurrent().scheduleEvery(
+                        std::chrono::milliseconds(2), [&] {
+                            if (!activeSocket || static_cast<std::size_t>(sent) >= payload.size()) {
+                                muzaiten::native::EventLoop::requireCurrent().cancelTimer(trickleId);
+                                trickleId = 0;
+                                if (activeSocket) activeSocket->disconnectFromHost();
+                                return;
+                            }
+                            const std::int64_t chunk = std::min<std::int64_t>(16 * 1024, static_cast<std::int64_t>(payload.size()) - sent);
+                            activeSocket->write(std::string_view(payload.data() + sent, static_cast<std::size_t>(chunk)));
+                            sent += chunk;
+                        });
                 });
-            });
-            connect(&trickle, &QTimer::timeout, &server, [&] {
-                if (!activeSocket || sent >= payload.size()) {
-                    trickle.stop();
-                    if (activeSocket) activeSocket->disconnectFromHost();
-                    return;
-                }
-                const qint64 chunk = std::min<qint64>(16 * 1024, payload.size() - sent);
-                activeSocket->write(payload.constData() + sent, chunk);
-                sent += chunk;
             });
 
             HostStreamFetcher fetcher;
@@ -2550,54 +2619,53 @@ private slots:
             req.bitrateKbps = 512;
 
             auto session = fetcher.open(std::move(req));
-            QTRY_VERIFY_WITH_TIMEOUT(session->stats().windowEnd >= 48 * 1024, 3000);
+            NT_TRY_VERIFY_WITH_TIMEOUT(session->stats().windowEnd >= 48 * 1024, 3000);
 
             // Read forward near the end of the 64 KiB buffer, then seek back to 0 repeatedly
             // while network chunks are arriving, triggering the TOCTOU spillover path.
-            QByteArray collected;
-            collected.reserve(static_cast<qsizetype>(kTotalBytes));
+            std::string collected;
+            collected.reserve(static_cast<std::size_t>(kTotalBytes));
             int backwardSeeks = 0;
-            QElapsedTimer guard;
+            ElapsedTimer guard;
             guard.start();
             while (collected.size() < payload.size() && guard.elapsed() < 8000) {
                 if (backwardSeeks < 4) {
                     const auto st = session->stats();
                     if (st.readOffset >= 32 * 1024 && st.windowStart == 0 && !st.eof) {
-                        QVERIFY(session->requestSeek(0));
+                        NT_VERIFY(session->requestSeek(0));
                         collected.clear();
                         ++backwardSeeks;
                     }
                 }
                 std::int64_t offset = -1;
                 const std::string sliceStr = session->readBytes(4096, &offset);
-                const QByteArray slice(sliceStr.data(), static_cast<qsizetype>(sliceStr.size()));
-                if (!slice.isEmpty()) {
-                    QCOMPARE(offset, static_cast<qint64>(collected.size()));
-                    const QByteArray expected = payload.mid(static_cast<qsizetype>(offset), slice.size());
-                    QCOMPARE(slice, expected);
+                const std::string &slice = sliceStr;
+                if (!slice.empty()) {
+                    NT_COMPARE(offset, static_cast<std::int64_t>(collected.size()));
+                    const std::string expected = payload.substr(static_cast<std::size_t>(offset), slice.size());
+                    NT_COMPARE(slice, expected);
                     collected.append(slice);
                 } else {
-                    QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+                    NT_WAIT(5);
                 }
             }
-            QCOMPARE(collected.size(), payload.size());
-            QCOMPARE(collected, payload);
+            NT_COMPARE(collected.size(), payload.size());
+            NT_COMPARE(collected, payload);
             session->cancel();
         }
 
         // 2. Forward-skip with a 16 KiB buffer (smaller than 64 KiB reply read chunk)
         //    must land cleanly at the exact target offset without dropping trailing bytes.
         {
-            NativeTestTcpServer server;
-            QVERIFY(server.listen());
+            OwnedTcpServer server;
+            NT_VERIFY(server.listen());
             server.onNewConnection([&] {
                 auto *socket = server.nextPendingConnection();
-                socket->onDisconnected([socket] { socket->deleteLater(); });
                 socket->onReadyRead([&, socket] {
-                    if (!socket->peek(4096).contains("\r\n\r\n")) return;
-                    socket->readAll();
+                    if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                    (void)socket->readAll();
                     socket->write("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: "
-                                  + QByteArray::number(payload.size()) + "\r\nConnection: close\r\n\r\n" + payload);
+                                  + std::to_string(payload.size()) + "\r\nConnection: close\r\n\r\n" + payload);
                     socket->disconnectFromHost();
                 });
             });
@@ -2611,63 +2679,62 @@ private slots:
             req.allowSequentialForwardSkip = true;
 
             auto session = fetcher.open(std::move(req));
-            QTRY_VERIFY_WITH_TIMEOUT(session->stats().windowEnd >= 16 * 1024, 3000);
+            NT_TRY_VERIFY_WITH_TIMEOUT(session->stats().windowEnd >= 16 * 1024, 3000);
 
-            constexpr qint64 kSkipTarget = 100 * 1024;
-            QVERIFY(session->requestSeek(kSkipTarget));
+            constexpr std::int64_t kSkipTarget = 100 * 1024;
+            NT_VERIFY(session->requestSeek(kSkipTarget));
 
-            QByteArray tail;
-            tail.reserve(static_cast<qsizetype>(kTotalBytes - kSkipTarget));
-            QElapsedTimer guard;
+            std::string tail;
+            tail.reserve(static_cast<std::size_t>(kTotalBytes - kSkipTarget));
+            ElapsedTimer guard;
             guard.start();
             while (tail.size() < (kTotalBytes - kSkipTarget) && guard.elapsed() < 8000) {
                 std::int64_t offset = -1;
                 const std::string sliceStr = session->readBytes(4096, &offset);
-                const QByteArray slice(sliceStr.data(), static_cast<qsizetype>(sliceStr.size()));
-                if (!slice.isEmpty()) {
-                    QCOMPARE(offset, kSkipTarget + static_cast<qint64>(tail.size()));
-                    const QByteArray expected = payload.mid(static_cast<qsizetype>(offset), slice.size());
-                    QCOMPARE(slice, expected);
+                const std::string &slice = sliceStr;
+                if (!slice.empty()) {
+                    NT_COMPARE(offset, kSkipTarget + static_cast<std::int64_t>(tail.size()));
+                    const std::string expected = payload.substr(static_cast<std::size_t>(offset), slice.size());
+                    NT_COMPARE(slice, expected);
                     tail.append(slice);
                 } else {
-                    QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+                    NT_WAIT(5);
                 }
             }
-            QCOMPARE(tail.size(), static_cast<qsizetype>(kTotalBytes - kSkipTarget));
-            QCOMPARE(tail, payload.mid(static_cast<qsizetype>(kSkipTarget)));
+            NT_COMPARE(tail.size(), static_cast<std::size_t>(kTotalBytes - kSkipTarget));
+            NT_COMPARE(tail, payload.substr(static_cast<std::size_t>(kSkipTarget)));
             session->cancel();
         }
     }
 
     void purgeServiceOpeningsRevokesActiveRangeContinuation()
     {
-        const QByteArray wav = makeToneWavBytes(440.0, 4000, 44100);
-        QVERIFY(wav.size() > 160 * 1024);
-        NativeTestTcpServer server;
-        QVERIFY(server.listen());
-        QPointer<NativeTestSocket> firstSocket;
+        const std::string wav = makeToneWavBytes(440.0, 4000, 44100);
+        NT_VERIFY(wav.size() > 160 * 1024);
+        OwnedTcpServer server;
+        NT_VERIFY(server.listen());
+        nt::TestSocket * firstSocket;
         int requests = 0;
 
         server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            socket->onDisconnected([socket] { socket->deleteLater(); });
             socket->onReadyRead([&, socket] {
-                if (!socket->peek(4096).contains("\r\n\r\n")) return;
-                socket->readAll();
+                if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+                (void)socket->readAll();
                 ++requests;
                 if (requests == 1) {
                     firstSocket = socket;
                     socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nAccept-Ranges: bytes\r\n"
                                   "ETag: \"rev-1\"\r\nContent-Length: "
-                                  + QByteArray::number(wav.size()) + "\r\nConnection: keep-alive\r\n\r\n"
-                                  + wav.left(128 * 1024));
+                                  + std::to_string(wav.size()) + "\r\nConnection: keep-alive\r\n\r\n"
+                                  + wav.substr(0, 128 * 1024));
                 } else {
                     socket->write("HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\n"
                                   "ETag: \"rev-1\"\r\nContent-Range: bytes "
-                                  + QByteArray::number(128 * 1024) + "-" + QByteArray::number(wav.size() - 1)
-                                  + "/" + QByteArray::number(wav.size()) + "\r\nContent-Length: "
-                                  + QByteArray::number(wav.size() - 128 * 1024) + "\r\nConnection: close\r\n\r\n"
-                                  + wav.mid(128 * 1024));
+                                  + std::to_string(128 * 1024) + "-" + std::to_string(wav.size() - 1)
+                                  + "/" + std::to_string(wav.size()) + "\r\nContent-Length: "
+                                  + std::to_string(wav.size() - 128 * 1024) + "\r\nConnection: close\r\n\r\n"
+                                  + wav.substr(128 * 1024));
                     socket->disconnectFromHost();
                 }
             });
@@ -2692,20 +2759,19 @@ private slots:
         backend.setServiceStreamInfo(url, info);
         backend.play(url);
 
-        QTRY_VERIFY_WITH_TIMEOUT(backend.state() == PlaybackBackend::State::Playing && backend.position() >= 100, 3000);
-        QVERIFY(firstSocket != nullptr);
-        QCOMPARE(requests, 1);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.state() == PlaybackBackend::State::Playing && backend.position() >= 100, 3000);
+        NT_VERIFY(firstSocket != nullptr);
+        NT_COMPARE(requests, 1);
 
         // Revoking the active lease prevents any further HTTP Range continuation after disconnect.
         backend.purgeServiceOpenings("example.fetcher", "conn-1", "lease-1");
         firstSocket->disconnectFromHost();
 
-        QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Error, 5000);
-        QCOMPARE(backend.lastErrorCode(), std::string("continuation_rejected"));
-        QCOMPARE(requests, 1);
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Error, 5000);
+        NT_COMPARE(backend.lastErrorCode(), std::string("continuation_rejected"));
+        NT_COMPARE(requests, 1);
         backend.stop();
     }
 };
 
-QTEST_GUILESS_MAIN(HostStreamFetcherTest)
-#include "test_host_stream_fetcher.moc"
+NT_MAIN(HostStreamFetcherTest)

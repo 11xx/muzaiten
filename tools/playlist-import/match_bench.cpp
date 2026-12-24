@@ -1,6 +1,6 @@
 // Offline matcher benchmark: runs PlaylistMatcher over JSONL playlists against a
 // real library.sqlite and tallies/inspects the outcomes, for tuning the matcher
-// against real data. Dev tool — not part of the app, not a registered test.
+// against real data. Dev tool: not part of the app, not a registered test.
 // Point it at a COPY of a library DB (never the live store).
 //
 //   playlist_match_bench <library.sqlite> <playlist.jsonl> [more.jsonl ...] [--verbose]
@@ -14,13 +14,11 @@
 #include "search/RankConfig.h"
 #include "search/SearchIndex.h"
 
-#include <QCoreApplication>
-#include <QFileInfo>
-#include <QString>
-#include <QStringList>
-
 #include <algorithm>
 #include <cstdio>
+#include <filesystem>
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -40,48 +38,47 @@ const char *label(PlaylistMatcher::Decision d)
 
 int main(int argc, char **argv)
 {
-    QCoreApplication app(argc, argv);
-
-    QString libPath;
-    QStringList files;
+    std::string libPath;
+    std::vector<std::string> files;
     bool verbose = false;
     for (int i = 1; i < argc; ++i) {
-        const QString a = QString::fromLocal8Bit(argv[i]);
-        if (a == QStringLiteral("--verbose") || a == QStringLiteral("-v")) {
+        const std::string a(argv[i]);
+        if (a == "--verbose" || a == "-v") {
             verbose = true;
-        } else if (libPath.isEmpty()) {
+        } else if (libPath.empty()) {
             libPath = a;
         } else {
-            files << a;
+            files.push_back(a);
         }
     }
-    if (libPath.isEmpty() || files.isEmpty()) {
+    if (libPath.empty() || files.empty()) {
         std::fprintf(stderr, "usage: playlist_match_bench <library.sqlite> <playlist.jsonl ...> [--verbose]\n");
         return 2;
     }
 
-    Database db(QStringLiteral("match-bench"));
+    Database db("match-bench");
     if (!db.open(libPath)) {
-        std::fprintf(stderr, "open failed: %s\n", qPrintable(db.lastError()));
+        std::fprintf(stderr, "open failed: %s\n", db.lastError().c_str());
         return 1;
     }
     // Mirror the app: drop tracks excluded by the saved Search-ranking rules.
-    QVector<Search::SearchRecord> records = db.allTracksForSearch();
-    const Search::RankConfig rank =
-        Search::RankConfig::fromJsonString(db.setting(QStringLiteral("search.ranking")));
-    QVector<Search::ExcludeMatcher> excludes;
+    std::vector<Search::SearchRecord> records = db.allTracksForSearch();
+    const Search::RankConfig rank = Search::RankConfig::fromJsonString(db.setting("search.ranking"));
+    std::vector<Search::ExcludeMatcher> excludes;
     for (const Search::ExcludeRule &rule : rank.excludes) {
         Search::ExcludeMatcher matcher(rule);
         if (matcher.isValid()) {
-            excludes.append(matcher);
+            excludes.push_back(std::move(matcher));
         }
     }
     const int beforeExcl = static_cast<int>(records.size());
-    if (!excludes.isEmpty()) {
+    if (!excludes.empty()) {
         records.erase(std::remove_if(records.begin(), records.end(),
                           [&excludes](const Search::SearchRecord &rec) {
                               for (const Search::ExcludeMatcher &m : excludes) {
-                                  if (m.matches(rec)) { return true; }
+                                  if (m.matches(rec)) {
+                                      return true;
+                                  }
                               }
                               return false;
                           }),
@@ -93,12 +90,19 @@ int main(int argc, char **argv)
     Search::SearchIndex index;
     index.build(records);
 
-    int gM = 0, gA = 0, gMu = 0, gP = 0, gTotal = 0;
+    int gM = 0;
+    int gA = 0;
+    int gMu = 0;
+    int gP = 0;
+    int gTotal = 0;
     using D = PlaylistMatcher::Decision;
-    for (const QString &file : files) {
-        QString err;
+    for (const std::string &file : files) {
+        std::string err;
         const auto entries = PlaylistImport::parseFile(file, &err);
-        int m = 0, a = 0, mu = 0, p = 0;
+        int m = 0;
+        int a = 0;
+        int mu = 0;
+        int p = 0;
         for (const auto &e : entries) {
             const auto o = PlaylistMatcher::match(index, e);
             switch (o.decision) {
@@ -108,25 +112,31 @@ int main(int argc, char **argv)
             case D::Pending:     ++p;  break;
             }
             if (verbose) {
-                const QString src = e.artist.isEmpty()
-                    ? e.title : QStringLiteral("%1 - %2").arg(e.artist, e.title);
-                QString resolved;
+                const std::string src = e.artist.empty()
+                    ? e.title
+                    : (e.artist + " - " + e.title);
+                std::string resolved;
                 if (o.decision == D::Matched || o.decision == D::Approximate) {
-                    resolved = QStringLiteral("%1%% => %2").arg(o.confidence0To100).arg(o.best.path);
+                    resolved = std::to_string(o.confidence0To100) + "% => " + o.best.path;
                 } else if (o.decision == D::MultiMatch) {
-                    resolved = QStringLiteral("%1 candidates:").arg(o.candidatePaths.size());
-                    for (const QString &c : o.candidatePaths) {
-                        resolved += QStringLiteral("\n        - %1").arg(c);
+                    resolved = std::to_string(o.candidatePaths.size()) + " candidates:";
+                    for (const std::string &c : o.candidatePaths) {
+                        resolved += "\n        - " + c;
                     }
                 }
                 std::printf("  [%s] %-55s | %s\n", label(o.decision),
-                            qPrintable(src.left(55)), qPrintable(resolved));
+                            src.substr(0, 55).c_str(), resolved.c_str());
             }
         }
+        const std::string fileName = std::filesystem::path(file).filename().string();
         std::printf("%-52s n=%-5lld matched=%-4d approx=%-3d multi=%-4d pending=%-3d\n",
-                    qPrintable(QFileInfo(file).fileName().left(52)),
+                    fileName.substr(0, 52).c_str(),
                     static_cast<long long>(entries.size()), m, a, mu, p);
-        gM += m; gA += a; gMu += mu; gP += p; gTotal += static_cast<int>(entries.size());
+        gM += m;
+        gA += a;
+        gMu += mu;
+        gP += p;
+        gTotal += static_cast<int>(entries.size());
     }
     std::printf("---\nTOTAL n=%d  matched=%d (%.0f%%)  approx=%d  multi=%d  pending=%d\n",
                 gTotal, gM, gTotal ? 100.0 * gM / gTotal : 0.0, gA, gMu, gP);

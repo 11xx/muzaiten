@@ -1,19 +1,20 @@
 #include "app/ShutdownSignalGuard.h"
-
-#include <QCoreApplication>
-#include <QEventLoop>
-#include <QFile>
-#include <QScopeGuard>
-#include <QTest>
+#include "native/EventLoop.h"
+#include "native_test/NativeTest.h"
+#include "native_test/NativeTestSupport.h"
 
 #include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <fcntl.h>
+#include <filesystem>
 #include <memory>
 #include <pthread.h>
+#include <string>
+#include <string_view>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -100,28 +101,28 @@ void sentinelSignalHandler(int)
 
 void verifyRestoredAction(int sig, const struct sigaction &expected, int expectedMaskedSig, int expectedUnmaskedSig)
 {
-    struct sigaction restored{};
-    QCOMPARE(::sigaction(sig, nullptr, &restored), 0);
-    QVERIFY(restored.sa_handler == expected.sa_handler);
-    QCOMPARE(restored.sa_flags, expected.sa_flags);
-    QCOMPARE(sigismember(&restored.sa_mask, expectedMaskedSig), 1);
-    QCOMPARE(sigismember(&restored.sa_mask, expectedUnmaskedSig), 0);
+    struct sigaction restored {};
+    NT_COMPARE(::sigaction(sig, nullptr, &restored), 0);
+    NT_VERIFY(restored.sa_handler == expected.sa_handler);
+    NT_COMPARE(restored.sa_flags, expected.sa_flags);
+    NT_COMPARE(sigismember(&restored.sa_mask, expectedMaskedSig), 1);
+    NT_COMPARE(sigismember(&restored.sa_mask, expectedUnmaskedSig), 0);
 }
 
-void pumpChildEvents(QCoreApplication &app, std::chrono::milliseconds duration)
+void pumpChildEvents(muzaiten::native::EventLoop &loop, std::chrono::milliseconds duration)
 {
     const auto end = std::chrono::steady_clock::now() + duration;
     while (std::chrono::steady_clock::now() < end) {
-        app.processEvents(QEventLoop::AllEvents, 10);
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        (void)loop.runOnce(10);
     }
-    app.processEvents(QEventLoop::AllEvents, 10);
+    (void)loop.runOnce(0);
 }
 
-int runRepeatedSignalChild(int argc, char **argv, int sig, bool waitForCallback)
+int runRepeatedSignalChild(int sig, bool waitForCallback)
 {
-    QCoreApplication app(argc, argv);
-    sigset_t unblock{};
+    muzaiten::native::EventLoop loop;
+    muzaiten::native::EventLoopScope scope(&loop);
+    sigset_t unblock {};
     sigemptyset(&unblock);
     sigaddset(&unblock, SIGTERM);
     sigaddset(&unblock, SIGINT);
@@ -133,7 +134,7 @@ int runRepeatedSignalChild(int argc, char **argv, int sig, bool waitForCallback)
     if (waitForCallback) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (calls == 0 && std::chrono::steady_clock::now() < deadline) {
-            app.processEvents(QEventLoop::AllEvents, 50);
+            (void)loop.runOnce(50);
         }
         if (calls != 1) {
             return 2;
@@ -143,10 +144,11 @@ int runRepeatedSignalChild(int argc, char **argv, int sig, bool waitForCallback)
     return 3;
 }
 
-int runOverlappingThenRepeatChild(int argc, char **argv, int pausedSig, int racingSig, int repeatSig)
+int runOverlappingThenRepeatChild(int pausedSig, int racingSig, int repeatSig)
 {
-    QCoreApplication app(argc, argv);
-    sigset_t both{};
+    muzaiten::native::EventLoop loop;
+    muzaiten::native::EventLoopScope scope(&loop);
+    sigset_t both {};
     sigemptyset(&both);
     sigaddset(&both, SIGTERM);
     sigaddset(&both, SIGINT);
@@ -160,7 +162,7 @@ int runOverlappingThenRepeatChild(int argc, char **argv, int pausedSig, int raci
     ShutdownSignalGuard::setBeforeClaimFnForTesting(&pausedBeforeClaimHook);
 
     std::thread worker1([pausedSig] {
-        sigset_t unblockPaused{};
+        sigset_t unblockPaused {};
         sigemptyset(&unblockPaused);
         sigaddset(&unblockPaused, pausedSig);
         ::pthread_sigmask(SIG_UNBLOCK, &unblockPaused, nullptr);
@@ -179,7 +181,7 @@ int runOverlappingThenRepeatChild(int argc, char **argv, int pausedSig, int raci
     ShutdownSignalGuard::setBeforeClaimFnForTesting(nullptr);
 
     std::thread worker2([racingSig] {
-        sigset_t unblockRacing{};
+        sigset_t unblockRacing {};
         sigemptyset(&unblockRacing);
         sigaddset(&unblockRacing, racingSig);
         ::pthread_sigmask(SIG_UNBLOCK, &unblockRacing, nullptr);
@@ -192,18 +194,18 @@ int runOverlappingThenRepeatChild(int argc, char **argv, int pausedSig, int raci
 
     const auto callbackDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (calls == 0 && std::chrono::steady_clock::now() < callbackDeadline) {
-        app.processEvents(QEventLoop::AllEvents, 20);
+        (void)loop.runOnce(20);
     }
     if (calls != 1) {
         ::_exit(3);
     }
-    pumpChildEvents(app, std::chrono::milliseconds(50));
+    pumpChildEvents(loop, std::chrono::milliseconds(50));
     if (calls != 1) {
         ::_exit(4);
     }
 
-    struct sigaction currentTerm{};
-    struct sigaction currentInt{};
+    struct sigaction currentTerm {};
+    struct sigaction currentInt {};
     if (::sigaction(SIGTERM, nullptr, &currentTerm) != 0
         || ::sigaction(SIGINT, nullptr, &currentInt) != 0
         || (currentTerm.sa_flags & SA_SIGINFO) != 0
@@ -213,7 +215,7 @@ int runOverlappingThenRepeatChild(int argc, char **argv, int pausedSig, int raci
         ::_exit(5);
     }
 
-    sigset_t unblockRepeat{};
+    sigset_t unblockRepeat {};
     sigemptyset(&unblockRepeat);
     sigaddset(&unblockRepeat, repeatSig);
     ::pthread_sigmask(SIG_UNBLOCK, &unblockRepeat, nullptr);
@@ -223,15 +225,20 @@ int runOverlappingThenRepeatChild(int argc, char **argv, int pausedSig, int raci
 
 int waitForChildTermination(const char *mode)
 {
-    const QByteArray exe = QFile::encodeName(QCoreApplication::applicationFilePath());
+    std::error_code ec;
+    const auto selfPath = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (ec || selfPath.empty()) {
+        return -1;
+    }
+    const std::string exe = selfPath.string();
     const pid_t pid = ::fork();
     if (pid < 0) {
         return -1;
     }
     if (pid == 0) {
         ::setenv("MUZAITEN_SIGNAL_GUARD_CHILD_MODE", mode, 1);
-        char *const args[] = {const_cast<char *>(exe.constData()), nullptr};
-        ::execv(exe.constData(), args);
+        char *const args[] = {const_cast<char *>(exe.c_str()), nullptr};
+        ::execv(exe.c_str(), args);
         ::_exit(127);
     }
 
@@ -245,8 +252,36 @@ int waitForChildTermination(const char *mode)
 
 } // namespace
 
-class ShutdownSignalGuardTest final : public QObject {
-    Q_OBJECT
+class ShutdownSignalGuardTest final {
+public:
+    NT_SUITE(ShutdownSignalGuardTest)
+        NT_CASE(concurrentWriteDuringTeardownNeverHitsEbadf)
+        NT_CASE(delayedWriteAfterNextGuardInstallNeverWakesIt)
+        NT_CASE(delayedWriteAfterNextGuardSignalNeverFiresTwice)
+        NT_CASE(delayedClaimTermBeforeIdleSuccessorNeverWakesIt)
+        NT_CASE(delayedClaimTermBeforeSignaledSuccessorNeverFiresTwice)
+        NT_CASE(delayedClaimIntBeforeIdleSuccessorNeverWakesIt)
+        NT_CASE(delayedClaimIntBeforeSignaledSuccessorNeverFiresTwice)
+        NT_CASE(delayedCrossSignalTermThenIntBeforeLoadNeverWakesIdleSuccessor)
+        NT_CASE(delayedCrossSignalTermThenIntBeforeLoadNeverFiresSignaledSuccessorTwice)
+        NT_CASE(delayedCrossSignalIntThenTermBeforeLoadNeverWakesIdleSuccessor)
+        NT_CASE(delayedCrossSignalIntThenTermBeforeLoadNeverFiresSignaledSuccessorTwice)
+        NT_CASE(delayedBeforeLoadSkipsQuarantinedSlotAcrossRingWrap)
+        NT_CASE(fullSlotQuarantineRefusesReuseUntilHandlerCompletesTermThenInt)
+        NT_CASE(fullSlotQuarantineRefusesReuseUntilHandlerCompletesIntThenTerm)
+        NT_CASE(singleSigtermInvokesCallbackOnce)
+        NT_CASE(singleSigintInvokesCallbackOnce)
+        NT_CASE(sequentialCrossSignalTermThenIntInvokesCallbackOnce)
+        NT_CASE(sequentialCrossSignalIntThenTermInvokesCallbackOnce)
+        NT_CASE(simultaneousTermAndIntInvokeCallbackOnceAndResetBothDispositions)
+        NT_CASE(callbackMayDestroyGuard)
+        NT_CASE(repeatedSigtermTerminatesViaDefaultDisposition)
+        NT_CASE(repeatedSigtermAfterCallbackTerminatesViaDefaultDisposition)
+        NT_CASE(repeatedSigintTerminatesViaDefaultDisposition)
+        NT_CASE(repeatedSigintAfterCallbackTerminatesViaDefaultDisposition)
+        NT_CASE(overlappingSignalsAllowSingleCallbackAndRepeatSigtermTerminates)
+        NT_CASE(overlappingSignalsAllowSingleCallbackAndRepeatSigintTerminates)
+    NT_END_SUITE()
 
 private:
     enum class DelayedWriteOrder {
@@ -262,7 +297,7 @@ private:
     void runSingleSignalScenario(int sig);
     void runSequentialCrossSignalScenario(int firstSig, int secondSig);
 
-private slots:
+public:
     void concurrentWriteDuringTeardownNeverHitsEbadf();
     void delayedWriteAfterNextGuardInstallNeverWakesIt();
     void delayedWriteAfterNextGuardSignalNeverFiresTwice();
@@ -293,38 +328,38 @@ private slots:
 
 void ShutdownSignalGuardTest::runDelayedWriteScenario(DelayedWriteOrder order)
 {
-    struct sigaction customTerm{};
+    struct sigaction customTerm {};
     customTerm.sa_handler = &sentinelSignalHandler;
     sigemptyset(&customTerm.sa_mask);
     sigaddset(&customTerm.sa_mask, SIGUSR1);
     customTerm.sa_flags = SA_NODEFER;
 
-    struct sigaction customInt{};
+    struct sigaction customInt {};
     customInt.sa_handler = &sentinelSignalHandler;
     sigemptyset(&customInt.sa_mask);
     sigaddset(&customInt.sa_mask, SIGUSR2);
     customInt.sa_flags = SA_RESTART;
 
-    struct sigaction originalTerm{};
-    struct sigaction originalInt{};
-    QCOMPARE(::sigaction(SIGTERM, &customTerm, &originalTerm), 0);
-    QCOMPARE(::sigaction(SIGINT, &customInt, &originalInt), 0);
-    const auto restoreOriginalActions = qScopeGuard([&] {
+    struct sigaction originalTerm {};
+    struct sigaction originalInt {};
+    NT_COMPARE(::sigaction(SIGTERM, &customTerm, &originalTerm), 0);
+    NT_COMPARE(::sigaction(SIGINT, &customInt, &originalInt), 0);
+    const auto restoreOriginalActions = nt::makeScopeGuard([&] {
         ::sigaction(SIGTERM, &originalTerm, nullptr);
         ::sigaction(SIGINT, &originalInt, nullptr);
     });
 
-    struct sigaction installedTerm{};
-    struct sigaction installedInt{};
-    QCOMPARE(::sigaction(SIGTERM, nullptr, &installedTerm), 0);
-    QCOMPARE(::sigaction(SIGINT, nullptr, &installedInt), 0);
+    struct sigaction installedTerm {};
+    struct sigaction installedInt {};
+    NT_COMPARE(::sigaction(SIGTERM, nullptr, &installedTerm), 0);
+    NT_COMPARE(::sigaction(SIGINT, nullptr, &installedInt), 0);
 
-    sigset_t blockTerm{};
+    sigset_t blockTerm {};
     sigemptyset(&blockTerm);
     sigaddset(&blockTerm, SIGTERM);
-    sigset_t previousMask{};
-    QCOMPARE(::pthread_sigmask(SIG_BLOCK, &blockTerm, &previousMask), 0);
-    const auto restoreMask = qScopeGuard([&] {
+    sigset_t previousMask {};
+    NT_COMPARE(::pthread_sigmask(SIG_BLOCK, &blockTerm, &previousMask), 0);
+    const auto restoreMask = nt::makeScopeGuard([&] {
         ::pthread_sigmask(SIG_SETMASK, &previousMask, nullptr);
     });
 
@@ -334,7 +369,7 @@ void ShutdownSignalGuardTest::runDelayedWriteScenario(DelayedWriteOrder order)
     g_hookErrno.store(-1, std::memory_order_release);
 
     const auto previousWrite = ShutdownSignalGuard::setWriteFnForTesting(&pausedWriteHook);
-    const auto restoreWrite = qScopeGuard([&] {
+    const auto restoreWrite = nt::makeScopeGuard([&] {
         g_hookRelease.store(true, std::memory_order_release);
         ShutdownSignalGuard::setWriteFnForTesting(previousWrite);
     });
@@ -345,20 +380,20 @@ void ShutdownSignalGuardTest::runDelayedWriteScenario(DelayedWriteOrder order)
     std::unique_ptr<ShutdownSignalGuard> secondGuard;
 
     std::thread worker([&] {
-        sigset_t unblockTerm{};
+        sigset_t unblockTerm {};
         sigemptyset(&unblockTerm);
         sigaddset(&unblockTerm, SIGTERM);
         ::pthread_sigmask(SIG_UNBLOCK, &unblockTerm, nullptr);
         ::pthread_kill(::pthread_self(), SIGTERM);
     });
-    const auto joinWorker = qScopeGuard([&] {
+    const auto joinWorker = nt::makeScopeGuard([&] {
         g_hookRelease.store(true, std::memory_order_release);
         if (worker.joinable()) {
             worker.join();
         }
     });
 
-    QVERIFY(QTest::qWaitFor([] { return g_hookEntered.load(std::memory_order_acquire); }, 5000));
+    NT_VERIFY(nt::waitFor([] { return g_hookEntered.load(std::memory_order_acquire); }, 5000));
 
     // Destroy the first guard while the worker's signal handler is paused
     // before write(). Prior signal actions must be restored immediately while
@@ -372,49 +407,49 @@ void ShutdownSignalGuardTest::runDelayedWriteScenario(DelayedWriteOrder order)
     if (order == DelayedWriteOrder::ReleaseBeforeSecondGuard) {
         g_hookRelease.store(true, std::memory_order_release);
         worker.join();
-        QCOMPARE(g_hookResult.load(std::memory_order_acquire), ssize_t(1));
-        QCOMPARE(g_hookErrno.load(std::memory_order_acquire), 0);
-        QCOMPARE(guard1Calls, 0);
+        NT_COMPARE(g_hookResult.load(std::memory_order_acquire), ssize_t{1});
+        NT_COMPARE(g_hookErrno.load(std::memory_order_acquire), 0);
+        NT_COMPARE(guard1Calls, 0);
 
         secondGuard = std::make_unique<ShutdownSignalGuard>([&] { ++guard2Calls; });
-        QTest::qWait(50);
-        QCOMPARE(guard2Calls, 0);
+        NT_WAIT(50);
+        NT_COMPARE(guard2Calls, 0);
     } else if (order == DelayedWriteOrder::ReleaseAfterSecondGuard) {
         secondGuard = std::make_unique<ShutdownSignalGuard>([&] { ++guard2Calls; });
 
         g_hookRelease.store(true, std::memory_order_release);
         worker.join();
-        QCOMPARE(g_hookResult.load(std::memory_order_acquire), ssize_t(1));
-        QCOMPARE(g_hookErrno.load(std::memory_order_acquire), 0);
-        QCOMPARE(guard1Calls, 0);
+        NT_COMPARE(g_hookResult.load(std::memory_order_acquire), ssize_t{1});
+        NT_COMPARE(g_hookErrno.load(std::memory_order_acquire), 0);
+        NT_COMPARE(guard1Calls, 0);
 
-        QTest::qWait(50);
-        QCOMPARE(guard2Calls, 0);
+        NT_WAIT(50);
+        NT_COMPARE(guard2Calls, 0);
     } else {
         secondGuard = std::make_unique<ShutdownSignalGuard>([&] { ++guard2Calls; });
 
-        QCOMPARE(::pthread_sigmask(SIG_UNBLOCK, &blockTerm, nullptr), 0);
-        QCOMPARE(::raise(SIGTERM), 0);
-        QTRY_COMPARE(guard2Calls, 1);
+        NT_COMPARE(::pthread_sigmask(SIG_UNBLOCK, &blockTerm, nullptr), 0);
+        NT_COMPARE(::raise(SIGTERM), 0);
+        NT_TRY_COMPARE(guard2Calls, 1);
 
         g_hookRelease.store(true, std::memory_order_release);
         worker.join();
-        QCOMPARE(g_hookResult.load(std::memory_order_acquire), ssize_t(1));
-        QCOMPARE(g_hookErrno.load(std::memory_order_acquire), 0);
-        QCOMPARE(guard1Calls, 0);
+        NT_COMPARE(g_hookResult.load(std::memory_order_acquire), ssize_t{1});
+        NT_COMPARE(g_hookErrno.load(std::memory_order_acquire), 0);
+        NT_COMPARE(guard1Calls, 0);
 
-        QTest::qWait(50);
-        QCOMPARE(guard2Calls, 1);
+        NT_WAIT(50);
+        NT_COMPARE(guard2Calls, 1);
     }
 
     if (order != DelayedWriteOrder::ReleaseAfterSecondGuardSignal) {
         // After ignoring the retired guard's write, a real SIGTERM for the
         // successor guard must still fire its callback exactly once.
-        QCOMPARE(::pthread_sigmask(SIG_UNBLOCK, &blockTerm, nullptr), 0);
-        QCOMPARE(::raise(SIGTERM), 0);
-        QTRY_COMPARE(guard2Calls, 1);
-        QTest::qWait(50);
-        QCOMPARE(guard2Calls, 1);
+        NT_COMPARE(::pthread_sigmask(SIG_UNBLOCK, &blockTerm, nullptr), 0);
+        NT_COMPARE(::raise(SIGTERM), 0);
+        NT_TRY_COMPARE(guard2Calls, 1);
+        NT_WAIT(50);
+        NT_COMPARE(guard2Calls, 1);
     }
 
     secondGuard.reset();
@@ -426,39 +461,39 @@ void ShutdownSignalGuardTest::runDelayedClaimScenario(int retiredSig, int succes
 {
     const int otherSuccessorSig = (successorSig == SIGTERM) ? SIGINT : SIGTERM;
 
-    struct sigaction customTerm{};
+    struct sigaction customTerm {};
     customTerm.sa_handler = &sentinelSignalHandler;
     sigemptyset(&customTerm.sa_mask);
     sigaddset(&customTerm.sa_mask, SIGUSR1);
     customTerm.sa_flags = SA_NODEFER;
 
-    struct sigaction customInt{};
+    struct sigaction customInt {};
     customInt.sa_handler = &sentinelSignalHandler;
     sigemptyset(&customInt.sa_mask);
     sigaddset(&customInt.sa_mask, SIGUSR2);
     customInt.sa_flags = SA_RESTART;
 
-    struct sigaction originalTerm{};
-    struct sigaction originalInt{};
-    QCOMPARE(::sigaction(SIGTERM, &customTerm, &originalTerm), 0);
-    QCOMPARE(::sigaction(SIGINT, &customInt, &originalInt), 0);
-    const auto restoreOriginalActions = qScopeGuard([&] {
+    struct sigaction originalTerm {};
+    struct sigaction originalInt {};
+    NT_COMPARE(::sigaction(SIGTERM, &customTerm, &originalTerm), 0);
+    NT_COMPARE(::sigaction(SIGINT, &customInt, &originalInt), 0);
+    const auto restoreOriginalActions = nt::makeScopeGuard([&] {
         ::sigaction(SIGTERM, &originalTerm, nullptr);
         ::sigaction(SIGINT, &originalInt, nullptr);
     });
 
-    struct sigaction installedTerm{};
-    struct sigaction installedInt{};
-    QCOMPARE(::sigaction(SIGTERM, nullptr, &installedTerm), 0);
-    QCOMPARE(::sigaction(SIGINT, nullptr, &installedInt), 0);
+    struct sigaction installedTerm {};
+    struct sigaction installedInt {};
+    NT_COMPARE(::sigaction(SIGTERM, nullptr, &installedTerm), 0);
+    NT_COMPARE(::sigaction(SIGINT, nullptr, &installedInt), 0);
 
-    sigset_t blockBoth{};
+    sigset_t blockBoth {};
     sigemptyset(&blockBoth);
     sigaddset(&blockBoth, SIGTERM);
     sigaddset(&blockBoth, SIGINT);
-    sigset_t previousMask{};
-    QCOMPARE(::pthread_sigmask(SIG_BLOCK, &blockBoth, &previousMask), 0);
-    const auto restoreMask = qScopeGuard([&] {
+    sigset_t previousMask {};
+    NT_COMPARE(::pthread_sigmask(SIG_BLOCK, &blockBoth, &previousMask), 0);
+    const auto restoreMask = nt::makeScopeGuard([&] {
         ::pthread_sigmask(SIG_SETMASK, &previousMask, nullptr);
     });
 
@@ -466,7 +501,7 @@ void ShutdownSignalGuardTest::runDelayedClaimScenario(int retiredSig, int succes
     g_beforeClaimRelease.store(false, std::memory_order_release);
 
     const auto previousBeforeClaim = ShutdownSignalGuard::setBeforeClaimFnForTesting(&pausedBeforeClaimHook);
-    const auto restoreBeforeClaim = qScopeGuard([&] {
+    const auto restoreBeforeClaim = nt::makeScopeGuard([&] {
         g_beforeClaimRelease.store(true, std::memory_order_release);
         ShutdownSignalGuard::setBeforeClaimFnForTesting(previousBeforeClaim);
     });
@@ -474,25 +509,25 @@ void ShutdownSignalGuardTest::runDelayedClaimScenario(int retiredSig, int succes
     int guard1Calls = 0;
     auto guard = std::make_unique<ShutdownSignalGuard>([&] { ++guard1Calls; });
 
-    struct sigaction guard1Action{};
-    QCOMPARE(::sigaction(retiredSig, nullptr, &guard1Action), 0);
-    QVERIFY(guard1Action.sa_handler != SIG_DFL);
+    struct sigaction guard1Action {};
+    NT_COMPARE(::sigaction(retiredSig, nullptr, &guard1Action), 0);
+    NT_VERIFY(guard1Action.sa_handler != SIG_DFL);
 
     std::thread worker([retiredSig] {
-        sigset_t unblockRetired{};
+        sigset_t unblockRetired {};
         sigemptyset(&unblockRetired);
         sigaddset(&unblockRetired, retiredSig);
         ::pthread_sigmask(SIG_UNBLOCK, &unblockRetired, nullptr);
         ::pthread_kill(::pthread_self(), retiredSig);
     });
-    const auto joinWorker = qScopeGuard([&] {
+    const auto joinWorker = nt::makeScopeGuard([&] {
         g_beforeClaimRelease.store(true, std::memory_order_release);
         if (worker.joinable()) {
             worker.join();
         }
     });
 
-    QVERIFY(QTest::qWaitFor([] { return g_beforeClaimEntered.load(std::memory_order_acquire); }, 5000));
+    NT_VERIFY(nt::waitFor([] { return g_beforeClaimEntered.load(std::memory_order_acquire); }, 5000));
 
     // Destroy the first guard while its signal handler is paused after loading
     // the initial generation state and before claiming signal receipt.
@@ -505,56 +540,56 @@ void ShutdownSignalGuardTest::runDelayedClaimScenario(int retiredSig, int succes
     int guard2Calls = 0;
     auto secondGuard = std::make_unique<ShutdownSignalGuard>([&] { ++guard2Calls; });
 
-    struct sigaction secondGuardTarget{};
-    struct sigaction secondGuardOther{};
-    QCOMPARE(::sigaction(successorSig, nullptr, &secondGuardTarget), 0);
-    QCOMPARE(::sigaction(otherSuccessorSig, nullptr, &secondGuardOther), 0);
-    QVERIFY(secondGuardTarget.sa_handler != SIG_DFL);
-    QVERIFY(secondGuardOther.sa_handler != SIG_DFL);
-    QVERIFY(secondGuardTarget.sa_handler != guard1Action.sa_handler);
+    struct sigaction secondGuardTarget {};
+    struct sigaction secondGuardOther {};
+    NT_COMPARE(::sigaction(successorSig, nullptr, &secondGuardTarget), 0);
+    NT_COMPARE(::sigaction(otherSuccessorSig, nullptr, &secondGuardOther), 0);
+    NT_VERIFY(secondGuardTarget.sa_handler != SIG_DFL);
+    NT_VERIFY(secondGuardOther.sa_handler != SIG_DFL);
+    NT_VERIFY(secondGuardTarget.sa_handler != guard1Action.sa_handler);
 
-    sigset_t unblockSuccessor{};
+    sigset_t unblockSuccessor {};
     sigemptyset(&unblockSuccessor);
     sigaddset(&unblockSuccessor, successorSig);
 
     if (signalSuccessorFirst) {
-        QCOMPARE(::pthread_sigmask(SIG_UNBLOCK, &unblockSuccessor, nullptr), 0);
-        QCOMPARE(::raise(successorSig), 0);
-        QTRY_COMPARE(guard2Calls, 1);
+        NT_COMPARE(::pthread_sigmask(SIG_UNBLOCK, &unblockSuccessor, nullptr), 0);
+        NT_COMPARE(::raise(successorSig), 0);
+        NT_TRY_COMPARE(guard2Calls, 1);
 
         g_beforeClaimRelease.store(true, std::memory_order_release);
         worker.join();
-        QTest::qWait(50);
+        NT_WAIT(50);
 
-        struct sigaction currentTarget{};
-        struct sigaction currentOther{};
-        QCOMPARE(::sigaction(successorSig, nullptr, &currentTarget), 0);
-        QCOMPARE(::sigaction(otherSuccessorSig, nullptr, &currentOther), 0);
-        QVERIFY(currentTarget.sa_handler == SIG_DFL);
-        QVERIFY(currentOther.sa_handler == secondGuardOther.sa_handler);
-        QCOMPARE(guard1Calls, 0);
-        QCOMPARE(guard2Calls, 1);
+        struct sigaction currentTarget {};
+        struct sigaction currentOther {};
+        NT_COMPARE(::sigaction(successorSig, nullptr, &currentTarget), 0);
+        NT_COMPARE(::sigaction(otherSuccessorSig, nullptr, &currentOther), 0);
+        NT_VERIFY(currentTarget.sa_handler == SIG_DFL);
+        NT_VERIFY(currentOther.sa_handler == secondGuardOther.sa_handler);
+        NT_COMPARE(guard1Calls, 0);
+        NT_COMPARE(guard2Calls, 1);
     } else {
         g_beforeClaimRelease.store(true, std::memory_order_release);
         worker.join();
-        QTest::qWait(50);
+        NT_WAIT(50);
 
-        struct sigaction currentTarget{};
-        struct sigaction currentOther{};
-        QCOMPARE(::sigaction(successorSig, nullptr, &currentTarget), 0);
-        QCOMPARE(::sigaction(otherSuccessorSig, nullptr, &currentOther), 0);
-        QVERIFY(currentTarget.sa_handler == secondGuardTarget.sa_handler);
-        QVERIFY(currentOther.sa_handler == secondGuardOther.sa_handler);
-        QCOMPARE(guard1Calls, 0);
-        QCOMPARE(guard2Calls, 0);
+        struct sigaction currentTarget {};
+        struct sigaction currentOther {};
+        NT_COMPARE(::sigaction(successorSig, nullptr, &currentTarget), 0);
+        NT_COMPARE(::sigaction(otherSuccessorSig, nullptr, &currentOther), 0);
+        NT_VERIFY(currentTarget.sa_handler == secondGuardTarget.sa_handler);
+        NT_VERIFY(currentOther.sa_handler == secondGuardOther.sa_handler);
+        NT_COMPARE(guard1Calls, 0);
+        NT_COMPARE(guard2Calls, 0);
 
         // After ignoring the retired guard's signal, a real signal for the
         // successor guard must still fire its callback exactly once.
-        QCOMPARE(::pthread_sigmask(SIG_UNBLOCK, &unblockSuccessor, nullptr), 0);
-        QCOMPARE(::raise(successorSig), 0);
-        QTRY_COMPARE(guard2Calls, 1);
-        QTest::qWait(50);
-        QCOMPARE(guard2Calls, 1);
+        NT_COMPARE(::pthread_sigmask(SIG_UNBLOCK, &unblockSuccessor, nullptr), 0);
+        NT_COMPARE(::raise(successorSig), 0);
+        NT_TRY_COMPARE(guard2Calls, 1);
+        NT_WAIT(50);
+        NT_COMPARE(guard2Calls, 1);
     }
 
     secondGuard.reset();
@@ -565,39 +600,39 @@ void ShutdownSignalGuardTest::runDelayedClaimScenario(int retiredSig, int succes
 void ShutdownSignalGuardTest::runDelayedBeforeLoadScenario(
     int firstSig, int secondSig, bool signalSuccessorFirst, int intermediateGuards)
 {
-    struct sigaction customTerm{};
+    struct sigaction customTerm {};
     customTerm.sa_handler = &sentinelSignalHandler;
     sigemptyset(&customTerm.sa_mask);
     sigaddset(&customTerm.sa_mask, SIGUSR1);
     customTerm.sa_flags = SA_NODEFER;
 
-    struct sigaction customInt{};
+    struct sigaction customInt {};
     customInt.sa_handler = &sentinelSignalHandler;
     sigemptyset(&customInt.sa_mask);
     sigaddset(&customInt.sa_mask, SIGUSR2);
     customInt.sa_flags = SA_RESTART;
 
-    struct sigaction originalTerm{};
-    struct sigaction originalInt{};
-    QCOMPARE(::sigaction(SIGTERM, &customTerm, &originalTerm), 0);
-    QCOMPARE(::sigaction(SIGINT, &customInt, &originalInt), 0);
-    const auto restoreOriginalActions = qScopeGuard([&] {
+    struct sigaction originalTerm {};
+    struct sigaction originalInt {};
+    NT_COMPARE(::sigaction(SIGTERM, &customTerm, &originalTerm), 0);
+    NT_COMPARE(::sigaction(SIGINT, &customInt, &originalInt), 0);
+    const auto restoreOriginalActions = nt::makeScopeGuard([&] {
         ::sigaction(SIGTERM, &originalTerm, nullptr);
         ::sigaction(SIGINT, &originalInt, nullptr);
     });
 
-    struct sigaction installedTerm{};
-    struct sigaction installedInt{};
-    QCOMPARE(::sigaction(SIGTERM, nullptr, &installedTerm), 0);
-    QCOMPARE(::sigaction(SIGINT, nullptr, &installedInt), 0);
+    struct sigaction installedTerm {};
+    struct sigaction installedInt {};
+    NT_COMPARE(::sigaction(SIGTERM, nullptr, &installedTerm), 0);
+    NT_COMPARE(::sigaction(SIGINT, nullptr, &installedInt), 0);
 
-    sigset_t blockBoth{};
+    sigset_t blockBoth {};
     sigemptyset(&blockBoth);
     sigaddset(&blockBoth, SIGTERM);
     sigaddset(&blockBoth, SIGINT);
-    sigset_t previousMask{};
-    QCOMPARE(::pthread_sigmask(SIG_BLOCK, &blockBoth, &previousMask), 0);
-    const auto restoreMask = qScopeGuard([&] {
+    sigset_t previousMask {};
+    NT_COMPARE(::pthread_sigmask(SIG_BLOCK, &blockBoth, &previousMask), 0);
+    const auto restoreMask = nt::makeScopeGuard([&] {
         ::pthread_sigmask(SIG_SETMASK, &previousMask, nullptr);
     });
 
@@ -606,7 +641,7 @@ void ShutdownSignalGuardTest::runDelayedBeforeLoadScenario(
     g_beforeLoadSignal.store(0, std::memory_order_release);
 
     const auto previousBeforeLoad = ShutdownSignalGuard::setBeforeLoadFnForTesting(nullptr);
-    const auto restoreBeforeLoad = qScopeGuard([&] {
+    const auto restoreBeforeLoad = nt::makeScopeGuard([&] {
         g_beforeLoadRelease.store(true, std::memory_order_release);
         ShutdownSignalGuard::setBeforeLoadFnForTesting(previousBeforeLoad);
     });
@@ -614,36 +649,36 @@ void ShutdownSignalGuardTest::runDelayedBeforeLoadScenario(
     int guard1Calls = 0;
     auto guard = std::make_unique<ShutdownSignalGuard>([&] { ++guard1Calls; });
 
-    struct sigaction guard1Action{};
-    QCOMPARE(::sigaction(secondSig, nullptr, &guard1Action), 0);
-    QVERIFY(guard1Action.sa_handler != SIG_DFL);
+    struct sigaction guard1Action {};
+    NT_COMPARE(::sigaction(secondSig, nullptr, &guard1Action), 0);
+    NT_VERIFY(guard1Action.sa_handler != SIG_DFL);
 
-    sigset_t unblockFirst{};
+    sigset_t unblockFirst {};
     sigemptyset(&unblockFirst);
     sigaddset(&unblockFirst, firstSig);
-    QCOMPARE(::pthread_sigmask(SIG_UNBLOCK, &unblockFirst, nullptr), 0);
-    QCOMPARE(::raise(firstSig), 0);
-    QTRY_COMPARE(guard1Calls, 1);
-    QCOMPARE(::pthread_sigmask(SIG_BLOCK, &unblockFirst, nullptr), 0);
+    NT_COMPARE(::pthread_sigmask(SIG_UNBLOCK, &unblockFirst, nullptr), 0);
+    NT_COMPARE(::raise(firstSig), 0);
+    NT_TRY_COMPARE(guard1Calls, 1);
+    NT_COMPARE(::pthread_sigmask(SIG_BLOCK, &unblockFirst, nullptr), 0);
 
     ShutdownSignalGuard::setBeforeLoadFnForTesting(&pausedBeforeLoadHook);
 
     std::thread worker([secondSig] {
-        sigset_t unblockSecond{};
+        sigset_t unblockSecond {};
         sigemptyset(&unblockSecond);
         sigaddset(&unblockSecond, secondSig);
         ::pthread_sigmask(SIG_UNBLOCK, &unblockSecond, nullptr);
         ::pthread_kill(::pthread_self(), secondSig);
     });
-    const auto joinWorker = qScopeGuard([&] {
+    const auto joinWorker = nt::makeScopeGuard([&] {
         g_beforeLoadRelease.store(true, std::memory_order_release);
         if (worker.joinable()) {
             worker.join();
         }
     });
 
-    QVERIFY(QTest::qWaitFor([] { return g_beforeLoadEntered.load(std::memory_order_acquire); }, 5000));
-    QCOMPARE(g_beforeLoadSignal.load(std::memory_order_acquire), secondSig);
+    NT_VERIFY(nt::waitFor([] { return g_beforeLoadEntered.load(std::memory_order_acquire); }, 5000));
+    NT_COMPARE(g_beforeLoadSignal.load(std::memory_order_acquire), secondSig);
 
     // Destroy the first guard while the cross-signal handler is paused before
     // its first atomic state load.
@@ -655,61 +690,61 @@ void ShutdownSignalGuardTest::runDelayedBeforeLoadScenario(
 
     for (int i = 0; i < intermediateGuards; ++i) {
         ShutdownSignalGuard transient([] {});
-        struct sigaction transientAction{};
-        QCOMPARE(::sigaction(secondSig, nullptr, &transientAction), 0);
-        QVERIFY(transientAction.sa_handler != SIG_DFL);
-        QVERIFY(transientAction.sa_handler != guard1Action.sa_handler);
+        struct sigaction transientAction {};
+        NT_COMPARE(::sigaction(secondSig, nullptr, &transientAction), 0);
+        NT_VERIFY(transientAction.sa_handler != SIG_DFL);
+        NT_VERIFY(transientAction.sa_handler != guard1Action.sa_handler);
     }
 
     int guard2Calls = 0;
     auto secondGuard = std::make_unique<ShutdownSignalGuard>([&] { ++guard2Calls; });
 
-    struct sigaction secondGuardFirst{};
-    struct sigaction secondGuardSecond{};
-    QCOMPARE(::sigaction(firstSig, nullptr, &secondGuardFirst), 0);
-    QCOMPARE(::sigaction(secondSig, nullptr, &secondGuardSecond), 0);
-    QVERIFY(secondGuardFirst.sa_handler != SIG_DFL);
-    QVERIFY(secondGuardSecond.sa_handler != SIG_DFL);
-    QVERIFY(secondGuardSecond.sa_handler != guard1Action.sa_handler);
+    struct sigaction secondGuardFirst {};
+    struct sigaction secondGuardSecond {};
+    NT_COMPARE(::sigaction(firstSig, nullptr, &secondGuardFirst), 0);
+    NT_COMPARE(::sigaction(secondSig, nullptr, &secondGuardSecond), 0);
+    NT_VERIFY(secondGuardFirst.sa_handler != SIG_DFL);
+    NT_VERIFY(secondGuardSecond.sa_handler != SIG_DFL);
+    NT_VERIFY(secondGuardSecond.sa_handler != guard1Action.sa_handler);
 
     if (signalSuccessorFirst) {
-        QCOMPARE(::pthread_sigmask(SIG_UNBLOCK, &unblockFirst, nullptr), 0);
-        QCOMPARE(::raise(firstSig), 0);
-        QTRY_COMPARE(guard2Calls, 1);
+        NT_COMPARE(::pthread_sigmask(SIG_UNBLOCK, &unblockFirst, nullptr), 0);
+        NT_COMPARE(::raise(firstSig), 0);
+        NT_TRY_COMPARE(guard2Calls, 1);
 
         g_beforeLoadRelease.store(true, std::memory_order_release);
         worker.join();
-        QTest::qWait(50);
+        NT_WAIT(50);
 
-        struct sigaction currentFirst{};
-        struct sigaction currentSecond{};
-        QCOMPARE(::sigaction(firstSig, nullptr, &currentFirst), 0);
-        QCOMPARE(::sigaction(secondSig, nullptr, &currentSecond), 0);
-        QVERIFY(currentFirst.sa_handler == SIG_DFL);
-        QVERIFY(currentSecond.sa_handler == secondGuardSecond.sa_handler);
-        QCOMPARE(guard1Calls, 1);
-        QCOMPARE(guard2Calls, 1);
+        struct sigaction currentFirst {};
+        struct sigaction currentSecond {};
+        NT_COMPARE(::sigaction(firstSig, nullptr, &currentFirst), 0);
+        NT_COMPARE(::sigaction(secondSig, nullptr, &currentSecond), 0);
+        NT_VERIFY(currentFirst.sa_handler == SIG_DFL);
+        NT_VERIFY(currentSecond.sa_handler == secondGuardSecond.sa_handler);
+        NT_COMPARE(guard1Calls, 1);
+        NT_COMPARE(guard2Calls, 1);
     } else {
         g_beforeLoadRelease.store(true, std::memory_order_release);
         worker.join();
-        QTest::qWait(50);
+        NT_WAIT(50);
 
-        struct sigaction currentFirst{};
-        struct sigaction currentSecond{};
-        QCOMPARE(::sigaction(firstSig, nullptr, &currentFirst), 0);
-        QCOMPARE(::sigaction(secondSig, nullptr, &currentSecond), 0);
-        QVERIFY(currentFirst.sa_handler == secondGuardFirst.sa_handler);
-        QVERIFY(currentSecond.sa_handler == secondGuardSecond.sa_handler);
-        QCOMPARE(guard1Calls, 1);
-        QCOMPARE(guard2Calls, 0);
+        struct sigaction currentFirst {};
+        struct sigaction currentSecond {};
+        NT_COMPARE(::sigaction(firstSig, nullptr, &currentFirst), 0);
+        NT_COMPARE(::sigaction(secondSig, nullptr, &currentSecond), 0);
+        NT_VERIFY(currentFirst.sa_handler == secondGuardFirst.sa_handler);
+        NT_VERIFY(currentSecond.sa_handler == secondGuardSecond.sa_handler);
+        NT_COMPARE(guard1Calls, 1);
+        NT_COMPARE(guard2Calls, 0);
 
         // After ignoring the retired guard's pre-load delivery, a real signal
         // for the successor guard must still invoke its callback exactly once.
-        QCOMPARE(::pthread_sigmask(SIG_UNBLOCK, &unblockFirst, nullptr), 0);
-        QCOMPARE(::raise(firstSig), 0);
-        QTRY_COMPARE(guard2Calls, 1);
-        QTest::qWait(50);
-        QCOMPARE(guard2Calls, 1);
+        NT_COMPARE(::pthread_sigmask(SIG_UNBLOCK, &unblockFirst, nullptr), 0);
+        NT_COMPARE(::raise(firstSig), 0);
+        NT_TRY_COMPARE(guard2Calls, 1);
+        NT_WAIT(50);
+        NT_COMPARE(guard2Calls, 1);
     }
 
     secondGuard.reset();
@@ -719,51 +754,51 @@ void ShutdownSignalGuardTest::runDelayedBeforeLoadScenario(
 
 void ShutdownSignalGuardTest::runFullQuarantineScenario(int firstSig, int secondSig)
 {
-    struct sigaction customTerm{};
+    struct sigaction customTerm {};
     customTerm.sa_handler = &sentinelSignalHandler;
     sigemptyset(&customTerm.sa_mask);
     sigaddset(&customTerm.sa_mask, SIGUSR1);
     customTerm.sa_flags = SA_NODEFER;
 
-    struct sigaction customInt{};
+    struct sigaction customInt {};
     customInt.sa_handler = &sentinelSignalHandler;
     sigemptyset(&customInt.sa_mask);
     sigaddset(&customInt.sa_mask, SIGUSR2);
     customInt.sa_flags = SA_RESTART;
 
-    struct sigaction originalTerm{};
-    struct sigaction originalInt{};
-    QCOMPARE(::sigaction(SIGTERM, &customTerm, &originalTerm), 0);
-    QCOMPARE(::sigaction(SIGINT, &customInt, &originalInt), 0);
-    const auto restoreOriginalActions = qScopeGuard([&] {
+    struct sigaction originalTerm {};
+    struct sigaction originalInt {};
+    NT_COMPARE(::sigaction(SIGTERM, &customTerm, &originalTerm), 0);
+    NT_COMPARE(::sigaction(SIGINT, &customInt, &originalInt), 0);
+    const auto restoreOriginalActions = nt::makeScopeGuard([&] {
         ::sigaction(SIGTERM, &originalTerm, nullptr);
         ::sigaction(SIGINT, &originalInt, nullptr);
     });
 
-    struct sigaction installedTerm{};
-    struct sigaction installedInt{};
-    QCOMPARE(::sigaction(SIGTERM, nullptr, &installedTerm), 0);
-    QCOMPARE(::sigaction(SIGINT, nullptr, &installedInt), 0);
+    struct sigaction installedTerm {};
+    struct sigaction installedInt {};
+    NT_COMPARE(::sigaction(SIGTERM, nullptr, &installedTerm), 0);
+    NT_COMPARE(::sigaction(SIGINT, nullptr, &installedInt), 0);
 
-    sigset_t blockBoth{};
+    sigset_t blockBoth {};
     sigemptyset(&blockBoth);
     sigaddset(&blockBoth, SIGTERM);
     sigaddset(&blockBoth, SIGINT);
-    sigset_t previousMask{};
-    QCOMPARE(::pthread_sigmask(SIG_BLOCK, &blockBoth, &previousMask), 0);
-    const auto restoreMask = qScopeGuard([&] {
+    sigset_t previousMask {};
+    NT_COMPARE(::pthread_sigmask(SIG_BLOCK, &blockBoth, &previousMask), 0);
+    const auto restoreMask = nt::makeScopeGuard([&] {
         ::pthread_sigmask(SIG_SETMASK, &previousMask, nullptr);
     });
 
-    std::array<int, kQuarantineSlotCount> readFds{};
-    std::array<int, kQuarantineSlotCount> writeFds{};
+    std::array<int, kQuarantineSlotCount> readFds {};
+    std::array<int, kQuarantineSlotCount> writeFds {};
     readFds.fill(-1);
     writeFds.fill(-1);
     for (std::size_t i = 0; i < kQuarantineSlotCount; ++i) {
         g_multiBeforeLoadReadFds[i].store(-1, std::memory_order_release);
     }
 
-    const auto closePipes = qScopeGuard([&] {
+    const auto closePipes = nt::makeScopeGuard([&] {
         for (std::size_t i = 0; i < kQuarantineSlotCount; ++i) {
             g_multiBeforeLoadReadFds[i].store(-1, std::memory_order_release);
             if (readFds[i] >= 0) {
@@ -779,7 +814,7 @@ void ShutdownSignalGuardTest::runFullQuarantineScenario(int firstSig, int second
 
     for (std::size_t i = 0; i < kQuarantineSlotCount; ++i) {
         int fds[2]{-1, -1};
-        QCOMPARE(::pipe2(fds, O_CLOEXEC), 0);
+        NT_COMPARE(::pipe2(fds, O_CLOEXEC), 0);
         readFds[i] = fds[0];
         writeFds[i] = fds[1];
         g_multiBeforeLoadReadFds[i].store(readFds[i], std::memory_order_release);
@@ -789,13 +824,13 @@ void ShutdownSignalGuardTest::runFullQuarantineScenario(int firstSig, int second
     g_multiBeforeLoadEntered.store(0, std::memory_order_release);
 
     const auto previousBeforeLoad = ShutdownSignalGuard::setBeforeLoadFnForTesting(nullptr);
-    const auto restoreBeforeLoad = qScopeGuard([&] {
+    const auto restoreBeforeLoad = nt::makeScopeGuard([&] {
         ShutdownSignalGuard::setBeforeLoadFnForTesting(previousBeforeLoad);
     });
 
     std::vector<std::thread> workers;
     workers.reserve(kQuarantineSlotCount);
-    std::array<bool, kQuarantineSlotCount> released{};
+    std::array<bool, kQuarantineSlotCount> released {};
     released.fill(false);
 
     const auto releaseWorker = [&](std::size_t index) {
@@ -812,43 +847,45 @@ void ShutdownSignalGuardTest::runFullQuarantineScenario(int firstSig, int second
         }
     };
 
-    const auto joinWorkers = qScopeGuard([&] {
+    const auto joinWorkers = nt::makeScopeGuard([&] {
         for (std::size_t i = 0; i < kQuarantineSlotCount; ++i) {
             releaseWorker(i);
         }
     });
 
-    sigset_t unblockFirst{};
+    sigset_t unblockFirst {};
     sigemptyset(&unblockFirst);
     sigaddset(&unblockFirst, firstSig);
+
+    auto &loop = muzaiten::native::EventLoop::requireCurrent();
 
     void (*oldestHandler)(int) = nullptr;
     for (std::size_t i = 0; i < kQuarantineSlotCount; ++i) {
         int guardCalls = 0;
         auto guard = std::make_unique<ShutdownSignalGuard>([&] { ++guardCalls; });
 
-        struct sigaction activeFirst{};
-        struct sigaction activeSecond{};
-        QCOMPARE(::sigaction(firstSig, nullptr, &activeFirst), 0);
-        QCOMPARE(::sigaction(secondSig, nullptr, &activeSecond), 0);
-        QVERIFY(activeFirst.sa_handler != SIG_DFL && activeFirst.sa_handler != &sentinelSignalHandler);
-        QVERIFY(activeSecond.sa_handler != SIG_DFL && activeSecond.sa_handler != &sentinelSignalHandler);
+        struct sigaction activeFirst {};
+        struct sigaction activeSecond {};
+        NT_COMPARE(::sigaction(firstSig, nullptr, &activeFirst), 0);
+        NT_COMPARE(::sigaction(secondSig, nullptr, &activeSecond), 0);
+        NT_VERIFY(activeFirst.sa_handler != SIG_DFL && activeFirst.sa_handler != &sentinelSignalHandler);
+        NT_VERIFY(activeSecond.sa_handler != SIG_DFL && activeSecond.sa_handler != &sentinelSignalHandler);
         if (i == 0) {
             oldestHandler = activeSecond.sa_handler;
         }
 
-        QCOMPARE(::pthread_sigmask(SIG_UNBLOCK, &unblockFirst, nullptr), 0);
-        QCOMPARE(::raise(firstSig), 0);
+        NT_COMPARE(::pthread_sigmask(SIG_UNBLOCK, &unblockFirst, nullptr), 0);
+        NT_COMPARE(::raise(firstSig), 0);
         const auto callbackDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (guardCalls == 0 && std::chrono::steady_clock::now() < callbackDeadline) {
-            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            (void)loop.runOnce(10);
         }
-        QCOMPARE(guardCalls, 1);
-        QCOMPARE(::pthread_sigmask(SIG_BLOCK, &unblockFirst, nullptr), 0);
+        NT_COMPARE(guardCalls, 1);
+        NT_COMPARE(::pthread_sigmask(SIG_BLOCK, &unblockFirst, nullptr), 0);
 
         ShutdownSignalGuard::setBeforeLoadFnForTesting(&multiPausedBeforeLoadHook);
         workers.emplace_back([secondSig] {
-            sigset_t unblockSecond{};
+            sigset_t unblockSecond {};
             sigemptyset(&unblockSecond);
             sigaddset(&unblockSecond, secondSig);
             ::pthread_sigmask(SIG_UNBLOCK, &unblockSecond, nullptr);
@@ -861,7 +898,7 @@ void ShutdownSignalGuardTest::runFullQuarantineScenario(int firstSig, int second
                && std::chrono::steady_clock::now() < enterDeadline) {
             std::this_thread::sleep_for(std::chrono::microseconds(100));
         }
-        QCOMPARE(g_multiBeforeLoadEntered.load(std::memory_order_acquire), expectedEntered);
+        NT_COMPARE(g_multiBeforeLoadEntered.load(std::memory_order_acquire), expectedEntered);
 
         guard.reset();
         ShutdownSignalGuard::setBeforeLoadFnForTesting(previousBeforeLoad);
@@ -880,8 +917,8 @@ void ShutdownSignalGuardTest::runFullQuarantineScenario(int firstSig, int second
     // Releasing a quarantined handler while the unattached 129th guard is live
     // must not wake it, and must free that slot for reuse.
     releaseWorker(0);
-    QTest::qWait(50);
-    QCOMPARE(guard129Calls, 0);
+    NT_WAIT(50);
+    NT_COMPARE(guard129Calls, 0);
     verifyRestoredAction(SIGTERM, installedTerm, SIGUSR1, SIGUSR2);
     verifyRestoredAction(SIGINT, installedInt, SIGUSR2, SIGUSR1);
 
@@ -894,28 +931,28 @@ void ShutdownSignalGuardTest::runFullQuarantineScenario(int firstSig, int second
     int guard130Calls = 0;
     auto guard130 = std::make_unique<ShutdownSignalGuard>([&] { ++guard130Calls; });
 
-    struct sigaction guard130Term{};
-    struct sigaction guard130Int{};
-    QCOMPARE(::sigaction(SIGTERM, nullptr, &guard130Term), 0);
-    QCOMPARE(::sigaction(SIGINT, nullptr, &guard130Int), 0);
-    QVERIFY(guard130Term.sa_handler == oldestHandler);
-    QVERIFY(guard130Int.sa_handler == oldestHandler);
+    struct sigaction guard130Term {};
+    struct sigaction guard130Int {};
+    NT_COMPARE(::sigaction(SIGTERM, nullptr, &guard130Term), 0);
+    NT_COMPARE(::sigaction(SIGINT, nullptr, &guard130Int), 0);
+    NT_VERIFY(guard130Term.sa_handler == oldestHandler);
+    NT_VERIFY(guard130Int.sa_handler == oldestHandler);
 
     releaseWorker(1);
-    QTest::qWait(50);
-    QCOMPARE(guard130Calls, 0);
+    NT_WAIT(50);
+    NT_COMPARE(guard130Calls, 0);
 
-    sigset_t unblockTerm{};
+    sigset_t unblockTerm {};
     sigemptyset(&unblockTerm);
     sigaddset(&unblockTerm, SIGTERM);
-    QCOMPARE(::pthread_sigmask(SIG_UNBLOCK, &unblockTerm, nullptr), 0);
-    QCOMPARE(::raise(SIGTERM), 0);
-    QTRY_COMPARE(guard130Calls, 1);
-    QCOMPARE(::pthread_sigmask(SIG_BLOCK, &unblockTerm, nullptr), 0);
+    NT_COMPARE(::pthread_sigmask(SIG_UNBLOCK, &unblockTerm, nullptr), 0);
+    NT_COMPARE(::raise(SIGTERM), 0);
+    NT_TRY_COMPARE(guard130Calls, 1);
+    NT_COMPARE(::pthread_sigmask(SIG_BLOCK, &unblockTerm, nullptr), 0);
 
     releaseWorker(2);
-    QTest::qWait(50);
-    QCOMPARE(guard130Calls, 1);
+    NT_WAIT(50);
+    NT_COMPARE(guard130Calls, 1);
 
     guard130.reset();
     verifyRestoredAction(SIGTERM, installedTerm, SIGUSR1, SIGUSR2);
@@ -926,59 +963,59 @@ void ShutdownSignalGuardTest::runSingleSignalScenario(int sig)
 {
     const int otherSig = (sig == SIGTERM) ? SIGINT : SIGTERM;
 
-    struct sigaction customTerm{};
+    struct sigaction customTerm {};
     customTerm.sa_handler = &sentinelSignalHandler;
     sigemptyset(&customTerm.sa_mask);
     sigaddset(&customTerm.sa_mask, SIGUSR1);
     customTerm.sa_flags = SA_NODEFER;
 
-    struct sigaction customInt{};
+    struct sigaction customInt {};
     customInt.sa_handler = &sentinelSignalHandler;
     sigemptyset(&customInt.sa_mask);
     sigaddset(&customInt.sa_mask, SIGUSR2);
     customInt.sa_flags = SA_RESTART;
 
-    struct sigaction originalTerm{};
-    struct sigaction originalInt{};
-    QCOMPARE(::sigaction(SIGTERM, &customTerm, &originalTerm), 0);
-    QCOMPARE(::sigaction(SIGINT, &customInt, &originalInt), 0);
-    const auto restoreOriginalActions = qScopeGuard([&] {
+    struct sigaction originalTerm {};
+    struct sigaction originalInt {};
+    NT_COMPARE(::sigaction(SIGTERM, &customTerm, &originalTerm), 0);
+    NT_COMPARE(::sigaction(SIGINT, &customInt, &originalInt), 0);
+    const auto restoreOriginalActions = nt::makeScopeGuard([&] {
         ::sigaction(SIGTERM, &originalTerm, nullptr);
         ::sigaction(SIGINT, &originalInt, nullptr);
     });
 
-    struct sigaction installedTerm{};
-    struct sigaction installedInt{};
-    QCOMPARE(::sigaction(SIGTERM, nullptr, &installedTerm), 0);
-    QCOMPARE(::sigaction(SIGINT, nullptr, &installedInt), 0);
+    struct sigaction installedTerm {};
+    struct sigaction installedInt {};
+    NT_COMPARE(::sigaction(SIGTERM, nullptr, &installedTerm), 0);
+    NT_COMPARE(::sigaction(SIGINT, nullptr, &installedInt), 0);
 
-    sigset_t unblockTarget{};
+    sigset_t unblockTarget {};
     sigemptyset(&unblockTarget);
     sigaddset(&unblockTarget, sig);
-    sigset_t previousMask{};
-    QCOMPARE(::pthread_sigmask(SIG_UNBLOCK, &unblockTarget, &previousMask), 0);
-    const auto restoreMask = qScopeGuard([&] {
+    sigset_t previousMask {};
+    NT_COMPARE(::pthread_sigmask(SIG_UNBLOCK, &unblockTarget, &previousMask), 0);
+    const auto restoreMask = nt::makeScopeGuard([&] {
         ::pthread_sigmask(SIG_SETMASK, &previousMask, nullptr);
     });
 
     int calls = 0;
     auto guard = std::make_unique<ShutdownSignalGuard>([&] { ++calls; });
 
-    struct sigaction guardOther{};
-    QCOMPARE(::sigaction(otherSig, nullptr, &guardOther), 0);
-    QVERIFY(guardOther.sa_handler != SIG_DFL);
+    struct sigaction guardOther {};
+    NT_COMPARE(::sigaction(otherSig, nullptr, &guardOther), 0);
+    NT_VERIFY(guardOther.sa_handler != SIG_DFL);
 
-    QCOMPARE(::raise(sig), 0);
-    QTRY_COMPARE(calls, 1);
-    QTest::qWait(50);
-    QCOMPARE(calls, 1);
+    NT_COMPARE(::raise(sig), 0);
+    NT_TRY_COMPARE(calls, 1);
+    NT_WAIT(50);
+    NT_COMPARE(calls, 1);
 
-    struct sigaction currentTarget{};
-    struct sigaction currentOther{};
-    QCOMPARE(::sigaction(sig, nullptr, &currentTarget), 0);
-    QCOMPARE(::sigaction(otherSig, nullptr, &currentOther), 0);
-    QVERIFY(currentTarget.sa_handler == SIG_DFL);
-    QVERIFY(currentOther.sa_handler == guardOther.sa_handler);
+    struct sigaction currentTarget {};
+    struct sigaction currentOther {};
+    NT_COMPARE(::sigaction(sig, nullptr, &currentTarget), 0);
+    NT_COMPARE(::sigaction(otherSig, nullptr, &currentOther), 0);
+    NT_VERIFY(currentTarget.sa_handler == SIG_DFL);
+    NT_VERIFY(currentOther.sa_handler == guardOther.sa_handler);
 
     guard.reset();
     verifyRestoredAction(SIGTERM, installedTerm, SIGUSR1, SIGUSR2);
@@ -987,58 +1024,58 @@ void ShutdownSignalGuardTest::runSingleSignalScenario(int sig)
 
 void ShutdownSignalGuardTest::runSequentialCrossSignalScenario(int firstSig, int secondSig)
 {
-    struct sigaction customTerm{};
+    struct sigaction customTerm {};
     customTerm.sa_handler = &sentinelSignalHandler;
     sigemptyset(&customTerm.sa_mask);
     sigaddset(&customTerm.sa_mask, SIGUSR1);
     customTerm.sa_flags = SA_NODEFER;
 
-    struct sigaction customInt{};
+    struct sigaction customInt {};
     customInt.sa_handler = &sentinelSignalHandler;
     sigemptyset(&customInt.sa_mask);
     sigaddset(&customInt.sa_mask, SIGUSR2);
     customInt.sa_flags = SA_RESTART;
 
-    struct sigaction originalTerm{};
-    struct sigaction originalInt{};
-    QCOMPARE(::sigaction(SIGTERM, &customTerm, &originalTerm), 0);
-    QCOMPARE(::sigaction(SIGINT, &customInt, &originalInt), 0);
-    const auto restoreOriginalActions = qScopeGuard([&] {
+    struct sigaction originalTerm {};
+    struct sigaction originalInt {};
+    NT_COMPARE(::sigaction(SIGTERM, &customTerm, &originalTerm), 0);
+    NT_COMPARE(::sigaction(SIGINT, &customInt, &originalInt), 0);
+    const auto restoreOriginalActions = nt::makeScopeGuard([&] {
         ::sigaction(SIGTERM, &originalTerm, nullptr);
         ::sigaction(SIGINT, &originalInt, nullptr);
     });
 
-    struct sigaction installedTerm{};
-    struct sigaction installedInt{};
-    QCOMPARE(::sigaction(SIGTERM, nullptr, &installedTerm), 0);
-    QCOMPARE(::sigaction(SIGINT, nullptr, &installedInt), 0);
+    struct sigaction installedTerm {};
+    struct sigaction installedInt {};
+    NT_COMPARE(::sigaction(SIGTERM, nullptr, &installedTerm), 0);
+    NT_COMPARE(::sigaction(SIGINT, nullptr, &installedInt), 0);
 
-    sigset_t unblockBoth{};
+    sigset_t unblockBoth {};
     sigemptyset(&unblockBoth);
     sigaddset(&unblockBoth, SIGTERM);
     sigaddset(&unblockBoth, SIGINT);
-    sigset_t previousMask{};
-    QCOMPARE(::pthread_sigmask(SIG_UNBLOCK, &unblockBoth, &previousMask), 0);
-    const auto restoreMask = qScopeGuard([&] {
+    sigset_t previousMask {};
+    NT_COMPARE(::pthread_sigmask(SIG_UNBLOCK, &unblockBoth, &previousMask), 0);
+    const auto restoreMask = nt::makeScopeGuard([&] {
         ::pthread_sigmask(SIG_SETMASK, &previousMask, nullptr);
     });
 
     int calls = 0;
     auto guard = std::make_unique<ShutdownSignalGuard>([&] { ++calls; });
 
-    QCOMPARE(::raise(firstSig), 0);
-    QTRY_COMPARE(calls, 1);
+    NT_COMPARE(::raise(firstSig), 0);
+    NT_TRY_COMPARE(calls, 1);
 
-    QCOMPARE(::raise(secondSig), 0);
-    QTest::qWait(50);
-    QCOMPARE(calls, 1);
+    NT_COMPARE(::raise(secondSig), 0);
+    NT_WAIT(50);
+    NT_COMPARE(calls, 1);
 
-    struct sigaction currentFirst{};
-    struct sigaction currentSecond{};
-    QCOMPARE(::sigaction(firstSig, nullptr, &currentFirst), 0);
-    QCOMPARE(::sigaction(secondSig, nullptr, &currentSecond), 0);
-    QVERIFY(currentFirst.sa_handler == SIG_DFL);
-    QVERIFY(currentSecond.sa_handler == SIG_DFL);
+    struct sigaction currentFirst {};
+    struct sigaction currentSecond {};
+    NT_COMPARE(::sigaction(firstSig, nullptr, &currentFirst), 0);
+    NT_COMPARE(::sigaction(secondSig, nullptr, &currentSecond), 0);
+    NT_VERIFY(currentFirst.sa_handler == SIG_DFL);
+    NT_VERIFY(currentSecond.sa_handler == SIG_DFL);
 
     guard.reset();
     verifyRestoredAction(SIGTERM, installedTerm, SIGUSR1, SIGUSR2);
@@ -1137,39 +1174,39 @@ void ShutdownSignalGuardTest::sequentialCrossSignalIntThenTermInvokesCallbackOnc
 
 void ShutdownSignalGuardTest::simultaneousTermAndIntInvokeCallbackOnceAndResetBothDispositions()
 {
-    struct sigaction customTerm{};
+    struct sigaction customTerm {};
     customTerm.sa_handler = &sentinelSignalHandler;
     sigemptyset(&customTerm.sa_mask);
     sigaddset(&customTerm.sa_mask, SIGUSR1);
     customTerm.sa_flags = SA_NODEFER;
 
-    struct sigaction customInt{};
+    struct sigaction customInt {};
     customInt.sa_handler = &sentinelSignalHandler;
     sigemptyset(&customInt.sa_mask);
     sigaddset(&customInt.sa_mask, SIGUSR2);
     customInt.sa_flags = SA_RESTART;
 
-    struct sigaction originalTerm{};
-    struct sigaction originalInt{};
-    QCOMPARE(::sigaction(SIGTERM, &customTerm, &originalTerm), 0);
-    QCOMPARE(::sigaction(SIGINT, &customInt, &originalInt), 0);
-    const auto restoreOriginalActions = qScopeGuard([&] {
+    struct sigaction originalTerm {};
+    struct sigaction originalInt {};
+    NT_COMPARE(::sigaction(SIGTERM, &customTerm, &originalTerm), 0);
+    NT_COMPARE(::sigaction(SIGINT, &customInt, &originalInt), 0);
+    const auto restoreOriginalActions = nt::makeScopeGuard([&] {
         ::sigaction(SIGTERM, &originalTerm, nullptr);
         ::sigaction(SIGINT, &originalInt, nullptr);
     });
 
-    struct sigaction installedTerm{};
-    struct sigaction installedInt{};
-    QCOMPARE(::sigaction(SIGTERM, nullptr, &installedTerm), 0);
-    QCOMPARE(::sigaction(SIGINT, nullptr, &installedInt), 0);
+    struct sigaction installedTerm {};
+    struct sigaction installedInt {};
+    NT_COMPARE(::sigaction(SIGTERM, nullptr, &installedTerm), 0);
+    NT_COMPARE(::sigaction(SIGINT, nullptr, &installedInt), 0);
 
-    sigset_t blockBoth{};
+    sigset_t blockBoth {};
     sigemptyset(&blockBoth);
     sigaddset(&blockBoth, SIGTERM);
     sigaddset(&blockBoth, SIGINT);
-    sigset_t previousMask{};
-    QCOMPARE(::pthread_sigmask(SIG_BLOCK, &blockBoth, &previousMask), 0);
-    const auto restoreMask = qScopeGuard([&] {
+    sigset_t previousMask {};
+    NT_COMPARE(::pthread_sigmask(SIG_BLOCK, &blockBoth, &previousMask), 0);
+    const auto restoreMask = nt::makeScopeGuard([&] {
         ::pthread_sigmask(SIG_SETMASK, &previousMask, nullptr);
     });
 
@@ -1182,7 +1219,7 @@ void ShutdownSignalGuardTest::simultaneousTermAndIntInvokeCallbackOnceAndResetBo
 
         auto spawnWorker = [&](int sig) {
             return std::thread([sig, &ready, &go] {
-                sigset_t unblockSig{};
+                sigset_t unblockSig {};
                 sigemptyset(&unblockSig);
                 sigaddset(&unblockSig, sig);
                 ::pthread_sigmask(SIG_UNBLOCK, &unblockSig, nullptr);
@@ -1202,16 +1239,16 @@ void ShutdownSignalGuardTest::simultaneousTermAndIntInvokeCallbackOnceAndResetBo
         termWorker.join();
         intWorker.join();
 
-        struct sigaction currentTerm{};
-        struct sigaction currentInt{};
-        QCOMPARE(::sigaction(SIGTERM, nullptr, &currentTerm), 0);
-        QCOMPARE(::sigaction(SIGINT, nullptr, &currentInt), 0);
-        QVERIFY(currentTerm.sa_handler == SIG_DFL);
-        QVERIFY(currentInt.sa_handler == SIG_DFL);
+        struct sigaction currentTerm {};
+        struct sigaction currentInt {};
+        NT_COMPARE(::sigaction(SIGTERM, nullptr, &currentTerm), 0);
+        NT_COMPARE(::sigaction(SIGINT, nullptr, &currentInt), 0);
+        NT_VERIFY(currentTerm.sa_handler == SIG_DFL);
+        NT_VERIFY(currentInt.sa_handler == SIG_DFL);
 
-        QTRY_COMPARE(calls, 1);
-        QTest::qWait(20);
-        QCOMPARE(calls, 1);
+        NT_TRY_COMPARE(calls, 1);
+        NT_WAIT(20);
+        NT_COMPARE(calls, 1);
 
         guard.reset();
         verifyRestoredAction(SIGTERM, installedTerm, SIGUSR1, SIGUSR2);
@@ -1221,38 +1258,38 @@ void ShutdownSignalGuardTest::simultaneousTermAndIntInvokeCallbackOnceAndResetBo
 
 void ShutdownSignalGuardTest::callbackMayDestroyGuard()
 {
-    struct sigaction customTerm{};
+    struct sigaction customTerm {};
     customTerm.sa_handler = &sentinelSignalHandler;
     sigemptyset(&customTerm.sa_mask);
     sigaddset(&customTerm.sa_mask, SIGUSR1);
     customTerm.sa_flags = SA_NODEFER;
 
-    struct sigaction customInt{};
+    struct sigaction customInt {};
     customInt.sa_handler = &sentinelSignalHandler;
     sigemptyset(&customInt.sa_mask);
     sigaddset(&customInt.sa_mask, SIGUSR2);
     customInt.sa_flags = SA_RESTART;
 
-    struct sigaction originalTerm{};
-    struct sigaction originalInt{};
-    QCOMPARE(::sigaction(SIGTERM, &customTerm, &originalTerm), 0);
-    QCOMPARE(::sigaction(SIGINT, &customInt, &originalInt), 0);
-    const auto restoreOriginalActions = qScopeGuard([&] {
+    struct sigaction originalTerm {};
+    struct sigaction originalInt {};
+    NT_COMPARE(::sigaction(SIGTERM, &customTerm, &originalTerm), 0);
+    NT_COMPARE(::sigaction(SIGINT, &customInt, &originalInt), 0);
+    const auto restoreOriginalActions = nt::makeScopeGuard([&] {
         ::sigaction(SIGTERM, &originalTerm, nullptr);
         ::sigaction(SIGINT, &originalInt, nullptr);
     });
 
-    struct sigaction installedTerm{};
-    struct sigaction installedInt{};
-    QCOMPARE(::sigaction(SIGTERM, nullptr, &installedTerm), 0);
-    QCOMPARE(::sigaction(SIGINT, nullptr, &installedInt), 0);
+    struct sigaction installedTerm {};
+    struct sigaction installedInt {};
+    NT_COMPARE(::sigaction(SIGTERM, nullptr, &installedTerm), 0);
+    NT_COMPARE(::sigaction(SIGINT, nullptr, &installedInt), 0);
 
-    sigset_t unblockTerm{};
+    sigset_t unblockTerm {};
     sigemptyset(&unblockTerm);
     sigaddset(&unblockTerm, SIGTERM);
-    sigset_t previousMask{};
-    QCOMPARE(::pthread_sigmask(SIG_UNBLOCK, &unblockTerm, &previousMask), 0);
-    const auto restoreMask = qScopeGuard([&] {
+    sigset_t previousMask {};
+    NT_COMPARE(::pthread_sigmask(SIG_UNBLOCK, &unblockTerm, &previousMask), 0);
+    const auto restoreMask = nt::makeScopeGuard([&] {
         ::pthread_sigmask(SIG_SETMASK, &previousMask, nullptr);
     });
 
@@ -1262,9 +1299,9 @@ void ShutdownSignalGuardTest::callbackMayDestroyGuard()
         ++calls;
         guard.reset();
     });
-    QCOMPARE(::raise(SIGTERM), 0);
-    QTRY_COMPARE(calls, 1);
-    QVERIFY(guard == nullptr);
+    NT_COMPARE(::raise(SIGTERM), 0);
+    NT_TRY_COMPARE(calls, 1);
+    NT_VERIFY(guard == nullptr);
     verifyRestoredAction(SIGTERM, installedTerm, SIGUSR1, SIGUSR2);
     verifyRestoredAction(SIGINT, installedInt, SIGUSR2, SIGUSR1);
 }
@@ -1272,75 +1309,72 @@ void ShutdownSignalGuardTest::callbackMayDestroyGuard()
 void ShutdownSignalGuardTest::repeatedSigtermTerminatesViaDefaultDisposition()
 {
     const int status = waitForChildTermination("term-term");
-    QVERIFY(status >= 0);
-    QVERIFY2(WIFSIGNALED(status), qPrintable(QStringLiteral("Expected signal termination, status=%1").arg(status)));
-    QCOMPARE(WTERMSIG(status), SIGTERM);
+    NT_VERIFY(status >= 0);
+    NT_VERIFY2(WIFSIGNALED(status), "Expected signal termination, status=" + std::to_string(status));
+    NT_COMPARE(WTERMSIG(status), SIGTERM);
 }
 
 void ShutdownSignalGuardTest::repeatedSigtermAfterCallbackTerminatesViaDefaultDisposition()
 {
     const int status = waitForChildTermination("term-term-after-callback");
-    QVERIFY(status >= 0);
-    QVERIFY2(WIFSIGNALED(status), qPrintable(QStringLiteral("Expected signal termination, status=%1").arg(status)));
-    QCOMPARE(WTERMSIG(status), SIGTERM);
+    NT_VERIFY(status >= 0);
+    NT_VERIFY2(WIFSIGNALED(status), "Expected signal termination, status=" + std::to_string(status));
+    NT_COMPARE(WTERMSIG(status), SIGTERM);
 }
 
 void ShutdownSignalGuardTest::repeatedSigintTerminatesViaDefaultDisposition()
 {
     const int status = waitForChildTermination("int-int");
-    QVERIFY(status >= 0);
-    QVERIFY2(WIFSIGNALED(status), qPrintable(QStringLiteral("Expected signal termination, status=%1").arg(status)));
-    QCOMPARE(WTERMSIG(status), SIGINT);
+    NT_VERIFY(status >= 0);
+    NT_VERIFY2(WIFSIGNALED(status), "Expected signal termination, status=" + std::to_string(status));
+    NT_COMPARE(WTERMSIG(status), SIGINT);
 }
 
 void ShutdownSignalGuardTest::repeatedSigintAfterCallbackTerminatesViaDefaultDisposition()
 {
     const int status = waitForChildTermination("int-int-after-callback");
-    QVERIFY(status >= 0);
-    QVERIFY2(WIFSIGNALED(status), qPrintable(QStringLiteral("Expected signal termination, status=%1").arg(status)));
-    QCOMPARE(WTERMSIG(status), SIGINT);
+    NT_VERIFY(status >= 0);
+    NT_VERIFY2(WIFSIGNALED(status), "Expected signal termination, status=" + std::to_string(status));
+    NT_COMPARE(WTERMSIG(status), SIGINT);
 }
 
 void ShutdownSignalGuardTest::overlappingSignalsAllowSingleCallbackAndRepeatSigtermTerminates()
 {
     const int status = waitForChildTermination("overlap-repeat-term");
-    QVERIFY(status >= 0);
-    QVERIFY2(WIFSIGNALED(status), qPrintable(QStringLiteral("Expected signal termination, status=%1").arg(status)));
-    QCOMPARE(WTERMSIG(status), SIGTERM);
+    NT_VERIFY(status >= 0);
+    NT_VERIFY2(WIFSIGNALED(status), "Expected signal termination, status=" + std::to_string(status));
+    NT_COMPARE(WTERMSIG(status), SIGTERM);
 }
 
 void ShutdownSignalGuardTest::overlappingSignalsAllowSingleCallbackAndRepeatSigintTerminates()
 {
     const int status = waitForChildTermination("overlap-repeat-int");
-    QVERIFY(status >= 0);
-    QVERIFY2(WIFSIGNALED(status), qPrintable(QStringLiteral("Expected signal termination, status=%1").arg(status)));
-    QCOMPARE(WTERMSIG(status), SIGINT);
+    NT_VERIFY(status >= 0);
+    NT_VERIFY2(WIFSIGNALED(status), "Expected signal termination, status=" + std::to_string(status));
+    NT_COMPARE(WTERMSIG(status), SIGINT);
 }
 
 int main(int argc, char **argv)
 {
-    const QByteArray childMode = qgetenv("MUZAITEN_SIGNAL_GUARD_CHILD_MODE");
+    const char *modeRaw = std::getenv("MUZAITEN_SIGNAL_GUARD_CHILD_MODE");
+    const std::string_view childMode = modeRaw != nullptr ? std::string_view(modeRaw) : std::string_view{};
     if (childMode == "term-term") {
-        return runRepeatedSignalChild(argc, argv, SIGTERM, false);
+        return runRepeatedSignalChild(SIGTERM, false);
     }
     if (childMode == "term-term-after-callback") {
-        return runRepeatedSignalChild(argc, argv, SIGTERM, true);
+        return runRepeatedSignalChild(SIGTERM, true);
     }
     if (childMode == "int-int") {
-        return runRepeatedSignalChild(argc, argv, SIGINT, false);
+        return runRepeatedSignalChild(SIGINT, false);
     }
     if (childMode == "int-int-after-callback") {
-        return runRepeatedSignalChild(argc, argv, SIGINT, true);
+        return runRepeatedSignalChild(SIGINT, true);
     }
     if (childMode == "overlap-repeat-term") {
-        return runOverlappingThenRepeatChild(argc, argv, SIGTERM, SIGINT, SIGTERM);
+        return runOverlappingThenRepeatChild(SIGTERM, SIGINT, SIGTERM);
     }
     if (childMode == "overlap-repeat-int") {
-        return runOverlappingThenRepeatChild(argc, argv, SIGINT, SIGTERM, SIGINT);
+        return runOverlappingThenRepeatChild(SIGINT, SIGTERM, SIGINT);
     }
-    QCoreApplication app(argc, argv);
-    ShutdownSignalGuardTest test;
-    return QTest::qExec(&test, argc, argv);
+    return nt::runSuite<ShutdownSignalGuardTest>("ShutdownSignalGuardTest", argc, argv);
 }
-
-#include "test_shutdown_signal_guard.moc"
