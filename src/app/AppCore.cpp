@@ -999,6 +999,8 @@ AppCore::~AppCore()
     completeShutdownReplies(false);
     invalidateAllScrobbleUploadPermits();
     m_alive.invalidate();
+    if (m_radioStartTimer) m_radioStartTimer->stop();
+    m_pendingRadioStart.reset();
     m_mprisConns.clear();
     m_nativeConns.clear();
     m_portableDisconnectConn.disconnect();
@@ -1090,6 +1092,8 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
     if (m_adHocAdmissionCancel) m_adHocAdmissionCancel->store(true, std::memory_order_release);
     ++m_radioRequestId;
     ++m_radioShuffleSyncId;
+    discardPendingRadioStart(/*emitEvent=*/false, /*closeStashedCatalogue=*/false, /*pushBacklog=*/true);
+    if (m_radioStartTimer) m_radioStartTimer->stop();
     cancelRadioStartPreparation();
     m_playbackStateKeeper->shutdown();
     m_queueSession->saveQueueState();
@@ -1515,6 +1519,14 @@ void AppCore::notifyCorePlaylistsChanged()
 {
     if (m_runtimeIpcV2 != nullptr) {
         m_runtimeIpcV2->notifyPlaylistsChanged();
+    }
+}
+
+void AppCore::markStartupComplete()
+{
+    m_startupComplete.store(true, std::memory_order_release);
+    if (m_runtimeIpcV2 != nullptr) {
+        m_runtimeIpcV2->scheduleCorePlaylistCacheWarmup();
     }
 }
 
@@ -2608,19 +2620,40 @@ void AppCore::setupMprisWiring()
         m_armedFingerprintUri.clear();
         m_armedFingerprintTrack.reset();
         if (m_playback) m_playback->setPlaybackFingerprintTarget({});
+        discardPendingRadioStart(/*emitEvent=*/true);
         clearDynamicQueueContinuation();
     }));
     m_nativeConns.push_back(m_player->queueReset.connectScoped(alive, [this]() {
         ++m_playbackIntent;
         ++m_transportIntent;
         if (!m_player->radioActive()) endRadioAutoplay();
-        if (!m_settingDynamicQueue) clearDynamicQueueContinuation();
+        if (!m_settingDynamicQueue) {
+            discardPendingRadioStart(/*emitEvent=*/true);
+            clearDynamicQueueContinuation();
+        }
     }));
     m_nativeConns.push_back(m_player->radioActiveChanged.connectScoped(alive, [this](bool active) {
         if (active) {
+            discardPendingRadioStart(/*emitEvent=*/true);
             clearDynamicQueueContinuation();
             startRadioAutoplay();
         } else endRadioAutoplay();
+    }));
+    m_nativeConns.push_back(m_player->queueUndoApplied.connectScoped(alive, [this](std::uint64_t opSeq) {
+        handlePendingRadioUndoApplied(opSeq);
+    }));
+    m_nativeConns.push_back(m_player->queueEndedNaturally.connectScoped(alive, [this](const Track &track) {
+        if (m_pendingRadioStart && m_pendingRadioStart->state == "pending"
+            && !m_pendingRadioStart->userExplicitlyStopped
+            && track.queueOccurrenceId == m_pendingRadioStart->seedOccurrenceId) {
+            m_pendingRadioStart->pendingPlayOnArrival = true;
+        }
+    }));
+    m_nativeConns.push_back(m_player->playbackStoppedExplicitly.connectScoped(alive, [this]() {
+        if (m_pendingRadioStart) {
+            m_pendingRadioStart->userExplicitlyStopped = true;
+            m_pendingRadioStart->pendingPlayOnArrival = false;
+        }
     }));
     const auto playbackIntentChanged = [this] {
         ++m_playbackIntent;
@@ -2639,7 +2672,20 @@ void AppCore::setupMprisWiring()
         alive, [transportIntentChanged](ShuffleMode) { transportIntentChanged(); }));
     m_nativeConns.push_back(m_player->queueChanged.connectScoped(alive, [this, playbackIntentChanged] {
         if (m_appendingContinuation || m_settingDynamicQueue) return;
+        if (m_pendingRadioStart && m_player->activeUndoOpSeq() != 0
+            && m_player->activeUndoOpSeq() == m_pendingRadioStart->initialUndoOpSeq) {
+            return;
+        }
         const auto &queue = m_player->queue();
+        if (m_pendingRadioStart) {
+            if (queue.empty() || m_player->indexOfOccurrence(m_pendingRadioStart->seedOccurrenceId) < 0) {
+                discardPendingRadioStart(/*emitEvent=*/true);
+            } else if (m_pendingRadioStart->state == "pending"
+                       && (queue.size() != 1
+                           || queue[0].queueOccurrenceId != m_pendingRadioStart->seedOccurrenceId)) {
+                m_pendingRadioStart->editedSinceStart = true;
+            }
+        }
         const std::string tail = queue.empty() ? std::string{} : queue.back().queueOccurrenceId;
         bool dropContinuation = queue.empty() || (m_serviceRadio && m_serviceRadio->tail != tail);
         if (m_dynamicQueueContinuation) {
@@ -2687,8 +2733,15 @@ void AppCore::setupMprisWiring()
         }
         updateMprisCapabilities();
         if (playing && m_player) {
+            if (m_pendingRadioStart) {
+                m_pendingRadioStart->pendingPlayOnArrival = false;
+                m_pendingRadioStart->userExplicitlyStopped = false;
+            }
             maybeTopUpDynamicQueue(m_player->queueIndex());
         } else {
+            if (state == PlaybackBackend::State::Paused && m_pendingRadioStart) {
+                m_pendingRadioStart->pendingPlayOnArrival = false;
+            }
             ++m_playbackIntent;
             ++m_transportIntent;
         }

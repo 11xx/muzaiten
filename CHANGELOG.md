@@ -116,6 +116,11 @@
 
 ### Changed
 
+- Starting Extension Radio now switches the queue to the seed track
+  immediately while radio tracks load, restores the previous queue on
+  failure, timeout, empty results, or cancel when unedited, and reverts in
+  one Undo step. Core playlist lists and paged playlist track snapshots are
+  served from a warm in-memory cache invalidated automatically on writes.
 - Classic Settings saves preferences as you edit them. Appearance groups
   Display and Layout, Queue owns playback placement and Autoplay, and
   volume, repeat and shuffle stay in the player. Keyboard shortcuts,

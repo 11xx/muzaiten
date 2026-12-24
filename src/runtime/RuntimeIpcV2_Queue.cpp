@@ -2144,37 +2144,30 @@ Json RuntimeIpcV2::handleExtensionRadioStart(const Json &args, const std::string
         return makeError("Extension radio is unavailable for this track", "unavailable");
     if (nj::getObjectOrEmpty(args, "target") != trackSessionJson(*session))
         return makeError("Extension radio target is stale", "stale_connection");
+    return m_core.beginServiceRadioStart(*session, *track, actor);
+}
 
-    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
-    if (!reply) {
-        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
-        return makeError("Deferred IPC reply is unavailable");
+Json RuntimeIpcV2::handleQueueRadioCancel(const Json &args)
+{
+    std::optional<std::uint64_t> id;
+    if (const Json *idVal = nj::findField(args, "id"); idVal != nullptr && !idVal->is_null()) {
+        if (idVal->is_number_integer() || idVal->is_number_unsigned()) {
+            const std::int64_t raw = nj::getInt64(args, "id", 0);
+            if (raw <= 0) return makeError("Radio request id must be positive", "invalid-request");
+            id = static_cast<std::uint64_t>(raw);
+        } else if (idVal->is_string()) {
+            const std::string &s = idVal->get_ref<const std::string &>();
+            std::uint64_t parsed = 0;
+            const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), parsed);
+            if (ec != std::errc{} || ptr != s.data() + s.size() || parsed == 0) {
+                return makeError("Radio request id must be a positive integer", "invalid-request");
+            }
+            id = parsed;
+        } else {
+            return makeError("Radio request id must be a positive integer", "invalid-request");
+        }
     }
-    const auto media = MediaRef::fromUri(track->path);
-    const auto occurrence = track->queueOccurrenceId;
-    const auto revision = m_core.m_player->queueRevision();
-    ExtensionRadioSeed seed;
-    seed.kind = "item";
-    seed.id = media->item;
-    m_core.m_extensions->startExtensionRadio(session->extension, seed, {},
-        [this, session, occurrence, revision, actor, reply = std::move(reply)](auto result) {
-            if (!result.ok() || !result.value)
-                return reply(makeError(result.error.message.empty() ? "Extension radio could not start"
-                                                                    : result.error.message,
-                                       result.error.code));
-            if (result.value->tracks.empty())
-                return reply(makeError("Extension radio returned no tracks", "empty-radio"));
-            const auto *current = navigationTrack(Json{{"occurrence_id", occurrence}});
-            if (!current || m_core.m_player->queueRevision() != revision
-                || m_core.m_extensions->readyTrackSession(*current, "radio") != session)
-                return reply(makeError("Extension radio target changed", "stale_navigation"));
-            auto receipt = m_core.startServiceRadioQueue(*session, *current, *result.value, actor);
-            if (nj::hasField(receipt, "error")) return reply(std::move(receipt));
-            receipt["started"] = true;
-            receipt["title"] = result.value->title;
-            reply(std::move(receipt));
-        }, session->connection.id);
-    return Json::object();
+    return m_core.cancelPendingServiceRadioStart(id);
 }
 
 Json RuntimeIpcV2::handleRadioRefresh(const Json &args)

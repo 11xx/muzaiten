@@ -2547,6 +2547,79 @@ Json RuntimeIpcV2::handleObservedPlaylists(const Json &args, const std::string &
 }
 
 
+void RuntimeIpcV2::invalidateCorePlaylistCaches()
+{
+    m_corePlaylistsListCache.reset();
+    m_corePlaylistTracksCache.clear();
+}
+
+void RuntimeIpcV2::invalidateCorePlaylistTracksCache()
+{
+    m_corePlaylistTracksCache.clear();
+}
+
+RuntimeIpcV2::CorePlaylistStamp RuntimeIpcV2::currentCorePlaylistStamp() const
+{
+    CorePlaylistStamp out;
+    if (m_shuttingDown || !m_core.m_selectedHistory) return out;
+    const auto fsStamp = LibraryReader::statCoreFileStamp(m_core.m_selectedHistory->corePath().filePath());
+    out.mainFile = {fsStamp.mainFile.exists, fsStamp.mainFile.dev, fsStamp.mainFile.ino,
+                    fsStamp.mainFile.size, fsStamp.mainFile.mtimeSec, fsStamp.mainFile.mtimeNsec};
+    out.walFile = {fsStamp.walFile.exists, fsStamp.walFile.dev, fsStamp.walFile.ino,
+                   fsStamp.walFile.size, fsStamp.walFile.mtimeSec, fsStamp.walFile.mtimeNsec};
+    out.commitEpoch = m_core.m_catalogueOwner ? m_core.m_catalogueOwner->coreCommitEpoch() : 0;
+    return out;
+}
+
+void RuntimeIpcV2::scheduleCorePlaylistCacheWarmup()
+{
+    if (m_shuttingDown || !m_core.m_selectedHistory) return;
+    m_corePlaylistsWarmTimer.start(25);
+}
+
+void RuntimeIpcV2::warmCorePlaylistsCache()
+{
+    if (m_shuttingDown || !m_core.m_selectedHistory || m_corePlaylistsWarmInFlight) return;
+    const std::string generation = m_core.ipcStoreGeneration();
+    const std::uint64_t revision = m_playlistsRevision;
+    const CorePlaylistStamp liveStamp = currentCorePlaylistStamp();
+    if (m_corePlaylistsListCache
+        && m_corePlaylistsListCache->generation == generation
+        && m_corePlaylistsListCache->playlistsRevision == revision
+        && liveStamp.valid()
+        && m_corePlaylistsListCache->stamp == liveStamp) {
+        return;
+    }
+    m_corePlaylistsWarmInFlight = true;
+    m_corePlaylistsWarmGuard = std::make_shared<muzaiten::native::AliveGuard>();
+    const auto guard = m_corePlaylistsWarmGuard;
+    const std::uint64_t commitEpochBefore = liveStamp.commitEpoch;
+    ensureLibraryReader()->corePlaylists(
+        guard->token(), 1, std::nullopt, /*includeItems=*/false,
+        [this, guard, generation, revision, commitEpochBefore](Async::Result<LibraryReader::PlaylistSnapshot> res) {
+            if (m_corePlaylistsWarmGuard == guard) m_corePlaylistsWarmInFlight = false;
+            if (m_shuttingDown || !res.ok() || !res.value || !res.value->fileStamp) return;
+            if (m_core.ipcStoreGeneration() != generation || m_playlistsRevision != revision) return;
+            const std::uint64_t commitEpochNow = m_core.m_catalogueOwner
+                ? m_core.m_catalogueOwner->coreCommitEpoch() : 0;
+            if (commitEpochNow != commitEpochBefore) return;
+            const auto &fs = *res.value->fileStamp;
+            CorePlaylistStamp stamp;
+            stamp.mainFile = {fs.mainFile.exists, fs.mainFile.dev, fs.mainFile.ino,
+                              fs.mainFile.size, fs.mainFile.mtimeSec, fs.mainFile.mtimeNsec};
+            stamp.walFile = {fs.walFile.exists, fs.walFile.dev, fs.walFile.ino,
+                             fs.walFile.size, fs.walFile.mtimeSec, fs.walFile.mtimeNsec};
+            stamp.commitEpoch = commitEpochBefore;
+            if (!stamp.valid()) return;
+            m_corePlaylistsListCache = CorePlaylistsListCache{
+                generation,
+                stamp,
+                revision,
+                std::move(res.value->playlists),
+            };
+        });
+}
+
 Json RuntimeIpcV2::handlePlaylistsList(const Json &args)
 {
     const int offset = parseClampedInt(args, "offset", 0, 0, kMaxCollectionLimit);
@@ -2554,34 +2627,74 @@ Json RuntimeIpcV2::handlePlaylistsList(const Json &args)
     const PlaylistPageEnvelope pageEnv = capturePlaylistPageEnvelope(m_core.m_ipc);
 
     if (m_core.m_selectedHistory) {
+        const auto buildReply = [offset, limit, pageEnv](const std::vector<Playlist> &playlists, std::uint64_t revision) {
+            const int total = static_cast<int>(playlists.size());
+            const auto [start, maxEnd] = computeCollectionSlice(total, offset, limit);
+            Json out{
+                {"revision", static_cast<std::int64_t>(revision)},
+                {"total_count", total},
+                {"offset", start},
+                {"limit", limit},
+            };
+            fillBoundedPlaylistReplyArray(out, "playlists", total, start, maxEnd, pageEnv,
+                                          [&playlists](int i) {
+                                              return playlistSummaryToJson(playlists.at(static_cast<std::size_t>(i)), 0, /*isCore=*/true);
+                                          });
+            return out;
+        };
+
+        const std::string generation = m_core.ipcStoreGeneration();
+        const std::uint64_t revision = m_playlistsRevision;
+        const CorePlaylistStamp liveStamp = currentCorePlaylistStamp();
+        if (m_corePlaylistsListCache
+            && m_corePlaylistsListCache->generation == generation
+            && m_corePlaylistsListCache->playlistsRevision == revision) {
+            if (liveStamp.valid() && m_corePlaylistsListCache->stamp == liveStamp) {
+                ++m_corePlaylistsListCacheHits;
+                return buildReply(m_corePlaylistsListCache->playlists, revision);
+            }
+            invalidateCorePlaylistCaches();
+        }
+
         auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
         if (!reply) {
             if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
             return makeError("Deferred IPC reply is unavailable");
         }
         auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
+        const std::uint64_t commitEpochBefore = liveStamp.commitEpoch;
+        ++m_corePlaylistsWorkerCalls;
         ensureLibraryReader()->corePlaylists(
             ctx->token(), 1, std::nullopt, /*includeItems=*/false,
-            [revision = m_playlistsRevision, offset, limit, pageEnv, ctx,
+            [this, generation, revision, commitEpochBefore, buildReply, ctx,
              reply = std::move(reply)](Async::Result<LibraryReader::PlaylistSnapshot> res) mutable {
                 if (!res.ok() || !res.value) {
                     reply(makeError(res.error.message.empty() ? "Playlists read failed" : res.error.message));
                     return;
                 }
-                const auto &playlists = res.value->playlists;
-                const int total = static_cast<int>(playlists.size());
-                const auto [start, maxEnd] = computeCollectionSlice(total, offset, limit);
-                Json out{
-                    {"revision", static_cast<std::int64_t>(revision)},
-                    {"total_count", total},
-                    {"offset", start},
-                    {"limit", limit},
-                };
-                fillBoundedPlaylistReplyArray(out, "playlists", total, start, maxEnd, pageEnv,
-                                              [&playlists](int i) {
-                                                  return playlistSummaryToJson(playlists.at(i), 0, /*isCore=*/true);
-                                              });
-                reply(std::move(out));
+                const std::uint64_t commitEpochNow = m_core.m_catalogueOwner
+                    ? m_core.m_catalogueOwner->coreCommitEpoch() : 0;
+                if (!m_shuttingDown && res.value->fileStamp
+                    && m_core.ipcStoreGeneration() == generation
+                    && m_playlistsRevision == revision
+                    && commitEpochNow == commitEpochBefore) {
+                    const auto &fs = *res.value->fileStamp;
+                    CorePlaylistStamp stamp;
+                    stamp.mainFile = {fs.mainFile.exists, fs.mainFile.dev, fs.mainFile.ino,
+                                      fs.mainFile.size, fs.mainFile.mtimeSec, fs.mainFile.mtimeNsec};
+                    stamp.walFile = {fs.walFile.exists, fs.walFile.dev, fs.walFile.ino,
+                                     fs.walFile.size, fs.walFile.mtimeSec, fs.walFile.mtimeNsec};
+                    stamp.commitEpoch = commitEpochBefore;
+                    if (stamp.valid()) {
+                        m_corePlaylistsListCache = CorePlaylistsListCache{
+                            generation,
+                            stamp,
+                            revision,
+                            res.value->playlists,
+                        };
+                    }
+                }
+                reply(buildReply(res.value->playlists, revision));
             });
         return Json::object();
     }
@@ -2641,17 +2754,116 @@ Json RuntimeIpcV2::handlePlaylistTracks(const Json &args)
     const PlaylistPageEnvelope pageEnv = capturePlaylistPageEnvelope(m_core.m_ipc);
 
     if (m_core.m_selectedHistory) {
+        const auto buildTracksReply = [this, offset, limit, pageEnv](
+            const Playlist &found, const std::vector<PlaylistItem> &items,
+            const std::unordered_map<std::string, Track> &tracks,
+            std::int64_t totalMs, const std::string &basis, std::uint64_t revision) {
+            const int total = static_cast<int>(items.size());
+            const auto [start, maxEnd] = computeCollectionSlice(total, offset, limit);
+            Json out{
+                {"revision", static_cast<std::int64_t>(revision)},
+                {"playlist_basis", basis},
+                {"playlist", playlistSummaryToJson(found, totalMs, /*isCore=*/true)},
+                {"total_count", total},
+                {"offset", start},
+                {"limit", limit},
+            };
+            std::vector<Track> sliceTracks;
+            sliceTracks.reserve(static_cast<std::size_t>(std::max(0, maxEnd - start)));
+            for (int i = start; i < maxEnd; ++i) {
+                const PlaylistItem &it = items.at(static_cast<std::size_t>(i));
+                Track track = mapValue(tracks, it.occurrenceId);
+                if (track.path.empty()) {
+                    track.path = it.trackPath;
+                    track.title = it.titleSnapshot;
+                    track.artistName = it.artistSnapshot;
+                    track.albumTitle = it.albumSnapshot;
+                    track.durationMs = it.durationMs;
+                    track.rating0To100 = it.fileRating0To100;
+                    track.effectiveRating0To100 = it.effectiveRating0To100;
+                }
+                sliceTracks.push_back(std::move(track));
+            }
+            m_core.hydrateExtensionTracks(sliceTracks, /*fresherLive=*/false, /*patchLiveQueue=*/false,
+                                          {}, /*allowCoreOpen=*/false);
+            TrackJsonContext trackCtx;
+            trackCtx.radioPickPaths = &m_core.m_radioPickPaths;
+            trackCtx.generatedOccurrenceIds = m_core.m_queueSession ? &m_core.m_queueSession->generatedOccurrenceIds() : nullptr;
+            trackCtx.core = &m_core;
+            fillBoundedPlaylistReplyArray(out, "items", total, start, maxEnd, pageEnv,
+                                          [this, &items, &sliceTracks, &trackCtx, start](int i) {
+                                              return playlistTrackJson(items.at(static_cast<std::size_t>(i)),
+                                                                       trackToJson(sliceTracks.at(static_cast<std::size_t>(i - start)), -1, &trackCtx));
+                                          });
+            return out;
+        };
+
+        const std::string generation = m_core.ipcStoreGeneration();
+        const std::uint64_t playlistsRev = m_playlistsRevision;
+        const std::uint64_t libraryRev = m_libraryRevision;
+        const std::uint64_t routingEpoch = m_serviceRoutingEpoch;
+        const CorePlaylistStamp liveStamp = currentCorePlaylistStamp();
+        if (!m_corePlaylistTracksCache.empty()) {
+            if (!liveStamp.valid()) {
+                m_corePlaylistTracksCache.clear();
+            } else {
+                for (auto it = m_corePlaylistTracksCache.begin(); it != m_corePlaylistTracksCache.end(); ++it) {
+                    if (it->generation != generation || it->stamp != liveStamp
+                        || it->playlistsRevision != playlistsRev
+                        || it->libraryRevision != libraryRev
+                        || it->routingEpoch != routingEpoch) {
+                        continue;
+                    }
+                    const bool matchesTarget = !coreId.empty()
+                        ? (it->coreId == coreId)
+                        : (id > 0 && it->id == id);
+                    if (matchesTarget) {
+                        if (it + 1 != m_corePlaylistTracksCache.end()) {
+                            std::rotate(it, it + 1, m_corePlaylistTracksCache.end());
+                        }
+                        const auto &entry = m_corePlaylistTracksCache.back();
+                        ++m_corePlaylistTracksCacheHits;
+                        return buildTracksReply(entry.playlist, entry.items, entry.tracks,
+                                                entry.totalDurationMs, entry.basis, playlistsRev);
+                    }
+                }
+                std::erase_if(m_corePlaylistTracksCache, [&](const CorePlaylistTracksSnapshot &e) {
+                    return e.generation != generation || e.stamp != liveStamp
+                        || e.playlistsRevision != playlistsRev
+                        || e.libraryRevision != libraryRev
+                        || e.routingEpoch != routingEpoch;
+                });
+            }
+        }
+
+        std::optional<std::string> targetCore = coreId.empty() ? std::nullopt : std::optional<std::string>(coreId);
+        if (!targetCore && id > 0 && m_corePlaylistsListCache
+            && m_corePlaylistsListCache->generation == generation
+            && m_corePlaylistsListCache->playlistsRevision == playlistsRev) {
+            if (liveStamp.valid() && m_corePlaylistsListCache->stamp == liveStamp) {
+                for (const Playlist &pl : m_corePlaylistsListCache->playlists) {
+                    if (pl.id == id && !pl.coreId.empty()) {
+                        targetCore = pl.coreId;
+                        break;
+                    }
+                }
+            } else {
+                invalidateCorePlaylistCaches();
+            }
+        }
+
         auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
         if (!reply) {
             if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
             return makeError("Deferred IPC reply is unavailable");
         }
-        const std::optional<std::string> targetCore = coreId.empty() ? std::nullopt : std::optional<std::string>(coreId);
         auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
+        const std::uint64_t commitEpochBefore = liveStamp.commitEpoch;
+        ++m_corePlaylistsWorkerCalls;
         ensureLibraryReader()->corePlaylists(
             ctx->token(), 1, targetCore, /*includeItems=*/true,
-            [this, ctx, id, coreId, offset, limit, pageEnv, revision = m_playlistsRevision,
-             reply = std::move(reply)](Async::Result<LibraryReader::PlaylistSnapshot> res) mutable {
+            [this, ctx, id, coreId, generation, playlistsRev, libraryRev, routingEpoch, commitEpochBefore,
+             buildTracksReply, reply = std::move(reply)](Async::Result<LibraryReader::PlaylistSnapshot> res) mutable {
                 if (!res.ok() || !res.value) {
                     reply(makeError(res.error.message.empty() ? "Playlist read failed" : res.error.message));
                     return;
@@ -2659,7 +2871,10 @@ Json RuntimeIpcV2::handlePlaylistTracks(const Json &args)
                 const std::string coreIdStd = coreId;
                 const Playlist *found = nullptr;
                 for (const Playlist &pl : res.value->playlists) {
-                    if ((!coreIdStd.empty() && pl.coreId == coreIdStd) || (id > 0 && pl.id == id)) {
+                    const bool matchesTarget = !coreIdStd.empty()
+                        ? (pl.coreId == coreIdStd)
+                        : (id > 0 && pl.id == id);
+                    if (matchesTarget) {
                         found = &pl;
                         break;
                     }
@@ -2671,37 +2886,54 @@ Json RuntimeIpcV2::handlePlaylistTracks(const Json &args)
                 const auto items = mapValue(res.value->items, found->id);
                 std::int64_t totalMs = 0;
                 for (const PlaylistItem &it : items) totalMs += std::max<std::int64_t>(0, it.durationMs);
-                const int total = static_cast<int>(items.size());
-                const auto [start, maxEnd] = computeCollectionSlice(total, offset, limit);
-                Json out{
-                    {"revision", static_cast<std::int64_t>(revision)},
-                    {"playlist_basis", playlistBasis(*found, items)},
-                    {"playlist", playlistSummaryToJson(*found, totalMs, /*isCore=*/true)},
-                    {"total_count", total},
-                    {"offset", start},
-                    {"limit", limit},
-                };
-                std::vector<Track> sliceTracks;
-                sliceTracks.reserve(std::max(0, maxEnd - start));
-                for (int i = start; i < maxEnd; ++i) {
-                    const PlaylistItem &it = items.at(i);
-                    Track track = mapValue(res.value->tracks, it.occurrenceId);
-                    if (track.path.empty()) {
-                        track.path = it.trackPath;
-                        track.title = it.titleSnapshot;
-                        track.artistName = it.artistSnapshot;
-                        track.albumTitle = it.albumSnapshot;
-                        track.durationMs = it.durationMs;
-                        track.rating0To100 = it.fileRating0To100;
-                        track.effectiveRating0To100 = it.effectiveRating0To100;
+                const std::string basis = playlistBasis(*found, items);
+                std::unordered_map<std::string, Track> playlistTracks;
+                playlistTracks.reserve(items.size());
+                for (const PlaylistItem &it : items) {
+                    if (const auto tIt = res.value->tracks.find(it.occurrenceId); tIt != res.value->tracks.end()) {
+                        playlistTracks.insert_or_assign(it.occurrenceId, tIt->second);
                     }
-                    sliceTracks.push_back(std::move(track));
                 }
-                m_core.hydrateExtensionTracks(sliceTracks, /*fresherLive=*/false, /*patchLiveQueue=*/false);
-                fillBoundedPlaylistReplyArray(out, "items", total, start, maxEnd, pageEnv,
-                                              [this, &items, &sliceTracks, start](int i) {
-                                                  return playlistTrackJson(items.at(i), serializeTrack(sliceTracks.at(i - start)));
-                                              });
+                Json out = buildTracksReply(*found, items, playlistTracks, totalMs, basis, playlistsRev);
+                const std::uint64_t commitEpochNow = m_core.m_catalogueOwner
+                    ? m_core.m_catalogueOwner->coreCommitEpoch() : 0;
+                if (!m_shuttingDown && res.value->fileStamp
+                    && m_core.ipcStoreGeneration() == generation
+                    && m_playlistsRevision == playlistsRev
+                    && m_libraryRevision == libraryRev
+                    && m_serviceRoutingEpoch == routingEpoch
+                    && commitEpochNow == commitEpochBefore) {
+                    const auto &fs = *res.value->fileStamp;
+                    CorePlaylistStamp stamp;
+                    stamp.mainFile = {fs.mainFile.exists, fs.mainFile.dev, fs.mainFile.ino,
+                                      fs.mainFile.size, fs.mainFile.mtimeSec, fs.mainFile.mtimeNsec};
+                    stamp.walFile = {fs.walFile.exists, fs.walFile.dev, fs.walFile.ino,
+                                     fs.walFile.size, fs.walFile.mtimeSec, fs.walFile.mtimeNsec};
+                    stamp.commitEpoch = commitEpochBefore;
+                    if (stamp.valid()) {
+                        std::erase_if(m_corePlaylistTracksCache, [&](const CorePlaylistTracksSnapshot &e) {
+                            return (!found->coreId.empty() && e.coreId == found->coreId)
+                                || (found->id > 0 && e.id == found->id);
+                        });
+                        if (m_corePlaylistTracksCache.size() >= kMaxCorePlaylistTrackSnapshots) {
+                            m_corePlaylistTracksCache.erase(m_corePlaylistTracksCache.begin());
+                        }
+                        m_corePlaylistTracksCache.push_back(CorePlaylistTracksSnapshot{
+                            found->coreId,
+                            found->id,
+                            generation,
+                            stamp,
+                            playlistsRev,
+                            libraryRev,
+                            routingEpoch,
+                            *found,
+                            items,
+                            std::move(playlistTracks),
+                            totalMs,
+                            basis,
+                        });
+                    }
+                }
                 reply(std::move(out));
             });
         return Json::object();
@@ -4355,7 +4587,10 @@ Json RuntimeIpcV2::handlePlaylistPlayOrEnqueue(const Json &args, bool play, cons
                 const std::string coreIdStd = coreId;
                 const Playlist *found = nullptr;
                 for (const Playlist &pl : res.value->playlists) {
-                    if ((!coreIdStd.empty() && pl.coreId == coreIdStd) || (id > 0 && pl.id == id)) {
+                    const bool matchesTarget = !coreIdStd.empty()
+                        ? (pl.coreId == coreIdStd)
+                        : (id > 0 && pl.id == id);
+                    if (matchesTarget) {
                         found = &pl;
                         break;
                     }

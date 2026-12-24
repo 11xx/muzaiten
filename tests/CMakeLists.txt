@@ -1267,6 +1267,14 @@ muzaiten_add_native_test(
     TIMEOUT 60
 )
 
+muzaiten_add_native_test(
+    TARGET test_immediate_radio_and_playlist_cache
+    SOURCES test_immediate_radio_and_playlist_cache.cpp
+    LIBS testlib::runtime
+    DEPENDS muzaiten
+    TIMEOUT 60
+)
+
 add_subdirectory(p4)
 
 set_tests_properties(test_version test_cli_version test_fold_han_notice test_arch_provider_gate

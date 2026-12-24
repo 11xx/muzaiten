@@ -663,21 +663,104 @@ bool QueueSession::detachObservedQueue()
 {
     if (!hasObservedLink()) return true;
     syncObservedQueue();
-    auto draft = m_observed;
+    const Object stashed = m_observed;
+    if (!commitDetachedObservedStash(stashed, /*removeObservedSetting=*/true)) return false;
+    m_observed = m_savedObserved = Object::object();
+    sourceChanged();
+    return true;
+}
+
+bool QueueSession::commitDetachedObservedStash(const Object &stashedObserved, bool removeObservedSetting)
+{
+    if (!stashedObserved.is_object() || stashedObserved.empty()) return true;
+    auto draft = stashedObserved;
+    const auto id = muzaiten::native::getString(muzaiten::native::getObjectOrEmpty(draft, "base"), "id");
     draft.erase("queue");
     draft.erase("order");
     draft.erase("links");
     draft.erase("tracks");
-    const auto key = draftKey(observedId());
+    const auto key = draftKey(id);
     if (version(draft) == version(muzaiten::native::getObjectOrEmpty(draft, "base")) && !draft.contains("undo"))
         draft = Object::object();
-    if (!save(m_state, key, draft) || !m_state.removeSetting("queue.observed")) {
+    if (!save(m_state, key, draft)) {
         failed("Could not save the playlist draft");
         return false;
     }
-    m_observed = m_savedObserved = Object::object();
-    sourceChanged();
+    if ((removeObservedSetting || !hasObservedLink()) && !m_state.removeSetting("queue.observed")) {
+        failed("Could not save the playlist draft");
+        return false;
+    }
     return true;
+}
+
+QueueSession::RadioRollbackStash QueueSession::captureRadioRollbackStash()
+{
+    if (hasObservedLink()) syncObservedQueue();
+    RadioRollbackStash stash;
+    stash.queueId = m_queueId;
+    stash.sourceKind = m_queueSourceKind;
+    stash.sourcePlaylistId = m_queueSourcePlaylistId;
+    stash.sourceName = m_queueSourceName;
+    stash.sourcePlaylistCoreId = m_queueSourcePlaylistCoreId;
+    stash.playlistSyncMode = m_playlistSyncMode;
+    stash.playlistLinks = m_playlistLinks;
+    stash.basePlaylistTracks = m_basePlaylistTracks;
+    stash.ephemeralOccurrenceIds = m_ephemeralOccurrenceIds;
+    stash.explicitEphemeralIds = m_explicitEphemeralIds;
+    stash.generatedIds = m_generatedIds;
+    stash.autoplayRun = m_autoplayRun;
+    stash.autoplayVia = m_autoplayVia;
+    stash.generatedProvenance = m_generatedProvenance;
+    stash.observed = m_observed;
+    stash.savedObserved = m_savedObserved;
+    stash.hadObservedLink = hasObservedLink();
+
+    const bool hadSourceChange = stash.hadObservedLink || m_queueSourceKind != "queue"
+        || m_queueSourcePlaylistId != 0 || !m_queueSourcePlaylistCoreId.empty() || !m_queueSourceName.empty();
+    const bool hadRun = !m_autoplayRun.empty();
+    // Detach observed link, backing playlist identity, and generated marks in
+    // memory only; persistent draft detachment is deferred until commit.
+    m_observed = Object::object();
+    m_savedObserved = Object::object();
+    m_queueSourceKind = "queue";
+    m_queueSourcePlaylistId = 0;
+    m_queueSourceName.clear();
+    m_queueSourcePlaylistCoreId.clear();
+    m_playlistLinks.clear();
+    m_basePlaylistTracks.clear();
+    m_ephemeralOccurrenceIds.clear();
+    m_explicitEphemeralIds.clear();
+    m_generatedIds.clear();
+    m_autoplayRun.clear();
+    m_autoplayVia.clear();
+    m_generatedProvenance.clear();
+    if (hadSourceChange) sourceChanged();
+    if (hadRun) autoplayRunChanged();
+    return stash;
+}
+
+void QueueSession::restoreRadioRollbackStash(const RadioRollbackStash &stash)
+{
+    const bool runChanged = m_autoplayRun != stash.autoplayRun;
+    m_queueId = stash.queueId;
+    m_queueSourceKind = stash.sourceKind;
+    m_queueSourcePlaylistId = stash.sourcePlaylistId;
+    m_queueSourceName = stash.sourceName;
+    m_queueSourcePlaylistCoreId = stash.sourcePlaylistCoreId;
+    m_playlistSyncMode = stash.playlistSyncMode;
+    m_playlistLinks = stash.playlistLinks;
+    m_basePlaylistTracks = stash.basePlaylistTracks;
+    m_ephemeralOccurrenceIds = stash.ephemeralOccurrenceIds;
+    m_explicitEphemeralIds = stash.explicitEphemeralIds;
+    m_generatedIds = stash.generatedIds;
+    m_autoplayRun = stash.autoplayRun;
+    m_autoplayVia = stash.autoplayVia;
+    m_generatedProvenance = stash.generatedProvenance;
+    m_observed = stash.observed;
+    m_savedObserved = stash.savedObserved;
+    scheduleQueueStateSave();
+    sourceChanged();
+    if (runChanged) autoplayRunChanged();
 }
 
 void QueueSession::projectObservedQueue(const std::string &actor)

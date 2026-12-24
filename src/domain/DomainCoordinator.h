@@ -148,6 +148,10 @@ public:
     // A frontend with an observer merges writer acknowledgements for dirty
     // observation. Only readPair pins and validates a publication cut.
     std::optional<PairedCut> currentCut() const;
+    std::uint64_t coreCommitEpoch() const noexcept
+    {
+        return coreCommitEpochCounter->load(std::memory_order_acquire);
+    }
 
     void observeBindingEvidence(muzaiten::native::AliveToken receiver, std::function<void()> observe);
     void observeQueueChanges(muzaiten::native::AliveToken receiver, std::function<void(bool)> observe);
@@ -235,6 +239,7 @@ private:
     muzaiten::native::NativeTimer historyIdleTimer;
     int historyIdleCloseMs = 30000;
     std::shared_ptr<std::atomic<std::uint64_t>> historyActivityEpoch = std::make_shared<std::atomic<std::uint64_t>>(0);
+    std::shared_ptr<std::atomic<std::uint64_t>> coreCommitEpochCounter = std::make_shared<std::atomic<std::uint64_t>>(0);
     std::shared_ptr<std::atomic_bool> reading, importing;
     std::deque<PendingRead> pendingReads;
     std::vector<std::function<void()>> closeCallbacks;

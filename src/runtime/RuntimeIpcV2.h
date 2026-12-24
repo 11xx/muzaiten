@@ -90,6 +90,11 @@ public:
     void notifyCoreRatingsChanged();
     void notifyLibraryChanged();
     void notifyPlaylistsChanged();
+    void scheduleCorePlaylistCacheWarmup();
+    std::uint64_t corePlaylistsListCacheHitsForTest() const noexcept { return m_corePlaylistsListCacheHits; }
+    std::uint64_t corePlaylistTracksCacheHitsForTest() const noexcept { return m_corePlaylistTracksCacheHits; }
+    std::uint64_t corePlaylistsWorkerCallsForTest() const noexcept { return m_corePlaylistsWorkerCalls; }
+    bool isCorePlaylistsListCacheWarmForTest() const noexcept { return m_corePlaylistsListCache.has_value(); }
     void notifyCurrentTrackChanged(const Track &track);
     void notifyCurrentTrackUpdated(const Track &track);
     void notifyDurationChanged(std::int64_t durationMs);
@@ -676,6 +681,7 @@ private:
     const Track *navigationTrack(const muzaiten::native::Json &args) const;
     muzaiten::native::Json handleTrackEntityDetail(const muzaiten::native::Json &args);
     muzaiten::native::Json handleExtensionRadioStart(const muzaiten::native::Json &args, const std::string &actor);
+    muzaiten::native::Json handleQueueRadioCancel(const muzaiten::native::Json &args);
     muzaiten::native::Json handleRadioStatus();
     muzaiten::native::Json handleRadioToggle(const muzaiten::native::Json &args);
     muzaiten::native::Json handleRadioRefresh(const muzaiten::native::Json &args);
@@ -742,10 +748,63 @@ private:
     void scheduleIdleMemoryTrim();
     void performIdleMemoryTrim();
 
+    void invalidateCorePlaylistCaches();
+    void invalidateCorePlaylistTracksCache();
+    void warmCorePlaylistsCache();
+
+    struct CoreFileStatStamp {
+        bool exists = false;
+        std::uint64_t dev = 0;
+        std::uint64_t ino = 0;
+        std::int64_t size = 0;
+        std::int64_t mtimeSec = 0;
+        std::int64_t mtimeNsec = 0;
+        bool operator==(const CoreFileStatStamp &) const = default;
+    };
+    struct CorePlaylistStamp {
+        CoreFileStatStamp mainFile;
+        CoreFileStatStamp walFile;
+        std::uint64_t commitEpoch = 0;
+        bool valid() const noexcept { return mainFile.exists; }
+        bool operator==(const CorePlaylistStamp &) const = default;
+    };
+    CorePlaylistStamp currentCorePlaylistStamp() const;
+
+    struct CorePlaylistsListCache {
+        std::string generation;
+        CorePlaylistStamp stamp;
+        std::uint64_t playlistsRevision = 0;
+        std::vector<Playlist> playlists;
+    };
+    struct CorePlaylistTracksSnapshot {
+        std::string coreId;
+        std::int64_t id = 0;
+        std::string generation;
+        CorePlaylistStamp stamp;
+        std::uint64_t playlistsRevision = 0;
+        std::uint64_t libraryRevision = 0;
+        std::uint64_t routingEpoch = 0;
+        Playlist playlist;
+        std::vector<PlaylistItem> items;
+        std::unordered_map<std::string, Track> tracks;
+        std::int64_t totalDurationMs = 0;
+        std::string basis;
+    };
+    static constexpr std::size_t kMaxCorePlaylistTrackSnapshots = 2;
+
     // Headless LibraryReader (lazy).
     std::unique_ptr<LibraryReader> m_libraryReader;
     std::uint64_t m_libraryRevision = 1;
     std::uint64_t m_playlistsRevision = 1;
+    std::uint64_t m_serviceRoutingEpoch = 1;
+    std::optional<CorePlaylistsListCache> m_corePlaylistsListCache;
+    std::vector<CorePlaylistTracksSnapshot> m_corePlaylistTracksCache;
+    std::uint64_t m_corePlaylistsListCacheHits = 0;
+    std::uint64_t m_corePlaylistTracksCacheHits = 0;
+    std::uint64_t m_corePlaylistsWorkerCalls = 0;
+    bool m_corePlaylistsWarmInFlight = false;
+    std::shared_ptr<muzaiten::native::AliveGuard> m_corePlaylistsWarmGuard;
+    muzaiten::native::NativeTimer m_corePlaylistsWarmTimer;
     muzaiten::native::NativeTimer m_libraryChangedTimer;
     muzaiten::native::NativeTimer m_idleMemoryTrimTimer;
     bool m_libraryChangedPending = false;

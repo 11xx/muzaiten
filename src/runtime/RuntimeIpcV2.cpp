@@ -121,7 +121,7 @@ std::string inferNoticeSeverity(const std::string &message)
         "rejected",     "corrupt",     "damaged",
         "missing",      "timed out",   "timeout",
         "unreachable",  "broken",      "invalid",
-        "unauthorized", "forbidden",
+        "unauthorized", "forbidden",   "no radio tracks",
     };
     for (const std::string &term : kErrorTerms) {
         if (lower.contains(term)) return "error";
@@ -443,6 +443,7 @@ bool legacyLabelsMatchGroup(const std::vector<std::string> &labels, const std::s
 RuntimeIpcV2::RuntimeIpcV2(AppCore &core)
     : m_core(core)
     , m_loop(&muzaiten::native::EventLoop::requireCurrent())
+    , m_corePlaylistsWarmTimer(*m_loop)
     , m_libraryChangedTimer(*m_loop)
     , m_idleMemoryTrimTimer(*m_loop)
     , m_artworkSyncDwellTimer(*m_loop)
@@ -450,6 +451,11 @@ RuntimeIpcV2::RuntimeIpcV2(AppCore &core)
     , m_artworkObservationFlushTimer(*m_loop)
 {
     const auto alive = m_alive.token();
+    m_corePlaylistsWarmTimer.setSingleShot(true);
+    m_corePlaylistsWarmTimer.setInterval(25);
+    m_corePlaylistsWarmTimer.onTimeout([this, alive]() {
+        if (alive.alive()) warmCorePlaylistsCache();
+    });
     m_libraryChangedTimer.setSingleShot(true);
     m_libraryChangedTimer.setInterval(10000);
     m_libraryChangedTimer.onTimeout([this, alive]() {
@@ -481,6 +487,10 @@ RuntimeIpcV2::~RuntimeIpcV2()
     m_shuttingDown = true;
     m_telemetry.shutdown();
     m_clientTelemetryStates.clear();
+    m_corePlaylistsWarmTimer.stop();
+    m_corePlaylistsWarmGuard.reset();
+    m_corePlaylistsWarmInFlight = false;
+    invalidateCorePlaylistCaches();
     m_libraryChangedTimer.stop();
     m_idleMemoryTrimTimer.stop();
     m_libraryChangedPending = false;
@@ -1050,6 +1060,7 @@ void RuntimeIpcV2::wireSignals()
             }));
         m_nativeConns.push_back(m_core.m_ratingSyncService->albumRatingChanged.connectScoped(alive, [this] {
             ++m_libraryRevision;
+            invalidateCorePlaylistTracksCache();
             publishDomainEvent("library", {"album_rating"});
         }));
     }
@@ -1072,6 +1083,8 @@ void RuntimeIpcV2::wireSignals()
         m_nativeConns.push_back(m_core.m_extensions->catalogueArtworkUpdated.connectScoped(
             alive, [this](const ExtensionArtwork::RouteImage &update) { onCatalogueArtworkUpdated(update); }));
         m_nativeConns.push_back(m_core.m_extensions->extensionsChanged.connectScoped(alive, [this] {
+            ++m_serviceRoutingEpoch;
+            invalidateCorePlaylistTracksCache();
             publishDomainEvent("extensions", {"extensions"});
         }));
         m_nativeConns.push_back(m_core.m_extensions->extensionSettingsChanged.connectScoped(
@@ -1081,6 +1094,8 @@ void RuntimeIpcV2::wireSignals()
             }));
         m_nativeConns.push_back(m_core.m_extensions->signInChanged.connectScoped(
             alive, [this](const std::string &extensionId) {
+                ++m_serviceRoutingEpoch;
+                invalidateCorePlaylistTracksCache();
                 publishDomainEvent("extensions", {"signin"},
                                    Json{{"extension_id", extensionId}});
             }));
@@ -1089,6 +1104,8 @@ void RuntimeIpcV2::wireSignals()
         }));
         m_nativeConns.push_back(m_core.m_extensions->serviceRoutingChanged.connectScoped(
             alive, [this](std::shared_ptr<const ServiceRoutingTable> routing) {
+                ++m_serviceRoutingEpoch;
+                invalidateCorePlaylistTracksCache();
                 if (m_libraryReader != nullptr) {
                     m_libraryReader->setServiceRouting(std::move(routing));
                 }
@@ -1292,6 +1309,7 @@ void RuntimeIpcV2::wireSignals()
             {"queue_autoplay_sources", m_core.queueAutoplaySourcesJson()},
             {"queue_autoplay_run", m_core.queueAutoplayRun()},
             {"queue_generated_start_index", m_core.queueGeneratedStartIndex()},
+            {"queue_radio_start", m_core.queueRadioStartJson()},
             {"status", m_core.ipcStatus()},
         });
     }));
@@ -1389,6 +1407,7 @@ void RuntimeIpcV2::onCoreCatalogueBound()
     invalidateArtworkSync();
     resetArtworkEvidence();
     resetArtworkSyncCoreReader();
+    invalidateCorePlaylistCaches();
     m_playlistHistory.clear();
     m_playlistImportPreviews.clear();
     // DomainCoordinator holds a single observer slot per change category;
@@ -1398,6 +1417,7 @@ void RuntimeIpcV2::onCoreCatalogueBound()
 void RuntimeIpcV2::notifyCoreRatingsChanged()
 {
     ++m_libraryRevision;
+    invalidateCorePlaylistTracksCache();
     if (m_searchWorker != nullptr && !m_shuttingDown) {
         m_searchWorker->post([w = m_searchWorker]() { w->buildIndex(); });
     }
@@ -1413,6 +1433,10 @@ void RuntimeIpcV2::beginShutdown(std::function<void()> done)
     m_shuttingDown = true;
     m_telemetry.shutdown();
     m_clientTelemetryStates.clear();
+    m_corePlaylistsWarmTimer.stop();
+    m_corePlaylistsWarmGuard.reset();
+    m_corePlaylistsWarmInFlight = false;
+    invalidateCorePlaylistCaches();
     m_libraryChangedTimer.stop();
     m_idleMemoryTrimTimer.stop();
     m_libraryChangedPending = false;
@@ -1518,6 +1542,7 @@ void RuntimeIpcV2::performIdleMemoryTrim()
     if (m_artworkSyncCoreReader) {
         m_artworkSyncCoreReader->shrinkMemory();
     }
+    invalidateCorePlaylistTracksCache();
     muzaiten::AllocatorTuning::reclaimUnusedMemory();
 }
 
@@ -1720,6 +1745,7 @@ void RuntimeIpcV2::flushLibraryChanged()
     m_libraryChangedPending = false;
     if (m_shuttingDown) return;
     ++m_libraryRevision;
+    invalidateCorePlaylistTracksCache();
     m_localArtworkMisses.clear();
     m_extensionArtworkMisses.clear();
     ++m_artworkGeneration;
@@ -1819,6 +1845,7 @@ void RuntimeIpcV2::notifyDurationChanged(std::int64_t durationMs)
 void RuntimeIpcV2::notifyPlaylistsChanged()
 {
     ++m_playlistsRevision;
+    invalidateCorePlaylistCaches();
     publishDomainEvent("playlists", {"playlists"}, Json{
         {"playlists_revision", static_cast<std::int64_t>(m_playlistsRevision)},
     });
@@ -1828,6 +1855,7 @@ void RuntimeIpcV2::notifyRatingChanged(const std::string &path, int effectiveRat
                                        const std::string &extensionConnectionId)
 {
     ++m_libraryRevision;
+    invalidateCorePlaylistTracksCache();
     const std::string pathStd = path;
     const std::string recordingStd = recordingSubject;
     if (m_searchWorker != nullptr && !m_shuttingDown) {
@@ -2070,6 +2098,7 @@ std::optional<Json> RuntimeIpcV2::dispatch(const std::string &command, const Jso
 
     // Radio, Taste, Ranking, Genre Curation
     if (command == "extension-radio-start") return handleExtensionRadioStart(args, effectiveActor);
+    if (command == "queue-radio-cancel") return handleQueueRadioCancel(args);
     if (command == "radio-status") return handleRadioStatus();
     if (command == "radio-toggle") return handleRadioToggle(args);
     if (command == "radio-refresh") return handleRadioRefresh(args);

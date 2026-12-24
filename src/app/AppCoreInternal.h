@@ -281,3 +281,37 @@ void assignExtensionIdentity(Track &track, const muzaiten::domain::CoreStore *co
                              const std::string &recording, const std::string &listing);
 
 } // namespace muzaiten::app_core_detail
+
+struct AppCore::PendingRadioStart {
+    std::uint64_t id = 0;
+    std::string state = "pending";
+    std::string seedOccurrenceId;
+    std::string seedPath;
+    ExtensionCatalogue::Session session;
+    std::string source;
+    std::string label;
+    std::string error;
+    std::string undoActor;
+    std::uint64_t initialUndoOpSeq = 0;
+    bool editedSinceStart = false;
+    bool pendingPlayOnArrival = false;
+    bool userExplicitlyStopped = false;
+
+    struct RollbackStash {
+        std::vector<Track> queue;
+        int currentIndex = -1;
+        std::string currentOccurrenceId;
+        int playNextInsertIndex = -1;
+        std::optional<AppCore::ServiceRadioContinuation> serviceRadio;
+        std::optional<AppCore::DynamicQueueContinuation> dynamicQueueContinuation;
+        std::string exhaustedTail;
+        std::string exhaustedSeed;
+        std::string exhaustedOrigin;
+        std::optional<bool> radioAutoplay;
+        bool wasLocalRadioActive = false;
+        QueueSession::RadioRollbackStash queueSession;
+        muzaiten::native::Json backlogSnapshot = muzaiten::native::Json::object();
+        bool hasObservedStash = false;
+    };
+    std::optional<RollbackStash> rollback;
+};

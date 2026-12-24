@@ -7115,8 +7115,14 @@ for line in sys.stdin:
     };
     if (grantRadio) {
         const auto failed = startRadio(asObj(rows.at(2)));
-        NT_VERIFY(!ok(failed));
-        NT_COMPARE(jStr(failed, std::string("code")), std::string("upstream_unavailable"));
+        NT_VERIFY2(ok(failed), std::string(jDump(failed)).c_str());
+        NT_VERIFY(jBool(failed, std::string("started")));
+        NT_VERIFY(jBool(failed, std::string("pending")));
+        NT_VERIFY(nt::waitFor([&] {
+            const auto st = client.request(std::string("status"));
+            return (!st.contains("queue_radio_start") || st.at("queue_radio_start").is_null())
+                && tracks() == rows;
+        }, 5000));
         NT_COMPARE(tracks(), rows);
         const auto playingSeed = [&] {
             const auto status = client.request(std::string("status"));
@@ -7128,6 +7134,12 @@ for line in sys.stdin:
         const auto started = startRadio(restored);
         NT_VERIFY2(ok(started), std::string(jDump(started)).c_str());
         NT_VERIFY(jBool(started, std::string("started")));
+        NT_VERIFY(jBool(started, std::string("pending")));
+        NT_VERIFY(nt::waitFor([&] {
+            const auto st = client.request(std::string("status"));
+            return (!st.contains("queue_radio_start") || st.at("queue_radio_start").is_null())
+                && tracks().size() == 2;
+        }, 5000));
         const auto radioRows = tracks();
         NT_COMPARE(radioRows.size(), 2);
         NT_COMPARE(jDump(jVal(asObj(radioRows.at(0)), std::string("occurrence_id"))), jDump(Json(jVal(restored, std::string("occurrence_id")))));

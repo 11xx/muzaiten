@@ -2467,6 +2467,29 @@ void LibraryReader::localCatalogue(muzaiten::native::AliveToken context, Async::
         });
 }
 
+LibraryReader::CoreFileStamp LibraryReader::statCoreFileStamp(const std::string &coreFilePath)
+{
+    const auto statOne = [](const std::string &path) -> FileStatStamp {
+        FileStatStamp out;
+        if (path.empty()) return out;
+        struct stat st{};
+        if (::stat(path.c_str(), &st) != 0) return out;
+        out.exists = true;
+        out.dev = static_cast<std::uint64_t>(st.st_dev);
+        out.ino = static_cast<std::uint64_t>(st.st_ino);
+        out.size = static_cast<std::int64_t>(st.st_size);
+        out.mtimeSec = static_cast<std::int64_t>(st.st_mtim.tv_sec);
+        out.mtimeNsec = static_cast<std::int64_t>(st.st_mtim.tv_nsec);
+        return out;
+    };
+    CoreFileStamp stamp;
+    stamp.mainFile = statOne(coreFilePath);
+    if (!coreFilePath.empty()) {
+        stamp.walFile = statOne(coreFilePath + "-wal");
+    }
+    return stamp;
+}
+
 void LibraryReader::corePlaylists(muzaiten::native::AliveToken context, Async::Revision revision, std::optional<std::string> playlist,
     bool includeItems, std::function<void(Async::Result<PlaylistSnapshot>)> done)
 {
@@ -2484,7 +2507,16 @@ void LibraryReader::corePlaylists(muzaiten::native::AliveToken context, Async::R
                 const auto *field = get<std::uint64_t>(member(body, key));
                 return field && std::in_range<std::int64_t>(*field) ? static_cast<std::int64_t>(*field) : 0;
             };
+            const CoreFileStamp beforeStamp = statCoreFileStamp(path->filePath());
             auto [core, coreSnapshot] = owned.core.acquire(*path, "core_playlists");
+            const auto recordFileStamp = muzaiten::native::makeScopeGuard([&] {
+                if (!cancelled() && beforeStamp.mainFile.exists) {
+                    const CoreFileStamp afterStamp = statCoreFileStamp(path->filePath());
+                    if (beforeStamp == afterStamp) {
+                        snapshot->fileStamp = beforeStamp;
+                    }
+                }
+            });
             std::vector<CorePlaylist> playlists;
             if (playlist) {
                 auto row = requireRead(core.playlist(*playlist), "core_playlists");
@@ -2495,8 +2527,12 @@ void LibraryReader::corePlaylists(muzaiten::native::AliveToken context, Async::R
             const auto roots = includeItems ? configuredLocalRoots(owned.library, {}) : std::nullopt;
             const auto installation = includeItems ? std::optional(requireRead(core.installation(), "core_playlists")) : std::nullopt;
             if (installation) snapshot->frontier = installation->frontier;
-            LegacySource::PlaybackWitnesses bridge(*path);
-            const bool hasLegacyWitnesses = includeItems && bridge.hasWitnesses();
+            std::optional<LegacySource::PlaybackWitnesses> bridge;
+            bool hasLegacyWitnesses = false;
+            if (includeItems) {
+                bridge.emplace(*path);
+                hasLegacyWitnesses = bridge->hasWitnesses();
+            }
             DirectoryBudget budget{limits.playlistMemoryBytes, "core_playlists",
                 "The playlist view exceeds the memory limit"};
             for (const auto &[row, header, count] : playlists) {
@@ -2650,7 +2686,7 @@ void LibraryReader::corePlaylists(muzaiten::native::AliveToken context, Async::R
                             identity.recording = item.recordingId;
                             identity.observedRecording = std::string(file.recording);
                         };
-                        matchedOriginal = bridge.visitOriginal(core, entry.recording, entry.boundSource, roots, project)
+                        matchedOriginal = bridge->visitOriginal(core, entry.recording, entry.boundSource, roots, project)
                             && track.localFile.has_value();
                     }
                     const std::size_t slotPos = resolvedSlots.size();
@@ -2710,6 +2746,10 @@ void LibraryReader::corePlaylists(muzaiten::native::AliveToken context, Async::R
                 const auto activeRatings = ratingSubjects.empty()
                     ? std::vector<ActiveRating>{}
                     : requireRead(core.activeRatings(installation->listener, ratingSubjects, {}, {{}, cancelled}),
+                        "core_playlists");
+                const auto activePreferences = ratingSubjects.empty()
+                    ? std::vector<ActivePreference>{}
+                    : requireRead(core.activePreferences(installation->listener, ratingSubjects),
                         "core_playlists");
                 if (cancelled()) return;
 
@@ -2838,6 +2878,9 @@ void LibraryReader::corePlaylists(muzaiten::native::AliveToken context, Async::R
                         const auto ratingIt = ratingSubjectIndex.find(slot.canonical);
                         if (ratingIt != ratingSubjectIndex.end()) {
                             applyActiveRating(slot.track, activeRatings[ratingIt->second]);
+                            if (ratingIt->second < activePreferences.size()) {
+                                applyActivePreference(slot.track, activePreferences[ratingIt->second]);
+                            }
                         }
                     }
                     item.fileRating0To100 = slot.track.rating0To100;

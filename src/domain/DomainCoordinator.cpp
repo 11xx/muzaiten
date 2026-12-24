@@ -977,7 +977,8 @@ DomainRequest DomainCoordinator::dispatch(Worker &worker, muzaiten::native::Aliv
     if constexpr (std::is_same_v<Worker, NativeStoreLane<HistoryLane>>) {
         markHistoryActive();
     }
-    worker.submit([result, cancel, work = std::move(work), coreSnap, historySnap](auto &lane) {
+    worker.submit([result, cancel, work = std::move(work), coreSnap, historySnap,
+                   coreEpoch = coreCommitEpochCounter](auto &lane) {
         if constexpr (std::is_same_v<Worker, NativeStoreLane<HistoryLane>>) {
             CoreError openError;
             auto *store = lane.ensureOpen(&openError);
@@ -993,6 +994,7 @@ DomainRequest DomainCoordinator::dispatch(Worker &worker, muzaiten::native::Aliv
         } else {
             if (lane.store) {
                 *result = work(*lane.store, [cancel] { return cancel->load(); });
+                coreEpoch->fetch_add(1, std::memory_order_release);
                 if (coreSnap) {
                     if (auto progress = detail::storeResult([&] { return PairProtocol::coreProgress(*lane.store); }))
                         *coreSnap = std::move(*progress);
@@ -1387,11 +1389,15 @@ CoreResult<DomainRequest> DomainCoordinator::submit(muzaiten::native::AliveToken
     ++pendingScans;
     pendingScanBytes += *bytes;
     markHistoryActive();
-    lanes->pair([command = std::move(command), cancelled, result, pairedCut](CoreStore *core, const PairProtocol::HistoryCall &peer) {
+    lanes->pair([command = std::move(command), cancelled, result, pairedCut,
+                 coreEpoch = coreCommitEpochCounter](CoreStore *core, const PairProtocol::HistoryCall &peer) {
         *result = detail::storeResult([&] {
             if (!core) detail::fail(CoreErrorCode::Unopened, "Core writer lane is unavailable");
             return PairProtocol::execute(*core, peer, command, [cancelled] { return cancelled->load(); });
         });
+        if (core) {
+            coreEpoch->fetch_add(1, std::memory_order_release);
+        }
         if (core && pairedCut) {
             (void)detail::storeResult([&] {
                 peer([&](HistoryStore &historyStore) {
@@ -1481,11 +1487,13 @@ CoreResult<DomainRequest> DomainCoordinator::submit(muzaiten::native::AliveToken
         markHistoryActive();
         const auto result = std::make_shared<CoreResult<PortableImportOutcome>>();
         const auto pairedCut = frontierReceiver.alive() && frontierObserver ? std::make_shared<std::optional<PairedCut>>() : nullptr;
-        lanes->pair([prepared, stop, result, pairedCut](CoreStore *core, const PairProtocol::HistoryCall &peer) {
+        lanes->pair([prepared, stop, result, pairedCut,
+                     coreEpoch = coreCommitEpochCounter](CoreStore *core, const PairProtocol::HistoryCall &peer) {
             *result = detail::storeResult([&] {
                 if (!core) detail::fail(CoreErrorCode::Unopened, "Core writer lane is unavailable");
                 return PairProtocol::importPortable(*core, peer, *prepared->value(), stop);
             });
+            if (core) coreEpoch->fetch_add(1, std::memory_order_release);
             if (core && pairedCut) {
                 (void)detail::storeResult([&] {
                     peer([&](HistoryStore &historyStore) {

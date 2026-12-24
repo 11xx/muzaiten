@@ -166,7 +166,7 @@ public:
     void notifyCoreRatingsChanged();
     void notifyCorePlaylistsChanged();
     bool isHeadlessRuntime() const;
-    void markStartupComplete() { m_startupComplete.store(true, std::memory_order_release); }
+    void markStartupComplete();
     void completeShutdownReplies(bool clean);
     std::string ipcStoreGeneration() const;
     void setIpcStoreGeneration(std::string generation);
@@ -405,7 +405,8 @@ public:
     };
 
     void hydrateExtensionTracks(std::vector<Track> &tracks, bool fresherLive = false, bool patchLiveQueue = true,
-                                std::shared_ptr<const ServiceRoutingTable> routingOverride = {});
+                                std::shared_ptr<const ServiceRoutingTable> routingOverride = {},
+                                bool allowCoreOpen = true);
     void rehydrateLiveQueueExtensionTracks(std::shared_ptr<const ServiceRoutingTable> routingOverride = {});
     static bool isAdmittedCoreTrack(const Track &track);
     void rememberExtensionTrackMetadata(const Track &track, bool fresherLive = true);
@@ -780,6 +781,17 @@ private:
     void requestServiceRecommendations(const Track &seed, std::uint64_t request);
     muzaiten::native::Json startServiceRadioQueue(const ExtensionCatalogue::Session &session, const Track &seed,
                                                   const ExtensionRadioPage &page, const std::string &actor);
+    muzaiten::native::Json beginServiceRadioStart(const ExtensionCatalogue::Session &session, const Track &seed,
+                                                  const std::string &actor);
+    muzaiten::native::Json cancelPendingServiceRadioStart(std::optional<std::uint64_t> id = std::nullopt);
+    muzaiten::native::Json queueRadioStartJson() const;
+    bool radioStartPending() const;
+    void setRadioStartTimeoutMs(int timeoutMs);
+    void completePendingServiceRadioStart(std::uint64_t requestId, Async::Result<ExtensionRadioPage> result);
+    void failPendingServiceRadioStart(std::uint64_t requestId, bool isEmpty, const std::string &errorDetail);
+    bool restorePendingRadioRollback(bool emitNotice, const std::string &noticeMessage);
+    void discardPendingRadioStart(bool emitEvent, bool closeStashedCatalogue = true, bool pushBacklog = true);
+    void handlePendingRadioUndoApplied(std::uint64_t opSeq);
     void startRadioAutoplay();
     void endRadioAutoplay();
     bool automaticAdvanceAllowed() const;
@@ -875,6 +887,8 @@ private:
         std::string cursor;
         std::string tail;
         bool retryManually = false;
+        std::string undoActor = {};
+        std::uint64_t undoOpSeq = 0;
     };
     muzaiten::native::Json installServiceRadio(std::vector<Track> tracks, std::string seedPath,
                                                const ExtensionCatalogue::Session &session,
@@ -913,6 +927,11 @@ private:
         std::uint64_t continuationId = 0;
         std::uint64_t transportIntent = 0;
     };
+    struct PendingRadioStart;
+    std::unique_ptr<PendingRadioStart> m_pendingRadioStart;
+    std::uint64_t m_pendingRadioStartSerial = 0;
+    std::unique_ptr<muzaiten::native::NativeTimer> m_radioStartTimer;
+    int m_radioStartTimeoutMs = 15000;
     std::optional<ServiceRadioContinuation> m_serviceRadio;
     std::optional<QueueRequest> m_queueRequest;
     std::uint64_t m_queueRequestSerial = 0;

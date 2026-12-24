@@ -303,6 +303,7 @@ CommandCategory classifyRuntimeCommand(std::string_view command, const muzaiten:
         "stop-radio",
         "radio-toggle",
         "extension-radio-start",
+        "queue-radio-cancel",
         "radio-refresh",
         "radio-config-set",
         "radio-profile-select",

@@ -185,8 +185,25 @@ public:
         std::function<void(Async::Result<TrackFlagBatch>)> done);
     Async::RequestId playlistItems(muzaiten::native::AliveToken context, Async::Revision revision, std::int64_t playlistId,
         std::function<void(Async::Result<std::vector<PlaylistItem>>)> done);
+    struct FileStatStamp {
+        bool exists = false;
+        std::uint64_t dev = 0;
+        std::uint64_t ino = 0;
+        std::int64_t size = 0;
+        std::int64_t mtimeSec = 0;
+        std::int64_t mtimeNsec = 0;
+        bool operator==(const FileStatStamp &) const = default;
+    };
+    struct CoreFileStamp {
+        FileStatStamp mainFile;
+        FileStatStamp walFile;
+        bool operator==(const CoreFileStamp &) const = default;
+    };
+    static CoreFileStamp statCoreFileStamp(const std::string &coreFilePath);
+
     struct PlaylistSnapshot {
         std::optional<std::uint64_t> frontier;
+        std::optional<CoreFileStamp> fileStamp;
         std::vector<Playlist> playlists;
         std::unordered_map<std::int64_t, std::vector<PlaylistItem>> items;
         std::unordered_map<std::string, Track> tracks;

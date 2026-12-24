@@ -265,6 +265,11 @@ public:
     bool canRedoQueueEdit(const std::string &actorId = {}) const;
     int undoDepthForActor(const std::string &actorId) const;
     int redoDepthForActor(const std::string &actorId) const;
+    std::uint64_t lastUndoOpSeqForActor(const std::string &actorId) const;
+    std::uint64_t activeUndoOpSeq() const noexcept { return m_activeUndoOpSeq; }
+    bool extendReplaceUndoOpWithInjected(const std::string &actorId, std::uint64_t opSeq,
+                                         const std::vector<Track> &appended);
+    bool discardTopUndoOp(const std::string &actorId, std::uint64_t opSeq);
     void clearQueueUndoHistory();
     std::vector<QueueHistoryEntry> queueOperationHistory() const { return m_queueOperationHistory; }
     // Queue clearing; user confirmation and snapshot/backlog policy stay with
@@ -294,7 +299,8 @@ public:
     // row strictly by queueOccurrenceId and preserves untouched preparation.
     void resetQueue(const std::vector<Track> &tracks, int index = -1, int playNextInsertIndex = -1,
                     QueueResetIntent intent = QueueResetIntent::IntentionalReplace,
-                    const std::string &actorId = {}, bool recordUndo = false);
+                    const std::string &actorId = {}, bool recordUndo = false,
+                    bool touchOccurrences = true);
     // Re-presents a track as current without starting playback.
     void presentTrack(const Track &track);
     void armBootPrefetchForRestoredCurrent();
@@ -324,6 +330,9 @@ public:
     // Queue contents/order changed; observers re-derive every queue view.
     muzaiten::native::Signal<> queueChanged;
     muzaiten::native::Signal<> queueUndoStateChanged;
+    muzaiten::native::Signal<std::uint64_t> queueUndoApplied;
+    muzaiten::native::Signal<const Track &> queueEndedNaturally;
+    muzaiten::native::Signal<> playbackStoppedExplicitly;
     // A silent queue replacement completed; emitted because resetQueue() intentionally does not emit queueChanged.
     muzaiten::native::Signal<> queueReset;
     // Queue track metadata changed in place; row order/current index did not.
@@ -821,6 +830,7 @@ private:
     std::size_t m_touchPruneThreshold = 256;
     std::unordered_set<std::string> m_runtimeInjectedOccurrences;
     std::vector<QueueHistoryEntry> m_queueOperationHistory;
+    std::uint64_t m_activeUndoOpSeq = 0;
     bool m_suppressQueueUndo = false;
     // Set when resetQueue() does not preserve the active occurrence, detaching any
     // prior backend or play-instance state from queue-undo attribution until a new

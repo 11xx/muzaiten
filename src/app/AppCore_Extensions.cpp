@@ -212,6 +212,8 @@ void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selectio
         if (placement != QueuePlacement::Replace) {
             if (!m_queueSession->hasObservedLink()) m_queueSession->markQueueAsSpontaneous();
             m_queueSession->setPlaylistMirrorSuppressed(true);
+        } else if (m_pendingRadioStart) {
+            discardPendingRadioStart(/*emitEvent=*/true, /*closeStashedCatalogue=*/!continuation.has_value());
         }
         muzaiten::native::ScopedValueRollback setting(m_settingDynamicQueue, placement == QueuePlacement::Replace && continuation.has_value());
         auto receipt = submitQueueTracks(tracks, placement, play);
@@ -400,11 +402,16 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
                                                     const std::vector<std::ptrdiff_t> &sourceRows = {}) {
         if (m_shutdownStarted) return reject("Runtime is shutting down.");
         if (tracks.empty()) return reject("Selected items have no playable source.");
+        if (placement == QueuePlacement::Replace && m_pendingRadioStart) {
+            discardPendingRadioStart(/*emitEvent=*/true, /*closeStashedCatalogue=*/!continuation.has_value());
+        }
         if (placement == QueuePlacement::Replace && !m_queueSession->detachObservedQueue())
             return reject("Could not save the playlist draft.");
         if (placement != QueuePlacement::Replace) {
             if (!m_queueSession->hasObservedLink()) m_queueSession->markQueueAsSpontaneous();
             m_queueSession->setPlaylistMirrorSuppressed(true);
+        } else if (m_pendingRadioStart) {
+            discardPendingRadioStart(/*emitEvent=*/true, /*closeStashedCatalogue=*/!continuation.has_value());
         }
         muzaiten::native::ScopedValueRollback setting(m_settingDynamicQueue, placement == QueuePlacement::Replace && continuation.has_value());
         auto receipt = submitQueueTracks(tracks, placement, play, startIndex);
@@ -1882,7 +1889,8 @@ void AppCore::clearExtensionArtworkCacheHints()
 }
 
 void AppCore::hydrateExtensionTracks(std::vector<Track> &tracks, bool fresherLive, bool patchLiveQueue,
-                                     std::shared_ptr<const ServiceRoutingTable> routingOverride)
+                                     std::shared_ptr<const ServiceRoutingTable> routingOverride,
+                                     bool allowCoreOpen)
 {
     using namespace muzaiten::domain;
     using namespace muzaiten::musicdata;
@@ -1894,15 +1902,17 @@ void AppCore::hydrateExtensionTracks(std::vector<Track> &tracks, bool fresherLiv
 
     const auto routing = routingOverride ? std::move(routingOverride) : serviceRouting();
     std::optional<CoreStore> core;
-    if (m_selectedHistory) {
+    if (allowCoreOpen && m_selectedHistory) {
         if (auto opened = CoreStore::open(m_selectedHistory->corePath())) core.emplace(std::move(*opened));
     }
 
-    for (Track &track : tracks) {
-        if (!track.hasServiceSource() && track.extensionListingId.empty()) continue;
-        if (core) QueueSession::hydrateListingIdentity(*core, *routing, track);
+    if (allowCoreOpen) {
+        for (Track &track : tracks) {
+            if (!track.hasServiceSource() && track.extensionListingId.empty()) continue;
+            if (core) QueueSession::hydrateListingIdentity(*core, *routing, track);
+        }
+        rememberExtensionTrackMetadata(tracks, core ? &*core : nullptr, /*patchLiveQueue=*/false, fresherLive);
     }
-    rememberExtensionTrackMetadata(tracks, core ? &*core : nullptr, /*patchLiveQueue=*/false, fresherLive);
 
     for (Track &track : tracks) {
         if (!track.hasServiceSource() && track.extensionListingId.empty()) continue;

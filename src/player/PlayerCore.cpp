@@ -3319,6 +3319,7 @@ void PlayerCore::stop()
         transitionPlayInstanceState(muzaiten::PlayInstanceState::Ended);
     }
     m_backend->stop();
+    playbackStoppedExplicitly();
 }
 
 PlayerCore::StopAfterStatus PlayerCore::stopAfterStatus() const
@@ -4518,9 +4519,55 @@ int PlayerCore::redoDepthForActor(const std::string &actorId) const
     return it == m_actorUndoStacks.end() ? 0 : static_cast<int>(it->second.redoStack.size());
 }
 
+std::uint64_t PlayerCore::lastUndoOpSeqForActor(const std::string &actorId) const
+{
+    const auto it = m_actorUndoStacks.find(normalizeActorId(actorId));
+    if (it == m_actorUndoStacks.end() || it->second.undoStack.empty()) return 0;
+    return it->second.undoStack.back().opSeq;
+}
+
+bool PlayerCore::extendReplaceUndoOpWithInjected(const std::string &actorId, std::uint64_t opSeq,
+                                                 const std::vector<Track> &appended)
+{
+    if (opSeq == 0 || appended.empty()) return false;
+    const std::string key = normalizeActorId(actorId);
+    auto it = m_actorUndoStacks.find(key);
+    if (it == m_actorUndoStacks.end()) return false;
+    for (auto opIt = it->second.undoStack.rbegin(); opIt != it->second.undoStack.rend(); ++opIt) {
+        if (opIt->opSeq != opSeq) continue;
+        if (opIt->kind != QueueUndoOp::Kind::Replace) return false;
+        std::vector<std::string> newIds;
+        newIds.reserve(appended.size());
+        for (const Track &t : appended) {
+            opIt->afterQueue.push_back(t);
+            opIt->afterOccurrenceIds.push_back(t.queueOccurrenceId);
+            opIt->touchedOccurrenceIds.push_back(t.queueOccurrenceId);
+            newIds.push_back(t.queueOccurrenceId);
+        }
+        pushOccurrenceTouch(newIds, opSeq);
+        return true;
+    }
+    return false;
+}
+
+bool PlayerCore::discardTopUndoOp(const std::string &actorId, std::uint64_t opSeq)
+{
+    if (opSeq == 0) return false;
+    const std::string key = normalizeActorId(actorId);
+    auto it = m_actorUndoStacks.find(key);
+    if (it == m_actorUndoStacks.end() || it->second.undoStack.empty()) return false;
+    const QueueUndoOp &top = it->second.undoStack.back();
+    if (top.opSeq != opSeq) return false;
+    popOccurrenceTouch(top.touchedOccurrenceIds, top.opSeq);
+    it->second.undoStack.pop_back();
+    queueUndoStateChanged();
+    return true;
+}
+
 PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const std::string &actorId, QueueUndoOp &op, bool isRedo,
                                                 UndoPolicy policy, QueueUndoOp &inverseOut)
 {
+    muzaiten::native::ScopedValueRollback activeUndo(m_activeUndoOpSeq, isRedo ? std::uint64_t{0} : op.opSeq);
     m_backend->stabilizeGaplessHandoff();
     const std::string key = normalizeActorId(actorId);
     const std::string curOccBefore = currentOccurrenceId();
@@ -4848,6 +4895,20 @@ PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const std::string &actorId, Queu
     const int currentIdxSnapshot = curIdxBefore;
 
     std::vector<Track> restored = op.beforeQueue;
+    {
+        std::unordered_map<std::string, std::size_t> liveByOcc;
+        liveByOcc.reserve(currentQueueSnapshot.size());
+        for (std::size_t i = 0; i < currentQueueSnapshot.size(); ++i) {
+            if (!currentQueueSnapshot[i].queueOccurrenceId.empty()) {
+                liveByOcc.emplace(currentQueueSnapshot[i].queueOccurrenceId, i);
+            }
+        }
+        for (Track &t : restored) {
+            if (const auto it = liveByOcc.find(t.queueOccurrenceId); it != liveByOcc.end()) {
+                t = currentQueueSnapshot[it->second];
+            }
+        }
+    }
     std::unordered_set<std::string> restoredIds;
     restoredIds.reserve(restored.size() + preservedInjections.size() + 1);
     for (const Track &t : restored) restoredIds.insert(t.queueOccurrenceId);
@@ -4866,7 +4927,8 @@ PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const std::string &actorId, Queu
         } else {
             // Active playing occurrence is not in the prior queue.
             const bool activeChangedExternally = !op.afterCurrentOccurrenceId.empty()
-                && curOccBefore != op.afterCurrentOccurrenceId;
+                && curOccBefore != op.afterCurrentOccurrenceId
+                && !afterIdSet.contains(curOccBefore);
             if (policy == UndoPolicy::RefuseIfWouldRemoveActive || activeChangedExternally) {
                 return conflict(std::string("Undoing replacement conflicts with active playback policy"));
             }
@@ -4967,6 +5029,7 @@ PlayerCore::UndoOutcome PlayerCore::undoQueueEditForActor(const std::string &act
         pruneOccurrenceTouchStacks();
     }
     queueUndoStateChanged();
+    queueUndoApplied(top.opSeq);
     return outcome;
 }
 
@@ -5639,7 +5702,8 @@ bool PlayerCore::applyRatingSync(const std::string &path, int effectiveRating0To
 }
 
 void PlayerCore::resetQueue(const std::vector<Track> &tracks, int index, int playNextInsertIndex,
-                            QueueResetIntent intent, const std::string &actorId, bool recordUndo)
+                            QueueResetIntent intent, const std::string &actorId, bool recordUndo,
+                            bool touchOccurrences)
 {
     const std::vector<Track> beforeQueue = m_queue;
     const std::string beforeCurOcc = currentOccurrenceId();
@@ -5785,8 +5849,11 @@ void PlayerCore::resetQueue(const std::vector<Track> &tracks, int index, int pla
     std::vector<std::string> afterIds;
     afterIds.reserve(m_queue.size());
     for (const Track &t : m_queue) afterIds.push_back(t.queueOccurrenceId);
-    const std::uint64_t seq = nextQueueOpSeq();
-    pushOccurrenceTouch(afterIds, seq);
+    std::uint64_t seq = 0;
+    if (touchOccurrences || (recordUndo && !m_suppressQueueUndo)) {
+        seq = nextQueueOpSeq();
+        pushOccurrenceTouch(afterIds, seq);
+    }
 
     if (recordUndo && !m_suppressQueueUndo) {
         QueueUndoOp op;
@@ -7577,9 +7644,13 @@ void PlayerCore::finishCurrentTrack(std::optional<PreResolvedAutoNext> preResolv
     }
     // End of queue: tear the pipeline down so hasSource() is false and
     // the output device is freed. A later Play will restart cleanly.
+    const Track endedTrack = m_currentTrack;
     releasePreparedLease();
     disarmStopAfter(/*restoreGaplessPreparation=*/false);
     m_pendingStagedStartPath.clear();
     transitionPlayInstanceState(muzaiten::PlayInstanceState::Ended);
     m_backend->stop();
+    if (endReason == PlaybackSessionEvent::EndReason::Natural && !endedTrack.path.empty()) {
+        queueEndedNaturally(endedTrack);
+    }
 }

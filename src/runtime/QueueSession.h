@@ -73,6 +73,29 @@ public:
     static bool isValidEntryVia(const std::string &via);
     std::string observedId() const;
     bool hasObservedLink() const { return m_observed.is_object() && !m_observed.empty(); }
+    struct RadioRollbackStash {
+        std::string queueId;
+        std::string sourceKind = "queue";
+        std::int64_t sourcePlaylistId = 0;
+        std::string sourceName;
+        std::string sourcePlaylistCoreId;
+        PlaylistSyncMode playlistSyncMode = PlaylistSyncMode::Staged;
+        PlaylistLinks playlistLinks;
+        std::vector<Track> basePlaylistTracks;
+        std::unordered_set<std::string> ephemeralOccurrenceIds;
+        std::unordered_set<std::string> explicitEphemeralIds;
+        std::unordered_set<std::string> generatedIds;
+        std::string autoplayRun;
+        std::string autoplayVia;
+        std::unordered_map<std::string, std::pair<std::string, std::string>> generatedProvenance;
+        muzaiten::native::Json observed = muzaiten::native::Json::object();
+        muzaiten::native::Json savedObserved = muzaiten::native::Json::object();
+        bool hadObservedLink = false;
+    };
+    RadioRollbackStash captureRadioRollbackStash();
+    void restoreRadioRollbackStash(const RadioRollbackStash &stash);
+    bool commitDetachedObservedStash(const muzaiten::native::Json &stashedObserved,
+                                     bool removeObservedSetting = false);
     // Save the linked draft while the queue still describes the user's edits.
     bool detachObservedQueue();
     void linkObserved(const muzaiten::native::Json &record, const std::vector<std::string> &occurrenceKeys,

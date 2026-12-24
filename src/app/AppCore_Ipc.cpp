@@ -1303,6 +1303,7 @@ Json AppCore::ipcStatus() const
         {"dynamic_queue_has_more", dynHasMore},
         {"dynamic_queue_loading", dynLoading},
         {"dynamic_queue_generated", dynGenerated},
+        {"queue_radio_start", queueRadioStartJson()},
     };
     const bool playlistSourced = queueIsPlaylistSourced();
     if (m_queueSession != nullptr) {
@@ -1342,6 +1343,7 @@ Json AppCore::ipcStatus() const
     status["dynamic_queue_has_more"] = dynHasMore;
     status["dynamic_queue_loading"] = dynLoading;
     status["dynamic_queue_generated"] = dynGenerated;
+    status["queue_radio_start"] = queueRadioStartJson();
     status["active_jobs"] = ipcActiveJobsJson();
     status["active_prompt"] = ipcPromptJson();
     const std::string artKey = m_runtimeIpcV2 != nullptr

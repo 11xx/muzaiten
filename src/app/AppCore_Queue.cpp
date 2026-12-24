@@ -3195,8 +3195,8 @@ bool AppCore::automaticAdvanceAllowed() const
 
 void AppCore::maybeTopUpDynamicQueue(int currentIndex)
 {
-    if (m_shutdownStarted || m_settingDynamicQueue || m_appendingContinuation || !m_player
-        || m_player->radioActive() || dynamicQueueLoading() || currentIndex < 0
+    if (m_shutdownStarted || m_settingDynamicQueue || m_appendingContinuation || radioStartPending()
+        || !m_player || m_player->radioActive() || dynamicQueueLoading() || currentIndex < 0
         || !m_playback || m_playback->state() != PlaybackBackend::State::Playing
         || m_player->repeatMode() == RepeatMode::One
         || m_player->stopAfterStatus().mode != PlayerCore::StopAfterMode::None) return;
@@ -3228,7 +3228,7 @@ void AppCore::requestMoreDynamicQueueTracks()
 
 void AppCore::requestQueueContinuation(bool automatic)
 {
-    if (m_shutdownStarted || !m_player || dynamicQueueLoading()) return;
+    if (m_shutdownStarted || !m_player || dynamicQueueLoading() || radioStartPending()) return;
     if (m_player->radioActive()) {
         if (!automatic) appendRadioBatch(m_radioBatchSize);
         return;
@@ -3415,6 +3415,9 @@ muzaiten::native::Json AppCore::installServiceRadio(std::vector<Track> tracks, s
 {
     using muzaiten::native::Json;
     if (tracks.empty() || m_shutdownStarted) return Json{{"error", "Empty radio"}};
+    if (m_pendingRadioStart) {
+        discardPendingRadioStart(/*emitEvent=*/true, /*closeStashedCatalogue=*/!cursor.has_value());
+    }
     muzaiten::native::ScopedValueRollback setting(m_settingDynamicQueue, true);
     clearDynamicQueueContinuation();
     const std::string seedPathStd = seedPath;
@@ -3477,6 +3480,501 @@ muzaiten::native::Json AppCore::startServiceRadioQueue(const ExtensionCatalogue:
     return receipt;
 }
 
+bool AppCore::radioStartPending() const
+{
+    return m_pendingRadioStart && m_pendingRadioStart->state == "pending";
+}
+
+void AppCore::setRadioStartTimeoutMs(int timeoutMs)
+{
+    m_radioStartTimeoutMs = std::clamp(timeoutMs, 20, 120000);
+}
+
+muzaiten::native::Json AppCore::queueRadioStartJson() const
+{
+    using muzaiten::native::Json;
+    if (!m_pendingRadioStart) return Json(nullptr);
+    return Json{
+        {"id", static_cast<std::int64_t>(m_pendingRadioStart->id)},
+        {"state", m_pendingRadioStart->state},
+        {"seed_occurrence_id", m_pendingRadioStart->seedOccurrenceId},
+        {"source", m_pendingRadioStart->source},
+        {"label", m_pendingRadioStart->label},
+        {"error", m_pendingRadioStart->error},
+    };
+}
+
+void AppCore::discardPendingRadioStart(bool emitEvent, bool closeStashedCatalogue, bool pushBacklog)
+{
+    if (!m_pendingRadioStart) return;
+    auto pending = std::move(m_pendingRadioStart);
+    if (m_radioStartTimer) m_radioStartTimer->stop();
+    if (pending->rollback) {
+        if (pending->rollback->hasObservedStash && m_queueSession) {
+            m_queueSession->commitDetachedObservedStash(pending->rollback->queueSession.observed);
+        }
+        if (pushBacklog && m_queueSession && !pending->rollback->backlogSnapshot.empty()) {
+            m_queueSession->pushQueueSnapshotToBacklog(pending->rollback->backlogSnapshot);
+        }
+        if (closeStashedCatalogue && pending->rollback->dynamicQueueContinuation && m_extensions) {
+            m_extensions->closeCatalogue(m_dynamicQueueOwner);
+        }
+    }
+    if (emitEvent) dynamicQueueStateChanged();
+}
+
+bool AppCore::restorePendingRadioRollback(bool emitNotice, const std::string &noticeMessage)
+{
+    if (!m_pendingRadioStart || !m_pendingRadioStart->rollback || !m_player) {
+        discardPendingRadioStart(/*emitEvent=*/true);
+        return false;
+    }
+    auto pending = std::move(m_pendingRadioStart);
+    if (m_radioStartTimer) m_radioStartTimer->stop();
+    auto rollback = std::move(*pending->rollback);
+
+    // Drop the initial switch undo entry and restore without stamping new
+    // occurrence touches so earlier undo operations remain valid.
+    m_player->discardTopUndoOp(pending->undoActor, pending->initialUndoOpSeq);
+
+    {
+        muzaiten::native::ScopedValueRollback setting(m_settingDynamicQueue, true);
+        std::optional<Track> liveSeed;
+        for (const Track &t : m_player->queue()) {
+            if (t.queueOccurrenceId == pending->seedOccurrenceId) {
+                liveSeed = t;
+                break;
+            }
+        }
+        if (liveSeed) {
+            for (Track &t : rollback.queue) {
+                if (t.queueOccurrenceId == pending->seedOccurrenceId) {
+                    t = *liveSeed;
+                    break;
+                }
+            }
+        }
+        const std::string curOcc = m_player->currentOccurrenceId();
+        int restoreIdx = rollback.currentIndex;
+        if (!curOcc.empty()) {
+            for (int i = 0; i < static_cast<int>(rollback.queue.size()); ++i) {
+                if (rollback.queue[static_cast<std::size_t>(i)].queueOccurrenceId == curOcc) {
+                    restoreIdx = i;
+                    break;
+                }
+            }
+        }
+        m_player->resetQueue(rollback.queue, restoreIdx, rollback.playNextInsertIndex,
+                             PlayerCore::QueueResetIntent::DerivedEdit, {},
+                             /*recordUndo=*/false, /*touchOccurrences=*/false);
+    }
+
+    m_serviceRadio = std::move(rollback.serviceRadio);
+    m_dynamicQueueContinuation = std::move(rollback.dynamicQueueContinuation);
+    m_exhaustedTail = std::move(rollback.exhaustedTail);
+    m_exhaustedSeed = std::move(rollback.exhaustedSeed);
+    m_exhaustedOrigin = std::move(rollback.exhaustedOrigin);
+    const bool autoplayBefore = queueAutoplay();
+    if (rollback.wasLocalRadioActive && !m_player->radioActive()) {
+        m_radioAutoplay.reset();
+    } else {
+        m_radioAutoplay = rollback.radioAutoplay;
+    }
+    if (queueAutoplay() != autoplayBefore) {
+        queueAutoplayChanged(queueAutoplay());
+    }
+    if (m_queueSession) {
+        m_queueSession->restoreRadioRollbackStash(rollback.queueSession);
+    }
+    dynamicQueueStateChanged();
+    if (emitNotice && !noticeMessage.empty()) {
+        notice(noticeMessage, 6000);
+    }
+    muzaiten::native::postGuarded(*m_loop, m_alive.token(), [this] {
+        if (!m_shutdownStarted && m_player) maybeTopUpDynamicQueue(m_player->queueIndex());
+    });
+    return true;
+}
+
+void AppCore::handlePendingRadioUndoApplied(std::uint64_t opSeq)
+{
+    if (!m_pendingRadioStart || opSeq == 0 || opSeq != m_pendingRadioStart->initialUndoOpSeq) return;
+    if (m_pendingRadioStart->state == "pending" && !m_pendingRadioStart->editedSinceStart
+        && m_pendingRadioStart->rollback) {
+        auto pending = std::move(m_pendingRadioStart);
+        if (m_radioStartTimer) m_radioStartTimer->stop();
+        auto rollback = std::move(*pending->rollback);
+        m_serviceRadio = std::move(rollback.serviceRadio);
+        m_dynamicQueueContinuation = std::move(rollback.dynamicQueueContinuation);
+        m_exhaustedTail = std::move(rollback.exhaustedTail);
+        m_exhaustedSeed = std::move(rollback.exhaustedSeed);
+        m_exhaustedOrigin = std::move(rollback.exhaustedOrigin);
+        const bool autoplayBefore = queueAutoplay();
+        if (rollback.wasLocalRadioActive && (!m_player || !m_player->radioActive())) {
+            m_radioAutoplay.reset();
+        } else {
+            m_radioAutoplay = rollback.radioAutoplay;
+        }
+        if (queueAutoplay() != autoplayBefore) {
+            queueAutoplayChanged(queueAutoplay());
+        }
+        if (m_queueSession) {
+            m_queueSession->restoreRadioRollbackStash(rollback.queueSession);
+        }
+        dynamicQueueStateChanged();
+        muzaiten::native::postGuarded(*m_loop, m_alive.token(), [this] {
+            if (!m_shutdownStarted && m_player) maybeTopUpDynamicQueue(m_player->queueIndex());
+        });
+        return;
+    }
+    discardPendingRadioStart(/*emitEvent=*/true);
+}
+
+muzaiten::native::Json AppCore::beginServiceRadioStart(const ExtensionCatalogue::Session &session, const Track &seed,
+                                                       const std::string &actor)
+{
+    using muzaiten::native::Json;
+    if (m_shutdownStarted || !m_player || !m_extensions) {
+        return Json{{"error", "Extension radio is unavailable"}, {"code", "unavailable"}};
+    }
+    const auto media = MediaRef::fromUri(seed.path);
+    if (!media) {
+        return Json{{"error", "Extension radio is unavailable for this track"}, {"code", "unavailable"}};
+    }
+    const int seedIdx = m_player->indexOfOccurrence(seed.queueOccurrenceId);
+    if (seedIdx < 0 || seedIdx >= static_cast<int>(m_player->queue().size())) {
+        return Json{{"error", "Target queue occurrence was not found"}, {"code", "not-found"}};
+    }
+
+    const Track liveSeed = m_player->queue().at(static_cast<std::size_t>(seedIdx));
+    PendingRadioStart::RollbackStash stash;
+    std::string undoActor = actor;
+    std::uint64_t initialUndoOpSeq = 0;
+    bool inheritedPendingPlayOnArrival = false;
+    bool inheritedUserExplicitlyStopped = false;
+
+    // A second radio start while the prior start is still pending and unedited
+    // inherits the original rollback stash (and undo entry when targeting the
+    // same seed) so double-clicks never clobber the previous queue.
+    const bool inheritPendingStash = m_pendingRadioStart
+        && m_pendingRadioStart->state == "pending"
+        && !m_pendingRadioStart->editedSinceStart
+        && m_pendingRadioStart->rollback.has_value();
+    if (inheritPendingStash) {
+        auto prior = std::move(m_pendingRadioStart);
+        if (m_radioStartTimer) m_radioStartTimer->stop();
+        stash = std::move(*prior->rollback);
+        undoActor = prior->undoActor;
+        initialUndoOpSeq = prior->initialUndoOpSeq;
+        if (prior->seedOccurrenceId == liveSeed.queueOccurrenceId && m_player->queue().size() == 1) {
+            inheritedPendingPlayOnArrival = prior->pendingPlayOnArrival;
+            inheritedUserExplicitlyStopped = prior->userExplicitlyStopped;
+        }
+        if (prior->seedOccurrenceId != liveSeed.queueOccurrenceId || m_player->queue().size() != 1) {
+            muzaiten::native::ScopedValueRollback setting(m_settingDynamicQueue, true);
+            const bool alreadyCurrent = (seedIdx == m_player->queueIndex());
+            if (alreadyCurrent) {
+                m_player->resetQueue({liveSeed}, 0, 1,
+                                     PlayerCore::QueueResetIntent::DerivedEdit,
+                                     actor, /*recordUndo=*/false, /*touchOccurrences=*/false);
+            } else {
+                m_player->playAt(seedIdx, true, false, /*explicitJump=*/true, /*userInitiated=*/true);
+                const auto intent = (m_player->currentOccurrenceId() == liveSeed.queueOccurrenceId)
+                    ? PlayerCore::QueueResetIntent::DerivedEdit
+                    : PlayerCore::QueueResetIntent::IntentionalReplace;
+                m_player->resetQueue({liveSeed}, 0, 1, intent, actor, /*recordUndo=*/false, /*touchOccurrences=*/false);
+                if (intent == PlayerCore::QueueResetIntent::IntentionalReplace) {
+                    m_player->playAt(0, true, false, /*explicitJump=*/true, /*userInitiated=*/true);
+                }
+            }
+        }
+    } else {
+        if (m_pendingRadioStart) {
+            discardPendingRadioStart(/*emitEvent=*/false, /*closeStashedCatalogue=*/true, /*pushBacklog=*/true);
+        }
+        stash.queue = m_player->queue();
+        stash.currentIndex = m_player->queueIndex();
+        stash.currentOccurrenceId = m_player->currentOccurrenceId();
+        stash.playNextInsertIndex = m_player->playNextInsertIndex();
+        stash.serviceRadio = m_serviceRadio;
+        stash.dynamicQueueContinuation = m_dynamicQueueContinuation;
+        stash.exhaustedTail = m_exhaustedTail;
+        stash.exhaustedSeed = m_exhaustedSeed;
+        stash.exhaustedOrigin = m_exhaustedOrigin;
+        stash.radioAutoplay = m_radioAutoplay;
+        stash.wasLocalRadioActive = m_player->radioActive();
+        if (m_queueSession) {
+            stash.backlogSnapshot = m_queueSession->captureCurrentQueueSnapshot("radio");
+            stash.queueSession = m_queueSession->captureRadioRollbackStash();
+            stash.hasObservedStash = stash.queueSession.hadObservedLink;
+        }
+
+        const bool alreadyCurrent = (seedIdx == m_player->queueIndex());
+        {
+            muzaiten::native::ScopedValueRollback setting(m_settingDynamicQueue, true);
+            // Delay closeCatalogue until commit or discard so rollback stays exact.
+            clearDynamicQueueContinuation();
+            if (m_player->radioActive()) stopRadio();
+            if (alreadyCurrent) {
+                m_player->resetQueue({liveSeed}, 0, 1,
+                                     PlayerCore::QueueResetIntent::DerivedEdit,
+                                     actor, /*recordUndo=*/true);
+            } else {
+                m_player->playAt(seedIdx, true, false, /*explicitJump=*/true, /*userInitiated=*/true);
+                const auto intent = (m_player->currentOccurrenceId() == liveSeed.queueOccurrenceId)
+                    ? PlayerCore::QueueResetIntent::DerivedEdit
+                    : PlayerCore::QueueResetIntent::IntentionalReplace;
+                m_player->resetQueue({liveSeed}, 0, 1, intent, actor, /*recordUndo=*/true);
+                if (intent == PlayerCore::QueueResetIntent::IntentionalReplace) {
+                    m_player->playAt(0, true, false, /*explicitJump=*/true, /*userInitiated=*/true);
+                }
+            }
+        }
+        initialUndoOpSeq = m_player->lastUndoOpSeqForActor(actor);
+    }
+
+    const std::uint64_t requestId = ++m_pendingRadioStartSerial;
+    auto pending = std::make_unique<PendingRadioStart>();
+    pending->id = requestId;
+    pending->state = "pending";
+    pending->seedOccurrenceId = liveSeed.queueOccurrenceId;
+    pending->seedPath = liveSeed.path;
+    pending->session = session;
+    pending->source = extensionDisplayName(session.extension);
+    if (pending->source.empty()) pending->source = session.extension;
+    pending->label = extensionRecommendationLabel(session.extension);
+    if (pending->label.empty()) pending->label = "Autoplay";
+    pending->undoActor = std::move(undoActor);
+    pending->initialUndoOpSeq = initialUndoOpSeq;
+    pending->pendingPlayOnArrival = inheritedPendingPlayOnArrival;
+    pending->userExplicitlyStopped = inheritedUserExplicitlyStopped;
+    pending->rollback = std::move(stash);
+    m_pendingRadioStart = std::move(pending);
+
+    if (!m_radioStartTimer) {
+        m_radioStartTimer = std::make_unique<muzaiten::native::NativeTimer>(*m_loop);
+        m_radioStartTimer->setSingleShot(true);
+    }
+    const auto alive = m_alive.token();
+    m_radioStartTimer->onTimeout([this, alive, requestId] {
+        if (!alive) return;
+        failPendingServiceRadioStart(requestId, /*isEmpty=*/false, "Radio request timed out.");
+    });
+    m_radioStartTimer->start(m_radioStartTimeoutMs);
+
+    ExtensionRadioSeed radioSeed;
+    radioSeed.kind = "item";
+    radioSeed.id = media->item;
+    m_extensions->startExtensionRadio(
+        session.extension, radioSeed, {},
+        [this, alive, requestId](Async::Result<ExtensionRadioPage> result) {
+            if (!alive) return;
+            completePendingServiceRadioStart(requestId, std::move(result));
+        },
+        session.connection.id);
+
+    dynamicQueueStateChanged();
+    return Json{
+        {"started", true},
+        {"pending", true},
+        {"request_id", static_cast<std::int64_t>(requestId)},
+        {"revision", static_cast<std::int64_t>(m_player->queueRevision())},
+        {"seed_occurrence_id", liveSeed.queueOccurrenceId},
+        {"status", ipcStatus()},
+    };
+}
+
+void AppCore::failPendingServiceRadioStart(std::uint64_t requestId, bool isEmpty, const std::string &errorDetail)
+{
+    if (!m_pendingRadioStart || m_pendingRadioStart->id != requestId || m_pendingRadioStart->state != "pending") {
+        return;
+    }
+    if (m_radioStartTimer) m_radioStartTimer->stop();
+    const std::string sourceName = m_pendingRadioStart->source.empty()
+        ? std::string("Extension")
+        : m_pendingRadioStart->source;
+    const std::string restoreMsg = isEmpty
+        ? std::format("{} returned no radio tracks. Previous queue restored.", sourceName)
+        : std::string("Could not start radio. Previous queue restored.");
+    const std::string editedMsg = isEmpty
+        ? std::format("{} returned no radio tracks.", sourceName)
+        : (errorDetail.empty() ? std::string("Could not load radio.") : errorDetail);
+
+    if (!m_pendingRadioStart->editedSinceStart) {
+        restorePendingRadioRollback(/*emitNotice=*/true, restoreMsg);
+        return;
+    }
+
+    // Queue was edited while pending: preserve previous queue in backlog, keep
+    // user edits, and expose failed state.
+    if (m_pendingRadioStart->rollback) {
+        if (m_pendingRadioStart->rollback->hasObservedStash && m_queueSession) {
+            m_queueSession->commitDetachedObservedStash(m_pendingRadioStart->rollback->queueSession.observed);
+        }
+        if (m_queueSession && !m_pendingRadioStart->rollback->backlogSnapshot.empty()) {
+            m_queueSession->pushQueueSnapshotToBacklog(m_pendingRadioStart->rollback->backlogSnapshot);
+        }
+        if (m_pendingRadioStart->rollback->dynamicQueueContinuation && m_extensions) {
+            m_extensions->closeCatalogue(m_dynamicQueueOwner);
+        }
+        m_pendingRadioStart->rollback.reset();
+    }
+    m_pendingRadioStart->state = "failed";
+    m_pendingRadioStart->error = editedMsg;
+    dynamicQueueStateChanged();
+    muzaiten::native::postGuarded(*m_loop, m_alive.token(), [this] {
+        if (!m_shutdownStarted && m_player) maybeTopUpDynamicQueue(m_player->queueIndex());
+    });
+}
+
+void AppCore::completePendingServiceRadioStart(std::uint64_t requestId, Async::Result<ExtensionRadioPage> result)
+{
+    if (m_shutdownStarted || !m_player || !m_pendingRadioStart
+        || m_pendingRadioStart->id != requestId || m_pendingRadioStart->state != "pending") {
+        return;
+    }
+    if (m_radioStartTimer) m_radioStartTimer->stop();
+
+    if (!result.ok() || !result.value) {
+        const std::string detail = result.error.message.empty()
+            ? std::string("Could not load radio.")
+            : result.error.message;
+        failPendingServiceRadioStart(requestId, /*isEmpty=*/false, detail);
+        return;
+    }
+    auto &page = *result.value;
+    if (page.tracks.empty()) {
+        failPendingServiceRadioStart(requestId, /*isEmpty=*/true, {});
+        return;
+    }
+    if (page.accountPin != m_pendingRadioStart->session.connection.id) {
+        failPendingServiceRadioStart(requestId, /*isEmpty=*/false, "Radio account changed");
+        return;
+    }
+
+    const int seedIdx = m_player->indexOfOccurrence(m_pendingRadioStart->seedOccurrenceId);
+    if (seedIdx < 0 || seedIdx >= static_cast<int>(m_player->queue().size())) {
+        discardPendingRadioStart(/*emitEvent=*/true);
+        return;
+    }
+    const auto liveSession = m_extensions
+        ? m_extensions->readyTrackSession(m_player->queue().at(static_cast<std::size_t>(seedIdx)), "radio")
+        : std::nullopt;
+    if (!liveSession || *liveSession != m_pendingRadioStart->session) {
+        failPendingServiceRadioStart(requestId, /*isEmpty=*/false, "Extension radio target changed");
+        return;
+    }
+
+    std::unordered_set<std::string> seen;
+    seen.insert(m_pendingRadioStart->seedPath);
+    for (const Track &row : m_player->queue()) {
+        if (!row.path.empty()) seen.insert(row.path);
+    }
+    std::vector<Track> tracks = std::move(page.tracks);
+    std::erase_if(tracks, [&](const Track &track) {
+        if (track.path.empty() || seen.contains(track.path)) return true;
+        seen.insert(track.path);
+        return false;
+    });
+    if (tracks.empty()) {
+        failPendingServiceRadioStart(requestId, /*isEmpty=*/true, {});
+        return;
+    }
+
+    // Commit: clear pending state before mutating/publishing so the new queue
+    // revision and null queue_radio_start ship together.
+    auto pending = std::move(m_pendingRadioStart);
+    if (pending->rollback) {
+        if (pending->rollback->hasObservedStash && m_queueSession) {
+            m_queueSession->commitDetachedObservedStash(pending->rollback->queueSession.observed);
+        }
+        if (pending->rollback->dynamicQueueContinuation && m_extensions) {
+            m_extensions->closeCatalogue(m_dynamicQueueOwner);
+        }
+        if (m_queueSession && !pending->rollback->backlogSnapshot.empty()) {
+            m_queueSession->pushQueueSnapshotToBacklog(pending->rollback->backlogSnapshot);
+        }
+    }
+
+    const int firstNewRow = static_cast<int>(m_player->queue().size());
+    {
+        muzaiten::native::ScopedValueRollback setting(m_settingDynamicQueue, true);
+        if (m_queueSession) m_queueSession->beginGeneratedBatch("radio", true);
+        startRadioAutoplay();
+        appendContinuation(std::move(tracks), /*generated=*/true);
+    }
+
+    const auto &queueAfter = m_player->queue();
+    if (firstNewRow >= 0 && firstNewRow < static_cast<int>(queueAfter.size())) {
+        std::vector<Track> appended;
+        appended.reserve(queueAfter.size() - static_cast<std::size_t>(firstNewRow));
+        for (int i = firstNewRow; i < static_cast<int>(queueAfter.size()); ++i) {
+            appended.push_back(queueAfter[static_cast<std::size_t>(i)]);
+        }
+        m_player->extendReplaceUndoOpWithInjected(pending->undoActor, pending->initialUndoOpSeq, appended);
+    }
+
+    if (!queueAfter.empty()) {
+        const auto tail = queueAfter.back().queueOccurrenceId;
+        if (!page.nextCursor.empty()) {
+            m_serviceRadio = ServiceRadioContinuation{
+                pending->session, page.sessionId, page.nextCursor, tail, false,
+                pending->undoActor, pending->initialUndoOpSeq};
+        } else {
+            m_exhaustedTail = tail;
+            m_exhaustedSeed = tail;
+            m_exhaustedOrigin = "extension:" + pending->session.extension;
+        }
+    }
+    dynamicQueueStateChanged();
+
+    if (pending->pendingPlayOnArrival && !pending->userExplicitlyStopped
+        && firstNewRow >= 0 && firstNewRow < static_cast<int>(m_player->queue().size())
+        && m_playback && m_playback->state() == PlaybackBackend::State::Stopped) {
+        m_player->playAt(firstNewRow, true, false, /*explicitJump=*/false, /*userInitiated=*/false);
+    }
+    muzaiten::native::postGuarded(*m_loop, m_alive.token(), [this] {
+        if (!m_shutdownStarted && m_player) maybeTopUpDynamicQueue(m_player->queueIndex());
+    });
+}
+
+muzaiten::native::Json AppCore::cancelPendingServiceRadioStart(std::optional<std::uint64_t> id)
+{
+    using muzaiten::native::Json;
+    if (!m_pendingRadioStart) {
+        return Json{
+            {"cancelled", false},
+            {"restored", false},
+            {"revision", static_cast<std::int64_t>(m_player ? m_player->queueRevision() : 0)},
+            {"status", ipcStatus()},
+        };
+    }
+    if (id && *id != 0 && m_pendingRadioStart->id != *id) {
+        return Json{
+            {"cancelled", false},
+            {"restored", false},
+            {"revision", static_cast<std::int64_t>(m_player ? m_player->queueRevision() : 0)},
+            {"status", ipcStatus()},
+        };
+    }
+    bool restored = false;
+    if (m_pendingRadioStart->state == "pending" && !m_pendingRadioStart->editedSinceStart
+        && m_pendingRadioStart->rollback) {
+        restored = restorePendingRadioRollback(/*emitNotice=*/false, {});
+    } else {
+        discardPendingRadioStart(/*emitEvent=*/true);
+        muzaiten::native::postGuarded(*m_loop, m_alive.token(), [this] {
+            if (!m_shutdownStarted && m_player) maybeTopUpDynamicQueue(m_player->queueIndex());
+        });
+    }
+    return Json{
+        {"cancelled", true},
+        {"restored", restored},
+        {"revision", static_cast<std::int64_t>(m_player ? m_player->queueRevision() : 0)},
+        {"status", ipcStatus()},
+    };
+}
+
 void AppCore::requestServiceRecommendations(const Track &seed, std::uint64_t request)
 {
     const auto media = MediaRef::fromUri(seed.path);
@@ -3532,12 +4030,22 @@ void AppCore::requestServiceRecommendations(const Track &seed, std::uint64_t req
             existing.insert(track.path);
             return false;
         });
+        const std::string radioUndoActor = guard->m_serviceRadio ? guard->m_serviceRadio->undoActor : std::string{};
+        const std::uint64_t radioUndoOpSeq = guard->m_serviceRadio ? guard->m_serviceRadio->undoOpSeq : 0;
         const auto before = queue.size();
         if (guard->m_queueSession) {
             guard->m_queueSession->beginGeneratedBatch(
                 guard->m_serviceRadio ? "radio" : "autoplay", false);
         }
         guard->appendContinuation(std::move(page.tracks), true);
+        if (radioUndoOpSeq != 0 && queue.size() > before) {
+            std::vector<Track> appended;
+            appended.reserve(queue.size() - before);
+            for (std::size_t i = before; i < queue.size(); ++i) {
+                appended.push_back(queue[i]);
+            }
+            guard->m_player->extendReplaceUndoOpWithInjected(radioUndoActor, radioUndoOpSeq, appended);
+        }
         guard->m_serviceRadio.reset();
         if (queue.empty()) return;
         if (page.nextCursor.empty()) {
@@ -3561,7 +4069,8 @@ void AppCore::requestServiceRecommendations(const Track &seed, std::uint64_t req
             }
         } else {
             guard->m_serviceRadio = ServiceRadioContinuation{session, page.sessionId, page.nextCursor,
-                                                            queue.back().queueOccurrenceId};
+                                                            queue.back().queueOccurrenceId, false,
+                                                            radioUndoActor, radioUndoOpSeq};
             if (queue.size() == before) guard->m_serviceRadio->retryManually = true;
         }
     };

@@ -1134,7 +1134,7 @@ Clients subscribe to push deltas across 11 domains via `subscribe`:
   the desktop can fetch missing rows or anchors across up to 64 windows
   within five seconds. A change in connection, Queue revision or runtime
   incarnation invalidates the whole edit.
-- Active-track status, track details and queue rows can carry `entity_links.artist` and `entity_links.album`. Pass the published object as `target` to `extension-catalogue-detail` with the track's `occurrence_id` and `field` (`artist` or `album`). The reply opens a route at the detail result. `extension-radio-start` takes `occurrence_id` and the row's `extension_radio` target. Both commands validate the target against the current extension connection.
+- Active-track status, track details and queue rows can carry `entity_links.artist` and `entity_links.album`. Pass the published object as `target` to `extension-catalogue-detail` with the track's `occurrence_id` and `field` (`artist` or `album`). The reply opens a route at the detail result. `extension-radio-start` takes `occurrence_id` and the row's `extension_radio` target, switches the queue to the seed row immediately, and replies with `pending: true` and `request_id` while `status.queue_radio_start` (and `dynamic_queue` events) tracks pending or failed state (`null` when idle). `queue-radio-cancel` (optional `id`) cancels an in-flight start and restores the previous queue when unedited. Both start commands validate the target against the current extension connection.
 - **Core playlist writes** accept an ordered array of library file paths in
   `paths` for `playlist-create` and `playlist-add-items`. Every occurrence
   gets a separate ID, including repeated files. An invalid, unavailable or
@@ -1228,7 +1228,7 @@ for the visible items.
 | Legacy settings export | `ui-legacy-settings-export` (read-only snapshot of Qt `state.sqlite` keybind and view settings for one-time client migration) |
 | Ratings & track flags | `rate-album`, `track-flags-get`, `track-flags-set` (alongside `rate` and track preferences) |
 | Extensions catalogue, sign-in, vault & preferences | `extension-catalogue-open`, `extension-catalogue-browse`, `extension-catalogue-search`, `extension-catalogue-detail`, `extension-catalogue-close`, `extension-catalogue-action`, `extension-catalogue-direct-action`, `extension-accounts-list`, `extension-account-switch`, `extension-signin-begin`, `extension-signin-view`, `extension-signin-answer`, `extension-signin-launch`, `extension-signin-cancel`, `extension-vault-status`, `extension-vault-select-backend`, `extension-vault-open`, `extension-vault-lock`, `extension-settings-get`, `extension-settings-set` |
-| Radio | `extension-radio-start`, `radio-status`, `radio-toggle`, `radio-refresh`, `radio-config-set` |
+| Radio | `extension-radio-start`, `queue-radio-cancel`, `radio-status`, `radio-toggle`, `radio-refresh`, `radio-config-set` |
 
 `history-list` returns each play's `locally_recorded` flag, time, track
 and deliveries. With `delivery_scope_only: true`, destination IDs limit the
