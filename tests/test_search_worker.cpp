@@ -1,31 +1,84 @@
-#include "StoreFixtureFile.h"
+#include "NativeTest.h"
+#include "NativeTestSupport.h"
 #include "app/AppPaths.h"
+#include "app/StoreFile.h"
+#include "app/StoreGeneration.h"
 #include "db/Database.h"
-#include "TestSqlUtilQt.h"
-#include "search/IndexCache.h"
+#include "native/Deadline.h"
 #include "native/EventLoop.h"
+#include "native/Signal.h"
+#include "native/SqliteDb.h"
+#include "search/IndexCache.h"
 #include "search/SearchWorker.h"
 
-#include <QCoreApplication>
-#include <QDir>
-#include <QFile>
-#include <QSemaphore>
-#include <QSignalSpy>
-#include <QTemporaryDir>
-#include <QThread>
-#include <QtTest>
-
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <functional>
 #include <future>
 #include <memory>
+#include <optional>
+#include <semaphore>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <utility>
+#include <vector>
 
 using namespace Search;
 
 namespace {
 
+StoreFile makeStoreFile(std::string path)
+{
+    nt::TempDir root("muzaiten-store-gen-");
+    nt::ScopedEnv env("MUZAITEN_STATE_ROOT", root.pathString());
+    return StoreGeneration::select().inputFile(std::move(path));
+}
+
+struct Semaphore {
+    std::counting_semaphore<> sem{0};
+    std::atomic<int> availableCount{0};
+
+    void release(int n = 1)
+    {
+        availableCount.fetch_add(n, std::memory_order_release);
+        sem.release(n);
+    }
+
+    void acquire()
+    {
+        sem.acquire();
+        availableCount.fetch_sub(1, std::memory_order_acq_rel);
+    }
+
+    bool tryAcquire()
+    {
+        if (!sem.try_acquire()) return false;
+        availableCount.fetch_sub(1, std::memory_order_acq_rel);
+        return true;
+    }
+
+    bool tryAcquireFor(int ms)
+    {
+        if (!sem.try_acquire_for(std::chrono::milliseconds(ms))) return false;
+        availableCount.fetch_sub(1, std::memory_order_acq_rel);
+        return true;
+    }
+
+    int available() const noexcept
+    {
+        return availableCount.load(std::memory_order_acquire);
+    }
+};
+
 struct WriterGate {
-    QSemaphore entered;
-    QSemaphore release;
+    Semaphore entered;
+    Semaphore release;
     std::atomic<int> calls{0};
     bool holdPrepared = false;
 
@@ -44,8 +97,7 @@ struct WriterGate {
     }
 };
 
-class WorkerObserver : public QObject {
-    Q_OBJECT
+class WorkerObserver final {
 public:
     explicit WorkerObserver(SearchWorker *worker)
     {
@@ -53,51 +105,50 @@ public:
         const auto token = m_alive.token();
         m_conns.push_back(worker->cacheDecision.connectScoped(token, [this, loop, token](std::string reason, std::int64_t rev) {
             muzaiten::native::postGuarded(*loop, token, [this, reason = std::move(reason), rev]() {
-                emit cacheDecision(QString::fromStdString(reason), rev);
+                cacheDecision(reason, rev);
             });
         }));
         m_conns.push_back(worker->indexLoaded.connectScoped(token, [this, loop, token](int count) {
-            muzaiten::native::postGuarded(*loop, token, [this, count]() { emit indexLoaded(count); });
+            muzaiten::native::postGuarded(*loop, token, [this, count]() { indexLoaded(count); });
         }));
         m_conns.push_back(worker->indexGrew.connectScoped(token, [this, loop, token](int count) {
-            muzaiten::native::postGuarded(*loop, token, [this, count]() { emit indexGrew(count); });
+            muzaiten::native::postGuarded(*loop, token, [this, count]() { indexGrew(count); });
         }));
         m_conns.push_back(worker->indexRefreshing.connectScoped(token, [this, loop, token]() {
-            muzaiten::native::postGuarded(*loop, token, [this]() { emit indexRefreshing(); });
+            muzaiten::native::postGuarded(*loop, token, [this]() { indexRefreshing(); });
         }));
         m_conns.push_back(worker->indexRefreshed.connectScoped(token, [this, loop, token](int count) {
-            muzaiten::native::postGuarded(*loop, token, [this, count]() { emit indexRefreshed(count); });
+            muzaiten::native::postGuarded(*loop, token, [this, count]() { indexRefreshed(count); });
         }));
         m_conns.push_back(worker->resultsReady.connectScoped(token, [this, loop, token](std::uint64_t queryId, std::vector<Search::ScoredResult> results, int total, int hidden) {
             muzaiten::native::postGuarded(*loop, token, [this, queryId, results = std::move(results), total, hidden]() mutable {
-                emit resultsReady(queryId, QVector<Search::ScoredResult>(results.begin(), results.end()), total, hidden);
+                resultsReady(queryId, results, total, hidden);
             });
         }));
         m_conns.push_back(worker->cacheWriteFinished.connectScoped(token, [this, loop, token](bool published) {
-            muzaiten::native::postGuarded(*loop, token, [this, published]() { emit cacheWriteFinished(published); });
+            muzaiten::native::postGuarded(*loop, token, [this, published]() { cacheWriteFinished(published); });
         }));
     }
 
-signals:
-    void cacheDecision(QString reason, qint64 revision);
-    void indexLoaded(int count);
-    void indexGrew(int count);
-    void indexRefreshing();
-    void indexRefreshed(int count);
-    void resultsReady(quint64 queryId, QVector<Search::ScoredResult> results, int total, int hidden);
-    void cacheWriteFinished(bool published);
+    muzaiten::native::Signal<std::string, std::int64_t> cacheDecision;
+    muzaiten::native::Signal<int> indexLoaded;
+    muzaiten::native::Signal<int> indexGrew;
+    muzaiten::native::Signal<> indexRefreshing;
+    muzaiten::native::Signal<int> indexRefreshed;
+    muzaiten::native::Signal<std::uint64_t, std::vector<Search::ScoredResult>, int, int> resultsReady;
+    muzaiten::native::Signal<bool> cacheWriteFinished;
 
 private:
     muzaiten::native::AliveGuard m_alive;
     std::vector<muzaiten::native::ScopedConnection> m_conns;
 };
 
-class WorkerThread {
+class WorkerThread final {
 public:
-    explicit WorkerThread(const QString &path, std::shared_ptr<WriterGate> gate = {})
-        : gate(std::move(gate))
+    explicit WorkerThread(const std::string &path, std::shared_ptr<WriterGate> gateArg = {})
+        : gate(std::move(gateArg))
         , workerOwned(std::make_unique<SearchWorker>(
-              StoreFixtureFile::at(path),
+              makeStoreFile(path),
               this->gate ? this->gate->writer() : SearchWorker::CacheWriter{},
               std::shared_ptr<const muzaiten::domain::CorePath>{}, &loop))
         , worker(workerOwned.get())
@@ -150,30 +201,63 @@ public:
     std::jthread thread;
 };
 
-QByteArray bytes(const QString &path)
+std::vector<std::uint8_t> bytes(const std::filesystem::path &path)
 {
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly)) return {};
-    return file.readAll();
+    return nt::readFileBytes(path).value_or(std::vector<std::uint8_t>{});
+}
+
+std::size_t regularFileCount(const std::filesystem::path &dir)
+{
+    std::error_code ec;
+    if (!std::filesystem::exists(dir, ec)) return 0;
+    std::size_t count = 0;
+    for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (entry.is_regular_file(ec)) ++count;
+    }
+    return count;
+}
+
+void removeFileIfExists(const std::filesystem::path &path)
+{
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
 }
 
 } // namespace
 
-class TestSearchWorker : public QObject {
-    Q_OBJECT
+class TestSearchWorker final {
+public:
+    NT_SUITE(TestSearchWorker)
+        NT_CASE(queryCompletesBeforeSerializationAndWarmStartHits)
+        NT_CASE(sourceChangeDuringSerializationDiscardsBytesAndRefreshes)
+        NT_CASE(supersededPreparedWriteCannotOvertakeLatestBuild)
+        NT_CASE(clearDiscardsPreparedWriteAndReleasesIndex)
+        NT_CASE(canceledStreamDoesNotPersist)
+        NT_CASE(clearDuringParallelFoldSupersedesStream)
+        NT_CASE(failedPersistenceKeepsIndexQueryable)
+        NT_CASE(shutdownCancelsWriterWithoutPublishing)
+        NT_CASE(supersededBuildKeepsLiveIndexInsteadOfReloadingStaleCache)
+        NT_CASE(restoredDatabaseBackupInvalidatesCacheAfterMatchingWrites)
+        NT_CASE(sameRevisionRebuildKeepsPendingCacheWriteAlive)
+        NT_CASE(mpdRevisionRepairFixesInvalidStateAndRefreshesTokenOnTriggerRebuild)
+        NT_CASE(ratingPersistenceDuringBackgroundRefreshDoesNotClobberBuildSignature)
+        NT_CASE(releaseIdleMemoryPreservesLiveIndexAndQueries)
+    NT_END_SUITE()
+
 private:
-    std::unique_ptr<QTemporaryDir> m_temp;
+    std::optional<nt::TempDir> m_temp;
+    std::optional<nt::ScopedEnv> m_stateRootEnv;
+    std::optional<nt::ScopedEnv> m_cacheDirEnv;
     std::unique_ptr<Database> m_db;
     Track m_track;
 
-    QString dbPath() const { return m_temp->filePath(QStringLiteral("library.sqlite")); }
+    std::string dbPath() const { return m_temp->filePathString("library.sqlite"); }
     std::string cachePathStd() const { return IndexCache::defaultPath(); }
-    QString cachePath() const { return QString::fromStdString(IndexCache::defaultPath()); }
     CacheSignature signature() const { return IndexCache::currentSignature(*m_db); }
 
-    bool retag(const QString &title)
+    bool retag(const std::string &title)
     {
-        m_track.title = title.toStdString();
+        m_track.title = title;
         return m_db->upsertTrack(m_track);
     }
 
@@ -185,9 +269,9 @@ private:
         if (!m_db->beginTransaction()) return false;
         for (int i = 0; i < count; ++i) {
             Track track;
-            track.title = std::string(titles[i % std::size(titles)]) + ' ' + std::to_string(i);
-            track.artistName = track.albumArtistName = std::string(titles[(i / 50) % std::size(titles)]);
-            track.albumTitle = std::string(titles[(i / 12) % std::size(titles)]);
+            track.title = std::string(titles[static_cast<std::size_t>(i) % std::size(titles)]) + ' ' + std::to_string(i);
+            track.artistName = track.albumArtistName = std::string(titles[static_cast<std::size_t>(i / 50) % std::size(titles)]);
+            track.albumTitle = std::string(titles[static_cast<std::size_t>(i / 12) % std::size(titles)]);
             track.parentDir = "/fixture/bulk/" + std::to_string(i / 12);
             track.filename = std::to_string(i) + ".flac";
             track.path = track.parentDir + '/' + track.filename;
@@ -204,32 +288,29 @@ private:
         return IndexCache::write(cachePathStd(), signature(), m_db->allTracksForSearch());
     }
 
-private slots:
-    void initTestCase()
-    {
-        qRegisterMetaType<QVector<Search::ScoredResult>>();
-    }
-
+public:
     void init()
     {
-        m_temp = std::make_unique<QTemporaryDir>(QDir(QCoreApplication::applicationDirPath()).filePath(
-            QStringLiteral("search-worker-XXXXXX")));
-        QVERIFY(m_temp->isValid());
-        qputenv("MUZAITEN_STATE_ROOT", m_temp->path().toUtf8());
-        qputenv("MUZAITEN_CACHE_DIR", m_temp->filePath(QStringLiteral("cache")).toUtf8());
+        m_temp.emplace(nt::TempDir::createIn(nt::executableDir(), "search-worker-"));
+        NT_VERIFY(m_temp->isValid());
+        m_stateRootEnv.emplace("MUZAITEN_STATE_ROOT", m_temp->pathString());
+        m_cacheDirEnv.emplace("MUZAITEN_CACHE_DIR", m_temp->filePathString("cache"));
         m_db = std::make_unique<Database>("worker-test-source");
-        QVERIFY2(m_db->open(dbPath().toStdString()), m_db->lastError().c_str());
+        NT_VERIFY2(m_db->open(dbPath()), m_db->lastError());
+        m_track = Track{};
         m_track.path = "/fixture/example.flac";
         m_track.parentDir = "/fixture";
         m_track.filename = "example.flac";
         m_track.artistName = m_track.albumArtistName = "Artist";
         m_track.albumTitle = "Album";
-        QVERIFY(retag(QStringLiteral("Original")));
+        NT_VERIFY(retag("Original"));
     }
 
     void cleanup()
     {
         m_db.reset();
+        m_cacheDirEnv.reset();
+        m_stateRootEnv.reset();
         m_temp.reset();
     }
 
@@ -238,118 +319,118 @@ private slots:
         auto gate = std::make_shared<WriterGate>();
         {
             WorkerThread running(dbPath(), gate);
-            QSignalSpy loaded(&running.observer, &WorkerObserver::indexLoaded);
-            QSignalSpy results(&running.observer, &WorkerObserver::resultsReady);
-            QSignalSpy finished(&running.observer, &WorkerObserver::cacheWriteFinished);
-            QElapsedTimer queryTimer;
-            qint64 queryNs = -1;
-            connect(&running.observer, &WorkerObserver::indexLoaded, &running.observer, [&running, &queryTimer] {
+            nt::SignalSpy loaded(running.observer.indexLoaded);
+            nt::SignalSpy results(running.observer.resultsReady);
+            nt::SignalSpy finished(running.observer.cacheWriteFinished);
+            muzaiten::native::ElapsedTimer queryTimer;
+            std::int64_t queryNs = -1;
+            auto onLoad = running.observer.indexLoaded.connectScoped([&running, &queryTimer](int) {
                 queryTimer.start();
                 running.worker->submitQuery(1, "original", false);
             });
-            connect(&running.observer, &WorkerObserver::resultsReady, &running.observer, [&queryTimer, &queryNs] {
+            auto onRes = running.observer.resultsReady.connectScoped([&queryTimer, &queryNs](std::uint64_t, const std::vector<Search::ScoredResult> &, int, int) {
                 queryNs = queryTimer.nsecsElapsed();
             });
             running.build();
-            QTRY_COMPARE(loaded.count(), 1);
-            QTRY_VERIFY(gate->entered.available() > 0);
-            QVERIFY(gate->entered.tryAcquire());
-            QTRY_COMPARE(results.count(), 1);
-            QCOMPARE(results.first().at(2).toInt(), 1);
-            QCOMPARE(finished.count(), 0);
-            QVERIFY(!IndexCache::read(cachePathStd()).ok);
-            QVERIFY(queryNs >= 0);
-            qInfo("Query received while serialization held: %.3f ms since submission (QtTest event loop)",
-                  static_cast<double>(queryNs) / 1000000.0);
+            NT_TRY_COMPARE(loaded.count(), std::size_t{1});
+            NT_TRY_VERIFY(gate->entered.available() > 0);
+            NT_VERIFY(gate->entered.tryAcquire());
+            NT_TRY_COMPARE(results.count(), std::size_t{1});
+            NT_COMPARE(std::get<2>(results.first()), 1);
+            NT_COMPARE(finished.count(), std::size_t{0});
+            NT_VERIFY(!IndexCache::read(cachePathStd()).ok);
+            NT_VERIFY(queryNs >= 0);
+            std::fprintf(stdout, "Query received while serialization held: %.3f ms since submission (NativeTest event loop)\n",
+                static_cast<double>(queryNs) / 1000000.0);
             gate->release.release();
-            QTRY_COMPARE(finished.count(), 1);
-            QVERIFY(finished.first().first().toBool());
+            NT_TRY_COMPARE(finished.count(), std::size_t{1});
+            NT_VERIFY(std::get<0>(finished.first()));
             auto saved = IndexCache::read(cachePathStd());
-            QVERIFY(saved.ok);
-            QVERIFY(saved.signature == signature());
-            QCOMPARE(saved.records.size(), std::size_t{1});
-            QCOMPARE(saved.records.front().title, std::string("Original"));
+            NT_VERIFY(saved.ok);
+            NT_VERIFY(saved.signature == signature());
+            NT_COMPARE(saved.records.size(), std::size_t{1});
+            NT_COMPARE(saved.records.front().title, std::string("Original"));
         }
         WorkerThread warm(dbPath(), gate);
-        QSignalSpy decision(&warm.observer, &WorkerObserver::cacheDecision);
-        QSignalSpy loaded(&warm.observer, &WorkerObserver::indexLoaded);
-        QSignalSpy grew(&warm.observer, &WorkerObserver::indexGrew);
-        QSignalSpy results(&warm.observer, &WorkerObserver::resultsReady);
+        nt::SignalSpy decision(warm.observer.cacheDecision);
+        nt::SignalSpy loaded(warm.observer.indexLoaded);
+        nt::SignalSpy grew(warm.observer.indexGrew);
+        nt::SignalSpy results(warm.observer.resultsReady);
         warm.build();
-        QTRY_COMPARE(loaded.count(), 1);
-        QCOMPARE(decision.first().first().toString(), QStringLiteral("hit"));
-        QCOMPARE(grew.count(), 0);
+        NT_TRY_COMPARE(loaded.count(), std::size_t{1});
+        NT_COMPARE(std::get<0>(decision.first()), std::string("hit"));
+        NT_COMPARE(grew.count(), std::size_t{0});
         warm.worker->submitQuery(2, "original", false);
-        QTRY_COMPARE(results.count(), 1);
-        QCOMPARE(results.first().at(2).toInt(), 1);
-        QCOMPARE(gate->calls.load(), 1);
+        NT_TRY_COMPARE(results.count(), std::size_t{1});
+        NT_COMPARE(std::get<2>(results.first()), 1);
+        NT_COMPARE(gate->calls.load(), 1);
     }
 
     void sourceChangeDuringSerializationDiscardsBytesAndRefreshes()
     {
-        QVERIFY(seedCache());
-        const auto oldBytes = bytes(cachePath());
+        NT_VERIFY(seedCache());
+        const auto oldBytes = bytes(cachePathStd());
         auto gate = std::make_shared<WriterGate>();
         WorkerThread running(dbPath(), gate);
-        QSignalSpy refreshed(&running.observer, &WorkerObserver::indexRefreshed);
-        QSignalSpy finished(&running.observer, &WorkerObserver::cacheWriteFinished);
+        nt::SignalSpy refreshed(running.observer.indexRefreshed);
+        nt::SignalSpy finished(running.observer.cacheWriteFinished);
         running.build(true);
-        QTRY_VERIFY(gate->entered.available() > 0);
-        QVERIFY(gate->entered.tryAcquire());
-        QVERIFY(retag(QStringLiteral("Retagged")));
+        NT_TRY_VERIFY(gate->entered.available() > 0);
+        NT_VERIFY(gate->entered.tryAcquire());
+        NT_VERIFY(retag("Retagged"));
         gate->release.release();
-        QTRY_VERIFY(gate->entered.available() > 0);
-        QVERIFY(gate->entered.tryAcquire());
-        QTRY_COMPARE(finished.count(), 1);
-        QVERIFY(!finished.first().first().toBool());
-        QCOMPARE(bytes(cachePath()), oldBytes);
-        QTRY_COMPARE(refreshed.count(), 2);
+        NT_TRY_VERIFY(gate->entered.available() > 0);
+        NT_VERIFY(gate->entered.tryAcquire());
+        NT_TRY_COMPARE(finished.count(), std::size_t{1});
+        NT_VERIFY(!std::get<0>(finished.first()));
+        NT_COMPARE(bytes(cachePathStd()), oldBytes);
+        NT_TRY_COMPARE(refreshed.count(), std::size_t{2});
         gate->release.release();
-        QTRY_COMPARE(finished.count(), 2);
-        QVERIFY(finished.last().first().toBool());
+        NT_TRY_COMPARE(finished.count(), std::size_t{2});
+        NT_VERIFY(std::get<0>(finished.last()));
         const auto saved = IndexCache::read(cachePathStd());
-        QVERIFY(saved.ok);
-        QVERIFY(saved.signature == signature());
-        QCOMPARE(saved.records.front().title, std::string("Retagged"));
+        NT_VERIFY(saved.ok);
+        NT_VERIFY(saved.signature == signature());
+        NT_COMPARE(saved.records.front().title, std::string("Retagged"));
     }
 
     void supersededPreparedWriteCannotOvertakeLatestBuild()
     {
-        QVERIFY(seedCache());
-        const auto oldBytes = bytes(cachePath());
+        NT_VERIFY(seedCache());
+        const auto oldBytes = bytes(cachePathStd());
         auto gate = std::make_shared<WriterGate>();
         gate->holdPrepared = true;
         WorkerThread running(dbPath(), gate);
-        QSignalSpy refreshed(&running.observer, &WorkerObserver::indexRefreshed);
-        QSignalSpy finished(&running.observer, &WorkerObserver::cacheWriteFinished);
-        QSignalSpy results(&running.observer, &WorkerObserver::resultsReady);
+        nt::SignalSpy refreshed(running.observer.indexRefreshed);
+        nt::SignalSpy finished(running.observer.cacheWriteFinished);
+        nt::SignalSpy results(running.observer.resultsReady);
         running.build(true);
-        QTRY_VERIFY(gate->entered.available() > 0);
-        QVERIFY(gate->entered.tryAcquire());
-        QVERIFY(retag(QStringLiteral("Intermediate")));
+        NT_TRY_VERIFY(gate->entered.available() > 0);
+        NT_VERIFY(gate->entered.tryAcquire());
+        NT_VERIFY(retag("Intermediate"));
         running.build(true);
-        QTRY_COMPARE(refreshed.count(), 2);
-        QVERIFY(retag(QStringLiteral("Latest")));
+        NT_TRY_COMPARE(refreshed.count(), std::size_t{2});
+        NT_VERIFY(retag("Latest"));
         running.build(true);
-        QTRY_COMPARE(refreshed.count(), 3);
-        QCOMPARE(gate->calls.load(), 1);
+        NT_TRY_COMPARE(refreshed.count(), std::size_t{3});
+        NT_COMPARE(gate->calls.load(), 1);
         running.worker->submitQuery(1, "latest", false);
-        QTRY_COMPARE(results.count(), 1);
-        QCOMPARE(results.first().at(2).toInt(), 1);
+        NT_TRY_COMPARE(results.count(), std::size_t{1});
+        NT_COMPARE(std::get<2>(results.first()), 1);
         gate->release.release();
-        QTRY_VERIFY(gate->entered.available() > 0);
-        QVERIFY(gate->entered.tryAcquire());
-        QCOMPARE(gate->calls.load(), 2);
-        QTRY_COMPARE(finished.count(), 1);
-        QVERIFY(!finished.first().first().toBool());
-        QCOMPARE(bytes(cachePath()), oldBytes);
+        NT_TRY_VERIFY(gate->entered.available() > 0);
+        NT_VERIFY(gate->entered.tryAcquire());
+        NT_COMPARE(gate->calls.load(), 2);
+        NT_TRY_COMPARE(finished.count(), std::size_t{1});
+        NT_VERIFY(!std::get<0>(finished.first()));
+        NT_COMPARE(bytes(cachePathStd()), oldBytes);
         gate->release.release();
-        QTRY_COMPARE(finished.count(), 2);
-        QVERIFY(finished.last().first().toBool());
+        NT_TRY_COMPARE(finished.count(), std::size_t{2});
+        NT_VERIFY(std::get<0>(finished.last()));
         const auto saved = IndexCache::read(cachePathStd());
-        QVERIFY(saved.ok);
-        QVERIFY(saved.signature == signature());
-        QCOMPARE(saved.records.front().title, std::string("Latest"));
+        NT_VERIFY(saved.ok);
+        NT_VERIFY(saved.signature == signature());
+        NT_COMPARE(saved.records.front().title, std::string("Latest"));
     }
 
     void clearDiscardsPreparedWriteAndReleasesIndex()
@@ -357,38 +438,38 @@ private slots:
         auto gate = std::make_shared<WriterGate>();
         gate->holdPrepared = true;
         WorkerThread running(dbPath(), gate);
-        QSignalSpy finished(&running.observer, &WorkerObserver::cacheWriteFinished);
-        QSignalSpy results(&running.observer, &WorkerObserver::resultsReady);
+        nt::SignalSpy finished(running.observer.cacheWriteFinished);
+        nt::SignalSpy results(running.observer.resultsReady);
         running.build();
-        QTRY_VERIFY(gate->entered.available() > 0);
-        QVERIFY(gate->entered.tryAcquire());
+        NT_TRY_VERIFY(gate->entered.available() > 0);
+        NT_VERIFY(gate->entered.tryAcquire());
         running.sync([&] { running.worker->clearIndex(); });
         running.worker->submitQuery(1, "original", false);
-        QTRY_COMPARE(results.count(), 1);
-        QCOMPARE(results.first().at(2).toInt(), 0);
+        NT_TRY_COMPARE(results.count(), std::size_t{1});
+        NT_COMPARE(std::get<2>(results.first()), 0);
         gate->release.release();
-        QTRY_COMPARE(finished.count(), 1);
-        QVERIFY(!finished.first().first().toBool());
-        QVERIFY(!IndexCache::read(cachePathStd()).ok);
-        QCOMPARE(QDir(QString::fromStdString(AppPaths::cacheDir())).entryList(QDir::Files).size(), 0);
+        NT_TRY_COMPARE(finished.count(), std::size_t{1});
+        NT_VERIFY(!std::get<0>(finished.first()));
+        NT_VERIFY(!IndexCache::read(cachePathStd()).ok);
+        NT_COMPARE(regularFileCount(AppPaths::cacheDir()), std::size_t{0});
     }
 
     void canceledStreamDoesNotPersist()
     {
         WorkerThread running(dbPath());
-        QSignalSpy grew(&running.observer, &WorkerObserver::indexGrew);
-        QSignalSpy loaded(&running.observer, &WorkerObserver::indexLoaded);
-        QSignalSpy results(&running.observer, &WorkerObserver::resultsReady);
+        nt::SignalSpy grew(running.observer.indexGrew);
+        nt::SignalSpy loaded(running.observer.indexLoaded);
+        nt::SignalSpy results(running.observer.resultsReady);
         auto grewConn = running.worker->indexGrew.connectScoped([&running](int) {
             running.worker->clearIndex();
             running.worker->submitQuery(1, "original", false);
         });
         running.build();
-        QTRY_COMPARE(results.count(), 1);
-        QCOMPARE(grew.count(), 1);
-        QCOMPARE(loaded.count(), 0);
-        QCOMPARE(results.first().at(2).toInt(), 0);
-        QVERIFY(!IndexCache::read(cachePathStd()).ok);
+        NT_TRY_COMPARE(results.count(), std::size_t{1});
+        NT_COMPARE(grew.count(), std::size_t{1});
+        NT_COMPARE(loaded.count(), std::size_t{0});
+        NT_COMPARE(std::get<2>(results.first()), 0);
+        NT_VERIFY(!IndexCache::read(cachePathStd()).ok);
     }
 
     void clearDuringParallelFoldSupersedesStream()
@@ -399,20 +480,21 @@ private slots:
         // pending while the second batch folds. The stream must stop there:
         // no third batch, no completed index, nothing persisted, and a later
         // build must still read and fold the whole library.
-        QVERIFY(seedLibrary(6500));
+        NT_VERIFY(seedLibrary(6500));
         WorkerThread running(dbPath());
-        QSignalSpy grew(&running.observer, &WorkerObserver::indexGrew);
-        QSignalSpy loaded(&running.observer, &WorkerObserver::indexLoaded);
-        QSignalSpy results(&running.observer, &WorkerObserver::resultsReady);
-        QSignalSpy finished(&running.observer, &WorkerObserver::cacheWriteFinished);
-        QSemaphore secondBatchQueued;
-        QSemaphore clearPosted;
-        std::unique_ptr<QThread> poster(QThread::create([&] {
+        nt::SignalSpy grew(running.observer.indexGrew);
+        nt::SignalSpy loaded(running.observer.indexLoaded);
+        nt::SignalSpy results(running.observer.resultsReady);
+        nt::SignalSpy finished(running.observer.cacheWriteFinished);
+        Semaphore secondBatchQueued;
+        Semaphore clearPosted;
+        std::atomic<bool> posterDone{false};
+        std::thread poster([&] {
             secondBatchQueued.acquire();
             running.worker->post([w = running.worker] { w->clearIndex(); });
             clearPosted.release();
-        }));
-        poster->start();
+            posterDone.store(true);
+        });
         int batches = 0;
         auto connection = running.worker->indexGrew.connectScoped([&](int) {
             if (++batches == 1) {
@@ -424,25 +506,26 @@ private slots:
             }
         });
         running.build();
-        QVERIFY(poster->wait(30000));
+        NT_VERIFY(nt::waitFor([&] { return posterDone.load(); }, 30000));
+        poster.join();
         running.sync({});
         connection.disconnect();
         running.worker->submitQuery(1, "original", false);
-        QTRY_COMPARE(results.count(), 1);
-        QCOMPARE(results.first().at(2).toInt(), 0);
-        QCOMPARE(grew.count(), 2);
-        QCOMPARE(loaded.count(), 0);
-        QCOMPARE(finished.count(), 0);
-        QVERIFY(!IndexCache::read(cachePathStd()).ok);
+        NT_TRY_COMPARE(results.count(), std::size_t{1});
+        NT_COMPARE(std::get<2>(results.first()), 0);
+        NT_COMPARE(grew.count(), std::size_t{2});
+        NT_COMPARE(loaded.count(), std::size_t{0});
+        NT_COMPARE(finished.count(), std::size_t{0});
+        NT_VERIFY(!IndexCache::read(cachePathStd()).ok);
 
         running.build();
-        QTRY_COMPARE(loaded.count(), 1);
-        QCOMPARE(loaded.first().first().toInt(), 6501);
-        QTRY_COMPARE(finished.count(), 1);
-        QVERIFY(finished.first().first().toBool());
+        NT_TRY_COMPARE(loaded.count(), std::size_t{1});
+        NT_COMPARE(std::get<0>(loaded.first()), 6501);
+        NT_TRY_COMPARE(finished.count(), std::size_t{1});
+        NT_VERIFY(std::get<0>(finished.first()));
         running.worker->submitQuery(2, "zhangfa chonglai 6496", false); // pinyin alternates
-        QTRY_COMPARE(results.count(), 2);
-        QCOMPARE(results.last().at(2).toInt(), 1);
+        NT_TRY_COMPARE(results.count(), std::size_t{2});
+        NT_COMPARE(std::get<2>(results.last()), 1);
     }
 
     void failedPersistenceKeepsIndexQueryable()
@@ -451,25 +534,25 @@ private slots:
                                               const std::vector<SearchRecord> &, const std::function<bool()> &) {
             return std::unique_ptr<IndexCache::PreparedWrite>{};
         };
-        SearchWorker worker(StoreFixtureFile::at(dbPath()), failing);
-        QVector<bool> finished;
-        QVector<int> results;
+        SearchWorker worker(makeStoreFile(dbPath()), failing);
+        std::vector<bool> finished;
+        std::vector<int> results;
         auto finConn = worker.cacheWriteFinished.connectScoped([&](bool pub) { finished.push_back(pub); });
         auto resConn = worker.resultsReady.connectScoped([&](std::uint64_t, std::vector<Search::ScoredResult>, int total, int) {
             results.push_back(total);
         });
         worker.buildIndex();
-        QTRY_COMPARE(finished.count(), 1);
-        QVERIFY(!finished.first());
+        NT_TRY_COMPARE(finished.size(), std::size_t{1});
+        NT_VERIFY(!finished.front());
         worker.submitQuery(1, "original", false);
-        QTRY_COMPARE(results.count(), 1);
-        QCOMPARE(results.first(), 1);
-        QVERIFY(!IndexCache::read(cachePathStd()).ok);
+        NT_TRY_COMPARE(results.size(), std::size_t{1});
+        NT_COMPARE(results.front(), 1);
+        NT_VERIFY(!IndexCache::read(cachePathStd()).ok);
     }
 
     void shutdownCancelsWriterWithoutPublishing()
     {
-        QSemaphore entered;
+        Semaphore entered;
         std::atomic<bool> canceled{false};
         SearchWorker::CacheWriter writer = [&entered, &canceled](
             const std::string &path, const CacheSignature &signature,
@@ -477,21 +560,21 @@ private slots:
             auto prepared = IndexCache::prepare(path, signature, records, cancelled);
             entered.release();
             // Yielding only services the cancellation handshake; no delay sets correctness.
-            while (!cancelled()) QThread::yieldCurrentThread();
+            while (!cancelled()) std::this_thread::yield();
             canceled.store(true);
             return prepared;
         };
-        auto worker = std::make_unique<SearchWorker>(StoreFixtureFile::at(dbPath()), writer);
+        auto worker = std::make_unique<SearchWorker>(makeStoreFile(dbPath()), writer);
         int loadedCount = 0;
         auto loadConn = worker->indexLoaded.connectScoped([&](int) { ++loadedCount; });
         worker->buildIndex();
-        QTRY_COMPARE(loadedCount, 1);
-        QTRY_VERIFY(entered.available() > 0);
-        QVERIFY(entered.tryAcquire());
+        NT_TRY_COMPARE(loadedCount, 1);
+        NT_TRY_VERIFY(entered.available() > 0);
+        NT_VERIFY(entered.tryAcquire());
         worker.reset();
-        QVERIFY(canceled.load());
-        QVERIFY(!IndexCache::read(cachePathStd()).ok);
-        QCOMPARE(QDir(QString::fromStdString(AppPaths::cacheDir())).entryList(QDir::Files).size(), 0);
+        NT_VERIFY(canceled.load());
+        NT_VERIFY(!IndexCache::read(cachePathStd()).ok);
+        NT_COMPARE(regularFileCount(AppPaths::cacheDir()), std::size_t{0});
     }
 
     void supersededBuildKeepsLiveIndexInsteadOfReloadingStaleCache()
@@ -500,33 +583,33 @@ private slots:
         // While rev 2 streams, another commit advances DB to "Final" (rev 3).
         // After rev 2 finishes, the follow-up refresh must keep "Midstream" live
         // instead of reloading "Prebuild" from disk.
-        QVERIFY(retag(QStringLiteral("Prebuild")));
-        QVERIFY(seedCache());
-        QVERIFY(retag(QStringLiteral("Midstream")));
+        NT_VERIFY(retag("Prebuild"));
+        NT_VERIFY(seedCache());
+        NT_VERIFY(retag("Midstream"));
 
         WorkerThread running(dbPath());
-        QSignalSpy loaded(&running.observer, &WorkerObserver::indexLoaded);
-        QSignalSpy refreshed(&running.observer, &WorkerObserver::indexRefreshed);
-        QSignalSpy finished(&running.observer, &WorkerObserver::cacheWriteFinished);
-        QSignalSpy results(&running.observer, &WorkerObserver::resultsReady);
+        nt::SignalSpy loaded(running.observer.indexLoaded);
+        nt::SignalSpy refreshed(running.observer.indexRefreshed);
+        nt::SignalSpy finished(running.observer.cacheWriteFinished);
+        nt::SignalSpy results(running.observer.resultsReady);
 
         int refreshStarts = 0;
         int prebuildDuringFollowup = -1;
         int midstreamDuringFollowup = -1;
         auto resConn = running.worker->resultsReady.connectScoped(
-                [&](std::uint64_t queryId, const std::vector<Search::ScoredResult> &, int total, int) {
-            if (queryId == 101) prebuildDuringFollowup = total;
-            if (queryId == 102) midstreamDuringFollowup = total;
-        });
+            [&](std::uint64_t queryId, const std::vector<Search::ScoredResult> &, int total, int) {
+                if (queryId == 101) prebuildDuringFollowup = total;
+                if (queryId == 102) midstreamDuringFollowup = total;
+            });
         auto refConn = running.worker->indexRefreshing.connectScoped([&] {
             ++refreshStarts;
             if (refreshStarts == 1) {
                 // Worker snapshot is already pinned at rev 2; commit rev 3 now.
                 Database concurrent("worker-midstream-writer");
-                QVERIFY2(concurrent.open(dbPath().toStdString()), concurrent.lastError().c_str());
+                NT_VERIFY2(concurrent.open(dbPath()), concurrent.lastError());
                 Track updated = m_track;
                 updated.title = "Final";
-                QVERIFY2(concurrent.upsertTrack(updated), concurrent.lastError().c_str());
+                NT_VERIFY2(concurrent.upsertTrack(updated), concurrent.lastError());
             } else if (refreshStarts == 2) {
                 // Immediately after the follow-up refresh begins, query m_index
                 // directly on the worker thread before build 2 finishes.
@@ -538,134 +621,130 @@ private slots:
         });
 
         running.build();
-        QTRY_COMPARE(refreshed.count(), 2);
-        QTRY_COMPARE(finished.count(), 1);
-        QVERIFY(finished.first().first().toBool());
-        QCOMPARE(refreshStarts, 2);
-        QCOMPARE(loaded.count(), 1); // only the initial stale-cache load
-        QCOMPARE(prebuildDuringFollowup, 0);
-        QCOMPARE(midstreamDuringFollowup, 1);
+        NT_TRY_COMPARE(refreshed.count(), std::size_t{2});
+        NT_TRY_COMPARE(finished.count(), std::size_t{1});
+        NT_VERIFY(std::get<0>(finished.first()));
+        NT_COMPARE(refreshStarts, 2);
+        NT_COMPARE(loaded.count(), std::size_t{1}); // only the initial stale-cache load
+        NT_COMPARE(prebuildDuringFollowup, 0);
+        NT_COMPARE(midstreamDuringFollowup, 1);
 
         running.worker->submitQuery(200, "final", false);
-        QTRY_VERIFY(std::any_of(results.cbegin(), results.cend(), [](const QList<QVariant> &args) {
-            return args.at(0).toULongLong() == 200 && args.at(2).toInt() == 1;
+        NT_TRY_VERIFY(std::any_of(results.begin(), results.end(), [](const auto &args) {
+            return std::get<0>(args) == 200U && std::get<2>(args) == 1;
         }));
         const auto saved = IndexCache::read(cachePathStd());
-        QVERIFY(saved.ok);
-        QCOMPARE(saved.records.size(), std::size_t{1});
-        QCOMPARE(saved.records.front().title, std::string("Final"));
+        NT_VERIFY(saved.ok);
+        NT_COMPARE(saved.records.size(), std::size_t{1});
+        NT_COMPARE(saved.records.front().title, std::string("Final"));
     }
 
     void restoredDatabaseBackupInvalidatesCacheAfterMatchingWrites()
     {
         for (const bool overwriteInPlace : {false, true}) {
-            QFile::remove(cachePath());
-            QVERIFY(retag(QStringLiteral("Baseline")));
+            removeFileIfExists(cachePathStd());
+            NT_VERIFY(retag("Baseline"));
             // Close the DB cleanly so the snapshot file is self-contained.
             m_db.reset();
-            QFile::remove(dbPath() + QStringLiteral("-wal"));
-            QFile::remove(dbPath() + QStringLiteral("-shm"));
-            const QByteArray backupBytes = bytes(dbPath());
-            QVERIFY(!backupBytes.isEmpty());
+            removeFileIfExists(dbPath() + "-wal");
+            removeFileIfExists(dbPath() + "-shm");
+            const auto backupBytes = bytes(dbPath());
+            NT_VERIFY(!backupBytes.empty());
 
             // Advance branch A by one write and persist a warm cache.
             m_db = std::make_unique<Database>("worker-restore-a-" + std::to_string(int(overwriteInPlace)));
-            QVERIFY2(m_db->open(dbPath().toStdString()), m_db->lastError().c_str());
-            QVERIFY(retag(QStringLiteral("BranchA")));
+            NT_VERIFY2(m_db->open(dbPath()), m_db->lastError());
+            NT_VERIFY(retag("BranchA"));
             {
                 WorkerThread warm(dbPath());
-                QSignalSpy loaded(&warm.observer, &WorkerObserver::indexLoaded);
-                QSignalSpy finished(&warm.observer, &WorkerObserver::cacheWriteFinished);
+                nt::SignalSpy loaded(warm.observer.indexLoaded);
+                nt::SignalSpy finished(warm.observer.cacheWriteFinished);
                 warm.build();
-                QTRY_COMPARE(loaded.count(), 1);
-                QTRY_COMPARE(finished.count(), 1);
-                QVERIFY(finished.first().first().toBool());
+                NT_TRY_COMPARE(loaded.count(), std::size_t{1});
+                NT_TRY_COMPARE(finished.count(), std::size_t{1});
+                NT_VERIFY(std::get<0>(finished.first()));
             }
             const auto cachedBefore = IndexCache::read(cachePathStd());
-            QVERIFY(cachedBefore.ok);
-            QCOMPARE(cachedBefore.records.front().title, std::string("BranchA"));
+            NT_VERIFY(cachedBefore.ok);
+            NT_COMPARE(cachedBefore.records.front().title, std::string("BranchA"));
 
             // Restore the older backup either by replacing the file (new inode)
             // or overwriting it in place (same inode), then perform the exact
             // same single write on branch B.
             m_db.reset();
-            QFile::remove(dbPath() + QStringLiteral("-wal"));
-            QFile::remove(dbPath() + QStringLiteral("-shm"));
+            removeFileIfExists(dbPath() + "-wal");
+            removeFileIfExists(dbPath() + "-shm");
             if (overwriteInPlace) {
-                QFile dbFile(dbPath());
-                QVERIFY(dbFile.open(QIODevice::WriteOnly | QIODevice::Truncate));
-                QCOMPARE(dbFile.write(backupBytes), qint64(backupBytes.size()));
-                dbFile.close();
+                NT_VERIFY(nt::writeFile(dbPath(), backupBytes));
             } else {
-                const QString restoredTmp = m_temp->filePath(QStringLiteral("restored.sqlite"));
-                QFile::remove(restoredTmp);
-                QFile tmpFile(restoredTmp);
-                QVERIFY(tmpFile.open(QIODevice::WriteOnly | QIODevice::Truncate));
-                QCOMPARE(tmpFile.write(backupBytes), qint64(backupBytes.size()));
-                tmpFile.close();
-                QVERIFY(QFile::remove(dbPath()));
-                QVERIFY(QFile::rename(restoredTmp, dbPath()));
+                const std::filesystem::path restoredTmp = m_temp->filePath("restored.sqlite");
+                removeFileIfExists(restoredTmp);
+                NT_VERIFY(nt::writeFile(restoredTmp, backupBytes));
+                std::error_code ec;
+                NT_VERIFY(std::filesystem::remove(dbPath(), ec) && !ec);
+                std::filesystem::rename(restoredTmp, dbPath(), ec);
+                NT_VERIFY(!ec);
             }
 
             m_db = std::make_unique<Database>("worker-restore-b-" + std::to_string(int(overwriteInPlace)));
-            QVERIFY2(m_db->open(dbPath().toStdString()), m_db->lastError().c_str());
-            QVERIFY(retag(QStringLiteral("BranchB")));
+            NT_VERIFY2(m_db->open(dbPath()), m_db->lastError());
+            NT_VERIFY(retag("BranchB"));
             const CacheSignature afterRestore = signature();
-            QVERIFY(afterRestore != cachedBefore.signature);
-            QCOMPARE(afterRestore.contentToken.size(), std::size_t{32});
-            QVERIFY(afterRestore.contentToken != cachedBefore.signature.contentToken);
+            NT_VERIFY(afterRestore != cachedBefore.signature);
+            NT_COMPARE(afterRestore.contentToken.size(), std::size_t{32});
+            NT_VERIFY(afterRestore.contentToken != cachedBefore.signature.contentToken);
             if (!overwriteInPlace) {
-                QVERIFY(afterRestore.databaseId != cachedBefore.signature.databaseId);
+                NT_VERIFY(afterRestore.databaseId != cachedBefore.signature.databaseId);
             } else {
-                QCOMPARE(afterRestore.contentRevision, cachedBefore.signature.contentRevision);
+                NT_COMPARE(afterRestore.contentRevision, cachedBefore.signature.contentRevision);
             }
 
             WorkerThread reopened(dbPath());
-            QSignalSpy decision(&reopened.observer, &WorkerObserver::cacheDecision);
-            QSignalSpy loaded(&reopened.observer, &WorkerObserver::indexLoaded);
-            QSignalSpy refreshed(&reopened.observer, &WorkerObserver::indexRefreshed);
-            QSignalSpy finished(&reopened.observer, &WorkerObserver::cacheWriteFinished);
-            QSignalSpy results(&reopened.observer, &WorkerObserver::resultsReady);
+            nt::SignalSpy decision(reopened.observer.cacheDecision);
+            nt::SignalSpy loaded(reopened.observer.indexLoaded);
+            nt::SignalSpy refreshed(reopened.observer.indexRefreshed);
+            nt::SignalSpy finished(reopened.observer.cacheWriteFinished);
+            nt::SignalSpy results(reopened.observer.resultsReady);
             reopened.build();
-            QTRY_COMPARE(finished.count(), 1);
-            QVERIFY(finished.first().first().toBool());
-            QVERIFY(!decision.isEmpty());
-            QVERIFY(decision.first().first().toString() != QStringLiteral("hit"));
-            QVERIFY(loaded.count() + refreshed.count() >= 1);
+            NT_TRY_COMPARE(finished.count(), std::size_t{1});
+            NT_VERIFY(std::get<0>(finished.first()));
+            NT_VERIFY(!decision.empty());
+            NT_VERIFY(std::get<0>(decision.first()) != "hit");
+            NT_VERIFY(loaded.count() + refreshed.count() >= 1);
 
             reopened.worker->submitQuery(1, "branchb", false);
-            QTRY_COMPARE(results.count(), 1);
-            QCOMPARE(results.first().at(2).toInt(), 1);
+            NT_TRY_COMPARE(results.count(), std::size_t{1});
+            NT_COMPARE(std::get<2>(results.first()), 1);
             reopened.worker->submitQuery(2, "brancha", false);
-            QTRY_COMPARE(results.count(), 2);
-            QCOMPARE(results.last().at(2).toInt(), 0);
+            NT_TRY_COMPARE(results.count(), std::size_t{2});
+            NT_COMPARE(std::get<2>(results.last()), 0);
         }
     }
 
     void sameRevisionRebuildKeepsPendingCacheWriteAlive()
     {
-        QFile::remove(cachePath());
+        removeFileIfExists(cachePathStd());
         auto gate = std::make_shared<WriterGate>();
         WorkerThread running(dbPath(), gate);
-        QSignalSpy loaded(&running.observer, &WorkerObserver::indexLoaded);
-        QSignalSpy finished(&running.observer, &WorkerObserver::cacheWriteFinished);
+        nt::SignalSpy loaded(running.observer.indexLoaded);
+        nt::SignalSpy finished(running.observer.cacheWriteFinished);
 
         running.build();
-        QTRY_COMPARE(loaded.count(), 1);
-        QVERIFY(gate->entered.tryAcquire(1, 5000));
+        NT_TRY_COMPARE(loaded.count(), std::size_t{1});
+        NT_VERIFY(gate->entered.tryAcquireFor(5000));
 
         // Queue a second non-forced build while the database is unchanged and
         // the initial disk-cache write is still in progress.
         running.build();
-        QTRY_COMPARE(loaded.count(), 2);
+        NT_TRY_COMPARE(loaded.count(), std::size_t{2});
 
         gate->release.release();
-        QTRY_COMPARE(finished.count(), 1);
-        QVERIFY(finished.first().first().toBool());
+        NT_TRY_COMPARE(finished.count(), std::size_t{1});
+        NT_VERIFY(std::get<0>(finished.first()));
         const auto saved = IndexCache::read(cachePathStd());
-        QVERIFY(saved.ok);
-        QCOMPARE(saved.signature, signature());
-        QCOMPARE(saved.records.size(), std::size_t{1});
+        NT_VERIFY(saved.ok);
+        NT_COMPARE(saved.signature, signature());
+        NT_COMPARE(saved.records.size(), std::size_t{1});
     }
 
     void mpdRevisionRepairFixesInvalidStateAndRefreshesTokenOnTriggerRebuild()
@@ -673,77 +752,77 @@ private slots:
         // Corrupt search_mpd_state with a negative revision and a 32-character nonhex token.
         m_db.reset();
         {
-            auto raw = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dbPath()));
-            QVERIFY(raw.has_value());
-            QVERIFY(raw->exec(
+            auto raw = muzaiten::native::SqliteDb::open(dbPath());
+            NT_VERIFY(raw.has_value());
+            NT_VERIFY(raw->exec(
                 "UPDATE search_mpd_state SET revision=-5, revision_token='zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz' WHERE singleton=1").has_value());
         }
         m_db = std::make_unique<Database>("mpd-repair-reopen-1");
-        QVERIFY2(m_db->open(dbPath().toStdString()), m_db->lastError().c_str());
+        NT_VERIFY2(m_db->open(dbPath()), m_db->lastError());
         const auto repaired = m_db->searchContentState(/*mpdOnly=*/true);
-        QCOMPARE(repaired.revision, std::int64_t(0));
-        QCOMPARE(repaired.revisionToken.size(), std::size_t{32});
-        QVERIFY(repaired.revisionToken != "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz");
+        NT_COMPARE(repaired.revision, std::int64_t{0});
+        NT_COMPARE(repaired.revisionToken.size(), std::size_t{32});
+        NT_VERIFY(repaired.revisionToken != "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz");
 
         // Dropping an MPD trigger must refresh the token on reopen so stale caches
         // cannot survive untracked edits.
         const std::string beforeDropToken = repaired.revisionToken;
         m_db.reset();
         {
-            auto raw = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dbPath()));
-            QVERIFY(raw.has_value());
-            QVERIFY(raw->exec("DROP TRIGGER search_revision_mpd_content_update").has_value());
+            auto raw = muzaiten::native::SqliteDb::open(dbPath());
+            NT_VERIFY(raw.has_value());
+            NT_VERIFY(raw->exec("DROP TRIGGER search_revision_mpd_content_update").has_value());
         }
         m_db = std::make_unique<Database>("mpd-repair-reopen-2");
-        QVERIFY2(m_db->open(dbPath().toStdString()), m_db->lastError().c_str());
+        NT_VERIFY2(m_db->open(dbPath()), m_db->lastError());
         const auto refreshed = m_db->searchContentState(/*mpdOnly=*/true);
-        QCOMPARE(refreshed.revision, std::int64_t(1));
-        QCOMPARE(refreshed.revisionToken.size(), std::size_t{32});
-        QVERIFY(refreshed.revisionToken != beforeDropToken);
+        NT_COMPARE(refreshed.revision, std::int64_t{1});
+        NT_COMPARE(refreshed.revisionToken.size(), std::size_t{32});
+        NT_VERIFY(refreshed.revisionToken != beforeDropToken);
 
         // Missing MPD trigger with revision at INT64_MAX must reset cleanly to 0
         // with a fresh token rather than overflowing to INT64_MIN.
         const std::string beforeOverflowToken = refreshed.revisionToken;
         m_db.reset();
         {
-            auto raw = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dbPath()));
-            QVERIFY(raw.has_value());
-            QVERIFY(raw->exec(
+            auto raw = muzaiten::native::SqliteDb::open(dbPath());
+            NT_VERIFY(raw.has_value());
+            NT_VERIFY(raw->exec(
                 "UPDATE search_mpd_state SET revision=9223372036854775807 WHERE singleton=1").has_value());
-            QVERIFY(raw->exec("DROP TRIGGER search_revision_mpd_content_update").has_value());
+            NT_VERIFY(raw->exec("DROP TRIGGER search_revision_mpd_content_update").has_value());
         }
         m_db = std::make_unique<Database>("mpd-repair-reopen-3");
-        QVERIFY2(m_db->open(dbPath().toStdString()), m_db->lastError().c_str());
+        NT_VERIFY2(m_db->open(dbPath()), m_db->lastError());
         const auto resetAfterMax = m_db->searchContentState(/*mpdOnly=*/true);
-        QCOMPARE(resetAfterMax.revision, std::int64_t(0));
-        QCOMPARE(resetAfterMax.revisionToken.size(), std::size_t{32});
-        QVERIFY(resetAfterMax.revisionToken != beforeOverflowToken);
+        NT_COMPARE(resetAfterMax.revision, std::int64_t{0});
+        NT_COMPARE(resetAfterMax.revisionToken.size(), std::size_t{32});
+        NT_VERIFY(resetAfterMax.revisionToken != beforeOverflowToken);
     }
 
     void ratingPersistenceDuringBackgroundRefreshDoesNotClobberBuildSignature()
     {
-        QFile::remove(cachePath());
-        QVERIFY(seedLibrary(3200));
+        removeFileIfExists(cachePathStd());
+        NT_VERIFY(seedLibrary(3200));
 
         // Seed an on-disk cache for revision 1.
         {
             WorkerThread primer(dbPath());
-            QSignalSpy finished(&primer.observer, &WorkerObserver::cacheWriteFinished);
+            nt::SignalSpy finished(primer.observer.cacheWriteFinished);
             primer.build();
-            QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 15000);
-            QVERIFY(finished.first().first().toBool());
+            NT_TRY_COMPARE_WITH_TIMEOUT(finished.count(), std::size_t{1}, 15000);
+            NT_VERIFY(std::get<0>(finished.first()));
         }
 
         // Advance the database revision so the next build loads the stale cache
         // immediately and launches a multi-chunk background refresh.
-        QVERIFY(retag(QStringLiteral("RefreshedTitle")));
+        NT_VERIFY(retag("RefreshedTitle"));
         const CacheSignature targetSig = signature();
 
         WorkerThread worker(dbPath());
-        QSignalSpy loaded(&worker.observer, &WorkerObserver::indexLoaded);
-        QSignalSpy refreshing(&worker.observer, &WorkerObserver::indexRefreshing);
-        QSignalSpy refreshed(&worker.observer, &WorkerObserver::indexRefreshed);
-        QSignalSpy finished(&worker.observer, &WorkerObserver::cacheWriteFinished);
+        nt::SignalSpy loaded(worker.observer.indexLoaded);
+        nt::SignalSpy refreshing(worker.observer.indexRefreshing);
+        nt::SignalSpy refreshed(worker.observer.indexRefreshed);
+        nt::SignalSpy finished(worker.observer.cacheWriteFinished);
 
         // Queue a persistent rating edit immediately on indexRefreshing, while
         // the background refresh stream is in flight.
@@ -752,46 +831,45 @@ private slots:
         });
 
         worker.build();
-        QTRY_COMPARE_WITH_TIMEOUT(loaded.count(), 1, 15000);
-        QTRY_COMPARE_WITH_TIMEOUT(refreshing.count(), 1, 15000);
-        QTRY_COMPARE_WITH_TIMEOUT(refreshed.count(), 1, 15000);
-        QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 15000);
-        QVERIFY(finished.first().first().toBool());
+        NT_TRY_COMPARE_WITH_TIMEOUT(loaded.count(), std::size_t{1}, 15000);
+        NT_TRY_COMPARE_WITH_TIMEOUT(refreshing.count(), std::size_t{1}, 15000);
+        NT_TRY_COMPARE_WITH_TIMEOUT(refreshed.count(), std::size_t{1}, 15000);
+        NT_TRY_COMPARE_WITH_TIMEOUT(finished.count(), std::size_t{1}, 15000);
+        NT_VERIFY(std::get<0>(finished.first()));
 
         // Give any spurious extra refresh a window to fire, then assert only one
         // refresh and one cache write occurred and disk matches targetSig.
-        QTest::qWait(150);
-        QCOMPARE(refreshing.count(), 1);
-        QCOMPARE(refreshed.count(), 1);
-        QCOMPARE(finished.count(), 1);
+        NT_WAIT(150);
+        NT_COMPARE(refreshing.count(), std::size_t{1});
+        NT_COMPARE(refreshed.count(), std::size_t{1});
+        NT_COMPARE(finished.count(), std::size_t{1});
         const auto saved = IndexCache::read(cachePathStd());
-        QVERIFY(saved.ok);
-        QCOMPARE(saved.signature, targetSig);
+        NT_VERIFY(saved.ok);
+        NT_COMPARE(saved.signature, targetSig);
     }
 
     void releaseIdleMemoryPreservesLiveIndexAndQueries()
     {
-        QVERIFY(seedLibrary(64));
+        NT_VERIFY(seedLibrary(64));
         WorkerThread worker(dbPath());
-        QSignalSpy loaded(&worker.observer, &WorkerObserver::indexLoaded);
-        QSignalSpy results(&worker.observer, &WorkerObserver::resultsReady);
+        nt::SignalSpy loaded(worker.observer.indexLoaded);
+        nt::SignalSpy results(worker.observer.resultsReady);
 
         worker.build();
-        QTRY_COMPARE_WITH_TIMEOUT(loaded.count(), 1, 15000);
-        QVERIFY(loaded.first().first().toInt() >= 64);
+        NT_TRY_COMPARE_WITH_TIMEOUT(loaded.count(), std::size_t{1}, 15000);
+        NT_VERIFY(std::get<0>(loaded.first()) >= 64);
 
         worker.worker->submitQuery(1, "Sigur", false);
-        QTRY_COMPARE_WITH_TIMEOUT(results.count(), 1, 5000);
-        const int beforeTotal = results.last().at(2).toInt();
-        QVERIFY(beforeTotal > 0);
+        NT_TRY_COMPARE_WITH_TIMEOUT(results.count(), std::size_t{1}, 5000);
+        const int beforeTotal = std::get<2>(results.last());
+        NT_VERIFY(beforeTotal > 0);
 
         worker.sync([&worker]() { worker.worker->releaseIdleMemory(); });
 
         worker.worker->submitQuery(2, "Sigur", false);
-        QTRY_COMPARE_WITH_TIMEOUT(results.count(), 2, 5000);
-        QCOMPARE(results.last().at(2).toInt(), beforeTotal);
+        NT_TRY_COMPARE_WITH_TIMEOUT(results.count(), std::size_t{2}, 5000);
+        NT_COMPARE(std::get<2>(results.last()), beforeTotal);
     }
 };
 
-QTEST_GUILESS_MAIN(TestSearchWorker)
-#include "test_search_worker.moc"
+NT_MAIN(TestSearchWorker)

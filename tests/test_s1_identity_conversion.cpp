@@ -19,88 +19,123 @@
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
+#include "native/Json.h"
+#include "native_test/NativeTest.h"
+#include "native_test/NativeTestSupport.h"
 #include "runtime/LibraryReader.h"
 
-#include <QCoreApplication>
-#include <QCryptographicHash>
-#include <QDateTime>
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QProcess>
-#include <QProcessEnvironment>
-#include <QScopeGuard>
-#include <QTemporaryDir>
-#include <QTest>
-
 #include <sqlite3.h>
+#include <sys/stat.h>
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <initializer_list>
 #include <map>
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
-using namespace Qt::StringLiterals;
 namespace domain = muzaiten::domain;
 namespace md = muzaiten::musicdata;
-
-struct StoreFixtureFile {
-    static StoreFile at(const QString &path) { return StoreFile(path.toStdString()); }
-};
+namespace nj = muzaiten::native;
+namespace fs = std::filesystem;
 
 namespace {
 
-QByteArray readAllBytes(const QString &path)
+std::string hexEncode(std::string_view bytes)
 {
-    QFile f(path);
-    if (!f.open(QIODevice::ReadOnly)) return {};
-    return f.readAll();
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(bytes.size() * 2);
+    for (unsigned char c : bytes) {
+        out.push_back(kHex[(c >> 4) & 0x0f]);
+        out.push_back(kHex[c & 0x0f]);
+    }
+    return out;
 }
 
-QByteArray sha256File(const QString &path)
+std::string hexEncodeBytes(const md::Bytes &bytes)
 {
-    QFile f(path);
-    if (!f.open(QIODevice::ReadOnly)) return {};
-    QCryptographicHash h(QCryptographicHash::Sha256);
-    h.addData(&f);
-    return h.result().toHex();
+    return hexEncode(std::string_view(reinterpret_cast<const char *>(bytes.data()), bytes.size()));
 }
 
-void runSql(const QString &dbFile, const QString &sql)
+std::string fmtSql(std::string_view tpl, std::initializer_list<std::string_view> args)
+{
+    std::vector<std::string_view> vals(args);
+    std::string out;
+    out.reserve(tpl.size() + 128);
+    for (std::size_t i = 0; i < tpl.size(); ++i) {
+        if (tpl[i] == '%' && i + 1 < tpl.size() && std::isdigit(static_cast<unsigned char>(tpl[i + 1]))) {
+            std::size_t j = i + 1;
+            std::size_t idx = 0;
+            while (j < tpl.size() && std::isdigit(static_cast<unsigned char>(tpl[j]))) {
+                idx = idx * 10 + static_cast<std::size_t>(tpl[j] - '0');
+                ++j;
+            }
+            if (idx >= 1 && idx <= vals.size()) {
+                out.append(vals[idx - 1]);
+                i = j - 1;
+                continue;
+            }
+        }
+        out.push_back(tpl[i]);
+    }
+    return out;
+}
+
+std::string sha256File(const std::string &path)
+{
+    const auto data = nt::readFile(path);
+    if (!data) return {};
+    return nt::sha256Hex(*data);
+}
+
+void runSql(const std::string &dbFile, const std::string &sql)
 {
     sqlite3 *db = nullptr;
-    QCOMPARE(sqlite3_open_v2(QFile::encodeName(dbFile).constData(), &db, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
-    const auto closeDb = qScopeGuard([&] { sqlite3_close(db); });
+    NT_COMPARE(sqlite3_open_v2(dbFile.c_str(), &db, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+    const auto closeDb = nt::makeScopeGuard([&] { sqlite3_close(db); });
     int persistWal = 1;
     sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &persistWal);
     char *err = nullptr;
-    const int rc = sqlite3_exec(db, sql.toUtf8().constData(), nullptr, nullptr, &err);
-    const QString msg = err ? QString::fromUtf8(err) : QString{};
+    const int rc = sqlite3_exec(db, sql.c_str(), nullptr, nullptr, &err);
+    const std::string msg = err ? std::string(err) : std::string{};
     if (err) sqlite3_free(err);
-    QVERIFY2(rc == SQLITE_OK, qPrintable(msg));
+    NT_VERIFY2(rc == SQLITE_OK, msg.c_str());
 }
 
-qint64 queryInt(const QString &dbFile, const char *sql)
+std::int64_t queryInt(const std::string &dbFile, const char *sql)
 {
     sqlite3 *db = nullptr;
-    if (sqlite3_open_v2(QFile::encodeName(dbFile).constData(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK)
+    if (sqlite3_open_v2(dbFile.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK)
         return -1;
-    const auto closeDb = qScopeGuard([&] { sqlite3_close(db); });
+    const auto closeDb = nt::makeScopeGuard([&] { sqlite3_close(db); });
     sqlite3_stmt *stmt = nullptr;
     if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) return -1;
-    const auto fin = qScopeGuard([&] { sqlite3_finalize(stmt); });
+    const auto fin = nt::makeScopeGuard([&] { sqlite3_finalize(stmt); });
     return sqlite3_step(stmt) == SQLITE_ROW ? sqlite3_column_int64(stmt, 0) : -1;
+}
+
+bool jsonArrayContainsString(const nj::Json &arr, std::string_view needle)
+{
+    if (!arr.is_array()) return false;
+    for (const auto &el : arr) {
+        if (nj::getStringOr(el) == needle) return true;
+    }
+    return false;
 }
 
 struct RawCell {
     int type = SQLITE_NULL;
-    QByteArray data;
+    std::string data;
 
     bool operator==(const RawCell &) const = default;
 };
@@ -112,15 +147,15 @@ struct RawTableSnapshot {
     [[nodiscard]] bool ok() const { return error.empty(); }
 };
 
-void dumpImmutableQuery(RawTableSnapshot &snap, const QString &dbPath,
+void dumpImmutableQuery(RawTableSnapshot &snap, const std::string &dbPath,
     const std::string &keyPrefix, const char *sql, int keyCols = 1)
 {
     if (!snap.ok()) return;
     sqlite3 *db = nullptr;
-    const int openRc = sqlite3_open_v2(QFile::encodeName(dbPath).constData(), &db, SQLITE_OPEN_READONLY, nullptr);
-    const auto closeDb = qScopeGuard([&] { if (db) sqlite3_close(db); });
+    const int openRc = sqlite3_open_v2(dbPath.c_str(), &db, SQLITE_OPEN_READONLY, nullptr);
+    const auto closeDb = nt::makeScopeGuard([&] { if (db) sqlite3_close(db); });
     if (openRc != SQLITE_OK) {
-        snap.error = "Failed to open " + dbPath.toStdString() + " for " + keyPrefix + ": "
+        snap.error = "Failed to open " + dbPath + " for " + keyPrefix + ": "
             + (db ? sqlite3_errmsg(db) : sqlite3_errstr(openRc));
         return;
     }
@@ -130,7 +165,7 @@ void dumpImmutableQuery(RawTableSnapshot &snap, const QString &dbPath,
         snap.error = "Failed to prepare query for " + keyPrefix + " (" + sql + "): " + sqlite3_errmsg(db);
         return;
     }
-    const auto fin = qScopeGuard([&] { sqlite3_finalize(stmt); });
+    const auto fin = nt::makeScopeGuard([&] { sqlite3_finalize(stmt); });
     const int cols = sqlite3_column_count(stmt);
     if (keyCols < 1 || keyCols > cols) {
         snap.error = "Invalid key column count for " + keyPrefix;
@@ -143,14 +178,14 @@ void dumpImmutableQuery(RawTableSnapshot &snap, const QString &dbPath,
         rowCols.reserve(static_cast<std::size_t>(cols));
         for (int c = 0; c < cols; ++c) {
             const int type = sqlite3_column_type(stmt, c);
-            QByteArray bytes;
+            std::string bytes;
             if (type != SQLITE_NULL) {
                 if (type == SQLITE_INTEGER) {
-                    bytes = QByteArray::number(static_cast<qint64>(sqlite3_column_int64(stmt, c)));
+                    bytes = std::to_string(sqlite3_column_int64(stmt, c));
                 } else {
                     const auto *blob = static_cast<const char *>(sqlite3_column_blob(stmt, c));
                     const int len = sqlite3_column_bytes(stmt, c);
-                    bytes = blob ? QByteArray(blob, len) : QByteArray();
+                    bytes = blob ? std::string(blob, static_cast<std::size_t>(len)) : std::string();
                 }
             }
             if (c < keyCols) {
@@ -159,7 +194,7 @@ void dumpImmutableQuery(RawTableSnapshot &snap, const QString &dbPath,
                     snap.error = "NULL primary-key column " + std::to_string(c) + " in " + keyPrefix;
                     return;
                 }
-                rowKey.append(bytes.toHex().constData());
+                rowKey.append(hexEncode(bytes));
             }
             rowCols.push_back(RawCell{type, std::move(bytes)});
         }
@@ -175,7 +210,7 @@ void dumpImmutableQuery(RawTableSnapshot &snap, const QString &dbPath,
     }
 }
 
-RawTableSnapshot snapshotCoreImmutableTables(const QString &coreDbFile, const QString &historyDbFile)
+RawTableSnapshot snapshotCoreImmutableTables(const std::string &coreDbFile, const std::string &historyDbFile)
 {
     RawTableSnapshot snap;
     // Core record & MDM tables, keyed strictly by their distinct row/primary IDs.
@@ -271,23 +306,23 @@ std::optional<std::string> findPreExistingRowMutation(const RawTableSnapshot &be
 
 void assertNoPreExistingRowMutated(const RawTableSnapshot &before, const RawTableSnapshot &after)
 {
-    QVERIFY2(before.ok(), before.error.c_str());
-    QVERIFY2(after.ok(), after.error.c_str());
+    NT_VERIFY2(before.ok(), before.error.c_str());
+    NT_VERIFY2(after.ok(), after.error.c_str());
     const auto diff = findPreExistingRowMutation(before, after);
-    QVERIFY2(!diff.has_value(), diff ? diff->c_str() : "");
+    NT_VERIFY2(!diff.has_value(), diff ? diff->c_str() : "");
 }
 
-std::set<std::string> allCoreRecordIds(const QString &coreDbFile)
+std::set<std::string> allCoreRecordIds(const std::string &coreDbFile)
 {
     std::set<std::string> ids;
     sqlite3 *db = nullptr;
-    if (sqlite3_open_v2(QFile::encodeName(coreDbFile).constData(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK)
+    if (sqlite3_open_v2(coreDbFile.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK)
         return ids;
-    const auto closeDb = qScopeGuard([&] { sqlite3_close(db); });
+    const auto closeDb = nt::makeScopeGuard([&] { sqlite3_close(db); });
     sqlite3_stmt *stmt = nullptr;
     if (sqlite3_prepare_v2(db, "SELECT i.public_id FROM record r JOIN identity i ON i.rid=r.rid WHERE i.public_id IS NOT NULL",
             -1, &stmt, nullptr) != SQLITE_OK) return ids;
-    const auto fin = qScopeGuard([&] { sqlite3_finalize(stmt); });
+    const auto fin = nt::makeScopeGuard([&] { sqlite3_finalize(stmt); });
     while (sqlite3_step(stmt) == SQLITE_ROW) {
         const char *txt = reinterpret_cast<const char *>(sqlite3_column_text(stmt, 0));
         if (txt) ids.emplace(txt);
@@ -295,64 +330,73 @@ std::set<std::string> allCoreRecordIds(const QString &coreDbFile)
     return ids;
 }
 
-QString muzaitenCtlBinary()
+bool isExecutableFile(const fs::path &p)
+{
+    std::error_code ec;
+    if (!fs::is_regular_file(p, ec) || ec) return false;
+    return ::access(p.c_str(), X_OK) == 0;
+}
+
+std::string muzaitenCtlBinary()
 {
     for (const char *envName : {"MUZAITEN_BINARY", "MUZAITENCTL_BINARY"}) {
-        const QString fromEnv = qEnvironmentVariable(envName);
-        if (!fromEnv.isEmpty()) {
-            const QFileInfo info(fromEnv);
-            if (info.isFile() && info.isExecutable()) return info.canonicalFilePath();
+        if (const char *fromEnv = std::getenv(envName); fromEnv != nullptr && *fromEnv != '\0') {
+            const fs::path p(fromEnv);
+            if (isExecutableFile(p)) {
+                std::error_code ec;
+                const auto canon = fs::canonical(p, ec);
+                return ec ? p.string() : canon.string();
+            }
         }
     }
-    const QString appDir = QCoreApplication::applicationDirPath();
-    for (const QString &candidate : {
-             QDir(appDir).filePath(u"../muzaiten"_s),
-             QDir(appDir).filePath(u"muzaiten"_s),
-         }) {
-        const QFileInfo info(candidate);
-        if (info.isFile() && info.isExecutable()) return info.canonicalFilePath();
+    const fs::path appDir = nt::executableDir();
+    for (const fs::path &candidate : {appDir / "../muzaiten", appDir / "muzaiten"}) {
+        if (isExecutableFile(candidate)) {
+            std::error_code ec;
+            const auto canon = fs::canonical(candidate, ec);
+            return ec ? candidate.string() : canon.string();
+        }
     }
     return {};
 }
 
-bool writeManifest(const QString &dirPath, const QString &id, const QJsonObject &extraFields)
+bool writeManifest(const std::string &dirPath, const std::string &id, const nj::Json &extraFields)
 {
-    QDir().mkpath(dirPath);
-    const QString execPath = QDir(dirPath).filePath(id + u".sh"_s);
-    {
-        QFile exe(execPath);
-        if (!exe.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
-        exe.write("#!/bin/sh\nexit 0\n");
-        exe.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
-    }
-    QJsonObject manifest{
-        {u"id"_s, id},
-        {u"name"_s, id},
-        {u"version"_s, u"1.0.0"_s},
-        {u"publisher"_s, u"Test"_s},
-        {u"manifest_version"_s, 1},
-        {u"protocol_versions"_s, QJsonArray{1}},
-        {u"executable"_s, QFileInfo(execPath).fileName()},
-        {u"capabilities"_s, QJsonArray{u"media.resolve"_s, u"catalogue"_s}},
+    std::error_code ec;
+    fs::create_directories(dirPath, ec);
+    if (ec) return false;
+    const fs::path execPath = fs::path(dirPath) / (id + ".sh");
+    if (!nt::writeFile(execPath, "#!/bin/sh\nexit 0\n")) return false;
+    if (::chmod(execPath.c_str(), 0700) != 0) return false;
+
+    nj::Json manifest{
+        {"id", id},
+        {"name", id},
+        {"version", "1.0.0"},
+        {"publisher", "Test"},
+        {"manifest_version", 1},
+        {"protocol_versions", nj::Json::array({1})},
+        {"executable", execPath.filename().string()},
+        {"capabilities", nj::Json::array({"media.resolve", "catalogue"})},
     };
-    for (auto it = extraFields.constBegin(); it != extraFields.constEnd(); ++it) {
-        manifest.insert(it.key(), it.value());
+    if (extraFields.is_object()) {
+        for (auto it = extraFields.begin(); it != extraFields.end(); ++it) {
+            manifest[it.key()] = it.value();
+        }
     }
-    QFile mf(QDir(dirPath).filePath(id + u".extension.json"_s));
-    if (!mf.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
-    const QByteArray bytes = QJsonDocument(manifest).toJson(QJsonDocument::Indented);
-    return mf.write(bytes) == bytes.size();
+    const fs::path mfPath = fs::path(dirPath) / (id + ".extension.json");
+    return nt::writeFile(mfPath, nj::dumpJson(manifest, 2));
 }
 
-QJsonObject ytmManifestServiceFields()
+nj::Json ytmManifestServiceFields()
 {
-    return QJsonObject{
-        {u"services"_s, QJsonArray{u"youtube-music"_s, u"youtube"_s}},
-        {u"service_items"_s, QJsonObject{
-            {u"recording"_s, QJsonObject{{u"service"_s, u"youtube"_s}, {u"item"_s, u"video"_s}, {u"playable"_s, true}}},
-            {u"release"_s, QJsonObject{{u"service"_s, u"youtube-music"_s}, {u"item"_s, u"album"_s}}},
-            {u"artist"_s, QJsonObject{{u"service"_s, u"youtube"_s}, {u"item"_s, u"channel"_s}}},
-            {u"playlist"_s, QJsonObject{{u"service"_s, u"youtube-music"_s}, {u"item"_s, u"playlist"_s}}},
+    return nj::Json{
+        {"services", nj::Json::array({"youtube-music", "youtube"})},
+        {"service_items", nj::Json{
+            {"recording", nj::Json{{"service", "youtube"}, {"item", "video"}, {"playable", true}}},
+            {"release", nj::Json{{"service", "youtube-music"}, {"item", "album"}}},
+            {"artist", nj::Json{{"service", "youtube"}, {"item", "channel"}}},
+            {"playlist", nj::Json{{"service", "youtube-music"}, {"item", "playlist"}}},
         }},
     };
 }
@@ -373,41 +417,41 @@ domain::ExtensionConversionManifest ytmConversionManifest()
 
 struct CliRun {
     int exitCode = -1;
-    QByteArray stdoutBytes;
-    QByteArray stderrBytes;
-    QJsonObject json;
-    QByteArray diag() const
+    std::string stdoutBytes;
+    std::string stderrBytes;
+    nj::Json json = nj::Json::object();
+    std::string diag() const
     {
-        return "exit=" + QByteArray::number(exitCode)
+        return "exit=" + std::to_string(exitCode)
             + " stdout=" + stdoutBytes
             + " stderr=" + stderrBytes;
     }
 };
 
-CliRun runMuzaitenCtl(const QString &stateRoot, const QString &runtimeDir, const std::string &generationId,
-    const QStringList &args)
+CliRun runMuzaitenCtl(const std::string &stateRoot, const std::string &runtimeDir, const std::string &generationId,
+    const std::vector<std::string> &args)
 {
     CliRun out;
-    const QString bin = muzaitenCtlBinary();
-    if (bin.isEmpty()) return out;
-    QProcess proc;
-    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-    env.insert(u"MUZAITEN_STATE_ROOT"_s, stateRoot);
-    env.insert(u"MUZAITEN_STORE_GENERATION"_s, QString::fromStdString(generationId));
-    env.insert(u"XDG_RUNTIME_DIR"_s, runtimeDir);
-    env.insert(u"QT_QPA_PLATFORM"_s, u"offscreen"_s);
-    proc.setProcessEnvironment(env);
-    proc.start(bin, args);
-    if (!proc.waitForFinished(30000)) {
-        proc.kill();
-        proc.waitForFinished(2000);
-        return out;
+    const std::string bin = muzaitenCtlBinary();
+    if (bin.empty()) return out;
+    nt::ProcessSpec spec;
+    spec.executable = bin;
+    spec.args = args;
+    spec.inheritEnvironment = true;
+    spec.env = {
+        {"MUZAITEN_STATE_ROOT", stateRoot},
+        {"MUZAITEN_STORE_GENERATION", generationId},
+        {"XDG_RUNTIME_DIR", runtimeDir},
+        {"QT_QPA_PLATFORM", "offscreen"},
+    };
+    const auto res = nt::runProcess(spec, 30000);
+    if (res.timedOut || res.termSignal != 0 || !res.error.empty()) return out;
+    out.exitCode = res.exitCode;
+    out.stdoutBytes = res.stdoutData;
+    out.stderrBytes = res.stderrData;
+    if (const auto parsed = nj::parseJsonObject(out.stdoutBytes); parsed) {
+        out.json = *parsed;
     }
-    out.exitCode = proc.exitCode();
-    out.stdoutBytes = proc.readAllStandardOutput();
-    out.stderrBytes = proc.readAllStandardError();
-    const auto doc = QJsonDocument::fromJson(out.stdoutBytes);
-    if (doc.isObject()) out.json = doc.object();
     return out;
 }
 
@@ -532,8 +576,8 @@ md::Bytes sampleFingerprintBytes(std::uint32_t seed)
 }
 
 struct IsolatedPair {
-    QTemporaryDir root;
-    QString runtimeDir;
+    nt::TempDir root{"muzaiten-s1-conv-"};
+    std::string runtimeDir;
     AppPaths::Profile profile;
     domain::GenerationId generation;
     std::optional<domain::CorePath> corePath;
@@ -543,18 +587,23 @@ struct IsolatedPair {
 
     IsolatedPair() : generation(domain::GenerationId::mint()) {}
 
-    bool init(QObject *ctx)
+    std::string rootPath() const { return root.path().string(); }
+    std::string filePath(std::string_view rel) const { return (root.path() / rel).string(); }
+
+    bool init()
     {
         if (!root.isValid()) return false;
-        runtimeDir = root.filePath(u"run"_s);
-        QDir().mkpath(runtimeDir);
-        QFile::setPermissions(runtimeDir, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        runtimeDir = filePath("run");
+        std::error_code ec;
+        fs::create_directories(runtimeDir, ec);
+        if (ec) return false;
+        (void)::chmod(runtimeDir.c_str(), 0700);
         profile = AppPaths::Profile{
-            root.path().toStdString(),
-            root.filePath(u"data"_s).toStdString(),
-            root.filePath(u"state"_s).toStdString(),
-            root.filePath(u"cache"_s).toStdString(),
-            root.filePath(u"config"_s).toStdString(),
+            rootPath(),
+            filePath("data"),
+            filePath("state"),
+            filePath("cache"),
+            filePath("config"),
         };
         auto cp = domain::CorePath::checked(profile, generation);
         auto hp = domain::HistoryPath::checked(profile, generation);
@@ -565,17 +614,16 @@ struct IsolatedPair {
         std::optional<domain::CoreResult<void>> ready;
         domain::DomainCoordinator owner(*historyPath, domain::DomainOpen::InitializePair,
             [&](auto r) { ready = std::move(r); });
-        if (!QTest::qWaitFor([&] { return ready.has_value(); }, 5000) || !*ready) return false;
+        if (!nt::waitFor([&] { return ready.has_value(); }, 5000) || !*ready) return false;
         const auto snap = domain::CoreStore::open(*corePath);
         if (!snap) return false;
         const auto install = snap->installation();
         if (!install) return false;
         listenerId = install->listener;
         writerOrigin = install->writerOrigin;
-        (void)ctx;
         bool closed = false;
         owner.close([&] { closed = true; });
-        return QTest::qWaitFor([&] { return closed; }, 5000);
+        return nt::waitFor([&] { return closed; }, 5000);
     }
 
     template<typename Fn>
@@ -584,77 +632,94 @@ struct IsolatedPair {
         std::optional<domain::CoreResult<void>> ready;
         domain::DomainCoordinator owner(*historyPath, domain::DomainOpen::ExistingPair,
             [&](auto r) { ready = std::move(r); });
-        if (!QTest::qWaitFor([&] { return ready.has_value(); }, 5000) || !*ready) return false;
+        if (!nt::waitFor([&] { return ready.has_value(); }, 5000) || !*ready) return false;
         const bool ok = fn(owner);
         bool closed = false;
         owner.close([&] { closed = true; });
-        return QTest::qWaitFor([&] { return closed; }, 5000) && ok;
+        return nt::waitFor([&] { return closed; }, 5000) && ok;
     }
 
-    static bool submitSync(domain::DomainCoordinator &owner, QObject *ctx, domain::CoreCommand cmd,
+    static bool submitSync(domain::DomainCoordinator &owner, domain::CoreCommand cmd,
         domain::CoreResult<domain::CoreCommandOutcome> *out = nullptr)
     {
         const std::string id = cmd.id;
         std::optional<domain::CoreResult<domain::CoreCommandOutcome>> res;
         const auto req = owner.submit(owner.aliveToken(), std::move(cmd), [&](auto r) { res = std::move(r); });
-        Q_UNUSED(ctx);
         if (!req) {
-            qWarning("submitSync(%s) submit failed: %s", id.c_str(), req.error().detail.c_str());
+            std::fprintf(stderr, "submitSync(%s) submit failed: %s\n", id.c_str(), req.error().detail.c_str());
             return false;
         }
-        if (!QTest::qWaitFor([&] { return res.has_value(); }, 15000)) {
-            qWarning("submitSync(%s) timed out", id.c_str());
+        if (!nt::waitFor([&] { return res.has_value(); }, 15000)) {
+            std::fprintf(stderr, "submitSync(%s) timed out\n", id.c_str());
             return false;
         }
         const bool ok = res->has_value();
         if (!ok) {
-            qWarning("submitSync(%s) rejected: code=%d detail=%s",
+            std::fprintf(stderr, "submitSync(%s) rejected: code=%d detail=%s\n",
                 id.c_str(), static_cast<int>(res->error().code), res->error().detail.c_str());
         }
         if (out) *out = std::move(*res);
         return ok;
     }
 
-    static bool submitListenSync(domain::DomainCoordinator &owner, QObject *ctx, domain::ListenCommand cmd)
+    static bool submitListenSync(domain::DomainCoordinator &owner, domain::ListenCommand cmd)
     {
         std::optional<domain::CoreResult<domain::NativeListenOutcome>> res;
         const auto req = owner.submit(owner.aliveToken(), std::move(cmd), [&](auto r) { res = std::move(r); });
-        Q_UNUSED(ctx);
         if (!req) {
-            qWarning("submitListenSync submit failed: %s", req.error().detail.c_str());
+            std::fprintf(stderr, "submitListenSync submit failed: %s\n", req.error().detail.c_str());
             return false;
         }
-        if (!QTest::qWaitFor([&] { return res.has_value(); }, 10000)) return false;
+        if (!nt::waitFor([&] { return res.has_value(); }, 10000)) return false;
         if (!res->has_value()) {
-            qWarning("submitListenSync rejected: %s", res->error().detail.c_str());
+            std::fprintf(stderr, "submitListenSync rejected: %s\n", res->error().detail.c_str());
             return false;
         }
         return true;
     }
 
-    static bool exportSync(domain::DomainCoordinator &owner, QObject *ctx, domain::ExportPortable cmd)
+    static bool exportSync(domain::DomainCoordinator &owner, domain::ExportPortable cmd)
     {
         std::optional<domain::CoreResult<domain::PairedCut>> res;
         if (!owner.submit(owner.aliveToken(), std::move(cmd), [&](auto r) { res = std::move(r); })) return false;
-        Q_UNUSED(ctx);
-        return QTest::qWaitFor([&] { return res.has_value(); }, 15000) && res->has_value();
+        return nt::waitFor([&] { return res.has_value(); }, 15000) && res->has_value();
     }
 };
 
 } // namespace
 
-class TestS1IdentityConversion final : public QObject {
-    Q_OBJECT
+class TestS1IdentityConversion final {
+public:
+    NT_SUITE(TestS1IdentityConversion)
+        NT_CASE(appendixC3MatrixAndByteImmutability)
+        NT_CASE(unprovedPrivateUploadStaysAccountScopedAndLaterProofConverges)
+        NT_CASE(v29CollisionGroupsResolveCleanly)
+        NT_CASE(v29MappingRetainedAndDigestCoversAssignments)
+        NT_CASE(unrelatedServiceProofNeverPromotesPrivateKey)
+        NT_CASE(overlappingGroupsRespectStandingNegativeSameAs)
+        NT_CASE(immutabilitySnapshotCoversAnonymousRecordsHistoryAndQueryErrors)
+        NT_CASE(pairConflictsPreserveLegacyAndClearLiveConflicts)
+        NT_CASE(extensionOwnerAndAbsentManifestControls)
+        NT_CASE(safetyAtomicityChunkingAndIdempotency)
+        NT_CASE(portableExportPassesMdcheckTwoTier)
+        NT_CASE(convertedAliasesPreserveBoundAccountOwnership)
+        NT_CASE(v33ToV34MigrationAndFutureSchemaRefusal)
+        NT_CASE(largeConversionReceiptChunksAppliesAndReplaysIdempotently)
+        NT_CASE(postConversionLookupsAndAdmissionReuseCanonicalPair)
+        NT_CASE(multipleConflictsInOneComponentReportEveryEndpoint)
+        NT_CASE(malformedConversionReceiptsFailClosedOnReplayWithoutBreakingDryRun)
+        NT_CASE(boundedConversionReportTruncatesDetailArraysDeterministically)
+        NT_CASE(projectionValidityRejectsDistinctPublicListingInAccountCoord)
+    NT_END_SUITE()
 
-private slots:
     void appendixC3MatrixAndByteImmutability()
     {
         IsolatedPair pair;
-        QVERIFY(pair.init(this));
+        NT_VERIFY(pair.init());
 
-        const QString extDir = pair.root.filePath(u"manifests"_s);
-        QVERIFY(writeManifest(extDir, u"org.muzaiten.ytm"_s, ytmManifestServiceFields()));
-        QVERIFY(writeManifest(extDir, u"example.fixture"_s, QJsonObject{}));
+        const std::string extDir = pair.filePath("manifests");
+        NT_VERIFY(writeManifest(extDir, "org.muzaiten.ytm", ytmManifestServiceFields()));
+        NT_VERIFY(writeManifest(extDir, "example.fixture", nj::Json::object()));
 
         const std::int64_t nowMs = 1796240000000LL;
         // (a) Playback-admitted YTM video + held Mahaf public youtube listing (proves public & mints youtube-music listing).
@@ -702,7 +767,7 @@ private slots:
         const std::string lstFix = md::TypeId::mint("listing").format();
 
         std::string playlistId;
-        QVERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
+        NT_VERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
             domain::AdmitCatalogue batch;
             batch.origin = pair.writerOrigin;
             for (const auto &r : {recA_old, recA_mahaf, recB_media, recB_cat, recB_pub,
@@ -772,7 +837,7 @@ private slots:
                 encodeCatalogueMetadata(md::TypeId::mint("evidence").format(), artValidPub, pair.writerOrigin,
                     nowMs, "youtube", "channel", artValidKey, {}, "name", "Public Artist")});
 
-            if (!IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-c3", std::move(batch), {}}))
+            if (!IsolatedPair::submitSync(owner, domain::CoreCommand{"seed-c3", std::move(batch), {}}))
                 return false;
 
             // Chromaprint/1 on lstA_old.
@@ -783,7 +848,7 @@ private slots:
             fpCmd.durationMs = 213000;
             fpCmd.fingerprint = sampleFingerprintBytes(0x11223344u);
             fpCmd.at = nowMs;
-            if (!IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-fp-a", std::move(fpCmd), {}}))
+            if (!IsolatedPair::submitSync(owner, domain::CoreCommand{"seed-fp-a", std::move(fpCmd), {}}))
                 return false;
 
             // Private RGBA image on recA_old (flagged as legacy_private_images_flagged).
@@ -798,27 +863,27 @@ private slots:
             artCmd.pdq.fill(0x10);
             artCmd.pdq[32] = 90;
             artCmd.at = nowMs;
-            if (!IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-art-a", std::move(artCmd), {}}))
+            if (!IsolatedPair::submitSync(owner, domain::CoreCommand{"seed-art-a", std::move(artCmd), {}}))
                 return false;
 
             // Personal signals on A (rating, preference, never_radio, history_listen) and split B (rating vs preference).
-            if (!IsolatedPair::submitSync(owner, this, domain::CoreCommand{md::TypeId::mint("edit").format(),
+            if (!IsolatedPair::submitSync(owner, domain::CoreCommand{md::TypeId::mint("edit").format(),
                     domain::EditAnnotation{pair.listenerId, recA_old, nowMs, domain::RatingEdit{80U}}, {}}))
                 return false;
-            if (!IsolatedPair::submitSync(owner, this, domain::CoreCommand{md::TypeId::mint("edit").format(),
+            if (!IsolatedPair::submitSync(owner, domain::CoreCommand{md::TypeId::mint("edit").format(),
                     domain::EditAnnotation{pair.listenerId, recA_old, nowMs + 1, domain::PreferenceEdit{domain::Preference::Like}}, {}}))
                 return false;
-            if (!IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-radio-a",
+            if (!IsolatedPair::submitSync(owner, domain::CoreCommand{"seed-radio-a",
                     domain::EditRadioAnnotations{domain::RadioAnnotation::NeverRadio, nowMs + 2, {{recA_old, true}}}, {}}))
                 return false;
-            if (!IsolatedPair::submitSync(owner, this, domain::CoreCommand{md::TypeId::mint("edit").format(),
+            if (!IsolatedPair::submitSync(owner, domain::CoreCommand{md::TypeId::mint("edit").format(),
                     domain::EditAnnotation{pair.listenerId, recB_media, nowMs + 3, domain::RatingEdit{90U}}, {}}))
                 return false;
-            if (!IsolatedPair::submitSync(owner, this, domain::CoreCommand{md::TypeId::mint("edit").format(),
+            if (!IsolatedPair::submitSync(owner, domain::CoreCommand{md::TypeId::mint("edit").format(),
                     domain::EditAnnotation{pair.listenerId, recB_cat, nowMs + 4, domain::PreferenceEdit{domain::Preference::Like}}, {}}))
                 return false;
-            if (!IsolatedPair::submitListenSync(owner, this, domain::ListenCommand{
-                    md::TypeId::mint("listen").format(), recA_old, encodeEventTimeMs(nowMs + 5), {}}))
+            if (!IsolatedPair::submitListenSync(owner, domain::ListenCommand{
+                    md::TypeId::mint("listen").format(), recA_old, encodeEventTimeMs(nowMs + 5), {}, {}}))
                 return false;
 
             // Core playlist with bound_to=lstA_old + unbound occurrence.
@@ -837,7 +902,7 @@ private slots:
             pl.occurrences.push_back(domain::PlaylistOccurrenceInput{makeOcc(recA_old, lstA_old)});
             pl.occurrences.push_back(domain::PlaylistOccurrenceInput{makeOcc(recC_legacy, {})});
             domain::CoreResult<domain::CoreCommandOutcome> plOut = std::unexpected(domain::CoreError{});
-            if (!IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-pl", domain::PlaylistCommand{pl}, {}}, &plOut)
+            if (!IsolatedPair::submitSync(owner, domain::CoreCommand{"seed-pl", domain::PlaylistCommand{pl}, {}}, &plOut)
                 || !plOut || !plOut->playlistId)
                 return false;
             playlistId = *plOut->playlistId;
@@ -853,7 +918,7 @@ private slots:
             md::setMember(hints, "extension_listing", md::stringValue(lstA_old));
             std::vector<domain::QueueOccurrenceInput> qInputs;
             qInputs.push_back({{}, {makeOcc(recA_old, lstA_old)}, md::encodeRecord(hints)});
-            if (!IsolatedPair::submitSync(owner, this,
+            if (!IsolatedPair::submitSync(owner,
                     domain::CoreCommand{"seed-q", domain::QueueCommand{domain::ReplaceCurrentQueue{qm, std::move(qInputs)}}, {}}))
                 return false;
 
@@ -861,8 +926,8 @@ private slots:
         }));
 
         // Seed ops_observation_identity coordinates matching legacy media/ytm + scope=0 proofs.
-        const QString dbFile = QString::fromStdString(pair.corePath->filePath());
-        const QString seedCoords = QStringLiteral(
+        const std::string dbFile = pair.corePath->filePath();
+        const std::string seedCoords = fmtSql(
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','recording','%2');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','listing','%3');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%4','recording','%5');"
@@ -879,101 +944,92 @@ private slots:
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','conn-1','ytm','artist','%20','artist','%21');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','artist','rick astley','artist','%22');"
             "INSERT INTO ops_observation_identity VALUES(1,'example.fixture','conn-1','example.fixture','recording','fx-1','recording','%23');"
-            "INSERT INTO ops_observation_identity VALUES(1,'example.fixture','conn-1','example.fixture','recording','fx-1','listing','%24');")
-            .arg(QString::fromStdString(vidA), QString::fromStdString(recA_old), QString::fromStdString(lstA_old))
-            .arg(QString::fromStdString(vidB), QString::fromStdString(recB_media), QString::fromStdString(lstB_media))
-            .arg(QString::fromStdString(recB_cat), QString::fromStdString(lstB_cat), QString::fromStdString(recB_pub), QString::fromStdString(lstB_pub))
-            .arg(QString::fromStdString(vidC), QString::fromStdString(recC_legacy), QString::fromStdString(lstC_legacy))
-            .arg(QString::fromStdString(relValidKey), QString::fromStdString(relValidOld))
-            .arg(QString::fromStdString(relOlakKey), QString::fromStdString(relOlak))
-            .arg(QString::fromStdString(artValidKey), QString::fromStdString(artValidOld))
-            .arg(QString::fromStdString(artNameKey), QString::fromStdString(artName))
-            .arg(QString::fromStdString(artMedia), QString::fromStdString(recFix), QString::fromStdString(lstFix));
+            "INSERT INTO ops_observation_identity VALUES(1,'example.fixture','conn-1','example.fixture','recording','fx-1','listing','%24');", {vidA, recA_old, lstA_old, vidB, recB_media, lstB_media, recB_cat, lstB_cat, recB_pub, lstB_pub, vidC, recC_legacy, lstC_legacy, relValidKey, relValidOld, relOlakKey, relOlak, artValidKey, artValidOld, artNameKey, artName, artMedia, recFix, lstFix});
         runSql(dbFile, seedCoords);
 
-        const auto beforeSnap = snapshotCoreImmutableTables(dbFile, QString::fromStdString(pair.historyPath->filePath()));
+        const auto beforeSnap = snapshotCoreImmutableTables(dbFile, pair.historyPath->filePath());
 
         // Dry-run via CLI.
-        const auto dry = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s, u"--dry-run"_s, u"--extensions-path"_s, extDir});
-        QVERIFY2(dry.exitCode == 0, dry.stderrBytes.constData());
-        QCOMPARE(dry.json.value(u"mode"_s).toString(), u"dry-run"_s);
-        QCOMPARE(dry.json.value(u"schema"_s).toString(), u"muzaiten-s1-identity-conversion/1"_s);
-        const QString digest = dry.json.value(u"plan_digest"_s).toString();
-        QVERIFY(domain::isValidConversionDigest(digest.toStdString()));
+        const auto dry = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations", "--dry-run", "--extensions-path", extDir});
+        NT_VERIFY2(dry.exitCode == 0, dry.stderrBytes.c_str());
+        NT_COMPARE(nj::getString(dry.json, "mode"), "dry-run");
+        NT_COMPARE(nj::getString(dry.json, "schema"), "muzaiten-s1-identity-conversion/1");
+        const std::string digest = nj::getString(dry.json, "plan_digest");
+        NT_VERIFY(domain::isValidConversionDigest(digest));
 
-        const auto counts = dry.json.value(u"counts"_s).toObject();
-        QCOMPARE(counts.value(u"recordings_preserved"_s).toInt(), 3);
-        QCOMPARE(counts.value(u"observation_pair_conflict"_s).toInt(), 1);
-        QCOMPARE(counts.value(u"listings_minted_public"_s).toInt(), 1); // vidA youtube-music listing minted beside lstA_old
-        QCOMPARE(counts.value(u"listings_kept_public"_s).toInt(), 3);   // lstA_mahafYt + lstB_pub + lstC_mahafPub
-        QCOMPARE(counts.value(u"mahaf_account_listings_linked"_s).toInt(), 1); // lstC_mahafAcct
-        QCOMPARE(counts.value(u"releases_remapped"_s).toInt(), 1);
-        QCOMPARE(counts.value(u"releases_quarantined_olak"_s).toInt(), 1);
-        QCOMPARE(counts.value(u"artists_remapped_public"_s).toInt(), 1);
-        QCOMPARE(counts.value(u"artists_retired_fabricated"_s).toInt(), 2);
-        QCOMPARE(counts.value(u"catalogue_metadata_emitted"_s).toInt(), 0); // Private metadata is never copied into catalogue-metadata/1.
-        QCOMPARE(counts.value(u"chromaprints_copied"_s).toInt(), 1);
-        QCOMPARE(counts.value(u"legacy_private_metadata_retained"_s).toInt(), 1);
-        QCOMPARE(counts.value(u"legacy_private_images_flagged"_s).toInt(), 1);
-        QCOMPARE(counts.value(u"queue_uris_checked_unchanged"_s).toInt(), 1);
-        QCOMPARE(counts.value(u"playlist_occurrences_routable"_s).toInt(), 2);
-        QCOMPARE(counts.value(u"skipped_unmapped"_s).toInt(), 2); // recFix + lstFix
-        QCOMPARE(counts.value(u"anomalies"_s).toInt(), 0);
+        const auto counts = nj::getObjectOrEmpty(dry.json, "counts");
+        NT_COMPARE(nj::getInt(counts, "recordings_preserved"), 3);
+        NT_COMPARE(nj::getInt(counts, "observation_pair_conflict"), 1);
+        NT_COMPARE(nj::getInt(counts, "listings_minted_public"), 1); // vidA youtube-music listing minted beside lstA_old
+        NT_COMPARE(nj::getInt(counts, "listings_kept_public"), 3);   // lstA_mahafYt + lstB_pub + lstC_mahafPub
+        NT_COMPARE(nj::getInt(counts, "mahaf_account_listings_linked"), 1); // lstC_mahafAcct
+        NT_COMPARE(nj::getInt(counts, "releases_remapped"), 1);
+        NT_COMPARE(nj::getInt(counts, "releases_quarantined_olak"), 1);
+        NT_COMPARE(nj::getInt(counts, "artists_remapped_public"), 1);
+        NT_COMPARE(nj::getInt(counts, "artists_retired_fabricated"), 2);
+        NT_COMPARE(nj::getInt(counts, "catalogue_metadata_emitted"), 0); // Private metadata is never copied into catalogue-metadata/1.
+        NT_COMPARE(nj::getInt(counts, "chromaprints_copied"), 1);
+        NT_COMPARE(nj::getInt(counts, "legacy_private_metadata_retained"), 1);
+        NT_COMPARE(nj::getInt(counts, "legacy_private_images_flagged"), 1);
+        NT_COMPARE(nj::getInt(counts, "queue_uris_checked_unchanged"), 1);
+        NT_COMPARE(nj::getInt(counts, "playlist_occurrences_routable"), 2);
+        NT_COMPARE(nj::getInt(counts, "skipped_unmapped"), 2); // recFix + lstFix
+        NT_COMPARE(nj::getInt(counts, "anomalies"), 0);
 
         // Apply via CLI.
-        const auto applied = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s,
-             u"--apply"_s, u"--confirm-digest"_s, digest, u"--extensions-path"_s, extDir});
-        QVERIFY2(applied.exitCode == 0, applied.stderrBytes.constData());
-        QCOMPARE(applied.json.value(u"mode"_s).toString(), u"apply"_s);
-        QCOMPARE(applied.json.value(u"changed"_s).toBool(), true);
-        QCOMPARE(applied.json.value(u"replayed"_s).toBool(), false);
+        const auto applied = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations",
+             "--apply", "--confirm-digest", digest, "--extensions-path", extDir});
+        NT_VERIFY2(applied.exitCode == 0, applied.stderrBytes.c_str());
+        NT_COMPARE(nj::getString(applied.json, "mode"), "apply");
+        NT_COMPARE(nj::getBool(applied.json, "changed"), true);
+        NT_COMPARE(nj::getBool(applied.json, "replayed"), false);
 
         // Byte-level immutability: zero pre-existing rows edited or deleted.
-        const auto afterSnap = snapshotCoreImmutableTables(dbFile, QString::fromStdString(pair.historyPath->filePath()));
+        const auto afterSnap = snapshotCoreImmutableTables(dbFile, pair.historyPath->filePath());
         assertNoPreExistingRowMutated(beforeSnap, afterSnap);
 
         // Verify post-conversion graph, personal state preservation, and OLAK / fixture retention.
         const auto store = domain::CoreStore::open(*pair.corePath);
-        QVERIFY(store);
+        NT_VERIFY(store);
         const auto canonB = store->canonical(domain::AliasRelation::SameAs, recB_media);
-        QVERIFY(canonB);
-        QVERIFY(std::ranges::binary_search(canonB->members, recB_cat));
-        QVERIFY(std::ranges::binary_search(canonB->members, recB_pub));
+        NT_VERIFY(canonB);
+        NT_VERIFY(std::ranges::binary_search(canonB->members, recB_cat));
+        NT_VERIFY(std::ranges::binary_search(canonB->members, recB_pub));
         const std::array subjB{recB_media};
         const auto pvB = store->personalViews(pair.listenerId, subjB);
-        QVERIFY(pvB && pvB->size() == 1);
-        QCOMPARE(pvB->front().active.score, std::optional<unsigned>(90U));
-        QCOMPARE(pvB->front().preference.value, std::optional<domain::Preference>(domain::Preference::Like));
+        NT_VERIFY(pvB && pvB->size() == 1);
+        NT_COMPARE(pvB->front().active.score, std::optional<unsigned>(90U));
+        NT_COMPARE(pvB->front().preference.value, std::optional<domain::Preference>(domain::Preference::Like));
 
         const auto pvA = store->personalViews(pair.listenerId, std::array{recA_old});
-        QVERIFY(pvA && pvA->size() == 1);
-        QCOMPARE(pvA->front().active.score, std::optional<unsigned>(80U));
-        QCOMPARE(pvA->front().preference.value, std::optional<domain::Preference>(domain::Preference::Like));
+        NT_VERIFY(pvA && pvA->size() == 1);
+        NT_COMPARE(pvA->front().active.score, std::optional<unsigned>(80U));
+        NT_COMPARE(pvA->front().preference.value, std::optional<domain::Preference>(domain::Preference::Like));
         const auto nrA = store->groupedAnnotations(pair.listenerId, recA_old, domain::radioAnnotationKind(domain::RadioAnnotation::NeverRadio));
-        QVERIFY(nrA && !nrA->heads.empty());
+        NT_VERIFY(nrA && !nrA->heads.empty());
         const auto listenedA = store->hasPairedHistoryListen(recA_old);
-        QVERIFY(listenedA && *listenedA);
+        NT_VERIFY(listenedA && *listenedA);
 
         // Verify OLAK5uy_ and example.fixture stayed at scope=1, fabricated artists deleted from lookup index only,
         // and private-metadata/1 never leaked into catalogue-metadata/1.
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND opaque_key='OLAK5uy_k1234567890abcdef'"), qint64(1));
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND extension='example.fixture'"), qint64(2));
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE record_kind='artist' AND (account='media' OR opaque_key LIKE 'name-%')"), qint64(0));
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM evidence e JOIN record r ON r.rid=e.rid WHERE e.kind='catalogue-metadata/1' AND instr(CAST(r.body AS TEXT), 'Private Title A') > 0"), qint64(0));
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM evidence e JOIN record r ON r.rid=e.rid WHERE e.kind='catalogue-metadata/1' AND instr(CAST(r.body AS TEXT), 'Secret Account Label') > 0"), qint64(0));
-        QVERIFY(store->find(artName)->has_value());
-        QVERIFY(store->find(artMedia)->has_value());
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND opaque_key='OLAK5uy_k1234567890abcdef'"), std::int64_t(1));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND extension='example.fixture'"), std::int64_t(2));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE record_kind='artist' AND (account='media' OR opaque_key LIKE 'name-%')"), std::int64_t(0));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM evidence e JOIN record r ON r.rid=e.rid WHERE e.kind='catalogue-metadata/1' AND instr(CAST(r.body AS TEXT), 'Private Title A') > 0"), std::int64_t(0));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM evidence e JOIN record r ON r.rid=e.rid WHERE e.kind='catalogue-metadata/1' AND instr(CAST(r.body AS TEXT), 'Secret Account Label') > 0"), std::int64_t(0));
+        NT_VERIFY(store->find(artName)->has_value());
+        NT_VERIFY(store->find(artMedia)->has_value());
     }
 
     void unprovedPrivateUploadStaysAccountScopedAndLaterProofConverges()
     {
         IsolatedPair pair;
-        QVERIFY(pair.init(this));
+        NT_VERIFY(pair.init());
 
-        const QString extDir = pair.root.filePath(u"manifests"_s);
-        QVERIFY(writeManifest(extDir, u"org.muzaiten.ytm"_s, ytmManifestServiceFields()));
+        const std::string extDir = pair.filePath("manifests");
+        NT_VERIFY(writeManifest(extDir, "org.muzaiten.ytm", ytmManifestServiceFields()));
 
         const std::int64_t nowMs = 1796240100000LL;
         // Private upload whose 11-char key matches youtube/video regex, with NO public proof in store.
@@ -987,7 +1043,7 @@ private slots:
         const std::string recProvedPub = md::TypeId::mint("recording").format();
         const std::string lstProvedPub = md::TypeId::mint("listing").format();
 
-        QVERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
+        NT_VERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
             domain::AdmitCatalogue batch;
             batch.origin = pair.writerOrigin;
             for (const auto &r : {recUpload, recProvedOld, recProvedPub})
@@ -1010,91 +1066,89 @@ private slots:
             batch.records.push_back({md::RecordKind::Evidence,
                 encodePrivateMetadata(md::TypeId::mint("evidence").format(), recProvedOld, pair.writerOrigin,
                     nowMs, lstProvedOld, "Private Copy Should Not Leak", "Private Label")});
-            return IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-r1", std::move(batch), {}});
+            return IsolatedPair::submitSync(owner, domain::CoreCommand{"seed-r1", std::move(batch), {}});
         }));
 
-        const QString dbFile = QString::fromStdString(pair.corePath->filePath());
-        runSql(dbFile, QStringLiteral(
+        const std::string dbFile = pair.corePath->filePath();
+        runSql(dbFile, fmtSql(
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','recording','%2');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','listing','%3');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%4','recording','%5');"
-            "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%4','listing','%6');")
-            .arg(QString::fromStdString(uploadKey), QString::fromStdString(recUpload), QString::fromStdString(lstUpload))
-            .arg(QString::fromStdString(provedKey), QString::fromStdString(recProvedOld), QString::fromStdString(lstProvedOld)));
+            "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%4','listing','%6');", {uploadKey, recUpload, lstUpload, provedKey, recProvedOld, lstProvedOld}));
 
-        const auto dry1 = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s, u"--extensions-path"_s, extDir});
-        QVERIFY2(dry1.exitCode == 0, dry1.diag().constData());
-        const auto c1 = dry1.json.value(u"counts"_s).toObject();
-        QCOMPARE(c1.value(u"unproved_account_rows"_s).toInt(), 2); // upload recording + upload listing
-        QCOMPARE(c1.value(u"recordings_preserved"_s).toInt(), 1);  // provedKey only
-        QCOMPARE(c1.value(u"recordings_merged_same_as"_s).toInt(), 1);
-        QCOMPARE(c1.value(u"listings_linked_same_as"_s).toInt(), 1);
-        QCOMPARE(c1.value(u"catalogue_metadata_emitted"_s).toInt(), 0);
+        const auto dry1 = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations", "--extensions-path", extDir});
+        NT_VERIFY2(dry1.exitCode == 0, dry1.diag().c_str());
+        const auto c1 = nj::getObjectOrEmpty(dry1.json, "counts");
+        NT_COMPARE(nj::getInt(c1, "unproved_account_rows"), 2); // upload recording + upload listing
+        NT_COMPARE(nj::getInt(c1, "recordings_preserved"), 1);  // provedKey only
+        NT_COMPARE(nj::getInt(c1, "recordings_merged_same_as"), 1);
+        NT_COMPARE(nj::getInt(c1, "listings_linked_same_as"), 1);
+        NT_COMPARE(nj::getInt(c1, "catalogue_metadata_emitted"), 0);
 
-        const QString d1 = dry1.json.value(u"plan_digest"_s).toString();
-        const auto apply1 = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s,
-             u"--apply"_s, u"--confirm-digest"_s, d1, u"--extensions-path"_s, extDir});
-        QVERIFY2(apply1.exitCode == 0, apply1.stderrBytes.constData());
+        const std::string d1 = nj::getString(dry1.json, "plan_digest");
+        const auto apply1 = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations",
+             "--apply", "--confirm-digest", d1, "--extensions-path", extDir});
+        NT_VERIFY2(apply1.exitCode == 0, apply1.stderrBytes.c_str());
 
         // Upload stays strictly account-scoped; proved key converged via same-as with rule org.muzaiten.s1-identity-conversion/1.
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND opaque_key='AbCdEf01234'"), qint64(2));
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=0 AND opaque_key='AbCdEf01234'"), qint64(0));
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM evidence WHERE kind='catalogue-metadata/1'"), qint64(0));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND opaque_key='AbCdEf01234'"), std::int64_t(2));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=0 AND opaque_key='AbCdEf01234'"), std::int64_t(0));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM evidence WHERE kind='catalogue-metadata/1'"), std::int64_t(0));
         {
             const auto store = domain::CoreStore::open(*pair.corePath);
-            QVERIFY2(store.has_value(), store ? "" : store.error().detail.c_str());
+            NT_VERIFY2(store.has_value(), store ? "" : store.error().detail.c_str());
             const auto canonUpload = store->canonical(domain::AliasRelation::SameAs, recUpload);
-            QVERIFY(canonUpload && canonUpload->members.size() == 1);
+            NT_VERIFY(canonUpload && canonUpload->members.size() == 1);
             const auto canonProved = store->canonical(domain::AliasRelation::SameAs, recProvedOld);
-            QVERIFY(canonProved && std::ranges::binary_search(canonProved->members, recProvedPub));
+            NT_VERIFY(canonProved && std::ranges::binary_search(canonProved->members, recProvedPub));
             const auto canonLst = store->canonical(domain::AliasRelation::SameAs, lstProvedOld);
-            QVERIFY(canonLst && canonLst->canonical == lstProvedPub);
+            NT_VERIFY(canonLst && canonLst->canonical == lstProvedPub);
         }
 
         // Later public proof arrives (simulating catalogue browse or public import) -> re-running converges uploadKey!
         const std::string recUploadPub = md::TypeId::mint("recording").format();
         const std::string lstUploadPub = md::TypeId::mint("listing").format();
-        QVERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
+        NT_VERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
             domain::AdmitCatalogue batch;
             batch.origin = pair.writerOrigin;
             batch.records.push_back({md::RecordKind::Recording, encodeAnchor(recUploadPub)});
             batch.records.push_back({md::RecordKind::Listing, encodeListing(lstUploadPub, "youtube-music", uploadKey, "public")});
             batch.records.push_back({md::RecordKind::Link,
                 encodeLink(md::TypeId::mint("link").format(), pair.writerOrigin, nowMs + 10, lstUploadPub, "listing-of", recUploadPub, "accepted")});
-            return IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-later-proof", std::move(batch), {}});
+            return IsolatedPair::submitSync(owner, domain::CoreCommand{"seed-later-proof", std::move(batch), {}});
         }));
 
-        const auto dry2 = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s, u"--extensions-path"_s, extDir});
-        QVERIFY2(dry2.exitCode == 0, dry2.stderrBytes.constData());
-        QCOMPARE(dry2.json.value(u"counts"_s).toObject().value(u"unproved_account_rows"_s).toInt(), 0);
-        QCOMPARE(dry2.json.value(u"counts"_s).toObject().value(u"recordings_merged_same_as"_s).toInt(), 1);
-        QVERIFY(dry2.json.value(u"planned_actions"_s).toInt() > 0);
+        const auto dry2 = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations", "--extensions-path", extDir});
+        NT_VERIFY2(dry2.exitCode == 0, dry2.stderrBytes.c_str());
+        NT_COMPARE(nj::getInt(nj::getObjectOrEmpty(dry2.json, "counts"), "unproved_account_rows"), 0);
+        NT_COMPARE(nj::getInt(nj::getObjectOrEmpty(dry2.json, "counts"), "recordings_merged_same_as"), 1);
+        NT_VERIFY(nj::getInt(dry2.json, "planned_actions") > 0);
 
-        const auto apply2 = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s,
-             u"--apply"_s, u"--confirm-digest"_s, dry2.json.value(u"plan_digest"_s).toString(), u"--extensions-path"_s, extDir});
-        QVERIFY2(apply2.exitCode == 0, apply2.stderrBytes.constData());
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND opaque_key='AbCdEf01234'"), qint64(0));
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM evidence WHERE kind='catalogue-metadata/1'"), qint64(0));
+        const auto apply2 = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations",
+             "--apply", "--confirm-digest", nj::getString(dry2.json, "plan_digest"), "--extensions-path", extDir});
+        NT_VERIFY2(apply2.exitCode == 0, apply2.stderrBytes.c_str());
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND opaque_key='AbCdEf01234'"), std::int64_t(0));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM evidence WHERE kind='catalogue-metadata/1'"), std::int64_t(0));
         {
             const auto store = domain::CoreStore::open(*pair.corePath);
-            QVERIFY2(store.has_value(), store ? "" : store.error().detail.c_str());
+            NT_VERIFY2(store.has_value(), store ? "" : store.error().detail.c_str());
             const auto canonUpload = store->canonical(domain::AliasRelation::SameAs, recUpload);
-            QVERIFY(canonUpload && std::ranges::binary_search(canonUpload->members, recUploadPub));
+            NT_VERIFY(canonUpload && std::ranges::binary_search(canonUpload->members, recUploadPub));
         }
     }
 
     void v29CollisionGroupsResolveCleanly()
     {
         IsolatedPair pair;
-        QVERIFY(pair.init(this));
+        NT_VERIFY(pair.init());
 
-        const QString extDir = pair.root.filePath(u"manifests"_s);
-        QVERIFY(writeManifest(extDir, u"org.muzaiten.ytm"_s, ytmManifestServiceFields()));
-        QVERIFY(writeManifest(extDir, u"example.unreg"_s, QJsonObject{}));
+        const std::string extDir = pair.filePath("manifests");
+        NT_VERIFY(writeManifest(extDir, "org.muzaiten.ytm", ytmManifestServiceFields()));
+        NT_VERIFY(writeManifest(extDir, "example.unreg", nj::Json::object()));
 
         const std::int64_t nowMs = 1796240200000LL;
         // (a) Track(0) + Recording(1) colliding on recording and listing (proved public).
@@ -1119,7 +1173,7 @@ private slots:
         const std::string lstC_t = md::TypeId::mint("listing").format();
         const std::string lstC_r = md::TypeId::mint("listing").format();
 
-        QVERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
+        NT_VERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
             domain::AdmitCatalogue batch;
             batch.origin = pair.writerOrigin;
             for (const auto &r : {recA_t, recA_r, recA_pub, recB, recC_t, recC_r})
@@ -1133,12 +1187,12 @@ private slots:
             batch.records.push_back({md::RecordKind::Listing, encodeListing(lstC_r, "example.unreg", keyC, "account", "example.unreg/conn-1/item/recording")});
             batch.records.push_back({md::RecordKind::Link,
                 encodeLink(md::TypeId::mint("link").format(), pair.writerOrigin, nowMs, lstA_pub, "listing-of", recA_pub, "accepted")});
-            return IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-col", std::move(batch), {}});
+            return IsolatedPair::submitSync(owner, domain::CoreCommand{"seed-col", std::move(batch), {}});
         }));
 
         // Downgrade to exact v29 layout with all three collision groups, then upgrade cleanly to v34.
-        const QString dbFile = QString::fromStdString(pair.corePath->filePath());
-        const QString v29Sql = QStringLiteral(
+        const std::string dbFile = pair.corePath->filePath();
+        const std::string v29Sql = fmtSql(
             "DROP TABLE IF EXISTS ops_retired_listing_owner;"
             "DROP TABLE IF EXISTS ops_observation_identity_conversion;"
             "DROP TABLE IF EXISTS ops_observation_identity_v29_retired;"
@@ -1166,82 +1220,76 @@ private slots:
             "INSERT INTO ops_observation_identity VALUES('example.unreg','conn-1','example.unreg','item','%10',0,'listing','%13');"
             "INSERT INTO ops_observation_identity VALUES('example.unreg','conn-1','example.unreg','item','%10',1,'listing','%14');"
             "PRAGMA user_version = 29;"
-            "PRAGMA wal_checkpoint(TRUNCATE);")
-            .arg(QString::fromUtf8(domain::detail::observationSchema[0]))
-            .arg(QString::fromStdString(keyA), QString::fromStdString(recA_t), QString::fromStdString(recA_r))
-            .arg(QString::fromStdString(lstA_t), QString::fromStdString(lstA_r))
-            .arg(QString::fromStdString(keyB), QString::fromStdString(lstB_rec), QString::fromStdString(lstB_rel))
-            .arg(QString::fromStdString(keyC), QString::fromStdString(recC_t), QString::fromStdString(recC_r))
-            .arg(QString::fromStdString(lstC_t), QString::fromStdString(lstC_r));
+            "PRAGMA wal_checkpoint(TRUNCATE);", {domain::detail::observationSchema[0], keyA, recA_t, recA_r, lstA_t, lstA_r, keyB, lstB_rec, lstB_rel, keyC, recC_t, recC_r, lstC_t, lstC_r});
         runSql(dbFile, v29Sql);
 
         // Upgrade to v34 via DomainCoordinator.
-        QVERIFY(pair.withOwner([&](domain::DomainCoordinator &) { return true; }));
-        QCOMPARE(queryInt(dbFile, "PRAGMA user_version"), qint64(34));
+        NT_VERIFY(pair.withOwner([&](domain::DomainCoordinator &) { return true; }));
+        NT_COMPARE(queryInt(dbFile, "PRAGMA user_version"), std::int64_t(34));
 
         // Confirm observation_identity_collision BEFORE conversion on all 3 groups.
         {
             const auto store = domain::CoreStore::open(*pair.corePath);
-            QVERIFY2(store.has_value(), store ? "" : store.error().detail.c_str());
+            NT_VERIFY2(store.has_value(), store ? "" : store.error().detail.c_str());
             const auto chkA = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::accountCoordinate(
                 "org.muzaiten.ytm", "conn-1", {"ytm", "recording", keyA}, md::RecordKind::Recording));
-            QVERIFY(!chkA && chkA.error().detail == "observation_identity_collision");
+            NT_VERIFY(!chkA && chkA.error().detail == "observation_identity_collision");
             const auto chkB = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::accountCoordinate(
                 "org.muzaiten.ytm", "conn-1", {"ytm", "item", keyB}, md::RecordKind::Listing));
-            QVERIFY(!chkB && chkB.error().detail == "observation_identity_collision");
+            NT_VERIFY(!chkB && chkB.error().detail == "observation_identity_collision");
             const auto chkC = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::accountCoordinate(
                 "example.unreg", "conn-1", {"example.unreg", "item", keyC}, md::RecordKind::Recording));
-            QVERIFY(!chkC && chkC.error().detail == "observation_identity_collision");
+            NT_VERIFY(!chkC && chkC.error().detail == "observation_identity_collision");
         }
 
-        const auto beforeSnap = snapshotCoreImmutableTables(dbFile, QString::fromStdString(pair.historyPath->filePath()));
-        const auto dry = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s, u"--extensions-path"_s, extDir});
-        QVERIFY2(dry.exitCode == 0, dry.diag().constData());
-        QCOMPARE(dry.json.value(u"counts"_s).toObject().value(u"collision_groups_resolved"_s).toInt(), 5);
+        const auto beforeSnap = snapshotCoreImmutableTables(dbFile, pair.historyPath->filePath());
+        const auto dry = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations", "--extensions-path", extDir});
+        NT_VERIFY2(dry.exitCode == 0, dry.diag().c_str());
+        NT_COMPARE(nj::getInt(nj::getObjectOrEmpty(dry.json, "counts"), "collision_groups_resolved"), 5);
 
-        const auto apply = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s,
-             u"--apply"_s, u"--confirm-digest"_s, dry.json.value(u"plan_digest"_s).toString(), u"--extensions-path"_s, extDir});
-        QVERIFY2(apply.exitCode == 0, apply.stderrBytes.constData());
-        assertNoPreExistingRowMutated(beforeSnap, snapshotCoreImmutableTables(dbFile, QString::fromStdString(pair.historyPath->filePath())));
+        const auto apply = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations",
+             "--apply", "--confirm-digest", nj::getString(dry.json, "plan_digest"), "--extensions-path", extDir});
+        NT_VERIFY2(apply.exitCode == 0, apply.stderrBytes.c_str());
+        assertNoPreExistingRowMutated(beforeSnap, snapshotCoreImmutableTables(dbFile, pair.historyPath->filePath()));
 
         // Zero observation_identity_collision errors afterward, including on retired v29 account lookups!
         {
             const auto store = domain::CoreStore::open(*pair.corePath);
-            QVERIFY2(store.has_value(), store ? "" : store.error().detail.c_str());
+            NT_VERIFY2(store.has_value(), store ? "" : store.error().detail.c_str());
             const auto resA = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::publicCoordinate(
                 {"youtube", "video", keyA}, md::RecordKind::Recording));
-            QVERIFY(resA && resA->has_value());
+            NT_VERIFY(resA && resA->has_value());
             const auto resAAcct = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::accountCoordinate(
                 "org.muzaiten.ytm", "conn-1", {"ytm", "recording", keyA}, md::RecordKind::Recording));
-            QVERIFY(resAAcct && !resAAcct->has_value());
+            NT_VERIFY(resAAcct && !resAAcct->has_value());
             const auto resB = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::accountCoordinate(
                 "org.muzaiten.ytm", "conn-1", {"ytm", "item", keyB}, md::RecordKind::Listing));
-            QVERIFY(resB && resB->has_value() && **resB == lstB_rec);
+            NT_VERIFY(resB && resB->has_value() && **resB == lstB_rec);
             const auto resC = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::accountCoordinate(
                 "example.unreg", "conn-1", {"example.unreg", "item", keyC}, md::RecordKind::Recording));
-            QVERIFY(resC && resC->has_value());
+            NT_VERIFY(resC && resC->has_value());
             const auto canonC = store->canonical(domain::AliasRelation::SameAs, recC_t);
-            QVERIFY(canonC && std::ranges::binary_search(canonC->members, recC_r));
+            NT_VERIFY(canonC && std::ranges::binary_search(canonC->members, recC_r));
         }
         // All 10 v29 retention rows survive intact; repeat dry-run is a no-op.
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity_v29"), qint64(10));
-        const auto dryAfter = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s, u"--extensions-path"_s, extDir});
-        QVERIFY2(dryAfter.exitCode == 0, dryAfter.diag().constData());
-        QCOMPARE(dryAfter.json.value(u"planned_actions"_s).toInt(), 0);
-        QCOMPARE(dryAfter.json.value(u"already_converted"_s).toBool(), true);
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity_v29"), std::int64_t(10));
+        const auto dryAfter = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations", "--extensions-path", extDir});
+        NT_VERIFY2(dryAfter.exitCode == 0, dryAfter.diag().c_str());
+        NT_COMPARE(nj::getInt(dryAfter.json, "planned_actions"), 0);
+        NT_COMPARE(nj::getBool(dryAfter.json, "already_converted"), true);
     }
 
     void v29MappingRetainedAndDigestCoversAssignments()
     {
         IsolatedPair pair;
-        QVERIFY(pair.init(this));
+        NT_VERIFY(pair.init());
 
-        const QString extDir = pair.root.filePath(u"manifests"_s);
-        QVERIFY(writeManifest(extDir, u"org.muzaiten.ytm"_s, ytmManifestServiceFields()));
-        QVERIFY(writeManifest(extDir, u"example.unreg"_s, QJsonObject{}));
+        const std::string extDir = pair.filePath("manifests");
+        NT_VERIFY(writeManifest(extDir, "org.muzaiten.ytm", ytmManifestServiceFields()));
+        NT_VERIFY(writeManifest(extDir, "example.unreg", nj::Json::object()));
 
         const std::int64_t nowMs = 1796240250000LL;
         // (1) Unregistered Track(0)+Recording(1) collision (reproducer for swapped IDs).
@@ -1271,7 +1319,7 @@ private slots:
         const std::string artFab = md::TypeId::mint("artist").format();
         const std::string lstFabArt = md::TypeId::mint("listing").format();
 
-        QVERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
+        NT_VERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
             domain::AdmitCatalogue batch;
             batch.origin = pair.writerOrigin;
             for (const auto &r : {recU0, recU1, recP0, recP1, recPPub, recS, recSPub})
@@ -1289,11 +1337,11 @@ private slots:
                 encodeLink(md::TypeId::mint("link").format(), pair.writerOrigin, nowMs, lstPPub, "listing-of", recPPub, "accepted")});
             batch.records.push_back({md::RecordKind::Link,
                 encodeLink(md::TypeId::mint("link").format(), pair.writerOrigin, nowMs, lstSPub, "listing-of", recSPub, "accepted")});
-            return IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-v29-map", std::move(batch), {}});
+            return IsolatedPair::submitSync(owner, domain::CoreCommand{"seed-v29-map", std::move(batch), {}});
         }));
 
-        const QString dbFile = QString::fromStdString(pair.corePath->filePath());
-        const QString v29Sql = QStringLiteral(
+        const std::string dbFile = pair.corePath->filePath();
+        const std::string v29Sql = fmtSql(
             "DROP TABLE IF EXISTS ops_retired_listing_owner;"
             "DROP TABLE IF EXISTS ops_observation_identity_conversion;"
             "DROP TABLE IF EXISTS ops_observation_identity_v29_retired;"
@@ -1323,127 +1371,112 @@ private slots:
             "INSERT INTO ops_observation_identity VALUES('org.muzaiten.ytm','conn-1','ytm','artist','%16',4,'artist','%17');"
             "INSERT INTO ops_observation_identity VALUES('org.muzaiten.ytm','conn-1','ytm','artist','%16',4,'listing','%18');"
             "PRAGMA user_version = 29;"
-            "PRAGMA wal_checkpoint(TRUNCATE);")
-            .arg(QString::fromUtf8(domain::detail::observationSchema[0]))
-            .arg(QString::fromStdString(keyUnreg), QString::fromStdString(recU0), QString::fromStdString(recU1))
-            .arg(QString::fromStdString(keyProvedCol), QString::fromStdString(recP0), QString::fromStdString(recP1))
-            .arg(QString::fromStdString(lstP0), QString::fromStdString(lstP1))
-            .arg(QString::fromStdString(keySingle), QString::fromStdString(recS), QString::fromStdString(lstS))
-            .arg(QString::fromStdString(keySyn), QString::fromStdString(lstSynRel), QString::fromStdString(lstSynArt))
-            .arg(QString::fromStdString(keyFabArt), QString::fromStdString(artFab), QString::fromStdString(lstFabArt));
+            "PRAGMA wal_checkpoint(TRUNCATE);", {domain::detail::observationSchema[0], keyUnreg, recU0, recU1, keyProvedCol, recP0, recP1, lstP0, lstP1, keySingle, recS, lstS, keySyn, lstSynRel, lstSynArt, keyFabArt, artFab, lstFabArt});
         runSql(dbFile, v29Sql);
-        QVERIFY(pair.withOwner([&](domain::DomainCoordinator &) { return true; }));
+        NT_VERIFY(pair.withOwner([&](domain::DomainCoordinator &) { return true; }));
 
-        const auto dryOriginal = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s, u"--extensions-path"_s, extDir});
-        QVERIFY2(dryOriginal.exitCode == 0, dryOriginal.diag().constData());
-        const QString origDigest = dryOriginal.json.value(u"plan_digest"_s).toString();
+        const auto dryOriginal = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations", "--extensions-path", extDir});
+        NT_VERIFY2(dryOriginal.exitCode == 0, dryOriginal.diag().c_str());
+        const std::string origDigest = nj::getString(dryOriginal.json, "plan_digest");
 
         // Swap Track(0) and Recording(1) on unreg-swap-1 -> report AND plan_digest MUST change!
-        runSql(dbFile, QStringLiteral(
+        runSql(dbFile, fmtSql(
             "UPDATE ops_observation_identity_v29 SET public_id=CASE subject_kind WHEN 0 THEN '%1' ELSE '%2' END "
-            "WHERE opaque_key='%3' AND record_kind='recording'")
-            .arg(QString::fromStdString(recU1), QString::fromStdString(recU0), QString::fromStdString(keyUnreg)));
-        const auto drySwappedUnreg = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s, u"--extensions-path"_s, extDir});
-        QVERIFY2(drySwappedUnreg.exitCode == 0, drySwappedUnreg.diag().constData());
-        const QString swapUnregDigest = drySwappedUnreg.json.value(u"plan_digest"_s).toString();
-        QVERIFY(drySwappedUnreg.json != dryOriginal.json);
-        QVERIFY(swapUnregDigest != origDigest);
+            "WHERE opaque_key='%3' AND record_kind='recording'", {recU1, recU0, keyUnreg}));
+        const auto drySwappedUnreg = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations", "--extensions-path", extDir});
+        NT_VERIFY2(drySwappedUnreg.exitCode == 0, drySwappedUnreg.diag().c_str());
+        const std::string swapUnregDigest = nj::getString(drySwappedUnreg.json, "plan_digest");
+        NT_VERIFY(drySwappedUnreg.json != dryOriginal.json);
+        NT_VERIFY(swapUnregDigest != origDigest);
 
         // Also swap Track(0) and Recording(1) on proved collision recording & listing -> digest MUST change again!
-        runSql(dbFile, QStringLiteral(
+        runSql(dbFile, fmtSql(
             "UPDATE ops_observation_identity_v29 SET public_id=CASE subject_kind WHEN 0 THEN '%1' ELSE '%2' END "
             "WHERE opaque_key='%3' AND record_kind='recording';"
             "UPDATE ops_observation_identity_v29 SET public_id=CASE subject_kind WHEN 0 THEN '%4' ELSE '%5' END "
-            "WHERE opaque_key='%3' AND record_kind='listing';")
-            .arg(QString::fromStdString(recP1), QString::fromStdString(recP0), QString::fromStdString(keyProvedCol))
-            .arg(QString::fromStdString(lstP1), QString::fromStdString(lstP0)));
-        const auto drySwappedAll = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s, u"--extensions-path"_s, extDir});
-        QVERIFY2(drySwappedAll.exitCode == 0, drySwappedAll.diag().constData());
-        const QString finalDigest = drySwappedAll.json.value(u"plan_digest"_s).toString();
-        QVERIFY(finalDigest != swapUnregDigest);
-        QVERIFY(finalDigest != origDigest);
-        QCOMPARE(drySwappedAll.json.value(u"retired_v29_mappings"_s).toArray().size(), 12);
-        QCOMPARE(drySwappedAll.json.value(u"retired_coord_mappings"_s).toArray().size(), 4);
+            "WHERE opaque_key='%3' AND record_kind='listing';", {recP1, recP0, keyProvedCol, lstP1, lstP0}));
+        const auto drySwappedAll = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations", "--extensions-path", extDir});
+        NT_VERIFY2(drySwappedAll.exitCode == 0, drySwappedAll.diag().c_str());
+        const std::string finalDigest = nj::getString(drySwappedAll.json, "plan_digest");
+        NT_VERIFY(finalDigest != swapUnregDigest);
+        NT_VERIFY(finalDigest != origDigest);
+        NT_COMPARE(static_cast<int>(nj::getArrayOrEmpty(drySwappedAll.json, "retired_v29_mappings").size()), 12);
+        NT_COMPARE(static_cast<int>(nj::getArrayOrEmpty(drySwappedAll.json, "retired_coord_mappings").size()), 4);
 
         // Pre-swap digest MUST be refused with StaleRevision (exit 2).
-        const auto staleApply = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s,
-             u"--apply"_s, u"--confirm-digest"_s, origDigest, u"--extensions-path"_s, extDir});
-        QCOMPARE(staleApply.exitCode, 2);
-        QCOMPARE(staleApply.json.value(u"code"_s).toString(), u"StaleRevision"_s);
+        const auto staleApply = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations",
+             "--apply", "--confirm-digest", origDigest, "--extensions-path", extDir});
+        NT_COMPARE(staleApply.exitCode, 2);
+        NT_COMPARE(nj::getString(staleApply.json, "code"), "StaleRevision");
 
         // Apply with current digest succeeds and retains EVERY v29 row with exact swapped subject_kind -> public_id.
-        const auto beforeSnap = snapshotCoreImmutableTables(dbFile, QString::fromStdString(pair.historyPath->filePath()));
-        QVERIFY2(beforeSnap.ok(), beforeSnap.error.c_str());
-        const auto apply = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s,
-             u"--apply"_s, u"--confirm-digest"_s, finalDigest, u"--extensions-path"_s, extDir});
-        QVERIFY2(apply.exitCode == 0, apply.diag().constData());
-        assertNoPreExistingRowMutated(beforeSnap, snapshotCoreImmutableTables(dbFile, QString::fromStdString(pair.historyPath->filePath())));
+        const auto beforeSnap = snapshotCoreImmutableTables(dbFile, pair.historyPath->filePath());
+        NT_VERIFY2(beforeSnap.ok(), beforeSnap.error.c_str());
+        const auto apply = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations",
+             "--apply", "--confirm-digest", finalDigest, "--extensions-path", extDir});
+        NT_VERIFY2(apply.exitCode == 0, apply.diag().c_str());
+        assertNoPreExistingRowMutated(beforeSnap, snapshotCoreImmutableTables(dbFile, pair.historyPath->filePath()));
 
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity_v29"), qint64(12));
-        QCOMPARE(queryInt(dbFile, QStringLiteral(
-            "SELECT count(*) FROM ops_observation_identity_v29 WHERE opaque_key='%1' AND subject_kind=0 AND public_id='%2'")
-            .arg(QString::fromStdString(keyUnreg), QString::fromStdString(recU1)).toUtf8().constData()), qint64(1));
-        QCOMPARE(queryInt(dbFile, QStringLiteral(
-            "SELECT count(*) FROM ops_observation_identity_v29 WHERE opaque_key='%1' AND subject_kind=1 AND public_id='%2'")
-            .arg(QString::fromStdString(keyUnreg), QString::fromStdString(recU0)).toUtf8().constData()), qint64(1));
-        QCOMPARE(queryInt(dbFile, QStringLiteral(
-            "SELECT count(*) FROM ops_observation_identity_v29 WHERE opaque_key='%1' AND subject_kind=0 AND record_kind='recording' AND public_id='%2'")
-            .arg(QString::fromStdString(keyProvedCol), QString::fromStdString(recP1)).toUtf8().constData()), qint64(1));
-        QCOMPARE(queryInt(dbFile, QStringLiteral(
-            "SELECT count(*) FROM ops_observation_identity_v29 WHERE opaque_key='%1' AND subject_kind=1 AND record_kind='recording' AND public_id='%2'")
-            .arg(QString::fromStdString(keySingle), QString::fromStdString(recS)).toUtf8().constData()), qint64(1));
-        QCOMPARE(queryInt(dbFile, QStringLiteral(
-            "SELECT count(*) FROM ops_observation_identity_v29 WHERE opaque_key='%1' AND subject_kind=4 AND record_kind='artist' AND public_id='%2'")
-            .arg(QString::fromStdString(keyFabArt), QString::fromStdString(artFab)).toUtf8().constData()), qint64(1));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity_v29"), std::int64_t(12));
+        NT_COMPARE(queryInt(dbFile, fmtSql(
+            "SELECT count(*) FROM ops_observation_identity_v29 WHERE opaque_key='%1' AND subject_kind=0 AND public_id='%2'", {keyUnreg, recU1}).c_str()), std::int64_t(1));
+        NT_COMPARE(queryInt(dbFile, fmtSql(
+            "SELECT count(*) FROM ops_observation_identity_v29 WHERE opaque_key='%1' AND subject_kind=1 AND public_id='%2'", {keyUnreg, recU0}).c_str()), std::int64_t(1));
+        NT_COMPARE(queryInt(dbFile, fmtSql(
+            "SELECT count(*) FROM ops_observation_identity_v29 WHERE opaque_key='%1' AND subject_kind=0 AND record_kind='recording' AND public_id='%2'", {keyProvedCol, recP1}).c_str()), std::int64_t(1));
+        NT_COMPARE(queryInt(dbFile, fmtSql(
+            "SELECT count(*) FROM ops_observation_identity_v29 WHERE opaque_key='%1' AND subject_kind=1 AND record_kind='recording' AND public_id='%2'", {keySingle, recS}).c_str()), std::int64_t(1));
+        NT_COMPARE(queryInt(dbFile, fmtSql(
+            "SELECT count(*) FROM ops_observation_identity_v29 WHERE opaque_key='%1' AND subject_kind=4 AND record_kind='artist' AND public_id='%2'", {keyFabArt, artFab}).c_str()), std::int64_t(1));
 
         // Live account lookups exclude retired coordinates and return the unique active assignment.
         {
             const auto store = domain::CoreStore::open(*pair.corePath);
-            QVERIFY2(store.has_value(), store ? "" : store.error().detail.c_str());
+            NT_VERIFY2(store.has_value(), store ? "" : store.error().detail.c_str());
             const auto singleAcct = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::accountCoordinate(
                 "org.muzaiten.ytm", "media", {"org.muzaiten.ytm", "recording", keySingle}, md::RecordKind::Recording));
-            QVERIFY(singleAcct && !singleAcct->has_value());
+            NT_VERIFY(singleAcct && !singleAcct->has_value());
             const auto singlePub = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::publicCoordinate(
                 {"youtube", "video", keySingle}, md::RecordKind::Recording));
-            QVERIFY(singlePub && singlePub->has_value());
+            NT_VERIFY(singlePub && singlePub->has_value());
             const auto synAcct = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::accountCoordinate(
                 "org.muzaiten.ytm", "conn-1", {"ytm", "item", keySyn}, md::RecordKind::Listing));
-            QVERIFY(synAcct && !synAcct->has_value());
+            NT_VERIFY(synAcct && !synAcct->has_value());
             const auto fabArtAcct = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::accountCoordinate(
                 "org.muzaiten.ytm", "conn-1", {"ytm", "artist", keyFabArt}, md::RecordKind::Artist));
-            QVERIFY(fabArtAcct && !fabArtAcct->has_value());
+            NT_VERIFY(fabArtAcct && !fabArtAcct->has_value());
         }
 
         // Repeat dry-run is a no-op; replay returns the stored receipt with retired mappings intact.
-        const auto dryRepeat = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s, u"--extensions-path"_s, extDir});
-        QVERIFY2(dryRepeat.exitCode == 0, dryRepeat.diag().constData());
-        QCOMPARE(dryRepeat.json.value(u"planned_actions"_s).toInt(), 0);
-        QCOMPARE(dryRepeat.json.value(u"already_converted"_s).toBool(), true);
-        const auto replay = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s,
-             u"--apply"_s, u"--confirm-digest"_s, finalDigest, u"--extensions-path"_s, extDir});
-        QVERIFY2(replay.exitCode == 0, replay.diag().constData());
-        QCOMPARE(replay.json.value(u"replayed"_s).toBool(), true);
-        QCOMPARE(replay.json.value(u"retired_v29_mappings"_s).toArray().size(), 12);
-        QCOMPARE(replay.json.value(u"retired_coord_mappings"_s).toArray().size(), 4);
+        const auto dryRepeat = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations", "--extensions-path", extDir});
+        NT_VERIFY2(dryRepeat.exitCode == 0, dryRepeat.diag().c_str());
+        NT_COMPARE(nj::getInt(dryRepeat.json, "planned_actions"), 0);
+        NT_COMPARE(nj::getBool(dryRepeat.json, "already_converted"), true);
+        const auto replay = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations",
+             "--apply", "--confirm-digest", finalDigest, "--extensions-path", extDir});
+        NT_VERIFY2(replay.exitCode == 0, replay.diag().c_str());
+        NT_COMPARE(nj::getBool(replay.json, "replayed"), true);
+        NT_COMPARE(static_cast<int>(nj::getArrayOrEmpty(replay.json, "retired_v29_mappings").size()), 12);
+        NT_COMPARE(static_cast<int>(nj::getArrayOrEmpty(replay.json, "retired_coord_mappings").size()), 4);
     }
 
     void unrelatedServiceProofNeverPromotesPrivateKey()
     {
         IsolatedPair pair;
-        QVERIFY(pair.init(this));
+        NT_VERIFY(pair.init());
 
         // Declare qobuz alongside youtube-music/youtube while playable target is youtube/video.
-        QJsonObject multiSvcFields = ytmManifestServiceFields();
-        multiSvcFields.insert(u"services"_s, QJsonArray{u"youtube-music"_s, u"youtube"_s, u"qobuz"_s});
-        const QString extDir = pair.root.filePath(u"manifests"_s);
-        QVERIFY(writeManifest(extDir, u"org.muzaiten.ytm"_s, multiSvcFields));
+        nj::Json multiSvcFields = ytmManifestServiceFields();
+        multiSvcFields["services"] = nj::Json::array({"youtube-music", "youtube", "qobuz"});
+        const std::string extDir = pair.filePath("manifests");
+        NT_VERIFY(writeManifest(extDir, "org.muzaiten.ytm", multiSvcFields));
 
         const std::int64_t nowMs = 1796240275000LL;
         // (1) Ordinary playable group: public qobuz listing for 11-digit key must NOT prove youtube/youtube-music.
@@ -1476,7 +1509,7 @@ private slots:
         const std::string lstSharedYt = md::TypeId::mint("listing").format();
         const std::string recWrongSvc = md::TypeId::mint("recording").format();
 
-        QVERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
+        NT_VERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
             domain::AdmitCatalogue batch;
             batch.origin = pair.writerOrigin;
             for (const auto &r : {recOrdYtm, recOrdQob, recCol0, recCol1, recColQob,
@@ -1503,69 +1536,65 @@ private slots:
             batch.records.push_back({md::RecordKind::Evidence,
                 encodeCatalogueMetadata(md::TypeId::mint("evidence").format(), recOrdQob, pair.writerOrigin,
                     nowMs, "qobuz", "track", keyOrd, lstOrdQob, "title", "Unrelated Qobuz Track")});
-            return IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-unrel", std::move(batch), {}});
+            return IsolatedPair::submitSync(owner, domain::CoreCommand{"seed-unrel", std::move(batch), {}});
         }));
 
-        const QString dbFile = QString::fromStdString(pair.corePath->filePath());
-        runSql(dbFile, QStringLiteral(
+        const std::string dbFile = pair.corePath->filePath();
+        runSql(dbFile, fmtSql(
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','recording','%2');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','listing','%3');"
             "INSERT INTO ops_observation_identity_v29 VALUES('org.muzaiten.ytm','conn-1','ytm','recording','%4',0,'recording','%5');"
             "INSERT INTO ops_observation_identity_v29 VALUES('org.muzaiten.ytm','conn-1','ytm','recording','%4',1,'recording','%6');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%7','recording','%8');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%7','listing','%9');"
-            "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','conn-1','qobuz','track','%7','recording','%10');")
-            .arg(QString::fromStdString(keyOrd), QString::fromStdString(recOrdYtm), QString::fromStdString(lstOrdYtm))
-            .arg(QString::fromStdString(keyCol), QString::fromStdString(recCol0), QString::fromStdString(recCol1))
-            .arg(QString::fromStdString(keyShared), QString::fromStdString(recSharedYtm), QString::fromStdString(lstSharedYtm))
-            .arg(QString::fromStdString(recWrongSvc)));
+            "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','conn-1','qobuz','track','%7','recording','%10');", {keyOrd, recOrdYtm, lstOrdYtm, keyCol, recCol0, recCol1, keyShared, recSharedYtm, lstSharedYtm, recWrongSvc}));
 
-        const auto dry = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s, u"--extensions-path"_s, extDir});
-        QVERIFY2(dry.exitCode == 0, dry.diag().constData());
-        const auto counts = dry.json.value(u"counts"_s).toObject();
-        QCOMPARE(counts.value(u"recordings_preserved"_s).toInt(), 1); // keyShared only
-        QCOMPARE(counts.value(u"unproved_account_rows"_s).toInt(), 3); // keyOrd rec+lst, keyCol winner
-        QCOMPARE(counts.value(u"mahaf_account_listings_linked"_s).toInt(), 0);
-        QCOMPARE(counts.value(u"skipped_unmapped"_s).toInt(), 1); // recWrongSvc (service_mismatch)
+        const auto dry = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations", "--extensions-path", extDir});
+        NT_VERIFY2(dry.exitCode == 0, dry.diag().c_str());
+        const auto counts = nj::getObjectOrEmpty(dry.json, "counts");
+        NT_COMPARE(nj::getInt(counts, "recordings_preserved"), 1); // keyShared only
+        NT_COMPARE(nj::getInt(counts, "unproved_account_rows"), 3); // keyOrd rec+lst, keyCol winner
+        NT_COMPARE(nj::getInt(counts, "mahaf_account_listings_linked"), 0);
+        NT_COMPARE(nj::getInt(counts, "skipped_unmapped"), 1); // recWrongSvc (service_mismatch)
 
-        const auto beforeSnap = snapshotCoreImmutableTables(dbFile, QString::fromStdString(pair.historyPath->filePath()));
-        QVERIFY2(beforeSnap.ok(), beforeSnap.error.c_str());
-        const auto apply = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s,
-             u"--apply"_s, u"--confirm-digest"_s, dry.json.value(u"plan_digest"_s).toString(), u"--extensions-path"_s, extDir});
-        QVERIFY2(apply.exitCode == 0, apply.diag().constData());
-        assertNoPreExistingRowMutated(beforeSnap, snapshotCoreImmutableTables(dbFile, QString::fromStdString(pair.historyPath->filePath())));
+        const auto beforeSnap = snapshotCoreImmutableTables(dbFile, pair.historyPath->filePath());
+        NT_VERIFY2(beforeSnap.ok(), beforeSnap.error.c_str());
+        const auto apply = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations",
+             "--apply", "--confirm-digest", nj::getString(dry.json, "plan_digest"), "--extensions-path", extDir});
+        NT_VERIFY2(apply.exitCode == 0, apply.diag().c_str());
+        assertNoPreExistingRowMutated(beforeSnap, snapshotCoreImmutableTables(dbFile, pair.historyPath->filePath()));
 
         // Neither keyOrd nor keyCol nor keyMahaf promoted to scope=0; only keyShared promoted.
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=0 AND opaque_key='12345678901'"), qint64(0));
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND opaque_key='12345678901'"), qint64(2));
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=0 AND opaque_key='23456789012'"), qint64(0));
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND opaque_key='23456789012'"), qint64(1));
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=0 AND opaque_key='34567890123'"), qint64(0));
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=0 AND opaque_key='45678901234'"), qint64(2));
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND service='qobuz' AND opaque_key='45678901234'"), qint64(1));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=0 AND opaque_key='12345678901'"), std::int64_t(0));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND opaque_key='12345678901'"), std::int64_t(2));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=0 AND opaque_key='23456789012'"), std::int64_t(0));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND opaque_key='23456789012'"), std::int64_t(1));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=0 AND opaque_key='34567890123'"), std::int64_t(0));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=0 AND opaque_key='45678901234'"), std::int64_t(2));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND service='qobuz' AND opaque_key='45678901234'"), std::int64_t(1));
 
         const auto store = domain::CoreStore::open(*pair.corePath);
-        QVERIFY(store);
+        NT_VERIFY(store);
         const auto canonOrd = store->canonical(domain::AliasRelation::SameAs, recOrdYtm);
-        QVERIFY(canonOrd && canonOrd->members.size() == 1);
+        NT_VERIFY(canonOrd && canonOrd->members.size() == 1);
         const auto canonMahaf = store->canonical(domain::AliasRelation::SameAs, lstMahafQob);
-        QVERIFY(canonMahaf && canonMahaf->members.size() == 1);
+        NT_VERIFY(canonMahaf && canonMahaf->members.size() == 1);
         const auto canonWrongSvc = store->canonical(domain::AliasRelation::SameAs, recWrongSvc);
-        QVERIFY(canonWrongSvc && canonWrongSvc->members.size() == 1);
+        NT_VERIFY(canonWrongSvc && canonWrongSvc->members.size() == 1);
         const auto canonShared = store->canonical(domain::AliasRelation::SameAs, recSharedYtm);
-        QVERIFY(canonShared && std::ranges::binary_search(canonShared->members, recSharedYt));
+        NT_VERIFY(canonShared && std::ranges::binary_search(canonShared->members, recSharedYt));
     }
 
     void overlappingGroupsRespectStandingNegativeSameAs()
     {
         IsolatedPair pair;
-        QVERIFY(pair.init(this));
+        NT_VERIFY(pair.init());
 
-        const QString extDir = pair.root.filePath(u"manifests"_s);
-        QVERIFY(writeManifest(extDir, u"org.muzaiten.ytm"_s, ytmManifestServiceFields()));
-        QVERIFY(writeManifest(extDir, u"example.unreg"_s, QJsonObject{}));
+        const std::string extDir = pair.filePath("manifests");
+        NT_VERIFY(writeManifest(extDir, "org.muzaiten.ytm", ytmManifestServiceFields()));
+        NT_VERIFY(writeManifest(extDir, "example.unreg", nj::Json::object()));
 
         const std::int64_t nowMs = 1796240290000LL;
 
@@ -1611,7 +1640,7 @@ private slots:
         const std::string recOk_pub = md::TypeId::mint("recording").format();
         const std::string lstOk_pub = md::TypeId::mint("listing").format();
 
-        QVERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
+        NT_VERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
             domain::AdmitCatalogue batch;
             batch.origin = pair.writerOrigin;
             for (const auto &r : {recA_old, recShared, recC_old, recV29_a, recV29_shared, recB_old,
@@ -1669,11 +1698,11 @@ private slots:
             addNeg(lstCol_a, lstL_pub, "disputed");
             addNeg(relOld1, relOld2, "rejected");
 
-            return IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-xgrp", std::move(batch), {}});
+            return IsolatedPair::submitSync(owner, domain::CoreCommand{"seed-xgrp", std::move(batch), {}});
         }));
 
-        const QString dbFile = QString::fromStdString(pair.corePath->filePath());
-        runSql(dbFile, QStringLiteral(
+        const std::string dbFile = pair.corePath->filePath();
+        runSql(dbFile, fmtSql(
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','recording','%2');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','listing','%3');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%4','recording','%5');"
@@ -1688,60 +1717,52 @@ private slots:
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','conn-1','ytm','album','%17','release','%18');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','conn-1','ytm','album','%19','release','%20');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%21','recording','%22');"
-            "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%21','listing','%23');")
-            .arg(QString::fromStdString(vidA), QString::fromStdString(recA_old), QString::fromStdString(lstA_old))
-            .arg(QString::fromStdString(vidC), QString::fromStdString(recC_old), QString::fromStdString(lstC_old))
-            .arg(QString::fromStdString(keyV29), QString::fromStdString(recV29_a), QString::fromStdString(recV29_shared))
-            .arg(QString::fromStdString(vidV29Bridge), QString::fromStdString(recB_old), QString::fromStdString(lstB_old))
-            .arg(QString::fromStdString(keyLstCol), QString::fromStdString(lstCol_a), QString::fromStdString(lstCol_bridge))
-            .arg(QString::fromStdString(vidLstBridge), QString::fromStdString(relKey1), QString::fromStdString(relOld1))
-            .arg(QString::fromStdString(relKey2), QString::fromStdString(relOld2))
-            .arg(QString::fromStdString(vidOk), QString::fromStdString(recOk_old), QString::fromStdString(lstOk_old)));
+            "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%21','listing','%23');", {vidA, recA_old, lstA_old, vidC, recC_old, lstC_old, keyV29, recV29_a, recV29_shared, vidV29Bridge, recB_old, lstB_old, keyLstCol, lstCol_a, lstCol_bridge, vidLstBridge, relKey1, relOld1, relKey2, relOld2, vidOk, recOk_old, lstOk_old}));
 
-        const auto dry = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s, u"--extensions-path"_s, extDir});
-        QVERIFY2(dry.exitCode == 0, dry.diag().constData());
-        const auto counts = dry.json.value(u"counts"_s).toObject();
-        QCOMPARE(counts.value(u"anomalies"_s).toInt(), 8); // 4 overlapping pairs = 8 skipped groups
-        QCOMPARE(counts.value(u"recordings_preserved"_s).toInt(), 1); // vidOk only
-        QCOMPARE(counts.value(u"releases_remapped"_s).toInt(), 0);
-        QCOMPARE(counts.value(u"collision_groups_resolved"_s).toInt(), 0);
+        const auto dry = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations", "--extensions-path", extDir});
+        NT_VERIFY2(dry.exitCode == 0, dry.diag().c_str());
+        const auto counts = nj::getObjectOrEmpty(dry.json, "counts");
+        NT_COMPARE(nj::getInt(counts, "anomalies"), 8); // 4 overlapping pairs = 8 skipped groups
+        NT_COMPARE(nj::getInt(counts, "recordings_preserved"), 1); // vidOk only
+        NT_COMPARE(nj::getInt(counts, "releases_remapped"), 0);
+        NT_COMPARE(nj::getInt(counts, "collision_groups_resolved"), 0);
 
-        const auto beforeSnap = snapshotCoreImmutableTables(dbFile, QString::fromStdString(pair.historyPath->filePath()));
-        QVERIFY2(beforeSnap.ok(), beforeSnap.error.c_str());
-        const auto apply = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s,
-             u"--apply"_s, u"--confirm-digest"_s, dry.json.value(u"plan_digest"_s).toString(), u"--extensions-path"_s, extDir});
-        QVERIFY2(apply.exitCode == 0, apply.diag().constData());
-        assertNoPreExistingRowMutated(beforeSnap, snapshotCoreImmutableTables(dbFile, QString::fromStdString(pair.historyPath->filePath())));
+        const auto beforeSnap = snapshotCoreImmutableTables(dbFile, pair.historyPath->filePath());
+        NT_VERIFY2(beforeSnap.ok(), beforeSnap.error.c_str());
+        const auto apply = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations",
+             "--apply", "--confirm-digest", nj::getString(dry.json, "plan_digest"), "--extensions-path", extDir});
+        NT_VERIFY2(apply.exitCode == 0, apply.diag().c_str());
+        assertNoPreExistingRowMutated(beforeSnap, snapshotCoreImmutableTables(dbFile, pair.historyPath->filePath()));
 
         // All 8 overlapping groups remain untouched; vidOk converted cleanly.
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND opaque_key IN ('XGrpA000001','XGrpC000002')"), qint64(4));
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND opaque_key='XGrpB000003'"), qint64(2));
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND opaque_key='unreg-xgrp-1'"), qint64(0));
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND opaque_key='XGrpL000004'"), qint64(1));
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND opaque_key='unreg-lst-xgrp'"), qint64(0));
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND opaque_key IN ('MPREb_xgrp0000001','MPREb_xgrp0000002')"), qint64(2));
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=0 AND opaque_key='XGrpOk00005'"), qint64(2));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND opaque_key IN ('XGrpA000001','XGrpC000002')"), std::int64_t(4));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND opaque_key='XGrpB000003'"), std::int64_t(2));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND opaque_key='unreg-xgrp-1'"), std::int64_t(0));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND opaque_key='XGrpL000004'"), std::int64_t(1));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND opaque_key='unreg-lst-xgrp'"), std::int64_t(0));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND opaque_key IN ('MPREb_xgrp0000001','MPREb_xgrp0000002')"), std::int64_t(2));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=0 AND opaque_key='XGrpOk00005'"), std::int64_t(2));
 
         const auto store = domain::CoreStore::open(*pair.corePath);
-        QVERIFY(store);
+        NT_VERIFY(store);
         const auto canonA = store->canonical(domain::AliasRelation::SameAs, recA_old);
-        QVERIFY(canonA && canonA->members.size() == 1);
+        NT_VERIFY(canonA && canonA->members.size() == 1);
         const auto canonB = store->canonical(domain::AliasRelation::SameAs, recB_old);
-        QVERIFY(canonB && canonB->members.size() == 1);
+        NT_VERIFY(canonB && canonB->members.size() == 1);
         const auto canonLst = store->canonical(domain::AliasRelation::SameAs, lstCol_bridge);
-        QVERIFY(canonLst && canonLst->members.size() == 1);
+        NT_VERIFY(canonLst && canonLst->members.size() == 1);
         const auto canonRel = store->canonical(domain::AliasRelation::SameAs, relOld1);
-        QVERIFY(canonRel && canonRel->members.size() == 1);
+        NT_VERIFY(canonRel && canonRel->members.size() == 1);
         const auto canonOk = store->canonical(domain::AliasRelation::SameAs, recOk_old);
-        QVERIFY(canonOk && std::ranges::binary_search(canonOk->members, recOk_pub));
+        NT_VERIFY(canonOk && std::ranges::binary_search(canonOk->members, recOk_pub));
     }
 
     void immutabilitySnapshotCoversAnonymousRecordsHistoryAndQueryErrors()
     {
         IsolatedPair pair;
-        QVERIFY(pair.init(this));
+        NT_VERIFY(pair.init());
 
         const std::int64_t nowMs = 1796240310000LL;
         const std::string recA = md::TypeId::mint("recording").format();
@@ -1762,7 +1783,7 @@ private slots:
             return md::encodeRecord(m);
         };
 
-        QVERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
+        NT_VERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
             domain::AdmitCatalogue batch;
             batch.origin = pair.writerOrigin;
             batch.records.push_back({md::RecordKind::Recording, encodeAnchor(recA)});
@@ -1772,12 +1793,12 @@ private slots:
             // Two distinct anonymous ext records (both have identity.public_id IS NULL).
             batch.records.push_back({md::RecordKind::Ext, encodeAnonExt(recA, "anon-first")});
             batch.records.push_back({md::RecordKind::Ext, encodeAnonExt(recB, "anon-second")});
-            if (!IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-immut", std::move(batch), {}}))
+            if (!IsolatedPair::submitSync(owner, domain::CoreCommand{"seed-immut", std::move(batch), {}}))
                 return false;
 
             // History listen (also creates non-listen history_lineage record in history_record).
-            if (!IsolatedPair::submitListenSync(owner, this, domain::ListenCommand{
-                    md::TypeId::mint("listen").format(), recA, encodeEventTimeMs(nowMs), {}}))
+            if (!IsolatedPair::submitListenSync(owner, domain::ListenCommand{
+                    md::TypeId::mint("listen").format(), recA, encodeEventTimeMs(nowMs), {}, {}}))
                 return false;
 
             // Playlist occurrence with both recording_rid and bound_to_rid populated.
@@ -1791,88 +1812,86 @@ private slots:
             md::setMember(disp, "title", md::stringValue("Song"));
             md::setMember(occ, "display", std::move(disp));
             pl.occurrences.push_back(domain::PlaylistOccurrenceInput{md::encodeRecord(occ)});
-            return IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-immut-pl", domain::PlaylistCommand{pl}, {}});
+            return IsolatedPair::submitSync(owner, domain::CoreCommand{"seed-immut-pl", domain::PlaylistCommand{pl}, {}});
         }));
 
-        const QString coreDb = QString::fromStdString(pair.corePath->filePath());
-        const QString histDb = QString::fromStdString(pair.historyPath->filePath());
+        const std::string coreDb = pair.corePath->filePath();
+        const std::string histDb = pair.historyPath->filePath();
 
         // Confirm 2 anonymous records exist with NULL public_id and History has non-listen history_record rows.
-        QCOMPARE(queryInt(coreDb, "SELECT count(*) FROM ext x JOIN identity i ON i.rid=x.rid WHERE i.public_id IS NULL"), qint64(2));
-        QVERIFY(queryInt(histDb, "SELECT count(*) FROM history_record WHERE kind<>'listen'") >= 1);
+        NT_COMPARE(queryInt(coreDb, "SELECT count(*) FROM ext x JOIN identity i ON i.rid=x.rid WHERE i.public_id IS NULL"), std::int64_t(2));
+        NT_VERIFY(queryInt(histDb, "SELECT count(*) FROM history_record WHERE kind<>'listen'") >= 1);
 
         const auto baseline = snapshotCoreImmutableTables(coreDb, histDb);
-        QVERIFY2(baseline.ok(), baseline.error.c_str());
+        NT_VERIFY2(baseline.ok(), baseline.error.c_str());
 
         // 1. Query error or missing DB MUST fail loudly instead of silently skipping.
         {
             RawTableSnapshot badSql;
             dumpImmutableQuery(badSql, coreDb, "bad.query", "SELECT nonexistent_col FROM nonexistent_table", 1);
-            QVERIFY(!badSql.ok());
-            const auto badPath = snapshotCoreImmutableTables(pair.root.filePath(u"does-not-exist.sqlite"_s), histDb);
-            QVERIFY(!badPath.ok());
+            NT_VERIFY(!badSql.ok());
+            const auto badPath = snapshotCoreImmutableTables(pair.filePath("does-not-exist.sqlite"), histDb);
+            NT_VERIFY(!badPath.ok());
         }
 
         // 2. Mutating the SECOND anonymous ext record body MUST be caught (distinct rid keys, no NULL collapse).
         {
-            const QString copyCore = pair.root.filePath(u"core-mut-anon.sqlite"_s);
-            runSql(coreDb, u"PRAGMA wal_checkpoint(TRUNCATE);"_s);
-            QVERIFY(QFile::copy(coreDb, copyCore));
-            runSql(copyCore, u"UPDATE record SET body=X'A0' WHERE rid=(SELECT max(x.rid) FROM ext x JOIN identity i ON i.rid=x.rid WHERE i.public_id IS NULL);"_s);
+            const std::string copyCore = pair.filePath("core-mut-anon.sqlite");
+            runSql(coreDb, "PRAGMA wal_checkpoint(TRUNCATE);");
+            NT_VERIFY(nt::copyFile(coreDb, copyCore));
+            runSql(copyCore, "UPDATE record SET body=X'A0' WHERE rid=(SELECT max(x.rid) FROM ext x JOIN identity i ON i.rid=x.rid WHERE i.public_id IS NULL);");
             const auto after = snapshotCoreImmutableTables(copyCore, histDb);
-            QVERIFY2(after.ok(), after.error.c_str());
+            NT_VERIFY2(after.ok(), after.error.c_str());
             const auto diff = findPreExistingRowMutation(baseline, after);
-            QVERIFY2(diff.has_value(), "Expected mutation on second anonymous ext record to be caught");
-            QVERIFY(diff->find("core.record:") != std::string::npos);
+            NT_VERIFY2(diff.has_value(), "Expected mutation on second anonymous ext record to be caught");
+            NT_VERIFY(diff->find("core.record:") != std::string::npos);
         }
 
         // 3. Mutating a non-listen history_record body (history_lineage) MUST be caught.
         {
-            const QString copyHist = pair.root.filePath(u"hist-mut-lineage.sqlite"_s);
-            runSql(histDb, u"PRAGMA wal_checkpoint(TRUNCATE);"_s);
-            QVERIFY(QFile::copy(histDb, copyHist));
-            runSql(copyHist, u"UPDATE history_record SET body=X'A0' WHERE kind<>'listen';"_s);
+            const std::string copyHist = pair.filePath("hist-mut-lineage.sqlite");
+            runSql(histDb, "PRAGMA wal_checkpoint(TRUNCATE);");
+            NT_VERIFY(nt::copyFile(histDb, copyHist));
+            runSql(copyHist, "UPDATE history_record SET body=X'A0' WHERE kind<>'listen';");
             const auto after = snapshotCoreImmutableTables(coreDb, copyHist);
-            QVERIFY2(after.ok(), after.error.c_str());
+            NT_VERIFY2(after.ok(), after.error.c_str());
             const auto diff = findPreExistingRowMutation(baseline, after);
-            QVERIFY2(diff.has_value(), "Expected mutation on non-listen history_record to be caught");
-            QVERIFY(diff->find("history.record:") != std::string::npos);
+            NT_VERIFY2(diff.has_value(), "Expected mutation on non-listen history_record to be caught");
+            NT_VERIFY(diff->find("history.record:") != std::string::npos);
         }
 
         // 4. Mutating occurrence.bound_to_rid or occurrence.recording_rid MUST be caught.
         {
-            const QString copyCore = pair.root.filePath(u"core-mut-bound.sqlite"_s);
-            QVERIFY(QFile::copy(coreDb, copyCore));
-            runSql(copyCore, QStringLiteral(
-                "UPDATE occurrence SET bound_to_rid=(SELECT rid FROM identity WHERE public_id='%1');")
-                .arg(QString::fromStdString(lstB)));
+            const std::string copyCore = pair.filePath("core-mut-bound.sqlite");
+            NT_VERIFY(nt::copyFile(coreDb, copyCore));
+            runSql(copyCore, fmtSql(
+                "UPDATE occurrence SET bound_to_rid=(SELECT rid FROM identity WHERE public_id='%1');", {lstB}));
             const auto after = snapshotCoreImmutableTables(copyCore, histDb);
-            QVERIFY2(after.ok(), after.error.c_str());
+            NT_VERIFY2(after.ok(), after.error.c_str());
             const auto diff = findPreExistingRowMutation(baseline, after);
-            QVERIFY2(diff.has_value(), "Expected mutation on occurrence.bound_to_rid to be caught");
-            QVERIFY(diff->find("core.occurrence:") != std::string::npos);
+            NT_VERIFY2(diff.has_value(), "Expected mutation on occurrence.bound_to_rid to be caught");
+            NT_VERIFY(diff->find("core.occurrence:") != std::string::npos);
         }
         {
-            const QString copyCore = pair.root.filePath(u"core-mut-rec.sqlite"_s);
-            QVERIFY(QFile::copy(coreDb, copyCore));
-            runSql(copyCore, QStringLiteral(
-                "UPDATE occurrence SET recording_rid=(SELECT rid FROM identity WHERE public_id='%1');")
-                .arg(QString::fromStdString(recB)));
+            const std::string copyCore = pair.filePath("core-mut-rec.sqlite");
+            NT_VERIFY(nt::copyFile(coreDb, copyCore));
+            runSql(copyCore, fmtSql(
+                "UPDATE occurrence SET recording_rid=(SELECT rid FROM identity WHERE public_id='%1');", {recB}));
             const auto after = snapshotCoreImmutableTables(copyCore, histDb);
-            QVERIFY2(after.ok(), after.error.c_str());
+            NT_VERIFY2(after.ok(), after.error.c_str());
             const auto diff = findPreExistingRowMutation(baseline, after);
-            QVERIFY2(diff.has_value(), "Expected mutation on occurrence.recording_rid to be caught");
-            QVERIFY(diff->find("core.occurrence:") != std::string::npos);
+            NT_VERIFY2(diff.has_value(), "Expected mutation on occurrence.recording_rid to be caught");
+            NT_VERIFY(diff->find("core.occurrence:") != std::string::npos);
         }
     }
 
     void pairConflictsPreserveLegacyAndClearLiveConflicts()
     {
         IsolatedPair pair;
-        QVERIFY(pair.init(this));
+        NT_VERIFY(pair.init());
 
-        const QString extDir = pair.root.filePath(u"manifests"_s);
-        QVERIFY(writeManifest(extDir, u"org.muzaiten.ytm"_s, ytmManifestServiceFields()));
+        const std::string extDir = pair.filePath("manifests");
+        NT_VERIFY(writeManifest(extDir, "org.muzaiten.ytm", ytmManifestServiceFields()));
 
         const std::int64_t nowMs = 1796240300000LL;
         // (a) Annotated legacy media + annotated connection-scoped recording + public proof.
@@ -1893,7 +1912,7 @@ private slots:
         const std::string rec2_pub = md::TypeId::mint("recording").format();
         const std::string lst2_pub = md::TypeId::mint("listing").format();
 
-        QVERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
+        NT_VERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
             domain::AdmitCatalogue batch;
             batch.origin = pair.writerOrigin;
             for (const auto &r : {rec1_media, rec1_conn, rec1_pub, rec2_media, rec2_ext, rec2_pub})
@@ -1906,28 +1925,28 @@ private slots:
             batch.records.push_back({md::RecordKind::Listing, encodeListing(lst2_pub, "youtube-music", key2, "public")});
             batch.records.push_back({md::RecordKind::Link, encodeLink(md::TypeId::mint("link").format(), pair.writerOrigin, nowMs, lst1_pub, "listing-of", rec1_pub, "accepted")});
             batch.records.push_back({md::RecordKind::Link, encodeLink(md::TypeId::mint("link").format(), pair.writerOrigin, nowMs, lst2_pub, "listing-of", rec2_pub, "accepted")});
-            if (!IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-pc", std::move(batch), {}}))
+            if (!IsolatedPair::submitSync(owner, domain::CoreCommand{"seed-pc", std::move(batch), {}}))
                 return false;
-            if (!IsolatedPair::submitSync(owner, this, domain::CoreCommand{md::TypeId::mint("edit").format(),
+            if (!IsolatedPair::submitSync(owner, domain::CoreCommand{md::TypeId::mint("edit").format(),
                     domain::EditAnnotation{pair.listenerId, rec1_media, nowMs, domain::RatingEdit{100U}}, {}}))
                 return false;
-            if (!IsolatedPair::submitSync(owner, this, domain::CoreCommand{md::TypeId::mint("edit").format(),
+            if (!IsolatedPair::submitSync(owner, domain::CoreCommand{md::TypeId::mint("edit").format(),
                     domain::EditAnnotation{pair.listenerId, rec1_conn, nowMs + 1, domain::RatingEdit{60U}}, {}}))
                 return false;
-            if (!IsolatedPair::submitListenSync(owner, this, domain::ListenCommand{
-                    md::TypeId::mint("listen").format(), rec1_conn, encodeEventTimeMs(nowMs + 2), {}}))
+            if (!IsolatedPair::submitListenSync(owner, domain::ListenCommand{
+                    md::TypeId::mint("listen").format(), rec1_conn, encodeEventTimeMs(nowMs + 2), {}, {}}))
                 return false;
-            if (!IsolatedPair::submitSync(owner, this, domain::CoreCommand{md::TypeId::mint("edit").format(),
+            if (!IsolatedPair::submitSync(owner, domain::CoreCommand{md::TypeId::mint("edit").format(),
                     domain::EditAnnotation{pair.listenerId, rec2_media, nowMs + 3, domain::PreferenceEdit{domain::Preference::Like}}, {}}))
                 return false;
-            if (!IsolatedPair::submitSync(owner, this, domain::CoreCommand{md::TypeId::mint("edit").format(),
+            if (!IsolatedPair::submitSync(owner, domain::CoreCommand{md::TypeId::mint("edit").format(),
                     domain::EditAnnotation{pair.listenerId, rec2_ext, nowMs + 4, domain::RatingEdit{80U}}, {}}))
                 return false;
             return true;
         }));
 
-        const QString dbFile = QString::fromStdString(pair.corePath->filePath());
-        runSql(dbFile, QStringLiteral(
+        const std::string dbFile = pair.corePath->filePath();
+        runSql(dbFile, fmtSql(
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','recording','%2');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','listing','%3');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','conn-a','youtube','video','%1','recording','%4');"
@@ -1939,11 +1958,7 @@ private slots:
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','@extension','youtube','video','%8','recording','%11');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','@extension','youtube-music','video','%8','listing','%12');"
             "INSERT INTO ops_observation_identity VALUES(0,'','','youtube','video','%8','recording','%13');"
-            "INSERT INTO ops_observation_identity VALUES(0,'','','youtube-music','video','%8','listing','%14');")
-            .arg(QString::fromStdString(key1), QString::fromStdString(rec1_media), QString::fromStdString(lst1_media))
-            .arg(QString::fromStdString(rec1_conn), QString::fromStdString(lst1_conn), QString::fromStdString(rec1_pub), QString::fromStdString(lst1_pub))
-            .arg(QString::fromStdString(key2), QString::fromStdString(rec2_media), QString::fromStdString(lst2_media))
-            .arg(QString::fromStdString(rec2_ext), QString::fromStdString(lst2_ext), QString::fromStdString(rec2_pub), QString::fromStdString(lst2_pub)));
+            "INSERT INTO ops_observation_identity VALUES(0,'','','youtube-music','video','%8','listing','%14');", {key1, rec1_media, lst1_media, rec1_conn, lst1_conn, rec1_pub, lst1_pub, key2, rec2_media, lst2_media, rec2_ext, lst2_ext, rec2_pub, lst2_pub}));
 
         // Build routing table and confirm live ObservationLookup reports pairConflict BEFORE conversion.
         ExtensionRouteEntry entry;
@@ -1968,81 +1983,81 @@ private slots:
 
         {
             const auto store = domain::CoreStore::open(*pair.corePath);
-            QVERIFY2(store.has_value(), store ? "" : store.error().detail.c_str());
+            NT_VERIFY2(store.has_value(), store ? "" : store.error().detail.c_str());
             const auto before1 = resolveExtensionObservation(*store, *routing,
                 MediaRef{"org.muzaiten.ytm", key1}, "conn-a");
-            QVERIFY(before1.found());
-            QVERIFY(before1.pairConflict);
-            QCOMPARE(before1.recordingId, rec1_media);
+            NT_VERIFY(before1.found());
+            NT_VERIFY(before1.pairConflict);
+            NT_COMPARE(before1.recordingId, rec1_media);
         }
 
-        const auto dry = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s, u"--extensions-path"_s, extDir});
-        QVERIFY2(dry.exitCode == 0, dry.diag().constData());
-        QCOMPARE(dry.json.value(u"counts"_s).toObject().value(u"observation_pair_conflict"_s).toInt(), 2);
-        QCOMPARE(dry.json.value(u"pair_conflicts"_s).toArray().size(), 2);
+        const auto dry = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations", "--extensions-path", extDir});
+        NT_VERIFY2(dry.exitCode == 0, dry.diag().c_str());
+        NT_COMPARE(nj::getInt(nj::getObjectOrEmpty(dry.json, "counts"), "observation_pair_conflict"), 2);
+        NT_COMPARE(static_cast<int>(nj::getArrayOrEmpty(dry.json, "pair_conflicts").size()), 2);
 
-        const auto apply = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s,
-             u"--apply"_s, u"--confirm-digest"_s, dry.json.value(u"plan_digest"_s).toString(), u"--extensions-path"_s, extDir});
-        QVERIFY2(apply.exitCode == 0, apply.stderrBytes.constData());
+        const auto apply = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations",
+             "--apply", "--confirm-digest", nj::getString(dry.json, "plan_digest"), "--extensions-path", extDir});
+        NT_VERIFY2(apply.exitCode == 0, apply.stderrBytes.c_str());
 
         // Verify annotated legacy media recording won kept coordinate, ratings/listens survived, and 0 live conflicts remain.
         const auto store = domain::CoreStore::open(*pair.corePath);
-        QVERIFY(store);
+        NT_VERIFY(store);
         const auto coord1 = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::publicCoordinate(
             {"youtube", "video", key1}, md::RecordKind::Recording));
-        QVERIFY(coord1 && *coord1 == std::optional<std::string>(rec1_media));
+        NT_VERIFY(coord1 && *coord1 == std::optional<std::string>(rec1_media));
         const auto coord2 = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::publicCoordinate(
             {"youtube", "video", key2}, md::RecordKind::Recording));
-        QVERIFY(coord2 && *coord2 == std::optional<std::string>(rec2_media));
+        NT_VERIFY(coord2 && *coord2 == std::optional<std::string>(rec2_media));
 
         const auto after1 = resolveExtensionObservation(*store, *routing,
             MediaRef{"org.muzaiten.ytm", key1}, {});
-        QVERIFY(after1.found());
-        QCOMPARE(after1.scope, std::optional<ExtensionCatalogue::ObservationScope>(ExtensionCatalogue::ObservationScope::Public));
+        NT_VERIFY(after1.found());
+        NT_COMPARE(after1.scope, std::optional<ExtensionCatalogue::ObservationScope>(ExtensionCatalogue::ObservationScope::Public));
         // The active coordinate names the chosen survivor. Listing reads
         // return the canonical representative of its accepted aliases.
         const auto group1 = store->canonical(domain::AliasRelation::SameAs, rec1_media);
-        QVERIFY(group1);
-        QCOMPARE(after1.recordingId, group1->canonical);
-        QCOMPARE(after1.pairConflict, false);
+        NT_VERIFY(group1);
+        NT_COMPARE(after1.recordingId, group1->canonical);
+        NT_COMPARE(after1.pairConflict, false);
 
         const auto after2 = resolveExtensionObservation(*store, *routing,
             MediaRef{"org.muzaiten.ytm", key2}, {});
-        QVERIFY(after2.found());
-        QCOMPARE(after2.scope, std::optional<ExtensionCatalogue::ObservationScope>(ExtensionCatalogue::ObservationScope::Public));
+        NT_VERIFY(after2.found());
+        NT_COMPARE(after2.scope, std::optional<ExtensionCatalogue::ObservationScope>(ExtensionCatalogue::ObservationScope::Public));
         const auto group2 = store->canonical(domain::AliasRelation::SameAs, rec2_media);
-        QVERIFY(group2);
-        QCOMPARE(after2.recordingId, group2->canonical);
-        QCOMPARE(after2.pairConflict, false);
+        NT_VERIFY(group2);
+        NT_COMPARE(after2.recordingId, group2->canonical);
+        NT_COMPARE(after2.pairConflict, false);
 
         // Both concurrent ratings/preferences and history_listen survive via same-as.
         const auto listened1 = store->hasPairedHistoryListen(rec1_media);
-        QVERIFY(listened1 && *listened1);
+        NT_VERIFY(listened1 && *listened1);
         const auto pv2 = store->personalViews(pair.listenerId, std::array{rec2_media});
-        QVERIFY(pv2 && pv2->size() == 1);
-        QCOMPARE(pv2->front().active.score, std::optional<unsigned>(80U));
-        QCOMPARE(pv2->front().preference.value, std::optional<domain::Preference>(domain::Preference::Like));
+        NT_VERIFY(pv2 && pv2->size() == 1);
+        NT_COMPARE(pv2->front().active.score, std::optional<unsigned>(80U));
+        NT_COMPARE(pv2->front().preference.value, std::optional<domain::Preference>(domain::Preference::Like));
     }
 
     void extensionOwnerAndAbsentManifestControls()
     {
         IsolatedPair pair;
-        QVERIFY(pair.init(this));
+        NT_VERIFY(pair.init());
 
-        const QString fullDir = pair.root.filePath(u"manifests-full"_s);
-        QVERIFY(writeManifest(fullDir, u"org.muzaiten.ytm"_s, ytmManifestServiceFields()));
-        QVERIFY(writeManifest(fullDir, u"example.unreg"_s, QJsonObject{
-            {u"services"_s, QJsonArray{u"example-unreg"_s}},
-            {u"service_items"_s, QJsonObject{
-                {u"recording"_s, QJsonObject{{u"service"_s, u"example-unreg"_s}, {u"item"_s, u"track"_s}, {u"playable"_s, true}}},
+        const std::string fullDir = pair.filePath("manifests-full");
+        NT_VERIFY(writeManifest(fullDir, "org.muzaiten.ytm", ytmManifestServiceFields()));
+        NT_VERIFY(writeManifest(fullDir, "example.unreg", nj::Json{
+            {"services", nj::Json::array({"example-unreg"})},
+            {"service_items", nj::Json{
+                {"recording", nj::Json{{"service", "example-unreg"}, {"item", "track"}, {"playable", true}}},
             }},
         }));
 
-        const QString noSvcDir = pair.root.filePath(u"manifests-nosvc"_s);
-        QVERIFY(writeManifest(noSvcDir, u"org.muzaiten.ytm"_s, QJsonObject{}));
-        QVERIFY(writeManifest(noSvcDir, u"example.unreg"_s, QJsonObject{}));
+        const std::string noSvcDir = pair.filePath("manifests-nosvc");
+        NT_VERIFY(writeManifest(noSvcDir, "org.muzaiten.ytm", nj::Json::object()));
+        NT_VERIFY(writeManifest(noSvcDir, "example.unreg", nj::Json::object()));
 
         const std::int64_t nowMs = 1796240400000LL;
         const std::string keyPub = "ExtOwn00001";
@@ -2053,7 +2068,7 @@ private slots:
         const std::string recUnreg = md::TypeId::mint("recording").format();
         const std::string lstUnreg = md::TypeId::mint("listing").format();
 
-        QVERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
+        NT_VERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
             domain::AdmitCatalogue batch;
             batch.origin = pair.writerOrigin;
             for (const auto &r : {recExt, recPub, recUnreg})
@@ -2062,38 +2077,36 @@ private slots:
             batch.records.push_back({md::RecordKind::Listing, encodeListing(lstPub, "youtube-music", keyPub, "public")});
             batch.records.push_back({md::RecordKind::Listing, encodeListing(lstUnreg, "example-unreg", "unreg-1", "account", "example.unreg/@extension/track/recording")});
             batch.records.push_back({md::RecordKind::Link, encodeLink(md::TypeId::mint("link").format(), pair.writerOrigin, nowMs, lstPub, "listing-of", recPub, "accepted")});
-            return IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-extown", std::move(batch), {}});
+            return IsolatedPair::submitSync(owner, domain::CoreCommand{"seed-extown", std::move(batch), {}});
         }));
 
-        const QString dbFile = QString::fromStdString(pair.corePath->filePath());
-        runSql(dbFile, QStringLiteral(
+        const std::string dbFile = pair.corePath->filePath();
+        runSql(dbFile, fmtSql(
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','@extension','youtube','video','%1','recording','%2');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','@extension','youtube-music','video','%1','listing','%3');"
             "INSERT INTO ops_observation_identity VALUES(1,'example.unreg','@extension','example-unreg','track','unreg-1','recording','%4');"
-            "INSERT INTO ops_observation_identity VALUES(1,'example.unreg','@extension','example-unreg','track','unreg-1','listing','%5');")
-            .arg(QString::fromStdString(keyPub), QString::fromStdString(recExt), QString::fromStdString(lstExt))
-            .arg(QString::fromStdString(recUnreg), QString::fromStdString(lstUnreg)));
+            "INSERT INTO ops_observation_identity VALUES(1,'example.unreg','@extension','example-unreg','track','unreg-1','listing','%5');", {keyPub, recExt, lstExt, recUnreg, lstUnreg}));
 
         // Manifest omitting services skips cleanly with 0 planned actions and 0 mutations.
-        const auto dryNoSvc = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s, u"--extensions-path"_s, noSvcDir});
-        QVERIFY2(dryNoSvc.exitCode == 0, dryNoSvc.diag().constData());
-        QCOMPARE(dryNoSvc.json.value(u"planned_actions"_s).toInt(), 0);
-        QCOMPARE(dryNoSvc.json.value(u"counts"_s).toObject().value(u"skipped_unmapped"_s).toInt(), 4);
+        const auto dryNoSvc = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations", "--extensions-path", noSvcDir});
+        NT_VERIFY2(dryNoSvc.exitCode == 0, dryNoSvc.diag().c_str());
+        NT_COMPARE(nj::getInt(dryNoSvc.json, "planned_actions"), 0);
+        NT_COMPARE(nj::getInt(nj::getObjectOrEmpty(dryNoSvc.json, "counts"), "skipped_unmapped"), 4);
 
         // Full manifest promotes proved @extension on registered service and leaves unregistered @extension untouched.
-        const auto dryFull = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s, u"--extensions-path"_s, fullDir});
-        QVERIFY2(dryFull.exitCode == 0, dryFull.stderrBytes.constData());
-        QCOMPARE(dryFull.json.value(u"counts"_s).toObject().value(u"extension_owner_rows_promoted"_s).toInt(), 2);
-        QCOMPARE(dryFull.json.value(u"counts"_s).toObject().value(u"skipped_unmapped"_s).toInt(), 2);
+        const auto dryFull = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations", "--extensions-path", fullDir});
+        NT_VERIFY2(dryFull.exitCode == 0, dryFull.stderrBytes.c_str());
+        NT_COMPARE(nj::getInt(nj::getObjectOrEmpty(dryFull.json, "counts"), "extension_owner_rows_promoted"), 2);
+        NT_COMPARE(nj::getInt(nj::getObjectOrEmpty(dryFull.json, "counts"), "skipped_unmapped"), 2);
 
-        const auto applyFull = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s,
-             u"--apply"_s, u"--confirm-digest"_s, dryFull.json.value(u"plan_digest"_s).toString(), u"--extensions-path"_s, fullDir});
-        QVERIFY2(applyFull.exitCode == 0, applyFull.stderrBytes.constData());
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND extension='org.muzaiten.ytm' AND account='@extension'"), qint64(0));
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND extension='example.unreg' AND account='@extension'"), qint64(2));
+        const auto applyFull = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations",
+             "--apply", "--confirm-digest", nj::getString(dryFull.json, "plan_digest"), "--extensions-path", fullDir});
+        NT_VERIFY2(applyFull.exitCode == 0, applyFull.stderrBytes.c_str());
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND extension='org.muzaiten.ytm' AND account='@extension'"), std::int64_t(0));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND extension='example.unreg' AND account='@extension'"), std::int64_t(2));
     }
 
     // Covers dry-run byte identity, Busy lease refusal, StaleRevision digest mismatch, pre-v30
@@ -2105,10 +2118,10 @@ private slots:
         // Part 1: Dry-run byte identity, Busy, StaleRevision, standing rejected same-as anomaly, idempotency.
         {
             IsolatedPair pair;
-            QVERIFY(pair.init(this));
+            NT_VERIFY(pair.init());
 
-            const QString extDir = pair.root.filePath(u"manifests"_s);
-            QVERIFY(writeManifest(extDir, u"org.muzaiten.ytm"_s, ytmManifestServiceFields()));
+            const std::string extDir = pair.filePath("manifests");
+            NT_VERIFY(writeManifest(extDir, "org.muzaiten.ytm", ytmManifestServiceFields()));
 
             const std::int64_t nowMs = 1796240500000LL;
             const std::string keyOk = "SafeOk00001";
@@ -2123,7 +2136,7 @@ private slots:
             const std::string recRejPub = md::TypeId::mint("recording").format();
             const std::string lstRejPub = md::TypeId::mint("listing").format();
 
-            QVERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
+            NT_VERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
                 domain::AdmitCatalogue batch;
                 batch.origin = pair.writerOrigin;
                 for (const auto &r : {recOkOld, recOkPub, recRejOld, recRejPub})
@@ -2138,118 +2151,115 @@ private slots:
                 const std::string lo = std::min(recRejOld, recRejPub);
                 const std::string hi = std::max(recRejOld, recRejPub);
                 batch.records.push_back({md::RecordKind::Link, encodeLink(md::TypeId::mint("link").format(), pair.writerOrigin, nowMs, lo, "same-as", hi, "rejected")});
-                return IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-safe", std::move(batch), {}});
+                return IsolatedPair::submitSync(owner, domain::CoreCommand{"seed-safe", std::move(batch), {}});
             }));
 
-            const QString dbFile = QString::fromStdString(pair.corePath->filePath());
-            runSql(dbFile, QStringLiteral(
+            const std::string dbFile = pair.corePath->filePath();
+            runSql(dbFile, fmtSql(
                 "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','recording','%2');"
                 "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','listing','%3');"
                 "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%4','recording','%5');"
                 "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%4','listing','%6');"
-                "PRAGMA wal_checkpoint(TRUNCATE);")
-                .arg(QString::fromStdString(keyOk), QString::fromStdString(recOkOld), QString::fromStdString(lstOkOld))
-                .arg(QString::fromStdString(keyRej), QString::fromStdString(recRejOld), QString::fromStdString(lstRejOld)));
+                "PRAGMA wal_checkpoint(TRUNCATE);", {keyOk, recOkOld, lstOkOld, keyRej, recRejOld, lstRejOld}));
 
-            const QString lockPath = QFileInfo(dbFile).dir().absoluteFilePath(
-                QStringLiteral("../%1.lock").arg(QString::fromStdString(pair.generation.text())));
-            QFile::remove(lockPath);
+            const std::string lockPath = (fs::path(dbFile).parent_path() / fmtSql("../%1.lock", {pair.generation.text()})).lexically_normal().string();
+            fs::remove(lockPath);
 
             // Capture hashes of Core/History/WAL/SHM before dry-run.
-            const QString histFile = QString::fromStdString(pair.historyPath->filePath());
-            const QStringList storeFiles{dbFile, dbFile + u"-wal"_s, dbFile + u"-shm"_s,
-                                         histFile, histFile + u"-wal"_s, histFile + u"-shm"_s};
-            QMap<QString, QByteArray> hashesBefore;
-            for (const auto &p : storeFiles) hashesBefore.insert(p, sha256File(p));
+            const std::string histFile = pair.historyPath->filePath();
+            const std::vector<std::string> storeFiles{dbFile, dbFile + "-wal", dbFile + "-shm",
+                                         histFile, histFile + "-wal", histFile + "-shm"};
+            std::map<std::string, std::string> hashesBefore;
+            for (const auto &p : storeFiles) hashesBefore[p] = sha256File(p);
 
-            const auto dry = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-                {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s, u"--extensions-path"_s, extDir});
-            QVERIFY2(dry.exitCode == 0, dry.diag().constData());
-            QVERIFY(!QFileInfo::exists(lockPath));
-            for (const auto &p : storeFiles) QCOMPARE(sha256File(p), hashesBefore.value(p));
+            const auto dry = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+                {"--json", "identity", "convert-extension-observations", "--extensions-path", extDir});
+            NT_VERIFY2(dry.exitCode == 0, dry.diag().c_str());
+            NT_VERIFY(!nt::fileExists(lockPath));
+            for (const auto &p : storeFiles) NT_COMPARE(sha256File(p), hashesBefore.at(p));
 
             // Confirm standing rejected same-as reported as anomaly while keyOk is planned.
-            QCOMPARE(dry.json.value(u"counts"_s).toObject().value(u"anomalies"_s).toInt(), 1);
-            QCOMPARE(dry.json.value(u"anomalies"_s).toArray().first().toObject().value(u"code"_s).toString(),
-                u"standing_negative_same_as"_s);
-            QCOMPARE(dry.json.value(u"counts"_s).toObject().value(u"recordings_preserved"_s).toInt(), 1);
-            const QString digest = dry.json.value(u"plan_digest"_s).toString();
-            QVERIFY(domain::isValidConversionDigest(digest.toStdString()));
+            NT_COMPARE(nj::getInt(nj::getObjectOrEmpty(dry.json, "counts"), "anomalies"), 1);
+            NT_COMPARE(nj::getString(nj::getArrayOrEmpty(dry.json, "anomalies").at(0), "code"),
+                "standing_negative_same_as");
+            NT_COMPARE(nj::getInt(nj::getObjectOrEmpty(dry.json, "counts"), "recordings_preserved"), 1);
+            const std::string digest = nj::getString(dry.json, "plan_digest");
+            NT_VERIFY(domain::isValidConversionDigest(digest));
 
             // Human-readable table mode works and stays read-only with no em-dashes.
-            const auto dryTable = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-                {u"identity"_s, u"convert-extension-observations"_s, u"--extensions-path"_s, extDir});
-            QVERIFY2(dryTable.exitCode == 0, dryTable.diag().constData());
-            QVERIFY(dryTable.stdoutBytes.contains(digest.toUtf8()));
-            QVERIFY(!dryTable.stdoutBytes.contains("\xe2\x80\x94"));
-            for (const auto &p : storeFiles) QCOMPARE(sha256File(p), hashesBefore.value(p));
+            const auto dryTable = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+                {"identity", "convert-extension-observations", "--extensions-path", extDir});
+            NT_VERIFY2(dryTable.exitCode == 0, dryTable.diag().c_str());
+            NT_VERIFY(dryTable.stdoutBytes.find(digest) != std::string::npos);
+            NT_VERIFY(dryTable.stdoutBytes.find("\xe2\x80\x94") == std::string::npos);
+            for (const auto &p : storeFiles) NT_COMPARE(sha256File(p), hashesBefore.at(p));
 
             // Omitting History must never turn listen evidence into an empty signal.
-            const QString parkedHistory = histFile + u".held"_s;
-            QVERIFY(QFile::rename(histFile, parkedHistory));
-            const auto incomplete = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-                {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s, u"--extensions-path"_s, extDir});
-            QVERIFY(QFile::rename(parkedHistory, histFile));
-            QVERIFY(incomplete.exitCode != 0);
-            QVERIFY(!incomplete.json.contains(u"plan_digest"_s));
-            for (const auto &p : storeFiles) QCOMPARE(sha256File(p), hashesBefore.value(p));
+            const std::string parkedHistory = histFile + ".held";
+            NT_VERIFY([&](const std::string &a, const std::string &b) { std::error_code ec; fs::rename(a, b, ec); return !ec; }(histFile, parkedHistory));
+            const auto incomplete = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+                {"--json", "identity", "convert-extension-observations", "--extensions-path", extDir});
+            NT_VERIFY([&](const std::string &a, const std::string &b) { std::error_code ec; fs::rename(a, b, ec); return !ec; }(parkedHistory, histFile));
+            NT_VERIFY(incomplete.exitCode != 0);
+            NT_VERIFY(!nj::hasField(incomplete.json, "plan_digest"));
+            for (const auto &p : storeFiles) NT_COMPARE(sha256File(p), hashesBefore.at(p));
 
             // Digest mismatch -> exit 2 + StaleRevision.
-            const QString badDigest(64, QLatin1Char('0'));
-            const auto mismatch = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-                {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s,
-                 u"--apply"_s, u"--confirm-digest"_s, badDigest, u"--extensions-path"_s, extDir});
-            QCOMPARE(mismatch.exitCode, 2);
-            QCOMPARE(mismatch.json.value(u"code"_s).toString(), u"StaleRevision"_s);
+            const std::string badDigest(64, '0');
+            const auto mismatch = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+                {"--json", "identity", "convert-extension-observations",
+                 "--apply", "--confirm-digest", badDigest, "--extensions-path", extDir});
+            NT_COMPARE(mismatch.exitCode, 2);
+            NT_COMPARE(nj::getString(mismatch.json, "code"), "StaleRevision");
 
             // Live DomainCoordinator holding lease -> dry-run flags live_instance_detected, apply refuses with Busy (exit 2).
-            QVERIFY(pair.withOwner([&](domain::DomainCoordinator &) {
-                const auto liveDry = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-                    {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s, u"--extensions-path"_s, extDir});
-                if (liveDry.exitCode != 0 || !liveDry.json.value(u"live_instance_detected"_s).toBool()) return false;
-                const auto liveApply = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-                    {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s,
-                     u"--apply"_s, u"--confirm-digest"_s, digest, u"--extensions-path"_s, extDir});
-                return liveApply.exitCode == 2 && liveApply.json.value(u"code"_s).toString() == u"Busy"_s;
+            NT_VERIFY(pair.withOwner([&](domain::DomainCoordinator &) {
+                const auto liveDry = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+                    {"--json", "identity", "convert-extension-observations", "--extensions-path", extDir});
+                if (liveDry.exitCode != 0 || !nj::getBool(liveDry.json, "live_instance_detected")) return false;
+                const auto liveApply = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+                    {"--json", "identity", "convert-extension-observations",
+                     "--apply", "--confirm-digest", digest, "--extensions-path", extDir});
+                return liveApply.exitCode == 2 && nj::getString(liveApply.json, "code") == "Busy";
             }));
 
             // Apply with confirmed digest succeeds (skipping anomalous keyRej, converting keyOk).
-            const auto apply1 = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-                {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s,
-                 u"--apply"_s, u"--confirm-digest"_s, digest, u"--extensions-path"_s, extDir});
-            QVERIFY2(apply1.exitCode == 0, apply1.stderrBytes.constData());
-            QCOMPARE(apply1.json.value(u"changed"_s).toBool(), true);
-            QCOMPARE(apply1.json.value(u"replayed"_s).toBool(), false);
-            QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND opaque_key='SafeOk00001'"), qint64(0));
-            QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND opaque_key='SafeRej0002'"), qint64(2));
+            const auto apply1 = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+                {"--json", "identity", "convert-extension-observations",
+                 "--apply", "--confirm-digest", digest, "--extensions-path", extDir});
+            NT_VERIFY2(apply1.exitCode == 0, apply1.stderrBytes.c_str());
+            NT_COMPARE(nj::getBool(apply1.json, "changed"), true);
+            NT_COMPARE(nj::getBool(apply1.json, "replayed"), false);
+            NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND opaque_key='SafeOk00001'"), std::int64_t(0));
+            NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1 AND opaque_key='SafeRej0002'"), std::int64_t(2));
 
             // Second dry-run reports planned_actions == 0, already_converted == true, sentinel listed.
-            const auto dry2 = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-                {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s, u"--extensions-path"_s, extDir});
-            QVERIFY2(dry2.exitCode == 0, dry2.stderrBytes.constData());
-            QCOMPARE(dry2.json.value(u"planned_actions"_s).toInt(), 0);
-            QCOMPARE(dry2.json.value(u"already_converted"_s).toBool(), true);
-            QVERIFY(dry2.json.value(u"applied_sentinels"_s).toArray().contains(
-                QStringLiteral("s1-identity-conversion/1:") + digest));
+            const auto dry2 = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+                {"--json", "identity", "convert-extension-observations", "--extensions-path", extDir});
+            NT_VERIFY2(dry2.exitCode == 0, dry2.stderrBytes.c_str());
+            NT_COMPARE(nj::getInt(dry2.json, "planned_actions"), 0);
+            NT_COMPARE(nj::getBool(dry2.json, "already_converted"), true);
+            NT_VERIFY(jsonArrayContainsString(nj::getArrayOrEmpty(dry2.json, "applied_sentinels"), 
+                std::string("s1-identity-conversion/1:") + digest));
 
             // Repeat apply with original digest returns replayed: true, changed: false.
-            const auto apply2 = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-                {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s,
-                 u"--apply"_s, u"--confirm-digest"_s, digest, u"--extensions-path"_s, extDir});
-            QVERIFY2(apply2.exitCode == 0, apply2.stderrBytes.constData());
-            QCOMPARE(apply2.json.value(u"replayed"_s).toBool(), true);
-            QCOMPARE(apply2.json.value(u"changed"_s).toBool(), false);
+            const auto apply2 = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+                {"--json", "identity", "convert-extension-observations",
+                 "--apply", "--confirm-digest", digest, "--extensions-path", extDir});
+            NT_VERIFY2(apply2.exitCode == 0, apply2.stderrBytes.c_str());
+            NT_COMPARE(nj::getBool(apply2.json, "replayed"), true);
+            NT_COMPARE(nj::getBool(apply2.json, "changed"), false);
         }
 
         // Part 2: Pre-v30 store refused in BOTH --dry-run and --apply with MigrationRequired (exit 2) and zero mutation.
         {
             IsolatedPair pair;
-            QVERIFY(pair.init(this));
-            const QString extDir = pair.root.filePath(u"manifests"_s);
-            QVERIFY(writeManifest(extDir, u"org.muzaiten.ytm"_s, ytmManifestServiceFields()));
+            NT_VERIFY(pair.init());
+            const std::string extDir = pair.filePath("manifests");
+            NT_VERIFY(writeManifest(extDir, "org.muzaiten.ytm", ytmManifestServiceFields()));
 
-            const QString dbFile = QString::fromStdString(pair.corePath->filePath());
-            runSql(dbFile, QStringLiteral(
+            const std::string dbFile = pair.corePath->filePath();
+            runSql(dbFile, fmtSql(
                 "DROP TABLE IF EXISTS ops_retired_listing_owner;"
                 "DROP TABLE IF EXISTS ops_observation_identity_conversion;"
                 "DROP TABLE IF EXISTS ops_observation_identity_v29_retired;"
@@ -2267,30 +2277,29 @@ private slots:
                 "DELETE FROM ops_portable_listing_key WHERE instance='';"
                 "%1;"
                 "PRAGMA user_version = 29;"
-                "PRAGMA wal_checkpoint(TRUNCATE);")
-                .arg(QString::fromUtf8(domain::detail::observationSchema[0])));
+                "PRAGMA wal_checkpoint(TRUNCATE);", {domain::detail::observationSchema[0]}));
 
-            const QByteArray hashBefore = sha256File(dbFile);
-            const auto preDry = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-                {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s, u"--extensions-path"_s, extDir});
-            QCOMPARE(preDry.exitCode, 2);
-            QCOMPARE(preDry.json.value(u"code"_s).toString(), u"MigrationRequired"_s);
-            QCOMPARE(sha256File(dbFile), hashBefore);
+            const std::string hashBefore = sha256File(dbFile);
+            const auto preDry = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+                {"--json", "identity", "convert-extension-observations", "--extensions-path", extDir});
+            NT_COMPARE(preDry.exitCode, 2);
+            NT_COMPARE(nj::getString(preDry.json, "code"), "MigrationRequired");
+            NT_COMPARE(sha256File(dbFile), hashBefore);
 
-            const QString dummyDigest(64, QLatin1Char('a'));
-            const auto preApply = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-                {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s,
-                 u"--apply"_s, u"--confirm-digest"_s, dummyDigest, u"--extensions-path"_s, extDir});
-            QCOMPARE(preApply.exitCode, 2);
-            QCOMPARE(preApply.json.value(u"code"_s).toString(), u"MigrationRequired"_s);
-            QCOMPARE(sha256File(dbFile), hashBefore);
-            QCOMPARE(queryInt(dbFile, "PRAGMA user_version"), qint64(29));
+            const std::string dummyDigest(64, 'a');
+            const auto preApply = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+                {"--json", "identity", "convert-extension-observations",
+                 "--apply", "--confirm-digest", dummyDigest, "--extensions-path", extDir});
+            NT_COMPARE(preApply.exitCode, 2);
+            NT_COMPARE(nj::getString(preApply.json, "code"), "MigrationRequired");
+            NT_COMPARE(sha256File(dbFile), hashBefore);
+            NT_COMPARE(queryInt(dbFile, "PRAGMA user_version"), std::int64_t(29));
         }
 
         // Part 3: Chunked batch (> 8,192 newly emitted records) commits atomically in one transaction.
         {
             IsolatedPair pair;
-            QVERIFY(pair.init(this));
+            NT_VERIFY(pair.init());
             const std::int64_t nowMs = 1796240600000LL;
             // 1,750 videos * 5 emitted records (1 minted listing + 1 listing-of + 1 identified-by + 1 rec same-as + 1 lst same-as)
             // = 8,750 newly emitted records (> CatalogueBatch::maxRecords == 8,192), spanning 3 chunks in one transaction.
@@ -2312,7 +2321,7 @@ private slots:
                 });
             }
 
-            QVERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
+            NT_VERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
                 // Seed in chunks of 400 videos (2,000 records per batch) to stay below CatalogueBatch::maxRecords during setup.
                 for (int start = 0; start < kVideos; start += 400) {
                     domain::AdmitCatalogue batch;
@@ -2326,7 +2335,7 @@ private slots:
                         batch.records.push_back({md::RecordKind::Listing, encodeListing(s.lstPubYt, "youtube", s.key, "public")});
                         batch.records.push_back({md::RecordKind::Link, encodeLink(md::TypeId::mint("link").format(), pair.writerOrigin, nowMs, s.lstPubYt, "listing-of", s.recPub, "accepted")});
                     }
-                    if (!IsolatedPair::submitSync(owner, this,
+                    if (!IsolatedPair::submitSync(owner,
                             domain::CoreCommand{"seed-chunk-" + std::to_string(start), std::move(batch), {}}))
                         return false;
                 }
@@ -2335,41 +2344,39 @@ private slots:
 
             // Bulk insert legacy media coordinates in one SQLite transaction.
             {
-                QString sql = u"BEGIN;"_s;
+                std::string sql = "BEGIN;";
                 for (const auto &s : seeds) {
-                    sql += QStringLiteral("INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','recording','%2');")
-                               .arg(QString::fromStdString(s.key), QString::fromStdString(s.recOld));
-                    sql += QStringLiteral("INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','listing','%2');")
-                               .arg(QString::fromStdString(s.key), QString::fromStdString(s.lstOld));
+                    sql += fmtSql("INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','recording','%2');", {s.key, s.recOld});
+                    sql += fmtSql("INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','listing','%2');", {s.key, s.lstOld});
                 }
-                sql += u"COMMIT;"_s;
-                runSql(QString::fromStdString(pair.corePath->filePath()), sql);
+                sql += "COMMIT;";
+                runSql(pair.corePath->filePath(), sql);
             }
 
             const std::vector<domain::ExtensionConversionManifest> manifests{ytmConversionManifest()};
             std::string planDigest;
             {
                 const auto ro = domain::CoreStore::open(*pair.corePath);
-                QVERIFY(ro);
+                NT_VERIFY(ro);
                 const auto plan = ro->planExtensionObservationConversion(manifests, false);
-                QVERIFY(plan);
-                QCOMPARE(plan->counts.listingsMintedPublic, std::uint64_t(kVideos));
-                QCOMPARE(plan->counts.recordingsMergedSameAs, std::uint64_t(kVideos));
-                QCOMPARE(plan->counts.listingsLinkedSameAs, std::uint64_t(kVideos));
-                QCOMPARE(plan->counts.listingOfLinksEmitted, std::uint64_t(kVideos));
-                QCOMPARE(plan->counts.identifiedByLinksEmitted, std::uint64_t(kVideos));
+                NT_VERIFY(plan);
+                NT_COMPARE(plan->counts.listingsMintedPublic, std::uint64_t(kVideos));
+                NT_COMPARE(plan->counts.recordingsMergedSameAs, std::uint64_t(kVideos));
+                NT_COMPARE(plan->counts.listingsLinkedSameAs, std::uint64_t(kVideos));
+                NT_COMPARE(plan->counts.listingOfLinksEmitted, std::uint64_t(kVideos));
+                NT_COMPARE(plan->counts.identifiedByLinksEmitted, std::uint64_t(kVideos));
                 // 1,750 * 5 = 8,750 MDM records > 8,192 maxRecords.
-                QVERIFY(plan->counts.listingsMintedPublic + plan->counts.recordingsMergedSameAs
+                NT_VERIFY(plan->counts.listingsMintedPublic + plan->counts.recordingsMergedSameAs
                         + plan->counts.listingsLinkedSameAs + plan->counts.listingOfLinksEmitted
                         + plan->counts.identifiedByLinksEmitted > domain::CatalogueBatch::maxRecords);
                 planDigest = plan->planDigest;
             }
 
-            QVERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
+            NT_VERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
                 domain::ConvertExtensionObservations cmd{planDigest, manifests, nowMs + 100};
                 domain::CoreResult<domain::CoreCommandOutcome> out = std::unexpected(domain::CoreError{});
                 // 8,750 records span 3 dependency-closed acceptCatalogue chunks (<= 4,096 each) inside 1 atomic transaction.
-                return IsolatedPair::submitSync(owner, this,
+                return IsolatedPair::submitSync(owner,
                            domain::CoreCommand{std::string(domain::identityConversionSentinelPrefix) + planDigest, std::move(cmd), {}},
                            &out)
                     && out && out->changed && !out->replayed && out->conversion.has_value()
@@ -2378,11 +2385,11 @@ private slots:
 
             // Verify idempotent re-run reports 0 planned actions.
             const auto roAfter = domain::CoreStore::open(*pair.corePath);
-            QVERIFY(roAfter);
+            NT_VERIFY(roAfter);
             const auto afterPlan = roAfter->planExtensionObservationConversion(manifests, false);
-            QVERIFY(afterPlan);
-            QCOMPARE(afterPlan->plannedActions, std::uint64_t(0));
-            QCOMPARE(afterPlan->alreadyConverted, true);
+            NT_VERIFY(afterPlan);
+            NT_COMPARE(afterPlan->plannedActions, std::uint64_t(0));
+            NT_COMPARE(afterPlan->alreadyConverted, true);
         }
     }
 
@@ -2391,26 +2398,30 @@ private slots:
     // mdcheck check/lint/dump subprocesses (which may take >1 s due to subprocess startup).
     void portableExportPassesMdcheckTwoTier()
     {
-        const QString refRoot = qEnvironmentVariable("MUZAITEN_MUSICDATA_REFERENCE").trimmed();
-        const bool requireMdcheck = qEnvironmentVariableIntValue("MUZAITEN_REQUIRE_MDCHECK") != 0;
-        const bool runExternalMdcheck = !refRoot.isEmpty();
-        QString mdcheckBin;
-        QString profileDir;
+        const char *refEnv = std::getenv("MUZAITEN_MUSICDATA_REFERENCE");
+        std::string refRoot = refEnv ? std::string(refEnv) : std::string();
+        while (!refRoot.empty() && std::isspace(static_cast<unsigned char>(refRoot.front()))) refRoot.erase(refRoot.begin());
+        while (!refRoot.empty() && std::isspace(static_cast<unsigned char>(refRoot.back()))) refRoot.pop_back();
+        const char *reqEnv = std::getenv("MUZAITEN_REQUIRE_MDCHECK");
+        const bool requireMdcheck = reqEnv && std::atoi(reqEnv) != 0;
+        const bool runExternalMdcheck = !refRoot.empty();
+        std::string mdcheckBin;
+        std::string profileDir;
         if (runExternalMdcheck) {
-            mdcheckBin = QDir(refRoot).filePath(u"bin/mdcheck"_s);
-            profileDir = QDir(refRoot).filePath(u"profiles/org.muzaiten"_s);
-            QVERIFY2(QFileInfo::exists(mdcheckBin), qPrintable(u"Missing mdcheck binary: "_s + mdcheckBin));
-            QVERIFY2(QFileInfo::exists(profileDir), qPrintable(u"Missing profile dir: "_s + profileDir));
+            mdcheckBin = (fs::path(refRoot) / "bin/mdcheck").string();
+            profileDir = (fs::path(refRoot) / "profiles/org.muzaiten").string();
+            NT_VERIFY2(nt::fileExists(mdcheckBin), ("Missing mdcheck binary: " + mdcheckBin).c_str());
+            NT_VERIFY2(nt::fileExists(profileDir), ("Missing profile dir: " + profileDir).c_str());
         } else {
-            QVERIFY2(!requireMdcheck, "MUZAITEN_REQUIRE_MDCHECK=1 but MUZAITEN_MUSICDATA_REFERENCE is not set");
+            NT_VERIFY2(!requireMdcheck, "MUZAITEN_REQUIRE_MDCHECK=1 but MUZAITEN_MUSICDATA_REFERENCE is not set");
         }
 
         IsolatedPair pair;
-        QVERIFY(pair.init(this));
+        NT_VERIFY(pair.init());
 
-        const QString extDir = pair.root.filePath(u"manifests"_s);
-        QVERIFY(writeManifest(extDir, u"org.muzaiten.ytm"_s, ytmManifestServiceFields()));
-        QVERIFY(writeManifest(extDir, u"example.fixture"_s, QJsonObject{}));
+        const std::string extDir = pair.filePath("manifests");
+        NT_VERIFY(writeManifest(extDir, "org.muzaiten.ytm", ytmManifestServiceFields()));
+        NT_VERIFY(writeManifest(extDir, "example.fixture", nj::Json::object()));
 
         const std::int64_t nowMs = 1796240700000LL;
         const std::string vid = "dQw4w9WgXcQ";
@@ -2422,7 +2433,7 @@ private slots:
         const std::string lstFix = md::TypeId::mint("listing").format();
         std::string playlistId;
 
-        QVERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
+        NT_VERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
             domain::AdmitCatalogue batch;
             batch.origin = pair.writerOrigin;
             for (const auto &r : {recOld, recPub, recFix})
@@ -2437,7 +2448,7 @@ private slots:
                 encodePrivateMetadata(md::TypeId::mint("evidence").format(), recOld, pair.writerOrigin, nowMs, lstOld, "Legacy Title", "Private Label")});
             batch.records.push_back({md::RecordKind::Evidence,
                 encodeCatalogueMetadata(md::TypeId::mint("evidence").format(), recPub, pair.writerOrigin, nowMs, "youtube", "video", vid, lstPubYt, "title", "Public Title")});
-            if (!IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-exp", std::move(batch), {}}))
+            if (!IsolatedPair::submitSync(owner, domain::CoreCommand{"seed-exp", std::move(batch), {}}))
                 return false;
 
             domain::AdmitListingChromaprint fpCmd;
@@ -2447,7 +2458,7 @@ private slots:
             fpCmd.durationMs = 213000;
             fpCmd.fingerprint = sampleFingerprintBytes(0xabcdef01u);
             fpCmd.at = nowMs;
-            if (!IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-exp-fp", std::move(fpCmd), {}}))
+            if (!IsolatedPair::submitSync(owner, domain::CoreCommand{"seed-exp-fp", std::move(fpCmd), {}}))
                 return false;
 
             domain::AdmitArtworkObservation artCmd;
@@ -2461,7 +2472,7 @@ private slots:
             artCmd.pdq.fill(0x20);
             artCmd.pdq[32] = 85;
             artCmd.at = nowMs;
-            if (!IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-exp-art", std::move(artCmd), {}}))
+            if (!IsolatedPair::submitSync(owner, domain::CoreCommand{"seed-exp-art", std::move(artCmd), {}}))
                 return false;
 
             domain::CreatePlaylist pl;
@@ -2479,54 +2490,52 @@ private slots:
             pl.occurrences.push_back(domain::PlaylistOccurrenceInput{makeOcc(recOld, lstOld)});
             pl.occurrences.push_back(domain::PlaylistOccurrenceInput{makeOcc(recPub, {})});
             domain::CoreResult<domain::CoreCommandOutcome> plOut = std::unexpected(domain::CoreError{});
-            if (!IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-exp-pl", domain::PlaylistCommand{pl}, {}}, &plOut)
+            if (!IsolatedPair::submitSync(owner, domain::CoreCommand{"seed-exp-pl", domain::PlaylistCommand{pl}, {}}, &plOut)
                 || !plOut || !plOut->playlistId)
                 return false;
             playlistId = *plOut->playlistId;
             return true;
         }));
 
-        const QString dbFile = QString::fromStdString(pair.corePath->filePath());
-        runSql(dbFile, QStringLiteral(
+        const std::string dbFile = pair.corePath->filePath();
+        runSql(dbFile, fmtSql(
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','recording','%2');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','listing','%3');"
             "INSERT INTO ops_observation_identity VALUES(1,'example.fixture','conn-1','example.fixture','recording','fx-9','recording','%4');"
-            "INSERT INTO ops_observation_identity VALUES(1,'example.fixture','conn-1','example.fixture','recording','fx-9','listing','%5');")
-            .arg(QString::fromStdString(vid), QString::fromStdString(recOld), QString::fromStdString(lstOld))
-            .arg(QString::fromStdString(recFix), QString::fromStdString(lstFix)));
+            "INSERT INTO ops_observation_identity VALUES(1,'example.fixture','conn-1','example.fixture','recording','fx-9','listing','%5');", {vid, recOld, lstOld, recFix, lstFix}));
 
         const auto preExistingIds = allCoreRecordIds(dbFile);
 
-        const auto dry = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s, u"--extensions-path"_s, extDir});
-        QVERIFY2(dry.exitCode == 0, dry.diag().constData());
-        const auto apply = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s,
-             u"--apply"_s, u"--confirm-digest"_s, dry.json.value(u"plan_digest"_s).toString(), u"--extensions-path"_s, extDir});
-        QVERIFY2(apply.exitCode == 0, apply.stderrBytes.constData());
+        const auto dry = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations", "--extensions-path", extDir});
+        NT_VERIFY2(dry.exitCode == 0, dry.diag().c_str());
+        const auto apply = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations",
+             "--apply", "--confirm-digest", nj::getString(dry.json, "plan_digest"), "--extensions-path", extDir});
+        NT_VERIFY2(apply.exitCode == 0, apply.stderrBytes.c_str());
 
         const auto postIds = allCoreRecordIds(dbFile);
         std::set<std::string> newlyMintedIds;
         for (const auto &id : postIds) {
             if (!preExistingIds.contains(id)) newlyMintedIds.insert(id);
         }
-        QVERIFY(!newlyMintedIds.empty());
+        NT_VERIFY(!newlyMintedIds.empty());
 
         // Export private, public-only sharing, and personal-included sharing .mlb and .mzt bundles.
-        const auto privMlb = std::filesystem::path(QFile::encodeName(pair.root.filePath(u"private.mlb"_s)).constData());
-        const auto shareMlb = std::filesystem::path(QFile::encodeName(pair.root.filePath(u"sharing.mlb"_s)).constData());
-        const auto sharePersMlb = std::filesystem::path(QFile::encodeName(pair.root.filePath(u"sharing-personal.mlb"_s)).constData());
-        const auto privMzt = std::filesystem::path(QFile::encodeName(pair.root.filePath(u"private.mzt"_s)).constData());
-        const auto shareMzt = std::filesystem::path(QFile::encodeName(pair.root.filePath(u"sharing.mzt"_s)).constData());
-        const auto sharePersMzt = std::filesystem::path(QFile::encodeName(pair.root.filePath(u"sharing-personal.mzt"_s)).constData());
+        const auto privMlb = fs::path(pair.filePath("private.mlb"));
+        const auto shareMlb = fs::path(pair.filePath("sharing.mlb"));
+        const auto sharePersMlb = fs::path(pair.filePath("sharing-personal.mlb"));
+        const auto privMzt = fs::path(pair.filePath("private.mzt"));
+        const auto shareMzt = fs::path(pair.filePath("sharing.mzt"));
+        const auto sharePersMzt = fs::path(pair.filePath("sharing-personal.mzt"));
 
-        QVERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
-            return IsolatedPair::exportSync(owner, this, domain::ExportPortable{md::Carrier::Mlb, privMlb, {}, {}, false})
-                && IsolatedPair::exportSync(owner, this, domain::ExportPortable{md::Carrier::Mlb, shareMlb, {}, {}, true, {}, false})
-                && IsolatedPair::exportSync(owner, this, domain::ExportPortable{md::Carrier::Mlb, sharePersMlb, {}, {}, true, {}, true})
-                && IsolatedPair::exportSync(owner, this, domain::ExportPortable{md::Carrier::Mzt, privMzt, playlistId, {}, false})
-                && IsolatedPair::exportSync(owner, this, domain::ExportPortable{md::Carrier::Mzt, shareMzt, playlistId, {}, true, {}, false})
-                && IsolatedPair::exportSync(owner, this, domain::ExportPortable{md::Carrier::Mzt, sharePersMzt, playlistId, {}, true, {}, true});
+        NT_VERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
+            return IsolatedPair::exportSync(owner, domain::ExportPortable{md::Carrier::Mlb, privMlb, {}, {}, false})
+                && IsolatedPair::exportSync(owner, domain::ExportPortable{md::Carrier::Mlb, shareMlb, {}, {}, true, {}, false})
+                && IsolatedPair::exportSync(owner, domain::ExportPortable{md::Carrier::Mlb, sharePersMlb, {}, {}, true, {}, true})
+                && IsolatedPair::exportSync(owner, domain::ExportPortable{md::Carrier::Mzt, privMzt, playlistId, {}, false})
+                && IsolatedPair::exportSync(owner, domain::ExportPortable{md::Carrier::Mzt, shareMzt, playlistId, {}, true, {}, false})
+                && IsolatedPair::exportSync(owner, domain::ExportPortable{md::Carrier::Mzt, sharePersMzt, playlistId, {}, true, {}, true});
         }));
 
         // Native DocumentReader validation on all 6 exports.
@@ -2534,54 +2543,46 @@ private slots:
             md::ReaderOptions opts;
             opts.structure.profile = md::ValueProfile::Muzaiten;
             const auto read = md::readDocumentFile(path, opts);
-            QVERIFY(read.diagnostics.empty());
+            NT_VERIFY(read.diagnostics.empty());
         }
 
         // Verify copied chromaprint/1 exists on the public listing in Core.
-        QCOMPARE(queryInt(dbFile,
-            QStringLiteral("SELECT count(*) FROM evidence e JOIN identity i ON i.rid=e.subject_rid "
-                           "WHERE e.kind='chromaprint/1' AND i.public_id='%1'")
-                .arg(QString::fromStdString(lstPubYt)).toUtf8().constData()),
-            qint64(1));
+        NT_COMPARE(queryInt(dbFile,
+            fmtSql("SELECT count(*) FROM evidence e JOIN identity i ON i.rid=e.subject_rid "
+                           "WHERE e.kind='chromaprint/1' AND i.public_id='%1'", {lstPubYt}).c_str()),
+            std::int64_t(1));
 
         // Reference mdcheck check + lint (two-tier private/sharing validation when MUZAITEN_MUSICDATA_REFERENCE is set).
         if (!runExternalMdcheck) return;
-        const auto runMdcheck = [&](const QStringList &args) -> std::pair<int, QByteArray> {
-            QProcess p;
-            p.start(mdcheckBin, args);
-            if (!p.waitForFinished(30000)) {
-                p.kill();
-                p.waitForFinished(2000);
-                return {-1, {}};
-            }
-            const QByteArray err = p.readAllStandardError();
-            if (p.exitStatus() != QProcess::NormalExit) return {-1, err};
-            if (p.exitCode() != 0) qWarning("mdcheck stderr: %s", err.constData());
-            return {p.exitCode(), p.readAllStandardOutput()};
+        const auto runMdcheck = [&](const std::vector<std::string> &args) -> std::pair<int, std::string> {
+            const auto res = nt::runProcess(mdcheckBin, args, 30000);
+            if (res.timedOut || res.termSignal != 0 || !res.error.empty()) return {-1, res.stderrData};
+            if (res.exitCode != 0) std::fprintf(stderr, "mdcheck stderr: %s\n", res.stderrData.c_str());
+            return {res.exitCode, res.stdoutData};
         };
 
         for (const auto &path : {privMlb, shareMlb, sharePersMlb, privMzt, shareMzt, sharePersMzt}) {
-            const QString qpath = QFile::decodeName(path.c_str());
-            const auto [chkCode, chkOut] = runMdcheck({u"check"_s, qpath, u"--profile"_s, profileDir});
-            QVERIFY2(chkCode == 0, qPrintable(u"mdcheck check failed on "_s + qpath + u": "_s + QString::fromUtf8(chkOut)));
+            const std::string qpath = path.string();
+            const auto [chkCode, chkOut] = runMdcheck({"check", qpath, "--profile", profileDir});
+            NT_VERIFY2(chkCode == 0, ("mdcheck check failed on " + qpath + ": " + chkOut).c_str());
 
-            const auto [lintCode, lintOut] = runMdcheck({u"lint"_s, qpath});
-            QVERIFY2(lintCode == 0, qPrintable(u"mdcheck lint failed on "_s + qpath));
-            const auto lintDoc = QJsonDocument::fromJson(lintOut);
-            QVERIFY2(lintDoc.isArray(), "Expected a JSON array of lint findings");
-            const auto lintArr = lintDoc.array();
+            const auto [lintCode, lintOut] = runMdcheck({"lint", qpath});
+            NT_VERIFY2(lintCode == 0, ("mdcheck lint failed on " + qpath).c_str());
+            const auto lintDoc = nj::parseJsonArray(lintOut);
+            NT_VERIFY2(lintDoc.has_value(), "Expected a JSON array of lint findings");
+            const auto &lintArr = *lintDoc;
 
             if (path == shareMlb || path == sharePersMlb || path == shareMzt || path == sharePersMzt) {
-                QVERIFY2(lintArr.isEmpty(),
-                    qPrintable(u"Sharing export must have 0 lint warnings on "_s + qpath + u", got: "_s + QString::fromUtf8(lintOut)));
+                NT_VERIFY2(lintArr.empty(),
+                    ("Sharing export must have 0 lint warnings on " + qpath + ", got: " + lintOut).c_str());
             } else {
                 // Private export: 0 warnings on any newly minted record; any advisory belongs strictly to retained legacy records.
                 for (const auto &entry : lintArr) {
-                    const std::string id = entry.toObject().value(u"id"_s).toString().toStdString();
-                    QVERIFY2(!newlyMintedIds.contains(id),
-                        qPrintable(u"Newly minted record produced lint warning: "_s + QString::fromUtf8(QJsonDocument(entry.toObject()).toJson(QJsonDocument::Compact))));
-                    QVERIFY2(preExistingIds.contains(id),
-                        qPrintable(u"Unexpected lint warning on unknown ID: "_s + QString::fromStdString(id)));
+                    const std::string id = nj::getString(entry, "id");
+                    NT_VERIFY2(!newlyMintedIds.contains(id),
+                        ("Newly minted record produced lint warning: " + nj::dumpJson(entry)).c_str());
+                    NT_VERIFY2(preExistingIds.contains(id),
+                        ("Unexpected lint warning on unknown ID: " + id).c_str());
                 }
             }
         }
@@ -2589,24 +2590,24 @@ private slots:
         // Verify copied chromaprint/1 survives on lst_PUB (and private lst_OLD is stripped) in sharing exports
         // when evidence origin (personal) is included.
         for (const auto &path : {sharePersMlb, sharePersMzt}) {
-            const QString qpath = QFile::decodeName(path.c_str());
-            const auto [dumpCode, dumpOut] = runMdcheck({u"dump"_s, qpath});
-            QCOMPARE(dumpCode, 0);
-            QVERIFY2(dumpOut.contains("chromaprint/1"),
-                qPrintable(u"Expected copied chromaprint/1 to survive in sharing export "_s + qpath
-                    + u"\ndump=" + QString::fromUtf8(dumpOut)));
-            QVERIFY2(!dumpOut.contains(QByteArray::fromStdString(lstOld)),
-                qPrintable(u"Private lst_OLD leaked into sharing export "_s + qpath));
+            const std::string qpath = path.string();
+            const auto [dumpCode, dumpOut] = runMdcheck({"dump", qpath});
+            NT_COMPARE(dumpCode, 0);
+            NT_VERIFY2(dumpOut.find("chromaprint/1") != std::string::npos,
+                ("Expected copied chromaprint/1 to survive in sharing export " + qpath
+                    + "\ndump=" + dumpOut).c_str());
+            NT_VERIFY2(dumpOut.find(lstOld) == std::string::npos,
+                ("Private lst_OLD leaked into sharing export " + qpath).c_str());
         }
     }
 
     void convertedAliasesPreserveBoundAccountOwnership()
     {
         IsolatedPair pair;
-        QVERIFY(pair.init(this));
+        NT_VERIFY(pair.init());
 
-        const QString extDir = pair.root.filePath(u"manifests"_s);
-        QVERIFY(writeManifest(extDir, u"org.muzaiten.ytm"_s, ytmManifestServiceFields()));
+        const std::string extDir = pair.filePath("manifests");
+        NT_VERIFY(writeManifest(extDir, "org.muzaiten.ytm", ytmManifestServiceFields()));
 
         const std::int64_t nowMs = 1796240800000LL;
         const std::string vid = "RbColl00001";
@@ -2616,7 +2617,7 @@ private slots:
         const std::string lstPub = md::TypeId::mint("listing").format();
         std::string playlistId;
 
-        QVERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
+        NT_VERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
             domain::AdmitCatalogue batch;
             batch.origin = pair.writerOrigin;
             batch.records.push_back({md::RecordKind::Recording, encodeAnchor(recOld)});
@@ -2625,7 +2626,7 @@ private slots:
             batch.records.push_back({md::RecordKind::Listing, encodeListing(lstPub, "youtube-music", vid, "public")});
             batch.records.push_back({md::RecordKind::Link, encodeLink(md::TypeId::mint("link").format(), pair.writerOrigin, nowMs, lstOld, "listing-of", recOld, "accepted")});
             batch.records.push_back({md::RecordKind::Link, encodeLink(md::TypeId::mint("link").format(), pair.writerOrigin, nowMs, lstPub, "listing-of", recPub, "accepted")});
-            if (!IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-rb", std::move(batch), {}}))
+            if (!IsolatedPair::submitSync(owner, domain::CoreCommand{"seed-rb", std::move(batch), {}}))
                 return false;
 
             domain::CreatePlaylist pl;
@@ -2643,37 +2644,36 @@ private slots:
             pl.occurrences.push_back(domain::PlaylistOccurrenceInput{makeOcc(recOld, {})});      // Unbound occurrence routes via lstPub.
             pl.occurrences.push_back(domain::PlaylistOccurrenceInput{makeOcc(recOld, lstOld)});
             domain::CoreResult<domain::CoreCommandOutcome> plOut = std::unexpected(domain::CoreError{});
-            if (!IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-rb-pl", domain::PlaylistCommand{pl}, {}}, &plOut)
+            if (!IsolatedPair::submitSync(owner, domain::CoreCommand{"seed-rb-pl", domain::PlaylistCommand{pl}, {}}, &plOut)
                 || !plOut || !plOut->playlistId)
                 return false;
             playlistId = *plOut->playlistId;
             return true;
         }));
 
-        const QString dbFile = QString::fromStdString(pair.corePath->filePath());
-        runSql(dbFile, QStringLiteral(
+        const std::string dbFile = pair.corePath->filePath();
+        runSql(dbFile, fmtSql(
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','conn-1','ytm','recording','%1','recording','%2');"
-            "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','conn-1','ytm','recording','%1','listing','%3');")
-            .arg(QString::fromStdString(vid), QString::fromStdString(recOld), QString::fromStdString(lstOld)));
+            "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','conn-1','ytm','recording','%1','listing','%3');", {vid, recOld, lstOld}));
 
-        const auto dry = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s, u"--extensions-path"_s, extDir});
-        QVERIFY2(dry.exitCode == 0, dry.diag().constData());
-        const auto apply = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s,
-             u"--apply"_s, u"--confirm-digest"_s, dry.json.value(u"plan_digest"_s).toString(), u"--extensions-path"_s, extDir});
-        QVERIFY2(apply.exitCode == 0, apply.stderrBytes.constData());
+        const auto dry = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations", "--extensions-path", extDir});
+        NT_VERIFY2(dry.exitCode == 0, dry.diag().c_str());
+        const auto apply = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations",
+             "--apply", "--confirm-digest", nj::getString(dry.json, "plan_digest"), "--extensions-path", extDir});
+        NT_VERIFY2(apply.exitCode == 0, apply.stderrBytes.c_str());
 
         // Core alias table already collapses lstOld -> lstPub via private-derived same-as.
         {
             const auto store = domain::CoreStore::open(*pair.corePath);
-            QVERIFY2(store.has_value(), store ? "" : store.error().detail.c_str());
+            NT_VERIFY2(store.has_value(), store ? "" : store.error().detail.c_str());
             const auto canonLst = store->canonical(domain::AliasRelation::SameAs, lstOld);
-            QVERIFY(canonLst);
-            QCOMPARE(canonLst->canonical, lstPub);
+            NT_VERIFY(canonLst);
+            NT_COMPARE(canonLst->canonical, lstPub);
             const auto retainedOwner = store->listingObservationOwner(lstOld);
-            QVERIFY(retainedOwner && *retainedOwner);
-            QCOMPARE((*retainedOwner)->account, std::string("conn-1"));
+            NT_VERIFY(retainedOwner && *retainedOwner);
+            NT_COMPARE((*retainedOwner)->account, std::string("conn-1"));
         }
 
         // Verify unbound occurrence routes through lstPub via LibraryReader without any account connection.
@@ -2690,18 +2690,19 @@ private slots:
         };
         const auto routing = ServiceRoutingTable::build({routeEntry});
 
-        const StoreFile libFile = StoreFixtureFile::at(pair.root.filePath(u"library.sqlite"_s));
+        const nt::ScopedEnv stateEnv("MUZAITEN_STATE_ROOT", pair.rootPath());
+        const StoreFile libFile = StoreGeneration::select().inputFile(pair.filePath("library.sqlite"));
         {
             Database initDb("s1-3c-rb-lib");
-            QVERIFY(initDb.open(libFile.path()));
+            NT_VERIFY(initDb.open(libFile.path()));
         }
         LibraryReader::Paths readerPaths{libFile, {}, {}, {}};
         LibraryReader reader(readerPaths, std::make_shared<const domain::CorePath>(*pair.corePath));
-        const auto closeReader = qScopeGuard([&] {
+        const auto closeReader = nt::makeScopeGuard([&] {
             bool stopped = false;
             auto stopConn = reader.stopped.connectScoped([&] { stopped = true; });
             reader.stop();
-            (void)QTest::qWaitFor([&] { return stopped; }, 5000);
+            (void)nt::waitFor([&] { return stopped; }, 5000);
         });
         reader.setServiceRouting(routing);
 
@@ -2709,22 +2710,22 @@ private slots:
         std::optional<Async::Result<LibraryReader::PlaylistSnapshot>> snapRes;
         reader.corePlaylists(reqCtx.token(), 1, playlistId, true,
             [&](Async::Result<LibraryReader::PlaylistSnapshot> res) { snapRes = std::move(res); });
-        QVERIFY(QTest::qWaitFor([&] { return snapRes.has_value(); }, 5000));
-        QVERIFY(snapRes->ok() && snapRes->value.has_value());
+        NT_VERIFY(nt::waitFor([&] { return snapRes.has_value(); }, 5000));
+        NT_VERIFY(snapRes->ok() && snapRes->value.has_value());
         const auto itemsIt = snapRes->value->items.find(snapRes->value->playlists.front().id);
         const auto items = itemsIt != snapRes->value->items.end() ? itemsIt->second : std::vector<PlaylistItem>{};
-        QCOMPARE(items.size(), std::size_t{2});
+        NT_COMPARE(items.size(), std::size_t{2});
 
         // Unbound occurrence routes cleanly to lstPub without account sign-in.
-        QCOMPARE(items[0].status, PlaylistItemStatus::Matched);
-        QCOMPARE(items[0].trackPath, (MediaRef{"org.muzaiten.ytm", vid}.toUri()));
-        QCOMPARE(snapRes->value->tracks.at(items[0].occurrenceId).extensionListingId, lstPub);
+        NT_COMPARE(items[0].status, PlaylistItemStatus::Matched);
+        NT_COMPARE(items[0].trackPath, (MediaRef{"org.muzaiten.ytm", vid}.toUri()));
+        NT_COMPARE(snapRes->value->tracks.at(items[0].occurrenceId).extensionListingId, lstPub);
 
         // A public alias cannot authorize an occurrence bound to a private listing.
-        QCOMPARE(items[1].boundSourceId, lstOld);
-        QVERIFY(items[1].trackPath.empty());
-        QCOMPARE(items[1].routeIssue.kind, ListingRouteFailure::Kind::AccountNotSignedIn);
-        QVERIFY(!snapRes->value->tracks.contains(items[1].occurrenceId));
+        NT_COMPARE(items[1].boundSourceId, lstOld);
+        NT_VERIFY(items[1].trackPath.empty());
+        NT_COMPARE(items[1].routeIssue.kind, ListingRouteFailure::Kind::AccountNotSignedIn);
+        NT_VERIFY(!snapRes->value->tracks.contains(items[1].occurrenceId));
 
         routeEntry.usesConnections = true;
         routeEntry.activeAccountId = "conn-1";
@@ -2733,40 +2734,40 @@ private slots:
         snapRes.reset();
         reader.corePlaylists(reqCtx.token(), 2, playlistId, true,
             [&](Async::Result<LibraryReader::PlaylistSnapshot> res) { snapRes = std::move(res); });
-        QVERIFY(QTest::qWaitFor([&] { return snapRes.has_value(); }, 5000));
-        QVERIFY(snapRes->ok() && snapRes->value.has_value());
+        NT_VERIFY(nt::waitFor([&] { return snapRes.has_value(); }, 5000));
+        NT_VERIFY(snapRes->ok() && snapRes->value.has_value());
         const auto connectedIt = snapRes->value->items.find(snapRes->value->playlists.front().id);
         const auto connected = connectedIt != snapRes->value->items.end() ? connectedIt->second : std::vector<PlaylistItem>{};
-        QCOMPARE(connected.size(), std::size_t{2});
+        NT_COMPARE(connected.size(), std::size_t{2});
         const auto bound = snapRes->value->tracks.at(connected[1].occurrenceId);
-        QCOMPARE(bound.extensionListingId, lstOld);
-        QCOMPARE(bound.extensionConnectionId, std::string("conn-1"));
-        QCOMPARE(bound.path, (MediaRef{"org.muzaiten.ytm", vid}.toUri()));
+        NT_COMPARE(bound.extensionListingId, lstOld);
+        NT_COMPARE(bound.extensionConnectionId, std::string("conn-1"));
+        NT_COMPARE(bound.path, (MediaRef{"org.muzaiten.ytm", vid}.toUri()));
     }
 
     void v33ToV34MigrationAndFutureSchemaRefusal()
     {
         IsolatedPair pair;
-        QVERIFY(pair.init(this));
+        NT_VERIFY(pair.init());
 
-        const QString extDir = pair.root.filePath(u"manifests"_s);
-        QVERIFY(writeManifest(extDir, u"org.muzaiten.ytm"_s, ytmManifestServiceFields()));
+        const std::string extDir = pair.filePath("manifests");
+        NT_VERIFY(writeManifest(extDir, "org.muzaiten.ytm", ytmManifestServiceFields()));
 
         const std::string keyV33 = "MigV33Vid01";
         const std::string recV33 = md::TypeId::mint("recording").format();
         const std::string lstV33 = md::TypeId::mint("listing").format();
-        QVERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
+        NT_VERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
             domain::AdmitCatalogue batch;
             batch.origin = pair.writerOrigin;
             batch.records.push_back({md::RecordKind::Recording, encodeAnchor(recV33)});
             batch.records.push_back({md::RecordKind::Listing,
                 encodeListing(lstV33, "org.muzaiten.ytm", keyV33, "account", "org.muzaiten.ytm/media/recording/recording")});
-            return IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-v33-mig", std::move(batch), {}});
+            return IsolatedPair::submitSync(owner, domain::CoreCommand{"seed-v33-mig", std::move(batch), {}});
         }));
 
-        const QString dbFile = QString::fromStdString(pair.corePath->filePath());
+        const std::string dbFile = pair.corePath->filePath();
         // Seed v33 rows and downgrade cleanly to exact v33 schema (without v34 retirement/conversion tables).
-        runSql(dbFile, QStringLiteral(
+        runSql(dbFile, fmtSql(
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','recording','%2');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','listing','%3');"
             "INSERT INTO ops_observation_identity_v29 VALUES('org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1',1,'recording','%2');"
@@ -2775,134 +2776,133 @@ private slots:
             "DROP TABLE ops_observation_identity_conversion;"
             "DROP TABLE ops_observation_identity_v29_retired;"
             "PRAGMA user_version = 33;"
-            "PRAGMA wal_checkpoint(TRUNCATE);")
-            .arg(QString::fromStdString(keyV33), QString::fromStdString(recV33), QString::fromStdString(lstV33)));
-        QCOMPARE(queryInt(dbFile, "PRAGMA user_version"), qint64(33));
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='ops_observation_identity_v29_retired'"), qint64(0));
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='ops_observation_identity_conversion'"), qint64(0));
+            "PRAGMA wal_checkpoint(TRUNCATE);", {keyV33, recV33, lstV33}));
+        NT_COMPARE(queryInt(dbFile, "PRAGMA user_version"), std::int64_t(33));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='ops_observation_identity_v29_retired'"), std::int64_t(0));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='ops_observation_identity_conversion'"), std::int64_t(0));
 
         // Read-only open at v33 succeeds without mutating the file and resolves observations.
-        const QByteArray hashV33 = sha256File(dbFile);
+        const std::string hashV33 = sha256File(dbFile);
         {
             const auto ro = domain::CoreStore::open(*pair.corePath);
-            QVERIFY2(ro.has_value(), ro ? "" : ro.error().detail.c_str());
-            QCOMPARE(*ro->storeSchemaVersion(), 33);
+            NT_VERIFY2(ro.has_value(), ro ? "" : ro.error().detail.c_str());
+            NT_COMPARE(*ro->storeSchemaVersion(), 33);
             const auto hit = ro->observationIdentity(ExtensionCatalogue::ObservationIdentity::accountCoordinate(
                 "org.muzaiten.ytm", "media",
                 {"org.muzaiten.ytm", "recording", keyV33},
                 md::RecordKind::Recording));
-            QVERIFY(hit && hit->has_value());
-            QCOMPARE(**hit, recV33);
+            NT_VERIFY(hit && hit->has_value());
+            NT_COMPARE(**hit, recV33);
         }
-        QCOMPARE(sha256File(dbFile), hashV33);
+        NT_COMPARE(sha256File(dbFile), hashV33);
 
         // Conversion refuses pre-v34 (v33) in both --dry-run and --apply with MigrationRequired without mutation.
-        const auto v33Dry = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s, u"--extensions-path"_s, extDir});
-        QCOMPARE(v33Dry.exitCode, 2);
-        QCOMPARE(v33Dry.json.value(u"code"_s).toString(), u"MigrationRequired"_s);
-        QCOMPARE(sha256File(dbFile), hashV33);
+        const auto v33Dry = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations", "--extensions-path", extDir});
+        NT_COMPARE(v33Dry.exitCode, 2);
+        NT_COMPARE(nj::getString(v33Dry.json, "code"), "MigrationRequired");
+        NT_COMPARE(sha256File(dbFile), hashV33);
 
-        const auto v33Apply = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s,
-             u"--apply"_s, u"--confirm-digest"_s, QString(64, QLatin1Char('b')), u"--extensions-path"_s, extDir});
-        QCOMPARE(v33Apply.exitCode, 2);
-        QCOMPARE(v33Apply.json.value(u"code"_s).toString(), u"MigrationRequired"_s);
-        QCOMPARE(sha256File(dbFile), hashV33);
+        const auto v33Apply = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations",
+             "--apply", "--confirm-digest", std::string(64, 'b'), "--extensions-path", extDir});
+        NT_COMPARE(v33Apply.exitCode, 2);
+        NT_COMPARE(nj::getString(v33Apply.json, "code"), "MigrationRequired");
+        NT_COMPARE(sha256File(dbFile), hashV33);
 
         // Writer open upgrades v33 -> v34 in O(1), creating both v34 tables and preserving all rows.
-        QVERIFY(pair.withOwner([&](domain::DomainCoordinator &) { return true; }));
-        runSql(dbFile, u"PRAGMA wal_checkpoint(TRUNCATE);"_s);
-        QCOMPARE(queryInt(dbFile, "PRAGMA user_version"), qint64(34));
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='ops_observation_identity_v29_retired'"), qint64(1));
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='ops_observation_identity_conversion'"), qint64(1));
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity_v29_retired"), qint64(0));
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity_conversion"), qint64(0));
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1"), qint64(2));
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity_v29"), qint64(2));
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM pragma_foreign_key_check"), qint64(0));
+        NT_VERIFY(pair.withOwner([&](domain::DomainCoordinator &) { return true; }));
+        runSql(dbFile, "PRAGMA wal_checkpoint(TRUNCATE);");
+        NT_COMPARE(queryInt(dbFile, "PRAGMA user_version"), std::int64_t(34));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='ops_observation_identity_v29_retired'"), std::int64_t(1));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='ops_observation_identity_conversion'"), std::int64_t(1));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity_v29_retired"), std::int64_t(0));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity_conversion"), std::int64_t(0));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=1"), std::int64_t(2));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity_v29"), std::int64_t(2));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM pragma_foreign_key_check"), std::int64_t(0));
 
         // Verify SQLite header bytes 60..63 also report 34.
         {
-            QFile f(dbFile);
-            QVERIFY(f.open(QIODevice::ReadOnly));
-            const QByteArray hdr = f.read(68);
-            QCOMPARE(hdr.size(), 68);
-            const quint32 headerVer = (static_cast<quint32>(static_cast<unsigned char>(hdr[60])) << 24)
-                | (static_cast<quint32>(static_cast<unsigned char>(hdr[61])) << 16)
-                | (static_cast<quint32>(static_cast<unsigned char>(hdr[62])) << 8)
-                | static_cast<quint32>(static_cast<unsigned char>(hdr[63]));
-            QCOMPARE(headerVer, quint32(34));
+            const auto raw = nt::readFile(dbFile);
+            NT_VERIFY(raw.has_value() && raw->size() >= 68);
+            const std::string &hdr = *raw;
+            const std::uint32_t headerVer = (static_cast<std::uint32_t>(static_cast<unsigned char>(hdr[60])) << 24)
+                | (static_cast<std::uint32_t>(static_cast<unsigned char>(hdr[61])) << 16)
+                | (static_cast<std::uint32_t>(static_cast<unsigned char>(hdr[62])) << 8)
+                | static_cast<std::uint32_t>(static_cast<unsigned char>(hdr[63]));
+            NT_COMPARE(headerVer, std::uint32_t(34));
         }
 
         // Verify FOREIGN KEY on ops_observation_identity_v29_retired rejects unknown v29 coordinates.
         {
             sqlite3 *db = nullptr;
-            QCOMPARE(sqlite3_open_v2(QFile::encodeName(dbFile).constData(), &db, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
-            const auto closeDb = qScopeGuard([&] { sqlite3_close(db); });
-            QCOMPARE(sqlite3_exec(db, "PRAGMA foreign_keys = ON;", nullptr, nullptr, nullptr), SQLITE_OK);
+            NT_COMPARE(sqlite3_open_v2(dbFile.c_str(), &db, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+            const auto closeDb = nt::makeScopeGuard([&] { sqlite3_close(db); });
+            NT_COMPARE(sqlite3_exec(db, "PRAGMA foreign_keys = ON;", nullptr, nullptr, nullptr), SQLITE_OK);
             const int fkRc = sqlite3_exec(db,
                 "INSERT INTO ops_observation_identity_v29_retired VALUES('no.ext','no.acct','no.svc','item','missing',1,'recording');",
                 nullptr, nullptr, nullptr);
-            QVERIFY2(fkRc != SQLITE_OK, "Foreign key into ops_observation_identity_v29 must reject missing rows");
+            NT_VERIFY2(fkRc != SQLITE_OK, "Foreign key into ops_observation_identity_v29 must reject missing rows");
         }
 
         // Active v29 lookup and conversion planning read dedicated operational tables only
         // and never consult ops_command receipts (even if an invalid or forged sentinel row is present).
-        runSql(dbFile, QStringLiteral(
+        runSql(dbFile, fmtSql(
             "DELETE FROM ops_observation_identity WHERE scope=1 AND opaque_key='%1';"
-            "INSERT INTO ops_command VALUES('s1-identity-conversion/1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','catalogue',X'00',X'ff',0);")
-            .arg(QString::fromStdString(keyV33)));
+            "INSERT INTO ops_command VALUES('s1-identity-conversion/1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','catalogue',X'00',X'ff',0);", {keyV33}));
         {
             const auto store = domain::CoreStore::open(*pair.corePath);
-            QVERIFY2(store.has_value(), store ? "" : store.error().detail.c_str());
+            NT_VERIFY2(store.has_value(), store ? "" : store.error().detail.c_str());
             const auto beforeRetire = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::accountCoordinate(
                 "org.muzaiten.ytm", "media",
                 {"org.muzaiten.ytm", "recording", keyV33},
                 md::RecordKind::Recording));
-            QVERIFY2(beforeRetire.has_value() && beforeRetire->has_value(),
+            NT_VERIFY2(beforeRetire.has_value() && beforeRetire->has_value(),
                      beforeRetire ? "missing v29 row" : beforeRetire.error().detail.c_str());
-            QCOMPARE(**beforeRetire, recV33);
+            NT_COMPARE(**beforeRetire, recV33);
         }
         // Planning succeeds without reading ops_command, reports no applied sentinels, and never sets already_converted.
         {
-            const auto dryWithCorruptCmd = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-                {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s, u"--extensions-path"_s, extDir});
-            QVERIFY2(dryWithCorruptCmd.exitCode == 0, dryWithCorruptCmd.diag().constData());
-            QVERIFY(dryWithCorruptCmd.json.value(u"applied_sentinels"_s).toArray().isEmpty());
-            QVERIFY(!dryWithCorruptCmd.json.value(u"already_converted"_s).toBool());
+            const auto dryWithCorruptCmd = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+                {"--json", "identity", "convert-extension-observations", "--extensions-path", extDir});
+            NT_VERIFY2(dryWithCorruptCmd.exitCode == 0, dryWithCorruptCmd.diag().c_str());
+            NT_VERIFY(nj::getArrayOrEmpty(dryWithCorruptCmd.json, "applied_sentinels").empty());
+            NT_VERIFY(!nj::getBool(dryWithCorruptCmd.json, "already_converted"));
         }
         // Retiring via ops_observation_identity_v29_retired hides the v29 row without deleting ops_observation_identity_v29.
-        runSql(dbFile, QStringLiteral(
-            "INSERT INTO ops_observation_identity_v29_retired VALUES('org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1',1,'recording');")
-            .arg(QString::fromStdString(keyV33)));
+        runSql(dbFile, fmtSql(
+            "INSERT INTO ops_observation_identity_v29_retired VALUES('org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1',1,'recording');", {keyV33}));
         {
             const auto store = domain::CoreStore::open(*pair.corePath);
-            QVERIFY(store.has_value());
+            NT_VERIFY(store.has_value());
             const auto afterRetire = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::accountCoordinate(
                 "org.muzaiten.ytm", "media",
                 {"org.muzaiten.ytm", "recording", keyV33},
                 md::RecordKind::Recording));
-            QVERIFY(afterRetire.has_value() && !afterRetire->has_value());
+            NT_VERIFY(afterRetire.has_value() && !afterRetire->has_value());
             const auto recViaListing = store->recordingForHeldListing(lstV33);
-            QVERIFY(recViaListing.has_value() && !recViaListing->has_value());
+            NT_VERIFY(recViaListing.has_value() && !recViaListing->has_value());
         }
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity_v29"), qint64(2));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity_v29"), std::int64_t(2));
 
         // Future schema version (v35) is refused cleanly with UnknownSchema without mutating the file.
         {
+            const nt::ScopedEnv stateEnv("MUZAITEN_STATE_ROOT", pair.rootPath());
             const auto stores = StoreGeneration::select();
             const auto futureGen = domain::GenerationId::mint();
             const auto futureCore = domain::CorePath::checked(stores.profile(), futureGen);
-            QVERIFY(futureCore.has_value());
-            QVERIFY(QDir().mkpath(QFileInfo(QString::fromStdString(futureCore->filePath())).dir().absolutePath()));
-            QVERIFY(QFile::copy(dbFile, QString::fromStdString(futureCore->filePath())));
-            runSql(QString::fromStdString(futureCore->filePath()), u"PRAGMA user_version = 35; PRAGMA wal_checkpoint(TRUNCATE);"_s);
-            const QByteArray futureHash = sha256File(QString::fromStdString(futureCore->filePath()));
+            NT_VERIFY(futureCore.has_value());
+            std::error_code mkEc;
+            fs::create_directories(fs::path(futureCore->filePath()).parent_path(), mkEc);
+            NT_VERIFY(!mkEc);
+            NT_VERIFY(nt::copyFile(dbFile, futureCore->filePath()));
+            runSql(futureCore->filePath(), "PRAGMA user_version = 35; PRAGMA wal_checkpoint(TRUNCATE);");
+            const std::string futureHash = sha256File(futureCore->filePath());
             const auto refused = domain::CoreStore::open(*futureCore);
-            QVERIFY(!refused.has_value());
-            QCOMPARE(refused.error().code, domain::CoreErrorCode::UnknownSchema);
-            QCOMPARE(sha256File(QString::fromStdString(futureCore->filePath())), futureHash);
+            NT_VERIFY(!refused.has_value());
+            NT_COMPARE(refused.error().code, domain::CoreErrorCode::UnknownSchema);
+            NT_COMPARE(sha256File(futureCore->filePath()), futureHash);
         }
     }
 
@@ -2912,92 +2912,93 @@ private slots:
     void largeConversionReceiptChunksAppliesAndReplaysIdempotently()
     {
         IsolatedPair pair;
-        QVERIFY(pair.init(this));
+        NT_VERIFY(pair.init());
 
-        const QString extDir = pair.root.filePath(u"manifests"_s);
-        QVERIFY(writeManifest(extDir, u"org.muzaiten.ytm"_s, ytmManifestServiceFields()));
+        const std::string extDir = pair.filePath("manifests");
+        NT_VERIFY(writeManifest(extDir, "org.muzaiten.ytm", ytmManifestServiceFields()));
 
         const std::string lstSynRel = md::TypeId::mint("listing").format();
         const std::string lstSynArt = md::TypeId::mint("listing").format();
-        QVERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
+        NT_VERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
             domain::AdmitCatalogue batch;
             batch.origin = pair.writerOrigin;
             batch.records.push_back({md::RecordKind::Listing,
                 encodeListing(lstSynRel, "ytm", "BigChunkBase", "account", "org.muzaiten.ytm/conn-1/item/release")});
             batch.records.push_back({md::RecordKind::Listing,
                 encodeListing(lstSynArt, "ytm", "BigChunkBase", "account", "org.muzaiten.ytm/conn-1/item/artist")});
-            return IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-big-chunk", std::move(batch), {}});
+            return IsolatedPair::submitSync(owner, domain::CoreCommand{"seed-big-chunk", std::move(batch), {}});
         }));
 
-        const QString dbFile = QString::fromStdString(pair.corePath->filePath());
+        const std::string dbFile = pair.corePath->filePath();
         // Seed 7,000 non-playable v29 collision groups (14,000 v29 rows, ~5.5 MiB report JSON > 4 MiB chunk target).
         constexpr int kGroups = 7000;
-        runSql(dbFile, QStringLiteral(
+        runSql(dbFile, fmtSql(
             "INSERT INTO ops_observation_identity_v29 VALUES('org.muzaiten.ytm','conn-1','ytm','item','BigChunkBase',2,'listing','%1');"
             "INSERT INTO ops_observation_identity_v29 VALUES('org.muzaiten.ytm','conn-1','ytm','item','BigChunkBase',4,'listing','%2');"
             "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<%3) "
             "INSERT INTO ops_observation_identity_v29 "
             "SELECT extension,account,service,item,opaque_key||'-'||i,subject_kind,record_kind,public_id "
-            "FROM ops_observation_identity_v29,n WHERE opaque_key='BigChunkBase';")
-            .arg(QString::fromStdString(lstSynRel), QString::fromStdString(lstSynArt))
-            .arg(kGroups));
+            "FROM ops_observation_identity_v29,n WHERE opaque_key='BigChunkBase';", {lstSynRel, lstSynArt, std::to_string(kGroups)}));
 
-        const QStringList baseArgs{u"--json"_s, u"identity"_s, u"convert-extension-observations"_s, u"--extensions-path"_s, extDir};
-        const auto dry = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(), baseArgs);
-        QVERIFY2(dry.exitCode == 0, dry.diag().constData());
-        const QString digest = dry.json.value(u"plan_digest"_s).toString();
-        QCOMPARE(dry.json.value(u"retired_v29_mappings"_s).toArray().size(), (kGroups + 1) * 2);
+        const std::vector<std::string> baseArgs{"--json", "identity", "convert-extension-observations", "--extensions-path", extDir};
+        const auto dry = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(), baseArgs);
+        NT_VERIFY2(dry.exitCode == 0, dry.diag().c_str());
+        const std::string digest = nj::getString(dry.json, "plan_digest");
+        NT_COMPARE(static_cast<int>(nj::getArrayOrEmpty(dry.json, "retired_v29_mappings").size()), (kGroups + 1) * 2);
 
-        const QStringList confirmArgs = baseArgs + QStringList{u"--apply"_s, u"--confirm-digest"_s, digest};
-        const auto apply = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(), confirmArgs);
-        QVERIFY2(apply.exitCode == 0, apply.diag().constData());
-        QCOMPARE(apply.json.value(u"changed"_s).toBool(), true);
-        QCOMPARE(apply.json.value(u"replayed"_s).toBool(), false);
-        QCOMPARE(apply.json.value(u"retired_v29_mappings"_s).toArray().size(), (kGroups + 1) * 2);
+        std::vector<std::string> confirmArgs = baseArgs;
+        confirmArgs.insert(confirmArgs.end(), {"--apply", "--confirm-digest", digest});
+        const auto apply = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(), confirmArgs);
+        NT_VERIFY2(apply.exitCode == 0, apply.diag().c_str());
+        NT_COMPARE(nj::getBool(apply.json, "changed"), true);
+        NT_COMPARE(nj::getBool(apply.json, "replayed"), false);
+        NT_COMPARE(static_cast<int>(nj::getArrayOrEmpty(apply.json, "retired_v29_mappings").size()), (kGroups + 1) * 2);
 
         // Verify numbered chunk rows were committed in the same transaction under the shared budget.
-        const qint64 chunkRows = queryInt(dbFile,
+        const std::int64_t chunkRows = queryInt(dbFile,
             "SELECT count(*) FROM ops_command WHERE client_id LIKE 's1-identity-conversion-chunk/1:%'");
-        QVERIFY2(chunkRows >= 2, qPrintable(QStringLiteral("Expected >=2 receipt chunks, got %1").arg(chunkRows)));
-        const qint64 maxReceiptBytes = queryInt(dbFile, "SELECT max(length(result)) FROM ops_command");
-        QVERIFY2(maxReceiptBytes > 0 && static_cast<std::size_t>(maxReceiptBytes) <= domain::conversionReceiptMaxDecodedBytes,
-                 qPrintable(QStringLiteral("maxReceiptBytes=%1").arg(maxReceiptBytes)));
+        NT_VERIFY2(chunkRows >= 2, fmtSql("Expected >=2 receipt chunks, got %1", {std::to_string(chunkRows)}).c_str());
+        const std::int64_t maxReceiptBytes = queryInt(dbFile, "SELECT max(length(result)) FROM ops_command");
+        NT_VERIFY2(maxReceiptBytes > 0 && static_cast<std::size_t>(maxReceiptBytes) <= domain::conversionReceiptMaxDecodedBytes,
+                 fmtSql("maxReceiptBytes=%1", {std::to_string(maxReceiptBytes)}).c_str());
 
         // Repeat dry-run reports 0 planned actions, already_converted=true, and only the primary sentinel.
-        const auto repeatDry = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(), baseArgs);
-        QVERIFY2(repeatDry.exitCode == 0, repeatDry.diag().constData());
-        QCOMPARE(repeatDry.json.value(u"planned_actions"_s).toInt(), 0);
-        QCOMPARE(repeatDry.json.value(u"already_converted"_s).toBool(), true);
-        QCOMPARE(repeatDry.json.value(u"applied_sentinels"_s).toArray().size(), 1);
-        QCOMPARE(repeatDry.json.value(u"applied_sentinels"_s).toArray().at(0).toString(),
-                 u"s1-identity-conversion/1:"_s + digest);
+        const auto repeatDry = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(), baseArgs);
+        NT_VERIFY2(repeatDry.exitCode == 0, repeatDry.diag().c_str());
+        NT_COMPARE(nj::getInt(repeatDry.json, "planned_actions"), 0);
+        NT_COMPARE(nj::getBool(repeatDry.json, "already_converted"), true);
+        NT_COMPARE(static_cast<int>(nj::getArrayOrEmpty(repeatDry.json, "applied_sentinels").size()), 1);
+        NT_COMPARE(nj::getStringOr(nj::getArrayOrEmpty(repeatDry.json, "applied_sentinels").at(0)),
+                 "s1-identity-conversion/1:" + digest);
 
         // Idempotent replay reassembles all numbered chunks and preserves the full report.
-        const auto replay = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(), confirmArgs);
-        QVERIFY2(replay.exitCode == 0, replay.diag().constData());
-        QCOMPARE(replay.json.value(u"replayed"_s).toBool(), true);
-        QCOMPARE(replay.json.value(u"changed"_s).toBool(), false);
-        QCOMPARE(replay.json.value(u"retired_v29_mappings"_s).toArray().size(), (kGroups + 1) * 2);
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity_v29"), qint64((kGroups + 1) * 2));
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity_v29_retired"), qint64((kGroups + 1) * 2));
+        const auto replay = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(), confirmArgs);
+        NT_VERIFY2(replay.exitCode == 0, replay.diag().c_str());
+        NT_COMPARE(nj::getBool(replay.json, "replayed"), true);
+        NT_COMPARE(nj::getBool(replay.json, "changed"), false);
+        NT_COMPARE(static_cast<int>(nj::getArrayOrEmpty(replay.json, "retired_v29_mappings").size()), (kGroups + 1) * 2);
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity_v29"), std::int64_t((kGroups + 1) * 2));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity_v29_retired"), std::int64_t((kGroups + 1) * 2));
     }
 
     void postConversionLookupsAndAdmissionReuseCanonicalPair()
     {
         IsolatedPair pair;
-        QVERIFY(pair.init(this));
+        NT_VERIFY(pair.init());
 
-        const QString extDir = pair.root.filePath(u"data/extensions"_s);
-        const QString binDir = pair.root.filePath(u"bin"_s);
-        QVERIFY(QDir().mkpath(extDir) && QDir().mkpath(binDir));
+        const std::string extDir = pair.filePath("data/extensions");
+        const std::string binDir = pair.filePath("bin");
+        std::error_code dirEc;
+        fs::create_directories(extDir, dirEc);
+        NT_VERIFY(!dirEc);
+        fs::create_directories(binDir, dirEc);
+        NT_VERIFY(!dirEc);
 
-        const QString connExtId = u"org.muzaiten.ytm"_s;
-        const QString connlessExtId = u"org.muzaiten.ytm.connless"_s;
-        const QString helperPath = binDir + u"/minimal_conn_helper.py"_s;
+        const std::string connExtId = "org.muzaiten.ytm";
+        const std::string connlessExtId = "org.muzaiten.ytm.connless";
+        const std::string helperPath = binDir + "/minimal_conn_helper.py";
         {
-            QFile hf(helperPath);
-            QVERIFY(hf.open(QIODevice::WriteOnly | QIODevice::Truncate));
-            hf.write(R"PY(#!/usr/bin/env python3
+            NT_VERIFY(nt::writeFile(helperPath, R"PY(#!/usr/bin/env python3
 import json, sys
 def emit(obj):
     obj["v"] = 1
@@ -3025,49 +3026,46 @@ for raw in sys.stdin:
     elif t == "request" and msg.get("method") == "shutdown":
         emit({"type": "reply", "id": msg["id"], "result": {}})
         break
-)PY");
-            hf.close();
-            QVERIFY(QFile::setPermissions(helperPath, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+)PY"));
+            NT_VERIFY(::chmod(helperPath.c_str(), 0700) == 0);
         }
 
-        const auto writeHelperManifest = [&](const QString &id, bool connected) {
-            QJsonObject m = ytmManifestServiceFields();
-            m.insert(u"manifest_version"_s, 1);
-            m.insert(u"id"_s, id);
-            m.insert(u"name"_s, id);
-            m.insert(u"version"_s, u"1.0.0"_s);
-            m.insert(u"executable"_s, helperPath);
-            m.insert(u"args"_s, QJsonArray{id});
-            m.insert(u"protocol_versions"_s, QJsonArray{1});
-            m.insert(u"capabilities"_s, connected
-                ? QJsonArray{u"connections"_s, u"media.resolve"_s}
-                : QJsonArray{u"media.resolve"_s});
-            QFile f(QDir(extDir).filePath(id + u".extension.json"_s));
-            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
-            f.write(QJsonDocument(m).toJson(QJsonDocument::Compact));
+        const auto writeHelperManifest = [&](const std::string &id, bool connected) {
+            nj::Json m = ytmManifestServiceFields();
+            m["manifest_version"] = 1;
+            m["id"] = id;
+            m["name"] = id;
+            m["version"] = "1.0.0";
+            m["executable"] = helperPath;
+            m["args"] = nj::Json::array({id});
+            m["protocol_versions"] = nj::Json::array({1});
+            m["capabilities"] = connected
+                ? nj::Json::array({"connections", "media.resolve"})
+                : nj::Json::array({"media.resolve"});
+            NT_VERIFY(nt::writeFile(fs::path(extDir) / (id + ".extension.json"), nj::dumpJson(m)));
         };
         writeHelperManifest(connExtId, true);
         writeHelperManifest(connlessExtId, false);
 
-        qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(pair.root.path()));
+        const nt::ScopedEnv stateEnv("MUZAITEN_STATE_ROOT", pair.rootPath());
         const auto stores = StoreGeneration::select();
-        SettingsStore settings(pair.root.filePath(u"settings.sqlite"_s).toStdString());
+        SettingsStore settings(pair.filePath("settings.sqlite"));
         ExtensionHost host(ExtensionHost::defaultPaths(stores.profile()), settings);
-        const auto closeHost = qScopeGuard([&] {
+        const auto closeHost = nt::makeScopeGuard([&] {
             bool closed = false;
             host.shutdown(std::chrono::milliseconds(1500), [&](bool) { closed = true; });
-            (void)QTest::qWaitFor([&] { return closed; }, 5000);
+            (void)nt::waitFor([&] { return closed; }, 5000);
         });
-        QVERIFY(QTest::qWaitFor([&] {
+        NT_VERIFY(nt::waitFor([&] {
             return muzaiten::native::getBool(
                 host.handleIpc("extensions-status", muzaiten::native::Json::object()), "storage_ready");
         }));
-        QVERIFY2(host.setEnabled(connExtId.toStdString(), true), host.lastError().c_str());
-        QVERIFY2(host.setEnabled(connlessExtId.toStdString(), true), host.lastError().c_str());
-        QVERIFY(muzaiten::native::getBool(
-            host.handleIpc("extensions-connect", muzaiten::native::Json{{"id", connExtId.toStdString()}}), "ok"));
-        QString connA;
-        QVERIFY(QTest::qWaitFor([&] { connA = QString::fromStdString(host.activeConnectionId(connExtId.toStdString())); return !connA.isEmpty(); }));
+        NT_VERIFY2(host.setEnabled(connExtId, true), host.lastError().c_str());
+        NT_VERIFY2(host.setEnabled(connlessExtId, true), host.lastError().c_str());
+        NT_VERIFY(muzaiten::native::getBool(
+            host.handleIpc("extensions-connect", muzaiten::native::Json{{"id", connExtId}}), "ok"));
+        std::string connA;
+        NT_VERIFY(nt::waitFor([&] { connA = host.activeConnectionId(connExtId); return !connA.empty(); }));
 
         const std::int64_t nowMs = 1796240900000LL;
         // (1) Legacy media pair + public Mahaf proof -> promotes to scope=0 (recPinPub, lstPinPub).
@@ -3104,7 +3102,7 @@ for raw in sys.stdin:
         const std::string artFab = md::TypeId::mint("artist").format();
         const std::string lstFabArt = md::TypeId::mint("listing").format();
 
-        QVERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
+        NT_VERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
             domain::AdmitCatalogue batch;
             batch.origin = pair.writerOrigin;
             for (const auto &r : {recPinOld, recPinPub, recAcctOld, recAcctPub, recExtOld, recExtPub, recPriv}) {
@@ -3117,7 +3115,7 @@ for raw in sys.stdin:
                 encodeListing(lstPinPub, "youtube-music", keyPin, "public")});
             batch.records.push_back({md::RecordKind::Listing,
                 encodeListing(lstAcctOld, "youtube-music", keyAcct, "account",
-                              ("org.muzaiten.ytm/" + connA.toStdString() + "/video/recording"))});
+                              ("org.muzaiten.ytm/" + connA + "/video/recording"))});
             batch.records.push_back({md::RecordKind::Listing,
                 encodeListing(lstAcctPub, "youtube-music", keyAcct, "public")});
             batch.records.push_back({md::RecordKind::Listing,
@@ -3127,7 +3125,7 @@ for raw in sys.stdin:
                 encodeListing(lstExtPub, "youtube-music", keyExt, "public")});
             batch.records.push_back({md::RecordKind::Listing,
                 encodeListing(lstPriv, "youtube-music", keyPriv, "account",
-                              ("org.muzaiten.ytm/" + connA.toStdString() + "/video/recording"))});
+                              ("org.muzaiten.ytm/" + connA + "/video/recording"))});
             batch.records.push_back({md::RecordKind::Listing,
                 encodeListing(lstSynRel, "ytm", keySyn, "account", "org.muzaiten.ytm/conn-1/item/release")});
             batch.records.push_back({md::RecordKind::Listing,
@@ -3142,11 +3140,11 @@ for raw in sys.stdin:
                 encodeLink(md::TypeId::mint("link").format(), pair.writerOrigin, nowMs, lstExtPub, "listing-of", recExtPub, "accepted")});
             batch.records.push_back({md::RecordKind::Link,
                 encodeLink(md::TypeId::mint("link").format(), pair.writerOrigin, nowMs, lstPriv, "listing-of", recPriv, "accepted")});
-            return IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-r7", std::move(batch), {}});
+            return IsolatedPair::submitSync(owner, domain::CoreCommand{"seed-r7", std::move(batch), {}});
         }));
 
-        const QString dbFile = QString::fromStdString(pair.corePath->filePath());
-        runSql(dbFile, QStringLiteral(
+        const std::string dbFile = pair.corePath->filePath();
+        runSql(dbFile, fmtSql(
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','recording','%2');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1','listing','%3');"
             "INSERT INTO ops_observation_identity_v29 VALUES('org.muzaiten.ytm','media','org.muzaiten.ytm','recording','%1',1,'recording','%2');"
@@ -3162,18 +3160,12 @@ for raw in sys.stdin:
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','conn-1','ytm','artist','%17','artist','%18');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','conn-1','ytm','artist','%17','listing','%19');"
             "INSERT INTO ops_observation_identity_v29 VALUES('org.muzaiten.ytm','conn-1','ytm','artist','%17',4,'artist','%18');"
-            "INSERT INTO ops_observation_identity_v29 VALUES('org.muzaiten.ytm','conn-1','ytm','artist','%17',4,'listing','%19');")
-            .arg(QString::fromStdString(keyPin), QString::fromStdString(recPinOld), QString::fromStdString(lstPinOld))
-            .arg(connA, QString::fromStdString(keyAcct), QString::fromStdString(recAcctOld), QString::fromStdString(lstAcctOld))
-            .arg(QString::fromStdString(keyExt), QString::fromStdString(recExtOld), QString::fromStdString(lstExtOld))
-            .arg(QString::fromStdString(keyPriv), QString::fromStdString(recPriv), QString::fromStdString(lstPriv))
-            .arg(QString::fromStdString(keySyn), QString::fromStdString(lstSynRel), QString::fromStdString(lstSynArt))
-            .arg(QString::fromStdString(keyFabArt), QString::fromStdString(artFab), QString::fromStdString(lstFabArt)));
+            "INSERT INTO ops_observation_identity_v29 VALUES('org.muzaiten.ytm','conn-1','ytm','artist','%17',4,'listing','%19');", {keyPin, recPinOld, lstPinOld, connA, keyAcct, recAcctOld, lstAcctOld, keyExt, recExtOld, lstExtOld, keyPriv, recPriv, lstPriv, keySyn, lstSynRel, lstSynArt, keyFabArt, artFab, lstFabArt}));
 
         const auto routing = host.serviceRouting();
-        const std::string connExtIdStd = connExtId.toStdString();
-        const std::string connlessExtIdStd = connlessExtId.toStdString();
-        const std::string connAStd = connA.toStdString();
+        const std::string connExtIdStd = connExtId;
+        const std::string connlessExtIdStd = connlessExtId;
+        const std::string connAStd = connA;
         const MediaRef pinRef{connExtIdStd, keyPin};
         const MediaRef acctRef{connExtIdStd, keyAcct};
         const MediaRef extRef{connlessExtIdStd, keyExt};
@@ -3181,30 +3173,30 @@ for raw in sys.stdin:
         // Before apply: pinned, unpinned, and @extension lookups all resolve to the original IDs.
         {
             const auto store = domain::CoreStore::open(*pair.corePath);
-            QVERIFY(store.has_value());
+            NT_VERIFY(store.has_value());
             const auto pinBefore = resolveExtensionObservation(*store, *routing, pinRef, connAStd);
-            QCOMPARE(pinBefore.recordingId, recPinOld);
-            QCOMPARE(pinBefore.listingId, lstPinOld);
+            NT_COMPARE(pinBefore.recordingId, recPinOld);
+            NT_COMPARE(pinBefore.listingId, lstPinOld);
             const auto unpinBefore = resolveExtensionObservation(*store, *routing, pinRef, {});
-            QCOMPARE(unpinBefore.recordingId, recPinOld);
-            QCOMPARE(unpinBefore.listingId, lstPinOld);
+            NT_COMPARE(unpinBefore.recordingId, recPinOld);
+            NT_COMPARE(unpinBefore.listingId, lstPinOld);
             const auto acctBefore = resolveExtensionObservation(*store, *routing, acctRef, connAStd);
-            QCOMPARE(acctBefore.recordingId, recAcctOld);
-            QCOMPARE(acctBefore.listingId, lstAcctOld);
+            NT_COMPARE(acctBefore.recordingId, recAcctOld);
+            NT_COMPARE(acctBefore.listingId, lstAcctOld);
             const auto extBefore = resolveExtensionObservation(*store, *routing, extRef, {});
-            QCOMPARE(extBefore.recordingId, recExtOld);
-            QCOMPARE(extBefore.listingId, lstExtOld);
+            NT_COMPARE(extBefore.recordingId, recExtOld);
+            NT_COMPARE(extBefore.listingId, lstExtOld);
         }
 
         // Apply conversion.
-        const auto dry = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s, u"--extensions-path"_s, extDir});
-        QVERIFY2(dry.exitCode == 0, dry.diag().constData());
-        const auto apply = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s,
-             u"--apply"_s, u"--confirm-digest"_s, dry.json.value(u"plan_digest"_s).toString(),
-             u"--extensions-path"_s, extDir});
-        QVERIFY2(apply.exitCode == 0, apply.diag().constData());
+        const auto dry = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations", "--extensions-path", extDir});
+        NT_VERIFY2(dry.exitCode == 0, dry.diag().c_str());
+        const auto apply = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations",
+             "--apply", "--confirm-digest", nj::getString(dry.json, "plan_digest"),
+             "--extensions-path", extDir});
+        NT_VERIFY2(apply.exitCode == 0, apply.diag().c_str());
 
         const auto sameCanonical = [](const domain::CoreStore &store, std::string_view a, std::string_view b) -> bool {
             if (a.empty() || b.empty()) return false;
@@ -3217,27 +3209,27 @@ for raw in sys.stdin:
         // canonical same-as equivalents; unauthorized pins and unpromoted retirements resolve to nothing.
         {
             const auto store = domain::CoreStore::open(*pair.corePath);
-            QVERIFY(store.has_value());
+            NT_VERIFY(store.has_value());
 
             const auto pinAfter = resolveExtensionObservation(*store, *routing, pinRef, connAStd);
-            QVERIFY(pinAfter.found());
-            QVERIFY(sameCanonical(*store, pinAfter.recordingId, recPinOld));
-            QVERIFY(sameCanonical(*store, pinAfter.listingId, lstPinOld));
+            NT_VERIFY(pinAfter.found());
+            NT_VERIFY(sameCanonical(*store, pinAfter.recordingId, recPinOld));
+            NT_VERIFY(sameCanonical(*store, pinAfter.listingId, lstPinOld));
 
             const auto unpinAfter = resolveExtensionObservation(*store, *routing, pinRef, {});
-            QVERIFY(unpinAfter.found());
-            QVERIFY(sameCanonical(*store, unpinAfter.recordingId, recPinOld));
-            QVERIFY(sameCanonical(*store, unpinAfter.listingId, lstPinOld));
+            NT_VERIFY(unpinAfter.found());
+            NT_VERIFY(sameCanonical(*store, unpinAfter.recordingId, recPinOld));
+            NT_VERIFY(sameCanonical(*store, unpinAfter.listingId, lstPinOld));
 
             const auto acctAfter = resolveExtensionObservation(*store, *routing, acctRef, connAStd);
-            QVERIFY(acctAfter.found());
-            QVERIFY(sameCanonical(*store, acctAfter.recordingId, recAcctOld));
-            QVERIFY(sameCanonical(*store, acctAfter.listingId, lstAcctOld));
+            NT_VERIFY(acctAfter.found());
+            NT_VERIFY(sameCanonical(*store, acctAfter.recordingId, recAcctOld));
+            NT_VERIFY(sameCanonical(*store, acctAfter.listingId, lstAcctOld));
 
             const auto extAfter = resolveExtensionObservation(*store, *routing, extRef, {});
-            QVERIFY(extAfter.found());
-            QVERIFY(sameCanonical(*store, extAfter.recordingId, recExtOld));
-            QVERIFY(sameCanonical(*store, extAfter.listingId, lstExtOld));
+            NT_VERIFY(extAfter.found());
+            NT_VERIFY(sameCanonical(*store, extAfter.recordingId, recExtOld));
+            NT_VERIFY(sameCanonical(*store, extAfter.listingId, lstExtOld));
 
             // Explicit @extension owner probe (as used by AppCore track flag resolution) also resolves.
             Track extProbe;
@@ -3249,13 +3241,13 @@ for raw in sys.stdin:
                 .instance = {}, .accountScoped = true,
             };
             const auto extProbeAfter = resolveExtensionObservation(*store, *routing, extProbe);
-            QVERIFY(extProbeAfter.found());
-            QVERIFY(sameCanonical(*store, extProbeAfter.recordingId, recExtOld));
-            QVERIFY(sameCanonical(*store, extProbeAfter.listingId, lstExtOld));
+            NT_VERIFY(extProbeAfter.found());
+            NT_VERIFY(sameCanonical(*store, extProbeAfter.recordingId, recExtOld));
+            NT_VERIFY(sameCanonical(*store, extProbeAfter.listingId, lstExtOld));
 
             // Unauthorized connection pin is still refused after apply.
             const auto badPin = resolveExtensionObservation(*store, *routing, pinRef, "conn-unauthorized");
-            QVERIFY(!badPin.found());
+            NT_VERIFY(!badPin.found());
 
             // Held promoted public listing on a pinned track succeeds when authorized and fails when unauthorized.
             Track pinnedHeldPub;
@@ -3263,22 +3255,22 @@ for raw in sys.stdin:
             pinnedHeldPub.extensionConnectionId = connAStd;
             pinnedHeldPub.extensionListingId = lstPinPub;
             const auto heldPubOk = resolveExtensionObservation(*store, *routing, pinnedHeldPub);
-            QVERIFY(heldPubOk.found() && heldPubOk.fromHeldListing);
-            QVERIFY(sameCanonical(*store, heldPubOk.recordingId, recPinOld));
-            QVERIFY(sameCanonical(*store, heldPubOk.recordingId, recPinPub));
-            QCOMPARE(heldPubOk.listingId, lstPinPub);
+            NT_VERIFY(heldPubOk.found() && heldPubOk.fromHeldListing);
+            NT_VERIFY(sameCanonical(*store, heldPubOk.recordingId, recPinOld));
+            NT_VERIFY(sameCanonical(*store, heldPubOk.recordingId, recPinPub));
+            NT_COMPARE(heldPubOk.listingId, lstPinPub);
 
             Track unauthHeldPub = pinnedHeldPub;
             unauthHeldPub.extensionConnectionId = "conn-unauthorized";
-            QVERIFY(!resolveExtensionObservation(*store, *routing, unauthHeldPub).found());
+            NT_VERIFY(!resolveExtensionObservation(*store, *routing, unauthHeldPub).found());
             unauthHeldPub.extensionListing = TrackListingIdentity{
                 .service = "youtube-music", .key = keyPin,
                 .ownerExtension = {}, .ownerAccount = {}, .instance = {}, .accountScoped = false,
             };
-            QVERIFY(!resolveExtensionObservation(*store, *routing, unauthHeldPub).found());
-            QCOMPARE(routing->routeTrack(unauthHeldPub).status, ServiceRouteResult::Status::AccountNotSignedIn);
+            NT_VERIFY(!resolveExtensionObservation(*store, *routing, unauthHeldPub).found());
+            NT_COMPARE(routing->routeTrack(unauthHeldPub).status, ServiceRouteResult::Status::AccountNotSignedIn);
             const auto staleOwnerKey = extensionTrackOwnerKey(unauthHeldPub, routing.get());
-            QVERIFY(!staleOwnerKey || !staleOwnerKey->isPublic());
+            NT_VERIFY(!staleOwnerKey || !staleOwnerKey->isPublic());
 
             // Account-scoped held listing is still rejected when Track claims explicit public scope.
             Track spoofedPub;
@@ -3288,98 +3280,97 @@ for raw in sys.stdin:
                 .service = "youtube-music", .key = keyPriv,
                 .ownerExtension = {}, .ownerAccount = {}, .instance = {}, .accountScoped = false,
             };
-            QVERIFY(!resolveExtensionObservation(*store, *routing, spoofedPub).found());
+            NT_VERIFY(!resolveExtensionObservation(*store, *routing, spoofedPub).found());
 
             // Unpromoted retirements (synthetic non-playable collision + fabricated artist) resolve to nothing
             // across coordinate lookup AND live listing resolution helpers, while preserving historical ownership.
             const auto synLookup = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::accountCoordinate(
                 connExtIdStd, "conn-1", {"ytm", "item", keySyn}, md::RecordKind::Listing));
-            QVERIFY(synLookup.has_value() && !synLookup->has_value());
+            NT_VERIFY(synLookup.has_value() && !synLookup->has_value());
             const auto fabLookup = store->observationIdentity(ExtensionCatalogue::ObservationIdentity::accountCoordinate(
                 connExtIdStd, "conn-1", {"ytm", "artist", keyFabArt}, md::RecordKind::Artist));
-            QVERIFY(fabLookup.has_value() && !fabLookup->has_value());
+            NT_VERIFY(fabLookup.has_value() && !fabLookup->has_value());
             const auto retiredSubjects = store->listingResolvedSubjects(connExtIdStd, "conn-1", lstFabArt);
-            QVERIFY(retiredSubjects.has_value());
-            QVERIFY2(retiredSubjects->empty(), retiredSubjects->empty() ? "" : retiredSubjects->front().c_str());
+            NT_VERIFY(retiredSubjects.has_value());
+            NT_VERIFY2(retiredSubjects->empty(), retiredSubjects->empty() ? "" : retiredSubjects->front().c_str());
             const auto retiredListingForArtist = store->listingForResolvedSubject(connExtIdStd, "conn-1", artFab, {});
-            QVERIFY(retiredListingForArtist.has_value() && !retiredListingForArtist->has_value());
+            NT_VERIFY(retiredListingForArtist.has_value() && !retiredListingForArtist->has_value());
             const auto retiredRecForListing = store->recordingForHeldListing(lstPinOld);
-            QVERIFY(retiredRecForListing.has_value() && !retiredRecForListing->has_value());
+            NT_VERIFY(retiredRecForListing.has_value() && !retiredRecForListing->has_value());
             const auto preservedHistOwner = store->listingObservationOwner(lstFabArt);
-            QVERIFY(preservedHistOwner.has_value() && preservedHistOwner->has_value());
-            QCOMPARE((*preservedHistOwner)->account, std::string("conn-1"));
+            NT_VERIFY(preservedHistOwner.has_value() && preservedHistOwner->has_value());
+            NT_COMPARE((*preservedHistOwner)->account, std::string("conn-1"));
         }
 
         // Admission after apply: pinned connected playback and connectionless @extension playback both reuse the
         // canonical promoted pair and mint zero recordings, zero listings, and zero ops_observation_identity rows.
-        const qint64 recCountBefore = queryInt(dbFile, "SELECT count(*) FROM entity WHERE kind='recording'");
-        const qint64 lstCountBefore = queryInt(dbFile, "SELECT count(*) FROM entity WHERE kind='listing'");
-        const qint64 obsCountBefore = queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity");
+        const std::int64_t recCountBefore = queryInt(dbFile, "SELECT count(*) FROM entity WHERE kind='recording'");
+        const std::int64_t lstCountBefore = queryInt(dbFile, "SELECT count(*) FROM entity WHERE kind='listing'");
+        const std::int64_t obsCountBefore = queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity");
 
-        auto admitAndCheck = [&](const QString &cmdId, const Track &track,
+        auto admitAndCheck = [&](const std::string &cmdId, const Track &track,
                                  const std::string &origRec, const std::string &origLst) {
             auto prepared = host.prepareExtensionTrackObservation(track);
-            QVERIFY2(prepared.has_value(), prepared ? "" : prepared.error().c_str());
+            NT_VERIFY2(prepared.has_value(), prepared ? "" : prepared.error().c_str());
             domain::CoreResult<domain::CoreCommandOutcome> outcome;
-            QVERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
-                return IsolatedPair::submitSync(owner, this,
-                    domain::CoreCommand{cmdId.toStdString(), std::move(*prepared), {}}, &outcome);
+            NT_VERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
+                return IsolatedPair::submitSync(owner,
+                    domain::CoreCommand{cmdId, std::move(*prepared), {}}, &outcome);
             }));
-            QVERIFY2(outcome.has_value() && outcome->observation.has_value(),
+            NT_VERIFY2(outcome.has_value() && outcome->observation.has_value(),
                      outcome ? "missing observation" : outcome.error().detail.c_str());
             const auto store = domain::CoreStore::open(*pair.corePath);
-            QVERIFY(store.has_value());
-            QVERIFY(sameCanonical(*store, outcome->observation->subject, origRec));
-            QVERIFY(sameCanonical(*store, outcome->observation->listing, origLst));
+            NT_VERIFY(store.has_value());
+            NT_VERIFY(sameCanonical(*store, outcome->observation->subject, origRec));
+            NT_VERIFY(sameCanonical(*store, outcome->observation->listing, origLst));
         };
 
         Track pinnedPlay;
         pinnedPlay.path = pinRef.toUri();
         pinnedPlay.title = "Pinned After Conversion";
         pinnedPlay.extensionConnectionId = connAStd;
-        admitAndCheck(u"admit-post-conv-pin"_s, pinnedPlay, recPinOld, lstPinOld);
+        admitAndCheck("admit-post-conv-pin", pinnedPlay, recPinOld, lstPinOld);
 
         Track acctPlay;
         acctPlay.path = acctRef.toUri();
         acctPlay.title = "Account After Conversion";
         acctPlay.extensionConnectionId = connAStd;
-        admitAndCheck(u"admit-post-conv-acct"_s, acctPlay, recAcctOld, lstAcctOld);
+        admitAndCheck("admit-post-conv-acct", acctPlay, recAcctOld, lstAcctOld);
 
         Track extPlay;
         extPlay.path = extRef.toUri();
         extPlay.title = "Connless After Conversion";
-        admitAndCheck(u"admit-post-conv-ext"_s, extPlay, recExtOld, lstExtOld);
+        admitAndCheck("admit-post-conv-ext", extPlay, recExtOld, lstExtOld);
 
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM entity WHERE kind='recording'"), recCountBefore);
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM entity WHERE kind='listing'"), lstCountBefore);
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity"), obsCountBefore);
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM entity WHERE kind='recording'"), recCountBefore);
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM entity WHERE kind='listing'"), lstCountBefore);
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity"), obsCountBefore);
 
         // The item key alone cannot select a listing on a different service.
-        runSql(dbFile, QStringLiteral(
+        runSql(dbFile, fmtSql(
             "UPDATE ops_observation_identity SET service='youtube' "
-            "WHERE scope=0 AND service='youtube-music' AND opaque_key='%1' AND record_kind='listing'")
-            .arg(QString::fromStdString(keyAcct)));
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=0 "
-            "AND service='youtube' AND opaque_key='AcctReadV02' AND record_kind='listing'"), 1);
+            "WHERE scope=0 AND service='youtube-music' AND opaque_key='%1' AND record_kind='listing'", {keyAcct}));
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity WHERE scope=0 "
+            "AND service='youtube' AND opaque_key='AcctReadV02' AND record_kind='listing'"), std::int64_t(1));
         auto crossService = host.prepareExtensionTrackObservation(acctPlay);
-        QVERIFY(crossService.has_value());
+        NT_VERIFY(crossService.has_value());
         domain::CoreResult<domain::CoreCommandOutcome> crossResult;
-        QVERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
-            return IsolatedPair::submitSync(owner, this,
+        NT_VERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
+            return IsolatedPair::submitSync(owner,
                 domain::CoreCommand{"admit-other-service", std::move(*crossService), {}}, &crossResult);
         }));
-        QVERIFY(crossResult && crossResult->observation);
-        QVERIFY(crossResult->observation->listing.empty());
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM entity WHERE kind='listing'"), lstCountBefore);
+        NT_VERIFY(crossResult && crossResult->observation);
+        NT_VERIFY(crossResult->observation->listing.empty());
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM entity WHERE kind='listing'"), lstCountBefore);
     }
 
     void multipleConflictsInOneComponentReportEveryEndpoint()
     {
         IsolatedPair pair;
-        QVERIFY(pair.init(this));
+        NT_VERIFY(pair.init());
 
-        const QString extDir = pair.root.filePath(u"manifests"_s);
-        QVERIFY(writeManifest(extDir, u"org.muzaiten.ytm"_s, ytmManifestServiceFields()));
+        const std::string extDir = pair.filePath("manifests");
+        NT_VERIFY(writeManifest(extDir, "org.muzaiten.ytm", ytmManifestServiceFields()));
 
         const std::int64_t nowMs = 1796241000000LL;
         const std::string keyVid = "MultiNegV01";
@@ -3394,7 +3385,7 @@ for raw in sys.stdin:
         const std::string recD = md::TypeId::mint("recording").format();
         const std::string lstD = md::TypeId::mint("listing").format();
 
-        QVERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
+        NT_VERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
             domain::AdmitCatalogue batch;
             batch.origin = pair.writerOrigin;
             for (const auto &r : {recPub, recA, recB, recC, recD}) {
@@ -3414,11 +3405,11 @@ for raw in sys.stdin:
             batch.records.push_back({md::RecordKind::Link,
                 encodeLink(md::TypeId::mint("link").format(), pair.writerOrigin, nowMs,
                            std::min(recC, recD), "same-as", std::max(recC, recD), "retracted")});
-            return IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-multi-neg", std::move(batch), {}});
+            return IsolatedPair::submitSync(owner, domain::CoreCommand{"seed-multi-neg", std::move(batch), {}});
         }));
 
-        const QString dbFile = QString::fromStdString(pair.corePath->filePath());
-        runSql(dbFile, QStringLiteral(
+        const std::string dbFile = pair.corePath->filePath();
+        runSql(dbFile, fmtSql(
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','conn-a','youtube','video','%1','recording','%2');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','conn-a','youtube-music','video','%1','listing','%3');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','conn-b','youtube','video','%1','recording','%4');"
@@ -3426,83 +3417,78 @@ for raw in sys.stdin:
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','conn-c','youtube','video','%1','recording','%6');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','conn-c','youtube-music','video','%1','listing','%7');"
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','conn-d','youtube','video','%1','recording','%8');"
-            "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','conn-d','youtube-music','video','%1','listing','%9');")
-            .arg(QString::fromStdString(keyVid), QString::fromStdString(recA), QString::fromStdString(lstA))
-            .arg(QString::fromStdString(recB), QString::fromStdString(lstB), QString::fromStdString(recC), QString::fromStdString(lstC))
-            .arg(QString::fromStdString(recD), QString::fromStdString(lstD)));
+            "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','conn-d','youtube-music','video','%1','listing','%9');", {keyVid, recA, lstA, recB, lstB, recC, lstC, recD, lstD}));
 
-        const auto dry = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s, u"--extensions-path"_s, extDir});
-        QVERIFY2(dry.exitCode == 0, dry.diag().constData());
-        QCOMPARE(dry.json.value(u"planned_actions"_s).toInt(), 0);
-        const QJsonArray anomalies = dry.json.value(u"anomalies"_s).toArray();
-        QCOMPARE(anomalies.size(), 1);
-        const QJsonObject anomaly = anomalies.at(0).toObject();
-        QCOMPARE(anomaly.value(u"code"_s).toString(), u"standing_negative_same_as"_s);
-        QSet<QString> reportedIds;
-        for (const QJsonValue &v : anomaly.value(u"ids"_s).toArray()) {
-            reportedIds.insert(v.toString());
+        const auto dry = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations", "--extensions-path", extDir});
+        NT_VERIFY2(dry.exitCode == 0, dry.diag().c_str());
+        NT_COMPARE(nj::getInt(dry.json, "planned_actions"), 0);
+        const nj::Json anomalies = nj::getArrayOrEmpty(dry.json, "anomalies");
+        NT_COMPARE(anomalies.size(), std::size_t{1});
+        const nj::Json anomaly = anomalies.at(0);
+        NT_COMPARE(nj::getString(anomaly, "code"), "standing_negative_same_as");
+        std::set<std::string> reportedIds;
+        for (const nj::Json &v : nj::getArrayOrEmpty(anomaly, "ids")) {
+            reportedIds.insert(nj::getStringOr(v));
         }
-        QVERIFY2(reportedIds.contains(QString::fromStdString(recA)), "Missing first conflict endpoint recA");
-        QVERIFY2(reportedIds.contains(QString::fromStdString(recB)), "Missing first conflict endpoint recB");
-        QVERIFY2(reportedIds.contains(QString::fromStdString(recC)), "Missing second conflict endpoint recC");
-        QVERIFY2(reportedIds.contains(QString::fromStdString(recD)), "Missing second conflict endpoint recD");
-        QCOMPARE(reportedIds.size(), 4);
+        NT_VERIFY2(reportedIds.contains(recA), "Missing first conflict endpoint recA");
+        NT_VERIFY2(reportedIds.contains(recB), "Missing first conflict endpoint recB");
+        NT_VERIFY2(reportedIds.contains(recC), "Missing second conflict endpoint recC");
+        NT_VERIFY2(reportedIds.contains(recD), "Missing second conflict endpoint recD");
+        NT_COMPARE(reportedIds.size(), std::size_t{4});
     }
 
     void malformedConversionReceiptsFailClosedOnReplayWithoutBreakingDryRun()
     {
         IsolatedPair pair;
-        QVERIFY(pair.init(this));
+        NT_VERIFY(pair.init());
 
-        const QString extDir = pair.root.filePath(u"manifests"_s);
-        QVERIFY(writeManifest(extDir, u"org.muzaiten.ytm"_s, ytmManifestServiceFields()));
+        const std::string extDir = pair.filePath("manifests");
+        NT_VERIFY(writeManifest(extDir, "org.muzaiten.ytm", ytmManifestServiceFields()));
 
         const std::string keyFab = "name-abcdef0123456789abcd";
         const std::string artFab = md::TypeId::mint("artist").format();
         const std::string lstFab = md::TypeId::mint("listing").format();
-        QVERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
+        NT_VERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
             domain::AdmitCatalogue batch;
             batch.origin = pair.writerOrigin;
             batch.records.push_back({md::RecordKind::Artist, encodeAnchor(artFab, "Receipt Test Artist")});
             batch.records.push_back({md::RecordKind::Listing,
                 encodeListing(lstFab, "ytm", keyFab, "account", "org.muzaiten.ytm/conn-1/artist/artist")});
-            return IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-malformed-rcpt", std::move(batch), {}});
+            return IsolatedPair::submitSync(owner, domain::CoreCommand{"seed-malformed-rcpt", std::move(batch), {}});
         }));
 
-        const QString dbFile = QString::fromStdString(pair.corePath->filePath());
-        runSql(dbFile, QStringLiteral(
+        const std::string dbFile = pair.corePath->filePath();
+        runSql(dbFile, fmtSql(
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','conn-1','ytm','artist','%1','artist','%2');"
-            "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','conn-1','ytm','artist','%1','listing','%3');")
-            .arg(QString::fromStdString(keyFab), QString::fromStdString(artFab), QString::fromStdString(lstFab)));
+            "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','conn-1','ytm','artist','%1','listing','%3');", {keyFab, artFab, lstFab}));
 
-        const QStringList baseArgs{u"--json"_s, u"identity"_s, u"convert-extension-observations"_s, u"--extensions-path"_s, extDir};
-        const auto dry = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(), baseArgs);
-        QVERIFY2(dry.exitCode == 0, dry.diag().constData());
-        const QString digest = dry.json.value(u"plan_digest"_s).toString();
-        const QStringList applyArgs = baseArgs + QStringList{u"--apply"_s, u"--confirm-digest"_s, digest};
+        const std::vector<std::string> baseArgs{"--json", "identity", "convert-extension-observations", "--extensions-path", extDir};
+        const auto dry = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(), baseArgs);
+        NT_VERIFY2(dry.exitCode == 0, dry.diag().c_str());
+        const std::string digest = nj::getString(dry.json, "plan_digest");
+        std::vector<std::string> applyArgs = baseArgs;
+        applyArgs.insert(applyArgs.end(), {"--apply", "--confirm-digest", digest});
 
-        const auto apply = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(), applyArgs);
-        QVERIFY2(apply.exitCode == 0, apply.diag().constData());
-        QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity_conversion"), qint64(1));
+        const auto apply = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(), applyArgs);
+        NT_VERIFY2(apply.exitCode == 0, apply.diag().c_str());
+        NT_COMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity_conversion"), std::int64_t(1));
 
-        const QString sentinelId = u"s1-identity-conversion/1:"_s + digest;
+        const std::string sentinelId = "s1-identity-conversion/1:" + digest;
         const auto replaceReceiptBytes = [&](const md::Bytes &raw) {
-            const QByteArray hex = QByteArray(reinterpret_cast<const char *>(raw.data()),
-                                              static_cast<qsizetype>(raw.size())).toHex();
-            runSql(dbFile, QStringLiteral("UPDATE ops_command SET result=X'%1' WHERE client_id='%2';")
-                .arg(QString::fromLatin1(hex), sentinelId));
+            const std::string hex = hexEncodeBytes(raw);
+            runSql(dbFile, fmtSql("UPDATE ops_command SET result=X'%1' WHERE client_id='%2';", {hex, sentinelId}));
         };
 
         // 1. Corrupt CBOR bytes on sentinel row -> replay fails closed (Storage), dry-run remains healthy.
         replaceReceiptBytes(md::Bytes{0xff});
-        const auto replayCorrupt = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(), applyArgs);
-        QCOMPARE(replayCorrupt.exitCode, 1);
-        QCOMPARE(replayCorrupt.json.value(u"code"_s).toString(), u"Storage"_s);
+        const auto replayCorrupt = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(), applyArgs);
+        NT_COMPARE(replayCorrupt.exitCode, 1);
+        NT_COMPARE(nj::getString(replayCorrupt.json, "code"), "Storage");
 
-        const auto dryAfterCorrupt = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(), baseArgs);
-        QVERIFY2(dryAfterCorrupt.exitCode == 0, dryAfterCorrupt.diag().constData());
-        QCOMPARE(dryAfterCorrupt.json.value(u"already_converted"_s).toBool(), true);
+        const auto dryAfterCorrupt = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(), baseArgs);
+        NT_VERIFY2(dryAfterCorrupt.exitCode == 0, dryAfterCorrupt.diag().c_str());
+        NT_COMPARE(nj::getBool(dryAfterCorrupt.json, "already_converted"), true);
 
         // A well-formed JSON object alone cannot attest a completed conversion.
         {
@@ -3510,17 +3496,17 @@ for raw in sys.stdin:
             md::setMember(m, "changed", md::Value{true});
             md::setMember(m, "revisions", md::Value{md::Value::Array{}});
             auto conv = md::object();
-            md::setMember(conv, "plan-digest", md::stringValue(digest.toStdString()));
+            md::setMember(conv, "plan-digest", md::stringValue(digest));
             md::setMember(conv, "frontier-before", md::Value{std::uint64_t{0}});
             md::setMember(conv, "frontier-after", md::Value{std::uint64_t{1}});
             md::setMember(conv, "planned-actions", md::Value{std::uint64_t{1}});
             md::setMember(conv, "report-json", md::stringValue("{}"));
             md::setMember(m, "conversion", std::move(conv));
             replaceReceiptBytes(md::encodeRecord(m));
-            const auto rep = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(), applyArgs);
-            QCOMPARE(rep.exitCode, 1);
-            QCOMPARE(rep.json.value(u"code"_s).toString(), u"Storage"_s);
-            QVERIFY(rep.json.value(u"error"_s).toString().contains(u"Mismatched"_s));
+            const auto rep = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(), applyArgs);
+            NT_COMPARE(rep.exitCode, 1);
+            NT_COMPARE(nj::getString(rep.json, "code"), "Storage");
+            NT_VERIFY((nj::getString(rep.json, "error").find("Mismatched") != std::string::npos));
         }
 
         // 2. Oversized chunk count (> conversionReceiptMaxChunkCount) -> rejected before allocation.
@@ -3529,7 +3515,7 @@ for raw in sys.stdin:
             md::setMember(m, "changed", md::Value{true});
             md::setMember(m, "revisions", md::Value{md::Value::Array{}});
             auto conv = md::object();
-            md::setMember(conv, "plan-digest", md::stringValue(digest.toStdString()));
+            md::setMember(conv, "plan-digest", md::stringValue(digest));
             md::setMember(conv, "frontier-before", md::Value{std::uint64_t{0}});
             md::setMember(conv, "frontier-after", md::Value{std::uint64_t{1}});
             md::setMember(conv, "planned-actions", md::Value{std::uint64_t{1}});
@@ -3538,10 +3524,10 @@ for raw in sys.stdin:
             md::setMember(conv, "report-sha256", md::stringValue(std::string(64, '0')));
             md::setMember(m, "conversion", std::move(conv));
             replaceReceiptBytes(md::encodeRecord(m));
-            const auto rep = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(), applyArgs);
-            QCOMPARE(rep.exitCode, 1);
-            QCOMPARE(rep.json.value(u"code"_s).toString(), u"Storage"_s);
-            QVERIFY(rep.json.value(u"error"_s).toString().contains(u"chunked"_s));
+            const auto rep = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(), applyArgs);
+            NT_COMPARE(rep.exitCode, 1);
+            NT_COMPARE(nj::getString(rep.json, "code"), "Storage");
+            NT_VERIFY((nj::getString(rep.json, "error").find("chunked") != std::string::npos));
         }
 
         // 3. Ambiguous receipt carrying BOTH inline report-json and report-chunks -> rejected.
@@ -3550,7 +3536,7 @@ for raw in sys.stdin:
             md::setMember(m, "changed", md::Value{true});
             md::setMember(m, "revisions", md::Value{md::Value::Array{}});
             auto conv = md::object();
-            md::setMember(conv, "plan-digest", md::stringValue(digest.toStdString()));
+            md::setMember(conv, "plan-digest", md::stringValue(digest));
             md::setMember(conv, "frontier-before", md::Value{std::uint64_t{0}});
             md::setMember(conv, "frontier-after", md::Value{std::uint64_t{1}});
             md::setMember(conv, "planned-actions", md::Value{std::uint64_t{1}});
@@ -3560,10 +3546,10 @@ for raw in sys.stdin:
             md::setMember(conv, "report-sha256", md::stringValue(std::string(64, '0')));
             md::setMember(m, "conversion", std::move(conv));
             replaceReceiptBytes(md::encodeRecord(m));
-            const auto rep = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(), applyArgs);
-            QCOMPARE(rep.exitCode, 1);
-            QCOMPARE(rep.json.value(u"code"_s).toString(), u"Storage"_s);
-            QVERIFY(rep.json.value(u"error"_s).toString().contains(u"Ambiguous"_s));
+            const auto rep = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(), applyArgs);
+            NT_COMPARE(rep.exitCode, 1);
+            NT_COMPARE(nj::getString(rep.json, "code"), "Storage");
+            NT_VERIFY((nj::getString(rep.json, "error").find("Ambiguous") != std::string::npos));
         }
 
         // 4. Missing chunk row, corrupt chunk CBOR, and valid-CBOR chunk with tampered checksum -> all rejected.
@@ -3572,7 +3558,7 @@ for raw in sys.stdin:
             md::setMember(m, "changed", md::Value{true});
             md::setMember(m, "revisions", md::Value{md::Value::Array{}});
             auto conv = md::object();
-            md::setMember(conv, "plan-digest", md::stringValue(digest.toStdString()));
+            md::setMember(conv, "plan-digest", md::stringValue(digest));
             md::setMember(conv, "frontier-before", md::Value{std::uint64_t{0}});
             md::setMember(conv, "frontier-after", md::Value{std::uint64_t{1}});
             md::setMember(conv, "planned-actions", md::Value{std::uint64_t{1}});
@@ -3582,36 +3568,34 @@ for raw in sys.stdin:
             md::setMember(m, "conversion", std::move(conv));
             replaceReceiptBytes(md::encodeRecord(m));
             // Missing chunk row:
-            const auto repMissing = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(), applyArgs);
-            QCOMPARE(repMissing.exitCode, 1);
-            QCOMPARE(repMissing.json.value(u"code"_s).toString(), u"Storage"_s);
-            QVERIFY(repMissing.json.value(u"error"_s).toString().contains(u"Missing"_s));
+            const auto repMissing = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(), applyArgs);
+            NT_COMPARE(repMissing.exitCode, 1);
+            NT_COMPARE(nj::getString(repMissing.json, "code"), "Storage");
+            NT_VERIFY((nj::getString(repMissing.json, "error").find("Missing") != std::string::npos));
 
             // Corrupt CBOR chunk row:
-            const QString chunkId = u"s1-identity-conversion-chunk/1:"_s + digest + u":0"_s;
-            runSql(dbFile, QStringLiteral(
-                "INSERT INTO ops_command VALUES('%1','catalogue',X'00',X'ff',1);").arg(chunkId));
-            const auto repCorruptChunk = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(), applyArgs);
-            QCOMPARE(repCorruptChunk.exitCode, 1);
-            QCOMPARE(repCorruptChunk.json.value(u"code"_s).toString(), u"Storage"_s);
-            QVERIFY(repCorruptChunk.json.value(u"error"_s).toString().contains(u"Corrupt"_s));
+            const std::string chunkId = "s1-identity-conversion-chunk/1:" + digest + ":0";
+            runSql(dbFile, fmtSql(
+                "INSERT INTO ops_command VALUES('%1','catalogue',X'00',X'ff',1);", {chunkId}));
+            const auto repCorruptChunk = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(), applyArgs);
+            NT_COMPARE(repCorruptChunk.exitCode, 1);
+            NT_COMPARE(nj::getString(repCorruptChunk.json, "code"), "Storage");
+            NT_VERIFY((nj::getString(repCorruptChunk.json, "error").find("Corrupt") != std::string::npos));
 
             // Valid CBOR chunk row whose assembled JSON fails SHA-256 verification:
             auto chunkVal = md::object();
-            md::setMember(chunkVal, "plan-digest", md::stringValue(digest.toStdString()));
+            md::setMember(chunkVal, "plan-digest", md::stringValue(digest));
             md::setMember(chunkVal, "index", md::Value{std::uint64_t{0}});
             md::setMember(chunkVal, "data", md::Value{md::Bytes{'{', '}'}});
             auto chunkWrap = md::object();
             md::setMember(chunkWrap, "conversion-chunk", std::move(chunkVal));
             const auto chunkRaw = md::encodeRecord(chunkWrap);
-            const QByteArray chunkHex = QByteArray(reinterpret_cast<const char *>(chunkRaw.data()),
-                                                   static_cast<qsizetype>(chunkRaw.size())).toHex();
-            runSql(dbFile, QStringLiteral("UPDATE ops_command SET result=X'%1' WHERE client_id='%2';")
-                .arg(QString::fromLatin1(chunkHex), chunkId));
-            const auto repTampered = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(), applyArgs);
-            QCOMPARE(repTampered.exitCode, 1);
-            QCOMPARE(repTampered.json.value(u"code"_s).toString(), u"Storage"_s);
-            QVERIFY(repTampered.json.value(u"error"_s).toString().contains(u"checksum"_s));
+            const std::string chunkHex = hexEncodeBytes(chunkRaw);
+            runSql(dbFile, fmtSql("UPDATE ops_command SET result=X'%1' WHERE client_id='%2';", {chunkHex, chunkId}));
+            const auto repTampered = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(), applyArgs);
+            NT_COMPARE(repTampered.exitCode, 1);
+            NT_COMPARE(nj::getString(repTampered.json, "code"), "Storage");
+            NT_VERIFY((nj::getString(repTampered.json, "error").find("checksum") != std::string::npos));
         }
     }
 
@@ -3641,19 +3625,19 @@ for raw in sys.stdin:
         // Tight budget forces truncation while preserving counts, digest, and applied_sentinels.
         constexpr std::size_t kBudget = 4096;
         const std::string bounded = domain::serializeBoundedConversionReportJson(report, kBudget);
-        QVERIFY(!bounded.empty());
-        QVERIFY(bounded.size() <= kBudget);
+        NT_VERIFY(!bounded.empty());
+        NT_VERIFY(bounded.size() <= kBudget);
 
-        const auto parsed = QJsonDocument::fromJson(QByteArray::fromStdString(bounded));
-        QVERIFY(parsed.isObject());
-        const auto obj = parsed.object();
-        QCOMPARE(obj.value(u"report_truncated"_s).toBool(), true);
-        QCOMPARE(obj.value(u"plan_digest"_s).toString(), QString::fromStdString(report.planDigest));
-        QCOMPARE(obj.value(u"counts"_s).toObject().value(u"unproved_account_rows"_s).toInt(), 100);
-        QCOMPARE(obj.value(u"counts"_s).toObject().value(u"collision_groups_resolved"_s).toInt(), 100);
-        QCOMPARE(obj.value(u"applied_sentinels"_s).toArray().size(), 1);
-        QVERIFY(obj.value(u"unproved_rows"_s).toArray().size() < 100);
-        QVERIFY(obj.value(u"retired_v29_mappings"_s).toArray().size() < 100);
+        const auto parsed = nj::parseJsonObject(bounded);
+        NT_VERIFY(parsed.has_value());
+        const auto &obj = *parsed;
+        NT_COMPARE(nj::getBool(obj, "report_truncated"), true);
+        NT_COMPARE(nj::getString(obj, "plan_digest"), report.planDigest);
+        NT_COMPARE(nj::getInt(nj::getObjectOrEmpty(obj, "counts"), "unproved_account_rows"), 100);
+        NT_COMPARE(nj::getInt(nj::getObjectOrEmpty(obj, "counts"), "collision_groups_resolved"), 100);
+        NT_COMPARE(static_cast<int>(nj::getArrayOrEmpty(obj, "applied_sentinels").size()), 1);
+        NT_VERIFY(static_cast<int>(nj::getArrayOrEmpty(obj, "unproved_rows").size()) < 100);
+        NT_VERIFY(static_cast<int>(nj::getArrayOrEmpty(obj, "retired_v29_mappings").size()) < 100);
 
         // Impossibly tiny budget fails closed with ResourceRefused.
         bool refused = false;
@@ -3662,16 +3646,16 @@ for raw in sys.stdin:
         } catch (const domain::detail::Failure &err) {
             refused = err.error.code == domain::CoreErrorCode::ResourceRefused;
         }
-        QVERIFY(refused);
+        NT_VERIFY(refused);
     }
 
     void projectionValidityRejectsDistinctPublicListingInAccountCoord()
     {
         IsolatedPair pair;
-        QVERIFY(pair.init(this));
+        NT_VERIFY(pair.init());
 
-        const QString extDir = pair.root.filePath(u"manifests"_s);
-        QVERIFY(writeManifest(extDir, u"org.muzaiten.ytm"_s, ytmManifestServiceFields()));
+        const std::string extDir = pair.filePath("manifests");
+        NT_VERIFY(writeManifest(extDir, "org.muzaiten.ytm", ytmManifestServiceFields()));
 
         const std::int64_t nowMs = 1796241100000LL;
         const std::string keyVid = "ProjPubV001";
@@ -3680,7 +3664,7 @@ for raw in sys.stdin:
         const std::string recAcct = md::TypeId::mint("recording").format();
         const std::string lstPubDistinct = md::TypeId::mint("listing").format();
 
-        QVERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
+        NT_VERIFY(pair.withOwner([&](domain::DomainCoordinator &owner) {
             domain::AdmitCatalogue batch;
             batch.origin = pair.writerOrigin;
             batch.records.push_back({md::RecordKind::Recording, encodeAnchor(recPub)});
@@ -3689,32 +3673,29 @@ for raw in sys.stdin:
             batch.records.push_back({md::RecordKind::Listing, encodeListing(lstPubDistinct, "youtube", keyVid, "public")});
             batch.records.push_back({md::RecordKind::Link,
                 encodeLink(md::TypeId::mint("link").format(), pair.writerOrigin, nowMs, lstPubTarget, "listing-of", recPub, "accepted")});
-            return IsolatedPair::submitSync(owner, this, domain::CoreCommand{"seed-proj-pub", std::move(batch), {}});
+            return IsolatedPair::submitSync(owner, domain::CoreCommand{"seed-proj-pub", std::move(batch), {}});
         }));
 
-        const QString dbFile = QString::fromStdString(pair.corePath->filePath());
+        const std::string dbFile = pair.corePath->filePath();
         // Account-scoped observation coordinate points to a distinct held scope="public" listing.
-        runSql(dbFile, QStringLiteral(
+        runSql(dbFile, fmtSql(
             "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','conn-a','youtube','video','%1','recording','%2');"
-            "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','conn-a','youtube-music','video','%1','listing','%3');")
-            .arg(QString::fromStdString(keyVid), QString::fromStdString(recAcct), QString::fromStdString(lstPubDistinct)));
+            "INSERT INTO ops_observation_identity VALUES(1,'org.muzaiten.ytm','conn-a','youtube-music','video','%1','listing','%3');", {keyVid, recAcct, lstPubDistinct}));
 
-        const auto dry = runMuzaitenCtl(pair.root.path(), pair.runtimeDir, pair.generation.text(),
-            {u"--json"_s, u"identity"_s, u"convert-extension-observations"_s, u"--extensions-path"_s, extDir});
-        QVERIFY2(dry.exitCode == 0, dry.diag().constData());
-        QCOMPARE(dry.json.value(u"planned_actions"_s).toInt(), 0);
-        const QJsonArray anomalies = dry.json.value(u"anomalies"_s).toArray();
+        const auto dry = runMuzaitenCtl(pair.rootPath(), pair.runtimeDir, pair.generation.text(),
+            {"--json", "identity", "convert-extension-observations", "--extensions-path", extDir});
+        NT_VERIFY2(dry.exitCode == 0, dry.diag().c_str());
+        NT_COMPARE(nj::getInt(dry.json, "planned_actions"), 0);
+        const nj::Json anomalies = nj::getArrayOrEmpty(dry.json, "anomalies");
         bool sawPublicListingAnomaly = false;
-        for (const QJsonValue &v : anomalies) {
-            const auto obj = v.toObject();
-            if (obj.value(u"code"_s).toString() == u"conflicting_public_listing_in_account_coord"_s) {
+        for (const nj::Json &v : anomalies) {
+            const auto obj = v;
+            if (nj::getString(obj, "code") == "conflicting_public_listing_in_account_coord") {
                 sawPublicListingAnomaly = true;
             }
         }
-        QVERIFY2(sawPublicListingAnomaly,
-            qPrintable(QString::fromUtf8(QJsonDocument(anomalies).toJson(QJsonDocument::Compact))));
+        NT_VERIFY2(sawPublicListingAnomaly, nj::dumpJson(anomalies).c_str());
     }
 };
 
-QTEST_GUILESS_MAIN(TestS1IdentityConversion)
-#include "test_s1_identity_conversion.moc"
+NT_MAIN(TestS1IdentityConversion)

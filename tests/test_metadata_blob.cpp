@@ -1,11 +1,21 @@
+#include "NativeTest.h"
 #include "core/MetadataBlob.h"
 
-#include <QTest>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
 
-class MetadataBlobTest final : public QObject {
-    Q_OBJECT
+class MetadataBlobTest final {
+public:
+    NT_SUITE(MetadataBlobTest)
+        NT_CASE(roundTripsTagsAndTech)
+        NT_CASE(preservesMultiValuedTags)
+        NT_CASE(emptyMetadataIsEmpty)
+        NT_CASE(decodeRejectsGarbage)
+    NT_END_SUITE()
 
-private slots:
     void roundTripsTagsAndTech();
     void preservesMultiValuedTags();
     void emptyMetadataIsEmpty();
@@ -15,7 +25,7 @@ private slots:
 void MetadataBlobTest::roundTripsTagsAndTech()
 {
     MetadataBlob::FullMetadata original;
-    original.tags.emplace("TITLE", std::vector<std::string>{"Björk — Jóga"});
+    original.tags.emplace("TITLE", std::vector<std::string>{"Björk - Jóga"});
     original.tags.emplace("ALBUMARTIST", std::vector<std::string>{"Björk"});
     original.tags.emplace("MUSICBRAINZ_TRACKID", std::vector<std::string>{"abc-123"});
     original.bitrateKbps = 1024;
@@ -25,18 +35,18 @@ void MetadataBlobTest::roundTripsTagsAndTech()
     original.codec = "flac";
 
     const MetadataBlob::Encoded encoded = MetadataBlob::encode(original);
-    QVERIFY(!encoded.data.empty());
-    QVERIFY(encoded.rawSize > 0);
+    NT_VERIFY(!encoded.data.empty());
+    NT_VERIFY(encoded.rawSize > 0);
 
     const MetadataBlob::FullMetadata decoded = MetadataBlob::decode(encoded.data, encoded.rawSize);
-    QCOMPARE(decoded.tags.at("TITLE"), (std::vector<std::string>{"Björk — Jóga"}));
-    QCOMPARE(decoded.tags.at("ALBUMARTIST"), (std::vector<std::string>{"Björk"}));
-    QCOMPARE(decoded.tags.at("MUSICBRAINZ_TRACKID"), (std::vector<std::string>{"abc-123"}));
-    QCOMPARE(decoded.bitrateKbps, 1024);
-    QCOMPARE(decoded.sampleRateHz, 44100);
-    QCOMPARE(decoded.channels, 2);
-    QCOMPARE(decoded.bitDepth, 24);
-    QCOMPARE(decoded.codec, std::string("flac"));
+    NT_COMPARE(decoded.tags.at("TITLE"), (std::vector<std::string>{"Björk - Jóga"}));
+    NT_COMPARE(decoded.tags.at("ALBUMARTIST"), (std::vector<std::string>{"Björk"}));
+    NT_COMPARE(decoded.tags.at("MUSICBRAINZ_TRACKID"), (std::vector<std::string>{"abc-123"}));
+    NT_COMPARE(decoded.bitrateKbps, 1024);
+    NT_COMPARE(decoded.sampleRateHz, 44100);
+    NT_COMPARE(decoded.channels, 2);
+    NT_COMPARE(decoded.bitDepth, 24);
+    NT_COMPARE(decoded.codec, std::string("flac"));
 }
 
 void MetadataBlobTest::preservesMultiValuedTags()
@@ -48,23 +58,23 @@ void MetadataBlobTest::preservesMultiValuedTags()
     const MetadataBlob::Encoded encoded = MetadataBlob::encode(original);
     const MetadataBlob::FullMetadata decoded = MetadataBlob::decode(encoded.data, encoded.rawSize);
 
-    QCOMPARE(decoded.tags.at("ARTIST").size(), std::size_t{3});
-    QCOMPARE(decoded.tags.at("ARTIST").at(2), std::string("C"));
-    QCOMPARE(decoded.tags.at("GENRE").size(), std::size_t{2});
+    NT_COMPARE(decoded.tags.at("ARTIST").size(), std::size_t{3});
+    NT_COMPARE(decoded.tags.at("ARTIST").at(2), std::string("C"));
+    NT_COMPARE(decoded.tags.at("GENRE").size(), std::size_t{2});
 }
 
 void MetadataBlobTest::emptyMetadataIsEmpty()
 {
     MetadataBlob::FullMetadata empty;
-    QVERIFY(MetadataBlob::isEmpty(empty));
+    NT_VERIFY(MetadataBlob::isEmpty(empty));
 
     MetadataBlob::FullMetadata withTech;
     withTech.sampleRateHz = 48000;
-    QVERIFY(!MetadataBlob::isEmpty(withTech));
+    NT_VERIFY(!MetadataBlob::isEmpty(withTech));
 
     MetadataBlob::FullMetadata withBitDepth;
     withBitDepth.bitDepth = 24;
-    QVERIFY(!MetadataBlob::isEmpty(withBitDepth));
+    NT_VERIFY(!MetadataBlob::isEmpty(withBitDepth));
 }
 
 void MetadataBlobTest::decodeRejectsGarbage()
@@ -72,8 +82,7 @@ void MetadataBlobTest::decodeRejectsGarbage()
     const std::string garbage = "not a zstd frame";
     const MetadataBlob::FullMetadata decoded = MetadataBlob::decode(
         std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(garbage.data()), garbage.size()), 100);
-    QVERIFY(MetadataBlob::isEmpty(decoded));
+    NT_VERIFY(MetadataBlob::isEmpty(decoded));
 }
 
-QTEST_MAIN(MetadataBlobTest)
-#include "test_metadata_blob.moc"
+NT_MAIN(MetadataBlobTest)

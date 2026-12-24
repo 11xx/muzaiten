@@ -1,19 +1,41 @@
+#include "NativeTest.h"
+#include "NativeTestSupport.h"
+#include "native/BinaryStream.h"
+#include "native/Utf8.h"
 #include "search/IndexCache.h"
 
-#include <QDataStream>
-#include <QDir>
-#include <QFile>
-#include <QTemporaryDir>
-#include <QtTest>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <vector>
 
 using namespace Search;
 
-class TestIndexCache : public QObject {
-    Q_OBJECT
+class TestIndexCache final {
+public:
+    NT_SUITE(TestIndexCache)
+        NT_CASE(stagedWritePublishesOnlyWhenAccepted)
+        NT_CASE(canceledPreparationPreservesPublishedCache)
+        NT_DATA_CASE(roundTrip)
+        NT_CASE(largeRecordsSplitBySize)
+        NT_CASE(recordsSplitBeforeOverflow)
+        NT_CASE(oversizedHeaderStringRejected)
+        NT_DATA_CASE(corruption)
+    NT_END_SUITE()
+
 private:
     static CacheSignature signature()
     {
-        return {IndexCache::kFormatVersion, 7, 19, "db", "/isolated/library.sqlite", 42};
+        CacheSignature sig{};
+        sig.formatVersion = IndexCache::kFormatVersion;
+        sig.foldVersion = 7;
+        sig.schemaVersion = 19;
+        sig.databaseId = "db";
+        sig.databasePath = "/isolated/library.sqlite";
+        sig.contentRevision = 42;
+        return sig;
     }
 
     static SearchRecord record(int i)
@@ -49,7 +71,7 @@ private:
 
     static void equal(const SearchRecord &a, const SearchRecord &b)
     {
-#define FIELD(name) QCOMPARE(a.name, b.name)
+#define FIELD(name) NT_COMPARE(a.name, b.name)
         FIELD(title); FIELD(artistName); FIELD(albumArtistName); FIELD(albumTitle);
         FIELD(date); FIELD(filename); FIELD(path); FIELD(normTitle); FIELD(normArtist);
         FIELD(normAlbumArtist); FIELD(normAlbum); FIELD(normFilename); FIELD(normPath);
@@ -59,149 +81,187 @@ private:
 #undef FIELD
     }
 
-    static QByteArray bytes(const QString &path)
+    static std::vector<std::uint8_t> bytes(const std::filesystem::path &path)
     {
-        QFile file(path);
-        if (!file.open(QIODevice::ReadOnly)) return {};
-        return file.readAll();
+        return nt::readFileBytes(path).value_or(std::vector<std::uint8_t>{});
     }
 
-    static void readHeader(QDataStream &stream)
+    static std::size_t fileCount(const std::filesystem::path &dir)
     {
-        quint32 magic, version, fold;
-        qint32 schema;
-        QString id, dbPath, contentToken, generation, origin, scope;
-        qint64 revision, catalogueRevision;
-        stream >> magic >> version >> fold >> schema >> id >> dbPath >> revision
-               >> contentToken >> generation >> origin >> scope >> catalogueRevision;
+        std::size_t count = 0;
+        for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+            if (entry.is_regular_file()) ++count;
+        }
+        return count;
+    }
+
+    static bool skipQDataStreamString(muzaiten::native::BinaryReader &r)
+    {
+        std::uint32_t byteLen = 0;
+        if (!r.readBe32(byteLen)) return false;
+        if (byteLen == 0xFFFFFFFFu || byteLen == 0) return true;
+        return r.skip(byteLen);
+    }
+
+    static void writeQDataStreamString(muzaiten::native::BinaryWriter &w, std::string_view utf8)
+    {
+        if (utf8.empty()) {
+            w.writeBe32(0);
+            return;
+        }
+        const std::u16string wide = muzaiten::native::utf8ToUtf16Lossy(utf8);
+        w.writeBe32(static_cast<std::uint32_t>(wide.size() * 2U));
+        for (const char16_t ch : wide) {
+            w.writeBe16(static_cast<std::uint16_t>(ch));
+        }
+    }
+
+    static bool readHeader(muzaiten::native::BinaryReader &r)
+    {
+        std::uint32_t magic = 0, version = 0, fold = 0, schema = 0;
+        std::uint64_t revision = 0, catalogueRevision = 0;
+        return r.readBe32(magic)
+            && r.readBe32(version)
+            && r.readBe32(fold)
+            && r.readBe32(schema)
+            && skipQDataStreamString(r) // id
+            && skipQDataStreamString(r) // dbPath
+            && r.readBe64(revision)
+            && skipQDataStreamString(r) // contentToken
+            && skipQDataStreamString(r) // generation
+            && skipQDataStreamString(r) // origin
+            && skipQDataStreamString(r) // scope
+            && r.readBe64(catalogueRevision);
     }
 
     // The raw size of every chunk in a cache file, in order.
-    static QVector<quint64> chunkRawSizes(const QString &path)
+    static std::vector<std::uint64_t> chunkRawSizes(const std::filesystem::path &path)
     {
-        QDataStream s(bytes(path));
-        s.setVersion(QDataStream::Qt_6_0);
-        readHeader(s);
-        quint64 total;
-        s >> total;
-        QVector<quint64> sizes;
-        while (s.status() == QDataStream::Ok) {
-            quint32 count = 0;
-            s >> count;
-            if (count == 0) break;
-            quint64 raw = 0, compressed = 0;
-            s >> raw >> compressed;
-            s.skipRawData(static_cast<int>(compressed));
+        const auto data = bytes(path);
+        muzaiten::native::BinaryReader r(data);
+        if (!readHeader(r)) return {};
+        std::uint64_t total = 0;
+        if (!r.readBe64(total)) return {};
+        std::vector<std::uint64_t> sizes;
+        while (r.ok()) {
+            std::uint32_t count = 0;
+            if (!r.readBe32(count) || count == 0) break;
+            std::uint64_t raw = 0, compressed = 0;
+            if (!r.readBe64(raw) || !r.readBe64(compressed)) break;
+            if (!r.skip(static_cast<std::size_t>(compressed))) break;
             sizes.push_back(raw);
         }
         return sizes;
     }
 
-    static bool replace(const QString &path, const QByteArray &data)
+    static bool replace(const std::filesystem::path &path, const std::vector<std::uint8_t> &data)
     {
-        QFile file(path);
-        return file.open(QIODevice::WriteOnly | QIODevice::Truncate)
-            && file.write(data) == data.size();
+        return nt::writeFile(path, data);
     }
 
-private slots:
+public:
     void stagedWritePublishesOnlyWhenAccepted()
     {
-        QTemporaryDir temp;
-        QVERIFY(temp.isValid());
-        const QString path = temp.filePath(QStringLiteral("index.cache"));
-        const std::string pathStd = path.toStdString();
-        QVERIFY(IndexCache::write(pathStd, signature(), {record(0)}));
+        nt::TempDir temp;
+        NT_VERIFY(temp.isValid());
+        const std::filesystem::path path = temp.filePath("index.cache");
+        const std::string pathStd = path.string();
+        NT_VERIFY(IndexCache::write(pathStd, signature(), {record(0)}));
         const auto original = bytes(path);
         {
             auto discarded = IndexCache::prepare(pathStd, signature(), {record(1)});
-            QVERIFY(discarded);
-            QCOMPARE(bytes(path), original);
+            NT_VERIFY(discarded != nullptr);
+            NT_COMPARE(bytes(path), original);
         }
-        QCOMPARE(bytes(path), original);
-        QCOMPARE(QDir(temp.path()).entryList(QDir::Files).size(), 1);
+        NT_COMPARE(bytes(path), original);
+        NT_COMPARE(fileCount(temp.path()), std::size_t{1});
         auto accepted = IndexCache::prepare(pathStd, signature(), {record(2)}, {}, {1});
-        QVERIFY(accepted);
-        QCOMPARE(bytes(path), original);
-        QVERIFY(accepted->publish());
-        QVERIFY(!accepted->publish());
+        NT_VERIFY(accepted != nullptr);
+        NT_COMPARE(bytes(path), original);
+        NT_VERIFY(accepted->publish());
+        NT_VERIFY(!accepted->publish());
         const auto loaded = IndexCache::read(pathStd);
-        QVERIFY(loaded.ok);
-        QCOMPARE(loaded.records.size(), std::size_t{1});
+        NT_VERIFY(loaded.ok);
+        NT_COMPARE(loaded.records.size(), std::size_t{1});
         equal(loaded.records.front(), record(2));
-        QCOMPARE(QDir(temp.path()).entryList(QDir::Files).size(), 1);
+        NT_COMPARE(fileCount(temp.path()), std::size_t{1});
     }
 
     void canceledPreparationPreservesPublishedCache()
     {
-        QTemporaryDir temp;
-        QVERIFY(temp.isValid());
-        const QString path = temp.filePath(QStringLiteral("index.cache"));
-        const std::string pathStd = path.toStdString();
-        QVERIFY(IndexCache::write(pathStd, signature(), {record(0)}));
+        nt::TempDir temp;
+        NT_VERIFY(temp.isValid());
+        const std::filesystem::path path = temp.filePath("index.cache");
+        const std::string pathStd = path.string();
+        NT_VERIFY(IndexCache::write(pathStd, signature(), {record(0)}));
         const auto original = bytes(path);
         int checks = 0;
         auto canceled = IndexCache::prepare(pathStd, signature(), {record(1), record(2)},
-                                           [&checks] { return ++checks >= 3; }, {1});
-        QVERIFY(!canceled);
-        QCOMPARE(bytes(path), original);
-        QCOMPARE(QDir(temp.path()).entryList(QDir::Files).size(), 1);
+            [&checks] { return ++checks >= 3; }, {1});
+        NT_VERIFY(canceled == nullptr);
+        NT_COMPARE(bytes(path), original);
+        NT_COMPARE(fileCount(temp.path()), std::size_t{1});
     }
 
     void roundTrip_data()
     {
-        QTest::addColumn<int>("count");
-        QTest::newRow("empty") << 0;
-        QTest::newRow("partial") << 7;
-        QTest::newRow("exact-multiple") << 6;
+        nt::addRow("empty", 0);
+        nt::addRow("partial", 7);
+        nt::addRow("exact-multiple", 6);
     }
 
     void roundTrip()
     {
-        QFETCH(int, count);
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        const std::string pathStd = dir.filePath(QStringLiteral("index.cache")).toStdString();
+        const int count = nt::fetch<int>();
+        nt::TempDir dir;
+        NT_VERIFY(dir.isValid());
+        const std::string pathStd = dir.filePathString("index.cache");
         std::vector<SearchRecord> original;
         for (int i = 0; i < count; ++i) original.push_back(record(i));
-        QVERIFY(IndexCache::write(pathStd, signature(), original, {3}));
+        NT_VERIFY(IndexCache::write(pathStd, signature(), original, {3}));
         std::vector<SearchRecord> streamed;
         CacheSignature stored;
-        QVERIFY(IndexCache::forEachRecord(pathStd, &stored,
+        NT_VERIFY(IndexCache::forEachRecord(pathStd, &stored,
             [&streamed](SearchRecord r) { streamed.push_back(std::move(r)); }, &signatureValue));
-        QCOMPARE(stored, signature());
-        QCOMPARE(streamed.size(), original.size());
-        for (int i = 0; i < count; ++i) equal(streamed[static_cast<std::size_t>(i)], original[static_cast<std::size_t>(i)]);
+        NT_COMPARE(stored, signature());
+        NT_COMPARE(streamed.size(), original.size());
+        for (int i = 0; i < count; ++i) {
+            equal(streamed[static_cast<std::size_t>(i)], original[static_cast<std::size_t>(i)]);
+        }
         std::vector<SearchRecord> ephemeral;
-        QVERIFY(IndexCache::forEachRecord(pathStd, nullptr,
+        NT_VERIFY(IndexCache::forEachRecord(pathStd, nullptr,
             [&ephemeral](SearchRecord r) { ephemeral.push_back(std::move(r)); },
             &signatureValue, IndexCache::ReadMode::Ephemeral));
-        QCOMPARE(ephemeral.size(), original.size());
-        for (int i = 0; i < count; ++i) equal(ephemeral[static_cast<std::size_t>(i)], original[static_cast<std::size_t>(i)]);
+        NT_COMPARE(ephemeral.size(), original.size());
+        for (int i = 0; i < count; ++i) {
+            equal(ephemeral[static_cast<std::size_t>(i)], original[static_cast<std::size_t>(i)]);
+        }
 
         CacheSignature stale = signatureValue;
         ++stale.contentRevision;
         int staleRows = 0;
-        QVERIFY(!IndexCache::forEachRecord(pathStd, nullptr,
+        NT_VERIFY(!IndexCache::forEachRecord(pathStd, nullptr,
             [&staleRows](SearchRecord) { ++staleRows; },
             &stale, IndexCache::ReadMode::Ephemeral));
-        QCOMPARE(staleRows, 0);
+        NT_COMPARE(staleRows, 0);
 
         const auto loaded = IndexCache::read(pathStd);
-        QVERIFY(loaded.ok);
-        QCOMPARE(loaded.signature, signature());
-        QCOMPARE(loaded.records.size(), original.size());
-        for (int i = 0; i < count; ++i) equal(loaded.records[static_cast<std::size_t>(i)], original[static_cast<std::size_t>(i)]);
+        NT_VERIFY(loaded.ok);
+        NT_COMPARE(loaded.signature, signature());
+        NT_COMPARE(loaded.records.size(), original.size());
+        for (int i = 0; i < count; ++i) {
+            equal(loaded.records[static_cast<std::size_t>(i)], original[static_cast<std::size_t>(i)]);
+        }
     }
 
     // Large records close a chunk by size before the record count is reached,
     // so no chunk grows toward the reader's per-chunk limit.
     void largeRecordsSplitBySize()
     {
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        const QString path = dir.filePath(QStringLiteral("large.cache"));
-        const std::string pathStd = path.toStdString();
+        nt::TempDir dir;
+        NT_VERIFY(dir.isValid());
+        const std::filesystem::path path = dir.filePath("large.cache");
+        const std::string pathStd = path.string();
         std::vector<SearchRecord> original;
         for (int i = 0; i < 3; ++i) {
             SearchRecord r = record(i);
@@ -209,21 +269,21 @@ private slots:
             r.normTitle = r.title;
             original.push_back(std::move(r));
         }
-        QVERIFY(IndexCache::write(pathStd, signature(), original));
+        NT_VERIFY(IndexCache::write(pathStd, signature(), original));
         // Each record serializes to about 12 MB, so the first chunk must close
         // after one record although the default count limit is far higher.
-        QDataStream s(bytes(path));
-        s.setVersion(QDataStream::Qt_6_0);
-        readHeader(s);
-        quint64 total;
-        quint32 firstCount;
-        s >> total >> firstCount;
-        QCOMPARE(s.status(), QDataStream::Ok);
-        QCOMPARE(total, quint64(3));
-        QCOMPARE(firstCount, quint32(1));
+        const auto data = bytes(path);
+        muzaiten::native::BinaryReader r(data);
+        NT_VERIFY(readHeader(r));
+        std::uint64_t total = 0;
+        std::uint32_t firstCount = 0;
+        NT_VERIFY(r.readBe64(total));
+        NT_VERIFY(r.readBe32(firstCount));
+        NT_COMPARE(total, std::uint64_t{3});
+        NT_COMPARE(firstCount, std::uint32_t{1});
         const auto loaded = IndexCache::read(pathStd);
-        QVERIFY(loaded.ok);
-        QCOMPARE(loaded.records.size(), original.size());
+        NT_VERIFY(loaded.ok);
+        NT_COMPARE(loaded.records.size(), original.size());
         for (std::size_t i = 0; i < original.size(); ++i) equal(loaded.records[i], original[i]);
     }
 
@@ -231,116 +291,110 @@ private slots:
     // a new chunk; only a record larger than a whole chunk is refused.
     void recordsSplitBeforeOverflow()
     {
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        const QString path = dir.filePath(QStringLiteral("split.cache"));
-        const std::string pathStd = path.toStdString();
+        nt::TempDir dir;
+        NT_VERIFY(dir.isValid());
+        const std::filesystem::path path = dir.filePath("split.cache");
+        const std::string pathStd = path.string();
         const IndexCache::ChunkLimits limits{4096, 100'000, 100'000};
         std::vector<SearchRecord> records{record(0), record(1)};
         records[0].title = std::string(20'000, 'a');
         records[1].title = std::string(35'000, 'b');
-        QVERIFY(IndexCache::write(pathStd, signature(), records, limits));
-        const QVector<quint64> sizes = chunkRawSizes(path);
-        QCOMPARE(sizes.size(), 2);
-        for (const quint64 size : sizes) QVERIFY(size <= limits.maxBytes);
+        NT_VERIFY(IndexCache::write(pathStd, signature(), records, limits));
+        const std::vector<std::uint64_t> sizes = chunkRawSizes(path);
+        NT_COMPARE(sizes.size(), std::size_t{2});
+        for (const std::uint64_t size : sizes) NT_VERIFY(size <= limits.maxBytes);
         const auto loaded = IndexCache::read(pathStd);
-        QVERIFY(loaded.ok);
-        QCOMPARE(loaded.records.size(), records.size());
+        NT_VERIFY(loaded.ok);
+        NT_COMPARE(loaded.records.size(), records.size());
         for (std::size_t i = 0; i < records.size(); ++i) equal(loaded.records[i], records[i]);
 
         records.push_back(record(2));
         records.back().title = std::string(60'000, 'c');
-        QVERIFY(!IndexCache::write(pathStd, signature(), records, limits));
+        NT_VERIFY(!IndexCache::write(pathStd, signature(), records, limits));
     }
 
     // The header's identity strings are bounded before they are decoded.
     void oversizedHeaderStringRejected()
     {
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        const QString path = dir.filePath(QStringLiteral("header.cache"));
-        const std::string pathStd = path.toStdString();
+        nt::TempDir dir;
+        NT_VERIFY(dir.isValid());
+        const std::filesystem::path path = dir.filePath("header.cache");
+        const std::string pathStd = path.string();
         CacheSignature sig = signature();
         sig.databaseId = std::string(40'000, 'x');
-        QVERIFY(!IndexCache::write(pathStd, sig, {record(0)}));
+        NT_VERIFY(!IndexCache::write(pathStd, sig, {record(0)}));
 
-        QByteArray data;
-        {
-            QDataStream out(&data, QIODevice::WriteOnly);
-            out.setVersion(QDataStream::Qt_6_0);
-            out << quint32(0x4D5A5349) << sig.formatVersion << sig.foldVersion << sig.schemaVersion
-                << QString::fromStdString(sig.databaseId) << QString::fromStdString(sig.databasePath) << qint64(sig.contentRevision)
-                << quint64(0) << quint32(0);
-        }
-        QVERIFY(replace(path, data));
-        QVERIFY(!IndexCache::read(pathStd).ok);
+        muzaiten::native::BinaryWriter out;
+        out.writeBe32(0x4D5A5349U);
+        out.writeBe32(sig.formatVersion);
+        out.writeBe32(sig.foldVersion);
+        out.writeBe32(static_cast<std::uint32_t>(sig.schemaVersion));
+        writeQDataStreamString(out, sig.databaseId);
+        writeQDataStreamString(out, sig.databasePath);
+        out.writeBe64(static_cast<std::uint64_t>(sig.contentRevision));
+        out.writeBe64(0);
+        out.writeBe32(0);
+        NT_VERIFY(replace(path, out.bytes()));
+        NT_VERIFY(!IndexCache::read(pathStd).ok);
     }
 
     void corruption_data()
     {
-        QTest::addColumn<QString>("kind");
         for (const char *name : {"truncated-chunk", "oversized-raw", "wrong-total",
-                                 "missing-end", "trailing", "format-2"})
-            QTest::newRow(name) << QString::fromLatin1(name);
+                                 "missing-end", "trailing", "format-2"}) {
+            nt::addRow(name, std::string(name));
+        }
     }
 
     void corruption()
     {
-        QFETCH(QString, kind);
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        const QString path = dir.filePath(QStringLiteral("index.cache"));
-        const std::string pathStd = path.toStdString();
+        const auto &kind = nt::fetch<std::string>();
+        nt::TempDir dir;
+        NT_VERIFY(dir.isValid());
+        const std::filesystem::path path = dir.filePath("index.cache");
+        const std::string pathStd = path.string();
         std::vector<SearchRecord> records;
         for (int i = 0; i < 5; ++i) records.push_back(record(i));
-        QVERIFY(IndexCache::write(pathStd, signature(), records, {2}));
-        QByteArray data = bytes(path);
-        QVERIFY(!data.isEmpty());
-        QDataStream s(data);
-        s.setVersion(QDataStream::Qt_6_0);
-        readHeader(s);
-        quint64 total;
-        const qsizetype totalOffset = s.device()->pos();
-        s >> total;
-        const qsizetype chunkOffset = s.device()->pos();
-        quint32 count;
-        s >> count;
-        const qsizetype rawOffset = s.device()->pos();
-        if (kind == QStringLiteral("truncated-chunk")) data.truncate(data.size() / 2);
-        else if (kind == QStringLiteral("oversized-raw")) {
-            QDataStream out(&data, QIODevice::ReadWrite);
-            out.setVersion(QDataStream::Qt_6_0);
-            out.device()->seek(rawOffset);
-            out << quint64(65ull * 1024 * 1024);
-        } else if (kind == QStringLiteral("wrong-total")) {
-            QDataStream out(&data, QIODevice::ReadWrite);
-            out.setVersion(QDataStream::Qt_6_0);
-            out.device()->seek(totalOffset);
-            out << quint64(total + 1);
-        } else if (kind == QStringLiteral("missing-end")) data.chop(sizeof(quint32));
-        else if (kind == QStringLiteral("trailing")) data.append('x');
-        else if (kind == QStringLiteral("format-2")) {
-            QDataStream out(&data, QIODevice::ReadWrite);
-            out.setVersion(QDataStream::Qt_6_0);
-            out.device()->seek(sizeof(quint32));
-            out << quint32(2);
+        NT_VERIFY(IndexCache::write(pathStd, signature(), records, {2}));
+        std::vector<std::uint8_t> data = bytes(path);
+        NT_VERIFY(!data.empty());
+        muzaiten::native::BinaryReader r(data);
+        NT_VERIFY(readHeader(r));
+        const std::size_t totalOffset = r.pos();
+        std::uint64_t total = 0;
+        NT_VERIFY(r.readBe64(total));
+        const std::size_t chunkOffset = r.pos();
+        std::uint32_t count = 0;
+        NT_VERIFY(r.readBe32(count));
+        const std::size_t rawOffset = r.pos();
+        if (kind == "truncated-chunk") {
+            data.resize(data.size() / 2);
+        } else if (kind == "oversized-raw") {
+            muzaiten::native::writeBe64(data.data() + rawOffset, 65ULL * 1024ULL * 1024ULL);
+        } else if (kind == "wrong-total") {
+            muzaiten::native::writeBe64(data.data() + totalOffset, total + 1);
+        } else if (kind == "missing-end") {
+            data.resize(data.size() - sizeof(std::uint32_t));
+        } else if (kind == "trailing") {
+            data.push_back(static_cast<std::uint8_t>('x'));
+        } else if (kind == "format-2") {
+            muzaiten::native::writeBe32(data.data() + sizeof(std::uint32_t), 2U);
         }
-        QVERIFY(chunkOffset > totalOffset);
-        QVERIFY(replace(path, data));
+        NT_VERIFY(chunkOffset > totalOffset);
+        NT_VERIFY(replace(path, data));
         int internedRows = 0;
-        QVERIFY(!IndexCache::forEachRecord(pathStd, nullptr,
+        NT_VERIFY(!IndexCache::forEachRecord(pathStd, nullptr,
             [&internedRows](SearchRecord) { ++internedRows; }));
         int ephemeralRows = 0;
-        QVERIFY(!IndexCache::forEachRecord(pathStd, nullptr,
+        NT_VERIFY(!IndexCache::forEachRecord(pathStd, nullptr,
             [&ephemeralRows](SearchRecord) { ++ephemeralRows; },
             nullptr, IndexCache::ReadMode::Ephemeral));
-        QCOMPARE(ephemeralRows, internedRows);
-        QVERIFY(!IndexCache::read(pathStd).ok);
+        NT_COMPARE(ephemeralRows, internedRows);
+        NT_VERIFY(!IndexCache::read(pathStd).ok);
     }
 
 private:
     const CacheSignature signatureValue = signature();
 };
 
-QTEST_GUILESS_MAIN(TestIndexCache)
-#include "test_index_cache.moc"
+NT_MAIN(TestIndexCache)

@@ -1,7 +1,9 @@
+#include "NativeTest.h"
+#include "NativeTestSupport.h"
 #include "features/QueryVectorCache.h"
 
-#include <QTemporaryDir>
-#include <QtTest>
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -18,11 +20,16 @@ std::vector<float> sampleVector()
 
 } // namespace
 
-class TestQueryVectorCache : public QObject
-{
-    Q_OBJECT
+class TestQueryVectorCache final {
+public:
+    NT_SUITE(TestQueryVectorCache)
+        NT_CASE(missThenStoreThenHit)
+        NT_CASE(normalizesWhitespace)
+        NT_CASE(rejectsIdentityMismatch)
+        NT_CASE(rejectsWrongDimension)
+        NT_CASE(survivesReopen)
+    NT_END_SUITE()
 
-private slots:
     void missThenStoreThenHit();
     void normalizesWhitespace();
     void rejectsIdentityMismatch();
@@ -32,61 +39,60 @@ private slots:
 
 void TestQueryVectorCache::missThenStoreThenHit()
 {
-    QTemporaryDir dir;
-    QueryVectorCache cache(dir.filePath(QStringLiteral("q.sqlite")).toStdString());
-    QVERIFY(cache.isOpen());
+    nt::TempDir dir;
+    QueryVectorCache cache(dir.filePathString("q.sqlite"));
+    NT_VERIFY(cache.isOpen());
 
-    QVERIFY(cache.lookup(identity(), "melancholic shoegaze").empty());
-    QVERIFY(cache.store(identity(), "melancholic shoegaze", sampleVector()));
-    QCOMPARE(cache.lookup(identity(), "melancholic shoegaze"), sampleVector());
+    NT_VERIFY(cache.lookup(identity(), "melancholic shoegaze").empty());
+    NT_VERIFY(cache.store(identity(), "melancholic shoegaze", sampleVector()));
+    NT_COMPARE(cache.lookup(identity(), "melancholic shoegaze"), sampleVector());
 }
 
 void TestQueryVectorCache::normalizesWhitespace()
 {
-    QTemporaryDir dir;
-    QueryVectorCache cache(dir.filePath(QStringLiteral("q.sqlite")).toStdString());
-    QVERIFY(cache.store(identity(), "  piano   jazz  ", sampleVector()));
-    QCOMPARE(cache.lookup(identity(), "piano jazz"), sampleVector());
+    nt::TempDir dir;
+    QueryVectorCache cache(dir.filePathString("q.sqlite"));
+    NT_VERIFY(cache.store(identity(), "  piano   jazz  ", sampleVector()));
+    NT_COMPARE(cache.lookup(identity(), "piano jazz"), sampleVector());
 }
 
 void TestQueryVectorCache::rejectsIdentityMismatch()
 {
-    QTemporaryDir dir;
-    QueryVectorCache cache(dir.filePath(QStringLiteral("q.sqlite")).toStdString());
-    QVERIFY(cache.store(identity(), "dark ambient", sampleVector()));
+    nt::TempDir dir;
+    QueryVectorCache cache(dir.filePathString("q.sqlite"));
+    NT_VERIFY(cache.store(identity(), "dark ambient", sampleVector()));
 
     QueryVectorCache::Identity revised = identity();
     revised.featureRevision = "clap-htsat-base-audio-window-v2";
-    QVERIFY(cache.lookup(revised, "dark ambient").empty());
+    NT_VERIFY(cache.lookup(revised, "dark ambient").empty());
 
     QueryVectorCache::Identity otherModel = identity();
     otherModel.model = "other-model";
-    QVERIFY(cache.lookup(otherModel, "dark ambient").empty());
+    NT_VERIFY(cache.lookup(otherModel, "dark ambient").empty());
 }
 
 void TestQueryVectorCache::rejectsWrongDimension()
 {
-    QTemporaryDir dir;
-    QueryVectorCache cache(dir.filePath(QStringLiteral("q.sqlite")).toStdString());
-    QVERIFY(!cache.store(identity(), "dark ambient", {0.5F, 0.5F}));
+    nt::TempDir dir;
+    QueryVectorCache cache(dir.filePathString("q.sqlite"));
+    NT_VERIFY(!cache.store(identity(), "dark ambient", {0.5F, 0.5F}));
 
-    QVERIFY(cache.store(identity(), "dark ambient", sampleVector()));
+    NT_VERIFY(cache.store(identity(), "dark ambient", sampleVector()));
     QueryVectorCache::Identity wider = identity();
     wider.vectorDimension = 8;
-    QVERIFY(cache.lookup(wider, "dark ambient").empty());
+    NT_VERIFY(cache.lookup(wider, "dark ambient").empty());
 }
 
 void TestQueryVectorCache::survivesReopen()
 {
-    QTemporaryDir dir;
-    const std::string path = dir.filePath(QStringLiteral("q.sqlite")).toStdString();
+    nt::TempDir dir;
+    const std::string path = dir.filePathString("q.sqlite");
     {
         QueryVectorCache cache(path);
-        QVERIFY(cache.store(identity(), "rainy morning", sampleVector()));
+        NT_VERIFY(cache.store(identity(), "rainy morning", sampleVector()));
     }
     QueryVectorCache cache(path);
-    QCOMPARE(cache.lookup(identity(), "rainy morning"), sampleVector());
+    NT_COMPARE(cache.lookup(identity(), "rainy morning"), sampleVector());
 }
 
-QTEST_MAIN(TestQueryVectorCache)
-#include "test_query_vector_cache.moc"
+NT_MAIN(TestQueryVectorCache)

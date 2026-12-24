@@ -1,12 +1,19 @@
+#include "NativeTest.h"
 #include "indexer/Dsp.h"
 #include "indexer/Fft.h"
 
-#include <QTest>
-
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <complex>
+#include <cstdint>
+#include <iomanip>
 #include <numbers>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
 
 // Ported 1:1 from the Rust original's unit tests (archived at
 // ~/code/muzaiten-dsp-rs); the C++ implementation reproduced the Rust
@@ -15,9 +22,9 @@
 namespace {
 
 // Deterministic xorshift noise in [-1, 1]; no external RNG dependency.
-std::vector<float> makeNoise(std::size_t len, quint64 seed)
+std::vector<float> makeNoise(std::size_t len, std::uint64_t seed)
 {
-    quint64 state = std::max<quint64>(seed, 1);
+    std::uint64_t state = std::max<std::uint64_t>(seed, 1);
     std::vector<float> out;
     out.reserve(len);
     for (std::size_t i = 0; i < len; ++i) {
@@ -97,7 +104,7 @@ std::vector<float> makeGappedTone()
 {
     const std::vector<float> tone = makeSine(880.0, 0.6, 4.0);
     std::vector<float> out(tone);
-    out.insert(out.end(), Dsp::kSampleRateHz * 2, 0.0F);
+    out.insert(out.end(), static_cast<std::size_t>(Dsp::kSampleRateHz) * 2U, 0.0F);
     out.insert(out.end(), tone.begin(), tone.end());
     return out;
 }
@@ -124,6 +131,13 @@ bool nearAbsolute(double actual, double expected, double tolerance)
     return std::abs(actual - expected) <= tolerance;
 }
 
+std::string fmt12(double v)
+{
+    std::ostringstream oss;
+    oss << std::setprecision(12) << v;
+    return oss.str();
+}
+
 struct GoldenRow {
     const char *fixture;
     std::optional<double> tempoBpm;
@@ -139,11 +153,32 @@ struct GoldenRow {
 
 } // namespace
 
-class DspTest : public QObject
-{
-    Q_OBJECT
+class DspTest final {
+public:
+    NT_SUITE(DspTest)
+        NT_CASE(tooShortInputYieldsNothing)
+        NT_CASE(silenceHasNoLoudnessEnergyOrTempo)
+        NT_CASE(loudDenseAudioOutranksQuietSparseAudioOnEnergy)
+        NT_CASE(clickTrackTempoIsRecovered)
+        NT_CASE(clickTrackOnsetRateMatchesClickDensity)
+        NT_CASE(sineEnergyLandsInTheMatchingStftBin)
+        NT_CASE(melFiltersAreNonnegativeAndCoverTheBand)
+        NT_CASE(sparseMelApplyMatchesDenseReferenceExactly)
+        NT_CASE(fullScaleSineLoudnessIsNearTheoreticalValue)
+        NT_CASE(halvingAmplitudeDropsLoudnessSixDb)
+        NT_CASE(steadyToneHasNegligibleBlockSpread)
+        NT_CASE(tempoRecoveredAcrossTheCommonRange)
+        NT_CASE(extremeTempoIsRecoveredUpToOctaveEquivalence)
+        NT_CASE(emptyOrFlatEnvelopeHasNoTempo)
+        NT_CASE(flatEnvelopeCountsNoOnsets)
+        NT_CASE(sineCentroidSitsAtItsFrequencyAndIsTonal)
+        NT_CASE(noiseIsFlatterAndBrighterThanALowSine)
+        NT_CASE(sineZeroCrossingRateTracksFrequency)
+        NT_CASE(cleanRoomRealFftMatchesV1Reference)
+        NT_CASE(v2ScalarsStayWithinMeasuredV1Tolerance)
+        NT_CASE(outsizedScratchIsReleasedAfterTheTrack)
+    NT_END_SUITE()
 
-private slots:
     void tooShortInputYieldsNothing();
     void silenceHasNoLoudnessEnergyOrTempo();
     void loudDenseAudioOutranksQuietSparseAudioOnEnergy();
@@ -169,52 +204,49 @@ private slots:
 
 void DspTest::tooShortInputYieldsNothing()
 {
-    QVERIFY(!Dsp::analyze(makeSine(440.0, 0.5, 1.0), Dsp::kSampleRateHz).has_value());
+    NT_VERIFY(!Dsp::analyze(makeSine(440.0, 0.5, 1.0), Dsp::kSampleRateHz).has_value());
 }
 
 void DspTest::silenceHasNoLoudnessEnergyOrTempo()
 {
     const auto features =
-        Dsp::analyze(std::vector<float>(Dsp::kSampleRateHz * 10, 0.0F), Dsp::kSampleRateHz);
-    QVERIFY(features.has_value());
-    QVERIFY(!features->loudnessLufs.has_value());
-    QVERIFY(!features->energy.has_value());
-    QVERIFY(!features->tempoBpm.has_value());
-    QCOMPARE(features->onsetRateHz, 0.0);
+        Dsp::analyze(std::vector<float>(static_cast<std::size_t>(Dsp::kSampleRateHz) * 10U, 0.0F), Dsp::kSampleRateHz);
+    NT_VERIFY(features.has_value());
+    NT_VERIFY(!features->loudnessLufs.has_value());
+    NT_VERIFY(!features->energy.has_value());
+    NT_VERIFY(!features->tempoBpm.has_value());
+    NT_COMPARE(features->onsetRateHz, 0.0);
 }
 
 void DspTest::loudDenseAudioOutranksQuietSparseAudioOnEnergy()
 {
-    const auto loud = Dsp::analyze(makeNoise(Dsp::kSampleRateHz * 10, 7), Dsp::kSampleRateHz);
-    std::vector<float> quietSamples = makeNoise(Dsp::kSampleRateHz * 10, 7);
+    const auto loud = Dsp::analyze(makeNoise(static_cast<std::size_t>(Dsp::kSampleRateHz) * 10U, 7), Dsp::kSampleRateHz);
+    std::vector<float> quietSamples = makeNoise(static_cast<std::size_t>(Dsp::kSampleRateHz) * 10U, 7);
     for (float &sample : quietSamples) {
         sample *= 0.01F;
     }
     const auto quiet = Dsp::analyze(quietSamples, Dsp::kSampleRateHz);
-    QVERIFY(loud.has_value() && quiet.has_value());
-    QVERIFY(loud->energy.value() > quiet->energy.value());
+    NT_VERIFY(loud.has_value() && quiet.has_value());
+    NT_VERIFY(loud->energy.value() > quiet->energy.value());
 }
 
 void DspTest::clickTrackTempoIsRecovered()
 {
     for (double bpm : {90.0, 120.0, 150.0}) {
         const auto features = Dsp::analyze(makeClicks(bpm, 30.0), Dsp::kSampleRateHz);
-        QVERIFY(features.has_value());
-        QVERIFY(features->tempoBpm.has_value());
-        QVERIFY2(std::abs(*features->tempoBpm - bpm) <= 3.0,
-                 qPrintable(QStringLiteral("expected ~%1 BPM, estimated %2")
-                                .arg(bpm)
-                                .arg(*features->tempoBpm)));
+        NT_VERIFY(features.has_value());
+        NT_VERIFY(features->tempoBpm.has_value());
+        NT_VERIFY2(std::abs(*features->tempoBpm - bpm) <= 3.0,
+            "expected ~" + std::to_string(bpm) + " BPM, estimated " + std::to_string(*features->tempoBpm));
     }
 }
 
 void DspTest::clickTrackOnsetRateMatchesClickDensity()
 {
     const auto features = Dsp::analyze(makeClicks(120.0, 30.0), Dsp::kSampleRateHz);
-    QVERIFY(features.has_value());
-    QVERIFY2(std::abs(features->onsetRateHz - 2.0) <= 0.4,
-             qPrintable(QStringLiteral("120 BPM clicks are 2 onsets/s, got %1")
-                            .arg(features->onsetRateHz)));
+    NT_VERIFY(features.has_value());
+    NT_VERIFY2(std::abs(features->onsetRateHz - 2.0) <= 0.4,
+        "120 BPM clicks are 2 onsets/s, got " + std::to_string(features->onsetRateHz));
 }
 
 void DspTest::sineEnergyLandsInTheMatchingStftBin()
@@ -230,29 +262,30 @@ void DspTest::sineEnergyLandsInTheMatchingStftBin()
             peakBin = k;
         }
     }
-    QVERIFY2(peakBin >= expectedBin - 1 && peakBin <= expectedBin + 1,
-             qPrintable(QStringLiteral("peak bin %1, expected ~%2").arg(peakBin).arg(expectedBin)));
+    NT_VERIFY2(peakBin >= expectedBin - 1 && peakBin <= expectedBin + 1,
+        "peak bin " + std::to_string(peakBin) + ", expected ~" + std::to_string(expectedBin));
 }
 
 void DspTest::melFiltersAreNonnegativeAndCoverTheBand()
 {
     const Dsp::MelBank bank = Dsp::MelBank::slaney(128, 2048, 22050.0);
-    QCOMPARE(bank.weights.size(), static_cast<std::size_t>(128));
+    NT_COMPARE(bank.weights.size(), std::size_t{128});
     for (const std::vector<double> &filter : bank.weights) {
         bool anyPositive = false;
         for (double w : filter) {
-            QVERIFY(w >= 0.0);
+            NT_VERIFY(w >= 0.0);
             anyPositive = anyPositive || w > 0.0;
         }
-        QVERIFY2(anyPositive, "empty mel filter");
+        NT_VERIFY2(anyPositive, "empty mel filter");
     }
 }
 
 void DspTest::sparseMelApplyMatchesDenseReferenceExactly()
 {
     const Dsp::MelBank bank = Dsp::MelBank::slaney(128, 2048, 22050.0);
-    const Dsp::PowerSpectrogram spec = Dsp::powerSpectrogram(makeNoise(Dsp::kSampleRateHz * 5, 11), 2048, 512);
-    QVERIFY(!spec.frames.empty());
+    const Dsp::PowerSpectrogram spec = Dsp::powerSpectrogram(
+        makeNoise(static_cast<std::size_t>(Dsp::kSampleRateHz) * 5U, 11), 2048, 512);
+    NT_VERIFY(!spec.frames.empty());
 
     const std::vector<double> &frame = spec.frames.at(spec.frames.size() / 2);
     std::vector<double> dense(bank.weights.size(), 0.0);
@@ -266,9 +299,9 @@ void DspTest::sparseMelApplyMatchesDenseReferenceExactly()
     }
 
     const std::vector<double> sparse = bank.apply(frame);
-    QCOMPARE(sparse.size(), dense.size());
+    NT_COMPARE(sparse.size(), dense.size());
     for (std::size_t i = 0; i < dense.size(); ++i) {
-        QCOMPARE(sparse[i], dense[i]);
+        NT_COMPARE(sparse[i], dense[i]);
     }
 }
 
@@ -277,9 +310,9 @@ void DspTest::fullScaleSineLoudnessIsNearTheoreticalValue()
     // Mean square of a full-scale sine is 0.5 -> 10log10(0.5) = -3.01, plus
     // the -0.691 offset; K-weighting is near-unity around 1 kHz.
     const Dsp::Loudness loudness = Dsp::gatedLoudness(makeSine(997.0, 1.0, 10.0), 22050.0);
-    QVERIFY(loudness.integratedLufs.has_value());
-    QVERIFY2(*loudness.integratedLufs >= -4.5 && *loudness.integratedLufs <= -2.8,
-             qPrintable(QStringLiteral("got %1 LUFS").arg(*loudness.integratedLufs)));
+    NT_VERIFY(loudness.integratedLufs.has_value());
+    NT_VERIFY2(*loudness.integratedLufs >= -4.5 && *loudness.integratedLufs <= -2.8,
+        "got " + std::to_string(*loudness.integratedLufs) + " LUFS");
 }
 
 void DspTest::halvingAmplitudeDropsLoudnessSixDb()
@@ -287,68 +320,68 @@ void DspTest::halvingAmplitudeDropsLoudnessSixDb()
     const Dsp::Loudness loud = Dsp::gatedLoudness(makeSine(997.0, 0.8, 10.0), 22050.0);
     const Dsp::Loudness soft = Dsp::gatedLoudness(makeSine(997.0, 0.4, 10.0), 22050.0);
     const double delta = *loud.integratedLufs - *soft.integratedLufs;
-    QVERIFY2(std::abs(delta - 6.02) < 0.1, qPrintable(QStringLiteral("delta %1").arg(delta)));
+    NT_VERIFY2(std::abs(delta - 6.02) < 0.1, "delta " + std::to_string(delta));
 }
 
 void DspTest::steadyToneHasNegligibleBlockSpread()
 {
     const Dsp::Loudness loudness = Dsp::gatedLoudness(makeSine(997.0, 0.5, 10.0), 22050.0);
-    QVERIFY(loudness.blockStdDb.value() < 0.2);
+    NT_VERIFY(loudness.blockStdDb.value() < 0.2);
 }
 
 void DspTest::tempoRecoveredAcrossTheCommonRange()
 {
     for (double bpm : {70.0, 90.0, 120.0, 150.0}) {
         const auto estimate = Dsp::estimateBpm(impulseEnvelope(bpm, kFrameRate, 60.0), kFrameRate);
-        QVERIFY(estimate.has_value());
-        QVERIFY2(std::abs(*estimate - bpm) <= 3.0,
-                 qPrintable(QStringLiteral("expected ~%1, got %2").arg(bpm).arg(*estimate)));
+        NT_VERIFY(estimate.has_value());
+        NT_VERIFY2(std::abs(*estimate - bpm) <= 3.0,
+            "expected ~" + std::to_string(bpm) + ", got " + std::to_string(*estimate));
     }
 }
 
 void DspTest::extremeTempoIsRecoveredUpToOctaveEquivalence()
 {
     // Past ~160 BPM the 120-centered log-normal prior may fold an estimate
-    // onto its half octave — the documented, expected behavior of a global
+    // onto its half octave: the documented, expected behavior of a global
     // tempo estimator. Pin that contract rather than exact recovery.
     const auto estimate = Dsp::estimateBpm(impulseEnvelope(180.0, kFrameRate, 60.0), kFrameRate);
-    QVERIFY(estimate.has_value());
+    NT_VERIFY(estimate.has_value());
     const double octaveError = std::abs(std::log2(*estimate) - std::log2(180.0));
     const double folded = std::abs(octaveError - 1.0);
-    QVERIFY2(std::min(octaveError, folded) < 0.05,
-             qPrintable(QStringLiteral("expected 180 or 90 BPM, got %1").arg(*estimate)));
+    NT_VERIFY2(std::min(octaveError, folded) < 0.05,
+        "expected 180 or 90 BPM, got " + std::to_string(*estimate));
 }
 
 void DspTest::emptyOrFlatEnvelopeHasNoTempo()
 {
-    QVERIFY(!Dsp::estimateBpm({}, kFrameRate).has_value());
-    QVERIFY(!Dsp::estimateBpm(std::vector<double>(2000, 0.0), kFrameRate).has_value());
+    NT_VERIFY(!Dsp::estimateBpm({}, kFrameRate).has_value());
+    NT_VERIFY(!Dsp::estimateBpm(std::vector<double>(2000, 0.0), kFrameRate).has_value());
 }
 
 void DspTest::flatEnvelopeCountsNoOnsets()
 {
-    QCOMPARE(Dsp::onsetRate(std::vector<double>(500, 0.0), 43.0), 0.0);
-    QCOMPARE(Dsp::onsetRate(std::vector<double>(500, 1.0), 43.0), 0.0);
+    NT_COMPARE(Dsp::onsetRate(std::vector<double>(500, 0.0), 43.0), 0.0);
+    NT_COMPARE(Dsp::onsetRate(std::vector<double>(500, 1.0), 43.0), 0.0);
 }
 
 void DspTest::sineCentroidSitsAtItsFrequencyAndIsTonal()
 {
     const Dsp::PowerSpectrogram spec = Dsp::powerSpectrogram(makeSine(1000.0, 0.7, 5.0), 2048, 512);
     const Dsp::SpectralStats stats = Dsp::spectralStats(spec, 22050.0);
-    QVERIFY2(std::abs(stats.centroidMeanHz - 1000.0) < 120.0,
-             qPrintable(QStringLiteral("centroid %1").arg(stats.centroidMeanHz)));
-    QVERIFY2(stats.flatnessMean < 0.05,
-             qPrintable(QStringLiteral("flatness %1").arg(stats.flatnessMean)));
+    NT_VERIFY2(std::abs(stats.centroidMeanHz - 1000.0) < 120.0,
+        "centroid " + std::to_string(stats.centroidMeanHz));
+    NT_VERIFY2(stats.flatnessMean < 0.05,
+        "flatness " + std::to_string(stats.flatnessMean));
 }
 
 void DspTest::noiseIsFlatterAndBrighterThanALowSine()
 {
     const Dsp::SpectralStats noiseStats = Dsp::spectralStats(
-        Dsp::powerSpectrogram(makeNoise(Dsp::kSampleRateHz * 5, 3), 2048, 512), 22050.0);
+        Dsp::powerSpectrogram(makeNoise(static_cast<std::size_t>(Dsp::kSampleRateHz) * 5U, 3), 2048, 512), 22050.0);
     const Dsp::SpectralStats sineStats = Dsp::spectralStats(
         Dsp::powerSpectrogram(makeSine(200.0, 0.7, 5.0), 2048, 512), 22050.0);
-    QVERIFY(noiseStats.flatnessMean > 0.2);
-    QVERIFY(noiseStats.centroidMeanHz > sineStats.centroidMeanHz);
+    NT_VERIFY(noiseStats.flatnessMean > 0.2);
+    NT_VERIFY(noiseStats.centroidMeanHz > sineStats.centroidMeanHz);
 }
 
 void DspTest::sineZeroCrossingRateTracksFrequency()
@@ -356,44 +389,44 @@ void DspTest::sineZeroCrossingRateTracksFrequency()
     // A sine at f crosses zero 2f times per second: rate ~ 2f / sr.
     const double rate = Dsp::zeroCrossingRate(makeSine(1000.0, 0.7, 5.0));
     const double expected = 2.0 * 1000.0 / Dsp::kSampleRateHz;
-    QVERIFY2(std::abs(rate - expected) < 0.1 * expected,
-             qPrintable(QStringLiteral("zcr %1").arg(rate)));
+    NT_VERIFY2(std::abs(rate - expected) < 0.1 * expected,
+        "zcr " + std::to_string(rate));
 }
 
 void DspTest::cleanRoomRealFftMatchesV1Reference()
 {
     using Frame = std::array<float, Fft::RealFft2048::kSize>;
-    std::vector<std::pair<QString, Frame>> fixtures;
+    std::vector<std::pair<std::string, Frame>> fixtures;
 
-    fixtures.emplace_back(QStringLiteral("silence"), Frame{});
+    fixtures.emplace_back("silence", Frame{});
 
     Frame firstImpulse{};
     firstImpulse.front() = 1.0F;
-    fixtures.emplace_back(QStringLiteral("first-impulse"), firstImpulse);
+    fixtures.emplace_back("first-impulse", firstImpulse);
 
     Frame lastImpulse{};
     lastImpulse.back() = 1.0F;
-    fixtures.emplace_back(QStringLiteral("last-impulse"), lastImpulse);
+    fixtures.emplace_back("last-impulse", lastImpulse);
 
     Frame dc{};
     dc.fill(0.25F);
-    fixtures.emplace_back(QStringLiteral("dc"), dc);
+    fixtures.emplace_back("dc", dc);
 
     Frame nyquist{};
     for (std::size_t i = 0; i < nyquist.size(); ++i) {
         nyquist[i] = i % 2 == 0 ? 0.5F : -0.5F;
     }
-    fixtures.emplace_back(QStringLiteral("nyquist"), nyquist);
+    fixtures.emplace_back("nyquist", nyquist);
 
     Frame mixed{};
     const std::vector<float> noise = makeNoise(mixed.size(), 73);
     for (std::size_t i = 0; i < mixed.size(); ++i) {
-        const double phase = 2.0 * std::numbers::pi * static_cast<double>(i) /
-                             static_cast<double>(mixed.size());
-        mixed[i] = static_cast<float>(0.7 * std::sin(43.0 * phase) +
-                                      0.2 * std::cos(317.0 * phase) + 0.03 * noise[i]);
+        const double phase = 2.0 * std::numbers::pi * static_cast<double>(i)
+            / static_cast<double>(mixed.size());
+        mixed[i] = static_cast<float>(0.7 * std::sin(43.0 * phase)
+            + 0.2 * std::cos(317.0 * phase) + 0.03 * noise[i]);
     }
-    fixtures.emplace_back(QStringLiteral("mixed"), mixed);
+    fixtures.emplace_back("mixed", mixed);
 
     Fft::RealFft2048 plan;
     Fft::RealFft2048::Workspace workspace;
@@ -412,21 +445,14 @@ void DspTest::cleanRoomRealFftMatchesV1Reference()
         for (std::size_t bin = 0; bin < output.size(); ++bin) {
             const std::complex<double> candidate(output[bin].real, output[bin].imag);
             const double binScale = std::max(1.0, std::abs(reference[bin]));
-            QVERIFY2(std::abs(candidate - reference[bin]) <= 5e-4 * binScale,
-                     qPrintable(QStringLiteral("%1 bin %2 candidate=(%3,%4) reference=(%5,%6)")
-                                    .arg(name)
-                                    .arg(bin)
-                                    .arg(candidate.real(), 0, 'g', 12)
-                                    .arg(candidate.imag(), 0, 'g', 12)
-                                    .arg(reference[bin].real(), 0, 'g', 12)
-                                    .arg(reference[bin].imag(), 0, 'g', 12)));
+            NT_VERIFY2(std::abs(candidate - reference[bin]) <= 5e-4 * binScale,
+                name + " bin " + std::to_string(bin)
+                    + " candidate=(" + fmt12(candidate.real()) + "," + fmt12(candidate.imag())
+                    + ") reference=(" + fmt12(reference[bin].real()) + "," + fmt12(reference[bin].imag()) + ")");
             const double referencePower = std::norm(reference[bin]);
-            QVERIFY2(std::abs(power[bin] - referencePower) <= 1e-3 * std::max(1.0, referencePower),
-                     qPrintable(QStringLiteral("%1 power bin %2 candidate=%3 reference=%4")
-                                    .arg(name)
-                                    .arg(bin)
-                                    .arg(power[bin], 0, 'g', 12)
-                                    .arg(referencePower, 0, 'g', 12)));
+            NT_VERIFY2(std::abs(power[bin] - referencePower) <= 1e-3 * std::max(1.0, referencePower),
+                name + " power bin " + std::to_string(bin)
+                    + " candidate=" + fmt12(power[bin]) + " reference=" + fmt12(referencePower));
         }
     }
 }
@@ -446,14 +472,14 @@ void DspTest::v2ScalarsStayWithinMeasuredV1Tolerance()
     // effects instead of hiding them behind one global epsilon.
     constexpr double kCentroidToleranceHz = 1e-4;
     constexpr double kFlatnessTolerance = 1e-9;
-    std::vector<float> quietNoise = makeNoise(Dsp::kSampleRateHz * 10, 7);
+    std::vector<float> quietNoise = makeNoise(static_cast<std::size_t>(Dsp::kSampleRateHz) * 10U, 7);
     for (float &sample : quietNoise) {
         sample *= 0.01F;
     }
     const std::vector<std::pair<GoldenRow, std::vector<float>>> cases = {
         {{"silence-10s", std::nullopt, std::nullopt, std::nullopt, 0.0, 0.0, 0.0, 0.0, 0.0,
           std::nullopt},
-         std::vector<float>(Dsp::kSampleRateHz * 10, 0.0F)},
+         std::vector<float>(static_cast<std::size_t>(Dsp::kSampleRateHz) * 10U, 0.0F)},
         {{"tone-gap-tone-10s", 30.046329941860463, -7.8136234982408661, 4.7033343975730224,
           879.78140147729061, 2.1343771918360384, 2.6010183789833646e-05,
           0.063850629708071233, 0.1998441125290023, 0.55705047087044957},
@@ -469,7 +495,7 @@ void DspTest::v2ScalarsStayWithinMeasuredV1Tolerance()
         {{"noise-10s", 123.046875, -1.8478750090323097, 0.038684864062500948,
           5498.6712803356886, 134.4074865790883, 0.56008263477821707, 0.49851019732515794,
           9.7923615139211133, 1.0},
-         makeNoise(Dsp::kSampleRateHz * 10, 7)},
+         makeNoise(static_cast<std::size_t>(Dsp::kSampleRateHz) * 10U, 7)},
         {{"clicks120-30s", 117.45383522727273, -36.523361991074935, 4.2632564145606011e-14,
           5512.5000000000118, 6.8923732343424907e-11, 1.0000000000000036, 0.0,
           1.9666547745743035, 0.13111031830495357},
@@ -482,30 +508,29 @@ void DspTest::v2ScalarsStayWithinMeasuredV1Tolerance()
 
     for (const auto &[golden, samples] : cases) {
         const auto features = Dsp::analyze(samples, Dsp::kSampleRateHz);
-        QVERIFY2(features.has_value(), golden.fixture);
+        NT_VERIFY2(features.has_value(), golden.fixture);
         const auto check = [&](const char *field, bool ok) {
-            QVERIFY2(ok, qPrintable(QStringLiteral("%1: %2 exceeds the measured v1-to-v2 gate")
-                                        .arg(QLatin1String(golden.fixture), QLatin1String(field))));
+            NT_VERIFY2(ok, std::string(golden.fixture) + ": " + field + " exceeds the measured v1-to-v2 gate");
         };
         check("tempo_bpm", nearGolden(features->tempoBpm, golden.tempoBpm));
         check("loudness_lufs", nearGolden(features->loudnessLufs, golden.loudnessLufs));
         check("loudness_std_db", nearGolden(features->loudnessStdDb, golden.loudnessStdDb));
         check("centroid_mean_hz", nearAbsolute(features->spectralCentroidMeanHz,
-                                                golden.centroidMeanHz,
-                                                kCentroidToleranceHz));
+                                      golden.centroidMeanHz,
+                                      kCentroidToleranceHz));
         check("centroid_std_hz", nearAbsolute(features->spectralCentroidStdHz,
-                                               golden.centroidStdHz,
-                                               kCentroidToleranceHz));
+                                     golden.centroidStdHz,
+                                     kCentroidToleranceHz));
         check("flatness_mean", nearAbsolute(features->spectralFlatnessMean,
-                                             golden.flatnessMean,
-                                             kFlatnessTolerance));
+                                   golden.flatnessMean,
+                                   kFlatnessTolerance));
         check("zcr", nearGolden(features->zeroCrossingRate, golden.zcr));
         check("onset_rate_hz", nearGolden(features->onsetRateHz, golden.onsetRateHz));
         check("energy", nearGolden(features->energy, golden.energy));
     }
 
     // Short-input contract stays pinned alongside the numeric oracle.
-    QVERIFY(!Dsp::analyze(makeSine(440.0, 0.5, 1.0), Dsp::kSampleRateHz).has_value());
+    NT_VERIFY(!Dsp::analyze(makeSine(440.0, 0.5, 1.0), Dsp::kSampleRateHz).has_value());
 }
 
 // Claim: the analyzer's thread-local mel matrix outlives a track only up to
@@ -514,25 +539,23 @@ void DspTest::v2ScalarsStayWithinMeasuredV1Tolerance()
 // matrix a worker ever needed.
 void DspTest::outsizedScratchIsReleasedAfterTheTrack()
 {
-    const std::vector<float> ordinary = makeNoise(Dsp::kSampleRateHz * 60, 5);
-    QVERIFY(Dsp::analyze(ordinary, Dsp::kSampleRateHz).has_value());
+    const std::vector<float> ordinary = makeNoise(static_cast<std::size_t>(Dsp::kSampleRateHz) * 60U, 5);
+    NT_VERIFY(Dsp::analyze(ordinary, Dsp::kSampleRateHz).has_value());
     const std::size_t ordinaryScratch = Dsp::retainedScratchBytes();
-    QVERIFY(ordinaryScratch > 0);
-    QVERIFY(ordinaryScratch <= Dsp::kRetainedScratchBytes);
-    QVERIFY(ordinaryScratch <= Dsp::analysisBytes(ordinary.size()));
+    NT_VERIFY(ordinaryScratch > 0);
+    NT_VERIFY(ordinaryScratch <= Dsp::kRetainedScratchBytes);
+    NT_VERIFY(ordinaryScratch <= Dsp::analysisBytes(ordinary.size()));
 
     // Eight minutes needs a mel matrix past the retention limit.
-    const std::vector<float> outsized = makeNoise(Dsp::kSampleRateHz * 8 * 60, 9);
-    QVERIFY(Dsp::analysisBytes(outsized.size()) > Dsp::kRetainedScratchBytes);
-    QVERIFY(Dsp::analyze(outsized, Dsp::kSampleRateHz).has_value());
-    QVERIFY2(Dsp::retainedScratchBytes() <= Dsp::kRetainedScratchBytes,
-             qPrintable(QStringLiteral("retained %1 bytes after an outsized track")
-                            .arg(Dsp::retainedScratchBytes())));
+    const std::vector<float> outsized = makeNoise(static_cast<std::size_t>(Dsp::kSampleRateHz) * 8U * 60U, 9);
+    NT_VERIFY(Dsp::analysisBytes(outsized.size()) > Dsp::kRetainedScratchBytes);
+    NT_VERIFY(Dsp::analyze(outsized, Dsp::kSampleRateHz).has_value());
+    NT_VERIFY2(Dsp::retainedScratchBytes() <= Dsp::kRetainedScratchBytes,
+        "retained " + std::to_string(Dsp::retainedScratchBytes()) + " bytes after an outsized track");
 
     // The next ordinary track still analyzes with fresh scratch.
-    QVERIFY(Dsp::analyze(ordinary, Dsp::kSampleRateHz).has_value());
-    QCOMPARE(Dsp::retainedScratchBytes(), ordinaryScratch);
+    NT_VERIFY(Dsp::analyze(ordinary, Dsp::kSampleRateHz).has_value());
+    NT_COMPARE(Dsp::retainedScratchBytes(), ordinaryScratch);
 }
 
-QTEST_APPLESS_MAIN(DspTest)
-#include "test_dsp.moc"
+NT_MAIN(DspTest)

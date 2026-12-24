@@ -1,410 +1,427 @@
-#include "TestJsonQt.h"
 #include "extensions/ExtensionProcess.h"
+#include "native/Json.h"
+#include "native_test/NativeTest.h"
+#include "native_test/NativeTestSupport.h"
 
-#include <QCoreApplication>
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QScopeGuard>
-#include <QTest>
-#include <QTemporaryDir>
 #include <cerrno>
 #include <csignal>
+#include <cstdlib>
+#include <filesystem>
 #include <memory>
-#ifdef Q_OS_UNIX
+#include <string>
+#include <string_view>
+#include <vector>
+
+#if defined(__unix__) || defined(__APPLE__)
 #include <unistd.h>
 #endif
 
 namespace {
-QString fixturePath()
+
+namespace fs = std::filesystem;
+namespace nj = muzaiten::native;
+
+bool isExecutableFile(const fs::path &p)
 {
-    const QString override = qEnvironmentVariable("MUZAITEN_EXTENSION_FIXTURE");
-    return override.isEmpty()
-        ? QFileInfo(QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("../../tests/fixtures/extension_fixture.py"))).canonicalFilePath()
-        : override;
+    std::error_code ec;
+    const auto st = fs::status(p, ec);
+    if (ec || !fs::is_regular_file(st)) return false;
+    return (st.permissions() & (fs::perms::owner_exec | fs::perms::group_exec | fs::perms::others_exec)) != fs::perms::none;
 }
-ExtensionManifest fixtureManifest(const QString &fault, bool bidirectional)
+
+std::string fixturePath()
+{
+    if (const char *overridePath = std::getenv("MUZAITEN_EXTENSION_FIXTURE");
+        overridePath && *overridePath != '\0') {
+        return overridePath;
+    }
+    std::error_code ec;
+    const fs::path p = nt::executableDir() / "../../tests/fixtures/extension_fixture.py";
+    const fs::path canon = fs::weakly_canonical(p, ec);
+    return ec ? p.string() : canon.string();
+}
+
+ExtensionManifest fixtureManifest(const std::string &fault, bool bidirectional)
 {
     ExtensionManifest manifest;
     manifest.valid = true;
-    manifest.protocolVersions = muzaiten::native::Json::array({1});
+    manifest.protocolVersions = nj::Json::array({1});
     manifest.status.id = "example.fixture";
     manifest.status.version = "1.0";
-    manifest.status.executable = (bidirectional ? QFileInfo(fixturePath()).dir().filePath(QStringLiteral("extension_session_fixture.py"))
-                                                : fixturePath()).toStdString();
+    manifest.status.executable = bidirectional
+        ? (fs::path(fixturePath()).parent_path() / "extension_session_fixture.py").string()
+        : fixturePath();
     manifest.status.capabilities = {"actions", "media.resolve", "playback.report"};
     if (bidirectional) manifest.status.capabilities.push_back("connections");
     manifest.status.granted = manifest.status.capabilities;
-    if (!fault.isEmpty()) manifest.arguments = {"--fault", fault.toStdString()};
+    if (!fault.empty()) manifest.arguments = {"--fault", fault};
     return manifest;
 }
+
 struct Observations {
-    int ready = 0, status = 0, stops = 0;
+    int ready = 0;
+    int status = 0;
+    int stops = 0;
     bool crashed = false;
-    QString stopReason;
-    QVector<Async::Result<muzaiten::native::Json>> replies;
+    std::string stopReason;
+    std::vector<Async::Result<nj::Json>> replies;
 };
+
 struct Session {
-    QTemporaryDir directory;
+    nt::TempDir directory{"muzaiten-ext-proto-"};
     ExtensionProcess process;
     std::shared_ptr<Observations> observed = std::make_shared<Observations>();
-    explicit Session(const QString &fault, bool bidirectional = false)
-        : process(fixtureManifest(fault, bidirectional), directory.filePath(QStringLiteral("data")).toStdString(),
-                  directory.filePath(QStringLiteral("state")).toStdString(),
-                  directory.filePath(QStringLiteral("cache")).toStdString())
+
+    explicit Session(const std::string &fault, bool bidirectional = false)
+        : process(fixtureManifest(fault, bidirectional),
+                  directory.filePath("data").string(),
+                  directory.filePath("state").string(),
+                  directory.filePath("cache").string())
     {
         process.becameReady = [state = observed] { ++state->ready; };
-        process.notified = [state = observed](std::string, muzaiten::native::Json) { ++state->status; };
+        process.notified = [state = observed](std::string, nj::Json) { ++state->status; };
         process.stopped = [state = observed](std::string reason, bool crashed) {
-            ++state->stops; state->stopReason = QString::fromStdString(reason); state->crashed = crashed;
+            ++state->stops;
+            state->stopReason = std::move(reason);
+            state->crashed = crashed;
         };
     }
+
     ExtensionProcess::Reply reply() const
     {
-        return [state = observed](Async::Result<muzaiten::native::Json> result) { state->replies.append(std::move(result)); };
+        return [state = observed](Async::Result<nj::Json> result) {
+            state->replies.push_back(std::move(result));
+        };
     }
+
     ~Session()
     {
         process.stop();
-        [[maybe_unused]] const bool stopped = QTest::qWaitFor([this] { return !process.running(); }, 5000);
+        [[maybe_unused]] const bool stopped = nt::waitFor([this] { return !process.running(); }, 5000);
     }
 };
-}
 
-class ExtensionProtocolTest final : public QObject {
-    Q_OBJECT
-private slots:
-    void initTestCase();
-    void validHandshakeAndDuplicateReply();
-    void malformedMessagesFailPendingRequests_data();
-    void malformedMessagesFailPendingRequests();
-    void cancelHasOneTerminalResultAndLateReplyKeepsProcessUsable();
-    void deadlineHasOneTerminalResultAfterCancelReply();
-    void processExitFailsPendingRequest();
-    void helperRequestsRespectCancelAndDeadline_data();
-    void helperRequestsRespectCancelAndDeadline();
-    void helperDirectionRejectsRepeatedAndOverLimitIds_data();
-    void helperDirectionRejectsRepeatedAndOverLimitIds();
-    void publicReasonAndRequestErrorAllowlist();
-    void settingsStartupDeliveryOptIn();
-    void processGroupTeardownAndEnvHygiene();
-    void logFrameFloodTriggersProtocolError();
-    void foregroundPlaybackSlotReservationAndPriorityDispatch();
-};
+} // namespace
 
-void ExtensionProtocolTest::initTestCase()
+class ExtensionProtocolTest final {
+public:
+    NT_SUITE(ExtensionProtocolTest)
+    NT_CASE(validHandshakeAndDuplicateReply)
+    NT_DATA_CASE(malformedMessagesFailPendingRequests)
+    NT_CASE(cancelHasOneTerminalResultAndLateReplyKeepsProcessUsable)
+    NT_CASE(deadlineHasOneTerminalResultAfterCancelReply)
+    NT_CASE(processExitFailsPendingRequest)
+    NT_DATA_CASE(helperRequestsRespectCancelAndDeadline)
+    NT_DATA_CASE(helperDirectionRejectsRepeatedAndOverLimitIds)
+    NT_CASE(publicReasonAndRequestErrorAllowlist)
+    NT_CASE(settingsStartupDeliveryOptIn)
+    NT_CASE(processGroupTeardownAndEnvHygiene)
+    NT_CASE(logFrameFloodTriggersProtocolError)
+    NT_CASE(foregroundPlaybackSlotReservationAndPriorityDispatch)
+    NT_END_SUITE()
+
+    void initTestCase()
 {
-    QVERIFY2(QFileInfo(fixturePath()).isExecutable(), qPrintable(fixturePath()));
+    const std::string path = fixturePath();
+    NT_VERIFY2(isExecutableFile(path), path);
 }
 
 // Claim: a valid helper completes the caller's request once, even if its reply
 // is duplicated. Rejects counting duplicate replies as another completion or
 // treating a recently retired identifier as an unsolicited protocol error.
-void ExtensionProtocolTest::validHandshakeAndDuplicateReply()
+    void validHandshakeAndDuplicateReply()
 {
-    Session session(QStringLiteral("duplicate-reply"));
-    QVERIFY(session.directory.isValid());
-    QVERIFY(session.process.start());
-    QVERIFY(QTest::qWaitFor([&] { return session.observed->ready == 1; }, 5000));
-    session.process.request(42, "actions.invoke", muzaiten::native::Json::object(), 2000, session.reply());
-    QVERIFY(QTest::qWaitFor([&] { return session.observed->status == 1; }, 5000));
-    QCOMPARE(session.observed->replies.size(), 1);
-    QCOMPARE(session.observed->replies.first().request, Async::RequestId(42));
-    QVERIFY(session.observed->replies.first().ok());
-    QCOMPARE(muzaiten::jsonqt::qstr(*session.observed->replies.first().value, "kind"), QStringLiteral("enqueue"));
-    QCOMPARE(session.observed->stops, 0);
-    QVERIFY(session.process.ready());
+    Session session("duplicate-reply");
+    NT_VERIFY(session.directory.isValid());
+    NT_VERIFY(session.process.start());
+    NT_VERIFY(nt::waitFor([&] { return session.observed->ready == 1; }, 5000));
+    session.process.request(42, "actions.invoke", nj::Json::object(), 2000, session.reply());
+    NT_VERIFY(nt::waitFor([&] { return session.observed->status == 1; }, 5000));
+    NT_COMPARE(session.observed->replies.size(), std::size_t{1});
+    NT_COMPARE(session.observed->replies.front().request, Async::RequestId(42));
+    NT_VERIFY(session.observed->replies.front().ok());
+    NT_COMPARE(nj::getString(*session.observed->replies.front().value, "kind"), std::string("enqueue"));
+    NT_COMPARE(session.observed->stops, 0);
+    NT_VERIFY(session.process.ready());
 }
 
-void ExtensionProtocolTest::malformedMessagesFailPendingRequests_data()
+void malformedMessagesFailPendingRequests_data()
 {
-    QTest::addColumn<QString>("fault");
-    QTest::addColumn<QString>("code");
-    QTest::newRow("version") << QStringLiteral("bad-version") << QStringLiteral("protocol_mismatch");
-    QTest::newRow("json") << QStringLiteral("bad-json") << QStringLiteral("extension_protocol_error");
-    QTest::newRow("utf8") << QStringLiteral("bad-utf8") << QStringLiteral("extension_protocol_error");
-    QTest::newRow("oversize-valid-json") << QStringLiteral("oversize-line") << QStringLiteral("extension_protocol_error");
-    QTest::newRow("unsolicited-reply") << QStringLiteral("unknown-reply-id") << QStringLiteral("extension_protocol_error");
+    nt::addRow("version", std::string("bad-version"), std::string("protocol_mismatch"));
+    nt::addRow("json", std::string("bad-json"), std::string("extension_protocol_error"));
+    nt::addRow("utf8", std::string("bad-utf8"), std::string("extension_protocol_error"));
+    nt::addRow("oversize-valid-json", std::string("oversize-line"), std::string("extension_protocol_error"));
+    nt::addRow("unsolicited-reply", std::string("unknown-reply-id"), std::string("extension_protocol_error"));
 }
 
 // Claim: invalid framing/handshake or a truly unsolicited reply terminates the
 // helper and fails its pending caller once. Oversize input is valid JSON so a
 // parser error cannot stand in for enforcing the line limit.
-void ExtensionProtocolTest::malformedMessagesFailPendingRequests()
+    void malformedMessagesFailPendingRequests()
 {
-    QFETCH(QString, fault);
-    QFETCH(QString, code);
+    auto [fault, code] = nt::fetch<std::string, std::string>();
     Session session(fault);
-    QVERIFY(session.directory.isValid());
-    QVERIFY(session.process.start());
-    session.process.request(7, "actions.invoke", muzaiten::native::Json::object(), 4000, session.reply());
-    QVERIFY(QTest::qWaitFor([&] { return session.observed->stops == 1 && !session.process.running(); }, 5000));
-    QCOMPARE(session.observed->replies.size(), 1);
-    QCOMPARE(session.observed->replies.first().status, Async::Status::Failed);
-    QCOMPARE(session.observed->replies.first().error.code, code);
-    QCOMPARE(session.observed->stopReason, code);
-    QVERIFY(session.observed->crashed);
-    QVERIFY(!session.process.ready());
+    NT_VERIFY(session.directory.isValid());
+    NT_VERIFY(session.process.start());
+    session.process.request(7, "actions.invoke", nj::Json::object(), 4000, session.reply());
+    NT_VERIFY(nt::waitFor([&] { return session.observed->stops == 1 && !session.process.running(); }, 5000));
+    NT_COMPARE(session.observed->replies.size(), std::size_t{1});
+    NT_COMPARE(session.observed->replies.front().status, Async::Status::Failed);
+    NT_COMPARE(session.observed->replies.front().error.code, code);
+    NT_COMPARE(session.observed->stopReason, code);
+    NT_VERIFY(session.observed->crashed);
+    NT_VERIFY(!session.process.ready());
 }
 
 // Claim: cancellation gives one Canceled result, and its later wire reply only
 // retires a slot. Rejects a second callback or killing the helper for that reply.
-void ExtensionProtocolTest::cancelHasOneTerminalResultAndLateReplyKeepsProcessUsable()
+    void cancelHasOneTerminalResultAndLateReplyKeepsProcessUsable()
 {
-    Session session(QStringLiteral("late-cancel"));
-    QVERIFY(session.directory.isValid());
-    QVERIFY(session.process.start());
-    QVERIFY(QTest::qWaitFor([&] { return session.process.ready(); }, 5000));
-    session.process.request(11, "actions.invoke", muzaiten::native::Json{{"hold", true}}, 4000, session.reply());
+    Session session("late-cancel");
+    NT_VERIFY(session.directory.isValid());
+    NT_VERIFY(session.process.start());
+    NT_VERIFY(nt::waitFor([&] { return session.process.ready(); }, 5000));
+    session.process.request(11, "actions.invoke", nj::Json{{"hold", true}}, 4000, session.reply());
     session.process.cancel(11);
-    QCOMPARE(session.observed->replies.size(), 1);
-    QCOMPARE(session.observed->replies.first().status, Async::Status::Canceled);
-    QVERIFY(QTest::qWaitFor([&] { return session.observed->status == 1; }, 5000));
-    QCOMPARE(session.observed->replies.size(), 1);
-    session.process.request(12, "actions.invoke", muzaiten::native::Json::object(), 2000, session.reply());
-    QVERIFY(QTest::qWaitFor([&] { return session.observed->status == 2; }, 5000));
-    QCOMPARE(session.observed->replies.size(), 2);
-    QCOMPARE(session.observed->replies.last().request, Async::RequestId(12));
-    QVERIFY(session.observed->replies.last().ok());
-    QCOMPARE(session.observed->stops, 0);
+    NT_COMPARE(session.observed->replies.size(), std::size_t{1});
+    NT_COMPARE(session.observed->replies.front().status, Async::Status::Canceled);
+    NT_VERIFY(nt::waitFor([&] { return session.observed->status == 1; }, 5000));
+    NT_COMPARE(session.observed->replies.size(), std::size_t{1});
+    session.process.request(12, "actions.invoke", nj::Json::object(), 2000, session.reply());
+    NT_VERIFY(nt::waitFor([&] { return session.observed->status == 2; }, 5000));
+    NT_COMPARE(session.observed->replies.size(), std::size_t{2});
+    NT_COMPARE(session.observed->replies.back().request, Async::RequestId(12));
+    NT_VERIFY(session.observed->replies.back().ok());
+    NT_COMPARE(session.observed->stops, 0);
 }
 
 // Claim: the caller's deadline is terminal even when the helper later replies
 // to cancel. Rejects a timeout being replaced by the late error or callback.
-void ExtensionProtocolTest::deadlineHasOneTerminalResultAfterCancelReply()
+    void deadlineHasOneTerminalResultAfterCancelReply()
 {
-    Session session(QStringLiteral("never-reply"));
-    QVERIFY(session.directory.isValid());
-    QVERIFY(session.process.start());
-    QVERIFY(QTest::qWaitFor([&] { return session.process.ready(); }, 5000));
-    session.process.request(21, "actions.invoke", muzaiten::native::Json::object(), 100, session.reply());
-    QVERIFY(QTest::qWaitFor([&] { return session.observed->status == 1; }, 5000));
-    QCOMPARE(session.observed->replies.size(), 1);
-    QCOMPARE(session.observed->replies.first().status, Async::Status::Failed);
-    QCOMPARE(session.observed->replies.first().error.code, QStringLiteral("timeout"));
-    QCOMPARE(session.observed->stops, 0);
-    QVERIFY(session.process.ready());
+    Session session("never-reply");
+    NT_VERIFY(session.directory.isValid());
+    NT_VERIFY(session.process.start());
+    NT_VERIFY(nt::waitFor([&] { return session.process.ready(); }, 5000));
+    session.process.request(21, "actions.invoke", nj::Json::object(), 100, session.reply());
+    NT_VERIFY(nt::waitFor([&] { return session.observed->status == 1; }, 5000));
+    NT_COMPARE(session.observed->replies.size(), std::size_t{1});
+    NT_COMPARE(session.observed->replies.front().status, Async::Status::Failed);
+    NT_COMPARE(session.observed->replies.front().error.code, std::string("timeout"));
+    NT_COMPARE(session.observed->stops, 0);
+    NT_VERIFY(session.process.ready());
 }
 
 // Claim: helper exit completes an outstanding resolver with a host-owned error.
 // Rejects a caller left pending after a process crash.
-void ExtensionProtocolTest::processExitFailsPendingRequest()
+    void processExitFailsPendingRequest()
 {
-    Session session(QStringLiteral("crash-on-resolve"));
-    QVERIFY(session.directory.isValid());
-    QVERIFY(session.process.start());
-    QVERIFY(QTest::qWaitFor([&] { return session.process.ready(); }, 5000));
-    session.process.request(31, "media.resolve", muzaiten::native::Json::object(), 4000, session.reply());
-    QVERIFY(QTest::qWaitFor([&] { return session.observed->stops == 1 && !session.process.running(); }, 5000));
-    QCOMPARE(session.observed->replies.size(), 1);
-    QCOMPARE(session.observed->replies.first().error.code, QStringLiteral("extension_exited"));
-    QCOMPARE(session.observed->replies.first().status, Async::Status::Failed);
+    Session session("crash-on-resolve");
+    NT_VERIFY(session.directory.isValid());
+    NT_VERIFY(session.process.start());
+    NT_VERIFY(nt::waitFor([&] { return session.process.ready(); }, 5000));
+    session.process.request(31, "media.resolve", nj::Json::object(), 4000, session.reply());
+    NT_VERIFY(nt::waitFor([&] { return session.observed->stops == 1 && !session.process.running(); }, 5000));
+    NT_COMPARE(session.observed->replies.size(), std::size_t{1});
+    NT_COMPARE(session.observed->replies.front().error.code, std::string("extension_exited"));
+    NT_COMPARE(session.observed->replies.front().status, Async::Status::Failed);
 }
 
-void ExtensionProtocolTest::helperRequestsRespectCancelAndDeadline_data()
+void helperRequestsRespectCancelAndDeadline_data()
 {
-    QTest::addColumn<QString>("fault");
-    QTest::newRow("helper-cancels") << QStringLiteral("reverse-cancel");
-    QTest::newRow("helper-deadline") << QStringLiteral("reverse-timeout");
+    nt::addRow("helper-cancels", std::string("reverse-cancel"));
+    nt::addRow("helper-deadline", std::string("reverse-timeout"));
 }
 
 // The helper receives one terminal result even if the host's asynchronous
 // service completes later. Late completion must leave the pipe usable.
-void ExtensionProtocolTest::helperRequestsRespectCancelAndDeadline()
+    void helperRequestsRespectCancelAndDeadline()
 {
-    QFETCH(QString, fault);
+    const auto fault = nt::fetch<std::string>();
     Session session(fault, true);
     ExtensionProcess::IncomingReply reply;
     std::shared_ptr<ExtensionProcess::Incoming> incoming;
-    session.process.requested = [&](std::string method, muzaiten::native::Json, auto token, auto callback) {
-        QCOMPARE(method, std::string("connections.open"));
-        if (incoming) { callback(muzaiten::native::Json::object(), "connection_removed"); return; }
+    session.process.requested = [&](std::string method, nj::Json, auto token, auto callback) {
+        NT_COMPARE(method, std::string("connections.open"));
+        if (incoming) {
+            callback(nj::Json::object(), "connection_removed");
+            return;
+        }
         incoming = std::move(token);
         reply = std::move(callback);
     };
-    QVERIFY(session.process.start());
-    QVERIFY(QTest::qWaitFor([&] { return session.observed->status == 1; }, 5000));
-    QVERIFY(incoming && !incoming->active());
-    QVERIFY(reply);
-    reply(muzaiten::native::Json::object(), {});
+    NT_VERIFY(session.process.start());
+    NT_VERIFY(nt::waitFor([&] { return session.observed->status == 1; }, 5000));
+    NT_VERIFY(incoming && !incoming->active());
+    NT_VERIFY(static_cast<bool>(reply));
+    reply(nj::Json::object(), {});
     // A second result for the same request makes the fixture exit. The
     // observable pipe survives through a harmless host notification.
     session.process.retireConnection({"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 1});
-    QVERIFY(QTest::qWaitFor([&] { return session.observed->status == 2; }, 5000));
-    QVERIFY(session.process.ready());
-    QCOMPARE(session.observed->stops, 0);
+    NT_VERIFY(nt::waitFor([&] { return session.observed->status == 2; }, 5000));
+    NT_VERIFY(session.process.ready());
+    NT_COMPARE(session.observed->stops, 0);
 }
-void ExtensionProtocolTest::helperDirectionRejectsRepeatedAndOverLimitIds_data()
+
+void helperDirectionRejectsRepeatedAndOverLimitIds_data()
 {
-    QTest::addColumn<QString>("fault");
-    QTest::addColumn<int>("admitted");
-    QTest::newRow("repeat") << QStringLiteral("repeat-id") << 1;
-    QTest::newRow("over-limit") << QStringLiteral("too-many") << 16;
+    nt::addRow("repeat", std::string("repeat-id"), 1);
+    nt::addRow("over-limit", std::string("too-many"), 16);
 }
 
 // A malicious helper cannot reuse a request number or fill a seventeenth
 // outstanding slot, regardless of how many host-origin requests are active.
-void ExtensionProtocolTest::helperDirectionRejectsRepeatedAndOverLimitIds()
+    void helperDirectionRejectsRepeatedAndOverLimitIds()
 {
-    QFETCH(QString, fault);
-    QFETCH(int, admitted);
+    auto [fault, admitted] = nt::fetch<std::string, int>();
     Session session(fault, true);
-    QVector<std::shared_ptr<ExtensionProcess::Incoming>> admittedRequests;
-    session.process.requested = [&](std::string, muzaiten::native::Json, auto token, auto) { admittedRequests.append(std::move(token)); };
-    QVERIFY(session.process.start());
-    QVERIFY(QTest::qWaitFor([&] { return session.observed->stops == 1; }, 5000));
-    QCOMPARE(session.observed->stopReason, QStringLiteral("extension_protocol_error"));
-    QCOMPARE(admittedRequests.size(), admitted);
-    for (const auto &request : admittedRequests) QVERIFY(!request->active());
+    std::vector<std::shared_ptr<ExtensionProcess::Incoming>> admittedRequests;
+    session.process.requested = [&](std::string, nj::Json, auto token, auto) {
+        admittedRequests.push_back(std::move(token));
+    };
+    NT_VERIFY(session.process.start());
+    NT_VERIFY(nt::waitFor([&] { return session.observed->stops == 1; }, 5000));
+    NT_COMPARE(session.observed->stopReason, std::string("extension_protocol_error"));
+    NT_COMPARE(admittedRequests.size(), static_cast<std::size_t>(admitted));
+    for (const auto &request : admittedRequests) NT_VERIFY(!request->active());
 }
 
-void ExtensionProtocolTest::publicReasonAndRequestErrorAllowlist()
+    void publicReasonAndRequestErrorAllowlist()
 {
-    const QStringList allowedReasons = {
-        QStringLiteral("below_floor"),
-        QStringLiteral("player_declined"),
-        QStringLiteral("upstream_request_failed"),
-        QStringLiteral("player_js_missing"),
-        QStringLiteral("player_js_unsupported"),
-        QStringLiteral("challenge_solver_unavailable"),
-        QStringLiteral("sig_solve_failed"),
-        QStringLiteral("n_solve_failed"),
-        QStringLiteral("bad_signature_cipher"),
-        QStringLiteral("unexpected_response"),
-        QStringLiteral("local_storage"),
+    const std::vector<std::string> allowedReasons = {
+        "below_floor",
+        "player_declined",
+        "upstream_request_failed",
+        "player_js_missing",
+        "player_js_unsupported",
+        "challenge_solver_unavailable",
+        "sig_solve_failed",
+        "n_solve_failed",
+        "bad_signature_cipher",
+        "unexpected_response",
+        "local_storage",
     };
-    for (const QString &reason : allowedReasons) {
-        QCOMPARE(ExtensionProcess::publicReason(reason.toStdString()), reason.toStdString());
+    for (const std::string &reason : allowedReasons) {
+        NT_COMPARE(ExtensionProcess::publicReason(reason), reason);
     }
-    for (const QString &rejected : {
-             QStringLiteral("https://secret.invalid/token=123"),
-             QStringLiteral("arbitrary_internal_error"),
-             QStringLiteral("cookie=abc"),
-             QStringLiteral("below_floor extra"),
-             QString(),
+    for (const std::string &rejected : {
+             std::string("https://secret.invalid/token=123"),
+             std::string("arbitrary_internal_error"),
+             std::string("cookie=abc"),
+             std::string("below_floor extra"),
+             std::string(),
          }) {
-        QVERIFY(ExtensionProcess::publicReason(rejected.toStdString()).empty());
+        NT_VERIFY(ExtensionProcess::publicReason(rejected).empty());
     }
 
-    for (const QString &code : {
-             QStringLiteral("po_token_unavailable"),
-             QStringLiteral("sabr_error"),
-             QStringLiteral("sabr_protection_blocked"),
-             QStringLiteral("rendition_unavailable"),
-             QStringLiteral("upstream_unavailable"),
-             QStringLiteral("auth_expired"),
-             QStringLiteral("needs_sign_in"),
+    for (const std::string &code : {
+             std::string("po_token_unavailable"),
+             std::string("sabr_error"),
+             std::string("sabr_protection_blocked"),
+             std::string("rendition_unavailable"),
+             std::string("upstream_unavailable"),
+             std::string("auth_expired"),
+             std::string("needs_sign_in"),
          }) {
-        QCOMPARE(ExtensionProcess::requestError(
-                     "media.resolve",
-                     muzaiten::native::Json{{"code", muzaiten::jsonqt::jstr(code)}}),
-                 code.toStdString());
+        NT_COMPARE(ExtensionProcess::requestError("media.resolve", nj::Json{{"code", code}}), code);
     }
     // Non-media methods do not admit media-only codes.
-    QCOMPARE(ExtensionProcess::requestError(
-                 "actions.invoke",
-                 muzaiten::native::Json{{"code", "po_token_unavailable"}}),
-             std::string("extension_request_failed"));
+    NT_COMPARE(ExtensionProcess::requestError("actions.invoke", nj::Json{{"code", "po_token_unavailable"}}),
+               std::string("extension_request_failed"));
     // Unrecognized / secret codes collapse to extension_request_failed.
-    QCOMPARE(ExtensionProcess::requestError(
-                 "media.resolve",
-                 muzaiten::native::Json{{"code", "secret_token_xyz"}}),
-             std::string("extension_request_failed"));
+    NT_COMPARE(ExtensionProcess::requestError("media.resolve", nj::Json{{"code", "secret_token_xyz"}}),
+               std::string("extension_request_failed"));
 }
 
 // Claim: declaring helpers receive validated effective settings in the startup
 // hello frame; undeclared helpers receive no settings member.
-void ExtensionProtocolTest::settingsStartupDeliveryOptIn()
+    void settingsStartupDeliveryOptIn()
 {
-    const QString prefsFixture = QFileInfo(fixturePath()).dir().filePath(QStringLiteral("extension_preferences_fixture.py"));
-    QVERIFY2(QFileInfo(prefsFixture).isExecutable(), qPrintable(prefsFixture));
+    const fs::path prefsFixture = fs::path(fixturePath()).parent_path() / "extension_preferences_fixture.py";
+    NT_VERIFY2(isExecutableFile(prefsFixture), prefsFixture.string());
 
     // 1. Undeclared helper receives no settings key in hello.
     {
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
+        nt::TempDir dir("muzaiten-ext-proto-undecl-");
+        NT_VERIFY(dir.isValid());
         ExtensionManifest manifest;
         manifest.valid = true;
-        manifest.protocolVersions = muzaiten::native::Json::array({1});
+        manifest.protocolVersions = nj::Json::array({1});
         manifest.status.id = "example.undeclared";
         manifest.status.version = "1.0";
-        manifest.status.executable = prefsFixture.toStdString();
+        manifest.status.executable = prefsFixture.string();
         manifest.arguments = {"--id", manifest.status.id, "--version", manifest.status.version};
         manifest.status.capabilities = {"actions"};
         manifest.status.granted = manifest.status.capabilities;
 
-        ExtensionProcess process(manifest, dir.filePath(QStringLiteral("data")).toStdString(),
-                                 dir.filePath(QStringLiteral("state")).toStdString(),
-                                 dir.filePath(QStringLiteral("cache")).toStdString());
+        ExtensionProcess process(manifest, dir.filePath("data").string(),
+                                 dir.filePath("state").string(),
+                                 dir.filePath("cache").string());
         auto observed = std::make_shared<Observations>();
         process.becameReady = [observed] { ++observed->ready; };
-        process.notified = [observed](std::string, muzaiten::native::Json) { ++observed->status; };
-        QVERIFY(process.start());
-        QVERIFY(QTest::qWaitFor([&] { return observed->ready == 1; }, 5000));
+        process.notified = [observed](std::string, nj::Json) { ++observed->status; };
+        NT_VERIFY(process.start());
+        NT_VERIFY(nt::waitFor([&] { return observed->ready == 1; }, 5000));
         process.request(1, "actions.invoke",
-                        muzaiten::native::Json{{"action", "inspect-settings"}, {"input", muzaiten::native::Json::object()}},
-                        2000, [observed](Async::Result<muzaiten::native::Json> r) { observed->replies.append(std::move(r)); });
-        QVERIFY(QTest::qWaitFor([&] { return observed->replies.size() == 1; }, 5000));
-        QVERIFY(observed->replies.first().ok());
-        const QJsonObject payload = QJsonDocument::fromJson(
-            muzaiten::jsonqt::qstr(*observed->replies.first().value, "text").toUtf8()).object();
-        QCOMPARE(payload.value(QStringLiteral("has_settings")).toBool(), false);
-        QVERIFY(payload.value(QStringLiteral("settings")).isNull());
+                        nj::Json{{"action", "inspect-settings"}, {"input", nj::Json::object()}},
+                        2000, [observed](Async::Result<nj::Json> r) { observed->replies.push_back(std::move(r)); });
+        NT_VERIFY(nt::waitFor([&] { return observed->replies.size() == 1; }, 5000));
+        NT_VERIFY(observed->replies.front().ok());
+        const auto parsed = nj::parseJson(nj::getString(*observed->replies.front().value, "text"));
+        NT_VERIFY(parsed.has_value() && parsed->is_object());
+        NT_COMPARE(nj::getBool(*parsed, "has_settings", true), false);
+        NT_VERIFY(nj::getValue(*parsed, "settings").is_null());
         process.stop();
-        QVERIFY(QTest::qWaitFor([&] { return !process.running(); }, 5000));
+        NT_VERIFY(nt::waitFor([&] { return !process.running(); }, 5000));
     }
 
     // 2. Declaring helper receives effective settings in hello.
     {
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        const QString samplePath = QFileInfo(fixturePath()).dir().filePath(QStringLiteral("extension_preferences_sample.extension.json"));
-        ExtensionManifest manifest = ExtensionManifestReader::read(samplePath.toStdString());
-        QVERIFY2(manifest.valid, manifest.status.message.c_str());
+        nt::TempDir dir("muzaiten-ext-proto-decl-");
+        NT_VERIFY(dir.isValid());
+        const fs::path samplePath = fs::path(fixturePath()).parent_path() / "extension_preferences_sample.extension.json";
+        ExtensionManifest manifest = ExtensionManifestReader::read(samplePath.string());
+        NT_VERIFY2(manifest.valid, manifest.status.message);
         manifest.status.granted = manifest.status.capabilities;
 
-        const muzaiten::native::Json supplied{
+        const nj::Json supplied{
             {"prefer_high_quality", false},
             {"preferred_codec", "aac"},
             {"catalogue_page_size", 120},
             {"content_region", "JP"},
         };
-        ExtensionProcess process(manifest, dir.filePath(QStringLiteral("data")).toStdString(),
-                                 dir.filePath(QStringLiteral("state")).toStdString(),
-                                 dir.filePath(QStringLiteral("cache")).toStdString(),
+        ExtensionProcess process(manifest, dir.filePath("data").string(),
+                                 dir.filePath("state").string(),
+                                 dir.filePath("cache").string(),
                                  std::make_shared<ExtensionDiagnostics>(), supplied);
         auto observed = std::make_shared<Observations>();
         process.becameReady = [observed] { ++observed->ready; };
-        process.notified = [observed](std::string, muzaiten::native::Json) { ++observed->status; };
-        QVERIFY(process.start());
-        QVERIFY(QTest::qWaitFor([&] { return observed->ready == 1; }, 5000));
+        process.notified = [observed](std::string, nj::Json) { ++observed->status; };
+        NT_VERIFY(process.start());
+        NT_VERIFY(nt::waitFor([&] { return observed->ready == 1; }, 5000));
         process.request(2, "actions.invoke",
-                        muzaiten::native::Json{{"action", "inspect-settings"}, {"input", muzaiten::native::Json::object()}},
-                        2000, [observed](Async::Result<muzaiten::native::Json> r) { observed->replies.append(std::move(r)); });
-        QVERIFY(QTest::qWaitFor([&] { return observed->replies.size() == 1; }, 5000));
-        QVERIFY(observed->replies.first().ok());
-        const QJsonObject payload = QJsonDocument::fromJson(
-            muzaiten::jsonqt::qstr(*observed->replies.first().value, "text").toUtf8()).object();
-        QCOMPARE(payload.value(QStringLiteral("has_settings")).toBool(), true);
-        QCOMPARE(payload.value(QStringLiteral("settings")).toObject(),
-                 QJsonDocument::fromJson(muzaiten::jsonqt::toJsonBytes(supplied)).object());
+                        nj::Json{{"action", "inspect-settings"}, {"input", nj::Json::object()}},
+                        2000, [observed](Async::Result<nj::Json> r) { observed->replies.push_back(std::move(r)); });
+        NT_VERIFY(nt::waitFor([&] { return observed->replies.size() == 1; }, 5000));
+        NT_VERIFY(observed->replies.front().ok());
+        const auto parsed = nj::parseJson(nj::getString(*observed->replies.front().value, "text"));
+        NT_VERIFY(parsed.has_value() && parsed->is_object());
+        NT_COMPARE(nj::getBool(*parsed, "has_settings"), true);
+        NT_COMPARE(nj::getObjectOrEmpty(*parsed, "settings"), supplied);
         process.stop();
-        QVERIFY(QTest::qWaitFor([&] { return !process.running(); }, 5000));
+        NT_VERIFY(nt::waitFor([&] { return !process.running(); }, 5000));
     }
 }
 
-void ExtensionProtocolTest::processGroupTeardownAndEnvHygiene()
+    void processGroupTeardownAndEnvHygiene()
 {
-#ifndef Q_OS_UNIX
-    QSKIP("Process-group isolation test requires POSIX");
+#if !defined(__unix__) && !defined(__APPLE__)
+    NT_SKIP("Process-group isolation test requires POSIX");
 #else
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    const QString scriptPath = dir.filePath(QStringLiteral("pg_helper.py"));
-    const QByteArray script = R"PY(#!/usr/bin/env python3
+    nt::TempDir dir("muzaiten-ext-proto-pg-");
+    NT_VERIFY(dir.isValid());
+    const fs::path scriptPath = dir.filePath("pg_helper.py");
+    static constexpr std::string_view script = R"PY(#!/usr/bin/env python3
 import json, os, subprocess, sys
 
 child = subprocess.Popen(["/bin/sleep", "30"])
@@ -431,70 +448,61 @@ for raw in sys.stdin:
         }) + "\n")
         sys.stdout.flush()
 )PY";
-    {
-        QFile f(scriptPath);
-        QVERIFY(f.open(QIODevice::WriteOnly));
-        QCOMPARE(f.write(script), script.size());
-    }
-    QVERIFY(QFile::setPermissions(scriptPath, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+    NT_VERIFY(nt::writeFile(scriptPath, script));
+    std::error_code ec;
+    fs::permissions(scriptPath, fs::perms::owner_read | fs::perms::owner_write | fs::perms::owner_exec,
+                    fs::perm_options::replace, ec);
+    NT_VERIFY(!ec);
 
-    const QByteArray prevDbus = qgetenv("DBUS_SESSION_BUS_ADDRESS");
-    const QByteArray prevDisplay = qgetenv("DISPLAY");
-    const QByteArray prevWayland = qgetenv("WAYLAND_DISPLAY");
-    const auto restoreEnv = qScopeGuard([&] {
-        if (prevDbus.isNull()) qunsetenv("DBUS_SESSION_BUS_ADDRESS"); else qputenv("DBUS_SESSION_BUS_ADDRESS", prevDbus);
-        if (prevDisplay.isNull()) qunsetenv("DISPLAY"); else qputenv("DISPLAY", prevDisplay);
-        if (prevWayland.isNull()) qunsetenv("WAYLAND_DISPLAY"); else qputenv("WAYLAND_DISPLAY", prevWayland);
-    });
-    qputenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/synthetic-sentinel-bus");
-    qputenv("DISPLAY", ":99");
-    qputenv("WAYLAND_DISPLAY", "wayland-99");
+    nt::ScopedEnv dbusEnv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/synthetic-sentinel-bus");
+    nt::ScopedEnv displayEnv("DISPLAY", ":99");
+    nt::ScopedEnv waylandEnv("WAYLAND_DISPLAY", "wayland-99");
 
     ExtensionManifest manifest;
     manifest.valid = true;
-    manifest.protocolVersions = muzaiten::native::Json::array({1});
+    manifest.protocolVersions = nj::Json::array({1});
     manifest.status.id = "example.pg";
     manifest.status.version = "1.0";
-    manifest.status.executable = scriptPath.toStdString();
+    manifest.status.executable = scriptPath.string();
     manifest.status.capabilities = {"actions"};
     manifest.status.granted = manifest.status.capabilities;
 
-    ExtensionProcess process(manifest, dir.filePath(QStringLiteral("data")).toStdString(),
-                             dir.filePath(QStringLiteral("state")).toStdString(),
-                             dir.filePath(QStringLiteral("cache")).toStdString());
+    ExtensionProcess process(manifest, dir.filePath("data").string(),
+                             dir.filePath("state").string(),
+                             dir.filePath("cache").string());
     auto observed = std::make_shared<Observations>();
     process.becameReady = [observed] { ++observed->ready; };
-    QVERIFY(process.start());
-    QVERIFY(QTest::qWaitFor([&] { return observed->ready == 1; }, 5000));
+    NT_VERIFY(process.start());
+    NT_VERIFY(nt::waitFor([&] { return observed->ready == 1; }, 5000));
 
     process.request(1, "actions.invoke",
-                    muzaiten::native::Json{{"action", "probe"}, {"input", muzaiten::native::Json::object()}},
-                    3000, [observed](Async::Result<muzaiten::native::Json> r) { observed->replies.append(std::move(r)); });
-    QVERIFY(QTest::qWaitFor([&] { return observed->replies.size() == 1; }, 5000));
-    QVERIFY(observed->replies.first().ok());
-    const QJsonObject info = QJsonDocument::fromJson(
-        muzaiten::jsonqt::qstr(*observed->replies.first().value, "text").toUtf8()).object();
-    const pid_t grandchildPid = static_cast<pid_t>(info.value(QStringLiteral("grandchild_pid")).toInteger(0));
-    QVERIFY(grandchildPid > 0);
-    QCOMPARE(info.value(QStringLiteral("has_dbus")).toBool(true), false);
-    QCOMPARE(info.value(QStringLiteral("has_display")).toBool(true), false);
-    QCOMPARE(info.value(QStringLiteral("has_wayland")).toBool(true), false);
-    QCOMPARE(::kill(grandchildPid, 0), 0);
+                    nj::Json{{"action", "probe"}, {"input", nj::Json::object()}},
+                    3000, [observed](Async::Result<nj::Json> r) { observed->replies.push_back(std::move(r)); });
+    NT_VERIFY(nt::waitFor([&] { return observed->replies.size() == 1; }, 5000));
+    NT_VERIFY(observed->replies.front().ok());
+    const auto parsedInfo = nj::parseJson(nj::getString(*observed->replies.front().value, "text"));
+    NT_VERIFY(parsedInfo.has_value() && parsedInfo->is_object());
+    const pid_t grandchildPid = static_cast<pid_t>(nj::getInt64(*parsedInfo, "grandchild_pid", 0));
+    NT_VERIFY(grandchildPid > 0);
+    NT_COMPARE(nj::getBool(*parsedInfo, "has_dbus", true), false);
+    NT_COMPARE(nj::getBool(*parsedInfo, "has_display", true), false);
+    NT_COMPARE(nj::getBool(*parsedInfo, "has_wayland", true), false);
+    NT_COMPARE(::kill(grandchildPid, 0), 0);
 
     process.stop();
-    QVERIFY(QTest::qWaitFor([&] { return !process.running(); }, 5000));
-    QVERIFY(QTest::qWaitFor([&] {
+    NT_VERIFY(nt::waitFor([&] { return !process.running(); }, 5000));
+    NT_VERIFY(nt::waitFor([&] {
         return ::kill(grandchildPid, 0) == -1 && errno == ESRCH;
     }, 3000));
 #endif
 }
 
-void ExtensionProtocolTest::logFrameFloodTriggersProtocolError()
+    void logFrameFloodTriggersProtocolError()
 {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    const QString scriptPath = dir.filePath(QStringLiteral("log_flood.py"));
-    const QByteArray script = R"PY(#!/usr/bin/env python3
+    nt::TempDir dir("muzaiten-ext-proto-flood-");
+    NT_VERIFY(dir.isValid());
+    const fs::path scriptPath = dir.filePath("log_flood.py");
+    static constexpr std::string_view script = R"PY(#!/usr/bin/env python3
 import json, sys
 
 for raw in sys.stdin:
@@ -509,55 +517,54 @@ for raw in sys.stdin:
             sys.stdout.write('{"v":1,"type":"log"}\n')
         sys.stdout.flush()
 )PY";
-    {
-        QFile f(scriptPath);
-        QVERIFY(f.open(QIODevice::WriteOnly));
-        QCOMPARE(f.write(script), script.size());
-    }
-    QVERIFY(QFile::setPermissions(scriptPath, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+    NT_VERIFY(nt::writeFile(scriptPath, script));
+    std::error_code ec;
+    fs::permissions(scriptPath, fs::perms::owner_read | fs::perms::owner_write | fs::perms::owner_exec,
+                    fs::perm_options::replace, ec);
+    NT_VERIFY(!ec);
 
     ExtensionManifest manifest;
     manifest.valid = true;
-    manifest.protocolVersions = muzaiten::native::Json::array({1});
+    manifest.protocolVersions = nj::Json::array({1});
     manifest.status.id = "example.flood";
     manifest.status.version = "1.0";
-    manifest.status.executable = scriptPath.toStdString();
+    manifest.status.executable = scriptPath.string();
     manifest.status.capabilities = {"actions"};
     manifest.status.granted = manifest.status.capabilities;
 
-    ExtensionProcess process(manifest, dir.filePath(QStringLiteral("data")).toStdString(),
-                             dir.filePath(QStringLiteral("state")).toStdString(),
-                             dir.filePath(QStringLiteral("cache")).toStdString());
+    ExtensionProcess process(manifest, dir.filePath("data").string(),
+                             dir.filePath("state").string(),
+                             dir.filePath("cache").string());
     auto observed = std::make_shared<Observations>();
     process.stopped = [observed](std::string reason, bool crashed) {
         ++observed->stops;
-        observed->stopReason = QString::fromStdString(reason);
+        observed->stopReason = std::move(reason);
         observed->crashed = crashed;
     };
-    QVERIFY(process.start());
-    QVERIFY(QTest::qWaitFor([&] { return observed->stops == 1; }, 5000));
-    QCOMPARE(observed->stopReason, QStringLiteral("extension_protocol_error"));
-    QVERIFY(observed->crashed);
+    NT_VERIFY(process.start());
+    NT_VERIFY(nt::waitFor([&] { return observed->stops == 1; }, 5000));
+    NT_COMPARE(observed->stopReason, std::string("extension_protocol_error"));
+    NT_VERIFY(observed->crashed);
 }
 
-void ExtensionProtocolTest::foregroundPlaybackSlotReservationAndPriorityDispatch()
+    void foregroundPlaybackSlotReservationAndPriorityDispatch()
 {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    const QString logPath = dir.filePath(QStringLiteral("wire.jsonl"));
-    const QString helloGate = dir.filePath(QStringLiteral("allow-hello"));
-    const QString releaseResolve = dir.filePath(QStringLiteral("release-resolve"));
-    const QString releaseFetches = dir.filePath(QStringLiteral("release-fetches"));
-    const QString scriptPath = dir.filePath(QStringLiteral("priority_helper.py"));
+    nt::TempDir dir("muzaiten-ext-proto-prio-");
+    NT_VERIFY(dir.isValid());
+    const fs::path logPath = dir.filePath("wire.jsonl");
+    const fs::path helloGate = dir.filePath("allow-hello");
+    const fs::path releaseResolve = dir.filePath("release-resolve");
+    const fs::path releaseFetches = dir.filePath("release-fetches");
+    const fs::path scriptPath = dir.filePath("priority_helper.py");
 
-    const QByteArray script = QStringLiteral(R"PY(#!/usr/bin/env python3
-import json, pathlib, sys, threading, time
-
-LOG = pathlib.Path(%1)
-HELLO_GATE = pathlib.Path(%2)
-RELEASE_RESOLVE = pathlib.Path(%3)
-RELEASE_FETCHES = pathlib.Path(%4)
-LOCK = threading.Lock()
+    const std::string script =
+        "#!/usr/bin/env python3\n"
+        "import json, pathlib, sys, threading, time\n\n"
+        "LOG = pathlib.Path(" + nj::Json(logPath.string()).dump() + ")\n"
+        "HELLO_GATE = pathlib.Path(" + nj::Json(helloGate.string()).dump() + ")\n"
+        "RELEASE_RESOLVE = pathlib.Path(" + nj::Json(releaseResolve.string()).dump() + ")\n"
+        "RELEASE_FETCHES = pathlib.Path(" + nj::Json(releaseFetches.string()).dump() + ")\n"
+        R"PY(LOCK = threading.Lock()
 
 def write_msg(obj):
     with LOCK:
@@ -613,85 +620,85 @@ for raw in sys.stdin:
                 held_resolves.append(msg["id"])
         else:
             write_msg({"v": 1, "type": "reply", "id": msg["id"], "result": {"ok": True}})
-)PY")
-                                  .arg(QString::fromUtf8(QJsonDocument(QJsonArray{logPath}).toJson(QJsonDocument::Compact)).mid(1).chopped(1),
-                                       QString::fromUtf8(QJsonDocument(QJsonArray{helloGate}).toJson(QJsonDocument::Compact)).mid(1).chopped(1),
-                                       QString::fromUtf8(QJsonDocument(QJsonArray{releaseResolve}).toJson(QJsonDocument::Compact)).mid(1).chopped(1),
-                                       QString::fromUtf8(QJsonDocument(QJsonArray{releaseFetches}).toJson(QJsonDocument::Compact)).mid(1).chopped(1))
-                                  .toUtf8();
-    {
-        QFile f(scriptPath);
-        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
-        QCOMPARE(f.write(script), script.size());
-    }
-    QVERIFY(QFile::setPermissions(scriptPath, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+)PY";
+    NT_VERIFY(nt::writeFile(scriptPath, script));
+    std::error_code ec;
+    fs::permissions(scriptPath, fs::perms::owner_read | fs::perms::owner_write | fs::perms::owner_exec,
+                    fs::perm_options::replace, ec);
+    NT_VERIFY(!ec);
 
-    const auto touch = [](const QString &p) {
-        QFile f(p);
-        return f.open(QIODevice::WriteOnly | QIODevice::Truncate);
-    };
+    const auto touch = [](const fs::path &p) { return nt::writeFile(p, ""); };
     const auto readLog = [&logPath]() {
-        QVector<QJsonObject> rows;
-        QFile f(logPath);
-        if (!f.open(QIODevice::ReadOnly)) return rows;
-        for (const QByteArray &line : f.readAll().split('\n')) {
-            if (line.trimmed().isEmpty()) continue;
-            rows.append(QJsonDocument::fromJson(line).object());
+        std::vector<nj::Json> rows;
+        const auto text = nt::readFile(logPath);
+        if (!text) return rows;
+        std::size_t pos = 0;
+        while (pos < text->size()) {
+            const std::size_t nl = text->find('\n', pos);
+            const std::size_t end = (nl == std::string::npos) ? text->size() : nl;
+            const std::string_view line(text->data() + pos, end - pos);
+            if (!line.empty()) {
+                if (const auto parsed = nj::parseJson(line); parsed && parsed->is_object()) {
+                    rows.push_back(*parsed);
+                }
+            }
+            if (nl == std::string::npos) break;
+            pos = nl + 1;
         }
         return rows;
     };
 
     ExtensionManifest manifest;
     manifest.valid = true;
-    manifest.protocolVersions = muzaiten::native::Json::array({1});
+    manifest.protocolVersions = nj::Json::array({1});
     manifest.status.id = "example.priority";
     manifest.status.version = "1.0";
-    manifest.status.executable = scriptPath.toStdString();
+    manifest.status.executable = scriptPath.string();
     manifest.status.capabilities = {"actions", "catalogue", "lease", "media.resolve", "resource.fetch"};
     manifest.status.granted = manifest.status.capabilities;
 
-    ExtensionProcess process(manifest, dir.filePath(QStringLiteral("data")).toStdString(),
-                             dir.filePath(QStringLiteral("state")).toStdString(),
-                             dir.filePath(QStringLiteral("cache")).toStdString());
+    ExtensionProcess process(manifest, dir.filePath("data").string(),
+                             dir.filePath("state").string(),
+                             dir.filePath("cache").string());
     auto observed = std::make_shared<Observations>();
     process.becameReady = [observed] { ++observed->ready; };
     process.stopped = [observed](std::string reason, bool crashed) {
         ++observed->stops;
-        observed->stopReason = QString::fromStdString(reason);
+        observed->stopReason = std::move(reason);
         observed->crashed = crashed;
     };
-    const auto stopOnExit = qScopeGuard([&] {
+    const auto stopOnExit = nt::makeScopeGuard([&] {
         process.stop();
-        [[maybe_unused]] const bool done = QTest::qWaitFor([&] { return !process.running(); }, 5000);
+        [[maybe_unused]] const bool done = nt::waitFor([&] { return !process.running(); }, 5000);
     });
 
     // 1. Queue mixed-tier requests BEFORE hello completes and verify dispatch order:
     //    Tier 0 (foreground media.resolve, lease.release) -> Tier 1 (actions.invoke)
     //    -> Tier 2 (catalogue.detail, speculative media.resolve) -> Tier 3 (resource.fetch).
-    QVERIFY(process.start());
-    process.request(1, "resource.fetch", muzaiten::native::Json{{"tag", "t3-fetch"}}, 4000,
-                    [observed](auto r) { observed->replies.append(std::move(r)); });
-    process.request(2, "catalogue.detail", muzaiten::native::Json{{"tag", "t2-cat"}}, 4000,
-                    [observed](auto r) { observed->replies.append(std::move(r)); });
-    process.request(3, "media.resolve", muzaiten::native::Json{{"purpose", "prefetch"}, {"tag", "t2-prefetch"}}, 4000,
-                    [observed](auto r) { observed->replies.append(std::move(r)); });
-    process.request(4, "actions.invoke", muzaiten::native::Json{{"tag", "t1-action"}}, 4000,
-                    [observed](auto r) { observed->replies.append(std::move(r)); });
-    process.request(5, "media.resolve", muzaiten::native::Json{{"purpose", "play"}, {"tag", "t0-play"}}, 4000,
-                    [observed](auto r) { observed->replies.append(std::move(r)); });
-    process.request(6, "lease.release", muzaiten::native::Json{{"tag", "t0-lease"}}, 4000,
-                    [observed](auto r) { observed->replies.append(std::move(r)); });
+    NT_VERIFY(process.start());
+    process.request(1, "resource.fetch", nj::Json{{"tag", "t3-fetch"}}, 4000,
+                    [observed](auto r) { observed->replies.push_back(std::move(r)); });
+    process.request(2, "catalogue.detail", nj::Json{{"tag", "t2-cat"}}, 4000,
+                    [observed](auto r) { observed->replies.push_back(std::move(r)); });
+    process.request(3, "media.resolve", nj::Json{{"purpose", "prefetch"}, {"tag", "t2-prefetch"}}, 4000,
+                    [observed](auto r) { observed->replies.push_back(std::move(r)); });
+    process.request(4, "actions.invoke", nj::Json{{"tag", "t1-action"}}, 4000,
+                    [observed](auto r) { observed->replies.push_back(std::move(r)); });
+    process.request(5, "media.resolve", nj::Json{{"purpose", "play"}, {"tag", "t0-play"}}, 4000,
+                    [observed](auto r) { observed->replies.push_back(std::move(r)); });
+    process.request(6, "lease.release", nj::Json{{"tag", "t0-lease"}}, 4000,
+                    [observed](auto r) { observed->replies.push_back(std::move(r)); });
 
-    QVERIFY(touch(helloGate));
-    QVERIFY(QTest::qWaitFor([&] { return observed->ready == 1 && observed->replies.size() == 6; }, 5000));
+    NT_VERIFY(touch(helloGate));
+    NT_VERIFY(nt::waitFor([&] { return observed->ready == 1 && observed->replies.size() == 6; }, 5000));
     const auto phase1 = readLog();
-    QCOMPARE(phase1.size(), 6);
-    QCOMPARE(phase1.at(0).value(QStringLiteral("tag")).toString(), QStringLiteral("t0-play"));
-    QCOMPARE(phase1.at(1).value(QStringLiteral("tag")).toString(), QStringLiteral("t0-lease"));
-    QCOMPARE(phase1.at(2).value(QStringLiteral("tag")).toString(), QStringLiteral("t1-action"));
-    QCOMPARE(phase1.at(3).value(QStringLiteral("tag")).toString(), QStringLiteral("t2-cat"));
-    QCOMPARE(phase1.at(4).value(QStringLiteral("tag")).toString(), QStringLiteral("t2-prefetch"));
-    QCOMPARE(phase1.at(5).value(QStringLiteral("tag")).toString(), QStringLiteral("t3-fetch"));
+    NT_COMPARE(phase1.size(), std::size_t{6});
+    NT_COMPARE(nj::getString(phase1.at(0), "tag"), std::string("t0-play"));
+    NT_COMPARE(nj::getString(phase1.at(1), "tag"), std::string("t0-lease"));
+    NT_COMPARE(nj::getString(phase1.at(2), "tag"), std::string("t1-action"));
+    NT_COMPARE(nj::getString(phase1.at(3), "tag"), std::string("t2-cat"));
+    NT_COMPARE(nj::getString(phase1.at(4), "tag"), std::string("t2-prefetch"));
+    NT_COMPARE(nj::getString(phase1.at(5), "tag"), std::string("t3-fetch"));
 
     // 2. Unconditional 2-slot reservation with leaseSlots == 0 under a 16-item resource.fetch flood:
     //    only 14 resource.fetch are admitted; 15th and 16th fail with extension_busy;
@@ -700,59 +707,60 @@ for raw in sys.stdin:
     int fetchOkCount = 0;
     for (int i = 0; i < 16; ++i) {
         process.request(100 + i, "resource.fetch",
-                        muzaiten::native::Json{{"hold", true}, {"tag", "flood-" + std::to_string(i)}}, 4000,
-                        [&](Async::Result<muzaiten::native::Json> r) {
+                        nj::Json{{"hold", true}, {"tag", "flood-" + std::to_string(i)}}, 4000,
+                        [&](Async::Result<nj::Json> r) {
                             if (r.ok()) ++fetchOkCount;
                             else if (r.error.code == "extension_busy") ++busyCount;
                         });
     }
-    QCOMPARE(busyCount, 2);
-    QVERIFY(QTest::qWaitFor([&] { return readLog().size() == 6 + 14; }, 5000));
+    NT_COMPARE(busyCount, 2);
+    NT_VERIFY(nt::waitFor([&] { return readLog().size() == 6 + 14; }, 5000));
 
     // Also verify resource.consumed is deferred while foreground media.resolve is in flight,
     // and flushes cleanly once media.resolve completes.
     bool playDone = false;
     bool playOk = false;
     process.request(200, "media.resolve",
-                    muzaiten::native::Json{{"purpose", "play"}, {"hold", true}, {"tag", "fg-under-flood"}}, 4000,
-                    [&](Async::Result<muzaiten::native::Json> r) {
+                    nj::Json{{"purpose", "play"}, {"hold", true}, {"tag", "fg-under-flood"}}, 4000,
+                    [&](Async::Result<nj::Json> r) {
                         playDone = true;
                         playOk = r.ok();
                     });
     bool leaseDone = false;
     bool leaseOk = false;
     process.request(201, "lease.release",
-                    muzaiten::native::Json{{"tag", "lease-under-flood"}}, 4000,
-                    [&](Async::Result<muzaiten::native::Json> r) {
+                    nj::Json{{"tag", "lease-under-flood"}}, 4000,
+                    [&](Async::Result<nj::Json> r) {
                         leaseDone = true;
                         leaseOk = r.ok();
                     });
-    QVERIFY(QTest::qWaitFor([&] { return leaseDone; }, 5000));
-    QVERIFY(leaseOk);
+    NT_VERIFY(nt::waitFor([&] { return leaseDone; }, 5000));
+    NT_VERIFY(leaseOk);
 
     int consumedOk = 0;
     for (int i = 0; i < 3; ++i) {
         process.request(300 + i, "resource.consumed",
-                        muzaiten::native::Json{{"tag", "deferred-consumed-" + std::to_string(i)}}, 4000,
-                        [&](Async::Result<muzaiten::native::Json> r) {
+                        nj::Json{{"tag", "deferred-consumed-" + std::to_string(i)}}, 4000,
+                        [&](Async::Result<nj::Json> r) {
                             if (r.ok()) ++consumedOk;
                         });
     }
-    QTest::qWait(80);
-    QCOMPARE(playDone, false);
-    QCOMPARE(consumedOk, 0);
+    NT_WAIT(80);
+    NT_COMPARE(playDone, false);
+    NT_COMPARE(consumedOk, 0);
     for (const auto &row : readLog()) {
-        QVERIFY(row.value(QStringLiteral("method")).toString() != QStringLiteral("resource.consumed"));
+        NT_VERIFY(nj::getString(row, "method") != "resource.consumed");
     }
 
-    QVERIFY(touch(releaseResolve));
-    QVERIFY(QTest::qWaitFor([&] { return playDone; }, 5000));
-    QVERIFY(playOk);
+    NT_VERIFY(touch(releaseResolve));
+    NT_VERIFY(nt::waitFor([&] { return playDone; }, 5000));
+    NT_VERIFY(playOk);
 
-    QVERIFY(touch(releaseFetches));
-    QVERIFY(QTest::qWaitFor([&] { return fetchOkCount == 14 && consumedOk == 3 && process.idle(); }, 5000));
-    QCOMPARE(observed->stops, 0);
+    NT_VERIFY(touch(releaseFetches));
+    NT_VERIFY(nt::waitFor([&] { return fetchOkCount == 14 && consumedOk == 3 && process.idle(); }, 5000));
+    NT_COMPARE(observed->stops, 0);
 }
 
-QTEST_GUILESS_MAIN(ExtensionProtocolTest)
-#include "test_extension_protocol.moc"
+};
+
+NT_MAIN(ExtensionProtocolTest)

@@ -1,51 +1,50 @@
+#include "NativeTest.h"
 #include "db/SqlUtil.h"
 
-#include <QTest>
+#include <string>
 
-class SqlUtilTest : public QObject {
-    Q_OBJECT
+class SqlUtilTest final {
+public:
+    NT_SUITE(SqlUtilTest)
+        NT_CASE(nestedSavepointCommitStillRollsBackWithOuter)
+        NT_DATA_CASE(likeEscaped)
+    NT_END_SUITE()
 
-private slots:
     void nestedSavepointCommitStillRollsBackWithOuter()
     {
         auto opened = muzaiten::native::SqliteDb::openMemory();
-        QVERIFY(opened.has_value());
+        NT_VERIFY(opened.has_value());
         auto &db = *opened;
         std::string error;
         {
             SqlUtil::Savepoint outer(db, &error);
-            QVERIFY(outer.active());
-            QVERIFY(SqlUtil::exec(db, "CREATE TABLE probe(value INTEGER)"));
+            NT_VERIFY(outer.active());
+            NT_VERIFY(SqlUtil::exec(db, "CREATE TABLE probe(value INTEGER)"));
             SqlUtil::Savepoint inner(db, &error);
-            QVERIFY(inner.active());
-            QVERIFY(SqlUtil::exec(db, "INSERT INTO probe VALUES(1)"));
-            QVERIFY(inner.commit());
+            NT_VERIFY(inner.active());
+            NT_VERIFY(SqlUtil::exec(db, "INSERT INTO probe VALUES(1)"));
+            NT_VERIFY(inner.commit());
         }
-        QVERIFY(!db.hasTable("probe"));
+        NT_VERIFY(!db.hasTable("probe"));
     }
+
     void likeEscaped_data();
     void likeEscaped();
 };
 
 void SqlUtilTest::likeEscaped_data()
 {
-    QTest::addColumn<QString>("input");
-    QTest::addColumn<QString>("expected");
-
-    QTest::newRow("backslash") << QStringLiteral("a\\b") << QStringLiteral("a\\\\b");
-    QTest::newRow("percent") << QStringLiteral("a%b") << QStringLiteral("a\\%b");
-    QTest::newRow("underscore") << QStringLiteral("a_b") << QStringLiteral("a\\_b");
-    QTest::newRow("plain") << QStringLiteral("plain") << QStringLiteral("plain");
+    nt::addRow("backslash", std::string("a\\b"), std::string("a\\\\b"));
+    nt::addRow("percent", std::string("a%b"), std::string("a\\%b"));
+    nt::addRow("underscore", std::string("a_b"), std::string("a\\_b"));
+    nt::addRow("plain", std::string("plain"), std::string("plain"));
 }
 
 void SqlUtilTest::likeEscaped()
 {
-    QFETCH(QString, input);
-    QFETCH(QString, expected);
+    const auto &[input, expected] = nt::fetch<std::string, std::string>();
 
-    QCOMPARE(QString::fromStdString(SqlUtil::likeEscaped(input.toStdString())), expected);
+    NT_COMPARE(SqlUtil::likeEscaped(input), expected);
 }
 
-QTEST_GUILESS_MAIN(SqlUtilTest)
-
-#include "test_sql_util.moc"
+NT_MAIN(SqlUtilTest)

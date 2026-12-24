@@ -1,46 +1,51 @@
-#include "NativeSignalSpy.h"
-#include "StoreFixtureFile.h"
+#include "NativeTest.h"
+#include "NativeTestSupport.h"
+#include "app/StoreFile.h"
+#include "app/StoreGeneration.h"
 #include "native/SqliteDb.h"
 #include "scrobble/HistoryWriter.h"
 #include "scrobble/ScrobbleDeliveryStore.h"
 
-#include <QEventLoop>
-#include <QFile>
-#include <QScopeGuard>
-#include <QSignalSpy>
-#include <QTemporaryDir>
-#include <QTest>
-#include <QTimer>
+#include <cstdint>
 #include <memory>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <sys/stat.h>
 
 namespace {
+
+StoreFile makeStoreFile(std::string path)
+{
+    nt::TempDir root("muzaiten-store-gen-");
+    nt::ScopedEnv env("MUZAITEN_STATE_ROOT", root.pathString());
+    return StoreGeneration::select().inputFile(std::move(path));
+}
+
 class WriterFixture final {
 public:
-    WriterFixture() : writer(StoreFixtureFile::at(directory.filePath(QStringLiteral("history.sqlite")))) {}
-    WriterFixture(const QString &historyPath, const QString &deliveryPath)
-        : writer(StoreFixtureFile::at(historyPath), StoreFixtureFile::at(deliveryPath)) {}
+    WriterFixture() : writer(makeStoreFile(directory.filePathString("history.sqlite"))) {}
+    WriterFixture(const std::string &historyPath, const std::string &deliveryPath)
+        : writer(makeStoreFile(historyPath), makeStoreFile(deliveryPath)) {}
     ~WriterFixture()
     {
-        QEventLoop loop;
         bool stopped = false;
-        auto stopConn = writer.stopped.connectScoped([&] { stopped = true; loop.quit(); });
-        QTimer::singleShot(5000, &loop, &QEventLoop::quit);
+        auto stopConn = writer.stopped.connectScoped([&] { stopped = true; });
         writer.stop();
-        if (!stopped) loop.exec();
-        if (!stopped)
-            QTest::qFail("History writer did not stop", __FILE__, __LINE__);
+        if (!nt::waitFor([&] { return stopped; }, 5000)) {
+            NT_RECORD_FAILURE("History writer did not stop");
+        }
     }
-    QTemporaryDir directory;
+    nt::TempDir directory;
     HistoryWriter writer;
 };
+
 struct Completion {
     bool done = false;
     bool ok = false;
 };
 
-int deliveryRowsFor(const QString &path, const QString &destination)
+int deliveryRowsFor(const std::string &path, std::string_view destination)
 {
     muzaiten::native::SqliteOpenOptions opts;
     opts.readOnly = true;
@@ -49,40 +54,48 @@ int deliveryRowsFor(const QString &path, const QString &destination)
     opts.foreignKeys = false;
     opts.synchronousNormal = false;
     opts.busyTimeoutMs = 5000;
-    auto db = muzaiten::native::SqliteDb::open(QFile::encodeName(path).constData(), opts);
+    auto db = muzaiten::native::SqliteDb::open(path, opts);
     if (!db) return -1;
     auto stmt = db->prepare("SELECT COUNT(*) FROM scrobble_delivery WHERE destination_id = ?");
     if (!stmt) return -1;
-    const QByteArray dest = destination.toUtf8();
-    stmt->bind(1, std::string_view(dest.constData(), static_cast<size_t>(dest.size())));
+    stmt->bind(1, destination);
     auto row = stmt->step();
     return (row && *row) ? stmt->columnInt(0) : -1;
 }
-}
+} // namespace
 
-class HistoryWriterTest final : public QObject {
-    Q_OBJECT
-private slots:
+class HistoryWriterTest final {
+public:
+    NT_SUITE(HistoryWriterTest)
+        NT_CASE(rejectedInputLeavesFlushClean)
+        NT_CASE(rejectedInputPreservesAnEarlierFailure)
+        NT_CASE(bridgedWriterForgetsDestinationAtomicallyAndKeepsRecording)
+        NT_CASE(unavailableBridgedLedgerPreservesLocalListensAndFailsForgetUntilRestored)
+    NT_END_SUITE()
+
     // Invalid input reports failure to its caller without turning a healthy
     // persistence barrier into an unclean shutdown.
     void rejectedInputLeavesFlushClean()
     {
         WriterFixture fixture;
-        QVERIFY(fixture.directory.isValid());
-        muzaiten::test::NativeSignalSpy failed(fixture.writer.writeFailed);
+        NT_VERIFY(fixture.directory.isValid());
+        nt::SignalSpy failed(fixture.writer.writeFailed);
         const auto rejection = std::make_shared<Completion>();
         fixture.writer.recordListen({}, 0, {}, [rejection](Async::Result<std::int64_t> result) {
             rejection->ok = result.status == Async::Status::Failed;
             rejection->done = true;
         });
-        QTRY_VERIFY(rejection->done);
-        QVERIFY(rejection->ok);
-        QCOMPARE(failed.count(), 1);
+        NT_TRY_VERIFY(rejection->done);
+        NT_VERIFY(rejection->ok);
+        NT_COMPARE(failed.count(), std::size_t{1});
 
         const auto flush = std::make_shared<Completion>();
-        fixture.writer.flush([flush](bool ok) { flush->ok = ok; flush->done = true; });
-        QTRY_VERIFY(flush->done);
-        QVERIFY2(flush->ok, "Rejected history input must not poison the persistence barrier");
+        fixture.writer.flush([flush](bool ok) {
+            flush->ok = ok;
+            flush->done = true;
+        });
+        NT_TRY_VERIFY(flush->done);
+        NT_VERIFY2(flush->ok, "Rejected history input must not poison the persistence barrier");
     }
 
     // A rejected input cannot hide a preceding storage failure. Only a later
@@ -90,18 +103,21 @@ private slots:
     void rejectedInputPreservesAnEarlierFailure()
     {
         WriterFixture fixture;
-        QVERIFY(fixture.directory.isValid());
-        muzaiten::test::NativeSignalSpy failed(fixture.writer.writeFailed);
+        NT_VERIFY(fixture.directory.isValid());
+        nt::SignalSpy failed(fixture.writer.writeFailed);
         fixture.writer.write([](ListenHistoryStore &) -> std::int64_t {
             throw std::runtime_error("Injected history write failure");
         });
         fixture.writer.recordListen({}, 0, {});
-        QTRY_COMPARE(failed.count(), 2);
+        NT_TRY_COMPARE(failed.count(), std::size_t{2});
 
         const auto flush = std::make_shared<Completion>();
-        fixture.writer.flush([flush](bool ok) { flush->ok = ok; flush->done = true; });
-        QTRY_VERIFY(flush->done);
-        QVERIFY2(!flush->ok, "Rejecting input must not clear a genuine storage failure");
+        fixture.writer.flush([flush](bool ok) {
+            flush->ok = ok;
+            flush->done = true;
+        });
+        NT_TRY_VERIFY(flush->done);
+        NT_VERIFY2(!flush->ok, "Rejecting input must not clear a genuine storage failure");
 
         Track track;
         track.path = "/music/recovered.flac";
@@ -111,22 +127,23 @@ private slots:
             commit->ok = result.ok();
             commit->done = true;
         });
-        QTRY_VERIFY(commit->done);
-        QVERIFY(commit->ok);
+        NT_TRY_VERIFY(commit->done);
+        NT_VERIFY(commit->ok);
         const auto recovery = std::make_shared<Completion>();
-        fixture.writer.flush([recovery](bool ok) { recovery->ok = ok; recovery->done = true; });
-        QTRY_VERIFY(recovery->done);
-        QVERIFY(recovery->ok);
+        fixture.writer.flush([recovery](bool ok) {
+            recovery->ok = ok;
+            recovery->done = true;
+        });
+        NT_TRY_VERIFY(recovery->done);
+        NT_VERIFY(recovery->ok);
     }
 
     void bridgedWriterForgetsDestinationAtomicallyAndKeepsRecording()
     {
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        const QString historyPath = dir.filePath(QStringLiteral("history.sqlite"));
-        const QString deliveryPath = dir.filePath(QStringLiteral("scrobble-delivery.sqlite"));
-        const std::string historyPathStd = historyPath.toStdString();
-        const std::string deliveryPathStd = deliveryPath.toStdString();
+        nt::TempDir dir;
+        NT_VERIFY(dir.isValid());
+        const std::string historyPath = dir.filePathString("history.sqlite");
+        const std::string deliveryPath = dir.filePathString("scrobble-delivery.sqlite");
         const std::string target = "4f32f046-df07-4be8-9d8b-6d7a8e6f1b2c";
         const std::string other = "5e97b3c7-5a40-4d1f-bfdc-d9a5cf8e205f";
 
@@ -137,18 +154,18 @@ private slots:
         track.durationMs = 180000;
 
         {
-            ListenHistoryStore seed(historyPathStd);
-            QVERIFY(seed.isOpen());
+            ListenHistoryStore seed(historyPath);
+            NT_VERIFY(seed.isOpen());
             const std::int64_t listen = seed.recordListen(track, 1000, {target, other});
-            QVERIFY(listen > 0);
-            ScrobbleDeliveryStore legacy({StoreFixtureFile::at(deliveryPath), std::string(ScrobbleDeliveryStore::legacyGeneration)});
-            QVERIFY(legacy.isOpen());
-            QVERIFY(legacy.seedLegacy(listen, 1000, track, target, false));
-            QVERIFY(legacy.seedLegacy(listen, 1000, track, other, false));
-            ScrobbleDeliveryStore adopted({StoreFixtureFile::at(deliveryPath), "adopted-gen-1"});
-            QVERIFY(adopted.isOpen());
-            QCOMPARE(adopted.owe({"listen_0123456789abcdef0123456789", 2000, track},
-                                 {target, other}, true), 2);
+            NT_VERIFY(listen > 0);
+            ScrobbleDeliveryStore legacy({makeStoreFile(deliveryPath), std::string(ScrobbleDeliveryStore::legacyGeneration)});
+            NT_VERIFY(legacy.isOpen());
+            NT_VERIFY(legacy.seedLegacy(listen, 1000, track, target, false));
+            NT_VERIFY(legacy.seedLegacy(listen, 1000, track, other, false));
+            ScrobbleDeliveryStore adopted({makeStoreFile(deliveryPath), "adopted-gen-1"});
+            NT_VERIFY(adopted.isOpen());
+            NT_COMPARE(adopted.owe({"listen_0123456789abcdef0123456789", 2000, track},
+                {target, other}, true), 2);
         }
 
         WriterFixture fixture(historyPath, deliveryPath);
@@ -160,8 +177,8 @@ private slots:
             recorded->ok = result.ok() && *result.value > 0;
             recorded->done = true;
         });
-        QTRY_VERIFY(recorded->done);
-        QVERIFY(recorded->ok);
+        NT_TRY_VERIFY(recorded->done);
+        NT_VERIFY(recorded->ok);
 
         const auto forgotten = std::make_shared<Completion>();
         fixture.writer.write([target](ListenHistoryStore &store) { return store.forgetDestination(target); },
@@ -169,26 +186,26 @@ private slots:
                 forgotten->ok = result.ok() && *result.value > 0;
                 forgotten->done = true;
             });
-        QTRY_VERIFY(forgotten->done);
-        QVERIFY(forgotten->ok);
+        NT_TRY_VERIFY(forgotten->done);
+        NT_VERIFY(forgotten->ok);
 
-        QCOMPARE(deliveryRowsFor(deliveryPath, QString::fromStdString(target)), 0);
-        QCOMPARE(deliveryRowsFor(deliveryPath, QString::fromStdString(other)), 2);
+        NT_COMPARE(deliveryRowsFor(deliveryPath, target), 0);
+        NT_COMPARE(deliveryRowsFor(deliveryPath, other), 2);
         {
-            ListenHistoryStore inspect(historyPathStd);
-            QVERIFY(inspect.isOpen());
-            QVERIFY(inspect.bindBridgedDeliveries(deliveryPathStd));
-            QCOMPARE(inspect.pendingCount(target), 0);
-            QCOMPARE(inspect.sentCount(target), 0);
-            QCOMPARE(inspect.pendingCount(other), 2);
-            QCOMPARE(inspect.totalCount(), 2);
+            ListenHistoryStore inspect(historyPath);
+            NT_VERIFY(inspect.isOpen());
+            NT_VERIFY(inspect.bindBridgedDeliveries(deliveryPath));
+            NT_COMPARE(inspect.pendingCount(target), 0);
+            NT_COMPARE(inspect.sentCount(target), 0);
+            NT_COMPARE(inspect.pendingCount(other), 2);
+            NT_COMPARE(inspect.totalCount(), 2);
         }
 
         // Inject a delete failure on listen_deliveries and verify both stores roll back.
         {
-            auto db = muzaiten::native::SqliteDb::open(QFile::encodeName(historyPath).constData());
-            QVERIFY(db.has_value());
-            QVERIFY(db->exec(
+            auto db = muzaiten::native::SqliteDb::open(historyPath);
+            NT_VERIFY(db.has_value());
+            NT_VERIFY(db->exec(
                 "CREATE TRIGGER reject_hw_forget BEFORE DELETE ON listen_deliveries "
                 "BEGIN SELECT RAISE(ABORT, 'blocked'); END").has_value());
         }
@@ -199,18 +216,17 @@ private slots:
                 failed->ok = result.status == Async::Status::Failed;
                 failed->done = true;
             });
-        QTRY_VERIFY(failed->done);
-        QVERIFY(failed->ok);
-        QCOMPARE(deliveryRowsFor(deliveryPath, QString::fromStdString(other)), 2);
+        NT_TRY_VERIFY(failed->done);
+        NT_VERIFY(failed->ok);
+        NT_COMPARE(deliveryRowsFor(deliveryPath, other), 2);
     }
 
     void unavailableBridgedLedgerPreservesLocalListensAndFailsForgetUntilRestored()
     {
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        const QString historyPath = dir.filePath(QStringLiteral("history.sqlite"));
-        const QString deliveryPath = dir.filePath(QStringLiteral("scrobble-delivery.sqlite"));
-        const std::string historyPathStd = historyPath.toStdString();
+        nt::TempDir dir;
+        NT_VERIFY(dir.isValid());
+        const std::string historyPath = dir.filePathString("history.sqlite");
+        const std::string deliveryPath = dir.filePathString("scrobble-delivery.sqlite");
         const std::string target = "4f32f046-df07-4be8-9d8b-6d7a8e6f1b2c";
 
         Track seeded;
@@ -219,22 +235,22 @@ private slots:
         seeded.artistName = "Artist";
         seeded.durationMs = 180000;
         {
-            ListenHistoryStore seed(historyPathStd);
-            QVERIFY(seed.isOpen());
+            ListenHistoryStore seed(historyPath);
+            NT_VERIFY(seed.isOpen());
             const std::int64_t listen = seed.recordListen(seeded, 1000, {target});
-            QVERIFY(listen > 0);
-            ScrobbleDeliveryStore legacy({StoreFixtureFile::at(deliveryPath), std::string(ScrobbleDeliveryStore::legacyGeneration)});
-            QVERIFY(legacy.isOpen());
-            QVERIFY(legacy.seedLegacy(listen, 1000, seeded, target, false));
+            NT_VERIFY(listen > 0);
+            ScrobbleDeliveryStore legacy({makeStoreFile(deliveryPath), std::string(ScrobbleDeliveryStore::legacyGeneration)});
+            NT_VERIFY(legacy.isOpen());
+            NT_VERIFY(legacy.seedLegacy(listen, 1000, seeded, target, false));
         }
 
-        const auto restorePerms = qScopeGuard([&] {
-            ::chmod(QFile::encodeName(deliveryPath).constData(), 0600);
+        const auto restorePerms = nt::makeScopeGuard([&] {
+            ::chmod(deliveryPath.c_str(), 0600);
         });
-        QCOMPARE(::chmod(QFile::encodeName(deliveryPath).constData(), 0000), 0);
+        NT_COMPARE(::chmod(deliveryPath.c_str(), 0000), 0);
 
         WriterFixture fixture(historyPath, deliveryPath);
-        muzaiten::test::NativeSignalSpy writeFailed(fixture.writer.writeFailed);
+        nt::SignalSpy writeFailed(fixture.writer.writeFailed);
 
         // Unrelated local listening history must commit without touching the
         // unavailable scrobble delivery ledger.
@@ -245,9 +261,9 @@ private slots:
             recordedFirst->ok = result.ok() && *result.value > 0;
             recordedFirst->done = true;
         });
-        QTRY_VERIFY(recordedFirst->done);
-        QVERIFY(recordedFirst->ok);
-        QCOMPARE(writeFailed.count(), 0);
+        NT_TRY_VERIFY(recordedFirst->done);
+        NT_VERIFY(recordedFirst->ok);
+        NT_COMPARE(writeFailed.count(), std::size_t{0});
 
         // Operations that actually mutate bridged deliveries must fail until
         // ledger readability is restored.
@@ -257,9 +273,9 @@ private slots:
                 failedForget->ok = result.status == Async::Status::Failed;
                 failedForget->done = true;
             });
-        QTRY_VERIFY(failedForget->done);
-        QVERIFY(failedForget->ok);
-        QCOMPARE(writeFailed.count(), 1);
+        NT_TRY_VERIFY(failedForget->done);
+        NT_VERIFY(failedForget->ok);
+        NT_COMPARE(writeFailed.count(), std::size_t{1});
 
         // Subsequent local listens still commit while the ledger remains unreadable.
         Track second = seeded;
@@ -269,27 +285,26 @@ private slots:
             recordedSecond->ok = result.ok() && *result.value > 0;
             recordedSecond->done = true;
         });
-        QTRY_VERIFY(recordedSecond->done);
-        QVERIFY(recordedSecond->ok);
+        NT_TRY_VERIFY(recordedSecond->done);
+        NT_VERIFY(recordedSecond->ok);
 
         // Restore readability and verify forgetDestination now purges both stores.
-        QCOMPARE(::chmod(QFile::encodeName(deliveryPath).constData(), 0600), 0);
+        NT_COMPARE(::chmod(deliveryPath.c_str(), 0600), 0);
         const auto recoveredForget = std::make_shared<Completion>();
         fixture.writer.write([target](ListenHistoryStore &store) { return store.forgetDestination(target); },
             [recoveredForget](Async::Result<std::int64_t> result) {
                 recoveredForget->ok = result.ok() && *result.value > 0;
                 recoveredForget->done = true;
             });
-        QTRY_VERIFY(recoveredForget->done);
-        QVERIFY(recoveredForget->ok);
-        QCOMPARE(deliveryRowsFor(deliveryPath, QString::fromStdString(target)), 0);
+        NT_TRY_VERIFY(recoveredForget->done);
+        NT_VERIFY(recoveredForget->ok);
+        NT_COMPARE(deliveryRowsFor(deliveryPath, target), 0);
 
-        ListenHistoryStore inspect(historyPathStd);
-        QVERIFY(inspect.isOpen());
-        QCOMPARE(inspect.totalCount(), 3);
-        QCOMPARE(inspect.pendingCount(target), 0);
+        ListenHistoryStore inspect(historyPath);
+        NT_VERIFY(inspect.isOpen());
+        NT_COMPARE(inspect.totalCount(), 3);
+        NT_COMPARE(inspect.pendingCount(target), 0);
     }
 };
 
-QTEST_GUILESS_MAIN(HistoryWriterTest)
-#include "test_history_writer.moc"
+NT_MAIN(HistoryWriterTest)

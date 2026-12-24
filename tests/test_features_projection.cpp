@@ -1,37 +1,40 @@
+#include "NativeTest.h"
+#include "NativeTestSupport.h"
 #include "app/AppPaths.h"
 #include "core/ScanReadWitness.h"
-#include "TestSqlUtilQt.h"
 #include "features/AnalysisSource.h"
 #include "features/FeatureStore.h"
 #include "features/FeatureStoreProvenance.h"
 #include "indexer/DspVersion.h"
+#include "native/BinaryStream.h"
+#include "native/Deadline.h"
+#include "native/SqliteDb.h"
 #include "projections/FeaturesProjection.h"
 
-#include <QDir>
-#include <QElapsedTimer>
-#include <QFile>
-#include <QTemporaryDir>
-#include <QUuid>
-#include <QtEndian>
-#include <QtTest>
-
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <random>
+#include <span>
+#include <string>
+#include <string_view>
+#include <system_error>
 #include <vector>
 
 using namespace muzaiten::projections;
 
 namespace {
 
-QByteArray encodeFloatVector(const std::vector<float> &vec)
+std::vector<std::uint8_t> encodeFloatVector(const std::vector<float> &vec)
 {
-    QByteArray out(static_cast<qsizetype>(vec.size() * sizeof(float)), Qt::Uninitialized);
-    auto *dst = reinterpret_cast<uchar *>(out.data());
+    std::vector<std::uint8_t> out(vec.size() * sizeof(float));
     for (std::size_t i = 0; i < vec.size(); ++i) {
-        quint32 bits = 0;
+        std::uint32_t bits = 0;
         std::memcpy(&bits, &vec[i], sizeof(bits));
-        qToLittleEndian(bits, dst + i * 4);
+        muzaiten::native::writeLe32(out.data() + i * 4, bits);
     }
     return out;
 }
@@ -47,18 +50,22 @@ double cosineF32(const std::vector<float> &a, const std::vector<float> &b)
     return dot / (std::sqrt(na) * std::sqrt(nb));
 }
 
-bool createSampleAudioFile(const QString &path, const QByteArray &payload)
+bool createSampleAudioFile(const std::filesystem::path &path, std::size_t size, char fill)
 {
-    QFile f(path);
-    return f.open(QIODevice::WriteOnly) && f.write(payload) == payload.size();
+    return nt::writeFile(path, std::string(size, fill));
 }
 
 } // namespace
 
-class FeaturesProjectionTest final : public QObject {
-    Q_OBJECT
+class FeaturesProjectionTest final {
+public:
+    NT_SUITE(FeaturesProjectionTest)
+        NT_CASE(float16CosineAccuracyWithinTolerance)
+        NT_CASE(preMdmProvenanceBackfillAndProjectionParity)
+        NT_CASE(nativeStoreWithDeletedProvenanceIsNotBackfilled)
+        NT_CASE(rankSemanticUsesMappedProjectionAndMatchesFallback)
+    NT_END_SUITE()
 
-private slots:
     void float16CosineAccuracyWithinTolerance()
     {
         std::mt19937 rng(42);
@@ -91,28 +98,32 @@ private slots:
             const double approx = static_cast<double>(dotHalfWithFloat(h.data(), q.data(), kDim));
             maxErr = std::max(maxErr, std::abs(exact - approx));
         }
-        QVERIFY2(maxErr < 1e-3, qPrintable(QStringLiteral("max float16 cosine error = %1").arg(maxErr)));
+        NT_VERIFY2(maxErr < 1e-3, "max float16 cosine error = " + std::to_string(maxErr));
     }
 
     void preMdmProvenanceBackfillAndProjectionParity()
     {
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        const QString fileA = dir.filePath(QStringLiteral("a.flac"));
-        const QString fileB = dir.filePath(QStringLiteral("b.flac"));
-        const QString fileC = dir.filePath(QStringLiteral("c.flac"));
-        QVERIFY(createSampleAudioFile(fileA, QByteArray(1024, 'A')));
-        QVERIFY(createSampleAudioFile(fileB, QByteArray(2048, 'B')));
-        QVERIFY(createSampleAudioFile(fileC, QByteArray(3072, 'C')));
+        nt::TempDir dir;
+        NT_VERIFY(dir.isValid());
+        const std::filesystem::path fileA = dir.filePath("a.flac");
+        const std::filesystem::path fileB = dir.filePath("b.flac");
+        const std::filesystem::path fileC = dir.filePath("c.flac");
+        NT_VERIFY(createSampleAudioFile(fileA, 1024, 'A'));
+        NT_VERIFY(createSampleAudioFile(fileB, 2048, 'B'));
+        NT_VERIFY(createSampleAudioFile(fileC, 3072, 'C'));
 
-        const auto witA = AnalysisSource::observe(fileA.toStdString());
-        const auto witB = AnalysisSource::observe(fileB.toStdString());
-        const auto witC = AnalysisSource::observe(fileC.toStdString());
-        QVERIFY(witA && witB && witC);
+        const std::string fileAStd = fileA.string();
+        const std::string fileBStd = fileB.string();
+        const std::string fileCStd = fileC.string();
+        const auto witA = AnalysisSource::observe(fileAStd);
+        const auto witB = AnalysisSource::observe(fileBStd);
+        const auto witC = AnalysisSource::observe(fileCStd);
+        NT_VERIFY(witA && witB && witC);
 
-        const QString dbPath = dir.filePath(QStringLiteral("features.sqlite"));
-        const QString idxPath = dir.filePath(QStringLiteral("features.idx"));
-        const QString checkpoint = QString(64, u'a');
+        const std::filesystem::path dbPath = dir.filePath("features.sqlite");
+        const std::string dbPathStd = dbPath.string();
+        const std::string idxPathStd = dir.filePathString("features.idx");
+        const std::string checkpoint(64, 'a');
         const std::vector<float> emb1 = {1.0F, 0.0F, 0.0F, 0.0F};
         const std::vector<float> emb2 = {0.8F, 0.6F, 0.0F, 0.0F};
         const std::vector<float> emb3 = {0.0F, 1.0F, 0.0F, 0.0F};
@@ -120,273 +131,264 @@ private slots:
         // Build a pre-MDM v5 features.sqlite (NO analysis_file_sources / analysis_embedding_sources /
         // analysis_neighbor_graph, and NO meta.provenance_native).
         {
-            auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dbPath));
-            QVERIFY(db.has_value());
-            QVERIFY(db->exec("PRAGMA journal_mode=WAL").has_value());
-            QVERIFY(db->exec("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)").has_value());
-            QVERIFY(db->exec("INSERT INTO meta VALUES('schema_version', '5')").has_value());
-            QVERIFY(db->exec(
+            auto db = muzaiten::native::SqliteDb::open(dbPath);
+            NT_VERIFY(db.has_value());
+            NT_VERIFY(db->exec("PRAGMA journal_mode=WAL").has_value());
+            NT_VERIFY(db->exec("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)").has_value());
+            NT_VERIFY(db->exec("INSERT INTO meta VALUES('schema_version', '5')").has_value());
+            NT_VERIFY(db->exec(
                 "CREATE TABLE files(path TEXT PRIMARY KEY, mtime INTEGER NOT NULL, size INTEGER NOT NULL,"
                 " content_group_id INTEGER, analyzed_at INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'ok')").has_value());
-            QVERIFY(db->exec("CREATE TABLE content_groups(id INTEGER PRIMARY KEY)").has_value());
-            QVERIFY(db->exec(
+            NT_VERIFY(db->exec("CREATE TABLE content_groups(id INTEGER PRIMARY KEY)").has_value());
+            NT_VERIFY(db->exec(
                 "CREATE TABLE features(content_group_id INTEGER PRIMARY KEY, tempo_bpm REAL, loudness_lufs REAL,"
                 " loudness_std_db REAL, spectral_centroid_mean_hz REAL, spectral_centroid_std_hz REAL,"
                 " spectral_flatness_mean REAL, zero_crossing_rate REAL, onset_rate_hz REAL,"
                 " energy REAL, extractor TEXT NOT NULL, version TEXT NOT NULL)").has_value());
-            QVERIFY(db->exec(
+            NT_VERIFY(db->exec(
                 "CREATE TABLE file_features(path TEXT PRIMARY KEY, tempo_bpm REAL, loudness_lufs REAL,"
                 " loudness_std_db REAL, spectral_centroid_mean_hz REAL, spectral_centroid_std_hz REAL,"
                 " spectral_flatness_mean REAL, zero_crossing_rate REAL, onset_rate_hz REAL,"
                 " energy REAL, extractor TEXT NOT NULL, version TEXT NOT NULL)").has_value());
-            QVERIFY(db->exec(
+            NT_VERIFY(db->exec(
                 "CREATE TABLE semantic_generations(id INTEGER PRIMARY KEY, capability TEXT NOT NULL,"
                 " model TEXT NOT NULL, checkpoint_sha256 TEXT NOT NULL, feature_revision TEXT NOT NULL,"
                 " vector_dim INTEGER NOT NULL, active INTEGER NOT NULL)").has_value());
-            QVERIFY(db->exec(
+            NT_VERIFY(db->exec(
                 "CREATE TABLE embeddings(content_group_id INTEGER NOT NULL, generation_id INTEGER NOT NULL,"
                 " dim INTEGER NOT NULL, vector BLOB NOT NULL, PRIMARY KEY(content_group_id, generation_id))").has_value());
-            QVERIFY(db->exec(
+            NT_VERIFY(db->exec(
                 "CREATE TABLE track_neighbors(content_group_id INTEGER NOT NULL, neighbor_group_id INTEGER NOT NULL,"
                 " rank INTEGER NOT NULL, cosine REAL NOT NULL, generation_id INTEGER NOT NULL,"
                 " algorithm_revision TEXT NOT NULL, top_k INTEGER NOT NULL,"
                 " PRIMARY KEY(content_group_id, generation_id, rank))").has_value());
 
-            const auto insertFile = [&](const QString &p, const ScanReadWitness &w, qint64 gid) {
+            const auto insertFile = [&](const std::string &p, const ScanReadWitness &w, std::int64_t gid) {
                 auto cg = db->prepare("INSERT INTO content_groups(id) VALUES(?) ON CONFLICT DO NOTHING");
-                QVERIFY(cg.has_value());
+                NT_VERIFY(cg.has_value());
                 cg->bind(1, gid);
-                QVERIFY(cg->exec().has_value());
+                NT_VERIFY(cg->exec().has_value());
                 auto iq = db->prepare(
                     "INSERT INTO files(path, mtime, size, content_group_id, status) VALUES(?, ?, ?, ?, 'ok')");
-                QVERIFY(iq.has_value());
-                SqlUtil::bindText(*iq, 1, p);
-                iq->bind(2, static_cast<qint64>(w.signature.mtimeSeconds));
-                iq->bind(3, static_cast<qint64>(w.signature.size));
+                NT_VERIFY(iq.has_value());
+                iq->bind(1, std::string_view(p));
+                iq->bind(2, static_cast<std::int64_t>(w.signature.mtimeSeconds));
+                iq->bind(3, static_cast<std::int64_t>(w.signature.size));
                 iq->bind(4, gid);
-                QVERIFY(iq->exec().has_value());
+                NT_VERIFY(iq->exec().has_value());
             };
-            insertFile(fileA, *witA, 10);
-            insertFile(fileB, *witB, 20);
-            insertFile(fileC, *witC, 30);
+            insertFile(fileAStd, *witA, 10);
+            insertFile(fileBStd, *witB, 20);
+            insertFile(fileCStd, *witC, 30);
 
             // Group 10 has file_features; Group 20 has only group features (adopted).
             {
                 auto ff = db->prepare(
                     "INSERT INTO file_features(path, tempo_bpm, loudness_lufs, energy, spectral_centroid_mean_hz, extractor, version)"
                     " VALUES(?, 124.0, -8.5, 0.75, 2100.0, 'muzaiten-dsp', ?)");
-                QVERIFY(ff.has_value());
-                SqlUtil::bindText(*ff, 1, fileA);
+                NT_VERIFY(ff.has_value());
+                ff->bind(1, std::string_view(fileAStd));
                 ff->bind(2, std::string_view(Dsp::kDspVersion));
-                QVERIFY(ff->exec().has_value());
+                NT_VERIFY(ff->exec().has_value());
             }
             {
                 auto gf = db->prepare(
                     "INSERT INTO features(content_group_id, tempo_bpm, loudness_lufs, energy, spectral_centroid_mean_hz, extractor, version)"
                     " VALUES(20, 98.0, -11.0, 0.40, 1450.0, 'muzaiten-dsp', ?)");
-                QVERIFY(gf.has_value());
+                NT_VERIFY(gf.has_value());
                 gf->bind(1, std::string_view(Dsp::kDspVersion));
-                QVERIFY(gf->exec().has_value());
+                NT_VERIFY(gf->exec().has_value());
             }
             {
                 auto gq = db->prepare(
                     "INSERT INTO semantic_generations(id, capability, model, checkpoint_sha256, feature_revision, vector_dim, active)"
                     " VALUES(1, 'clap', 'laion-clap', ?, 'rev-1', 4, 1)");
-                QVERIFY(gq.has_value());
-                SqlUtil::bindText(*gq, 1, checkpoint);
-                QVERIFY(gq->exec().has_value());
+                NT_VERIFY(gq.has_value());
+                gq->bind(1, std::string_view(checkpoint));
+                NT_VERIFY(gq->exec().has_value());
             }
 
-            const auto insertEmb = [&](qint64 gid, const std::vector<float> &v) {
+            const auto insertEmb = [&](std::int64_t gid, const std::vector<float> &v) {
                 auto eq = db->prepare(
                     "INSERT INTO embeddings(content_group_id, generation_id, dim, vector) VALUES(?, 1, 4, ?)");
-                QVERIFY(eq.has_value());
+                NT_VERIFY(eq.has_value());
                 eq->bind(1, gid);
-                SqlUtil::bindBlob(*eq, 2, encodeFloatVector(v));
-                QVERIFY(eq->exec().has_value());
+                const auto blob = encodeFloatVector(v);
+                eq->bindBlob(2, std::span<const std::uint8_t>(blob));
+                NT_VERIFY(eq->exec().has_value());
             };
             insertEmb(10, emb1);
             insertEmb(20, emb2);
             insertEmb(30, emb3);
 
-            QVERIFY(db->exec(
+            NT_VERIFY(db->exec(
                 "INSERT INTO track_neighbors VALUES(10, 20, 1, 0.8, 1, 'cosine-blockwise-v1', 100)").has_value());
-            QVERIFY(db->exec(
+            NT_VERIFY(db->exec(
                 "INSERT INTO track_neighbors VALUES(10, 30, 2, 0.0, 1, 'cosine-blockwise-v1', 100)").has_value());
         }
 
         // Eligible for automatic one-time provenance backfill
-        const std::string dbPathStd = dbPath.toStdString();
-        const std::string idxPathStd = idxPath.toStdString();
-        const std::string fileAStd = fileA.toStdString();
-        const std::string fileBStd = fileB.toStdString();
-        const std::string fileCStd = fileC.toStdString();
-        QVERIFY(FeatureStoreProvenance::needsBackfill(dbPathStd));
+        NT_VERIFY(FeatureStoreProvenance::needsBackfill(dbPathStd));
         const auto bf = FeatureStoreProvenance::backfill(dbPathStd, {
             {fileAStd, *witA},
             {fileBStd, *witB},
             {fileCStd, *witC},
         });
-        QVERIFY2(bf.error.empty(), bf.error.c_str());
-        QVERIFY(bf.attempted);
-        QCOMPARE(bf.matchedFiles, qint64{3});
-        QCOMPARE(bf.matchedScalars, qint64{2});
-        QCOMPARE(bf.matchedEmbeddings, qint64{3});
-        QVERIFY(bf.matchedNeighborGraph);
+        NT_VERIFY2(bf.error.empty(), bf.error);
+        NT_VERIFY(bf.attempted);
+        NT_COMPARE(bf.matchedFiles, std::int64_t{3});
+        NT_COMPARE(bf.matchedScalars, std::int64_t{2});
+        NT_COMPARE(bf.matchedEmbeddings, std::int64_t{3});
+        NT_VERIFY(bf.matchedNeighborGraph);
 
         // Second check must be a no-op
-        QVERIFY(!FeatureStoreProvenance::needsBackfill(dbPathStd));
+        NT_VERIFY(!FeatureStoreProvenance::needsBackfill(dbPathStd));
         const auto bf2 = FeatureStoreProvenance::backfill(dbPathStd, {{fileAStd, *witA}});
-        QVERIFY(!bf2.attempted);
-        QVERIFY(bf2.skippedAlreadyDone);
+        NT_VERIFY(!bf2.attempted);
+        NT_VERIFY(bf2.skippedAlreadyDone);
 
         // Build and open qualified FeaturesProjection
         std::string buildErr;
-        QVERIFY2(FeaturesProjection::build(dbPathStd, idxPathStd, /*qualifiedMode=*/true, &buildErr), buildErr.c_str());
+        NT_VERIFY2(FeaturesProjection::build(dbPathStd, idxPathStd, /*qualifiedMode=*/true, &buildErr), buildErr);
         OpenFailure failure = OpenFailure::None;
         const auto proj = FeaturesProjection::open(dbPathStd, idxPathStd, /*qualifiedMode=*/true, {}, &failure);
-        QVERIFY(proj != nullptr);
-        QCOMPARE(failure, OpenFailure::None);
-        QCOMPARE(proj->groupCount(), std::size_t{3});
-        QCOMPARE(proj->embeddingCount(), std::size_t{3});
-        QCOMPARE(proj->vectorDimension(), 4);
-        QCOMPARE(proj->neighborEdgeCount(), std::size_t{2});
-        QCOMPARE(proj->neighborTopK(), 100);
+        NT_VERIFY(proj != nullptr);
+        NT_COMPARE(failure, OpenFailure::None);
+        NT_COMPARE(proj->groupCount(), std::size_t{3});
+        NT_COMPARE(proj->embeddingCount(), std::size_t{3});
+        NT_COMPARE(proj->vectorDimension(), 4);
+        NT_COMPARE(proj->neighborEdgeCount(), std::size_t{2});
+        NT_COMPARE(proj->neighborTopK(), 100);
 
         // Scalars parity (both file_features and adopted features)
         const auto s10 = proj->scalarsForGroup(10);
-        QVERIFY(s10.valid);
-        QVERIFY(std::abs(s10.tempoBpm - 124.0) < 1e-4);
-        QVERIFY(std::abs(s10.energy - 0.75) < 1e-4);
+        NT_VERIFY(s10.valid);
+        NT_VERIFY(std::abs(s10.tempoBpm - 124.0) < 1e-4);
+        NT_VERIFY(std::abs(s10.energy - 0.75) < 1e-4);
         const auto s20 = proj->scalarsForGroup(20);
-        QVERIFY(s20.valid);
-        QVERIFY(std::abs(s20.tempoBpm - 98.0) < 1e-4);
-        QVERIFY(std::abs(s20.energy - 0.40) < 1e-4);
-        QVERIFY(!proj->scalarsForGroup(30).valid);
+        NT_VERIFY(s20.valid);
+        NT_VERIFY(std::abs(s20.tempoBpm - 98.0) < 1e-4);
+        NT_VERIFY(std::abs(s20.energy - 0.40) < 1e-4);
+        NT_VERIFY(!proj->scalarsForGroup(30).valid);
 
         // CSR neighbors parity (<1e-6 precision) and top_k gate
         const auto neigh = proj->neighborsOfGroup(10, 10);
-        QCOMPARE(neigh.size(), std::size_t{2});
-        QCOMPARE(neigh[0].first, std::int64_t{20});
-        QVERIFY(std::abs(neigh[0].second - 0.8) < 1e-6);
-        QCOMPARE(neigh[1].first, std::int64_t{30});
-        QVERIFY(std::abs(neigh[1].second - 0.0) < 1e-6);
-        QVERIFY(proj->neighborsOfGroup(10, 150).empty()); // exceeds top_k = 100
+        NT_COMPARE(neigh.size(), std::size_t{2});
+        NT_COMPARE(neigh[0].first, std::int64_t{20});
+        NT_VERIFY(std::abs(neigh[0].second - 0.8) < 1e-6);
+        NT_COMPARE(neigh[1].first, std::int64_t{30});
+        NT_VERIFY(std::abs(neigh[1].second - 0.0) < 1e-6);
+        NT_VERIFY(proj->neighborsOfGroup(10, 150).empty()); // exceeds top_k = 100
 
         // Rank query over float16 embeddings
         const auto ranked = proj->rankQuery(emb1, 3);
-        QCOMPARE(ranked.size(), std::size_t{3});
-        QCOMPARE(ranked[0].groupId, std::int64_t{10});
-        QVERIFY(std::abs(ranked[0].score - 1.0F) < 1e-3F);
-        QCOMPARE(ranked[1].groupId, std::int64_t{20});
-        QVERIFY(std::abs(ranked[1].score - 0.8F) < 1e-3F);
-        QCOMPARE(ranked[2].groupId, std::int64_t{30});
-        QVERIFY(std::abs(ranked[2].score - 0.0F) < 1e-3F);
+        NT_COMPARE(ranked.size(), std::size_t{3});
+        NT_COMPARE(ranked[0].groupId, std::int64_t{10});
+        NT_VERIFY(std::abs(ranked[0].score - 1.0F) < 1e-3F);
+        NT_COMPARE(ranked[1].groupId, std::int64_t{20});
+        NT_VERIFY(std::abs(ranked[1].score - 0.8F) < 1e-3F);
+        NT_COMPARE(ranked[2].groupId, std::int64_t{30});
+        NT_VERIFY(std::abs(ranked[2].score - 0.0F) < 1e-3F);
 
         // Verify FeatureStore::forSelectedFiles uses lazy lstat and catches disk overwrite!
         FeatureStore store(dbPathStd);
-        QVERIFY(store.isOpen());
+        NT_VERIFY(store.isOpen());
         const auto selected = store.forSelectedFiles({
             {fileAStd, *witA},
             {fileBStd, *witB},
             {fileCStd, *witC},
         });
-        QVERIFY(selected && selected->isOpen());
-        QCOMPARE(selected->contentGroupForPath(fileAStd), std::int64_t{10});
-        QCOMPARE(selected->contentGroupForPath(fileBStd), std::int64_t{20});
-        QVERIFY(selected->hasUsableEmbedding());
+        NT_VERIFY(selected && selected->isOpen());
+        NT_COMPARE(selected->contentGroupForPath(fileAStd), std::int64_t{10});
+        NT_COMPARE(selected->contentGroupForPath(fileBStd), std::int64_t{20});
+        NT_VERIFY(selected->hasUsableEmbedding());
 
         // Overwrite fileC on disk -> a fresh selected view with stale captured witness rejects fileC lazily
-        QVERIFY(createSampleAudioFile(fileC, QByteArray(3075, 'Z')));
+        NT_VERIFY(createSampleAudioFile(fileC, 3075, 'Z'));
         const auto selectedAfterChange = store.forSelectedFiles({
             {fileAStd, *witA},
             {fileCStd, *witC},
         });
-        QCOMPARE(selectedAfterChange->contentGroupForPath(fileAStd), std::int64_t{10});
-        QCOMPARE(selectedAfterChange->contentGroupForPath(fileCStd), std::int64_t{-1});
+        NT_COMPARE(selectedAfterChange->contentGroupForPath(fileAStd), std::int64_t{10});
+        NT_COMPARE(selectedAfterChange->contentGroupForPath(fileCStd), std::int64_t{-1});
     }
 
     void nativeStoreWithDeletedProvenanceIsNotBackfilled()
     {
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        const QString dbPath = dir.filePath(QStringLiteral("native.sqlite"));
+        nt::TempDir dir;
+        NT_VERIFY(dir.isValid());
+        const std::filesystem::path dbPath = dir.filePath("native.sqlite");
         {
-            auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dbPath));
-            QVERIFY(db.has_value());
-            QVERIFY(db->exec("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)").has_value());
-            QVERIFY(db->exec("INSERT INTO meta VALUES('schema_version', '5')").has_value());
-            QVERIFY(db->exec("INSERT INTO meta VALUES('provenance_native', '1')").has_value());
-            QVERIFY(db->exec("CREATE TABLE files(path TEXT PRIMARY KEY, mtime INTEGER, size INTEGER, status TEXT)").has_value());
-            QVERIFY(db->exec("INSERT INTO files VALUES('/music/a.flac', 1, 10, 'ok')").has_value());
-            QVERIFY(db->exec("CREATE TABLE analysis_file_sources(path TEXT PRIMARY KEY, file_version TEXT NOT NULL, content_key TEXT, scalar_version TEXT)").has_value());
+            auto db = muzaiten::native::SqliteDb::open(dbPath);
+            NT_VERIFY(db.has_value());
+            NT_VERIFY(db->exec("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)").has_value());
+            NT_VERIFY(db->exec("INSERT INTO meta VALUES('schema_version', '5')").has_value());
+            NT_VERIFY(db->exec("INSERT INTO meta VALUES('provenance_native', '1')").has_value());
+            NT_VERIFY(db->exec("CREATE TABLE files(path TEXT PRIMARY KEY, mtime INTEGER, size INTEGER, status TEXT)").has_value());
+            NT_VERIFY(db->exec("INSERT INTO files VALUES('/music/a.flac', 1, 10, 'ok')").has_value());
+            NT_VERIFY(db->exec("CREATE TABLE analysis_file_sources(path TEXT PRIMARY KEY, file_version TEXT NOT NULL, content_key TEXT, scalar_version TEXT)").has_value());
         }
 
-        const std::string dbPathStd = dbPath.toStdString();
-        QVERIFY(!FeatureStoreProvenance::needsBackfill(dbPathStd));
+        const std::string dbPathStd = dbPath.string();
+        NT_VERIFY(!FeatureStoreProvenance::needsBackfill(dbPathStd));
         const auto res = FeatureStoreProvenance::backfill(dbPathStd, {});
-        QVERIFY(!res.attempted);
-        QVERIFY(res.skippedNative);
+        NT_VERIFY(!res.attempted);
+        NT_VERIFY(res.skippedNative);
     }
 
     void rankSemanticUsesMappedProjectionAndMatchesFallback()
     {
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        const QString dbPath = dir.filePath(QStringLiteral("rank-semantic.sqlite"));
-        const QString cacheDir = dir.filePath(QStringLiteral("cache"));
-        const QString prevCache = qEnvironmentVariable("XDG_CACHE_HOME");
-        qputenv("XDG_CACHE_HOME", QFile::encodeName(cacheDir));
-        const QScopeGuard restoreEnv([&] {
-            if (prevCache.isEmpty()) qunsetenv("XDG_CACHE_HOME");
-            else qputenv("XDG_CACHE_HOME", QFile::encodeName(prevCache));
-        });
+        nt::TempDir dir;
+        NT_VERIFY(dir.isValid());
+        const std::filesystem::path dbPath = dir.filePath("rank-semantic.sqlite");
+        nt::ScopedEnv cacheEnv("XDG_CACHE_HOME", dir.filePathString("cache"));
 
         constexpr int kGroups = 20000;
         constexpr int kDim = 512;
         {
-            auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(dbPath));
-            QVERIFY(db.has_value());
-            QVERIFY(db->exec("PRAGMA synchronous = OFF").has_value());
-            QVERIFY(db->exec("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)").has_value());
-            QVERIFY(db->exec("INSERT INTO meta VALUES('schema_version', '5')").has_value());
-            QVERIFY(db->exec("CREATE TABLE content_groups(id INTEGER PRIMARY KEY)").has_value());
-            QVERIFY(db->exec("CREATE TABLE files(path TEXT PRIMARY KEY, mtime INTEGER, size INTEGER, content_group_id INTEGER, status TEXT)").has_value());
-            QVERIFY(db->exec(
+            auto db = muzaiten::native::SqliteDb::open(dbPath);
+            NT_VERIFY(db.has_value());
+            NT_VERIFY(db->exec("PRAGMA synchronous = OFF").has_value());
+            NT_VERIFY(db->exec("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)").has_value());
+            NT_VERIFY(db->exec("INSERT INTO meta VALUES('schema_version', '5')").has_value());
+            NT_VERIFY(db->exec("CREATE TABLE content_groups(id INTEGER PRIMARY KEY)").has_value());
+            NT_VERIFY(db->exec("CREATE TABLE files(path TEXT PRIMARY KEY, mtime INTEGER, size INTEGER, content_group_id INTEGER, status TEXT)").has_value());
+            NT_VERIFY(db->exec(
                 "CREATE TABLE features(content_group_id INTEGER PRIMARY KEY, tempo_bpm REAL, loudness_lufs REAL,"
                 " loudness_std_db REAL, spectral_centroid_mean_hz REAL, spectral_centroid_std_hz REAL,"
                 " spectral_flatness_mean REAL, zero_crossing_rate REAL, onset_rate_hz REAL,"
                 " energy REAL, extractor TEXT NOT NULL, version TEXT NOT NULL)").has_value());
-            QVERIFY(db->exec(
+            NT_VERIFY(db->exec(
                 "CREATE TABLE semantic_generations(id INTEGER PRIMARY KEY, capability TEXT NOT NULL,"
                 " model TEXT NOT NULL, checkpoint_sha256 TEXT NOT NULL, feature_revision TEXT NOT NULL,"
                 " vector_dim INTEGER NOT NULL, active INTEGER NOT NULL)").has_value());
-            QVERIFY(db->exec(
+            NT_VERIFY(db->exec(
                 "CREATE TABLE embeddings(content_group_id INTEGER NOT NULL, generation_id INTEGER NOT NULL,"
                 " dim INTEGER NOT NULL, vector BLOB NOT NULL, PRIMARY KEY(content_group_id, generation_id))").has_value());
-            QVERIFY(db->exec(
+            NT_VERIFY(db->exec(
                 "CREATE TABLE track_neighbors(content_group_id INTEGER NOT NULL, neighbor_group_id INTEGER NOT NULL,"
                 " rank INTEGER NOT NULL, cosine REAL NOT NULL, generation_id INTEGER NOT NULL,"
                 " algorithm_revision TEXT NOT NULL, top_k INTEGER NOT NULL,"
                 " PRIMARY KEY(content_group_id, generation_id, rank))").has_value());
-            QVERIFY(db->exec("INSERT INTO semantic_generations VALUES(1, 'audio-text', 'clap', 'sha', 'rev1', 512, 1)").has_value());
+            NT_VERIFY(db->exec("INSERT INTO semantic_generations VALUES(1, 'audio-text', 'clap', 'sha', 'rev1', 512, 1)").has_value());
 
-            QVERIFY(db->exec("BEGIN").has_value());
+            NT_VERIFY(db->exec("BEGIN").has_value());
             auto insG = db->prepare("INSERT INTO content_groups VALUES(?)");
             auto insF = db->prepare("INSERT INTO files VALUES(?, 100, 200, ?, 'ok')");
             auto insE = db->prepare("INSERT INTO embeddings VALUES(?, 1, 512, ?)");
-            QVERIFY(insG.has_value() && insF.has_value() && insE.has_value());
+            NT_VERIFY(insG.has_value() && insF.has_value() && insE.has_value());
             std::mt19937 rng(42);
             std::normal_distribution<float> dist(0.0F, 1.0F);
             std::vector<float> vec(kDim);
             for (int g = 1; g <= kGroups; ++g) {
                 insG->resetAndClear();
                 insG->bind(1, g);
-                QVERIFY(insG->exec().has_value());
+                NT_VERIFY(insG->exec().has_value());
                 insF->resetAndClear();
-                SqlUtil::bindText(*insF, 1, QStringLiteral("/music/g%1.flac").arg(g));
+                const std::string trackPath = "/music/g" + std::to_string(g) + ".flac";
+                insF->bind(1, std::string_view(trackPath));
                 insF->bind(2, g);
-                QVERIFY(insF->exec().has_value());
+                NT_VERIFY(insF->exec().has_value());
                 double n2 = 0.0;
                 for (int d = 0; d < kDim; ++d) {
                     vec[static_cast<std::size_t>(d)] = (g == 777) ? (d == 0 ? 1.0F : 0.0F) : dist(rng);
@@ -396,58 +398,59 @@ private slots:
                 for (float &v : vec) v *= inv;
                 insE->resetAndClear();
                 insE->bind(1, g);
-                SqlUtil::bindBlob(*insE, 2, encodeFloatVector(vec));
-                QVERIFY(insE->exec().has_value());
+                const auto blob = encodeFloatVector(vec);
+                insE->bindBlob(2, std::span<const std::uint8_t>(blob));
+                NT_VERIFY(insE->exec().has_value());
             }
             insG->reset();
             insF->reset();
             insE->reset();
-            QVERIFY(db->exec("COMMIT").has_value());
+            NT_VERIFY(db->exec("COMMIT").has_value());
         }
 
         std::vector<float> query(kDim, 0.0F);
         query[0] = 1.0F;
-        const std::string dbPathStd = dbPath.toStdString();
+        const std::string dbPathStd = dbPath.string();
 
         // 1. SQL fallback (no features.idx yet)
         std::size_t fbCount = 0;
         std::vector<FeatureStore::SemanticRankMatch> fbMatches;
         {
             FeatureStore store(dbPathStd);
-            QVERIFY(store.isOpen());
-            QVERIFY(store.mappedProjection() == nullptr);
+            NT_VERIFY(store.isOpen());
+            NT_VERIFY(store.mappedProjection() == nullptr);
             fbMatches = store.rankSemantic(query, 20, &fbCount);
-            QCOMPARE(fbCount, std::size_t(kGroups));
-            QCOMPARE(fbMatches.size(), std::size_t{20});
-            QCOMPARE(fbMatches.front().groupId, std::int64_t(777));
-            QVERIFY(std::abs(fbMatches.front().score - 1.0) < 1e-4);
+            NT_COMPARE(fbCount, static_cast<std::size_t>(kGroups));
+            NT_COMPARE(fbMatches.size(), std::size_t{20});
+            NT_COMPARE(fbMatches.front().groupId, std::int64_t{777});
+            NT_VERIFY(std::abs(fbMatches.front().score - 1.0) < 1e-4);
         }
 
         // 2. Build features.idx (unqualified) and verify mapped rankSemantic
         const std::string idxPath = FeaturesProjection::defaultIndexPath(
             dbPathStd, AppPaths::resolveProfile().cache);
         std::string buildErr;
-        QVERIFY2(FeaturesProjection::build(dbPathStd, idxPath, /*qualifiedMode=*/false, &buildErr), buildErr.c_str());
+        NT_VERIFY2(FeaturesProjection::build(dbPathStd, idxPath, /*qualifiedMode=*/false, &buildErr), buildErr);
         {
             FeatureStore store(dbPathStd);
-            QVERIFY(store.isOpen());
-            QVERIFY(store.mappedProjection() != nullptr);
-            QElapsedTimer timer;
+            NT_VERIFY(store.isOpen());
+            NT_VERIFY(store.mappedProjection() != nullptr);
+            muzaiten::native::ElapsedTimer timer;
             timer.start();
             std::size_t mappedCount = 0;
             const auto mappedMatches = store.rankSemantic(query, 20, &mappedCount);
-            const qint64 rankMs = timer.elapsed();
-            QCOMPARE(mappedCount, std::size_t(kGroups));
-            QCOMPARE(mappedMatches.size(), std::size_t{20});
-            QCOMPARE(mappedMatches.front().groupId, std::int64_t(777));
-            QVERIFY(std::abs(mappedMatches.front().score - 1.0) < 1e-3);
-            qInfo("FeatureStore::rankSemantic (%d x %dd float16 mmap): %lld ms",
-                  kGroups, kDim, static_cast<long long>(rankMs));
-            QVERIFY(rankMs < 100);
+            const std::int64_t rankMs = timer.elapsedMs();
+            NT_COMPARE(mappedCount, static_cast<std::size_t>(kGroups));
+            NT_COMPARE(mappedMatches.size(), std::size_t{20});
+            NT_COMPARE(mappedMatches.front().groupId, std::int64_t{777});
+            NT_VERIFY(std::abs(mappedMatches.front().score - 1.0) < 1e-3);
+            std::fprintf(stdout, "FeatureStore::rankSemantic (%d x %dd float16 mmap): %lld ms\n",
+                kGroups, kDim, static_cast<long long>(rankMs));
+            NT_VERIFY(rankMs < 100);
         }
-        QFile::remove(QString::fromStdString(idxPath));
+        std::error_code rmEc;
+        std::filesystem::remove(idxPath, rmEc);
     }
 };
 
-QTEST_MAIN(FeaturesProjectionTest)
-#include "test_features_projection.moc"
+NT_MAIN(FeaturesProjectionTest)

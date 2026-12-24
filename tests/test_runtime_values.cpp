@@ -1,16 +1,26 @@
+#include "NativeTest.h"
+#include "NativeTestSupport.h"
 #include "core/MediaRef.h"
 #include "core/TimingHistory.h"
+#include "native/Json.h"
 #include "player/PlaybackSessionTracker.h"
-#include "TestJsonQt.h"
 
-#include <QJsonObject>
-#include "NativeSignalSpy.h"
-#include <QSignalSpy>
-#include <QtTest>
+#include <cstdint>
+#include <string>
+#include <string_view>
 
-class RuntimeValuesTest final : public QObject {
-    Q_OBJECT
-private slots:
+class RuntimeValuesTest final {
+public:
+    NT_SUITE(RuntimeValuesTest)
+        NT_CASE(timingKeepsHelperRunsAndAttemptsSeparate)
+        NT_CASE(mediaIdentityPreservesOpaqueItem)
+        NT_CASE(malformedMediaIdentityIsRefused)
+        NT_CASE(seekingNeverCountsAsRenderedProgress)
+        NT_CASE(realPlaybackAccumulatesRenderedProgress)
+        NT_CASE(gaplessPairsNaturalEndWithNextSession)
+        NT_CASE(pausedPrerollIsNotAStartedPlay)
+    NT_END_SUITE()
+
     void timingKeepsHelperRunsAndAttemptsSeparate();
     void mediaIdentityPreservesOpaqueItem();
     void malformedMediaIdentityIsRefused();
@@ -22,14 +32,14 @@ private slots:
 
 void RuntimeValuesTest::timingKeepsHelperRunsAndAttemptsSeparate()
 {
-    using namespace Qt::StringLiterals;
     using muzaiten::native::Json;
-    namespace jsonqt = muzaiten::jsonqt;
+    namespace nj = muzaiten::native;
+
     TimingHistory history;
     const Json first{{"correlation", "1"}, {"stage", "resolve.first"}};
     const Json second{{"correlation", "1"}, {"stage", "resolve.second"}};
-    const auto lease = QByteArrayLiteral("lease-1234567890abcdef");
-    const Json gateway{{"correlation", std::string(lease.constData(), static_cast<size_t>(lease.size()))}, {"stage", "gateway.open"}};
+    const std::string lease = "lease-1234567890abcdef";
+    const Json gateway{{"correlation", lease}, {"stage", "gateway.open"}};
     history.host(1, 1000, "attempt-1", "play-request", true);
     history.bind(1, 10, "1");
     history.host(2, 2000, "attempt-2", "play-request", true);
@@ -38,45 +48,50 @@ void RuntimeValuesTest::timingKeepsHelperRunsAndAttemptsSeparate()
     history.helper(20, second);
     history.helper(10, gateway);
     history.bind(1, 10, lease);
-    const auto plays = jsonqt::fieldArray(history.playback({}, false), "plays");
-    QCOMPARE(static_cast<int>(plays.size()), 2);
-    const auto rows = jsonqt::fieldArray(plays[0], "rows");
-    QCOMPARE(static_cast<int>(rows.size()), 3);
-    QCOMPARE(rows[1], first);
-    QCOMPARE(rows[2], gateway);
-    QCOMPARE(jsonqt::fieldArray(plays[1], "rows").back(), second);
-    for (quint64 id = 3; id <= 17; ++id)
-        history.host(id, 3000, "attempt-" + QByteArray::number(id), "play-request", true);
-    QVERIFY(jsonqt::fieldArray(history.playback("attempt-1", false), "plays").empty());
-    QCOMPARE(static_cast<int>(jsonqt::fieldArray(history.playback({}, false), "plays").size()), 16);
-    QCOMPARE(jsonqt::qstr(jsonqt::fieldArray(history.playback({}, true), "plays").front(), "correlation"), u"attempt-17"_s);
+
+    const auto plays = nj::getArrayOrEmpty(history.playback({}, false), "plays");
+    NT_COMPARE(plays.size(), std::size_t{2});
+    const auto rows = nj::getArrayOrEmpty(plays[0], "rows");
+    NT_COMPARE(rows.size(), std::size_t{3});
+    NT_COMPARE(rows[1], first);
+    NT_COMPARE(rows[2], gateway);
+    const auto rows1 = nj::getArrayOrEmpty(plays[1], "rows");
+    NT_COMPARE(rows1.back(), second);
+
+    for (std::uint64_t id = 3; id <= 17; ++id) {
+        history.host(id, 3000, "attempt-" + std::to_string(id), "play-request", true);
+    }
+    NT_VERIFY(nj::getArrayOrEmpty(history.playback("attempt-1", false), "plays").empty());
+    NT_COMPARE(nj::getArrayOrEmpty(history.playback({}, false), "plays").size(), std::size_t{16});
+    NT_COMPARE(nj::getString(nj::getArrayOrEmpty(history.playback({}, true), "plays").front(), "correlation"),
+        std::string("attempt-17"));
 }
 
 void RuntimeValuesTest::mediaIdentityPreservesOpaqueItem()
 {
     const MediaRef original{"example.provider", "disc/夜 ?#%"};
     const auto uri = original.toUri();
-    QVERIFY(uri.starts_with("muzaiten-ext:example.provider/"));
+    NT_VERIFY(uri.starts_with("muzaiten-ext:example.provider/"));
     const auto parsed = MediaRef::fromUri(uri);
-    QVERIFY(parsed);
-    QCOMPARE(parsed->extensionId, original.extensionId);
-    QCOMPARE(parsed->item, original.item);
-    QCOMPARE(parsed->toUri(), uri);
+    NT_VERIFY(parsed.has_value());
+    NT_COMPARE(parsed->extensionId, original.extensionId);
+    NT_COMPARE(parsed->item, original.item);
+    NT_COMPARE(parsed->toUri(), uri);
 }
 
 void RuntimeValuesTest::malformedMediaIdentityIsRefused()
 {
     // Reject noncanonical escapes rather than assigning another opaque item.
-    QVERIFY(!MediaRef::fromUri("muzaiten-ext:example.provider/%QQ"));
-    QVERIFY(!MediaRef::fromUri("muzaiten-ext:example.provider/"));
-    QVERIFY(!MediaRef::fromUri("muzaiten-ext:EXAMPLE/item"));
-    QVERIFY(!MediaRef::fromUri("https://example.invalid/item"));
+    NT_VERIFY(!MediaRef::fromUri("muzaiten-ext:example.provider/%QQ"));
+    NT_VERIFY(!MediaRef::fromUri("muzaiten-ext:example.provider/"));
+    NT_VERIFY(!MediaRef::fromUri("muzaiten-ext:EXAMPLE/item"));
+    NT_VERIFY(!MediaRef::fromUri("https://example.invalid/item"));
 }
 
 void RuntimeValuesTest::seekingNeverCountsAsRenderedProgress()
 {
     PlaybackSessionTracker tracker;
-    muzaiten::test::NativeSignalSpy events(tracker.eventReady);
+    nt::SignalSpy events(tracker.eventReady);
     Track track;
     track.path = MediaRef{"example.provider", "track"}.toUri();
     tracker.stage(track, muzaiten::native::Json{{"correlation", "one"}}, true);
@@ -88,74 +103,73 @@ void RuntimeValuesTest::seekingNeverCountsAsRenderedProgress()
     tracker.sample(100010);
     tracker.sample(200000);
     tracker.end(PlaybackSessionEvent::EndReason::Stopped);
-    QVERIFY(!events.isEmpty());
-    const auto end = qvariant_cast<PlaybackSessionEvent>(events.last().at(0));
-    QCOMPARE(end.kind, PlaybackSessionEvent::Kind::Ended);
-    QVERIFY(end.audibleMs >= 0);
-    QVERIFY2(end.audibleMs <= 100, "Position jumps must not become listening duration");
-    QCOMPARE(end.accountingMethod, std::string("estimated-rendered-progress"));
+    NT_VERIFY(!events.empty());
+    const auto &end = std::get<0>(events.last());
+    NT_COMPARE(end.kind, PlaybackSessionEvent::Kind::Ended);
+    NT_VERIFY(end.audibleMs >= 0);
+    NT_VERIFY2(end.audibleMs <= 100, "Position jumps must not become listening duration");
+    NT_COMPARE(end.accountingMethod, std::string("estimated-rendered-progress"));
     const auto count = events.count();
     tracker.end(PlaybackSessionEvent::EndReason::Shutdown);
-    QCOMPARE(events.count(), count);
+    NT_COMPARE(events.count(), count);
 }
 
 void RuntimeValuesTest::realPlaybackAccumulatesRenderedProgress()
 {
     PlaybackSessionTracker tracker;
-    muzaiten::test::NativeSignalSpy events(tracker.eventReady);
+    nt::SignalSpy events(tracker.eventReady);
     Track track;
     track.path = "playing.flac";
     tracker.stage(track, muzaiten::native::Json::object(), true);
     tracker.stateChanged(PlaybackBackend::State::Playing);
     tracker.sample(0);
-    QTest::qWait(200);
+    NT_WAIT(200);
     tracker.sample(200);
     tracker.end(PlaybackSessionEvent::EndReason::Stopped);
-    QVERIFY(!events.isEmpty());
-    const auto end = qvariant_cast<PlaybackSessionEvent>(events.last().at(0));
-    QCOMPARE(end.kind, PlaybackSessionEvent::Kind::Ended);
-    QVERIFY2(end.audibleMs >= 150, "elapsed playing time must accumulate as rendered progress");
-    QVERIFY(end.audibleMs <= 250);
+    NT_VERIFY(!events.empty());
+    const auto &end = std::get<0>(events.last());
+    NT_COMPARE(end.kind, PlaybackSessionEvent::Kind::Ended);
+    NT_VERIFY2(end.audibleMs >= 150, "elapsed playing time must accumulate as rendered progress");
+    NT_VERIFY(end.audibleMs <= 250);
 }
 
 void RuntimeValuesTest::gaplessPairsNaturalEndWithNextSession()
 {
     PlaybackSessionTracker tracker;
-    muzaiten::test::NativeSignalSpy events(tracker.eventReady);
+    nt::SignalSpy events(tracker.eventReady);
     Track first;
     first.path = "first.flac";
     tracker.stage(first, muzaiten::native::Json::object(), false);
     tracker.stateChanged(PlaybackBackend::State::Playing);
     tracker.sample(0);
     tracker.sample(10);
-    QCOMPARE(events.count(), 1);
-    const auto outgoing = qvariant_cast<PlaybackSessionEvent>(events.first().at(0));
+    NT_COMPARE(events.count(), std::size_t{1});
+    const auto outgoing = std::get<0>(events.first());
     Track second;
     second.path = "second.flac";
     tracker.gapless(second, muzaiten::native::Json::object());
-    QCOMPARE(events.count(), 3);
-    const auto ended = qvariant_cast<PlaybackSessionEvent>(events.at(1).at(0));
-    const auto started = qvariant_cast<PlaybackSessionEvent>(events.at(2).at(0));
-    QCOMPARE(ended.endReason, PlaybackSessionEvent::EndReason::Natural);
-    QCOMPARE(ended.sessionId, outgoing.sessionId);
-    QCOMPARE(started.kind, PlaybackSessionEvent::Kind::Started);
-    QCOMPARE(started.gaplessFrom, outgoing.sessionId);
-    QVERIFY(started.sessionId != outgoing.sessionId);
-    QCOMPARE(started.eventSeq, quint32(1));
+    NT_COMPARE(events.count(), std::size_t{3});
+    const auto &ended = events.arg<0>(1);
+    const auto &started = events.arg<0>(2);
+    NT_COMPARE(ended.endReason, PlaybackSessionEvent::EndReason::Natural);
+    NT_COMPARE(ended.sessionId, outgoing.sessionId);
+    NT_COMPARE(started.kind, PlaybackSessionEvent::Kind::Started);
+    NT_COMPARE(started.gaplessFrom, outgoing.sessionId);
+    NT_VERIFY(started.sessionId != outgoing.sessionId);
+    NT_COMPARE(started.eventSeq, std::uint32_t{1});
 }
 
 void RuntimeValuesTest::pausedPrerollIsNotAStartedPlay()
 {
     PlaybackSessionTracker tracker;
-    muzaiten::test::NativeSignalSpy events(tracker.eventReady);
+    nt::SignalSpy events(tracker.eventReady);
     Track track;
     track.path = "paused.flac";
     tracker.stage(track, muzaiten::native::Json::object(), false);
     tracker.stateChanged(PlaybackBackend::State::Paused);
     tracker.sample(0);
     tracker.end(PlaybackSessionEvent::EndReason::Stopped);
-    QCOMPARE(events.count(), 0);
+    NT_COMPARE(events.count(), std::size_t{0});
 }
 
-QTEST_GUILESS_MAIN(RuntimeValuesTest)
-#include "test_runtime_values.moc"
+NT_MAIN(RuntimeValuesTest)

@@ -1,42 +1,54 @@
-#include "StoreFixtureFile.h"
 // The library's WAL with its writers: the window's connection, which hands its
 // checkpoints to a WalCheckpointer, and the scan writer's connection, which
 // checkpoints its own commits and brakes on a large WAL.
+#include "NativeRuntimeFixture.h"
+#include "NativeTest.h"
+#include "NativeTestSupport.h"
 #include "app/AppCore.h"
-#include "RuntimeFixture.h"
+#include "app/StoreFile.h"
+#include "app/StoreGeneration.h"
 #include "db/Database.h"
-#include "TestSqlUtilQt.h"
 #include "db/WalCheckpointer.h"
+#include "native/BinaryStream.h"
+#include "native/Deadline.h"
+#include "native/SqliteDb.h"
 #include "playback/PlaybackBackend.h"
 #include "scanner/ScanDelivery.h"
 #include "scanner/ScanIngestService.h"
 
-#include <QDir>
-#include <QElapsedTimer>
-#include <QFile>
-#include <QFileInfo>
-#include <QProcessEnvironment>
-#include <QTemporaryDir>
-#include <QThread>
-#include <QUuid>
-#include <QtEndian>
-#include <QtTest>
-
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <iomanip>
 #include <memory>
 #include <optional>
+#include <sstream>
+#include <string>
+#include <string_view>
 #include <thread>
+#include <unistd.h>
+#include <vector>
 
 using namespace std::chrono_literals;
 
 namespace {
 
+StoreFile makeStoreFile(std::string path)
+{
+    nt::TempDir root("muzaiten-store-gen-");
+    nt::ScopedEnv env("MUZAITEN_STATE_ROOT", root.pathString());
+    return StoreGeneration::select().inputFile(std::move(path));
+}
+
 class FakePlayback final : public PlaybackBackend {
 public:
     void setProfile(const PlaybackProfile &) override {}
-    void play(const std::string &url) override { m_source = QString::fromStdString(url); m_state = State::Playing; }
+    void play(const std::string &url) override { m_source = url; m_state = State::Playing; }
     void prepareNext(const std::string &) override {}
     void pause() override { m_state = State::Paused; }
     void resume() override { m_state = State::Playing; }
@@ -44,12 +56,12 @@ public:
     void seek(std::int64_t) override {}
     void setVolume(double) override {}
     State state() const override { return m_state; }
-    bool hasSource() const override { return !m_source.isEmpty(); }
+    bool hasSource() const override { return !m_source.empty(); }
     std::int64_t position() const override { return 0; }
     std::int64_t duration() const override { return 180000; }
 
 private:
-    QString m_source;
+    std::string m_source;
     State m_state = State::Stopped;
 };
 
@@ -57,38 +69,40 @@ private:
 // size at offset 8 and a checkpoint sequence number at offset 12 that each
 // restart of the WAL increments.
 struct WalHeader {
-    quint32 pageSize = 0;
-    quint32 checkpointSequence = 0;
-    qint64 frames = 0;
+    std::uint32_t pageSize = 0;
+    std::uint32_t checkpointSequence = 0;
+    std::int64_t frames = 0;
 };
 
-std::optional<WalHeader> walHeader(const QString &databasePath)
+std::optional<WalHeader> walHeader(const std::string &databasePath)
 {
-    QFile wal(databasePath + QStringLiteral("-wal"));
-    if (!wal.open(QIODevice::ReadOnly)) return std::nullopt;
-    const QByteArray bytes = wal.read(32);
-    if (bytes.size() < 32) return std::nullopt;
+    const std::filesystem::path walPath = databasePath + "-wal";
+    const auto bytes = nt::readFileBytes(walPath);
+    if (!bytes || bytes->size() < 32) return std::nullopt;
     WalHeader header;
-    header.pageSize = qFromBigEndian<quint32>(bytes.constData() + 8);
-    header.checkpointSequence = qFromBigEndian<quint32>(bytes.constData() + 12);
-    header.frames = (wal.size() - 32) / (header.pageSize + 24);
+    header.pageSize = muzaiten::native::readBe32(bytes->data() + 8);
+    header.checkpointSequence = muzaiten::native::readBe32(bytes->data() + 12);
+    header.frames = static_cast<std::int64_t>(bytes->size() - 32)
+        / static_cast<std::int64_t>(header.pageSize + 24);
     return header;
 }
 
-std::string trackPath(const QString &root, int i)
+std::string trackPath(const std::string &root, int i)
 {
-    return (root + QStringLiteral("/music/Artist %1/Album/%2.flac").arg(i / 100).arg(i, 6, 10, QLatin1Char('0'))).toStdString();
+    char num[16];
+    std::snprintf(num, sizeof(num), "%06d", i);
+    return root + "/music/Artist " + std::to_string(i / 100) + "/Album/" + num + ".flac";
 }
 
-std::vector<Track> placeholders(const QString &root, int first, int count)
+std::vector<Track> placeholders(const std::string &root, int first, int count)
 {
     std::vector<Track> tracks;
     for (int i = first; i < first + count; ++i) {
         Track track;
         track.path = trackPath(root, i);
-        const QString pathQ = QString::fromStdString(track.path);
-        track.parentDir = QFileInfo(pathQ).path().toStdString();
-        track.filename = QFileInfo(pathQ).fileName().toStdString();
+        const std::filesystem::path fsPath(track.path);
+        track.parentDir = fsPath.parent_path().string();
+        track.filename = fsPath.filename().string();
         track.title = "Placeholder title for a reasonably long row " + std::to_string(i);
         track.fileSize = 1000 + i;
         track.fileMtime = 1700000000;
@@ -97,7 +111,7 @@ std::vector<Track> placeholders(const QString &root, int first, int count)
     return tracks;
 }
 
-std::vector<Track> tagged(const QString &root, int first, int count)
+std::vector<Track> tagged(const std::string &root, int first, int count)
 {
     std::vector<Track> tracks = placeholders(root, first, count);
     for (Track &track : tracks) {
@@ -117,19 +131,19 @@ bool acquire(ScanDelivery &delivery)
 
 bool releasedWithin(const ScanDelivery &delivery, int released, int ms)
 {
-    QElapsedTimer timer;
+    muzaiten::native::ElapsedTimer timer;
     timer.start();
-    while (timer.elapsed() < ms) {
+    while (timer.elapsedMs() < ms) {
         if (delivery.state().released >= released) return true;
-        QTest::qWait(2);
+        NT_WAIT(2);
     }
     return delivery.state().released >= released;
 }
 
-int ratingCount(const QString &path)
+int ratingCount(const std::string &path)
 {
     int count = -1;
-    if (auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path))) {
+    if (auto db = muzaiten::native::SqliteDb::open(path)) {
         if (auto query = db->prepare("SELECT COUNT(*) FROM user_track_ratings")) {
             if (auto row = query->step(); row && *row) {
                 count = query->columnInt(0);
@@ -139,12 +153,39 @@ int ratingCount(const QString &path)
     return count;
 }
 
+std::string replaceAll(std::string text, std::string_view from, std::string_view to)
+{
+    if (from.empty()) return text;
+    std::size_t pos = 0;
+    while ((pos = text.find(from, pos)) != std::string::npos) {
+        text.replace(pos, from.size(), to);
+        pos += to.size();
+    }
+    return text;
+}
+
+std::string columnTextForRow(const muzaiten::native::SqliteStmt &stmt, int column)
+{
+    if (stmt.columnIsNull(column)) return {};
+    return stmt.columnText(column);
+}
+
+std::string joinStrings(const std::vector<std::string> &items, char sep)
+{
+    std::string out;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        if (i > 0) out.push_back(sep);
+        out += items[i];
+    }
+    return out;
+}
+
 // Every row of the tables a scan and the window write, without the columns
 // that hold the time of the write.
-QStringList libraryRows(const QString &path, const QString &root)
+std::vector<std::string> libraryRows(const std::string &path, const std::string &root)
 {
-    QStringList rows;
-    if (auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path))) {
+    std::vector<std::string> rows;
+    if (auto db = muzaiten::native::SqliteDb::open(path)) {
         const std::array<const char *, 4> statements{
             "SELECT * FROM tracks ORDER BY path",
             "SELECT * FROM artists ORDER BY id",
@@ -154,25 +195,25 @@ QStringList libraryRows(const QString &path, const QString &root)
         for (const char *statement : statements) {
             auto query = db->prepare(statement);
             if (!query) {
-                rows.append(SqlUtil::fromUtf8(query.error()));
+                rows.push_back(query.error());
                 continue;
             }
             const int columnCount = query->columnCount();
             while (true) {
                 auto stepRes = query->step();
                 if (!stepRes) {
-                    rows.append(SqlUtil::fromUtf8(stepRes.error()));
+                    rows.push_back(stepRes.error());
                     break;
                 }
                 if (!*stepRes) break;
-                QStringList row;
+                std::vector<std::string> row;
                 for (int column = 0; column < columnCount; ++column) {
                     const std::string_view field = query->columnName(column);
                     if (field == "scanned_at" || field == "updated_at") continue;
-                    row.append(SqlUtil::fromUtf8(field) + QLatin1Char('=')
-                               + SqlUtil::columnStringQt(*query, column).replace(root, QStringLiteral("<root>")));
+                    row.push_back(std::string(field) + '='
+                        + replaceAll(columnTextForRow(*query, column), root, "<root>"));
                 }
-                rows.append(row.join(QLatin1Char('|')));
+                rows.push_back(joinStrings(row, '|'));
             }
         }
     }
@@ -181,10 +222,15 @@ QStringList libraryRows(const QString &path, const QString &root)
 
 } // namespace
 
-class LibraryWalTest final : public QObject {
-    Q_OBJECT
+class LibraryWalTest final {
+public:
+    NT_SUITE(LibraryWalTest)
+        NT_CASE(ratingsNeverCheckpointOnTheWindowConnection)
+        NT_CASE(windowConnectionOpensWithAFrameAndHandsItsCheckpointsOff)
+        NT_CASE(passiveCheckpointDuringAnotherCountsNothingCheckpointed)
+        NT_CASE(scanWithWindowWritesAndTheCheckpointerKeepsEveryRow)
+    NT_END_SUITE()
 
-private slots:
     void initTestCase();
     void ratingsNeverCheckpointOnTheWindowConnection();
     void windowConnectionOpensWithAFrameAndHandsItsCheckpointsOff();
@@ -193,20 +239,30 @@ private slots:
 
 private:
     struct ScanResult {
-        QStringList failures;
-        QStringList rows;
+        std::vector<std::string> failures;
+        std::vector<std::string> rows;
         int placeholderCommits = 0;
         int tagCommits = 0;
-        qint64 mostFrames = 0;
+        std::int64_t mostFrames = 0;
     };
     ScanResult scanWithWindowRatings(bool checkpointer);
 };
 
 void LibraryWalTest::initTestCase()
 {
-    const auto environment = QProcessEnvironment::systemEnvironment();
-    for (const QString &key : environment.keys()) {
-        if (key.startsWith(QLatin1String("MUZAITEN_"))) qunsetenv(key.toUtf8().constData());
+    std::vector<std::string> toUnset;
+    if (environ != nullptr) {
+        for (char **env = environ; *env != nullptr; ++env) {
+            const std::string_view entry(*env);
+            const std::size_t eq = entry.find('=');
+            const std::string_view key = eq == std::string_view::npos ? entry : entry.substr(0, eq);
+            if (key.starts_with("MUZAITEN_")) {
+                toUnset.emplace_back(key);
+            }
+        }
+    }
+    for (const std::string &key : toUnset) {
+        ::unsetenv(key.c_str());
     }
 }
 
@@ -217,22 +273,24 @@ void LibraryWalTest::initTestCase()
 // the GUI thread.
 void LibraryWalTest::ratingsNeverCheckpointOnTheWindowConnection()
 {
-    QTemporaryDir dir;
-    const QString path = dir.filePath(QStringLiteral("library.sqlite"));
+    nt::TempDir dir;
+    const std::string path = dir.filePathString("library.sqlite");
     Database window("library-wal-window");
-    QVERIFY2(window.open(path.toStdString()), window.lastError().c_str());
-    QVERIFY(window.writeWalFrame());
-    QVERIFY(window.disableAutoCheckpoint());
+    NT_VERIFY2(window.open(path), window.lastError());
+    NT_VERIFY(window.writeWalFrame());
+    NT_VERIFY(window.disableAutoCheckpoint());
     const std::optional<WalHeader> before = walHeader(path);
-    QVERIFY(before.has_value());
+    NT_VERIFY(before.has_value());
 
-    for (int i = 0; i < 2000; ++i) QVERIFY(window.setUserTrackRating(trackPath(dir.path(), i), 20 + (i % 5) * 20));
+    for (int i = 0; i < 2000; ++i) {
+        NT_VERIFY(window.setUserTrackRating(trackPath(dir.pathString(), i), 20 + (i % 5) * 20));
+    }
 
     const std::optional<WalHeader> after = walHeader(path);
-    QVERIFY(after.has_value());
-    QCOMPARE(after->checkpointSequence, before->checkpointSequence);
-    QVERIFY2(after->frames > 1000, "the ratings must outgrow the automatic checkpoint threshold");
-    QCOMPARE(ratingCount(path), 2000);
+    NT_VERIFY(after.has_value());
+    NT_COMPARE(after->checkpointSequence, before->checkpointSequence);
+    NT_VERIFY2(after->frames > 1000, "the ratings must outgrow the automatic checkpoint threshold");
+    NT_COMPARE(ratingCount(path), 2000);
 }
 
 // Claim: the app opens its library connection with a WAL frame already
@@ -243,39 +301,43 @@ void LibraryWalTest::ratingsNeverCheckpointOnTheWindowConnection()
 // ratings.
 void LibraryWalTest::windowConnectionOpensWithAFrameAndHandsItsCheckpointsOff()
 {
-    QTemporaryDir root(QDir::tempPath() + QStringLiteral("/library-wal-XXXXXX"));
-    QVERIFY(root.isValid());
-    qputenv("MUZAITEN_STATE_ROOT", root.path().toUtf8());
-    QString path;
+    nt::TempDir root("library-wal-");
+    NT_VERIFY(root.isValid());
+    nt::ScopedEnv stateRoot("MUZAITEN_STATE_ROOT", root.pathString());
+    std::string path;
     {
-        RuntimeFixture runtime([] { return new FakePlayback; });
-        QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+        nt::RuntimeFixture runtime([] { return new FakePlayback; });
+        NT_VERIFY2(runtime.start(), runtime.startupError());
         AppCore &core = runtime.core();
-        path = QString::fromStdString(core.databasePath());
+        path = core.databasePath();
     }
-    QVERIFY2(!QFileInfo::exists(path + QStringLiteral("-wal")), "closing the last connection removes the WAL");
+    NT_VERIFY2(!nt::fileExists(path + "-wal"), "closing the last connection removes the WAL");
 
-    RuntimeFixture runtime([] { return new FakePlayback; });
-    QVERIFY2(runtime.start(), qPrintable(runtime.startupError()));
+    nt::RuntimeFixture runtime([] { return new FakePlayback; });
+    NT_VERIFY2(runtime.start(), runtime.startupError());
     AppCore &core = runtime.core();
     const std::optional<WalHeader> opened = walHeader(path);
-    QVERIFY2(opened.has_value() && opened->frames >= 1, "the open must leave a WAL frame behind");
+    NT_VERIFY2(opened.has_value() && opened->frames >= 1, "the open must leave a WAL frame behind");
 
-    QVERIFY(core.database()->sqliteDb().isOpen());
+    NT_VERIFY(core.database()->sqliteDb().isOpen());
     {
         auto pragma = core.database()->sqliteDb().prepare("PRAGMA wal_autocheckpoint");
-        QVERIFY(pragma.has_value());
+        NT_VERIFY(pragma.has_value());
         auto row = pragma->step();
-        QVERIFY(row.has_value() && *row);
-        QCOMPARE(pragma->columnInt(0), 0);
+        NT_VERIFY(row.has_value() && *row);
+        NT_COMPARE(pragma->columnInt(0), 0);
     }
 
-    for (int i = 0; i < 600; ++i) QVERIFY(core.database()->setUserTrackRating(trackPath(root.path(), i), 60));
+    for (int i = 0; i < 600; ++i) {
+        NT_VERIFY(core.database()->setUserTrackRating(trackPath(root.pathString(), i), 60));
+    }
     // Restarted by the checkpointer, which truncates the file at its restart; a
     // restart by the window would leave the file at its full size.
-    QTRY_VERIFY_WITH_TIMEOUT(walHeader(path)->checkpointSequence != opened->checkpointSequence
-                                 && walHeader(path)->frames < WalCheckpointer::kIdleCheckpointFrames, 10000);
-    QCOMPARE(ratingCount(path), 600);
+    NT_TRY_VERIFY_WITH_TIMEOUT(walHeader(path).has_value()
+            && walHeader(path)->checkpointSequence != opened->checkpointSequence
+            && walHeader(path)->frames < WalCheckpointer::kIdleCheckpointFrames,
+        10000);
+    NT_COMPARE(ratingCount(path), 600);
 }
 
 // Claim: a PASSIVE checkpoint that finds another connection's checkpoint
@@ -285,52 +347,58 @@ void LibraryWalTest::windowConnectionOpensWithAFrameAndHandsItsCheckpointsOff()
 // checkpointed WAL and release the brake while the WAL keeps growing.
 void LibraryWalTest::passiveCheckpointDuringAnotherCountsNothingCheckpointed()
 {
-    QTemporaryDir dir;
-    const QString path = dir.filePath(QStringLiteral("library.sqlite"));
+    nt::TempDir dir;
+    const std::string path = dir.filePathString("library.sqlite");
     Database writer("library-wal-writer");
-    QVERIFY2(writer.open(path.toStdString()), writer.lastError().c_str());
-    for (int i = 0; i < 100; ++i) QVERIFY(writer.setUserTrackRating(trackPath(dir.path(), i), 40));
+    NT_VERIFY2(writer.open(path), writer.lastError());
+    for (int i = 0; i < 100; ++i) {
+        NT_VERIFY(writer.setUserTrackRating(trackPath(dir.pathString(), i), 40));
+    }
 
     // A FULL checkpoint holds the checkpoint lock while it waits for a reader
     // that still reads an older snapshot.
     std::optional<WalHeader> written;
     Database::WalCheckpoint probe;
     {
-        auto reader = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path));
-        QVERIFY(reader.has_value());
-        QVERIFY(reader->exec("BEGIN").has_value());
+        auto reader = muzaiten::native::SqliteDb::open(path);
+        NT_VERIFY(reader.has_value());
+        NT_VERIFY(reader->exec("BEGIN").has_value());
         {
             auto pin = reader->prepare("SELECT COUNT(*) FROM user_track_ratings");
-            QVERIFY(pin.has_value());
+            NT_VERIFY(pin.has_value());
             auto r = pin->step();
-            QVERIFY(r.has_value() && *r);
+            NT_VERIFY(r.has_value() && *r);
         }
-        for (int i = 100; i < 200; ++i) QVERIFY(writer.setUserTrackRating(trackPath(dir.path(), i), 40));
+        for (int i = 100; i < 200; ++i) {
+            NT_VERIFY(writer.setUserTrackRating(trackPath(dir.pathString(), i), 40));
+        }
         written = walHeader(path);
-        QVERIFY(written.has_value() && written->frames > 0);
+        NT_VERIFY(written.has_value() && written->frames > 0);
 
         std::atomic_bool checkpointing = false;
         std::thread full([&path, &checkpointing] {
             muzaiten::native::SqliteOpenOptions opts;
             opts.busyTimeoutMs = 1500;
-            if (auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path), opts)) {
+            if (auto db = muzaiten::native::SqliteDb::open(path, opts)) {
                 checkpointing = true;
                 (void)db->exec("PRAGMA wal_checkpoint(FULL)");
             }
         });
-        QElapsedTimer started;
+        muzaiten::native::ElapsedTimer started;
         started.start();
-        while (!checkpointing && started.elapsed() < 1000) QThread::msleep(1);
-        QThread::msleep(200);
+        while (!checkpointing && started.elapsedMs() < 1000) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
         probe = writer.checkpointWalPassive();
         full.join();
-        QVERIFY(reader->exec("COMMIT").has_value());
+        NT_VERIFY(reader->exec("COMMIT").has_value());
     }
 
-    QVERIFY(probe.ok);
-    QVERIFY(probe.busy);
-    QCOMPARE(probe.logFrames, written->frames);
-    QCOMPARE(probe.checkpointedFrames, 0);
+    NT_VERIFY(probe.ok);
+    NT_VERIFY(probe.busy);
+    NT_COMPARE(probe.logFrames, written->frames);
+    NT_COMPARE(probe.checkpointedFrames, 0);
 }
 
 LibraryWalTest::ScanResult LibraryWalTest::scanWithWindowRatings(bool checkpointer)
@@ -338,19 +406,19 @@ LibraryWalTest::ScanResult LibraryWalTest::scanWithWindowRatings(bool checkpoint
     constexpr int kChunks = 40;
     constexpr int kChunkRows = 200;
     ScanResult result;
-    QTemporaryDir dir;
-    const QString path = dir.filePath(QStringLiteral("library.sqlite"));
+    nt::TempDir dir;
+    const std::string path = dir.filePathString("library.sqlite");
     Database window("library-wal-scan-window-" + std::to_string(checkpointer ? 1 : 0));
-    if (!window.open(path.toStdString())) {
-        result.failures.append(QString::fromStdString(window.lastError()));
+    if (!window.open(path)) {
+        result.failures.push_back(window.lastError());
         return result;
     }
     std::unique_ptr<WalCheckpointer> walCheckpointer;
     if (checkpointer) {
         window.writeWalFrame();
         walCheckpointer = std::make_unique<WalCheckpointer>(5ms);
-        if (!walCheckpointer->watch(StoreFixtureFile::at(path)) || !window.disableAutoCheckpoint()) {
-            result.failures.append(QStringLiteral("the checkpointer could not watch the library"));
+        if (!walCheckpointer->watch(makeStoreFile(path)) || !window.disableAutoCheckpoint()) {
+            result.failures.emplace_back("the checkpointer could not watch the library");
             return result;
         }
     }
@@ -359,8 +427,8 @@ LibraryWalTest::ScanResult LibraryWalTest::scanWithWindowRatings(bool checkpoint
     options.walBrakeBytes = 8 * 1024 * 1024;
     options.walBrakeRetry = 5ms;
     {
-        ScanIngestService service(StoreFixtureFile::at(path), options);
-        service.failed.connect([&](std::uint64_t, const std::string &error) { result.failures.append(QString::fromStdString(error)); });
+        ScanIngestService service(makeStoreFile(path), options);
+        service.failed.connect([&](std::uint64_t, const std::string &error) { result.failures.push_back(error); });
         service.placeholdersCommitted.connect([&](std::uint64_t, std::size_t) { ++result.placeholderCommits; });
         service.tracksCommitted.connect([&](std::uint64_t, const std::vector<Track> &) { ++result.tagCommits; });
         auto delivery = std::make_shared<ScanDelivery>();
@@ -373,42 +441,44 @@ LibraryWalTest::ScanResult LibraryWalTest::scanWithWindowRatings(bool checkpoint
                 result.mostFrames = std::max(result.mostFrames, header->frames);
             }
             for (int k = 0; k < 10; ++k, ++rating) {
-                if (!window.setUserTrackRating(trackPath(dir.path(), rating * 7), 20 + (rating % 5) * 20)) {
-                    result.failures.append(QString::fromStdString(window.lastError()));
+                if (!window.setUserTrackRating(trackPath(dir.pathString(), rating * 7), 20 + (rating % 5) * 20)) {
+                    result.failures.push_back(window.lastError());
                 }
             }
         };
-        for (int chunk = 0; chunk < kChunks && result.failures.isEmpty(); ++chunk) {
+        for (int chunk = 0; chunk < kChunks && result.failures.empty(); ++chunk) {
             if (!acquire(*delivery)) break;
-            service.submitPlaceholders(run, placeholders(dir.path(), chunk * kChunkRows, kChunkRows), delivery);
+            service.submitPlaceholders(run, placeholders(dir.pathString(), chunk * kChunkRows, kChunkRows), delivery);
             rateSome();
-            if (!releasedWithin(*delivery, ++released, 10000)) result.failures.append(QStringLiteral("placeholders held"));
+            if (!releasedWithin(*delivery, ++released, 10000)) result.failures.emplace_back("placeholders held");
         }
-        for (int chunk = 0; chunk < kChunks && result.failures.isEmpty(); ++chunk) {
+        for (int chunk = 0; chunk < kChunks && result.failures.empty(); ++chunk) {
             if (!acquire(*delivery)) break;
-            service.submitTracks(run, tagged(dir.path(), chunk * kChunkRows, kChunkRows), delivery);
+            service.submitTracks(run, tagged(dir.pathString(), chunk * kChunkRows, kChunkRows), delivery);
             rateSome();
-            if (!releasedWithin(*delivery, ++released, 10000)) result.failures.append(QStringLiteral("tags held"));
+            if (!releasedWithin(*delivery, ++released, 10000)) result.failures.emplace_back("tags held");
         }
         bool drained = false;
         service.whenCommitted([&] { drained = true; });
         service.endSession();
-        QElapsedTimer waiting;
+        muzaiten::native::ElapsedTimer waiting;
         waiting.start();
-        while (!drained && waiting.elapsed() < 10000) QTest::qWait(5);
-        if (!drained) result.failures.append(QStringLiteral("the service never drained"));
+        while (!drained && waiting.elapsedMs() < 10000) NT_WAIT(5);
+        if (!drained) result.failures.emplace_back("the service never drained");
         service.shutdown();
-        if (!QTest::qWaitFor([&service] { return service.isStopped(); }, 10000))
-            result.failures.append(QStringLiteral("the scan writer never stopped"));
+        if (!nt::waitFor([&service] { return service.isStopped(); }, 10000)) {
+            result.failures.emplace_back("the scan writer never stopped");
+        }
     }
     if (walCheckpointer) {
         bool stopped = false;
         walCheckpointer->shutdown({}, [&stopped] { stopped = true; });
-        if (!QTest::qWaitFor([&stopped] { return stopped; }, 10000))
-            result.failures.append(QStringLiteral("the checkpointer never stopped"));
+        if (!nt::waitFor([&stopped] { return stopped; }, 10000)) {
+            result.failures.emplace_back("the checkpointer never stopped");
+        }
     }
     walCheckpointer.reset();
-    result.rows = libraryRows(path, dir.path());
+    result.rows = libraryRows(path, dir.pathString());
     return result;
 }
 
@@ -422,18 +492,18 @@ LibraryWalTest::ScanResult LibraryWalTest::scanWithWindowRatings(bool checkpoint
 void LibraryWalTest::scanWithWindowWritesAndTheCheckpointerKeepsEveryRow()
 {
     const ScanResult reference = scanWithWindowRatings(false);
-    QVERIFY2(reference.failures.isEmpty(), qPrintable(reference.failures.join(QLatin1Char('\n'))));
+    NT_VERIFY2(reference.failures.empty(), joinStrings(reference.failures, '\n'));
     const ScanResult handedOff = scanWithWindowRatings(true);
-    QVERIFY2(handedOff.failures.isEmpty(), qPrintable(handedOff.failures.join(QLatin1Char('\n'))));
+    NT_VERIFY2(handedOff.failures.empty(), joinStrings(handedOff.failures, '\n'));
 
-    QCOMPARE(handedOff.placeholderCommits, 40);
-    QCOMPARE(handedOff.tagCommits, 40);
-    QCOMPARE(reference.placeholderCommits, 40);
-    QCOMPARE(reference.tagCommits, 40);
-    QVERIFY2(handedOff.mostFrames >= WalCheckpointer::kIdleCheckpointFrames, "the WAL must grow large enough to be checkpointed");
-    QVERIFY(reference.rows.size() > 8000);
-    QCOMPARE(handedOff.rows, reference.rows);
+    NT_COMPARE(handedOff.placeholderCommits, 40);
+    NT_COMPARE(handedOff.tagCommits, 40);
+    NT_COMPARE(reference.placeholderCommits, 40);
+    NT_COMPARE(reference.tagCommits, 40);
+    NT_VERIFY2(handedOff.mostFrames >= WalCheckpointer::kIdleCheckpointFrames,
+        "the WAL must grow large enough to be checkpointed");
+    NT_VERIFY(reference.rows.size() > 8000);
+    NT_COMPARE(handedOff.rows, reference.rows);
 }
 
-QTEST_MAIN(LibraryWalTest)
-#include "test_library_wal.moc"
+NT_MAIN(LibraryWalTest)

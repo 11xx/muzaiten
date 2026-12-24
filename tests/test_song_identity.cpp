@@ -1,11 +1,24 @@
+#include "NativeTest.h"
 #include "features/SongIdentity.h"
+#include "native/Utf8.h"
 
-#include <QTest>
+#include <algorithm>
+#include <string>
+#include <vector>
 
-class SongIdentityTest final : public QObject {
-    Q_OBJECT
+class SongIdentityTest final {
+public:
+    NT_SUITE(SongIdentityTest)
+        NT_CASE(contentGroupBeatsMbidInequality)
+        NT_CASE(mbidEqualityMerges)
+        NT_CASE(foldedFallbackMergesMbidlessRows)
+        NT_CASE(disjointRowsStayDisjoint)
+        NT_CASE(closedFeatureStoreShapeMatchesOldKeys)
+        NT_CASE(narrowTraversalMatchesFullResolution)
+        NT_CASE(canonicalRecordingUnifiesDistinctTitlesAndContentGroups)
+        NT_CASE(untaggedTracksStayDistinct)
+    NT_END_SUITE()
 
-private slots:
     void contentGroupBeatsMbidInequality();
     void mbidEqualityMerges();
     void foldedFallbackMergesMbidlessRows();
@@ -22,8 +35,8 @@ void SongIdentityTest::contentGroupBeatsMbidInequality()
         {"/a.flac", "Artist", "Song", "mbid-a", 42},
         {"/b.flac", "Different", "Tags", "mbid-b", 42},
     });
-    QCOMPARE(keys.at("/a.flac"), std::string("cg:42"));
-    QCOMPARE(keys.at("/b.flac"), std::string("cg:42"));
+    NT_COMPARE(keys.at("/a.flac"), std::string("cg:42"));
+    NT_COMPARE(keys.at("/b.flac"), std::string("cg:42"));
 }
 
 void SongIdentityTest::mbidEqualityMerges()
@@ -32,8 +45,8 @@ void SongIdentityTest::mbidEqualityMerges()
         {"/a.flac", "Artist", "Song", "same", -1},
         {"/b.flac", "Other", "Title", "same", -1},
     });
-    QCOMPARE(keys.at("/a.flac"), std::string("mbid:same"));
-    QCOMPARE(keys.at("/b.flac"), std::string("mbid:same"));
+    NT_COMPARE(keys.at("/a.flac"), std::string("mbid:same"));
+    NT_COMPARE(keys.at("/b.flac"), std::string("mbid:same"));
 }
 
 void SongIdentityTest::foldedFallbackMergesMbidlessRows()
@@ -42,8 +55,8 @@ void SongIdentityTest::foldedFallbackMergesMbidlessRows()
         {"/a.flac", " Artist ", "Song", {}, -1},
         {"/b.flac", "artist", " song ", {}, -1},
     });
-    QCOMPARE(keys.at("/a.flac"), std::string("at:artist\nsong"));
-    QCOMPARE(keys.at("/b.flac"), std::string("at:artist\nsong"));
+    NT_COMPARE(keys.at("/a.flac"), std::string("at:artist\nsong"));
+    NT_COMPARE(keys.at("/b.flac"), std::string("at:artist\nsong"));
 }
 
 void SongIdentityTest::disjointRowsStayDisjoint()
@@ -52,7 +65,7 @@ void SongIdentityTest::disjointRowsStayDisjoint()
         {"/a.flac", "Artist", "Song A", {}, -1},
         {"/b.flac", "Artist", "Song B", {}, -1},
     });
-    QVERIFY(keys.at("/a.flac") != keys.at("/b.flac"));
+    NT_VERIFY(keys.at("/a.flac") != keys.at("/b.flac"));
 }
 
 void SongIdentityTest::closedFeatureStoreShapeMatchesOldKeys()
@@ -62,9 +75,9 @@ void SongIdentityTest::closedFeatureStoreShapeMatchesOldKeys()
         {"/b.flac", "Artist", "Song", "mbid-b", -1},
         {"/c.flac", "Artist", "Song", {}, -1},
     });
-    QCOMPARE(keys.at("/a.flac"), std::string("mbid:mbid-a"));
-    QCOMPARE(keys.at("/b.flac"), std::string("mbid:mbid-b"));
-    QCOMPARE(keys.at("/c.flac"), std::string("at:artist\nsong"));
+    NT_COMPARE(keys.at("/a.flac"), std::string("mbid:mbid-a"));
+    NT_COMPARE(keys.at("/b.flac"), std::string("mbid:mbid-b"));
+    NT_COMPARE(keys.at("/c.flac"), std::string("at:artist\nsong"));
 }
 
 void SongIdentityTest::narrowTraversalMatchesFullResolution()
@@ -95,13 +108,13 @@ void SongIdentityTest::narrowTraversalMatchesFullResolution()
             }
         }
         std::sort(paths.begin(), paths.end(), [](const std::string &a, const std::string &b) {
-            return QString::fromStdString(a).compare(QString::fromStdString(b), Qt::CaseInsensitive) < 0;
+            return muzaiten::native::toLowerUnicode(a) < muzaiten::native::toLowerUnicode(b);
         });
         return paths;
     };
 
     for (const SongIdentity::TrackIdentity &track : tracks) {
-        QCOMPARE(SongIdentity::pathsConnectedToTrack(tracks, track.path), fullPaths(track.path));
+        NT_COMPARE(SongIdentity::pathsConnectedToTrack(tracks, track.path), fullPaths(track.path));
     }
 }
 
@@ -119,16 +132,16 @@ void SongIdentityTest::canonicalRecordingUnifiesDistinctTitlesAndContentGroups()
     };
 
     const auto keys = SongIdentity::resolvedSongKeys(tracks);
-    QCOMPARE(keys.at("/orig.flac"), std::string("cg:7"));
-    QCOMPARE(keys.at("/remaster.flac"), std::string("cg:7"));
-    QCOMPARE(keys.at("/live-a.flac"), keys.at("/live-b.flac"));
-    QVERIFY(keys.at("/other.flac") != keys.at("/orig.flac"));
-    QVERIFY(keys.at("/other.flac") != keys.at("/live-a.flac"));
+    NT_COMPARE(keys.at("/orig.flac"), std::string("cg:7"));
+    NT_COMPARE(keys.at("/remaster.flac"), std::string("cg:7"));
+    NT_COMPARE(keys.at("/live-a.flac"), keys.at("/live-b.flac"));
+    NT_VERIFY(keys.at("/other.flac") != keys.at("/orig.flac"));
+    NT_VERIFY(keys.at("/other.flac") != keys.at("/live-a.flac"));
 
-    QCOMPARE(SongIdentity::pathsConnectedToTrack(tracks, "/remaster.flac"),
-             (std::vector<std::string>{"/orig.flac", "/remaster.flac"}));
-    QCOMPARE(SongIdentity::pathsConnectedToTrack(tracks, "/live-b.flac"),
-             (std::vector<std::string>{"/live-a.flac", "/live-b.flac"}));
+    NT_COMPARE(SongIdentity::pathsConnectedToTrack(tracks, "/remaster.flac"),
+        (std::vector<std::string>{"/orig.flac", "/remaster.flac"}));
+    NT_COMPARE(SongIdentity::pathsConnectedToTrack(tracks, "/live-b.flac"),
+        (std::vector<std::string>{"/live-a.flac", "/live-b.flac"}));
 }
 
 void SongIdentityTest::untaggedTracksStayDistinct()
@@ -139,12 +152,11 @@ void SongIdentityTest::untaggedTracksStayDistinct()
         {"/tagged.flac", "Artist", "Title", {}, -1},
     };
     const auto keys = SongIdentity::resolvedSongKeys(tracks);
-    QVERIFY(keys.at("/untagged-1.flac") != keys.at("/untagged-2.flac"));
-    QCOMPARE(SongIdentity::pathsConnectedToTrack(tracks, "/untagged-1.flac"),
-             (std::vector<std::string>{"/untagged-1.flac"}));
-    QCOMPARE(SongIdentity::pathsConnectedToTrack(tracks, "/untagged-2.flac"),
-             (std::vector<std::string>{"/untagged-2.flac"}));
+    NT_VERIFY(keys.at("/untagged-1.flac") != keys.at("/untagged-2.flac"));
+    NT_COMPARE(SongIdentity::pathsConnectedToTrack(tracks, "/untagged-1.flac"),
+        (std::vector<std::string>{"/untagged-1.flac"}));
+    NT_COMPARE(SongIdentity::pathsConnectedToTrack(tracks, "/untagged-2.flac"),
+        (std::vector<std::string>{"/untagged-2.flac"}));
 }
 
-QTEST_MAIN(SongIdentityTest)
-#include "test_song_identity.moc"
+NT_MAIN(SongIdentityTest)

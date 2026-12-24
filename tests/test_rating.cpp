@@ -1,33 +1,34 @@
+#include "NativeTest.h"
 #include "core/Rating.h"
 
-#include <QTest>
+class RatingTest final {
+public:
+    NT_SUITE(RatingTest)
+        NT_CASE(normalizesToHalfStarBuckets)
+        NT_CASE(validatesStoredValues)
+    NT_END_SUITE()
 
-class RatingTest final : public QObject {
-    Q_OBJECT
-
-private slots:
     void normalizesToHalfStarBuckets();
     void validatesStoredValues();
 };
 
 void RatingTest::normalizesToHalfStarBuckets()
 {
-    QCOMPARE(Rating::normalized0To100(-10), Rating::unset);
-    QCOMPARE(Rating::normalized0To100(0), 0);
-    QCOMPARE(Rating::normalized0To100(4), 0);
-    QCOMPARE(Rating::normalized0To100(5), 10);
-    QCOMPARE(Rating::normalized0To100(96), 100);
-    QCOMPARE(Rating::normalized0To100(120), 100);
+    NT_COMPARE(Rating::normalized0To100(-10), Rating::unset);
+    NT_COMPARE(Rating::normalized0To100(0), 0);
+    NT_COMPARE(Rating::normalized0To100(4), 0);
+    NT_COMPARE(Rating::normalized0To100(5), 10);
+    NT_COMPARE(Rating::normalized0To100(96), 100);
+    NT_COMPARE(Rating::normalized0To100(120), 100);
 }
 
 void RatingTest::validatesStoredValues()
 {
-    QVERIFY(Rating::isValidStoredValue(Rating::unset));
-    QVERIFY(Rating::isValidStoredValue(0));
-    QVERIFY(Rating::isValidStoredValue(100));
-    QVERIFY(!Rating::isValidStoredValue(95));
-    QVERIFY(!Rating::isValidStoredValue(110));
+    NT_VERIFY(Rating::isValidStoredValue(Rating::unset));
+    NT_VERIFY(Rating::isValidStoredValue(0));
+    NT_VERIFY(Rating::isValidStoredValue(100));
+    NT_VERIFY(!Rating::isValidStoredValue(95));
+    NT_VERIFY(!Rating::isValidStoredValue(110));
 }
 
-QTEST_APPLESS_MAIN(RatingTest)
-#include "test_rating.moc"
+NT_MAIN(RatingTest)

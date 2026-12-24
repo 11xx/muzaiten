@@ -1,21 +1,34 @@
+#include "NativeTest.h"
 #include "fs/MediaProbe.h"
 #include "indexer/DecodeGate.h"
 
-#include <QtTest>
-
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <optional>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
-class TestDecodeGate : public QObject
-{
-    Q_OBJECT
+class TestDecodeGate final {
+public:
+    NT_SUITE(TestDecodeGate)
+        NT_CASE(clampsInitialTarget)
+        NT_CASE(shrinksOnSlowWindow)
+        NT_CASE(growsOnFastWindow)
+        NT_CASE(holdsInsideDeadBand)
+        NT_CASE(ignoresNonDecodes)
+        NT_CASE(mediaProbeNames)
+        NT_CASE(admitsOverBudgetReservationExclusively)
+        NT_CASE(reservedNeverExceedsBudgetOrOneTrack)
+        NT_CASE(permitsReleaseOnErrorAndStop)
+        NT_CASE(growthYieldsToTheOldestHolder)
+        NT_CASE(zeroBudgetAdmitsEverything)
+    NT_END_SUITE()
 
-private slots:
     void clampsInitialTarget();
     void shrinksOnSlowWindow();
     void growsOnFastWindow();
@@ -65,10 +78,10 @@ bool staysUnset(const std::atomic_bool &flag)
 
 void TestDecodeGate::clampsInitialTarget()
 {
-    QCOMPARE(DecodeGate(2, 1, 16).target(), 2);
-    QCOMPARE(DecodeGate(99, 1, 16).target(), 16);
-    QCOMPARE(DecodeGate(0, 1, 16).target(), 1);
-    QCOMPARE(DecodeGate(4, 1, 16).initialTarget(), 4);
+    NT_COMPARE(DecodeGate(2, 1, 16).target(), 2);
+    NT_COMPARE(DecodeGate(99, 1, 16).target(), 16);
+    NT_COMPARE(DecodeGate(0, 1, 16).target(), 1);
+    NT_COMPARE(DecodeGate(4, 1, 16).initialTarget(), 4);
 }
 
 void TestDecodeGate::shrinksOnSlowWindow()
@@ -76,15 +89,15 @@ void TestDecodeGate::shrinksOnSlowWindow()
     DecodeGate gate(4, 1, 16);
     bool changed = false;
     feedWindow(gate, 15000.0, changed);
-    QVERIFY(changed);
-    QCOMPARE(gate.target(), 3);
+    NT_VERIFY(changed);
+    NT_COMPARE(gate.target(), 3);
     feedWindow(gate, 15000.0, changed);
     feedWindow(gate, 15000.0, changed);
     feedWindow(gate, 15000.0, changed);
-    QCOMPARE(gate.target(), 1);
+    NT_COMPARE(gate.target(), 1);
     feedWindow(gate, 15000.0, changed);
-    QVERIFY(!changed);
-    QCOMPARE(gate.target(), 1); // floor holds
+    NT_VERIFY(!changed);
+    NT_COMPARE(gate.target(), 1); // floor holds
 }
 
 void TestDecodeGate::growsOnFastWindow()
@@ -92,13 +105,13 @@ void TestDecodeGate::growsOnFastWindow()
     DecodeGate gate(2, 1, 4);
     bool changed = false;
     feedWindow(gate, 500.0, changed);
-    QVERIFY(changed);
-    QCOMPARE(gate.target(), 3);
+    NT_VERIFY(changed);
+    NT_COMPARE(gate.target(), 3);
     feedWindow(gate, 500.0, changed);
-    QCOMPARE(gate.target(), 4);
+    NT_COMPARE(gate.target(), 4);
     feedWindow(gate, 500.0, changed);
-    QVERIFY(!changed);
-    QCOMPARE(gate.target(), 4); // cap holds
+    NT_VERIFY(!changed);
+    NT_COMPARE(gate.target(), 4); // cap holds
 }
 
 void TestDecodeGate::holdsInsideDeadBand()
@@ -109,32 +122,32 @@ void TestDecodeGate::holdsInsideDeadBand()
     DecodeGate gate(3, 1, 16);
     bool changed = false;
     feedWindow(gate, 4200.0, changed);
-    QVERIFY(!changed);
-    QCOMPARE(gate.target(), 3);
+    NT_VERIFY(!changed);
+    NT_COMPARE(gate.target(), 3);
 }
 
 void TestDecodeGate::ignoresNonDecodes()
 {
     DecodeGate gate(3, 1, 16);
     for (int i = 0; i < 64; ++i) {
-        QVERIFY(!gate.recordDecodeMs(0.0));
+        NT_VERIFY(!gate.recordDecodeMs(0.0));
     }
-    QCOMPARE(gate.target(), 3);
+    NT_COMPARE(gate.target(), 3);
 }
 
 void TestDecodeGate::mediaProbeNames()
 {
-    QCOMPARE(QString::fromStdString(MediaProbe::name(MediaProbe::Class::Fast)), QStringLiteral("fast"));
-    QCOMPARE(QString::fromStdString(MediaProbe::name(MediaProbe::Class::Rotational)), QStringLiteral("rotational"));
-    QCOMPARE(QString::fromStdString(MediaProbe::name(MediaProbe::Class::Network)), QStringLiteral("network"));
-    QVERIFY(!MediaProbe::seekSensitive(MediaProbe::Class::Fast));
-    QVERIFY(MediaProbe::seekSensitive(MediaProbe::Class::Rotational));
-    QVERIFY(MediaProbe::seekSensitive(MediaProbe::Class::Network));
+    NT_COMPARE(MediaProbe::name(MediaProbe::Class::Fast), std::string("fast"));
+    NT_COMPARE(MediaProbe::name(MediaProbe::Class::Rotational), std::string("rotational"));
+    NT_COMPARE(MediaProbe::name(MediaProbe::Class::Network), std::string("network"));
+    NT_VERIFY(!MediaProbe::seekSensitive(MediaProbe::Class::Fast));
+    NT_VERIFY(MediaProbe::seekSensitive(MediaProbe::Class::Rotational));
+    NT_VERIFY(MediaProbe::seekSensitive(MediaProbe::Class::Network));
     // classify() must never crash on ordinary paths; the concrete class
     // depends on the host running the tests.
     const MediaProbe::Class root = MediaProbe::classify("/");
-    QVERIFY(root == MediaProbe::Class::Fast || root == MediaProbe::Class::Rotational
-            || root == MediaProbe::Class::Network);
+    NT_VERIFY(root == MediaProbe::Class::Fast || root == MediaProbe::Class::Rotational
+        || root == MediaProbe::Class::Network);
 }
 
 // Claim: a reservation larger than the whole budget waits until nothing else
@@ -144,7 +157,7 @@ void TestDecodeGate::admitsOverBudgetReservationExclusively()
 {
     DecodeGate gate(4, 1, 4, 100);
     std::optional<DecodeGate::Permit> small = gate.admit(40, neverStop);
-    QVERIFY(small);
+    NT_VERIFY(small.has_value());
 
     std::atomic_bool largeAdmitted = false;
     std::atomic_bool releaseLarge = false;
@@ -155,7 +168,7 @@ void TestDecodeGate::admitsOverBudgetReservationExclusively()
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
     });
-    QVERIFY(staysUnset(largeAdmitted));
+    NT_VERIFY(staysUnset(largeAdmitted));
 
     std::atomic_bool laterAdmitted = false;
     std::thread later([&]() {
@@ -163,19 +176,19 @@ void TestDecodeGate::admitsOverBudgetReservationExclusively()
         laterAdmitted = true;
     });
     // 40 + 10 fits the budget, but arrival order puts it behind the large one.
-    QVERIFY(staysUnset(laterAdmitted));
+    NT_VERIFY(staysUnset(laterAdmitted));
 
     small.reset();
-    QVERIFY(becomes(largeAdmitted));
-    QCOMPARE(gate.reservedBytes(), 150);
-    QVERIFY(staysUnset(laterAdmitted));
+    NT_VERIFY(becomes(largeAdmitted));
+    NT_COMPARE(gate.reservedBytes(), std::int64_t{150});
+    NT_VERIFY(staysUnset(laterAdmitted));
 
     releaseLarge = true;
     large.join();
-    QVERIFY(becomes(laterAdmitted));
+    NT_VERIFY(becomes(laterAdmitted));
     later.join();
-    QCOMPARE(gate.reservedBytes(), 0);
-    QCOMPARE(gate.admissionStats().exclusiveAdmissions, 1);
+    NT_COMPARE(gate.reservedBytes(), std::int64_t{0});
+    NT_COMPARE(gate.admissionStats().exclusiveAdmissions, 1);
 }
 
 // Claim: with tracks that outgrow their estimates, run concurrently, the
@@ -222,15 +235,14 @@ void TestDecodeGate::reservedNeverExceedsBudgetOrOneTrack()
     for (std::thread &worker : workers) {
         worker.join();
     }
-    QCOMPARE(completed.load(), 320);
-    QCOMPARE(gate.reservedBytes(), 0);
+    NT_COMPARE(completed.load(), 320);
+    NT_COMPARE(gate.reservedBytes(), std::int64_t{0});
     const DecodeGate::AdmissionStats stats = gate.admissionStats();
-    QVERIFY2(stats.peakReservedBytes <= std::max(kBudget, largest.load()),
-             qPrintable(QStringLiteral("peak %1, budget %2, largest track %3")
-                            .arg(stats.peakReservedBytes)
-                            .arg(kBudget)
-                            .arg(largest.load())));
-    QVERIFY(stats.exclusiveAdmissions > 0 || stats.yields > 0);
+    NT_VERIFY2(stats.peakReservedBytes <= std::max(kBudget, largest.load()),
+        "peak " + std::to_string(stats.peakReservedBytes)
+            + ", budget " + std::to_string(kBudget)
+            + ", largest track " + std::to_string(largest.load()));
+    NT_VERIFY(stats.exclusiveAdmissions > 0 || stats.yields > 0);
 }
 
 // Claim: a permit returns its bytes when an error unwinds its scope, and a
@@ -241,11 +253,11 @@ void TestDecodeGate::permitsReleaseOnErrorAndStop()
     DecodeGate gate(2, 1, 2, 100);
     try {
         std::optional<DecodeGate::Permit> permit = gate.admit(60, neverStop);
-        QCOMPARE(gate.reservedBytes(), 60);
+        NT_COMPARE(gate.reservedBytes(), std::int64_t{60});
         throw std::runtime_error("decode failed");
     } catch (const std::runtime_error &) {
     }
-    QCOMPARE(gate.reservedBytes(), 0);
+    NT_COMPARE(gate.reservedBytes(), std::int64_t{0});
 
     std::atomic_bool stop = false;
     const DecodeGate::StopPredicate stopRequested = [&]() { return stop.load(); };
@@ -265,22 +277,22 @@ void TestDecodeGate::permitsReleaseOnErrorAndStop()
         growth = second->resize(90, stopRequested);
         growthReturned = true;
     });
-    QVERIFY(staysUnset(admitReturned));
-    QVERIFY(staysUnset(growthReturned));
+    NT_VERIFY(staysUnset(admitReturned));
+    NT_VERIFY(staysUnset(growthReturned));
 
     // ...until the stop, which grants neither.
     stop = true;
-    QVERIFY(becomes(admitReturned));
-    QVERIFY(becomes(growthReturned));
+    NT_VERIFY(becomes(admitReturned));
+    NT_VERIFY(becomes(growthReturned));
     admitter.join();
     grower.join();
-    QVERIFY(!admitGranted.load());
-    QCOMPARE(growth.load(), DecodeGate::Growth::Stopped);
-    QCOMPARE(gate.reservedBytes(), 100);
+    NT_VERIFY(!admitGranted.load());
+    NT_COMPARE(growth.load(), DecodeGate::Growth::Stopped);
+    NT_COMPARE(gate.reservedBytes(), std::int64_t{100});
 
     first.reset();
     second.reset();
-    QCOMPARE(gate.reservedBytes(), 0);
+    NT_COMPARE(gate.reservedBytes(), std::int64_t{0});
 }
 
 // Claim: when every holder waits to grow, the younger ones yield so the
@@ -297,16 +309,16 @@ void TestDecodeGate::growthYieldsToTheOldestHolder()
         oldestGrowth = oldest->resize(80, neverStop);
         oldestGrew = true;
     });
-    QVERIFY(staysUnset(oldestGrew));
+    NT_VERIFY(staysUnset(oldestGrew));
 
-    QCOMPARE(younger->resize(80, neverStop), DecodeGate::Growth::Yield);
-    QVERIFY(staysUnset(oldestGrew));
+    NT_COMPARE(younger->resize(80, neverStop), DecodeGate::Growth::Yield);
+    NT_VERIFY(staysUnset(oldestGrew));
     younger.reset();
-    QVERIFY(becomes(oldestGrew));
+    NT_VERIFY(becomes(oldestGrew));
     growOldest.join();
-    QCOMPARE(oldestGrowth.load(), DecodeGate::Growth::Granted);
-    QCOMPARE(gate.reservedBytes(), 80);
-    QCOMPARE(gate.admissionStats().yields, 1);
+    NT_COMPARE(oldestGrowth.load(), DecodeGate::Growth::Granted);
+    NT_COMPARE(gate.reservedBytes(), std::int64_t{80});
+    NT_COMPARE(gate.admissionStats().yields, 1);
 }
 
 void TestDecodeGate::zeroBudgetAdmitsEverything()
@@ -314,10 +326,9 @@ void TestDecodeGate::zeroBudgetAdmitsEverything()
     DecodeGate gate(2, 1, 2);
     std::optional<DecodeGate::Permit> first = gate.admit(1'000'000, neverStop);
     std::optional<DecodeGate::Permit> second = gate.admit(1'000'000, neverStop);
-    QCOMPARE(second->resize(5'000'000, neverStop), DecodeGate::Growth::Granted);
-    QCOMPARE(gate.reservedBytes(), 6'000'000);
-    QCOMPARE(gate.admissionStats().exclusiveAdmissions, 0);
+    NT_COMPARE(second->resize(5'000'000, neverStop), DecodeGate::Growth::Granted);
+    NT_COMPARE(gate.reservedBytes(), std::int64_t{6'000'000});
+    NT_COMPARE(gate.admissionStats().exclusiveAdmissions, 0);
 }
 
-QTEST_MAIN(TestDecodeGate)
-#include "test_decode_gate.moc"
+NT_MAIN(TestDecodeGate)

@@ -1,7 +1,11 @@
+#include "NativeTestSupport.h"
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "db/SettingsStore.h"
 #include "extensions/ExtensionCatalogue.h"
+#include "native/Crypto.h"
+#include "native/EventLoop.h"
+#include "native/Json.h"
 #include "playback/PlaybackBackend.h"
 #include "player/PlayerCore.h"
 #include "runtime/ObservedExport.h"
@@ -9,17 +13,19 @@
 #include "runtime/ObservedPlaylists.h"
 #include "runtime/QueueSession.h"
 
-#include "TestJsonQt.h"
-#include "native/Json.h"
-
-#include <QCoreApplication>
-#include <QFile>
-#include <QTemporaryDir>
+#include <cstddef>
+#include <cstdio>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <sys/stat.h>
+#include <system_error>
+#include <vector>
 
 namespace {
 using Object = muzaiten::native::Json;
 using Array = muzaiten::native::Json;
-namespace jsonqt = muzaiten::jsonqt;
+namespace nj = muzaiten::native;
 
 class SilentBackend final : public PlaybackBackend {
 public:
@@ -37,16 +43,25 @@ public:
     void seek(std::int64_t) override {}
     void setVolume(double) override {}
 };
-}
+} // namespace
 
-int main(int argc, char **argv)
+int main()
 {
-    QCoreApplication app(argc, argv);
-#define CHECK(...) do { if (!(__VA_ARGS__)) { qCritical("Line %d: %s", __LINE__, #__VA_ARGS__); return 1; } } while (false)
-    QTemporaryDir dir;
+    muzaiten::native::EventLoop loop;
+    muzaiten::native::EventLoopScope loopScope(&loop);
+
+#define CHECK(...)                                                                 \
+    do {                                                                           \
+        if (!(__VA_ARGS__)) {                                                      \
+            std::fprintf(stderr, "Line %d: %s\n", __LINE__, #__VA_ARGS__);         \
+            return 1;                                                              \
+        }                                                                          \
+    } while (false)
+
+    nt::TempDir dir;
     CHECK(dir.isValid());
     AppPaths::Profile profile;
-    profile.data = dir.filePath("data").toStdString();
+    profile.data = dir.filePathString("data");
     ObservedPlaylists store(profile);
     Object track{{"kind", "recording"}, {"title", "Song"}, {"playable", "playable"},
                  {"source", Object{{"service", "music"}, {"item", "recording"}, {"key", "subject"}}},
@@ -72,22 +87,22 @@ int main(int argc, char **argv)
     detail["account_pin"] = "forged";
     CHECK(ObservedPlayback::bindObservation(detail, *routing));
     const auto saved = store.observe(detail);
-    const auto rows = jsonqt::fieldArray(saved, "items");
+    const auto rows = nj::getArrayOrEmpty(saved, "items");
     CHECK(rows.size() == 3 && !rows[0].contains("path") && !rows[0].contains("action"));
-    const auto edited = store.commit(muzaiten::native::getString(saved, "id"), muzaiten::native::getString(saved, "revision"),
-                                     Array::array({rows[2], rows[1], rows[0]}));
-    const auto copy = store.fork("Restored", jsonqt::fieldArray(edited, "items"));
-    CHECK(jsonqt::boolField(copy, "independent") && jsonqt::qstr(copy, "account").isEmpty());
-    CHECK(jsonqt::qstr(saved, "account") == "account" && jsonqt::qstr(rows[0], "source_account") == "account");
+    const auto edited = store.commit(nj::getString(saved, "id"), nj::getString(saved, "revision"),
+        Array::array({rows[2], rows[1], rows[0]}));
+    const auto copy = store.fork("Restored", nj::getArrayOrEmpty(edited, "items"));
+    CHECK(nj::getBool(copy, "independent") && nj::getString(copy, "account").empty());
+    CHECK(nj::getString(saved, "account") == "account" && nj::getString(rows[0], "source_account") == "account");
     std::optional<ExtensionCatalogue::Session> live = ExtensionCatalogue::Session{"provider", "fingerprint", 4, {"connection", 2}};
     auto ready = [&](const Track &) { return live; };
     const auto play = [&](const Object &record, std::string occurrence = {}) {
-        return ObservedPlayback::select(record, muzaiten::native::getString(record, "revision"), occurrence, *routing, ready);
+        return ObservedPlayback::select(record, nj::getString(record, "revision"), occurrence, *routing, ready);
     };
     CHECK(play(saved) && play(edited));
-    CHECK(!ObservedPlayback::select(edited, muzaiten::native::getString(saved, "revision"), {}, *routing, ready));
-    const auto items = jsonqt::fieldArray(copy, "items");
-    const auto id = [&](size_t i) { return muzaiten::native::getString(items[i], "occurrence_id"); };
+    CHECK(!ObservedPlayback::select(edited, nj::getString(saved, "revision"), {}, *routing, ready));
+    const auto items = nj::getArrayOrEmpty(copy, "items");
+    const auto id = [&](size_t i) { return nj::getString(items[i], "occurrence_id"); };
     CHECK(!play(copy, id(1)) && !play(copy, "missing"));
     const auto selected = play(copy, id(2));
     CHECK(selected && selected->tracks.size() == 2 && selected->start == 1);
@@ -142,8 +157,8 @@ int main(int argc, char **argv)
     CHECK(ObservedPlayback::bindObservation(detail, *routing));
     CHECK(store.observe(detail)["id"] == saved["id"] && store.list().size() == count);
     CHECK(store.lookup("music", "account", "PL")["revision"] == edited["revision"]);
-    CHECK(jsonqt::fieldArray(store.read(muzaiten::native::getString(saved, "id"), muzaiten::native::getString(saved, "revision")), "items") == rows);
-    CHECK(!play(store.fork("Mixed", Array::array({rows[0], jsonqt::fieldArray(other, "items")[0]}))));
+    CHECK(nj::getArrayOrEmpty(store.read(nj::getString(saved, "id"), nj::getString(saved, "revision")), "items") == rows);
+    CHECK(!play(store.fork("Mixed", Array::array({rows[0], nj::getArrayOrEmpty(other, "items")[0]}))));
     auto mismatched = other;
     mismatched["items"] = rows;
     CHECK(!play(mismatched));
@@ -157,7 +172,7 @@ int main(int argc, char **argv)
 
     Database db("savedplay-lib");
     PlaylistDatabase playlists("savedplay-pl");
-    SettingsStore state(dir.filePath("state.sqlite").toStdString());
+    SettingsStore state(dir.filePathString("state.sqlite"));
     PlayerCore player(new SilentBackend());
     QueueSession session(player, db, playlists, state);
     CHECK(session.loadQueueState());
@@ -168,24 +183,30 @@ int main(int argc, char **argv)
     session.linkObserved(copy, selected->occurrences, {2, 0}, true);
     CHECK(!session.hasObservedLink());
     session.linkObserved(copy, selected->occurrences, selectedRowsSigned, true);
-    CHECK(session.observedId() == muzaiten::native::getString(copy, "id"));
+    CHECK(session.observedId() == nj::getString(copy, "id"));
     player.removeRows({0});
     const auto diff = session.observedDiff(store, Object::object());
-    CHECK(jsonqt::fieldArray(diff, "items") == Array::array({items[1], items[2]}));
-    CHECK(jsonqt::fieldArray(diff, "hunks").size() == 1 && muzaiten::native::getString(jsonqt::fieldArray(diff, "hunks")[0], "occurrence_id") == id(0));
+    CHECK(nj::getArrayOrEmpty(diff, "items") == Array::array({items[1], items[2]}));
+    CHECK(nj::getArrayOrEmpty(diff, "hunks").size() == 1
+        && nj::getString(nj::getArrayOrEmpty(diff, "hunks")[0], "occurrence_id") == id(0));
 
-    const auto exported = store.exportMzt(muzaiten::native::getString(copy, "id"), muzaiten::native::getString(copy, "revision"));
-    const auto path = dir.filePath("saved.mzt");
-    const std::string pathStd = path.toStdString();
+    const auto exported = store.exportMzt(nj::getString(copy, "id"), nj::getString(copy, "revision"));
+    const std::filesystem::path path = dir.filePath("saved.mzt");
+    const std::string pathStd = path.string();
     CHECK(!ObservedExport::publish(exported, "relative.mzt"));
-    CHECK(!ObservedExport::publish(exported, dir.filePath("saved.txt").toStdString()));
-    CHECK(!ObservedExport::publish(Object{{"mzt_base64", "YWJj"}}, pathStd) && !QFile::exists(path));
+    CHECK(!ObservedExport::publish(exported, dir.filePathString("saved.txt")));
+    CHECK(!ObservedExport::publish(Object{{"mzt_base64", "YWJj"}}, pathStd) && !nt::fileExists(path));
     CHECK(ObservedExport::publish(exported, pathStd));
     CHECK(!ObservedExport::publish(exported, pathStd));
-    CHECK(QFile::link(path, dir.filePath("link.mzt")) && !ObservedExport::publish(exported, dir.filePath("link.mzt").toStdString()));
-    QFile file(path);
-    CHECK(file.open(QIODevice::ReadOnly));
-    CHECK(file.readAll() == QByteArray::fromBase64(jsonqt::qstr(exported, "mzt_base64").toLatin1()));
-    CHECK(!(file.permissions() & (QFile::ReadGroup | QFile::ReadOther)));
-    qInfo("Observed playback and export checks passed");
+    std::error_code linkEc;
+    std::filesystem::create_symlink(path, dir.filePath("link.mzt"), linkEc);
+    CHECK(!linkEc && !ObservedExport::publish(exported, dir.filePathString("link.mzt")));
+    const auto writtenBytes = nt::readFileBytes(path);
+    const auto decoded = nj::fromBase64(nj::getString(exported, "mzt_base64"));
+    CHECK(writtenBytes.has_value() && decoded.has_value() && *writtenBytes == *decoded);
+    struct stat st{};
+    CHECK(::stat(pathStd.c_str(), &st) == 0);
+    CHECK((st.st_mode & (S_IRGRP | S_IROTH)) == 0);
+    std::fprintf(stdout, "Observed playback and export checks passed\n");
+    return 0;
 }

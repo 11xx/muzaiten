@@ -1,13 +1,12 @@
 #include "app/AppCore.h"
 #include "app/AppPaths.h"
 #include "app/StoreGeneration.h"
-#include "TestJsonQt.h"
 #include "core/MediaRef.h"
+#include "core/ThreadGuard.h"
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "db/SettingsMirror.h"
 #include "db/SettingsStore.h"
-#include "TestSqlUtilQt.h"
 #include "domain/CoreStore.h"
 #include "domain/DomainCoordinator.h"
 #include "extensions/ExtensionHost.h"
@@ -15,16 +14,22 @@
 #include "extensions/ExtensionMediaResolver.h"
 #include "extensions/ExtensionOutbox.h"
 #include "extensions/ExtensionProcess.h"
+#include "features/AudioFingerprint.h"
 #include "mpris/MprisService.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
-#include <any>
-#include <QMutex>
-#include <QTimer>
-#define private public
-#include "playback/GStreamerPlaybackBackend.h"
-#undef private
+#include "native/Deadline.h"
+#include "native/EventLoop.h"
+#include "native/Json.h"
+#include "native/Signal.h"
+#include "native/SqliteDb.h"
+#include "native/ThreadPool.h"
+#include "native_test/NativeSockets.h"
+#include "native_test/NativeTest.h"
+#include "native_test/NativeTestSupport.h"
+#include "playback/HostStreamFetcher.h"
+#include "playback/OpeningCache.h"
 #include "playback/PlaybackBackend.h"
 #include "player/PlayerCore.h"
 #include "runtime/QueueSession.h"
@@ -32,76 +37,147 @@
 #include "scrobble/HistoryWriter.h"
 #include "scrobble/ListenTracker.h"
 
-#include <QCoreApplication>
-#include <QDateTime>
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QPointer>
-#include <QProcess>
-#include <QScopeGuard>
-#include <QSemaphore>
-#include "NativeSignalSpy.h"
-#include "NativeSignalSpy.h"
-#include <QSignalSpy>
-#include "NativeTestSockets.h"
-#include <QTemporaryDir>
-#include <QThreadPool>
-#include <QElapsedTimer>
-#include <QTest>
-#include <QUuid>
+#include <sqlite3.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <any>
+#include <array>
+#include <atomic>
+#include <cassert>
+#include <cctype>
 #include <chrono>
-#include <sqlite3.h>
 #include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <semaphore>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
 #include <utility>
-#include <sqlite3.h>
+#include <vector>
 
-using namespace Qt::StringLiterals;
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wkeyword-macro"
+#endif
+#define private public
+#include "playback/GStreamerPlaybackBackend.h"
+#undef private
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+
 using namespace muzaiten::domain;
 using namespace muzaiten::musicdata;
+namespace nj = muzaiten::native;
+namespace fs = std::filesystem;
 
 namespace {
 
-QJsonObject toQObj(const muzaiten::native::Json &j)
+std::int64_t currentEpochMs()
 {
-    return QJsonDocument::fromJson(muzaiten::jsonqt::toJsonBytes(j)).object();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
-muzaiten::native::Json fromQObj(const QJsonObject &o)
+std::int64_t currentEpochSecs()
 {
-    return muzaiten::jsonqt::parseJsonObject(QJsonDocument(o).toJson(QJsonDocument::Compact))
-        .value_or(muzaiten::native::Json::object());
+    return std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
-QString e1bFixturePath()
+std::string getEnvStr(const char *name)
 {
-    const QString override = qEnvironmentVariable("MUZAITEN_E1B_FIXTURE");
-    return override.isEmpty()
-        ? QFileInfo(QDir(QCoreApplication::applicationDirPath()).filePath(u"../../tests/fixtures/extension_e1b_fixture.py"_s)).canonicalFilePath()
-        : override;
+    const char *v = std::getenv(name);
+    return v ? std::string(v) : std::string();
 }
 
-QString v1FixturePath()
+bool isExecutableFile(const fs::path &path)
 {
-    const QString override = qEnvironmentVariable("MUZAITEN_EXTENSION_FIXTURE");
-    return override.isEmpty()
-        ? QFileInfo(QDir(QCoreApplication::applicationDirPath()).filePath(u"../../tests/fixtures/extension_fixture.py"_s)).canonicalFilePath()
-        : override;
+    std::error_code ec;
+    return fs::is_regular_file(path, ec) && !ec && ::access(path.c_str(), X_OK) == 0;
 }
 
-QString secretsFixturePath()
+std::string canonicalOrString(const fs::path &path)
 {
-    const QString override = qEnvironmentVariable("MUZAITEN_SECRETS_FIXTURE");
-    return override.isEmpty()
-        ? QFileInfo(QDir(QCoreApplication::applicationDirPath()).filePath(u"../../tests/fixtures/extension_secrets_fixture.py"_s)).canonicalFilePath()
-        : override;
+    std::error_code ec;
+    const auto c = fs::canonical(path, ec);
+    return ec ? path.string() : c.string();
+}
+
+std::string e1bFixturePath()
+{
+    const std::string overridePath = getEnvStr("MUZAITEN_E1B_FIXTURE");
+    return overridePath.empty()
+        ? canonicalOrString(nt::executableDir() / "../../tests/fixtures/extension_e1b_fixture.py")
+        : overridePath;
+}
+
+std::string v1FixturePath()
+{
+    const std::string overridePath = getEnvStr("MUZAITEN_EXTENSION_FIXTURE");
+    return overridePath.empty()
+        ? canonicalOrString(nt::executableDir() / "../../tests/fixtures/extension_fixture.py")
+        : overridePath;
+}
+
+std::string secretsFixturePath()
+{
+    const std::string overridePath = getEnvStr("MUZAITEN_SECRETS_FIXTURE");
+    return overridePath.empty()
+        ? canonicalOrString(nt::executableDir() / "../../tests/fixtures/extension_secrets_fixture.py")
+        : overridePath;
+}
+
+std::string trimAscii(std::string_view sv)
+{
+    std::size_t a = 0;
+    std::size_t b = sv.size();
+    while (a < b && std::isspace(static_cast<unsigned char>(sv[a]))) ++a;
+    while (b > a && std::isspace(static_cast<unsigned char>(sv[b - 1]))) --b;
+    return std::string(sv.substr(a, b - a));
+}
+
+std::string toLowerAscii(std::string_view sv)
+{
+    std::string out(sv);
+    for (char &c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+bool containsCaseInsensitive(std::string_view hay, std::string_view needle)
+{
+    return toLowerAscii(hay).find(toLowerAscii(needle)) != std::string::npos;
+}
+
+std::string repeatStr(std::string_view s, std::size_t count)
+{
+    std::string out;
+    out.reserve(s.size() * count);
+    for (std::size_t i = 0; i < count; ++i) out.append(s);
+    return out;
+}
+
+bool isValidCanonicalUuid(std::string_view s)
+{
+    if (s.size() != 36) return false;
+    for (std::size_t i = 0; i < 36; ++i) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (s[i] != '-') return false;
+        } else if (!std::isxdigit(static_cast<unsigned char>(s[i]))) {
+            return false;
+        }
+    }
+    return true;
 }
 
 class FakeBackend final : public PlaybackBackend {
@@ -112,25 +188,25 @@ public:
     void play(const std::string &url) override
     {
         noteTransportRequest();
-        m_current = QString::fromStdString(url);
+        m_current = url;
         m_hasSource = !url.empty();
         m_position = 0;
-        playUrls.append(m_current);
+        playUrls.push_back(m_current);
         setState(State::Playing);
-        emit positionChanged(0);
+        positionChanged(0);
     }
     void loadPaused(const std::string &url) override
     {
         noteTransportRequest();
-        m_current = QString::fromStdString(url);
+        m_current = url;
         m_hasSource = !url.empty();
         m_position = 0;
-        playUrls.append(m_current);
+        playUrls.push_back(m_current);
         setState(State::Paused);
     }
     void prepareNext(const std::string &url) override
     {
-        m_prepared = QString::fromStdString(url);
+        m_prepared = url;
     }
     void setServiceStreamInfo(const std::string &, const ServiceStreamInfo &info) override
     {
@@ -154,16 +230,16 @@ public:
     void prepareServiceOpening(const std::string &url, const ServiceStreamInfo &info, bool) override
     {
         if (allowServiceHandoff) {
-            m_preparedOpeningUrl = QString::fromStdString(url);
-            m_preparedOpeningKey = QString::fromStdString(info.openingKey);
+            m_preparedOpeningUrl = url;
+            m_preparedOpeningKey = info.openingKey;
             if (info.readFinished) info.readFinished();
-            if (!info.openingKey.empty()) emit serviceOpeningReady(info.openingKey);
+            if (!info.openingKey.empty()) serviceOpeningReady(info.openingKey);
         }
     }
     bool preparedServiceOpeningUsable(const std::string &url, const std::string &openingKey) const override
     {
-        return allowServiceHandoff && QString::fromStdString(url) == m_preparedOpeningUrl
-            && (openingKey.empty() || QString::fromStdString(openingKey) == m_preparedOpeningKey);
+        return allowServiceHandoff && url == m_preparedOpeningUrl
+            && (openingKey.empty() || openingKey == m_preparedOpeningKey);
     }
     void discardPreparedServiceOpening() override
     {
@@ -190,9 +266,9 @@ public:
     void seek(std::int64_t positionMs) override
     {
         noteTransportRequest();
-        m_position = std::max<qint64>(0, positionMs);
-        seeks.append(m_position);
-        emit positionChanged(m_position);
+        m_position = std::max<std::int64_t>(0, positionMs);
+        seeks.push_back(m_position);
+        positionChanged(m_position);
     }
     void setVolume(double) override {}
     State state() const override { return m_state; }
@@ -200,16 +276,16 @@ public:
     std::int64_t position() const override { return m_position; }
     std::int64_t duration() const override { return 180000; }
 
-    void advancePosition(qint64 posMs)
+    void advancePosition(std::int64_t posMs)
     {
         m_position = posMs;
-        emit positionChanged(posMs);
+        positionChanged(posMs);
     }
-    void triggerAboutToNeedNext() { emit aboutToNeedNext(); }
-    void triggerFirstAudio() { emit firstAudioRendered(std::exchange(m_timingAttempt, 0)); }
+    void triggerAboutToNeedNext() { aboutToNeedNext(); }
+    void triggerFirstAudio() { firstAudioRendered(std::exchange(m_timingAttempt, 0)); }
     void triggerGaplessAdvance()
     {
-        if (allowServiceHandoff && m_prepared.isEmpty() && !m_preparedOpeningUrl.isEmpty()) {
+        if (allowServiceHandoff && m_prepared.empty() && !m_preparedOpeningUrl.empty()) {
             m_current = m_preparedOpeningUrl;
             m_preparedOpeningUrl.clear();
             m_preparedOpeningKey.clear();
@@ -218,42 +294,53 @@ public:
             m_current = m_prepared;
             m_prepared.clear();
         }
-        emit preparedTrackStarted();
+        preparedTrackStarted();
     }
-    void triggerNaturalEnd() { emit finished(); }
+    void triggerNaturalEnd() { finished(); }
 
-    QString m_current;
-    QString m_prepared;
-    QString m_preparedOpeningUrl;
-    QString m_preparedOpeningKey;
-    QVector<QString> playUrls;
-    QVector<qint64> seeks;
+    std::string m_current;
+    std::string m_prepared;
+    std::string m_preparedOpeningUrl;
+    std::string m_preparedOpeningKey;
+    std::vector<std::string> playUrls;
+    std::vector<std::int64_t> seeks;
     State m_state = State::Stopped;
     bool m_hasSource = false;
     bool allowServiceHandoff = false;
     bool m_handoffArmed = false;
-    quint64 m_armedGeneration = 0;
-    quint64 m_armedAttempt = 0;
-    qint64 m_position = 0;
-    quint64 m_timingAttempt = 0;
+    std::uint64_t m_armedGeneration = 0;
+    std::uint64_t m_armedAttempt = 0;
+    std::int64_t m_position = 0;
+    std::uint64_t m_timingAttempt = 0;
 
 private:
     void setState(State next)
     {
         if (m_state == next) return;
         m_state = next;
-        emit stateChanged(next);
+        stateChanged(next);
     }
 };
 
-QVector<QJsonObject> readJsonl(const QString &path)
+std::vector<nj::Json> readJsonl(const std::string &path)
 {
-    QVector<QJsonObject> rows;
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly)) return rows;
-    for (const auto &line : file.readAll().split('\n')) {
-        if (line.trimmed().isEmpty()) continue;
-        rows.append(QJsonDocument::fromJson(line).object());
+    std::vector<nj::Json> rows;
+    const auto data = nt::readFile(path);
+    if (!data) return rows;
+    std::size_t start = 0;
+    while (start < data->size()) {
+        const std::size_t nl = data->find('\n', start);
+        const std::string_view line = (nl == std::string::npos)
+            ? std::string_view(*data).substr(start)
+            : std::string_view(*data).substr(start, nl - start);
+        start = (nl == std::string::npos) ? data->size() : nl + 1;
+        const std::string trimmed = trimAscii(line);
+        if (trimmed.empty()) continue;
+        if (const auto parsed = nj::parseJsonObject(trimmed); parsed) {
+            rows.push_back(*parsed);
+        } else {
+            rows.push_back(nj::Json::object());
+        }
     }
     return rows;
 }
@@ -263,78 +350,125 @@ bool vecContains(const std::vector<std::string> &v, std::string_view needle)
     return std::ranges::find(v, needle) != v.end();
 }
 
-QByteArray readRawFile(const QString &path)
+std::string readRawFile(const std::string &path)
 {
-    QFile file(path);
-    return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+    return nt::readFile(path).value_or(std::string{});
 }
 
-QByteArray readRawFile(const std::string &path)
+bool touchFile(const std::string &path, std::string_view data = {})
 {
-    return readRawFile(QString::fromStdString(path));
+    std::error_code ec;
+    const fs::path p(path);
+    if (p.has_parent_path()) fs::create_directories(p.parent_path(), ec);
+    return nt::writeFile(p, data);
 }
 
-bool touchFile(const QString &path, QByteArrayView data = {})
-{
-    QFile file(path);
-    return file.open(QIODevice::WriteOnly) && file.write(data.data(), data.size()) == data.size();
-}
+struct SqlArg {
+    enum class Kind { Null, Int, Double, Text, Blob };
+    Kind kind = Kind::Null;
+    std::int64_t i = 0;
+    double d = 0.0;
+    std::string s;
 
-QVariant outboxQuery(const QString &path, const QString &statement, const QVariantList &arguments = {});
+    SqlArg() = default;
+    SqlArg(std::nullptr_t) {}
+    SqlArg(int v) : kind(Kind::Int), i(v) {}
+    SqlArg(std::int64_t v) : kind(Kind::Int), i(v) {}
+    SqlArg(bool v) : kind(Kind::Int), i(v ? 1 : 0) {}
+    SqlArg(double v) : kind(Kind::Double), d(v) {}
+    SqlArg(const char *v) : kind(Kind::Text), s(v ? v : "") {}
+    SqlArg(std::string v) : kind(Kind::Text), s(std::move(v)) {}
+    SqlArg(std::string_view v) : kind(Kind::Text), s(v) {}
 
-QVariant outboxQuery(const std::string &path, const QString &statement, const QVariantList &arguments = {})
-{
-    return outboxQuery(QString::fromStdString(path), statement, arguments);
-}
+    static SqlArg blob(std::string bytes)
+    {
+        SqlArg a;
+        a.kind = Kind::Blob;
+        a.s = std::move(bytes);
+        return a;
+    }
+};
 
-QVariant outboxQuery(const QString &path, const QString &statement, const QVariantList &arguments)
+struct SqlResult {
+    bool valid = false;
+    int colType = SQLITE_NULL;
+    std::int64_t i = 0;
+    double d = 0.0;
+    std::string s;
+
+    bool isValid() const { return valid; }
+    int toInt() const { return static_cast<int>(i); }
+    std::int64_t toInt64() const { return i; }
+    std::string toString() const { return s; }
+    std::string toBytes() const { return s; }
+};
+
+SqlResult outboxQuery(const std::string &path, const std::string &statement,
+                      const std::vector<SqlArg> &arguments = {})
 {
-    QVariant result;
-    muzaiten::native::SqliteOpenOptions opts;
+    SqlResult result;
+    nj::SqliteOpenOptions opts;
     opts.busyTimeoutMs = 500;
-    if (auto db = muzaiten::native::SqliteDb::open(SqlUtil::fsPath(path), opts)) {
-        if (auto query = db->prepare(SqlUtil::toUtf8(statement))) {
+    if (auto db = nj::SqliteDb::open(fs::path(path), opts)) {
+        if (auto query = db->prepare(statement)) {
             int index = 1;
-            for (const auto &argument : arguments) {
-                if (!argument.isValid() || argument.isNull()) {
+            for (const auto &arg : arguments) {
+                switch (arg.kind) {
+                case SqlArg::Kind::Null:
                     query->bindNull(index);
-                } else if (argument.metaType().id() == QMetaType::QByteArray) {
-                    SqlUtil::bindBlob(*query, index, argument.toByteArray());
-                } else if (argument.metaType().id() == QMetaType::Int
-                           || argument.metaType().id() == QMetaType::LongLong
-                           || argument.metaType().id() == QMetaType::UInt
-                           || argument.metaType().id() == QMetaType::ULongLong
-                           || argument.metaType().id() == QMetaType::Bool) {
-                    query->bind(index, argument.toLongLong());
-                } else if (argument.metaType().id() == QMetaType::Double
-                           || argument.metaType().id() == QMetaType::Float) {
-                    query->bind(index, argument.toDouble());
-                } else {
-                    SqlUtil::bindText(*query, index, argument.toString());
+                    break;
+                case SqlArg::Kind::Int:
+                    query->bind(index, arg.i);
+                    break;
+                case SqlArg::Kind::Double:
+                    query->bind(index, arg.d);
+                    break;
+                case SqlArg::Kind::Text:
+                    query->bind(index, std::string_view(arg.s));
+                    break;
+                case SqlArg::Kind::Blob:
+                    query->bindBlob(index, std::span<const std::uint8_t>(
+                        reinterpret_cast<const std::uint8_t *>(arg.s.data()), arg.s.size()));
+                    break;
                 }
                 ++index;
             }
             if (auto row = query->step(); row.has_value()) {
                 if (*row) {
-                    switch (sqlite3_column_type(query->raw(), 0)) {
+                    result.colType = sqlite3_column_type(query->raw(), 0);
+                    switch (result.colType) {
                     case SQLITE_INTEGER:
-                        result = QVariant::fromValue<qint64>(query->columnInt64(0));
+                        result.valid = true;
+                        result.i = query->columnInt64(0);
+                        result.s = std::to_string(result.i);
                         break;
                     case SQLITE_FLOAT:
-                        result = query->columnDouble(0);
+                        result.valid = true;
+                        result.d = query->columnDouble(0);
                         break;
-                    case SQLITE_BLOB:
-                        result = SqlUtil::columnBytesQt(*query, 0);
+                    case SQLITE_BLOB: {
+                        result.valid = true;
+                        const auto *ptr = static_cast<const char *>(sqlite3_column_blob(query->raw(), 0));
+                        const int len = sqlite3_column_bytes(query->raw(), 0);
+                        result.s = ptr ? std::string(ptr, static_cast<std::size_t>(len)) : std::string();
                         break;
-                    case SQLITE_TEXT:
-                        result = SqlUtil::columnStringQt(*query, 0);
+                    }
+                    case SQLITE_TEXT: {
+                        result.valid = true;
+                        const auto *ptr = reinterpret_cast<const char *>(sqlite3_column_text(query->raw(), 0));
+                        const int len = sqlite3_column_bytes(query->raw(), 0);
+                        result.s = ptr ? std::string(ptr, static_cast<std::size_t>(len)) : std::string();
+                        break;
+                    }
+                    case SQLITE_NULL:
+                        result.valid = true;
                         break;
                     default:
-                        result = QVariant();
+                        result.valid = false;
                         break;
                     }
                 } else {
-                    result = QVariant(true);
+                    result.valid = true;
                 }
             }
         }
@@ -342,54 +476,63 @@ QVariant outboxQuery(const QString &path, const QString &statement, const QVaria
     return result;
 }
 
-QString selectedDatabase(const AppPaths::Profile &profile, const GenerationId &generation, const QString &name)
+std::string selectedDatabase(const AppPaths::Profile &profile, const GenerationId &generation, const std::string &name)
 {
-    return QDir(QString::fromStdString(profile.data)).filePath(u"generations/"_s + QString::fromStdString(generation.text()) + u'/' + name);
+    return (fs::path(profile.data) / "generations" / generation.text() / name).string();
 }
 
 class WitnessFault {
 public:
-    explicit WitnessFault(const QString &database) : m_path(database + u".accepted"_s) {}
+    explicit WitnessFault(std::string database) : m_path(std::move(database) + ".accepted") {}
     ~WitnessFault() { if (m_blocked) restore(); }
 
     bool block()
     {
-        if (!QFile::rename(m_path, m_path + u".saved"_s)) return false;
+        std::error_code ec;
+        fs::rename(m_path, m_path + ".saved", ec);
+        if (ec) return false;
         m_blocked = true;
-        return QDir().mkdir(m_path);
+        fs::create_directory(m_path, ec);
+        return !ec;
     }
 
     bool restore()
     {
-        if (QFileInfo(m_path).isDir() && !QDir().rmdir(m_path)) return false;
-        if (!QFile::rename(m_path + u".saved"_s, m_path)) return false;
+        std::error_code ec;
+        if (fs::is_directory(m_path, ec)) {
+            fs::remove(m_path, ec);
+            if (ec) return false;
+        }
+        fs::rename(m_path + ".saved", m_path, ec);
+        if (ec) return false;
         m_blocked = false;
         return true;
     }
 
 private:
-    QString m_path;
+    std::string m_path;
     bool m_blocked = false;
 };
 
 struct QueueReadBarrier {
     std::atomic_bool armed = false;
     std::atomic_bool blocked = false;
-    QSemaphore entered, resume;
+    std::counting_semaphore<> entered{0};
+    std::counting_semaphore<> resume{0};
 };
 
-std::atomic<QueueReadBarrier *> queueReadBarrier;
+std::atomic<QueueReadBarrier *> queueReadBarrier{nullptr};
 
 int holdQueueRead(unsigned event, void *, void *statement, void *)
 {
     if (event != SQLITE_TRACE_STMT) return 0;
     auto *gate = queueReadBarrier.load();
     const auto *sql = sqlite3_sql(static_cast<sqlite3_stmt *>(statement));
-    if (gate && sql && QByteArrayView(sql).startsWith("SELECT playlist_rid FROM ops_queue_doc WHERE role='current'")
+    if (gate && sql && std::string_view(sql).starts_with("SELECT playlist_rid FROM ops_queue_doc WHERE role='current'")
         && gate->armed.exchange(false)) {
         gate->blocked = true;
         gate->entered.release();
-        gate->resume.tryAcquire(1, 5000);
+        (void)gate->resume.try_acquire_for(std::chrono::milliseconds(5000));
         gate->blocked = false;
     }
     return 0;
@@ -401,7 +544,7 @@ int traceQueueRead(sqlite3 *db, char **, const sqlite3_api_routines *)
 }
 
 struct HostFixture {
-    QTemporaryDir dir;
+    nt::TempDir dir{"muzaiten-elr-"};
     ExtensionHost::Paths paths;
     ExtensionHost::Timing timing;
     std::unique_ptr<SettingsStore> settings;
@@ -409,22 +552,27 @@ struct HostFixture {
 
     HostFixture()
     {
-        paths.profileRoot = dir.path().toStdString();
-        paths.configRoot = dir.filePath(u"config"_s).toStdString();
-        paths.manifestDirs = {dir.filePath(u"manifests"_s).toStdString()};
-        paths.dataRoot = dir.filePath(u"data"_s).toStdString();
-        paths.stateRoot = dir.filePath(u"state"_s).toStdString();
-        paths.cacheRoot = dir.filePath(u"cache"_s).toStdString();
-        paths.outboxPath = dir.filePath(u"extensions.sqlite"_s).toStdString();
-        QDir().mkpath(QString::fromStdString(paths.manifestDirs.front()));
-        QDir().mkpath(dir.filePath(u"bin"_s));
-        QDir().mkpath(QString::fromStdString(paths.configRoot));
+        paths.profileRoot = dir.path().string();
+        paths.configRoot = filePath("config");
+        paths.manifestDirs = {filePath("manifests")};
+        paths.dataRoot = filePath("data");
+        paths.stateRoot = filePath("state");
+        paths.cacheRoot = filePath("cache");
+        paths.outboxPath = filePath("extensions.sqlite");
+        std::error_code ec;
+        fs::create_directories(paths.manifestDirs.front(), ec);
+        fs::create_directories(filePath("bin"), ec);
+        fs::create_directories(paths.configRoot, ec);
     }
     ~HostFixture()
     {
         close();
         closeSettings();
     }
+
+    std::string rootPath() const { return dir.path().string(); }
+    std::string filePath(std::string_view rel) const { return (dir.path() / rel).string(); }
+
     bool closeSettings()
     {
         bool ok = true;
@@ -432,87 +580,85 @@ struct HostFixture {
             auto mirror = settings->mirror();
             auto flushed = std::make_shared<std::optional<bool>>();
             mirror->flush({}, [flushed](bool r) { *flushed = r; });
-            ok = QTest::qWaitFor([flushed] { return flushed->has_value(); }, 5000) && flushed->value();
+            ok = nt::waitFor([flushed] { return flushed->has_value(); }, 5000) && flushed->value();
             auto stopped = std::make_shared<bool>(false);
             auto stopConn = mirror->stopped.connectScoped([stopped] { *stopped = true; });
             mirror->stop();
-            ok = QTest::qWaitFor([stopped] { return *stopped; }, 5000) && ok;
+            ok = nt::waitFor([stopped] { return *stopped; }, 5000) && ok;
         }
         settings.reset();
         return ok;
     }
-    QString stateDir(const QString &id) const { return QDir(QString::fromStdString(paths.stateRoot)).filePath(id); }
-    QString cacheDir(const QString &id) const { return QDir(QString::fromStdString(paths.cacheRoot)).filePath(id); }
+    std::string stateDir(const std::string &id) const { return (fs::path(paths.stateRoot) / id).string(); }
+    std::string cacheDir(const std::string &id) const { return (fs::path(paths.cacheRoot) / id).string(); }
 
-    bool addE1b(const QString &id, const QString &fault = {},
-                const QJsonArray &required = {u"actions"_s, u"media.resolve"_s, u"playback.report"_s},
-                const QJsonArray &optional = {u"connections"_s, u"lease"_s, u"library.read"_s, u"library.command"_s, u"library.files"_s},
-                const QString &account = u"acct-1"_s,
-                const QJsonObject &streamingCapacity = {}, bool supportsPrefetch = true)
+    bool addE1b(const std::string &id, const std::string &fault = {},
+                const std::vector<std::string> &required = {"actions", "media.resolve", "playback.report"},
+                const std::vector<std::string> &optional = {"connections", "lease", "library.read", "library.command", "library.files"},
+                const std::string &account = "acct-1",
+                const nj::Json &streamingCapacity = nj::Json::object(), bool supportsPrefetch = true)
     {
-        const QString exe = dir.filePath(u"bin/"_s + id + u".py"_s);
-        QFile::remove(exe);
-        if (!QFile::copy(e1bFixturePath(), exe)) return false;
-        if (!QFile::setPermissions(exe, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner)) return false;
-        QJsonArray args{u"--id"_s, id, u"--account"_s, account};
-        if (!fault.isEmpty()) { args.append(u"--fault"_s); args.append(fault); }
-        QJsonArray actions{
-            QJsonObject{{u"id"_s, u"lib-read"_s}, {u"label"_s, u"Read"_s}, {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"none"_s}},
-            QJsonObject{{u"id"_s, u"lib-command"_s}, {u"label"_s, u"Cmd"_s}, {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"none"_s}},
-            QJsonObject{{u"id"_s, u"invalidate-lease"_s}, {u"label"_s, u"Inv"_s}, {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"none"_s}},
-            QJsonObject{{u"id"_s, u"switch-account"_s}, {u"label"_s, u"Switch"_s}, {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"none"_s}},
-            QJsonObject{{u"id"_s, u"crash"_s}, {u"label"_s, u"Crash"_s}, {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"none"_s}},
+        const std::string exe = filePath("bin/" + id + ".py");
+        std::error_code ec;
+        fs::remove(exe, ec);
+        if (!nt::copyFile(e1bFixturePath(), exe)) return false;
+        if (::chmod(exe.c_str(), 0700) != 0) return false;
+        nj::Json args = nj::Json::array({"--id", id, "--account", account});
+        if (!fault.empty()) { args.push_back("--fault"); args.push_back(fault); }
+        nj::Json actions = nj::Json::array({
+            nj::Json{{"id", "lib-read"}, {"label", "Read"}, {"placement", "extensions-menu"}, {"input", "none"}},
+            nj::Json{{"id", "lib-command"}, {"label", "Cmd"}, {"placement", "extensions-menu"}, {"input", "none"}},
+            nj::Json{{"id", "invalidate-lease"}, {"label", "Inv"}, {"placement", "extensions-menu"}, {"input", "none"}},
+            nj::Json{{"id", "switch-account"}, {"label", "Switch"}, {"placement", "extensions-menu"}, {"input", "none"}},
+            nj::Json{{"id", "crash"}, {"label", "Crash"}, {"placement", "extensions-menu"}, {"input", "none"}},
+        });
+        nj::Json manifest{
+            {"manifest_version", 1}, {"id", id}, {"name", "E1b Synthetic"},
+            {"requires_features", nj::Json::array({"stream-transport"})},
+            {"optional_features", supportsPrefetch ? nj::Json::array({"streaming-capacity", "prefetch"})
+                                                   : nj::Json::array({"streaming-capacity"})},
+            {"version", "1.0"}, {"executable", exe}, {"args", args},
+            {"protocol_versions", nj::Json::array({1})}, {"capabilities", nj::toJsonStringArray(required)},
+            {"optional_capabilities", nj::toJsonStringArray(optional)}, {"actions", actions},
         };
-        QJsonObject manifest{
-            {u"manifest_version"_s, 1}, {u"id"_s, id}, {u"name"_s, u"E1b Synthetic"_s},
-            {u"requires_features"_s, QJsonArray{u"stream-transport"_s}},
-            {u"optional_features"_s, supportsPrefetch ? QJsonArray{u"streaming-capacity"_s, u"prefetch"_s}
-                                                      : QJsonArray{u"streaming-capacity"_s}},
-            {u"version"_s, u"1.0"_s}, {u"executable"_s, exe}, {u"args"_s, args},
-            {u"protocol_versions"_s, QJsonArray{1}}, {u"capabilities"_s, required},
-            {u"optional_capabilities"_s, optional}, {u"actions"_s, actions},
-        };
-        if (!streamingCapacity.isEmpty()) manifest.insert(u"streaming_capacity"_s, streamingCapacity);
-        QFile file(QDir(QString::fromStdString(paths.manifestDirs.front())).filePath(id + u".extension.json"_s));
-        if (!file.open(QIODevice::WriteOnly)) return false;
-        const auto bytes = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
-        return file.write(bytes) == bytes.size();
+        if (streamingCapacity.is_object() && !streamingCapacity.empty()) {
+            manifest["streaming_capacity"] = streamingCapacity;
+        }
+        return nt::writeFile(fs::path(paths.manifestDirs.front()) / (id + ".extension.json"), nj::dumpJson(manifest));
     }
 
-    bool addV1RequiredOnly(const QString &id)
+    bool addV1RequiredOnly(const std::string &id)
     {
-        const QString exe = dir.filePath(u"bin/"_s + id + u".py"_s);
-        QFile::remove(exe);
-        if (!QFile::copy(v1FixturePath(), exe)) return false;
-        if (!QFile::setPermissions(exe, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner)) return false;
-        QJsonObject manifest{
-            {u"manifest_version"_s, 1}, {u"id"_s, id}, {u"name"_s, u"V1 Required Only"_s},
-            {u"version"_s, u"1.0"_s}, {u"executable"_s, exe}, {u"args"_s, QJsonArray{u"--id"_s, id}},
-            {u"protocol_versions"_s, QJsonArray{1}},
-            {u"capabilities"_s, QJsonArray{u"actions"_s, u"media.resolve"_s, u"playback.report"_s}},
-            {u"actions"_s, QJsonArray{QJsonObject{{u"id"_s, u"fixture"_s}, {u"label"_s, u"Fixture"_s},
-                {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"none"_s}}}},
+        const std::string exe = filePath("bin/" + id + ".py");
+        std::error_code ec;
+        fs::remove(exe, ec);
+        if (!nt::copyFile(v1FixturePath(), exe)) return false;
+        if (::chmod(exe.c_str(), 0700) != 0) return false;
+        nj::Json manifest{
+            {"manifest_version", 1}, {"id", id}, {"name", "V1 Required Only"},
+            {"version", "1.0"}, {"executable", exe}, {"args", nj::Json::array({"--id", id})},
+            {"protocol_versions", nj::Json::array({1})},
+            {"capabilities", nj::Json::array({"actions", "media.resolve", "playback.report"})},
+            {"actions", nj::Json::array({nj::Json{{"id", "fixture"}, {"label", "Fixture"},
+                {"placement", "extensions-menu"}, {"input", "none"}}})},
         };
-        QFile file(QDir(QString::fromStdString(paths.manifestDirs.front())).filePath(id + u".extension.json"_s));
-        if (!file.open(QIODevice::WriteOnly)) return false;
-        const auto bytes = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
-        return file.write(bytes) == bytes.size();
+        return nt::writeFile(fs::path(paths.manifestDirs.front()) / (id + ".extension.json"), nj::dumpJson(manifest));
     }
 
     bool start(bool expectStorageReady = true)
     {
-        if (!settings) settings = std::make_unique<SettingsStore>(dir.filePath(u"settings.sqlite"_s).toStdString());
+        if (!settings) settings = std::make_unique<SettingsStore>(filePath("settings.sqlite"));
         if (!settings->isOpen()) return false;
         host = std::make_unique<ExtensionHost>(paths, *settings, timing);
         if (!expectStorageReady) {
-            return QTest::qWaitFor([this] {
-                return !muzaiten::jsonqt::qstr(
-                    host->handleIpc("extensions-status", muzaiten::native::Json::object()), "storage_error").isEmpty();
+            return nt::waitFor([this] {
+                return !nj::getString(
+                    host->handleIpc("extensions-status", nj::Json::object()), "storage_error").empty();
             }, 5000);
         }
-        return QTest::qWaitFor([this] {
-            return muzaiten::jsonqt::boolField(
-                host->handleIpc("extensions-status", muzaiten::native::Json::object()), "storage_ready");
+        return nt::waitFor([this] {
+            return nj::getBool(
+                host->handleIpc("extensions-status", nj::Json::object()), "storage_ready");
         }, 5000);
     }
 
@@ -521,26 +667,21 @@ struct HostFixture {
         if (!host) return true;
         auto done = std::make_shared<std::optional<bool>>();
         host->shutdown(budget, [done](bool clean) { *done = clean; });
-        const bool ok = QTest::qWaitFor([done] { return done->has_value(); }, 5000);
+        const bool ok = nt::waitFor([done] { return done->has_value(); }, 5000);
         if (cleanOut && done->has_value()) *cleanOut = **done;
         host.reset();
         return ok;
     }
 
-    bool enableAndConnect(const QString &id, const QStringList &grants)
+    bool enableAndConnect(const std::string &id, const std::vector<std::string> &grants)
     {
-        std::vector<std::string> grantVec;
-        grantVec.reserve(grants.size());
-        for (const auto &g : grants) grantVec.push_back(g.toStdString());
-        const std::string idStd = id.toStdString();
-        if (!host->setEnabled(idStd, true, false, grantVec)) return false;
-        if (!grants.contains(u"connections"_s)) return true;
-        if (!muzaiten::jsonqt::boolField(
-                host->handleIpc("extensions-connect", muzaiten::native::Json{{"id", idStd}}), "ok"))
+        if (!host->setEnabled(id, true, false, grants)) return false;
+        if (!vecContains(grants, "connections")) return true;
+        if (!nj::getBool(host->handleIpc("extensions-connect", nj::Json{{"id", id}}), "ok"))
             return false;
-        return QTest::qWaitFor([this, idStd] {
+        return nt::waitFor([this, id] {
             for (const auto &st : host->extensions()) {
-                if (st.id != idStd) continue;
+                if (st.id != id) continue;
                 for (const auto &c : st.connections)
                     if (!c.retired && c.connected) return true;
             }
@@ -548,51 +689,58 @@ struct HostFixture {
         }, 5000);
     }
 
-    std::optional<ExtensionConnectionStatus> activeConnection(const QString &id) const
+    std::optional<ExtensionConnectionStatus> activeConnection(const std::string &id) const
     {
-        const std::string idStd = id.toStdString();
         for (const auto &st : host->extensions()) {
-            if (st.id != idStd) continue;
+            if (st.id != id) continue;
             for (const auto &c : st.connections)
                 if (!c.retired && c.connected) return c;
         }
         return std::nullopt;
     }
 
-    std::optional<ExtensionStatus> status(const QString &id) const
+    std::optional<ExtensionStatus> status(const std::string &id) const
     {
-        const std::string idStd = id.toStdString();
         for (const auto &st : host->extensions())
-            if (st.id == idStd) return st;
+            if (st.id == id) return st;
         return std::nullopt;
     }
 
-    QJsonObject callAction(const QString &id, const QString &action, const QJsonObject &input)
+    std::optional<ExtensionStatus::State> stateOf(const std::string &id) const
     {
-        auto result = std::make_shared<std::optional<Async::Result<ActionResult>>>();
-        host->invokeAction(id.toStdString(), action.toStdString(), fromQObj(input), [result](Async::Result<ActionResult> r) { *result = std::move(r); });
-        if (!QTest::qWaitFor([result] { return result->has_value(); }, 5000)) return {};
-        if (!(*result)->ok()) return {{u"action_error"_s, QString::fromStdString((*result)->error.code)}};
-        return QJsonDocument::fromJson(QByteArray::fromStdString((*result)->value->message)).object();
+        const auto st = status(id);
+        return st ? std::optional{st->state} : std::nullopt;
     }
 
-    QVector<QJsonObject> outboxEvents(const QString &id, bool unackedOnly = false) const
+    nj::Json callAction(const std::string &id, const std::string &action, const nj::Json &input)
     {
-        QVector<QJsonObject> rows;
-        muzaiten::native::SqliteOpenOptions opts;
+        auto result = std::make_shared<std::optional<Async::Result<ActionResult>>>();
+        host->invokeAction(id, action, input, [result](Async::Result<ActionResult> r) { *result = std::move(r); });
+        if (!nt::waitFor([result] { return result->has_value(); }, 5000)) return nj::Json::object();
+        if (!(*result)->ok()) return nj::Json{{"action_error", (*result)->error.code}};
+        return nj::parseJsonObject((*result)->value->message).value_or(nj::Json::object());
+    }
+
+    std::vector<nj::Json> outboxEvents(const std::string &id, bool unackedOnly = false) const
+    {
+        std::vector<nj::Json> rows;
+        nj::SqliteOpenOptions opts;
         opts.readOnly = true;
         opts.createIfMissing = false;
         opts.walMode = false;
         opts.busyTimeoutMs = 500;
-        if (auto db = muzaiten::native::SqliteDb::open(std::filesystem::path(paths.outboxPath), opts)) {
+        if (auto db = nj::SqliteDb::open(fs::path(paths.outboxPath), opts)) {
             if (auto q = db->prepare(unackedOnly
                     ? "SELECT payload FROM events WHERE extension_id=? AND acked_ms IS NULL ORDER BY seq"
                     : "SELECT payload FROM events WHERE extension_id=? ORDER BY seq")) {
-                SqlUtil::bindText(*q, 1, id);
+                q->bind(1, std::string_view(id));
                 while (true) {
                     auto row = q->step();
                     if (!row || !*row) break;
-                    rows.append(QJsonDocument::fromJson(SqlUtil::columnBytesQt(*q, 0)).object());
+                    const auto *ptr = static_cast<const char *>(sqlite3_column_blob(q->raw(), 0));
+                    const int len = sqlite3_column_bytes(q->raw(), 0);
+                    const std::string payload = ptr ? std::string(ptr, static_cast<std::size_t>(len)) : std::string();
+                    rows.push_back(nj::parseJsonObject(payload).value_or(nj::Json::object()));
                 }
             }
         }
@@ -600,24 +748,57 @@ struct HostFixture {
     }
 };
 
-Track makeExtTrack(const QString &extId, const QString &item, const QString &title = u"Track"_s,
-                   const QString &listing = {})
+Track makeExtTrack(const std::string &extId, const std::string &item, const std::string &title = "Track",
+                   const std::string &listing = {})
 {
     Track t;
-    t.path = MediaRef{extId.toStdString(), item.toStdString()}.toUri();
-    t.title = title.toStdString();
+    t.path = MediaRef{extId, item}.toUri();
+    t.title = title;
     t.artistName = "Synthetic Artist";
     t.albumTitle = "Synthetic Album";
     t.durationMs = 180000;
-    t.extensionListingId = listing.toStdString();
+    t.extensionListingId = listing;
     return t;
 }
 
 } // namespace
 
-class ExtensionLeasesReportingTest final : public QObject {
-    Q_OBJECT
-private slots:
+class ExtensionLeasesReportingTest final {
+public:
+    NT_SUITE(ExtensionLeasesReportingTest)
+        NT_CASE(mediaResolveQualityPolicyAndPerTrackEntitlement)
+        NT_DATA_CASE(renditionVerification)
+        NT_CASE(streamModeContract)
+        NT_CASE(speculativeCapacityAndPushback)
+        NT_CASE(rejectedTimelyMediaResponseReleasesAllocatedLease)
+        NT_CASE(leaseLifecycleReleaseInvalidateRevalidateAndLiveness)
+        NT_CASE(acknowledgementsAndPlaybackFollowTheRecordedAccount)
+        NT_CASE(qualityChangeCancelsWireResolveAndFencesPausedSource)
+        NT_DATA_CASE(nativeDelayedServiceSource)
+        NT_CASE(lateResolveReservesReleaseAtProcessLimit)
+        NT_CASE(nativeAdvanceRequiresDurableStart)
+        NT_CASE(nativeLoopbackDeliveryRefusesRedirects)
+        NT_CASE(activeLoopbackLeaseSurvivesIdleTimeout)
+        NT_CASE(loopbackGatewayRangeSeeking)
+        NT_CASE(nativeShutdownCorrelatesAcceptedHistory)
+        NT_CASE(selectedHistoryRecoversCommittedSessionCorrelation)
+        NT_DATA_CASE(selectedHistoryOwnsTheListen)
+        NT_CASE(connectionlessBarePlaybackCreatesFlaggableCoreRecording)
+        NT_CASE(listingOwnershipEnforcesPublicManifestAndAccountScope)
+        NT_CASE(outboxDurabilityLocalFailureStopsAdmissionUpstreamOutageContinues)
+        NT_CASE(disableBehaviorAndBoundedShutdown)
+        NT_CASE(libraryReadAndCommandTypedScopedAndIdempotent)
+        NT_CASE(libraryReadRetiresQueuedAndRunningWork)
+        NT_CASE(redactionReservedCapabilitiesAndV1Compatibility)
+        NT_CASE(listenTrackerUpdateDurationShortensThreshold)
+        NT_CASE(coldStartScopedWaitsForSecrets)
+        NT_CASE(coldStartQueuedRequestsKeepDeadlines)
+        NT_CASE(mediaResolveParsesProvisionalArtworkFlag)
+        NT_CASE(prospectiveGaplessStartWireMarkerAndSettlement)
+        NT_CASE(armedPreparedHandleRefreshesBeforeExpiryKeepsGapless)
+        NT_CASE(mediaResolverConfinesLocalFileUrls)
+    NT_END_SUITE()
+
     void initTestCase();
     void mediaResolveQualityPolicyAndPerTrackEntitlement();
     void renditionVerification_data();
@@ -657,33 +838,33 @@ private slots:
 
 void ExtensionLeasesReportingTest::initTestCase()
 {
-    qputenv("MUZAITEN_DEMO_SILENT_AUDIO", "1");
-    QVERIFY2(QFileInfo(e1bFixturePath()).isExecutable(), qPrintable(e1bFixturePath()));
-    QVERIFY2(QFileInfo(v1FixturePath()).isExecutable(), qPrintable(v1FixturePath()));
+    ::setenv("MUZAITEN_DEMO_SILENT_AUDIO", "1", 1);
+    NT_VERIFY2(isExecutableFile(e1bFixturePath()), e1bFixturePath().c_str());
+    NT_VERIFY2(isExecutableFile(v1FixturePath()), v1FixturePath().c_str());
 }
 
 void ExtensionLeasesReportingTest::mediaResolveQualityPolicyAndPerTrackEntitlement()
 {
-    const QString id = u"example.e1b"_s;
-    const QString dishonestId = u"example.strictlie"_s;
-    const QString badUrlId = u"example.badurl"_s;
-    const QString shortTtlId = u"example.shortttl"_s;
-    const QString badCtxId = u"example.badctx"_s;
+    const std::string id = "example.e1b";
+    const std::string dishonestId = "example.strictlie";
+    const std::string badUrlId = "example.badurl";
+    const std::string shortTtlId = "example.shortttl";
+    const std::string badCtxId = "example.badctx";
 
     HostFixture fx;
-    QVERIFY(fx.dir.isValid());
-    QVERIFY(fx.addE1b(id));
-    QVERIFY(fx.addE1b(dishonestId, u"strict-lie"_s));
-    QVERIFY(fx.addE1b(badUrlId, u"bad-url"_s));
-    QVERIFY(fx.addE1b(shortTtlId, u"short-ttl"_s));
-    QVERIFY(fx.addE1b(badCtxId, u"url-in-context"_s));
-    QVERIFY(fx.start());
-    const QStringList grants{u"connections"_s, u"lease"_s};
-    QVERIFY(fx.enableAndConnect(id, grants));
-    QVERIFY(fx.enableAndConnect(dishonestId, grants));
-    QVERIFY(fx.enableAndConnect(badUrlId, grants));
-    QVERIFY(fx.enableAndConnect(shortTtlId, grants));
-    QVERIFY(fx.enableAndConnect(badCtxId, grants));
+    NT_VERIFY(fx.dir.isValid());
+    NT_VERIFY(fx.addE1b(id));
+    NT_VERIFY(fx.addE1b(dishonestId, "strict-lie"));
+    NT_VERIFY(fx.addE1b(badUrlId, "bad-url"));
+    NT_VERIFY(fx.addE1b(shortTtlId, "short-ttl"));
+    NT_VERIFY(fx.addE1b(badCtxId, "url-in-context"));
+    NT_VERIFY(fx.start());
+    const std::vector<std::string> grants{"connections", "lease"};
+    NT_VERIFY(fx.enableAndConnect(id, grants));
+    NT_VERIFY(fx.enableAndConnect(dishonestId, grants));
+    NT_VERIFY(fx.enableAndConnect(badUrlId, grants));
+    NT_VERIFY(fx.enableAndConnect(shortTtlId, grants));
+    NT_VERIFY(fx.enableAndConnect(badCtxId, grants));
 
     auto *backend = new FakeBackend();
     PlayerCore player(backend);
@@ -697,27 +878,27 @@ void ExtensionLeasesReportingTest::mediaResolveQualityPolicyAndPerTrackEntitleme
     bestPolicy.requested = {.codec = "flac", .bitDepth = 24, .sampleRateHz = 96000, .channels = 2};
     player.setQualityPolicy(bestPolicy);
 
-    const QString listingId = QString::fromStdString(TypeId::mint("listing").format());
-    player.resetQueue({makeExtTrack(id, u"track-cd-on-hires-album"_s, u"CD Track on HiRes Album"_s, listingId)});
+    const std::string listingId = TypeId::mint("listing").format();
+    player.resetQueue({makeExtTrack(id, "track-cd-on-hires-album", "CD Track on HiRes Album", listingId)});
     player.playAt(0);
-    QVERIFY(QTest::qWaitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
+    NT_VERIFY(nt::waitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
 
-    QCOMPARE(player.activeSource().actualRendition.bitDepth, 16);
-    QCOMPARE(player.activeSource().actualRendition.sampleRateHz, 44100);
-    QCOMPARE(player.activeSource().requestedRendition.bitDepth, 24);
-    QVERIFY(player.activeSource().lease.valid());
-    QVERIFY(!player.activeSource().connectionId.empty());
-    QCOMPARE(QString::fromStdString(player.currentTrack().extensionArtworkRef), u"art-ref-track-cd-on-hires-album"_s);
-    QCOMPARE(QString::fromStdString(player.currentTrack().sourceAttribution), u"Synthetic Provider Label"_s);
-    QCOMPARE(player.currentTrack().extensionListingId, listingId);
+    NT_COMPARE(player.activeSource().actualRendition.bitDepth, 16);
+    NT_COMPARE(player.activeSource().actualRendition.sampleRateHz, 44100);
+    NT_COMPARE(player.activeSource().requestedRendition.bitDepth, 24);
+    NT_VERIFY(player.activeSource().lease.valid());
+    NT_VERIFY(!player.activeSource().connectionId.empty());
+    NT_COMPARE(player.currentTrack().extensionArtworkRef, "art-ref-track-cd-on-hires-album");
+    NT_COMPARE(player.currentTrack().sourceAttribution, "Synthetic Provider Label");
+    NT_COMPARE(player.currentTrack().extensionListingId, listingId);
 
     // Verify wire request carried occurrence, listing, connection, purpose=play, policy.
-    const auto resolves = readJsonl(QDir(fx.stateDir(id)).filePath(u"resolves.jsonl"_s));
-    QVERIFY(!resolves.isEmpty());
-    QCOMPARE(resolves.last().value(u"purpose"_s).toString(), u"play"_s);
-    QCOMPARE(resolves.last().value(u"occurrence"_s).toString(), player.currentOccurrenceId());
-    QCOMPARE(resolves.last().value(u"listing"_s).toString(), listingId);
-    QVERIFY(!resolves.last().value(u"connection"_s).toString().isEmpty());
+    const auto resolves = readJsonl((fs::path(fx.stateDir(id)) / ("resolves.jsonl")).string());
+    NT_VERIFY(!resolves.empty());
+    NT_COMPARE(nj::getString(resolves.back(), "purpose"), "play");
+    NT_COMPARE(nj::getString(resolves.back(), "occurrence"), player.currentOccurrenceId());
+    NT_COMPARE(nj::getString(resolves.back(), "listing"), listingId);
+    NT_VERIFY(!nj::getString(resolves.back(), "connection").empty());
 
     // 2. Strict policy requesting 24-bit on 16-bit track refuses with rendition_unavailable
     //    and records terminal resolve_failed event into the outbox.
@@ -726,156 +907,147 @@ void ExtensionLeasesReportingTest::mediaResolveQualityPolicyAndPerTrackEntitleme
     strict24.mode = QualityPolicy::Mode::Strict;
     strict24.requested = {.codec = "flac", .bitDepth = 24, .sampleRateHz = 96000, .channels = 2};
     player.setQualityPolicy(strict24);
-    muzaiten::test::NativeSignalSpy skipped(player.trackStartSkipped);
-    player.resetQueue({makeExtTrack(id, u"track-cd-on-hires-album"_s, u"CD Only"_s)});
+    nt::SignalSpy skipped(player.trackStartSkipped);
+    player.resetQueue({makeExtTrack(id, "track-cd-on-hires-album", "CD Only")});
     player.playAt(0);
-    QVERIFY(QTest::qWaitFor([&] { return skipped.count() >= 1; }, 5000));
-    QCOMPARE(backend->state(), PlaybackBackend::State::Stopped);
-    QVERIFY(QTest::qWaitFor([&] {
+    NT_VERIFY(nt::waitFor([&] { return skipped.count() >= 1; }, 5000));
+    NT_COMPARE(backend->state(), PlaybackBackend::State::Stopped);
+    NT_VERIFY(nt::waitFor([&] {
         for (const auto &ev : fx.outboxEvents(id)) {
-            if (ev.value(u"reason"_s).toString() == u"resolve_failed"_s
-                && ev.value(u"error"_s).toString() == u"rendition_unavailable"_s)
+            if (nj::getString(ev, "reason") == "resolve_failed"
+                && nj::getString(ev, "error") == "rendition_unavailable")
                 return true;
         }
         return false;
     }, 5000));
 
     // 3. Strict 24/96 succeeds on genuinely entitled hi-res track.
-    player.resetQueue({makeExtTrack(id, u"track-hires"_s, u"True HiRes"_s)});
+    player.resetQueue({makeExtTrack(id, "track-hires", "True HiRes")});
     player.playAt(0);
-    QVERIFY(QTest::qWaitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
-    QCOMPARE(player.activeSource().actualRendition.bitDepth, 24);
-    QCOMPARE(player.activeSource().actualRendition.sampleRateHz, 96000);
+    NT_VERIFY(nt::waitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
+    NT_COMPARE(player.activeSource().actualRendition.bitDepth, 24);
+    NT_COMPARE(player.activeSource().actualRendition.sampleRateHz, 96000);
 
     // 4. Negative control: dishonest helper returns 16-bit under Strict 24-bit -> host refuses!
     player.stop();
     auto dishonestResult = std::make_shared<std::optional<Async::Result<PlayableSource>>>();
-    Track dishonestTrack = makeExtTrack(dishonestId, u"track-cd-on-hires-album"_s);
+    Track dishonestTrack = makeExtTrack(dishonestId, "track-cd-on-hires-album");
     dishonestTrack.queueOccurrenceId = TypeId::mint("occurrence").format();
     fx.host->resolver().resolve(dishonestTrack, ResolvePurpose::Play, strict24,
         [dishonestResult](Async::Result<PlayableSource> r) { *dishonestResult = std::move(r); });
-    QVERIFY(QTest::qWaitFor([dishonestResult] { return dishonestResult->has_value(); }, 5000));
-    QVERIFY(!(*dishonestResult)->ok());
-    QCOMPARE((*dishonestResult)->error.code, std::string("rendition_unavailable"));
+    NT_VERIFY(nt::waitFor([dishonestResult] { return dishonestResult->has_value(); }, 5000));
+    NT_VERIFY(!(*dishonestResult)->ok());
+    NT_COMPARE((*dishonestResult)->error.code, std::string("rendition_unavailable"));
 
     // 5. Loopback-gateway delivery accepted; bad non-loopback HTTP, short TTL, and URL-in-context rejected.
-    auto resolveDirect = [&](const QString &ext, const QString &item) -> std::optional<Async::Result<PlayableSource>> {
+    auto resolveDirect = [&](const std::string &ext, const std::string &item) -> std::optional<Async::Result<PlayableSource>> {
         auto out = std::make_shared<std::optional<Async::Result<PlayableSource>>>();
         Track t = makeExtTrack(ext, item);
         t.queueOccurrenceId = TypeId::mint("occurrence").format();
         fx.host->resolver().resolve(t, ResolvePurpose::Play, QualityPolicy{},
             [out](Async::Result<PlayableSource> r) { *out = std::move(r); });
-        if (!QTest::qWaitFor([out] { return out->has_value(); }, 5000)) return std::nullopt;
+        if (!nt::waitFor([out] { return out->has_value(); }, 5000)) return std::nullopt;
         return *out;
     };
-    const auto gw = resolveDirect(id, u"track-gateway"_s);
-    QVERIFY(gw.has_value() && gw->ok());
-    QCOMPARE(gw->value->deliveryKind, u"loopback-gateway"_s);
+    const auto gw = resolveDirect(id, "track-gateway");
+    NT_VERIFY(gw.has_value() && gw->ok());
+    NT_COMPARE(gw->value->deliveryKind, "loopback-gateway");
     if (gw->value->lease.valid()) fx.host->resolver().releaseLease(gw->value->lease);
 
-    const auto badUrlRes = resolveDirect(badUrlId, u"any"_s);
-    QVERIFY(badUrlRes.has_value() && !badUrlRes->ok());
-    const auto shortTtlRes = resolveDirect(shortTtlId, u"any"_s);
-    QVERIFY(shortTtlRes.has_value() && !shortTtlRes->ok());
-    const auto badCtxRes = resolveDirect(badCtxId, u"any"_s);
-    QVERIFY(badCtxRes.has_value() && !badCtxRes->ok());
+    const auto badUrlRes = resolveDirect(badUrlId, "any");
+    NT_VERIFY(badUrlRes.has_value() && !badUrlRes->ok());
+    const auto shortTtlRes = resolveDirect(shortTtlId, "any");
+    NT_VERIFY(shortTtlRes.has_value() && !shortTtlRes->ok());
+    const auto badCtxRes = resolveDirect(badCtxId, "any");
+    NT_VERIFY(badCtxRes.has_value() && !badCtxRes->ok());
 }
 
 void ExtensionLeasesReportingTest::renditionVerification_data()
 {
-    QTest::addColumn<QJsonValue>("verified");
-    QTest::addColumn<QJsonObject>("actual");
-    QTest::addColumn<QJsonObject>("format");
-    QTest::addColumn<bool>("strict");
-    QTest::addColumn<QString>("errorCode");
-    const QJsonObject empty;
-    const QJsonObject opus{{u"codec"_s, u"opus"_s}, {u"bitrate_kbps"_s, 256}};
-    const QJsonValue absent(QJsonValue::Undefined);
-    const QString invalid = u"invalid_media_handle"_s;
-    const QString unavailable = u"rendition_unavailable"_s;
-    QTest::newRow("best-unverified") << QJsonValue(false) << empty << empty << false << QString{};
-    QTest::newRow("best-unverified-partial") << QJsonValue(false) << empty << QJsonObject{{u"codec"_s, u"opus"_s}}
-                                            << false << QString{};
-    QTest::newRow("best-verified") << QJsonValue(true) << opus << opus << false << QString{};
-    QTest::newRow("best-absent") << absent << opus << opus << false << QString{};
-    QTest::newRow("strict-empty") << QJsonValue(false) << empty << empty << true << unavailable;
-    QTest::newRow("strict-matching") << QJsonValue(false) << opus << opus << true << unavailable;
-    QTest::newRow("strict-verified") << QJsonValue(true) << opus << opus << true << QString{};
-    QTest::newRow("strict-absent") << absent << empty << opus << true << QString{};
-    for (const auto &[name, value] : {std::pair{"null", QJsonValue(QJsonValue::Null)},
-                                      std::pair{"number", QJsonValue(1)},
-                                      std::pair{"string", QJsonValue(u"false"_s)}}) {
-        QTest::newRow(name) << value << empty << empty << false << invalid;
+    const nj::Json empty = nj::Json::object();
+    const nj::Json opus{{"codec", "opus"}, {"bitrate_kbps", 256}};
+    const std::optional<nj::Json> absent = std::nullopt;
+    const std::string invalid = "invalid_media_handle";
+    const std::string unavailable = "rendition_unavailable";
+    nt::addRow("best-unverified", std::optional<nj::Json>{nj::Json(false)}, empty, empty, false, std::string{});
+    nt::addRow("best-unverified-partial", std::optional<nj::Json>{nj::Json(false)}, empty, nj::Json{{"codec", "opus"}}, false, std::string{});
+    nt::addRow("best-verified", std::optional<nj::Json>{nj::Json(true)}, opus, opus, false, std::string{});
+    nt::addRow("best-absent", absent, opus, opus, false, std::string{});
+    nt::addRow("strict-empty", std::optional<nj::Json>{nj::Json(false)}, empty, empty, true, unavailable);
+    nt::addRow("strict-matching", std::optional<nj::Json>{nj::Json(false)}, opus, opus, true, unavailable);
+    nt::addRow("strict-verified", std::optional<nj::Json>{nj::Json(true)}, opus, opus, true, std::string{});
+    nt::addRow("strict-absent", absent, empty, opus, true, std::string{});
+    for (const auto &[name, value] : {std::pair<const char *, nj::Json>{"null", nj::Json(nullptr)},
+                                      std::pair<const char *, nj::Json>{"number", nj::Json(1)},
+                                      std::pair<const char *, nj::Json>{"string", nj::Json("false")}}) {
+        nt::addRow(name, std::optional<nj::Json>{value}, empty, empty, false, invalid);
     }
-    for (const auto &[name, value] : {std::pair{"zero", QJsonValue(0)},
-                                      std::pair{"null", QJsonValue(QJsonValue::Null)}}) {
-        const QJsonObject bad{{u"bitrate_kbps"_s, value}};
-        QTest::addRow("actual-bitrate-%s", name) << QJsonValue(false) << bad << empty << false << invalid;
-        QTest::addRow("format-bitrate-%s", name) << QJsonValue(false) << opus << bad << false << invalid;
+    for (const auto &[name, value] : {std::pair<const char *, nj::Json>{"zero", nj::Json(0)},
+                                      std::pair<const char *, nj::Json>{"null", nj::Json(nullptr)}}) {
+        const nj::Json bad{{"bitrate_kbps", value}};
+        nt::addRow(std::string("actual-bitrate-") + name, std::optional<nj::Json>{nj::Json(false)}, bad, empty, false, invalid);
+        nt::addRow(std::string("format-bitrate-") + name, std::optional<nj::Json>{nj::Json(false)}, opus, bad, false, invalid);
     }
 }
 
 void ExtensionLeasesReportingTest::renditionVerification()
 {
-    QFETCH(QJsonValue, verified);
-    QFETCH(QJsonObject, actual);
-    QFETCH(QJsonObject, format);
-    QFETCH(bool, strict);
-    QFETCH(QString, errorCode);
-    Track track = makeExtTrack(u"example.quality"_s, u"fixture-song"_s);
+    const auto [verified, actual, format, strict, errorCode] =
+        nt::fetch<std::optional<nj::Json>, nj::Json, nj::Json, bool, std::string>();
+    Track track = makeExtTrack("example.quality", "fixture-song");
     track.queueOccurrenceId = "fixture-occurrence";
     const QualityPolicy policy{strict ? QualityPolicy::Mode::Strict : QualityPolicy::Mode::BestAvailable,
                                {.codec = "opus", .bitrateKbps = 256}};
-    QJsonObject rendition{{u"requested"_s, toQObj(policy.requested.toJson())}, {u"actual"_s, actual}};
-    rendition.insert(u"verified"_s, verified);
-    const QJsonObject handle{{u"url"_s, u"http://127.0.0.1/stream"_s}, {u"ttl_ms"_s, 600000},
-                             {u"report_context"_s, QJsonObject{}}, {u"format"_s, format}};
-    const QJsonObject reply{{u"rendition"_s, rendition}, {u"handle"_s, handle},
-                            {u"occurrence"_s, QString::fromStdString(track.queueOccurrenceId)}, {u"lease"_s, u"fixture-lease"_s}};
-    QList<MediaLease> registered, released;
+    nj::Json rendition{{"requested", policy.requested.toJson()}, {"actual", actual}};
+    if (verified.has_value()) rendition["verified"] = *verified;
+    const nj::Json handle{{"url", "http://127.0.0.1/stream"}, {"ttl_ms", 600000},
+                             {"report_context", nj::Json::object()}, {"format", format}};
+    const nj::Json reply{{"rendition", rendition}, {"handle", handle},
+                            {"occurrence", track.queueOccurrenceId}, {"lease", "fixture-lease"}};
+    std::vector<MediaLease> registered, released;
     ExtensionMediaHooks hooks;
     hooks.hasLeaseGrant = [](const std::string &) { return true; };
     hooks.request = [&](std::string, std::string, muzaiten::native::Json, auto done, std::uint64_t) {
-        done({1, 0, Async::Status::Ok, fromQObj(reply), {}});
+        done({1, 0, Async::Status::Ok, reply, {}});
         return 1;
     };
-    hooks.registerLease = [&](const MediaLease &lease) { registered.append(lease); return true; };
-    hooks.releaseLease = [&](const MediaLease &lease) { released.append(lease); };
+    hooks.registerLease = [&](const MediaLease &lease) { registered.push_back(lease); return true; };
+    hooks.releaseLease = [&](const MediaLease &lease) { released.push_back(lease); };
     ExtensionMediaResolver resolver(std::move(hooks));
     Async::Result<PlayableSource> result;
     resolver.resolve(track, ResolvePurpose::Play, policy, [&](auto r) { result = std::move(r); });
-    QCOMPARE(result.error.code, errorCode.toStdString());
-    if (!errorCode.isEmpty()) {
-        QVERIFY(!result.ok());
-        QVERIFY(registered.isEmpty());
-        QCOMPARE(released.size(), 1);
-        QCOMPARE(released.first().leaseId, std::string("fixture-lease"));
-        QCOMPARE(released.first().occurrenceId, track.queueOccurrenceId);
-        if (errorCode == u"rendition_unavailable"_s)
-            QVERIFY2(QString::fromStdString(result.error.message).contains(u"unverified"_s, Qt::CaseInsensitive),
-                     result.error.message.c_str());
+    NT_COMPARE(result.error.code, errorCode);
+    if (!errorCode.empty()) {
+        NT_VERIFY(!result.ok());
+        NT_VERIFY(registered.empty());
+        NT_COMPARE(released.size(), std::size_t{1});
+        NT_COMPARE(released.front().leaseId, std::string("fixture-lease"));
+        NT_COMPARE(released.front().occurrenceId, track.queueOccurrenceId);
+        if (errorCode == "rendition_unavailable")
+            NT_VERIFY2(containsCaseInsensitive(result.error.message, "unverified"),
+                       result.error.message.c_str());
         return;
     }
-    QVERIFY(result.ok());
-    QCOMPARE(registered.size(), 1);
-    QCOMPARE(registered.first(), result.value->lease);
-    QCOMPARE(toQObj(result.value->actualRendition.toJson()), actual.isEmpty() ? format : actual);
-    QCOMPARE(result.value->renditionVerified, verified.isBool() ? std::optional{verified.toBool()} : std::nullopt);
-    QVERIFY(released.isEmpty());
+    NT_VERIFY(result.ok());
+    NT_COMPARE(registered.size(), std::size_t{1});
+    NT_COMPARE(registered.front(), result.value->lease);
+    NT_COMPARE(result.value->actualRendition.toJson(), actual.empty() ? format : actual);
+    NT_COMPARE(result.value->renditionVerified, verified ? nj::getBool(*verified) : std::nullopt);
+    NT_VERIFY(released.empty());
 }
 
 void ExtensionLeasesReportingTest::streamModeContract()
 {
-    Track track = makeExtTrack(u"example.stream"_s, u"fixture-song"_s);
+    Track track = makeExtTrack("example.stream", "fixture-song");
     track.queueOccurrenceId = "stream-occurrence";
-    const auto expiry = QDateTime::currentMSecsSinceEpoch() + 600000;
-    QJsonObject handle{{u"url"_s, u"http://127.0.0.1/stream"_s},
-                       {u"expires_at_ms"_s, expiry}, {u"report_context"_s, QJsonObject{}}};
-    QJsonObject sent;
+    const auto expiry = currentEpochMs() + 600000;
+    nj::Json handle{{"url", "http://127.0.0.1/stream"},
+                       {"expires_at_ms", expiry}, {"report_context", nj::Json::object()}};
+    nj::Json sent;
     ExtensionMediaHooks hooks;
     hooks.request = [&](std::string, std::string, muzaiten::native::Json params, auto done, std::uint64_t) {
-        sent = toQObj(params);
-        done({1, 0, Async::Status::Ok, fromQObj(QJsonObject{{u"handle"_s, handle}}), {}});
+        sent = (params);
+        done({1, 0, Async::Status::Ok, (nj::Json{{"handle", handle}}), {}});
         return 1;
     };
     ExtensionMediaResolver resolver(std::move(hooks));
@@ -886,348 +1058,347 @@ void ExtensionLeasesReportingTest::streamModeContract()
     };
 
     auto result = resolve(ResolvePurpose::Play);
-    QVERIFY(result.ok());
-    QCOMPARE(result.value->representation.mode, StreamRepresentation::Mode::Sequential);
-    QVERIFY(!result.value->representation.acceptsContinuation(4, 206, "bytes 4-7/8", "\"v1\"", {}));
+    NT_VERIFY(result.ok());
+    NT_COMPARE(result.value->representation.mode, StreamRepresentation::Mode::Sequential);
+    NT_VERIFY(!result.value->representation.acceptsContinuation(4, 206, "bytes 4-7/8", "\"v1\"", {}));
 
-    handle.insert(u"stream_mode"_s, u"ranged"_s);
-    handle.insert(u"content_length"_s, 8);
+    handle["stream_mode"] = "ranged";
+    handle["content_length"] = 8;
     result = resolve(ResolvePurpose::Play);
-    QCOMPARE(result.error.code, std::string("invalid_media_handle"));
-    handle.insert(u"etag"_s, u"\"v1\""_s);
+    NT_COMPARE(result.error.code, std::string("invalid_media_handle"));
+    handle["etag"] = "\"v1\"";
     result = resolve(ResolvePurpose::Play);
-    QVERIFY(result.ok());
+    NT_VERIFY(result.ok());
     const auto &representation = result.value->representation;
-    QCOMPARE(representation.mode, StreamRepresentation::Mode::Ranged);
-    QVERIFY(representation.acceptsContinuation(4, 206, "bytes 4-7/8", "\"v1\"", {}));
-    QVERIFY(!representation.acceptsContinuation(4, 206, "bytes 4-7/8", "\"v2\"", {}));
-    QVERIFY(!representation.acceptsContinuation(4, 206, "bytes 4-7/9", "\"v1\"", {}));
-    QVERIFY(!representation.acceptsContinuation(4, 200, "bytes 4-7/8", "\"v1\"", {}));
+    NT_COMPARE(representation.mode, StreamRepresentation::Mode::Ranged);
+    NT_VERIFY(representation.acceptsContinuation(4, 206, "bytes 4-7/8", "\"v1\"", {}));
+    NT_VERIFY(!representation.acceptsContinuation(4, 206, "bytes 4-7/8", "\"v2\"", {}));
+    NT_VERIFY(!representation.acceptsContinuation(4, 206, "bytes 4-7/9", "\"v1\"", {}));
+    NT_VERIFY(!representation.acceptsContinuation(4, 200, "bytes 4-7/8", "\"v1\"", {}));
 
-    handle.insert(u"etag"_s, u"W/\"weak\""_s);
+    handle["etag"] = "W/\"weak\"";
     result = resolve(ResolvePurpose::Play);
-    QCOMPARE(result.error.code, u"invalid_media_handle"_s);
+    NT_COMPARE(result.error.code, "invalid_media_handle");
 
-    handle.remove(u"etag"_s);
-    handle.insert(u"representation_id"_s, u"fixture-identity"_s);
+    handle.erase("etag");
+    handle["representation_id"] = "fixture-identity";
     result = resolve(ResolvePurpose::Play);
-    QVERIFY(result.ok());
-    QVERIFY(result.value->representation.acceptsContinuation(4, 206, "bytes 4-7/8", {}, "fixture-identity"));
-    QVERIFY(!result.value->representation.acceptsContinuation(4, 206, "bytes 4-7/8", {}, "other"));
+    NT_VERIFY(result.ok());
+    NT_VERIFY(result.value->representation.acceptsContinuation(4, 206, "bytes 4-7/8", {}, "fixture-identity"));
+    NT_VERIFY(!result.value->representation.acceptsContinuation(4, 206, "bytes 4-7/8", {}, "other"));
 
-    handle.remove(u"representation_id"_s);
-    handle.remove(u"content_length"_s);
-    handle.insert(u"stream_mode"_s, u"sequential"_s);
+    handle.erase("representation_id");
+    handle.erase("content_length");
+    handle["stream_mode"] = "sequential";
     result = resolve(ResolvePurpose::Prefetch);
-    QVERIFY(result.ok());
-    QCOMPARE(sent.value(u"purpose"_s).toString(), u"prefetch"_s);
-    QCOMPARE(sent.value(u"prefetch_depth"_s).toInt(), 0);
+    NT_VERIFY(result.ok());
+    NT_COMPARE(nj::getString(sent, "purpose"), "prefetch");
+    NT_COMPARE(nj::getInt(sent, "prefetch_depth"), 0);
 }
 
 void ExtensionLeasesReportingTest::speculativeCapacityAndPushback()
 {
-    const QJsonObject cap{{u"peak_live_leases"_s, 1}, {u"concurrent_reads"_s, 2},
-                          {u"min_speculative_resolve_interval_ms"_s, 0}, {u"max_prefetch_depth"_s, 1}};
-    qint64 now = 100000;
+    const nj::Json cap{{"peak_live_leases", 1}, {"concurrent_reads", 2},
+                          {"min_speculative_resolve_interval_ms", 0}, {"max_prefetch_depth", 1}};
+    std::int64_t now = 100000;
     HostFixture fx;
     fx.timing.monotonicClock = [&] { return now; };
-    QVERIFY(fx.dir.isValid());
-    const QString ordinary = u"example.speculative"_s;
-    const QString multi = u"example.multistream"_s;
+    NT_VERIFY(fx.dir.isValid());
+    const std::string ordinary = "example.speculative";
+    const std::string multi = "example.multistream";
     auto multiCapacity = cap;
-    multiCapacity.insert(u"peak_live_leases"_s, 2);
-    QVERIFY(fx.addE1b(multi, {}, {u"actions"_s, u"media.resolve"_s, u"playback.report"_s},
-                      {u"connections"_s, u"lease"_s}, u"acct-3"_s, multiCapacity));
-    const QString pushback = u"example.pushback"_s;
-    QVERIFY(fx.addE1b(ordinary, {}, {u"actions"_s, u"media.resolve"_s, u"playback.report"_s},
-                      {u"connections"_s, u"lease"_s}, u"acct-1"_s, cap));
-    QVERIFY(fx.addE1b(pushback, u"prefetch-pushback"_s,
-                      {u"actions"_s, u"media.resolve"_s, u"playback.report"_s},
-                      {u"connections"_s, u"lease"_s}, u"acct-2"_s, cap));
-    const QString onDemand = u"example.on-demand"_s;
-    QVERIFY(fx.addE1b(onDemand, {}, {u"actions"_s, u"media.resolve"_s, u"playback.report"_s},
-                      {u"connections"_s, u"lease"_s}, u"acct-3"_s, cap, false));
-    QVERIFY(fx.start());
-    QVERIFY(fx.enableAndConnect(onDemand, {u"lease"_s, u"connections"_s}));
-    QVERIFY(fx.enableAndConnect(ordinary, {u"connections"_s, u"lease"_s}));
-    QVERIFY(fx.enableAndConnect(pushback, {u"connections"_s, u"lease"_s}));
-    QVERIFY(fx.enableAndConnect(multi, {u"connections"_s, u"lease"_s}));
+    multiCapacity["peak_live_leases"] = 2;
+    NT_VERIFY(fx.addE1b(multi, {}, {"actions", "media.resolve", "playback.report"},
+                      {"connections", "lease"}, "acct-3", multiCapacity));
+    const std::string pushback = "example.pushback";
+    NT_VERIFY(fx.addE1b(ordinary, {}, {"actions", "media.resolve", "playback.report"},
+                      {"connections", "lease"}, "acct-1", cap));
+    NT_VERIFY(fx.addE1b(pushback, "prefetch-pushback",
+                      {"actions", "media.resolve", "playback.report"},
+                      {"connections", "lease"}, "acct-2", cap));
+    const std::string onDemand = "example.on-demand";
+    NT_VERIFY(fx.addE1b(onDemand, {}, {"actions", "media.resolve", "playback.report"},
+                      {"connections", "lease"}, "acct-3", cap, false));
+    NT_VERIFY(fx.start());
+    NT_VERIFY(fx.enableAndConnect(onDemand, {"lease", "connections"}));
+    NT_VERIFY(fx.enableAndConnect(ordinary, {"connections", "lease"}));
+    NT_VERIFY(fx.enableAndConnect(pushback, {"connections", "lease"}));
+    NT_VERIFY(fx.enableAndConnect(multi, {"connections", "lease"}));
     const auto status = fx.status(ordinary);
-    QVERIFY(status.has_value());
-    QCOMPARE(status->streamingCapacity.peakLiveLeases, 1);
-    QCOMPARE(toQObj(extensionStatusJson(*status)).value(u"streaming_capacity"_s).toObject()
-                 .value(u"max_prefetch_depth"_s).toInt(), 1);
+    NT_VERIFY(status.has_value());
+    NT_COMPARE(status->streamingCapacity.peakLiveLeases, 1);
+    NT_COMPARE(nj::getInt(nj::getObjectOrEmpty(extensionStatusJson(*status), "streaming_capacity"), "max_prefetch_depth"), 1);
 
-    const auto resolve = [&](const QString &id, ResolvePurpose purpose, QString occurrence) {
+    const auto resolve = [&](const std::string &id, ResolvePurpose purpose, std::string occurrence) {
         auto result = std::make_shared<std::optional<Async::Result<PlayableSource>>>();
-        Track track = makeExtTrack(id, u"speculative-song"_s);
-        track.queueOccurrenceId = occurrence.toStdString();
+        Track track = makeExtTrack(id, "speculative-song");
+        track.queueOccurrenceId = occurrence;
         fx.host->resolver().resolve(track, purpose, QualityPolicy{},
             [result](auto reply) { *result = std::move(reply); });
-        if (!QTest::qWaitFor([result] { return result->has_value(); }, 5000)) {
-            QTest::qFail("Speculative resolve did not finish", __FILE__, __LINE__);
+        if (!nt::waitFor([result] { return result->has_value(); }, 5000)) {
+            NT_RECORD_FAILURE("Speculative resolve did not finish");
             return std::optional<Async::Result<PlayableSource>>{};
         }
         return *result;
     };
-    auto skipped = resolve(onDemand, ResolvePurpose::Prefetch, u"occ-off"_s);
-    QVERIFY(skipped.has_value());
-    QCOMPARE(skipped->error.code, u"prefetch_declined"_s);
-    const auto wire = QDir(fx.stateDir(onDemand)).filePath(u"resolves.jsonl"_s);
-    QVERIFY(readJsonl(wire).isEmpty());
-    auto played = resolve(onDemand, ResolvePurpose::Play, u"occ-play"_s);
-    QVERIFY(played.has_value() && played->ok());
-    QCOMPARE(readJsonl(wire).size(), 1);
+    auto skipped = resolve(onDemand, ResolvePurpose::Prefetch, "occ-off");
+    NT_VERIFY(skipped.has_value());
+    NT_COMPARE(skipped->error.code, "prefetch_declined");
+    const auto wire = (fs::path(fx.stateDir(onDemand)) / ("resolves.jsonl")).string();
+    NT_VERIFY(readJsonl(wire).empty());
+    auto played = resolve(onDemand, ResolvePurpose::Play, "occ-play");
+    NT_VERIFY(played.has_value() && played->ok());
+    NT_COMPARE(readJsonl(wire).size(), 1);
 
-    auto first = resolve(ordinary, ResolvePurpose::Prefetch, u"occ-one"_s);
-    QVERIFY(first.has_value());
-    QVERIFY(first->ok());
-    auto excess = resolve(ordinary, ResolvePurpose::Prefetch, u"occ-two"_s);
-    QVERIFY(excess.has_value());
-    QCOMPARE(excess->error.code, u"capacity_exhausted"_s);
-    QCOMPARE(readJsonl(QDir(fx.stateDir(ordinary)).filePath(u"resolves.jsonl"_s)).size(), 1);
-    auto play = resolve(ordinary, ResolvePurpose::Play, u"occ-three"_s);
-    QVERIFY(play.has_value());
-    QVERIFY(play->ok());
-    QTRY_COMPARE(readJsonl(QDir(fx.stateDir(ordinary)).filePath(u"lease_releases.jsonl"_s)).size(), 1);
+    auto first = resolve(ordinary, ResolvePurpose::Prefetch, "occ-one");
+    NT_VERIFY(first.has_value());
+    NT_VERIFY(first->ok());
+    auto excess = resolve(ordinary, ResolvePurpose::Prefetch, "occ-two");
+    NT_VERIFY(excess.has_value());
+    NT_COMPARE(excess->error.code, "capacity_exhausted");
+    NT_COMPARE(readJsonl((fs::path(fx.stateDir(ordinary)) / ("resolves.jsonl")).string()).size(), 1);
+    auto play = resolve(ordinary, ResolvePurpose::Play, "occ-three");
+    NT_VERIFY(play.has_value());
+    NT_VERIFY(play->ok());
+    NT_TRY_COMPARE(readJsonl((fs::path(fx.stateDir(ordinary)) / ("lease_releases.jsonl")).string()).size(), 1);
     fx.host->resolver().releaseLease(play->value->lease);
 
-    auto prepared = resolve(multi, ResolvePurpose::PrepareNext, u"promoted"_s);
-    QVERIFY(prepared && prepared->ok());
+    auto prepared = resolve(multi, ResolvePurpose::PrepareNext, "promoted");
+    NT_VERIFY(prepared && prepared->ok());
     auto &resolver = fx.host->resolver();
     const auto adoptedRead = resolver.beginRead(*prepared->value, true);
-    QVERIFY(adoptedRead);
-    QVERIFY(resolver.promoteSource(*prepared->value));
-    QVERIFY(!prepared->value->lease.speculative);
+    NT_VERIFY(adoptedRead);
+    NT_VERIFY(resolver.promoteSource(*prepared->value));
+    NT_VERIFY(!prepared->value->lease.speculative);
     auto read = resolver.beginRead(*prepared->value, true);
-    QVERIFY(read);
-    resolver.endRead(multi.toStdString(), *adoptedRead);
-    auto nextPlay = resolve(multi, ResolvePurpose::Play, u"other-occurrence"_s);
-    QVERIFY(nextPlay && nextPlay->ok());
-    QVERIFY(resolver.sourceIsCurrent(*prepared->value));
+    NT_VERIFY(read);
+    resolver.endRead(multi, *adoptedRead);
+    auto nextPlay = resolve(multi, ResolvePurpose::Play, "other-occurrence");
+    NT_VERIFY(nextPlay && nextPlay->ok());
+    NT_VERIFY(resolver.sourceIsCurrent(*prepared->value));
     const auto playingRead = resolver.beginRead(*nextPlay->value, false);
-    QVERIFY(playingRead);
-    QVERIFY(!resolver.beginRead(*prepared->value, true));
-    resolver.endRead(multi.toStdString(), *playingRead);
-    QVERIFY(!resolver.beginRead(*prepared->value, true));
-    resolver.endRead(multi.toStdString(), *read);
+    NT_VERIFY(playingRead);
+    NT_VERIFY(!resolver.beginRead(*prepared->value, true));
+    resolver.endRead(multi, *playingRead);
+    NT_VERIFY(!resolver.beginRead(*prepared->value, true));
+    resolver.endRead(multi, *read);
     const auto reopened = resolver.beginRead(*prepared->value, true);
-    QVERIFY(reopened);
-    resolver.endRead(multi.toStdString(), *reopened);
+    NT_VERIFY(reopened);
+    resolver.endRead(multi, *reopened);
     resolver.releaseLease(prepared->value->lease);
     resolver.releaseLease(nextPlay->value->lease);
 
     // The foreground resolve owns a prospective lease before its wire reply.
     auto foreground = std::make_shared<std::optional<Async::Result<PlayableSource>>>();
-    Track prospective = makeExtTrack(ordinary, u"speculative-song"_s);
+    Track prospective = makeExtTrack(ordinary, "speculative-song");
     prospective.queueOccurrenceId = "prospective";
     resolver.resolve(prospective, ResolvePurpose::Play, QualityPolicy{},
                      [foreground](auto result) { *foreground = std::move(result); });
-    const auto denied = resolve(ordinary, ResolvePurpose::PrepareNext, u"while-resolving"_s);
-    QVERIFY(denied);
-    QCOMPARE(denied->error.code, u"capacity_exhausted"_s);
-    QTRY_VERIFY(foreground->has_value());
-    QVERIFY((*foreground)->ok());
+    const auto denied = resolve(ordinary, ResolvePurpose::PrepareNext, "while-resolving");
+    NT_VERIFY(denied);
+    NT_COMPARE(denied->error.code, "capacity_exhausted");
+    NT_TRY_VERIFY(foreground->has_value());
+    NT_VERIFY((*foreground)->ok());
     resolver.releaseLease((*foreground)->value->lease);
 
-    auto declined = resolve(pushback, ResolvePurpose::Prefetch, u"occ-four"_s);
-    QVERIFY(declined.has_value());
-    QCOMPARE(declined->error.code, u"capacity_exhausted"_s);
-    auto suppressed = resolve(pushback, ResolvePurpose::Prefetch, u"occ-five"_s);
-    QVERIFY(suppressed.has_value());
-    QCOMPARE(suppressed->error.code, u"prefetch_declined"_s);
-    QCOMPARE(readJsonl(QDir(fx.stateDir(pushback)).filePath(u"resolves.jsonl"_s)).size(), 1);
+    auto declined = resolve(pushback, ResolvePurpose::Prefetch, "occ-four");
+    NT_VERIFY(declined.has_value());
+    NT_COMPARE(declined->error.code, "capacity_exhausted");
+    auto suppressed = resolve(pushback, ResolvePurpose::Prefetch, "occ-five");
+    NT_VERIFY(suppressed.has_value());
+    NT_COMPARE(suppressed->error.code, "prefetch_declined");
+    NT_COMPARE(readJsonl((fs::path(fx.stateDir(pushback)) / ("resolves.jsonl")).string()).size(), 1);
     now += 60001;
-    auto withoutHint = resolve(pushback, ResolvePurpose::Prefetch, u"no-hint"_s);
-    QVERIFY(withoutHint);
-    QCOMPARE(withoutHint->error.code, u"prefetch_declined"_s);
-    QCOMPARE(readJsonl(QDir(fx.stateDir(pushback)).filePath(u"resolves.jsonl"_s)).size(), 2);
+    auto withoutHint = resolve(pushback, ResolvePurpose::Prefetch, "no-hint");
+    NT_VERIFY(withoutHint);
+    NT_COMPARE(withoutHint->error.code, "prefetch_declined");
+    NT_COMPARE(readJsonl((fs::path(fx.stateDir(pushback)) / ("resolves.jsonl")).string()).size(), 2);
     now += 60001;
-    auto stillDeclined = resolve(pushback, ResolvePurpose::Prefetch, u"still-declined"_s);
-    QVERIFY(stillDeclined);
-    QCOMPARE(stillDeclined->error.code, u"prefetch_declined"_s);
-    QCOMPARE(readJsonl(QDir(fx.stateDir(pushback)).filePath(u"resolves.jsonl"_s)).size(), 2);
-    auto recovered = resolve(pushback, ResolvePurpose::Play, u"occ-six"_s);
-    QVERIFY(recovered.has_value());
-    QVERIFY(recovered->ok());
-    QCOMPARE(readJsonl(QDir(fx.stateDir(pushback)).filePath(u"resolves.jsonl"_s)).size(), 3);
+    auto stillDeclined = resolve(pushback, ResolvePurpose::Prefetch, "still-declined");
+    NT_VERIFY(stillDeclined);
+    NT_COMPARE(stillDeclined->error.code, "prefetch_declined");
+    NT_COMPARE(readJsonl((fs::path(fx.stateDir(pushback)) / ("resolves.jsonl")).string()).size(), 2);
+    auto recovered = resolve(pushback, ResolvePurpose::Play, "occ-six");
+    NT_VERIFY(recovered.has_value());
+    NT_VERIFY(recovered->ok());
+    NT_COMPARE(readJsonl((fs::path(fx.stateDir(pushback)) / ("resolves.jsonl")).string()).size(), 3);
     fx.host->resolver().releaseLease(recovered->value->lease);
 
     // Fill the ordinary wire slots, then leave the speculative cancel unacknowledged.
-    Track held = makeExtTrack(ordinary, u"held-prepare"_s);
+    Track held = makeExtTrack(ordinary, "held-prepare");
     held.queueOccurrenceId = "held";
     auto canceled = std::make_shared<bool>(false);
     resolver.resolve(held, ResolvePurpose::PrepareNext, QualityPolicy{},
                      [canceled](auto result) { *canceled = result.status == Async::Status::Canceled; });
-    const QDir state(fx.stateDir(ordinary));
-    QTRY_COMPARE(readJsonl(state.filePath(u"resolves.jsonl"_s)).last().value(u"item"_s).toString(), u"held-prepare"_s);
+    const fs::path state(fx.stateDir(ordinary));
+    NT_TRY_COMPARE(nj::getString(readJsonl((state / "resolves.jsonl").string()).back(), "item"), "held-prepare");
     for (int i = 0; i < 14; ++i)
-        fx.host->invokeAction(ordinary.toStdString(), "lib-read", muzaiten::native::Json{{"hold_transport", true}}, [](auto) {});
-    QTRY_COMPARE(readJsonl(state.filePath(u"held-actions.jsonl"_s)).size(), 14);
-    QCOMPARE(fx.callAction(ordinary, u"lib-read"_s, {{u"hold_transport"_s, true}}).value(u"action_error"_s).toString(),
-             u"extension_busy"_s);
-    const auto priorityPlay = resolve(ordinary, ResolvePurpose::Play, u"foreground-at-capacity"_s);
-    QVERIFY(*canceled);
-    QVERIFY(priorityPlay && priorityPlay->ok());
-    QCOMPARE(readJsonl(state.filePath(u"resolves.jsonl"_s)).last().value(u"occurrence"_s).toString(),
-             u"foreground-at-capacity"_s);
+        fx.host->invokeAction(ordinary, "lib-read", muzaiten::native::Json{{"hold_transport", true}}, [](auto) {});
+    NT_TRY_COMPARE(readJsonl((state / "held-actions.jsonl").string()).size(), 14);
+    NT_COMPARE(nj::getString(fx.callAction(ordinary, "lib-read", {{"hold_transport", true}}), "action_error"),
+             "extension_busy");
+    const auto priorityPlay = resolve(ordinary, ResolvePurpose::Play, "foreground-at-capacity");
+    NT_VERIFY(*canceled);
+    NT_VERIFY(priorityPlay && priorityPlay->ok());
+    NT_COMPARE(nj::getString(readJsonl((state / "resolves.jsonl").string()).back(), "occurrence"),
+             "foreground-at-capacity");
 
-    auto pendingRelease = resolve(multi, ResolvePurpose::PrepareNext, u"cleanup-at-capacity"_s);
-    QVERIFY(pendingRelease && pendingRelease->ok());
-    const QDir multiState(fx.stateDir(multi));
+    auto pendingRelease = resolve(multi, ResolvePurpose::PrepareNext, "cleanup-at-capacity");
+    NT_VERIFY(pendingRelease && pendingRelease->ok());
+    const fs::path multiState(fx.stateDir(multi));
     for (int i = 0; i < 14; ++i)
-        fx.host->invokeAction(multi.toStdString(), "lib-read", muzaiten::native::Json{{"hold_transport", true}}, [](auto) {});
-    QTRY_COMPARE(readJsonl(multiState.filePath(u"held-actions.jsonl"_s)).size(), 14);
-    auto afterCleanup = resolve(multi, ResolvePurpose::Play, u"play-during-release"_s);
-    QVERIFY(afterCleanup && afterCleanup->ok());
-    QCOMPARE(readJsonl(multiState.filePath(u"lease_releases.jsonl"_s)).last().value(u"lease"_s).toString(),
-             QString::fromStdString(pendingRelease->value->lease.leaseId));
+        fx.host->invokeAction(multi, "lib-read", muzaiten::native::Json{{"hold_transport", true}}, [](auto) {});
+    NT_TRY_COMPARE(readJsonl((multiState / "held-actions.jsonl").string()).size(), 14);
+    auto afterCleanup = resolve(multi, ResolvePurpose::Play, "play-during-release");
+    NT_VERIFY(afterCleanup && afterCleanup->ok());
+    NT_COMPARE(nj::getString(readJsonl((multiState / "lease_releases.jsonl").string()).back(), "lease"),
+             pendingRelease->value->lease.leaseId);
 }
 
 void ExtensionLeasesReportingTest::rejectedTimelyMediaResponseReleasesAllocatedLease()
 {
-    const QString missingOccId = u"example.missingocc"_s;
-    const QString mismatchedOccId = u"example.mismatchedocc"_s;
-    const QString missingConnId = u"example.missingconn"_s;
-    const QString collideId = u"example.collide"_s;
+    const std::string missingOccId = "example.missingocc";
+    const std::string mismatchedOccId = "example.mismatchedocc";
+    const std::string missingConnId = "example.missingconn";
+    const std::string collideId = "example.collide";
 
     HostFixture fx;
-    QVERIFY(fx.dir.isValid());
-    QVERIFY(fx.addE1b(missingOccId, u"missing-occurrence"_s));
-    QVERIFY(fx.addE1b(mismatchedOccId, u"mismatched-occurrence"_s));
-    QVERIFY(fx.addE1b(missingConnId, u"missing-connection"_s));
-    QVERIFY(fx.addE1b(collideId));
-    QVERIFY(fx.start());
+    NT_VERIFY(fx.dir.isValid());
+    NT_VERIFY(fx.addE1b(missingOccId, "missing-occurrence"));
+    NT_VERIFY(fx.addE1b(mismatchedOccId, "mismatched-occurrence"));
+    NT_VERIFY(fx.addE1b(missingConnId, "missing-connection"));
+    NT_VERIFY(fx.addE1b(collideId));
+    NT_VERIFY(fx.start());
 
-    const QStringList grants{u"connections"_s, u"lease"_s};
-    QVERIFY(fx.enableAndConnect(missingOccId, grants));
-    QVERIFY(fx.enableAndConnect(mismatchedOccId, grants));
-    QVERIFY(fx.enableAndConnect(missingConnId, grants));
-    QVERIFY(fx.enableAndConnect(collideId, grants));
+    const std::vector<std::string> grants{"connections", "lease"};
+    NT_VERIFY(fx.enableAndConnect(missingOccId, grants));
+    NT_VERIFY(fx.enableAndConnect(mismatchedOccId, grants));
+    NT_VERIFY(fx.enableAndConnect(missingConnId, grants));
+    NT_VERIFY(fx.enableAndConnect(collideId, grants));
 
     auto *backend = new FakeBackend();
     PlayerCore player(backend);
     player.setMediaResolver(&fx.host->resolver());
     player.playbackSessionEvent.connect([host = fx.host.get()](const PlaybackSessionEvent &ev) { host->recordSessionEvent(ev); });
 
-    const auto verifyRejectedAndReleased = [&](const QString &extId, const QString &expectedError) {
+    const auto verifyRejectedAndReleased = [&](const std::string &extId, const std::string &expectedError) {
         const auto conn = fx.activeConnection(extId);
-        QVERIFY(conn.has_value());
+        NT_VERIFY(conn.has_value());
 
         // 1. Direct resolver call: rejected AND allocated lease released with
         //    the original request's occurrence and connection scope.
         auto directResult = std::make_shared<std::optional<Async::Result<PlayableSource>>>();
-        Track directTrack = makeExtTrack(extId, u"item-direct"_s);
+        Track directTrack = makeExtTrack(extId, "item-direct");
         directTrack.queueOccurrenceId = TypeId::mint("occurrence").format();
         fx.host->resolver().resolve(directTrack, ResolvePurpose::Play, QualityPolicy{},
             [directResult](Async::Result<PlayableSource> r) { *directResult = std::move(r); });
-        QVERIFY(QTest::qWaitFor([directResult] { return directResult->has_value(); }, 5000));
-        QVERIFY(!(*directResult)->ok());
-        QCOMPARE((*directResult)->error.code, expectedError);
+        NT_VERIFY(nt::waitFor([directResult] { return directResult->has_value(); }, 5000));
+        NT_VERIFY(!(*directResult)->ok());
+        NT_COMPARE((*directResult)->error.code, expectedError);
 
-        const QString releasesPath = QDir(fx.stateDir(extId)).filePath(u"lease_releases.jsonl"_s);
-        QVERIFY(QTest::qWaitFor([&] { return readJsonl(releasesPath).size() >= 1; }, 5000));
-        const auto directRelease = readJsonl(releasesPath).first();
-        QCOMPARE(directRelease.value(u"lease"_s).toString(), u"lease-1"_s);
-        QCOMPARE(directRelease.value(u"occurrence"_s).toString(), directTrack.queueOccurrenceId);
-        QCOMPARE(ExtensionConnectionRef::read(fromQObj(directRelease)), std::optional{conn->ref});
+        const std::string releasesPath = (fs::path(fx.stateDir(extId)) / ("lease_releases.jsonl")).string();
+        NT_VERIFY(nt::waitFor([&] { return readJsonl(releasesPath).size() >= 1; }, 5000));
+        const auto directRelease = readJsonl(releasesPath).front();
+        NT_COMPARE(nj::getString(directRelease, "lease"), "lease-1");
+        NT_COMPARE(nj::getString(directRelease, "occurrence"), directTrack.queueOccurrenceId);
+        NT_COMPARE(ExtensionConnectionRef::read((directRelease)), std::optional{conn->ref});
 
         // 2. End-to-end PlayerCore playback: playback is rejected and the
         //    allocated lease is still released in the helper.
-        muzaiten::test::NativeSignalSpy skipped(player.trackStartSkipped);
-        player.resetQueue({makeExtTrack(extId, u"item-play"_s, u"Rejected Track"_s)});
-        const QString playOccurrence = QString::fromStdString(player.queue().front().queueOccurrenceId);
-        QVERIFY(!playOccurrence.isEmpty());
+        nt::SignalSpy skipped(player.trackStartSkipped);
+        player.resetQueue({makeExtTrack(extId, "item-play", "Rejected Track")});
+        const std::string playOccurrence = player.queue().front().queueOccurrenceId;
+        NT_VERIFY(!playOccurrence.empty());
         player.playAt(0);
-        QVERIFY(QTest::qWaitFor([&] { return skipped.count() >= 1; }, 5000));
-        QCOMPARE(backend->state(), PlaybackBackend::State::Stopped);
-        QVERIFY(backend->playUrls.isEmpty());
-        QVERIFY(!player.activeSource().lease.valid());
+        NT_VERIFY(nt::waitFor([&] { return skipped.count() >= 1; }, 5000));
+        NT_COMPARE(backend->state(), PlaybackBackend::State::Stopped);
+        NT_VERIFY(backend->playUrls.empty());
+        NT_VERIFY(!player.activeSource().lease.valid());
 
-        QVERIFY(QTest::qWaitFor([&] { return readJsonl(releasesPath).size() >= 2; }, 5000));
+        NT_VERIFY(nt::waitFor([&] { return readJsonl(releasesPath).size() >= 2; }, 5000));
         const auto playRelease = readJsonl(releasesPath).at(1);
-        QCOMPARE(playRelease.value(u"lease"_s).toString(), u"lease-2"_s);
-        QCOMPARE(playRelease.value(u"occurrence"_s).toString(), playOccurrence);
-        QCOMPARE(ExtensionConnectionRef::read(fromQObj(playRelease)), std::optional{conn->ref});
+        NT_COMPARE(nj::getString(playRelease, "lease"), "lease-2");
+        NT_COMPARE(nj::getString(playRelease, "occurrence"), playOccurrence);
+        NT_COMPARE(ExtensionConnectionRef::read((playRelease)), std::optional{conn->ref});
     };
 
-    verifyRejectedAndReleased(missingOccId, u"invalid_media_handle"_s);
-    verifyRejectedAndReleased(mismatchedOccId, u"invalid_media_handle"_s);
-    verifyRejectedAndReleased(missingConnId, u"stale_connection"_s);
+    verifyRejectedAndReleased(missingOccId, "invalid_media_handle");
+    verifyRejectedAndReleased(mismatchedOccId, "invalid_media_handle");
+    verifyRejectedAndReleased(missingConnId, "stale_connection");
 
     // 3. Live-token collision guard: a malformed reply for occurrence B that
     //    repeats a lease token held by live occurrence A (including missing
     //    connection scope, missing occurrence, or mismatched occurrence) must
     //    never release A's allocation in the helper or host lease table, and a
     //    wrong-connection-generation releaseLease call must also leave A live.
-    Track trackA = makeExtTrack(collideId, u"item-live-a"_s);
+    Track trackA = makeExtTrack(collideId, "item-live-a");
     trackA.queueOccurrenceId = TypeId::mint("occurrence").format();
     auto resA = std::make_shared<std::optional<Async::Result<PlayableSource>>>();
     fx.host->resolver().resolve(trackA, ResolvePurpose::Play, QualityPolicy{},
         [resA](Async::Result<PlayableSource> r) { *resA = std::move(r); });
-    QVERIFY(QTest::qWaitFor([resA] { return resA->has_value(); }, 5000));
-    QVERIFY((*resA)->ok());
+    NT_VERIFY(nt::waitFor([resA] { return resA->has_value(); }, 5000));
+    NT_VERIFY((*resA)->ok());
     const PlayableSource sourceA = *(*resA)->value;
-    QCOMPARE(sourceA.lease.leaseId, std::string("lease-1"));
-    QVERIFY(fx.host->resolver().sourceIsCurrent(sourceA));
+    NT_COMPARE(sourceA.lease.leaseId, std::string("lease-1"));
+    NT_VERIFY(fx.host->resolver().sourceIsCurrent(sourceA));
 
-    const auto expectRejectedCollision = [&](const QString &item, const QString &expectedCode) {
+    const auto expectRejectedCollision = [&](const std::string &item, const std::string &expectedCode) {
         Track trackB = makeExtTrack(collideId, item);
         trackB.queueOccurrenceId = TypeId::mint("occurrence").format();
         auto resB = std::make_shared<std::optional<Async::Result<PlayableSource>>>();
         fx.host->resolver().resolve(trackB, ResolvePurpose::Play, QualityPolicy{},
             [resB](Async::Result<PlayableSource> r) { *resB = std::move(r); });
-        QVERIFY(QTest::qWaitFor([resB] { return resB->has_value(); }, 5000));
-        QVERIFY(!(*resB)->ok());
-        QCOMPARE((*resB)->error.code, expectedCode);
+        NT_VERIFY(nt::waitFor([resB] { return resB->has_value(); }, 5000));
+        NT_VERIFY(!(*resB)->ok());
+        NT_COMPARE((*resB)->error.code, expectedCode);
     };
-    expectRejectedCollision(u"collide-missing-connection"_s, u"stale_connection"_s);
-    expectRejectedCollision(u"collide-missing-occurrence"_s, u"invalid_media_handle"_s);
-    expectRejectedCollision(u"collide-mismatched-occurrence"_s, u"invalid_media_handle"_s);
+    expectRejectedCollision("collide-missing-connection", "stale_connection");
+    expectRejectedCollision("collide-missing-occurrence", "invalid_media_handle");
+    expectRejectedCollision("collide-mismatched-occurrence", "invalid_media_handle");
 
     // Wrong connection generation on releaseLease must NOT erase A's live lease.
     MediaLease wrongGenLease = sourceA.lease;
     wrongGenLease.connectionGeneration += 1;
     fx.host->resolver().releaseLease(wrongGenLease);
-    QTest::qWait(100);
+    NT_WAIT(100);
 
-    const QString collideReleasesPath = QDir(fx.stateDir(collideId)).filePath(u"lease_releases.jsonl"_s);
-    QVERIFY(readJsonl(collideReleasesPath).isEmpty());
-    QVERIFY(fx.host->resolver().sourceIsCurrent(sourceA));
+    const std::string collideReleasesPath = (fs::path(fx.stateDir(collideId)) / ("lease_releases.jsonl")).string();
+    NT_VERIFY(readJsonl(collideReleasesPath).empty());
+    NT_VERIFY(fx.host->resolver().sourceIsCurrent(sourceA));
 
     // Verify helper still treats occurrence A's lease-1 as live via lease.check.
     auto checkRes = std::make_shared<std::optional<Async::Result<LeaseCheckResult>>>();
     fx.host->resolver().checkLease(sourceA.lease,
         [checkRes](Async::Result<LeaseCheckResult> r) { *checkRes = std::move(r); });
-    QVERIFY(QTest::qWaitFor([checkRes] { return checkRes->has_value(); }, 5000));
-    QVERIFY((*checkRes)->ok());
+    NT_VERIFY(nt::waitFor([checkRes] { return checkRes->has_value(); }, 5000));
+    NT_VERIFY((*checkRes)->ok());
 
     // Finally release occurrence A's genuine lease and verify clean release.
     fx.host->resolver().releaseLease(sourceA.lease);
-    QVERIFY(QTest::qWaitFor([&] { return readJsonl(collideReleasesPath).size() >= 1; }, 5000));
-    QCOMPARE(readJsonl(collideReleasesPath).first().value(u"lease"_s).toString(), u"lease-1"_s);
-    QCOMPARE(readJsonl(collideReleasesPath).first().value(u"occurrence"_s).toString(), trackA.queueOccurrenceId);
+    NT_VERIFY(nt::waitFor([&] { return readJsonl(collideReleasesPath).size() >= 1; }, 5000));
+    NT_COMPARE(nj::getString(readJsonl(collideReleasesPath).front(), "lease"), "lease-1");
+    NT_COMPARE(nj::getString(readJsonl(collideReleasesPath).front(), "occurrence"), trackA.queueOccurrenceId);
 }
 
 void ExtensionLeasesReportingTest::leaseLifecycleReleaseInvalidateRevalidateAndLiveness()
 {
-    const QString id = u"example.leases"_s;
-    const QString expiringId = u"example.expiring"_s;
+    const std::string id = "example.leases";
+    const std::string expiringId = "example.expiring";
 
     HostFixture fx;
     fx.timing.maintenanceMs = 50;
     fx.timing.idleMs = 200;
-    QVERIFY(fx.dir.isValid());
-    QVERIFY(fx.addE1b(id));
-    QVERIFY(fx.addE1b(expiringId, u"expire-check"_s));
-    QVERIFY(fx.start());
-    const QStringList grants{u"connections"_s, u"lease"_s};
-    QVERIFY(fx.enableAndConnect(id, grants));
-    QVERIFY(fx.enableAndConnect(expiringId, grants));
+    NT_VERIFY(fx.dir.isValid());
+    NT_VERIFY(fx.addE1b(id));
+    NT_VERIFY(fx.addE1b(expiringId, "expire-check"));
+    NT_VERIFY(fx.start());
+    const std::vector<std::string> grants{"connections", "lease"};
+    NT_VERIFY(fx.enableAndConnect(id, grants));
+    NT_VERIFY(fx.enableAndConnect(expiringId, grants));
 
     auto *backend = new FakeBackend();
     PlayerCore player(backend);
-    qint64 fakeClock = QDateTime::currentMSecsSinceEpoch();
+    std::int64_t fakeClock = currentEpochMs();
     player.setClock([&] { return fakeClock; });
     player.setLongPauseThresholdMs(5000);
     player.setMediaResolver(&fx.host->resolver());
@@ -1235,73 +1406,73 @@ void ExtensionLeasesReportingTest::leaseLifecycleReleaseInvalidateRevalidateAndL
 
     // 1. Play track 1 with track 2 queued: active + prepared leases held; active lease prevents idle stop.
     player.resetQueue({
-        makeExtTrack(id, u"item-1"_s, u"One"_s),
-        makeExtTrack(id, u"item-2"_s, u"Two"_s),
+        makeExtTrack(id, "item-1", "One"),
+        makeExtTrack(id, "item-2", "Two"),
     });
     player.playAt(0);
-    QVERIFY(QTest::qWaitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
+    NT_VERIFY(nt::waitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
     backend->triggerFirstAudio();
-    QVERIFY(QTest::qWaitFor([&] {
+    NT_VERIFY(nt::waitFor([&] {
         return backend->state() == PlaybackBackend::State::Playing
-            && readJsonl(QDir(fx.stateDir(id)).filePath(u"resolves.jsonl"_s)).size() >= 2;
+            && readJsonl((fs::path(fx.stateDir(id)) / ("resolves.jsonl")).string()).size() >= 2;
     }, 5000));
-    const QString firstLease = QString::fromStdString(player.activeSource().lease.leaseId);
-    const QString firstOcc = QString::fromStdString(player.currentOccurrenceId());
+    const std::string firstLease = player.activeSource().lease.leaseId;
+    const std::string firstOcc = player.currentOccurrenceId();
 
     // Wait longer than idleMs (200ms) -> active lease MUST keep helper Ready (liveness).
-    QTest::qWait(350);
-    QCOMPARE(fx.status(id)->state, ExtensionStatus::State::Ready);
+    NT_WAIT(350);
+    NT_COMPARE(fx.stateOf(id), std::optional{ExtensionStatus::State::Ready});
 
     // 2. Unrelated queue edit (append row 3, remove row 3) preserves current play & active lease.
-    player.appendTracks({makeExtTrack(id, u"item-3"_s, u"Three"_s)});
+    player.appendTracks({makeExtTrack(id, "item-3", "Three")});
     player.removeRows({2});
-    QCOMPARE(player.currentOccurrenceId(), firstOcc);
-    QVERIFY(player.activeSource().lease.valid());
-    QCOMPARE(player.activeSource().lease.leaseId, firstLease);
-    QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
+    NT_COMPARE(player.currentOccurrenceId(), firstOcc);
+    NT_VERIFY(player.activeSource().lease.valid());
+    NT_COMPARE(player.activeSource().lease.leaseId, firstLease);
+    NT_COMPARE(backend->state(), PlaybackBackend::State::Playing);
 
     // 3. Long pause revalidation: pause, advance fake clock past threshold, resume -> lease.check runs!
     backend->advancePosition(15000);
     player.togglePlayPause();
-    QCOMPARE(backend->state(), PlaybackBackend::State::Paused);
+    NT_COMPARE(backend->state(), PlaybackBackend::State::Paused);
     fakeClock += 10000;
-    const qsizetype checksBefore = readJsonl(QDir(fx.stateDir(id)).filePath(u"lease_checks.jsonl"_s)).size();
+    const std::size_t checksBefore = readJsonl((fs::path(fx.stateDir(id)) / ("lease_checks.jsonl")).string()).size();
     player.play();
-    QVERIFY(QTest::qWaitFor([&] {
+    NT_VERIFY(nt::waitFor([&] {
         return backend->state() == PlaybackBackend::State::Playing
-            && readJsonl(QDir(fx.stateDir(id)).filePath(u"lease_checks.jsonl"_s)).size() > checksBefore;
+            && readJsonl((fs::path(fx.stateDir(id)) / ("lease_checks.jsonl")).string()).size() > checksBefore;
     }, 5000));
 
     // 4. Skip releases previous lease; stop releases active + prepared leases.
     player.next();
-    QVERIFY(QTest::qWaitFor([&] {
-        for (const auto &rel : readJsonl(QDir(fx.stateDir(id)).filePath(u"lease_releases.jsonl"_s)))
-            if (rel.value(u"lease"_s).toString() == firstLease) return true;
+    NT_VERIFY(nt::waitFor([&] {
+        for (const auto &rel : readJsonl((fs::path(fx.stateDir(id)) / ("lease_releases.jsonl")).string()))
+            if (nj::getString(rel, "lease") == firstLease) return true;
         return false;
     }, 5000));
 
     // 5. Extension-originated lease.invalidated triggers revalidation on active lease.
-    QVERIFY(QTest::qWaitFor([&] { return player.activeSource().lease.valid(); }, 5000));
-    const QString secondLease = QString::fromStdString(player.activeSource().lease.leaseId);
-    const auto invRes = fx.callAction(id, u"invalidate-lease"_s, {{u"lease"_s, secondLease}, {u"reason"_s, u"revoked"_s}});
-    Q_UNUSED(invRes);
-    QVERIFY(QTest::qWaitFor([&] {
-        return player.activeSource().lease.valid() && player.activeSource().lease.leaseId != secondLease.toStdString();
+    NT_VERIFY(nt::waitFor([&] { return player.activeSource().lease.valid(); }, 5000));
+    const std::string secondLease = player.activeSource().lease.leaseId;
+    const auto invRes = fx.callAction(id, "invalidate-lease", {{"lease", secondLease}, {"reason", "revoked"}});
+    (void)(invRes);
+    NT_VERIFY(nt::waitFor([&] {
+        return player.activeSource().lease.valid() && player.activeSource().lease.leaseId != secondLease;
     }, 5000));
 
     // 5b. Quality policy change invalidates active & prepared leases and resolves under new policy.
     {
-        const QString beforeQualityLease = QString::fromStdString(player.activeSource().lease.leaseId);
+        const std::string beforeQualityLease = player.activeSource().lease.leaseId;
         QualityPolicy changedPolicy;
         changedPolicy.mode = QualityPolicy::Mode::BestAvailable;
         changedPolicy.requested = {.codec = "flac", .bitDepth = 16, .sampleRateHz = 44100, .channels = 2};
         player.setQualityPolicy(changedPolicy);
-        QVERIFY(QTest::qWaitFor([&] {
+        NT_VERIFY(nt::waitFor([&] {
             return player.activeSource().lease.valid() && player.activeSource().lease.leaseId != beforeQualityLease;
         }, 5000));
-        QVERIFY(QTest::qWaitFor([&] {
-            for (const auto &rel : readJsonl(QDir(fx.stateDir(id)).filePath(u"lease_releases.jsonl"_s)))
-                if (rel.value(u"lease"_s).toString() == beforeQualityLease) return true;
+        NT_VERIFY(nt::waitFor([&] {
+            for (const auto &rel : readJsonl((fs::path(fx.stateDir(id)) / ("lease_releases.jsonl")).string()))
+                if (nj::getString(rel, "lease") == beforeQualityLease) return true;
             return false;
         }, 5000));
     }
@@ -1319,83 +1490,84 @@ void ExtensionLeasesReportingTest::leaseLifecycleReleaseInvalidateRevalidateAndL
                 const Async::RequestId id = ++nextId;
                 if (purpose == ResolvePurpose::Play && track.path.ends_with("/slow-a")) {
                     staleDone = std::move(done);
-                    staleOcc = QString::fromStdString(track.queueOccurrenceId);
+                    staleOcc = track.queueOccurrenceId;
                     return id;
                 }
                 PlayableSource src;
                 src.url = "file:///tmp/fast-b.wav";
-                src.expiresAtMs = QDateTime::currentMSecsSinceEpoch() + 3600000;
+                src.expiresAtMs = currentEpochMs() + 3600000;
                 src.lease = {"example.guard", "lease-fast-" + std::to_string(id), track.queueOccurrenceId, "c1", 1, 1, src.expiresAtMs};
                 done({id, 0, Async::Status::Ok, std::move(src), {}});
                 return id;
             }
             void cancel(Async::RequestId) override {}
-            void releaseLease(const MediaLease &lease) override { released.append(QString::fromStdString(lease.leaseId)); }
+            void releaseLease(const MediaLease &lease) override { released.push_back(lease.leaseId); }
             Async::RequestId nextId = 0;
             Done staleDone;
-            QString staleOcc;
-            QStringList released;
+            std::string staleOcc;
+            std::vector<std::string> released;
         };
         auto *guardBackend = new FakeBackend();
         PlayerCore guardPlayer(guardBackend);
         StaleGuardResolver guardResolver;
         guardPlayer.setMediaResolver(&guardResolver);
         guardPlayer.resetQueue({
-            makeExtTrack(u"example.guard"_s, u"slow-a"_s, u"Slow A"_s),
-            makeExtTrack(u"example.guard"_s, u"fast-b"_s, u"Fast B"_s),
+            makeExtTrack("example.guard", "slow-a", "Slow A"),
+            makeExtTrack("example.guard", "fast-b", "Fast B"),
         });
         guardPlayer.playAt(0);
-        QVERIFY(static_cast<bool>(guardResolver.staleDone));
+        NT_VERIFY(static_cast<bool>(guardResolver.staleDone));
         guardPlayer.playAt(1);
-        QCOMPARE(guardPlayer.queueIndex(), 1);
-        QCOMPARE(guardBackend->m_current, u"file:///tmp/fast-b.wav"_s);
+        NT_COMPARE(guardPlayer.queueIndex(), 1);
+        NT_COMPARE(guardBackend->m_current, "file:///tmp/fast-b.wav");
         // Now deliver the stale resolve for occurrence A: MUST NOT hijack occurrence B and MUST release its lease!
         PlayableSource staleSrc;
         staleSrc.url = "file:///tmp/stale-a.wav";
-        staleSrc.expiresAtMs = QDateTime::currentMSecsSinceEpoch() + 3600000;
-        staleSrc.lease = {"example.guard", "lease-stale-a", guardResolver.staleOcc.toStdString(), "c1", 1, 1, staleSrc.expiresAtMs};
+        staleSrc.expiresAtMs = currentEpochMs() + 3600000;
+        staleSrc.lease = {"example.guard", "lease-stale-a", guardResolver.staleOcc, "c1", 1, 1, staleSrc.expiresAtMs};
         guardResolver.staleDone({1, 0, Async::Status::Ok, std::move(staleSrc), {}});
-        QCOMPARE(guardPlayer.queueIndex(), 1);
-        QCOMPARE(guardBackend->m_current, u"file:///tmp/fast-b.wav"_s);
-        QVERIFY(guardResolver.released.contains(u"lease-stale-a"_s));
+        NT_COMPARE(guardPlayer.queueIndex(), 1);
+        NT_COMPARE(guardBackend->m_current, "file:///tmp/fast-b.wav");
+        NT_VERIFY(vecContains(guardResolver.released, "lease-stale-a"));
         guardPlayer.setMediaResolver(nullptr);
     }
 
     const auto retired = fx.activeConnection(id)->ref;
-    fx.callAction(id, u"switch-account"_s, {{u"account"_s, u"acct-replacement"_s}});
-    QTRY_COMPARE(backend->state(), PlaybackBackend::State::Stopped);
-    QTRY_VERIFY(!fx.outboxEvents(id, true).isEmpty());
+    fx.callAction(id, "switch-account", {{"account", "acct-replacement"}});
+    NT_TRY_COMPARE(backend->state(), PlaybackBackend::State::Stopped);
+    NT_TRY_VERIFY(!fx.outboxEvents(id, true).empty());
     for (const auto &event : fx.outboxEvents(id, true))
-        QCOMPARE(event.value(u"connection"_s).toString(), retired.id);
+        NT_COMPARE(nj::getString(event, "connection"), retired.id);
 
     // 7. Prepared lease expiry at gapless boundary: lease.check fails -> re-resolves with purpose="revalidate"!
     player.resetQueue({
-        makeExtTrack(expiringId, u"item-a"_s, u"A"_s),
-        makeExtTrack(expiringId, u"item-b"_s, u"B"_s),
+        makeExtTrack(expiringId, "item-a", "A"),
+        makeExtTrack(expiringId, "item-b", "B"),
     });
     player.playAt(0);
-    QVERIFY(QTest::qWaitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
+    NT_VERIFY(nt::waitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
     backend->triggerFirstAudio();
-    QVERIFY(QTest::qWaitFor([&] {
+    NT_VERIFY(nt::waitFor([&] {
         return backend->state() == PlaybackBackend::State::Playing
-            && readJsonl(QDir(fx.stateDir(expiringId)).filePath(u"resolves.jsonl"_s)).size() >= 2;
+            && player.preparedSource().lease.valid()
+            && readJsonl((fs::path(fx.stateDir(expiringId)) / ("resolves.jsonl")).string()).size() >= 2;
     }, 5000));
-    QVERIFY(backend->m_prepared.isEmpty());
+    NT_VERIFY(backend->m_prepared.empty());
     backend->triggerAboutToNeedNext();
-    QVERIFY(QTest::qWaitFor([&] {
-        return !readJsonl(QDir(fx.stateDir(expiringId)).filePath(u"lease_checks.jsonl"_s)).isEmpty();
+    NT_VERIFY(nt::waitFor([&] {
+        return !readJsonl((fs::path(fx.stateDir(expiringId)) / ("lease_checks.jsonl")).string()).empty();
     }, 2000));
     backend->triggerNaturalEnd();
-    QVERIFY(QTest::qWaitFor([&] {
-        for (const auto &r : readJsonl(QDir(fx.stateDir(expiringId)).filePath(u"resolves.jsonl"_s)))
-            if (r.value(u"purpose"_s).toString() == u"revalidate"_s && r.value(u"item"_s).toString() == u"item-b"_s)
+    NT_VERIFY(nt::waitFor([&] {
+        for (const auto &r : readJsonl((fs::path(fx.stateDir(expiringId)) / ("resolves.jsonl")).string()))
+            if (nj::getString(r, "purpose") == "revalidate" && nj::getString(r, "item") == "item-b")
                 return true;
         return false;
     }, 5000));
 
     // A helper with released leases and acknowledged reports can idle out.
     player.stop();
-    QVERIFY(QTest::qWaitFor([&] {
+    NT_VERIFY(nt::waitFor([&] {
         const auto st = fx.status(expiringId);
         return st && st->outboxBacklog == 0 && st->state == ExtensionStatus::State::Stopped;
     }, 5000));
@@ -1403,188 +1575,191 @@ void ExtensionLeasesReportingTest::leaseLifecycleReleaseInvalidateRevalidateAndL
 
 void ExtensionLeasesReportingTest::acknowledgementsAndPlaybackFollowTheRecordedAccount()
 {
-    const auto id = u"example.accounts"_s;
+    const std::string id = "example.accounts";
     HostFixture fx;
-    QVERIFY(fx.addE1b(id, u"ack-second-account"_s));
-    QVERIFY(fx.start());
-    QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"lease"_s}));
+    NT_VERIFY(fx.addE1b(id, "ack-second-account"));
+    NT_VERIFY(fx.start());
+    NT_VERIFY(fx.enableAndConnect(id, {"connections", "lease"}));
     const auto first = fx.activeConnection(id)->ref;
-    const auto eventsPath = QDir(fx.stateDir(id)).filePath(u"events.jsonl"_s);
-    const auto resolvePath = QDir(fx.stateDir(id)).filePath(u"resolves.jsonl"_s);
-    const auto record = [&](const ExtensionConnectionRef &account, const QString &item) {
+    const auto eventsPath = (fs::path(fx.stateDir(id)) / ("events.jsonl")).string();
+    const auto resolvePath = (fs::path(fx.stateDir(id)) / ("resolves.jsonl")).string();
+    const auto record = [&](const ExtensionConnectionRef &account, const std::string &item) {
         PlaybackSessionEvent event;
-        event.sessionId = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+        event.sessionId = nt::randomUuid();
         event.eventSeq = 1;
         event.kind = PlaybackSessionEvent::Kind::Ended;
         event.endReason = PlaybackSessionEvent::EndReason::Stopped;
         event.trackPath = makeExtTrack(id, item).path;
         event.connectionId = account.id;
         event.connectionGeneration = account.generation;
-        event.atMs = QDateTime::currentMSecsSinceEpoch();
+        event.atMs = currentEpochMs();
         fx.host->recordSessionEvent(event);
     };
-    record(first, u"for-first"_s);
-    QTRY_COMPARE(readJsonl(eventsPath).size(), 1);
-    QCOMPARE(fx.outboxEvents(id, true).size(), 1);
-    fx.callAction(id, u"switch-account"_s, {{u"account"_s, u"second"_s}});
-    QTRY_VERIFY(fx.activeConnection(id) && fx.activeConnection(id)->ref.id != first.id);
+    record(first, "for-first");
+    NT_TRY_COMPARE(readJsonl(eventsPath).size(), 1);
+    NT_COMPARE(fx.outboxEvents(id, true).size(), 1);
+    fx.callAction(id, "switch-account", {{"account", "second"}});
+    NT_TRY_VERIFY(fx.activeConnection(id) && fx.activeConnection(id)->ref.id != first.id);
     const auto second = fx.activeConnection(id)->ref;
-    record(first, u"still-for-first"_s);
-    record(second, u"for-second"_s);
-    QTRY_COMPARE(readJsonl(eventsPath).size(), 2);
-    QCOMPARE(readJsonl(eventsPath).last().value(u"data"_s).toObject().value(u"item"_s).toString(), u"for-second"_s);
-    QTRY_COMPARE(fx.outboxEvents(id, true).size(), 2);
+    record(first, "still-for-first");
+    record(second, "for-second");
+    NT_TRY_COMPARE(readJsonl(eventsPath).size(), 2);
+    NT_COMPARE(nj::getString(nj::getObjectOrEmpty(readJsonl(eventsPath).back(), "data"), "item"), "for-second");
+    NT_TRY_COMPARE(fx.outboxEvents(id, true).size(), 2);
     for (const auto &event : fx.outboxEvents(id, true))
-        QCOMPARE(event.value(u"connection"_s).toString(), QString::fromStdString(first.id));
+        NT_COMPARE(nj::getString(event, "connection"), first.id);
 
     auto *backend = new FakeBackend();
     PlayerCore player(backend);
     player.setMediaResolver(&fx.host->resolver());
     player.playbackSessionEvent.connect([host = fx.host.get()](const PlaybackSessionEvent &ev) { host->recordSessionEvent(ev); });
-    auto track = makeExtTrack(id, u"retained-first"_s);
+    auto track = makeExtTrack(id, "retained-first");
     track.extensionConnectionId = first.id;
-    muzaiten::test::NativeSignalSpy blocked(player.trackStartBlocked);
-    muzaiten::test::NativeSignalSpy skipped(player.trackStartSkipped);
-    muzaiten::test::NativeSignalSpy attempts(player.playbackSessionEvent);
+    nt::SignalSpy blocked(player.trackStartBlocked);
+    nt::SignalSpy skipped(player.trackStartSkipped);
+    nt::SignalSpy attempts(player.playbackSessionEvent);
     player.resetQueue({track}, 0, 1);
     player.playAt(0);
-    QCOMPARE(blocked.size(), 1);
-    QVERIFY(skipped.isEmpty());
-    QVERIFY(attempts.isEmpty());
-    QCOMPARE(player.queueIndex(), 0);
-    QCOMPARE(player.playNextInsertIndex(), 1);
-    QVERIFY(backend->playUrls.isEmpty());
-    QVERIFY(readJsonl(resolvePath).isEmpty());
-    QCOMPARE(fx.outboxEvents(id).size(), 3);
+    NT_COMPARE(blocked.size(), 1);
+    NT_VERIFY(skipped.empty());
+    NT_VERIFY(attempts.empty());
+    NT_COMPARE(player.queueIndex(), 0);
+    NT_COMPARE(player.playNextInsertIndex(), 1);
+    NT_VERIFY(backend->playUrls.empty());
+    NT_VERIFY(readJsonl(resolvePath).empty());
+    NT_COMPARE(fx.outboxEvents(id).size(), 3);
 
     track.extensionConnectionId = second.id;
     player.resetQueue({track});
     player.playAt(0);
-    QTRY_COMPARE(backend->state(), PlaybackBackend::State::Playing);
-    QCOMPARE(readJsonl(resolvePath).last().value(u"connection"_s).toString(), QString::fromStdString(second.id));
-    QCOMPARE(player.activeSource().connectionId, second.id);
+    NT_TRY_COMPARE(backend->state(), PlaybackBackend::State::Playing);
+    NT_COMPARE(nj::getString(readJsonl(resolvePath).back(), "connection"), second.id);
+    NT_COMPARE(player.activeSource().connectionId, second.id);
 
-    const auto lazyId = u"example.lazy-account"_s;
+    const std::string lazyId = "example.lazy-account";
     HostFixture lazy;
     lazy.timing.maintenanceMs = 50;
     lazy.timing.idleMs = 300;
-    QVERIFY(lazy.addE1b(lazyId, {}, {u"actions"_s, u"media.resolve"_s}));
-    QVERIFY(lazy.start());
-    QVERIFY(lazy.enableAndConnect(lazyId, {u"connections"_s, u"lease"_s}));
+    NT_VERIFY(lazy.addE1b(lazyId, {}, {"actions", "media.resolve"}));
+    NT_VERIFY(lazy.start());
+    NT_VERIFY(lazy.enableAndConnect(lazyId, {"connections", "lease"}));
     const auto stored = lazy.activeConnection(lazyId)->ref;
-    QTRY_COMPARE(lazy.status(lazyId)->state, ExtensionStatus::State::Stopped);
+    NT_TRY_COMPARE(lazy.stateOf(lazyId), std::optional{ExtensionStatus::State::Stopped});
     auto *lazyBackend = new FakeBackend;
     PlayerCore lazyPlayer(lazyBackend);
     lazyPlayer.setMediaResolver(&lazy.host->resolver());
-    muzaiten::test::NativeSignalSpy lazySkipped(lazyPlayer.trackStartSkipped);
-    muzaiten::test::NativeSignalSpy lazyBlocked(lazyPlayer.trackStartBlocked);
-    auto retained = makeExtTrack(lazyId, u"lazy-occurrence"_s);
+    nt::SignalSpy lazySkipped(lazyPlayer.trackStartSkipped);
+    nt::SignalSpy lazyBlocked(lazyPlayer.trackStartBlocked);
+    auto retained = makeExtTrack(lazyId, "lazy-occurrence");
     retained.extensionConnectionId = stored.id;
     lazyPlayer.resetQueue({retained});
     lazyPlayer.playAt(0);
-    QTRY_COMPARE(lazyBackend->state(), PlaybackBackend::State::Playing);
-    QCOMPARE(lazyPlayer.activeSource().connectionId, stored.id);
-    QVERIFY(lazyPlayer.activeSource().connectionGeneration > stored.generation);
+    NT_TRY_COMPARE(lazyBackend->state(), PlaybackBackend::State::Playing);
+    NT_COMPARE(lazyPlayer.activeSource().connectionId, stored.id);
+    NT_VERIFY(lazyPlayer.activeSource().connectionGeneration > stored.generation);
 
-    QVERIFY(muzaiten::jsonqt::boolField(
-        lazy.host->handleIpc("extensions-connect", muzaiten::native::Json{{"id", lazyId.toStdString()}}), "ok"));
-    lazy.callAction(lazyId, u"switch-account"_s, {{u"account"_s, u"replacement"_s}});
-    QTRY_VERIFY(lazy.activeConnection(lazyId) && lazy.activeConnection(lazyId)->ref.id != stored.id);
+    NT_VERIFY(nj::getBool(
+        lazy.host->handleIpc("extensions-connect", muzaiten::native::Json{{"id", lazyId}}), "ok"));
+    lazy.callAction(lazyId, "switch-account", {{"account", "replacement"}});
+    NT_TRY_VERIFY(lazy.activeConnection(lazyId) && lazy.activeConnection(lazyId)->ref.id != stored.id);
     const auto replacement = lazy.activeConnection(lazyId)->ref;
-    QTRY_COMPARE(lazy.status(lazyId)->state, ExtensionStatus::State::Stopped);
+    NT_TRY_COMPARE(lazy.stateOf(lazyId), std::optional{ExtensionStatus::State::Stopped});
     retained.extensionConnectionId = replacement.id;
     lazyPlayer.resetQueue({retained});
     lazyPlayer.playAt(0);
-    QTRY_COMPARE(lazyBlocked.size(), 1);
-    QVERIFY(lazySkipped.isEmpty());
-    QCOMPARE(lazyBackend->playUrls.size(), 1);
-    QCOMPARE(readJsonl(QDir(lazy.stateDir(lazyId)).filePath(u"resolves.jsonl"_s)).size(), 1);
+    NT_TRY_COMPARE(lazyBlocked.size(), 1);
+    NT_VERIFY(lazySkipped.empty());
+    NT_COMPARE(lazyBackend->playUrls.size(), 1);
+    NT_COMPARE(readJsonl((fs::path(lazy.stateDir(lazyId)) / ("resolves.jsonl")).string()).size(), 1);
 
 }
 
 void ExtensionLeasesReportingTest::qualityChangeCancelsWireResolveAndFencesPausedSource()
 {
-    const auto id = u"example.policy"_s;
+    const std::string id = "example.policy";
     HostFixture fx;
-    QVERIFY(fx.addE1b(id, u"hold-first-resolve"_s));
-    QVERIFY(fx.start());
-    QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"lease"_s}));
-    const QDir fixture(fx.stateDir(id));
-    const auto resolves = fixture.filePath(u"resolves.jsonl"_s);
-    const auto releases = fixture.filePath(u"lease_releases.jsonl"_s);
+    NT_VERIFY(fx.addE1b(id, "hold-first-resolve"));
+    NT_VERIFY(fx.start());
+    NT_VERIFY(fx.enableAndConnect(id, {"connections", "lease"}));
+    const fs::path fixture(fx.stateDir(id));
+    const auto resolves = (fixture / "resolves.jsonl").string();
+    const auto releases = (fixture / "lease_releases.jsonl").string();
     auto *backend = new FakeBackend();
     PlayerCore player(backend);
     player.setMediaResolver(&fx.host->resolver());
-    player.resetQueue({makeExtTrack(id, u"track-hires"_s)});
+    player.resetQueue({makeExtTrack(id, "track-hires")});
 
     player.playAt(0);
-    QTRY_COMPARE(readJsonl(resolves).size(), 1);
+    NT_TRY_COMPARE(readJsonl(resolves).size(), 1);
     QualityPolicy cd{QualityPolicy::Mode::Strict, {.codec = "flac", .bitDepth = 16}};
     player.setQualityPolicy(cd);
-    QVERIFY(touchFile(fixture.filePath(u"complete-resolve"_s)));
-    QTRY_COMPARE(backend->state(), PlaybackBackend::State::Playing);
-    QCOMPARE(backend->playUrls.size(), 1);
-    QCOMPARE(player.activeSource().actualRendition.bitDepth, 16);
-    QTRY_VERIFY(std::ranges::any_of(readJsonl(releases), [](const auto &row) {
-        return row.value(u"lease"_s).toString() == u"lease-1"_s;
+    NT_VERIFY(touchFile((fixture / "complete-resolve").string()));
+    NT_TRY_COMPARE(backend->state(), PlaybackBackend::State::Playing);
+    NT_COMPARE(backend->playUrls.size(), 1);
+    NT_COMPARE(player.activeSource().actualRendition.bitDepth, 16);
+    NT_TRY_VERIFY(std::ranges::any_of(readJsonl(releases), [](const auto &row) {
+        return nj::getString(row, "lease") == "lease-1";
     }));
 
     player.togglePlayPause();
-    QCOMPARE(backend->state(), PlaybackBackend::State::Paused);
-    const QString session = QString::fromStdString(player.currentPlaybackSessionId());
+    NT_COMPARE(backend->state(), PlaybackBackend::State::Paused);
+    const std::string session = player.currentPlaybackSessionId();
     player.setQualityPolicy({QualityPolicy::Mode::Strict, {.codec = "flac", .bitDepth = 24}});
     player.play();
-    QCOMPARE(backend->state(), PlaybackBackend::State::Paused);
-    QTRY_COMPARE(backend->state(), PlaybackBackend::State::Playing);
-    QCOMPARE(backend->playUrls.size(), 2);
-    QCOMPARE(player.activeSource().actualRendition.bitDepth, 24);
-    QCOMPARE(player.currentPlaybackSessionId(), session);
+    NT_COMPARE(backend->state(), PlaybackBackend::State::Paused);
+    NT_TRY_COMPARE(backend->state(), PlaybackBackend::State::Playing);
+    NT_COMPARE(backend->playUrls.size(), 2);
+    NT_COMPARE(player.activeSource().actualRendition.bitDepth, 24);
+    NT_COMPARE(player.currentPlaybackSessionId(), session);
 }
 
 void ExtensionLeasesReportingTest::nativeDelayedServiceSource_data()
 {
-    QTest::addColumn<bool>("outputAvailable");
-    QTest::addColumn<bool>("changeQuality");
-    QTest::addColumn<bool>("sharedEndpointLoss");
-    QTest::addColumn<bool>("expiresWhileHeld");
-    QTest::addColumn<bool>("grantLease");
-    QTest::newRow("revoke-held") << false << false << false << false << true;
-    QTest::newRow("supersede-held") << false << true << false << false << true;
-    QTest::newRow("supersede-preroll") << true << true << false << false << true;
-    QTest::newRow("revoke-after-endpoint-loss") << true << false << true << false << true;
-    QTest::newRow("expired-direct-return") << false << false << false << true << true;
-    QTest::newRow("expired-shared-return-without-lease") << true << false << true << true << false;
+    nt::addRow("revoke-held", false, false, false, false, true);
+    nt::addRow("supersede-held", false, true, false, false, true);
+    nt::addRow("supersede-preroll", true, true, false, false, true);
+    nt::addRow("revoke-after-endpoint-loss", true, false, true, false, true);
+    nt::addRow("expired-direct-return", false, false, false, true, true);
+    nt::addRow("expired-shared-return-without-lease", true, false, true, true, false);
 }
 
 void ExtensionLeasesReportingTest::nativeDelayedServiceSource()
 {
-    QFETCH(bool, outputAvailable);
-    QFETCH(bool, changeQuality);
-    QFETCH(bool, sharedEndpointLoss);
-    QFETCH(bool, expiresWhileHeld);
-    QFETCH(bool, grantLease);
-    const auto id = u"example.delayed"_s;
+    const auto [outputAvailableVal, changeQuality, sharedEndpointLoss, expiresWhileHeld, grantLease] =
+        nt::fetch<bool, bool, bool, bool, bool>();
+    bool outputAvailable = outputAvailableVal;
+    const std::string id = "example.delayed";
     HostFixture fx;
-    QVERIFY(fx.addE1b(id));
-    QVERIFY(fx.start());
-    QStringList grants{u"connections"_s};
-    if (grantLease) grants.append(u"lease"_s);
-    QVERIFY(fx.enableAndConnect(id, grants));
-    muzaiten::test::NativeTestTcpServer origin;
-    QVERIFY(origin.listen());
-    const auto wav = readRawFile(QDir(QString::fromStdString(fx.paths.dataRoot)).filePath(id + u"/fixture.wav"_s));
-    QVERIFY(!wav.isEmpty());
-    QVERIFY(touchFile(QDir(fx.stateDir(id)).filePath(u"fixture-http"_s), QByteArray::number(origin.serverPort())));
-    QList<QByteArray> opened;
-    QPointer<muzaiten::test::NativeTestSocket> audioRequest;
+    NT_VERIFY(fx.addE1b(id));
+    NT_VERIFY(fx.start());
+    std::vector<std::string> grants{"connections"};
+    if (grantLease) grants.push_back("lease");
+    NT_VERIFY(fx.enableAndConnect(id, grants));
+    nt::TestTcpServer origin;
+    NT_VERIFY(origin.listen());
+    const auto wav = readRawFile((fs::path(fx.paths.dataRoot) / (id + "/fixture.wav")).string());
+    NT_VERIFY(!wav.empty());
+    NT_VERIFY(touchFile((fs::path(fx.stateDir(id)) / ("fixture-http")).string(), std::to_string(origin.serverPort())));
+    std::vector<std::string> opened;
+    std::vector<std::unique_ptr<nt::TestSocket>> sockets;
+    nt::TestSocket *audioRequest = nullptr;
     origin.onNewConnection([&] {
-        auto *socket = origin.nextPendingConnection();
-        socket->onDisconnected([socket] { socket->deleteLater(); });
+        auto owned = origin.nextPendingConnection();
+        if (!owned) return;
+        nt::TestSocket *socket = owned.get();
+        sockets.push_back(std::move(owned));
+        socket->onDisconnected([&audioRequest, socket] {
+            if (audioRequest == socket) audioRequest = nullptr;
+        });
         socket->onReadyRead([&, socket] {
-            if (!socket->peek(4096).contains("\r\n\r\n")) return;
-            const auto path = socket->readAll().split(' ').value(1);
-            opened.append(path);
-            if (path.contains("/native-delayed/2/")) audioRequest = socket;
+            if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
+            const std::string req = socket->readAll();
+            const std::size_t sp1 = req.find(' ');
+            const std::size_t sp2 = (sp1 == std::string::npos) ? std::string::npos : req.find(' ', sp1 + 1);
+            const std::string path = (sp1 != std::string::npos && sp2 != std::string::npos)
+                ? req.substr(sp1 + 1, sp2 - sp1 - 1) : std::string();
+            opened.push_back(path);
+            if (path.find("/native-delayed/2/") != std::string::npos) audioRequest = socket;
         });
     });
 
@@ -1596,23 +1771,23 @@ void ExtensionLeasesReportingTest::nativeDelayedServiceSource()
     backend->setDirectDeviceCheck([&](const auto &, const auto &) {
         return PlaybackBackend::DirectDevice{outputAvailable, "hw:0", "Fixture"};
     });
-    qint64 clock = QDateTime::currentMSecsSinceEpoch();
+    std::int64_t clock = currentEpochMs();
     PlayerCore player(backend);
     player.setMediaResolver(&fx.host->resolver());
     player.setClock([&] { return clock; });
     const int initialDepth = grantLease ? 16 : 24;
     player.setQualityPolicy({QualityPolicy::Mode::Strict, {.codec = "flac", .bitDepth = initialDepth}});
     player.playbackSessionEvent.connect([host = fx.host.get()](const PlaybackSessionEvent &ev) { host->recordSessionEvent(ev); });
-    muzaiten::test::NativeSignalSpy finished(backend->finished);
-    player.resetQueue({makeExtTrack(id, u"native-delayed"_s)});
+    nt::SignalSpy finished(backend->finished);
+    player.resetQueue({makeExtTrack(id, "native-delayed")});
     player.playAt(0);
-    QTRY_VERIFY(backend->hasSource());
+    NT_TRY_VERIFY(backend->hasSource());
     if (startsInPreroll) {
-        QTRY_COMPARE(opened.size(), 1);
-        QVERIFY(opened.front().contains("/native-delayed/1/" + QByteArray::number(initialDepth)));
+        NT_TRY_COMPARE(opened.size(), 1);
+        NT_VERIFY(opened.front().find("/native-delayed/1/" + std::to_string(initialDepth)) != std::string::npos);
     } else {
-        QCOMPARE(backend->state(), PlaybackBackend::State::Buffering);
-        QVERIFY(opened.isEmpty());
+        NT_COMPARE(backend->state(), PlaybackBackend::State::Buffering);
+        NT_VERIFY(opened.empty());
     }
     const std::string endpoint = "fixture-shared-endpoint";
     if (sharedEndpointLoss) {
@@ -1623,318 +1798,327 @@ void ExtensionLeasesReportingTest::nativeDelayedServiceSource()
         backend->m_profile.sharedEndpoint = endpoint;
         backend->m_profile.sharedEndpointFallback = false;
         backend->handleEndpointRemoved(endpoint);
-        QCOMPARE(backend->state(), PlaybackBackend::State::Buffering);
+        NT_COMPARE(backend->state(), PlaybackBackend::State::Buffering);
     }
-    const QString session = QString::fromStdString(player.currentPlaybackSessionId());
-    QVERIFY(!session.isEmpty());
-    const auto storedStart = QJsonDocument::fromJson(outboxQuery(fx.paths.outboxPath,
-        u"SELECT payload FROM events WHERE extension_id=? AND session=? AND event_seq=1"_s, {id, session}).toByteArray()).object();
-    QCOMPARE(storedStart.value(u"kind"_s).toString(), u"started"_s);
+    const std::string session = player.currentPlaybackSessionId();
+    NT_VERIFY(!session.empty());
+    const auto storedStart = nj::parseJsonObject(outboxQuery(fx.paths.outboxPath,
+        "SELECT payload FROM events WHERE extension_id=? AND session=? AND event_seq=1", {id, session}).toBytes()).value_or(nj::Json::object());
+    NT_COMPARE(nj::getString(storedStart, "kind"), "started");
     if (expiresWhileHeld) {
-        QCOMPARE(player.activeSource().lease.valid(), grantLease);
+        NT_COMPARE(player.activeSource().lease.valid(), grantLease);
         clock = player.activeSource().expiresAtMs + 1;
         // The producer of the next handle uses wall time. Only the old
         // handle's expiry needs the advanced clock at the reopen boundary.
-        backend->serviceSourceOpenBlocked.connect([&](qint64, bool) {
-            clock = QDateTime::currentMSecsSinceEpoch();
+        backend->serviceSourceOpenBlocked.connect([&](std::int64_t, bool) {
+            clock = currentEpochMs();
         });
     } else if (changeQuality) {
         player.setQualityPolicy({QualityPolicy::Mode::Strict, {.codec = "flac", .bitDepth = 24}});
     } else {
-        fx.callAction(id, u"invalidate-lease"_s, {{u"lease"_s, u"lease-1"_s}});
-        QTRY_VERIFY(!player.activeSource().lease.valid());
+        fx.callAction(id, "invalidate-lease", {{"lease", "lease-1"}});
+        NT_TRY_VERIFY(!player.activeSource().lease.valid());
     }
     outputAvailable = true;
     if (sharedEndpointLoss) backend->handleEndpointAdded(endpoint);
     else backend->retryDirectDevice();
     if (!expiresWhileHeld) {
-        QTest::qWait(100);
-        QCOMPARE(opened.size(), startsInPreroll ? 1 : 0);
-        QVERIFY(!audioRequest);
-        QVERIFY(!backend->hasSource());
-        QCOMPARE(finished.size(), 0);
+        NT_WAIT(100);
+        NT_COMPARE(opened.size(), startsInPreroll ? 1 : 0);
+        NT_VERIFY(!audioRequest);
+        NT_VERIFY(!backend->hasSource());
+        NT_COMPARE(finished.size(), 0);
         player.play();
     }
-    QTRY_VERIFY(audioRequest);
-    QCOMPARE(opened.size(), startsInPreroll ? 2 : 1);
-    const auto rendition = QByteArray::number(changeQuality ? 24 : initialDepth);
-    QVERIFY(opened.back().contains("/native-delayed/2/" + rendition));
-    QCOMPARE(player.activeSource().lease.leaseId, grantLease ? std::string("lease-2") : std::string());
-    QCOMPARE(player.currentPlaybackSessionId(), session.toStdString());
+    NT_TRY_VERIFY(audioRequest);
+    NT_COMPARE(opened.size(), startsInPreroll ? 2 : 1);
+    const auto rendition = std::to_string(changeQuality ? 24 : initialDepth);
+    NT_VERIFY(opened.back().find("/native-delayed/2/" + rendition) != std::string::npos);
+    NT_COMPARE(player.activeSource().lease.leaseId, grantLease ? std::string("lease-2") : std::string());
+    NT_COMPARE(player.currentPlaybackSessionId(), session);
     audioRequest->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: audio/wav\r\nContent-Length: "
-                       + QByteArray::number(wav.size()) + "\r\n\r\n" + wav);
+                       + std::to_string(wav.size()) + "\r\n\r\n" + wav);
     audioRequest->disconnectFromHost();
-    QTRY_COMPARE(finished.size(), 1);
-    QTRY_COMPARE(outboxQuery(fx.paths.outboxPath,
-        u"SELECT ended FROM sessions WHERE extension_id=? AND session=?"_s, {id, session}).toInt(), 1);
-    QCOMPARE(outboxQuery(fx.paths.outboxPath, u"SELECT count(*) FROM sessions WHERE extension_id=?"_s, {id}).toInt(), 1);
-    const auto terminal = QJsonDocument::fromJson(outboxQuery(fx.paths.outboxPath,
-        u"SELECT payload FROM sessions WHERE extension_id=? AND session=?"_s, {id, session}).toByteArray()).object();
-    QCOMPARE(terminal.value(u"kind"_s).toString(), u"ended"_s);
-    QCOMPARE(terminal.value(u"reason"_s).toString(), u"natural"_s);
+    NT_TRY_COMPARE(finished.size(), 1);
+    NT_TRY_COMPARE(outboxQuery(fx.paths.outboxPath,
+        "SELECT ended FROM sessions WHERE extension_id=? AND session=?", {id, session}).toInt(), 1);
+    NT_COMPARE(outboxQuery(fx.paths.outboxPath, "SELECT count(*) FROM sessions WHERE extension_id=?", {id}).toInt(), 1);
+    const auto terminal = nj::parseJsonObject(outboxQuery(fx.paths.outboxPath,
+        "SELECT payload FROM sessions WHERE extension_id=? AND session=?", {id, session}).toBytes()).value_or(nj::Json::object());
+    NT_COMPARE(nj::getString(terminal, "kind"), "ended");
+    NT_COMPARE(nj::getString(terminal, "reason"), "natural");
 }
 
 void ExtensionLeasesReportingTest::lateResolveReservesReleaseAtProcessLimit()
 {
-    const auto id = u"example.late-resolve"_s;
+    const std::string id = "example.late-resolve";
     HostFixture fx;
-    QVERIFY(fx.addE1b(id, u"duplicate-late-success"_s));
+    NT_VERIFY(fx.addE1b(id, "duplicate-late-success"));
     auto manifest = ExtensionManifestReader::read(
-        QDir(QString::fromStdString(fx.paths.manifestDirs.front())).filePath(id + u".extension.json"_s).toStdString());
-    QVERIFY(manifest.valid);
+        (fs::path(fx.paths.manifestDirs.front()) / (id + ".extension.json")).string());
+    NT_VERIFY(manifest.valid);
     manifest.status.granted = manifest.status.capabilities;
     manifest.status.granted.push_back("lease");
     manifest.status.granted.push_back("connections");
-    ExtensionProcess process(manifest, fx.dir.filePath(u"data"_s).toStdString(),
-                             fx.dir.filePath(u"state"_s).toStdString(),
-                             fx.dir.filePath(u"cache"_s).toStdString());
+    ExtensionProcess process(manifest, fx.filePath("data"),
+                             fx.filePath("state"),
+                             fx.filePath("cache"));
     const ExtensionConnectionRef scope{std::string(32, '1'), 7};
     process.requested = [&](const auto &method, const auto &, const auto &, auto reply) {
         if (method == "connections.open") reply(scope.toJson(), {});
         else reply({}, "unknown_method");
     };
-    QVERIFY(process.start());
-    QTRY_VERIFY(process.ready());
-    QTRY_COMPARE(readJsonl(fx.dir.filePath(u"state/connections.jsonl"_s)).size(), 1);
+    NT_VERIFY(process.start());
+    NT_TRY_VERIFY(process.ready());
+    NT_TRY_COMPARE(readJsonl(fx.filePath("state/connections.jsonl")).size(), 1);
     auto params = scope.toJson();
     params["item"] = "held";
     params["occurrence"] = "synthetic-occurrence";
     int terminal = 0;
-    QString timedOut, reentrant;
+    std::string timedOut, reentrant;
     process.request(1, "media.resolve", params, 100, [&](auto result) {
         ++terminal;
-        timedOut = QString::fromStdString(result.error.code);
-        process.request(17, "media.resolve", params, 2000, [&](auto again) { reentrant = QString::fromStdString(again.error.code); });
+        timedOut = result.error.code;
+        process.request(17, "media.resolve", params, 2000, [&](auto again) { reentrant = again.error.code; });
     });
     for (int i = 2; i <= 16; ++i)
         process.request(i, "fixture.fill", {}, 2000, [](auto) {});
     // Drive the actual process wire read past the deadline before the Qt timeout
     // event runs, so the late success itself retires the caller.
-    QTest::qSleep(150);
-    QVERIFY(touchFile(fx.dir.filePath(u"state/complete-resolve"_s)));
-    QVERIFY(process.waitForReadyRead(1000));
-    QCOMPARE(terminal, 1);
-    QCOMPARE(timedOut, u"timeout"_s);
-    const auto releases = fx.dir.filePath(u"state/lease_releases.jsonl"_s);
-    QTRY_COMPARE(readJsonl(releases).size(), 1);
-    QCOMPARE(reentrant, u"extension_busy"_s);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    NT_VERIFY(touchFile(fx.filePath("state/complete-resolve")));
+    NT_VERIFY(process.waitForReadyRead(1000));
+    NT_COMPARE(terminal, 1);
+    NT_COMPARE(timedOut, "timeout");
+    const auto releases = fx.filePath("state/lease_releases.jsonl");
+    NT_TRY_COMPARE(readJsonl(releases).size(), 1);
+    NT_COMPARE(reentrant, "extension_busy");
     const auto release = readJsonl(releases).front();
-    QCOMPARE(release.value(u"lease"_s).toString(), u"lease-1"_s);
-    QCOMPARE(release.value(u"occurrence"_s).toString(), u"synthetic-occurrence"_s);
-    QCOMPARE(ExtensionConnectionRef::read(fromQObj(release)), std::optional{scope});
-    QTRY_VERIFY(process.idle());
-    QString laterLease;
+    NT_COMPARE(nj::getString(release, "lease"), "lease-1");
+    NT_COMPARE(nj::getString(release, "occurrence"), "synthetic-occurrence");
+    NT_COMPARE(ExtensionConnectionRef::read((release)), std::optional{scope});
+    NT_TRY_VERIFY(process.idle());
+    std::string laterLease;
     process.request(18, "media.resolve", params, 2000, [&](auto result) {
-        if (result.ok()) laterLease = muzaiten::jsonqt::qstr(*result.value, "lease");
+        if (result.ok()) laterLease = nj::getString(*result.value, "lease");
     });
-    QTRY_COMPARE(laterLease, u"lease-2"_s);
-    QCOMPARE(terminal, 1);
-    QCOMPARE(readJsonl(releases).size(), 1);
+    NT_TRY_COMPARE(laterLease, "lease-2");
+    NT_COMPARE(terminal, 1);
+    NT_COMPARE(readJsonl(releases).size(), 1);
 }
 
 void ExtensionLeasesReportingTest::nativeAdvanceRequiresDurableStart()
 {
-    const auto id = u"example.native-advance"_s;
+    const std::string id = "example.native-advance";
     HostFixture fx;
-    QVERIFY(fx.addE1b(id, u"expire-check"_s));
-    QVERIFY(fx.start());
-    QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"lease"_s}));
+    NT_VERIFY(fx.addE1b(id, "expire-check"));
+    NT_VERIFY(fx.start());
+    NT_VERIFY(fx.enableAndConnect(id, {"connections", "lease"}));
     auto *backend = new GStreamerPlaybackBackend;
     PlayerCore player(backend);
     player.setMediaResolver(&fx.host->resolver());
     player.playbackSessionEvent.connect([host = fx.host.get()](const PlaybackSessionEvent &ev) { host->recordSessionEvent(ev); });
-    muzaiten::test::NativeSignalSpy skipped(player.trackStartSkipped);
-    muzaiten::test::NativeSignalSpy preparedStarted(backend->preparedTrackStarted);
-    const auto resolves = QDir(fx.stateDir(id)).filePath(u"resolves.jsonl"_s);
+    nt::SignalSpy skipped(player.trackStartSkipped);
+    nt::SignalSpy preparedStarted(backend->preparedTrackStarted);
+    const auto resolves = (fs::path(fx.stateDir(id)) / ("resolves.jsonl")).string();
     const auto run = [&] {
-        player.resetQueue({makeExtTrack(id, u"native-first"_s), makeExtTrack(id, u"native-second"_s)});
+        player.resetQueue({makeExtTrack(id, "native-first"), makeExtTrack(id, "native-second")});
         player.playAt(0);
     };
     run();
-    QTRY_VERIFY(player.currentTrack().path.ends_with("/native-second"));
-    QCOMPARE(preparedStarted.size(), 0);
-    QVERIFY(std::ranges::any_of(readJsonl(resolves), [](const auto &row) {
-        return row.value(u"item"_s).toString() == u"native-second"_s
-            && row.value(u"purpose"_s).toString() == u"revalidate"_s;
+    NT_TRY_VERIFY(player.currentTrack().path.ends_with("/native-second"));
+    NT_COMPARE(preparedStarted.size(), 0);
+    NT_VERIFY(std::ranges::any_of(readJsonl(resolves), [](const auto &row) {
+        return nj::getString(row, "item") == "native-second"
+            && nj::getString(row, "purpose") == "revalidate";
     }));
     player.stop();
 
     // A write-only fault installed after the worker initialized permits the
     // first stream and the successor resolve. The successor cannot open.
-    QVERIFY(outboxQuery(fx.paths.outboxPath, uR"(CREATE TRIGGER reject_second_start BEFORE INSERT ON events
+    NT_VERIFY(outboxQuery(fx.paths.outboxPath, R"(CREATE TRIGGER reject_second_start BEFORE INSERT ON events
         WHEN json_extract(NEW.payload,'$.kind')='started'
          AND json_extract(NEW.payload,'$.item')='native-second'
-        BEGIN SELECT RAISE(ABORT,'fixture write fault'); END)"_s).isValid());
+        BEGIN SELECT RAISE(ABORT,'fixture write fault'); END)").isValid());
     run();
-    QTRY_COMPARE(skipped.size(), 1);
-    QCOMPARE(preparedStarted.size(), 0);
-    QVERIFY(player.currentTrack().path.ends_with("/native-first"));
-    QVERIFY(!backend->hasSource());
-    QVERIFY(!fx.host->isStorageHealthy());
+    NT_TRY_COMPARE(skipped.size(), 1);
+    NT_COMPARE(preparedStarted.size(), 0);
+    NT_VERIFY(player.currentTrack().path.ends_with("/native-first"));
+    NT_VERIFY(!backend->hasSource());
+    NT_VERIFY(!fx.host->isStorageHealthy());
 }
 
 void ExtensionLeasesReportingTest::nativeLoopbackDeliveryRefusesRedirects()
 {
-    const auto id = u"example.loopback"_s;
+    const std::string id = "example.loopback";
     HostFixture fx;
-    QVERIFY(fx.addE1b(id, u"timing"_s));
-    QVERIFY(fx.start());
-    QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"lease"_s}));
-    const auto wav = readRawFile(QDir(QString::fromStdString(fx.paths.dataRoot)).filePath(id + u"/fixture.wav"_s));
-    QVERIFY(!wav.isEmpty());
+    NT_VERIFY(fx.addE1b(id, "timing"));
+    NT_VERIFY(fx.start());
+    NT_VERIFY(fx.enableAndConnect(id, {"connections", "lease"}));
+    const auto wav = readRawFile((fs::path(fx.paths.dataRoot) / (id + "/fixture.wav")).string());
+    NT_VERIFY(!wav.empty());
 
-    muzaiten::test::NativeTestTcpServer origin, redirected;
-    QVERIFY(origin.listen());
-    QVERIFY(redirected.listen());
+    nt::TestTcpServer origin, redirected;
+    NT_VERIFY(origin.listen());
+    NT_VERIFY(redirected.listen());
     int requests = 0;
     int redirects = 0;
+    std::vector<std::unique_ptr<nt::TestSocket>> originSockets;
     origin.onNewConnection([&] {
-        auto *socket = origin.nextPendingConnection();
-        socket->onDisconnected([socket] { socket->deleteLater(); });
+        auto owned = origin.nextPendingConnection();
+        if (!owned) return;
+        nt::TestSocket *socket = owned.get();
+        originSockets.push_back(std::move(owned));
         socket->onReadyRead([&, socket] {
-            if (socket->bytesAvailable() < 4 || !socket->peek(4096).contains("\r\n\r\n")) return;
+            if (socket->bytesAvailable() < 4 || socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
             const auto request = socket->readAll();
             ++requests;
-            if (request.contains("/native-redirect")) {
+            if (request.find("/native-redirect") != std::string::npos) {
                 ++redirects;
                 socket->write("HTTP/1.1 302 Found\r\nConnection: close\r\nContent-Length: 0\r\nLocation: http://127.0.0.1:"
-                              + QByteArray::number(redirected.serverPort()) + "/track.wav\r\n\r\n");
+                              + std::to_string(redirected.serverPort()) + "/track.wav\r\n\r\n");
             } else {
                 socket->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: audio/wav\r\nContent-Length: "
-                              + QByteArray::number(wav.size()) + "\r\n\r\n" + wav);
+                              + std::to_string(wav.size()) + "\r\n\r\n" + wav);
             }
             socket->disconnectFromHost();
         });
     });
-    QVERIFY(touchFile(QDir(fx.stateDir(id)).filePath(u"fixture-http"_s), QByteArray::number(origin.serverPort())));
-    const auto originalProxy = qgetenv("http_proxy");
-    const auto restore = qScopeGuard([&] {
-        if (originalProxy.isNull()) qunsetenv("http_proxy");
-        else qputenv("http_proxy", originalProxy);
-    });
-    qputenv("http_proxy", "http://127.0.0.1:" + QByteArray::number(redirected.serverPort()));
+    NT_VERIFY(touchFile((fs::path(fx.stateDir(id)) / ("fixture-http")).string(), std::to_string(origin.serverPort())));
+    const nt::ScopedEnv proxyEnv("http_proxy", "http://127.0.0.1:" + std::to_string(redirected.serverPort()));
     int prohibited = 0;
     redirected.onNewConnection([&] { ++prohibited; });
     auto *backend = new GStreamerPlaybackBackend;
     PlayerCore player(backend);
     player.setMediaResolver(&fx.host->resolver());
     player.playbackSessionEvent.connect([host = fx.host.get()](const PlaybackSessionEvent &ev) { host->recordSessionEvent(ev); });
-    muzaiten::test::NativeSignalSpy errors(backend->errorOccurred);
-    muzaiten::test::NativeSignalSpy finished(backend->finished);
-    player.resetQueue({makeExtTrack(id, u"native-http"_s)});
+    nt::SignalSpy errors(backend->errorOccurred);
+    nt::SignalSpy finished(backend->finished);
+    player.resetQueue({makeExtTrack(id, "native-http")});
     player.playAt(0);
-    QTRY_COMPARE(finished.size(), 1);
-    QCOMPARE(errors.size(), 0);
-    QVERIFY(requests >= 1);
-    player.resetQueue({makeExtTrack(id, u"native-redirect"_s)});
+    NT_TRY_COMPARE(finished.size(), 1);
+    NT_COMPARE(errors.size(), 0);
+    NT_VERIFY(requests >= 1);
+    player.resetQueue({makeExtTrack(id, "native-redirect")});
     player.playAt(0);
-    QTRY_VERIFY(!errors.isEmpty());
-    QVERIFY(redirects >= 1);
-    QCOMPARE(prohibited, 0);
+    NT_TRY_VERIFY(!errors.empty());
+    NT_VERIFY(redirects >= 1);
+    NT_COMPARE(prohibited, 0);
 }
 
 void ExtensionLeasesReportingTest::activeLoopbackLeaseSurvivesIdleTimeout()
 {
-    const auto id = u"example.loopback-idle"_s;
+    const std::string id = "example.loopback-idle";
     HostFixture fx;
     fx.timing.maintenanceMs = 25;
     fx.timing.idleMs = 180;
-    QVERIFY(fx.addE1b(id));
-    QVERIFY(fx.start());
-    QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"lease"_s}));
+    NT_VERIFY(fx.addE1b(id));
+    NT_VERIFY(fx.start());
+    NT_VERIFY(fx.enableAndConnect(id, {"connections", "lease"}));
 
     auto *backend = new FakeBackend;
     PlayerCore player(backend);
     player.setMediaResolver(&fx.host->resolver());
     player.playbackSessionEvent.connect([host = fx.host.get()](const PlaybackSessionEvent &ev) { host->recordSessionEvent(ev); });
 
-    player.resetQueue({makeExtTrack(id, u"track-gateway"_s)});
+    player.resetQueue({makeExtTrack(id, "track-gateway")});
     player.playAt(0);
-    QVERIFY(QTest::qWaitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
-    QCOMPARE(player.activeSource().deliveryKind, u"loopback-gateway"_s);
-    QVERIFY(player.activeSource().lease.valid());
+    NT_VERIFY(nt::waitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
+    NT_COMPARE(player.activeSource().deliveryKind, "loopback-gateway");
+    NT_VERIFY(player.activeSource().lease.valid());
 
     // Pause and wait beyond idleMs: active lease must keep the loopback gateway process alive.
     player.togglePlayPause();
-    QCOMPARE(backend->state(), PlaybackBackend::State::Paused);
-    QTest::qWait(420);
-    QCOMPARE(fx.status(id)->state, ExtensionStatus::State::Ready);
+    NT_COMPARE(backend->state(), PlaybackBackend::State::Paused);
+    NT_WAIT(420);
+    NT_COMPARE(fx.stateOf(id), std::optional{ExtensionStatus::State::Ready});
 
     // Stopping releases the lease and allows the idle timer to reclaim the extension cleanly.
     player.stop();
-    QVERIFY(QTest::qWaitFor([&] { return fx.status(id)->state == ExtensionStatus::State::Stopped; }, 5000));
+    NT_VERIFY(nt::waitFor([&] { return fx.status(id)->state == ExtensionStatus::State::Stopped; }, 5000));
 }
 
 void ExtensionLeasesReportingTest::loopbackGatewayRangeSeeking()
 {
-    const auto id = u"example.loopback-range"_s;
+    const std::string id = "example.loopback-range";
     HostFixture fx;
-    QVERIFY(fx.addE1b(id));
-    QVERIFY(fx.start());
-    QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"lease"_s}));
-    const auto wav = readRawFile(QDir(QString::fromStdString(fx.paths.dataRoot)).filePath(id + u"/fixture.wav"_s));
-    QVERIFY(wav.size() > 64);
+    NT_VERIFY(fx.addE1b(id));
+    NT_VERIFY(fx.start());
+    NT_VERIFY(fx.enableAndConnect(id, {"connections", "lease"}));
+    const auto wav = readRawFile((fs::path(fx.paths.dataRoot) / (id + "/fixture.wav")).string());
+    NT_VERIFY(wav.size() > 64);
 
-    muzaiten::test::NativeTestTcpServer origin, decoy;
-    QVERIFY(origin.listen());
-    QVERIFY(decoy.listen());
+    nt::TestTcpServer origin, decoy;
+    NT_VERIFY(origin.listen());
+    NT_VERIFY(decoy.listen());
     int requests = 0;
     int rangeRequests = 0;
+    std::vector<std::unique_ptr<nt::TestSocket>> originSockets;
     origin.onNewConnection([&] {
-        auto *socket = origin.nextPendingConnection();
-        socket->onDisconnected([socket] { socket->deleteLater(); });
+        auto owned = origin.nextPendingConnection();
+        if (!owned) return;
+        nt::TestSocket *socket = owned.get();
+        originSockets.push_back(std::move(owned));
         socket->onReadyRead([&, socket] {
-            if (socket->bytesAvailable() < 4 || !socket->peek(8192).contains("\r\n\r\n")) return;
+            if (socket->bytesAvailable() < 4 || socket->peek(8192).find("\r\n\r\n") == std::string::npos) return;
             const auto request = socket->readAll();
             ++requests;
-            const qsizetype total = wav.size();
-            qsizetype start = 0;
-            qsizetype end = total - 1;
+            const std::size_t total = wav.size();
+            std::size_t start = 0;
+            std::size_t end = total - 1;
             bool partial = false;
-            const auto lines = request.split('\n');
-            for (const auto &rawLine : lines) {
-                const auto line = rawLine.trimmed();
-                if (line.toLower().startsWith("range: bytes=")) {
-                    const auto spec = line.mid(13);
-                    const auto dash = spec.indexOf('-');
-                    if (dash >= 0) {
-                        bool okStart = false;
-                        const qsizetype parsedStart = spec.left(dash).toLongLong(&okStart);
-                        if (okStart && parsedStart >= 0 && parsedStart < total) {
-                            start = parsedStart;
-                            const auto endPart = spec.mid(dash + 1);
-                            bool okEnd = false;
-                            const qsizetype parsedEnd = endPart.toLongLong(&okEnd);
-                            if (okEnd && parsedEnd >= start && parsedEnd < total) end = parsedEnd;
+            std::size_t pos = 0;
+            while (pos < request.size()) {
+                const std::size_t nl = request.find('\n', pos);
+                const std::string line = trimAscii(nl == std::string::npos
+                    ? std::string_view(request).substr(pos)
+                    : std::string_view(request).substr(pos, nl - pos));
+                pos = (nl == std::string::npos) ? request.size() : nl + 1;
+                const std::string low = toLowerAscii(line);
+                if (low.starts_with("range: bytes=")) {
+                    const std::string spec = line.substr(13);
+                    const std::size_t dash = spec.find('-');
+                    if (dash != std::string::npos) {
+                        const std::string startStr = spec.substr(0, dash);
+                        char *endp = nullptr;
+                        const long long parsedStart = std::strtoll(startStr.c_str(), &endp, 10);
+                        if (endp != startStr.c_str() && *endp == '\0' && parsedStart >= 0
+                            && static_cast<std::size_t>(parsedStart) < total) {
+                            start = static_cast<std::size_t>(parsedStart);
+                            const std::string endStr = spec.substr(dash + 1);
+                            if (!endStr.empty()) {
+                                char *endp2 = nullptr;
+                                const long long parsedEnd = std::strtoll(endStr.c_str(), &endp2, 10);
+                                if (endp2 != endStr.c_str() && *endp2 == '\0'
+                                    && parsedEnd >= parsedStart
+                                    && static_cast<std::size_t>(parsedEnd) < total) {
+                                    end = static_cast<std::size_t>(parsedEnd);
+                                }
+                            }
                             partial = true;
                             ++rangeRequests;
                         }
                     }
                 }
             }
-            const QByteArray slice = wav.mid(start, end - start + 1);
+            const std::string slice = wav.substr(start, end - start + 1);
             if (partial) {
                 socket->write("HTTP/1.1 206 Partial Content\r\nConnection: close\r\nAccept-Ranges: bytes\r\n"
                               "Content-Type: audio/wav\r\nContent-Range: bytes "
-                              + QByteArray::number(start) + "-" + QByteArray::number(end) + "/"
-                              + QByteArray::number(total) + "\r\nContent-Length: "
-                              + QByteArray::number(slice.size()) + "\r\n\r\n" + slice);
+                              + std::to_string(start) + "-" + std::to_string(end) + "/"
+                              + std::to_string(total) + "\r\nContent-Length: "
+                              + std::to_string(slice.size()) + "\r\n\r\n" + slice);
             } else {
                 socket->write("HTTP/1.1 200 OK\r\nConnection: close\r\nAccept-Ranges: bytes\r\n"
                               "Content-Type: audio/wav\r\nContent-Length: "
-                              + QByteArray::number(slice.size()) + "\r\n\r\n" + slice);
+                              + std::to_string(slice.size()) + "\r\n\r\n" + slice);
             }
             socket->disconnectFromHost();
         });
     });
 
-    QVERIFY(touchFile(QDir(fx.stateDir(id)).filePath(u"fixture-http"_s), QByteArray::number(origin.serverPort())));
-    const auto originalProxy = qgetenv("http_proxy");
-    const auto restore = qScopeGuard([&] {
-        if (originalProxy.isNull()) qunsetenv("http_proxy");
-        else qputenv("http_proxy", originalProxy);
-    });
-    qputenv("http_proxy", "http://127.0.0.1:" + QByteArray::number(decoy.serverPort()));
+    NT_VERIFY(touchFile((fs::path(fx.stateDir(id)) / ("fixture-http")).string(), std::to_string(origin.serverPort())));
+    const nt::ScopedEnv proxyEnv("http_proxy", "http://127.0.0.1:" + std::to_string(decoy.serverPort()));
     int prohibited = 0;
     decoy.onNewConnection([&] { ++prohibited; });
 
@@ -1942,550 +2126,542 @@ void ExtensionLeasesReportingTest::loopbackGatewayRangeSeeking()
     PlayerCore player(backend);
     player.setMediaResolver(&fx.host->resolver());
     player.playbackSessionEvent.connect([host = fx.host.get()](const PlaybackSessionEvent &ev) { host->recordSessionEvent(ev); });
-    muzaiten::test::NativeSignalSpy errors(backend->errorOccurred);
-    muzaiten::test::NativeSignalSpy finished(backend->finished);
+    nt::SignalSpy errors(backend->errorOccurred);
+    nt::SignalSpy finished(backend->finished);
+    bool sawPlaying = false;
+    auto playingConn = backend->stateChanged.connectScoped([&](PlaybackBackend::State st) {
+        if (st == PlaybackBackend::State::Playing) sawPlaying = true;
+    });
 
-    player.resetQueue({makeExtTrack(id, u"native-http"_s)});
+    player.resetQueue({makeExtTrack(id, "native-http")});
     player.playAt(0);
-    QVERIFY(QTest::qWaitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
+    NT_VERIFY(nt::waitFor([&] { return sawPlaying && backend->state() == PlaybackBackend::State::Playing; }, 5000));
     player.seekTo(50);
-    QTRY_COMPARE(finished.size(), 1);
-    QCOMPARE(errors.size(), 0);
-    QVERIFY(requests >= 1);
-    QCOMPARE(prohibited, 0);
+    NT_TRY_COMPARE(finished.size(), std::size_t{1});
+    NT_COMPARE(errors.size(), std::size_t{0});
+    NT_VERIFY(requests >= 1);
+    NT_COMPARE(prohibited, 0);
 }
 
 void ExtensionLeasesReportingTest::nativeShutdownCorrelatesAcceptedHistory()
 {
-    const auto id = u"example.shutdown-history"_s;
+    const std::string id = "example.shutdown-history";
     HostFixture fx;
-    const auto original = qgetenv("MUZAITEN_STATE_ROOT");
-    const auto restore = qScopeGuard([&] {
-        if (original.isNull()) qunsetenv("MUZAITEN_STATE_ROOT");
-        else qputenv("MUZAITEN_STATE_ROOT", original);
-    });
-    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.dir.path()));
+    const nt::ScopedEnv stateEnv("MUZAITEN_STATE_ROOT", fx.rootPath());
     auto stores = StoreGeneration::select();
     fx.paths = ExtensionHost::defaultPaths(stores.profile());
-    QVERIFY(QDir().mkpath(QString::fromStdString(fx.paths.manifestDirs.front())));
-    QVERIFY(fx.addE1b(id));
+    { std::error_code mkEc_; fs::create_directories(fx.paths.manifestDirs.front(), mkEc_); NT_VERIFY(!mkEc_); }
+    NT_VERIFY(fx.addE1b(id));
     auto *backend = new FakeBackend;
     AppCore app(std::move(stores), backend, nullptr);
     auto *host = app.extensionHost();
-    QTRY_VERIFY(host->isStorageHealthy());
-    QVERIFY(host->setEnabled(id.toStdString(), true, false, {"lease"}));
-    app.player()->resetQueue({makeExtTrack(id, u"correlated"_s)});
+    NT_TRY_VERIFY(host->isStorageHealthy());
+    NT_VERIFY(host->setEnabled(id, true, false, {"lease"}));
+    app.player()->resetQueue({makeExtTrack(id, "correlated")});
     app.player()->playAt(0);
-    QTRY_COMPARE(backend->state(), PlaybackBackend::State::Playing);
+    NT_TRY_COMPARE(backend->state(), PlaybackBackend::State::Playing);
     const auto session = app.player()->currentPlaybackSessionId();
-    QVERIFY(!session.empty());
+    NT_VERIFY(!session.empty());
 
-    auto release = std::make_shared<QSemaphore>();
-    app.historyWriter()->write([release](auto &) -> qint64 { return release->tryAcquire(1, 2500) ? 0 : -1; });
-    emit app.listenTracker()->listenReached(app.player()->currentTrack(), QDateTime::currentSecsSinceEpoch());
+    auto release = std::make_shared<std::counting_semaphore<>>(0);
+    app.historyWriter()->write([release](auto &) -> std::int64_t { return release->try_acquire_for(std::chrono::milliseconds(2500)) ? 0 : -1; });
+    app.listenTracker()->listenReached(app.player()->currentTrack(), currentEpochSecs());
     std::optional<bool> clean;
     app.beginShutdown([&](bool ok) { clean = ok; }, std::chrono::milliseconds(3000));
-    QVERIFY(!clean.has_value());
-    QTimer::singleShot(75, QCoreApplication::instance(), [release] { release->release(); });
-    QTRY_VERIFY(clean.has_value());
-    QVERIFY(*clean);
-    QCOMPARE(outboxQuery(fx.paths.outboxPath, u"SELECT session FROM session_listens"_s).toString(), QString::fromStdString(session));
-    QVERIFY(outboxQuery(fx.paths.outboxPath, u"SELECT listen_id FROM session_listens"_s).toString().startsWith(u"legacy:"_s));
+    NT_VERIFY(!clean.has_value());
+    (void)nj::EventLoop::requireCurrent().scheduleAfter(std::chrono::milliseconds(75), [release] { release->release(); });
+    NT_TRY_VERIFY(clean.has_value());
+    NT_VERIFY(*clean);
+    NT_COMPARE(outboxQuery(fx.paths.outboxPath, "SELECT session FROM session_listens").toString(), session);
+    NT_VERIFY(outboxQuery(fx.paths.outboxPath, "SELECT listen_id FROM session_listens").toString().starts_with("legacy:"));
 }
 
 void ExtensionLeasesReportingTest::selectedHistoryRecoversCommittedSessionCorrelation()
 {
-    const auto id = u"example.selected-history"_s;
+    const std::string id = "example.selected-history";
     HostFixture fx;
-    const auto previous = qgetenv("MUZAITEN_STATE_ROOT");
-    const auto restoreEnv = qScopeGuard([&] { qputenv("MUZAITEN_STATE_ROOT", previous); });
-    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.dir.path()));
+    const nt::ScopedEnv stateEnv("MUZAITEN_STATE_ROOT", fx.rootPath());
     const auto stores = StoreGeneration::select();
     fx.paths = ExtensionHost::defaultPaths(stores.profile());
-    QVERIFY(QDir().mkpath(QString::fromStdString(fx.paths.manifestDirs.front())));
-    QVERIFY(fx.addE1b(id));
+    { std::error_code mkEc_; fs::create_directories(fx.paths.manifestDirs.front(), mkEc_); NT_VERIFY(!mkEc_); }
+    NT_VERIFY(fx.addE1b(id));
     const auto generation = GenerationId::mint();
     const auto path = HistoryPath::checked(stores.profile(), generation);
-    QVERIFY(path);
+    NT_VERIFY(path);
     {
         std::optional<CoreResult<void>> ready;
         DomainCoordinator seed(*path, DomainOpen::InitializePair, [&](auto result) { ready = std::move(result); });
-        QTRY_VERIFY(ready.has_value());
-        QVERIFY(*ready);
+        NT_TRY_VERIFY(ready.has_value());
+        NT_VERIFY(*ready);
         bool closed = false;
         seed.close([&] { closed = true; });
-        QTRY_VERIFY(closed);
+        NT_TRY_VERIFY(closed);
     }
 
-    const auto historyFile = selectedDatabase(stores.profile(), generation, u"history.sqlite"_s);
-    const auto acceptedHistory = historyFile + u".accepted"_s;
-    QByteArray priorWitness;
-    QVERIFY(!readRawFile(acceptedHistory).isEmpty());
-    const auto stageCount = u"SELECT count(*) FROM scrobble_meta WHERE key LIKE 'session-listen/%'"_s;
-    const auto pendingCount = u"SELECT count(*) FROM history_runtime WHERE kind='native-listen-association'"_s;
-    const auto mappingCount = u"SELECT count(*) FROM session_listens"_s;
-    QString playbackSession, connection, occurrence, listen, deliveryFile;
+    const auto historyFile = selectedDatabase(stores.profile(), generation, "history.sqlite");
+    const auto acceptedHistory = historyFile + ".accepted";
+    std::string priorWitness;
+    NT_VERIFY(!readRawFile(acceptedHistory).empty());
+    const std::string stageCount = "SELECT count(*) FROM scrobble_meta WHERE key LIKE 'session-listen/%'";
+    const std::string pendingCount = "SELECT count(*) FROM history_runtime WHERE kind='native-listen-association'";
+    const std::string mappingCount = "SELECT count(*) FROM session_listens";
+    std::string playbackSession, connection, occurrence, listen, deliveryFile;
     ScrobbleDeliveryPath deliveryPath;
     WitnessFault witness(historyFile);
     const auto backend = [] { return new FakeBackend; };
     {
         RuntimeHost runtime(RuntimeHost::Mode::Inline, backend);
-        muzaiten::test::NativeSignalSpy environment(runtime.environmentReady);
-        muzaiten::test::NativeSignalSpy stopped(runtime.stopped);
+        nt::SignalSpy environment(runtime.environmentReady);
+        nt::SignalSpy stopped(runtime.stopped);
         runtime.start(stores, generation);
-        QTRY_VERIFY(runtime.isReady());
-        deliveryPath = environment.first().first().value<RuntimeEnvironment>().scrobbleDelivery;
-        deliveryFile = QString::fromStdString(deliveryPath.file.path());
+        NT_TRY_VERIFY(runtime.isReady());
+        deliveryPath = environment.arg<0>(0).scrobbleDelivery;
+        deliveryFile = deliveryPath.file.path();
         auto *app = runtime.inlineRuntime();
-        QVERIFY(app);
+        NT_VERIFY(app);
         auto *host = app->extensionHost();
-        QTRY_VERIFY(host->isStorageHealthy());
-        QVERIFY(host->setEnabled(id.toStdString(), true, false, {"connections", "lease"}));
-        QVERIFY(muzaiten::jsonqt::boolField(
-            host->handleIpc("extensions-connect", muzaiten::native::Json{{"id", id.toStdString()}}), "ok"));
-        QTRY_VERIFY(std::ranges::any_of(host->extensions(), [&](const auto &extension) {
-            return extension.id == id.toStdString() && std::ranges::any_of(extension.connections, [](const auto &account) {
+        NT_TRY_VERIFY(host->isStorageHealthy());
+        NT_VERIFY(host->setEnabled(id, true, false, {"connections", "lease"}));
+        NT_VERIFY(nj::getBool(
+            host->handleIpc("extensions-connect", muzaiten::native::Json{{"id", id}}), "ok"));
+        NT_TRY_VERIFY(std::ranges::any_of(host->extensions(), [&](const auto &extension) {
+            return extension.id == id && std::ranges::any_of(extension.connections, [](const auto &account) {
                 return account.connected;
             });
         }));
-        app->player()->resetQueue({makeExtTrack(id, u"selected"_s)});
+        app->player()->resetQueue({makeExtTrack(id, "selected")});
         app->player()->playAt(0);
-        QTRY_COMPARE(app->backend()->state(), PlaybackBackend::State::Playing);
-        playbackSession = QString::fromStdString(app->player()->currentPlaybackSessionId());
-        connection = QString::fromStdString(app->player()->activeSource().connectionId);
-        occurrence = QString::fromStdString(app->player()->currentTrack().queueOccurrenceId);
-        QVERIFY(!playbackSession.isEmpty() && !connection.isEmpty());
+        NT_TRY_COMPARE(app->backend()->state(), PlaybackBackend::State::Playing);
+        playbackSession = app->player()->currentPlaybackSessionId();
+        connection = app->player()->activeSource().connectionId;
+        occurrence = app->player()->currentTrack().queueOccurrenceId;
+        NT_VERIFY(!playbackSession.empty() && !connection.empty());
 
-        QVERIFY(witness.block());
+        NT_VERIFY(witness.block());
         // Startup and playback can commit before the fault. Compare with the
         // exact accepted witness that the fault displaced, before the listen.
-        priorWitness = readRawFile(acceptedHistory + u".saved"_s);
-        QVERIFY(!priorWitness.isEmpty());
-        QCOMPARE(outboxQuery(historyFile, u"SELECT count(*) FROM ops_command WHERE kind='native-listen'"_s).toInt(), 0);
-        muzaiten::test::NativeSignalSpy notices(app->notice);
-        emit app->listenTracker()->listenReached(app->player()->currentTrack(), 1700000100);
-        QTRY_VERIFY(std::ranges::any_of(notices, [](const auto &args) {
-            return args.first().toString().startsWith(u"Listening history write failed"_s);
+        priorWitness = readRawFile(acceptedHistory + ".saved");
+        NT_VERIFY(!priorWitness.empty());
+        NT_COMPARE(outboxQuery(historyFile, "SELECT count(*) FROM ops_command WHERE kind='native-listen'").toInt(), 0);
+        nt::SignalSpy notices(app->notice);
+        app->listenTracker()->listenReached(app->player()->currentTrack(), 1700000100);
+        NT_TRY_VERIFY(std::ranges::any_of(notices, [](const auto &args) {
+            return std::get<0>(args).starts_with("Listening history write failed");
         }));
-        listen = outboxQuery(historyFile, u"SELECT listen_id FROM ops_command WHERE kind='native-listen'"_s).toString();
-        QVERIFY(listen.startsWith(u"listen_"_s));
-        QCOMPARE(outboxQuery(fx.paths.outboxPath, mappingCount).toInt(), 0);
-        QCOMPARE(outboxQuery(deliveryFile, stageCount).toInt(), 0);
-        QCOMPARE(outboxQuery(historyFile, pendingCount).toInt(), 1);
+        listen = outboxQuery(historyFile, "SELECT listen_id FROM ops_command WHERE kind='native-listen'").toString();
+        NT_VERIFY(listen.starts_with("listen_"));
+        NT_COMPARE(outboxQuery(fx.paths.outboxPath, mappingCount).toInt(), 0);
+        NT_COMPARE(outboxQuery(deliveryFile, stageCount).toInt(), 0);
+        NT_COMPARE(outboxQuery(historyFile, pendingCount).toInt(), 1);
         {
             const auto snapshot = HistoryStore::open(*path);
-            QVERIFY(snapshot);
-            const auto row = snapshot->find(listen.toStdString());
-            QVERIFY(row && *row);
+            NT_VERIFY(snapshot);
+            const auto row = snapshot->find(listen);
+            NT_VERIFY(row && *row);
             const auto &body = (*row)->body;
-            const auto portable = QByteArrayView(reinterpret_cast<const char *>(body.data()), static_cast<qsizetype>(body.size()));
-            QVERIFY(!portable.contains(playbackSession.toUtf8()));
-            QVERIFY(!portable.contains(connection.toUtf8()));
+            const std::string_view portable(reinterpret_cast<const char *>(body.data()), body.size());
+            NT_VERIFY(portable.find(playbackSession) == std::string_view::npos);
+            NT_VERIFY(portable.find(connection) == std::string_view::npos);
         }
         runtime.shutdown();
-        QTRY_COMPARE(stopped.size(), 1);
-        QVERIFY(!stopped.first().first().toBool());
+        NT_TRY_COMPARE(stopped.size(), 1);
+        NT_VERIFY(!stopped.arg<0>(0));
     }
-    QVERIFY(witness.restore());
-    QCOMPARE(readRawFile(acceptedHistory), priorWitness);
+    NT_VERIFY(witness.restore());
+    NT_COMPARE(readRawFile(acceptedHistory), priorWitness);
 
     // A staged association without a native receipt has no delivery effect.
     {
         ScrobbleDeliveryStore delivery(deliveryPath);
-        QVERIFY(delivery.isOpen());
-        QVERIFY(delivery.stageSessionListen({TypeId::mint("listen").format(),
-            id.toStdString(), "rejected-session", {}, {}, connection.toStdString()}));
+        NT_VERIFY(delivery.isOpen());
+        NT_VERIFY(delivery.stageSessionListen({TypeId::mint("listen").format(),
+            id, "rejected-session", {}, {}, connection}));
     }
-    QVERIFY(outboxQuery(fx.paths.outboxPath, uR"(CREATE TRIGGER reject_mapping BEFORE INSERT ON session_listens
-        BEGIN SELECT RAISE(ABORT,'fixture correlation write fault'); END)"_s).isValid());
+    NT_VERIFY(outboxQuery(fx.paths.outboxPath, R"(CREATE TRIGGER reject_mapping BEFORE INSERT ON session_listens
+        BEGIN SELECT RAISE(ABORT,'fixture correlation write fault'); END)").isValid());
     for (int restart = 0; restart < 3; ++restart) {
         const bool outboxFault = restart == 0;
         RuntimeHost runtime(RuntimeHost::Mode::Inline, backend);
-        muzaiten::test::NativeSignalSpy stopped(runtime.stopped);
-        muzaiten::test::NativeSignalSpy notices(runtime.notice);
+        nt::SignalSpy stopped(runtime.stopped);
+        nt::SignalSpy notices(runtime.notice);
         runtime.start(stores, generation);
-        QTRY_VERIFY(runtime.isReady());
-        QVERIFY(readRawFile(acceptedHistory) != priorWitness);
+        NT_TRY_VERIFY(runtime.isReady());
+        NT_VERIFY(readRawFile(acceptedHistory) != priorWitness);
         if (outboxFault) {
-            QTRY_VERIFY(std::ranges::any_of(notices, [](const auto &args) {
-                return args.first().toString().startsWith(u"Listening history write failed"_s);
+            NT_TRY_VERIFY(std::ranges::any_of(notices, [](const auto &args) {
+                return std::get<0>(args).starts_with("Listening history write failed");
             }));
-            QCOMPARE(outboxQuery(fx.paths.outboxPath, mappingCount).toInt(), 0);
-            QCOMPARE(outboxQuery(historyFile, pendingCount).toInt(), 1);
+            NT_COMPARE(outboxQuery(fx.paths.outboxPath, mappingCount).toInt(), 0);
+            NT_COMPARE(outboxQuery(historyFile, pendingCount).toInt(), 1);
         } else {
-            QTRY_COMPARE(outboxQuery(fx.paths.outboxPath, mappingCount).toInt(), 1);
-            QTRY_COMPARE(outboxQuery(deliveryFile, stageCount).toInt(), 0);
-            QTRY_COMPARE(outboxQuery(historyFile, pendingCount).toInt(), 0);
-            QCOMPARE(outboxQuery(fx.paths.outboxPath, u"SELECT session FROM session_listens"_s).toString(), playbackSession);
-            QCOMPARE(outboxQuery(fx.paths.outboxPath, u"SELECT listen_id FROM session_listens"_s).toString(), listen);
-            QCOMPARE(outboxQuery(fx.paths.outboxPath, u"SELECT connection_id FROM session_listens"_s).toString(), connection);
-            QCOMPARE(outboxQuery(historyFile, u"SELECT count(*) FROM ops_command WHERE kind='native-listen'"_s).toInt(), 1);
+            NT_TRY_COMPARE(outboxQuery(fx.paths.outboxPath, mappingCount).toInt(), 1);
+            NT_TRY_COMPARE(outboxQuery(deliveryFile, stageCount).toInt(), 0);
+            NT_TRY_COMPARE(outboxQuery(historyFile, pendingCount).toInt(), 0);
+            NT_COMPARE(outboxQuery(fx.paths.outboxPath, "SELECT session FROM session_listens").toString(), playbackSession);
+            NT_COMPARE(outboxQuery(fx.paths.outboxPath, "SELECT listen_id FROM session_listens").toString(), listen);
+            NT_COMPARE(outboxQuery(fx.paths.outboxPath, "SELECT connection_id FROM session_listens").toString(), connection);
+            NT_COMPARE(outboxQuery(historyFile, "SELECT count(*) FROM ops_command WHERE kind='native-listen'").toInt(), 1);
         }
         runtime.shutdown();
-        QTRY_COMPARE(stopped.size(), 1);
-        if (outboxFault) QVERIFY(outboxQuery(fx.paths.outboxPath, u"DROP TRIGGER reject_mapping"_s).isValid());
+        NT_TRY_COMPARE(stopped.size(), 1);
+        if (outboxFault) NT_VERIFY(outboxQuery(fx.paths.outboxPath, "DROP TRIGGER reject_mapping").isValid());
         if (restart == 1) {
             // The outbox may have committed before the pending row could be retired.
             // Replay the committed association exactly. The service track
             // can already have a held recording when the listen is written.
             const auto recording = outboxQuery(fx.paths.outboxPath,
-                u"SELECT recording_id FROM session_listens"_s);
-            QVERIFY(recording.isValid());
-            QCOMPARE(outboxQuery(fx.paths.outboxPath, u"SELECT occurrence_id FROM session_listens"_s).toString(), occurrence);
+                "SELECT recording_id FROM session_listens");
+            NT_VERIFY(recording.isValid());
+            NT_COMPARE(outboxQuery(fx.paths.outboxPath, "SELECT occurrence_id FROM session_listens").toString(), occurrence);
             ScrobbleDeliveryStore delivery(deliveryPath);
-            QVERIFY(delivery.stageSessionListen({listen.toStdString(), id.toStdString(), playbackSession.toStdString(),
-                recording.toString().toStdString(), occurrence.toStdString(), connection.toStdString()}));
+            NT_VERIFY(delivery.stageSessionListen({listen, id, playbackSession,
+                recording.toString(), occurrence, connection}));
         }
     }
 }
 
 void ExtensionLeasesReportingTest::selectedHistoryOwnsTheListen_data()
 {
-    QTest::addColumn<bool>("grantReports");
-    QTest::addColumn<bool>("refuseHistory");
-    QTest::newRow("metadata-fault-without-report-grant") << false << false;
-    QTest::newRow("metadata-fault-after-durable-report-start") << true << false;
-    QTest::newRow("history-refuses-before-commit") << true << true;
+    nt::addRow("metadata-fault-without-report-grant", false, false);
+    nt::addRow("metadata-fault-after-durable-report-start", true, false);
+    nt::addRow("history-refuses-before-commit", true, true);
 }
 
 void ExtensionLeasesReportingTest::selectedHistoryOwnsTheListen()
 {
-    QFETCH(bool, grantReports);
-    QFETCH(bool, refuseHistory);
-    const auto id = u"example.native-listen"_s;
+    const auto [grantReports, refuseHistory] = nt::fetch<bool, bool>();
+    const std::string id = "example.native-listen";
     HostFixture fx;
-    const auto previous = qgetenv("MUZAITEN_STATE_ROOT");
-    const auto restoreEnv = qScopeGuard([&] { qputenv("MUZAITEN_STATE_ROOT", previous); });
-    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.dir.path()));
+    const nt::ScopedEnv stateEnv("MUZAITEN_STATE_ROOT", fx.rootPath());
     const auto stores = StoreGeneration::select();
     fx.paths = ExtensionHost::defaultPaths(stores.profile());
-    QVERIFY(QDir().mkpath(QString::fromStdString(fx.paths.manifestDirs.front())));
-    QJsonArray required{u"actions"_s, u"media.resolve"_s};
-    if (grantReports) required.append(u"playback.report"_s);
-    QVERIFY(fx.addE1b(id, {}, required));
+    { std::error_code mkEc_; fs::create_directories(fx.paths.manifestDirs.front(), mkEc_); NT_VERIFY(!mkEc_); }
+    std::vector<std::string> required{"actions", "media.resolve"};
+    if (grantReports) required.push_back("playback.report");
+    NT_VERIFY(fx.addE1b(id, {}, required));
     const auto generation = GenerationId::mint();
     const auto path = HistoryPath::checked(stores.profile(), generation);
-    QVERIFY(path);
+    NT_VERIFY(path);
     {
         std::optional<CoreResult<void>> ready;
         DomainCoordinator seed(*path, DomainOpen::InitializePair, [&](auto result) { ready = std::move(result); });
-        QTRY_VERIFY(ready && *ready);
+        NT_TRY_VERIFY(ready && *ready);
         bool closed = false;
         seed.close([&] { closed = true; });
-        QTRY_VERIFY(closed);
+        NT_TRY_VERIFY(closed);
     }
 
-    const auto historyFile = selectedDatabase(stores.profile(), generation, u"history.sqlite"_s);
-    const auto count = u"SELECT count(*) FROM ops_command WHERE kind='native-listen'"_s;
-    const auto first = u"SELECT listen_id FROM ops_command WHERE kind='native-listen'"_s;
-    const auto mappings = u"SELECT count(*) FROM session_listens"_s;
-    const auto pending = u"SELECT count(*) FROM history_runtime WHERE kind='native-listen-association'"_s;
-    const auto writeFault = u"SELECT count(*) FROM sqlite_master WHERE name='refuse_session_stage'"_s;
+    const auto historyFile = selectedDatabase(stores.profile(), generation, "history.sqlite");
+    const std::string count = "SELECT count(*) FROM ops_command WHERE kind='native-listen'";
+    const std::string first = "SELECT listen_id FROM ops_command WHERE kind='native-listen'";
+    const std::string mappings = "SELECT count(*) FROM session_listens";
+    const std::string pending = "SELECT count(*) FROM history_runtime WHERE kind='native-listen-association'";
+    const std::string writeFault = "SELECT count(*) FROM sqlite_master WHERE name='refuse_session_stage'";
     const auto backend = [] { return new FakeBackend; };
-    QString delivery, listen, session, connection;
+    std::string delivery, listen, session, connection;
     {
         RuntimeHost runtime(RuntimeHost::Mode::Inline, backend);
-        muzaiten::test::NativeSignalSpy environment(runtime.environmentReady);
-        muzaiten::test::NativeSignalSpy stopped(runtime.stopped);
+        nt::SignalSpy environment(runtime.environmentReady);
+        nt::SignalSpy stopped(runtime.stopped);
         runtime.start(stores, generation);
-        QTRY_VERIFY(runtime.isReady());
-        delivery = QString::fromStdString(environment.first().first().value<RuntimeEnvironment>().scrobbleDelivery.file.path());
+        NT_TRY_VERIFY(runtime.isReady());
+        delivery = environment.arg<0>(0).scrobbleDelivery.file.path();
         auto *app = runtime.inlineRuntime();
         auto *host = app->extensionHost();
-        QTRY_VERIFY(host->isStorageHealthy());
-        QVERIFY(host->setEnabled(id.toStdString(), true, false, {"connections"}));
-        QVERIFY(muzaiten::jsonqt::boolField(
-            host->handleIpc("extensions-connect", muzaiten::native::Json{{"id", id.toStdString()}}), "ok"));
-        QTRY_VERIFY(std::ranges::any_of(host->extensions(), [&](const auto &extension) {
-            return extension.id == id.toStdString() && std::ranges::any_of(extension.connections, [](const auto &account) {
+        NT_TRY_VERIFY(host->isStorageHealthy());
+        NT_VERIFY(host->setEnabled(id, true, false, {"connections"}));
+        NT_VERIFY(nj::getBool(
+            host->handleIpc("extensions-connect", muzaiten::native::Json{{"id", id}}), "ok"));
+        NT_TRY_VERIFY(std::ranges::any_of(host->extensions(), [&](const auto &extension) {
+            return extension.id == id && std::ranges::any_of(extension.connections, [](const auto &account) {
                 return account.connected;
             });
         }));
-        app->player()->resetQueue({makeExtTrack(id, u"selected"_s)});
+        app->player()->resetQueue({makeExtTrack(id, "selected")});
         app->player()->playAt(0);
-        QTRY_COMPARE(app->backend()->state(), PlaybackBackend::State::Playing);
+        NT_TRY_COMPARE(app->backend()->state(), PlaybackBackend::State::Playing);
         auto *transport = static_cast<FakeBackend *>(app->backend());
         transport->advancePosition(1);
         transport->advancePosition(2);
-        session = QString::fromStdString(app->player()->currentPlaybackSessionId());
-        connection = QString::fromStdString(app->player()->activeSource().connectionId);
-        QVERIFY(!session.isEmpty() && !connection.isEmpty());
-        QVERIFY(!app->player()->activeSource().lease.valid());
-        QVERIFY(outboxQuery(delivery, uR"(CREATE TRIGGER refuse_session_stage BEFORE INSERT ON scrobble_meta
+        session = app->player()->currentPlaybackSessionId();
+        connection = app->player()->activeSource().connectionId;
+        NT_VERIFY(!session.empty() && !connection.empty());
+        NT_VERIFY(!app->player()->activeSource().lease.valid());
+        NT_VERIFY(outboxQuery(delivery, R"(CREATE TRIGGER refuse_session_stage BEFORE INSERT ON scrobble_meta
             WHEN NEW.key LIKE 'session-listen/%'
-            BEGIN SELECT RAISE(ABORT,'fixture metadata write failure'); END)"_s).isValid());
+            BEGIN SELECT RAISE(ABORT,'fixture metadata write failure'); END)").isValid());
 
         sqlite3 *writer = nullptr;
-        const auto releaseLock = qScopeGuard([&] { if (writer) sqlite3_close(writer); });
+        const auto releaseLock = nt::makeScopeGuard([&] { if (writer) sqlite3_close(writer); });
         if (refuseHistory) {
-            QCOMPARE(sqlite3_open_v2(QFile::encodeName(historyFile).constData(), &writer, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
-            QCOMPARE(sqlite3_exec(writer, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr), SQLITE_OK);
+            NT_COMPARE(sqlite3_open_v2(historyFile.c_str(), &writer, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+            NT_COMPARE(sqlite3_exec(writer, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr), SQLITE_OK);
         }
-        muzaiten::test::NativeSignalSpy notices(app->notice);
-        emit app->listenTracker()->listenReached(app->player()->currentTrack(), 1700000100);
+        nt::SignalSpy notices(app->notice);
+        app->listenTracker()->listenReached(app->player()->currentTrack(), 1700000100);
         if (refuseHistory) {
-            QTRY_VERIFY(std::ranges::any_of(notices, [](const auto &args) {
-                return args.first().toString().startsWith(u"Listening history write failed"_s);
+            NT_TRY_VERIFY(std::ranges::any_of(notices, [](const auto &args) {
+                return std::get<0>(args).starts_with("Listening history write failed");
             }));
-            QCOMPARE(sqlite3_exec(writer, "ROLLBACK", nullptr, nullptr, nullptr), SQLITE_OK);
+            NT_COMPARE(sqlite3_exec(writer, "ROLLBACK", nullptr, nullptr, nullptr), SQLITE_OK);
         } else {
-            QTRY_COMPARE(outboxQuery(historyFile, count).toInt(), 1);
+            NT_TRY_COMPARE(outboxQuery(historyFile, count).toInt(), 1);
             listen = outboxQuery(historyFile, first).toString();
-            QVERIFY(listen.startsWith(u"listen_"_s));
+            NT_VERIFY(listen.starts_with("listen_"));
         }
         runtime.shutdown();
-        QTRY_COMPARE(stopped.size(), 1);
-        QCOMPARE(stopped.first().first().toBool(), !refuseHistory);
+        NT_TRY_COMPARE(stopped.size(), 1);
+        NT_COMPARE(stopped.arg<0>(0), !refuseHistory);
     }
 
     RuntimeHost runtime(RuntimeHost::Mode::Inline, backend);
-    muzaiten::test::NativeSignalSpy stopped(runtime.stopped);
+    nt::SignalSpy stopped(runtime.stopped);
     runtime.start(stores, generation);
-    QTRY_VERIFY(runtime.isReady());
-    QCOMPARE(outboxQuery(delivery, writeFault).toInt(), 1);
-    QCOMPARE(outboxQuery(historyFile, count).toInt(), refuseHistory ? 0 : 1);
-    if (!refuseHistory) QCOMPARE(outboxQuery(historyFile, first).toString(), listen);
-    QCOMPARE(outboxQuery(historyFile, pending).toInt(), 0);
-    QCOMPARE(outboxQuery(fx.paths.outboxPath, mappings).toInt(), grantReports && !refuseHistory ? 1 : 0);
+    NT_TRY_VERIFY(runtime.isReady());
+    NT_COMPARE(outboxQuery(delivery, writeFault).toInt(), 1);
+    NT_COMPARE(outboxQuery(historyFile, count).toInt(), refuseHistory ? 0 : 1);
+    if (!refuseHistory) NT_COMPARE(outboxQuery(historyFile, first).toString(), listen);
+    NT_COMPARE(outboxQuery(historyFile, pending).toInt(), 0);
+    NT_COMPARE(outboxQuery(fx.paths.outboxPath, mappings).toInt(), grantReports && !refuseHistory ? 1 : 0);
     if (grantReports && !refuseHistory) {
-        QCOMPARE(outboxQuery(fx.paths.outboxPath, u"SELECT listen_id FROM session_listens"_s).toString(), listen);
-        QCOMPARE(outboxQuery(fx.paths.outboxPath, u"SELECT session FROM session_listens"_s).toString(), session);
-        QCOMPARE(outboxQuery(fx.paths.outboxPath, u"SELECT connection_id FROM session_listens"_s).toString(), connection);
+        NT_COMPARE(outboxQuery(fx.paths.outboxPath, "SELECT listen_id FROM session_listens").toString(), listen);
+        NT_COMPARE(outboxQuery(fx.paths.outboxPath, "SELECT session FROM session_listens").toString(), session);
+        NT_COMPARE(outboxQuery(fx.paths.outboxPath, "SELECT connection_id FROM session_listens").toString(), connection);
     }
     runtime.shutdown();
-    QTRY_COMPARE(stopped.size(), 1);
-    QVERIFY(stopped.first().first().toBool());
+    NT_TRY_COMPARE(stopped.size(), 1);
+    NT_VERIFY(stopped.arg<0>(0));
 }
 
 void ExtensionLeasesReportingTest::connectionlessBarePlaybackCreatesFlaggableCoreRecording()
 {
     HostFixture fx;
-    const auto previous = qgetenv("MUZAITEN_STATE_ROOT");
-    const auto restoreEnv = qScopeGuard([&] { qputenv("MUZAITEN_STATE_ROOT", previous); });
-    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.dir.path()));
+    const nt::ScopedEnv stateEnv("MUZAITEN_STATE_ROOT", fx.rootPath());
     const auto stores = StoreGeneration::select();
     fx.paths = ExtensionHost::defaultPaths(stores.profile());
-    QVERIFY(QDir().mkpath(QString::fromStdString(fx.paths.manifestDirs.front())));
+    { std::error_code mkEc_; fs::create_directories(fx.paths.manifestDirs.front(), mkEc_); NT_VERIFY(!mkEc_); }
 
-    const auto patchMetadataTitle = [&](const QString &extId, const QByteArray &title) {
-        QFile script(fx.dir.filePath(u"bin/"_s + extId + u".py"_s));
-        if (!script.open(QIODevice::ReadWrite)) return false;
-        QByteArray content = script.readAll();
-        const QByteArray anchor = "\"source_attribution\": \"Synthetic Provider Label\",\n";
-        const QByteArray replacement = anchor + "            \"metadata\": {\"title\": \"" + title + "\"},\n";
-        if (!content.contains(anchor)) return false;
-        content.replace(anchor, replacement);
-        if (!script.resize(0) || !script.seek(0)) return false;
-        return script.write(content) == content.size();
+    const auto patchMetadataTitle = [&](const std::string &extId, const std::string &title) {
+        const std::string scriptPath = fx.filePath("bin/" + extId + ".py");
+        auto content = nt::readFile(scriptPath);
+        if (!content) return false;
+        const std::string anchor = "\"source_attribution\": \"Synthetic Provider Label\",\n";
+        const std::string replacement = anchor + "            \"metadata\": {\"title\": \"" + title + "\"},\n";
+        const std::size_t pos = content->find(anchor);
+        if (pos == std::string::npos) return false;
+        content->replace(pos, anchor.size(), replacement);
+        return nt::writeFile(scriptPath, *content);
     };
-    const auto addYtmManifestFields = [&](const QString &extId) {
-        QFile manifestFile(QDir(QString::fromStdString(fx.paths.manifestDirs.front())).filePath(extId + u".extension.json"_s));
-        if (!manifestFile.open(QIODevice::ReadWrite)) return false;
-        auto manifest = QJsonDocument::fromJson(manifestFile.readAll()).object();
-        manifest.insert(u"services"_s, QJsonArray{u"youtube-music"_s, u"youtube"_s});
-        manifest.insert(u"service_items"_s, QJsonObject{{u"recording"_s, QJsonObject{
-            {u"service"_s, u"youtube"_s}, {u"item"_s, u"video"_s}, {u"playable"_s, true}}}});
-        const auto encoded = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
-        if (!manifestFile.resize(0) || !manifestFile.seek(0)) return false;
-        return manifestFile.write(encoded) == encoded.size();
+    const auto addYtmManifestFields = [&](const std::string &extId) {
+        const fs::path mfPath = fs::path(fx.paths.manifestDirs.front()) / (extId + ".extension.json");
+        auto raw = nt::readFile(mfPath);
+        if (!raw) return false;
+        auto parsed = nj::parseJsonObject(*raw);
+        if (!parsed) return false;
+        auto manifest = std::move(*parsed);
+        manifest["services"] = nj::Json::array({"youtube-music", "youtube"});
+        manifest["service_items"] = nj::Json{{"recording", nj::Json{
+            {"service", "youtube"}, {"item", "video"}, {"playable", true}}}};
+        return nt::writeFile(mfPath, nj::dumpJson(manifest));
     };
 
-    const auto connlessId = u"example.connectionless"_s;
-    const auto connectedId = u"example.connected"_s;
-    const auto signedOutId = u"example.signedout"_s;
-    const auto connlessItem = u"Abc_def-123"_s;
-    const auto connectedItem = u"ConnVid_001"_s;
-    QVERIFY(fx.addE1b(connlessId, {}, {u"actions"_s, u"media.resolve"_s}, {}));
-    QVERIFY(patchMetadataTitle(connlessId, "Connectionless synthetic track"));
-    QVERIFY(addYtmManifestFields(connlessId));
+    const std::string connlessId = "example.connectionless";
+    const std::string connectedId = "example.connected";
+    const std::string signedOutId = "example.signedout";
+    const std::string connlessItem = "Abc_def-123";
+    const std::string connectedItem = "ConnVid_001";
+    NT_VERIFY(fx.addE1b(connlessId, {}, {"actions", "media.resolve"}, {}));
+    NT_VERIFY(patchMetadataTitle(connlessId, "Connectionless synthetic track"));
+    NT_VERIFY(addYtmManifestFields(connlessId));
 
-    QVERIFY(fx.addE1b(connectedId, {}, {u"actions"_s, u"connections"_s, u"media.resolve"_s}, {}, u"acct-conn"_s));
-    QVERIFY(patchMetadataTitle(connectedId, "Connected synthetic track"));
-    QVERIFY(addYtmManifestFields(connectedId));
+    NT_VERIFY(fx.addE1b(connectedId, {}, {"actions", "connections", "media.resolve"}, {}, "acct-conn"));
+    NT_VERIFY(patchMetadataTitle(connectedId, "Connected synthetic track"));
+    NT_VERIFY(addYtmManifestFields(connectedId));
 
-    QVERIFY(fx.addE1b(signedOutId, {}, {u"actions"_s, u"connections"_s, u"media.resolve"_s}, {}, u"acct-out"_s));
-    QVERIFY(patchMetadataTitle(signedOutId, "Signed-out synthetic track"));
-    QVERIFY(addYtmManifestFields(signedOutId));
+    NT_VERIFY(fx.addE1b(signedOutId, {}, {"actions", "connections", "media.resolve"}, {}, "acct-out"));
+    NT_VERIFY(patchMetadataTitle(signedOutId, "Signed-out synthetic track"));
+    NT_VERIFY(addYtmManifestFields(signedOutId));
 
     const auto generation = GenerationId::mint();
     const auto history = HistoryPath::checked(stores.profile(), generation);
-    QVERIFY(history);
+    NT_VERIFY(history);
     {
         std::optional<CoreResult<void>> ready;
         DomainCoordinator seed(*history, DomainOpen::InitializePair, [&](auto result) { ready = std::move(result); });
-        QTRY_VERIFY(ready && *ready);
+        NT_TRY_VERIFY(ready && *ready);
         bool closed = false;
         seed.close([&] { closed = true; });
-        QTRY_VERIFY(closed);
+        NT_TRY_VERIFY(closed);
     }
 
     RuntimeHost runtime(RuntimeHost::Mode::Inline, [] { return new FakeBackend; });
-    muzaiten::test::NativeSignalSpy stopped(runtime.stopped);
+    nt::SignalSpy stopped(runtime.stopped);
     runtime.start(stores, generation);
-    QTRY_VERIFY(runtime.isReady());
+    NT_TRY_VERIFY(runtime.isReady());
     auto *app = runtime.inlineRuntime();
     auto *host = app->extensionHost();
-    QTRY_VERIFY(muzaiten::jsonqt::boolField(
+    NT_TRY_VERIFY(nj::getBool(
         host->handleIpc("extensions-status", muzaiten::native::Json::object()), "storage_ready"));
 
-    QVERIFY2(host->setEnabled(connlessId.toStdString(), true), host->lastError().c_str());
-    QVERIFY2(host->setEnabled(connectedId.toStdString(), true), host->lastError().c_str());
-    QVERIFY2(host->setEnabled(signedOutId.toStdString(), true), host->lastError().c_str());
-    QVERIFY(muzaiten::jsonqt::boolField(
-        host->handleIpc("extensions-connect", muzaiten::native::Json{{"id", connectedId.toStdString()}}), "ok"));
-    QString connectedAccount;
-    QTRY_VERIFY(!(connectedAccount = QString::fromStdString(host->activeConnectionId(connectedId.toStdString()))).isEmpty());
+    NT_VERIFY2(host->setEnabled(connlessId, true), host->lastError().c_str());
+    NT_VERIFY2(host->setEnabled(connectedId, true), host->lastError().c_str());
+    NT_VERIFY2(host->setEnabled(signedOutId, true), host->lastError().c_str());
+    NT_VERIFY(nj::getBool(
+        host->handleIpc("extensions-connect", muzaiten::native::Json{{"id", connectedId}}), "ok"));
+    std::string connectedAccount;
+    NT_TRY_VERIFY(!(connectedAccount = host->activeConnectionId(connectedId)).empty());
 
-    const auto declared = host->serviceRouting()->extension(connlessId.toStdString());
-    QVERIFY(declared.has_value());
-    QVERIFY(!declared->usesConnections);
-    QCOMPARE(declared->primaryService(), std::string("youtube-music"));
-    QVERIFY(declared->playableServiceItem().has_value());
-    QVERIFY(host->activeConnectionId(connlessId.toStdString()).empty());
+    const auto declared = host->serviceRouting()->extension(connlessId);
+    NT_VERIFY(declared.has_value());
+    NT_VERIFY(!declared->usesConnections);
+    NT_COMPARE(declared->primaryService(), std::string("youtube-music"));
+    NT_VERIFY(declared->playableServiceItem().has_value());
+    NT_VERIFY(host->activeConnectionId(connlessId).empty());
 
-    const auto file = selectedDatabase(stores.profile(), generation, u"core.sqlite"_s);
-    const auto queryId = [&](const QString &ext, const QString &acct, const QString &svc,
-                             const QString &itemKind, const QString &key, const QString &recKind) {
-        return outboxQuery(file, uR"(SELECT COALESCE((SELECT public_id FROM ops_observation_identity
+    const auto file = selectedDatabase(stores.profile(), generation, "core.sqlite");
+    const auto queryId = [&](const std::string &ext, const std::string &acct, const std::string &svc,
+                             const std::string &itemKind, const std::string &key, const std::string &recKind) {
+        return outboxQuery(file, R"(SELECT COALESCE((SELECT public_id FROM ops_observation_identity
             WHERE scope = 1 AND extension = ? AND account = ? AND service = ? AND item = ?
-              AND opaque_key = ? AND record_kind = ?), ''))"_s,
+              AND opaque_key = ? AND record_kind = ?), ''))",
             {ext, acct, svc, itemKind, key, recKind}).toString();
     };
 
     // Part 1: Connectionless bare playback commits under scope=1, account='@extension' with private-metadata/1,
     // accepted listing-of, zero identified-by, durable recording, and durable never_radio flag.
     Track connlessTrack;
-    connlessTrack.path = MediaRef{connlessId.toStdString(), connlessItem.toStdString()}.toUri();
-    QVERIFY(connlessTrack.extensionConnectionId.empty());
-    QVERIFY(connlessTrack.extensionListingId.empty());
-    QVERIFY(!connlessTrack.extensionListing.has_value());
-    QVERIFY(!connlessTrack.localCatalogue.has_value());
+    connlessTrack.path = MediaRef{connlessId, connlessItem}.toUri();
+    NT_VERIFY(connlessTrack.extensionConnectionId.empty());
+    NT_VERIFY(connlessTrack.extensionListingId.empty());
+    NT_VERIFY(!connlessTrack.extensionListing.has_value());
+    NT_VERIFY(!connlessTrack.localCatalogue.has_value());
 
     app->player()->resetQueue({connlessTrack});
     app->player()->playAt(0);
-    QTRY_COMPARE(app->backend()->state(), PlaybackBackend::State::Playing);
-    QCOMPARE(QString::fromStdString(app->player()->currentTrack().title), u"Connectionless synthetic track"_s);
-    QVERIFY(app->player()->activeSource().connectionId.empty());
-    QVERIFY(app->player()->activeSource().listingId.empty());
+    NT_TRY_COMPARE(app->backend()->state(), PlaybackBackend::State::Playing);
+    NT_COMPARE(app->player()->currentTrack().title, "Connectionless synthetic track");
+    NT_VERIFY(app->player()->activeSource().connectionId.empty());
+    NT_VERIFY(app->player()->activeSource().listingId.empty());
 
-    QString recId;
-    QString lstId;
-    QTRY_VERIFY((recId = queryId(connlessId, u"@extension"_s, u"youtube"_s, u"video"_s, connlessItem, u"recording"_s))
-                    .startsWith(u"recording_"_s));
-    QTRY_VERIFY((lstId = queryId(connlessId, u"@extension"_s, u"youtube-music"_s, u"video"_s, connlessItem, u"listing"_s))
-                    .startsWith(u"listing_"_s));
-    QCOMPARE(outboxQuery(file, u"SELECT count(*) FROM ops_observation_identity WHERE account = 'media'"_s).toInt(), 0);
-    QCOMPARE(outboxQuery(file, u"SELECT count(*) FROM ops_observation_identity WHERE scope = 0"_s).toInt(), 0);
+    std::string recId;
+    std::string lstId;
+    NT_TRY_VERIFY((recId = queryId(connlessId, "@extension", "youtube", "video", connlessItem, "recording"))
+                    .starts_with("recording_"));
+    NT_TRY_VERIFY((lstId = queryId(connlessId, "@extension", "youtube-music", "video", connlessItem, "listing"))
+                    .starts_with("listing_"));
+    NT_COMPARE(outboxQuery(file, "SELECT count(*) FROM ops_observation_identity WHERE account = 'media'").toInt(), 0);
+    NT_COMPARE(outboxQuery(file, "SELECT count(*) FROM ops_observation_identity WHERE scope = 0").toInt(), 0);
 
     {
         const auto held = CoreStore::open(history->corePath());
-        QVERIFY(held);
-        const auto recRow = held->find(recId.toStdString());
-        QVERIFY(recRow && *recRow);
-        QCOMPARE(QString::fromStdString((*recRow)->kind), u"recording"_s);
+        NT_VERIFY(held);
+        const auto recRow = held->find(recId);
+        NT_VERIFY(recRow && *recRow);
+        NT_COMPARE((*recRow)->kind, "recording");
 
-        const auto lstRow = held->find(lstId.toStdString());
-        QVERIFY(lstRow && *lstRow);
+        const auto lstRow = held->find(lstId);
+        NT_VERIFY(lstRow && *lstRow);
         const auto lstBody = decodeRecord((*lstRow)->body);
-        QCOMPARE(QString::fromStdString(std::string(textMember(lstBody, "scope"))), u"account"_s);
-        QCOMPARE(QString::fromStdString(std::string(textMember(lstBody, "service"))), u"youtube-music"_s);
-        QCOMPARE(QString::fromStdString(std::string(textMember(lstBody, "key"))), connlessItem);
-        QCOMPARE(QString::fromStdString(std::string(textMember(lstBody, "instance"))),
-                 connlessId + u"/@extension/video/recording"_s);
+        NT_COMPARE(std::string(textMember(lstBody, "scope")), "account");
+        NT_COMPARE(std::string(textMember(lstBody, "service")), "youtube-music");
+        NT_COMPARE(std::string(textMember(lstBody, "key")), connlessItem);
+        NT_COMPARE(std::string(textMember(lstBody, "instance")),
+                 connlessId + "/@extension/video/recording");
 
-        const auto resolved = held->recordingForHeldListing(lstId.toStdString());
-        QVERIFY(resolved && resolved->has_value());
-        QCOMPARE(QString::fromStdString(**resolved), recId);
+        const auto resolved = held->recordingForHeldListing(lstId);
+        NT_VERIFY(resolved && resolved->has_value());
+        NT_COMPARE(**resolved, recId);
 
-        const auto linkHead = held->linkHeads({lstId.toStdString(), "listing-of", EntityTarget{recId.toStdString()}});
-        QVERIFY(linkHead.has_value());
-        QCOMPARE(linkHead->state, LinkState::Accepted);
+        const auto linkHead = held->linkHeads({lstId, "listing-of", EntityTarget{recId}});
+        NT_VERIFY(linkHead.has_value());
+        NT_COMPARE(linkHead->state, LinkState::Accepted);
 
         const auto evCount = outboxQuery(file,
-            u"SELECT count(*) FROM record WHERE kind = 'evidence'"_s).toInt();
-        QVERIFY(evCount >= 1);
+            "SELECT count(*) FROM record WHERE kind = 'evidence'").toInt();
+        NT_VERIFY(evCount >= 1);
         const auto idByCount = outboxQuery(file,
-            u"SELECT count(*) FROM link_key WHERE relation = 'identified-by'"_s).toInt();
-        QCOMPARE(idByCount, 0);
+            "SELECT count(*) FROM link_key WHERE relation = 'identified-by'").toInt();
+        NT_COMPARE(idByCount, 0);
     }
 
     std::vector<std::string> changed;
-    QVERIFY(app->setTrackFlagForSong(connlessTrack.path, "never_radio", true, &changed));
-    QCOMPARE(changed, std::vector<std::string>{connlessTrack.path});
+    NT_VERIFY(app->setTrackFlagForSong(connlessTrack.path, "never_radio", true, &changed));
+    NT_COMPARE(changed, std::vector<std::string>{connlessTrack.path});
 
     // Part 2 (Connected-extension control): A connected extension's bare playback lands on its active connection ID
     // and never on @extension; a signed-out connection-capable extension refuses admission instead of using @extension.
     Track connTrack;
-    connTrack.path = MediaRef{connectedId.toStdString(), connectedItem.toStdString()}.toUri();
+    connTrack.path = MediaRef{connectedId, connectedItem}.toUri();
     app->player()->resetQueue({connTrack});
     app->player()->playAt(0);
-    QTRY_COMPARE(app->backend()->state(), PlaybackBackend::State::Playing);
-    QCOMPARE(QString::fromStdString(app->player()->currentTrack().title), u"Connected synthetic track"_s);
-    QTRY_VERIFY(queryId(connectedId, connectedAccount, u"youtube"_s, u"video"_s, connectedItem, u"recording"_s)
-                    .startsWith(u"recording_"_s));
-    QTRY_VERIFY(queryId(connectedId, connectedAccount, u"youtube-music"_s, u"video"_s, connectedItem, u"listing"_s)
-                    .startsWith(u"listing_"_s));
-    QCOMPARE(outboxQuery(file,
-        u"SELECT count(*) FROM ops_observation_identity WHERE extension = ? AND account = '@extension'"_s,
+    NT_TRY_COMPARE(app->backend()->state(), PlaybackBackend::State::Playing);
+    NT_COMPARE(app->player()->currentTrack().title, "Connected synthetic track");
+    NT_TRY_VERIFY(queryId(connectedId, connectedAccount, "youtube", "video", connectedItem, "recording")
+                    .starts_with("recording_"));
+    NT_TRY_VERIFY(queryId(connectedId, connectedAccount, "youtube-music", "video", connectedItem, "listing")
+                    .starts_with("listing_"));
+    NT_COMPARE(outboxQuery(file,
+        "SELECT count(*) FROM ops_observation_identity WHERE extension = ? AND account = '@extension'",
         {connectedId}).toInt(), 0);
 
     Track signedOutTrack;
-    signedOutTrack.path = MediaRef{signedOutId.toStdString(), "OutVid_0001"}.toUri();
+    signedOutTrack.path = MediaRef{signedOutId, "OutVid_0001"}.toUri();
     signedOutTrack.title = "Signed-out synthetic track";
     const auto refused = host->prepareExtensionTrackObservation(signedOutTrack);
-    QVERIFY(!refused.has_value());
-    QCOMPARE(outboxQuery(file,
-        u"SELECT count(*) FROM ops_observation_identity WHERE extension = ? AND account = '@extension'"_s,
+    NT_VERIFY(!refused.has_value());
+    NT_COMPARE(outboxQuery(file,
+        "SELECT count(*) FROM ops_observation_identity WHERE extension = ? AND account = '@extension'",
         {signedOutId}).toInt(), 0);
 
     runtime.shutdown();
-    QTRY_COMPARE(stopped.size(), 1);
-    QVERIFY(stopped.first().first().toBool());
+    NT_TRY_COMPARE(stopped.size(), 1);
+    NT_VERIFY(stopped.arg<0>(0));
 }
 
 // Exercises two helper processes, an account rotation, and 30+ Core read, enqueue,
 // and link-proposal round trips without fixed sleeps (~2 s total).
 void ExtensionLeasesReportingTest::listingOwnershipEnforcesPublicManifestAndAccountScope()
 {
-    const QString ownerId = u"example.owner"_s;
-    const QString otherId = u"example.other"_s;
+    const std::string ownerId = "example.owner";
+    const std::string otherId = "example.other";
     HostFixture fx;
-    QVERIFY(fx.dir.isValid());
-    QVERIFY(fx.addE1b(ownerId, {}, {u"actions"_s, u"media.resolve"_s},
-                      {u"connections"_s, u"library.read"_s, u"library.command"_s}, u"acct-A"_s));
-    QVERIFY(fx.addE1b(otherId, {}, {u"actions"_s, u"media.resolve"_s},
-                      {u"connections"_s, u"library.read"_s, u"library.command"_s}, u"acct-other"_s));
-    const auto setServices = [&](const QString &extId, const QJsonArray &services) {
-        QFile mf(QDir(QString::fromStdString(fx.paths.manifestDirs.front())).filePath(extId + u".extension.json"_s));
-        if (!mf.open(QIODevice::ReadWrite)) return false;
-        auto obj = QJsonDocument::fromJson(mf.readAll()).object();
-        obj.insert(u"services"_s, services);
-        const auto encoded = QJsonDocument(obj).toJson(QJsonDocument::Compact);
-        return mf.resize(0) && mf.seek(0) && mf.write(encoded) == encoded.size();
+    NT_VERIFY(fx.dir.isValid());
+    NT_VERIFY(fx.addE1b(ownerId, {}, {"actions", "media.resolve"},
+                      {"connections", "library.read", "library.command"}, "acct-A"));
+    NT_VERIFY(fx.addE1b(otherId, {}, {"actions", "media.resolve"},
+                      {"connections", "library.read", "library.command"}, "acct-other"));
+    const auto setServices = [&](const std::string &extId, const nj::Json &services) {
+        const fs::path mfPath = fs::path(fx.paths.manifestDirs.front()) / (extId + ".extension.json");
+        auto raw = nt::readFile(mfPath);
+        if (!raw) return false;
+        auto parsed = nj::parseJsonObject(*raw);
+        if (!parsed) return false;
+        (*parsed)["services"] = services;
+        return nt::writeFile(mfPath, nj::dumpJson(*parsed));
     };
-    QVERIFY(setServices(ownerId, QJsonArray{u"youtube-music"_s}));
-    QVERIFY(setServices(otherId, QJsonArray{u"qobuz"_s}));
-    QVERIFY(fx.start());
+    NT_VERIFY(setServices(ownerId, nj::Json::array({"youtube-music"})));
+    NT_VERIFY(setServices(otherId, nj::Json::array({"qobuz"})));
+    NT_VERIFY(fx.start());
 
     auto profile = AppPaths::Profile{};
-    profile.root = QFileInfo(fx.dir.path()).canonicalFilePath().toStdString();
-    profile.data = fx.dir.filePath(u"core-data"_s).toStdString();
-    profile.state = fx.dir.filePath(u"core-state"_s).toStdString();
-    profile.cache = fx.dir.filePath(u"core-cache"_s).toStdString();
-    profile.config = fx.dir.filePath(u"core-config"_s).toStdString();
+    profile.root = canonicalOrString(fx.rootPath());
+    profile.data = fx.filePath("core-data");
+    profile.state = fx.filePath("core-state");
+    profile.cache = fx.filePath("core-cache");
+    profile.config = fx.filePath("core-config");
     for (const auto &d : {profile.data, profile.state, profile.cache, profile.config}) {
-        const QString qd = QString::fromStdString(d);
-        QVERIFY(QDir().mkpath(qd));
-        QVERIFY(QFile::setPermissions(qd, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        const std::string qd = d;
+        { std::error_code mkEc_; fs::create_directories(qd, mkEc_); NT_VERIFY(!mkEc_); }
+        NT_VERIFY(::chmod(qd.c_str(), 0700) == 0);
     }
     const auto gen = GenerationId::mint();
     const auto corePath = CorePath::checked(profile, gen);
     const auto histPath = HistoryPath::checked(profile, gen);
-    QVERIFY(corePath && histPath);
+    NT_VERIFY(corePath && histPath);
 
     std::optional<CoreResult<void>> ready;
     DomainCoordinator coordinator(*histPath, DomainOpen::InitializePair, [&](auto r) { ready = std::move(r); });
-    QTRY_VERIFY(ready && *ready);
+    NT_TRY_VERIFY(ready && *ready);
     fx.host->bindCatalogueOwner(coordinator);
 
     auto *backend = new FakeBackend();
@@ -2500,12 +2676,12 @@ void ExtensionLeasesReportingTest::listingOwnershipEnforcesPublicManifestAndAcco
         .beginEnqueue = [&](bool playNext) { return session.beginExtensionEnqueue(playNext); },
     });
 
-    QVERIFY(fx.enableAndConnect(ownerId, {u"connections"_s, u"library.read"_s, u"library.command"_s}));
-    QVERIFY(fx.enableAndConnect(otherId, {u"connections"_s, u"library.read"_s, u"library.command"_s}));
+    NT_VERIFY(fx.enableAndConnect(ownerId, {"connections", "library.read", "library.command"}));
+    NT_VERIFY(fx.enableAndConnect(otherId, {"connections", "library.read", "library.command"}));
     const auto connAOpt = fx.activeConnection(ownerId);
     const auto connOtherOpt = fx.activeConnection(otherId);
-    QVERIFY(connAOpt && connOtherOpt);
-    const QString connA = QString::fromStdString(connAOpt->ref.id);
+    NT_VERIFY(connAOpt && connOtherOpt);
+    const std::string connA = connAOpt->ref.id;
 
     const std::string recPubYtm = TypeId::mint("recording").format();
     const std::string lstPubYtm = TypeId::mint("listing").format();
@@ -2523,17 +2699,17 @@ void ExtensionLeasesReportingTest::listingOwnershipEnforcesPublicManifestAndAcco
         std::optional<CoreResult<CoreCommandOutcome>> out;
         auto req = coordinator.submit(coordinator.aliveToken(), std::move(cmd), [&](auto r) { out = std::move(r); });
         if (!req) return std::unexpected(req.error());
-        if (!QTest::qWaitFor([&] { return out.has_value(); }, 5000))
+        if (!nt::waitFor([&] { return out.has_value(); }, 5000))
             return std::unexpected(CoreError{CoreErrorCode::Cancelled, "timeout"});
         return *out;
     };
 
     {
         auto coreSnap = CoreStore::open(*corePath);
-        QVERIFY(coreSnap);
+        NT_VERIFY(coreSnap);
         const auto install = coreSnap->installation();
-        QVERIFY(install);
-        const auto nowMs = static_cast<std::uint64_t>(QDateTime::currentMSecsSinceEpoch());
+        NT_VERIFY(install);
+        const auto nowMs = static_cast<std::uint64_t>(currentEpochMs());
         auto makeAnchor = [](std::string_view eid) {
             auto m = object();
             setMember(m, "id", stringValue(eid));
@@ -2577,24 +2753,24 @@ void ExtensionLeasesReportingTest::listingOwnershipEnforcesPublicManifestAndAcco
         batch.records.push_back({RecordKind::Listing, makePublicListing(lstPubYtm, "youtube-music", "ytm-pub-1")});
         batch.records.push_back({RecordKind::Listing, makePublicListing(lstPubQobuz, "qobuz", "qobuz-pub-1")});
         batch.records.push_back({RecordKind::Listing, makeAccountListing(
-            lstAcctA, "youtube-music", "acct-a-1", ownerId.toStdString() + "/" + connA.toStdString() + "/video/recording")});
+            lstAcctA, "youtube-music", "acct-a-1", ownerId + "/" + connA + "/video/recording")});
         batch.records.push_back({RecordKind::Listing, makeAccountListing(
-            lstBadInst, "youtube-music", "bad-inst-1", ownerId.toStdString() + "/wrong-conn/video/recording")});
+            lstBadInst, "youtube-music", "bad-inst-1", ownerId + "/wrong-conn/video/recording")});
         batch.records.push_back({RecordKind::Listing, makeAccountListing(
-            lstExtOwned, "youtube-music", "ext-own-1", ownerId.toStdString() + "/@extension/video/recording")});
+            lstExtOwned, "youtube-music", "ext-own-1", ownerId + "/@extension/video/recording")});
         batch.records.push_back({RecordKind::Link, makeLink(lstPubYtm, recPubYtm)});
         batch.records.push_back({RecordKind::Link, makeLink(lstPubQobuz, recPubQobuz)});
         batch.records.push_back({RecordKind::Link, makeLink(lstAcctA, recAcctA)});
         batch.records.push_back({RecordKind::Link, makeLink(lstBadInst, recBadInst)});
         batch.records.push_back({RecordKind::Link, makeLink(lstExtOwned, recExtOwned)});
         const auto seeded = submitSync({TypeId::mint("ext").format(), std::move(batch), {}});
-        QVERIFY2(seeded.has_value(), seeded ? "" : seeded.error().detail.c_str());
+        NT_VERIFY2(seeded.has_value(), seeded ? "" : seeded.error().detail.c_str());
 
         for (const auto &[rec, score] : std::array<std::pair<std::string, unsigned>, 4>{{
                  {recPubYtm, 85U}, {recPubQobuz, 75U}, {recAcctA, 90U}, {recExtOwned, 70U}}}) {
             const auto rated = submitSync({TypeId::mint("edit").format(),
                 EditAnnotation{install->listener, rec, static_cast<std::int64_t>(nowMs), RatingEdit{score}}, {}});
-            QVERIFY(rated.has_value());
+            NT_VERIFY(rated.has_value());
         }
     }
 
@@ -2602,89 +2778,89 @@ void ExtensionLeasesReportingTest::listingOwnershipEnforcesPublicManifestAndAcco
     {
         bool flushed = false;
         coordinator.flush(coordinator.aliveToken(), [&](bool) { flushed = true; });
-        QTRY_VERIFY(flushed);
-        const auto dbFile = QString::fromStdString(corePath->filePath());
-        const auto insertObs = [&](const QString &acct, const QString &key, const std::string &lid) {
+        NT_TRY_VERIFY(flushed);
+        const auto dbFile = corePath->filePath();
+        const auto insertObs = [&](const std::string &acct, const std::string &key, const std::string &lid) {
             return outboxQuery(dbFile,
-                u"INSERT INTO ops_observation_identity(scope,extension,account,service,item,opaque_key,record_kind,public_id) "
-                u"VALUES(1, ?, ?, 'youtube-music', 'video', ?, 'listing', ?)"_s,
-                {ownerId, acct, key, QString::fromStdString(lid)}).isValid();
+                "INSERT INTO ops_observation_identity(scope,extension,account,service,item,opaque_key,record_kind,public_id) "
+                "VALUES(1, ?, ?, 'youtube-music', 'video', ?, 'listing', ?)",
+                {ownerId, acct, key, lid}).isValid();
         };
-        QVERIFY(insertObs(connA, u"acct-a-1"_s, lstAcctA));
-        QVERIFY(insertObs(connA, u"bad-inst-1"_s, lstBadInst));
-        QVERIFY(insertObs(u"@extension"_s, u"ext-own-1"_s, lstExtOwned));
+        NT_VERIFY(insertObs(connA, "acct-a-1", lstAcctA));
+        NT_VERIFY(insertObs(connA, "bad-inst-1", lstBadInst));
+        NT_VERIFY(insertObs("@extension", "ext-own-1", lstExtOwned));
     }
 
     // An accepted enqueue changes the live queue, and the queue session saves
     // it to Core after a debounce, advancing the frontier. Saving it first
     // keeps that write from landing between this read and the command.
-    auto currentFrontier = [&]() -> qint64 {
+    auto currentFrontier = [&]() -> std::int64_t {
         std::optional<bool> saved;
         session.flushCoreQueue([&](bool ok) { saved = ok; });
-        if (!QTest::qWaitFor([&] { return saved.has_value(); }, 5000) || !*saved) return -1;
+        if (!nt::waitFor([&] { return saved.has_value(); }, 5000) || !*saved) return -1;
         const auto snap = CoreStore::open(*corePath);
         if (!snap) return -1;
         const auto inst = snap->installation();
-        return inst ? static_cast<qint64>(inst->frontier) : -1;
+        return inst ? static_cast<std::int64_t>(inst->frontier) : -1;
     };
     int opSeq = 0;
-    const auto errorCode = [](const QJsonObject &reply) {
-        return reply.value(u"error"_s).toObject().value(u"code"_s).toString();
+    const auto errorCode = [](const nj::Json &reply) {
+        return nj::getString(nj::getObjectOrEmpty(reply, "error"), "code");
     };
-    const auto checkRead = [&](const QString &ext, const std::string &listing, bool expectAllowed, int expectedScore = 0) {
-        const auto src = fx.callAction(ext, u"lib-read"_s, {
-            {u"query"_s, u"sources"_s}, {u"listings"_s, QJsonArray{QString::fromStdString(listing)}},
+    const auto checkRead = [&](const std::string &ext, const std::string &listing, bool expectAllowed, int expectedScore = 0) {
+        const auto src = fx.callAction(ext, "lib-read", {
+            {"query", "sources"}, {"listings", nj::Json::array({listing})},
         });
-        const auto pers = fx.callAction(ext, u"lib-read"_s, {
-            {u"query"_s, u"personal"_s}, {u"listings"_s, QJsonArray{QString::fromStdString(listing)}},
-        });
-        if (expectAllowed) {
-            QVERIFY2(src.contains(u"result"_s), QJsonDocument(src).toJson(QJsonDocument::Compact).constData());
-            QVERIFY2(pers.contains(u"result"_s), QJsonDocument(pers).toJson(QJsonDocument::Compact).constData());
-            const auto items = pers.value(u"result"_s).toObject().value(u"items"_s).toArray();
-            QCOMPARE(items.size(), 1);
-            QCOMPARE(items.first().toObject().value(u"rating"_s).toObject().value(u"score"_s).toInt(), expectedScore);
-        } else {
-            QCOMPARE(errorCode(src), u"scope_denied"_s);
-            QCOMPARE(errorCode(pers), u"scope_denied"_s);
-        }
-    };
-    const auto checkEnqueue = [&](const QString &ext, const std::string &listing, bool expectAllowed) {
-        const auto rev = currentFrontier();
-        QVERIFY(rev >= 0);
-        const auto reply = fx.callAction(ext, u"lib-command"_s, {
-            {u"operation_id"_s, QStringLiteral("op-enq-%1").arg(++opSeq)},
-            {u"command"_s, u"enqueue"_s},
-            {u"expected_revision"_s, rev},
-            {u"args"_s, QJsonObject{{u"items"_s, QJsonArray{QJsonObject{
-                {u"item"_s, QStringLiteral("item-%1").arg(opSeq)},
-                {u"listing"_s, QString::fromStdString(listing)},
-                {u"title"_s, u"Owned Check"_s},
-            }}}}},
+        const auto pers = fx.callAction(ext, "lib-read", {
+            {"query", "personal"}, {"listings", nj::Json::array({listing})},
         });
         if (expectAllowed) {
-            QVERIFY2(reply.contains(u"result"_s), QJsonDocument(reply).toJson(QJsonDocument::Compact).constData());
+            NT_VERIFY2(src.contains("result"), nj::dumpJson(src).c_str());
+            NT_VERIFY2(pers.contains("result"), nj::dumpJson(pers).c_str());
+            const auto items = nj::getArrayOrEmpty(nj::getObjectOrEmpty(pers, "result"), "items");
+            NT_COMPARE(items.size(), 1);
+            NT_COMPARE(nj::getInt(nj::getObjectOrEmpty(items.front(), "rating"), "score"), expectedScore);
         } else {
-            QCOMPARE(errorCode(reply), u"scope_denied"_s);
+            NT_COMPARE(errorCode(src), "scope_denied");
+            NT_COMPARE(errorCode(pers), "scope_denied");
         }
     };
-    const auto checkProposeLink = [&](const QString &ext, const std::string &listing, bool expectAllowed) {
+    const auto checkEnqueue = [&](const std::string &ext, const std::string &listing, bool expectAllowed) {
         const auto rev = currentFrontier();
-        QVERIFY(rev >= 0);
-        const auto reply = fx.callAction(ext, u"lib-command"_s, {
-            {u"operation_id"_s, QStringLiteral("op-link-%1").arg(++opSeq)},
-            {u"command"_s, u"propose-link"_s},
-            {u"expected_revision"_s, rev},
-            {u"args"_s, QJsonObject{
-                {u"listing"_s, QString::fromStdString(listing)},
-                {u"recording"_s, QString::fromStdString(recTarget)},
-                {u"evidence"_s, QJsonObject{{u"isrc"_s, u"GBARL9300135"_s}, {u"confidence"_s, 90}}},
+        NT_VERIFY(rev >= 0);
+        const auto reply = fx.callAction(ext, "lib-command", {
+            {"operation_id", "op-enq-" + std::to_string(++opSeq)},
+            {"command", "enqueue"},
+            {"expected_revision", rev},
+            {"args", nj::Json{{"items", nj::Json::array({nj::Json{
+                {"item", "item-" + std::to_string(opSeq)},
+                {"listing", listing},
+                {"title", "Owned Check"},
+            }})}}},
+        });
+        if (expectAllowed) {
+            NT_VERIFY2(reply.contains("result"), nj::dumpJson(reply).c_str());
+        } else {
+            NT_COMPARE(errorCode(reply), "scope_denied");
+        }
+    };
+    const auto checkProposeLink = [&](const std::string &ext, const std::string &listing, bool expectAllowed) {
+        const auto rev = currentFrontier();
+        NT_VERIFY(rev >= 0);
+        const auto reply = fx.callAction(ext, "lib-command", {
+            {"operation_id", "op-link-" + std::to_string(++opSeq)},
+            {"command", "propose-link"},
+            {"expected_revision", rev},
+            {"args", nj::Json{
+                {"listing", listing},
+                {"recording", recTarget},
+                {"evidence", nj::Json{{"isrc", "GBARL9300135"}, {"confidence", 90}}},
             }},
         });
         if (expectAllowed) {
-            QVERIFY2(reply.contains(u"result"_s), QJsonDocument(reply).toJson(QJsonDocument::Compact).constData());
+            NT_VERIFY2(reply.contains("result"), nj::dumpJson(reply).c_str());
         } else {
-            QCOMPARE(errorCode(reply), u"scope_denied"_s);
+            NT_COMPARE(errorCode(reply), "scope_denied");
         }
     };
 
@@ -2733,8 +2909,8 @@ void ExtensionLeasesReportingTest::listingOwnershipEnforcesPublicManifestAndAcco
     // 3. Account-switch control: switch example.owner from acct-A (connA) to acct-B (connB).
     //    Declared public youtube-music remains authorized across all three surfaces, while
     //    Account A's private listing becomes scope_denied across all three.
-    fx.callAction(ownerId, u"switch-account"_s, {{u"account"_s, u"acct-B"_s}});
-    QTRY_VERIFY(fx.activeConnection(ownerId) && fx.activeConnection(ownerId)->ref.id != connA);
+    fx.callAction(ownerId, "switch-account", {{"account", "acct-B"}});
+    NT_TRY_VERIFY(fx.activeConnection(ownerId) && fx.activeConnection(ownerId)->ref.id != connA);
 
     checkRead(ownerId, lstPubYtm, true, 85);
     checkEnqueue(ownerId, lstPubYtm, true);
@@ -2746,8 +2922,8 @@ void ExtensionLeasesReportingTest::listingOwnershipEnforcesPublicManifestAndAcco
 
     bool closed = false;
     coordinator.close([&] { closed = true; });
-    QTRY_VERIFY(closed);
-    QVERIFY(fx.close());
+    NT_TRY_VERIFY(closed);
+    NT_VERIFY(fx.close());
 }
 
 void ExtensionLeasesReportingTest::outboxDurabilityLocalFailureStopsAdmissionUpstreamOutageContinues()
@@ -2755,92 +2931,92 @@ void ExtensionLeasesReportingTest::outboxDurabilityLocalFailureStopsAdmissionUps
     // Part A: Failed local outbox storage MUST stop admission of new reportable playback.
     {
         HostFixture badStore;
-        QVERIFY(badStore.dir.isValid());
-        QVERIFY(badStore.addE1b(u"example.storefail"_s));
-        QVERIFY(badStore.start());
-        QVERIFY(badStore.host->setEnabled("example.storefail", true));
-        QVERIFY(badStore.close());
+        NT_VERIFY(badStore.dir.isValid());
+        NT_VERIFY(badStore.addE1b("example.storefail"));
+        NT_VERIFY(badStore.start());
+        NT_VERIFY(badStore.host->setEnabled("example.storefail", true));
+        NT_VERIFY(badStore.close());
 
         // The approved provider restarts with a path that cannot hold the outbox.
-        badStore.paths.outboxPath = badStore.dir.filePath(u"unavailable.sqlite"_s).toStdString();
-        QVERIFY(QDir().mkpath(QString::fromStdString(badStore.paths.outboxPath)));
-        QVERIFY(badStore.start(/*expectStorageReady=*/false));
-        QTRY_COMPARE(badStore.host->serviceRouting()->connectionStorage(),
+        badStore.paths.outboxPath = badStore.filePath("unavailable.sqlite");
+        { std::error_code mkEc_; fs::create_directories(badStore.paths.outboxPath, mkEc_); NT_VERIFY(!mkEc_); }
+        NT_VERIFY(badStore.start(/*expectStorageReady=*/false));
+        NT_TRY_COMPARE(badStore.host->serviceRouting()->connectionStorage(),
                      ServiceRoutingTable::ConnectionStorage::Unavailable);
-        QVERIFY(!badStore.host->isStorageHealthy());
+        NT_VERIFY(!badStore.host->isStorageHealthy());
         std::string err;
-        QVERIFY(!badStore.host->canAdmitReportablePlayback("example.storefail", &err));
-        QVERIFY(!err.empty());
+        NT_VERIFY(!badStore.host->canAdmitReportablePlayback("example.storefail", &err));
+        NT_VERIFY(!err.empty());
 
         auto *backend = new FakeBackend();
         PlayerCore player(backend);
         player.setMediaResolver(&badStore.host->resolver());
-        muzaiten::test::NativeSignalSpy skipped(player.trackStartSkipped);
-        player.resetQueue({makeExtTrack(u"example.storefail"_s, u"item-1"_s)});
+        nt::SignalSpy skipped(player.trackStartSkipped);
+        player.resetQueue({makeExtTrack("example.storefail", "item-1")});
         player.playAt(0);
-        QVERIFY(QTest::qWaitFor([&] { return skipped.count() == 1; }, 5000));
-        QCOMPARE(backend->state(), PlaybackBackend::State::Stopped);
-        QVERIFY(backend->playUrls.isEmpty());
+        NT_VERIFY(nt::waitFor([&] { return skipped.count() == 1; }, 5000));
+        NT_COMPARE(backend->state(), PlaybackBackend::State::Stopped);
+        NT_VERIFY(backend->playUrls.empty());
     }
 
     // Part B: Upstream outage / helper crash NEVER stops active playback; outbox preserves rows;
     //         output switch keeps logical session; gapless transition suppresses spurious seek;
     //         listen correlation attaches listen_id cleanly.
-    const QString id = u"example.outage"_s;
+    const std::string id = "example.outage";
     HostFixture fx;
-    QVERIFY(fx.dir.isValid());
-    QVERIFY(fx.addE1b(id, u"no-ack"_s));
-    QVERIFY(fx.start());
-    QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"lease"_s}));
+    NT_VERIFY(fx.dir.isValid());
+    NT_VERIFY(fx.addE1b(id, "no-ack"));
+    NT_VERIFY(fx.start());
+    NT_VERIFY(fx.enableAndConnect(id, {"connections", "lease"}));
 
-    QVector<PlaybackSessionEvent> capturedEvents;
+    std::vector<PlaybackSessionEvent> capturedEvents;
     auto *backend = new FakeBackend();
     PlayerCore player(backend);
     player.setMediaResolver(&fx.host->resolver());
     player.playbackSessionEvent.connect([&](const PlaybackSessionEvent &ev) {
-        capturedEvents.append(ev);
+        capturedEvents.push_back(ev);
         fx.host->recordSessionEvent(ev);
     });
 
     player.resetQueue({
-        makeExtTrack(id, u"item-1"_s, u"Song 1"_s),
-        makeExtTrack(id, u"item-2"_s, u"Song 2"_s),
+        makeExtTrack(id, "item-1", "Song 1"),
+        makeExtTrack(id, "item-2", "Song 2"),
     });
     player.playAt(0);
-    QVERIFY(QTest::qWaitFor([&] {
+    NT_VERIFY(nt::waitFor([&] {
         return backend->state() == PlaybackBackend::State::Playing;
     }, 5000));
 
     backend->advancePosition(20);
-    const QString sessionId = QString::fromStdString(player.currentPlaybackSessionId());
-    QVERIFY(!sessionId.isEmpty());
-    QTest::qWait(40);
+    const std::string sessionId = player.currentPlaybackSessionId();
+    NT_VERIFY(!sessionId.empty());
+    NT_WAIT(40);
     backend->advancePosition(60);
 
     // Correlate completed listen with active outbox session.
-    const QString listenId = QString::fromStdString(TypeId::mint("listen").format());
-    player.attachListenId(sessionId.toStdString(), listenId.toStdString());
+    const std::string listenId = TypeId::mint("listen").format();
+    player.attachListenId(sessionId, listenId);
     auto corrOk = std::make_shared<std::optional<bool>>();
-    fx.host->correlateSessionListen(id.toStdString(), sessionId.toStdString(), listenId.toStdString(), {},
+    fx.host->correlateSessionListen(id, sessionId, listenId, {},
         player.currentOccurrenceId(), player.activeSource().connectionId,
         [corrOk](bool ok, std::string) { *corrOk = ok; });
-    QVERIFY(QTest::qWaitFor([corrOk] { return corrOk->has_value() && **corrOk; }, 5000));
+    NT_VERIFY(nt::waitFor([corrOk] { return corrOk->has_value() && **corrOk; }, 5000));
 
     // Output switch keeps the exact same logical sessionId and emits no EndReason::Replaced.
     player.resumeCurrentAfterOutputSwitch(0, 60, true);
-    QCOMPARE(player.currentPlaybackSessionId(), sessionId.toStdString());
-    QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
+    NT_COMPARE(player.currentPlaybackSessionId(), sessionId);
+    NT_COMPARE(backend->state(), PlaybackBackend::State::Playing);
     for (const auto &ev : capturedEvents) {
-        QVERIFY(ev.endReason != PlaybackSessionEvent::EndReason::Replaced);
+        NT_VERIFY(ev.endReason != PlaybackSessionEvent::EndReason::Replaced);
     }
 
     // Crash the helper mid-song -> active playback MUST NOT stop!
-    fx.callAction(id, u"crash"_s, {});
-    QVERIFY(QTest::qWaitFor([&] { return fx.status(id)->state == ExtensionStatus::State::Stopped; }, 5000));
-    QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
-    QVERIFY(QTest::qWaitFor([&] { return fx.outboxEvents(id, /*unackedOnly=*/true).size() >= 1; }, 5000));
+    fx.callAction(id, "crash", {});
+    NT_VERIFY(nt::waitFor([&] { return fx.status(id)->state == ExtensionStatus::State::Stopped; }, 5000));
+    NT_COMPARE(backend->state(), PlaybackBackend::State::Playing);
+    NT_VERIFY(nt::waitFor([&] { return fx.outboxEvents(id, /*unackedOnly=*/true).size() >= 1; }, 5000));
 
-    // Gapless transition: trailing outgoing sample followed by successor 0ms MUST NOT emit spurious seeked!
+    // Gapless transition: trailing outgoing sample followed by successor 0ms MUST NOT spurious seeked!
     player.stop();
     capturedEvents.clear();
     Track localA; localA.path = "/tmp/local-a.flac"; localA.title = "A"; localA.durationMs = 10000;
@@ -2857,23 +3033,23 @@ void ExtensionLeasesReportingTest::outboxDurabilityLocalFailureStopsAdmissionUps
     const bool hadSpuriousSeek = std::ranges::any_of(capturedEvents, [](const PlaybackSessionEvent &ev) {
         return ev.kind == PlaybackSessionEvent::Kind::Seeked;
     });
-    QVERIFY(!hadSpuriousSeek);
-    // Real user seek DOES emit Seeked.
+    NT_VERIFY(!hadSpuriousSeek);
+    // Real user seek DOES Seeked.
     player.seekTo(5000);
     const bool hadRealSeek = std::ranges::any_of(capturedEvents, [](const PlaybackSessionEvent &ev) {
         return ev.kind == PlaybackSessionEvent::Kind::Seeked;
     });
-    QVERIFY(hadRealSeek);
+    NT_VERIFY(hadRealSeek);
 }
 
 void ExtensionLeasesReportingTest::disableBehaviorAndBoundedShutdown()
 {
-    const QString id = u"example.disable"_s;
+    const std::string id = "example.disable";
     HostFixture fx;
-    QVERIFY(fx.dir.isValid());
-    QVERIFY(fx.addE1b(id, u"no-ack"_s));
-    QVERIFY(fx.start());
-    QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"lease"_s}));
+    NT_VERIFY(fx.dir.isValid());
+    NT_VERIFY(fx.addE1b(id, "no-ack"));
+    NT_VERIFY(fx.start());
+    NT_VERIFY(fx.enableAndConnect(id, {"connections", "lease"}));
 
     auto *backend = new FakeBackend();
     PlayerCore player(backend);
@@ -2882,97 +3058,97 @@ void ExtensionLeasesReportingTest::disableBehaviorAndBoundedShutdown()
     player.playbackSessionEvent.connect([host = fx.host.get()](const PlaybackSessionEvent &ev) { host->recordSessionEvent(ev); });
 
     // Start provider playback -> helper running, active lease held, events unacked in outbox.
-    player.resetQueue({makeExtTrack(id, u"item-1"_s, u"Provider Song"_s)});
+    player.resetQueue({makeExtTrack(id, "item-1", "Provider Song")});
     player.playAt(0);
-    QVERIFY(QTest::qWaitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
+    NT_VERIFY(nt::waitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
     backend->advancePosition(20);
-    QVERIFY(QTest::qWaitFor([&] { return fx.outboxEvents(id, true).size() >= 1; }, 5000));
-    const qint64 helperPid = readRawFile(QDir(fx.stateDir(id)).filePath(u"pid"_s)).trimmed().toLongLong();
-    QVERIFY(helperPid > 0);
-    const qsizetype launchesBeforeDisable = readRawFile(QDir(fx.stateDir(id)).filePath(u"launches"_s)).count('\n');
+    NT_VERIFY(nt::waitFor([&] { return fx.outboxEvents(id, true).size() >= 1; }, 5000));
+    const std::int64_t helperPid = std::strtoll(trimAscii(readRawFile((fs::path(fx.stateDir(id)) / "pid").string())).c_str(), nullptr, 10);
+    NT_VERIFY(helperPid > 0);
+    const std::ptrdiff_t launchesBeforeDisable = std::ranges::count(readRawFile((fs::path(fx.stateDir(id)) / "launches").string()), '\n');
 
     // Disabling with backlog without acknowledge_backlog fails.
-    QVERIFY(!fx.host->setEnabled(id.toStdString(), false, /*acknowledgeBacklog=*/false));
-    QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
+    NT_VERIFY(!fx.host->setEnabled(id, false, /*acknowledgeBacklog=*/false));
+    NT_COMPARE(backend->state(), PlaybackBackend::State::Playing);
 
     // Disabling with acknowledge_backlog: ends affected provider playback, records final Disabled event locally,
     // releases active leases, stops helper within bounded time, preserves outbox without re-contacting helper.
-    QVERIFY(fx.host->setEnabled(id.toStdString(), false, /*acknowledgeBacklog=*/true));
-    QCOMPARE(backend->state(), PlaybackBackend::State::Stopped);
-    QVERIFY(QTest::qWaitFor([&] { return ::kill(static_cast<pid_t>(helperPid), 0) != 0; }, 5000));
-    QVERIFY(QTest::qWaitFor([&] {
+    NT_VERIFY(fx.host->setEnabled(id, false, /*acknowledgeBacklog=*/true));
+    NT_COMPARE(backend->state(), PlaybackBackend::State::Stopped);
+    NT_VERIFY(nt::waitFor([&] { return ::kill(static_cast<pid_t>(helperPid), 0) != 0; }, 5000));
+    NT_VERIFY(nt::waitFor([&] {
         for (const auto &ev : fx.outboxEvents(id, true))
-            if (ev.value(u"reason"_s).toString() == u"disabled"_s) return true;
+            if (nj::getString(ev, "reason") == "disabled") return true;
         return false;
     }, 5000));
     // New work rejected and disabled helper NOT relaunched.
-    QCOMPARE(readRawFile(QDir(fx.stateDir(id)).filePath(u"launches"_s)).count('\n'), launchesBeforeDisable);
-    QCOMPARE(fx.status(id)->state, ExtensionStatus::State::Disabled);
+    NT_COMPARE(std::ranges::count(readRawFile((fs::path(fx.stateDir(id)) / ("launches")).string()), '\n'), launchesBeforeDisable);
+    NT_COMPARE(fx.stateOf(id), std::optional{ExtensionStatus::State::Disabled});
 
     // Unrelated local playback continues uninterrupted when an extension is disabled.
-    QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"lease"_s}));
+    NT_VERIFY(fx.enableAndConnect(id, {"connections", "lease"}));
     Track localTrack;
     localTrack.path = "/tmp/unrelated-local.flac";
     localTrack.title = "Local Song";
     player.resetQueue({localTrack});
     player.playAt(0);
-    QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
-    QVERIFY(fx.host->setEnabled(id.toStdString(), false, /*acknowledgeBacklog=*/true));
-    QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
-    QCOMPARE(player.currentTrack().path, localTrack.path);
+    NT_COMPARE(backend->state(), PlaybackBackend::State::Playing);
+    NT_VERIFY(fx.host->setEnabled(id, false, /*acknowledgeBacklog=*/true));
+    NT_COMPARE(backend->state(), PlaybackBackend::State::Playing);
+    NT_COMPARE(player.currentTrack().path, localTrack.path);
     player.stop();
 
     // Bounded shutdown: re-enable, start helper, shut down cleanly; no post-exit helper process,
     // and unacknowledged rows remain retained on restart (never fabricated upstream ack).
-    QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"lease"_s}));
-    const qint64 secondPid = readRawFile(QDir(fx.stateDir(id)).filePath(u"pid"_s)).trimmed().toLongLong();
-    QVERIFY(secondPid > 0);
-    const qsizetype unackedBeforeShutdown = fx.outboxEvents(id, true).size();
-    QVERIFY(unackedBeforeShutdown >= 2);
+    NT_VERIFY(fx.enableAndConnect(id, {"connections", "lease"}));
+    const std::int64_t secondPid = std::strtoll(trimAscii(readRawFile((fs::path(fx.stateDir(id)) / "pid").string())).c_str(), nullptr, 10);
+    NT_VERIFY(secondPid > 0);
+    const std::size_t unackedBeforeShutdown = fx.outboxEvents(id, true).size();
+    NT_VERIFY(unackedBeforeShutdown >= 2);
     bool clean = false;
     player.setMediaResolver(nullptr);
-    QVERIFY(fx.close(std::chrono::milliseconds(2000), &clean));
-    QVERIFY(clean);
-    QVERIFY(QTest::qWaitFor([&] { return ::kill(static_cast<pid_t>(secondPid), 0) != 0; }, 5000));
+    NT_VERIFY(fx.close(std::chrono::milliseconds(2000), &clean));
+    NT_VERIFY(clean);
+    NT_VERIFY(nt::waitFor([&] { return ::kill(static_cast<pid_t>(secondPid), 0) != 0; }, 5000));
     // Reopen outbox: every unacknowledged row is still unacknowledged!
-    QVERIFY(fx.start());
-    QCOMPARE(fx.outboxEvents(id, true).size(), unackedBeforeShutdown);
+    NT_VERIFY(fx.start());
+    NT_COMPARE(fx.outboxEvents(id, true).size(), unackedBeforeShutdown);
 }
 
 void ExtensionLeasesReportingTest::libraryReadAndCommandTypedScopedAndIdempotent()
 {
-    const QString id = u"example.lib"_s;
-    const QString foreignId = u"example.foreign"_s;
+    const std::string id = "example.lib";
+    const std::string foreignId = "example.foreign";
 
     HostFixture fx;
-    QVERIFY(fx.dir.isValid());
-    QVERIFY(fx.addE1b(id));
-    QVERIFY(fx.start());
+    NT_VERIFY(fx.dir.isValid());
+    NT_VERIFY(fx.addE1b(id));
+    NT_VERIFY(fx.start());
 
     // Initialize an isolated Core + History DomainCoordinator pair in fx.dir.
-    const QString canonicalRoot = QFileInfo(fx.dir.path()).canonicalFilePath();
+    const std::string canonicalRoot = canonicalOrString(fx.rootPath());
     AppPaths::Profile profile;
-    profile.root = canonicalRoot.toStdString();
-    profile.data = QDir(canonicalRoot).filePath(u"core-data"_s).toStdString();
-    profile.state = QDir(canonicalRoot).filePath(u"core-state"_s).toStdString();
-    profile.cache = QDir(canonicalRoot).filePath(u"core-cache"_s).toStdString();
-    profile.config = QDir(canonicalRoot).filePath(u"core-config"_s).toStdString();
+    profile.root = canonicalRoot;
+    profile.data = (fs::path(canonicalRoot) / ("core-data")).string();
+    profile.state = (fs::path(canonicalRoot) / ("core-state")).string();
+    profile.cache = (fs::path(canonicalRoot) / ("core-cache")).string();
+    profile.config = (fs::path(canonicalRoot) / ("core-config")).string();
     for (const auto &d : {profile.data, profile.state, profile.cache, profile.config}) {
-        const QString qd = QString::fromStdString(d);
-        QVERIFY(QDir().mkpath(qd));
-        QVERIFY(QFile::setPermissions(qd, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        const std::string qd = d;
+        { std::error_code mkEc_; fs::create_directories(qd, mkEc_); NT_VERIFY(!mkEc_); }
+        NT_VERIFY(::chmod(qd.c_str(), 0700) == 0);
     }
     const auto gen = GenerationId::mint();
     const auto corePathRes = CorePath::checked(profile, gen);
-    QVERIFY2(corePathRes.has_value(), corePathRes ? "" : corePathRes.error().detail.c_str());
+    NT_VERIFY2(corePathRes.has_value(), corePathRes ? "" : corePathRes.error().detail.c_str());
     const auto histPathRes = HistoryPath::checked(profile, gen);
-    QVERIFY2(histPathRes.has_value(), histPathRes ? "" : histPathRes.error().detail.c_str());
+    NT_VERIFY2(histPathRes.has_value(), histPathRes ? "" : histPathRes.error().detail.c_str());
 
     std::optional<CoreResult<void>> coordReady;
     DomainCoordinator coordinator(*histPathRes, DomainOpen::InitializePair,
         [&](CoreResult<void> res) { coordReady = std::move(res); });
-    QVERIFY(QTest::qWaitFor([&] { return coordReady.has_value(); }, 5000));
-    QVERIFY(coordReady->has_value());
+    NT_VERIFY(nt::waitFor([&] { return coordReady.has_value(); }, 5000));
+    NT_VERIFY(coordReady->has_value());
     fx.host->bindCatalogueOwner(coordinator);
 
     const std::string ownedListing = TypeId::mint("listing").format();
@@ -2985,8 +3161,8 @@ void ExtensionLeasesReportingTest::libraryReadAndCommandTypedScopedAndIdempotent
     session.bindCore(coordinator);
     session.loadQueueState();
     Track localRow; localRow.path = "/fixture/private-local.flac"; localRow.title = "Private Local";
-    Track foreignRow = makeExtTrack(foreignId, u"foreign-item"_s, u"Foreign Track"_s);
-    Track ambiguous = makeExtTrack(id, u"ambiguous"_s, u"Ambiguous"_s, QString::fromStdString(foreignListing));
+    Track foreignRow = makeExtTrack(foreignId, "foreign-item", "Foreign Track");
+    Track ambiguous = makeExtTrack(id, "ambiguous", "Ambiguous", foreignListing);
     player.resetQueue({localRow, foreignRow, ambiguous});
     fx.host->setQueueBridge({
         .currentQueue = [&] { return player.queue(); },
@@ -2994,10 +3170,10 @@ void ExtensionLeasesReportingTest::libraryReadAndCommandTypedScopedAndIdempotent
     });
 
     // Enable with connections only first (NO library.read / library.command / library.files).
-    QVERIFY(fx.enableAndConnect(id, {u"connections"_s}));
+    NT_VERIFY(fx.enableAndConnect(id, {"connections"}));
     const auto conn = fx.activeConnection(id);
-    QVERIFY(conn.has_value());
-    const QString connId = QString::fromStdString(conn->ref.id);
+    NT_VERIFY(conn.has_value());
+    const std::string connId = conn->ref.id;
 
     // Seed Core with:
     // - ownedListing (instance: example.lib/<connId>/track/recording) -> accepted listing-of -> rec1
@@ -3012,17 +3188,17 @@ void ExtensionLeasesReportingTest::libraryReadAndCommandTypedScopedAndIdempotent
         std::optional<CoreResult<CoreCommandOutcome>> out;
         auto req = coordinator.submit(coordinator.aliveToken(), std::move(cmd), [&](CoreResult<CoreCommandOutcome> r) { out = std::move(r); });
         if (!req) return std::unexpected(req.error());
-        if (!QTest::qWaitFor([&] { return out.has_value(); }, 5000))
+        if (!nt::waitFor([&] { return out.has_value(); }, 5000))
             return std::unexpected(CoreError{CoreErrorCode::Cancelled, "Timed out waiting for coordinator"});
         return *out;
     };
 
     {
         auto coreSnap = CoreStore::open(*corePathRes);
-        QVERIFY(coreSnap.has_value());
+        NT_VERIFY(coreSnap.has_value());
         const auto install = coreSnap->installation();
-        QVERIFY(install.has_value());
-        const auto nowMs = static_cast<std::uint64_t>(QDateTime::currentMSecsSinceEpoch());
+        NT_VERIFY(install.has_value());
+        const auto nowMs = static_cast<std::uint64_t>(currentEpochMs());
 
         auto makeAnchor = [](std::string_view entityId) {
             auto m = object();
@@ -3062,376 +3238,376 @@ void ExtensionLeasesReportingTest::libraryReadAndCommandTypedScopedAndIdempotent
         batch.records.push_back({RecordKind::Recording, makeAnchor(rec1)});
         batch.records.push_back({RecordKind::Recording, makeAnchor(rec2)});
         batch.records.push_back({RecordKind::Listing, makeListing(ownedListing,
-            id.toStdString() + "/" + connId.toStdString() + "/track/recording", "k1")});
+            id + "/" + connId + "/track/recording", "k1")});
         batch.records.push_back({RecordKind::Listing, makeListing(foreignListing,
-            foreignId.toStdString() + "/foreign-conn/track/recording", "k2")});
+            foreignId + "/foreign-conn/track/recording", "k2")});
         batch.records.push_back({RecordKind::File, makeFile(file1, "/music/secret/track1.flac")});
         batch.records.push_back({RecordKind::Link, makeAcceptedLink(ownedListing, "listing-of", rec1)});
         batch.records.push_back({RecordKind::Link, makeAcceptedLink(file1, "file-of", rec1)});
         batch.records.push_back({RecordKind::Link, makeAcceptedLink(foreignListing, "listing-of", rec2)});
         const auto seeded = submitSync({TypeId::mint("ext").format(), std::move(batch), {}});
-        QVERIFY2(seeded.has_value(), seeded ? "" : seeded.error().detail.c_str());
+        NT_VERIFY2(seeded.has_value(), seeded ? "" : seeded.error().detail.c_str());
 
         const auto rate1 = submitSync({TypeId::mint("edit").format(),
             EditAnnotation{install->listener, rec1, static_cast<std::int64_t>(nowMs), RatingEdit{80U}}, {}});
-        QVERIFY(rate1.has_value());
+        NT_VERIFY(rate1.has_value());
         const auto pref1 = submitSync({TypeId::mint("edit").format(),
             EditAnnotation{install->listener, rec1, static_cast<std::int64_t>(nowMs), PreferenceEdit{Preference::Like}}, {}});
-        QVERIFY(pref1.has_value());
+        NT_VERIFY(pref1.has_value());
         const auto rate2 = submitSync({TypeId::mint("edit").format(),
             EditAnnotation{install->listener, rec2, static_cast<std::int64_t>(nowMs), RatingEdit{60U}}, {}});
-        QVERIFY(rate2.has_value());
+        NT_VERIFY(rate2.has_value());
     }
 
     // 1. Without library.read / library.command grants, both are refused with capability_denied.
-    const auto deniedRead = fx.callAction(id, u"lib-read"_s, {{u"query"_s, u"sources"_s}});
-    QCOMPARE(deniedRead.value(u"error"_s).toObject().value(u"code"_s).toString(), u"capability_denied"_s);
-    const auto deniedCmd = fx.callAction(id, u"lib-command"_s, {
-        {u"operation_id"_s, u"op-denied"_s}, {u"command"_s, u"enqueue"_s}, {u"expected_revision"_s, 0},
-        {u"args"_s, QJsonObject{{u"items"_s, QJsonArray{QJsonObject{{u"item"_s, u"x"_s}, {u"title"_s, u"X"_s}}}}}},
+    const auto deniedRead = fx.callAction(id, "lib-read", {{"query", "sources"}});
+    NT_COMPARE(nj::getString(nj::getObjectOrEmpty(deniedRead, "error"), "code"), "capability_denied");
+    const auto deniedCmd = fx.callAction(id, "lib-command", {
+        {"operation_id", "op-denied"}, {"command", "enqueue"}, {"expected_revision", 0},
+        {"args", nj::Json{{"items", nj::Json::array({nj::Json{{"item", "x"}, {"title", "X"}}})}}},
     });
-    QCOMPARE(deniedCmd.value(u"error"_s).toObject().value(u"code"_s).toString(), u"capability_denied"_s);
+    NT_COMPARE(nj::getString(nj::getObjectOrEmpty(deniedCmd, "error"), "code"), "capability_denied");
 
     // 2. Grant library.read + library.command (WITHOUT library.files).
-    QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"library.read"_s, u"library.command"_s}));
+    NT_VERIFY(fx.enableAndConnect(id, {"connections", "library.read", "library.command"}));
 
     // Keep the live fallback in use until the bounded-read witnesses finish.
     const auto finishReadFixture = session.beginExtensionEnqueue(false);
-    const auto fallback = fx.callAction(id, u"lib-read"_s, {{u"query"_s, u"queue-occurrences"_s}});
-    QVERIFY(fallback.contains(u"result"_s));
-    QVERIFY(fallback.value(u"result"_s).toObject().value(u"items"_s).toArray().isEmpty());
+    const auto fallback = fx.callAction(id, "lib-read", {{"query", "queue-occurrences"}});
+    NT_VERIFY(fallback.contains("result"));
+    NT_VERIFY(nj::getArrayOrEmpty(nj::getObjectOrEmpty(fallback, "result"), "items").empty());
 
     const std::vector<Track> originalQueue = player.queue();
-    auto large = makeExtTrack(id, u"large"_s, QString(12000, u'界'));
+    auto large = makeExtTrack(id, "large", repeatStr("\xe7\x95\x8c", 12000));
     large.extensionConnectionId = fx.activeConnection(id)->ref.id;
     std::vector<Track> queue(128, ambiguous);
     queue.insert(queue.end(), 64, large);
     player.resetQueue(queue);
-    const auto pageLog = QDir(fx.stateDir(id)).filePath(u"library-pages.jsonl"_s);
-    const QJsonObject queueRead{{u"query"_s, u"queue-occurrences"_s}, {u"limit"_s, 64}, {u"_capture"_s, true}};
-    fx.callAction(id, u"lib-read"_s, queueRead);
-    QCOMPARE(readJsonl(pageLog).size(), 1);
-    const auto emptyPage = readJsonl(pageLog).last().value(u"result"_s).toObject();
-    QVERIFY(emptyPage.value(u"items"_s).toArray().isEmpty());
-    QVERIFY(!emptyPage.value(u"next"_s).toString().isEmpty());
+    const auto pageLog = (fs::path(fx.stateDir(id)) / ("library-pages.jsonl")).string();
+    const nj::Json queueRead{{"query", "queue-occurrences"}, {"limit", 64}, {"_capture", true}};
+    fx.callAction(id, "lib-read", queueRead);
+    NT_COMPARE(readJsonl(pageLog).size(), 1);
+    const auto emptyPage = nj::getObjectOrEmpty(readJsonl(pageLog).back(), "result");
+    NT_VERIFY(nj::getArrayOrEmpty(emptyPage, "items").empty());
+    NT_VERIFY(!nj::getString(emptyPage, "next").empty());
     auto continuation = queueRead;
-    continuation.insert(u"cursor"_s, emptyPage.value(u"next"_s));
-    fx.callAction(id, u"lib-read"_s, continuation);
-    QCOMPARE(readJsonl(pageLog).size(), 2);
-    const auto bigPage = readJsonl(pageLog).last().value(u"result"_s).toObject();
-    const auto bigItems = bigPage.value(u"items"_s).toArray();
-    QVERIFY(!bigItems.isEmpty() && bigItems.size() < 64);
-    QVERIFY(QJsonDocument(bigPage).toJson(QJsonDocument::Compact).size() < 530 * 1024);
-    QVERIFY(!bigPage.value(u"next"_s).toString().isEmpty());
-    const auto canceledRead = fx.callAction(id, u"lib-read"_s, {{u"query"_s, u"queue-occurrences"_s}, {u"_cancel"_s, true}});
-    QCOMPARE(canceledRead.value(u"error"_s).toObject().value(u"code"_s).toString(), u"canceled"_s);
+    continuation["cursor"] = nj::getValue(emptyPage, "next");
+    fx.callAction(id, "lib-read", continuation);
+    NT_COMPARE(readJsonl(pageLog).size(), 2);
+    const auto bigPage = nj::getObjectOrEmpty(readJsonl(pageLog).back(), "result");
+    const auto bigItems = nj::getArrayOrEmpty(bigPage, "items");
+    NT_VERIFY(!bigItems.empty() && bigItems.size() < 64);
+    NT_VERIFY(nj::dumpJson(bigPage).size() < 530 * 1024);
+    NT_VERIFY(!nj::getString(bigPage, "next").empty());
+    const auto canceledRead = fx.callAction(id, "lib-read", {{"query", "queue-occurrences"}, {"_cancel", true}});
+    NT_COMPARE(nj::getString(nj::getObjectOrEmpty(canceledRead, "error"), "code"), "canceled");
     player.resetQueue(originalQueue);
     finishReadFixture(nullptr);
     auto saved = std::make_shared<std::optional<bool>>();
     session.flushCoreQueue([saved](bool ok) { *saved = ok; });
-    QVERIFY(QTest::qWaitFor([saved] { return saved->value_or(false); }));
+    NT_VERIFY(nt::waitFor([saved] { return saved->value_or(false); }));
 
     // Raw SQL / invalid query refused.
-    const auto badQuery = fx.callAction(id, u"lib-read"_s, {{u"query"_s, u"SELECT * FROM entity"_s}});
-    QCOMPARE(badQuery.value(u"error"_s).toObject().value(u"code"_s).toString(), u"invalid_library_request"_s);
+    const auto badQuery = fx.callAction(id, "lib-read", {{"query", "SELECT * FROM entity"}});
+    NT_COMPARE(nj::getString(nj::getObjectOrEmpty(badQuery, "error"), "code"), "invalid_library_request");
 
     // sources on owned listing returns file1 WITHOUT locator.
-    const auto srcNoFiles = fx.callAction(id, u"lib-read"_s, {
-        {u"query"_s, u"sources"_s}, {u"listings"_s, QJsonArray{QString::fromStdString(ownedListing)}},
+    const auto srcNoFiles = fx.callAction(id, "lib-read", {
+        {"query", "sources"}, {"listings", nj::Json::array({ownedListing})},
     });
-    QVERIFY(srcNoFiles.contains(u"result"_s));
-    const auto srcItems = srcNoFiles.value(u"result"_s).toObject().value(u"items"_s).toArray();
+    NT_VERIFY(srcNoFiles.contains("result"));
+    const auto srcItems = nj::getArrayOrEmpty(nj::getObjectOrEmpty(srcNoFiles, "result"), "items");
     bool sawFile1WithoutLocator = false;
     for (const auto &v : srcItems) {
-        const auto obj = v.toObject();
-        if (obj.value(u"source"_s).toString() == QString::fromStdString(file1)) {
-            QVERIFY(!obj.contains(u"locator"_s));
+        const auto obj = v;
+        if (nj::getString(obj, "source") == file1) {
+            NT_VERIFY(!obj.contains("locator"));
             sawFile1WithoutLocator = true;
         }
-        QVERIFY(obj.value(u"source"_s).toString() != QString::fromStdString(foreignListing));
+        NT_VERIFY(nj::getString(obj, "source") != foreignListing);
     }
-    QVERIFY(sawFile1WithoutLocator);
+    NT_VERIFY(sawFile1WithoutLocator);
 
     // Requesting file locators without library.files fails with capability_denied.
-    const auto deniedFiles = fx.callAction(id, u"lib-read"_s, {
-        {u"query"_s, u"sources"_s},
-        {u"listings"_s, QJsonArray{QString::fromStdString(ownedListing)}},
-        {u"include_file_locators"_s, true},
+    const auto deniedFiles = fx.callAction(id, "lib-read", {
+        {"query", "sources"},
+        {"listings", nj::Json::array({ownedListing})},
+        {"include_file_locators", true},
     });
-    QCOMPARE(deniedFiles.value(u"error"_s).toObject().value(u"code"_s).toString(), u"capability_denied"_s);
+    NT_COMPARE(nj::getString(nj::getObjectOrEmpty(deniedFiles, "error"), "code"), "capability_denied");
 
     // Querying foreign listing fails with scope_denied.
-    const auto foreignSrc = fx.callAction(id, u"lib-read"_s, {
-        {u"query"_s, u"sources"_s}, {u"listings"_s, QJsonArray{QString::fromStdString(foreignListing)}},
+    const auto foreignSrc = fx.callAction(id, "lib-read", {
+        {"query", "sources"}, {"listings", nj::Json::array({foreignListing})},
     });
-    QCOMPARE(foreignSrc.value(u"error"_s).toObject().value(u"code"_s).toString(), u"scope_denied"_s);
+    NT_COMPARE(nj::getString(nj::getObjectOrEmpty(foreignSrc, "error"), "code"), "scope_denied");
 
     // personal on owned listing returns rating=80 & preference=like; unowned rec2 fails with scope_denied.
-    const auto persOwned = fx.callAction(id, u"lib-read"_s, {
-        {u"query"_s, u"personal"_s}, {u"listings"_s, QJsonArray{QString::fromStdString(ownedListing)}},
+    const auto persOwned = fx.callAction(id, "lib-read", {
+        {"query", "personal"}, {"listings", nj::Json::array({ownedListing})},
     });
-    QVERIFY(persOwned.contains(u"result"_s));
-    const auto persItems = persOwned.value(u"result"_s).toObject().value(u"items"_s).toArray();
-    QCOMPARE(persItems.size(), 1);
-    QCOMPARE(persItems.first().toObject().value(u"rating"_s).toObject().value(u"score"_s).toInt(), 80);
-    QCOMPARE(persItems.first().toObject().value(u"preference"_s).toObject().value(u"value"_s).toString(), u"like"_s);
+    NT_VERIFY(persOwned.contains("result"));
+    const auto persItems = nj::getArrayOrEmpty(nj::getObjectOrEmpty(persOwned, "result"), "items");
+    NT_COMPARE(persItems.size(), 1);
+    NT_COMPARE(nj::getInt(nj::getObjectOrEmpty(persItems.front(), "rating"), "score"), 80);
+    NT_COMPARE(nj::getString(nj::getObjectOrEmpty(persItems.front(), "preference"), "value"), "like");
 
-    const auto persForeign = fx.callAction(id, u"lib-read"_s, {
-        {u"query"_s, u"personal"_s}, {u"subjects"_s, QJsonArray{QString::fromStdString(rec2)}},
+    const auto persForeign = fx.callAction(id, "lib-read", {
+        {"query", "personal"}, {"subjects", nj::Json::array({rec2})},
     });
-    QCOMPARE(persForeign.value(u"error"_s).toObject().value(u"code"_s).toString(), u"scope_denied"_s);
+    NT_COMPARE(nj::getString(nj::getObjectOrEmpty(persForeign, "error"), "code"), "scope_denied");
 
     // 3. library.command enqueue: revision precondition, artwork & attribution propagation, URL refusal.
-    const qint64 rev0 = persOwned.value(u"result"_s).toObject().value(u"revision"_s).toInteger();
-    const auto staleEnqueue = fx.callAction(id, u"lib-command"_s, {
-        {u"operation_id"_s, u"op-stale"_s}, {u"command"_s, u"enqueue"_s}, {u"expected_revision"_s, rev0 + 99},
-        {u"args"_s, QJsonObject{{u"items"_s, QJsonArray{QJsonObject{{u"item"_s, u"q1"_s}, {u"title"_s, u"Q1"_s}}}}}},
+    const std::int64_t rev0 = nj::getInt64(nj::getObjectOrEmpty(persOwned, "result"), "revision");
+    const auto staleEnqueue = fx.callAction(id, "lib-command", {
+        {"operation_id", "op-stale"}, {"command", "enqueue"}, {"expected_revision", rev0 + 99},
+        {"args", nj::Json{{"items", nj::Json::array({nj::Json{{"item", "q1"}, {"title", "Q1"}}})}}},
     });
-    QCOMPARE(staleEnqueue.value(u"error"_s).toObject().value(u"code"_s).toString(), u"stale_revision"_s);
+    NT_COMPARE(nj::getString(nj::getObjectOrEmpty(staleEnqueue, "error"), "code"), "stale_revision");
 
-    const auto urlEnqueue = fx.callAction(id, u"lib-command"_s, {
-        {u"operation_id"_s, u"op-url"_s}, {u"command"_s, u"enqueue"_s}, {u"expected_revision"_s, rev0},
-        {u"args"_s, QJsonObject{{u"items"_s, QJsonArray{QJsonObject{
-            {u"item"_s, u"https://evil.example/stream"_s}, {u"title"_s, u"Evil"_s}}}}}},
+    const auto urlEnqueue = fx.callAction(id, "lib-command", {
+        {"operation_id", "op-url"}, {"command", "enqueue"}, {"expected_revision", rev0},
+        {"args", nj::Json{{"items", nj::Json::array({nj::Json{
+            {"item", "https://evil.example/stream"}, {"title", "Evil"}}})}}},
     });
-    QCOMPARE(urlEnqueue.value(u"error"_s).toObject().value(u"code"_s).toString(), u"invalid_library_request"_s);
+    NT_COMPARE(nj::getString(nj::getObjectOrEmpty(urlEnqueue, "error"), "code"), "invalid_library_request");
 
-    const QJsonObject enqueuePayload{
-        {u"operation_id"_s, u"op-enq-1"_s}, {u"command"_s, u"enqueue"_s}, {u"expected_revision"_s, rev0},
-        {u"args"_s, QJsonObject{{u"items"_s, QJsonArray{
-            QJsonObject{{u"item"_s, u"q1"_s}, {u"listing"_s, QString::fromStdString(ownedListing)},
-                        {u"title"_s, u"Enqueued 1"_s}, {u"artist"_s, u"Art 1"_s},
-                        {u"source_attribution"_s, u"Label One"_s},
-                        {u"artwork"_s, QJsonObject{{u"ref"_s, u"art-q1"_s}, {u"sha256"_s, QString(64, u'b')},
-                                                   {u"width"_s, 500}, {u"height"_s, 500}}}},
-            QJsonObject{{u"item"_s, u"q2"_s}, {u"title"_s, u"Enqueued 2"_s}, {u"artist"_s, u"Art 2"_s}},
-        }}}},
+    const nj::Json enqueuePayload{
+        {"operation_id", "op-enq-1"}, {"command", "enqueue"}, {"expected_revision", rev0},
+        {"args", nj::Json{{"items", nj::Json::array({
+            nj::Json{{"item", "q1"}, {"listing", ownedListing},
+                        {"title", "Enqueued 1"}, {"artist", "Art 1"},
+                        {"source_attribution", "Label One"},
+                        {"artwork", nj::Json{{"ref", "art-q1"}, {"sha256", std::string(64, 'b')},
+                                                   {"width", 500}, {"height", 500}}}},
+            nj::Json{{"item", "q2"}, {"title", "Enqueued 2"}, {"artist", "Art 2"}},
+        })}}},
     };
     // Cancel through the wire after the production coordinator reports the
     // commit, before the command's live projection callback can execute.
-    const auto cancelMarker = QDir(fx.stateDir(id)).filePath(u"cancel-enqueue"_s);
-    const auto cancelReply = QDir(fx.stateDir(id)).filePath(u"enqueue-cancel-reply"_s);
+    const auto cancelMarker = (fs::path(fx.stateDir(id)) / ("cancel-enqueue")).string();
+    const auto cancelReply = (fs::path(fx.stateDir(id)) / ("enqueue-cancel-reply")).string();
     bool canceledAtCommit = false;
     coordinator.observeQueueChanges(coordinator.aliveToken(), [&](bool snapshots) {
         if (snapshots || canceledAtCommit) return;
-        QVERIFY(touchFile(cancelMarker));
-        QVERIFY(QTest::qWaitFor([&] { return QFileInfo::exists(cancelReply); }, 1800));
+        NT_VERIFY(touchFile(cancelMarker));
+        NT_VERIFY(nt::waitFor([&] { return nt::fileExists(cancelReply); }, 1800));
         canceledAtCommit = true;
         // A native save can run here while the durable append is waiting to
         // reach the player. It must wait until the new rows join the live copy.
         session.saveQueueState();
     });
     auto canceledPayload = enqueuePayload;
-    canceledPayload.insert(u"_cancel_after_commit"_s, true);
-    const auto canceled = fx.callAction(id, u"lib-command"_s, canceledPayload);
-    QVERIFY(canceledAtCommit);
-    QCOMPARE(canceled.value(u"error"_s).toObject().value(u"code"_s).toString(), u"canceled"_s);
-    QCOMPARE(player.queue().size(), 5);
-    const auto replay = fx.callAction(id, u"lib-command"_s, enqueuePayload);
-    QVERIFY2(replay.contains(u"result"_s), QJsonDocument(replay).toJson(QJsonDocument::Compact).constData());
-    const auto enqRes = replay.value(u"result"_s).toObject();
-    QVERIFY(enqRes.value(u"replayed"_s).toBool());
-    const auto occIds = enqRes.value(u"occurrences"_s).toArray();
-    QCOMPARE(occIds.size(), 2);
-    QCOMPARE(player.queue().size(), 5);
-    QCOMPARE(player.queue().at(3).queueOccurrenceId, occIds.at(0).toString());
-    QCOMPARE(player.queue().at(3).extensionArtworkRef, u"art-q1"_s);
-    QCOMPARE(player.queue().at(3).sourceAttribution, u"Label One"_s);
-    QCOMPARE(player.queue().at(4).queueOccurrenceId, occIds.at(1).toString());
+    canceledPayload["_cancel_after_commit"] = true;
+    const auto canceled = fx.callAction(id, "lib-command", canceledPayload);
+    NT_VERIFY(canceledAtCommit);
+    NT_COMPARE(nj::getString(nj::getObjectOrEmpty(canceled, "error"), "code"), "canceled");
+    NT_COMPARE(player.queue().size(), 5);
+    const auto replay = fx.callAction(id, "lib-command", enqueuePayload);
+    NT_VERIFY2(replay.contains("result"), nj::dumpJson(replay).c_str());
+    const auto enqRes = nj::getObjectOrEmpty(replay, "result");
+    NT_VERIFY(nj::getBool(enqRes, "replayed"));
+    const auto occIds = nj::getArrayOrEmpty(enqRes, "occurrences");
+    NT_COMPARE(occIds.size(), 2);
+    NT_COMPARE(player.queue().size(), 5);
+    NT_COMPARE(player.queue().at(3).queueOccurrenceId, nj::getStringOr(occIds.at(0)));
+    NT_COMPARE(player.queue().at(3).extensionArtworkRef, "art-q1");
+    NT_COMPARE(player.queue().at(3).sourceAttribution, "Label One");
+    NT_COMPARE(player.queue().at(4).queueOccurrenceId, nj::getStringOr(occIds.at(1)));
     saved->reset();
     session.flushCoreQueue([saved](bool ok) { *saved = ok; });
-    QVERIFY(QTest::qWaitFor([saved] { return saved->value_or(false); }));
+    NT_VERIFY(nt::waitFor([saved] { return saved->value_or(false); }));
     {
         const auto store = CoreStore::open(*corePathRes);
-        QVERIFY(store.has_value());
+        NT_VERIFY(store.has_value());
         const auto current = store->currentQueue();
-        QVERIFY(current && *current);
-        QCOMPARE((*current)->occurrences.size(), 5);
+        NT_VERIFY(current && *current);
+        NT_COMPARE((*current)->occurrences.size(), 5);
     }
 
     // queue-occurrences read with limit=1 + cursor paging returns ONLY our 2 owned occurrences (excludes local & foreign).
-    const auto page1 = fx.callAction(id, u"lib-read"_s, {{u"query"_s, u"queue-occurrences"_s}, {u"limit"_s, 1}});
-    QVERIFY(page1.contains(u"result"_s));
-    const auto p1Res = page1.value(u"result"_s).toObject();
-    QCOMPARE(p1Res.value(u"items"_s).toArray().size(), 1);
-    QCOMPARE(p1Res.value(u"items"_s).toArray().first().toObject().value(u"occurrence"_s).toString(), occIds.at(0).toString());
-    const QString cursor1 = p1Res.value(u"next"_s).toString();
-    QVERIFY(!cursor1.isEmpty());
+    const auto page1 = fx.callAction(id, "lib-read", {{"query", "queue-occurrences"}, {"limit", 1}});
+    NT_VERIFY(page1.contains("result"));
+    const auto p1Res = nj::getObjectOrEmpty(page1, "result");
+    NT_COMPARE(nj::getArrayOrEmpty(p1Res, "items").size(), 1);
+    NT_COMPARE(nj::getString(nj::getArrayOrEmpty(p1Res, "items").front(), "occurrence"), nj::getStringOr(occIds.at(0)));
+    const std::string cursor1 = nj::getString(p1Res, "next");
+    NT_VERIFY(!cursor1.empty());
 
-    const auto page2 = fx.callAction(id, u"lib-read"_s, {
-        {u"query"_s, u"queue-occurrences"_s}, {u"limit"_s, 1}, {u"cursor"_s, cursor1},
+    const auto page2 = fx.callAction(id, "lib-read", {
+        {"query", "queue-occurrences"}, {"limit", 1}, {"cursor", cursor1},
     });
-    const auto p2Res = page2.value(u"result"_s).toObject();
-    QCOMPARE(p2Res.value(u"items"_s).toArray().size(), 1);
-    QCOMPARE(p2Res.value(u"items"_s).toArray().first().toObject().value(u"occurrence"_s).toString(), occIds.at(1).toString());
-    QVERIFY(p2Res.value(u"next"_s).isNull());
+    const auto p2Res = nj::getObjectOrEmpty(page2, "result");
+    NT_COMPARE(nj::getArrayOrEmpty(p2Res, "items").size(), 1);
+    NT_COMPARE(nj::getString(nj::getArrayOrEmpty(p2Res, "items").front(), "occurrence"), nj::getStringOr(occIds.at(1)));
+    NT_VERIFY(nj::getValue(p2Res, "next").is_null());
 
     // Reusing consumed cursor returns stale_cursor.
-    const auto reusedCursor = fx.callAction(id, u"lib-read"_s, {
-        {u"query"_s, u"queue-occurrences"_s}, {u"limit"_s, 1}, {u"cursor"_s, cursor1},
+    const auto reusedCursor = fx.callAction(id, "lib-read", {
+        {"query", "queue-occurrences"}, {"limit", 1}, {"cursor", cursor1},
     });
-    QCOMPARE(reusedCursor.value(u"error"_s).toObject().value(u"code"_s).toString(), u"stale_cursor"_s);
+    NT_COMPARE(nj::getString(nj::getObjectOrEmpty(reusedCursor, "error"), "code"), "stale_cursor");
 
     // 4. library.command propose-link: lands strictly as Candidate with evidence, NEVER auto-accepted!
-    const qint64 rev1 = p2Res.value(u"revision"_s).toInteger();
-    const QJsonObject proposePayload{
-        {u"operation_id"_s, u"op-link-1"_s}, {u"command"_s, u"propose-link"_s}, {u"expected_revision"_s, rev1},
-        {u"args"_s, QJsonObject{
-            {u"listing"_s, QString::fromStdString(ownedListing)},
-            {u"recording"_s, QString::fromStdString(rec2)},
-            {u"evidence"_s, QJsonObject{{u"isrc"_s, u"USRC17607839"_s}, {u"confidence"_s, 95}}},
+    const std::int64_t rev1 = nj::getInt64(p2Res, "revision");
+    const nj::Json proposePayload{
+        {"operation_id", "op-link-1"}, {"command", "propose-link"}, {"expected_revision", rev1},
+        {"args", nj::Json{
+            {"listing", ownedListing},
+            {"recording", rec2},
+            {"evidence", nj::Json{{"isrc", "USRC17607839"}, {"confidence", 95}}},
         }},
     };
-    const auto propOk = fx.callAction(id, u"lib-command"_s, proposePayload);
-    QVERIFY2(propOk.contains(u"result"_s), QJsonDocument(propOk).toJson(QJsonDocument::Compact).constData());
-    const auto propRes = propOk.value(u"result"_s).toObject();
-    QCOMPARE(propRes.value(u"state"_s).toString(), u"candidate"_s);
-    QCOMPARE(propRes.value(u"replayed"_s).toBool(), false);
-    const QString mintedLink = propRes.value(u"link"_s).toString();
-    const QString mintedEvidence = propRes.value(u"evidence"_s).toString();
-    QVERIFY(mintedLink.startsWith(u"link_"_s));
-    QVERIFY(mintedEvidence.startsWith(u"evidence_"_s));
+    const auto propOk = fx.callAction(id, "lib-command", proposePayload);
+    NT_VERIFY2(propOk.contains("result"), nj::dumpJson(propOk).c_str());
+    const auto propRes = nj::getObjectOrEmpty(propOk, "result");
+    NT_COMPARE(nj::getString(propRes, "state"), "candidate");
+    NT_COMPARE(nj::getBool(propRes, "replayed"), false);
+    const std::string mintedLink = nj::getString(propRes, "link");
+    const std::string mintedEvidence = nj::getString(propRes, "evidence");
+    NT_VERIFY(mintedLink.starts_with("link_"));
+    NT_VERIFY(mintedEvidence.starts_with("evidence_"));
 
     // Verify in Core directly: LinkState::Candidate, and NOT in accepted recordingSources(rec2).
     {
         auto coreSnap = CoreStore::open(*corePathRes);
-        QVERIFY(coreSnap.has_value());
+        NT_VERIFY(coreSnap.has_value());
         const auto heads = coreSnap->linkHeads({ownedListing, "listing-of", EntityTarget{rec2}});
-        QVERIFY(heads.has_value());
-        QCOMPARE(heads->state, LinkState::Candidate);
+        NT_VERIFY(heads.has_value());
+        NT_COMPARE(heads->state, LinkState::Candidate);
         const auto sources = coreSnap->recordingSources(rec2);
-        QVERIFY(sources.has_value());
-        for (const auto &s : *sources) QVERIFY(s.id != ownedListing);
+        NT_VERIFY(sources.has_value());
+        for (const auto &s : *sources) NT_VERIFY(s.id != ownedListing);
     }
 
     // Exact replay returns replayed=true with identical link/evidence.
-    const auto replayProp = fx.callAction(id, u"lib-command"_s, proposePayload);
-    QVERIFY(replayProp.contains(u"result"_s));
-    QCOMPARE(replayProp.value(u"result"_s).toObject().value(u"replayed"_s).toBool(), true);
-    QCOMPARE(replayProp.value(u"result"_s).toObject().value(u"link"_s).toString(), mintedLink);
-    QCOMPARE(replayProp.value(u"result"_s).toObject().value(u"evidence"_s).toString(), mintedEvidence);
+    const auto replayProp = fx.callAction(id, "lib-command", proposePayload);
+    NT_VERIFY(replayProp.contains("result"));
+    NT_COMPARE(nj::getBool(nj::getObjectOrEmpty(replayProp, "result"), "replayed"), true);
+    NT_COMPARE(nj::getString(nj::getObjectOrEmpty(replayProp, "result"), "link"), mintedLink);
+    NT_COMPARE(nj::getString(nj::getObjectOrEmpty(replayProp, "result"), "evidence"), mintedEvidence);
 
     // Changed payload under same operation_id fails with command_conflict.
-    QJsonObject conflictPayload = proposePayload;
-    auto cArgs = conflictPayload.value(u"args"_s).toObject();
-    cArgs.insert(u"evidence"_s, QJsonObject{{u"isrc"_s, u"DIFFERENT"_s}});
-    conflictPayload.insert(u"args"_s, cArgs);
-    const auto conflictRes = fx.callAction(id, u"lib-command"_s, conflictPayload);
-    QCOMPARE(conflictRes.value(u"error"_s).toObject().value(u"code"_s).toString(), u"command_conflict"_s);
+    nj::Json conflictPayload = proposePayload;
+    auto cArgs = nj::getObjectOrEmpty(conflictPayload, "args");
+    cArgs["evidence"] = nj::Json{{"isrc", "DIFFERENT"}};
+    conflictPayload["args"] = cArgs;
+    const auto conflictRes = fx.callAction(id, "lib-command", conflictPayload);
+    NT_COMPARE(nj::getString(nj::getObjectOrEmpty(conflictRes, "error"), "code"), "command_conflict");
 
     // propose-link on foreign listing fails with scope_denied.
-    const auto rev2 = propRes.value(u"revision"_s).toInteger();
-    const auto foreignLink = fx.callAction(id, u"lib-command"_s, {
-        {u"operation_id"_s, u"op-foreign-link"_s}, {u"command"_s, u"propose-link"_s}, {u"expected_revision"_s, rev2},
-        {u"args"_s, QJsonObject{
-            {u"listing"_s, QString::fromStdString(foreignListing)},
-            {u"recording"_s, QString::fromStdString(rec1)},
-            {u"evidence"_s, QJsonObject{{u"note"_s, u"nope"_s}}},
+    const auto rev2 = nj::getInt64(propRes, "revision");
+    const auto foreignLink = fx.callAction(id, "lib-command", {
+        {"operation_id", "op-foreign-link"}, {"command", "propose-link"}, {"expected_revision", rev2},
+        {"args", nj::Json{
+            {"listing", foreignListing},
+            {"recording", rec1},
+            {"evidence", nj::Json{{"note", "nope"}}},
         }},
     });
-    QCOMPARE(foreignLink.value(u"error"_s).toObject().value(u"code"_s).toString(), u"scope_denied"_s);
+    NT_COMPARE(nj::getString(nj::getObjectOrEmpty(foreignLink, "error"), "code"), "scope_denied");
 
     // 5. Grant optional-only library.files -> file locators now returned when requested!
-    QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"library.read"_s, u"library.command"_s, u"library.files"_s}));
-    const auto srcWithFiles = fx.callAction(id, u"lib-read"_s, {
-        {u"query"_s, u"sources"_s},
-        {u"listings"_s, QJsonArray{QString::fromStdString(ownedListing)}},
-        {u"include_file_locators"_s, true},
+    NT_VERIFY(fx.enableAndConnect(id, {"connections", "library.read", "library.command", "library.files"}));
+    const auto srcWithFiles = fx.callAction(id, "lib-read", {
+        {"query", "sources"},
+        {"listings", nj::Json::array({ownedListing})},
+        {"include_file_locators", true},
     });
-    QVERIFY(srcWithFiles.contains(u"result"_s));
+    NT_VERIFY(srcWithFiles.contains("result"));
     bool sawLocator = false;
-    for (const auto &v : srcWithFiles.value(u"result"_s).toObject().value(u"items"_s).toArray()) {
-        const auto obj = v.toObject();
-        if (obj.value(u"source"_s).toString() == QString::fromStdString(file1)) {
-            QCOMPARE(obj.value(u"locator"_s).toString(), u"/music/secret/track1.flac"_s);
+    for (const auto &v : nj::getArrayOrEmpty(nj::getObjectOrEmpty(srcWithFiles, "result"), "items")) {
+        const auto obj = v;
+        if (nj::getString(obj, "source") == file1) {
+            NT_COMPARE(nj::getString(obj, "locator"), "/music/secret/track1.flac");
             sawLocator = true;
         }
     }
-    QVERIFY(sawLocator);
+    NT_VERIFY(sawLocator);
 
-    const auto coreFile = selectedDatabase(profile, gen, u"core.sqlite"_s);
-    const auto listingBodyQuery = u"SELECT body FROM record WHERE rid=(SELECT rid FROM identity WHERE public_id=?)"_s;
-    const auto updateListing = u"UPDATE record SET body=? WHERE rid=(SELECT rid FROM identity WHERE public_id=?)"_s;
-    const auto ownedId = QString::fromStdString(ownedListing);
+    const auto coreFile = selectedDatabase(profile, gen, "core.sqlite");
+    const std::string listingBodyQuery = "SELECT body FROM record WHERE rid=(SELECT rid FROM identity WHERE public_id=?)";
+    const std::string updateListing = "UPDATE record SET body=? WHERE rid=(SELECT rid FROM identity WHERE public_id=?)";
+    const auto ownedId = ownedListing;
     {
-        const auto originalBody = outboxQuery(coreFile, listingBodyQuery, {ownedId}).toByteArray();
-        QVERIFY(!originalBody.isEmpty());
-        QVERIFY(outboxQuery(coreFile, updateListing, {QByteArray(65 * 1024, '\0'), ownedId}).isValid());
-        auto restoreListing = qScopeGuard([&] { outboxQuery(coreFile, updateListing, {originalBody, ownedId}); });
-        const auto refused = fx.callAction(id, u"lib-read"_s, {{u"query"_s, u"queue-occurrences"_s}, {u"limit"_s, 1}});
-        QVERIFY(!refused.contains(u"result"_s));
-        QCOMPARE(refused.value(u"error"_s).toObject().value(u"code"_s).toString(), u"resource_limit"_s);
-        QVERIFY(outboxQuery(coreFile, updateListing, {originalBody, ownedId}).isValid());
+        const auto originalBody = outboxQuery(coreFile, listingBodyQuery, {ownedId}).toBytes();
+        NT_VERIFY(!originalBody.empty());
+        NT_VERIFY(outboxQuery(coreFile, updateListing, {SqlArg::blob(std::string(65 * 1024, '\0')), ownedId}).isValid());
+        auto restoreListing = nt::makeScopeGuard([&] { outboxQuery(coreFile, updateListing, {SqlArg::blob(originalBody), ownedId}); });
+        const auto refused = fx.callAction(id, "lib-read", {{"query", "queue-occurrences"}, {"limit", 1}});
+        NT_VERIFY(!refused.contains("result"));
+        NT_COMPARE(nj::getString(nj::getObjectOrEmpty(refused, "error"), "code"), "resource_limit");
+        NT_VERIFY(outboxQuery(coreFile, updateListing, {SqlArg::blob(originalBody), ownedId}).isValid());
         restoreListing.dismiss();
     }
     const auto nativeOrder = [&] {
-        QStringList order;
-        for (const auto &track : player.queue()) order.append(QString::fromStdString(track.queueOccurrenceId));
+        std::vector<std::string> order;
+        for (const auto &track : player.queue()) order.push_back(track.queueOccurrenceId);
         return order;
     };
     const auto storedOrder = [&] {
-        QStringList order;
+        std::vector<std::string> order;
         auto store = CoreStore::open(*corePathRes);
         if (store) {
             const auto current = store->currentQueue();
             if (current && *current) for (const auto &row : (*current)->occurrences)
-                order.append(QString::fromStdString(std::string(textMember(row.body, "id"))));
+                order.push_back(std::string(textMember(row.body, "id")));
         }
         return order;
     };
     {
         const auto before = nativeOrder();
-        QCOMPARE(storedOrder(), before);
+        NT_COMPARE(storedOrder(), before);
         auto interrupted = enqueuePayload;
-        interrupted.insert(u"operation_id"_s, u"op-lost-publication"_s);
+        interrupted["operation_id"] = "op-lost-publication";
         {
             const auto store = CoreStore::open(*corePathRes);
-            QVERIFY(store);
+            NT_VERIFY(store);
             const auto initial = store->installation();
-            QVERIFY(initial);
-            interrupted.insert(u"expected_revision"_s, static_cast<qint64>(initial->frontier));
+            NT_VERIFY(initial);
+            interrupted["expected_revision"] = static_cast<std::int64_t>(initial->frontier);
         }
         WitnessFault fault(coreFile);
-        QVERIFY(fault.block());
-        const auto failed = fx.callAction(id, u"lib-command"_s, interrupted);
+        NT_VERIFY(fault.block());
+        const auto failed = fx.callAction(id, "lib-command", interrupted);
         const auto committed = storedOrder();
-        QCOMPARE(committed.size(), before.size() + 2);
-        QCOMPARE(committed.sliced(0, before.size()), before);
-        QCOMPARE(nativeOrder(), committed);
-        QCOMPARE(failed.value(u"error"_s).toObject().value(u"code"_s).toString(), u"storage_unavailable"_s);
-        QVERIFY(fault.restore());
+        NT_COMPARE(committed.size(), before.size() + 2);
+        NT_COMPARE((std::vector<std::string>(committed.begin(), committed.begin() + static_cast<std::ptrdiff_t>(before.size()))), before);
+        NT_COMPARE(nativeOrder(), committed);
+        NT_COMPARE(nj::getString(nj::getObjectOrEmpty(failed, "error"), "code"), "storage_unavailable");
+        NT_VERIFY(fault.restore());
 
         player.moveRows({static_cast<int>(committed.size() - 1)}, 0);
         player.removeRows({static_cast<int>(committed.size() - 1)});
         const auto edited = nativeOrder();
-        QCOMPARE(edited.front(), committed.back());
-        QVERIFY(!edited.contains(committed.at(committed.size() - 2)));
+        NT_COMPARE(edited.front(), committed.back());
+        NT_VERIFY(!vecContains(edited, committed.at(committed.size() - 2)));
 
         // Replay while the timer still owes the native remove and reorder.
-        const auto exact = fx.callAction(id, u"lib-command"_s, interrupted).value(u"result"_s).toObject();
-        QVERIFY(exact.value(u"replayed"_s).toBool());
-        QCOMPARE(exact.value(u"occurrences"_s).toArray(),
-            (QJsonArray{committed.at(committed.size() - 2), committed.back()}));
-        QCOMPARE(nativeOrder(), edited);
+        const auto exact = nj::getObjectOrEmpty(fx.callAction(id, "lib-command", interrupted), "result");
+        NT_VERIFY(nj::getBool(exact, "replayed"));
+        NT_COMPARE(nj::getArrayOrEmpty(exact, "occurrences"),
+            (nj::Json::array({committed.at(committed.size() - 2), committed.back()})));
+        NT_COMPARE(nativeOrder(), edited);
         saved->reset();
         session.flushCoreQueue([saved](bool ok) { *saved = ok; });
-        QTRY_VERIFY(saved->has_value());
-        QVERIFY(**saved);
-        QCOMPARE(storedOrder(), edited);
+        NT_TRY_VERIFY(saved->has_value());
+        NT_VERIFY(**saved);
+        NT_COMPARE(storedOrder(), edited);
 
         const auto installed = CoreStore::open(*corePathRes);
-        QVERIFY(installed);
+        NT_VERIFY(installed);
         const auto liveRevision = installed->installation();
-        QVERIFY(liveRevision);
-        const auto rejected = fx.callAction(id, u"lib-command"_s, {
-            {u"operation_id"_s, u"op-definitive-rejection"_s}, {u"command"_s, u"enqueue"_s},
-            {u"expected_revision"_s, static_cast<qint64>(liveRevision->frontier)},
-            {u"args"_s, QJsonObject{{u"items"_s, QJsonArray{QJsonObject{{u"item"_s, u"foreign"_s},
-                {u"listing"_s, QString::fromStdString(foreignListing)}, {u"title"_s, u"Foreign"_s}}}}}},
+        NT_VERIFY(liveRevision);
+        const auto rejected = fx.callAction(id, "lib-command", {
+            {"operation_id", "op-definitive-rejection"}, {"command", "enqueue"},
+            {"expected_revision", static_cast<std::int64_t>(liveRevision->frontier)},
+            {"args", nj::Json{{"items", nj::Json::array({nj::Json{{"item", "foreign"},
+                {"listing", foreignListing}, {"title", "Foreign"}}})}}},
         });
-        QCOMPARE(rejected.value(u"error"_s).toObject().value(u"code"_s).toString(), u"scope_denied"_s);
-        QCOMPARE(nativeOrder(), edited);
-        QCOMPARE(storedOrder(), edited);
+        NT_COMPARE(nj::getString(nj::getObjectOrEmpty(rejected, "error"), "code"), "scope_denied");
+        NT_COMPARE(nativeOrder(), edited);
+        NT_COMPARE(storedOrder(), edited);
     }
 
     // Interleave a native edit between the extension commit and its live projection.
@@ -3439,16 +3615,16 @@ void ExtensionLeasesReportingTest::libraryReadAndCommandTypedScopedAndIdempotent
     for (const bool replace : {true, false}) {
         const auto before = nativeOrder();
         const auto admittedId = session.queueId();
-        QVERIFY(!admittedId.empty());
-        const auto native = makeExtTrack(id, replace ? u"native-replacement"_s : u"native-append"_s);
+        NT_VERIFY(!admittedId.empty());
+        const auto native = makeExtTrack(id, replace ? "native-replacement" : "native-append");
         fx.host->setQueueBridge({
             .currentQueue = [&] { return player.queue(); },
             .beginEnqueue = [&, replace, native](bool next) {
                 auto project = session.beginExtensionEnqueue(next);
                 return [&, replace, native, project = std::move(project)](const CoreCommandOutcome *outcome) {
-                    QVERIFY(outcome);
-                    QCOMPARE(outcome->committedQueueKey, session.queueId());
-                    QCOMPARE(outcome->committedQueueAppend.size(), std::size_t{2});
+                    NT_VERIFY(outcome);
+                    NT_COMPARE(outcome->committedQueueKey, session.queueId());
+                    NT_COMPARE(outcome->committedQueueAppend.size(), std::size_t{2});
                     if (replace) {
                         session.markQueueAsSpontaneous({}, /*preserveGenerated=*/false);
                         player.resetQueue({native}, 0);
@@ -3458,175 +3634,185 @@ void ExtensionLeasesReportingTest::libraryReadAndCommandTypedScopedAndIdempotent
                     }
                     const auto nativeId = session.queueId();
                     project(outcome);
-                    QCOMPARE(session.queueId(), nativeId);
+                    NT_COMPARE(session.queueId(), nativeId);
                 };
             },
         });
         auto outgoing = enqueuePayload;
-        outgoing.insert(u"operation_id"_s, replace ? u"op-replaced-during-publication"_s : u"op-appended-during-publication"_s);
+        outgoing["operation_id"] = replace ? "op-replaced-during-publication" : "op-appended-during-publication";
         const auto current = CoreStore::open(*corePathRes);
-        QVERIFY(current);
+        NT_VERIFY(current);
         const auto installation = current->installation();
-        QVERIFY(installation);
-        outgoing.insert(u"expected_revision"_s, static_cast<qint64>(installation->frontier));
-        const auto reply = fx.callAction(id, u"lib-command"_s, outgoing);
-        QVERIFY2(reply.contains(u"result"_s), QJsonDocument(reply).toJson(QJsonDocument::Compact).constData());
+        NT_VERIFY(installation);
+        outgoing["expected_revision"] = static_cast<std::int64_t>(installation->frontier);
+        const auto reply = fx.callAction(id, "lib-command", outgoing);
+        NT_VERIFY2(reply.contains("result"), nj::dumpJson(reply).c_str());
         if (replace) {
-            QVERIFY(!session.queueId().empty());
-            QVERIFY(session.queueId() != admittedId);
-            QCOMPARE(player.queue().size(), std::size_t(1));
-            QCOMPARE(player.queue().front().path, native.path);
+            NT_VERIFY(!session.queueId().empty());
+            NT_VERIFY(session.queueId() != admittedId);
+            NT_COMPARE(player.queue().size(), std::size_t(1));
+            NT_COMPARE(player.queue().front().path, native.path);
         } else {
-            QCOMPARE(session.queueId(), admittedId);
-            const auto ids = reply.value(u"result"_s).toObject().value(u"occurrences"_s).toArray();
-            QCOMPARE(ids.size(), 2);
-            QCOMPARE(player.queue().size(), static_cast<std::size_t>(before.size() + 3));
+            NT_COMPARE(session.queueId(), admittedId);
+            const auto ids = nj::getArrayOrEmpty(nj::getObjectOrEmpty(reply, "result"), "occurrences");
+            NT_COMPARE(ids.size(), 2);
+            NT_COMPARE(player.queue().size(), static_cast<std::size_t>(before.size() + 3));
             const auto &appended = player.queue().at(before.size());
-            QCOMPARE(appended.path, native.path);
-            QCOMPARE(nativeOrder(), (before + QStringList{QString::fromStdString(appended.queueOccurrenceId),
-                ids.at(0).toString(), ids.at(1).toString()}));
+            NT_COMPARE(appended.path, native.path);
+            auto expectedOrder = before;
+            expectedOrder.push_back(appended.queueOccurrenceId);
+            expectedOrder.push_back(nj::getStringOr(ids.at(0)));
+            expectedOrder.push_back(nj::getStringOr(ids.at(1)));
+            NT_COMPARE(nativeOrder(), expectedOrder);
         }
         saved->reset();
         session.flushCoreQueue([saved](bool ok) { *saved = ok; });
-        QTRY_VERIFY(saved->value_or(false));
-        QCOMPARE(storedOrder(), nativeOrder());
+        NT_TRY_VERIFY(saved->value_or(false));
+        NT_COMPARE(storedOrder(), nativeOrder());
     }
 
     bool closed = false;
     coordinator.close([&] { closed = true; });
-    QVERIFY(QTest::qWaitFor([&] { return closed; }, 5000));
-    const auto refused = fx.callAction(id, u"lib-command"_s, proposePayload);
-    QCOMPARE(refused.value(u"error"_s).toObject().value(u"code"_s).toString(), u"storage_unavailable"_s);
+    NT_VERIFY(nt::waitFor([&] { return closed; }, 5000));
+    const auto refused = fx.callAction(id, "lib-command", proposePayload);
+    NT_COMPARE(nj::getString(nj::getObjectOrEmpty(refused, "error"), "code"), "storage_unavailable");
 }
 
 void ExtensionLeasesReportingTest::libraryReadRetiresQueuedAndRunningWork()
 {
-    const auto id = u"example.cancel-read"_s;
+    const std::string id = "example.cancel-read";
     HostFixture fx;
-    QVERIFY(fx.addE1b(id));
-    QVERIFY(fx.start());
+    NT_VERIFY(fx.addE1b(id));
+    NT_VERIFY(fx.start());
     auto profile = AppPaths::Profile{};
-    profile.root = QFileInfo(fx.dir.path()).canonicalFilePath().toStdString();
-    profile.data = fx.dir.filePath(u"core-data"_s).toStdString();
-    profile.state = fx.dir.filePath(u"core-state"_s).toStdString();
-    profile.cache = fx.dir.filePath(u"core-cache"_s).toStdString();
-    profile.config = fx.dir.filePath(u"core-config"_s).toStdString();
+    profile.root = canonicalOrString(fx.rootPath());
+    profile.data = fx.filePath("core-data");
+    profile.state = fx.filePath("core-state");
+    profile.cache = fx.filePath("core-cache");
+    profile.config = fx.filePath("core-config");
     for (const auto &dir : {profile.data, profile.state, profile.cache, profile.config}) {
-        const QString qdir = QString::fromStdString(dir);
-        QVERIFY(QDir().mkpath(qdir));
-        QVERIFY(QFile::setPermissions(qdir, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        const std::string qdir = dir;
+        { std::error_code mkEc_; fs::create_directories(qdir, mkEc_); NT_VERIFY(!mkEc_); }
+        NT_VERIFY(::chmod(qdir.c_str(), 0700) == 0);
     }
     const auto path = HistoryPath::checked(profile, GenerationId::mint());
-    QVERIFY(path);
+    NT_VERIFY(path);
     std::optional<CoreResult<void>> ready;
     DomainCoordinator owner(*path, DomainOpen::InitializePair, [&](auto result) { ready = std::move(result); });
-    QTRY_VERIFY(ready.has_value());
-    QVERIFY(*ready);
+    NT_TRY_VERIFY(ready.has_value());
+    NT_VERIFY(*ready);
     fx.host->bindCatalogueOwner(owner);
-    QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"library.read"_s}));
+    NT_VERIFY(fx.enableAndConnect(id, {"connections", "library.read"}));
 
-    const QJsonObject query{{u"query"_s, u"queue-occurrences"_s}};
-    const auto error = [](const QJsonObject &reply) { return reply.value(u"error"_s).toObject().value(u"code"_s).toString(); };
-    auto *pool = QThreadPool::globalInstance();
+    const nj::Json query{{"query", "queue-occurrences"}};
+    const auto error = [](const nj::Json &reply) { return nj::getString(nj::getObjectOrEmpty(reply, "error"), "code"); };
+    auto &pool = nj::ThreadPool::global();
     {
         auto blocker = std::make_shared<QueueReadBarrier>();
-        const auto initialThreads = pool->maxThreadCount();
-        const auto release = qScopeGuard([&] { blocker->resume.release(); pool->setMaxThreadCount(initialThreads); });
-        pool->setMaxThreadCount(1);
-        pool->start([blocker] {
-            blocker->entered.release();
-            blocker->resume.tryAcquire(1, 5000);
+        const std::size_t workers = pool.workerCount();
+        const auto release = nt::makeScopeGuard([&] {
+            blocker->resume.release(static_cast<std::ptrdiff_t>(workers));
+            pool.waitForIdle();
         });
-        QVERIFY(blocker->entered.tryAcquire(1, 1000));
+        for (std::size_t i = 0; i < workers; ++i) {
+            NT_VERIFY(pool.submitDetached([blocker] {
+                blocker->entered.release();
+                (void)blocker->resume.try_acquire_for(std::chrono::milliseconds(5000));
+            }));
+        }
+        for (std::size_t i = 0; i < workers; ++i) {
+            NT_VERIFY(blocker->entered.try_acquire_for(std::chrono::milliseconds(1000)));
+        }
         auto canceled = query;
-        canceled.insert(u"_cancel"_s, true);
-        QCOMPARE(error(fx.callAction(id, u"lib-read"_s, canceled)), u"canceled"_s);
-        QCOMPARE(error(fx.callAction(id, u"lib-read"_s, canceled)), u"canceled"_s);
+        canceled["_cancel"] = true;
+        NT_COMPARE(error(fx.callAction(id, "lib-read", canceled)), "canceled");
+        NT_COMPARE(error(fx.callAction(id, "lib-read", canceled)), "canceled");
     }
-    QVERIFY(fx.callAction(id, u"lib-read"_s, query).contains(u"result"_s));
+    NT_VERIFY(nj::hasField(fx.callAction(id, "lib-read", query), "result"));
 
     QueueReadBarrier gate;
     queueReadBarrier = &gate;
-    const auto stopTrace = qScopeGuard([&] {
+    const auto stopTrace = nt::makeScopeGuard([&] {
         gate.resume.release();
-        pool->waitForDone(5000);
+        pool.waitForIdle();
         queueReadBarrier = nullptr;
         sqlite3_cancel_auto_extension(reinterpret_cast<void (*)()>(traceQueueRead));
     });
-    QCOMPARE(sqlite3_auto_extension(reinterpret_cast<void (*)()>(traceQueueRead)), SQLITE_OK);
-    const auto cancelRunning = [&](const QString &marker) {
-        QTimer notify;
+    NT_COMPARE(sqlite3_auto_extension(reinterpret_cast<void (*)()>(traceQueueRead)), SQLITE_OK);
+    const auto cancelRunning = [&](const std::string &marker) {
+        nj::NativeTimer notify;
         bool hit = false;
-        connect(&notify, &QTimer::timeout, this, [&] {
-            if (gate.entered.tryAcquire()) {
-                hit = touchFile(QDir(fx.stateDir(id)).filePath(marker));
+        notify.onTimeout([&] {
+            if (gate.entered.try_acquire()) {
+                hit = touchFile((fs::path(fx.stateDir(id)) / marker).string());
                 notify.stop();
             }
         });
         notify.start(1);
         gate.armed = true;
         auto canceled = query;
-        canceled.insert(u"_cancel_marker"_s, marker);
-        const auto reply = fx.callAction(id, u"lib-read"_s, canceled);
-        return hit ? error(reply) : u"worker-did-not-enter"_s;
+        canceled["_cancel_marker"] = marker;
+        const auto reply = fx.callAction(id, "lib-read", canceled);
+        notify.stop();
+        return hit ? error(reply) : std::string("worker-did-not-enter");
     };
-    QCOMPARE(cancelRunning(u"cancel-active-read"_s), u"canceled"_s);
-    QCOMPARE(error(fx.callAction(id, u"lib-read"_s, query)), u"extension_busy"_s);
+    NT_COMPARE(cancelRunning("cancel-active-read"), "canceled");
+    NT_COMPARE(error(fx.callAction(id, "lib-read", query)), "extension_busy");
     gate.resume.release();
-    QTRY_VERIFY(fx.callAction(id, u"lib-read"_s, query).contains(u"result"_s));
-    QCOMPARE(cancelRunning(u"cancel-before-shutdown"_s), u"canceled"_s);
+    NT_TRY_VERIFY(nj::hasField(fx.callAction(id, "lib-read", query), "result"));
+    NT_COMPARE(cancelRunning("cancel-before-shutdown"), "canceled");
     bool clean = false;
     bool blockedAtRelease = false;
-    QTimer releaseTimer;
+    nj::NativeTimer releaseTimer;
     releaseTimer.setSingleShot(true);
-    QObject::connect(&releaseTimer, &QTimer::timeout, this, [&] {
+    releaseTimer.onTimeout([&] {
         blockedAtRelease = gate.blocked;
         gate.resume.release();
     });
     releaseTimer.start(1300);
-    QElapsedTimer shutdownTime;
+    nj::ElapsedTimer shutdownTime;
     shutdownTime.start();
-    QVERIFY(fx.close(std::chrono::milliseconds(1000), &clean));
-    QVERIFY(!clean);
-    QVERIFY(shutdownTime.elapsed() >= 1000);
-    QVERIFY(blockedAtRelease);
-    QVERIFY(pool->waitForDone(5000));
+    NT_VERIFY(fx.close(std::chrono::milliseconds(1000), &clean));
+    NT_VERIFY(!clean);
+    NT_VERIFY(shutdownTime.elapsedMs() >= 1000);
+    NT_VERIFY(blockedAtRelease);
+    pool.waitForIdle();
 }
 
 void ExtensionLeasesReportingTest::redactionReservedCapabilitiesAndV1Compatibility()
 {
-    const QString id = u"example.redact"_s;
-    const QString reservedReq = u"example.reservedreq"_s;
-    const QString reservedOpt = u"example.reservedopt"_s;
-    const QString undeclared = u"example.undeclared"_s;
-    const QString v1Only = u"example.v1only"_s;
+    const std::string id = "example.redact";
+    const std::string reservedReq = "example.reservedreq";
+    const std::string reservedOpt = "example.reservedopt";
+    const std::string undeclared = "example.undeclared";
+    const std::string v1Only = "example.v1only";
 
     HostFixture fx;
-    QVERIFY(fx.dir.isValid());
-    QVERIFY(fx.addE1b(id));
-    QVERIFY(fx.addE1b(reservedReq, {}, {u"actions"_s, u"operations"_s}, {}));
-    QVERIFY(fx.addE1b(reservedOpt, {}, {u"actions"_s, u"media.resolve"_s, u"playback.report"_s}, {u"operations"_s, u"ui.surface"_s}));
-    QVERIFY(fx.addE1b(undeclared, u"undeclared-grant"_s, {u"actions"_s, u"media.resolve"_s, u"playback.report"_s}, {}));
-    QVERIFY(fx.addV1RequiredOnly(v1Only));
-    QVERIFY(fx.start());
+    NT_VERIFY(fx.dir.isValid());
+    NT_VERIFY(fx.addE1b(id));
+    NT_VERIFY(fx.addE1b(reservedReq, {}, {"actions", "operations"}, {}));
+    NT_VERIFY(fx.addE1b(reservedOpt, {}, {"actions", "media.resolve", "playback.report"}, {"operations", "ui.surface"}));
+    NT_VERIFY(fx.addE1b(undeclared, "undeclared-grant", {"actions", "media.resolve", "playback.report"}, {}));
+    NT_VERIFY(fx.addV1RequiredOnly(v1Only));
+    NT_VERIFY(fx.start());
 
     // 1. Reserved capabilities: operations & ui.surface refused as required and NEVER advertised/granted as optional.
-    QVERIFY(!fx.host->setEnabled(reservedReq.toStdString(), true));
-    QCOMPARE(fx.status(reservedReq)->state, ExtensionStatus::State::Refused);
-    QVERIFY(fx.host->setEnabled(reservedOpt.toStdString(), true));
-    QVERIFY(!vecContains(fx.status(reservedOpt)->granted, "operations"));
-    QVERIFY(!vecContains(fx.status(reservedOpt)->granted, "ui.surface"));
-    QVERIFY(!vecContains(fx.status(reservedOpt)->availableOptional, "operations"));
-    QVERIFY(!vecContains(fx.status(reservedOpt)->availableOptional, "ui.surface"));
+    NT_VERIFY(!fx.host->setEnabled(reservedReq, true));
+    NT_COMPARE(fx.stateOf(reservedReq), std::optional{ExtensionStatus::State::Refused});
+    NT_VERIFY(fx.host->setEnabled(reservedOpt, true));
+    NT_VERIFY(!vecContains(fx.status(reservedOpt)->granted, "operations"));
+    NT_VERIFY(!vecContains(fx.status(reservedOpt)->granted, "ui.surface"));
+    NT_VERIFY(!vecContains(fx.status(reservedOpt)->availableOptional, "operations"));
+    NT_VERIFY(!vecContains(fx.status(reservedOpt)->availableOptional, "ui.surface"));
 
     // 2. Negative control: helper echoing undeclared grant fails handshake.
-    QVERIFY(fx.host->setEnabled(undeclared.toStdString(), true));
-    const auto badHandshake = fx.callAction(undeclared, u"lib-read"_s, {});
-    QVERIFY(badHandshake.contains(u"action_error"_s));
+    NT_VERIFY(fx.host->setEnabled(undeclared, true));
+    const auto badHandshake = fx.callAction(undeclared, "lib-read", {});
+    NT_VERIFY(badHandshake.contains("action_error"));
 
     // 3. Redaction: play secret URL and loopback-gateway URL; verify ZERO leakage in IPC, Track,
     //    QueueSession snapshot, outbox SQLite, and host.log.
-    QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"lease"_s}));
+    NT_VERIFY(fx.enableAndConnect(id, {"connections", "lease"}));
     auto *backend = new FakeBackend();
     PlayerCore player(backend);
     player.setMediaResolver(&fx.host->resolver());
@@ -3634,37 +3820,37 @@ void ExtensionLeasesReportingTest::redactionReservedCapabilitiesAndV1Compatibili
 
     MprisService mpris(/*registerImmediately=*/false);
     player.resetQueue({
-        makeExtTrack(id, u"track-secret-url"_s, u"Secret Track"_s),
-        makeExtTrack(id, u"track-gateway"_s, u"Gateway Track"_s),
+        makeExtTrack(id, "track-secret-url", "Secret Track"),
+        makeExtTrack(id, "track-gateway", "Gateway Track"),
     });
     player.playAt(0);
-    QVERIFY(QTest::qWaitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
+    NT_VERIFY(nt::waitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
     mpris.setTrack(player.currentTrack());
-    const QByteArray mprisMeta1 = muzaiten::jsonqt::toJsonBytes(mpris.metadata());
-    const QByteArray mprisJson1 = QByteArray::fromStdString(mpris.currentTrackJson());
+    const std::string mprisMeta1 = nj::dumpJson(mpris.metadata());
+    const std::string mprisJson1 = mpris.currentTrackJson();
     backend->advancePosition(20);
     player.next();
-    QVERIFY(QTest::qWaitFor([&] {
+    NT_VERIFY(nt::waitFor([&] {
         return player.queueIndex() == 1 && backend->state() == PlaybackBackend::State::Playing;
     }, 5000));
     mpris.setTrack(player.currentTrack());
-    const QByteArray mprisMeta2 = muzaiten::jsonqt::toJsonBytes(mpris.metadata());
-    const QByteArray mprisJson2 = QByteArray::fromStdString(mpris.currentTrackJson());
+    const std::string mprisMeta2 = nj::dumpJson(mpris.metadata());
+    const std::string mprisJson2 = mpris.currentTrackJson();
     backend->advancePosition(20);
     player.stop();
-    QVERIFY(QTest::qWaitFor([&] { return fx.outboxEvents(id).size() >= 4; }, 5000));
+    NT_VERIFY(nt::waitFor([&] { return fx.outboxEvents(id).size() >= 4; }, 5000));
 
-    const QByteArray ipcBytes = muzaiten::jsonqt::toJsonBytes(fx.host->handleIpc("extensions-status", muzaiten::native::Json::object()));
-    const QByteArray snapBytes = muzaiten::jsonqt::toJsonBytes(QueueSession::snapshotTrackToJson(player.currentTrack(), true));
-    const QByteArray logBytes = readRawFile(QDir(fx.cacheDir(id)).filePath(u"host.log"_s));
-    const QByteArray outboxBytes = readRawFile(fx.paths.outboxPath) + readRawFile(fx.paths.outboxPath + "-wal");
+    const std::string ipcBytes = nj::dumpJson(fx.host->handleIpc("extensions-status", muzaiten::native::Json::object()));
+    const std::string snapBytes = nj::dumpJson(QueueSession::snapshotTrackToJson(player.currentTrack(), true));
+    const std::string logBytes = readRawFile((fs::path(fx.cacheDir(id)) / ("host.log")).string());
+    const std::string outboxBytes = readRawFile(fx.paths.outboxPath) + readRawFile(fx.paths.outboxPath + "-wal");
     const auto events = fx.outboxEvents(id);
     for (const auto &event : events) {
-        const auto correlation = event.value(u"lease"_s).toString();
-        QVERIFY(!QUuid::fromString(correlation).isNull());
+        const auto correlation = nj::getString(event, "lease");
+        NT_VERIFY(isValidCanonicalUuid(correlation));
     }
 
-    const QList<QByteArray> forbidden{
+    const std::vector<std::string> forbidden{
         "lease-1",
         "lease-2",
         "SECRET_STREAM_TOKEN_777",
@@ -3673,46 +3859,46 @@ void ExtensionLeasesReportingTest::redactionReservedCapabilitiesAndV1Compatibili
         "127.0.0.1:18080",
     };
     for (const auto &secret : forbidden) {
-        QVERIFY2(!ipcBytes.contains(secret), secret.constData());
-        QVERIFY2(!snapBytes.contains(secret), secret.constData());
-        QVERIFY2(!mprisMeta1.contains(secret), secret.constData());
-        QVERIFY2(!mprisJson1.contains(secret), secret.constData());
-        QVERIFY2(!mprisMeta2.contains(secret), secret.constData());
-        QVERIFY2(!mprisJson2.contains(secret), secret.constData());
-        QVERIFY2(!logBytes.contains(secret), secret.constData());
-        QVERIFY2(!outboxBytes.contains(secret), secret.constData());
+        NT_VERIFY2(ipcBytes.find(secret) == std::string::npos, secret.c_str());
+        NT_VERIFY2(snapBytes.find(secret) == std::string::npos, secret.c_str());
+        NT_VERIFY2(mprisMeta1.find(secret) == std::string::npos, secret.c_str());
+        NT_VERIFY2(mprisJson1.find(secret) == std::string::npos, secret.c_str());
+        NT_VERIFY2(mprisMeta2.find(secret) == std::string::npos, secret.c_str());
+        NT_VERIFY2(mprisJson2.find(secret) == std::string::npos, secret.c_str());
+        NT_VERIFY2(logBytes.find(secret) == std::string::npos, secret.c_str());
+        NT_VERIFY2(outboxBytes.find(secret) == std::string::npos, secret.c_str());
     }
 
     // 4. Required-only v1 helper compatibility: resolves, plays, and reports without lease/connections grants.
-    QVERIFY(fx.host->setEnabled(v1Only.toStdString(), true));
-    player.resetQueue({makeExtTrack(v1Only, u"fixture"_s, u"Legacy V1"_s)});
+    NT_VERIFY(fx.host->setEnabled(v1Only, true));
+    player.resetQueue({makeExtTrack(v1Only, "fixture", "Legacy V1")});
     player.playAt(0);
-    QVERIFY(QTest::qWaitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
+    NT_VERIFY(nt::waitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
     backend->advancePosition(20);
-    QVERIFY(!player.activeSource().lease.valid());
+    NT_VERIFY(!player.activeSource().lease.valid());
     player.stop();
-    QVERIFY(QTest::qWaitFor([&] { return fx.status(v1Only)->outboxBacklog == 0 && !fx.outboxEvents(v1Only).isEmpty(); }, 5000));
+    NT_VERIFY(nt::waitFor([&] { return fx.status(v1Only)->outboxBacklog == 0 && !fx.outboxEvents(v1Only).empty(); }, 5000));
 }
 
 void ExtensionLeasesReportingTest::listenTrackerUpdateDurationShortensThreshold()
 {
     ListenTracker tracker;
-    muzaiten::test::NativeSignalSpy reached(tracker.listenReached);
+    nt::SignalSpy reached(tracker.listenReached);
     Track extTrack;
     extTrack.path = "muzaiten-ext://org.muzaiten.ytm/item/abc123";
     extTrack.title = "Unknown Upfront Duration";
     extTrack.artistName = "Artist";
     extTrack.durationMs = 0; // Missing upfront duration defaults to 240s threshold.
     tracker.resumeTrack(extTrack, 75000, true);
-    QCOMPARE(reached.count(), 0);
+    NT_COMPARE(reached.count(), 0);
     // Real duration arrives from GStreamer (140s -> 70s threshold); 75s elapsed now qualifies.
     tracker.updateDuration(140000);
-    QCOMPARE(reached.count(), 1);
-    const auto emitted = reached.first().first().value<Track>();
-    QCOMPARE(emitted.durationMs, qint64{140000});
+    NT_COMPARE(reached.count(), 1);
+    const auto emitted = reached.arg<0>(0);
+    NT_COMPARE(emitted.durationMs, std::int64_t{140000});
     // Subsequent duration jitter must not duplicate the listen.
     tracker.updateDuration(142000);
-    QCOMPARE(reached.count(), 1);
+    NT_COMPARE(reached.count(), 1);
 }
 
 // Runs slightly over 1 s (~1.1 s) because it exercises five offline Python helper
@@ -3720,24 +3906,24 @@ void ExtensionLeasesReportingTest::listenTrackerUpdateDurationShortensThreshold(
 // ExtensionHost cold-start cycles across SessionMemory and Keyring backends).
 void ExtensionLeasesReportingTest::coldStartScopedWaitsForSecrets()
 {
-    const QString secretsExe = secretsFixturePath();
-    QVERIFY2(QFileInfo(secretsExe).isExecutable(), qPrintable(secretsExe));
+    const std::string secretsExe = secretsFixturePath();
+    NT_VERIFY2(isExecutableFile(secretsExe), secretsExe.c_str());
 
     // Part A: Extension-owned readiness in the offline secrets fixture (ExtensionProcess direct):
     // holds incoming connection-scoped requests while post-open secrets.get is in flight,
     // honours cancel and deadline_ms, flushes on success, and never dispatches canceled or
     // expired held requests after secrets.get completes.
     {
-        QTemporaryDir procDir;
-        QVERIFY(procDir.isValid());
-        const QString statePath = procDir.filePath(u"state"_s);
-        const QString traceFile = QDir(statePath).filePath(u"trace.jsonl"_s);
+        nt::TempDir procDir;
+        NT_VERIFY(procDir.isValid());
+        const std::string statePath = (procDir.path() / "state").string();
+        const std::string traceFile = (fs::path(statePath) / ("trace.jsonl")).string();
         ExtensionManifest manifest;
         manifest.valid = true;
         manifest.protocolVersions = muzaiten::native::Json::array({1});
         manifest.status.id = "example.secretsdirect";
         manifest.status.version = "1.0";
-        manifest.status.executable = secretsExe.toStdString();
+        manifest.status.executable = secretsExe;
         manifest.arguments = {manifest.status.id, manifest.status.version,
                               "--bootstrap-slot", "credential", "--trace", "trace.jsonl"};
         manifest.status.capabilities = {"connections", "actions", "media.resolve"};
@@ -3745,363 +3931,358 @@ void ExtensionLeasesReportingTest::coldStartScopedWaitsForSecrets()
         manifest.status.granted = {"connections", "actions", "media.resolve", "secrets"};
         manifest.secretSlots = {"credential"};
 
-        ExtensionProcess process(manifest, procDir.filePath(u"data"_s).toStdString(),
-                                 statePath.toStdString(), procDir.filePath(u"cache"_s).toStdString());
-        const QJsonObject boundRef{{u"connection"_s, u"00112233445566778899aabbccddeeff"_s}, {u"generation"_s, 1}};
+        ExtensionProcess process(manifest, (procDir.path() / "data").string(),
+                                 statePath, (procDir.path() / "cache").string());
+        const nj::Json boundRef{{"connection", "00112233445566778899aabbccddeeff"}, {"generation", 1}};
         ExtensionProcess::IncomingReply heldSecretReply;
         bool openReplied = false;
         process.requested = [&](std::string method, muzaiten::native::Json, std::shared_ptr<ExtensionProcess::Incoming>,
                                 ExtensionProcess::IncomingReply reply) {
             if (method == "connections.open") {
                 openReplied = true;
-                reply(fromQObj(boundRef), {});
+                reply((boundRef), {});
             } else if (method == "secrets.get") {
                 heldSecretReply = std::move(reply);
             } else {
                 reply(muzaiten::native::Json::object(), "unknown_method");
             }
         };
-        QVERIFY(process.start());
-        QVERIFY(QTest::qWaitFor([&] { return openReplied && static_cast<bool>(heldSecretReply); }, 5000));
+        NT_VERIFY(process.start());
+        NT_VERIFY(nt::waitFor([&] { return openReplied && static_cast<bool>(heldSecretReply); }, 5000));
 
         // While post-open secrets.get is held, send three connection-scoped requests:
         // 1) canceled via cancel message, 2) expires on its own deadline_ms, 3) succeeds once secrets.get replies.
         std::optional<Async::Result<muzaiten::native::Json>> canceledReply, expiredReply, okReply;
-        QJsonObject cancelActionParams = boundRef;
-        cancelActionParams.insert(u"action"_s, u"fixture"_s);
-        cancelActionParams.insert(u"input"_s, QJsonObject{{u"op"_s, u"use-secret"_s}, {u"expect"_s, u"first"_s},
-                                                         {u"tag"_s, u"canceled-req"_s}});
+        nj::Json cancelActionParams = boundRef;
+        cancelActionParams["action"] = "fixture";
+        cancelActionParams["input"] = nj::Json{{"op", "use-secret"}, {"expect", "first"},
+                                                         {"tag", "canceled-req"}};
 
-        QJsonObject okActionParams = boundRef;
-        okActionParams.insert(u"action"_s, u"fixture"_s);
-        okActionParams.insert(u"input"_s, QJsonObject{{u"op"_s, u"use-secret"_s}, {u"expect"_s, u"first"_s},
-                                                     {u"tag"_s, u"ok-req"_s}});
+        nj::Json okActionParams = boundRef;
+        okActionParams["action"] = "fixture";
+        okActionParams["input"] = nj::Json{{"op", "use-secret"}, {"expect", "first"},
+                                                     {"tag", "ok-req"}};
 
-        QJsonObject mediaParams = boundRef;
-        mediaParams.insert(u"item"_s, u"track-exp"_s);
-        mediaParams.insert(u"purpose"_s, u"play"_s);
+        nj::Json mediaParams = boundRef;
+        mediaParams["item"] = "track-exp";
+        mediaParams["purpose"] = "play";
 
-        process.request(101, "actions.invoke", fromQObj(cancelActionParams), 4000, [&](auto r) { canceledReply = std::move(r); });
-        process.request(102, "media.resolve", fromQObj(mediaParams), 120, [&](auto r) { expiredReply = std::move(r); });
-        process.request(103, "actions.invoke", fromQObj(okActionParams), 4000, [&](auto r) { okReply = std::move(r); });
+        process.request(101, "actions.invoke", (cancelActionParams), 4000, [&](auto r) { canceledReply = std::move(r); });
+        process.request(102, "media.resolve", (mediaParams), 120, [&](auto r) { expiredReply = std::move(r); });
+        process.request(103, "actions.invoke", (okActionParams), 4000, [&](auto r) { okReply = std::move(r); });
 
         // Confirm all three requests entered the fixture's hold queue before canceling.
-        QVERIFY(QTest::qWaitFor([&] {
+        NT_VERIFY(nt::waitFor([&] {
             int heldCount = 0;
             for (const auto &ev : readJsonl(traceFile)) {
-                if (ev.value(u"event"_s).toString() == u"held"_s) ++heldCount;
+                if (nj::getString(ev, "event") == "held") ++heldCount;
             }
             return heldCount == 3;
         }, 5000));
 
         process.cancel(101);
-        QVERIFY(QTest::qWaitFor([&] { return canceledReply.has_value(); }, 5000));
-        QCOMPARE(canceledReply->status, Async::Status::Canceled);
-        QCOMPARE(canceledReply->error.code, std::string("canceled"));
+        NT_VERIFY(nt::waitFor([&] { return canceledReply.has_value(); }, 5000));
+        NT_COMPARE(canceledReply->status, Async::Status::Canceled);
+        NT_COMPARE(canceledReply->error.code, std::string("canceled"));
 
-        QVERIFY(QTest::qWaitFor([&] { return expiredReply.has_value(); }, 5000));
-        QCOMPARE(expiredReply->status, Async::Status::Failed);
-        QCOMPARE(expiredReply->error.code, u"timeout"_s);
-        QVERIFY(!okReply.has_value());
+        NT_VERIFY(nt::waitFor([&] { return expiredReply.has_value(); }, 5000));
+        NT_COMPARE(expiredReply->status, Async::Status::Failed);
+        NT_COMPARE(expiredReply->error.code, "timeout");
+        NT_VERIFY(!okReply.has_value());
 
         // Deliver the loaded credential; only the surviving held request may be dispatched.
-        QJsonObject secretResult = boundRef;
-        secretResult.insert(u"value"_s, QStringLiteral("\ufeff synthetic-credential-fixture-first") + QChar::Null + QStringLiteral(" \U0001f642 "));
-        heldSecretReply(fromQObj(secretResult), {});
-        QVERIFY(QTest::qWaitFor([&] { return okReply.has_value(); }, 5000));
-        QVERIFY2(okReply->ok(), okReply->error.code.c_str());
-        QCOMPARE(muzaiten::jsonqt::qstr(*okReply->value, "text"), u"loaded"_s);
+        nj::Json secretResult = boundRef;
+        secretResult["value"] = std::string("\xef\xbb\xbf synthetic-credential-fixture-first") + '\0' + " \xf0\x9f\x99\x82 ";
+        heldSecretReply((secretResult), {});
+        NT_VERIFY(nt::waitFor([&] { return okReply.has_value(); }, 5000));
+        NT_VERIFY2(okReply->ok(), okReply->error.code.c_str());
+        NT_COMPARE(nj::getString(*okReply->value, "text"), "loaded");
 
         process.stop();
-        QVERIFY(QTest::qWaitFor([&] { return !process.running(); }, 5000));
+        NT_VERIFY(nt::waitFor([&] { return !process.running(); }, 5000));
 
         // Assert from fixture trace that neither the canceled action nor the expired resolve was
         // dispatched after secrets.get replied, and only ok-req ran.
         const auto traceEvents = readJsonl(traceFile);
         bool sawHeldCancel = false;
         int mediaDispatches = 0;
-        QStringList dispatchedActionTags;
+        std::vector<std::string> dispatchedActionTags;
         for (const auto &ev : traceEvents) {
-            const QString kind = ev.value(u"event"_s).toString();
-            if (kind == u"held_canceled"_s && ev.value(u"tag"_s).toString() == u"canceled-req"_s)
+            const std::string kind = nj::getString(ev, "event");
+            if (kind == "held_canceled" && nj::getString(ev, "tag") == "canceled-req")
                 sawHeldCancel = true;
-            else if (kind == u"media.resolve"_s)
+            else if (kind == "media.resolve")
                 ++mediaDispatches;
-            else if (kind == u"actions.invoke"_s)
-                dispatchedActionTags.append(ev.value(u"tag"_s).toString());
+            else if (kind == "actions.invoke")
+                dispatchedActionTags.push_back(nj::getString(ev, "tag"));
         }
-        QVERIFY(sawHeldCancel);
-        QCOMPARE(mediaDispatches, 0);
-        QCOMPARE(dispatchedActionTags, QStringList{u"ok-req"_s});
+        NT_VERIFY(sawHeldCancel);
+        NT_COMPARE(mediaDispatches, 0);
+        NT_COMPARE(dispatchedActionTags, std::vector<std::string>{"ok-req"});
     }
 
     // Part A2: Raw JSONL exchange with the fixture without sending any host cancel on the timed-out
     // request, proving the fixture enforces deadline_ms itself and drops both canceled and expired
     // held requests rather than executing them after secrets.get replies.
     {
-        QTemporaryDir rawDir;
-        QVERIFY(rawDir.isValid());
-        const QString statePath = rawDir.filePath(u"state"_s);
-        const QString dataPath = rawDir.filePath(u"data"_s);
-        const QString traceFile = QDir(statePath).filePath(u"direct-trace.jsonl"_s);
-        QVERIFY(QDir().mkpath(statePath));
-        QVERIFY(QDir().mkpath(dataPath));
+        nt::TempDir rawDir;
+        NT_VERIFY(rawDir.isValid());
+        const std::string statePath = (rawDir.path() / "state").string();
+        const std::string dataPath = (rawDir.path() / "data").string();
+        const std::string traceFile = (fs::path(statePath) / ("direct-trace.jsonl")).string();
+        std::error_code mkEc;
+        fs::create_directories(statePath, mkEc);
+        NT_VERIFY(!mkEc);
+        fs::create_directories(dataPath, mkEc);
+        NT_VERIFY(!mkEc);
 
-        QProcess proc;
-        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-        env.insert(u"MUZAITEN_EXTENSION_STATE_DIR"_s, statePath);
-        env.insert(u"MUZAITEN_EXTENSION_DATA_DIR"_s, dataPath);
-        proc.setProcessEnvironment(env);
-        proc.start(secretsExe, {u"example.secretsraw"_s, u"1.0"_s,
-                                u"--bootstrap-slot"_s, u"credential"_s, u"--trace"_s, u"direct-trace.jsonl"_s});
-        QVERIFY(proc.waitForStarted(5000));
+        nt::AsyncProcess proc;
+        NT_VERIFY(proc.start(secretsExe,
+            {"example.secretsraw", "1.0", "--bootstrap-slot", "credential", "--trace", "direct-trace.jsonl"},
+            {{"MUZAITEN_EXTENSION_STATE_DIR", statePath}, {"MUZAITEN_EXTENSION_DATA_DIR", dataPath}}));
+        NT_VERIFY(proc.waitForStarted(5000));
 
-        QByteArray stdoutBuf;
-        QVector<QJsonObject> messages;
+        std::string stdoutBuf;
+        std::vector<nj::Json> messages;
         auto pumpStdout = [&] {
             stdoutBuf += proc.readAllStandardOutput();
-            qsizetype nl = -1;
-            while ((nl = stdoutBuf.indexOf('\n')) >= 0) {
-                const QByteArray line = stdoutBuf.left(nl).trimmed();
-                stdoutBuf.remove(0, nl + 1);
-                if (!line.isEmpty()) messages.append(QJsonDocument::fromJson(line).object());
+            std::size_t nl = std::string::npos;
+            while ((nl = stdoutBuf.find('\n')) != std::string::npos) {
+                const std::string line = trimAscii(std::string_view(stdoutBuf).substr(0, nl));
+                stdoutBuf.erase(0, nl + 1);
+                if (!line.empty()) messages.push_back(nj::parseJsonObject(line).value_or(nj::Json::object()));
             }
         };
-        QObject::connect(&proc, &QProcess::readyReadStandardOutput, &proc, pumpStdout);
-        auto sendJson = [&](const QJsonObject &obj) {
-            const QByteArray line = QJsonDocument(obj).toJson(QJsonDocument::Compact) + '\n';
-            QCOMPARE(proc.write(line), line.size());
+        proc.onReadyReadStdout(pumpStdout);
+        auto sendJson = [&](const nj::Json &obj) {
+            const std::string line = nj::dumpJson(obj) + '\n';
+            NT_VERIFY(proc.write(line));
         };
-        auto findMsg = [&](auto pred) -> std::optional<QJsonObject> {
+        auto findMsg = [&](auto pred) -> std::optional<nj::Json> {
             for (const auto &m : messages) {
                 if (pred(m)) return m;
             }
             return std::nullopt;
         };
 
-        sendJson({{u"v"_s, 1}, {u"type"_s, u"hello"_s}, {u"protocol_versions"_s, QJsonArray{1}},
-                  {u"host"_s, QJsonObject{{u"name"_s, u"muzaiten"_s}, {u"version"_s, u"test"_s}}},
-                  {u"granted"_s, QJsonArray{u"connections"_s, u"actions"_s, u"media.resolve"_s, u"secrets"_s}}});
-        std::optional<QJsonObject> openReq;
-        QVERIFY(QTest::qWaitFor([&] {
+        sendJson({{"v", 1}, {"type", "hello"}, {"protocol_versions", nj::Json::array({1})},
+                  {"host", nj::Json{{"name", "muzaiten"}, {"version", "test"}}},
+                  {"granted", nj::Json::array({"connections", "actions", "media.resolve", "secrets"})}});
+        std::optional<nj::Json> openReq;
+        NT_VERIFY(nt::waitFor([&] {
             pumpStdout();
-            openReq = findMsg([](const QJsonObject &m) {
-                return m.value(u"type"_s) == u"request"_s && m.value(u"method"_s) == u"connections.open"_s;
+            openReq = findMsg([](const nj::Json &m) {
+                return nj::getValue(m, "type") == "request" && nj::getValue(m, "method") == "connections.open";
             });
             return openReq.has_value();
         }, 5000));
 
-        const QJsonObject boundRef{{u"connection"_s, u"00112233445566778899aabbccddeeff"_s}, {u"generation"_s, 1}};
-        sendJson({{u"v"_s, 1}, {u"type"_s, u"reply"_s}, {u"id"_s, openReq->value(u"id"_s)}, {u"result"_s, boundRef}});
-        std::optional<QJsonObject> secretReq;
-        QVERIFY(QTest::qWaitFor([&] {
+        const nj::Json boundRef{{"connection", "00112233445566778899aabbccddeeff"}, {"generation", 1}};
+        sendJson({{"v", 1}, {"type", "reply"}, {"id", nj::getValue(*openReq, "id")}, {"result", boundRef}});
+        std::optional<nj::Json> secretReq;
+        NT_VERIFY(nt::waitFor([&] {
             pumpStdout();
-            secretReq = findMsg([](const QJsonObject &m) {
-                return m.value(u"type"_s) == u"request"_s && m.value(u"method"_s) == u"secrets.get"_s;
+            secretReq = findMsg([](const nj::Json &m) {
+                return nj::getValue(m, "type") == "request" && nj::getValue(m, "method") == "secrets.get";
             });
             return secretReq.has_value();
         }, 5000));
 
         // Send three held requests; cancel id=1, let id=2 expire on deadline_ms with NO host cancel.
-        QJsonObject cancelParams = boundRef;
-        cancelParams.insert(u"action"_s, u"fixture"_s);
-        cancelParams.insert(u"input"_s, QJsonObject{{u"op"_s, u"use-secret"_s}, {u"expect"_s, u"first"_s},
-                                                   {u"tag"_s, u"direct-cancel"_s}});
-        QJsonObject expParams = boundRef;
-        expParams.insert(u"item"_s, u"direct-exp"_s);
-        expParams.insert(u"purpose"_s, u"play"_s);
-        QJsonObject okParams = boundRef;
-        okParams.insert(u"action"_s, u"fixture"_s);
-        okParams.insert(u"input"_s, QJsonObject{{u"op"_s, u"use-secret"_s}, {u"expect"_s, u"first"_s},
-                                               {u"tag"_s, u"direct-ok"_s}});
-        sendJson({{u"v"_s, 1}, {u"type"_s, u"request"_s}, {u"id"_s, 1},
-                  {u"method"_s, u"actions.invoke"_s}, {u"params"_s, cancelParams}, {u"deadline_ms"_s, 4000}});
-        sendJson({{u"v"_s, 1}, {u"type"_s, u"request"_s}, {u"id"_s, 2},
-                  {u"method"_s, u"media.resolve"_s}, {u"params"_s, expParams}, {u"deadline_ms"_s, 80}});
-        sendJson({{u"v"_s, 1}, {u"type"_s, u"request"_s}, {u"id"_s, 3},
-                  {u"method"_s, u"actions.invoke"_s}, {u"params"_s, okParams}, {u"deadline_ms"_s, 4000}});
+        nj::Json cancelParams = boundRef;
+        cancelParams["action"] = "fixture";
+        cancelParams["input"] = nj::Json{{"op", "use-secret"}, {"expect", "first"},
+                                                   {"tag", "direct-cancel"}};
+        nj::Json expParams = boundRef;
+        expParams["item"] = "direct-exp";
+        expParams["purpose"] = "play";
+        nj::Json okParams = boundRef;
+        okParams["action"] = "fixture";
+        okParams["input"] = nj::Json{{"op", "use-secret"}, {"expect", "first"},
+                                               {"tag", "direct-ok"}};
+        sendJson({{"v", 1}, {"type", "request"}, {"id", 1},
+                  {"method", "actions.invoke"}, {"params", cancelParams}, {"deadline_ms", 4000}});
+        sendJson({{"v", 1}, {"type", "request"}, {"id", 2},
+                  {"method", "media.resolve"}, {"params", expParams}, {"deadline_ms", 80}});
+        sendJson({{"v", 1}, {"type", "request"}, {"id", 3},
+                  {"method", "actions.invoke"}, {"params", okParams}, {"deadline_ms", 4000}});
 
-        QVERIFY(QTest::qWaitFor([&] {
+        NT_VERIFY(nt::waitFor([&] {
             int heldCount = 0;
             for (const auto &ev : readJsonl(traceFile)) {
-                if (ev.value(u"event"_s).toString() == u"held"_s) ++heldCount;
+                if (nj::getString(ev, "event") == "held") ++heldCount;
             }
             return heldCount == 3;
         }, 5000));
 
-        sendJson({{u"v"_s, 1}, {u"type"_s, u"cancel"_s}, {u"id"_s, 1}});
-        std::optional<QJsonObject> r1, r2, r3;
-        QVERIFY(QTest::qWaitFor([&] {
+        sendJson({{"v", 1}, {"type", "cancel"}, {"id", 1}});
+        std::optional<nj::Json> r1, r2, r3;
+        NT_VERIFY(nt::waitFor([&] {
             pumpStdout();
-            r1 = findMsg([](const QJsonObject &m) { return m.value(u"type"_s) == u"reply"_s && m.value(u"id"_s) == 1; });
-            r2 = findMsg([](const QJsonObject &m) { return m.value(u"type"_s) == u"reply"_s && m.value(u"id"_s) == 2; });
+            r1 = findMsg([](const nj::Json &m) { return nj::getValue(m, "type") == "reply" && nj::getValue(m, "id") == 1; });
+            r2 = findMsg([](const nj::Json &m) { return nj::getValue(m, "type") == "reply" && nj::getValue(m, "id") == 2; });
             return r1.has_value() && r2.has_value();
         }, 5000));
-        QCOMPARE(r1->value(u"error"_s).toObject().value(u"code"_s).toString(), u"canceled"_s);
-        QCOMPARE(r2->value(u"error"_s).toObject().value(u"code"_s).toString(), u"timeout"_s);
-        QVERIFY(!findMsg([](const QJsonObject &m) { return m.value(u"type"_s) == u"reply"_s && m.value(u"id"_s) == 3; }).has_value());
+        NT_COMPARE(nj::getString(nj::getObjectOrEmpty(*r1, "error"), "code"), "canceled");
+        NT_COMPARE(nj::getString(nj::getObjectOrEmpty(*r2, "error"), "code"), "timeout");
+        NT_VERIFY(!findMsg([](const nj::Json &m) { return nj::getValue(m, "type") == "reply" && nj::getValue(m, "id") == 3; }).has_value());
 
-        QJsonObject secretResult = boundRef;
-        secretResult.insert(u"value"_s, QStringLiteral("\ufeff synthetic-credential-fixture-first") + QChar::Null + QStringLiteral(" \U0001f642 "));
-        sendJson({{u"v"_s, 1}, {u"type"_s, u"reply"_s}, {u"id"_s, secretReq->value(u"id"_s)}, {u"result"_s, secretResult}});
-        QVERIFY(QTest::qWaitFor([&] {
+        nj::Json secretResult = boundRef;
+        secretResult["value"] = std::string("\xef\xbb\xbf synthetic-credential-fixture-first") + '\0' + " \xf0\x9f\x99\x82 ";
+        sendJson({{"v", 1}, {"type", "reply"}, {"id", nj::getValue(*secretReq, "id")}, {"result", secretResult}});
+        NT_VERIFY(nt::waitFor([&] {
             pumpStdout();
-            r3 = findMsg([](const QJsonObject &m) { return m.value(u"type"_s) == u"reply"_s && m.value(u"id"_s) == 3; });
+            r3 = findMsg([](const nj::Json &m) { return nj::getValue(m, "type") == "reply" && nj::getValue(m, "id") == 3; });
             return r3.has_value();
         }, 5000));
-        QCOMPARE(r3->value(u"result"_s).toObject().value(u"text"_s).toString(), u"loaded"_s);
+        NT_COMPARE(nj::getString(nj::getObjectOrEmpty(*r3, "result"), "text"), "loaded");
 
         proc.closeWriteChannel();
-        QVERIFY(proc.waitForFinished(5000));
+        NT_VERIFY(proc.waitForFinished(5000));
 
         const auto directTrace = readJsonl(traceFile);
         bool sawCancel = false, sawTimeout = false;
         int mediaDispatches = 0;
-        QStringList dispatchedTags;
+        std::vector<std::string> dispatchedTags;
         for (const auto &ev : directTrace) {
-            const QString kind = ev.value(u"event"_s).toString();
-            if (kind == u"held_canceled"_s && ev.value(u"tag"_s).toString() == u"direct-cancel"_s) sawCancel = true;
-            else if (kind == u"held_timeout"_s && ev.value(u"item"_s).toString() == u"direct-exp"_s) sawTimeout = true;
-            else if (kind == u"media.resolve"_s) ++mediaDispatches;
-            else if (kind == u"actions.invoke"_s) dispatchedTags.append(ev.value(u"tag"_s).toString());
+            const std::string kind = nj::getString(ev, "event");
+            if (kind == "held_canceled" && nj::getString(ev, "tag") == "direct-cancel") sawCancel = true;
+            else if (kind == "held_timeout" && nj::getString(ev, "item") == "direct-exp") sawTimeout = true;
+            else if (kind == "media.resolve") ++mediaDispatches;
+            else if (kind == "actions.invoke") dispatchedTags.push_back(nj::getString(ev, "tag"));
         }
-        QVERIFY(sawCancel);
-        QVERIFY(sawTimeout);
-        QCOMPARE(mediaDispatches, 0);
-        QCOMPARE(dispatchedTags, QStringList{u"direct-ok"_s});
+        NT_VERIFY(sawCancel);
+        NT_VERIFY(sawTimeout);
+        NT_COMPARE(mediaDispatches, 0);
+        NT_COMPARE(dispatchedTags, std::vector<std::string>{"direct-ok"});
     }
 
     // Part B: End-to-end ExtensionHost with the real offline secrets fixture (which publishes NO status
     // notifications): host flushes queued media.resolve and actions.invoke immediately on connections.open
     // reply; the fixture holds both until post-open secrets.get finishes and fails them at once on error.
     {
-        const QString id = u"example.coldsecrets"_s;
+        const std::string id = "example.coldsecrets";
         HostFixture fx;
-        QVERIFY(fx.dir.isValid());
+        NT_VERIFY(fx.dir.isValid());
 
-        QJsonObject manifest{
-            {u"manifest_version"_s, 1}, {u"id"_s, id}, {u"name"_s, u"Cold Secrets Fixture"_s},
-            {u"version"_s, u"1.0"_s}, {u"executable"_s, secretsExe},
-            {u"args"_s, QJsonArray{id, u"1.0"_s, u"--bootstrap-slot"_s, u"credential"_s, u"--trace"_s, u"trace.jsonl"_s}},
-            {u"protocol_versions"_s, QJsonArray{1}},
-            {u"capabilities"_s, QJsonArray{u"connections"_s, u"actions"_s, u"media.resolve"_s}},
-            {u"optional_capabilities"_s, QJsonArray{u"secrets"_s}},
-            {u"secret_slots"_s, QJsonArray{u"credential"_s}},
-            {u"actions"_s, QJsonArray{QJsonObject{
-                {u"id"_s, u"fixture"_s}, {u"label"_s, u"Fixture"_s},
-                {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"text"_s},
-            }}},
+        nj::Json manifest{
+            {"manifest_version", 1}, {"id", id}, {"name", "Cold Secrets Fixture"},
+            {"version", "1.0"}, {"executable", secretsExe},
+            {"args", nj::Json::array({id, "1.0", "--bootstrap-slot", "credential", "--trace", "trace.jsonl"})},
+            {"protocol_versions", nj::Json::array({1})},
+            {"capabilities", nj::Json::array({"connections", "actions", "media.resolve"})},
+            {"optional_capabilities", nj::Json::array({"secrets"})},
+            {"secret_slots", nj::Json::array({"credential"})},
+            {"actions", nj::Json::array({nj::Json{
+                {"id", "fixture"}, {"label", "Fixture"},
+                {"placement", "extensions-menu"}, {"input", "text"},
+            }})},
         };
-        QFile mfile(QDir(QString::fromStdString(fx.paths.manifestDirs.front())).filePath(id + u".extension.json"_s));
-        QVERIFY(mfile.open(QIODevice::WriteOnly));
-        const auto mbytes = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
-        QCOMPARE(mfile.write(mbytes), mbytes.size());
-        mfile.close();
+        NT_VERIFY(nt::writeFile((fs::path(fx.paths.manifestDirs.front()) / (id + ".extension.json")).string(), nj::dumpJson(manifest)));
 
-        const std::string idStd = id.toStdString();
-        QVERIFY(fx.start());
-        QVERIFY(fx.host->selectSecretBackend(ExtensionSecretBackend::SessionMemory));
-        QVERIFY(fx.host->setEnabled(idStd, true, false, {"secrets"}));
-        QVERIFY(muzaiten::jsonqt::boolField(
+        const std::string idStd = id;
+        NT_VERIFY(fx.start());
+        NT_VERIFY(fx.host->selectSecretBackend(ExtensionSecretBackend::SessionMemory));
+        NT_VERIFY(fx.host->setEnabled(idStd, true, false, {"secrets"}));
+        NT_VERIFY(nj::getBool(
             fx.host->handleIpc("extensions-connect", muzaiten::native::Json{{"id", idStd}}), "ok"));
-        QVERIFY(QTest::qWaitFor([&] { return fx.activeConnection(id).has_value(); }, 5000));
+        NT_VERIFY(nt::waitFor([&] { return fx.activeConnection(id).has_value(); }, 5000));
 
         // Launch 1: store a credential in SessionMemory so launch 2 loads it via post-open secrets.get.
         std::optional<Async::Result<ActionResult>> putReply;
         fx.host->invokeAction(idStd, "fixture", muzaiten::native::Json{{"op", "put"}, {"expect", "first"}},
             [&](auto r) { putReply = std::move(r); });
-        QVERIFY(QTest::qWaitFor([&] { return putReply.has_value(); }, 5000));
-        QVERIFY(putReply->ok());
-        QCOMPARE(putReply->value->message, std::string("ok"));
+        NT_VERIFY(nt::waitFor([&] { return putReply.has_value(); }, 5000));
+        NT_VERIFY(putReply->ok());
+        NT_COMPARE(putReply->value->message, std::string("ok"));
 
         // Stop cleanly while retaining saved connection and SessionMemory secret.
-        QVERIFY(fx.host->setEnabled(idStd, false));
-        QVERIFY(fx.host->setEnabled(idStd, true, false, {"secrets"}));
-        QVERIFY(!fx.activeConnection(id).has_value());
+        NT_VERIFY(fx.host->setEnabled(idStd, false));
+        NT_VERIFY(fx.host->setEnabled(idStd, true, false, {"secrets"}));
+        NT_VERIFY(!fx.activeConnection(id).has_value());
 
         // Launch 2: cold-start media.resolve AND actions.invoke both queue across connections.open,
         // flush without any status notification, are held by the fixture during secrets.get, and succeed.
-        Track track = makeExtTrack(id, u"track-cold"_s, u"Cold Track"_s);
+        Track track = makeExtTrack(id, "track-cold", "Cold Track");
         std::optional<Async::Result<PlayableSource>> resolved;
         std::optional<Async::Result<ActionResult>> actionRes;
         fx.host->resolver().resolve(track, ResolvePurpose::Play, QualityPolicy{},
             [&](auto r) { resolved = std::move(r); });
         fx.host->invokeAction(idStd, "fixture", muzaiten::native::Json{{"op", "use-secret"}, {"expect", "first"}},
             [&](auto r) { actionRes = std::move(r); });
-        QVERIFY(QTest::qWaitFor([&] { return resolved.has_value() && actionRes.has_value(); }, 5000));
-        QVERIFY2(resolved->ok(), (resolved->error.code + ": " + resolved->error.message).c_str());
-        QVERIFY2(actionRes->ok(), (actionRes->error.code + ": " + actionRes->error.message).c_str());
-        QCOMPARE(actionRes->value->message, std::string("loaded"));
+        NT_VERIFY(nt::waitFor([&] { return resolved.has_value() && actionRes.has_value(); }, 5000));
+        NT_VERIFY2(resolved->ok(), (resolved->error.code + ": " + resolved->error.message).c_str());
+        NT_VERIFY2(actionRes->ok(), (actionRes->error.code + ": " + actionRes->error.message).c_str());
+        NT_COMPARE(actionRes->value->message, std::string("loaded"));
 
         // Verify trace shows secrets.get succeeded before both requests ran, with zero status barrier.
-        const auto lines = readJsonl(QDir(fx.stateDir(id)).filePath(u"trace.jsonl"_s));
+        const auto lines = readJsonl((fs::path(fx.stateDir(id)) / ("trace.jsonl")).string());
         int openPos = -1, getPos = -1, resolvePos = -1, actionPos = -1;
-        for (int i = 0; i < lines.size(); ++i) {
+        for (std::size_t i = 0; i < lines.size(); ++i) {
             const auto &obj = lines.at(i);
-            if (obj.value(u"launch"_s).toInt() != 2) continue;
-            const QString ev = obj.value(u"event"_s).toString();
-            if (ev == u"connections.open"_s) openPos = i;
-            else if (ev == u"secrets.get"_s) { QVERIFY(obj.value(u"ok"_s).toBool()); getPos = i; }
-            else if (ev == u"media.resolve"_s) { QVERIFY(obj.value(u"secrets_loaded"_s).toBool()); resolvePos = i; }
-            else if (ev == u"actions.invoke"_s) { QVERIFY(obj.value(u"secrets_loaded"_s).toBool()); actionPos = i; }
+            if (nj::getInt(obj, "launch") != 2) continue;
+            const std::string ev = nj::getString(obj, "event");
+            if (ev == "connections.open") openPos = static_cast<int>(i);
+            else if (ev == "secrets.get") { NT_VERIFY(nj::getBool(obj, "ok")); getPos = static_cast<int>(i); }
+            else if (ev == "media.resolve") { NT_VERIFY(nj::getBool(obj, "secrets_loaded")); resolvePos = static_cast<int>(i); }
+            else if (ev == "actions.invoke") { NT_VERIFY(nj::getBool(obj, "secrets_loaded")); actionPos = static_cast<int>(i); }
         }
-        QVERIFY(openPos >= 0 && getPos > openPos && resolvePos > getPos && actionPos > getPos);
+        NT_VERIFY(openPos >= 0 && getPos > openPos && resolvePos > getPos && actionPos > getPos);
 
         // Launch 3: delete the saved secret, cold-start again -> held requests fail at once with needs_sign_in.
         std::optional<Async::Result<ActionResult>> delReply;
         fx.host->invokeAction(idStd, "fixture", muzaiten::native::Json{{"op", "delete"}}, [&](auto r) { delReply = std::move(r); });
-        QVERIFY(QTest::qWaitFor([&] { return delReply.has_value(); }, 5000));
-        QVERIFY(delReply->ok());
+        NT_VERIFY(nt::waitFor([&] { return delReply.has_value(); }, 5000));
+        NT_VERIFY(delReply->ok());
 
-        QVERIFY(fx.host->setEnabled(idStd, false));
-        QVERIFY(fx.host->setEnabled(idStd, true, false, {"secrets"}));
+        NT_VERIFY(fx.host->setEnabled(idStd, false));
+        NT_VERIFY(fx.host->setEnabled(idStd, true, false, {"secrets"}));
         resolved.reset();
         actionRes.reset();
         fx.host->resolver().resolve(track, ResolvePurpose::Play, QualityPolicy{},
             [&](auto r) { resolved = std::move(r); });
         fx.host->invokeAction(idStd, "fixture", muzaiten::native::Json{{"op", "use-secret"}, {"expect", "first"}},
             [&](auto r) { actionRes = std::move(r); });
-        QVERIFY(QTest::qWaitFor([&] { return resolved.has_value() && actionRes.has_value(); }, 5000));
-        QVERIFY(!resolved->ok());
-        QCOMPARE(resolved->error.code, std::string("needs_sign_in"));
-        QVERIFY(!actionRes->ok());
-        QCOMPARE(actionRes->error.code, std::string("needs_sign_in"));
+        NT_VERIFY(nt::waitFor([&] { return resolved.has_value() && actionRes.has_value(); }, 5000));
+        NT_VERIFY(!resolved->ok());
+        NT_COMPARE(resolved->error.code, std::string("needs_sign_in"));
+        NT_VERIFY(!actionRes->ok());
+        NT_COMPARE(actionRes->error.code, std::string("needs_sign_in"));
 
         // Launch 4: Keyring backend with no Secret Service on private D-Bus -> fails at once with storage_unavailable.
-        QVERIFY(fx.host->selectSecretBackend(ExtensionSecretBackend::Keyring));
-        QVERIFY(fx.host->setEnabled(idStd, false));
-        QVERIFY(fx.host->setEnabled(idStd, true, false, {"secrets"}));
+        NT_VERIFY(fx.host->selectSecretBackend(ExtensionSecretBackend::Keyring));
+        NT_VERIFY(fx.host->setEnabled(idStd, false));
+        NT_VERIFY(fx.host->setEnabled(idStd, true, false, {"secrets"}));
         resolved.reset();
         actionRes.reset();
         fx.host->resolver().resolve(track, ResolvePurpose::Play, QualityPolicy{},
             [&](auto r) { resolved = std::move(r); });
         fx.host->invokeAction(idStd, "fixture", muzaiten::native::Json{{"op", "use-secret"}, {"expect", "first"}},
             [&](auto r) { actionRes = std::move(r); });
-        QVERIFY(QTest::qWaitFor([&] { return resolved.has_value() && actionRes.has_value(); }, 5000));
-        QVERIFY(!resolved->ok());
-        QCOMPARE(resolved->error.code, std::string("storage_unavailable"));
-        QVERIFY(!actionRes->ok());
-        QCOMPARE(actionRes->error.code, std::string("storage_unavailable"));
-        QVERIFY(fx.close());
+        NT_VERIFY(nt::waitFor([&] { return resolved.has_value() && actionRes.has_value(); }, 5000));
+        NT_VERIFY(!resolved->ok());
+        NT_COMPARE(resolved->error.code, std::string("storage_unavailable"));
+        NT_VERIFY(!actionRes->ok());
+        NT_COMPARE(actionRes->error.code, std::string("storage_unavailable"));
+        NT_VERIFY(fx.close());
     }
 
     // Part C: Every connection-scoped method (including actions.invoke) queues during cold start when a saved
     // connection exists, and flushes on connections.open reply without any status notification or secrets grant.
     {
-        const QString id = u"example.scopedall"_s;
+        const std::string id = "example.scopedall";
         HostFixture fx;
-        QVERIFY(fx.dir.isValid());
+        NT_VERIFY(fx.dir.isValid());
 
-        muzaiten::test::NativeTestTcpServer gate;
-        QVERIFY(gate.listen(0));
-        QPointer<muzaiten::test::NativeTestSocket> client;
+        nt::TestTcpServer gate;
+        NT_VERIFY(gate.listen(0));
+        std::unique_ptr<nt::TestSocket> client;
         gate.onNewConnection([&] {
-            if (client) client->deleteLater();
             client = gate.nextPendingConnection();
         });
 
-        const QString exe = fx.dir.filePath(u"bin/scoped_all.py"_s);
-        const QByteArray script = R"PY(#!/usr/bin/env python3
+        const std::string exe = fx.filePath("bin/scoped_all.py");
+        const std::string script = R"PY(#!/usr/bin/env python3
 import json, os, socket, sys, wave
 from pathlib import Path
 
@@ -4176,47 +4357,40 @@ for raw in sys.stdin:
         else:
             emit({"type": "reply", "id": msg["id"], "error": {"code": "unknown_method"}})
 )PY";
-        QFile pyFile(exe);
-        QVERIFY(pyFile.open(QIODevice::WriteOnly));
-        QCOMPARE(pyFile.write(script), script.size());
-        pyFile.close();
-        QVERIFY(QFile::setPermissions(exe, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        NT_VERIFY(nt::writeFile(exe, script));
+        NT_VERIFY(::chmod(exe.c_str(), 0700) == 0);
 
-        QJsonObject manifest{
-            {u"manifest_version"_s, 1}, {u"id"_s, id}, {u"name"_s, u"Scoped All Fixture"_s},
-            {u"version"_s, u"1.0"_s}, {u"executable"_s, exe},
-            {u"args"_s, QJsonArray{QString::number(gate.serverPort())}},
-            {u"protocol_versions"_s, QJsonArray{1}},
-            {u"capabilities"_s, QJsonArray{u"connections"_s, u"actions"_s, u"media.resolve"_s, u"playlists.write"_s, u"radio"_s}},
-            {u"actions"_s, QJsonArray{QJsonObject{
-                {u"id"_s, u"ping"_s}, {u"label"_s, u"Ping"_s},
-                {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"none"_s},
-            }}},
+        nj::Json manifest{
+            {"manifest_version", 1}, {"id", id}, {"name", "Scoped All Fixture"},
+            {"version", "1.0"}, {"executable", exe},
+            {"args", nj::Json::array({std::to_string(gate.serverPort())})},
+            {"protocol_versions", nj::Json::array({1})},
+            {"capabilities", nj::Json::array({"connections", "actions", "media.resolve", "playlists.write", "radio"})},
+            {"actions", nj::Json::array({nj::Json{
+                {"id", "ping"}, {"label", "Ping"},
+                {"placement", "extensions-menu"}, {"input", "none"},
+            }})},
         };
-        QFile mfile(QDir(QString::fromStdString(fx.paths.manifestDirs.front())).filePath(id + u".extension.json"_s));
-        QVERIFY(mfile.open(QIODevice::WriteOnly));
-        const auto mbytes = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
-        QCOMPARE(mfile.write(mbytes), mbytes.size());
-        mfile.close();
+        NT_VERIFY(nt::writeFile((fs::path(fx.paths.manifestDirs.front()) / (id + ".extension.json")).string(), nj::dumpJson(manifest)));
 
-        const std::string idStd = id.toStdString();
-        QVERIFY(fx.start());
-        QVERIFY(fx.host->setEnabled(idStd, true));
-        QVERIFY(muzaiten::jsonqt::boolField(
+        const std::string idStd = id;
+        NT_VERIFY(fx.start());
+        NT_VERIFY(fx.host->setEnabled(idStd, true));
+        NT_VERIFY(nj::getBool(
             fx.host->handleIpc("extensions-connect", muzaiten::native::Json{{"id", idStd}}), "ok"));
-        QVERIFY(QTest::qWaitFor([&] { return fx.activeConnection(id).has_value(); }, 5000));
+        NT_VERIFY(nt::waitFor([&] { return fx.activeConnection(id).has_value(); }, 5000));
 
         // Stop cleanly while keeping saved connection; on launch 2, helper pauses before connections.open.
-        QVERIFY(fx.host->setEnabled(idStd, false));
-        QVERIFY(fx.host->setEnabled(idStd, true));
-        QVERIFY(!fx.activeConnection(id).has_value());
+        NT_VERIFY(fx.host->setEnabled(idStd, false));
+        NT_VERIFY(fx.host->setEnabled(idStd, true));
+        NT_VERIFY(!fx.activeConnection(id).has_value());
 
         int okCount = 0;
         int doneCount = 0;
         auto finish = [&](bool ok) { ++doneCount; if (ok) ++okCount; };
 
         fx.host->invokeAction(idStd, "ping", {}, [&](auto r) { finish(r.ok()); });
-        fx.host->resolver().resolve(makeExtTrack(id, u"t1"_s, u"T1"_s), ResolvePurpose::Play, QualityPolicy{},
+        fx.host->resolver().resolve(makeExtTrack(id, "t1", "T1"), ResolvePurpose::Play, QualityPolicy{},
             [&](auto r) { finish(r.ok()); });
         fx.host->listExtensionPlaylists(idStd, {}, [&](auto r) { finish(r.ok()); });
         fx.host->readExtensionPlaylist(idStd, "pl-1", {}, [&](auto r) { finish(r.ok()); });
@@ -4233,48 +4407,47 @@ for raw in sys.stdin:
         fx.host->switchAccount(idStd, "a1", "Primary", {}, [&](auto r) { finish(r.ok()); });
 
         // Helper has completed hello and paused before connections.open; ZERO requests may have arrived yet.
-        QVERIFY(QTest::qWaitFor([&] { return client != nullptr; }, 5000));
-        QCOMPARE(doneCount, 0);
-        QVERIFY(readJsonl(QDir(fx.stateDir(id)).filePath(u"requests.jsonl"_s)).isEmpty());
+        NT_VERIFY(nt::waitFor([&] { return client != nullptr; }, 5000));
+        NT_COMPARE(doneCount, 0);
+        NT_VERIFY(readJsonl((fs::path(fx.stateDir(id)) / ("requests.jsonl")).string()).empty());
 
         // Release connections.open; all 11 connection-scoped methods flush with connection + generation.
         client->write("open\n");
         client->flush();
-        QVERIFY(QTest::qWaitFor([&] { return doneCount == 11; }, 5000));
-        QCOMPARE(okCount, 11);
+        NT_VERIFY(nt::waitFor([&] { return doneCount == 11; }, 5000));
+        NT_COMPARE(okCount, 11);
 
-        const auto seen = readJsonl(QDir(fx.stateDir(id)).filePath(u"requests.jsonl"_s));
-        QCOMPARE(seen.size(), 11);
+        const auto seen = readJsonl((fs::path(fx.stateDir(id)) / ("requests.jsonl")).string());
+        NT_COMPARE(seen.size(), 11);
         for (const auto &row : seen) {
-            QVERIFY2(row.value(u"bound"_s).toBool(), qPrintable(row.value(u"method"_s).toString()));
-            QVERIFY2(row.value(u"has_scope"_s).toBool(), qPrintable(row.value(u"method"_s).toString()));
+            NT_VERIFY2(nj::getBool(row, "bound"), (nj::getString(row, "method")).c_str());
+            NT_VERIFY2(nj::getBool(row, "has_scope"), (nj::getString(row, "method")).c_str());
         }
-        QVERIFY(fx.close());
+        NT_VERIFY(fx.close());
     }
 }
 
 void ExtensionLeasesReportingTest::coldStartQueuedRequestsKeepDeadlines()
 {
-    const QString id = u"example.colddeadlines"_s;
+    const std::string id = "example.colddeadlines";
 
-    muzaiten::test::NativeTestTcpServer gate;
-    QVERIFY(gate.listen(0));
-    QPointer<muzaiten::test::NativeTestSocket> client;
+    nt::TestTcpServer gate;
+    NT_VERIFY(gate.listen(0));
+    std::unique_ptr<nt::TestSocket> client;
     int gateConnections = 0;
     gate.onNewConnection([&] {
-        if (client) client->deleteLater();
         client = gate.nextPendingConnection();
         ++gateConnections;
     });
 
     HostFixture fx;
-    QVERIFY(fx.dir.isValid());
-    qint64 fakeNowMs = 1'000'000;
+    NT_VERIFY(fx.dir.isValid());
+    std::int64_t fakeNowMs = 1'000'000;
     fx.timing.maintenanceMs = 10;
     fx.timing.monotonicClock = [&] { return fakeNowMs; };
 
-    const QString exe = fx.dir.filePath(u"bin/cold_deadlines.py"_s);
-    const QByteArray script = R"PY(#!/usr/bin/env python3
+    const std::string exe = fx.filePath("bin/cold_deadlines.py");
+    const std::string script = R"PY(#!/usr/bin/env python3
 import json, os, socket, sys, wave
 from pathlib import Path
 
@@ -4358,46 +4531,39 @@ for raw in sys.stdin:
         else:
             emit({"type": "reply", "id": msg["id"], "error": {"code": "unknown_method"}})
 )PY";
-    QFile pyFile(exe);
-    QVERIFY(pyFile.open(QIODevice::WriteOnly));
-    QCOMPARE(pyFile.write(script), script.size());
-    pyFile.close();
-    QVERIFY(QFile::setPermissions(exe, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+    NT_VERIFY(nt::writeFile(exe, script));
+    NT_VERIFY(::chmod(exe.c_str(), 0700) == 0);
 
-    QJsonObject manifest{
-        {u"manifest_version"_s, 1}, {u"id"_s, id}, {u"name"_s, u"Cold Deadlines Fixture"_s},
-        {u"version"_s, u"1.0"_s}, {u"executable"_s, exe},
-        {u"args"_s, QJsonArray{QString::number(gate.serverPort()), u"1.0"_s}},
-        {u"protocol_versions"_s, QJsonArray{1}},
-        {u"capabilities"_s, QJsonArray{u"connections"_s, u"actions"_s, u"media.resolve"_s, u"playlists.write"_s}},
-        {u"optional_capabilities"_s, QJsonArray{u"radio"_s}},
-        {u"actions"_s, QJsonArray{QJsonObject{
-            {u"id"_s, u"ping"_s}, {u"label"_s, u"Ping"_s},
-            {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"none"_s},
-        }}},
+    nj::Json manifest{
+        {"manifest_version", 1}, {"id", id}, {"name", "Cold Deadlines Fixture"},
+        {"version", "1.0"}, {"executable", exe},
+        {"args", nj::Json::array({std::to_string(gate.serverPort()), "1.0"})},
+        {"protocol_versions", nj::Json::array({1})},
+        {"capabilities", nj::Json::array({"connections", "actions", "media.resolve", "playlists.write"})},
+        {"optional_capabilities", nj::Json::array({"radio"})},
+        {"actions", nj::Json::array({nj::Json{
+            {"id", "ping"}, {"label", "Ping"},
+            {"placement", "extensions-menu"}, {"input", "none"},
+        }})},
     };
-    const QString manifestPath = QDir(QString::fromStdString(fx.paths.manifestDirs.front())).filePath(id + u".extension.json"_s);
-    auto writeManifest = [&](const QJsonObject &obj) {
-        QFile mfile(manifestPath);
-        QVERIFY(mfile.open(QIODevice::WriteOnly | QIODevice::Truncate));
-        const auto mbytes = QJsonDocument(obj).toJson(QJsonDocument::Compact);
-        QCOMPARE(mfile.write(mbytes), mbytes.size());
-        mfile.close();
+    const std::string manifestPath = (fs::path(fx.paths.manifestDirs.front()) / (id + ".extension.json")).string();
+    auto writeManifest = [&](const nj::Json &obj) {
+        NT_VERIFY(nt::writeFile(manifestPath, nj::dumpJson(obj)));
     };
     writeManifest(manifest);
 
-    const std::string idStd = id.toStdString();
-    QVERIFY(fx.start());
-    QVERIFY(fx.host->setEnabled(idStd, true));
-    QVERIFY(muzaiten::jsonqt::boolField(
+    const std::string idStd = id;
+    NT_VERIFY(fx.start());
+    NT_VERIFY(fx.host->setEnabled(idStd, true));
+    NT_VERIFY(nj::getBool(
         fx.host->handleIpc("extensions-connect", muzaiten::native::Json{{"id", idStd}}), "ok"));
-    QVERIFY(QTest::qWaitFor([&] { return fx.activeConnection(id).has_value(); }, 5000));
+    NT_VERIFY(nt::waitFor([&] { return fx.activeConnection(id).has_value(); }, 5000));
 
     auto resetColdStart = [&] {
         client = nullptr;
-        QVERIFY(fx.host->setEnabled(idStd, false));
-        QVERIFY(fx.host->setEnabled(idStd, true, false, {}));
-        QVERIFY(!fx.activeConnection(id).has_value());
+        NT_VERIFY(fx.host->setEnabled(idStd, false));
+        NT_VERIFY(fx.host->setEnabled(idStd, true, false, {}));
+        NT_VERIFY(!fx.activeConnection(id).has_value());
     };
 
     // Part A: Controlled-clock deadline accounting + expiry while still queued.
@@ -4413,9 +4579,9 @@ for raw in sys.stdin:
     std::optional<Async::Result<std::vector<ExtensionAccountEntry>>> acctReply;
     std::optional<Async::Result<ActionResult>> actReply;
 
-    fx.host->resolver().resolve(makeExtTrack(id, u"t-exp"_s, u"Exp"_s), ResolvePurpose::Play, QualityPolicy{},
+    fx.host->resolver().resolve(makeExtTrack(id, "t-exp", "Exp"), ResolvePurpose::Play, QualityPolicy{},
         [&](auto r) { mediaReply = std::move(r); });
-    QVERIFY(QTest::qWaitFor([&] { return client != nullptr; }, 5000));
+    NT_VERIFY(nt::waitFor([&] { return client != nullptr; }, 5000));
 
     fakeNowMs += 4000;
     fx.host->readExtensionPlaylist(idStd, "pl-1", {}, [&](auto r) { plReply = std::move(r); });
@@ -4423,30 +4589,30 @@ for raw in sys.stdin:
     fx.host->invokeAction(idStd, "ping", {}, [&](auto r) { actReply = std::move(r); });
 
     fakeNowMs += 4500;
-    QVERIFY(QTest::qWaitFor([&] { return mediaReply.has_value(); }, 5000));
-    QVERIFY(!mediaReply->ok());
-    QCOMPARE(mediaReply->error.code, std::string("timeout"));
-    QVERIFY(!plReply.has_value() && !acctReply.has_value() && !actReply.has_value());
+    NT_VERIFY(nt::waitFor([&] { return mediaReply.has_value(); }, 5000));
+    NT_VERIFY(!mediaReply->ok());
+    NT_COMPARE(mediaReply->error.code, std::string("timeout"));
+    NT_VERIFY(!plReply.has_value() && !acctReply.has_value() && !actReply.has_value());
 
     client->write("open\n");
     client->flush();
-    QVERIFY(QTest::qWaitFor([&] { return plReply.has_value() && acctReply.has_value() && actReply.has_value(); }, 5000));
-    QVERIFY2(plReply->ok(), plReply->error.code.c_str());
-    QVERIFY2(acctReply->ok(), acctReply->error.code.c_str());
-    QVERIFY2(actReply->ok(), actReply->error.code.c_str());
+    NT_VERIFY(nt::waitFor([&] { return plReply.has_value() && acctReply.has_value() && actReply.has_value(); }, 5000));
+    NT_VERIFY2(plReply->ok(), plReply->error.code.c_str());
+    NT_VERIFY2(acctReply->ok(), acctReply->error.code.c_str());
+    NT_VERIFY2(actReply->ok(), actReply->error.code.c_str());
 
-    QHash<QString, qint64> observed;
-    for (const auto &obj : readJsonl(QDir(fx.stateDir(id)).filePath(u"deadlines.jsonl"_s))) {
-        if (obj.value(u"launch"_s).toInt() != 2) continue;
-        observed.insert(obj.value(u"method"_s).toString(), obj.value(u"deadline_ms"_s).toInteger());
+    std::unordered_map<std::string, std::int64_t> observed;
+    for (const auto &obj : readJsonl((fs::path(fx.stateDir(id)) / ("deadlines.jsonl")).string())) {
+        if (nj::getInt(obj, "launch") != 2) continue;
+        observed.emplace(nj::getString(obj, "method"), nj::getInt64(obj, "deadline_ms"));
     }
-    QVERIFY(!observed.contains(u"media.resolve"_s));
-    const qint64 plDl = observed.value(u"playlists.read"_s);
-    const qint64 acctDl = observed.value(u"accounts.list"_s);
-    const qint64 actDl = observed.value(u"actions.invoke"_s);
-    QVERIFY2(plDl > 20000 && plDl <= 26000, qPrintable(u"playlists.read deadline_ms=%1"_s.arg(plDl)));
-    QVERIFY2(acctDl > 8500 && acctDl <= 11000, qPrintable(u"accounts.list deadline_ms=%1"_s.arg(acctDl)));
-    QVERIFY2(actDl > 20000 && actDl <= 26000, qPrintable(u"actions.invoke deadline_ms=%1"_s.arg(actDl)));
+    NT_VERIFY(!observed.contains("media.resolve"));
+    const std::int64_t plDl = observed.at("playlists.read");
+    const std::int64_t acctDl = observed.at("accounts.list");
+    const std::int64_t actDl = observed.at("actions.invoke");
+    NT_VERIFY2(plDl > 20000 && plDl <= 26000, ("playlists.read deadline_ms=" + std::to_string(plDl)).c_str());
+    NT_VERIFY2(acctDl > 8500 && acctDl <= 11000, ("accounts.list deadline_ms=" + std::to_string(acctDl)).c_str());
+    NT_VERIFY2(actDl > 20000 && actDl <= 26000, ("actions.invoke deadline_ms=" + std::to_string(actDl)).c_str());
 
     // Part B: Failed connections.open (reopen account mismatch -> stale_connection) fails every queued request
     // immediately with stale_connection rather than timeout.
@@ -4455,13 +4621,13 @@ for raw in sys.stdin:
     actReply.reset();
     fx.host->readExtensionPlaylist(idStd, "pl-1", {}, [&](auto r) { plReply = std::move(r); });
     fx.host->invokeAction(idStd, "ping", {}, [&](auto r) { actReply = std::move(r); });
-    QVERIFY(QTest::qWaitFor([&] { return client != nullptr; }, 5000));
+    NT_VERIFY(nt::waitFor([&] { return client != nullptr; }, 5000));
     client->write("open-wrong\n");
     client->flush();
-    QVERIFY(QTest::qWaitFor([&] { return plReply.has_value() && actReply.has_value(); }, 5000));
-    QVERIFY(!plReply->ok() && !actReply->ok());
-    QCOMPARE(plReply->error.code, std::string("stale_connection"));
-    QCOMPARE(actReply->error.code, std::string("stale_connection"));
+    NT_VERIFY(nt::waitFor([&] { return plReply.has_value() && actReply.has_value(); }, 5000));
+    NT_VERIFY(!plReply->ok() && !actReply->ok());
+    NT_COMPARE(plReply->error.code, std::string("stale_connection"));
+    NT_COMPARE(actReply->error.code, std::string("stale_connection"));
 
     // Part C: Synchronously rejected connections.open (invalid params -> invalid_connection) fails every queued
     // request immediately with invalid_connection rather than timeout.
@@ -4470,13 +4636,13 @@ for raw in sys.stdin:
     actReply.reset();
     fx.host->readExtensionPlaylist(idStd, "pl-1", {}, [&](auto r) { plReply = std::move(r); });
     fx.host->invokeAction(idStd, "ping", {}, [&](auto r) { actReply = std::move(r); });
-    QVERIFY(QTest::qWaitFor([&] { return client != nullptr; }, 5000));
+    NT_VERIFY(nt::waitFor([&] { return client != nullptr; }, 5000));
     client->write("open-invalid\n");
     client->flush();
-    QVERIFY(QTest::qWaitFor([&] { return plReply.has_value() && actReply.has_value(); }, 5000));
-    QVERIFY(!plReply->ok() && !actReply->ok());
-    QCOMPARE(plReply->error.code, std::string("invalid_connection"));
-    QCOMPARE(actReply->error.code, std::string("invalid_connection"));
+    NT_VERIFY(nt::waitFor([&] { return plReply.has_value() && actReply.has_value(); }, 5000));
+    NT_VERIFY(!plReply->ok() && !actReply->ok());
+    NT_COMPARE(plReply->error.code, std::string("invalid_connection"));
+    NT_COMPARE(actReply->error.code, std::string("invalid_connection"));
 
     // Part D (preservation witness): Process exit before connections.open fails every queued request
     // immediately with extension_unavailable.
@@ -4485,13 +4651,13 @@ for raw in sys.stdin:
     actReply.reset();
     fx.host->readExtensionPlaylist(idStd, "pl-1", {}, [&](auto r) { plReply = std::move(r); });
     fx.host->invokeAction(idStd, "ping", {}, [&](auto r) { actReply = std::move(r); });
-    QVERIFY(QTest::qWaitFor([&] { return client != nullptr; }, 5000));
+    NT_VERIFY(nt::waitFor([&] { return client != nullptr; }, 5000));
     client->write("exit\n");
     client->flush();
-    QVERIFY(QTest::qWaitFor([&] { return plReply.has_value() && actReply.has_value(); }, 5000));
-    QVERIFY(!plReply->ok() && !actReply->ok());
-    QCOMPARE(plReply->error.code, std::string("extension_unavailable"));
-    QCOMPARE(actReply->error.code, std::string("extension_unavailable"));
+    NT_VERIFY(nt::waitFor([&] { return plReply.has_value() && actReply.has_value(); }, 5000));
+    NT_VERIFY(!plReply->ok() && !actReply->ok());
+    NT_COMPARE(plReply->error.code, std::string("extension_unavailable"));
+    NT_COMPARE(actReply->error.code, std::string("extension_unavailable"));
 
     // Part F: Process replacement via capability reapproval (setEnabled(id, true, false, optionalGrants))
     // while requests are queued before connections.open fails every queued request immediately with
@@ -4501,44 +4667,44 @@ for raw in sys.stdin:
     actReply.reset();
     fx.host->readExtensionPlaylist(idStd, "pl-1", {}, [&](auto r) { plReply = std::move(r); });
     fx.host->invokeAction(idStd, "ping", {}, [&](auto r) { actReply = std::move(r); });
-    QVERIFY(QTest::qWaitFor([&] { return client != nullptr; }, 5000));
-    const int preReapproveLaunch = readRawFile(QDir(fx.stateDir(id)).filePath(u"launch"_s)).trimmed().toInt();
-    QVERIFY(fx.host->setEnabled(idStd, true, false, {"radio"}));
-    QVERIFY(QTest::qWaitFor([&] { return plReply.has_value() && actReply.has_value(); }, 5000));
-    QVERIFY(!plReply->ok() && !actReply->ok());
-    QCOMPARE(plReply->error.code, std::string("extension_unavailable"));
-    QCOMPARE(actReply->error.code, std::string("extension_unavailable"));
-    for (const auto &obj : readJsonl(QDir(fx.stateDir(id)).filePath(u"deadlines.jsonl"_s))) {
-        QVERIFY(obj.value(u"launch"_s).toInt() != preReapproveLaunch);
+    NT_VERIFY(nt::waitFor([&] { return client != nullptr; }, 5000));
+    const int preReapproveLaunch = std::atoi(trimAscii(readRawFile((fs::path(fx.stateDir(id)) / ("launch")).string())).c_str());
+    NT_VERIFY(fx.host->setEnabled(idStd, true, false, {"radio"}));
+    NT_VERIFY(nt::waitFor([&] { return plReply.has_value() && actReply.has_value(); }, 5000));
+    NT_VERIFY(!plReply->ok() && !actReply->ok());
+    NT_COMPARE(plReply->error.code, std::string("extension_unavailable"));
+    NT_COMPARE(actReply->error.code, std::string("extension_unavailable"));
+    for (const auto &obj : readJsonl((fs::path(fx.stateDir(id)) / ("deadlines.jsonl")).string())) {
+        NT_VERIFY(nj::getInt(obj, "launch") != preReapproveLaunch);
     }
 
     // Subsequent cold-start request after reapproval succeeds cleanly.
     const int beforeReapproveOpen = gateConnections;
     plReply.reset();
     fx.host->readExtensionPlaylist(idStd, "pl-1", {}, [&](auto r) { plReply = std::move(r); });
-    QVERIFY(QTest::qWaitFor([&] { return gateConnections > beforeReapproveOpen && client != nullptr; }, 5000));
+    NT_VERIFY(nt::waitFor([&] { return gateConnections > beforeReapproveOpen && client != nullptr; }, 5000));
     client->write("open\n");
     client->flush();
-    QVERIFY(QTest::qWaitFor([&] { return plReply.has_value(); }, 5000));
-    QVERIFY2(plReply->ok(), plReply->error.code.c_str());
+    NT_VERIFY(nt::waitFor([&] { return plReply.has_value(); }, 5000));
+    NT_VERIFY2(plReply->ok(), plReply->error.code.c_str());
 
     // Part G: Sibling process replacement via approveUpdate (with session migration) while requests
     // are queued before connections.open fails every queued request immediately with extension_unavailable.
     client = nullptr;
-    QVERIFY(fx.host->setEnabled(idStd, false));
-    QVERIFY(fx.host->setEnabled(idStd, true, false, {"radio"}));
-    QVERIFY(!fx.activeConnection(id).has_value());
+    NT_VERIFY(fx.host->setEnabled(idStd, false));
+    NT_VERIFY(fx.host->setEnabled(idStd, true, false, {"radio"}));
+    NT_VERIFY(!fx.activeConnection(id).has_value());
     plReply.reset();
     actReply.reset();
     const int beforeUpdateGate = gateConnections;
     fx.host->readExtensionPlaylist(idStd, "pl-1", {}, [&](auto r) { plReply = std::move(r); });
     fx.host->invokeAction(idStd, "ping", {}, [&](auto r) { actReply = std::move(r); });
-    QVERIFY(QTest::qWaitFor([&] { return gateConnections > beforeUpdateGate && client != nullptr; }, 5000));
-    const int preUpdateLaunch = readRawFile(QDir(fx.stateDir(id)).filePath(u"launch"_s)).trimmed().toInt();
+    NT_VERIFY(nt::waitFor([&] { return gateConnections > beforeUpdateGate && client != nullptr; }, 5000));
+    const int preUpdateLaunch = std::atoi(trimAscii(readRawFile((fs::path(fx.stateDir(id)) / ("launch")).string())).c_str());
 
-    QJsonObject updatedManifest = manifest;
-    updatedManifest.insert(u"version"_s, u"1.1"_s);
-    updatedManifest.insert(u"args"_s, QJsonArray{QString::number(gate.serverPort()), u"1.1"_s});
+    nj::Json updatedManifest = manifest;
+    updatedManifest["version"] = "1.1";
+    updatedManifest["args"] = nj::Json::array({std::to_string(gate.serverPort()), "1.1"});
     writeManifest(updatedManifest);
 
     std::optional<bool> updateOk;
@@ -4548,137 +4714,130 @@ for raw in sys.stdin:
         updateOk = ok;
         updateErr = std::move(err);
     });
-    QVERIFY(QTest::qWaitFor([&] { return updateOk.has_value() && plReply.has_value() && actReply.has_value(); }, 5000));
-    QVERIFY2(*updateOk, updateErr.c_str());
-    QVERIFY(!plReply->ok() && !actReply->ok());
-    QCOMPARE(plReply->error.code, std::string("extension_unavailable"));
-    QCOMPARE(actReply->error.code, std::string("extension_unavailable"));
-    for (const auto &obj : readJsonl(QDir(fx.stateDir(id)).filePath(u"deadlines.jsonl"_s))) {
-        QVERIFY(obj.value(u"launch"_s).toInt() != preUpdateLaunch);
+    NT_VERIFY(nt::waitFor([&] { return updateOk.has_value() && plReply.has_value() && actReply.has_value(); }, 5000));
+    NT_VERIFY2(*updateOk, updateErr.c_str());
+    NT_VERIFY(!plReply->ok() && !actReply->ok());
+    NT_COMPARE(plReply->error.code, std::string("extension_unavailable"));
+    NT_COMPARE(actReply->error.code, std::string("extension_unavailable"));
+    for (const auto &obj : readJsonl((fs::path(fx.stateDir(id)) / ("deadlines.jsonl")).string())) {
+        NT_VERIFY(nj::getInt(obj, "launch") != preUpdateLaunch);
     }
     // Let the migrated launch open so the saved connection is ready for Part H.
-    QVERIFY(QTest::qWaitFor([&] { return gateConnections > beforeMigratedStart && client != nullptr; }, 5000));
+    NT_VERIFY(nt::waitFor([&] { return gateConnections > beforeMigratedStart && client != nullptr; }, 5000));
     client->write("open\n");
     client->flush();
-    QVERIFY(QTest::qWaitFor([&] { return fx.activeConnection(id).has_value(); }, 5000));
+    NT_VERIFY(nt::waitFor([&] { return fx.activeConnection(id).has_value(); }, 5000));
 
     // Part H: Removing the saved connection while requests are queued before connections.open fails
     // every queued request immediately with stale_connection and never dispatches them.
     client = nullptr;
-    QVERIFY(fx.host->setEnabled(idStd, false));
-    QVERIFY(fx.host->setEnabled(idStd, true, false, {"radio"}));
-    QVERIFY(!fx.activeConnection(id).has_value());
+    NT_VERIFY(fx.host->setEnabled(idStd, false));
+    NT_VERIFY(fx.host->setEnabled(idStd, true, false, {"radio"}));
+    NT_VERIFY(!fx.activeConnection(id).has_value());
     std::optional<ExtensionConnectionRef> savedRef;
     for (const auto &c : fx.status(id)->connections) {
         if (!c.retired) { savedRef = c.ref; break; }
     }
-    QVERIFY(savedRef.has_value());
+    NT_VERIFY(savedRef.has_value());
 
     plReply.reset();
     actReply.reset();
     const int beforeRemoveGate = gateConnections;
     fx.host->readExtensionPlaylist(idStd, "pl-1", {}, [&](auto r) { plReply = std::move(r); });
     fx.host->invokeAction(idStd, "ping", {}, [&](auto r) { actReply = std::move(r); });
-    QVERIFY(QTest::qWaitFor([&] { return gateConnections > beforeRemoveGate && client != nullptr; }, 5000));
-    const int preRemoveLaunch = readRawFile(QDir(fx.stateDir(id)).filePath(u"launch"_s)).trimmed().toInt();
+    NT_VERIFY(nt::waitFor([&] { return gateConnections > beforeRemoveGate && client != nullptr; }, 5000));
+    const int preRemoveLaunch = std::atoi(trimAscii(readRawFile((fs::path(fx.stateDir(id)) / ("launch")).string())).c_str());
 
-    const auto removeRes = toQObj(fx.host->handleIpc("extensions-remove-connection", muzaiten::native::Json{
+    const auto removeRes = (fx.host->handleIpc("extensions-remove-connection", muzaiten::native::Json{
         {"id", idStd},
         {"connection", savedRef->id},
         {"generation", static_cast<int64_t>(savedRef->generation)},
     }));
-    QVERIFY2(removeRes.value(u"ok"_s).toBool(), qPrintable(removeRes.value(u"error"_s).toString()));
-    QVERIFY(QTest::qWaitFor([&] { return plReply.has_value() && actReply.has_value(); }, 5000));
-    QVERIFY(!plReply->ok() && !actReply->ok());
-    QCOMPARE(plReply->error.code, std::string("stale_connection"));
-    QCOMPARE(actReply->error.code, std::string("stale_connection"));
+    NT_VERIFY2(nj::getBool(removeRes, "ok"), (nj::getString(removeRes, "error")).c_str());
+    NT_VERIFY(nt::waitFor([&] { return plReply.has_value() && actReply.has_value(); }, 5000));
+    NT_VERIFY(!plReply->ok() && !actReply->ok());
+    NT_COMPARE(plReply->error.code, std::string("stale_connection"));
+    NT_COMPARE(actReply->error.code, std::string("stale_connection"));
     client->write("open\n");
     client->flush();
-    QVERIFY(QTest::qWaitFor([&] { return !fx.activeConnection(id).has_value(); }, 5000));
-    for (const auto &obj : readJsonl(QDir(fx.stateDir(id)).filePath(u"deadlines.jsonl"_s))) {
-        QVERIFY(obj.value(u"launch"_s).toInt() != preRemoveLaunch);
+    NT_VERIFY(nt::waitFor([&] { return !fx.activeConnection(id).has_value(); }, 5000));
+    for (const auto &obj : readJsonl((fs::path(fx.stateDir(id)) / ("deadlines.jsonl")).string())) {
+        NT_VERIFY(nj::getInt(obj, "launch") != preRemoveLaunch);
     }
 
-    QVERIFY(fx.close());
+    NT_VERIFY(fx.close());
 
     // Part E: Request already expired when flushPendingScoped runs (before maintenance tick fires)
     // must fail with "timeout" without ever being dispatched to the helper.
     {
         HostFixture fxFlush;
-        QVERIFY(fxFlush.dir.isValid());
-        qint64 flushNowMs = 5'000'000;
+        NT_VERIFY(fxFlush.dir.isValid());
+        std::int64_t flushNowMs = 5'000'000;
         fxFlush.timing.maintenanceMs = 60000;
         fxFlush.timing.monotonicClock = [&] { return flushNowMs; };
 
-        const QString flushId = u"example.coldflush"_s;
-        const std::string flushIdStd = flushId.toStdString();
-        const QString flushExe = fxFlush.dir.filePath(u"bin/cold_flush.py"_s);
-        QByteArray flushScript = script;
-        flushScript.replace("example.colddeadlines", "example.coldflush");
-        QFile fpy(flushExe);
-        QVERIFY(fpy.open(QIODevice::WriteOnly));
-        QCOMPARE(fpy.write(flushScript), flushScript.size());
-        fpy.close();
-        QVERIFY(QFile::setPermissions(flushExe, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        const std::string flushId = "example.coldflush";
+        const std::string flushIdStd = flushId;
+        const std::string flushExe = fxFlush.filePath("bin/cold_flush.py");
+        std::string flushScript = script;
+        { const std::string from = "example.colddeadlines", to = "example.coldflush"; for (std::size_t pos = 0; (pos = flushScript.find(from, pos)) != std::string::npos; pos += to.size()) flushScript.replace(pos, from.size(), to); }
+        NT_VERIFY(nt::writeFile(flushExe, flushScript));
+        NT_VERIFY(::chmod(flushExe.c_str(), 0700) == 0);
 
-        QJsonObject fman = manifest;
-        fman.insert(u"id"_s, flushId);
-        fman.insert(u"executable"_s, flushExe);
-        QFile fmf(QDir(QString::fromStdString(fxFlush.paths.manifestDirs.front())).filePath(flushId + u".extension.json"_s));
-        QVERIFY(fmf.open(QIODevice::WriteOnly));
-        const auto fbytes = QJsonDocument(fman).toJson(QJsonDocument::Compact);
-        QCOMPARE(fmf.write(fbytes), fbytes.size());
-        fmf.close();
+        nj::Json fman = manifest;
+        fman["id"] = flushId;
+        fman["executable"] = flushExe;
+        NT_VERIFY(nt::writeFile((fs::path(fxFlush.paths.manifestDirs.front()) / (flushId + ".extension.json")).string(), nj::dumpJson(fman)));
 
-        QVERIFY(fxFlush.start());
-        QVERIFY(fxFlush.host->setEnabled(flushIdStd, true));
-        QVERIFY(muzaiten::jsonqt::boolField(
+        NT_VERIFY(fxFlush.start());
+        NT_VERIFY(fxFlush.host->setEnabled(flushIdStd, true));
+        NT_VERIFY(nj::getBool(
             fxFlush.host->handleIpc("extensions-connect", muzaiten::native::Json{{"id", flushIdStd}}), "ok"));
-        QVERIFY(QTest::qWaitFor([&] { return fxFlush.activeConnection(flushId).has_value(); }, 5000));
+        NT_VERIFY(nt::waitFor([&] { return fxFlush.activeConnection(flushId).has_value(); }, 5000));
 
         client = nullptr;
-        QVERIFY(fxFlush.host->setEnabled(flushIdStd, false));
-        QVERIFY(fxFlush.host->setEnabled(flushIdStd, true));
-        QVERIFY(!fxFlush.activeConnection(flushId).has_value());
+        NT_VERIFY(fxFlush.host->setEnabled(flushIdStd, false));
+        NT_VERIFY(fxFlush.host->setEnabled(flushIdStd, true));
+        NT_VERIFY(!fxFlush.activeConnection(flushId).has_value());
 
         std::optional<Async::Result<PlayableSource>> staleMedia;
         std::optional<Async::Result<ActionResult>> liveAction;
-        fxFlush.host->resolver().resolve(makeExtTrack(flushId, u"t-stale"_s, u"Stale"_s), ResolvePurpose::Play,
+        fxFlush.host->resolver().resolve(makeExtTrack(flushId, "t-stale", "Stale"), ResolvePurpose::Play,
             QualityPolicy{}, [&](auto r) { staleMedia = std::move(r); });
-        QVERIFY(QTest::qWaitFor([&] { return client != nullptr; }, 5000));
+        NT_VERIFY(nt::waitFor([&] { return client != nullptr; }, 5000));
 
         flushNowMs += 9000; // Past media.resolve's 8s deadline, while maintenance timer is 60s away.
         fxFlush.host->invokeAction(flushIdStd, "ping", {}, [&](auto r) { liveAction = std::move(r); });
-        QVERIFY(!staleMedia.has_value());
+        NT_VERIFY(!staleMedia.has_value());
         client->write("open\n");
         client->flush();
-        QVERIFY(QTest::qWaitFor([&] { return staleMedia.has_value() && liveAction.has_value(); }, 5000));
-        QVERIFY(!staleMedia->ok());
-        QCOMPARE(staleMedia->error.code, std::string("timeout"));
-        QVERIFY2(liveAction->ok(), liveAction->error.code.c_str());
+        NT_VERIFY(nt::waitFor([&] { return staleMedia.has_value() && liveAction.has_value(); }, 5000));
+        NT_VERIFY(!staleMedia->ok());
+        NT_COMPARE(staleMedia->error.code, std::string("timeout"));
+        NT_VERIFY2(liveAction->ok(), liveAction->error.code.c_str());
 
-        QHash<QString, qint64> flushSeen;
-        for (const auto &obj : readJsonl(QDir(fxFlush.stateDir(flushId)).filePath(u"deadlines.jsonl"_s))) {
-            if (obj.value(u"launch"_s).toInt() != 2) continue;
-            flushSeen.insert(obj.value(u"method"_s).toString(), obj.value(u"deadline_ms"_s).toInteger());
+        std::unordered_map<std::string, std::int64_t> flushSeen;
+        for (const auto &obj : readJsonl((fs::path(fxFlush.stateDir(flushId)) / ("deadlines.jsonl")).string())) {
+            if (nj::getInt(obj, "launch") != 2) continue;
+            flushSeen.emplace(nj::getString(obj, "method"), nj::getInt64(obj, "deadline_ms"));
         }
-        QVERIFY(!flushSeen.contains(u"media.resolve"_s));
-        QVERIFY(flushSeen.contains(u"actions.invoke"_s));
-        QVERIFY(fxFlush.close());
+        NT_VERIFY(!flushSeen.contains("media.resolve"));
+        NT_VERIFY(flushSeen.contains("actions.invoke"));
+        NT_VERIFY(fxFlush.close());
     }
 }
 
 void ExtensionLeasesReportingTest::mediaResolveParsesProvisionalArtworkFlag()
 {
-    Track track = makeExtTrack(u"example.art"_s, u"fixture-song"_s);
+    Track track = makeExtTrack("example.art", "fixture-song");
     track.queueOccurrenceId = "art-occurrence";
-    const auto expiry = QDateTime::currentMSecsSinceEpoch() + 600000;
-    const QJsonObject handle{{u"url"_s, u"http://127.0.0.1/stream"_s},
-                             {u"expires_at_ms"_s, expiry}, {u"report_context"_s, QJsonObject{}}};
-    QJsonObject replyArtwork;
+    const auto expiry = currentEpochMs() + 600000;
+    const nj::Json handle{{"url", "http://127.0.0.1/stream"},
+                             {"expires_at_ms", expiry}, {"report_context", nj::Json::object()}};
+    nj::Json replyArtwork;
     ExtensionMediaHooks hooks;
     hooks.request = [&](std::string, std::string, muzaiten::native::Json, auto done, std::uint64_t) {
-        done({1, 0, Async::Status::Ok, fromQObj(QJsonObject{{u"handle"_s, handle}, {u"artwork"_s, replyArtwork}}), {}});
+        done({1, 0, Async::Status::Ok, (nj::Json{{"handle", handle}, {"artwork", replyArtwork}}), {}});
         return 1;
     };
     ExtensionMediaResolver resolver(std::move(hooks));
@@ -4689,24 +4848,24 @@ void ExtensionLeasesReportingTest::mediaResolveParsesProvisionalArtworkFlag()
     };
 
     // 1. Provisional flag true propagates onto MediaArtworkRef.
-    replyArtwork = QJsonObject{{u"ref"_s, u"art-hqdefault"_s}, {u"provisional"_s, true}};
+    replyArtwork = nj::Json{{"ref", "art-hqdefault"}, {"provisional", true}};
     auto result = resolveOnce();
-    QVERIFY(result.ok());
-    QCOMPARE(result.value->artwork.ref, std::string("art-hqdefault"));
-    QCOMPARE(result.value->artwork.provisional, true);
+    NT_VERIFY(result.ok());
+    NT_COMPARE(result.value->artwork.ref, std::string("art-hqdefault"));
+    NT_COMPARE(result.value->artwork.provisional, true);
 
     // 2. Omitted provisional flag defaults to false.
-    replyArtwork = QJsonObject{{u"ref"_s, u"art-real-lh3"_s}};
+    replyArtwork = nj::Json{{"ref", "art-real-lh3"}};
     result = resolveOnce();
-    QVERIFY(result.ok());
-    QCOMPARE(result.value->artwork.ref, u"art-real-lh3"_s);
-    QCOMPARE(result.value->artwork.provisional, false);
+    NT_VERIFY(result.ok());
+    NT_COMPARE(result.value->artwork.ref, "art-real-lh3");
+    NT_COMPARE(result.value->artwork.provisional, false);
 
     // 3. Explicit non-bool provisional value is rejected with invalid_media_handle.
-    replyArtwork = QJsonObject{{u"ref"_s, u"art-bad-prov"_s}, {u"provisional"_s, u"yes"_s}};
+    replyArtwork = nj::Json{{"ref", "art-bad-prov"}, {"provisional", "yes"}};
     result = resolveOnce();
-    QVERIFY(!result.ok());
-    QCOMPARE(result.error.code, u"invalid_media_handle"_s);
+    NT_VERIFY(!result.ok());
+    NT_COMPARE(result.error.code, "invalid_media_handle");
 }
 
 // Claim: an armed gapless successor delivers a durable `started` event marked
@@ -4716,30 +4875,30 @@ void ExtensionLeasesReportingTest::mediaResolveParsesProvisionalArtworkFlag()
 // `ended(replaced)` at zero audible time.
 void ExtensionLeasesReportingTest::prospectiveGaplessStartWireMarkerAndSettlement()
 {
-    const QString id = u"example.prospective"_s;
-    const QJsonObject capacity{
-        {u"peak_live_leases"_s, 3},
-        {u"concurrent_reads"_s, 2},
-        {u"min_speculative_resolve_interval_ms"_s, 0},
-        {u"max_prefetch_depth"_s, 1},
+    const std::string id = "example.prospective";
+    const nj::Json capacity{
+        {"peak_live_leases", 3},
+        {"concurrent_reads", 2},
+        {"min_speculative_resolve_interval_ms", 0},
+        {"max_prefetch_depth", 1},
     };
     HostFixture fx;
-    QVERIFY(fx.dir.isValid());
-    QVERIFY(fx.addE1b(id, {}, {u"actions"_s, u"media.resolve"_s, u"playback.report"_s},
-                      {u"connections"_s, u"lease"_s}, u"acct-1"_s, capacity));
-    QVERIFY(fx.start());
-    QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"lease"_s}));
+    NT_VERIFY(fx.dir.isValid());
+    NT_VERIFY(fx.addE1b(id, {}, {"actions", "media.resolve", "playback.report"},
+                      {"connections", "lease"}, "acct-1", capacity));
+    NT_VERIFY(fx.start());
+    NT_VERIFY(fx.enableAndConnect(id, {"connections", "lease"}));
 
-    const QString eventsPath = QDir(fx.stateDir(id)).filePath(u"events.jsonl"_s);
-    const auto deliveredData = [&]() -> QVector<QJsonObject> {
-        QVector<QJsonObject> out;
+    const std::string eventsPath = (fs::path(fx.stateDir(id)) / ("events.jsonl")).string();
+    const auto deliveredData = [&]() -> std::vector<nj::Json> {
+        std::vector<nj::Json> out;
         for (const auto &row : readJsonl(eventsPath))
-            out.append(row.value(u"data"_s).toObject());
+            out.push_back(nj::getObjectOrEmpty(row, "data"));
         return out;
     };
-    const auto findEvent = [](const QVector<QJsonObject> &events, const QString &item, const QString &kind) -> std::optional<QJsonObject> {
+    const auto findEvent = [](const std::vector<nj::Json> &events, const std::string &item, const std::string &kind) -> std::optional<nj::Json> {
         for (const auto &ev : events) {
-            if (ev.value(u"item"_s).toString() == item && ev.value(u"kind"_s).toString() == kind)
+            if (nj::getString(ev, "item") == item && nj::getString(ev, "kind") == kind)
                 return ev;
         }
         return std::nullopt;
@@ -4749,131 +4908,131 @@ void ExtensionLeasesReportingTest::prospectiveGaplessStartWireMarkerAndSettlemen
     backend->allowServiceHandoff = true;
     PlayerCore player(backend);
     player.setMediaResolver(&fx.host->resolver());
-    const auto clearResolver = qScopeGuard([&] { player.setMediaResolver(nullptr); });
+    const auto clearResolver = nt::makeScopeGuard([&] { player.setMediaResolver(nullptr); });
     player.playbackSessionEvent.connect([host = fx.host.get()](const PlaybackSessionEvent &ev) { host->recordSessionEvent(ev); });
 
     player.resetQueue({
-        makeExtTrack(id, u"item-1"_s, u"Track 1"_s),
-        makeExtTrack(id, u"item-2"_s, u"Track 2"_s),
-        makeExtTrack(id, u"item-3"_s, u"Track 3"_s),
+        makeExtTrack(id, "item-1", "Track 1"),
+        makeExtTrack(id, "item-2", "Track 2"),
+        makeExtTrack(id, "item-3", "Track 3"),
     });
     player.playAt(0);
-    QVERIFY(QTest::qWaitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
+    NT_VERIFY(nt::waitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
     backend->triggerFirstAudio();
 
     // 1. Ordinary non-prospective start delivers `started` without `prospective`.
-    QVERIFY(QTest::qWaitFor([&] { return findEvent(deliveredData(), u"item-1"_s, u"started"_s).has_value(); }, 5000));
-    const QJsonObject start1 = *findEvent(deliveredData(), u"item-1"_s, u"started"_s);
-    const QString session1 = start1.value(u"session"_s).toString();
-    QVERIFY(!session1.isEmpty());
-    QVERIFY2(!start1.contains(u"prospective"_s), "Non-prospective started event must omit prospective");
-    QVERIFY(!start1.contains(u"gapless_from"_s));
+    NT_VERIFY(nt::waitFor([&] { return findEvent(deliveredData(), "item-1", "started").has_value(); }, 5000));
+    const nj::Json start1 = *findEvent(deliveredData(), "item-1", "started");
+    const std::string session1 = nj::getString(start1, "session");
+    NT_VERIFY(!session1.empty());
+    NT_VERIFY2(!start1.contains("prospective"), "Non-prospective started event must omit prospective");
+    NT_VERIFY(!start1.contains("gapless_from"));
 
     // 2. Advancing near end of Track 1 arms Track 2 and commits + delivers a prospective start.
-    QVERIFY(QTest::qWaitFor([&] { return !backend->m_preparedOpeningKey.isEmpty(); }, 5000));
+    NT_VERIFY(nt::waitFor([&] { return !backend->m_preparedOpeningKey.empty(); }, 5000));
     backend->advancePosition(175000);
-    QVERIFY(QTest::qWaitFor([&] {
-        return backend->m_handoffArmed && findEvent(deliveredData(), u"item-2"_s, u"started"_s).has_value();
+    NT_VERIFY(nt::waitFor([&] {
+        return backend->m_handoffArmed && findEvent(deliveredData(), "item-2", "started").has_value();
     }, 5000));
 
-    const QJsonObject start2 = *findEvent(deliveredData(), u"item-2"_s, u"started"_s);
-    const QString session2 = start2.value(u"session"_s).toString();
-    QVERIFY(!session2.isEmpty());
-    QVERIFY(session2 != session1);
-    QCOMPARE(start2.value(u"gapless_from"_s).toString(), session1);
-    QVERIFY2(start2.value(u"prospective"_s).isBool() && start2.value(u"prospective"_s).toBool(),
+    const nj::Json start2 = *findEvent(deliveredData(), "item-2", "started");
+    const std::string session2 = nj::getString(start2, "session");
+    NT_VERIFY(!session2.empty());
+    NT_VERIFY(session2 != session1);
+    NT_COMPARE(nj::getString(start2, "gapless_from"), session1);
+    NT_VERIFY2(nj::getValue(start2, "prospective").is_boolean() && nj::getBool(start2, "prospective"),
              "Armed gapless successor started event must carry prospective: true");
-    QCOMPARE(start2.value(u"audible_ms"_s).toInteger(), qint64(0));
-    QCOMPARE(start2.value(u"position_ms"_s).toInteger(), qint64(0));
+    NT_COMPARE(nj::getInt64(start2, "audible_ms"), std::int64_t(0));
+    NT_COMPARE(nj::getInt64(start2, "position_ms"), std::int64_t(0));
 
     // Verify persisted outbox payload retains prospective: true across storage.
     const auto persisted = fx.outboxEvents(id);
-    const auto persistedStart2 = findEvent(persisted, u"item-2"_s, u"started"_s);
-    QVERIFY(persistedStart2.has_value());
-    QVERIFY(persistedStart2->value(u"prospective"_s).isBool() && persistedStart2->value(u"prospective"_s).toBool());
+    const auto persistedStart2 = findEvent(persisted, "item-2", "started");
+    NT_VERIFY(persistedStart2.has_value());
+    NT_VERIFY(nj::getValue(*persistedStart2, "prospective").is_boolean() && nj::getBool(*persistedStart2, "prospective"));
 
     // 3. Disarming the armed successor settles it with ended(replaced) and zero audible time.
     player.removeRows({1});
-    QVERIFY(!backend->m_handoffArmed);
-    QVERIFY(QTest::qWaitFor([&] {
-        return findEvent(deliveredData(), u"item-2"_s, u"ended"_s).has_value();
+    NT_VERIFY(!backend->m_handoffArmed);
+    NT_VERIFY(nt::waitFor([&] {
+        return findEvent(deliveredData(), "item-2", "ended").has_value();
     }, 5000));
-    const QJsonObject end2 = *findEvent(deliveredData(), u"item-2"_s, u"ended"_s);
-    QCOMPARE(end2.value(u"session"_s).toString(), session2);
-    QCOMPARE(end2.value(u"reason"_s).toString(), u"replaced"_s);
-    QCOMPARE(end2.value(u"audible_ms"_s).toInteger(), qint64(0));
-    QCOMPARE(end2.value(u"position_ms"_s).toInteger(), qint64(0));
-    QVERIFY2(!end2.contains(u"prospective"_s), "ended(replaced) must omit prospective");
+    const nj::Json end2 = *findEvent(deliveredData(), "item-2", "ended");
+    NT_COMPARE(nj::getString(end2, "session"), session2);
+    NT_COMPARE(nj::getString(end2, "reason"), "replaced");
+    NT_COMPARE(nj::getInt64(end2, "audible_ms"), std::int64_t(0));
+    NT_COMPARE(nj::getInt64(end2, "position_ms"), std::int64_t(0));
+    NT_VERIFY2(!end2.contains("prospective"), "ended(replaced) must omit prospective");
 
     // 4. Arming Track 3 and completing the natural gapless handoff ends Track 1 naturally
     //    and confirms Track 3 without emitting a duplicate started event.
-    QVERIFY(QTest::qWaitFor([&] { return !backend->m_preparedOpeningKey.isEmpty(); }, 5000));
+    NT_VERIFY(nt::waitFor([&] { return !backend->m_preparedOpeningKey.empty(); }, 5000));
     backend->advancePosition(176000);
-    QVERIFY(QTest::qWaitFor([&] {
-        return backend->m_handoffArmed && findEvent(deliveredData(), u"item-3"_s, u"started"_s).has_value();
+    NT_VERIFY(nt::waitFor([&] {
+        return backend->m_handoffArmed && findEvent(deliveredData(), "item-3", "started").has_value();
     }, 5000));
-    const QJsonObject start3 = *findEvent(deliveredData(), u"item-3"_s, u"started"_s);
-    const QString session3 = start3.value(u"session"_s).toString();
-    QCOMPARE(start3.value(u"gapless_from"_s).toString(), session1);
-    QVERIFY(start3.value(u"prospective"_s).isBool() && start3.value(u"prospective"_s).toBool());
+    const nj::Json start3 = *findEvent(deliveredData(), "item-3", "started");
+    const std::string session3 = nj::getString(start3, "session");
+    NT_COMPARE(nj::getString(start3, "gapless_from"), session1);
+    NT_VERIFY(nj::getValue(start3, "prospective").is_boolean() && nj::getBool(start3, "prospective"));
 
     backend->triggerGaplessAdvance();
-    QVERIFY(QTest::qWaitFor([&] { return findEvent(deliveredData(), u"item-1"_s, u"ended"_s).has_value(); }, 5000));
-    const QJsonObject end1 = *findEvent(deliveredData(), u"item-1"_s, u"ended"_s);
-    QCOMPARE(end1.value(u"session"_s).toString(), session1);
-    QCOMPARE(end1.value(u"reason"_s).toString(), u"natural"_s);
-    QVERIFY(!end1.contains(u"prospective"_s));
-    QCOMPARE(player.currentPlaybackSessionId(), session3);
+    NT_VERIFY(nt::waitFor([&] { return findEvent(deliveredData(), "item-1", "ended").has_value(); }, 5000));
+    const nj::Json end1 = *findEvent(deliveredData(), "item-1", "ended");
+    NT_COMPARE(nj::getString(end1, "session"), session1);
+    NT_COMPARE(nj::getString(end1, "reason"), "natural");
+    NT_VERIFY(!end1.contains("prospective"));
+    NT_COMPARE(player.currentPlaybackSessionId(), session3);
 
     player.stop();
-    QVERIFY(QTest::qWaitFor([&] { return findEvent(deliveredData(), u"item-3"_s, u"ended"_s).has_value(); }, 5000));
-    const QJsonObject end3 = *findEvent(deliveredData(), u"item-3"_s, u"ended"_s);
-    QCOMPARE(end3.value(u"session"_s).toString(), session3);
-    QVERIFY(!end3.contains(u"prospective"_s));
+    NT_VERIFY(nt::waitFor([&] { return findEvent(deliveredData(), "item-3", "ended").has_value(); }, 5000));
+    const nj::Json end3 = *findEvent(deliveredData(), "item-3", "ended");
+    NT_COMPARE(nj::getString(end3, "session"), session3);
+    NT_VERIFY(!end3.contains("prospective"));
     player.setMediaResolver(nullptr);
-    QVERIFY(fx.close());
+    NT_VERIFY(fx.close());
 
     // 5. Restart recovery on an un-ended prospective start preserves prospective: true on the
     //    persisted started row and omits prospective from the synthesized ended(interrupted) row.
     {
-        QTemporaryDir boxDir;
-        QVERIFY(boxDir.isValid());
-        const std::string dbPath = boxDir.filePath(u"outbox.sqlite"_s).toStdString();
-        const std::string idStd = id.toStdString();
+        nt::TempDir boxDir;
+        NT_VERIFY(boxDir.isValid());
+        const std::string dbPath = (boxDir.path() / "outbox.sqlite").string();
+        const std::string idStd = id;
         {
             ExtensionOutbox box(dbPath);
             auto initDone = std::make_shared<std::optional<bool>>();
             box.initialize([initDone](bool ok, std::string) { *initDone = ok; });
-            QVERIFY(QTest::qWaitFor([initDone] { return initDone->has_value() && **initDone; }, 5000));
+            NT_VERIFY(nt::waitFor([initDone] { return initDone->has_value() && **initDone; }, 5000));
             auto appDone = std::make_shared<std::optional<bool>>();
-            box.append(idStd, fromQObj(start2), [appDone](bool ok, std::string) { *appDone = ok; });
-            QVERIFY(QTest::qWaitFor([appDone] { return appDone->has_value() && **appDone; }, 5000));
+            box.append(idStd, start2, [appDone](bool ok, std::string) { *appDone = ok; });
+            NT_VERIFY(nt::waitFor([appDone] { return appDone->has_value() && **appDone; }, 5000));
             auto shutDone = std::make_shared<bool>(false);
             box.shutdown([shutDone] { *shutDone = true; });
-            QVERIFY(QTest::qWaitFor([shutDone] { return *shutDone; }, 5000));
+            NT_VERIFY(nt::waitFor([shutDone] { return *shutDone; }, 5000));
         }
         {
             ExtensionOutbox reopened(dbPath);
             auto initDone = std::make_shared<std::optional<bool>>();
             reopened.initialize([initDone](bool ok, std::string) { *initDone = ok; });
-            QVERIFY(QTest::qWaitFor([initDone] { return initDone->has_value() && **initDone; }, 5000));
+            NT_VERIFY(nt::waitFor([initDone] { return initDone->has_value() && **initDone; }, 5000));
             auto pending = std::make_shared<std::optional<std::vector<ExtensionOutboxEvent>>>();
             reopened.pending(idStd, 0, 16, [pending](std::vector<ExtensionOutboxEvent> rows, std::string err) {
                 if (err.empty()) *pending = std::move(rows);
             });
-            QVERIFY(QTest::qWaitFor([pending] { return pending->has_value(); }, 5000));
-            QCOMPARE(pending->value().size(), std::size_t{2});
-            const QJsonObject persistedStarted = toQObj(pending->value().at(0).data);
-            const QJsonObject recoveredEnded = toQObj(pending->value().at(1).data);
-            QCOMPARE(persistedStarted.value(u"kind"_s).toString(), u"started"_s);
-            QVERIFY(persistedStarted.value(u"prospective"_s).isBool() && persistedStarted.value(u"prospective"_s).toBool());
-            QCOMPARE(recoveredEnded.value(u"kind"_s).toString(), u"ended"_s);
-            QCOMPARE(recoveredEnded.value(u"reason"_s).toString(), u"interrupted"_s);
-            QVERIFY(recoveredEnded.value(u"recovered"_s).toBool());
-            QVERIFY2(!recoveredEnded.contains(u"prospective"_s), "Recovered ended event must omit prospective");
+            NT_VERIFY(nt::waitFor([pending] { return pending->has_value(); }, 5000));
+            NT_COMPARE(pending->value().size(), std::size_t{2});
+            const nj::Json persistedStarted = (pending->value().at(0).data);
+            const nj::Json recoveredEnded = (pending->value().at(1).data);
+            NT_COMPARE(nj::getString(persistedStarted, "kind"), "started");
+            NT_VERIFY(nj::getValue(persistedStarted, "prospective").is_boolean() && nj::getBool(persistedStarted, "prospective"));
+            NT_COMPARE(nj::getString(recoveredEnded, "kind"), "ended");
+            NT_COMPARE(nj::getString(recoveredEnded, "reason"), "interrupted");
+            NT_VERIFY(nj::getBool(recoveredEnded, "recovered"));
+            NT_VERIFY2(!recoveredEnded.contains("prospective"), "Recovered ended event must omit prospective");
             auto shutDone = std::make_shared<bool>(false);
             reopened.shutdown([shutDone] { *shutDone = true; });
-            QVERIFY(QTest::qWaitFor([shutDone] { return *shutDone; }, 5000));
+            NT_VERIFY(nt::waitFor([shutDone] { return *shutDone; }, 5000));
         }
     }
 }
@@ -4888,23 +5047,23 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
         void play(const std::string &url) override
         {
             noteTransportRequest();
-            m_current = QString::fromStdString(url);
+            m_current = url;
             m_hasSource = !url.empty();
             m_position = 0;
-            playUrls.append(m_current);
+            playUrls.push_back(m_current);
             setState(State::Playing);
-            emit positionChanged(0);
+            positionChanged(0);
         }
         void loadPaused(const std::string &url) override
         {
             noteTransportRequest();
-            m_current = QString::fromStdString(url);
+            m_current = url;
             m_hasSource = !url.empty();
             m_position = 0;
-            playUrls.append(m_current);
+            playUrls.push_back(m_current);
             setState(State::Paused);
         }
-        void prepareNext(const std::string &url) override { m_prepared = QString::fromStdString(url); }
+        void prepareNext(const std::string &url) override { m_prepared = url; }
         void pause() override { if (m_hasSource) setState(State::Paused); }
         void resume() override { if (m_hasSource) setState(State::Playing); }
         void stop() override
@@ -4922,8 +5081,8 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
         void seek(std::int64_t positionMs) override
         {
             noteTransportRequest();
-            m_position = std::max<qint64>(0, positionMs);
-            emit positionChanged(m_position);
+            m_position = std::max<std::int64_t>(0, positionMs);
+            positionChanged(m_position);
         }
         void setVolume(double) override {}
         State state() const override { return m_state; }
@@ -4934,7 +5093,7 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
         bool canArmServiceHandoff() const override { return m_state == State::Playing && !m_boundaryClosed; }
         bool armServiceHandoff(std::uint64_t generation, std::uint64_t) override
         {
-            if (m_armedGen != 0 || !canArmServiceHandoff() || m_preparedOpeningUrl.isEmpty()) return false;
+            if (m_armedGen != 0 || !canArmServiceHandoff() || m_preparedOpeningUrl.empty()) return false;
             m_armedGen = generation;
             ++armCalls;
             return true;
@@ -4949,15 +5108,15 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
         void prepareServiceOpening(const std::string &url, const ServiceStreamInfo &info, bool) override
         {
             discardPreparedServiceOpening();
-            m_preparedOpeningUrl = QString::fromStdString(url);
-            m_preparedOpeningKey = QString::fromStdString(info.openingKey);
+            m_preparedOpeningUrl = url;
+            m_preparedOpeningKey = info.openingKey;
             m_preparedReadFinished = info.readFinished;
-            emit serviceOpeningReady(info.openingKey);
+            serviceOpeningReady(info.openingKey);
         }
         bool preparedServiceOpeningUsable(const std::string &url, const std::string &openingKey = {}) const override
         {
-            return !m_preparedOpeningUrl.isEmpty() && QString::fromStdString(url) == m_preparedOpeningUrl
-                && (openingKey.empty() || QString::fromStdString(openingKey) == m_preparedOpeningKey);
+            return !m_preparedOpeningUrl.empty() && url == m_preparedOpeningUrl
+                && (openingKey.empty() || openingKey == m_preparedOpeningKey);
         }
         void discardPreparedServiceOpening() override
         {
@@ -4970,15 +5129,15 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
             discardPreparedServiceOpening();
         }
 
-        void advancePosition(qint64 posMs)
+        void advancePosition(std::int64_t posMs)
         {
             m_position = posMs;
-            emit positionChanged(posMs);
+            positionChanged(posMs);
         }
-        void triggerFirstAudio() { emit firstAudioRendered(std::exchange(m_timingAttempt, 0)); }
+        void triggerFirstAudio() { firstAudioRendered(std::exchange(m_timingAttempt, 0)); }
         void triggerServiceHandoff()
         {
-            QVERIFY(m_armedGen != 0);
+            NT_VERIFY(m_armedGen != 0);
             m_armedGen = 0;
             m_current = m_preparedOpeningUrl;
             m_preparedOpeningUrl.clear();
@@ -4986,30 +5145,30 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
             if (auto cb = std::exchange(m_activeReadFinished, {})) cb();
             m_activeReadFinished = std::exchange(m_preparedReadFinished, {});
             m_position = 0;
-            emit preparedTrackStarted();
+            preparedTrackStarted();
         }
         void triggerNaturalEnd()
         {
             m_boundaryClosed = true;
             if (auto cb = std::exchange(m_activeReadFinished, {})) cb();
-            emit finished();
+            finished();
             m_boundaryClosed = false;
         }
 
-        QVector<QString> playUrls;
-        QString m_current;
-        QString m_prepared;
-        QString m_preparedOpeningUrl;
-        QString m_preparedOpeningKey;
+        std::vector<std::string> playUrls;
+        std::string m_current;
+        std::string m_prepared;
+        std::string m_preparedOpeningUrl;
+        std::string m_preparedOpeningKey;
         std::function<void()> m_preparedReadFinished;
         std::function<void()> m_activeReadFinished;
         State m_state = State::Stopped;
         bool m_hasSource = false;
         bool m_boundaryClosed = false;
-        qint64 m_position = 0;
-        qint64 m_duration = 180000;
-        quint64 m_timingAttempt = 0;
-        quint64 m_armedGen = 0;
+        std::int64_t m_position = 0;
+        std::int64_t m_duration = 180000;
+        std::uint64_t m_timingAttempt = 0;
+        std::uint64_t m_armedGen = 0;
         int armCalls = 0;
         int withdrawCalls = 0;
 
@@ -5018,7 +5177,7 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
         {
             if (m_state == next) return;
             m_state = next;
-            emit stateChanged(next);
+            stateChanged(next);
         }
     };
 
@@ -5039,9 +5198,9 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
                                  std::uint64_t = 0) override
         {
             const Async::RequestId id = ++nextReqId;
-            const int projected = liveLeases.size() + pending.size() + 1;
+            const int projected = static_cast<int>(liveLeases.size() + pending.size() + 1);
             maxProjectedLeases = std::max(maxProjectedLeases, projected);
-            resolvePurposes.append({QString::fromStdString(track.queueOccurrenceId), purpose});
+            resolvePurposes.push_back({track.queueOccurrenceId, purpose});
             pending.push_back({id, track, purpose, std::move(done)});
             return id;
         }
@@ -5054,58 +5213,58 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
         bool requiresPlaybackAdmission(const Track &) const override { return true; }
         void admitPlayback(const PlaybackSessionEvent &event, AdmissionDone done) override
         {
-            admittedEvents.append(event);
+            admittedEvents.push_back(event);
             done(true, {});
         }
         bool sourceIsCurrent(const PlayableSource &source) const override
         {
-            return !source.lease.valid() || liveLeases.contains(QString::fromStdString(source.lease.leaseId));
+            return !source.lease.valid() || liveLeases.contains(source.lease.leaseId);
         }
         bool promoteSource(PlayableSource &source) override
         {
             if (!sourceIsCurrent(source)) return false;
             source.lease.speculative = false;
-            const QString leaseQ = QString::fromStdString(source.lease.leaseId);
+            const std::string leaseQ = source.lease.leaseId;
             if (source.lease.valid()) {
                 liveLeases[leaseQ].speculative = false;
             }
             for (auto it = liveReads.begin(); it != liveReads.end(); ++it) {
-                if (it->leaseId == leaseQ) it->speculative = false;
+                if (it->second.leaseId == leaseQ) it->second.speculative = false;
             }
             return true;
         }
         void releaseLease(const MediaLease &lease) override
         {
             if (!lease.valid()) return;
-            const QString leaseQ = QString::fromStdString(lease.leaseId);
-            releasedLeases.append(leaseQ);
-            liveLeases.remove(leaseQ);
+            const std::string leaseQ = lease.leaseId;
+            releasedLeases.push_back(leaseQ);
+            liveLeases.erase(leaseQ);
         }
         std::optional<std::uint64_t> beginRead(const PlayableSource &source, bool speculative) override
         {
             if (speculative) {
-                if (liveReads.size() >= concurrentReads) return std::nullopt;
-                const int specCount = std::ranges::count_if(liveReads, [](const ReadEntry &r) { return r.speculative; });
+                if (static_cast<int>(liveReads.size()) >= concurrentReads) return std::nullopt;
+                const int specCount = static_cast<int>(std::ranges::count_if(liveReads, [](const auto &kv) { return kv.second.speculative; }));
                 if (specCount >= concurrentReads - 1) return std::nullopt;
             }
             const std::uint64_t token = ++nextReadToken;
-            liveReads.insert(token, {QString::fromStdString(source.lease.leaseId), speculative});
-            maxConcurrentReads = std::max<int>(maxConcurrentReads, liveReads.size());
+            liveReads[token] = {source.lease.leaseId, speculative};
+            maxConcurrentReads = std::max<int>(maxConcurrentReads, static_cast<int>(liveReads.size()));
             return token;
         }
         void endRead(const std::string &, std::uint64_t reservation) override
         {
-            liveReads.remove(reservation);
+            liveReads.erase(reservation);
         }
 
-        QString completeNext(const QString &url, qint64 expiresAtMs, const QString &streamTag = {})
+        std::string completeNext(const std::string &url, std::int64_t expiresAtMs, const std::string &streamTag = {})
         {
-            Q_ASSERT(!pending.isEmpty());
+            assert(!pending.empty());
             auto req = std::move(pending.front());
-            pending.removeFirst();
-            const QString leaseId = u"lease-"_s + QString::number(++nextLeaseNum);
+            pending.erase(pending.begin());
+            const std::string leaseId = "lease-" + std::to_string(++nextLeaseNum);
             PlayableSource src;
-            src.url = url.toStdString();
+            src.url = url;
             src.expiresAtMs = expiresAtMs;
             src.local = false;
             src.extensionId = "example.refresh";
@@ -5116,26 +5275,26 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
             src.mediaPath = req.track.path;
             src.queueOccurrenceId = req.track.queueOccurrenceId;
             src.reportContext = muzaiten::native::Json{
-                {"stream_id", muzaiten::jsonqt::jstr(streamTag.isEmpty() ? leaseId : streamTag)},
+                {"stream_id", std::string(streamTag.empty() ? leaseId : streamTag)},
             };
-            src.lease = {src.extensionId, leaseId.toStdString(), req.track.queueOccurrenceId, src.connectionId, 1, 1, expiresAtMs,
+            src.lease = {src.extensionId, leaseId, req.track.queueOccurrenceId, src.connectionId, 1, 1, expiresAtMs,
                          req.purpose != ResolvePurpose::Play && req.purpose != ResolvePurpose::Revalidate};
-            liveLeases.insert(leaseId, src.lease);
-            maxConcurrentLeases = std::max<int>(maxConcurrentLeases, liveLeases.size());
+            liveLeases[leaseId] = src.lease;
+            maxConcurrentLeases = std::max<int>(maxConcurrentLeases, static_cast<int>(liveLeases.size()));
             req.done({req.id, 0, Async::Status::Ok, std::move(src), {}});
             return leaseId;
         }
 
-        void failNext(const QString &code = u"source_unavailable"_s)
+        void failNext(const std::string &code = "source_unavailable")
         {
-            Q_ASSERT(!pending.isEmpty());
+            assert(!pending.empty());
             auto req = std::move(pending.front());
-            pending.removeFirst();
-            req.done({req.id, 0, Async::Status::Failed, {}, {code.toStdString(), "Refresh failed"}});
+            pending.erase(pending.begin());
+            req.done({req.id, 0, Async::Status::Failed, {}, {code, "Refresh failed"}});
         }
 
         struct ReadEntry {
-            QString leaseId;
+            std::string leaseId;
             bool speculative = false;
         };
 
@@ -5145,14 +5304,14 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
         int maxProjectedLeases = 0;
         int maxConcurrentReads = 0;
         Async::RequestId nextReqId = 0;
-        quint64 nextReadToken = 0;
+        std::uint64_t nextReadToken = 0;
         int nextLeaseNum = 0;
-        QVector<PendingResolve> pending;
-        QVector<std::pair<QString, ResolvePurpose>> resolvePurposes;
-        QVector<PlaybackSessionEvent> admittedEvents;
-        QHash<QString, MediaLease> liveLeases;
-        QHash<quint64, ReadEntry> liveReads;
-        QStringList releasedLeases;
+        std::vector<PendingResolve> pending;
+        std::vector<std::pair<std::string, ResolvePurpose>> resolvePurposes;
+        std::vector<PlaybackSessionEvent> admittedEvents;
+        std::unordered_map<std::string, MediaLease> liveLeases;
+        std::unordered_map<std::uint64_t, ReadEntry> liveReads;
+        std::vector<std::string> releasedLeases;
     };
 
     // Part 1: Already-armed successor nears expiry before boundary -> refreshes via Revalidate,
@@ -5162,93 +5321,93 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
         auto *backend = new HandoffBackend();
         PlayerCore player(backend);
         CapacityGuardResolver resolver;
-        qint64 fakeClock = 1'700'000'000'000LL;
+        std::int64_t fakeClock = 1'700'000'000'000LL;
         player.setClock([&] { return fakeClock; });
         player.setSessionClock([&] { return fakeClock; }, [&] { return fakeClock; });
         player.setMediaResolver(&resolver);
-        QVector<PlaybackSessionEvent> sessionEvents;
-        player.playbackSessionEvent.connect([&](const PlaybackSessionEvent &ev) { sessionEvents.append(ev); });
-        const auto detach = qScopeGuard([&] { player.setMediaResolver(nullptr); });
+        std::vector<PlaybackSessionEvent> sessionEvents;
+        player.playbackSessionEvent.connect([&](const PlaybackSessionEvent &ev) { sessionEvents.push_back(ev); });
+        const auto detach = nt::makeScopeGuard([&] { player.setMediaResolver(nullptr); });
 
         player.resetQueue({
-            makeExtTrack(u"example.refresh"_s, u"track-a"_s, u"Track A"_s),
-            makeExtTrack(u"example.refresh"_s, u"track-b"_s, u"Track B"_s),
+            makeExtTrack("example.refresh", "track-a", "Track A"),
+            makeExtTrack("example.refresh", "track-b", "Track B"),
         });
-        const QString occB = QString::fromStdString(player.queue().at(1).queueOccurrenceId);
+        const std::string occB = player.queue().at(1).queueOccurrenceId;
         player.playAt(0);
-        QCOMPARE(resolver.pending.size(), 1);
-        const QString leaseA = resolver.completeNext(u"http://127.0.0.1/a"_s, fakeClock + 3'600'000);
-        QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
-        QCOMPARE(backend->playUrls.size(), 1);
-        const QString sessionA = QString::fromStdString(player.currentPlaybackSessionId());
-        QVERIFY(!sessionA.isEmpty());
+        NT_COMPARE(resolver.pending.size(), 1);
+        const std::string leaseA = resolver.completeNext("http://127.0.0.1/a", fakeClock + 3'600'000);
+        NT_COMPARE(backend->state(), PlaybackBackend::State::Playing);
+        NT_COMPARE(backend->playUrls.size(), 1);
+        const std::string sessionA = player.currentPlaybackSessionId();
+        NT_VERIFY(!sessionA.empty());
 
         backend->triggerFirstAudio();
-        QCOMPARE(resolver.pending.size(), 1);
-        QCOMPARE(resolver.pending.front().purpose, ResolvePurpose::PrepareNext);
-        const qint64 initialBExpiry = fakeClock + 225'000;
-        const QString leaseB1 = resolver.completeNext(u"http://127.0.0.1/b-v1"_s, initialBExpiry, u"b-v1"_s);
-        QVERIFY(!player.hasArmedServiceHandoff());
+        NT_COMPARE(resolver.pending.size(), 1);
+        NT_COMPARE(resolver.pending.front().purpose, ResolvePurpose::PrepareNext);
+        const std::int64_t initialBExpiry = fakeClock + 225'000;
+        const std::string leaseB1 = resolver.completeNext("http://127.0.0.1/b-v1", initialBExpiry, "b-v1");
+        NT_VERIFY(!player.hasArmedServiceHandoff());
 
         // Enter the 8s arming window with enough margin above requiredUntil (210s < 225s) to arm.
         fakeClock += 172'000;
         backend->advancePosition(172'000);
-        QVERIFY(player.hasArmedServiceHandoff());
-        QCOMPARE(backend->armCalls, 1);
-        QCOMPARE(resolver.admittedEvents.size(), 2); // Track A + prospective Track B
-        const QString sessionB = QString::fromStdString(resolver.admittedEvents.last().sessionId);
-        QCOMPARE(QString::fromStdString(resolver.admittedEvents.last().gaplessFrom), sessionA);
+        NT_VERIFY(player.hasArmedServiceHandoff());
+        NT_COMPARE(backend->armCalls, 1);
+        NT_COMPARE(resolver.admittedEvents.size(), 2); // Track A + prospective Track B
+        const std::string sessionB = resolver.admittedEvents.back().sessionId;
+        NT_COMPARE(resolver.admittedEvents.back().gaplessFrom, sessionA);
 
         // Time advances while armed so initialBExpiry is within the refresh lead window of requiredUntil.
         fakeClock += 12'000;
         backend->advancePosition(172'500);
-        QCOMPARE(resolver.pending.size(), 1);
-        QCOMPARE(resolver.pending.front().purpose, ResolvePurpose::Revalidate);
-        QCOMPARE(resolver.pending.front().track.queueOccurrenceId, occB);
-        QVERIFY(resolver.releasedLeases.contains(leaseB1));
-        QVERIFY(!resolver.liveLeases.contains(leaseB1));
-        QVERIFY(resolver.maxProjectedLeases <= resolver.peakLiveLeases);
-        QVERIFY(resolver.maxConcurrentLeases <= resolver.peakLiveLeases);
+        NT_COMPARE(resolver.pending.size(), 1);
+        NT_COMPARE(resolver.pending.front().purpose, ResolvePurpose::Revalidate);
+        NT_COMPARE(resolver.pending.front().track.queueOccurrenceId, occB);
+        NT_VERIFY(vecContains(resolver.releasedLeases, leaseB1));
+        NT_VERIFY(!resolver.liveLeases.contains(leaseB1));
+        NT_VERIFY(resolver.maxProjectedLeases <= resolver.peakLiveLeases);
+        NT_VERIFY(resolver.maxConcurrentLeases <= resolver.peakLiveLeases);
 
-        const QString refreshedUrl(u"http://127.0.0.1/b-v2"_s);
-        const QString leaseB2 = resolver.completeNext(refreshedUrl, fakeClock + 3'600'000, u"b-v2"_s);
-        QVERIFY(player.hasArmedServiceHandoff());
-        QCOMPARE(backend->armCalls, 2);
-        QCOMPARE(backend->m_preparedOpeningUrl, refreshedUrl);
+        const std::string refreshedUrl("http://127.0.0.1/b-v2");
+        const std::string leaseB2 = resolver.completeNext(refreshedUrl, fakeClock + 3'600'000, "b-v2");
+        NT_VERIFY(player.hasArmedServiceHandoff());
+        NT_COMPARE(backend->armCalls, 2);
+        NT_COMPARE(backend->m_preparedOpeningUrl, refreshedUrl);
         // Re-arming after refresh must NOT commit a second prospective started or settle the first one.
-        QCOMPARE(resolver.admittedEvents.size(), 2);
-        QVERIFY(std::ranges::none_of(sessionEvents, [&](const PlaybackSessionEvent &ev) {
+        NT_COMPARE(resolver.admittedEvents.size(), 2);
+        NT_VERIFY(std::ranges::none_of(sessionEvents, [&](const PlaybackSessionEvent &ev) {
             return ev.sessionId == sessionB && ev.kind == PlaybackSessionEvent::Kind::Ended;
         }));
 
         // Advance past the old handle's expiry and cross the boundary via gapless service handoff.
         fakeClock = initialBExpiry + 5'000;
         backend->triggerServiceHandoff();
-        QCOMPARE(backend->playUrls.size(), 1); // Service handoff, not a fresh play().
-        QCOMPARE(player.currentOccurrenceId(), occB);
-        QCOMPARE(player.activeSource().url, refreshedUrl);
-        QCOMPARE(player.activeSource().lease.leaseId, leaseB2);
-        QCOMPARE(player.currentPlaybackSessionId(), sessionB);
-        QCOMPARE(resolver.admittedEvents.size(), 2);
-        const int startedForB = std::ranges::count_if(sessionEvents, [&](const PlaybackSessionEvent &ev) {
+        NT_COMPARE(backend->playUrls.size(), 1); // Service handoff, not a fresh play().
+        NT_COMPARE(player.currentOccurrenceId(), occB);
+        NT_COMPARE(player.activeSource().url, refreshedUrl);
+        NT_COMPARE(player.activeSource().lease.leaseId, leaseB2);
+        NT_COMPARE(player.currentPlaybackSessionId(), sessionB);
+        NT_COMPARE(resolver.admittedEvents.size(), 2);
+        const int startedForB = static_cast<int>(std::ranges::count_if(sessionEvents, [&](const PlaybackSessionEvent &ev) {
             return ev.occurrenceId == occB && ev.kind == PlaybackSessionEvent::Kind::Started;
-        });
-        QCOMPARE(startedForB, 1);
-        QVERIFY(std::ranges::any_of(sessionEvents, [&](const PlaybackSessionEvent &ev) {
+        }));
+        NT_COMPARE(startedForB, 1);
+        NT_VERIFY(std::ranges::any_of(sessionEvents, [&](const PlaybackSessionEvent &ev) {
             return ev.sessionId == sessionA
                 && ev.kind == PlaybackSessionEvent::Kind::Ended
                 && ev.endReason == PlaybackSessionEvent::EndReason::Natural;
         }));
 
         player.stop();
-        QCoreApplication::processEvents();
-        QVERIFY(resolver.releasedLeases.contains(leaseA));
-        QVERIFY(resolver.releasedLeases.contains(leaseB1));
-        QVERIFY(resolver.releasedLeases.contains(leaseB2));
-        QVERIFY(resolver.liveLeases.isEmpty());
-        QVERIFY(resolver.liveReads.isEmpty());
-        QVERIFY(resolver.maxProjectedLeases <= resolver.peakLiveLeases);
-        QVERIFY(resolver.maxConcurrentReads <= resolver.concurrentReads);
+        nj::EventLoop::requireCurrent().runOnce(0);
+        NT_VERIFY(vecContains(resolver.releasedLeases, leaseA));
+        NT_VERIFY(vecContains(resolver.releasedLeases, leaseB1));
+        NT_VERIFY(vecContains(resolver.releasedLeases, leaseB2));
+        NT_VERIFY(resolver.liveLeases.empty());
+        NT_VERIFY(resolver.liveReads.empty());
+        NT_VERIFY(resolver.maxProjectedLeases <= resolver.peakLiveLeases);
+        NT_VERIFY(resolver.maxConcurrentReads <= resolver.concurrentReads);
     }
 
     // Part 2: Unarmed prepared successor whose handle expires before the arming window
@@ -5257,51 +5416,51 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
         auto *backend = new HandoffBackend();
         PlayerCore player(backend);
         CapacityGuardResolver resolver;
-        qint64 fakeClock = 1'700'000'000'000LL;
+        std::int64_t fakeClock = 1'700'000'000'000LL;
         player.setClock([&] { return fakeClock; });
         player.setSessionClock([&] { return fakeClock; }, [&] { return fakeClock; });
         player.setMediaResolver(&resolver);
-        const auto detach = qScopeGuard([&] { player.setMediaResolver(nullptr); });
+        const auto detach = nt::makeScopeGuard([&] { player.setMediaResolver(nullptr); });
 
         player.resetQueue({
-            makeExtTrack(u"example.refresh"_s, u"long-a"_s, u"Long A"_s),
-            makeExtTrack(u"example.refresh"_s, u"short-b"_s, u"Short B"_s),
+            makeExtTrack("example.refresh", "long-a", "Long A"),
+            makeExtTrack("example.refresh", "short-b", "Short B"),
         });
-        const QString occB = QString::fromStdString(player.queue().at(1).queueOccurrenceId);
+        const std::string occB = player.queue().at(1).queueOccurrenceId;
         player.playAt(0);
-        const QString leaseA = resolver.completeNext(u"http://127.0.0.1/long-a"_s, fakeClock + 3'600'000);
+        const std::string leaseA = resolver.completeNext("http://127.0.0.1/long-a", fakeClock + 3'600'000);
         backend->triggerFirstAudio();
-        const QString leaseB1 = resolver.completeNext(u"http://127.0.0.1/short-b-v1"_s, fakeClock + 60'000);
+        const std::string leaseB1 = resolver.completeNext("http://127.0.0.1/short-b-v1", fakeClock + 60'000);
 
         // Approaching the boundary well after leaseB1 expired: proactively refreshes before arming.
         fakeClock += 165'000;
         backend->advancePosition(165'000);
-        QCOMPARE(resolver.pending.size(), 1);
-        QCOMPARE(resolver.pending.front().purpose, ResolvePurpose::Revalidate);
-        QVERIFY(resolver.releasedLeases.contains(leaseB1));
-        QVERIFY(resolver.maxProjectedLeases <= resolver.peakLiveLeases);
+        NT_COMPARE(resolver.pending.size(), 1);
+        NT_COMPARE(resolver.pending.front().purpose, ResolvePurpose::Revalidate);
+        NT_VERIFY(vecContains(resolver.releasedLeases, leaseB1));
+        NT_VERIFY(resolver.maxProjectedLeases <= resolver.peakLiveLeases);
 
-        const QString refreshedUrl(u"http://127.0.0.1/short-b-v2"_s);
-        const QString leaseB2 = resolver.completeNext(refreshedUrl, fakeClock + 3'600'000);
+        const std::string refreshedUrl("http://127.0.0.1/short-b-v2");
+        const std::string leaseB2 = resolver.completeNext(refreshedUrl, fakeClock + 3'600'000);
 
         fakeClock += 8'000;
         backend->advancePosition(173'000);
-        QVERIFY(player.hasArmedServiceHandoff());
-        QCOMPARE(resolver.admittedEvents.size(), 2);
+        NT_VERIFY(player.hasArmedServiceHandoff());
+        NT_COMPARE(resolver.admittedEvents.size(), 2);
 
         backend->triggerServiceHandoff();
-        QCOMPARE(backend->playUrls.size(), 1);
-        QCOMPARE(player.currentOccurrenceId(), occB);
-        QCOMPARE(player.activeSource().url, refreshedUrl);
-        QCOMPARE(player.activeSource().lease.leaseId, leaseB2);
+        NT_COMPARE(backend->playUrls.size(), 1);
+        NT_COMPARE(player.currentOccurrenceId(), occB);
+        NT_COMPARE(player.activeSource().url, refreshedUrl);
+        NT_COMPARE(player.activeSource().lease.leaseId, leaseB2);
 
         player.stop();
-        QCoreApplication::processEvents();
-        QVERIFY(resolver.releasedLeases.contains(leaseA));
-        QVERIFY(resolver.releasedLeases.contains(leaseB1));
-        QVERIFY(resolver.releasedLeases.contains(leaseB2));
-        QVERIFY(resolver.liveLeases.isEmpty());
-        QVERIFY(resolver.liveReads.isEmpty());
+        nj::EventLoop::requireCurrent().runOnce(0);
+        NT_VERIFY(vecContains(resolver.releasedLeases, leaseA));
+        NT_VERIFY(vecContains(resolver.releasedLeases, leaseB1));
+        NT_VERIFY(vecContains(resolver.releasedLeases, leaseB2));
+        NT_VERIFY(resolver.liveLeases.empty());
+        NT_VERIFY(resolver.liveReads.empty());
     }
 
     // Part 3: Failed pre-expiry refresh settles the unused prospective started cleanly
@@ -5310,36 +5469,36 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
         auto *backend = new HandoffBackend();
         PlayerCore player(backend);
         CapacityGuardResolver resolver;
-        qint64 fakeClock = 1'700'000'000'000LL;
+        std::int64_t fakeClock = 1'700'000'000'000LL;
         player.setClock([&] { return fakeClock; });
         player.setSessionClock([&] { return fakeClock; }, [&] { return fakeClock; });
         player.setMediaResolver(&resolver);
-        QVector<PlaybackSessionEvent> sessionEvents;
-        player.playbackSessionEvent.connect([&](const PlaybackSessionEvent &ev) { sessionEvents.append(ev); });
-        const auto detach = qScopeGuard([&] { player.setMediaResolver(nullptr); });
+        std::vector<PlaybackSessionEvent> sessionEvents;
+        player.playbackSessionEvent.connect([&](const PlaybackSessionEvent &ev) { sessionEvents.push_back(ev); });
+        const auto detach = nt::makeScopeGuard([&] { player.setMediaResolver(nullptr); });
 
         player.resetQueue({
-            makeExtTrack(u"example.refresh"_s, u"fail-a"_s, u"Fail A"_s),
-            makeExtTrack(u"example.refresh"_s, u"fail-b"_s, u"Fail B"_s),
+            makeExtTrack("example.refresh", "fail-a", "Fail A"),
+            makeExtTrack("example.refresh", "fail-b", "Fail B"),
         });
-        const QString occB = QString::fromStdString(player.queue().at(1).queueOccurrenceId);
+        const std::string occB = player.queue().at(1).queueOccurrenceId;
         player.playAt(0);
-        const QString leaseA = resolver.completeNext(u"http://127.0.0.1/fail-a"_s, fakeClock + 3'600'000);
+        const std::string leaseA = resolver.completeNext("http://127.0.0.1/fail-a", fakeClock + 3'600'000);
         backend->triggerFirstAudio();
-        const QString leaseB1 = resolver.completeNext(u"http://127.0.0.1/fail-b-v1"_s, fakeClock + 225'000);
+        const std::string leaseB1 = resolver.completeNext("http://127.0.0.1/fail-b-v1", fakeClock + 225'000);
 
         fakeClock += 172'000;
         backend->advancePosition(172'000);
-        QVERIFY(player.hasArmedServiceHandoff());
-        const QString abandonedSessionB = QString::fromStdString(resolver.admittedEvents.last().sessionId);
+        NT_VERIFY(player.hasArmedServiceHandoff());
+        const std::string abandonedSessionB = resolver.admittedEvents.back().sessionId;
 
         fakeClock += 12'000;
         backend->advancePosition(172'500);
-        QCOMPARE(resolver.pending.size(), 1);
-        QCOMPARE(resolver.pending.front().purpose, ResolvePurpose::Revalidate);
-        resolver.failNext(u"source_unavailable"_s);
-        QVERIFY(!player.hasArmedServiceHandoff());
-        QVERIFY(std::ranges::any_of(sessionEvents, [&](const PlaybackSessionEvent &ev) {
+        NT_COMPARE(resolver.pending.size(), 1);
+        NT_COMPARE(resolver.pending.front().purpose, ResolvePurpose::Revalidate);
+        resolver.failNext("source_unavailable");
+        NT_VERIFY(!player.hasArmedServiceHandoff());
+        NT_VERIFY(std::ranges::any_of(sessionEvents, [&](const PlaybackSessionEvent &ev) {
             return ev.sessionId == abandonedSessionB
                 && ev.kind == PlaybackSessionEvent::Kind::Ended
                 && ev.endReason == PlaybackSessionEvent::EndReason::Replaced
@@ -5348,60 +5507,62 @@ void ExtensionLeasesReportingTest::armedPreparedHandleRefreshesBeforeExpiryKeeps
 
         // Subsequent position updates must not spin-retry a failed refresh.
         backend->advancePosition(173'000);
-        QVERIFY(resolver.pending.isEmpty());
+        NT_VERIFY(resolver.pending.empty());
 
         // At natural end, today's fallback resolves Track B fresh with ResolvePurpose::Revalidate.
         backend->triggerNaturalEnd();
-        QCOMPARE(resolver.pending.size(), 1);
-        QCOMPARE(resolver.pending.front().purpose, ResolvePurpose::Revalidate);
-        QCOMPARE(resolver.pending.front().track.queueOccurrenceId, occB);
-        const QString leaseB2 = resolver.completeNext(u"http://127.0.0.1/fail-b-fallback"_s, fakeClock + 3'600'000);
-        QCOMPARE(backend->playUrls.size(), 2);
-        QCOMPARE(player.currentOccurrenceId(), occB);
-        QCOMPARE(player.activeSource().lease.leaseId, leaseB2);
+        NT_COMPARE(resolver.pending.size(), 1);
+        NT_COMPARE(resolver.pending.front().purpose, ResolvePurpose::Revalidate);
+        NT_COMPARE(resolver.pending.front().track.queueOccurrenceId, occB);
+        const std::string leaseB2 = resolver.completeNext("http://127.0.0.1/fail-b-fallback", fakeClock + 3'600'000);
+        NT_COMPARE(backend->playUrls.size(), 2);
+        NT_COMPARE(player.currentOccurrenceId(), occB);
+        NT_COMPARE(player.activeSource().lease.leaseId, leaseB2);
 
         player.stop();
-        QCoreApplication::processEvents();
-        QVERIFY(resolver.releasedLeases.contains(leaseA));
-        QVERIFY(resolver.releasedLeases.contains(leaseB1));
-        QVERIFY(resolver.releasedLeases.contains(leaseB2));
-        QVERIFY(resolver.liveLeases.isEmpty());
-        QVERIFY(resolver.liveReads.isEmpty());
+        nj::EventLoop::requireCurrent().runOnce(0);
+        NT_VERIFY(vecContains(resolver.releasedLeases, leaseA));
+        NT_VERIFY(vecContains(resolver.releasedLeases, leaseB1));
+        NT_VERIFY(vecContains(resolver.releasedLeases, leaseB2));
+        NT_VERIFY(resolver.liveLeases.empty());
+        NT_VERIFY(resolver.liveReads.empty());
     }
 }
 
 void ExtensionLeasesReportingTest::mediaResolverConfinesLocalFileUrls()
 {
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    const QString allowedDir = dir.filePath(u"allowed"_s);
-    const QString outsideDir = dir.filePath(u"outside"_s);
-    QVERIFY(QDir().mkpath(allowedDir));
-    QVERIFY(QDir().mkpath(outsideDir));
-    const QString insideFile = QDir(allowedDir).filePath(u"track.wav"_s);
-    const QString outsideFile = QDir(outsideDir).filePath(u"secret.wav"_s);
-    const QString escapeLink = QDir(allowedDir).filePath(u"escape.wav"_s);
-    for (const QString &p : {insideFile, outsideFile}) {
-        QFile f(p);
-        QVERIFY(f.open(QIODevice::WriteOnly));
-        QCOMPARE(f.write("RIFF", 4), 4);
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    const std::string allowedDir = (dir.path() / "allowed").string();
+    const std::string outsideDir = (dir.path() / "outside").string();
+    std::error_code mkEc;
+    fs::create_directories(allowedDir, mkEc);
+    NT_VERIFY(!mkEc);
+    fs::create_directories(outsideDir, mkEc);
+    NT_VERIFY(!mkEc);
+    const std::string insideFile = (fs::path(allowedDir) / "track.wav").string();
+    const std::string outsideFile = (fs::path(outsideDir) / "secret.wav").string();
+    const std::string escapeLink = (fs::path(allowedDir) / "escape.wav").string();
+    for (const std::string &fp : {insideFile, outsideFile}) {
+        NT_VERIFY(nt::writeFile(fp, "RIFF"));
     }
-    QVERIFY(QFile::link(outsideFile, escapeLink));
+    fs::create_symlink(outsideFile, escapeLink, mkEc);
+    NT_VERIFY(!mkEc);
 
-    const auto expiry = QDateTime::currentMSecsSinceEpoch() + 600000;
-    QString returnedUrl;
+    const auto expiry = currentEpochMs() + 600000;
+    std::string returnedUrl;
     ExtensionMediaHooks hooks;
-    hooks.allowedLocalRoots = [&](const std::string &) { return std::vector<std::string>{allowedDir.toStdString()}; };
+    hooks.allowedLocalRoots = [&](const std::string &) { return std::vector<std::string>{allowedDir}; };
     hooks.request = [&](std::string, std::string, muzaiten::native::Json, auto done, std::uint64_t) {
-        const QJsonObject handle{{u"url"_s, returnedUrl},
-                                 {u"expires_at_ms"_s, expiry},
-                                 {u"report_context"_s, QJsonObject{}}};
-        done({1, 0, Async::Status::Ok, fromQObj(QJsonObject{{u"handle"_s, handle}}), {}});
+        const nj::Json handle{{"url", returnedUrl},
+                                 {"expires_at_ms", expiry},
+                                 {"report_context", nj::Json::object()}};
+        done({1, 0, Async::Status::Ok, (nj::Json{{"handle", handle}}), {}});
         return 1;
     };
     ExtensionMediaResolver resolver(std::move(hooks));
-    const Track track = makeExtTrack(u"example.local"_s, u"song-1"_s);
-    const auto resolveUrl = [&](const QString &urlText) {
+    const Track track = makeExtTrack("example.local", "song-1");
+    const auto resolveUrl = [&](const std::string &urlText) {
         returnedUrl = urlText;
         Async::Result<PlayableSource> res;
         resolver.resolve(track, ResolvePurpose::Play, QualityPolicy{}, [&](auto r) { res = std::move(r); });
@@ -5409,14 +5570,13 @@ void ExtensionLeasesReportingTest::mediaResolverConfinesLocalFileUrls()
     };
 
     // Regular file inside allowedLocalRoots succeeds.
-    QVERIFY(resolveUrl(QUrl::fromLocalFile(insideFile).toString()).ok());
+    NT_VERIFY(resolveUrl("file://" + insideFile).ok());
     // File outside allowedLocalRoots is rejected.
-    QCOMPARE(resolveUrl(QUrl::fromLocalFile(outsideFile).toString()).error.code, std::string("invalid_media_handle"));
+    NT_COMPARE(resolveUrl("file://" + outsideFile).error.code, std::string("invalid_media_handle"));
     // Symlink inside allowedLocalRoots pointing outside is rejected.
-    QCOMPARE(resolveUrl(QUrl::fromLocalFile(escapeLink).toString()).error.code, std::string("invalid_media_handle"));
+    NT_COMPARE(resolveUrl("file://" + escapeLink).error.code, std::string("invalid_media_handle"));
     // Special device file /dev/zero is rejected.
-    QCOMPARE(resolveUrl(u"file:///dev/zero"_s).error.code, std::string("invalid_media_handle"));
+    NT_COMPARE(resolveUrl("file:///dev/zero").error.code, std::string("invalid_media_handle"));
 }
 
-QTEST_MAIN(ExtensionLeasesReportingTest)
-#include "test_extension_leases_reporting.moc"
+NT_MAIN(ExtensionLeasesReportingTest)
