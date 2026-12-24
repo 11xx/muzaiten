@@ -3,7 +3,8 @@ add_executable(test_musicdata_codec test_codec.cpp)
 set_target_properties(test_musicdata_codec PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 target_link_libraries(test_musicdata_codec PRIVATE testlib::musicdata PkgConfig::ZSTD PkgConfig::GLIB)
 target_compile_options(test_musicdata_codec PRIVATE
-    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-pthread -Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    ${MUZAITEN_TEST_CXX_OPT_FLAGS}
 )
 add_test(NAME test_musicdata_codec COMMAND test_musicdata_codec)
 add_test(NAME test_musicdata_contract_pin
@@ -34,6 +35,7 @@ add_test(NAME test_musicdata_reader
 add_executable(test_musicdata_transform_control test_transform_control.cpp)
 set_target_properties(test_musicdata_transform_control PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 target_link_libraries(test_musicdata_transform_control PRIVATE testlib::musicdata PkgConfig::GLIB)
+target_compile_options(test_musicdata_transform_control PRIVATE ${MUZAITEN_TEST_CXX_OPT_FLAGS})
 add_test(NAME test_musicdata_transforms
     COMMAND "${Python3_EXECUTABLE}" -BE "${CMAKE_CURRENT_SOURCE_DIR}/check_transforms.py"
             "$<TARGET_FILE:mdm-conform>" "$<TARGET_FILE:test_musicdata_codec>"
@@ -42,6 +44,7 @@ add_test(NAME test_musicdata_transforms
 add_executable(test_musicdata_adapter_control test_adapter_control.cpp)
 set_target_properties(test_musicdata_adapter_control PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 target_link_libraries(test_musicdata_adapter_control PRIVATE testlib::musicdata_adapter)
+target_compile_options(test_musicdata_adapter_control PRIVATE ${MUZAITEN_TEST_CXX_OPT_FLAGS})
 add_test(NAME test_musicdata_adapter
     COMMAND "${Python3_EXECUTABLE}" -BE "${CMAKE_CURRENT_SOURCE_DIR}/check_adapter.py"
             "$<TARGET_FILE:mdm-conform>" "$<TARGET_FILE:test_musicdata_codec>"

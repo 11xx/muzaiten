@@ -26,6 +26,7 @@ target_include_directories(muzaiten_p4_harness PUBLIC
     "${PROJECT_SOURCE_DIR}/src"
 )
 target_compile_features(muzaiten_p4_harness PUBLIC cxx_std_26)
+target_compile_options(muzaiten_p4_harness PRIVATE ${MUZAITEN_TEST_CXX_OPT_FLAGS})
 target_link_libraries(muzaiten_p4_harness PUBLIC
     testlib::core
     testlib::player

@@ -41,8 +41,6 @@
 namespace {
 
 constexpr int kRetirementWorkers = 2;
-constexpr int kServiceOpenTimeoutMs = 8000;
-constexpr int kServiceProgressTimeoutMs = 10000;
 constexpr int kTransitionTimeoutMs = 15000;
 
 void initializeGStreamer()
@@ -4177,7 +4175,7 @@ void GStreamerPlaybackBackend::checkServiceProgress()
         m_observedSkipDroppedBuffers = dropped;
         m_observedHostBytes = hostBytes;
         m_serviceProgress.start();
-    } else if (m_serviceProgress.elapsedMs() >= kServiceProgressTimeoutMs) {
+    } else if (m_serviceProgress.elapsedMs() >= m_serviceProgressTimeoutMs) {
         failServiceDelivery(m_observedSinkBuffers > 0 || !m_waitingForTargetState);
     }
 }
@@ -4232,7 +4230,7 @@ void GStreamerPlaybackBackend::beginTargetTransition(State targetState, bool set
     if (m_waitingForTargetState) m_pollTimer.start();
     const bool needsPreroll = targetState == State::Playing && !m_serviceProgress.isValid();
     if (m_waitingForTargetState && (!m_serviceSource || needsPreroll))
-        m_transitionTimer.start(m_serviceSource ? kServiceOpenTimeoutMs : kTransitionTimeoutMs);
+        m_transitionTimer.start(m_serviceSource ? m_serviceOpenTimeoutMs : kTransitionTimeoutMs);
     else
         m_transitionTimer.stop();
 }

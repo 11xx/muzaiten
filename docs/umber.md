@@ -226,8 +226,8 @@ to `muzaiten-umber`.
 | `--inspector` | Enable integrated Umber Inspector overlay layers via Studio |
 | `--timing` | Print startup and frame timing JSON (`TIMING_JSON`) |
 | `--smoke-ipc`, `--smoke-runtime` | Run live IPC v2 handshake, query, mutation, undo, and capture verification |
-| `--smoke-scrobblers` | Exercise History controls against local socket peers with demo data |
-| `--smoke-sheets`, `--smoke-layout`, `--smoke-pins`, `--smoke-studio` | Run automated self-checks for modal sheets, layout persistence, spatial pins, or Studio |
+| `--smoke-scrobblers` | Exercise History controls against local socket peers with demo data (requires `BUILD_TESTING=ON`) |
+| `--smoke-sheets`, `--smoke-layout`, `--smoke-pins`, `--smoke-studio` | Run automated self-checks for modal sheets, layout persistence, spatial pins, or Studio (requires `BUILD_TESTING=ON`) |
 | `--version` | Print the build version and exit without touching state or IPC |
 
 By default, `--smoke-pins` writes its annotations and pin captures to a private

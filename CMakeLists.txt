@@ -71,8 +71,8 @@ foreach(codec zstd zlib)
     endif()
 endforeach()
 
-# Compress DWARF debug sections in linked binaries and test helpers. Check the
-# actual linker selected for this configuration, including the fast linker.
+# Compress DWARF debug sections in linked binaries and test helpers (saves ~400 MB
+# in build outputs for ~50 ms of link time with mold).
 include(CheckLinkerFlag)
 foreach(codec zstd zlib)
     check_linker_flag(CXX "LINKER:--compress-debug-sections=${codec}" MUZAITEN_LINK_DEBUG_${codec})
@@ -650,8 +650,8 @@ function(muzaiten_configure_executable target)
 endfunction()
 
 # Shared C++26 precompiled header anchor covering the top transitive standard
-# headers across production C++ translation units. An OBJECT library keeps it
-# out of TestLibraries.cmake's STATIC_LIBRARY archive collection.
+# and stable internal headers across production C++ translation units. An OBJECT
+# library keeps it out of TestLibraries.cmake's STATIC_LIBRARY archive collection.
 set(MUZAITEN_PCH_HEADERS
     <algorithm>
     <atomic>
@@ -678,6 +678,14 @@ set(MUZAITEN_PCH_HEADERS
     <unordered_set>
     <variant>
     <vector>
+    <native/Utf8.h>
+    <native/Json.h>
+    <native/EventLoop.h>
+    <native/SqliteDb.h>
+    <native/Signal.h>
+    <native/Fs.h>
+    <native/ScopeGuard.h>
+    <core/Track.h>
 )
 if(MUZAITEN_PCH)
     set(MUZAITEN_PCH_ANCHOR "${CMAKE_CURRENT_BINARY_DIR}/generated/MuzaitenPchAnchor.cpp")
@@ -686,6 +694,7 @@ if(MUZAITEN_PCH)
     endif()
     add_library(muzaiten_pch_base OBJECT "${MUZAITEN_PCH_ANCHOR}")
     set_target_properties(muzaiten_pch_base PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+    target_include_directories(muzaiten_pch_base PRIVATE src)
     target_compile_features(muzaiten_pch_base PUBLIC cxx_std_26)
     target_compile_options(muzaiten_pch_base PRIVATE
         $<$<CXX_COMPILER_ID:GNU,Clang>:-pthread -Wall -Wextra -Wpedantic -Wconversion -Wshadow>
@@ -1428,9 +1437,12 @@ add_executable(muzaiten-umber
     src/umber/now_picker.c
     src/umber/now_playing.c
     src/umber/access_host.c
-    src/umber/ui_smoke.c
     src/umber/main.c
 )
+if(BUILD_TESTING)
+    target_sources(muzaiten-umber PRIVATE src/umber/ui_smoke.c)
+    target_compile_definitions(muzaiten-umber PRIVATE MUZAITEN_UMBER_SMOKE=1)
+endif()
 if(MUZAITEN_UMBER_DEV_TOOLS)
     target_sources(muzaiten-umber PRIVATE src/umber/studio_bridge.c
         src/umber/now_pins.c src/umber/now_studio.c)
@@ -1822,6 +1834,18 @@ if(MUZAITEN_RELEASE_FIXTURES)
 endif()
 if(BUILD_TESTING)
     set(CMAKE_BUILD_RPATH_USE_ORIGIN ON)
+    # Compile C++ test targets and test harnesses at -O1 (plus -g1 unless
+    # MUZAITEN_FULL_DEBUG_INFO is ON, and never overriding Debug) so test
+    # compilation stays fast and compact while production libraries keep their
+    # configured optimization level.
+    set(MUZAITEN_TEST_CXX_OPT_FLAGS
+        $<$<AND:$<NOT:$<CONFIG:Debug>>,$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU,Clang>>:-O1>
+    )
+    if(NOT MUZAITEN_FULL_DEBUG_INFO)
+        list(APPEND MUZAITEN_TEST_CXX_OPT_FLAGS
+            $<$<AND:$<NOT:$<CONFIG:Debug>>,$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:GNU,Clang>>:-g1>
+        )
+    endif()
     include(cmake/TestLibraries.cmake)
     add_subdirectory(tests)
     muzaiten_add_native_test(

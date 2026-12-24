@@ -385,12 +385,14 @@ static void print_usage(const char *prog) {
 #endif
             "  --wait-vulkan                     In auto mode, wait for Vulkan handoff before final capture\n"
             "  --smoke-ipc, --smoke-runtime      Verify live IPC v2 attach, views, actions, undo, and capture\n"
+#if MUZAITEN_UMBER_SMOKE
             "  --smoke-sheets                    Verify P6b/P6c Settings & Auth sheets, flip, IPC, and wipe\n"
             "  --smoke-scrobblers                Verify History controls with local socket peers\n"
             "  --smoke-layout                    Verify .layout DSL, .skin, hash state, columns, zoom, and menus\n"
 #if MUZAITEN_UMBER_DEV_TOOLS
             "  --smoke-pins                      Verify studio_pins UAX #29 wrap, UMBF v4 readback, JSON & resize\n"
             "  --smoke-studio                    Verify libumber_studio contract, tabs, boxes, metrics & live tweaks\n"
+#endif
 #endif
             "  --timing                          Emit detailed startup and frame timing metrics\n"
             "  --verbose                         Emit structured startup, IPC, playback, and WSI diagnostics to stderr\n"
@@ -1662,6 +1664,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
         bool ok = true;
         bool shot_written = false;
 
+#if defined(MUZAITEN_UMBER_SMOKE) && MUZAITEN_UMBER_SMOKE
         if (ok && opts.smoke_scrobblers) ok = mzt_ui_run_smoke_scrobblers(rnd);
         if (ok && opts.smoke_layout) {
             ok = mzt_ui_run_smoke_layout(ui, ipc, rnd, opts.width, opts.height, opts.layout_path);
@@ -1679,6 +1682,14 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
                                          shot_written ? NULL : opts.offscreen_shot);
             if (ok && opts.offscreen_shot != NULL) shot_written = true;
         }
+#else
+        if (opts.smoke_scrobblers || opts.smoke_layout || opts.smoke_sheets ||
+            opts.smoke_pins || opts.smoke_studio) {
+            fprintf(stderr,
+                    "muzaiten-umber: UI smoke harnesses require a test-enabled build (BUILD_TESTING=ON)\n");
+            ok = false;
+        }
+#endif
         if (ok && opts.smoke_ipc) {
             ok = run_smoke_ipc(ipc, rnd, ui, &opts);
             if (ok && opts.offscreen_shot != NULL) shot_written = true;

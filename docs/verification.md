@@ -1,8 +1,17 @@
 # Verifying a change
 
-Production builds use `BUILD_TESTING=OFF` by default. Tests use the
-repository's Qt-free C++26 test runner with no Qt dependency. Product desktop
-checks exercise Umber through the launcher.
+Production builds use `BUILD_TESTING=OFF` by default, which omits the test
+targets and the Umber UI smoke harness (`src/umber/ui_smoke.c`). Local `make
+build` uses a dev-first `RelWithDebInfo` preset (`MUZAITEN_FAST_DEV=ON`):
+general C++ compiles at `-O1 -g1` with compressed debug sections (`-gz=zstd`
+and `--compress-debug-sections=zstd`), while hot DSP (`muzaiten_dsp`), search
+(`muzaiten_search`), and C11 Umber renderer targets stay optimized. Use `make
+build-release` for shipping `Release` builds (`BUILD_DIR=build-release`,
+`CMAKE_BUILD_TYPE=Release`, `MUZAITEN_FAST_DEV=OFF`, `BUILD_TESTING=OFF`).
+Tests use the repository's Qt-free C++26 test runner with no Qt dependency,
+compile at `-O1 -g1` (honoring `MUZAITEN_FULL_DEBUG_INFO=ON`), and reuse a
+shared C++26 test precompiled header (`muzaiten_test_pch`) when
+`MUZAITEN_PCH=ON`. Product desktop checks exercise Umber through the launcher.
 
 Run `make test` from the source checkout. It builds the application, both CLIs
 and the native fixtures used by the landing witnesses, then runs the witnesses
@@ -37,8 +46,10 @@ build BUILD_TESTING=ON`, `tools/test-session build ctest --test-dir build -N` li
 and `tools/test-session build ctest --test-dir build -R '^test_domain_counts$'
 --output-on-failure` exercises a named case. `make test-all` runs the entire
 retained CTest inventory. `make test-release` runs the publication-labelled
-checks, including installed CLI behavior, package notices, the draft corpus,
-synthetic bridge conversion, and the multi-format file-publication matrix.
+checks, including installed CLI behavior, package notices, Last.fm build-input
+isolation (`test_lastfm_build_inputs`), the draft corpus, the two focused
+legacy-migration witnesses (`test_legacy_source` and
+`test_legacy_migration_e2e`), and the multi-format file-publication matrix.
 
 The `test_local_catalogue_browse_scale` specialist check reads artists and
 albums from synthetic Core placements without audio-file scan setup.
@@ -78,11 +89,11 @@ inside `tools/test-session` with:
   contend)
 
 Only tests whose mechanics conflict with sanitizer instrumentation carry the
-`no-sanitizer` CTest label (22 tests):
+`no-sanitizer` CTest label (14 tests):
 
 | Reason | Excluded tests |
 | --- | --- |
-| `LD_PRELOAD` interposition conflicts with ASan requiring `libasan` first in the initial library list | `test_startup_long_queue`, `test_extension_switch_exclusive`, `test_extension_switch_quit-during-retirement`, `test_extension_switch_stall`, and all 10 `test_extension_service_gapless_*` checks (`boundary`, `local`, `stop`, `skip`, `seek`, `queue`, `commit`, `lease`, `chain`, `claimed`) |
+| `LD_PRELOAD` interposition conflicts with ASan requiring `libasan` first in the initial library list | `test_startup_long_queue`, `test_extension_switch_exclusive`, `test_extension_switch_quit-during-retirement`, `test_extension_switch_stall`, `test_extension_service_gapless_core`, and `test_extension_service_gapless_leases` |
 | `RLIMIT_AS` address-space cap prevents ASan virtual shadow memory reservation | `test_musicdata_structure`, `test_musicdata_reader` |
 | `/proc/self/io` `wchar == 0` accounting trips on libsanitizer `IsAccessibleMemoryRange` `pipe2`/`write` probes | `test_file_rating_mirrors` |
 | Strict wall-clock latency or RSS/quarantine budgets incompatible with ASan overhead | `test_features_projection`, `test_p4_scale_witness`, `test_p4_ipc_boundary`, `test_p4_ipc_multiclient`, `test_domain_checkpoint` |

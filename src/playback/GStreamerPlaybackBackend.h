@@ -334,6 +334,8 @@ private:
     std::optional<StreamFetcherMode> m_fetcherModeOverride;
     std::int64_t m_bufferCapacityOverride = 0;
     int m_continuationStallTimeoutMs = 2500;
+    int m_serviceOpenTimeoutMs = 8000;
+    int m_serviceProgressTimeoutMs = 10000;
     bool m_hostPolicyViolation = false;
     bool m_serviceSource = false;
     std::uint64_t m_sourceRevision = 0;

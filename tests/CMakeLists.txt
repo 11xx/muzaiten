@@ -1,216 +1,4 @@
-add_library(startup_comparisons MODULE startup/OccurrenceComparisons.cpp)
-target_link_libraries(startup_comparisons PRIVATE ${CMAKE_DL_LIBS} ${MUZAITEN_SQLITE_TARGET})
-set(boot_check "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/startup/check.py"
-    "${PROJECT_BINARY_DIR}" "$<TARGET_FILE:startup_comparisons>")
-add_test(NAME test_startup_long_queue COMMAND ${boot_check} queue
-    --result "${PROJECT_BINARY_DIR}/startup-long-queue.json")
-add_test(NAME test_startup_idle_helper COMMAND ${boot_check} helper
-    --result "${PROJECT_BINARY_DIR}/startup-idle-helper.json")
-add_test(NAME test_startup_interrupted COMMAND ${boot_check} helper --probe shutdown
-    --result "${PROJECT_BINARY_DIR}/startup-interrupted.json")
-add_test(NAME test_startup_middle_wal COMMAND ${boot_check} helper --probe middle-wal
-    --result "${PROJECT_BINARY_DIR}/startup-middle-wal.json")
-set_tests_properties(test_startup_long_queue test_startup_idle_helper
-    test_startup_interrupted test_startup_middle_wal PROPERTIES TIMEOUT 60)
-
-add_executable(test_runtime_values test_runtime_values.cpp)
-set_target_properties(test_runtime_values PROPERTIES
-    AUTOMOC OFF AUTOUIC OFF AUTORCC OFF MUZAITEN_QT_FREE TRUE)
-target_include_directories(test_runtime_values PRIVATE "${PROJECT_SOURCE_DIR}/src")
-target_link_libraries(test_runtime_values PRIVATE muzaiten_native_test testlib::player testlib::playback)
-target_compile_features(test_runtime_values PRIVATE cxx_std_26)
-target_compile_options(test_runtime_values PRIVATE
-    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>)
-muzaiten_require_qt_free(test_runtime_values "")
-add_test(NAME test_runtime_values COMMAND test_runtime_values)
-
-add_executable(test_history_writer test_history_writer.cpp)
-set_target_properties(test_history_writer PROPERTIES
-    AUTOMOC OFF AUTOUIC OFF AUTORCC OFF MUZAITEN_QT_FREE TRUE)
-target_include_directories(test_history_writer PRIVATE "${PROJECT_SOURCE_DIR}/src")
-target_link_libraries(test_history_writer PRIVATE muzaiten_native_test testlib::scrobble)
-target_compile_features(test_history_writer PRIVATE cxx_std_26)
-target_compile_options(test_history_writer PRIVATE
-    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>)
-muzaiten_require_qt_free(test_history_writer "")
-add_test(NAME test_history_writer COMMAND test_history_writer)
-
-add_subdirectory(legacy_parity)
-
-foreach(extension_test protocol outbox host)
-    set(extension_target "test_extension_${extension_test}")
-    add_executable(${extension_target} "${extension_target}.cpp")
-    set_target_properties(${extension_target} PROPERTIES
-        AUTOMOC OFF AUTOUIC OFF AUTORCC OFF MUZAITEN_QT_FREE TRUE)
-    target_include_directories(${extension_target} PRIVATE "${PROJECT_SOURCE_DIR}/src")
-    target_link_libraries(${extension_target} PRIVATE muzaiten_native_test testlib::runtime)
-    target_compile_features(${extension_target} PRIVATE cxx_std_26)
-    target_compile_options(${extension_target} PRIVATE
-        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>)
-    muzaiten_require_qt_free(${extension_target} "")
-    add_test(NAME ${extension_target} COMMAND ${extension_target})
-    set_tests_properties(${extension_target} PROPERTIES
-        ENVIRONMENT "MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py")
-endforeach()
-add_executable(test_extension_fault_modes test_extension_fault_modes.cpp)
-set_target_properties(test_extension_fault_modes PROPERTIES
-    AUTOMOC OFF AUTOUIC OFF AUTORCC OFF MUZAITEN_QT_FREE TRUE)
-target_include_directories(test_extension_fault_modes PRIVATE "${PROJECT_SOURCE_DIR}/src")
-target_link_libraries(test_extension_fault_modes PRIVATE muzaiten_native_test testlib::runtime)
-target_compile_features(test_extension_fault_modes PRIVATE cxx_std_26)
-target_compile_options(test_extension_fault_modes PRIVATE
-    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>)
-muzaiten_require_qt_free(test_extension_fault_modes "")
-add_dependencies(test_extension_fault_modes muzaiten muzaiten-runtime)
-add_test(NAME test_extension_fault_modes COMMAND test_extension_fault_modes)
-set_tests_properties(test_extension_fault_modes PROPERTIES
-    TIMEOUT 90
-    ENVIRONMENT "MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py;MUZAITEN_BINARY=$<TARGET_FILE:muzaiten>;MUZAITEN_RUNTIME_BINARY=${PROJECT_BINARY_DIR}/muzaiten-runtime")
-add_executable(test_extension_activation_check test_extension_activation_check.cpp)
-set_target_properties(test_extension_activation_check PROPERTIES
-    AUTOMOC OFF AUTOUIC OFF AUTORCC OFF MUZAITEN_QT_FREE TRUE)
-target_include_directories(test_extension_activation_check PRIVATE "${PROJECT_SOURCE_DIR}/src")
-target_link_libraries(test_extension_activation_check PRIVATE muzaiten_native_test testlib::runtime)
-target_compile_features(test_extension_activation_check PRIVATE cxx_std_26)
-target_compile_options(test_extension_activation_check PRIVATE
-    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>)
-muzaiten_require_qt_free(test_extension_activation_check "")
-add_test(NAME test_extension_activation_check COMMAND test_extension_activation_check)
-set_tests_properties(test_extension_activation_check PROPERTIES TIMEOUT 30)
-
-add_executable(test_playback_source_breaker test_playback_source_breaker.cpp)
-set_target_properties(test_playback_source_breaker PROPERTIES
-    AUTOMOC OFF AUTOUIC OFF AUTORCC OFF MUZAITEN_QT_FREE TRUE)
-target_include_directories(test_playback_source_breaker PRIVATE "${PROJECT_SOURCE_DIR}/src")
-target_link_libraries(test_playback_source_breaker PRIVATE muzaiten_native_test testlib::runtime testlib::player testlib::playback)
-target_compile_features(test_playback_source_breaker PRIVATE cxx_std_26)
-target_compile_options(test_playback_source_breaker PRIVATE
-    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>)
-muzaiten_require_qt_free(test_playback_source_breaker "")
-add_test(NAME test_playback_source_breaker COMMAND test_playback_source_breaker)
-set_tests_properties(test_playback_source_breaker PROPERTIES TIMEOUT 60)
-add_test(NAME test_s1_manifest_service_validation COMMAND test_extension_host manifestServicesAndServiceItemsValidation)
-add_test(NAME test_extension_settings_host COMMAND test_extension_host manifestSettingsValidation extensionSettingsPersistenceUpgradeAndRestart)
-add_test(NAME test_stream_gateway_fixture COMMAND "${Python3_EXECUTABLE}" -IB
-    "${CMAKE_CURRENT_SOURCE_DIR}/extension_conformance/stream_gateway_cases.py")
-add_test(NAME test_stream_host_conformance COMMAND test_extension_leases_reporting speculativeCapacityAndPushback)
-set_tests_properties(test_stream_host_conformance PROPERTIES
-    ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1;MUZAITEN_E1B_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_e1b_fixture.py;MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py;MUZAITEN_SECRETS_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_secrets_fixture.py")
-add_test(NAME test_stream_gateway_conformance COMMAND test_host_stream_fetcher
-    rangedJoinAndValidatorMismatchRefused heldContinuationDetectedWhileBufferIsFull)
-set_tests_properties(test_s1_manifest_service_validation PROPERTIES
-    TIMEOUT 30 ENVIRONMENT "MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py")
-set_tests_properties(test_extension_settings_host PROPERTIES
-    TIMEOUT 30 ENVIRONMENT "MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py")
-
-add_executable(test_s1_identity_conversion test_s1_identity_conversion.cpp)
-set_target_properties(test_s1_identity_conversion PROPERTIES
-    AUTOMOC OFF AUTOUIC OFF AUTORCC OFF MUZAITEN_QT_FREE TRUE)
-target_include_directories(test_s1_identity_conversion PRIVATE "${PROJECT_SOURCE_DIR}/src")
-target_link_libraries(test_s1_identity_conversion PRIVATE muzaiten_native_test testlib::runtime testlib::domain testlib::db ${MUZAITEN_SQLITE_TARGET})
-target_compile_features(test_s1_identity_conversion PRIVATE cxx_std_26)
-target_compile_options(test_s1_identity_conversion PRIVATE
-    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>)
-muzaiten_require_qt_free(test_s1_identity_conversion "")
-add_dependencies(test_s1_identity_conversion muzaiten)
-add_test(NAME test_s1_identity_conversion COMMAND test_s1_identity_conversion)
-set_tests_properties(test_s1_identity_conversion PROPERTIES
-    TIMEOUT 120 ENVIRONMENT "MUZAITEN_BINARY=$<TARGET_FILE:muzaiten>")
-
-add_executable(test_extension_leases_reporting test_extension_leases_reporting.cpp)
-set_target_properties(test_extension_leases_reporting PROPERTIES
-    AUTOMOC OFF AUTOUIC OFF AUTORCC OFF MUZAITEN_QT_FREE TRUE)
-target_include_directories(test_extension_leases_reporting PRIVATE "${PROJECT_SOURCE_DIR}/src")
-target_link_libraries(test_extension_leases_reporting PRIVATE muzaiten_native_test testlib::domain testlib::runtime ${MUZAITEN_SQLITE_TARGET})
-target_compile_features(test_extension_leases_reporting PRIVATE cxx_std_26)
-target_compile_options(test_extension_leases_reporting PRIVATE
-    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>)
-muzaiten_require_qt_free(test_extension_leases_reporting "")
-add_test(NAME test_extension_leases_reporting COMMAND test_extension_leases_reporting)
-add_test(NAME test_extension_compatibility COMMAND "${Python3_EXECUTABLE}" -IB
-    "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_compatibility.py" "${CMAKE_BINARY_DIR}")
-set_tests_properties(test_extension_compatibility PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 60)
-if(NOT MUZAITEN_RELEASE_FIXTURES)
-    set(release_test_policy --shipping)
-endif()
-add_test(NAME test_extension_releases_cli COMMAND "${Python3_EXECUTABLE}" -IB
-    "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_releases.py" "${CMAKE_BINARY_DIR}" ${release_test_policy})
-set_tests_properties(test_extension_releases_cli PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 90)
-if(MUZAITEN_RELEASE_FIXTURES)
-    add_test(NAME test_extension_auto_updates COMMAND "${Python3_EXECUTABLE}" -IB
-        "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_releases.py" "${CMAKE_BINARY_DIR}" --automatic)
-    set_tests_properties(test_extension_auto_updates PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 90)
-    add_test(NAME test_extension_release_channels COMMAND "${Python3_EXECUTABLE}" -IB
-        "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_releases.py" "${CMAKE_BINARY_DIR}" --channels)
-    set_tests_properties(test_extension_release_channels PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 90)
-endif()
-configure_file(check_auto_update_policy.py "${CMAKE_BINARY_DIR}/check_auto_update_policy.py" COPYONLY)
-add_test(NAME test_extension_auto_update_policy COMMAND "${Python3_EXECUTABLE}" -IB
-    "${CMAKE_BINARY_DIR}/check_auto_update_policy.py" "${CMAKE_BINARY_DIR}")
-set_tests_properties(test_extension_auto_update_policy PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 60)
-add_test(NAME test_extension_update_cli COMMAND "${Python3_EXECUTABLE}" -IB
-    "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_update.py" "${CMAKE_BINARY_DIR}")
-set_tests_properties(test_extension_update_cli PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 60)
-# Window ownership requires a display driver with a desktop lease.
-set(umber_display xvfb-run -a -s "-screen 0 1440x900x24 -nolisten tcp -extension GLX")
-add_test(NAME test_startup_probe COMMAND ${umber_display} "${Python3_EXECUTABLE}" -IB
-    ${CMAKE_CURRENT_SOURCE_DIR}/check_startup_probe.py ${CMAKE_BINARY_DIR})
-set_tests_properties(test_startup_probe PROPERTIES TIMEOUT 120)
-foreach(mode IN ITEMS boot-only boot-mid boot-paused-zero quit-during-retirement exclusive)
-    add_test(NAME test_extension_switch_${mode} COMMAND "${Python3_EXECUTABLE}" -IB
-        "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_switch_stall.py" "${CMAKE_BINARY_DIR}" "--${mode}")
-endforeach()
-foreach(mode IN ITEMS boundary local stop skip seek queue commit lease chain claimed)
-    add_test(NAME test_extension_service_gapless_${mode} COMMAND "${Python3_EXECUTABLE}" -IB
-        "${CMAKE_CURRENT_SOURCE_DIR}/check_service_gapless.py" "${CMAKE_BINARY_DIR}" ${mode})
-endforeach()
-add_test(NAME test_extension_switch_stall COMMAND "${Python3_EXECUTABLE}" -IB
-    "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_switch_stall.py" "${CMAKE_BINARY_DIR}")
-set_tests_properties(test_extension_switch_stall PROPERTIES TIMEOUT 30)
-add_test(NAME test_extension_service_seek COMMAND "${Python3_EXECUTABLE}" -IB
-    "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_service_seek.py" "${CMAKE_BINARY_DIR}")
-set_tests_properties(test_extension_service_seek PROPERTIES TIMEOUT 180)
-add_test(NAME test_playback_timing COMMAND "${Python3_EXECUTABLE}" -IB
-    "${CMAKE_CURRENT_SOURCE_DIR}/check_playback_timing.py" $<TARGET_FILE:test_extension_leases_reporting> $<TARGET_FILE:test_gstreamer_playback>)
-set_tests_properties(test_extension_leases_reporting PROPERTIES
-    TIMEOUT 90 ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1;MUZAITEN_E1B_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_e1b_fixture.py;MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py;MUZAITEN_SECRETS_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_secrets_fixture.py")
-add_test(NAME test_s0_cold_start_secrets_flush COMMAND test_extension_leases_reporting coldStartScopedWaitsForSecrets)
-set_tests_properties(test_s0_cold_start_secrets_flush PROPERTIES
-    TIMEOUT 30 ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1;MUZAITEN_E1B_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_e1b_fixture.py;MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py;MUZAITEN_SECRETS_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_secrets_fixture.py")
-add_test(NAME test_s0_queued_scoped_deadlines COMMAND test_extension_leases_reporting coldStartQueuedRequestsKeepDeadlines)
-set_tests_properties(test_s0_queued_scoped_deadlines PROPERTIES
-    TIMEOUT 30 ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1;MUZAITEN_E1B_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_e1b_fixture.py;MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py;MUZAITEN_SECRETS_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_secrets_fixture.py")
-add_test(NAME test_s6_prospective_gapless_start COMMAND test_extension_leases_reporting prospectiveGaplessStartWireMarkerAndSettlement)
-set_tests_properties(test_s6_prospective_gapless_start PROPERTIES
-    TIMEOUT 30 ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1;MUZAITEN_E1B_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_e1b_fixture.py;MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py;MUZAITEN_SECRETS_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_secrets_fixture.py")
-
-add_executable(test_extension_playlists_radio test_extension_playlists_radio.cpp)
-set_target_properties(test_extension_playlists_radio PROPERTIES
-    AUTOMOC OFF AUTOUIC OFF AUTORCC OFF MUZAITEN_QT_FREE TRUE)
-target_include_directories(test_extension_playlists_radio PRIVATE "${PROJECT_SOURCE_DIR}/src")
-target_link_libraries(test_extension_playlists_radio PRIVATE muzaiten_native_test testlib::runtime)
-target_compile_features(test_extension_playlists_radio PRIVATE cxx_std_26)
-target_compile_options(test_extension_playlists_radio PRIVATE
-    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>)
-muzaiten_require_qt_free(test_extension_playlists_radio "")
-add_test(NAME test_extension_playlists_radio COMMAND test_extension_playlists_radio)
-set_tests_properties(test_extension_playlists_radio PROPERTIES
-    TIMEOUT 60 ENVIRONMENT "MUZAITEN_PLAYLISTS_RADIO_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_playlists_radio_fixture.py")
-
-add_executable(test_extension_sign_in test_extension_sign_in.cpp)
-set_target_properties(test_extension_sign_in PROPERTIES
-    AUTOMOC OFF AUTOUIC OFF AUTORCC OFF MUZAITEN_QT_FREE TRUE)
-target_include_directories(test_extension_sign_in PRIVATE "${PROJECT_SOURCE_DIR}/src")
-target_link_libraries(test_extension_sign_in PRIVATE muzaiten_native_test testlib::runtime)
-target_compile_features(test_extension_sign_in PRIVATE cxx_std_26)
-target_compile_options(test_extension_sign_in PRIVATE
-    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>)
-muzaiten_require_qt_free(test_extension_sign_in "")
-add_test(NAME test_extension_sign_in COMMAND test_extension_sign_in)
-set_tests_properties(test_extension_sign_in PROPERTIES
-    ENVIRONMENT "MUZAITEN_AUTH_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_auth_fixture.py")
-
-# Qt-free native C++26 test runner library and target helper.
+# Qt-free native C++26 test runner library, shared test PCH anchor, and target helpers.
 add_library(muzaiten_native_test STATIC
     native_test/NativeTestMain.cpp
     native_test/NativeTestSupport.cpp
@@ -229,9 +17,83 @@ target_include_directories(muzaiten_native_test PUBLIC
 target_link_libraries(muzaiten_native_test PUBLIC testlib::native)
 target_compile_features(muzaiten_native_test PUBLIC cxx_std_26)
 target_compile_options(muzaiten_native_test PRIVATE
-    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-pthread -Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    ${MUZAITEN_TEST_CXX_OPT_FLAGS}
 )
 muzaiten_require_qt_free(muzaiten_native_test "")
+
+set(MUZAITEN_TEST_PCH_HEADERS
+    <algorithm>
+    <atomic>
+    <chrono>
+    <cmath>
+    <cstdint>
+    <cstring>
+    <deque>
+    <expected>
+    <filesystem>
+    <format>
+    <functional>
+    <map>
+    <memory>
+    <mutex>
+    <optional>
+    <queue>
+    <ranges>
+    <set>
+    <sstream>
+    <string>
+    <string_view>
+    <thread>
+    <tuple>
+    <unordered_map>
+    <unordered_set>
+    <utility>
+    <variant>
+    <vector>
+    <NativeTest.h>
+    <NativeTestSupport.h>
+    <native/Utf8.h>
+    <native/Json.h>
+    <native/EventLoop.h>
+    <native/SqliteDb.h>
+    <native/Signal.h>
+    <native/Fs.h>
+    <core/Track.h>
+)
+if(MUZAITEN_PCH)
+    set(MUZAITEN_TEST_PCH_ANCHOR "${PROJECT_BINARY_DIR}/generated/MuzaitenTestPchAnchor.cpp")
+    if(NOT EXISTS "${MUZAITEN_TEST_PCH_ANCHOR}")
+        file(WRITE "${MUZAITEN_TEST_PCH_ANCHOR}" "// Anchor TU for shared C++26 test precompiled header.\n")
+    endif()
+    # Executables compile with -fPIE, so the shared test PCH anchor uses -fPIE
+    # instead of the default -fPIC applied to library targets.
+    add_library(muzaiten_test_pch OBJECT "${MUZAITEN_TEST_PCH_ANCHOR}")
+    set_target_properties(muzaiten_test_pch PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF
+        POSITION_INDEPENDENT_CODE OFF
+        MUZAITEN_QT_FREE TRUE
+    )
+    target_include_directories(muzaiten_test_pch PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/native_test"
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${PROJECT_SOURCE_DIR}/src"
+    )
+    target_compile_features(muzaiten_test_pch PUBLIC cxx_std_26)
+    target_compile_options(muzaiten_test_pch PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-fPIE -pthread -Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+        ${MUZAITEN_TEST_CXX_OPT_FLAGS}
+    )
+    target_precompile_headers(muzaiten_test_pch PRIVATE ${MUZAITEN_TEST_PCH_HEADERS})
+endif()
+
+function(muzaiten_enable_test_pch target)
+    if(MUZAITEN_PCH AND TARGET muzaiten_test_pch)
+        target_precompile_headers(${target} REUSE_FROM muzaiten_test_pch)
+    endif()
+endfunction()
 
 function(muzaiten_add_native_test)
     cmake_parse_arguments(NT "NO_CTEST" "TARGET;TIMEOUT"
@@ -257,11 +119,15 @@ function(muzaiten_add_native_test)
     target_link_libraries(${NT_TARGET} PRIVATE muzaiten_native_test ${NT_LIBS})
     target_compile_features(${NT_TARGET} PRIVATE cxx_std_26)
     target_compile_options(${NT_TARGET} PRIVATE
-        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-pthread -Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+        ${MUZAITEN_TEST_CXX_OPT_FLAGS}
         ${NT_COMPILE_OPTIONS}
     )
     if(NT_COMPILE_DEFINITIONS)
         target_compile_definitions(${NT_TARGET} PRIVATE ${NT_COMPILE_DEFINITIONS})
+    endif()
+    if(NOT NT_COMPILE_OPTIONS AND NOT NT_COMPILE_DEFINITIONS)
+        muzaiten_enable_test_pch(${NT_TARGET})
     endif()
     if(NT_DEPENDS)
         add_dependencies(${NT_TARGET} ${NT_DEPENDS})
@@ -310,17 +176,261 @@ function(muzaiten_add_native_helper)
     endif()
     target_compile_features(${NH_TARGET} PRIVATE cxx_std_26)
     target_compile_options(${NH_TARGET} PRIVATE
-        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-pthread -Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+        ${MUZAITEN_TEST_CXX_OPT_FLAGS}
         ${NH_COMPILE_OPTIONS}
     )
     if(NH_COMPILE_DEFINITIONS)
         target_compile_definitions(${NH_TARGET} PRIVATE ${NH_COMPILE_DEFINITIONS})
+    endif()
+    if(NH_LINK_TEST_RUNNER AND NOT NH_COMPILE_OPTIONS AND NOT NH_COMPILE_DEFINITIONS)
+        muzaiten_enable_test_pch(${NH_TARGET})
     endif()
     if(NH_DEPENDS)
         add_dependencies(${NH_TARGET} ${NH_DEPENDS})
     endif()
     muzaiten_require_qt_free(${NH_TARGET} "")
 endfunction()
+
+add_library(startup_comparisons MODULE startup/OccurrenceComparisons.cpp)
+target_link_libraries(startup_comparisons PRIVATE ${CMAKE_DL_LIBS} ${MUZAITEN_SQLITE_TARGET})
+set(boot_check "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/startup/check.py"
+    "${PROJECT_BINARY_DIR}" "$<TARGET_FILE:startup_comparisons>")
+add_test(NAME test_startup_long_queue COMMAND ${boot_check} queue
+    --result "${PROJECT_BINARY_DIR}/startup-long-queue.json")
+add_test(NAME test_startup_idle_helper COMMAND ${boot_check} helper
+    --result "${PROJECT_BINARY_DIR}/startup-idle-helper.json")
+add_test(NAME test_startup_interrupted COMMAND ${boot_check} helper --probe shutdown
+    --result "${PROJECT_BINARY_DIR}/startup-interrupted.json")
+add_test(NAME test_startup_middle_wal COMMAND ${boot_check} helper --probe middle-wal
+    --result "${PROJECT_BINARY_DIR}/startup-middle-wal.json")
+set_tests_properties(test_startup_long_queue test_startup_idle_helper
+    test_startup_interrupted test_startup_middle_wal PROPERTIES TIMEOUT 60)
+
+add_executable(test_runtime_values test_runtime_values.cpp)
+set_target_properties(test_runtime_values PROPERTIES
+    AUTOMOC OFF AUTOUIC OFF AUTORCC OFF MUZAITEN_QT_FREE TRUE)
+target_include_directories(test_runtime_values PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(test_runtime_values PRIVATE muzaiten_native_test testlib::player testlib::playback)
+target_compile_features(test_runtime_values PRIVATE cxx_std_26)
+target_compile_options(test_runtime_values PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-pthread -Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    ${MUZAITEN_TEST_CXX_OPT_FLAGS})
+muzaiten_enable_test_pch(test_runtime_values)
+muzaiten_require_qt_free(test_runtime_values "")
+add_test(NAME test_runtime_values COMMAND test_runtime_values)
+
+add_executable(test_history_writer test_history_writer.cpp)
+set_target_properties(test_history_writer PROPERTIES
+    AUTOMOC OFF AUTOUIC OFF AUTORCC OFF MUZAITEN_QT_FREE TRUE)
+target_include_directories(test_history_writer PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(test_history_writer PRIVATE muzaiten_native_test testlib::scrobble)
+target_compile_features(test_history_writer PRIVATE cxx_std_26)
+target_compile_options(test_history_writer PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-pthread -Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    ${MUZAITEN_TEST_CXX_OPT_FLAGS})
+muzaiten_enable_test_pch(test_history_writer)
+muzaiten_require_qt_free(test_history_writer "")
+add_test(NAME test_history_writer COMMAND test_history_writer)
+
+add_subdirectory(legacy_parity)
+
+foreach(extension_test protocol outbox host)
+    set(extension_target "test_extension_${extension_test}")
+    add_executable(${extension_target} "${extension_target}.cpp")
+    set_target_properties(${extension_target} PROPERTIES
+        AUTOMOC OFF AUTOUIC OFF AUTORCC OFF MUZAITEN_QT_FREE TRUE)
+    target_include_directories(${extension_target} PRIVATE "${PROJECT_SOURCE_DIR}/src")
+    target_link_libraries(${extension_target} PRIVATE muzaiten_native_test testlib::runtime)
+    target_compile_features(${extension_target} PRIVATE cxx_std_26)
+    target_compile_options(${extension_target} PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-pthread -Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+        ${MUZAITEN_TEST_CXX_OPT_FLAGS})
+    muzaiten_enable_test_pch(${extension_target})
+    muzaiten_require_qt_free(${extension_target} "")
+    add_test(NAME ${extension_target} COMMAND ${extension_target})
+    set_tests_properties(${extension_target} PROPERTIES
+        ENVIRONMENT "MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py")
+endforeach()
+add_executable(test_extension_fault_modes test_extension_fault_modes.cpp)
+set_target_properties(test_extension_fault_modes PROPERTIES
+    AUTOMOC OFF AUTOUIC OFF AUTORCC OFF MUZAITEN_QT_FREE TRUE)
+target_include_directories(test_extension_fault_modes PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(test_extension_fault_modes PRIVATE muzaiten_native_test testlib::runtime)
+target_compile_features(test_extension_fault_modes PRIVATE cxx_std_26)
+target_compile_options(test_extension_fault_modes PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-pthread -Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    ${MUZAITEN_TEST_CXX_OPT_FLAGS})
+muzaiten_enable_test_pch(test_extension_fault_modes)
+muzaiten_require_qt_free(test_extension_fault_modes "")
+add_dependencies(test_extension_fault_modes muzaiten muzaiten-runtime)
+add_test(NAME test_extension_fault_modes COMMAND test_extension_fault_modes)
+set_tests_properties(test_extension_fault_modes PROPERTIES
+    TIMEOUT 90
+    ENVIRONMENT "MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py;MUZAITEN_BINARY=$<TARGET_FILE:muzaiten>;MUZAITEN_RUNTIME_BINARY=${PROJECT_BINARY_DIR}/muzaiten-runtime")
+add_executable(test_extension_activation_check test_extension_activation_check.cpp)
+set_target_properties(test_extension_activation_check PROPERTIES
+    AUTOMOC OFF AUTOUIC OFF AUTORCC OFF MUZAITEN_QT_FREE TRUE)
+target_include_directories(test_extension_activation_check PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(test_extension_activation_check PRIVATE muzaiten_native_test testlib::runtime)
+target_compile_features(test_extension_activation_check PRIVATE cxx_std_26)
+target_compile_options(test_extension_activation_check PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-pthread -Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    ${MUZAITEN_TEST_CXX_OPT_FLAGS})
+muzaiten_enable_test_pch(test_extension_activation_check)
+muzaiten_require_qt_free(test_extension_activation_check "")
+add_test(NAME test_extension_activation_check COMMAND test_extension_activation_check)
+set_tests_properties(test_extension_activation_check PROPERTIES TIMEOUT 30)
+
+add_executable(test_playback_source_breaker test_playback_source_breaker.cpp)
+set_target_properties(test_playback_source_breaker PROPERTIES
+    AUTOMOC OFF AUTOUIC OFF AUTORCC OFF MUZAITEN_QT_FREE TRUE)
+target_include_directories(test_playback_source_breaker PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(test_playback_source_breaker PRIVATE muzaiten_native_test testlib::runtime testlib::player testlib::playback)
+target_compile_features(test_playback_source_breaker PRIVATE cxx_std_26)
+target_compile_options(test_playback_source_breaker PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-pthread -Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    ${MUZAITEN_TEST_CXX_OPT_FLAGS})
+muzaiten_enable_test_pch(test_playback_source_breaker)
+muzaiten_require_qt_free(test_playback_source_breaker "")
+add_test(NAME test_playback_source_breaker COMMAND test_playback_source_breaker)
+set_tests_properties(test_playback_source_breaker PROPERTIES TIMEOUT 60)
+add_test(NAME test_s1_manifest_service_validation COMMAND test_extension_host manifestServicesAndServiceItemsValidation)
+add_test(NAME test_extension_settings_host COMMAND test_extension_host manifestSettingsValidation extensionSettingsPersistenceUpgradeAndRestart)
+add_test(NAME test_stream_gateway_fixture COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/extension_conformance/stream_gateway_cases.py")
+add_test(NAME test_stream_host_conformance COMMAND test_extension_leases_reporting speculativeCapacityAndPushback)
+set_tests_properties(test_stream_host_conformance PROPERTIES
+    ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1;MUZAITEN_E1B_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_e1b_fixture.py;MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py;MUZAITEN_SECRETS_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_secrets_fixture.py")
+add_test(NAME test_stream_gateway_conformance COMMAND test_host_stream_fetcher
+    rangedJoinAndValidatorMismatchRefused heldContinuationDetectedWhileBufferIsFull)
+set_tests_properties(test_s1_manifest_service_validation PROPERTIES
+    TIMEOUT 30 ENVIRONMENT "MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py")
+set_tests_properties(test_extension_settings_host PROPERTIES
+    TIMEOUT 30 ENVIRONMENT "MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py")
+
+add_executable(test_s1_identity_conversion test_s1_identity_conversion.cpp)
+set_target_properties(test_s1_identity_conversion PROPERTIES
+    AUTOMOC OFF AUTOUIC OFF AUTORCC OFF MUZAITEN_QT_FREE TRUE)
+target_include_directories(test_s1_identity_conversion PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(test_s1_identity_conversion PRIVATE muzaiten_native_test testlib::runtime testlib::domain testlib::db ${MUZAITEN_SQLITE_TARGET})
+target_compile_features(test_s1_identity_conversion PRIVATE cxx_std_26)
+target_compile_options(test_s1_identity_conversion PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-pthread -Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    ${MUZAITEN_TEST_CXX_OPT_FLAGS})
+muzaiten_enable_test_pch(test_s1_identity_conversion)
+muzaiten_require_qt_free(test_s1_identity_conversion "")
+add_dependencies(test_s1_identity_conversion muzaiten)
+add_test(NAME test_s1_identity_conversion COMMAND test_s1_identity_conversion)
+set_tests_properties(test_s1_identity_conversion PROPERTIES
+    TIMEOUT 120 ENVIRONMENT "MUZAITEN_BINARY=$<TARGET_FILE:muzaiten>")
+
+add_executable(test_extension_leases_reporting
+    test_extension_leases_reporting.cpp
+    test_extension_leases_reporting_part2.cpp
+    test_extension_leases_reporting_part3.cpp
+)
+set_target_properties(test_extension_leases_reporting PROPERTIES
+    AUTOMOC OFF AUTOUIC OFF AUTORCC OFF MUZAITEN_QT_FREE TRUE)
+target_include_directories(test_extension_leases_reporting PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(test_extension_leases_reporting PRIVATE muzaiten_native_test testlib::domain testlib::runtime ${MUZAITEN_SQLITE_TARGET})
+target_compile_features(test_extension_leases_reporting PRIVATE cxx_std_26)
+target_compile_options(test_extension_leases_reporting PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-pthread -Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    ${MUZAITEN_TEST_CXX_OPT_FLAGS})
+muzaiten_enable_test_pch(test_extension_leases_reporting)
+muzaiten_require_qt_free(test_extension_leases_reporting "")
+add_test(NAME test_extension_leases_reporting COMMAND test_extension_leases_reporting)
+add_test(NAME test_extension_compatibility COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_compatibility.py" "${CMAKE_BINARY_DIR}")
+set_tests_properties(test_extension_compatibility PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 60)
+if(NOT MUZAITEN_RELEASE_FIXTURES)
+    set(release_test_policy --shipping)
+endif()
+add_test(NAME test_extension_releases_cli COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_releases.py" "${CMAKE_BINARY_DIR}" ${release_test_policy})
+set_tests_properties(test_extension_releases_cli PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 90)
+if(MUZAITEN_RELEASE_FIXTURES)
+    add_test(NAME test_extension_auto_updates COMMAND "${Python3_EXECUTABLE}" -IB
+        "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_releases.py" "${CMAKE_BINARY_DIR}" --automatic)
+    set_tests_properties(test_extension_auto_updates PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 90)
+    add_test(NAME test_extension_release_channels COMMAND "${Python3_EXECUTABLE}" -IB
+        "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_releases.py" "${CMAKE_BINARY_DIR}" --channels)
+    set_tests_properties(test_extension_release_channels PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 90)
+endif()
+configure_file(check_auto_update_policy.py "${CMAKE_BINARY_DIR}/check_auto_update_policy.py" COPYONLY)
+add_test(NAME test_extension_auto_update_policy COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_BINARY_DIR}/check_auto_update_policy.py" "${CMAKE_BINARY_DIR}")
+set_tests_properties(test_extension_auto_update_policy PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 60)
+add_test(NAME test_extension_update_cli COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_update.py" "${CMAKE_BINARY_DIR}")
+set_tests_properties(test_extension_update_cli PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 60)
+# Window ownership requires a display driver with a desktop lease.
+set(umber_display xvfb-run -a -s "-screen 0 1440x900x24 -nolisten tcp -extension GLX")
+add_test(NAME test_startup_probe COMMAND ${umber_display} "${Python3_EXECUTABLE}" -IB
+    ${CMAKE_CURRENT_SOURCE_DIR}/check_startup_probe.py ${CMAKE_BINARY_DIR})
+set_tests_properties(test_startup_probe PROPERTIES TIMEOUT 120)
+foreach(mode IN ITEMS boot-only boot-mid boot-paused-zero quit-during-retirement exclusive)
+    add_test(NAME test_extension_switch_${mode} COMMAND "${Python3_EXECUTABLE}" -IB
+        "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_switch_stall.py" "${CMAKE_BINARY_DIR}" "--${mode}")
+endforeach()
+add_test(NAME test_extension_service_gapless_core COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_service_gapless.py" "${CMAKE_BINARY_DIR}"
+    boundary local stop skip seek)
+set_tests_properties(test_extension_service_gapless_core PROPERTIES TIMEOUT 120)
+add_test(NAME test_extension_service_gapless_leases COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_service_gapless.py" "${CMAKE_BINARY_DIR}"
+    queue commit lease chain claimed)
+set_tests_properties(test_extension_service_gapless_leases PROPERTIES TIMEOUT 150)
+add_test(NAME test_extension_switch_stall COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_switch_stall.py" "${CMAKE_BINARY_DIR}")
+set_tests_properties(test_extension_switch_stall PROPERTIES TIMEOUT 30)
+add_test(NAME test_extension_service_seek COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_service_seek.py" "${CMAKE_BINARY_DIR}")
+set_tests_properties(test_extension_service_seek PROPERTIES TIMEOUT 180)
+add_test(NAME test_playback_timing COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_playback_timing.py" $<TARGET_FILE:test_extension_leases_reporting> $<TARGET_FILE:test_gstreamer_playback>)
+set_tests_properties(test_extension_leases_reporting PROPERTIES
+    TIMEOUT 90 ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1;MUZAITEN_E1B_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_e1b_fixture.py;MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py;MUZAITEN_SECRETS_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_secrets_fixture.py")
+add_test(NAME test_s0_cold_start_secrets_flush COMMAND test_extension_leases_reporting coldStartScopedWaitsForSecrets)
+set_tests_properties(test_s0_cold_start_secrets_flush PROPERTIES
+    TIMEOUT 30 ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1;MUZAITEN_E1B_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_e1b_fixture.py;MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py;MUZAITEN_SECRETS_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_secrets_fixture.py")
+add_test(NAME test_s0_queued_scoped_deadlines COMMAND test_extension_leases_reporting coldStartQueuedRequestsKeepDeadlines)
+set_tests_properties(test_s0_queued_scoped_deadlines PROPERTIES
+    TIMEOUT 30 ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1;MUZAITEN_E1B_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_e1b_fixture.py;MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py;MUZAITEN_SECRETS_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_secrets_fixture.py")
+add_test(NAME test_s6_prospective_gapless_start COMMAND test_extension_leases_reporting prospectiveGaplessStartWireMarkerAndSettlement)
+set_tests_properties(test_s6_prospective_gapless_start PROPERTIES
+    TIMEOUT 30 ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1;MUZAITEN_E1B_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_e1b_fixture.py;MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py;MUZAITEN_SECRETS_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_secrets_fixture.py")
+
+add_executable(test_extension_playlists_radio test_extension_playlists_radio.cpp)
+set_target_properties(test_extension_playlists_radio PROPERTIES
+    AUTOMOC OFF AUTOUIC OFF AUTORCC OFF MUZAITEN_QT_FREE TRUE)
+target_include_directories(test_extension_playlists_radio PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(test_extension_playlists_radio PRIVATE muzaiten_native_test testlib::runtime)
+target_compile_features(test_extension_playlists_radio PRIVATE cxx_std_26)
+target_compile_options(test_extension_playlists_radio PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-pthread -Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    ${MUZAITEN_TEST_CXX_OPT_FLAGS})
+muzaiten_enable_test_pch(test_extension_playlists_radio)
+muzaiten_require_qt_free(test_extension_playlists_radio "")
+add_test(NAME test_extension_playlists_radio COMMAND test_extension_playlists_radio)
+set_tests_properties(test_extension_playlists_radio PROPERTIES
+    TIMEOUT 60 ENVIRONMENT "MUZAITEN_PLAYLISTS_RADIO_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_playlists_radio_fixture.py")
+
+add_executable(test_extension_sign_in test_extension_sign_in.cpp)
+set_target_properties(test_extension_sign_in PROPERTIES
+    AUTOMOC OFF AUTOUIC OFF AUTORCC OFF MUZAITEN_QT_FREE TRUE)
+target_include_directories(test_extension_sign_in PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(test_extension_sign_in PRIVATE muzaiten_native_test testlib::runtime)
+target_compile_features(test_extension_sign_in PRIVATE cxx_std_26)
+target_compile_options(test_extension_sign_in PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-pthread -Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    ${MUZAITEN_TEST_CXX_OPT_FLAGS})
+muzaiten_enable_test_pch(test_extension_sign_in)
+muzaiten_require_qt_free(test_extension_sign_in "")
+add_test(NAME test_extension_sign_in COMMAND test_extension_sign_in)
+set_tests_properties(test_extension_sign_in PROPERTIES
+    ENVIRONMENT "MUZAITEN_AUTH_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_auth_fixture.py")
 
 muzaiten_add_native_test(
     TARGET test_native_test_runner
@@ -421,7 +531,8 @@ target_include_directories(test_artwork_store PRIVATE ../src)
 target_link_libraries(test_artwork_store PRIVATE muzaiten_artwork_engine ${MUZAITEN_SQLITE_TARGET} PkgConfig::TAGLIB JPEG::JPEG PNG::PNG pthread)
 target_compile_features(test_artwork_store PRIVATE cxx_std_26)
 target_compile_options(test_artwork_store PRIVATE
-    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-pthread -Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    ${MUZAITEN_TEST_CXX_OPT_FLAGS}
 )
 muzaiten_require_qt_free(test_artwork_store "")
 add_test(NAME test_artwork_store COMMAND test_artwork_store)
@@ -1047,7 +1158,11 @@ muzaiten_add_native_test(
 
 muzaiten_add_native_test(
     TARGET test_runtime_ipc_v2
-    SOURCES test_runtime_ipc_v2.cpp
+    SOURCES
+        test_runtime_ipc_v2.cpp
+        test_runtime_ipc_v2_part2.cpp
+        test_runtime_ipc_v2_part3.cpp
+        test_runtime_ipc_v2_part4.cpp
     LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
     DEPENDS muzaiten-runtime muzaiten-artwork-signer
     TIMEOUT 150
@@ -1155,7 +1270,8 @@ set_target_properties(test_lastfm_build_credentials PROPERTIES AUTOMOC OFF AUTOU
 target_link_libraries(test_lastfm_build_credentials PRIVATE testlib::lastfm_credentials)
 target_compile_features(test_lastfm_build_credentials PRIVATE cxx_std_26)
 target_compile_options(test_lastfm_build_credentials PRIVATE
-    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-pthread -Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    ${MUZAITEN_TEST_CXX_OPT_FLAGS}
 )
 add_test(NAME test_lastfm_build_credentials COMMAND test_lastfm_build_credentials)
 
@@ -1200,7 +1316,8 @@ if(PNG_FOUND)
 endif()
 target_compile_features(test_artwork_signatures PRIVATE cxx_std_26)
 target_compile_options(test_artwork_signatures PRIVATE
-    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-pthread -Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    ${MUZAITEN_TEST_CXX_OPT_FLAGS}
 )
 add_test(NAME test_artwork_signatures COMMAND test_artwork_signatures)
 
@@ -1215,7 +1332,8 @@ target_include_directories(test_artwork_signer PRIVATE ../src)
 target_link_libraries(test_artwork_signer PRIVATE muzaiten_artwork_engine PkgConfig::SODIUM pthread)
 target_compile_features(test_artwork_signer PRIVATE cxx_std_26)
 target_compile_options(test_artwork_signer PRIVATE
-    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-pthread -Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    ${MUZAITEN_TEST_CXX_OPT_FLAGS}
 )
 muzaiten_require_qt_free(test_artwork_signer "")
 add_test(NAME test_artwork_signer COMMAND test_artwork_signer)
@@ -1230,7 +1348,8 @@ target_include_directories(test_helper_paths PRIVATE ../src)
 target_link_libraries(test_helper_paths PRIVATE muzaiten_helper_paths muzaiten_artwork_engine pthread)
 target_compile_features(test_helper_paths PRIVATE cxx_std_26)
 target_compile_options(test_helper_paths PRIVATE
-    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-pthread -Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    ${MUZAITEN_TEST_CXX_OPT_FLAGS}
 )
 muzaiten_require_qt_free(test_helper_paths "")
 add_test(NAME test_helper_paths COMMAND test_helper_paths)
@@ -1254,8 +1373,10 @@ target_include_directories(test_native_foundation PRIVATE ../src)
 target_link_libraries(test_native_foundation PRIVATE muzaiten_native pthread)
 target_compile_features(test_native_foundation PRIVATE cxx_std_26)
 target_compile_options(test_native_foundation PRIVATE
-    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-pthread -Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    ${MUZAITEN_TEST_CXX_OPT_FLAGS}
 )
+muzaiten_enable_test_pch(test_native_foundation)
 muzaiten_require_qt_free(test_native_foundation "")
 add_test(NAME test_native_foundation COMMAND test_native_foundation)
 set_tests_properties(test_native_foundation PROPERTIES TIMEOUT 60)
@@ -1309,10 +1430,9 @@ set(_muzaiten_ld_preload_tests
     test_extension_switch_exclusive
     test_extension_switch_quit-during-retirement
     test_extension_switch_stall
+    test_extension_service_gapless_core
+    test_extension_service_gapless_leases
 )
-foreach(_mode IN ITEMS boundary local stop skip seek queue commit lease chain claimed)
-    list(APPEND _muzaiten_ld_preload_tests "test_extension_service_gapless_${_mode}")
-endforeach()
 set_property(TEST ${_muzaiten_ld_preload_tests} APPEND PROPERTY LABELS no-sanitizer)
 
 # 2. /proc/self/io wchar==0 accounting: libsanitizer's IsAccessibleMemoryRange

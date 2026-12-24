@@ -1,10 +1,11 @@
 # Legacy library parity
 
-`make build` builds the fixture adapter. `ctest --test-dir build -R '^test_legacy_parity$' -V`
-runs the comparison. It needs Python 3, `unshare` with user and network namespace
-support, `dbus-run-session`, and writable `/dev/shm`. Each invocation creates
-one temporary profile with its own bus, network namespace and empty helper
-search path. Playback uses `RuntimeTest::InertPlayback`.
+`make build BUILD_TESTING=ON` builds the `legacy_parity_fixture` adapter. Run
+`tools/test-session build python3 -I tests/legacy_parity/check.py tests/legacy_parity/expected.json build/tests/legacy_parity/legacy_parity_fixture`
+to execute the parity comparison manually. It needs Python 3, `unshare` with
+user and network namespace support, `dbus-run-session`, and writable `/dev/shm`.
+Each invocation creates one temporary profile with its own bus, network
+namespace and empty helper search path. Playback uses `RuntimeTest::InertPlayback`.
 
 `check.py` generates three deterministic PCM WAV files with ID3 tags. The two
 copies of `Chorus` have identical bytes and the same MusicBrainz recording ID.

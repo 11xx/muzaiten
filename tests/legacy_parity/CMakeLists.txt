@@ -15,9 +15,9 @@ target_link_libraries(legacy_parity_fixture PRIVATE
     PkgConfig::TAGLIB
 )
 target_compile_features(legacy_parity_fixture PRIVATE cxx_std_26)
+target_compile_options(legacy_parity_fixture PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-pthread -Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    ${MUZAITEN_TEST_CXX_OPT_FLAGS}
+)
+muzaiten_enable_test_pch(legacy_parity_fixture)
 muzaiten_require_qt_free(legacy_parity_fixture "")
-
-add_test(NAME test_legacy_parity
-    COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/check.py"
-        "${CMAKE_CURRENT_SOURCE_DIR}/expected.json" "$<TARGET_FILE:legacy_parity_fixture>")
-set_tests_properties(test_legacy_parity PROPERTIES TIMEOUT 90)

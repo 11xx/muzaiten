@@ -1,6 +1,7 @@
 """Check the rendered boundary between two queue occurrences on a private desktop."""
 
 from array import array
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import json
@@ -233,14 +234,21 @@ def check_boundary(mode, env, root, state, tracks):
     print(f"Service boundary gap {gap} ns, {16 * 48000} stereo frames")
 
 
-def main():
-    mode = sys.argv[2] if len(sys.argv) > 2 else "boundary"
-    with TemporaryDirectory() as temporary, ThreadingHTTPServer(("127.0.0.1", 0), Gateway) as server:
+def build_boundary_sink(root):
+    library = root / "boundary_sink.so"
+    flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "gstreamer-base-1.0"], text=True).split()
+    subprocess.run(["cc", "-shared", "-fPIC", str(Path(__file__).parent / "fixtures/boundary_sink.c"),
+                    "-o", str(library), *flags, "-ldl"], check=True)
+    return library
+
+
+def run_mode(mode, library, wav_cache):
+    with TemporaryDirectory(prefix=f"gapless-{mode}-") as temporary, ThreadingHTTPServer(("127.0.0.1", 0), Gateway) as server:
         root = Path(temporary)
-        tracks = {"boundary-first": wav(12, 1100), "boundary-second": wav(4, 2200)}
+        tracks = {"boundary-first": wav_cache[(12, 1100)], "boundary-second": wav_cache[(4, 2200)]}
         if mode == "chain":
-            tracks["boundary-second"] = wav(12, 2200)
-            tracks["boundary-third"] = wav(4, 3300)
+            tracks["boundary-second"] = wav_cache[(12, 2200)]
+            tracks["boundary-third"] = wav_cache[(4, 3300)]
         server.tracks = tracks
         threading.Thread(target=server.serve_forever, daemon=True).start()
         helper = root / "helper.py"
@@ -252,13 +260,12 @@ def main():
             capabilities=["media.resolve", "playback.report", "connections", "lease"],
             streaming_capacity=dict(peak_live_leases=3, concurrent_reads=2,
                                     min_speculative_resolve_interval_ms=0, max_prefetch_depth=1))))
+        run_dir = root / "run"
+        run_dir.mkdir(mode=0o700)
         env = dict(os.environ, MUZAITEN_STATE_ROOT=str(root / "profile"),
+                   XDG_RUNTIME_DIR=str(run_dir),
                    MUZAITEN_EXTENSIONS_PATH=str(root), MUZAITEN_AUDIO_SINK="fakesink",
                    MUZAITEN_PLAYBACK_TIMING="1", MUZAITEN_REFUSE_SECOND_INSTANCE="1")
-        library = root / "boundary_sink.so"
-        flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "gstreamer-base-1.0"], text=True).split()
-        subprocess.run(["cc", "-shared", "-fPIC", str(Path(__file__).parent / "fixtures/boundary_sink.c"),
-                        "-o", str(library), *flags, "-ldl"], check=True)
         trace = root / "desktop.log"
         try:
             observer = dict(env, LD_PRELOAD=str(library), BOUNDARY_CAPTURE=str(root))
@@ -282,10 +289,40 @@ def main():
                         check_boundary(mode, env, root, state, tracks)
                 ctl(env, "runtime", "stop", "--wait")
         except Exception:
-            print(trace.read_text()[-9000:] if trace.exists() else "Desktop trace unavailable", file=sys.stderr)
+            print(f"[{mode}] " + (trace.read_text()[-9000:] if trace.exists() else "Desktop trace unavailable"),
+                  file=sys.stderr)
             raise
         finally:
             server.shutdown()
+
+
+def main():
+    modes = sys.argv[2:] if len(sys.argv) > 2 else ["boundary"]
+    wav_cache = {
+        (12, 1100): wav(12, 1100),
+        (4, 2200): wav(4, 2200),
+    }
+    if "chain" in modes:
+        wav_cache[(12, 2200)] = wav(12, 2200)
+        wav_cache[(4, 3300)] = wav(4, 3300)
+    with TemporaryDirectory(prefix="gapless-shared-") as shared:
+        library = build_boundary_sink(Path(shared))
+        if len(modes) == 1:
+            run_mode(modes[0], library, wav_cache)
+            return
+        with ThreadPoolExecutor(max_workers=len(modes)) as pool:
+            futures = {pool.submit(run_mode, mode, library, wav_cache): mode for mode in modes}
+            errors = []
+            for future in as_completed(futures):
+                mode = futures[future]
+                try:
+                    future.result()
+                except Exception as exc:
+                    errors.append((mode, exc))
+            if errors:
+                for mode, exc in errors:
+                    print(f"gapless mode {mode} failed: {exc!r}", file=sys.stderr)
+                raise errors[0][1]
 
 
 if __name__ == "__main__":

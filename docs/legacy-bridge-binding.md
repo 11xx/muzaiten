@@ -1,10 +1,12 @@
 # Synthetic legacy bridge binding
 
-`test_legacy_bridge` converts a generated legacy profile into one private MDM
-draft-4 root Music Library Bundle and opens a new isolated Core and History
-generation from that file. The bridge target is part of the test build. Its input
-contract covers synthetic stores and its output has no public compatibility
-lifetime.
+`tests/bridge/check_bridge.py` (driven by `test_legacy_bridge_caller`) converts
+a generated legacy profile into one private MDM draft-4 root Music Library
+Bundle and opens a new isolated Core and History generation from that file;
+release publication gates exercise the live CLI migration and cutover flow via
+`test_legacy_source` and `test_legacy_migration_e2e`. The bridge target is part
+of the test build. Its input contract covers synthetic stores and its output has
+no public compatibility lifetime.
 
 ## Capture and identity
 

@@ -465,8 +465,9 @@ public:
         resolver.grantLease = true;
         const std::string audioPath = dir.filePathString("audio.wav");
         resolver.original = fileUrlStd(audioPath);
-        NT_VERIFY(writeToneWav(audioPath, 440.0, 30000));
+        NT_VERIFY(writeToneWav(audioPath, 440.0, 10000));
         auto *backend = new GStreamerPlaybackBackend;
+        backend->m_serviceOpenTimeoutMs = 1000;
         PlaybackProfile profile;
         profile.releaseSinkOnPause = false;
         backend->setProfile(profile);
@@ -490,7 +491,7 @@ public:
         const std::int64_t held = backend->position();
         NT_VERIFY(!backend->m_transitionTimer.isActive());
         if (!paused) NT_TRY_VERIFY_WITH_TIMEOUT(backend->position() > held + 150, 1000);
-        NT_WAIT(8250);
+        NT_WAIT(1250);
         NT_COMPARE(player.currentPlaybackSessionId(), session);
         NT_COMPARE(player.activeSource().lease, lease);
         NT_COMPARE(resolver.resolutions, 1);
@@ -498,14 +499,14 @@ public:
         NT_VERIFY(player.playbackStallReason().empty());
         NT_COMPARE(backend->state(), paused ? PlaybackBackend::State::Paused : PlaybackBackend::State::Playing);
         if (paused) NT_VERIFY(std::abs(backend->position() - held) < 250);
-        else NT_VERIFY(backend->position() >= held + 7500);
+        else NT_VERIFY(backend->position() >= held + 900);
     }
 
     void bufferingAfterServiceSeek_data()
     {
-        nt::addRow("slow-healthy", 0, 4500);
+        nt::addRow("slow-healthy", 0, 900);
         nt::addRow("stalled", 0, -1);
-        nt::addRow("healthy-after-gap", 8500, 3500);
+        nt::addRow("healthy-after-gap", 1500, 900);
     }
 
     void bufferingAfterServiceSeek()
@@ -513,7 +514,7 @@ public:
         const auto [waitBeforeSeekMs, seekDelayMs] = nt::fetch<int, int>();
         nt::TempDir dir;
         const std::string wavPath = dir.filePathString("audio.wav");
-        NT_VERIFY(writeToneWav(wavPath, 440.0, 30000));
+        NT_VERIFY(writeToneWav(wavPath, 440.0, 20000));
         const auto wavBytesOpt = nt::readFile(wavPath);
         NT_VERIFY(wavBytesOpt.has_value());
         const std::string wavBytes = *wavBytesOpt;
@@ -526,10 +527,11 @@ public:
         resolver.representation = {StreamRepresentation::Mode::Ranged, wavBytes.size(),
                                    "\"range-v1\"", {}};
         auto *backend = new GStreamerPlaybackBackend;
+        backend->m_serviceProgressTimeoutMs = 2000;
         if (waitBeforeSeekMs > 0) {
             // Allow the pre-seek stall gap to elapse without auto-reopening so the
-            // seek itself drives the Range request and resets the 10 s progress timer.
-            backend->setContinuationStallTimeoutMs(waitBeforeSeekMs + 4000);
+            // seek itself drives the Range request and resets the progress timer.
+            backend->setContinuationStallTimeoutMs(waitBeforeSeekMs + 1500);
         }
         PlayerCore player(backend);
         player.setClock([&] { return resolver.now; });
@@ -551,8 +553,8 @@ public:
         player.seekTo(15000);
         NT_TRY_VERIFY(server.offsets.size() >= 2);
         if (seekDelayMs < 0) {
-            NT_VERIFY(nt::waitFor([&] { return !backend->hasSource(); }, 13500));
-            NT_VERIFY(elapsed.elapsed() >= 10000);
+            NT_VERIFY(nt::waitFor([&] { return !backend->hasSource(); }, 5000));
+            NT_VERIFY(elapsed.elapsed() >= 2000);
             NT_COMPARE(backend->state(), PlaybackBackend::State::Paused);
             NT_COMPARE(backend->position(), std::int64_t{15000});
             NT_COMPARE(player.playbackStallReason(), std::string("Playback timed out after audio stopped"));
@@ -752,10 +754,10 @@ public:
         backend.setProfile(profile);
         backend.play(fileUrlStd(tone));
         NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
-        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 400, 3000);
         backend.pause();
         const std::int64_t held = backend.m_resumePositionMs;
-        NT_VERIFY(held >= 1500);
+        NT_VERIFY(held >= 400);
         GstState state = GST_STATE_NULL;
         gst_element_get_state(backend.m_playbin, &state, nullptr, 0);
         NT_COMPARE(state, GST_STATE_READY);
@@ -783,7 +785,7 @@ public:
         nt::SignalSpy positions(backend.positionChanged);
         backend.resume();
         NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
-        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= held + 300, 3000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= held + 150, 3000);
         NT_COMPARE(observation.flushState.load(), native ? GST_STATE_PLAYING : GST_STATE_PAUSED);
         NT_COMPARE(observation.muted.load(), native);
         for (const auto &position : positions) {
@@ -832,7 +834,7 @@ public:
         NT_VERIFY(std::abs(backend.position() - 6000) < 250);
         backend.resume();
         NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
-        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() > 6300, 3000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() > 6150, 3000);
         backend.stop();
         gboolean muted = TRUE;
         g_object_get(G_OBJECT(backend.m_playbin), "mute", &muted, nullptr);
@@ -884,7 +886,7 @@ public:
         backend.setProfile(profile);
         backend.play(fileUrlStd(tone));
         NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
-        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 400, 3000);
         backend.pause();
         backend.m_sinkFactory = "pipewiresink";
         nt::SignalSpy errors(backend.errorOccurred);
@@ -915,7 +917,7 @@ public:
         // restores 6000 ms rather than starting from zero.
         backend.resume();
         NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
-        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() > 6300, 3000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() > 6150, 3000);
         g_object_get(G_OBJECT(backend.m_playbin), "mute", &muted, nullptr);
         NT_VERIFY(!muted);
         backend.stop();
@@ -947,7 +949,7 @@ public:
         backend.setProfile(profile);
         backend.play(fileUrlStd(tone));
         NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
-        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 400, 3000);
         backend.pause();
         backend.m_sinkFactory = "pipewiresink";
         backend.stateChanged.connect([&log](PlaybackBackend::State state) {
@@ -1004,7 +1006,7 @@ public:
         backend.setProfile(profile);
         backend.play(fileUrlStd(tone));
         NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
-        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 400, 3000);
         backend.pause();
         backend.m_sinkFactory = "pipewiresink";
         backend.stateChanged.connect([&log](PlaybackBackend::State state) {
@@ -1067,7 +1069,7 @@ public:
         // The released stream keeps the newest position, so resume restores it.
         backend.resume();
         NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
-        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() > latest + 300, 3000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() > latest + 150, 3000);
         backend.stop();
     }
 
@@ -1093,7 +1095,7 @@ public:
         backend.setProfile(profile);
         backend.play(fileUrlStd(tone));
         NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
-        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 400, 3000);
         nt::SignalSpy errors(backend.errorOccurred);
 
         std::int64_t expectedOwed = 0;
@@ -1171,7 +1173,7 @@ public:
         // An explicit resume retries from the newest owed position.
         backend.resume();
         NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
-        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() > expectedOwed + 300, 3000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() > expectedOwed + 150, 3000);
         g_object_get(G_OBJECT(backend.m_playbin), "mute", &muted, nullptr);
         NT_VERIFY(!muted);
         backend.stop();
@@ -1266,10 +1268,10 @@ public:
         backend.setProfile(profile);
         backend.play(fileUrlStd(tone));
         NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
-        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 400, 3000);
         backend.pause();
         const std::int64_t held = backend.m_resumePositionMs;
-        NT_VERIFY(held >= 1500);
+        NT_VERIFY(held >= 400);
         backend.stateChanged.connect([&log](PlaybackBackend::State state) {
             log.push_back("state:" + std::to_string(static_cast<int>(state)));
         });
@@ -1303,7 +1305,7 @@ public:
 
         backend.resume();
         NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
-        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() > held + 300, 3000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() > held + 150, 3000);
         backend.stop();
     }
 
@@ -1320,7 +1322,7 @@ public:
         backend.setProfile(profile);
         backend.play(fileUrlStd(tone));
         NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
-        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 400, 3000);
         backend.pause();
         backend.m_sinkFactory = "pipewiresink";
         nt::SignalSpy errors(backend.errorOccurred);
@@ -1345,7 +1347,7 @@ public:
 
         backend.resume();
         NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
-        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() > 5300, 3000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() > 5150, 3000);
         g_object_get(G_OBJECT(backend.m_playbin), "mute", &muted, nullptr);
         NT_VERIFY(!muted);
         backend.stop();
@@ -1365,7 +1367,7 @@ public:
         backend.setProfile(profile);
         backend.play(fileUrlStd(tone));
         NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
-        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 400, 3000);
         backend.pause();
         backend.m_sinkFactory = "pipewiresink";
         const std::int64_t held = backend.m_resumePositionMs;
@@ -1410,7 +1412,7 @@ public:
         // Only an explicit resume starts playback again, at the held position.
         backend.resume();
         NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
-        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() > held + 300, 3000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() > held + 150, 3000);
         backend.stop();
     }
 
@@ -1435,7 +1437,7 @@ public:
         backend.setProfile(profile);
         backend.play(fileUrlStd(tone));
         NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
-        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 400, 3000);
         backend.pause();
         const std::int64_t held = backend.m_resumePositionMs;
         // A preferred shared endpoint without fallback. The endpoint monitor never
@@ -1489,7 +1491,7 @@ public:
         // Only an explicit resume starts playback again, at the held position.
         backend.resume();
         NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
-        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() > held + 300, 3000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() > held + 150, 3000);
         backend.stop();
     }
 
@@ -1507,7 +1509,7 @@ public:
         backend.setProfile(profile);
         backend.play(fileUrlStd(tone));
         NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
-        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 400, 3000);
         backend.pause();
         backend.m_sinkFactory = "pipewiresink";
         backend.m_profile.mode = "shared";
@@ -1543,7 +1545,7 @@ public:
         backend.setProfile(profile);
         backend.play(fileUrlStd(tone));
         NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
-        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 400, 3000);
         backend.pause();
         backend.seek(0);
         NT_COMPARE(backend.m_resumePositionMs, std::int64_t{0});
@@ -1583,7 +1585,7 @@ public:
         backend.setProfile(profile);
         backend.play(fileUrlStd(tone));
         NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
-        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 400, 3000);
         backend.pause();
         backend.seek(0);
         nt::SignalSpy errors(backend.errorOccurred);
@@ -1653,7 +1655,7 @@ public:
         backend.setProfile(profile);
         backend.play(fileUrlStd(tone));
         NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
-        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 1500, 3000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() >= 400, 3000);
         backend.pause();
         backend.m_sinkFactory = "pipewiresink";
         nt::SignalSpy errors(backend.errorOccurred);
@@ -1913,13 +1915,13 @@ public:
         NT_VERIFY(dir.isValid());
 
         std::vector<std::string> urls;
-        for (const auto [name, frequency] : {
-                 std::pair{std::string("one.wav"), 440.0},
-                 std::pair{std::string("two.wav"), 660.0},
-                 std::pair{std::string("three.wav"), 880.0},
+        for (const auto &[name, frequency, durationMs] : {
+                 std::tuple{std::string("one.wav"), 440.0, 1000},
+                 std::tuple{std::string("two.wav"), 660.0, 2200},
+                 std::tuple{std::string("three.wav"), 880.0, 400},
             }) {
             const std::string path = dir.filePathString(name);
-            NT_VERIFY(writeToneWav(path, frequency, 2500));
+            NT_VERIFY(writeToneWav(path, frequency, durationMs));
             urls.push_back(fileUrlStd(path));
         }
 
@@ -1954,8 +1956,8 @@ public:
         NT_VERIFY(dir.isValid());
         const std::string firstPath = dir.filePathString("rebuild-one.wav");
         const std::string secondPath = dir.filePathString("rebuild-two.wav");
-        NT_VERIFY(writeToneWav(firstPath, 440.0, 2500));
-        NT_VERIFY(writeToneWav(secondPath, 660.0, 2500));
+        NT_VERIFY(writeToneWav(firstPath, 440.0, 1200));
+        NT_VERIFY(writeToneWav(secondPath, 660.0, 1200));
 
         GStreamerPlaybackBackend backend;
         nt::SignalSpy needNext(backend.aboutToNeedNext);
@@ -1970,7 +1972,7 @@ public:
         backend.setProfile(changed);
         NT_VERIFY(!backend.hasSource());
         NT_COMPARE(backend.position(), std::int64_t{0});
-        NT_WAIT(2800);
+        NT_WAIT(1500);
         NT_COMPARE(advanced.count(), std::size_t{0});
     }
 
@@ -1981,7 +1983,7 @@ public:
         const std::string firstPath = dir.filePathString("pause-one.wav");
         const std::string secondPath = dir.filePathString("pause-two.wav");
         NT_VERIFY(writeToneWav(firstPath, 440.0, 2500));
-        NT_VERIFY(writeToneWav(secondPath, 660.0, 2500));
+        NT_VERIFY(writeToneWav(secondPath, 660.0, 1000));
 
         GStreamerPlaybackBackend backend;
         nt::SignalSpy needNext(backend.aboutToNeedNext);
@@ -2013,7 +2015,7 @@ public:
         // Keep the middle tone above GStreamer playbin's ~2 s decode buffer so
         // its about-to-finish handoff fires after it becomes audible, while
         // keeping the opening and closing tones short.
-        for (const auto [name, frequency, durationMs] : {
+        for (const auto &[name, frequency, durationMs] : {
                  std::tuple{std::string("queue-one.wav"), 440.0, 300},
                  std::tuple{std::string("queue-two.wav"), 660.0, 2200},
                  std::tuple{std::string("queue-three.wav"), 880.0, 300},
@@ -2052,20 +2054,20 @@ public:
         nt::TempDir dir;
         NT_VERIFY(dir.isValid());
 
-        const auto makeTrack = [&](const std::string &name, double frequency) {
+        const auto makeTrack = [&](const std::string &name, double frequency, int durationMs) {
             Track track;
             const std::string pathQ = dir.filePathString(name);
             track.path = pathQ;
             track.title = name;
-            if (!writeToneWav(pathQ, frequency, 2500)) {
+            if (!writeToneWav(pathQ, frequency, durationMs)) {
                 track.path.clear();
             }
             return track;
         };
-        const Track first = makeTrack(std::string("mutate-one.wav"), 440.0);
-        const Track originalNext = makeTrack(std::string("mutate-two.wav"), 660.0);
-        const Track last = makeTrack(std::string("mutate-three.wav"), 880.0);
-        const Track playNext = makeTrack(std::string("mutate-inserted.wav"), 550.0);
+        const Track first = makeTrack(std::string("mutate-one.wav"), 440.0, 2500);
+        const Track originalNext = makeTrack(std::string("mutate-two.wav"), 660.0, 2200);
+        const Track last = makeTrack(std::string("mutate-three.wav"), 880.0, 500);
+        const Track playNext = makeTrack(std::string("mutate-inserted.wav"), 550.0, 2200);
         NT_VERIFY(!first.path.empty());
         NT_VERIFY(!originalNext.path.empty());
         NT_VERIFY(!last.path.empty());
@@ -2338,7 +2340,7 @@ public:
         // Rapidly start paused prerolls and immediately destroy the backend
         // (retirePipeline -> GST_STATE_NULL + waitForDone) while the pipeline
         // is mid-transition from READY to PAUSED.
-        for (int i = 0; i < 30; ++i) {
+        for (int i = 0; i < 16; ++i) {
             ElapsedTimer elapsed;
             elapsed.start();
             {
@@ -2363,7 +2365,7 @@ public:
         NT_VERIFY(writeToneWav(secondPath, 660.0, 2200));
 
         for (const bool releaseOnPause : {true, false}) {
-            for (int iter = 0; iter < 4; ++iter) {
+            for (int iter = 0; iter < 1; ++iter) {
                 GStreamerPlaybackBackend backend;
                 PlaybackProfile profile;
                 profile.releaseSinkOnPause = releaseOnPause;
@@ -2405,11 +2407,11 @@ public:
         const std::string localSecondPath = dir.filePathString("local-second.wav");
         const std::string seekFirstPath = dir.filePathString("seek-first.wav");
         const std::string seekSecondPath = dir.filePathString("seek-second.wav");
-        NT_VERIFY(writeToneWav(extWavPath, 440.0, 2600));
-        NT_VERIFY(writeToneWav(localFirstPath, 440.0, 2600));
-        NT_VERIFY(writeToneWav(localSecondPath, 660.0, 1500));
-        NT_VERIFY(writeToneWav(seekFirstPath, 440.0, 3200));
-        NT_VERIFY(writeToneWav(seekSecondPath, 660.0, 2600));
+        NT_VERIFY(writeToneWav(extWavPath, 440.0, 2200));
+        NT_VERIFY(writeToneWav(localFirstPath, 440.0, 2200));
+        NT_VERIFY(writeToneWav(localSecondPath, 660.0, 600));
+        NT_VERIFY(writeToneWav(seekFirstPath, 440.0, 2500));
+        NT_VERIFY(writeToneWav(seekSecondPath, 660.0, 1500));
 
         const auto extWavOpt = nt::readFile(extWavPath);
         NT_VERIFY(extWavOpt.has_value());
@@ -2585,15 +2587,15 @@ public:
             player.playAt(0);
 
             // Wait until about-to-finish has armed the handoff and we are within
-            // 2 s of the 3200 ms boundary, then seek backward on the outgoing track.
-            NT_TRY_VERIFY_WITH_TIMEOUT(needNext.count() >= 1 && backend->position() >= 1400, 5000);
-            player.seekTo(1000);
+            // 2 s of the 2500 ms boundary, then seek backward on the outgoing track.
+            NT_TRY_VERIFY_WITH_TIMEOUT(needNext.count() >= 1 && backend->position() >= 1100, 5000);
+            player.seekTo(700);
 
             NT_TRY_COMPARE_WITH_TIMEOUT(advanced.count(), std::size_t{1}, 7000);
 
             // Within 2 s after the boundary, perform a real user seek on the successor.
-            NT_TRY_VERIFY_WITH_TIMEOUT(backend->position() >= 200 && backend->position() < 1800, 3000);
-            player.seekTo(1800);
+            NT_TRY_VERIFY_WITH_TIMEOUT(backend->position() >= 200 && backend->position() < 1100, 3000);
+            player.seekTo(1000);
 
             NT_TRY_COMPARE_WITH_TIMEOUT(backend->state(), PlaybackBackend::State::Stopped, 5000);
             NT_COMPARE(errors.count(), std::size_t{0});

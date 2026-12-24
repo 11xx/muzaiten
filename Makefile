@@ -15,9 +15,10 @@ override MUZAITEN_LASTFM_SHARED_SECRET := $(value MUZAITEN_LASTFM_SHARED_SECRET)
 endif
 -include .env
 
-.PHONY: help configure build seed-build rebuild prepare-landing test test-all test-asan test-release smoke run dev install uninstall clean distclean
+.PHONY: help configure build build-release seed-build rebuild prepare-landing test test-all test-asan test-release smoke run dev install uninstall clean distclean
 
 BUILD_DIR                  ?= build
+RELEASE_BUILD_DIR          ?= build-release
 ASAN_BUILD_DIR             ?= build-asan
 ASAN_JOBS                  ?= 2
 CTEST_REGEX                ?=
@@ -26,11 +27,17 @@ UBSAN_OPTIONS              ?= print_stacktrace=1:halt_on_error=1
 CMAKE                      ?= cmake
 CTEST                      ?= ctest
 CMAKE_GENERATOR            ?= Ninja
-# An empty build type means NO optimization flags at all in CMake — dev
-# builds and every benchmark run against them were silently -O0 (DSP ~10x
-# slower than the shipped Release binary). RelWithDebInfo keeps -O2 with
-# debug info; override with CMAKE_BUILD_TYPE=Debug when chasing a bug.
+# An empty build type means no optimization flags at all in CMake (DSP ~10x
+# slower than Release). RelWithDebInfo defaults to MUZAITEN_FAST_DEV=ON (-O1 -g1
+# for general C++ while keeping DSP, search, and C11 Umber renderer targets
+# optimized); use `make build-release` for shipping Release builds or
+# `CMAKE_BUILD_TYPE=Debug` when chasing a bug.
 CMAKE_BUILD_TYPE           ?= RelWithDebInfo
+ifeq ($(CMAKE_BUILD_TYPE),RelWithDebInfo)
+MUZAITEN_FAST_DEV          ?= ON
+else
+MUZAITEN_FAST_DEV          ?= OFF
+endif
 BUILD_TESTING              ?= OFF
 # User-space by default: a plain `make install` lands in ~/.local (no sudo).
 # Override for a system install: `make install PREFIX=/usr` (run with sudo).
@@ -61,7 +68,8 @@ help:
 	@printf '%s\n' \
 		'Targets:' \
 		'  make configure  Configure the CMake build directory' \
-		'  make build      Configure and build the project' \
+		'  make build      Configure and build the project (dev-first RelWithDebInfo)' \
+		'  make build-release  Configure and build an optimized Release build in $(RELEASE_BUILD_DIR)' \
 		'  make seed-build [FROM=build-path]  Build a reusable seed or start from one' \
 		'  make test       Prepare and verify the landing witnesses' \
 		'  make test-all   Build and run all retained CTests' \
@@ -82,7 +90,8 @@ help:
 		'  PREFIX=/usr            (install prefix; default ~/.local, no sudo)' \
 		'  MUZAITEN_PCH=ON|OFF    (shared C++26 precompiled header; default ON)' \
 		'  MUZAITEN_UNITY_BUILD=ON|OFF  (curated Unity build for fast cold builds; default OFF)' \
-		'  MUZAITEN_FAST_DEV=ON|OFF     (RelWithDebInfo -O1 -g1 dev preset; default OFF)' \
+		'  MUZAITEN_FAST_DEV=ON|OFF     (RelWithDebInfo -O1 -g1 dev preset; default ON for RelWithDebInfo)' \
+		'  RELEASE_BUILD_DIR=build-release  (separate build directory for make build-release)' \
 		'  ASAN_BUILD_DIR=build-asan    (separate build directory for make test-asan)' \
 		'  ASAN_JOBS=2                  (CTest parallelism for make test-asan)' \
 		'  CTEST_REGEX=...              (optional test filter regex for make test-asan)' \
@@ -130,6 +139,13 @@ build prepare-landing: configure
 		env -u MUZAITEN_LASTFM_API_KEY -u MUZAITEN_LASTFM_SHARED_SECRET \
 			$(CMAKE) --build $(BUILD_DIR) $(BUILD_TARGETS); \
 	fi
+
+build-release:
+	@$(MAKE) --no-print-directory build \
+		BUILD_DIR="$(RELEASE_BUILD_DIR)" \
+		CMAKE_BUILD_TYPE=Release \
+		MUZAITEN_FAST_DEV=OFF \
+		BUILD_TESTING=OFF
 
 seed-build: export MUZAITEN_SEED_COMPILER_CACHE := $(COMPILER_CACHE)
 seed-build:

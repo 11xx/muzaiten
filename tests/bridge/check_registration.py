@@ -17,10 +17,7 @@ def main():
     catalogue = {test["name"]: test.get("command", []) for test in json.loads(result.stdout)["tests"]}
     scripts = {
         "test_legacy_source": "check_source.py",
-        "test_legacy_preparation": "check_prepare.py",
-        "test_legacy_delivery": "check_delivery.py",
-        "test_migrated_playback": "check_migrated_playback.py",
-        "test_history_wal_startup": "check_history_startup.py",
+        "test_legacy_migration_e2e": "check_migration_e2e.py",
     }
     for name, script in scripts.items():
         command = catalogue.get(name, [])
