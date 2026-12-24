@@ -40,6 +40,7 @@ option(MUZAITEN_FULL_DEBUG_INFO "Emit full DWARF debug info in RelWithDebInfo bu
 option(MUZAITEN_PCH "Enable shared C++26 precompiled header for production targets" ON)
 option(MUZAITEN_UNITY_BUILD "Enable curated Unity builds on homogeneous C++ libraries" OFF)
 option(MUZAITEN_FAST_DEV "Use -O1 -g1 for C++ RelWithDebInfo dev builds while keeping hot DSP, search, and render targets optimized" OFF)
+option(MUZAITEN_SANITIZERS "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 if(NOT MUZAITEN_FULL_DEBUG_INFO)
     add_compile_options(
         $<$<AND:$<CONFIG:RelWithDebInfo>,$<COMPILE_LANGUAGE:C>,$<C_COMPILER_ID:GNU,Clang>>:-g1>
@@ -83,6 +84,18 @@ endforeach()
 
 include(CheckPIESupported)
 check_pie_supported()
+
+if(MUZAITEN_SANITIZERS)
+    if(NOT (CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
+        message(FATAL_ERROR "MUZAITEN_SANITIZERS=ON requires GCC or Clang")
+    endif()
+    add_compile_options(
+        $<$<COMPILE_LANGUAGE:C,CXX>:-fsanitize=address,undefined>
+        $<$<COMPILE_LANGUAGE:C,CXX>:-fno-omit-frame-pointer>
+    )
+    add_link_options(-fsanitize=address,undefined)
+    message(STATUS "Muzaiten sanitizers: AddressSanitizer + UndefinedBehaviorSanitizer")
+endif()
 
 option(BUILD_TESTING "Build the verification suite" OFF)
 include(CTest)
@@ -153,6 +166,18 @@ pkg_check_modules(PIPEWIRE IMPORTED_TARGET libpipewire-0.3)
 set(MUZAITEN_ALLOCATOR "AUTO" CACHE STRING "Memory allocator: AUTO, MIMALLOC, JEMALLOC, SYSTEM")
 set_property(CACHE MUZAITEN_ALLOCATOR PROPERTY STRINGS AUTO MIMALLOC JEMALLOC SYSTEM)
 string(TOUPPER "${MUZAITEN_ALLOCATOR}" MUZAITEN_ALLOCATOR_UPPER)
+if(NOT MUZAITEN_ALLOCATOR_UPPER MATCHES "^(AUTO|MIMALLOC|JEMALLOC|SYSTEM)$")
+    message(FATAL_ERROR "Invalid MUZAITEN_ALLOCATOR='${MUZAITEN_ALLOCATOR}' (expected AUTO, MIMALLOC, JEMALLOC, or SYSTEM)")
+endif()
+if(MUZAITEN_SANITIZERS)
+    if(MUZAITEN_ALLOCATOR_UPPER STREQUAL "MIMALLOC" OR MUZAITEN_ALLOCATOR_UPPER STREQUAL "JEMALLOC")
+        message(FATAL_ERROR "MUZAITEN_ALLOCATOR=${MUZAITEN_ALLOCATOR} is incompatible with MUZAITEN_SANITIZERS=ON; use SYSTEM or AUTO")
+    endif()
+    if(MUZAITEN_ALLOCATOR_UPPER STREQUAL "AUTO")
+        message(STATUS "MUZAITEN_SANITIZERS=ON: forcing system allocator (custom allocators conflict with ASan)")
+    endif()
+    set(MUZAITEN_ALLOCATOR_UPPER "SYSTEM")
+endif()
 set(MUZAITEN_ACTIVE_ALLOCATOR "system")
 set(MUZAITEN_ALLOCATOR_TARGET "")
 if(MUZAITEN_ALLOCATOR_UPPER STREQUAL "AUTO" OR MUZAITEN_ALLOCATOR_UPPER STREQUAL "MIMALLOC")
@@ -173,9 +198,6 @@ if(MUZAITEN_ACTIVE_ALLOCATOR STREQUAL "system"
     elseif(MUZAITEN_ALLOCATOR_UPPER STREQUAL "JEMALLOC")
         message(FATAL_ERROR "MUZAITEN_ALLOCATOR=JEMALLOC requested, but pkg-config could not find jemalloc")
     endif()
-endif()
-if(NOT MUZAITEN_ALLOCATOR_UPPER MATCHES "^(AUTO|MIMALLOC|JEMALLOC|SYSTEM)$")
-    message(FATAL_ERROR "Invalid MUZAITEN_ALLOCATOR='${MUZAITEN_ALLOCATOR}' (expected AUTO, MIMALLOC, JEMALLOC, or SYSTEM)")
 endif()
 message(STATUS "Muzaiten memory allocator: ${MUZAITEN_ACTIVE_ALLOCATOR}")
 pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET
@@ -289,6 +311,9 @@ string(CONCAT MUZAITEN_TOOLCHAIN_ID
     "-GLib${GSTREAMER_glib-2.0_VERSION}"
     "-GObject${GSTREAMER_gobject-2.0_VERSION}"
     "-Allocator${MUZAITEN_ACTIVE_ALLOCATOR}")
+if(MUZAITEN_SANITIZERS)
+    string(APPEND MUZAITEN_TOOLCHAIN_ID "-SanitizersON")
+endif()
 if(PNG_VERSION_STRING)
     string(APPEND MUZAITEN_TOOLCHAIN_ID "-PNG${PNG_VERSION_STRING}")
 endif()
@@ -1304,6 +1329,7 @@ target_include_directories(muzaiten_p6 PUBLIC src/umber/p6)
 target_compile_definitions(muzaiten_p6 PRIVATE _XOPEN_SOURCE=700)
 target_compile_options(muzaiten_p6 PRIVATE
     $<$<C_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion>
+    $<$<AND:$<BOOL:${MUZAITEN_SANITIZERS}>,$<C_COMPILER_ID:GNU>>:-Wno-maybe-uninitialized>
 )
 target_link_libraries(muzaiten_p6 PUBLIC
     muzaiten::gishur
@@ -1363,7 +1389,8 @@ target_include_directories(muzaiten_ushpar
     PRIVATE ${ushpar}/player/vendor ${ushpar}/generated)
 target_compile_definitions(muzaiten_ushpar PRIVATE _XOPEN_SOURCE=700)
 target_compile_options(muzaiten_ushpar PRIVATE
-    $<$<C_COMPILER_ID:GNU,Clang>:-ffp-contract=off -Wall -Wextra -Wpedantic -Werror>)
+    $<$<C_COMPILER_ID:GNU,Clang>:-ffp-contract=off -Wall -Wextra -Wpedantic -Werror>
+    $<$<AND:$<BOOL:${MUZAITEN_SANITIZERS}>,$<C_COMPILER_ID:GNU>>:-Wno-maybe-uninitialized>)
 target_link_libraries(muzaiten_ushpar PUBLIC PkgConfig::SDL3 PRIVATE
     muzaiten::umber_shell_host muzaiten::umber m)
 
@@ -1432,6 +1459,7 @@ target_compile_definitions(muzaiten-umber PRIVATE
 )
 target_compile_options(muzaiten-umber PRIVATE
     $<$<C_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion>
+    $<$<AND:$<BOOL:${MUZAITEN_SANITIZERS}>,$<C_COMPILER_ID:GNU>>:-Wno-maybe-uninitialized>
 )
 target_link_libraries(muzaiten-umber PRIVATE
     muzaiten_ushpar

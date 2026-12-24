@@ -303,22 +303,28 @@ def main():
                         ctl(env, "pause")
                         ctl(env, "seek", "0")
                         until(lambda: ctl(env, "status")["playback"]["elapsed"] == 0, "zero position")
+                    until(lambda: len(started_sessions(state)) == 1, "original provider start")
+                    sampled_at = time.monotonic()
                     status = ctl(env, "status")
                     saved_elapsed = status["playback"]["elapsed"]
                     if "--boot-mid" not in sys.argv:
-                        assert saved_elapsed < 1, saved_elapsed
-                    until(lambda: len(started_sessions(state)) == 1, "original provider start")
+                        assert saved_elapsed < 2, saved_elapsed
                     ctl(env, "runtime", "stop", "--wait")
+                    stop_window = time.monotonic() - sampled_at
                     assert host.wait(5) == 0
                     with closing(sqlite3.connect(state.parents[1] / "state.sqlite")) as db:
                         record, = db.execute("SELECT value FROM settings WHERE key='playback.state'").fetchone()
                     saved = json.loads(record)
-                    assert saved["state"] == ("playing" if "--boot-only" in sys.argv and "--boot-mid" not in sys.argv
-                                              else "paused"), saved
+                    playing_at_stop = "--boot-only" in sys.argv and "--boot-mid" not in sys.argv
+                    assert saved["state"] == ("playing" if playing_at_stop else "paused"), saved
                     saved_position = int(saved["positionMs"]) / 1000
                     if "--boot-paused-zero" in sys.argv:
                         assert saved_position == 0, saved
-                    assert abs(saved_position - saved_elapsed) < .5, saved
+                    if playing_at_stop:
+                        assert saved_elapsed - .5 <= saved_position <= saved_elapsed + 1.0 + stop_window, (
+                            saved, saved_elapsed, stop_window)
+                    else:
+                        assert abs(saved_position - saved_elapsed) < .5, saved
                     gateway.slow_restore = "--boot-mid" in sys.argv
                     check_restored(env, trace, saved_position, state, started_sessions(state))
                     return

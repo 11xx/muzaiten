@@ -282,6 +282,20 @@ void verifyCompare(const A &actual, const B &expected,
     }
 }
 
+template <typename A, typename B>
+void verifyCompareAfterTimeout(const A &actual, const B &expected,
+    const char *actualExpr, const char *expectedExpr,
+    int timeoutMs, const char *file, int line)
+{
+    if (!compareEqual(actual, expected)) {
+        std::string msg = "Compared values are not the same after "
+            + std::to_string(timeoutMs) + " ms\n";
+        msg += "   Actual   (" + std::string(actualExpr) + "): " + formatValue(actual) + "\n";
+        msg += "   Expected (" + std::string(expectedExpr) + "): " + formatValue(expected);
+        failAt(file, line, std::move(msg));
+    }
+}
+
 inline bool fuzzyEqual(double a, double b, double relTol = 1e-12, double absTol = 1e-12) noexcept
 {
     if (std::isnan(a) || std::isnan(b)) {
@@ -402,6 +416,19 @@ inline bool fuzzyCompare(double a, double b, double relTol = 1e-12, double absTo
 {
     return detail::fuzzyEqual(a, b, relTol, absTol);
 }
+
+namespace detail {
+
+template <typename Expected, typename CheckFn, typename FinalFn>
+void tryCompareWithTimeout(const Expected &expected, int timeoutMs,
+    CheckFn &&checkFn, FinalFn &&finalFn)
+{
+    if (!::nt::waitFor([&]() -> bool { return checkFn(expected); }, timeoutMs)) {
+        finalFn(expected);
+    }
+}
+
+} // namespace detail
 
 // Suite builder used to register cases on a SuiteClass instance.
 template <typename SuiteClass>
@@ -539,10 +566,8 @@ int runSuite(std::string suiteName, int argc, char **argv)
 
 #define NT_COMPARE(actual, expected)                                           \
     do {                                                                       \
-        const auto &nt_internal_actual = (actual);                             \
-        const auto &nt_internal_expected = (expected);                         \
         ::nt::detail::verifyCompare(                                           \
-            nt_internal_actual, nt_internal_expected,                          \
+            (actual), (expected),                                              \
             #actual, #expected, __FILE__, __LINE__);                           \
     } while (false)
 
@@ -649,24 +674,19 @@ int runSuite(std::string suiteName, int argc, char **argv)
 
 #define NT_TRY_COMPARE_WITH_TIMEOUT(actual, expected, timeoutMs)               \
     do {                                                                       \
-        const auto &nt_internal_expected = (expected);                         \
         const int nt_internal_timeout = (timeoutMs);                           \
-        const bool nt_internal_matched = ::nt::waitFor([&]() -> bool {         \
-            return ::nt::detail::compareEqual((actual), nt_internal_expected); \
-        }, nt_internal_timeout);                                               \
-        if (!nt_internal_matched) {                                            \
-            const auto &nt_internal_final = (actual);                          \
-            if (!::nt::detail::compareEqual(                                   \
-                    nt_internal_final, nt_internal_expected)) {                \
-                ::nt::detail::failAt(__FILE__, __LINE__,                       \
-                    "Compared values are not the same after "                  \
-                        + std::to_string(nt_internal_timeout) + " ms\n"        \
-                        "   Actual   (" #actual "): "                          \
-                        + ::nt::detail::formatValue(nt_internal_final)         \
-                        + "\n   Expected (" #expected "): "                    \
-                        + ::nt::detail::formatValue(nt_internal_expected));    \
-            }                                                                  \
-        }                                                                      \
+        ::nt::detail::tryCompareWithTimeout(                                   \
+            (expected), nt_internal_timeout,                                   \
+            [&](const auto &nt_internal_expected) -> bool {                    \
+                return ::nt::detail::compareEqual((actual),                    \
+                    nt_internal_expected);                                     \
+            },                                                                 \
+            [&](const auto &nt_internal_expected) {                            \
+                ::nt::detail::verifyCompareAfterTimeout(                       \
+                    (actual), nt_internal_expected,                            \
+                    #actual, #expected, nt_internal_timeout,                   \
+                    __FILE__, __LINE__);                                       \
+            });                                                                \
     } while (false)
 
 #define NT_TRY_COMPARE(actual, expected)                                       \

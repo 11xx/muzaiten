@@ -62,3 +62,6 @@ add_test(NAME test_musicdata_adapter_write
             "$<TARGET_FILE:test_musicdata_adapter_control>")
 
 set_tests_properties(test_musicdata_reader test_musicdata_contract_pin PROPERTIES LABELS publication)
+
+# RLIMIT_AS caps conflict with ASan virtual shadow memory reservation.
+set_property(TEST test_musicdata_structure test_musicdata_reader APPEND PROPERTY LABELS no-sanitizer)

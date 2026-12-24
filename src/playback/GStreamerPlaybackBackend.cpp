@@ -2134,6 +2134,15 @@ void GStreamerPlaybackBackend::resume()
             const std::string hostUri = nextHostAppsrcUri();
             g_object_set(G_OBJECT(m_playbin), "uri", hostUri.c_str(), nullptr);
         }
+        if (GstBus *bus = gst_element_get_bus(m_playbin)) {
+            // Discard stale ASYNC_DONE and state messages from the prior
+            // PLAYING -> READY soft-pause transition before starting a new
+            // preroll, or pollBus() can fire the restore seek before decodebin
+            // links the demuxer.
+            gst_bus_set_flushing(bus, TRUE);
+            gst_bus_set_flushing(bus, FALSE);
+            gst_object_unref(bus);
+        }
         beginTargetTransition(State::Playing);
         // Preroll asynchronously; bus messages drive the held-position seek.
         applyStreamTarget();

@@ -597,13 +597,13 @@ public:
         GStreamerPlaybackBackend backend;
         backend.setProfile(profile);
         nt::SignalSpy adopted(backend.sharedEndpointChosenExternally);
-        const auto started = std::chrono::steady_clock::now();
         backend.play(url("short-8k"));
         backend.prepareNext(url("long-16k"));
         NT_COMPARE(awaitRoute(preferred), preferred);
+        const auto routed = std::chrono::steady_clock::now();
         NT_TRY_VERIFY_WITH_TIMEOUT(
             std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - started).count() >= 2300,
+                std::chrono::steady_clock::now() - routed).count() >= 1500,
             8000);
 
         // From the move until the reopened stream is checked, the owner

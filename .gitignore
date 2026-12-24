@@ -1,5 +1,6 @@
 build/
 build-arch*/
+build-asan/
 build-release/
 dist/
 .cache/

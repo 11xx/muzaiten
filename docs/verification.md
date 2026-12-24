@@ -48,6 +48,45 @@ directory and default profile, and CTest may run them concurrently. A check
 that launches a desktop gives it a private profile root, and one that reads
 MPRIS addresses the bus name of the process it launched.
 
+### Sanitizer verification (ASan and UBSan)
+
+AddressSanitizer and UndefinedBehaviorSanitizer checks are opt-in and stay out
+of ordinary `make test`. `make test-asan` configures and builds a separate
+`build-asan/` tree (controlled by `ASAN_BUILD_DIR`) so the shared `build/` tree
+is left untouched.
+
+Run the full sanitizer suite before every release, and run a targeted subset
+whenever a change touches `src/native`, object ownership, callbacks, or
+teardown:
+
+```sh
+make test-asan
+make test-asan CTEST_REGEX='^test_(native_foundation|audit_repairs)$'
+```
+
+`MUZAITEN_SANITIZERS=ON` compiles and links C and C++ targets with
+`-fsanitize=address,undefined -fno-omit-frame-pointer`, forces the system
+allocator (`MUZAITEN_ALLOCATOR=SYSTEM`, since custom allocators such as
+mimalloc and jemalloc conflict with ASan interception), scales explicit CTest
+timeouts (`MUZAITEN_SANITIZER_TIMEOUT_SCALE`, default `4`), and runs CTest
+inside `tools/test-session` with:
+
+- `ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:detect_stack_use_after_return=1`
+- `UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1`
+- `-LE '^no-sanitizer$'` and `-j$(ASAN_JOBS)` (default `2`; singleton MPRIS and
+  real-time audio playback tests carry `RUN_SERIAL` so parallel jobs do not
+  contend)
+
+Only tests whose mechanics conflict with sanitizer instrumentation carry the
+`no-sanitizer` CTest label (22 tests):
+
+| Reason | Excluded tests |
+| --- | --- |
+| `LD_PRELOAD` interposition conflicts with ASan requiring `libasan` first in the initial library list | `test_startup_long_queue`, `test_extension_switch_exclusive`, `test_extension_switch_quit-during-retirement`, `test_extension_switch_stall`, and all 10 `test_extension_service_gapless_*` checks (`boundary`, `local`, `stop`, `skip`, `seek`, `queue`, `commit`, `lease`, `chain`, `claimed`) |
+| `RLIMIT_AS` address-space cap prevents ASan virtual shadow memory reservation | `test_musicdata_structure`, `test_musicdata_reader` |
+| `/proc/self/io` `wchar == 0` accounting trips on libsanitizer `IsAccessibleMemoryRange` `pipe2`/`write` probes | `test_file_rating_mirrors` |
+| Strict wall-clock latency or RSS/quarantine budgets incompatible with ASan overhead | `test_features_projection`, `test_p4_scale_witness`, `test_p4_ipc_boundary`, `test_p4_ipc_multiclient`, `test_domain_checkpoint` |
+
 ### Seeding worktree builds
 
 In a source checkout, `make seed-build` builds a portable compiler cache

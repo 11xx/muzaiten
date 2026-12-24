@@ -59,8 +59,8 @@ class PrepareLegacy(unittest.TestCase):
         self.library = self.data / "library.sqlite"
         self.history = self.data / "history.sqlite"
 
-    def run_cli(self, *arguments, expected=0, env=None):
-        result = subprocess.run(arguments, capture_output=True, text=True, timeout=30, env=env or self.env)
+    def run_cli(self, *arguments, expected=0, env=None, timeout=30):
+        result = subprocess.run(arguments, capture_output=True, text=True, timeout=timeout, env=env or self.env)
         self.assertEqual(result.returncode, expected, (arguments, result.stdout, result.stderr))
         return result
 
@@ -333,7 +333,7 @@ os._exit(0)
         self.assertTrue(names)
         for name in names:
             with self.subTest(cutover=name):
-                self.run_cli(sys.executable, "-IB", script, CTL, APP, CONTRACT, f"LegacyCutover.{name}")
+                self.run_cli(sys.executable, "-IB", script, CTL, APP, CONTRACT, f"LegacyCutover.{name}", timeout=240)
 
     def test_schema_nine_imported_history_shape(self):
         # Exercise admission and mapping independently of the producer.

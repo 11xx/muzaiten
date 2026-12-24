@@ -15,9 +15,14 @@ override MUZAITEN_LASTFM_SHARED_SECRET := $(value MUZAITEN_LASTFM_SHARED_SECRET)
 endif
 -include .env
 
-.PHONY: help configure build seed-build rebuild prepare-landing test test-all test-release smoke run dev install uninstall clean distclean
+.PHONY: help configure build seed-build rebuild prepare-landing test test-all test-asan test-release smoke run dev install uninstall clean distclean
 
 BUILD_DIR                  ?= build
+ASAN_BUILD_DIR             ?= build-asan
+ASAN_JOBS                  ?= 2
+CTEST_REGEX                ?=
+ASAN_OPTIONS               ?= detect_leaks=0:halt_on_error=1:detect_stack_use_after_return=1
+UBSAN_OPTIONS              ?= print_stacktrace=1:halt_on_error=1
 CMAKE                      ?= cmake
 CTEST                      ?= ctest
 CMAKE_GENERATOR            ?= Ninja
@@ -60,6 +65,7 @@ help:
 		'  make seed-build [FROM=build-path]  Build a reusable seed or start from one' \
 		'  make test       Prepare and verify the landing witnesses' \
 		'  make test-all   Build and run all retained CTests' \
+		'  make test-asan  Build and run CTests under ASan+UBSan in $(ASAN_BUILD_DIR)' \
 		'  make test-release  Verify package, compatibility, and file-publication checks' \
 		'  make smoke      Run the existing build offscreen as a startup smoke test' \
 		'  make run        Launch the existing build with --verbose (XDG dirs)' \
@@ -77,6 +83,9 @@ help:
 		'  MUZAITEN_PCH=ON|OFF    (shared C++26 precompiled header; default ON)' \
 		'  MUZAITEN_UNITY_BUILD=ON|OFF  (curated Unity build for fast cold builds; default OFF)' \
 		'  MUZAITEN_FAST_DEV=ON|OFF     (RelWithDebInfo -O1 -g1 dev preset; default OFF)' \
+		'  ASAN_BUILD_DIR=build-asan    (separate build directory for make test-asan)' \
+		'  ASAN_JOBS=2                  (CTest parallelism for make test-asan)' \
+		'  CTEST_REGEX=...              (optional test filter regex for make test-asan)' \
 		'  MUZAITEN_LASTFM_API_KEY=...     (set in .env or environment; passed via env, not CMake cache)' \
 		'  MUZAITEN_LASTFM_SHARED_SECRET=...'
 
@@ -99,6 +108,8 @@ configure:
 		$(if $(MUZAITEN_PCH),-DMUZAITEN_PCH="$(MUZAITEN_PCH)") \
 		$(if $(MUZAITEN_UNITY_BUILD),-DMUZAITEN_UNITY_BUILD="$(MUZAITEN_UNITY_BUILD)") \
 		$(if $(MUZAITEN_FAST_DEV),-DMUZAITEN_FAST_DEV="$(MUZAITEN_FAST_DEV)") \
+		$(if $(MUZAITEN_SANITIZERS),-DMUZAITEN_SANITIZERS="$(MUZAITEN_SANITIZERS)") \
+		$(if $(MUZAITEN_ALLOCATOR),-DMUZAITEN_ALLOCATOR="$(MUZAITEN_ALLOCATOR)") \
 		-DCMAKE_C_COMPILER_LAUNCHER="$(if $(COMPILER_CACHE),$(COMPILER_CACHE);$(cache_options))" \
 		-DCMAKE_CXX_COMPILER_LAUNCHER="$(if $(COMPILER_CACHE),$(COMPILER_CACHE);$(cache_options))"
 
@@ -139,6 +150,20 @@ test-release:
 
 test-all:
 	tools/test-session "$(BUILD_DIR)" $(CTEST) --test-dir "$(BUILD_DIR)" -j1 --no-tests=error --output-on-failure
+
+test-asan:
+	@$(MAKE) --no-print-directory build \
+		BUILD_DIR="$(ASAN_BUILD_DIR)" \
+		BUILD_TESTING=ON \
+		MUZAITEN_SANITIZERS=ON \
+		MUZAITEN_ALLOCATOR=SYSTEM
+	tools/test-session "$(ASAN_BUILD_DIR)" env \
+		ASAN_OPTIONS="$(ASAN_OPTIONS)" \
+		UBSAN_OPTIONS="$(UBSAN_OPTIONS)" \
+		$(CTEST) --test-dir "$(ASAN_BUILD_DIR)" \
+		-LE '^no-sanitizer$$' \
+		$(if $(CTEST_REGEX),-R "$(CTEST_REGEX)") \
+		-j"$(ASAN_JOBS)" --no-tests=error --output-on-failure
 
 smoke:
 	timeout 2s env QT_QPA_PLATFORM=$(QT_QPA_PLATFORM) ./$(APP) gui; \

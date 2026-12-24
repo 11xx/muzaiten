@@ -92,3 +92,8 @@ set_tests_properties(
         LABELS p4-contract
         TIMEOUT 60
 )
+
+# Strict wall-clock latency budgets (<=150 ms startup, <5 ms/call redactor) and
+# flood RSS growth caps (<32 MiB) cannot hold under ASan slowdown and quarantine.
+set_property(TEST test_p4_scale_witness test_p4_ipc_boundary test_p4_ipc_multiclient
+    APPEND PROPERTY LABELS no-sanitizer)

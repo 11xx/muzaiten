@@ -118,6 +118,9 @@ add_test(NAME test_domain_checkpoint
         "$<TARGET_FILE:test_domain_checkpoint_caller>" "$<TARGET_FILE:test_domain_core_caller>"
         "$<TARGET_FILE:muzaiten>" "$<TARGET_FILE:mdm-conform>" "${MUZAITEN_RUNTIME_SYMLINK}")
 set_tests_properties(test_domain_checkpoint PROPERTIES TIMEOUT 600)
+# Baseline preview RSS check (<128 MiB) cannot hold under ASan's ~1 GiB shadow
+# and quarantine footprint.
+set_property(TEST test_domain_checkpoint APPEND PROPERTY LABELS no-sanitizer)
 
 muzaiten_add_native_helper(
     TARGET test_domain_survivor_caller

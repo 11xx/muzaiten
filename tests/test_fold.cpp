@@ -1015,7 +1015,12 @@ public:
         NT_VERIFY(containsStr(longParts, repeatStr("dou ", 5120) + "yinleguan"));
         NT_VERIFY(containsStr(longParts, repeatStr("du ", 5120) + "yinleguan"));
         NT_VERIFY(containsStr(longParts, repeatStr("dou ", 5120) + "yinyueguan"));
-        NT_VERIFY2(elapsedMs < 1500, "long multi-run fold took " + std::to_string(elapsedMs) + " ms");
+#if defined(__SANITIZE_ADDRESS__)
+        constexpr long long kMaxFoldMs = 10000;
+#else
+        constexpr long long kMaxFoldMs = 1500;
+#endif
+        NT_VERIFY2(elapsedMs < kMaxFoldMs, "long multi-run fold took " + std::to_string(elapsedMs) + " ms");
     }
 };
 

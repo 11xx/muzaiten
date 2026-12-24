@@ -620,6 +620,10 @@ void bindingScenario(d::DomainCoordinator &owner, const d::HistoryPath &historyP
         auto current = take(d::CoreStore::open(core));
         const auto copy = *take(current.filePlacement(fromRun.walk->scan().root, "new.wav"));
         admitBinding(owner, core, copy, newPath.native(), unrelated, unrelated, true);
+        // Drain post-commit pair propagation so it does not advance ops_stamp
+        // between LocalBindingCut::seal and LocalBindingReader::move.
+        require(await<bool>([&](auto done) { owner.flush({}, std::move(done)); }),
+            "Domain flush failed before relinked preview");
         const auto selected = take(d::CoreStore::open(core));
         const auto refreshed = take(binding::LocalBindingCut::seal(selected,
             take(selected.installation()).frontier, {*fromRun.walk}));

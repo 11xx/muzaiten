@@ -735,15 +735,29 @@ bool ExtensionProcess::send(const muzaiten::native::Json &message, std::uint64_t
     ExtensionProcessLoop::instance().post(
         [this, ownerLoop, alive, state, gen, line = std::move(line), size, sensitive](muzaiten::native::EventLoop &) mutable {
             bool ok = false;
+            bool processExited = false;
             if (!state->cancelled.load(std::memory_order_acquire) && state->proc) {
-                ok = state->proc->writeStdin(line);
+                if (!state->proc->isRunning()) {
+                    processExited = true;
+                } else {
+                    ok = state->proc->writeStdin(line);
+                    if (!ok && !state->proc->isRunning()) {
+                        processExited = true;
+                    }
+                }
             }
             if (sensitive) wipeString(line);
             state->pendingWriteBytes.fetch_sub(size, std::memory_order_acq_rel);
-            if (!ok && !state->cancelled.load(std::memory_order_acquire) && alive.alive()) {
-                muzaiten::native::postGuarded(*ownerLoop, alive, [this, gen]() {
+            if (!ok && !processExited && !state->cancelled.load(std::memory_order_acquire) && alive.alive()) {
+                // Allow a concurrent child exit to deliver extension_exited
+                // before attributing a broken stdin pipe to extension_write_failed.
+                muzaiten::native::postGuarded(*ownerLoop, alive, [this, ownerLoop, alive, gen]() {
                     if (m_runGeneration == gen && m_running && !m_stopping) {
-                        fail("extension_write_failed");
+                        ownerLoop->scheduleAfter(std::chrono::milliseconds(25), [this, alive, gen]() {
+                            if (alive.alive() && m_runGeneration == gen && m_running && !m_stopping) {
+                                fail("extension_write_failed");
+                            }
+                        });
                     }
                 });
             }

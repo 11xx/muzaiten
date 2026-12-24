@@ -1273,3 +1273,69 @@ set_tests_properties(test_version test_cli_version test_fold_han_notice test_arc
     test_gui_launcher test_storage_cli test_runtime_timing test_umber_boot test_umber_control test_front_command
     test_lastfm_build_credentials test_lastfm_build_inputs
     PROPERTIES LABELS publication)
+
+# Tests that claim the singleton MPRIS bus name in a shared test-session or
+# assert real-time GStreamer/PipeWire playback timing windows must not contend
+# with sibling CTest jobs.
+set_tests_properties(
+    test_mpris_service
+    test_gstreamer_playback
+    test_shared_output_routing
+    test_extension_leases_reporting
+    test_extension_switch_boot-only
+    test_extension_switch_boot-mid
+    test_extension_switch_boot-paused-zero
+    test_queue_autoplay
+    PROPERTIES RUN_SERIAL TRUE
+)
+
+# Sanitizer exclusions (label: no-sanitizer). Only tests incompatible with
+# ASan/UBSan runtime mechanics belong here; preserve any existing labels via
+# set_property(... APPEND ...).
+#
+# 1. LD_PRELOAD interposition probes: ASan requires libasan to appear first in
+#    the loader's initial library list, so injecting a test interposer via
+#    LD_PRELOAD aborts instrumented binaries at startup.
+set(_muzaiten_ld_preload_tests
+    test_startup_long_queue
+    test_extension_switch_exclusive
+    test_extension_switch_quit-during-retirement
+    test_extension_switch_stall
+)
+foreach(_mode IN ITEMS boundary local stop skip seek queue commit lease chain claimed)
+    list(APPEND _muzaiten_ld_preload_tests "test_extension_service_gapless_${_mode}")
+endforeach()
+set_property(TEST ${_muzaiten_ld_preload_tests} APPEND PROPERTY LABELS no-sanitizer)
+
+# 2. /proc/self/io wchar==0 accounting: libsanitizer's IsAccessibleMemoryRange
+#    issues internal pipe2+write memory probes counted in /proc/self/io wchar,
+#    which trips the zero-write scan assertion in check_file_rating_mirrors.py.
+set_property(TEST test_file_rating_mirrors APPEND PROPERTY LABELS no-sanitizer)
+
+# 3. Strict wall-clock latency budget: rankSemantic asserts <100 ms over
+#    20,000 x 512d float16 vectors, which exceeds budget under 2-5x ASan
+#    instrumentation slowdown.
+set_property(TEST test_features_projection APPEND PROPERTY LABELS no-sanitizer)
+
+# Scale explicit CTest timeouts under ASan+UBSan so multi-process integration
+# suites keep running instead of timing out under instrumentation overhead.
+if(MUZAITEN_SANITIZERS)
+    set(MUZAITEN_SANITIZER_TIMEOUT_SCALE 4 CACHE STRING
+        "CTest timeout multiplier when MUZAITEN_SANITIZERS=ON")
+    function(muzaiten_scale_sanitizer_test_timeouts dir)
+        get_property(dir_tests DIRECTORY "${dir}" PROPERTY TESTS)
+        foreach(t IN LISTS dir_tests)
+            get_property(t_timeout TEST "${t}" DIRECTORY "${dir}" PROPERTY TIMEOUT)
+            if(t_timeout)
+                math(EXPR scaled_timeout "${t_timeout} * ${MUZAITEN_SANITIZER_TIMEOUT_SCALE}")
+                set_property(TEST "${t}" DIRECTORY "${dir}" PROPERTY TIMEOUT "${scaled_timeout}")
+            endif()
+        endforeach()
+        get_property(subdirs DIRECTORY "${dir}" PROPERTY SUBDIRECTORIES)
+        foreach(sub IN LISTS subdirs)
+            muzaiten_scale_sanitizer_test_timeouts("${sub}")
+        endforeach()
+    endfunction()
+    cmake_language(DEFER DIRECTORY "${PROJECT_SOURCE_DIR}"
+        CALL muzaiten_scale_sanitizer_test_timeouts "${PROJECT_SOURCE_DIR}")
+endif()
