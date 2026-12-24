@@ -608,11 +608,22 @@ check through that position. Leaving the view or switching windows cancels
 the speed-up. The service may have changed the order or removed a track.
 Select the confirmed track and activate it again to play.
 
-The continuation button follows the last Queue row. Press **End** to reveal
-it and **Ctrl+Enter** to activate it with Queue focused. For a generated mix,
-use the button to request another batch, or enable Autoplay to continue
-as playback reaches the end. Scrolling and pressing End never generate
-recommendations. Local recommendations use the library's Radio engine.
+The continuation tail follows the last row in Queue and Extension track lists.
+Automatically paged lists reserve inline skeleton rows while more pages remain
+and measure paging distance to the last loaded track. Manual actions show a
+centered button, failed pages show a **Retry** action inline, and expired lists
+show a **Refresh** action inline. Press **End** to reveal the last loaded track
+and **Ctrl+Enter** to activate an inline continuation action with Queue focused.
+Starting Extension Radio switches the Queue (and the Library sidebar queue)
+immediately to the seed track with the radio divider and inline skeleton rows
+below it; after five seconds the divider notes that radio is still loading,
+right-clicking the pending divider offers **Cancel radio**, and a failure after
+queue edits shows **Could not load radio** with a **Retry** button. When Queue
+is hidden, a toast confirms the start. Skeleton placeholders animate while the
+window is visible, freeze under system reduced motion or after ten seconds, and
+expose a single **Loading tracks** accessibility status entry. Scrolling and
+pressing End never generate recommendations. Local recommendations use the
+library's Radio engine.
 Use **Playback > Autoplay source**, the Queue context menu (`Autoplay source: …`),
 or right-clicking the player bar Autoplay button to keep **Automatic** selection
 or pin **Local Radio** or a specific enabled radio-capable extension mid-session.

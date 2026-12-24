@@ -1,4 +1,6 @@
 #include "ui_internal.h"
+#include "ui_access.h"
+#include "ui_access_actions.h"
 #include "json.h"
 #include "sha256.h"
 #include "studio_bridge.h"
@@ -8260,6 +8262,860 @@ done:
     return ok;
 }
 
+static bool smoke_skeletons_inline_paging_radio_ui(mzt_renderer *rnd, int width, int height) {
+    bool ok = false;
+    mzt_ui *u = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    mzt_ipc *c = mzt_ipc_create();
+    mzt_access *acc = mzt_access_create();
+    int sv[2] = {-1, -1};
+    const char *fail_step = "init";
+    if (!u || !c || !acc) goto cleanup;
+    mzt_ui_attach_renderer(u, rnd);
+    mzt_ui_apply_preset(u, MZT_PRESET_CLASSIC, true);
+    mzt_ui_set_theme(u, MZT_THEME_DARK);
+
+    /* 1. Status bar job gating: radio_loading and dynamic_queue_loading must NOT trigger status bar. */
+    {
+        mzt_ipc_state probe = {0};
+        probe.conn = MZT_CONN_CONNECTED;
+        probe.protocol_version = 2;
+        probe.radio_loading = true;
+        probe.dynamic_queue_loading = true;
+        if (mzt_ipc_has_active_job(&probe)) { fail_step = "active_job_radio_dyn"; goto cleanup; }
+        umber_frame uf = {0};
+        gishur_box sb = {0};
+        if (!mzt_ui_build_frame(u, width, height, &probe, rnd, &uf) ||
+            mzt_find_box(&u->last_gframe, ID_STATUS_BAR, &sb)) {
+            fail_step = "status_bar_hidden_for_radio_dyn";
+            goto cleanup;
+        }
+        probe.scan_running = true;
+        if (!mzt_ipc_has_active_job(&probe)) { fail_step = "active_job_scan"; goto cleanup; }
+        probe.scan_running = false;
+        probe.backfill_running = true;
+        if (!mzt_ipc_has_active_job(&probe)) { fail_step = "active_job_backfill"; goto cleanup; }
+        probe.backfill_running = false;
+        probe.analysis_running = true;
+        if (!mzt_ipc_has_active_job(&probe)) { fail_step = "active_job_analysis"; goto cleanup; }
+    }
+
+    /* 2. Skeleton wave math: rest/peak alpha for dark/light, diagonal phase, reduced-motion & 10s freeze. */
+    {
+        uint8_t dark_rest = mzt_skel_bar_alpha(true, true, 900.0, 0.0f, 0.0f, 1.0f);
+        uint8_t light_rest = mzt_skel_bar_alpha(false, true, 900.0, 0.0f, 0.0f, 1.0f);
+        uint8_t dark_t0 = mzt_skel_bar_alpha(true, false, 0.0, 0.0f, 0.0f, 1.0f);
+        uint8_t dark_peak = mzt_skel_bar_alpha(true, false, 900.0, 0.0f, 0.0f, 1.0f);
+        uint8_t light_peak = mzt_skel_bar_alpha(false, false, 900.0, 0.0f, 0.0f, 1.0f);
+        uint8_t dark_diag = mzt_skel_bar_alpha(true, false, 900.0, 700.0f, 0.0f, 1.0f);
+        if (dark_rest != 20U || light_rest != 18U || dark_t0 != 20U ||
+            dark_peak != 34U || light_peak != 30U || dark_diag != 20U) {
+            fail_step = "skel_alpha_math";
+            goto cleanup;
+        }
+        /* Width clamping to col_w - 16 px and empty rating column. */
+        /* Width clamping to col_w - 16 px and empty rating column. */
+        if (mzt_skel_col_width(0, COL_KIND_RATING, 100.0f) != 0.0f ||
+            mzt_skel_col_width(3, COL_KIND_TITLE, 100.0f) != 84.0f ||
+            mzt_skel_col_width(0, COL_KIND_INDEX, 48.0f) != 14.0f ||
+            mzt_skel_col_width(0, COL_KIND_DURATION, 70.0f) != 28.0f ||
+            mzt_skel_col_width(0, COL_KIND_YEAR, 58.0f) != 28.0f) {
+            fail_step = "skel_col_width";
+            goto cleanup;
+        }
+        /* Local-read reveal timing: 0 during first 100 ms, linear fade over next 120 ms, 1.0 at >= 220 ms. */
+        u->skel_test_now_ms = 20000.0;
+        u->skel_now_ms = 20000.0;
+        u->skel_deadline_ns = 0ULL;
+        u->system_reduced_motion = false;
+        float f0 = mzt_skel_local_fade(u, 0xABCD1234ULL);
+        bool woke_at_100 = (u->skel_deadline_ns != 0ULL);
+        u->skel_now_ms = 20160.0;
+        float f_mid = mzt_skel_local_fade(u, 0xABCD1234ULL);
+        u->skel_now_ms = 20225.0;
+        float f_full = mzt_skel_local_fade(u, 0xABCD1234ULL);
+        if (f0 != 0.0f || !woke_at_100 || fabsf(f_mid - 0.5f) > 0.02f || f_full != 1.0f) {
+            fail_step = "skel_local_read_fade";
+            goto cleanup;
+        }
+        for (int swi = 0; swi < 4; ++swi) {
+            u->skel_local_waits[swi].key = 0ULL;
+            u->skel_local_waits[swi].since_ms = 0.0;
+            u->skel_local_waits[swi].seen = false;
+        }
+    }
+
+    /* 3. Socket-backed IPC + Pending/5s/Failed/Cancel Extension Radio + Queue Traps. */
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) { fail_step = "socketpair"; goto cleanup; }
+    if (!mzt_ipc_attach_smoke_socket(c, sv[0])) { close(sv[0]); fail_step = "attach_socket"; goto cleanup; }
+    sv[0] = -1;
+    const mzt_ipc_state *st = mzt_ipc_get_state(c);
+
+    const char *hello_lines[] = {
+        "{\"ok\":true,\"protocol_version\":2,\"multiplexed_requests\":true}",
+        "{\"ok\":true,\"subscribed\":true}",
+        "{\"ok\":true,\"queue_revision\":9,\"queue_index\":1,\"queue_autoplay_source\":\"Old Local\","
+            "\"queue_source\":{\"id\":\"sess-r1\"},\"queue_radio_start\":null}",
+        "{\"ok\":true,\"revision\":9,\"offset\":0,\"total\":2,\"tracks\":["
+            "{\"index\":0,\"occurrence_id\":\"prev-occ-0\",\"title\":\"Previous First Track\",\"artist\":\"Prev Artist\","
+            "\"album\":\"Prev Album\",\"path\":\"/tmp/prev.flac\"},"
+            "{\"index\":1,\"occurrence_id\":\"seed-occ-1\",\"title\":\"Seed Song\",\"artist\":\"Seed Artist\","
+            "\"album\":\"Seed Album\",\"path\":\"muzaiten-ext://ext.demo/track/1\","
+            "\"extension_radio\":{\"extension_id\":\"ext.demo\",\"connection_id\":\"conn-1\","
+            "\"connection_generation\":1,\"process_generation\":1}}]}",
+    };
+    for (size_t i = 0; i < sizeof(hello_lines) / sizeof(hello_lines[0]); ++i) {
+        size_t len = strlen(hello_lines[i]);
+        if (write(sv[1], hello_lines[i], len) != (ssize_t)len || write(sv[1], "\n", 1) != 1) {
+            fail_step = "write_hello";
+            goto cleanup;
+        }
+        (void)mzt_ipc_poll(c, 0);
+    }
+
+    /* 3a. Toast suppression when Queue is visible vs kept when Queue is hidden. */
+    mzt_ui_set_view(u, MZT_VIEW_SEARCH);
+    u->layout.show_right_sidebar = false;
+    {
+        mzt_extension_session sess = {0};
+        cat_copy(sess.extension_id, sizeof(sess.extension_id), "ext.demo");
+        cat_copy(sess.connection_id, sizeof(sess.connection_id), "conn-1");
+        sess.connection_generation = 1;
+        sess.process_generation = 1;
+        if (!mzt_ipc_start_extension_radio(c, "seed-occ-1", &sess)) {
+            fail_step = "start_ext_radio_hidden";
+            goto cleanup;
+        }
+        /* Read request_id from wire. */
+        char wire[4096] = "";
+        (void)mzt_ipc_poll(c, 0);
+        ssize_t wn = recv(sv[1], wire, sizeof(wire) - 1U, MSG_DONTWAIT);
+        uint64_t req_id = 0;
+        if (wn > 0) {
+            wire[wn] = '\0';
+            char *p = wire;
+            while (p && *p) {
+                char *nl = strchr(p, '\n');
+                size_t l = nl ? (size_t)(nl - p) : strlen(p);
+                mzt_json *doc = mzt_json_parse(p, l);
+                if (doc && strcmp(mzt_json_str(mzt_json_get(doc, "command"), ""), "extension-radio-start") == 0) {
+                    req_id = mzt_json_u64(mzt_json_get(doc, "request_id"), 0ULL);
+                }
+                mzt_json_free(doc);
+                p = nl ? (nl + 1) : NULL;
+            }
+        }
+        if (req_id == 0ULL) { fail_step = "ext_radio_req_id_hidden"; goto cleanup; }
+        char reply[1024];
+        snprintf(reply, sizeof(reply),
+                 "{\"request_id\":%llu,\"ok\":true,\"started\":true,\"pending\":true,"
+                 "\"status\":{\"queue_revision\":9,\"queue_radio_start\":{\"id\":42,\"state\":\"pending\","
+                 "\"seed_occurrence_id\":\"seed-occ-1\",\"source\":\"Demo Stream\","
+                 "\"label\":\"Mix\",\"error\":\"\"}}}\n",
+                 (unsigned long long)req_id);
+        if (write(sv[1], reply, strlen(reply)) != (ssize_t)strlen(reply)) { fail_step = "write_reply_hidden"; goto cleanup; }
+        (void)mzt_ipc_poll(c, 0);
+        if (mzt_ipc_queue_mutation_pending(c)) { fail_step = "mutation_pending_not_cleared"; goto cleanup; }
+        umber_frame uf = {0};
+        if (!mzt_ui_build_frame(u, width, height, st, rnd, &uf) ||
+            strcmp(u->status_notice, "Started Extension Radio") != 0) {
+            fail_step = "toast_kept_when_queue_hidden";
+            goto cleanup;
+        }
+    }
+
+    uint64_t inflight_q_req_id = 0ULL;
+    /* Now with Queue visible: toast must be dropped. */
+    u->status_notice[0] = '\0';
+    mzt_ui_set_view(u, MZT_VIEW_QUEUE);
+    {
+        mzt_extension_session sess = {0};
+        cat_copy(sess.extension_id, sizeof(sess.extension_id), "ext.demo");
+        cat_copy(sess.connection_id, sizeof(sess.connection_id), "conn-1");
+        sess.connection_generation = 1;
+        sess.process_generation = 1;
+        if (!mzt_ipc_start_extension_radio(c, "seed-occ-1", &sess)) {
+            fail_step = "start_ext_radio_visible";
+            goto cleanup;
+        }
+        char wire[4096] = "";
+        (void)mzt_ipc_poll(c, 0);
+        ssize_t wn = recv(sv[1], wire, sizeof(wire) - 1U, MSG_DONTWAIT);
+        uint64_t req_id = 0;
+        if (wn > 0) {
+            wire[wn] = '\0';
+            char *p = wire;
+            while (p && *p) {
+                char *nl = strchr(p, '\n');
+                size_t l = nl ? (size_t)(nl - p) : strlen(p);
+                mzt_json *doc = mzt_json_parse(p, l);
+                if (doc && strcmp(mzt_json_str(mzt_json_get(doc, "command"), ""), "extension-radio-start") == 0) {
+                    req_id = mzt_json_u64(mzt_json_get(doc, "request_id"), 0ULL);
+                }
+                mzt_json_free(doc);
+                p = nl ? (nl + 1) : NULL;
+            }
+        }
+        char reply[1024];
+        snprintf(reply, sizeof(reply),
+                 "{\"request_id\":%llu,\"ok\":true,\"started\":true,\"pending\":true,"
+                 "\"status\":{\"queue\":{\"revision\":10,\"count\":1,\"current_index\":0,"
+                 "\"queue_radio_start\":{\"id\":43,\"state\":\"pending\","
+                 "\"seed_occurrence_id\":\"seed-occ-1\",\"source\":\"Demo Stream\","
+                 "\"label\":\"Mix\",\"error\":\"\"}}}}\n",
+                 (unsigned long long)req_id);
+        if (write(sv[1], reply, strlen(reply)) != (ssize_t)strlen(reply)) { fail_step = "write_reply_visible"; goto cleanup; }
+        (void)mzt_ipc_poll(c, 0);
+        /* Drain any automatic queue slice fetch and capture its request_id if still in flight. */
+        char drain_buf[4096] = "";
+        ssize_t dn = recv(sv[1], drain_buf, sizeof(drain_buf) - 1U, MSG_DONTWAIT);
+        if (dn > 0) {
+            drain_buf[dn] = '\0';
+            char *dp = drain_buf;
+            while (dp && *dp) {
+                char *nl = strchr(dp, '\n');
+                size_t l = nl ? (size_t)(nl - dp) : strlen(dp);
+                mzt_json *doc = mzt_json_parse(dp, l);
+                if (doc && strcmp(mzt_json_str(mzt_json_get(doc, "command"), ""), "queue") == 0) {
+                    inflight_q_req_id = mzt_json_u64(mzt_json_get(doc, "request_id"), 0ULL);
+                }
+                mzt_json_free(doc);
+                dp = nl ? (nl + 1) : NULL;
+            }
+        }
+    }
+
+    /* 3b. Pending divider at sep == total (1), row 0 shows selected seed even while slice is stale
+     * (rev 9 != rev 10), source from queue_radio_start.source (NOT queue_autoplay_source),
+     * viewport-filling skeletons with 0 scroll extent, 50ms deadline (NOT continuous frames),
+     * unfocused-visible still animating, reduced-motion freeze, 10s freeze, and accessibility single status node. */
+    {
+        double base_t = st->radio_start_since_ms > 0.0 ? st->radio_start_since_ms : mzt_now_ms();
+        u->skel_test_now_ms = base_t + 100.0;
+        u->system_reduced_motion = false;
+        umber_frame uf = {0};
+        if (!mzt_ui_build_frame(u, width, height, st, rnd, &uf)) { fail_step = "build_pending_q"; goto cleanup; }
+        if (u->status_notice[0] != '\0') { fail_step = "toast_not_dropped_when_queue_visible"; goto cleanup; }
+        if (mzt_queue_sep_row(u, st) != 1 || u->last_list_max_scroll != 0.0) {
+            fail_step = "pending_sep_or_scroll_extent";
+            goto cleanup;
+        }
+        /* Row 0 must show Seed Song (from seed_occurrence_id), NOT Previous First Track from stale rev 9 slice. */
+        if (u->vis_row_count < 1 || strcmp(u->vis_rows[0].title, "Seed Song") != 0 ||
+            strcmp(u->vis_rows[0].occurrence_id, "seed-occ-1") != 0 ||
+            smoke_frame_has_text(&uf, 0U, "Previous First Track")) {
+            fail_step = "pending_stale_slice_showed_wrong_seed";
+            goto cleanup;
+        }
+        if (!smoke_frame_has_text(&uf, 0U, "Demo Stream") ||
+            smoke_frame_has_text(&uf, 0U, "Old Local") ||
+            smoke_frame_has_text(&uf, 0U, "Still loading radio...")) {
+            fail_step = "pending_divider_source_lt5s";
+            goto cleanup;
+        }
+        /* Must schedule 50ms deadline (unfocused visible window has no focus gate!) and NEVER continuous frames. */
+        if (!u->skel_drawn_this_frame || u->skel_deadline_ns == 0ULL ||
+            mzt_skel_wait_ms(u, 250) > 50 || mzt_ui_needs_continuous_frames(u)) {
+            fail_step = "skel_50ms_deadline_or_continuous";
+            goto cleanup;
+        }
+        /* Verify vis_rows: row 0 = seed, row 1 = separator, rows 2+ = skeleton (is_skeleton && !is_separator). */
+        if (u->vis_row_count < 4 ||
+            u->vis_rows[0].global_index != 0 || u->vis_rows[0].is_skeleton || u->vis_rows[0].is_separator ||
+            !u->vis_rows[1].is_separator || u->vis_rows[1].is_skeleton ||
+            !u->vis_rows[2].is_skeleton || u->vis_rows[2].is_separator || u->vis_rows[2].renders_artwork) {
+            fail_step = "pending_vis_rows_flags";
+            goto cleanup;
+        }
+        /* Trap 3 & 4: right-click skeleton row does NOT open Hide separator; left-click does NOT select it. */
+        gishur_box skel_b = {0};
+        if (!mzt_ui_find_node_box(u, ID_ROW_BASE + 2ULL * 16ULL, &skel_b)) {
+            fail_step = "skel_row_box";
+            goto cleanup;
+        }
+        if (mzt_ui_open_context_menu_at(u, skel_b.x + 12.0f, skel_b.y + skel_b.height * 0.5f, st) ||
+            u->ctx_menu.open) {
+            fail_step = "skel_right_click_opened_menu";
+            goto cleanup;
+        }
+        /* Trap 4 (drag/drop): dragging row 0 onto a skeleton row must NOT send a queue-move command. */
+        {
+            gishur_box seed_b = {0};
+            if (!mzt_ui_find_node_box(u, ID_ROW_BASE, &seed_b)) {
+                fail_step = "seed_row_box";
+                goto cleanup;
+            }
+            SDL_Event down = {.button = {.type = SDL_EVENT_MOUSE_BUTTON_DOWN, .button = SDL_BUTTON_LEFT,
+                .down = true, .clicks = 1, .x = seed_b.x + 20.0f, .y = seed_b.y + seed_b.height * 0.5f}};
+            SDL_Event move = {.motion = {.type = SDL_EVENT_MOUSE_MOTION, .state = SDL_BUTTON_LMASK,
+                .x = skel_b.x + 20.0f, .y = skel_b.y + skel_b.height * 0.5f}};
+            SDL_Event up = {.button = {.type = SDL_EVENT_MOUSE_BUTTON_UP, .button = SDL_BUTTON_LEFT,
+                .down = false, .clicks = 1, .x = skel_b.x + 20.0f, .y = skel_b.y + skel_b.height * 0.5f}};
+            (void)mzt_ui_handle_event(u, &down, c, NULL);
+            (void)mzt_ui_handle_event(u, &move, c, NULL);
+            if (u->row_drag_drop_row >= 0) {
+                fail_step = "skel_drag_drop_row_not_rejected";
+                goto cleanup;
+            }
+            (void)mzt_ui_handle_event(u, &up, c, NULL);
+            (void)mzt_ipc_poll(c, 0);
+            char drag_wire[2048] = "";
+            ssize_t dn = recv(sv[1], drag_wire, sizeof(drag_wire) - 1U, MSG_DONTWAIT);
+            if (dn > 0) {
+                drag_wire[dn] = '\0';
+                if (strstr(drag_wire, "\"queue-move\"") != NULL) {
+                    fail_step = "skel_drop_sent_queue_move";
+                    goto cleanup;
+                }
+            }
+        }
+        /* Trap 2: ui_access.c exposes ONE "Loading tracks" status node, NOT 50 separators. */
+        const ush_access_tree *tree = mzt_access_build(acc, u, st, width, height, true);
+        if (!tree) { fail_step = "access_tree_pending"; goto cleanup; }
+        int sep_cnt = 0, load_cnt = 0;
+        for (size_t i = 0; i < tree->count; ++i) {
+            if (strcmp(tree->nodes[i].role, "separator") == 0) sep_cnt++;
+            if (strcmp(tree->nodes[i].role, "status") == 0 &&
+                strcmp(tree->nodes[i].name, "Loading tracks") == 0) load_cnt++;
+        }
+        if (sep_cnt != 1 || load_cnt != 1) {
+            fail_step = "access_single_loading_status";
+            goto cleanup;
+        }
+
+        /* Context menu on pending divider captures request id 43 at open time; even if a newer request 44
+         * arrives before click, clicking the stale menu still sends queue-radio-cancel with id 43. */
+        gishur_box div_b = {0};
+        if (!mzt_ui_find_node_box(u, ID_ROW_BASE + 16ULL, &div_b) ||
+            !mzt_ui_open_context_menu_at(u, div_b.x + 12.0f, div_b.y + div_b.height * 0.5f, st) ||
+            !u->ctx_menu.open || u->ctx_menu.count < 1 ||
+            strcmp(u->ctx_menu.items[0].label, "Cancel radio") != 0) {
+            fail_step = "pending_divider_cancel_ctx";
+            goto cleanup;
+        }
+        const char *newer_radio_delta =
+            "{\"type\":\"delta\",\"domain\":\"queue\",\"queue_size\":1,\"queue_revision\":10,"
+            "\"queue_radio_start\":{\"id\":44,\"state\":\"pending\","
+            "\"seed_occurrence_id\":\"seed-occ-1\",\"source\":\"Demo Stream\","
+            "\"label\":\"Mix\",\"error\":\"\"}}\n";
+        if (write(sv[1], newer_radio_delta, strlen(newer_radio_delta)) != (ssize_t)strlen(newer_radio_delta)) {
+            fail_step = "write_newer_radio_delta";
+            goto cleanup;
+        }
+        (void)mzt_ipc_poll(c, 0);
+        if (!mzt_ui_invoke_ctx_action(u, 0, c, NULL)) { fail_step = "invoke_cancel_radio"; goto cleanup; }
+        char cwire[2048] = "";
+        (void)mzt_ipc_poll(c, 0);
+        ssize_t cn = recv(sv[1], cwire, sizeof(cwire) - 1U, MSG_DONTWAIT);
+        if (cn <= 0) { fail_step = "cancel_radio_wire_empty"; goto cleanup; }
+        cwire[cn] = '\0';
+        if (!strstr(cwire, "\"queue-radio-cancel\"") || !strstr(cwire, "\"id\":43") ||
+            strstr(cwire, "\"id\":44") != NULL) {
+            fail_step = "cancel_radio_wire_payload";
+            goto cleanup;
+        }
+
+        /* >= 5 s transition shows "Still loading radio..." on divider. */
+        u->skel_test_now_ms = base_t + 5200.0;
+        if (!mzt_ui_build_frame(u, width, height, st, rnd, &uf) ||
+            !smoke_frame_has_text(&uf, 0U, "Still loading radio...")) {
+            fail_step = "pending_5s_still_loading";
+            goto cleanup;
+        }
+
+        /* >= 10 s freezes skeleton motion and stops scheduling 50ms repaints. */
+        u->skel_test_now_ms = base_t + 11000.0;
+        if (!mzt_ui_build_frame(u, width, height, st, rnd, &uf) || u->skel_deadline_ns != 0ULL) {
+            fail_step = "skel_10s_freeze";
+            goto cleanup;
+        }
+
+        /* Reduced motion freezes shimmer (no 50ms deadline), even at t = 6000 ms (past 5s radio deadline). */
+        u->skel_since_ms = base_t;
+        u->skel_test_now_ms = base_t + 6000.0;
+        u->system_reduced_motion = true;
+        if (!mzt_ui_build_frame(u, width, height, st, rnd, &uf) || u->skel_deadline_ns != 0ULL) {
+            fail_step = "skel_reduced_motion_freeze";
+            goto cleanup;
+        }
+        u->system_reduced_motion = false;
+
+        /* Mirror check in Right Sidebar Queue while pending (>= 5 s): must ALSO show Seed Song, not Previous First Track. */
+        u->layout.show_right_sidebar = true;
+        u->layout.show_right_queue = true;
+        mzt_ui_set_view(u, MZT_VIEW_LIBRARY);
+        u->skel_test_now_ms = base_t + 5500.0;
+        if (!mzt_ui_build_frame(u, width, height, st, rnd, &uf) ||
+            u->vis_rs_row_count < 3 ||
+            strcmp(u->vis_rs_rows[0].title, "Seed Song") != 0 ||
+            strcmp(u->vis_rs_rows[0].occurrence_id, "seed-occ-1") != 0 ||
+            !u->vis_rs_rows[1].is_separator ||
+            !u->vis_rs_rows[2].is_skeleton || u->vis_rs_rows[2].is_separator ||
+            u->last_rs_queue_max_scroll != 0.0 ||
+            !smoke_frame_has_text(&uf, 0U, "Still loading radio...")) {
+            fail_step = "rs_queue_pending_mirror";
+            goto cleanup;
+        }
+
+        /* Sticky pending hold: commit delta uses real runtime nested status.queue.{revision,count}
+         * (no top-level queue_revision) and must advance revision 10 -> 11 without reverting it. */
+        const char *commit_delta =
+            "{\"type\":\"delta\",\"domain\":\"dynamic_queue\",\"status\":{\"queue\":{\"revision\":11,"
+            "\"count\":3,\"queue_generated_start_index\":1,\"queue_radio_start\":null}}}\n";
+        if (write(sv[1], commit_delta, strlen(commit_delta)) != (ssize_t)strlen(commit_delta)) {
+            fail_step = "write_commit_delta";
+            goto cleanup;
+        }
+        (void)mzt_ipc_poll(c, 0);
+        mzt_ui_set_view(u, MZT_VIEW_QUEUE);
+        if (!mzt_ui_build_frame(u, width, height, st, rnd, &uf) ||
+            !u->queue_radio_hold_pending || u->vis_row_count < 3 ||
+            strcmp(u->vis_rows[0].occurrence_id, "seed-occ-1") != 0 ||
+            strcmp(u->vis_rows[0].title, "Seed Song") != 0 ||
+            smoke_frame_has_text(&uf, 0U, "Previous First Track") ||
+            !u->vis_rows[1].is_separator || !u->vis_rows[2].is_skeleton) {
+            fail_step = "sticky_pending_hold_before_slice";
+            goto cleanup;
+        }
+        mzt_ui_set_view(u, MZT_VIEW_LIBRARY);
+        if (!mzt_ui_build_frame(u, width, height, st, rnd, &uf) ||
+            !u->queue_radio_hold_pending || u->vis_rs_row_count < 3 ||
+            strcmp(u->vis_rs_rows[0].occurrence_id, "seed-occ-1") != 0 ||
+            strcmp(u->vis_rs_rows[0].title, "Seed Song") != 0 ||
+            !u->vis_rs_rows[1].is_separator || !u->vis_rs_rows[2].is_skeleton) {
+            fail_step = "rs_sticky_pending_hold_before_slice";
+            goto cleanup;
+        }
+        mzt_ui_set_view(u, MZT_VIEW_QUEUE);
+        /* Once the matching revision-11 slice arrives, real rows replace skeletons immediately. */
+        uint64_t q11_req_id = inflight_q_req_id;
+        {
+            char qwire[4096] = "";
+            ssize_t qn = recv(sv[1], qwire, sizeof(qwire) - 1U, MSG_DONTWAIT);
+            if (qn > 0) {
+                qwire[qn] = '\0';
+                char *qp = qwire;
+                while (qp && *qp) {
+                    char *nl = strchr(qp, '\n');
+                    size_t l = nl ? (size_t)(nl - qp) : strlen(qp);
+                    mzt_json *doc = mzt_json_parse(qp, l);
+                    if (doc && strcmp(mzt_json_str(mzt_json_get(doc, "command"), ""), "queue") == 0) {
+                        q11_req_id = mzt_json_u64(mzt_json_get(doc, "request_id"), 0ULL);
+                    }
+                    mzt_json_free(doc);
+                    qp = nl ? (nl + 1) : NULL;
+                }
+            }
+        }
+        char slice_11[1024];
+        snprintf(slice_11, sizeof(slice_11),
+                 "{\"request_id\":%llu,\"ok\":true,\"revision\":11,\"offset\":0,\"total\":3,\"tracks\":["
+                 "{\"index\":0,\"occurrence_id\":\"seed-occ-1\",\"title\":\"Seed Song\",\"is_generated\":false,"
+                 "\"extension_radio\":{\"extension_id\":\"ext.demo\",\"connection_id\":\"conn-1\","
+                 "\"connection_generation\":1,\"process_generation\":1}},"
+                 "{\"index\":1,\"occurrence_id\":\"rec-1\",\"title\":\"Rec 1\",\"is_generated\":true},"
+                 "{\"index\":2,\"occurrence_id\":\"rec-2\",\"title\":\"Rec 2\",\"is_generated\":true}]}\n",
+                 (unsigned long long)q11_req_id);
+        if (write(sv[1], slice_11, strlen(slice_11)) != (ssize_t)strlen(slice_11)) {
+            fail_step = "write_slice_11";
+            goto cleanup;
+        }
+        (void)mzt_ipc_poll(c, 0);
+        if (!mzt_ui_build_frame(u, width, height, st, rnd, &uf) ||
+            u->queue_radio_hold_pending || u->skel_drawn_this_frame ||
+            u->vis_row_count != 4 || u->vis_rows[2].is_skeleton ||
+            u->vis_rows[2].global_index != 1 || u->vis_rows[3].global_index != 2) {
+            fail_step = "real_rows_replace_skeletons_immediately";
+            goto cleanup;
+        }
+    }
+
+    /* 3c. Failed state ("failed") shows "Could not load radio" + Retry button in both Queue and RS Queue. */
+    {
+        const char *fail_ev =
+            "{\"type\":\"delta\",\"domain\":\"dynamic_queue\",\"status\":{\"queue\":{\"revision\":11,\"count\":1,"
+            "\"queue_generated_start_index\":-1,\"queue_radio_start\":"
+            "{\"id\":43,\"state\":\"failed\",\"seed_occurrence_id\":\"seed-occ-1\","
+            "\"source\":\"Demo Stream\",\"label\":\"Mix\",\"error\":\"Radio failed\"}}}}\n";
+        if (write(sv[1], fail_ev, strlen(fail_ev)) != (ssize_t)strlen(fail_ev)) { fail_step = "write_fail_ev"; goto cleanup; }
+        (void)mzt_ipc_poll(c, 0);
+
+        umber_frame uf = {0};
+        mzt_ui_set_view(u, MZT_VIEW_QUEUE);
+        if (!mzt_ui_build_frame(u, width, height, st, rnd, &uf) ||
+            !smoke_frame_has_text(&uf, 0U, "Could not load radio") ||
+            !smoke_frame_has_text(&uf, 0U, "Retry") ||
+            u->last_queue_radio_retry_box.width <= 0.0f) {
+            fail_step = "queue_failed_divider";
+            goto cleanup;
+        }
+        const ush_access_tree *ftree = mzt_access_build(acc, u, st, width, height, true);
+        bool has_retry_btn = false;
+        for (size_t i = 0; ftree && i < ftree->count; ++i) {
+            if (strcmp(ftree->nodes[i].id, "queue/radio-retry") == 0 &&
+                strcmp(ftree->nodes[i].name, "Retry") == 0) has_retry_btn = true;
+        }
+        if (!has_retry_btn) { fail_step = "queue_failed_access_retry"; goto cleanup; }
+
+        /* Clicking Retry on the failed divider sends extension-radio-start for the seed. */
+        {
+            char drain_b[4096];
+            while (recv(sv[1], drain_b, sizeof(drain_b), MSG_DONTWAIT) > 0) {}
+            SDL_Event clk = {.button = {
+                .type = SDL_EVENT_MOUSE_BUTTON_DOWN, .button = SDL_BUTTON_LEFT, .down = true, .clicks = 1,
+                .x = u->last_queue_radio_retry_box.x + u->last_queue_radio_retry_box.width * 0.5f,
+                .y = u->last_queue_radio_retry_box.y + u->last_queue_radio_retry_box.height * 0.5f,
+            }};
+            (void)mzt_ui_handle_event(u, &clk, c, NULL);
+            (void)mzt_ipc_poll(c, 0);
+            char rwire[2048] = "";
+            ssize_t rn = recv(sv[1], rwire, sizeof(rwire) - 1U, MSG_DONTWAIT);
+            if (rn <= 0) { fail_step = "failed_retry_wire_empty"; goto cleanup; }
+            rwire[rn] = '\0';
+            if (!strstr(rwire, "\"extension-radio-start\"") || !strstr(rwire, "\"seed-occ-1\"")) {
+                fail_step = "failed_retry_wire_payload";
+                goto cleanup;
+            }
+            /* Complete the retry request so later queue fetches are not blocked behind it. */
+            uint64_t retry_req_id = 0ULL;
+            char *rp = rwire;
+            while (rp && *rp) {
+                char *nl = strchr(rp, '\n');
+                size_t l = nl ? (size_t)(nl - rp) : strlen(rp);
+                mzt_json *doc = mzt_json_parse(rp, l);
+                if (doc && strcmp(mzt_json_str(mzt_json_get(doc, "command"), ""), "extension-radio-start") == 0) {
+                    retry_req_id = mzt_json_u64(mzt_json_get(doc, "request_id"), 0ULL);
+                }
+                mzt_json_free(doc);
+                rp = nl ? (nl + 1) : NULL;
+            }
+            if (retry_req_id > 0ULL) {
+                char rrep[256];
+                snprintf(rrep, sizeof(rrep), "{\"request_id\":%llu,\"ok\":true,\"started\":false}\n",
+                         (unsigned long long)retry_req_id);
+                if (write(sv[1], rrep, strlen(rrep)) != (ssize_t)strlen(rrep)) {
+                    fail_step = "write_retry_ack";
+                    goto cleanup;
+                }
+                (void)mzt_ipc_poll(c, 0);
+            }
+        }
+
+        /* Mirror in Right Sidebar Queue. */
+        u->layout.show_right_sidebar = true;
+        u->layout.show_right_queue = true;
+        mzt_ui_set_view(u, MZT_VIEW_LIBRARY);
+        if (!mzt_ui_build_frame(u, width, height, st, rnd, &uf) ||
+            !smoke_frame_has_text(&uf, 0U, "Could not load radio") ||
+            u->last_rs_radio_retry_box.width <= 0.0f) {
+            fail_step = "rs_queue_failed_divider";
+            goto cleanup;
+        }
+
+        /* 3d. Reordering seed to index 1 while queue_radio_start is active must NOT duplicate the seed on row 0. */
+        uint64_t q12_req_id = 0ULL;
+        const char *reordered_delta =
+            "{\"type\":\"delta\",\"domain\":\"queue\",\"status\":{\"queue\":{\"revision\":12,\"count\":2,"
+            "\"queue_generated_start_index\":-1,\"queue_radio_start\":"
+            "{\"id\":45,\"state\":\"failed\",\"seed_occurrence_id\":\"seed-occ-1\","
+            "\"source\":\"Demo Stream\",\"label\":\"Mix\",\"error\":\"Radio failed\"}}}}\n";
+        if (write(sv[1], reordered_delta, strlen(reordered_delta)) != (ssize_t)strlen(reordered_delta)) {
+            fail_step = "write_reordered_delta";
+            goto cleanup;
+        }
+        (void)mzt_ipc_poll(c, 0);
+        for (int tries = 0; tries < 2 && q12_req_id == 0ULL; ++tries) {
+            if (tries == 1) {
+                (void)mzt_ipc_fetch_queue(c, 0, 512, false);
+                (void)mzt_ipc_poll(c, 0);
+            }
+            for (;;) {
+                char qwire[4096] = "";
+                ssize_t qn = recv(sv[1], qwire, sizeof(qwire) - 1U, MSG_DONTWAIT);
+                if (qn <= 0) break;
+                qwire[qn] = '\0';
+                char *qp = qwire;
+                while (qp && *qp) {
+                    char *nl = strchr(qp, '\n');
+                    size_t l = nl ? (size_t)(nl - qp) : strlen(qp);
+                    mzt_json *doc = mzt_json_parse(qp, l);
+                    if (doc && strcmp(mzt_json_str(mzt_json_get(doc, "command"), ""), "queue") == 0) {
+                        q12_req_id = mzt_json_u64(mzt_json_get(doc, "request_id"), 0ULL);
+                    }
+                    mzt_json_free(doc);
+                    qp = nl ? (nl + 1) : NULL;
+                }
+            }
+        }
+        if (q12_req_id == 0ULL) { fail_step = "q12_req_id_missing"; goto cleanup; }
+        char slice_12[1024];
+        snprintf(slice_12, sizeof(slice_12),
+                 "{\"request_id\":%llu,\"ok\":true,\"revision\":12,\"offset\":0,\"total\":2,\"tracks\":["
+                 "{\"index\":0,\"occurrence_id\":\"other-occ-0\",\"title\":\"Other Track\",\"artist\":\"Other\"},"
+                 "{\"index\":1,\"occurrence_id\":\"seed-occ-1\",\"title\":\"Seed Song\",\"artist\":\"Seed\","
+                 "\"extension_radio\":{\"extension_id\":\"ext.demo\",\"connection_id\":\"conn-1\","
+                 "\"connection_generation\":1,\"process_generation\":1}}]}\n",
+                 (unsigned long long)q12_req_id);
+        if (write(sv[1], slice_12, strlen(slice_12)) != (ssize_t)strlen(slice_12)) {
+            fail_step = "write_slice_12";
+            goto cleanup;
+        }
+        (void)mzt_ipc_poll(c, 0);
+        mzt_ui_set_view(u, MZT_VIEW_QUEUE);
+        if (!mzt_ui_build_frame(u, width, height, st, rnd, &uf) ||
+            u->vis_row_count < 3 ||
+            strcmp(u->vis_rows[0].occurrence_id, "other-occ-0") != 0 ||
+            strcmp(u->vis_rows[1].occurrence_id, "seed-occ-1") != 0) {
+            fail_step = "reordered_seed_duplicated_in_queue";
+            goto cleanup;
+        }
+        mzt_ui_set_view(u, MZT_VIEW_LIBRARY);
+        if (!mzt_ui_build_frame(u, width, height, st, rnd, &uf) ||
+            u->vis_rs_row_count < 3 ||
+            strcmp(u->vis_rs_rows[0].occurrence_id, "other-occ-0") != 0 ||
+            strcmp(u->vis_rs_rows[1].occurrence_id, "seed-occ-1") != 0) {
+            fail_step = "reordered_seed_duplicated_in_rs_queue";
+            goto cleanup;
+        }
+
+        /* 3e. Stale Retry context menu AND stale inline/accessible Retry button must NOT target a replaced request. */
+        mzt_ui_set_view(u, MZT_VIEW_QUEUE);
+        if (!mzt_ui_build_frame(u, width, height, st, rnd, &uf)) { fail_step = "build_before_stale_retry"; goto cleanup; }
+        const ush_access_tree *tree45 = mzt_access_build(acc, u, st, width, height, true);
+        if (!tree45) { fail_step = "access_tree_45"; goto cleanup; }
+        uint64_t rev45 = tree45->revision;
+        gishur_box retry45_box = u->last_queue_radio_retry_box;
+        if (retry45_box.width <= 0.0f || u->last_queue_radio_retry_req_id != 45) {
+            fail_step = "retry45_box_or_req_id";
+            goto cleanup;
+        }
+        gishur_box fdiv_b = {0};
+        if (!mzt_ui_find_node_box(u, ID_ROW_BASE + 2ULL * 16ULL, &fdiv_b) ||
+            !mzt_ui_open_context_menu_at(u, fdiv_b.x + 12.0f, fdiv_b.y + fdiv_b.height * 0.5f, st) ||
+            !u->ctx_menu.open || u->ctx_menu.count < 1 ||
+            strcmp(u->ctx_menu.items[0].label, "Retry") != 0) {
+            fail_step = "open_failed_retry_ctx";
+            goto cleanup;
+        }
+        /* Replace failed request 45 (seed-occ-1) with failed request 46 (other-occ-0). */
+        const char *replace_fail_delta =
+            "{\"type\":\"delta\",\"domain\":\"dynamic_queue\",\"status\":{\"queue\":{\"revision\":12,\"count\":2,"
+            "\"queue_radio_start\":{\"id\":46,\"state\":\"failed\",\"seed_occurrence_id\":\"other-occ-0\","
+            "\"source\":\"Demo Stream\",\"label\":\"Mix\",\"error\":\"Radio failed\"}}}}\n";
+        if (write(sv[1], replace_fail_delta, strlen(replace_fail_delta)) != (ssize_t)strlen(replace_fail_delta)) {
+            fail_step = "write_replace_fail_delta";
+            goto cleanup;
+        }
+        (void)mzt_ipc_poll(c, 0);
+        {
+            char drain_b[4096];
+            while (recv(sv[1], drain_b, sizeof(drain_b), MSG_DONTWAIT) > 0) {}
+            /* Clicking stale context menu Retry (captured id 45) must send nothing. */
+            (void)mzt_ui_invoke_ctx_action(u, 0, c, NULL);
+            /* Clicking cached inline Retry button box (drawn for id 45) before redraw must send nothing. */
+            SDL_Event stale_clk = {.button = {
+                .type = SDL_EVENT_MOUSE_BUTTON_DOWN, .button = SDL_BUTTON_LEFT, .down = true, .clicks = 1,
+                .x = retry45_box.x + retry45_box.width * 0.5f,
+                .y = retry45_box.y + retry45_box.height * 0.5f,
+            }};
+            (void)mzt_ui_handle_event(u, &stale_clk, c, NULL);
+            (void)mzt_ipc_poll(c, 0);
+            char swire[2048] = "";
+            ssize_t sn = recv(sv[1], swire, sizeof(swire) - 1U, MSG_DONTWAIT);
+            if (sn > 0) {
+                swire[sn] = '\0';
+                if (strstr(swire, "\"extension-radio-start\"") != NULL) {
+                    fail_step = "stale_retry_started_radio";
+                    goto cleanup;
+                }
+            }
+            /* Rebuilding frame + access tree for request 46 must bump accessibility revision. */
+            if (!mzt_ui_build_frame(u, width, height, st, rnd, &uf)) { fail_step = "build_after_req46"; goto cleanup; }
+            const ush_access_tree *tree46 = mzt_access_build(acc, u, st, width, height, true);
+            if (!tree46 || tree46->revision == rev45) {
+                fail_step = "access_rev_did_not_bump_on_req46";
+                goto cleanup;
+            }
+        }
+
+        /* 3f. Empty-table Library local-read skeleton at 300 ms must expose a Loading tracks access status node. */
+        {
+            mzt_ipc_state *ls = (mzt_ipc_state *)calloc(1U, sizeof(mzt_ipc_state));
+            if (!ls) { fail_step = "lib_skel_oom"; goto cleanup; }
+            ls->conn = MZT_CONN_CONNECTED;
+            ls->protocol_version = 2;
+            ls->lib_tracks_loading = true;
+            ls->lib_tracks_loaded = false;
+            ls->lib_track_count = 0;
+            mzt_ui_set_view(u, MZT_VIEW_LIBRARY);
+            u->layout.show_right_sidebar = false;
+            double lib_t = mzt_now_ms() + 20000.0;
+            u->skel_test_now_ms = lib_t;
+            if (!mzt_ui_build_frame(u, width, height, ls, rnd, &uf)) {
+                free(ls);
+                fail_step = "lib_skel_frame0";
+                goto cleanup;
+            }
+            u->skel_test_now_ms = lib_t + 300.0;
+            if (!mzt_ui_build_frame(u, width, height, ls, rnd, &uf) ||
+                !u->list_local_loading_skel) {
+                free(ls);
+                fail_step = "lib_skel_300ms";
+                goto cleanup;
+            }
+            const ush_access_tree *ltree = mzt_access_build(acc, u, ls, width, height, true);
+            int lib_load_cnt = 0;
+            for (size_t i = 0; ltree && i < ltree->count; ++i) {
+                if (strcmp(ltree->nodes[i].role, "status") == 0 &&
+                    strcmp(ltree->nodes[i].name, "Loading tracks") == 0) lib_load_cnt++;
+            }
+            free(ls);
+            if (lib_load_cnt != 1) {
+                fail_step = "lib_skel_access_status_missing";
+                goto cleanup;
+            }
+        }
+    }
+
+    /* 4. Extension detail: fixed overlay footer fbox removed (vp_h unchanged), reserved skeleton tail
+     * does NOT change last_ext_real_max_scroll or ext_vis_order, End jumps to real rows,
+     * no skeletons on quiet_refresh or saved_tail, and loading_visit never modifies ext_scroll_y. */
+    {
+        mzt_ipc_state *es = (mzt_ipc_state *)calloc(1U, sizeof(mzt_ipc_state));
+        mzt_ext_item *eitems = (mzt_ext_item *)calloc(60U, sizeof(mzt_ext_item));
+        int *ridxs = (int *)calloc(60U, sizeof(int));
+        mzt_ext_section esec = {0};
+        if (!es || !eitems || !ridxs) { free(es); free(eitems); free(ridxs); fail_step = "ext_oom"; goto cleanup; }
+        es->conn = MZT_CONN_CONNECTED;
+        es->protocol_version = 2;
+        es->extensions_loaded = true;
+        es->ext_route_open = true;
+        es->ext_in_detail = true;
+        es->ext_has_detail_root = true;
+        es->ext_content_id = 77ULL;
+        es->ext_items_rev = 1ULL;
+        es->ext_total_count = 120;
+        cat_copy(es->ext_collection_kind, sizeof(es->ext_collection_kind), "finite");
+        cat_copy(es->ext_detail_root.kind, sizeof(es->ext_detail_root.kind), "playlist");
+        cat_copy(es->ext_detail_root.title, sizeof(es->ext_detail_root.title), "Long Playlist");
+        for (int i = 0; i < 60; ++i) {
+            snprintf(eitems[i].title, sizeof(eitems[i].title), "Track %02d", i + 1);
+            snprintf(eitems[i].artist, sizeof(eitems[i].artist), "Artist %02d", i + 1);
+            eitems[i].playable = true;
+            eitems[i].duration_sec = 180.0;
+            ridxs[i] = i;
+        }
+        esec.is_list = true;
+        esec.row_indices = ridxs;
+        esec.row_count = 60;
+        es->ext_items = eitems;
+        es->ext_item_count = 60U;
+        es->ext_sections = &esec;
+        es->ext_section_count = 1U;
+
+        mzt_ui_set_view(u, MZT_VIEW_EXTENSIONS);
+        u->ext_scroll_y = 0.0;
+        u->skel_test_now_ms = 50000.0;
+        umber_frame uf = {0};
+
+        /* Complete state (has_more = false): measure baseline ext_last_vp_h and real max scroll. */
+        es->ext_has_more = false;
+        if (!mzt_ui_build_frame(u, width, height, es, rnd, &uf)) {
+            free(ridxs); free(eitems); free(es); fail_step = "ext_complete_build"; goto cleanup;
+        }
+        float vp_h_complete = u->ext_last_vp_h;
+        double real_max_complete = u->last_ext_real_max_scroll;
+        if (smoke_frame_has_text(&uf, 0U, "Showing 60")) {
+            free(ridxs); free(eitems); free(es); fail_step = "ext_showing_text_removed"; goto cleanup;
+        }
+
+        /* Finite has_more = true: viewport height MUST stay identical (no fixed fbox),
+         * last_ext_real_max_scroll MUST stay identical (Trap 1), last_ext_max_scroll grows by reserved tail,
+         * and ext_vis_order_count stays 60 (Trap 4). */
+        es->ext_has_more = true;
+        cat_copy(es->ext_next_cursor, sizeof(es->ext_next_cursor), "page-2");
+        if (!mzt_ui_build_frame(u, width, height, es, rnd, &uf)) {
+            free(ridxs); free(eitems); free(es); fail_step = "ext_has_more_build"; goto cleanup;
+        }
+        if (fabsf(u->ext_last_vp_h - vp_h_complete) > 0.5f ||
+            fabs(u->last_ext_real_max_scroll - real_max_complete) > 0.5 ||
+            u->last_ext_max_scroll <= real_max_complete + 100.0 ||
+            u->ext_vis_order_count != 60) {
+            free(ridxs); free(eitems); free(es); fail_step = "ext_reserved_tail_invariants"; goto cleanup;
+        }
+
+        /* Scroll to bottom of real rows so skeleton tail is visible; verify single access status node. */
+        u->ext_scroll_y = u->last_ext_real_max_scroll + 120.0;
+        if (!mzt_ui_build_frame(u, width, height, es, rnd, &uf) || !u->skel_drawn_this_frame ||
+            u->ext_skel_tail_box.height <= 0.0f) {
+            free(ridxs); free(eitems); free(es); fail_step = "ext_skel_tail_visible"; goto cleanup;
+        }
+        const ush_access_tree *etree = mzt_access_build(acc, u, es, width, height, true);
+        int eload_cnt = 0;
+        for (size_t i = 0; etree && i < etree->count; ++i) {
+            if (strcmp(etree->nodes[i].id, "extensions/list-loading") == 0 &&
+                strcmp(etree->nodes[i].name, "Loading tracks") == 0) eload_cnt++;
+        }
+        if (eload_cnt != 1) {
+            free(ridxs); free(eitems); free(es); fail_step = "ext_access_single_loading"; goto cleanup;
+        }
+
+        /* No skeletons during ext_quiet_refresh or ext_saved_tail. */
+        es->ext_quiet_refresh = true;
+        if (!mzt_ui_build_frame(u, width, height, es, rnd, &uf) || u->skel_drawn_this_frame) {
+            free(ridxs); free(eitems); free(es); fail_step = "ext_quiet_refresh_no_skel"; goto cleanup;
+        }
+        es->ext_quiet_refresh = false;
+        es->ext_saved_tail = 10U;
+        if (!mzt_ui_build_frame(u, width, height, es, rnd, &uf) || u->skel_drawn_this_frame) {
+            free(ridxs); free(eitems); free(es); fail_step = "ext_saved_tail_no_skel"; goto cleanup;
+        }
+        es->ext_saved_tail = 0U;
+
+        /* Trap 5: loading_visit draws skeletons on frame 0 and NEVER modifies ext_scroll_y. */
+        u->ext_visit_restoring = true;
+        es->ext_loading = true;
+        u->ext_scroll_y = 321.5;
+        if (!mzt_ui_build_frame(u, width, height, es, rnd, &uf) ||
+            !u->skel_drawn_this_frame || fabs(u->ext_scroll_y - 321.5) > 0.01) {
+            free(ridxs); free(eitems); free(es); fail_step = "ext_loading_visit_preserves_scroll"; goto cleanup;
+        }
+        u->ext_visit_restoring = false;
+        es->ext_loading = false;
+
+        /* Unified failed and expired tails. */
+        es->ext_detail_load_failed = true;
+        u->ext_scroll_y = 100000.0;
+        if (!mzt_ui_build_frame(u, width, height, es, rnd, &uf) ||
+            !smoke_frame_has_text(&uf, 0U, "Could not load more tracks.") ||
+            !smoke_frame_has_text(&uf, 0U, "Retry")) {
+            free(ridxs); free(eitems); free(es); fail_step = "ext_failed_tail"; goto cleanup;
+        }
+        es->ext_cursor_expired = true;
+        u->ext_scroll_y = 100000.0;
+        if (!mzt_ui_build_frame(u, width, height, es, rnd, &uf) ||
+            !smoke_frame_has_text(&uf, 0U, "This list expired.") ||
+            !smoke_frame_has_text(&uf, 0U, "Refresh")) {
+            free(ridxs); free(eitems); free(es); fail_step = "ext_expired_tail"; goto cleanup;
+        }
+        free(ridxs);
+        free(eitems);
+        free(es);
+    }
+
+    ok = true;
+
+cleanup:
+    if (!ok) {
+        fprintf(stderr, "smoke-layout: skeletons_inline_paging_radio_ui failed at %s\n", fail_step);
+    }
+    if (sv[0] >= 0) close(sv[0]);
+    if (sv[1] >= 0) close(sv[1]);
+    mzt_access_destroy(acc);
+    mzt_ipc_destroy(c);
+    mzt_ui_destroy(u);
+    return ok;
+}
+
 bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                              int width, int height, const char *layout_roundtrip_path) {
     if (ui == NULL || ipc == NULL || rnd == NULL) return false;
@@ -9538,7 +10394,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
             const umber_command *cmd = &uf.commands[k];
             if (cmd->element == ID_BTN_LOAD_MORE && (!cmd->clip || cmd->clip > uf.clip_count)) q_ok = false;
         }
-        /* Healthy finite Queue hides the clickable footer button; loading shows passive muted text. */
+        /* Healthy finite Queue reserves inline skeleton rows and hides the clickable footer button. */
         syn_q2->dynamic_queue_has_more = true;
         syn_q2->queue_can_generate = false;
         cat_copy(syn_q2->queue_continuation_kind, sizeof(syn_q2->queue_continuation_kind), "finite");
@@ -9550,7 +10406,8 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         ui->queue_scroll_y = ui->last_list_max_scroll;
         q_ok = q_ok && mzt_ui_build_frame(ui, width, height, syn_q2, rnd, &uf) &&
                ui->last_queue_load_more_box.width == 0.0f &&
-               smoke_frame_has_text(&uf, ID_BTN_LOAD_MORE, "Loading more tracks...");
+               ui->skel_drawn_this_frame &&
+               ui->vis_row_count > 0 && ui->vis_rows[ui->vis_row_count - 1].is_skeleton;
         syn_q2->dynamic_queue_loading = false;
         syn_q2->dynamic_queue_has_more = false;
         /* Queue inline Autoplay separator with softer middle dot opacity */
@@ -14490,6 +15347,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     if (!smoke_s3e_secondary_workflows(rnd)) return false;
     if (!smoke_classic_rating_review_dialogs(rnd)) return false;
     if (!smoke_s3c_playlist_resolution_portable(rnd, width, height)) return false;
+    if (!smoke_skeletons_inline_paging_radio_ui(rnd, width, height)) return false;
 
     if (!smoke_s3a_persistence(&ui->paths, ipc, rnd)) return false;
 

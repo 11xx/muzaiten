@@ -504,6 +504,7 @@ typedef struct mzt_ctx_menu {
     char hub_avatar_ref[256];
     char hub_avatar_sha[96];
     uint64_t hub_accounts_rev;
+    int64_t radio_request_id;
     char target_path[512];
     char target_conn_id[128];
     char target_title[192];
@@ -1015,6 +1016,7 @@ typedef struct mzt_visible_row_meta {
     int catalog_index;
     bool is_dir;
     bool is_separator;
+    bool is_skeleton;
     bool renders_artwork;
     uint8_t fallback_kind; /* mzt_art_fallback_kind rendered in this frame */
     char occurrence_id[128];
@@ -1526,6 +1528,12 @@ struct mzt_ui {
     gishur_box last_queue_load_more_box, last_rs_load_more_box;
     gishur_box last_queue_autoplay_reason_box, last_rs_autoplay_reason_box;
     gishur_box last_queue_autoplay_action_box, last_rs_autoplay_action_box;
+    gishur_box last_queue_radio_retry_box, last_rs_radio_retry_box;
+    int64_t last_queue_radio_retry_req_id, last_rs_radio_retry_req_id;
+    bool queue_radio_hold_pending;
+    mzt_queue_radio_start queue_radio_last_pending;
+    double queue_radio_last_since_ms;
+    mzt_extension_session last_ext_radio_session;
     char autoplay_hover_buf[256];
     uint64_t queue_button_revision, queue_button_connection, queue_button_incarnation;
     double queue_wheel_ms, rs_queue_wheel_ms;
@@ -1803,9 +1811,11 @@ struct mzt_ui {
     bool rs_queue_dragged_click;
     struct mzt_rs_queue_action *rs_queue_action;
     double last_list_max_scroll;
+    double last_list_real_max_scroll;
     double last_facet_max_scroll;
     double last_album_max_scroll;
     double last_rs_queue_max_scroll;
+    double last_rs_queue_real_max_scroll;
     float last_vw;
     float last_vh;
 
@@ -1940,6 +1950,19 @@ struct mzt_ui {
     gishur_box ext_dest_overflow_btn_box;
     double ext_scroll_y;
     double last_ext_max_scroll;
+    double last_ext_real_max_scroll;
+    gishur_box ext_skel_tail_box;
+    bool skel_drawn_this_frame;
+    bool list_local_loading_skel;
+    double skel_since_ms;
+    double skel_now_ms;
+    double skel_test_now_ms;
+    uint64_t skel_deadline_ns;
+    struct {
+        uint64_t key;
+        double since_ms;
+        bool seen;
+    } skel_local_waits[4];
     mzt_smooth_scroller ext_smooth;
     mzt_overlay_scrollbar ext_sb;
     mzt_ext_nav_entry *ext_nav_stack;
@@ -2324,6 +2347,28 @@ float mzt_measure_text_w(mzt_ui *ui, const char *str, uint32_t style_id);
 uint64_t mzt_visible_ns(const mzt_ui *ui);
 bool mzt_ui_needs_continuous_frames(const mzt_ui *ui);
 int mzt_marquee_wait_ms(const mzt_ui *ui, int limit_ms);
+int mzt_skel_wait_ms(const mzt_ui *ui, int limit_ms);
+uint8_t mzt_skel_bar_alpha(bool is_dark, bool frozen, double t_ms, float x, float y, float fade);
+void mzt_skel_schedule_deadline_ms(mzt_ui *ui, double delay_ms);
+float mzt_skel_local_fade(mzt_ui *ui, uint64_t wait_key);
+void mzt_skel_end_frame(mzt_ui *ui, const mzt_ipc_state *ipc);
+float mzt_skel_col_width(int abs_row, int col_kind, float col_w);
+void mzt_emit_skel_bar(mzt_ui *ui, uint32_t elem, float x, float y, float w, float h,
+                       float fade, uint16_t clip);
+void mzt_emit_skel_table_row(mzt_ui *ui, uint32_t row_elem, const gishur_box *row_box,
+                             const gishur_frame *gf, int abs_row, float fade, uint16_t clip);
+void mzt_emit_skel_ext_table_row(mzt_ui *ui, uint32_t elem, float content_x, float ry,
+                                 float content_w, float row_h, int abs_row,
+                                 const mzt_col_table *tbl, const mzt_col_solved *solved,
+                                 const float rel_xs[MZT_MAX_TABLE_COLS], float fade, uint16_t clip);
+void mzt_emit_skel_rs_queue_row(mzt_ui *ui, uint32_t elem, const gishur_box *b,
+                                int abs_row, float fade, uint16_t clip);
+void mzt_emit_skel_card(mzt_ui *ui, uint32_t elem, const gishur_box *card_box,
+                        float cover_sz, int abs_idx, float fade, uint16_t clip);
+void mzt_emit_skel_hero(mzt_ui *ui, uint32_t elem, const gishur_box *hero_box,
+                        float art_sz, bool with_bio, float fade, uint16_t clip);
+void mzt_emit_skel_sidebar_row(mzt_ui *ui, uint32_t elem, const gishur_box *row_box,
+                               int abs_row, bool two_line, float fade, uint16_t clip);
 bool mzt_marquee_layout(mzt_ui *ui, mzt_label label, const gishur_box *box, const char *text,
                          uint32_t style, uint16_t *clip, gishur_box copies[2]);
 bool mzt_wrap_two_lines(mzt_ui *ui, const char *src, size_t slen, float max_w,
@@ -2626,6 +2671,32 @@ typedef enum mzt_queue_footer_mode {
     MZT_QUEUE_FOOTER_MANUAL_MORE,
     MZT_QUEUE_FOOTER_REASON,
 } mzt_queue_footer_mode;
+static inline const mzt_queue_radio_start *mzt_ui_effective_radio_start(const mzt_ui *ui,
+                                                                        const mzt_ipc_state *st,
+                                                                        double *out_since_ms) {
+    if (st == NULL) return NULL;
+    if (mzt_queue_radio_start_active(st)) {
+        if (out_since_ms != NULL) *out_since_ms = st->radio_start_since_ms;
+        return &st->queue_radio_start;
+    }
+    if (ui != NULL && ui->queue_radio_hold_pending &&
+        st->conn == MZT_CONN_CONNECTED &&
+        st->queue_slice_revision != st->queue_revision &&
+        st->queue_total > 0) {
+        if (out_since_ms != NULL) *out_since_ms = ui->queue_radio_last_since_ms;
+        return &ui->queue_radio_last_pending;
+    }
+    return NULL;
+}
+static inline bool mzt_ui_radio_start_is_pending(const mzt_ui *ui, const mzt_ipc_state *st,
+                                                 double *out_since_ms) {
+    const mzt_queue_radio_start *rs = mzt_ui_effective_radio_start(ui, st, out_since_ms);
+    return rs != NULL && strcmp(rs->state, "pending") == 0;
+}
+static inline bool mzt_ui_radio_start_is_failed(const mzt_ui *ui, const mzt_ipc_state *st) {
+    const mzt_queue_radio_start *rs = mzt_ui_effective_radio_start(ui, st, NULL);
+    return rs != NULL && strcmp(rs->state, "failed") == 0;
+}
 static inline bool mzt_queue_autoplay_is_pinned(const mzt_ipc_state *st) {
     return st != NULL && st->queue_autoplay_preference[0] != '\0' &&
            strcmp(st->queue_autoplay_preference, "auto") != 0;
@@ -2634,8 +2705,25 @@ static inline bool mzt_queue_autoplay_has_visible_reason(const mzt_ipc_state *st
     if (!st || st->queue_total <= 0 || st->queue_autoplay_reason[0] == '\0') return false;
     return mzt_queue_autoplay_is_pinned(st) || st->queue_autoplay;
 }
+static inline int mzt_queue_tail_skel_count(const mzt_ui *ui, const mzt_ipc_state *st) {
+    if (ui == NULL || st == NULL || st->conn != MZT_CONN_CONNECTED || !st->initial_queue_done ||
+        st->queue_total <= 0) return 0;
+    if (mzt_ui_effective_radio_start(ui, st, NULL) != NULL) return 0;
+    bool blocked = ui->queue_pages.blocked || ui->rs_queue_pages.blocked;
+    bool finite = mzt_queue_can_page(st);
+    bool busy = mzt_queue_busy(st);
+    if (busy) {
+        if (finite) return 50;
+        if (st->queue_can_generate || st->dynamic_queue_generated ||
+            strcmp(st->queue_continuation_kind, "generated") == 0) return 15;
+        return 50;
+    }
+    if (finite && !blocked) return 50;
+    return 0;
+}
 static inline mzt_queue_footer_mode mzt_queue_footer_mode_for(const mzt_ui *ui, const mzt_ipc_state *st) {
     if (!ui || !st) return MZT_QUEUE_FOOTER_NONE;
+    if (mzt_ui_effective_radio_start(ui, st, NULL) != NULL) return MZT_QUEUE_FOOTER_NONE;
     if (!mzt_queue_has_action(st)) {
         if (!mzt_queue_can_page(st) && mzt_queue_autoplay_has_visible_reason(st))
             return MZT_QUEUE_FOOTER_REASON;
@@ -2643,11 +2731,11 @@ static inline mzt_queue_footer_mode mzt_queue_footer_mode_for(const mzt_ui *ui, 
     }
     bool blocked = ui->queue_pages.blocked || ui->rs_queue_pages.blocked;
     bool busy = mzt_queue_busy(st);
+    if (busy) return MZT_QUEUE_FOOTER_NONE;
     if (mzt_queue_can_page(st)) {
-        if (busy) return MZT_QUEUE_FOOTER_FINITE_LOADING;
         return blocked ? MZT_QUEUE_FOOTER_FINITE_RETRY : MZT_QUEUE_FOOTER_NONE;
     }
-    if (blocked && !busy) return MZT_QUEUE_FOOTER_FINITE_RETRY;
+    if (blocked) return MZT_QUEUE_FOOTER_FINITE_RETRY;
     if (st->queue_can_generate || st->dynamic_queue_generated ||
         strcmp(st->queue_continuation_kind, "generated") == 0) {
         return MZT_QUEUE_FOOTER_RECOMMEND;
@@ -2660,22 +2748,29 @@ static inline bool mzt_queue_footer_visible(const mzt_ui *ui, const mzt_ipc_stat
 static inline const char *mzt_queue_more_label_buf(const mzt_ui *ui, const mzt_ipc_state *st,
                                                    char *buf, size_t cap) {
     mzt_queue_footer_mode mode = mzt_queue_footer_mode_for(ui, st);
-    if (mode == MZT_QUEUE_FOOTER_FINITE_RETRY) return "Retry loading tracks";
+    if (mode == MZT_QUEUE_FOOTER_FINITE_RETRY) return "Retry";
     if (mode == MZT_QUEUE_FOOTER_RECOMMEND) {
         if (st && st->queue_autoplay_label[0] != '\0' && buf && cap > 0U) {
-            snprintf(buf, cap, mzt_queue_busy(st) ? "Adding %s..." : "Add %s",
-                     st->queue_autoplay_label);
+            snprintf(buf, cap, "Add %s", st->queue_autoplay_label);
             return buf;
         }
-        return mzt_queue_busy(st) ? "Adding recommended tracks..." : "Add recommended tracks";
+        return "Add recommended tracks";
     }
-    if (mode == MZT_QUEUE_FOOTER_FINITE_LOADING || mzt_queue_busy(st)) return "Loading more tracks...";
     return "Load more tracks";
 }
 static inline const char *mzt_queue_more_label(const mzt_ui *ui, const mzt_ipc_state *st) {
     return mzt_queue_more_label_buf(ui, st, NULL, 0U);
 }
-static inline void mzt_queue_sep_labels(const mzt_ipc_state *st, const char **out_left, const char **out_right) {
+static inline void mzt_queue_sep_labels_ex(const mzt_ui *ui, const mzt_ipc_state *st,
+                                           const char **out_left, const char **out_right) {
+    const mzt_queue_radio_start *rs = mzt_ui_effective_radio_start(ui, st, NULL);
+    if (rs != NULL) {
+        const char *left = rs->label[0] != '\0' ? rs->label : "Autoplay";
+        const char *right = (rs->source[0] != '\0' && strcasecmp(left, rs->source) != 0) ? rs->source : NULL;
+        if (out_left) *out_left = left;
+        if (out_right) *out_right = right;
+        return;
+    }
     const char *left = (st != NULL && st->queue_autoplay_label[0] != '\0')
         ? st->queue_autoplay_label : "Autoplay";
     const char *right = NULL;
@@ -2686,6 +2781,9 @@ static inline void mzt_queue_sep_labels(const mzt_ipc_state *st, const char **ou
     if (out_left) *out_left = left;
     if (out_right) *out_right = right;
 }
+static inline void mzt_queue_sep_labels(const mzt_ipc_state *st, const char **out_left, const char **out_right) {
+    mzt_queue_sep_labels_ex(NULL, st, out_left, out_right);
+}
 static inline bool mzt_ext_is_finite_detail(const mzt_ipc_state *st) {
     return st != NULL && st->ext_in_detail && !st->ext_detail_dynamic &&
            strcmp(st->ext_collection_kind, "finite") == 0;
@@ -2693,7 +2791,14 @@ static inline bool mzt_ext_is_finite_detail(const mzt_ipc_state *st) {
 static inline int mzt_queue_sep_row(const mzt_ui *ui, const mzt_ipc_state *st) {
     if (ui == NULL || st == NULL) return -1;
     if (st->conn != MZT_CONN_CONNECTED && st->conn != MZT_CONN_DEMO) return -1;
-    if (ui->queue_sep_hidden) return -1;
+    bool radio_start_active = mzt_ui_effective_radio_start(ui, st, NULL) != NULL;
+    if (!radio_start_active && ui->queue_sep_hidden) return -1;
+    if (radio_start_active) {
+        if (ui->queue_sep_index > 0 && ui->queue_sep_index <= st->queue_total) {
+            return ui->queue_sep_index;
+        }
+        return st->queue_total > 0 ? st->queue_total : -1;
+    }
     return (ui->queue_sep_index > 0 && ui->queue_sep_index < st->queue_total) ? ui->queue_sep_index : -1;
 }
 static inline int mzt_queue_visual_total(const mzt_ui *ui, const mzt_ipc_state *st) {
@@ -2727,6 +2832,11 @@ int mzt_ui_current_row_height(const mzt_ui *ui);
 int mzt_ui_current_search_card_height(const mzt_ui *ui);
 
 bool mzt_right_sidebar_active(const mzt_layout_config *cfg, mzt_view view);
+static inline bool mzt_ui_is_queue_visible(const mzt_ui *ui) {
+    if (ui == NULL) return false;
+    return ui->view == MZT_VIEW_QUEUE ||
+           (mzt_right_sidebar_active(&ui->layout, ui->view) && ui->layout.show_right_queue);
+}
 void mzt_compute_center_split_heights(const mzt_layout_config *cfg, float avail_h,
                                       float *out_alb_h, float *out_trk_h);
 void mzt_compute_right_split_heights(const mzt_layout_config *cfg, float avail_h, float out_h[3]);

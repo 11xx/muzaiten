@@ -206,9 +206,9 @@ static void detail(const char *kind) {
     CHECK(!strcmp(state->ext_items[149].occurrence_key, "row-149") && state->ext_items[0].added_at_ms == 1234);
     CHECK(!strcmp(state->ext_ordering, "manual"));
     if (!strcmp(kind, "finite")) {
-        /* Tier C healthy finite detail hides clickable Load more button and uses wider 1.75-viewport lead. */
+        /* Tier C healthy finite detail hides clickable Load more button and uses wider 1.75-viewport lead to last real row. */
         CHECK(!has_page_more_hit());
-        ui->ext_scroll_y = ui->last_ext_max_scroll - ui->ext_last_vp_h * 1.4;
+        ui->ext_scroll_y = ui->last_ext_real_max_scroll - ui->ext_last_vp_h * 1.4;
         draw(640);
         CHECK(!drain()[0]);
         gishur_box vp;
@@ -230,7 +230,10 @@ static void detail(const char *kind) {
         CHECK(ui->ext_scroll_y >= y);
         return;
     }
+    /* Inline tail scrolls with the track list: not visible at scroll 0, revealed after End + draw. */
+    CHECK(!has_page_more_hit());
     key(SDLK_END, SDL_KMOD_NONE);
+    draw(640);
     CHECK(!drain()[0]);
     CHECK(!strcmp(mzt_ext_page_label(state, NULL),
                   !strcmp(kind, "generated") ? "Add recommended tracks" : "Load more tracks"));

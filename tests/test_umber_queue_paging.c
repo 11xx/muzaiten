@@ -651,16 +651,24 @@ int main(void) {
         .op="act.activate", .node=button->id, .revision=tree->revision}));
     key(SDLK_RETURN, SDL_KMOD_CTRL);
     uint64_t id = expect_more(1, false);
+    /* While loading more tracks, inline skeleton rows appear with one "Loading tracks" status node and no disabled button. */
     button = draw(false);
-    CHECK(button && !button->actions && !strcmp(button->name, "Adding recommended tracks..."));
+    CHECK(!button);
+    bool found_loading_status = false;
+    for (size_t i = 0; i < tree->count; ++i) {
+        if (!strcmp(tree->nodes[i].role, "status") && !strcmp(tree->nodes[i].name, "Loading tracks")) {
+            found_loading_status = true;
+        }
+    }
+    CHECK(found_loading_status);
     reply(id, "\"ok\":false,\"error\":\"fixture error\"");
     button = draw(false);
-    CHECK(button && button->actions && !strcmp(button->name, "Retry loading tracks"));
+    CHECK(button && button->actions && !strcmp(button->name, "Retry"));
     key(SDLK_RETURN, SDL_KMOD_CTRL);
     reply(expect_more(1, false), "\"ok\":true,\"loading\":true");
     push("{\"type\":\"delta\",\"domain\":\"queue\",\"queue_size\":3,\"queue_revision\":2,"
          "\"dynamic_queue_loading\":false,\"dynamic_queue_has_more\":true,\"queue_continuation_kind\":\"finite\"}");
-    /* Healthy idle finite Queue hides the clickable footer button. */
+    /* Healthy idle finite Queue reserves inline skeleton rows and hides the clickable footer button. */
     CHECK(!draw(false));
     expect_more(0, false);
     wheel(vp, 1);
@@ -668,7 +676,7 @@ int main(void) {
     wheel(vp, -1);
     wheel(vp, -1);
     reply(expect_more(1, true), "\"ok\":true,\"loading\":true");
-    /* Healthy loading finite Queue renders passive text without a clickable button. */
+    /* Healthy loading finite Queue shows inline skeleton rows without a clickable button. */
     CHECK(!draw(false));
     push("{\"type\":\"delta\",\"domain\":\"queue\",\"queue_size\":4,\"queue_revision\":3,\"dynamic_queue_loading\":false}");
     reply(expect_more(1, true), "\"ok\":true,\"loading\":true");
@@ -684,10 +692,10 @@ int main(void) {
     reply(expect_more(1, true), "\"ok\":false,\"error\":\"fixture error\"");
     wheel(vp, -1);
     expect_more(0, false);
-    /* Blocked finite Queue exposes a clickable Retry recovery button. */
+    /* Blocked finite Queue exposes a clickable Retry recovery button alongside error text. */
     button = draw(true);
-    CHECK(button && button->actions && !strcmp(button->name, "Retry loading tracks"));
-    CHECK(fabs(button->x + button->width * 0.5 - vp.x - vp.width * 0.5) < 1);
+    CHECK(button && button->actions && !strcmp(button->name, "Retry"));
+    CHECK(button->x >= vp.x && button->x + button->width <= vp.x + vp.width + 1);
     CHECK(button->y >= vp.y + 5.0f * (float)mzt_rs_queue_row_height(ui));
     key(SDLK_RETURN, SDL_KMOD_CTRL);
     reply(expect_more(1, false), "\"ok\":true,\"loading\":true");
@@ -723,9 +731,9 @@ int main(void) {
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
     CHECK(!mzt_queue_busy(st) && st->queue_revision == 6 && !strcmp(st->queue_session_id, "b"));
     expect_more(0, false);
-    /* Tier C finite Queue wider lookahead (1.75 viewports): scrolling to ~1.4 viewports remaining triggers paging. */
+    /* Tier C finite Queue wider lookahead (1.75 viewports): scrolling to ~1.4 viewports before last real row triggers paging. */
     CHECK(!draw(false));
-    ui->queue_scroll_y = fmax(0.0, ui->last_list_max_scroll - ui->last_list_viewport_h * 1.4);
+    ui->queue_scroll_y = fmax(0.0, ui->last_list_real_max_scroll - ui->last_list_viewport_h * 1.4);
     (void)draw(false);
     CHECK(mzt_ui_find_node_box(ui, ID_LIST_VIEWPORT, &vp));
     wheel(vp, -1);
@@ -742,6 +750,8 @@ int main(void) {
     umber_frame resized;
     CHECK(mzt_ui_build_frame(ui, 1280, 655, st, renderer, &resized));
     push("{\"type\":\"delta\",\"domain\":\"queue\",\"queue_size\":103,\"queue_revision\":8,\"dynamic_queue_loading\":false}");
+    expect_more(0, false);
+    (void)draw(false);
     expect_more(0, false);
     key(SDLK_END, SDL_KMOD_NONE);
     reply(expect_more(1, true), "\"ok\":true,\"has_more\":false,\"queue_can_generate\":true,"

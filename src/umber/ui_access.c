@@ -311,7 +311,7 @@ int mzt_access_table_row(const mzt_ui *u, const char *id) {
     gishur_box vp;
     if (!mzt_ui_find_node_box(u, ID_LIST_VIEWPORT, &vp)) return -1;
     for (int i = 0; i < u->vis_row_count; ++i) {
-        if (u->vis_rows[i].is_separator || u->vis_rows[i].global_index < 0) continue;
+        if (u->vis_rows[i].is_skeleton || u->vis_rows[i].is_separator || u->vis_rows[i].global_index < 0) continue;
         char key[128];
         row_id(u, &u->vis_rows[i], "row", key);
         if (strlen(key) != len || strncmp(id, key, len)) continue;
@@ -351,19 +351,53 @@ static void rows(mzt_access *a, const char *parent, bool sidebar) {
         (u->view != MZT_VIEW_LIBRARY || u->lib_focus_panel == MZT_LP_TRACKS) &&
         (u->view != MZT_VIEW_PLAYLISTS || u->playlist_items_focused));
     int count = sidebar ? u->vis_rs_row_count : u->vis_row_count;
+    bool has_skeletons = false;
+    gishur_box skel_box = {0};
     for (int i = 0; p && i < count; ++i) {
         const mzt_visible_row_meta *r = sidebar ? &u->vis_rs_rows[i] : &u->vis_rows[i];
         uint64_t tag = sidebar ? ID_RS_QUEUE_ROW_BASE + (uint64_t)i : ID_ROW_BASE + (uint64_t)i * 16U;
         gishur_box b = intersect(box(a, tag), vp);
         if (b.height < 1 || b.width < 1) continue;
+        if (r->is_skeleton) {
+            if (!has_skeletons) {
+                skel_box = b;
+                has_skeletons = true;
+            } else {
+                float x0 = fminf(skel_box.x, b.x);
+                float y0 = fminf(skel_box.y, b.y);
+                float x1 = fmaxf(skel_box.x + skel_box.width, b.x + b.width);
+                float y1 = fmaxf(skel_box.y + skel_box.height, b.y + b.height);
+                skel_box.x = x0;
+                skel_box.y = y0;
+                skel_box.width = x1 - x0;
+                skel_box.height = y1 - y0;
+            }
+            continue;
+        }
         if (r->is_separator || r->global_index < 0) {
-            const char *sep_left = NULL, *sep_right = NULL;
-            mzt_queue_sep_labels(a->st, &sep_left, &sep_right);
-            const char *sep_lbl = (sep_right != NULL && sep_right[0] != '\0')
-                ? format(a, "%s \xC2\xB7 %s", sep_left, sep_right)
-                : copy(a, sep_left);
-            node(a, p, b, format(a, "%s/%s-separator", view, sidebar ? "queue" : "list"),
-                 "separator", sep_lbl, "", ENABLED, 0);
+            double radio_since = 0.0;
+            bool radio_pending = mzt_ui_radio_start_is_pending(u, a->st, &radio_since);
+            bool radio_failed = mzt_ui_radio_start_is_failed(u, a->st);
+            if (radio_failed) {
+                node(a, p, b, format(a, "%s/%s-separator", view, sidebar ? "queue" : "list"),
+                     "separator", "Could not load radio", "", ENABLED, 0);
+                gishur_box rbox = sidebar ? u->last_rs_radio_retry_box : u->last_queue_radio_retry_box;
+                int64_t rreq = sidebar ? u->last_rs_radio_retry_req_id : u->last_queue_radio_retry_req_id;
+                if (rbox.width > 0.0f && rbox.height > 0.0f &&
+                    rreq > 0 && a->st != NULL && a->st->queue_radio_start.id == rreq) {
+                    button(a, p, rbox, sidebar ? "frame/radio-retry" : "queue/radio-retry", "Retry");
+                }
+            } else {
+                const char *sep_left = NULL, *sep_right = NULL;
+                mzt_queue_sep_labels_ex(u, a->st, &sep_left, &sep_right);
+                bool radio_slow = radio_pending && radio_since > 0.0 &&
+                                  (u->skel_now_ms - radio_since) >= 5000.0;
+                const char *sep_lbl = (sep_right != NULL && sep_right[0] != '\0')
+                    ? format(a, "%s \xC2\xB7 %s", sep_left, sep_right)
+                    : copy(a, sep_left);
+                node(a, p, b, format(a, "%s/%s-separator", view, sidebar ? "queue" : "list"),
+                     "separator", sep_lbl, radio_slow ? "Still loading radio..." : "", ENABLED, 0);
+            }
             continue;
         }
         int j = r->global_index;
@@ -376,6 +410,14 @@ static void rows(mzt_access *a, const char *parent, bool sidebar) {
         const char *id = node(a, p, b, key, "row", *r->title ? r->title : enabled ? "Untitled" : "Loading", "",
              (enabled ? ENABLED : 0) | SELECTED(selected) | (focus ? FOCUSED : 0), ACT | FOCUS);
         if (r->renders_artwork) describe_artwork(a, id, r->artwork_key);
+    }
+    if (!has_skeletons && !sidebar && u->list_local_loading_skel && vp.width >= 1.0f && vp.height >= 1.0f) {
+        has_skeletons = true;
+        skel_box = vp;
+    }
+    if (p && has_skeletons && skel_box.width >= 1.0f && skel_box.height >= 1.0f) {
+        node(a, p, skel_box, format(a, "%s/%s-loading", view, sidebar ? "queue" : "list"),
+             "status", "Loading tracks", "", ENABLED, 0);
     }
 }
 
@@ -657,6 +699,9 @@ static void extensions(mzt_access *a, const char *p) {
             mzt_ext_format_art_key(s, &s->ext_items[j], art);
             describe_artwork(a, control, art);
         }
+    }
+    if (list && u->ext_skel_tail_box.width >= 1.0f && u->ext_skel_tail_box.height >= 1.0f) {
+        node(a, list, u->ext_skel_tail_box, "extensions/list-loading", "status", "Loading tracks", "", ENABLED, 0);
     }
 }
 
@@ -1450,6 +1495,12 @@ static bool finish(mzt_access *a) {
         for (size_t j = 0; j < COUNT(fields); ++j) h = (h ^ fields[j]) * UINT64_C(1099511628211);
     }
     free(seen);
+    if (a->st != NULL && mzt_queue_radio_start_active(a->st)) {
+        uint64_t rid = (uint64_t)a->st->queue_radio_start.id;
+        h = (h ^ (uint32_t)(rid & 0xFFFFFFFFULL)) * UINT64_C(1099511628211);
+        h = (h ^ (uint32_t)(rid >> 32)) * UINT64_C(1099511628211);
+        h = mix(mix(h, a->st->queue_radio_start.state), a->st->queue_radio_start.seed_occurrence_id);
+    }
     if (!a->tree.revision || h != a->signature) ++a->tree.revision;
     a->signature = h;
     a->tree.nodes = a->nodes;

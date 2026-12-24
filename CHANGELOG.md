@@ -116,6 +116,13 @@
 
 ### Changed
 
+- Umber replaces pinned extension detail footers and docked radio/queue-paging
+  status bar banners with unified inline track-list tails (inline skeleton rows
+  while loading or auto-paging, centered manual actions, inline Retry on
+  failure, and inline Refresh on expired cursors) and renders immediate
+  Extension Radio starts directly in Queue and the right sidebar queue with the
+  seed track, radio divider, 5 s loading notice, Cancel radio menu action, and
+  inline Retry on post-edit failure.
 - Starting Extension Radio now switches the queue to the seed track
   immediately while radio tracks load, restores the previous queue on
   failure, timeout, empty results, or cancel when unedited, and reverts in

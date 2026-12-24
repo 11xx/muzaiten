@@ -4019,6 +4019,105 @@ int mzt_marquee_wait_ms(const mzt_ui *ui, int limit_ms) {
     return remaining < (uint64_t)limit_ms ? (int)remaining : limit_ms;
 }
 
+int mzt_skel_wait_ms(const mzt_ui *ui, int limit_ms) {
+    if (ui == NULL || ui->skel_deadline_ns == 0ULL) return limit_ms;
+    const uint64_t now = mzt_visible_ns(ui);
+    if (now >= ui->skel_deadline_ns) return 0;
+    const uint64_t remaining = (ui->skel_deadline_ns - now + 999999ULL) / 1000000ULL;
+    return remaining < (uint64_t)limit_ms ? (int)remaining : limit_ms;
+}
+
+uint8_t mzt_skel_bar_alpha(bool is_dark, bool frozen, double t_ms, float x, float y, float fade) {
+    if (fade <= 0.0f) return 0U;
+    if (fade > 1.0f) fade = 1.0f;
+    const double rest = is_dark ? 20.0 : 18.0;
+    const double peak = is_dark ? 34.0 : 30.0;
+    double alpha = rest;
+    if (!frozen) {
+        const double two_pi = 6.28318530717958647692;
+        double phase = t_ms / 1800.0 - ((double)x + 0.35 * (double)y) / 1400.0;
+        alpha = rest + (peak - rest) * (0.5 - 0.5 * cos(two_pi * phase));
+    }
+    long a = lround(alpha * (double)fade);
+    if (a < 0L) a = 0L;
+    if (a > 255L) a = 255L;
+    return (uint8_t)a;
+}
+
+void mzt_skel_schedule_deadline_ms(mzt_ui *ui, double delay_ms) {
+    if (ui == NULL) return;
+    if (delay_ms < 1.0) delay_ms = 1.0;
+    uint64_t now_ns = ui->marquees.now_ns ? ui->marquees.now_ns : mzt_visible_ns(ui);
+    uint64_t target = now_ns + (uint64_t)llround(delay_ms * 1000000.0);
+    if (ui->skel_deadline_ns == 0ULL || target < ui->skel_deadline_ns) {
+        ui->skel_deadline_ns = target;
+    }
+}
+
+float mzt_skel_local_fade(mzt_ui *ui, uint64_t wait_key) {
+    if (ui == NULL || wait_key == 0ULL) return 0.0f;
+    double now_ms = ui->skel_now_ms > 0.0 ? ui->skel_now_ms : ui->frame_now_ms;
+    int slot = -1;
+    for (int i = 0; i < 4; ++i) {
+        if (ui->skel_local_waits[i].key == wait_key) {
+            slot = i;
+            break;
+        }
+        if (slot < 0 && ui->skel_local_waits[i].key == 0ULL) {
+            slot = i;
+        }
+    }
+    if (slot < 0) slot = 0;
+    if (ui->skel_local_waits[slot].key != wait_key) {
+        ui->skel_local_waits[slot].key = wait_key;
+        ui->skel_local_waits[slot].since_ms = now_ms;
+    }
+    ui->skel_local_waits[slot].seen = true;
+    double elapsed = now_ms - ui->skel_local_waits[slot].since_ms;
+    if (elapsed < 0.0) elapsed = 0.0;
+    if (elapsed < 100.0) {
+        mzt_skel_schedule_deadline_ms(ui, 100.0 - elapsed);
+        return 0.0f;
+    }
+    if (ui->system_reduced_motion) return 1.0f;
+    if (elapsed < 220.0) {
+        double rem_fade = 220.0 - elapsed;
+        mzt_skel_schedule_deadline_ms(ui, rem_fade < 50.0 ? rem_fade : 50.0);
+        return (float)((elapsed - 100.0) / 120.0);
+    }
+    return 1.0f;
+}
+
+void mzt_skel_end_frame(mzt_ui *ui, const mzt_ipc_state *ipc) {
+    if (ui == NULL) return;
+    for (int i = 0; i < 4; ++i) {
+        if (!ui->skel_local_waits[i].seen) {
+            ui->skel_local_waits[i].key = 0ULL;
+            ui->skel_local_waits[i].since_ms = 0.0;
+        }
+    }
+    double now_ms = ui->skel_now_ms > 0.0 ? ui->skel_now_ms : ui->frame_now_ms;
+    if (!ui->skel_drawn_this_frame) {
+        ui->skel_since_ms = 0.0;
+    } else {
+        double elapsed_ms = (ui->skel_since_ms > 0.0 && now_ms > ui->skel_since_ms)
+            ? (now_ms - ui->skel_since_ms) : 0.0;
+        bool frozen = ui->system_reduced_motion || elapsed_ms >= 10000.0;
+        if (!frozen) {
+            double rem = 10000.0 - elapsed_ms;
+            double step = (rem > 0.0 && rem < 50.0) ? rem : 50.0;
+            mzt_skel_schedule_deadline_ms(ui, step);
+        }
+    }
+    double radio_since = 0.0;
+    if (mzt_ui_radio_start_is_pending(ui, ipc, &radio_since) && radio_since > 0.0) {
+        double rel = now_ms - radio_since;
+        if (rel < 5000.0) {
+            mzt_skel_schedule_deadline_ms(ui, 5000.0 - rel);
+        }
+    }
+}
+
 static double art_active_scroll_y(mzt_ui *ui, double *out_vp_h) {
     double vp_h = 600.0;
     double y = 0.0;
@@ -4110,7 +4209,9 @@ static int art_scroll_idle_ms(const mzt_ui *ui, double now_ms) {
 
 bool mzt_ui_tick(mzt_ui *ui, double now_ms) {
     if (ui == NULL) return false;
-    bool dirty = ui->marquees.deadline_ns && mzt_visible_ns(ui) >= ui->marquees.deadline_ns;
+    uint64_t vis_ns = mzt_visible_ns(ui);
+    bool dirty = (ui->marquees.deadline_ns && vis_ns >= ui->marquees.deadline_ns) ||
+                 (ui->skel_deadline_ns && vis_ns >= ui->skel_deadline_ns);
     double *list_ref = mzt_table_scroll_ref(ui);
     mzt_history_pane *history = mzt_ui_active_history_pane(ui);
     if (history != NULL &&
@@ -4771,14 +4872,29 @@ int mzt_ui_current_search_card_height(const mzt_ui *ui) {
 }
 
 void mzt_queue_detect_separator(mzt_ui *ui, const mzt_ipc_state *st) {
-    if (ui == NULL || st == NULL ||
-        (st->conn != MZT_CONN_CONNECTED && st->conn != MZT_CONN_DEMO) ||
-        st->queue_total <= 1) {
-        if (ui != NULL) {
-            ui->queue_sep_index = -1;
-            ui->queue_sep_hidden = false;
-            ui->queue_sep_hidden_run[0] = '\0';
+    if (ui == NULL) return;
+    if (st == NULL || (st->conn != MZT_CONN_CONNECTED && st->conn != MZT_CONN_DEMO)) {
+        ui->queue_radio_hold_pending = false;
+        ui->queue_sep_index = -1;
+        ui->queue_sep_hidden = false;
+        ui->queue_sep_hidden_run[0] = '\0';
+        return;
+    }
+    if (mzt_queue_radio_start_pending(st)) {
+        ui->queue_radio_hold_pending = true;
+        ui->queue_radio_last_pending = st->queue_radio_start;
+        ui->queue_radio_last_since_ms = st->radio_start_since_ms;
+    } else if (ui->queue_radio_hold_pending) {
+        if (st->conn != MZT_CONN_CONNECTED || mzt_queue_radio_start_failed(st) ||
+            st->queue_total <= 0 || st->queue_slice_revision == st->queue_revision) {
+            ui->queue_radio_hold_pending = false;
         }
+    }
+    bool radio_start_active = mzt_ui_effective_radio_start(ui, st, NULL) != NULL;
+    if (st->queue_total <= 0 || (!radio_start_active && st->queue_total <= 1)) {
+        ui->queue_sep_index = -1;
+        ui->queue_sep_hidden = false;
+        ui->queue_sep_hidden_run[0] = '\0';
         return;
     }
     if (st->connection_generation != ui->queue_sep_connection ||
@@ -4837,7 +4953,15 @@ void mzt_queue_detect_separator(mzt_ui *ui, const mzt_ipc_state *st) {
             ui->queue_sep_total = st->queue_total;
         }
     }
-    if (ui->queue_sep_index >= st->queue_total) ui->queue_sep_index = -1;
+    if (radio_start_active) {
+        if (ui->queue_sep_index <= 0 || ui->queue_sep_index > st->queue_total) {
+            ui->queue_sep_index = st->queue_total;
+        }
+        ui->queue_sep_hidden = false;
+        ui->queue_sep_hidden_run[0] = '\0';
+    } else if (ui->queue_sep_index >= st->queue_total) {
+        ui->queue_sep_index = -1;
+    }
 
     if (ui->queue_sep_hidden) {
         if (ui->queue_sep_index <= 0 ||
@@ -6082,7 +6206,7 @@ static ush_paging_input ext_page_geometry(mzt_ui *ui, const mzt_ipc_state *st, i
                                            double velocity, bool manual) {
     const mzt_ext_carousel_scroll *shelf = section < 0 ? NULL : &ui->ext_sec_scroll[section];
     const mzt_smooth_scroller *smooth = shelf ? &shelf->smooth : &ui->ext_smooth;
-    double remaining = shelf ? shelf->max - shelf->x : ui->last_ext_max_scroll - ui->ext_scroll_y;
+    double remaining = shelf ? shelf->max - shelf->x : ui->last_ext_real_max_scroll - ui->ext_scroll_y;
     double pending = smooth->core ? ush_scroll_pending_distance(smooth->core) : 0.0;
     bool failed = shelf ? (size_t)section >= st->ext_section_count || st->ext_sections[section].load_failed
                         : st->ext_detail_load_failed;
@@ -7113,7 +7237,7 @@ static void sync_art_ext_with_damage(mzt_ipc *ipc, const mzt_ipc_state *st, cons
 
 static void sync_art_visible_row(mzt_ipc *ipc, const mzt_ipc_state *st, const mzt_visible_row_meta *rm,
                                  int art_res, double now_ms, bool ext_ready_changed, int *art_budget) {
-    if (*art_budget <= 0 || rm == NULL || rm->is_dir || rm->is_separator || !rm->renders_artwork) return;
+    if (*art_budget <= 0 || rm == NULL || rm->is_dir || rm->is_separator || rm->is_skeleton || !rm->renders_artwork) return;
     char rk[384];
     cat_copy(rk, sizeof(rk), rm->artwork_key);
     if (!*rk) mzt_format_track_art_key("", rm->ext_id, rm->ext_connection_id, rm->ext_artwork_ref,
@@ -7256,7 +7380,7 @@ static void art_telemetry_check_fallback_rows(mzt_ui *ui, mzt_ipc *ipc, const mz
     if (ui == NULL || ipc == NULL || !mzt_ipc_telemetry_active(st) || rows == NULL || count <= 0) return;
     for (int i = 0; i < count; ++i) {
         const mzt_visible_row_meta *rm = &rows[i];
-        if (rm->is_dir || rm->is_separator || !rm->renders_artwork || rm->fallback_kind == MZT_FALLBACK_NONE) {
+        if (rm->is_dir || rm->is_separator || rm->is_skeleton || !rm->renders_artwork || rm->fallback_kind == MZT_FALLBACK_NONE) {
             continue;
         }
         const char *k = rm->artwork_key[0] != '\0' ? rm->artwork_key
@@ -7494,7 +7618,7 @@ static void art_sync_add_ext(art_sync_set *set, const mzt_ipc_state *st, const c
 static void art_sync_add_row_internal(art_sync_set *set, const mzt_ipc_state *st, const mzt_visible_row_meta *rm,
                                       int tier, mzt_art_sync_priority prio, double now_ms, bool ext_ready_changed,
                                       mzt_ui *tel_ui, mzt_ipc *tel_ipc) {
-    if (rm == NULL || rm->is_dir || rm->is_separator || !rm->renders_artwork) return;
+    if (rm == NULL || rm->is_dir || rm->is_separator || rm->is_skeleton || !rm->renders_artwork) return;
     char rk[384];
     cat_copy(rk, sizeof(rk), rm->artwork_key);
     if (!*rk) mzt_format_track_art_key("", rm->ext_id, rm->ext_connection_id, rm->ext_artwork_ref,
@@ -7863,49 +7987,57 @@ static void sync_desired_artwork_set(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_sta
         }
 
         if (main_renders_art && ui->vis_row_count > 0 && set.count < (size_t)MZT_ART_SYNC_MAX_ITEMS) {
-            int min_g = ui->vis_rows[0].global_index;
-            int max_g = ui->vis_rows[0].global_index;
-            for (int i = 1; i < ui->vis_row_count; ++i) {
-                if (ui->vis_rows[i].global_index < min_g) min_g = ui->vis_rows[i].global_index;
-                if (ui->vis_rows[i].global_index > max_g) max_g = ui->vis_rows[i].global_index;
+            int min_g = -1;
+            int max_g = -1;
+            for (int i = 0; i < ui->vis_row_count; ++i) {
+                const mzt_visible_row_meta *rm = &ui->vis_rows[i];
+                if (rm->is_skeleton || rm->is_separator || rm->global_index < 0) continue;
+                if (min_g < 0 || rm->global_index < min_g) min_g = rm->global_index;
+                if (max_g < 0 || rm->global_index > max_g) max_g = rm->global_index;
             }
-            int ahead = ui->vis_row_count;
-            int behind = (ui->vis_row_count + 3) / 4;
-            int first_dir = forward ? 1 : -1;
-            for (int pass = 0; pass < 2 && set.count < (size_t)MZT_ART_SYNC_MAX_ITEMS; ++pass) {
-                int dir = (pass == 0) ? first_dir : -first_dir;
-                int span = (pass == 0) ? ahead : behind;
-                int start = (dir > 0) ? (max_g + 1) : (min_g - 1);
-                for (int k = 0; k < span && set.count < (size_t)MZT_ART_SYNC_MAX_ITEMS; ++k) {
-                    int gidx = start + dir * k;
-                    if (gidx < 0) break;
-                    art_sync_prefetch_table_index(&set, ui, ipc, st, gidx, row_art_tier, now_ms, ext_ready_changed,
-                                                  &obs_prefetch_tracks, &obs_prefetch_count);
+            if (min_g >= 0 && max_g >= 0) {
+                int ahead = ui->vis_row_count;
+                int behind = (ui->vis_row_count + 3) / 4;
+                int first_dir = forward ? 1 : -1;
+                for (int pass = 0; pass < 2 && set.count < (size_t)MZT_ART_SYNC_MAX_ITEMS; ++pass) {
+                    int dir = (pass == 0) ? first_dir : -first_dir;
+                    int span = (pass == 0) ? ahead : behind;
+                    int start = (dir > 0) ? (max_g + 1) : (min_g - 1);
+                    for (int k = 0; k < span && set.count < (size_t)MZT_ART_SYNC_MAX_ITEMS; ++k) {
+                        int gidx = start + dir * k;
+                        if (gidx < 0) break;
+                        art_sync_prefetch_table_index(&set, ui, ipc, st, gidx, row_art_tier, now_ms, ext_ready_changed,
+                                                      &obs_prefetch_tracks, &obs_prefetch_count);
+                    }
                 }
             }
         }
 
         if (rs_renders_art && ui->vis_rs_row_count > 0 && st->queue_count > 0U &&
             set.count < (size_t)MZT_ART_SYNC_MAX_ITEMS) {
-            int min_g = ui->vis_rs_rows[0].global_index;
-            int max_g = ui->vis_rs_rows[0].global_index;
-            for (int i = 1; i < ui->vis_rs_row_count; ++i) {
-                if (ui->vis_rs_rows[i].global_index < min_g) min_g = ui->vis_rs_rows[i].global_index;
-                if (ui->vis_rs_rows[i].global_index > max_g) max_g = ui->vis_rs_rows[i].global_index;
+            int min_g = -1;
+            int max_g = -1;
+            for (int i = 0; i < ui->vis_rs_row_count; ++i) {
+                const mzt_visible_row_meta *rm = &ui->vis_rs_rows[i];
+                if (rm->is_skeleton || rm->is_separator || rm->global_index < 0) continue;
+                if (min_g < 0 || rm->global_index < min_g) min_g = rm->global_index;
+                if (max_g < 0 || rm->global_index > max_g) max_g = rm->global_index;
             }
-            int ahead = ui->vis_rs_row_count;
-            int behind = (ui->vis_rs_row_count + 3) / 4;
-            for (int k = 0; k < ahead && set.count < (size_t)MZT_ART_SYNC_MAX_ITEMS; ++k) {
-                int local = (max_g + 1 + k) - st->queue_slice_offset;
-                if (local < 0 || (size_t)local >= st->queue_count) break;
-                art_sync_add_mzt_track(&set, st, &st->queue_items[local], NULL, rs_row_art_tier,
-                                       MZT_ART_PRIO_PREFETCH, now_ms, ext_ready_changed, ui, ipc);
-            }
-            for (int k = 0; k < behind && set.count < (size_t)MZT_ART_SYNC_MAX_ITEMS; ++k) {
-                int local = (min_g - 1 - k) - st->queue_slice_offset;
-                if (local < 0 || (size_t)local >= st->queue_count) break;
-                art_sync_add_mzt_track(&set, st, &st->queue_items[local], NULL, rs_row_art_tier,
-                                       MZT_ART_PRIO_PREFETCH, now_ms, ext_ready_changed, ui, ipc);
+            if (min_g >= 0 && max_g >= 0) {
+                int ahead = ui->vis_rs_row_count;
+                int behind = (ui->vis_rs_row_count + 3) / 4;
+                for (int k = 0; k < ahead && set.count < (size_t)MZT_ART_SYNC_MAX_ITEMS; ++k) {
+                    int local = (max_g + 1 + k) - st->queue_slice_offset;
+                    if (local < 0 || (size_t)local >= st->queue_count) break;
+                    art_sync_add_mzt_track(&set, st, &st->queue_items[local], NULL, rs_row_art_tier,
+                                           MZT_ART_PRIO_PREFETCH, now_ms, ext_ready_changed, ui, ipc);
+                }
+                for (int k = 0; k < behind && set.count < (size_t)MZT_ART_SYNC_MAX_ITEMS; ++k) {
+                    int local = (min_g - 1 - k) - st->queue_slice_offset;
+                    if (local < 0 || (size_t)local >= st->queue_count) break;
+                    art_sync_add_mzt_track(&set, st, &st->queue_items[local], NULL, rs_row_art_tier,
+                                           MZT_ART_PRIO_PREFETCH, now_ms, ext_ready_changed, ui, ipc);
+                }
             }
         }
 
@@ -8564,7 +8696,13 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         if (!st->lib_tracks_loading && st->lib_track_count > 0U &&
             (int)st->lib_track_count < st->lib_track_total &&
             ui->vis_row_count > 0) {
-            int last_t = ui->vis_rows[ui->vis_row_count - 1].global_index;
+            int last_t = -1;
+            for (int i = ui->vis_row_count - 1; i >= 0; --i) {
+                if (!ui->vis_rows[i].is_skeleton && !ui->vis_rows[i].is_separator && ui->vis_rows[i].global_index >= 0) {
+                    last_t = ui->vis_rows[i].global_index;
+                    break;
+                }
+            }
             int next_off = (int)st->lib_track_count;
             if (last_t >= next_off - 48 && ui->live_lib_track_req_off != next_off) {
                 ui->live_lib_track_req_off = next_off;
@@ -8679,7 +8817,13 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
             (void)mzt_ipc_search_v2(ipc, sq, ui->live_search_fuzzy, 0, 200);
         } else if (!ui->live_search_dirty && !st->search_pending && st->search_has_more &&
                    sq[0] != '\0' && ui->vis_row_count > 0) {
-            int last_r = ui->vis_rows[ui->vis_row_count - 1].global_index;
+            int last_r = -1;
+            for (int i = ui->vis_row_count - 1; i >= 0; --i) {
+                if (!ui->vis_rows[i].is_skeleton && !ui->vis_rows[i].is_separator && ui->vis_rows[i].global_index >= 0) {
+                    last_r = ui->vis_rows[i].global_index;
+                    break;
+                }
+            }
             int next_off = (int)st->search_hit_count;
             if (last_r >= next_off - 24 && ui->live_search_req_off != next_off) {
                 ui->live_search_req_off = next_off;
@@ -9960,7 +10104,10 @@ void mzt_sync_ipc_to_settings(mzt_ui *ui, const mzt_ipc_state *ipc) {
     }
     if (ipc->notice_seq != ui->seen_ipc_notice_seq) {
         ui->seen_ipc_notice_seq = ipc->notice_seq;
-        if (ipc->notice_text[0] != '\0') {
+        bool suppress_radio_toast =
+            strcmp(ipc->notice_code, "extension-radio-started") == 0 &&
+            mzt_ui_is_queue_visible(ui);
+        if (ipc->notice_text[0] != '\0' && !suppress_radio_toast) {
             mzt_ui_set_notice_ex(ui, ipc->notice_text, ipc->notice_is_error,
                                  ipc->notice_is_warning, ipc->notice_timeout_ms);
         }

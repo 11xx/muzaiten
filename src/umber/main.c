@@ -2604,6 +2604,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
                 (st->lib_tracks_loading || st->lib_artists_loading || st->lib_albums_loading))) &&
                 idle_wait_ms > 8) idle_wait_ms = 8;
             idle_wait_ms = mzt_marquee_wait_ms(ui, idle_wait_ms);
+            idle_wait_ms = mzt_skel_wait_ms(ui, idle_wait_ms);
             idle_wait_ms = mzt_studio_bridge_wait_ms(studio, (uint64_t)now, idle_wait_ms);
             idle_wait_ms = mzt_access_host_wait_ms(&access_host, idle_wait_ms);
             idle_wait_ms = mzt_now_player_wait(&now_player, idle_wait_ms);

@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 
 typedef enum mzt_conn_state {
@@ -809,6 +810,16 @@ typedef struct mzt_autoplay_source {
     bool selected;
 } mzt_autoplay_source;
 
+typedef struct mzt_queue_radio_start {
+    bool active;
+    int64_t id;
+    char state[24]; /* "pending" or "failed" */
+    char seed_occurrence_id[128];
+    char source[96];
+    char label[96];
+    char error[192];
+} mzt_queue_radio_start;
+
 typedef struct mzt_ext_account {
     char id[128];
     char label[128];
@@ -1256,6 +1267,8 @@ typedef struct mzt_ipc_state {
     char queue_play_items[16];       /* "append" or "replace" */
     char queue_play_collections[16]; /* "replace" or "append" */
     uint64_t queue_play_config_rev;
+    mzt_queue_radio_start queue_radio_start;
+    double radio_start_since_ms;
 
     /* Extension Radio Tuner bar state (QueueScreen) */
     bool radio_tuner_active;
@@ -1716,10 +1729,23 @@ static inline bool mzt_queue_has_action(const mzt_ipc_state *st) {
            (st->dynamic_queue_has_more || st->queue_can_generate || mzt_queue_busy(st));
 }
 
+static inline bool mzt_queue_radio_start_pending(const mzt_ipc_state *st) {
+    return st != NULL && st->queue_radio_start.active &&
+           strcmp(st->queue_radio_start.state, "pending") == 0;
+}
+
+static inline bool mzt_queue_radio_start_failed(const mzt_ipc_state *st) {
+    return st != NULL && st->queue_radio_start.active &&
+           strcmp(st->queue_radio_start.state, "failed") == 0;
+}
+
+static inline bool mzt_queue_radio_start_active(const mzt_ipc_state *st) {
+    return mzt_queue_radio_start_pending(st) || mzt_queue_radio_start_failed(st);
+}
+
 static inline bool mzt_ipc_has_active_job(const mzt_ipc_state *st) {
     if (st == NULL) return false;
-    return st->scan_running || st->backfill_running || st->analysis_running ||
-           st->radio_loading || st->dynamic_queue_loading;
+    return st->scan_running || st->backfill_running || st->analysis_running;
 }
 
 /* Core v1/v2 fetch & playback dispatchers */
@@ -1973,6 +1999,7 @@ bool mzt_ipc_radio_tuner_toggle_chip(mzt_ipc *c, int chip_idx);
 bool mzt_ipc_radio_tuner_dismiss(mzt_ipc *c);
 bool mzt_ipc_start_extension_radio(mzt_ipc *c, const char *occurrence,
                                    const mzt_extension_session *session);
+bool mzt_ipc_queue_radio_cancel(mzt_ipc *c, int64_t id);
 void mzt_ipc_cancel_track_link(mzt_ipc *c);
 bool mzt_ipc_local_source(const mzt_json *obj, mzt_local_source *source);
 bool mzt_ipc_open_track_entity(mzt_ipc *c, const char *occurrence, bool album,
@@ -2190,5 +2217,8 @@ bool mzt_ext_settings_validate_text(const mzt_ext_setting_field *f, const char *
 
 /* Looks up a queue track by global queue index from the currently cached slice. */
 const mzt_track *mzt_ipc_queue_item_at(const mzt_ipc_state *st, int global_index);
+const mzt_track *mzt_ipc_queue_item_for_radio_seed(const mzt_ipc_state *st,
+                                                   const mzt_queue_radio_start *rs,
+                                                   mzt_track *fallback_out);
 
 #endif
