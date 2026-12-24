@@ -1093,6 +1093,12 @@
 
 ### Fixed
 
+- Load existing Classic Umber F9 spatial pins across restarts without showing
+  the overlay until F9 is pressed, save `pins.json` atomically, preserve
+  unsaved notes to a sibling recovery file on external conflicts, refuse to
+  overwrite corrupt or unreadable pin files, and use unique timestamped
+  `.jxl`/`.umbf` capture filenames so earlier captures are never clobbered.
+
 - Keep the playing copy of a repeated track and its unchanged successor when
   resetting a linked queue. Applying a removal preserves the other copies
   and their playlist notes.

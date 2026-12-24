@@ -9,6 +9,7 @@
 #include <umber/autopsy.h>
 #endif
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -14623,6 +14624,398 @@ done:
     SDL_DestroyWindow(win);
     return ok;
 }
+static bool smoke_file_nonempty(const char *path) {
+    struct stat st;
+    return path != NULL && path[0] != '\0' && lstat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+}
+
+static bool smoke_find_recovery_file(const char *dir_path, char out[PATH_MAX]) {
+    out[0] = '\0';
+    DIR *dir = opendir(dir_path);
+    if (dir == NULL) return false;
+    struct dirent *entry;
+    bool found = false;
+    while ((entry = readdir(dir)) != NULL) {
+        if (strncmp(entry->d_name, "pins-unsaved-", 13U) == 0) {
+            int n = snprintf(out, PATH_MAX, "%s/%s", dir_path, entry->d_name);
+            found = (n > 0 && (size_t)n < PATH_MAX);
+            break;
+        }
+    }
+    (void)closedir(dir);
+    return found;
+}
+
+static void smoke_remove_dir_contents(const char *dir_path) {
+    if (dir_path == NULL || dir_path[0] == '\0') return;
+    DIR *dir = opendir(dir_path);
+    if (dir != NULL) {
+        struct dirent *entry;
+        while ((entry = readdir(dir)) != NULL) {
+            if (strcmp(entry->d_name, ".") != 0 && strcmp(entry->d_name, "..") != 0) {
+                (void)unlinkat(dirfd(dir), entry->d_name, 0);
+            }
+        }
+        (void)closedir(dir);
+    }
+    (void)rmdir(dir_path);
+}
+
+static bool smoke_pin_persistence(mzt_ui *ui, const mzt_ipc_state *st, mzt_renderer *rnd,
+                                  int width, int height, gishur_box play_box, gishur_box tile_box) {
+    bool ok = false;
+    const char *step = "setup";
+    char persist_root[PATH_MAX] = "";
+    char state_dir[PATH_MAX] = "";
+    char umber_dir[PATH_MAX] = "";
+    char pins_path[PATH_MAX] = "";
+    mzt_studio_bridge *s1 = NULL;
+    mzt_studio_bridge *s2 = NULL;
+    mzt_studio_bridge *s3 = NULL;
+    umber_studio_pins *re = NULL;
+
+    int rn = snprintf(persist_root, sizeof(persist_root), "%s/smoke-pins-persist-XXXXXX", ui->paths.cache_dir);
+    if (ui->paths.cache_dir[0] == '\0' || rn <= 0 || (size_t)rn >= sizeof(persist_root) ||
+        !mzt_paths_mkdir_p(ui->paths.cache_dir, 0700) || mkdtemp(persist_root) == NULL) {
+        goto done;
+    }
+
+    mzt_paths ppaths = ui->paths;
+    int sn = snprintf(state_dir, sizeof(state_dir), "%s/state", persist_root);
+    if (sn <= 0 || (size_t)sn >= sizeof(state_dir)) goto done;
+    snprintf(ppaths.state_dir, sizeof(ppaths.state_dir), "%s", state_dir);
+    mzt_paths_state_dir_umber(&ppaths, umber_dir, sizeof(umber_dir));
+    mzt_paths_pins_file(&ppaths, pins_path, sizeof(pins_path));
+
+    umber_frame uf = {0};
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf)) goto done;
+
+    static const char note1[] = "Session 1 pin one";
+    static const char note2[] = "Session 1 pin two";
+    static const char note3[] = "Session 2 pin three";
+    char shot1_jxl[UMBER_STUDIO_PIN_PATH_MAX] = "";
+    char shot1_umbf[UMBER_STUDIO_PIN_PATH_MAX] = "";
+    char shot2_jxl[UMBER_STUDIO_PIN_PATH_MAX] = "";
+    char shot2_umbf[UMBER_STUDIO_PIN_PATH_MAX] = "";
+    char shot3_jxl[UMBER_STUDIO_PIN_PATH_MAX] = "";
+    char shot3_umbf[UMBER_STUDIO_PIN_PATH_MAX] = "";
+    char why[256] = "";
+
+    /* Session 1: normal default state dir (no --pins), drop 2 pins and capture/save both. */
+    step = "session1 create";
+    s1 = mzt_studio_bridge_create(mzt_renderer_measure_core(rnd), &ppaths, NULL, false);
+    if (s1 == NULL || mzt_studio_bridge_pins_visible(s1) ||
+        umber_studio_pins_count(mzt_studio_bridge_pins(s1)) != 0) {
+        goto done;
+    }
+
+    step = "session1 drop 2 pins";
+    SDL_Event f9 = {.key = {.type = SDL_EVENT_KEY_DOWN, .key = SDLK_F9, .down = true}};
+    bool consumed = false;
+    if (!mzt_studio_bridge_handle_event(s1, ui, rnd, &uf, &f9, width, height, NULL, &consumed) ||
+        !consumed || !mzt_studio_bridge_pins_visible(s1)) {
+        goto done;
+    }
+    int idx0 = mzt_studio_bridge_drop_pin_at(s1, ui,
+                                             play_box.x + play_box.width * 0.5f,
+                                             play_box.y + play_box.height * 0.5f,
+                                             width, height);
+    if (idx0 != 0 || !mzt_studio_bridge_process_pending_shot(s1, ui, rnd, &uf) ||
+        !umber_studio_pins_set_text(mzt_studio_bridge_pins(s1), idx0, note1) ||
+        !mzt_studio_bridge_save_pins(s1, NULL, why, sizeof(why))) {
+        goto done;
+    }
+    int idx1 = mzt_studio_bridge_drop_pin_at(s1, ui,
+                                             tile_box.x + tile_box.width * 0.5f,
+                                             tile_box.y + tile_box.height * 0.45f,
+                                             width, height);
+    if (idx1 != 1 || !mzt_studio_bridge_process_pending_shot(s1, ui, rnd, &uf) ||
+        !umber_studio_pins_set_text(mzt_studio_bridge_pins(s1), idx1, note2) ||
+        !mzt_studio_bridge_save_pins(s1, NULL, why, sizeof(why))) {
+        goto done;
+    }
+    const umber_studio_pin *s1p0 = umber_studio_pins_get(mzt_studio_bridge_pins(s1), 0);
+    const umber_studio_pin *s1p1 = umber_studio_pins_get(mzt_studio_bridge_pins(s1), 1);
+    if (s1p0 == NULL || s1p1 == NULL) goto done;
+    snprintf(shot1_jxl, sizeof(shot1_jxl), "%s", s1p0->shot_png);
+    snprintf(shot1_umbf, sizeof(shot1_umbf), "%s", s1p0->shot_umbf);
+    snprintf(shot2_jxl, sizeof(shot2_jxl), "%s", s1p1->shot_png);
+    snprintf(shot2_umbf, sizeof(shot2_umbf), "%s", s1p1->shot_umbf);
+    if (!smoke_file_nonempty(shot1_jxl) || !smoke_file_nonempty(shot1_umbf) ||
+        !smoke_file_nonempty(shot2_jxl) || !smoke_file_nonempty(shot2_umbf) ||
+        strcmp(shot1_jxl, shot2_jxl) == 0 || strcmp(shot1_umbf, shot2_umbf) == 0) {
+        goto done;
+    }
+    mzt_studio_bridge_destroy(s1);
+    s1 = NULL;
+
+    /* Session 2: fresh bridge on same default state dir (no --pins), F9, drop 3rd pin, save. */
+    step = "session2 create";
+    s2 = mzt_studio_bridge_create(mzt_renderer_measure_core(rnd), &ppaths, NULL, false);
+    if (s2 == NULL || mzt_studio_bridge_pins_visible(s2) ||
+        umber_studio_pins_count(mzt_studio_bridge_pins(s2)) != 2) {
+        goto done;
+    }
+
+    step = "session2 F9 and 3rd pin";
+    consumed = false;
+    if (!mzt_studio_bridge_handle_event(s2, ui, rnd, &uf, &f9, width, height, NULL, &consumed) ||
+        !consumed || !mzt_studio_bridge_pins_visible(s2) ||
+        umber_studio_pins_armed(mzt_studio_bridge_pins(s2)) == 0 ||
+        umber_studio_pins_count(mzt_studio_bridge_pins(s2)) != 2) {
+        goto done;
+    }
+    int idx2 = mzt_studio_bridge_drop_pin_at(s2, ui,
+                                             play_box.x + play_box.width * 0.25f,
+                                             play_box.y + play_box.height * 0.5f,
+                                             width, height);
+    if (idx2 != 2 || !mzt_studio_bridge_process_pending_shot(s2, ui, rnd, &uf) ||
+        !umber_studio_pins_set_text(mzt_studio_bridge_pins(s2), idx2, note3) ||
+        !mzt_studio_bridge_save_pins(s2, NULL, why, sizeof(why))) {
+        goto done;
+    }
+    const umber_studio_pin *s2p2 = umber_studio_pins_get(mzt_studio_bridge_pins(s2), 2);
+    if (s2p2 == NULL || s2p2->number != 3) goto done;
+    snprintf(shot3_jxl, sizeof(shot3_jxl), "%s", s2p2->shot_png);
+    snprintf(shot3_umbf, sizeof(shot3_umbf), "%s", s2p2->shot_umbf);
+    mzt_studio_bridge_destroy(s2);
+    s2 = NULL;
+
+    /* Reload and verify all 3 pins and all 6 distinct non-clobbered capture files. */
+    step = "reload 3 pins";
+    re = umber_studio_pins_open();
+    if (re == NULL || !umber_studio_pins_load_json(re, pins_path, why, sizeof(why)) ||
+        umber_studio_pins_count(re) != 3) {
+        goto done;
+    }
+    const umber_studio_pin *r0 = umber_studio_pins_get(re, 0);
+    const umber_studio_pin *r1 = umber_studio_pins_get(re, 1);
+    const umber_studio_pin *r2 = umber_studio_pins_get(re, 2);
+    if (r0 == NULL || r1 == NULL || r2 == NULL ||
+        strcmp(r0->text, note1) != 0 || strcmp(r1->text, note2) != 0 || strcmp(r2->text, note3) != 0 ||
+        strcmp(r0->shot_png, shot1_jxl) != 0 || strcmp(r0->shot_umbf, shot1_umbf) != 0 ||
+        strcmp(r1->shot_png, shot2_jxl) != 0 || strcmp(r1->shot_umbf, shot2_umbf) != 0 ||
+        strcmp(r2->shot_png, shot3_jxl) != 0 || strcmp(r2->shot_umbf, shot3_umbf) != 0 ||
+        strcmp(shot1_jxl, shot3_jxl) == 0 || strcmp(shot2_jxl, shot3_jxl) == 0 ||
+        strcmp(shot1_umbf, shot3_umbf) == 0 || strcmp(shot2_umbf, shot3_umbf) == 0 ||
+        !smoke_file_nonempty(shot1_jxl) || !smoke_file_nonempty(shot1_umbf) ||
+        !smoke_file_nonempty(shot2_jxl) || !smoke_file_nonempty(shot2_umbf) ||
+        !smoke_file_nonempty(shot3_jxl) || !smoke_file_nonempty(shot3_umbf)) {
+        goto done;
+    }
+    umber_studio_pins_close(re);
+    re = NULL;
+
+    /* Retake and delete+re-drop must never clobber prior captures on disk. */
+    step = "retake and delete non-clobber";
+    s2 = mzt_studio_bridge_create(mzt_renderer_measure_core(rnd), &ppaths, NULL, false);
+    if (s2 == NULL || umber_studio_pins_count(mzt_studio_bridge_pins(s2)) != 3 ||
+        !umber_studio_pins_request_retake(mzt_studio_bridge_pins(s2), 0) ||
+        !mzt_studio_bridge_process_pending_shot(s2, ui, rnd, &uf)) {
+        goto done;
+    }
+    const umber_studio_pin *retaken = umber_studio_pins_get(mzt_studio_bridge_pins(s2), 0);
+    if (retaken == NULL ||
+        strcmp(retaken->shot_png, shot1_jxl) == 0 || strcmp(retaken->shot_umbf, shot1_umbf) == 0 ||
+        !smoke_file_nonempty(shot1_jxl) || !smoke_file_nonempty(shot1_umbf) ||
+        !smoke_file_nonempty(retaken->shot_png) || !smoke_file_nonempty(retaken->shot_umbf)) {
+        goto done;
+    }
+    if (!umber_studio_pins_remove(mzt_studio_bridge_pins(s2), 2) ||
+        !mzt_studio_bridge_save_pins(s2, NULL, why, sizeof(why))) {
+        goto done;
+    }
+    mzt_studio_bridge_destroy(s2);
+    s2 = NULL;
+
+    s2 = mzt_studio_bridge_create(mzt_renderer_measure_core(rnd), &ppaths, NULL, false);
+    if (s2 == NULL || umber_studio_pins_count(mzt_studio_bridge_pins(s2)) != 2) goto done;
+    int idx_re = mzt_studio_bridge_drop_pin_at(s2, ui,
+                                               tile_box.x + tile_box.width * 0.25f,
+                                               tile_box.y + tile_box.height * 0.25f,
+                                               width, height);
+    if (idx_re != 2 || !mzt_studio_bridge_process_pending_shot(s2, ui, rnd, &uf)) goto done;
+    const umber_studio_pin *reused = umber_studio_pins_get(mzt_studio_bridge_pins(s2), 2);
+    if (reused == NULL || reused->number != 3 ||
+        strcmp(reused->shot_png, shot3_jxl) == 0 || strcmp(reused->shot_umbf, shot3_umbf) == 0 ||
+        !smoke_file_nonempty(shot3_jxl) || !smoke_file_nonempty(shot3_umbf) ||
+        !smoke_file_nonempty(reused->shot_png) || !smoke_file_nonempty(reused->shot_umbf)) {
+        goto done;
+    }
+    mzt_studio_bridge_destroy(s2);
+    s2 = NULL;
+
+    /* 1) External modification while a note is unsaved: preserve external pins.json,
+     * write unsaved notes to a sibling recovery file, and keep subsequent F9 working. */
+    step = "external conflict recovery";
+    s2 = mzt_studio_bridge_create(mzt_renderer_measure_core(rnd), &ppaths, NULL, false);
+    if (s2 == NULL || umber_studio_pins_count(mzt_studio_bridge_pins(s2)) != 3) goto done;
+    if (!mzt_studio_bridge_open_pin(s2, 0)) goto done;
+    SDL_Event unsaved_txt = {.text = {.type = SDL_EVENT_TEXT_INPUT, .text = " [unsaved conflict note]"}};
+    consumed = false;
+    if (!mzt_studio_bridge_handle_event(s2, ui, rnd, &uf, &unsaved_txt, width, height, NULL, &consumed) ||
+        !consumed) {
+        goto done;
+    }
+    static const char external_json[] =
+        "{\n  \"format\": \"umber-pins/1\",\n  \"pins\": [\n"
+        "    {\n      \"number\": 1,\n      \"view\": \"library\",\n      \"theme\": \"light\",\n"
+        "      \"node_id\": 1,\n      \"node_label\": \"root\",\n"
+        "      \"u\": 0.2500,\n      \"v\": 0.2500,\n      \"shot_w\": 1280,\n      \"shot_h\": 800,\n"
+        "      \"text\": \"External editor pin\",\n      \"shot_png\": \"\",\n      \"shot_umbf\": \"\"\n"
+        "    }\n  ]\n}\n";
+    FILE *ef = fopen(pins_path, "wb");
+    if (ef == NULL) goto done;
+    size_t ew = fwrite(external_json, 1U, sizeof(external_json) - 1U, ef);
+    if (fclose(ef) != 0 || ew != sizeof(external_json) - 1U) goto done;
+
+    if (mzt_studio_bridge_save_pins(s2, NULL, why, sizeof(why)) ||
+        !mzt_studio_bridge_pin_refusal_active(s2, (uint64_t)mzt_now_ms())) {
+        goto done;
+    }
+    char recovery_path[PATH_MAX] = "";
+    if (!smoke_find_recovery_file(umber_dir, recovery_path) || !smoke_file_nonempty(recovery_path)) {
+        goto done;
+    }
+    re = umber_studio_pins_open();
+    if (re == NULL || !umber_studio_pins_load_json(re, recovery_path, why, sizeof(why)) ||
+        umber_studio_pins_count(re) != 3 ||
+        strstr(umber_studio_pins_get(re, 0)->text, "[unsaved conflict note]") == NULL) {
+        goto done;
+    }
+    if (!umber_studio_pins_load_json(re, pins_path, why, sizeof(why)) ||
+        umber_studio_pins_count(re) != 1 ||
+        strcmp(umber_studio_pins_get(re, 0)->text, "External editor pin") != 0) {
+        goto done;
+    }
+    umber_studio_pins_close(re);
+    re = NULL;
+
+    /* Subsequent F9 + drop + save on s2 must recover cleanly against external pins.json. */
+    consumed = false;
+    if (!mzt_studio_bridge_handle_event(s2, ui, rnd, &uf, &f9, width, height, NULL, &consumed) ||
+        !consumed || !mzt_studio_bridge_pins_visible(s2) ||
+        umber_studio_pins_count(mzt_studio_bridge_pins(s2)) != 1) {
+        goto done;
+    }
+    int idx_after = mzt_studio_bridge_drop_pin_at(s2, ui,
+                                                  play_box.x + play_box.width * 0.5f,
+                                                  play_box.y + play_box.height * 0.5f,
+                                                  width, height);
+    if (idx_after != 1 || !mzt_studio_bridge_process_pending_shot(s2, ui, rnd, &uf) ||
+        !umber_studio_pins_set_text(mzt_studio_bridge_pins(s2), idx_after, "Post-conflict pin") ||
+        !mzt_studio_bridge_save_pins(s2, NULL, why, sizeof(why))) {
+        goto done;
+    }
+    mzt_studio_bridge_destroy(s2);
+    s2 = NULL;
+
+    /* 2) chmod 000 -> fresh bridge refuses F9 -> chmod 600 -> next F9 loads without restart. */
+    if (geteuid() != 0) {
+        step = "chmod 000 to 600 recovery";
+        if (chmod(pins_path, 0000) != 0) goto done;
+        s3 = mzt_studio_bridge_create(mzt_renderer_measure_core(rnd), &ppaths, NULL, false);
+        if (s3 == NULL) goto done;
+        consumed = false;
+        (void)mzt_studio_bridge_handle_event(s3, ui, rnd, &uf, &f9, width, height, NULL, &consumed);
+        if (!consumed || mzt_studio_bridge_pins_visible(s3) ||
+            umber_studio_pins_armed(mzt_studio_bridge_pins(s3)) != 0 ||
+            !mzt_studio_bridge_pin_refusal_active(s3, (uint64_t)mzt_now_ms())) {
+            goto done;
+        }
+        if (chmod(pins_path, 0600) != 0) goto done;
+        consumed = false;
+        if (!mzt_studio_bridge_handle_event(s3, ui, rnd, &uf, &f9, width, height, NULL, &consumed) ||
+            !consumed || !mzt_studio_bridge_pins_visible(s3) ||
+            umber_studio_pins_armed(mzt_studio_bridge_pins(s3)) == 0 ||
+            umber_studio_pins_count(mzt_studio_bridge_pins(s3)) != 2) {
+            goto done;
+        }
+        mzt_studio_bridge_destroy(s3);
+        s3 = NULL;
+    }
+
+    /* 3) Quit during active badge drag must persist typed note instead of dropping it. */
+    step = "destroy during active drag";
+    s2 = mzt_studio_bridge_create(mzt_renderer_measure_core(rnd), &ppaths, NULL, false);
+    if (s2 == NULL || umber_studio_pins_count(mzt_studio_bridge_pins(s2)) != 2) goto done;
+    mzt_studio_bridge_resolve_pins(s2, ui, width, height);
+    if (!mzt_studio_bridge_open_pin(s2, 1)) goto done;
+    SDL_Event drag_txt = {.text = {.type = SDL_EVENT_TEXT_INPUT, .text = " [typed before drag]"}};
+    consumed = false;
+    if (!mzt_studio_bridge_handle_event(s2, ui, rnd, &uf, &drag_txt, width, height, NULL, &consumed) ||
+        !consumed) {
+        goto done;
+    }
+    umber_studio_pins *s2_pins = mzt_studio_bridge_pins(s2);
+    umber_rect canvas = {0.0f, 0.0f, (float)width, (float)height};
+    umber_studio_pins_layout(s2_pins, mzt_studio_bridge_ctx(s2), canvas, width, height, 1.0f);
+    umber_rect brect = {0};
+    if (!umber_studio_pins_badge_rect(s2_pins, 1, &brect, NULL)) goto done;
+    float bx = brect.x + brect.w * 0.5f;
+    float by = brect.y + brect.h * 0.5f;
+    (void)umber_studio_pins_pointer(s2_pins, mzt_studio_bridge_ctx(s2), UMBER_STUDIO_PTR_DOWN, bx, by, NULL);
+    (void)umber_studio_pins_pointer(s2_pins, mzt_studio_bridge_ctx(s2), UMBER_STUDIO_PTR_MOVE, bx + 20.0f, by, NULL);
+    if (umber_studio_pins_dragging(s2_pins) == 0) goto done;
+    mzt_studio_bridge_destroy(s2);
+    s2 = NULL;
+
+    re = umber_studio_pins_open();
+    if (re == NULL || !umber_studio_pins_load_json(re, pins_path, why, sizeof(why)) ||
+        umber_studio_pins_count(re) != 2 ||
+        strstr(umber_studio_pins_get(re, 1)->text, "[typed before drag]") == NULL) {
+        goto done;
+    }
+    umber_studio_pins_close(re);
+    re = NULL;
+
+    /* Corrupt pins.json on disk: opening pin mode and saving must refuse to overwrite it. */
+    step = "corrupt pins refusal";
+    static const char corrupt_payload[] = "{malformed pins json";
+    FILE *cf = fopen(pins_path, "wb");
+    if (cf == NULL) goto done;
+    size_t cw_n = fwrite(corrupt_payload, 1U, sizeof(corrupt_payload) - 1U, cf);
+    if (fclose(cf) != 0 || cw_n != sizeof(corrupt_payload) - 1U) goto done;
+
+    s3 = mzt_studio_bridge_create(mzt_renderer_measure_core(rnd), &ppaths, NULL, false);
+    if (s3 == NULL) goto done;
+    consumed = false;
+    (void)mzt_studio_bridge_handle_event(s3, ui, rnd, &uf, &f9, width, height, NULL, &consumed);
+    if (!consumed || mzt_studio_bridge_pins_visible(s3) ||
+        umber_studio_pins_armed(mzt_studio_bridge_pins(s3)) != 0 ||
+        !mzt_studio_bridge_pin_refusal_active(s3, (uint64_t)mzt_now_ms()) ||
+        mzt_studio_bridge_drop_pin_at(s3, ui, play_box.x + 2.0f, play_box.y + 2.0f, width, height) != -1 ||
+        mzt_studio_bridge_save_pins(s3, NULL, why, sizeof(why))) {
+        goto done;
+    }
+    mzt_studio_bridge_destroy(s3);
+    s3 = NULL;
+
+    char readback[64] = "";
+    FILE *rf = fopen(pins_path, "rb");
+    if (rf == NULL) goto done;
+    size_t rr = fread(readback, 1U, sizeof(readback) - 1U, rf);
+    (void)fclose(rf);
+    readback[rr] = '\0';
+    if (rr != sizeof(corrupt_payload) - 1U || strcmp(readback, corrupt_payload) != 0) {
+        goto done;
+    }
+
+    ok = true;
+
+done:
+    mzt_ui_post_draw_scrub(ui);
+    if (!ok) fprintf(stderr, "smoke-pins: persistence check failed at %s (%s)\n", step, why);
+    if (re != NULL) umber_studio_pins_close(re);
+    if (s1 != NULL) mzt_studio_bridge_destroy(s1);
+    if (s2 != NULL) mzt_studio_bridge_destroy(s2);
+    if (s3 != NULL) mzt_studio_bridge_destroy(s3);
+    if (pins_path[0] != '\0') (void)chmod(pins_path, 0600);
+    if (umber_dir[0] != '\0') smoke_remove_dir_contents(umber_dir);
+    if (state_dir[0] != '\0') (void)rmdir(state_dir);
+    if (persist_root[0] != '\0') (void)rmdir(persist_root);
+    return ok;
+}
 #endif
 
 bool mzt_ui_run_smoke_pins(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
@@ -14888,9 +15281,14 @@ bool mzt_ui_run_smoke_pins(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         }
     }
 
+    if (!smoke_pin_persistence(ui, st, rnd, width, height, play_box, tile_box)) {
+        return false;
+    }
+
     printf("PINS_SMOKE_JSON {\"ok\":true,\"pin_count\":2,\"pin1_node\":\"%s\",\"pin2_node\":\"%s\","
            "\"wrapped_lines\":%d,\"card_wrapped\":%d,\"grapheme_backspace_ok\":true,"
            "\"card_key_swallow_ok\":true,\"f9_click_capture_release_text_ok\":true,\"f9_toggle_hide_ok\":true,"
+           "\"persistence_across_restart_ok\":true,\"corrupt_pins_refusal_ok\":true,"
            "\"compat_json_ok\":true,\"umbf_frames\":1,\"umbf_cmds\":%u,\"umbf_names\":%u,"
            "\"pin2_before\":[%.1f,%.1f],\"pin2_after\":[%.1f,%.1f],\"tracked_after_resize\":true}\n",
            n0_lbl, n1_lbl, wrapped_lines, cv.wrapped_count, umbf_cmds, umbf_names,

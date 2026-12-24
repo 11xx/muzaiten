@@ -2,6 +2,7 @@
 
 #if MUZAITEN_UMBER_DEV_TOOLS
 
+#include "json.h"
 #include "layout_config.h"
 #include "mzt_skin.h"
 #include "ui_theme.h"
@@ -11,6 +12,7 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
@@ -18,6 +20,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 enum {
@@ -204,6 +207,12 @@ struct mzt_studio_bridge {
     char smoke_pins_dir[UMBER_STUDIO_PIN_PATH_MAX - 32];
     char pin_refusal[160];
     uint64_t pin_refusal_until_ms;
+    struct stat pins_saved_stat;
+    bool pins_file_exists;
+    bool pins_loaded;
+    bool pins_load_blocked;
+    bool pins_conflict_blocked;
+    bool pin_refusal_is_sensitive;
     bool pins_visible;
     bool pins_dirty_save;
     bool swallow_app_mouse_up;
@@ -466,21 +475,368 @@ static void push_undo(mzt_studio_bridge *b, const mzt_ui *ui) {
     capture_snapshot(ui, &b->undo_ring[b->undo_count++]);
 }
 
-static void derive_pin_shot_paths(const mzt_studio_bridge *b, int number,
-                                  char png_out[UMBER_STUDIO_PIN_PATH_MAX],
-                                  char umbf_out[UMBER_STUDIO_PIN_PATH_MAX]) {
-    char dir[UMBER_STUDIO_PIN_PATH_MAX - 32];
+static bool pins_parent_dir(const mzt_studio_bridge *b, char *out, size_t cap) {
     const char *slash = strrchr(b->pins_json_path, '/');
     if (slash != NULL && slash > b->pins_json_path) {
         size_t n = (size_t)(slash - b->pins_json_path);
-        if (n >= sizeof(dir)) n = sizeof(dir) - 1U;
-        memcpy(dir, b->pins_json_path, n);
-        dir[n] = '\0';
-    } else {
-        snprintf(dir, sizeof(dir), ".");
+        if (n >= cap) return false;
+        memcpy(out, b->pins_json_path, n);
+        out[n] = '\0';
+        return true;
     }
-    snprintf(png_out, UMBER_STUDIO_PIN_PATH_MAX, "%s/pin-%02d.jxl", dir, number);
-    snprintf(umbf_out, UMBER_STUDIO_PIN_PATH_MAX, "%s/pin-%02d.umbf", dir, number);
+    return snprintf(out, cap, ".") == 1;
+}
+
+static bool pin_shot_path_in_use(const mzt_studio_bridge *b, const char *jxl_path, const char *umbf_path) {
+    if (b == NULL || b->pins == NULL) return false;
+    int cnt = umber_studio_pins_count(b->pins);
+    for (int i = 0; i < cnt; ++i) {
+        const umber_studio_pin *ep = umber_studio_pins_get(b->pins, i);
+        if (ep == NULL) continue;
+        if ((ep->shot_png[0] != '\0' && strcmp(ep->shot_png, jxl_path) == 0) ||
+            (ep->shot_umbf[0] != '\0' && strcmp(ep->shot_umbf, umbf_path) == 0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool reserve_pin_file(const char *path) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    (void)close(fd);
+    return true;
+}
+
+static bool format_pin_shot_candidate(const char *dir, int number, const struct tm *tm_val, unsigned seq,
+                                      char jxl_out[UMBER_STUDIO_PIN_PATH_MAX],
+                                      char umbf_out[UMBER_STUDIO_PIN_PATH_MAX]) {
+    int y = tm_val->tm_year + 1900;
+    int mo = tm_val->tm_mon + 1;
+    int md = tm_val->tm_mday;
+    int hh = tm_val->tm_hour;
+    int mm = tm_val->tm_min;
+    int ss = tm_val->tm_sec;
+    int n1, n2;
+    if (seq == 0U) {
+        n1 = snprintf(jxl_out, UMBER_STUDIO_PIN_PATH_MAX,
+                      "%s/pin-%02d-%04d%02d%02d-%02d%02d%02d.jxl",
+                      dir, number, y, mo, md, hh, mm, ss);
+        n2 = snprintf(umbf_out, UMBER_STUDIO_PIN_PATH_MAX,
+                      "%s/pin-%02d-%04d%02d%02d-%02d%02d%02d.umbf",
+                      dir, number, y, mo, md, hh, mm, ss);
+    } else {
+        n1 = snprintf(jxl_out, UMBER_STUDIO_PIN_PATH_MAX,
+                      "%s/pin-%02d-%04d%02d%02d-%02d%02d%02d-%u.jxl",
+                      dir, number, y, mo, md, hh, mm, ss, seq);
+        n2 = snprintf(umbf_out, UMBER_STUDIO_PIN_PATH_MAX,
+                      "%s/pin-%02d-%04d%02d%02d-%02d%02d%02d-%u.umbf",
+                      dir, number, y, mo, md, hh, mm, ss, seq);
+    }
+    return n1 > 0 && (size_t)n1 < UMBER_STUDIO_PIN_PATH_MAX &&
+           n2 > 0 && (size_t)n2 < UMBER_STUDIO_PIN_PATH_MAX;
+}
+
+/* Reserves a fresh, non-colliding .jxl/.umbf file pair in the pins directory so
+ * new captures and retakes never overwrite existing captures on disk. */
+static bool reserve_unique_pin_shot_paths(const mzt_studio_bridge *b, int number,
+                                          char jxl_out[UMBER_STUDIO_PIN_PATH_MAX],
+                                          char umbf_out[UMBER_STUDIO_PIN_PATH_MAX]) {
+    char dir[UMBER_STUDIO_PIN_PATH_MAX - 48];
+    if (!pins_parent_dir(b, dir, sizeof(dir)) || !mzt_paths_mkdir_p(dir, 0755)) {
+        return false;
+    }
+
+    time_t now = time(NULL);
+    struct tm tm_val;
+    memset(&tm_val, 0, sizeof(tm_val));
+    if (localtime_r(&now, &tm_val) == NULL) {
+        tm_val.tm_year = 70;
+        tm_val.tm_mday = 1;
+    }
+
+    for (unsigned seq = 0U; seq < 10000U; ++seq) {
+        if (!format_pin_shot_candidate(dir, number, &tm_val, seq, jxl_out, umbf_out)) {
+            return false;
+        }
+        if (pin_shot_path_in_use(b, jxl_out, umbf_out)) {
+            continue;
+        }
+        if (!reserve_pin_file(umbf_out)) {
+            if (errno == EEXIST) continue;
+            return false;
+        }
+        if (!reserve_pin_file(jxl_out)) {
+            int saved_err = errno;
+            (void)unlink(umbf_out);
+            if (saved_err == EEXIST) continue;
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool fsync_and_stat_file(const char *path, struct stat *out_st) {
+    int fd = open(path, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    bool ok = (fsync(fd) == 0) && (fstat(fd, out_st) == 0) &&
+              S_ISREG(out_st->st_mode) && out_st->st_size > 0;
+    if (close(fd) != 0) ok = false;
+    return ok;
+}
+
+static bool format_pins_recovery_path(const char *dir, const struct tm *tm_val, unsigned seq,
+                                      char out[PATH_MAX]) {
+    int y = tm_val->tm_year + 1900;
+    int mo = tm_val->tm_mon + 1;
+    int md = tm_val->tm_mday;
+    int hh = tm_val->tm_hour;
+    int mm = tm_val->tm_min;
+    int ss = tm_val->tm_sec;
+    int n;
+    if (seq == 0U) {
+        n = snprintf(out, PATH_MAX, "%s/pins-unsaved-%04d%02d%02d-%02d%02d%02d.json",
+                     dir, y, mo, md, hh, mm, ss);
+    } else {
+        n = snprintf(out, PATH_MAX, "%s/pins-unsaved-%04d%02d%02d-%02d%02d%02d-%u.json",
+                     dir, y, mo, md, hh, mm, ss, seq);
+    }
+    return n > 0 && (size_t)n < PATH_MAX;
+}
+
+/* Atomically preserves an fsync'd temp pins snapshot into a non-clobbering sibling
+ * recovery file when pins.json was changed externally. */
+static bool preserve_unsaved_pins_recovery(const mzt_studio_bridge *b, const char *tmp_path,
+                                           char recovery_out[PATH_MAX]) {
+    char dir[PATH_MAX - 64];
+    if (!pins_parent_dir(b, dir, sizeof(dir)) || !mzt_paths_mkdir_p(dir, 0755)) {
+        return false;
+    }
+    time_t now = time(NULL);
+    struct tm tm_val;
+    memset(&tm_val, 0, sizeof(tm_val));
+    if (localtime_r(&now, &tm_val) == NULL) {
+        tm_val.tm_year = 70;
+        tm_val.tm_mday = 1;
+    }
+    for (unsigned seq = 0U; seq < 10000U; ++seq) {
+        if (!format_pins_recovery_path(dir, &tm_val, seq, recovery_out)) {
+            return false;
+        }
+        if (link(tmp_path, recovery_out) == 0) {
+            return true;
+        }
+        if (errno == EEXIST) {
+            continue;
+        }
+        if (errno == EPERM || errno == EOPNOTSUPP || errno == ENOSYS) {
+            if (!reserve_pin_file(recovery_out)) {
+                if (errno == EEXIST) continue;
+                return false;
+            }
+            struct stat rst;
+            if (umber_studio_pins_save_json(b->pins, recovery_out, UMBER_STUDIO_PINS_FMT_UMBER, NULL, 0U) != 0 &&
+                fsync_and_stat_file(recovery_out, &rst)) {
+                return true;
+            }
+            (void)unlink(recovery_out);
+            return false;
+        }
+        return false;
+    }
+    return false;
+}
+
+static bool pins_stat_matches(const struct stat *a, const struct stat *b) {
+    return S_ISREG(a->st_mode) &&
+           S_ISREG(b->st_mode) &&
+           a->st_mode == b->st_mode &&
+           a->st_dev == b->st_dev &&
+           a->st_ino == b->st_ino &&
+           a->st_size == b->st_size &&
+           a->st_mtim.tv_sec == b->st_mtim.tv_sec &&
+           a->st_mtim.tv_nsec == b->st_mtim.tv_nsec;
+}
+
+static bool pins_disk_unchanged(const mzt_studio_bridge *b) {
+    if (b == NULL || b->pins_json_path[0] == '\0') return false;
+    struct stat st;
+    if (lstat(b->pins_json_path, &st) != 0) {
+        return !b->pins_file_exists && errno == ENOENT;
+    }
+    if (!b->pins_file_exists) {
+        return false;
+    }
+    return pins_stat_matches(&st, &b->pins_saved_stat);
+}
+
+static bool pin_string_field(const mzt_json *row, const char *key, size_t capacity) {
+    const mzt_json *field = mzt_json_get(row, key);
+    const char *text = mzt_json_str(field, NULL);
+    return text != NULL && mzt_json_len(field) < capacity && strlen(text) == mzt_json_len(field);
+}
+
+static bool pin_valid_row(const mzt_json *row) {
+    if (row == NULL || row->type != MZT_JSON_OBJECT || mzt_json_len(row) != 12U) {
+        return false;
+    }
+    double number = mzt_json_num(mzt_json_get(row, "number"), -1.0);
+    double width = mzt_json_num(mzt_json_get(row, "shot_w"), -1.0);
+    double height = mzt_json_num(mzt_json_get(row, "shot_h"), -1.0);
+    double u = mzt_json_num(mzt_json_get(row, "u"), -1.0);
+    double v = mzt_json_num(mzt_json_get(row, "v"), -1.0);
+    const mzt_json *nid = mzt_json_get(row, "node_id");
+    return number >= 1.0 && number <= (double)(INT_MAX - UMBER_STUDIO_MAX_PINS) &&
+           number == trunc(number) &&
+           width >= 0.0 && width <= 16384.0 && width == trunc(width) &&
+           height >= 0.0 && height <= 16384.0 && height == trunc(height) &&
+           u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0 &&
+           nid != NULL && nid->type == MZT_JSON_NUMBER && mzt_json_num(nid, 0.0) > 0.0 &&
+           pin_string_field(row, "view", sizeof(((umber_studio_pin *)0)->view)) &&
+           pin_string_field(row, "theme", sizeof(((umber_studio_pin *)0)->theme)) &&
+           pin_string_field(row, "node_label", UMBER_STUDIO_PIN_LABEL_MAX) &&
+           pin_string_field(row, "text", UMBER_STUDIO_PIN_TEXT_MAX) &&
+           pin_string_field(row, "shot_png", UMBER_STUDIO_PIN_PATH_MAX) &&
+           pin_string_field(row, "shot_umbf", UMBER_STUDIO_PIN_PATH_MAX);
+}
+
+static char *read_pins_bytes(const char *path, const struct stat *expected_st, size_t *out_len) {
+    *out_len = 0U;
+    if (!S_ISREG(expected_st->st_mode) || expected_st->st_size <= 0 ||
+        expected_st->st_size > 2 * 1024 * 1024) {
+        return NULL;
+    }
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    struct stat fst;
+    if (fstat(fd, &fst) != 0 || !pins_stat_matches(expected_st, &fst)) {
+        (void)close(fd);
+        return NULL;
+    }
+    size_t want = (size_t)fst.st_size;
+    char *buf = (char *)malloc(want + 1U);
+    if (buf == NULL) {
+        (void)close(fd);
+        return NULL;
+    }
+    size_t got = 0U;
+    while (got < want) {
+        ssize_t r = read(fd, buf + got, want - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            free(buf);
+            (void)close(fd);
+            return NULL;
+        }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    char extra = 0;
+    ssize_t tail = read(fd, &extra, 1U);
+    (void)close(fd);
+    if (got != want || tail != 0) {
+        free(buf);
+        return NULL;
+    }
+    buf[want] = '\0';
+    *out_len = want;
+    return buf;
+}
+
+/* Validates and loads b->pins_json_path from disk. A missing file (ENOENT)
+ * starts an empty collection; an unreadable or malformed existing file blocks
+ * writes so prior annotations are never silently clobbered. */
+static bool sync_pins_from_disk(mzt_studio_bridge *b, char *err, size_t err_cap, bool log_err) {
+    if (b == NULL || b->pins == NULL || b->pins_json_path[0] == '\0') return false;
+
+    struct stat st;
+    if (lstat(b->pins_json_path, &st) != 0) {
+        if (errno == ENOENT) {
+            umber_studio_pins_reset(b->pins);
+            b->pins_file_exists = false;
+            memset(&b->pins_saved_stat, 0, sizeof(b->pins_saved_stat));
+            b->pins_loaded = true;
+            b->pins_load_blocked = false;
+            b->pins_dirty_save = false;
+            return true;
+        }
+        int saved_err = errno;
+        umber_studio_pins_reset(b->pins);
+        b->pins_file_exists = true;
+        memset(&b->pins_saved_stat, 0, sizeof(b->pins_saved_stat));
+        b->pins_loaded = false;
+        b->pins_load_blocked = true;
+        b->pins_dirty_save = false;
+        if (err != NULL && err_cap > 0U) {
+            snprintf(err, err_cap, "stat %s: %s", b->pins_json_path, strerror(saved_err));
+        }
+        if (log_err) {
+            fprintf(stderr, "muzaiten-umber: could not read pins %s: %s\n",
+                    b->pins_json_path, strerror(saved_err));
+        }
+        return false;
+    }
+
+    size_t n = 0U;
+    char *bytes = read_pins_bytes(b->pins_json_path, &st, &n);
+    mzt_json *root = bytes != NULL ? mzt_json_parse(bytes, n) : NULL;
+    free(bytes);
+
+    bool ok = false;
+    if (root != NULL && root->type == MZT_JSON_OBJECT && mzt_json_len(root) == 2U) {
+        const char *fmt = mzt_json_str(mzt_json_get(root, "format"), "");
+        const mzt_json *rows = mzt_json_get(root, "pins");
+        size_t count = mzt_json_len(rows);
+        ok = (strcmp(fmt, "umber-pins/1") == 0 || strcmp(fmt, "muzaiten-pins/1") == 0) &&
+             rows != NULL && rows->type == MZT_JSON_ARRAY && count <= (size_t)UMBER_STUDIO_MAX_PINS;
+        for (size_t i = 0U; ok && i < count; ++i) {
+            ok = pin_valid_row(mzt_json_at(rows, i));
+        }
+        if (ok) {
+            struct stat st2;
+            ok = umber_studio_pins_load_json(b->pins, b->pins_json_path, err, err_cap) != 0 &&
+                 lstat(b->pins_json_path, &st2) == 0 && pins_stat_matches(&st, &st2) &&
+                 umber_studio_pins_count(b->pins) == (int)count;
+            for (int i = 0; ok && i < (int)count; ++i) {
+                const umber_studio_pin *pin = umber_studio_pins_get(b->pins, i);
+                const mzt_json *row = mzt_json_at(rows, (size_t)i);
+                const char *text = mzt_json_str(mzt_json_get(row, "text"), "");
+                const char *shot_png = mzt_json_str(mzt_json_get(row, "shot_png"), "");
+                const char *shot_umbf = mzt_json_str(mzt_json_get(row, "shot_umbf"), "");
+                ok = pin != NULL && pin->node_id != 0ULL &&
+                     umber_studio_pins_set_text(b->pins, i, text) != 0;
+                if (ok) {
+                    umber_studio_pins_complete_shot(b->pins, i, shot_png, shot_umbf, 0, 0);
+                }
+            }
+        }
+    }
+    mzt_json_free(root);
+
+    if (!ok) {
+        umber_studio_pins_reset(b->pins);
+        b->pins_file_exists = true;
+        b->pins_saved_stat = st;
+        b->pins_loaded = false;
+        b->pins_load_blocked = true;
+        b->pins_dirty_save = false;
+        if (err != NULL && err_cap > 0U && err[0] == '\0') {
+            snprintf(err, err_cap, "invalid or unreadable pins file: %s", b->pins_json_path);
+        }
+        if (log_err) {
+            fprintf(stderr, "muzaiten-umber: could not parse pins file %s; refusing to overwrite\n",
+                    b->pins_json_path);
+        }
+        return false;
+    }
+
+    b->pins_file_exists = true;
+    b->pins_saved_stat = st;
+    b->pins_loaded = true;
+    b->pins_load_blocked = false;
+    b->pins_dirty_save = false;
+    return true;
 }
 
 /* ==================== Lifecycle ==================== */
@@ -493,6 +849,12 @@ static const char MZT_PIN_REFUSAL_SENSITIVE[] =
     "Spatial pins unavailable on sensitive authentication or credential surfaces.";
 static const char MZT_PIN_REFUSAL_CAPTURE[] =
     "Pin capture refused on sensitive authentication or credential surfaces.";
+static const char MZT_PIN_REFUSAL_CORRUPT[] =
+    "Cannot load pins.json: file is invalid or unreadable. Refusing to overwrite.";
+static const char MZT_PIN_REFUSAL_EXTERNAL[] =
+    "Could not save pins: pins.json changed externally.";
+static const char MZT_PIN_REFUSAL_SAVE[] =
+    "Could not save pins. Check permissions or disk space in the state directory.";
 
 static bool pins_effective_visible(const mzt_studio_bridge *b) {
     if (b == NULL || b->pins == NULL) return false;
@@ -509,9 +871,10 @@ static void clear_pin_refusal(mzt_studio_bridge *b) {
     if (b == NULL) return;
     b->pin_refusal[0] = '\0';
     b->pin_refusal_until_ms = 0ULL;
+    b->pin_refusal_is_sensitive = false;
 }
 
-static void set_pin_refusal(mzt_studio_bridge *b, const char *msg) {
+static void set_pin_refusal_ex(mzt_studio_bridge *b, const char *msg, bool is_sensitive) {
     if (b == NULL) return;
     if (msg == NULL || msg[0] == '\0') {
         clear_pin_refusal(b);
@@ -519,6 +882,15 @@ static void set_pin_refusal(mzt_studio_bridge *b, const char *msg) {
     }
     (void)snprintf(b->pin_refusal, sizeof(b->pin_refusal), "%s", msg);
     b->pin_refusal_until_ms = (uint64_t)mzt_now_ms() + 4000ULL;
+    b->pin_refusal_is_sensitive = is_sensitive;
+}
+
+static void set_pin_refusal(mzt_studio_bridge *b, const char *msg) {
+    set_pin_refusal_ex(b, msg, true);
+}
+
+static void set_pin_error(mzt_studio_bridge *b, const char *msg) {
+    set_pin_refusal_ex(b, msg, false);
 }
 
 static void clear_pending_pin_shot(mzt_studio_bridge *b) {
@@ -554,6 +926,28 @@ static void sync_main_window_text_input(const mzt_studio_bridge *b, mzt_ui *ui, 
 
 static void open_pins_mode(mzt_studio_bridge *b) {
     if (b == NULL || b->pins == NULL) return;
+    if (b->pins_conflict_blocked) {
+        b->pins_visible = false;
+        umber_studio_pins_set_armed(b->pins, 0);
+        (void)umber_studio_pins_set_open(b->pins, -1);
+        set_pin_error(b, MZT_PIN_REFUSAL_EXTERNAL);
+        return;
+    }
+    if (!b->pins_dirty_save && (!b->pins_loaded || b->pins_load_blocked || !pins_disk_unchanged(b))) {
+        const int was_armed = umber_studio_pins_armed(b->pins);
+        if (sync_pins_from_disk(b, NULL, 0U, true) && was_armed != 0) {
+            umber_studio_pins_set_armed(b->pins, 1);
+            umber_studio_pins_set_banner(b->pins,
+                "PIN MODE (F9 exit) - Click element to pin - Enter saves - Shift+Enter newline - Esc closes");
+        }
+    }
+    if (b->pins_load_blocked) {
+        b->pins_visible = false;
+        umber_studio_pins_set_armed(b->pins, 0);
+        (void)umber_studio_pins_set_open(b->pins, -1);
+        set_pin_error(b, MZT_PIN_REFUSAL_CORRUPT);
+        return;
+    }
     clear_pin_refusal(b);
     b->pins_visible = true;
     umber_studio_pins_set_armed(b->pins, 1);
@@ -690,13 +1084,31 @@ mzt_studio_bridge *mzt_studio_bridge_create(umber *measure_core, const mzt_paths
         mzt_paths_pins_file(&b->paths, b->pins_json_path, sizeof(b->pins_json_path));
     }
 
+    if (smoke_pins) {
+        struct stat st;
+        if (pins_json_path != NULL && pins_json_path[0] != '\0' &&
+            (lstat(b->pins_json_path, &st) == 0 || errno != ENOENT)) {
+            fprintf(stderr, "smoke-pins: refusing to overwrite existing file %s\n", b->pins_json_path);
+            mzt_studio_bridge_destroy(b);
+            return NULL;
+        }
+        b->pins_loaded = true;
+        b->pins_file_exists = false;
+        b->pins_load_blocked = false;
+    } else if (b->pins_json_path[0] != '\0') {
+        (void)sync_pins_from_disk(b, NULL, 0U, true);
+    }
+
     return b;
 }
 
 void mzt_studio_bridge_destroy(mzt_studio_bridge *b) {
     if (b == NULL) return;
-    if (b->pins_dirty_save && b->pins != NULL) {
-        (void)mzt_studio_bridge_save_pins(b, NULL, NULL, 0U);
+    if (b->pins != NULL) {
+        umber_studio_pins_focus_lost(b->pins);
+        if (b->pins_dirty_save) {
+            (void)mzt_studio_bridge_save_pins(b, NULL, NULL, 0U);
+        }
     }
     remove_smoke_pins_files(b->smoke_pins_dir);
     close_popout_window(b);
@@ -736,7 +1148,12 @@ umber_studio_thumb *mzt_studio_bridge_thumb(mzt_studio_bridge *b) {
 void mzt_studio_bridge_set_active(mzt_studio_bridge *b, bool active) {
     if (b == NULL) return;
     b->active = active;
-    if (!active) {
+    if (active) {
+        if (!b->pins_dirty_save && !b->pins_conflict_blocked &&
+            (!b->pins_loaded || b->pins_load_blocked || !pins_disk_unchanged(b))) {
+            (void)sync_pins_from_disk(b, NULL, 0U, true);
+        }
+    } else {
         close_popout_window(b);
         b->isolate_pan_dragging = false;
         if (b->isolate != NULL) {
@@ -852,9 +1269,13 @@ int mzt_studio_bridge_wait_ms(const mzt_studio_bridge *b, uint64_t now_ms, int m
 }
 
 bool mzt_studio_bridge_open_pin(mzt_studio_bridge *b, int index) {
-    if (b == NULL || b->pins == NULL) return false;
+    if (b == NULL || b->pins == NULL || b->pins_conflict_blocked) return false;
+    if (b->pins_load_blocked) {
+        (void)sync_pins_from_disk(b, NULL, 0U, true);
+        if (b->pins_load_blocked) return false;
+    }
     int ok = umber_studio_pins_set_open(b->pins, index);
-    if (ok != 0 && index >= 0) {
+    if (ok != 0 && index >= 0 && umber_studio_pins_open_index(b->pins) >= 0) {
         b->pins_visible = true;
     }
     return ok != 0;
@@ -1657,7 +2078,9 @@ void mzt_studio_bridge_sync(mzt_studio_bridge *b, const mzt_ui *ui, const mzt_re
         }
         return;
     }
-    clear_pin_refusal(b);
+    if (b->pin_refusal_is_sensitive) {
+        clear_pin_refusal(b);
+    }
 
     if (b->pins != NULL &&
         (umber_studio_pins_armed(b->pins) != 0 || umber_studio_pins_open_index(b->pins) >= 0)) {
@@ -2332,20 +2755,204 @@ bool mzt_studio_bridge_load_pins(mzt_studio_bridge *b, const char *path, char *e
     if (b == NULL || b->pins == NULL) return false;
     const char *src = (path != NULL && path[0] != '\0') ? path : b->pins_json_path;
     if (src == NULL || src[0] == '\0') return false;
-    if (path != NULL && path[0] != '\0') {
-        snprintf(b->pins_json_path, sizeof(b->pins_json_path), "%s", path);
+
+    bool path_changed = (strcmp(src, b->pins_json_path) != 0);
+    if (path_changed) {
+        if (strlen(src) >= sizeof(b->pins_json_path)) {
+            if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "pins path too long");
+            return false;
+        }
+        snprintf(b->pins_json_path, sizeof(b->pins_json_path), "%s", src);
+        b->pins_loaded = false;
+        b->pins_file_exists = false;
+        b->pins_load_blocked = false;
+        memset(&b->pins_saved_stat, 0, sizeof(b->pins_saved_stat));
     }
-    return umber_studio_pins_load_json(b->pins, src, err, err_cap) != 0;
+
+    if (!path_changed && b->pins_loaded && !b->pins_load_blocked && pins_disk_unchanged(b)) {
+        if (!b->pins_file_exists && err != NULL && err_cap > 0U) {
+            snprintf(err, err_cap, "open %s: %s", b->pins_json_path, strerror(ENOENT));
+        }
+        return b->pins_file_exists;
+    }
+
+    if (!sync_pins_from_disk(b, err, err_cap, true)) {
+        return false;
+    }
+    if (!b->pins_file_exists) {
+        if (err != NULL && err_cap > 0U) {
+            snprintf(err, err_cap, "open %s: %s", b->pins_json_path, strerror(ENOENT));
+        }
+        return false;
+    }
+    return true;
 }
 
 bool mzt_studio_bridge_save_pins(mzt_studio_bridge *b, const char *path, char *err, size_t err_cap) {
     if (b == NULL || b->pins == NULL) return false;
     const char *dst = (path != NULL && path[0] != '\0') ? path : b->pins_json_path;
     if (dst == NULL || dst[0] == '\0') return false;
+
+    bool is_managed = (strcmp(dst, b->pins_json_path) == 0);
+    if (is_managed) {
+        if (b->pins_load_blocked) {
+            if (err != NULL && err_cap > 0U) {
+                snprintf(err, err_cap, "refusing to overwrite unreadable pins file %s", dst);
+            }
+            fprintf(stderr, "muzaiten-umber: refusing to overwrite unreadable pins file %s\n", dst);
+            set_pin_error(b, MZT_PIN_REFUSAL_CORRUPT);
+            return false;
+        }
+        if (umber_studio_pins_dragging(b->pins)) {
+            return true;
+        }
+        if (!b->pins_loaded) {
+            if (err != NULL && err_cap > 0U) {
+                snprintf(err, err_cap, "pins state not loaded for %s", dst);
+            }
+            return false;
+        }
+    }
+
     mkdir_parent(dst);
-    int ok = umber_studio_pins_save_json(b->pins, dst, UMBER_STUDIO_PINS_FMT_UMBER, err, err_cap);
-    if (ok != 0) b->pins_dirty_save = false;
-    return ok != 0;
+
+    char tmp[PATH_MAX];
+    int n = snprintf(tmp, sizeof(tmp), "%s.tmp.XXXXXX", dst);
+    if (n <= 0 || (size_t)n >= sizeof(tmp)) {
+        if (err != NULL && err_cap > 0U) {
+            snprintf(err, err_cap, "pins path too long: %s", dst);
+        }
+        return false;
+    }
+
+    int fd = mkstemp(tmp);
+    if (fd < 0) {
+        int saved_err = errno;
+        if (err != NULL && err_cap > 0U) {
+            snprintf(err, err_cap, "create temp %s: %s", tmp, strerror(saved_err));
+        }
+        fprintf(stderr, "muzaiten-umber: could not create temp pins file for %s: %s\n",
+                dst, strerror(saved_err));
+        set_pin_error(b, MZT_PIN_REFUSAL_SAVE);
+        return false;
+    }
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    (void)close(fd);
+
+    bool ok = false;
+    bool external_conflict = false;
+    struct stat tmp_st;
+    if (umber_studio_pins_save_json(b->pins, tmp, UMBER_STUDIO_PINS_FMT_UMBER, err, err_cap) != 0 &&
+        fsync_and_stat_file(tmp, &tmp_st)) {
+        if (!is_managed) {
+            if (rename(tmp, dst) == 0) {
+                ok = true;
+            } else if (err != NULL && err_cap > 0U) {
+                snprintf(err, err_cap, "rename %s -> %s: %s", tmp, dst, strerror(errno));
+            }
+        } else if (b->pins_file_exists) {
+            if (!pins_disk_unchanged(b)) {
+                external_conflict = true;
+            } else if (rename(tmp, dst) == 0) {
+                b->pins_file_exists = true;
+                b->pins_saved_stat = tmp_st;
+                b->pins_dirty_save = false;
+                b->pins_conflict_blocked = false;
+                ok = true;
+            } else {
+                int saved_err = errno;
+                if (err != NULL && err_cap > 0U) {
+                    snprintf(err, err_cap, "rename %s -> %s: %s", tmp, dst, strerror(saved_err));
+                }
+                fprintf(stderr, "muzaiten-umber: could not save pins to %s: %s\n",
+                        dst, strerror(saved_err));
+                set_pin_error(b, MZT_PIN_REFUSAL_SAVE);
+            }
+        } else {
+            if (link(tmp, dst) == 0) {
+                (void)unlink(tmp);
+                b->pins_file_exists = true;
+                b->pins_saved_stat = tmp_st;
+                b->pins_dirty_save = false;
+                b->pins_conflict_blocked = false;
+                ok = true;
+            } else if (errno == EEXIST) {
+                external_conflict = true;
+            } else if (errno == EPERM || errno == EOPNOTSUPP || errno == ENOSYS) {
+                struct stat chk;
+                if (lstat(dst, &chk) == 0) {
+                    external_conflict = true;
+                } else if (errno == ENOENT && rename(tmp, dst) == 0) {
+                    b->pins_file_exists = true;
+                    b->pins_saved_stat = tmp_st;
+                    b->pins_dirty_save = false;
+                    b->pins_conflict_blocked = false;
+                    ok = true;
+                } else {
+                    int saved_err = errno;
+                    if (err != NULL && err_cap > 0U) {
+                        snprintf(err, err_cap, "save %s: %s", dst, strerror(saved_err));
+                    }
+                    fprintf(stderr, "muzaiten-umber: could not save pins to %s: %s\n",
+                            dst, strerror(saved_err));
+                    set_pin_error(b, MZT_PIN_REFUSAL_SAVE);
+                }
+            } else {
+                int saved_err = errno;
+                if (err != NULL && err_cap > 0U) {
+                    snprintf(err, err_cap, "link %s -> %s: %s", tmp, dst, strerror(saved_err));
+                }
+                fprintf(stderr, "muzaiten-umber: could not save pins to %s: %s\n",
+                        dst, strerror(saved_err));
+                set_pin_error(b, MZT_PIN_REFUSAL_SAVE);
+            }
+        }
+    } else {
+        if (err != NULL && err_cap > 0U && err[0] == '\0') {
+            snprintf(err, err_cap, "failed to write valid temp pins file %s", tmp);
+        }
+        fprintf(stderr, "muzaiten-umber: could not write pins to %s\n", dst);
+        set_pin_error(b, MZT_PIN_REFUSAL_SAVE);
+    }
+
+    if (external_conflict) {
+        char recovery_path[PATH_MAX] = "";
+        if (preserve_unsaved_pins_recovery(b, tmp, recovery_path)) {
+            const char *base = strrchr(recovery_path, '/');
+            base = (base != NULL) ? base + 1 : recovery_path;
+            char banner[160];
+            snprintf(banner, sizeof(banner),
+                     "pins.json changed externally; unsaved notes saved to %s", base);
+            if (err != NULL && err_cap > 0U) {
+                snprintf(err, err_cap, "pins file %s changed externally; unsaved copy written to %s",
+                         dst, recovery_path);
+            }
+            fprintf(stderr, "muzaiten-umber: refusing to overwrite %s (changed externally); "
+                            "preserved unsaved pins to %s\n", dst, recovery_path);
+            b->pins_conflict_blocked = false;
+            b->pins_dirty_save = false;
+            b->pins_visible = false;
+            umber_studio_pins_set_armed(b->pins, 0);
+            (void)umber_studio_pins_set_open(b->pins, -1);
+            (void)sync_pins_from_disk(b, NULL, 0U, true);
+            set_pin_error(b, banner);
+        } else {
+            if (err != NULL && err_cap > 0U) {
+                snprintf(err, err_cap, "pins file %s changed externally; recovery write failed", dst);
+            }
+            fprintf(stderr, "muzaiten-umber: refusing to save %s: changed externally and recovery failed\n", dst);
+            b->pins_conflict_blocked = true;
+            b->pins_visible = false;
+            umber_studio_pins_set_armed(b->pins, 0);
+            (void)umber_studio_pins_set_open(b->pins, -1);
+            set_pin_error(b, MZT_PIN_REFUSAL_EXTERNAL);
+        }
+    }
+
+    if (!ok) {
+        (void)unlink(tmp);
+    }
+    return ok;
 }
 
 const char *mzt_studio_bridge_pins_path(const mzt_studio_bridge *b) {
@@ -2356,6 +2963,22 @@ int mzt_studio_bridge_drop_pin_at(mzt_studio_bridge *b, const mzt_ui *ui, float 
     if (b == NULL || b->pins == NULL || ui == NULL) return -1;
     if (mzt_ui_surface_is_sensitive(ui)) {
         set_pin_refusal(b, MZT_PIN_REFUSAL_SENSITIVE);
+        return -1;
+    }
+    if (b->pins_conflict_blocked) {
+        set_pin_error(b, MZT_PIN_REFUSAL_EXTERNAL);
+        return -1;
+    }
+    if (!b->pins_dirty_save && (!b->pins_loaded || b->pins_load_blocked || !pins_disk_unchanged(b))) {
+        const int was_armed = umber_studio_pins_armed(b->pins);
+        if (sync_pins_from_disk(b, NULL, 0U, true) && was_armed != 0) {
+            umber_studio_pins_set_armed(b->pins, 1);
+            umber_studio_pins_set_banner(b->pins,
+                "PIN MODE (F9 exit) - Click element to pin - Enter saves - Shift+Enter newline - Esc closes");
+        }
+    }
+    if (b->pins_load_blocked) {
+        set_pin_error(b, MZT_PIN_REFUSAL_CORRUPT);
         return -1;
     }
     uint64_t nid = 0ULL;
@@ -2374,16 +2997,8 @@ int mzt_studio_bridge_drop_pin_at(mzt_studio_bridge *b, const mzt_ui *ui, float 
     if (v < 0.0f) v = 0.0f;
     if (v > 1.0f) v = 1.0f;
 
-    int next_num = 1;
-    int cnt = umber_studio_pins_count(b->pins);
-    for (int i = 0; i < cnt; ++i) {
-        const umber_studio_pin *ep = umber_studio_pins_get(b->pins, i);
-        if (ep != NULL && ep->number >= next_num) next_num = ep->number + 1;
-    }
-
     umber_studio_pin desc;
     memset(&desc, 0, sizeof(desc));
-    desc.number = next_num;
     (void)mzt_ui_pin_surface_name(ui, desc.view, sizeof(desc.view));
     snprintf(desc.theme, sizeof(desc.theme), "%s", mzt_theme_name(mzt_ui_get_theme(ui)));
     desc.node_id = nid;
@@ -2392,7 +3007,6 @@ int mzt_studio_bridge_drop_pin_at(mzt_studio_bridge *b, const mzt_ui *ui, float 
     desc.v = v;
     desc.shot_w = cw;
     desc.shot_h = ch;
-    derive_pin_shot_paths(b, desc.number, desc.shot_png, desc.shot_umbf);
 
     int idx = umber_studio_pins_add(b->pins, &desc);
     if (idx >= 0) {
@@ -2499,29 +3113,47 @@ bool mzt_studio_bridge_process_pending_shot(mzt_studio_bridge *b, const mzt_ui *
         set_pin_refusal(b, MZT_PIN_REFUSAL_CAPTURE);
         return false;
     }
+    if (b->pins_conflict_blocked) {
+        umber_studio_pins_complete_shot(b->pins, pending, NULL, NULL, 0, 0);
+        set_pin_error(b, MZT_PIN_REFUSAL_EXTERNAL);
+        return false;
+    }
+    if (b->pins_load_blocked) {
+        umber_studio_pins_complete_shot(b->pins, pending, NULL, NULL, 0, 0);
+        set_pin_error(b, MZT_PIN_REFUSAL_CORRUPT);
+        return false;
+    }
 
     const umber_studio_pin *pin = umber_studio_pins_get(b->pins, pending);
     if (pin == NULL) return false;
 
     char png_path[UMBER_STUDIO_PIN_PATH_MAX];
     char umbf_path[UMBER_STUDIO_PIN_PATH_MAX];
-    if (pin->shot_png[0] != '\0' && pin->shot_umbf[0] != '\0') {
-        snprintf(png_path, sizeof(png_path), "%s", pin->shot_png);
-        snprintf(umbf_path, sizeof(umbf_path), "%s", pin->shot_umbf);
-    } else {
-        derive_pin_shot_paths(b, pin->number, png_path, umbf_path);
+    if (!reserve_unique_pin_shot_paths(b, pin->number, png_path, umbf_path)) {
+        umber_studio_pins_complete_shot(b->pins, pending, NULL, NULL, 0, 0);
+        return false;
     }
 
-    bool ok = false;
+    bool have_umbf = false;
+    bool have_jxl = false;
     if (mzt_renderer_draw_clean(rnd, frame, true)) {
-        mkdir_parent(png_path);
-        mkdir_parent(umbf_path);
-        ok = mzt_renderer_save_image(rnd, png_path, NULL, 0U) &&
-             mzt_renderer_save_umbf(rnd, frame, ui, umbf_path, NULL, 0U);
+        have_umbf = mzt_renderer_save_umbf(rnd, frame, ui, umbf_path, NULL, 0U);
+        have_jxl = have_umbf && mzt_renderer_save_image(rnd, png_path, NULL, 0U);
     }
-    umber_studio_pins_complete_shot(b->pins, pending, png_path, umbf_path, b->last_win_w, b->last_win_h);
+    if (!have_umbf) {
+        (void)unlink(umbf_path);
+        (void)unlink(png_path);
+        umber_studio_pins_complete_shot(b->pins, pending, NULL, NULL, 0, 0);
+        return false;
+    }
+    if (!have_jxl) {
+        (void)unlink(png_path);
+    }
+    umber_studio_pins_complete_shot(b->pins, pending, have_jxl ? png_path : "", umbf_path,
+                                    b->last_win_w, b->last_win_h);
+    b->pins_dirty_save = true;
     (void)mzt_studio_bridge_save_pins(b, NULL, NULL, 0U);
-    return ok;
+    return have_jxl && have_umbf;
 }
 
 bool mzt_studio_bridge_update_thumb(mzt_studio_bridge *b, const mzt_ui *ui, mzt_renderer *rnd,
@@ -2697,6 +3329,7 @@ static bool dispatch_pin_pointer(mzt_studio_bridge *b, mzt_ui *ui, int ptr_kind,
         }
     } else if (pev == UMBER_STUDIO_PIN_EV_REMOVED) {
         b->swallow_app_mouse_up = true;
+        b->pins_dirty_save = true;
         sync_main_window_text_input(b, ui, main_win);
         (void)mzt_studio_bridge_save_pins(b, NULL, NULL, 0U);
     } else if (pev == UMBER_STUDIO_PIN_EV_MOVED && pin_idx >= 0) {
