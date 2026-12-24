@@ -1,8 +1,3 @@
-# No test locates data through QFINDTESTDATA, so none needs Qt Test's absolute
-# source and build directories compiled in. Without them a test object is the
-# same in every checkout, and the compiler cache shares it.
-set(QT_SKIP_DEFAULT_TESTCASE_DIRS TRUE)
-
 add_library(startup_comparisons MODULE startup/OccurrenceComparisons.cpp)
 target_link_libraries(startup_comparisons PRIVATE ${CMAKE_DL_LIBS} ${MUZAITEN_SQLITE_TARGET})
 set(boot_check "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/startup/check.py"
@@ -120,7 +115,7 @@ muzaiten_require_qt_free(test_s1_identity_conversion "")
 add_dependencies(test_s1_identity_conversion muzaiten)
 add_test(NAME test_s1_identity_conversion COMMAND test_s1_identity_conversion)
 set_tests_properties(test_s1_identity_conversion PROPERTIES
-    TIMEOUT 120 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_BINARY=$<TARGET_FILE:muzaiten>")
+    TIMEOUT 120 ENVIRONMENT "MUZAITEN_BINARY=$<TARGET_FILE:muzaiten>")
 
 add_executable(test_extension_leases_reporting test_extension_leases_reporting.cpp)
 set_target_properties(test_extension_leases_reporting PROPERTIES
@@ -200,7 +195,7 @@ target_compile_options(test_extension_playlists_radio PRIVATE
 muzaiten_require_qt_free(test_extension_playlists_radio "")
 add_test(NAME test_extension_playlists_radio COMMAND test_extension_playlists_radio)
 set_tests_properties(test_extension_playlists_radio PROPERTIES
-    TIMEOUT 60 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_PLAYLISTS_RADIO_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_playlists_radio_fixture.py")
+    TIMEOUT 60 ENVIRONMENT "MUZAITEN_PLAYLISTS_RADIO_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_playlists_radio_fixture.py")
 
 add_executable(test_extension_sign_in test_extension_sign_in.cpp)
 set_target_properties(test_extension_sign_in PROPERTIES
@@ -214,21 +209,6 @@ muzaiten_require_qt_free(test_extension_sign_in "")
 add_test(NAME test_extension_sign_in COMMAND test_extension_sign_in)
 set_tests_properties(test_extension_sign_in PROPERTIES
     ENVIRONMENT "MUZAITEN_AUTH_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_auth_fixture.py")
-
-function(add_muzaiten_test name source)
-    add_executable(${name} ${source})
-    target_include_directories(${name} PRIVATE
-        ../src
-        ${CMAKE_CURRENT_BINARY_DIR}/../generated
-    )
-    target_link_libraries(${name} PRIVATE
-        testlib::core
-        Qt6::Core
-        Qt6::Test
-    )
-    target_compile_features(${name} PRIVATE cxx_std_26)
-    add_test(NAME ${name} COMMAND ${name})
-endfunction()
 
 # Qt-free native C++26 test runner library and target helper.
 add_library(muzaiten_native_test STATIC
@@ -349,44 +329,30 @@ muzaiten_add_native_test(
     TIMEOUT 30
 )
 
-# Legacy Qt test executables in this directory draw offscreen and opt into
-# AUTOMOC when linking Qt6::Test. Qt-free native tests (MUZAITEN_QT_FREE TRUE)
-# and pure-C/Qt-free helpers are untouched.
-function(configure_muzaiten_test_targets)
-    get_property(test_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
-    foreach(test_target IN LISTS test_targets)
-        get_target_property(test_target_type ${test_target} TYPE)
-        get_target_property(test_qt_free ${test_target} MUZAITEN_QT_FREE)
-        if(test_target_type STREQUAL "EXECUTABLE" AND NOT test_qt_free)
-            get_target_property(test_links ${test_target} LINK_LIBRARIES)
-            set(test_uses_qt FALSE)
-            if(test_links)
-                foreach(dep IN LISTS test_links)
-                    if(dep MATCHES "^Qt6::" OR dep STREQUAL "muzaiten_test_qt_support")
-                        set(test_uses_qt TRUE)
-                        break()
-                    endif()
-                endforeach()
-            endif()
-            if(test_uses_qt)
-                target_link_libraries(${test_target} PRIVATE muzaiten_test_offscreen)
-                if(test_target MATCHES "^test_" AND "Qt6::Test" IN_LIST test_links)
-                    set_target_properties(${test_target} PROPERTIES AUTOMOC ON)
-                endif()
-            endif()
-        endif()
-        get_target_property(test_sources ${test_target} SOURCES)
-        if(test_sources)
-            foreach(test_src IN LISTS test_sources)
-                if(test_src MATCHES "\\.qrc$")
-                    set_target_properties(${test_target} PROPERTIES AUTORCC ON)
-                    break()
-                endif()
-            endforeach()
+# Verify every compiled target across the project and test tree keeps Qt
+# codegen disabled and links zero Qt libraries.
+function(verify_muzaiten_qt_free_targets dir)
+    get_property(dir_targets DIRECTORY "${dir}" PROPERTY BUILDSYSTEM_TARGETS)
+    foreach(t IN LISTS dir_targets)
+        get_target_property(t_type "${t}" TYPE)
+        if(t_type STREQUAL "EXECUTABLE"
+           OR t_type STREQUAL "STATIC_LIBRARY"
+           OR t_type STREQUAL "SHARED_LIBRARY"
+           OR t_type STREQUAL "MODULE_LIBRARY")
+            set_target_properties("${t}" PROPERTIES
+                AUTOMOC OFF
+                AUTOUIC OFF
+                AUTORCC OFF
+            )
+            muzaiten_require_qt_free("${t}" "")
         endif()
     endforeach()
+    get_property(subdirs DIRECTORY "${dir}" PROPERTY SUBDIRECTORIES)
+    foreach(sub IN LISTS subdirs)
+        verify_muzaiten_qt_free_targets("${sub}")
+    endforeach()
 endfunction()
-cmake_language(DEFER CALL configure_muzaiten_test_targets)
+cmake_language(DEFER DIRECTORY "${PROJECT_SOURCE_DIR}" CALL verify_muzaiten_qt_free_targets "${PROJECT_SOURCE_DIR}")
 
 muzaiten_add_native_test(
     TARGET test_rating
@@ -501,28 +467,24 @@ muzaiten_add_native_test(
     TARGET test_playlist_database
     SOURCES test_playlist_database.cpp
     LIBS testlib::db
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
 )
 
 muzaiten_add_native_test(
     TARGET test_listen_history
     SOURCES test_listen_history.cpp
     LIBS testlib::scrobble
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
 )
 
 muzaiten_add_native_test(
     TARGET test_listen_tracker
     SOURCES test_listen_tracker.cpp
     LIBS testlib::scrobble
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
 )
 
 muzaiten_add_native_test(
     TARGET test_wal_checkpointer
     SOURCES test_wal_checkpointer.cpp
     LIBS testlib::db testlib::scrobble
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
 )
 
 muzaiten_add_native_test(
@@ -536,28 +498,24 @@ muzaiten_add_native_test(
     TARGET test_decode_gate
     SOURCES test_decode_gate.cpp
     LIBS testlib::core
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
 )
 
 muzaiten_add_native_test(
     TARGET test_staging_buffer
     SOURCES test_staging_buffer.cpp
     LIBS muzaiten_native
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
 )
 
 muzaiten_add_native_test(
     TARGET test_query_vector_cache
     SOURCES test_query_vector_cache.cpp
     LIBS testlib::features
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
 )
 
 muzaiten_add_native_test(
     TARGET test_feature_store
     SOURCES test_feature_store.cpp
     LIBS testlib::features testlib::sql
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
 )
 
 muzaiten_add_native_test(
@@ -566,21 +524,19 @@ muzaiten_add_native_test(
     LIBS testlib::runtime testlib::domain testlib::features ${MUZAITEN_SQLITE_TARGET}
     DEPENDS muzaiten-umber
     TIMEOUT 60
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_UMBER_BINARY=$<TARGET_FILE:muzaiten-umber>"
+    ENVIRONMENT "MUZAITEN_UMBER_BINARY=$<TARGET_FILE:muzaiten-umber>"
 )
 
 muzaiten_add_native_test(
     TARGET test_mapped_projection
     SOURCES test_mapped_projection.cpp
     LIBS testlib::core testlib::native
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
 )
 
 muzaiten_add_native_test(
     TARGET test_features_projection
     SOURCES test_features_projection.cpp
     LIBS testlib::features testlib::sql
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
 )
 
 muzaiten_add_native_test(
@@ -593,7 +549,6 @@ muzaiten_add_native_test(
     TARGET test_curation_dialog_data
     SOURCES test_curation_dialog_data.cpp
     LIBS testlib::reco testlib::sql
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
 )
 
 muzaiten_add_native_test(
@@ -1013,8 +968,7 @@ add_test(NAME test_ordinary_checkpoint_successor
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/test_ordinary_checkpoint_successor.py"
         "$<TARGET_FILE:muzaiten>" "${MUZAITEN_RUNTIME_SYMLINK}" "${MUZAITEN_MUSICDATA_CONTRACT}"
         "$<TARGET_FILE:test_domain_checkpoint_caller>")
-set_tests_properties(test_ordinary_checkpoint_successor PROPERTIES TIMEOUT 120 LABELS publication
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QPA_PLATFORMTHEME=")
+set_tests_properties(test_ordinary_checkpoint_successor PROPERTIES TIMEOUT 120 LABELS publication)
 
 muzaiten_add_native_test(
     TARGET test_shared_output_routing
@@ -1124,24 +1078,6 @@ muzaiten_add_native_test(
     TIMEOUT 120
     ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
-
-get_property(MUZAITEN_REGISTERED_TESTS DIRECTORY PROPERTY TESTS)
-foreach(registered_test IN LISTS MUZAITEN_REGISTERED_TESTS)
-    get_property(test_environment TEST ${registered_test} PROPERTY ENVIRONMENT)
-    set(has_qpa_platform FALSE)
-    foreach(entry IN LISTS test_environment)
-        if(entry MATCHES "^QT_QPA_PLATFORM=")
-            set(has_qpa_platform TRUE)
-            break()
-        endif()
-    endforeach()
-    if(has_qpa_platform)
-        set_property(TEST ${registered_test} APPEND PROPERTY ENVIRONMENT "QT_QPA_PLATFORMTHEME=")
-    else()
-        set_property(TEST ${registered_test} APPEND PROPERTY
-            ENVIRONMENT "QT_QPA_PLATFORM=offscreen" "QT_QPA_PLATFORMTHEME=")
-    endif()
-endforeach()
 
 muzaiten_add_native_test(
     TARGET test_taste_profile

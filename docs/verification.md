@@ -1,7 +1,8 @@
 # Verifying a change
 
-Production builds use `BUILD_TESTING=OFF` by default. Tests add the Qt 6
-Test component. Product desktop checks exercise Umber through the launcher.
+Production builds use `BUILD_TESTING=OFF` by default. Tests use the
+repository's Qt-free C++26 test runner with no Qt dependency. Product desktop
+checks exercise Umber through the launcher.
 
 Run `make test` from the source checkout. It builds the application, both CLIs
 and the native fixtures used by the landing witnesses, then runs the witnesses

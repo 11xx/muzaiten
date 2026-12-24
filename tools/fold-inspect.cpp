@@ -1,12 +1,41 @@
 #include "search/fold/Fold.h"
 
-#include <QByteArray>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QString>
-
+#include <cstdint>
+#include <cstdio>
 #include <iostream>
 #include <string>
+#include <string_view>
+
+namespace {
+
+void writeJsonString(std::ostream &out, std::string_view text)
+{
+    out.put('"');
+    for (const char ch : text) {
+        const unsigned char byte = static_cast<unsigned char>(ch);
+        switch (byte) {
+        case '\\': out << "\\\\"; break;
+        case '"': out << "\\\""; break;
+        case '\b': out << "\\b"; break;
+        case '\f': out << "\\f"; break;
+        case '\n': out << "\\n"; break;
+        case '\r': out << "\\r"; break;
+        case '\t': out << "\\t"; break;
+        default:
+            if (byte < 0x20) {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(byte));
+                out << buf;
+            } else {
+                out.put(ch);
+            }
+            break;
+        }
+    }
+    out.put('"');
+}
+
+} // namespace
 
 int main(int argc, char **argv)
 {
@@ -15,39 +44,42 @@ int main(int argc, char **argv)
         std::cerr << "usage: fold-inspect [--census]\n";
         return 2;
     }
-    qint64 values = 0, positions = 0, variants = 0, capHits = 0, alternateUnits = 0;
+    std::int64_t values = 0;
+    std::int64_t positions = 0;
+    std::int64_t variants = 0;
+    std::int64_t capHits = 0;
+    std::int64_t alternateUnits = 0;
     std::string line;
     while (std::getline(std::cin, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        const QString input = QString::fromUtf8(line.data(), line.size());
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
         if (census) {
-            const auto count = Search::Fold::census(input);
+            const auto count = Search::Fold::census(line);
             ++values;
             positions += count.positions;
             variants += count.variants;
-            capHits += count.capped;
-            alternateUnits += count.alternateUnits;
-            const QJsonObject row{{"value", input}, {"positions", count.positions},
-                                  {"product", QString::number(count.product)},
-                                  {"variants", count.variants}, {"capped", count.capped},
-                                  {"alternateUnits", double(count.alternateUnits)}};
-            const auto bytes = QJsonDocument(row).toJson(QJsonDocument::Compact);
-            std::cout.write(bytes.constData(), bytes.size());
-            std::cout.put('\n');
+            capHits += count.capped ? 1 : 0;
+            alternateUnits += static_cast<std::int64_t>(count.alternateUnits);
+            std::cout << "{\"alternateUnits\":" << count.alternateUnits
+                      << ",\"capped\":" << (count.capped ? "true" : "false")
+                      << ",\"positions\":" << count.positions
+                      << ",\"product\":\"" << count.product << "\""
+                      << ",\"value\":";
+            writeJsonString(std::cout, line);
+            std::cout << ",\"variants\":" << count.variants << "}\n";
             continue;
         }
-        const auto folded = Search::Fold::foldSegments(input);
-        const auto bytes = folded.toUtf8();
-        std::cout.write(bytes.constData(), bytes.size());
+        const std::string folded = Search::Fold::foldSegments(line);
+        std::cout.write(folded.data(), static_cast<std::streamsize>(folded.size()));
         std::cout.put('\n');
     }
     if (census) {
-        const QJsonObject totals{{"values", double(values)}, {"positions", double(positions)},
-                                 {"variants", double(variants)}, {"capHits", double(capHits)},
-                                 {"alternateUnits", double(alternateUnits)}};
-        const auto bytes = QJsonDocument(totals).toJson(QJsonDocument::Compact);
-        std::cerr.write(bytes.constData(), bytes.size());
-        std::cerr.put('\n');
+        std::cerr << "{\"alternateUnits\":" << alternateUnits
+                  << ",\"capHits\":" << capHits
+                  << ",\"positions\":" << positions
+                  << ",\"values\":" << values
+                  << ",\"variants\":" << variants << "}\n";
     }
     return std::cin.bad() || !std::cout ? 1 : 0;
 }

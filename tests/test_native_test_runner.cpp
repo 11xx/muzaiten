@@ -11,6 +11,7 @@
 
 #include "native/EventLoop.h"
 #include "native/Fs.h"
+#include "native/Json.h"
 #include "native/Signal.h"
 #include "native/SqliteDb.h"
 
@@ -234,6 +235,16 @@ public:
         NT_VERIFY(!nt::detail::compareEqual(std::string_view(""), nullStr));
         NT_VERIFY(nt::detail::compareEqual(nullStr, static_cast<const char *>(nullptr)));
         NT_FUZZY_COMPARE(0.1 + 0.2, 0.3, 1e-9);
+
+        // Regression test: Json models an input range whose value_type is Json,
+        // so formatValue must dispatch to dump() before input_range traversal.
+        const auto jsonVal = muzaiten::native::Json::object({
+            {"a", muzaiten::native::Json::array({1, "x"})},
+        });
+        NT_COMPARE(nt::detail::formatValue(jsonVal), R"({"a":[1,"x"]})");
+        NT_COMPARE(nt::detail::formatValue(muzaiten::native::Json(42)), "42");
+        NT_COMPARE(nt::detail::formatValue(std::optional<muzaiten::native::Json>{jsonVal}),
+            R"(optional({"a":[1,"x"]}))");
     }
 
     void exceptionMacrosAndRecordFailure()

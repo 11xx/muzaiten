@@ -241,6 +241,8 @@ std::string formatValue(const T &value)
         std::ostringstream oss;
         oss << static_cast<const void *>(value);
         return oss.str();
+    } else if constexpr (requires(const D &v) { { v.dump() } -> std::convertible_to<std::string>; }) {
+        return std::string(value.dump());
     } else if constexpr (std::ranges::input_range<D>) {
         std::string out = "[";
         std::size_t idx = 0;

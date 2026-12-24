@@ -86,9 +86,6 @@ check_pie_supported()
 
 option(BUILD_TESTING "Build the verification suite" OFF)
 include(CTest)
-if(BUILD_TESTING)
-    find_package(Qt6 6.11 REQUIRED COMPONENTS Core Test)
-endif()
 find_package(PNG REQUIRED)
 find_package(JPEG REQUIRED)
 find_package(ZLIB REQUIRED)
@@ -332,7 +329,7 @@ if(DEFINED CACHE{MUZAITEN_TOOLCHAIN_CONFIGURED}
     file(WRITE "${MUZAITEN_TOOLCHAIN_MARKER}" "${MUZAITEN_TOOLCHAIN_ID}\n")
 endif()
 set(MUZAITEN_TOOLCHAIN_CONFIGURED "${MUZAITEN_TOOLCHAIN_ID}" CACHE INTERNAL
-    "Compiler, Qt, and packaged dependency versions the objects in this build directory were compiled against")
+    "Compiler and packaged dependency versions the objects in this build directory were compiled against")
 
 configure_file(
     src/core/Version.cpp.in

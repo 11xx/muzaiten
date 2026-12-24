@@ -74,13 +74,14 @@ def prepare_build(base_sha: str, head_build: Path, base_tree: Path) -> tuple[Pat
 def compile_inspector(name: str, tree: Path, build: Path, compiler: str) -> Path:
     CACHE.mkdir(parents=True, exist_ok=True)
     binary = CACHE / name
-    flags = output("pkg-config", "--cflags", "Qt6Core").split()
-    libs = output("pkg-config", "--libs", "Qt6Core").split()
+    flags = output("pkg-config", "--cflags", "libutf8proc").split()
+    libs = output("pkg-config", "--libs", "libutf8proc").split()
     command = [compiler, "-std=c++26", "-O2", "-fPIC", str(tree / "tools/fold-inspect.cpp"),
                f"-I{tree / 'src'}", *flags, str(build / "libmuzaiten_search.a")]
-    core = build / "libmuzaiten_core.a"
-    if core.exists():
-        command.append(str(core))
+    for lib_name in ("libmuzaiten_core.a", "libmuzaiten_native.a"):
+        lib = build / lib_name
+        if lib.exists():
+            command.append(str(lib))
     with tempfile.NamedTemporaryFile(prefix=f".{name}-", dir=CACHE, delete=False) as temporary:
         staged = Path(temporary.name)
     try:

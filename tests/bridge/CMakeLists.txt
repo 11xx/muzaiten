@@ -40,8 +40,7 @@ add_test(NAME test_legacy_delivery
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_delivery.py"
         "$<TARGET_FILE:muzaiten>" "${MUZAITEN_RUNTIME_SYMLINK}" "${MUZAITEN_MUSICDATA_CONTRACT}"
         "$<TARGET_FILE:test_legacy_delivery_authority>")
-set_tests_properties(test_legacy_delivery PROPERTIES TIMEOUT 150 LABELS publication
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QPA_PLATFORMTHEME=")
+set_tests_properties(test_legacy_delivery PROPERTIES TIMEOUT 150 LABELS publication)
 
 muzaiten_add_native_helper(
     TARGET test_migrated_playback_caller
