@@ -421,6 +421,45 @@ static void retry_saved_view(void) {
     mzt_renderer_destroy(renderer);
 }
 
+static void disconnected_prefetch(void) {
+    int sockets[2];
+    client = mzt_ipc_create();
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    peer = sockets[1];
+    CHECK(client && mzt_ipc_attach_socket(client, sockets[0]));
+    state = mzt_ipc_get_state(client);
+    for (int i = 0; i < 5; ++i) command(NULL, NULL);
+    mzt_ipc_catalogue_tick(client, &paths, 0, true);
+    CHECK(mzt_ipc_ext_catalogue_open(client, "fixture", "home"));
+    CHECK(mzt_ipc_ext_accounts_list(client, "fixture"));
+    unsigned long long open_id = command("catalogue-open", NULL);
+    unsigned long long accounts = command("accounts-list", NULL);
+    reply(open_id, "\"route_id\":\"route\",\"extension_id\":\"fixture\",\"destination\":\"home\","
+                   "\"connection_id\":\"one\",\"connection_generation\":1");
+    reply(accounts, "\"extension_id\":\"fixture\",\"accounts\":[]");
+    reply(command("catalogue-browse", NULL), FULL);
+    CHECK(!state->ext_cached && state->ext_item_count == 2);
+    stop();
+
+    client = mzt_ipc_create();
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    peer = sockets[1];
+    CHECK(client && mzt_ipc_attach_socket(client, sockets[0]));
+    state = mzt_ipc_get_state(client);
+    for (int i = 0; i < 5; ++i) command(NULL, NULL);
+    CHECK(mzt_ipc_prefetch_ext_saved_view(client, &paths, "fixture", "one", 1, "home"));
+    CHECK(state->ext_cached && state->ext_item_count == 2);
+    CHECK(mzt_ipc_fetch_extensions_status(client));
+    reply(command("extensions-status", NULL),
+          "\"extensions\":[{\"id\":\"fixture\",\"name\":\"Fixture\",\"enabled\":true,"
+          "\"has_catalogue\":true,\"connected\":true,\"connections\":["
+          "{\"connection\":\"one\",\"generation\":1,\"connected\":false,\"retired\":false},"
+          "{\"connection\":\"two\",\"generation\":2,\"connected\":true,\"retired\":false}]}]");
+    CHECK(mzt_ipc_ext_catalogue_open(client, "fixture", "home"));
+    CHECK(!state->ext_cached && state->ext_item_count == 0);
+    stop();
+}
+
 int main(void) {
     anchor();
     const char *root = getenv("MUZAITEN_STATE_ROOT");
@@ -583,5 +622,6 @@ int main(void) {
     partial_feed(true);
     long_playlist();
     refresh_gestures();
+    disconnected_prefetch();
     return 0;
 }

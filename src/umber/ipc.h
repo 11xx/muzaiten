@@ -1411,8 +1411,10 @@ typedef struct mzt_ipc_state {
     bool track_flags_no_learn;
     int64_t loaded_playlist_id;
     char loaded_playlist_core_id[128];
+    char loaded_playlist_store_generation[96];
     char playlist_basis[65];
     uint64_t playlist_tracks_revision, playlist_tracks_serial, playlist_tracks_push;
+    bool playlist_tracks_stale;
 
     mzt_track *snapshot_tracks;
     size_t snapshot_track_count;
@@ -1921,8 +1923,36 @@ bool mzt_ipc_snapshot_merge(mzt_ipc *c, const char *key);
 bool mzt_ipc_queue_ephemeral(mzt_ipc *c, const char *path, const char *connection, bool next);
 
 /* Playlists & Queue Snapshots v2 */
+enum {
+    MZT_PLAYLIST_LRU_MAX_BYTES = 24U * 1024U * 1024U,
+};
+
+typedef enum mzt_pl_cache_hit {
+    MZT_PL_CACHE_MISS = 0,
+    MZT_PL_CACHE_CURRENT,
+    MZT_PL_CACHE_STALE,
+} mzt_pl_cache_hit;
+
+typedef enum mzt_prefetch_adopt {
+    MZT_PREFETCH_ADOPT_MISS = 0,
+    MZT_PREFETCH_ADOPT_HIT,
+    MZT_PREFETCH_ADOPT_INFLIGHT,
+} mzt_prefetch_adopt;
+
 bool mzt_ipc_fetch_playlists(mzt_ipc *c);
+bool mzt_ipc_playlists_list_inflight(const mzt_ipc *c);
 bool mzt_ipc_fetch_playlist_tracks(mzt_ipc *c, int64_t id, const char *core_id, int offset, int limit);
+void mzt_ipc_playlist_cancel_visible_load(mzt_ipc *c);
+void mzt_ipc_mark_playlist_tracks_stale(mzt_ipc *c);
+bool mzt_ipc_prefetch_playlist_tracks(mzt_ipc *c, int64_t id, const char *core_id);
+bool mzt_ipc_playlist_adopt_prefetch(mzt_ipc *c, int64_t id, const char *core_id);
+bool mzt_ipc_playlist_prefetch_inflight(const mzt_ipc *c, int64_t *out_id, char *out_core_id, size_t core_cap);
+bool mzt_ipc_playlist_prefetch_adopted(const mzt_ipc *c);
+bool mzt_ipc_playlist_tracks_inflight_current(const mzt_ipc *c, int64_t id, const char *core_id);
+mzt_pl_cache_hit mzt_ipc_playlist_cache_status(const mzt_ipc *c, int64_t id, const char *core_id);
+mzt_pl_cache_hit mzt_ipc_playlist_cache_activate(mzt_ipc *c, int64_t id, const char *core_id);
+size_t mzt_ipc_playlist_cache_bytes(const mzt_ipc *c);
+size_t mzt_ipc_playlist_cache_count(const mzt_ipc *c);
 bool mzt_ipc_playlist_play(mzt_ipc *c, int64_t id, const char *core_id, int start_index);
 bool mzt_ipc_playlist_play_ex(mzt_ipc *c, int64_t id, const char *core_id, int start_index,
                               const char *placement);
@@ -1963,14 +1993,30 @@ bool mzt_ipc_snapshot_remove(mzt_ipc *c, const char *key);
 
 /* Files v2 */
 bool mzt_ipc_fetch_files_roots(mzt_ipc *c);
+bool mzt_ipc_files_roots_inflight(const mzt_ipc *c);
 bool mzt_ipc_fetch_files_page(mzt_ipc *c, const char *mode, const char *directory,
                               int offset, int limit, bool show_unsupported);
 bool mzt_ipc_fetch_files_list(mzt_ipc *c, const char *mode, const char *directory,
                               int offset, int limit);
+bool mzt_ipc_prefetch_files(mzt_ipc *c, const char *mode, const char *directory,
+                            int limit, bool show_unsupported, double now_ms);
+mzt_prefetch_adopt mzt_ipc_adopt_files_prefetch(mzt_ipc *c, bool system_mode, const char *directory,
+                                                bool show_unsupported, double now_ms);
+bool mzt_ipc_files_prefetch_current(const mzt_ipc *c, bool system_mode, const char *directory,
+                                    bool show_unsupported, double now_ms);
+bool mzt_ipc_files_prefetch_inflight(const mzt_ipc *c);
 
 /* History & Scrobblers v2 */
 bool mzt_ipc_fetch_history(mzt_ipc *c, int offset, int limit, const char *filter,
                            const char (*destinations)[96], size_t count);
+bool mzt_ipc_prefetch_history(mzt_ipc *c, int limit, const char (*destinations)[96],
+                              size_t count, double now_ms);
+mzt_prefetch_adopt mzt_ipc_adopt_history_prefetch(mzt_ipc *c, const char (*destinations)[96],
+                                                  size_t count, double now_ms);
+bool mzt_ipc_history_prefetch_current(const mzt_ipc *c, const char (*destinations)[96],
+                                      size_t count, double now_ms);
+bool mzt_ipc_history_prefetch_inflight(const mzt_ipc *c);
+bool mzt_ipc_prefetch_expire(mzt_ipc *c, double now_ms, double *out_next_expiry_ms);
 /* Attach a connected socket owned by the caller's test. IPC takes ownership. */
 bool mzt_ipc_attach_smoke_socket(mzt_ipc *c, int fd);
 bool mzt_ipc_fetch_history_stats(mzt_ipc *c);
@@ -2132,6 +2178,9 @@ bool mzt_ext_action_can_invoke(const mzt_ext_info *e, const mzt_ext_action_def *
 bool mzt_ipc_extensions_invoke(mzt_ipc *c, const char *id, const char *action, const char *input);
 bool mzt_ipc_fetch_extensions_list(mzt_ipc *c);
 bool mzt_ipc_fetch_extensions_status(mzt_ipc *c);
+bool mzt_ipc_ext_status_inflight(const mzt_ipc *c);
+bool mzt_ipc_prefetch_ext_saved_view(mzt_ipc *c, const mzt_paths *paths, const char *ext_id,
+                                     const char *conn_id, uint64_t generation, const char *dest);
 void mzt_ipc_catalogue_tick(mzt_ipc *c, const mzt_paths *paths, double now, bool visible);
 bool mzt_ipc_ext_catalogue_open(mzt_ipc *c, const char *extension_id, const char *destination);
 bool mzt_ipc_ext_catalogue_reopen(mzt_ipc *c);

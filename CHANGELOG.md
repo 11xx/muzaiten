@@ -116,6 +116,18 @@
 
 ### Changed
 
+- Umber warms playlist lists, saved queues, and the remembered playlist on
+  connect, adds a 24 MB byte-capped playlist tracks LRU cache (rendering current
+  hits immediately, rendering stale hits while blocking edits until refreshed,
+  and holding previous rows inert for 100 ms before showing track skeletons on
+  uncached switches), adds loading skeletons for the Playlists sidebar, Library,
+  Files, History, Queue out-of-slice rows (preserving real row numbers),
+  Extension browse shelves, Extension search rows, and Extension detail routes
+  (rendering the clicked item's title, artist, and artwork immediately), and
+  adds debounced hover and mouse-down prefetching for Playlists, sidebar
+  playlists, History (200 rows, 30 s retention), Files (500 rows, 30 s
+  retention), and Extensions (status and saved disk view only, never opening
+  live routes on hover).
 - Umber replaces pinned extension detail footers and docked radio/queue-paging
   status bar banners with unified inline track-list tails (inline skeleton rows
   while loading or auto-paging, centered manual actions, inline Retry on

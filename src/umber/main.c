@@ -2070,11 +2070,14 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
                        ev.type == SDL_EVENT_WINDOW_SHOWN ||
                        ev.type == SDL_EVENT_WINDOW_RESTORED ||
                        ev.type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
+                if (ev.type == SDL_EVENT_WINDOW_FOCUS_GAINED) mzt_ui_set_window_focused(ui, true);
                 dirty = true;
             } else if (ev.type == SDL_EVENT_WINDOW_OCCLUDED ||
                        ev.type == SDL_EVENT_WINDOW_HIDDEN ||
                        ev.type == SDL_EVENT_WINDOW_MINIMIZED) {
                 /* Handled by visibility gate below. */
+            } else if (ev.type == SDL_EVENT_WINDOW_FOCUS_LOST && !window_visible) {
+                mzt_ui_set_window_focused(ui, false);
             } else if (window_visible) {
                 SDL_Event app_ev = ev;
                 umber_studio_layout slay;
@@ -2605,6 +2608,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
                 idle_wait_ms > 8) idle_wait_ms = 8;
             idle_wait_ms = mzt_marquee_wait_ms(ui, idle_wait_ms);
             idle_wait_ms = mzt_skel_wait_ms(ui, idle_wait_ms);
+            idle_wait_ms = mzt_prefetch_wait_ms(ui, idle_wait_ms);
             idle_wait_ms = mzt_studio_bridge_wait_ms(studio, (uint64_t)now, idle_wait_ms);
             idle_wait_ms = mzt_access_host_wait_ms(&access_host, idle_wait_ms);
             idle_wait_ms = mzt_now_player_wait(&now_player, idle_wait_ms);

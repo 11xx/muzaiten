@@ -4693,6 +4693,7 @@ static bool smoke_s3b_fixes_dialogs_ipc(mzt_renderer *rnd, int width, int height
     send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, first.x + 8, first.y + 8, 1);
     send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_LEFT, first.x + 8, first.y + 8, 1);
     if (ui->playlist_items_focused || ui->selected_is_snapshot || ui->pl_sb_sel_count != 1) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
     send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL);
     if (ui->pl_sb_sel_count != 3 || ui->selected_row_count) goto done;
     send_key_ev(ui, ipc, SDLK_DELETE, SDL_KMOD_NONE);
@@ -9111,6 +9112,2338 @@ cleanup:
     if (sv[0] >= 0) close(sv[0]);
     if (sv[1] >= 0) close(sv[1]);
     mzt_access_destroy(acc);
+    mzt_ipc_destroy(c);
+    mzt_ui_destroy(u);
+    return ok;
+}
+
+static bool smoke_playlists_lru_hover_prefetch_routes(mzt_renderer *rnd, int width, int height) {
+    bool ok = false;
+    const char *fail_step = "init";
+    int sv[2] = {-1, -1};
+    mzt_ui *u = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    mzt_ipc *c = mzt_ipc_create();
+    mzt_access *acc = mzt_access_create();
+    char wire[16384];
+    char *big_reply = NULL;
+    if (u == NULL || c == NULL || acc == NULL) goto cleanup;
+    mzt_ui_attach_renderer(u, rnd);
+    mzt_ui_set_demo_mode(u, true);
+    mzt_ui_apply_preset(u, MZT_PRESET_CLASSIC, false);
+
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv) != 0) goto cleanup;
+    if (!mzt_ipc_attach_smoke_socket(c, sv[0])) goto cleanup;
+    sv[0] = -1;
+    int peer = sv[1];
+    const mzt_ipc_state *st = mzt_ipc_get_state(c);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    if (!smoke_reply(peer, c, smoke_command_id(wire, "hello"),
+                     "\"ok\":true,\"protocol_version\":2,\"multiplexed_requests\":true,"
+                     "\"store_generation\":\"gen-u2\"") ||
+        !smoke_reply(peer, c, smoke_command_id(wire, "subscribe"),
+                     "\"ok\":true,\"subscribed\":true")) {
+        fail_step = "handshake";
+        goto cleanup;
+    }
+    uint64_t status_cid = smoke_command_id(wire, "status");
+    if (status_cid && !smoke_reply(peer, c, status_cid,
+                                   "\"ok\":true,\"store_generation\":\"gen-u2\","
+                                   "\"playback\":{\"state\":\"Stopped\"}")) {
+        fail_step = "status";
+        goto cleanup;
+    }
+    uint64_t q_cid = smoke_command_id(wire, "queue");
+    if (q_cid && !smoke_reply(peer, c, q_cid,
+                              "\"ok\":true,\"offset\":0,\"total\":0,\"revision\":1,\"tracks\":[]")) {
+        fail_step = "queue";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+
+    /* 1. Connect-time playlists-list + queue-snapshots-list prefetch outside MZT_VIEW_PLAYLISTS. */
+    mzt_ui_set_view(u, MZT_VIEW_LIBRARY);
+    u->selected_playlist = 0;
+    u->selected_playlist_id = 0;
+    u->selected_playlist_core_id[0] = '\0';
+    u->selected_is_snapshot = false;
+    mzt_ui_sync_live_ipc(u, c, 1000.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t pl_list_cid = smoke_command_id(wire, "playlists-list");
+    uint64_t snap_list_cid = smoke_command_id(wire, "queue-snapshots-list");
+    if (pl_list_cid == 0ULL || snap_list_cid == 0ULL) {
+        fail_step = "connect_time_playlists_fetch";
+        goto cleanup;
+    }
+
+    /* 2. Observed playlist hold until local settles + sidebar skeletons past 100 ms. */
+    mzt_ui_set_view(u, MZT_VIEW_PLAYLISTS);
+    mzt_ui_sync_live_ipc(u, c, 1010.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t obs_cid = smoke_command_id(wire, "observed-playlists");
+    if (obs_cid != 0ULL) {
+        if (!smoke_reply(peer, c, obs_cid,
+                         "\"ok\":true,\"playlists\":[{\"id\":\"obs-1\",\"title\":\"Observed Mix\","
+                         "\"service\":\"svc\",\"account\":\"acct\",\"count\":5,\"complete\":true}]")) {
+            fail_step = "observed_reply";
+            goto cleanup;
+        }
+    }
+    umber_frame uf = {0};
+    u->skel_test_now_ms = 2000.0;
+    if (!mzt_ui_build_frame(u, width, height, st, rnd, &uf)) {
+        fail_step = "pl_sb_loading_0ms";
+        goto cleanup;
+    }
+    /* Observed playlists must be held while local playlists have not settled, and no empty flash. */
+    if (u->pl_sb_count != 0 || u->pl_sb_loading_skel ||
+        smoke_frame_has_text(&uf, 0U, "No tracks in this view.")) {
+        fail_step = "observed_hold_and_no_empty_flash";
+        goto cleanup;
+    }
+    /* Past 100 ms: up to 8 sidebar skeletons, excluded from pl_sb_entries, single access status node. */
+    u->skel_test_now_ms = 2250.0;
+    if (!mzt_ui_build_frame(u, width, height, st, rnd, &uf) ||
+        !u->pl_sb_loading_skel || u->pl_sb_count != 0 ||
+        smoke_frame_has_text(&uf, 0U, "No tracks in this view.")) {
+        fail_step = "sidebar_skeletons_past_100ms";
+        goto cleanup;
+    }
+    {
+        const ush_access_tree *tree = mzt_access_build(acc, u, st, width, height, true);
+        int pl_sb_load_cnt = 0;
+        for (size_t i = 0; tree && i < tree->count; ++i) {
+            if (strcmp(tree->nodes[i].id, "playlists/sidebar-loading") == 0 &&
+                strcmp(tree->nodes[i].name, "Loading playlists") == 0) {
+                pl_sb_load_cnt++;
+            }
+        }
+        if (pl_sb_load_cnt != 1) {
+            fail_step = "sidebar_loading_access_node";
+            goto cleanup;
+        }
+    }
+
+    /* Local playlists arrive -> observed playlists now appear below local ones. */
+    if (!smoke_reply(peer, c, pl_list_cid,
+                     "\"ok\":true,\"revision\":10,\"offset\":0,\"total_count\":3,\"has_more\":false,"
+                     "\"playlists\":["
+                     "{\"id\":1,\"core_id\":\"pl-a\",\"name\":\"Playlist A\",\"track_count\":2},"
+                     "{\"id\":2,\"core_id\":\"pl-b\",\"name\":\"Playlist B\",\"track_count\":3},"
+                     "{\"id\":3,\"core_id\":\"pl-c\",\"name\":\"Playlist C\",\"track_count\":4}]") ||
+        !smoke_reply(peer, c, snap_list_cid, "\"ok\":true,\"snapshots\":[]")) {
+        fail_step = "playlists_list_reply";
+        goto cleanup;
+    }
+    if (!mzt_ui_build_frame(u, width, height, st, rnd, &uf) || u->pl_sb_loading_skel) {
+        fail_step = "sidebar_settled";
+        goto cleanup;
+    }
+    /* First 3 entries are local playlists; observed entries sit below them. */
+    if (u->pl_sb_count < 3 ||
+        u->pl_sb_entries[0].kind != MZT_PL_SB_PLAYLIST ||
+        u->pl_sb_entries[1].kind != MZT_PL_SB_PLAYLIST ||
+        u->pl_sb_entries[2].kind != MZT_PL_SB_PLAYLIST ||
+        (obs_cid != 0ULL && (u->pl_sb_count < 5 || u->pl_sb_entries[4].kind != MZT_PL_SB_OBSERVED))) {
+        fail_step = "observed_below_local";
+        goto cleanup;
+    }
+
+    /* 3. Connect-time remembered playlist prefetch while outside MZT_VIEW_PLAYLISTS. */
+    mzt_ui_set_view(u, MZT_VIEW_LIBRARY);
+    mzt_ui_sync_live_ipc(u, c, 2300.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t conn_pf_cid = smoke_command_id(wire, "playlist-tracks");
+    if (conn_pf_cid == 0ULL || strstr(wire, "\"core_id\":\"pl-a\"") == NULL) {
+        fail_step = "connect_time_remembered_playlist_prefetch";
+        goto cleanup;
+    }
+    const char *basis_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const char *basis_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const char *basis_b2 = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
+    const char *basis_c = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    if (!smoke_reply(peer, c, conn_pf_cid,
+                     "\"ok\":true,\"revision\":10,\"offset\":0,\"total_count\":2,\"has_more\":false,"
+                     "\"playlist\":{\"id\":1,\"core_id\":\"pl-a\"},"
+                     "\"playlist_basis\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+                     "\"items\":["
+                     "{\"item_id\":101,\"occurrence_id\":\"oa1\",\"ordinal\":0,\"track\":{\"path\":\"/a1.flac\",\"title\":\"Alpha 1\"}},"
+                     "{\"item_id\":102,\"occurrence_id\":\"oa2\",\"ordinal\":1,\"track\":{\"path\":\"/a2.flac\",\"title\":\"Alpha 2\"}}]")) {
+        fail_step = "connect_time_prefetch_reply";
+        goto cleanup;
+    }
+    if (mzt_ipc_playlist_cache_status(c, 1, "pl-a") != MZT_PL_CACHE_CURRENT) {
+        fail_step = "connect_time_prefetch_cached";
+        goto cleanup;
+    }
+
+    /* Enter Playlists tab -> frame 0 current LRU hit: 0 skeleton frames, 0 IPC fetches! */
+    mzt_ui_set_view(u, MZT_VIEW_PLAYLISTS);
+    mzt_ui_sync_live_ipc(u, c, 2350.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    if (strstr(wire, "playlist-tracks") != NULL ||
+        strcmp(st->loaded_playlist_core_id, "pl-a") != 0 ||
+        st->playlist_track_count != 2U || st->playlist_tracks_stale ||
+        strcmp(st->playlist_basis, basis_a) != 0) {
+        fail_step = "lru_current_hit_frame0";
+        goto cleanup;
+    }
+    u->skel_test_now_ms = 2360.0;
+    if (!mzt_ui_build_frame(u, width, height, st, rnd, &uf) || u->skel_drawn_this_frame ||
+        !smoke_frame_has_text(&uf, 0U, "Alpha 1")) {
+        fail_step = "lru_current_hit_zero_skeletons";
+        goto cleanup;
+    }
+
+    /* 4. Uncached switch hold: PL-A scrolled to 140.0 -> switch to uncached PL-C (count=4). */
+    u->library_scroll_y = 140.0;
+    mzt_ui_select_playlist(u, st, 2, NULL); /* PL-C */
+    mzt_playlist_begin_switch(u, c, st, 3000.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t plc_cid = smoke_command_id(wire, "playlist-tracks");
+    if (plc_cid == 0ULL || strstr(wire, "\"core_id\":\"pl-c\"") == NULL ||
+        fabs(u->pl_hold_scroll_y - 140.0) > 0.01 || fabs(u->library_scroll_y - 140.0) > 0.01) {
+        fail_step = "uncached_switch_begin";
+        goto cleanup;
+    }
+    /* Frame at 0 ms: previous PL-A rows held inert, library_scroll_y untouched, no empty message. */
+    u->skel_test_now_ms = 3000.0;
+    if (!mzt_ui_build_frame(u, width, height, st, rnd, &uf) ||
+        !u->pl_switch_holding || u->skel_drawn_this_frame ||
+        fabs(u->library_scroll_y - 140.0) > 0.01 ||
+        smoke_frame_has_text(&uf, 0U, "No tracks in this view.")) {
+        fail_step = "uncached_switch_hold_0ms";
+        goto cleanup;
+    }
+    /* Clicking held row must be ignored (inert). */
+    gishur_box held_rb = {0};
+    if (mzt_find_box(&u->last_gframe, ID_ROW_BASE, &held_rb)) {
+        mzt_sel_clear(u);
+        send_mouse_btn_ev(u, c, true, SDL_BUTTON_LEFT, held_rb.x + 12.0f, held_rb.y + 8.0f, 1U);
+        send_mouse_btn_ev(u, c, false, SDL_BUTTON_LEFT, held_rb.x + 12.0f, held_rb.y + 8.0f, 1U);
+        if (u->selected_row_count != 0) {
+            fail_step = "uncached_hold_inert_click";
+            goto cleanup;
+        }
+    }
+    /* Frame past 100 ms: track_count=4 skeleton rows, library_scroll_y still untouched, single access node. */
+    u->skel_test_now_ms = 3180.0;
+    if (!mzt_ui_build_frame(u, width, height, st, rnd, &uf) ||
+        u->pl_switch_holding || !u->skel_drawn_this_frame ||
+        u->vis_row_count != 4 || !u->vis_rows[0].is_skeleton ||
+        fabs(u->library_scroll_y - 140.0) > 0.01 ||
+        smoke_frame_has_text(&uf, 0U, "No tracks in this view.")) {
+        fail_step = "uncached_switch_skeletons_past_100ms";
+        goto cleanup;
+    }
+    {
+        const ush_access_tree *tree = mzt_access_build(acc, u, st, width, height, true);
+        int load_cnt = 0;
+        for (size_t i = 0; tree && i < tree->count; ++i) {
+            if (strcmp(tree->nodes[i].id, "playlists/list-loading") == 0 &&
+                strcmp(tree->nodes[i].name, "Loading tracks") == 0) {
+                load_cnt++;
+            }
+        }
+        if (load_cnt != 1) {
+            fail_step = "uncached_switch_access_loading";
+            goto cleanup;
+        }
+    }
+    /* PL-C arrives -> swaps immediately and resets library_scroll_y cleanly to 0.0. */
+    if (!smoke_reply(peer, c, plc_cid,
+                     "\"ok\":true,\"revision\":10,\"offset\":0,\"total_count\":4,\"has_more\":false,"
+                     "\"playlist\":{\"id\":3,\"core_id\":\"pl-c\"},"
+                     "\"playlist_basis\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\","
+                     "\"items\":["
+                     "{\"item_id\":301,\"occurrence_id\":\"oc1\",\"ordinal\":0,\"track\":{\"path\":\"/c1.flac\",\"title\":\"Charlie 1\"}},"
+                     "{\"item_id\":302,\"occurrence_id\":\"oc2\",\"ordinal\":1,\"track\":{\"path\":\"/c2.flac\",\"title\":\"Charlie 2\"}},"
+                     "{\"item_id\":303,\"occurrence_id\":\"oc3\",\"ordinal\":2,\"track\":{\"path\":\"/c3.flac\",\"title\":\"Charlie 3\"}},"
+                     "{\"item_id\":304,\"occurrence_id\":\"oc4\",\"ordinal\":3,\"track\":{\"path\":\"/c4.flac\",\"title\":\"Charlie 4\"}}]")) {
+        fail_step = "plc_reply";
+        goto cleanup;
+    }
+    u->skel_test_now_ms = 3200.0;
+    if (!mzt_ui_build_frame(u, width, height, st, rnd, &uf) ||
+        u->skel_drawn_this_frame || fabs(u->library_scroll_y) > 0.01 ||
+        !smoke_frame_has_text(&uf, 0U, "Charlie 1") || strcmp(st->playlist_basis, basis_c) != 0) {
+        fail_step = "plc_instant_swap";
+        goto cleanup;
+    }
+
+    /* 5. Stale LRU hit: cache PL-B at rev 10, advance playlists_push_rev, switch to PL-B. */
+    if (!mzt_ipc_prefetch_playlist_tracks(c, 2, "pl-b")) {
+        fail_step = "plb_seed_prefetch";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t plb_seed_cid = smoke_command_id(wire, "playlist-tracks");
+    if (plb_seed_cid == 0ULL ||
+        !smoke_reply(peer, c, plb_seed_cid,
+                     "\"ok\":true,\"revision\":10,\"offset\":0,\"total_count\":2,\"has_more\":false,"
+                     "\"playlist\":{\"id\":2,\"core_id\":\"pl-b\"},"
+                     "\"playlist_basis\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\","
+                     "\"items\":["
+                     "{\"item_id\":201,\"occurrence_id\":\"ob1\",\"ordinal\":0,\"track\":{\"path\":\"/b1.flac\",\"title\":\"Bravo 1\"}},"
+                     "{\"item_id\":202,\"occurrence_id\":\"ob2\",\"ordinal\":1,\"track\":{\"path\":\"/b2.flac\",\"title\":\"Bravo 2\"}}]")) {
+        fail_step = "plb_seed_reply";
+        goto cleanup;
+    }
+    /* Advance playlists_push_rev via event -> PL-B in LRU becomes STALE. */
+    if (!mzt_ipc_ingest_json_line(c, "{\"type\":\"delta\",\"domain\":\"playlists\"}")) {
+        fail_step = "playlists_changed_event";
+        goto cleanup;
+    }
+    if (mzt_ipc_playlist_cache_status(c, 2, "pl-b") != MZT_PL_CACHE_STALE) {
+        fail_step = "plb_stale_status";
+        goto cleanup;
+    }
+    mzt_ui_select_playlist(u, st, 1, NULL); /* PL-B */
+    mzt_playlist_begin_switch(u, c, st, 3300.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t plb_refresh_cid = smoke_command_id(wire, "playlist-tracks");
+    if (plb_refresh_cid == 0ULL || !st->playlist_tracks_stale ||
+        strcmp(st->loaded_playlist_core_id, "pl-b") != 0 ||
+        st->playlist_track_count != 2U || st->playlist_basis[0] != '\0') {
+        fail_step = "stale_hit_frame0_and_refresh";
+        goto cleanup;
+    }
+    u->skel_test_now_ms = 3310.0;
+    if (!mzt_ui_build_frame(u, width, height, st, rnd, &uf) ||
+        u->skel_drawn_this_frame || !smoke_frame_has_text(&uf, 0U, "Bravo 1")) {
+        fail_step = "stale_hit_renders_immediately";
+        goto cleanup;
+    }
+    /* All edits MUST be blocked while stale! */
+    u->playlist_items_focused = true;
+    mzt_sel_set_single(u, 0);
+    const char *clip_paths[] = {"/paste.flac"};
+    mzt_clipboard_set_paths(u, clip_paths, 1);
+    if (mzt_playlist_edits_allowed(u, st) ||
+        mzt_menu_action_enabled(u, st, MZT_ACT_PL_ADD_SONG) ||
+        mzt_menu_action_enabled(u, st, MZT_ACT_PL_COMMENT) ||
+        mzt_menu_action_enabled(u, st, MZT_ACT_PL_DEDUPE) ||
+        mzt_menu_action_enabled(u, st, MZT_ACT_PL_REMOVE_MISSING) ||
+        mzt_menu_action_enabled(u, st, MZT_ACT_PL_UNDO) ||
+        mzt_menu_action_enabled(u, st, MZT_ACT_PL_REDO)) {
+        fail_step = "stale_hit_menu_edits_blocked";
+        goto cleanup;
+    }
+    send_key_ev(u, c, SDLK_DELETE, SDL_KMOD_NONE);
+    send_key_ev(u, c, SDLK_E, SDL_KMOD_NONE);
+    send_key_ev(u, c, SDLK_C, SDL_KMOD_NONE);
+    send_key_ev(u, c, SDLK_Y, SDL_KMOD_NONE);
+    send_key_ev(u, c, SDLK_J, SDL_KMOD_SHIFT);
+    if (u->dlg.active != MZT_DLG_NONE || smoke_peer_drain(peer, c, wire, sizeof(wire))) {
+        fail_step = "stale_hit_keyboard_edits_blocked";
+        goto cleanup;
+    }
+    /* Background refresh completes -> edits re-enabled and basis current. */
+    if (!smoke_reply(peer, c, plb_refresh_cid,
+                     "\"ok\":true,\"revision\":11,\"offset\":0,\"total_count\":2,\"has_more\":false,"
+                     "\"playlist\":{\"id\":2,\"core_id\":\"pl-b\"},"
+                     "\"playlist_basis\":\"b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2\","
+                     "\"items\":["
+                     "{\"item_id\":201,\"occurrence_id\":\"ob1\",\"ordinal\":0,\"track\":{\"path\":\"/b1.flac\",\"title\":\"Bravo 1 Fresh\"}},"
+                     "{\"item_id\":202,\"occurrence_id\":\"ob2\",\"ordinal\":1,\"track\":{\"path\":\"/b2.flac\",\"title\":\"Bravo 2\"}}]")) {
+        fail_step = "plb_refresh_reply";
+        goto cleanup;
+    }
+    if (st->playlist_tracks_stale || strcmp(st->playlist_basis, basis_b2) != 0 ||
+        !mzt_playlist_edits_allowed(u, st)) {
+        fail_step = "stale_hit_unlocked_after_refresh";
+        goto cleanup;
+    }
+    (void)basis_b;
+
+    /* 6. "Could not refresh" vs "Could not load" compares against requested playlist. */
+    if (!mzt_ipc_fetch_playlist_tracks(c, 99, "pl-missing", 0, 0)) {
+        fail_step = "pl_missing_fetch";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t miss_cid = smoke_command_id(wire, "playlist-tracks");
+    if (miss_cid == 0ULL ||
+        !smoke_reply(peer, c, miss_cid, "\"ok\":false,\"error\":\"disk busy\"")) {
+        fail_step = "pl_missing_fail_reply";
+        goto cleanup;
+    }
+    if (st->read_failures[MZT_READ_SCOPE_PLAYLIST_TRACKS].has_data) {
+        fail_step = "retry_strip_other_playlist_not_refresh";
+        goto cleanup;
+    }
+    if (!mzt_ui_build_frame(u, width, height, st, rnd, &uf) ||
+        !smoke_frame_has_text(&uf, 0U, "Could not load playlist tracks: disk busy") ||
+        smoke_frame_has_text(&uf, 0U, "Could not refresh playlist tracks")) {
+        fail_step = "retry_strip_renders_load_not_refresh";
+        goto cleanup;
+    }
+    /* Failing refresh of the ALREADY loaded playlist (pl-b) DOES say "Could not refresh". */
+    if (!mzt_ipc_fetch_playlist_tracks(c, 2, "pl-b", 0, 0)) {
+        fail_step = "plb_fail_fetch";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t plb_fail_cid = smoke_command_id(wire, "playlist-tracks");
+    if (plb_fail_cid == 0ULL ||
+        !smoke_reply(peer, c, plb_fail_cid, "\"ok\":false,\"error\":\"timeout\"")) {
+        fail_step = "plb_fail_reply";
+        goto cleanup;
+    }
+    if (!st->read_failures[MZT_READ_SCOPE_PLAYLIST_TRACKS].has_data ||
+        !mzt_ui_build_frame(u, width, height, st, rnd, &uf) ||
+        !smoke_frame_has_text(&uf, 0U, "Could not refresh playlist tracks: timeout")) {
+        fail_step = "retry_strip_same_playlist_is_refresh";
+        goto cleanup;
+    }
+
+    /* 7. 24 MB byte cap: >24 MB playlist skipped without evicting rest; visible playlist never evicted. */
+    {
+        size_t before_cnt = mzt_ipc_playlist_cache_count(c);
+        size_t over_cap_tracks = (MZT_PLAYLIST_LRU_MAX_BYTES / sizeof(mzt_playlist_track)) + 20U;
+        size_t buf_cap = over_cap_tracks * 128U + 1024U;
+        big_reply = (char *)malloc(buf_cap);
+        if (big_reply == NULL) {
+            fail_step = "big_reply_alloc";
+            goto cleanup;
+        }
+        if (!mzt_ipc_fetch_playlist_tracks(c, 500, "pl-huge", 0, 0)) {
+            fail_step = "pl_huge_fetch";
+            goto cleanup;
+        }
+        (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+        uint64_t huge_cid = smoke_command_id(wire, "playlist-tracks");
+        if (huge_cid == 0ULL) {
+            fail_step = "pl_huge_cid";
+            goto cleanup;
+        }
+        size_t off = (size_t)snprintf(
+            big_reply, buf_cap,
+            "{\"request_id\":%llu,\"ok\":true,\"revision\":11,\"offset\":0,\"total_count\":%zu,\"has_more\":false,"
+            "\"playlist\":{\"id\":500,\"core_id\":\"pl-huge\"},\"items\":[",
+            (unsigned long long)huge_cid, over_cap_tracks);
+        for (size_t i = 0U; i < over_cap_tracks; ++i) {
+            off += (size_t)snprintf(
+                big_reply + off, buf_cap - off,
+                "%s{\"item_id\":%zu,\"occurrence_id\":\"h%zu\",\"ordinal\":%zu,\"track\":{\"path\":\"/h/%zu.flac\",\"title\":\"H\"}}",
+                i == 0U ? "" : ",", i + 1U, i, i, i);
+        }
+        off += (size_t)snprintf(big_reply + off, buf_cap - off, "]}");
+        if (!mzt_ipc_ingest_json_line(c, big_reply)) {
+            fail_step = "pl_huge_reply";
+            goto cleanup;
+        }
+        /* Huge playlist loaded for viewing, skipped from LRU, existing cache entries NOT evicted. */
+        if (st->playlist_track_count != over_cap_tracks ||
+            mzt_ipc_playlist_cache_status(c, 500, "pl-huge") != MZT_PL_CACHE_MISS ||
+            mzt_ipc_playlist_cache_count(c) != before_cnt ||
+            mzt_ipc_playlist_cache_bytes(c) > MZT_PLAYLIST_LRU_MAX_BYTES) {
+            fail_step = "lru_over_24mb_skipped_cleanly";
+            goto cleanup;
+        }
+
+        /* Visible playlist never evicted: load 13 MB visible PL-V1, prefetch 10 MB PL-V2,
+         * prefetch 10 MB PL-V3 -> PL-V2 evicted, visible PL-V1 survives, total <= 24 MB. */
+        size_t half_n = (13U * 1024U * 1024U) / sizeof(mzt_playlist_track);
+        size_t ten_n = (10U * 1024U * 1024U) / sizeof(mzt_playlist_track);
+        const struct { int64_t id; const char *core; size_t n; bool vis; } specs[3] = {
+            {601, "pl-v1", half_n, true},
+            {602, "pl-v2", ten_n, false},
+            {603, "pl-v3", ten_n, false},
+        };
+        for (int si = 0; si < 3; ++si) {
+            bool sent = specs[si].vis
+                ? mzt_ipc_fetch_playlist_tracks(c, specs[si].id, specs[si].core, 0, 0)
+                : mzt_ipc_prefetch_playlist_tracks(c, specs[si].id, specs[si].core);
+            if (!sent) {
+                fail_step = "lru_evict_send";
+                goto cleanup;
+            }
+            (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+            uint64_t cid = smoke_command_id(wire, "playlist-tracks");
+            if (cid == 0ULL) {
+                fail_step = "lru_evict_cid";
+                goto cleanup;
+            }
+            size_t o2 = (size_t)snprintf(
+                big_reply, buf_cap,
+                "{\"request_id\":%llu,\"ok\":true,\"revision\":11,\"offset\":0,\"total_count\":%zu,\"has_more\":false,"
+                "\"playlist\":{\"id\":%lld,\"core_id\":\"%s\"},\"items\":[",
+                (unsigned long long)cid, specs[si].n, (long long)specs[si].id, specs[si].core);
+            for (size_t i = 0U; i < specs[si].n; ++i) {
+                o2 += (size_t)snprintf(
+                    big_reply + o2, buf_cap - o2,
+                    "%s{\"item_id\":%zu,\"occurrence_id\":\"v%d_%zu\",\"ordinal\":%zu,\"track\":{\"path\":\"/v/%d_%zu.flac\",\"title\":\"V\"}}",
+                    i == 0U ? "" : ",", i + 1U, si, i, i, si, i);
+            }
+            o2 += (size_t)snprintf(big_reply + o2, buf_cap - o2, "]}");
+            if (!mzt_ipc_ingest_json_line(c, big_reply)) {
+                fail_step = "lru_evict_reply";
+                goto cleanup;
+            }
+        }
+        if (mzt_ipc_playlist_cache_bytes(c) > MZT_PLAYLIST_LRU_MAX_BYTES ||
+            mzt_ipc_playlist_cache_status(c, 601, "pl-v1") == MZT_PL_CACHE_MISS ||
+            mzt_ipc_playlist_cache_status(c, 602, "pl-v2") != MZT_PL_CACHE_MISS ||
+            mzt_ipc_playlist_cache_status(c, 603, "pl-v3") == MZT_PL_CACHE_MISS) {
+            fail_step = "lru_visible_protected_and_capped";
+            goto cleanup;
+        }
+        free(big_reply);
+        big_reply = NULL;
+    }
+
+    /* 8. Trap #1: REQ_PLAYLIST_PREFETCH never cancels/overwrites visible REQ_PLAYLIST_TRACKS;
+     * clicking adopts matching in-flight prefetch without duplicate request. */
+    if (!mzt_ipc_fetch_playlist_tracks(c, 1, "pl-a", 0, 0)) {
+        fail_step = "trap1_vis_send";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t vis_a_cid = smoke_command_id(wire, "playlist-tracks");
+    if (!mzt_ipc_prefetch_playlist_tracks(c, 2, "pl-b")) {
+        fail_step = "trap1_pf_send";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t pf_b_cid = smoke_command_id(wire, "playlist-tracks");
+    if (vis_a_cid == 0ULL || pf_b_cid == 0ULL) {
+        fail_step = "trap1_cids";
+        goto cleanup;
+    }
+    /* Reply for B prefetch arrives FIRST -> must NOT overwrite visible playlist! */
+    if (!smoke_reply(peer, c, pf_b_cid,
+                     "\"ok\":true,\"revision\":11,\"offset\":0,\"total_count\":1,\"has_more\":false,"
+                     "\"playlist\":{\"id\":2,\"core_id\":\"pl-b\"},"
+                     "\"items\":[{\"item_id\":210,\"occurrence_id\":\"ob10\",\"ordinal\":0,\"track\":{\"path\":\"/b10.flac\",\"title\":\"Prefetched B\"}}]")) {
+        fail_step = "trap1_pf_reply";
+        goto cleanup;
+    }
+    if (strcmp(st->loaded_playlist_core_id, "pl-b") == 0) {
+        fail_step = "trap1_pf_must_not_overwrite_visible";
+        goto cleanup;
+    }
+    /* Reply for A visible load arrives SECOND -> must NOT have been cancelled/dropped by B! */
+    if (!smoke_reply(peer, c, vis_a_cid,
+                     "\"ok\":true,\"revision\":11,\"offset\":0,\"total_count\":1,\"has_more\":false,"
+                     "\"playlist\":{\"id\":1,\"core_id\":\"pl-a\"},"
+                     "\"items\":[{\"item_id\":110,\"occurrence_id\":\"oa10\",\"ordinal\":0,\"track\":{\"path\":\"/a10.flac\",\"title\":\"Visible A\"}}]")) {
+        fail_step = "trap1_vis_reply";
+        goto cleanup;
+    }
+    if (strcmp(st->loaded_playlist_core_id, "pl-a") != 0 || st->playlist_track_count != 1U ||
+        strcmp(st->playlist_tracks[0].track.title, "Visible A") != 0) {
+        fail_step = "trap1_vis_preserved";
+        goto cleanup;
+    }
+    /* Clicking adopts matching in-flight prefetch without duplicate request. */
+    if (!mzt_ipc_prefetch_playlist_tracks(c, 3, "pl-c")) {
+        fail_step = "trap1_adopt_send";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t pf_c_cid = smoke_command_id(wire, "playlist-tracks");
+    if (pf_c_cid == 0ULL) {
+        fail_step = "trap1_adopt_cid";
+        goto cleanup;
+    }
+    mzt_ui_select_playlist(u, st, 2, NULL);
+    mzt_playlist_begin_switch(u, c, st, 3500.0);
+    if (smoke_peer_drain(peer, c, wire, sizeof(wire))) {
+        fail_step = "trap1_adopt_no_duplicate";
+        goto cleanup;
+    }
+    if (!smoke_reply(peer, c, pf_c_cid,
+                     "\"ok\":true,\"revision\":11,\"offset\":0,\"total_count\":1,\"has_more\":false,"
+                     "\"playlist\":{\"id\":3,\"core_id\":\"pl-c\"},"
+                     "\"items\":[{\"item_id\":310,\"occurrence_id\":\"oc10\",\"ordinal\":0,\"track\":{\"path\":\"/c10.flac\",\"title\":\"Adopted C\"}}]")) {
+        fail_step = "trap1_adopt_reply";
+        goto cleanup;
+    }
+    if (strcmp(st->loaded_playlist_core_id, "pl-c") != 0 ||
+        strcmp(st->playlist_tracks[0].track.title, "Adopted C") != 0) {
+        fail_step = "trap1_adopt_committed";
+        goto cleanup;
+    }
+
+    /* 9. Hover prefetch: 80 ms nav / 120 ms sidebar, no reset on inner move, gates,
+     * zero extension route opens across ALL tabs, mouse-down head start, History/Files 30 s drop. */
+    mzt_ui_set_view(u, MZT_VIEW_LIBRARY);
+    u->window_focused = true;
+    u->last_wheel_ms = 0.0;
+    u->skel_test_now_ms = 5000.0;
+    if (!mzt_ui_build_frame(u, width, height, st, rnd, &uf)) {
+        fail_step = "hover_base_frame";
+        goto cleanup;
+    }
+    gishur_box hist_tab = {0}, files_tab = {0}, ext_tab = {0}, lib_tab = {0}, q_tab = {0}, srch_tab = {0};
+    if (!mzt_find_box(&u->last_gframe, ID_NAV_TAB_BASE + MZT_VIEW_HISTORY, &hist_tab) ||
+        !mzt_find_box(&u->last_gframe, ID_NAV_TAB_BASE + MZT_VIEW_FILES, &files_tab) ||
+        !mzt_find_box(&u->last_gframe, ID_NAV_TAB_BASE + MZT_VIEW_EXTENSIONS, &ext_tab) ||
+        !mzt_find_box(&u->last_gframe, ID_NAV_TAB_BASE + MZT_VIEW_LIBRARY, &lib_tab) ||
+        !mzt_find_box(&u->last_gframe, ID_NAV_TAB_BASE + MZT_VIEW_QUEUE, &q_tab) ||
+        !mzt_find_box(&u->last_gframe, ID_NAV_TAB_BASE + MZT_VIEW_SEARCH, &srch_tab)) {
+        fail_step = "hover_find_nav_tabs";
+        goto cleanup;
+    }
+    /* Unfocused blocks hover prefetch (while NOT freezing skeleton shimmer). */
+    mzt_ui_set_window_focused(u, false);
+    send_mouse_move_ev(u, c, hist_tab.x + 8.0f, hist_tab.y + 8.0f, 0U);
+    if (u->prefetch.target_kind != MZT_PREFETCH_NONE || u->prefetch.deadline_ns != 0ULL) {
+        fail_step = "hover_blocked_unfocused";
+        goto cleanup;
+    }
+    mzt_ui_set_window_focused(u, true);
+
+    /* Overlay open blocks hover prefetch. */
+    u->open_menu_idx = 0;
+    send_mouse_move_ev(u, c, hist_tab.x + 8.0f, hist_tab.y + 8.0f, 0U);
+    if (u->prefetch.target_kind != MZT_PREFETCH_NONE) {
+        fail_step = "hover_blocked_overlay";
+        goto cleanup;
+    }
+    u->open_menu_idx = -1;
+
+    /* Active scroll blocks hover prefetch. */
+    u->last_wheel_ms = mzt_now_ms();
+    send_mouse_move_ev(u, c, hist_tab.x + 8.0f, hist_tab.y + 8.0f, 0U);
+    if (u->prefetch.target_kind != MZT_PREFETCH_NONE) {
+        fail_step = "hover_blocked_scroll";
+        goto cleanup;
+    }
+    u->last_wheel_ms = 0.0;
+
+    /* Active drag blocks hover prefetch. */
+    u->seek_dragging = true;
+    send_mouse_move_ev(u, c, hist_tab.x + 8.0f, hist_tab.y + 8.0f, 0U);
+    if (u->prefetch.target_kind != MZT_PREFETCH_NONE) {
+        fail_step = "hover_blocked_drag";
+        goto cleanup;
+    }
+    u->seek_dragging = false;
+
+    /* Hover History tab -> 80 ms debounce; movement inside same tab does NOT restart deadline. */
+    send_mouse_move_ev(u, c, hist_tab.x + 6.0f, hist_tab.y + 8.0f, 0U);
+    uint64_t d_first = u->prefetch.deadline_ns;
+    if (u->prefetch.target_kind != MZT_PREFETCH_NAV_HISTORY || d_first == 0ULL) {
+        fail_step = "hover_hist_armed";
+        goto cleanup;
+    }
+    send_mouse_move_ev(u, c, hist_tab.x + 14.0f, hist_tab.y + 10.0f, 0U);
+    if (u->prefetch.deadline_ns != d_first) {
+        fail_step = "hover_inner_move_no_reset";
+        goto cleanup;
+    }
+    /* Fire History hover prefetch (simulate deadline reached) -> sends history-list limit:200. */
+    u->prefetch.deadline_ns = 1ULL;
+    mzt_ui_sync_live_ipc(u, c, 6000.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t pf_hist_cid = smoke_command_id(wire, "history-list");
+    uint64_t stray_pl_cid = smoke_command_id(wire, "playlist-tracks");
+    if (stray_pl_cid != 0ULL) (void)smoke_reply(peer, c, stray_pl_cid, "\"ok\":false,\"error\":\"done\"");
+    if (pf_hist_cid == 0ULL || strstr(wire, "\"limit\":200") == NULL || u->view != MZT_VIEW_LIBRARY) {
+        fail_step = "hover_hist_dispatched";
+        goto cleanup;
+    }
+    if (!smoke_reply(peer, c, pf_hist_cid,
+                     "\"ok\":true,\"total_listens\":1,\"has_more\":false,"
+                     "\"rows\":[{\"id\":1,\"listen_id\":\"listen_0123456789abcdefghjkmnpqrs\","
+                     "\"listened_at_secs\":1700000000,\"time_known\":true,\"locally_recorded\":true,"
+                     "\"track\":{\"path\":\"/h1.flac\",\"title\":\"Prefetched Listen\",\"artist\":\"Miles\"}}]")) {
+        fail_step = "hover_hist_reply";
+        goto cleanup;
+    }
+    if (!mzt_ipc_history_prefetch_current(c, NULL, 0U, 6500.0) || st->history_loaded) {
+        fail_step = "hover_hist_buffered_quietly";
+        goto cleanup;
+    }
+    /* Trap #2: switching to History adopts buffer cleanly with ZERO duplicate history-list fetch! */
+    mzt_ui_set_view(u, MZT_VIEW_HISTORY);
+    mzt_ui_sync_live_ipc(u, c, 6500.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    if (strstr(wire, "history-list") != NULL || !st->history_loaded ||
+        st->history_count != 1U || strcmp(st->history_rows[0].track.title, "Prefetched Listen") != 0) {
+        fail_step = "trap2_history_adopted_no_refetch";
+        goto cleanup;
+    }
+    /* Trap #3: while viewing History, hovering History tab never prefetches or clears history_loaded! */
+    send_mouse_move_ev(u, c, hist_tab.x + 8.0f, hist_tab.y + 8.0f, 0U);
+    if (u->prefetch.target_kind != MZT_PREFETCH_NONE || !st->history_loaded) {
+        fail_step = "trap3_active_history_never_prefetches";
+        goto cleanup;
+    }
+
+    /* Hover Files tab -> prefetches files-roots + files-list limit:500 -> adopts without re-fetch! */
+    mzt_ui_set_view(u, MZT_VIEW_LIBRARY);
+    mzt_ui_sync_live_ipc(u, c, 7000.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    send_mouse_move_ev(u, c, files_tab.x + 8.0f, files_tab.y + 8.0f, 0U);
+    if (u->prefetch.target_kind != MZT_PREFETCH_NAV_FILES) {
+        fail_step = "hover_files_armed";
+        goto cleanup;
+    }
+    u->prefetch.deadline_ns = 1ULL;
+    mzt_ui_sync_live_ipc(u, c, 7100.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t pf_roots_cid = smoke_command_id(wire, "files-roots");
+    uint64_t pf_files_cid = smoke_command_id(wire, "files-list");
+    if (pf_roots_cid == 0ULL || pf_files_cid == 0ULL || strstr(wire, "\"limit\":500") == NULL) {
+        fail_step = "hover_files_dispatched";
+        goto cleanup;
+    }
+    if (!smoke_reply(peer, c, pf_roots_cid, "\"ok\":true,\"home_dir\":\"/home/u\",\"library_roots\":[{\"path\":\"/music\"}]") ||
+        !smoke_reply(peer, c, pf_files_cid,
+                     "\"ok\":true,\"mode\":\"library\",\"directory\":\"\",\"parent_directory\":\"\","
+                     "\"offset\":0,\"total_count\":1,\"has_more\":false,\"page_entries\":true,\"listing_key\":\"k1\","
+                     "\"directories\":[],\"tracks\":[{\"path\":\"/music/f1.flac\",\"title\":\"Prefetched File\"}]")) {
+        fail_step = "hover_files_reply";
+        goto cleanup;
+    }
+    mzt_ui_set_view(u, MZT_VIEW_FILES);
+    mzt_ui_sync_live_ipc(u, c, 7200.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    if (strstr(wire, "files-list") != NULL || !st->files_loaded ||
+        st->files_entry_count != 1U || strcmp(st->files_entries[0].full_path, "/music/f1.flac") != 0) {
+        fail_step = "files_adopted_no_refetch";
+        goto cleanup;
+    }
+
+    /* 30 s expiration: prefetch History & Files, advance +30001 ms -> both dropped! */
+    mzt_ui_set_view(u, MZT_VIEW_LIBRARY);
+    if (!mzt_ipc_prefetch_history(c, 200, NULL, 0U, 10000.0) ||
+        !mzt_ipc_prefetch_files(c, "library", "", 500, false, 10000.0)) {
+        fail_step = "expire_seed_send";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t eh_cid = smoke_command_id(wire, "history-list");
+    uint64_t ef_cid = smoke_command_id(wire, "files-list");
+    if (!smoke_reply(peer, c, eh_cid, "\"ok\":true,\"total_listens\":0,\"has_more\":false,\"rows\":[]") ||
+        !smoke_reply(peer, c, ef_cid,
+                     "\"ok\":true,\"mode\":\"library\",\"directory\":\"\",\"parent_directory\":\"\","
+                     "\"offset\":0,\"total_count\":0,\"has_more\":false,\"page_entries\":true,\"listing_key\":\"k2\","
+                     "\"directories\":[],\"tracks\":[]")) {
+        fail_step = "expire_seed_reply";
+        goto cleanup;
+    }
+    if (!mzt_ipc_history_prefetch_current(c, NULL, 0U, 39999.0) ||
+        !mzt_ipc_files_prefetch_current(c, false, "", false, 39999.0)) {
+        fail_step = "expire_still_fresh_before_30s";
+        goto cleanup;
+    }
+    double next_exp = 0.0;
+    if (!mzt_ipc_prefetch_expire(c, 40001.0, &next_exp) ||
+        mzt_ipc_history_prefetch_current(c, NULL, 0U, 40001.0) ||
+        mzt_ipc_files_prefetch_current(c, false, "", false, 40001.0)) {
+        fail_step = "expire_dropped_after_30s";
+        goto cleanup;
+    }
+
+    /* Hovering across EVERY tab sends ZERO extension route opens and causes ZERO visible changes. */
+    mzt_view before_view = u->view;
+    const gishur_box all_tabs[6] = {lib_tab, q_tab, srch_tab, hist_tab, files_tab, ext_tab};
+    for (int ti = 0; ti < 6; ++ti) {
+        send_mouse_move_ev(u, c, all_tabs[ti].x + 8.0f, all_tabs[ti].y + 8.0f, 0U);
+        if (u->prefetch.deadline_ns != 0ULL) u->prefetch.deadline_ns = 1ULL;
+        mzt_ui_sync_live_ipc(u, c, 41000.0 + (double)ti * 50.0);
+        (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+        if (strstr(wire, "extension-catalogue-open") != NULL ||
+            strstr(wire, "extension-catalogue-detail") != NULL ||
+            strstr(wire, "extension-catalogue-search") != NULL ||
+            strstr(wire, "extensions-connect") != NULL ||
+            u->view != before_view) {
+            fail_step = "hover_all_tabs_zero_ext_route_opens";
+            goto cleanup;
+        }
+        static const char *const pf_cmds[3] = {"history-list", "files-list", "extensions-status"};
+        for (int pi = 0; pi < 3; ++pi) {
+            uint64_t pcid = smoke_command_id(wire, pf_cmds[pi]);
+            if (pcid != 0ULL) (void)smoke_reply(peer, c, pcid, "\"ok\":false,\"error\":\"reset\"");
+        }
+    }
+    /* Mouse-down head start on History nav tab triggers prefetch on press, activates on release. */
+    mzt_ui_set_view(u, MZT_VIEW_LIBRARY);
+    if (!mzt_ui_build_frame(u, width, height, st, rnd, &uf)) {
+        fail_step = "head_start_frame";
+        goto cleanup;
+    }
+    u->prefetch = (mzt_prefetch_state){0};
+    send_mouse_btn_ev(u, c, true, SDL_BUTTON_LEFT, hist_tab.x + 8.0f, hist_tab.y + 8.0f, 1U);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t hs_hist_cid = smoke_command_id(wire, "history-list");
+    if (u->view != MZT_VIEW_LIBRARY || hs_hist_cid == 0ULL) {
+        fail_step = "head_start_nav_mouse_down";
+        goto cleanup;
+    }
+    (void)smoke_reply(peer, c, hs_hist_cid, "\"ok\":false,\"error\":\"done\"");
+    send_mouse_btn_ev(u, c, false, SDL_BUTTON_LEFT, hist_tab.x + 8.0f, hist_tab.y + 8.0f, 1U);
+    if (u->view != MZT_VIEW_HISTORY) {
+        fail_step = "head_start_nav_activates_on_release";
+        goto cleanup;
+    }
+
+    /* Sidebar playlist hover (120 ms debounce, inner move keeps deadline, leaving drops timer)
+     * and sidebar playlist mouse-down head start (prefetch on press, switch on release) + coalescing. */
+    (void)smoke_peer_drain_and_ack(peer, c, wire, sizeof(wire));
+    mzt_ui_set_view(u, MZT_VIEW_PLAYLISTS);
+    mzt_ui_select_playlist(u, st, 2, NULL); /* currently viewing PL-C */
+    u->skel_test_now_ms = 42000.0;
+    if (!mzt_ui_build_frame(u, width, height, st, rnd, &uf)) {
+        fail_step = "sidebar_hover_frame";
+        goto cleanup;
+    }
+    /* Advance playlists_push_rev so PL-A and PL-B are stale and eligible for prefetch. */
+    if (!mzt_ipc_ingest_json_line(c, "{\"type\":\"delta\",\"domain\":\"playlists\"}")) {
+        fail_step = "sidebar_hover_stale_event";
+        goto cleanup;
+    }
+    mzt_ui_sync_live_ipc(u, c, 42050.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    gishur_box sb_row0 = {0}, sb_row1 = {0};
+    if (!mzt_find_box(&u->last_gframe, ID_PL_SB_ROW_BASE, &sb_row0) ||
+        !mzt_find_box(&u->last_gframe, ID_PL_SB_ROW_BASE + 1U, &sb_row1)) {
+        fail_step = "sidebar_hover_find_rows";
+        goto cleanup;
+    }
+    u->prefetch = (mzt_prefetch_state){0};
+    send_mouse_move_ev(u, c, sb_row0.x + 8.0f, sb_row0.y + 8.0f, 0U);
+    uint64_t sb_deadline = u->prefetch.deadline_ns;
+    if (u->prefetch.target_kind != MZT_PREFETCH_SIDEBAR_PLAYLIST ||
+        strcmp(u->prefetch.target_core_id, "pl-a") != 0 || sb_deadline == 0ULL) {
+        fail_step = "sidebar_hover_armed";
+        goto cleanup;
+    }
+    send_mouse_move_ev(u, c, sb_row0.x + 18.0f, sb_row0.y + 10.0f, 0U);
+    if (u->prefetch.deadline_ns != sb_deadline) {
+        fail_step = "sidebar_hover_inner_move_no_reset";
+        goto cleanup;
+    }
+    /* Trigger PL-A prefetch in-flight, then hover PL-B -> PL-B queues (max 1 in-flight + 1 queued). */
+    u->prefetch.deadline_ns = 1ULL;
+    mzt_ui_sync_live_ipc(u, c, 42200.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t sb_pla_cid = smoke_command_id(wire, "playlist-tracks");
+    if (sb_pla_cid == 0ULL || strstr(wire, "\"core_id\":\"pl-a\"") == NULL ||
+        u->prefetch.inflight_kind != MZT_PREFETCH_SIDEBAR_PLAYLIST) {
+        fail_step = "sidebar_hover_pla_inflight";
+        goto cleanup;
+    }
+    send_mouse_move_ev(u, c, sb_row1.x + 8.0f, sb_row1.y + 8.0f, 0U);
+    u->prefetch.deadline_ns = 1ULL;
+    mzt_ui_sync_live_ipc(u, c, 42350.0);
+    if (smoke_peer_drain(peer, c, wire, sizeof(wire)) != 0U ||
+        u->prefetch.queued_kind != MZT_PREFETCH_SIDEBAR_PLAYLIST ||
+        strcmp(u->prefetch.queued_core_id, "pl-b") != 0) {
+        fail_step = "sidebar_hover_coalesce_queued";
+        goto cleanup;
+    }
+    /* Leaving target cancels queued prefetch cleanly; in-flight finishes quietly. */
+    send_mouse_move_ev(u, c, 1.0f, 1.0f, 0U);
+    if (u->prefetch.queued_kind != MZT_PREFETCH_NONE || u->prefetch.target_kind != MZT_PREFETCH_NONE) {
+        fail_step = "sidebar_hover_leave_cancels_queued";
+        goto cleanup;
+    }
+    if (!smoke_reply(peer, c, sb_pla_cid,
+                     "\"ok\":true,\"revision\":12,\"offset\":0,\"total_count\":1,\"has_more\":false,"
+                     "\"playlist\":{\"id\":1,\"core_id\":\"pl-a\"},"
+                     "\"items\":[{\"item_id\":111,\"occurrence_id\":\"oa11\",\"ordinal\":0,\"track\":{\"path\":\"/a11.flac\",\"title\":\"Quiet A\"}}]")) {
+        fail_step = "sidebar_hover_pla_quiet_reply";
+        goto cleanup;
+    }
+    mzt_ui_sync_live_ipc(u, c, 42400.0);
+    if (u->selected_playlist != 2) {
+        fail_step = "sidebar_hover_no_visible_change";
+        goto cleanup;
+    }
+    /* Sidebar playlist mouse-down head start on PL-B: prefetch on press, select on release. */
+    send_mouse_btn_ev(u, c, true, SDL_BUTTON_LEFT, sb_row1.x + 8.0f, sb_row1.y + 8.0f, 1U);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t sb_plb_cid = smoke_command_id(wire, "playlist-tracks");
+    if (u->selected_playlist != 2 || sb_plb_cid == 0ULL || strstr(wire, "\"core_id\":\"pl-b\"") == NULL) {
+        fail_step = "sidebar_head_start_mouse_down";
+        goto cleanup;
+    }
+    send_mouse_btn_ev(u, c, false, SDL_BUTTON_LEFT, sb_row1.x + 8.0f, sb_row1.y + 8.0f, 1U);
+    if (u->selected_playlist != 1 || smoke_peer_drain(peer, c, wire, sizeof(wire)) != 0U) {
+        fail_step = "sidebar_head_start_release_adopts";
+        goto cleanup;
+    }
+    if (!smoke_reply(peer, c, sb_plb_cid,
+                     "\"ok\":true,\"revision\":12,\"offset\":0,\"total_count\":1,\"has_more\":false,"
+                     "\"playlist\":{\"id\":2,\"core_id\":\"pl-b\"},"
+                     "\"items\":[{\"item_id\":211,\"occurrence_id\":\"ob11\",\"ordinal\":0,\"track\":{\"path\":\"/b11.flac\",\"title\":\"HeadStart B\"}}]")) {
+        fail_step = "sidebar_head_start_reply";
+        goto cleanup;
+    }
+    if (strcmp(st->loaded_playlist_core_id, "pl-b") != 0 ||
+        strcmp(st->playlist_tracks[0].track.title, "HeadStart B") != 0) {
+        fail_step = "sidebar_head_start_committed";
+        goto cleanup;
+    }
+
+    /* 10. Extension Detail (immediate hero + no actions + ext_scroll_y preserved),
+     * Extension Browse (3 skeleton shelves), Extension Search (track row skeletons),
+     * Queue out-of-slice (real 1-based row # + skeleton cells), and Library/Files/History skeletons. */
+    {
+        mzt_ipc_state *es = (mzt_ipc_state *)calloc(1U, sizeof(*es));
+        if (es == NULL) {
+            fail_step = "ext_state_alloc";
+            goto cleanup;
+        }
+        es->conn = MZT_CONN_CONNECTED;
+        es->hello_done = true;
+        es->protocol_version = 2;
+        es->connection_generation = 42ULL;
+        es->extensions_loaded = true;
+        es->ext_route_open = true;
+        es->ext_loading = true;
+        cat_copy(es->ext_active_id, sizeof(es->ext_active_id), "ext.test");
+        cat_copy(es->ext_destination, sizeof(es->ext_destination), "home");
+
+        /* 10a. Extension Browse uncached loading: 3 skeleton shelves, 0 card/section hits. */
+        mzt_ui_set_view(u, MZT_VIEW_EXTENSIONS);
+        u->ext_history = NULL;
+        u->ext_visit_restoring = false;
+        u->skel_test_now_ms = 50000.0;
+        if (!mzt_ui_build_frame(u, width, height, es, rnd, &uf) ||
+            !u->skel_drawn_this_frame || u->ext_skel_tail_box.height <= 0.0f) {
+            free(es); fail_step = "ext_browse_skeleton_shelves"; goto cleanup;
+        }
+        for (int hi = 0; hi < u->ext_hit_count; ++hi) {
+            if (u->ext_hits[hi].kind == MZT_EXT_HIT_CARD || u->ext_hits[hi].kind == MZT_EXT_HIT_SEC_HDR) {
+                free(es); fail_step = "ext_browse_skeletons_not_hittable"; goto cleanup;
+            }
+        }
+        /* Slow startup (!ext_route_open) keeps "Starting ..." text. */
+        es->ext_route_open = false;
+        mzt_ext_info ext_one;
+        memset(&ext_one, 0, sizeof(ext_one));
+        cat_copy(ext_one.id, sizeof(ext_one.id), "ext.test");
+        cat_copy(ext_one.name, sizeof(ext_one.name), "TestService");
+        ext_one.enabled = true;
+        ext_one.has_catalogue = true;
+        ext_one.has_can_invoke_actions = true;
+        ext_one.can_invoke_actions = true;
+        es->extensions = &ext_one;
+        es->extension_count = 1U;
+        if (!mzt_ui_build_frame(u, width, height, es, rnd, &uf) ||
+            !smoke_frame_has_text(&uf, 0U, "Starting TestService...")) {
+            free(es); fail_step = "ext_slow_startup_keeps_text"; goto cleanup;
+        }
+        es->ext_route_open = true;
+
+        /* 10b. Extension Detail loading: clicked item's title/artist shown immediately,
+         * zero action buttons, ext_scroll_y untouched during loading_visit! */
+        mzt_ext_item clicked;
+        memset(&clicked, 0, sizeof(clicked));
+        cat_copy(clicked.service, sizeof(clicked.service), "svc");
+        cat_copy(clicked.item_type, sizeof(clicked.item_type), "album");
+        cat_copy(clicked.key, sizeof(clicked.key), "alb-kob");
+        cat_copy(clicked.kind, sizeof(clicked.kind), "album");
+        cat_copy(clicked.title, sizeof(clicked.title), "Kind of Blue");
+        cat_copy(clicked.artist, sizeof(clicked.artist), "Miles Davis");
+        cat_copy(clicked.artwork_ref, sizeof(clicked.artwork_ref), "ref-kob");
+        mzt_ext_visit_detail(u, c, es, &clicked);
+        es->ext_in_detail = true;
+        es->ext_loading = true;
+        u->ext_visit_restoring = true;
+        u->ext_scroll_y = 210.0;
+        if (!mzt_ui_build_frame(u, width, height, es, rnd, &uf) ||
+            !u->skel_drawn_this_frame ||
+            !smoke_frame_has_text(&uf, 0U, "Kind of Blue") ||
+            !smoke_frame_has_text(&uf, 0U, "Miles Davis") ||
+            fabs(u->ext_scroll_y - 210.0) > 0.01) {
+            free(es); fail_step = "ext_detail_immediate_hero"; goto cleanup;
+        }
+        for (int hi = 0; hi < u->ext_hit_count; ++hi) {
+            if (u->ext_hits[hi].kind == MZT_EXT_HIT_COMP_ACTION ||
+                u->ext_hits[hi].kind == MZT_EXT_HIT_DETAIL_OVERFLOW ||
+                u->ext_hits[hi].kind == MZT_EXT_HIT_EDIT_OBSERVED) {
+                free(es); fail_step = "ext_detail_actions_omitted_while_loading"; goto cleanup;
+            }
+        }
+
+        /* 10c. Extension Search loading: inline track skeleton rows. */
+        u->ext_history = NULL;
+        u->ext_visit_restoring = false;
+        es->ext_in_detail = false;
+        cat_copy(es->ext_search_active_query, sizeof(es->ext_search_active_query), "coltrane");
+        if (!mzt_ui_build_frame(u, width, height, es, rnd, &uf) ||
+            !u->skel_drawn_this_frame || u->ext_skel_tail_box.height <= 0.0f) {
+            free(es); fail_step = "ext_search_skeleton_rows"; goto cleanup;
+        }
+
+        /* 10d. Queue out-of-slice row renders real 1-based row number ("41") + skeleton cells. */
+        mzt_ui_set_view(u, MZT_VIEW_QUEUE);
+        es->initial_queue_done = true;
+        es->queue_total = 100;
+        es->queue_revision = 7ULL;
+        es->queue_slice_revision = 7ULL;
+        es->queue_slice_offset = 0;
+        es->queue_count = 0U;
+        u->queue_scroll_y = 40.0 * (double)mzt_ui_current_row_height(u);
+        u->skel_test_now_ms = 51000.0;
+        (void)mzt_ui_build_frame(u, width, height, es, rnd, &uf);
+        u->skel_test_now_ms = 51250.0;
+        if (!mzt_ui_build_frame(u, width, height, es, rnd, &uf) ||
+            !u->skel_drawn_this_frame || u->vis_row_count <= 0 || !u->vis_rows[0].is_skeleton ||
+            !smoke_frame_has_text(&uf, 0U, "41")) {
+            free(es); fail_step = "queue_out_of_slice_real_index"; goto cleanup;
+        }
+
+        /* 10e. Library, Files, History local loading skeletons + single "Loading tracks" access node. */
+        const mzt_view local_views[3] = {MZT_VIEW_LIBRARY, MZT_VIEW_FILES, MZT_VIEW_HISTORY};
+        const char *local_ids[3] = {"library/list-loading", "files/list-loading", "history/list-loading"};
+        es->lib_tracks_loaded = false;
+        es->lib_tracks_loading = true;
+        es->files_read = MZT_READ_LOADING;
+        es->files_loaded = false;
+        es->history_read = MZT_READ_LOADING;
+        es->history_loaded = false;
+        for (int vi = 0; vi < 3; ++vi) {
+            mzt_ui_set_view(u, local_views[vi]);
+            u->skel_test_now_ms = 52000.0 + (double)vi * 1000.0;
+            (void)mzt_ui_build_frame(u, width, height, es, rnd, &uf);
+            u->skel_test_now_ms = 52250.0 + (double)vi * 1000.0;
+            if (!mzt_ui_build_frame(u, width, height, es, rnd, &uf) || !u->skel_drawn_this_frame) {
+                free(es); fail_step = "local_view_skeleton_draw"; goto cleanup;
+            }
+            const ush_access_tree *lt = mzt_access_build(acc, u, es, width, height, true);
+            int cnt = 0;
+            for (size_t i = 0; lt && i < lt->count; ++i) {
+                if (strcmp(lt->nodes[i].id, local_ids[vi]) == 0 &&
+                    strcmp(lt->nodes[i].name, "Loading tracks") == 0) {
+                    cnt++;
+                }
+            }
+            if (cnt != 1) {
+                free(es); fail_step = "local_view_access_loading_tracks"; goto cleanup;
+            }
+        }
+        es->extensions = NULL;
+        es->extension_count = 0U;
+        free(es);
+    }
+
+    ok = true;
+
+cleanup:
+    free(big_reply);
+    if (!ok) {
+        fprintf(stderr, "smoke-layout: playlists_lru_hover_prefetch_routes failed at %s\n", fail_step);
+    }
+    if (sv[0] >= 0) close(sv[0]);
+    if (sv[1] >= 0) close(sv[1]);
+    mzt_access_destroy(acc);
+    mzt_ipc_destroy(c);
+    mzt_ui_destroy(u);
+    return ok;
+}
+
+static void smoke_u2_rm_dir(const char *dir_path) {
+    DIR *d = opendir(dir_path);
+    if (d != NULL) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+            char child[PATH_MAX];
+            if (snprintf(child, sizeof(child), "%s/%s", dir_path, de->d_name) < (int)sizeof(child)) {
+                struct stat st_buf;
+                if (lstat(child, &st_buf) == 0 && S_ISDIR(st_buf.st_mode)) {
+                    smoke_u2_rm_dir(child);
+                } else {
+                    (void)unlink(child);
+                }
+            }
+        }
+        closedir(d);
+    }
+    (void)rmdir(dir_path);
+}
+
+static bool smoke_u2_connect_peer(mzt_ipc *c, int *out_peer, const char *gen) {
+    int sv[2] = {-1, -1};
+    char wire[8192];
+    char hello_fields[256];
+    char status_fields[256];
+    (void)mzt_ipc_poll(c, 0);
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv) != 0) return false;
+    if (!mzt_ipc_attach_socket(c, sv[0])) {
+        close(sv[0]);
+        close(sv[1]);
+        return false;
+    }
+    int peer = sv[1];
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    snprintf(hello_fields, sizeof(hello_fields),
+             "\"ok\":true,\"protocol_version\":2,\"multiplexed_requests\":true,\"generation\":\"%s\"",
+             gen);
+    snprintf(status_fields, sizeof(status_fields),
+             "\"ok\":true,\"generation\":\"%s\",\"playback\":{\"state\":\"Stopped\"}",
+             gen);
+    uint64_t hello_cid = smoke_command_id(wire, "hello");
+    uint64_t sub_cid = smoke_command_id(wire, "subscribe");
+    uint64_t status_cid = smoke_command_id(wire, "status");
+    uint64_t q_cid = smoke_command_id(wire, "queue");
+    bool ok = smoke_reply(peer, c, hello_cid, hello_fields) &&
+              smoke_reply(peer, c, sub_cid, "\"ok\":true,\"subscribed\":true") &&
+              (!status_cid || smoke_reply(peer, c, status_cid, status_fields)) &&
+              (!q_cid || smoke_reply(peer, c, q_cid,
+                                     "\"ok\":true,\"offset\":0,\"total\":0,\"revision\":1,\"tracks\":[]"));
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    if (!ok) {
+        close(peer);
+        return false;
+    }
+    *out_peer = peer;
+    return true;
+}
+
+static bool smoke_u2_astra_regressions(mzt_renderer *rnd, int width, int height) {
+    bool ok = false;
+    const char *fail_step = "init";
+    int peer = -1;
+    mzt_ui *u = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    mzt_ipc *c = mzt_ipc_create();
+    char wire[16384];
+    umber_frame uf = {0};
+    if (u == NULL || c == NULL) goto cleanup;
+    mzt_ui_attach_renderer(u, rnd);
+    mzt_ui_set_demo_mode(u, true);
+    mzt_ui_apply_preset(u, MZT_PRESET_CLASSIC, false);
+    const mzt_ipc_state *st = mzt_ipc_get_state(c);
+
+    if (!smoke_u2_connect_peer(c, &peer, "gen-store-1")) {
+        fail_step = "connect_store_1";
+        goto cleanup;
+    }
+
+    /* R9 + R10: Early queue snapshots do not overlap loading sidebar skeletons, AND
+     * navigation prefetch coalesces with connect-time playlists-list, playlist-tracks, and files-roots. */
+    mzt_ui_set_view(u, MZT_VIEW_LIBRARY);
+    u->selected_playlist = 0;
+    u->selected_playlist_id = 0;
+    u->selected_playlist_core_id[0] = '\0';
+    u->selected_is_snapshot = false;
+    u->window_focused = true;
+    u->last_wheel_ms = 0.0;
+    u->skel_test_now_ms = 1000.0;
+    if (!mzt_ui_build_frame(u, width, height, st, rnd, &uf)) {
+        fail_step = "r10_initial_frame";
+        goto cleanup;
+    }
+    mzt_ui_sync_live_ipc(u, c, 1000.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t pl_list_cid = smoke_command_id(wire, "playlists-list");
+    uint64_t snap_list_cid = smoke_command_id(wire, "queue-snapshots-list");
+    if (pl_list_cid == 0ULL || snap_list_cid == 0ULL) {
+        fail_step = "r10_connect_pl_list";
+        goto cleanup;
+    }
+    /* Mouse-down on Playlists tab while connect-time playlists-list is in flight sends ZERO duplicates. */
+    gishur_box pl_tab = {0}, files_tab = {0}, hist_tab = {0};
+    if (!mzt_find_box(&u->last_gframe, ID_NAV_TAB_BASE + MZT_VIEW_PLAYLISTS, &pl_tab) ||
+        !mzt_find_box(&u->last_gframe, ID_NAV_TAB_BASE + MZT_VIEW_FILES, &files_tab) ||
+        !mzt_find_box(&u->last_gframe, ID_NAV_TAB_BASE + MZT_VIEW_HISTORY, &hist_tab)) {
+        fail_step = "r10_find_tabs";
+        goto cleanup;
+    }
+    send_mouse_btn_ev(u, c, true, SDL_BUTTON_LEFT, pl_tab.x + 8.0f, pl_tab.y + 8.0f, 1U);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    if (strstr(wire, "playlists-list") != NULL) {
+        fail_step = "r10_no_dup_playlists_list_on_mousedown";
+        goto cleanup;
+    }
+    send_mouse_btn_ev(u, c, false, SDL_BUTTON_LEFT, pl_tab.x + 8.0f, pl_tab.y + 8.0f, 1U);
+    if (u->view != MZT_VIEW_PLAYLISTS) {
+        fail_step = "r10_enter_playlists";
+        goto cleanup;
+    }
+
+    /* R9: Queue snapshot arrives while playlists-list is still loading -> must sit below skeleton band. */
+    if (!smoke_reply(peer, c, snap_list_cid,
+                     "\"ok\":true,\"snapshots\":[{\"key\":\"snap-early\",\"kind\":\"saved\","
+                     "\"name\":\"Early Snapshot\",\"track_count\":3,\"saved_at\":1700000000}]")) {
+        fail_step = "r9_early_snap_reply";
+        goto cleanup;
+    }
+    u->skel_test_now_ms = 2000.0;
+    (void)mzt_ui_build_frame(u, width, height, st, rnd, &uf);
+    u->skel_test_now_ms = 2250.0;
+    if (!mzt_ui_build_frame(u, width, height, st, rnd, &uf) ||
+        !u->pl_sb_loading_skel || u->pl_sb_skel_box.height <= 0.0f) {
+        fail_step = "r9_loading_skel_active";
+        goto cleanup;
+    }
+    float skel_bottom = u->pl_sb_skel_box.y + u->pl_sb_skel_box.height;
+    int checked_snap_rows = 0;
+    for (int slot = 0; slot < u->vis_pl_sb_count; ++slot) {
+        int eidx = u->vis_pl_sb_indices[slot];
+        if (eidx < 0 || eidx >= u->pl_sb_count) continue;
+        if (u->pl_sb_entries[eidx].kind == MZT_PL_SB_SPACER) continue;
+        gishur_box sb_box = {0};
+        if (mzt_find_box(&u->last_gframe, (uint64_t)(ID_PL_SB_ROW_BASE + slot), &sb_box)) {
+            checked_snap_rows++;
+            if (sb_box.y < skel_bottom - 0.5f) {
+                fail_step = "r9_early_snapshot_overlaps_skeletons";
+                goto cleanup;
+            }
+        }
+    }
+    if (checked_snap_rows == 0) {
+        fail_step = "r9_early_snapshot_not_found";
+        goto cleanup;
+    }
+
+    /* Now return to Library, deliver playlists-list, trigger connect-time playlist-tracks warm-up,
+     * and verify mouse-down + release on Playlists tab adopts it with ZERO duplicate playlist-tracks! */
+    mzt_ui_set_view(u, MZT_VIEW_LIBRARY);
+    if (!smoke_reply(peer, c, pl_list_cid,
+                     "\"ok\":true,\"revision\":10,\"offset\":0,\"total_count\":3,\"has_more\":false,"
+                     "\"playlists\":["
+                     "{\"id\":1,\"core_id\":\"pl-a\",\"name\":\"Playlist A\",\"track_count\":2},"
+                     "{\"id\":2,\"core_id\":\"pl-b\",\"name\":\"Playlist B\",\"track_count\":2},"
+                     "{\"id\":3,\"core_id\":\"pl-c\",\"name\":\"Playlist C\",\"track_count\":2}]")) {
+        fail_step = "r10_pl_list_reply";
+        goto cleanup;
+    }
+    mzt_ui_sync_live_ipc(u, c, 2400.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t warm_pla_cid = smoke_command_id(wire, "playlist-tracks");
+    if (warm_pla_cid == 0ULL || strstr(wire, "\"core_id\":\"pl-a\"") == NULL) {
+        fail_step = "r10_connect_warm_pla";
+        goto cleanup;
+    }
+    if (!mzt_ui_build_frame(u, width, height, st, rnd, &uf)) {
+        fail_step = "r10_lib_frame";
+        goto cleanup;
+    }
+    send_mouse_btn_ev(u, c, true, SDL_BUTTON_LEFT, pl_tab.x + 8.0f, pl_tab.y + 8.0f, 1U);
+    if (smoke_peer_drain(peer, c, wire, sizeof(wire)) != 0U) {
+        fail_step = "r10_no_dup_playlist_tracks_on_mousedown";
+        goto cleanup;
+    }
+    send_mouse_btn_ev(u, c, false, SDL_BUTTON_LEFT, pl_tab.x + 8.0f, pl_tab.y + 8.0f, 1U);
+    mzt_ui_sync_live_ipc(u, c, 2450.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    if (strstr(wire, "playlist-tracks") != NULL) {
+        fail_step = "r10_release_adopts_connect_warm_pla";
+        goto cleanup;
+    }
+    if (!smoke_reply(peer, c, warm_pla_cid,
+                     "\"ok\":true,\"revision\":10,\"offset\":0,\"total_count\":2,\"has_more\":false,"
+                     "\"playlist\":{\"id\":1,\"core_id\":\"pl-a\"},"
+                     "\"playlist_basis\":\"1111111111111111111111111111111111111111111111111111111111111111\","
+                     "\"items\":["
+                     "{\"item_id\":101,\"occurrence_id\":\"oa1\",\"ordinal\":0,\"track\":{\"path\":\"/a1.flac\",\"title\":\"Alpha 1\"}},"
+                     "{\"item_id\":102,\"occurrence_id\":\"oa2\",\"ordinal\":1,\"track\":{\"path\":\"/a2.flac\",\"title\":\"Alpha 2\"}}]")) {
+        fail_step = "r10_warm_pla_reply";
+        goto cleanup;
+    }
+    if (strcmp(st->loaded_playlist_core_id, "pl-a") != 0 || st->playlist_track_count != 2U) {
+        fail_step = "r10_warm_pla_committed";
+        goto cleanup;
+    }
+
+    /* R2a + R2b: Late playlist reply (both ordinary fetch AND adopted prefetch) must NEVER
+     * overwrite selected playlist A after fast-path switch back to A. */
+    mzt_ui_select_playlist(u, st, 2, NULL); /* C (uncached) */
+    mzt_playlist_begin_switch(u, c, st, 2500.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t late_plc_cid = smoke_command_id(wire, "playlist-tracks");
+    if (late_plc_cid == 0ULL || strstr(wire, "\"core_id\":\"pl-c\"") == NULL) {
+        fail_step = "r2a_fetch_c";
+        goto cleanup;
+    }
+    /* Switch back to A via loaded-row / LRU fast path before C replies. */
+    mzt_ui_select_playlist(u, st, 0, NULL);
+    mzt_playlist_begin_switch(u, c, st, 2510.0);
+    if (!smoke_reply(peer, c, late_plc_cid,
+                     "\"ok\":true,\"revision\":10,\"offset\":0,\"total_count\":2,\"has_more\":false,"
+                     "\"playlist\":{\"id\":3,\"core_id\":\"pl-c\"},"
+                     "\"playlist_basis\":\"3333333333333333333333333333333333333333333333333333333333333333\","
+                     "\"items\":["
+                     "{\"item_id\":301,\"occurrence_id\":\"oc1\",\"ordinal\":0,\"track\":{\"path\":\"/c1.flac\",\"title\":\"Charlie 1\"}},"
+                     "{\"item_id\":302,\"occurrence_id\":\"oc2\",\"ordinal\":1,\"track\":{\"path\":\"/c2.flac\",\"title\":\"Charlie 2\"}}]")) {
+        fail_step = "r2a_late_c_reply";
+        goto cleanup;
+    }
+    if (strcmp(st->loaded_playlist_core_id, "pl-a") != 0 ||
+        strcmp(st->playlist_tracks[0].track.title, "Alpha 1") != 0) {
+        fail_step = "r2a_late_c_must_not_overwrite_a";
+        goto cleanup;
+    }
+
+    /* R2b: Prefetch B, adopt B on switch, then switch back to A before B replies -> B must not overwrite A. */
+    if (!mzt_ipc_prefetch_playlist_tracks(c, 2, "pl-b")) {
+        fail_step = "r2b_prefetch_b";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t late_plb_cid = smoke_command_id(wire, "playlist-tracks");
+    if (late_plb_cid == 0ULL) {
+        fail_step = "r2b_prefetch_b_cid";
+        goto cleanup;
+    }
+    mzt_ui_select_playlist(u, st, 1, NULL); /* adopts B */
+    mzt_playlist_begin_switch(u, c, st, 2520.0);
+    mzt_ui_select_playlist(u, st, 0, NULL); /* back to A fast path */
+    mzt_playlist_begin_switch(u, c, st, 2530.0);
+    if (!smoke_reply(peer, c, late_plb_cid,
+                     "\"ok\":true,\"revision\":10,\"offset\":0,\"total_count\":2,\"has_more\":false,"
+                     "\"playlist\":{\"id\":2,\"core_id\":\"pl-b\"},"
+                     "\"playlist_basis\":\"2222222222222222222222222222222222222222222222222222222222222222\","
+                     "\"items\":["
+                     "{\"item_id\":201,\"occurrence_id\":\"ob1\",\"ordinal\":0,\"track\":{\"path\":\"/b1.flac\",\"title\":\"Bravo 1\"}},"
+                     "{\"item_id\":202,\"occurrence_id\":\"ob2\",\"ordinal\":1,\"track\":{\"path\":\"/b2.flac\",\"title\":\"Bravo 2\"}}]")) {
+        fail_step = "r2b_late_b_reply";
+        goto cleanup;
+    }
+    if (strcmp(st->loaded_playlist_core_id, "pl-a") != 0 ||
+        strcmp(st->playlist_tracks[0].track.title, "Alpha 1") != 0 ||
+        mzt_ipc_playlist_cache_status(c, 2, "pl-b") != MZT_PL_CACHE_CURRENT) {
+        fail_step = "r2b_adopted_b_demoted_quietly";
+        goto cleanup;
+    }
+
+    /* R3: Stale hit locks Rename + Delete too; refresh WITHOUT playlist_basis keeps edits locked
+     * and keeps LRU entry STALE; valid basis unlocks all edits. */
+    if (!mzt_ipc_ingest_json_line(c, "{\"type\":\"delta\",\"domain\":\"playlists\"}")) {
+        fail_step = "r3_delta";
+        goto cleanup;
+    }
+    mzt_ui_select_playlist(u, st, 1, NULL); /* B stale hit */
+    mzt_playlist_begin_switch(u, c, st, 2600.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r3_nobasis_cid = smoke_command_id(wire, "playlist-tracks");
+    if (r3_nobasis_cid == 0ULL || !st->playlist_tracks_stale) {
+        fail_step = "r3_stale_active";
+        goto cleanup;
+    }
+    if (mzt_menu_action_enabled(u, st, MZT_ACT_PL_RENAME) ||
+        mzt_menu_action_enabled(u, st, MZT_ACT_PL_DELETE)) {
+        fail_step = "r3_rename_delete_disabled_when_stale";
+        goto cleanup;
+    }
+    (void)mzt_ui_execute_menu_action(u, MZT_ACT_PL_RENAME, c, NULL);
+    (void)mzt_ui_execute_menu_action(u, MZT_ACT_PL_DELETE, c, NULL);
+    if (u->active_modal != MZT_MODAL_NONE || u->dlg.active != MZT_DLG_NONE) {
+        fail_step = "r3_rename_delete_blocked_when_stale";
+        goto cleanup;
+    }
+    /* Refresh reply omits playlist_basis -> stale lock MUST remain active! */
+    if (!smoke_reply(peer, c, r3_nobasis_cid,
+                     "\"ok\":true,\"revision\":11,\"offset\":0,\"total_count\":2,\"has_more\":false,"
+                     "\"playlist\":{\"id\":2,\"core_id\":\"pl-b\"},"
+                     "\"items\":["
+                     "{\"item_id\":201,\"occurrence_id\":\"ob1\",\"ordinal\":0,\"track\":{\"path\":\"/b1.flac\",\"title\":\"Bravo 1\"}},"
+                     "{\"item_id\":202,\"occurrence_id\":\"ob2\",\"ordinal\":1,\"track\":{\"path\":\"/b2.flac\",\"title\":\"Bravo 2\"}}]")) {
+        fail_step = "r3_nobasis_reply";
+        goto cleanup;
+    }
+    u->playlist_items_focused = true;
+    mzt_sel_set_single(u, 0);
+    send_key_ev(u, c, SDLK_DELETE, SDL_KMOD_NONE);
+    if (!st->playlist_tracks_stale || mzt_playlist_edits_allowed(u, st) ||
+        mzt_ipc_playlist_cache_status(c, 2, "pl-b") != MZT_PL_CACHE_STALE ||
+        smoke_peer_drain(peer, c, wire, sizeof(wire)) != 0U) {
+        fail_step = "r3_nobasis_keeps_edits_locked";
+        goto cleanup;
+    }
+    /* Refresh reply with 64-char non-hex playlist_basis MUST also keep edits locked! */
+    if (!mzt_ipc_fetch_playlist_tracks(c, 2, "pl-b", 0, 0)) {
+        fail_step = "r3_nonhex_fetch";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r3_nonhex_cid = smoke_command_id(wire, "playlist-tracks");
+    if (r3_nonhex_cid == 0ULL ||
+        !smoke_reply(peer, c, r3_nonhex_cid,
+                     "\"ok\":true,\"revision\":11,\"offset\":0,\"total_count\":2,\"has_more\":false,"
+                     "\"playlist\":{\"id\":2,\"core_id\":\"pl-b\"},"
+                     "\"playlist_basis\":\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\","
+                     "\"items\":["
+                     "{\"item_id\":201,\"occurrence_id\":\"ob1\",\"ordinal\":0,\"track\":{\"path\":\"/b1.flac\",\"title\":\"Bravo 1\"}},"
+                     "{\"item_id\":202,\"occurrence_id\":\"ob2\",\"ordinal\":1,\"track\":{\"path\":\"/b2.flac\",\"title\":\"Bravo 2\"}}]")) {
+        fail_step = "r3_nonhex_reply";
+        goto cleanup;
+    }
+    send_key_ev(u, c, SDLK_DELETE, SDL_KMOD_NONE);
+    if (!st->playlist_tracks_stale || mzt_playlist_edits_allowed(u, st) ||
+        mzt_ipc_playlist_cache_status(c, 2, "pl-b") != MZT_PL_CACHE_STALE ||
+        smoke_peer_drain(peer, c, wire, sizeof(wire)) != 0U) {
+        fail_step = "r3_nonhex_basis_keeps_edits_locked";
+        goto cleanup;
+    }
+    /* Malformed first-page reply with items:null MUST preserve stale rows, keep Rename/Delete
+     * locked, and surface a retryable read failure. */
+    if (!mzt_ipc_fetch_playlist_tracks(c, 2, "pl-b", 0, 0)) {
+        fail_step = "r3_nullitems_fetch";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r3_nullitems_cid = smoke_command_id(wire, "playlist-tracks");
+    if (r3_nullitems_cid == 0ULL ||
+        !smoke_reply(peer, c, r3_nullitems_cid,
+                     "\"ok\":true,\"revision\":11,\"offset\":0,\"total_count\":2,\"has_more\":false,"
+                     "\"playlist\":{\"id\":2,\"core_id\":\"pl-b\"},\"items\":null")) {
+        fail_step = "r3_nullitems_reply";
+        goto cleanup;
+    }
+    if (st->playlist_track_count != 2U || !st->playlist_tracks_stale ||
+        mzt_playlist_edits_allowed(u, st) ||
+        mzt_menu_action_enabled(u, st, MZT_ACT_PL_RENAME) ||
+        mzt_menu_action_enabled(u, st, MZT_ACT_PL_DELETE) ||
+        st->read_failures[MZT_READ_SCOPE_PLAYLIST_TRACKS].failed_request == 0ULL) {
+        fail_step = "r3_nullitems_preserves_lock_and_surfaces_retry";
+        goto cleanup;
+    }
+    /* Valid refresh via Retry WITH playlist_basis unlocks edits cleanly. */
+    if (!mzt_ipc_retry_read(c, MZT_READ_SCOPE_PLAYLIST_TRACKS)) {
+        fail_step = "r3_nullitems_retry_send";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r3_valid_cid = smoke_command_id(wire, "playlist-tracks");
+    if (r3_valid_cid == 0ULL ||
+        !smoke_reply(peer, c, r3_valid_cid,
+                     "\"ok\":true,\"revision\":11,\"offset\":0,\"total_count\":2,\"has_more\":false,"
+                     "\"playlist\":{\"id\":2,\"core_id\":\"pl-b\"},"
+                     "\"playlist_basis\":\"222222222222222222222222222222222222222222222222222222222222222b\","
+                     "\"items\":["
+                     "{\"item_id\":201,\"occurrence_id\":\"ob1\",\"ordinal\":0,\"track\":{\"path\":\"/b1.flac\",\"title\":\"Bravo 1\"}},"
+                     "{\"item_id\":202,\"occurrence_id\":\"ob2\",\"ordinal\":1,\"track\":{\"path\":\"/b2.flac\",\"title\":\"Bravo 2\"}}]")) {
+        fail_step = "r3_valid_reply";
+        goto cleanup;
+    }
+    if (st->playlist_tracks_stale || !mzt_playlist_edits_allowed(u, st) ||
+        !mzt_menu_action_enabled(u, st, MZT_ACT_PL_RENAME) ||
+        !mzt_menu_action_enabled(u, st, MZT_ACT_PL_DELETE)) {
+        fail_step = "r3_valid_basis_unlocks_all";
+        goto cleanup;
+    }
+
+    /* R1: Cross-store reconnect clears visible rows/identity/LRU and forces a fresh fetch. */
+    close(peer);
+    peer = -1;
+    if (!smoke_u2_connect_peer(c, &peer, "gen-store-2")) {
+        fail_step = "r1_reconnect_store_2";
+        goto cleanup;
+    }
+    if (st->playlist_track_count != 0U || st->loaded_playlist_core_id[0] != '\0' ||
+        mzt_playlist_rows_current(u, st) || mzt_playlist_edits_allowed(u, st)) {
+        fail_step = "r1_reconnect_cleared_old_store";
+        goto cleanup;
+    }
+    mzt_ui_set_view(u, MZT_VIEW_PLAYLISTS);
+    u->selected_playlist = 0;
+    mzt_ui_sync_live_ipc(u, c, 3000.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r1_list_cid = smoke_command_id(wire, "playlists-list");
+    if (r1_list_cid == 0ULL ||
+        !smoke_reply(peer, c, r1_list_cid,
+                     "\"ok\":true,\"revision\":10,\"offset\":0,\"total_count\":1,\"has_more\":false,"
+                     "\"playlists\":[{\"id\":1,\"core_id\":\"pl-a\",\"name\":\"Playlist A\",\"track_count\":9}]")) {
+        fail_step = "r1_store2_pl_list";
+        goto cleanup;
+    }
+    mzt_ui_sync_live_ipc(u, c, 3050.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    if (smoke_command_id(wire, "playlist-tracks") == 0ULL ||
+        mzt_playlist_rows_current(u, st) || mzt_playlist_edits_allowed(u, st)) {
+        fail_step = "r1_store2_requires_fresh_tracks_fetch";
+        goto cleanup;
+    }
+
+    /* R4: Different extension must NEVER inherit cached rows from a previous frozen route. */
+    if (!mzt_ipc_ext_catalogue_open(c, "ext.one", "home")) {
+        fail_step = "r4_open_one";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r4_open1 = smoke_command_id(wire, "extension-catalogue-open");
+    if (r4_open1 == 0ULL ||
+        !smoke_reply(peer, c, r4_open1,
+                     "\"ok\":true,\"route_id\":\"rt-1\",\"extension_id\":\"ext.one\",\"destination\":\"home\","
+                     "\"sections\":[{\"title\":\"S1\",\"items\":["
+                     "{\"service\":\"s1\",\"item_type\":\"track\",\"key\":\"k1\",\"kind\":\"track\",\"title\":\"One A\"},"
+                     "{\"service\":\"s1\",\"item_type\":\"track\",\"key\":\"k2\",\"kind\":\"track\",\"title\":\"One B\"}]}]")) {
+        fail_step = "r4_open1_reply";
+        goto cleanup;
+    }
+    if (!mzt_ipc_ext_catalogue_detail(c, "s1", "album", "alb1", NULL)) {
+        fail_step = "r4_detail1";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r4_det1 = smoke_command_id(wire, "extension-catalogue-detail");
+    if (r4_det1 == 0ULL ||
+        !smoke_reply(peer, c, r4_det1,
+                     "\"ok\":true,\"route_id\":\"rt-1\",\"root\":{\"service\":\"s1\",\"item_type\":\"album\",\"key\":\"alb1\",\"kind\":\"album\",\"title\":\"Det One\"},"
+                     "\"sections\":[{\"title\":\"Tracks\",\"items\":["
+                     "{\"service\":\"s1\",\"item_type\":\"track\",\"key\":\"t1\",\"kind\":\"track\",\"title\":\"Track 1\"},"
+                     "{\"service\":\"s1\",\"item_type\":\"track\",\"key\":\"t2\",\"kind\":\"track\",\"title\":\"Track 2\"}]}]")) {
+        fail_step = "r4_det1_reply";
+        goto cleanup;
+    }
+    /* Simulate auth_expired freezing the cached detail view on ext.one. */
+    if (!mzt_ipc_ext_catalogue_browse(c, "home", NULL)) {
+        fail_step = "r4_auth_exp_send";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r4_ae = smoke_command_id(wire, "extension-catalogue-browse");
+    if (r4_ae == 0ULL ||
+        !smoke_reply(peer, c, r4_ae, "\"ok\":false,\"code\":\"auth_expired\",\"error\":\"Sign in again\"")) {
+        fail_step = "r4_auth_exp_reply";
+        goto cleanup;
+    }
+    /* Open a different extension and destination -> cached items from ext.one must clear immediately! */
+    if (!mzt_ipc_ext_catalogue_open(c, "ext.two", "charts")) {
+        fail_step = "r4_open_two";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    if (strcmp(st->ext_active_id, "ext.two") != 0 ||
+        strcmp(st->ext_destination, "charts") != 0 ||
+        st->ext_cached || st->ext_item_count != 0U || st->ext_has_detail_root) {
+        fail_step = "r4_different_ext_cleared_cached_rows";
+        goto cleanup;
+    }
+
+    /* R6: Retry recovers a rejected FIRST adopted read for Playlist, Files, and History on a fresh connection. */
+    close(peer);
+    peer = -1;
+    if (!smoke_u2_connect_peer(c, &peer, "gen-store-3")) {
+        fail_step = "r6_connect_fresh";
+        goto cleanup;
+    }
+    /* 6a: Playlist first adopted failure -> retry succeeds. */
+    if (!mzt_ipc_prefetch_playlist_tracks(c, 5, "pl-r6")) {
+        fail_step = "r6_pl_pf";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r6_pl_cid = smoke_command_id(wire, "playlist-tracks");
+    if (r6_pl_cid == 0ULL || !mzt_ipc_playlist_adopt_prefetch(c, 5, "pl-r6") ||
+        !smoke_reply(peer, c, r6_pl_cid, "\"ok\":false,\"error\":\"pl fail\"")) {
+        fail_step = "r6_pl_reject";
+        goto cleanup;
+    }
+    if (!mzt_ipc_retry_read(c, MZT_READ_SCOPE_PLAYLIST_TRACKS)) {
+        fail_step = "r6_pl_retry_call";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    if (smoke_command_id(wire, "playlist-tracks") == 0ULL || strstr(wire, "\"core_id\":\"pl-r6\"") == NULL) {
+        fail_step = "r6_pl_retry_wire";
+        goto cleanup;
+    }
+    /* 6b: Files first adopted failure -> retry succeeds. */
+    if (!mzt_ipc_prefetch_files(c, "library", "", 500, false, 4000.0)) {
+        fail_step = "r6_files_pf";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r6_f_cid = smoke_command_id(wire, "files-list");
+    if (r6_f_cid == 0ULL ||
+        mzt_ipc_adopt_files_prefetch(c, false, "", false, 4010.0) != MZT_PREFETCH_ADOPT_INFLIGHT ||
+        !smoke_reply(peer, c, r6_f_cid, "\"ok\":false,\"error\":\"files fail\"")) {
+        fail_step = "r6_files_reject";
+        goto cleanup;
+    }
+    if (!mzt_ipc_retry_read(c, MZT_READ_SCOPE_FILES)) {
+        fail_step = "r6_files_retry_call";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r6_f_retry_cid = smoke_command_id(wire, "files-list");
+    if (r6_f_retry_cid == 0ULL) {
+        fail_step = "r6_files_retry_wire";
+        goto cleanup;
+    }
+    /* 6c: History first adopted failure -> retry succeeds. */
+    if (!mzt_ipc_prefetch_history(c, 200, NULL, 0U, 4100.0)) {
+        fail_step = "r6_hist_pf";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r6_h_cid = smoke_command_id(wire, "history-list");
+    if (r6_h_cid == 0ULL ||
+        mzt_ipc_adopt_history_prefetch(c, NULL, 0U, 4110.0) != MZT_PREFETCH_ADOPT_INFLIGHT ||
+        !smoke_reply(peer, c, r6_h_cid, "\"ok\":false,\"error\":\"hist fail\"")) {
+        fail_step = "r6_hist_reject";
+        goto cleanup;
+    }
+    if (!mzt_ipc_retry_read(c, MZT_READ_SCOPE_HISTORY)) {
+        fail_step = "r6_hist_retry_call";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r6_h_retry_cid = smoke_command_id(wire, "history-list");
+    if (r6_h_retry_cid == 0ULL) {
+        fail_step = "r6_hist_retry_wire";
+        goto cleanup;
+    }
+    (void)smoke_reply(peer, c, r6_h_retry_cid, "\"ok\":true,\"total_listens\":0,\"has_more\":false,\"rows\":[]");
+    (void)smoke_reply(peer, c, r6_f_retry_cid,
+                      "\"ok\":true,\"mode\":\"library\",\"directory\":\"\",\"parent_directory\":\"\","
+                      "\"offset\":0,\"total_count\":1,\"has_more\":false,\"page_entries\":true,\"listing_key\":\"k0\","
+                      "\"directories\":[],\"tracks\":[{\"path\":\"/music/f1.flac\",\"title\":\"F1\"}]");
+
+    /* R5: Adopted History reply must NOT overwrite a newer destination-filtered query (success or failure). */
+    mzt_ui_set_view(u, MZT_VIEW_LIBRARY);
+    u->live_history_surface = 0;
+    u->history_view.destination_count = 0;
+    if (!mzt_ipc_prefetch_history(c, 200, NULL, 0U, 5000.0)) {
+        fail_step = "r5_pf_send";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r5_old_cid = smoke_command_id(wire, "history-list");
+    if (r5_old_cid == 0ULL) {
+        fail_step = "r5_old_cid";
+        goto cleanup;
+    }
+    mzt_ui_set_view(u, MZT_VIEW_HISTORY);
+    mzt_ui_sync_history(u, c, 5010.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    /* Toggle destination filter -> sends newer filtered query. */
+    mzt_hist_dest_toggle(u, "dest-alpha");
+    mzt_ui_sync_history(u, c, 5020.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r5_new_cid = smoke_command_id(wire, "history-list");
+    if (r5_new_cid == 0ULL || strstr(wire, "dest-alpha") == NULL) {
+        fail_step = "r5_new_filtered_cid";
+        goto cleanup;
+    }
+    /* Deliver newer filtered reply FIRST (row 202), then older adopted prefetch SECOND (row 101). */
+    if (!smoke_reply(peer, c, r5_new_cid,
+                     "\"ok\":true,\"total_listens\":1,\"has_more\":false,"
+                     "\"rows\":[{\"id\":202,\"track\":{\"path\":\"/h202.flac\",\"title\":\"Filtered 202\"}}]") ||
+        !smoke_reply(peer, c, r5_old_cid,
+                     "\"ok\":true,\"total_listens\":1,\"has_more\":false,"
+                     "\"rows\":[{\"id\":101,\"track\":{\"path\":\"/h101.flac\",\"title\":\"Unfiltered 101\"}}]")) {
+        fail_step = "r5_replies";
+        goto cleanup;
+    }
+    if (st->history_count != 1U || st->history_rows[0].id != 202 ||
+        strcmp(st->history_rows[0].track.title, "Filtered 202") != 0) {
+        fail_step = "r5_late_adopted_must_not_overwrite_filtered";
+        goto cleanup;
+    }
+    /* Also verify late FAILURE of superseded adopted prefetch does not clobber ready state. */
+    mzt_ui_set_view(u, MZT_VIEW_LIBRARY);
+    u->live_history_surface = 0;
+    u->history_view.destination_count = 0;
+    if (!mzt_ipc_prefetch_history(c, 200, NULL, 0U, 5100.0)) {
+        fail_step = "r5_fail_pf_send";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r5_old_fail_cid = smoke_command_id(wire, "history-list");
+    mzt_ui_set_view(u, MZT_VIEW_HISTORY);
+    mzt_ui_sync_history(u, c, 5110.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    mzt_hist_dest_toggle(u, "dest-beta");
+    mzt_ui_sync_history(u, c, 5120.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r5_new2_cid = smoke_command_id(wire, "history-list");
+    if (!smoke_reply(peer, c, r5_new2_cid,
+                     "\"ok\":true,\"total_listens\":1,\"has_more\":false,"
+                     "\"rows\":[{\"id\":303,\"track\":{\"path\":\"/h303.flac\",\"title\":\"Filtered 303\"}}]") ||
+        !smoke_reply(peer, c, r5_old_fail_cid, "\"ok\":false,\"error\":\"late fail\"")) {
+        fail_step = "r5_fail_replies";
+        goto cleanup;
+    }
+    if (st->history_read != MZT_READ_READY || st->history_rows[0].id != 303) {
+        fail_step = "r5_late_adopted_fail_ignored";
+        goto cleanup;
+    }
+
+    /* R7 + R10 (files-roots): Mouse-down on Files sends files-roots once; entering before reply sends
+     * zero duplicate files-roots; returning to Files adopts fresh f2.flac for same directory! */
+    close(peer);
+    peer = -1;
+    if (!smoke_u2_connect_peer(c, &peer, "gen-store-4")) {
+        fail_step = "r7_connect_fresh";
+        goto cleanup;
+    }
+    mzt_ui_set_view(u, MZT_VIEW_LIBRARY);
+    u->files_freeroam = false;
+    u->files_current_path[0] = '\0';
+    u->live_files_roots_requested = false;
+    u->live_files_list_requested = false;
+    u->live_files_active = false;
+    u->prefetch = (mzt_prefetch_state){0};
+    u->last_wheel_ms = 0.0;
+    if (!mzt_ui_build_frame(u, width, height, st, rnd, &uf) ||
+        !mzt_find_box(&u->last_gframe, ID_NAV_TAB_BASE + MZT_VIEW_FILES, &files_tab) ||
+        !mzt_find_box(&u->last_gframe, ID_NAV_TAB_BASE + MZT_VIEW_HISTORY, &hist_tab)) {
+        fail_step = "r7_find_tabs";
+        goto cleanup;
+    }
+    /* R8: Active wheel scroll suppresses mouse-down head-start prefetch too! */
+    u->last_wheel_ms = mzt_now_ms();
+    send_mouse_btn_ev(u, c, true, SDL_BUTTON_LEFT, hist_tab.x + 8.0f, hist_tab.y + 8.0f, 1U);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    if (strstr(wire, "history-list") != NULL) {
+        fail_step = "r8_mousedown_respects_wheel_suppression";
+        goto cleanup;
+    }
+    send_mouse_btn_ev(u, c, false, SDL_BUTTON_LEFT, 1.0f, 1.0f, 1U);
+    u->last_wheel_ms = 0.0;
+
+    /* R10: Mouse-down on Files sends files-roots + files-list once; release enters Files with ZERO duplicates. */
+    send_mouse_btn_ev(u, c, true, SDL_BUTTON_LEFT, files_tab.x + 8.0f, files_tab.y + 8.0f, 1U);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r10_roots_cid = smoke_command_id(wire, "files-roots");
+    uint64_t r10_f1_cid = smoke_command_id(wire, "files-list");
+    if (r10_roots_cid == 0ULL || r10_f1_cid == 0ULL) {
+        fail_step = "r10_files_mousedown_send";
+        goto cleanup;
+    }
+    send_mouse_btn_ev(u, c, false, SDL_BUTTON_LEFT, files_tab.x + 8.0f, files_tab.y + 8.0f, 1U);
+    mzt_ui_sync_live_ipc(u, c, 6000.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    if (strstr(wire, "files-roots") != NULL || strstr(wire, "files-list") != NULL) {
+        fail_step = "r10_files_enter_no_dup_roots_or_list";
+        goto cleanup;
+    }
+    if (!smoke_reply(peer, c, r10_roots_cid, "\"ok\":true,\"home_dir\":\"/home/u\",\"library_roots\":[{\"path\":\"/music\"}]") ||
+        !smoke_reply(peer, c, r10_f1_cid,
+                     "\"ok\":true,\"mode\":\"library\",\"directory\":\"\",\"parent_directory\":\"\","
+                     "\"offset\":0,\"total_count\":1,\"has_more\":false,\"page_entries\":true,\"listing_key\":\"kf1\","
+                     "\"directories\":[],\"tracks\":[{\"path\":\"/music/f1.flac\",\"title\":\"File 1\"}]")) {
+        fail_step = "r7_f1_reply";
+        goto cleanup;
+    }
+    if (st->files_entry_count != 1U || strcmp(st->files_entries[0].full_path, "/music/f1.flac") != 0) {
+        fail_step = "r7_f1_adopted";
+        goto cleanup;
+    }
+    /* Leave Files -> prefetch f2.flac for same directory -> return to Files -> f2.flac adopted! */
+    mzt_ui_set_view(u, MZT_VIEW_LIBRARY);
+    mzt_ui_sync_live_ipc(u, c, 6100.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    if (!mzt_ipc_prefetch_files(c, "library", "", 500, false, 6200.0)) {
+        fail_step = "r7_pf_f2_send";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r7_f2_cid = smoke_command_id(wire, "files-list");
+    if (r7_f2_cid == 0ULL ||
+        !smoke_reply(peer, c, r7_f2_cid,
+                     "\"ok\":true,\"mode\":\"library\",\"directory\":\"\",\"parent_directory\":\"\","
+                     "\"offset\":0,\"total_count\":1,\"has_more\":false,\"page_entries\":true,\"listing_key\":\"kf2\","
+                     "\"directories\":[],\"tracks\":[{\"path\":\"/music/f2.flac\",\"title\":\"File 2\"}]")) {
+        fail_step = "r7_pf_f2_reply";
+        goto cleanup;
+    }
+    mzt_ui_set_view(u, MZT_VIEW_FILES);
+    mzt_ui_sync_live_ipc(u, c, 6250.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    if (strstr(wire, "files-list") != NULL ||
+        st->files_entry_count != 1U || strcmp(st->files_entries[0].full_path, "/music/f2.flac") != 0) {
+        fail_step = "r7_return_adopts_fresh_f2";
+        goto cleanup;
+    }
+
+    /* R11: Hovering sidebar row B while connect-time A is adopted queues B instead of cancelling A. */
+    close(peer);
+    peer = -1;
+    if (!smoke_u2_connect_peer(c, &peer, "gen-store-5")) {
+        fail_step = "r11_connect";
+        goto cleanup;
+    }
+    mzt_ui_set_view(u, MZT_VIEW_LIBRARY);
+    u->selected_playlist = 0;
+    u->selected_playlist_id = 0;
+    u->selected_playlist_core_id[0] = '\0';
+    u->selected_is_snapshot = false;
+    u->live_playlists_requested = false;
+    u->pl_connect_prefetch_conn = 0ULL;
+    u->prefetch = (mzt_prefetch_state){0};
+    mzt_ui_sync_live_ipc(u, c, 7000.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r11_list_cid = smoke_command_id(wire, "playlists-list");
+    uint64_t r11_snap_cid = smoke_command_id(wire, "queue-snapshots-list");
+    if (r11_list_cid == 0ULL ||
+        !smoke_reply(peer, c, r11_list_cid,
+                     "\"ok\":true,\"revision\":10,\"offset\":0,\"total_count\":3,\"has_more\":false,"
+                     "\"playlists\":["
+                     "{\"id\":1,\"core_id\":\"pl-a\",\"name\":\"Playlist A\",\"track_count\":2},"
+                     "{\"id\":2,\"core_id\":\"pl-b\",\"name\":\"Playlist B\",\"track_count\":2},"
+                     "{\"id\":3,\"core_id\":\"pl-c\",\"name\":\"Playlist C\",\"track_count\":2}]") ||
+        (r11_snap_cid != 0ULL && !smoke_reply(peer, c, r11_snap_cid, "\"ok\":true,\"snapshots\":[]"))) {
+        fail_step = "r11_list_reply";
+        goto cleanup;
+    }
+    /* Connect-time warm-up of A starts while still in Library. */
+    mzt_ui_sync_live_ipc(u, c, 7050.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r11_warm_a_cid = smoke_command_id(wire, "playlist-tracks");
+    if (r11_warm_a_cid == 0ULL || strstr(wire, "\"core_id\":\"pl-a\"") == NULL) {
+        fail_step = "r11_warm_a_sent";
+        goto cleanup;
+    }
+    /* Enter Playlists -> adopts A; hover B and expire 120 ms debounce -> B must queue, NOT overwrite A! */
+    mzt_ui_set_view(u, MZT_VIEW_PLAYLISTS);
+    mzt_ui_sync_live_ipc(u, c, 7100.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    if (!mzt_ipc_playlist_prefetch_adopted(c) ||
+        mzt_ipc_prefetch_playlist_tracks(c, 2, "pl-b")) {
+        fail_step = "r11_ipc_refuses_overwrite_adopted";
+        goto cleanup;
+    }
+    u->skel_test_now_ms = 7110.0;
+    gishur_box r11_sb1 = {0};
+    if (!mzt_ui_build_frame(u, width, height, st, rnd, &uf) ||
+        !mzt_find_box(&u->last_gframe, ID_PL_SB_ROW_BASE + 1U, &r11_sb1)) {
+        fail_step = "r11_find_sb1";
+        goto cleanup;
+    }
+    u->window_focused = true;
+    u->last_wheel_ms = 0.0;
+    send_mouse_move_ev(u, c, r11_sb1.x + 8.0f, r11_sb1.y + 8.0f, 0U);
+    u->prefetch.deadline_ns = 1ULL;
+    mzt_ui_sync_live_ipc(u, c, 7250.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    if (strstr(wire, "playlist-tracks") != NULL ||
+        u->prefetch.queued_kind != MZT_PREFETCH_SIDEBAR_PLAYLIST ||
+        strcmp(u->prefetch.queued_core_id, "pl-b") != 0) {
+        fail_step = "r11_hover_b_queued_behind_adopted_a";
+        goto cleanup;
+    }
+    /* A's original reply arrives -> commits cleanly and B then dispatches on next sync! */
+    if (!smoke_reply(peer, c, r11_warm_a_cid,
+                     "\"ok\":true,\"revision\":10,\"offset\":0,\"total_count\":2,\"has_more\":false,"
+                     "\"playlist\":{\"id\":1,\"core_id\":\"pl-a\"},"
+                     "\"playlist_basis\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+                     "\"items\":["
+                     "{\"item_id\":101,\"occurrence_id\":\"oa1\",\"ordinal\":0,\"track\":{\"path\":\"/a1.flac\",\"title\":\"Alpha 1\"}},"
+                     "{\"item_id\":102,\"occurrence_id\":\"oa2\",\"ordinal\":1,\"track\":{\"path\":\"/a2.flac\",\"title\":\"Alpha 2\"}}]")) {
+        fail_step = "r11_a_reply";
+        goto cleanup;
+    }
+    if (strcmp(st->loaded_playlist_core_id, "pl-a") != 0 || st->playlist_track_count != 2U ||
+        st->playlist_tracks_stale) {
+        fail_step = "r11_a_committed";
+        goto cleanup;
+    }
+    mzt_ui_sync_live_ipc(u, c, 7300.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r11_b_after_cid = smoke_command_id(wire, "playlist-tracks");
+    if (r11_b_after_cid == 0ULL || strstr(wire, "\"core_id\":\"pl-b\"") == NULL) {
+        fail_step = "r11_b_dispatched_after_a_settled";
+        goto cleanup;
+    }
+    (void)smoke_reply(peer, c, r11_b_after_cid, "\"ok\":false,\"error\":\"done\"");
+
+    /* R12 (Item 3 Trigger 1 + Trigger 2): Playlists delta locks visible loaded A immediately, AND
+     * delayed rev-10 reply arriving after rev-11/count-9 list update stays stale and triggers recovery. */
+    if (!mzt_ipc_ingest_json_line(c, "{\"type\":\"delta\",\"domain\":\"playlists\"}")) {
+        fail_step = "r12_t1_delta";
+        goto cleanup;
+    }
+    mzt_ui_sync_live_ipc(u, c, 7400.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r12_list1_cid = smoke_command_id(wire, "playlists-list");
+    u->playlist_items_focused = true;
+    mzt_sel_set_single(u, 0);
+    send_key_ev(u, c, SDLK_DELETE, SDL_KMOD_NONE);
+    if (!st->playlist_tracks_stale || mzt_playlist_edits_allowed(u, st) ||
+        smoke_peer_drain(peer, c, wire, sizeof(wire)) != 0U) {
+        fail_step = "r12_t1_delta_locks_loaded_a";
+        goto cleanup;
+    }
+    if (r12_list1_cid != 0ULL) {
+        (void)smoke_reply(peer, c, r12_list1_cid,
+                          "\"ok\":true,\"revision\":10,\"offset\":0,\"total_count\":3,\"has_more\":false,"
+                          "\"playlists\":["
+                          "{\"id\":1,\"core_id\":\"pl-a\",\"name\":\"Playlist A\",\"track_count\":2},"
+                          "{\"id\":2,\"core_id\":\"pl-b\",\"name\":\"Playlist B\",\"track_count\":2},"
+                          "{\"id\":3,\"core_id\":\"pl-c\",\"name\":\"Playlist C\",\"track_count\":2}]");
+    }
+    /* Trigger 2: start rev-10 prefetch for A, adopt it, then push delta + rev-11 count-9 list,
+     * then deliver the delayed rev-10 (2 items + valid basis) reply -> must remain stale and re-fetch! */
+    if (!mzt_ipc_prefetch_playlist_tracks(c, 1, "pl-a")) {
+        fail_step = "r12_t2_pf_a";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r12_old_a_cid = smoke_command_id(wire, "playlist-tracks");
+    if (r12_old_a_cid == 0ULL || !mzt_ipc_playlist_adopt_prefetch(c, 1, "pl-a")) {
+        fail_step = "r12_t2_adopt_a";
+        goto cleanup;
+    }
+    if (!mzt_ipc_ingest_json_line(c, "{\"type\":\"delta\",\"domain\":\"playlists\"}")) {
+        fail_step = "r12_t2_delta";
+        goto cleanup;
+    }
+    mzt_ui_sync_live_ipc(u, c, 7500.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r12_list11_cid = smoke_command_id(wire, "playlists-list");
+    if (r12_list11_cid == 0ULL ||
+        !smoke_reply(peer, c, r12_list11_cid,
+                     "\"ok\":true,\"revision\":11,\"offset\":0,\"total_count\":3,\"has_more\":false,"
+                     "\"playlists\":["
+                     "{\"id\":1,\"core_id\":\"pl-a\",\"name\":\"Playlist A\",\"track_count\":9},"
+                     "{\"id\":2,\"core_id\":\"pl-b\",\"name\":\"Playlist B\",\"track_count\":2},"
+                     "{\"id\":3,\"core_id\":\"pl-c\",\"name\":\"Playlist C\",\"track_count\":2}]")) {
+        fail_step = "r12_t2_list11_reply";
+        goto cleanup;
+    }
+    if (!smoke_reply(peer, c, r12_old_a_cid,
+                     "\"ok\":true,\"revision\":10,\"offset\":0,\"total_count\":2,\"has_more\":false,"
+                     "\"playlist\":{\"id\":1,\"core_id\":\"pl-a\"},"
+                     "\"playlist_basis\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+                     "\"items\":["
+                     "{\"item_id\":101,\"occurrence_id\":\"oa1\",\"ordinal\":0,\"track\":{\"path\":\"/a1.flac\",\"title\":\"Old Alpha 1\"}},"
+                     "{\"item_id\":102,\"occurrence_id\":\"oa2\",\"ordinal\":1,\"track\":{\"path\":\"/a2.flac\",\"title\":\"Old Alpha 2\"}}]")) {
+        fail_step = "r12_t2_old_a_reply";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r12_recov_cid = smoke_command_id(wire, "playlist-tracks");
+    if (!st->playlist_tracks_stale || mzt_playlist_edits_allowed(u, st) ||
+        mzt_ipc_playlist_cache_status(c, 1, "pl-a") != MZT_PL_CACHE_STALE ||
+        r12_recov_cid == 0ULL) {
+        fail_step = "r12_t2_obsolete_reply_stays_stale_and_recovers";
+        goto cleanup;
+    }
+    /* Refresh A with matching revision 11 & 2 tracks (after list update) -> clean for R16. */
+    (void)smoke_reply(peer, c, r12_recov_cid,
+                      "\"ok\":true,\"revision\":11,\"offset\":0,\"total_count\":9,\"has_more\":false,"
+                      "\"playlist\":{\"id\":1,\"core_id\":\"pl-a\"},"
+                      "\"playlist_basis\":\"111111111111111111111111111111111111111111111111111111111111111b\","
+                      "\"items\":["
+                      "{\"item_id\":1,\"occurrence_id\":\"o1\",\"ordinal\":0,\"track\":{\"path\":\"/1.flac\",\"title\":\"T1\"}},"
+                      "{\"item_id\":2,\"occurrence_id\":\"o2\",\"ordinal\":1,\"track\":{\"path\":\"/2.flac\",\"title\":\"T2\"}},"
+                      "{\"item_id\":3,\"occurrence_id\":\"o3\",\"ordinal\":2,\"track\":{\"path\":\"/3.flac\",\"title\":\"T3\"}},"
+                      "{\"item_id\":4,\"occurrence_id\":\"o4\",\"ordinal\":3,\"track\":{\"path\":\"/4.flac\",\"title\":\"T4\"}},"
+                      "{\"item_id\":5,\"occurrence_id\":\"o5\",\"ordinal\":4,\"track\":{\"path\":\"/5.flac\",\"title\":\"T5\"}},"
+                      "{\"item_id\":6,\"occurrence_id\":\"o6\",\"ordinal\":5,\"track\":{\"path\":\"/6.flac\",\"title\":\"T6\"}},"
+                      "{\"item_id\":7,\"occurrence_id\":\"o7\",\"ordinal\":6,\"track\":{\"path\":\"/7.flac\",\"title\":\"T7\"}},"
+                      "{\"item_id\":8,\"occurrence_id\":\"o8\",\"ordinal\":7,\"track\":{\"path\":\"/8.flac\",\"title\":\"T8\"}},"
+                      "{\"item_id\":9,\"occurrence_id\":\"o9\",\"ordinal\":8,\"track\":{\"path\":\"/9.flac\",\"title\":\"T9\"}}]");
+
+    /* R12 Trigger 3 (reversed order): pre-delta A reply arriving AFTER playlists delta but BEFORE
+     * the refreshed playlists-list reply MUST keep edits locked (Delete emits nothing) and trigger
+     * bounded recovery; delivering the rev-12 list afterward stays locked until recovery replies. */
+    if (!mzt_ipc_prefetch_playlist_tracks(c, 1, "pl-a")) {
+        fail_step = "r12_t3_pf_a";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r12_rev_old_cid = smoke_command_id(wire, "playlist-tracks");
+    if (r12_rev_old_cid == 0ULL || !mzt_ipc_playlist_adopt_prefetch(c, 1, "pl-a")) {
+        fail_step = "r12_t3_adopt_a";
+        goto cleanup;
+    }
+    if (!mzt_ipc_ingest_json_line(c, "{\"type\":\"delta\",\"domain\":\"playlists\"}")) {
+        fail_step = "r12_t3_delta";
+        goto cleanup;
+    }
+    mzt_ui_sync_live_ipc(u, c, 7540.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r12_rev_list_cid = smoke_command_id(wire, "playlists-list");
+    if (r12_rev_list_cid == 0ULL ||
+        !smoke_reply(peer, c, r12_rev_old_cid,
+                     "\"ok\":true,\"revision\":11,\"offset\":0,\"total_count\":9,\"has_more\":false,"
+                     "\"playlist\":{\"id\":1,\"core_id\":\"pl-a\"},"
+                     "\"playlist_basis\":\"111111111111111111111111111111111111111111111111111111111111111c\","
+                     "\"items\":["
+                     "{\"item_id\":1,\"occurrence_id\":\"o1\",\"ordinal\":0,\"track\":{\"path\":\"/1.flac\",\"title\":\"T1\"}},"
+                     "{\"item_id\":2,\"occurrence_id\":\"o2\",\"ordinal\":1,\"track\":{\"path\":\"/2.flac\",\"title\":\"T2\"}},"
+                     "{\"item_id\":3,\"occurrence_id\":\"o3\",\"ordinal\":2,\"track\":{\"path\":\"/3.flac\",\"title\":\"T3\"}},"
+                     "{\"item_id\":4,\"occurrence_id\":\"o4\",\"ordinal\":3,\"track\":{\"path\":\"/4.flac\",\"title\":\"T4\"}},"
+                     "{\"item_id\":5,\"occurrence_id\":\"o5\",\"ordinal\":4,\"track\":{\"path\":\"/5.flac\",\"title\":\"T5\"}},"
+                     "{\"item_id\":6,\"occurrence_id\":\"o6\",\"ordinal\":5,\"track\":{\"path\":\"/6.flac\",\"title\":\"T6\"}},"
+                     "{\"item_id\":7,\"occurrence_id\":\"o7\",\"ordinal\":6,\"track\":{\"path\":\"/7.flac\",\"title\":\"T7\"}},"
+                     "{\"item_id\":8,\"occurrence_id\":\"o8\",\"ordinal\":7,\"track\":{\"path\":\"/8.flac\",\"title\":\"T8\"}},"
+                     "{\"item_id\":9,\"occurrence_id\":\"o9\",\"ordinal\":8,\"track\":{\"path\":\"/9.flac\",\"title\":\"T9\"}}]")) {
+        fail_step = "r12_t3_old_reply";
+        goto cleanup;
+    }
+    mzt_ui_sync_live_ipc(u, c, 7550.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r12_rev_recov_cid = smoke_command_id(wire, "playlist-tracks");
+    u->playlist_items_focused = true;
+    mzt_sel_set_single(u, 0);
+    send_key_ev(u, c, SDLK_DELETE, SDL_KMOD_NONE);
+    if (!st->playlist_tracks_stale || mzt_playlist_edits_allowed(u, st) ||
+        r12_rev_recov_cid == 0ULL ||
+        smoke_peer_drain(peer, c, wire, sizeof(wire)) != 0U) {
+        fail_step = "r12_t3_pre_list_reply_stays_locked_and_recovers";
+        goto cleanup;
+    }
+    if (!smoke_reply(peer, c, r12_rev_list_cid,
+                     "\"ok\":true,\"revision\":12,\"offset\":0,\"total_count\":3,\"has_more\":false,"
+                     "\"playlists\":["
+                     "{\"id\":1,\"core_id\":\"pl-a\",\"name\":\"Playlist A\",\"track_count\":2},"
+                     "{\"id\":2,\"core_id\":\"pl-b\",\"name\":\"Playlist B\",\"track_count\":2},"
+                     "{\"id\":3,\"core_id\":\"pl-c\",\"name\":\"Playlist C\",\"track_count\":2}]")) {
+        fail_step = "r12_t3_list12_reply";
+        goto cleanup;
+    }
+    mzt_ui_sync_live_ipc(u, c, 7560.0);
+    if (!st->playlist_tracks_stale || mzt_playlist_edits_allowed(u, st)) {
+        fail_step = "r12_t3_still_locked_before_rev12_tracks";
+        goto cleanup;
+    }
+    if (!smoke_reply(peer, c, r12_rev_recov_cid,
+                     "\"ok\":true,\"revision\":12,\"offset\":0,\"total_count\":2,\"has_more\":false,"
+                     "\"playlist\":{\"id\":1,\"core_id\":\"pl-a\"},"
+                     "\"playlist_basis\":\"111111111111111111111111111111111111111111111111111111111111111d\","
+                     "\"items\":["
+                     "{\"item_id\":101,\"occurrence_id\":\"oa1\",\"ordinal\":0,\"track\":{\"path\":\"/a1.flac\",\"title\":\"Fresh A1\"}},"
+                     "{\"item_id\":102,\"occurrence_id\":\"oa2\",\"ordinal\":1,\"track\":{\"path\":\"/a2.flac\",\"title\":\"Fresh A2\"}}]")) {
+        fail_step = "r12_t3_recov12_reply";
+        goto cleanup;
+    }
+    if (st->playlist_tracks_stale || !mzt_playlist_edits_allowed(u, st)) {
+        fail_step = "r12_t3_recov12_unlocks";
+        goto cleanup;
+    }
+
+    /* R12 Trigger 4 (two consecutive deltas): delayed list reply from delta 1 arriving AFTER
+     * delta 2 MUST carry delta 1's push epoch, NOT authorize stale tracks for Delete. */
+    if (!mzt_ipc_prefetch_playlist_tracks(c, 1, "pl-a")) {
+        fail_step = "r12_t4_pf_a";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r12_t4_old_a = smoke_command_id(wire, "playlist-tracks");
+    if (r12_t4_old_a == 0ULL || !mzt_ipc_playlist_adopt_prefetch(c, 1, "pl-a") ||
+        !mzt_ipc_ingest_json_line(c, "{\"type\":\"delta\",\"domain\":\"playlists\"}")) {
+        fail_step = "r12_t4_delta1";
+        goto cleanup;
+    }
+    mzt_ui_sync_live_ipc(u, c, 7570.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r12_t4_list1 = smoke_command_id(wire, "playlists-list");
+    if (r12_t4_list1 == 0ULL ||
+        !mzt_ipc_ingest_json_line(c, "{\"type\":\"delta\",\"domain\":\"playlists\"}") ||
+        !smoke_reply(peer, c, r12_t4_list1,
+                     "\"ok\":true,\"revision\":12,\"offset\":0,\"total_count\":3,\"has_more\":false,"
+                     "\"playlists\":["
+                     "{\"id\":1,\"core_id\":\"pl-a\",\"name\":\"Playlist A\",\"track_count\":2},"
+                     "{\"id\":2,\"core_id\":\"pl-b\",\"name\":\"Playlist B\",\"track_count\":2},"
+                     "{\"id\":3,\"core_id\":\"pl-c\",\"name\":\"Playlist C\",\"track_count\":2}]") ||
+        !smoke_reply(peer, c, r12_t4_old_a,
+                     "\"ok\":true,\"revision\":12,\"offset\":0,\"total_count\":2,\"has_more\":false,"
+                     "\"playlist\":{\"id\":1,\"core_id\":\"pl-a\"},"
+                     "\"playlist_basis\":\"111111111111111111111111111111111111111111111111111111111111111e\","
+                     "\"items\":["
+                     "{\"item_id\":101,\"occurrence_id\":\"oa1\",\"ordinal\":0,\"track\":{\"path\":\"/a1.flac\",\"title\":\"Stale A1\"}},"
+                     "{\"item_id\":102,\"occurrence_id\":\"oa2\",\"ordinal\":1,\"track\":{\"path\":\"/a2.flac\",\"title\":\"Stale A2\"}}]")) {
+        fail_step = "r12_t4_delta2_and_replies";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r12_t4_recov = smoke_command_id(wire, "playlist-tracks");
+    u->playlist_items_focused = true;
+    mzt_sel_set_single(u, 0);
+    send_key_ev(u, c, SDLK_DELETE, SDL_KMOD_NONE);
+    if (!st->playlist_tracks_stale || mzt_playlist_edits_allowed(u, st) ||
+        st->playlist_list_push == st->playlists_push_rev ||
+        r12_t4_recov == 0ULL ||
+        smoke_peer_drain(peer, c, wire, sizeof(wire)) != 0U) {
+        fail_step = "r12_t4_two_deltas_keep_delete_locked";
+        goto cleanup;
+    }
+    /* Sync and settle delta 2 cleanly before R16. */
+    mzt_ui_sync_live_ipc(u, c, 7580.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r12_t4_list2 = smoke_command_id(wire, "playlists-list");
+    if (r12_t4_list2 == 0ULL ||
+        !smoke_reply(peer, c, r12_t4_list2,
+                     "\"ok\":true,\"revision\":13,\"offset\":0,\"total_count\":3,\"has_more\":false,"
+                     "\"playlists\":["
+                     "{\"id\":1,\"core_id\":\"pl-a\",\"name\":\"Playlist A\",\"track_count\":2},"
+                     "{\"id\":2,\"core_id\":\"pl-b\",\"name\":\"Playlist B\",\"track_count\":2},"
+                     "{\"id\":3,\"core_id\":\"pl-c\",\"name\":\"Playlist C\",\"track_count\":2}]") ||
+        !smoke_reply(peer, c, r12_t4_recov,
+                     "\"ok\":true,\"revision\":13,\"offset\":0,\"total_count\":2,\"has_more\":false,"
+                     "\"playlist\":{\"id\":1,\"core_id\":\"pl-a\"},"
+                     "\"playlist_basis\":\"111111111111111111111111111111111111111111111111111111111111111f\","
+                     "\"items\":["
+                     "{\"item_id\":101,\"occurrence_id\":\"oa1\",\"ordinal\":0,\"track\":{\"path\":\"/a1.flac\",\"title\":\"Settled A1\"}},"
+                     "{\"item_id\":102,\"occurrence_id\":\"oa2\",\"ordinal\":1,\"track\":{\"path\":\"/a2.flac\",\"title\":\"Settled A2\"}}]")) {
+        fail_step = "r12_t4_settle_delta2";
+        goto cleanup;
+    }
+    mzt_ui_sync_live_ipc(u, c, 7590.0);
+    if (st->playlist_tracks_stale || !mzt_playlist_edits_allowed(u, st)) {
+        fail_step = "r12_t4_delta2_unlocks";
+        goto cleanup;
+    }
+
+    /* R16 (Item 7): Switch from loaded A to uncached C -> C fails -> switch back to loaded A ->
+     * A must NOT retain failed C's Retry strip! */
+    mzt_ui_select_playlist(u, st, 2, NULL); /* C */
+    mzt_playlist_begin_switch(u, c, st, 7600.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r16_c_cid = smoke_command_id(wire, "playlist-tracks");
+    if (r16_c_cid == 0ULL ||
+        !smoke_reply(peer, c, r16_c_cid, "\"ok\":false,\"error\":\"c failed\"")) {
+        fail_step = "r16_c_fail";
+        goto cleanup;
+    }
+    if (st->read_failures[MZT_READ_SCOPE_PLAYLIST_TRACKS].failed_request == 0ULL) {
+        fail_step = "r16_c_failure_recorded";
+        goto cleanup;
+    }
+    mzt_ui_select_playlist(u, st, 0, NULL); /* back to loaded A */
+    mzt_playlist_begin_switch(u, c, st, 7620.0);
+    if (st->read_failures[MZT_READ_SCOPE_PLAYLIST_TRACKS].failed_request != 0ULL ||
+        mzt_ipc_retry_read(c, MZT_READ_SCOPE_PLAYLIST_TRACKS)) {
+        fail_step = "r16_loaded_a_clears_failed_c_retry";
+        goto cleanup;
+    }
+
+    /* R15 (Item 6): In-flight playlist reply must NOT stamp itself with a new store generation
+     * received on the same live socket. */
+    if (!mzt_ipc_fetch_playlist_tracks(c, 2, "pl-b", 0, 0) ||
+        !mzt_ipc_fetch_status(c)) {
+        fail_step = "r15_send_b";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r15_b_cid = smoke_command_id(wire, "playlist-tracks");
+    uint64_t r15_st_cid = smoke_command_id(wire, "status");
+    if (r15_b_cid == 0ULL || r15_st_cid == 0ULL ||
+        !smoke_reply(peer, c, r15_st_cid,
+                     "\"ok\":true,\"generation\":\"gen-store-5b\",\"playback\":{\"state\":\"Stopped\"}") ||
+        !smoke_reply(peer, c, r15_b_cid,
+                     "\"ok\":true,\"revision\":11,\"offset\":0,\"total_count\":1,\"has_more\":false,"
+                     "\"playlist\":{\"id\":2,\"core_id\":\"pl-b\"},"
+                     "\"playlist_basis\":\"222222222222222222222222222222222222222222222222222222222222222c\","
+                     "\"items\":[{\"item_id\":201,\"occurrence_id\":\"ob1\",\"ordinal\":0,\"track\":{\"path\":\"/b1.flac\",\"title\":\"Old Store B\"}}]")) {
+        fail_step = "r15_gen_change_and_reply";
+        goto cleanup;
+    }
+    if (st->playlist_track_count != 0U || strcmp(st->loaded_playlist_core_id, "pl-b") == 0 ||
+        mzt_ipc_playlist_cache_count(c) != 0U || st->playlists_loaded || st->playlist_count != 0U) {
+        fail_step = "r15_old_store_reply_dropped";
+        goto cleanup;
+    }
+    /* Same-socket store switch must also re-request fresh playlists-list even when an old
+     * playlists-list request is still pending in the queue! */
+    if (!mzt_ipc_fetch_playlists(c) || !mzt_ipc_fetch_status(c)) {
+        fail_step = "r15_pending_list_before_switch";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r15_old_list_cid = smoke_command_id(wire, "playlists-list");
+    uint64_t r15_st2_cid = smoke_command_id(wire, "status");
+    if (r15_old_list_cid == 0ULL || r15_st2_cid == 0ULL ||
+        !smoke_reply(peer, c, r15_st2_cid,
+                     "\"ok\":true,\"generation\":\"gen-store-5c\",\"playback\":{\"state\":\"Stopped\"}")) {
+        fail_step = "r15_switch_with_pending_list";
+        goto cleanup;
+    }
+    if (mzt_ipc_playlists_list_inflight(c)) {
+        fail_step = "r15_invalidated_list_not_inflight";
+        goto cleanup;
+    }
+    mzt_ui_sync_live_ipc(u, c, 7700.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r15_list_cid = smoke_command_id(wire, "playlists-list");
+    if (r15_list_cid == 0ULL ||
+        !smoke_reply(peer, c, r15_list_cid,
+                     "\"ok\":true,\"revision\":1,\"offset\":0,\"total_count\":1,\"has_more\":false,"
+                     "\"playlists\":[{\"id\":1,\"core_id\":\"pl-a\",\"name\":\"New Store A\",\"track_count\":1}]")) {
+        fail_step = "r15_new_store_list_refetch";
+        goto cleanup;
+    }
+    mzt_ui_sync_live_ipc(u, c, 7720.0);
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    if (smoke_command_id(wire, "playlist-tracks") == 0ULL) {
+        fail_step = "r15_new_store_tracks_refetch";
+        goto cleanup;
+    }
+
+    /* R13 (Item 4): Completed History and Files prefetch ready-hits supersede older ordinary reads. */
+    if (!mzt_ipc_fetch_history(c, 0, 200, "", NULL, 0U)) {
+        fail_step = "r13_hist_ord_send";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r13_h_ord = smoke_command_id(wire, "history-list");
+    if (!mzt_ipc_prefetch_history(c, 200, NULL, 0U, 8000.0)) {
+        fail_step = "r13_hist_pf_send";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r13_h_pf = smoke_command_id(wire, "history-list");
+    if (r13_h_ord == 0ULL || r13_h_pf == 0ULL ||
+        !smoke_reply(peer, c, r13_h_pf,
+                     "\"ok\":true,\"total_listens\":1,\"has_more\":false,"
+                     "\"rows\":[{\"id\":202,\"track\":{\"path\":\"/h202.flac\",\"title\":\"Ready Hit 202\"}}]") ||
+        mzt_ipc_adopt_history_prefetch(c, NULL, 0U, 8050.0) != MZT_PREFETCH_ADOPT_HIT ||
+        !smoke_reply(peer, c, r13_h_ord,
+                     "\"ok\":true,\"total_listens\":1,\"has_more\":false,"
+                     "\"rows\":[{\"id\":101,\"track\":{\"path\":\"/h101.flac\",\"title\":\"Old Ord 101\"}}]")) {
+        fail_step = "r13_hist_replies";
+        goto cleanup;
+    }
+    if (st->history_count != 1U || st->history_rows[0].id != 202) {
+        fail_step = "r13_hist_ready_hit_supersedes_old_ordinary";
+        goto cleanup;
+    }
+
+    if (!mzt_ipc_fetch_files_page(c, "library", "", 0, 500, false)) {
+        fail_step = "r13_files_ord_send";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r13_f_ord = smoke_command_id(wire, "files-list");
+    if (!mzt_ipc_prefetch_files(c, "library", "", 500, false, 8100.0)) {
+        fail_step = "r13_files_pf_send";
+        goto cleanup;
+    }
+    (void)smoke_peer_drain(peer, c, wire, sizeof(wire));
+    uint64_t r13_f_pf = smoke_command_id(wire, "files-list");
+    if (r13_f_ord == 0ULL || r13_f_pf == 0ULL ||
+        !smoke_reply(peer, c, r13_f_pf,
+                     "\"ok\":true,\"mode\":\"library\",\"directory\":\"\",\"parent_directory\":\"\","
+                     "\"offset\":0,\"total_count\":1,\"has_more\":false,\"page_entries\":true,\"listing_key\":\"kr2\","
+                     "\"directories\":[],\"tracks\":[{\"path\":\"/music/f2.flac\",\"title\":\"Ready F2\"}]") ||
+        mzt_ipc_adopt_files_prefetch(c, false, "", false, 8150.0) != MZT_PREFETCH_ADOPT_HIT ||
+        !smoke_reply(peer, c, r13_f_ord,
+                     "\"ok\":true,\"mode\":\"library\",\"directory\":\"\",\"parent_directory\":\"\","
+                     "\"offset\":0,\"total_count\":1,\"has_more\":false,\"page_entries\":true,\"listing_key\":\"kr1\","
+                     "\"directories\":[],\"tracks\":[{\"path\":\"/music/f1.flac\",\"title\":\"Old F1\"}]")) {
+        fail_step = "r13_files_replies";
+        goto cleanup;
+    }
+    if (st->files_read != MZT_READ_READY || st->files_entry_count != 1U ||
+        strcmp(st->files_entries[0].full_path, "/music/f2.flac") != 0) {
+        fail_step = "r13_files_ready_hit_supersedes_old_ordinary";
+        goto cleanup;
+    }
+
+    /* R14 (Item 5): Opening a saved extension disk view fails closed when the prefetched connection
+     * becomes disconnected (even if not retired) and a different connection is now active! */
+    {
+        char tmp_root[] = "/tmp/mzt-u2-r14-XXXXXX";
+        if (mkdtemp(tmp_root) == NULL) {
+            fail_step = "r14_mkdtemp";
+            goto cleanup;
+        }
+        mzt_paths r14_paths;
+        memset(&r14_paths, 0, sizeof(r14_paths));
+        snprintf(r14_paths.cache_dir, sizeof(r14_paths.cache_dir), "%s/cache", tmp_root);
+        snprintf(r14_paths.state_dir, sizeof(r14_paths.state_dir), "%s/state", tmp_root);
+        (void)mkdir(r14_paths.cache_dir, 0700);
+        (void)mkdir(r14_paths.state_dir, 0700);
+        bool r14_ok = false;
+        const char *r14_fail = "r14_init";
+
+        mzt_ipc *c1 = mzt_ipc_create();
+        int peer1 = -1;
+        if (c1 == NULL || !smoke_u2_connect_peer(c1, &peer1, "gen-store-5")) {
+            r14_fail = "r14_seed_connect";
+        } else {
+            mzt_ipc_catalogue_tick(c1, &r14_paths, 8990.0, true);
+            if (!mzt_ipc_fetch_extensions_status(c1)) {
+                r14_fail = "r14_status1_send";
+            } else {
+                (void)smoke_peer_drain(peer1, c1, wire, sizeof(wire));
+                uint64_t r14_st1 = smoke_command_id(wire, "extensions-status");
+                if (r14_st1 == 0ULL ||
+                    !smoke_reply(peer1, c1, r14_st1,
+                                 "\"ok\":true,\"extensions\":[{\"id\":\"ext.fix\",\"name\":\"Fixture\",\"enabled\":true,"
+                                 "\"can_invoke_actions\":true,\"has_catalogue\":true,\"connected\":true,"
+                                 "\"connections\":[{\"connection\":\"one\",\"generation\":1,\"connected\":true,\"retired\":false}]}]")) {
+                    r14_fail = "r14_status1_reply";
+                } else if (!mzt_ipc_ext_catalogue_open(c1, "ext.fix", "home")) {
+                    r14_fail = "r14_seed_open";
+                } else {
+                    (void)smoke_peer_drain(peer1, c1, wire, sizeof(wire));
+                    uint64_t r14_op1 = smoke_command_id(wire, "extension-catalogue-open");
+                    if (r14_op1 == 0ULL ||
+                        !smoke_reply(peer1, c1, r14_op1,
+                                     "\"ok\":true,\"route_id\":\"rt-r14\",\"extension_id\":\"ext.fix\","
+                                     "\"destination\":\"home\",\"connection_id\":\"one\",\"connection_generation\":1")) {
+                        r14_fail = "r14_seed_open_reply";
+                    } else if (!mzt_ipc_ext_accounts_list(c1, "ext.fix")) {
+                        r14_fail = "r14_seed_accts_send";
+                    } else {
+                        (void)smoke_peer_drain(peer1, c1, wire, sizeof(wire));
+                        uint64_t r14_ac = smoke_command_id(wire, "extension-accounts-list");
+                        uint64_t r14_br = smoke_command_id(wire, "extension-catalogue-browse");
+                        if (r14_ac == 0ULL || r14_br == 0ULL ||
+                            !smoke_reply(peer1, c1, r14_ac, "\"ok\":true,\"extension_id\":\"ext.fix\",\"accounts\":[]") ||
+                            !smoke_reply(peer1, c1, r14_br,
+                                         "\"ok\":true,\"route_id\":\"rt-r14\","
+                                         "\"session\":{\"extension_id\":\"ext.fix\",\"connection_id\":\"one\","
+                                         "\"connection_generation\":1,\"process_generation\":42},"
+                                         "\"collection_kind\":\"finite\",\"serial\":1,\"total_count\":1,"
+                                         "\"items\":[{\"title\":\"Conn One Row\",\"playable\":true,"
+                                         "\"source\":{\"service\":\"fix\",\"item\":\"track\",\"key\":\"f1\"}}]")) {
+                            r14_fail = "r14_seed_browse_reply";
+                        } else {
+                            /* Fresh client instance prefetches saved view from disk while "one"/1 is connected,
+                             * then receives status showing "one" disconnected (not retired) and "two"/2 active. */
+                            mzt_ipc *c2 = mzt_ipc_create();
+                            int peer2 = -1;
+                            if (c2 == NULL || !smoke_u2_connect_peer(c2, &peer2, "gen-store-6")) {
+                                r14_fail = "r14_reconnect";
+                            } else {
+                                const mzt_ipc_state *st2 = mzt_ipc_get_state(c2);
+                                bool pf_ok = mzt_ipc_prefetch_ext_saved_view(c2, &r14_paths, "ext.fix", "one", 1ULL, "home");
+                                if (!pf_ok || !st2->ext_cached || st2->ext_item_count != 1U) {
+                                    r14_fail = "r14_prefetch_saved_one";
+                                } else if (!mzt_ipc_fetch_extensions_status(c2)) {
+                                    r14_fail = "r14_status2_send";
+                                } else {
+                                    (void)smoke_peer_drain(peer2, c2, wire, sizeof(wire));
+                                    uint64_t r14_st2 = smoke_command_id(wire, "extensions-status");
+                                    if (r14_st2 == 0ULL ||
+                                        !smoke_reply(peer2, c2, r14_st2,
+                                                     "\"ok\":true,\"extensions\":[{\"id\":\"ext.fix\",\"name\":\"Fixture\",\"enabled\":true,"
+                                                     "\"can_invoke_actions\":true,\"has_catalogue\":true,\"connected\":true,"
+                                                     "\"connections\":["
+                                                     "{\"connection\":\"one\",\"generation\":1,\"connected\":false,\"retired\":false},"
+                                                     "{\"connection\":\"two\",\"generation\":2,\"connected\":true,\"retired\":false}]}]")) {
+                                        r14_fail = "r14_status2_reply";
+                                    } else if (!mzt_ipc_ext_catalogue_open(c2, "ext.fix", "home")) {
+                                        r14_fail = "r14_open_two";
+                                    } else {
+                                        (void)smoke_peer_drain(peer2, c2, wire, sizeof(wire));
+                                        if (!st2->ext_cached && st2->ext_item_count == 0U) {
+                                            r14_ok = true;
+                                        } else {
+                                            r14_fail = "r14_disconnected_conn_rows_retained";
+                                        }
+                                    }
+                                }
+                            }
+                            if (peer2 >= 0) close(peer2);
+                            mzt_ipc_destroy(c2);
+                        }
+                    }
+                }
+            }
+        }
+        if (peer1 >= 0) close(peer1);
+        mzt_ipc_destroy(c1);
+        smoke_u2_rm_dir(tmp_root);
+        if (!r14_ok) {
+            fail_step = r14_fail;
+            goto cleanup;
+        }
+    }
+
+    ok = true;
+
+cleanup:
+    if (!ok) {
+        fprintf(stderr, "smoke-layout: u2_astra_regressions failed at %s\n", fail_step);
+    }
+    if (peer >= 0) close(peer);
     mzt_ipc_destroy(c);
     mzt_ui_destroy(u);
     return ok;
@@ -15348,6 +17681,8 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     if (!smoke_classic_rating_review_dialogs(rnd)) return false;
     if (!smoke_s3c_playlist_resolution_portable(rnd, width, height)) return false;
     if (!smoke_skeletons_inline_paging_radio_ui(rnd, width, height)) return false;
+    if (!smoke_playlists_lru_hover_prefetch_routes(rnd, width, height)) return false;
+    if (!smoke_u2_astra_regressions(rnd, width, height)) return false;
 
     if (!smoke_s3a_persistence(&ui->paths, ipc, rnd)) return false;
 
@@ -15380,6 +17715,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
            "\"s3d_indicators_pickers_tooltips_ok\":true,\"s3e_secondary_workflows_ok\":true,"
            "\"r4_pins_5_to_9_ok\":true,"
            "\"r4_pins_1_to_4_10_ok\":true,"
+           "\"playlists_lru_hover_prefetch_routes_ok\":true,"
            "\"bounds_and_overlap_ok\":true,\"saved_path\":\"%s\"}\n",
            save_path);
     fflush(stdout);

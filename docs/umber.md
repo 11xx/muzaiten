@@ -624,6 +624,36 @@ window is visible, freeze under system reduced motion or after ten seconds, and
 expose a single **Loading tracks** accessibility status entry. Scrolling and
 pressing End never generate recommendations. Local recommendations use the
 library's Radio engine.
+
+Umber warms playlist lists, saved queue snapshots, and the remembered playlist
+on connect, holds observed playlists below local playlists until local playlists
+settle, and keeps loaded playlist tracks in a 24 MB byte-capped LRU cache keyed
+by store generation and revision. Switching to a current cached playlist renders
+immediately without an IPC read; switching to a stale cached playlist renders
+immediately while refreshing in the background and blocks playlist edits until
+the refreshed basis arrives. Switching to an uncached playlist holds the
+previous rows inert for 100 ms before showing track skeletons at the playlist's
+known count (and up to 8 sidebar skeletons past 100 ms while the playlist list
+loads, exposed as a single **Loading playlists** accessibility status node).
+Library, Files, History, and out-of-slice Queue rows (which keep their real
+1-based index numbers) likewise show table skeletons past 100 ms. Extension
+detail routes render the clicked item's known title, artist, and artwork
+immediately while skeletoning unknown metadata, bio, and tracks (omitting action
+buttons until data arrives); uncached extension browse routes show three
+skeleton shelves with real card sizing, and extension search shows inline track
+row skeletons while loading.
+
+When the window is focused and idle (no active drag, scroll, touch gesture, or
+open overlay), hovering a navigation tab (80 ms) or sidebar playlist row
+(120 ms), or pressing the mouse button before release, prefetches one target at
+a time into cache without changing the visible view: Playlists prefetches the
+list and remembered selection, History prefetches the first 200 rows (dropped
+after 30 seconds unused), Files prefetches roots and up to 500 entries of the
+current folder (dropped after 30 seconds unused), and Extensions prefetches
+extension status and the saved disk view without opening live extension routes.
+Library, Queue, and Search do not hover-prefetch. Clicking a target whose
+prefetch is already in flight adopts that request instead of sending a
+duplicate.
 Use **Playback > Autoplay source**, the Queue context menu (`Autoplay source: …`),
 or right-clicking the player bar Autoplay button to keep **Automatic** selection
 or pin **Local Radio** or a specific enabled radio-capable extension mid-session.

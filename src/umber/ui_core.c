@@ -2990,6 +2990,8 @@ mzt_ui *mzt_ui_create(umber *measure_core) {
     ui->album_shift_anchor = -1;
     ui->pl_sb_sel_anchor = -1;
     ui->pl_sb_focus_row = -1;
+    ui->pl_sb_press_row = -1;
+    ui->window_focused = true;
     mzt_keybinds_init_defaults(&ui->kb);
     ui->row_drag_src_row = -1;
     ui->row_drag_drop_row = -1;
@@ -3717,8 +3719,102 @@ bool mzt_playlist_rows_current(const mzt_ui *ui, const mzt_ipc_state *st) {
     if (ui->selected_playlist_core_id[0] && strcmp(ui->selected_playlist_core_id, pl->core_id)) return false;
     if (!ui->selected_playlist_core_id[0] && ui->selected_playlist_id && ui->selected_playlist_id != pl->id)
         return false;
+    if (st->conn == MZT_CONN_CONNECTED &&
+        strcmp(st->loaded_playlist_store_generation, st->store_generation) != 0)
+        return false;
     return pl->core_id[0] ? strcmp(pl->core_id, st->loaded_playlist_core_id) == 0
                           : pl->id > 0 && pl->id == st->loaded_playlist_id;
+}
+
+bool mzt_playlist_edits_allowed(const mzt_ui *ui, const mzt_ipc_state *st) {
+    if (!mzt_playlist_rows_current(ui, st)) return false;
+    if (ui->selected_is_snapshot || ui->pl_switch_holding) return false;
+    if (st->conn == MZT_CONN_CONNECTED && st->playlist_tracks_stale) return false;
+    return true;
+}
+
+void mzt_playlist_begin_switch(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, double now_ms) {
+    if (ui == NULL) return;
+    if (st == NULL || st->conn != MZT_CONN_CONNECTED || ipc == NULL || ui->selected_is_snapshot ||
+        ui->selected_playlist < 0 || (size_t)ui->selected_playlist >= st->playlist_count) {
+        if (ipc != NULL) mzt_ipc_playlist_cancel_visible_load(ipc);
+        ui->library_scroll_y = 0.0;
+        mzt_smooth_cancel(&ui->list_smooth);
+        ui->pl_reset_scroll_on_load = false;
+        ui->pl_switch_since_ms = 0.0;
+        ui->pl_switch_target_id = 0;
+        ui->pl_switch_target_core_id[0] = '\0';
+        return;
+    }
+    const mzt_playlist_info *pl = &st->playlists[ui->selected_playlist];
+    if (mzt_playlist_rows_current(ui, st)) {
+        ui->live_playlist_tracks_id_sent = pl->id;
+        cat_copy(ui->live_playlist_tracks_core_sent, sizeof(ui->live_playlist_tracks_core_sent), pl->core_id);
+        ui->pl_reset_scroll_on_load = false;
+        ui->pl_switch_since_ms = 0.0;
+        bool basis_ok = (!st->playlist_editions && st->playlist_tracks_revision == 0ULL) ||
+                        st->playlist_basis[0] != '\0';
+        bool count_ok = pl->track_count < 0 ||
+                        (size_t)pl->track_count == st->playlist_track_count;
+        bool rev_current = !st->playlist_tracks_stale &&
+                           basis_ok && count_ok &&
+                           strcmp(st->loaded_playlist_store_generation, st->store_generation) == 0 &&
+                           st->playlist_tracks_push == st->playlists_push_rev &&
+                           (st->playlist_list_revision == 0ULL ||
+                            st->playlist_tracks_revision == st->playlist_list_revision);
+        if (rev_current) {
+            /* Supersede any older in-flight visible load or unrelated adopted prefetch,
+             * and clear any failed retry state left by another playlist. */
+            mzt_ipc_playlist_cancel_visible_load(ipc);
+        } else {
+            mzt_ipc_mark_playlist_tracks_stale(ipc);
+            if (!mzt_ipc_playlist_tracks_inflight_current(ipc, pl->id, pl->core_id) &&
+                !mzt_ipc_playlist_adopt_prefetch(ipc, pl->id, pl->core_id)) {
+                (void)mzt_ipc_fetch_playlist_tracks(ipc, pl->id, pl->core_id, 0, 0);
+            }
+        }
+        return;
+    }
+    mzt_pl_cache_hit hit = mzt_ipc_playlist_cache_activate(ipc, pl->id, pl->core_id);
+    if (hit == MZT_PL_CACHE_CURRENT) {
+        ui->live_playlist_tracks_id_sent = pl->id;
+        cat_copy(ui->live_playlist_tracks_core_sent, sizeof(ui->live_playlist_tracks_core_sent), pl->core_id);
+        ui->library_scroll_y = 0.0;
+        mzt_smooth_cancel(&ui->list_smooth);
+        ui->pl_reset_scroll_on_load = false;
+        ui->pl_switch_since_ms = 0.0;
+        ui->pl_switch_target_id = 0;
+        ui->pl_switch_target_core_id[0] = '\0';
+        return;
+    }
+    if (hit == MZT_PL_CACHE_STALE) {
+        ui->live_playlist_tracks_id_sent = pl->id;
+        cat_copy(ui->live_playlist_tracks_core_sent, sizeof(ui->live_playlist_tracks_core_sent), pl->core_id);
+        ui->library_scroll_y = 0.0;
+        mzt_smooth_cancel(&ui->list_smooth);
+        ui->pl_reset_scroll_on_load = false;
+        ui->pl_switch_since_ms = 0.0;
+        ui->pl_switch_target_id = 0;
+        ui->pl_switch_target_core_id[0] = '\0';
+        if (!mzt_ipc_playlist_adopt_prefetch(ipc, pl->id, pl->core_id)) {
+            (void)mzt_ipc_fetch_playlist_tracks(ipc, pl->id, pl->core_id, 0, 0);
+        }
+        return;
+    }
+    /* Uncached switch: hold previous rows inert at pl_hold_scroll_y for up to 100 ms. */
+    if (!ui->pl_reset_scroll_on_load) {
+        ui->pl_hold_scroll_y = ui->library_scroll_y;
+    }
+    ui->pl_reset_scroll_on_load = true;
+    ui->pl_switch_since_ms = now_ms > 0.0 ? now_ms : (ui->frame_now_ms > 0.0 ? ui->frame_now_ms : mzt_now_ms());
+    ui->pl_switch_target_id = pl->id;
+    cat_copy(ui->pl_switch_target_core_id, sizeof(ui->pl_switch_target_core_id), pl->core_id);
+    mzt_smooth_cancel(&ui->list_smooth);
+    ui->live_playlist_tracks_id_sent = pl->id;
+    cat_copy(ui->live_playlist_tracks_core_sent, sizeof(ui->live_playlist_tracks_core_sent), pl->core_id);
+    if (!mzt_ipc_playlist_adopt_prefetch(ipc, pl->id, pl->core_id)) {
+        (void)mzt_ipc_fetch_playlist_tracks(ipc, pl->id, pl->core_id, 0, 0);
+    }
 }
 
 void mzt_ui_select_playlist(mzt_ui *ui, const mzt_ipc_state *st, int index, const char *snapshot_key) {
@@ -4027,6 +4123,400 @@ int mzt_skel_wait_ms(const mzt_ui *ui, int limit_ms) {
     return remaining < (uint64_t)limit_ms ? (int)remaining : limit_ms;
 }
 
+void mzt_ui_set_window_focused(mzt_ui *ui, bool focused) {
+    if (ui == NULL) return;
+    ui->window_focused = focused;
+    if (!focused) mzt_prefetch_cancel_hover(ui);
+}
+
+int mzt_prefetch_wait_ms(const mzt_ui *ui, int limit_ms) {
+    if (ui == NULL) return limit_ms;
+    const uint64_t now = mzt_visible_ns(ui);
+    const uint64_t d1 = ui->prefetch.deadline_ns;
+    const uint64_t d2 = ui->prefetch_expire_deadline_ns;
+    uint64_t deadline = 0ULL;
+    if (d1 && d2) deadline = d1 < d2 ? d1 : d2;
+    else deadline = d1 ? d1 : d2;
+    if (deadline == 0ULL) return limit_ms;
+    if (now >= deadline) return 0;
+    const uint64_t remaining = (deadline - now + 999999ULL) / 1000000ULL;
+    return remaining < (uint64_t)limit_ms ? (int)remaining : limit_ms;
+}
+
+static bool prefetch_same_target(mzt_prefetch_kind ak, int64_t aid, const char *acore,
+                                 mzt_prefetch_kind bk, int64_t bid, const char *bcore) {
+    if (ak != bk) return false;
+    if (ak != MZT_PREFETCH_SIDEBAR_PLAYLIST) return true;
+    const bool ac = acore != NULL && acore[0] != '\0';
+    const bool bc = bcore != NULL && bcore[0] != '\0';
+    if (ac || bc) return ac && bc && strcmp(acore, bcore) == 0;
+    return aid > 0 && aid == bid;
+}
+
+static bool prefetch_gates_blocked(const mzt_ui *ui, const mzt_ipc_state *st,
+                                   double now_ms, bool allow_tab_press) {
+    if (ui == NULL || st == NULL) return true;
+    if (st->conn != MZT_CONN_CONNECTED || !st->hello_done || st->protocol_version < 2) return true;
+    if (!ui->window_focused) return true;
+    if (mzt_has_any_overlay(ui)) return true;
+    if (ui->row_drag_armed || ui->row_drag_active ||
+        ui->rs_queue_drag_row >= 0 || ui->rs_queue_drag_active ||
+        ui->drag_col_handle >= 0 || ui->drag_col_reorder_active ||
+        (!allow_tab_press && ui->drag_tab_active) ||
+        ui->drag_splitter != MZT_SPLIT_NONE ||
+        ui->seek_dragging ||
+        ui->list_sb.dragging || ui->facet_sb.dragging || ui->album_sb.dragging ||
+        ui->rs_queue_sb.dragging || ui->pl_sb_sb.dragging || ui->ext_sb.dragging ||
+        ui->history_view.tabs[0].sb.dragging || ui->history_view.tabs[1].sb.dragging ||
+        ui->history_view.thresh_drag_active) {
+        return true;
+    }
+    if (ush_scroll_is_active(ui->list_smooth.core) ||
+        ush_scroll_is_active(ui->facet_smooth.core) ||
+        ush_scroll_is_active(ui->album_smooth.core) ||
+        ush_scroll_is_active(ui->rs_queue_smooth.core) ||
+        ush_scroll_is_active(ui->pl_sb_smooth.core) ||
+        ush_scroll_is_active(ui->ext_smooth.core) ||
+        ush_scroll_is_active(ui->history_view.tabs[0].smooth.core) ||
+        ush_scroll_is_active(ui->history_view.tabs[1].smooth.core)) {
+        return true;
+    }
+    if (ui->last_wheel_ms > 0.0 && (now_ms - ui->last_wheel_ms) < 200.0) {
+        return true;
+    }
+    return false;
+}
+
+static bool prefetch_target_is_active_view(const mzt_ui *ui, const mzt_ipc_state *st,
+                                           mzt_prefetch_kind kind, int64_t id, const char *core_id) {
+    if (ui == NULL) return true;
+    switch (kind) {
+    case MZT_PREFETCH_NAV_PLAYLISTS:
+        return ui->view == MZT_VIEW_PLAYLISTS;
+    case MZT_PREFETCH_NAV_HISTORY:
+        return ui->view == MZT_VIEW_HISTORY || ui->active_modal == MZT_MODAL_SCROBBLING;
+    case MZT_PREFETCH_NAV_FILES:
+        return ui->view == MZT_VIEW_FILES;
+    case MZT_PREFETCH_NAV_EXTENSIONS:
+        return ui->view == MZT_VIEW_EXTENSIONS;
+    case MZT_PREFETCH_SIDEBAR_PLAYLIST:
+        if (ui->view != MZT_VIEW_PLAYLISTS || ui->selected_is_snapshot || ui->observed.id[0] != '\0') return false;
+        if (st != NULL && ui->selected_playlist >= 0 && (size_t)ui->selected_playlist < st->playlist_count) {
+            const mzt_playlist_info *cur = &st->playlists[ui->selected_playlist];
+            if (core_id && core_id[0]) return strcmp(cur->core_id, core_id) == 0;
+            return id > 0 && cur->core_id[0] == '\0' && cur->id == id;
+        }
+        return false;
+    default:
+        return true;
+    }
+}
+
+void mzt_prefetch_cancel_hover(mzt_ui *ui) {
+    if (ui == NULL) return;
+    ui->prefetch.target_kind = MZT_PREFETCH_NONE;
+    ui->prefetch.target_id = 0;
+    ui->prefetch.target_core_id[0] = '\0';
+    ui->prefetch.since_ms = 0.0;
+    ui->prefetch.deadline_ns = 0ULL;
+    ui->prefetch.queued_kind = MZT_PREFETCH_NONE;
+    ui->prefetch.queued_id = 0;
+    ui->prefetch.queued_core_id[0] = '\0';
+}
+
+void mzt_prefetch_update_hover(mzt_ui *ui, const mzt_ipc_state *st, float mx, float my, double now_ms) {
+    if (ui == NULL) return;
+    if (!ui->has_gframe || prefetch_gates_blocked(ui, st, now_ms, false)) {
+        mzt_prefetch_cancel_hover(ui);
+        return;
+    }
+    mzt_prefetch_kind kind = MZT_PREFETCH_NONE;
+    int64_t tid = 0;
+    char tcore[128] = "";
+
+    /* 1. Top navigation tabs (80 ms delay). Library, Queue, Search do not hover-prefetch. */
+    for (int i = 0; i < MZT_NAV_TAB_COUNT; ++i) {
+        mzt_view v = ui->layout.tab_order[i];
+        if ((unsigned)v >= MZT_NAV_TAB_COUNT || !ui->layout.tab_visible[v]) continue;
+        gishur_box tb = {0};
+        if (mzt_find_box_ui(ui, &ui->last_gframe, (uint64_t)(ID_NAV_TAB_BASE + (int)v), &tb) &&
+            mzt_point_in_box(mx, my, &tb)) {
+            if (v == MZT_VIEW_PLAYLISTS) kind = MZT_PREFETCH_NAV_PLAYLISTS;
+            else if (v == MZT_VIEW_HISTORY) kind = MZT_PREFETCH_NAV_HISTORY;
+            else if (v == MZT_VIEW_FILES) kind = MZT_PREFETCH_NAV_FILES;
+            else if (v == MZT_VIEW_EXTENSIONS) kind = MZT_PREFETCH_NAV_EXTENSIONS;
+            break;
+        }
+    }
+
+    /* 2. Playlists sidebar rows (120 ms delay). */
+    if (kind == MZT_PREFETCH_NONE && ui->view == MZT_VIEW_PLAYLISTS) {
+        gishur_box pl_vp = {0};
+        if (mzt_find_box_ui(ui, &ui->last_gframe, ID_PL_SB_VIEWPORT, &pl_vp) &&
+            mzt_point_in_box(mx, my, &pl_vp)) {
+            for (int slot = 0; slot < ui->vis_pl_sb_count; ++slot) {
+                int eidx = ui->vis_pl_sb_indices[slot];
+                if (eidx < 0 || eidx >= ui->pl_sb_count) continue;
+                const mzt_pl_sb_entry *ent = &ui->pl_sb_entries[eidx];
+                if (ent->kind != MZT_PL_SB_PLAYLIST) continue;
+                gishur_box rb = {0};
+                if (mzt_find_box_ui(ui, &ui->last_gframe, (uint64_t)(ID_PL_SB_ROW_BASE + slot), &rb) &&
+                    mzt_point_in_box(mx, my, &rb)) {
+                    kind = MZT_PREFETCH_SIDEBAR_PLAYLIST;
+                    tid = ent->playlist_id;
+                    cat_copy(tcore, sizeof(tcore), ent->key);
+                    break;
+                }
+            }
+        }
+    }
+
+    if (kind == MZT_PREFETCH_NONE || prefetch_target_is_active_view(ui, st, kind, tid, tcore)) {
+        mzt_prefetch_cancel_hover(ui);
+        return;
+    }
+
+    /* Movement within the same target does NOT restart the debounce timer. */
+    if (prefetch_same_target(ui->prefetch.target_kind, ui->prefetch.target_id, ui->prefetch.target_core_id,
+                             kind, tid, tcore)) {
+        return;
+    }
+
+    ui->prefetch.target_kind = kind;
+    ui->prefetch.target_id = tid;
+    cat_copy(ui->prefetch.target_core_id, sizeof(ui->prefetch.target_core_id), tcore);
+    ui->prefetch.since_ms = now_ms;
+    double delay_ms = (kind == MZT_PREFETCH_SIDEBAR_PLAYLIST) ? 120.0 : 80.0;
+    uint64_t vis_ns = mzt_visible_ns(ui);
+    ui->prefetch.deadline_ns = vis_ns + (uint64_t)llround(delay_ms * 1000000.0);
+    /* Leaving previous target drops any waiting queued target. */
+    ui->prefetch.queued_kind = MZT_PREFETCH_NONE;
+    ui->prefetch.queued_id = 0;
+    ui->prefetch.queued_core_id[0] = '\0';
+}
+
+static bool prefetch_is_inflight_now(const mzt_ipc *ipc, mzt_prefetch_kind kind) {
+    if (ipc == NULL) return false;
+    switch (kind) {
+    case MZT_PREFETCH_NAV_PLAYLISTS:
+        return mzt_ipc_playlists_list_inflight(ipc) || mzt_ipc_playlist_prefetch_inflight(ipc, NULL, NULL, 0U);
+    case MZT_PREFETCH_SIDEBAR_PLAYLIST:
+        return mzt_ipc_playlist_prefetch_inflight(ipc, NULL, NULL, 0U);
+    case MZT_PREFETCH_NAV_HISTORY:
+        return mzt_ipc_history_prefetch_inflight(ipc);
+    case MZT_PREFETCH_NAV_FILES:
+        return mzt_ipc_files_prefetch_inflight(ipc);
+    case MZT_PREFETCH_NAV_EXTENSIONS:
+        return mzt_ipc_ext_status_inflight(ipc);
+    default:
+        return false;
+    }
+}
+
+static bool prefetch_dispatch_now(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st,
+                                  mzt_prefetch_kind kind, int64_t id, const char *core_id,
+                                  double now_ms) {
+    if (ui == NULL || ipc == NULL || st == NULL) return false;
+    if (prefetch_target_is_active_view(ui, st, kind, id, core_id)) return false;
+
+    switch (kind) {
+    case MZT_PREFETCH_NAV_PLAYLISTS: {
+        bool sent = false;
+        if ((!st->playlists_loaded || ui->live_seen_playlists_rev != st->playlists_push_rev) &&
+            !mzt_ipc_playlists_list_inflight(ipc)) {
+            ui->live_playlists_requested = true;
+            ui->live_seen_playlists_rev = st->playlists_push_rev;
+            sent = mzt_ipc_fetch_playlists(ipc);
+        }
+        mzt_ui_resolve_playlist_selection(ui, st);
+        if (st->playlists_loaded && !ui->selected_is_snapshot && ui->observed.id[0] == '\0' &&
+            ui->selected_playlist >= 0 && (size_t)ui->selected_playlist < st->playlist_count) {
+            const mzt_playlist_info *pl = &st->playlists[ui->selected_playlist];
+            int64_t inf_id = 0;
+            char inf_core[128] = "";
+            bool inf_same = mzt_ipc_playlist_prefetch_inflight(ipc, &inf_id, inf_core, sizeof(inf_core)) &&
+                            prefetch_same_target(MZT_PREFETCH_SIDEBAR_PLAYLIST, inf_id, inf_core,
+                                                 MZT_PREFETCH_SIDEBAR_PLAYLIST, pl->id, pl->core_id);
+            if (!inf_same &&
+                mzt_ipc_playlist_cache_status(ipc, pl->id, pl->core_id) != MZT_PL_CACHE_CURRENT) {
+                if (mzt_ipc_prefetch_playlist_tracks(ipc, pl->id, pl->core_id)) {
+                    sent = true;
+                }
+            }
+        }
+        return sent;
+    }
+    case MZT_PREFETCH_SIDEBAR_PLAYLIST: {
+        if (mzt_ipc_playlist_prefetch_adopted(ipc)) return false;
+        if (mzt_ipc_playlist_cache_status(ipc, id, core_id) == MZT_PL_CACHE_CURRENT) {
+            return false;
+        }
+        int64_t inf_id = 0;
+        char inf_core[128] = "";
+        if (mzt_ipc_playlist_prefetch_inflight(ipc, &inf_id, inf_core, sizeof(inf_core)) &&
+            prefetch_same_target(MZT_PREFETCH_SIDEBAR_PLAYLIST, inf_id, inf_core,
+                                 MZT_PREFETCH_SIDEBAR_PLAYLIST, id, core_id)) {
+            return false;
+        }
+        return mzt_ipc_prefetch_playlist_tracks(ipc, id, core_id);
+    }
+    case MZT_PREFETCH_NAV_HISTORY: {
+        /* Trap #3 guard: never prefetch History while viewing History or Scrobbling modal. */
+        if (ui->view == MZT_VIEW_HISTORY || ui->active_modal == MZT_MODAL_SCROBBLING) return false;
+        const mzt_history_pane *pane = &ui->history_view;
+        const char (*dests)[96] = (const char (*)[96])pane->destinations;
+        size_t dcnt = (size_t)pane->destination_count;
+        if (mzt_ipc_history_prefetch_current(ipc, dests, dcnt, now_ms)) return false;
+        if (mzt_ipc_history_prefetch_inflight(ipc)) return false;
+        return mzt_ipc_prefetch_history(ipc, 200, dests, dcnt, now_ms);
+    }
+    case MZT_PREFETCH_NAV_FILES: {
+        const char *req_dir = ui->files_current_path;
+        if (strncmp(req_dir, "Library", 7U) == 0) req_dir = "";
+        bool show = ui->files_freeroam && ui->files_show_unsupported;
+        bool sent = false;
+        if (!st->files_roots_loaded && !ui->live_files_roots_requested &&
+            !mzt_ipc_files_roots_inflight(ipc)) {
+            ui->live_files_roots_requested = mzt_ipc_fetch_files_roots(ipc);
+            sent = ui->live_files_roots_requested;
+        }
+        if (mzt_ipc_files_prefetch_current(ipc, ui->files_freeroam, req_dir, show, now_ms)) {
+            return sent;
+        }
+        if (mzt_ipc_files_prefetch_inflight(ipc)) return sent;
+        if (mzt_ipc_prefetch_files(ipc, ui->files_freeroam ? "system" : "library",
+                                   req_dir, 500, show, now_ms)) {
+            sent = true;
+        }
+        return sent;
+    }
+    case MZT_PREFETCH_NAV_EXTENSIONS: {
+        /* Status list + saved disk view ONLY. Never open live extension routes on hover. */
+        bool sent = false;
+        if (!st->extensions_loaded || ui->live_seen_ext_rev != st->extensions_push_rev) {
+            ui->live_ext_list_requested = true;
+            ui->live_seen_ext_rev = st->extensions_push_rev;
+            sent = mzt_ipc_fetch_extensions_status(ipc);
+        }
+        if (st->extensions_loaded && !st->ext_route_open && !st->ext_loading &&
+            st->ext_item_count == 0U && !st->ext_has_detail_root) {
+            const mzt_ext_info *pick = mzt_pick_browsable_ext(st);
+            if (pick != NULL && pick->id[0] != '\0') {
+                char conn_id[96] = "";
+                int64_t conn_gen = 0;
+                if (mzt_ext_active_account_info(st, pick, conn_id, sizeof(conn_id), &conn_gen,
+                                                NULL, 0U, NULL, 0U, NULL, 0U, NULL, 0U) &&
+                    conn_id[0] != '\0' && conn_gen > 0) {
+                    const char *dst = ui->ext_active_dest[0] != '\0' ? ui->ext_active_dest : "home";
+                    (void)mzt_ipc_prefetch_ext_saved_view(ipc, &ui->paths, pick->id, conn_id,
+                                                          (uint64_t)conn_gen, dst);
+                }
+            }
+        }
+        return sent;
+    }
+    default:
+        return false;
+    }
+}
+
+static void prefetch_dispatch_or_queue(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st,
+                                       mzt_prefetch_kind kind, int64_t id, const char *core_id,
+                                       double now_ms) {
+    if (ui == NULL || ipc == NULL || st == NULL || kind == MZT_PREFETCH_NONE) return;
+    if (prefetch_target_is_active_view(ui, st, kind, id, core_id)) return;
+    if (ui->prefetch.inflight_kind != MZT_PREFETCH_NONE &&
+        !prefetch_is_inflight_now(ipc, ui->prefetch.inflight_kind)) {
+        ui->prefetch.inflight_kind = MZT_PREFETCH_NONE;
+        ui->prefetch.inflight_id = 0;
+        ui->prefetch.inflight_core_id[0] = '\0';
+    }
+    if (ui->prefetch.inflight_kind == MZT_PREFETCH_NONE) {
+        int64_t inf_id = 0;
+        char inf_core[128] = "";
+        bool pl_busy = mzt_ipc_playlist_prefetch_adopted(ipc) ||
+                       ((kind == MZT_PREFETCH_SIDEBAR_PLAYLIST || kind == MZT_PREFETCH_NAV_PLAYLISTS) &&
+                        mzt_ipc_playlist_prefetch_inflight(ipc, NULL, NULL, 0U));
+        if (pl_busy && mzt_ipc_playlist_prefetch_inflight(ipc, &inf_id, inf_core, sizeof(inf_core))) {
+            /* Treat an active adopted (or colliding playlist) prefetch as busy so hover queues behind it. */
+            ui->prefetch.inflight_kind = MZT_PREFETCH_SIDEBAR_PLAYLIST;
+            ui->prefetch.inflight_id = inf_id;
+            cat_copy(ui->prefetch.inflight_core_id, sizeof(ui->prefetch.inflight_core_id), inf_core);
+        }
+    }
+    if (ui->prefetch.inflight_kind != MZT_PREFETCH_NONE) {
+        if (prefetch_same_target(ui->prefetch.inflight_kind, ui->prefetch.inflight_id,
+                                 ui->prefetch.inflight_core_id, kind, id, core_id)) {
+            return;
+        }
+        /* Keep at most one in-flight request and only the latest waiting target. */
+        ui->prefetch.queued_kind = kind;
+        ui->prefetch.queued_id = id;
+        cat_copy(ui->prefetch.queued_core_id, sizeof(ui->prefetch.queued_core_id), core_id);
+        return;
+    }
+    if (prefetch_dispatch_now(ui, ipc, st, kind, id, core_id, now_ms)) {
+        ui->prefetch.inflight_kind = kind;
+        ui->prefetch.inflight_id = id;
+        cat_copy(ui->prefetch.inflight_core_id, sizeof(ui->prefetch.inflight_core_id), core_id);
+    }
+}
+
+void mzt_prefetch_head_start(mzt_ui *ui, mzt_ipc *ipc, mzt_prefetch_kind kind,
+                             int64_t id, const char *core_id, double now_ms) {
+    if (ui == NULL || ipc == NULL || kind == MZT_PREFETCH_NONE) return;
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    if (prefetch_gates_blocked(ui, st, now_ms, true)) return;
+    ui->prefetch.deadline_ns = 0ULL;
+    ui->prefetch.target_kind = kind;
+    ui->prefetch.target_id = id;
+    cat_copy(ui->prefetch.target_core_id, sizeof(ui->prefetch.target_core_id), core_id);
+    prefetch_dispatch_or_queue(ui, ipc, st, kind, id, core_id, now_ms);
+}
+
+static void prefetch_sync(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, double now_ms) {
+    if (ui == NULL || ipc == NULL || st == NULL) return;
+    double next_exp_ms = 0.0;
+    (void)mzt_ipc_prefetch_expire(ipc, now_ms, &next_exp_ms);
+    if (next_exp_ms > 0.0) {
+        uint64_t vis_ns = mzt_visible_ns(ui);
+        ui->prefetch_expire_deadline_ns = vis_ns + (uint64_t)llround(next_exp_ms * 1000000.0);
+    } else {
+        ui->prefetch_expire_deadline_ns = 0ULL;
+    }
+
+    if (ui->prefetch.inflight_kind != MZT_PREFETCH_NONE &&
+        !prefetch_is_inflight_now(ipc, ui->prefetch.inflight_kind)) {
+        ui->prefetch.inflight_kind = MZT_PREFETCH_NONE;
+        ui->prefetch.inflight_id = 0;
+        ui->prefetch.inflight_core_id[0] = '\0';
+        if (ui->prefetch.queued_kind != MZT_PREFETCH_NONE &&
+            !prefetch_gates_blocked(ui, st, now_ms, false)) {
+            mzt_prefetch_kind qk = ui->prefetch.queued_kind;
+            int64_t qid = ui->prefetch.queued_id;
+            char qcore[128];
+            cat_copy(qcore, sizeof(qcore), ui->prefetch.queued_core_id);
+            ui->prefetch.queued_kind = MZT_PREFETCH_NONE;
+            ui->prefetch.queued_id = 0;
+            ui->prefetch.queued_core_id[0] = '\0';
+            prefetch_dispatch_or_queue(ui, ipc, st, qk, qid, qcore, now_ms);
+        }
+    }
+
+    if (ui->prefetch.target_kind != MZT_PREFETCH_NONE && ui->prefetch.deadline_ns != 0ULL) {
+        if (prefetch_gates_blocked(ui, st, now_ms, false)) {
+            mzt_prefetch_cancel_hover(ui);
+            return;
+        }
+        uint64_t vis_ns = mzt_visible_ns(ui);
+        if (vis_ns >= ui->prefetch.deadline_ns) {
+            ui->prefetch.deadline_ns = 0ULL;
+            prefetch_dispatch_or_queue(ui, ipc, st, ui->prefetch.target_kind,
+                                       ui->prefetch.target_id, ui->prefetch.target_core_id, now_ms);
+        }
+    }
+}
+
 uint8_t mzt_skel_bar_alpha(bool is_dark, bool frozen, double t_ms, float x, float y, float fade) {
     if (fade <= 0.0f) return 0U;
     if (fade > 1.0f) fade = 1.0f;
@@ -4211,7 +4701,9 @@ bool mzt_ui_tick(mzt_ui *ui, double now_ms) {
     if (ui == NULL) return false;
     uint64_t vis_ns = mzt_visible_ns(ui);
     bool dirty = (ui->marquees.deadline_ns && vis_ns >= ui->marquees.deadline_ns) ||
-                 (ui->skel_deadline_ns && vis_ns >= ui->skel_deadline_ns);
+                 (ui->skel_deadline_ns && vis_ns >= ui->skel_deadline_ns) ||
+                 (ui->prefetch.deadline_ns && vis_ns >= ui->prefetch.deadline_ns) ||
+                 (ui->prefetch_expire_deadline_ns && vis_ns >= ui->prefetch_expire_deadline_ns);
     double *list_ref = mzt_table_scroll_ref(ui);
     mzt_history_pane *history = mzt_ui_active_history_pane(ui);
     if (history != NULL &&
@@ -5197,14 +5689,21 @@ bool mzt_menu_action_enabled(const mzt_ui *ui, const mzt_ipc_state *ipc, mzt_men
             return pl != NULL && selected_regular_playlist_track_count(ipc, pl) > 0;
         }
     case MZT_ACT_PL_PLAY_NEXT:
-    case MZT_ACT_PL_ENQUEUE:
+    case MZT_ACT_PL_ENQUEUE: {
+        const mzt_playlist_info *pl = selected_regular_playlist(ui, ipc);
+        return pl != NULL && selected_regular_playlist_track_count(ipc, pl) > 0;
+    }
     case MZT_ACT_PL_RESOLVE_MULTI:
     case MZT_ACT_PL_REMOVE_MISSING: {
         const mzt_playlist_info *pl = selected_regular_playlist(ui, ipc);
+        if (ipc != NULL && ipc->playlist_tracks_stale && mzt_playlist_rows_current(ui, ipc)) return false;
+        if (ui != NULL && ui->pl_switch_holding) return false;
         return pl != NULL && selected_regular_playlist_track_count(ipc, pl) > 0;
     }
     case MZT_ACT_PL_DEDUPE: {
         const mzt_playlist_info *pl = selected_regular_playlist(ui, ipc);
+        if (ipc != NULL && ipc->playlist_tracks_stale && mzt_playlist_rows_current(ui, ipc)) return false;
+        if (ui != NULL && ui->pl_switch_holding) return false;
         return pl != NULL && selected_regular_playlist_track_count(ipc, pl) >= 2;
     }
     case MZT_ACT_PL_REMOTE_CREATE:
@@ -5219,6 +5718,8 @@ bool mzt_menu_action_enabled(const mzt_ui *ui, const mzt_ipc_state *ipc, mzt_men
     case MZT_ACT_PL_REDO:
     case MZT_ACT_PL_RENAME:
     case MZT_ACT_PL_DELETE:
+        if (ipc != NULL && ipc->playlist_tracks_stale && mzt_playlist_rows_current(ui, ipc)) return false;
+        if (ui != NULL && ui->pl_switch_holding) return false;
         return selected_regular_playlist(ui, ipc) != NULL;
     case MZT_ACT_HIST_BACKFILL:
         return ipc != NULL && !ipc->scrobbler_backfill.running && !ipc->backfill_running &&
@@ -5762,6 +6263,15 @@ void mzt_ext_visit_detail(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, con
     cat_copy(visit.entry.key, sizeof(visit.entry.key), item->key);
     cat_copy(visit.entry.kind, sizeof(visit.entry.kind), item->kind);
     cat_copy(visit.entry.title, sizeof(visit.entry.title), item->title);
+    cat_copy(visit.entry.artist, sizeof(visit.entry.artist),
+             item->artist[0] != '\0' ? item->artist : item->artist_name);
+    cat_copy(visit.entry.artwork_ref, sizeof(visit.entry.artwork_ref), item->artwork_ref);
+    cat_copy(visit.entry.artwork_sha256, sizeof(visit.entry.artwork_sha256), item->artwork_sha256);
+    cat_copy(visit.entry.artwork_handle, sizeof(visit.entry.artwork_handle), item->artwork_handle);
+    cat_copy(visit.entry.recording_id, sizeof(visit.entry.recording_id), item->recording_id);
+    cat_copy(visit.entry.release_id, sizeof(visit.entry.release_id), item->release_id);
+    mzt_ext_format_art_key(st, item, visit.entry.artwork_key);
+    visit.entry.has_preview = true;
     if (ext_append_visit(h, &visit)) ext_show_visit(ui, ipc, st, true);
 }
 
@@ -8323,6 +8833,7 @@ void mzt_ui_sync_history(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         ui->live_history_connection = st->connection_generation;
         ui->live_seen_scrobble_rev = st->scrobble_push_rev;
         ui->live_history_dirty = false;
+        bool skip_history_fetch = false;
         if (reload) {
             if (pane == &ui->history_view && ui->history_scroll_restore) {
                 clear_history_pending_sel(pane);
@@ -8330,15 +8841,24 @@ void mzt_ui_sync_history(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
             } else {
                 reset_history_pane(pane);
             }
+            /* Trap #2: adopt a fresh or in-flight History prefetch without duplicate fetch. */
+            if (surface == 1) {
+                mzt_prefetch_adopt adopted = mzt_ipc_adopt_history_prefetch(ipc, destinations, dest_count, now_ms);
+                if (adopted != MZT_PREFETCH_ADOPT_MISS) {
+                    skip_history_fetch = true;
+                }
+            }
         } else {
             /* In-place refresh on live scrobble updates: keep scroll position
              * and remap selection by listen ID once the refreshed rows arrive. */
             capture_history_pending_sel(pane, st);
             ush_selection_clear(pane->selection);
         }
-        (void)mzt_ipc_fetch_history(ipc, 0, 200, "", destinations, dest_count);
-        if (!reload && pane->pending_sel_active) {
-            pane->pending_sel_serial = st->history_query_serial;
+        if (!skip_history_fetch) {
+            (void)mzt_ipc_fetch_history(ipc, 0, 200, "", destinations, dest_count);
+            if (!reload && pane->pending_sel_active) {
+                pane->pending_sel_serial = st->history_query_serial;
+            }
         }
         (void)mzt_ipc_fetch_history_stats(ipc);
         if (reload || st->scrobblers_requested_rev != st->scrobble_push_rev)
@@ -8393,6 +8913,34 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         ui->live_art_current_requested = false;
         ui->live_ext_opened_id[0] = 0;
         ui->live_ext_list_requested = false;
+        ui->live_playlists_requested = false;
+        ui->live_seen_playlist_list_rev = 0ULL;
+        cat_copy(ui->live_store_generation, sizeof(ui->live_store_generation), st->store_generation);
+        ui->live_playlist_tracks_id_sent = -1;
+        ui->live_playlist_tracks_core_sent[0] = '\0';
+        ui->live_snapshot_key_sent[0] = '\0';
+        ui->pl_connect_prefetch_conn = 0ULL;
+        ui->pl_reset_scroll_on_load = false;
+        ui->pl_switch_since_ms = 0.0;
+        ui->prefetch = (mzt_prefetch_state){0};
+        ui->prefetch_expire_deadline_ns = 0ULL;
+    }
+    if (st->store_generation[0] != '\0' &&
+        strcmp(ui->live_store_generation, st->store_generation) != 0) {
+        bool switched_store = (ui->live_store_generation[0] != '\0');
+        cat_copy(ui->live_store_generation, sizeof(ui->live_store_generation), st->store_generation);
+        if (switched_store) {
+            ui->live_playlists_requested = false;
+            ui->live_seen_playlist_list_rev = 0ULL;
+            ui->live_playlist_tracks_id_sent = -1;
+            ui->live_playlist_tracks_core_sent[0] = '\0';
+            ui->live_snapshot_key_sent[0] = '\0';
+            ui->pl_connect_prefetch_conn = 0ULL;
+            ui->pl_reset_scroll_on_load = false;
+            ui->pl_switch_since_ms = 0.0;
+            ui->prefetch = (mzt_prefetch_state){0};
+            ui->prefetch_expire_deadline_ns = 0ULL;
+        }
     }
     if (st->ext_cached && ui->ext_visit_pending && ui->ext_history && ui->ext_history->count) {
         const mzt_ext_nav_entry *entry = &ui->ext_history->visits[ui->ext_history->cursor].entry;
@@ -8832,17 +9380,21 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         }
     }
 
-    /* 4. Live Playlists & Queue Snapshots. */
-    if (ui->view == MZT_VIEW_PLAYLISTS) {
-        if (!ui->live_playlists_requested || ui->live_seen_playlists_rev != st->playlists_push_rev) {
-            ui->live_playlists_requested = true;
-            ui->live_seen_playlists_rev = st->playlists_push_rev;
-            ui->live_playlist_tracks_id_sent = -1;
-            ui->live_playlist_tracks_core_sent[0] = '\0';
-            ui->live_snapshot_key_sent[0] = '\0';
+    /* 4. Live Playlists & Queue Snapshots (connect-time prefetch outside MZT_VIEW_PLAYLISTS). */
+    if (!ui->live_playlists_requested || ui->live_seen_playlists_rev != st->playlists_push_rev) {
+        bool rev_changed = ui->live_playlists_requested &&
+                           ui->live_seen_playlists_rev != st->playlists_push_rev;
+        ui->live_playlists_requested = true;
+        ui->live_seen_playlists_rev = st->playlists_push_rev;
+        ui->live_playlist_tracks_id_sent = -1;
+        ui->live_playlist_tracks_core_sent[0] = '\0';
+        ui->live_snapshot_key_sent[0] = '\0';
+        if (rev_changed || !mzt_ipc_playlists_list_inflight(ipc)) {
             (void)mzt_ipc_fetch_playlists(ipc);
         }
-        mzt_ui_resolve_playlist_selection(ui, st);
+    }
+    mzt_ui_resolve_playlist_selection(ui, st);
+    if (ui->view == MZT_VIEW_PLAYLISTS) {
         if (ui->selected_is_snapshot) {
             const char *skey = ui->selected_snapshot_key;
             if (skey[0] == '\0' && st->snapshots_loaded && ui->selected_playlist >= 0 &&
@@ -8857,31 +9409,82 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
             }
         } else if (st->playlists_loaded && st->playlist_count > 0U &&
                    ui->selected_playlist >= 0 && (size_t)ui->selected_playlist < st->playlist_count) {
+            if (st->playlist_list_revision != 0ULL &&
+                ui->live_seen_playlist_list_rev != st->playlist_list_revision) {
+                ui->live_seen_playlist_list_rev = st->playlist_list_revision;
+                ui->live_playlist_tracks_id_sent = -1;
+                ui->live_playlist_tracks_core_sent[0] = '\0';
+            }
             const mzt_playlist_info *pl = &st->playlists[ui->selected_playlist];
+            if (mzt_playlist_rows_current(ui, st) && ui->pl_reset_scroll_on_load) {
+                ui->library_scroll_y = 0.0;
+                mzt_smooth_cancel(&ui->list_smooth);
+                ui->pl_reset_scroll_on_load = false;
+                ui->pl_switch_since_ms = 0.0;
+            }
             bool diff = (pl->id != ui->live_playlist_tracks_id_sent) ||
                         (strcmp(pl->core_id, ui->live_playlist_tracks_core_sent) != 0);
             if (diff) {
-                ui->live_playlist_tracks_id_sent = pl->id;
-                cat_copy(ui->live_playlist_tracks_core_sent, sizeof(ui->live_playlist_tracks_core_sent),
-                         pl->core_id);
-                (void)mzt_ipc_fetch_playlist_tracks(ipc, pl->id, pl->core_id, 0, 0);
+                mzt_playlist_begin_switch(ui, ipc, st, now_ms);
+            }
+        }
+    } else if (st->playlists_loaded && st->playlist_count > 0U && !ui->selected_is_snapshot &&
+               ui->observed.id[0] == '\0' &&
+               ui->selected_playlist >= 0 && (size_t)ui->selected_playlist < st->playlist_count) {
+        /* Connect-time prefetch of tracks for the restored/remembered playlist selection. */
+        const mzt_playlist_info *pl = &st->playlists[ui->selected_playlist];
+        bool already_sent = (ui->pl_connect_prefetch_conn == st->connection_generation &&
+                             ui->pl_connect_prefetch_rev == st->playlists_push_rev &&
+                             ui->pl_connect_prefetch_id == pl->id &&
+                             strcmp(ui->pl_connect_prefetch_core_id, pl->core_id) == 0);
+        if (!already_sent && mzt_ipc_playlist_cache_status(ipc, pl->id, pl->core_id) != MZT_PL_CACHE_CURRENT) {
+            int64_t inf_id = 0;
+            char inf_core[128] = "";
+            bool inf_same = mzt_ipc_playlist_prefetch_inflight(ipc, &inf_id, inf_core, sizeof(inf_core)) &&
+                            prefetch_same_target(MZT_PREFETCH_SIDEBAR_PLAYLIST, inf_id, inf_core,
+                                                 MZT_PREFETCH_SIDEBAR_PLAYLIST, pl->id, pl->core_id);
+            if (!inf_same && !mzt_ipc_playlist_prefetch_inflight(ipc, NULL, NULL, 0U)) {
+                if (mzt_ipc_prefetch_playlist_tracks(ipc, pl->id, pl->core_id)) {
+                    ui->pl_connect_prefetch_conn = st->connection_generation;
+                    ui->pl_connect_prefetch_rev = st->playlists_push_rev;
+                    ui->pl_connect_prefetch_id = pl->id;
+                    cat_copy(ui->pl_connect_prefetch_core_id, sizeof(ui->pl_connect_prefetch_core_id),
+                             pl->core_id);
+                }
             }
         }
     }
 
     /* 5. Live Files (Library & System modes). */
-    if (ui->view == MZT_VIEW_FILES) {
+    if (ui->view != MZT_VIEW_FILES) {
+        ui->live_files_active = false;
+    } else {
+        bool entering_files = !ui->live_files_active;
+        ui->live_files_active = true;
         if (st->files_request_generation != st->connection_generation) {
-            ui->live_files_roots_requested = false;
+            if (!mzt_ipc_files_roots_inflight(ipc)) ui->live_files_roots_requested = false;
             ui->live_files_list_requested = false;
         }
-        if (!ui->live_files_roots_requested)
+        if (!ui->live_files_roots_requested && !st->files_roots_loaded &&
+            !mzt_ipc_files_roots_inflight(ipc))
             ui->live_files_roots_requested = mzt_ipc_fetch_files_roots(ipc);
+        else if (st->files_roots_loaded || mzt_ipc_files_roots_inflight(ipc))
+            ui->live_files_roots_requested = true;
         const char *req_dir = ui->files_current_path;
         if (strncmp(req_dir, "Library", 7U) == 0) req_dir = "";
         bool show = ui->files_freeroam && ui->files_show_unsupported;
         bool changed = !ui->live_files_list_requested || ui->live_files_freeroam_sent != ui->files_freeroam ||
                        st->files_show_unsupported != show || strcmp(ui->live_files_dir_sent, req_dir);
+        if (changed || entering_files) {
+            mzt_prefetch_adopt adopted = mzt_ipc_adopt_files_prefetch(ipc, ui->files_freeroam,
+                                                                      req_dir, show, now_ms);
+            if (adopted != MZT_PREFETCH_ADOPT_MISS) {
+                ui->live_files_list_requested = true;
+                ui->live_files_freeroam_sent = ui->files_freeroam;
+                cat_copy(ui->live_files_dir_sent, sizeof(ui->live_files_dir_sent), req_dir);
+                changed = false;
+            }
+        }
         // Coalesce rapid navigation while a page is in flight. Only continue a current read.
         if (st->files_read != MZT_READ_LOADING &&
             (changed || (st->files_read == MZT_READ_READY && !st->files_loaded))) {
@@ -8896,6 +9499,9 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
             }
         }
     }
+
+    /* 5b. Debounced hover prefetch & 30 s buffer expiry. */
+    prefetch_sync(ui, ipc, st, now_ms);
 
     /* 6. Live History & Scrobblers. */
     if (st->scrobbler_pending_auth_url[0] != '\0') {

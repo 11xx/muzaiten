@@ -634,3 +634,51 @@ void mzt_catalogue_tick(mzt_catalogue_cache *cache, mzt_ipc *ipc, mzt_ipc_state 
     cache->checked = now;
     if (!mzt_catalogue_refresh(cache, ipc, s)) cache->dirty = true;
 }
+
+bool mzt_catalogue_prefetch_saved(mzt_catalogue_cache *cache, mzt_ipc_state *s,
+                                  const mzt_paths *paths, const char *ext_id,
+                                  const char *conn_id, uint64_t generation,
+                                  const char *dest) {
+    if (!cache || !s || !ext_id || !ext_id[0] || !conn_id || !conn_id[0] || !generation) return false;
+    if (s->ext_route_open || s->ext_loading || s->ext_item_count > 0U || s->ext_has_detail_root) return false;
+    if (!cache->directory[0] && paths && paths->cache_dir[0] && paths->state_dir[0]) {
+        int n = snprintf(cache->directory, sizeof(cache->directory), "%s/umber/catalogue-v1", paths->cache_dir);
+        if (n < 0 || (size_t)n >= sizeof(cache->directory)) cache->directory[0] = 0;
+        mzt_sha256_hex((const uint8_t *)paths->state_dir, strlen(paths->state_dir), cache->profile);
+    }
+    if (!cache->directory[0] || !cache->profile[0]) return false;
+    const char *dst = (dest && dest[0]) ? dest : "home";
+    mzt_catalogue_cache probe = {0};
+    memcpy(probe.directory, cache->directory, sizeof(probe.directory));
+    memcpy(probe.profile, cache->profile, sizeof(probe.profile));
+    memcpy(probe.account, cache->account, sizeof(probe.account));
+    probe.generation = generation;
+    char gen_s[32];
+    snprintf(gen_s, sizeof(gen_s), "%llu", (unsigned long long)generation);
+    const char *fields[] = {probe.profile, ext_id, conn_id, gen_s, probe.account,
+                            dst, "", "", "", "", ""};
+    digest(fields, sizeof(fields) / sizeof(*fields), probe.key);
+    if (!probe.key[0]) return false;
+    char path[PATH_MAX];
+    if (!slot_path(&probe, path, sizeof(path))) return false;
+    FILE *file = open_view(path);
+    if (!file) return false;
+    mzt_ipc_state *view = calloc(1, sizeof(*view));
+    bool ok = view && read_view(file, &probe, view);
+    fclose(file);
+    if (!ok) {
+        if (view) {
+            free_view(view);
+            free(view);
+        }
+        return false;
+    }
+    replace(s, view);
+    snprintf(s->ext_active_id, sizeof(s->ext_active_id), "%s", ext_id);
+    snprintf(s->ext_connection_id, sizeof(s->ext_connection_id), "%s", conn_id);
+    snprintf(s->ext_destination, sizeof(s->ext_destination), "%s", dst);
+    cache->generation = generation;
+    memcpy(cache->key, probe.key, sizeof(cache->key));
+    s->state_version++;
+    return true;
+}

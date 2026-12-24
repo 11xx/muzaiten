@@ -275,6 +275,14 @@ typedef struct mzt_ext_nav_entry {
     char key[513];
     char kind[32];
     char title[192];
+    char artist[192];
+    char artwork_ref[256];
+    char artwork_sha256[96];
+    char artwork_handle[64];
+    char artwork_key[384];
+    char recording_id[128];
+    char release_id[128];
+    bool has_preview;
 } mzt_ext_nav_entry;
 
 typedef struct mzt_ext_visit {
@@ -1017,6 +1025,7 @@ typedef struct mzt_visible_row_meta {
     bool is_dir;
     bool is_separator;
     bool is_skeleton;
+    bool is_held;
     bool renders_artwork;
     uint8_t fallback_kind; /* mzt_art_fallback_kind rendered in this frame */
     char occurrence_id[128];
@@ -1292,6 +1301,29 @@ typedef struct mzt_settings_hub {
     char error[128];
 } mzt_settings_hub;
 
+typedef enum mzt_prefetch_kind {
+    MZT_PREFETCH_NONE = 0,
+    MZT_PREFETCH_NAV_PLAYLISTS,
+    MZT_PREFETCH_NAV_HISTORY,
+    MZT_PREFETCH_NAV_FILES,
+    MZT_PREFETCH_NAV_EXTENSIONS,
+    MZT_PREFETCH_SIDEBAR_PLAYLIST,
+} mzt_prefetch_kind;
+
+typedef struct mzt_prefetch_state {
+    mzt_prefetch_kind target_kind;
+    int64_t target_id;
+    char target_core_id[128];
+    double since_ms;
+    uint64_t deadline_ns;
+    mzt_prefetch_kind inflight_kind;
+    int64_t inflight_id;
+    char inflight_core_id[128];
+    mzt_prefetch_kind queued_kind;
+    int64_t queued_id;
+    char queued_core_id[128];
+} mzt_prefetch_state;
+
 /* The active window is retained independently of the scrollable Queue page. */
 enum { MZT_NOW_ROWS = 6, MZT_NOW_ART_PX = 512 };
 typedef struct mzt_now_queue {
@@ -1564,8 +1596,25 @@ struct mzt_ui {
     int pl_sb_sel_cap;
     int pl_sb_sel_anchor;
     int pl_sb_focus_row;
+    int pl_sb_press_row;
+    bool pl_sb_press_shift;
+    bool pl_sb_press_ctrl;
     bool playlist_items_focused;
     enum { MZT_PL_SAVED, MZT_PL_NEWEST, MZT_PL_OLDEST } playlist_sort;
+    double pl_hold_scroll_y;
+    double pl_switch_since_ms;
+    int64_t pl_switch_target_id;
+    char pl_switch_target_core_id[128];
+    bool pl_switch_holding;
+    bool pl_reset_scroll_on_load;
+    uint64_t pl_connect_prefetch_conn;
+    uint64_t pl_connect_prefetch_rev;
+    int64_t pl_connect_prefetch_id;
+    char pl_connect_prefetch_core_id[128];
+    bool pl_sb_loading_skel;
+    gishur_box pl_sb_skel_box;
+    bool history_loading_skel;
+    gishur_box history_skel_box;
 
     /* Files per-directory selection memory & hint bar close hit box */
     mzt_dir_mem_entry *files_dir_mem;
@@ -1617,6 +1666,10 @@ struct mzt_ui {
     gishur_box hover_box;
     int hover_album_play_idx;
     gishur_box hover_album_play_box;
+    bool window_focused;
+    double last_wheel_ms;
+    mzt_prefetch_state prefetch;
+    uint64_t prefetch_expire_deadline_ns;
 
     /* Menu bar, anchored context menus, modals & floating popovers */
     int open_menu_idx; /* -1 or 0..9 */
@@ -2081,12 +2134,15 @@ struct mzt_ui {
 
     bool live_playlists_requested;
     uint64_t live_seen_playlists_rev;
+    uint64_t live_seen_playlist_list_rev;
+    char live_store_generation[96];
     int64_t live_playlist_tracks_id_sent;
     char live_playlist_tracks_core_sent[128];
     char live_snapshot_key_sent[128];
 
     bool live_files_roots_requested;
     bool live_files_list_requested;
+    bool live_files_active;
     bool live_files_freeroam_sent;
     char live_files_dir_sent[PATH_MAX];
 
@@ -2357,12 +2413,17 @@ void mzt_emit_skel_bar(mzt_ui *ui, uint32_t elem, float x, float y, float w, flo
                        float fade, uint16_t clip);
 void mzt_emit_skel_table_row(mzt_ui *ui, uint32_t row_elem, const gishur_box *row_box,
                              const gishur_frame *gf, int abs_row, float fade, uint16_t clip);
+void mzt_emit_skel_table_row_ex(mzt_ui *ui, uint32_t row_elem, const gishur_box *row_box,
+                                const gishur_frame *gf, int abs_row, float fade,
+                                bool show_index_num, uint16_t clip);
 void mzt_emit_skel_ext_table_row(mzt_ui *ui, uint32_t elem, float content_x, float ry,
                                  float content_w, float row_h, int abs_row,
                                  const mzt_col_table *tbl, const mzt_col_solved *solved,
                                  const float rel_xs[MZT_MAX_TABLE_COLS], float fade, uint16_t clip);
 void mzt_emit_skel_rs_queue_row(mzt_ui *ui, uint32_t elem, const gishur_box *b,
                                 int abs_row, float fade, uint16_t clip);
+void mzt_emit_skel_rs_queue_row_ex(mzt_ui *ui, uint32_t elem, const gishur_box *b,
+                                   int abs_row, float fade, bool show_index_num, uint16_t clip);
 void mzt_emit_skel_card(mzt_ui *ui, uint32_t elem, const gishur_box *card_box,
                         float cover_sz, int abs_idx, float fade, uint16_t clip);
 void mzt_emit_skel_hero(mzt_ui *ui, uint32_t elem, const gishur_box *hero_box,
@@ -2429,6 +2490,12 @@ bool mzt_observed_toggle(mzt_ui *ui, int group, const char *digest);
 int mzt_observed_group_index(mzt_ui *ui, const mzt_json *summary);
 const char *mzt_obs_text(const mzt_json *row, const char *key);
 bool mzt_playlist_rows_current(const mzt_ui *ui, const mzt_ipc_state *st);
+bool mzt_playlist_edits_allowed(const mzt_ui *ui, const mzt_ipc_state *st);
+void mzt_prefetch_cancel_hover(mzt_ui *ui);
+void mzt_prefetch_update_hover(mzt_ui *ui, const mzt_ipc_state *st, float mx, float my, double now_ms);
+void mzt_prefetch_head_start(mzt_ui *ui, mzt_ipc *ipc, mzt_prefetch_kind kind,
+                             int64_t id, const char *core_id, double now_ms);
+void mzt_playlist_begin_switch(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, double now_ms);
 int mzt_playlist_source_row(const mzt_ui *ui, const mzt_ipc_state *st, int row);
 int mzt_playlist_display_row(const mzt_ui *ui, const mzt_ipc_state *st, int source);
 bool mzt_pl_sb_selectable(const mzt_pl_sb_entry *entry);

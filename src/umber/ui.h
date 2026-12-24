@@ -60,6 +60,12 @@ size_t mzt_ui_list_skins(const mzt_ui *ui, char (*out_names)[64], size_t max_nam
  * Returns true if a redraw is needed (0% idle CPU when settled). */
 bool mzt_ui_tick(mzt_ui *ui, double now_ms);
 
+/* Updates window focus state used to gate hover prefetch (never freezes skeleton shimmer). */
+void mzt_ui_set_window_focused(mzt_ui *ui, bool focused);
+
+/* Returns ms until the next hover prefetch debounce or buffer expiration deadline. */
+int mzt_prefetch_wait_ms(const mzt_ui *ui, int limit_ms);
+
 /* Returns true while any smooth scroll, drag interaction, or active animation requires display-rate pacing. */
 bool mzt_ui_is_animating(const mzt_ui *ui);
 

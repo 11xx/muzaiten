@@ -400,6 +400,7 @@ static void rows(mzt_access *a, const char *parent, bool sidebar) {
             }
             continue;
         }
+        if (r->is_held) continue;
         int j = r->global_index;
         bool selected = sidebar ? ush_selection_contains(u->rs_queue_sel, (size_t)j) :
             mzt_sel_contains(u, j) || (u->view == MZT_VIEW_FILES && !i && u->selected_row < 0 && !u->selected_row_count);
@@ -488,6 +489,9 @@ static void playlists(mzt_access *a, const char *p) {
     }
     gishur_box vp = box(a, ID_PL_SB_VIEWPORT);
     const char *list = node(a, p, vp, "playlists/sidebar", "list", "Playlists and saved queues", "", ENABLED, SCROLL);
+    if (list && u->pl_sb_loading_skel && u->pl_sb_skel_box.width >= 1.0f && u->pl_sb_skel_box.height >= 1.0f) {
+        node(a, list, u->pl_sb_skel_box, "playlists/sidebar-loading", "status", "Loading playlists", "", ENABLED, 0);
+    }
     for (int i = 0; list && i < u->vis_pl_sb_count; ++i) {
         int j = u->vis_pl_sb_indices[i];
         if (j < 0 || j >= u->pl_sb_count) continue;
@@ -591,6 +595,10 @@ static void history(mzt_access *a, const char *p) {
             continue;
         }
         node(a, parent, b, id, role, name, "", flags, actions);
+    }
+    if (list && tab == 0 && u->history_loading_skel &&
+        u->history_skel_box.width >= 1.0f && u->history_skel_box.height >= 1.0f) {
+        node(a, list, u->history_skel_box, "history/list-loading", "status", "Loading tracks", "", ENABLED, 0);
     }
 }
 

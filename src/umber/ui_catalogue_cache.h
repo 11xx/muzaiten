@@ -30,6 +30,10 @@ bool mzt_catalogue_refresh(mzt_catalogue_cache *cache, mzt_ipc *ipc, mzt_ipc_sta
 void mzt_catalogue_publish(mzt_catalogue_cache *cache, mzt_ipc_state *s);
 void mzt_catalogue_tick(mzt_catalogue_cache *cache, mzt_ipc *ipc, mzt_ipc_state *s,
                         const mzt_paths *paths, double now, bool visible);
+bool mzt_catalogue_prefetch_saved(mzt_catalogue_cache *cache, mzt_ipc_state *s,
+                                  const mzt_paths *paths, const char *ext_id,
+                                  const char *conn_id, uint64_t generation,
+                                  const char *dest);
 void mzt_catalogue_identity(const mzt_ext_item *row, char out[65]);
 
 #endif
