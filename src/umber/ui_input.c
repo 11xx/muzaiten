@@ -1503,9 +1503,9 @@ int mzt_rs_queue_row_height(const mzt_ui *ui) {
 }
 
 static const mzt_track *rs_queue_track_at(const mzt_ipc_state *st, int row) {
-    if (row < 0 || row >= st->queue_total ||
-        (st->conn != MZT_CONN_DEMO && (st->conn != MZT_CONN_CONNECTED || !st->initial_queue_done ||
-                                     st->queue_slice_revision != st->queue_revision))) return NULL;
+    if (row < 0 || row >= st->queue_total || !mzt_queue_slice_current(st)) {
+        return NULL;
+    }
     const mzt_track *track = mzt_ipc_queue_item_at(st, row);
     return track != NULL && track->index == row ? track : NULL;
 }
@@ -2118,10 +2118,8 @@ void mzt_rs_queue_cancel_action(mzt_ui *ui) {
 }
 
 void mzt_rs_queue_sync(mzt_ui *ui, const mzt_ipc_state *st) {
-    int total = (st->conn == MZT_CONN_DEMO || (st->conn == MZT_CONN_CONNECTED && st->initial_queue_done))
-        && st->queue_total > 0 ? st->queue_total : 0;
-    bool slice_ready = (st->conn == MZT_CONN_DEMO) ||
-        (st->conn == MZT_CONN_CONNECTED && st->initial_queue_done && st->queue_slice_revision == st->queue_revision);
+    int total = mzt_queue_slice_owned(st) && st->queue_total > 0 ? st->queue_total : 0;
+    bool slice_ready = mzt_queue_slice_current(st);
     bool changed = (ui->rs_queue_conn != st->conn || ui->rs_queue_incarnation != st->incarnation ||
                     ui->rs_queue_revision != st->queue_revision || ui->rs_queue_total != total);
 
@@ -2317,6 +2315,14 @@ static void rs_queue_select(mzt_ui *ui, int row, uint32_t mods) {
 
 static void rs_queue_nav(mzt_ui *ui, mzt_ipc *ipc, int delta, bool shift) {
     if (ui->rs_queue_total == 0) return;
+    if (!mzt_queue_slice_current(mzt_ipc_get_state(ipc))) {
+        /* Home and End can still reveal the header or footer without targeting a cached row. */
+        if (delta == INT_MAX || delta == -INT_MAX) {
+            mzt_smooth_cancel(&ui->rs_queue_smooth);
+            ui->rs_queue_scroll_y = delta > 0 ? ui->last_rs_queue_real_max_scroll : 0.0;
+        }
+        return;
+    }
     int cur = rs_queue_focus_row(ui);
     int64_t next_row = (int64_t)cur + delta;
     int next = next_row < 0 ? 0 : next_row >= ui->rs_queue_total ? ui->rs_queue_total - 1 : (int)next_row;
@@ -2405,7 +2411,8 @@ void mzt_rs_queue_step_action(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     mzt_rs_queue_action *op = ui->rs_queue_action;
     if (op == NULL) return;
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
-    if (now_ms >= op->deadline_ms || !mzt_rs_queue_focused(ui) || mzt_has_any_overlay(ui)) {
+    if (now_ms >= op->deadline_ms || !mzt_rs_queue_focused(ui) || mzt_has_any_overlay(ui) ||
+        !mzt_queue_slice_current(st)) {
         if (now_ms >= op->deadline_ms) mzt_ui_set_notice(ui, "Queue rows could not be loaded");
         mzt_rs_queue_cancel_action(ui);
         return;
@@ -2477,7 +2484,10 @@ static void rs_queue_start_action(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win,
     size_t single = (size_t)row;
     bool one = rs_queue_single_action(action);
     const size_t *rows = one ? &single : ush_selection_indices(ui->rs_queue_sel, &count);
-    if (ipc == NULL || count == 0U || (one && (row < 0 || row >= ui->rs_queue_total))) return;
+    if (ipc == NULL || !mzt_queue_slice_current(mzt_ipc_get_state(ipc)) || count == 0U ||
+        (one && (row < 0 || row >= ui->rs_queue_total))) {
+        return;
+    }
     mzt_rs_queue_cancel_action(ui);
     if (one) {
         const mzt_track *track = rs_queue_track_at(mzt_ipc_get_state(ipc), row);
@@ -2553,6 +2563,9 @@ static bool rs_queue_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod,
     case SDLK_END: delta = INT_MAX; break;
     case SDLK_A:
         if (!ctrl || shift) return false;
+        if (!mzt_queue_slice_current(mzt_ipc_get_state(ipc))) {
+            return true;
+        }
         rs_queue_end_drag(ui);
         mzt_rs_queue_cancel_action(ui);
         (void)ush_selection_select_all(ui->rs_queue_sel, (size_t)ui->rs_queue_total);
@@ -5820,7 +5833,7 @@ bool mzt_ui_open_context_menu_at(mzt_ui *ui, float mx, float my, const mzt_ipc_s
         int i = (int)(rhit - ID_RS_QUEUE_ROW_BASE);
         const mzt_visible_row_meta *rm = &ui->vis_rs_rows[i];
         if (st == NULL) return false;
-        if (rm->is_skeleton) return false;
+        if (rm->is_skeleton || rm->is_held) return false;
         if (rm->is_separator || rm->global_index < 0) {
             ui->lib_focus_panel = MZT_LP_QUEUE;
             mzt_blur_all_text_inputs(ui);
@@ -6007,7 +6020,7 @@ static bool exec_ctx_item(mzt_ui *ui, const mzt_ctx_item *item_ptr, mzt_ipc *ipc
         (mzt_ctx_action)it.action_id != MZT_CTX_QUEUE_HIDE_SEPARATOR &&
         (mzt_ctx_action)it.action_id != MZT_CTX_QUEUE_CANCEL_RADIO &&
         (mzt_ctx_action)it.action_id != MZT_CTX_QUEUE_RETRY_RADIO) {
-        if (st != NULL && (ui->rs_queue_conn != st->conn ||
+        if (st != NULL && ((t_row >= 0 && !mzt_queue_slice_current(st)) || ui->rs_queue_conn != st->conn ||
             ui->rs_queue_incarnation != st->incarnation || ui->rs_queue_revision != st->queue_revision)) {
             mzt_rs_queue_sync(ui, st);
             return true;
@@ -10694,6 +10707,9 @@ static bool dispatch_scope_library(mzt_ui *ui, const char *act, mzt_ipc *ipc,
     if (strcmp(act, "add_to_queue") == 0 || strcmp(act, "play_next") == 0 ||
         strcmp(act, "add_to_playlist") == 0) {
         if (mzt_rs_queue_focused(ui)) {
+            if (!st || !mzt_queue_slice_current(st)) {
+                return true;
+            }
             if (strcmp(act, "add_to_playlist") == 0) {
                 rs_queue_start_action(ui, ipc, win, CTX_TRACK_ADD_PLAYLIST, -1, -1);
             } else if (strcmp(act, "play_next") == 0 && st != NULL) {
@@ -13494,7 +13510,7 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             rs_queue_end_drag(ui);
             mzt_rs_queue_cancel_action(ui);
             const mzt_visible_row_meta *rm = &ui->vis_rs_rows[hit_id - ID_RS_QUEUE_ROW_BASE];
-            if (rm->is_skeleton || rm->is_separator || rm->global_index < 0) return true;
+            if (rm->is_skeleton || rm->is_held || rm->is_separator || rm->global_index < 0) return true;
             int row = rm->global_index;
             const mzt_track *track = rs_queue_track_at(st, row);
             if (track == NULL || rm->occurrence_id[0] == '\0' ||

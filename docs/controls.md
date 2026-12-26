@@ -105,6 +105,10 @@ The queue view and the library's queue sidebar share these keys:
 - `Shift+N` / `Shift+P` move the selected rows one place down / up; a
   contiguous selection moves as a block, otherwise the cursor row moves
 
+While the sidebar refreshes after a queue edit such as **Play Next**, cached
+tracks stay visible. Wait for the refresh to finish before selecting, playing
+or moving those rows.
+
 Playing a track keeps the queue where it is and moves the cursor to the
 playing row, scrolling only when that row is off screen. `1` and `o` in the
 queue view center the playing row. Clicking the player bar's buttons and
@@ -272,7 +276,9 @@ confirm or `Esc` to cancel. Changes apply to the next play.
   replacing a token. **Session only** keeps the credential until Muzaiten
   exits. **Create vault…**, **Unlock vault…** and **Lock vault** manage the
   profile’s vault. **Refresh status** checks storage. **Resume scrobbling**
-  retries the credential and resumes delivery when enabled and online.
+  appears for an enabled destination with a saved credential and a recorded
+  error. It retries the credential and resumes delivery when online. Use the
+  row switch to enable a disabled destination.
   **Disconnect** confirms removal of the active credential and any retained
   settings copy for that destination. Its pending listens stay queued.
 - **Last.fm API settings…** configures Last.fm application credentials.

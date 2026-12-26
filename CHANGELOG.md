@@ -1117,6 +1117,11 @@
 
 ### Fixed
 
+- Keep cached queue titles visible in the Umber sidebar while **Play Next**
+  and other edits refresh the queue. Cached rows ignore input during the refresh.
+- Align scrobbler statuses and queued counts across rows. **Resume scrobbling**
+  appears only for enabled destinations with a credential and an error.
+  Turning a destination back on clears the previous error indicator.
 - Load existing Classic Umber F9 spatial pins across restarts without showing
   the overlay until F9 is pressed, save `pins.json` atomically, preserve
   unsaved notes to a sibling recovery file on external conflicts, refuse to

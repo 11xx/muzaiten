@@ -420,6 +420,7 @@ struct mzt_ipc {
     int queue_slice_req_offset;
     int queue_slice_req_limit;
     uint64_t queue_slice_req_rev;
+    uint64_t queue_first_request; /* Orders requests across store and runtime changes. */
     int last_slice_offset;
     int last_slice_limit;
     bool last_slice_around_current;
@@ -2926,6 +2927,24 @@ static void apply_scan_config(mzt_ipc_state *s, const mzt_json *config) {
 
 static void apply_stop_after_reply(mzt_ipc *c, const mzt_json *msg);
 
+static void invalidate_queue_slice(mzt_ipc *c) {
+    if (c->st.initial_queue_done) {
+        c->queue_first_request = c->next_request_id;
+        c->st.queue_count = 0;
+        if (c->st.queue_total > 0 || c->queue_slice_inflight) {
+            c->queue_refresh_needed = true;
+        }
+    }
+}
+
+static void apply_incarnation(mzt_ipc *c, const mzt_json *msg) {
+    uint64_t incarnation = mzt_json_u64(mzt_json_get(msg, "incarnation"), c->st.incarnation);
+    if (incarnation != c->st.incarnation) {
+        invalidate_queue_slice(c);
+        c->st.incarnation = incarnation;
+    }
+}
+
 static void apply_status_obj_ex(mzt_ipc *c, const mzt_json *status_obj, const mzt_json *envelope_msg) {
     if ((status_obj == NULL || status_obj->type != MZT_JSON_OBJECT) &&
         (envelope_msg == NULL || envelope_msg->type != MZT_JSON_OBJECT)) {
@@ -2978,9 +2997,7 @@ static void apply_status_obj_ex(mzt_ipc *c, const mzt_json *status_obj, const mz
         if (mzt_json_get(status_obj, "effect_watermark") != NULL) {
             s->effect_watermark = mzt_json_u64(mzt_json_get(status_obj, "effect_watermark"), s->effect_watermark);
         }
-        if (mzt_json_get(status_obj, "incarnation") != NULL) {
-            s->incarnation = mzt_json_u64(mzt_json_get(status_obj, "incarnation"), s->incarnation);
-        }
+        apply_incarnation(c, status_obj);
         const char *pi = mzt_json_str(mzt_json_get(status_obj, "play_instance_id"), NULL);
         if (pi != NULL) copy_str(s->play_instance_id, sizeof(s->play_instance_id), pi);
         const char *pis = mzt_json_str(mzt_json_get(status_obj, "play_instance_state"), NULL);
@@ -3509,13 +3526,20 @@ static void apply_radio_reasons(mzt_ipc_state *s, const mzt_json *msg) {
     }
 }
 
+static void bind_queue_slice(mzt_ipc_state *s, uint64_t revision) {
+    s->queue_slice_revision = revision;
+    s->queue_slice_connection = s->connection_generation;
+    s->queue_slice_incarnation = s->incarnation;
+    copy_str(s->queue_slice_store, sizeof s->queue_slice_store, s->store_generation);
+}
+
 static void apply_queue_reply(mzt_ipc *c, const mzt_json *msg) {
     mzt_ipc_state *s = &c->st;
     const mzt_json *tracks = mzt_json_get(msg, "tracks");
     bool has_tracks = tracks != NULL && tracks->type == MZT_JSON_ARRAY;
     uint64_t revision = mzt_json_u64(mzt_json_get(msg, "revision"),
         mzt_json_u64(mzt_json_get(msg, "queue_revision"), s->queue_revision));
-    if (has_tracks && s->initial_queue_done && revision < s->queue_revision) {
+    if (has_tracks && mzt_queue_slice_owned(s) && revision < s->queue_revision) {
         c->queue_refresh_needed = true;
         return;
     }
@@ -3567,7 +3591,7 @@ static void apply_queue_reply(mzt_ipc *c, const mzt_json *msg) {
     size_t prev_queue_count = s->queue_count;
     s->server_sliced_queue = sliced;
     s->queue_slice_offset = slice_off;
-    s->queue_slice_revision = revision;
+    bind_queue_slice(s, revision);
     s->queue_total = total;
     s->queue_count = count;
 
@@ -5347,6 +5371,7 @@ static void ipc_set_store_generation(mzt_ipc *c, const char *gen) {
     mzt_ipc_state *s = &c->st;
     if (strcmp(s->store_generation, gen) == 0) return;
     const bool had_generation = (s->store_generation[0] != '\0');
+    invalidate_queue_slice(c);
     copy_str(s->store_generation, sizeof(s->store_generation), gen);
     if ((s->loaded_playlist_id > 0 || s->loaded_playlist_core_id[0] != '\0' || s->playlist_track_count > 0U) &&
         strcmp(s->loaded_playlist_store_generation, gen) != 0) {
@@ -6507,7 +6532,14 @@ static void apply_scrobbler_switch(mzt_ipc_state *s, const char *key, bool value
     }
     for (size_t i = 0; i < s->scrobbler_count; ++i) {
         if (!strcmp(s->scrobblers[i].id, key)) {
-            s->scrobblers[i].enabled = value;
+            mzt_scrobbler_dest *dest = &s->scrobblers[i];
+            if (dest->enabled != value && strcmp(dest->health, "busy")) {
+                dest->can_resume = false;
+                dest->last_error[0] = 0;
+                dest->status_text[0] = 0;
+                dest->health[0] = 0;
+            }
+            dest->enabled = value;
             return;
         }
     }
@@ -9276,9 +9308,7 @@ static void apply_diag_reply(mzt_ipc *c, const mzt_json *msg) {
     if (mzt_json_get(msg, "queue_revision") != NULL) {
         s->queue_revision = mzt_json_u64(mzt_json_get(msg, "queue_revision"), s->queue_revision);
     }
-    if (mzt_json_get(msg, "incarnation") != NULL) {
-        s->incarnation = mzt_json_u64(mzt_json_get(msg, "incarnation"), s->incarnation);
-    }
+    apply_incarnation(c, msg);
     const char *gen = mzt_json_str(mzt_json_get(msg, "generation"), NULL);
     if (gen == NULL || gen[0] == '\0') gen = mzt_json_str(mzt_json_get(msg, "store_generation"), NULL);
     if (gen != NULL && gen[0] != '\0') ipc_set_store_generation(c, gen);
@@ -9901,6 +9931,9 @@ static bool handle_control_message(mzt_ipc *c, const mzt_json *msg, const char *
     const char *cmd_label = pr.cmd_name[0] != '\0' ? pr.cmd_name : "ipc";
     if (pr.kind == REQ_QUEUE) {
         c->queue_slice_inflight = false;
+        if (pr.req_id < c->queue_first_request) {
+            return true;
+        }
     }
     if (pr.kind == REQ_PLAYLIST_ALBUMS) s->album_write_pending = false;
     if (pr.kind == REQ_SCROBBLER_CLEAR || pr.kind == REQ_SCROBBLER_RETRY || pr.kind == REQ_HISTORY_SCROBBLE) {
@@ -10377,7 +10410,7 @@ static bool handle_control_message(mzt_ipc *c, const mzt_json *msg, const char *
         const char *gen = mzt_json_str(mzt_json_get(msg, "generation"), "");
         if (gen[0] == '\0') gen = mzt_json_str(mzt_json_get(msg, "store_generation"), "");
         if (gen[0] != '\0') ipc_set_store_generation(c, gen);
-        s->incarnation = mzt_json_u64(mzt_json_get(msg, "incarnation"), s->incarnation);
+        apply_incarnation(c, msg);
         s->queue_revision = mzt_json_u64(mzt_json_get(msg, "queue_revision"), s->queue_revision);
         s->effect_watermark = mzt_json_u64(mzt_json_get(msg, "effect_watermark"), s->effect_watermark);
         telemetry_apply_wire(c, msg, true);
@@ -12149,6 +12182,7 @@ void mzt_ipc_load_bench_fixture(mzt_ipc *c) {
     s->queue_items = (mzt_track *)calloc(n_queue, sizeof(*s->queue_items));
     s->queue_cap = s->queue_items != NULL ? n_queue : 0U;
     s->queue_count = s->queue_cap;
+    bind_queue_slice(s, s->queue_revision);
     s->queue_slice_offset = 0;
     s->queue_total = (int)s->queue_count;
     s->queue_generated_start_index = -1;
@@ -12529,7 +12563,7 @@ bool mzt_ipc_queue_window(mzt_ipc *c, int first_visible, int vis_count) {
 
     int have_lo = c->st.queue_slice_offset;
     int have_hi = c->st.queue_slice_offset + (int)c->st.queue_count;
-    bool current = c->st.queue_slice_revision == c->st.queue_revision;
+    bool current = mzt_queue_slice_current(&c->st);
 
     if (total <= 512) {
         if (current && have_lo == 0 && have_hi >= total) return false;

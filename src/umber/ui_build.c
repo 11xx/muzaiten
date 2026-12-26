@@ -1955,9 +1955,11 @@ static void emit_scrobbler_status(mzt_ui *ui, const mzt_scrobbler_dest *sd, cons
         return;
     }
 
-    float top_y = box->y + 6.0f;
-    mzt_emit_fill_xywh(ui, elem + 5U, box->x + 2.0f, top_y + 9.0f, 7.0f, 7.0f, 3.5f, dot_col, clip);
-    gishur_box stb = hist_box(box->x + 14.0f, top_y, fmaxf(32.0f, box->width - 14.0f), 25.0f);
+    const float status_h = 25.0f, gap = 2.0f, count_h = 18.0f;
+    float top_y = box->y + floorf((box->height - status_h - gap - count_h) * 0.5f);
+    gishur_box stb = hist_box(box->x + 14.0f, top_y, box->width - 14.0f, status_h);
+    mzt_emit_fill_xywh(ui, elem + 5U, box->x + 2.0f, top_y + (status_h - 7.0f) * 0.5f,
+                       7.0f, 7.0f, 3.5f, dot_col, clip);
     if (sd->can_adopt || sd->can_resume) {
         (void)hist_push_clipped_hit(ui, MZT_HHIT_SCROB_CREDENTIAL_ACTION, &stb, vp, row, sd->can_adopt ? 1 : 0);
         bool ahov = allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, vp) &&
@@ -1970,7 +1972,7 @@ static void emit_scrobbler_status(mzt_ui *ui, const mzt_scrobbler_dest *sd, cons
                       has_err ? th->err_red : (sd->enabled ? th->text_primary : th->text_muted),
                       false, false, clip);
     }
-    gishur_box qb = hist_box(box->x + 14.0f, box->y + 33.0f, fmaxf(32.0f, box->width - 14.0f), 18.0f);
+    gishur_box qb = hist_box(stb.x, top_y + status_h + gap, stb.width, count_h);
     mzt_emit_text(ui, elem + 6U, &qb, q_txt, STYLE_CAPTION, q_col, false, false, clip);
 }
 
@@ -2105,11 +2107,9 @@ static void emit_scrobbler_row(mzt_ui *ui, const mzt_ipc_state *ipc, mzt_history
     float tools_left = rb->x + rb->width - pad_x - tools_w;
     float flex_w = fmaxf(120.0f, tools_left - cur_x - gap);
     float col_gap = compact_key ? 8.0f : 12.0f;
-    float status_min = (sd->can_adopt || sd->can_resume) ? (compact_key ? 154.0f : 184.0f)
-                                                         : (compact_key ? 116.0f : 152.0f);
+    float status_min = compact_key ? 154.0f : 184.0f;
     float status_max = compact_key ? 204.0f : 248.0f;
-    float status_frac = (sd->can_adopt || sd->can_resume) ? 0.44f : 0.37f;
-    float status_w = fminf(status_max, fmaxf(status_min, (flex_w - col_gap) * status_frac));
+    float status_w = fminf(status_max, fmaxf(status_min, (flex_w - col_gap) * 0.44f));
     status_w = fminf(status_w, fmaxf(60.0f, flex_w - col_gap - 80.0f));
     float id_w = fmaxf(80.0f, flex_w - col_gap - status_w);
 
@@ -7511,7 +7511,9 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
     if (facet_vis > facet_cap) facet_vis = facet_cap;
 
     int rs_q_row_h = mzt_rs_queue_row_height(ui);
-    int rs_q_total = ui->rs_queue_total;
+    bool rs_owned = mzt_queue_slice_owned(ipc);
+    bool rs_current = mzt_queue_slice_current(ipc);
+    int rs_q_total = rs_owned ? ui->rs_queue_total : 0;
     int rs_q_sep = (queue_sep > 0 && (queue_sep < rs_q_total || (eff_rs != NULL && queue_sep <= rs_q_total))) ? queue_sep : -1;
     int rs_q_real_vis_total = 0;
     int rs_q_vis_total = 0;
@@ -12068,13 +12070,12 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 int rat = 0;
                 const mzt_track *qt = NULL;
                 mzt_track rs_seed_fallback;
-                if (eff_rs != NULL && qi == 0 &&
+                if (rs_owned && eff_rs != NULL && qi == 0 &&
                     ipc->conn == MZT_CONN_CONNECTED &&
                     ipc->queue_slice_revision != ipc->queue_revision &&
                     (ipc->queue_total == 1 || (radio_pending && rs_q_sep == 1))) {
                     qt = mzt_ipc_queue_item_for_radio_seed(ipc, eff_rs, &rs_seed_fallback);
-                } else if (ipc->conn == MZT_CONN_DEMO || ipc->queue_slice_revision == ipc->queue_revision ||
-                           (radio_pending && rs_q_sep > 0 && qi < rs_q_sep)) {
+                } else if (rs_current || (rs_owned && (!eff_rs || (radio_pending && rs_q_sep > 0 && qi < rs_q_sep)))) {
                     qt = mzt_ipc_queue_item_at(ipc, qi);
                 }
                 if (qt != NULL) {
@@ -12117,6 +12118,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 if (mzt_ui_ensure_vis_rs_rows(ui, ui->vis_rs_row_count + 1)) {
                     rs_rm = &ui->vis_rs_rows[ui->vis_rs_row_count++];
                     memset(rs_rm, 0, sizeof(*rs_rm));
+                    rs_rm->is_held = !rs_current;
                     rs_rm->global_index = qi;
                     rs_rm->catalog_index = qi;
                     rs_rm->is_dir = false;

@@ -656,6 +656,37 @@ void RuntimeIpcV2Test::slice5DialogsAndScrobblers()
             return jStr(ev, std::string("domain")) == std::string("scrobble");
         }));
 
+        const auto destinationStatus = [&] {
+            const Json status = admin.request("scrobblers-status");
+            for (const auto &row : jArr(status, "destinations")) {
+                if (jStr(row, "id") == destId) return row;
+            }
+            return Json::object();
+        };
+        const Json healthy = destinationStatus();
+        NT_VERIFY(jBool(healthy, "enabled") && jBool(healthy, "token_set"));
+        NT_VERIFY(healthy.contains("can_resume") && !jBool(healthy, "can_resume"));
+
+        // The fixture's loopback endpoint has no listener.
+        const Json failed = admin.request("scrobbler-test", {{"id", destId}});
+        NT_VERIFY(jBool(failed, "ok") && !jBool(failed, "passed"));
+        const Json errored = destinationStatus();
+        NT_VERIFY(!jStr(errored, "last_error").empty() && jBool(errored, "can_resume"));
+
+        NT_VERIFY(jBool(admin.request("scrobbler-set-enabled", {{"id", destId}, {"enabled", false}}), "ok"));
+        const Json disabled = destinationStatus();
+        NT_VERIFY(!jBool(disabled, "enabled") && jBool(disabled, "token_set"));
+        NT_VERIFY(disabled.contains("can_resume") && !jBool(disabled, "can_resume"));
+        NT_COMPARE(jStr(disabled, "status_text"), std::string("Disabled"));
+        NT_VERIFY(jStr(disabled, "last_error").empty());
+
+        NT_VERIFY(jBool(admin.request("scrobbler-set-enabled", {{"id", destId}, {"enabled", true}}), "ok"));
+        const Json restored = destinationStatus();
+        NT_VERIFY(jBool(restored, "enabled") && !jBool(restored, "can_resume"));
+        NT_VERIFY(jStr(restored, "last_error").empty());
+        NT_COMPARE(jStr(restored, "health"), jStr(healthy, "health"));
+        NT_COMPARE(jStr(restored, "status_text"), jStr(healthy, "status_text"));
+
         // Update credentials (dedup bypassed + secret never echoed).
         const Json credRep = admin.request(std::string("scrobbler-credentials-set"), {
             {std::string("id"), destId},

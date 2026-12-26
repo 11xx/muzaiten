@@ -1321,6 +1321,9 @@ typedef struct mzt_ipc_state {
     size_t queue_cap;
     int queue_slice_offset;
     uint64_t queue_slice_revision; /* Ordering represented by queue_items. */
+    uint64_t queue_slice_connection;
+    uint64_t queue_slice_incarnation;
+    char queue_slice_store[96];
     int queue_total;
     int queue_generated_start_index;
     bool queue_generated_start_known;
@@ -1721,6 +1724,20 @@ const mzt_ipc_state *mzt_ipc_get_state(const mzt_ipc *c);
 
 /* Smooth 60 fps elapsed playback position interpolated from status.timebase. */
 double mzt_ipc_interpolated_elapsed_sec(const mzt_ipc_state *st, double now_ms);
+
+static inline bool mzt_queue_slice_owned(const mzt_ipc_state *st) {
+    if (!st) {
+        return false;
+    }
+    return st->conn == MZT_CONN_DEMO ||
+           (st->conn == MZT_CONN_CONNECTED && st->initial_queue_done &&
+            st->queue_slice_connection == st->connection_generation && st->queue_slice_incarnation == st->incarnation &&
+            !strcmp(st->queue_slice_store, st->store_generation));
+}
+
+static inline bool mzt_queue_slice_current(const mzt_ipc_state *st) {
+    return mzt_queue_slice_owned(st) && (st->conn == MZT_CONN_DEMO || st->queue_slice_revision == st->queue_revision);
+}
 
 static inline bool mzt_queue_busy(const mzt_ipc_state *st) {
     return st->dynamic_queue_loading || st->queue_more_pending;

@@ -1243,6 +1243,88 @@ static bool smoke_rs_ctx(mzt_ui *ui, mzt_ipc *ipc, const char *label) {
     return false;
 }
 
+static bool smoke_sidebar_refresh(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd, int fd, int width, int height) {
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    mzt_ipc_state *snapshot = malloc(sizeof *snapshot);
+    mzt_access *access = mzt_access_create();
+    umber_frame frame = {0};
+    gishur_box row = {0};
+    char wire[4096];
+    bool ok = false;
+    if (!snapshot || !access || !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, ID_RS_QUEUE_ROW_BASE, "Track 000") ||
+        !smoke_frame_has_text(&frame, ID_RS_QUEUE_ROW_BASE + 1U, "Track 001") ||
+        !mzt_ui_find_node_box(ui, ID_RS_QUEUE_ROW_BASE, &row)) {
+        goto done;
+    }
+    const ush_access_tree *tree = mzt_access_build(access, ui, st, width, height, true);
+    if (!tree) {
+        goto done;
+    }
+    for (size_t i = 0; i < tree->count; ++i) {
+        if (strstr(tree->nodes[i].id, "/queue-row[")) {
+            goto done;
+        }
+    }
+    float x = row.x + 36.0f;
+    float y = row.y + row.height * 0.5f;
+    (void)smoke_peer_drain(fd, ipc, wire, sizeof wire);
+    send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, x, y, 2);
+    send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_LEFT, x, y, 2);
+    send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_RIGHT, x, y, 1);
+    send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_RIGHT, x, y, 1);
+    send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, x, y, 1);
+    send_mouse_move_ev(ui, ipc, x, y + 60, SDL_BUTTON_LMASK);
+    send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_LEFT, x, y + 60, 1);
+    send_key_ev(ui, ipc, SDLK_HOME, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL);
+    send_key_ev(ui, ipc, SDLK_DELETE, SDL_KMOD_NONE);
+    if (ui->ctx_menu.open || ui->rs_queue_drag_active || ui->rs_queue_action || ush_selection_count(ui->rs_queue_sel) ||
+        smoke_peer_drain(fd, ipc, wire, sizeof wire)) {
+        goto done;
+    }
+
+    *snapshot = *st;
+    snapshot->queue_generated_start_known = true;
+    for (int divider = 1; divider <= 2; ++divider) {
+        snapshot->queue_total = divider == 1 ? st->queue_total + 1 : 4;
+        snapshot->queue_generated_start_index = divider;
+        if (!mzt_ui_build_frame(ui, width, height, snapshot, rnd, &frame) ||
+            !smoke_frame_has_text(&frame, ID_RS_QUEUE_ROW_BASE + (divider == 1 ? 2U : 1U), "Track 001") ||
+            !smoke_frame_has_text(&frame, ID_RS_QUEUE_ROW_BASE + 4U, "Track 003")) {
+            goto done;
+        }
+    }
+    for (int which = 0; which < 4; ++which) {
+        *snapshot = *st;
+        snapshot->queue_revision = st->queue_slice_revision;
+        switch (which) {
+        case 0:
+            snapshot->conn = MZT_CONN_DISCONNECTED;
+            break;
+        case 1:
+            ++snapshot->connection_generation;
+            break;
+        case 2:
+            ++snapshot->incarnation;
+            break;
+        case 3:
+            strcpy(snapshot->store_generation, "other-store");
+            break;
+        }
+        if (!mzt_ui_build_frame(ui, width, height, snapshot, rnd, &frame) ||
+            smoke_frame_has_text(&frame, ID_RS_QUEUE_ROW_BASE, "Track 000")) {
+            goto done;
+        }
+    }
+    ok = mzt_ui_build_frame(ui, width, height, st, rnd, &frame);
+done:
+    mzt_access_destroy(access);
+    free(snapshot);
+    return ok;
+}
+
 static bool smoke_sidebar_queue(mzt_renderer *rnd, int width, int height) {
     struct sockaddr_un addr = {.sun_family = AF_UNIX};
     const char *dir = getenv("XDG_RUNTIME_DIR");
@@ -1376,7 +1458,18 @@ static bool smoke_sidebar_queue(mzt_renderer *rnd, int width, int height) {
     if (!smoke_rs_window(fd, ipc, 0, 512, 2) || st->queue_revision != 3U ||
         st->queue_slice_revision != 2U) goto done;
     (void)smoke_peer_drain(fd, ipc, wire, sizeof(wire));
+    stage = "cached sidebar titles and inert rows during refresh";
+    if (!smoke_sidebar_refresh(ui, ipc, rnd, fd, width, height)) goto done;
+    stage = "in-flight reply from previous store";
+    if (!smoke_peer_send_and_poll(fd, ipc, "{\"type\":\"delta\",\"domain\":\"queue\","
+            "\"status\":{\"store_generation\":\"next-store\"}}") ||
+        !smoke_rs_window(fd, ipc, 0, 512, 3) || st->queue_slice_revision != 2U ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        smoke_frame_has_text(&frame, ID_RS_QUEUE_ROW_BASE, "Track 000") ||
+        !smoke_peer_drain(fd, ipc, wire, sizeof wire) || !smoke_command_id(wire, "queue")) goto done;
     if (!smoke_rs_window(fd, ipc, 0, 512, 3) || st->queue_slice_revision != 3U) goto done;
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, ID_RS_QUEUE_ROW_BASE, "Track 000")) goto done;
 
     stage = "Alt+Enter Properties ownership";
     if (!smoke_rs_key(ui, ipc, SDLK_HOME, SDL_KMOD_NONE) ||
@@ -6242,11 +6335,55 @@ static bool smoke_hist_find_hit(const mzt_ui *ui, mzt_hist_hit_kind kind, int ro
     return false;
 }
 
+static bool smoke_status_columns(mzt_ui *ui, const umber_frame *frame) {
+    gishur_box action = {0};
+    if (!smoke_hist_find_hit(ui, MZT_HHIT_SCROB_CREDENTIAL_ACTION, 1, &action)) {
+        return false;
+    }
+    for (int row = 0; row < 3; ++row) {
+        uint32_t id = ID_SCROB_ROW_BASE + (uint32_t)row * 10U;
+        const umber_command *dot = NULL;
+        const umber_command *status = NULL;
+        const umber_command *queued = NULL;
+        for (uint32_t i = 0; i < frame->count; ++i) {
+            const umber_command *cmd = &frame->commands[i];
+            if (cmd->element == id + 5U && cmd->w == 7 && cmd->h == 7) {
+                dot = cmd;
+            } else if (cmd->element == id + 5U && cmd->kind == UMBER_TEXT) {
+                status = cmd;
+            } else if (cmd->element == id + 6U && cmd->kind == UMBER_TEXT) {
+                queued = cmd;
+            }
+        }
+        gishur_box tools = {0};
+        if (!dot || !status || !smoke_hist_find_hit(ui, MZT_HHIT_SCROB_CREDS, row, &tools) ||
+            fabsf(dot->y + dot->h / 2 - status->y - status->h / 2) > 0.5f || status->x < dot->x + dot->w ||
+            status->x + status->w > tools.x || (queued && queued->x + queued->w > tools.x)) {
+            return false;
+        }
+        if (action.height == 25) {
+            if (!queued || fabsf(queued->x - action.x) > 0.5f || fabsf(queued->w - action.width) > 0.5f ||
+                fabsf(status->y + queued->y + queued->h - 2 * tools.y - tools.height) > 1.0f ||
+                status->y + status->h > queued->y || (row != 1 && (status->x != queued->x || status->w != queued->w))) {
+                return false;
+            }
+        } else if (fabsf(status->y + status->h / 2 - tools.y - tools.height / 2) > 0.5f ||
+                   (queued && status->x + status->w > queued->x)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool smoke_scrobbler_geometry_ok(mzt_ui *ui, const mzt_ipc_state *st, mzt_renderer *rnd) {
     static const int sizes[][2] = {{1280, 800}, {720, 620}, {500, 600}, {440, 600}};
     umber_frame frame;
     for (size_t si = 0U; si < sizeof(sizes) / sizeof(sizes[0]); ++si) {
         if (!mzt_ui_build_frame(ui, sizes[si][0], sizes[si][1], st, rnd, &frame)) return false;
+        if (!smoke_status_columns(ui, &frame)) {
+            fprintf(stderr, "scrobbler status columns failed at width %d\n", sizes[si][0]);
+            return false;
+        }
         if (!smoke_frame_has_text(&frame, ID_SCROB_ROW_BASE + 2U, "ListenBrainz") ||
             !smoke_frame_has_text(&frame, ID_SCROB_ROW_BASE + 12U, "Koito") ||
             !smoke_frame_has_text(&frame, ID_SCROB_ROW_BASE + 13U, "https://koito.invalid/apis/listenbrainz/1") ||
@@ -6308,11 +6445,12 @@ static bool smoke_history_footer_geometry_ok(mzt_ui *ui, const mzt_ipc_state *st
 
 static bool smoke_scrobbler_panel_layout(mzt_renderer *rnd, bool modal) {
     static const char lb[] = "{\"id\":\"listenbrainz\",\"reserved\":true,\"name\":\"ListenBrainz\","
-        "\"endpoint\":\"https://api.listenbrainz.org/1\",\"username\":\"listener\",\"health\":\"good\","
-        "\"enabled\":true,\"authenticated\":true,\"pending\":0}";
+        "\"endpoint\":\"https://api.listenbrainz.org/1\",\"username\":\"listener\",\"health\":\"bad\","
+        "\"last_error\":\"The credential could not be read because private storage is currently unavailable.\","
+        "\"enabled\":true,\"authenticated\":false,\"pending\":0}";
     static const char custom[] = "{\"id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"name\":\"Koito\","
-        "\"endpoint\":\"https://koito.invalid/apis/listenbrainz/1\",\"health\":\"good\","
-        "\"enabled\":true,\"authenticated\":true,\"pending\":2}";
+        "\"endpoint\":\"https://koito.invalid/apis/listenbrainz/1\",\"health\":\"bad\","
+        "\"can_resume\":true,\"last_error\":\"Rejected\",\"enabled\":true,\"authenticated\":true,\"pending\":2}";
     static const char busy_custom[] = "{\"id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"name\":\"Koito\","
         "\"endpoint\":\"https://koito.invalid/apis/listenbrainz/1\",\"health\":\"busy\","
         "\"enabled\":true,\"authenticated\":true,\"pending\":2}";
@@ -17662,6 +17800,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         !smoke_track_source(true, true) || !smoke_track_source(true, false)) return false;
     if (!smoke_track_entity_links(ui, rnd, width, height)) return false;
     if (!smoke_history_hydration(rnd, width, height)) return false;
+    if (!smoke_scrobbler_panel_layout(rnd, true)) return false;
     if (!smoke_scrobbler_removal(rnd, false) || !smoke_scrobbler_removal(rnd, true)) return false;
     if (!smoke_player_keyboard(rnd)) return false;
     if (!smoke_overlay_containment(rnd, width, height)) return false;

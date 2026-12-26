@@ -560,12 +560,15 @@ Json RuntimeIpcV2::serializeScrobbleDestination(const ScrobbleDestination &d, in
         const auto it = m.find(k);
         return it != m.end() ? it->second : std::move(fallback);
     };
-    const std::string lastError = findStr(m_scrobbleLastErrors, qId);
+    const bool removing = m_core.m_removingScrobblers.contains(qId);
+    const std::string lastError = d.enabled && !removing ? findStr(m_scrobbleLastErrors, qId) : std::string{};
     const std::string lastTestStatus = findStr(m_scrobbleLastTestStatus, qId);
 
     std::string statusText;
-    if (m_core.m_removingScrobblers.contains(qId)) {
+    if (removing) {
         statusText = "Removing...";
+    } else if (!d.enabled) {
+        statusText = "Disabled";
     } else if (!lastError.empty()) {
         statusText = lastError;
     } else if (!lastTestStatus.empty()) {
@@ -574,8 +577,6 @@ Json RuntimeIpcV2::serializeScrobbleDestination(const ScrobbleDestination &d, in
         statusText = "Offline (buffering locally)";
     } else if (!tokenSet) {
         statusText = "Not authenticated";
-    } else if (!d.enabled) {
-        statusText = "Disabled";
     } else if (!username.empty()) {
         statusText = std::format("Connected as {}", username);
     } else {
@@ -591,16 +592,16 @@ Json RuntimeIpcV2::serializeScrobbleDestination(const ScrobbleDestination &d, in
         storageBackend = "environment";
     }
 
-    const bool removing = m_core.m_removingScrobblers.contains(qId);
     const std::string health = removing ? "busy"
+        : !d.enabled ? "unknown"
         : offline ? "unanswered"
-        : findStr(m_scrobbleHealth, qId, !lastError.empty() || (d.enabled && !tokenSet)
+        : findStr(m_scrobbleHealth, qId, !lastError.empty() || !tokenSet
             ? "bad" : !lastTestStatus.empty() ? "good" : "unknown");
     return Json{
         {"id", d.id},
         {"health", health},
         {"can_adopt", sessStatus.legacyActive && !removing},
-        {"can_resume", tokenSet && !removing && (!d.enabled || !lastError.empty())},
+        {"can_resume", d.enabled && tokenSet && !removing && !lastError.empty()},
         {"kind", kind},
         {"type", d.type == ScrobbleDestination::Type::LastFm ? "lastfm" : "listenbrainz"},
         {"name", d.name},
@@ -779,6 +780,8 @@ Json RuntimeIpcV2::handleScrobblerSetEnabled(const Json &args)
     m_core.setScrobbleDestinations(destinations);
     if (enabled) {
         m_scrobbleLastErrors.erase(id);
+        m_scrobbleLastTestStatus.erase(id);
+        m_scrobbleHealth.erase(id);
     }
     publishDomainEvent("scrobble", {"destination_enabled"}, Json{
         {"id", id},
