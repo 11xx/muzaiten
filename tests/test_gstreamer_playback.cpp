@@ -298,6 +298,7 @@ public:
         NT_CASE(gaplessHandoffsCommitEverySuccessorAtZero)
         NT_CASE(pipelineRebuildInvalidatesArmedHandoff)
         NT_CASE(pauseDuringArmedHandoffResumesTheAudibleTrack)
+        NT_DATA_CASE(cancelledHandoffErrorCannotRestartPreroll)
         NT_CASE(playerCorePresentsEveryTrackOnceInAudibleOrder)
         NT_CASE(playNextDuringArmedHandoffChangesTheAudibleSuccessor)
         NT_CASE(hostStreamFetcherContract)
@@ -2004,6 +2005,86 @@ public:
         backend.resume();
         NT_TRY_COMPARE_WITH_TIMEOUT(advanced.count(), std::size_t{1}, 5000);
         NT_COMPARE(positionAtAdvance, std::int64_t{0});
+    }
+
+    void cancelledHandoffErrorCannotRestartPreroll_data()
+    {
+        nt::addRow("during-release", true, false);
+        nt::addRow("after-release", true, true);
+        nt::addRow("keep-open", false, false);
+    }
+
+    void cancelledHandoffErrorCannotRestartPreroll()
+    {
+        const auto [releaseOutput, delayed] = nt::fetch<bool, bool>();
+        nt::TempDir dir;
+        const auto first = dir.filePathString("outgoing.wav");
+        const auto second = dir.filePathString("successor.wav");
+        NT_VERIFY(writeToneWav(first, 440.0, 2500));
+        NT_VERIFY(writeToneWav(second, 660.0, 1000));
+
+        GStreamerPlaybackBackend backend;
+        PlaybackProfile profile;
+        profile.releaseSinkOnPause = releaseOutput;
+        backend.setProfile(profile);
+        nt::SignalSpy needNext(backend.aboutToNeedNext);
+        nt::SignalSpy errors(backend.errorOccurred);
+        std::vector<std::int64_t> advances;
+        backend.preparedTrackStarted.connect([&] { advances.push_back(backend.position()); });
+        backend.play(fileUrlStd(first));
+        backend.prepareNext(fileUrlStd(second));
+        NT_TRY_VERIFY_WITH_TIMEOUT(needNext.count() >= 1, 3000);
+
+        // Deliver the cancelled successor's error immediately before the
+        // pipeline's READY message or while the output is already released.
+        struct Release {
+            GstElement *pipeline;
+            bool delayed;
+            std::atomic<bool> posted{false};
+
+            bool postError(GstBus *bus) const
+            {
+                auto *error = g_error_new_literal(GST_STREAM_ERROR, GST_STREAM_ERROR_FAILED, "stream unlinked");
+                auto *message = gst_message_new_error(GST_OBJECT(pipeline), error, nullptr);
+                g_error_free(error);
+                return gst_bus_post(bus, message);
+            }
+        } injection{backend.m_playbin, delayed};
+        GstBus *pipelineBus = gst_element_get_bus(injection.pipeline);
+        const auto handler = g_signal_connect(pipelineBus, "sync-message::state-changed",
+            G_CALLBACK(+[](GstBus *bus, GstMessage *message, gpointer data) {
+                auto &release = *static_cast<Release *>(data);
+                if (release.delayed || GST_MESSAGE_SRC(message) != GST_OBJECT(release.pipeline)) return;
+                GstState next;
+                gst_message_parse_state_changed(message, nullptr, &next, nullptr);
+                if (next == GST_STATE_READY) release.posted = release.postError(bus);
+            }), &injection);
+        backend.pause();
+        g_signal_handler_disconnect(pipelineBus, handler);
+        if (injection.delayed) injection.postError(pipelineBus);
+        gst_object_unref(pipelineBus);
+        NT_VERIFY(injection.delayed || injection.posted.load());
+        backend.pollBus();
+        NT_VERIFY(backend.m_lastRecoveryUri.empty());
+        // With the output open, PAUSED can precede completion of the restore seek.
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.state() == PlaybackBackend::State::Paused
+                                   && backend.m_pendingSeekMs < 0 && !backend.m_seekInFlight, 3000);
+
+        GstState current = GST_STATE_NULL;
+        GstState pending = GST_STATE_VOID_PENDING;
+        gst_element_get_state(backend.m_playbin, &current, &pending, 0);
+        NT_COMPARE(current, releaseOutput ? GST_STATE_READY : GST_STATE_PAUSED);
+        NT_COMPARE(pending, GST_STATE_VOID_PENDING);
+        NT_VERIFY(advances.empty());
+        const auto held = backend.resumePosition();
+        NT_VERIFY(held > 0);
+
+        backend.resume();
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() > held + 150, 3000);
+        NT_TRY_COMPARE_WITH_TIMEOUT(advances.size(), std::size_t{1}, 5000);
+        NT_COMPARE(advances.front(), std::int64_t{0});
+        NT_COMPARE(backend.m_playingUri, fileUrlStd(second));
+        NT_COMPARE(errors.count(), std::size_t{0});
     }
 
     void playerCorePresentsEveryTrackOnceInAudibleOrder()

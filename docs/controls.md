@@ -342,6 +342,10 @@ requested state and position, and the position display follows an explicit
 seek immediately. Direct ALSA and native DSD pauses release their
 exclusive device regardless of the shared-output preference.
 
+If you pause just before a gapless track change, Play resumes the track
+you were hearing at its held position. The next track stays queued and
+starts at zero when the current track ends.
+
 If a held position cannot be restored, playback stops with an error instead of
 starting from the beginning silently. That happens when the stream is not ready
 for its seek within 15 seconds of resuming, when the source refuses the seek,

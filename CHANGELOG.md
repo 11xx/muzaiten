@@ -194,6 +194,9 @@
 
 ### Reliability
 
+- Keep the output device released when pausing just before a gapless
+  track change. Play resumes the current track and continues into the
+  next one without stalling.
 - Resolve selections and destinations across large Queue pages before
   removing, moving or pasting. Reject an edit if the Queue changed.
 - Keep each recommendation's original run and source after restart. Load

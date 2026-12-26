@@ -255,6 +255,19 @@ bool seekPipeline(GstElement *pipeline, std::int64_t positionMs)
     return gst_element_seek_simple(pipeline, GST_FORMAT_TIME, kSeekFlags, positionMs * GST_MSECOND);
 }
 
+void cancelPlaybinHandoff(GstElement *playbin, bool waitForResume)
+{
+    if (gst_element_set_state(playbin, GST_STATE_READY) != GST_STATE_CHANGE_SUCCESS) return;
+    // Unlinking the successor can post a stream error. Recovery would reopen
+    // released output or interrupt the outgoing track's new preroll. Discard
+    // the cancelled handoff's messages until the next open.
+    if (GstBus *bus = gst_element_get_bus(playbin)) {
+        gst_bus_set_flushing(bus, TRUE);
+        if (!waitForResume) gst_bus_set_flushing(bus, FALSE);
+        gst_object_unref(bus);
+    }
+}
+
 PlaybackBackend::OutputFailure classifyOutputFailure(const GError *error, GstObject *source, GstElement *sink)
 {
     using Failure = PlaybackBackend::OutputFailure;
@@ -2016,7 +2029,7 @@ void GStreamerPlaybackBackend::pauseInternal(bool release)
             stopHostFetch();
             m_softPaused = true;
             m_serviceProgress.invalidate();
-            gst_element_set_state(m_playbin, GST_STATE_READY);
+            cancelPlaybinHandoff(m_playbin, /*waitForResume=*/true);
             g_object_set(G_OBJECT(m_playbin), "uri", audibleUri.c_str(), nullptr);
             {
                 std::scoped_lock locker(m_mutex);
@@ -2154,10 +2167,9 @@ void GStreamerPlaybackBackend::resume()
             g_object_set(G_OBJECT(m_playbin), "uri", hostUri.c_str(), nullptr);
         }
         if (GstBus *bus = gst_element_get_bus(m_playbin)) {
-            // Discard stale ASYNC_DONE and state messages from the prior
-            // PLAYING -> READY soft-pause transition before starting a new
-            // preroll, or pollBus() can fire the restore seek before decodebin
-            // links the demuxer.
+            // A cancelled handoff keeps the bus flushing throughout pause.
+            // Other releases can leave a stale ASYNC_DONE that would fire
+            // the restore seek before decodebin links the demuxer.
             gst_bus_set_flushing(bus, TRUE);
             gst_bus_set_flushing(bus, FALSE);
             gst_object_unref(bus);
@@ -2797,13 +2809,15 @@ bool GStreamerPlaybackBackend::reloadCurrentAtPosition(std::int64_t positionMs, 
 {
     std::string uri;
     std::string nextUri;
+    bool handoffPending;
     {
         std::scoped_lock locker(m_mutex);
         uri = m_playingUri.empty() ? m_currentUri : m_playingUri;
+        handoffPending = m_gaplessAdvancePending;
         // Mid-handoff, the queued next track lives in m_currentUri (about-to-
         // finish already swapped it); otherwise the prepared uri still holds it.
         if (preservePreparedNext) {
-            nextUri = m_gaplessAdvancePending ? m_currentUri : m_preparedUri;
+            nextUri = handoffPending ? m_currentUri : m_preparedUri;
         }
         invalidateGaplessAdvanceLocked();
     }
@@ -2814,7 +2828,13 @@ bool GStreamerPlaybackBackend::reloadCurrentAtPosition(std::int64_t positionMs, 
     observeRouteBeforeClose();
     // playbin picks up a fresh URI from READY, while host appsrc sessions go
     // through NULL so uridecodebin creates a new appsrc and emits source-setup.
-    gst_element_set_state(m_playbin, useHostFetcherFor(uri) ? GST_STATE_NULL : GST_STATE_READY);
+    if (useHostFetcherFor(uri)) {
+        gst_element_set_state(m_playbin, GST_STATE_NULL);
+    } else if (handoffPending) {
+        cancelPlaybinHandoff(m_playbin, /*waitForResume=*/false);
+    } else {
+        gst_element_set_state(m_playbin, GST_STATE_READY);
+    }
     return loadUri(uri, targetState, positionMs, nextUri);
 }
 
