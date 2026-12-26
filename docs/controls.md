@@ -390,6 +390,12 @@ selected. A device typed by hand (such as `hw:CARD=Name,DEV=0`), or saved
 before identities were recorded, is opened exactly as written. Native DSD
 playback uses the same card under the same rule.
 
+When the output reports that it is busy, local tracks and streams both show
+“Could not open the audio output. Another application is using it.” In
+bit-perfect mode, open **Audio output** and choose **Take over** if PipeWire
+holds the selected card. This disconnects other applications from the card.
+A file or decoding error alone does not indicate a busy output.
+
 The line under both sides reports the transport in use (and why Auto chose
 it), where playback is going, and whether it is waiting or falling back. A
 waiting or falling-back output also shows in the status bar, and

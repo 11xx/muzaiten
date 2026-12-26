@@ -359,7 +359,7 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, muzaiten::native::EventLoop *lo
             m_playInstanceMonotonicAtMs = monotonicNowMs();
         }
     }));
-    m_internalConns.push_back(m_backend->errorOccurred.connectScoped(alive, [this](const std::string &errorStd) {
+    m_internalConns.push_back(m_backend->errorOccurred.connectScoped(alive, [this](const std::string &errorStd, PlaybackBackend::OutputFailure) {
         clearServiceArtworkSource();
         const std::string error = std::string(errorStd);
         const std::string lastCode = m_backend->lastErrorCode();

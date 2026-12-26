@@ -95,16 +95,6 @@ private:
     muzaiten::native::AliveGuard m_alive;
 };
 
-bool deviceErrorLooksLikeBusy(const std::string &message)
-{
-    for (const char *marker : {"internal data stream", "could not open audio device",
-                               "device is being used", "resource busy", "device or resource busy", "failed to open"}) {
-        if (muzaiten::native::containsCaseInsensitive(message, marker))
-            return true;
-    }
-    return false;
-}
-
 } // namespace
 
 void OutputController::assertOwner() const
@@ -237,7 +227,7 @@ OutputController::OutputController(PlayerCore *player, PlaybackBackend *backend,
     m_nativeConns.push_back(backend->stateChanged.connectScoped(
         alive, [this](PlaybackBackend::State state) { handlePlaybackState(state); }));
     m_nativeConns.push_back(backend->errorOccurred.connectScoped(
-        alive, [this](std::string message) { handlePlaybackError(message); }));
+        alive, [this](const std::string &, PlaybackBackend::OutputFailure output) { handlePlaybackError(output); }));
     m_nativeConns.push_back(backend->outputStatusChanged.connectScoped(alive, [this]() {
         outputStatusChanged(m_backend->outputStatus());
     }));
@@ -931,10 +921,10 @@ void OutputController::handlePlaybackState(PlaybackBackend::State state)
     publishActions();
 }
 
-void OutputController::handlePlaybackError(const std::string &message)
+void OutputController::handlePlaybackError(PlaybackBackend::OutputFailure output)
 {
     m_takeoverAvailable = false;
-    if (m_profile.mode == "bit-perfect" && !m_profile.device.empty() && deviceErrorLooksLikeBusy(message)) {
+    if (output != PlaybackBackend::OutputFailure::None && m_profile.mode == "bit-perfect" && !m_profile.device.empty()) {
         const auto dev = AudioDeviceControl::findSelected(m_profile.deviceId, m_profile.device);
         m_takeoverAvailable = dev && dev->heldByPipeWire();
     }

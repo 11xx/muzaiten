@@ -1122,6 +1122,9 @@
 - Align scrobbler statuses and queued counts across rows. **Resume scrobbling**
   appears only for enabled destinations with a credential and an error.
   Turning a destination back on clears the previous error indicator.
+- Show “Could not open the audio output. Another application is using it.”
+  for a busy output on local tracks and streams. Keep the message and the
+  **Take over** offer if a stream error follows the output failure.
 - Load existing Classic Umber F9 spatial pins across restarts without showing
   the overlay until F9 is pressed, save `pins.json` atomically, preserve
   unsaved notes to a sibling recovery file on external conflicts, refuse to

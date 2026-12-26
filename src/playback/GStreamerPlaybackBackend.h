@@ -217,7 +217,8 @@ private:
     // the current track from its beginning instead (PlayerCore::playAt).
     // Publishes Error and returns; the caller must not publish the state it was
     // handling.
-    void failPositionRestore(const std::string &message, const char *code = "position_restore_failed");
+    void failPositionRestore(const std::string &message, const char *code = "position_restore_failed",
+                             OutputFailure output = OutputFailure::None);
     // The state a terminal restore failure leaves: soft-paused in Error. Loads,
     // resumes, stops and profile rebuilds leave it.
     bool softPausedInError() const { return m_softPaused && m_state == State::Error; }
@@ -372,7 +373,7 @@ private:
     std::uint64_t m_gaplessGeneration = 0;
     GstPad *m_audioSinkPad = nullptr;
     unsigned long m_audioSinkProbeId = 0;
-    // The playbin's audio sink (reference held) and the factory it came from.
+    // The active audio sink (reference held) and the playbin sink factory.
     GstElement *m_audioSink = nullptr;
     std::string m_sinkFactory;
     // streamTarget() as the streaming thread reads it; guarded by m_mutex.
@@ -455,6 +456,7 @@ private:
     std::int64_t m_queuedSeekMs = -1;
     std::int64_t m_lastSeekMs = -1;
     muzaiten::native::NativeTimer m_seekWatchdog;
+    std::optional<std::uint64_t> m_outputFailureRevision;
     std::string m_lastErrorCode;
     std::string m_lastErrorMessage;
 

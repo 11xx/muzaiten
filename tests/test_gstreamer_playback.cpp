@@ -955,7 +955,7 @@ public:
         backend.stateChanged.connect([&log](PlaybackBackend::State state) {
             log.push_back("state:" + std::to_string(static_cast<int>(state)));
         });
-        backend.errorOccurred.connect([&backend, &log, stopInCallback](const std::string &) {
+        backend.errorOccurred.connect([&backend, &log, stopInCallback](const std::string &, PlaybackBackend::OutputFailure) {
             log.push_back("error");
             if (stopInCallback) {
                 backend.stop();
@@ -1012,7 +1012,7 @@ public:
         backend.stateChanged.connect([&log](PlaybackBackend::State state) {
             log.push_back("state:" + std::to_string(static_cast<int>(state)));
         });
-        backend.errorOccurred.connect([&log](const std::string &) {
+        backend.errorOccurred.connect([&log](const std::string &, PlaybackBackend::OutputFailure) {
             log.push_back("error");
         });
         nt::SignalSpy errors(backend.errorOccurred);
@@ -1275,7 +1275,7 @@ public:
         backend.stateChanged.connect([&log](PlaybackBackend::State state) {
             log.push_back("state:" + std::to_string(static_cast<int>(state)));
         });
-        backend.errorOccurred.connect([&log](const std::string &) {
+        backend.errorOccurred.connect([&log](const std::string &, PlaybackBackend::OutputFailure) {
             log.push_back("error");
         });
         nt::SignalSpy errors(backend.errorOccurred);

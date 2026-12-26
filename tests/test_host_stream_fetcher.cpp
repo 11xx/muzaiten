@@ -2004,7 +2004,7 @@ public:
         GStreamerPlaybackBackend backend;
         backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
         backend.setServiceSourceCheck([](const std::string &) { return true; });
-        backend.errorOccurred.connect([&](const std::string &msg) {
+        backend.errorOccurred.connect([&](const std::string &msg, PlaybackBackend::OutputFailure) {
             observedErrors.push_back((msg));
         });
         backend.technicalInfoChanged.connect([&](const std::string &msg) {

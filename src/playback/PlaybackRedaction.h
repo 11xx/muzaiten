@@ -1,6 +1,7 @@
 #pragma once
 
 #include "native/Utf8.h"
+#include "playback/PlaybackBackend.h"
 
 #include <cctype>
 #include <cstddef>
@@ -91,22 +92,24 @@ inline std::string text(std::string_view message)
     return out.empty() ? std::string(message) : out;
 }
 
-inline std::string error(std::string_view message, const std::vector<std::string> &sourceUris, bool privateSource = false)
+inline std::string error(std::string_view message, const std::vector<std::string> &sourceUris,
+                         bool privateSource, PlaybackBackend::OutputFailure output)
 {
-    bool sensitive = privateSource;
-    for (const std::string &uri : sourceUris) {
-        sensitive = sensitive || (!uri.empty() && isRemote(uri));
+    using Failure = PlaybackBackend::OutputFailure;
+    switch (output) {
+    case Failure::Busy:
+        return "Could not open the audio output. Another application is using it.";
+    case Failure::OpenFailed:
+        return "Could not open the audio output.";
+    case Failure::Other:
+        return "Audio output failed.";
+    case Failure::None:
+        break;
     }
-    if (sensitive) {
-        const std::string lower = muzaiten::native::toLowerAscii(message);
-        for (const char *marker : {"internal data stream", "could not open audio device", "device is being used",
-                                   "resource busy", "device or resource busy", "failed to open"}) {
-            if (lower.find(marker) != std::string::npos) {
-                return "Could not open audio device (it may be busy)";
-            }
-        }
-        // Partial URLs, query fragments and credentials are not safe to retain.
-        return "Stream playback failed";
+    // Partial URLs, query fragments and credentials are not safe to retain.
+    if (privateSource) return "Stream playback failed";
+    for (const std::string &uri : sourceUris) {
+        if (isRemote(uri)) return "Stream playback failed";
     }
     return text(message);
 }

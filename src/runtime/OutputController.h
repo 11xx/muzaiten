@@ -101,7 +101,7 @@ private:
     void closeDsdPrompt(std::optional<muzaiten::PromptReplyStatus> resolutionStatus = std::nullopt);
     void publishDsdPrompt();
     void handlePlaybackState(PlaybackBackend::State state);
-    void handlePlaybackError(const std::string &message);
+    void handlePlaybackError(PlaybackBackend::OutputFailure output);
     void rememberHealthyPosition();
     void applyOutputProfile(const PlaybackProfile &profile, const std::string &releasedHw,
                             int previousSinkNodeId, int queueIndex, std::int64_t positionMs,

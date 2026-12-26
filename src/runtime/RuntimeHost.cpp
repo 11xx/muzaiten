@@ -1418,7 +1418,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                     });
                 }));
             state->nativeConns.push_back(core.backend()->errorOccurred.connectScoped(
-                runtimeAlive, [receiver, postHost](std::string reason) {
+                runtimeAlive, [receiver, postHost](std::string reason, PlaybackBackend::OutputFailure) {
                     postHost([receiver, reason = std::move(reason)] {
                         receiver->playerEvent("error", {}, reason, {});
                     });

@@ -255,6 +255,24 @@ bool seekPipeline(GstElement *pipeline, std::int64_t positionMs)
     return gst_element_seek_simple(pipeline, GST_FORMAT_TIME, kSeekFlags, positionMs * GST_MSECOND);
 }
 
+PlaybackBackend::OutputFailure classifyOutputFailure(const GError *error, GstObject *source, GstElement *sink)
+{
+    using Failure = PlaybackBackend::OutputFailure;
+    // Automatic sinks can report errors through a child element.
+    if (!source || !sink || (source != GST_OBJECT(sink) && !gst_object_has_as_ancestor(source, GST_OBJECT(sink))))
+        return Failure::None;
+    if (error && error->domain == GST_RESOURCE_ERROR) {
+        switch (error->code) {
+        case GST_RESOURCE_ERROR_BUSY:
+            return Failure::Busy;
+        case GST_RESOURCE_ERROR_OPEN_WRITE:
+        case GST_RESOURCE_ERROR_OPEN_READ_WRITE:
+            return Failure::OpenFailed;
+        }
+    }
+    return Failure::Other;
+}
+
 const char *classifyGstError(const GError *error, bool hostPolicyViolation,
                              const std::shared_ptr<HostStreamSession> &session,
                              const std::string &rawText)
@@ -647,7 +665,7 @@ void GStreamerPlaybackBackend::startSource(const std::string &url, State target)
         failPendingTimingOpen();
         recordFailureState("playback_error", std::string("Unsupported media address"));
         updateState(State::Error);
-        errorOccurred(m_lastErrorMessage);
+        errorOccurred(m_lastErrorMessage, OutputFailure::None);
         return;
     }
     noteTransportRequest();
@@ -827,6 +845,7 @@ bool GStreamerPlaybackBackend::buildDsdPipeline(const std::string &filePath, std
     g_signal_connect(demux, "pad-added", G_CALLBACK(dsdPadAddedCallback), convert);
 
     m_playbin = pipeline;
+    m_audioSink = GST_ELEMENT(gst_object_ref(sink));
     if (m_nextTimingAttempt) observeOpen(sink, false);
     m_graphExclusive = true;
     m_graphActivated = true;
@@ -844,7 +863,7 @@ void GStreamerPlaybackBackend::playDsd(const std::string &url, State targetState
     if (filePath.empty()) {
         failPendingTimingOpen();
         recordFailureState("playback_error", std::string("Native DSD playback requires a local file"));
-        errorOccurred(m_lastErrorMessage);
+        errorOccurred(m_lastErrorMessage, OutputFailure::None);
         return;
     }
     m_deferredDsdUri.clear();
@@ -888,7 +907,7 @@ void GStreamerPlaybackBackend::playDsd(const std::string &url, State targetState
         m_targetState = State::Error;
         finishTargetTransition();
         updateState(State::Error);
-        errorOccurred(error);
+        errorOccurred(error, OutputFailure::None);
         return;
     }
 
@@ -926,6 +945,7 @@ bool GStreamerPlaybackBackend::authorizeSourceOpen(const std::string &uri, State
 bool GStreamerPlaybackBackend::loadUri(const std::string &uri, State targetState, std::int64_t positionMs,
                                        const std::string &preparedNextUri)
 {
+    if (m_outputFailureRevision) clearFailureState();
     m_serviceProgress.invalidate();
     clearNativePositionRestore();
     clearSeekInFlight();
@@ -1653,7 +1673,7 @@ void GStreamerPlaybackBackend::handleHostContinuationStalled(std::uint64_t revis
         m_targetState = State::Error;
         finishTargetTransition();
         updateState(State::Error);
-        errorOccurred(m_lastErrorMessage);
+        errorOccurred(m_lastErrorMessage, OutputFailure::None);
     }
 }
 
@@ -1672,7 +1692,7 @@ void GStreamerPlaybackBackend::handleHostContinuationRejected(std::uint64_t revi
     m_targetState = State::Error;
     finishTargetTransition();
     updateState(State::Error);
-    errorOccurred(m_lastErrorMessage);
+    errorOccurred(m_lastErrorMessage, OutputFailure::None);
 }
 
 void GStreamerPlaybackBackend::requestServiceReResolve(std::int64_t positionMs, bool playing, bool useAudioSkip)
@@ -1709,6 +1729,7 @@ void GStreamerPlaybackBackend::recordFailureState(const char *code, const std::s
 
 void GStreamerPlaybackBackend::clearFailureState()
 {
+    m_outputFailureRevision.reset();
     m_lastErrorCode.clear();
     m_lastErrorMessage.clear();
 }
@@ -2147,6 +2168,7 @@ void GStreamerPlaybackBackend::resume()
         queuePositionRestore(m_resumePositionMs);
         return;
     }
+    if (m_outputFailureRevision) clearFailureState();
     requestTransportState(State::Playing);
 }
 
@@ -2594,7 +2616,8 @@ void GStreamerPlaybackBackend::clearNativePositionRestore()
     }
 }
 
-void GStreamerPlaybackBackend::failPositionRestore(const std::string &message, const char *code)
+void GStreamerPlaybackBackend::failPositionRestore(const std::string &message, const char *code,
+                                                    OutputFailure output)
 {
     // The newest requested position is the one the stream still owes; a
     // queued or pending seek supersedes the last one actually issued.
@@ -2625,7 +2648,7 @@ void GStreamerPlaybackBackend::failPositionRestore(const std::string &message, c
     m_targetState = State::Error;
     finishTargetTransition();
     updateState(State::Error);
-    errorOccurred(redacted);
+    errorOccurred(redacted, output);
 }
 
 bool GStreamerPlaybackBackend::issueSeek(std::int64_t positionMs)
@@ -3021,7 +3044,7 @@ void GStreamerPlaybackBackend::rebuildPipeline(bool resetPosition)
         m_targetState = State::Error;
         finishTargetTransition();
         updateState(State::Error);
-        errorOccurred(m_lastErrorMessage);
+        errorOccurred(m_lastErrorMessage, OutputFailure::None);
         return;
     }
 
@@ -3100,7 +3123,7 @@ bool GStreamerPlaybackBackend::configureSink()
         m_targetState = State::Error;
         finishTargetTransition();
         updateState(State::Error);
-        errorOccurred(m_lastErrorMessage);
+        errorOccurred(m_lastErrorMessage, OutputFailure::None);
         return false;
     }
     // STREAM_START is serialized with the audio and reaches this pad directly
@@ -4312,6 +4335,7 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
             sourceUris = {m_currentUri, m_playingUri, m_preparedUri, m_deferredDsdUri};
             session = m_hostSession;
         }
+        const auto output = classifyOutputFailure(error, GST_MESSAGE_SRC(message), m_audioSink);
         const char *errorCode = classifyGstError(error, m_hostPolicyViolation, session, rawText);
         const bool gstSeekError = (error != nullptr && error->domain == GST_RESOURCE_ERROR
                                    && error->code == GST_RESOURCE_ERROR_SEEK);
@@ -4319,7 +4343,7 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
             : std::any_of(sourceUris.cbegin(), sourceUris.cend(), [this](const std::string &uri) {
                 return !uri.empty() && std::find(m_redactedSourceUris.begin(), m_redactedSourceUris.end(), uri) != m_redactedSourceUris.end();
             });
-        const std::string text = PlaybackRedaction::error(rawText, sourceUris, privateSource);
+        const std::string text = PlaybackRedaction::error(rawText, sourceUris, privateSource, output);
         rawText.clear();
         if (error != nullptr) {
             g_error_free(error);
@@ -4327,10 +4351,16 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
         if (debug != nullptr) {
             g_free(debug);
         }
-        // A restore failure has already reported its error and left the stream
-        // soft-paused in Error. A later pipeline error must neither report that
-        // failure again nor reload the source; explicit play or resume does.
+        // Upstream elements can report a stream failure after the sink fails.
+        // Keep the output diagnosis and takeover offer for this load.
+        if (output == OutputFailure::None && m_outputFailureRevision == m_sourceRevision) break;
         if (softPausedInError()) {
+            // A sink error can clarify a failed restore without reopening it.
+            if (output != OutputFailure::None && m_outputFailureRevision != m_sourceRevision) {
+                m_outputFailureRevision = m_sourceRevision;
+                recordFailureState(errorCode, text);
+                errorOccurred(text, output);
+            }
             break;
         }
         // A sequential stream whose demuxer sought past the retained window (for
@@ -4360,11 +4390,12 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
             technicalInfoChanged("Recovered from pipeline error: " + text);
             break;
         }
+        if (output != OutputFailure::None) m_outputFailureRevision = m_sourceRevision;
         // An unrecovered error must not leave a restore armed: its mute would
         // outlive the failed preroll. A zero-position preroll is no restore, so
         // its error is ordinary, but the preroll it armed is abandoned here.
         if (m_nativePositionRestore || m_pendingSeekMs > 0) {
-            failPositionRestore(text, errorCode);
+            failPositionRestore(text, errorCode, output);
             break;
         }
         if (m_pendingSeekMs == 0) {
@@ -4377,7 +4408,7 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
         m_targetState = State::Error;
         finishTargetTransition();
         updateState(State::Error);
-        errorOccurred(text);
+        errorOccurred(text, output);
         break;
     }
     case GST_MESSAGE_EOS: {

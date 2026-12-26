@@ -16,6 +16,7 @@
 class PlaybackBackend {
 public:
     using State = PlaybackState;
+    enum class OutputFailure { None, Busy, OpenFailed, Other };
 
     // How the next play()/loadPaused() renders audio. NativeDsd builds a
     // dedicated DSD-passthrough pipeline straight to the DAC (bit-perfect);
@@ -225,7 +226,7 @@ public:
     muzaiten::native::Signal<> preparedTrackStarted;
     muzaiten::native::Signal<const char *> serviceHandoffInterrupted;
     muzaiten::native::Signal<> finished;
-    muzaiten::native::Signal<std::string> errorOccurred;
+    muzaiten::native::Signal<std::string, OutputFailure> errorOccurred;
     muzaiten::native::Signal<bool> serviceDeliveryStalled;
     muzaiten::native::Signal<bool> serviceContinuationStalled;
     muzaiten::native::Signal<std::int64_t, bool> serviceSourceOpenBlocked;
