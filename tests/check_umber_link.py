@@ -15,6 +15,7 @@ import socket
 import subprocess as sp
 import sys
 import tempfile
+import threading
 import time
 
 try:
@@ -514,6 +515,49 @@ def launch_with_silent_peer(s):
     launch_with_leaving_peer(s, stall=True)
 
 
+def launch_with_slow_player(s):
+    """A healthy player whose first answers take longer than one wait is still reached."""
+    daemon = s.launch(s.runtime)
+    s.until(s.runtime_pid, "standalone runtime")
+    real = s.sock.with_name("slow-player.sock")
+    s.sock.rename(real)
+
+    def pump(source, sink, start):
+        try:
+            while data := source.recv(65536):
+                time.sleep(max(0, start - time.monotonic()))
+                sink.sendall(data)
+        except OSError:
+            pass
+        for end in (source, sink):
+            try:
+                end.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def relay(listener):
+        while True:
+            try:
+                client, _ = listener.accept()
+            except OSError:
+                return
+            server = socket.socket(socket.AF_UNIX)
+            server.connect(str(real))
+            now = time.monotonic()
+            for ends in ((client, server, now), (server, client, now + 4.5)):
+                threading.Thread(target=pump, args=ends, daemon=True).start()
+
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(s.sock))
+        listener.listen()
+        threading.Thread(target=relay, args=(listener,), daemon=True).start()
+        window = s.window()
+        s.until(lambda: s.instance().get("runtime_state") == "ready", "the slow player was never reached", 25)
+        assert not s.children(window) and daemon.poll() is None
+        s.sock.unlink()
+        real.rename(s.sock)
+
+
 def busy_profile_expires(s):
     """An unavailable profile has a bounded wait even with no socket at launch."""
     s.profile_lock.parent.mkdir(parents=True, exist_ok=True)
@@ -577,6 +621,7 @@ CASES = (status_names_selection, selected_store_activates, stopped_while_hidden,
          quit_while_apart, quit_during_restart, crash_recovers, crash_loop_stops, standalone_returns,
          sheet_window_recovers, launch_during_handshake, waiting_request_is_answered,
          launch_as_peer_leaves, launch_with_silent_peer, launch_without_permission, launch_finds_replacement,
+         launch_with_slow_player,
          busy_profile_expires, window_crashes, quit_past_deadline)
 
 

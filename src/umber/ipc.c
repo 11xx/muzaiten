@@ -457,7 +457,7 @@ struct mzt_ipc {
     mzt_link_state link;
     bool may_start, watching, child_ready, revive_wanted;
     unsigned restarts;
-    int watch_delay_ms, start_delay_ms;
+    int watch_delay_ms, start_delay_ms, handshake_wait_ms;
     double linked_since_ms, restart_at_ms, handshake_deadline_ms;
 
     bool shutting_down;
@@ -1358,7 +1358,8 @@ bool mzt_ipc_handshake_ready(const mzt_ipc_state *st) {
 bool mzt_ipc_handshake_expired(mzt_ipc *c) {
     double now = ipc_now_ms();
     if (c->handshake_deadline_ms == 0) {
-        c->handshake_deadline_ms = now + 3000;
+        if (c->handshake_wait_ms == 0) c->handshake_wait_ms = 3000;
+        c->handshake_deadline_ms = now + c->handshake_wait_ms;
     }
     return now >= c->handshake_deadline_ms;
 }
@@ -1405,12 +1406,15 @@ mzt_link_state mzt_ipc_tend_link(mzt_ipc *c) {
     double now = ipc_now_ms();
     const bool launching = c->may_start && c->linked_since_ms == 0;
     if (launching && c->fd >= 0 && !mzt_ipc_handshake_ready(&c->st) && mzt_ipc_handshake_expired(c)) {
+        /* A busy runtime answers late, so each attempt waits longer than the last. */
+        if (c->handshake_wait_ms < 24000) c->handshake_wait_ms *= 2;
         disconnect_cleanup(c, MZT_CONN_DISCONNECTED);
     }
     if (c->fd >= 0) {
         if (!mzt_ipc_handshake_ready(&c->st)) return c->link;
         if (c->link != MZT_LINK_UP || c->linked_since_ms <= 0.0) {
             c->linked_since_ms = now;
+            c->handshake_wait_ms = 0;
             c->revive_wanted = false;
         }
         c->link = MZT_LINK_UP;

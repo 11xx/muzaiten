@@ -102,8 +102,10 @@ the launcher takes over the profile and opens its own window.
 
 On an ordinary launch, Umber waits up to three seconds for the first
 handshake. If the connection closes or the handshake stalls, Umber checks
-again for a listening runtime and starts its own if necessary. The child
-waits up to ten seconds for the previous owner to release the profile.
+again for a listening runtime and starts its own if necessary. Each further
+attempt waits longer, up to 24 seconds, so a busy runtime is still reached.
+The child waits up to ten seconds for the previous owner to release the
+profile.
 Once a separately started runtime completes the handshake, Umber waits
 for it to return if it disconnects.
 
