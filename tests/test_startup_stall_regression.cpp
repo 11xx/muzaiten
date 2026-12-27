@@ -256,8 +256,106 @@ public:
         NT_COMPARE(session->coreSnapshotsLoaded(), false);
         NT_COMPARE(session->coreSnapshotRefreshCount(), std::uint64_t{0});
 
+        {
+            namespace nj = muzaiten::native;
+            nt::SignalSpy changes(session->snapshotsChanged);
+            nt::SignalSpy published(host.snapshotChanged);
+            RuntimeIpcClient::Options opts;
+            opts.clientId = "snapshot-subscriber";
+            opts.subscribeDomains = {"playlists"};
+            RuntimeIpcClient subscriber(opts);
+            int notifications = 0;
+            auto onEvent = subscriber.eventReceived.connectScoped([&](const nj::Json &event) {
+                if (nj::getString(event, "domain") == "playlists"
+                    && nj::getArrayOrEmpty(event, "changed_keys") == nj::Json::array({"queue_snapshots"}))
+                    ++notifications;
+            });
+            subscriber.connectToRuntime(AppPaths::stateDir(profile, false));
+            NT_TRY_VERIFY_WITH_TIMEOUT(subscriber.isSubscribed(), 5000);
+
+            session->saveCurrentQueueAs("First save");
+            NT_TRY_COMPARE_WITH_TIMEOUT(changes.count(), std::size_t{1}, 5000);
+            NT_TRY_COMPARE_WITH_TIMEOUT(notifications, 1, 5000);
+            NT_TRY_VERIFY_WITH_TIMEOUT(published.count() > 0, 5000);
+            NT_COMPARE(session->coreSnapshotRefreshCount(), std::uint64_t{0});
+            session->pushCurrentQueueToBacklog("First replacement");
+            NT_TRY_COMPARE_WITH_TIMEOUT(changes.count(), std::size_t{2}, 5000);
+            NT_TRY_COMPARE_WITH_TIMEOUT(notifications, 2, 5000);
+            NT_COMPARE(session->coreSnapshotRefreshCount(), std::uint64_t{0});
+            NT_VERIFY(!session->coreSnapshotsLoaded());
+
+            const auto root = session->loadQueueSnapshotsRoot();
+            const auto saved = nj::getArrayOrEmpty(root, "saved");
+            const auto backlog = nj::getArrayOrEmpty(root, "backlog");
+            NT_COMPARE(saved.size(), std::size_t{3});
+            NT_COMPARE(backlog.size(), std::size_t{1});
+            const auto firstId = nj::getString(saved.front(), "id");
+            const auto expired = nj::getString(backlog.front(), "key");
+            NT_COMPARE(nj::getString(saved.front(), "name"), std::string("First save"));
+            NT_VERIFY(!saved.front().contains("tracks"));
+            NT_VERIFY(!backlog.front().contains("tracks"));
+
+            session->saveCurrentQueueAs("First save");
+            NT_TRY_COMPARE_WITH_TIMEOUT(notifications, 3, 5000);
+            NT_VERIFY(session->queueSnapshotByKey(firstId).empty());
+            const auto replacement = nj::getArrayOrEmpty(session->loadQueueSnapshotsRoot(), "saved").front();
+            NT_COMPARE(nj::getString(replacement, "name"), std::string("First save"));
+            session->applySavedQueueLimits(false, false, 0, 1);
+            NT_TRY_COMPARE_WITH_TIMEOUT(notifications, 4, 5000);
+            NT_VERIFY(session->queueSnapshotByKey(expired).empty());
+            NT_COMPARE(session->removeSnapshots({nj::getString(replacement, "id")}), 1);
+            NT_TRY_COMPARE_WITH_TIMEOUT(notifications, 5, 5000);
+            NT_COMPARE(changes.count(), std::size_t{5});
+
+            NT_VERIFY(extensions->setServiceRoute("youtube-music", "example.ytm"));
+            NT_TRY_COMPARE_WITH_TIMEOUT(notifications, 6, 5000);
+            NT_VERIFY(extensions->setServiceRoute("youtube-music", ""));
+            NT_TRY_COMPARE_WITH_TIMEOUT(notifications, 7, 5000);
+            NT_COMPARE(session->coreSnapshotRefreshCount(), std::uint64_t{0});
+        }
+
+        // The window requests this list on attach. Counts must be available before track hydration.
+        {
+            namespace nj = muzaiten::native;
+            RuntimeIpcClient::Options opts;
+            opts.clientId = "snapshot-list-witness";
+            opts.autoSubscribe = false;
+            std::optional<nj::Json> reply, roots;
+            RuntimeIpcClient window(opts);
+            window.connectToRuntime(AppPaths::stateDir(profile, false));
+            NT_VERIFY(window.sendCommand("queue-snapshots-list", nj::Json{{"command_id", 42}},
+                                         [&](const nj::Json &result) { reply = result; }));
+            // This client omits request IDs and matches replies in send order.
+            NT_VERIFY(window.sendCommand("files-roots", nj::Json::object(),
+                                         [&](const nj::Json &result) { roots = result; }));
+            NT_TRY_VERIFY_WITH_TIMEOUT(reply && roots, 5000);
+            NT_VERIFY(nj::getArray(*roots, "library_roots") != nullptr);
+            NT_VERIFY2(nj::getBool(*reply, "ok"), nj::dumpJsonSafe(*reply));
+            NT_COMPARE(nj::getInt(*reply, "command_id"), 42);
+            const auto saved = nj::getArrayOrEmpty(*reply, "saved");
+            NT_VERIFY(nj::getArrayOrEmpty(*reply, "snapshots") == saved);
+            NT_COMPARE(saved.size(), std::size_t{2});
+            for (const auto &entry : saved) {
+                NT_COMPARE(nj::getInt(entry, "track_count"), 40);
+                NT_COMPARE(nj::getString(entry, "kind"), std::string("saved"));
+                NT_VERIFY(!nj::getString(entry, "key").empty());
+                NT_VERIFY(!entry.contains("tracks"));
+            }
+            reply.reset();
+            const nj::Json args{{"key", nj::getString(saved.front(), "key")}, {"limit", 1}};
+            NT_VERIFY(window.sendCommand("queue-snapshot-tracks", args,
+                                         [&](const nj::Json &result) { reply = result; }));
+            NT_TRY_VERIFY_WITH_TIMEOUT(reply.has_value(), 5000);
+            NT_COMPARE(nj::getInt(*reply, "total_count"), 40);
+            NT_COMPARE(nj::getArrayOrEmpty(*reply, "tracks").size(), std::size_t{1});
+            NT_COMPARE(session->coreSnapshotRefreshCount(), std::uint64_t{0});
+            NT_VERIFY(!session->coreSnapshotsLoaded());
+        }
+
         // Hydrate saved queues once explicitly.
-        const muzaiten::native::Json snapshots = session->loadQueueSnapshotsRoot();
+        client.requestQueueSnapshots();
+        NT_TRY_VERIFY_WITH_TIMEOUT(client.queueSnapshotsLoaded(), 5000);
+        const auto &snapshots = client.queueSnapshots();
         NT_COMPARE(static_cast<int>(muzaiten::native::getArrayOrEmpty(snapshots, "saved").size()), 2);
         NT_COMPARE(session->coreSnapshotsLoaded(), true);
         NT_COMPARE(session->coreSnapshotRefreshCount(), std::uint64_t{1});

@@ -147,6 +147,10 @@ public:
     void scheduleQueueStateSave(bool immediate = false, int delayMs = 500);
     muzaiten::native::Json queueSnapshotObject(const std::string &, const std::string & = {}) const;
     muzaiten::native::Json loadQueueSnapshotsRoot() const;
+    static muzaiten::domain::CoreResult<muzaiten::native::Json> snapshotSummaries(const muzaiten::domain::CoreStore &);
+    bool loadSnapshotTracks(muzaiten::native::Json &snapshot) const;
+    bool requestCoreSnapshots();
+    muzaiten::native::Signal<std::shared_ptr<const muzaiten::native::Json>> coreSnapshotsReady;
     void saveQueueSnapshotsRoot(const muzaiten::native::Json &);
     muzaiten::native::Json queueSnapshotByKey(const std::string &) const;
     int savedQueueLimitSetting() const;
@@ -210,7 +214,10 @@ private:
     std::string m_queueSourceName;
     std::string m_queueSourcePlaylistCoreId;
     muzaiten::domain::DomainCoordinator *m_core = nullptr;
-    muzaiten::native::Json m_coreSnapshots = muzaiten::native::Json::object();
+    struct SnapshotRead;
+    bool m_coreSnapshotsRequested = false;
+    bool m_coreSnapshotReading = false;
+    bool m_coreSnapshotsEmpty = false;
     struct HydratedSnapshotCache {
         std::string fingerprint;
         muzaiten::native::Json tracks = muzaiten::native::Json::array();

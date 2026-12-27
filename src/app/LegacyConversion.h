@@ -69,7 +69,7 @@ public:
     explicit PlaybackWitnesses(const muzaiten::domain::CorePath &path);
     ~PlaybackWitnesses();
     bool hasWitnesses();
-    bool visitOriginal(muzaiten::domain::CoreStore &core, std::string_view recording, std::string_view file,
+    bool visitOriginal(const muzaiten::domain::CoreStore &core, std::string_view recording, std::string_view file,
         const std::optional<std::vector<std::string>> &roots,
         const std::function<void(const muzaiten::domain::LocalDirectoryFile &)> &visit);
 

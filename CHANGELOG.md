@@ -1149,6 +1149,9 @@
   startup deadline. A restored track can load at its saved position without
   restarting Muzaiten. Paused tracks stay paused and keep their saved
   position if the helper still fails to start.
+- Keep the player responsive when Umber connects, saves a queue or
+  replaces the current queue. Listing saved queues reads names and counts.
+  Opening a queue loads only its tracks.
 - Filter **Listening history** quickly in long histories. The first filter
   builds a text index. Refining the filter or paging through matches reuses
   the index until the history changes.

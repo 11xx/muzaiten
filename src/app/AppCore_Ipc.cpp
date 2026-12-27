@@ -1714,7 +1714,8 @@ Json AppCore::handleIpcCommand(const std::string &command, const Json &args)
             || command == "enqueue"
             || command == "play-file";
 
-        if (succeeded && (isMutating || queueRevAfter != queueRevBefore || !mintedPlayInstance.empty())) {
+        // Queue edits during a deferred read belong to other commands.
+        if (succeeded && (isMutating || (synchronous && queueRevAfter != queueRevBefore) || !mintedPlayInstance.empty())) {
             ++self->m_ipcEffectWatermark;
             const bool extensionDomain = command.starts_with("extensions-")
                 || command.starts_with("extension-");

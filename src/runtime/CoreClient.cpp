@@ -476,10 +476,11 @@ void CoreClient::requestQueueSnapshots()
     m_queueSnapshotsRequested = false;
     m_queueSnapshotsRequestPending = true;
     query(m_alive.token(), [](AppCore &core) {
+        if (core.queueSession() && core.queueSession()->requestCoreSnapshots()) return muzaiten::native::Json{};
         return core.queueSession() ? core.queueSession()->loadQueueSnapshotsRoot() : muzaiten::native::Json::object();
     }, [this](Async::Result<muzaiten::native::Json> result) {
         m_queueSnapshotsRequestPending = false;
-        if (!result.ok() || !result.value) return;
+        if (!result.ok() || !result.value || result.value->is_null()) return;
         const bool changed = !m_queueSnapshotsLoaded || m_queueSnapshots != *result.value;
         m_queueSnapshots = std::move(*result.value);
         m_queueSnapshotsLoaded = true;

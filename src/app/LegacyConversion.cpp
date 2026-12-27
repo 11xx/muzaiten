@@ -1903,13 +1903,13 @@ bool durationsAgree(RowId first, RowId second)
     return first > 0 && second > 0 && std::max(first, second) - std::min(first, second) <= 50;
 }
 
-bool acceptedFileBinding(CoreStore &core, std::string_view file, std::string_view recording)
+bool acceptedFileBinding(const CoreStore &core, std::string_view file, std::string_view recording)
 {
     const auto binding = checkedResult(core.linkHeads({std::string(file), "file-of", EntityTarget{std::string(recording)}}));
     return binding.state == LinkState::Accepted && !binding.negative;
 }
 
-std::string fileLocator(CoreStore &core, std::string_view file)
+std::string fileLocator(const CoreStore &core, std::string_view file)
 {
     const auto held = checkedResult(core.find(file));
     return held && held->kind == "file" ? std::string(textMember(decodeRecord(held->body), "locator")) : std::string();
@@ -1955,7 +1955,7 @@ bool PlaybackWitnesses::hasWitnesses()
     }).value_or(false);
 }
 
-bool PlaybackWitnesses::visitOriginal(CoreStore &core, std::string_view recording, std::string_view file,
+bool PlaybackWitnesses::visitOriginal(const CoreStore &core, std::string_view recording, std::string_view file,
     const std::optional<std::vector<std::string>> &roots, const std::function<void(const LocalDirectoryFile &)> &visit)
 {
     if (!roots || roots->empty() || !file.starts_with("file_") || !recording.starts_with("recording_")) return false;

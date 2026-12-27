@@ -732,13 +732,6 @@ std::string validLegacyLocalDisplayPath(std::string_view value)
     return cleaned;
 }
 
-bool hasCoreSavedQueues(const Json &root)
-{
-    return !nj::getArrayOrEmpty(root, "saved").empty()
-        || !nj::getArrayOrEmpty(root, "backlog").empty()
-        || !nj::getArrayOrEmpty(root, "radioBacklog").empty();
-}
-
 bool trackUsesServiceRouting(const Track &track)
 {
     return track.hasServiceSource()
@@ -915,7 +908,7 @@ std::string snapshotOccurrencesFingerprint(const std::vector<CorePlaylistOccurre
     return std::string(reinterpret_cast<const char *>(digest.data()), static_cast<std::ptrdiff_t>(digest.size()));
 }
 
-std::string selectCoreFile(CoreStore &core, LegacySource::PlaybackWitnesses &bridge,
+std::string selectCoreFile(const CoreStore &core, LegacySource::PlaybackWitnesses &bridge,
     const std::shared_ptr<const SourceIndex> &index,
     const std::optional<std::vector<std::string>> &roots, const SourceOccurrence &occurrence,
     const SourcePreferences &preferences, Track *hydrated = nullptr,
@@ -1106,7 +1099,7 @@ void readQueueListingIdentity(const CoreStore &core, const ServiceRoutingTable &
     }
 }
 
-std::vector<Track> hydrateQueueTracks(CoreStore &core, LegacySource::PlaybackWitnesses &bridge,
+std::vector<Track> hydrateQueueTracks(const CoreStore &core, LegacySource::PlaybackWitnesses &bridge,
     const std::shared_ptr<const SourceIndex> &index,
     const std::optional<std::vector<std::string>> &roots,
     const std::vector<CorePlaylistOccurrence> &occurrences,
@@ -1768,13 +1761,18 @@ Track QueueSession::snapshotTrackFromJson(const Json &object)
 void QueueSession::bindCore(DomainCoordinator &owner)
 {
     m_core = &owner;
-    owner.observeQueueChanges(m_alive.token(), [this](bool snapshots) { if (snapshots) refreshCoreSnapshots(); });
+    m_hydratedSnapshotRouting = m_serviceRouting ? m_serviceRouting() : ServiceRoutingTable::empty();
+    owner.observeQueueChanges(m_alive.token(), [this](bool snapshots) {
+        if (!snapshots || m_refreshStopped) return;
+        snapshotsChanged();
+        if (m_coreSnapshotsRequested) refreshCoreSnapshots();
+    });
     owner.observeSavedQueueInvalidation(m_alive.token(), [this](bool immediate) {
         m_hydratedSnapshots.clear();
         m_hydratedSnapshotRevision.reset();
-        m_hydratedSnapshotRouting.reset();
-        if (!m_restored || !m_coreSnapshotsLoaded
-            || (!m_coreSnapshots.empty() && !hasCoreSavedQueues(m_coreSnapshots))) return;
+        if (!m_restored || m_refreshStopped) return;
+        snapshotsChanged();
+        if (!m_coreSnapshotsRequested || (m_coreSnapshotsEmpty && !m_coreSnapshotReading)) return;
         if (immediate) refreshCoreSnapshots();
         else scheduleCoreSnapshotRefresh();
     });
@@ -1782,20 +1780,15 @@ void QueueSession::bindCore(DomainCoordinator &owner)
 
 void QueueSession::serviceRoutingChanged()
 {
-    if (!m_core || !m_restored || !m_coreSnapshotsLoaded) return;
-    if (!m_coreSnapshots.empty() && !hasCoreSavedQueues(m_coreSnapshots)) return;
+    if (!m_core || !m_restored || m_refreshStopped) return;
     const auto routing = m_serviceRouting ? m_serviceRouting() : ServiceRoutingTable::empty();
-    if (!m_hydratedSnapshotHasExtensionTracks) {
-        m_hydratedSnapshotRouting = routing;
-        return;
-    }
     if (m_hydratedSnapshotRouting && routing
-        && effectiveSnapshotRoutingEqual(*m_hydratedSnapshotRouting, *routing)) {
-        return;
-    }
+        && effectiveSnapshotRoutingEqual(*m_hydratedSnapshotRouting, *routing)) return;
+    m_hydratedSnapshotRouting = routing;
+    snapshotsChanged();
+    if (!m_coreSnapshotReading && !m_hydratedSnapshotHasExtensionTracks) return;
     m_hydratedSnapshots.clear();
     m_hydratedSnapshotRevision.reset();
-    m_hydratedSnapshotRouting.reset();
     scheduleCoreSnapshotRefresh();
 }
 
@@ -1824,61 +1817,97 @@ bool QueueSession::scheduleCoreSnapshotRefresh()
     return m_coreSnapshotRefreshPending;
 }
 
+struct QueueSession::SnapshotRead {
+    CorePath path;
+    std::shared_ptr<const SourceIndex> index;
+    SourcePreferences preferences;
+    std::shared_ptr<const ServiceRoutingTable> routing;
+    std::optional<std::vector<std::string>> roots;
+    std::unordered_map<std::string, HydratedSnapshotCache> cache;
+    std::optional<std::int64_t> revision;
+    bool hasExtensionTracks = false;
+    Json root;
+
+    CoreResult<void> load(const CoreStore &core, const std::function<bool()> &cancelled);
+};
+
+bool QueueSession::requestCoreSnapshots()
+{
+    if (!m_core) return false;
+    m_coreSnapshotsRequested = true;
+    if (!m_coreSnapshotReading) refreshCoreSnapshots();
+    return true;
+}
+
 void QueueSession::refreshCoreSnapshots()
 {
-    m_coreSnapshotRefreshPending = false;
-    if (m_refreshStopped || !m_core) return;
-    auto core = CoreStore::open(m_core->ratingCorePath());
-    if (!core) {
-        failed(core.error().detail);
-        return;
-    }
-    const auto docs = core->savedQueues();
-    if (!docs) {
-        failed(docs.error().detail);
-        return;
-    }
-    const auto index = m_core->sourceIndex();
+    m_coreSnapshotRefreshPending = m_coreSnapshotReading;
+    if (m_refreshStopped || !m_core || !m_coreSnapshotsRequested || m_coreSnapshotReading) return;
     const auto preferences = sourcePreferences(m_state);
     const auto routing = m_serviceRouting ? m_serviceRouting() : ServiceRoutingTable::empty();
-    const auto revision = core->localCatalogueRevision();
-    const std::optional<std::int64_t> currentRevision = revision ? std::optional(revision->revision) : std::nullopt;
-    const bool routingChanged = m_hydratedSnapshotHasExtensionTracks
-        && (!m_hydratedSnapshotRouting || !routing
-            || !effectiveSnapshotRoutingEqual(*m_hydratedSnapshotRouting, *routing));
-    if (!currentRevision || m_hydratedSnapshotRevision != currentRevision
-        || m_hydratedSnapshotPreferLocal != preferences.preferLocal
-        || routingChanged) {
+    if (m_hydratedSnapshotPreferLocal != preferences.preferLocal
+        || (m_hydratedSnapshotHasExtensionTracks && (!m_hydratedSnapshotRouting || !routing
+            || !effectiveSnapshotRoutingEqual(*m_hydratedSnapshotRouting, *routing)))) {
         m_hydratedSnapshots.clear();
-        m_hydratedSnapshotRevision = currentRevision;
-        m_hydratedSnapshotPreferLocal = preferences.preferLocal;
     }
+    auto read = std::make_shared<SnapshotRead>(SnapshotRead{
+        m_core->ratingCorePath(), m_core->sourceIndex(), preferences, routing, m_coreSourceRoots,
+        std::move(m_hydratedSnapshots), m_hydratedSnapshotRevision, false, {}});
+    m_coreSnapshotReading = true;
+    const auto done = [this, read](CoreResult<PairedCut> result) {
+        m_coreSnapshotReading = false;
+        if (m_refreshStopped) return;
+        if (m_coreSnapshotRefreshPending) return refreshCoreSnapshots();
+        if (!result) return failed(result.error().detail);
+        m_hydratedSnapshots = std::move(read->cache);
+        m_hydratedSnapshotRevision = read->revision;
+        m_hydratedSnapshotPreferLocal = read->preferences.preferLocal;
+        m_hydratedSnapshotRouting = read->routing;
+        m_hydratedSnapshotHasExtensionTracks = read->hasExtensionTracks;
+        m_coreSnapshotsEmpty = m_hydratedSnapshots.empty();
+        m_coreSnapshotsLoaded = true;
+        ++m_coreSnapshotRefreshCount;
+        coreSnapshotsReady(std::make_shared<const Json>(std::move(read->root)));
+    };
+    const auto sent = m_core->readPair(m_alive.token(), [read](const PairedRead &pair, const auto &cancelled) {
+        return read->load(pair.core, cancelled);
+    }, done);
+    if (!sent) done(std::unexpected(sent.error()));
+}
+
+CoreResult<void> QueueSession::SnapshotRead::load(const CoreStore &core, const std::function<bool()> &cancelled)
+{
+    const auto docs = core.savedQueues();
+    if (!docs) return std::unexpected(docs.error());
+    const auto current = core.localCatalogueRevision();
+    if (!current || revision != current->revision) cache.clear();
+    revision = current ? std::optional(current->revision) : std::nullopt;
     std::optional<LegacySource::PlaybackWitnesses> bridge;
     std::unordered_map<std::string, HydratedSnapshotCache> nextCache;
     nextCache.reserve(static_cast<std::ptrdiff_t>(docs->size()));
-    bool anyExtensionTracks = false;
     Json saved = Json::array();
     Json autoRing = Json::array();
     Json radio = Json::array();
     for (const auto &doc : *docs) {
+        if (cancelled()) return std::unexpected(CoreError{CoreErrorCode::Cancelled, "Queue read cancelled"});
         const auto &metadata = doc.metadata;
         const std::string docId = doc.id;
         const std::string fingerprint = snapshotOccurrencesFingerprint(doc.occurrences);
         Json tracks = Json::array();
         bool docHasExtensionTracks = false;
-        const auto cached = m_hydratedSnapshots.find(docId);
-        if (cached != m_hydratedSnapshots.cend() && cached->second.fingerprint == fingerprint) {
+        const auto cached = cache.find(docId);
+        if (cached != cache.cend() && cached->second.fingerprint == fingerprint) {
             tracks = cached->second.tracks;
             docHasExtensionTracks = cached->second.hasExtensionTracks;
         } else {
-            if (!bridge) bridge.emplace(m_core->ratingCorePath());
-            for (const auto &track : hydrateQueueTracks(*core, *bridge, index, m_coreSourceRoots,
+            if (!bridge) bridge.emplace(path);
+            for (const auto &track : hydrateQueueTracks(core, *bridge, index, roots,
                     doc.occurrences, preferences, /*clearOccurrenceId=*/false, *routing)) {
                 if (trackUsesServiceRouting(track)) docHasExtensionTracks = true;
                 tracks.push_back(snapshotTrackToJson(track, true, /*includeListingIdentity=*/true));
             }
         }
-        anyExtensionTracks |= docHasExtensionTracks;
+        hasExtensionTracks |= docHasExtensionTracks;
         nextCache.insert_or_assign(docId, HydratedSnapshotCache{fingerprint, tracks, docHasExtensionTracks});
         Json snapshot = {
             {"id", doc.id},
@@ -1901,17 +1930,13 @@ void QueueSession::refreshCoreSnapshots()
             saved.push_back(std::move(snapshot));
         }
     }
-    m_hydratedSnapshots = std::move(nextCache);
-    m_hydratedSnapshotRouting = routing;
-    m_hydratedSnapshotHasExtensionTracks = anyExtensionTracks;
-    m_coreSnapshotsLoaded = true;
-    ++m_coreSnapshotRefreshCount;
-    Json root = {
+    cache = std::move(nextCache);
+    root = Json{
         {"saved", std::move(saved)},
         {"backlog", std::move(autoRing)},
         {"radioBacklog", std::move(radio)},
     };
-    if (std::exchange(m_coreSnapshots, root) != root) snapshotsChanged();
+    return {};
 }
 
 bool QueueSession::submitCore(muzaiten::domain::CoreCommand command, bool current)
@@ -2266,9 +2291,11 @@ void QueueSession::setCoreSourceDirectories(const std::vector<ScanRoot> &roots)
     m_coreSourceRoots = std::move(scope);
     m_hydratedSnapshots.clear();
     m_hydratedSnapshotRevision.reset();
-    m_hydratedSnapshotRouting.reset();
     if (!m_player.queue().empty()) m_player.prepareNext();
-    if (m_core && m_restored && m_coreSnapshotsLoaded) refreshCoreSnapshots();
+    if (m_core && m_restored && !m_refreshStopped) {
+        snapshotsChanged();
+        if (m_coreSnapshotsRequested) refreshCoreSnapshots();
+    }
 }
 
 std::string QueueSession::corePlaybackPath(const Track &track) const
@@ -2618,13 +2645,49 @@ Json QueueSession::queueSnapshotObject(const std::string &name, const std::strin
     return snapshot;
 }
 
+CoreResult<Json> QueueSession::snapshotSummaries(const CoreStore &core)
+{
+    const auto summaries = core.savedQueueSummaries();
+    if (!summaries) return std::unexpected(summaries.error());
+
+    Json root = Json::object();
+    for (const auto &row : *summaries) {
+        const bool radio = row.role == "radio";
+        const char *bucket = radio ? "radioBacklog" : row.role == "auto" ? "backlog" : "saved";
+        root[bucket].push_back(Json{
+            {"id", row.id}, {"key", row.key}, {"name", row.name},
+            {"source", radio ? "radio" : ""}, {"sourceKind", row.sourceKind}, {"sourceName", row.sourceName},
+            {"savedAt", row.savedAt}, {"index", row.currentIndex}, {"trackCount", row.trackCount},
+        });
+    }
+    return root;
+}
+
+bool QueueSession::loadSnapshotTracks(Json &snapshot) const
+{
+    if (!m_core) return false;
+    auto core = CoreStore::open(m_core->ratingCorePath());
+    if (!core) return false;
+    const auto doc = core->queueDocument(nj::getString(snapshot, "id"));
+    if (!doc || !*doc || (*doc)->role == "current") return false;
+    LegacySource::PlaybackWitnesses bridge(m_core->ratingCorePath());
+    const auto routing = m_serviceRouting ? m_serviceRouting() : ServiceRoutingTable::empty();
+    Json tracks = Json::array();
+    for (const auto &track : hydrateQueueTracks(*core, bridge, m_core->sourceIndex(), m_coreSourceRoots,
+            (*doc)->occurrences, sourcePreferences(m_state), false, *routing))
+        tracks.push_back(snapshotTrackToJson(track, true, true));
+    snapshot["tracks"] = std::move(tracks);
+    snapshot["playNextInsertIndex"] = (*doc)->metadata.playNextIndex;
+    return true;
+}
+
 Json QueueSession::loadQueueSnapshotsRoot() const
 {
     if (!m_legacyPlaylists) {
-        if (m_core && m_restored && (!m_coreSnapshotsLoaded || m_coreSnapshotRefreshPending)) {
-            const_cast<QueueSession *>(this)->refreshCoreSnapshots();
-        }
-        return m_coreSnapshots;
+        if (!m_core || !m_restored) return Json::object();
+        const auto core = CoreStore::open(m_core->ratingCorePath());
+        if (!core) return Json::object();
+        return snapshotSummaries(*core).value_or(Json::object());
     }
     return nj::parseJsonObject(m_state.setting("queue.snapshots")).value_or(Json::object());
 }
@@ -2636,12 +2699,11 @@ void QueueSession::saveQueueSnapshotsRoot(const Json &root)
     snapshotsChanged();
 }
 
-Json QueueSession::queueSnapshotByKey(const std::string &keyOrId) const
+static Json findQueueSnapshot(const Json &root, const std::string &keyOrId)
 {
     if (keyOrId.empty()) {
         return Json::object();
     }
-    const Json root = loadQueueSnapshotsRoot();
     for (const Json &snapshot : automaticQueueSnapshotsFromRoot(root)) {
         if (queueSnapshotKey(snapshot) == keyOrId || nj::getString(snapshot, "id") == keyOrId
             || nj::getString(snapshot, "key") == keyOrId) {
@@ -2656,6 +2718,11 @@ Json QueueSession::queueSnapshotByKey(const std::string &keyOrId) const
         }
     }
     return Json::object();
+}
+
+Json QueueSession::queueSnapshotByKey(const std::string &keyOrId) const
+{
+    return findQueueSnapshot(loadQueueSnapshotsRoot(), keyOrId);
 }
 
 int QueueSession::savedQueueLimitSetting() const
@@ -2909,9 +2976,10 @@ int QueueSession::removeSnapshots(const std::vector<std::string> &keys)
     }
     if (m_core) {
         RemoveQueueSnapshots command;
+        const auto root = loadQueueSnapshotsRoot();
         std::unordered_set<std::string> seen;
         for (const auto &key : keys) {
-            const auto snapshot = queueSnapshotByKey(key);
+            const auto snapshot = findQueueSnapshot(root, key);
             const auto id = nj::getString(snapshot, "id");
             if (id.empty() || seen.contains(id)) continue;
             seen.insert(id);

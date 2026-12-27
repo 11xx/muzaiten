@@ -319,6 +319,11 @@ struct QueueMetadata {
     std::string radioSession;
 };
 
+struct CoreQueueSummary {
+    std::string id, role, key, name, sourceKind, sourceName;
+    std::int64_t savedAt, currentIndex, trackCount;
+};
+
 struct CoreQueueDocument {
     std::string id, role;
     QueueMetadata metadata;
@@ -623,6 +628,7 @@ public:
     CoreResult<std::optional<CoreQueueDocument>> currentQueue() const;
     CoreResult<std::optional<std::vector<CorePlaylistOccurrence>>> currentQueuePage(
         std::int64_t firstPlace, unsigned limit) const;
+    CoreResult<std::vector<CoreQueueSummary>> savedQueueSummaries() const;
     CoreResult<std::vector<CoreQueueDocument>> savedQueues() const;
     CoreResult<std::optional<CoreQueueDocument>> queueDocument(std::string_view keyOrId) const;
     CoreResult<std::vector<CorePlaylist>> playlists() const;

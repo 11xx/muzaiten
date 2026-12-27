@@ -2371,6 +2371,27 @@ CoreResult<std::optional<std::vector<CorePlaylistOccurrence>>> CoreStore::curren
     });
 }
 
+CoreResult<std::vector<CoreQueueSummary>> CoreStore::savedQueueSummaries() const
+{
+    return storeResult([&] {
+        if (!db || db->version < queueSchemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "Queue store is unavailable");
+        Query rows(db->sql, R"(SELECT i.public_id,q.role,q.queue_key,q.name,q.source_kind,q.source_name,
+            q.saved_at,q.current_index,
+            (SELECT count(*) FROM occurrence o WHERE o.playlist_rid=q.playlist_rid AND o.current=1)
+            FROM ops_queue_doc q JOIN identity i ON i.rid=q.playlist_rid
+            WHERE q.retired=0 AND q.role IN ('saved','auto','radio')
+            ORDER BY q.saved_at DESC,q.ring_seq DESC,q.playlist_rid DESC)");
+        std::vector<CoreQueueSummary> result;
+        while (rows.next()) {
+            const auto text = [&](int column) { return std::string(rows.text(column)); };
+            result.push_back({text(0), text(1), text(2), text(3), text(4), text(5),
+                rows.integer(6), rows.integer(7), rows.integer(8)});
+        }
+        return result;
+    });
+}
+
 CoreResult<std::vector<CoreQueueDocument>> CoreStore::savedQueues() const
 {
     return storeResult([&] {

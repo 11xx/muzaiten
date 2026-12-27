@@ -1553,11 +1553,10 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                 core.m_catalogueOwner = std::move(owner);
                 core.onCoreCatalogueBound();
                 core.queueSession()->bindCore(*ownerPtr);
-                state->nativeConns.push_back(core.queueSession()->snapshotsChanged.connectScoped(
-                    runtimeAlive, [receiver, state, postHost, session = core.queueSession()] {
+                state->nativeConns.push_back(core.queueSession()->coreSnapshotsReady.connectScoped(
+                    runtimeAlive, [receiver, state, postHost](std::shared_ptr<const muzaiten::native::Json> snapshots) {
                         if (state->stopping) return;
-                        const auto snapshots = session->loadQueueSnapshotsRoot();
-                        postHost([receiver, snapshots] { receiver->queueSnapshotsChanged(snapshots); });
+                        postHost([receiver, snapshots] { receiver->queueSnapshotsChanged(*snapshots); });
                     }));
                 core.importService()->bindCore(*ownerPtr);
                 core.ratingSyncService()->bindCoreOwner(*ownerPtr);

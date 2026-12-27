@@ -142,7 +142,7 @@ Json normalizeSnapshotEntry(const Json &snap, const std::string &kind, int ordin
     const int currentIndex = nj::hasField(snap, "index")
         ? nj::getInt(snap, "index", -1)
         : nj::getInt(snap, "currentIndex", -1);
-    const Json tracks = nj::getArrayOrEmpty(snap, "tracks");
+    const Json *tracks = nj::getArray(snap, "tracks");
     return Json{
         {"key", key},
         {"id", id.empty() ? key : id},
@@ -153,7 +153,7 @@ Json normalizeSnapshotEntry(const Json &snap, const std::string &kind, int ordin
         {"source_name", nj::getString(snap, "sourceName")},
         {"saved_at", static_cast<std::int64_t>(savedAt)},
         {"current_index", currentIndex},
-        {"track_count", static_cast<int>(tracks.size())},
+        {"track_count", tracks ? static_cast<std::int64_t>(tracks->size()) : nj::getInt64(snap, "trackCount", 0)},
     };
 }
 
@@ -1585,9 +1585,10 @@ Json RuntimeIpcV2::handleShufflePercent(const Json &args)
 // ============================================================================
 
 
-Json RuntimeIpcV2::handleQueueSnapshotsList()
+namespace {
+
+Json queueSnapshotsListReply(const Json &root)
 {
-    const Json root = m_core.m_queueSession ? m_core.m_queueSession->loadQueueSnapshotsRoot() : Json::object();
     Json savedArr = Json::array();
     Json backlogArr = Json::array();
     Json radioArr = Json::array();
@@ -1637,6 +1638,38 @@ Json RuntimeIpcV2::handleQueueSnapshotsList()
         {"radio_backlog", std::move(radioArr)},
         {"snapshots", std::move(allArr)},
     };
+}
+
+Json readQueueSnapshotsList(LibraryReader::Stores &stores)
+{
+    if (!stores.selectedCatalogue) return makeError("Queue store is unavailable");
+    const auto core = muzaiten::domain::CoreStore::open(*stores.selectedCatalogue);
+    if (!core) return makeError(core.error().detail);
+    const auto root = QueueSession::snapshotSummaries(*core);
+    return root ? queueSnapshotsListReply(*root) : makeError(root.error().detail);
+}
+
+} // namespace
+
+Json RuntimeIpcV2::handleQueueSnapshotsList()
+{
+    if (!m_core.m_selectedHistory) {
+        return queueSnapshotsListReply(m_core.m_queueSession ? m_core.m_queueSession->loadQueueSnapshotsRoot() : Json::object());
+    }
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+    if (!reply) {
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return Json::object();
+        return makeError("Deferred IPC reply is unavailable");
+    }
+    auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
+    ensureLibraryReader()->read(ctx->token(), 1, readQueueSnapshotsList,
+        [ctx, reply = std::move(reply), finalize = m_core.m_ipcDeferredFinalizer](Async::Result<Json> result) {
+            Json payload = result.ok() && result.value
+                ? std::move(*result.value)
+                : makeError(result.error.message.empty() ? "Saved queues read failed" : result.error.message);
+            reply(finalize ? finalize(std::move(payload)) : std::move(payload));
+        });
+    return Json::object();
 }
 
 Json RuntimeIpcV2::handleQueueSnapshotTracks(const Json &args)
@@ -1715,6 +1748,8 @@ Json RuntimeIpcV2::handleQueueSnapshotTracks(const Json &args)
         return makeError("Queue snapshot not found", "not-found");
     }
 
+    if (m_core.m_selectedHistory && !m_core.m_queueSession->loadSnapshotTracks(found))
+        return makeError("Queue snapshot not found", "not-found");
     const Json normalized = normalizeSnapshotEntry(found, foundKind, foundOrdinal);
     const Json rawTracks = nj::getArrayOrEmpty(found, "tracks");
     const int total = static_cast<int>(rawTracks.size());
