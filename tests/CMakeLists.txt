@@ -370,7 +370,7 @@ set(umber_display xvfb-run -a -s "-screen 0 1440x900x24 -nolisten tcp -extension
 add_test(NAME test_startup_probe COMMAND ${umber_display} "${Python3_EXECUTABLE}" -IB
     ${CMAKE_CURRENT_SOURCE_DIR}/check_startup_probe.py ${CMAKE_BINARY_DIR})
 set_tests_properties(test_startup_probe PROPERTIES TIMEOUT 120)
-foreach(mode IN ITEMS boot-only boot-mid boot-paused-zero quit-during-retirement exclusive)
+foreach(mode IN ITEMS boot-only boot-mid boot-paused-zero boot-retry quit-during-retirement exclusive)
     add_test(NAME test_extension_switch_${mode} COMMAND "${Python3_EXECUTABLE}" -IB
         "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_switch_stall.py" "${CMAKE_BINARY_DIR}" "--${mode}")
 endforeach()

@@ -31,6 +31,7 @@ struct ExtensionRouteEntry {
     bool reportsPlayback = false;
     bool declaresConnections = false;
     bool accountAuthExpired = false;
+    bool retryingHello = false;
     std::vector<std::string> services;
     std::vector<ExtensionServiceItem> serviceItems;
     std::string activeConnectionId;

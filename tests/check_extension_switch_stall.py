@@ -202,6 +202,28 @@ def started_sessions(state):
     return {event["session"] for event in events if event.get("kind") == "started"}
 
 
+def saved_playback(state):
+    with closing(sqlite3.connect(state.parents[1] / "state.sqlite")) as db:
+        record, = db.execute("SELECT value FROM settings WHERE key='playback.state'").fetchone()
+    return json.loads(record)
+
+
+def close_after_timeout(env, trace, state, saved, exhaust):
+    (state / "miss-hello").write_text("always" if exhaust else "once")
+    expected = "crashed" if exhaust else "stopped"
+    with desktop(env, trace) as waiting:
+        until(lambda: ctl(env, "runtime", "status", timeout=5, optional=True).get("startup_complete"),
+              "runtime_ready", 15)
+        until(lambda: any(e["last_error"] == "extension_hello_timeout" and e["state"] == expected
+                          for e in ctl(env, "extensions", "status", EXT)["extensions"]),
+              "startup retry", 30 if exhaust else 10)
+        ctl(env, "runtime", "stop", "--wait")
+        assert waiting.wait(5) == 0
+    after = saved_playback(state)
+    for key in ("state", "positionMs", "trackPath", "queueIndex"):
+        assert after[key] == saved[key], (key, saved, after)
+
+
 def check_restored(env, trace, saved_elapsed, state, received):
     with desktop(env, trace) as restored:
         until(lambda: ctl(env, "runtime", "status", timeout=5, optional=True).get("startup_complete"),
@@ -248,17 +270,22 @@ def main():
         gateway.held = threading.Event()
         gateway.release = threading.Event()
         gateway.requests = []
+        retry = "--boot-retry" in sys.argv
+        mid_track = retry or "--boot-mid" in sys.argv
+        helper_args = ["--id", EXT]
+        if retry:
+            helper_args.extend(["--fault", "miss-hello"])
         helper = root / "helper.py"
         shutil.copy2(Path(__file__).parent / "fixtures/extension_e1b_fixture.py", helper)
         helper.chmod(0o700)
         (root / "fixture.extension.json").write_text(json.dumps(dict(
             manifest_version=1, id=EXT, name="Switch fixture", version="1.0",
-            executable=str(helper), args=["--id", EXT], protocol_versions=[1],
+            executable=str(helper), args=helper_args, protocol_versions=[1],
             capabilities=["media.resolve", "playback.report", "connections", "lease"])))
         env = dict(os.environ, MUZAITEN_STATE_ROOT=str(root / "profile"),
                    MUZAITEN_EXTENSIONS_PATH=str(root), MUZAITEN_AUDIO_SINK="fakesink",
                    MUZAITEN_PLAYBACK_TIMING="1", MUZAITEN_REFUSE_SECOND_INSTANCE="1")
-        boot = any(mode in sys.argv for mode in ("--boot-only", "--boot-mid", "--boot-paused-zero"))
+        boot = mid_track or "--boot-only" in sys.argv or "--boot-paused-zero" in sys.argv
         desktop_env = env if boot else dict(env, LD_PRELOAD=str(slow_state_library(root)))
         quitting = "--quit-during-retirement" in sys.argv
         if quitting:
@@ -294,7 +321,7 @@ def main():
                     attempt = ctl(env, "play-extension", EXT, "native-http")["correlation"]
                     until(lambda: stages(env, attempt, timeout=10).get("first-audio-rendered", {}).get("ok"),
                           "initial render", timeout=15)
-                    if "--boot-mid" in sys.argv:
+                    if mid_track:
                         ctl(env, "seek", "16")
                         until(lambda: ctl(env, "status")["playback"]["elapsed"] >= 16, "mid-track position")
                         ctl(env, "pause")
@@ -307,14 +334,12 @@ def main():
                     sampled_at = time.monotonic()
                     status = ctl(env, "status")
                     saved_elapsed = status["playback"]["elapsed"]
-                    if "--boot-mid" not in sys.argv:
+                    if not mid_track:
                         assert saved_elapsed < 2, saved_elapsed
                     ctl(env, "runtime", "stop", "--wait")
                     stop_window = time.monotonic() - sampled_at
                     assert host.wait(5) == 0
-                    with closing(sqlite3.connect(state.parents[1] / "state.sqlite")) as db:
-                        record, = db.execute("SELECT value FROM settings WHERE key='playback.state'").fetchone()
-                    saved = json.loads(record)
+                    saved = saved_playback(state)
                     playing_at_stop = "--boot-only" in sys.argv and "--boot-mid" not in sys.argv
                     assert saved["state"] == ("playing" if playing_at_stop else "paused"), saved
                     saved_position = int(saved["positionMs"]) / 1000
@@ -326,7 +351,14 @@ def main():
                     else:
                         assert abs(saved_position - saved_elapsed) < .5, saved
                     gateway.slow_restore = "--boot-mid" in sys.argv
-                    check_restored(env, trace, saved_position, state, started_sessions(state))
+                    received = started_sessions(state)
+                    if retry:
+                        close_after_timeout(env, trace, state, saved, exhaust=False)
+                        close_after_timeout(env, trace, state, saved, exhaust=True)
+                        (state / "miss-hello").write_text("once")
+                    check_restored(env, trace, saved_position, state, received)
+                    if retry:
+                        assert not (state / "miss-hello").exists()
                     return
 
                 first = ctl(env, "play-extension", EXT, "native-delayed")["correlation"]

@@ -1134,6 +1134,7 @@ std::shared_ptr<const ServiceRoutingTable> ExtensionHost::Impl::buildRoutingTabl
             || containsStr(entry.approval.capabilities, "connections");
         row.usesConnections = row.enabled && containsStr(status.granted, "connections");
         row.reportsPlayback = row.enabled && reportable(&entry);
+        row.retryingHello = entry.helloRetries != 0;
         const auto mediaReadiness = explicitCapabilityReadiness(entry, std::string("media.resolve"));
         row.accountAuthExpired = !entry.accountErrors.empty()
             || (mediaReadiness && mediaReadiness->state == ExtensionReadiness::State::NeedsSignIn);
@@ -1308,6 +1309,7 @@ void ExtensionHost::Impl::failIdleMediaRequests(Entry &entry, const std::string 
 
 void ExtensionHost::Impl::replaceProcess(Entry &entry, const std::string &failMessage)
 {
+    entry.helloRetries = 0;
     failPendingScoped(entry, std::string("extension_unavailable"), failMessage);
     failIdleMediaRequests(entry, std::string("extension_unavailable"), failMessage);
     failPendingTrackThumbs(entry.manifest.status.id);
@@ -1993,6 +1995,7 @@ bool ExtensionHost::Impl::removeConnection(Entry &entry, const ExtensionConnecti
     const auto *row = currentConnection(entry);
     if (!row || row->status.ref != ref || entry.opening || entry.updating || entry.checkingLaunch || entry.removing || !initialized || shuttingDown) return false;
     entry.removing = true;
+    entry.helloRetries = 0;
     failPendingScoped(entry, std::string("stale_connection"), std::string("Extension connection was removed"));
     failPendingTrackThumbs(entry.manifest.status.id);
     invalidateCatalogue(entry, std::string("stale_connection"));
@@ -2192,6 +2195,7 @@ bool ExtensionHost::Impl::start(Entry &entry, std::optional<ExtensionConnectionR
         || releases.verifyManagedFiles(entry.manifest.status.id, release);
     if (!managedFilesValid || !reread.valid || reread.fingerprint != entry.manifest.fingerprint
         || readApproval(settings.setting(approvalKey(entry.manifest.status.id))).fingerprint != reread.fingerprint) {
+        entry.helloRetries = 0;
         failPendingScoped(entry, std::string("extension_unavailable"),
                           std::string("Extension requires approval before starting"));
         failPendingTrackThumbs(entry.manifest.status.id);
@@ -2267,6 +2271,7 @@ bool ExtensionHost::Impl::start(Entry &entry, std::optional<ExtensionConnectionR
         auto *current = find(id);
         if (!current || current->generation != generation) return;
         if (current->checkingLaunch) finishLaunch(id);
+        current->helloRetries = 0;
         current->manifest.status.state = ExtensionStatus::State::Ready;
         current->manifest.status.message.clear();
         current->idleSince = now();
@@ -2302,17 +2307,30 @@ bool ExtensionHost::Impl::start(Entry &entry, std::optional<ExtensionConnectionR
         current->allowAfterRemoval = false;
         current->manifest.status.readiness.clear();
         current->delivered.clear();
+        const auto retries = std::exchange(current->helloRetries, 0);
         if (crashed && !shuttingDown && current->enabled) {
             auto &crashes = current->crashes;
             crashes.erase(std::remove_if(crashes.begin(), crashes.end(), [](std::int64_t t) { return now() - t > 120000; }), crashes.end());
             crashes.push_back(now());
-            current->blocked = current->blocked || crashes.size() >= 3;
+            // A suspended host can outlive the rolling crash window during one startup.
+            const bool missedHello = reason == "extension_hello_timeout" && !current->checkingLaunch
+                && !current->removing && !current->updating;
+            const auto failures = missedHello ? std::max(crashes.size(), retries + 1) : crashes.size();
+            current->blocked = current->blocked || failures >= 3;
             constexpr std::int64_t delays[] = {1000, 5000, 30000};
-            current->retryAt = now() + delays[std::min<std::size_t>(crashes.size() - 1, 2)];
+            current->retryAt = now() + delays[std::min<std::size_t>(failures - 1, 2)];
             current->manifest.status.state = current->blocked ? ExtensionStatus::State::Crashed : ExtensionStatus::State::Stopped;
             current->manifest.status.lastError = reason;
-            current->manifest.status.message = current->blocked ? std::string("Repeated failures; re-enable to retry") : std::string("Extension stopped; retry is delayed");
-            if (current->blocked) q->notice(std::string("An extension stopped after repeated failures"), 12000);
+            if (current->blocked) {
+                current->manifest.status.message = "Repeated failures; re-enable to retry";
+                q->notice(std::string("An extension stopped after repeated failures"), 12000);
+            } else if (missedHello) {
+                current->helloRetries = failures;
+                current->manifest.status.message = "Extension startup timed out";
+                syncMaintenanceTimer();
+            } else {
+                current->manifest.status.message = "Extension stopped; retry is delayed";
+            }
         } else if (!current->blocked) current->manifest.status.state = current->enabled ? ExtensionStatus::State::Stopped : ExtensionStatus::State::Disabled;
         q->extensionsChanged();
         auto waiting = std::exchange(current->idleMediaRequests, {});
@@ -2332,6 +2350,7 @@ bool ExtensionHost::Impl::start(Entry &entry, std::optional<ExtensionConnectionR
         requested(id, generation, method, params, incoming, std::move(reply));
     };
     q->extensionsChanged();
+    if (entry.process != process || process->stopping() || shuttingDown) return false;
     if (!process->start()) {
         entry.deliveredSettings.reset();
         return false;
@@ -2489,7 +2508,10 @@ Async::RequestId ExtensionHost::Impl::request(const std::string &id, const std::
         const std::string code = (wrongAccount || (deferForConnection && reopenRejectedLive))
             ? "stale_connection"
             : (connectionRequiredFeature && usesConnections && entry && !entry->binding && !hasStoredConn)
-            ? "needs_sign_in" : "extension_unavailable";
+            ? "needs_sign_in"
+            : (foregroundMedia && entry && entry->blocked && entry->enabled
+               && entry->manifest.status.lastError == "extension_hello_timeout")
+            ? "extension_hello_timeout" : "extension_unavailable";
         if (deferredId && entry && foregroundMedia) endForegroundMediaResolve(*entry, requestId);
         post([requestId, code, done = std::move(done)]() mutable {
             done({requestId, 0, Async::Status::Failed, {}, {code, "Extension is unavailable or needs approval"}});
@@ -2545,8 +2567,13 @@ Async::RequestId ExtensionHost::Impl::request(const std::string &id, const std::
         const auto context = entry->binding->toJson();
         for (auto it = context.begin(); it != context.end(); ++it) scoped[it.key()] = it.value();
     }
-    entry->process->request(requestId, method, scoped, requestDeadlineMs, [this, requestId, done = std::move(done)](auto result) mutable {
+    entry->process->request(requestId, method, scoped, requestDeadlineMs, [this, requestId, foregroundMedia, done = std::move(done)](auto result) mutable {
         requests.erase(requestId);
+        // The process fails unsent requests before stopped publishes the playback wait reason.
+        if (foregroundMedia && result.error.code == "extension_hello_timeout") {
+            post([done = std::move(done), result = std::move(result)]() mutable { done(std::move(result)); });
+            return;
+        }
         done(std::move(result));
     }, timingAttempt);
     return requestId;
@@ -2787,7 +2814,7 @@ bool ExtensionHost::Impl::needsMaintenance() const
 {
     if (shuttingDown) return false;
     for (const auto &[id, entry] : entries) {
-        if (!entry.pendingScoped.empty()) return true;
+        if (entry.helloRetries || !entry.pendingScoped.empty()) return true;
         if (!entry.pendingReportAppends.empty()) return true;
         if (reportWork(entry) || (entry.process && (entry.process->running()
             || entry.manifest.status.state == ExtensionStatus::State::Starting))) return true;
@@ -2844,6 +2871,10 @@ void ExtensionHost::Impl::tick()
             && scopedNowMs >= entry.nextReportAppendRetryMs) {
             dispatchNextReportAppend(id);
         }
+        // A timeout reports failure before the process loop confirms exit.
+        if (entry.helloRetries && entry.manifest.status.state == ExtensionStatus::State::Stopped
+            && entry.process && !entry.process->running() && !entry.process->stopping() && eligible(entry))
+            start(entry, entry.reopenOnly);
         const bool work = reportWork(entry);
         if (work && eligible(entry) && !entry.managingReports) {
             const auto *row = currentConnection(entry);
@@ -3040,7 +3071,10 @@ std::vector<ExtensionStatus> ExtensionHost::extensionStatuses(const std::string 
             status.remoteVersion = muzaiten::native::getString(available, "version");
             status.releaseHold = muzaiten::native::getString(available, "hold");
         }
-        if ((status.state == ExtensionStatus::State::Ready || status.state == ExtensionStatus::State::NeedsAttention
+        if (entry.helloRetries && !d->shuttingDown) {
+            status.message = status.state == ExtensionStatus::State::Starting
+                ? "Retrying extension startup" : "Extension startup timed out, retrying shortly";
+        } else if ((status.state == ExtensionStatus::State::Ready || status.state == ExtensionStatus::State::NeedsAttention
              || status.state == ExtensionStatus::State::Stopped) && (!entry.accountErrors.empty()
              || std::ranges::any_of(status.readiness, [](const auto &r) { return r.state == ExtensionReadiness::State::NeedsSignIn; }))) {
             status.state = ExtensionStatus::State::NeedsSignIn;
@@ -3451,6 +3485,7 @@ bool ExtensionHost::setEnabledForFingerprint(const std::string &id, bool enabled
         d->clearCheckedProvenance(*entry);
         entry->approval = std::move(approval);
         entry->enabled = false;
+        entry->helloRetries = 0;
         entry->manifest.status.granted.clear();
         entry->manifest.status.readiness.clear();
         d->invalidateSignIn(*entry);
@@ -3780,6 +3815,7 @@ void ExtensionHost::releaseCommand(const std::string &operation, Json args, std:
                     if (!entry) entry = &d->entries[ext];
                     const auto backlog = entry->manifest.status.outboxBacklog;
                     const auto oldest = entry->manifest.status.oldestUnackedMs;
+                    entry->helloRetries = 0;
                     entry->manifest = std::move(manifest);
                     entry->manifest.status.outboxBacklog = backlog;
                     entry->manifest.status.oldestUnackedMs = oldest;

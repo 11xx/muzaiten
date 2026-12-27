@@ -225,6 +225,7 @@ public:
         }
         std::uint64_t generation = 0, deliveryEpoch = 0;
         std::vector<std::int64_t> crashes;
+        std::size_t helloRetries = 0;
         std::unordered_map<std::int64_t, std::string> delivered;
         std::unordered_set<std::int64_t> acknowledgedDelivered;
         std::unordered_set<std::int64_t> retiredDelivery;

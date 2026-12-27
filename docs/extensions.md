@@ -19,6 +19,15 @@ request waits for its stored approval to verify. The host assigns track
 ownership and reads account metadata only after it verifies approvals and
 loads saved connections. Each launch rechecks the executable and manifest against the approved fingerprint.
 
+If a helper misses the five-second startup deadline, Muzaiten retries it
+automatically after one second and, if needed, again after five seconds.
+The extension status shows when a retry is pending. A waiting track can
+load once the helper is ready. Paused tracks stay paused, and **Stop**
+cancels the pending playback request. After three failures within two
+minutes, disable and re-enable the extension to try again. If you close
+Muzaiten before the helper responds, it keeps the saved paused position
+for the next launch, even if the helper has exhausted its retries.
+
 **Needs an update** means the helper requires a protocol or host feature this
 installation cannot provide. The manager and `muzaiten extensions status`
 show which requirement failed. Install a compatible extension release, then

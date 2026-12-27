@@ -1145,6 +1145,10 @@
   Launching Muzaiten again always brings up a working window, including when
   the running one was hidden in the tray and its player was gone. A window
   hidden in the tray exits when its own player is stopped.
+- Retry slow extension helpers automatically when they miss the five-second
+  startup deadline. A restored track can load at its saved position without
+  restarting Muzaiten. Paused tracks stay paused and keep their saved
+  position if the helper still fails to start.
 - Filter **Listening history** quickly in long histories. The first filter
   builds a text index. Refining the filter or paging through matches reuses
   the index until the history changes.

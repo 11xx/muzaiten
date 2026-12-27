@@ -76,8 +76,12 @@ PlaybackStateKeeper::PlaybackStateKeeper(PlayerCore &player, PlaybackBackend &ba
     m_nativeConns.push_back(m_player.trackStartBlocked.connectScoped(
         alive, [this](const std::string &) { invalidateResume(); }));
     m_nativeConns.push_back(m_player.trackStartSkipped.connectScoped(
-        alive, [this](const Track &track, const std::string &, std::string) {
-        if (m_resume && m_resume->path == track.path) invalidateResume();
+        alive, [this](const Track &track, const std::string &, std::string code) {
+        if (!m_resume || m_resume->path != track.path) return;
+        // A failed helper startup leaves the backend at zero without loading the saved occurrence.
+        if (code == "extension_hello_timeout" && !m_resume->playing
+            && m_resume->occurrenceId == track.queueOccurrenceId) return;
+        invalidateResume();
     }));
     m_nativeConns.push_back(m_player.currentTrackChanged.connectScoped(alive, [this, alive](const Track &track, bool) {
         schedule();

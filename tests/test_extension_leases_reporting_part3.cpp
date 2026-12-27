@@ -2,6 +2,55 @@
 
 using namespace ext_leases_test;
 
+void ExtensionLeasesReportingTest::restoreAfterHelloTimeout_data()
+{
+    nt::addRow("saved-account", true, false);
+    nt::addRow("connectionless", false, false);
+    nt::addRow("pause-during-retry", false, true);
+}
+
+void ExtensionLeasesReportingTest::restoreAfterHelloTimeout()
+{
+    const auto [scoped, pauseDuringRetry] = nt::fetch<bool, bool>();
+    const std::string id = "example.restore";
+    HostFixture fx;
+    fx.timing.maintenanceMs = 50;
+    NT_VERIFY(fx.addE1b(id, "miss-hello"));
+    NT_VERIFY(fx.start());
+    if (scoped) {
+        NT_VERIFY(fx.enableAndConnect(id, {"connections", "lease"}));
+        NT_VERIFY(fx.close());
+        NT_VERIFY(fx.start());
+    } else {
+        NT_VERIFY(fx.host->setEnabled(id, true));
+    }
+    NT_VERIFY(touchFile(fx.stateDir(id) + "/miss-hello"));
+
+    auto *backend = new FakeBackend();
+    PlayerCore player(backend);
+    player.setMediaResolver(&fx.host->resolver());
+    const auto detach = nt::makeScopeGuard([&] { player.setMediaResolver(nullptr); });
+    const auto routing = fx.host->serviceRoutingChanged.connectScoped([&](const auto &) {
+        player.serviceRoutingChanged();
+    });
+    player.resetQueue({makeExtTrack(id, "one")}, 0);
+    if (pauseDuringRetry) player.playAt(0);
+    else player.restoreServicePaused(0, 42523);
+    NT_VERIFY(nt::waitFor([&] {
+        const auto st = fx.status(id);
+        return st && st->state == ExtensionStatus::State::Stopped && st->lastError == "extension_hello_timeout"
+            && !fx.host->hasForegroundMediaResolve(id);
+    }, 8500));
+    NT_VERIFY(player.hasPendingServiceResolution());
+    NT_VERIFY(backend->playUrls.empty());
+    if (pauseDuringRetry) player.pause();
+    NT_VERIFY(nt::waitFor([&] { return backend->state() == PlaybackBackend::State::Paused; }, 5000));
+    NT_COMPARE(backend->position(), pauseDuringRetry ? 0 : 42523);
+    NT_COMPARE(backend->playUrls.size(), std::size_t{1});
+    NT_COMPARE(fx.status(id)->lastError, std::string("extension_hello_timeout"));
+    player.stop();
+}
+
 void ExtensionLeasesReportingTest::coldStartScopedWaitsForSecrets()
 {
     const std::string secretsExe = secretsFixturePath();

@@ -2443,7 +2443,8 @@ void PlayerCore::playCurrent(ServiceStart start, ResolvePurpose purpose)
                                 playerGuard->stop();
                                 presentFailedIfNeeded();
                                 playerGuard->trackStartSkipped(self->track, result.error.message.empty()
-                                    ? std::string("Could not restore the service track") : result.error.message, {});
+                                    ? std::string("Could not restore the service track") : result.error.message,
+                                    code == "extension_hello_timeout" ? code : std::string{});
                                 return;
                             }
                             if (result.status != Async::Status::Canceled && result.status != Async::Status::Superseded) {
@@ -3214,6 +3215,7 @@ void PlayerCore::pause()
     if (m_resumeAfterAdmission) m_resumeAfterAdmission = false;
     if (m_pendingServiceResume) m_pendingServiceResume->playing = false;
     if (m_pendingServiceStart) m_pendingServiceStart->startPaused = true;
+    if (m_routeWait) m_routeWait->start.startPaused = true;
     m_backend->pause();
 }
 

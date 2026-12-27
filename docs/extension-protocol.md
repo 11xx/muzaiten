@@ -216,8 +216,16 @@ or resolved URLs, so it is not copied into status, notices or host logs.
 The host starts an approved extension lazily for an action, resolution,
 retained report, explicit connection request or due work wake. Startup alone and read-only list/status commands do not start
 a disabled or idle extension. An idle process with no requests or retained
-reports stops after ten minutes. Crashes back off for 1 s, then 5 s; three
+reports stops after ten minutes. Crashes back off for 1 s, then 5 s. Three
 failures within 120 s block restarts for the session until explicit re-enabling.
+
+A missed `hello` deadline counts toward that limit. The host records
+`extension_hello_timeout` and automatically retries startup at most twice,
+using the same backoff. Each retry waits for process exit and checks the
+current approval again. Pending requests fail once. Playback waiting for
+the helper can request a fresh resolution when the helper is ready.
+A failed handshake during managed update probation triggers rollback.
+
 A host shutdown kills extension processes asynchronously and closes the report
 worker within the supplied shutdown budget. Durable unacknowledged reports
 remain available on restart.

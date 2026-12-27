@@ -645,9 +645,20 @@ public:
     HostFixture fixture;
     NT_VERIFY(fixture.directory.isValid());
     const std::string id = "example.hello.timeout";
+    const std::string disabled = "example.hello.disabled";
+    const std::string changed = "example.hello.changed";
+    const std::string mismatch = "example.hello.mismatch";
+    fixture.timing.maintenanceMs = 50;
     NT_VERIFY(fixture.add(id, "hello-timeout"));
+    NT_VERIFY(fixture.add(disabled, "hello-timeout"));
+    NT_VERIFY(fixture.add(changed, "hello-timeout"));
+    NT_VERIFY(fixture.add(mismatch, "bad-version"));
     NT_VERIFY(fixture.start());
-    NT_VERIFY(fixture.host->setEnabled(id, true));
+    for (const auto &helper : {id, disabled, changed, mismatch})
+        NT_VERIFY(fixture.host->setEnabled(helper, true));
+    fixture.invoke(disabled);
+    fixture.invoke(changed);
+    fixture.invoke(mismatch);
 
     nj::ElapsedTimer elapsed;
     elapsed.start();
@@ -668,6 +679,26 @@ public:
             && st->lastError == "extension_hello_timeout";
     }, 3000));
     NT_VERIFY(fixture.readHostLog(id).contains("extension_hello_timeout"));
+    NT_VERIFY(nt::waitFor([&] {
+        return fixture.status(disabled)->lastError == "extension_hello_timeout"
+            && fixture.status(changed)->lastError == "extension_hello_timeout";
+    }, 2000));
+    NT_VERIFY(fixture.host->setEnabled(disabled, false));
+    NT_VERIFY(fixture.writeManifest(changed));
+    NT_VERIFY(fixture.status(id)->message.contains("retrying"));
+
+    // With no new requests, only the timed-out, still approved helper retries.
+    NT_VERIFY(nt::waitFor([&] {
+        return fixture.status(id)->state == ExtensionStatus::State::Crashed;
+    }, 22000));
+    NT_VERIFY(elapsed.elapsedMs() >= 20500); // Three five-second deadlines plus 1 s and 5 s backoff.
+    NT_COMPARE(replies->values.size(), std::size_t{1});
+    NT_COMPARE(std::ranges::count(fixture.readHostLog(id), '\n'), 3);
+    NT_COMPARE(fixture.status(disabled)->state, ExtensionStatus::State::Disabled);
+    NT_COMPARE(std::ranges::count(fixture.readHostLog(disabled), '\n'), 1);
+    NT_COMPARE(fixture.status(changed)->state, ExtensionStatus::State::NeedsApproval);
+    NT_COMPARE(fixture.status(mismatch)->lastError, std::string("protocol_mismatch"));
+    NT_COMPARE(std::ranges::count(fixture.readHostLog(mismatch), '\n'), 1);
 }
 
 // A helper that exceeds the 2 s cancellation-reply window is terminated with

@@ -513,6 +513,7 @@ std::string ServiceRoutingTable::playbackWaitReason(const Track &track, const Se
     const auto &ext = m_extensions[it->second];
     if (m_connectionStorage == ConnectionStorage::Loading && (ext.reportsPlayback || ext.usesConnections))
         return "Waiting for accounts to load";
+    if (ext.retryingHello) return "Waiting for the extension to restart";
     return {};
 }
 

@@ -793,6 +793,7 @@ public:
         NT_CASE(libraryReadRetiresQueuedAndRunningWork)
         NT_CASE(redactionReservedCapabilitiesAndV1Compatibility)
         NT_CASE(listenTrackerUpdateDurationShortensThreshold)
+        NT_DATA_CASE(restoreAfterHelloTimeout)
         NT_CASE(coldStartScopedWaitsForSecrets)
         NT_CASE(coldStartQueuedRequestsKeepDeadlines)
         NT_CASE(mediaResolveParsesProvisionalArtworkFlag)
@@ -830,6 +831,8 @@ public:
     void libraryReadRetiresQueuedAndRunningWork();
     void redactionReservedCapabilitiesAndV1Compatibility();
     void listenTrackerUpdateDurationShortensThreshold();
+    void restoreAfterHelloTimeout_data();
+    void restoreAfterHelloTimeout();
     void coldStartScopedWaitsForSecrets();
     void coldStartQueuedRequestsKeepDeadlines();
     void mediaResolveParsesProvisionalArtworkFlag();

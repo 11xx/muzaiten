@@ -387,6 +387,13 @@ class E1bFixture:
         if not hello_line:
             return
         hello = json.loads(hello_line)
+        if self.fault == "miss-hello":
+            marker = self.state_dir / "miss-hello"
+            if marker.exists():
+                if marker.read_text() != "always":
+                    marker.unlink()
+                sys.stdin.read()
+                return
         self.granted = set(hello.get("granted", []))
         caps = sorted(self.granted)
         if self.fault == "undeclared-grant":
