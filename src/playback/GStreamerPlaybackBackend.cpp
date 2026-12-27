@@ -255,12 +255,12 @@ bool seekPipeline(GstElement *pipeline, std::int64_t positionMs)
     return gst_element_seek_simple(pipeline, GST_FORMAT_TIME, kSeekFlags, positionMs * GST_MSECOND);
 }
 
-void cancelPlaybinHandoff(GstElement *playbin, bool waitForResume)
+void resetPlaybinForReload(GstElement *playbin, bool waitForResume)
 {
     if (gst_element_set_state(playbin, GST_STATE_READY) != GST_STATE_CHANGE_SUCCESS) return;
-    // Unlinking the successor can post a stream error. Recovery would reopen
-    // released output or interrupt the outgoing track's new preroll. Discard
-    // the cancelled handoff's messages until the next open.
+    // A queued PLAYING or ASYNC_DONE from the old load can trigger the new
+    // seek before preroll finishes. Unlinking a successor can also post a
+    // stream error. Discard the old load's messages until the next open.
     if (GstBus *bus = gst_element_get_bus(playbin)) {
         gst_bus_set_flushing(bus, TRUE);
         if (!waitForResume) gst_bus_set_flushing(bus, FALSE);
@@ -2029,7 +2029,7 @@ void GStreamerPlaybackBackend::pauseInternal(bool release)
             stopHostFetch();
             m_softPaused = true;
             m_serviceProgress.invalidate();
-            cancelPlaybinHandoff(m_playbin, /*waitForResume=*/true);
+            resetPlaybinForReload(m_playbin, /*waitForResume=*/true);
             g_object_set(G_OBJECT(m_playbin), "uri", audibleUri.c_str(), nullptr);
             {
                 std::scoped_lock locker(m_mutex);
@@ -2830,10 +2830,8 @@ bool GStreamerPlaybackBackend::reloadCurrentAtPosition(std::int64_t positionMs, 
     // through NULL so uridecodebin creates a new appsrc and emits source-setup.
     if (useHostFetcherFor(uri)) {
         gst_element_set_state(m_playbin, GST_STATE_NULL);
-    } else if (handoffPending) {
-        cancelPlaybinHandoff(m_playbin, /*waitForResume=*/false);
     } else {
-        gst_element_set_state(m_playbin, GST_STATE_READY);
+        resetPlaybinForReload(m_playbin, /*waitForResume=*/false);
     }
     return loadUri(uri, targetState, positionMs, nextUri);
 }

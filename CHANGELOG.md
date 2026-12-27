@@ -1139,6 +1139,9 @@
 
 ### Fixed
 
+- Keep the requested position and play state when reloading a track just
+  as playback starts. On native PipeWire, a quick pause and resume could
+  leave the track paused or report a seek error.
 - Let `instance --wait` and `startup --wait` connect when the desktop
   creates its control socket just before it starts listening.
 - The window and its player no longer lose each other. If the player stops,

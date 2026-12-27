@@ -275,6 +275,7 @@ public:
         NT_DATA_CASE(releasingPauseRestoresPositionOnTheCorrectSinkState)
         NT_DATA_CASE(nativeRestoreKeepsTheLatestPauseAndSeekIntent)
         NT_CASE(nativeRestoreCanReloadPausedAndCancelForAnotherTrack)
+        NT_CASE(nativeRestoreResumesBeforeTheFirstPlayingMessageIsDrained)
         NT_CASE(nativeRestoreTimeoutFailsClosedBeforeItsSeek)
         NT_DATA_CASE(nativeRestoreRefusedSeekPublishesOneError)
         NT_CASE(nativeRestoreRefusedQueuedSeekPublishesOneError)
@@ -825,7 +826,9 @@ public:
         NT_VERIFY(!positions.empty());
         NT_COMPARE(std::get<0>(positions.last()), std::int64_t{6000});
         backend.pause();
-        NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Paused, 3000);
+        // PAUSED also occurs during muted preroll, before the seek and optional release.
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.state() == PlaybackBackend::State::Paused
+                                   && !backend.m_nativePositionRestore, 3000);
         NT_VERIFY(std::abs(backend.position() - 6000) < 250);
         GstState state = GST_STATE_NULL;
         gst_element_get_state(backend.m_playbin, &state, nullptr, 0);
@@ -870,6 +873,37 @@ public:
         gboolean muted = TRUE;
         g_object_get(G_OBJECT(backend.m_playbin), "mute", &muted, nullptr);
         NT_VERIFY(!muted);
+        backend.stop();
+    }
+
+    void nativeRestoreResumesBeforeTheFirstPlayingMessageIsDrained()
+    {
+        nt::TempDir dir;
+        const auto tone = dir.filePathString("resume.wav");
+        NT_VERIFY(writeToneWav(tone, 440.0, 30'000));
+        GStreamerPlaybackBackend backend;
+        backend.play(fileUrlStd(tone));
+
+        // Let playback start between bus polls. Only the first preroll has
+        // been consumed when the user reloads the track.
+        GstState state = GST_STATE_NULL;
+        gst_element_get_state(backend.m_playbin, &state, nullptr, 3 * GST_SECOND);
+        NT_COMPARE(state, GST_STATE_PLAYING);
+        auto *bus = gst_element_get_bus(backend.m_playbin);
+        auto *done = gst_bus_pop_filtered(bus, GST_MESSAGE_ASYNC_DONE);
+        gst_object_unref(bus);
+        NT_VERIFY(done);
+        gst_message_unref(done);
+        NT_COMPARE(backend.state(), PlaybackBackend::State::Playing);
+
+        backend.m_sinkFactory = "pipewiresink";
+        NT_VERIFY(backend.reloadCurrentAtPosition(5000, PlaybackBackend::State::Paused));
+        gst_element_get_state(backend.m_playbin, &state, nullptr, 3 * GST_SECOND);
+        NT_COMPARE(state, GST_STATE_PAUSED);
+        NT_VERIFY(backend.m_nativePositionRestore);
+        backend.resume();
+        NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 3000);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.position() > 5150, 3000);
         backend.stop();
     }
 

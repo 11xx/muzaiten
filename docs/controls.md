@@ -340,7 +340,8 @@ Resuming restores the held position before audio becomes audible. With the
 native PipeWire transport, reconnecting stays silent while the stream becomes
 ready for that seek; pausing or seeking during reconnect keeps the latest
 requested state and position, and the position display follows an explicit
-seek immediately. Direct ALSA and native DSD pauses release their
+seek immediately. Pressing Play while a paused track is still reconnecting
+resumes from that position. Direct ALSA and native DSD pauses release their
 exclusive device regardless of the shared-output preference.
 
 If you pause just before a gapless track change, Play resumes the track
