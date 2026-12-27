@@ -358,6 +358,10 @@ void mzt_files_build_columns(mzt_ui *ui, mzt_ipc *ipc, const gishur_box *b, bool
         ends[0] = ends[n - 1];
         n = 1;
     }
+    if (x->reset_column) {
+        x->scroll[MZT_FILES_SCROLL_COLUMN_0 + n - 1] = 0.0;
+        x->reset_column = false;
+    }
     bool other = mzt_files_wants_other(ui);
     double now = mzt_files_now(ui);
     /* Every request precedes the first borrowed listing. */

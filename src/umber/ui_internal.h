@@ -162,11 +162,6 @@ typedef struct mzt_hist_hit {
     int aux;
 } mzt_hist_hit;
 
-typedef struct mzt_dir_mem_entry {
-    char dir[PATH_MAX];
-    char selected_path[PATH_MAX];
-} mzt_dir_mem_entry;
-
 typedef enum mzt_prompt_action {
     MZT_PROMPT_NONE = 0,
     MZT_PROMPT_NEW_PLAYLIST,
@@ -257,6 +252,9 @@ typedef struct mzt_files_visit {
     size_t marked_count;
     bool marks_known; /* marked holds the whole selection; selection is only the focused row */
     double scroll_y;
+    double panes[MZT_FILES_SCROLL_COUNT];
+    int layout, row, count;
+    bool rechecked;
     bool freeroam;
     bool outside; /* side of the library roots, for when they are unknown */
 } mzt_files_visit;
@@ -1632,7 +1630,7 @@ struct mzt_ui {
     gishur_box history_skel_box;
 
     /* Files per-directory selection memory & hint bar close hit box */
-    mzt_dir_mem_entry *files_dir_mem;
+    mzt_files_visit *files_dir_mem;
     int files_dir_mem_count;
     int files_dir_mem_cap;
     mzt_files_visit *files_history;
@@ -2616,8 +2614,7 @@ void mzt_album_mark_remove(mzt_ui *ui, const mzt_cat_album *album);
 void mzt_album_mark_toggle(mzt_ui *ui, const mzt_cat_album *album);
 void mzt_album_mark_all(mzt_ui *ui);
 void mzt_clipboard_set_paths(mzt_ui *ui, const char *const *paths, int count);
-void mzt_files_dir_mem_save(mzt_ui *ui, const char *dir, const char *selected_path);
-const char *mzt_files_dir_mem_lookup(const mzt_ui *ui, const char *dir);
+mzt_files_visit *mzt_files_dir_memory(mzt_ui *ui, const char *dir, bool create);
 void mzt_pl_sb_sel_clear(mzt_ui *ui);
 bool mzt_pl_sb_sel_contains(const mzt_ui *ui, int row);
 void mzt_pl_sb_sel_click(mzt_ui *ui, int row, bool shift, bool ctrl);

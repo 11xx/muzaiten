@@ -2930,6 +2930,10 @@ void mzt_files_restore_selection(mzt_ui *ui) {
     ui->files_restore_pending = false;
     const mzt_files_visit *visit = ui->files_restore_from_history
         ? &ui->files_history[ui->files_history_cursor] : &ui->files_refresh;
+    if (ui->files_restore_from_history || visit->rechecked) {
+        const bool moved = visit->row != row || visit->count != ui->files_entry_count;
+        ui->files_x.reveal_focus = row >= 0 && (moved || visit->layout != ui->layout.files_layout);
+    }
     ui->files_restore_from_history = false;
     if (ui->files_browse_pending) {
         ui->files_browse_pending = false;
@@ -2974,11 +2978,11 @@ void mzt_refresh_files_entries_live(mzt_ui *ui, const mzt_ipc_state *ipc) {
                              ipc->files_show_unsupported == (system && ui->files_show_unsupported) &&
                              !(ui->files_restore_pending && !ui->live_files_list_requested);
         /* The first pages of a long folder show at once, unless a place in it has to be found again. */
+        const bool returning = ui->files_restore_from_history && ui->files_history[ui->files_history_cursor].count;
+        const bool restoring = ui->files_restore_pending &&
+            (returning || ui->files_restore_selection[0] || ui->files_scroll_y > 0.0 || ui->files_browse_pending);
         const bool partial = ipc->files_entry_count > 0 &&
-                             (held ? ipc->files_entry_count >= (size_t)ui->files_entry_count
-                                   : !ui->files_restore_pending ||
-                                     (!ui->files_restore_selection[0] && ui->files_scroll_y <= 0.0 &&
-                                      !ui->files_browse_pending));
+            (held ? ipc->files_entry_count >= (size_t)ui->files_entry_count : !restoring);
         if (!current || !(ipc->files_loaded || partial)) {
             if (held) return;
             ui->files_entry_count = 0;
@@ -2987,6 +2991,7 @@ void mzt_refresh_files_entries_live(mzt_ui *ui, const mzt_ipc_state *ipc) {
         }
         if (ui->files_rendered_revision != ipc->files_revision) {
             mzt_files_preserve_selection(ui);
+            ui->files_refresh.rechecked = held && ipc->files_loaded && !ui->files_x.filter[0];
             ui->files_entry_count = 0;
             if (!mzt_ui_ensure_files_entries(ui, (int)ipc->files_entry_count)) {
                 mzt_ui_set_notice(ui, "Not enough memory to display this directory");
@@ -3262,6 +3267,9 @@ void mzt_ui_destroy(mzt_ui *ui) {
     free(ui->tuner_chip_boxes);
     free(ui->pl_sb_sel_rows);
     free(ui->files_refresh.marked);
+    for (int i = 0; i < ui->files_dir_mem_count; ++i) {
+        free(ui->files_dir_mem[i].marked);
+    }
     free(ui->files_dir_mem);
     for (size_t i = 0; i < ui->files_history_count; ++i) free(ui->files_history[i].marked);
     free(ui->files_history);
@@ -12445,36 +12453,31 @@ void mzt_clipboard_set_paths(mzt_ui *ui, const char *const *paths, int count) {
     }
 }
 
-void mzt_files_dir_mem_save(mzt_ui *ui, const char *dir, const char *selected_path) {
-    if (ui == NULL || dir == NULL || dir[0] == '\0' || selected_path == NULL || selected_path[0] == '\0') {
-        return;
+mzt_files_visit *mzt_files_dir_memory(mzt_ui *ui, const char *dir, bool create) {
+    if (!dir[0]) {
+        return NULL;
     }
     for (int i = 0; i < ui->files_dir_mem_count; ++i) {
-        if (strcmp(ui->files_dir_mem[i].dir, dir) == 0) {
-            cat_copy(ui->files_dir_mem[i].selected_path, sizeof(ui->files_dir_mem[i].selected_path), selected_path);
-            return;
+        if (!strcmp(ui->files_dir_mem[i].directory, dir)) {
+            return &ui->files_dir_mem[i];
         }
+    }
+    if (!create) {
+        return NULL;
     }
     if (ui->files_dir_mem_count >= ui->files_dir_mem_cap) {
-        int ncap = ui->files_dir_mem_cap == 0 ? 16 : ui->files_dir_mem_cap * 2;
-        mzt_dir_mem_entry *nm = (mzt_dir_mem_entry *)realloc(ui->files_dir_mem, (size_t)ncap * sizeof(*nm));
-        if (nm == NULL) return;
-        ui->files_dir_mem = nm;
-        ui->files_dir_mem_cap = ncap;
-    }
-    mzt_dir_mem_entry *e = &ui->files_dir_mem[ui->files_dir_mem_count++];
-    cat_copy(e->dir, sizeof(e->dir), dir);
-    cat_copy(e->selected_path, sizeof(e->selected_path), selected_path);
-}
-
-const char *mzt_files_dir_mem_lookup(const mzt_ui *ui, const char *dir) {
-    if (ui == NULL || dir == NULL || dir[0] == '\0') return NULL;
-    for (int i = 0; i < ui->files_dir_mem_count; ++i) {
-        if (strcmp(ui->files_dir_mem[i].dir, dir) == 0) {
-            return ui->files_dir_mem[i].selected_path;
+        int cap = ui->files_dir_mem_cap == 0 ? 16 : ui->files_dir_mem_cap * 2;
+        mzt_files_visit *grown = realloc(ui->files_dir_mem, (size_t)cap * sizeof(*grown));
+        if (!grown) {
+            return NULL;
         }
+        ui->files_dir_mem = grown;
+        ui->files_dir_mem_cap = cap;
     }
-    return NULL;
+    mzt_files_visit *entry = &ui->files_dir_mem[ui->files_dir_mem_count++];
+    *entry = (mzt_files_visit){0};
+    cat_copy(entry->directory, sizeof(entry->directory), dir);
+    return entry;
 }
 
 void mzt_pl_sb_sel_clear(mzt_ui *ui) {

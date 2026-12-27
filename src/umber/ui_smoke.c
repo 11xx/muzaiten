@@ -3906,10 +3906,8 @@ done:
     return ok;
 }
 
-/* Answers every folder read from a small fixed tree:
- * /music holds A and B, A holds Disc and two tracks, /music/W holds twenty
- * folders and three tracks, other folders are empty. Returns how many checks
- * found a held folder unchanged. */
+/* The synthetic folder L delivers its seven initial rows and its remaining
+ * rows on separate frames. Count the checks that find a folder unchanged. */
 static int smoke_files_serve(int peer, mzt_ui *ui, mzt_ipc *ipc) {
     static char wire[65536];
     int unchanged = 0;
@@ -3917,6 +3915,7 @@ static int smoke_files_serve(int peer, mzt_ui *ui, mzt_ipc *ipc) {
     for (int round = 0; round < 24; ++round) {
         mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
         if (smoke_peer_drain(peer, ipc, wire, sizeof(wire)) == 0U) break;
+        bool partial = false;
         for (char *line = strtok(wire, "\n"); line != NULL; line = strtok(NULL, "\n")) {
             mzt_json *msg = mzt_json_parse(line, strlen(line));
             const char *command = mzt_json_str(mzt_json_get(msg, "command"), "");
@@ -3927,7 +3926,8 @@ static int smoke_files_serve(int peer, mzt_ui *ui, mzt_ipc *ipc) {
             } else if (!strcmp(command, "files-list")) {
                 const char *dir = mzt_json_str(mzt_json_get(mzt_json_get(msg, "args"), "directory"), "");
                 const char *dirs = "", *tracks = "";
-                int total = 0;
+                int total = 0, offset = 0;
+                bool more = false;
                 if (!strcmp(dir, "/music")) {
                     dirs = "{\"path\":\"/music/A\",\"track_count\":2,\"representative_path\":\"/music/A/one.flac\"},"
                            "{\"path\":\"/music/B\",\"track_count\":0}";
@@ -3939,8 +3939,12 @@ static int smoke_files_serve(int peer, mzt_ui *ui, mzt_ipc *ipc) {
                 } else if (!strcmp(dir, "/music/L")) {
                     size_t used = 0U;
                     total = 52;
-                    for (int i = 0; i < total; ++i) {
-                        used += (size_t)snprintf(wide + used, sizeof(wide) - used, "%s{\"path\":\"/music/L/d%02d\"}", i ? "," : "", i);
+                    offset = (int)mzt_json_num(mzt_json_get(mzt_json_get(msg, "args"), "offset"), 0);
+                    more = !offset && !mzt_json_get(mzt_json_get(msg, "args"), "if_key");
+                    partial |= more;
+                    for (int i = offset; i < (more ? 7 : total); ++i) {
+                        used += (size_t)snprintf(wide + used, sizeof(wide) - used, "%s{\"path\":\"/music/L/d%02d\"}",
+                                                 i == offset ? "" : ",", i);
                     }
                     dirs = wide;
                 } else if (!strcmp(dir, "/music/W")) {
@@ -3961,12 +3965,14 @@ static int smoke_files_serve(int peer, mzt_ui *ui, mzt_ipc *ipc) {
                     snprintf(fields, sizeof(fields), "\"ok\":true,\"mode\":\"system\",\"directory\":\"%s\","
                              "\"listing_key\":\"k\",\"unchanged\":true", dir);
                 } else snprintf(fields, sizeof(fields), "\"ok\":true,\"mode\":\"system\",\"directory\":\"%s\",\"page_entries\":true,"
-                         "\"listing_key\":\"k\",\"offset\":0,\"total_count\":%d,\"has_more\":false,\"offline\":%s,"
-                         "\"directories\":[%s],\"unsupported_files\":[],\"tracks\":[%s]", dir, total, !strcmp(dir, "/music/O") ? "true" : "false", dirs, tracks);
+                         "\"listing_key\":\"k\",\"offset\":%d,\"total_count\":%d,\"has_more\":%s,\"offline\":%s,"
+                         "\"directories\":[%s],\"unsupported_files\":[],\"tracks\":[%s]", dir, offset, total,
+                         more ? "true" : "false", !strcmp(dir, "/music/O") ? "true" : "false", dirs, tracks);
             }
             if (fields[0] != '\0') (void)smoke_reply(peer, ipc, id, fields);
             mzt_json_free(msg);
         }
+        if (partial) break;
     }
     return unchanged;
 }
@@ -4110,13 +4116,13 @@ static bool smoke_files_layouts(mzt_renderer *rnd) {
     if (!smoke_files_click(ui, ipc, MZT_FILES_HIT_TREE_TOGGLE, "/music", 1) || !FILES_FRAME() ||
         mzt_files_tree_is_expanded(ui, "/music") == open) goto done;
 
-    step = "a redundant path opens the folder it names";
 #define FILES_TYPE(p) (send_key_ev(ui, ipc, SDLK_L, SDL_KMOD_CTRL), send_key_ev(ui, ipc, SDLK_U, SDL_KMOD_CTRL), \
                        send_text_ev(ui, ipc, (p)), send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE))
     step = "Places paints only real selections and starts in the viewport";
     if (!smoke_files_layout(ui, ipc, MZT_FILES_LAYOUT_PLACES)) goto done;
     FILES_TYPE("/music/L");
-    if (!FILES_FRAME() || ui->files_entry_count != 52 || ui->selected_row >= 0) goto done;
+    if (!FILES_FRAME() || ui->files_entry_count != 7 || !FILES_FRAME() ||
+        ui->files_entry_count != 52 || ui->selected_row >= 0) goto done;
     const double position = ui->last_list_max_scroll - 3.5;
     ui->files_scroll_y = position;
     if (!FILES_FRAME() || position <= 0.0 || !ui->vis_row_count) goto done;
@@ -4136,8 +4142,56 @@ static bool smoke_files_layouts(mzt_renderer *rnd) {
     mzt_sel_clear(ui);
     send_key_ev(ui, ipc, SDLK_UP, SDL_KMOD_NONE);
     if (ui->selected_row != start_row) goto done;
-    if (!smoke_files_layout(ui, ipc, MZT_FILES_LAYOUT_COVERS)) goto done;
+    step = "every layout restores the first frame with rows after paging, Up and re-entry";
+    for (int layout = 0; layout < MZT_FILES_LAYOUT_COUNT; ++layout) {
+        if (!smoke_files_layout(ui, ipc, layout) || !FILES_FRAME()) goto done;
+        const int id = layout == MZT_FILES_LAYOUT_COLUMNS ? MZT_FILES_SCROLL_COLUMN_0 + 1 : MZT_FILES_SCROLL_TILES;
+        double *scroll = layout == MZT_FILES_LAYOUT_PLACES ? &ui->files_scroll_y : &ui->files_x.scroll[id];
+        const double offset = (layout == MZT_FILES_LAYOUT_PLACES ? ui->last_list_max_scroll
+                                                                 : ui->files_x.scroll_max[id]) - 3.5;
+        mzt_sel_clear(ui);
+        *scroll = offset;
+        if (offset <= 0.0 || !FILES_FRAME()) goto done;
+        send_key_ev(ui, ipc, SDLK_K, SDL_KMOD_NONE);
+        if (ui->selected_row <= 0 || ui->selected_row >= 50) goto done;
+        *scroll = offset;
+        mzt_sel_set_single(ui, 50);
+        send_key_ev(ui, ipc, SDLK_L, SDL_KMOD_NONE);
+        if (!FILES_FRAME() || !FILES_AT("/music/L/d50") || ui->selected_row >= 0) goto done;
+        mzt_ipc_files_cache_clear(ipc);
+        send_key_ev(ui, ipc, SDLK_LEFT, SDL_KMOD_ALT);
+        if (!FILES_FRAME() || !FILES_AT("/music/L") || st->files_entry_count != 7 || ui->files_entry_count) goto done;
+        if (!FILES_FRAME() || ui->selected_row != 50 || *scroll != offset || !FILES_FRAME() ||
+            *scroll != offset) goto done;
+        send_key_ev(ui, ipc, SDLK_RIGHT, SDL_KMOD_ALT);
+        if (!FILES_FRAME() || !FILES_AT("/music/L/d50")) goto done;
+        send_key_ev(ui, ipc, SDLK_BACKSPACE, SDL_KMOD_NONE);
+        if (!FILES_FRAME() || !FILES_AT("/music/L") || ui->selected_row != 50 || *scroll != offset) goto done;
+        send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+        if (!FILES_FRAME() || !smoke_files_click(ui, ipc, MZT_FILES_HIT_UP, NULL, 1) ||
+            !FILES_FRAME() || ui->selected_row != 50 || *scroll != offset) goto done;
+        mzt_sel_clear(ui);
+        if (!smoke_files_click(ui, ipc, MZT_FILES_HIT_CRUMB, "/music", 1) || !FILES_FRAME()) goto done;
+        FILES_TYPE("/music/L");
+        if (!FILES_FRAME() || ui->selected_row >= 0 || *scroll != offset) goto done;
 
+        mzt_sel_set_single(ui, 50);
+        send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+        if (!FILES_FRAME() || !FILES_AT("/music/L/d50")) goto done;
+        ui->layout.files_sort_desc = true;
+        if (!smoke_files_click(ui, ipc, MZT_FILES_HIT_CRUMB, "/music/L", 1) ||
+            !FILES_FRAME() || ui->selected_row != 1 || *scroll >= offset) goto done;
+        ui->layout.files_sort_desc = false;
+        if (!FILES_FRAME()) goto done;
+    }
+
+    step = "Up into an unvisited parent reveals the child";
+    FILES_TYPE("/music/W/d19");
+    if (!FILES_FRAME()) goto done;
+    send_key_ev(ui, ipc, SDLK_UP, SDL_KMOD_ALT);
+    if (!FILES_FRAME() || ui->selected_row != 19 || !smoke_files_hit(ui, MZT_FILES_HIT_TILE, 19)) goto done;
+
+    step = "a redundant path opens the folder it names";
     FILES_TYPE("/music//A/./../W/");
     if (!FILES_FRAME() || !FILES_AT("/music/W") || ui->files_entry_count != 23) goto done;
 
@@ -17215,9 +17269,8 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                 (void)mzt_ui_build_frame(ui, width, height, cst, rnd, &uf);
                 gishur_box hb = {0};
                 bool files_hint_ok = ui->kb.explorer_show_hints && mzt_find_box(&ui->last_gframe, ID_FILES_HINT_BAR, &hb);
-                mzt_files_dir_mem_save(ui, "/music/jazz", "/music/jazz/so_what.flac");
-                const char *mem_hit = mzt_files_dir_mem_lookup(ui, "/music/jazz");
-                bool dir_mem_ok = (mem_hit != NULL && strcmp(mem_hit, "/music/jazz/so_what.flac") == 0);
+                mzt_files_visit *mem = mzt_files_dir_memory(ui, "/music/jazz", true);
+                bool dir_mem_ok = mem && mzt_files_dir_memory(ui, "/music/jazz", false) == mem;
                 mzt_keybinds_init_defaults(&ui->kb);
 
                 sc_ok = dsl_kb_ok && mig_ok && hl1 && hl2 && hl3 && no_space_hijack && lib_slash_psb &&

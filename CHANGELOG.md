@@ -1150,6 +1150,9 @@
   prevent the next track from preloading.
 - Report one error for a failed extension stream. Late errors from a
   discarded source are ignored during a retry.
+- Files remembers your scroll position and selection in Places, Columns
+  and Covers when you go back, forward, up, use the path bar or reopen a
+  folder, including folders that load in several pages.
 - Files and Search keep the list unselected while you scroll. Keyboard
   navigation starts at the first visible item. Enter waits for a selection
   before opening a folder, playing a file or queuing a search result.

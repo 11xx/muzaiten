@@ -7388,6 +7388,13 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
 
     int row_h = (ui->view == MZT_VIEW_SEARCH) ? mzt_ui_current_search_card_height(ui) : mzt_ui_current_row_height(ui);
     if (row_h < 16) row_h = 16;
+    if (ui->view == MZT_VIEW_FILES && !files_canvas && !ui->files_restore_pending && ui->files_x.reveal_focus) {
+        ui->files_x.reveal_focus = false;
+        if (ui->focused_row >= 0) {
+            double top = (double)ui->focused_row * row_h;
+            *scroll_ref = fmin(top, fmax(*scroll_ref, top + row_h - sm.table_h));
+        }
+    }
     double *active_scroll_ref = pl_use_override_scroll ? &pl_override_scroll_y : scroll_ref;
     gishur_sliver_spec sl_spec = {
         .total_items = total_items,

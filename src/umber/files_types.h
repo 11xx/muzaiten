@@ -83,6 +83,7 @@ typedef struct mzt_files_explorer {
     bool path_editing;
     int path_caret;
     bool reveal_tree;    /* scroll the tree to the current folder on the next build */
+    bool reset_column; /* start the new folder at the top without moving its ancestors */
     bool reveal_columns; /* scroll the strip to its last column on the next build */
     bool reveal_focus;   /* scroll the tiles or the last column to the focused row on the next build */
 } mzt_files_explorer;

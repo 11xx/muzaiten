@@ -774,8 +774,12 @@ still submit an edited search. In Search, `Tab` and `Ctrl+Space` start
 marking at the first visible result.
 
 In Files, use the mouse Back and Forward buttons or Alt+Left and Alt+Right to
-revisit directories with their selection and scroll position. Left, Backspace,
+revisit directories with their selection and scroll position. Left, Backspace
 and the Up button open the parent directory and record a visit in the history.
+The parent button, path buttons and reopening a folder also restore your last
+position and selection in that folder. Going up to a parent for the first time
+selects the folder you just left. Other new folders open at the top with
+nothing selected.
 
 ## Extensions and Extensions Manager
 
@@ -864,8 +868,10 @@ expanded folders are kept in `files.state` beside the session.
 ### Files and library scans
 
 Files loads a directory one page at a time and draws the first page as soon as
-it arrives. Folders you have opened appear at once and are checked again in the
-background, and the parent folder and the selected folder are read ahead.
+it arrives. When returning to a folder, Files uses the cached listing or waits
+for the pages needed to restore your place before showing rows. If the selected
+item has moved, Files scrolls it into view. Cached listings are checked again
+in the background, and the parent folder and the selected folder are read ahead.
 Sorting, filtering, panel search and selection use the complete listing. If a
 page fails, choose **Retry**. A directory that changes during loading is read
 again from the start.
