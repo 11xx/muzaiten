@@ -5061,12 +5061,16 @@ Json RuntimeIpcV2::handleSemanticSearchQuery(const Json &args)
                                                                  : rankRes.error.message));
                                     return;
                                 }
+                                std::vector<Track> tracks;
+                                tracks.reserve(rankRes.value->size());
+                                for (const RankedTrack &item : *rankRes.value) tracks.push_back(item.track);
+                                const auto preferences = m_core.corePreferencesForTracks(tracks);
                                 Json arr = Json::array();
                                 for (const RankedTrack &item : *rankRes.value) {
                                     arr.push_back(Json{
                                         {"score", std::round(item.score * 10000.0) / 10000.0},
                                         {"group_id", item.groupId},
-                                        {"track", serializeTrack(item.track)},
+                                        {"track", serializeTrack(item.track, -1, preferences)},
                                     });
                                 }
                                 const int totalCount = static_cast<int>(arr.size());

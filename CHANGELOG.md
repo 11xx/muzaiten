@@ -421,6 +421,8 @@
   playlists ready while you move between them. Playlists stay cached up to a
   shared memory limit, and any library or playlist change refreshes them.
 
+- Scrolling through a long library list sorted by title, artist or another
+  column sorts the library once and reuses that order for later pages.
 - Release temporary browse data after publishing the shared catalogue.
   Trim idle database, search and artwork caches while keeping the catalogue
   available for the next browse.

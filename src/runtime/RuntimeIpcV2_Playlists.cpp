@@ -3052,9 +3052,11 @@ Json RuntimeIpcV2::handlePlaylistTracks(const Json &args)
         sliceTracks.push_back(std::move(track));
     }
     m_core.hydrateExtensionTracks(sliceTracks, /*fresherLive=*/false, /*patchLiveQueue=*/false);
+    const auto preferences = m_core.corePreferencesForTracks(sliceTracks);
     fillBoundedPlaylistReplyArray(out, "items", total, start, maxEnd, pageEnv,
-                                  [this, &items, &sliceTracks, start](int i) {
-                                      return playlistTrackJson(items.at(i), serializeTrack(sliceTracks.at(i - start)));
+                                  [this, &items, &sliceTracks, &preferences, start](int i) {
+                                      return playlistTrackJson(items.at(i),
+                                          serializeTrack(sliceTracks.at(i - start), -1, preferences));
                                   });
     return out;
 }

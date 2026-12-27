@@ -1743,10 +1743,11 @@ Json RuntimeIpcV2::handleQueueSnapshotTracks(const Json &args)
 
     const int current = nj::getInt(normalized, "current_index", -1);
     const int playNextEnd = std::clamp(nj::getInt(found, "playNextInsertIndex", -1), -1, total);
+    const auto preferences = m_core.corePreferencesForTracks(tracks);
     Json tracksOut = Json::array();
     for (int i = 0; i < static_cast<int>(tracks.size()); ++i) {
         const auto &track = tracks.at(i);
-        auto json = serializeTrack(track, start + i);
+        auto json = serializeTrack(track, start + i, preferences);
         addQueueTrackIndicators(json, track, start + i, current, playNextEnd);
         tracksOut.push_back(std::move(json));
     }

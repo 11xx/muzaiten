@@ -111,6 +111,24 @@ struct LibraryReader::CoreCache final {
 
 namespace {
 
+// Row orders of recent track listings over one immutable catalogue snapshot.
+// rows[0, sortedRows) is the final order; the rest holds every other matching
+// row in no particular order, each of which sorts after the prefix.
+struct TrackOrderMemo {
+    struct Entry {
+        std::weak_ptr<const muzaiten::projections::CatalogueSnapshot> snapshot;
+        std::string scope;
+        MusicSort::SortField field = MusicSort::SortField::TrackNumber;
+        bool descending = false;
+        bool reverseGroups = false;
+        bool oneFilePerSlot = false;
+        std::vector<std::uint32_t> rows;
+        std::size_t sortedRows = 0;
+    };
+    static constexpr std::size_t maxEntries = 4;
+    std::vector<Entry> entries; // most recently used last
+};
+
 class ReadStores final {
 public:
     ReadStores(LibraryReader::Paths storePaths, const std::string &coreFile)
@@ -175,6 +193,7 @@ public:
             browseBuildDuration = std::chrono::milliseconds{0};
             browseScanEpoch = 0;
         }
+        trackOrders = {};
         if (libraryReady) library.shrinkCacheMemory();
         if (ready) {
             playlists.releaseCacheMemory();
@@ -198,6 +217,7 @@ public:
     std::chrono::steady_clock::time_point browseBuiltAt{};
     std::chrono::milliseconds browseBuildDuration{0};
     std::uint64_t browseScanEpoch = 0;
+    TrackOrderMemo trackOrders;
     LibraryReader::CoreCache core;
 private:
     static std::int64_t featureStamp(const std::string &path)
@@ -1058,6 +1078,37 @@ std::pair<int, int> computeSliceBounds(int total, const LibraryReader::Catalogue
     return {offset, offset + std::min(remaining, limit)};
 }
 
+// Every query part that decides which snapshot rows a track listing holds.
+// Lengths keep adjacent parts from running into each other.
+std::string trackOrderScope(const LibraryReader::CatalogueQuery &query, bool allArtists)
+{
+    std::string scope = allArtists ? "*" : "=";
+    const auto add = [&scope](std::string_view part) {
+        scope += std::to_string(part.size());
+        scope += ':';
+        scope += part;
+    };
+    add(query.artist);
+    add(query.filter);
+    add(query.sourceFile);
+    for (const auto &album : query.albums) add(album);
+    return scope;
+}
+
+// Extends the sorted prefix of rows to cover [0, end). Growing it by a multiple
+// keeps the total cost of reading every page close to that of one full sort.
+template<class Less>
+void extendSortedRows(std::vector<std::uint32_t> &rows, std::size_t &sortedRows, std::size_t end, const Less &less)
+{
+    if (end <= sortedRows) return;
+    const std::size_t target = std::min(rows.size(), std::max({end, sortedRows * 4, std::size_t{4096}}));
+    const auto first = rows.begin() + static_cast<std::ptrdiff_t>(sortedRows);
+    const auto last = rows.begin() + static_cast<std::ptrdiff_t>(target);
+    if (target < rows.size()) std::nth_element(first, last, rows.end(), less);
+    std::sort(first, last, less);
+    sortedRows = target;
+}
+
 int effectivePackedTrackRating(const muzaiten::projections::CatalogueSnapshot &snap,
                                const muzaiten::projections::CatalogueDelta::Snapshot &delta,
                                const muzaiten::projections::PackedTrack &tr)
@@ -1802,6 +1853,59 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
         }
 
         if (query.applySlice) {
+            const auto cmpIdx = [&](std::uint32_t idxA, std::uint32_t idxB) {
+                return comparePackedTracksStrict(*mappedBrowse, deltaSnap,
+                    query.sortField, query.sortDescending, query.reverseGroups, idxA, idxB);
+            };
+            const auto materializePage = [&](const std::vector<std::uint32_t> &rows, int start, int end) -> bool {
+                const std::ptrdiff_t sliceLen = static_cast<std::ptrdiff_t>(end - start);
+                result.tracks.reserve(static_cast<std::size_t>(sliceLen));
+                std::vector<std::pair<std::ptrdiff_t, std::string>> pendingRatings;
+                pendingRatings.reserve(static_cast<std::size_t>(sliceLen));
+                for (int i = start; i < end; ++i) {
+                    if (cancelled()) return false;
+                    Track t = mappedBrowse->materializeTrack(rows[static_cast<std::size_t>(i)], deltaSnap);
+                    if (t.localCatalogue && !t.localCatalogue->recording.empty()) {
+                        t.hasUserRating = false;
+                        t.effectiveRating0To100 = t.rating0To100;
+                        pendingRatings.push_back({static_cast<std::ptrdiff_t>(result.tracks.size()), t.localCatalogue->recording});
+                    }
+                    result.tracks.push_back(std::move(t));
+                }
+                applyPendingRatings(pendingRatings);
+                return true;
+            };
+
+            // Rating edits live outside the snapshot, so an order that reads
+            // them is never remembered.
+            const bool rememberOrder = query.sortField != MusicSort::SortField::Rating
+                && std::ranges::find(MusicSort::tiebreakChainFor(query.sortField), MusicSort::SortField::Rating)
+                    == MusicSort::tiebreakChainFor(query.sortField).end();
+            auto &orders = owned.trackOrders.entries;
+            std::string orderScope;
+            if (rememberOrder) {
+                std::erase_if(orders, [&](const TrackOrderMemo::Entry &entry) {
+                    return entry.snapshot.lock() != mappedBrowse;
+                });
+                orderScope = trackOrderScope(query, allArtistsMode);
+                const auto held = std::ranges::find_if(orders, [&](const TrackOrderMemo::Entry &entry) {
+                    return entry.field == query.sortField && entry.descending == query.sortDescending
+                        && entry.reverseGroups == query.reverseGroups
+                        && entry.oneFilePerSlot == query.oneFilePerSlot && entry.scope == orderScope;
+                });
+                if (held != orders.end()) {
+                    std::rotate(held, held + 1, orders.end());
+                    auto &entry = orders.back();
+                    const int total = static_cast<int>(entry.rows.size());
+                    result.totalCount = total;
+                    const auto [start, end] = computeSliceBounds(total, query);
+                    if (start >= end) return result;
+                    extendSortedRows(entry.rows, entry.sortedRows, static_cast<std::size_t>(end), cmpIdx);
+                    if (!materializePage(entry.rows, start, end)) return {};
+                    return result;
+                }
+            }
+
             std::unordered_set<std::string_view> allowedAlbumBrowseIds;
             bool filterByAlbumIds = false;
             if (!allArtistsMode) {
@@ -1880,30 +1984,18 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             const auto [start, end] = computeSliceBounds(total, query);
             if (start >= end) return result;
 
-            const auto cmpIdx = [&](std::uint32_t idxA, std::uint32_t idxB) {
-                return comparePackedTracksStrict(*mappedBrowse, deltaSnap,
-                    query.sortField, query.sortDescending, query.reverseGroups, idxA, idxB);
-            };
             if (start > 0 && start < total) {
                 std::nth_element(indices.begin(), indices.begin() + start, indices.end(), cmpIdx);
             }
             std::partial_sort(indices.begin() + start, indices.begin() + end, indices.end(), cmpIdx);
-
-            const std::ptrdiff_t sliceLen = static_cast<std::ptrdiff_t>(end - start);
-            result.tracks.reserve(sliceLen);
-            std::vector<std::pair<std::ptrdiff_t, std::string>> pendingRatings;
-            pendingRatings.reserve(static_cast<std::size_t>(sliceLen));
-            for (int i = start; i < end; ++i) {
-                if (cancelled()) return {};
-                Track t = mappedBrowse->materializeTrack(indices[static_cast<std::size_t>(i)], deltaSnap);
-                if (t.localCatalogue && !t.localCatalogue->recording.empty()) {
-                    t.hasUserRating = false;
-                    t.effectiveRating0To100 = t.rating0To100;
-                    pendingRatings.push_back({result.tracks.size(), t.localCatalogue->recording});
-                }
-                result.tracks.push_back(std::move(t));
+            if (!materializePage(indices, start, end)) return {};
+            if (rememberOrder) {
+                // Only a page that starts at the top leaves a sorted prefix behind.
+                const std::size_t sortedRows = start == 0 ? static_cast<std::size_t>(end) : 0;
+                if (orders.size() >= TrackOrderMemo::maxEntries) orders.erase(orders.begin());
+                orders.push_back({mappedBrowse, std::move(orderScope), query.sortField, query.sortDescending,
+                    query.reverseGroups, query.oneFilePerSlot, std::move(indices), sortedRows});
             }
-            applyPendingRatings(pendingRatings);
             return result;
         }
 

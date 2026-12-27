@@ -1456,6 +1456,26 @@ void RuntimeIpcV2Test::libraryProjectionAcrossRestarts()
                  pass == 0 ? std::string("Aurora") : std::string("Aardvark"));
         if (pass == 1) expected = page;
         if (pass == 2) NT_COMPARE(page, expected);
+        if (pass == 2) {
+            // Every fixture filename ends in .wav, so the filter keeps all rows
+            // while asking for an order that no earlier page has prepared.
+            const auto read = [&](const char *filter, int offset, int limit) {
+                return jArr(client.request(std::string("library-tracks"), {
+                    {std::string("sort"), std::string("title")}, {std::string("dir"), std::string("asc")},
+                    {std::string("filter"), std::string(filter)},
+                    {std::string("offset"), offset}, {std::string("limit"), limit}}, waitMs), std::string("tracks"));
+            };
+            const int span = std::min(total, 12);
+            const auto whole = read(".wav", 0, span);
+            NT_COMPARE(static_cast<int>(whole.size()), span);
+            for (const int start : {4, 0, 8, 4}) {
+                if (start >= span) continue;
+                const auto part = read("", start, std::min(4, span - start));
+                NT_COMPARE(static_cast<int>(part.size()), std::min(4, span - start));
+                for (std::size_t i = 0; i < part.size(); ++i)
+                    NT_COMPARE(part.at(i), whole.at(static_cast<std::size_t>(start) + i));
+            }
+        }
         const auto elapsed = timer.elapsed();
         NT_VERIFY2(nt::waitFor([&] {
             const auto snap = CatalogueSnapshot::open(index);
