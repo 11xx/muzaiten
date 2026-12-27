@@ -36,6 +36,15 @@ bool sameNode(const fs::path &path, const struct stat &expected)
     return ::stat(path.c_str(), &st) == 0 && st.st_dev == expected.st_dev && st.st_ino == expected.st_ino;
 }
 
+// An update replaces the installed file while the old copy keeps running.
+bool runsBinary(const fs::path &proc, const fs::path &binary, const struct stat &exe)
+{
+    if (sameNode(binary, exe)) return true;
+    std::error_code ec;
+    const auto installed = fs::canonical(binary, ec);
+    return !ec && fs::read_symlink(proc / "exe", ec) == installed.string() + " (deleted)";
+}
+
 // A PID in an unlocked file is never an authority. For a busy lock, require
 // the kernel's write flock on that exact inode, held by the recorded process.
 bool holdsLock(const fs::path &proc, pid_t pid, const struct stat &lock)
@@ -166,7 +175,7 @@ struct Endpoint {
         if (errno != EWOULDBLOCK || !valid) throw std::runtime_error(refusal);
         owner = &processes.emplace_back(pid, player ? "player" : "window");
         const auto binary = player ? "/proc/self/exe" : muzaiten::helper_paths::resolveHelperExecutable("muzaiten-umber");
-        if (!owner->verify() || !sameNode(binary, owner->exe) || !holdsLock(owner->proc, pid, st) ||
+        if (!owner->verify() || !runsBinary(owner->proc, binary, owner->exe) || !holdsLock(owner->proc, pid, st) ||
             !sameNode(lockPath, st)) throw std::runtime_error(refusal);
         if (connected) {
             ucred peer{};

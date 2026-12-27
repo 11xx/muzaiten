@@ -511,7 +511,7 @@ Umber attaches to an existing profile runtime and starts one if needed.
 `--runtime-socket PATH` or `--socket PATH` always selects an existing
 socket. `Ctrl+Q` detaches from an existing runtime and stops one started
 automatically by Umber. A standalone runtime started with
-`--attach-runtime --start-runtime` survives detachment. **Help > Quit** and the tray’s
+`--attach-runtime --start-runtime` survives detachment. **Help > Quit** and the tray's
 **Quit** both stop playback and the runtime.
 See [Umber lifecycle](umber.md#system-tray-and-shutdown-lifecycle).
 

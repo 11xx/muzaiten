@@ -148,7 +148,7 @@ passive icons.
   explains how to return and quit. Choose **Hide** (Enter) or **Quit**, or
   press Esc to stay in the window. With no response it hides after eight
   seconds. Launch Muzaiten again or click its tray icon to return.
-  The tray’s **Hide muzaiten** and desktop commands skip the dialog.
+  The tray's **Hide muzaiten** and desktop commands skip the dialog.
 - **Click the icon** to restore and raise the window. The menu offers
   **Show muzaiten** or **Hide muzaiten**, **Play / pause**, **Next**,
   **Previous**, **Stop** and **Quit**. Middle-click toggles playback.

@@ -713,6 +713,32 @@ def force_isolation(s):
     assert s.second(MUZAITEN_STATE_ROOT=str(other))[0] == 0
 
 
+def force_after_update(s):
+    """An update that replaces the installed files still lets the new command stop the old copy."""
+    with tempfile.TemporaryDirectory() as tmp:
+        prefix = Path(tmp)
+
+        def install():
+            for built in (s.cli, s.umber):
+                fresh = prefix / "fresh"
+                shutil.copy2(built.resolve(), fresh)
+                fresh.rename(prefix / built.name)
+
+        install()
+        (prefix / s.runtime.name).symlink_to(s.cli.name)
+        for frozen in (False, True):
+            window = s.launch(prefix / s.umber.name, "--backend", "cpu")
+            pid = s.ready(window)
+            install()
+            if frozen:
+                window.send_signal(signal.SIGSTOP)
+                os.kill(pid, signal.SIGSTOP)
+            done = sp.run([prefix / s.cli.name, "quit", "--force", "--json"], capture_output=True, timeout=18)
+            assert done.returncode == 0, done
+            assert {window.pid, pid} <= {p["pid"] for p in json.loads(done.stdout)["stopped"]}, done
+            window.wait(2)
+
+
 def force_maintenance(s):
     """Refuse maintenance even with an available desktop and a plausible lock record."""
     window = s.window()
@@ -824,7 +850,7 @@ def force_helpers(s):
         s.ready(relaunched)
 
 
-CASES = (first_close, help_quit, force_isolation, force_maintenance, force_matrix, force_helpers,
+CASES = (first_close, help_quit, force_isolation, force_after_update, force_maintenance, force_matrix, force_helpers,
          status_names_selection, selected_store_activates, stopped_while_hidden,
          hidden_window_exits, stopped_while_visible, notice_restarts, launch_during_drain,
          quit_while_apart, quit_during_restart, crash_recovers, crash_loop_stops, standalone_returns,
