@@ -278,6 +278,7 @@ bool mzt_workspace_reset_to_base(const mzt_paths *paths, const char *base_layout
     F(INT, window_x, window.x) \
     F(INT, window_y, window.y) \
     F(BOOL, window_maximized, window.maximized) \
+    F(BOOL, tray_explained, window.tray_explained) \
     F(BOOL, window_fullscreen, window.fullscreen) \
     F(VIEW, active_view, active_view) \
     F(FLAG, library_explorer, library_explorer) \

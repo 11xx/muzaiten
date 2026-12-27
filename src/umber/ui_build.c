@@ -4295,6 +4295,36 @@ static void emit_playlist_prompt_modal(mzt_ui *ui, const mzt_ipc_state *ipc, flo
     mzt_emit_border(ui, ID_ROOT, &mb, 12.0f, 1.0f, th->border_subtle, 0U);
 }
 
+static void emit_tray_prompt(mzt_ui *ui, float vw, float vh) {
+    const mzt_theme *th = ui->theme;
+    float width = fminf(472, vw - 24);
+    float x = floorf((vw - width) / 2);
+    float y = floorf((vh - 184) / 2);
+    gishur_box card = {.x = x, .y = y, .width = width, .height = 184};
+    ui->tray_card = (mzt_popup_rect){x, y, width, card.height, true};
+    mzt_emit_fill_xywh(ui, ID_ROOT, 0, 0, vw, vh, 0, MZT_RGBA(0, 0, 0, 72), 0U);
+    mzt_emit_shadow(ui, ID_ROOT, &card, 12, 20, 6, th->shadow_soft, 0U);
+    mzt_emit_fill(ui, ID_ROOT, &card, 12, th->popup_bg, 0U);
+    mzt_emit_border(ui, ID_ROOT, &card, 12, 1, th->border_subtle, 0U);
+    gishur_box line = {.x = x + 20, .y = y + 18, .width = width - 40, .height = 24};
+    mzt_emit_text(ui, ID_ROOT, &line, "Muzaiten keeps playing in the tray", STYLE_TITLE, th->text_primary, false, false, 0U);
+    line.y += 36;
+    mzt_emit_text(ui, ID_ROOT, &line, "Click the tray icon or launch Muzaiten again to return.",
+                  STYLE_BODY, th->text_primary, false, false, 0U);
+    line.y += 26;
+    mzt_emit_text(ui, ID_ROOT, &line, "To stop playback, use Help > Quit or Quit in the tray menu.",
+                  STYLE_BODY, th->text_primary, false, false, 0U);
+    gishur_box hide = {.x = x + width - 108, .y = y + 134, .width = 88, .height = 32};
+    gishur_box quit = hide;
+    quit.x -= 96;
+    ui->tray_hide = (mzt_popup_rect){hide.x, hide.y, hide.width, hide.height, true};
+    ui->tray_quit = (mzt_popup_rect){quit.x, quit.y, quit.width, quit.height, true};
+    mzt_emit_kv_button(ui, ID_ROOT, &quit, "Quit", ui->tray_quit_selected, false,
+                       mzt_point_in_box(ui->mouse_x, ui->mouse_y, &quit), 0U);
+    mzt_emit_kv_button(ui, ID_ROOT, &hide, "Hide", !ui->tray_quit_selected, false,
+                       mzt_point_in_box(ui->mouse_x, ui->mouse_y, &hide), 0U);
+}
+
 static void emit_active_modal(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) {
     ui->popup_modal_rect.visible = false;
     ui->popup_modal_scroll_rect.visible = false;
@@ -12536,13 +12566,13 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
 
     if (ui->active_sheet == MZT_SHEET_NONE) {
         ui->has_sheet_gframe = false;
-        return true;
+    } else {
+        mzt_ui_build_sheet_overlay(ui, ipc, vw, vh, out_frame);
+        out_frame->clip_count = ui->clip_count;
+        emit_hover_tooltip(ui, vw, vh);
+        if (ui->drop.collecting || ui->drop_notice) emit_status_notice_toast(ui, ipc, vw, vh);
     }
-
-    mzt_ui_build_sheet_overlay(ui, ipc, vw, vh, out_frame);
-    out_frame->clip_count = ui->clip_count;
-    emit_hover_tooltip(ui, vw, vh);
-    if (ui->drop.collecting || ui->drop_notice) emit_status_notice_toast(ui, ipc, vw, vh);
+    if (ui->tray_prompt_until) emit_tray_prompt(ui, vw, vh);
     out_frame->count = ui->cmd_count;
     return true;
 }

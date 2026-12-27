@@ -18,6 +18,7 @@ typedef struct mzt_window_state {
     int y;
     bool maximized;
     bool fullscreen;
+    bool tray_explained;
 } mzt_window_state;
 
 /* Ephemeral runtime state under <state>/umber/session.state. */

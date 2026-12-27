@@ -103,14 +103,28 @@ class Session:
                 continue
         return found
 
-    def close_window(self):
+    def keys(self, *names):
+        window, = self.shown()
+        window.set_input_focus(X.RevertToParent, X.CurrentTime)
+        self.display.sync()
+        sp.run(["xdotool", "key", "--delay", "90", *names], check=True)
+
+    def close_window(self, first=None):
+        state = self.lock.parent / "umber/session.state"
+        if first is None:
+            first = not state.exists() or "tray_explained=1" not in state.read_text()
         window, = self.shown()
         atom = self.display.intern_atom
         window.send_event(protocol.event.ClientMessage(
             window=window, client_type=atom("WM_PROTOCOLS"),
             data=(32, [atom("WM_DELETE_WINDOW"), X.CurrentTime, 0, 0, 0])))
         self.display.sync()
-        self.until(lambda: not self.shown(), "window did not hide to the tray")
+        if first:
+            self.until(lambda: self.request(self.control, "ui-state", timeout_ms=1000).get("overlay_active"),
+                       "first Close hid without an explanation", 3)
+            self.keys("Return")
+        self.until(lambda: not self.shown(), "window did not hide to the tray", 3)
+        assert "tray_explained=1" in state.read_text()
 
     def ready(self, proc):
         """The window is up, registered with the tray and attached to its runtime."""
@@ -153,6 +167,20 @@ class Session:
                     proc.wait()
         self.procs.clear()
         self.until(lambda: not self.sock.exists() or not self.runtime_pid(), "runtime left behind")
+
+
+def first_close(s):
+    """Only the first Close explains the tray, even across a restart with explicit geometry."""
+    window = s.window()
+    pid = s.ready(window)
+    s.close_window(first=True)
+    assert s.runtime_pid() == pid and s.second()[0] == 0
+    s.until(s.shown, "second launch did not restore the window")
+    s.close_window(first=False)
+    window.terminate()
+    assert window.wait(12) == 0
+    s.ready(s.window("--size", "1000x700"))
+    s.close_window(first=False)
 
 
 def stopped_while_hidden(s):
@@ -616,7 +644,7 @@ def waiting_request_is_answered(s):
     assert reply.get("ready") or reply.get("error"), "a waiting request got no answer"
 
 
-CASES = (status_names_selection, selected_store_activates, stopped_while_hidden,
+CASES = (first_close, status_names_selection, selected_store_activates, stopped_while_hidden,
          hidden_window_exits, stopped_while_visible, notice_restarts, launch_during_drain,
          quit_while_apart, quit_during_restart, crash_recovers, crash_loop_stops, standalone_returns,
          sheet_window_recovers, launch_during_handshake, waiting_request_is_answered,

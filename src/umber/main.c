@@ -1275,6 +1275,7 @@ static bool hide_to_tray(mzt_renderer *rnd, SDL_Window *win, mzt_ui *ui,
         mzt_ui_update_session(ui, state, mzt_now_ms(), true);
     }
     if (!SDL_HideWindow(win)) return false;
+    ui->tray_prompt_until = 0;
     ui->picker_epoch++;
     ush_drop_batch_cancel(&ui->drop);
     mzt_renderer_set_hidden(rnd, true);
@@ -1444,6 +1445,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
     bool has_session = mzt_session_load(&paths, &session);
     bool restore_window = persist_session && has_session && !opts.has_window_size;
     mzt_window_state window_state = {.w = opts.width, .h = opts.height};
+    window_state.tray_explained = has_session && session.window.tray_explained;
     if (restore_window) {
         window_state = session.window;
         window_state.w = session.window.w > 0 ? clamp_window_dimension(session.window.w, 640, 7680) : opts.width;
@@ -2034,6 +2036,15 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
 
             if (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
                 win != NULL && ev.window.windowID == main_win_id) {
+                if (link == MZT_LINK_UP && persist_session && window_visible &&
+                    !window_state.tray_explained && ush_tray_is_available(tray.item)) {
+                    mzt_ui_cancel_interaction(ui, win);
+                    ui->tray_prompt_until = SDL_GetTicks() + 8000;
+                    ui->tray_quit_selected = false;
+                    window_state.tray_explained = true;
+                    dirty = true;
+                    continue;
+                }
                 /* Without a player there is nothing to keep running unseen. */
                 if (link == MZT_LINK_UP &&
                     hide_to_tray(rnd, win, ui, &window_state, persist_session, &tray)) {
@@ -2245,12 +2256,23 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
             if (action != MZT_DESKTOP_IDLE) dirty = true;
         }
 
-        if (tray.item != NULL) {
+        if (ui->tray_prompt_until && (link != MZT_LINK_UP || !ush_tray_is_available(tray.item))) {
+            ui->tray_prompt_until = 0;
+            dirty = true;
+        } else if (ui->tray_prompt_until && SDL_GetTicks() >= ui->tray_prompt_until &&
+                   ui->requested_tray_action == MZT_TRAY_ACT_NONE) {
+            ui->requested_tray_action = MZT_TRAY_ACT_HIDE;
+        }
+        if (tray.item != NULL || ui->requested_tray_action != MZT_TRAY_ACT_NONE) {
             if (!opts.demo_fixture && st->hello_done && st->protocol_version >= 2 && !st->legacy_settings_requested)
                 (void)mzt_ipc_fetch_ui_legacy_settings(ipc);
             for (int iter = 0; iter < 32 && running; ++iter) {
                 int vol_delta = 0;
-                mzt_tray_action tact = mzt_tray_poll(&tray, &vol_delta);
+                mzt_tray_action tact = ui->requested_tray_action;
+                ui->requested_tray_action = MZT_TRAY_ACT_NONE;
+                if (tact == MZT_TRAY_ACT_NONE) {
+                    tact = mzt_tray_poll(&tray, &vol_delta);
+                }
                 if (vol_delta != 0) {
                     double nv = st->volume_percent + (double)vol_delta;
                     if (nv < 0.0) nv = 0.0;

@@ -9930,6 +9930,7 @@ static size_t overlay_layers(const mzt_ui *ui, ush_overlay_layer layers[24]) {
     LAYER(ui->active_sheet == MZT_SHEET_AUTH &&
           (ui->ext_mgr_manage_open || ui->ext_mgr_storage_open || ui->ext_mgr_prefs_choice_open >= 0),
           MZT_OVERLAY_EXT_MANAGER_MENU, USH_OVERLAY_MENU, empty)
+    LAYER(ui->tray_prompt_until, MZT_OVERLAY_TRAY_PROMPT, USH_OVERLAY_MODAL, ui->tray_card)
 #undef LAYER
 
     return n;

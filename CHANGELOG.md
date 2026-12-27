@@ -4,6 +4,7 @@
 
 ### Added
 
+- The first Close that hides Muzaiten explains how to return or quit.
 - Browse folders in **Files** with three layouts. **Places** pairs the details
   table with library, pinned and recent folders and a preview. **Columns**
   shows every folder on the path. **Covers** pairs a folder tree with cover

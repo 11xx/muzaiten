@@ -1541,7 +1541,14 @@ static void menus(mzt_access *a, const char *root, uint64_t owner) {
 }
 
 static void overlay(mzt_access *a, const char *root, uint64_t owner) {
-    if (owner == MZT_OVERLAY_SHEET_BASE + MZT_SHEET_SETTINGS) settings(a, root);
+    if (owner == MZT_OVERLAY_TRAY_PROMPT) {
+        mzt_ui *u = a->ui;
+        const char *p = node(a, root, popup(u->tray_card), "tray/dialog", "dialog", "Muzaiten keeps playing in the tray",
+                             "Click the tray icon or launch Muzaiten again. Use Help > Quit or Quit in the tray menu.",
+                             ENABLED | MODAL, 0);
+        button(a, p, popup(u->tray_quit), "tray/quit", "Quit");
+        button(a, p, popup(u->tray_hide), "tray/hide", "Hide");
+    } else if (owner == MZT_OVERLAY_SHEET_BASE + MZT_SHEET_SETTINGS) settings(a, root);
     else if (owner == MZT_OVERLAY_SHEET_BASE + MZT_SHEET_AUTH || owner == MZT_OVERLAY_EXT_MANAGER_MENU)
         manager(a, root, owner == MZT_OVERLAY_EXT_MANAGER_MENU);
     else if (owner >= MZT_OVERLAY_DIALOG_BASE || owner == MZT_OVERLAY_DIALOG_COMBO) dialog(a, root);

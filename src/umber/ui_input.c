@@ -15496,6 +15496,28 @@ static int keyboard_row(const mzt_ui *ui) {
 
 bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Window *win) {
     if (ui == NULL || ev == NULL || ipc == NULL) return false;
+    if (ui->tray_prompt_until) {
+        if (ev->type == SDL_EVENT_MOUSE_MOTION) {
+            ui->mouse_x = ev->motion.x;
+            ui->mouse_y = ev->motion.y;
+        } else if (ev->type == SDL_EVENT_MOUSE_BUTTON_DOWN && ev->button.button == SDL_BUTTON_LEFT) {
+            if (mzt_point_in_popup(ev->button.x, ev->button.y, &ui->tray_hide)) {
+                ui->requested_tray_action = MZT_TRAY_ACT_HIDE;
+            } else if (mzt_point_in_popup(ev->button.x, ev->button.y, &ui->tray_quit)) {
+                ui->requested_tray_action = MZT_TRAY_ACT_QUIT;
+            }
+        } else if (ev->type == SDL_EVENT_KEY_DOWN && !ev->key.repeat) {
+            SDL_Keycode key = ev->key.key;
+            if (key == SDLK_ESCAPE) {
+                ui->tray_prompt_until = 0;
+            } else if (key == SDLK_TAB || key == SDLK_LEFT || key == SDLK_RIGHT) {
+                ui->tray_quit_selected = !ui->tray_quit_selected;
+            } else if (key == SDLK_RETURN || key == SDLK_KP_ENTER || key == SDLK_SPACE) {
+                ui->requested_tray_action = ui->tray_quit_selected ? MZT_TRAY_ACT_QUIT : MZT_TRAY_ACT_HIDE;
+            }
+        }
+        return true;
+    }
     ui->files_ipc = ipc;
     mzt_playlist_sync_marks(ui, mzt_ipc_get_state(ipc));
     /* A button can disappear or open a dialog on activation. Held Enter

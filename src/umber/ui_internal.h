@@ -9,6 +9,7 @@
 #include "mzt_scroll.h"
 #include "mzt_skin.h"
 #include "mzt_workspace_state.h"
+#include "tray.h"
 #include "ui.h"
 #include "ui_catalog.h"
 #include "ui_catalogue_cache.h"
@@ -1413,6 +1414,10 @@ struct mzt_ui {
 
     /* Pending cross-bridge requests from menu bar */
     bool request_toggle_studio;
+    mzt_tray_action requested_tray_action;
+    Uint64 tray_prompt_until;
+    bool tray_quit_selected;
+    mzt_popup_rect tray_card, tray_hide, tray_quit;
     bool request_arm_pin;
     bool now_playing_requested;
 
@@ -2547,6 +2552,7 @@ enum {
     MZT_OVERLAY_CONTEXT,
     MZT_OVERLAY_DIALOG_COMBO,
     MZT_OVERLAY_EXT_MANAGER_MENU,
+    MZT_OVERLAY_TRAY_PROMPT,
     MZT_OVERLAY_MODAL_BASE = 1100,
     MZT_OVERLAY_DIALOG_BASE = 1200,
     MZT_OVERLAY_SHEET_BASE = 1400,
@@ -2576,7 +2582,7 @@ static inline bool mzt_ui_shows_player_volume(const mzt_ipc_state *st) {
 /* Unified overlay hover guard: returns true while any menu, popover, dropdown, sheet, or modal is open. */
 static inline bool mzt_has_any_overlay(const mzt_ui *ui) {
     if (ui == NULL) return false;
-    return ui->active_sheet != MZT_SHEET_NONE ||
+    return ui->tray_prompt_until || ui->active_sheet != MZT_SHEET_NONE ||
            ui->dlg.active != MZT_DLG_NONE ||
            ui->open_menu_idx >= 0 ||
            ui->compact_menu_open ||
