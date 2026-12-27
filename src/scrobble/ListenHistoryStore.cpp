@@ -3823,7 +3823,6 @@ std::vector<ListenHistoryStore::HistoryRow> ListenHistoryStore::historyRows(int 
         return rows;
     }
 
-    std::unordered_map<std::int64_t, std::size_t> rowByListenId;
     {
         auto stmt = prepareChecked(m_db,
             "SELECT id, listened_at, track_json "
@@ -3838,13 +3837,72 @@ std::vector<ListenHistoryStore::HistoryRow> ListenHistoryStore::historyRows(int 
             entry.id = stmt->columnInt64(0);
             entry.listenedAtSecs = stmt->columnInt64(1);
             entry.track = trackFromJsonView(stmt->columnTextView(2));
-            rowByListenId.emplace(entry.id, rows.size());
             rows.push_back(std::move(entry));
         }
     }
-    if (rows.empty()) {
+    readHistoryDeliveries(rows);
+    return rows;
+}
+
+std::vector<ListenHistoryStore::HistoryRow> ListenHistoryStore::historyRowsAt(const std::vector<std::int64_t> &ids) const
+{
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::historyRowsAt");
+    std::vector<HistoryRow> rows;
+    if (!m_db.isOpen() || ids.empty()) {
         return rows;
     }
+    auto stmt = prepareChecked(m_db, "SELECT id, listened_at, track_json FROM listens WHERE id = ?");
+    if (!stmt) return rows;
+    rows.reserve(ids.size());
+    for (const std::int64_t id : ids) {
+        stmt->bind(1, id);
+        auto row = stepChecked(*stmt);
+        if (!row) break;
+        if (*row) {
+            HistoryRow entry;
+            entry.id = stmt->columnInt64(0);
+            entry.listenedAtSecs = stmt->columnInt64(1);
+            entry.track = trackFromJsonView(stmt->columnTextView(2));
+            rows.push_back(std::move(entry));
+        }
+        stmt->reset();
+    }
+    readHistoryDeliveries(rows);
+    return rows;
+}
+
+std::optional<ListenHistoryStore::ListenExtent> ListenHistoryStore::listenExtent() const
+{
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::listenExtent");
+    if (!m_db.isOpen()) return std::nullopt;
+    auto stmt = prepareChecked(m_db, "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM listens");
+    if (!stmt) return std::nullopt;
+    auto row = stepChecked(*stmt);
+    if (!row || !*row) return std::nullopt;
+    return ListenExtent{stmt->columnInt64(0), stmt->columnInt64(1)};
+}
+
+bool ListenHistoryStore::visitListenText(const std::function<bool(std::int64_t, const std::string &,
+    const std::string &, const std::string &)> &visit) const
+{
+    MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::visitListenText");
+    if (!m_db.isOpen()) return false;
+    auto stmt = prepareChecked(m_db, "SELECT id, track_json FROM listens ORDER BY listened_at DESC, id DESC");
+    if (!stmt) return false;
+    while (true) {
+        auto row = stepChecked(*stmt);
+        if (!row) return false;
+        if (!*row) return true;
+        const Track track = trackFromJsonView(stmt->columnTextView(1));
+        if (!visit(stmt->columnInt64(0), track.title, track.artistName, track.albumTitle)) return true;
+    }
+}
+
+void ListenHistoryStore::readHistoryDeliveries(std::vector<HistoryRow> &rows) const
+{
+    std::unordered_map<std::int64_t, std::size_t> rowByListenId;
+    rowByListenId.reserve(rows.size());
+    for (std::size_t i = 0; i < rows.size(); ++i) rowByListenId.emplace(rows[i].id, i);
 
     // Deliveries for the page just read, chunked below SQLite's parameter limit
     // even when the bridged UNION binds each chunk twice.
@@ -3906,7 +3964,6 @@ std::vector<ListenHistoryStore::HistoryRow> ListenHistoryStore::historyRows(int 
             rows[position->second].deliveries.push_back(std::move(delivery));
         }
     }
-    return rows;
 }
 
 std::int64_t ListenHistoryStore::recordPlayEvent(const PlayEvent &event)

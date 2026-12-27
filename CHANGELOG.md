@@ -1127,6 +1127,9 @@
 
 ### Fixed
 
+- Filter **Listening history** quickly in long histories. The first filter
+  builds a text index. Refining the filter or paging through matches reuses
+  the index until the history changes.
 - Keep cached queue titles visible in the Umber sidebar while **Play Next**
   and other edits refresh the queue. Cached rows ignore input during the refresh.
 - Align scrobbler statuses and queued counts across rows. **Resume scrobbling**

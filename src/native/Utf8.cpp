@@ -632,13 +632,17 @@ bool containsCaseInsensitive(std::string_view haystack, std::string_view needle)
         return false;
     }
 
-    const std::string foldedHaystack = mapUtf8(
-        haystack,
+    return foldForContains(haystack).find(foldForContains(needle)) != std::string::npos;
+}
+
+std::string foldForContains(std::string_view text)
+{
+    if (isPureAscii(text)) {
+        return toLowerAscii(text);
+    }
+    return mapUtf8(
+        text,
         static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPOSE | UTF8PROC_CASEFOLD));
-    const std::string foldedNeedle = mapUtf8(
-        needle,
-        static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPOSE | UTF8PROC_CASEFOLD));
-    return foldedHaystack.find(foldedNeedle) != std::string::npos;
 }
 
 namespace {

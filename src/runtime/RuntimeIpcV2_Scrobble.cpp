@@ -90,6 +90,16 @@ Json RuntimeIpcV2::handleHistoryList(const Json &args)
         ctx->token(), 1,
         [filter, destinationIds, offset, limit, hasFilter](LibraryReader::Stores &stores) -> HistoryResult {
             HistoryResult out;
+            if (!filter.empty() && destinationIds.empty()) {
+                auto page = stores.filteredHistory(filter, [offset, limit](int total) {
+                    return computeCollectionSlice(total, offset, limit);
+                });
+                if (page) {
+                    out.totalListens = page->total;
+                    out.rows = std::move(page->rows);
+                    return out;
+                }
+            }
             out.totalListens = stores.totalListens();
             if (out.totalListens <= 0) {
                 return out;

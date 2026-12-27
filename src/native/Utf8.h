@@ -89,6 +89,11 @@ void appendUtf8(std::string &out, char32_t cp);
 // fallback when non-ASCII bytes are present).
 [[nodiscard]] bool containsCaseInsensitive(std::string_view haystack, std::string_view needle);
 
+// The folded form containsCaseInsensitive compares: for a non-empty needle, it
+// returns true exactly when foldForContains(haystack) contains
+// foldForContains(needle). Lets a caller fold stored text once.
+[[nodiscard]] std::string foldForContains(std::string_view text);
+
 // Returns true when POSIX newlocale(LC_COLLATE_MASK, localeName, 0) succeeds.
 [[nodiscard]] bool isCollationLocaleAvailable(const char *localeName) noexcept;
 

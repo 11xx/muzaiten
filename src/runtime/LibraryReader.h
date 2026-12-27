@@ -30,6 +30,7 @@ class Database;
 class PlaylistDatabase;
 class ListenHistoryStore;
 class FeatureStore;
+class HistoryFilterCache;
 class ServiceRoutingTable;
 namespace muzaiten::domain { class CorePath; class HistoryPath; struct PersonalView; }
 
@@ -56,6 +57,9 @@ public:
         const muzaiten::domain::CorePath *selectedCatalogue = nullptr;
         CoreCache *coreCache = nullptr;
         std::function<ScrobbleDeliveryStore *()> ensureDelivery = {};
+        HistoryFilterCache *filterCache = nullptr;
+        // True once the request that owns these stores is cancelled or superseded.
+        std::function<bool()> cancelled = {};
 
         std::int64_t mpdSourceId() const;
         std::vector<Artist> mpdAlbumArtists() const;
@@ -64,6 +68,17 @@ public:
             const std::vector<std::string> &albums) const;
 
         std::vector<ListenHistoryStore::HistoryRow> historyRows(int limit, int offset = 0) const;
+        struct FilteredHistory {
+            int total = 0;
+            std::vector<ListenHistoryStore::HistoryRow> rows;
+        };
+        // Maps a match count to the half-open range of matches to return.
+        using HistorySlice = std::function<std::pair<int, int>(int total)>;
+        // The historyRows listens whose title, artist or album contains the
+        // filter, in the same order, answered from the shared text index and
+        // hydrating only the requested slice. Returns nullopt when the index
+        // cannot answer; the caller then scans historyRows.
+        std::optional<FilteredHistory> filteredHistory(const std::string &filter, const HistorySlice &slice) const;
         int totalListens() const;
         int deliveryCount(const std::string &destination, bool sent) const;
     };

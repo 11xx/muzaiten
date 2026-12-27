@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -278,6 +279,20 @@ public:
     static bool ensureBridgedPendingOpSchema(muzaiten::native::SqliteDb &database, std::string *error = nullptr);
 
     std::vector<HistoryRow> historyRows(int limit, int offset = 0) const;
+    // Rows for the given listen ids, in the given order. Unknown ids are skipped.
+    std::vector<HistoryRow> historyRowsAt(const std::vector<std::int64_t> &ids) const;
+
+    // Identifies the set of listens held. A listen is only ever inserted, with
+    // an id above every earlier one, so equal extents mean equal listens.
+    struct ListenExtent {
+        std::int64_t count = 0;
+        std::int64_t newestId = 0;
+    };
+    std::optional<ListenExtent> listenExtent() const;
+    // Streams the text historyRows displays for every listen, in its order,
+    // until the callback returns false. Returns false when a read fails.
+    bool visitListenText(const std::function<bool(std::int64_t id, const std::string &title,
+                                                  const std::string &artist, const std::string &album)> &visit) const;
 
     // Records one finalized play event. Rejected (returns -1) if the store is
     // closed, the outcome/sessionId is empty, or the track has no path.
@@ -326,6 +341,8 @@ private:
     // two reserved destinations, once, under its own idempotence marker.
     bool migrateLegacyDeliveries();
     int deliveryCount(const std::string &destinationId, bool sent) const;
+    // Fills the deliveries of rows that already carry their listen ids.
+    void readHistoryDeliveries(std::vector<HistoryRow> &rows) const;
     bool ensureMainFullSync();
     bool flushMainWalSync();
     bool acquireMainWriteLock();

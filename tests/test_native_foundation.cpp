@@ -1507,6 +1507,8 @@ void testUtf8()
     CHECK(containsCaseInsensitive("Caf\xC3\xA9 del Mar", "CAFE\xCC\x81"));
     CHECK(containsCaseInsensitive("\xD0\x9C\xD1\x83\xD0\xB7\xD1\x8B\xD0\xBA\xD0\xB0", "\xD0\xBC\xD1\x83\xD0\xB7"));
     CHECK(!containsCaseInsensitive("Hello", "World"));
+    CHECK(foldForContains("Hello") == "hello");
+    CHECK(foldForContains("Cafe\xCC\x81") == foldForContains("CAF\xC3\x89"));
 }
 
 // ---------------------------------------------------------------------------

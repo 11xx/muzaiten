@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 #include "runtime/CoreErrorClassify.h"
+#include "runtime/HistoryFilterIndex.h"
 #include "runtime/LocalCatalogue.h"
 
 #include "app/LegacyConversion.h"
@@ -292,6 +293,7 @@ public:
         , budgets(std::make_shared<BudgetState>())
         , routing(std::make_shared<RoutingState>())
         , scanActivity(std::make_shared<ScanActivityState>())
+        , historyFilter(std::make_shared<HistoryFilterCache>())
     {
         if (!coreFile.empty()) catalogue = std::make_unique<AsyncStoreWorker<ReadStores>>(loop, std::move(ownerAlive), 1,
             [paths = std::move(paths), coreFile] { return std::make_unique<ReadStores>(paths, coreFile); });
@@ -301,6 +303,7 @@ public:
     std::shared_ptr<BudgetState> budgets;
     std::shared_ptr<RoutingState> routing;
     std::shared_ptr<ScanActivityState> scanActivity;
+    std::shared_ptr<HistoryFilterCache> historyFilter;
     muzaiten::native::AliveGuard projectionContext;
     Async::Revision buildRevision = 0;
 
@@ -441,6 +444,165 @@ std::expected<std::vector<ScrobbleDeliveryStore::Listen>, std::string> LibraryRe
     return result;
 }
 
+namespace {
+
+// Reads recording titles for listens that carry none of their own. Core opens
+// on the first such listen and stays pinned to one snapshot.
+class ListenTitles final {
+public:
+    ListenTitles(const muzaiten::domain::HistoryPath &history, LibraryReader::CoreCache *cache)
+        : m_history(history), m_cache(cache) {}
+
+    std::string title(const muzaiten::musicdata::Value &listen)
+    {
+        using namespace muzaiten;
+        const auto id = musicdata::textMember(listen, "recording");
+        if (id.empty()) return {};
+        m_consulted = true;
+        auto *core = open();
+        if (!core) return {};
+        const auto recording = core->find(id);
+        if (!recording) m_failed = true;
+        if (!recording || !*recording) return {};
+        return std::string(musicdata::textMember(musicdata::decodeRecord((*recording)->body), "title"));
+    }
+
+    // Every change to a held recording advances the Core frontier. An
+    // unavailable Core has its own empty stamp, because it yields no titles.
+    std::string stamp()
+    {
+        auto *core = open();
+        if (!core) return {};
+        const auto installation = core->installation();
+        if (!installation) {
+            m_failed = true;
+            return {};
+        }
+        return installation->writerOrigin + ':' + std::to_string(installation->frontier);
+    }
+
+    bool consulted() const { return m_consulted; }
+    bool failed() const { return m_failed; }
+
+private:
+    muzaiten::domain::CoreStore *open()
+    {
+        if (m_cached) return &m_cached->core;
+        if (m_opened) return &*m_opened;
+        if (m_attempted) return nullptr;
+        m_attempted = true;
+        if (m_cache) {
+            if (auto acquired = m_cache->tryAcquire(m_history.corePath())) {
+                m_cached.emplace(std::move(*acquired));
+                return &m_cached->core;
+            }
+            return nullptr;
+        }
+        if (auto opened = muzaiten::domain::CoreStore::open(m_history.corePath())) {
+            m_opened.emplace(std::move(*opened));
+            return &*m_opened;
+        }
+        return nullptr;
+    }
+
+    const muzaiten::domain::HistoryPath &m_history;
+    LibraryReader::CoreCache *m_cache;
+    std::optional<LibraryReader::CoreCache::Handle> m_cached;
+    std::optional<muzaiten::domain::CoreStore> m_opened;
+    bool m_attempted = false;
+    bool m_consulted = false;
+    bool m_failed = false;
+};
+
+std::string listenDisplayText(const muzaiten::musicdata::Value &listen, const char *name)
+{
+    using namespace muzaiten;
+    const auto *value = musicdata::get<std::string>(musicdata::member(musicdata::member(listen, "display"), name));
+    return value ? *value : std::string();
+}
+
+ListenHistoryStore::HistoryRow selectedHistoryRow(const muzaiten::domain::HistoryDisplayRow &displayed,
+    ListenTitles &titles, ScrobbleDeliveryStore *delivery)
+{
+    using namespace muzaiten;
+    const auto &entry = displayed.entry;
+    const auto body = musicdata::decodeRecord(entry.listen.body);
+    const auto seconds = listenSeconds(body);
+    ListenHistoryStore::HistoryRow row;
+    row.locallyRecorded = displayed.locallyRecorded;
+    row.timeKnown = seconds.has_value();
+    row.listenId = *entry.listen.id;
+    row.listenedAtSecs = seconds.value_or(0);
+    const auto parsedSnap = muzaiten::native::parseJsonObject(entry.snapshot);
+    row.track = ListenHistoryStore::trackFromSnapshot(parsedSnap ? *parsedSnap : muzaiten::native::Json::object());
+    if (entry.snapshot.empty()) {
+        row.track.title = listenDisplayText(body, "title");
+        row.track.artistName = listenDisplayText(body, "artist");
+        row.track.albumTitle = listenDisplayText(body, "album");
+        if (const auto *duration = musicdata::get<std::uint64_t>(
+                musicdata::member(musicdata::member(body, "display"), "duration_ms"));
+                duration && *duration <= INT64_MAX)
+            row.track.durationMs = static_cast<std::int64_t>(*duration);
+    }
+    if (row.track.title.empty()) row.track.title = titles.title(body);
+    if (delivery) row.deliveries = delivery->deliveries(row.listenId);
+    return row;
+}
+
+// Adds the text selectedHistoryRow displays, without building the whole row.
+void indexSelectedListen(HistoryFilterIndex &index, const muzaiten::domain::HistoryStore::ListenText &listen,
+    ListenTitles &titles)
+{
+    using namespace muzaiten;
+    std::string title, artist, album;
+    std::optional<musicdata::Value> body;
+    if (listen.snapshot.empty()) {
+        body.emplace(musicdata::decodeRecord(listen.body));
+        title = listenDisplayText(*body, "title");
+        artist = listenDisplayText(*body, "artist");
+        album = listenDisplayText(*body, "album");
+    } else if (const auto snapshot = muzaiten::native::parseJsonObject(listen.snapshot)) {
+        title = muzaiten::native::getString(*snapshot, "title");
+        artist = muzaiten::native::getString(*snapshot, "artist");
+        album = muzaiten::native::getString(*snapshot, "album");
+    }
+    if (title.empty()) {
+        if (!body) body.emplace(musicdata::decodeRecord(listen.body));
+        title = titles.title(*body);
+    }
+    index.add(listen.row, title, artist, album);
+}
+
+[[noreturn]] void throwReadCancelled()
+{
+    Async::Error error;
+    error.kind = Async::ErrorKind::Cancelled;
+    error.code = Async::errorKindCode(error.kind);
+    error.operation = "listen_history";
+    error.message = "The history read was cancelled";
+    throw AsyncStoreRejection(std::move(error));
+}
+
+// The page's rows out of every match, or nullopt when the index cannot answer.
+struct MatchedPage {
+    int total = 0;
+    std::vector<std::int64_t> rows;
+};
+
+std::optional<MatchedPage> matchedPage(const HistoryFilterIndex &index, const std::string &filter,
+    const LibraryReader::Stores::HistorySlice &slice)
+{
+    const auto found = index.matches(filter);
+    if (!found) return std::nullopt;
+    MatchedPage page;
+    page.total = static_cast<int>(found->size());
+    const auto [start, end] = slice(page.total);
+    if (end > start) page.rows.assign(found->begin() + start, found->begin() + end);
+    return page;
+}
+
+} // namespace
+
 std::vector<ListenHistoryStore::HistoryRow> LibraryReader::Stores::historyRows(int limit, int offset) const
 {
     const int safeOffset = std::max(0, offset);
@@ -454,73 +616,90 @@ std::vector<ListenHistoryStore::HistoryRow> LibraryReader::Stores::historyRows(i
     const auto snapshot = domain::HistoryStore::open(*selectedHistory);
     if (!snapshot) throw AsyncStoreRejection(Async::errorFromCore(snapshot.error(), "listen_history"));
     std::vector<ListenHistoryStore::HistoryRow> rows;
-    std::optional<LibraryReader::CoreCache::Handle> cachedCore;
-    std::optional<domain::CoreStore> fallbackCore;
-    bool coreAttempted = false;
-    const auto resolveCore = [&]() -> domain::CoreStore * {
-        if (cachedCore) return &cachedCore->core;
-        if (fallbackCore) return &*fallbackCore;
-        if (coreAttempted) return nullptr;
-        coreAttempted = true;
-        if (coreCache) {
-            if (auto acquired = coreCache->tryAcquire(selectedHistory->corePath())) {
-                cachedCore.emplace(std::move(*acquired));
-                return &cachedCore->core;
-            }
-            return nullptr;
-        }
-        if (auto opened = domain::CoreStore::open(selectedHistory->corePath())) {
-            fallbackCore.emplace(std::move(*opened));
-            return &*fallbackCore;
-        }
-        return nullptr;
-    };
+    ListenTitles titles(*selectedHistory, coreCache);
     ScrobbleDeliveryStore *activeDelivery = delivery ? delivery : (ensureDelivery ? ensureDelivery() : nullptr);
     const auto visited = snapshot->visitRecentListens(
         static_cast<std::uint64_t>(safeOffset),
         limit > 0 ? static_cast<std::uint64_t>(limit) : std::uint64_t{0},
         [&](domain::HistoryDisplayRow &&displayed) -> bool {
-            const auto &entry = displayed.entry;
-            const auto body = musicdata::decodeRecord(entry.listen.body);
-            const auto seconds = listenSeconds(body);
-            ListenHistoryStore::HistoryRow row;
-            row.locallyRecorded = displayed.locallyRecorded;
-            row.timeKnown = seconds.has_value();
-            row.listenId = *entry.listen.id;
-            row.listenedAtSecs = seconds.value_or(0);
-            const auto parsedSnap = muzaiten::native::parseJsonObject(entry.snapshot);
-            row.track = ListenHistoryStore::trackFromSnapshot(
-                parsedSnap ? *parsedSnap : muzaiten::native::Json::object());
-            if (entry.snapshot.empty()) {
-                const auto *display = musicdata::member(body, "display");
-                const auto text = [display](const char *name) {
-                    const auto *value = musicdata::get<std::string>(musicdata::member(display, name));
-                    return value ? *value : std::string();
-                };
-                row.track.title = text("title");
-                row.track.artistName = text("artist");
-                row.track.albumTitle = text("album");
-                if (const auto *duration = musicdata::get<std::uint64_t>(musicdata::member(display, "duration_ms"));
-                        duration && *duration <= INT64_MAX)
-                    row.track.durationMs = static_cast<std::int64_t>(*duration);
-            }
-            if (row.track.title.empty()) {
-                const auto id = musicdata::textMember(body, "recording");
-                if (!id.empty()) {
-                    if (auto *core = resolveCore()) {
-                        const auto recording = core->find(id);
-                        if (recording && *recording)
-                            row.track.title = std::string(musicdata::textMember(
-                                musicdata::decodeRecord((*recording)->body), "title"));
-                    }
-                }
-            }
-            if (activeDelivery) row.deliveries = activeDelivery->deliveries(row.listenId);
-            rows.push_back(std::move(row));
+            rows.push_back(selectedHistoryRow(displayed, titles, activeDelivery));
             return true;
         });
     if (!visited) throw AsyncStoreRejection(Async::errorFromCore(visited.error(), "listen_history"));
     return rows;
+}
+
+std::optional<LibraryReader::Stores::FilteredHistory> LibraryReader::Stores::filteredHistory(
+    const std::string &filter, const HistorySlice &slice) const
+{
+    if (!filterCache || filter.empty()) return std::nullopt;
+    if (!selectedHistory) {
+        const auto extent = history.listenExtent();
+        if (!extent) return std::nullopt;
+        const HistoryFilterIndex::Stamp stamp{{}, static_cast<std::uint64_t>(extent->newestId),
+            static_cast<std::uint64_t>(extent->count)};
+        auto index = filterCache->get();
+        if (!index || index->stamp() != stamp) {
+            const std::scoped_lock lock(filterCache->building);
+            index = filterCache->get();
+            if (!index || index->stamp() != stamp) {
+                auto built = std::make_shared<HistoryFilterIndex>();
+                const bool complete = history.visitListenText([&](std::int64_t id, const std::string &title,
+                                                                 const std::string &artist, const std::string &album) {
+                    if (cancelled && cancelled()) throwReadCancelled();
+                    built->add(id, title, artist, album);
+                    return true;
+                });
+                if (!complete) return std::nullopt;
+                built->finish(stamp, std::nullopt);
+                index = std::move(built);
+                filterCache->set(index);
+            }
+        }
+        const auto page = matchedPage(*index, filter, slice);
+        if (!page) return std::nullopt;
+        return FilteredHistory{page->total, history.historyRowsAt(page->rows)};
+    }
+
+    using namespace muzaiten;
+    const auto snapshot = domain::HistoryStore::open(*selectedHistory);
+    if (!snapshot) throw AsyncStoreRejection(Async::errorFromCore(snapshot.error(), "listen_history"));
+    const auto installation = snapshot->installation();
+    if (!installation) throw AsyncStoreRejection(Async::errorFromCore(installation.error(), "listen_history"));
+    const HistoryFilterIndex::Stamp stamp{installation->writerOrigin, installation->frontier, 0};
+    ListenTitles titles(*selectedHistory, coreCache);
+    const auto current = [&](const std::shared_ptr<const HistoryFilterIndex> &candidate) {
+        return candidate && candidate->stamp() == stamp
+            && (!candidate->titleStamp() || *candidate->titleStamp() == titles.stamp());
+    };
+    auto index = filterCache->get();
+    if (!current(index)) {
+        const std::scoped_lock lock(filterCache->building);
+        index = filterCache->get();
+        if (!current(index)) {
+            auto built = std::make_shared<HistoryFilterIndex>();
+            const auto visited = snapshot->visitListenText(
+                [&](const domain::HistoryStore::ListenText &listen) { indexSelectedListen(*built, listen, titles); },
+                cancelled);
+            if (!visited) throw AsyncStoreRejection(Async::errorFromCore(visited.error(), "listen_history"));
+            std::optional<std::string> titleStamp;
+            if (titles.consulted()) titleStamp = titles.stamp();
+            built->finish(stamp, std::move(titleStamp));
+            index = std::move(built);
+            // A failed title read answers this request and is retried by the next.
+            if (!titles.failed()) filterCache->set(index);
+        }
+    }
+    const auto page = matchedPage(*index, filter, slice);
+    if (!page) return std::nullopt;
+    FilteredHistory result{page->total, {}};
+    result.rows.reserve(page->rows.size());
+    ScrobbleDeliveryStore *activeDelivery = delivery ? delivery : (ensureDelivery ? ensureDelivery() : nullptr);
+    const auto visited = snapshot->visitListensAt(page->rows, [&](domain::HistoryDisplayRow &&displayed) {
+        result.rows.push_back(selectedHistoryRow(displayed, titles, activeDelivery));
+    });
+    if (!visited) throw AsyncStoreRejection(Async::errorFromCore(visited.error(), "listen_history"));
+    return result;
 }
 
 int LibraryReader::Stores::totalListens() const
@@ -550,13 +729,14 @@ LibraryReader::~LibraryReader()
 Async::RequestId LibraryReader::enqueue(muzaiten::native::AliveToken context, Async::Revision revision,
                                         std::function<void(Stores &)> work, Completion done)
 {
-    return m_impl->workers.submit(std::move(context), revision,
-        [work = std::move(work), catalogue = m_catalogue](ReadStores &owned) {
+    return m_impl->workers.submitCancellable(std::move(context), revision,
+        [work = std::move(work), catalogue = m_catalogue, historyFilter = m_impl->historyFilter](
+            ReadStores &owned, const auto &cancelled) {
             owned.openLegacy();
             muzaiten::native::SqliteErrorCapture nativeFailures;
             Stores stores{owned.library, owned.playlists, *owned.history, owned.featureStore(),
                 owned.paths.selectedHistory.get(), owned.delivery.get(), catalogue.get(), &owned.core,
-                [&owned] { return owned.ensureDelivery(); }};
+                [&owned] { return owned.ensureDelivery(); }, historyFilter.get(), cancelled};
             work(stores);
             if (!nativeFailures.error().empty())
                 throw AsyncStoreFault(Async::classifyStorageMessage(nativeFailures.error(), "library_read"));
@@ -564,7 +744,7 @@ Async::RequestId LibraryReader::enqueue(muzaiten::native::AliveToken context, As
                                           Async::Status status, Async::Error error) mutable {
             if (status == Async::Status::Failed) readFailed(id, error.message);
             done(id, rev, status, std::move(error));
-        });
+        }, /*cancelOnStop=*/false);
 }
 
 namespace {
@@ -3403,6 +3583,7 @@ void LibraryReader::supersede(muzaiten::native::AliveToken context, Async::Revis
 void LibraryReader::cancel(Async::RequestId request) { m_impl->workers.cancel(request); }
 void LibraryReader::releaseIdleMemory(bool dropBrowseIndex)
 {
+    m_impl->historyFilter->set(nullptr);
     const auto trim = [dropBrowseIndex](ReadStores &owned) {
         owned.releaseIdleMemory(dropBrowseIndex);
     };

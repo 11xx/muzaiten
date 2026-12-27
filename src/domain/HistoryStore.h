@@ -3,6 +3,9 @@
 #include "domain/CoreStore.h"
 #include "musicdata/ViewTime.h"
 
+#include <cstdint>
+#include <functional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -205,6 +208,19 @@ public:
     // `limit == 0` visits every remaining listen without a fixed page cap.
     CoreResult<void> visitRecentListens(std::uint64_t offset, std::uint64_t limit,
         const std::function<bool(HistoryDisplayRow &&)> &visit) const;
+    struct ListenText {
+        std::int64_t row; // identity accepted by visitListensAt
+        musicdata::ByteView body;
+        std::string_view snapshot;
+    };
+    // Streams every listen in visitRecentListens order without its public
+    // identity. The views are valid only during the call.
+    CoreResult<void> visitListenText(const std::function<void(const ListenText &)> &visit,
+        const std::function<bool()> &cancelled = {}) const;
+    // Visits the given rows in the given order. A row keeps its identity for
+    // the lifetime of its generation; an unheld row is refused.
+    CoreResult<void> visitListensAt(std::span<const std::int64_t> rows,
+        const std::function<void(HistoryDisplayRow &&)> &visit) const;
     CoreResult<std::uint64_t> listenCount() const;
     CoreResult<std::uint64_t> nativeListenCount() const;
     CoreResult<std::uint64_t> importedListenCount() const;

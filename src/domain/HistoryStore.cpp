@@ -879,6 +879,53 @@ CoreResult<void> HistoryStore::visitRecentListens(std::uint64_t offset, std::uin
     });
 }
 
+CoreResult<void> HistoryStore::visitListenText(const std::function<void(const ListenText &)> &visit,
+    const std::function<bool()> &cancelled) const
+{
+    return storeResult([&] {
+        const auto &sql = connection().sql;
+        if (pragma(sql, "PRAGMA user_version") < timelineHistorySchemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "Listening history requires a timeline upgrade");
+        Query rows(sql, R"(SELECT l.rid,r.body,s.body
+            FROM history_timeline l INDEXED BY history_timeline_recent
+            CROSS JOIN history_record r ON r.rid=l.rid
+            LEFT JOIN history_runtime s ON l.locally_recorded=1 AND s.event_id=l.public_id AND s.kind='native-snapshot'
+            ORDER BY (l.utc_order<X'02') DESC,l.utc_order DESC,l.public_id DESC)");
+        while (rows.next()) {
+            if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "History listen scan cancelled");
+            const auto snapshot = rows.bytes(2);
+            visit({rows.integer(0), rows.bytes(1),
+                std::string_view(reinterpret_cast<const char *>(snapshot.data()), snapshot.size())});
+        }
+    });
+}
+
+CoreResult<void> HistoryStore::visitListensAt(std::span<const std::int64_t> rows,
+    const std::function<void(HistoryDisplayRow &&)> &visit) const
+{
+    return storeResult([&] {
+        const auto &sql = connection().sql;
+        if (pragma(sql, "PRAGMA user_version") < timelineHistorySchemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "Listening history requires a timeline upgrade");
+        Query listen(sql, R"(SELECT l.public_id,r.body,s.body,l.locally_recorded
+            FROM history_timeline l
+            CROSS JOIN history_record r ON r.rid=l.rid
+            LEFT JOIN history_runtime s ON l.locally_recorded=1 AND s.event_id=l.public_id AND s.kind='native-snapshot'
+            WHERE l.rid=?1)");
+        for (const auto row : rows) {
+            listen.bindInteger(1, RowId(row));
+            if (!listen.next()) fail(CoreErrorCode::Unheld, "History does not hold the selected listen");
+            const auto body = listen.bytes(1), snapshot = listen.bytes(2);
+            visit(HistoryDisplayRow{
+                {{std::string(listen.text(0)), "listen", Bytes(body.begin(), body.end()), {}},
+                 std::string(reinterpret_cast<const char *>(snapshot.data()), snapshot.size())},
+                listen.integer(3) != 0,
+            });
+            listen.reset();
+        }
+    });
+}
+
 CoreResult<std::uint64_t> HistoryStore::listenCount() const
 {
     return storeResult([&] {
