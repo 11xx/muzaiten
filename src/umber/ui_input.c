@@ -10394,7 +10394,11 @@ static void queue_search_selection(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state
     int total = search_result_count(ui, st);
     if (total <= 0) return;
     int focus = ui->focused_row >= 0 ? ui->focused_row : ui->selected_row;
-    if (ui->selected_row < 0 && !ui->selected_row_count) return;
+    if (ui->selected_row < 0 && !ui->selected_row_count) {
+        /* The first result is the default, but only while the user can see it. */
+        if (ui->search_scroll_y * 2.0 >= mzt_ui_current_search_card_height(ui)) return;
+        focus = 0;
+    }
     size_t count = ui->selected_row_count > 0 ? (size_t)ui->selected_row_count : 1U;
     const char **paths = calloc(count, sizeof(*paths));
     if (!paths) return;

@@ -1153,9 +1153,10 @@
 - Files remembers your scroll position and selection in Places, Columns
   and Covers when you go back, forward, up, use the path bar or reopen a
   folder, including folders that load in several pages.
-- Files and Search keep the list unselected while you scroll. Keyboard
-  navigation starts at the first visible item. Enter waits for a selection
-  before opening a folder, playing a file or queuing a search result.
+- The highlight in Files and Search stays in place while you scroll. Files
+  shows none until you choose a row, and Enter waits for that choice.
+  Search highlights the first result, which Enter queues while it is in
+  view. Keyboard navigation starts at the first visible item.
 
 - Playback timing reports the first rendered audio even when the sink
   finishes its first buffer while switching to Playing.

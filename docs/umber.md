@@ -766,12 +766,13 @@ the device and time remaining and lets you accept or decline.
 In Music Explorer, double-click a track in the expanded album drawer to play
 that recording. The drawer highlights the active recording by its identity.
 
-Files and Search leave the list unselected until you choose a row. Either
+Files leaves the list unselected until you choose a row, and `Enter` opens
+nothing until then. Search highlights the first result. `Enter` queues it
+while it is in view, and can still submit an edited search. In both, either
 arrow key (Up or Down) starts at the first visible item. The same applies to
 `J` and `K` in the Files Vim preset and when browsing Search results outside
-the text box. With nothing selected, `Enter` opens or queues nothing. It can
-still submit an edited search. In Search, `Tab` and `Ctrl+Space` start
-marking at the first visible result.
+the text box. In Search, `Tab` and `Ctrl+Space` start marking at the first
+visible result.
 
 In Files, use the mouse Back and Forward buttons or Alt+Left and Alt+Right to
 revisit directories with their selection and scroll position. Left, Backspace

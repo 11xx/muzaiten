@@ -3488,10 +3488,18 @@ static bool smoke_search_selection(void) {
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
     if (!smoke_reply(peer, ipc, smoke_command_id(wire, "search-query"),
                      "\"ok\":true,\"query_id\":17,\"results\":[{\"path\":\"/b\"},{\"path\":\"/a\"},{\"path\":\"/b\"}]")) goto done;
-    step = "Enter waits for a selected search result";
+    step = "Enter queues the first search result only while it is in view";
     mzt_sel_clear(ui);
+    ui->search_scroll_y = mzt_ui_current_search_card_height(ui);
     send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
     if (smoke_peer_drain(peer, ipc, wire, sizeof(wire))) goto done;
+    ui->search_scroll_y = 0.0;
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "\"paths\":[\"/b\"]") || ui->selected_row >= 0 ||
+        !smoke_reply(peer, ipc, smoke_command_id(wire, "queue-append"),
+                     "\"ok\":true,\"added\":1,\"occurrence_ids\":[\"new-b\"]")) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
     const char *added = "\"ok\":true,\"added\":3,\"occurrence_ids\":[\"new-z\",\"new-a\",\"new-b\"]";
     for (int focus = 0; focus < 2; ++focus) {
         step = "ordered selection and delayed reply";
