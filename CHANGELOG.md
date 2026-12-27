@@ -1150,6 +1150,10 @@
   prevent the next track from preloading.
 - Report one error for a failed extension stream. Late errors from a
   discarded source are ignored during a retry.
+- Files and Search keep the list unselected while you scroll. Keyboard
+  navigation starts at the first visible item. Enter waits for a selection
+  before opening a folder, playing a file or queuing a search result.
+
 - Playback timing reports the first rendered audio even when the sink
   finishes its first buffer while switching to Playing.
 - Short extension streams can finish playing when the decoder consumes the

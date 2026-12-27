@@ -9514,7 +9514,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             if (has_search_vp && (b.y >= search_vp.y + search_vp.height - 0.5f || b.y + b.height <= search_vp.y + 0.5f)) {
                 continue;
             }
-            bool is_sel = mzt_sel_contains(ui, (int)gidx) || (ui->selected_row < 0 && ui->selected_row_count == 0 && slot == 0U);
+            bool is_sel = mzt_sel_contains(ui, (int)gidx);
             bool hov = mouse_in_search_vp && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
             const char *search_tip = hover_track(ui, ipc, live_tr, NULL, 0);
             if (search_tip != NULL && mzt_hover_hit(ui, &b, mouse_in_search_vp)) {
@@ -11733,8 +11733,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                     is_cur = (strcmp(active_tr->title, t_title) == 0);
                 }
             }
-            bool is_sel = !pl_table_hold_prev && (mzt_sel_contains(ui, (int)gidx) ||
-                          (ui->view == MZT_VIEW_FILES && ui->selected_row < 0 && ui->selected_row_count == 0 && slot == 0U));
+            bool is_sel = !pl_table_hold_prev && mzt_sel_contains(ui, (int)gidx);
             if (pl_table_hold_prev) is_cur = false;
             bool full_accent_sel = is_sel && (ui->view == MZT_VIEW_FILES);
 

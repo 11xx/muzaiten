@@ -10356,7 +10356,7 @@ static void queue_search_selection(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state
     int total = search_result_count(ui, st);
     if (total <= 0) return;
     int focus = ui->focused_row >= 0 ? ui->focused_row : ui->selected_row;
-    if (focus < 0) focus = 0;
+    if (ui->selected_row < 0 && !ui->selected_row_count) return;
     size_t count = ui->selected_row_count > 0 ? (size_t)ui->selected_row_count : 1U;
     const char **paths = calloc(count, sizeof(*paths));
     if (!paths) return;
@@ -10391,6 +10391,20 @@ static void search_ensure_row_visible(mzt_ui *ui, int row) {
     mzt_smooth_cancel(&ui->list_smooth);
 }
 
+static int first_visible_row(const mzt_ui *ui) {
+    if (ui->view == MZT_VIEW_FILES && ui->layout.files_layout != MZT_FILES_LAYOUT_PLACES) {
+        for (int i = 0; i < ui->files_x.hit_count; ++i) {
+            const mzt_files_hit *hit = &ui->files_x.hits[i];
+            if (hit->kind == MZT_FILES_HIT_TILE ||
+                (hit->kind == MZT_FILES_HIT_COLUMN_ROW && !strcmp(hit->dir, ui->files_current_path))) {
+                return hit->index;
+            }
+        }
+        return -1;
+    }
+    return ui->vis_row_count ? ui->vis_rows[0].global_index : -1;
+}
+
 static bool handle_search_view_nav_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod,
                                        mzt_ipc *ipc, SDL_Window *win) {
     if (ui == NULL || ui->view != MZT_VIEW_SEARCH) return false;
@@ -10414,6 +10428,7 @@ static bool handle_search_view_nav_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod m
         (void)mzt_str_assign(&ui->live_search_sent, sq);
         ui->live_search_fuzzy_sent = ui->live_search_fuzzy;
         ui->live_search_req_off = 0;
+        mzt_sel_clear(ui);
         ui->search_scroll_y = 0.0;
         if (ipc != NULL) {
             mzt_ipc_search_v2(ipc, sq, ui->live_search_fuzzy, 0, 200);
@@ -10432,11 +10447,12 @@ static bool handle_search_view_nav_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod m
         mzt_ui_set_notice(ui, "Refreshing search index...");
         return true;
     }
+    const bool selected = ui->selected_row >= 0;
+    const int start = selected ? (ui->focused_row >= 0 ? ui->focused_row : ui->selected_row) : first_visible_row(ui);
     if (key == SDLK_TAB && !ctrl && !alt) {
-        if (total > 0) {
-            int cur = ui->focused_row >= 0 ? ui->focused_row : (ui->selected_row >= 0 ? ui->selected_row : 0);
-            mzt_sel_toggle(ui, cur);
-            int next = (cur + 1 < total) ? (cur + 1) : cur;
+        if (start >= 0 && start < total) {
+            mzt_sel_toggle(ui, start);
+            int next = (start + 1 < total) ? (start + 1) : start;
             ui->focused_row = next;
             ui->selected_row = next;
             search_ensure_row_visible(ui, next);
@@ -10444,9 +10460,8 @@ static bool handle_search_view_nav_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod m
         return true;
     }
     if (ctrl && key == SDLK_SPACE) {
-        if (total > 0) {
-            int cur = ui->focused_row >= 0 ? ui->focused_row : (ui->selected_row >= 0 ? ui->selected_row : 0);
-            mzt_sel_toggle(ui, cur);
+        if (start >= 0 && start < total) {
+            mzt_sel_toggle(ui, start);
         }
         return true;
     }
@@ -10455,9 +10470,8 @@ static bool handle_search_view_nav_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod m
         return true;
     }
     if (!ui->search_input.focused && !ctrl && !alt && !shift && key == SDLK_A) {
-        if (total > 0) {
-            int cur = ui->focused_row >= 0 ? ui->focused_row : (ui->selected_row >= 0 ? ui->selected_row : 0);
-            const char *fb = search_result_path_at(ui, st, cur);
+        if (ui->selected_row >= 0 && ui->selected_row < total) {
+            const char *fb = search_result_path_at(ui, st, ui->selected_row);
             const char **paths = NULL;
             size_t n = collect_selected_paths(ui, st, fb, &paths);
             if (n > 0U) open_add_to_playlist_for_paths(ui, ipc, st, paths, n);
@@ -10482,29 +10496,13 @@ static bool handle_search_view_nav_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod m
         }
         return false;
     }
-    if (key == SDLK_DOWN || (ctrl && key == SDLK_N)) {
-        if (total > 0) {
-            int cur = ui->focused_row >= 0 ? ui->focused_row : ui->selected_row;
-            int next = (cur < 0) ? 0 : (cur + 1);
-            if (next >= total) next = total - 1;
+    const bool letters = !ui->search_input.focused && !ctrl && !alt;
+    const bool down = key == SDLK_DOWN || (ctrl && key == SDLK_N) || (letters && key == SDLK_J);
+    if (down || key == SDLK_UP || (ctrl && key == SDLK_P) || (letters && key == SDLK_K)) {
+        if (start >= 0 && start < total) {
+            int next = selected ? clamp_int(start + (down ? 1 : -1), 0, total - 1) : start;
             if (shift) {
-                int anchor = ui->selection_anchor_row >= 0 ? ui->selection_anchor_row : (cur >= 0 ? cur : 0);
-                mzt_sel_set_range(ui, anchor, next);
-            } else {
-                mzt_sel_set_single(ui, next);
-            }
-            search_ensure_row_visible(ui, next);
-        }
-        return true;
-    }
-    if (key == SDLK_UP || (ctrl && key == SDLK_P)) {
-        if (total > 0) {
-            int cur = ui->focused_row >= 0 ? ui->focused_row : ui->selected_row;
-            int next = (cur < 0) ? 0 : (cur - 1);
-            if (next < 0) next = 0;
-            if (shift) {
-                int anchor = ui->selection_anchor_row >= 0 ? ui->selection_anchor_row : (cur >= 0 ? cur : 0);
-                mzt_sel_set_range(ui, anchor, next);
+                mzt_sel_set_range(ui, ui->selection_anchor_row >= 0 ? ui->selection_anchor_row : start, next);
             } else {
                 mzt_sel_set_single(ui, next);
             }
@@ -10801,6 +10799,14 @@ static void move_table_selection(mzt_ui *ui, mzt_ipc *ipc, int delta, bool page,
     if (ui == NULL || ui->last_table_total_rows <= 0) return;
     int last = ui->last_table_total_rows - 1;
     int cur = ui->focused_row >= 0 ? ui->focused_row : ui->selected_row;
+    if (!page && ui->view == MZT_VIEW_FILES && ui->selected_row < 0) {
+        int first = first_visible_row(ui);
+        if (!ui->files_restore_pending && first >= 0 && first <= last) {
+            mzt_sel_set_single(ui, first);
+            table_ensure_row_visible(ui, ipc, first);
+        }
+        return;
+    }
     int origin = clamp_int(cur, 0, last);
     int64_t target = (int64_t)origin + delta;
     if (!page && cur < 0) target = delta >= 0 ? 0 : last;
@@ -11532,7 +11538,11 @@ static void files_tile_step(mzt_ui *ui, int across, int down) {
     const mzt_files_spans spans = mzt_files_entry_spans(ui);
     int cur = ui->focused_row >= 0 ? ui->focused_row : ui->selected_row;
     int next = 0;
-    if (cur >= 0 && cur < total) {
+    if (ui->selected_row < 0) {
+        int first = first_visible_row(ui);
+        if (first < 0 || first >= total) return;
+        next = files_place_of_row(&spans, first);
+    } else if (cur >= 0 && cur < total) {
         cur = files_place_of_row(&spans, cur);
         const int dirs = spans.dir_count;
         const int per = files_covers_per_row(ui);
@@ -11689,7 +11699,7 @@ static bool files_click(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, SDL_W
 static bool dispatch_scope_explorer(mzt_ui *ui, const char *act, mzt_ipc *ipc,
                                     const mzt_ipc_state *st, SDL_Window *win) {
     if (ui == NULL || act == NULL) return false;
-    int cur = (ui->focused_row >= 0) ? ui->focused_row : ui->selected_row;
+    int cur = ui->selected_row >= 0 && ui->focused_row >= 0 ? ui->focused_row : ui->selected_row;
     int total = ui->files_restore_pending ? 0 : ui->files_entry_count;
 
     if (ui->layout.files_layout == MZT_FILES_LAYOUT_COVERS &&
@@ -13596,6 +13606,7 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             (void)mzt_str_assign(&ui->live_search_sent, sq);
             ui->live_search_fuzzy_sent = ui->live_search_fuzzy;
             ui->live_search_req_off = 0;
+            mzt_sel_clear(ui);
             ui->search_scroll_y = 0.0;
             mzt_ipc_search_v2(ipc, sq, ui->live_search_fuzzy, 0, 200);
             mzt_ui_set_notice(ui, ui->live_search_fuzzy ? "Search mode: Fuzzy" : "Search mode: Exact");
@@ -13606,6 +13617,7 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             ui->live_search_dirty = false;
             (void)mzt_str_assign(&ui->live_search_sent, "");
             ui->live_search_req_off = 0;
+            mzt_sel_clear(ui);
             ui->search_scroll_y = 0.0;
             if (ui->view == MZT_VIEW_SEARCH) {
                 mzt_ipc_search_v2(ipc, "", ui->live_search_fuzzy, 0, 200);
@@ -14537,7 +14549,7 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             else if (active_ti == &ui->filter_albums_input) ui->album_scroll_y = 0.0;
             else ui->library_scroll_y = 0.0;
         } else if (active_ti == &ui->search_input) {
-            mzt_sel_set_single(ui, 0);
+            mzt_sel_clear(ui);
             ui->search_scroll_y = 0.0;
             ui->live_search_dirty = true;
             ui->live_search_dirty_ms = mzt_now_ms();
@@ -15092,7 +15104,7 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             if (p6_text_input_handle_key(&ui->search_input, key, mod,
                                          (uint64_t)mzt_now_ms(), vw_in, &geom, &changed)) {
                 if (changed) {
-                    mzt_sel_set_single(ui, 0);
+                    mzt_sel_clear(ui);
                     ui->search_scroll_y = 0.0;
                     ui->live_search_dirty = true;
                     ui->live_search_dirty_ms = mzt_now_ms();
@@ -15173,11 +15185,11 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                     if (canvas) ui->files_x.reveal_focus = true;
                     return true;
                 }
-                if (plain && canvas && (key == SDLK_UP || key == SDLK_DOWN)) {
+                if (plain && (key == SDLK_UP || key == SDLK_DOWN)) {
                     int down = key == SDLK_DOWN ? 1 : -1;
                     if (covers) files_tile_step(ui, 0, down);
                     else step_table_selection(ui, ipc, down, false);
-                    ui->files_x.reveal_focus = true;
+                    if (canvas) ui->files_x.reveal_focus = true;
                     return true;
                 }
                 if ((mod & SDL_KMOD_ALT) != 0 && key == SDLK_N) {
@@ -15298,6 +15310,7 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                 }
             }
             int row = (ui->focused_row >= 0) ? ui->focused_row : ui->selected_row;
+            if (ui->view == MZT_VIEW_FILES && ui->selected_row < 0) return true;
             if (row < 0 && ui->last_table_total_rows > 0) row = 0;
             if (row >= 0 && play_row_in_active_view(ui, ipc, row)) return true;
         }

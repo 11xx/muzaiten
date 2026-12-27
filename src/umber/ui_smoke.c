@@ -3488,6 +3488,10 @@ static bool smoke_search_selection(void) {
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
     if (!smoke_reply(peer, ipc, smoke_command_id(wire, "search-query"),
                      "\"ok\":true,\"query_id\":17,\"results\":[{\"path\":\"/b\"},{\"path\":\"/a\"},{\"path\":\"/b\"}]")) goto done;
+    step = "Enter waits for a selected search result";
+    mzt_sel_clear(ui);
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    if (smoke_peer_drain(peer, ipc, wire, sizeof(wire))) goto done;
     const char *added = "\"ok\":true,\"added\":3,\"occurrence_ids\":[\"new-z\",\"new-a\",\"new-b\"]";
     for (int focus = 0; focus < 2; ++focus) {
         step = "ordered selection and delayed reply";
@@ -3740,6 +3744,14 @@ static bool smoke_command_dispatch(mzt_renderer *rnd, int width, int height) {
     mzt_ui_set_search_query(ui, "a");
     p6_text_input_set_focused(&ui->search_input, true, SDL_GetTicks());
     if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) || ui->last_table_total_rows < 2) goto done;
+    mzt_sel_clear(ui);
+    ui->search_scroll_y = mzt_ui_current_search_card_height(ui);
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) || ui->search_scroll_y <= 0) goto done;
+    send_key_ev(ui, ipc, SDLK_DOWN, SDL_KMOD_NONE);
+    if (ui->selected_row != 1) goto done;
+    mzt_sel_clear(ui);
+    send_key_ev(ui, ipc, SDLK_SPACE, SDL_KMOD_CTRL);
+    if (!mzt_sel_contains(ui, 1)) goto done;
     size_t caret = ui->search_input.caret;
     send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL);
     if (ui->selected_row_count != ui->last_table_total_rows || p6_text_input_has_selection(&ui->search_input)) goto done;
@@ -3757,7 +3769,7 @@ static bool smoke_command_dispatch(mzt_renderer *rnd, int width, int height) {
     send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_NONE);
     send_text_ev(ui, ipc, "a");
     send_key_ev(ui, ipc, SDLK_BACKSPACE, SDL_KMOD_NONE);
-    ok = !strcmp(p6_text_input_text(&ui->search_input), "a") && ui->search_input.focused;
+    ok = !strcmp(p6_text_input_text(&ui->search_input), "a") && ui->search_input.focused && ui->selected_row < 0;
 done:
     if (!ok) fprintf(stderr, "smoke-layout: keyboard dispatch failed (%s)\n", step);
     mzt_ui_destroy(ui);
@@ -3924,6 +3936,13 @@ static int smoke_files_serve(int peer, mzt_ui *ui, mzt_ipc *ipc) {
                     dirs = "{\"path\":\"/music/A/Disc\"}";
                     tracks = "{\"path\":\"/music/A/one.flac\",\"in_library\":true},{\"path\":\"/music/A/two.flac\"}";
                     total = 3;
+                } else if (!strcmp(dir, "/music/L")) {
+                    size_t used = 0U;
+                    total = 52;
+                    for (int i = 0; i < total; ++i) {
+                        used += (size_t)snprintf(wide + used, sizeof(wide) - used, "%s{\"path\":\"/music/L/d%02d\"}", i ? "," : "", i);
+                    }
+                    dirs = wide;
                 } else if (!strcmp(dir, "/music/W")) {
                     size_t used = 0U;
                     for (int i = 0; i < 20; ++i)
@@ -4094,6 +4113,31 @@ static bool smoke_files_layouts(mzt_renderer *rnd) {
     step = "a redundant path opens the folder it names";
 #define FILES_TYPE(p) (send_key_ev(ui, ipc, SDLK_L, SDL_KMOD_CTRL), send_key_ev(ui, ipc, SDLK_U, SDL_KMOD_CTRL), \
                        send_text_ev(ui, ipc, (p)), send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE))
+    step = "Places paints only real selections and starts in the viewport";
+    if (!smoke_files_layout(ui, ipc, MZT_FILES_LAYOUT_PLACES)) goto done;
+    FILES_TYPE("/music/L");
+    if (!FILES_FRAME() || ui->files_entry_count != 52 || ui->selected_row >= 0) goto done;
+    const double position = ui->last_list_max_scroll - 3.5;
+    ui->files_scroll_y = position;
+    if (!FILES_FRAME() || position <= 0.0 || !ui->vis_row_count) goto done;
+    bool painted = false;
+    for (uint32_t i = 0; i < frame.count; ++i) {
+        const umber_command *cmd = &frame.commands[i];
+        if (cmd->kind == UMBER_FILL && cmd->element == ID_ROW_BASE && cmd->colour == ui->theme->accent) {
+            painted = true;
+        }
+    }
+    if (painted) goto done;
+    const int start_row = ui->vis_rows[0].global_index;
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    if (!FILES_AT("/music/L") || ui->selected_row >= 0 || start_row <= 0) goto done;
+    send_key_ev(ui, ipc, SDLK_J, SDL_KMOD_NONE);
+    if (ui->selected_row != start_row) goto done;
+    mzt_sel_clear(ui);
+    send_key_ev(ui, ipc, SDLK_UP, SDL_KMOD_NONE);
+    if (ui->selected_row != start_row) goto done;
+    if (!smoke_files_layout(ui, ipc, MZT_FILES_LAYOUT_COVERS)) goto done;
+
     FILES_TYPE("/music//A/./../W/");
     if (!FILES_FRAME() || !FILES_AT("/music/W") || ui->files_entry_count != 23) goto done;
 
