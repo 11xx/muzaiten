@@ -430,7 +430,7 @@ void typedForms_data()
     if (mode == "loopback" || mode == "denied") {
         NT_TRY_VERIFY(driver.hasPrompt() && std::holds_alternative<ExtensionSignIn::OpenUrl>(driver.view().prompt->form));
         NT_VERIFY(containsLine(fixture.checks(), "pre-consent-callback-rejected"));
-        NT_VERIFY(containsLine(fixture.checks(), "foreign-ticket"));
+        NT_TRY_VERIFY(containsLine(fixture.checks(), "foreign-ticket"));
         isLaunch = true;
     }
     if (mode == "open-url" || mode == "device-code") {
@@ -535,6 +535,8 @@ void terminalPaths_data()
     NT_TRY_VERIFY(fixture.status(id).signInAvailable && !fixture.status(id).connections.empty());
     const auto original = fixture.status().connections.front().ref;
     if (mode == "open-url") {
+        // The background request must reach the host before a user flow exists.
+        NT_TRY_COMPARE(countLine(fixture.checks(), "interaction_unavailable"), 1);
         std::error_code ec;
         NT_VERIFY(fs::remove(fixture.opener(), ec) && !ec);
     }
