@@ -1,6 +1,7 @@
 #include "app/AppCore.h"
 #include "app/AppPaths.h"
 #include "app/StoreGeneration.h"
+#include "core/StartupTiming.h"
 #include "domain/DomainCoordinator.h"
 #include "domain/HistoryStore.h"
 #define private public
@@ -24,9 +25,11 @@
 #include <cstdlib>
 #include <filesystem>
 #include <optional>
+#include <semaphore>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
+#include <thread>
 #include <vector>
 
 extern char **environ;
@@ -136,6 +139,7 @@ public:
     NT_SUITE(StartupStallRegressionTest)
         NT_CASE(unchangedBeginApprovalChecksSuppressesDuplicateRefreshAndCmd1AdmitsPromptly)
         NT_CASE(liveHeadlessRuntimeAdmitsImmediateCmd1Promptly)
+        NT_CASE(transportDuringFirstPlayback)
         NT_CASE(lazyGStreamerBackendInitializesOnFirstPlayback)
     NT_END_SUITE()
 
@@ -507,6 +511,58 @@ public:
         NT_COMPARE(proc.exitCode(), 0);
     }
 
+    void transportDuringFirstPlayback()
+    {
+        using State = PlaybackBackend::State;
+        using Policy = GStreamerPlaybackBackend::InitPolicy;
+        nt::TempDir dir;
+        NT_VERIFY(dir.isValid());
+        const auto first = dir.filePath("first.wav");
+        const auto second = dir.filePath("second.wav");
+        NT_VERIFY(writeSilentWav(first, 12000));
+        NT_VERIFY(writeSilentWav(second, 7000));
+        const auto url = muzaiten::native::fileUrlFromLocalPath(first.string());
+        nt::ScopedEnv silent("MUZAITEN_DEMO_SILENT_AUDIO", "1");
+        GStreamerPlaybackBackend paused(Policy::Lazy), stopped(Policy::Lazy), replaced(Policy::Lazy);
+
+        // Hold the scan before it reads the registry, even on a warm machine.
+        static const auto owner = std::this_thread::get_id();
+        static std::binary_semaphore entered(0), release(0);
+        StartupTiming::observe = [](const char *phase, std::int64_t, bool) {
+            if (std::string_view(phase) != "gst_init_start" || std::this_thread::get_id() == owner) return;
+            entered.release();
+            release.acquire();
+        };
+        {
+            const auto unblock = nt::makeScopeGuard([] { release.release(); });
+            paused.play(url);
+            NT_COMPARE(paused.state(), State::Buffering);
+            NT_VERIFY(entered.try_acquire_for(std::chrono::seconds(3)));
+            NT_VERIFY(paused.hasSource() && paused.sourceStartPending());
+            paused.pause();
+            paused.seek(3000);
+            NT_COMPARE(paused.state(), State::Paused);
+            NT_COMPARE(paused.resumePosition(), 3000);
+            stopped.play(url);
+            stopped.stop();
+            replaced.play(url);
+            replaced.seek(5000);
+            replaced.play(muzaiten::native::fileUrlFromLocalPath(second.string()));
+            NT_COMPARE(replaced.state(), State::Buffering);
+            NT_COMPARE(replaced.resumePosition(), 0);
+            NT_VERIFY(!paused.isOutputInitialized() && !replaced.isOutputInitialized());
+        }
+        NT_TRY_COMPARE_WITH_TIMEOUT(replaced.state(), State::Playing, 8000);
+        NT_TRY_COMPARE_WITH_TIMEOUT(replaced.duration(), 7000, 3000);
+        NT_TRY_COMPARE_WITH_TIMEOUT(paused.position(), 3000, 3000);
+        NT_COMPARE(paused.state(), State::Paused);
+        NT_COMPARE(stopped.state(), State::Stopped);
+        NT_VERIFY(!stopped.hasSource() && !stopped.isOutputInitialized());
+        paused.resume();
+        NT_TRY_COMPARE_WITH_TIMEOUT(paused.state(), State::Playing, 3000);
+        StartupTiming::observe = nullptr;
+    }
+
     // Verifies GStreamerPlaybackBackend::InitPolicy::Lazy defers pipeline/GStreamer init
     // across setProfile/setVolume/outputStatus and initializes cleanly on first playback.
     void lazyGStreamerBackendInitializesOnFirstPlayback()
@@ -541,7 +597,7 @@ public:
 
         // First playback lazily initializes GStreamer and plays cleanly.
         backend.play(muzaiten::native::fileUrlFromLocalPath(wav.string()));
-        NT_COMPARE(backend.isOutputInitialized(), true);
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.isOutputInitialized(), 5000);
         NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 5000);
         backend.stop();
         NT_COMPARE(backend.state(), PlaybackBackend::State::Stopped);

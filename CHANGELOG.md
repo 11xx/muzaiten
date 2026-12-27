@@ -1149,6 +1149,8 @@
   leave the track paused or report a seek error.
 - Let `instance --wait` and `startup --wait` connect when the desktop
   creates its control socket just before it starts listening.
+- Keep the player responsive while audio starts up. You can pause, stop,
+  seek or choose another track before the first song starts.
 - The window and its player no longer lose each other. If the player stops,
   the window says so and offers to start it, a crashed player restarts by
   itself, and a window reconnects when a separately started player returns.

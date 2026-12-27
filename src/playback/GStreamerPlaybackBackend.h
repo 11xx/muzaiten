@@ -145,7 +145,9 @@ private:
     void rebuildPipeline(bool resetPosition = true);
     void retirePipeline();
     void startSource(const std::string &url, State target);
-    void openPlaybin(const std::string &url, State target, std::int64_t positionMs = 0);
+    void openPlaybin(const std::string &url, State target, std::int64_t positionMs = 0,
+                     const std::string &preparedNextUri = {});
+    void resumeWaitingStart();
     bool waitForRetirement(const std::string &url, State target, bool native);
     bool canOpenAfterRetirement(bool native) const;
     void retirementFinished(bool exclusive);
@@ -342,6 +344,7 @@ private:
     std::uint64_t m_sourceRevision = 0;
     // True once GStreamer has been initialized for this backend instance.
     bool m_gstInitialized = false;
+    bool m_waitingForInit = false;
     // The active top-level pipeline. Normally a playbin; in native-DSD mode it is
     // instead the hand-built DSD passthrough GstPipeline. Keeping the single
     // handle lets every generic operation (state, seek, bus, position) stay

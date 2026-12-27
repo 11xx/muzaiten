@@ -507,6 +507,7 @@ GStreamerPlaybackBackend::~GStreamerPlaybackBackend()
 {
     assertRuntimeEntry();
     invalidateAlive();
+    if (m_waitingForInit) GStreamerInit::cancelWait(aliveToken());
     m_pollTimer.stop();
     m_openingTimer.stop();
     m_transitionTimer.stop();
@@ -575,7 +576,7 @@ void GStreamerPlaybackBackend::setProfile(const PlaybackProfile &profile)
     // read-ahead (and any other non-output tweak) must not tear down a playing
     // pipeline.  This keeps a settings change seamless for the user.
     const bool rebuild = (m_playbin == nullptr) || outputConfigDiffers(m_profile, profile);
-    if (rebuild) {
+    if (rebuild && !m_waitingForInit) {
         m_waitingStart.reset();
         noteTransportRequest();
         ++m_sourceRevision;
@@ -694,7 +695,26 @@ void GStreamerPlaybackBackend::startSource(const std::string &url, State target)
     m_hostPolicyViolation = false;
     m_deferredDsdUri.clear();
     observeRouteBeforeClose();
-    if (m_pendingOutputMode == OutputMode::NativeDsd && !m_serviceSource) {
+    const bool native = m_pendingOutputMode == OutputMode::NativeDsd && !m_serviceSource;
+    if (m_waitingForInit || !GStreamerInit::isReady()) {
+        // A single continuation opens the latest request. Transport commands
+        // edit or discard it just as they do while a device is closing.
+        {
+            std::scoped_lock lock(m_mutex);
+            m_preparedUri.clear();
+        }
+        m_waitingStart = WaitingStart{url, target, native};
+        const bool subscribe = !std::exchange(m_waitingForInit, true);
+        updateState(target == State::Playing ? State::Buffering : State::Paused);
+        if (subscribe) {
+            GStreamerInit::whenReady(*m_loop, aliveToken(), [this] {
+                m_waitingForInit = false;
+                resumeWaitingStart();
+            });
+        }
+        return;
+    }
+    if (native) {
         playDsd(url, target);
         return;
     }
@@ -719,7 +739,8 @@ void GStreamerPlaybackBackend::startSource(const std::string &url, State target)
     if (!waitForRetirement(url, target, false)) openPlaybin(url, target);
 }
 
-void GStreamerPlaybackBackend::openPlaybin(const std::string &url, State target, std::int64_t positionMs)
+void GStreamerPlaybackBackend::openPlaybin(const std::string &url, State target, std::int64_t positionMs,
+                                           const std::string &preparedNextUri)
 {
     m_softPaused = false;
     m_pendingSeekMs = -1;
@@ -728,7 +749,7 @@ void GStreamerPlaybackBackend::openPlaybin(const std::string &url, State target,
     m_graphActivated = true;
     gst_element_set_state(m_playbin, GST_STATE_READY);
     resetTimeline();
-    if (!loadUri(uriForUrl(url), target, positionMs)) return;
+    if (!loadUri(uriForUrl(url), target, positionMs, preparedNextUri)) return;
     m_pollTimer.start();
     if (m_serviceSource) stopReadAhead();
     else startReadAhead(url);
@@ -753,10 +774,28 @@ void GStreamerPlaybackBackend::retirementFinished(bool exclusive)
 {
     --m_closingGraphs;
     if (exclusive) --m_closingExclusive;
+    resumeWaitingStart();
+}
+
+void GStreamerPlaybackBackend::resumeWaitingStart()
+{
     if (!m_waitingStart || !canOpenAfterRetirement(m_waitingStart->native)) return;
     const auto start = *std::exchange(m_waitingStart, std::nullopt);
     if (!start.native) {
-        openPlaybin(start.url, start.target, std::max<std::int64_t>(0, start.seekMs));
+        std::string prepared;
+        {
+            std::scoped_lock lock(m_mutex);
+            prepared = std::exchange(m_preparedUri, {});
+        }
+        if (!m_playbin) {
+            rebuildPipeline();
+            if (!m_playbin) {
+                failPendingTimingOpen();
+                return;
+            }
+            if (m_nextTimingAttempt) PlaybackTiming::mark(m_nextTimingAttempt, "pipeline-ready");
+        }
+        openPlaybin(start.url, start.target, std::max<std::int64_t>(0, start.seekMs), prepared);
         return;
     }
     const auto revision = m_sourceRevision;

@@ -5,6 +5,7 @@
 
 #include <gst/gst.h>
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstdlib>
@@ -116,21 +117,25 @@ void initialize(State &s)
     StartupTiming::mark("gst_init_start");
     gst_init(nullptr, nullptr);
     StartupTiming::mark("gst_init_done");
-    std::vector<Waiter> pending;
-    {
-        std::scoped_lock lock(s.mutex);
-        s.ready.store(true, std::memory_order_release);
-        pending = std::move(s.waiters);
-    }
+    std::scoped_lock lock(s.mutex);
+    s.ready.store(true, std::memory_order_release);
     s.cv.notify_all();
-    for (auto &waiter : pending) {
+    for (auto &waiter : s.waiters) {
         if (waiter.loop != nullptr && waiter.guard.alive() && waiter.callback) {
             muzaiten::native::postGuarded(*waiter.loop, std::move(waiter.guard), std::move(waiter.callback));
         }
     }
+    s.waiters.clear();
 }
 
 } // namespace
+
+void cancelWait(muzaiten::native::AliveToken guard)
+{
+    auto &s = state();
+    std::scoped_lock lock(s.mutex);
+    std::erase_if(s.waiters, [&](const Waiter &w) { return w.guard.identity() == guard.identity(); });
+}
 
 void begin()
 {

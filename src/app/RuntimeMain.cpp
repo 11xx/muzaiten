@@ -21,6 +21,7 @@
 #include "native/Signal.h"
 #include "native/ThreadPool.h"
 #include "native/Utf8.h"
+#include "playback/GStreamerInit.h"
 #include "runtime/ArtworkTelemetry.h"
 #include "runtime/RuntimeHost.h"
 #include "scanner/TagReader.h"
@@ -349,8 +350,13 @@ int runMuzaitenRuntime(int argc, char *argv[])
                 requestShutdown();
             }));
         conns.push_back(host.ready.connectScoped(alive.token(),
-            [startupProbe, &probeResult, &probeTimeout, &requestShutdown] {
-                if (!startupProbe) return;
+            [startupProbe, &probeResult, &probeTimeout, &requestShutdown, &loop, &quitting] {
+                if (!startupProbe) {
+                    loop.scheduleAfter(milliseconds(100), [&quitting] {
+                        if (!quitting) GStreamerInit::begin();
+                    });
+                    return;
+                }
                 probeTimeout.stop();
                 probeResult = muzaiten::native::Json{
                     {"ok", true},
