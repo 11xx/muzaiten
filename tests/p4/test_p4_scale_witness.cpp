@@ -28,6 +28,7 @@
 #include "search/SearchRecord.h"
 
 #include <sqlite3.h>
+#include <sys/stat.h>
 
 #include <algorithm>
 #include <array>
@@ -570,6 +571,14 @@ bool seedScaleFixture(const std::string &rootPath, int trackCount, ScaleFixtureI
                         {}}, errorOut)) {
                     return false;
                 }
+                if (r >= 10) continue;
+                if (!submitCoreCommandSync(owner, domain::CoreCommand{
+                        makeDeterministicTypeId("edit", 0x31000000ULL + static_cast<std::uint64_t>(r)),
+                        EditAnnotation{listenerId, sampleRecordings[static_cast<std::size_t>(r)], 1700001100 + r,
+                                       PreferenceEdit{r % 2 ? Preference::Dislike : Preference::Like}},
+                        {}}, errorOut)) {
+                    return false;
+                }
             }
             return true;
         }, errorOut)) {
@@ -792,6 +801,7 @@ class P4ScaleWitnessTest final {
 public:
     NT_SUITE(P4ScaleWitnessTest)
         NT_CASE(fileSummaryBackfillSoundnessAndZeroFullscan)
+        NT_CASE(playlistRecordingBatchMatchesSingleReads)
         NT_CASE(queueSessionRoutingDiffAndLazyHydration)
         NT_CASE(honestScaleWitnessStartupReadsAndResources)
     NT_END_SUITE()
@@ -992,6 +1002,185 @@ private:
             NT_COMPARE(SqliteScaleProbe::summary().nonAllowlistedFullscanSteps, std::uint64_t{0});
             NT_COMPARE(SqliteScaleProbe::summary().totalFullscanSteps, std::uint64_t{0});
         }
+    }
+
+    // ---- Batch playlist resolution answers each query like the single-recording read, whatever the query order ----
+    void playlistRecordingBatchMatchesSingleReads()
+    {
+        if (envIsSet("MUZAITEN_P4_SCALE_ONLY_BENCH")) {
+            NT_SKIP("Running benchmark-only mode");
+        }
+
+        const auto preserveEnv = nt::ScopedEnv::preserve("MUZAITEN_STATE_ROOT");
+        nt::TempDir tempDir;
+        NT_VERIFY(tempDir.isValid());
+
+        ScaleFixtureInfo fixture;
+        std::string err;
+        NT_VERIFY2(seedScaleFixture(tempDir.pathString(), 1000, fixture, &err), err);
+
+        const auto gen = GenerationId::parse(fixture.generationText);
+        NT_VERIFY(gen.has_value());
+        const auto pair = HistoryPath::checked(AppPaths::resolveProfile(), *gen);
+        NT_VERIFY(pair.has_value());
+
+        constexpr int kTracks = 20;
+        const auto fileId = [](int i) {
+            return makeDeterministicTypeId("file", 0x10000000ULL + static_cast<std::uint64_t>(i));
+        };
+        const auto recordingId = [](int i) {
+            return makeDeterministicTypeId("recording", 0x20000000ULL + static_cast<std::uint64_t>(i));
+        };
+
+        // Real files back two of every three captures. The rest stay missing.
+        nt::TempDir mediaDir;
+        NT_VERIFY(mediaDir.isValid());
+        const std::filesystem::path media = std::filesystem::canonical(mediaDir.pathString());
+        {
+            sqlite3 *raw = nullptr;
+            NT_COMPARE(sqlite3_open_v2(fixture.coreFile.c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+            const auto closeRaw = nt::makeScopeGuard([raw] { sqlite3_close(raw); });
+            int persist = 1;
+            NT_COMPARE(sqlite3_file_control(raw, "main", SQLITE_FCNTL_PERSIST_WAL, &persist), SQLITE_OK);
+            const auto run = [&](const std::string &sql) {
+                return sqlite3_exec(raw, sql.c_str(), nullptr, nullptr, nullptr);
+            };
+            const auto ridOf = [](const std::string &id) {
+                return "(SELECT rid FROM identity WHERE public_id='" + id + "')";
+            };
+            NT_COMPARE(run("UPDATE ops_file_root SET absolute_path='" + media.string() + "' WHERE root=1"), SQLITE_OK);
+            for (int i = 0; i < kTracks; ++i) {
+                if (i % 3 == 2) continue;
+                char relative[64];
+                std::snprintf(relative, sizeof(relative), "a%06d/t%07d.flac", i / 10, i);
+                const auto file = media / relative;
+                std::filesystem::create_directories(file.parent_path());
+                NT_VERIFY(nt::writeFile(file, "capture " + std::to_string(i)));
+                struct stat info {};
+                NT_COMPARE(::stat(file.c_str(), &info), 0);
+                const std::string signature = "byte_size=" + std::to_string(info.st_size)
+                    + ",mtime_seconds=" + std::to_string(info.st_mtim.tv_sec)
+                    + ",mtime_nanoseconds=" + std::to_string(info.st_mtim.tv_nsec)
+                    + " WHERE file_rid=" + ridOf(fileId(i));
+                NT_COMPARE(run("UPDATE ops_file_placement SET " + signature), SQLITE_OK);
+                NT_COMPARE(run("UPDATE ops_file_capture SET " + signature), SQLITE_OK);
+                NT_COMPARE(run("UPDATE ops_binding_content SET file_device=NULL,file_inode=NULL,"
+                               "ctime_seconds=NULL,ctime_nanoseconds=NULL WHERE file_rid=" + ridOf(fileId(i))), SQLITE_OK);
+            }
+            // Recording 5 has a missing file and shares a group with recording 6, whose file exists.
+            for (const int member : {5, 6}) {
+                NT_COMPARE(run("INSERT INTO alias(relation,member_rid,pre_rid,canon_rid) VALUES('same-as',"
+                               + ridOf(recordingId(member)) + "," + ridOf(recordingId(5)) + ","
+                               + ridOf(recordingId(5)) + ")"), SQLITE_OK);
+            }
+            // Track 4 has no summary, so its row carries the capture archive.
+            NT_COMPARE(run("DELETE FROM ops_file_summary WHERE file_rid=" + ridOf(fileId(4))), SQLITE_OK);
+            NT_COMPARE(run("PRAGMA wal_checkpoint(TRUNCATE)"), SQLITE_OK);
+        }
+
+        struct Wanted {
+            std::string recording, bound;
+        };
+        std::vector<Wanted> wanted;
+        for (int step = 0; step < kTracks; ++step) {
+            const int i = (step * 7) % kTracks; // Coprime with the count: every track once, out of order.
+            wanted.push_back({recordingId(i), fileId(i)});
+            wanted.push_back({recordingId(i), {}});
+            wanted.push_back({recordingId(i), fileId((i + 1) % kTracks)});
+            if (step % 4 == 0) wanted.push_back({recordingId(i), fileId(i)});
+        }
+        wanted.push_back({makeDeterministicTypeId("recording", 0x7F000000ULL), {}});
+        wanted.push_back({recordingId(0), makeDeterministicTypeId("file", 0x7F000000ULL)});
+
+        struct Answer {
+            std::string canonical, file, path, recording;
+            std::int64_t placement = 0, durationMs = 0;
+            bool operator==(const Answer &) const = default;
+        };
+        const auto ro = CoreStore::open(pair->corePath());
+        NT_VERIFY2(ro.has_value(), ro ? "" : ro.error().detail.c_str());
+        const std::optional<std::vector<std::string>> everywhere;
+        const std::optional<std::vector<std::string>> enabled(std::vector<std::string>{media.string()});
+        const std::optional<std::vector<std::string>> elsewhere(std::vector<std::string>{"/not-the-library"});
+        for (const auto *roots : {&everywhere, &enabled, &elsewhere}) {
+            std::vector<CoreStore::PlaylistRecordingQuery> queries;
+            for (const auto &want : wanted) queries.push_back({want.recording, want.bound});
+            std::vector<Answer> batch(wanted.size());
+            std::vector<int> visits(wanted.size(), 0);
+            CoreStore::ResolvedSubjects known;
+            const auto resolved = ro->resolvePlaylistRecordings(queries, *roots,
+                [&](std::size_t index, std::string_view canonical, const CoreStore::LocalFileSummaryRow *summary,
+                    const LocalDirectoryFile *adHoc) {
+                    ++visits[index];
+                    batch[index].canonical = std::string(canonical);
+                    if (summary) {
+                        batch[index] = {std::string(canonical), std::string(summary->fileId), std::string(summary->path),
+                            std::string(summary->recording), summary->placementVersion, summary->durationMs};
+                    } else if (adHoc) {
+                        batch[index].file = std::string(adHoc->id);
+                    }
+                }, {}, &known);
+            NT_VERIFY2(resolved.has_value(), resolved ? "" : resolved.error().detail.c_str());
+
+            std::vector<std::string> recordings;
+            int found = 0;
+            for (std::size_t i = 0; i < wanted.size(); ++i) {
+                NT_COMPARE(visits[i], 1);
+                Answer single;
+                const auto canonical = ro->resolvePlaylistRecording(wanted[i].recording, wanted[i].bound, *roots,
+                    [&](const LocalDirectoryFile &file) {
+                        single = {{}, std::string(file.id), std::string(file.path), std::string(file.recording),
+                            file.placementVersion, file.durationMs};
+                    }, {});
+                NT_VERIFY2(canonical.has_value(), canonical ? "" : canonical.error().detail.c_str());
+                single.canonical = *canonical;
+                NT_VERIFY2(batch[i] == single, wanted[i].recording + " bound to " + wanted[i].bound
+                    + ": batch " + batch[i].file + ", single " + single.file);
+                found += single.file.empty() ? 0 : 1;
+                recordings.push_back(wanted[i].recording);
+            }
+            NT_VERIFY(roots == &elsewhere ? found == 0 : found > 0 && found < static_cast<int>(wanted.size()));
+
+            const auto canonicals = ro->canonicalRecordings(recordings, {}, &known);
+            NT_VERIFY(canonicals.has_value());
+            NT_COMPARE(canonicals->size(), batch.size());
+            for (std::size_t i = 0; i < batch.size(); ++i) NT_COMPARE((*canonicals)[i], batch[i].canonical);
+
+            // Ratings and preferences read through shared row IDs equal single reads.
+            const auto installation = ro->installation();
+            NT_VERIFY(installation.has_value());
+            const auto ratings = ro->activeRatings(installation->listener, *canonicals, {}, {}, &known);
+            const auto preferences = ro->activePreferences(installation->listener, *canonicals, {}, &known);
+            NT_VERIFY(ratings.has_value() && preferences.has_value());
+            NT_VERIFY(std::ranges::any_of(*ratings, [](const auto &rating) { return rating.state == PersonalState::Set; }));
+            for (const auto expected : {Preference::Like, Preference::Dislike}) {
+                NT_VERIFY(std::ranges::any_of(*preferences, [expected](const auto &preference) {
+                    return preference.state == PersonalState::Set && preference.value == expected;
+                }));
+            }
+            for (std::size_t i = 0; i < canonicals->size(); ++i) {
+                const std::array one{(*canonicals)[i]};
+                const auto rating = ro->activeRatings(installation->listener, one);
+                const auto preference = ro->activePreferences(installation->listener, one);
+                NT_VERIFY(rating.has_value() && preference.has_value());
+                NT_VERIFY((*ratings)[i].state == rating->front().state);
+                NT_VERIFY((*ratings)[i].score == rating->front().score);
+                NT_VERIFY((*ratings)[i].revision == rating->front().revision);
+                NT_VERIFY((*preferences)[i].state == preference->front().state);
+                NT_VERIFY((*preferences)[i].value == preference->front().value);
+            }
+        }
+
+        // Cancellation stops the read before any answer.
+        const std::array one{CoreStore::PlaylistRecordingQuery{wanted.front().recording, wanted.front().bound}};
+        bool visited = false;
+        const auto stopped = ro->resolvePlaylistRecordings(one, everywhere,
+            [&](std::size_t, std::string_view, const CoreStore::LocalFileSummaryRow *, const LocalDirectoryFile *) {
+                visited = true;
+            }, [] { return true; });
+        NT_VERIFY(!stopped.has_value());
+        NT_VERIFY(stopped.error().code == CoreErrorCode::Cancelled);
+        NT_VERIFY(!visited);
     }
 
     // ---- QueueSession: startup zero eager hydration + unchanged serviceRoutingChanged no-op + real routing change refreshes ----

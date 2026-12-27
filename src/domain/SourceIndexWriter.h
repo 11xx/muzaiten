@@ -7,6 +7,7 @@
 #include <functional>
 #include <list>
 #include <string>
+#include <string_view>
 
 namespace muzaiten::domain {
 struct CatalogueCommit;
@@ -14,12 +15,16 @@ struct CatalogueCommit;
 namespace detail {
 
 class Database;
+class Query;
 class Transaction;
 using PublishedSources = std::atomic<std::shared_ptr<const SourceIndex>>;
 
 // Core writer lane only. A candidate is assembled in the uncommitted write
 // transaction and installed by the same writer after COMMIT succeeds.
 std::optional<IndexedRecordingSources> readSourceGroup(const Database &db, std::string_view canonical);
+// Batch readers prepare sourceGroupSql once and pass the statement to every read.
+inline constexpr std::string_view sourceGroupSql = "SELECT body FROM ops_source_group WHERE canonical=?1";
+std::optional<IndexedRecordingSources> readSourceGroup(Query &row, std::string_view canonical);
 void visitSourceGroups(const Database &db, const std::function<void(IndexedRecordingSources)> &visit,
     const std::function<bool()> &cancelled);
 void visitManagedLocalSourceGroups(const Database &db, const std::function<void(IndexedRecordingSources)> &visit,

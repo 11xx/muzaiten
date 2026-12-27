@@ -2558,6 +2558,77 @@ void RuntimeIpcV2::invalidateCorePlaylistTracksCache()
     m_corePlaylistTracksCache.clear();
 }
 
+// Estimates of owned memory. They cover every field that grows with a playlist.
+static std::size_t textBytes(const auto &...text)
+{
+    return (std::size_t{0} + ... + text.capacity());
+}
+
+static std::size_t textListBytes(const std::vector<std::string> &list)
+{
+    std::size_t bytes = list.capacity() * sizeof(std::string);
+    for (const auto &text : list) bytes += text.capacity();
+    return bytes;
+}
+
+static std::size_t catalogueIdentityBytes(const std::optional<LocalCatalogueIdentity> &identity)
+{
+    if (!identity) return 0;
+    return textBytes(identity->artistKey, identity->albumKey, identity->release, identity->slot,
+               identity->recording, identity->canonicalRecording, identity->observedRecording)
+        + textListBytes(identity->albumArtists) + textListBytes(identity->sourceLinks)
+        + textListBytes(identity->playLinks);
+}
+
+static std::size_t playlistItemBytes(const PlaylistItem &item)
+{
+    return sizeof(PlaylistItem)
+        + textBytes(item.trackPath, item.titleSnapshot, item.artistSnapshot, item.albumSnapshot, item.comment,
+              item.sourceText, item.externalId, item.query, item.occurrenceId, item.recordingId,
+              item.boundSourceId, item.connectionId, item.routeIssue.message, item.coreBody)
+        + textListBytes(item.candidatePaths) + textListBytes(item.routeIssue.candidates)
+        + catalogueIdentityBytes(item.localCatalogue);
+}
+
+static std::size_t playlistTrackBytes(const Track &track)
+{
+    const auto &ids = track.musicBrainz;
+    return sizeof(Track)
+        + textBytes(track.path, track.parentDir, track.filename, track.title, track.artistName,
+              track.albumArtistName, track.albumTitle, track.titleSort, track.artistSort, track.albumArtistSort,
+              track.albumSort, track.date, track.originalDate, track.codec, track.fullMetadataBlob,
+              track.queueOccurrenceBody, track.extensionListingId, track.extensionConnectionId)
+        + textBytes(ids.artistId, ids.albumArtistId, ids.releaseId, ids.releaseGroupId, ids.recordingId,
+              ids.trackId, ids.workId)
+        + catalogueIdentityBytes(track.localCatalogue);
+}
+
+void RuntimeIpcV2::retainCorePlaylistTracks(CorePlaylistTracksSnapshot snapshot)
+{
+    snapshot.bytes = sizeof(CorePlaylistTracksSnapshot);
+    for (const auto &item : snapshot.items) snapshot.bytes += playlistItemBytes(item);
+    for (const auto &[occurrence, track] : snapshot.tracks)
+        snapshot.bytes += occurrence.capacity() + playlistTrackBytes(track);
+
+    std::erase_if(m_corePlaylistTracksCache, [&](const CorePlaylistTracksSnapshot &e) {
+        return (!snapshot.coreId.empty() && e.coreId == snapshot.coreId)
+            || (snapshot.id > 0 && e.id == snapshot.id);
+    });
+    m_corePlaylistTracksCache.push_back(std::move(snapshot));
+
+    // The newest entry stays even when it alone exceeds the limit: the client
+    // is paging it, and each further page would otherwise repeat the full read.
+    std::size_t total = 0;
+    std::size_t kept = 0;
+    for (auto it = m_corePlaylistTracksCache.rbegin(); it != m_corePlaylistTracksCache.rend(); ++it) {
+        total += it->bytes;
+        if (kept > 0 && (kept >= kMaxCorePlaylistTrackSnapshots || total > m_corePlaylistTracksByteLimit)) break;
+        ++kept;
+    }
+    m_corePlaylistTracksCache.erase(m_corePlaylistTracksCache.begin(),
+        m_corePlaylistTracksCache.end() - static_cast<std::ptrdiff_t>(kept));
+}
+
 RuntimeIpcV2::CorePlaylistStamp RuntimeIpcV2::currentCorePlaylistStamp() const
 {
     CorePlaylistStamp out;
@@ -2911,14 +2982,7 @@ Json RuntimeIpcV2::handlePlaylistTracks(const Json &args)
                                      fs.walFile.size, fs.walFile.mtimeSec, fs.walFile.mtimeNsec};
                     stamp.commitEpoch = commitEpochBefore;
                     if (stamp.valid()) {
-                        std::erase_if(m_corePlaylistTracksCache, [&](const CorePlaylistTracksSnapshot &e) {
-                            return (!found->coreId.empty() && e.coreId == found->coreId)
-                                || (found->id > 0 && e.id == found->id);
-                        });
-                        if (m_corePlaylistTracksCache.size() >= kMaxCorePlaylistTrackSnapshots) {
-                            m_corePlaylistTracksCache.erase(m_corePlaylistTracksCache.begin());
-                        }
-                        m_corePlaylistTracksCache.push_back(CorePlaylistTracksSnapshot{
+                        retainCorePlaylistTracks(CorePlaylistTracksSnapshot{
                             found->coreId,
                             found->id,
                             generation,

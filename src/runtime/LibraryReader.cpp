@@ -2975,6 +2975,9 @@ void LibraryReader::corePlaylists(muzaiten::native::AliveToken context, Async::R
                 std::vector<CoreStore::PlaylistRecordingQuery> coreQueries;
                 coreQueryIndexes.reserve(pendingResolved.size());
                 coreQueries.reserve(pendingResolved.size());
+                std::vector<std::size_t> originalSlots;
+                std::vector<std::string> originalRecordings;
+                CoreStore::ResolvedSubjects subjects;
 
                 for (std::size_t idx = 0; idx < pendingResolved.size(); ++idx) {
                     if (cancelled()) return;
@@ -2997,9 +3000,9 @@ void LibraryReader::corePlaylists(muzaiten::native::AliveToken context, Async::R
                     }
                     const std::size_t slotPos = resolvedSlots.size();
                     if (matchedOriginal) {
-                        auto canonical = requireRead(core.canonical(AliasRelation::SameAs, entry.recording),
-                            "core_playlists").canonical;
-                        resolvedSlots.push_back({entry.itemIndex, std::move(canonical), entry.connectionId, std::move(track)});
+                        originalSlots.push_back(slotPos);
+                        originalRecordings.push_back(entry.recording);
+                        resolvedSlots.push_back({entry.itemIndex, {}, entry.connectionId, std::move(track)});
                     } else {
                         resolvedSlots.push_back({entry.itemIndex, {}, entry.connectionId, {}});
                         coreQueryIndexes.push_back(slotPos);
@@ -3007,6 +3010,12 @@ void LibraryReader::corePlaylists(muzaiten::native::AliveToken context, Async::R
                     }
                 }
 
+                if (!originalRecordings.empty()) {
+                    auto canonicals = requireRead(core.canonicalRecordings(originalRecordings, cancelled, &subjects),
+                        "core_playlists");
+                    for (std::size_t i = 0; i < originalSlots.size(); ++i)
+                        resolvedSlots[originalSlots[i]].canonical = std::move(canonicals[i]);
+                }
                 if (!coreQueries.empty()) {
                     requireRead(core.resolvePlaylistRecordings(coreQueries, roots,
                         [&](std::size_t qIdx, std::string_view canonical,
@@ -3035,7 +3044,7 @@ void LibraryReader::corePlaylists(muzaiten::native::AliveToken context, Async::R
                                 identity.recording = item.recordingId;
                                 identity.observedRecording = std::string(adHoc->recording);
                             }
-                        }, cancelled), "core_playlists");
+                        }, cancelled, &subjects), "core_playlists");
                 }
 
                 if (cancelled()) return;
@@ -3051,11 +3060,11 @@ void LibraryReader::corePlaylists(muzaiten::native::AliveToken context, Async::R
                 }
                 const auto activeRatings = ratingSubjects.empty()
                     ? std::vector<ActiveRating>{}
-                    : requireRead(core.activeRatings(installation->listener, ratingSubjects, {}, {{}, cancelled}),
+                    : requireRead(core.activeRatings(installation->listener, ratingSubjects, {}, {{}, cancelled}, &subjects),
                         "core_playlists");
                 const auto activePreferences = ratingSubjects.empty()
                     ? std::vector<ActivePreference>{}
-                    : requireRead(core.activePreferences(installation->listener, ratingSubjects),
+                    : requireRead(core.activePreferences(installation->listener, ratingSubjects, {{}, cancelled}, &subjects),
                         "core_playlists");
                 if (cancelled()) return;
 

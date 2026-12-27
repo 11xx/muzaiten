@@ -1652,6 +1652,49 @@ public:
         NT_VERIFY(nj::getString(pageAfterEdit, "playlist_basis") != basis1);
         NT_COMPARE(ipcV2->corePlaylistTracksCacheHitsForTest(), trackHitsBeforeRefresh);
 
+        // 7. Opening every other playlist keeps the first one cached.
+        const auto openTracks = [&](const std::string &playlistCoreId) {
+            return client.request("playlist-tracks", Json{
+                {"core_id", playlistCoreId},
+                {"offset", 0},
+                {"limit", 2},
+            });
+        };
+        const Json allPlaylists = client.request("playlists-list", Json::object());
+        NT_VERIFY2(nj::getBool(allPlaylists, "ok"), allPlaylists.dump().c_str());
+        std::vector<std::string> playlistCoreIds{seededPlaylistCoreId};
+        for (const auto &entry : nj::getArrayOrEmpty(allPlaylists, "playlists")) {
+            const std::string playlistCoreId = nj::getString(entry, "core_id");
+            NT_VERIFY(!playlistCoreId.empty());
+            if (playlistCoreId != seededPlaylistCoreId) playlistCoreIds.push_back(playlistCoreId);
+        }
+        NT_COMPARE(playlistCoreIds.size(), std::size_t{4});
+        for (const auto &playlistCoreId : playlistCoreIds) {
+            const Json opened = openTracks(playlistCoreId);
+            NT_VERIFY2(nj::getBool(opened, "ok"), opened.dump().c_str());
+        }
+        NT_COMPARE(ipcV2->corePlaylistTracksCacheEntriesForTest(), std::size_t{4});
+        const std::uint64_t hitsBeforeReturn = ipcV2->corePlaylistTracksCacheHitsForTest();
+        const std::uint64_t workerCallsBeforeReturn = ipcV2->corePlaylistsWorkerCallsForTest();
+        const Json returned = openTracks(seededPlaylistCoreId);
+        NT_VERIFY2(nj::getBool(returned, "ok"), returned.dump().c_str());
+        NT_COMPARE(nj::getInt(returned, "total_count", 0), 4);
+        NT_COMPARE(nj::getString(returned, "playlist_basis"), nj::getString(pageAfterEdit, "playlist_basis"));
+        NT_COMPARE(ipcV2->corePlaylistTracksCacheHitsForTest(), hitsBeforeReturn + 1);
+        NT_COMPARE(ipcV2->corePlaylistsWorkerCallsForTest(), workerCallsBeforeReturn);
+
+        // 8. The byte limit evicts older playlists and always keeps the newest.
+        ipcV2->invalidateCorePlaylistTracksCache();
+        ipcV2->setCorePlaylistTracksCacheByteLimitForTest(1);
+        NT_VERIFY(nj::getBool(openTracks(secondPlaylistCoreId), "ok"));
+        NT_VERIFY(nj::getBool(openTracks(seededPlaylistCoreId), "ok"));
+        NT_COMPARE(ipcV2->corePlaylistTracksCacheEntriesForTest(), std::size_t{1});
+        const std::uint64_t workerCallsAtLimit = ipcV2->corePlaylistsWorkerCallsForTest();
+        NT_VERIFY(nj::getBool(openTracks(seededPlaylistCoreId), "ok"));
+        NT_COMPARE(ipcV2->corePlaylistsWorkerCallsForTest(), workerCallsAtLimit);
+        NT_VERIFY(nj::getBool(openTracks(secondPlaylistCoreId), "ok"));
+        NT_COMPARE(ipcV2->corePlaylistsWorkerCallsForTest(), workerCallsAtLimit + 1);
+
         client.close();
     }
 };

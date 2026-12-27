@@ -636,15 +636,26 @@ public:
     CoreResult<std::string> resolvePlaylistRecording(std::string_view recording, std::string_view boundSource,
         const std::optional<std::vector<std::string>> &enabledRoots,
         const std::function<void(const LocalDirectoryFile &)> &visit, const std::function<bool()> &cancelled) const;
+    // Row IDs of catalogue subjects, shared by the batch reads of one pinned
+    // snapshot. Row IDs are not valid under any other snapshot.
+    struct ResolvedSubject {
+        std::int64_t row = 0;
+        std::optional<std::int64_t> canonical; // Set when the subject belongs to a same-as group.
+    };
+    using ResolvedSubjects = std::map<std::string, ResolvedSubject, std::less<>>;
+    // Canonical IDs under installation trust, in the order of the argument.
+    CoreResult<std::vector<std::string>> canonicalRecordings(std::span<const std::string> recordings,
+        const std::function<bool()> &cancelled = {}, ResolvedSubjects *known = nullptr) const;
     struct PlaylistRecordingQuery {
         std::string_view recording;
         std::string_view boundSource;
     };
+    // Visits every query exactly once, in storage order rather than query order.
     CoreResult<void> resolvePlaylistRecordings(std::span<const PlaylistRecordingQuery> queries,
         const std::optional<std::vector<std::string>> &enabledRoots,
         const std::function<void(std::size_t index, std::string_view canonical,
             const LocalFileSummaryRow *summary, const LocalDirectoryFile *adHoc)> &visit,
-        const std::function<bool()> &cancelled = {}) const;
+        const std::function<bool()> &cancelled = {}, ResolvedSubjects *known = nullptr) const;
     CoreResult<bool> fileBindingWorkReady(const ApplyFileBindings &policy) const;
     CoreResult<bool> isRatingPublicationSuccessor(std::string_view fileId,
         const ScanReadWitness &heldWitness, const ScanReadWitness &liveWitness) const;
@@ -661,9 +672,10 @@ public:
         const CoreViewOptions &options = {}) const;
     CoreResult<std::vector<ActiveRating>> activeRatings(std::string_view listener,
         std::span<const std::string> subjects, const ActiveRatingPolicy &selection = {},
-        const CoreViewOptions &options = {}) const;
+        const CoreViewOptions &options = {}, ResolvedSubjects *known = nullptr) const;
     CoreResult<std::vector<ActivePreference>> activePreferences(std::string_view listener,
-        std::span<const std::string> subjects, const CoreViewOptions &options = {}) const;
+        std::span<const std::string> subjects, const CoreViewOptions &options = {},
+        ResolvedSubjects *known = nullptr) const;
     CoreResult<std::map<std::string, ActiveRating, std::less<>>> allActiveRatings(std::string_view listener,
         const ActiveRatingPolicy &selection = {}, const CoreViewOptions &options = {}) const;
     struct ActiveRadioFlags {

@@ -417,6 +417,9 @@
 - Browse large or slow folders in Files without interrupting playback. Later
   pages reuse the listing already read. When a drive or network share cannot
   be read, Files shows the tracks the library has recorded there.
+- Open large Core playlists faster the first time, and keep recently opened
+  playlists ready while you move between them. Playlists stay cached up to a
+  shared memory limit, and any library or playlist change refreshes them.
 
 - Release temporary browse data after publishing the shared catalogue.
   Trim idle database, search and artwork caches while keeping the catalogue

@@ -98,6 +98,8 @@ public:
     std::uint64_t corePlaylistsListCacheHitsForTest() const noexcept { return m_corePlaylistsListCacheHits; }
     std::uint64_t corePlaylistTracksCacheHitsForTest() const noexcept { return m_corePlaylistTracksCacheHits; }
     std::uint64_t corePlaylistsWorkerCallsForTest() const noexcept { return m_corePlaylistsWorkerCalls; }
+    std::size_t corePlaylistTracksCacheEntriesForTest() const noexcept { return m_corePlaylistTracksCache.size(); }
+    void setCorePlaylistTracksCacheByteLimitForTest(std::size_t bytes) noexcept { m_corePlaylistTracksByteLimit = bytes; }
     bool isCorePlaylistsListCacheWarmForTest() const noexcept { return m_corePlaylistsListCache.has_value(); }
     void notifyCurrentTrackChanged(const Track &track);
     void notifyCurrentTrackUpdated(const Track &track);
@@ -808,8 +810,13 @@ private:
         std::unordered_map<std::string, Track> tracks;
         std::int64_t totalDurationMs = 0;
         std::string basis;
+        std::size_t bytes = 0;
     };
-    static constexpr std::size_t kMaxCorePlaylistTrackSnapshots = 2;
+    // Bytes are the working limit. The entry limit bounds the scan of a cache
+    // full of small playlists.
+    static constexpr std::size_t kMaxCorePlaylistTrackSnapshots = 32;
+    static constexpr std::size_t kMaxCorePlaylistTrackBytes = 64 * 1024 * 1024;
+    void retainCorePlaylistTracks(CorePlaylistTracksSnapshot snapshot);
 
     // Headless LibraryReader (lazy).
     std::unique_ptr<LibraryReader> m_libraryReader;
@@ -824,7 +831,9 @@ private:
     std::uint64_t m_playlistsRevision = 1;
     std::uint64_t m_serviceRoutingEpoch = 1;
     std::optional<CorePlaylistsListCache> m_corePlaylistsListCache;
+    // Least recently read first.
     std::vector<CorePlaylistTracksSnapshot> m_corePlaylistTracksCache;
+    std::size_t m_corePlaylistTracksByteLimit = kMaxCorePlaylistTrackBytes;
     std::uint64_t m_corePlaylistsListCacheHits = 0;
     std::uint64_t m_corePlaylistTracksCacheHits = 0;
     std::uint64_t m_corePlaylistsWorkerCalls = 0;

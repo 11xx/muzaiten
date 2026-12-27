@@ -41,8 +41,10 @@
 #include <cerrno>
 #include <cstdio>
 #include <fcntl.h>
+#include <limits>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <set>
 #include <tuple>
 #include <unordered_map>
@@ -1035,6 +1037,9 @@ struct CoreStore::Connection {
     detail::Database sql;
     SourceIndexWriter sources;
     std::unique_ptr<Query> observationLookup;
+    // Prepared for capturedFileVersion, because the statement text follows the schema.
+    std::unique_ptr<Query> capturedFileLookup;
+    int capturedFileVersion = 0;
     bool writable;
     bool witnessAdvanced = false;
     int version = schemaVersion;
@@ -2289,17 +2294,24 @@ CoreResult<void> CoreStore::visitCapturedLocalFile(std::string_view path, const 
     return storeResult([&] {
         if (!db || db->version < bindingSchemaVersion) return;
         checkScanPath(path, true);
-        const auto fileSql = directoryFileSql(db->version);
-        const auto select = fileSql.columns + R"(FROM ops_file_root r
-            CROSS JOIN ops_file_placement p ON p.root=r.root
-            JOIN identity i ON i.rid=p.file_rid JOIN ops_file_capture c ON )" + fileSql.captureJoin
-            + " WHERE r.absolute_path=?1 AND p.relative_path=?2 AND c.archive_size>0 AND "
-            + std::string(eligiblePlacement) + " AND " + std::string(availableRoot);
-        Query row(db->sql, select);
+        // Only a reset statement stays with the connection. A visitor that
+        // re-enters this read prepares its own, and a throwing visitor discards
+        // the one in use.
+        auto statement = std::move(db->capturedFileLookup);
+        if (!statement || db->capturedFileVersion != db->version) {
+            const auto fileSql = directoryFileSql(db->version);
+            const auto select = fileSql.columns + R"(FROM ops_file_root r
+                CROSS JOIN ops_file_placement p ON p.root=r.root
+                JOIN identity i ON i.rid=p.file_rid JOIN ops_file_capture c ON )" + fileSql.captureJoin
+                + " WHERE r.absolute_path=?1 AND p.relative_path=?2 AND c.archive_size>0 AND "
+                + std::string(eligiblePlacement) + " AND " + std::string(availableRoot);
+            statement = std::make_unique<Query>(db->sql, select);
+        }
+        auto &row = *statement;
+        bool found = false;
         for (auto slash = path.rfind('/'); slash != path.npos; slash = slash ? path.rfind('/', slash - 1) : path.npos) {
             row.bindText(1, path.substr(0, slash ? slash : 1));
             row.bindText(2, path.substr(slash + 1));
-            bool found = false;
             if (row.next() && !row.text(14).empty()) {
                 visitDirectoryFile(row, path, [&](const LocalDirectoryFile &file) {
                     if (expected && !scanWitnessMatchesPersisted(*expected, file.observed)) return;
@@ -2309,8 +2321,10 @@ CoreResult<void> CoreStore::visitCapturedLocalFile(std::string_view path, const 
                 }, observedLive);
             }
             row.reset();
-            if (found) return;
+            if (found) break;
         }
+        db->capturedFileVersion = db->version;
+        db->capturedFileLookup = std::move(statement);
     });
 }
 
@@ -2623,11 +2637,146 @@ CoreResult<std::string> CoreStore::resolvePlaylistRecording(std::string_view rec
     });
 }
 
+namespace {
+
+constexpr std::string_view subjectRowSql = R"(SELECT i.rid,a.canon_rid
+    FROM identity i
+    LEFT JOIN alias a ON a.relation='same-as' AND a.member_rid=i.rid
+    WHERE i.public_id=?1)";
+
+// Null when the store holds no such identity.
+const CoreStore::ResolvedSubject *readSubjectRow(Query &lookup, CoreStore::ResolvedSubjects &known, std::string_view id)
+{
+    if (const auto it = known.find(id); it != known.end()) return &it->second;
+    lookup.bindText(1, id);
+    std::optional<CoreStore::ResolvedSubject> found;
+    if (lookup.next()) {
+        found.emplace();
+        found->row = lookup.integer(0);
+        if (!lookup.null(1)) found->canonical = lookup.integer(1);
+    }
+    lookup.reset();
+    return found ? &known.emplace(std::string(id), *found).first->second : nullptr;
+}
+
+struct SubjectVisits {
+    std::vector<const CoreStore::ResolvedSubject *> rows; // By subject index. Null when unknown.
+    std::vector<std::size_t> order;                       // Subject indexes by ascending row.
+};
+
+// Public IDs are random and annotation keys follow row IDs, so each index is
+// walked in its own order. A small page cache then rarely rereads a page.
+SubjectVisits subjectVisits(const Database &db, std::span<const std::string> subjects,
+    CoreStore::ResolvedSubjects &known, const DirectoryReadCancellation &cancel)
+{
+    SubjectVisits visits;
+    visits.rows.resize(subjects.size());
+    visits.order.resize(subjects.size());
+    std::iota(visits.order.begin(), visits.order.end(), std::size_t{0});
+    std::ranges::sort(visits.order, {}, [&](std::size_t i) { return std::string_view(subjects[i]); });
+    Query lookup(db, subjectRowSql);
+    for (const auto i : visits.order) {
+        cancel.check();
+        visits.rows[i] = readSubjectRow(lookup, known, subjects[i]);
+    }
+    std::ranges::sort(visits.order, {}, [&](std::size_t i) {
+        return std::pair(visits.rows[i] ? visits.rows[i]->row : std::int64_t{0}, i);
+    });
+    return visits;
+}
+
+// Same-as groups under installation trust, each read once per snapshot.
+class RecordingGroups {
+public:
+    RecordingGroups(const Database &database, GraphBudget &graphBudget, CoreStore::ResolvedSubjects *known)
+        : m_db(database), m_budget(graphBudget), m_subjects(known ? *known : m_ownSubjects),
+          m_lookup(database, subjectRowSql)
+    {
+    }
+    RecordingGroups(const RecordingGroups &) = delete;
+    RecordingGroups &operator=(const RecordingGroups &) = delete;
+
+    // Reads the identity rows in index order. Invalid IDs are reported by resolve().
+    void prefetch(std::vector<std::string_view> recordings, const DirectoryReadCancellation &cancel)
+    {
+        std::ranges::sort(recordings);
+        const auto repeated = std::ranges::unique(recordings);
+        recordings.erase(repeated.begin(), repeated.end());
+        for (const auto recording : recordings) {
+            cancel.check();
+            (void)row(recording);
+        }
+    }
+
+    const CoreStore::ResolvedSubject *row(std::string_view recording)
+    {
+        return readSubjectRow(m_lookup, m_subjects, recording);
+    }
+
+    const AliasGroup &resolve(std::string_view recording)
+    {
+        if (const auto it = m_byMember.find(recording); it != m_byMember.end()) return *it->second;
+        checkIdentity(recording);
+        if (!coreCatalogueOwnerKind(musicdata::prefix(recording)))
+            fail(CoreErrorCode::WrongOwner, "Identity is outside Core catalogue alias scope");
+        const auto *subject = row(recording);
+        if (!subject || !subject->canonical) {
+            auto group = std::make_shared<AliasGroup>(AliasGroup{std::string(recording), {std::string(recording)}, {}});
+            return *m_byMember.emplace(std::string(recording), std::move(group)).first->second;
+        }
+        const RowId canonRid = *subject->canonical;
+        if (const auto it = m_byCanonRid.find(canonRid); it != m_byCanonRid.end()) {
+            m_byMember.emplace(std::string(recording), it->second);
+            return *it->second;
+        }
+        auto group = std::make_shared<AliasGroup>(
+            readCanonical(m_db, AliasRelation::SameAs, recording, GraphTrust{}, m_budget));
+        m_byCanonRid.emplace(canonRid, group);
+        for (const auto &member : group->members) m_byMember.emplace(member, group);
+        return *group;
+    }
+
+private:
+    const Database &m_db;
+    GraphBudget &m_budget;
+    CoreStore::ResolvedSubjects m_ownSubjects;
+    CoreStore::ResolvedSubjects &m_subjects;
+    Query m_lookup;
+    std::map<std::string, std::shared_ptr<const AliasGroup>, std::less<>> m_byMember;
+    std::map<RowId, std::shared_ptr<const AliasGroup>> m_byCanonRid;
+};
+
+} // namespace
+
+CoreResult<std::vector<std::string>> CoreStore::canonicalRecordings(std::span<const std::string> recordings,
+    const std::function<bool()> &cancelled, ResolvedSubjects *known) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        db->requireAssertions();
+        std::vector<std::string> result;
+        if (recordings.empty()) return result;
+        DirectoryReadCancellation cancel(db->sql, cancelled);
+        cancel.check();
+        std::optional<Transaction> snapshot;
+        if (db->writable) snapshot.emplace(db->sql, false);
+        GraphBudget budget(cancelled);
+        RecordingGroups groups(db->sql, budget, known);
+        groups.prefetch(std::vector<std::string_view>(recordings.begin(), recordings.end()), cancel);
+        result.reserve(recordings.size());
+        for (const auto &recording : recordings) {
+            cancel.check();
+            result.push_back(groups.resolve(recording).canonical);
+        }
+        return result;
+    });
+}
+
 CoreResult<void> CoreStore::resolvePlaylistRecordings(std::span<const PlaylistRecordingQuery> queries,
     const std::optional<std::vector<std::string>> &enabledRoots,
     const std::function<void(std::size_t index, std::string_view canonical,
         const LocalFileSummaryRow *summary, const LocalDirectoryFile *adHoc)> &visit,
-    const std::function<bool()> &cancelled) const
+    const std::function<bool()> &cancelled, ResolvedSubjects *known) const
 {
     return storeResult([&] {
         if (!db || db->version < playlistSchemaVersion)
@@ -2680,62 +2829,53 @@ CoreResult<void> CoreStore::resolvePlaylistRecordings(std::span<const PlaylistRe
         const std::string summaryJoin = hasSummaryTable
             ? " LEFT JOIN ops_file_summary s ON s.file_rid=c.file_rid AND s.version=c.version"
             : "";
-        const std::string selectCols =
-            "SELECT i.public_id,p.version,p.byte_size,p.mtime_seconds,p.mtime_nanoseconds,"
+        // Column 0 is the file's public ID in every managed-file statement.
+        const std::string fileCols =
+            ",p.version,p.byte_size,p.mtime_seconds,p.mtime_nanoseconds,"
             "r.absolute_path,p.relative_path,c.file_rid,c.recording,"
             + witnessCols + "," + summaryCols;
 
-        Query lookupAlias(sql, R"(SELECT i.rid,a.canon_rid
-            FROM identity i
-            LEFT JOIN alias a ON a.relation='same-as' AND a.member_rid=i.rid
-            WHERE i.public_id=?1)");
-        Query byFileId(sql, selectCols
-            + " FROM identity i JOIN ops_file_placement p ON p.file_rid=i.rid "
-              "JOIN ops_file_root r ON r.root=p.root JOIN ops_file_capture c ON " + captureJoin
+        RecordingGroups groups(sql, budget, known);
+        Query lookupFile(sql, "SELECT rid FROM identity WHERE public_id=?1");
+        // ?2 repeats the ID that selected the row, which spares its identity page.
+        Query byFileRow(sql, "SELECT ?2" + fileCols
+            + " FROM ops_file_placement p JOIN ops_file_root r ON r.root=p.root "
+              "JOIN ops_file_capture c ON " + captureJoin
             + witnessJoin + summaryJoin
-            + " WHERE i.public_id=?1 AND " + std::string(eligiblePlacement) + " AND " + std::string(availableRoot));
+            + " WHERE p.file_rid=?1 AND " + std::string(eligiblePlacement) + " AND " + std::string(availableRoot));
+        std::optional<Query> sourceGroup;
         std::optional<Query> byRecording;
         std::optional<Query> fallbackCapture;
         std::optional<Query> adHocById;
         std::optional<Query> adHocByRecording;
 
-        std::map<std::string, std::shared_ptr<const AliasGroup>, std::less<>> aliasByMember;
-        std::map<RowId, std::shared_ptr<const AliasGroup>> aliasByCanonRid;
         std::map<std::string, std::optional<IndexedRecordingSources>, std::less<>> sourceGroups;
+        std::map<std::string, std::optional<RowId>, std::less<>> fileRows;
 
-        const auto resolveGroup = [&](std::string_view recording) -> const AliasGroup & {
-            if (const auto it = aliasByMember.find(recording); it != aliasByMember.end())
-                return *it->second;
-            checkIdentity(recording);
-            if (!coreCatalogueOwnerKind(musicdata::prefix(recording)))
-                fail(CoreErrorCode::WrongOwner, "Identity is outside Core catalogue alias scope");
-            lookupAlias.bindText(1, recording);
-            const bool found = lookupAlias.next();
-            const bool aliased = found && !lookupAlias.null(1);
-            const RowId canonRid = aliased ? lookupAlias.integer(1) : 0;
-            lookupAlias.reset();
-
-            if (!aliased) {
-                auto group = std::make_shared<AliasGroup>(AliasGroup{std::string(recording), {std::string(recording)}, {}});
-                return *aliasByMember.emplace(std::string(recording), std::move(group)).first->second;
-            }
-            if (const auto it = aliasByCanonRid.find(canonRid); it != aliasByCanonRid.end()) {
-                aliasByMember.emplace(std::string(recording), it->second);
-                return *it->second;
-            }
-            auto group = std::make_shared<AliasGroup>(
-                readCanonical(sql, AliasRelation::SameAs, recording, GraphTrust{}, budget));
-            aliasByCanonRid.emplace(canonRid, group);
-            for (const auto &member : group->members) aliasByMember.emplace(member, group);
-            return *group;
+        const auto fileRow = [&](std::string_view fileId) -> std::optional<RowId> {
+            if (const auto it = fileRows.find(fileId); it != fileRows.end()) return it->second;
+            lookupFile.bindText(1, fileId);
+            std::optional<RowId> row;
+            if (lookupFile.next()) row = lookupFile.integer(0);
+            lookupFile.reset();
+            fileRows.emplace(std::string(fileId), row);
+            return row;
         };
 
         const auto loadSourceGroup = [&](const std::string &canonical) -> const std::optional<IndexedRecordingSources> & {
             if (const auto it = sourceGroups.find(canonical); it != sourceGroups.end()) return it->second;
-            return sourceGroups.emplace(canonical, readSourceGroup(sql, canonical)).first->second;
+            if (!sourceGroup) sourceGroup.emplace(sql, sourceGroupSql);
+            return sourceGroups.emplace(canonical, readSourceGroup(*sourceGroup, canonical)).first->second;
         };
 
-        const auto emitManagedRow = [&](std::size_t index, std::string_view canonical, const Query &row) -> bool {
+        // Queries that share a recording and a bound source share one answer.
+        std::span<const std::size_t> indexes;
+        const auto deliver = [&](std::string_view canonical, const LocalFileSummaryRow *summary,
+            const LocalDirectoryFile *adHoc) {
+            for (const auto index : indexes) visit(index, canonical, summary, adHoc);
+        };
+
+        const auto emitManagedRow = [&](std::string_view canonical, const Query &row) -> bool {
             const std::string fullPath = nativeFilePath(row.text(5), row.text(6));
             if (!inScope(fullPath)) return false;
             const auto live = matchingFileWitness(row, fullPath, 2, 9);
@@ -2781,7 +2921,7 @@ CoreResult<void> CoreStore::resolvePlaylistRecordings(std::span<const PlaylistRe
                     out.mbRecordingId = row.text(35);
                     out.mbReleaseGroupId = row.text(36);
                 }
-                visit(index, canonical, &out, nullptr);
+                deliver(canonical, &out, nullptr);
                 return true;
             }
 
@@ -2798,18 +2938,58 @@ CoreResult<void> CoreStore::resolvePlaylistRecordings(std::span<const PlaylistRe
                 out.durationMs = duration ? static_cast<std::int64_t>(*duration) : 0;
                 out.archive = fallbackCapture->bytes(0);
                 out.archiveSize = fallbackCapture->integer(1);
-                visit(index, canonical, &out, nullptr);
+                deliver(canonical, &out, nullptr);
                 ok = true;
             }
             fallbackCapture->reset();
             return ok;
         };
 
-        for (std::size_t idx = 0; idx < queries.size(); ++idx) {
+        // Identity rows are found through a random public ID, while placements,
+        // captures and summaries follow the file row. Read each in its own order
+        // so that the small page cache keeps neighbouring rows.
+        std::vector<std::size_t> order(queries.size());
+        {
+            std::vector<std::string_view> recordings;
+            std::vector<std::string_view> files;
+            recordings.reserve(queries.size());
+            files.reserve(queries.size());
+            for (const auto &query : queries) {
+                recordings.push_back(query.recording);
+                if (query.boundSource.starts_with("file_")) files.push_back(query.boundSource);
+            }
+            groups.prefetch(std::move(recordings), cancel);
+            std::ranges::sort(files);
+            for (const auto file : files) {
+                cancel.check();
+                (void)fileRow(file);
+            }
+
+            constexpr RowId unplaced = std::numeric_limits<RowId>::max();
+            std::vector<std::pair<RowId, RowId>> places;
+            places.reserve(queries.size());
+            for (const auto &query : queries) {
+                const auto file = query.boundSource.starts_with("file_")
+                    ? fileRow(query.boundSource) : std::optional<RowId>{};
+                const auto *subject = groups.row(query.recording);
+                places.emplace_back(file.value_or(unplaced), subject ? RowId{subject->row} : unplaced);
+            }
+            std::iota(order.begin(), order.end(), std::size_t{0});
+            std::ranges::sort(order, {}, [&](std::size_t i) {
+                return std::tuple(places[i], queries[i].recording, queries[i].boundSource, i);
+            });
+        }
+
+        for (std::size_t first = 0, next = 0; first < order.size(); first = next) {
             cancel.check();
-            const auto recording = queries[idx].recording;
-            const auto boundSource = queries[idx].boundSource;
-            const auto &group = resolveGroup(recording);
+            const auto recording = queries[order[first]].recording;
+            const auto boundSource = queries[order[first]].boundSource;
+            for (next = first + 1; next < order.size(); ++next) {
+                const auto &query = queries[order[next]];
+                if (query.recording != recording || query.boundSource != boundSource) break;
+            }
+            indexes = std::span<const std::size_t>(order).subspan(first, next - first);
+            const auto &group = groups.resolve(recording);
 
             bool matched = false;
             const std::optional<IndexedRecordingSources> *loadedSources = nullptr;
@@ -2819,10 +2999,13 @@ CoreResult<void> CoreStore::resolvePlaylistRecordings(std::span<const PlaylistRe
             };
 
             const auto tryManagedFileId = [&](std::string_view fileId, bool alreadyAccepted) -> bool {
-                byFileId.bindText(1, fileId);
+                const auto file = fileRow(fileId);
+                if (!file) return false;
+                byFileRow.bindInteger(1, *file);
+                byFileRow.bindText(2, fileId);
                 bool hit = false;
-                if (byFileId.next()) {
-                    const bool inMembers = std::ranges::binary_search(group.members, byFileId.text(8));
+                if (byFileRow.next()) {
+                    const bool inMembers = std::ranges::binary_search(group.members, byFileRow.text(8));
                     bool allowed = alreadyAccepted || inMembers;
                     if (!allowed) {
                         const auto &sources = getSources();
@@ -2831,9 +3014,9 @@ CoreResult<void> CoreStore::resolvePlaylistRecordings(std::span<const PlaylistRe
                                 && std::holds_alternative<LocalSourceAddress>(source.address);
                         });
                     }
-                    if (allowed) hit = emitManagedRow(idx, group.canonical, byFileId);
+                    if (allowed) hit = emitManagedRow(group.canonical, byFileRow);
                 }
-                byFileId.reset();
+                byFileRow.reset();
                 return hit;
             };
 
@@ -2858,7 +3041,7 @@ CoreResult<void> CoreStore::resolvePlaylistRecordings(std::span<const PlaylistRe
             for (const auto &member : group.members) {
                 cancel.check();
                 if (!byRecording) {
-                    byRecording.emplace(sql, selectCols
+                    byRecording.emplace(sql, "SELECT i.public_id" + fileCols
                         + " FROM ops_file_capture c JOIN ops_file_placement p ON " + captureJoin
                         + " JOIN ops_file_root r ON r.root=p.root JOIN identity i ON i.rid=p.file_rid"
                         + witnessJoin + summaryJoin
@@ -2868,7 +3051,7 @@ CoreResult<void> CoreStore::resolvePlaylistRecordings(std::span<const PlaylistRe
                 byRecording->bindText(1, member);
                 while (byRecording->next()) {
                     cancel.check();
-                    if (byRecording->text(0) != boundSource && emitManagedRow(idx, group.canonical, *byRecording)) {
+                    if (byRecording->text(0) != boundSource && emitManagedRow(group.canonical, *byRecording)) {
                         matched = true;
                         break;
                     }
@@ -2880,7 +3063,7 @@ CoreResult<void> CoreStore::resolvePlaylistRecordings(std::span<const PlaylistRe
 
             if (db->version >= adHocFileSchemaVersion) {
                 const auto emitAdHoc = [&](const LocalDirectoryFile &file) {
-                    visit(idx, group.canonical, nullptr, &file);
+                    deliver(group.canonical, nullptr, &file);
                 };
                 const auto tryAdHocFileId = [&](std::string_view fileId, bool alreadyAccepted) -> bool {
                     if (!adHocById) adHocById.emplace(sql, std::string(adHocFileColumns) + "WHERE i.public_id=?1");
@@ -2931,7 +3114,7 @@ CoreResult<void> CoreStore::resolvePlaylistRecordings(std::span<const PlaylistRe
                 if (matched) continue;
             }
 
-            visit(idx, group.canonical, nullptr, nullptr);
+            deliver(group.canonical, nullptr, nullptr);
         }
     });
 }
@@ -5880,7 +6063,8 @@ ActivePreference decodeSinglePreferenceHead(musicdata::ByteView bodyBytes)
 } // namespace
 
 CoreResult<std::vector<ActiveRating>> CoreStore::activeRatings(std::string_view listener,
-    std::span<const std::string> subjects, const ActiveRatingPolicy &selection, const CoreViewOptions &options) const
+    std::span<const std::string> subjects, const ActiveRatingPolicy &selection, const CoreViewOptions &options,
+    ResolvedSubjects *known) const
 {
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
@@ -5934,10 +6118,6 @@ CoreResult<std::vector<ActiveRating>> CoreStore::activeRatings(std::string_view 
         }
         if (peopleRids.empty()) return results;
 
-        Query lookupSubject(db->sql, R"(SELECT i.rid,a.canon_rid
-            FROM identity i
-            LEFT JOIN alias a ON a.relation='same-as' AND a.member_rid=i.rid
-            WHERE i.public_id=?1)");
         std::optional<Query> singleHeadQuery;
         if (peopleRids.size() == 1) {
             singleHeadQuery.emplace(db->sql, R"(SELECT h.rid,r.body
@@ -5947,27 +6127,18 @@ CoreResult<std::vector<ActiveRating>> CoreStore::activeRatings(std::string_view 
                 WHERE k.listener_rid=?1 AND k.subject_rid=?2 AND k.kind='rating/1')");
         }
 
-        std::map<std::string_view, ActiveRating> bySubject;
+        ResolvedSubjects ownSubjects;
+        const auto visits = subjectVisits(db->sql, subjects, known ? *known : ownSubjects, cancel);
         std::map<RowId, ActiveRating> byCanonRid;
-        for (std::size_t i = 0; i < subjects.size(); ++i) {
+        for (const auto i : visits.order) {
             cancel.check();
-            if (const auto cached = bySubject.find(subjects[i]); cached != bySubject.end()) {
-                results[i] = cached->second;
-                continue;
-            }
-            lookupSubject.bindText(1, subjects[i]);
-            if (!lookupSubject.next()) {
-                lookupSubject.reset();
-                bySubject.emplace(subjects[i], ActiveRating{});
-                continue;
-            }
-            const RowId subjectRid = lookupSubject.integer(0);
-            const bool aliased = !lookupSubject.null(1);
-            const RowId canonRid = aliased ? lookupSubject.integer(1) : subjectRid;
-            lookupSubject.reset();
+            const auto *subject = visits.rows[i];
+            if (!subject) continue;
+            const RowId subjectRid = subject->row;
+            const bool aliased = subject->canonical.has_value();
+            const RowId canonRid = subject->canonical.value_or(subject->row);
 
             if (const auto cached = byCanonRid.find(canonRid); cached != byCanonRid.end()) {
-                bySubject.emplace(subjects[i], cached->second);
                 results[i] = cached->second;
                 continue;
             }
@@ -5998,7 +6169,6 @@ CoreResult<std::vector<ActiveRating>> CoreStore::activeRatings(std::string_view 
             }
 
             byCanonRid.emplace(canonRid, resolved);
-            bySubject.emplace(subjects[i], resolved);
             results[i] = std::move(resolved);
         }
         return results;
@@ -6006,7 +6176,8 @@ CoreResult<std::vector<ActiveRating>> CoreStore::activeRatings(std::string_view 
 }
 
 CoreResult<std::vector<ActivePreference>> CoreStore::activePreferences(std::string_view listener,
-    std::span<const std::string> subjects, const CoreViewOptions &options) const
+    std::span<const std::string> subjects, const CoreViewOptions &options,
+    ResolvedSubjects *known) const
 {
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
@@ -6060,10 +6231,6 @@ CoreResult<std::vector<ActivePreference>> CoreStore::activePreferences(std::stri
         }
         if (peopleRids.empty()) return results;
 
-        Query lookupSubject(db->sql, R"(SELECT i.rid,a.canon_rid
-            FROM identity i
-            LEFT JOIN alias a ON a.relation='same-as' AND a.member_rid=i.rid
-            WHERE i.public_id=?1)");
         std::optional<Query> singleHeadQuery;
         if (peopleRids.size() == 1) {
             singleHeadQuery.emplace(db->sql, R"(SELECT h.rid,r.body
@@ -6073,27 +6240,18 @@ CoreResult<std::vector<ActivePreference>> CoreStore::activePreferences(std::stri
                 WHERE k.listener_rid=?1 AND k.subject_rid=?2 AND k.kind='preference/1')");
         }
 
-        std::map<std::string_view, ActivePreference> bySubject;
+        ResolvedSubjects ownSubjects;
+        const auto visits = subjectVisits(db->sql, subjects, known ? *known : ownSubjects, cancel);
         std::map<RowId, ActivePreference> byCanonRid;
-        for (std::size_t i = 0; i < subjects.size(); ++i) {
+        for (const auto i : visits.order) {
             cancel.check();
-            if (const auto cached = bySubject.find(subjects[i]); cached != bySubject.end()) {
-                results[i] = cached->second;
-                continue;
-            }
-            lookupSubject.bindText(1, subjects[i]);
-            if (!lookupSubject.next()) {
-                lookupSubject.reset();
-                bySubject.emplace(subjects[i], ActivePreference{});
-                continue;
-            }
-            const RowId subjectRid = lookupSubject.integer(0);
-            const bool aliased = !lookupSubject.null(1);
-            const RowId canonRid = aliased ? lookupSubject.integer(1) : subjectRid;
-            lookupSubject.reset();
+            const auto *subject = visits.rows[i];
+            if (!subject) continue;
+            const RowId subjectRid = subject->row;
+            const bool aliased = subject->canonical.has_value();
+            const RowId canonRid = subject->canonical.value_or(subject->row);
 
             if (const auto cached = byCanonRid.find(canonRid); cached != byCanonRid.end()) {
-                bySubject.emplace(subjects[i], cached->second);
                 results[i] = cached->second;
                 continue;
             }
@@ -6126,7 +6284,6 @@ CoreResult<std::vector<ActivePreference>> CoreStore::activePreferences(std::stri
             }
 
             byCanonRid.emplace(canonRid, resolved);
-            bySubject.emplace(subjects[i], resolved);
             results[i] = std::move(resolved);
         }
         return results;
