@@ -182,6 +182,7 @@ void mzt_layout_apply_preset(mzt_layout_config *cfg, mzt_preset preset) {
     cfg->search_row_pad = 16;
     cfg->files_system_mode = false;
     cfg->files_row_height = 18;
+    cfg->files_layout = 0; /* places */
     snprintf(cfg->files_sort_field, sizeof(cfg->files_sort_field), "name");
     cfg->files_sort_desc = false;
     cfg->files_sort_reverse_groups = false;
@@ -372,6 +373,7 @@ bool mzt_layout_equals(const mzt_layout_config *a, const mzt_layout_config *b) {
         a->search_row_pad != b->search_row_pad ||
         a->files_system_mode != b->files_system_mode ||
         a->files_row_height != b->files_row_height ||
+        a->files_layout != b->files_layout ||
         strcmp(a->files_start_dir, b->files_start_dir) != 0 ||
         strcmp(a->files_sort_field, b->files_sort_field) != 0 ||
         a->files_sort_desc != b->files_sort_desc ||

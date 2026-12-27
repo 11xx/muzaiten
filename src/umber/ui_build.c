@@ -1,4 +1,5 @@
 #include "ui_internal.h"
+#include "ui_files.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -2822,10 +2823,10 @@ static bool player_bar_shows_mini_art(const mzt_ui *ui) {
     return true;
 }
 
-static mzt_art_fallback_kind emit_cover_art_fit(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t elem,
-                                                const gishur_box *cell, mzt_art_fit fit,
-                                                const char *audio_path, const char *art_key,
-                                                float radius, uint16_t parent_clip) {
+mzt_art_fallback_kind emit_cover_art_fit(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t elem,
+                                         const gishur_box *cell, mzt_art_fit fit,
+                                         const char *audio_path, const char *art_key,
+                                         float radius, uint16_t parent_clip) {
     if (cell == NULL || cell->width < 4.0f || cell->height < 4.0f) return MZT_FALLBACK_NONE;
     float cw = cell->width;
     float ch = cell->height;
@@ -6036,7 +6037,7 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
 
     /* 5d. Files Root Selector uncapped dropdown */
     if (ui->files_root_dropdown_open && ui->view == MZT_VIEW_FILES &&
-        mzt_find_box_ui(ui, gf, ID_BTN_ACTION_AUX, &anchor)) {
+        mzt_find_box_ui(ui, gf, ID_FILES_BODY, &anchor)) {
         size_t rc = (ipc != NULL) ? ipc->files_root_count : 0U;
         bool has_home = (ipc != NULL && ipc->files_home_dir[0] != '\0');
         int total_r = (int)rc + (has_home ? 1 : 0);
@@ -6045,10 +6046,9 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
         float row_h_r = 24.0f;
         float pw = 290.0f, ph = 8.0f + (float)vis_r * row_h_r;
         ph = fminf(ph, vh - 12.0f);
-        float px = anchor.x;
-        float py = anchor.y + anchor.height + 2.0f;
+        float px = anchor.x + 8.0f;
+        float py = anchor.y + 2.0f;
         if (px + pw > vw - 6.0f) px = vw - pw - 6.0f;
-        if (py + ph > vh - 6.0f) py = anchor.y - ph - 2.0f;
         py = fmaxf(6.0f, fminf(py, vh - 6.0f - ph));
         gishur_box pb = {px, py, pw, ph, gishur_attach_idx_invalid(), 0U};
         ui->popup_files_root_rect = (mzt_popup_rect){px, py, pw, ph, true};
@@ -6925,6 +6925,41 @@ static void emit_ext_inline_tail_action(mzt_ui *ui, float content_x, float y, fl
     }
 }
 
+/* The Files rows are the loaded listing reduced by the filter. Reducing the
+ * entries themselves keeps every row index valid for drawing, selection and
+ * playback. A changed filter drops the listing so it is copied whole again. */
+static void files_filter_prepare(mzt_ui *ui) {
+    if (strcmp(ui->files_filter_applied, ui->files_x.filter) == 0) return;
+    mzt_files_preserve_selection(ui);
+    cat_copy(ui->files_filter_applied, sizeof(ui->files_filter_applied), ui->files_x.filter);
+    ui->files_rendered_revision = 0U;
+    ui->files_loaded_dir[0] = '\0';
+}
+
+static void files_filter_apply(mzt_ui *ui) {
+    const char *filter = ui->files_x.filter;
+    if (filter[0] == '\0') return;
+    int first = 0;
+    while (first < ui->files_entry_count && SDL_strcasestr(ui->files_entries[first].name, filter) != NULL) ++first;
+    if (first == ui->files_entry_count) return;
+    mzt_files_preserve_selection(ui);
+    int kept = first;
+    for (int i = first + 1; i < ui->files_entry_count; ++i) {
+        if (SDL_strcasestr(ui->files_entries[i].name, filter) != NULL) ui->files_entries[kept++] = ui->files_entries[i];
+    }
+    ui->files_entry_count = kept;
+    if (!mzt_has_any_overlay(ui)) mzt_files_restore_selection(ui);
+}
+
+/* Widths of the optional panes beside the Files content. */
+static void files_pane_widths(int layout, float body_w, float *side, float *preview) {
+    *side = 0.0f;
+    *preview = 0.0f;
+    if (layout == MZT_FILES_LAYOUT_COLUMNS) return;
+    if (body_w >= 640.0f) *side = layout == MZT_FILES_LAYOUT_COVERS ? 228.0f : 196.0f;
+    if (layout == MZT_FILES_LAYOUT_PLACES && body_w >= 900.0f) *preview = 248.0f;
+}
+
 bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                         const mzt_ipc_state *ipc,
                         const mzt_renderer *renderer,
@@ -7086,7 +7121,10 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
         ui->cat_cache_valid = (ipc->state_version != 0ULL);
     }
     if (ui->view == MZT_VIEW_FILES) {
+        mzt_files_state_load(ui);
+        files_filter_prepare(ui);
         mzt_refresh_files_entries_live(ui, ipc);
+        files_filter_apply(ui);
     }
     ui->queue_linked = ipc->queue_is_playlist_sourced;
     ui->queue_synced_banner = ipc->queue_observed_id[0] || (ui->queue_linked &&
@@ -7118,6 +7156,12 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
 
     mzt_shell_metrics sm = {0};
     mzt_presolve_shell_metrics(ui, ipc, vw, vh, &sm);
+    const bool files_canvas = ui->view == MZT_VIEW_FILES && cfg->files_layout != MZT_FILES_LAYOUT_PLACES;
+    float files_side_w = 0.0f, files_preview_w = 0.0f;
+    if (ui->view == MZT_VIEW_FILES) {
+        files_pane_widths(cfg->files_layout, sm.table_w, &files_side_w, &files_preview_w);
+        sm.table_w -= files_side_w + files_preview_w;
+    }
     ui->last_list_viewport_h = sm.table_h;
     ui->last_table_w = sm.table_w;
 
@@ -7394,6 +7438,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
     if (max_fit_rows < 1U) max_fit_rows = 1U;
     if (max_fit_rows > 4096U) max_fit_rows = 4096U;
     uint32_t vis_count = (rem_items < (uint64_t)max_fit_rows) ? (uint32_t)rem_items : max_fit_rows;
+    if (files_canvas) vis_count = 0U;
 
     /* Album Grid geometry driven by Ctrl+Scroll albums_art_size (96..260, default 176):
      * cell_w = clamp(art + 28, 160, 320), cell_h = clamp(art + 116, 240, 400). */
@@ -8407,19 +8452,6 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 cr.width = gishur_size_fixed(mzt_measure_text_w(ui, "New service playlist...", STYLE_SMALL_BOLD) + 24.0f);
                 cr.height = gishur_size_fixed(24.0f);
                 mzt_push_node(ui->gctx, &cr);
-            } else if (ui->view == MZT_VIEW_FILES) {
-                /* Qt-HEAD FileExplorerView top bar: [Mode title] [Up] [Path] */
-                gishur_decl mlib = gishur_decl_default(gishur_id_make(ID_FILES_MODE_LIB), n_tb);
-                mlib.width = gishur_size_fixed(142.0f); mlib.height = gishur_size_fixed(24.0f);
-                mzt_push_node(ui->gctx, &mlib);
-
-                gishur_decl up = gishur_decl_default(gishur_id_make(ID_BTN_FILES_UP), n_tb);
-                up.width = gishur_size_fixed(28.0f); up.height = gishur_size_fixed(24.0f);
-                mzt_push_node(ui->gctx, &up);
-
-                gishur_decl fp = gishur_decl_default(gishur_id_make(ID_BTN_ACTION_AUX), n_tb);
-                fp.width = gishur_size_grow(100.0f, 0.0f); fp.height = gishur_size_fixed(22.0f);
-                mzt_push_node(ui->gctx, &fp);
             } else if (ui->view == MZT_VIEW_QUEUE) {
                 gishur_decl sum = gishur_decl_default(gishur_id_make(ID_TOOLBAR_SUMMARY), n_tb);
                 sum.width = gishur_size_grow(100.0f, 0.0f); sum.height = gishur_size_fixed(22.0f);
@@ -8443,7 +8475,39 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             mzt_push_node(ui->gctx, &rt);
         }
 
-        gishur_decl thd = gishur_decl_default(gishur_id_make(ID_TABLE_HEADER), n_cp);
+        gishur_node_idx n_table = n_cp;
+        gishur_node_idx n_files = n_cp;
+        if (ui->view == MZT_VIEW_FILES) {
+            gishur_decl fb = gishur_decl_default(gishur_id_make(ID_FILES_BODY), n_cp);
+            fb.axis = GISHUR_AXIS_HORIZONTAL;
+            fb.cross_align = GISHUR_ALIGN_STRETCH;
+            fb.width = gishur_size_grow(0.0f, 0.0f);
+            fb.height = gishur_size_grow(0.0f, 0.0f);
+            fb.flags |= GISHUR_DECL_CLIP | GISHUR_DECL_MIN_ZERO_Y;
+            n_files = mzt_push_node(ui->gctx, &fb);
+            if (files_side_w > 0.0f) {
+                gishur_decl fs = gishur_decl_default(gishur_id_make(ID_FILES_SIDE), n_files);
+                fs.width = gishur_size_fixed(files_side_w);
+                fs.height = gishur_size_grow(0.0f, 0.0f);
+                mzt_push_node(ui->gctx, &fs);
+            }
+            gishur_decl ft = gishur_decl_default(gishur_id_make(files_canvas ? ID_FILES_CANVAS : ID_FILES_TABLE), n_files);
+            ft.axis = GISHUR_AXIS_VERTICAL;
+            ft.cross_align = GISHUR_ALIGN_STRETCH;
+            ft.width = gishur_size_grow(0.0f, 0.0f);
+            ft.height = gishur_size_grow(0.0f, 0.0f);
+            ft.flags |= GISHUR_DECL_CLIP | GISHUR_DECL_MIN_ZERO_Y;
+            n_table = mzt_push_node(ui->gctx, &ft);
+        }
+
+        if (!files_canvas) {
+        if (mzt_files_has_note(ui)) {
+            gishur_decl fn = gishur_decl_default(gishur_id_make(ID_FILES_NOTE), n_table);
+            fn.width = gishur_size_grow(0.0f, 0.0f);
+            fn.height = gishur_size_fixed((float)MZT_FILES_NOTE_H);
+            mzt_push_node(ui->gctx, &fn);
+        }
+        gishur_decl thd = gishur_decl_default(gishur_id_make(ID_TABLE_HEADER), n_table);
         thd.axis = GISHUR_AXIS_HORIZONTAL;
         thd.cross_align = GISHUR_ALIGN_CENTER;
         thd.width = gishur_size_grow(0.0f, 0.0f);
@@ -8458,7 +8522,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             mzt_push_node(ui->gctx, &ch);
         }
 
-        gishur_decl la = gishur_decl_default(gishur_id_make(ID_LIST_ROW_AREA), n_cp);
+        gishur_decl la = gishur_decl_default(gishur_id_make(ID_LIST_ROW_AREA), n_table);
         la.axis = GISHUR_AXIS_HORIZONTAL;
         la.cross_align = GISHUR_ALIGN_STRETCH;
         la.width = gishur_size_grow(0.0f, 0.0f);
@@ -8496,6 +8560,13 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
         }
 
         if (queue_footer) declare_queue_more(ui, ipc, n_lvp, false, sm.table_w);
+        }
+        if (files_preview_w > 0.0f) {
+            gishur_decl pv = gishur_decl_default(gishur_id_make(ID_FILES_PREVIEW), n_files);
+            pv.width = gishur_size_fixed(files_preview_w);
+            pv.height = gishur_size_grow(0.0f, 0.0f);
+            mzt_push_node(ui->gctx, &pv);
+        }
         if (ui->psb_open &&
             ((ui->view == MZT_VIEW_QUEUE && ui->psb_target == MZT_PSB_QUEUE) ||
              (ui->view == MZT_VIEW_PLAYLISTS && ui->psb_target == MZT_PSB_PLAYLISTS) ||
@@ -8845,6 +8916,9 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
     ui->last_rs_radio_retry_box = (gishur_box){0};
     ui->last_rs_radio_retry_req_id = 0;
     ui->last_files_hint_close_box = (gishur_box){0};
+    mzt_files_hits_reset(ui);
+    mzt_ipc *files_ipc = ui->view == MZT_VIEW_FILES ? ui->files_ipc : NULL;
+    if (files_ipc != NULL && mzt_ipc_get_state(files_ipc) != ipc) files_ipc = NULL;
     ui->rs_info_hover_field = -1;
     memset(ui->rs_info_link_valid, 0, sizeof(ui->rs_info_link_valid));
     memset(ui->rs_info_link_boxes, 0, sizeof(ui->rs_info_link_boxes));
@@ -11180,31 +11254,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                        allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
                 }
             } else if (ui->view == MZT_VIEW_FILES) {
-                if (mzt_find_box_ui(ui, &gf, ID_FILES_MODE_LIB, &b)) {
-                    bool hov = allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
-                    if (hov) mzt_emit_fill(ui, ID_FILES_MODE_LIB, &b, 4.0f, th->btn_hover, 0U);
-                    mzt_emit_text(ui, ID_FILES_MODE_LIB, &b,
-                                  ui->files_freeroam ? "File System Explorer" : "Library Explorer",
-                                  STYLE_SMALL_BOLD, th->text_primary, false, false, 0U);
-                }
-                if (mzt_find_box_ui(ui, &gf, ID_BTN_FILES_UP, &b)) {
-                    bool can_up = mzt_files_can_navigate_up(ui, ipc);
-                    bool hov = can_up && allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
-                    mzt_emit_fill(ui, ID_BTN_FILES_UP, &b, 4.0f,
-                                  !can_up ? th->window_base : (hov ? th->btn_hover : th->btn_normal), 0U);
-                    mzt_emit_border(ui, ID_BTN_FILES_UP, &b, 4.0f, 1.0f,
-                                    can_up ? th->btn_border : th->border_subtle, 0U);
-                    mzt_emit_image_xywh(ui, ID_BTN_FILES_UP, MZT_IMG_UP_ARROW,
-                                        b.x + 8.0f, b.y + 6.0f, 12.0f, 12.0f, 0.0f,
-                                        can_up ? th->text_primary : th->text_muted, 0U);
-                }
-                if (mzt_find_box_ui(ui, &gf, ID_BTN_ACTION_AUX, &b)) {
-                    const char *path = ui->files_current_path;
-                    if (live_v2 && ipc->files_read == MZT_READ_LOADING)
-                        path = mzt_arena_printf(ui, "Loading files (%d)  %s", ipc->files_offset, path);
-                    mzt_emit_text(ui, ID_BTN_ACTION_AUX, &b, path,
-                                  STYLE_SMALL, th->text_secondary, false, false, 0U);
-                }
+                if (files_ipc != NULL) mzt_files_build_toolbar(ui, files_ipc, &b, allow_hover);
             } else if (ui->view == MZT_VIEW_QUEUE) {
                 if (mzt_find_box_ui(ui, &gf, ID_TOOLBAR_SUMMARY, &b)) {
                     const char *name = ipc->queue_source_name[0] != '\0' ? ipc->queue_source_name : "Playlist";
@@ -11381,6 +11431,9 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                     local_loading = true;
                     local_key = UINT64_C(0x46000001) ^ ipc->files_request_generation;
                     empty_msg = "";
+                } else if (ui->view == MZT_VIEW_FILES) {
+                    if (ui->files_restore_pending || (live_v2 && !ipc->files_loaded)) empty_msg = "";
+                    else empty_msg = ui->files_x.filter[0] ? "No names match the filter." : "This folder is empty.";
                 }
                 if (local_loading) {
                     float lfade = mzt_skel_local_fade(ui, local_key);
@@ -11974,6 +12027,20 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
 
     }
 
+    if (files_ipc != NULL) {
+        if (mzt_find_box_ui(ui, &gf, ID_FILES_SIDE, &b)) {
+            if (cfg->files_layout == MZT_FILES_LAYOUT_COVERS) mzt_files_build_tree(ui, files_ipc, &b, allow_hover);
+            else mzt_files_build_places(ui, files_ipc, &b, allow_hover);
+        }
+        if (mzt_find_box_ui(ui, &gf, ID_FILES_CANVAS, &b)) {
+            if (cfg->files_layout == MZT_FILES_LAYOUT_COVERS) mzt_files_build_tiles(ui, files_ipc, &b, allow_hover);
+            else mzt_files_build_columns(ui, files_ipc, &b, allow_hover);
+        }
+        if (mzt_find_box_ui(ui, &gf, ID_FILES_NOTE, &b)) mzt_files_build_note(ui, &b);
+        if (mzt_find_box_ui(ui, &gf, ID_FILES_PREVIEW, &b))
+            mzt_files_build_preview(ui, files_ipc, &b, allow_hover);
+    }
+
     /* 4c. RightSidebar (Compact Queue #|Art|Title|★ / 6-line TrackInfo / Bottom Square Art) */
     if (mzt_right_sidebar_active(cfg, ui->view) && mzt_find_box_ui(ui, &gf, ID_RIGHT_SIDEBAR, &b)) {
         mzt_emit_fill(ui, ID_RIGHT_SIDEBAR, &b, 0.0f, th->surface_content, 0U);
@@ -12358,6 +12425,11 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             mzt_emit_fill_xywh(ui, ID_STATUS_LEFT, b.x, floorf(b.y + (b.height - 7.0f) * 0.5f),
                                7.0f, 7.0f, 3.5f, th->accent, 0U);
             gishur_box tb = {b.x + 13.0f, b.y, b.width - 13.0f, b.height, gishur_attach_idx_invalid(), 0U};
+            if (ui->view == MZT_VIEW_FILES) {
+                const char *files_txt = mzt_files_status_text(ui, ipc);
+                if (files_txt != NULL && files_txt[0] != '\0')
+                    job_txt = mzt_arena_printf(ui, "%s  |  %s", job_txt, files_txt);
+            }
             mzt_emit_text(ui, ID_STATUS_LEFT, &tb, job_txt, STYLE_CAPTION, th->text_primary, false, false, 0U);
         }
         if (mzt_find_box_ui(ui, &gf, ID_STATUS_BACKEND, &b)) {

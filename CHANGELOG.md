@@ -4,6 +4,13 @@
 
 ### Added
 
+- Browse folders in **Files** with three layouts. **Places** pairs the details
+  table with library, pinned and recent folders and a preview. **Columns**
+  shows every folder on the path. **Covers** pairs a folder tree with cover
+  tiles. Choose one on the Layout page of Settings or in the Files toolbar.
+- Click a folder in the Files path to open it, press `Ctrl+L` to type a path,
+  or press `/` to filter the open folder. Pin folders and play or queue a whole
+  folder from its context menu.
 - Open **View > Now Playing** or press **F11** for a fullscreen player.
   Press **F10** to choose Glasswave, Sleeve, Groove or Aurora, tune
   rendering quality, import editable designs and export variants. The

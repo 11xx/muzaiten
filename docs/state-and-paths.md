@@ -173,7 +173,8 @@ configuration separate from app-owned runtime state and disposable caches:
   `<state_dir>/umber/keybindings.dsl`. The `--demo-fixture` option never writes to disk.
 - `$XDG_STATE_HOME/muzaiten/umber/` — app-owned runtime state split into
   `session.state` (window geometry, active view, selections, sorting, folded
-  sections, scroll offsets, and the last folder in each Files mode),
+  sections, scroll offsets, and the last Files folders inside and outside the
+  library), `files.state` (pinned, recent and expanded Files folders),
   `workspace.state` (live splitter, column, density, and tab adjustments tagged
   with the active `.layout` file's content hash), and
   `pins.json` (default `F9` spatial pin annotations).

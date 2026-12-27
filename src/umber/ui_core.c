@@ -1,4 +1,5 @@
 #include "ui_internal.h"
+#include "ui_files.h"
 #include "ui_catalogue_cache.h"
 #include "p6/p6_utf8.h"
 #include "json.h"
@@ -1243,6 +1244,7 @@ void mzt_blur_all_text_inputs(mzt_ui *ui) {
     p6_text_input_set_focused(&ui->modal_text_input, false, 0ULL);
     p6_text_input_set_focused(&ui->add_pl_search_input, false, 0ULL);
     mzt_dialogs_blur_inputs(ui);
+    ui->files_x.path_editing = ui->files_x.filter_focused = false;
     ui->lib_active_filter_panel = -1;
 }
 
@@ -2822,45 +2824,71 @@ void mzt_refresh_files_entries(mzt_ui *ui) {
     ui->files_loaded_freeroam = true;
 }
 
-static void sort_files_entries(mzt_ui *ui) {
-    if (ui == NULL || ui->files_entry_count <= 1) return;
+static int files_entry_order(const mzt_file_entry *a, const mzt_file_entry *b, const char *field,
+                             bool desc, bool reverse_groups) {
+    int c = 0;
+    if (a->is_dir != b->is_dir) {
+        c = a->is_dir ? -1 : 1;
+        return reverse_groups ? -c : c;
+    }
+    if (strcmp(field, "size") == 0) {
+        c = (a->size_bytes > b->size_bytes) ? 1 : (a->size_bytes < b->size_bytes ? -1 : 0);
+    } else if (strcmp(field, "artist") == 0) {
+        c = strcasecmp(a->artist, b->artist);
+    } else if (strcmp(field, "album") == 0) {
+        c = strcasecmp(a->album, b->album);
+    } else if (strcmp(field, "rating") == 0) {
+        c = a->rating - b->rating;
+    }
+    if (c == 0) c = strcasecmp(a->name, b->name);
+    if (c == 0) c = strcmp(a->full_path, b->full_path);
+    return desc ? -c : c;
+}
+
+int *mzt_files_sort_order(const mzt_ui *ui, const mzt_file_entry *rows, int n) {
     const char *sf = ui->layout.files_sort_field[0] ? ui->layout.files_sort_field : "name";
     bool desc = ui->layout.files_sort_desc;
     bool rev_groups = desc && ui->layout.files_sort_reverse_groups;
-    int n = ui->files_entry_count;
+    int *order = n > 0 ? (int *)malloc((size_t)n * sizeof(*order)) : NULL;
+    if (order == NULL) return NULL;
+    for (int i = 0; i < n; ++i) order[i] = i;
     for (int gap = n / 2; gap > 0; gap /= 2) {
         for (int i = gap; i < n; ++i) {
-            mzt_file_entry tmp = ui->files_entries[i];
+            int row = order[i];
             int j = i;
-            while (j >= gap) {
-                const mzt_file_entry *a = &ui->files_entries[j - gap];
-                const mzt_file_entry *b = &tmp;
-                int c = 0;
-                if (a->is_dir != b->is_dir) {
-                    c = a->is_dir ? -1 : 1;
-                    if (rev_groups) c = -c;
-                } else {
-                    if (strcmp(sf, "size") == 0) {
-                        c = (a->size_bytes > b->size_bytes) ? 1 : (a->size_bytes < b->size_bytes ? -1 : 0);
-                    } else if (strcmp(sf, "artist") == 0) {
-                        c = strcasecmp(a->artist, b->artist);
-                    } else if (strcmp(sf, "album") == 0) {
-                        c = strcasecmp(a->album, b->album);
-                    } else if (strcmp(sf, "rating") == 0) {
-                        c = a->rating - b->rating;
-                    } else {
-                        c = strcasecmp(a->name, b->name);
-                    }
-                    if (c == 0) c = strcasecmp(a->name, b->name);
-                    if (c == 0) c = strcmp(a->full_path, b->full_path);
-                    if (desc) c = -c;
-                }
-                if (c <= 0) break;
-                ui->files_entries[j] = ui->files_entries[j - gap];
+            while (j >= gap && files_entry_order(&rows[order[j - gap]], &rows[row], sf, desc, rev_groups) > 0) {
+                order[j] = order[j - gap];
                 j -= gap;
             }
-            ui->files_entries[j] = tmp;
+            order[j] = row;
         }
+    }
+    return order;
+}
+
+/* Entries are several kilobytes each: sort their indices, then move each row once. */
+static void sort_files_entries(mzt_ui *ui) {
+    if (ui == NULL || ui->files_entry_count <= 1) return;
+    int n = ui->files_entry_count;
+    mzt_file_entry *rows = ui->files_entries;
+    int *order = mzt_files_sort_order(ui, rows, n);
+    if (order == NULL) {
+        mzt_ui_set_notice(ui, "Not enough memory to sort this directory");
+    } else {
+        for (int i = 0; i < n; ++i) {
+            if (order[i] == i) continue;
+            mzt_file_entry held = rows[i];
+            int slot = i;
+            while (order[slot] != i) {
+                int from = order[slot];
+                rows[slot] = rows[from];
+                order[slot] = slot;
+                slot = from;
+            }
+            rows[slot] = held;
+            order[slot] = slot;
+        }
+        free(order);
     }
     int kept = 0;
     for (int i = 0; i < n; ++i) {
@@ -2883,8 +2911,21 @@ static int files_find_row(const mzt_ui *ui, const char *path) {
 
 void mzt_files_restore_selection(mzt_ui *ui) {
     if (!ui->files_restore_pending) return;
-    ui->files_restore_pending = false;
     int row = files_find_row(ui, ui->files_restore_selection);
+    const mzt_ipc_state *st = ui->files_ipc != NULL ? mzt_ipc_get_state(ui->files_ipc) : NULL;
+    /* A file to locate may be on a page that has not arrived, or newer than the
+     * listing. The listing is read once more before the file counts as missing. */
+    if (ui->files_browse_pending && row < 0 && st != NULL && st->conn == MZT_CONN_CONNECTED) {
+        const char *dir = ui->files_current_path;
+        const bool show = ui->files_show_unsupported;
+        if (!st->files_loaded && st->files_read != MZT_READ_ERROR) return;
+        const mzt_files_listing *held = mzt_ipc_files_cached(ui->files_ipc, dir, show);
+        if (held != NULL && held->checked_at_ms < ui->files_browse_ms) {
+            mzt_ipc_files_recheck(ui->files_ipc, dir, show, fmax(mzt_now_ms(), ui->files_browse_ms));
+            if (mzt_ipc_files_reading(ui->files_ipc, dir, show)) return;
+        }
+    }
+    ui->files_restore_pending = false;
     const mzt_files_visit *visit = ui->files_restore_from_history
         ? &ui->files_history[ui->files_history_cursor] : &ui->files_refresh;
     ui->files_restore_from_history = false;
@@ -2896,22 +2937,24 @@ void mzt_files_restore_selection(mzt_ui *ui) {
             return;
         }
         ui->files_scroll_y = (double)row * mzt_ui_current_row_height(ui);
+        ui->files_x.reveal_focus = true;
         mzt_smooth_cancel(&ui->list_smooth);
     }
-    if (visit->marked_count == 0U && row >= 0) mzt_sel_set_single(ui, row);
+    if (!visit->marks_known && row >= 0) mzt_sel_set_single(ui, row);
     for (size_t i = 0; i < visit->marked_count; ++i) {
         int marked = files_find_row(ui, visit->marked[i]);
         if (marked >= 0) (void)mzt_sel_add(ui, marked);
     }
+    const int anchor = files_find_row(ui, visit->anchor);
     if (visit == &ui->files_refresh) {
         free(ui->files_refresh.marked);
         ui->files_refresh = (mzt_files_visit){0};
     }
     if (ui->selected_row_count > 0) {
         ui->selected_row = ui->selected_rows[ui->selected_row_count - 1];
-        ui->focused_row = row >= 0 ? row : ui->selected_row;
-        ui->selection_anchor_row = ui->selected_rows[0];
+        ui->selection_anchor_row = anchor >= 0 ? anchor : ui->selected_rows[0];
     }
+    ui->focused_row = row >= 0 ? row : ui->selected_row;
 }
 
 void mzt_refresh_files_entries_live(mzt_ui *ui, const mzt_ipc_state *ipc) {
@@ -2919,10 +2962,23 @@ void mzt_refresh_files_entries_live(mzt_ui *ui, const mzt_ipc_state *ipc) {
     if (ipc != NULL && ipc->conn == MZT_CONN_CONNECTED && ipc->protocol_version >= 2) {
         const char *path = ui->files_current_path;
         if (!strncmp(path, "Library", 7U)) path = "";
-        if (!ipc->files_loaded || strcmp(ipc->files_mode, ui->files_freeroam ? "system" : "library") ||
-            (path[0] && strcmp(path, ipc->files_directory)) ||
-            ipc->files_show_unsupported != (ui->files_freeroam && ui->files_show_unsupported) ||
-            (ui->files_restore_pending && !ui->live_files_list_requested)) {
+        /* Rows of this folder that are already in the table outlive a read. */
+        const bool held = ui->files_entry_count > 0 && ui->files_rendered_revision != 0 && path[0] &&
+                          !strcmp(ui->files_loaded_dir, path);
+        /* An absolute folder is read as such whether or not a library root contains it. */
+        const bool system = !strcmp(ipc->files_mode, "system") && (path[0] == '/' || ui->files_freeroam);
+        const bool library = !strcmp(ipc->files_mode, "library") && !ui->files_freeroam;
+        const bool current = (system || library) && (!path[0] || !strcmp(path, ipc->files_directory)) &&
+                             ipc->files_show_unsupported == (system && ui->files_show_unsupported) &&
+                             !(ui->files_restore_pending && !ui->live_files_list_requested);
+        /* The first pages of a long folder show at once, unless a place in it has to be found again. */
+        const bool partial = ipc->files_entry_count > 0 &&
+                             (held ? ipc->files_entry_count >= (size_t)ui->files_entry_count
+                                   : !ui->files_restore_pending ||
+                                     (!ui->files_restore_selection[0] && ui->files_scroll_y <= 0.0 &&
+                                      !ui->files_browse_pending));
+        if (!current || !(ipc->files_loaded || partial)) {
+            if (held) return;
             ui->files_entry_count = 0;
             ui->files_rendered_revision = 0;
             return;
@@ -3207,6 +3263,7 @@ void mzt_ui_destroy(mzt_ui *ui) {
     free(ui->files_dir_mem);
     for (size_t i = 0; i < ui->files_history_count; ++i) free(ui->files_history[i].marked);
     free(ui->files_history);
+    mzt_files_explorer_free(&ui->files_x);
     free(ui->history_view.destinations);
     free(ui->history_modal.destinations);
     free(ui->history_view.pending_sel);
@@ -3378,7 +3435,7 @@ bool mzt_ui_persist_workspace_runtime(mzt_ui *ui) {
     if (ui == NULL) return false;
     ui->layout.compact_menu = ui->menu_compact_menu;
     ui->layout.library_explorer_mode = ui->library_music_explorer;
-    ui->layout.files_system_mode = ui->files_freeroam;
+    ui->layout.files_system_mode = mzt_files_outside_library(ui);
     mzt_layout_sync_cols_from_table(&ui->layout);
     return mzt_workspace_save_runtime(&ui->paths, ui->layout_path, ui->base_layout_sha256,
                                       &ui->layout, NULL, 0U);
@@ -3495,6 +3552,7 @@ void mzt_ui_load_workspace_and_skin(mzt_ui *ui, const char *explicit_layout_path
         cat_copy(files_path, PATH_MAX, ss->files_current_path);
     }
     cat_copy(ui->files_current_path, sizeof(ui->files_current_path), files_path);
+    ui->files_outside = ui->files_freeroam;
 
     if (ss == NULL) return;
     if (update_view && !has_preset_override && ss->has_active_view) ui->view = ss->active_view;
@@ -3565,11 +3623,12 @@ void mzt_ui_update_session(mzt_ui *ui, const mzt_window_state *window, double no
     cat_copy(ss.selected_playlist_name, sizeof(ss.selected_playlist_name), ui->selected_playlist_name);
     ss.selected_is_snapshot = ui->selected_is_snapshot;
     cat_copy(ss.selected_snapshot_key, sizeof(ss.selected_snapshot_key), ui->selected_snapshot_key);
-    ss.files_freeroam = ui->files_freeroam;
+    const bool files_outside = mzt_files_outside_library(ui);
+    ss.files_freeroam = files_outside;
     ss.files_show_unsupported = ui->files_show_unsupported;
     cat_copy(ss.files_current_path, sizeof(ss.files_current_path), ui->files_current_path);
-    cat_copy(ss.files_lib_path, sizeof(ss.files_lib_path), ui->files_freeroam ? ui->files_lib_path : ui->files_current_path);
-    cat_copy(ss.files_freeroam_path, sizeof(ss.files_freeroam_path), ui->files_freeroam ? ui->files_current_path : ui->files_freeroam_path);
+    cat_copy(ss.files_lib_path, sizeof(ss.files_lib_path), files_outside ? ui->files_lib_path : ui->files_current_path);
+    cat_copy(ss.files_freeroam_path, sizeof(ss.files_freeroam_path), files_outside ? ui->files_current_path : ui->files_freeroam_path);
     cat_copy(ss.search_query, sizeof(ss.search_query), p6_text_input_text(&ui->search_input));
     ss.track_sort_col = ui->track_sort_col;
     ss.track_sort_desc = ui->track_sort_desc;
@@ -3882,7 +3941,7 @@ bool mzt_ui_save_layout_to_config(mzt_ui *ui, char *err, size_t err_cap) {
     if (ui == NULL) return false;
     ui->layout.compact_menu = ui->menu_compact_menu;
     ui->layout.library_explorer_mode = ui->library_music_explorer;
-    ui->layout.files_system_mode = ui->files_freeroam;
+    ui->layout.files_system_mode = mzt_files_outside_library(ui);
     mzt_layout_sync_cols_from_table(&ui->layout);
     char new_sha[65] = "";
     if (!mzt_workspace_save_to_config(&ui->paths, ui->layout_path, &ui->layout, new_sha, err, err_cap)) {
@@ -3931,7 +3990,8 @@ bool mzt_ui_reset_layout_to_base(mzt_ui *ui, char *err, size_t err_cap) {
     mzt_ui_set_layout(ui, &base, false);
     ui->menu_compact_menu = base.compact_menu;
     ui->library_music_explorer = base.library_explorer_mode;
-    if (ui->files_freeroam != base.files_system_mode) {
+    /* A layout says where Files starts; it never leaves the folder that is open. */
+    if (ui->files_freeroam != base.files_system_mode && ui->files_current_path[0] != '/') {
         char *old_path = ui->files_freeroam ? ui->files_freeroam_path : ui->files_lib_path;
         cat_copy(old_path, PATH_MAX, ui->files_current_path);
         ui->files_freeroam = base.files_system_mode;
@@ -4295,7 +4355,69 @@ void mzt_prefetch_update_hover(mzt_ui *ui, const mzt_ipc_state *st, float mx, fl
     ui->prefetch.queued_core_id[0] = '\0';
 }
 
-static bool prefetch_is_inflight_now(const mzt_ipc *ipc, mzt_prefetch_kind kind) {
+/* Files browses absolute folders. A path that is not one starts at the first
+ * library root, or at home when there is none. False while the roots are unknown. */
+static bool files_resolve_folder(mzt_ui *ui, const mzt_ipc_state *st) {
+    char *path = ui->files_current_path;
+    if (path[0] != '/') {
+        const char *start = NULL;
+        const char *home = st->files_home_dir[0] == '/' ? st->files_home_dir : NULL;
+        if (ui->files_freeroam && home != NULL) {
+            start = home;
+        } else if (st->files_root_count > 0U) {
+            start = st->files_roots[0];
+        } else if (st->files_roots_loaded || st->read_failures[MZT_READ_SCOPE_FILES_ROOTS].failed_request != 0ULL) {
+            start = home != NULL ? home : getenv("HOME");
+        } else {
+            return false;
+        }
+        cat_copy(path, sizeof(ui->files_current_path), start != NULL && start[0] == '/' ? start : "/");
+    }
+    mzt_files_path_clean(path);
+    ui->files_freeroam = true;
+    return true;
+}
+
+static void files_forget_rows(mzt_ui *ui) {
+    if (ui->view == MZT_VIEW_FILES) {
+        mzt_sel_clear(ui);
+        mzt_ctx_menu_close(ui);
+    }
+    mzt_files_hits_reset(ui);
+    ui->files_entry_count = 0;
+    ui->files_rendered_revision = 0U;
+    ui->files_loaded_dir[0] = '\0';
+    ui->live_files_roots_requested = false;
+    ui->live_files_list_requested = false;
+}
+
+/* A folder nobody has read yet, or one whose details may have changed. */
+static bool files_needs_prefetch(const mzt_ipc *ipc, const char *directory, bool show_unsupported) {
+    if (mzt_ipc_files_reading(ipc, directory, show_unsupported)) return false;
+    const mzt_files_listing *held = mzt_ipc_files_cached(ipc, directory, show_unsupported);
+    return held == NULL || held->checked_at_ms <= 0.0;
+}
+
+/* Reads the folders one step away, so opening them needs no wait. */
+static void files_prefetch_neighbours(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
+    const char *current = ui->files_current_path;
+    const bool show = ui->files_show_unsupported;
+    const char *slash = strrchr(current, '/');
+    if (slash != NULL && slash[1] != '\0') {
+        char parent[PATH_MAX];
+        size_t len = slash == current ? 1U : (size_t)(slash - current);
+        memcpy(parent, current, len);
+        parent[len] = '\0';
+        if (files_needs_prefetch(ipc, parent, show)) mzt_ipc_files_want(ipc, parent, show, false, now_ms);
+    }
+    int row = ui->focused_row >= 0 ? ui->focused_row : ui->selected_row;
+    if (row < 0 || row >= ui->files_entry_count || strcmp(ui->files_loaded_dir, current) != 0) return;
+    const mzt_file_entry *entry = &ui->files_entries[row];
+    if (entry->is_dir && entry->full_path[0] == '/' && files_needs_prefetch(ipc, entry->full_path, show))
+        mzt_ipc_files_want(ipc, entry->full_path, show, false, now_ms);
+}
+
+static bool prefetch_is_inflight_now(const mzt_ui *ui, const mzt_ipc *ipc, mzt_prefetch_kind kind) {
     if (ipc == NULL) return false;
     switch (kind) {
     case MZT_PREFETCH_NAV_PLAYLISTS:
@@ -4305,7 +4427,7 @@ static bool prefetch_is_inflight_now(const mzt_ipc *ipc, mzt_prefetch_kind kind)
     case MZT_PREFETCH_NAV_HISTORY:
         return mzt_ipc_history_prefetch_inflight(ipc);
     case MZT_PREFETCH_NAV_FILES:
-        return mzt_ipc_files_prefetch_inflight(ipc);
+        return mzt_ipc_files_reading(ipc, ui->files_current_path, ui->files_show_unsupported);
     case MZT_PREFETCH_NAV_EXTENSIONS:
         return mzt_ipc_ext_status_inflight(ipc);
     default:
@@ -4371,22 +4493,16 @@ static bool prefetch_dispatch_now(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state 
         return mzt_ipc_prefetch_history(ipc, 200, dests, dcnt, now_ms);
     }
     case MZT_PREFETCH_NAV_FILES: {
-        const char *req_dir = ui->files_current_path;
-        if (strncmp(req_dir, "Library", 7U) == 0) req_dir = "";
-        bool show = ui->files_freeroam && ui->files_show_unsupported;
         bool sent = false;
         if (!st->files_roots_loaded && !ui->live_files_roots_requested &&
             !mzt_ipc_files_roots_inflight(ipc)) {
             ui->live_files_roots_requested = mzt_ipc_fetch_files_roots(ipc);
             sent = ui->live_files_roots_requested;
         }
-        if (mzt_ipc_files_prefetch_current(ipc, ui->files_freeroam, req_dir, show, now_ms)) {
-            return sent;
-        }
-        if (mzt_ipc_files_prefetch_inflight(ipc)) return sent;
-        if (mzt_ipc_prefetch_files(ipc, ui->files_freeroam ? "system" : "library",
-                                   req_dir, 500, show, now_ms)) {
-            sent = true;
+        if (files_resolve_folder(ui, st) &&
+            !mzt_ipc_files_reading(ipc, ui->files_current_path, ui->files_show_unsupported)) {
+            mzt_ipc_files_want(ipc, ui->files_current_path, ui->files_show_unsupported, false, now_ms);
+            if (mzt_ipc_files_reading(ipc, ui->files_current_path, ui->files_show_unsupported)) sent = true;
         }
         return sent;
     }
@@ -4426,7 +4542,7 @@ static void prefetch_dispatch_or_queue(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_s
     if (ui == NULL || ipc == NULL || st == NULL || kind == MZT_PREFETCH_NONE) return;
     if (prefetch_target_is_active_view(ui, st, kind, id, core_id)) return;
     if (ui->prefetch.inflight_kind != MZT_PREFETCH_NONE &&
-        !prefetch_is_inflight_now(ipc, ui->prefetch.inflight_kind)) {
+        !prefetch_is_inflight_now(ui, ipc, ui->prefetch.inflight_kind)) {
         ui->prefetch.inflight_kind = MZT_PREFETCH_NONE;
         ui->prefetch.inflight_id = 0;
         ui->prefetch.inflight_core_id[0] = '\0';
@@ -4486,7 +4602,7 @@ static void prefetch_sync(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, dou
     }
 
     if (ui->prefetch.inflight_kind != MZT_PREFETCH_NONE &&
-        !prefetch_is_inflight_now(ipc, ui->prefetch.inflight_kind)) {
+        !prefetch_is_inflight_now(ui, ipc, ui->prefetch.inflight_kind)) {
         ui->prefetch.inflight_kind = MZT_PREFETCH_NONE;
         ui->prefetch.inflight_id = 0;
         ui->prefetch.inflight_core_id[0] = '\0';
@@ -4887,7 +5003,8 @@ bool mzt_ui_has_pending_async_work(mzt_ui *ui) {
 bool mzt_ui_has_focused_text_input(const mzt_ui *ui) {
     if (ui == NULL) return false;
     /* Cast is safe because mzt_active_text_input only inspects focused flags. */
-    return mzt_active_text_input((mzt_ui *)ui, NULL, NULL) != NULL;
+    return mzt_active_text_input((mzt_ui *)ui, NULL, NULL) != NULL ||
+           (mzt_files_text_active(ui) && !mzt_has_any_overlay(ui));
 }
 
 void mzt_ui_bench_set_scroll(mzt_ui *ui, double main_y, double facet_y, double album_y,
@@ -8889,6 +9006,7 @@ void mzt_ui_sync_history(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
 
 void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     if (ui == NULL || ipc == NULL) return;
+    ui->files_ipc = ipc;
     mzt_ui_sync_history(ui, ipc, now_ms);
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
     mzt_queue_page_sync(ui, ipc);
@@ -8942,6 +9060,12 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
             ui->prefetch_expire_deadline_ns = 0ULL;
         }
     }
+    if (st->store_generation[0] != '\0' && strcmp(ui->files_store_generation, st->store_generation) != 0) {
+        /* Folders and roots of another library, whichever connection it came over. */
+        if (ui->files_store_generation[0] != '\0') files_forget_rows(ui);
+        cat_copy(ui->files_store_generation, sizeof(ui->files_store_generation), st->store_generation);
+    }
+    if (st->files_roots_loaded && ui->files_current_path[0] == '/') ui->files_outside = mzt_files_outside_library(ui);
     if (st->ext_cached && ui->ext_visit_pending && ui->ext_history && ui->ext_history->count) {
         const mzt_ext_nav_entry *entry = &ui->ext_history->visits[ui->ext_history->cursor].entry;
         if (!entry->is_detail && !entry->is_search && !st->ext_in_detail && !st->ext_search_active_query[0] &&
@@ -9470,30 +9594,21 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
             ui->live_files_roots_requested = mzt_ipc_fetch_files_roots(ipc);
         else if (st->files_roots_loaded || mzt_ipc_files_roots_inflight(ipc))
             ui->live_files_roots_requested = true;
-        const char *req_dir = ui->files_current_path;
-        if (strncmp(req_dir, "Library", 7U) == 0) req_dir = "";
-        bool show = ui->files_freeroam && ui->files_show_unsupported;
-        bool changed = !ui->live_files_list_requested || ui->live_files_freeroam_sent != ui->files_freeroam ||
-                       st->files_show_unsupported != show || strcmp(ui->live_files_dir_sent, req_dir);
-        if (changed || entering_files) {
-            mzt_prefetch_adopt adopted = mzt_ipc_adopt_files_prefetch(ipc, ui->files_freeroam,
-                                                                      req_dir, show, now_ms);
-            if (adopted != MZT_PREFETCH_ADOPT_MISS) {
+        const bool show = ui->files_show_unsupported;
+        if (files_resolve_folder(ui, st)) {
+            const char *dir = ui->files_current_path;
+            const bool opened = entering_files || !ui->live_files_list_requested ||
+                                st->files_show_unsupported != show || strcmp(ui->live_files_dir_sent, dir);
+            if (mzt_ipc_files_show(ipc, dir, show)) {
+                const bool reading = mzt_ipc_files_reading(ipc, dir, show);
+                const mzt_files_listing *held = mzt_ipc_files_cached(ipc, dir, show);
+                if (opened || (!reading && (held == NULL || held->checked_at_ms <= 0.0 ||
+                                            (!held->complete && !held->failed))))
+                    mzt_ipc_files_want(ipc, dir, show, true, now_ms);
                 ui->live_files_list_requested = true;
-                ui->live_files_freeroam_sent = ui->files_freeroam;
-                cat_copy(ui->live_files_dir_sent, sizeof(ui->live_files_dir_sent), req_dir);
-                changed = false;
-            }
-        }
-        // Coalesce rapid navigation while a page is in flight. Only continue a current read.
-        if (st->files_read != MZT_READ_LOADING &&
-            (changed || (st->files_read == MZT_READ_READY && !st->files_loaded))) {
-            const char *dir = changed ? req_dir : st->files_directory;
-            if (mzt_ipc_fetch_files_page(ipc, ui->files_freeroam ? "system" : "library", dir,
-                                         changed ? 0 : st->files_offset, 500, show)) {
-                ui->live_files_list_requested = true;
-                ui->live_files_freeroam_sent = ui->files_freeroam;
-                cat_copy(ui->live_files_dir_sent, sizeof(ui->live_files_dir_sent), req_dir);
+                cat_copy(ui->live_files_dir_sent, sizeof(ui->live_files_dir_sent), dir);
+                if (st->files_read == MZT_READ_READY && !mzt_ipc_files_reading(ipc, dir, show))
+                    files_prefetch_neighbours(ui, ipc, now_ms);
             } else {
                 mzt_ui_set_notice(ui, "Could not request the directory listing");
             }
@@ -10241,6 +10356,7 @@ void mzt_ui_set_view(mzt_ui *ui, mzt_view view) {
     }
     mzt_kb_cancel_chord(&ui->kb);
     ui->row_drag_armed = ui->row_drag_active = false;
+    ui->files_x.path_editing = ui->files_x.filter_focused = false;
     if (ui->view == MZT_VIEW_QUEUE || view == MZT_VIEW_QUEUE) {
         ui->queue_frame_valid = ui->queue_focus_lost = false;
         mzt_queue_cancel_action(ui);
@@ -10341,7 +10457,7 @@ void mzt_sync_text_input_mode(mzt_ui *ui, SDL_Window *win) {
         need_text = true;
     } else {
         active_ti = mzt_active_text_input(ui, &active_style, &active_box);
-        if (active_ti != NULL) need_text = true;
+        need_text = active_ti != NULL || (mzt_files_text_active(ui) && !mzt_has_any_overlay(ui));
     }
     if (need_text) {
         SDL_StartTextInput(win);
@@ -11059,7 +11175,8 @@ void mzt_presolve_shell_metrics(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
     const float cur_small_px = mzt_style_info_for(ui, STYLE_SMALL).size;
 
     const mzt_presolve_cache *pc = &ui->presolve_cache;
-    if (!ui->psb_open && !tuner_visible && !files_hints &&
+    const bool files_note = mzt_files_has_note(ui);
+    if (!ui->psb_open && !tuner_visible && !files_hints && !files_note &&
         pc->valid &&
         pc->skin_rev == ui->skin_rev &&
         pc->menu_h == cur_menu_h &&
@@ -11304,6 +11421,12 @@ void mzt_presolve_shell_metrics(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
             rt.height = gishur_size_fixed(32.0f);
             mzt_push_node(ui->gctx, &rt);
         }
+        if (files_note) {
+            gishur_decl fn = gishur_decl_default(gishur_id_make(ID_FILES_NOTE), n_cp);
+            fn.width = gishur_size_grow(0.0f, 0.0f);
+            fn.height = gishur_size_fixed((float)MZT_FILES_NOTE_H);
+            mzt_push_node(ui->gctx, &fn);
+        }
         gishur_decl th = gishur_decl_default(gishur_id_make(ID_TABLE_HEADER), n_cp);
         th.width = gishur_size_grow(0.0f, 0.0f);
         th.height = gishur_size_fixed(22.0f);
@@ -11413,7 +11536,7 @@ void mzt_presolve_shell_metrics(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
         if (mzt_find_box(&tmp, ID_RS_QUEUE_LIST, &b)) {
             m->rs_queue_h = fmaxf(0.0f, b.height);
         }
-        ui->presolve_cache.valid = !ui->psb_open && !tuner_visible && !files_hints;
+        ui->presolve_cache.valid = !ui->psb_open && !tuner_visible && !files_hints && !files_note;
         ui->presolve_cache.skin_rev = ui->skin_rev;
         ui->presolve_cache.menu_h = cur_menu_h;
         ui->presolve_cache.nav_h = cur_nav_h;
@@ -11745,9 +11868,10 @@ size_t mzt_ui_node_label(uint64_t id, char *out, size_t cap) {
     case ID_SEARCH_BOX:      s = "search.input"; break;
     case ID_SEARCH_FUZZY_BTN: s = "search.fuzzy"; break;
     case ID_EXT_SEARCH_BOX:  s = "extensions.search"; break;
-    case ID_FILES_MODE_LIB:  s = "files.mode_library"; break;
-    case ID_FILES_MODE_SYS:  s = "files.mode_system"; break;
-    case ID_FILES_ROOT_BTN:  s = "files.root_selector"; break;
+    case ID_FILES_ROOT_BTN:  s = "files.toolbar"; break;
+    case ID_FILES_SIDE:      s = "files.folders"; break;
+    case ID_FILES_CANVAS:    s = "files.canvas"; break;
+    case ID_FILES_PREVIEW:   s = "files.preview"; break;
     case ID_PL_SB_VIEWPORT:  s = "playlists.sidebar_viewport"; break;
     case ID_PL_REMOTE_REVIEW: s = "playlists.remote_review"; break;
     case ID_PL_REMOTE_CREATE: s = "playlists.remote_create"; break;
@@ -11768,6 +11892,7 @@ size_t mzt_ui_node_label(uint64_t id, char *out, size_t cap) {
     case ID_QUEUE_RADIO_TUNER: s = "queue.radio_tuner"; break;
     case ID_RS_QUEUE_LOAD_MORE: s = "right.queue_load_more"; break;
     case ID_FILES_HINT_BAR:  s = "files.hint_bar"; break;
+    case ID_FILES_NOTE:      s = "files.note"; break;
     case ID_SH_ROOT:         s = "sheet.backdrop"; break;
     case ID_SH_CARD:         s = "sheet.card"; break;
     case ID_SH_HDR:          s = "sheet.header"; break;
@@ -12743,6 +12868,7 @@ void mzt_psb_step_match(mzt_ui *ui, const mzt_ipc_state *ipc, int delta) {
         }
         *mzt_table_scroll_ref(ui) = target_y;
         mzt_smooth_cancel(&ui->list_smooth);
+        if (ui->view == MZT_VIEW_FILES) ui->files_x.reveal_focus = true;
     }
 }
 

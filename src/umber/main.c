@@ -1506,6 +1506,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
     mzt_ui_set_demo_mode(ui, early_offline_only);
     mzt_ui_set_paths(ui, &paths);
     mzt_ui_attach_renderer(ui, rnd);
+    ui->files_ipc = ipc;
 
     mzt_studio_bridge *studio = mzt_studio_bridge_create(mzt_renderer_measure_core(rnd),
                                                          &paths, opts.pins_path, opts.smoke_pins);

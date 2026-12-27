@@ -1,4 +1,5 @@
 #include "ui_internal.h"
+#include "ui_files.h"
 #include "ui_access_actions.h"
 #include "p6/p6_shell.h"
 
@@ -147,6 +148,10 @@ typedef enum mzt_ctx_action {
     CTX_TRACK_GO_TO_ALBUM,
     CTX_Q_BROWSE,
     CTX_FILES_SHOW,
+    CTX_FILES_PIN,
+    CTX_FILES_PLAY_DIR,
+    CTX_FILES_NEXT_DIR,
+    CTX_FILES_QUEUE_DIR,
     CTX_HIST_SHOW_FILE,
     CTX_PB_RATING_PREF,
     CTX_PB_PROPERTIES,
@@ -1022,8 +1027,120 @@ static void table_ensure_row_visible(mzt_ui *ui, mzt_ipc *ipc, int row) {
     }
 }
 
+static bool files_live(const mzt_ipc_state *st) {
+    return st != NULL && st->conn == MZT_CONN_CONNECTED && st->protocol_version >= 2;
+}
+
+/* The service reads every absolute folder the same way, whether or not a
+ * library root contains it. The demo keeps its virtual library apart. */
+static bool files_target_freeroam(const mzt_ui *ui, const mzt_ipc_state *st, const char *path) {
+    return (files_live(st) && path != NULL && path[0] == '/') || ui->files_freeroam;
+}
+
+static void files_state_save(mzt_ui *ui) {
+    if (!ui->files_state_loaded) return;
+    const mzt_files_explorer *x = &ui->files_x;
+    const mzt_files_folders folders = {
+        .pinned = x->places.pinned, .pinned_count = x->places.pinned_count,
+        .recent = x->places.recent, .recent_count = x->places.recent_count,
+        .expanded = x->expanded, .expanded_count = x->expanded_count,
+    };
+    if (!mzt_files_folders_save(&ui->paths, &folders))
+        mzt_ui_set_notice(ui, "Could not save the explorer folders");
+}
+
+void mzt_files_state_load(mzt_ui *ui) {
+    if (ui->files_state_loaded) return;
+    ui->files_state_loaded = true;
+    mzt_files_folders folders = {0};
+    if (!mzt_files_folders_load(&ui->paths, &folders)) return;
+    mzt_files_explorer *x = &ui->files_x;
+    if (x->places.pinned == NULL) {
+        x->places.pinned = folders.pinned;
+        x->places.pinned_count = folders.pinned_count;
+        folders.pinned = NULL;
+        folders.pinned_count = 0;
+    }
+    if (x->places.recent == NULL) {
+        x->places.recent = folders.recent;
+        x->places.recent_count = folders.recent_count;
+        folders.recent = NULL;
+        folders.recent_count = 0;
+    }
+    for (int i = 0; i < folders.expanded_count; ++i) mzt_files_tree_set_expanded(ui, folders.expanded[i], true);
+    mzt_files_folders_free(&folders);
+}
+
+static int files_folder_index(char *const *list, int count, const char *path) {
+    for (int i = 0; i < count; ++i) {
+        if (strcmp(list[i], path) == 0) return i;
+    }
+    return -1;
+}
+
+/* Puts a path at the front of a list, moving it when it is already there. */
+static bool files_folder_front(char ***list, int *count, int max, const char *path) {
+    int at = files_folder_index(*list, *count, path);
+    if (at == 0) return false;
+    char *item = NULL;
+    if (at > 0) {
+        item = (*list)[at];
+    } else {
+        item = strdup(path);
+        if (item == NULL) return false;
+        if (*count >= max) {
+            at = *count - 1;
+            free((*list)[at]);
+        } else {
+            char **grown = realloc(*list, (size_t)(*count + 1) * sizeof(*grown));
+            if (grown == NULL) {
+                free(item);
+                return false;
+            }
+            *list = grown;
+            at = (*count)++;
+        }
+    }
+    memmove(&(*list)[1], &(*list)[0], (size_t)at * sizeof(**list));
+    (*list)[0] = item;
+    return true;
+}
+
+static void files_note_recent(mzt_ui *ui, const char *path) {
+    if (path[0] != '/') return;
+    mzt_files_state_load(ui);
+    mzt_files_places *places = &ui->files_x.places;
+    if (files_folder_front(&places->recent, &places->recent_count, MZT_FILES_RECENT_MAX, path)) files_state_save(ui);
+}
+
+static bool files_is_pinned(mzt_ui *ui, const char *path) {
+    mzt_files_state_load(ui);
+    return files_folder_index(ui->files_x.places.pinned, ui->files_x.places.pinned_count, path) >= 0;
+}
+
+static void files_set_pinned(mzt_ui *ui, const char *path, bool pinned) {
+    if (path == NULL || path[0] != '/' || files_is_pinned(ui, path) == pinned) return;
+    mzt_files_places *places = &ui->files_x.places;
+    if (pinned) {
+        if (places->pinned_count >= MZT_FILES_PINNED_MAX) {
+            mzt_ui_set_notice(ui, "Unpin a folder before pinning another");
+            return;
+        }
+        if (!files_folder_front(&places->pinned, &places->pinned_count, MZT_FILES_PINNED_MAX, path)) return;
+    } else {
+        int at = files_folder_index(places->pinned, places->pinned_count, path);
+        free(places->pinned[at]);
+        --places->pinned_count;
+        memmove(&places->pinned[at], &places->pinned[at + 1],
+                (size_t)(places->pinned_count - at) * sizeof(*places->pinned));
+    }
+    mzt_ui_set_notice(ui, pinned ? "Folder pinned" : "Folder unpinned");
+    files_state_save(ui);
+}
+
 static mzt_files_visit files_current_visit(const mzt_ui *ui) {
-    mzt_files_visit visit = {.scroll_y = ui->files_scroll_y, .freeroam = ui->files_freeroam};
+    mzt_files_visit visit = {.scroll_y = ui->files_scroll_y, .freeroam = ui->files_freeroam,
+                             .outside = mzt_files_outside_library(ui)};
     cat_copy(visit.directory, sizeof(visit.directory), ui->files_current_path);
     int row = ui->focused_row >= 0 ? ui->focused_row : ui->selected_row;
     if (ui->files_restore_pending) {
@@ -1039,9 +1156,16 @@ static mzt_files_visit files_current_visit(const mzt_ui *ui) {
 static void files_save_visit(mzt_ui *ui, mzt_files_visit *stored) {
     if (ui->files_restore_pending) return;
     mzt_files_visit visit = files_current_visit(ui);
-    if (ui->selected_row_count > 1) {
+    /* A selected row without marks is the focused row itself. */
+    visit.marks_known = ui->selected_row_count == 0 && ui->selected_row < 0;
+    if (ui->selected_row_count > 0) {
+        const int anchor = ui->selection_anchor_row;
+        if (anchor >= 0 && anchor < ui->files_entry_count) {
+            cat_copy(visit.anchor, sizeof(visit.anchor), ui->files_entries[anchor].full_path);
+        }
         visit.marked = calloc((size_t)ui->selected_row_count, sizeof(*visit.marked));
         if (visit.marked != NULL) {
+            visit.marks_known = true;
             for (int i = 0; i < ui->selected_row_count; ++i) {
                 int row = ui->selected_rows[i];
                 if (row < 0 || row >= ui->files_entry_count) continue;
@@ -1066,18 +1190,29 @@ static void files_apply_visit(mzt_ui *ui, const mzt_ipc_state *st, const mzt_fil
     free(ui->files_refresh.marked);
     ui->files_refresh = (mzt_files_visit){0};
     bool switched_mode = ui->files_freeroam != visit->freeroam;
+    const bool was_outside = mzt_files_outside_library(ui);
     if (switched_mode) {
         char *old_path = ui->files_freeroam ? ui->files_freeroam_path : ui->files_lib_path;
         cat_copy(old_path, PATH_MAX, ui->files_current_path);
+    } else if (files_live(st) && ui->files_current_path[0] == '/') {
+        char *left = was_outside ? ui->files_freeroam_path : ui->files_lib_path;
+        cat_copy(left, PATH_MAX, ui->files_current_path);
     }
     cat_copy(ui->files_current_path, sizeof(ui->files_current_path), visit->directory);
     cat_copy(ui->files_restore_selection, sizeof(ui->files_restore_selection), visit->selection);
     ui->files_freeroam = visit->freeroam;
-    if (switched_mode) mzt_ui_persist_workspace_runtime(ui);
+    ui->files_outside = visit->outside;
+    if (switched_mode || mzt_files_outside_library(ui) != was_outside) mzt_ui_persist_workspace_runtime(ui);
     ui->files_restore_pending = true;
     ui->files_restore_from_history = from_history;
+    ui->files_rendered_revision = 0U;
     ui->live_files_list_requested = false;
     ui->files_scroll_y = visit->scroll_y;
+    ui->files_x.filter[0] = '\0';
+    ui->files_x.scroll[MZT_FILES_SCROLL_TILES] = 0.0;
+    ui->files_x.reveal_tree = true;
+    ui->files_x.reveal_columns = true;
+    ui->files_x.reveal_focus = true;
     mzt_smooth_cancel(&ui->list_smooth);
     mzt_sel_clear(ui);
     if (st == NULL || st->conn != MZT_CONN_CONNECTED || st->protocol_version < 2) {
@@ -1088,24 +1223,26 @@ static void files_apply_visit(mzt_ui *ui, const mzt_ipc_state *st, const mzt_fil
     }
 }
 
-static void files_visit_target(mzt_ui *ui, const mzt_ipc_state *st, const char *directory,
-                               bool freeroam, const char *selection, bool browse) {
+static void files_visit_side(mzt_ui *ui, const mzt_ipc_state *st, const char *directory, bool freeroam,
+                             bool outside, const char *selection, bool browse) {
     ui->files_browse_pending = browse;
+    ui->files_browse_ms = mzt_now_ms();
     mzt_files_visit current = files_current_visit(ui);
-    mzt_files_visit next = {.freeroam = freeroam};
+    mzt_files_visit next = {.freeroam = freeroam, .outside = outside};
     cat_copy(next.directory, sizeof(next.directory), directory);
     cat_copy(next.selection, sizeof(next.selection), selection);
     if (current.freeroam == next.freeroam && strcmp(current.directory, next.directory) == 0) {
-        if (browse) {
+        /* The filter may hide the file to locate. The next frame reads the rows whole again. */
+        const bool whole = ui->files_x.filter[0] == '\0' && ui->files_filter_applied[0] == '\0';
+        if (browse) ui->files_x.filter[0] = '\0';
+        if (next.selection[0] != '\0') {
             free(ui->files_refresh.marked);
             ui->files_refresh = (mzt_files_visit){0};
-        }
-        if (next.selection[0] != '\0') {
             cat_copy(ui->files_restore_selection, sizeof(ui->files_restore_selection), next.selection);
             ui->files_restore_pending = true;
             ui->files_restore_from_history = false;
             if (browse) mzt_sel_clear(ui);
-            if (ui->files_entry_count && ui->files_loaded_freeroam == freeroam &&
+            if ((whole || !browse) && ui->files_entry_count && ui->files_loaded_freeroam == freeroam &&
                 !strcmp(ui->files_loaded_dir, next.directory))
                 mzt_files_restore_selection(ui);
         }
@@ -1129,6 +1266,14 @@ static void files_visit_target(mzt_ui *ui, const mzt_ipc_state *st, const char *
         mzt_files_dir_mem_save(ui, current.directory, current.selection);
     }
     files_apply_visit(ui, st, &next, false);
+    files_note_recent(ui, next.directory);
+}
+
+static void files_visit_target(mzt_ui *ui, const mzt_ipc_state *st, const char *directory,
+                               bool freeroam, const char *selection, bool browse) {
+    const bool outside = files_live(st) && st->files_roots_loaded && directory[0] == '/'
+        ? !mzt_files_in_library(st, directory) : mzt_files_outside_library(ui);
+    files_visit_side(ui, st, directory, freeroam, outside, selection, browse);
 }
 
 static void files_visit_directory(mzt_ui *ui, const mzt_ipc_state *st, const char *directory,
@@ -1136,13 +1281,35 @@ static void files_visit_directory(mzt_ui *ui, const mzt_ipc_state *st, const cha
     files_visit_target(ui, st, directory, freeroam, selection, false);
 }
 
-static void files_navigate_to(mzt_ui *ui, const mzt_ipc_state *st, const char *target_dir) {
-    files_visit_directory(ui, st, target_dir, ui->files_freeroam, mzt_files_dir_mem_lookup(ui, target_dir));
+static void files_navigate_to(mzt_ui *ui, const mzt_ipc_state *st, const char *target) {
+    char target_dir[PATH_MAX];
+    cat_copy(target_dir, sizeof(target_dir), target);
+    mzt_files_path_clean(target_dir);
+    files_visit_directory(ui, st, target_dir, files_target_freeroam(ui, st, target_dir),
+                          mzt_files_dir_mem_lookup(ui, target_dir));
 }
 
-static void files_switch_mode(mzt_ui *ui, const mzt_ipc_state *st, bool freeroam) {
-    const char *dir = freeroam ? ui->files_freeroam_path : ui->files_lib_path;
-    files_visit_directory(ui, st, dir, freeroam, mzt_files_dir_mem_lookup(ui, dir));
+/* Opens the last folder inside the library, or the last one outside it. */
+static void files_open_side(mzt_ui *ui, const mzt_ipc_state *st, bool library) {
+    char dir[PATH_MAX];
+    cat_copy(dir, sizeof(dir), library ? ui->files_lib_path : ui->files_freeroam_path);
+    bool freeroam = !library;
+    if (files_live(st)) {
+        /* Without the roots, the folder remembered for this side cannot be checked. */
+        if (dir[0] != '/' || (st->files_roots_loaded && mzt_files_in_library(st, dir) != library)) {
+            cat_copy(dir, sizeof(dir), !library ? st->files_home_dir : st->files_root_count > 0U ? st->files_roots[0] : "");
+        }
+        if (dir[0] != '/') {
+            mzt_ui_set_notice(ui, library ? "No library folder is set up" : "No other folder to open");
+            return;
+        }
+        freeroam = true;
+    }
+    files_visit_side(ui, st, dir, freeroam, !library, mzt_files_dir_mem_lookup(ui, dir), false);
+}
+
+static void files_toggle_side(mzt_ui *ui, const mzt_ipc_state *st) {
+    files_open_side(ui, st, files_live(st) ? mzt_files_outside_library(ui) : ui->files_freeroam);
 }
 
 static void files_navigate_history(mzt_ui *ui, const mzt_ipc_state *st, bool forward) {
@@ -1162,13 +1329,75 @@ static void files_navigate_up(mzt_ui *ui, const mzt_ipc_state *st) {
     cat_copy(parent, sizeof(parent), current);
     char *slash = strrchr(parent, '/');
     if (slash == NULL) parent[0] = '\0';
-    else if (slash == parent && ui->files_freeroam) parent[1] = '\0';
+    else if (slash == parent && (ui->files_freeroam || (st != NULL && st->files_root_count > 0U))) parent[1] = '\0';
     else *slash = '\0';
     if (st != NULL && st->conn == MZT_CONN_CONNECTED && st->files_loaded &&
-        strcmp(st->files_directory, current) == 0) {
+        strcmp(st->files_directory, current) == 0 && st->files_parent_directory[0] == '/') {
         cat_copy(parent, sizeof(parent), st->files_parent_directory);
     }
-    files_visit_directory(ui, st, parent, ui->files_freeroam, current);
+    files_visit_directory(ui, st, parent, files_target_freeroam(ui, st, parent), current);
+}
+
+static int files_row_of(const mzt_ui *ui, const char *path) {
+    if (path == NULL) return -1;
+    for (int i = 0; i < ui->files_entry_count; ++i) {
+        if (strcmp(ui->files_entries[i].full_path, path) == 0) return i;
+    }
+    return -1;
+}
+
+static bool files_shows_unsupported(const mzt_ui *ui) {
+    return ui->files_freeroam && ui->files_show_unsupported;
+}
+
+/* Plays or queues every audio file directly inside a folder, in the Files sort
+ * order. The rows on show may be filtered or a first page, so they serve only the demo. */
+static void files_folder_action(mzt_ui *ui, mzt_ipc *ipc, const char *path, mzt_files_hit_kind kind) {
+    if (ipc == NULL || path == NULL || path[0] == '\0') return;
+    const mzt_file_entry *entries = NULL;
+    size_t count = 0U;
+    if (!files_live(mzt_ipc_get_state(ipc))) {
+        if (strcmp(path, ui->files_current_path) != 0) {
+            mzt_ui_set_notice(ui, "Open the folder to play it");
+            return;
+        }
+        entries = ui->files_entries;
+        count = (size_t)ui->files_entry_count;
+    } else {
+        const mzt_files_listing *listing = mzt_ipc_files_cached(ipc, path, files_shows_unsupported(ui));
+        if (listing == NULL || !listing->complete) {
+            mzt_ipc_files_want(ipc, path, files_shows_unsupported(ui), true, mzt_now_ms());
+            mzt_ui_set_notice(ui, "Reading the folder. Try again in a moment.");
+            return;
+        }
+        entries = listing->entries;
+        count = listing->count;
+    }
+    int *order = mzt_files_sort_order(ui, entries, (int)count);
+    const char **paths = count > 0U ? (const char **)malloc(count * sizeof(*paths)) : NULL;
+    if (count > 0U && (order == NULL || paths == NULL)) {
+        free(order);
+        free((void *)paths);
+        mzt_ui_set_notice(ui, "Not enough memory to queue this folder");
+        return;
+    }
+    size_t n = 0U;
+    for (size_t i = 0U; i < count; ++i) {
+        const mzt_file_entry *entry = &entries[order[i]];
+        if (entry->is_audio && !entry->unavailable) paths[n++] = entry->full_path;
+    }
+    free(order);
+    if (n == 0U) {
+        mzt_ui_set_notice(ui, "No tracks directly inside this folder");
+    } else {
+        bool sent = kind == MZT_FILES_HIT_PLAY ? mzt_ipc_queue_search_paths(ipc, paths, n, true)
+                  : kind == MZT_FILES_HIT_PLAY_NEXT ? mzt_ipc_queue_play_next_paths(ipc, paths, n)
+                  : mzt_ipc_queue_append_paths(ipc, paths, n);
+        mzt_ui_set_notice(ui, !sent ? "Could not send the folder to the queue"
+                              : kind == MZT_FILES_HIT_PLAY ? "Playing the folder"
+                              : kind == MZT_FILES_HIT_PLAY_NEXT ? "Queued to play next" : "Added to queue");
+    }
+    free((void *)paths);
 }
 
 static void navigate_to_artist(mzt_ui *ui, const char *artist) {
@@ -1346,6 +1575,11 @@ static void open_add_to_playlist_for_paths_ex(mzt_ui *ui, mzt_ipc *ipc, const mz
                                               const char *const *paths, size_t n,
                                               const char *fallback_conn, SDL_Window *win) {
     if (ui == NULL || paths == NULL || n == 0U) return;
+    for (size_t i = 0U; i < n; ++i) {
+        if (paths[i] == NULL || strlen(paths[i]) < sizeof(((mzt_playlist_add_item *)0)->path)) continue;
+        mzt_ui_set_notice(ui, "A selected file's path is too long to add to a playlist");
+        return;
+    }
     mzt_playlist_add_item *items = (mzt_playlist_add_item *)calloc(n, sizeof(*items));
     if (items != NULL) {
         size_t out_n = 0U;
@@ -2674,7 +2908,7 @@ void mzt_ui_activate_tab(mzt_ui *ui, const mzt_ipc_state *st, SDL_Window *win, m
         ui->library_music_explorer = !ui->library_music_explorer;
         mzt_ui_persist_workspace_runtime(ui);
     } else if (target == MZT_VIEW_FILES && ui->view == MZT_VIEW_FILES) {
-        files_switch_mode(ui, st, !ui->files_freeroam);
+        files_toggle_side(ui, st);
     } else {
         mzt_ui_set_view(ui, target);
     }
@@ -3767,6 +4001,8 @@ static void cycle_shuffle(mzt_ui *ui, mzt_ipc *ipc, bool reset_off) {
 
 /* ==================== Wheel & All 10 Ctrl+Scroll Zoom Handlers ==================== */
 
+static bool files_pane_wheel(mzt_ui *ui, float mx, float my, double dx, double dy);
+
 static bool handle_wheel(mzt_ui *ui, float mx, float my, float wheel_y,
                          bool ctrl, bool is_precise, mzt_ipc *ipc, uint64_t overlay) {
     if (fabsf(wheel_y) < 1e-4f) return mzt_has_any_overlay(ui);
@@ -3951,6 +4187,7 @@ static bool handle_wheel(mzt_ui *ui, float mx, float my, float wheel_y,
         mzt_ui_persist_workspace_runtime(ui);
         return true;
     }
+    if (files_pane_wheel(ui, mx, my, 0.0, delta_px)) return true;
 
     gishur_box b = {0};
 
@@ -4753,8 +4990,9 @@ static void open_track_ctx_menu(mzt_ui *ui, float mx, float my,
                           CTX_TRACK_PROPERTIES, 0, NULL);
 }
 
-static void open_files_ctx_menu(mzt_ui *ui, float mx, float my,
-                                const mzt_visible_row_meta *rm, const mzt_ipc_state *st) {
+/* folder: whole path of a target that is no row of the open folder, or NULL. */
+static void open_files_ctx_menu(mzt_ui *ui, float mx, float my, const mzt_visible_row_meta *rm,
+                                const char *folder, const mzt_ipc_state *st) {
     mzt_ctx_menu_begin(ui, mx, my);
     if (rm != NULL) {
         ui->ctx_menu.target_row = rm->global_index;
@@ -4762,9 +5000,21 @@ static void open_files_ctx_menu(mzt_ui *ui, float mx, float my,
         cat_copy(ui->ctx_menu.target_path, sizeof(ui->ctx_menu.target_path), rm->path);
         cat_copy(ui->ctx_menu.target_conn_id, sizeof(ui->ctx_menu.target_conn_id), rm->ext_connection_id);
         int row = rm->global_index;
+        /* A visible row holds only the first part of a long path. */
         bool current = row >= 0 && row < ui->files_entry_count &&
-                       !strcmp(ui->files_entries[row].full_path, rm->path);
+                       !strncmp(ui->files_entries[row].full_path, rm->path, sizeof(rm->path) - 1U);
+        if (folder == NULL) folder = current ? ui->files_entries[row].full_path : rm->path;
+        cat_copy(ui->ctx_menu.files_path, sizeof(ui->ctx_menu.files_path), folder);
+        folder = ui->ctx_menu.files_path;
         bool audio = current && ui->files_entries[row].is_audio;
+        if (rm->is_dir && folder[0] == '/') {
+            mzt_ctx_menu_add_item(ui, "Play folder", NULL, CTX_FILES_PLAY_DIR, 0, NULL);
+            mzt_ctx_menu_add_item(ui, "Play folder next", NULL, CTX_FILES_NEXT_DIR, 0, NULL);
+            mzt_ctx_menu_add_item(ui, "Add folder to queue", NULL, CTX_FILES_QUEUE_DIR, 0, NULL);
+            mzt_ctx_menu_add_item(ui, files_is_pinned(ui, folder) ? "Unpin folder" : "Pin folder", NULL,
+                                  CTX_FILES_PIN, 0, NULL);
+            mzt_ctx_menu_add_sep(ui);
+        }
 
         /* 1. Primary playback & queue */
         if (current && (rm->is_dir || audio))
@@ -4801,6 +5051,11 @@ static void open_files_ctx_menu(mzt_ui *ui, float mx, float my,
             mzt_ctx_menu_add_item(ui, "Properties...", NULL, CTX_TRACK_PROPERTIES, 0, NULL);
         }
         mzt_ctx_menu_add_sep(ui);
+    } else if (ui->files_current_path[0] == '/') {
+        cat_copy(ui->ctx_menu.files_path, sizeof(ui->ctx_menu.files_path), ui->files_current_path);
+        mzt_ctx_menu_add_item(ui, files_is_pinned(ui, ui->files_current_path) ? "Unpin folder" : "Pin folder", NULL,
+                              CTX_FILES_PIN, 0, NULL);
+        mzt_ctx_menu_add_sep(ui);
     }
     mzt_ctx_menu_add_header(ui, "Sort by");
     const char *sf = ui->layout.files_sort_field[0] ? ui->layout.files_sort_field : "name";
@@ -4818,6 +5073,15 @@ static void open_files_ctx_menu(mzt_ui *ui, float mx, float my,
     mzt_ctx_menu_add_sep(ui);
     mzt_ctx_menu_add_item(ui, "Set as start directory", NULL, CTX_FILES_SET_START_DIR, 0, NULL);
     mzt_ctx_menu_add_item(ui, "Import directory into library", "i", CTX_FILES_SCAN_DIR, rm != NULL && rm->is_dir ? 1 : 0, NULL);
+}
+
+static void open_files_row_menu(mzt_ui *ui, float mx, float my, int row, const mzt_ipc_state *st) {
+    const mzt_file_entry *entry = &ui->files_entries[row];
+    if (!mzt_sel_contains(ui, row)) mzt_sel_set_single(ui, row);
+    mzt_visible_row_meta rm = {.global_index = row, .catalog_index = -1, .is_dir = entry->is_dir};
+    cat_copy(rm.path, sizeof(rm.path), entry->full_path);
+    cat_copy(rm.title, sizeof(rm.title), entry->name);
+    open_files_ctx_menu(ui, mx, my, &rm, entry->full_path, st);
 }
 
 static void open_history_ctx_menu(mzt_ui *ui, float mx, float my, int row, const mzt_ipc_state *st) {
@@ -5877,6 +6141,34 @@ bool mzt_ui_open_context_menu_at(mzt_ui *ui, float mx, float my, const mzt_ipc_s
         return true;
     }
 
+    if (ui->view == MZT_VIEW_FILES) {
+        const mzt_files_hit *hit = mzt_files_hit_at(ui, mx, my);
+        bool row_hit = hit != NULL && (hit->kind == MZT_FILES_HIT_TILE || hit->kind == MZT_FILES_HIT_COLUMN_ROW);
+        bool folder_hit = hit != NULL && hit->path != NULL &&
+            (hit->kind == MZT_FILES_HIT_PLACE || hit->kind == MZT_FILES_HIT_TREE_OPEN ||
+             hit->kind == MZT_FILES_HIT_CRUMB || hit->kind == MZT_FILES_HIT_UNPIN ||
+             hit->kind == MZT_FILES_HIT_TREE_TOGGLE);
+        if (row_hit || folder_hit) {
+            int row = !row_hit || ui->files_restore_pending ? -1
+                    : hit->kind == MZT_FILES_HIT_TILE ? hit->index : files_row_of(ui, hit->path);
+            if (row >= 0 && row < ui->files_entry_count) {
+                open_files_row_menu(ui, mx, my, row, st);
+            } else if (hit->path != NULL && (folder_hit || hit->is_dir)) {
+                mzt_visible_row_meta rm = {.global_index = -1, .catalog_index = -1, .is_dir = true};
+                cat_copy(rm.path, sizeof(rm.path), hit->path);
+                cat_copy(rm.title, sizeof(rm.title), hit->path);
+                open_files_ctx_menu(ui, mx, my, &rm, hit->path, st);
+            } else if (hit->path != NULL && hit->dir != NULL) {
+                files_visit_directory(ui, st, hit->dir, files_target_freeroam(ui, st, hit->dir), hit->path);
+            }
+            return true;
+        }
+        if (rhit == ID_FILES_CANVAS || rhit == ID_FILES_SIDE || rhit == ID_FILES_PREVIEW) {
+            open_files_ctx_menu(ui, mx, my, NULL, NULL, st);
+            return true;
+        }
+    }
+
     /* 9. Main rows (Queue vs Files vs Track views; preserve multi-select if right-clicked row is selected) */
     if (ui->vis_row_count > 0 && rhit >= ID_ROW_BASE && rhit < ID_ROW_BASE + (uint64_t)ui->vis_row_count * UINT64_C(16)) {
         if (ui->view == MZT_VIEW_PLAYLISTS) {
@@ -5903,7 +6195,7 @@ bool mzt_ui_open_context_menu_at(mzt_ui *ui, float mx, float my, const mzt_ipc_s
         if (ui->view == MZT_VIEW_QUEUE) {
             open_queue_ctx_menu(ui, mx, my, rm, st, false);
         } else if (ui->view == MZT_VIEW_FILES) {
-            open_files_ctx_menu(ui, mx, my, rm, st);
+            open_files_ctx_menu(ui, mx, my, rm, NULL, st);
         } else {
             open_track_ctx_menu(ui, mx, my, rm, st);
         }
@@ -5915,7 +6207,7 @@ bool mzt_ui_open_context_menu_at(mzt_ui *ui, float mx, float my, const mzt_ipc_s
             return true;
         }
         if (ui->view == MZT_VIEW_FILES) {
-            open_files_ctx_menu(ui, mx, my, NULL, st);
+            open_files_ctx_menu(ui, mx, my, NULL, NULL, st);
             return true;
         }
         if (ui->view == MZT_VIEW_SEARCH) {
@@ -5999,8 +6291,8 @@ static bool exec_ctx_item(mzt_ui *ui, const mzt_ctx_item *item_ptr, mzt_ipc *ipc
     const mzt_ctx_item it = *item_ptr;
     if (it.is_sep || it.is_header || it.disabled) return false;
 
-    char t_path[512], t_conn[128], t_title[192], t_occ[128], t_artist[192], t_album[192];
-    cat_copy(t_path, sizeof(t_path), ui->ctx_menu.target_path);
+    char t_path[PATH_MAX], t_conn[128], t_title[192], t_occ[128], t_artist[192], t_album[192];
+    cat_copy(t_path, sizeof(t_path), ui->ctx_menu.files_path[0] ? ui->ctx_menu.files_path : ui->ctx_menu.target_path);
     cat_copy(t_conn, sizeof(t_conn), ui->ctx_menu.target_conn_id);
     cat_copy(t_title, sizeof(t_title), ui->ctx_menu.target_title);
     cat_copy(t_occ, sizeof(t_occ), ui->ctx_menu.target_occ);
@@ -6651,12 +6943,28 @@ static bool exec_ctx_item(mzt_ui *ui, const mzt_ctx_item *item_ptr, mzt_ipc *ipc
         }
         return true;
     case CTX_FILES_SET_START_DIR:
+        if (strlen(ui->files_current_path) >= sizeof(ui->layout.files_start_dir)) {
+            mzt_ui_set_notice(ui, "This folder's path is too long for a start directory");
+            return true;
+        }
         cat_copy(ui->layout.files_start_dir, sizeof(ui->layout.files_start_dir), ui->files_current_path);
         mzt_ui_persist_workspace_runtime(ui);
         mzt_ui_set_notice(ui, "Set current directory as start directory");
         return true;
+    case CTX_FILES_PIN:
+        files_set_pinned(ui, t_path, !files_is_pinned(ui, t_path));
+        return true;
+    case CTX_FILES_PLAY_DIR:
+        files_folder_action(ui, ipc, t_path, MZT_FILES_HIT_PLAY);
+        return true;
+    case CTX_FILES_NEXT_DIR:
+        files_folder_action(ui, ipc, t_path, MZT_FILES_HIT_PLAY_NEXT);
+        return true;
+    case CTX_FILES_QUEUE_DIR:
+        files_folder_action(ui, ipc, t_path, MZT_FILES_HIT_QUEUE);
+        return true;
     case CTX_FILES_SCAN_DIR:
-        import_files_directory(ui, ipc, it.arg_int != 0 && ui->ctx_menu.target_path[0] ? ui->ctx_menu.target_path : ui->files_current_path);
+        import_files_directory(ui, ipc, it.arg_int != 0 && t_path[0] ? t_path : ui->files_current_path);
         return true;
 
     case CTX_RS_INFO_COPY: {
@@ -7516,6 +7824,7 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
         if (ui->files_freeroam) {
             mzt_files_preserve_selection(ui);
             ui->files_entry_count = 0;
+            ui->files_rendered_revision = 0U;
             ui->files_loaded_dir[0] = '\0';
             ui->live_files_list_requested = false;
         }
@@ -7543,7 +7852,7 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
         ui->menu_compact_menu = false;
         ui->library_music_explorer = false;
         ui->files_show_unsupported = false;
-        files_switch_mode(ui, st, false);
+        files_open_side(ui, st, true);
         mzt_ui_persist_workspace_runtime(ui);
         mzt_ui_set_notice(ui, "Reset all view preferences");
         break;
@@ -9712,6 +10021,24 @@ static uint64_t keyboard_context_node(const mzt_ui *ui) {
 static bool open_keyboard_context(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
     uint64_t id = keyboard_context_node(ui);
     gishur_box box;
+    if (id == 0 && ui->view == MZT_VIEW_FILES && !ui->files_restore_pending &&
+        ui->focused_row >= 0 && ui->focused_row < ui->files_entry_count) {
+        const char *path = ui->files_entries[ui->focused_row].full_path;
+        for (int i = 0; i < ui->files_x.hit_count; ++i) {
+            const mzt_files_hit *hit = &ui->files_x.hits[i];
+            if ((hit->kind != MZT_FILES_HIT_TILE && hit->kind != MZT_FILES_HIT_COLUMN_ROW) ||
+                hit->path == NULL || strcmp(hit->path, path) != 0) continue;
+            const float x = hit->x + hit->w * 0.5f, y = hit->y + hit->h * 0.5f;
+            if (mzt_files_hit_at(ui, x, y) == hit) return open_context(ui, x, y, ipc, win);
+        }
+        /* The focused row is scrolled out of view. */
+        const bool places = ui->layout.files_layout == MZT_FILES_LAYOUT_PLACES;
+        if (mzt_ui_find_node_box(ui, places ? ID_LIST_VIEWPORT : ID_FILES_CANVAS, &box)) {
+            open_files_row_menu(ui, box.x + box.width * 0.5f, box.y + box.height * 0.5f, ui->focused_row,
+                                mzt_ipc_get_state(ipc));
+            return true;
+        }
+    }
     if (id == 0 && ui->view == MZT_VIEW_EXTENSIONS) {
         int row = mzt_ext_sel_focus(ui);
         for (int i = 0; i < ui->ext_hit_count; ++i) {
@@ -10905,12 +11232,473 @@ static bool dispatch_scope_queue(mzt_ui *ui, const char *act, mzt_ipc *ipc,
     return false;
 }
 
+static void files_text_stop(mzt_ui *ui, SDL_Window *win) {
+    if (!ui->files_x.path_editing && !ui->files_x.filter_focused) return;
+    ui->files_x.path_editing = false;
+    ui->files_x.filter_focused = false;
+    mzt_sync_text_input_mode(ui, win);
+}
+
+static void files_text_start(mzt_ui *ui, SDL_Window *win, bool path) {
+    mzt_files_explorer *x = &ui->files_x;
+    const bool editing = x->path_editing;
+    if (ui->psb_open) mzt_psb_close(ui, win);
+    mzt_blur_all_text_inputs(ui);
+    if (path && !editing) {
+        cat_copy(x->path_edit, sizeof(x->path_edit), ui->files_current_path);
+        x->path_caret = (int)strlen(x->path_edit);
+    }
+    x->path_editing = path;
+    x->filter_focused = !path;
+    ui->player_focus = 0;
+    mzt_sync_text_input_mode(ui, win);
+}
+
+bool mzt_files_focus_text(mzt_ui *ui, SDL_Window *win, bool path, bool set_focus) {
+    if (ui->view != MZT_VIEW_FILES || mzt_has_any_overlay(ui)) return false;
+    if (set_focus) files_text_start(ui, win, path);
+    return path ? ui->files_x.path_editing : ui->files_x.filter_focused;
+}
+
+static void files_filter_changed(mzt_ui *ui) {
+    ui->files_scroll_y = 0.0;
+    ui->files_x.scroll[MZT_FILES_SCROLL_TILES] = 0.0;
+    mzt_smooth_cancel(&ui->list_smooth);
+}
+
+static void files_text_insert(mzt_ui *ui, const char *text) {
+    mzt_files_explorer *x = &ui->files_x;
+    size_t add = strcspn(text, "\r\n");
+    if (add == 0U) return;
+    if (x->path_editing) {
+        size_t len = strlen(x->path_edit);
+        size_t caret = (size_t)clamp_int(x->path_caret, 0, (int)len);
+        if (len + add >= sizeof(x->path_edit)) return;
+        memmove(x->path_edit + caret + add, x->path_edit + caret, len - caret + 1U);
+        memcpy(x->path_edit + caret, text, add);
+        x->path_caret = (int)(caret + add);
+        return;
+    }
+    size_t len = strlen(x->filter);
+    if (len + add >= sizeof(x->filter)) return;
+    memcpy(x->filter + len, text, add);
+    x->filter[len + add] = '\0';
+    files_filter_changed(ui);
+}
+
+/* Byte offset of the character before or after an offset in UTF-8 text. */
+static int files_text_step(const char *text, int at, int direction) {
+    int len = (int)strlen(text);
+    at = clamp_int(at, 0, len);
+    if (direction < 0) {
+        if (at > 0) --at;
+        while (at > 0 && ((unsigned char)text[at] & 0xc0U) == 0x80U) --at;
+    } else {
+        if (at < len) ++at;
+        while (at < len && ((unsigned char)text[at] & 0xc0U) == 0x80U) ++at;
+    }
+    return at;
+}
+
+/* A typed path with a leading ~ replaced and, when absolute, cleaned up. */
+static bool files_path_expand(const mzt_ipc_state *st, const char *typed, char out[PATH_MAX]) {
+    const char *home = st != NULL && st->files_home_dir[0] != '\0' ? st->files_home_dir : getenv("HOME");
+    const bool tilde = typed[0] == '~' && (typed[1] == '/' || typed[1] == '\0') && home != NULL;
+    int n = snprintf(out, PATH_MAX, "%s%s", tilde ? home : "", tilde ? typed + 1 : typed);
+    if (n < 0 || n >= PATH_MAX) return false;
+    mzt_files_path_clean(out);
+    return true;
+}
+
+static void files_path_complete(mzt_ui *ui, mzt_ipc *ipc) {
+    mzt_files_explorer *x = &ui->files_x;
+    const char *slash = strrchr(x->path_edit, '/');
+    if (slash == NULL || ipc == NULL) return;
+    char typed_dir[PATH_MAX], parent[PATH_MAX];
+    cat_copy(typed_dir, sizeof(typed_dir), x->path_edit);
+    size_t cut = (size_t)(slash - x->path_edit);
+    typed_dir[cut > 0U ? cut : 1U] = '\0';
+    if (!files_path_expand(mzt_ipc_get_state(ipc), typed_dir, parent)) return;
+    char prefix[256];
+    cat_copy(prefix, sizeof(prefix), slash + 1);
+    size_t typed = strlen(prefix);
+    const mzt_files_listing *listing = mzt_ipc_files_cached(ipc, parent, files_shows_unsupported(ui));
+    if (listing == NULL) {
+        mzt_ipc_files_want(ipc, parent, files_shows_unsupported(ui), true, mzt_now_ms());
+        return;
+    }
+    const char *first = NULL;
+    size_t common = 0U;
+    int matches = 0;
+    for (size_t i = 0U; i < listing->count; ++i) {
+        const mzt_file_entry *entry = &listing->entries[i];
+        if (!entry->is_dir || strncmp(entry->name, prefix, typed) != 0) continue;
+        if (matches++ == 0) {
+            first = entry->name;
+            common = strlen(first);
+            continue;
+        }
+        size_t same = 0U;
+        while (same < common && first[same] == entry->name[same]) ++same;
+        common = same;
+    }
+    if (first == NULL) return;
+    while (common > typed && ((unsigned char)first[common] & 0xc0U) == 0x80U) --common;
+    size_t head = cut + 1U;
+    if (common < typed || head + common + 2U > sizeof(x->path_edit)) return;
+    memcpy(x->path_edit + head, first, common);
+    size_t end = head + common;
+    if (matches == 1) x->path_edit[end++] = '/';
+    x->path_edit[end] = '\0';
+    x->path_caret = (int)end;
+}
+
+static void files_path_commit(mzt_ui *ui, const mzt_ipc_state *st, SDL_Window *win) {
+    char path[PATH_MAX];
+    if (!files_path_expand(st, ui->files_x.path_edit, path)) return;
+    if (path[0] != '/') {
+        for (size_t len = strlen(path); len > 1U && path[len - 1U] == '/'; --len) path[len - 1U] = '\0';
+    }
+    if (path[0] != '/' && strncmp(path, "Library", 7U) != 0) {
+        mzt_ui_set_notice(ui, "Enter a full folder path");
+        return;
+    }
+    files_text_stop(ui, win);
+    files_navigate_to(ui, st, path);
+}
+
+/* Returns false for keys that keep their meaning while text is being typed. */
+static bool files_text_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc *ipc,
+                           const mzt_ipc_state *st, SDL_Window *win) {
+    mzt_files_explorer *x = &ui->files_x;
+    const bool ctrl = (mod & SDL_KMOD_CTRL) != 0;
+    if ((mod & (SDL_KMOD_ALT | SDL_KMOD_GUI)) != 0 || (key >= SDLK_F1 && key <= SDLK_F12)) return false;
+    if (ctrl) {
+        if (key == SDLK_V) {
+            char *text = SDL_GetClipboardText();
+            if (text != NULL) files_text_insert(ui, text);
+            SDL_free(text);
+            return true;
+        }
+        if (key == SDLK_BACKSPACE || key == SDLK_U) {
+            if (x->path_editing) {
+                x->path_edit[0] = '\0';
+                x->path_caret = 0;
+            } else {
+                x->filter[0] = '\0';
+                files_filter_changed(ui);
+            }
+            return true;
+        }
+        return false;
+    }
+    if (key == SDLK_ESCAPE) {
+        if (x->filter_focused && x->filter[0] != '\0') {
+            x->filter[0] = '\0';
+            files_filter_changed(ui);
+        }
+        files_text_stop(ui, win);
+        return true;
+    }
+    if (x->path_editing) {
+        if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
+            files_path_commit(ui, st, win);
+        } else if (key == SDLK_TAB) {
+            files_path_complete(ui, ipc);
+        } else if (key == SDLK_LEFT || key == SDLK_RIGHT) {
+            x->path_caret = files_text_step(x->path_edit, x->path_caret, key == SDLK_LEFT ? -1 : 1);
+        } else if (key == SDLK_HOME) {
+            x->path_caret = 0;
+        } else if (key == SDLK_END) {
+            x->path_caret = (int)strlen(x->path_edit);
+        } else if (key == SDLK_BACKSPACE || key == SDLK_DELETE) {
+            int other = files_text_step(x->path_edit, x->path_caret, key == SDLK_BACKSPACE ? -1 : 1);
+            int from = other < x->path_caret ? other : x->path_caret;
+            int to = other < x->path_caret ? x->path_caret : other;
+            memmove(x->path_edit + from, x->path_edit + to, strlen(x->path_edit + to) + 1U);
+            x->path_caret = from;
+        }
+        return true;
+    }
+    if (key == SDLK_BACKSPACE) {
+        x->filter[files_text_step(x->filter, (int)strlen(x->filter), -1)] = '\0';
+        files_filter_changed(ui);
+    } else if (key == SDLK_RETURN || key == SDLK_KP_ENTER || key == SDLK_DOWN || key == SDLK_TAB) {
+        files_text_stop(ui, win);
+        if (ui->selected_row < 0 && ui->files_entry_count > 0) mzt_sel_set_single(ui, 0);
+    }
+    return true;
+}
+
+static void files_set_layout(mzt_ui *ui, int layout) {
+    if (layout < 0 || layout >= MZT_FILES_LAYOUT_COUNT || ui->layout.files_layout == layout) return;
+    ui->layout.files_layout = layout;
+    ui->files_x.reveal_tree = true;
+    ui->files_x.reveal_columns = true;
+    ui->files_x.reveal_focus = true;
+    ui->files_drag_scroll = 0;
+    if (!mzt_ui_persist_workspace_runtime(ui)) mzt_ui_set_notice(ui, "Could not save the Files layout");
+}
+
+static void files_scroll_to(mzt_ui *ui, int id, double value) {
+    if (id < 0 || id >= MZT_FILES_SCROLL_COUNT) return;
+    /* The user's own scrolling ends any that still waits for a listing. */
+    ui->files_x.reveal_focus = false;
+    if (id == MZT_FILES_SCROLL_COLUMNS || id >= MZT_FILES_SCROLL_COLUMN_0) ui->files_x.reveal_columns = false;
+    if (id == MZT_FILES_SCROLL_SIDE) ui->files_x.reveal_tree = false;
+    ui->files_x.scroll[id] = fmax(0.0, fmin(value, fmax(0.0, ui->files_x.scroll_max[id])));
+}
+
+static void files_scrollbar_drag(mzt_ui *ui, float mx, float my) {
+    int id = ui->files_drag_scroll - 1;
+    for (int i = 0; i < ui->files_x.hit_count; ++i) {
+        const mzt_files_hit *hit = &ui->files_x.hits[i];
+        if (hit->index != id || hit->kind != MZT_FILES_HIT_SCROLLBAR) continue;
+        const gishur_box track = {.x = hit->x, .y = hit->y, .width = hit->w, .height = hit->h};
+        const double max = ui->files_x.scroll_max[id];
+        float first = 0.0f, last = 0.0f, length = 0.0f;
+        if (!mzt_files_scroll_geometry(ui, id, &track, 0.0, &first, &length) ||
+            !mzt_files_scroll_geometry(ui, id, &track, max, &last, &length) || last <= first) return;
+        const float at = (id == MZT_FILES_SCROLL_COLUMNS ? mx : my) - ui->files_drag_grab;
+        files_scroll_to(ui, id, (double)((at - first) / (last - first)) * max);
+        return;
+    }
+}
+
+/* The thumb stays under the pointer; a press beside it centres it there first. */
+static void files_scrollbar_press(mzt_ui *ui, const mzt_files_hit *hit, float mx, float my) {
+    const gishur_box track = {.x = hit->x, .y = hit->y, .width = hit->w, .height = hit->h};
+    float start = 0.0f, length = 0.0f;
+    if (!mzt_files_scroll_geometry(ui, hit->index, &track, ui->files_x.scroll[hit->index], &start, &length)) return;
+    const float at = (hit->index == MZT_FILES_SCROLL_COLUMNS ? mx : my) - start;
+    ui->files_drag_scroll = hit->index + 1;
+    ui->files_drag_grab = at >= 0.0f && at < length ? at : length * 0.5f;
+    files_scrollbar_drag(ui, mx, my);
+}
+
+/* Scrolls the explorer pane under the pointer. The details list keeps the
+ * table's own scrolling, so it reports false there. */
+static bool files_pane_wheel(mzt_ui *ui, float mx, float my, double dx, double dy) {
+    if (ui->view != MZT_VIEW_FILES || !ui->has_gframe) return false;
+    gishur_box side = {0}, canvas = {0}, preview = {0};
+    bool in_side = mzt_find_box(&ui->last_gframe, ID_FILES_SIDE, &side) && mzt_point_in_box(mx, my, &side);
+    bool in_canvas = mzt_find_box(&ui->last_gframe, ID_FILES_CANVAS, &canvas) && mzt_point_in_box(mx, my, &canvas);
+    bool in_preview = mzt_find_box(&ui->last_gframe, ID_FILES_PREVIEW, &preview) && mzt_point_in_box(mx, my, &preview);
+    if (!in_side && !in_canvas) return in_preview;
+    const bool columns = in_canvas && ui->layout.files_layout == MZT_FILES_LAYOUT_COLUMNS;
+    if (columns && dx != 0.0)
+        files_scroll_to(ui, MZT_FILES_SCROLL_COLUMNS, ui->files_x.scroll[MZT_FILES_SCROLL_COLUMNS] + dx);
+    if (dy == 0.0) return true;
+    int id = in_side ? MZT_FILES_SCROLL_SIDE : columns ? -1 : MZT_FILES_SCROLL_TILES;
+    for (int i = ui->files_x.hit_count - 1; columns && i >= 0; --i) {
+        const mzt_files_hit *hit = &ui->files_x.hits[i];
+        if (hit->kind == MZT_FILES_HIT_SCROLL && hit->index >= MZT_FILES_SCROLL_COLUMN_0 &&
+            mx >= hit->x && mx < hit->x + hit->w && my >= hit->y && my < hit->y + hit->h) {
+            id = hit->index;
+            break;
+        }
+    }
+    if (id >= 0) files_scroll_to(ui, id, ui->files_x.scroll[id] + dy);
+    return true;
+}
+
+/* The covers layout draws folders before files whichever way they are sorted.
+ * A place counts entries in drawing order. */
+static int files_place_of_row(const mzt_files_spans *s, int row) {
+    return row >= s->dir_from && row < s->dir_from + s->dir_count ? row - s->dir_from
+                                                                 : s->dir_count + row - s->file_from;
+}
+
+static int files_row_at_place(const mzt_files_spans *s, int place) {
+    return place < s->dir_count ? s->dir_from + place : s->file_from + place - s->dir_count;
+}
+
+static int files_covers_per_row(const mzt_ui *ui) {
+    gishur_box canvas = {0};
+    if (!ui->has_gframe || !mzt_find_box(&ui->last_gframe, ID_FILES_CANVAS, &canvas)) return 1;
+    int n = mzt_files_tiles_per_row(ui, canvas.width);
+    return n > 0 ? n : 1;
+}
+
+/* Moves through the folder tiles by row or column and through the files below
+ * them one at a time. */
+static void files_tile_step(mzt_ui *ui, int across, int down) {
+    int total = ui->files_restore_pending ? 0 : ui->files_entry_count;
+    if (total <= 0) return;
+    const mzt_files_spans spans = mzt_files_entry_spans(ui);
+    int cur = ui->focused_row >= 0 ? ui->focused_row : ui->selected_row;
+    int next = 0;
+    if (cur >= 0 && cur < total) {
+        cur = files_place_of_row(&spans, cur);
+        const int dirs = spans.dir_count;
+        const int per = files_covers_per_row(ui);
+        next = cur + across;
+        if (down != 0 && cur < dirs) {
+            next = cur + down * per;
+            if (next < 0) next = cur;
+            else if (next >= dirs) next = cur / per < (dirs - 1) / per ? dirs - 1 : dirs;
+        } else if (down != 0) {
+            next = cur + down;
+        } else if (cur >= dirs) {
+            return;
+        }
+        next = clamp_int(next, 0, total - 1);
+    }
+    mzt_sel_set_single(ui, files_row_at_place(&spans, next));
+    ui->files_x.reveal_focus = true;
+}
+
+/* First, last, or one screen further in the covers layout. */
+static void files_tile_jump(mzt_ui *ui, const char *act) {
+    int total = ui->files_restore_pending ? 0 : ui->files_entry_count;
+    if (total <= 0) return;
+    const mzt_files_spans spans = mzt_files_entry_spans(ui);
+    if (strcmp(act, "page_down") == 0 || strcmp(act, "page_up") == 0) {
+        gishur_box canvas = {0};
+        if (!ui->has_gframe || !mzt_find_box(&ui->last_gframe, ID_FILES_CANVAS, &canvas)) return;
+        const int down = strcmp(act, "page_down") == 0 ? 1 : -1;
+        const int row = ui->focused_row >= 0 ? ui->focused_row : ui->selected_row;
+        const bool tile = row < 0 || row >= total || ui->files_entries[row].is_dir;
+        const float pitch = tile ? canvas.width / (float)files_covers_per_row(ui) + (float)MZT_FILES_TILE_TEXT_H
+                                 : (float)MZT_FILES_ROW_H;
+        for (int left = page_step(canvas.height, pitch); left > 0; --left) files_tile_step(ui, 0, down);
+        return;
+    }
+    mzt_sel_set_single(ui, files_row_at_place(&spans, strcmp(act, "scroll_to_top") == 0 ? 0 : total - 1));
+    ui->files_x.reveal_focus = true;
+}
+
+static void files_click_select(mzt_ui *ui, int row, SDL_Keymod mods) {
+    if ((mods & SDL_KMOD_SHIFT) != 0) {
+        const int anchor = ui->selection_anchor_row;
+        if (anchor < 0 || anchor >= ui->files_entry_count || ui->layout.files_layout != MZT_FILES_LAYOUT_COVERS) {
+            mzt_sel_set_range(ui, anchor >= 0 ? anchor : row, row);
+            return;
+        }
+        const mzt_files_spans spans = mzt_files_entry_spans(ui);
+        int from = files_place_of_row(&spans, anchor), to = files_place_of_row(&spans, row);
+        if (from > to) {
+            const int first = to;
+            to = from;
+            from = first;
+        }
+        mzt_sel_clear(ui);
+        for (int place = from; place <= to; ++place) (void)mzt_sel_add(ui, files_row_at_place(&spans, place));
+        ui->selection_anchor_row = anchor;
+        ui->selected_row = ui->focused_row = row;
+    } else if ((mods & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0) {
+        mzt_sel_toggle(ui, row);
+    } else {
+        mzt_sel_set_single(ui, row);
+    }
+}
+
+static bool files_path_is_audio(const mzt_ui *ui, const mzt_ipc *ipc, const char *dir, const char *path) {
+    int row = files_row_of(ui, path);
+    if (row >= 0) return ui->files_entries[row].is_audio;
+    const mzt_files_listing *listing = dir != NULL ? mzt_ipc_files_cached(ipc, dir, files_shows_unsupported(ui)) : NULL;
+    for (size_t i = 0U; listing != NULL && i < listing->count; ++i) {
+        if (strcmp(listing->entries[i].full_path, path) == 0) return listing->entries[i].is_audio;
+    }
+    return false;
+}
+
+static void files_column_click(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st,
+                               const mzt_files_hit *hit, int clicks, SDL_Keymod mods) {
+    if (hit->path == NULL || hit->dir == NULL) return;
+    const bool marking = (mods & (SDL_KMOD_CTRL | SDL_KMOD_GUI | SDL_KMOD_SHIFT)) != 0;
+    int row = strcmp(hit->dir, ui->files_current_path) == 0 && !ui->files_restore_pending
+        ? files_row_of(ui, hit->path) : -1;
+    if (marking && row >= 0) {
+        files_click_select(ui, row, mods);
+    } else if (hit->is_dir) {
+        files_navigate_to(ui, st, hit->path);
+    } else if (clicks >= 2) {
+        if (row >= 0) mzt_sel_set_single(ui, row);
+        if (files_path_is_audio(ui, ipc, hit->dir, hit->path)) (void)mzt_ipc_play_file(ipc, hit->path);
+    } else if (row >= 0) {
+        mzt_sel_set_single(ui, row);
+    } else {
+        files_visit_directory(ui, st, hit->dir, files_target_freeroam(ui, st, hit->dir), hit->path);
+    }
+}
+
+static bool files_click(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, SDL_Window *win,
+                        float mx, float my, int clicks) {
+    if (ui->view != MZT_VIEW_FILES) return false;
+    const mzt_files_hit *hit = mzt_files_hit_at(ui, mx, my);
+    mzt_files_hit_kind kind = hit != NULL ? hit->kind : MZT_FILES_HIT_NONE;
+    if (kind != MZT_FILES_HIT_PATH_EDIT && kind != MZT_FILES_HIT_FILTER) files_text_stop(ui, win);
+    if (hit == NULL) return false;
+    const SDL_Keymod mods = SDL_GetModState();
+    switch (kind) {
+    case MZT_FILES_HIT_BACK: files_navigate_history(ui, st, false); break;
+    case MZT_FILES_HIT_FORWARD: files_navigate_history(ui, st, true); break;
+    case MZT_FILES_HIT_UP: files_navigate_up(ui, st); break;
+    case MZT_FILES_HIT_CRUMB:
+    case MZT_FILES_HIT_PLACE:
+    case MZT_FILES_HIT_TREE_OPEN:
+        if (hit->path != NULL) files_navigate_to(ui, st, hit->path);
+        break;
+    case MZT_FILES_HIT_PATH_EDIT: files_text_start(ui, win, true); break;
+    case MZT_FILES_HIT_FILTER: files_text_start(ui, win, false); break;
+    case MZT_FILES_HIT_LAYOUT: files_set_layout(ui, hit->index); break;
+    case MZT_FILES_HIT_UNPIN: files_set_pinned(ui, hit->path, false); break;
+    case MZT_FILES_HIT_TREE_TOGGLE:
+        if (hit->path != NULL) {
+            mzt_files_state_load(ui);
+            mzt_files_tree_set_expanded(ui, hit->path, !mzt_files_tree_is_expanded(ui, hit->path));
+            files_state_save(ui);
+        }
+        break;
+    case MZT_FILES_HIT_COLUMN_ROW: files_column_click(ui, ipc, st, hit, clicks, mods); break;
+    case MZT_FILES_HIT_TILE:
+        if (hit->index < 0 || hit->index >= ui->files_entry_count) break;
+        if (clicks >= 2) {
+            mzt_sel_set_single(ui, hit->index);
+            (void)play_row_in_active_view(ui, ipc, hit->index);
+        } else {
+            files_click_select(ui, hit->index, mods);
+        }
+        break;
+    case MZT_FILES_HIT_PLAY:
+    case MZT_FILES_HIT_PLAY_NEXT:
+    case MZT_FILES_HIT_QUEUE:
+        if (hit->path == NULL) break;
+        if (hit->is_dir) {
+            files_folder_action(ui, ipc, hit->path, kind);
+        } else if (kind == MZT_FILES_HIT_PLAY) {
+            (void)mzt_ipc_play_file(ipc, hit->path);
+        } else if (kind == MZT_FILES_HIT_PLAY_NEXT) {
+            if (mzt_ipc_queue_play_next_path(ipc, hit->path)) mzt_ui_set_notice(ui, "Queued to play next");
+        } else if (mzt_ipc_queue_append_path(ipc, hit->path)) {
+            mzt_ui_set_notice(ui, "Added to queue");
+        }
+        break;
+    case MZT_FILES_HIT_SCROLLBAR: files_scrollbar_press(ui, hit, mx, my); break;
+    case MZT_FILES_HIT_SCROLL: break;
+    case MZT_FILES_HIT_NONE: return false;
+    }
+    return true;
+}
+
 static bool dispatch_scope_explorer(mzt_ui *ui, const char *act, mzt_ipc *ipc,
                                     const mzt_ipc_state *st, SDL_Window *win) {
     if (ui == NULL || act == NULL) return false;
     int cur = (ui->focused_row >= 0) ? ui->focused_row : ui->selected_row;
     int total = ui->files_restore_pending ? 0 : ui->files_entry_count;
 
+    if (ui->layout.files_layout == MZT_FILES_LAYOUT_COVERS &&
+        (strcmp(act, "move_down") == 0 || strcmp(act, "move_up") == 0)) {
+        files_tile_step(ui, 0, strcmp(act, "move_down") == 0 ? 1 : -1);
+        return true;
+    }
+    if (ui->layout.files_layout == MZT_FILES_LAYOUT_COVERS &&
+        (strcmp(act, "page_down") == 0 || strcmp(act, "page_up") == 0 ||
+         strcmp(act, "scroll_to_top") == 0 || strcmp(act, "scroll_to_bottom") == 0)) {
+        files_tile_jump(ui, act);
+        return true;
+    }
     if (strcmp(act, "move_down") == 0) { step_table_selection(ui, ipc, +1, false); return true; }
     if (strcmp(act, "move_up") == 0) { step_table_selection(ui, ipc, -1, false); return true; }
     if (strcmp(act, "page_down") == 0) { page_table(ui, ipc, 1, false); return true; }
@@ -11067,7 +11855,7 @@ static bool dispatch_scope_navigation(mzt_ui *ui, const char *act, mzt_ipc *ipc,
     }
     if (strcmp(act, "open_files") == 0) {
         if (ui->view == MZT_VIEW_FILES) {
-            files_switch_mode(ui, st, !ui->files_freeroam);
+            files_toggle_side(ui, st);
         } else {
             mzt_ui_set_view(ui, MZT_VIEW_FILES);
         }
@@ -11685,6 +12473,12 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         ui->mouse_x = mx;
         ui->mouse_y = my;
 
+        if (ui->files_drag_scroll > 0) {
+            if (contained || ui->view != MZT_VIEW_FILES) ui->files_drag_scroll = 0;
+            else files_scrollbar_drag(ui, mx, my);
+            return true;
+        }
+
         /* 0. Active p6_text_input drag selection */
         {
             uint32_t ti_style = STYLE_SMALL;
@@ -12172,6 +12966,10 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
     }
 
     case SDL_EVENT_MOUSE_BUTTON_UP: {
+        if (ev->button.button == SDL_BUTTON_LEFT && ui->files_drag_scroll > 0) {
+            ui->files_drag_scroll = 0;
+            return true;
+        }
         if (ev->button.button == SDL_BUTTON_LEFT &&
             (!contained || overlay == MZT_OVERLAY_MODAL_BASE + MZT_MODAL_SCROBBLING) &&
             mzt_ui_handle_scrob_threshold_mouse_up(ui, ipc, win)) {
@@ -12337,6 +13135,10 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                 return true;
             }
         }
+        if (ui->view == MZT_VIEW_FILES && ui->layout.files_layout == MZT_FILES_LAYOUT_COLUMNS && !ctrl &&
+            !mzt_has_any_overlay(ui) && (fabsf(wx) > 0.01f || (shift && fabsf(wy) > 0.01f)) &&
+            files_pane_wheel(ui, ev->wheel.mouse_x, ev->wheel.mouse_y,
+                             mzt_wheel_delta_px(fabsf(wx) > 0.01f ? wx : -wy, is_precise), 0.0)) return true;
         return handle_wheel(ui, ev->wheel.mouse_x, ev->wheel.mouse_y, wy, ctrl, is_precise, ipc, overlay);
     }
 
@@ -12623,6 +13425,8 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             mzt_ui_sync_cursor(ui, splitter_is_horizontal_bar(hit_sp) ? 2 : 1);
             return true;
         }
+
+        if (files_click(ui, ipc, st, win, mx, my, ev->button.clicks)) return true;
 
         /* Check OverlayScrollBar thumb drag or track click-jump */
         {
@@ -13034,24 +13838,6 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             ui->diff_modal_scroll_y = 0.0;
             ui->diff_include_ephemeral = false;
             (void)mzt_ipc_fetch_queue_playlist_diff(ipc, false);
-            return true;
-        }
-
-        /* Files toolbar mode toggle, root selector, and Up button */
-        if (hit_id == ID_FILES_MODE_LIB) {
-            files_switch_mode(ui, st, !ui->files_freeroam);
-            return true;
-        }
-        if (hit_id == ID_FILES_MODE_SYS) {
-            files_switch_mode(ui, st, true);
-            return true;
-        }
-        if (hit_id == ID_FILES_ROOT_BTN || (ui->view == MZT_VIEW_FILES && hit_id == ID_BTN_ACTION_AUX)) {
-            toggle_files_roots(ui, ipc);
-            return true;
-        }
-        if (hit_id == ID_BTN_FILES_UP) {
-            if (mzt_files_can_navigate_up(ui, st)) files_navigate_up(ui, st);
             return true;
         }
 
@@ -13672,6 +14458,10 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
     case SDL_EVENT_TEXT_INPUT: {
         if (ev->text.text == NULL || ev->text.text[0] == '\0') return false;
         size_t add = strlen(ev->text.text);
+        if (!contained && mzt_files_text_active(ui)) {
+            files_text_insert(ui, ev->text.text);
+            return true;
+        }
         if (ui->active_sheet == MZT_SHEET_AUTH) {
             if (ui->ext_mgr_manage_open || ui->ext_mgr_storage_open || ui->ext_mgr_prefs_choice_open >= 0) return true;
             if (ui->auth_password.focused) {
@@ -13767,6 +14557,7 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
 
         if (ev->key.repeat && ui->menu_release == key) return true;
         if (!ev->key.repeat) ui->menu_release = 0;
+        if (!contained && mzt_files_text_active(ui) && files_text_key(ui, key, mod, ipc, st, win)) return true;
         if (!contained && key == SDLK_F10 && mzt_kb_norm_mod(key, mod) == SDL_KMOD_NONE) {
             p6_text_input *input = mzt_active_text_input(ui, NULL, NULL);
             if (input) {
@@ -14181,6 +14972,16 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                 return true;
             }
         }
+        if (ui->view == MZT_VIEW_FILES && !ui->psb_input.focused) {
+            if (key == SDLK_UP && mzt_kb_norm_mod(key, mod) == SDL_KMOD_ALT) {
+                if (!ev->key.repeat) files_navigate_up(ui, st);
+                return true;
+            }
+            if (key == SDLK_L && mzt_kb_norm_mod(key, mod) == SDL_KMOD_CTRL) {
+                files_text_start(ui, win, true);
+                return true;
+            }
+        }
 
         if (ui->lib_active_filter_panel >= 0 && ui->lib_active_filter_panel <= 2) {
             int fp = ui->lib_active_filter_panel;
@@ -14344,9 +15145,35 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                 }
             } else if (ui->view == MZT_VIEW_FILES) {
                 mzt_kb_match_result mr = mzt_kb_match(&ui->kb, MZT_KB_SCOPE_EXPLORER, key, mod, now_kb);
+                const bool plain = mzt_kb_norm_mod(key, mod) == SDL_KMOD_NONE;
+                const bool covers = ui->layout.files_layout == MZT_FILES_LAYOUT_COVERS;
+                const bool canvas = ui->layout.files_layout != MZT_FILES_LAYOUT_PLACES;
                 if (mr.consumed) {
-                    if (mr.action_id && !(ev->key.repeat && !strcmp(mr.action_id, "show_in_file_manager")))
-                        (void)dispatch_scope_explorer(ui, mr.action_id, ipc, st, win);
+                    const char *act = mr.action_id;
+                    if (act == NULL || (ev->key.repeat && !strcmp(act, "show_in_file_manager"))) return true;
+                    bool in = strcmp(act, "navigate_in") == 0;
+                    if (plain && key == SDLK_SLASH && strcmp(act, "find_file") == 0) {
+                        files_text_start(ui, win, false);
+                        return true;
+                    }
+                    if (plain && covers && ((key == SDLK_RIGHT && in) ||
+                                            (key == SDLK_LEFT && strcmp(act, "navigate_up") == 0))) {
+                        files_tile_step(ui, in ? 1 : -1, 0);
+                        return true;
+                    }
+                    if (plain && key == SDLK_RIGHT && in && canvas) {
+                        int row = ui->focused_row >= 0 ? ui->focused_row : ui->selected_row;
+                        if (row < 0 || row >= ui->files_entry_count || !ui->files_entries[row].is_dir) return true;
+                    }
+                    (void)dispatch_scope_explorer(ui, act, ipc, st, win);
+                    if (canvas) ui->files_x.reveal_focus = true;
+                    return true;
+                }
+                if (plain && canvas && (key == SDLK_UP || key == SDLK_DOWN)) {
+                    int down = key == SDLK_DOWN ? 1 : -1;
+                    if (covers) files_tile_step(ui, 0, down);
+                    else step_table_selection(ui, ipc, down, false);
+                    ui->files_x.reveal_focus = true;
                     return true;
                 }
                 if ((mod & SDL_KMOD_ALT) != 0 && key == SDLK_N) {
@@ -14532,7 +15359,7 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         if (ui->player_focus) return true;
         if (key == SDLK_DOWN && chord == SDL_KMOD_ALT) {
             gishur_box anchor;
-            if (ui->view == MZT_VIEW_FILES && mzt_ui_find_node_box(ui, ID_BTN_ACTION_AUX, &anchor)) {
+            if (ui->view == MZT_VIEW_FILES && mzt_ui_find_node_box(ui, ID_FILES_BODY, &anchor)) {
                 toggle_files_roots(ui, ipc);
                 navigate_menu(ui, MZT_OVERLAY_FILES_ROOT, (ush_key_event){.key=USH_KEY_HOME}, ipc, win);
                 return true;
@@ -14668,6 +15495,7 @@ static int keyboard_row(const mzt_ui *ui) {
 
 bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Window *win) {
     if (ui == NULL || ev == NULL || ipc == NULL) return false;
+    ui->files_ipc = ipc;
     mzt_playlist_sync_marks(ui, mzt_ipc_get_state(ipc));
     /* A button can disappear or open a dialog on activation. Held Enter
      * and Space must not activate the next recipient of keyboard focus. */

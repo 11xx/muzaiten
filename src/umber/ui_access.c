@@ -1,5 +1,6 @@
 #include "ui_access.h"
 #include "ui_internal.h"
+#include "ui_files.h"
 #include "p6/p6_utf8.h"
 #include "sha256.h"
 
@@ -713,6 +714,82 @@ static void extensions(mzt_access *a, const char *p) {
     }
 }
 
+static bool files_playing(const mzt_ipc_state *s, const char *path) {
+    return *s->current_path && !strcmp(s->current_path, path);
+}
+
+/* The explorer draws its panes itself and lists what can be clicked, so the
+ * nodes follow that list. The details table is described by rows(). */
+static void files_explorer(mzt_access *a, const char *parent) {
+    mzt_ui *u = a->ui;
+    const mzt_files_explorer *x = &u->files_x;
+    const bool covers = u->layout.files_layout == MZT_FILES_LAYOUT_COVERS;
+    const bool focused = pane_focus(u);
+    const char *side = node(a, parent, box(a, ID_FILES_SIDE), "files/folders", "list",
+                            covers ? "Folder tree" : "Places", "", ENABLED, SCROLL);
+    const char *canvas = node(a, parent, box(a, ID_FILES_CANVAS), "files/canvas", "list",
+                              covers ? "Folders and files" : "Columns", "", ENABLED, SCROLL);
+    const char *preview = node(a, parent, box(a, ID_FILES_PREVIEW), "files/preview", "panel", "Preview", "", ENABLED, 0);
+    static const char *const layouts[] = {"Places and details", "Columns", "Folder tree and covers"};
+    for (int i = 0; i < x->hit_count; ++i) {
+        const mzt_files_hit *h = &x->hits[i];
+        const char *path = h->path ? h->path : "", *name = mzt_files_label(path);
+        gishur_box b = {.x = h->x, .y = h->y, .width = h->w, .height = h->h};
+        const char *aside = preview ? preview : canvas;
+        switch (h->kind) {
+        case MZT_FILES_HIT_BACK: button(a, parent, b, "files/back", "Back"); break;
+        case MZT_FILES_HIT_FORWARD: button(a, parent, b, "files/forward", "Forward"); break;
+        case MZT_FILES_HIT_UP: button(a, parent, b, "files/up", "Up one folder"); break;
+        case MZT_FILES_HIT_PATH_EDIT:
+            entry(a, parent, b, "files/path", "Folder path",
+                  x->path_editing ? x->path_edit : mzt_files_label(u->files_current_path), x->path_editing, false);
+            break;
+        case MZT_FILES_HIT_FILTER:
+            entry(a, parent, b, "files/filter", "Filter this folder", x->filter, x->filter_focused, false);
+            break;
+        case MZT_FILES_HIT_LAYOUT:
+            node(a, parent, b, format(a, "files/layout[%d]", h->index), "button", layouts[h->index], "",
+                 ENABLED | SELECTED(u->layout.files_layout == h->index), ACT);
+            break;
+        case MZT_FILES_HIT_CRUMB: button(a, parent, b, keyed(a, "files/crumb", path), name); break;
+        case MZT_FILES_HIT_PLACE: button(a, side, b, keyed(a, "files/place", path), name); break;
+        case MZT_FILES_HIT_UNPIN:
+            button(a, side, b, keyed(a, "files/unpin", path), format(a, "Unpin %s", name));
+            break;
+        case MZT_FILES_HIT_TREE_OPEN:
+            node(a, side, b, keyed(a, "files/tree", path), "row", name, "",
+                 ENABLED | SELECTED(!strcmp(path, u->files_current_path)) |
+                 EXPANDED(mzt_files_tree_is_expanded(u, path)), ACT);
+            break;
+        case MZT_FILES_HIT_TREE_TOGGLE:
+            button(a, side, b, keyed(a, "files/toggle", path),
+                   format(a, "%s %s", mzt_files_tree_is_expanded(u, path) ? "Collapse" : "Expand", name));
+            break;
+        case MZT_FILES_HIT_COLUMN_ROW: {
+            bool last = h->dir && !strcmp(h->dir, u->files_current_path);
+            node(a, canvas, b, keyed(a, h->is_dir ? "files/column-folder" : "files/column-file", path), "row", name,
+                 files_playing(a->st, path) ? "Playing" : "",
+                 ENABLED | SELECTED(last && mzt_sel_contains(u, h->index)) |
+                 (focused && last && u->focused_row == h->index ? FOCUSED : 0), ACT);
+            break;
+        }
+        case MZT_FILES_HIT_TILE: {
+            int tracks = h->index < u->files_entry_count ? u->files_entries[h->index].track_count : -1;
+            node(a, canvas, b, keyed(a, h->is_dir ? "files/tile" : "files/file", path), "row", name,
+                 files_playing(a->st, path) ? "Playing" :
+                 h->is_dir && tracks >= 0 ? format(a, tracks == 1 ? "%d track" : "%d tracks", tracks) : "",
+                 ENABLED | SELECTED(mzt_sel_contains(u, h->index)) |
+                 (focused && u->focused_row == h->index ? FOCUSED : 0), ACT);
+            break;
+        }
+        case MZT_FILES_HIT_PLAY: button(a, aside, b, "files/play", h->is_dir ? "Play folder" : "Play"); break;
+        case MZT_FILES_HIT_PLAY_NEXT: button(a, aside, b, "files/play-next", "Play next"); break;
+        case MZT_FILES_HIT_QUEUE: button(a, aside, b, "files/queue", h->is_dir ? "Add folder to queue" : "Add to queue"); break;
+        case MZT_FILES_HIT_NONE: case MZT_FILES_HIT_SCROLL: case MZT_FILES_HIT_SCROLLBAR: break;
+        }
+    }
+}
+
 static void workspace(mzt_access *a, const char *root) {
     mzt_ui *u = a->ui;
     const char *menu = node(a, root, box(a, ID_MENU_STRIP), "frame/menubar", "menu", "Main menu", "", ENABLED, 0);
@@ -769,9 +846,7 @@ static void workspace(mzt_access *a, const char *root) {
         }
         break;
     case MZT_VIEW_FILES:
-        button(a, p, box(a, ID_FILES_MODE_LIB), "files/mode", u->files_freeroam ? "File System Explorer" : "Library Explorer");
-        button(a, p, box(a, ID_BTN_FILES_UP), "files/up", "Parent folder");
-        button(a, p, box(a, ID_BTN_ACTION_AUX), "files/roots", "Root folder");
+        files_explorer(a, p);
         button(a, p, u->last_files_hint_close_box, "files/close-hint", "Close hint");
         break;
     case MZT_VIEW_HISTORY: history(a, p); break;

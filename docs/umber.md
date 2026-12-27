@@ -298,7 +298,7 @@ layout version=1 preset=classic theme=light skin=classic default-view=library st
         panel right-sidebar show-track-info=yes show-queue=yes show-art=yes visible=yes queue-row-height=18 split=519,152,286
     tab playlists icon=playlists visible=yes split=269,331 list-row-height=18 row-height=20
     tab search icon=search visible=yes row-pad=16
-    tab files icon=files visible=yes mode=library row-height=18
+    tab files icon=files visible=yes mode=library layout=places row-height=18
     tab history icon=history visible=yes row-height=18
     tab extensions icon=radio visible=yes grid-cover=152 list-row-height=48
 ```
@@ -312,7 +312,9 @@ as `columns queue`, `columns playlists`, `columns files`, `columns history`,
 and `columns extensions` directly under `layout`. Their `col` rows follow the
 same syntax as Library Tracks. An optional `drop-order` row takes comma-separated
 column keys. `files-start-dir` takes a path with reserved characters encoded as
-percent escapes, for example `files-start-dir /music/Live%20Albums`.
+percent escapes, for example `files-start-dir /music/Live%20Albums`. On
+`tab files`, `layout` accepts `places` (default), `columns` or `covers`, and
+`mode` chooses where Files first opens: `library` or `system` (home).
 
 Legacy JSON layout files (`*.json`) remain supported when passed to `--layout` or present in `$XDG_CONFIG_HOME/muzaiten/layouts/`.
 
@@ -700,7 +702,7 @@ the device and time remaining and lets you accept or decline.
   on the main Queue or a focused sidebar Queue. Playlist undo is unavailable.
 - **Desktop text input (`p6_text_input`) and multi-script typography:** single-line text editing uses Umber shaped-run geometry and UAX #29 grapheme/word boundaries with click/drag/double/triple-click selection, horizontal scrolling, coalescing undo/redo, SDL clipboard, IME preedit/input-area positioning, blinking caret, and I-beam cursor across Search (`Ctrl+F` fuzzy toggle with compact status indicator and hidden-match count, `Ctrl+S` semantic toggle, `Tab`/`Ctrl+Space` mark toggle, UTF-8 highlight spans, and scroll pagination), Extensions Search, on-demand bottom `/` `PanelSearchBar` instances, inline Scrobbler Name/URL fields, and text-prompt modals (`New Playlist`, `Rename Playlist`, `Save Queue As`). Both Vulkan and CPU backends discover deduplicated Fontconfig fallbacks for Latin, CJK, Thai, Arabic, Devanagari, Hebrew, Symbols/Symbols2, and Color Emoji, filtering UMBF capture faces per Unicode script block so captures stay compact.
 - **Selection, scrubbing, and overlay hygiene:** the seek bar supports drag scrubbing and floating hover timestamp previews; the PlayerBar shows Heart, Dislike, and Details controls only when a personal extension provider is active, displays a clickable `Stop after` indicator when armed, offers a Radio button right-click menu, and provides `Go to album`, `Go to artist`, and `Browse in Muzaiten Files` in its context menu; the NavigationBar surfaces an extension attention badge whenever an extension requires sign-in or user action; tables support dynamic multi-select (`Ctrl`-click, `Shift`-click, `Ctrl+A`) and keyboard row navigation with auto-scroll; base-layer hover highlights are suppressed whenever any menu, popover, or modal overlay is open.
-- **Library, Queue, RightSidebar, Files, and History controls:** Library panes start cleanly at content with compact floating top-right icon buttons opening collision-aware popovers: Artists offers 8 grouping modes (`Album Artist`, `Artist`, `Genre`, `Label`, `Year`, `Directory`, `Rating`, `Unrated`) and `/` filtering; Albums offers 6 sort keys (`Artist`, `Year`, `Title`, `Added`, `Rating`, `Plays`), Ascending/Descending, `Reverse groups too`, `Left`/`Center` caption alignment, album multi-select/marking (`m`/`M`/`u`/`U`, `Shift`/`Ctrl`), and inline star ratings; Tracks offers clickable column-header sorting and a floating Columns/responsive-priority popover; Music Explorer renders the full viewport drawer grid with culling; pressing `/` or `Ctrl+S` opens a compact bottom `PanelSearchBar` with live filtering, match counts, and `Alt+N`/`Alt+P` (`Enter`/`Shift+Enter`) navigation across Library panes, Queue, Playlists, and Files. Full-screen Queue provides an Extension Radio Tuner bar, a centered `Load more tracks` button below the last track, a bottom `Autoplay` toggle bar, and a track clipboard (`Cut`, `Copy`, `Paste`) alongside full context-menu actions (`Go to album`, `Go to artist`, `Start Extension Radio`, `Move to top`/`bottom`/`after playing`, `Remove duplicates`, `Clear play next priority`). Both Queue context menus offer artist and album navigation for local library tracks or authorized extension targets, and Extension Radio for tracks with an authorized radio session. Track Info in the Right Sidebar links local library artists and albums, local files, and extension artists or albums with an authorized catalogue detail target. Other values are plain text. Track Info also provides right-click `Copy` and `Configure track information...` plus an inline Queue continuation control. Files uses a compact `[Mode title] [Up] [Path]` toolbar, a bottom keybind hint bar (`?` toggles), per-directory selection memory when stepping in and out of folders, and context-menu actions (`Sort by`, `Set as start directory`, `Import directory into library`). History supports unbounded pagination and live action controls.
+- **Library, Queue, RightSidebar, Files, and History controls:** Library panes start cleanly at content with compact floating top-right icon buttons opening collision-aware popovers: Artists offers 8 grouping modes (`Album Artist`, `Artist`, `Genre`, `Label`, `Year`, `Directory`, `Rating`, `Unrated`) and `/` filtering; Albums offers 6 sort keys (`Artist`, `Year`, `Title`, `Added`, `Rating`, `Plays`), Ascending/Descending, `Reverse groups too`, `Left`/`Center` caption alignment, album multi-select/marking (`m`/`M`/`u`/`U`, `Shift`/`Ctrl`), and inline star ratings; Tracks offers clickable column-header sorting and a floating Columns/responsive-priority popover; Music Explorer renders the full viewport drawer grid with culling; pressing `/` or `Ctrl+S` opens a compact bottom `PanelSearchBar` with live filtering, match counts, and `Alt+N`/`Alt+P` (`Enter`/`Shift+Enter`) navigation across Library panes, Queue, Playlists, and Files. Full-screen Queue provides an Extension Radio Tuner bar, a centered `Load more tracks` button below the last track, a bottom `Autoplay` toggle bar, and a track clipboard (`Cut`, `Copy`, `Paste`) alongside full context-menu actions (`Go to album`, `Go to artist`, `Start Extension Radio`, `Move to top`/`bottom`/`after playing`, `Remove duplicates`, `Clear play next priority`). Both Queue context menus offer artist and album navigation for local library tracks or authorized extension targets, and Extension Radio for tracks with an authorized radio session. Track Info in the Right Sidebar links local library artists and albums, local files, and extension artists or albums with an authorized catalogue detail target. Other values are plain text. Track Info also provides right-click `Copy` and `Configure track information...` plus an inline Queue continuation control. Files offers three [layouts](#files-layouts), a bottom keybind hint bar (`?` toggles), per-directory selection memory when stepping in and out of folders, and context-menu actions (`Sort by`, `Set as start directory`, `Import directory into library`). History supports unbounded pagination and live action controls.
 - **Two-column neighbor resizing:** dragging a table column divider (6 px grip; the rightmost visible edge stays locked) trades width strictly between the two adjacent columns (`NeighborColumnResizer` behavior) so resizing one column never squishes unrelated columns across the table.
 - **Responsive column hiding:** columns carry priority tiers (`Keep`, `Normal`, `HideEarly`) and drop gracefully in drop order when a viewport narrows, allocating surplus to the absorber column and restoring hidden columns automatically as space returns.
 - **Drag-to-reorder:** table column headers, navigation bar tabs, queue rows, and playlist tracks can be dragged to reorder.
@@ -783,15 +785,42 @@ restart notices. See [Extension preferences](extensions.md#extension-preferences
   as individual metadata items. The metadata list supports reordering, a custom
   separator, and fixed or justified vertical line spacing.
 
+### Files layouts
+
+Files is a read-only explorer: it opens, plays and queues, and never renames,
+moves or deletes. Choose a layout under **Files layout** on the Layout page of
+Settings, or with the three buttons at the right of the Files toolbar.
+
+- **Places** (default) shows library folders, home, pinned and recent folders,
+  the sortable details table, and a preview of the selection.
+- **Columns** shows one column for each folder on the path, and a preview.
+- **Covers** shows a folder tree beside cover tiles, with the folder's files
+  listed below them. The arrow keys move across and between the tiles.
+
+The side pane and the preview give way to the list in a narrow window. The
+preview shows the cover, length, format, rating and library state of a file, or
+a summary of a folder.
+
+The toolbar has Back, Forward and Up. Click a folder in the path to open it, or
+the empty part of the path bar to type a path. **Tab** completes a folder name
+and `~` stands for home. The filter field hides names that do not match in the
+open folder.
+
+Right-click a folder to play it, queue it, or choose **Pin folder**. Folder
+playback uses the tracks directly inside the folder. Pinned, recent and
+expanded folders are kept in `files.state` beside the session.
+
 ### Files and library scans
 
-Files loads a directory one page at a time. Sorting, panel search and selection
-use the complete listing, including entries after the first 500. If a page
-fails, choose **Retry**. If the directory contents changed during loading,
-Retry starts the listing again.
+Files loads a directory one page at a time and draws the first page as soon as
+it arrives. Folders you have opened appear at once and are checked again in the
+background, and the parent folder and the selected folder are read ahead.
+Sorting, filtering, panel search and selection use the complete listing. If a
+page fails, choose **Retry**. A directory that changes during loading is read
+again from the start.
 
-In **View > List unsupported files in explorer**, choose whether File System
-Explorer includes non-audio files such as cover images. The setting starts off
+In **View > List unsupported files in explorer**, choose whether Files
+includes non-audio files such as cover images. The setting starts off
 and is saved with the session. These files have document icons. You can search
 for them and show them in your file manager. Playback and queue or playlist
 actions use only audio files.
@@ -805,7 +834,8 @@ requests. If the service is unavailable, the selection stays in Files.
 In **Settings > Keybindings...**, assign Browse under Queue or Library and
 Show under File explorer. Both actions start unbound. Plain `F` is free by
 default. Existing custom bindings keep their meaning, including Files search.
-The default panel search keys are `/`, `Ctrl+F` and `Ctrl+S`.
+The default panel search keys are `Ctrl+F` and `Ctrl+S`. `/` filters the open
+folder.
 
 **Library > Open library directory...** opens the system folder picker.
 Choose a folder to request a scan of that folder and stay in the current
@@ -981,8 +1011,7 @@ press **Right** or **Enter** to open it. The saved layout stays unchanged.
 
 Press **Shift+F10** or the **Menu** key for the focused item’s context menu.
 **Alt+Down** opens the root selector in Files or the destinations menu on the
-Extensions tab. You can also click the path in the Files toolbar. With the heart
-button focused, Shift+F10 opens its preference menu.
+Extensions tab. With the heart button focused, Shift+F10 opens its preference menu.
 
 Use **Up** and **Down** to move between enabled items, **Home** and **End** to
 jump to the first and last items, and **Enter** or **Space** to select.
@@ -1072,13 +1101,15 @@ intact. Changing panel positions preserves an explicit keyboard order.
 
 | Scope / Key | Default action |
 |-------------|----------------|
-| `1`..`5` (navigation) | Switch to Queue, Library (press again for Music Explorer), Playlists, Search, Files (press again for Free-roam) |
+| `1`..`5` (navigation) | Switch to Queue, Library (press again for Music Explorer), Playlists, Search, Files (press again to switch between the last library folder and the last folder outside it) |
 | `6` / `7` | Switch to History / Extensions view |
 | `o` (navigation) | Find the playing or paused track at its source, regardless of the highlight |
 | `Ctrl+O` (navigation) | Find the highlighted track at its source, even when playback is stopped |
 | `r` / `s` (global fallback) | Cycle Repeat / Shuffle when the active scope leaves the key free |
 | `[` / `]` | Previous / Next track |
-| `/`, `Ctrl+S` or `Ctrl+F` (Library, Queue, Playlists, Files) | Open on-demand bottom `PanelSearchBar` (`Alt+N`/`Alt+P` or `Enter`/`Shift+Enter` next/prev match, `Esc`/`Ctrl+G` close) |
+| `/` (Files) | Filter the open folder by name (`Enter` returns to the list, `Esc` clears the filter) |
+| `Ctrl+L` / `Alt+Up` (Files) | Type a folder path (`Tab` completes it) / open the parent folder |
+| `/` (Library, Queue, Playlists), `Ctrl+S` or `Ctrl+F` | Open on-demand bottom `PanelSearchBar` (`Alt+N`/`Alt+P` or `Enter`/`Shift+Enter` next/prev match, `Esc`/`Ctrl+G` close) |
 | Library (`dired_hjkl`) | `h`/`l` step focus across visible panels (following `View > Panel order...` unless `[library] focus-order` is explicitly set), `j`/`k`/`n`/`p` move, `m`/`M`/`u`/`U` mark/unmark, `Space` enqueue, `Alt+Space` play next, `Enter` play now, `Shift+N`/`Shift+P` reorder only in the focused queue sidebar, `q` focus queue, `a` add to playlist |
 | Queue (`dired_hjkl`) | `j`/`k`/`n`/`p` move, `N`/`P`/`<`/`>` reorder, `m` play next, `Ctrl+W`/`Alt+W`/`y`/`Ctrl+Shift+V` cut/copy/paste, `u`/`Ctrl+Z`/`Ctrl+R`/`Ctrl+Shift+Z` undo/redo, `d`/`Delete`/`Backspace` remove, `D` deduplicate, `c` clear, `x` clear play-next, `l` find highlighted track at source, `1` return to the playing row |
 | Files (`vim`, `dired`, `dired_hjkl`) | Preset-driven navigation (`vim` supports `gg`/`G`, `h`/`l`/`j`/`k`, `Space` play, `q` enqueue, `p` play next, `a` playlist, `b` start dir, `~` home; `?` toggles the bottom hint bar) |

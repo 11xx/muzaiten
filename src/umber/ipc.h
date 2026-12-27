@@ -360,7 +360,39 @@ typedef struct mzt_file_entry {
     bool is_dir;
     bool is_audio;
     bool unavailable;
+    bool in_library;
+    int track_count;                  /* folders: tracks beneath, -1 when unknown */
+    char cover_path[1024];            /* folders: one audio file beneath; empty when unknown or longer */
 } mzt_file_entry;
+
+/* Facts about the audio files directly inside one folder. Zero or empty means
+ * unknown or not shared by every file. */
+typedef struct mzt_files_summary {
+    bool valid;
+    int track_count, dir_count, other_count, in_library_count;
+    double duration_sec;
+    uint64_t size_bytes;
+    char cover_path[1024];
+    char title[192], artist[192], year[16], codec[24];
+    int sample_rate_hz, bit_depth, average_rating;
+} mzt_files_summary;
+
+/* One remembered folder listing. Entries are ordered folders first. */
+typedef struct mzt_files_listing {
+    char directory[PATH_MAX];
+    char parent_directory[PATH_MAX];
+    char listing_key[80];
+    bool show_unsupported;
+    bool complete;  /* every page has arrived */
+    bool offline;   /* catalogue rows for a folder that could not be read */
+    bool failed;    /* the last read failed; entries may still be from an earlier one */
+    mzt_file_entry *entries;
+    size_t count, cap;
+    int total;
+    mzt_files_summary summary;
+    double checked_at_ms;
+    uint64_t used_seq;
+} mzt_files_listing;
 
 typedef struct mzt_history_row {
     int64_t id;
@@ -2010,18 +2042,24 @@ bool mzt_ipc_snapshot_remove(mzt_ipc *c, const char *key);
 
 /* Files v2 */
 bool mzt_ipc_fetch_files_roots(mzt_ipc *c);
+/* Remembered listing of an absolute folder, or NULL. Valid until the next call
+ * that can receive a reply or change the cache. */
+const mzt_files_listing *mzt_ipc_files_cached(const mzt_ipc *c, const char *directory, bool show_unsupported);
+/* Asks for a folder that a view needs. Does nothing while the same folder is
+ * being read or was checked recently. Urgent requests go ahead of prefetches. */
+void mzt_ipc_files_want(mzt_ipc *c, const char *directory, bool show_unsupported, bool urgent, double now_ms);
+/* Asks for a folder however recently it was checked. */
+void mzt_ipc_files_recheck(mzt_ipc *c, const char *directory, bool show_unsupported, double now_ms);
+bool mzt_ipc_files_reading(const mzt_ipc *c, const char *directory, bool show_unsupported);
+void mzt_ipc_files_cache_clear(mzt_ipc *c);
+/* Makes an absolute folder the one described by the files_* state fields. A
+ * remembered listing is in place when this returns; it requests nothing. */
+bool mzt_ipc_files_show(mzt_ipc *c, const char *directory, bool show_unsupported);
 bool mzt_ipc_files_roots_inflight(const mzt_ipc *c);
 bool mzt_ipc_fetch_files_page(mzt_ipc *c, const char *mode, const char *directory,
                               int offset, int limit, bool show_unsupported);
 bool mzt_ipc_fetch_files_list(mzt_ipc *c, const char *mode, const char *directory,
                               int offset, int limit);
-bool mzt_ipc_prefetch_files(mzt_ipc *c, const char *mode, const char *directory,
-                            int limit, bool show_unsupported, double now_ms);
-mzt_prefetch_adopt mzt_ipc_adopt_files_prefetch(mzt_ipc *c, bool system_mode, const char *directory,
-                                                bool show_unsupported, double now_ms);
-bool mzt_ipc_files_prefetch_current(const mzt_ipc *c, bool system_mode, const char *directory,
-                                    bool show_unsupported, double now_ms);
-bool mzt_ipc_files_prefetch_inflight(const mzt_ipc *c);
 
 /* History & Scrobblers v2 */
 bool mzt_ipc_fetch_history(mzt_ipc *c, int offset, int limit, const char *filter,
@@ -2035,6 +2073,8 @@ bool mzt_ipc_history_prefetch_current(const mzt_ipc *c, const char (*destination
 bool mzt_ipc_history_prefetch_inflight(const mzt_ipc *c);
 bool mzt_ipc_prefetch_expire(mzt_ipc *c, double now_ms, double *out_next_expiry_ms);
 /* Attach a connected socket owned by the caller's test. IPC takes ownership. */
+/* Expires requests as if this much more time had passed. */
+void mzt_ipc_smoke_advance_expiry(mzt_ipc *c, double ms);
 bool mzt_ipc_attach_smoke_socket(mzt_ipc *c, int fd);
 bool mzt_ipc_fetch_history_stats(mzt_ipc *c);
 bool mzt_ipc_fetch_scrobblers(mzt_ipc *c);

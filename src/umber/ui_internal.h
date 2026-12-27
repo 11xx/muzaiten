@@ -1,6 +1,7 @@
 #ifndef MUZAITEN_UI_INTERNAL_H
 #define MUZAITEN_UI_INTERNAL_H
 
+#include "files_types.h"
 #include "mzt_columns.h"
 #include "mzt_keybinds.h"
 #include "mzt_layout_dsl.h"
@@ -250,10 +251,13 @@ typedef struct mzt_ctx_submenu {
 typedef struct mzt_files_visit {
     char directory[PATH_MAX];
     char selection[PATH_MAX];
+    char anchor[PATH_MAX]; /* where a Shift range starts, when rows are marked */
     char (*marked)[PATH_MAX];
     size_t marked_count;
+    bool marks_known; /* marked holds the whole selection; selection is only the focused row */
     double scroll_y;
     bool freeroam;
+    bool outside; /* side of the library roots, for when they are unknown */
 } mzt_files_visit;
 
 typedef enum mzt_ext_acct_btn_mode {
@@ -514,6 +518,7 @@ typedef struct mzt_ctx_menu {
     uint64_t hub_accounts_rev;
     int64_t radio_request_id;
     char target_path[512];
+    char files_path[PATH_MAX]; /* Files menus: the target's whole path */
     char target_conn_id[128];
     char target_title[192];
     char target_artist[192];
@@ -623,8 +628,7 @@ enum {
     ID_SEARCH_BOX,
     ID_SEARCH_CLEAR,
     ID_TOOLBAR_SUMMARY,
-    ID_BTN_FILES_UP,
-    ID_BTN_QUEUE_DIFF,
+    ID_BTN_QUEUE_DIFF = 315,
     ID_CHK_LIVE_MIRROR,
     ID_BTN_ACTION_AUX,
     ID_SEARCH_FUZZY_BTN = 318,
@@ -730,9 +734,13 @@ enum {
     ID_EXT_PILL_BASE = 720, /* 720..735 (up to 16 dynamic destinations) */
 
     /* Files mode & root controls, floating overlays, and Playlists sidebar viewport */
-    ID_FILES_MODE_LIB = 740,
-    ID_FILES_MODE_SYS,
-    ID_FILES_ROOT_BTN,
+    ID_FILES_ROOT_BTN = 742,
+    ID_FILES_SIDE,    /* places or tree */
+    ID_FILES_CANVAS,  /* columns or tiles */
+    ID_FILES_PREVIEW,
+    ID_FILES_BODY,  /* row holding side, table and preview */
+    ID_FILES_TABLE, /* header and rows between side and preview */
+    ID_FILES_NOTE,  /* why the rows above the table may be out of date */
     ID_TOAST_BUBBLE = 750,
     ID_SEEK_PREVIEW_PILL,
     ID_PL_SB_VIEWPORT = 755,
@@ -1628,6 +1636,8 @@ struct mzt_ui {
     bool files_restore_from_history;
     char files_restore_selection[PATH_MAX];
     bool files_browse_pending;
+    double files_browse_ms;        /* when it was asked for; an older listing is read again */
+    bool files_outside;            /* last known side of the library roots of the open folder */
     bool files_show_unsupported;
     double files_scroll_y;
     gishur_box last_files_hint_close_box;
@@ -2143,7 +2153,6 @@ struct mzt_ui {
     bool live_files_roots_requested;
     bool live_files_list_requested;
     bool live_files_active;
-    bool live_files_freeroam_sent;
     char live_files_dir_sent[PATH_MAX];
 
     int live_history_surface;
@@ -2330,6 +2339,13 @@ struct mzt_ui {
     bool files_reverse_groups;
     char files_sort_field[24];
     mzt_files_visit files_refresh;
+    mzt_files_explorer files_x;
+    mzt_ipc *files_ipc;            /* borrowed client that serves explorer listings, or NULL */
+    char files_filter_applied[256]; /* filter that files_entries was last reduced with */
+    int files_drag_scroll;         /* 1 + mzt_files_scroll_id of a dragged scrollbar, 0 when idle */
+    float files_drag_grab;         /* pointer distance from the start of the dragged thumb */
+    char files_store_generation[96]; /* store the roots and rows on show came from */
+    bool files_state_loaded;       /* pinned, recent and expanded folders were read */
 
     /* A submenu retains the parent cursor. Context rows own their own hover. */
     struct {
@@ -2505,6 +2521,8 @@ void mzt_ui_resolve_playlist_selection(mzt_ui *ui, const mzt_ipc_state *st);
 void mzt_ui_sync_cursor(mzt_ui *ui, int cursor_kind);
 void mzt_refresh_files_entries(mzt_ui *ui);
 void mzt_files_preserve_selection(mzt_ui *ui);
+/* Reads the remembered explorer folders once. */
+void mzt_files_state_load(mzt_ui *ui);
 void mzt_files_restore_selection(mzt_ui *ui);
 void mzt_refresh_files_entries_live(mzt_ui *ui, const mzt_ipc_state *ipc);
 const char *mzt_demo_playlist_name(int index);

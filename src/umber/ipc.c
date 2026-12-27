@@ -66,7 +66,7 @@ typedef enum req_kind {
     REQ_PLAYLIST_ALBUMS,
     REQ_FILES_ROOTS,
     REQ_FILES_LIST,
-    REQ_FILES_PREFETCH,
+    REQ_FILES_FOLDER,
     REQ_HISTORY_LIST,
     REQ_HISTORY_PREFETCH,
     REQ_HISTORY_STATS,
@@ -279,33 +279,53 @@ typedef struct mzt_hist_prefetch_buf {
     double fetched_at_ms;
 } mzt_hist_prefetch_buf;
 
-typedef struct mzt_files_prefetch_buf {
-    bool valid;
-    bool inflight;
-    bool adopted;
+enum {
+    FILES_CACHE_MAX_BYTES = 16 * 1024 * 1024,
+    FILES_FETCH_IN_FLIGHT = 4,
+    FILES_FETCH_MAX = 32,
+    FILES_FOLDER_PAGE = 500,
+    FILES_RECHECK_MS = 2000,
+    FILES_DRAWN_MS = 1000, /* a folder read this recently is on screen */
+};
+
+typedef struct files_cached {
+    mzt_files_listing listing;
+    mzt_files_summary given; /* as sent; negative numbers are absent members */
+    bool combined;
+    int next_offset;
+    double touched_ms;
+    uint64_t failed_request;
+    char error[256];
+} files_cached;
+
+typedef struct files_fetch {
     uint64_t serial;
-    int64_t adopted_list_serial;
-    int req_limit;
-    char *req_line;
-    uint64_t connection_generation;
-    bool system_mode;
-    bool show_unsupported;
-    char req_directory[PATH_MAX];
-    char mode[16];
-    char directory[PATH_MAX];
-    char parent_directory[PATH_MAX];
-    char listing_key[128];
-    mzt_file_entry *entries;
-    size_t entry_count;
-    size_t entry_cap;
+    uint64_t order;
+    bool urgent;
+    bool sent;
+    bool keyed;     /* the request carried if_key */
+    bool stale;     /* the store changed while the read was running */
+    bool restarted;
+    double asked_ms;
     int offset;
-    int total;
-    bool has_more;
-    bool page_entries;
-    double fetched_at_ms;
-} mzt_files_prefetch_buf;
+    bool show_unsupported;
+    char directory[PATH_MAX];
+    files_cached *build; /* pages held aside; NULL when they go straight into the cache */
+} files_fetch;
+
+typedef struct files_store {
+    files_cached **cached;
+    size_t count;
+    size_t cap;
+    files_fetch *fetches[FILES_FETCH_MAX];
+    size_t fetch_count;
+    uint64_t clock;
+    bool shown; /* st.files_directory follows the cache */
+} files_store;
 
 struct mzt_ipc {
+    files_store *files;
+    double smoke_expiry_ms;
     mzt_entity_link expected_link;
     int64_t link_serial;
     uint64_t link_extensions_rev;
@@ -360,7 +380,6 @@ struct mzt_ipc {
     size_t pl_lru_bytes;
     uint64_t pl_lru_clock;
     mzt_hist_prefetch_buf hist_prefetch;
-    mzt_files_prefetch_buf files_prefetch;
     bool ext_disk_prefetched;
     bool ext_open_preserve_disk_prefetch;
     char ext_disk_prefetch_id[128];
@@ -453,6 +472,11 @@ struct mzt_ipc {
     bool demo_has_undo;
     bool demo_has_redo;
 };
+
+static void files_fetches_drop(mzt_ipc *c);
+static void files_cache_mark_stale(mzt_ipc *c);
+static void files_cache_rate(mzt_ipc *c, const char *path, const char *conn_id, int rating);
+static bool files_shown_retry(mzt_ipc *c);
 
 static double ipc_now_ms(void) {
     struct timespec ts;
@@ -1553,6 +1577,7 @@ static void disconnect_cleanup(mzt_ipc *c, mzt_conn_state state) {
     c->st.portable_pending = false;
     clear_reader_queue(c);
     clear_pending_requests(c);
+    files_fetches_drop(c);
     scrub_tx_secret(c);
     c->tx_len = 0U;
     c->tx_off = 0U;
@@ -1774,7 +1799,7 @@ static bool is_reader_req(req_kind kind) {
     case REQ_SNAPSHOT_TRACKS:
     case REQ_PLAYLIST_MUTATE:
     case REQ_FILES_LIST:
-    case REQ_FILES_PREFETCH:
+    case REQ_FILES_FOLDER:
     case REQ_HISTORY_LIST:
     case REQ_HISTORY_PREFETCH:
     case REQ_HISTORY_STATS:
@@ -2004,6 +2029,7 @@ static bool send_json_line(mzt_ipc *c, const char *line, req_kind kind, int req_
 
 bool mzt_ipc_retry_read(mzt_ipc *c, mzt_read_scope scope) {
     if (c == NULL || scope <= MZT_READ_SCOPE_NONE || scope >= MZT_READ_SCOPE_COUNT) return false;
+    if (scope == MZT_READ_SCOPE_FILES && c->files != NULL && c->files->shown) return files_shown_retry(c);
     queued_reader_req retry = c->read_retry[scope];
     if (retry.line == NULL) return false;
     if (scope == MZT_READ_SCOPE_SCROBBLERS) return mzt_ipc_fetch_scrobblers(c);
@@ -5394,6 +5420,10 @@ static void ipc_set_store_generation(mzt_ipc *c, const char *gen) {
     pl_lru_clear(c);
     clear_hist_prefetch(c);
     if (had_generation) {
+        mzt_ipc_files_cache_clear(c);
+        s->files_loaded = s->files_roots_loaded = false;
+        s->files_entry_count = s->files_root_count = 0U;
+        s->files_read = MZT_READ_IDLE;
         free_playlists_fields(s);
         s->playlist_count = 0U;
         s->playlists_loaded = false;
@@ -5516,13 +5546,6 @@ static void clear_hist_prefetch(mzt_ipc *c) {
     free(c->hist_prefetch.destinations);
     free(c->hist_prefetch.rows);
     memset(&c->hist_prefetch, 0, sizeof(c->hist_prefetch));
-}
-
-static void clear_files_prefetch(mzt_ipc *c) {
-    if (c == NULL) return;
-    free(c->files_prefetch.req_line);
-    free(c->files_prefetch.entries);
-    memset(&c->files_prefetch, 0, sizeof(c->files_prefetch));
 }
 
 static void clear_playlist_import_entries(mzt_playlist_import_result *r) {
@@ -5923,7 +5946,11 @@ static bool append_files_rows_buf(mzt_file_entry **entries, size_t *entry_count,
         const char *path = mzt_json_str(value, "");
         if (!path[0] || strlen(path) != mzt_json_len(value) || strlen(path) >= PATH_MAX) return false;
         mzt_file_entry *e = &(*entries)[(*entry_count)++];
-        *e = (mzt_file_entry){.is_dir = dir, .is_audio = audio};
+        /* Listings are compared bytewise, so padding must be zero too. */
+        memset(e, 0, sizeof(*e));
+        e->is_dir = dir;
+        e->is_audio = audio;
+        e->track_count = -1;
         copy_str(e->full_path, sizeof(e->full_path), path);
         const char *base = strrchr(path, '/');
         const char *name = base && base[1] ? base + 1 : path;
@@ -5938,7 +5965,13 @@ static bool append_files_rows_buf(mzt_file_entry **entries, size_t *entry_count,
             e->rating = track.effective_rating;
             e->size_bytes = track.file_size > 0 ? (uint64_t)track.file_size : 0U;
             e->unavailable = track.missing || track.ext_id[0] || track.ext_connection_id[0];
-        } else if (!dir) {
+            e->in_library = mzt_json_bool(mzt_json_get(row, "in_library"), false);
+        } else if (dir) {
+            const double beneath = mzt_json_num(mzt_json_get(row, "track_count"), -1);
+            if (beneath >= 0 && beneath <= 10000000) e->track_count = (int)beneath;
+            const char *cover = mzt_json_str(mzt_json_get(row, "representative_path"), "");
+            if (strlen(cover) < sizeof(e->cover_path)) copy_str(e->cover_path, sizeof(e->cover_path), cover);
+        } else {
             e->size_bytes = mzt_json_u64(mzt_json_get(row, "size"), 0U);
         }
     }
@@ -6002,104 +6035,670 @@ static bool apply_files_list_reply(mzt_ipc *c, const pending_req *pr, const mzt_
     return true;
 }
 
-static void promote_files_prefetch_to_visible(mzt_ipc *c) {
-    mzt_ipc_state *s = &c->st;
-    mzt_files_prefetch_buf *pf = &c->files_prefetch;
-    free(s->files_entries);
-    s->files_entries = pf->entries;
-    s->files_entry_count = pf->entry_count;
-    s->files_entry_cap = pf->entry_cap;
-    pf->entries = NULL;
-    pf->entry_count = 0U;
-    pf->entry_cap = 0U;
-    copy_str(s->files_mode, sizeof(s->files_mode), pf->mode);
-    copy_str(s->files_directory, sizeof(s->files_directory), pf->directory);
-    copy_str(s->files_parent_directory, sizeof(s->files_parent_directory), pf->parent_directory);
-    copy_str(c->files_listing_key, sizeof(c->files_listing_key), pf->listing_key);
-    c->files_system = pf->system_mode;
-    c->files_restart = false;
-    s->files_show_unsupported = pf->show_unsupported;
-    s->files_page_entries = pf->page_entries;
-    s->files_total = pf->total;
-    s->files_offset = pf->offset;
-    s->files_loaded = !pf->has_more;
-    s->files_read = MZT_READ_READY;
-    s->files_request_generation = pf->connection_generation;
-    /* Supersede any older in-flight ordinary files-list read and clear stale retry state. */
-    ++c->files_list_serial;
-    c->read_request_id[MZT_READ_SCOPE_FILES] = 0ULL;
-    free(c->read_retry[MZT_READ_SCOPE_FILES].line);
-    c->read_retry[MZT_READ_SCOPE_FILES] = (queued_reader_req){0};
-    s->read_failures[MZT_READ_SCOPE_FILES] = (mzt_read_failure){.has_data = s->files_loaded};
-    if (s->files_loaded) ++s->files_revision;
-    ++s->state_version;
-    clear_files_prefetch(c);
+/* ---- Folder cache ----
+ * Every folder read goes through a small queue of fetches. A fetch fills the
+ * cached listing directly while nothing complete is held for the folder;
+ * otherwise its pages are held aside and replace the listing at the end. */
+
+static bool files_same_folder(const char *a_dir, bool a_show, const char *b_dir, bool b_show) {
+    return a_show == b_show && strcmp(a_dir, b_dir) == 0;
 }
 
-static void apply_files_prefetch_reply(mzt_ipc *c, const pending_req *pr, const mzt_json *msg,
-                                       size_t raw_len) {
-    mzt_ipc_state *s = &c->st;
-    mzt_files_prefetch_buf *pf = &c->files_prefetch;
-    const bool adopted = pf->adopted && pf->adopted_list_serial == c->files_list_serial;
-    pf->inflight = false;
-    if (raw_len > 1024U * 1024U || pf->connection_generation != s->connection_generation) {
-        clear_files_prefetch(c);
-        if (adopted) s->files_read = MZT_READ_ERROR;
+static bool files_is_shown(const mzt_ipc *c, const char *directory, bool show_unsupported) {
+    return c->files != NULL && c->files->shown &&
+           files_same_folder(c->st.files_directory, c->st.files_show_unsupported, directory, show_unsupported);
+}
+
+static files_cached *files_cache_find(const mzt_ipc *c, const char *directory, bool show_unsupported) {
+    if (c->files == NULL) return NULL;
+    for (size_t i = 0U; i < c->files->count; ++i) {
+        files_cached *e = c->files->cached[i];
+        if (files_same_folder(e->listing.directory, e->listing.show_unsupported, directory, show_unsupported)) return e;
+    }
+    return NULL;
+}
+
+static files_fetch *files_fetch_find(const mzt_ipc *c, const char *directory, bool show_unsupported) {
+    if (c->files == NULL) return NULL;
+    for (size_t i = 0U; i < c->files->fetch_count; ++i) {
+        files_fetch *f = c->files->fetches[i];
+        if (files_same_folder(f->directory, f->show_unsupported, directory, show_unsupported)) return f;
+    }
+    return NULL;
+}
+
+static files_fetch *files_fetch_by_serial(const mzt_ipc *c, uint64_t serial) {
+    if (c->files == NULL) return NULL;
+    for (size_t i = 0U; i < c->files->fetch_count; ++i) {
+        if (c->files->fetches[i]->serial == serial) return c->files->fetches[i];
+    }
+    return NULL;
+}
+
+static void files_cached_free(files_cached *e) {
+    if (e == NULL) return;
+    free(e->listing.entries);
+    free(e);
+}
+
+static void files_fetch_remove(mzt_ipc *c, files_fetch *f) {
+    files_store *store = c->files;
+    for (size_t i = 0U; i < store->fetch_count; ++i) {
+        if (store->fetches[i] != f) continue;
+        store->fetches[i] = store->fetches[--store->fetch_count];
+        files_cached_free(f->build);
+        free(f);
         return;
     }
-    const char *mode = mzt_json_str(mzt_json_get(msg, "mode"), "");
-    const char *dir = mzt_json_str(mzt_json_get(msg, "directory"), NULL);
+}
+
+static void files_fetches_drop(mzt_ipc *c) {
+    if (c == NULL || c->files == NULL) return;
+    while (c->files->fetch_count > 0U) files_fetch_remove(c, c->files->fetches[0]);
+    if (c->files->shown && c->st.files_read == MZT_READ_LOADING) c->st.files_read = MZT_READ_IDLE;
+}
+
+void mzt_ipc_files_cache_clear(mzt_ipc *c) {
+    if (c == NULL || c->files == NULL) return;
+    files_fetches_drop(c);
+    for (size_t i = 0U; i < c->files->count; ++i) files_cached_free(c->files->cached[i]);
+    c->files->count = 0U;
+    c->files->shown = false;
+}
+
+static void files_cached_touch(files_store *store, files_cached *e) {
+    e->listing.used_seq = ++store->clock;
+    e->touched_ms = ipc_now_ms();
+}
+
+/* The shown folder, its ancestors, folders being read and folders on screen stay. */
+static bool files_cached_pinned(const mzt_ipc *c, const files_cached *e, double now_ms) {
+    const mzt_files_listing *l = &e->listing;
+    if (c->files->shown && l->show_unsupported == c->st.files_show_unsupported) {
+        const char *shown = c->st.files_directory;
+        size_t len = strlen(l->directory);
+        if (strncmp(shown, l->directory, len) == 0 &&
+            (shown[len] == '\0' || shown[len] == '/' || strcmp(l->directory, "/") == 0)) return true;
+    }
+    return now_ms - e->touched_ms < (double)FILES_DRAWN_MS ||
+           files_fetch_find(c, l->directory, l->show_unsupported) != NULL;
+}
+
+static void files_cache_trim(mzt_ipc *c) {
+    files_store *store = c->files;
+    const double now_ms = ipc_now_ms();
+    size_t bytes = 0U;
+    for (size_t i = 0U; i < store->count; ++i) {
+        bytes += sizeof(files_cached) + store->cached[i]->listing.cap * sizeof(mzt_file_entry);
+    }
+    while (bytes > (size_t)FILES_CACHE_MAX_BYTES) {
+        size_t victim = store->count;
+        for (size_t i = 0U; i < store->count; ++i) {
+            if (files_cached_pinned(c, store->cached[i], now_ms)) continue;
+            if (victim == store->count ||
+                store->cached[i]->listing.used_seq < store->cached[victim]->listing.used_seq) victim = i;
+        }
+        if (victim == store->count) return;
+        bytes -= sizeof(files_cached) + store->cached[victim]->listing.cap * sizeof(mzt_file_entry);
+        files_cached_free(store->cached[victim]);
+        store->cached[victim] = store->cached[--store->count];
+    }
+}
+
+static files_cached *files_cached_new(const char *directory, bool show_unsupported) {
+    files_cached *e = (files_cached *)calloc(1U, sizeof(*e));
+    if (e == NULL) return NULL;
+    copy_str(e->listing.directory, sizeof(e->listing.directory), directory);
+    e->listing.show_unsupported = show_unsupported;
+    return e;
+}
+
+static files_cached *files_cache_add(mzt_ipc *c, const char *directory, bool show_unsupported) {
+    files_store *store = c->files;
+    if (store->count >= store->cap) {
+        size_t ncap = store->cap == 0U ? 32U : store->cap * 2U;
+        files_cached **grown = (files_cached **)realloc(store->cached, ncap * sizeof(*grown));
+        if (grown == NULL) return NULL;
+        store->cached = grown;
+        store->cap = ncap;
+    }
+    files_cached *e = files_cached_new(directory, show_unsupported);
+    if (e == NULL) return NULL;
+    files_cached_touch(store, e);
+    store->cached[store->count++] = e;
+    return e;
+}
+
+static void files_cache_mark_stale(mzt_ipc *c) {
+    if (c->files == NULL) return;
+    for (size_t i = 0U; i < c->files->count; ++i) c->files->cached[i]->listing.checked_at_ms = 0.0;
+    for (size_t i = 0U; i < c->files->fetch_count; ++i) c->files->fetches[i]->stale = true;
+}
+
+static void files_cache_rate(mzt_ipc *c, const char *path, const char *conn_id, int rating) {
+    if (c->files == NULL || (conn_id != NULL && conn_id[0] != '\0')) return;
+    if (path == NULL || path[0] == '\0') path = c->st.current_path;
+    if (path[0] == '\0') return;
+    if (rating < 0 || rating > 100) rating = -1;
+    for (size_t i = 0U; i < c->files->count; ++i) {
+        mzt_files_listing *l = &c->files->cached[i]->listing;
+        for (size_t row = 0U; row < l->count; ++row) {
+            mzt_file_entry *entry = &l->entries[row];
+            if (!entry->is_audio || entry->rating == rating || strcmp(entry->full_path, path) != 0) continue;
+            entry->rating = rating;
+        }
+    }
+}
+
+/* Copies a listing into the state fields. Rows before `from` are already there
+ * when a page was appended to the listing on show. */
+static void files_publish(mzt_ipc *c, const files_cached *e, size_t from) {
+    mzt_ipc_state *s = &c->st;
+    const mzt_files_listing *l = &e->listing;
+    if (from != s->files_entry_count || from > l->count) from = 0U;
+    ++s->state_version;
+    if (l->count > s->files_entry_cap) {
+        size_t cap = s->files_entry_cap ? s->files_entry_cap : 64U;
+        while (cap < l->count) cap *= 2U;
+        mzt_file_entry *grown = (mzt_file_entry *)realloc(s->files_entries, cap * sizeof(*grown));
+        if (grown == NULL) {
+            s->files_entry_count = 0U;
+            s->files_loaded = false;
+            s->files_read = MZT_READ_ERROR;
+            mzt_read_failure *failure = &s->read_failures[MZT_READ_SCOPE_FILES];
+            failure->has_data = false;
+            failure->failed_request = c->next_request_id + 1U;
+            copy_str(failure->message, sizeof(failure->message), "Not enough memory to list this directory.");
+            return;
+        }
+        s->files_entries = grown;
+        s->files_entry_cap = cap;
+    }
+    if (l->count > from) {
+        memcpy(s->files_entries + from, l->entries + from, (l->count - from) * sizeof(*l->entries));
+    }
+    s->files_entry_count = l->count;
+    copy_str(s->files_parent_directory, sizeof(s->files_parent_directory), l->parent_directory);
+    s->files_page_entries = e->combined;
+    s->files_total = l->total;
+    s->files_offset = e->next_offset;
+    s->files_loaded = l->complete;
+    s->files_read = l->failed ? MZT_READ_ERROR : l->complete ? MZT_READ_READY : MZT_READ_LOADING;
+    mzt_read_failure *failure = &s->read_failures[MZT_READ_SCOPE_FILES];
+    *failure = (mzt_read_failure){.has_data = l->complete};
+    if (l->failed) {
+        failure->failed_request = e->failed_request;
+        copy_str(failure->message, sizeof(failure->message), e->error);
+    }
+    ++s->files_revision;
+}
+
+/* A check that found the held listing current. The rows on show stay as they are. */
+static void files_checked(mzt_ipc *c, files_cached *e, double checked_at_ms) {
+    mzt_ipc_state *s = &c->st;
+    e->listing.checked_at_ms = checked_at_ms;
+    e->listing.failed = false;
+    files_cached_touch(c->files, e);
+    if (!files_is_shown(c, e->listing.directory, e->listing.show_unsupported)) return;
+    if (s->files_read != MZT_READ_READY) {
+        s->files_read = MZT_READ_READY;
+        s->read_failures[MZT_READ_SCOPE_FILES] = (mzt_read_failure){.has_data = true};
+    }
+    /* The view may be waiting for the check itself, to say that a file is missing. */
+    ++s->state_version;
+}
+
+static void files_fetch_failed(mzt_ipc *c, files_fetch *f, uint64_t request, const char *message) {
+    files_cached *e = files_cache_find(c, f->directory, f->show_unsupported);
+    if (e == NULL) e = files_cache_add(c, f->directory, f->show_unsupported);
+    const bool shown = files_is_shown(c, f->directory, f->show_unsupported);
+    if (request == 0ULL) request = c->next_request_id + 1U;
+    if (e != NULL) {
+        e->listing.failed = true;
+        e->listing.checked_at_ms = f->asked_ms;
+        e->failed_request = request;
+        copy_str(e->error, sizeof(e->error), message);
+        files_cached_touch(c->files, e);
+    }
+    files_fetch_remove(c, f);
+    if (shown) {
+        mzt_read_failure *failure = &c->st.read_failures[MZT_READ_SCOPE_FILES];
+        c->st.files_read = MZT_READ_ERROR;
+        failure->failed_request = request;
+        failure->has_data = c->st.files_loaded;
+        copy_str(failure->message, sizeof(failure->message), message);
+        ++c->st.state_version;
+    }
+}
+
+static bool files_fetch_send(mzt_ipc *c, files_fetch *f) {
+    char qd[PATH_MAX * 6 + 4], qk[sizeof(((mzt_files_listing *)0)->listing_key) * 6U + 4U];
+    char guard[sizeof(qk) + 16U] = "", buf[sizeof(qd) + sizeof(guard) + 256U];
+    const files_cached *held = files_cache_find(c, f->directory, f->show_unsupported);
+    f->keyed = false;
+    if (f->offset > 0) {
+        const files_cached *base = f->build != NULL ? f->build : held;
+        if (base != NULL && base->listing.listing_key[0] != '\0') {
+            if (mzt_json_quote(base->listing.listing_key, qk, sizeof(qk)) == 0U) return false;
+            snprintf(guard, sizeof(guard), ",\"basis\":%s", qk);
+        }
+    } else {
+        /* The key names the members of the folder, so a listing whose details may
+         * have changed is read in full. */
+        if (held != NULL && held->listing.complete && held->listing.checked_at_ms > 0.0 &&
+            held->listing.listing_key[0] != '\0' && !f->restarted) {
+            if (mzt_json_quote(held->listing.listing_key, qk, sizeof(qk)) == 0U) return false;
+            snprintf(guard, sizeof(guard), ",\"if_key\":%s", qk);
+            f->keyed = true;
+        }
+        f->stale = false;
+    }
+    if (mzt_json_quote(f->directory, qd, sizeof(qd)) == 0U) return false;
+    int n = snprintf(buf, sizeof(buf),
+                     "{\"command\":\"files-list\",\"args\":{\"mode\":\"system\",\"directory\":%s,"
+                     "\"offset\":%d,\"limit\":%d,\"page_entries\":true,\"show_unsupported\":%s%s}}",
+                     qd, f->offset, (int)FILES_FOLDER_PAGE, f->show_unsupported ? "true" : "false", guard);
+    if (n < 0 || (size_t)n >= sizeof(buf)) return false;
+    return send_json_line_full(c, buf, REQ_FILES_FOLDER, f->offset, FILES_FOLDER_PAGE,
+                               (int64_t)f->serial, NULL, NULL);
+}
+
+/* Urgent folders go first, then the most recently asked for. */
+static void files_fetch_pump(mzt_ipc *c) {
+    while (c->files != NULL && c->fd >= 0) {
+        files_fetch *next = NULL;
+        int in_flight = 0;
+        for (size_t i = 0U; i < c->files->fetch_count; ++i) {
+            files_fetch *f = c->files->fetches[i];
+            if (f->sent) {
+                ++in_flight;
+            } else if (next == NULL || (f->urgent && !next->urgent) ||
+                       (f->urgent == next->urgent && f->order > next->order)) {
+                next = f;
+            }
+        }
+        if (next == NULL || in_flight >= FILES_FETCH_IN_FLIGHT) return;
+        const uint64_t serial = next->serial;
+        next->sent = true;
+        if (files_fetch_send(c, next)) continue;
+        /* A write error disconnects, which already dropped every fetch. */
+        next = files_fetch_by_serial(c, serial);
+        if (next != NULL) files_fetch_failed(c, next, 0ULL, "Could not request the directory listing.");
+        return;
+    }
+}
+
+static int files_summary_count(const mzt_json *summary, const char *name) {
+    const double value = mzt_json_num(mzt_json_get(summary, name), -1);
+    return value >= 0 && value <= 10000000 ? (int)value : -1;
+}
+
+static void files_summary_read(mzt_files_summary *out, const mzt_json *summary) {
+    memset(out, 0, sizeof(*out));
+    const bool given = summary != NULL && summary->type == MZT_JSON_OBJECT;
+    out->valid = given;
+    out->track_count = out->dir_count = out->other_count = out->in_library_count = -1;
+    out->duration_sec = -1.0;
+    if (!given) return;
+    out->track_count = files_summary_count(summary, "track_count");
+    out->dir_count = files_summary_count(summary, "dir_count");
+    out->other_count = files_summary_count(summary, "other_count");
+    out->in_library_count = files_summary_count(summary, "in_library_count");
+    const double length_ms = mzt_json_num(mzt_json_get(summary, "duration_ms"), -1);
+    if (length_ms >= 0) out->duration_sec = length_ms / 1000.0;
+    out->size_bytes = mzt_json_u64(mzt_json_get(summary, "size_bytes"), 0ULL);
+    const char *cover = mzt_json_str(mzt_json_get(summary, "representative_path"), "");
+    if (strlen(cover) < sizeof(out->cover_path)) copy_str(out->cover_path, sizeof(out->cover_path), cover);
+    copy_str(out->title, sizeof(out->title), mzt_json_str(mzt_json_get(summary, "title"), ""));
+    copy_str(out->artist, sizeof(out->artist), mzt_json_str(mzt_json_get(summary, "artist"), ""));
+    copy_str(out->codec, sizeof(out->codec), mzt_json_str(mzt_json_get(summary, "codec"), ""));
+    const mzt_json *year = mzt_json_get(summary, "year");
+    if (year != NULL && year->type == MZT_JSON_STRING) {
+        copy_str(out->year, sizeof(out->year), mzt_json_str(year, ""));
+    } else {
+        const int number = files_summary_count(summary, "year");
+        if (number > 0) snprintf(out->year, sizeof(out->year), "%d", number);
+    }
+    const int rate = files_summary_count(summary, "sample_rate_hz");
+    const int depth = files_summary_count(summary, "bit_depth");
+    const int rating = files_summary_count(summary, "average_rating");
+    out->sample_rate_hz = rate > 0 ? rate : 0;
+    out->bit_depth = depth > 0 ? depth : 0;
+    out->average_rating = rating > 0 ? rating : 0;
+}
+
+/* Members the runtime did not send come from the rows received so far. */
+static void files_summary_fill(files_cached *e) {
+    mzt_files_listing *l = &e->listing;
+    int tracks = 0, dirs = 0, other = 0, in_library = 0;
+    double duration = 0.0;
+    uint64_t bytes = 0U;
+    const char *cover = "";
+    for (size_t i = 0U; i < l->count; ++i) {
+        const mzt_file_entry *entry = &l->entries[i];
+        if (entry->is_dir) {
+            ++dirs;
+        } else if (entry->is_audio) {
+            ++tracks;
+            if (entry->in_library) ++in_library;
+            if (entry->duration_sec > 0.0) duration += entry->duration_sec;
+            bytes += entry->size_bytes;
+            if (cover[0] == '\0' && strlen(entry->full_path) < sizeof(l->summary.cover_path)) cover = entry->full_path;
+        } else {
+            ++other;
+        }
+    }
+    l->summary = e->given;
+    l->summary.valid = e->given.valid || l->complete;
+    if (l->summary.track_count < 0) l->summary.track_count = tracks;
+    if (l->summary.dir_count < 0) l->summary.dir_count = dirs;
+    if (l->summary.other_count < 0) l->summary.other_count = other;
+    if (l->summary.in_library_count < 0) l->summary.in_library_count = in_library;
+    if (l->summary.duration_sec < 0.0) l->summary.duration_sec = duration;
+    if (l->summary.size_bytes == 0U) l->summary.size_bytes = bytes;
+    if (l->summary.cover_path[0] == '\0') copy_str(l->summary.cover_path, sizeof(l->summary.cover_path), cover);
+}
+
+static bool files_same_summary(const mzt_files_summary *a, const mzt_files_summary *b) {
+    return a->valid == b->valid && a->track_count == b->track_count && a->dir_count == b->dir_count &&
+           a->other_count == b->other_count && a->in_library_count == b->in_library_count &&
+           fabs(a->duration_sec - b->duration_sec) < 0.0005 && a->size_bytes == b->size_bytes &&
+           a->sample_rate_hz == b->sample_rate_hz && a->bit_depth == b->bit_depth &&
+           a->average_rating == b->average_rating && strcmp(a->cover_path, b->cover_path) == 0 &&
+           strcmp(a->title, b->title) == 0 && strcmp(a->artist, b->artist) == 0 &&
+           strcmp(a->year, b->year) == 0 && strcmp(a->codec, b->codec) == 0;
+}
+
+static bool files_same_listing(const mzt_files_listing *a, const mzt_files_listing *b) {
+    return a->complete && b->complete && a->offline == b->offline && a->total == b->total &&
+           a->count == b->count && strcmp(a->parent_directory, b->parent_directory) == 0 &&
+           files_same_summary(&a->summary, &b->summary) &&
+           (a->count == 0U || memcmp(a->entries, b->entries, a->count * sizeof(*a->entries)) == 0);
+}
+
+static void files_fetch_restart(files_fetch *f) {
+    f->restarted = true;
+    f->offset = 0;
+    files_cached_free(f->build);
+    f->build = NULL;
+}
+
+static void apply_files_folder_page(mzt_ipc *c, files_fetch *f, const pending_req *pr, const mzt_json *msg,
+                                    size_t raw_len) {
+    static const char *const bad_page = "Directory changed or page incomplete. Retry to reload.";
+    files_cached *held = files_cache_find(c, f->directory, f->show_unsupported);
+    if (mzt_json_bool(mzt_json_get(msg, "unchanged"), false)) {
+        if (f->offset == 0 && f->keyed && held != NULL && held->listing.complete) {
+            const double checked = f->stale ? 0.0 : f->asked_ms;
+            files_fetch_remove(c, f);
+            files_checked(c, held, checked);
+        } else if (!f->restarted) {
+            files_fetch_restart(f);
+        } else {
+            files_fetch_failed(c, f, pr->req_id, bad_page);
+        }
+        return;
+    }
+    const mzt_json *dir_value = mzt_json_get(msg, "directory");
+    const char *dir = mzt_json_str(dir_value, "");
     const char *parent = mzt_json_str(mzt_json_get(msg, "parent_directory"), "");
     const mzt_json *dirs = mzt_json_get(msg, "directories");
     const mzt_json *tracks = mzt_json_get(msg, "tracks");
     const mzt_json *other = mzt_json_get(msg, "unsupported_files");
+    const mzt_json *more = mzt_json_get(msg, "has_more");
+    const mzt_json *key_value = mzt_json_get(msg, "listing_key");
+    const char *key = mzt_json_str(key_value, "");
     const bool combined = mzt_json_bool(mzt_json_get(msg, "page_entries"), false);
-    const char *key = mzt_json_str(mzt_json_get(msg, "listing_key"), "");
-    if (!dirs || dirs->type != MZT_JSON_ARRAY || !tracks || tracks->type != MZT_JSON_ARRAY ||
-        (other && other->type != MZT_JSON_ARRAY) || (!pf->show_unsupported && mzt_json_len(other)) ||
-        (combined && (!*key || strlen(key) >= sizeof(pf->listing_key) ||
-                      strlen(key) != mzt_json_len(mzt_json_get(msg, "listing_key")))) ||
-        !dir || strlen(dir) >= PATH_MAX || strlen(parent) >= PATH_MAX ||
-        mzt_json_len(mzt_json_get(msg, "directory")) != strlen(dir) ||
-        strcmp(mode, pf->system_mode ? "system" : "library") ||
-        ((!pf->system_mode || pf->req_directory[0]) && strcmp(dir, pf->req_directory))) {
-        clear_files_prefetch(c);
-        if (adopted) s->files_read = MZT_READ_ERROR;
-        return;
-    }
     const double total = mzt_json_num(mzt_json_get(msg, "total_count"), -1);
+    const int off = f->offset;
     size_t count = mzt_json_len(tracks);
     if (combined) count += mzt_json_len(dirs) + mzt_json_len(other);
-    const mzt_json *more = mzt_json_get(msg, "has_more");
-    if (mzt_json_num(mzt_json_get(msg, "offset"), -1) != 0 ||
-        count > (size_t)pr->req_limit || total < (double)count || total > 10000000 || floor(total) != total ||
-        !more || more->type != MZT_JSON_BOOL || more->u.b != ((double)count < total) ||
+    if (raw_len > 1024U * 1024U || !dirs || dirs->type != MZT_JSON_ARRAY ||
+        !tracks || tracks->type != MZT_JSON_ARRAY || (other && other->type != MZT_JSON_ARRAY) ||
+        (!f->show_unsupported && mzt_json_len(other)) ||
+        (combined && key[0] == '\0') || strlen(key) >= sizeof(held->listing.listing_key) ||
+        (key[0] != '\0' && strlen(key) != mzt_json_len(key_value)) ||
+        strlen(parent) >= PATH_MAX || mzt_json_len(dir_value) != strlen(dir) ||
+        strcmp(dir, f->directory) != 0 || strcmp(mzt_json_str(mzt_json_get(msg, "mode"), ""), "system") != 0 ||
+        mzt_json_num(mzt_json_get(msg, "offset"), -1) != off || count > (size_t)FILES_FOLDER_PAGE ||
+        total < off + (double)count || total > 10000000 || floor(total) != total ||
+        !more || more->type != MZT_JSON_BOOL || more->u.b != (off + (double)count < total) ||
         (more->u.b && !count)) {
-        clear_files_prefetch(c);
-        if (adopted) s->files_read = MZT_READ_ERROR;
+        files_fetch_failed(c, f, pr->req_id, bad_page);
         return;
     }
-    pf->entry_count = 0U;
-    if (!append_files_rows_buf(&pf->entries, &pf->entry_count, &pf->entry_cap, dirs, true, false) ||
-        (pf->show_unsupported &&
-         !append_files_rows_buf(&pf->entries, &pf->entry_count, &pf->entry_cap, other, false, false)) ||
-        !append_files_rows_buf(&pf->entries, &pf->entry_count, &pf->entry_cap, tracks, false, true)) {
-        clear_files_prefetch(c);
-        if (adopted) s->files_read = MZT_READ_ERROR;
+
+    files_cached *target = NULL;
+    if (off > 0) {
+        target = f->build != NULL ? f->build : (held != NULL && !held->listing.complete ? held : NULL);
+        if (target == NULL || target->next_offset != off || target->combined != combined ||
+            target->listing.total != (int)total || strcmp(target->listing.listing_key, key) != 0) {
+            if (f->restarted) files_fetch_failed(c, f, pr->req_id, bad_page);
+            else files_fetch_restart(f);
+            return;
+        }
+    } else {
+        files_cached_free(f->build);
+        f->build = NULL;
+        if (held != NULL && (held->listing.complete || held->listing.count > 0U)) {
+            f->build = files_cached_new(f->directory, f->show_unsupported);
+            target = f->build;
+        } else {
+            target = held != NULL ? held : files_cache_add(c, f->directory, f->show_unsupported);
+        }
+        if (target == NULL) {
+            files_fetch_failed(c, f, pr->req_id, "Not enough memory to list this directory.");
+            return;
+        }
+        copy_str(target->listing.parent_directory, sizeof(target->listing.parent_directory), parent);
+        copy_str(target->listing.listing_key, sizeof(target->listing.listing_key), key);
+        target->listing.total = (int)total;
+        target->listing.offline = mzt_json_bool(mzt_json_get(msg, "offline"), false);
+        target->combined = combined;
+        files_summary_read(&target->given, mzt_json_get(msg, "summary"));
+    }
+
+    mzt_files_listing *l = &target->listing;
+    const size_t before = l->count;
+    /* A runtime without entry pages repeats every folder and sidecar with each track page. */
+    if (((off == 0 || combined) &&
+         (!append_files_rows_buf(&l->entries, &l->count, &l->cap, dirs, true, false) ||
+          (f->show_unsupported && !append_files_rows_buf(&l->entries, &l->count, &l->cap, other, false, false)))) ||
+        !append_files_rows_buf(&l->entries, &l->count, &l->cap, tracks, false, true)) {
+        l->count = before;
+        files_fetch_failed(c, f, pr->req_id, bad_page);
         return;
     }
-    copy_str(pf->mode, sizeof(pf->mode), mode);
-    copy_str(pf->directory, sizeof(pf->directory), dir);
-    copy_str(pf->parent_directory, sizeof(pf->parent_directory), parent);
-    copy_str(pf->listing_key, sizeof(pf->listing_key), key);
-    pf->page_entries = combined;
-    pf->total = (int)total;
-    pf->offset = (int)count;
-    pf->has_more = more->u.b;
-    pf->valid = true;
-    if (adopted) {
-        promote_files_prefetch_to_visible(c);
+    f->offset = target->next_offset = off + (int)count;
+    l->failed = false;
+    l->complete = !more->u.b;
+    l->checked_at_ms = f->stale ? 0.0 : f->asked_ms;
+    const bool aside = f->build != NULL;
+    if (!aside || l->complete) files_summary_fill(target);
+    if (l->complete && l->count > 0U && l->cap > l->count) {
+        mzt_file_entry *fit = (mzt_file_entry *)realloc(l->entries, l->count * sizeof(*fit));
+        if (fit != NULL) {
+            l->entries = fit;
+            l->cap = l->count;
+        }
     }
+    if (aside && !l->complete) return;
+
+    const bool complete = l->complete;
+    size_t from = before;
+    if (aside) {
+        /* The held listing stays put: only its contents are replaced. */
+        if (held != NULL && files_same_listing(&held->listing, l)) {
+            const double checked = l->checked_at_ms;
+            copy_str(held->listing.listing_key, sizeof(held->listing.listing_key), l->listing_key);
+            files_fetch_remove(c, f);
+            files_checked(c, held, checked);
+            return;
+        }
+        if (held == NULL) held = files_cache_add(c, f->directory, f->show_unsupported);
+        if (held == NULL) {
+            files_fetch_failed(c, f, pr->req_id, "Not enough memory to list this directory.");
+            return;
+        }
+        free(held->listing.entries);
+        *held = *target;
+        free(f->build);
+        f->build = NULL;
+        target = held;
+        from = 0U;
+    }
+    files_cached_touch(c->files, target);
+    if (files_is_shown(c, f->directory, f->show_unsupported)) files_publish(c, target, from);
+    if (complete) {
+        files_fetch_remove(c, f);
+        files_cache_trim(c);
+    }
+}
+
+static void apply_files_folder_reply(mzt_ipc *c, const pending_req *pr, const mzt_json *msg,
+                                     size_t raw_len, bool ok) {
+    files_fetch *f = files_fetch_by_serial(c, (uint64_t)pr->aux_id);
+    if (f == NULL) return;
+    f->sent = false;
+    if (ok) {
+        apply_files_folder_page(c, f, pr, msg, raw_len);
+    } else if (f->offset > 0 && !f->restarted &&
+               !strcmp(mzt_json_str(mzt_json_get(msg, "code"), ""), "invalid-request")) {
+        /* The folder shrank below this page since its first pages arrived. */
+        files_fetch_restart(f);
+    } else {
+        files_fetch_failed(c, f, pr->req_id, mzt_json_str(mzt_json_get(msg, "error"), "IPC request rejected"));
+    }
+    files_fetch_pump(c);
+}
+
+static files_store *files_store_get(mzt_ipc *c) {
+    if (c->files == NULL) c->files = (files_store *)calloc(1U, sizeof(*c->files));
+    return c->files;
+}
+
+const mzt_files_listing *mzt_ipc_files_cached(const mzt_ipc *c, const char *directory, bool show_unsupported) {
+    if (c == NULL || directory == NULL) return NULL;
+    files_cached *e = files_cache_find(c, directory, show_unsupported);
+    if (e == NULL) return NULL;
+    files_cached_touch(c->files, e);
+    return &e->listing;
+}
+
+bool mzt_ipc_files_reading(const mzt_ipc *c, const char *directory, bool show_unsupported) {
+    return c != NULL && directory != NULL && files_fetch_find(c, directory, show_unsupported) != NULL;
+}
+
+static void files_want(mzt_ipc *c, const char *directory, bool show_unsupported, bool urgent, bool again,
+                       double now_ms) {
+    if (c == NULL || c->st.conn != MZT_CONN_CONNECTED || directory == NULL || directory[0] != '/' ||
+        strlen(directory) >= PATH_MAX) return;
+    files_store *store = files_store_get(c);
+    if (store == NULL) return;
+    files_fetch *f = files_fetch_find(c, directory, show_unsupported);
+    if (f != NULL) {
+        if (urgent) {
+            f->urgent = true;
+            f->order = ++store->clock;
+        }
+        return;
+    }
+    if (now_ms < 1.0) now_ms = 1.0;
+    const files_cached *e = files_cache_find(c, directory, show_unsupported);
+    const double checked = e != NULL ? e->listing.checked_at_ms : 0.0;
+    if (!again && e != NULL && (e->listing.complete || e->listing.failed) && checked > 0.0 &&
+        now_ms >= checked && now_ms - checked < (double)FILES_RECHECK_MS) return;
+    if (store->fetch_count >= (size_t)FILES_FETCH_MAX) {
+        files_fetch *drop = NULL;
+        for (size_t i = 0U; i < store->fetch_count; ++i) {
+            files_fetch *w = store->fetches[i];
+            if (w->sent || (w->urgent && !urgent) || files_is_shown(c, w->directory, w->show_unsupported)) continue;
+            if (drop == NULL || (!w->urgent && drop->urgent) ||
+                (w->urgent == drop->urgent && w->order < drop->order)) drop = w;
+        }
+        if (drop == NULL) return;
+        files_fetch_remove(c, drop);
+    }
+    f = (files_fetch *)calloc(1U, sizeof(*f));
+    if (f == NULL) return;
+    copy_str(f->directory, sizeof(f->directory), directory);
+    f->show_unsupported = show_unsupported;
+    f->urgent = urgent;
+    f->order = ++store->clock;
+    f->serial = f->order;
+    f->asked_ms = now_ms;
+    /* An interrupted read resumes where it stopped. */
+    if (e != NULL && !e->listing.complete && checked > 0.0) f->offset = e->next_offset;
+    store->fetches[store->fetch_count++] = f;
+    if (files_is_shown(c, directory, show_unsupported) && !(e != NULL && e->listing.complete)) {
+        c->st.files_read = MZT_READ_LOADING;
+        c->st.read_failures[MZT_READ_SCOPE_FILES] = (mzt_read_failure){0};
+        ++c->st.state_version;
+    }
+    files_fetch_pump(c);
+}
+
+void mzt_ipc_files_want(mzt_ipc *c, const char *directory, bool show_unsupported, bool urgent, double now_ms) {
+    files_want(c, directory, show_unsupported, urgent, false, now_ms);
+}
+
+void mzt_ipc_files_recheck(mzt_ipc *c, const char *directory, bool show_unsupported, double now_ms) {
+    files_want(c, directory, show_unsupported, true, true, now_ms);
+}
+
+bool mzt_ipc_files_show(mzt_ipc *c, const char *directory, bool show_unsupported) {
+    if (c == NULL || c->st.conn != MZT_CONN_CONNECTED || directory == NULL || directory[0] != '/' ||
+        strlen(directory) >= PATH_MAX) return false;
+    files_store *store = files_store_get(c);
+    if (store == NULL) return false;
+    mzt_ipc_state *s = &c->st;
+    if (files_is_shown(c, directory, show_unsupported) &&
+        s->files_request_generation == s->connection_generation) return true;
+    /* Replies to reads that fill the state fields themselves must not replace this folder. */
+    ++c->files_list_serial;
+    c->read_request_id[MZT_READ_SCOPE_FILES] = 0ULL;
+    free(c->read_retry[MZT_READ_SCOPE_FILES].line);
+    c->read_retry[MZT_READ_SCOPE_FILES] = (queued_reader_req){0};
+    c->files_system = true;
+    c->files_restart = false;
+    if (directory != s->files_directory) copy_str(s->files_directory, sizeof(s->files_directory), directory);
+    copy_str(s->files_mode, sizeof(s->files_mode), "system");
+    s->files_show_unsupported = show_unsupported;
+    s->files_request_generation = s->connection_generation;
+    store->shown = true;
+    s->files_entry_count = 0U;
+    files_cached *e = files_cache_find(c, s->files_directory, show_unsupported);
+    if (e != NULL) {
+        files_cached_touch(store, e);
+        files_publish(c, e, 0U);
+        return true;
+    }
+    s->files_parent_directory[0] = '\0';
+    s->files_offset = 0;
+    s->files_total = 0;
+    s->files_page_entries = false;
+    s->files_loaded = false;
+    s->files_read = MZT_READ_LOADING;
+    s->read_failures[MZT_READ_SCOPE_FILES] = (mzt_read_failure){0};
+    ++s->state_version;
+    return true;
+}
+
+static bool files_shown_retry(mzt_ipc *c) {
+    mzt_ipc_state *s = &c->st;
+    if (s->files_read != MZT_READ_ERROR || s->conn != MZT_CONN_CONNECTED ||
+        files_fetch_find(c, s->files_directory, s->files_show_unsupported) != NULL) return false;
+    files_cached *e = files_cache_find(c, s->files_directory, s->files_show_unsupported);
+    /* The user asked, so the recent check does not hold the request back. */
+    if (e != NULL) {
+        e->listing.failed = false;
+        if (e->listing.complete) e->listing.checked_at_ms = 0.0;
+    }
+    s->files_read = MZT_READ_LOADING;
+    s->read_failures[MZT_READ_SCOPE_FILES] = (mzt_read_failure){.has_data = s->files_loaded};
+    ++s->state_version;
+    mzt_ipc_files_want(c, s->files_directory, s->files_show_unsupported, true, ipc_now_ms());
+    return files_fetch_find(c, s->files_directory, s->files_show_unsupported) != NULL;
 }
 
 static void parse_history_row_obj(const mzt_json *it, int idx, const char *generation,
@@ -9463,6 +10062,7 @@ static bool handle_control_message(mzt_ipc *c, const mzt_json *msg, const char *
                 bool ck_has_library = json_array_has_str(ck, "library");
                 if (ck_has_library || (!has_ck && !is_progress_only_ev)) {
                     s->library_push_rev++;
+                    files_cache_mark_stale(c);
                 }
                 if (json_array_has_str(ck, "annotations")) c->now_preference.refresh = true;
                 if (json_array_has_str(ck, "analysis")) s->analysis_push_rev++;
@@ -9496,11 +10096,13 @@ static bool handle_control_message(mzt_ipc *c, const mzt_json *msg, const char *
                     }
                 }
                 if (json_array_has_str(ck, "rating") || json_array_has_str(ck, "ratings")) {
+                    files_cache_mark_stale(c);
                     const char *rpath = mzt_json_str(mzt_json_get(msg, "path"), NULL);
                     if (rpath != NULL && rpath[0] != '\0' && mzt_json_get(msg, "effective_rating") != NULL) {
                         int rval = parse_optional_rating(msg, "effective_rating");
                         const char *rconn = mzt_json_str(mzt_json_get(msg, "extension_connection_id"), NULL);
                         apply_track_rating_everywhere(s, rpath, NULL, NULL, rconn, rval);
+                        files_cache_rate(c, rpath, rconn, rval);
                     }
                 }
             }
@@ -9826,7 +10428,6 @@ static bool handle_control_message(mzt_ipc *c, const mzt_json *msg, const char *
         (pr.kind == REQ_PLAYLISTS_LIST && (uint64_t)pr.aux_id != c->pl_list_serial) ||
         (pr.kind == REQ_PLAYLIST_TRACKS && parse_u64_key(pr.aux_key) != c->pl_tracks.serial) ||
         (pr.kind == REQ_PLAYLIST_PREFETCH && parse_u64_key(pr.aux_key) != c->pl_prefetch.serial) ||
-        (pr.kind == REQ_FILES_PREFETCH && (uint64_t)pr.aux_id != c->files_prefetch.serial) ||
         (pr.kind == REQ_HISTORY_PREFETCH && (uint64_t)pr.aux_id != c->hist_prefetch.serial)) return true;
 
     mzt_read_scope scope = read_scope(pr.kind);
@@ -9871,6 +10472,10 @@ static bool handle_control_message(mzt_ipc *c, const mzt_json *msg, const char *
             ((pr.kind == REQ_QUEUE || pr.kind == REQ_LIB_TRACKS) && (!tracks || tracks->type != MZT_JSON_ARRAY)))
             s->startup_reply_invalid = true;
     }
+    if (pr.kind == REQ_FILES_FOLDER) {
+        apply_files_folder_reply(c, &pr, msg, raw_len, ok);
+        return true;
+    }
     if (pr.kind == REQ_FILES_LIST && !ok) s->files_read = MZT_READ_ERROR;
     if (pr.kind == REQ_PLAYLISTS_LIST && !ok) clear_playlists_list_stage(c);
     if (pr.kind == REQ_PLAYLIST_TRACKS && !ok) clear_playlist_tracks_stage(c);
@@ -9883,20 +10488,6 @@ static bool handle_control_message(mzt_ipc *c, const mzt_json *msg, const char *
             record_playlist_read_failure(s, MZT_READ_SCOPE_PLAYLIST_TRACKS, pr.req_id,
                                          playlist_tracks_match_loaded(s, pr.aux_id, pr.aux_str),
                                          mzt_json_str(mzt_json_get(msg, "error"), "IPC request rejected"));
-        }
-        return true;
-    }
-    if (pr.kind == REQ_FILES_PREFETCH && !ok) {
-        bool adopted = c->files_prefetch.adopted &&
-                       c->files_prefetch.adopted_list_serial == c->files_list_serial;
-        clear_files_prefetch(c);
-        if (adopted) {
-            s->files_read = MZT_READ_ERROR;
-            mzt_read_failure *failed = &s->read_failures[MZT_READ_SCOPE_FILES];
-            failed->failed_request = pr.req_id;
-            failed->has_data = s->files_loaded;
-            copy_str(failed->message, sizeof(failed->message),
-                     mzt_json_str(mzt_json_get(msg, "error"), "IPC request rejected"));
         }
         return true;
     }
@@ -10144,11 +10735,13 @@ static bool handle_control_message(mzt_ipc *c, const mzt_json *msg, const char *
             if (!has_pending_rate_for_target(c, pr.aux_key, pr.aux_str)) {
                 if (pr.aux_key[0] != '\0' || pr.aux_id >= -1) {
                     apply_track_rating_everywhere(s, t_path, NULL, NULL, t_conn, (int)pr.aux_id);
+                    files_cache_rate(c, t_path, t_conn, (int)pr.aux_id);
                 }
                 if (c->st.conn == MZT_CONN_CONNECTED) {
                     (void)mzt_ipc_fetch_status(c);
                     c->queue_refresh_needed = true;
                     s->library_push_rev++;
+                    files_cache_mark_stale(c);
                 }
             }
         } else if (pr.kind == REQ_ACTIVE_TRACK_DETAILS || pr.kind == REQ_PROPERTIES_DETAILS) {
@@ -10521,6 +11114,7 @@ static bool handle_control_message(mzt_ipc *c, const mzt_json *msg, const char *
             update_pending_rate_baselines(c, eff_path, eff_conn, val);
             if (!has_pending_rate_for_target(c, eff_path, eff_conn)) {
                 apply_track_rating_everywhere(s, eff_path, NULL, NULL, eff_conn, val);
+                files_cache_rate(c, eff_path, eff_conn, val);
             }
         }
         break;
@@ -10644,9 +11238,7 @@ static bool handle_control_message(mzt_ipc *c, const mzt_json *msg, const char *
         }
         s->read_failures[MZT_READ_SCOPE_FILES].has_data = s->files_loaded;
         break;
-    case REQ_FILES_PREFETCH:
-        apply_files_prefetch_reply(c, &pr, msg, raw_len);
-        break;
+    case REQ_FILES_FOLDER: break; /* applied before this switch */
     case REQ_HISTORY_LIST:
         apply_history_list_reply(c, &pr, msg);
         break;
@@ -11486,7 +12078,10 @@ void mzt_ipc_destroy(mzt_ipc *c) {
     c->pl_prefetch_req_line = NULL;
     pl_lru_clear(c);
     clear_hist_prefetch(c);
-    clear_files_prefetch(c);
+    mzt_ipc_files_cache_clear(c);
+    if (c->files != NULL) free(c->files->cached);
+    free(c->files);
+    c->files = NULL;
     free_playlists_fields(&c->st);
     free(c->st.playlists);
     free(c->st.snapshots);
@@ -11654,7 +12249,7 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     c->pl_prefetch_adopted = false;
     pl_lru_clear(c);
     clear_hist_prefetch(c);
-    clear_files_prefetch(c);
+    mzt_ipc_files_cache_clear(c);
     c->ext_disk_prefetched = false;
     c->ext_open_preserve_disk_prefetch = false;
     c->ext_disk_prefetch_id[0] = '\0';
@@ -11789,6 +12384,10 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     mzt_ipc_fetch_diagnostics(c);
     c->st.state_version++;
     return true;
+}
+
+void mzt_ipc_smoke_advance_expiry(mzt_ipc *c, double ms) {
+    c->smoke_expiry_ms = ms;
 }
 
 bool mzt_ipc_attach_smoke_socket(mzt_ipc *c, int fd) {
@@ -12416,6 +13015,9 @@ bool mzt_ipc_poll(mzt_ipc *c, int timeout_ms) {
                     if (doc != NULL) {
                         if (handle_message(c, doc, c->rx_buf + consumed, line_len)) changed = true;
                         mzt_json_free(doc);
+                        /* A reply that sends the next request can meet a closed socket. The
+                         * cleanup emptied the receive buffer, so its offsets no longer hold. */
+                        if (c->fd < 0) return true;
                     }
                 }
                 consumed += line_len + 1U;
@@ -12438,8 +13040,9 @@ bool mzt_ipc_poll(mzt_ipc *c, int timeout_ms) {
     }
 
     if (c->pending_count > 0U) {
-        double now_ms = ipc_now_ms();
+        double now_ms = ipc_now_ms() + c->smoke_expiry_ms;
         size_t w = 0U;
+        bool folder_expired = false;
         for (size_t i = 0U; i < c->pending_count; ++i) {
             pending_req *req = &c->pending[i];
             bool is_art = (req->kind == REQ_ARTWORK_LOCAL || req->kind == REQ_ARTWORK_CURRENT ||
@@ -12452,6 +13055,14 @@ bool mzt_ipc_poll(mzt_ipc *c, int timeout_ms) {
                 }
                 if (req->kind == REQ_QUEUE) c->queue_slice_inflight = false;
                 if (is_reader_req(req->kind)) c->reader_inflight = false;
+                if (req->kind == REQ_FILES_FOLDER) {
+                    files_fetch *f = files_fetch_by_serial(c, (uint64_t)req->aux_id);
+                    if (f != NULL) {
+                        f->asked_ms = now_ms;
+                        files_fetch_failed(c, f, req->req_id, "The folder did not answer in time.");
+                        folder_expired = true;
+                    }
+                }
                 if (req->backlog_ids != NULL) {
                     free(req->backlog_ids);
                     req->backlog_ids = NULL;
@@ -12464,6 +13075,7 @@ bool mzt_ipc_poll(mzt_ipc *c, int timeout_ms) {
             w++;
         }
         c->pending_count = w;
+        if (folder_expired) files_fetch_pump(c);
     }
 
     pump_reader_queue(c);
@@ -15271,9 +15883,7 @@ bool mzt_ipc_fetch_files_page(mzt_ipc *c, const char *mode, const char *director
     int64_t serial = c->files_list_serial + 1;
     if (!send_json_line_full(c, buf, REQ_FILES_LIST, offset, limit, serial, NULL, NULL)) return false;
     c->files_list_serial = serial;
-    c->files_prefetch.adopted = false;
-    c->files_prefetch.adopted_list_serial = 0;
-    if (c->files_prefetch.valid) clear_files_prefetch(c);
+    if (c->files != NULL) c->files->shown = false;
     c->files_system = system;
     c->files_restart = false;
     s->files_read = MZT_READ_LOADING;
@@ -15288,105 +15898,6 @@ bool mzt_ipc_fetch_files_page(mzt_ipc *c, const char *mode, const char *director
         s->files_request_generation = s->connection_generation;
     }
     return true;
-}
-
-static bool files_prefetch_matches(const mzt_files_prefetch_buf *pf, const mzt_ipc_state *s,
-                                   bool system_mode, const char *directory, bool show_unsupported) {
-    if (!pf || !s) return false;
-    if (!system_mode) show_unsupported = false;
-    if (!directory) directory = "";
-    return pf->connection_generation == s->connection_generation &&
-           pf->system_mode == system_mode &&
-           pf->show_unsupported == show_unsupported &&
-           strcmp(pf->req_directory, directory) == 0;
-}
-
-bool mzt_ipc_files_prefetch_current(const mzt_ipc *c, bool system_mode, const char *directory,
-                                    bool show_unsupported, double now_ms) {
-    if (c == NULL || !c->files_prefetch.valid) return false;
-    if (now_ms - c->files_prefetch.fetched_at_ms >= 30000.0) return false;
-    return files_prefetch_matches(&c->files_prefetch, &c->st, system_mode, directory, show_unsupported);
-}
-
-bool mzt_ipc_files_prefetch_inflight(const mzt_ipc *c) {
-    return c != NULL && c->files_prefetch.inflight;
-}
-
-bool mzt_ipc_prefetch_files(mzt_ipc *c, const char *mode, const char *directory,
-                            int limit, bool show_unsupported, double now_ms) {
-    if (!c || c->st.conn != MZT_CONN_CONNECTED) return false;
-    const bool system = mode && !strcmp(mode, "system");
-    if (!directory) directory = "";
-    if (strlen(directory) >= PATH_MAX) return false;
-    if (!system) show_unsupported = false;
-    if (limit <= 0 || limit > 500) limit = 500;
-    char qd[PATH_MAX * 6 + 4], buf[sizeof(qd) + 256];
-    if (!mzt_json_quote(directory, qd, sizeof(qd))) return false;
-    snprintf(buf, sizeof(buf),
-             "{\"command\":\"files-list\",\"args\":{\"mode\":\"%s\",\"directory\":%s,"
-             "\"offset\":0,\"limit\":%d,\"page_entries\":true,\"show_unsupported\":%s}}",
-             system ? "system" : "library", qd, limit, show_unsupported ? "true" : "false");
-    uint64_t next_serial = c->files_prefetch.serial + 1ULL;
-    if (next_serial == 0ULL) next_serial = 1ULL;
-    clear_files_prefetch(c);
-    c->files_prefetch.serial = next_serial;
-    c->files_prefetch.req_limit = limit;
-    c->files_prefetch.req_line = strdup(buf);
-    c->files_prefetch.connection_generation = c->st.connection_generation;
-    c->files_prefetch.system_mode = system;
-    c->files_prefetch.show_unsupported = show_unsupported;
-    copy_str(c->files_prefetch.req_directory, sizeof(c->files_prefetch.req_directory), directory);
-    c->files_prefetch.fetched_at_ms = now_ms;
-    bool ok = send_json_line_full(c, buf, REQ_FILES_PREFETCH, 0, limit, (int64_t)next_serial, NULL, NULL);
-    c->files_prefetch.inflight = ok;
-    if (!ok) clear_files_prefetch(c);
-    return ok;
-}
-
-mzt_prefetch_adopt mzt_ipc_adopt_files_prefetch(mzt_ipc *c, bool system_mode, const char *directory,
-                                                bool show_unsupported, double now_ms) {
-    if (c == NULL) return MZT_PREFETCH_ADOPT_MISS;
-    mzt_files_prefetch_buf *pf = &c->files_prefetch;
-    if (pf->valid) {
-        if (now_ms - pf->fetched_at_ms < 30000.0 &&
-            files_prefetch_matches(pf, &c->st, system_mode, directory, show_unsupported)) {
-            promote_files_prefetch_to_visible(c);
-            return MZT_PREFETCH_ADOPT_HIT;
-        }
-        clear_files_prefetch(c);
-        return MZT_PREFETCH_ADOPT_MISS;
-    }
-    if (pf->inflight && files_prefetch_matches(pf, &c->st, system_mode, directory, show_unsupported)) {
-        const char *dir = directory != NULL ? directory : "";
-        const bool same_visible = c->st.files_loaded &&
-                                  c->files_system == pf->system_mode &&
-                                  c->st.files_show_unsupported == pf->show_unsupported &&
-                                  strcmp(c->st.files_directory, dir) == 0;
-        int64_t serial = ++c->files_list_serial;
-        pf->adopted = true;
-        pf->adopted_list_serial = serial;
-        c->files_system = pf->system_mode;
-        c->files_restart = false;
-        copy_str(c->st.files_directory, sizeof(c->st.files_directory), pf->req_directory);
-        c->st.files_show_unsupported = pf->show_unsupported;
-        c->st.files_read = MZT_READ_LOADING;
-        if (!same_visible) {
-            c->st.files_loaded = false;
-            c->st.files_offset = 0;
-            c->st.files_total = 0;
-            c->st.files_entry_count = 0U;
-        }
-        c->st.files_request_generation = c->st.connection_generation;
-        c->st.read_failures[MZT_READ_SCOPE_FILES] = (mzt_read_failure){0};
-        queued_reader_req *retry = &c->read_retry[MZT_READ_SCOPE_FILES];
-        free(retry->line);
-        char *saved_line = pf->req_line != NULL ? strdup(pf->req_line) : strdup("{}");
-        *retry = (queued_reader_req){.line = saved_line, .kind = REQ_FILES_LIST,
-                                     .req_offset = 0, .req_limit = pf->req_limit > 0 ? pf->req_limit : 500,
-                                     .aux_id = serial};
-        return MZT_PREFETCH_ADOPT_INFLIGHT;
-    }
-    return MZT_PREFETCH_ADOPT_MISS;
 }
 
 static bool send_history_read(mzt_ipc *c, const char *line, req_kind kind, int offset, int limit,
@@ -15568,15 +16079,6 @@ bool mzt_ipc_prefetch_expire(mzt_ipc *c, double now_ms, double *out_next_expiry_
             next_exp = rem;
         }
     }
-    if (c->files_prefetch.valid) {
-        double rem = 30000.0 - (now_ms - c->files_prefetch.fetched_at_ms);
-        if (rem <= 0.0) {
-            clear_files_prefetch(c);
-            expired = true;
-        } else if (next_exp <= 0.0 || rem < next_exp) {
-            next_exp = rem;
-        }
-    }
     if (out_next_expiry_ms != NULL) *out_next_expiry_ms = next_exp;
     return expired;
 }
@@ -15729,6 +16231,7 @@ void mzt_ipc_apply_track_rating_ex(mzt_ipc *c, const char *path, const char *ext
                                    const char *item_id, const char *conn_id, int rating0to100) {
     if (c == NULL) return;
     apply_track_rating_everywhere(&c->st, path, ext_id, item_id, conn_id, rating0to100);
+    files_cache_rate(c, path, conn_id, rating0to100);
 }
 
 void mzt_ipc_apply_track_rating(mzt_ipc *c, const char *path, const char *ext_id,

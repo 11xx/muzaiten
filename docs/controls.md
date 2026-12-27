@@ -2,7 +2,8 @@
 
 Press `1` for Queue, `2` for Library, `3` for Playlists, `4` for Search,
 `5` for Files, `6` for History or `7` for Extensions. Press `2` again for
-Music Explorer or `5` again for Free-roam. Use `o` to locate the playing
+Music Explorer, or `5` again to switch between the last library folder and the
+last folder outside it. Use `o` to locate the playing
 track and `Ctrl+O` to locate the selection.
 
 For V2 see [keyboard shortcuts](umber.md#keyboard-shortcuts),
@@ -407,13 +408,14 @@ waiting or falling-back output also shows in the status bar, and
 
 ## File explorers
 
-Panel search (`/`) matches the displayed name/title, artist and album fields.
+`/` filters the open folder by name. Panel search (`Ctrl+F` or `Ctrl+S`) steps
+through the displayed name/title, artist and album fields.
 It does not match hidden parent paths or a tagged track's on-disk filename.
 Untagged tracks show their complete filename, including extension; absent artist
 and album values appear as muted em dashes. These are display fallbacks and do
 not change the tags or stored metadata.
 
-When the Library Explorer uses a Core library, playing a file whose metadata
+In a Core library, playing a file whose metadata
 is pending prioritizes that file and starts it automatically when the read
 succeeds. The status bar reports when the file cannot be played. Selecting
 another track for playback, using the transport controls, stopping the scan,
@@ -430,12 +432,10 @@ Selectable keybinding profiles from the explorer context menu:
   next, `i` import, `f` open containing directory, `b` jump to start
   folder, `~` home.
 
-`Backspace` and the icon-only **Go up one directory** button navigate to the
-parent directory in both explorers. The button does not take keyboard focus.
-The free-roam explorer can set a start folder from its context menu; `b` jumps
-back to it. Requests for empty, missing, non-directory, or unreadable locations
-leave the free-roam explorer at its current location.
-The scanner and free-roam explorer recognize AAC, AIFF, Monkey's Audio, DSD,
+`Backspace`, `Alt+Up` and the **Up one folder** button open the parent folder.
+Press `Ctrl+L` to type a path. Set a start folder from the context menu; `b`
+jumps back to it. See [Files layouts](umber.md#files-layouts) for the folder
+panes, pinned folders and previews. The scanner and the explorer recognize AAC, AIFF, Monkey's Audio, DSD,
 FLAC, MP2/MP3, M4A/M4B (MP4 audio), Matroska Audio, Musepack, Ogg
 (`.oga`, `.ogg`, `.ogx`, `.opus`), True Audio, WAV, Windows Media Audio, and
 WavPack files. Bare `.mp4` is not scanned, since a video file carrying an audio
@@ -452,16 +452,9 @@ library built before this existed shows it after `Library > Force full rescan`.
 Unsupported files are hidden by default — enable `View > List unsupported
 files in explorer` while in an explorer view to show them.
 
-In a desktop started with an explicitly selected isolated catalogue, Library
-Explorer lists files from that catalogue and honors the enabled library
-sources. Each row represents one file, including copies with identical tags.
-A folder opens its immediate children. Backspace and Up return to the parent.
-A newly discovered file can appear by filename while the scanner fills its
-tags. Playback requires a current completed capture. If a file changes
-after selection, scan the source and select the refreshed row. Unavailable files and
-failed reads are omitted. A directory read reports in the status bar when
-it omits names that cannot round-trip through the desktop's filesystem
-encoding. File System Explorer continues to browse the filesystem.
+Files reads folders from disk and marks the tracks the library holds. When a
+drive or network share cannot be read, it lists the tracks the library has
+recorded there and says so.
 
 The scanner hands new files and tag results to a background library writer in
 batches and waits for each one to be saved, and for the window to take in each

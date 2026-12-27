@@ -12,7 +12,8 @@ typedef struct category {
 } category;
 
 static const char layout_terms[] =
-    "layout skin preset queue focus compact menu bar navigation tabs status bar album column rating column";
+    "layout skin preset queue focus compact menu bar navigation tabs status bar album column rating column "
+    "files layout files explorer columns covers tree places folders";
 
 static const category pages[MZT_SETTINGS_PAGES] = {
     {"Appearance", "cover art light dark theme color scheme row height bar position truncate scroll", MZT_IMG_DISC, MZT_DLG_NONE},
@@ -37,7 +38,7 @@ enum {
     ITEMS_REPLACE, MIX_APPEND, MIX_REPLACE, AUTOPLAY, PREV_SOURCE, NEXT_SOURCE,
     STYLE_TAB, LAYOUT_TAB, PRESET_CLASSIC, PRESET_QUEUE, PRESET_COMPACT,
     MENU_BAR, TAB_BAR, STATUS_BAR, ALBUM_COL, RATING_COL, SKIN_PREV, SKIN_NEXT,
-    TAB_LEFT, TAB_RIGHT
+    TAB_LEFT, TAB_RIGHT, FILES_PLACES, FILES_COLUMNS, FILES_COVERS
 };
 
 static gishur_box rect(float x, float y, float w, float h) {
@@ -69,6 +70,9 @@ static bool hit(mzt_ui *ui, gishur_box b, const char *text, int action, bool sel
     case SKIN_NEXT: name = "Next skin"; break;
     case TAB_LEFT: name = "Move current tab left"; break;
     case TAB_RIGHT: name = "Move current tab right"; break;
+    case FILES_PLACES: name = "Files layout: Places"; break;
+    case FILES_COLUMNS: name = "Files layout: Columns"; break;
+    case FILES_COVERS: name = "Files layout: Covers"; break;
     default: break;
     }
     h->hits[h->count++] = (mzt_settings_hit){b, name, action, selected, tab, check};
@@ -275,7 +279,8 @@ static void layout_page(mzt_ui *ui, gishur_box b) {
     const mzt_layout_config *cfg = &ui->layout;
     const mzt_theme *t = ui->theme;
     float x = b.x + 16, w = b.width - 32, y = b.y + 80;
-    float rh = fminf(49, floorf((b.height - 104) / 8));
+    float titles = b.height >= 565 ? 64 : b.height >= 530 ? 32 : 0;
+    float rh = fminf(49, floorf((b.height - 104 - titles) / 9));
     float col = (w - 12) / 3;
     if (b.height >= 530) {
         label(ui, rect(x, y, w, 32), "Workspace preset", STYLE_SMALL_BOLD, t->text_primary, false);
@@ -286,7 +291,7 @@ static void layout_page(mzt_ui *ui, gishur_box b) {
                mzt_preset_label((mzt_preset)i), PRESET_CLASSIC + i, false, (int)cfg->preset == i);
     }
     y += rh + 6;
-    surface(ui, rect(x, y, w, 4 * rh), t->surface_content);
+    surface(ui, rect(x, y, w, 5 * rh), t->surface_content);
     float bx = x + w - 82;
     const char *skin = cfg->skin_name[0] && strcasecmp(cfg->skin_name, "classic") ? cfg->skin_name : "Classic";
     label(ui, rect(x + 12, y, w - 104, rh), mzt_arena_ellipsize(ui, mzt_arena_printf(ui, "Skin    %s", skin),
@@ -299,7 +304,15 @@ static void layout_page(mzt_ui *ui, gishur_box b) {
     toggle(ui, rect(x + 12, y + rh, w - 24, rh), "Menu bar", MENU_BAR, cfg->show_menu_bar);
     toggle(ui, rect(x + 12, y + 2 * rh, w - 24, rh), "Navigation tabs", TAB_BAR, cfg->show_nav_bar);
     toggle(ui, rect(x + 12, y + 3 * rh, w - 24, rh), "Status bar", STATUS_BAR, cfg->show_status_bar);
-    y += 4 * rh + 6;
+    static const char *const files_layouts[] = {"Places", "Columns", "Covers"};
+    float fw = w >= 440 ? 80 : 62;
+    label(ui, rect(x + 12, y + 4 * rh, w - 3 * fw - 40, rh), w >= 440 ? "Files layout" : "Files",
+          STYLE_SMALL_BOLD, t->text_primary, false);
+    for (int i = 0; i < 3; ++i) {
+        button(ui, rect(x + w - 12 - (float)(3 - i) * fw - (float)(2 - i) * 4, y + 4 * rh + (rh - h) / 2, fw, h),
+               files_layouts[i], FILES_PLACES + i, false, cfg->files_layout == i);
+    }
+    y += 5 * rh + 6;
     if (b.height >= 565) {
         label(ui, rect(x, y, w, 32), "Library tracks", STYLE_SMALL_BOLD, t->text_primary, false);
         y += 32;
@@ -576,6 +589,10 @@ static bool change_appearance(mzt_ui *ui, int action) {
     case STATUS_BAR: cfg->show_status_bar = !cfg->show_status_bar; break;
     case ALBUM_COL: set_column(cfg, MZT_CK_ALBUM, !column_visible(cfg, MZT_CK_ALBUM)); break;
     case RATING_COL: set_column(cfg, MZT_CK_RATING, !column_visible(cfg, MZT_CK_RATING)); break;
+    case FILES_PLACES: case FILES_COLUMNS: case FILES_COVERS:
+        cfg->files_layout = action - FILES_PLACES;
+        ui->files_x.reveal_tree = ui->files_x.reveal_columns = ui->files_x.reveal_focus = true;
+        break;
     case SKIN_PREV: case SKIN_NEXT: return switch_skin(ui, action == SKIN_NEXT ? 1 : -1);
     case TAB_LEFT: case TAB_RIGHT:
         if (!mzt_layout_move_tab(cfg, ui->view, action == TAB_LEFT ? -1 : 1)) return false;

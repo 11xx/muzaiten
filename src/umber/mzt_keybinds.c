@@ -84,7 +84,7 @@ static const mzt_kb_action_def NAV_ACTIONS[] = {
     {"open_library",    "Library (toggles panels and music explorer)", "Views"},
     {"open_playlists",  "Playlists", "Views"},
     {"open_search",     "Search (again refreshes)", "Views"},
-    {"open_files",      "Files (toggles library and free-roam explorer)", "Views"},
+    {"open_files",      "Files (toggles the last library folder and the last other folder)", "Views"},
     {"open_history",    "Listening history", "Views"},
     {"open_now_playing","Now Playing", "Views"},
     {"open_extensions", "Active extension catalogue", "Extensions"},

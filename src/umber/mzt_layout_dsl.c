@@ -38,6 +38,9 @@ typedef struct dsl_buf {
     bool overflow;
 } dsl_buf;
 
+/* Indexed by mzt_files_layout. */
+static const char *const files_layout_names[] = {"places", "columns", "covers"};
+
 static void db_printf(dsl_buf *b, const char *fmt, ...) {
     if (b->overflow || b->dst == NULL || b->cap == 0U) return;
     va_list ap;
@@ -763,6 +766,14 @@ bool mzt_layout_dsl_parse(mzt_layout_config *cfg, const char *src, size_t len,
                 } else if (tv == MZT_VIEW_FILES && strcmp(k, "row-height") == 0) {
                     int rh = 18;
                     if (parse_int_tok(v, &rh)) out.files_row_height = clamp_i(rh, 16, 40);
+                } else if (tv == MZT_VIEW_FILES && strcmp(k, "layout") == 0) {
+                    int layout = 0;
+                    while (layout < 3 && strcasecmp(v, files_layout_names[layout]) != 0) ++layout;
+                    if (layout == 3) {
+                        set_err(err, err_cap, source_name, line_no, "invalid files layout '%s'", v);
+                        return false;
+                    }
+                    out.files_layout = layout;
                 } else if (tv == MZT_VIEW_FILES && strcmp(k, "sort") == 0) {
                     ccopy(out.files_sort_field, sizeof(out.files_sort_field), v);
                 } else if (tv == MZT_VIEW_FILES && strcmp(k, "desc") == 0) {
@@ -1305,8 +1316,9 @@ static size_t layout_format(const mzt_layout_config *cfg, char *out, size_t cap,
             db_printf(&b, "    tab search icon=%s visible=%s row-pad=%d\n",
                       icon, vis, cfg->search_row_pad);
         } else if (tv == MZT_VIEW_FILES) {
-            db_printf(&b, "    tab files icon=%s visible=%s mode=%s row-height=%d sort=%s desc=%s reverse-groups=%s\n",
-                      icon, vis, cfg->files_system_mode ? "system" : "library", cfg->files_row_height,
+            db_printf(&b, "    tab files icon=%s visible=%s mode=%s layout=%s row-height=%d sort=%s desc=%s reverse-groups=%s\n",
+                      icon, vis, cfg->files_system_mode ? "system" : "library",
+                      files_layout_names[clamp_i(cfg->files_layout, 0, 2)], cfg->files_row_height,
                       cfg->files_sort_field[0] ? cfg->files_sort_field : "name",
                       yesno(cfg->files_sort_desc),
                       yesno(cfg->files_sort_reverse_groups));

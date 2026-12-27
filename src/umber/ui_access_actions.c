@@ -1,6 +1,7 @@
 #include "ui_access_actions.h"
 #include "ui_access.h"
 #include "ui_internal.h"
+#include "ui_files.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -157,6 +158,8 @@ static bool focus_entry(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, const char *i
         if (set_focus) (void)mzt_settings_activate(ui, MZT_SETTINGS_FIND, ipc, win);
         return ui->hub.searching;
     }
+    if (!strcmp(id, "files/path") || !strcmp(id, "files/filter"))
+        return mzt_files_focus_text(ui, win, !strcmp(id, "files/path"), set_focus);
     if (!strcmp(id, "history/threshold-percent") || !strcmp(id, "history/threshold-seconds")) {
         mzt_scrob_thresh_field field = !strcmp(id, "history/threshold-percent")
             ? MZT_THRESH_PERCENT : MZT_THRESH_SECONDS;
@@ -226,7 +229,10 @@ static const char *semantic(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, const ush
     /* Pointer-owned controls keep their own validation and confirmation paths.
      * A covered midpoint must never redirect a semantic action to another control. */
     if (hit != node) return "inactive";
-    bool double_click = activate && (strstr(node->id, "/queue-row[") || strstr(node->id, "/drawer-row["));
+    /* One click selects these rows, and a second one opens or plays them. */
+    bool double_click = activate && (strstr(node->id, "/queue-row[") || strstr(node->id, "/drawer-row[") ||
+                                     strstr(node->id, "files/tile[") || strstr(node->id, "files/file[") ||
+                                     strstr(node->id, "files/column-file["));
     if (activate && ui->view == MZT_VIEW_EXTENSIONS && !strcmp(node->role, "row") &&
         !strncmp(node->id, "extensions/item-", 16)) {
         const mzt_ipc_state *st = mzt_ipc_get_state(ipc);

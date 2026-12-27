@@ -65,6 +65,16 @@ typedef struct mzt_session_state {
     double history_scroll_y[2];
 } mzt_session_state;
 
+/* Folders remembered by the Files explorer, as absolute paths. */
+typedef struct mzt_files_folders {
+    char **pinned;
+    int pinned_count;
+    char **recent;
+    int recent_count;
+    char **expanded;
+    int expanded_count;
+} mzt_files_folders;
+
 typedef struct mzt_workspace_load_result {
     bool loaded_base_from_disk;
     bool applied_workspace_state;
@@ -116,5 +126,11 @@ bool mzt_workspace_reset_to_base(const mzt_paths *paths, const char *base_layout
 /* Ephemeral session.state load/save (strictly under <state>/umber/session.state). */
 bool mzt_session_load(const mzt_paths *paths, mzt_session_state *out);
 bool mzt_session_save(const mzt_paths *paths, const mzt_session_state *st);
+
+/* Explorer folders under <state>/umber/files.state, one escaped path per line.
+ * Loading replaces *out, which the caller frees. */
+bool mzt_files_folders_load(const mzt_paths *paths, mzt_files_folders *out);
+bool mzt_files_folders_save(const mzt_paths *paths, const mzt_files_folders *folders);
+void mzt_files_folders_free(mzt_files_folders *folders);
 
 #endif

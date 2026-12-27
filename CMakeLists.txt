@@ -1426,6 +1426,8 @@ add_executable(muzaiten-umber
     src/umber/ui_icons.c
     src/umber/ui_core.c
     src/umber/ui_build.c
+    src/umber/ui_files.c
+    src/umber/ui_files_views.c
     src/umber/ui_sheets.c
     src/umber/ui_settings.c
     src/umber/ui_dialogs.c

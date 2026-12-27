@@ -1,5 +1,6 @@
 #include "mzt_workspace_state.h"
 #include "mzt_layout_dsl.h"
+#include "files_types.h"
 
 #include <umber-shell/plat.h>
 
@@ -10,6 +11,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+enum { FILES_EXPANDED_MAX = 512 };
 
 static void ccopy(char *dst, size_t cap, const char *src) {
     if (dst == NULL || cap == 0U) return;
@@ -467,4 +470,103 @@ bool mzt_session_save(const mzt_paths *paths, const mzt_session_state *st) {
 #undef WRITE_BOOL
 #undef WRITE_VAL
     return ush_file_write_atomic(spath, buf, used) == USH_OK;
+}
+
+static void files_state_path(const mzt_paths *paths, char *out, size_t cap) {
+    char dir[PATH_MAX];
+    out[0] = '\0';
+    if (paths->state_dir[0] == '\0') return;
+    mzt_paths_state_dir_umber(paths, dir, sizeof(dir));
+    if (snprintf(out, cap, "%s/files.state", dir) >= (int)cap) out[0] = '\0';
+}
+
+static void files_folders_append(char ***list, int *count, int max, const char *path) {
+    if (path[0] != '/' || *count >= max) return;
+    char **grown = realloc(*list, (size_t)(*count + 1) * sizeof(*grown));
+    if (grown == NULL) return;
+    *list = grown;
+    char *copy = strdup(path);
+    if (copy != NULL) grown[(*count)++] = copy;
+}
+
+void mzt_files_folders_free(mzt_files_folders *folders) {
+    if (folders == NULL) return;
+    for (int i = 0; i < folders->pinned_count; ++i) free(folders->pinned[i]);
+    for (int i = 0; i < folders->recent_count; ++i) free(folders->recent[i]);
+    for (int i = 0; i < folders->expanded_count; ++i) free(folders->expanded[i]);
+    free(folders->pinned);
+    free(folders->recent);
+    free(folders->expanded);
+    *folders = (mzt_files_folders){0};
+}
+
+bool mzt_files_folders_load(const mzt_paths *paths, mzt_files_folders *out) {
+    if (paths == NULL || out == NULL) return false;
+    *out = (mzt_files_folders){0};
+    char file[PATH_MAX];
+    files_state_path(paths, file, sizeof(file));
+    FILE *fp = file[0] != '\0' ? fopen(file, "r") : NULL;
+    if (fp == NULL) return false;
+    char line[2 * PATH_MAX + 32];
+    char path[PATH_MAX];
+    while (fgets(line, (int)sizeof(line), fp) != NULL) {
+        size_t len = strlen(line);
+        while (len > 0U && (line[len - 1U] == '\n' || line[len - 1U] == '\r')) line[--len] = '\0';
+        char *eq = strchr(line, '=');
+        if (line[0] == '#' || eq == NULL) continue;
+        *eq = '\0';
+        session_copy_text(path, sizeof(path), eq + 1, true);
+        if (strcmp(line, "pinned") == 0)
+            files_folders_append(&out->pinned, &out->pinned_count, MZT_FILES_PINNED_MAX, path);
+        else if (strcmp(line, "recent") == 0)
+            files_folders_append(&out->recent, &out->recent_count, MZT_FILES_RECENT_MAX, path);
+        else if (strcmp(line, "expanded") == 0)
+            files_folders_append(&out->expanded, &out->expanded_count, FILES_EXPANDED_MAX, path);
+    }
+    fclose(fp);
+    return true;
+}
+
+static char *files_folders_write(char *dst, const char *key, char *const *list, int count) {
+    for (int i = 0; i < count; ++i) {
+        size_t n = strlen(key);
+        memcpy(dst, key, n);
+        dst += n;
+        *dst++ = '=';
+        session_escape_text(dst, list[i]);
+        dst += strlen(dst);
+        *dst++ = '\n';
+    }
+    return dst;
+}
+
+static size_t files_folders_size(char *const *list, int count) {
+    size_t size = 0U;
+    for (int i = 0; i < count; ++i) size += 2U * strlen(list[i]) + 16U;
+    return size;
+}
+
+bool mzt_files_folders_save(const mzt_paths *paths, const mzt_files_folders *folders) {
+    if (paths == NULL || folders == NULL) return false;
+    if (paths->state_dir[0] == '\0') return true; /* a session without a state folder keeps nothing */
+    char file[PATH_MAX];
+    char dir[PATH_MAX];
+    files_state_path(paths, file, sizeof(file));
+    if (file[0] == '\0') return false;
+    mzt_paths_state_dir_umber(paths, dir, sizeof(dir));
+    if (!mzt_paths_mkdir_p(dir, 0700)) return false;
+    int expanded = folders->expanded_count < FILES_EXPANDED_MAX ? folders->expanded_count : FILES_EXPANDED_MAX;
+    static const char header[] = "# Muzaiten explorer folders\n";
+    char *buf = malloc(sizeof(header) + files_folders_size(folders->pinned, folders->pinned_count) +
+                       files_folders_size(folders->recent, folders->recent_count) +
+                       files_folders_size(folders->expanded, expanded));
+    if (buf == NULL) return false;
+    memcpy(buf, header, sizeof(header) - 1U);
+    char *end = buf + sizeof(header) - 1U;
+    end = files_folders_write(end, "pinned", folders->pinned, folders->pinned_count);
+    end = files_folders_write(end, "recent", folders->recent, folders->recent_count);
+    end = files_folders_write(end, "expanded", folders->expanded, expanded);
+    bool ok = ush_file_write_atomic(file, buf, (size_t)(end - buf)) == USH_OK;
+    free(buf);
+    return ok;
 }

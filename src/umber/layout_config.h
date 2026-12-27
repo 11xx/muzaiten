@@ -143,6 +143,7 @@ typedef struct mzt_layout_config {
     int search_row_pad;             /* 6..40, default 16 */
     bool files_system_mode;         /* library vs system */
     int files_row_height;           /* 16..40, default 18 */
+    int files_layout;               /* mzt_files_layout: places|columns|covers, default places */
     char files_sort_field[24];      /* name|size|date|artist|album|rating */
     bool files_sort_desc;
     bool files_sort_reverse_groups;
