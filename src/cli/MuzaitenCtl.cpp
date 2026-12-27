@@ -4683,10 +4683,19 @@ int main(int argc, char **argv) try
         const bool starting = connectToDesktopOwner(owner, stateDir, connectDeadline, true).empty();
         socket.close();
         if (!socket.connect(serverPathView, static_cast<int>(connectDeadline.remainingTimeMs()))) {
-            if (!starting) return fail(std::format("cannot connect to {} (is muzaiten running?)", serverPath));
-            const std::string message = "The desktop is starting. Wait for startup --wait runtime_ready.";
-            if (!json) return fail(message);
-            std::puts(muzaiten::native::dumpJsonSafe(Json{{"ok", false}, {"error", message}}).c_str());
+            const bool describe = json && command == "runtime-info";
+            const std::string message = starting
+                ? "The desktop is open but its runtime is not ready. Check runtime_state in instance --json."
+                : std::format("cannot connect to {} (is muzaiten running?)", serverPath);
+            if (!describe && !(starting && json)) return fail(message);
+            Json reply{{"ok", false}, {"error", message}};
+            // A launcher checks the selected store before it activates a desktop without a runtime.
+            if (describe) {
+                reply["running"] = false;
+                reply["profile"] = IpcSocket::profileId(stateDir);
+                reply["generation"] = nj::getString(args, "store_generation");
+            }
+            std::puts(muzaiten::native::dumpJsonSafe(reply).c_str());
             return 1;
         }
     }

@@ -1139,6 +1139,12 @@
 
 ### Fixed
 
+- The window and its player no longer lose each other. If the player stops,
+  the window says so and offers to start it, a crashed player restarts by
+  itself, and a window reconnects when a separately started player returns.
+  Launching Muzaiten again always brings up a working window, including when
+  the running one was hidden in the tray and its player was gone. A window
+  hidden in the tray exits when its own player is stopped.
 - Filter **Listening history** quickly in long histories. The first filter
   builds a text index. Refining the filter or paging through matches reuses
   the index until the history changes.

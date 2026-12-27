@@ -92,6 +92,9 @@ muzaiten ui state --json
   tray presence, runtime socket and ownership. `owns_runtime` identifies an
   automatic child. An attached desktop reports `remote_runtime` and a null
   `null_sink` because it cannot infer the daemon's output from its environment.
+  `runtime_state` reports [the link to the runtime](umber.md#when-the-runtime-goes-away).
+  Without a runtime, `muzaiten runtime status --json` exits with status 1 and
+  reports `running` as false with the selected profile and store generation.
 - `startup` reports measured phases, including `main`, `sdl_ready` and
   `renderer_ready`. `--wait runtime_ready` waits for the
   handshake. `first_frame` and `first_meaningful_frame` distinguish drawing

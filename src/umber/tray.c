@@ -55,6 +55,12 @@ mzt_tray mzt_tray_create(SDL_Window *window, bool enabled, bool owns_runtime) {
     return tray;
 }
 
+void mzt_tray_set_owner(mzt_tray *tray, bool owns_runtime) {
+    if (tray->owns_runtime == owns_runtime) return;
+    tray->owns_runtime = owns_runtime;
+    if (tray->item) set_menu(tray, tray->showing);
+}
+
 void mzt_tray_update(mzt_tray *tray, bool showing, bool always_visible, bool playing,
                      const char *artist, const char *title) {
     if (!tray || !tray->item) return;

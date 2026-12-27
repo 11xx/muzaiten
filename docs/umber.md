@@ -94,7 +94,30 @@ controls, enable the separate [agent socket](#accessibility-and-local-automation
 A raise must match the owner's runtime generation. For [selected stores](state-and-paths.md#store-generation), an
 Umber launcher resolving a selection pointer uses `muzaiten runtime status --json`
 from the sibling CLI or `PATH` to verify the generation. Activation fails if
-the selection cannot be verified.
+the selection cannot be verified. A window without a runtime shows no store,
+so it accepts any verified selection. If the owner exits instead of answering,
+the launcher takes over the profile and opens its own window.
+
+### When the runtime goes away
+
+After startup, Umber supervises its link to the runtime. A notice in the lower
+left corner shows the state, and `muzaiten instance --json` reports it as
+`runtime_state`:
+
+| State | Cause | Response |
+|---|---|---|
+| `ready` | The runtime is attached | None |
+| `reconnecting` | The connection closed while the child still runs | Reconnects, or acts on the child's exit |
+| `restarting` | The child crashed, or a start was requested | Starts a new child |
+| `stopped` | The child exited cleanly or received `SIGTERM` or `SIGINT` | Waits for a request. A window hidden in the tray exits |
+| `detached` | A runtime Umber did not start is gone | Waits for it to return |
+| `failed` | The child exited with an error, or crashed again after three restarts | Waits for a request. A window hidden in the tray is shown |
+
+Restarts after a crash wait one, two, then four seconds. The count starts again
+after a minute of normal operation. To start a missing runtime, click the
+notice, click the tray icon or launch Muzaiten again. In every state Umber
+also attaches to a runtime started elsewhere. With `--attach-runtime`,
+`--no-start-runtime` or `--socket`, Umber only waits and never starts one.
 
 ### System tray and shutdown lifecycle
 
@@ -108,10 +131,10 @@ window is visible, Umber requests a passive icon unless the profile requests an
 always-visible icon. The desktop decides how to display
 passive icons.
 
-- **Close** hides the window and keeps playback running only if a tray host is
-  available and registration succeeded. If the tray disappears while the
+- **Close** hides the window and keeps playback running only if a runtime is
+  attached, a tray host is available and registration succeeded. If the tray disappears while the
   window is hidden, Umber shows the window again. With `--no-tray`, failed
-  registration or no host, closing quits.
+  registration, no host or no attached runtime, closing quits.
 - **Click the icon** to restore and raise the window. The menu offers
   **Show muzaiten** or **Hide muzaiten**, **Play / pause**, **Next**,
   **Previous**, **Stop** and **Quit**. Middle-click toggles playback.

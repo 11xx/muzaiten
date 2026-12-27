@@ -134,9 +134,11 @@ static bool selected_generation(const mzt_paths *paths, const char *profile, cha
     size_t size = 0;
     char *reply = SDL_ReadProcess(process, &size, &code);
     SDL_DestroyProcess(process);
-    mzt_json *doc = reply && code == 0 ? mzt_json_parse(reply, size) : NULL;
+    mzt_json *doc = reply ? mzt_json_parse(reply, size) : NULL;
     const char *id = mzt_json_str(mzt_json_get(doc, "generation"), "");
-    bool ok = mzt_json_bool(mzt_json_get(doc, "ok"), false) &&
+    /* Without a runtime the command fails but still names the selection. */
+    bool running = code == 0 && mzt_json_bool(mzt_json_get(doc, "ok"), false);
+    bool ok = (running || !mzt_json_bool(mzt_json_get(doc, "running"), true)) &&
               matches(mzt_json_get(doc, "profile"), profile) && *id && strlen(id) < 96;
     if (ok) strcpy(generation, id);
     mzt_json_free(doc);
@@ -162,12 +164,15 @@ static bool expected_generation(const mzt_paths *paths, const char *profile, cha
     return true;
 }
 
-static bool request_raise(int fd, const char *generation) {
+typedef enum { RAISE_REFUSED, RAISE_OK, RAISE_OWNER_LEFT } raise_result;
+
+static raise_result request_raise(int fd, const char *generation) {
     char quoted[600], line[1024];
-    if (!same_user(fd) || !mzt_json_quote(generation, quoted, sizeof(quoted))) return false;
+    if (!same_user(fd) || !mzt_json_quote(generation, quoted, sizeof(quoted))) return RAISE_REFUSED;
     int n = snprintf(line, sizeof(line),
         "{\"command\":\"raise\",\"args\":{\"store_generation\":%s}}\n", quoted);
-    if (n < 0 || (size_t)n >= sizeof(line) || send(fd, line, (size_t)n, MSG_NOSIGNAL) != n) return false;
+    if (n < 0 || (size_t)n >= sizeof(line)) return RAISE_REFUSED;
+    if (send(fd, line, (size_t)n, MSG_NOSIGNAL) != n) return RAISE_OWNER_LEFT;
 
     /* The owner binds before creating its renderer and attaching its runtime. */
     Uint64 until = SDL_GetTicks() + 15000;
@@ -177,7 +182,7 @@ static bool request_raise(int fd, const char *generation) {
         struct pollfd pfd = {.fd = fd, .events = POLLIN};
         if (now >= until || poll(&pfd, 1, (int)(until - now)) <= 0) break;
         ssize_t count = recv(fd, line + used, sizeof(line) - used, 0);
-        if (count <= 0) break;
+        if (count <= 0) return used ? RAISE_REFUSED : RAISE_OWNER_LEFT;
         used += (size_t)count;
         char *end = memchr(line, '\n', used);
         if (!end) continue;
@@ -185,31 +190,32 @@ static bool request_raise(int fd, const char *generation) {
         bool ok = mzt_json_bool(mzt_json_get(reply, "ok"), false) &&
             matches(mzt_json_get(mzt_json_get(reply, "status"), "generation"), generation);
         mzt_json_free(reply);
-        return ok;
+        return ok ? RAISE_OK : RAISE_REFUSED;
     }
-    return false;
+    return RAISE_REFUSED;
 }
 
-static bool raise_owner(const mzt_paths *paths, const char *profile) {
+static raise_result raise_owner(const mzt_paths *paths, const char *profile) {
     const char *refuse = getenv("MUZAITEN_REFUSE_SECOND_INSTANCE");
-    if (refuse && !strcmp(refuse, "1")) return false;
+    if (refuse && !strcmp(refuse, "1")) return RAISE_REFUSED;
     char generation[96] = "";
-    if (!expected_generation(paths, profile, generation)) return false;
+    if (!expected_generation(paths, profile, generation)) return RAISE_REFUSED;
     /* Bridge the small interval between exclusive creation and listen. */
     for (int i = 0; i < 40; i++) {
         int fd = control_socket();
-        if (fd < 0) return false;
+        if (fd < 0) return RAISE_REFUSED;
         if (connect(fd, (struct sockaddr *)&address, sizeof(address)) == 0) {
-            bool ok = request_raise(fd, generation);
+            raise_result result = request_raise(fd, generation);
             close(fd);
-            return ok;
+            return result;
         }
         int error = errno;
         close(fd);
-        if (error != ENOENT && error != ECONNREFUSED && error != EAGAIN) return false;
+        if (error != ENOENT && error != ECONNREFUSED && error != EAGAIN) return RAISE_REFUSED;
+        if (access(lock_path, F_OK) != 0 && errno == ENOENT) return RAISE_OWNER_LEFT;
         SDL_Delay(25);
     }
-    return false;
+    return RAISE_REFUSED;
 }
 
 mzt_desktop_result mzt_desktop_acquire(const mzt_paths *paths) {
@@ -225,15 +231,22 @@ mzt_desktop_result mzt_desktop_acquire(const mzt_paths *paths) {
         mzt_paths_mkdir_p(paths->state_dir, 0700) && gethostname(host, sizeof(host)) == 0) {
         memcpy(address.sun_path, ctl_path, strlen(ctl_path) + 1U);
         const int flags = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC;
-        lease = open(lock_path, flags, 0600);
-        if (lease < 0 && errno == EEXIST) {
-            if (remove_stale_lock(host)) lease = open(lock_path, flags, 0600);
-            else errno = EEXIST;
+        raise_result raised = RAISE_OWNER_LEFT;
+        /* An owner which exits instead of answering leaves the profile free. */
+        for (int attempt = 0; attempt < 3 && lease < 0 && raised == RAISE_OWNER_LEFT; ++attempt) {
+            lease = open(lock_path, flags, 0600);
+            if (lease < 0 && errno == EEXIST) {
+                if (remove_stale_lock(host)) lease = open(lock_path, flags, 0600);
+                else errno = EEXIST;
+            }
+            if (lease >= 0 || errno != EEXIST) break;
+            raised = raise_owner(paths, profile_id);
+            errno = EEXIST;
         }
         if (lease >= 0) {
             if (start_listener(host)) return MZT_DESKTOP_OWNER;
         } else if (errno == EEXIST) {
-            if (raise_owner(paths, profile_id)) {
+            if (raised == RAISE_OK) {
                 fprintf(stderr, "muzaiten is already running against this state root; raised its window instead.\n");
                 return MZT_DESKTOP_RAISED;
             }
@@ -257,6 +270,8 @@ typedef struct {
     const char *phase;
     bool navigating;
     bool waiting_instance;
+    bool raised; /* Shown without a runtime. Reply once the store is known. */
+    char raise_generation[96];
     mzt_view target;
     uint64_t connection;
 } client;
@@ -272,6 +287,9 @@ static const char *boolean(bool value) {
 static void reply(int fd, const char *line) {
     (void)send(fd, line, strlen(line), MSG_NOSIGNAL);
 }
+
+static const char WRONG_GENERATION[] =
+    "{\"ok\":false,\"code\":\"wrong-generation\",\"error\":\"Store generation mismatch\"}\n";
 
 static void reject(int fd, const char *reason) {
     char line[256];
@@ -298,6 +316,8 @@ static void instance(int fd, const mzt_desktop_state *d) {
     bool owned = mzt_ipc_owns_runtime(d->ipc);
     const char *sink = getenv("MUZAITEN_AUDIO_SINK");
     bool silent = (sink && !strcmp(sink, "fakesink")) || getenv("MUZAITEN_DEMO_SILENT_AUDIO");
+    static const char *const links[] = {"ready", "reconnecting", "detached", "restarting", "stopped", "failed"};
+    const char *link = links[mzt_ipc_link(d->ipc)];
     char path[768], version[256], line[1536];
     if (!mzt_json_quote(st->socket_path, path, sizeof(path)) ||
         !mzt_json_quote(MUZAITEN_VERSION, version, sizeof(version))) {
@@ -307,9 +327,9 @@ static void instance(int fd, const mzt_desktop_state *d) {
     /* The desktop environment only describes audio for its own child. */
     snprintf(line, sizeof(line),
         "{\"ok\":true,\"pid\":%ld,\"profile\":\"%s\",\"version\":%s,\"startup_complete\":%s,"
-        "\"null_sink\":%s,\"tray_icon\":%s,\"remote_runtime\":%s,\"owns_runtime\":%s,\"runtime_socket\":%s}\n",
+        "\"null_sink\":%s,\"tray_icon\":%s,\"remote_runtime\":%s,\"owns_runtime\":%s,\"runtime_state\":\"%s\",\"runtime_socket\":%s}\n",
         (long)getpid(), profile_id, version, boolean(d->timings->ipc_ready_ms > 0),
-        owned ? boolean(silent) : "null", boolean(d->tray_icon), boolean(!owned), boolean(owned), path);
+        owned ? boolean(silent) : "null", boolean(d->tray_icon), boolean(!owned), boolean(owned), link, path);
     reply(fd, line);
 }
 
@@ -428,6 +448,26 @@ static mzt_desktop_action navigate(client *c, const mzt_desktop_state *d, const 
     return MZT_DESKTOP_REDRAW;
 }
 
+static bool linked(const mzt_desktop_state *d) {
+    const mzt_ipc_state *st = mzt_ipc_get_state(d->ipc);
+    return st->conn == MZT_CONN_CONNECTED && st->hello_done;
+}
+
+static void raise_result_reply(client *c, const mzt_desktop_state *d) {
+    const mzt_link_state link = mzt_ipc_link(d->ipc);
+    if (!linked(d) && (link == MZT_LINK_RECONNECTING || link == MZT_LINK_RESTARTING ||
+                       mzt_ipc_get_state(d->ipc)->conn == MZT_CONN_CONNECTED)) return;
+    c->raised = false;
+    if (linked(d) && strcmp(mzt_ipc_get_state(d->ipc)->store_generation, c->raise_generation) != 0) {
+        reply(c->fd, WRONG_GENERATION);
+        return;
+    }
+    char line[768], quoted[600];
+    if (!mzt_json_quote(c->raise_generation, quoted, sizeof(quoted))) return;
+    snprintf(line, sizeof(line), "{\"ok\":true,\"status\":{\"generation\":%s}}\n", quoted);
+    reply(c->fd, line);
+}
+
 static mzt_desktop_action handle_request(client *c, const mzt_json *request, const mzt_desktop_state *d) {
     const mzt_json *command = mzt_json_get(request, "command");
     const mzt_json *args = mzt_json_get(request, "args");
@@ -436,7 +476,9 @@ static mzt_desktop_action handle_request(client *c, const mzt_json *request, con
     const mzt_json *wait = mzt_json_get(args, "wait");
     const mzt_json *target = mzt_json_get(args, "target");
     const mzt_ipc_state *st = mzt_ipc_get_state(d->ipc);
-    const char *generation = st->store_generation;
+    /* Without a runtime no store is shown to protect. A raise is checked once
+     * the next runtime names its store. */
+    const char *generation = linked(d) ? st->store_generation : mzt_json_str(id ? id : outer, "");
     int fd = c->fd;
     bool raising = matches(command, "raise");
     bool timing = matches(command, "startup");
@@ -462,8 +504,18 @@ static mzt_desktop_action handle_request(client *c, const mzt_json *request, con
     }
     if ((id && !matches(id, generation)) || (outer && !matches(outer, generation)) ||
         (!id && !outer && *generation)) {
-        reply(fd, "{\"ok\":false,\"code\":\"wrong-generation\",\"error\":\"Store generation mismatch\"}\n");
+        reply(fd, WRONG_GENERATION);
         return MZT_DESKTOP_IDLE;
+    }
+    if (raising && !linked(d) && strlen(generation) < sizeof(c->raise_generation)) {
+        if (!ush_desktop_show_raise(d->window) && !visible(d)) {
+            reject(fd, "Window activation failed");
+            return MZT_DESKTOP_IDLE;
+        }
+        strcpy(c->raise_generation, generation);
+        c->raised = true;
+        c->until = SDL_GetTicks() + 14000; /* Below the launcher's own deadline. */
+        return MZT_DESKTOP_SHOW;
     }
     if (raising) {
         char line[768], quoted[600];
@@ -540,6 +592,10 @@ mzt_desktop_action mzt_desktop_dispatch(const mzt_desktop_state *d) {
         mzt_desktop_action action = MZT_DESKTOP_IDLE;
         if (now >= c->until) {
             reject(c->fd, "Desktop request timed out");
+        } else if (c->raised) {
+            if (waiting(c->fd)) raise_result_reply(c, d);
+            else c->raised = false;
+            if (c->raised) continue;
         } else if (c->phase || c->navigating || c->waiting_instance) {
             if (waiting(c->fd) && c->connection == mzt_ipc_get_state(d->ipc)->connection_generation) {
                 if (c->phase) startup(c, d->timings, NULL);
@@ -549,6 +605,8 @@ mzt_desktop_action mzt_desktop_dispatch(const mzt_desktop_state *d) {
                     c->waiting_instance = false;
                 }
                 if (c->phase || c->navigating || c->waiting_instance) continue;
+            } else {
+                reject(c->fd, "The runtime changed during the request");
             }
         } else {
             ssize_t n = recv(c->fd, c->line + c->used, sizeof(c->line) - c->used, 0);
@@ -566,7 +624,7 @@ mzt_desktop_action mzt_desktop_dispatch(const mzt_desktop_state *d) {
                 } else {
                     reject(c->fd, "Invalid desktop request");
                 }
-                if (c->phase || c->navigating || c->waiting_instance) {
+                if (c->phase || c->navigating || c->waiting_instance || c->raised) {
                     if (action == MZT_DESKTOP_QUIT) return action;
                     if (action != MZT_DESKTOP_IDLE &&
                         (result == MZT_DESKTOP_IDLE || action == MZT_DESKTOP_SHOW)) {

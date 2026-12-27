@@ -3208,9 +3208,7 @@ static void emit_player_bar_commands(mzt_ui *ui, const gishur_frame *gf,
                                ipc->current_artwork_key[0] ? ipc->current_artwork_key : np_album, 0U);
     }
 
-    bool is_playing = (ipc->conn == MZT_CONN_CONNECTED || ipc->conn == MZT_CONN_DEMO)
-        ? ipc->is_playing
-        : true;
+    bool is_playing = ipc->is_playing;
     bool allow_hover = !mzt_has_any_overlay(ui);
     bool has_track = mzt_ipc_has_active_track(ipc);
     bool has_transport = has_track || ipc->queue_total > 0;
@@ -5168,10 +5166,12 @@ static void emit_status_notice_toast(mzt_ui *ui, const mzt_ipc_state *ipc, float
     const char *message = ui->drop.collecting
         ? (ui->drop_refusal ? ui->drop_refusal : "Drop one playlist or portable file here.")
         : ui->status_notice;
+    const bool link = !message[0] && ui->link_notice != NULL;
+    if (link) message = ui->link_notice;
     if (!message[0]) return;
     const mzt_theme *th = ui->theme;
-    bool is_err = !ui->drop.collecting && ui->status_notice_is_error;
-    bool is_warn = ui->drop.collecting ? ui->drop_refusal != NULL : !is_err && ui->status_notice_is_warning;
+    bool is_err = !ui->drop.collecting && !link && ui->status_notice_is_error;
+    bool is_warn = link || (ui->drop.collecting ? ui->drop_refusal != NULL : !is_err && ui->status_notice_is_warning);
     uint32_t text_style = is_err ? STYLE_SMALL_BOLD : STYLE_SMALL;
     float dot_pad = (is_err || is_warn) ? 18.0f : 0.0f;
     float tw = mzt_measure_text_w(ui, message, text_style) + 28.0f + dot_pad;
@@ -9099,7 +9099,9 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
         if (has_alb_vp) aclip = mzt_push_clip(ui, &alb_vp);
         if (ui->vis_album_count == 0 && has_alb_vp) {
             const char *amsg = "No albums in this view.";
-            if (live_v2) {
+            if (ui->link_notice != NULL) {
+                amsg = "Not connected to the player.";
+            } else if (live_v2) {
                 if (ipc->last_error[0] != '\0') amsg = ipc->last_error;
                 else if (!ipc->lib_albums_loaded || ipc->lib_albums_loading) amsg = "Loading library...";
             }
@@ -11405,7 +11407,9 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 bool local_loading = false;
                 uint64_t local_key = 0ULL;
                 const char *empty_msg = "No tracks in this view.";
-                if (ui->view == MZT_VIEW_LIBRARY && live_v2) {
+                if (ui->link_notice != NULL) {
+                    empty_msg = "Not connected to the player.";
+                } else if (ui->view == MZT_VIEW_LIBRARY && live_v2) {
                     if (ipc->last_error[0] != '\0') empty_msg = ipc->last_error;
                     else if (!ipc->lib_tracks_loaded || ipc->lib_tracks_loading) {
                         local_loading = true;

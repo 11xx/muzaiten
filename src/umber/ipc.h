@@ -1728,6 +1728,31 @@ bool mzt_ipc_owns_runtime(const mzt_ipc *c);
 bool mzt_ipc_shutdown_runtime(mzt_ipc *c, int timeout_ms);
 int mzt_ipc_fd(const mzt_ipc *c);
 
+bool mzt_ipc_handshake_ready(const mzt_ipc_state *st);
+
+/* The link between a desktop and its runtime after the first attachment. */
+typedef enum {
+    MZT_LINK_UP,
+    MZT_LINK_RECONNECTING, /* The child is alive but the socket is gone. */
+    MZT_LINK_DETACHED,     /* A runtime owned by someone else is gone. */
+    MZT_LINK_RESTARTING,   /* The child crashed or a restart was requested. */
+    MZT_LINK_STOPPED,      /* The child was stopped on purpose. */
+    MZT_LINK_FAILED,       /* The child keeps crashing or cannot start. */
+} mzt_link_state;
+
+/* Set what the link may do before the first connection. Both path arguments
+ * must outlive the client. */
+void mzt_ipc_set_runtime(mzt_ipc *c, const mzt_paths *paths, const mzt_paths_cli *cli,
+                         const char *socket_path, bool may_start);
+/* Collect a dead child, watch for a runtime and restart a crashed child. Call
+ * on the UI thread, which owns the child, after every poll. Never blocks on
+ * the runtime. */
+mzt_link_state mzt_ipc_tend_link(mzt_ipc *c);
+mzt_link_state mzt_ipc_link(const mzt_ipc *c);
+/* Start a runtime on the user's request if none is linked. A child which is
+ * still draining is replaced once it exits. */
+void mzt_ipc_revive_runtime(mzt_ipc *c);
+
 bool mzt_ipc_connect(mzt_ipc *c, const char *socket_path);
 /* Takes ownership of a connected socket and starts the IPC handshake. */
 bool mzt_ipc_attach_socket(mzt_ipc *c, int fd);

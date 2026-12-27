@@ -693,14 +693,9 @@ static bool parse_args(int argc, char **argv, cli_opts *o) {
     return true;
 }
 
-static bool handshake_ready(const mzt_ipc_state *st) {
-    return st->conn == MZT_CONN_CONNECTED && st->hello_done && st->subscribed &&
-           st->initial_status_done && st->initial_queue_done;
-}
-
 static bool meaningful_frame(const mzt_ui *ui, const mzt_ipc_state *st) {
     if (st->conn == MZT_CONN_DEMO) return true;
-    if (!handshake_ready(st)) return false;
+    if (!mzt_ipc_handshake_ready(st)) return false;
     /* Empty pages count. A placeholder or a failed request cannot satisfy Library readiness. */
     return mzt_ui_get_view(ui) != MZT_VIEW_LIBRARY || st->lib_tracks_received;
 }
@@ -1286,6 +1281,20 @@ static bool hide_to_tray(mzt_renderer *rnd, SDL_Window *win, mzt_ui *ui,
     return true;
 }
 
+static const char *link_notice(mzt_link_state link, bool may_start) {
+    switch (link) {
+    case MZT_LINK_RECONNECTING: return "Reconnecting to the player...";
+    case MZT_LINK_DETACHED:
+        return may_start ? "The player is not running. Click here to start it."
+                         : "The player is not running. Waiting for it to return.";
+    case MZT_LINK_RESTARTING: return "Starting the player...";
+    case MZT_LINK_STOPPED: return "The player was stopped. Click here to start it.";
+    case MZT_LINK_FAILED: return "The player stopped unexpectedly. Click here to try again.";
+    case MZT_LINK_UP: break;
+    }
+    return NULL;
+}
+
 /* The CLI owns detached startup and profile selection. An explicitly started
  * service survives desktop exit, unlike a child owned by the desktop. */
 static bool start_standalone_runtime(const mzt_paths_cli *profile) {
@@ -1458,9 +1467,13 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
         (void)sigaction(SIGINT, &sa, NULL);
         (void)sigaction(SIGTERM, &sa, NULL);
     }
-    if (interactive && mzt_ipc_resolve_socket_paths(opts.socket_path, &paths, resolved_socket_label,
-                                                     sizeof(resolved_socket_label)) &&
-        !mzt_ipc_connect(ipc, resolved_socket_label) && !opts.no_start_runtime && !opts.socket_path) {
+    const bool may_start_runtime = !opts.no_start_runtime && !opts.attach_runtime && !opts.socket_path;
+    const bool resolved = !offscreen_only && !opts.demo_fixture &&
+                          mzt_ipc_resolve_socket_paths(opts.socket_path, &paths, resolved_socket_label,
+                                                       sizeof(resolved_socket_label));
+    if (resolved) mzt_ipc_set_runtime(ipc, &paths, &pcli, resolved_socket_label, may_start_runtime);
+    if (interactive && resolved && !mzt_ipc_connect(ipc, resolved_socket_label) &&
+        !opts.no_start_runtime && !opts.socket_path) {
         if (opts.start_runtime) {
             if (start_standalone_runtime(&pcli)) (void)mzt_ipc_connect(ipc, resolved_socket_label);
         } else if (!opts.attach_runtime) {
@@ -1853,6 +1866,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
     startup_probe probe = {0};
     const double probe_deadline = exec_start_ms + 25000;
     bool attaching = interactive;
+    mzt_link_state link = MZT_LINK_UP;
     double handshake_deadline = 0;
     double next_runtime_poll = 0;
     mzt_tray tray = {0};
@@ -2021,7 +2035,9 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
 
             if (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
                 win != NULL && ev.window.windowID == main_win_id) {
-                if (hide_to_tray(rnd, win, ui, &window_state, persist_session, &tray)) {
+                /* Without a player there is nothing to keep running unseen. */
+                if (link == MZT_LINK_UP &&
+                    hide_to_tray(rnd, win, ui, &window_state, persist_session, &tray)) {
                     mzt_ui_cancel_interaction(ui, win);
                     mzt_studio_bridge_on_window_hidden(studio, ui, win);
                     window_visible = false;
@@ -2128,7 +2144,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
         mzt_renderer_poll_stats(rnd);
 
         const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
-        bool ready = handshake_ready(st);
+        bool ready = mzt_ipc_handshake_ready(st);
         if (require_runtime && (attaching || opts.startup_probe)) {
             if (st->startup_reply_invalid || (probe.runtime_ready && !ready)) {
                 fprintf(stderr, "Invalid or incomplete runtime startup reply\n");
@@ -2184,8 +2200,30 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
             }
         }
 
-        /* Dispatch only once the handshake establishes the store generation. */
-        if (ready) {
+        /* A desktop must never outlive its player unseen, nor refuse to show
+         * itself because the player is gone. */
+        if (!attaching && resolved && !opts.startup_probe) {
+            mzt_link_state next = mzt_ipc_tend_link(ipc);
+            if (next != link) {
+                link = next;
+                ui->link_notice = link_notice(link, may_start_runtime);
+                if (opts.verbose) fprintf(stderr, "muzaiten-umber: runtime link: %s\n",
+                                          ui->link_notice ? ui->link_notice : "ready");
+                dirty = true;
+            }
+            const bool unseen = !window_visible && !now_player.visible && !now_player.restore;
+            if (unseen && link == MZT_LINK_FAILED) {
+                window_visible = show_main_window(rnd, win);
+                dirty = true;
+            }
+            if (unseen && !window_visible && (link == MZT_LINK_STOPPED || link == MZT_LINK_FAILED)) {
+                stop_runtime_on_quit = false;
+                break;
+            }
+            mzt_tray_set_owner(&tray, mzt_ipc_owns_runtime(ipc));
+        }
+
+        if (!attaching) {
             bool picker_busy = true;
             if (pthread_mutex_trylock(&picker.lock) == 0) {
                 picker_busy = picker.in_flight || atomic_load_explicit(&picker.ready, memory_order_acquire);
@@ -2203,6 +2241,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
             if (action == MZT_DESKTOP_SHOW) {
                 window_visible = true;
                 mzt_renderer_set_hidden(rnd, false);
+                mzt_ipc_revive_runtime(ipc);
             }
             if (action == MZT_DESKTOP_REDRAW) mzt_access_host_withdraw(&access_host);
             if (action != MZT_DESKTOP_IDLE) dirty = true;
@@ -2228,6 +2267,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
                     if (win && show_main_window(rnd, win)) {
                         window_visible = true;
                         dirty = true;
+                        mzt_ipc_revive_runtime(ipc);
                     }
                     break;
                 case MZT_TRAY_ACT_HIDE:

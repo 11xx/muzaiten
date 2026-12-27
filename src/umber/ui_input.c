@@ -8729,6 +8729,7 @@ static bool handle_floating_popups_click(mzt_ui *ui, float mx, float my, uint8_t
                                          mzt_ipc *ipc, SDL_Window *win) {
     /* Dismiss bottom-left floating toast bubble on click */
     if (ui->popup_toast_rect.visible && mzt_point_in_popup(mx, my, &ui->popup_toast_rect)) {
+        if (!ui->status_notice[0] && ui->link_notice != NULL) mzt_ipc_revive_runtime(ipc);
         ui->status_notice[0] = '\0';
         ui->status_notice_until_ms = 0.0;
         ui->status_notice_is_error = false;

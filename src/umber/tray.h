@@ -34,6 +34,7 @@ typedef struct mzt_tray {
 mzt_tray mzt_tray_create(SDL_Window *window, bool enabled, bool owns_runtime);
 void mzt_tray_update(mzt_tray *tray, bool showing, bool always_visible, bool playing,
                      const char *artist, const char *title);
+void mzt_tray_set_owner(mzt_tray *tray, bool owns_runtime);
 mzt_tray_action mzt_tray_poll(mzt_tray *tray, int *volume_delta);
 
 #endif

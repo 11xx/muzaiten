@@ -1,0 +1,497 @@
+"""Check that an Umber window and its runtime recover from losing each other.
+
+Run in tools/test-session BUILD xvfb-run -a python3 -IB tests/check_umber_link.py ABSOLUTE_CLI [CASE...].
+Needs python-xlib, dbus-python and PyGObject, and an sd-bus-enabled Umber.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+try:
+    import dbus
+    import dbus.mainloop.glib
+    import dbus.service
+    from gi.repository import GLib
+    from Xlib import X, display, error, protocol
+    from Xlib.ext import xtest
+except ImportError as missing:
+    print("SKIP", missing)
+    sys.exit(77)
+
+WATCHER = "org.kde.StatusNotifierWatcher"
+
+
+class Watcher(dbus.service.Object):
+    @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="ss", out_signature="v")
+    def Get(self, interface, name):
+        return dbus.Boolean(True)
+
+    @dbus.service.method(WATCHER, in_signature="s", out_signature="")
+    def RegisterStatusNotifierItem(self, item):
+        self.registered = True
+
+
+class Session:
+    def __init__(self, cli):
+        self.cli = Path(cli).absolute()
+        self.umber = self.cli.with_name("muzaiten-umber")
+        self.runtime = self.cli.with_name("muzaiten-runtime")
+        profile = Path(os.environ["MUZAITEN_STATE_ROOT"])
+        run = Path(os.environ["XDG_RUNTIME_DIR"])
+        state = str(profile / "state").encode()
+        self.control = run / ("mzt-ctl-" + hashlib.sha256(state).hexdigest()[:24])
+        self.sock = run / ("muzaiten-" + hashlib.sha1(state).hexdigest()[:8] + ".sock")
+        self.lock = profile / "state/desktop.lock"
+        self.display = display.Display()
+        self.root = self.display.screen().root
+        self.watcher = Watcher(dbus.service.BusName(WATCHER, bus=dbus.SessionBus()), "/StatusNotifierWatcher")
+        self.watcher.registered = False
+        self.procs = []
+
+    def launch(self, *args, **extra):
+        proc = sp.Popen([str(a) for a in args], stderr=sp.PIPE, text=True, env=os.environ | extra)
+        self.procs.append(proc)
+        return proc
+
+    def window(self, *args):
+        self.watcher.registered = False
+        return self.launch(self.umber, "--backend", "cpu", *args)
+
+    def until(self, predicate, label, seconds=12):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            GLib.MainContext.default().iteration(False)
+            value = predicate()
+            if value:
+                return value
+            time.sleep(0.02)
+        raise AssertionError(label)
+
+    def request(self, path, command, **args):
+        try:
+            with socket.socket(socket.AF_UNIX) as peer:
+                peer.settimeout(3)
+                peer.connect(str(path))
+                peer.sendall(json.dumps({"command": command, "args": args}).encode() + b"\n")
+                return json.loads(peer.makefile("rb").readline() or b"{}")
+        except (OSError, ValueError):
+            return {}
+
+    def runtime_pid(self):
+        info = self.request(self.sock, "runtime-info")
+        return info.get("pid") if info.get("startup_complete") else None
+
+    def shown(self):
+        found = []
+        for w in self.root.query_tree().children:
+            try:
+                if w.get_attributes().map_state == X.IsViewable and w.get_wm_name() == "Muzaiten":
+                    found.append(w)
+            except error.BadWindow:
+                continue
+        return found
+
+    def close_window(self):
+        window, = self.shown()
+        atom = self.display.intern_atom
+        window.send_event(protocol.event.ClientMessage(
+            window=window, client_type=atom("WM_PROTOCOLS"),
+            data=(32, [atom("WM_DELETE_WINDOW"), X.CurrentTime, 0, 0, 0])))
+        self.display.sync()
+        self.until(lambda: not self.shown(), "window did not hide to the tray")
+
+    def ready(self, proc):
+        """The window is up, registered with the tray and attached to its runtime."""
+        self.until(lambda: self.watcher.registered and self.shown() and self.runtime_pid(), "window start")
+        self.until(lambda: self.instance().get("runtime_state") == "ready", "window attachment")
+        assert proc.poll() is None
+        return self.runtime_pid()
+
+    def instance(self):
+        return self.request(self.control, "instance", timeout_ms=2000)
+
+    def children(self, proc):
+        """State letters of the runtime children of a window."""
+        found = {}
+        for stat in Path("/proc").glob("[0-9]*/stat"):
+            try:
+                pid, rest = stat.read_text().split(" (", 1)
+                name, fields = rest.rsplit(") ", 1)
+            except (OSError, ValueError):
+                continue
+            fields = fields.split()
+            if int(fields[1]) == proc.pid and name.startswith("muzaiten"):
+                found[int(pid)] = fields[0]
+        return found
+
+    def second(self, umber=None, **extra):
+        """Launch the application again, as a user would."""
+        again = self.launch(umber or self.umber, "--backend", "cpu", **extra)
+        self.until(lambda: again.poll() is not None, "second launch stayed open", 20)
+        return again.returncode, again.stderr.read()
+
+    def finish(self):
+        for proc in reversed(self.procs):
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(12)
+                except sp.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        self.procs.clear()
+        self.until(lambda: not self.sock.exists() or not self.runtime_pid(), "runtime left behind")
+
+
+def stopped_while_hidden(s):
+    """Nothing keeps an unseen window open once its runtime was stopped on purpose."""
+    window = s.window()
+    first = s.ready(window)
+    s.close_window()
+    assert s.runtime_pid() == first
+    os.kill(first, signal.SIGTERM)
+    # A launch may meet the old window at any point of its exit.
+    fresh = s.window()
+    s.until(lambda: window.poll() is not None or fresh.poll() is not None, "neither window settled")
+    if fresh.poll() is None:
+        assert window.returncode == 0, window.returncode
+        assert s.ready(fresh) != first
+    else:
+        assert fresh.returncode == 0, fresh.stderr.read()
+        s.until(lambda: s.shown() and (s.runtime_pid() or first) != first, "activation gave no working window")
+        assert window.poll() is None
+
+
+def hidden_window_exits(s):
+    """The stopped pair leaves no process, lock or socket behind."""
+    window = s.window()
+    first = s.ready(window)
+    s.close_window()
+    os.kill(first, signal.SIGTERM)
+    s.until(lambda: window.poll() is not None, "a hidden window outlived its runtime")
+    assert window.returncode == 0 and not Path(f"/proc/{first}").exists()
+    assert not s.lock.exists() and not s.control.exists() and not s.sock.exists()
+
+
+def stopped_while_visible(s):
+    """A visible window reports the stop, does not fight it, and restarts on request."""
+    window = s.window()
+    first = s.ready(window)
+    os.kill(first, signal.SIGTERM)
+    s.until(lambda: s.instance().get("runtime_state") == "stopped", "stop was not reported")
+    assert first not in s.children(window), "the stopped runtime was never collected"
+    time.sleep(1.5)
+    assert s.shown() and not s.runtime_pid(), "a deliberate stop was undone"
+    code, errors = s.second()
+    assert code == 0, f"the running window refused activation: {errors.strip()}"
+    s.until(lambda: s.instance().get("runtime_state") == "ready", "activation did not restart the runtime")
+    assert s.runtime_pid() in s.children(window) and len(s.children(window)) == 1
+    assert int(s.lock.read_text().splitlines()[0]) == window.pid
+
+
+def notice_restarts(s):
+    """The notice in the lower left corner starts a stopped runtime when clicked."""
+    window = s.window()
+    os.kill(s.ready(window), signal.SIGTERM)
+    s.until(lambda: s.instance().get("runtime_state") == "stopped", "stop was not reported")
+    shown, = s.shown()
+    origin = shown.translate_coords(s.root, 0, 0)
+
+    def click():
+        # The notice appears with the next frame, after any transient message is dismissed.
+        if s.instance().get("runtime_state") != "stopped":
+            return True
+        xtest.fake_input(s.display, X.MotionNotify, x=60 - origin.x, y=shown.get_geometry().height - 29 - origin.y)
+        for event in (X.ButtonPress, X.ButtonRelease):
+            s.display.sync()
+            time.sleep(0.1)
+            xtest.fake_input(s.display, event, 1)
+        s.display.sync()
+        time.sleep(0.2)
+        return False
+
+    s.until(click, "the notice did not react")
+    s.until(lambda: s.instance().get("runtime_state") == "ready", "the notice did not start a runtime")
+    assert list(s.children(window)) == [s.runtime_pid()]
+
+
+def quit_while_apart(s):
+    """A window without a runtime still quits on request and frees the profile."""
+    window = s.window()
+    os.kill(s.ready(window), signal.SIGTERM)
+    s.until(lambda: s.instance().get("runtime_state") == "stopped", "stop was not reported")
+    reply = s.request(s.control, "quit", timeout_ms=3000, wait=True)
+    assert reply.get("ok") and reply.get("exit_code") == 0, f"quit failed: {reply}"
+    s.until(lambda: window.poll() is not None, "window ignored quit")
+    assert window.returncode == 0 and not s.lock.exists() and not s.control.exists()
+
+
+def crash_recovers(s):
+    """A runtime that dies unexpectedly is replaced, for a visible and a hidden window."""
+    window = s.window()
+    before = s.ready(window)
+    for hidden in (False, True):
+        if hidden:
+            s.close_window()
+        os.kill(before, signal.SIGSEGV)
+        after = s.until(lambda: s.runtime_pid() not in (None, before) and s.runtime_pid(), "no new runtime", 20)
+        s.until(lambda: s.instance().get("runtime_state") == "ready", "window did not attach to the new runtime")
+        assert list(s.children(window)) == [after] and s.instance()["owns_runtime"]
+        assert bool(s.shown()) is not hidden, "recovery changed the window"
+        before = after
+
+
+def crash_loop_stops(s):
+    """Repeated crashes end in a reported failure, which activation can retry."""
+    window = s.window()
+    s.ready(window)
+    s.close_window()
+    end = time.monotonic() + 40
+    crashes, last = 0, None
+    while s.instance().get("runtime_state") != "failed":
+        assert time.monotonic() < end, f"still restarting after {crashes} crashes"
+        pid = s.runtime_pid()
+        if pid and pid != last:
+            os.kill(pid, signal.SIGSEGV)
+            crashes, last = crashes + 1, pid
+        time.sleep(0.05)
+    assert crashes == 4, crashes
+    s.until(s.shown, "a hidden window kept the failure to itself")
+    assert s.second()[0] == 0
+    s.until(lambda: s.instance().get("runtime_state") == "ready", "retry did not start a runtime")
+
+
+def standalone_returns(s):
+    """A window attached to a standalone runtime waits for it and never replaces it unasked."""
+    daemon = s.launch(s.runtime)
+    s.until(s.runtime_pid, "standalone runtime")
+    window = s.window()
+    assert s.ready(window) == daemon.pid and s.instance()["remote_runtime"]
+    daemon.terminate()
+    s.until(lambda: daemon.poll() is not None, "standalone stop")
+    s.until(lambda: s.instance().get("runtime_state") == "detached", "loss was not reported")
+    time.sleep(1)
+    assert not s.children(window), "the window replaced a standalone runtime"
+    again = s.launch(s.runtime)
+    s.until(lambda: s.instance().get("runtime_state") == "ready", "window did not reconnect")
+    assert s.runtime_pid() == again.pid and not s.children(window)
+    s.close_window()
+    again.terminate()
+    s.until(lambda: again.poll() is not None, "second standalone stop")
+    s.until(lambda: s.instance().get("runtime_state") == "detached", "second loss was not reported")
+    code, errors = s.second()
+    assert code == 0, f"activation without a runtime: {errors.strip()}"
+    s.until(lambda: s.shown() and s.instance().get("runtime_state") == "ready", "activation gave no working window")
+    assert list(s.children(window)) == [s.runtime_pid()]
+
+
+def status_names_selection(s):
+    """A launcher can check the store selection while no runtime is running."""
+    done = sp.run([s.cli, "--json", "runtime", "status"], capture_output=True, text=True, timeout=10)
+    reply = json.loads(done.stdout)
+    assert done.returncode == 1 and reply["ok"] is False and reply["running"] is False, reply
+    assert reply["generation"] == "" and s.control.name.endswith(reply["profile"][:24]), reply
+
+
+def selected_store_activates(s):
+    """A selected store does not need a running runtime to activate its window."""
+    selected = "localgen_01jf64mth3e8096hxsw7fp9j3r"
+    profile = json.loads(sp.run([s.cli, "--json", "runtime", "status"], capture_output=True).stdout)["profile"]
+    with tempfile.TemporaryDirectory() as temp:
+        stage = Path(temp)
+        umber = stage / s.umber.name
+        shutil.copy(s.umber, umber)
+        cli = stage / s.cli.name
+
+        def activate(expected, **reply):
+            reply = dict(ok=False, generation=selected) | reply
+            cli.write_text(f"#!/bin/sh\necho '{json.dumps(reply)}'\nexit 1\n")
+            cli.chmod(0o700)
+            code, errors = s.second(umber, MUZAITEN_STORE_GENERATION="selected")
+            assert code == expected, (reply, code, errors)
+
+        daemon = s.launch(s.runtime)
+        s.until(s.runtime_pid, "standalone runtime")
+        window = s.window("--no-start-runtime")
+        s.ready(window)
+        s.close_window()
+        daemon.terminate()
+        s.until(lambda: s.instance().get("runtime_state") == "detached", "loss was not reported")
+        activate(1, profile="0" * 64, running=False)
+        activate(1, profile=profile)
+        assert not s.shown()
+        activate(0, profile=profile, running=False)
+        s.until(s.shown, "activation showed no window")
+        window.terminate()
+        s.until(lambda: window.poll() is not None, "window exit")
+
+        # The next runtime of this window opens the ordinary store.
+        window = s.window()
+        os.kill(s.ready(window), signal.SIGTERM)
+        s.until(lambda: s.instance().get("runtime_state") == "stopped", "stop was not reported")
+        activate(1, profile=profile, running=False)
+        s.until(lambda: s.instance().get("runtime_state") == "ready", "activation did not restart the runtime")
+
+
+def signal_flag(pid, field, sig=signal.SIGTERM):
+    """Whether a signal is set in a signal mask of a process."""
+    for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+        if line.startswith(field + ":"):
+            return bool(int(line.split()[1], 16) & 1 << (sig - 1))
+    raise AssertionError(field)
+
+
+def hold_in_drain(pid, sig=signal.SIGTERM):
+    """Stop a runtime from outside and suspend it right after its handler ran."""
+    os.kill(pid, sig)
+    while signal_flag(pid, "SigCgt", sig):
+        pass
+    os.kill(pid, signal.SIGSTOP)
+
+
+def launch_during_drain(s):
+    """A launch right after an outside stop gets a working window, not the stop."""
+    for hidden, sig in ((False, signal.SIGTERM), (True, signal.SIGTERM), (True, signal.SIGINT)):
+        window = s.window()
+        first = s.ready(window)
+        if hidden:
+            s.close_window()
+        hold_in_drain(first, sig)
+        again = s.window()
+        try:
+            time.sleep(1)
+        finally:
+            os.kill(first, signal.SIGCONT)
+        s.until(lambda: again.poll() is not None, "second launch stayed open", 20)
+        assert again.returncode == 0, again.stderr.read()
+        s.until(lambda: s.runtime_pid() not in (None, first) and s.instance().get("runtime_state") == "ready",
+                "the launch gave no working window")
+        assert s.shown() and window.poll() is None
+        s.finish()
+
+
+def quit_during_restart(s):
+    """Quitting waits for a draining runtime instead of killing it with a second SIGTERM."""
+    # An installed runtime is a symlink to the multicall executable.
+    with tempfile.TemporaryDirectory() as temp:
+        stage = Path(temp)
+        for name in (s.cli.name, s.umber.name):
+            shutil.copy(s.umber.with_name(name).resolve(), stage / name)
+        (stage / s.runtime.name).symlink_to(s.cli.name)
+        quit_window_during_restart(s, s.launch(stage / s.umber.name, "--backend", "cpu"))
+
+
+def quit_window_during_restart(s, window):
+    first = s.ready(window)
+    os.kill(first, signal.SIGSEGV)
+
+    def replacement():
+        found = [pid for pid in s.children(window) if pid != first]
+        return found[0] if found and signal_flag(found[0], "SigCgt") else None
+
+    second = s.until(replacement, "no new runtime")
+    hold_in_drain(second)
+    try:
+        assert s.request(s.control, "quit", timeout_ms=3000).get("ok")
+        time.sleep(1)
+        pending = signal_flag(second, "ShdPnd") or signal_flag(second, "SigPnd")
+    finally:
+        os.kill(second, signal.SIGCONT)
+    s.until(lambda: window.poll() is not None, "window ignored quit")
+    assert not pending, "a draining runtime received another SIGTERM"
+    assert window.returncode == 0, window.returncode
+
+
+def sheet_window_recovers(s):
+    """A window opened on a dialog is supervised like any other."""
+    window = s.window("--sheet", "settings")
+    before = s.ready(window)
+    os.kill(before, signal.SIGSEGV)
+    s.until(lambda: s.runtime_pid() not in (None, before), "no new runtime", 20)
+    s.until(lambda: s.instance().get("runtime_state") == "ready", "window did not attach to the new runtime")
+    assert list(s.children(window)) == [s.runtime_pid()]
+
+
+def launch_during_handshake(s):
+    """A launch waits until a returning runtime names its store, and survives its loss."""
+    window = s.window()
+    os.kill(s.ready(window), signal.SIGTERM)
+    s.until(lambda: s.instance().get("runtime_state") == "stopped", "stop was not reported")
+    with socket.socket(socket.AF_UNIX) as peer:
+        peer.bind(str(s.sock))
+        peer.listen()
+        peer.settimeout(10)
+        while True:
+            client, _ = peer.accept()
+            line = client.makefile("rb").readline()
+            if b"runtime-info" not in line:
+                break
+            client.sendall(b'{"ok":true,"startup_complete":true}\n')
+            client.close()
+        assert b"hello" in line, line
+        again = s.window()
+        time.sleep(1)
+        waited = again.poll() is None
+        s.sock.unlink()
+        client.close()
+    assert waited, "activation succeeded before the store was known"
+    s.until(lambda: again.poll() is not None, "second launch stayed open", 20)
+    assert again.returncode == 0, again.stderr.read()
+    assert s.instance().get("runtime_state") == "ready" and list(s.children(window)) == [s.runtime_pid()]
+
+
+def waiting_request_is_answered(s):
+    """A request that waits for a view gets an answer when the runtime changes."""
+    window = s.window()
+    os.kill(s.ready(window), signal.SIGTERM)
+    s.until(lambda: s.instance().get("runtime_state") == "stopped", "stop was not reported")
+    with socket.socket(socket.AF_UNIX) as peer:
+        peer.settimeout(10)
+        peer.connect(str(s.control))
+        args = dict(target="queue", wait=True, timeout_ms=9000)
+        peer.sendall(json.dumps(dict(command="navigate", args=args)).encode() + b"\n")
+        time.sleep(0.5)
+        assert s.second()[0] == 0
+        reply = json.loads(peer.makefile("rb").readline() or b"{}")
+    assert reply.get("ready") or reply.get("error"), "a waiting request got no answer"
+
+
+CASES = (status_names_selection, selected_store_activates, stopped_while_hidden,
+         hidden_window_exits, stopped_while_visible, notice_restarts, launch_during_drain,
+         quit_while_apart, quit_during_restart, crash_recovers, crash_loop_stops, standalone_returns,
+         sheet_window_recovers, launch_during_handshake, waiting_request_is_answered)
+
+
+def main():
+    if (os.getenv("HOME"), os.getenv("MUZAITEN_STATE_ROOT"), os.getenv("XDG_RUNTIME_DIR")) != (
+            "/tmp/home", "/tmp/profile", "/tmp/run") or not os.getenv("DBUS_SESSION_BUS_ADDRESS"):
+        sys.exit("Run inside tools/test-session with a private bus.")
+    os.environ.update(SDL_VIDEO_DRIVER="x11", SDL_AUDIO_DRIVER="dummy", MUZAITEN_AUDIO_SINK="fakesink")
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    names = sys.argv[2:]
+    session = Session(sys.argv[1])
+    failed = 0
+    for case in CASES:
+        if names and case.__name__ not in names:
+            continue
+        try:
+            case(session)
+            print("PASS", case.__name__, flush=True)
+        except AssertionError as why:
+            failed += 1
+            print("FAIL", case.__name__, "|", why, flush=True)
+        finally:
+            session.finish()
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
