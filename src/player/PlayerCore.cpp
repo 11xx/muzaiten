@@ -3169,7 +3169,9 @@ void PlayerCore::previous()
 
 void PlayerCore::togglePlayPause()
 {
-    if (m_backend->state() == PlaybackBackend::State::Error) {
+    // The pipeline can settle between two reads of the same toggle.
+    const auto state = m_backend->state();
+    if (state == PlaybackBackend::State::Error) {
         if (m_queueIndex >= 0 && m_queueIndex < std::ssize(m_queue)) {
             playAt(m_queueIndex);
         }
@@ -3187,8 +3189,7 @@ void PlayerCore::togglePlayPause()
 
     // Buffering holds an intent to play (the output may be waiting to come
     // back), so it toggles to a pause like audible playback does.
-    if (m_backend->state() == PlaybackBackend::State::Playing
-        || m_backend->state() == PlaybackBackend::State::Buffering) {
+    if (state == PlaybackBackend::State::Playing || state == PlaybackBackend::State::Buffering) {
         pause();
     } else {
         play();

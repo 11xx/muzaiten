@@ -1139,6 +1139,8 @@
 
 ### Fixed
 
+- Honor Play/Pause during a seek just after an extension track starts.
+  The command could leave the track playing.
 - Release streaming capacity when a prepared track replaces another
   stream or an extension is disabled. A stale read reservation could
   prevent the next track from preloading.

@@ -2095,7 +2095,7 @@ void GStreamerPlaybackBackend::pauseInternal(bool release)
         gint64 pos = GST_CLOCK_TIME_NONE;
         if (m_nativePositionRestore) {
             m_resumePositionMs = m_pendingSeekMs >= 0 ? m_pendingSeekMs : m_lastSeekMs;
-        } else if (m_seekInFlight) {
+        } else if (m_pendingSeekMs >= 0 || m_seekInFlight) {
             m_resumePositionMs = resumePosition();
         } else if (handoffPositionMs >= 0) {
             m_resumePositionMs = handoffPositionMs;
@@ -2895,6 +2895,10 @@ PlaybackBackend::State GStreamerPlaybackBackend::state() const
     if (m_state == State::Stopped && m_waitingForTargetState
         && (m_targetState == State::Paused || m_targetState == State::Playing)
         && m_playbin && pipelineSettledAt(m_targetState)) return m_targetState;
+    // A seek can start after the pipeline reaches PLAYING but before its
+    // bus message arrives. Keep the play intent visible to Play/Pause.
+    if (m_state == State::Stopped && m_waitingForTargetState && m_targetState == State::Playing
+        && (m_pendingSeekMs >= 0 || m_seekInFlight)) return State::Buffering;
     return m_state;
 }
 

@@ -280,6 +280,7 @@ class GStreamerPlaybackTest final {
 public:
     NT_SUITE(GStreamerPlaybackTest)
         NT_DATA_CASE(duplicateSourceFailureReportsOnce)
+        NT_CASE(toggleDuringStartupSeekKeepsPause)
         NT_CASE(networkContinuationDripAndHold)
         NT_CASE(stalledHttpOpenPausesUntilExplicitPlay)
         NT_CASE(openDeadlineChecksPipelineWhenBusNotificationsAreMissing)
@@ -384,6 +385,40 @@ public:
             NT_COMPARE(errors.size(), std::size_t{1});
         }
         backend.stop();
+    }
+
+    void toggleDuringStartupSeekKeepsPause()
+    {
+        nt::TempDir dir;
+        const auto path = dir.filePathString("seek.wav");
+        NT_VERIFY(writeToneWav(path, 440.0, 30000));
+        DelayedServiceResolver resolver;
+        resolver.original = fileUrlStd(path);
+        auto *backend = new GStreamerPlaybackBackend;
+        PlaybackProfile profile;
+        profile.releaseSinkOnPause = true;
+        backend->setProfile(profile);
+        PlayerCore player(backend);
+        player.setClock([&] { return resolver.now; });
+        player.setMediaResolver(&resolver);
+        Track track;
+        track.path = MediaRef{"example.native", "item"}.toUri();
+        player.resetQueue({track});
+        player.playAt(0);
+
+        // Observe playback before the runtime drains the first PLAYING message.
+        GstState state = GST_STATE_NULL;
+        gst_element_get_state(backend->m_playbin, &state, nullptr, 3 * GST_SECOND);
+        NT_COMPARE(state, GST_STATE_PLAYING);
+        NT_COMPARE(backend->state(), PlaybackBackend::State::Playing);
+        player.seekTo(12000);
+        NT_COMPARE(backend->m_pendingSeekMs, std::int64_t{12000});
+        player.togglePlayPause();
+        NT_TRY_COMPARE(backend->state(), PlaybackBackend::State::Paused);
+        NT_COMPARE(backend->resumePosition(), std::int64_t{12000});
+        player.togglePlayPause();
+        NT_TRY_VERIFY(backend->position() > 12150);
+        player.stop();
     }
 
     void networkContinuationDripAndHold()

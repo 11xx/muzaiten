@@ -152,6 +152,9 @@ gives the stream a fresh ten seconds to deliver audio at the requested position.
 These deadlines apply while playback is requested. The queue row and status bar show which timeout occurred. Press Play
 to retry the selected row, or activate another row to play it.
 
+During a seek just after playback starts, Play/Pause pauses the track
+at the requested position.
+
 Stopping playback or disabling an extension cancels its active and
 prepared reads. Each closed reader returns its streaming capacity.
 
