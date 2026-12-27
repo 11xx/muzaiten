@@ -183,7 +183,10 @@ correlation token, a stage name, and a success flag (`1` or `0`).
 The host passes the switch to each helper and forwards complete timing
 records from its stderr.
 Sort by timestamp when reading across processes, since a pipe can delay
-delivery. This command also prints the gap in milliseconds from the
+delivery. The host stamps `resolve-dispatch` after it queues the write.
+A fast helper can stamp `resolve.received` before that host timestamp.
+Both events fall between `resolve-link` and `resolve-reply`.
+This command also prints the gap in milliseconds from the
 preceding record. Restrict the comparison to the tokens for one attempt
 when several requests overlap.
 

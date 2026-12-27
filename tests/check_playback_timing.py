@@ -47,16 +47,19 @@ def check(binary):
             assert process == ("ext:example.loopback" if stage == "resolve.received" else "host")
             assert ok == "1" or i > 0, (stage, ok)
         stages = [r[3] for r in sorted(records, key=lambda row: row[0])]
-        prefix = ["play-request", "resolve-link", "resolve-dispatch", "resolve.received", "resolve-reply",
-                  "lease-link", "handle-accepted", "durable-start-submitted", "durable-start-committed",
-                  "track-presented", "pipeline-ready", "backend-open"]
         if i > 1:
             # A redirect can schedule a retry before fixture shutdown.
             assert not any(r[3:] == ("first-audio-rendered", "1") for r in records), records
             continue
-        assert stages[:len(prefix)] == prefix, records
+        # The host stamps dispatch after posting the write to its worker.
+        # The helper can receive it before that stamp. Both precede the reply.
+        assert stages[:2] == ["play-request", "resolve-link"], records
+        assert sorted(stages[2:4]) == ["resolve-dispatch", "resolve.received"], records
+        admission = ["resolve-reply", "lease-link", "handle-accepted", "durable-start-submitted",
+                     "durable-start-committed", "track-presented", "pipeline-ready", "backend-open"]
+        assert stages[4:4 + len(admission)] == admission, records
         if i == 0:
-            tail = [stage for stage in stages[len(prefix):] if stage != "network-continuation-progress"]
+            tail = [stage for stage in stages[4 + len(admission):] if stage != "network-continuation-progress"]
             assert "fetcher-open" in tail, records
             assert "fetcher-first-byte" in tail, records
             assert "fetcher-low-watermark" in tail, records
