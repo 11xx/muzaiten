@@ -44,6 +44,20 @@ static std::string fileUrlStd(const std::string &path)
 
 namespace {
 
+bool hasOkStage(std::uint64_t attempt, std::string_view stage)
+{
+    const auto plays = muzaiten::native::getArrayOrEmpty(TimingHistory::instance().playback(
+        PlaybackTiming::attemptToken(attempt), false), "plays");
+    if (plays.empty()) return false;
+    for (const auto &row : muzaiten::native::getArrayOrEmpty(plays.front(), "rows")) {
+        if (muzaiten::native::getString(row, "stage") == stage
+            && muzaiten::native::getBool(row, "ok")) {
+            return true;
+        }
+    }
+    return false;
+}
+
 struct ByteRange {
     std::int64_t first = 0;
     std::optional<std::int64_t> last;
@@ -371,6 +385,8 @@ public:
 
     void stalledHttpOpenPausesUntilExplicitPlay()
     {
+        const bool previousCollecting = std::exchange(PlaybackTiming::collecting, true);
+        const auto restore = nt::makeScopeGuard([previousCollecting] { PlaybackTiming::collecting = previousCollecting; });
         OwnedTcpServer server;
         NT_VERIFY(server.listen());
         DelayedServiceResolver resolver;
@@ -392,6 +408,8 @@ public:
         NT_TRY_VERIFY(socket->canReadLine());
         socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: 64000\r\n\r\n");
         socket->flush();
+        // The deadline targets a missing body after the worker accepted the headers.
+        NT_TRY_VERIFY(hasOkStage(backend->m_currentTimingAttempt, "source-headers"));
         NT_VERIFY(backend->m_transitionTimer.isActive());
         backend->m_transitionTimer.start(30);
         player.play();
@@ -420,8 +438,10 @@ public:
         const std::string retryPath = dir.filePathString("retry.wav");
         resolver.original = fileUrlStd(retryPath);
         NT_VERIFY(writeToneWav(retryPath, 440.0, 2000));
+        nt::SignalSpy rendered(backend->firstAudioRendered);
         player.play();
         NT_TRY_VERIFY(backend->position() > 0);
+        NT_TRY_COMPARE(rendered.size(), std::size_t{1});
         NT_COMPARE(player.queueIndex(), 0);
         NT_COMPARE(resolver.resolutions, 2);
         NT_VERIFY(player.playbackStallReason().empty());
@@ -2251,25 +2271,13 @@ public:
             backend.play(url);
             NT_TRY_COMPARE_WITH_TIMEOUT(finished.size(), std::size_t{1}, 5000);
 
-            const auto hasOkStage = [attempt](std::string_view stage) {
-                const auto plays = muzaiten::native::getArrayOrEmpty(TimingHistory::instance().playback(
-                    PlaybackTiming::attemptToken(attempt), false), "plays");
-                if (plays.empty()) return false;
-                for (const auto &row : muzaiten::native::getArrayOrEmpty(plays.front(), "rows")) {
-                    if (muzaiten::native::getString(row, "stage") == stage
-                        && muzaiten::native::getBool(row, "ok")) {
-                        return true;
-                    }
-                }
-                return false;
-            };
-            NT_VERIFY(hasOkStage("fetcher-open"));
-            NT_VERIFY(hasOkStage("source-headers"));
-            NT_VERIFY(hasOkStage("fetcher-first-byte"));
-            NT_VERIFY(hasOkStage("source-first-buffer"));
-            NT_VERIFY(hasOkStage("fetcher-low-watermark"));
-            NT_VERIFY(hasOkStage("preroll"));
-            NT_VERIFY(hasOkStage("first-audio-rendered"));
+            NT_VERIFY(hasOkStage(attempt, "fetcher-open"));
+            NT_VERIFY(hasOkStage(attempt, "source-headers"));
+            NT_VERIFY(hasOkStage(attempt, "fetcher-first-byte"));
+            NT_VERIFY(hasOkStage(attempt, "source-first-buffer"));
+            NT_VERIFY(hasOkStage(attempt, "fetcher-low-watermark"));
+            NT_VERIFY(hasOkStage(attempt, "preroll"));
+            NT_VERIFY(hasOkStage(attempt, "first-audio-rendered"));
         }
 
         // 2. Sequential handle: seek beyond buffer never sends Range and re-resolves.

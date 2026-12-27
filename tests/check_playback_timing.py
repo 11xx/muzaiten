@@ -19,14 +19,27 @@ def capture(binary, enabled, case="nativeLoopbackDeliveryRefusesRedirects"):
     return [line for line in result.stderr.splitlines() if line.startswith("playback ")]
 
 
-def check(binary):
-    assert capture(binary, False) == []
+def playback_rows(lines):
     rows = []
-    for line in capture(binary, True):
+    retired = set()
+    for line in lines:
         match = re.fullmatch(r"playback (\d+\.\d{3}) (host|ext:example\.loopback) (\S+) ([a-z.-]+) ([01])", line)
         assert match, line
         stamp, process, token, stage, ok = match.groups()
-        rows.append((Decimal(stamp), process, token, stage, ok))
+        # A slow close belongs to the old attempt even if the next one has started.
+        if stage == "previous-source-retired":
+            assert process == "host" and ok == "1" and token not in retired, line
+            assert any(r[2] == token and r[0] <= Decimal(stamp)
+                       and (r[3] == "first-audio-rendered" or r[4] == "0") for r in rows), line
+            retired.add(token)
+        else:
+            rows.append((Decimal(stamp), process, token, stage, ok))
+    return rows
+
+
+def check(binary):
+    assert capture(binary, False) == []
+    rows = playback_rows(capture(binary, True))
     starts = [r for r in rows if r[3] == "play-request"]
     assert len(starts) >= 2, rows
     assert len({r[2] for r in starts}) == len(starts)
@@ -74,14 +87,13 @@ def check(binary):
 
 
 def check_held_body(binary):
-    lines = capture(binary, True, "stalledHttpOpenPausesUntilExplicitPlay")
-    rows = [line.split() for line in lines]
-    first, retry = (row[3] for row in rows if row[4] == "play-request")
+    rows = playback_rows(capture(binary, True, "stalledHttpOpenPausesUntilExplicitPlay"))
+    first, retry = (row[2] for row in rows if row[3] == "play-request")
     assert first != retry
-    held = [(row[4], row[5]) for row in rows if row[3] == first]
+    held = [row[3:] for row in rows if row[2] == first]
     assert held[-4:] == [("backend-open", "1"), ("fetcher-open", "1"),
                          ("source-headers", "1"), ("source-first-buffer", "0")], held
-    assert any(row[3:] == [retry, "first-audio-rendered", "1"] for row in rows), rows
+    assert any(row[2:] == (retry, "first-audio-rendered", "1") for row in rows), rows
 
 
 if __name__ == "__main__":
