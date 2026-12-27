@@ -1139,6 +1139,8 @@
 
 ### Fixed
 
+- Report one error for a failed extension stream. Late errors from a
+  discarded source are ignored during a retry.
 - Playback timing reports the first rendered audio even when the sink
   finishes its first buffer while switching to Playing.
 - Short extension streams can finish playing when the decoder consumes the

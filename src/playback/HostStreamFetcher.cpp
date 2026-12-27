@@ -1503,6 +1503,12 @@ void HostStreamSession::attachAppsrc(GstElement *appsrc)
     }
 }
 
+bool HostStreamSession::attachedTo(const GstElement *source) const
+{
+    std::lock_guard lock(m_appsrcMutex);
+    return m_appsrc == source;
+}
+
 void HostStreamSession::detachAppsrc()
 {
     GstElement *old = nullptr;

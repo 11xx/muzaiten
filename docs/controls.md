@@ -152,6 +152,9 @@ gives the stream a fresh ten seconds to deliver audio at the requested position.
 These deadlines apply while playback is requested. The queue row and status bar show which timeout occurred. Press Play
 to retry the selected row, or activate another row to play it.
 
+A failed source reports one error if recovery fails. Once a replacement
+opens, errors from the discarded source do not interrupt it.
+
 ## Stop after
 
 Choose `Playback > Stop after`, or right-click anywhere on the player timeline.

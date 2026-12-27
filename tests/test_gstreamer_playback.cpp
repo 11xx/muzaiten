@@ -279,6 +279,7 @@ public:
 class GStreamerPlaybackTest final {
 public:
     NT_SUITE(GStreamerPlaybackTest)
+        NT_DATA_CASE(duplicateSourceFailureReportsOnce)
         NT_CASE(networkContinuationDripAndHold)
         NT_CASE(stalledHttpOpenPausesUntilExplicitPlay)
         NT_CASE(openDeadlineChecksPipelineWhenBusNotificationsAreMissing)
@@ -333,6 +334,56 @@ public:
     void cleanupTestCase()
     {
         ::unsetenv("MUZAITEN_DEMO_SILENT_AUDIO");
+    }
+
+    void duplicateSourceFailureReportsOnce_data()
+    {
+        nt::addRow("terminal", false);
+        nt::addRow("recovered", true);
+    }
+
+    void duplicateSourceFailureReportsOnce()
+    {
+        const bool recover = nt::fetch<bool>();
+        nt::TempDir dir;
+        const auto path = dir.filePathString("retry.wav");
+        NT_VERIFY(writeToneWav(path, 440.0, 10000));
+        const auto audio = nt::readFile(path);
+        NT_VERIFY(audio);
+        RangeAudioServer server(*audio, 0);
+        NT_VERIFY(server.listen());
+        const auto url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/track";
+        GStreamerPlaybackBackend backend;
+        backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
+        backend.setServiceSourceCheck([](const std::string &) { return true; });
+        backend.setSourceIdentity(MediaRef{"example.native", "item"}.toUri(), url);
+        nt::SignalSpy errors(backend.errorOccurred);
+        backend.play(url);
+        NT_TRY_VERIFY(backend.position() > 0);
+
+        auto session = backend.m_hostSession;
+        NT_VERIFY(session);
+        auto *error = g_error_new_literal(GST_RESOURCE_ERROR, GST_RESOURCE_ERROR_READ, "fixture failure");
+        GstMessage *failure;
+        {
+            const std::lock_guard lock(session->m_appsrcMutex);
+            failure = gst_message_new_error(GST_OBJECT(session->m_appsrc), error, nullptr);
+        }
+        g_error_free(error);
+        backend.m_hostPolicyViolation = !recover;
+        backend.handleMessage(failure);
+        backend.handleMessage(failure);
+        gst_message_unref(failure);
+
+        if (recover) {
+            NT_TRY_VERIFY(server.offsets.size() == 2 && backend.position() > 1500);
+            NT_COMPARE(backend.state(), PlaybackBackend::State::Playing);
+            NT_VERIFY(errors.empty());
+        } else {
+            NT_COMPARE(backend.state(), PlaybackBackend::State::Error);
+            NT_COMPARE(errors.size(), std::size_t{1});
+        }
+        backend.stop();
     }
 
     void networkContinuationDripAndHold()

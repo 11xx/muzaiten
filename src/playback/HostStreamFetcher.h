@@ -124,6 +124,7 @@ public:
 
     void attachAppsrc(GstElement *appsrc);
     void detachAppsrc();
+    bool attachedTo(const GstElement *source) const;
     void cancel();
     void rebindRuntimeHooks(RuntimeHooks hooks);
 
@@ -231,7 +232,7 @@ private:
     bool m_sniffChecked = false;
     std::string m_sniffPrefix;
 
-    std::mutex m_appsrcMutex;
+    mutable std::mutex m_appsrcMutex;
     GstElement *m_appsrc = nullptr;
     unsigned long m_srcPadProbeId = 0;
     bool m_pushInProgress = false;

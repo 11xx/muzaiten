@@ -20,6 +20,7 @@
 #include <string>
 #include <string_view>
 
+#include <gst/app/gstappsrc.h>
 #include <gst/audio/audio.h>
 #include <gst/gst.h>
 
@@ -4377,6 +4378,13 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
 {
     switch (GST_MESSAGE_TYPE(message)) {
     case GST_MESSAGE_ERROR: {
+        // The worker and need-data can both post the same failure. After
+        // recovery or cancellation the old appsrc cannot fail the new load.
+        if (GST_IS_APP_SRC(GST_MESSAGE_SRC(message))) {
+            const auto *source = GST_ELEMENT(GST_MESSAGE_SRC(message));
+            if ((!m_hostSession || !m_hostSession->attachedTo(source))
+                && (!m_serviceHandoff || !m_serviceHandoff->session->attachedTo(source))) break;
+        }
         // The sink may have seen the successor start while its queued Qt
         // callback waits behind this bus poll. Commit first so recovery reloads
         // the stream that actually failed, not the outgoing URI.
