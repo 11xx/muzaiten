@@ -1139,6 +1139,9 @@
 
 ### Fixed
 
+- Release streaming capacity when a prepared track replaces another
+  stream or an extension is disabled. A stale read reservation could
+  prevent the next track from preloading.
 - Report one error for a failed extension stream. Late errors from a
   discarded source are ignored during a retry.
 - Playback timing reports the first rendered audio even when the sink

@@ -1134,7 +1134,9 @@ struct HostStreamSession::WorkerBridge {
             std::lock_guard lock(mutex);
             stopped = true;
             if (loop != nullptr) {
-                loop->quit();
+                // Cancellation closes the reader and returns its reservation.
+                // Quit in FIFO order so retirement cannot discard that work.
+                loop->post([target = loop] { target->quit(); });
             }
             readyCv.notify_all();
             if (thread.joinable() && thread.get_id() != std::this_thread::get_id()) {

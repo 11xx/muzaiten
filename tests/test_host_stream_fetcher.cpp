@@ -319,6 +319,7 @@ class HostStreamFetcherTest final {
 public:
     NT_SUITE(HostStreamFetcherTest)
         NT_CASE(canceledReaderReleasesCapacityAfterClose)
+        NT_CASE(retiringFetcherDrainsCancellation)
         NT_CASE(openingCacheBudgetPriorityAndPurge)
         NT_CASE(preparedSequentialReaderIsAdopted)
         NT_CASE(closedSequentialReaderIsNotAdopted)
@@ -365,6 +366,31 @@ public:
         NT_VERIFY(session->readerOpen());
         session->cancel();
         NT_TRY_COMPARE(closed.load(), 1);
+    }
+
+    void retiringFetcherDrainsCancellation()
+    {
+        OwnedTcpServer server;
+        NT_VERIFY(server.listen());
+        std::atomic<int> completions = 0;
+        std::shared_ptr<HostStreamSession> session;
+        nt::TestSocket *peer = nullptr;
+        {
+            HostStreamFetcher fetcher;
+            NetworkStreamRequest request;
+            request.url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/held";
+            request.readFinished = [&] { ++completions; };
+            session = fetcher.open(std::move(request));
+            NT_TRY_VERIFY(server.hasPendingConnections());
+            peer = server.nextPendingConnection();
+            NT_TRY_VERIFY(peer->canReadLine());
+            (void)peer->readAll();
+            NT_VERIFY(session->readerOpen());
+            session->cancel();
+        }
+        NT_VERIFY(!session->readerOpen());
+        NT_COMPARE(completions.load(), 1);
+        NT_TRY_VERIFY(!peer->isConnected());
     }
 
     void openingCacheBudgetPriorityAndPurge()
@@ -565,8 +591,10 @@ public:
         OwnedTcpServer server;
         NT_VERIFY(server.listen());
         int requests = 0;
+        int disconnected = 0;
         server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
+            socket->onDisconnected([&] { ++disconnected; });
             socket->onReadyRead([&, socket] {
                 if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
                 (void)socket->readAll();
@@ -607,6 +635,10 @@ public:
         NT_COMPARE(requests, 2);
         NT_VERIFY2(elapsed.elapsed() < 500, "Prepared successor missed the first-audio floor");
         player.stop();
+        NT_VERIFY(!backend->hasSource());
+        NT_COMPARE(backend->state(), PlaybackBackend::State::Stopped);
+        NT_TRY_COMPARE(disconnected, 2);
+        NT_COMPARE(requests, 2);
         NT_TRY_COMPARE(resolver.activeReads, 0);
     }
 
@@ -1916,14 +1948,13 @@ public:
         const std::string wav = makeToneWavBytes(440.0, 20000);
         OwnedTcpServer server;
         NT_VERIFY(server.listen());
+        int acceptedSockets = 0;
         int disconnectedSockets = 0;
 
         server.onNewConnection([&] {
             auto *socket = server.nextPendingConnection();
-            socket->onDisconnected([&, socket] {
-                ++disconnectedSockets;
-                
-            });
+            ++acceptedSockets;
+            socket->onDisconnected([&] { ++disconnectedSockets; });
             socket->onReadyRead([&, socket] {
                 if (socket->peek(4096).find("\r\n\r\n") == std::string::npos) return;
                 (void)socket->readAll();
@@ -1983,8 +2014,10 @@ public:
             NT_VERIFY(resolver.invalidateCb);
             resolver.invalidateCb("example.fetcher", "acct-1", {}, "extension_disabled");
             NT_TRY_COMPARE(backend->state(), PlaybackBackend::State::Stopped);
-            NT_TRY_COMPARE(resolver.activeReads, 0);
+            NT_VERIFY(!backend->hasSource());
             NT_VERIFY(!player.activeSource().lease.valid());
+            NT_TRY_VERIFY(disconnectedSockets == acceptedSockets);
+            NT_TRY_COMPARE(resolver.activeReads, 0);
             (void)(leaseDisable);
 
             // 5. Shutdown (PlayerCore + backend destruction while stream is active)
