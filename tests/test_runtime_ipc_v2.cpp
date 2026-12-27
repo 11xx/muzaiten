@@ -142,6 +142,11 @@ for line in sys.stdin:
     std::int64_t playbackClock = nowEpochMs();
     RuntimeHost runtime(RuntimeHost::Mode::Inline);
     runtime.start(stores);
+    const auto drainRuntime = nt::makeScopeGuard([&] {
+        runtime.shutdown();
+        if (!nt::waitFor([&] { return runtime.isDrained(); }, 5000))
+            NT_RECORD_FAILURE("Inline runtime failed to drain");
+    });
     NT_TRY_VERIFY(runtime.isReady());
     auto *app = runtime.inlineRuntime();
     NT_VERIFY(app);
