@@ -10,6 +10,7 @@
 #include "native/Sockets.h"
 #include "native/Utf8.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <charconv>
 #include <cstdio>
@@ -177,14 +178,18 @@ std::string connectToDesktopOwner(muzaiten::native::UnixClientSocket &socket, co
         const auto remaining = deadline.remainingTimeMs();
         if (deadline.hasExpired() || remaining <= 0) return "Timed out waiting for the profile owner";
         if (inotifyFd < 0) return "The profile runtime directory is unavailable";
+        // bind creates the socket path, but listen generates no inotify
+        // event. A refused connection can become ready without a path change.
+        const bool refused = socket.lastError() == nj::SocketError::Refused;
         socket.close();
         pollfd pfd{inotifyFd, POLLIN, 0};
         int ready = 0;
         do {
-            const auto left = deadline.remainingTimeMs();
+            const int left = static_cast<int>(deadline.remainingTimeMs());
             if (left <= 0) return "Timed out waiting for the profile owner";
-            ready = ::poll(&pfd, 1, static_cast<int>(left));
+            ready = ::poll(&pfd, 1, refused ? std::min(left, 25) : left);
         } while (ready < 0 && errno == EINTR);
+        if (ready == 0 && refused && !deadline.hasExpired()) continue;
         if (ready <= 0) return "Timed out waiting for the profile owner";
         alignas(struct inotify_event) char buf[4096];
         for (;;) {

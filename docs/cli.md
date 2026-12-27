@@ -80,7 +80,9 @@ These commands use the profile's desktop control socket. Use the same
 profile and store generation as the ordinary interactive window. The
 desktop and runtime have separate process IDs. Commands are handled
 after the runtime handshake. A client opened with an explicit socket has
-no separate desktop control endpoint.
+no separate desktop control endpoint. With `--wait`, `instance` and
+`startup` wait for the desktop to accept connections. The same timeout
+covers connecting and receiving the reply.
 
 ```sh
 muzaiten instance --wait --timeout 15000 --json

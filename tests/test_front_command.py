@@ -4,6 +4,7 @@ import json
 import hashlib
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -115,6 +116,30 @@ class FrontCommandTest(unittest.TestCase):
                 finally:
                     host.terminate()
                     host.wait(timeout=12)
+
+    def test_wait_retries_a_bound_socket_before_listen(self):
+        profile = self.root / "starting"
+        identity = hashlib.sha256(str(profile / "state").encode()).hexdigest()[:24]
+        endpoint = Path(self.env["XDG_RUNTIME_DIR"]) / f"mzt-ctl-{identity}"
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(str(endpoint))
+            server.settimeout(5)
+            with subprocess.Popen([self.front, "--state-root", profile, "--json", "instance", "--wait"],
+                                  env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as client:
+                # Hold the socket between bind and listen while the caller waits.
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    client.wait(timeout=0.2)
+                server.listen(1)
+                connection, _ = server.accept()
+                with connection:
+                    connection.settimeout(5)
+                    with connection.makefile("rb") as stream:
+                        request = json.loads(stream.readline())
+                    self.assertEqual(request["command"], "instance")
+                    connection.sendall(b'{"ok":true,"pid":42}\n')
+                output, error = client.communicate(timeout=5)
+                self.assertEqual(client.returncode, 0, (output, error))
+                self.assertEqual(json.loads(output)["pid"], 42)
 
     def test_state_root_selects_cli_socket(self):
         profile = self.root / "isolated-profile"
