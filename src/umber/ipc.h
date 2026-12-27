@@ -1730,7 +1730,10 @@ int mzt_ipc_fd(const mzt_ipc *c);
 
 bool mzt_ipc_handshake_ready(const mzt_ipc_state *st);
 
-/* The link between a desktop and its runtime after the first attachment. */
+/* The first check on each connection starts the handshake timeout. */
+bool mzt_ipc_handshake_expired(mzt_ipc *c);
+
+/* The link between a desktop and its runtime. */
 typedef enum {
     MZT_LINK_UP,
     MZT_LINK_RECONNECTING, /* The child is alive but the socket is gone. */

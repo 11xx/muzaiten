@@ -3,6 +3,8 @@
 Run in tools/test-session BUILD xvfb-run -a python3 -IB tests/check_umber_link.py ABSOLUTE_CLI [CASE...].
 Needs python-xlib, dbus-python and PyGObject, and an sd-bus-enabled Umber.
 """
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
@@ -50,6 +52,7 @@ class Session:
         self.control = run / ("mzt-ctl-" + hashlib.sha256(state).hexdigest()[:24])
         self.sock = run / ("muzaiten-" + hashlib.sha1(state).hexdigest()[:8] + ".sock")
         self.lock = profile / "state/desktop.lock"
+        self.profile_lock = profile / "state/muzaiten.lock"
         self.display = display.Display()
         self.root = self.display.screen().root
         self.watcher = Watcher(dbus.service.BusName(WATCHER, bus=dbus.SessionBus()), "/StatusNotifierWatcher")
@@ -420,6 +423,111 @@ def sheet_window_recovers(s):
     assert list(s.children(window)) == [s.runtime_pid()]
 
 
+def quit_past_deadline(s):
+    """A window exit during a stalled drain cannot force another termination signal."""
+    window = s.window()
+    pid = s.ready(window)
+    hold_in_drain(pid)
+    try:
+        window.terminate()
+        s.until(lambda: window.poll() is not None, "window did not time out", 20)
+        assert window.returncode == 1 and s.profile_lock.exists()
+        assert not (signal_flag(pid, "ShdPnd") or signal_flag(pid, "SigPnd")), "second SIGTERM"
+    finally:
+        os.kill(pid, signal.SIGCONT)
+    # A watchdog already due on resume can exit without unlinking the lock.
+    s.until(lambda: not Path(f"/proc/{pid}").exists(), "the runtime did not exit")
+
+
+def window_crashes(s):
+    """A player still shuts down if its window dies without requesting a stop."""
+    window = s.window()
+    s.ready(window)
+    window.kill()
+    window.wait(5)
+    s.until(lambda: not s.profile_lock.exists() and not s.sock.exists(),
+            "the runtime outlived its window")
+
+
+@contextmanager
+def first_handshake(s, *args):
+    """Keep the accepted connection alive after withdrawing the listening socket."""
+    with socket.socket(socket.AF_UNIX) as peer:
+        peer.bind(str(s.sock))
+        peer.listen()
+        peer.settimeout(10)
+        window = s.window(*args)
+        client, _ = peer.accept()
+        with client:
+            client.settimeout(10)
+            line = client.makefile("rb").readline()
+            assert b"hello" in line, line
+            s.sock.unlink()
+            yield window, client
+
+
+def launch_with_leaving_peer(s, stall=False):
+    s.profile_lock.parent.mkdir(parents=True, exist_ok=True)
+    with s.profile_lock.open("x") as owner:
+        fcntl.flock(owner, fcntl.LOCK_EX)
+        with first_handshake(s) as (window, client):
+            if not stall:
+                client.close()
+            s.until(lambda: s.instance().get("runtime_state") == "restarting",
+                    "lost first handshake did not trigger recovery", 7)
+            time.sleep(2)
+            assert window.poll() is None and s.instance()["runtime_state"] == "restarting"
+            s.profile_lock.unlink()
+            pid = s.ready(window)
+            assert list(s.children(window)) == [pid] and s.instance()["startup_complete"]
+
+
+def launch_without_permission(s):
+    """A failed handshake cannot turn an attach-only launch into a player owner."""
+    for args in (("--attach-runtime",), ("--socket", s.sock), ("--no-start-runtime",)):
+        with first_handshake(s, *args) as (window, client):
+            client.close()
+        if args[0] == "--no-start-runtime":
+            s.until(lambda: s.instance().get("runtime_state") == "detached", "expected a detached window")
+            assert not s.children(window)
+        else:
+            assert window.wait(10) == 1
+        assert not s.sock.exists()
+        s.finish()
+
+
+def launch_finds_replacement(s):
+    """A healthy service that takes over the socket wins the next connection."""
+    with first_handshake(s) as (window, _):
+        daemon = s.launch(s.runtime)
+        s.until(s.runtime_pid, "replacement service")
+    assert s.ready(window) == daemon.pid and not s.children(window)
+
+
+def launch_as_peer_leaves(s):
+    """The original owner can keep the profile locked after closing the socket."""
+    launch_with_leaving_peer(s)
+
+
+def launch_with_silent_peer(s):
+    """A peer can stop listening while keeping the first connection open."""
+    launch_with_leaving_peer(s, stall=True)
+
+
+def busy_profile_expires(s):
+    """An unavailable profile has a bounded wait even with no socket at launch."""
+    s.profile_lock.parent.mkdir(parents=True, exist_ok=True)
+    with s.profile_lock.open("x") as owner:
+        fcntl.flock(owner, fcntl.LOCK_EX)
+        window = s.window()
+        start = time.monotonic()
+        s.until(lambda: s.instance().get("runtime_state") == "failed", "unbounded profile wait", 16)
+        assert time.monotonic() - start >= 8 and not s.children(window)
+        s.profile_lock.unlink()
+    assert s.second()[0] == 0
+    assert s.ready(window) in s.children(window)
+
+
 def launch_during_handshake(s):
     """A launch waits until a returning runtime names its store, and survives its loss."""
     window = s.window()
@@ -467,7 +575,9 @@ def waiting_request_is_answered(s):
 CASES = (status_names_selection, selected_store_activates, stopped_while_hidden,
          hidden_window_exits, stopped_while_visible, notice_restarts, launch_during_drain,
          quit_while_apart, quit_during_restart, crash_recovers, crash_loop_stops, standalone_returns,
-         sheet_window_recovers, launch_during_handshake, waiting_request_is_answered)
+         sheet_window_recovers, launch_during_handshake, waiting_request_is_answered,
+         launch_as_peer_leaves, launch_with_silent_peer, launch_without_permission, launch_finds_replacement,
+         busy_profile_expires, window_crashes, quit_past_deadline)
 
 
 def main():

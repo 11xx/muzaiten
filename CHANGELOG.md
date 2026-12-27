@@ -1145,6 +1145,9 @@
   Launching Muzaiten again always brings up a working window, including when
   the running one was hidden in the tray and its player was gone. A window
   hidden in the tray exits when its own player is stopped.
+- If you reopen Muzaiten while the previous player is still closing,
+  the new window waits for the profile and starts a player automatically.
+  A window that times out while quitting lets its player finish shutting down.
 - Retry slow extension helpers automatically when they miss the five-second
   startup deadline. A restored track can load at its saved position without
   restarting Muzaiten. Paused tracks stay paused and keep their saved

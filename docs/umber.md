@@ -100,6 +100,13 @@ the launcher takes over the profile and opens its own window.
 
 ### When the runtime goes away
 
+On an ordinary launch, Umber waits up to three seconds for the first
+handshake. If the connection closes or the handshake stalls, Umber checks
+again for a listening runtime and starts its own if necessary. The child
+waits up to ten seconds for the previous owner to release the profile.
+Once a separately started runtime completes the handshake, Umber waits
+for it to return if it disconnects.
+
 After startup, Umber supervises its link to the runtime. A notice in the lower
 left corner shows the state, and `muzaiten instance --json` reports it as
 `runtime_state`:
@@ -142,6 +149,9 @@ passive icons.
 - **Quit** from the tray shuts down the runtime. `Ctrl+Q`, `SIGTERM`, `SIGINT`
   and closing without a tray stop only an automatically spawned child.
   When attached to an existing runtime, **Detach and Quit** exits just the UI.
+- If the window exits unexpectedly, its child shuts down. If shutdown is
+  already in progress, the window's exit lets the runtime finish closing
+  its stores under its own timeout.
 
 ```sh
 # Launch via the unified muzaiten launcher

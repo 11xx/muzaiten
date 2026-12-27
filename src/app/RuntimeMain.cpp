@@ -17,6 +17,7 @@
 #include "native/Fs.h"
 #include "native/Json.h"
 #include "native/Log.h"
+#include "native/ScopeGuard.h"
 #include "native/Signal.h"
 #include "native/ThreadPool.h"
 #include "native/Utf8.h"
@@ -36,6 +37,9 @@
 #include <format>
 #include <string>
 #include <string_view>
+#include <sys/epoll.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -185,6 +189,7 @@ int runMuzaitenRuntime(int argc, char *argv[])
     muzaiten::native::EventLoop loop;
     muzaiten::native::EventLoopScope loopScope(&loop);
 
+    bool desktopChild = false;
     bool optVerbose = false;
     bool optDebugTelemetry = false;
     bool optCheckStorage = false;
@@ -203,6 +208,8 @@ int runMuzaitenRuntime(int argc, char *argv[])
             optVerbose = true;
         } else if (arg == "--debug-telemetry") {
             optDebugTelemetry = true;
+        } else if (arg == "--desktop-child") {
+            desktopChild = true;
         } else if (arg == "--check-storage") {
             optCheckStorage = true;
         } else if (arg == "--startup-probe") {
@@ -238,7 +245,13 @@ int runMuzaitenRuntime(int argc, char *argv[])
 
         const std::string stateDir = AppPaths::stateDir(generation.profile(), true);
         IpcServer::ProfileLock profileLock;
-        if (!profileLock.acquire(stateDir)) {
+        // The socket can disappear before the previous owner finishes closing its stores.
+        const auto deadline = steady_clock::now() + 10s;
+        while (!profileLock.acquire(stateDir)) {
+            if (desktopChild && steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(100ms);
+                continue;
+            }
             const std::string msg =
                 "Cannot own this profile. Another instance or maintenance operation may own it.";
             if (startupProbe) {
@@ -285,6 +298,32 @@ int runMuzaitenRuntime(int argc, char *argv[])
             shutdownTimer.start();
             host.shutdown();
         };
+
+        // Parent death must not repeat a SIGTERM whose handler has already reset.
+        // Keep the bootstrap signal until the event loop can observe the parent.
+        const pid_t parent = ::getppid();
+        int parentFd = -1;
+#ifdef SYS_pidfd_open
+        if (desktopChild) parentFd = static_cast<int>(::syscall(SYS_pidfd_open, parent, 0u));
+#endif
+        const auto closeParent = muzaiten::native::makeScopeGuard([&loop, parentFd] {
+            if (parentFd >= 0) {
+                loop.removeFd(parentFd);
+                ::close(parentFd);
+            }
+        });
+        muzaiten::native::NativeTimer parentPoll(loop);
+        if (desktopChild) {
+            if (parentFd < 0 || !loop.addFd(parentFd, EPOLLIN | EPOLLONESHOT, [&requestShutdown](uint32_t) {
+                    requestShutdown();
+                })) {
+                parentPoll.onTimeout([parent, &requestShutdown] {
+                    if (::getppid() != parent) requestShutdown();
+                });
+                parentPoll.start(500);
+            }
+            if (::prctl(PR_SET_PDEATHSIG, 0) != 0) return 1;
+        }
 
         ShutdownSignalGuard shutdownSignals(requestShutdown);
 

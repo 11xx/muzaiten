@@ -1867,7 +1867,6 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
     const double probe_deadline = exec_start_ms + 25000;
     bool attaching = interactive;
     mzt_link_state link = MZT_LINK_UP;
-    double handshake_deadline = 0;
     double next_runtime_poll = 0;
     mzt_tray tray = {0};
     if (!attaching) tray = mzt_tray_create(win, opts.tray || !opts.no_tray, mzt_ipc_owns_runtime(ipc));
@@ -2172,15 +2171,14 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
         }
         if (ready) mzt_renderer_mark_ipc_ready(rnd);
         if (attaching && st->conn != MZT_CONN_CONNECTING) {
-            if (!handshake_deadline) handshake_deadline = mzt_now_ms() + 3000;
-            bool expired = mzt_now_ms() >= handshake_deadline;
+            bool expired = mzt_ipc_handshake_expired(ipc);
             if (require_runtime && expired) ready = false;
             if (ready || st->conn != MZT_CONN_CONNECTED || expired) {
                 attaching = false;
                 dirty = true;
-                if (!ready) {
+                if (!ready && (!may_start_runtime || require_runtime)) {
                     mzt_ui_set_notice_ex(ui, "Could not connect to the runtime.", true, false, 7500);
-                    if (require_runtime || mzt_ipc_owns_runtime(ipc)) {
+                    if (require_runtime) {
                         fprintf(stderr, "Could not connect to the runtime.\n");
                         access_ok = false;
                         break;

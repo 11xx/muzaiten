@@ -458,7 +458,7 @@ struct mzt_ipc {
     bool may_start, watching, child_ready, revive_wanted;
     unsigned restarts;
     int watch_delay_ms, start_delay_ms;
-    double linked_since_ms, restart_at_ms;
+    double linked_since_ms, restart_at_ms, handshake_deadline_ms;
 
     bool shutting_down;
     bool shutdown_reply_done;
@@ -1150,6 +1150,7 @@ static bool spawn_runtime(const char *bin_path, const mzt_paths_cli *cli,
     char *argv[20];
     int argc = 0;
     argv[argc++] = (char *)bin_path;
+    argv[argc++] = "--desktop-child";
     if (cli != NULL) {
         if (cli->state_root != NULL && cli->state_root[0] != '\0') {
             argv[argc++] = "--state-root";
@@ -1354,6 +1355,14 @@ bool mzt_ipc_handshake_ready(const mzt_ipc_state *st) {
            st->initial_status_done && st->initial_queue_done;
 }
 
+bool mzt_ipc_handshake_expired(mzt_ipc *c) {
+    double now = ipc_now_ms();
+    if (c->handshake_deadline_ms == 0) {
+        c->handshake_deadline_ms = now + 3000;
+    }
+    return now >= c->handshake_deadline_ms;
+}
+
 mzt_link_state mzt_ipc_link(const mzt_ipc *c) {
     return c->link;
 }
@@ -1389,9 +1398,15 @@ static void child_exited(mzt_ipc *c, int status, double now) {
     }
 }
 
+static void disconnect_cleanup(mzt_ipc *c, mzt_conn_state state);
+
 mzt_link_state mzt_ipc_tend_link(mzt_ipc *c) {
     if (c->st.conn == MZT_CONN_DEMO || c->shutting_down || c->starting) return c->link;
     double now = ipc_now_ms();
+    const bool launching = c->may_start && c->linked_since_ms == 0;
+    if (launching && c->fd >= 0 && !mzt_ipc_handshake_ready(&c->st) && mzt_ipc_handshake_expired(c)) {
+        disconnect_cleanup(c, MZT_CONN_DISCONNECTED);
+    }
     if (c->fd >= 0) {
         if (!mzt_ipc_handshake_ready(&c->st)) return c->link;
         if (c->link != MZT_LINK_UP || c->linked_since_ms <= 0.0) {
@@ -1407,6 +1422,11 @@ mzt_link_state mzt_ipc_tend_link(mzt_ipc *c) {
         if (healthy > 60000.0) c->restarts = 0;
         if (healthy > 10000.0) c->watch_delay_ms = 0;
         c->link = c->spawned_runtime_pid > 0 ? MZT_LINK_RECONNECTING : MZT_LINK_DETACHED;
+    }
+    /* A socket alone does not establish a standalone attachment. */
+    if (launching && c->spawned_runtime_pid <= 0 &&
+        (c->link == MZT_LINK_DETACHED || c->link == MZT_LINK_RECONNECTING)) {
+        schedule_restart(c, now);
     }
     int status;
     if (c->spawned_runtime_pid > 0 && waitpid(c->spawned_runtime_pid, &status, WNOHANG) == c->spawned_runtime_pid) {
@@ -1425,8 +1445,13 @@ mzt_link_state mzt_ipc_tend_link(mzt_ipc *c) {
     } else if (c->link == MZT_LINK_RESTARTING) {
         if (now < c->restart_at_ms) return c->link;
         /* Another desktop or a service may have started one meanwhile. */
-        if (mzt_ipc_connect(c, c->runtime_socket) ||
-            mzt_ipc_start_runtime(c, c->paths, c->paths_cli, true)) return c->link;
+        if (mzt_ipc_connect(c, c->runtime_socket)) {
+            c->restart_at_ms = now + 250;
+            return c->link;
+        }
+        if (mzt_ipc_start_runtime(c, c->paths, c->paths_cli, true)) {
+            return c->link;
+        }
         c->link = MZT_LINK_FAILED;
     }
     watch_runtime(c);
@@ -12462,6 +12487,7 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     c->st.scrobbler_count = 0U;
     c->st.scrobbler_backfill = (mzt_scrobbler_backfill){0};
     c->st.conn = MZT_CONN_CONNECTED;
+    c->handshake_deadline_ms = 0;
     c->st.last_error[0] = '\0';
     c->st.subscribed = false;
     c->st.startup_reply_invalid = false;
