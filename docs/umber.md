@@ -153,7 +153,8 @@ passive icons.
   **Show muzaiten** or **Hide muzaiten**, **Play / pause**, **Next**,
   **Previous**, **Stop** and **Quit**. Middle-click toggles playback.
   Scrolling over the icon adjusts volume in five-point steps.
-- **Quit** from the tray shuts down the runtime. `Ctrl+Q`, `SIGTERM`, `SIGINT`
+- **Help > Quit** and **Quit** in the tray menu both close the window and
+  stop the player, including a player started separately. `Ctrl+Q`, `SIGTERM`, `SIGINT`
   and closing without a tray stop only an automatically spawned child.
   When attached to an existing runtime, **Detach and Quit** exits just the UI.
 - If the window exits unexpectedly, its child shuts down. If shutdown is

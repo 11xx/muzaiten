@@ -4,6 +4,7 @@
 
 ### Added
 
+- **Help > Quit** stops the window and player from the full or compact menu.
 - The first Close that hides Muzaiten explains how to return or quit.
 - Browse folders in **Files** with three layouts. **Places** pairs the details
   table with library, pinned and recent folders and a preview. **Columns**

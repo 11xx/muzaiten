@@ -980,6 +980,7 @@ typedef enum mzt_menu_action {
     /* Help */
     MZT_ACT_HELP_DIAG,
     MZT_ACT_HELP_ABOUT,
+    MZT_ACT_HELP_QUIT,
 } mzt_menu_action;
 
 extern const p6_select_option MZT_REPEAT_OPTIONS[3];

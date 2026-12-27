@@ -183,6 +183,22 @@ def first_close(s):
     s.close_window(first=False)
 
 
+def help_quit(s):
+    """The last Help item stops an attached player and works with no player or tray."""
+    daemon = s.launch(s.runtime)
+    s.until(s.runtime_pid, "standalone runtime")
+    window = s.window("--preset", "classic")
+    assert s.ready(window) == daemon.pid
+    s.keys("F10", "Left", "End", "Return")
+    assert window.wait(8) == daemon.wait(8) == 0
+    window = s.window("--preset", "compact", "--no-tray")
+    s.until(lambda: s.instance().get("runtime_state") == "ready", "compact window")
+    os.kill(s.runtime_pid(), signal.SIGTERM)
+    s.until(lambda: s.instance().get("runtime_state") == "stopped", "player exit")
+    s.keys("F10", "End", "Right", "End", "Return")
+    assert window.wait(8) == 0
+
+
 def stopped_while_hidden(s):
     """Nothing keeps an unseen window open once its runtime was stopped on purpose."""
     window = s.window()
@@ -644,7 +660,7 @@ def waiting_request_is_answered(s):
     assert reply.get("ready") or reply.get("error"), "a waiting request got no answer"
 
 
-CASES = (first_close, status_names_selection, selected_store_activates, stopped_while_hidden,
+CASES = (first_close, help_quit, status_names_selection, selected_store_activates, stopped_while_hidden,
          hidden_window_exits, stopped_while_visible, notice_restarts, launch_during_drain,
          quit_while_apart, quit_during_restart, crash_recovers, crash_loop_stops, standalone_returns,
          sheet_window_recovers, launch_during_handshake, waiting_request_is_answered,

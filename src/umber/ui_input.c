@@ -8205,6 +8205,9 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
         mzt_ui_set_view(ui, MZT_VIEW_DIAGNOSTICS);
         if (ipc != NULL) mzt_ipc_fetch_diagnostics(ipc);
         break;
+    case MZT_ACT_HELP_QUIT:
+        ui->requested_tray_action = MZT_TRAY_ACT_QUIT;
+        break;
     case MZT_ACT_HELP_ABOUT:
         ui->active_modal = MZT_MODAL_ABOUT;
         break;

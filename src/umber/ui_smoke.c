@@ -12590,7 +12590,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                 return false;
             }
             if (!ent->is_sep) {
-                if (ent->action_id <= MZT_ACT_NONE || ent->action_id > MZT_ACT_HELP_ABOUT) {
+                if (ent->action_id <= MZT_ACT_NONE || ent->action_id > MZT_ACT_HELP_QUIT) {
                     fprintf(stderr, "smoke-layout: menu %d entry %d ('%s') has invalid action_id %d\n",
                             mi, ei, ent->label != NULL ? ent->label : "", (int)ent->action_id);
                     return false;

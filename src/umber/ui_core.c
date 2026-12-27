@@ -240,6 +240,8 @@ static const mzt_menu_entry MENU_SETTINGS_ITEMS[] = {
 static const mzt_menu_entry MENU_HELP_ITEMS[] = {
     {"Runtime Diagnostics...", NULL, false, false, false, MZT_ACT_HELP_DIAG},
     {"About muzaiten...", NULL, false, false, false, MZT_ACT_HELP_ABOUT},
+    {.is_sep = true},
+    {.label = "Quit", .action_id = MZT_ACT_HELP_QUIT},
 };
 
 static const mzt_menu_def MZT_MENUS[10] = {
