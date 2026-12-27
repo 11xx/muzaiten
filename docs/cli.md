@@ -210,7 +210,7 @@ LC_ALL=C sort -s -k2,2n playback.log |
 | `fetcher-continuation-stalled` | The host stream fetcher detects a stalled or prematurely terminated network continuation while buffered audio may still be playing (recorded with `0`). |
 | `preroll` | The pipeline reaches PAUSED from READY with the first decoded data prepared. |
 | `resume-request` | Play resumes the selected source, including a restored track that has already prerolled. |
-| `first-audio-rendered` | After playback is requested, the first buffer push returns from the playing audio sink with an increased render count. This measures software rendering. The sound server and hardware can add latency before the listener hears the sample. |
+| `first-audio-rendered` | After playback is requested, the first buffer push returns with an increased sink render count, including during the transition to Playing. This measures software rendering. The sound server and hardware can add latency before the listener hears the sample. |
 | `playback-error` | A playback failure occurred after initial audio had already rendered, carrying the fixed error code in `reason`. |
 | `previous-source-retired` | A previous pipeline finishes closing after a track switch. This stage is recorded for retirements taking at least 100 ms and remains attached to the previous attempt. |
 

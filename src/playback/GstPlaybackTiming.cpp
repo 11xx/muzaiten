@@ -167,7 +167,10 @@ void GstPlaybackTiming::afterRendered(GstPad *pad, std::function<void()> rendere
         +[](GstPad *, GstPadProbeInfo *, gpointer context) {
             const auto &push = *static_cast<Push *>(context);
             GST_OBJECT_LOCK(push.sink);
-            const bool playing = GST_STATE(push.sink) == GST_STATE_PLAYING;
+            // The sink can finish rendering the first buffer before its
+            // PAUSED to PLAYING transition commits on the control thread.
+            const bool playing = GST_STATE(push.sink) == GST_STATE_PLAYING
+                || (GST_STATE(push.sink) == GST_STATE_PAUSED && GST_STATE_PENDING(push.sink) == GST_STATE_PLAYING);
             GST_OBJECT_UNLOCK(push.sink);
             if (playing && renderCount(push.sink) > push.before) push.rendered();
             return GST_PAD_PROBE_REMOVE;

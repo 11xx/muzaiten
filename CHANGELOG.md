@@ -1139,6 +1139,8 @@
 
 ### Fixed
 
+- Playback timing reports the first rendered audio even when the sink
+  finishes its first buffer while switching to Playing.
 - Short extension streams can finish playing when the decoder consumes the
   final bytes before the HTTP response closes. Playback could stall while
   starting the track or waiting for the next one.
