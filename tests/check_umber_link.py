@@ -660,7 +660,172 @@ def waiting_request_is_answered(s):
     assert reply.get("ready") or reply.get("error"), "a waiting request got no answer"
 
 
-CASES = (first_close, help_quit, status_names_selection, selected_store_activates, stopped_while_hidden,
+def force(s, *args, ok=True):
+    assert os.environ["MUZAITEN_STATE_ROOT"] == "/tmp/profile"
+    done = sp.run([s.cli, "quit", "--force", "--json", *args], capture_output=True, timeout=18)
+    assert done.returncode == (0 if ok else 1), done
+    reply = json.loads(done.stdout)
+    assert reply["ok"] is ok, reply
+    if ok:
+        assert not s.lock.exists() and not s.profile_lock.exists(), reply
+    return reply
+
+
+def force_isolation(s):
+    """An unlocked PID from another live profile cannot authorize any shutdown."""
+    other = Path("/tmp/second")
+    peer = s.launch(s.umber, "--backend", "cpu", "--state-root", other)
+    digest = hashlib.sha1(str(other / "state").encode()).hexdigest()[:8]
+    remote = s.sock.with_name(f"muzaiten-{digest}.sock")
+    pid = s.until(lambda: s.request(remote, "runtime-info").get("pid"), "second profile")
+    assert peer.pid != pid and pid in s.children(peer)
+    s.lock.parent.mkdir(parents=True, exist_ok=True)
+    for path, owner in ((s.lock, peer.pid), (s.profile_lock, pid)):
+        original = other / "state" / path.name
+        assert int(original.read_text().splitlines()[0]) == owner
+        shutil.copyfile(original, path)
+        with path.open() as stale:
+            fcntl.flock(stale, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert not os.path.samefile(original, path)
+    assert not s.sock.exists() and not s.control.exists()
+    with s.profile_lock.open() as stale:
+        fcntl.flock(stale, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert "unverified" in force(s, ok=False)["error"]
+    assert force(s)["stopped"] == []
+    assert peer.poll() is None and s.request(remote, "runtime-info")["pid"] == pid
+    target = s.window()
+    child = s.ready(target)
+    # A valid local lock must not authorize a request to another profile's socket.
+    saved = s.sock.with_suffix(".saved")
+    s.sock.rename(saved)
+    remote.rename(s.sock)
+    try:
+        assert "unverified" in force(s, ok=False)["error"]
+    finally:
+        s.sock.rename(remote)
+        saved.rename(s.sock)
+    assert s.runtime_pid() == child and s.request(remote, "runtime-info")["pid"] == pid
+    for stopped in (target.pid, child):
+        os.kill(stopped, signal.SIGSTOP)
+    reply = force(s, "--timeout", "0")
+    assert {p["pid"] for p in reply["stopped"]} == {target.pid, child}, reply
+    assert peer.poll() is None and s.request(remote, "runtime-info")["pid"] == pid
+    assert s.second(MUZAITEN_STATE_ROOT=str(other))[0] == 0
+
+
+def force_maintenance(s):
+    """Refuse maintenance even with an available desktop and a plausible lock record."""
+    window = s.window()
+    os.kill(s.ready(window), signal.SIGTERM)
+    s.until(lambda: s.instance().get("runtime_state") == "stopped", "stop")
+    with s.profile_lock.open("x") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        lock.write(f"{os.getpid()}\nmuzaiten\n{socket.gethostname()}\n")
+        lock.flush()
+        assert "maintenance" in force(s, ok=False)["error"].lower()
+        assert window.poll() is None and s.profile_lock.exists()
+        s.profile_lock.unlink()
+
+
+def force_matrix(s):
+    """Exercise all window and player combinations and immediate ordinary relaunch."""
+    for case in ("healthy", "hidden", "window_only", "window_stopped", "player_stopped", "both_stopped",
+                 "attached", "standalone", "listener_gone", "orphan"):
+        if case in ("attached", "standalone", "listener_gone"):
+            daemon = s.launch(s.runtime)
+            s.until(s.runtime_pid, "standalone player")
+        window = None if case in ("standalone", "listener_gone") else s.window()
+        pid = s.ready(window) if window else daemon.pid
+        if case == "hidden":
+            s.close_window()
+        if case == "listener_gone":
+            s.sock.unlink()
+            # Same executable and live flock as the player, but no listener or runtime role.
+            record = s.profile_lock.read_bytes()
+            s.profile_lock.write_bytes(record.removesuffix(b"runtime\n"))
+            try:
+                assert "maintenance" in force(s, ok=False)["error"].lower()
+                assert daemon.poll() is None
+            finally:
+                s.profile_lock.write_bytes(record)
+        if case == "window_only":
+            os.kill(pid, signal.SIGTERM)
+            s.until(lambda: s.instance().get("runtime_state") == "stopped", "stop")
+            pid = None
+        if case in ("player_stopped", "both_stopped", "orphan"):
+            os.kill(pid, signal.SIGSTOP)
+        if case in ("window_stopped", "both_stopped"):
+            window.send_signal(signal.SIGSTOP)
+            timed = sp.run([s.cli, "quit", "--timeout", "60"], capture_output=True, timeout=3)
+            assert timed.returncode == 1 and b"muzaiten quit --force" in timed.stderr
+        if case == "orphan":
+            window.kill()
+            window.wait(3)
+            window = None
+        expected = {p for p in (pid, window and window.pid) if p}
+        reply = force(s, "--timeout", "700")
+        stopped = {p["pid"]: p["method"] for p in reply["stopped"]}
+        assert expected <= stopped.keys(), (case, reply)
+        assert set(stopped.values()) <= {"asked", "terminated", "killed"}
+        if case == "healthy":
+            assert set(stopped.values()) == {"asked"}
+        if case == "listener_gone":
+            assert stopped[pid] == "terminated" and daemon.wait(2) == 0, reply
+        if window:
+            assert window.wait(2) == 0 or case in ("window_stopped", "both_stopped"), case
+        if pid:
+            try:
+                state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1]
+                assert state.startswith(" Z"), (case, state)
+            except FileNotFoundError:
+                pass
+        print("PASS force", case, flush=True)
+    relaunched = s.window()
+    s.ready(relaunched)
+    done = sp.run([s.cli, "quit", "--force"], capture_output=True, timeout=18)
+    assert done.returncode == 0 and b"window" in done.stdout and b"player" in done.stdout
+    empty = force(s)
+    assert not empty["stopped"] and "nothing" in empty["message"].lower()
+    plain = sp.run([s.cli, "quit", "--json"], capture_output=True)
+    assert plain.returncode == 1 and "muzaiten quit --force" in json.loads(plain.stdout)["error"]
+    assert b"--force" in sp.check_output([s.cli, "quit", "--help"])
+
+
+def force_helpers(s):
+    """Pin a real extension's child before the helper exits and it changes parents."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        script = root / "helper.py"
+        marker = root / "pid"
+        fixture = Path(__file__).parent / "fixtures/extension_e1b_fixture.py"
+        worker = ("import os,signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                  f"open({str(marker)!r},'w').write(str(os.getpid())); time.sleep(45)")
+        script.write_text("#!/usr/bin/python3\nimport os,sys,subprocess\n"
+                          f"subprocess.Popen([sys.executable,'-c',{worker!r}], start_new_session=True, "
+                          "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                          f"os.execv({str(fixture)!r}, [{str(fixture)!r}, '--id', 'test.quit'])\n")
+        script.chmod(0o700)
+        (root / "fixture.extension.json").write_text(json.dumps(dict(
+            manifest_version=1, id="test.quit", name="Quit test", version="1.0",
+            executable=str(script), protocol_versions=[1], capabilities=["connections"])))
+        player = s.launch(s.runtime, MUZAITEN_EXTENSIONS_PATH=tmp)
+        s.until(s.runtime_pid, "standalone extension host")
+        for verb in ("enable", "connect"):
+            sp.run([s.cli, "extensions", verb, "test.quit"], check=True, capture_output=True, timeout=8)
+        s.until(lambda: marker.exists() and marker.read_text(), "helper child did not start")
+        worker_pid = int(marker.read_text())
+        os.kill(player.pid, signal.SIGSTOP)
+        started = time.monotonic()
+        reply = force(s, "--timeout", "200")
+        assert 8.5 <= time.monotonic() - started < 13, "unexpected escalation timing"
+        assert any(row["pid"] == worker_pid and row["method"] == "killed" for row in reply["stopped"]), reply
+        assert player.poll() is not None
+        relaunched = s.window()
+        s.ready(relaunched)
+
+
+CASES = (first_close, help_quit, force_isolation, force_maintenance, force_matrix, force_helpers,
+         status_names_selection, selected_store_activates, stopped_while_hidden,
          hidden_window_exits, stopped_while_visible, notice_restarts, launch_during_drain,
          quit_while_apart, quit_during_restart, crash_recovers, crash_loop_stops, standalone_returns,
          sheet_window_recovers, launch_during_handshake, waiting_request_is_answered,

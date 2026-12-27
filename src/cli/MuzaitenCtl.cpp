@@ -478,7 +478,7 @@ void printUsage()
         "  startup [--wait PHASE]   show the startup timeline\n"
         "  navigate TARGET [--wait]  select a visible desktop tab\n"
         "  ui state                inspect the visible desktop state\n"
-        "  quit [--wait]            request clean shutdown and optionally await exit\n"
+        "  quit [--wait] [--force]  close the desktop or force this profile to stop\n"
         "  playback-timing [--wait STAGE] [--correlation ID|--last]\n"
         "                          show recorded playback stages\n"
         "  --timeout MS            deadline for desktop control commands (default 5000)\n"

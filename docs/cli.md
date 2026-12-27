@@ -127,6 +127,26 @@ and wait with `observe.rest`. The linked demo uses an offline fixture.
 For playback diagnostics the CLI connects directly to the runtime.
 The desktop window can be closed when using a standalone runtime.
 
+### Stop a profile that will not quit
+
+Run `muzaiten quit --force` with the same profile options as the window.
+It also stops a standalone player and its helpers. Use it when an ordinary
+quit fails or leaves a player running. A forced kill can lose recent changes.
+
+The command asks the window and player to shut down, resuming suspended
+processes if needed. It waits up to 5 seconds, sends SIGTERM to remaining
+processes and allows 8.5 seconds for the player to finish closing its stores.
+It then sends SIGKILL to survivors and waits up to 1 second for exit.
+The default wait budget is 14.5 seconds. `--timeout MS` changes only the
+initial wait (0 to 3600000 ms). The command always waits for exit.
+
+On Linux, the command checks profile locks, local socket peers and process
+identities. It refuses to stop a maintenance operation or an owner it cannot
+verify. Exit status 0 means the profile stopped or was already idle.
+With `--json`, each entry in `stopped` reports the role, PID and last
+shutdown step (`asked`, `terminated` or `killed`). An idle profile returns
+an empty list and a message.
+
 ## Time a desktop launch
 
 `muzaiten gui --startup-probe [--samples N] [--input] [--json]` measures
@@ -491,8 +511,8 @@ Umber attaches to an existing profile runtime and starts one if needed.
 `--runtime-socket PATH` or `--socket PATH` always selects an existing
 socket. `Ctrl+Q` detaches from an existing runtime and stops one started
 automatically by Umber. A standalone runtime started with
-`--attach-runtime --start-runtime` survives detachment. The tray's **Quit**
-explicitly stops playback and the runtime.
+`--attach-runtime --start-runtime` survives detachment. **Help > Quit** and the tray’s
+**Quit** both stop playback and the runtime.
 See [Umber lifecycle](umber.md#system-tray-and-shutdown-lifecycle).
 
 The runtime IPC `repeat` (`{"mode": "off"|"one"|"all"}`) and `shuffle`

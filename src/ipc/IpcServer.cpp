@@ -372,7 +372,9 @@ bool IpcServer::ProfileLock::acquire(std::string_view stateDir)
         return false;
     }
     auto fileLock = std::make_unique<muzaiten::native::LockFile>(std::filesystem::path(lockPath));
-    if (!fileLock->tryLock()) {
+    // The runtime and offline maintenance share an executable. Keep the role
+    // on the locked inode even when the listener has closed during shutdown.
+    if (!fileLock->tryLock("runtime")) {
         m_lastError = "another muzaiten instance already owns " + lockPath;
         return false;
     }

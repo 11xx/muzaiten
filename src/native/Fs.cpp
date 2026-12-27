@@ -837,7 +837,7 @@ bool LockFile::tryRemoveStaleLock()
     return removed;
 }
 
-bool LockFile::tryLock()
+bool LockFile::tryLock(std::string_view role)
 {
     if (fd_ >= 0 || path_.empty()) {
         return fd_ >= 0;
@@ -871,7 +871,7 @@ bool LockFile::tryLock()
             + "\n" + app
             + "\n" + host
             + "\n" + machineId
-            + "\n" + bootId + "\n";
+            + "\n" + bootId + "\n" + (role.empty() ? "" : std::string(role) + "\n");
         if (!writeAllFd(fd, std::span<const uint8_t>(
                 reinterpret_cast<const uint8_t *>(payload.data()), payload.size()))) {
             if (sameFileNode(path_, st)) {

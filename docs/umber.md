@@ -157,6 +157,9 @@ passive icons.
   stop the player, including a player started separately. `Ctrl+Q`, `SIGTERM`, `SIGINT`
   and closing without a tray stop only an automatically spawned child.
   When attached to an existing runtime, **Detach and Quit** exits just the UI.
+- If the desktop or player stops responding, use
+  [`muzaiten quit --force`](cli.md#stop-a-profile-that-will-not-quit) to stop
+  both, including a separately started player.
 - If the window exits unexpectedly, its child shuts down. If shutdown is
   already in progress, the window's exit lets the runtime finish closing
   its stores under its own timeout.

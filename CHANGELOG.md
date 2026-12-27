@@ -4,6 +4,8 @@
 
 ### Added
 
+- `muzaiten quit --force` can stop a hidden or unresponsive window, the
+  player and its helpers, even when the player is running on its own.
 - **Help > Quit** stops the window and player from the full or compact menu.
 - The first Close that hides Muzaiten explains how to return or quit.
 - Browse folders in **Files** with three layouts. **Places** pairs the details

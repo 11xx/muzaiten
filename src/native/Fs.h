@@ -90,7 +90,7 @@ public:
     LockFile &operator=(LockFile &&other) noexcept;
 
     void setStaleLockTimeMs(int ms) noexcept { staleLockTimeMs_ = ms; }
-    [[nodiscard]] bool tryLock();
+    [[nodiscard]] bool tryLock(std::string_view role = {});
     void unlock() noexcept;
     [[nodiscard]] bool isLocked() const noexcept { return fd_ >= 0; }
 

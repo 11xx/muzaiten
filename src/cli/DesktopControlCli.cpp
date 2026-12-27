@@ -203,8 +203,23 @@ std::string connectToDesktopOwner(muzaiten::native::UnixClientSocket &socket, co
 
 int runDesktopControlCli(const std::string &command, std::vector<std::string> arguments, bool json)
 {
-    const auto fail = [json](std::string_view message) {
-        return printResult(Json{{"ok", false}, {"error", std::string(message)}}, json);
+    const bool quit = command == "quit";
+    if (quit && arguments.size() == 1 && (arguments.front() == "--help" || arguments.front() == "-h")) {
+        std::puts("Usage: muzaiten quit [--wait] [--force] [--timeout MS] [--json]\n"
+                  "Close this profile's window and stop its own player. --wait waits for exit.\n"
+                  "--force also stops standalone players and waits for exit. It asks first (default 5000 ms),\n"
+                  "then allows 8500 ms after SIGTERM and 1000 ms after SIGKILL. Recent changes may be lost.");
+        return 0;
+    }
+    bool force = false;
+    bool parsedOptions = false;
+    const auto report = [&](Json &&result) {
+        if (quit && parsedOptions && !force && !nj::getBool(result, "ok"))
+            result["error"] = nj::getString(result, "error") + ". Try muzaiten quit --force";
+        return printResult(result, json);
+    };
+    const auto fail = [&](std::string_view message) {
+        return report(Json{{"ok", false}, {"error", std::string(message)}});
     };
     const bool playback = command == "playback-timing";
     const bool navigation = command == "navigate";
@@ -218,7 +233,9 @@ int runDesktopControlCli(const std::string &command, std::vector<std::string> ar
     }
     while (!arguments.empty()) {
         const auto flag = takeFirst(arguments);
-        if (flag == "--wait" && !wait) {
+        if (quit && flag == "--force" && !force) {
+            force = true;
+        } else if (flag == "--wait" && !wait) {
             wait = true;
             if (phaseWait) {
                 if (arguments.empty() || arguments.front().empty() || arguments.front().starts_with("--"))
@@ -252,13 +269,21 @@ int runDesktopControlCli(const std::string &command, std::vector<std::string> ar
             return fail("Invalid desktop control arguments");
         }
     }
+    parsedOptions = true;
     if (command == "ui-state" && (wait || timeout != 5000)) return fail("ui state takes no options");
     muzaiten::native::Deadline deadline(timeout);
-    const auto generation = StoreGeneration::process();
-    if (const auto core = generation.selectedCore())
-        args["store_generation"] = core->generationId().text();
-    const std::string stateDir = AppPaths::stateDir(generation.profile(), false);
+    std::string stateDir;
+    try {
+        const auto generation = StoreGeneration::process();
+        if (const auto core = generation.selectedCore())
+            args["store_generation"] = core->generationId().text();
+        stateDir = AppPaths::stateDir(generation.profile(), false);
+    } catch (const StoreGeneration::Refusal &refusal) {
+        if (!quit) throw;
+        return fail(refusal.what());
+    }
     muzaiten::native::UnixClientSocket socket;
+    if (force) return forceQuitProfile(stateDir, nj::getString(args, "store_generation"), timeout, json);
     const bool awaitOwner = wait && (command == "instance" || command == "startup");
     if (playback) {
         args["profile"] = IpcSocket::profileId(stateDir);
@@ -299,7 +324,7 @@ int runDesktopControlCli(const std::string &command, std::vector<std::string> ar
         if (parsed && parsed->is_object()) result = *parsed;
         const Json *okVal = nj::findField(result, "ok");
         if (!okVal || !okVal->is_boolean()) return fail(playback ? "Invalid runtime reply" : "Invalid desktop reply");
-        if (!okVal->get<bool>()) return printResult(result, json);
+        if (!okVal->get<bool>()) return report(std::move(result));
         if (playback && !validPlaybackReply(result, args)) return fail("Invalid playback timing reply");
     } else if (deadline.hasExpired() || socket.lastError() == muzaiten::native::SocketError::Timeout) {
         return fail(playback ? "Timed out waiting for playback timing" : "Timed out waiting for the desktop");
@@ -322,5 +347,5 @@ int runDesktopControlCli(const std::string &command, std::vector<std::string> ar
             result["error"] = "Desktop shutdown failed";
         }
     }
-    return printResult(result, json);
+    return report(std::move(result));
 }
