@@ -216,7 +216,10 @@ LC_ALL=C sort -s -k2,2n playback.log |
 
 Network extension streams use the host stream fetcher by default, feeding
 GStreamer from a bounded per-stream memory buffer (16 MiB default) driven by
-time-based watermarks. Set `MUZAITEN_STREAM_FETCHER=gstreamer` or
+time-based watermarks. The host signals the end of a stream when the
+transfer completes and all buffered bytes have been delivered. The
+declared length alone does not end playback.
+Set `MUZAITEN_STREAM_FETCHER=gstreamer` or
 `MUZAITEN_STREAM_FETCHER=host` (or the `streamFetcher` playback profile field)
 to choose the HTTP fetcher explicitly, and `MUZAITEN_STREAM_BUFFER_MB` (or
 `streamBufferMb`, clamped to 1 to 256 MiB) to override the per-stream buffer

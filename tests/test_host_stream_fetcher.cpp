@@ -332,6 +332,7 @@ public:
         NT_CASE(watermarkBehaviorUnderDrip)
         NT_CASE(heldContinuationDetectedWhileBufferIsFull)
         NT_CASE(rangedJoinAndValidatorMismatchRefused)
+        NT_CASE(finalBufferBeforeHttpCompletionStillEndsPlayback)
         NT_CASE(concurrentSeekPushDeliversOnlyPostSeekOffsets)
         NT_CASE(deadContinuationDetectedWhilePausedAtHighWatermark)
         NT_CASE(truncatedSequentialResponseRecoversOrFailsPromptly)
@@ -1314,6 +1315,58 @@ public:
             NT_COMPARE(st.windowEnd, std::int64_t{0});
             NT_COMPARE(rangeRequests, 0);
         }
+    }
+
+    void finalBufferBeforeHttpCompletionStillEndsPlayback()
+    {
+        gst_init(nullptr, nullptr);
+        OwnedTcpServer server;
+        NT_VERIFY(server.listen());
+        NetworkStreamRequest req;
+        req.url = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/short";
+        req.deliveryKind = "loopback-gateway";
+        req.representation.contentLength = 1024;
+        HostStreamFetcher fetcher;
+        auto session = fetcher.open(std::move(req));
+        NT_TRY_VERIFY(server.hasPendingConnections());
+        auto *socket = server.nextPendingConnection();
+        NT_TRY_VERIFY(socket->canReadLine());
+        (void)socket->readAll();
+
+        auto *pipeline = gst_pipeline_new("delayed-http-completion");
+        auto *source = gst_element_factory_make("appsrc", "src");
+        auto *sink = gst_element_factory_make("fakesink", "sink");
+        NT_VERIFY(pipeline && source && sink);
+        gst_bin_add_many(GST_BIN(pipeline), source, sink, nullptr);
+        std::atomic<bool> rendered = false;
+        const auto cleanup = nt::makeScopeGuard([&] {
+            gst_element_set_state(pipeline, GST_STATE_NULL);
+            session->detachAppsrc();
+            gst_object_unref(pipeline);
+        });
+        NT_VERIFY(gst_element_link(source, sink));
+        g_object_set(sink, "signal-handoffs", TRUE, nullptr);
+        g_signal_connect(sink, "handoff", G_CALLBACK(+[](GstElement *, GstBuffer *, GstPad *, gpointer data) {
+            static_cast<std::atomic<bool> *>(data)->store(true);
+        }), &rendered);
+        session->attachAppsrc(source);
+        gst_element_set_state(pipeline, GST_STATE_PLAYING);
+
+        // Deliver every declared byte but hold the HTTP terminator until the
+        // sink consumes the buffer. Only the fetcher can finish this stream.
+        socket->write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n400\r\n"
+                      + std::string(1024, 'x') + "\r\n");
+        socket->flush();
+        NT_TRY_VERIFY(rendered.load());
+        NT_VERIFY(!session->stats().eof);
+        socket->write("0\r\n\r\n");
+        socket->disconnectFromHost();
+        NT_TRY_VERIFY(session->stats().eof);
+        auto *bus = gst_element_get_bus(pipeline);
+        auto *eos = gst_bus_timed_pop_filtered(bus, GST_SECOND, GST_MESSAGE_EOS);
+        gst_object_unref(bus);
+        NT_VERIFY(eos);
+        gst_message_unref(eos);
     }
 
     void concurrentSeekPushDeliversOnlyPostSeekOffsets()

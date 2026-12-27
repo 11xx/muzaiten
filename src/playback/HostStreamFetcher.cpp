@@ -7,6 +7,7 @@
 #include "native/Utf8.h"
 
 #include <gst/app/gstappsrc.h>
+#include <gst/base/gstbasesrc.h>
 #include <gst/gst.h>
 
 #include <arpa/inet.h>
@@ -1431,6 +1432,10 @@ void HostStreamSession::attachAppsrc(GstElement *appsrc)
         knownSize = m_declaredResponseTotal;
     }
     GstAppSrc *src = GST_APP_SRC(appsrc);
+    // The last byte can reach the decoder before HTTP completion. Only the
+    // fetcher can tag EOS with the current seek generation. An automatic EOS
+    // would stop the source task even when the pad discards that event.
+    gst_base_src_set_automatic_eos(GST_BASE_SRC(src), FALSE);
     gst_app_src_set_stream_type(src, GST_APP_STREAM_TYPE_SEEKABLE);
     gst_app_src_set_size(src, knownSize > 0 ? knownSize : -1);
     gst_app_src_set_max_bytes(src, kAppsrcMaxBytes);

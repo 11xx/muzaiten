@@ -1139,6 +1139,9 @@
 
 ### Fixed
 
+- Short extension streams can finish playing when the decoder consumes the
+  final bytes before the HTTP response closes. Playback could stall while
+  starting the track or waiting for the next one.
 - Keep the requested position and play state when reloading a track just
   as playback starts. On native PipeWire, a quick pause and resume could
   leave the track paused or report a seek error.
