@@ -669,6 +669,26 @@ void RuntimeIpcV2Test::fullV2SurfaceEndToEnd()
     NT_VERIFY(timing.contains(std::string("total_us")));
     NT_VERIFY(timing.contains(std::string("narrowing_cache_hit")));
 
+    // include_spans=false drops only the spans; a page past the end is empty.
+    const Json plainRep = client.request(std::string("search-query"), {
+        {std::string("query"), std::string("cafe")},
+        {std::string("include_spans"), false},
+    });
+    NT_VERIFY(jBool(plainRep, std::string("ok")));
+    const Json plainHit = asObj(jArr(plainRep, std::string("results")).at(0));
+    NT_VERIFY(!plainHit.contains(std::string("spans")));
+    NT_VERIFY(jObj(plainHit, std::string("track")) == jObj(hit0, std::string("track")));
+    const Json pastRep = client.request(std::string("search-query"), {
+        {std::string("query"), std::string("cafe")},
+        {std::string("offset"), 5},
+        {std::string("limit"), 1},
+    });
+    NT_VERIFY(jBool(pastRep, std::string("ok")));
+    NT_VERIFY(jArr(pastRep, std::string("results")).empty());
+    NT_COMPARE(jInt(pastRep, std::string("total_matches")), 1);
+    NT_COMPARE(jInt(pastRep, std::string("offset")), 1);
+    NT_VERIFY(!jBool(pastRep, std::string("has_more")));
+
     // Narrowing query reuses NarrowingCache
     const Json narrowRep = client.request(std::string("search-query"), {
         {std::string("query"), std::string("cafe sun")},

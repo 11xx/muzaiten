@@ -50,6 +50,9 @@ public:
         const std::string &, const CacheSignature &, const std::vector<SearchRecord> &,
         const std::function<bool()> &)>;
     using DetailedQueryCallback = std::function<void(DetailedQueryResult)>;
+    // One bounded step of work on a ranked result, run on the worker thread.
+    // Returns true once nothing is left to do; the result is delivered then.
+    using DetailedQueryStep = std::function<bool(DetailedQueryResult &, const SearchQuery &)>;
 
     // The writer runs on the persistence thread and must honor cancellation.
     explicit SearchWorker(const StoreFile &dbPath, CacheWriter writer = {},
@@ -74,8 +77,12 @@ public:
     void submitQuery(std::uint64_t queryId, const std::string &queryString, bool fuzzyMode);
     // Runs one query to completion on the worker thread and posts the timed result
     // back to the caller's EventLoop while receiver (if non-empty) is alive.
+    // project, when set, runs step by step before delivery. A query submitted
+    // meanwhile is matched and projected first, so replies can arrive out of
+    // submission order; every query is still answered in full.
     void submitDetailedQuery(std::uint64_t queryId, const std::string &queryString, bool fuzzyMode,
-                             muzaiten::native::AliveToken receiver, DetailedQueryCallback callback);
+                             muzaiten::native::AliveToken receiver, DetailedQueryCallback callback,
+                             DetailedQueryStep project = {});
 
     // Rebuild the index from the database. Opens a streaming cursor and pumps
     // it in chunks (see readChunk), so the index fills incrementally and queries
@@ -123,6 +130,16 @@ public:
 private:
     enum class BuildMode { Foreground, Background };
 
+    // A matched query whose projection or delivery is outstanding.
+    struct DetailedReply {
+        SearchQuery query;
+        DetailedQueryResult result;
+        DetailedQueryStep project;
+        DetailedQueryCallback callback;
+        muzaiten::native::AliveToken receiver;
+        muzaiten::native::EventLoop *callerLoop = nullptr;
+    };
+    void finishDetailedQueries();
     void finishBuild(std::uint64_t generation);
     void startBuild(bool forceRefresh, bool preserveLiveIndex = false);
     void closeSnapshot();
@@ -157,6 +174,9 @@ private:
     NarrowingCache m_narrowingCache;
     std::uint64_t m_exclusionVersion = 0;
     std::atomic<std::uint64_t> m_latestQueryId{0};
+    std::atomic<std::uint64_t> m_detailedSubmitted{0};
+    std::uint64_t m_detailedStarted = 0;         // worker thread only
+    std::vector<DetailedReply> m_detailedReplies; // worker thread only, newest last
     Database *m_db = nullptr;  // opened on the worker thread in buildIndex()
 
     // Streaming build state. m_buildGeneration bumps on every build/clear so

@@ -298,6 +298,27 @@ Json computeResultSpans(const Track &track, const Search::SearchQuery &query, bo
     };
 }
 
+// The requested slice of one search reply. The search worker fills it and then
+// posts the result to the runtime loop, which reads it from there on; the two
+// threads never use it at the same time.
+struct SearchReplyPage {
+    struct Row {
+        Json track;
+        Json spans;
+        bool service = false; // its track JSON needs runtime state
+    };
+
+    std::vector<Track> tracks;
+    std::vector<int> scores;
+    std::vector<Row> rows;
+    std::unordered_map<std::string, std::string> preferences;
+    std::int64_t buildUs = 0;
+    int total = 0;
+    int start = 0;
+    int end = 0;
+    bool prepared = false;
+};
+
 Json albumToJson(const Album &album, const std::string &representativePath)
 {
     const std::string selectionKey = album.selectionKey();
@@ -3936,6 +3957,8 @@ Json RuntimeIpcV2::handleSearchQuery(const Json &args, bool legacyShape)
         : parseClampedInt(args, "limit", kDefaultSearchLimit, 0, kMaxCollectionLimit);
     req.includeSpans = !legacyShape && nj::getBool(args, "include_spans", true);
     req.legacyShape = legacyShape;
+    const auto *request = m_core.m_ipc->currentRequest();
+    req.ordered = !request || !request->hasRequestId;
     req.reply = std::move(reply);
 
     dispatchOrQueueSearch(std::move(req));
@@ -3971,43 +3994,94 @@ void RuntimeIpcV2::executeSearchRequest(PendingSearchRequest req)
     const std::uint64_t queryId = req.queryId;
     const std::string query = req.query;
     const bool fuzzy = req.fuzzy;
+    auto page = std::make_shared<SearchReplyPage>();
+    auto corePath = m_core.m_selectedHistory
+        ? std::make_shared<muzaiten::domain::CorePath>(m_core.m_selectedHistory->corePath())
+        : std::shared_ptr<const muzaiten::domain::CorePath>{};
+
+    // Runs on the search worker, so it reads only its captures. Everything that
+    // depends on runtime state is added by the reply callback below.
+    auto project = [page, corePath = std::move(corePath), fuzzy, ordered = req.ordered, offset = req.offset, limit = req.limit,
+                    includeSpans = req.includeSpans && !req.legacyShape](
+                       Search::DetailedQueryResult &res, const Search::SearchQuery &parsed) {
+        const auto stepStart = std::chrono::steady_clock::now();
+        if (!page->prepared) {
+            page->prepared = true;
+            page->total = static_cast<int>(res.results.size());
+            const auto [start, end] = computeCollectionSlice(page->total, offset, limit);
+            page->start = start;
+            page->end = end;
+            page->tracks.reserve(static_cast<std::size_t>(end - start));
+            page->rows.reserve(static_cast<std::size_t>(end - start));
+            page->scores.reserve(static_cast<std::size_t>(end - start));
+            for (int i = start; i < end; ++i) {
+                const auto &scored = res.results.at(static_cast<std::size_t>(i));
+                page->tracks.push_back(Search::trackFromRecord(scored.rec));
+                page->scores.push_back(scored.score);
+            }
+            res.results = std::vector<Search::ScoredResult>();
+            if (corePath) page->preferences = AppCore::corePreferencesFrom(*corePath, page->tracks);
+        }
+
+        TrackJsonContext ctx;
+        ctx.preferences = page->preferences.empty() ? nullptr : &page->preferences;
+        constexpr std::size_t kRowsPerStep = 16;
+        const std::size_t stop = ordered ? page->tracks.size()
+                                         : std::min(page->tracks.size(), page->rows.size() + kRowsPerStep);
+        while (page->rows.size() < stop) {
+            const Track &track = page->tracks[page->rows.size()];
+            SearchReplyPage::Row row;
+            row.service = track.hasServiceSource() || isExtensionMedia(track.path);
+            if (!row.service) row.track = trackToJson(track, -1, &ctx);
+            if (includeSpans) row.spans = computeResultSpans(track, parsed, fuzzy);
+            page->rows.push_back(std::move(row));
+        }
+        page->buildUs += std::chrono::duration_cast<std::chrono::microseconds>(
+                             std::chrono::steady_clock::now() - stepStart).count();
+        return page->rows.size() == page->tracks.size();
+    };
+
     m_searchWorker->submitDetailedQuery(
         queryId, query, fuzzy, m_alive.token(),
-        [this, req = std::move(req), submitStart](Search::DetailedQueryResult res) mutable {
+        [this, req = std::move(req), submitStart, page](Search::DetailedQueryResult res) mutable {
             if (!req.reply) return;
-            const int totalResults = static_cast<int>(res.results.size());
-            const auto [start, end] = computeCollectionSlice(totalResults, req.offset, req.limit);
+            const auto assembleStart = std::chrono::steady_clock::now();
+            TrackJsonContext ctx;
+            ctx.radioPickPaths = &m_core.m_radioPickPaths;
+            ctx.preferences = page->preferences.empty() ? nullptr : &page->preferences;
+            ctx.generatedOccurrenceIds = m_core.m_queueSession ? &m_core.m_queueSession->generatedOccurrenceIds() : nullptr;
+            ctx.core = &m_core;
 
-            if (req.legacyShape) {
-                Json resultsArr = Json::array();
-                for (int i = start; i < end; ++i) {
-                    const Track track = Search::trackFromRecord(res.results.at(static_cast<std::size_t>(i)).rec);
-                    resultsArr.push_back(serializeTrack(track));
+            Json resultsArr = Json::array();
+            for (std::size_t i = 0; i < page->rows.size(); ++i) {
+                SearchReplyPage::Row &row = page->rows[i];
+                const Track &track = page->tracks[i];
+                if (row.service) {
+                    // Service rows resolve artwork hints held by the runtime.
+                    row.track = trackToJson(track, -1, &ctx);
+                } else if (m_core.m_radioPickPaths.contains(track.path)) {
+                    row.track["is_radio_pick"] = true;
+                    row.track["is_generated"] = true;
                 }
+                if (req.legacyShape) {
+                    resultsArr.push_back(std::move(row.track));
+                    continue;
+                }
+                Json entry = Json::object();
+                entry["score"] = page->scores[i];
+                entry["track"] = std::move(row.track);
+                if (req.includeSpans) entry["spans"] = std::move(row.spans);
+                resultsArr.push_back(std::move(entry));
+            }
+            if (req.legacyShape) {
                 req.reply(Json{{"results", std::move(resultsArr)}});
                 return;
             }
 
-            const auto spansStart = std::chrono::steady_clock::now();
-            const Search::SearchQuery parsed = req.includeSpans
-                ? Search::SearchQuery::parse(req.query)
-                : Search::SearchQuery{};
-            Json resultsArr = Json::array();
-            for (int i = start; i < end; ++i) {
-                const auto &scored = res.results.at(static_cast<std::size_t>(i));
-                const Track track = Search::trackFromRecord(scored.rec);
-                Json entry{
-                    {"score", scored.score},
-                    {"track", serializeTrack(track)},
-                };
-                if (req.includeSpans) {
-                    entry["spans"] = computeResultSpans(track, parsed, req.fuzzy);
-                }
-                resultsArr.push_back(std::move(entry));
-            }
-            const auto spansEnd = std::chrono::steady_clock::now();
-            const std::int64_t spansUs = std::chrono::duration_cast<std::chrono::microseconds>(spansEnd - spansStart).count();
-            const std::int64_t totalUs = std::chrono::duration_cast<std::chrono::microseconds>(spansEnd - submitStart).count();
+            const auto assembleEnd = std::chrono::steady_clock::now();
+            const std::int64_t spansUs = page->buildUs
+                + std::chrono::duration_cast<std::chrono::microseconds>(assembleEnd - assembleStart).count();
+            const std::int64_t totalUs = std::chrono::duration_cast<std::chrono::microseconds>(assembleEnd - submitStart).count();
 
             req.reply(Json{
                 {"query_id", static_cast<std::int64_t>(req.queryId)},
@@ -4015,9 +4089,9 @@ void RuntimeIpcV2::executeSearchRequest(PendingSearchRequest req)
                 {"indexed_tracks", res.indexedTracks},
                 {"total_matches", res.totalMatches},
                 {"hidden_matches", res.hiddenMatches},
-                {"offset", start},
+                {"offset", page->start},
                 {"limit", req.limit},
-                {"has_more", end < totalResults},
+                {"has_more", page->end < page->total},
                 {"timing_us", Json{
                     {"parse_us", res.parseUs},
                     {"match_us", res.matchUs},
@@ -4027,7 +4101,8 @@ void RuntimeIpcV2::executeSearchRequest(PendingSearchRequest req)
                 }},
                 {"results", std::move(resultsArr)},
             });
-        });
+        },
+        std::move(project));
 }
 
 Json RuntimeIpcV2::handleSearchStatus()

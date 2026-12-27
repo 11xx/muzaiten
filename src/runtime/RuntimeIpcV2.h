@@ -118,6 +118,8 @@ private:
         int limit = 100;
         bool includeSpans = true;
         bool legacyShape = false;
+        // The client matches replies by position, so none may overtake another.
+        bool ordered = false;
         IpcServer::Reply reply;
     };
 

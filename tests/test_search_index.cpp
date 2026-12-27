@@ -130,6 +130,7 @@ public:
         NT_CASE(refactorStillScoreSortsInsteadOfDisplayOrder)
         NT_CASE(fuzzyMode_matchesSubsequence)
         NT_CASE(highlightPositionsPopulated)
+        NT_CASE(highlightTriesAlternateReadingsPerTerm)
         NT_CASE(multipleTermsHighlightAllMatchesPerField)
         NT_CASE(extendedFoldEnablesRomajiMatching)
         NT_CASE(romanizedQueriesFindNonLatinArtists)
@@ -515,6 +516,22 @@ public:
         // "sw" should match "So What" in fuzzy mode (s from "So", w from "What")
         const auto results = idx.match(SearchQuery::parse("sw"), true);
         NT_COMPARE(results.size(), std::size_t{1});
+    }
+
+    // Terms of one query can match different readings of the same text, and a
+    // term scoped to another field marks nothing.
+    void highlightTriesAlternateReadingsPerTerm()
+    {
+        const std::string title = "音乐观 Live";
+        const auto both = highlightPositions(title, SearchQuery::parse("yinyueguan live"),
+                                             HighlightField::Title, false);
+        NT_COMPARE(both, (std::vector<int>{0, 1, 2, 4, 5, 6, 7}));
+        NT_COMPARE(highlightPositions(title, SearchQuery::parse("live yinleguan"),
+                                      HighlightField::Title, false), both);
+        NT_VERIFY(highlightPositions(title, SearchQuery::parse("artist:live"),
+                                     HighlightField::Title, false).empty());
+        NT_VERIFY(highlightPositions(title, SearchQuery::parse("absent"),
+                                     HighlightField::Title, false).empty());
     }
 
     void highlightPositionsPopulated()

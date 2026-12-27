@@ -784,12 +784,27 @@ std::vector<int> highlightPositions(std::string_view text, const SearchQuery &qu
 {
     if (text.empty() || query.isEmpty()) return {};
 
-    const std::vector<Fold::FoldResult> folds = Fold::foldAll(text);
+    const auto applies = [field](const Term &term) {
+        return termAppliesTo(term, field) && !term.text.empty();
+    };
+    if (std::none_of(query.terms.begin(), query.terms.end(), applies)) return {};
+
+    // The primary fold answers most terms. Alternate readings can number in the
+    // dozens for Han text, so they are derived only when a term needs them.
+    std::vector<Fold::FoldResult> folds;
+    folds.push_back(Fold::fold(text));
+    bool allReadings = isPureAscii(text);
+    const auto foldAlternates = [&] {
+        if (allReadings) return;
+        folds = Fold::foldAll(text);
+        allReadings = true;
+    };
 
     std::vector<int> positions;
     for (const Term &term : query.terms) {
-        if (!termAppliesTo(term, field) || term.text.empty()) continue;
+        if (!applies(term)) continue;
         if (field == HighlightField::Path && pathByComponent(term, fuzzyMode)) {
+            foldAlternates();
             int bestScore = INT_MIN;
             std::vector<int> bestPositions;
             for (const Fold::FoldResult &folded : folds) {
@@ -818,7 +833,10 @@ std::vector<int> highlightPositions(std::string_view text, const SearchQuery &qu
             positions.insert(positions.end(), bestPositions.begin(), bestPositions.end());
             continue;
         }
-        for (const Fold::FoldResult &folded : folds) {
+        for (std::size_t k = 0;; ++k) {
+            if (k == folds.size()) foldAlternates();
+            if (k >= folds.size()) break;
+            const Fold::FoldResult &folded = folds[k];
             const std::vector<int> foldedPos = termPositions(folded.text, term, fuzzyMode);
             if (foldedPos.empty()) continue;
             for (const int p : foldedPos) {

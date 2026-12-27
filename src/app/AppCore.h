@@ -597,6 +597,11 @@ private:
     muzaiten::native::Json ipcQueueArray() const;
     muzaiten::native::Json ipcQueueSlice(const muzaiten::native::Json &args, bool defaultSliced, QueueSliceSpec &spec) const;
     std::unordered_map<std::string, std::string> corePreferencesForTracks(const std::vector<Track> &tracks, int offset = 0, int end = -1) const;
+    // The same lookup against one Core generation. Opens its own read snapshot
+    // once per call and touches no AppCore state, so any thread may call it.
+    static std::unordered_map<std::string, std::string> corePreferencesFrom(const muzaiten::domain::CorePath &corePath,
+                                                                            const std::vector<Track> &tracks,
+                                                                            int offset = 0, int end = -1);
     void publishIpcCoveringDelta(const std::string &domain, const std::vector<std::string> &changedKeys,
                                  const std::string &actorId = {}, std::uint64_t commandId = 0);
     void publishIpcMilestone(const std::string &stage, std::uint64_t commandId, const std::string &actorId,

@@ -927,16 +927,19 @@ void SearchWorker::submitQuery(std::uint64_t queryId, const std::string &querySt
 }
 
 void SearchWorker::submitDetailedQuery(std::uint64_t queryId, const std::string &queryString, bool fuzzyMode,
-                                       muzaiten::native::AliveToken receiver, DetailedQueryCallback callback)
+                                       muzaiten::native::AliveToken receiver, DetailedQueryCallback callback,
+                                       DetailedQueryStep project)
 {
     auto *callerLoop = &muzaiten::native::EventLoop::requireCurrent();
+    m_detailedSubmitted.fetch_add(1, std::memory_order_acq_rel);
     post([this, queryId, queryString, fuzzyMode, receiver = std::move(receiver), callerLoop,
-          callback = std::move(callback)]() mutable {
+          callback = std::move(callback), project = std::move(project)]() mutable {
+        ++m_detailedStarted;
         DetailedQueryResult out;
         out.queryId = queryId;
         out.indexedTracks = m_index.size();
         const auto t0 = std::chrono::steady_clock::now();
-        const SearchQuery q = SearchQuery::parse(queryString);
+        SearchQuery q = SearchQuery::parse(queryString);
         const auto t1 = std::chrono::steady_clock::now();
         out.parseUs = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
         if (!m_index.isEmpty()) {
@@ -947,16 +950,41 @@ void SearchWorker::submitDetailedQuery(std::uint64_t queryId, const std::string 
         }
         const auto t2 = std::chrono::steady_clock::now();
         out.matchUs = std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1).count();
-        if (!callback) return;
-        auto deliver = [callback = std::move(callback), out = std::move(out)]() mutable {
-            callback(std::move(out));
-        };
-        if (!receiver.isEmpty()) {
-            muzaiten::native::postGuarded(*callerLoop, receiver, std::move(deliver));
-        } else {
-            callerLoop->post(std::move(deliver));
+        if (callback) {
+            m_detailedReplies.push_back(DetailedReply{std::move(q), std::move(out), std::move(project),
+                                                      std::move(callback), std::move(receiver), callerLoop});
         }
+        finishDetailedQueries();
     });
+}
+
+void SearchWorker::finishDetailedQueries()
+{
+    // Newest first. Each held reply keeps a whole page, so past the limit the
+    // oldest is finished before another query is matched: no reply waits forever
+    // and the held pages stay few.
+    constexpr std::size_t kMaxHeldReplies = 8;
+    while (!m_detailedReplies.empty()) {
+        const bool backlog = m_detailedReplies.size() > kMaxHeldReplies;
+        const auto next = backlog ? m_detailedReplies.begin() : std::prev(m_detailedReplies.end());
+        DetailedReply &reply = *next;
+        const bool wanted = reply.receiver.isEmpty() || reply.receiver.alive();
+        if (wanted && reply.project && !reply.project(reply.result, reply.query)) {
+            // A query already queued on this loop calls back here once matched,
+            // so yielding to it cannot strand the replies that remain.
+            if (!backlog && m_detailedSubmitted.load(std::memory_order_acquire) != m_detailedStarted) return;
+            continue;
+        }
+        auto deliver = [callback = std::move(reply.callback), result = std::move(reply.result)]() mutable {
+            callback(std::move(result));
+        };
+        if (!reply.receiver.isEmpty()) {
+            muzaiten::native::postGuarded(*reply.callerLoop, reply.receiver, std::move(deliver));
+        } else {
+            reply.callerLoop->post(std::move(deliver));
+        }
+        m_detailedReplies.erase(next);
+    }
 }
 
 void SearchWorker::runQuery(std::uint64_t queryId, const std::string &queryString, bool fuzzyMode)

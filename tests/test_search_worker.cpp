@@ -21,6 +21,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <semaphore>
 #include <string>
@@ -242,6 +243,8 @@ public:
         NT_CASE(mpdRevisionRepairFixesInvalidStateAndRefreshesTokenOnTriggerRebuild)
         NT_CASE(ratingPersistenceDuringBackgroundRefreshDoesNotClobberBuildSignature)
         NT_CASE(releaseIdleMemoryPreservesLiveIndexAndQueries)
+        NT_CASE(newerDetailedQueryOvertakesOlderProjection)
+        NT_CASE(detailedQueryBacklogFinishesOldestReply)
     NT_END_SUITE()
 
 private:
@@ -869,6 +872,95 @@ public:
         worker.worker->submitQuery(2, "Sigur", false);
         NT_TRY_COMPARE_WITH_TIMEOUT(results.count(), std::size_t{2}, 5000);
         NT_COMPARE(std::get<2>(results.last()), beforeTotal);
+    }
+
+    // A projection runs in steps on the worker. A query submitted during one is
+    // answered first, and the older query still gets its complete result.
+    void newerDetailedQueryOvertakesOlderProjection()
+    {
+        NT_VERIFY(seedLibrary(64));
+        WorkerThread worker(dbPath());
+        nt::SignalSpy loaded(worker.observer.indexLoaded);
+        worker.build();
+        NT_TRY_COMPARE_WITH_TIMEOUT(loaded.count(), std::size_t{1}, 15000);
+
+        std::binary_semaphore entered{0};
+        std::binary_semaphore proceed{0};
+        std::atomic<int> olderSteps{0};
+        std::atomic<int> newerSteps{0};
+        std::vector<std::uint64_t> order;
+        int olderTotal = 0;
+        std::size_t olderRows = 0;
+        const auto caller = std::this_thread::get_id();
+        std::atomic<bool> badStep{false};
+        muzaiten::native::AliveGuard alive;
+
+        worker.worker->submitDetailedQuery(
+            1, "Sigur", false, alive.token(),
+            [&](DetailedQueryResult result) {
+                order.push_back(result.queryId);
+                olderTotal = result.totalMatches;
+                olderRows = result.results.size();
+            },
+            [&](DetailedQueryResult &, const SearchQuery &query) {
+                if (std::this_thread::get_id() == caller || query.terms.size() != 1) badStep = true;
+                if (++olderSteps == 1) {
+                    entered.release();
+                    proceed.acquire();
+                }
+                return olderSteps.load() == 3;
+            });
+        entered.acquire();
+        worker.worker->submitDetailedQuery(
+            2, "Sigur", false, alive.token(),
+            [&](DetailedQueryResult result) { order.push_back(result.queryId); },
+            [&](DetailedQueryResult &, const SearchQuery &) { return ++newerSteps == 2; });
+        proceed.release();
+
+        NT_TRY_COMPARE_WITH_TIMEOUT(order.size(), std::size_t{2}, 5000);
+        NT_COMPARE(order, (std::vector<std::uint64_t>{2, 1}));
+        NT_COMPARE(olderSteps.load(), 3);
+        NT_COMPARE(newerSteps.load(), 2);
+        NT_VERIFY(!badStep.load());
+        NT_VERIFY(olderTotal > 0);
+        NT_COMPARE(olderRows, static_cast<std::size_t>(olderTotal));
+    }
+
+    // Queries that keep arriving do not hold back the oldest reply for ever.
+    void detailedQueryBacklogFinishesOldestReply()
+    {
+        NT_VERIFY(seedLibrary(8));
+        WorkerThread worker(dbPath());
+        nt::SignalSpy loaded(worker.observer.indexLoaded);
+        worker.build();
+        NT_TRY_COMPARE_WITH_TIMEOUT(loaded.count(), std::size_t{1}, 15000);
+
+        constexpr std::size_t queries = 40;
+        std::mutex mutex;
+        std::vector<std::uint64_t> order; // guarded by mutex: most replies land on the worker
+        std::atomic<std::uint64_t> submitted{0};
+        const std::function<void()> submit = [&] {
+            const std::uint64_t id = ++submitted;
+            worker.worker->submitDetailedQuery(
+                id, "Sigur", false, {},
+                [&](DetailedQueryResult result) {
+                    std::scoped_lock lock(mutex);
+                    order.push_back(result.queryId);
+                },
+                [&, step = 0](DetailedQueryResult &, const SearchQuery &) mutable {
+                    // Another query is always waiting while this one is prepared.
+                    if (submitted < queries) submit();
+                    return ++step == 4;
+                });
+        };
+        worker.sync(submit); // so every reply arrives on the worker's loop, in order
+        const auto answered = [&] {
+            std::scoped_lock lock(mutex);
+            return order.size();
+        };
+        NT_TRY_COMPARE_WITH_TIMEOUT(answered(), queries, 15000);
+        const auto oldest = std::ranges::find(order, std::uint64_t{1});
+        NT_VERIFY(oldest - order.begin() < 12);
     }
 };
 

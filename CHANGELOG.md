@@ -417,6 +417,9 @@
 - Release temporary browse data after publishing the shared catalogue.
   Trim idle database, search and artwork caches while keeping the catalogue
   available for the next browse.
+- Keep playback controls and other views responsive while search results load.
+  Large result pages arrive sooner, and typing another letter no longer waits
+  for the previous query's results to be prepared.
 
 - `muzaiten-umber` now presents interactive desktop windows directly on a Vulkan
   WSI swapchain (`frames_in_flight = 2`, tear-free `FIFO` by default with

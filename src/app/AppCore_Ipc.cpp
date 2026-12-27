@@ -521,9 +521,17 @@ Json AppCore::ipcRuntimeInfo() const
 
 std::unordered_map<std::string, std::string> AppCore::corePreferencesForTracks(const std::vector<Track> &tracks, int offset, int end) const
 {
+    if (!m_selectedHistory) return {};
+    return corePreferencesFrom(m_selectedHistory->corePath(), tracks, offset, end);
+}
+
+std::unordered_map<std::string, std::string> AppCore::corePreferencesFrom(const muzaiten::domain::CorePath &corePath,
+                                                                          const std::vector<Track> &tracks,
+                                                                          int offset, int end)
+{
     using namespace muzaiten::domain;
     std::unordered_map<std::string, std::string> out;
-    if (!m_selectedHistory || tracks.empty()) return out;
+    if (tracks.empty()) return out;
     const int beginIdx = std::clamp(offset, 0, static_cast<int>(tracks.size()));
     const int endIdx = end < 0
         ? static_cast<int>(tracks.size())
@@ -545,7 +553,7 @@ std::unordered_map<std::string, std::string> AppCore::corePreferencesForTracks(c
     }
     if (subjects.empty()) return out;
 
-    const auto core = CoreStore::open(m_selectedHistory->corePath());
+    const auto core = CoreStore::open(corePath);
     if (!core) return out;
     const auto install = core->installation();
     if (!install || install->listener.empty()) return out;
