@@ -100,6 +100,19 @@ public:
         bool hasPendingFiles = false;
     };
 
+    // One immediate child of a directory, with every catalogued file beneath it.
+    struct DirectoryChild {
+        std::string path;
+        int trackCount = 0;
+        std::string representativePath;
+    };
+    struct DirectoryCatalogue {
+        DirectoryRows rows;
+        std::vector<DirectoryChild> children;
+        // False when the tree is too large to count within the read's row limit.
+        bool childrenKnown = false;
+    };
+
     using LocalFileDetails = std::optional<std::pair<Track, MetadataBlob::FullMetadata>>;
     struct PlaybackFile {
         Track track;
@@ -108,6 +121,10 @@ public:
     bool readsLocalCatalogue() const { return bool(m_catalogue); }
     void localDirectory(muzaiten::native::AliveToken context, Async::Revision revision, std::string directory,
         std::function<void(Async::Result<DirectoryRows>)> done);
+    // What the catalogue records for a directory, read without touching the
+    // directory's own storage. rows is filled only when includeRows is set.
+    void recordedDirectory(muzaiten::native::AliveToken context, Async::Revision revision, std::string directory,
+        bool includeRows, std::function<void(Async::Result<DirectoryCatalogue>)> done);
     void localFileDetails(muzaiten::native::AliveToken context, Track track, std::function<void(Async::Result<LocalFileDetails>)> done);
     void localFileForPlayback(muzaiten::native::AliveToken context, Async::Revision revision, Track track,
         std::function<void(Async::Result<std::optional<PlaybackFile>>)> done);

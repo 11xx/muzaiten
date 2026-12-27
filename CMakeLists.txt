@@ -579,6 +579,7 @@ set(MUZAITEN_RUNTIME_SOURCES
     src/runtime/ArtworkTelemetry.cpp
     src/runtime/CoreClient.cpp
     src/runtime/ImportService.cpp
+    src/runtime/FilesListing.cpp
     src/runtime/LibraryReader.cpp
     src/runtime/LibraryWriter.cpp
     src/runtime/LocalFileError.cpp

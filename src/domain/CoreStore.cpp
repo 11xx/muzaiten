@@ -1571,6 +1571,14 @@ DirectoryFileSql directoryFileSql(int version)
             LEFT JOIN ops_binding_content w ON w.file_rid=c.file_rid AND w.version=c.version )"};
 }
 
+ScanReadWitness recordedFileWitness(const Query &row)
+{
+    const ScanFileSignature signature{row.integer(3), row.integer(4),
+        row.null(5) ? std::nullopt : std::optional(static_cast<int>(row.integer(5)))};
+    if (const auto stored = storedFileWitness(row, 10, signature)) return *stored;
+    return ScanReadWitness{signature, 0, 0, 0, 0};
+}
+
 void visitImmediateDirectory(const Database &db, int version, std::string_view directory, const LocalDirectoryVisitor &visit,
     const DirectoryReadCancellation &cancel, ExcludedPathFilter &excluded)
 {
@@ -1612,7 +1620,8 @@ void visitImmediateDirectory(const Database &db, int version, std::string_view d
                 if (slash == relative.npos) {
                     const std::string fullFile = nativeFilePath(rootPath, relative);
                     if (!excluded.isPlacementFileExcluded(fullFile, relative)) {
-                        visitDirectoryFile(rows, fullFile, visit.file);
+                        visitDirectoryFile(rows, fullFile, visit.file,
+                            visit.recordedOnly ? std::optional(recordedFileWitness(rows)) : std::nullopt);
                     }
                     continue;
                 }
@@ -1685,6 +1694,59 @@ CoreResult<void> CoreStore::visitLocalDirectory(std::string_view directory,
                 }
             }
         }
+    });
+}
+
+CoreResult<bool> CoreStore::visitLocalDirectoryTree(std::string_view directory,
+    const std::optional<std::vector<std::string>> &enabledRoots, std::size_t maxFiles,
+    const std::function<void(std::string_view path)> &visit, const std::function<bool()> &cancelled,
+    const std::vector<std::string> *excludedDirectories) const
+{
+    return storeResult([&]() -> bool {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < scannerSourceSchemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "Local file browsing requires a Core schema upgrade");
+        checkScanPath(directory, true);
+        DirectoryReadCancellation cancel(db->sql, cancelled);
+        cancel.check();
+        const std::vector<std::string> *effectiveExcluded =
+            excludedDirectories ? excludedDirectories : m_scopedExcludedDirectories;
+        ExcludedPathFilter excluded(effectiveExcluded, &enabledRoots);
+        if (excluded.active() && excluded.isDirExcluded(directory)) return true;
+
+        std::vector<std::string> prefixes;
+        if (enabledRoots) {
+            prefixes.reserve(enabledRoots->size());
+            for (const auto &root : *enabledRoots) prefixes.push_back(directoryPrefix(root));
+        }
+        std::size_t rowsRead = 0;
+        bool complete = true;
+        visitDirectoryRoots(db->sql, directory, [&](RowId root, std::string_view rootPath) {
+            const auto prefix = relativeDirectoryPrefix(rootPath, directory);
+            const auto sql = "SELECT p.relative_path FROM ops_file_placement p WHERE p.root=?1 AND "
+                + std::string(eligiblePlacement)
+                + (prefix.empty() ? "" : " AND p.relative_path>=?2 AND p.relative_path<?3")
+                + " ORDER BY p.relative_path";
+            auto rows = prefix.empty()
+                ? Query(db->sql, sql, root)
+                : Query(db->sql, sql, root, prefix, directoryEnd(prefix));
+            while (rows.next()) {
+                cancel.check();
+                if (rowsRead == maxFiles) {
+                    complete = false;
+                    return true;
+                }
+                ++rowsRead;
+                const auto relative = rows.text(0);
+                const std::string path = nativeFilePath(rootPath, relative);
+                const bool inScope = !enabledRoots || std::ranges::any_of(prefixes, [&](const auto &enabled) {
+                    return path.starts_with(enabled);
+                });
+                if (inScope && !excluded.isPlacementFileExcluded(path, relative)) visit(path);
+            }
+            return false;
+        });
+        return complete;
     });
 }
 

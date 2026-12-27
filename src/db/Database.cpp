@@ -3169,6 +3169,43 @@ std::vector<Track> Database::tracksForDirectory(const std::string &directory) co
     return tracks;
 }
 
+bool Database::visitDirectoryTree(const std::string &directory, std::size_t maxFiles,
+                                  const std::function<void(const std::string &path)> &visit) const
+{
+    MUZAITEN_ASSERT_NOT_GUI("Database::visitDirectoryTree");
+    const std::string cleanDirectory = cleanRootPath(directory);
+    if (cleanDirectory.empty()) return false;
+    const bool filterExcluded = prepareExclusionFilter();
+    if (filterExcluded && m_exclusionState
+        && m_exclusionState->matcher.matchesAbsolutePath(
+            cleanDirectory, m_exclusionState->roots, /*isFile=*/false)) {
+        return true;
+    }
+    const std::string first = cleanDirectory == "/" ? cleanDirectory : cleanDirectory + '/';
+    std::string end = first;
+    end.back() = '0';
+    std::string sql = "SELECT t.path FROM tracks t WHERE t.path >= ? AND t.path < ? AND t.missing = 0";
+    if (hasScanRoots(m_db)) {
+        sql += " AND " + enabledLibraryRootPredicate("t", enabledLibraryRoots());
+    }
+    if (filterExcluded) {
+        sql += " AND mzt_path_excluded(t.path) = 0";
+    }
+    sql += " ORDER BY t.path";
+    auto query = SqlUtil::prepare(m_db, sql, &m_lastError);
+    if (!query) return false;
+    SqlUtil::bindText(*query, 1, first);
+    SqlUtil::bindText(*query, 2, end);
+    bool hadError = false;
+    std::size_t visited = 0;
+    while (SqlUtil::stepChecked(*query, &hadError, &m_lastError)) {
+        if (visited == maxFiles) return false;
+        ++visited;
+        visit(SqlUtil::columnString(*query, 0));
+    }
+    return !hadError;
+}
+
 std::vector<Track> Database::randomTracks(int count, const std::unordered_set<std::string> &excludePaths) const
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::randomTracks");

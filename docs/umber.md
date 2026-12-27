@@ -1271,6 +1271,34 @@ for the visible items.
 | Extensions catalogue, sign-in, vault & preferences | `extension-catalogue-open`, `extension-catalogue-browse`, `extension-catalogue-search`, `extension-catalogue-detail`, `extension-catalogue-close`, `extension-catalogue-action`, `extension-catalogue-direct-action`, `extension-accounts-list`, `extension-account-switch`, `extension-signin-begin`, `extension-signin-view`, `extension-signin-answer`, `extension-signin-launch`, `extension-signin-cancel`, `extension-vault-status`, `extension-vault-select-backend`, `extension-vault-open`, `extension-vault-lock`, `extension-settings-get`, `extension-settings-set` |
 | Radio | `extension-radio-start`, `queue-radio-cancel`, `radio-status`, `radio-toggle`, `radio-refresh`, `radio-config-set` |
 
+`files-list` lists one directory, from the catalogue (`mode: "library"`) or
+from disk (`mode: "system"`). With `page_entries: true`, directories, other
+files and tracks share one cursor of at most 500 rows, and the reply carries
+a `listing_key` that covers every row and its order, apart from the radio
+marks `is_radio_pick` and `is_generated`.
+
+- Send `basis` with the `listing_key` of an earlier page to read further pages
+  from the same snapshot. When the runtime no longer holds it, the reply comes
+  from a fresh read with the current `listing_key`. Restart if the key differs.
+- Offset 0 without `basis` always reads the directory. Add `if_key` with a
+  known `listing_key` to receive only `mode`, `directory`, `listing_key` and
+  `unchanged: true` when nothing changed.
+- Each track has `in_library`, omitted when the catalogue cannot be read, and
+  `file_size` in bytes when it is known.
+- A file whose size or modification time differs from its last scan keeps
+  `in_library` but shows no recorded tags until the next scan.
+- `offline: true` means the directory could not be read from disk and the rows
+  come from the catalogue. Without catalogue rows the request fails with code
+  `not-found` or `unreadable`. A disk that gives no answer in 10 seconds counts
+  as unreadable.
+- Entry pages add `track_count` and `representative_path` to a directory when
+  the catalogue can count the tracks beneath it.
+- The entry page at offset 0 has a `summary` of the audio files directly in the
+  directory: `track_count`, `dir_count`, `other_count`, `duration_ms`,
+  `size_bytes`, `in_library_count`, `representative_path` and `average_rating`
+  (0 to 100). It includes `title` (the album), `artist`, `year`, `codec`,
+  `sample_rate_hz` and `bit_depth` only when every file agrees.
+
 `history-list` returns each play's `locally_recorded` flag, time, track
 and deliveries. With `delivery_scope_only: true`, destination IDs limit the
 delivery details on each row. The page includes unowed listens. By default,

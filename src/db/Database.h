@@ -292,6 +292,10 @@ public:
     // aggregate never summarizes a partial set.
     bool libraryRadioRows(std::vector<RadioCandidateRow> *rows, std::string *error) const;
     std::vector<Track> tracksForDirectory(const std::string &directory) const;
+    // Visits the path of every visible track beneath a directory, at any depth and
+    // in path order. False when the read fails or more than maxFiles rows match.
+    bool visitDirectoryTree(const std::string &directory, std::size_t maxFiles,
+                            const std::function<void(const std::string &path)> &visit) const;
     std::vector<std::string> localLibraryDirectories(const std::string &parentDirectory = {}) const;
     std::optional<std::vector<std::string>> localExplorerScope(const std::string &directory) const;
     std::int64_t upsertMediaSource(const std::string &kind, const std::string &name, const std::string &rootHint, const std::string &configPath);

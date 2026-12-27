@@ -1413,6 +1413,8 @@ public:
         NT_CASE(secondaryWorkflowsCore)
         NT_CASE(linkedPlaylistDuplicates)
         NT_CASE(fullV2SurfaceEndToEnd)
+        NT_CASE(filesListingSnapshots)
+        NT_CASE(filesListingFromCoreCatalogue)
         NT_CASE(queueAvailabilityAndPlayNext)
         NT_CASE(playbackSpectrum)
         NT_CASE(occurrenceStallAndSkipNotice)
@@ -1482,6 +1484,8 @@ public:
     void secondaryWorkflowsCore();
     void linkedPlaylistDuplicates();
     void fullV2SurfaceEndToEnd();
+    void filesListingSnapshots();
+    void filesListingFromCoreCatalogue();
     void queueAvailabilityAndPlayNext();
     void playbackSpectrum();
     void occurrenceStallAndSkipNotice();

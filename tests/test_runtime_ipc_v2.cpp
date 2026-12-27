@@ -1090,6 +1090,208 @@ void RuntimeIpcV2Test::fullV2SurfaceEndToEnd()
     subscriber.close();
 }
 
+void RuntimeIpcV2Test::filesListingSnapshots()
+{
+    RuntimeFixture fx;
+    NT_VERIFY2(fx.seed(), "Failed to seed isolated synthetic profile");
+    NT_VERIFY2(fx.start(), "Failed to start isolated muzaiten-runtime");
+    JsonIpcClient client;
+    NT_VERIFY(client.connectTo(fx.socketPath));
+
+    const auto list = [&](const std::string &mode, const std::string &directory, int offset, int limit,
+                          const std::string &basis = {}, const std::string &ifKey = {}) {
+        Json args{
+            {std::string("mode"), mode},
+            {std::string("directory"), directory},
+            {std::string("show_unsupported"), true},
+            {std::string("page_entries"), true},
+            {std::string("offset"), offset},
+            {std::string("limit"), limit},
+        };
+        if (!basis.empty()) args["basis"] = basis;
+        if (!ifKey.empty()) args["if_key"] = ifKey;
+        return client.request(std::string("files-list"), args);
+    };
+
+    // The parent folder reports what the catalogue holds beneath each child.
+    const std::string artistDir = joinPath(fx.mediaDir, "ArtistAlpha");
+    for (const std::string &mode : {std::string("system"), std::string("library")}) {
+        const Json parent = list(mode, artistDir, 0, 500);
+        NT_VERIFY2(jBool(parent, std::string("ok")), std::string(jDump(parent, 2)).c_str());
+        const Json children = jArr(parent, std::string("directories"));
+        NT_COMPARE(children.size(), 1);
+        const Json child = asObj(children.at(0));
+        NT_COMPARE(jStr(child, std::string("path")), fx.album1Dir);
+        NT_COMPARE(jInt(child, std::string("track_count")), 2);
+        NT_COMPARE(jStr(child, std::string("representative_path")), fx.track1Path);
+        const Json summary = jObj(parent, std::string("summary"));
+        NT_COMPARE(jInt(summary, std::string("track_count")), 0);
+        NT_COMPARE(jInt(summary, std::string("dir_count")), 1);
+        NT_COMPARE(jStr(summary, std::string("representative_path")), fx.track1Path);
+    }
+
+    const Json first = list("system", fx.album1Dir, 0, 1);
+    NT_VERIFY2(jBool(first, std::string("ok")), std::string(jDump(first, 2)).c_str());
+    const std::string key = jStr(first, std::string("listing_key"));
+    const int total = jInt(first, std::string("total_count"));
+    NT_VERIFY(!key.empty());
+    NT_COMPARE(total, 4);
+    NT_VERIFY(!jHas(first, std::string("offline")));
+    const Json summary = jObj(first, std::string("summary"));
+    NT_COMPARE(jInt(summary, std::string("track_count")), 2);
+    NT_COMPARE(jInt(summary, std::string("other_count")), 2);
+    NT_COMPARE(jInt(summary, std::string("in_library_count")), 2);
+    NT_COMPARE(jInt64(summary, std::string("duration_ms")), std::int64_t{5000});
+    NT_VERIFY(jInt64(summary, std::string("size_bytes")) > 0);
+    NT_COMPARE(jStr(summary, std::string("title")), std::string("Album One"));
+    NT_COMPARE(jStr(summary, std::string("artist")), std::string("Artist Alpha"));
+    NT_COMPARE(jInt(summary, std::string("year")), 2021);
+    NT_COMPARE(jStr(summary, std::string("codec")), std::string("wav"));
+    NT_COMPARE(jInt(summary, std::string("sample_rate_hz")), 44100);
+    NT_COMPARE(jInt(summary, std::string("bit_depth")), 16);
+
+    // An unchanged directory answers without rows.
+    const Json unchanged = list("system", fx.album1Dir, 0, 500, {}, key);
+    NT_VERIFY(jBool(unchanged, std::string("ok")));
+    NT_VERIFY(jBool(unchanged, std::string("unchanged")));
+    NT_COMPARE(jStr(unchanged, std::string("listing_key")), key);
+    NT_VERIFY(!jHas(unchanged, std::string("tracks")));
+
+    // A held basis keeps serving the listing it names after the disk changes.
+    const std::string addedPath = joinPath(fx.album1Dir, "03-added.wav");
+    NT_VERIFY(writeSilentWav(addedPath, 1000));
+    const Json held = list("system", fx.album1Dir, 1, 500, key);
+    NT_VERIFY(jBool(held, std::string("ok")));
+    NT_COMPARE(jStr(held, std::string("listing_key")), key);
+    NT_COMPARE(jInt(held, std::string("total_count")), total);
+    NT_VERIFY(!jHas(held, std::string("summary")));
+
+    // A first page without a basis always reads the disk.
+    const Json changed = list("system", fx.album1Dir, 0, 500, {}, key);
+    NT_VERIFY(jBool(changed, std::string("ok")));
+    NT_VERIFY(!jBool(changed, std::string("unchanged")));
+    const std::string changedKey = jStr(changed, std::string("listing_key"));
+    NT_VERIFY(changedKey != key);
+    NT_COMPARE(jInt(changed, std::string("total_count")), total + 1);
+    const Json tracks = jArr(changed, std::string("tracks"));
+    NT_COMPARE(tracks.size(), 3);
+    NT_VERIFY(jBool(asObj(tracks.at(0)), std::string("in_library")));
+    NT_VERIFY(asObj(tracks.at(0)).at("file_size").get<std::int64_t>() > 0);
+    NT_COMPARE(jStr(asObj(tracks.at(2)), std::string("path")), addedPath);
+    NT_VERIFY(jHas(asObj(tracks.at(2)), std::string("in_library")));
+    NT_VERIFY(!jBool(asObj(tracks.at(2)), std::string("in_library")));
+    NT_COMPARE(jInt(jObj(changed, std::string("summary")), std::string("in_library_count")), 2);
+
+    // A basis that is no longer held returns the current listing and its key.
+    const Json expired = list("system", fx.album1Dir, 1, 500, key);
+    NT_VERIFY(jBool(expired, std::string("ok")));
+    NT_COMPARE(jStr(expired, std::string("listing_key")), changedKey);
+
+    // The key covers sizes, not only membership.
+    NT_VERIFY(nt::writeFile(fx.unsupportedPath, "longer liner notes\n"));
+    const Json resized = list("system", fx.album1Dir, 0, 500, {}, changedKey);
+    NT_VERIFY(!jBool(resized, std::string("unchanged")));
+    NT_COMPARE(jInt(resized, std::string("total_count")), total + 1);
+    NT_VERIFY(jStr(resized, std::string("listing_key")) != changedKey);
+
+    // Another recording put in a scanned file's place does not take over its tags.
+    const std::string scannedPath = jStr(asObj(tracks.at(0)), std::string("path"));
+    const std::string scannedTitle = jStr(asObj(tracks.at(0)), std::string("title"));
+    NT_COMPARE(scannedPath, fx.track1Path);
+    NT_COMPARE(scannedTitle, std::string("Café Sunrise"));
+    NT_VERIFY(writeSilentWav(fx.track1Path, 3000));
+    const Json replaced = asObj(jArr(list("system", fx.album1Dir, 0, 500), std::string("tracks")).at(0));
+    NT_COMPARE(jStr(replaced, std::string("path")), fx.track1Path);
+    NT_VERIFY(jStr(replaced, std::string("title")) != scannedTitle);
+    NT_VERIFY(jBool(replaced, std::string("in_library")));
+
+    // A directory that exists but cannot be listed is not reported as empty.
+    const std::string locked = joinPath(fx.mediaDir, "Locked");
+    std::filesystem::create_directory(locked);
+    NT_VERIFY(writeSilentWav(joinPath(locked, "hidden.wav"), 1000));
+    for (const auto mode : {std::filesystem::perms::none, std::filesystem::perms::owner_read}) {
+        std::filesystem::permissions(locked, mode);
+        const Json unreadable = list("system", locked, 0, 500);
+        std::filesystem::permissions(locked, std::filesystem::perms::owner_all);
+        NT_VERIFY(!jBool(unreadable, std::string("ok")));
+        NT_COMPARE(jStr(unreadable, std::string("code")), std::string("unreadable"));
+    }
+
+    // An unreadable directory falls back to its catalogue rows.
+    std::filesystem::rename(fx.album2Dir, fx.album2Dir + "-away");
+    const Json offline = list("system", fx.album2Dir, 0, 500);
+    NT_VERIFY2(jBool(offline, std::string("ok")), std::string(jDump(offline, 2)).c_str());
+    NT_VERIFY(jBool(offline, std::string("offline")));
+    NT_COMPARE(jArr(offline, std::string("tracks")).size(), 1);
+    NT_COMPARE(jStr(asObj(jArr(offline, std::string("tracks")).at(0)), std::string("path")), fx.track3Path);
+
+    const Json missing = list("system", joinPath(fx.mediaDir, "Nowhere"), 0, 500);
+    NT_VERIFY(!jBool(missing, std::string("ok")));
+    NT_COMPARE(jStr(missing, std::string("code")), std::string("not-found"));
+}
+
+void RuntimeIpcV2Test::filesListingFromCoreCatalogue()
+{
+    RuntimeFixture fx;
+    NT_VERIFY2(fx.seedCore(true), "Failed to publish isolated Core selection");
+    NT_VERIFY2(fx.start(true), std::string(std::string(fx.process.readAllStandardError())).c_str());
+    JsonIpcClient client;
+    NT_VERIFY(client.connectTo(fx.socketPath));
+    NT_VERIFY(jBool(client.request(std::string("library-scan-start")), std::string("ok")));
+    NT_VERIFY(nt::waitFor([&] {
+        const auto status = client.request(std::string("library-scan-status"));
+        return jBool(status, std::string("ok"))
+            && !jBool(status, std::string("running"))
+            && jVal(status, std::string("last_outcome")).is_object();
+    }, 15000));
+
+    const auto list = [&](const std::string &directory) {
+        return client.request(std::string("files-list"), {
+            {std::string("mode"), std::string("system")},
+            {std::string("directory"), directory},
+            {std::string("page_entries"), true},
+        });
+    };
+    const Json parent = list(joinPath(fx.mediaDir, "ArtistAlpha"));
+    NT_VERIFY2(jBool(parent, std::string("ok")), std::string(jDump(parent, 2)).c_str());
+    const Json child = asObj(jArr(parent, std::string("directories")).at(0));
+    NT_COMPARE(jInt(child, std::string("track_count")), 2);
+    NT_COMPARE(jStr(child, std::string("representative_path")), fx.track1Path);
+
+    const auto verifyAlbum = [&](const Json &album) {
+        NT_VERIFY2(jBool(album, std::string("ok")), std::string(jDump(album, 2)).c_str());
+        const Json tracks = jArr(album, std::string("tracks"));
+        NT_COMPARE(tracks.size(), 2);
+        NT_COMPARE(jStr(asObj(tracks.at(0)), std::string("title")), std::string("Aurora"));
+        NT_VERIFY(jBool(asObj(tracks.at(0)), std::string("in_library")));
+        NT_COMPARE(jStr(jObj(album, std::string("summary")), std::string("title")), std::string("Album One"));
+    };
+    const Json onDisk = list(fx.album1Dir);
+    verifyAlbum(onDisk);
+    NT_VERIFY(!jHas(onDisk, std::string("offline")));
+
+    // A write of the same size within the second of the last scan still counts as a change.
+    struct stat info{};
+    NT_COMPARE(::lstat(fx.track1Path.c_str(), &info), 0);
+    const timespec scanned = info.st_mtim;
+    timespec times[2]{scanned, scanned};
+    times[1].tv_nsec = scanned.tv_nsec == 5 ? 6 : 5;
+    NT_COMPARE(::utimensat(AT_FDCWD, fx.track1Path.c_str(), times, 0), 0);
+    const Json rewritten = asObj(jArr(list(fx.album1Dir), std::string("tracks")).at(0));
+    NT_COMPARE(jStr(rewritten, std::string("path")), fx.track1Path);
+    NT_VERIFY(jStr(rewritten, std::string("title")) != std::string("Aurora"));
+    NT_VERIFY(jBool(rewritten, std::string("in_library")));
+    times[1] = scanned;
+    NT_COMPARE(::utimensat(AT_FDCWD, fx.track1Path.c_str(), times, 0), 0);
+    verifyAlbum(list(fx.album1Dir));
+
+    // The catalogue rows survive storage that has gone away.
+    std::filesystem::rename(fx.album1Dir, fx.album1Dir + "-away");
+    const Json offline = list(fx.album1Dir);
+    verifyAlbum(offline);
+    NT_VERIFY(jBool(offline, std::string("offline")));
+}
+
 void RuntimeIpcV2Test::selectedCoreGenerationLibraryAndPlayback()
 {
     RuntimeFixture fx;

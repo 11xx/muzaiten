@@ -329,6 +329,9 @@ struct CoreQueueDocument {
 struct LocalDirectoryVisitor {
     std::function<void(std::string_view)> directory;
     std::function<void(const LocalDirectoryFile &)> file;
+    // Reports files as the catalogue recorded them. The visit then never touches
+    // their storage, and a file that has since changed or vanished is included.
+    bool recordedOnly = false;
 };
 
 struct LocalCatalogueRevision {
@@ -460,6 +463,14 @@ public:
     CoreResult<void> visitLocalDirectory(std::string_view directory,
         const std::optional<std::vector<std::string>> &enabledRoots,
         const LocalDirectoryVisitor &visit, const std::function<bool()> &cancelled = {},
+        const std::vector<std::string> *excludedDirectories = nullptr) const;
+    // Visits the native path of every recorded file beneath a directory, at any
+    // depth, without touching storage. Paths under one source root arrive in
+    // order; overlapping roots can repeat a path. Returns false when more than
+    // maxFiles rows match, after visiting the first maxFiles.
+    CoreResult<bool> visitLocalDirectoryTree(std::string_view directory,
+        const std::optional<std::vector<std::string>> &enabledRoots, std::size_t maxFiles,
+        const std::function<void(std::string_view path)> &visit, const std::function<bool()> &cancelled = {},
         const std::vector<std::string> *excludedDirectories = nullptr) const;
     CoreResult<void> visitLocalFile(std::string_view path, const FilePlacementHandle &file,
         const std::function<void(const LocalDirectoryFile &)> &visit, bool allowNewerVersion = false) const;

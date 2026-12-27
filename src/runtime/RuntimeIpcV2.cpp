@@ -1,4 +1,6 @@
 #include "runtime/RuntimeIpcV2Internal.h"
+#include "runtime/FilesListing.h"
+#include "runtime/StorageWorker.h"
 #include <cassert>
 #include <charconv>
 #include <cstdlib>
@@ -527,6 +529,8 @@ RuntimeIpcV2::~RuntimeIpcV2()
     cancelAllSignIns();
     closeAllCatalogueRoutes();
     m_alive.invalidate();
+    m_storageWorker.reset();
+    m_catalogueWorker.reset();
     if (m_searchRunner != nullptr) {
         auto runner = std::move(m_searchRunner);
         m_searchWorker = nullptr;
@@ -879,10 +883,15 @@ void RuntimeIpcV2::addTrackNavigation(Json &json, const Track &track) const
 
 Json RuntimeIpcV2::serializeTrack(const Track &track, int index) const
 {
-    const std::unordered_map<std::string, std::string> prefs = m_core.corePreferencesForTracks({track});
+    return serializeTrack(track, index, m_core.corePreferencesForTracks({track}));
+}
+
+Json RuntimeIpcV2::serializeTrack(const Track &track, int index,
+                                  const std::unordered_map<std::string, std::string> &preferences) const
+{
     TrackJsonContext ctx;
     ctx.radioPickPaths = &m_core.m_radioPickPaths;
-    ctx.preferences = prefs.empty() ? nullptr : &prefs;
+    ctx.preferences = preferences.empty() ? nullptr : &preferences;
     ctx.generatedOccurrenceIds = m_core.m_queueSession ? &m_core.m_queueSession->generatedOccurrenceIds() : nullptr;
     ctx.core = &m_core;
     return trackToJson(track, index, &ctx);
@@ -1467,6 +1476,9 @@ void RuntimeIpcV2::beginShutdown(std::function<void()> done)
     m_pendingSearchQueries.clear();
     m_activeCatalogueArtwork.clear();
     m_queuedCatalogueArtwork.clear();
+    if (m_storageWorker) m_storageWorker->stop();
+    if (m_catalogueWorker) m_catalogueWorker->stop();
+    m_filesListings.clear();
 
     struct Drain {
         int pending = 1;
@@ -1556,6 +1568,7 @@ void RuntimeIpcV2::performIdleMemoryTrim()
     if (m_libraryReader != nullptr) {
         m_libraryReader->releaseIdleMemory(/*dropBrowseIndex=*/true);
     }
+    m_filesListings.clear();
     m_core.trimMemoryCaches();
     if (m_searchWorker != nullptr) {
         m_searchWorker->post([w = m_searchWorker]() { w->releaseIdleMemory(); });
@@ -4169,209 +4182,30 @@ Json RuntimeIpcV2::handleFilesRoots()
 Json RuntimeIpcV2::handleFilesList(const Json &args)
 {
     const std::string modeRaw = muzaiten::native::toLowerAscii(muzaiten::native::trimUnicode(nj::getString(args, "mode")));
-    const std::string mode = modeRaw.empty() ? "library" : modeRaw;
-    if (mode != "library" && mode != "system") {
+    FilesListingRequest request;
+    request.mode = modeRaw.empty() ? "library" : modeRaw;
+    if (request.mode != "library" && request.mode != "system") {
         return makeError("files-list \"mode\" must be library or system", "invalid-request");
     }
-    std::string directory = nj::getString(args, "directory");
-    if (!directory.empty()) directory = cleanPath(directory);
-    const std::string sortKey = muzaiten::native::toLowerAscii(muzaiten::native::trimUnicode(nj::getString(args, "sort")));
-    const bool descending = muzaiten::native::toLowerAscii(muzaiten::native::trimUnicode(nj::getString(args, "dir"))) == "desc";
-    const bool showUnsupported = nj::getBool(args, "show_unsupported", false);
-    const int offset = parseClampedInt(args, "offset", 0, 0, kMaxCollectionLimit);
-    const int limit = parseClampedInt(args, "limit", kDefaultListLimit, 0, kMaxCollectionLimit);
+    const bool system = request.mode == "system";
+    request.directory = nj::getString(args, "directory");
+    if (!request.directory.empty()) request.directory = cleanPath(request.directory);
+    if (system && request.directory.empty()) request.directory = homeDir();
+    request.sortKey = muzaiten::native::toLowerAscii(muzaiten::native::trimUnicode(nj::getString(args, "sort")));
+    request.descending = muzaiten::native::toLowerAscii(muzaiten::native::trimUnicode(nj::getString(args, "dir"))) == "desc";
+    request.showUnsupported = nj::getBool(args, "show_unsupported", false);
+    FilesPage page;
+    page.offset = parseClampedInt(args, "offset", 0, 0, kMaxCollectionLimit);
+    page.limit = parseClampedInt(args, "limit", kDefaultListLimit, 0, kMaxCollectionLimit);
+    page.pageEntries = nj::getBool(args, "page_entries", false);
 
-    auto sortTracks = [sortKey, descending](std::vector<Track> &tracks) {
-        if (sortKey.empty() || sortKey == "name") {
-            std::stable_sort(tracks.begin(), tracks.end(), [descending](const Track &a, const Track &b) {
-                const int cmp = muzaiten::native::compareCollate(a.filename, b.filename);
-                if (cmp != 0) return descending ? (cmp > 0) : (cmp < 0);
-                return a.path < b.path;
-            });
-            return;
+    const std::string basis = nj::getString(args, "basis");
+    if (!basis.empty()) {
+        const FilesListingPtr *held = m_filesListings.object(request.cacheKey());
+        if (held != nullptr && (*held)->key == basis) {
+            scheduleIdleMemoryTrim();
+            return filesPageReply(request, **held, page);
         }
-        MusicSort::SortField field = MusicSort::SortField::FileName;
-        if (sortKey == "title") field = MusicSort::SortField::Title;
-        else if (sortKey == "artist") field = MusicSort::SortField::Artist;
-        else if (sortKey == "album") field = MusicSort::SortField::AlbumTitle;
-        else if (sortKey == "duration") field = MusicSort::SortField::Duration;
-        else if (sortKey == "rating") field = MusicSort::SortField::Rating;
-        else if (sortKey == "size") field = MusicSort::SortField::FileSize;
-        else if (sortKey == "track") field = MusicSort::SortField::TrackNumber;
-        const auto cmp = MusicSort::makeComparator<Track>(
-            field, descending ? MusicSort::SortDirection::Descending : MusicSort::SortDirection::Ascending, false);
-        std::stable_sort(tracks.begin(), tracks.end(), cmp);
-    };
-
-    const auto computeParent = [](const std::string &dir) -> std::string {
-        if (dir.empty() || dir == "/") return {};
-        return absoluteParentDir(dir);
-    };
-
-    // An entry page counts directories, sidecars and tracks against one cursor.
-    // The track-only contract returns complete auxiliary arrays on every call.
-    const bool pageEntries = nj::getBool(args, "page_entries", false);
-    auto entryPage = [this, mode, computeParent, offset, limit](const std::string &path, const Json &dirs,
-                                                                const Json &other, const std::vector<Track> &tracks) {
-        const std::ptrdiff_t dirsCount = dirs.is_array() ? static_cast<std::ptrdiff_t>(dirs.size()) : 0;
-        const std::ptrdiff_t otherCount = other.is_array() ? static_cast<std::ptrdiff_t>(other.size()) : 0;
-        const std::ptrdiff_t total = dirsCount + otherCount + tracks.size();
-        if (total > kMaxCollectionLimit || offset > total || limit <= 0 || limit > 500)
-            return makeError("Invalid Files page range", "invalid-request");
-
-        // Bind all pages to the same ordered membership even when the count is unchanged.
-        muzaiten::native::Sha256Hasher hash;
-        auto include = [&hash](char kind, const std::string &name) {
-            const std::string bytes = std::string(1, kind) + name + '\0';
-            hash.update(std::string_view(bytes.data(), static_cast<std::size_t>(bytes.size())));
-        };
-        if (dirs.is_array()) {
-            for (const auto &dir : dirs) include('d', nj::getString(dir, "path"));
-        }
-        if (other.is_array()) {
-            for (const auto &file : other) include('f', nj::getString(file, "path"));
-        }
-        for (const auto &track : tracks) include('t', track.path);
-
-        Json directories = Json::array();
-        Json unsupported = Json::array();
-        Json audio = Json::array();
-        std::ptrdiff_t bytes = 0;
-        int cursor = offset;
-        for (; cursor < total && cursor - offset < limit; ++cursor) {
-            Json *dest;
-            Json row;
-            if (cursor < dirsCount) {
-                dest = &directories;
-                row = dirs.at(static_cast<std::size_t>(cursor));
-            } else if (cursor < dirsCount + otherCount) {
-                dest = &unsupported;
-                row = other.at(static_cast<std::size_t>(cursor - dirsCount));
-            } else {
-                dest = &audio;
-                row = serializeTrack(tracks.at(cursor - dirsCount - otherCount));
-            }
-            bytes += static_cast<std::ptrdiff_t>(muzaiten::native::dumpJsonSafe(row).size()) + 1;
-            if (bytes > 512 * 1024) {
-                if (cursor == offset) return makeError("File metadata exceeds the page budget");
-                break;
-            }
-            dest->push_back(std::move(row));
-        }
-        return Json{
-            {"mode", mode},
-            {"directory", path},
-            {"parent_directory", computeParent(path)},
-            {"page_entries", true},
-            {"listing_key", hash.finalizeHex()},
-            {"directories", std::move(directories)},
-            {"unsupported_files", std::move(unsupported)},
-            {"tracks", std::move(audio)},
-            {"total_count", static_cast<int>(total)},
-            {"offset", offset},
-            {"limit", limit},
-            {"has_more", cursor < total},
-        };
-    };
-
-    if (mode == "system") {
-        if (directory.empty()) directory = homeDir();
-        if (!pathIsDir(directory)) {
-            return makeError("Directory does not exist", "not-found");
-        }
-        struct FsEntryInfo {
-            std::string name;
-            std::string absPath;
-            bool isDir = false;
-            std::int64_t size = 0;
-            std::int64_t mtimeSecs = 0;
-        };
-        std::vector<FsEntryInfo> entries;
-        std::error_code dirEc;
-        for (std::filesystem::directory_iterator it(toFsPath(directory), dirEc), end;
-             !dirEc && it != end; it.increment(dirEc)) {
-            const std::string entryUtf8 = it->path().string();
-            struct stat lst{};
-            if (::lstat(entryUtf8.c_str(), &lst) != 0) continue;
-            if (S_ISLNK(lst.st_mode)) continue;
-            if (!S_ISDIR(lst.st_mode) && !S_ISREG(lst.st_mode)) continue;
-            if (::access(entryUtf8.c_str(), R_OK) != 0) continue;
-            const std::string rawPath = entryUtf8;
-            const std::string absPath = cleanAbsolutePath(rawPath);
-            entries.push_back(FsEntryInfo{
-                fileName(absPath),
-                absPath,
-                S_ISDIR(lst.st_mode),
-                static_cast<std::int64_t>(lst.st_size),
-                static_cast<std::int64_t>(lst.st_mtime),
-            });
-        }
-        std::sort(entries.begin(), entries.end(), [](const FsEntryInfo &a, const FsEntryInfo &b) {
-            if (a.isDir != b.isDir) return a.isDir;
-            return a.name < b.name;
-        });
-        Json dirsArr = Json::array();
-        Json unsupportedArr = Json::array();
-        std::vector<std::string> audioPaths;
-        std::unordered_map<std::string, FsEntryInfo> audioInfos;
-        for (const FsEntryInfo &entry : entries) {
-            if (entry.isDir) {
-                dirsArr.push_back(Json{
-                    {"name", entry.name},
-                    {"path", entry.absPath},
-                });
-            } else if (LibraryScanner::isSupportedAudioFile(entry.absPath)) {
-                audioPaths.push_back(entry.absPath);
-                audioInfos.insert_or_assign(entry.absPath, entry);
-            } else if (showUnsupported) {
-                unsupportedArr.push_back(Json{
-                    {"name", entry.name},
-                    {"path", entry.absPath},
-                    {"size", entry.size},
-                });
-            }
-        }
-        std::vector<Track> tracks;
-        tracks.reserve(audioPaths.size());
-        const std::vector<Track> known = (m_core.m_database != nullptr && !audioPaths.empty())
-            ? m_core.m_database->tracksForPaths(audioPaths)
-            : std::vector<Track>{};
-        for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(audioPaths.size()); ++i) {
-            Track t = (static_cast<std::size_t>(i) < known.size()
-                       && !known.at(static_cast<std::size_t>(i)).path.empty())
-                ? known.at(static_cast<std::size_t>(i))
-                : Track{};
-            if (t.path.empty()) {
-                const FsEntryInfo info = mapValue(audioInfos, audioPaths.at(i));
-                t.path = audioPaths.at(i);
-                t.parentDir = directory;
-                t.filename = info.name;
-                t.title = completeBaseName(info.absPath);
-                t.fileSize = info.size;
-                t.fileMtime = info.mtimeSecs;
-                t.codec = suffixLower(info.absPath);
-            }
-            tracks.push_back(std::move(t));
-        }
-        sortTracks(tracks);
-        if (pageEntries) return entryPage(directory, dirsArr, unsupportedArr, tracks);
-        const int total = static_cast<int>(tracks.size());
-        const auto [start, end] = computeCollectionSlice(total, offset, limit);
-        Json tracksArr = Json::array();
-        for (int i = start; i < end; ++i) tracksArr.push_back(serializeTrack(tracks.at(i)));
-        return Json{
-            {"mode", "system"},
-            {"directory", directory},
-            {"parent_directory", computeParent(directory)},
-            {"root_directories", Json::array()},
-            {"directories", std::move(dirsArr)},
-            {"total_count", total},
-            {"offset", start},
-            {"limit", limit},
-            {"has_more", end < total},
-            {"tracks", std::move(tracksArr)},
-            {"unsupported_files", std::move(unsupportedArr)},
-        };
     }
 
     auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
@@ -4380,78 +4214,275 @@ Json RuntimeIpcV2::handleFilesList(const Json &args)
         return makeError("Deferred IPC reply is unavailable");
     }
 
-    auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    auto finishLibrary = [this, directory, computeParent, sortTracks, offset, limit, sharedReply, pageEntries, entryPage](
-                             LibraryReader::DirectoryRows rows) mutable {
-        sortTracks(rows.tracks);
-        Json dirsArr = Json::array();
-        for (const std::string &d : rows.directories) {
-            dirsArr.push_back(Json{
-                {"name", fileName(d).empty() ? d : fileName(d)},
-                {"path", d},
-            });
-        }
-        if (pageEntries) {
-            if (*sharedReply) (*sharedReply)(entryPage(directory, dirsArr, Json::array(), rows.tracks));
+    FilesListingDone answer = [this, request, page, ifKey = nj::getString(args, "if_key"), reply = std::move(reply)](
+                                  const FilesListingPtr &listing, const std::string &error) {
+        if (!listing) {
+            reply(makeError(error));
             return;
         }
-        const int total = static_cast<int>(rows.tracks.size());
-        const auto [start, end] = computeCollectionSlice(total, offset, limit);
-        Json tracksArr = Json::array();
-        for (int i = start; i < end; ++i) tracksArr.push_back(serializeTrack(rows.tracks.at(i)));
-        if (*sharedReply) {
-            (*sharedReply)(Json{
-                {"mode", "library"},
-                {"directory", directory},
-                {"parent_directory", computeParent(directory)},
-                {"root_directories", nj::toJsonStringArray(rows.rootDirectories)},
-                {"directories", std::move(dirsArr)},
-                {"total_count", total},
-                {"offset", start},
-                {"limit", limit},
-                {"has_more", end < total},
-                {"tracks", std::move(tracksArr)},
-                {"unsupported_files", Json::array()},
-            });
+        if (listing->missing) {
+            reply(makeError("Directory does not exist", "not-found"));
+            return;
         }
-    };
-
-    auto *reader = ensureLibraryReader();
-    auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
-    if (reader->readsLocalCatalogue()) {
-        reader->localDirectory(ctx->token(), 1, directory,
-            [ctx, finishLibrary = std::move(finishLibrary), sharedReply](Async::Result<LibraryReader::DirectoryRows> res) mutable {
-                if (!res.ok() || !res.value) {
-                    if (*sharedReply) (*sharedReply)(makeError(res.error.message.empty() ? "Directory listing failed" : res.error.message));
-                    return;
-                }
-                finishLibrary(std::move(*res.value));
+        if (listing->unreadable) {
+            reply(makeError("Directory cannot be read", "unreadable"));
+            return;
+        }
+        // Only entry pages carry the key that a later request can name.
+        if (page.pageEntries) {
+            m_filesListings.insert(request.cacheKey(), listing, listing->approximateBytes);
+        }
+        if (page.offset == 0 && !ifKey.empty() && ifKey == listing->key) {
+            reply(Json{
+                {"mode", request.mode},
+                {"directory", request.directory},
+                {"listing_key", listing->key},
+                {"unchanged", true},
             });
-        return Json::object();
-    }
+            return;
+        }
+        reply(filesPageReply(request, *listing, page));
+    };
+    if (system) listSystemFiles(request, std::move(answer));
+    else listLibraryFiles(request, page.pageEntries, std::move(answer));
+    return Json::object();
+}
 
-    reader->read(ctx->token(), 1,
-        [directory](LibraryReader::Stores &stores) -> LibraryReader::DirectoryRows {
-            LibraryReader::DirectoryRows rows;
-            const std::string dirStd = directory;
-            rows.directories = stores.library.localLibraryDirectories(dirStd);
-            if (!dirStd.empty()) {
-                const auto v = stores.library.tracksForDirectory(dirStd);
-                rows.tracks = std::vector<Track>(v.begin(), v.end());
-                if (rows.directories.empty() && rows.tracks.empty()) {
-                    rows.rootDirectories = stores.library.localLibraryDirectories({});
-                }
-            }
-            return rows;
-        },
-        [ctx, finishLibrary = std::move(finishLibrary), sharedReply](Async::Result<LibraryReader::DirectoryRows> res) mutable {
-            if (!res.ok() || !res.value) {
-                if (*sharedReply) (*sharedReply)(makeError(res.error.message.empty() ? "Directory listing failed" : res.error.message));
+void RuntimeIpcV2::listSystemFiles(const FilesListingRequest &request, FilesListingDone done)
+{
+    auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
+    ensureLibraryReader()->recordedDirectory(ctx->token(), 1, request.directory, /*includeRows=*/true,
+        [this, ctx, request, done = std::move(done)](Async::Result<LibraryReader::DirectoryCatalogue> result) {
+            // A listing without catalogue data is still useful, so a failed read
+            // only leaves membership unknown.
+            const bool known = result.ok() && result.value.has_value();
+            LibraryReader::DirectoryCatalogue catalogue;
+            if (known) catalogue = std::move(*result.value);
+            if (m_shuttingDown) {
+                done(nullptr, "The runtime is shutting down");
                 return;
             }
-            finishLibrary(std::move(*res.value));
+            if (!m_storageWorker) {
+                m_storageWorker = std::make_unique<StorageWorker<FilesListingPtr>>(*m_loop);
+            }
+            const auto held = std::make_shared<const LibraryReader::DirectoryCatalogue>(std::move(catalogue));
+            const auto answerWithoutStorage = [this, request, held](const FilesListingDone &answer) {
+                if (held->rows.tracks.empty() && held->rows.directories.empty()) {
+                    FilesListing none;
+                    none.unreadable = true;
+                    answer(std::make_shared<const FilesListing>(std::move(none)), {});
+                    return;
+                }
+                if (!m_catalogueWorker) {
+                    m_catalogueWorker = std::make_unique<StorageWorker<FilesListingPtr>>(*m_loop);
+                }
+                const bool accepted = m_catalogueWorker->submit(
+                    [request, held] { return listFilesInCatalogue(request, *held, /*offline=*/true); },
+                    [answer](FilesListingPtr listing) {
+                        const bool failed = listing == nullptr;
+                        answer(std::move(listing), failed ? "Directory listing failed" : "");
+                    });
+                if (!accepted) answer(nullptr, "Directory listing failed");
+            };
+            if (!m_storageWorker->responsive()) {
+                answerWithoutStorage(done);
+                return;
+            }
+            // Storage can stop answering after a request was accepted, for that
+            // request and for those behind it. Whichever comes first, the disk or
+            // the deadline, answers; the other finds the answer taken.
+            struct Pending {
+                FilesListingDone done;
+                muzaiten::native::NativeTimer deadline;
+            };
+            const auto pending = std::make_shared<Pending>(done, muzaiten::native::NativeTimer(*m_loop));
+            const bool accepted = m_storageWorker->submit(
+                [request, known, held] { return listFilesOnDisk(request, *held, known); },
+                [pending](FilesListingPtr listing) {
+                    pending->deadline.stop();
+                    const auto answer = std::exchange(pending->done, nullptr);
+                    if (!answer) return;
+                    const bool failed = listing == nullptr;
+                    answer(std::move(listing), failed ? "Directory listing failed" : "");
+                });
+            if (!accepted) {
+                done(nullptr, "Directory listing failed");
+                return;
+            }
+            pending->deadline.setSingleShot(true);
+            pending->deadline.onTimeout([waiting = std::weak_ptr(pending), answerWithoutStorage] {
+                const auto expired = waiting.lock();
+                if (!expired) return;
+                if (const auto answer = std::exchange(expired->done, nullptr)) answerWithoutStorage(answer);
+            });
+            pending->deadline.start(static_cast<int>(std::chrono::milliseconds(m_storageWorker->kStallLimit).count()));
         });
-    return Json::object();
+}
+
+void RuntimeIpcV2::listLibraryFiles(const FilesListingRequest &request, bool countChildren, FilesListingDone done)
+{
+    auto list = [this, request, done = std::move(done)](LibraryReader::DirectoryCatalogue catalogue) {
+        auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
+        ensureLibraryReader()->localDirectory(ctx->token(), 1, request.directory,
+            [this, ctx, request, done, catalogue = std::move(catalogue)](
+                Async::Result<LibraryReader::DirectoryRows> result) mutable {
+                if (!result.ok() || !result.value) {
+                    done(nullptr, result.error.message.empty() ? "Directory listing failed" : result.error.message);
+                    return;
+                }
+                catalogue.rows = std::move(*result.value);
+                muzaiten::native::ThreadPool::global().submitTo(*m_loop, m_alive.token(),
+                    [request, catalogue = std::move(catalogue)]() mutable {
+                        return listFilesInCatalogue(request, std::move(catalogue), /*offline=*/false);
+                    },
+                    [done](FilesListingPtr listing) { done(std::move(listing), {}); });
+            });
+    };
+    if (!countChildren || request.directory.empty()) {
+        list({});
+        return;
+    }
+    auto ctx = std::make_shared<muzaiten::native::AliveGuard>();
+    ensureLibraryReader()->recordedDirectory(ctx->token(), 1, request.directory, /*includeRows=*/false,
+        [ctx, list = std::move(list)](Async::Result<LibraryReader::DirectoryCatalogue> result) {
+            LibraryReader::DirectoryCatalogue catalogue;
+            if (result.ok() && result.value) catalogue = std::move(*result.value);
+            list(std::move(catalogue));
+        });
+}
+
+Json RuntimeIpcV2::filesPageReply(const FilesListingRequest &request, const FilesListing &listing,
+                                  const FilesPage &page) const
+{
+    const std::string parent = request.directory.empty() || request.directory == "/"
+        ? std::string{} : absoluteParentDir(request.directory);
+    const auto directoryJson = [](const FilesListing::Directory &directory) {
+        return Json{{"name", directory.name}, {"path", directory.path}};
+    };
+    const auto otherJson = [](const FilesListing::OtherFile &file) {
+        return Json{{"name", file.name}, {"path", file.path}, {"size", file.size}};
+    };
+    // Reads preferences once for the page; each read opens the Core store.
+    const auto preferencesFor = [&](std::size_t first, std::size_t last) {
+        std::vector<Track> tracks;
+        tracks.reserve(last - first);
+        for (std::size_t i = first; i < last; ++i) tracks.push_back(listing.tracks[i].track);
+        return tracks.empty() ? std::unordered_map<std::string, std::string>{}
+                              : m_core.corePreferencesForTracks(tracks);
+    };
+    const auto trackJson = [&](const FilesListing::Row &row,
+                               const std::unordered_map<std::string, std::string> &preferences) {
+        Json json = serializeTrack(row.track, -1, preferences);
+        if (listing.catalogueKnown) json["in_library"] = row.inLibrary;
+        if (row.track.fileSize > 0) json["file_size"] = row.track.fileSize;
+        return json;
+    };
+
+    if (!page.pageEntries) {
+        const int total = static_cast<int>(listing.tracks.size());
+        const auto [start, end] = computeCollectionSlice(total, page.offset, page.limit);
+        const auto first = static_cast<std::size_t>(start);
+        const auto last = static_cast<std::size_t>(end);
+        const auto preferences = preferencesFor(first, last);
+        Json directories = Json::array();
+        for (const auto &directory : listing.directories) directories.push_back(directoryJson(directory));
+        Json otherFiles = Json::array();
+        for (const auto &file : listing.otherFiles) otherFiles.push_back(otherJson(file));
+        Json tracks = Json::array();
+        for (std::size_t i = first; i < last; ++i) tracks.push_back(trackJson(listing.tracks[i], preferences));
+        Json json{
+            {"mode", request.mode},
+            {"directory", request.directory},
+            {"parent_directory", parent},
+            {"root_directories", nj::toJsonStringArray(listing.rootDirectories)},
+            {"directories", std::move(directories)},
+            {"total_count", total},
+            {"offset", start},
+            {"limit", page.limit},
+            {"has_more", end < total},
+            {"tracks", std::move(tracks)},
+            {"unsupported_files", std::move(otherFiles)},
+        };
+        if (listing.offline) json["offline"] = true;
+        return json;
+    }
+
+    // An entry page counts directories, sidecars and tracks against one cursor.
+    // The track-only contract returns complete auxiliary arrays on every call.
+    const std::size_t directoryCount = listing.directories.size();
+    const std::size_t trackStart = directoryCount + listing.otherFiles.size();
+    const std::size_t total = trackStart + listing.tracks.size();
+    const auto offset = static_cast<std::size_t>(page.offset);
+    if (total > static_cast<std::size_t>(kMaxCollectionLimit) || offset > total || page.limit <= 0 || page.limit > 500)
+        return makeError("Invalid Files page range", "invalid-request");
+    const std::size_t end = std::min(total, offset + static_cast<std::size_t>(page.limit));
+    const auto preferences = preferencesFor(
+        std::max(offset, trackStart) - trackStart, std::max(end, trackStart) - trackStart);
+
+    Json directories = Json::array();
+    Json otherFiles = Json::array();
+    Json tracks = Json::array();
+    std::size_t bytes = 0;
+    std::size_t cursor = offset;
+    for (; cursor < end; ++cursor) {
+        Json *target = nullptr;
+        Json row;
+        if (cursor < directoryCount) {
+            const auto &directory = listing.directories[cursor];
+            target = &directories;
+            row = directoryJson(directory);
+            if (directory.trackCount) row["track_count"] = *directory.trackCount;
+            if (!directory.representativePath.empty()) row["representative_path"] = directory.representativePath;
+        } else if (cursor < trackStart) {
+            target = &otherFiles;
+            row = otherJson(listing.otherFiles[cursor - directoryCount]);
+        } else {
+            target = &tracks;
+            row = trackJson(listing.tracks[cursor - trackStart], preferences);
+        }
+        bytes += muzaiten::native::dumpJsonSafe(row).size() + 1;
+        if (bytes > 512 * 1024) {
+            if (cursor == offset) return makeError("File metadata exceeds the page budget");
+            break;
+        }
+        target->push_back(std::move(row));
+    }
+    Json json{
+        {"mode", request.mode},
+        {"directory", request.directory},
+        {"parent_directory", parent},
+        {"page_entries", true},
+        {"listing_key", listing.key},
+        {"directories", std::move(directories)},
+        {"unsupported_files", std::move(otherFiles)},
+        {"tracks", std::move(tracks)},
+        {"total_count", static_cast<int>(total)},
+        {"offset", page.offset},
+        {"limit", page.limit},
+        {"has_more", cursor < total},
+    };
+    if (listing.offline) json["offline"] = true;
+    if (page.offset == 0) {
+        const auto &summary = listing.summary;
+        Json summaryJson{
+            {"track_count", static_cast<int>(listing.tracks.size())},
+            {"dir_count", static_cast<int>(listing.directories.size())},
+            {"other_count", static_cast<int>(listing.otherFiles.size())},
+            {"duration_ms", summary.durationMs},
+            {"size_bytes", summary.sizeBytes},
+        };
+        if (listing.catalogueKnown) summaryJson["in_library_count"] = summary.inLibraryCount;
+        if (!summary.representativePath.empty()) summaryJson["representative_path"] = summary.representativePath;
+        if (!summary.title.empty()) summaryJson["title"] = summary.title;
+        if (!summary.artist.empty()) summaryJson["artist"] = summary.artist;
+        if (summary.year > 0) summaryJson["year"] = summary.year;
+        if (!summary.codec.empty()) summaryJson["codec"] = summary.codec;
+        if (summary.sampleRateHz > 0) summaryJson["sample_rate_hz"] = summary.sampleRateHz;
+        if (summary.bitDepth > 0) summaryJson["bit_depth"] = summary.bitDepth;
+        if (summary.averageRating) summaryJson["average_rating"] = *summary.averageRating;
+        json["summary"] = std::move(summaryJson);
+    }
+    return json;
 }
 
 Json RuntimeIpcV2::handleFilesImportDirectory(const Json &args)

@@ -40,6 +40,10 @@ namespace muzaiten::domain { class CorePath; class CoreStore; }
 class ServiceRoutingTable;
 class AppCore;
 class LibraryReader;
+struct FilesListing;
+struct FilesListingRequest;
+using FilesListingPtr = std::shared_ptr<const FilesListing>;
+template <class Result> class StorageWorker;
 
 // Hosts the runtime IPC v2 command surface, resident headless subsystems
 // (LibraryReader, SearchWorker, ArtworkCache), and per-client extension
@@ -623,6 +627,17 @@ private:
 
     muzaiten::native::Json handleFilesRoots();
     muzaiten::native::Json handleFilesList(const muzaiten::native::Json &args);
+    struct FilesPage {
+        int offset = 0;
+        int limit = 0;
+        bool pageEntries = false;
+    };
+    // Completes on the runtime loop. error is set exactly when there is no listing.
+    using FilesListingDone = std::function<void(FilesListingPtr listing, std::string error)>;
+    void listSystemFiles(const FilesListingRequest &request, FilesListingDone done);
+    void listLibraryFiles(const FilesListingRequest &request, bool countChildren, FilesListingDone done);
+    muzaiten::native::Json filesPageReply(const FilesListingRequest &request, const FilesListing &listing,
+                                          const FilesPage &page) const;
     muzaiten::native::Json handleFilesImportDirectory(const muzaiten::native::Json &args);
 
     muzaiten::native::Json handleHistoryList(const muzaiten::native::Json &args);
@@ -733,6 +748,8 @@ private:
     void replyWithGenreCurationStatus(IpcServer::Reply reply);
     void replyWithCheckpointsList(const std::string &folderOverride, IpcServer::Reply reply);
     muzaiten::native::Json serializeTrack(const Track &track, int index = -1) const;
+    muzaiten::native::Json serializeTrack(const Track &track, int index,
+                                          const std::unordered_map<std::string, std::string> &preferences) const;
     bool parseTracksOrPathsArg(const muzaiten::native::Json &args, std::vector<Track> &out, std::string &errOut) const;
 
     AppCore &m_core;
@@ -796,6 +813,13 @@ private:
 
     // Headless LibraryReader (lazy).
     std::unique_ptr<LibraryReader> m_libraryReader;
+    // Listings by request, so later pages and revisits skip storage.
+    static constexpr std::size_t kMaxFilesListingBytes = 32 * 1024 * 1024;
+    muzaiten::native::LruCache<std::string, FilesListingPtr> m_filesListings{kMaxFilesListingBytes};
+    std::unique_ptr<StorageWorker<FilesListingPtr>> m_storageWorker;
+    // Builds listings from catalogue rows alone. It never touches storage, and
+    // shares no thread with jobs that do.
+    std::unique_ptr<StorageWorker<FilesListingPtr>> m_catalogueWorker;
     std::uint64_t m_libraryRevision = 1;
     std::uint64_t m_playlistsRevision = 1;
     std::uint64_t m_serviceRoutingEpoch = 1;

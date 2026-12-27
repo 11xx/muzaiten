@@ -669,6 +669,103 @@ LibraryReader::DirectoryRows selectedDirectory(const CorePath &path, ReadStores 
     return rows;
 }
 
+constexpr std::size_t kMaxDirectoryTreeFiles = 200'000;
+
+// Groups recorded file paths by the immediate child directory that holds them.
+class DirectoryChildren {
+public:
+    explicit DirectoryChildren(const std::string &directory)
+        : m_prefix(directory == "/" ? directory : directory + '/')
+    {
+    }
+
+    void add(std::string_view path)
+    {
+        if (!path.starts_with(m_prefix)) return;
+        const auto slash = path.find('/', m_prefix.size());
+        if (slash == std::string_view::npos) return;
+        // Overlapping source roots record one file twice.
+        if (!m_seen.insert(std::hash<std::string_view>{}(path)).second) return;
+        const std::string child(path.substr(0, slash));
+        auto [it, added] = m_byPath.try_emplace(child);
+        if (added) it->second.path = representablePath(child);
+        ++it->second.trackCount;
+        if (it->second.representativePath.empty()) it->second.representativePath = representablePath(path);
+    }
+
+    std::vector<LibraryReader::DirectoryChild> take()
+    {
+        std::vector<LibraryReader::DirectoryChild> children;
+        children.reserve(m_byPath.size());
+        for (auto &[native, child] : m_byPath) {
+            if (!child.path.empty()) children.push_back(std::move(child));
+        }
+        m_byPath.clear();
+        m_seen.clear();
+        return children;
+    }
+
+private:
+    std::string m_prefix;
+    std::map<std::string, LibraryReader::DirectoryChild> m_byPath;
+    std::unordered_set<std::size_t> m_seen;
+};
+
+LibraryReader::DirectoryCatalogue selectedRecordedDirectory(const CorePath &path, ReadStores &owned,
+    const std::string &directory, bool includeRows, const LibraryReader::ReadBudgets &budgets,
+    const std::function<bool()> &cancelled)
+{
+    LibraryReader::DirectoryCatalogue catalogue;
+    if (directory.empty()) return catalogue;
+    const auto scope = configuredLocalRoots(owned.library, directory);
+    const auto excluded = owned.library.effectiveExcludedDirectories();
+    if (cancelled()) return catalogue;
+    auto [core, snapshot] = owned.core.acquire(path, "local_directory");
+    if (includeRows) {
+        DirectoryBudget budget{budgets.directoryMemoryBytes, "local_directory",
+            "The local directory exceeds the explorer's memory limit"};
+        std::unordered_set<std::string> directories;
+        std::unordered_set<std::string> files;
+        auto &rows = catalogue.rows;
+        const LocalDirectoryVisitor visitor{
+            [&](std::string_view native) {
+                const std::string display = representablePath(native);
+                if (display.empty()) {
+                    rows.hasUnrepresentableNames = true;
+                    return;
+                }
+                if (!directories.insert(display).second) return;
+                budget.accept(static_cast<std::ptrdiff_t>(sizeof(std::string) + display.size()));
+                rows.directories.push_back(display);
+            },
+            [&](const LocalDirectoryFile &file) {
+                const std::string display = representablePath(file.path);
+                if (display.empty()) {
+                    rows.hasUnrepresentableNames = true;
+                    return;
+                }
+                if (!files.insert(display).second) return;
+                auto track = projectLocalFile(file, display).first;
+                applyLocalRating(core, track, std::string(file.recording), cancelled);
+                budget.accept(static_cast<std::ptrdiff_t>(sizeof(Track) + display.size() * 3)
+                    + static_cast<std::ptrdiff_t>(std::max<std::int64_t>(file.archiveSize, 0)));
+                rows.hasPendingFiles = rows.hasPendingFiles || file.pending;
+                rows.tracks.push_back(std::move(track));
+            },
+            /*recordedOnly=*/true};
+        requireRead(core.visitLocalDirectory(directory, scope, visitor, cancelled, &excluded));
+        std::sort(rows.directories.begin(), rows.directories.end(), [](const std::string &a, const std::string &b) {
+            const int order = muzaiten::native::compareCollate(a, b);
+            return order == 0 ? a < b : order < 0;
+        });
+    }
+    DirectoryChildren children(directory);
+    catalogue.childrenKnown = requireRead(core.visitLocalDirectoryTree(directory, scope, kMaxDirectoryTreeFiles,
+        [&](std::string_view file) { children.add(file); }, cancelled, &excluded));
+    if (catalogue.childrenKnown) catalogue.children = children.take();
+    return catalogue;
+}
+
 int parseFourDigitYearSv(std::string_view sv) noexcept
 {
     while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
@@ -2313,6 +2410,35 @@ void LibraryReader::localDirectory(muzaiten::native::AliveToken context, Async::
     m_impl->workers.submitCancellable(context, revision,
         [path = m_catalogue, budgets = m_impl->budgets, value, directory = std::move(directory)](ReadStores &owned, const auto &cancelled) {
             *value = selectedDirectory(*path, owned, directory, budgets->snapshot(), cancelled);
+        }, [value, done = std::move(done)](auto id, auto completedRevision, auto status, auto error) {
+            done(localResult(id, completedRevision, status, std::move(error), std::move(*value)));
+        });
+}
+
+void LibraryReader::recordedDirectory(muzaiten::native::AliveToken context, Async::Revision revision,
+    std::string directory, bool includeRows, std::function<void(Async::Result<DirectoryCatalogue>)> done)
+{
+    if (!m_catalogue) {
+        read(std::move(context), revision, [directory = std::move(directory), includeRows](Stores &stores) {
+            DirectoryCatalogue catalogue;
+            if (directory.empty()) return catalogue;
+            if (includeRows) {
+                catalogue.rows.directories = stores.library.localLibraryDirectories(directory);
+                catalogue.rows.tracks = stores.library.tracksForDirectory(directory);
+            }
+            DirectoryChildren children(directory);
+            catalogue.childrenKnown = stores.library.visitDirectoryTree(directory, kMaxDirectoryTreeFiles,
+                [&](const std::string &file) { children.add(file); });
+            if (catalogue.childrenKnown) catalogue.children = children.take();
+            return catalogue;
+        }, std::move(done));
+        return;
+    }
+    auto value = std::make_shared<DirectoryCatalogue>();
+    m_impl->workers.submitCancellable(std::move(context), revision,
+        [path = m_catalogue, budgets = m_impl->budgets, value, directory = std::move(directory), includeRows](
+            ReadStores &owned, const auto &cancelled) {
+            *value = selectedRecordedDirectory(*path, owned, directory, includeRows, budgets->snapshot(), cancelled);
         }, [value, done = std::move(done)](auto id, auto completedRevision, auto status, auto error) {
             done(localResult(id, completedRevision, status, std::move(error), std::move(*value)));
         });

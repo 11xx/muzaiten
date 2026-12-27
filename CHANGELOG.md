@@ -414,6 +414,10 @@
 
 ### Performance
 
+- Browse large or slow folders in Files without interrupting playback. Later
+  pages reuse the listing already read. When a drive or network share cannot
+  be read, Files shows the tracks the library has recorded there.
+
 - Release temporary browse data after publishing the shared catalogue.
   Trim idle database, search and artwork caches while keeping the catalogue
   available for the next browse.
