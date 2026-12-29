@@ -2488,8 +2488,8 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame,
             if (capture) {
                 direct_gov_forget_pending(r);
                 umber_record *draw_rec = rec != NULL ? rec : &r->direct_wsi_record;
-                if (draw_rec == &r->last_record) {
-                    umber_forget_record(r->vk_core, &r->last_record);
+                if (rec != NULL && draw_rec == rec) {
+                    umber_forget_record(r->vk_core, rec);
                 }
                 memset(draw_rec, 0, sizeof(*draw_rec));
                 int cap_fmt = umber_vulkan_capture_presented(r->vk_target);
@@ -2535,8 +2535,8 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame,
                         }
                     }
                 }
-                if (draw_rec == &r->last_record) {
-                    umber_forget_record(r->vk_core, &r->last_record);
+                if (rec != NULL && draw_rec == rec) {
+                    umber_forget_record(r->vk_core, rec);
                 }
                 memset(draw_rec, 0, sizeof(*draw_rec));
                 ok = umber_draw(r->vk_core, r->vk_target, frame, draw_rec) != 0;
@@ -2575,8 +2575,8 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame,
         } else {
             umber_record *draw_rec = rec != NULL ? rec : (want_gov ? &r->direct_gov_records[0] : NULL);
             if (draw_rec != NULL) {
-                if (draw_rec == &r->last_record) {
-                    umber_forget_record(r->vk_core, &r->last_record);
+                if (rec != NULL && draw_rec == rec) {
+                    umber_forget_record(r->vk_core, rec);
                 }
                 memset(draw_rec, 0, sizeof(*draw_rec));
             }
