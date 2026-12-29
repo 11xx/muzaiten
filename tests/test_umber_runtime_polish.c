@@ -681,14 +681,14 @@ static void test_ipc_disconnect_clears_pending(void) {
     CHECK(ipc != NULL);
     int peer = connect_subscribed_peer(ipc);
     CHECK(mzt_ipc_fetch_queue(ipc, 0, 64, false));
-    CHECK(mzt_ipc_queue_mutation_pending(ipc));
+    CHECK(mzt_ipc_queue_window_inflight(ipc, 0));
     char wire[4096];
     (void)peer_drain_raw(peer, ipc, wire, sizeof(wire));
     close(peer);
     (void)mzt_ipc_poll(ipc, 50);
     mzt_conn_state cs = mzt_ipc_get_state(ipc)->conn;
     CHECK(cs == MZT_CONN_DISCONNECTED || cs == MZT_CONN_ERROR);
-    CHECK(!mzt_ipc_queue_mutation_pending(ipc));
+    CHECK(!mzt_ipc_queue_window_inflight(ipc, 0));
     CHECK(mzt_ipc_drain(ipc, 10));
     mzt_ipc_destroy(ipc);
 }

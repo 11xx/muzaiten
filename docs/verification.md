@@ -129,37 +129,21 @@ production protocol transport and GStreamer. It checks disabled output,
 private stderr filtering, request and lease joins, sink render, a refused
 redirect, and headers followed by a held response body.
 
-### Fullscreen playback and artwork
+### Playback analysis and desktop controls
 
 Build the desktop and the audio fixtures with `make build BUILD_TESTING=ON`.
-The following checks use synthetic data and silent playback. The desktop
-test opens the launcher in Xvfb. It requires xauth, xdotool and FFmpeg.
-Add `--backend vulkan` when a Vulkan driver is available in the test session.
+The following checks use synthetic data and silent playback.
 
 ```sh
 tools/test-session build ctest --test-dir build --output-on-failure \
   -R '^(test_playback_analysis|test_gstreamer_playback|test_runtime_ipc_v2)$'
 bash tests/check_umber_access.sh
-tools/test-session build python3 -IBu tests/check_now_playing.py build
-tools/test-session build python3 -IBu tests/check_now_playing.py build --core
-tools/test-session build python3 -IBu tests/check_now_playing.py build --studio
 ```
 
-The desktop exercise opens Now Playing from the View menu and with F11.
-It checks empty and stopped queues, both layouts, an audio frame matched
-to the active occurrence and play instance, scrubbing, volume, canceled
-and committed moves, keyboard reordering, duplicate titles and restoration
-of Classic. The Core variant reads back the saved Like after navigation.
-The Studio variant requires Umber developer tools. It checks visual pin
-persistence, scene captures, rejected stale commands, material selection,
-frozen pixel comparison, history and style separation while playback
-stays paused. The extension service seek test also verifies that spectrum
-frames advance for a leased stream after a seek with both fetchers.
-For held-drag evidence, create a writable output directory and pass it to
-both `tools/test-session` in place of its first `build` argument and
-`--capture` after the script arguments. Capture requires ImageMagick.
-These checks omit physical audio output, live service accounts and
-compositor-specific presentation timing.
+The extension service seek test also verifies that spectrum frames advance
+for a leased stream after a seek with both fetchers. These checks omit
+physical audio output, live service accounts and compositor-specific
+presentation timing.
 
 ### Desktop startup
 

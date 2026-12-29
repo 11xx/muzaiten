@@ -199,27 +199,6 @@ typedef struct portable_transfer {
     SDL_Thread *thread;
 } portable_transfer;
 
-typedef struct now_preference {
-    char store[96], occurrence[128], instance[128], recording[128];
-    uint64_t connection, incarnation, serial;
-    double retry_read_ms;
-    bool ready, liked, writing, refresh;
-} now_preference;
-
-typedef struct visualizer_poll {
-    bool supported;
-    bool changed;
-    char pending[32];
-    char occurrence[128];
-    char instance[128];
-    char generation[96];
-    uint64_t incarnation;
-    uint64_t last_sequence;
-    double sent_ms;
-    double frame_ms;
-    double next_ms;
-} visualizer_poll;
-
 typedef struct mzt_pl_stage {
     uint64_t serial;
     bool auto_page;
@@ -387,8 +366,6 @@ struct mzt_ipc {
     char ext_disk_prefetch_conn[96];
     uint64_t ext_disk_prefetch_gen;
     int fd;
-    visualizer_poll visualizer;
-    now_preference now_preference;
     mzt_ipc_state st;
     char client_id[64];
     char actor_id[64];
@@ -1695,11 +1672,7 @@ static uint64_t parse_u64_key(const char *s) {
     return (uint64_t)v;
 }
 
-static void invalidate_visualizer(mzt_ipc *c);
-
 static void interrupt_pending_actions(mzt_ipc *c) {
-    invalidate_visualizer(c);
-    c->visualizer = (visualizer_poll){.changed = c->visualizer.changed};
     clear_playlists_list_stage(c);
     clear_playlist_tracks_stage(c);
     if (c->st.album_write_pending) {
@@ -1826,165 +1799,6 @@ static bool flush_tx(mzt_ipc *c) {
         c->tx_off = 0U;
     }
     return true;
-}
-
-static const char visualizer_prefix[] = "spectrum-";
-static const double visualizer_interval_ms = 1000.0 / 30.0;
-enum { VISUALIZER_EXPIRY_MS = 180 };
-
-static bool visualizer_playing(const mzt_ipc_state *s) {
-    return s->conn == MZT_CONN_CONNECTED && s->initial_status_done && s->is_playing &&
-           s->current_occurrence_id[0] && s->play_instance_id[0] && !strcmp(s->play_instance_state, "audible") &&
-           (!s->has_timebase || (s->tb_rate > 0 && !strcasecmp(s->tb_state, "playing"))) &&
-           strcmp(s->current_occurrence_id, s->stalled_occurrence_id);
-}
-
-static bool visualizer_matches(const mzt_ipc *c) {
-    const visualizer_poll *v = &c->visualizer;
-    const mzt_ipc_state *s = &c->st;
-    return visualizer_playing(s) && v->incarnation == s->incarnation &&
-           !strcmp(v->generation, s->store_generation) && !strcmp(v->occurrence, s->current_occurrence_id) &&
-           !strcmp(v->instance, s->play_instance_id);
-}
-
-static void clear_visualizer_frame(mzt_ipc *c) {
-    mzt_ipc_state *s = &c->st;
-    if (s->visualizer_available) {
-        s->visualizer_available = false;
-        memset(s->visualizer_bands, 0, sizeof s->visualizer_bands);
-        s->visualizer_level = 0;
-        s->visualizer_peak = 0;
-        s->visualizer_sequence = 0;
-        c->visualizer.changed = true;
-    }
-}
-
-static void invalidate_visualizer(mzt_ipc *c) {
-    clear_visualizer_frame(c);
-    /* Keep the outstanding request until its reply arrives, even across a quick close and reopen. */
-    c->visualizer.occurrence[0] = 0;
-    c->visualizer.last_sequence = 0;
-    c->visualizer.next_ms = fmin(c->visualizer.next_ms, c->visualizer.sent_ms + visualizer_interval_ms);
-}
-
-static void request_visualizer(mzt_ipc *c, double now_ms) {
-    visualizer_poll *v = &c->visualizer;
-    const mzt_ipc_state *s = &c->st;
-    char occurrence[6 * sizeof s->current_occurrence_id];
-    char instance[6 * sizeof s->play_instance_id];
-    char generation[6 * sizeof s->store_generation];
-    if (!mzt_json_quote(s->current_occurrence_id, occurrence, sizeof occurrence) ||
-        !mzt_json_quote(s->play_instance_id, instance, sizeof instance) ||
-        !mzt_json_quote(s->store_generation, generation, sizeof generation)) {
-        return;
-    }
-
-    /* A tagged request uses the idle transmit buffer and never enters the control queue or drain barrier. */
-    snprintf(v->pending, sizeof v->pending, "%s%llu", visualizer_prefix, (unsigned long long)c->next_request_id++);
-    int size = snprintf(c->tx_buf, c->tx_cap,
-                        "{\"request_id\":\"%s\",\"command\":\"playback-spectrum\",\"store_generation\":%s,"
-                        "\"incarnation\":%llu,\"not_after_ms\":%lld,"
-                        "\"args\":{\"occurrence_id\":%s,\"play_instance_id\":%s}}\n",
-                        v->pending, generation, (unsigned long long)s->incarnation,
-                        (long long)ipc_wall_ms() + VISUALIZER_EXPIRY_MS, occurrence, instance);
-    if (size <= 0 || (size_t)size >= c->tx_cap) {
-        v->pending[0] = 0;
-        return;
-    }
-    copy_str(v->occurrence, sizeof v->occurrence, s->current_occurrence_id);
-    copy_str(v->instance, sizeof v->instance, s->play_instance_id);
-    copy_str(v->generation, sizeof v->generation, s->store_generation);
-    v->incarnation = s->incarnation;
-    v->sent_ms = now_ms;
-    v->next_ms = now_ms + visualizer_interval_ms;
-    c->tx_len = (size_t)size;
-    flush_tx(c);
-}
-
-static bool visualizer_id_matches(const mzt_json *value, const char *expected) {
-    return mzt_json_len(value) == strlen(expected) && !strcmp(mzt_json_str(value, ""), expected);
-}
-
-static bool apply_visualizer_frame(mzt_ipc *c, const mzt_json *msg) {
-    visualizer_poll *v = &c->visualizer;
-    const mzt_json *bands = mzt_json_get(msg, "bands");
-    double sequence = mzt_json_num(mzt_json_get(msg, "sequence"), 0);
-    double level = mzt_json_num(mzt_json_get(msg, "level"), -1);
-    double peak = mzt_json_num(mzt_json_get(msg, "peak"), -1);
-    if (!visualizer_id_matches(mzt_json_get(msg, "occurrence_id"), v->occurrence) ||
-        !visualizer_id_matches(mzt_json_get(msg, "play_instance_id"), v->instance) ||
-        !(sequence > 0 && sequence < 0x1p53 && sequence == floor(sequence)) ||
-        !(level >= 0 && level <= 1 && peak >= 0 && peak <= 1) || mzt_json_len(bands) != MZT_VISUALIZER_BAND_COUNT) {
-        return false;
-    }
-
-    float values[MZT_VISUALIZER_BAND_COUNT];
-    for (size_t i = 0; i < MZT_VISUALIZER_BAND_COUNT; ++i) {
-        double value = mzt_json_num(mzt_json_at(bands, i), -1);
-        if (!(value >= 0 && value <= 1)) {
-            return false;
-        }
-        values[i] = (float)value;
-    }
-    if ((uint64_t)sequence != v->last_sequence) {
-        mzt_ipc_state *s = &c->st;
-        memcpy(s->visualizer_bands, values, sizeof values);
-        s->visualizer_level = (float)level;
-        s->visualizer_peak = (float)peak;
-        s->visualizer_available = true;
-        s->visualizer_sequence = (uint64_t)sequence;
-        v->last_sequence = s->visualizer_sequence;
-        v->frame_ms = v->sent_ms;
-        v->changed = true;
-    }
-    return true;
-}
-
-static void handle_visualizer_reply(mzt_ipc *c, const mzt_json *id, const mzt_json *msg) {
-    visualizer_poll *v = &c->visualizer;
-    if (!visualizer_id_matches(id, v->pending)) {
-        return;
-    }
-    v->pending[0] = 0;
-    if (!visualizer_matches(c) || ipc_now_ms() - v->sent_ms >= VISUALIZER_EXPIRY_MS) {
-        clear_visualizer_frame(c);
-        return;
-    }
-    if (!mzt_json_bool(mzt_json_get(msg, "ok"), false)) {
-        clear_visualizer_frame(c);
-        /* A missed measurement has no side effect. Give a busy runtime
-         * the same grace as an unavailable sample before asking again. */
-        bool expired = visualizer_id_matches(mzt_json_get(msg, "code"), "command-expired");
-        v->next_ms = v->sent_ms + (expired ? 100 : 1000);
-    } else if (!mzt_json_bool(mzt_json_get(msg, "available"), false) || !apply_visualizer_frame(c, msg)) {
-        clear_visualizer_frame(c);
-        v->next_ms = v->sent_ms + 100;
-    }
-}
-
-bool mzt_ipc_visualizer_tick(mzt_ipc *c, double now_ms, bool visible) {
-    if (!c) {
-        return false;
-    }
-    visualizer_poll *v = &c->visualizer;
-    if (!visible || !v->supported || !visualizer_playing(&c->st)) {
-        if (v->occurrence[0]) {
-            invalidate_visualizer(c);
-        }
-    } else {
-        if (v->occurrence[0] && !visualizer_matches(c)) {
-            invalidate_visualizer(c);
-        }
-        if (now_ms - v->frame_ms >= VISUALIZER_EXPIRY_MS) {
-            clear_visualizer_frame(c);
-        }
-        if (!v->pending[0] && now_ms >= v->next_ms && c->tx_len == 0) {
-            request_visualizer(c, now_ms);
-        }
-    }
-    bool changed = v->changed;
-    v->changed = false;
-    return changed;
 }
 
 static bool send_library_queue_page(mzt_ipc *c, int offset);
@@ -10199,7 +10013,7 @@ static void close_unused_track_route(mzt_ipc *c, const char *rid) {
     (void)send_json_line(c, command, REQ_ACK, 0, 0);
 }
 
-static bool handle_control_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line, size_t raw_len) {
+static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line, size_t raw_len) {
     if (msg == NULL || msg->type != MZT_JSON_OBJECT) return false;
     mzt_ipc_state *s = &c->st;
 
@@ -10269,7 +10083,6 @@ static bool handle_control_message(mzt_ipc *c, const mzt_json *msg, const char *
                     s->library_push_rev++;
                     files_cache_mark_stale(c);
                 }
-                if (json_array_has_str(ck, "annotations")) c->now_preference.refresh = true;
                 if (json_array_has_str(ck, "analysis")) s->analysis_push_rev++;
                 if (json_array_has_str(ck, "semantic_model")) s->semantic_model_rev++;
                 if (json_array_has_str(ck, "mpd_import")) s->mpd_import_rev++;
@@ -11202,8 +11015,6 @@ static bool handle_control_message(mzt_ipc *c, const mzt_json *msg, const char *
         s->scrobble_threshold_unsupported = capabilities && !json_array_has_str(capabilities, "scrobble-threshold");
         s->protocol_version = (int)mzt_json_i64(mzt_json_get(msg, "protocol_version"), 1);
         s->multiplexed_requests = mzt_json_bool(mzt_json_get(msg, "multiplexed_requests"), false);
-        c->visualizer.supported = s->multiplexed_requests && s->protocol_version == 2 &&
-                                  json_array_has_str(capabilities, "playback-spectrum");
         copy_str(s->access_tier, sizeof(s->access_tier), mzt_json_str(mzt_json_get(msg, "tier"), "admin"));
         const char *gen = mzt_json_str(mzt_json_get(msg, "generation"), "");
         if (gen[0] == '\0') gen = mzt_json_str(mzt_json_get(msg, "store_generation"), "");
@@ -12163,33 +11974,6 @@ static bool handle_control_message(mzt_ipc *c, const mzt_json *msg, const char *
     return true;
 }
 
-static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line, size_t raw_len) {
-    const mzt_json *id = mzt_json_get(msg, "request_id");
-    if (id && id->type == MZT_JSON_STRING &&
-        !strncmp(id->u.str.ptr, visualizer_prefix, sizeof visualizer_prefix - 1)) {
-        handle_visualizer_reply(c, id, msg);
-        return false;
-    }
-    const mzt_json *keys = mzt_json_get(msg, "changed_keys");
-    const bool seek = json_array_has_str(keys, "seek");
-    const bool anchor = json_array_has_str(keys, "timebase");
-    const int64_t before = c->st.tb_position_ms;
-    const int64_t before_at = c->st.tb_monotonic_at_ms;
-    const double rate = c->st.tb_rate;
-    const bool anchored = c->st.has_timebase;
-    bool changed = handle_control_message(c, msg, raw_line, raw_len);
-    /* Runtime seeks can be shorter than a frame. Preserve the waveform across
-     * pause and resume, whose rate changes also publish a timebase. */
-    bool repositioned = before != c->st.tb_position_ms || before_at != c->st.tb_monotonic_at_ms;
-    if (changed && (seek || (anchor && anchored && c->st.has_timebase && rate == c->st.tb_rate && repositioned))) {
-        ++c->st.seek_generation;
-    }
-    if (c->visualizer.occurrence[0] && (!visualizer_matches(c) || seek || anchor)) {
-        invalidate_visualizer(c);
-    }
-    return changed;
-}
-
 mzt_ipc *mzt_ipc_create(void) {
     mzt_ipc *c = (mzt_ipc *)calloc(1U, sizeof(*c));
     if (c == NULL) return NULL;
@@ -12336,7 +12120,6 @@ bool mzt_ipc_connect(mzt_ipc *c, const char *socket_path) {
         c->fd = -1;
     }
     c->shutting_down = false;
-    invalidate_visualizer(c);
     clear_detail_owners(c);
     c->st.is_playing = false;
     c->st.playback_state[0] = '\0';
@@ -12383,7 +12166,6 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
         c->fd = -1;
     }
     c->shutting_down = false;
-    invalidate_visualizer(c);
     clear_detail_owners(c);
     c->st.current_navigation = (mzt_track_navigation){0};
     c->st.ext_track_link_pending = false;
@@ -13421,56 +13203,6 @@ bool mzt_ipc_queue_window(mzt_ipc *c, int first_visible, int vis_count) {
     return mzt_ipc_fetch_queue(c, off, limit, false);
 }
 
-bool mzt_ipc_queue_mutation_pending(const mzt_ipc *c) {
-    if (!c || c->st.conn != MZT_CONN_CONNECTED) {
-        return false;
-    }
-    if (c->queue_refresh_needed || c->library_queue.query_prefix || mzt_queue_busy(&c->st)) {
-        return true;
-    }
-    for (size_t i = 0; i < c->pending_count; ++i) {
-        const pending_req *request = &c->pending[i];
-        const char *cmd = request->cmd_name;
-        switch (request->kind) {
-        case REQ_QUEUE:
-        case REQ_SYNC:
-        case REQ_UNDO_REDO:
-        case REQ_QUEUE_LOAD_MORE:
-        case REQ_QUEUE_SYNC:
-        case REQ_SEARCH_APPEND:
-        case REQ_SEARCH_PLAY:
-        case REQ_SEARCH_JUMP:
-        case REQ_EXT_CAT_ACTION:
-        case REQ_EXT_CAT_PLAY:
-        case REQ_EXT_RADIO_START:
-        case REQ_QUEUE_RADIO_CANCEL:
-        case REQ_PLAYBACK_RESUME_APPLY:
-            return true;
-        case REQ_WORKFLOW:
-            if (request->req_offset == MZT_WORKFLOW_OBS_PLAY || !strcmp(cmd, "queue-snapshot-merge")) {
-                return true;
-            }
-            break;
-        case REQ_RADIO_STATUS:
-            if (!strcmp(cmd, "radio-toggle")) {
-                return true;
-            }
-            break;
-        case REQ_ACTION:
-            if (!strncmp(cmd, "queue-", 6) || !strncmp(cmd, "start-", 6) ||
-                !strcmp(cmd, "next") || !strcmp(cmd, "prev") || !strcmp(cmd, "play-file") ||
-                !strcmp(cmd, "playlist-play") || !strcmp(cmd, "playlist-enqueue") ||
-                !strcmp(cmd, "stop-radio") || !strcmp(cmd, "radio-refresh")) {
-                return true;
-            }
-            break;
-        default:
-            break;
-        }
-    }
-    return false;
-}
-
 bool mzt_ipc_queue_window_inflight(const mzt_ipc *c, int row) {
     if (c == NULL || row < 0) return false;
     for (size_t i = 0U; i < c->pending_count; ++i) {
@@ -13725,114 +13457,6 @@ bool mzt_ipc_workflow_request(mzt_ipc *c, mzt_workflow slot, const char *command
     return reply->pending;
 }
 
-/* The transient playback snapshot may omit local annotations. Only a matched
- * Core read can turn this presentation into an editor for the recording. */
-static bool now_preference_matches(const mzt_ipc *c) {
-    const mzt_ipc_state *s = &c->st;
-    const now_preference *p = &c->now_preference;
-    return s->portable_annotations && s->conn == MZT_CONN_CONNECTED && mzt_ipc_has_active_track(s) &&
-           p->connection == s->connection_generation && p->incarnation == s->incarnation &&
-           *s->current_occurrence_id && !strcmp(p->occurrence, s->current_occurrence_id) &&
-           *s->current_recording_id && !strcmp(p->recording, s->current_recording_id) &&
-           !strcmp(p->instance, s->play_instance_id) && !strcmp(p->store, s->store_generation);
-}
-
-static bool inspect_like(mzt_ipc *c) {
-    mzt_ipc_state *s = &c->st;
-    now_preference *p = &c->now_preference;
-    *p = (now_preference){.connection = s->connection_generation, .incarnation = s->incarnation};
-    copy_str(p->recording, sizeof p->recording, s->current_recording_id);
-    copy_str(p->instance, sizeof p->instance, s->play_instance_id);
-    copy_str(p->occurrence, sizeof p->occurrence, s->current_occurrence_id);
-    copy_str(p->store, sizeof p->store, s->store_generation);
-    char id[772], args[832];
-    if (!mzt_json_quote(p->recording, id, sizeof id)) return false;
-    snprintf(args, sizeof args, "{\"recording\":%s}", id);
-    if (!mzt_ipc_workflow_request(c, MZT_WORKFLOW_NOW_PREFERENCE, "personal-annotation-inspect", args)) {
-        /* A failed local allocation can leave the connection intact. Only
-         * retry the read while this same recording remains visible. */
-        p->retry_read_ms = ipc_now_ms() + 500.;
-        return false;
-    }
-    p->serial = s->workflows[MZT_WORKFLOW_NOW_PREFERENCE].serial;
-    return true;
-}
-
-static bool read_like(mzt_ipc *c, const mzt_json *data) {
-    mzt_ipc_state *s = &c->st;
-    const mzt_json *pref = mzt_json_get(data, "preference");
-    const mzt_json *heads = mzt_json_get(pref, "heads");
-    const mzt_json *values = mzt_json_get(pref, "values");
-    if (!mzt_json_bool(mzt_json_get(data, "ok"), false) ||
-        strcmp(mzt_json_str(mzt_json_get(data, "recording"), ""), s->current_recording_id) ||
-        mzt_json_bool(mzt_json_get(pref, "conflict"), true) || !heads || heads->type != MZT_JSON_ARRAY ||
-        !values || values->type != MZT_JSON_ARRAY || mzt_json_len(values) != mzt_json_len(heads)) return false;
-    const char *choice = "";
-    for (size_t i = 0; i < mzt_json_len(values); ++i) {
-        const mzt_json *v = mzt_json_at(values, i);
-        const char *state = mzt_json_str(mzt_json_get(v, "state"), "");
-        const char *next = "";
-        if (!strcmp(state, "set")) {
-            next = mzt_json_str(mzt_json_get(v, "value"), "");
-            if (strcmp(next, "like") && strcmp(next, "dislike")) return false;
-        } else if (strcmp(state, "cleared") && strcmp(state, "erased")) {
-            return false;
-        }
-        if (i && strcmp(next, choice)) return false;
-        choice = next;
-    }
-    if (!mzt_json_len(values) && *s->current_ext_id) choice = s->current_preference;
-    if (strcmp(choice, s->current_preference)) {
-        copy_str(s->current_preference, sizeof s->current_preference, choice);
-        s->state_version++;
-    }
-    c->now_preference.liked = !strcmp(choice, "like");
-    return true;
-}
-
-bool mzt_ipc_now_preference(mzt_ipc *c, bool visible, bool *liked) {
-    if (!c) return false;
-    now_preference *p = &c->now_preference;
-    const mzt_ipc_state *s = &c->st;
-    if (!visible || !s->portable_annotations || s->conn != MZT_CONN_CONNECTED ||
-        !mzt_ipc_has_active_track(s) || !*s->current_occurrence_id ||
-        strncmp(s->current_recording_id, "recording_", 10)) {
-        *p = (now_preference){0};
-        return false;
-    }
-    const mzt_workflow_reply *r = &s->workflows[MZT_WORKFLOW_NOW_PREFERENCE];
-    bool retry = p->retry_read_ms > 0 && ipc_now_ms() >= p->retry_read_ms;
-    if (!now_preference_matches(c) || ((p->refresh || retry) && !r->pending)) {
-        (void)inspect_like(c);
-        return false;
-    }
-    if (p->serial && p->serial == r->serial && !r->pending) {
-        p->serial = 0;
-        if (p->writing) {
-            /* A failed or uncertain edit is read back, never automatically repeated. */
-            (void)inspect_like(c);
-            return false;
-        }
-        p->ready = read_like(c, r->data);
-    }
-    if (p->ready && liked) *liked = p->liked;
-    return p->ready;
-}
-
-bool mzt_ipc_now_set_like(mzt_ipc *c, bool like) {
-    if (!c || !now_preference_matches(c)) return false;
-    now_preference *p = &c->now_preference;
-    if (!p->ready || p->serial || p->refresh || p->liked == like) return false;
-    char id[772], args[912];
-    if (!mzt_json_quote(p->occurrence, id, sizeof id)) return false;
-    snprintf(args, sizeof args, "{\"occurrence\":%s,\"revision\":%llu,\"preference\":\"%s\"}",
-             id, (unsigned long long)c->st.queue_revision, like ? "like" : "clear");
-    if (!mzt_ipc_workflow_request(c, MZT_WORKFLOW_NOW_PREFERENCE, "prefer", args)) return false;
-    p->writing = true;
-    p->serial = c->st.workflows[MZT_WORKFLOW_NOW_PREFERENCE].serial;
-    return true;
-}
-
 static void edit_string(mzt_jbuf *buf, const char *key, const char *value) {
     if (!value) return;
     jbuf_append_raw(buf, ",");
@@ -14072,14 +13696,12 @@ bool mzt_ipc_seek_ms(mzt_ipc *c, int64_t ms) {
         double sec = (double)ms / 1000.0;
         if (sec > c->st.duration_sec) sec = c->st.duration_sec;
         c->st.elapsed_sec = sec;
-        c->st.seek_generation++;
         c->st.effect_watermark++;
         c->st.state_version++;
         return true;
     }
     char args[64];
     snprintf(args, sizeof(args), "{\"ms\":%lld}", (long long)ms);
-    invalidate_visualizer(c);
     return send_simple_action(c, "seek", args, REQ_ACTION);
 }
 

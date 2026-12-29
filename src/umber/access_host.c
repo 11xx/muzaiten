@@ -65,20 +65,6 @@ static void sync_watch(mzt_access_host *host) { (void)host; }
 static const char *dispatch(void *data, const ush_access_request *request) {
     mzt_access_host *host = data;
     if (!host->tree || host->accepted) return "unavailable";
-    if (host->showing_now) {
-        if (request->revision != host->tree->revision) {
-            return "unavailable";
-        }
-        /* Translate the shared transport revision into the player's sequence. */
-        ush_access_request local = *request;
-        ush_access_tree source = *host->tree;
-        local.revision = host->source_revision;
-        source.revision = host->source_revision;
-        bool redraw = false;
-        const char *error = mzt_now_access_action(host->now, &source, &local, &redraw);
-        host->accepted = redraw;
-        return error;
-    }
     const char *error = mzt_access_action(host->ui, host->ipc, host->window, host->tree, request);
     if (!error) host->accepted = true;
     return error;
@@ -105,93 +91,38 @@ void mzt_access_host_close(mzt_access_host *host) {
     if (host->protocol) ush_protocol_close(host->protocol);
     if (host->atspi) ush_atspi_close(host->atspi);
     if (host->model) mzt_access_destroy(host->model);
-    mzt_now_access_destroy(host->now);
     *host = (mzt_access_host){.epoll_fd = -1, .stop_fd = -1, .watched_fd = -1};
 }
 
 void mzt_access_host_withdraw(mzt_access_host *host) {
     if (host->tree && host->atspi) (void)ush_atspi_publish(host->atspi, NULL);
-    if (host->showing_now) {
-        mzt_now_access_withdraw(host->now);
-    }
     host->tree = NULL;
-    host->showing_now = false;
-    host->native_current = false;
     host->accepted = false;
-}
-
-static bool listening(mzt_access_host *host) {
-    if (host->atspi && ush_atspi_active(host->atspi)) return true;
-    host->native_current = false;
-    if (host->protocol) return true;
-    if (host->tree) mzt_access_host_withdraw(host);
-    return false;
-}
-
-/* The transports share one revision sequence. A request for one window must
- * never match another window that happens to have the same local revision. */
-static void publish(mzt_access_host *host, const ush_access_tree *source, bool now, SDL_Window *window,
-                    int offset_x, int offset_y) {
-    if (!source) {
-        mzt_access_host_withdraw(host);
-        return;
-    }
-    if (host->showing_now && !now) {
-        mzt_now_access_withdraw(host->now);
-    }
-    bool changed = !host->tree || now != host->showing_now || source->revision != host->source_revision;
-    uint64_t revision = host->published.revision + (changed ? 1U : 0U);
-    host->published = *source;
-    host->published.revision = revision;
-    host->tree = &host->published;
-    host->source_revision = source->revision;
-    host->showing_now = now;
-    host->accepted = false;
-    if (host->atspi && ush_atspi_active(host->atspi)) {
-        sync_watch(host);
-        int x = 0, y = 0;
-        if (window) (void)SDL_GetWindowPosition(window, &x, &y);
-        ush_atspi_set_origin(host->atspi, x + offset_x, y + offset_y);
-        if (!now || changed || !host->native_current)
-            host->native_current = ush_atspi_publish(host->atspi, host->tree);
-    }
 }
 
 void mzt_access_host_publish(mzt_access_host *host, const mzt_ipc_state *state,
                              int width, int height, int offset_x, int offset_y, bool at_rest) {
-    if (!listening(host)) return;
-    if (!host->model) host->model = mzt_access_create();
-    const ush_access_tree *tree = mzt_access_build(host->model, host->ui, state, width, height, at_rest);
-    publish(host, tree, false, host->window, offset_x, offset_y);
-}
-
-void mzt_access_host_publish_now(mzt_access_host *host, SDL_Window *window, const gw_layout *layout,
-                                 const gw_input *input, const gw_frame *frame, mzt_now_send_key send, void *context) {
-    if (!listening(host)) return;
-    if (!host->now) host->now = mzt_now_access_create();
-    const ush_access_tree *tree = mzt_now_access_build(host->now, layout, input, frame, send, context);
-    publish(host, tree, true, window, 0, 0);
-}
-
-void mzt_access_host_publish_picker(mzt_access_host *host, SDL_Window *window, mzt_now_picker *picker) {
-    if (!listening(host)) {
+    bool native = host->atspi && ush_atspi_active(host->atspi);
+    if (!native && !host->protocol) {
+        if (host->tree) mzt_access_host_withdraw(host);
         return;
     }
-    if (!host->now) {
-        host->now = mzt_now_access_create();
+    if (!host->model) host->model = mzt_access_create();
+    host->tree = host->model ? mzt_access_build(host->model, host->ui, state, width, height, at_rest) : NULL;
+    host->accepted = false;
+    if (native) {
+        sync_watch(host);
+        int x = 0, y = 0;
+        if (host->window) (void)SDL_GetWindowPosition(host->window, &x, &y);
+        ush_atspi_set_origin(host->atspi, x + offset_x, y + offset_y);
+        (void)ush_atspi_publish(host->atspi, host->tree);
     }
-    publish(host, mzt_now_access_build_picker(host->now, picker), true, window, 0, 0);
 }
 
 bool mzt_access_host_pump(mzt_access_host *host) {
-    /* A dispatch invalidates both views until the next completed frame. */
+    /* A dispatch invalidates the tree until the next completed frame. */
     if (host->accepted) return true;
-    if (host->showing_now && mzt_now_access_picker_stale(host->now)) {
-        mzt_access_host_withdraw(host);
-        return true;
-    }
     bool again = host->atspi && ush_atspi_pump(host->atspi);
-    if (again) host->native_current = false;
     if (host->atspi) sync_watch(host);
     if (host->accepted) return true;
     if (host->protocol && ush_protocol_pump(host->protocol, host->tree)) return true;

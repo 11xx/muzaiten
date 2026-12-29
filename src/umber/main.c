@@ -3,7 +3,6 @@
 #include "ipc.h"
 #include "layout_config.h"
 #include "mzt_paths.h"
-#include "now_playing.h"
 #include "p6/p6_utf8.h"
 #include "renderer.h"
 #include "studio_bridge.h"
@@ -1900,9 +1899,6 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
 
     mzt_access_host access_host;
     bool access_ok = mzt_access_host_open(&access_host, ui, ipc, win, opts.protocol_path);
-    mzt_now_player now_player = {.host = &access_host, .renderer = rnd, .bridge = studio, .paths = &paths,
-                                .follow_system = true, .verbose = opts.verbose,
-                                 .cpu = opts.backend == MZT_BACKEND_CPU, .auto_backend = opts.backend == MZT_BACKEND_AUTO};
     if (!access_ok) {
         running = false;
         stop_runtime_on_quit = mzt_ipc_owns_runtime(ipc);
@@ -1934,10 +1930,8 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
                 pending_trace = false;
             }
             if (pending_access_publish) {
-                if (!now_player.owns_access) {
-                    mzt_access_host_publish(&access_host, mzt_ipc_get_state(ipc), pending_app_w, pending_app_h,
-                                            pending_off_x, pending_off_y, pending_at_rest);
-                }
+                mzt_access_host_publish(&access_host, mzt_ipc_get_state(ipc), pending_app_w, pending_app_h,
+                                        pending_off_x, pending_off_y, pending_at_rest);
                 pending_access_publish = false;
             }
             mzt_ui_post_draw_scrub(ui);
@@ -1971,7 +1965,6 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
                 continue;
             }
 
-            if (mzt_now_player_event(&now_player, &ev)) continue;
             if (persist_session && window_state_event(&ev, main_win_id)) {
                 capture_window_state(win, &window_state);
             }
@@ -2220,12 +2213,11 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
                                           ui->link_notice ? ui->link_notice : "ready");
                 dirty = true;
             }
-            const bool unseen = !window_visible && !now_player.visible && !now_player.restore;
-            if (unseen && link == MZT_LINK_FAILED) {
+            if (!window_visible && link == MZT_LINK_FAILED) {
                 window_visible = show_main_window(rnd, win);
                 dirty = true;
             }
-            if (unseen && !window_visible && (link == MZT_LINK_STOPPED || link == MZT_LINK_FAILED)) {
+            if (!window_visible && (link == MZT_LINK_STOPPED || link == MZT_LINK_FAILED)) {
                 stop_runtime_on_quit = false;
                 break;
             }
@@ -2339,12 +2331,6 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
         }
         if (!running) break;
 
-        if (mzt_now_player_update(&now_player, mzt_now_ms(), ready || !interactive)) dirty = true;
-        if (now_player.restore) {
-            now_player.restore = false;
-            if (show_main_window(rnd, win)) window_visible = true;
-            dirty = true;
-        }
         if (mzt_native_picker_apply(ui, ipc, win)) dirty = true;
         if (persist_session) mzt_ui_update_session(ui, &window_state, mzt_now_ms(), false);
 
@@ -2358,13 +2344,13 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
         }
         if (drawable && !prev_drawable) dirty = true;
         prev_drawable = drawable;
-        if ((!drawable || !window_visible) && !now_player.owns_access) {
+        if (!drawable || !window_visible) {
             mzt_access_host_withdraw(&access_host);
             (void)mzt_access_host_pump(&access_host);
         }
 
         bool popout_retry = mzt_studio_bridge_retry_popout(studio);
-        if (!window_visible && !now_player.visible && !popout_retry && !mzt_studio_bridge_popout_open(studio)) {
+        if (!window_visible && !popout_retry && !mzt_studio_bridge_popout_open(studio)) {
             struct pollfd pfds[2];
             nfds_t nfds = 0U;
             int ifd = mzt_ipc_fd(ipc);
@@ -2392,9 +2378,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
         if (!drawable) {
             /* Window is occluded or minimized: pause all background ticks and WSI draws
              * so zero FIFO barriers queue while away. Wake immediately on SDL window events. */
-            if (now_player.owns_access) dirty = false;
-            int wait = mzt_now_player_wait(&now_player, popout_retry ? 4 : 50);
-            wait = mzt_access_host_wait_ms(&access_host, wait);
+            int wait = mzt_access_host_wait_ms(&access_host, popout_retry ? 4 : 50);
             if (wait > 0) have_waited_event = ush_event_wait_coalesced(&waited_event, wait);
             continue;
         }
@@ -2409,7 +2393,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
             last_stop_seconds = stop_seconds;
             dirty = true;
         }
-        if (!now_player.visible && (ready || !interactive)) mzt_ui_sync_live_ipc(ui, ipc, now);
+        if (ready || !interactive) mzt_ui_sync_live_ipc(ui, ipc, now);
         if (mzt_ui_tick(ui, now)) {
             dirty = true;
         }
@@ -2553,7 +2537,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
                 draw_busy = mzt_renderer_last_was_busy(rnd);
                 mzt_desktop_frame(mzt_ui_get_view(ui), submitted && !draw_busy && meaningful);
                 last_uf = uf;
-                bool want_access_pub = !now_player.owns_access && submitted && !draw_busy;
+                bool want_access_pub = submitted && !draw_busy;
                 int pub_w = (int)lroundf(app_w);
                 int pub_h = (int)lroundf(app_h);
                 int pub_ox = slay.is_framed ? (int)lroundf(slay.canvas_rect.x) : 0;
@@ -2566,13 +2550,13 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
                     }
                     if (want_access_pub) {
                         mzt_access_host_publish(&access_host, st, pub_w, pub_h, pub_ox, pub_oy, pub_rest);
-                    } else if (!now_player.owns_access) {
+                    } else {
                         mzt_access_host_withdraw(&access_host);
                     }
                     mzt_ui_post_draw_scrub(ui);
                     mzt_studio_bridge_draw_popout(studio);
                 } else {
-                    if (!want_access_pub && !now_player.owns_access) {
+                    if (!want_access_pub) {
                         mzt_access_host_withdraw(&access_host);
                     }
                     pending_trace = trace_now;
@@ -2593,7 +2577,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
                         mzt_renderer_start_async_vulkan(rnd);
                     }
                 }
-            } else if (!now_player.owns_access) {
+            } else {
                 mzt_access_host_withdraw(&access_host);
             }
             double frame_end_ms = mzt_now_ms();
@@ -2621,7 +2605,6 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
                 double remain_ms = budget_ms - (frame_end_ms - frame_start_ms);
                 if (remain_ms >= 1.0) {
                     int wait_ms = (int)floor(fmin(remain_ms, (double)INT_MAX));
-                    wait_ms = mzt_now_player_wait(&now_player, wait_ms);
                     if (wait_ms > 0) have_waited_event = ush_event_wait_coalesced(&waited_event, wait_ms);
                 } else if (remain_ms > 0.15) {
                     SDL_DelayNS((Uint64)(remain_ms * 1000000.0));
@@ -2672,12 +2655,10 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
             idle_wait_ms = mzt_prefetch_wait_ms(ui, idle_wait_ms);
             idle_wait_ms = mzt_studio_bridge_wait_ms(studio, (uint64_t)now, idle_wait_ms);
             idle_wait_ms = mzt_access_host_wait_ms(&access_host, idle_wait_ms);
-            idle_wait_ms = mzt_now_player_wait(&now_player, idle_wait_ms);
             if (idle_wait_ms > 0) have_waited_event = ush_event_wait_coalesced(&waited_event, idle_wait_ms);
         }
     }
 
-    mzt_now_player_close(&now_player);
     mzt_access_host_close(&access_host);
     /* Retire wake callback synchronously before leaving wake_ctx scope or destroying host. */
     mzt_renderer_set_wake_callback(rnd, NULL, NULL);
@@ -2724,7 +2705,6 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
     mzt_studio_bridge_destroy(studio);
     mzt_ui_destroy(ui);
     mzt_renderer_destroy(rnd);
-    mzt_now_player_shutdown(&now_player);
     mzt_desktop_finish(access_ok && (!opts.startup_probe || probe.complete) ? 0 : 1);
     if (opts.startup_probe) {
         if (!access_ok || !probe.complete) return 1;

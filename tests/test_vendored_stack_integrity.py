@@ -9,7 +9,6 @@ import unittest
 ROOT = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent
 
 COMPONENTS = (
-    ("ushpar", r"git\.[0-9a-f]{12}"),
     ("gishur", r"\d+\.\d+\.\d+"),
     ("umber", r"\d+\.\d+\.\d+\.\d+"),
     ("umber-shell", r"\d+\.\d+\.\d+"),
@@ -47,10 +46,6 @@ class VendoredStackIntegrityTest(unittest.TestCase):
                     source_lines[0],
                 )
                 self.assertIsNotNone(source, f"Malformed SOURCE in {comp_dir}: {source_lines[0]}")
-                if name == "ushpar":
-                    ref, commit = source.groups()
-                    self.assertEqual(ref, commit)
-                    self.assertEqual(version, f"git.{commit[:12]}")
 
                 recorded = {}
                 for lineno, line in enumerate(sums_path.read_text(encoding="utf-8").splitlines(), 1):

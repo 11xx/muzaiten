@@ -194,10 +194,6 @@ bool mzt_renderer_save_png(const mzt_renderer *r, const char *path, char *why, s
 /* Writes the most recently captured straight-RGBA frame to a mathematically lossless JXL file via libjxl. */
 bool mzt_renderer_save_jxl(const mzt_renderer *r, const char *path, char *why, size_t why_size);
 
-/* Encodes a borrowed, tightly packed straight-RGBA8 surface losslessly. */
-bool mzt_renderer_save_rgba_jxl(const uint8_t *rgba, int save_w, int save_h, const char *path,
-                                char *why, size_t why_size);
-
 /* Dispatches image capture by case-insensitive extension (.jxl -> lossless JXL, .png -> PNG). */
 bool mzt_renderer_save_image(const mzt_renderer *r, const char *path, char *why, size_t why_size);
 

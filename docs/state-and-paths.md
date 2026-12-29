@@ -333,26 +333,3 @@ warnings and allow degraded operation; an unavailable artwork cache is bypassed.
 muzaiten gui --verbose
 MUZAITEN_VERBOSE=1 muzaiten gui
 ```
-
-## Now Playing designs
-
-The [fullscreen player](umber.md#fullscreen-now-playing) keeps its files
-under `now-playing/` in the configuration directory.
-
-| Relative path | Contents |
-| --- | --- |
-| `selected` | Last selected built-in or imported design ID |
-| `<id>.ush` | Editable working source, including comments |
-| `packages/<id>.ushpack` | Installed source package used for the original values |
-| `exports/<id>.ushpack` | Exported variant with a distinct ID |
-
-The built-in documents live in the desktop executable. When there is no
-working source for Glasswave or Sleeve, a valid `<id>.material` supplies
-its initial settings. The player preserves the legacy file. A changed
-or unreadable working copy is protected against accidental replacement.
-
-Fullscreen notes live beside Classic's pin file. The default names are
-`pins-<style>.json` and `pins-<style>-<design-id>.json`. A note's
-`shot_umbf` field identifies the capture. Its siblings can include
-`.jxl`, `.ush`, `.replay.json` and `.replay` files. These may contain
-personal artwork, visible track details and playback information.

@@ -8,7 +8,6 @@ foreach(target IN LISTS project_targets)
     if(kind STREQUAL "STATIC_LIBRARY")
         # Pure-C Umber frontend archives are linked only by muzaiten-umber.
         if(target STREQUAL "muzaiten_p6"
-           OR target STREQUAL "muzaiten_ushpar"
            OR target MATCHES "^muzaiten_vendored_")
             continue()
         endif()

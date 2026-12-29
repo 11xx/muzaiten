@@ -86,7 +86,6 @@ static const mzt_kb_action_def NAV_ACTIONS[] = {
     {"open_search",     "Search (again refreshes)", "Views"},
     {"open_files",      "Files (toggles the last library folder and the last other folder)", "Views"},
     {"open_history",    "Listening history", "Views"},
-    {"open_now_playing","Now Playing", "Views"},
     {"open_extensions", "Active extension catalogue", "Extensions"},
     {"locate_playing",  "Find playing track at source", "Find elsewhere"},
     {"locate_selected", "Find highlighted track at source", "Find elsewhere"},
@@ -418,7 +417,6 @@ static int preset_keys_for_action(mzt_kb_scope scope, const char *profile,
         else if (strcmp(action_id, "open_search") == 0)    n = add_key(out, n, max_out, make_seq1(SDLK_4, SDL_KMOD_NONE));
         else if (strcmp(action_id, "open_files") == 0)     n = add_key(out, n, max_out, make_seq1(SDLK_5, SDL_KMOD_NONE));
         else if (strcmp(action_id, "open_history") == 0) n = add_key(out, n, max_out, make_seq1(SDLK_6, SDL_KMOD_NONE));
-        else if (strcmp(action_id, "open_now_playing") == 0) n = add_key(out, n, max_out, make_seq1(SDLK_F11, SDL_KMOD_NONE));
         else if (strcmp(action_id, "open_extensions") == 0) n = add_key(out, n, max_out, make_seq1(SDLK_7, SDL_KMOD_NONE));
         else if (strcmp(action_id, "locate_playing") == 0) n = add_key(out, n, max_out, make_seq1(SDLK_O, SDL_KMOD_NONE));
         else if (strcmp(action_id, "locate_selected") == 0) n = add_key(out, n, max_out, make_seq1(SDLK_O, SDL_KMOD_CTRL));

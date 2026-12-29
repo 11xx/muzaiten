@@ -1350,62 +1350,6 @@ target_link_libraries(muzaiten_p6 PUBLIC
     PkgConfig::SDL3
 )
 
-# The design library can load editable packages in every desktop build.
-# Built-in plans, their source text and validated GPU modules ship together.
-set(ushpar third_party/ushpar)
-add_library(muzaiten_ushpar STATIC
-    ${ushpar}/src/compiler.c
-    ${ushpar}/src/edit.c
-    ${ushpar}/src/evaluation.c
-    ${ushpar}/src/emit.c
-    ${ushpar}/src/expr.c
-    ${ushpar}/src/expr_compile.c
-    ${ushpar}/src/gesture.c
-    ${ushpar}/src/package.c
-    ${ushpar}/src/palette.c
-    ${ushpar}/src/program.c
-    ${ushpar}/src/quality.c
-    ${ushpar}/src/surface.c
-    ${ushpar}/src/thaw.c
-    ${ushpar}/player/src/art.c
-    ${ushpar}/player/src/builtins.c
-    ${ushpar}/player/src/carousel.c
-    ${ushpar}/player/src/edition_cpu.c
-    ${ushpar}/player/src/gpu.c
-    ${ushpar}/player/src/gw_program.c
-    ${ushpar}/player/src/input.c
-    ${ushpar}/player/src/labels.c
-    ${ushpar}/player/src/layout.c
-    ${ushpar}/player/src/loupe.c
-    ${ushpar}/player/src/platter.c
-    ${ushpar}/player/src/profile.c
-    ${ushpar}/player/src/schema.c
-    ${ushpar}/player/src/software.c
-    ${ushpar}/player/src/view.c
-    ${ushpar}/player/src/viscous.c
-    ${ushpar}/generated/aurora.c
-    ${ushpar}/generated/glasswave.c
-    ${ushpar}/generated/groove.c
-    ${ushpar}/generated/sleeve.c
-    ${ushpar}/generated/sources.c
-)
-if(MUZAITEN_UMBER_DEV_TOOLS)
-    find_package(ZLIB REQUIRED)
-    target_sources(muzaiten_ushpar PRIVATE ${ushpar}/player/src/replay.c)
-    target_link_libraries(muzaiten_ushpar PRIVATE ZLIB::ZLIB)
-endif()
-set_target_properties(muzaiten_ushpar PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF
-    C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
-target_include_directories(muzaiten_ushpar
-    PUBLIC ${ushpar}/include ${ushpar}/player/src
-    PRIVATE ${ushpar}/player/vendor ${ushpar}/generated)
-target_compile_definitions(muzaiten_ushpar PRIVATE _XOPEN_SOURCE=700)
-target_compile_options(muzaiten_ushpar PRIVATE
-    $<$<C_COMPILER_ID:GNU,Clang>:-ffp-contract=off -Wall -Wextra -Wpedantic -Werror>
-    $<$<AND:$<BOOL:${MUZAITEN_SANITIZERS}>,$<C_COMPILER_ID:GNU>>:-Wno-maybe-uninitialized>)
-target_link_libraries(muzaiten_ushpar PUBLIC PkgConfig::SDL3 PRIVATE
-    muzaiten::umber_shell_host muzaiten::umber m)
-
 add_executable(muzaiten-umber
     src/umber/sha1.c
     src/umber/sha256.c
@@ -1435,12 +1379,6 @@ add_executable(muzaiten-umber
     src/umber/ui_input.c
     src/umber/ui_access.c
     src/umber/ui_access_actions.c
-    src/umber/now_art.c
-    src/umber/now_access.c
-    src/umber/now_canvas.c
-    src/umber/now_library.c
-    src/umber/now_picker.c
-    src/umber/now_playing.c
     src/umber/access_host.c
     src/umber/main.c
 )
@@ -1449,8 +1387,7 @@ if(BUILD_TESTING)
     target_compile_definitions(muzaiten-umber PRIVATE MUZAITEN_UMBER_SMOKE=1)
 endif()
 if(MUZAITEN_UMBER_DEV_TOOLS)
-    target_sources(muzaiten-umber PRIVATE src/umber/studio_bridge.c
-        src/umber/now_pins.c src/umber/now_studio.c)
+    target_sources(muzaiten-umber PRIVATE src/umber/studio_bridge.c)
 endif()
 set_target_properties(muzaiten-umber PROPERTIES
     AUTOMOC OFF
@@ -1479,7 +1416,6 @@ target_compile_options(muzaiten-umber PRIVATE
     $<$<AND:$<BOOL:${MUZAITEN_SANITIZERS}>,$<C_COMPILER_ID:GNU>>:-Wno-maybe-uninitialized>
 )
 target_link_libraries(muzaiten-umber PRIVATE
-    muzaiten_ushpar
     muzaiten_p6
     muzaiten::gishur
     muzaiten::umber

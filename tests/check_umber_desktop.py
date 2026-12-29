@@ -15,8 +15,7 @@ import dbus
 import dbus.mainloop.glib
 import dbus.service
 from gi.repository import GLib
-from Xlib import X, XK, Xatom, display, protocol
-from Xlib.ext import xtest
+from Xlib import X, Xatom, display, protocol
 
 WATCHER = "org.kde.StatusNotifierWatcher"
 SAVER = "org.freedesktop.ScreenSaver"
@@ -124,32 +123,6 @@ def exercise(binary):
                 activate = dbus.Interface(item, ITEM).Activate
                 activate(0, 0)
                 until(lambda: props.Get(ITEM, "Status") == "Passive" and windows(), "primary activation hid the window")
-                # An explicit tray hide survives dismissal of a sibling.
-                # Opening the queue specifically requests a visible parent.
-                def sibling():
-                    return [w for w in root.query_tree().children if w.get_attributes().map_state == X.IsViewable
-                            and "Now Playing" in (w.get_wm_name() or "")]
-
-                def press(win, key):
-                    win.set_input_focus(X.RevertToParent, X.CurrentTime)
-                    code = x.keysym_to_keycode(XK.string_to_keysym(key))
-                    xtest.fake_input(x, X.KeyPress, code)
-                    xtest.fake_input(x, X.KeyRelease, code)
-                    x.sync()
-
-                for key in ("Escape", "q"):
-                    press(windows()[0], "F11")
-                    until(sibling, "missing fullscreen window")
-                    menu.Event(entries()["Hide muzaiten"], "clicked", dbus.Int32(0), 0)
-                    until(lambda: not windows() and sibling() and "Show muzaiten" in entries(),
-                          "could not hide Classic during fullscreen playback")
-                    press(sibling()[0], key)
-                    until(lambda: not sibling(), "fullscreen window did not close")
-                    if key == "Escape":
-                        time.sleep(.25)
-                        assert not windows() and "Show muzaiten" in entries(), "Escape undid the explicit tray hide"
-                        menu.Event(entries()["Show muzaiten"], "clicked", dbus.Int32(0), 0)
-                    until(lambda: windows() and "Hide muzaiten" in entries(), "Classic did not return on request")
                 # Model a window manager announcing a minimized window on Xvfb.
                 minimized = windows()[0]
                 minimized.change_property(x.intern_atom("_NET_WM_STATE"), Xatom.ATOM, 32,

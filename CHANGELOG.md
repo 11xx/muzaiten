@@ -15,18 +15,6 @@
 - Click a folder in the Files path to open it, press `Ctrl+L` to type a path,
   or press `/` to filter the open folder. Pin folders and play or queue a whole
   folder from its context menu.
-- Open **View > Now Playing** or press **F11** for a fullscreen player.
-  Press **F10** to choose Glasswave, Sleeve, Groove or Aurora, tune
-  rendering quality, import editable designs and export variants. The
-  player remembers the selection. **Esc** returns to Classic.
-- Scrub with Groove’s turntable, move its studio light and browse a
-  spring-loaded cover carousel. Aurora derives the colors of its
-  luminous sheets from the current artwork. Glasswave reflects the fins
-  and the selected button material in water. **M** reduces motion.
-- In development builds, use **F12** to edit scene properties, geometry
-  and expressions, freeze the scene, undo and compare changes side by side.
-  **F9** attaches notes to named elements and saves the editable design
-  and replay inputs alongside the clean capture.
 - Find Classic settings with `Ctrl+,`, preview appearance changes, and
   adjust playback, queue and audio options alongside the existing menus.
 - Edit the scrobbling percentage and seconds in place by dragging, turning

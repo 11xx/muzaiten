@@ -3105,13 +3105,7 @@ bool mzt_renderer_save_jxl(const mzt_renderer *r, const char *path, char *why, s
 
     int save_w = r->captured_width > 0 ? r->captured_width : r->pixel_w;
     int save_h = r->captured_height > 0 ? r->captured_height : r->pixel_h;
-    return mzt_renderer_save_rgba_jxl(r->rgba_buf, save_w, save_h, path, why, why_size);
-}
-
-bool mzt_renderer_save_rgba_jxl(const uint8_t *rgba, int save_w, int save_h, const char *path,
-                                char *why, size_t why_size) {
-    if (rgba == NULL || path == NULL || path[0] == '\0' || save_w <= 0 || save_h <= 0 ||
-        (size_t)save_w > SIZE_MAX / 4U / (size_t)save_h) {
+    if (save_w <= 0 || save_h <= 0 || (size_t)save_w > SIZE_MAX / 4U / (size_t)save_h) {
         if (why != NULL && why_size > 0U) snprintf(why, why_size, "invalid capture");
         return false;
     }
@@ -3203,7 +3197,7 @@ bool mzt_renderer_save_rgba_jxl(const uint8_t *rgba, int save_w, int save_h, con
     fmt.align = 0U;
 
     size_t rgba_bytes = (size_t)save_w * (size_t)save_h * 4U;
-    if (jxl.add_image_frame(fs, &fmt, rgba, rgba_bytes) != JXL_ENC_SUCCESS) {
+    if (jxl.add_image_frame(fs, &fmt, r->rgba_buf, rgba_bytes) != JXL_ENC_SUCCESS) {
         if (why != NULL && why_size > 0U) snprintf(why, why_size, "JxlEncoderAddImageFrame failed");
         goto cleanup;
     }

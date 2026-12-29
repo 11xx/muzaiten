@@ -1123,7 +1123,6 @@ typedef enum mzt_workflow {
     MZT_WORKFLOW_OBS_EXPORT,
     MZT_WORKFLOW_OBS_SAVE,
     MZT_WORKFLOW_QUEUE_PLAY_CONFIG,
-    MZT_WORKFLOW_NOW_PREFERENCE,
     MZT_WORKFLOW_COUNT,
 } mzt_workflow;
 
@@ -1132,8 +1131,6 @@ typedef struct mzt_workflow_reply {
     uint64_t serial;
     bool pending;
 } mzt_workflow_reply;
-
-enum { MZT_VISUALIZER_BAND_COUNT = 32 };
 
 typedef struct mzt_ipc_state {
     mzt_read_failure read_failures[MZT_READ_SCOPE_COUNT];
@@ -1195,12 +1192,6 @@ typedef struct mzt_ipc_state {
     /* Playback status & smooth 60fps timebase */
     char playback_state[32]; /* "Playing", "Paused", "Stopped" */
     bool is_playing;
-    bool visualizer_available;
-    float visualizer_bands[MZT_VISUALIZER_BAND_COUNT];
-    float visualizer_level;
-    float visualizer_peak;
-    uint64_t visualizer_sequence;
-    uint64_t seek_generation; /* Playback discontinuity, independent of spectrum polling. */
     double elapsed_sec;
     double duration_sec;
     bool has_timebase;
@@ -1766,14 +1757,6 @@ void mzt_ipc_load_bench_fixture(mzt_ipc *c);
  * timeout_ms == 0 never blocks. Returns true if state changed. */
 bool mzt_ipc_poll(mzt_ipc *c, int timeout_ms);
 
-/* A matched, conflict-free Core read controls whether the heart is actionable. */
-bool mzt_ipc_now_preference(mzt_ipc *c, bool visible, bool *liked);
-bool mzt_ipc_now_set_like(mzt_ipc *c, bool like);
-
-/* Call after polling on each visible frame and once when hidden. Returns whether the
- * spectrum changed since the previous tick. Use the playback monotonic clock. */
-bool mzt_ipc_visualizer_tick(mzt_ipc *c, double now_ms, bool visible);
-
 /* Blocks up to timeout_ms until initial hello + status + queue are ready (or error). */
 bool mzt_ipc_wait_ready(mzt_ipc *c, int timeout_ms);
 
@@ -1832,8 +1815,6 @@ bool mzt_ipc_fetch_status(mzt_ipc *c);
 bool mzt_ipc_fetch_queue(mzt_ipc *c, int offset, int limit, bool around_current);
 bool mzt_ipc_queue_window(mzt_ipc *c, int first_visible, int vis_count);
 bool mzt_ipc_queue_window_inflight(const mzt_ipc *c, int row);
-/* Guard occurrence-based edits while commands or queue reads can replace the cached rows. */
-bool mzt_ipc_queue_mutation_pending(const mzt_ipc *ipc);
 bool mzt_ipc_fetch_diagnostics(mzt_ipc *c);
 bool mzt_ipc_search(mzt_ipc *c, const char *query, int limit);
 bool mzt_ipc_search_v2(mzt_ipc *c, const char *query, bool fuzzy, int offset, int limit);

@@ -9164,7 +9164,6 @@ static bool smoke_skeletons_inline_paging_radio_ui(mzt_renderer *rnd, int width,
                  (unsigned long long)req_id);
         if (write(sv[1], reply, strlen(reply)) != (ssize_t)strlen(reply)) { fail_step = "write_reply_hidden"; goto cleanup; }
         (void)mzt_ipc_poll(c, 0);
-        if (mzt_ipc_queue_mutation_pending(c)) { fail_step = "mutation_pending_not_cleared"; goto cleanup; }
         umber_frame uf = {0};
         if (!mzt_ui_build_frame(u, width, height, st, rnd, &uf) ||
             strcmp(u->status_notice, "Started Extension Radio") != 0) {

@@ -64,8 +64,6 @@ static const mzt_menu_entry MENU_LIBRARY_ITEMS[] = {
 };
 
 static const mzt_menu_entry MENU_VIEW_ITEMS[] = {
-    {"Now Playing", NULL, false, false, false, MZT_ACT_VIEW_NOW_PLAYING},
-    {NULL, NULL, true, false, false, MZT_ACT_NONE},
     {"Show tab bar", NULL, false, true, false, MZT_ACT_VIEW_TAB_BAR},
     {"Customize tabs...", NULL, false, false, false, MZT_ACT_VIEW_CUSTOMIZE_TABS},
     {"Panel order...", NULL, false, false, false, MZT_ACT_VIEW_PANEL_ORDER},
@@ -5042,12 +5040,6 @@ bool mzt_ui_take_pin_arm_request(mzt_ui *ui) {
     return true;
 }
 
-bool mzt_ui_take_now_playing_request(mzt_ui *ui) {
-    if (ui == NULL || !ui->now_playing_requested) return false;
-    ui->now_playing_requested = false;
-    return true;
-}
-
 void mzt_ctx_sub_close(mzt_ui *ui) {
     if (ui == NULL) return;
     mzt_popup_scroll_reset(ui, MZT_POPUP_SCROLL_CONTEXT_SUB);
@@ -5609,43 +5601,6 @@ void mzt_queue_detect_separator(mzt_ui *ui, const mzt_ipc_state *st) {
     }
 }
 
-static int now_queue_count(const mzt_ipc_state *st) {
-    if (!mzt_ipc_has_active_track(st) || !st->initial_queue_done ||
-        st->current_index < 0 || st->current_index >= st->queue_total) return 0;
-    int span = st->queue_total - st->current_index;
-    return span < MZT_NOW_ROWS ? span : MZT_NOW_ROWS;
-}
-
-static bool now_queue_matches(const mzt_now_queue *queue, const mzt_ipc_state *st, int count) {
-    return count > 0 && queue->count == count && queue->total == st->queue_total &&
-           queue->connection == st->connection_generation &&
-           queue->incarnation == st->incarnation && queue->revision == st->queue_revision &&
-           queue->rows[0].index == st->current_index &&
-           !strcmp(queue->rows[0].occurrence_id, st->current_occurrence_id);
-}
-
-const mzt_track *mzt_now_queue_track(const mzt_now_queue *queue, const mzt_ipc_state *st, int slot) {
-    int count = now_queue_count(st);
-    if (!queue || slot < 0 || slot >= count || !*st->current_occurrence_id ||
-        (st->conn != MZT_CONN_DEMO && st->queue_revision != st->queue_slice_revision)) return NULL;
-    bool retained = now_queue_matches(queue, st, count);
-    const mzt_track *track = NULL;
-    for (int i = 0; i <= slot; ++i) {
-        int index = st->current_index + i;
-        int local = index - st->queue_slice_offset;
-        if (local >= 0 && (size_t)local < st->queue_count) {
-            track = &st->queue_items[local];
-        } else if (retained) {
-            track = &queue->rows[i];
-        } else {
-            return NULL;
-        }
-        if (track->index != index || !*track->occurrence_id ||
-            (i == 0 && strcmp(track->occurrence_id, st->current_occurrence_id))) return NULL;
-    }
-    return track;
-}
-
 void mzt_ensure_queue_slice_coverage(mzt_ui *ui, mzt_ipc *ipc) {
     if (ui == NULL || ipc == NULL || ui->rs_queue_action != NULL || ui->queue_action != NULL) return;
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
@@ -5655,29 +5610,6 @@ void mzt_ensure_queue_slice_coverage(mzt_ui *ui, mzt_ipc *ipc) {
     if (st->queue_total <= 512) {
         (void)mzt_ipc_queue_window(ipc, 0, st->queue_total);
         return;
-    }
-    /* IPC holds a single page. Retain the playing range while Classic pages
-     * independently. Overlapping pages can refresh metadata at the same revision. */
-    if (ui->now_queue) {
-        mzt_now_queue *queue = ui->now_queue;
-        int count = now_queue_count(st);
-        int local = count ? st->current_index - st->queue_slice_offset : -1;
-        bool complete = local >= 0 && (size_t)local + (size_t)count <= st->queue_count;
-        if (count && (st->queue_slice_revision != st->queue_revision ||
-                      (!complete && !now_queue_matches(queue, st, count)))) {
-            (void)mzt_ipc_queue_window(ipc, st->current_index, count);
-            return;
-        }
-        queue->connection = st->connection_generation;
-        queue->incarnation = st->incarnation;
-        queue->revision = st->queue_revision;
-        queue->total = st->queue_total;
-        queue->count = count;
-        for (int i = 0; i < count; ++i) {
-            if (local + i >= 0 && (size_t)(local + i) < st->queue_count) {
-                queue->rows[i] = st->queue_items[local + i];
-            }
-        }
     }
     int sep = mzt_queue_sep_row(ui, st);
     if (ui->view == MZT_VIEW_QUEUE) {
@@ -8479,15 +8411,6 @@ static void sync_desired_artwork_set(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_sta
         art_sync_add(&set, st, &cur_it, now_ms, ext_ready_changed, ui, ipc);
     }
 
-    if (ui->now_queue) {
-        for (int slot = 1; slot < MZT_NOW_ROWS; ++slot) {
-            const mzt_track *track = mzt_now_queue_track(ui->now_queue, st, slot);
-            if (!track) break;
-            art_sync_add_mzt_track(&set, st, track, NULL, MZT_NOW_ART_PX,
-                                   MZT_ART_PRIO_VIEWPORT, now_ms, ext_ready_changed, ui, ipc);
-        }
-    }
-
     /* P1 (viewport, center-out): Library album grid & Music Explorer drawer */
     if (ui->view == MZT_VIEW_LIBRARY) {
         int alb_n = ui->vis_album_count > 0 ? ui->vis_album_count
@@ -9215,9 +9138,6 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     if (ui->layout.show_right_album_art && ui->layout.album_art_resolution > 512 &&
         ui->layout.album_art_resolution > current_phys) {
         current_phys = ui->layout.album_art_resolution;
-    }
-    if (ui->now_queue && st->current_index >= 0 && *st->current_occurrence_id && current_phys < MZT_NOW_ART_PX) {
-        current_phys = MZT_NOW_ART_PX;
     }
     int current_art_tier = mzt_artwork_canonical_tier(current_phys, true);
     const char *facet_key = ui->selected_facet;

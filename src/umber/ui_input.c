@@ -7641,7 +7641,6 @@ static const char *playlist_hint(const mzt_ui *ui, const mzt_ipc_state *st, mzt_
 const char *mzt_menu_key_hint(mzt_ui *ui, const mzt_ipc_state *st, const mzt_menu_entry *e) {
     if (hint_editor(ui)) return NULL;
     switch (e->action_id) {
-    case MZT_ACT_VIEW_NOW_PLAYING: return bound_hint(ui, MZT_KB_SCOPE_NAVIGATION, "open_now_playing");
     case MZT_ACT_QUEUE_SHOW: return bound_hint(ui, MZT_KB_SCOPE_NAVIGATION, "open_queue");
     case MZT_ACT_PL_SHOW: return bound_hint(ui, MZT_KB_SCOPE_NAVIGATION, "open_playlists");
     case MZT_ACT_PB_FIND_LIBRARY: return bound_hint(ui, MZT_KB_SCOPE_NAVIGATION, "locate_playing");
@@ -7811,9 +7810,6 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
         break;
 
     /* View */
-    case MZT_ACT_VIEW_NOW_PLAYING:
-        ui->now_playing_requested = true;
-        break;
     case MZT_ACT_VIEW_TAB_BAR:
         ui->layout.show_nav_bar = !ui->layout.show_nav_bar;
         mzt_ui_persist_workspace_runtime(ui);
@@ -11926,10 +11922,6 @@ static bool dispatch_scope_navigation(mzt_ui *ui, const char *act, mzt_ipc *ipc,
         mzt_sel_clear(ui);
         return true;
     }
-    if (strcmp(act, "open_now_playing") == 0) {
-        ui->now_playing_requested = true;
-        return true;
-    }
     if (strcmp(act, "open_extensions") == 0) {
         mzt_ui_set_view(ui, MZT_VIEW_EXTENSIONS);
         mzt_sel_clear(ui);
@@ -15170,8 +15162,7 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             /* Complete an accepted navigation prefix before probing a different scope. */
             const char *nav = mzt_kb_finish_navigation_chord(&ui->kb, key, mod, now_kb);
             if (nav != NULL) {
-                if (!(ev->key.repeat && strcmp(nav, "open_now_playing") == 0))
-                    (void)dispatch_scope_navigation(ui, nav, ipc, st, win);
+                (void)dispatch_scope_navigation(ui, nav, ipc, st, win);
                 return true;
             }
             if (ui->view == MZT_VIEW_LIBRARY) {
@@ -15266,8 +15257,7 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
 
             mzt_kb_match_result nmr = mzt_kb_match(&ui->kb, MZT_KB_SCOPE_NAVIGATION, key, mod, mzt_now_ms());
             if (nmr.consumed) {
-                if (nmr.action_id != NULL && !(ev->key.repeat && strcmp(nmr.action_id, "open_now_playing") == 0))
-                    (void)dispatch_scope_navigation(ui, nmr.action_id, ipc, st, win);
+                if (nmr.action_id != NULL) (void)dispatch_scope_navigation(ui, nmr.action_id, ipc, st, win);
                 return true;
             }
         }
