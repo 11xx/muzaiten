@@ -2,6 +2,7 @@
 
 #include "reco/TasteProfile.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -47,6 +48,19 @@ struct Affinity {
     int listenCount = 0;           // local listens + imported listens
     int baselineMax = 0;           // max playcount baseline across services
 };
+
+// A play heard to the end or past the scrobble threshold leaves both a play
+// event and a listen. The larger count of the two covers it once.
+inline int timesHeard(const Affinity &affinity)
+{
+    return std::max(affinity.finished, affinity.listenCount) + affinity.baselineMax;
+}
+
+// Includes plays that ended before the scrobble threshold.
+inline int timesPlayed(const Affinity &affinity)
+{
+    return std::max(affinity.playEvents, affinity.listenCount) + affinity.baselineMax;
+}
 
 // Session-depth decay keeps novelty and rating influential at the start of
 // radio, then lets the rolling sonic context take priority. `decayCurve` below
