@@ -2617,7 +2617,7 @@ static int run_desktop(cli_opts opts, double exec_start_ms) {
             } else if (ui->art_sync_dirty ||
                        (!ui->icon_bank.ready_event && mzt_icon_bank_has_pending(&ui->icon_bank))) {
                 idle_wait_ms = 8;
-            } else if (opts.backend == MZT_BACKEND_AUTO && !mzt_renderer_is_vulkan_active(rnd)) {
+            } else if (mzt_renderer_handoff_pending(rnd)) {
                 idle_wait_ms = 16;
             } else {
                 if (st->conn == MZT_CONN_CONNECTED && st->is_playing) {
