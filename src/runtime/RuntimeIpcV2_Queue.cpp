@@ -1544,7 +1544,8 @@ Json RuntimeIpcV2::handlePlaybackResumeApply(const Json &args)
     const bool playing = state == "playing"
         && !m_core.m_player->queue().at(static_cast<std::size_t>(targetIdx)).hasServiceSource();
     if (m_core.m_playbackStateKeeper != nullptr) {
-        m_core.m_playbackStateKeeper->resumeAt(targetIdx, std::max<std::int64_t>(0, positionMs), playing, 0);
+        m_core.m_playbackStateKeeper->resumeAt(targetIdx, std::max<std::int64_t>(0, positionMs), playing, 0,
+                                                PlaybackStateKeeper::savedListenState(saved));
     } else {
         m_core.m_player->playAt(targetIdx, false, !playing);
         if (positionMs > 0) m_core.m_player->seekTo(positionMs);
