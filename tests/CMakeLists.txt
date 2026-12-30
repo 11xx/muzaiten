@@ -1035,6 +1035,10 @@ muzaiten_add_native_test(
     LIBS testlib::core testlib::domain testlib::scrobble
 )
 
+add_test(NAME test_mimalloc_options
+    COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_CURRENT_SOURCE_DIR}/test_mimalloc_options.py
+            ${CMAKE_COMMAND} ${CMAKE_C_COMPILER} ${CMAKE_CXX_COMPILER})
+
 muzaiten_add_native_test(
     TARGET test_history_filter_index
     SOURCES test_history_filter_index.cpp
