@@ -3990,7 +3990,14 @@ bool mzt_ui_reset_layout_to_base(mzt_ui *ui, char *err, size_t err_cap) {
     if (ui == NULL) return false;
     mzt_layout_config base;
     char sha[65] = "";
-    if (!mzt_workspace_reset_to_base(&ui->paths, ui->layout_path, MZT_PRESET_CLASSIC,
+    /* Without a layout file the base is a preset, and its hash says which one the window started with. */
+    mzt_preset preset = MZT_PRESET_COMPACT;
+    while (preset > MZT_PRESET_CLASSIC) {
+        mzt_workspace_compute_base_hash(NULL, preset, sha, NULL);
+        if (strcmp(sha, ui->base_layout_sha256) == 0) break;
+        --preset;
+    }
+    if (!mzt_workspace_reset_to_base(&ui->paths, ui->layout_path, preset,
                                      &base, sha, err, err_cap)) {
         return false;
     }
