@@ -21,6 +21,7 @@
 #include <iostream>
 #include <mutex>
 #include <string>
+#include <sys/resource.h>
 #include <thread>
 #include <unistd.h>
 #include <utime.h>
@@ -846,6 +847,34 @@ void testPriorityOrderingAndCancellation()
     }
     CHECK(posCrit < posPref);
     std::cout << "PASS testPriorityOrderingAndCancellation\n";
+}
+
+// A song that cannot be opened for a moment keeps its embedded cover.
+void testBusyFileIsNotAMissingCover()
+{
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = (tmp.path / "cache").string();
+    cfg.workerThreads = 1;
+    const fs::path song = tmp.path / "album" / "a.flac";
+    const auto cover = makeSolidPngBytes(300, 300, 220, 20, 20);
+    writeFlacWithPicture(song, cover, "image/png");
+    ArtworkStore store(cfg);
+    store.waitForIdle();
+
+    rlimit usual{};
+    CHECK(::getrlimit(RLIMIT_NOFILE, &usual) == 0);
+    rlimit none = usual;
+    none.rlim_cur = 0;
+    CHECK(::setrlimit(RLIMIT_NOFILE, &none) == 0);
+    const auto busy = resolveLocalSync(store, "", song.string(), 256);
+    CHECK(::setrlimit(RLIMIT_NOFILE, &usual) == 0);
+    CHECK(busy.status == ResolveStatus::TransientMissing);
+
+    const auto later = resolveLocalSync(store, "", song.string(), 256);
+    CHECK(later.status == ResolveStatus::Ready);
+    CHECK(later.contentId == sha256Hex(cover));
+    std::cout << "PASS testBusyFileIsNotAMissingCover\n";
 }
 
 // 9. Warm-only probes (probeLocal / probeExtension), batched touchRenditions, and reconcileDesiredKeys.
@@ -1682,6 +1711,7 @@ int main()
     testOneDialBudgetLruAndOrphanSweep();
     testLegacyMigrationCleanup();
     testPriorityOrderingAndCancellation();
+    testBusyFileIsNotAMissingCover();
     testWarmProbesBatchedTouchAndReconcile();
     testExtensionOwnershipAndSelection();
     testIndexMaintenance();
