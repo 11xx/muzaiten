@@ -4563,12 +4563,17 @@ static void open_artist_ctx_menu(mzt_ui *ui, float mx, float my, const mzt_cat_f
         cat_copy(ui->ctx_menu.target_library_key, sizeof(ui->ctx_menu.target_library_key),
                  facet->selection_key[0] ? facet->selection_key : artist_label);
         cat_copy(ui->ctx_menu.target_artist, sizeof(ui->ctx_menu.target_artist), artist_label);
-        mzt_ctx_menu_add_item(ui, "Play all by artist", NULL, CTX_ARTIST_PLAY_ALL, 0, artist_label);
+        /* The panel can also list genres, labels, years, folders and ratings. */
+        const bool artists = strstr(mzt_effective_group_mode(ui), "artist") != NULL;
+        mzt_ctx_menu_add_item(ui, artists ? "Play all by artist" : "Play all", NULL, CTX_ARTIST_PLAY_ALL, 0,
+                              artist_label);
         mzt_ctx_menu_add_item(ui, "Play all next", NULL, CTX_ARTIST_PLAY_NEXT, 0, artist_label);
         mzt_ctx_menu_add_item(ui, "Add all to queue", NULL, CTX_ARTIST_ADD_QUEUE, 0, artist_label);
         mzt_ctx_menu_add_sep(ui);
-        mzt_ctx_menu_add_item(ui, "Start Artist Radio", NULL, CTX_ARTIST_RADIO, 0, artist_label);
-        mzt_ctx_menu_add_sep(ui);
+        if (artists) {
+            mzt_ctx_menu_add_item(ui, "Start Artist Radio", NULL, CTX_ARTIST_RADIO, 0, artist_label);
+            mzt_ctx_menu_add_sep(ui);
+        }
     }
     mzt_ctx_menu_add_header(ui, "Group by");
     static const struct { const char *mode; const char *label; } grp[8] = {
