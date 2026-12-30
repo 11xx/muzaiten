@@ -402,6 +402,20 @@ add_test(NAME test_s6_prospective_gapless_start COMMAND test_extension_leases_re
 set_tests_properties(test_s6_prospective_gapless_start PROPERTIES
     TIMEOUT 30 ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1;MUZAITEN_E1B_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_e1b_fixture.py;MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py;MUZAITEN_SECRETS_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_secrets_fixture.py")
 
+add_executable(test_extension_catalogue_actions test_extension_catalogue_actions.cpp)
+set_target_properties(test_extension_catalogue_actions PROPERTIES
+    AUTOMOC OFF AUTOUIC OFF AUTORCC OFF MUZAITEN_QT_FREE TRUE)
+target_include_directories(test_extension_catalogue_actions PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(test_extension_catalogue_actions PRIVATE muzaiten_native_test testlib::runtime)
+target_compile_features(test_extension_catalogue_actions PRIVATE cxx_std_26)
+target_compile_options(test_extension_catalogue_actions PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-pthread -Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    ${MUZAITEN_TEST_CXX_OPT_FLAGS})
+muzaiten_enable_test_pch(test_extension_catalogue_actions)
+muzaiten_require_qt_free(test_extension_catalogue_actions "")
+add_test(NAME test_extension_catalogue_actions COMMAND test_extension_catalogue_actions)
+set_tests_properties(test_extension_catalogue_actions PROPERTIES TIMEOUT 60)
+
 add_executable(test_extension_playlists_radio test_extension_playlists_radio.cpp)
 set_target_properties(test_extension_playlists_radio PROPERTIES
     AUTOMOC OFF AUTOUIC OFF AUTORCC OFF MUZAITEN_QT_FREE TRUE)
