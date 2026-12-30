@@ -1,6 +1,7 @@
 #include "search/SearchQuery.h"
 
 #include "native/Utf8.h"
+#include "search/NameMatch.h"
 #include "search/fold/Fold.h"
 
 #include <charconv>
@@ -309,6 +310,22 @@ Term parseSingleToken(std::string_view raw)
     return term;
 }
 
+void collectNameWords(SearchQuery &query)
+{
+    query.nameIsWholeQuery = !query.terms.empty();
+    for (std::size_t t = 0; t < query.terms.size(); ++t) {
+        const Term &term = query.terms[t];
+        const bool alternative = term.orWithPrevious
+            || (t + 1 < query.terms.size() && query.terms[t + 1].orWithPrevious);
+        if (term.kind != TermKind::FreeText || term.negate || term.prefixAnchor || term.suffixAnchor || alternative) {
+            query.nameIsWholeQuery = false;
+            continue;
+        }
+        for (const std::string_view word : NameWords(term.text)) query.nameWords.emplace_back(word);
+    }
+    query.nameIsWholeQuery = query.nameIsWholeQuery && !query.nameWords.empty();
+}
+
 } // namespace
 
 SearchQuery SearchQuery::parse(std::string_view queryString)
@@ -333,6 +350,7 @@ SearchQuery SearchQuery::parse(std::string_view queryString)
             q.terms.push_back(std::move(t));
         }
     }
+    collectNameWords(q);
     return q;
 }
 

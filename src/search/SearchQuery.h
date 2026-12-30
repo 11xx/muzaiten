@@ -53,6 +53,10 @@ inline bool isFuzzyTerm(const Term &term, bool fuzzyMode)
 
 struct SearchQuery {
     std::vector<Term> terms;
+    // The words asked for without a field, an anchor or an alternative, in the
+    // order they were typed. nameIsWholeQuery says that nothing else was asked.
+    std::vector<std::string> nameWords;
+    bool nameIsWholeQuery = false;
     bool isEmpty() const { return terms.empty(); }
 
     static SearchQuery parse(std::string_view queryString);
