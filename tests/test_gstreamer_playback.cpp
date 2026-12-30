@@ -289,6 +289,7 @@ public:
         NT_CASE(terminalStallObserverCanPlayAnotherOccurrence)
         NT_DATA_CASE(streamErrorWhileReplacementIsPending)
         NT_DATA_CASE(releasingPauseRestoresPositionOnTheCorrectSinkState)
+        NT_CASE(releasedPauseStopsPolling)
         NT_DATA_CASE(nativeRestoreKeepsTheLatestPauseAndSeekIntent)
         NT_CASE(nativeRestoreCanReloadPausedAndCancelForAnotherTrack)
         NT_CASE(nativeRestoreResumesBeforeTheFirstPlayingMessageIsDrained)
@@ -903,6 +904,33 @@ public:
         g_object_get(G_OBJECT(backend.m_playbin), "mute", &muted, nullptr);
         NT_VERIFY(!muted);
         NT_VERIFY(backend.m_profile.releaseSinkOnPause);
+        backend.stop();
+    }
+
+    void releasedPauseStopsPolling()
+    {
+        nt::TempDir dir;
+        const std::string tone = dir.filePathString("idle.wav");
+        NT_VERIFY(writeToneWav(tone, 440.0, 30'000));
+        GStreamerPlaybackBackend backend;
+        backend.play(fileUrlStd(tone));
+        NT_TRY_VERIFY(backend.position() > 300);
+        NT_VERIFY(backend.m_pollTimer.isActive());
+        backend.pause();
+        NT_COMPARE(backend.state(), PlaybackBackend::State::Paused);
+        NT_VERIFY(backend.m_softPaused);
+        NT_VERIFY(!backend.m_pollTimer.isActive());
+
+        const std::int64_t held = backend.position();
+        backend.seek(12'000);
+        NT_WAIT(250);
+        NT_VERIFY(!backend.m_pollTimer.isActive());
+        NT_COMPARE(backend.position(), std::int64_t{12'000});
+        NT_VERIFY(held < 12'000);
+        backend.resume();
+        NT_TRY_COMPARE(backend.state(), PlaybackBackend::State::Playing);
+        NT_TRY_VERIFY(backend.position() > 12'300);
+        NT_VERIFY(backend.m_pollTimer.isActive());
         backend.stop();
     }
 
