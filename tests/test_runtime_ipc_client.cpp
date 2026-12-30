@@ -1,6 +1,8 @@
 #include "ipc/IpcSocket.h"
 #include "ipc/RuntimeIpcClient.h"
 #include "native/Json.h"
+#include "native/Sockets.h"
+#include "native_test/NativeSockets.h"
 #include "native_test/NativeTest.h"
 #include "native_test/NativeTestSupport.h"
 
@@ -251,12 +253,59 @@ std::string padInt(int value, int width)
 class RuntimeIpcClientTest final {
 public:
     NT_SUITE(RuntimeIpcClientTest)
+        NT_CASE(unreadableLineFailsWaitingCommandsInsteadOfShiftingReplies)
         NT_CASE(connectHelloSubscribePipeliningAndSlicedViews)
         NT_CASE(disconnectReconnectPreservesI12ActorUndoContinuity)
         NT_CASE(rebaseRequiredTriggersAutomaticSlicedSyncRecovery)
         NT_CASE(lazyGStreamerDefersInitUntilFirstPlayback)
         NT_CASE(repeatShuffleAndHeadlessRaiseSemantics)
     NT_END_SUITE()
+
+    void unreadableLineFailsWaitingCommandsInsteadOfShiftingReplies()
+    {
+        nt::TempDir dir;
+        const std::string path = dir.filePathString("scripted.sock");
+        muzaiten::native::UnixServerSocket server;
+        NT_VERIFY2(server.listen(path), server.lastErrorString());
+
+        RuntimeIpcClient::Options opts;
+        opts.autoSubscribe = false;
+        RuntimeIpcClient client(opts);
+        std::vector<std::string> protocolErrors;
+        int disconnects = 0;
+        client.protocolError.connect([&](const std::string &message) { protocolErrors.push_back(message); });
+        client.disconnected.connect([&]() { ++disconnects; });
+        client.connectToSocket(path);
+
+        nt::TestSocket peer;
+        const int fd = server.acceptNonBlocking();
+        NT_VERIFY(fd >= 0);
+        peer.adoptFd(fd);
+        NT_TRY_VERIFY_WITH_TIMEOUT(peer.canReadLine(), 2000);
+        (void)peer.readLine();
+        peer.write("{\"ok\":true}\n");
+        NT_TRY_VERIFY_WITH_TIMEOUT(client.isReady(), 2000);
+
+        std::vector<std::string> first;
+        std::vector<std::string> second;
+        const auto remember = [](std::vector<std::string> &into) {
+            return [&into](const Json &reply) {
+                into.push_back(muzaiten::native::getString(reply, "answer")
+                    + muzaiten::native::getString(reply, "code"));
+            };
+        };
+        NT_VERIFY(client.sendCommand("first", Json::object(), remember(first)));
+        NT_VERIFY(client.sendCommand("second", Json::object(), remember(second)));
+        // The reply to the first command is cut short, the one to the second is whole.
+        peer.write("{\"ok\":true,\"answer\":\"fir\n{\"ok\":true,\"answer\":\"second\"}\n");
+
+        NT_TRY_COMPARE_WITH_TIMEOUT(protocolErrors.size(), std::size_t{1}, 2000);
+        NT_COMPARE(first, std::vector<std::string>{"protocol-error"});
+        NT_COMPARE(second, std::vector<std::string>{"protocol-error"});
+        NT_COMPARE(client.pendingCommandCount(), std::size_t{0});
+        NT_VERIFY(!client.isConnected());
+        NT_COMPARE(disconnects, 1);
+    }
 
     void connectHelloSubscribePipeliningAndSlicedViews()
     {
