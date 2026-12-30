@@ -977,6 +977,7 @@ typedef enum mzt_menu_action {
     /* Help */
     MZT_ACT_HELP_DIAG,
     MZT_ACT_HELP_ABOUT,
+    MZT_ACT_HELP_COMMANDS,
     MZT_ACT_HELP_QUIT,
 } mzt_menu_action;
 
@@ -1005,6 +1006,37 @@ void mzt_ctx_sync_track_flags(mzt_ui *ui, const mzt_ipc_state *st);
 const mzt_menu_def *mzt_get_menu_def(int menu_idx);
 const mzt_menu_def *mzt_visible_menu_def(int menu_idx, const mzt_ipc_state *ipc);
 const mzt_menu_def *mzt_stop_after_menu(const mzt_ipc_state *ipc);
+
+/* One row of the command finder (ui_commands.c). Text belongs to the menus, the
+ * settings pages or this frame. */
+typedef enum mzt_command_kind {
+    MZT_COMMAND_VIEW,
+    MZT_COMMAND_MENU,
+    MZT_COMMAND_SETTINGS,
+    MZT_COMMAND_EXTENSION,
+} mzt_command_kind;
+
+typedef struct mzt_command {
+    mzt_command_kind kind;
+    int index;
+    mzt_menu_action action;
+    const char *group, *label, *keywords, *keys;
+    bool enabled, checked;
+    int rank;
+} mzt_command;
+
+enum { MZT_COMMAND_MAX = 256 };
+
+typedef struct mzt_command_list {
+    int count;
+    mzt_command rows[MZT_COMMAND_MAX];
+} mzt_command_list;
+
+void mzt_commands_find(mzt_ui *ui, const mzt_ipc_state *st, const char *query, mzt_command_list *list);
+void mzt_command_run(mzt_ui *ui, const mzt_command *c, mzt_ipc *ipc, SDL_Window *win);
+const char *mzt_command_view_keys(mzt_ui *ui, const char *action);
+const char *mzt_command_menu_keys(mzt_ui *ui, const mzt_ipc_state *st, const mzt_menu_entry *e);
+void mzt_choose_top_extension(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, size_t index);
 
 typedef struct mzt_text_style {
     float size;
@@ -2468,6 +2500,7 @@ void mzt_emit_combo_box(mzt_ui *ui, uint32_t elem, const gishur_box *b,
 bool mzt_backing_buffer_is_zeroed(const mzt_ui *ui);
 void mzt_sync_text_input_mode(mzt_ui *ui, SDL_Window *win);
 void mzt_settings_open(mzt_ui *ui, SDL_Window *win);
+const char *mzt_settings_page_name(int page, const char **keywords);
 void mzt_settings_begin(mzt_ui *ui);
 float mzt_settings_rail_width(float vw);
 bool mzt_settings_hosted(const mzt_ui *ui);

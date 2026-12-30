@@ -7653,9 +7653,26 @@ const char *mzt_menu_key_hint(mzt_ui *ui, const mzt_ipc_state *st, const mzt_men
         if (ui->view == MZT_VIEW_SEARCH) return "Ctrl+S";
         return fallback_available(ui, e->shortcut) ? e->shortcut : NULL;
     case MZT_ACT_LIB_SCAN: case MZT_ACT_PB_PLAY_PAUSE: case MZT_ACT_PB_NEXT: case MZT_ACT_PB_PREV:
+    case MZT_ACT_HELP_COMMANDS:
         return fallback_available(ui, e->shortcut) ? e->shortcut : NULL;
     default: return NULL;
     }
+}
+
+const char *mzt_command_view_keys(mzt_ui *ui, const char *action) {
+    return bound_hint(ui, MZT_KB_SCOPE_NAVIGATION, action);
+}
+
+const char *mzt_command_menu_keys(mzt_ui *ui, const mzt_ipc_state *st, const mzt_menu_entry *e) {
+    /* The finder has the keyboard while it lists keys that work once it has closed. */
+    p6_text_input *opener = ui->overlay_opener_input;
+    const uint64_t player = ui->player_focus;
+    ui->overlay_opener_input = NULL;
+    ui->player_focus = 0;
+    const char *keys = mzt_menu_key_hint(ui, st, e);
+    ui->overlay_opener_input = opener;
+    ui->player_focus = player;
+    return keys;
 }
 
 const char *mzt_context_key_hint(mzt_ui *ui, const mzt_ipc_state *st, const mzt_ctx_item *it) {
@@ -8239,6 +8256,9 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
         mzt_ui_set_view(ui, MZT_VIEW_DIAGNOSTICS);
         if (ipc != NULL) mzt_ipc_fetch_diagnostics(ipc);
         break;
+    case MZT_ACT_HELP_COMMANDS:
+        mzt_dialogs_open(ui, MZT_DLG_COMMANDS, ipc, win);
+        break;
     case MZT_ACT_HELP_QUIT:
         ui->requested_tray_action = MZT_TRAY_ACT_QUIT;
         break;
@@ -8731,7 +8751,7 @@ static void choose_overflow(mzt_ui *ui, mzt_ipc *ipc, int row) {
     ui->ext_dest_overflow_open = false;
 }
 
-static void choose_top_extension(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, size_t index) {
+void mzt_choose_top_extension(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, size_t index) {
     if (index >= ui->top_extension_count) return;
     mzt_top_extension_item item = ui->top_extension_items[index];
     mzt_close_all_popups(ui);
@@ -9010,7 +9030,7 @@ static bool handle_floating_popups_click(mzt_ui *ui, float mx, float my, uint8_t
                 }
                 if (ui->open_menu_idx == 7 && my >= cy) {
                     size_t index = (size_t)floorf((my - cy) / 24.0f);
-                    choose_top_extension(ui, ipc, win, index);
+                    mzt_choose_top_extension(ui, ipc, win, index);
                 }
             }
             return true;
@@ -10272,7 +10292,7 @@ static void navigate_menu(mzt_ui *ui, uint64_t owner, ush_key_event event, mzt_i
         if (md && row < md->count) {
             (void)mzt_ui_execute_menu_action(ui, md->entries[row].action_id, ipc, win);
             if (ui->ctx_menu.open) navigate_context(ui, (ush_key_event){.key=USH_KEY_HOME}, ipc, win);
-        } else if (md) choose_top_extension(ui, ipc, win, pick - (size_t)md->count);
+        } else if (md) mzt_choose_top_extension(ui, ipc, win, pick - (size_t)md->count);
         else if (owner == MZT_OVERLAY_EXTENSIONS) choose_extension(ui, ipc, win, row);
         else if (owner == MZT_OVERLAY_EXT_DEST) choose_overflow(ui, ipc, row);
         else if (owner == MZT_OVERLAY_FILES_ROOT) choose_root(ui, st, row);
@@ -14663,6 +14683,11 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             if (ui->active_sheet == MZT_SHEET_AUTH) (void)mzt_ext_mgr_prefs_flush_active(ui, ipc, win, false);
             if (ui->active_sheet != MZT_SHEET_AUTH) mzt_ipc_clear_ext_manager_notice(ipc);
             mzt_ui_set_sheet(ui, ui->active_sheet == MZT_SHEET_AUTH ? MZT_SHEET_NONE : MZT_SHEET_AUTH, win);
+            return true;
+        }
+        if (!contained && key == SDLK_K && mzt_kb_norm_mod(key, mod) == SDL_KMOD_CTRL &&
+            !ui->kb.chord_pending && fallback_available(ui, "Ctrl+K")) {
+            if (!ev->key.repeat) mzt_dialogs_open(ui, MZT_DLG_COMMANDS, ipc, win);
             return true;
         }
         if (!contained && ctrl && shift && key == SDLK_T) {

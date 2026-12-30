@@ -234,6 +234,7 @@ static const mzt_kb_ref_row GLOBAL_REF_ROWS[] = {
     {"[", "Previous track"},
     {"]", "Next track"},
     {"F5", "Scan library sources"},
+    {"Ctrl+K", "Find a command"},
     {"Ctrl+,", "Open preferences"},
     {"Ctrl+Shift+A", "Manage extensions"},
     {"Ctrl+Shift+T", "Toggle light / dark theme"},

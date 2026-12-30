@@ -98,6 +98,7 @@ Playlists and Global show their shortcuts for reference.
 | Views | `o`, `Ctrl+O` | Find the playing song or the highlighted song at its source |
 | Player | `[`, `]` | Previous or next song |
 | Player | `Space`, `r`, `s` | Play or pause, cycle repeat, cycle shuffle when the pane leaves the key free |
+| Commands | `Ctrl+K` | Find and run any menu command, view or settings page by name |
 | Menus | `F10`, `Shift+F10` | Open the menu bar or the focused item's menu |
 | Settings | `Ctrl+,`, `Ctrl+Shift+A` | Preferences or the extensions manager |
 | Library | `h`, `l`, `/` | Previous panel, next panel, search this panel |
