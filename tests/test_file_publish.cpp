@@ -120,6 +120,7 @@ public:
         NT_CASE(refusesSymlinkAppearingBeforePublication)
         NT_CASE(replacesExplicitlyAfterDestinationAppeared)
         NT_CASE(replacementKeepsExistingPermissions)
+        NT_CASE(publishesLongestFileName)
         NT_CASE(fallbackPublishesWithoutHardLinks)
         NT_CASE(fallbackRefusesDestinationAppearingBeforePublication)
         NT_CASE(fallbackFailureKeepsForeignReplacement)
@@ -199,6 +200,19 @@ public:
         NT_COMPARE(publishBytes(path, kExportContent, true), FilePublish::Outcome::Published);
         NT_COMPARE(contents(path), kExportContent);
         NT_COMPARE(permissionBits(path), before);
+    }
+
+    void publishesLongestFileName()
+    {
+        const auto directory = freshDirectory("long-name");
+        const std::string name = std::string(250, 'n') + ".json";
+        const auto path = directory / name;
+        NT_COMPARE(publishBytes(path, kExportContent, false), FilePublish::Outcome::Published);
+        NT_COMPARE(publishBytes(path, kForeignContent, false), FilePublish::Outcome::Exists);
+        NT_COMPARE(contents(path), kExportContent);
+        NT_COMPARE(publishBytes(path, kForeignContent, true), FilePublish::Outcome::Published);
+        NT_COMPARE(contents(path), kForeignContent);
+        NT_COMPARE(entries(directory), std::vector<std::string>{name});
     }
 
     void fallbackPublishesWithoutHardLinks()

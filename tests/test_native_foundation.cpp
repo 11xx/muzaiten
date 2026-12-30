@@ -1714,6 +1714,22 @@ void testNetAddr()
     CHECK(!isIpLiteral(std::string_view("127.0.0.1\0x", 11)));
 }
 
+void testAtomicWriteOfLongestFileName()
+{
+    TempDir temp;
+    const std::string name = std::string(250, 'n') + ".json";
+    const auto path = temp.path / name;
+    const auto written = atomicWriteFile(path, std::string_view("first"));
+    CHECK_MSG(written.has_value(), written.error());
+    CHECK(atomicWriteFile(path, std::string_view("second")).has_value());
+    CHECK(readFileText(path).value_or("") == "second");
+    size_t entries = 0;
+    for ([[maybe_unused]] const auto &entry : std::filesystem::directory_iterator(temp.path)) {
+        ++entries;
+    }
+    CHECK(entries == 1);
+}
+
 // ---------------------------------------------------------------------------
 // 12. Sockets tests
 // ---------------------------------------------------------------------------
@@ -2588,6 +2604,7 @@ int main()
         {"Crypto", &testCrypto},
         {"Fs", &testFs},
         {"NetAddr", &testNetAddr},
+        {"Atomic write of the longest file name", &testAtomicWriteOfLongestFileName},
         {"Sockets", &testSockets},
         {"Signal", &testSignal},
         {"EventLoop additions and NativeTimer", &testEventLoopAdditionsAndNativeTimer},
