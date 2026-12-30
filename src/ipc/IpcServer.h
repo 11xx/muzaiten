@@ -250,6 +250,7 @@ private:
                             bool preserveLastFmAuthUrl = false) const;
     std::string encodeEvent(muzaiten::native::Json payload) const;
     std::string replyFor(ClientConnection *socket, std::string_view line);
+    bool awaitsReplies(ClientConnection *socket) const;
     bool writeOutboundChunk(ClientConnection *socket, std::string_view chunk);
     void answer(ClientConnection *socket, std::uint64_t request, std::uint64_t fifoSeq, std::string_view reply);
     void answerMultiplexed(ClientConnection *socket, std::uint64_t request, std::string_view reply);
