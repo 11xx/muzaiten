@@ -48,6 +48,8 @@ bool lacksHardLinks(int code)
     case EPERM:
     case EOPNOTSUPP:
     case EXDEV:
+    // Linux before 6.16 passes on what a FUSE filesystem without link() answers.
+    case ENOSYS:
         return true;
     default:
         return code == ENOTSUP;
