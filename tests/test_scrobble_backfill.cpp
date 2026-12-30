@@ -215,6 +215,7 @@ public:
         NT_CASE(lastFmCancelDoesNotPoisonListenBrainzAndResetClearsAllMarkers)
         NT_CASE(analysisServiceWaitingAndModelCancel)
         NT_CASE(lastFmErrorRedactsApiKeyAndParses4xxJson)
+        NT_CASE(listenBrainzImportPassesManyListensInOneSecond)
         NT_CASE(playcountBaselineUpsert)
         NT_CASE(metaCursorRoundTrip)
         NT_CASE(metaCanceledFlagRoundTrip)
@@ -1061,6 +1062,67 @@ public:
         NT_COMPARE(modelFinishedMessages.front(), std::string("Semantic model download canceled"));
         NT_TRY_VERIFY_WITH_TIMEOUT(service->idle(), 5000);
         NT_VERIFY(runtime.shutdown());
+    }
+
+    void listenBrainzImportPassesManyListensInOneSecond()
+    {
+        nt::TempDir temp("scrobble-backfill-second-");
+        NT_VERIFY(temp.isValid());
+        const std::string historyPath = temp.filePathString("history.sqlite");
+
+        // Newest first, as the service returns them.
+        std::vector<Json> history;
+        for (int n = 0; n < 150; ++n) {
+            history.push_back(providerRow("same-" + std::to_string(n), collisionTime));
+        }
+        history.push_back(providerRow("older", collisionTime - 5));
+
+        int listenRequests = 0;
+        nt::TestTcpServer server;
+        std::vector<std::shared_ptr<nt::TestSocket>> sockets;
+        NT_VERIFY(server.listen());
+        server.onNewConnection([&] {
+            auto uniqueSock = server.nextPendingConnection();
+            if (!uniqueSock) return;
+            auto socket = std::shared_ptr<nt::TestSocket>(std::move(uniqueSock));
+            sockets.push_back(socket);
+            auto input = std::make_shared<std::string>();
+            socket->onReadyRead([&, socket, input] {
+                input->append(socket->readAll());
+                if (input->find("\r\n\r\n") == std::string::npos) return;
+                std::string body = R"({"payload":{"count":151}})";
+                if (input->find("/validate-token") != std::string::npos) {
+                    body = R"({"valid":true,"user_name":"account"})";
+                } else if (const auto at = input->find("/listens?count="); at != std::string::npos) {
+                    ++listenRequests;
+                    const std::size_t limit = static_cast<std::size_t>(std::atoi(input->c_str() + at + 15));
+                    const std::int64_t cursor = extractMaxTs(input->substr(0, input->find('\r')));
+                    Json rows = Json::array();
+                    for (const Json &row : history) {
+                        if (rows.size() < limit && (cursor == 0 || native::getInt64(row, "listened_at", 0) < cursor)) {
+                            rows.push_back(row);
+                        }
+                    }
+                    body = native::dumpJson(Json::object({{"payload", Json::object({{"listens", std::move(rows)}})}}));
+                }
+                socket->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                              "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
+                socket->disconnectFromHost();
+            });
+        });
+
+        ScrobbleBackfill backfill;
+        const std::string endpoint = "http://127.0.0.1:" + std::to_string(server.serverPort()) + "/1";
+        backfill.setEndpoints(endpoint, endpoint);
+        nt::SignalSpy failedSpy(backfill.failed);
+        nt::SignalSpy finishedSpy(backfill.finished);
+        backfill.startListenBrainzImport("token", StoreFixtureFile::at(historyPath), LibraryIndex{});
+        NT_TRY_VERIFY_WITH_TIMEOUT(finishedSpy.count() + failedSpy.count() == 1, 15000);
+        NT_VERIFY2(failedSpy.count() == 0, failedSpy.count() == 0 ? std::string() : failedSpy.arg<1>(0));
+        ListenHistoryStore store(historyPath);
+        NT_COMPARE(store.importedListenCount(ListenHistoryStore::ListenBrainz), 151);
+        // One stuck page, the same page at full size, and the empty last page.
+        NT_COMPARE(listenRequests, 4);
     }
 
     void lastFmErrorRedactsApiKeyAndParses4xxJson()
