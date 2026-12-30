@@ -1,5 +1,6 @@
 #include "db/StoreSnapshot.h"
 
+#include "native/Fs.h"
 #include "native/SqliteDb.h"
 
 #include <fcntl.h>
@@ -49,6 +50,23 @@ std::expected<void, std::string> checkOpen(SqliteDb &db)
     return {};
 }
 
+// Nobody else knows the copy yet. Opening it without SQLite's file locks lets
+// it live on a phone or network folder that has none.
+std::expected<SqliteDb, std::string> openCopy(const fs::path &file, bool readOnly)
+{
+    SqliteOpenOptions options;
+    options.readOnly = readOnly;
+    options.createIfMissing = false;
+    options.walMode = false;
+    options.foreignKeys = false;
+    options.synchronousNormal = false;
+    options.openUri = true;
+    std::error_code ec;
+    const auto address = "file:" + muzaiten::native::percentEncodePath(fs::absolute(file, ec).string())
+        + (readOnly ? "?immutable=1" : "?vfs=unix-none");
+    return SqliteDb::open(address, options);
+}
+
 std::expected<void, std::string> syncFile(const fs::path &file)
 {
     const int fd = ::open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
@@ -66,8 +84,11 @@ std::expected<void, std::string> copyPinned(const SqliteDb &source, const fs::pa
     if (claimed < 0) return std::unexpected(std::string("the destination exists or cannot be created"));
     ::close(claimed);
 
-    auto output = openLive(destination, 0);
+    auto output = openCopy(destination, false);
     if (!output) return std::unexpected(output.error());
+    // The copy starts out in WAL mode, which needs shared memory unless one
+    // connection owns the file.
+    if (auto owned = output->exec("PRAGMA locking_mode = EXCLUSIVE"); !owned) return owned;
     auto *backup = ::sqlite3_backup_init(output->raw(), "main", source.raw(), "main");
     if (backup == nullptr) return std::unexpected(output->lastError());
     int step = SQLITE_OK;
@@ -147,13 +168,7 @@ std::expected<Result, std::string> copyTogether(std::span<const Copy> copies, co
 
 std::expected<void, std::string> check(const std::filesystem::path &file)
 {
-    SqliteOpenOptions options;
-    options.readOnly = true;
-    options.createIfMissing = false;
-    options.walMode = false;
-    options.foreignKeys = false;
-    options.synchronousNormal = false;
-    auto db = SqliteDb::open(file, options);
+    auto db = openCopy(file, true);
     if (!db) return failure(file, db.error());
     if (auto intact = checkOpen(*db); !intact) return failure(file, intact.error());
     return {};

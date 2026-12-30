@@ -149,6 +149,20 @@ std::string nowUtc(const char *format)
     return {text.data(), length};
 }
 
+// rename(2) that never replaces. A filesystem without that flag gets a check
+// first, which leaves a gap that only another program could use.
+bool renameNew(const fs::path &from, const fs::path &to)
+{
+    if (::renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE) == 0) return true;
+    if (errno != EINVAL && errno != ENOSYS && errno != EOPNOTSUPP) return false;
+    struct stat existing {};
+    if (::lstat(to.c_str(), &existing) == 0) {
+        errno = EEXIST;
+        return false;
+    }
+    return ::rename(from.c_str(), to.c_str()) == 0;
+}
+
 std::expected<void, std::string> syncTree(const fs::path &root)
 {
     std::error_code ec;
@@ -237,7 +251,8 @@ std::expected<Created, std::string> create(const StoreGeneration &generation, co
 
     // One stage per folder. The lock tells an interrupted stage from a running one.
     const Descriptor folderLock(::open(home.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-    if (folderLock.get() < 0 || ::flock(folderLock.get(), LOCK_EX | LOCK_NB) != 0)
+    if (folderLock.get() < 0) return Failure("cannot open the chosen folder");
+    if (::flock(folderLock.get(), LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK)
         return Failure("another backup into this folder is running");
     const auto stage = home / stageName;
     fs::remove_all(stage, ec);
@@ -305,7 +320,7 @@ std::expected<Created, std::string> create(const StoreGeneration &generation, co
     const auto base = "muzaiten-backup-" + nowUtc("%Y%m%d-%H%M%S");
     for (int attempt = 1; attempt < 100; ++attempt) {
         const auto name = home / (attempt == 1 ? base : std::format("{}-{}", base, attempt));
-        if (::renameat2(AT_FDCWD, stage.c_str(), AT_FDCWD, name.c_str(), RENAME_NOREPLACE) == 0) {
+        if (renameNew(stage, name)) {
             cleanup.dismiss();
             created.folder = name;
             if (auto synced = nj::fsyncDir(home); !synced) return Failure(synced.error());
@@ -411,7 +426,7 @@ std::expected<Restored, std::string> restore(const fs::path &folder, const AppPa
     }
     for (const auto &placement : placements) {
         if (placement.present) continue;
-        if (::renameat2(AT_FDCWD, placement.stage.c_str(), AT_FDCWD, placement.target.c_str(), RENAME_NOREPLACE) != 0)
+        if (!renameNew(placement.stage, placement.target))
             return Failure(std::format("{} could not be put in place. Run the restore again", placement.target.string()));
         if (auto synced = nj::fsyncDir(placement.target.parent_path()); !synced) return Failure(synced.error());
     }
