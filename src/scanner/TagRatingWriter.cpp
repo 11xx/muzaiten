@@ -127,7 +127,11 @@ TagRatingWriteResult TagRatingWriter::writeRating(const std::string &path, int r
         }
         TagLib::PropertyMap properties = file.file()->properties();
         setMusicBeeRating(properties, normalized);
-        file.file()->setProperties(properties);
+        if (file.file()->setProperties(properties).contains("RATING")) {
+            ::unlink(tmpPattern.c_str());
+            result.error = "This file type cannot hold a rating";
+            return result;
+        }
         saved = file.file()->save();
     }
     if (!saved || !fsyncFile(tmpPattern)) {
