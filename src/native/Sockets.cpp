@@ -624,12 +624,20 @@ bool TcpClientSocket::connect(std::string_view host, uint16_t port, int timeoutM
         return false;
     }
 
-    for (addrinfo *ai = res; ai != nullptr; ai = ai->ai_next) {
+    int addressesLeft = 0;
+    for (const addrinfo *ai = res; ai != nullptr; ai = ai->ai_next) {
+        ++addressesLeft;
+    }
+    for (addrinfo *ai = res; ai != nullptr; ai = ai->ai_next, --addressesLeft) {
         if (isCancelled()) {
             lastError_ = SocketError::Cancelled;
             lastErrorString_ = "TCP connect cancelled";
             break;
         }
+        // An address that never answers may use only its share of the time, so
+        // that the addresses after it get their turn.
+        const auto now = SteadyClock::now();
+        const auto addressDeadline = deadline > now ? now + (deadline - now) / addressesLeft : deadline;
         const int fd = ::socket(ai->ai_family, ai->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, ai->ai_protocol);
         if (fd < 0) {
             const int err = errno;
@@ -655,7 +663,7 @@ bool TcpClientSocket::connect(std::string_view host, uint16_t port, int timeoutM
 
         const int err = errno;
         if (err == EINPROGRESS) {
-            const int pollRc = pollInterruptible(fd, POLLOUT, deadline, infinite, cancelFlag_);
+            const int pollRc = pollInterruptible(fd, POLLOUT, addressDeadline, infinite, cancelFlag_);
             if (pollRc > 0) {
                 auto [soErr, soMsg] = finishNonBlockingConnect(fd);
                 if (soErr == SocketError::None) {
@@ -676,7 +684,7 @@ bool TcpClientSocket::connect(std::string_view host, uint16_t port, int timeoutM
             if (pollRc == 0) {
                 lastError_ = SocketError::Timeout;
                 lastErrorString_ = "Timed out connecting to TCP host";
-                break;
+                continue;
             }
             const int perr = errno;
             if (perr == ECANCELED) {

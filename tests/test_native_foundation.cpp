@@ -35,7 +35,9 @@
 #include <vector>
 
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/epoll.h>
@@ -45,6 +47,24 @@
 #include <unistd.h>
 
 using namespace muzaiten::native;
+
+namespace {
+
+constexpr const char *kTwoAddressHost = "two-addresses.test";
+
+} // namespace
+
+// Stands in for a name with two addresses, 127.0.0.2 and then 127.0.0.1.
+extern "C" int getaddrinfo(const char *node, const char *service, const addrinfo *hints, addrinfo **res)
+{
+    static const auto real = reinterpret_cast<decltype(&::getaddrinfo)>(::dlsym(RTLD_NEXT, "getaddrinfo"));
+    if (node == nullptr || std::strcmp(node, kTwoAddressHost) != 0
+        || (hints != nullptr && (hints->ai_flags & AI_NUMERICHOST) != 0)) {
+        return real(node, service, hints, res);
+    }
+    const int first = real("127.0.0.2", service, hints, res);
+    return first != 0 ? first : real("127.0.0.1", service, hints, &(*res)->ai_next);
+}
 
 namespace {
 
@@ -2567,6 +2587,46 @@ void testNativeRuntimeHardening()
     }
 }
 
+// An address that never answers must leave time for the next one.
+void testTcpConnectReachesSecondAddress()
+{
+    const auto listenOn = [](const char *address, std::uint16_t port) {
+        const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        ::inet_pton(AF_INET, address, &addr.sin_addr);
+        if (::bind(fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) != 0 || ::listen(fd, 0) != 0) {
+            ::close(fd);
+            return -1;
+        }
+        return fd;
+    };
+    const int answering = listenOn("127.0.0.1", 0);
+    CHECK(answering >= 0);
+    const auto closeAnswering = makeScopeGuard([&]() { ::close(answering); });
+    sockaddr_in addr{};
+    socklen_t len = sizeof(addr);
+    CHECK(::getsockname(answering, reinterpret_cast<sockaddr *>(&addr), &len) == 0);
+    const int silent = listenOn("127.0.0.2", ntohs(addr.sin_port));
+    CHECK(silent >= 0);
+    const auto closeSilent = makeScopeGuard([&]() { ::close(silent); });
+
+    // A full accept queue makes the kernel drop further connection attempts.
+    ::inet_pton(AF_INET, "127.0.0.2", &addr.sin_addr);
+    std::vector<int> fillers;
+    const auto closeFillers = makeScopeGuard([&]() { for (const int fd : fillers) ::close(fd); });
+    for (int i = 0; i < 4; ++i) {
+        fillers.push_back(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
+        (void)::connect(fillers.back(), reinterpret_cast<const sockaddr *>(&addr), sizeof(addr));
+    }
+    pollfd last{.fd = fillers.back(), .events = POLLOUT, .revents = 0};
+    CHECK(::poll(&last, 1, 100) == 0);
+
+    TcpClientSocket client;
+    CHECK_MSG(client.connect(kTwoAddressHost, ntohs(addr.sin_port), 2000), client.lastErrorString());
+}
+
 } // namespace
 
 int main()
@@ -2590,6 +2650,7 @@ int main()
         {"NetAddr", &testNetAddr},
         {"Sockets", &testSockets},
         {"Signal", &testSignal},
+        {"TCP connect reaches the second address", &testTcpConnectReachesSecondAddress},
         {"EventLoop additions and NativeTimer", &testEventLoopAdditionsAndNativeTimer},
         {"ScopeGuard and Deadline", &testScopeGuardAndDeadline},
         {"LruCache, BinaryStream, and Log", &testLruCacheAndBinaryStreamAndLog},
