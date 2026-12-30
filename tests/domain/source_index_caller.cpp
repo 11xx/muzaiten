@@ -11259,6 +11259,34 @@ int qualifyBindingRootCoverage()
     return 0;
 }
 
+// Discarding a requested reread leaves the earlier capture current.
+void discardedReread(muzaiten::test::ProcessCoordinator &process, const d::HistoryPath &path,
+    const std::string &root, const Captured &file)
+{
+    auto &owner = *process;
+    const auto playable = [&] {
+        const auto entry = process->sourceIndex()->find(file.capture.recording);
+        if (!entry) return false;
+        const auto source = std::ranges::find_if(entry->sources,
+            [&](const auto &row) { return row.accepted.id == file.placement.handle.file; });
+        return source != entry->sources.end()
+            && std::get<d::LocalSourceAddress>(source->address).managedPresent == true;
+    };
+    require(playable(), "The captured file was not playable before the reread");
+    const auto scan = take(submit<d::CoreCommandOutcome>(owner, d::CoreCommand{
+        "discarded-reread-root", d::BeginFileScan{root}, {}}));
+    take(submit<d::CoreCommandOutcome>(owner, d::CoreCommand{"discarded-reread-request",
+        d::UpdateFilePlacements{*scan.fileScan, {{file.placement.relativePath, file.placement.handle.version,
+            file.placement.signature, true}}}, {}}));
+    require(!playable(), "The requested reread did not hold back the file");
+    take(submit<d::CoreCommandOutcome>(owner, d::CoreCommand{
+        "discarded-reread", d::ClearPendingFileCaptures{}, {}}));
+    require(playable(), "Discarding the reread left the unchanged file unavailable");
+    process.reset();
+    process = open(path, d::DomainOpen::ExistingPair);
+    require(playable(), "The discarded reread left the file unavailable after a restart");
+}
+
 int qualifyScan()
 {
     nt::TempDir scratch;
@@ -11558,6 +11586,9 @@ int qualifyScan()
             "Second local recording identity changed at restart");
         reopened.stop();
     }
+    owner = open(path, d::DomainOpen::ExistingPair);
+    discardedReread(owner, path, dirPath(album), capture(corePath, dirPath(album), "a.flac"));
+    owner.reset();
     qualifiesSharing(corePath, forced, dirPath(dirPath(scratch)));
     creditAndSlotCorrections(profile, path, generation, dirPath(dirPath(scratch)));
     owner = open(path, d::DomainOpen::ExistingPair);
