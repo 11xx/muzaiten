@@ -58,6 +58,7 @@ constexpr auto kUuidRedirectNew = "33333333-4444-4555-8666-777777777777";
 constexpr auto kUuidRateLimited = "44444444-5555-4666-8777-888888888888";
 constexpr auto kUuidNotFound = "55555555-6666-4777-8888-999999999999";
 constexpr auto kUuidUnavailable = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+constexpr auto kUuidDropped = "88888888-9999-4aaa-8bbb-cccccccccccc";
 constexpr auto kAcoustIdTrack = "77777777-8888-4999-8aaa-bbbbbbbbbbbb";
 
 std::int64_t currentEpochMs()
@@ -222,6 +223,8 @@ public:
     std::string acoustIdUrl() const { return "http://127.0.0.1:" + std::to_string(port()) + "/v2/lookup"; }
     int rateLimitHits() const { return m_rateLimitHits.load(); }
     int etagNotModifiedHits() const { return m_etagHits.load(); }
+    int droppedHits() const { return m_droppedHits.load(); }
+    int acoustIdHits() const { return m_acoustIdHits.load(); }
 
 private:
     void writeResponse(nt::TestSocket *socket, int status, std::string_view reason,
@@ -266,6 +269,13 @@ private:
         }
 
         if (method == "POST" && target.starts_with("/v2/lookup")) {
+            // The first lookup loses its connection and the second meets a busy service.
+            const int hit = ++m_acoustIdHits;
+            if (hit == 1) return;
+            if (hit == 2) {
+                writeResponse(socket, 503, "Service Unavailable", R"({"status":"error"})", {{"Retry-After", "0"}});
+                return;
+            }
             const auto form = parseFormQuery(body);
             const auto clientIt = form.find("client");
             const auto fpIt = form.find("fingerprint");
@@ -314,6 +324,13 @@ private:
             writeResponse(socket, 200, "OK", resp);
             return;
         }
+        if (method == "GET" && path == std::string("/ws/2/recording/") + kUuidDropped) {
+            if (++m_droppedHits == 1) return;
+            const std::string resp = std::string(R"({"id":")") + kUuidDropped
+                + R"(","title":"Recovered After Disconnect","length":12000})";
+            writeResponse(socket, 200, "OK", resp);
+            return;
+        }
         if (method == "GET" && path == std::string("/ws/2/recording/") + kUuidNotFound) {
             writeResponse(socket, 404, "Not Found", R"({"error":"Not Found"})");
             return;
@@ -331,6 +348,8 @@ private:
     std::atomic<std::uint16_t> m_port{0};
     std::atomic<int> m_rateLimitHits{0};
     std::atomic<int> m_etagHits{0};
+    std::atomic<int> m_droppedHits{0};
+    std::atomic<int> m_acoustIdHits{0};
 };
 
 std::string melodyExpr()
@@ -498,11 +517,13 @@ public:
         NT_CASE(musicBrainzFourOutcomesRetryAndEtagCache)
         NT_CASE(picardTaggedMultiCodecUnifiesUnderAuthorityUuidV8AndMahafInterop)
         NT_CASE(optInAcoustIdLookupEmitsCandidateLinksOnly)
+        NT_CASE(unreachableServiceEndsABatchSoon)
     NT_END_SUITE()
 
     void musicBrainzFourOutcomesRetryAndEtagCache();
     void picardTaggedMultiCodecUnifiesUnderAuthorityUuidV8AndMahafInterop();
     void optInAcoustIdLookupEmitsCandidateLinksOnly();
+    void unreachableServiceEndsABatchSoon();
 };
 
 void CoreAuthorityResolverTest::musicBrainzFourOutcomesRetryAndEtagCache()
@@ -590,6 +611,15 @@ void CoreAuthorityResolverTest::musicBrainzFourOutcomesRetryAndEtagCache()
     NT_VERIFY(!rlArr.empty());
     NT_COMPARE(muzaiten::native::getInt(rlArr.front(), "retries"), 1);
 
+    // A connection closed without a response -> another attempt.
+    NT_COMPARE(runTool(ctlBin, {"--json", "authority", "resolve",
+        "--mbid", kUuidDropped,
+        "--base-url", server.musicBrainzBaseUrl(),
+        "--cache-dir", cacheDir, "--min-interval-ms", "0"}, out, err), 0);
+    resJson = parseObj(out);
+    NT_VERIFY2(muzaiten::native::getInt(resJson, "same") == 1, out);
+    NT_COMPARE(server.droppedHits(), 2);
+
     // 5. 404 -> not-found (no resolved, no identified-by link)
     NT_COMPARE(runTool(ctlBin, {"--json", "authority", "resolve",
         "--mbid", kUuidNotFound,
@@ -613,7 +643,7 @@ void CoreAuthorityResolverTest::musicBrainzFourOutcomesRetryAndEtagCache()
     NT_COMPARE(runTool(ctlBin, {"--json", "authority", "status"}, out, err), 0);
     const Json statusJson = parseObj(out);
     NT_VERIFY(muzaiten::native::getBool(statusJson, "ok"));
-    NT_VERIFY(muzaiten::native::getInt(statusJson, "resolved_same") >= 3); // kUuidSame, kUuidRedirectNew, kUuidRateLimited
+    NT_VERIFY(muzaiten::native::getInt(statusJson, "resolved_same") >= 4); // kUuidSame, kUuidRedirectNew, kUuidRateLimited, kUuidDropped
     NT_COMPARE(muzaiten::native::getInt(statusJson, "resolved_redirect"), 1);
     NT_COMPARE(muzaiten::native::getInt(statusJson, "resolved_not_found"), 1);
     NT_COMPARE(muzaiten::native::getInt(statusJson, "resolved_unavailable"), 1);
@@ -844,6 +874,7 @@ void CoreAuthorityResolverTest::optInAcoustIdLookupEmitsCandidateLinksOnly()
         "--min-interval-ms", "0"}, out, err), 0);
     const Json lookupJson = parseObj(out);
     NT_VERIFY2(muzaiten::native::getBool(lookupJson, "ok"), out);
+    NT_COMPARE(server.acoustIdHits(), 3);
     NT_COMPARE(muzaiten::native::getInt(lookupJson, "looked_up"), 1);
     NT_COMPARE(muzaiten::native::getInt(lookupJson, "candidate_links_added"), 2);
 
@@ -865,6 +896,28 @@ void CoreAuthorityResolverTest::optInAcoustIdLookupEmitsCandidateLinksOnly()
         NT_VERIFY(status.has_value());
         NT_COMPARE(status->candidateAcoustIdLinks, std::size_t{2});
     }
+}
+
+void CoreAuthorityResolverTest::unreachableServiceEndsABatchSoon()
+{
+    std::uint16_t closedPort = 0;
+    {
+        nt::TestTcpServer server;
+        NT_VERIFY(server.listen(0));
+        closedPort = server.serverPort();
+    }
+    authority::MusicBrainzConfig config;
+    config.baseUrl = "http://127.0.0.1:" + std::to_string(closedPort) + "/ws/2";
+    config.minIntervalMs = 0;
+    config.maxRetries = 1;
+    authority::AuthorityClient client;
+    const auto first = client.resolveMusicBrainzRecording(kUuidSame, config);
+    NT_COMPARE(first.outcome, std::string("unavailable"));
+    NT_COMPARE(first.retries, 1);
+    // The rest of a batch does not repeat the wait for a service that is out of reach.
+    const auto second = client.resolveMusicBrainzRecording(kUuidNotFound, config);
+    NT_COMPARE(second.outcome, std::string("unavailable"));
+    NT_COMPARE(second.retries, 0);
 }
 
 NT_MAIN(CoreAuthorityResolverTest)
