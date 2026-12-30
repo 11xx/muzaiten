@@ -1,3 +1,5 @@
+#include "app/StoreFile.h"
+#include "features/QueryEmbedding.h"
 #include "indexer/Dsp.h"
 #include "native/Json.h"
 #include "native/SqliteDb.h"
@@ -30,6 +32,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+class StoreFixtureFile {
+public:
+    static StoreFile at(std::string path) { return StoreFile(std::move(path)); }
+};
+
 class IndexerScanTest final {
 public:
     NT_SUITE(IndexerScanTest)
@@ -46,6 +53,7 @@ public:
         NT_CASE(schemaV3StoreUpgradesInPlaceKeepingFeatureRows)
         NT_CASE(interruptedSemanticMigrationResumesWithoutDuplicateRows)
         NT_CASE(providerStatusAllowsSlowModelInspection)
+        NT_CASE(searchTextIsNeverAnOption)
         NT_CASE(forcedRefreshCopiesWithoutTouchingAudio)
         NT_CASE(orphanedFileFeatureRowsAreSwept)
         NT_CASE(decodeCeilingReportsOversizedWithoutPartialWrite)
@@ -70,6 +78,7 @@ public:
     void schemaV3StoreUpgradesInPlaceKeepingFeatureRows();
     void interruptedSemanticMigrationResumesWithoutDuplicateRows();
     void providerStatusAllowsSlowModelInspection();
+    void searchTextIsNeverAnOption();
     void forcedRefreshCopiesWithoutTouchingAudio();
     void orphanedFileFeatureRowsAreSwept();
     void decodeCeilingReportsOversizedWithoutPartialWrite();
@@ -1943,6 +1952,36 @@ print(json.dumps({"protocol_version": 1, "request_id": request["request_id"],
     const Json result = parseJsonObjectChecked(stdoutBytes);
     NT_COMPARE(muzaiten::native::getString(muzaiten::native::getObjectOrEmpty(result, "semantic"), "state"),
                std::string("provider-ready"));
+}
+
+// Claim: the text of a sound search reaches the provider as typed, also when
+// it looks like an option of the helper command.
+void IndexerScanTest::searchTextIsNeverAnOption()
+{
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    const std::string provider = dir.filePathString("provider");
+    NT_VERIFY(nt::writeFile(provider, R"PY(#!/usr/bin/env python3
+import json, sys
+request = json.load(sys.stdin)
+result = {"capability": "clap", "protocol_versions": [1], "operations": ["capabilities", "query"],
+          "vector": [1.0, 0.0], "text": request["parameters"].get("text")}
+print(json.dumps({"protocol_version": 1, "request_id": request["request_id"], "event": "result", "result": result}))
+)PY"));
+    NT_COMPARE(::chmod(provider.c_str(), 0700), 0);
+    // The search looks for the helper beside its own program, then on PATH.
+    NT_VERIFY(dir.mkpath("bin"));
+    std::filesystem::create_symlink(muzaitenIndexPath(), dir.filePath("bin/muzaiten"));
+    nt::ScopedEnv path("PATH", dir.filePathString("bin") + ":" + std::getenv("PATH"));
+    nt::ScopedEnv profile("MUZAITEN_STATE_ROOT", dir.filePathString("profile"));
+    nt::ScopedEnv candidate("MUZAITEN_FEATURES_CLAP", provider);
+    const StoreFile settings = StoreFixtureFile::at(dir.filePathString("profile/state.sqlite"));
+    for (const std::string text : {"quiet piano", "-- soft drones --", "--", "--json", "--provider"}) {
+        const auto result = QueryEmbedding::viaFeatures(
+            text, settings, dir.filePathString("profile/features.sqlite"), 20'000);
+        NT_VERIFY2(result.ok(), text + ": " + result.error);
+        NT_COMPARE(muzaiten::native::getString(result.metadata, "text"), text);
+    }
 }
 
 void IndexerScanTest::forcedRefreshCopiesWithoutTouchingAudio()

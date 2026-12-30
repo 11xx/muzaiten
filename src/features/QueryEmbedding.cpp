@@ -194,7 +194,7 @@ Result viaFeatures(const std::string &text, const StoreFile &settings, const std
     spec.args = {
         "features",
         "query",
-        text,
+        "--text=" + text,
         "--json",
         "--state",
         settings.path(),
