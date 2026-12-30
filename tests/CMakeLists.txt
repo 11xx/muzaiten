@@ -1149,6 +1149,9 @@ set_tests_properties(test_headless_runtime_sliced_ipc PROPERTIES
     TIMEOUT 120
     ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
+add_test(NAME test_extension_kit COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_kit.py" "${MUZAITEN_RUNTIME_SYMLINK}" "$<TARGET_FILE:muzaiten>")
+set_tests_properties(test_extension_kit PROPERTIES TIMEOUT 60)
 
 muzaiten_add_native_test(
     TARGET test_runtime_ipc_client
