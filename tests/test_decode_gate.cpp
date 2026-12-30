@@ -208,7 +208,9 @@ void TestDecodeGate::reservedNeverExceedsBudgetOrOneTrack()
             for (int track = 0; track < 40; ++track) {
                 // One track in ten is larger than the whole budget.
                 const std::int64_t actual = track % 10 == 3 ? 1400 : sizes(random);
-                std::int64_t estimate = actual / 3;
+                // Exercise exclusive admission even if the workers run serially.
+                const bool knownLarge = track == 3;
+                std::int64_t estimate = knownLarge ? actual : actual / 3;
                 while (true) {
                     std::optional<DecodeGate::Permit> permit = gate.admit(estimate, neverStop);
                     bool yielded = false;
@@ -242,7 +244,7 @@ void TestDecodeGate::reservedNeverExceedsBudgetOrOneTrack()
         "peak " + std::to_string(stats.peakReservedBytes)
             + ", budget " + std::to_string(kBudget)
             + ", largest track " + std::to_string(largest.load()));
-    NT_VERIFY(stats.exclusiveAdmissions > 0 || stats.yields > 0);
+    NT_VERIFY(stats.exclusiveAdmissions >= 8);
 }
 
 // Claim: a permit returns its bytes when an error unwinds its scope, and a
