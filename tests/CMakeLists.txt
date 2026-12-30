@@ -723,6 +723,15 @@ muzaiten_add_native_helper(
     LIBS testlib::runtime
 )
 
+# Native half of tools/scan-benchmark. Built by default but not registered with
+# CTest: its timings need a generated library and an otherwise idle machine.
+muzaiten_add_native_helper(
+    TARGET bench_scan
+    LINK_TEST_RUNNER
+    SOURCES bench_scan.cpp
+    LIBS testlib::runtime testlib::domain testlib::scanner testlib::db testlib::core
+)
+
 muzaiten_add_native_helper(
     TARGET features_cancel_fixture
     SOURCES features_cancel_fixture.cpp ../src/indexer/FeaturesPack.cpp
@@ -979,6 +988,10 @@ add_test(NAME test_features_pack
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_features_pack.py $<TARGET_FILE:muzaiten>
             --scratch ${CMAKE_CURRENT_BINARY_DIR}/test_features_pack)
 set_tests_properties(test_features_pack PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+add_test(NAME test_scan_library
+    COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_CURRENT_SOURCE_DIR}/check_scan_library.py
+)
+set_tests_properties(test_scan_library PROPERTIES TIMEOUT 120)
 add_test(NAME test_version
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_version.py
 )
