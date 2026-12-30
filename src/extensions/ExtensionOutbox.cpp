@@ -1045,6 +1045,27 @@ void ExtensionOutbox::acknowledge(std::string extension, std::vector<std::int64_
     });
 }
 
+void ExtensionOutbox::checkWritable(Completion done)
+{
+    auto *ownerLoop = m_ownerLoop;
+    const auto alive = m_alive.token();
+    {
+        std::scoped_lock lock(m_stopMutex);
+        if (m_closed) { complete(*ownerLoop, alive, std::move(done), false, storeError(false)); return; }
+    }
+    auto *worker = m_worker.get();
+    m_workerLoop.post([worker, ownerLoop, alive, done = std::move(done)]() mutable {
+        bool ok = false;
+        if (worker->ready) {
+            if (auto tx = SqliteTransaction::begin(worker->db, SqliteTransaction::Mode::Immediate)) {
+                ok = worker->exec("PRAGMA user_version=" + std::to_string(currentSchemaVersion))
+                    && tx->commit().has_value();
+            }
+        }
+        if (alive.alive()) complete(*ownerLoop, alive, std::move(done), ok, storeError(ok));
+    });
+}
+
 void ExtensionOutbox::backlogs(std::function<void(std::vector<ExtensionBacklog>, std::string)> done)
 {
     auto *ownerLoop = m_ownerLoop;

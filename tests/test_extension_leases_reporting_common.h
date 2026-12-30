@@ -779,6 +779,7 @@ public:
         NT_DATA_CASE(nativeDelayedServiceSource)
         NT_CASE(lateResolveReservesReleaseAtProcessLimit)
         NT_CASE(nativeAdvanceRequiresDurableStart)
+        NT_CASE(refusedReportStoreIsUsedAgainOnceItAcceptsWrites)
         NT_CASE(nativeLoopbackDeliveryRefusesRedirects)
         NT_CASE(activeLoopbackLeaseSurvivesIdleTimeout)
         NT_CASE(loopbackGatewayRangeSeeking)
@@ -816,6 +817,7 @@ public:
     void nativeDelayedServiceSource();
     void lateResolveReservesReleaseAtProcessLimit();
     void nativeAdvanceRequiresDurableStart();
+    void refusedReportStoreIsUsedAgainOnceItAcceptsWrites();
     void nativeLoopbackDeliveryRefusesRedirects();
     void activeLoopbackLeaseSurvivesIdleTimeout();
     void loopbackGatewayRangeSeeking();

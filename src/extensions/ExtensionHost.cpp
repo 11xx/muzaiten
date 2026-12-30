@@ -1510,10 +1510,7 @@ void ExtensionHost::Impl::dispatchNextReportAppend(const std::string &id)
             const bool firstFailure = !current->reportAppendRetrying;
             current->reportAppendRetrying = true;
             ++current->reportAppendFailures;
-            const std::int64_t baseMs = std::max<std::int64_t>(1, timing.maintenanceMs);
-            const int shift = std::min(current->reportAppendFailures - 1, 4);
-            const std::int64_t delayMs = std::min<std::int64_t>(baseMs << shift, std::max<std::int64_t>(baseMs, 15000));
-            current->nextReportAppendRetryMs = monotonicNow() + delayMs;
+            current->nextReportAppendRetryMs = monotonicNow() + storageRetryDelayMs(current->reportAppendFailures);
             if (shuttingDown) {
                 current->shutdownReportAppendFailed = true;
                 shutdownStorageClean = false;
@@ -1523,6 +1520,29 @@ void ExtensionHost::Impl::dispatchNextReportAppend(const std::string &id)
             syncMaintenanceTimer();
         }
         if (shuttingDown) checkShutdown();
+    });
+}
+
+std::int64_t ExtensionHost::Impl::storageRetryDelayMs(int failures) const
+{
+    const std::int64_t baseMs = std::max<std::int64_t>(1, timing.maintenanceMs);
+    const int shift = std::clamp(failures - 1, 0, 4);
+    return std::min<std::int64_t>(baseMs << shift, std::max<std::int64_t>(baseMs, 15000));
+}
+
+// A queued report proves recovery when its own retry succeeds. Every other
+// failed write or read leaves nothing to retry, so the store is asked directly.
+void ExtensionHost::Impl::checkStorage()
+{
+    if (!initialized || outboxClosing || outboxClosed || shuttingDown || storageHealthy || storageCheckRunning
+        || monotonicNow() < nextStorageCheckMs
+        || std::ranges::any_of(entries, [](const auto &kv) { return kv.second.reportAppendRetrying; })) return;
+    storageCheckRunning = true;
+    outbox.checkWritable([this](bool ok, std::string) {
+        storageCheckRunning = false;
+        if (ok) recoverStorageHealth();
+        else nextStorageCheckMs = monotonicNow() + storageRetryDelayMs(++storageCheckFailures);
+        syncMaintenanceTimer();
     });
 }
 
@@ -1536,12 +1556,15 @@ void ExtensionHost::Impl::recoverStorageHealth()
     for (auto &[id, entry] : entries) {
         if (entry.manifest.status.lastError == previousError)
             entry.manifest.status.lastError.clear();
+        entry.wakeFailed = false;
     }
     storageHealthy = true;
+    storageRecoveredMs = monotonicNow();
     if (!shuttingDown) {
         q->extensionsChanged();
         refresh();
         scheduleCredentialCleanup();
+        scheduleWakes();
     }
     for (auto &[id, entry] : entries) {
         if (entry.ackWanted > entry.lastAck && !entry.ackWriting
@@ -2091,11 +2114,20 @@ void ExtensionHost::Impl::consumeWake(Entry &entry)
 
 void ExtensionHost::Impl::storageFailure(const std::string &problem)
 {
-    storageHealthy = false;
+    // A store that accepts the check and still fails real work is asked less
+    // and less often, and repeats no notice.
+    const std::int64_t nowMs = monotonicNow();
+    const bool relapsed = storageRecoveredMs && nowMs - *storageRecoveredMs < 60000;
+    if (std::exchange(storageHealthy, false)) {
+        storageCheckFailures = relapsed ? storageCheckFailures + 1 : 1;
+        nextStorageCheckMs = nowMs + storageRetryDelayMs(storageCheckFailures);
+    }
     storageError = error = problem;
     for (auto &[id, entry] : entries) entry.manifest.status.lastError = problem;
-    q->notice(problem, 12000);
+    if (!relapsed || problem != storageNotice) q->notice(problem, 12000);
+    storageNotice = problem;
     q->extensionsChanged();
+    syncMaintenanceTimer();
 }
 
 void ExtensionHost::Impl::refresh()
@@ -2813,6 +2845,7 @@ void ExtensionHost::Impl::writeAck(const std::string &id, std::uint64_t generati
 bool ExtensionHost::Impl::needsMaintenance() const
 {
     if (shuttingDown) return false;
+    if (initialized && !storageHealthy && !outboxClosing && !outboxClosed) return true;
     for (const auto &[id, entry] : entries) {
         if (entry.helloRetries || !entry.pendingScoped.empty()) return true;
         if (!entry.pendingReportAppends.empty()) return true;
@@ -2896,6 +2929,7 @@ void ExtensionHost::Impl::tick()
             entry.process->stop();
         }
     }
+    checkStorage();
     syncMaintenanceTimer();
 }
 
