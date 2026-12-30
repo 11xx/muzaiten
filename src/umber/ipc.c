@@ -10882,15 +10882,17 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
             s->state_version++;
             return true;
         }
-        if (pr.kind == REQ_REPEAT) {
-            s->repeat_ipc_unsupported = true;
-            snprintf(s->last_event, sizeof(s->last_event), "repeat: local fallback (%s)", err);
-            s->state_version++;
-            return true;
-        }
-        if (pr.kind == REQ_SHUFFLE) {
-            s->shuffle_ipc_unsupported = true;
-            snprintf(s->last_event, sizeof(s->last_event), "shuffle: local fallback (%s)", err);
+        if (pr.kind == REQ_REPEAT || pr.kind == REQ_SHUFFLE) {
+            const bool repeat = pr.kind == REQ_REPEAT;
+            if (strcmp(code, "unknown-command") == 0 || strncasecmp(err, "unknown command", 15U) == 0) {
+                if (repeat) s->repeat_ipc_unsupported = true;
+                else s->shuffle_ipc_unsupported = true;
+                snprintf(s->last_event, sizeof(s->last_event), "%s: local fallback (%s)",
+                         repeat ? "repeat" : "shuffle", err);
+            } else {
+                /* The mode was shown before the player agreed to it. */
+                (void)mzt_ipc_fetch_status(c);
+            }
             s->state_version++;
             return true;
         }
