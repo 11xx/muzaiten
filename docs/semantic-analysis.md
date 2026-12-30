@@ -33,7 +33,8 @@ library's analysis results. Installing the tool doesn't download the model.
    download size. Upgrading to the full model reuses valid audio files.
 3. Turn on **Generate semantic/audio-similarity features** and choose
    **Start Analysis**. Songs become available for comparison as the
-   analysis finishes them.
+   analysis finishes them. A song that can't be decoded is left out, and the
+   next analysis tries it again.
 
 Use **Library > Semantic search...** to describe the music. Text search
 needs the text part of the model and analyzed songs. Neither a scan nor
