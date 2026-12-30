@@ -11,8 +11,8 @@
 # They are passed to CMake only through the configure environment (never as -D
 # cache arguments) and cleared before compilation and packaging. Leaving both
 # empty ships without default credentials until the user configures their own in
-# the app. See docs/internals/releasing.md for the key-embedding threat model — the
-# compiled values are XOR-obfuscated but recoverable, so only maintainer-built
+# the app. See docs/internals/releasing.md for the key-embedding threat model.
+# The compiled values are XOR-obfuscated but recoverable, so only maintainer-built
 # -bin/release artifacts should carry real keys.
 set -euo pipefail
 

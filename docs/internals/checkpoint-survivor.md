@@ -318,8 +318,8 @@ explicit `--link-listeners` confirmation mints an accepted `same-listener`
 link, and foreign listeners remain strictly separate. Activation refuses with
 exit status 4 while a running `muzaiten` instance holds `state/muzaiten.lock`,
 a process holds the state directory lease or a coordinator holds the prior
-generation lease, and refuses stale confirmations whose `PRIOR_GENERATION` no
-longer matches `selected.cbor`.
+generation lease, and refuses stale confirmations whose `PRIOR_GENERATION`
+differs from `selected.cbor`.
 For a legacy adoption, add `--bridge-successor` with the `legacy_adoption`
 generation returned by the used-installation preview. The new generation
 keeps the local delivery ledger and the prior generation keeps its edits.

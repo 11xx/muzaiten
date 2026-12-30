@@ -443,7 +443,8 @@ Preview reads the adopted library, active playlists, and current and saved
 queues. It lists unresolved local bindings with a verified scan capture,
 compares legacy and current file metadata, and prints a review digest. Use
 `--json` for structured output with schema `muzaiten-legacy-relink/1`.
-The default includes pairs with matching size and whole-second modification
+The default (`--compatible-only` on preview) includes pairs with matching
+size and whole-second modification
 time and durations within 50 ms when both are known. Use
 `--include-differing` on both commands to review and accept pairs with
 differences. Tags help identify the files during review.

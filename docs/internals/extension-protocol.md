@@ -303,7 +303,7 @@ single-line plain text. Without declarations, the desktop offers
 approved fingerprint. The desktop starts a stopped helper when the user
 opens a destination with a retained account. At catalogue-triggered
 startup, `connections.open` may resume that account only. A user can
-authorize a new connection with **Connect** in the Extensions dialog.
+start sign-in through [Manage extensions](../extensions.md#sign-in-and-choose-an-account).
 Desktop queries wait for `ready` scoped to the bound connection.
 
 | Method | Additional request members | Additional result members |
@@ -779,7 +779,7 @@ The `auth.interaction` grant authorizes the three sign-in methods on protocol
 1. The desktop can start sign-in for an approved, ready helper with a current
 `connections.open` binding. A scoped `auth.interaction` readiness of
 `unavailable` takes precedence over global readiness. The user starts the
-flow from **Sign in…** in the Extensions manager. The helper can report
+flow from **Sign in...** in the Extensions manager. The helper can report
 `needs-sign-in` without opening a prompt. The `secrets` capability has a
 separate contract.
 
@@ -1448,7 +1448,6 @@ preserve their identity through restore. Reassociating them with an account
 requires a new user grant.
 
 The host sends a `connection.retired` notification naming the retired connection and generation. Its cursors, tickets, leases and pending requests become stale immediately. Binding a replacement account requires a fresh `connections.open`. Durable owed work keeps the original account context. On restart, `work.status` may report a positive `pending` count even after every local event was acknowledged. Its `unknown` count is the subset awaiting evidence of an upstream result. Neither count authorizes an attempt against a different account.
-
 
 ### Catalogue identity and replay
 

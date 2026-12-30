@@ -7,6 +7,9 @@ Visible controls expose names, roles, bounds, selection and keyboard focus. A
 modal surface owns the accessible controls until it closes. An unregistered
 desktop does not build a control tree unless an agent connection was requested.
 
+The demo fixture skips ordinary session persistence. Explicit image and
+scene captures still write files.
+
 The optional json-c transport accepts Mahaf desktop protocol requests. Enable
 it explicitly on a new instance with an unused absolute socket path in a private
 directory. The socket has mode 0600 and accepts local peers with the same user
@@ -90,7 +93,9 @@ Use `muzaiten gui --open-dialog playback-profile` to start in a dialog.
 adjustment. `--glass-mode full|reduced|fallback` sets the quality explicitly.
 `MUZAITEN_VK_PRESENT_MODE=fifo|mailbox` overrides `MUZAITEN_VK_VSYNC`.
 Use `--verbose` for diagnostics and `--debug-telemetry` for saved event
-logs. Review logs and captures for private information before sharing.
+logs. `MUZAITEN_LOG` selects log categories, `MUZAITEN_STARTUP_TIMING=1`
+enables runtime startup timing and `MUZAITEN_ARTWORK_TIMING=1` controls
+desktop artwork timing. Review logs and captures before sharing.
 
 ## Time playback from request to first sound
 

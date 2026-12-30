@@ -22,34 +22,22 @@ The desktop entry, icon, and metainfo are installed by the normal CMake
 `install()` rules, so `cmake --install` (and therefore every package below) drops
 full freedesktop integration into the prefix.
 
-## Package naming (recommendation)
+## Package names
 
-Reserve all three names, `muzaiten`, `muzaiten-bin`, `muzaiten-git`, but
-**publish only `muzaiten-bin` and `muzaiten-git`** for now:
+- `muzaiten-git` builds the development branch with empty Last.fm defaults.
+- `muzaiten-bin` installs the maintainer-built archive with the embedded key.
+- The bare `muzaiten` name is reserved for a tagged source release.
 
-- **`muzaiten-git`**, builds the latest commit from source. Best for people who
-  want to build it themselves; it ships **no** embedded Last.fm key (users add
-  their own in-app).
-- **`muzaiten-bin`**, the maintainer-built prebuilt binary, with the embedded
-  Last.fm key.
-- **`muzaiten`** (no suffix), by AUR convention this is a *versioned source
-  release* (a build of a tagged source tarball). muzaiten now has date-tagged
-  releases, but no separate source-release AUR package is maintained yet. Adopt
-  this name only when you want a stable source package distinct from both the
-  prebuilt artifact and the VCS build; until then it would mostly duplicate
-  `-git`.
+The package recipes declare conflicts so only one player package can be
+installed at a time.
 
-So: use the two suffixed names now, and keep the bare `muzaiten` reserved for a
-future tagged-release source package. The three packages `provides`/`conflicts`
-each other, so only one can be installed at a time.
-
-## Last.fm credentials: what "embedded" really means
+## Last.fm build credentials
 
 muzaiten can ship a default Last.fm API key + shared secret so scrobbling works
 out of the box. These are supplied **at configure time** through the
 `MUZAITEN_LASTFM_API_KEY` and `MUZAITEN_LASTFM_SHARED_SECRET` environment
-variables (either both populated or both unset/empty); they never live in the
-source tree, and a build with empty defaults leaves Last.fm inactive until the
+variables (both populated or both empty). A build with empty defaults
+leaves Last.fm inactive until the
 user supplies their own (`History > Manage scrobblers`, then `Last.fm API settings...`, or the
 `LASTFM_API_KEY` / `LASTFM_SHARED_SECRET` runtime env vars).
 
@@ -94,32 +82,12 @@ artifacts and kept out of routine diagnostic surfaces:
   `cmake -LA -N <build>` instead of opening `<build>/private/LastFmBuildCredentials.h`
   or `.env`.
 
-**Is it safe / obfuscated enough? Be honest with yourself: no client-side secret
-is truly secret.** This is a fundamental limitation, not a muzaiten bug, every
-open-source desktop scrobbler (Rhythmbox, Quod Libet, …) ships an app key the
-same way. What muzaiten does and does not do:
-
-- The key/secret are **XOR-obfuscated at compile time** (`LastFmCredentials.cpp`)
-  so the plaintext does **not** appear in a `strings` dump and is only
-  reconstructed in memory at runtime. `build-release.sh` also strips the binary.
-  This defeats casual `strings`/grep scraping and automated key-harvesting bots.
-- It does **not** defeat a determined reverse-engineer: the XOR pad ships in the
-  same binary, so anyone willing to read the disassembly or dump process memory
-  can recover the secret. Treat the embedded key as *public-ish*.
-
-Practical guidance:
-
-1. Only put real keys in artifacts **you** build and control, the release
-   tarball and `muzaiten-bin`. `muzaiten-git` (and any from-source build) ships
-   with empty defaults on purpose.
-2. The Last.fm **API key** is sent on every request and is effectively public
-   anyway. The **shared secret** is the sensitive half; rotate it from your
-   Last.fm API account if you ever see abuse, the embedded value being leaked
-   only lets someone forge requests *as your application*, not access user
-   accounts.
-3. If you would rather not embed anything, ship with empty defaults; users paste
-   their own key once and it is stored in their local config, never in the
-   binary.
+A distributed client cannot keep an embedded application secret private.
+`LastFmCredentials.cpp` obfuscates the defaults at compile time and the
+release script strips the binary. This limits casual inspection. Treat
+the credentials as recoverable and rotate them if abused. Supply them
+only for controlled release builds. Builds with empty defaults accept
+credentials at runtime.
 
 ## Cutting a release
 
@@ -356,16 +324,12 @@ provider retain compatible protocol, capability, generation-fingerprint, and
 publish and verify the matching provider before or together with the native
 release.
 
-GitHub supports dispatch through the web UI, `gh workflow run`, or its REST API,
-so an agent can automate version edits, local gates, pushes, TestPyPI dispatch,
-run monitoring, isolated installation, metadata checks, and attestation
-verification. The workflow accepts the `index` input with `testpypi` or `pypi`.
+The workflow accepts the `index` input with `testpypi` or `pypi`.
 
 ### Dry-running the prebuilt-dist packaging (dev)
 
 Before uploading an artifact and bumping the published `muzaiten-bin` PKGBUILD,
-you can rehearse the whole prebuilt-dist flow against the freshly built tarball,
-no upload, no checksum bookkeeping:
+test the local tarball with the development recipe.
 
 ```sh
 ./packaging/build-release.sh --dev-pkgbuild   # or DEV_PKGBUILD=1 ...
@@ -389,21 +353,20 @@ the actual package locally:
 ( cd dist/aur-dev/muzaiten-dev && makepkg -f )   # then namcap / pacman -Qlp the result
 ```
 
-`dist/` is gitignored, so none of this is published, it only proves the
-prebuilt-dist `package()` produces a correct `/usr` tree before you commit to the
-real release. The dev package mirrors the standard `/usr` tarball, so leave
+Inspect the staged `/usr` tree before publishing. The dev package mirrors
+the standard `/usr` tarball, so leave
 `PREFIX` at its default when generating it (the script warns otherwise).
 
 ### Runtime dependencies
 
-The release tarball and `muzaiten-bin` link dynamically against system
-libraries. The Umber desktop uses SDL3 and the vendored rendering stack.
+The release tarball links dynamically against system libraries. The Umber
+desktop uses SDL3 and the vendored rendering stack.
 The launcher, runtime and desktop are Qt-free. GStreamer loads plugins
 at runtime. Check the [build library list](../distribution.md) against
 the packaged binaries in a clean chroot. Verify FFmpeg, libcurl, utf8proc
 and systemd even where a recipe relies on transitive dependencies. The
 VCS and local development recipes declare qt6-base. The binary recipe
-describes its pinned release, independently of the current build.
+for 2026.10.11 declares qt6-base and qt6-multimedia for that release.
 The installed launcher has a single desktop target, `muzaiten-umber`.
 
 ## Publishing to the AUR

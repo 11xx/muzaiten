@@ -96,9 +96,11 @@ The native orchestrator creates the schema and holds the feature-store
 lock. The provider writes semantic generations, source evidence, vectors,
 neighbors and graph state. It can retire earlier generations.
 
-`muzaiten features query` accepts a selected pair. Refresh and diagnostic
+`muzaiten features query` accepts a selected pair. Refresh, model download and diagnostic
 parsers request `DomainSelection::Unavailable`, so a selected generation can
 cause refusal before the feature path is used, even with an explicit path.
+[AnalysisService](../../src/runtime/AnalysisService.cpp) invokes the same
+refresh and provider-status commands for the desktop.
 
 ## Selected library source evidence
 
@@ -330,7 +332,7 @@ Caveats:
 - Tempo is quantized to the integer-lag grid; small BPM differences are not
   meaningful.
 - Tempo may fold to a half/double octave at extreme BPM.
-- Tempo on non-rhythmic material is unreliable rather than NULL.
+- Weakly rhythmic input can produce an unreliable estimate or NULL.
 
 ## Local feature-pack format
 

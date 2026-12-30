@@ -64,7 +64,7 @@ Additional rules:
 
 ## Example
 
-```json
+```jsonl
 {"playlist":{"name":"Late Night 2019","comment":"from YouTube Takeout"}}
 {"title":"Nightcall","artist":"Kavinsky","album":"OutRun","durationMs":258000,"externalId":"youtube:MV_3Dpw-BRY"}
 {"title":"Resonance","artist":"HOME","durationMs":211000,"externalId":"youtube:8GW6sLrK40k","comment":"synthwave"}

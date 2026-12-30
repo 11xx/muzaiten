@@ -281,7 +281,7 @@ stays pending. The available policies are:
 | `org.muzaiten.recording-mbid-bucket/1` | The complete current bucket qualifies one independently supported recording component with compatible stored durations and no standing objection. |
 | `org.muzaiten.local-move/1` | The selected old root was completely enumerated, the prior locator is gone, and one current candidate has a checked content match with compatible descriptions. |
 | `org.muzaiten.restored-binding/1` | A private bundle carries the exact source assertions from a selected local generation. The selected destination root contains one verified byte-identical file at the affirmed locator. |
-| `org.muzaiten.local-content-match/1` | Local content evidence qualifies a recording match under the [binding policy](../../src/domain/binding/BindingWriter.cpp). |
+| `org.muzaiten.local-content-match/1` | The [binding writer](../../src/domain/binding/BindingWriter.cpp) groups recordings by whole-file or decoded audio evidence and checks compatibility before asserting same-as. |
 
 The runtime reads `core.binding.<policy>/1` in library settings.
 Use the short policy name from the table, without the `org.muzaiten.`
@@ -520,8 +520,7 @@ playlist identity, release rating edits, preference writes and radio depend
 on their Core services. Track stars can display the rating observed in the
 selected file and the active listener rating on its recording. Core panels
 decline release-wide rating actions until a release rating service can
-authorize the edit. MPD, the default legacy
-library and the separate Library Explorer keep their own read routes.
+authorize the edit. MPD, the legacy library and the separate Library Explorer keep their own read routes.
 
 ## Completed file tag observations
 
@@ -773,7 +772,7 @@ URIs against the directory captured for that source. Later imports reclaim
 unpublished and superseded batches in bounded transactions. MPD metadata
 carries no scanner placement, portable recording binding or file authority.
 
-### Generated queue provenance
+## Generated queue provenance
 
 Each generated Queue occurrence retains its own generation source (`via`, such
 as `autoplay`, `radio`, or an owned reverse-DNS token) and canonical `run_*`
