@@ -9168,7 +9168,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             bool has_alb_sel = (ui->selected_album_key[0] != '\0' || ui->selected_album[0] != '\0' || ui->album_marked_count > 0);
             bool is_sel = ui->library_music_explorer
                 ? (aidx == expanded_album_idx)
-                : (alb_match || is_marked || (!has_alb_sel && i == 0));
+                : (alb_match || is_marked || (!has_alb_sel && aidx == 0));
             bool hov = mouse_in_alb && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
             if (mzt_hover_hit(ui, &b, mouse_in_alb)) {
                 ui->hover_text = mzt_arena_printf(ui, "%d track%s\n%s", al->track_count,
