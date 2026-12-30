@@ -2655,7 +2655,7 @@ static dlg_chrome_palette dlg_palette(const mzt_theme *th) {
             .field_disabled_bg = MZT_RGBA(42, 42, 44, 255),
             .ink = MZT_RGBA(246, 245, 244, 255),
             .secondary_ink = MZT_RGBA(191, 193, 197, 255),
-            .muted_ink = MZT_RGBA(138, 140, 146, 255),
+            .muted_ink = th->text_muted,
             .line = MZT_RGBA(81, 81, 81, 255),
             .faint = MZT_RGBA(69, 69, 69, 255),
             .field_hover_line = MZT_RGBA(112, 114, 120, 255),
@@ -2681,7 +2681,7 @@ static dlg_chrome_palette dlg_palette(const mzt_theme *th) {
             .switch_on = MZT_RGBA(53, 132, 228, 255),
             .switch_knob = MZT_RGBA(255, 255, 255, 255),
             .on_accent = MZT_RGBA(255, 255, 255, 255),
-            .err_ink = MZT_RGBA(252, 133, 142, 255),
+            .err_ink = MZT_RGBA(253, 150, 158, 255),
         };
     }
     return (dlg_chrome_palette){
@@ -2693,7 +2693,7 @@ static dlg_chrome_palette dlg_palette(const mzt_theme *th) {
         .field_disabled_bg = MZT_RGBA(243, 242, 240, 255),
         .ink = MZT_RGBA(36, 36, 36, 255),
         .secondary_ink = MZT_RGBA(98, 100, 107, 255),
-        .muted_ink = MZT_RGBA(134, 136, 142, 255),
+        .muted_ink = (th != NULL ? th : mzt_theme_get(MZT_THEME_LIGHT))->text_muted,
         .line = MZT_RGBA(222, 222, 220, 255),
         .faint = MZT_RGBA(236, 235, 233, 255),
         .field_hover_line = MZT_RGBA(186, 186, 184, 255),
@@ -12093,7 +12093,8 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         }
         return true;
     case DACT_TI_RESET: {
-        static const int DEF_TI_OP[6] = {90, 55, 55, 42, 42, 36};
+        mzt_layout_config preset;
+        mzt_layout_apply_preset(&preset, ui->layout.preset);
         static const int DEF_TI_SZ[6] = {1, 0, 0, 0, 0, -1};
         const mzt_layout_config prev = ui->layout;
         const bool prev_allow = ui->allow_legacy_overflow;
@@ -12108,7 +12109,7 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         for (int i = 0; i < 6; ++i) {
             ui->layout.ti_field_order[i] = i;
             ui->layout.ti_field_visible[i] = true;
-            ui->layout.ti_field_opacity[i] = DEF_TI_OP[i];
+            ui->layout.ti_field_opacity[i] = preset.ti_field_opacity[i];
             ui->layout.ti_field_size[i] = DEF_TI_SZ[i];
         }
         for (int i = 0; i < MZT_TI_META_COUNT; ++i) {

@@ -9111,7 +9111,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             if (ent->subtitle[0] != '\0') {
                 label.field = 1;
                 emit_label(ui, label, (uint32_t)nid, &l2, ent->subtitle, STYLE_CAPTION,
-                              sel ? MZT_RGBA(255, 255, 255, 210) : th->text_muted, false, false, pl_clip);
+                              sel ? th->text_on_accent : th->text_muted, false, false, pl_clip);
             }
         }
         if (has_pl_vp) {
@@ -9222,7 +9222,8 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                               gishur_attach_idx_invalid(), 0U};
             caption.field = 1;
             emit_label(ui, caption, (uint32_t)tid, &dtb, al->release_date[0] ? al->release_date : al->year,
-                          STYLE_CAPTION, th->text_muted, alb_align_center, alb_align_right, aclip);
+                          STYLE_CAPTION, is_sel ? th->text_secondary : th->text_muted,
+                          alb_align_center, alb_align_right, aclip);
 
             float star_y = cov.y + cov.height + 55.0f;
             float star_x0 = alb_align_left ? (b.x + 6.0f)

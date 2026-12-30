@@ -198,7 +198,7 @@ void mzt_layout_apply_preset(mzt_layout_config *cfg, mzt_preset preset) {
     cfg->ti_overflow_scroll = true;
     snprintf(cfg->ti_separator, sizeof(cfg->ti_separator), " · ");
     cfg->ti_item_spacing = 1;
-    static const int DEF_TI_OPACITY[6] = {90, 55, 55, 42, 42, 36};
+    static const int DEF_TI_OPACITY[6] = {90, 72, 72, 68, 68, 66};
     static const int DEF_TI_SIZE[6] = {1, 0, 0, 0, 0, -1};
     for (int i = 0; i < 6; ++i) {
         cfg->ti_field_order[i] = i;

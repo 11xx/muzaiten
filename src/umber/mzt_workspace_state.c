@@ -45,14 +45,27 @@ void mzt_workspace_compute_base_hash(const char *base_path, mzt_preset fallback_
     ush_sha256_hex((const unsigned char *)buf, len, out_sha256);
 }
 
-/* Development builds wrote these while the built-in text named the Files layout. */
+/* The built-in text had these hashes while the Track information lines were fainter. Each preset has
+ * two, because development builds wrote another one while that text named the Files layout. */
 static bool is_former_preset_hash(mzt_preset preset, const char *sha256) {
-    static const char *const former[] = {
-        "7075a545f9270016b3fb63675196d7190fe051af6143ad809ec2461f46577dc5",
-        "2620f014b3f04bef0810170b4216a77a1a1ae20cbde80c3e349599560eb1ee54",
-        "83b28b3602f17b0cb41132d88f16eeb2273561e92ed924baadbcbccac8f23e02",
+    static const char *const former[][2] = {
+        {"750babf19b733e76932b49f188d998d936397f76e700348aac07224d853d057b",
+         "7075a545f9270016b3fb63675196d7190fe051af6143ad809ec2461f46577dc5"},
+        {"8f6c0e5f2c58661bf86f311b4924c91ccfe0831e0ac0915acbfbd5f3bd6aac5c",
+         "2620f014b3f04bef0810170b4216a77a1a1ae20cbde80c3e349599560eb1ee54"},
+        {"a41e572e2133427c9aed9c3b0be3d63f8689ea8a0b1a7ce45d5c3187e3069e68",
+         "83b28b3602f17b0cb41132d88f16eeb2273561e92ed924baadbcbccac8f23e02"},
     };
-    return (size_t)preset < sizeof(former) / sizeof(former[0]) && strcmp(former[preset], sha256) == 0;
+    return (size_t)preset < sizeof(former) / sizeof(former[0]) &&
+           (strcmp(former[preset][0], sha256) == 0 || strcmp(former[preset][1], sha256) == 0);
+}
+
+/* Saved adjustments list every value, also those nobody touched. A strength that still has the former
+ * default follows the preset, and one that was chosen stays. */
+static void adopt_text_strength(mzt_layout_config *saved, const mzt_layout_config *preset) {
+    static const int former[] = {90, 55, 55, 42, 42, 36};
+    for (size_t i = 0; i < sizeof(former) / sizeof(former[0]); ++i)
+        if (saved->ti_field_opacity[i] == former[i]) saved->ti_field_opacity[i] = preset->ti_field_opacity[i];
 }
 
 static bool read_whole_file(const char *path, char **out_buf, size_t *out_len) {
@@ -163,14 +176,15 @@ bool mzt_workspace_load(const mzt_paths *paths, const char *base_layout_path,
             break;
         }
 
-        bool sha_matches = (stored_sha[0] != '\0' && strcmp(stored_sha, res.base_layout_sha256) == 0) ||
-                           (!from_disk && is_former_preset_hash(fallback_preset, stored_sha));
+        bool former = !from_disk && is_former_preset_hash(fallback_preset, stored_sha);
+        bool sha_matches = former || (stored_sha[0] != '\0' && strcmp(stored_sha, res.base_layout_sha256) == 0);
         bool path_matches = (stored_path[0] == '\0' || strcmp(stored_path, eff_base) == 0);
 
         if (sha_matches && path_matches && body_start < ws_len) {
             mzt_layout_config delta_cfg = *out_cfg;
             if (mzt_layout_dsl_parse(&delta_cfg, ws_buf + body_start, ws_len - body_start,
                                      ws_path, NULL, 0U)) {
+                if (former) adopt_text_strength(&delta_cfg, out_cfg);
                 *out_cfg = delta_cfg;
                 res.applied_workspace_state = true;
             }

@@ -55,7 +55,7 @@ typedef struct mzt_theme {
     uint32_t text_primary;      /* #242424 / #ebebeb */
     uint32_t text_on_accent;    /* #ffffff */
     uint32_t text_secondary;    /* #5e5c64 / #b5b5b5 */
-    uint32_t text_muted;        /* #8a8a8a / #808080 */
+    uint32_t text_muted;        /* #6c6c6c / #9c9c9c, at least 4.5:1 on every surface */
     uint32_t text_on_sel_secondary; /* >= 4.5:1 readability on row_selected */
 
     uint32_t hairline_dark;     /* separator: #dcdad8 / #1e1e1e */
