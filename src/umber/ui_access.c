@@ -790,10 +790,13 @@ static void files_explorer(mzt_access *a, const char *parent) {
     }
 }
 
-/* The floating message covers whatever lies under it, so it is a node of its own. */
-static void notice(mzt_access *a, const char *root) {
+/* The floating message covers whatever lies under it, so it is the frontmost node.
+ * Only a dialog is drawn over it. OVER is that dialog's box. */
+static void notice(mzt_access *a, const char *root, gishur_box over) {
     const mzt_ui *u = a->ui;
     if (u->active_sheet != MZT_SHEET_NONE || u->drop.collecting) return;
+    gishur_box shared = intersect(popup(u->popup_toast_rect), over);
+    if (shared.width > 0 && shared.height > 0) return;
     if (*u->status_notice)
         node(a, root, popup(u->popup_toast_rect), "frame/notice", "label", u->status_notice, "", ENABLED, 0);
     else if (u->link_notice)
@@ -1649,14 +1652,14 @@ const ush_access_tree *mzt_access_build(mzt_access *a, mzt_ui *ui, const mzt_ipc
     const char *root = node(a, "", (gishur_box){.width=(float)width, .height=(float)height},
                             "frame/window", "window", "Muzaiten", "", ENABLED, 0);
     uint64_t owner = mzt_visible_overlay(ui);
-    /* Dialogs cover the message. Menus and the workspace lie under it. */
-    const bool covered = ui->dlg.active != MZT_DLG_NONE;
-    if (covered) notice(a, root);
-    const size_t before = a->tree.count;
     if (owner) overlay(a, root, owner);
     else workspace(a, root);
-    const bool drawn = a->tree.count > before;
-    if (!covered) notice(a, root);
+    const bool drawn = a->tree.count > 1;
+    gishur_box over = {0};
+    if (ui->dlg.active != MZT_DLG_NONE && drawn)
+        over = (gishur_box){.x = (float)a->nodes[1].x, .y = (float)a->nodes[1].y,
+                            .width = (float)a->nodes[1].width, .height = (float)a->nodes[1].height};
+    notice(a, root, over);
     if (a->failed || (owner && !drawn) || !finish(a)) {
         a->tree.count = 0;
         return NULL;

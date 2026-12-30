@@ -52,6 +52,7 @@ int main(void) {
     mzt_ui_set_open_menu(ui, 8);
     build();
     CHECK(named("Could not save the playlist", "label"));
+    CHECK(tree->nodes[1].flags & USH_ACCESS_MODAL);
     mzt_ui_set_open_menu(ui, -1);
     mzt_ui_set_notice(ui, NULL);
     ui->link_notice = "muzaiten is not running. Click here to start it.";
