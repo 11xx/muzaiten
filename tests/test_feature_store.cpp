@@ -2,7 +2,7 @@
 #include "NativeTestSupport.h"
 #include "features/AnalysisSource.h"
 #include "features/FeatureStore.h"
-#include "indexer/DspVersion.h"
+#include "features/DspVersion.h"
 #include "native/Crypto.h"
 #include "native/SqliteDb.h"
 

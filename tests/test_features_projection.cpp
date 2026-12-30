@@ -5,7 +5,7 @@
 #include "features/AnalysisSource.h"
 #include "features/FeatureStore.h"
 #include "features/FeatureStoreProvenance.h"
-#include "indexer/DspVersion.h"
+#include "features/DspVersion.h"
 #include "native/BinaryStream.h"
 #include "native/Deadline.h"
 #include "native/SqliteDb.h"

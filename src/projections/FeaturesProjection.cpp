@@ -2,7 +2,7 @@
 
 #include "db/SqlUtil.h"
 #include "features/AnalysisSource.h"
-#include "indexer/DspVersion.h"
+#include "features/DspVersion.h"
 #include "native/BinaryStream.h"
 #include "native/SqliteDb.h"
 

@@ -2,9 +2,9 @@
 
 #include "app/StoreGeneration.h"
 #include "db/SqlUtil.h"
+#include "features/DspVersion.h"
 #include "features/FeatureStoreLock.h"
 #include "fs/FilePublish.h"
-#include "indexer/DspVersion.h"
 #include "native/Json.h"
 #include "native/SqliteDb.h"
 #include "native/Utf8.h"
