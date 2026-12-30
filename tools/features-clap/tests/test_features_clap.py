@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import threading
 import sqlite3
 import sys
@@ -311,6 +312,59 @@ def test_scan_rejects_non_positive_batch_size(features_path: Path) -> None:
 
     with pytest.raises(ValueError, match="batch size must be at least 1"):
         scan(features_path, fake, batch_size=0)
+
+
+@pytest.mark.parametrize(
+    ("analyzed_device", "live_device", "reused"),
+    [
+        (55, 55, True),
+        (55, 77, True),
+        (os.makedev(8, 1), os.makedev(8, 1), True),
+        (os.makedev(8, 1), os.makedev(8, 17), False),
+        (55, os.makedev(8, 1), False),
+    ],
+)
+def test_scan_reuses_embeddings_when_an_anonymous_device_is_renumbered(
+    features_path: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    analyzed_device: int,
+    live_device: int,
+    reused: bool,
+) -> None:
+    song = tmp_path / "song.wav"
+    song.write_bytes(b"fixture")
+    info = song.lstat()
+    device = analyzed_device
+
+    class Observed:
+        def __getattr__(self, name: str) -> object:
+            return device if name == "st_dev" else getattr(info, name)
+
+    monkeypatch.setattr(Path, "lstat", lambda _self: Observed())
+    mtime = divmod(info.st_mtime_ns, 1_000_000_000)
+    ctime = divmod(info.st_ctime_ns, 1_000_000_000)
+    version = ":".join(map(str, (info.st_size, *mtime, analyzed_device, info.st_ino, *ctime)))
+    with sqlite3.connect(features_path) as conn:
+        conn.executescript(
+            "CREATE TABLE analysis_file_sources(path TEXT PRIMARY KEY, file_version TEXT NOT NULL,"
+            " content_key TEXT, scalar_version TEXT); DELETE FROM files;"
+        )
+        conn.execute(
+            "INSERT INTO files(path, mtime, size, content_group_id, analyzed_at) VALUES(?, 1, 2, 10, 1)",
+            (str(song),),
+        )
+        conn.execute(
+            "INSERT INTO analysis_file_sources VALUES(?, ?, NULL, NULL)", (str(song), version)
+        )
+    fake = FakeEmbedder({song: (1.0, 0.0)})
+    assert scan(features_path, fake).embedded == 1
+
+    device = live_device
+    assert scan(features_path, fake).embedded == (0 if reused else 1)
+    with db.connect(features_path) as conn:
+        recorded = conn.execute("SELECT COUNT(*) FROM analysis_embedding_sources").fetchone()[0]
+    assert recorded == int(reused)
 
 
 def test_scan_commits_each_completed_batch(features_path: Path) -> None:

@@ -119,7 +119,9 @@ def scan(
             if proof is None or not source.source_is_current():
                 return False
             path, version, key = proof
-            return (path == str(source.path) and version == source.source_version) or bool(key and key == source.source_key)
+            return (
+                path == str(source.path) and db.same_file_version(version, source.source_version)
+            ) or bool(key and key == source.source_key)
 
         pending = [representative for representative in representatives if not reusable(representative)]
         if progress is not None:

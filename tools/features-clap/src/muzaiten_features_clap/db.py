@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import os
 import sqlite3
 import stat
 import sys
@@ -14,6 +15,30 @@ import numpy as np
 SCHEMA_VERSION = 5
 MAX_SCHEMA_VERSION = 5
 NEIGHBOR_ALGORITHM_REVISION = "cosine-blockwise-v1"
+
+
+def same_file_version(stored: str | None, live: str | None) -> bool:
+    """Whether two recorded file versions describe the same file.
+
+    Filesystems without a block device, such as Btrfs, NFS and FUSE, get a new
+    device number on each mount. Two such numbers may differ while every other
+    field agrees. The player applies the same rule to these versions.
+    """
+    if not stored or not live:
+        return False
+    if stored == live:
+        return True
+    left, right = stored.split(":"), live.split(":")
+    if len(left) != 7 or len(right) != 7:
+        return False
+    devices = left.pop(3), right.pop(3)
+    if left != right:
+        return False
+    try:
+        numbers = [int(device) for device in devices]
+    except ValueError:
+        return False
+    return all(number != 0 and os.major(number) == 0 for number in numbers)
 
 
 @dataclass(frozen=True)
@@ -35,7 +60,8 @@ class Representative:
             return False
         mtime = divmod(info.st_mtime_ns, 1_000_000_000)
         ctime = divmod(info.st_ctime_ns, 1_000_000_000)
-        return self.source_version == ":".join(map(str, (info.st_size, *mtime, info.st_dev, info.st_ino, *ctime)))
+        live = ":".join(map(str, (info.st_size, *mtime, info.st_dev, info.st_ino, *ctime)))
+        return same_file_version(self.source_version, live)
 
 
 @dataclass(frozen=True)
