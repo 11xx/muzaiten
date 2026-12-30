@@ -1844,7 +1844,10 @@ void upsertFile(SqliteDb &database, const FileAnalysis &analysis)
         "duration_ms = excluded.duration_ms,"
         "decode_hash = excluded.decode_hash,"
         "chromaprint_fp = excluded.chromaprint_fp,"
-        "content_group_id = NULL,"
+        // The group stands for the sound. A new tag leaves the sound as it was,
+        // and the group id is what embeddings and pinned copies refer to.
+        "content_group_id = CASE WHEN excluded.status = 'ok' AND files.status = 'ok' "
+        "  AND excluded.decode_hash = files.decode_hash THEN files.content_group_id END,"
         "analyzed_at = excluded.analyzed_at,"
         "status = excluded.status;");
     bindQText(query, 1, analysis.candidate.path);

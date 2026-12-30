@@ -203,7 +203,9 @@ The first scan computes those relations across every successful file. Normal
 incremental scans instead treat each unaffected existing group as an already
 known connected component and compare only new or changed files plus all
 members of a changed file's previous group. This preserves exact split, merge,
-and stable-group-id behavior without repeating Chromaprint comparisons between
+and stable-group-id behavior. A changed file with the same `decode_hash`, such as
+one with a new tag, starts from its previous group, so its embeddings and pinned
+copy remain. This works without repeating Chromaprint comparisons between
 unchanged groups. A full regroup remains the recovery path when successful
 ungrouped rows predate the current process, such as after cancellation between
 file analysis and grouping. The incremental path keeps lightweight metadata and
