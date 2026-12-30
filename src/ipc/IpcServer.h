@@ -46,6 +46,10 @@ public:
         int maxPendingDeferredReplies = 32;
         int maxPendingArtworkDeferredReplies = 0; // 0 = auto cap reserving interactive slots
         int maxDeltaBacklog = 64;
+        // Connections beyond this get one "too-many-clients" line and are closed,
+        // so a program that leaks connections cannot use up the file descriptors
+        // that playback and the library need.
+        int maxClients = 256;
     };
 
     enum class DeferCategory {

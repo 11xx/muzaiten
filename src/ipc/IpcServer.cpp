@@ -446,6 +446,7 @@ void IpcServer::setLimits(ClientLimits limits)
         limits.maxPendingArtworkDeferredReplies = 0;
     }
     limits.maxDeltaBacklog = std::max(1, limits.maxDeltaBacklog);
+    limits.maxClients = std::max(1, limits.maxClients);
     m_limits = limits;
 }
 
@@ -1095,6 +1096,7 @@ Json IpcServer::diagnosticsJson(std::uint64_t currentRuntimeRevision) const
             {"max_pending_deferred_replies", m_limits.maxPendingDeferredReplies},
             {"max_pending_artwork_deferred_replies", effectiveArtworkDeferredLimit()},
             {"max_delta_backlog", m_limits.maxDeltaBacklog},
+            {"max_clients", m_limits.maxClients},
         }},
         {"connected_clients", static_cast<int>(m_clients.size())},
         {"subscribed_clients", subscribedClients},
@@ -1352,6 +1354,11 @@ void IpcServer::onNewConnection()
         }
         auto owned = std::make_shared<ClientConnection>(clientFd, m_loop);
         ClientConnection *socket = owned.get();
+        if (m_clients.size() >= static_cast<std::size_t>(m_limits.maxClients)) {
+            (void)socket->writeAndFlush(encodeReply(
+                errorPayload("Too many programs are connected to muzaiten", "too-many-clients")));
+            continue; // closes the connection
+        }
         m_ownedClients.emplace(socket, std::move(owned));
         m_buffers.emplace(socket, std::string{});
         m_replyOrder.emplace(socket, ReplyOrder{});
