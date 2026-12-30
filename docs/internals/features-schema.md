@@ -186,7 +186,12 @@ read-only connection.
 - `content_group_id`: assigned by the indexer after grouping.
 - `status`: `ok`, `decode_failed`, `fp_failed`, or `oversized` (the decode
   passed the per-track `--decode-ceiling`; such a row has no duration,
-  identity or fingerprint, and no scalar row).
+  identity or fingerprint, and no scalar row). A row other than `ok` is final
+  for its size and modification time. A file that cannot be opened or read
+  gets no status: its row stays as it is, the run counts it in `failed`, and
+  the next run tries it again. `meta.decode_failures_verified` marks a store
+  whose `decode_failed` rows were all recorded under this rule. Refresh clears
+  the earlier ones once and tries them again.
 
 ## Grouping
 

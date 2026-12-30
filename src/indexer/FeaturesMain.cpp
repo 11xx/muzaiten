@@ -104,6 +104,9 @@ constexpr const char *kSemanticModel = "laion-clap-music-audioset";
 constexpr const char *kSemanticCheckpoint = "music_audioset_epoch_15_esc_90.14.pt";
 constexpr const char *kSemanticCheckpointSha256 = "fae3e9c087f2909c28a09dc31c8dfcdacbc42ba44c70e972b58c1bd1caf6dedd";
 constexpr const char *kSemanticFeatureRevision = "clap-htsat-base-audio-window-v1";
+// Outcome of a file that could not be read. It is counted and never stored, so
+// the results of an earlier analysis stay and the next run tries again.
+constexpr const char *kUnavailable = "unavailable";
 std::atomic_bool g_stopRequested = false;
 bool g_progressJsonl = false;
 std::string g_progressRequestId;
@@ -1609,12 +1612,32 @@ void stageCandidates(const std::vector<Candidate> &pending, std::atomic_size_t &
     }
 }
 
+// Whether the file can be opened and read right now. A file on an unmounted
+// drive or behind a missing permission says nothing about its audio, unlike a
+// readable file that does not decode.
+bool isReadable(const std::string &path)
+{
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return false;
+    char byte = 0;
+    ssize_t count = 0;
+    do {
+        count = ::read(fd, &byte, 1);
+    } while (count < 0 && errno == EINTR);
+    ::close(fd);
+    return count >= 0;
+}
+
 // Decodes, hashes, analyzes and fingerprints one admitted candidate. A
 // DecodeInterrupted reason propagates to the admission loop; any other
 // failure is the file's status.
 void analyzeAdmitted(FileAnalysis &analysis, DecodeAllowance &allowance, Staging *staging, StagedInput *staged)
 {
     const Candidate &candidate = analysis.candidate;
+    if ((staged == nullptr || staged->bytes.empty()) && !isReadable(candidate.path)) {
+        analysis.status = kUnavailable;
+        return;
+    }
     try {
         const auto decodeStarted = std::chrono::steady_clock::now();
         auto source = AnalysisSource::observe(toStdString(candidate.path));
@@ -1667,7 +1690,8 @@ void analyzeAdmitted(FileAnalysis &analysis, DecodeAllowance &allowance, Staging
     } catch (const DecodeInterrupted &) {
         throw;
     } catch (const std::exception &) {
-        analysis.status = "decode_failed";
+        // The drive can also go away while the file is being decoded.
+        analysis.status = isReadable(candidate.path) ? "decode_failed" : kUnavailable;
     }
 }
 
@@ -3365,6 +3389,21 @@ void checkpointFeaturesWalFile(const std::string &featuresPath, bool nonBlocking
     }
 }
 
+// A recorded decode failure is final for that size and modification time.
+// Stores without this mark can also hold failures of files that were only
+// unavailable, so their failures are tried once more.
+void retryUnverifiedFailures(SqliteDb &database)
+{
+    {
+        auto mark = prepareOrFail(database, "SELECT 1 FROM meta WHERE key = 'decode_failures_verified';");
+        if (stepOrFail(mark)) return;
+    }
+    SqlTransaction transaction(database, "failure retry");
+    execSql(database, "DELETE FROM files WHERE status = 'decode_failed';");
+    execSql(database, "INSERT INTO meta(key, value) VALUES('decode_failures_verified', '1');");
+    transaction.commit();
+}
+
 Json runNativeRefresh(const RefreshOptions &options)
 {
     g_stopRequested.store(false, std::memory_order_relaxed);
@@ -3392,6 +3431,7 @@ Json runNativeRefresh(const RefreshOptions &options)
     const auto scanStarted = std::chrono::steady_clock::now();
     SqliteDb database = openFeaturesDatabase(options.featuresPath);
     initSchema(database);
+    retryUnverifiedFailures(database);
 
     if (options.stage == Stage::Features) {
         if (options.progress) {
@@ -3526,6 +3566,10 @@ Json runNativeRefresh(const RefreshOptions &options)
             ++oversized;
         }
         timings.add(analysis.timings);
+        if (analysis.status == kUnavailable) {
+            ++scanned;
+            return;
+        }
         recordScalarExtraction(extracted, analysis);
         upsertFile(database, analysis);
         if (analysis.status == "ok") {
