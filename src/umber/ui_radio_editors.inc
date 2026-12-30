@@ -731,7 +731,7 @@ static float rdlg_emit_radio_tuning(mzt_ui *ui, float bx, float y, float bw, uin
     rdlg_emit_divider(ui, elem, bx, ry, bw, clip);
     rdlg_emit_stepper_row(ui, elem, bx, ry, bw, 42.0f, "Batch size", "Tracks added per refill",
                           mzt_arena_printf(ui, "%d tracks", d->radio_batch_size), 124.0f,
-                          d->radio_batch_size > 1, d->radio_batch_size < 200,
+                          d->radio_batch_size > 1, d->radio_batch_size < RADIO_BATCH_MAX,
                           clip, DACT_RADIO_BATCH_DEC, DACT_RADIO_BATCH_INC, 0);
     ry += 42.0f;
 
