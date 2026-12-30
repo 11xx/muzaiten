@@ -378,10 +378,10 @@ static void test_radio_custom(radio_test_env *env) {
     CHECK(env->ui->dlg.radio_refill_threshold == 6 && st->radio_cfg.refill_threshold == 6);
     click_hit(env, find_hit(&env->ui->dlg, MZT_DHIT_TOGGLE, "Adventurous picks"));
     CHECK(env->ui->dlg.radio_adventurous && st->radio_cfg.adventurous);
-    const mzt_dlg_hit *anchor_cmb = find_hit(&env->ui->dlg, MZT_DHIT_COMBO, "Seed Track");
+    const mzt_dlg_hit *anchor_cmb = find_hit(&env->ui->dlg, MZT_DHIT_COMBO, "Stay near the start");
     CHECK(anchor_cmb != NULL);
-    click_combo_row(env, anchor_cmb, 2);
-    CHECK(env->ui->dlg.radio_anchor_idx == 2 && strcmp(st->radio_cfg.anchor_mode, "taste") == 0);
+    click_combo_row(env, anchor_cmb, 1);
+    CHECK(env->ui->dlg.radio_anchor_idx == 1 && strcmp(st->radio_cfg.anchor_mode, "drift") == 0);
 
     env->ui->dlg.scroll_y = 460.0;
     (void)render_and_audit(env, 1280, 720, &frame);
@@ -398,7 +398,7 @@ static void test_radio_custom(radio_test_env *env) {
     (void)render_and_audit(env, 1280, 720, &frame);
     CHECK(env->ui->dlg.radio_exploration == expl_before + 5);
     CHECK(env->ui->dlg.radio_batch_size == 21 && env->ui->dlg.radio_refill_threshold == 6);
-    CHECK(env->ui->dlg.radio_anchor_idx == 2 && env->ui->dlg.radio_adventurous);
+    CHECK(env->ui->dlg.radio_anchor_idx == 1 && env->ui->dlg.radio_adventurous);
     CHECK(env->ui->dlg.library_shuffle_percent == lib_before + 5);
     CHECK(env->ui->dlg.radio_shuffle_percent == rad_before - 5);
 

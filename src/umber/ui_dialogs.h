@@ -218,7 +218,7 @@ typedef struct mzt_dialog_state {
     int radio_exploration;
     int radio_batch_size;
     int radio_refill_threshold;
-    int radio_anchor_idx; /* 0=seed, 1=artist, 2=taste, 3=queue */
+    int radio_anchor_idx; /* 0=pinned, 1=drift */
     bool radio_adventurous;
     bool radio_tuning_pending;
     bool radio_tuning_saw_stale;

@@ -324,8 +324,10 @@ static const char *const STOP_COND_LABELS[6] = {
 static const char *const STOP_COND_MODES[6] = {
     "off", "current", "count", "minutes", "album", "end"
 };
-static const char *const ANCHOR_MODES[4] = {"seed", "artist", "taste", "queue"};
-static const char *const ANCHOR_LABELS[4] = {"Seed Track", "Artist", "Taste Profile", "Queue Context"};
+/* The two modes the player stores. It reads every other name as "pinned". */
+#define ANCHOR_COUNT 2
+static const char *const ANCHOR_MODES[ANCHOR_COUNT] = {"pinned", "drift"};
+static const char *const ANCHOR_LABELS[ANCHOR_COUNT] = {"Stay near the start", "Drift with what plays"};
 static const struct { const char *key; const char *label; } RANK_KINDS[] = {
     {"relevance", "Relevance"},
     {"audioQuality", "Audio quality"},
@@ -978,7 +980,7 @@ static void radio_sync_weight_editor(mzt_dialog_state *d, const mzt_ipc_state *s
 
 static int radio_anchor_from_str(const char *mode) {
     if (mode == NULL) return 0;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < ANCHOR_COUNT; ++i) {
         if (strcasecmp(mode, ANCHOR_MODES[i]) == 0) return i;
     }
     return 0;
@@ -2270,7 +2272,7 @@ static bool radio_commit_tuning(mzt_ui *ui, mzt_ipc *ipc, int expl, int batch, i
     expl = SDL_clamp(expl, 0, 100);
     batch = SDL_clamp(batch, 1, 200);
     refill = SDL_clamp(refill, 1, 100);
-    anchor_idx = ((anchor_idx % 4) + 4) % 4;
+    anchor_idx = SDL_clamp(anchor_idx, 0, ANCHOR_COUNT - 1);
     d->radio_delete_pending = false;
     if (expl == d->radio_exploration &&
         batch == d->radio_batch_size &&
@@ -9219,12 +9221,12 @@ static void dlg_open_combo(mzt_ui *ui, const mzt_dlg_hit *h, const mzt_ipc_state
         }
         break;
     case DCOMBO_RADIO_ANCHOR:
-        d->combo.count = 4;
-        for (int i = 0; i < 4; ++i) {
+        d->combo.count = ANCHOR_COUNT;
+        for (int i = 0; i < ANCHOR_COUNT; ++i) {
             cat_copy(d->combo.labels[i], sizeof(d->combo.labels[i]), ANCHOR_LABELS[i]);
             d->combo.values[i] = i;
         }
-        d->combo.selected_idx = d->radio_anchor_idx % 4;
+        d->combo.selected_idx = d->radio_anchor_idx;
         break;
     case DCOMBO_CKPT_POINT:
         if (st != NULL) {
@@ -11217,7 +11219,7 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
                                    d->radio_refill_threshold + 1, d->radio_anchor_idx, d->radio_adventurous);
     case DACT_RADIO_ANCHOR_SEL:
         return radio_commit_tuning(ui, ipc, d->radio_exploration, d->radio_batch_size,
-                                   d->radio_refill_threshold, h->index % 4, d->radio_adventurous);
+                                   d->radio_refill_threshold, h->index, d->radio_adventurous);
     case DACT_RADIO_ADVENTUROUS:
         return radio_commit_tuning(ui, ipc, d->radio_exploration, d->radio_batch_size,
                                    d->radio_refill_threshold, d->radio_anchor_idx, !d->radio_adventurous);
