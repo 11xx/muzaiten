@@ -12,7 +12,8 @@ import tempfile
 import zlib
 
 
-FORMATS = {"flac": "flac", "mp3": "libmp3lame", "opus": "libopus"}
+FORMATS = {"flac": "flac", "mp3": "libmp3lame", "opus": "libopus", "ogg": "libvorbis"}
+OGG_FORMATS = ("opus", "ogg")
 TAG_KEYS = {"RATING", "FMPS_RATING"}
 
 
@@ -39,7 +40,7 @@ def media(path, rating=None, fmps=None, cover=None, duration=0.2, frequency=431)
     source = f"aevalsrc=0.6*sin(2*PI*{frequency}*t)|0.2*cos(2*PI*713*t):s=48000:d={duration}:c=stereo"
     args = ["-f", "lavfi", "-i", source, "-map", "0:a:0", "-threads", "1",
             "-c:a", FORMATS.get(fmt, "pcm_s16le")]
-    if cover and fmt == "opus":
+    if cover and fmt in OGG_FORMATS:
         image = cover.read_bytes()
         picture = struct.pack("!II", 3, 9) + b"image/png" + struct.pack("!5I", 0, 0, 0, 24, 0)
         picture += struct.pack("!I", len(image)) + image
@@ -254,6 +255,95 @@ def id3_prefixed_flac(root, caller):
     assert res["status"] == "unsupported" and not stage.exists(), res
 
 
+def ogg_crc(page):
+    crc = 0
+    for octet in page:
+        crc ^= octet << 24
+        for _ in range(8):
+            crc = (crc << 1 ^ (0x04c11db7 if crc & 0x80000000 else 0)) & 0xffffffff
+    return crc
+
+
+def ogg_pages(data):
+    """Split a stream into (granule, number, lacing, start of page, end of page)."""
+    pages, at = [], 0
+    while at < len(data):
+        assert data[at:at + 5] == b"OggS\0"
+        granule, _, number, crc, count = struct.unpack_from("<qIIIB", data, at + 6)
+        lacing = data[at + 27:at + 27 + count]
+        end = at + 27 + count + sum(lacing)
+        assert ogg_crc(data[at:at + 22] + bytes(4) + data[at + 26:end]) == crc
+        pages.append((granule, number, lacing, at, end))
+        at = end
+    return pages
+
+
+def vorbis_header_pages(root, caller):
+    """Rate Vorbis files whose comment and setup headers are laid out in different ways."""
+    def prepare(source, edit, dest):
+        return json.loads(output(caller, "prepare", source, edit, dest))["status"]
+
+    def headers(data):
+        """Return the comment and setup packets and the offset of the first audio page."""
+        packets, packet = [], b""
+        for _, _, lacing, start, end in ogg_pages(data):
+            at = start + 27 + len(lacing)
+            for size in lacing:
+                packet += data[at:at + size]
+                at += size
+                if size < 255:
+                    packets.append(packet)
+                    packet = b""
+            if len(packets) >= 3:
+                assert len(packets) == 3 and not packet
+                return packets[1], packets[2], end
+        raise AssertionError("No Vorbis headers")
+
+    def relayed(data, counts, granule):
+        """Lay the comment and setup packets out over pages with the given segment counts."""
+        comment, setup, audio = headers(data)
+        first = ogg_pages(data)[0][4]
+        lacing = b"".join(b"\xff" * (len(p) // 255) + bytes([len(p) % 255]) for p in (comment, setup))
+        assert sum(counts) < len(lacing) <= sum(counts) + 255
+        body, result, continued = comment + setup, data[:first], 0
+        for number, count in enumerate([*counts, len(lacing)], 1):
+            laced, lacing = lacing[:count], lacing[count:]
+            size = sum(laced)
+            page = (b"OggS\0" + bytes([continued]) + struct.pack("<q", 0 if min(laced) < 255 else granule)
+                    + data[14:18] + struct.pack("<II", number, 0) + bytes([len(laced)]) + laced + body[:size])
+            result += page[:22] + struct.pack("<I", ogg_crc(page)) + page[26:]
+            body, continued = body[size:], int(laced[-1] == 255)
+        offset = len(counts) + 1
+        for page_granule, number, laced, start, end in ogg_pages(data):
+            if start < audio:
+                shift = offset - number
+                continue
+            page = data[start:start + 18] + struct.pack("<II", number + shift, 0) + data[start + 26:end]
+            result += page[:22] + struct.pack("<I", ogg_crc(page)) + page[26:]
+        return result
+
+    plain = root / "vorbis-plain.ogg"
+    media(plain, "85", "0.85")
+    data = plain.read_bytes()
+    comment, setup, audio = headers(data)
+    pcm = ffmpeg("-i", plain, "-map", "0:a:0", "-f", "hash", "-hash", "sha256", "-")
+    assert comment[-1] == 1
+    for name, counts, granule in [("one-page", [], -1), ("split-comment", [1], -1), ("zero-granule", [1], 0),
+                                  ("many-pages", [1, 1, 2, 1], -1)]:
+        source = root / f"vorbis-{name}.ogg"
+        source.write_bytes(relayed(data, counts, granule))
+        for edit, rating in [("87", b"RATING=87"), ("clear", None)]:
+            stage = root / f"vorbis-{name}-{edit}.ogg"
+            assert prepare(source, edit, stage) == "staged", (name, edit)
+            edited = stage.read_bytes()
+            new_comment, new_setup, new_audio = headers(edited)
+            assert new_setup == setup and new_comment[-1] == 1
+            assert (rating is None or rating in new_comment) and b"RATING=85" not in new_comment
+            assert edited[new_audio:] == source.read_bytes()[headers(source.read_bytes())[2]:]
+            assert [page[1] for page in ogg_pages(edited)] == list(range(len(ogg_pages(source.read_bytes()))))
+            assert ffmpeg("-i", stage, "-map", "0:a:0", "-f", "hash", "-hash", "sha256", "-") == pcm
+
+
 def sha(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -305,13 +395,14 @@ def check(root, caller, core):
         return result
 
     chapter_offsets(stage_root, caller)
+    vorbis_header_pages(stage_root, caller)
     id3_prefixed_flac(stage_root, caller)
 
     # The caller sees exact values on restart without writing a tag or an annotation.
     expected_core = {}
     for fmt in FORMATS:
         source = media_root / f"base.{fmt}"
-        media(source, "85", "0.85", big_cover if fmt == "opus" else cover)
+        media(source, "85", "0.85", big_cover if fmt in OGG_FORMATS else cover)
         if fmt == "mp3":
             id3 = mp3_unusual(source)
         expected_core[source.name] = dict(exact=85, **rating_fields("85", "0.85"))
