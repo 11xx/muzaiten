@@ -2182,6 +2182,30 @@ std::optional<Json> RuntimeIpcV2::dispatch(const std::string &command, const Jso
 // 1. Library
 // ============================================================================
 
+namespace {
+
+// One page of a sorted library list, with its place in the whole list.
+template <class Row>
+struct LibraryPage {
+    std::vector<Row> rows;
+    int total = 0;
+    int start = 0;
+
+    bool hasMore() const { return start + static_cast<int>(rows.size()) < total; }
+};
+
+template <class Row>
+LibraryPage<Row> cutPage(std::vector<Row> rows, int offset, int limit)
+{
+    const int total = static_cast<int>(rows.size());
+    const auto [start, end] = computeCollectionSlice(total, offset, limit);
+    LibraryPage<Row> page{{}, total, start};
+    page.rows.assign(std::make_move_iterator(rows.begin() + start), std::make_move_iterator(rows.begin() + end));
+    return page;
+}
+
+} // namespace
+
 Json RuntimeIpcV2::handleLibraryArtists(const Json &args)
 {
     auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
@@ -2198,7 +2222,9 @@ Json RuntimeIpcV2::handleLibraryArtists(const Json &args)
     const int limit = parseClampedInt(args, "limit", kDefaultListLimit, 0, kMaxCollectionLimit);
 
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    auto finish = [this, sharedReply, filter, sortKey, descending, offset, limit](std::vector<Artist> artists) mutable {
+    // Filters, sorts and cuts the page. The reader thread does this work, so a
+    // large library does not hold up playback and other requests.
+    const auto arrange = [filter, sortKey, descending, offset, limit](std::vector<Artist> artists) {
         if (!filter.empty()) {
             std::vector<Artist> matched;
             matched.reserve(artists.size());
@@ -2223,11 +2249,11 @@ Json RuntimeIpcV2::handleLibraryArtists(const Json &args)
             return a.selectionKey() < b.selectionKey();
         });
 
-        const int total = static_cast<int>(artists.size());
-        const auto [start, end] = computeCollectionSlice(total, offset, limit);
+        return cutPage(std::move(artists), offset, limit);
+    };
+    auto finish = [this, sharedReply, limit](LibraryPage<Artist> page) mutable {
         Json arr = Json::array();
-        for (int i = start; i < end; ++i) {
-            const Artist &a = artists.at(i);
+        for (const Artist &a : page.rows) {
             arr.push_back(Json{
                 {"id", a.id},
                 {"selection_key", a.selectionKey()},
@@ -2239,10 +2265,10 @@ Json RuntimeIpcV2::handleLibraryArtists(const Json &args)
         if (*sharedReply) {
             (*sharedReply)(Json{
                 {"revision", static_cast<std::int64_t>(m_libraryRevision)},
-                {"total_count", total},
-                {"offset", start},
+                {"total_count", page.total},
+                {"offset", page.start},
                 {"limit", limit},
-                {"has_more", end < total},
+                {"has_more", page.hasMore()},
                 {"artists", std::move(arr)},
             });
         }
@@ -2257,7 +2283,7 @@ Json RuntimeIpcV2::handleLibraryArtists(const Json &args)
         query.showPlaceholders = nj::getBool(args, "show_placeholders",
             m_core.m_state->setting("scan.guessedPlaceholders", "0") == "1");
         reader->localCatalogue(ctx, readRevision, std::move(query),
-            [finish = std::move(finish), sharedReply](Async::Result<LibraryReader::CatalogueRows> res) mutable {
+            [arrange, finish = std::move(finish), sharedReply](Async::Result<LibraryReader::CatalogueRows> res) mutable {
                 if (res.status == Async::Status::Superseded) {
                     if (*sharedReply) (*sharedReply)(makeError("Request superseded by a newer library query", "superseded"));
                     return;
@@ -2266,16 +2292,15 @@ Json RuntimeIpcV2::handleLibraryArtists(const Json &args)
                     if (*sharedReply) (*sharedReply)(makeError(res.error.message.empty() ? "Library read failed" : res.error.message));
                     return;
                 }
-                finish(std::move(res.value->artists));
+                finish(arrange(std::move(res.value->artists)));
             });
         return Json::object();
     }
 
     reader->read(ctx, readRevision,
-        [mode](LibraryReader::Stores &stores) -> std::vector<Artist> {
+        [mode, arrange](LibraryReader::Stores &stores) -> LibraryPage<Artist> {
             if (mode == BrowseGroupMode::AlbumArtist || mode == BrowseGroupMode::AlbumArtistCombined) {
-                const auto v = stores.library.albumArtists();
-                return std::vector<Artist>(v.begin(), v.end());
+                return arrange(stores.library.albumArtists());
             }
             // Group legacy library tracks by track_artist, genre, year, or composer.
             std::unordered_map<std::string, std::string> displayByFolded;
@@ -2299,9 +2324,9 @@ Json RuntimeIpcV2::handleLibraryArtists(const Json &args)
                 a.albumCount = static_cast<int>(it->second.size());
                 out.push_back(std::move(a));
             }
-            return out;
+            return arrange(std::move(out));
         },
-        [finish = std::move(finish), sharedReply](Async::Result<std::vector<Artist>> res) mutable {
+        [finish = std::move(finish), sharedReply](Async::Result<LibraryPage<Artist>> res) mutable {
             if (res.status == Async::Status::Superseded) {
                 if (*sharedReply) (*sharedReply)(makeError("Request superseded by a newer library query", "superseded"));
                 return;
@@ -2340,8 +2365,7 @@ Json RuntimeIpcV2::handleLibraryAlbums(const Json &args)
     };
 
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    auto finish = [revision = m_libraryRevision, sharedReply, filter, field, descending, reverseGroups, offset, limit](
-                      std::vector<AlbumRow> rows) mutable {
+    const auto arrange = [filter, field, descending, reverseGroups, offset, limit](std::vector<AlbumRow> rows) {
         if (!filter.empty()) {
             std::vector<AlbumRow> matched;
             matched.reserve(rows.size());
@@ -2361,19 +2385,18 @@ Json RuntimeIpcV2::handleLibraryAlbums(const Json &args)
             return cmp(a.album, b.album);
         });
 
-        const int total = static_cast<int>(rows.size());
-        const auto [start, end] = computeCollectionSlice(total, offset, limit);
+        return cutPage(std::move(rows), offset, limit);
+    };
+    auto finish = [revision = m_libraryRevision, sharedReply, limit](LibraryPage<AlbumRow> page) mutable {
         Json arr = Json::array();
-        for (int i = start; i < end; ++i) {
-            arr.push_back(albumToJson(rows.at(i).album, rows.at(i).representativePath));
-        }
+        for (const AlbumRow &row : page.rows) arr.push_back(albumToJson(row.album, row.representativePath));
         if (*sharedReply) {
             (*sharedReply)(Json{
                 {"revision", static_cast<std::int64_t>(revision)},
-                {"total_count", total},
-                {"offset", start},
+                {"total_count", page.total},
+                {"offset", page.start},
                 {"limit", limit},
-                {"has_more", end < total},
+                {"has_more", page.hasMore()},
                 {"playlist_editions", true},
                 {"albums", std::move(arr)},
             });
@@ -2398,7 +2421,7 @@ Json RuntimeIpcV2::handleLibraryAlbums(const Json &args)
         query.sortDescending = descending;
         query.reverseGroups = reverseGroups;
         reader->localCatalogue(ctx, readRevision, std::move(query),
-            [revision = m_libraryRevision, finish = std::move(finish), sharedReply, offset, limit](Async::Result<LibraryReader::CatalogueRows> res) mutable {
+            [revision = m_libraryRevision, arrange, finish = std::move(finish), sharedReply, offset, limit](Async::Result<LibraryReader::CatalogueRows> res) mutable {
                 if (res.status == Async::Status::Superseded) {
                     if (*sharedReply) (*sharedReply)(makeError("Request superseded by a newer library query", "superseded"));
                     return;
@@ -2439,13 +2462,13 @@ Json RuntimeIpcV2::handleLibraryAlbums(const Json &args)
                     const std::string rep = i < static_cast<std::ptrdiff_t>(repPaths.size()) ? repPaths.at(i) : std::string{};
                     rows.push_back({albums.at(i), rep});
                 }
-                finish(std::move(rows));
+                finish(arrange(std::move(rows)));
             });
         return Json::object();
     }
 
     reader->read(ctx, readRevision,
-        [artist, mode](LibraryReader::Stores &stores) -> std::vector<AlbumRow> {
+        [artist, mode, arrange](LibraryReader::Stores &stores) -> LibraryPage<AlbumRow> {
             std::vector<AlbumRow> rows;
             if (artist.empty()) {
                 const std::vector<Database::AlbumWithPath> all = stores.library.allAlbumsWithRepresentativePath();
@@ -2453,7 +2476,7 @@ Json RuntimeIpcV2::handleLibraryAlbums(const Json &args)
                 for (const Database::AlbumWithPath &entry : all) {
                     rows.push_back({entry.album, entry.representativePath});
                 }
-                return rows;
+                return arrange(std::move(rows));
             }
             const std::string artistStd = artist;
             if (mode == BrowseGroupMode::AlbumArtist || mode == BrowseGroupMode::AlbumArtistCombined) {
@@ -2467,7 +2490,7 @@ Json RuntimeIpcV2::handleLibraryAlbums(const Json &args)
                     const auto it = firstPathByAlbum.find(a.title);
                     rows.push_back({a, it != firstPathByAlbum.end() ? it->second : std::string{}});
                 }
-                return rows;
+                return arrange(std::move(rows));
             }
             const std::vector<Database::AlbumWithPath> all = stores.library.allAlbumsWithRepresentativePath();
             std::unordered_map<std::string, Database::AlbumWithPath> albumByKey;
@@ -2507,9 +2530,9 @@ Json RuntimeIpcV2::handleLibraryAlbums(const Json &args)
                     rows.push_back({std::move(alb), rep});
                 }
             }
-            return rows;
+            return arrange(std::move(rows));
         },
-        [finish = std::move(finish), sharedReply](Async::Result<std::vector<AlbumRow>> res) mutable {
+        [finish = std::move(finish), sharedReply](Async::Result<LibraryPage<AlbumRow>> res) mutable {
             if (res.status == Async::Status::Superseded) {
                 if (*sharedReply) (*sharedReply)(makeError("Request superseded by a newer library query", "superseded"));
                 return;
@@ -2558,24 +2581,23 @@ Json RuntimeIpcV2::handleLibraryTracks(const Json &args)
     else if (sortKey == "date") field = MusicSort::SortField::DateAdded;
 
     struct TrackPage {
-        std::vector<Track> tracks;
+        LibraryPage<Track> page;
         std::unordered_set<std::string> neverRadio;
         std::unordered_set<std::string> noLearn;
     };
 
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    auto finish = [this, sharedReply, filter, field, descending, offset, limit](TrackPage page) mutable {
-        auto &tracks = page.tracks;
+    const auto arrange = [filter, field, descending, offset, limit](std::vector<Track> tracks) {
         if (!filter.empty()) {
             std::vector<Track> matched;
             matched.reserve(tracks.size());
-            for (const Track &t : tracks) {
+            for (Track &t : tracks) {
                 if (muzaiten::native::containsCaseInsensitive(t.title, filter)
                     || muzaiten::native::containsCaseInsensitive(t.artistName, filter)
                     || muzaiten::native::containsCaseInsensitive(t.albumTitle, filter)
                     || muzaiten::native::containsCaseInsensitive(t.albumArtistName, filter)
                     || muzaiten::native::containsCaseInsensitive(t.filename, filter)) {
-                    matched.push_back(t);
+                    matched.push_back(std::move(t));
                 }
             }
             tracks = std::move(matched);
@@ -2585,24 +2607,24 @@ Json RuntimeIpcV2::handleLibraryTracks(const Json &args)
             field, descending ? MusicSort::SortDirection::Descending : MusicSort::SortDirection::Ascending, false);
         std::stable_sort(tracks.begin(), tracks.end(), cmp);
 
-        const int total = static_cast<int>(tracks.size());
-        const auto [start, end] = computeCollectionSlice(total, offset, limit);
+        return cutPage(std::move(tracks), offset, limit);
+    };
+    auto finish = [this, sharedReply, limit](TrackPage result) mutable {
+        const auto &page = result.page;
         TrackJsonContext ctx;
         ctx.radioPickPaths = &m_core.m_radioPickPaths;
-        ctx.neverRadioPaths = &page.neverRadio;
-        ctx.noLearnPaths = &page.noLearn;
+        ctx.neverRadioPaths = &result.neverRadio;
+        ctx.noLearnPaths = &result.noLearn;
 
         Json arr = Json::array();
-        for (int i = start; i < end; ++i) {
-            arr.push_back(trackToJson(tracks.at(i), -1, &ctx));
-        }
+        for (const Track &track : page.rows) arr.push_back(trackToJson(track, -1, &ctx));
         if (*sharedReply) {
             (*sharedReply)(Json{
                 {"revision", static_cast<std::int64_t>(m_libraryRevision)},
-                {"total_count", total},
-                {"offset", start},
+                {"total_count", page.total},
+                {"offset", page.start},
                 {"limit", limit},
-                {"has_more", end < total},
+                {"has_more", page.hasMore()},
                 {"tracks", std::move(arr)},
             });
         }
@@ -2629,7 +2651,7 @@ Json RuntimeIpcV2::handleLibraryTracks(const Json &args)
         query.sortField = field;
         query.sortDescending = descending;
         reader->localCatalogue(reqCtx, readRevision, std::move(query),
-            [this, finish = std::move(finish), sharedReply, offset, limit](Async::Result<LibraryReader::CatalogueRows> res) mutable {
+            [this, arrange, finish = std::move(finish), sharedReply, offset, limit](Async::Result<LibraryReader::CatalogueRows> res) mutable {
                 if (res.status == Async::Status::Superseded) {
                     if (*sharedReply) (*sharedReply)(makeError("Request superseded by a newer library query", "superseded"));
                     return;
@@ -2660,32 +2682,26 @@ Json RuntimeIpcV2::handleLibraryTracks(const Json &args)
                     }
                     return;
                 }
-                TrackPage page;
-                page.tracks = std::move(res.value->tracks);
-                finish(std::move(page));
+                finish(TrackPage{arrange(std::move(res.value->tracks)), {}, {}});
             });
         return Json::object();
     }
 
     reader->read(reqCtx, readRevision,
-        [artist, albums, mode](LibraryReader::Stores &stores) -> TrackPage {
-            TrackPage page;
-            const std::vector<std::string> albumsStd = albums;
+        [artist, albums, mode, arrange](LibraryReader::Stores &stores) -> TrackPage {
+            std::vector<Track> tracks;
             if (artist.empty()) {
-                const auto v = stores.library.allTracks(albumsStd);
-                page.tracks = std::vector<Track>(v.begin(), v.end());
+                tracks = stores.library.allTracks(albums);
             } else if (mode == BrowseGroupMode::AlbumArtist || mode == BrowseGroupMode::AlbumArtistCombined) {
-                const auto v = stores.library.tracksForArtist(artist, albumsStd);
-                page.tracks = std::vector<Track>(v.begin(), v.end());
+                tracks = stores.library.tracksForArtist(artist, albums);
             } else {
-                const std::vector<Track> all = stores.library.allTracks(albumsStd);
-                page.tracks.reserve(static_cast<std::ptrdiff_t>(all.size()));
-                for (const Track &t : all) {
+                for (Track &t : stores.library.allTracks(albums)) {
                     if (legacyLabelsMatchGroup(legacyGroupLabelsForTrack(stores, t, mode), artist)) {
-                        page.tracks.push_back(t);
+                        tracks.push_back(std::move(t));
                     }
                 }
             }
+            TrackPage page{arrange(std::move(tracks)), {}, {}};
             for (const auto &p : stores.library.flaggedPaths(Database::TrackFlag::NeverRadio)) {
                 page.neverRadio.insert(p);
             }
