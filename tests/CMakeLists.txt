@@ -485,6 +485,11 @@ foreach(playback_test test_observed_draft test_observed_playback)
 endforeach()
 
 muzaiten_add_native_test(
+    TARGET test_public_listing_route
+    SOURCES test_public_listing_route.cpp
+    LIBS testlib::runtime
+)
+muzaiten_add_native_test(
     TARGET test_queue_playlist_diff
     SOURCES test_queue_playlist_diff.cpp
     LIBS testlib::runtime
