@@ -10,8 +10,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// About eleven years with a hundred listens a day.
-constexpr std::uint64_t listens = 400000, songs = 1000;
+constexpr std::uint64_t songs = 1000;
 
 std::string identity(std::string_view prefix, std::uint64_t number)
 {
@@ -28,27 +27,34 @@ Value names(std::string_view prefix)
     return {std::move(result)};
 }
 
-Value scope()
+Value scope(Carrier carrier)
 {
     auto result = object();
     setMember(result, "listeners", names("listener"));
     setMember(result, "histories", names("history"));
+    if (carrier == Carrier::Mlb) {
+        setMember(result, "playlists", {Value::Array{}});
+        setMember(result, "collections", {Value::Array{}});
+    }
     return result;
 }
 
-Value header()
+Value header(Carrier carrier)
 {
     auto coverage = object();
     setMember(coverage, "current_state", stringValue("complete"));
     setMember(coverage, "causal_history", stringValue("complete"));
     auto body = object();
-    setMember(body, "format", stringValue("mhm"));
+    setMember(body, "format", stringValue(carrier == Carrier::Mhm ? "mhm" : "mlb"));
     setMember(body, "version", Value{std::uint64_t{1}});
     setMember(body, "draft", Value{std::uint64_t{6}});
     setMember(body, "profile", stringValue("private"));
     setMember(body, "generation", stringValue(identity("generation", 1)));
-    setMember(body, "selection", scope());
-    setMember(body, "inventory", scope());
+    if (carrier == Carrier::Mhm)
+        setMember(body, "selection", scope(carrier));
+    else
+        setMember(body, "origin", stringValue(identity("origin", 1)));
+    setMember(body, "inventory", scope(carrier));
     setMember(body, "coverage", std::move(coverage));
     return body;
 }
@@ -79,23 +85,14 @@ struct Listens final : RecordVisitor {
     std::uint64_t count = 0;
 };
 
-}
-
-int main()
+int check(Carrier carrier, const fs::path &file, std::uint64_t listens, std::size_t graphBytes)
 {
-    auto pattern = (fs::temp_directory_path() / "mdm-history-XXXXXX").string();
-    if (!::mkdtemp(pattern.data()))
-        return 1;
-    const fs::path directory(pattern);
-    struct Cleanup {
-        const fs::path &path;
-        ~Cleanup() { std::error_code ignored; fs::remove_all(path, ignored); }
-    } cleanup{directory};
-    const auto file = directory / "history.mhm";
     std::string_view step = "export";
     try {
         {
-            TransformContext context({});
+            TransformOptions options;
+            options.reader.retainedBudget = graphBytes;
+            TransformContext context(options);
             TransformRecords records(&context.memory);
             for (std::uint64_t i = 1; i <= songs; ++i) {
                 auto body = object();
@@ -111,16 +108,37 @@ int main()
                 auto body = listen(i);
                 records.emplace_back(RecordKind::Listen, encodeNamed(RecordKind::Listen, body), &context.memory);
             }
-            auto top = header();
-            writeCheckedDocument(Carrier::Mhm, top, records, file, context, false);
+            auto top = header(carrier);
+            writeCheckedDocument(carrier, top, records, file, context, false);
         }
         step = "import";
         Listens read;
-        if (readPortableInput(file, {}, read).carrier != Carrier::Mhm || read.count != listens)
+        PortableInputLimits limits;
+        limits.graphBytes = graphBytes;
+        if (readPortableInput(file, {}, read, {}, limits).carrier != carrier || read.count != listens)
             return 2;
     } catch (const std::exception &error) {
-        std::cerr << step << ": " << error.what() << '\n';
+        std::cerr << file.filename().string() << ' ' << step << ": " << error.what() << '\n';
         return 3;
     }
     return 0;
+}
+
+}
+
+int main()
+{
+    auto pattern = (fs::temp_directory_path() / "mdm-history-XXXXXX").string();
+    if (!::mkdtemp(pattern.data()))
+        return 1;
+    const fs::path directory(pattern);
+    struct Cleanup {
+        const fs::path &path;
+        ~Cleanup() { std::error_code ignored; fs::remove_all(path, ignored); }
+    } cleanup{directory};
+    // About eleven years with a hundred listens a day.
+    const auto history = check(Carrier::Mhm, directory / "history.mhm", 400000, PortableInputLimits{}.graphBytes);
+    // A bundle without ancestors needs no more memory for each listen than a history does.
+    const auto library = check(Carrier::Mlb, directory / "library.mlb", 100000, 64ULL << 20);
+    return history ? history : library;
 }
