@@ -252,7 +252,8 @@ std::string joinPath(const std::string &dir, std::string_view child)
     return dir + "/" + std::string(child);
 }
 
-std::string bestImageInDir(const std::string &dirPath, std::string_view albumHint)
+// Readable images in one directory, best first.
+std::vector<std::string> rankedImagesInDir(const std::string &dirPath, std::string_view albumHint)
 {
     DIR *d = ::opendir(dirPath.c_str());
     if (!d) return {};
@@ -268,8 +269,7 @@ std::string bestImageInDir(const std::string &dirPath, std::string_view albumHin
 
     std::sort(names.begin(), names.end());
 
-    std::string bestPath;
-    int bestScore = 0;
+    std::vector<std::pair<int, std::string>> scored;
     for (const std::string &name : names) {
         const std::string full = joinPath(dirPath, name);
         struct stat st{};
@@ -277,12 +277,19 @@ std::string bestImageInDir(const std::string &dirPath, std::string_view albumHin
             continue;
         }
         const int score = artCandidateScore(name, albumHint);
-        if (score > bestScore) {
-            bestScore = score;
-            bestPath = full;
-        }
+        if (score > 0) scored.emplace_back(score, full);
     }
-    return bestScore > 0 ? bestPath : std::string{};
+    std::ranges::stable_sort(scored, std::ranges::greater{}, &std::pair<int, std::string>::first);
+    std::vector<std::string> paths;
+    paths.reserve(scored.size());
+    for (auto &[score, path] : scored) paths.push_back(std::move(path));
+    return paths;
+}
+
+std::string bestImageInDir(const std::string &dirPath, std::string_view albumHint)
+{
+    auto ranked = rankedImagesInDir(dirPath, albumHint);
+    return ranked.empty() ? std::string{} : std::move(ranked.front());
 }
 
 std::string sourceIdentitySuffix(const struct stat &st)
@@ -1719,8 +1726,9 @@ void ArtworkStore::readLocalSource(const Job &job, const std::string &dir, Resol
     };
 
     // 1. Folder art first (preferred, shared across all tracks in album dir).
+    std::string folderImg;
     if (!dir.empty()) {
-        const std::string folderImg = resolveFolderArtPath(dir, job.forceCheck, watch);
+        folderImg = resolveFolderArtPath(dir, job.forceCheck, watch);
         if (!folderImg.empty() && trySource("file:" + folderImg, folderImg, /*isEmbedded=*/false)) {
             return;
         }
@@ -1733,7 +1741,20 @@ void ArtworkStore::readLocalSource(const Job &job, const std::string &dir, Resol
         }
     }
 
-    // 3. Classify miss: definitive if target file/dir exists and is readable, transient otherwise.
+    // 3. The chosen image is empty or damaged. Another one beside it may be fine.
+    if (!folderImg.empty()) {
+        constexpr std::size_t kMaxAlternatives = 8;
+        const std::filesystem::path chosen(folderImg);
+        const auto hint = normalizedArtName(std::filesystem::path(dir).filename().string(), false);
+        auto alternatives = rankedImagesInDir(chosen.parent_path().string(), hint);
+        std::erase(alternatives, folderImg);
+        if (alternatives.size() > kMaxAlternatives) alternatives.resize(kMaxAlternatives);
+        for (const std::string &image : alternatives) {
+            if (trySource("file:" + image, image, /*isEmbedded=*/false)) return;
+        }
+    }
+
+    // 4. Classify miss: definitive if target file/dir exists and is readable, transient otherwise.
     struct stat fSt{}, dSt{};
     const bool hasFile = !job.filePath.empty();
     const bool hasDir = !dir.empty();
