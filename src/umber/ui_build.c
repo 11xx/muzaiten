@@ -404,6 +404,17 @@ static bool build_extract_ext_id_from_uri(const char *uri, char *out, size_t out
     return true;
 }
 
+/* Shortens a long text to 240 bytes without splitting a letter. */
+static void copy_short_bio(char *dst, size_t cap, const char *bio) {
+    if (strlen(bio) <= 240U) {
+        cat_copy(dst, cap, bio);
+        return;
+    }
+    size_t end = 237U;
+    while (end > 0U && ((unsigned char)bio[end] & 0xC0U) == 0x80U) --end;
+    snprintf(dst, cap, "%.*s...", (int)end, bio);
+}
+
 /* Helper: resolves album cover UMBER_IMAGE slot (runtime-resolved image, frame-0 cross-tier fallback,
  * content-addressed placeholder/1 ThumbHash preview, palette/1 tinted cold sleeve, or vinyl fallback)
  * and draws it with calm arrival transitions. Returns the rendered fallback kind. */
@@ -10282,10 +10293,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                         emit_ext_detail_labels(ui, ipc, tx, hb.y, tw, meta_line, hclip, &hclip_box, mouse_in_ext_vp);
                         if (has_bio) {
                             char short_bio[248];
-                            cat_copy(short_bio, sizeof(short_bio), ipc->ext_detail_bio);
-                            if (strlen(ipc->ext_detail_bio) > 240U) {
-                                short_bio[237] = '.'; short_bio[238] = '.'; short_bio[239] = '.'; short_bio[240] = '\0';
-                            }
+                            copy_short_bio(short_bio, sizeof(short_bio), ipc->ext_detail_bio);
                             gishur_box biob = {tx, hb.y + 72.0f, tw, 36.0f, gishur_attach_idx_invalid(), 0U};
                             mzt_emit_text(ui, ID_LIST_VIEWPORT, &biob, short_bio, STYLE_CAPTION,
                                           th->text_muted, false, false, hclip);
@@ -10517,10 +10525,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                             emit_ext_detail_labels(ui, ipc, tx, hb.y, tw, meta_line, eclip, &vp, mouse_in_ext_vp);
                             if (has_bio) {
                                 char short_bio[248];
-                                cat_copy(short_bio, sizeof(short_bio), ipc->ext_detail_bio);
-                                if (strlen(ipc->ext_detail_bio) > 240U) {
-                                    short_bio[237] = '.'; short_bio[238] = '.'; short_bio[239] = '.'; short_bio[240] = '\0';
-                                }
+                                copy_short_bio(short_bio, sizeof(short_bio), ipc->ext_detail_bio);
                                 gishur_box biob = {tx, hb.y + 72.0f, tw, 36.0f, gishur_attach_idx_invalid(), 0U};
                                 mzt_emit_text(ui, ID_LIST_VIEWPORT, &biob, short_bio, STYLE_CAPTION,
                                               th->text_muted, false, false, eclip);
