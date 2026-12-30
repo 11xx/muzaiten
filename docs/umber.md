@@ -96,6 +96,8 @@ Playlists and Global show their shortcuts for reference.
 | Views | `1`, `2`, `3`, `4` | Queue, Library, Playlists, Search |
 | Views | `5`, `6`, `7` | Files, History, [Extensions](extensions.md) |
 | Views | `o`, `Ctrl+O` | Find the playing song or the highlighted song at its source |
+| Ratings | `Ctrl+1` to `Ctrl+5`, `Ctrl+0` | Rate the highlighted song or clear its rating, or the playing song when none is highlighted |
+| Player | `Ctrl+Up`, `Ctrl+Down` | Volume up or down |
 | Player | `[`, `]` | Previous or next song |
 | Player | `Space`, `r`, `s` | Play or pause, cycle repeat, cycle shuffle when the pane leaves the key free |
 | Menus | `F10`, `Shift+F10` | Open the menu bar or the focused item's menu |

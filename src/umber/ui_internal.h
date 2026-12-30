@@ -2202,6 +2202,7 @@ struct mzt_ui {
     float mouse_y;
     p6_text_input search_input;
     double last_nonzero_volume;
+    double volume_step_ms;
 
     /* Library catalog derived from live IPC or preview fallback */
     mzt_catalog catalog;
