@@ -103,6 +103,8 @@ private:
         std::vector<std::string> remainingSkippedIds;
         int settledAcceptedCount = 0;
         int settledSkippedCount = 0;
+        // Some submitted listens met the daily limit and stay queued.
+        bool dailyLimitReached = false;
         LastFmApi::Response response;
         bool networkError = false;
         std::string transportMessage;
@@ -150,6 +152,8 @@ private:
     void handleNowPlayingResponse(const LastFmApi::Response &response, const std::string &transportMessage);
     void handleScrobbleResponse(const LastFmApi::Response &response, bool networkError,
                                 const std::string &transportMessage, const std::vector<std::string> &submittedIds);
+    // Leaves the rest of the backlog queued until the next hourly attempt.
+    void waitForDailyLimit();
     void disableScrobbling(const std::string &message);
     bool hasCredentials() const;
 

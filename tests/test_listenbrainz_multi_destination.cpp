@@ -232,6 +232,7 @@ public:
         NT_CASE(mixedBatchRetainsExactDeliveredCountAcrossPartialLocalRetry)
         NT_CASE(singleDestinationDisableAndReenableDoesNotDuplicatePost)
         NT_CASE(lastFmTracksAcceptedAndIgnoredDispositionsDirectlyAndAcrossLocalRetry)
+        NT_CASE(lastFmDailyLimitKeepsRefusedListensPending)
         NT_CASE(permitRevokedAfterSkipSettlementPreventsPostAcrossBothScrobblers)
         NT_CASE(restartingWhileOfflineSettlesPersistedHttp200WithoutDuplicatePostAcrossBothScrobblers)
         NT_CASE(oldFormatSparseMarkOwedDoesNotBlockUnrelatedBridgedWorker)
@@ -263,6 +264,7 @@ public:
     void mixedBatchRetainsExactDeliveredCountAcrossPartialLocalRetry();
     void singleDestinationDisableAndReenableDoesNotDuplicatePost();
     void lastFmTracksAcceptedAndIgnoredDispositionsDirectlyAndAcrossLocalRetry();
+    void lastFmDailyLimitKeepsRefusedListensPending();
     void permitRevokedAfterSkipSettlementPreventsPostAcrossBothScrobblers();
     void restartingWhileOfflineSettlesPersistedHttp200WithoutDuplicatePostAcrossBothScrobblers();
     void oldFormatSparseMarkOwedDoesNotBlockUnrelatedBridgedWorker();
@@ -1766,6 +1768,73 @@ void ListenBrainzMultiDestinationTest::lastFmTracksAcceptedAndIgnoredDisposition
         NT_COMPARE(verify.pendingCount(dst), 0);
         NT_COMPARE(verify.sentCount(dst), 2);
     }
+}
+
+void ListenBrainzMultiDestinationTest::lastFmDailyLimitKeepsRefusedListensPending()
+{
+    const std::string limitReachedXml =
+        R"(<lfm status="ok"><scrobbles accepted="1" ignored="2">)"
+        R"(<scrobble><ignoredMessage code="0"/></scrobble>)"
+        R"(<scrobble><ignoredMessage code="3">Timestamp was too old</ignoredMessage></scrobble>)"
+        R"(<scrobble><ignoredMessage code="5">Daily scrobble limit exceeded</ignoredMessage></scrobble>)"
+        R"(</scrobbles></lfm>)";
+    const std::string stillLimitedXml =
+        R"(<lfm status="ok"><scrobbles accepted="0" ignored="1">)"
+        R"(<scrobble><ignoredMessage code="5">Daily scrobble limit exceeded</ignoredMessage></scrobble>)"
+        R"(</scrobbles></lfm>)";
+    const std::string acceptedXml =
+        R"(<lfm status="ok"><scrobbles accepted="1" ignored="0">)"
+        R"(<scrobble><ignoredMessage code="0"/></scrobble></scrobbles></lfm>)";
+
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    const StoreFile historyFile = StoreFixtureFile::at(dir.filePathString("history.sqlite"));
+    const std::string dst = ListenHistoryStore::LastFm;
+    ListenHistoryStore store(historyFile.path());
+    NT_VERIFY(store.isOpen());
+    NT_VERIFY(store.recordListen(makeTrack("UnderLimit"), 1700001001, {dst}) > 0);
+    NT_VERIFY(store.recordListen(makeTrack("TooOld"), 1700001002, {dst}) > 0);
+    NT_VERIFY(store.recordListen(makeTrack("OverLimit"), 1700001003, {dst}) > 0);
+
+    HoldingHttpServer server;
+    NT_VERIFY(server.listen(0));
+    LastFmScrobbler fm;
+    nt::SignalSpy fmFail(fm.submissionFailed);
+    nt::SignalSpy fmAck(fm.backlogProcessed);
+    fm.setApiEndpoint("http://127.0.0.1:" + std::to_string(server.serverPort()) + "/2.0/");
+    fm.configure(true, true, "key", "secret", "session", historyFile);
+
+    NT_TRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1u, 10000);
+    server.releaseOne(200, "application/xml", limitReachedXml);
+    NT_TRY_COMPARE_WITH_TIMEOUT(fmAck.count(), 1u, 10000);
+    NT_COMPARE(std::get<0>(fmAck.first()), 1);
+    NT_COMPARE(std::get<1>(fmAck.first()), 1);
+    NT_COMPARE(store.sentCount(dst), 2);
+    NT_COMPARE(store.pendingCount(dst), 1);
+
+    // The refused listen is not sent straight back into the same answer.
+    NT_WAIT(200);
+    NT_COMPARE(server.paths.size(), 1u);
+    NT_COMPARE(fmFail.count(), 1u);
+
+    // A reply without any accepted listen leaves the backlog alone too.
+    fm.uploadBacklog();
+    NT_TRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1u, 10000);
+    server.releaseOne(200, "application/xml", stillLimitedXml);
+    NT_TRY_COMPARE_WITH_TIMEOUT(fmFail.count(), 2u, 10000);
+    NT_WAIT(200);
+    NT_COMPARE(server.paths.size(), 2u);
+    NT_COMPARE(store.pendingCount(dst), 1);
+
+    // Once the limit is over, only the refused listen is sent again.
+    fm.uploadBacklog();
+    NT_TRY_COMPARE_WITH_TIMEOUT(server.held.size(), 1u, 10000);
+    NT_VERIFY(server.bodies.back().find("OverLimit") != std::string::npos);
+    NT_VERIFY(server.bodies.back().find("UnderLimit") == std::string::npos);
+    server.releaseOne(200, "application/xml", acceptedXml);
+    NT_TRY_COMPARE_WITH_TIMEOUT(store.pendingCount(dst), 0, 10000);
+    NT_COMPARE(store.sentCount(dst), 3);
+    NT_COMPARE(server.paths.size(), 3u);
 }
 
 void ListenBrainzMultiDestinationTest::permitRevokedAfterSkipSettlementPreventsPostAcrossBothScrobblers()

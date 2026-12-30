@@ -15,6 +15,8 @@
 namespace {
 
 constexpr int maxScrobblesPerBatch = 50;
+constexpr int retryIntervalMs = 60 * 1000;
+constexpr int dailyLimitRetryIntervalMs = 60 * 60 * 1000;
 constexpr int authPollIntervalMs = 3000;
 constexpr int maxAuthPollAttempts = 60;
 // Minimum seconds between "now playing" resubmissions on play/resume, to
@@ -54,32 +56,41 @@ std::string responseErrorText(const LastFmApi::Response &response, const std::st
 
 // Partitions submitted IDs into service-accepted and service-ignored groups so
 // partial local settlement retries preserve exact accepted vs. skipped counts.
-void classifyScrobbleDispositions(const std::vector<std::string> &submittedIds, const LastFmApi::Response &response,
+// Listens refused only by the daily limit belong to neither group. Returns
+// whether the limit was reached.
+bool classifyScrobbleDispositions(const std::vector<std::string> &submittedIds, const LastFmApi::Response &response,
                                   std::vector<std::string> &acceptedIds, std::vector<std::string> &skippedIds)
 {
     acceptedIds.clear();
     skippedIds.clear();
     const std::size_t count = submittedIds.size();
     if (count == 0) {
-        return;
+        return false;
     }
+    const bool dailyLimitReached = std::ranges::contains(response.ignoredCodes, LastFmApi::ignoredDailyLimit);
     if (response.ignoredCodes.size() == count) {
         for (std::size_t i = 0; i < count; ++i) {
+            if (response.ignoredCodes[i] == LastFmApi::ignoredDailyLimit) {
+                continue;
+            }
             if (response.ignoredCodes[i] != 0) {
                 skippedIds.push_back(submittedIds[i]);
             } else {
                 acceptedIds.push_back(submittedIds[i]);
             }
         }
-        return;
+        return dailyLimitReached;
+    }
+    if (response.accepted == 0 && dailyLimitReached) {
+        return true;
     }
     if (response.ignored == 0) {
         acceptedIds = submittedIds;
-        return;
+        return dailyLimitReached;
     }
     if (response.accepted == 0 && response.ignored > 0) {
         skippedIds = submittedIds;
-        return;
+        return dailyLimitReached;
     }
     if (response.ignored > 0) {
         const std::size_t targetSkipped = static_cast<std::size_t>(
@@ -88,6 +99,10 @@ void classifyScrobbleDispositions(const std::vector<std::string> &submittedIds, 
         std::vector<std::string> unassigned;
         const std::size_t known = std::min(response.ignoredCodes.size(), count);
         for (std::size_t i = 0; i < known; ++i) {
+            if (response.ignoredCodes[i] == LastFmApi::ignoredDailyLimit) {
+                ++skippedSoFar;
+                continue;
+            }
             if (response.ignoredCodes[i] != 0) {
                 skippedIds.push_back(submittedIds[i]);
                 ++skippedSoFar;
@@ -108,15 +123,20 @@ void classifyScrobbleDispositions(const std::vector<std::string> &submittedIds, 
                 skippedIds.push_back(unassigned[i]);
             }
         }
-        return;
+        return dailyLimitReached;
     }
     for (std::size_t i = 0; i < count; ++i) {
-        if (i < response.ignoredCodes.size() && response.ignoredCodes[i] != 0) {
+        const int code = i < response.ignoredCodes.size() ? response.ignoredCodes[i] : 0;
+        if (code == LastFmApi::ignoredDailyLimit) {
+            continue;
+        }
+        if (code != 0) {
             skippedIds.push_back(submittedIds[i]);
         } else {
             acceptedIds.push_back(submittedIds[i]);
         }
     }
+    return dailyLimitReached;
 }
 
 std::int64_t currentWallSecs() noexcept
@@ -135,7 +155,7 @@ LastFmScrobbler::LastFmScrobbler(muzaiten::native::EventLoop *loop)
     , m_authPollTimer(*m_loop)
     , m_trackStartNowPlayingTimer(*m_loop)
 {
-    m_retryTimer.setInterval(60000);
+    m_retryTimer.setInterval(retryIntervalMs);
     m_pendingAckRetryTimer.setInterval(50);
     m_authPollTimer.setInterval(authPollIntervalMs);
     m_trackStartNowPlayingTimer.setSingleShot(true);
@@ -836,8 +856,9 @@ bool LastFmScrobbler::postParams(LastFmApi::Params params, RequestKind kind,
                             outcome.networkError = networkError;
                             outcome.transportMessage = transportMessage;
                             if (response.parsed && response.ok) {
-                                classifyScrobbleDispositions(inFlight->submittedIds, response,
-                                                             outcome.remainingAcceptedIds, outcome.remainingSkippedIds);
+                                outcome.dailyLimitReached = classifyScrobbleDispositions(
+                                    inFlight->submittedIds, response,
+                                    outcome.remainingAcceptedIds, outcome.remainingSkippedIds);
                             }
                             inFlight->completed = std::move(outcome);
                             if (canUpload() && scrobbleCurrent(inFlight->permit) && currentRoute() == inFlight->route) {
@@ -1100,6 +1121,13 @@ void LastFmScrobbler::settleCompletedScrobble()
                 m_inFlightScrobble.reset();
             }
         }
+        if (outcome.dailyLimitReached) {
+            waitForDailyLimit();
+            return;
+        }
+        if (canUpload() && m_retryTimer.interval() != retryIntervalMs) {
+            m_retryTimer.start(retryIntervalMs);
+        }
         // Keep draining until the backlog is empty.
         uploadBacklog();
         return;
@@ -1159,7 +1187,8 @@ void LastFmScrobbler::handleScrobbleResponse(const LastFmApi::Response &response
         if (m_history.ensureOpen()) {
             std::vector<std::string> acceptedIds;
             std::vector<std::string> skippedIds;
-            classifyScrobbleDispositions(submittedIds, response, acceptedIds, skippedIds);
+            const bool dailyLimitReached =
+                classifyScrobbleDispositions(submittedIds, response, acceptedIds, skippedIds);
             int acceptedSettled = 0;
             int skippedSettled = 0;
             if ((!acceptedIds.empty()
@@ -1174,6 +1203,10 @@ void LastFmScrobbler::handleScrobbleResponse(const LastFmApi::Response &response
             if (acceptedSettled > 0 || skippedSettled > 0) {
                 backlogProcessed(acceptedSettled, skippedSettled,
                                  m_history.pendingCount(ListenHistoryStore::LastFm));
+            }
+            if (dailyLimitReached) {
+                waitForDailyLimit();
+                return;
             }
         }
         // Keep draining until the backlog is empty.
@@ -1205,6 +1238,14 @@ void LastFmScrobbler::handleScrobbleResponse(const LastFmApi::Response &response
     case LastFmApi::FailureAction::Ignore:
         return;
     }
+}
+
+void LastFmScrobbler::waitForDailyLimit()
+{
+    if (canUpload()) {
+        m_retryTimer.start(dailyLimitRetryIntervalMs);
+    }
+    submissionFailed("Last.fm's daily scrobble limit is reached. The remaining scrobbles stay pending.");
 }
 
 void LastFmScrobbler::disableScrobbling(const std::string &message)
