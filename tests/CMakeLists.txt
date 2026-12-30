@@ -727,6 +727,7 @@ muzaiten_add_native_helper(
     TARGET features_cancel_fixture
     SOURCES features_cancel_fixture.cpp ../src/indexer/FeaturesPack.cpp
     LIBS testlib::version testlib::core testlib::dsp testlib::features testlib::sql testlib::audio_fingerprint
+        testlib::runtime testlib::domain
 )
 muzaiten_add_native_test(
     TARGET test_features_refresh
@@ -991,6 +992,10 @@ add_test(NAME test_version
 add_test(NAME test_features_status
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_features_status.py $<TARGET_FILE:muzaiten>
 )
+add_test(NAME test_features_core
+    COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_CURRENT_SOURCE_DIR}/test_features_core.py $<TARGET_FILE:muzaiten>
+            $<TARGET_FILE:test_domain_source_index> "${MUZAITEN_RUNTIME_SYMLINK}" "${MUZAITEN_MUSICDATA_CONTRACT}")
+set_tests_properties(test_features_core PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
 add_test(NAME test_features_indexes
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_features_indexes.py $<TARGET_FILE:muzaiten>
 )
