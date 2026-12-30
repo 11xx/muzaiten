@@ -11,8 +11,11 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <filesystem>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 namespace {
@@ -38,6 +41,47 @@ bool copyDescriptor(int srcFd, int dstFd)
             off += static_cast<std::size_t>(w);
         }
     }
+}
+
+std::optional<std::string> attributeNames(int fd)
+{
+    const ssize_t size = ::flistxattr(fd, nullptr, 0);
+    if (size < 0) return errno == ENOTSUP ? std::optional<std::string>(std::in_place) : std::nullopt;
+    std::string names(static_cast<std::size_t>(size), '\0');
+    if (::flistxattr(fd, names.data(), names.size()) != size) return {};
+    return names;
+}
+
+std::optional<std::string> attribute(int fd, const char *name)
+{
+    const ssize_t size = ::fgetxattr(fd, name, nullptr, 0);
+    if (size < 0) return {};
+    std::string value(static_cast<std::size_t>(size), '\0');
+    if (::fgetxattr(fd, name, value.data(), value.size()) != size) return {};
+    return value;
+}
+
+// Gives the staged copy the owner, permissions, access list and extended
+// attributes of the song, so that replacing the song loses none of them.
+bool copyAttributes(int srcFd, int dstFd, const struct stat &source)
+{
+    struct stat staged {};
+    if (::fstat(dstFd, &staged) != 0) return false;
+    if ((staged.st_uid != source.st_uid || staged.st_gid != source.st_gid)
+        && ::fchown(dstFd, source.st_uid, source.st_gid) != 0) return false;
+    if (::fchmod(dstFd, source.st_mode & 0777) != 0) return false;
+    const auto names = attributeNames(srcFd);
+    if (!names) return false;
+    for (std::size_t start = 0; start < names->size();) {
+        const char *name = names->c_str() + start;
+        start += std::string_view(name).size() + 1;
+        const auto value = attribute(srcFd, name);
+        if (!value) return false;
+        // A security label is often inherited and then cannot be set again.
+        if (attribute(dstFd, name) == value) continue;
+        if (::fsetxattr(dstFd, name, value->data(), value->size(), 0) != 0) return false;
+    }
+    return true;
 }
 
 bool fsyncFile(const std::string &path)
@@ -108,9 +152,15 @@ TagRatingWriteResult TagRatingWriter::writeRating(const std::string &path, int r
         return result;
     }
 
-    const bool copied = copyDescriptor(srcFd, tmpFd) && ::fchmod(tmpFd, srcStat.st_mode & 0777) == 0;
+    const bool copied = copyDescriptor(srcFd, tmpFd);
+    const bool preserved = copied && copyAttributes(srcFd, tmpFd, srcStat);
     ::close(srcFd);
     const bool closedTmp = (::close(tmpFd) == 0);
+    if (copied && !preserved) {
+        ::unlink(tmpPattern.c_str());
+        result.error = "The file's owner or attributes cannot be preserved";
+        return result;
+    }
     if (!copied || !closedTmp) {
         ::unlink(tmpPattern.c_str());
         result.error = "Could not stage audio file copy";

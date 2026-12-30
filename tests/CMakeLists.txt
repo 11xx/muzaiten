@@ -830,6 +830,12 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_tag_rating_attributes
+    SOURCES test_tag_rating_attributes.cpp
+    LIBS testlib::scanner
+)
+
+muzaiten_add_native_test(
     TARGET test_path_resolver
     SOURCES test_path_resolver.cpp
     LIBS testlib::core
