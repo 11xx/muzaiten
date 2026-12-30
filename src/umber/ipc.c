@@ -12908,6 +12908,21 @@ void mzt_ipc_load_bench_fixture(mzt_ipc *c) {
     s->state_version++;
 }
 
+/* Closes a request without an answer the same way as a refused one, so that no
+ * page keeps loading and no control stays blocked. */
+static bool refuse_unanswered(mzt_ipc *c, uint64_t req_id) {
+    char line[160];
+    int n = snprintf(line, sizeof(line), "{\"request_id\":%llu,\"ok\":false,\"code\":\"no-answer\","
+                     "\"error\":\"The player did not answer in time. Check the result before trying again.\"}",
+                     (unsigned long long)req_id);
+    if (n <= 0 || (size_t)n >= sizeof(line)) return false;
+    mzt_json *msg = mzt_json_parse(line, (size_t)n);
+    if (msg == NULL) return false;
+    bool changed = handle_message(c, msg, line, (size_t)n);
+    mzt_json_free(msg);
+    return changed;
+}
+
 bool mzt_ipc_poll(mzt_ipc *c, int timeout_ms) {
     if (c == NULL) return false;
     if (c->starting) {
@@ -13033,6 +13048,8 @@ bool mzt_ipc_poll(mzt_ipc *c, int timeout_ms) {
         double now_ms = ipc_now_ms() + c->smoke_expiry_ms;
         size_t w = 0U;
         bool folder_expired = false;
+        uint64_t *unanswered = NULL;
+        size_t unanswered_count = 0U;
         for (size_t i = 0U; i < c->pending_count; ++i) {
             pending_req *req = &c->pending[i];
             bool is_art = (req->kind == REQ_ARTWORK_LOCAL || req->kind == REQ_ARTWORK_CURRENT ||
@@ -13042,6 +13059,17 @@ bool mzt_ipc_poll(mzt_ipc *c, int timeout_ms) {
                 if (req->kind == REQ_ARTWORK_CURRENT && c->art_current_inflight > 0) c->art_current_inflight--;
                 else if ((req->kind == REQ_ARTWORK_LOCAL || req->kind == REQ_ARTWORK_EXT) && c->art_inflight > 0) {
                     c->art_inflight--;
+                }
+                /* Whoever waits for the answer has to hear that none came. */
+                if (!is_art && req->kind != REQ_FILES_FOLDER && req->kind != REQ_ACK &&
+                    req->kind != REQ_REPEAT && req->kind != REQ_SHUFFLE && req->req_id != 0ULL) {
+                    if (unanswered == NULL) unanswered = malloc(c->pending_count * sizeof(*unanswered));
+                    if (unanswered != NULL) {
+                        unanswered[unanswered_count++] = req->req_id;
+                        if (w != i) c->pending[w] = *req;
+                        w++;
+                        continue;
+                    }
                 }
                 if (req->kind == REQ_QUEUE) c->queue_slice_inflight = false;
                 if (is_reader_req(req->kind)) c->reader_inflight = false;
@@ -13066,6 +13094,11 @@ bool mzt_ipc_poll(mzt_ipc *c, int timeout_ms) {
         }
         c->pending_count = w;
         if (folder_expired) files_fetch_pump(c);
+        for (size_t i = 0U; i < unanswered_count && c->fd >= 0; ++i) {
+            if (refuse_unanswered(c, unanswered[i])) changed = true;
+        }
+        free(unanswered);
+        if (c->fd < 0) return true;
     }
 
     pump_reader_queue(c);
