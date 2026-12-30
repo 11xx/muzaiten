@@ -98,9 +98,10 @@ help:
 		'  MUZAITEN_LASTFM_API_KEY=...     (set in .env or environment; passed via env, not CMake cache)' \
 		'  MUZAITEN_LASTFM_SHARED_SECRET=...'
 
-configure: export MUZAITEN_LASTFM_API_KEY ?=
-configure: export MUZAITEN_LASTFM_SHARED_SECRET ?=
-configure:
+# Every goal that builds configures for itself. As a shared prerequisite the step
+# would run once per make call, so `make build test` would test a build without
+# tests.
+define configure_build
 	@if [ -f "$(BUILD_DIR)/CMakeCache.txt" ]; then \
 		prog=$$(sed -n 's/^CMAKE_MAKE_PROGRAM:[^=]*=//p' "$(BUILD_DIR)/CMakeCache.txt"); \
 		if [ -n "$$prog" ] && [ ! -x "$$prog" ]; then \
@@ -121,6 +122,12 @@ configure:
 		$(if $(MUZAITEN_ALLOCATOR),-DMUZAITEN_ALLOCATOR="$(MUZAITEN_ALLOCATOR)") \
 		-DCMAKE_C_COMPILER_LAUNCHER="$(if $(COMPILER_CACHE),$(COMPILER_CACHE);$(cache_options))" \
 		-DCMAKE_CXX_COMPILER_LAUNCHER="$(if $(COMPILER_CACHE),$(COMPILER_CACHE);$(cache_options))"
+endef
+
+configure build prepare-landing: export MUZAITEN_LASTFM_API_KEY ?=
+configure build prepare-landing: export MUZAITEN_LASTFM_SHARED_SECRET ?=
+configure:
+	$(configure_build)
 
 # Configure leaves a marker behind when the compiler, Qt, or a packaged
 # dependency differs from the recorded fingerprint; the objects may predate
@@ -130,7 +137,8 @@ prepare-landing: BUILD_TARGETS := --target landing-inputs
 prepare-landing: override MUZAITEN_LASTFM_API_KEY :=
 prepare-landing: override MUZAITEN_LASTFM_SHARED_SECRET :=
 prepare-landing: export CMAKE_BUILD_PARALLEL_LEVEL ?= $(default_landing_parallel)
-build prepare-landing: configure
+build prepare-landing:
+	$(configure_build)
 	@if [ -f "$(BUILD_DIR)/toolchain-changed.stamp" ]; then \
 		rm -f "$(BUILD_DIR)/toolchain-changed.stamp"; \
 		env -u MUZAITEN_LASTFM_API_KEY -u MUZAITEN_LASTFM_SHARED_SECRET \
@@ -158,13 +166,12 @@ rebuild: clean build
 test: prepare-landing
 	tools/test-session "$(BUILD_DIR)" python3 -IB tools/check-landing.py "$(BUILD_DIR)"
 
-test-all test-release: override BUILD_TESTING := ON
-test-all test-release: build
-
 test-release:
+	@$(MAKE) --no-print-directory build BUILD_TESTING=ON
 	tools/test-session "$(BUILD_DIR)" $(CTEST) --test-dir "$(BUILD_DIR)" -L '^publication$$' -j1 --no-tests=error --output-on-failure
 
 test-all:
+	@$(MAKE) --no-print-directory build BUILD_TESTING=ON
 	tools/test-session "$(BUILD_DIR)" $(CTEST) --test-dir "$(BUILD_DIR)" -j1 --no-tests=error --output-on-failure
 
 test-asan:
