@@ -376,7 +376,8 @@ private:
 
     // Internal DB helpers (caller holds dbMutex_)
     bool openDbLocked();
-    void reloadPoolTotalsLocked();
+    int openIndexLocked();        // SQLite result code
+    int reloadPoolTotalsLocked(); // SQLite result code
     std::int64_t recentExtensionBytesLocked(std::int64_t nowSec) const;
     std::int64_t nextAccessLocked();
     ArtworkSizing::PoolBudgetResult computeBudgetLocked(std::int64_t nowSec) const;
