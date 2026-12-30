@@ -1634,28 +1634,10 @@ Json AppCore::handleIpcCommand(const std::string &command, const Json &args)
     // Read-only, session-handshake, and sensitive extension sign-in/vault commands
     // bypass the mutating reply dedup cache so one-time launch URLs and credential
     // operations are never cached or replayed.
-    const auto category = muzaiten::ipc::classifyRuntimeCommand(command, args);
-    const bool isSensitiveAuthOrVault = command.starts_with("extension-signin-")
-        || command.starts_with("extension-vault-")
-        || command == "scrobbler-add"
-        || command == "scrobbler-credentials-set"
-        || command == "scrobbler-lastfm-auth-begin"
-        || command == "scrobbler-test";
-    const bool isAdminRead = command == "extension-signin-view"
-        || command == "extension-vault-status"
-        || command == "extension-settings-get"
-        || command == "extension-management-options"
-        || command == "semantic-provider-status"
-        || command == "debug-telemetry-status"
-        || command == "debug-telemetry-explain-artwork"
-        || command == "portable-matches";
-    const bool isReadOnly = category == muzaiten::ipc::CommandCategory::SessionHandshake
-        || category == muzaiten::ipc::CommandCategory::SemanticRead
-        || category == muzaiten::ipc::CommandCategory::DiagnosticRead
-        || isAdminRead;
+    const auto traits = muzaiten::ipc::runtimeCommandTraits(command, args);
     const std::int64_t nowMs = ipcNowMs();
     const bool hasCommandId = effectiveCommandId != 0;
-    const bool useDedup = hasCommandId && !isReadOnly && !isSensitiveAuthOrVault;
+    const bool useDedup = hasCommandId && !traits.repeatable() && !traits.secret;
     std::string dedupKey;
     std::string payloadHash;
     if (useDedup) {
@@ -1693,13 +1675,11 @@ Json AppCore::handleIpcCommand(const std::string &command, const Json &args)
 
     const std::uint64_t atEpoch = m_ipcEffectWatermark;
     const std::uint64_t queueRevBefore = m_player ? m_player->queueRevision() : 0;
-    const bool isMutating = !isAdminRead && (category == muzaiten::ipc::CommandCategory::SemanticWrite
-        || category == muzaiten::ipc::CommandCategory::PrivilegedPrompt
-        || category == muzaiten::ipc::CommandCategory::Administrative);
+    const bool isMutating = traits.announced();
 
-    auto finalizeReply = [self = this, alive = m_alive.token(), command, effectiveActor, effectiveCommandId,
-                          hasCommandId, isMutating, useDedup, dedupKey, payloadHash, atEpoch,
-                          queueRevBefore](Json reply, bool synchronous) -> Json {
+    auto finalizeReply = [self = this, alive = m_alive.token(), command, domain = traits.domain,
+                          effectiveActor, effectiveCommandId, hasCommandId, isMutating, useDedup, dedupKey,
+                          payloadHash, atEpoch, queueRevBefore](Json reply, bool synchronous) -> Json {
         if (!alive) return reply;
         const std::string mintedPlayInstance = synchronous
             ? std::exchange(self->m_ipcMintedPlayInstanceId, {})
@@ -1710,35 +1690,13 @@ Json AppCore::handleIpcCommand(const std::string &command, const Json &args)
         const bool succeeded = !nj::hasField(reply, "error");
         const std::uint64_t queueRevAfter = self->m_player ? self->m_player->queueRevision() : 0;
         const bool queueChanged = queueRevAfter != queueRevBefore
-            || command.starts_with("queue-")
-            || command == "enqueue"
-            || command == "play-file";
+            || domain == muzaiten::ipc::CommandDomain::Queue;
 
         // Queue edits during a deferred read belong to other commands.
         if (succeeded && (isMutating || (synchronous && queueRevAfter != queueRevBefore) || !mintedPlayInstance.empty())) {
             ++self->m_ipcEffectWatermark;
-            const bool extensionDomain = command.starts_with("extensions-")
-                || command.starts_with("extension-");
-            const bool scrobbleDomain = command.starts_with("scrobbler-")
-                || command.starts_with("scrobblers-");
-            const bool radioDomain = command.starts_with("radio-")
-                || command.starts_with("taste-profile-")
-                || command == "start-artist-radio"
-                || command == "start-taste-radio"
-                || command == "start-mix";
-            const bool libraryDomain = command.starts_with("library-")
-                || command.starts_with("genre-curation-")
-                || command.starts_with("analysis-")
-                || command == "recovery-folder-set";
-            const bool playlistDomain = command.starts_with("playlist-");
-            const std::string deltaDomain = queueChanged
-                ? "queue"
-                : (extensionDomain ? "extensions"
-                    : (scrobbleDomain ? "scrobble"
-                        : (radioDomain ? "radio"
-                            : (playlistDomain ? "playlists"
-                                : (libraryDomain ? "library"
-                                    : "playback")))));
+            const std::string deltaDomain{muzaiten::ipc::commandDomainName(
+                queueChanged ? muzaiten::ipc::CommandDomain::Queue : domain)};
             std::vector<std::string> changedKeys{command};
             if (queueChanged) changedKeys.push_back("queue");
             if (!mintedPlayInstance.empty()) changedKeys.push_back("play_instance");

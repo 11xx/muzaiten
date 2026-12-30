@@ -1285,6 +1285,9 @@ set_tests_properties(test_lastfm_build_inputs PROPERTIES TIMEOUT 120)
 add_test(NAME test_han_notices
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_han_notices.py)
 
+add_test(NAME test_command_table
+    COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_command_table.py")
+
 muzaiten_add_native_test(
     TARGET test_catalogue_projection
     SOURCES test_catalogue_projection.cpp
