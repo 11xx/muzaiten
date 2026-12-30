@@ -11637,8 +11637,8 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         s->scrobbler_notice_is_error = false;
         break;
     case REQ_SCROBBLER_TEST: {
-        bool ok_test = mzt_json_bool(mzt_json_get(msg, "ok"),
-                                     mzt_json_bool(mzt_json_get(msg, "connected"), true));
+        /* "ok" acknowledges the command. The result of the test is a separate field. */
+        bool ok_test = mzt_json_bool(mzt_json_get(msg, "passed"), true);
         const char *mtxt = mzt_json_str(mzt_json_get(msg, "message"),
                                         ok_test ? "Connection test succeeded." : "Connection test failed.");
         const char *did = mzt_json_str(mzt_json_get(msg, "id"), pr.aux_key);
