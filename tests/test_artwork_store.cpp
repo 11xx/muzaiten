@@ -643,6 +643,36 @@ void testExtensionAliasAndReconnectSurvival()
     std::cout << "PASS testExtensionAliasAndReconnectSurvival\n";
 }
 
+// Copying an album from macOS can leave "._Album cover.png" beside the image.
+void testAppleDoubleFilesAreNotCovers()
+{
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = (tmp.path / "cache").string();
+    cfg.workerThreads = 1;
+    const fs::path album = tmp.path / "album";
+    const auto cover = makeSolidPngBytes(300, 300, 220, 20, 20);
+    writeFileBytes(album / "Album cover.png", cover);
+    writeFileBytes(album / "._Album cover.png", {0x00, 0x05, 0x16, 0x07, 0x00, 0x02, 0x00, 0x00});
+    {
+        ArtworkStore store(cfg);
+        const auto result = resolveLocalSync(store, album.string(), "", 256);
+        CHECK(result.status == ResolveStatus::Ready);
+        CHECK(result.contentId == sha256Hex(cover));
+        store.waitForIdle();
+    }
+
+    // A remembered folder choice is held to the same rule.
+    sqlite3 *db = nullptr;
+    CHECK(sqlite3_open((tmp.path / "cache/artwork-v2.sqlite").c_str(), &db) == SQLITE_OK);
+    const std::string sql = "UPDATE folder_probe SET resolved_path='" + (album / "._Album cover.png").string() + "'";
+    CHECK(sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+    sqlite3_close(db);
+    ArtworkStore store(cfg);
+    CHECK(resolveLocalSync(store, album.string(), "", 256).status == ResolveStatus::Ready);
+    std::cout << "PASS testAppleDoubleFilesAreNotCovers\n";
+}
+
 // 6. One-dial auto + fixed budget LRU eviction down to 90% + disk unlink + startup orphan sweep.
 void testOneDialBudgetLruAndOrphanSweep()
 {
@@ -1679,6 +1709,7 @@ int main()
     testLocalEmbeddedSelectionAcrossRestart();
     testFolderProbeCacheAndInvalidation();
     testExtensionAliasAndReconnectSurvival();
+    testAppleDoubleFilesAreNotCovers();
     testOneDialBudgetLruAndOrphanSweep();
     testLegacyMigrationCleanup();
     testPriorityOrderingAndCancellation();
