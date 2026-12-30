@@ -736,6 +736,17 @@ private:
     void submitFlagBatchChunk(std::shared_ptr<FlagBatchRun> run);
     void finishFlagBatchRun(const std::shared_ptr<FlagBatchRun> &run, bool ok);
 
+    // Preferred copy choices, read one at a time on a worker so that they
+    // commit in the order they were asked for.
+    struct ContentPinEdit {
+        std::int64_t groupId = -1;
+        std::string path;
+        muzaiten::native::AliveToken requester;
+        std::function<void(muzaiten::domain::CoreResult<void>)> reply;
+    };
+    std::deque<ContentPinEdit> m_contentPinEdits;
+    void startNextContentPinEdit();
+
     std::deque<muzaiten::domain::CatalogueItem> m_pendingRatingContextRecords;
     bool m_ratingContextInFlight = false;
     std::function<void()> m_ratingContextDrained;

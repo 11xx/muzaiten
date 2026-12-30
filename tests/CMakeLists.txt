@@ -1261,6 +1261,13 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_preferred_copy
+    SOURCES test_preferred_copy.cpp
+    LIBS testlib::runtime testlib::domain PkgConfig::TAGLIB
+    TIMEOUT 90
+)
+
+muzaiten_add_native_test(
     TARGET test_radio_start_preparation
     SOURCES test_radio_start_preparation.cpp
     LIBS testlib::runtime
