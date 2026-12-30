@@ -28,20 +28,24 @@
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <future>
 #include <limits>
+#include <thread>
 #include <utility>
 
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
 
-constexpr int kRetirementWorkers = 2;
+constexpr std::size_t kMaxClosingGraphs = 2;
+constexpr int kRetirementTimeoutMs = 5000;
 constexpr int kTransitionTimeoutMs = 15000;
 
 void initializeGStreamer()
@@ -417,6 +421,15 @@ void GStreamerPlaybackBackend::GraphCallbacks::observeBuffer(const Ref &graph, G
     });
 }
 
+// Outlives the backend while a hung graph still holds its thread.
+struct GStreamerPlaybackBackend::Retirements {
+    std::mutex mutex;
+    std::condition_variable idle;
+    int running = 0;
+    // Cleared by the backend's destructor. The loop may be gone after it.
+    muzaiten::native::EventLoop *loop = nullptr;
+};
+
 GStreamerPlaybackBackend::GStreamerPlaybackBackend(InitPolicy initPolicy, muzaiten::native::EventLoop *loop)
     : m_loop(loop != nullptr ? loop : &muzaiten::native::EventLoop::requireCurrent())
     , m_ownerThreadId(std::this_thread::get_id())
@@ -425,10 +438,13 @@ GStreamerPlaybackBackend::GStreamerPlaybackBackend(InitPolicy initPolicy, muzait
     , m_routeCheckTimer(*m_loop)
     , m_externalMoveTimer(*m_loop)
     , m_transitionTimer(*m_loop)
+    , m_retirementTimer(*m_loop)
     , m_seekWatchdog(*m_loop)
 {
     assertRuntimeEntry();
     StartupTiming::mark("audio_backend_start");
+    m_retirements = std::make_shared<Retirements>();
+    m_retirements->loop = m_loop;
     m_profile.backend = std::string("gstreamer");
     m_profile.sink = std::string("auto");
     if (initPolicy == InitPolicy::Eager) {
@@ -475,6 +491,10 @@ GStreamerPlaybackBackend::GStreamerPlaybackBackend(InitPolicy initPolicy, muzait
         }
         if (!m_hostSession && !m_preparedSession && !m_specSession) m_openingTimer.stop();
     });
+    m_retirementTimer.setSingleShot(true);
+    m_retirementTimer.onTimeout([this, alive]() {
+        if (alive) handleRetirementTimeout();
+    });
     m_transitionTimer.setSingleShot(true);
     m_transitionTimer.onTimeout([this, alive]() {
         if (alive) handleTargetTransitionTimeout();
@@ -512,6 +532,7 @@ GStreamerPlaybackBackend::~GStreamerPlaybackBackend()
     m_pollTimer.stop();
     m_openingTimer.stop();
     m_transitionTimer.stop();
+    m_retirementTimer.stop();
     m_seekWatchdog.stop();
     m_routeCheckTimer.stop();
     m_externalMoveTimer.stop();
@@ -526,7 +547,12 @@ GStreamerPlaybackBackend::~GStreamerPlaybackBackend()
     m_timing.reset();
     removeAudioSinkProbe();
     retirePipeline();
-    m_retirements.waitForIdle();
+    {
+        std::unique_lock lock(m_retirements->mutex);
+        m_retirements->idle.wait_for(lock, std::chrono::milliseconds(kRetirementTimeoutMs),
+                                     [this] { return m_retirements->running == 0; });
+        m_retirements->loop = nullptr;
+    }
     stopReadAhead();
     m_hostFetcher.reset();
     m_endpoints.reset();
@@ -760,6 +786,7 @@ bool GStreamerPlaybackBackend::waitForRetirement(const std::string &url, State t
 {
     if (canOpenAfterRetirement(native)) return false;
     m_waitingStart = WaitingStart{url, target, native};
+    m_retirementTimer.start(kRetirementTimeoutMs);
     finishTargetTransition();
     updateState(target == State::Playing ? State::Buffering : State::Paused);
     return true;
@@ -767,15 +794,43 @@ bool GStreamerPlaybackBackend::waitForRetirement(const std::string &url, State t
 
 bool GStreamerPlaybackBackend::canOpenAfterRetirement(bool native) const
 {
-    if (m_closingExclusive || native || m_graphExclusive) return m_closingGraphs == 0;
-    return m_closingGraphs < kRetirementWorkers;
+    const bool closingExclusive = std::ranges::any_of(m_closingGraphs, &ClosingGraph::exclusive);
+    if (closingExclusive || native || m_graphExclusive) return m_closingGraphs.empty();
+    return m_closingGraphs.size() < kMaxClosingGraphs;
 }
 
-void GStreamerPlaybackBackend::retirementFinished(bool exclusive)
+void GStreamerPlaybackBackend::retirementFinished(std::uint64_t id)
 {
-    --m_closingGraphs;
-    if (exclusive) --m_closingExclusive;
+    std::erase_if(m_closingGraphs, [id](const ClosingGraph &graph) { return graph.id == id; });
     resumeWaitingStart();
+}
+
+void GStreamerPlaybackBackend::handleRetirementTimeout()
+{
+    if (!m_waitingStart || m_waitingForInit) return;
+    // A shared output that hangs while closing holds nothing the next song
+    // needs. An exclusive device must be free before it is opened again.
+    const auto overdue = std::chrono::steady_clock::now() - std::chrono::milliseconds(kRetirementTimeoutMs);
+    std::erase_if(m_closingGraphs, [overdue](const ClosingGraph &graph) {
+        return !graph.exclusive && graph.since <= overdue;
+    });
+    if (canOpenAfterRetirement(m_waitingStart->native)) {
+        resumeWaitingStart();
+        return;
+    }
+    if (std::ranges::none_of(m_closingGraphs, [overdue](const ClosingGraph &graph) {
+            return graph.exclusive && graph.since <= overdue;
+        })) {
+        m_retirementTimer.start(kRetirementTimeoutMs);
+        return;
+    }
+    m_waitingStart.reset();
+    failPendingTimingOpen();
+    recordFailureState("playback_error", std::string("The audio device is still held by an earlier song"));
+    m_targetState = State::Error;
+    finishTargetTransition();
+    updateState(State::Error);
+    errorOccurred(m_lastErrorMessage, OutputFailure::None);
 }
 
 void GStreamerPlaybackBackend::resumeWaitingStart()
@@ -3044,27 +3099,31 @@ void GStreamerPlaybackBackend::retirePipeline()
     const std::uint64_t attempt = std::exchange(m_currentTimingAttempt, 0);
     const bool activated = std::exchange(m_graphActivated, false);
     const bool exclusive = std::exchange(m_graphExclusive, false);
-    if (activated) {
-        ++m_closingGraphs;
-        if (exclusive) ++m_closingExclusive;
-    }
+    const std::uint64_t id = ++m_nextRetirement;
+    if (activated) m_closingGraphs.push_back({id, exclusive, std::chrono::steady_clock::now()});
     releaseAudioSink();
     m_nativeNodeName.clear();
-    auto *loop = m_loop;
     const auto alive = aliveToken();
-    m_retirements.submitDetached([this, loop, alive, previous, attempt, activated, exclusive, drained = std::move(callbacksDrained)] {
+    {
+        std::scoped_lock lock(m_retirements->mutex);
+        ++m_retirements->running;
+    }
+    std::thread([this, alive, previous, attempt, activated, id, shared = m_retirements,
+                 drained = std::move(callbacksDrained)] {
+        ::pthread_setname_np(::pthread_self(), "mzt-gst-retire");
         const auto started = std::chrono::steady_clock::now();
         gst_element_set_state(previous, GST_STATE_NULL);
         gst_object_unref(previous);
         if (drained.valid()) drained.wait();
         if (std::chrono::steady_clock::now() - started >= std::chrono::milliseconds(100))
             PlaybackTiming::mark(attempt, "previous-source-retired");
-        if (activated && loop != nullptr) {
-            muzaiten::native::postGuarded(*loop, alive, [this, exclusive] {
-                retirementFinished(exclusive);
-            });
+        std::scoped_lock lock(shared->mutex);
+        --shared->running;
+        if (activated && shared->loop != nullptr) {
+            muzaiten::native::postGuarded(*shared->loop, alive, [this, id] { retirementFinished(id); });
         }
-    });
+        shared->idle.notify_all();
+    }).detach();
 }
 
 void GStreamerPlaybackBackend::rebuildPipeline(bool resetPosition)

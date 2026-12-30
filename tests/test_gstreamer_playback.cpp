@@ -23,6 +23,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -33,6 +34,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -320,6 +322,8 @@ public:
         NT_CASE(playNextDuringArmedHandoffChangesTheAudibleSuccessor)
         NT_CASE(hostStreamFetcherContract)
         NT_CASE(retiringPrerollingPipelineDoesNotDeadlock)
+        NT_DATA_CASE(hungClosesDoNotBlockTheNextSong)
+        NT_CASE(quittingDoesNotWaitForAHungClose)
         NT_CASE(immediatePauseOnAboutToNeedNextDoesNotDeadlock)
         NT_CASE(nonServiceGaplessBoundaryNeverEmitsSpuriousSeek)
         NT_CASE(profileFlagsControlSoftVolumeAndReplayGain)
@@ -2562,6 +2566,100 @@ public:
             NT_VERIFY2(elapsed.elapsed() < 2000,
                      ("Iteration " + std::to_string(i) + " stalled during preroll teardown (" + std::to_string(elapsed.elapsed()) + " ms)").c_str());
         }
+    }
+
+    // Holds the streaming thread of a graph at its sink. Closing the graph waits
+    // for that thread, the way it does when GStreamer itself hangs.
+    struct SinkGate {
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool open = false;
+        int held = 0;
+
+        void block(GStreamerPlaybackBackend &backend)
+        {
+            const int before = heldNow();
+            GstPad *pad = gst_element_get_static_pad(backend.m_audioSink, "sink");
+            NT_VERIFY(pad != nullptr);
+            gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, [](GstPad *, GstPadProbeInfo *, gpointer data) {
+                auto *gate = static_cast<SinkGate *>(data);
+                std::unique_lock lock(gate->mutex);
+                ++gate->held;
+                gate->changed.wait(lock, [gate] { return gate->open; });
+                --gate->held;
+                return GST_PAD_PROBE_OK;
+            }, this, nullptr);
+            gst_object_unref(pad);
+            NT_TRY_VERIFY_WITH_TIMEOUT(heldNow() > before, 3000);
+        }
+        int heldNow()
+        {
+            const std::scoped_lock lock(mutex);
+            return held;
+        }
+        void release()
+        {
+            const std::scoped_lock lock(mutex);
+            open = true;
+            changed.notify_all();
+        }
+    };
+
+    void hungClosesDoNotBlockTheNextSong_data()
+    {
+        nt::addRow("shared", false);
+        nt::addRow("exclusive", true);
+    }
+
+    void hungClosesDoNotBlockTheNextSong()
+    {
+        const bool exclusive = nt::fetch<bool>();
+        nt::TempDir dir;
+        const std::string path = dir.filePathString("tone.wav");
+        NT_VERIFY(writeToneWav(path, 440.0, 30000));
+        SinkGate gate;
+        GStreamerPlaybackBackend backend;
+        const auto openGate = nt::makeScopeGuard([&gate] { gate.release(); });
+        for (int i = 0; i < 2; ++i) {
+            backend.play(fileUrlStd(path));
+            NT_TRY_VERIFY_WITH_TIMEOUT(backend.state() == PlaybackBackend::State::Playing && backend.position() > 0,
+                                       5000);
+            gate.block(backend);
+        }
+        if (exclusive) backend.m_graphExclusive = true;
+        backend.play(fileUrlStd(path));
+        if (exclusive) {
+            // The device must be free before it is opened again, so say why nothing plays.
+            NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Error, 8000);
+            NT_VERIFY(!backend.lastErrorMessage().empty());
+            gate.release();
+            NT_WAIT(500);
+            backend.play(fileUrlStd(path));
+        }
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend.state() == PlaybackBackend::State::Playing && backend.position() > 0, 8000);
+    }
+
+    void quittingDoesNotWaitForAHungClose()
+    {
+        nt::TempDir dir;
+        const std::string path = dir.filePathString("tone.wav");
+        NT_VERIFY(writeToneWav(path, 440.0, 30000));
+        SinkGate gate;
+        auto backend = std::make_unique<GStreamerPlaybackBackend>();
+        backend->play(fileUrlStd(path));
+        NT_TRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing && backend->position() > 0, 5000);
+        gate.block(*backend);
+        // Ends the hang in any case, so that a failure is a result and not a hang.
+        std::jthread rescue([&gate] {
+            std::this_thread::sleep_for(std::chrono::seconds(9));
+            gate.release();
+        });
+        ElapsedTimer elapsed;
+        elapsed.start();
+        backend.reset();
+        const auto waited = elapsed.elapsed();
+        gate.release();
+        NT_VERIFY2(waited < 8000, ("waited " + std::to_string(waited) + " ms").c_str());
     }
 
     void immediatePauseOnAboutToNeedNextDoesNotDeadlock()
