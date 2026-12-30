@@ -490,6 +490,34 @@ public:
         NT_COMPARE(affAt(fbAff, "/music/imported.flac").lastPlayedAtSecs, oldImportedAt);
         NT_COMPARE(affAt(fbAff, "/music/forgot.flac").listenCount, 1);
 
+        // A replaced file has a new file ID, and a renamed one a new path. Both
+        // modes must keep counting the old plays through the recording.
+        NT_VERIFY(submitRuntime(coord, "play-event/1", Json{
+            {"track", Json{{"path", "/music/imported-old-name.flac"}, {"recording", recImported}}},
+            {"outcome", "finished"},
+            {"source", "queue"},
+            {"started_at", std::int64_t{1700006000}},
+            {"played_ms", std::int64_t{180000}},
+            {"duration_ms", std::int64_t{180000}},
+        }));
+        const std::vector<AffinityTrackTarget> replaced = {
+            {"/music/a-new.flac", mintId("file"), canonA, canonA, "song-a"},
+            {"/music/imported.flac", {}, recImported, recImported, "song-imp"},
+        };
+        const auto replacedMapped = openOrCompileHistoryAffinity(historyPath, *core, &pathToFile);
+        NT_VERIFY(replacedMapped.ok && replacedMapped.snapshot != nullptr);
+        const auto replacedFallback = compileHistoryAffinityProjection(
+            historyPath, *core, &pathToFile, {}, /*writeProjectionFile=*/false);
+        NT_VERIFY(replacedFallback.ok && replacedFallback.fallback != nullptr);
+        const auto mappedAff = replacedMapped.snapshot->resolveForLibrary(replaced, {});
+        const auto unmappedAff = resolveHistoryAffinityFallback(*replacedFallback.fallback, replaced, {});
+        NT_COMPARE(affAt(mappedAff, "/music/a-new.flac").playEvents, 3);
+        NT_COMPARE(affAt(unmappedAff, "/music/a-new.flac").playEvents, 3);
+        NT_COMPARE(affAt(unmappedAff, "/music/a-new.flac").skipped, affAt(mappedAff, "/music/a-new.flac").skipped);
+        NT_COMPARE(affAt(mappedAff, "/music/imported.flac").playEvents, 1);
+        NT_COMPARE(affAt(unmappedAff, "/music/imported.flac").playEvents, 1);
+        NT_COMPARE(affAt(unmappedAff, "/music/imported.flac").lastPlayedAtSecs, std::int64_t{1700006000});
+
         // Adding a new SameAs alias in Core MUST invalidate the history-affinity stamp immediately.
         const std::string recOther = mintId("recording");
         {
@@ -511,7 +539,7 @@ public:
         auto coreAfter = CoreStore::open(historyPath.corePath());
         NT_VERIFY(coreAfter.has_value());
         const std::string newStamp = buildHistoryAffinityStamp(historyPath, *coreAfter);
-        NT_VERIFY(!newStamp.empty() && newStamp != compiled.stamp);
+        NT_VERIFY(!newStamp.empty() && newStamp != replacedMapped.stamp);
     }
 };
 

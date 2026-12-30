@@ -1177,19 +1177,21 @@ HistoryAffinityCompileResult compileHistoryAffinityProjection(
 
     if (isCancelled()) return out;
     auto fb = std::make_shared<HistoryAffinityCompileResult::FallbackData>();
-    const auto toFallback = [](const std::unordered_map<std::string, AffinityAccum> &src,
-                               std::unordered_map<std::string, TrackScorer::Affinity> &dst) {
-        dst.reserve(src.size());
+    const auto fold = [](const std::unordered_map<std::string, AffinityAccum> &src, const auto &emplace) {
         for (const auto &[k, acc] : src) {
             if (acc.playEvents == 0 && acc.listenCount == 0 && acc.baselineMax == 0) continue;
             TrackScorer::Affinity aff;
             acc.mergeInto(aff);
-            dst.emplace(k, aff);
+            emplace(k, aff, acc.canonicalRecording);
         }
     };
-    toFallback(byRecording, fb->byRecording);
-    toFallback(byFile, fb->byFile);
-    toFallback(byPath, fb->byPath);
+    fold(byRecording, [&](const auto &k, const auto &aff, const auto &) { fb->byRecording.emplace(k, aff); });
+    fold(byFile, [&](const auto &k, const auto &aff, const auto &canon) {
+        fb->byFile.emplace(k, HistoryAffinityCompileResult::FallbackData::Scoped{aff, canon});
+    });
+    fold(byPath, [&](const auto &k, const auto &aff, const auto &canon) {
+        fb->byPath.emplace(k, HistoryAffinityCompileResult::FallbackData::Scoped{aff, canon});
+    });
     out.fallback = std::move(fb);
     out.ok = true;
     AllocatorTuning::reclaimUnusedMemory();
@@ -1243,32 +1245,37 @@ std::unordered_map<std::string, TrackScorer::Affinity> resolveHistoryAffinityFal
         }
     }
 
-    for (const auto &[fid, aff] : fallback.byFile) {
-        const auto it = fileToPath.find(fid);
-        if (it != fileToPath.end() && !noLearnPaths.contains(it->second)) {
-            mergeAffinity(result[it->second], aff);
-        }
-    }
-    for (const auto &[p, aff] : fallback.byPath) {
-        const auto it = pathToTrack.find(p);
-        if (it != pathToTrack.end()) {
-            const std::string &targetPath = tracks[it->second].path;
-            if (!noLearnPaths.contains(targetPath)) mergeAffinity(result[targetPath], aff);
-        }
-    }
-    for (const auto &[canon, aff] : fallback.byRecording) {
+    const auto contributeByRecording = [&](const std::string &canon, const TrackScorer::Affinity &aff) {
+        if (canon.empty()) return;
         const auto recIt = recToTracks.find(canon);
-        if (recIt == recToTracks.end()) continue;
+        if (recIt == recToTracks.end()) return;
         std::unordered_set<std::string> seenSongs;
         for (const std::size_t idx : recIt->second) {
             const auto &t = tracks[idx];
             if (noLearnPaths.contains(t.path)) continue;
             const std::string &songKey = t.songKey.empty() ? t.path : t.songKey;
-            if (seenSongs.contains(songKey)) continue;
-            seenSongs.insert(songKey);
+            if (!seenSongs.insert(songKey).second) continue;
             mergeAffinity(result[t.path], aff);
         }
+    };
+
+    // A file or path that has left the library still counts for its recording.
+    for (const auto &[fid, entry] : fallback.byFile) {
+        if (const auto it = fileToPath.find(fid); it != fileToPath.end()) {
+            if (!noLearnPaths.contains(it->second)) mergeAffinity(result[it->second], entry.affinity);
+            continue;
+        }
+        contributeByRecording(entry.canonicalRecording, entry.affinity);
     }
+    for (const auto &[p, entry] : fallback.byPath) {
+        if (const auto it = pathToTrack.find(p); it != pathToTrack.end()) {
+            const std::string &targetPath = tracks[it->second].path;
+            if (!noLearnPaths.contains(targetPath)) mergeAffinity(result[targetPath], entry.affinity);
+            continue;
+        }
+        contributeByRecording(entry.canonicalRecording, entry.affinity);
+    }
+    for (const auto &[canon, aff] : fallback.byRecording) contributeByRecording(canon, aff);
 
     if (delta && !delta->isEmpty()) {
         applyLiveDelta(result, tracks, noLearnPaths, fileToPath, recToTracks, pathToTrack, *delta);
