@@ -125,6 +125,7 @@ public:
         NT_CASE(disconnectedOrTimedOutIpcStartNeverReplacesQueue)
         NT_CASE(expandedNeighborCandidatePathsFindsTwoHopNeighborsAndPrefersSonicPool)
         NT_CASE(artistRadioPreparationAndRestoreShareMultiRecordingCentroidAndFallbacks)
+        NT_CASE(mixFindsTheOneFavoriteInALargeLibrary)
     NT_END_SUITE()
 
     void initTestCase()
@@ -1363,6 +1364,55 @@ private:
             return hooks;
         }
     };
+
+    // Claim: Rediscovery chooses from the whole library, however large, both
+    // when it starts and when a restart restores it. Rejects filtering a random
+    // part of the library, which misses most favorites and changes from one
+    // start to the next.
+    void mixFindsTheOneFavoriteInALargeLibrary()
+    {
+        nt::RuntimeFixture runtime([] { return new FakePlayback; });
+        NT_VERIFY2(runtime.start(), runtime.startupError().c_str());
+        AppCore &core = runtime.core();
+        constexpr int songs = 10000;
+        Track favorite;
+        NT_VERIFY(core.database()->beginTransaction());
+        for (int number = 0; number < songs; ++number) {
+            Track track;
+            track.parentDir = m_root->filePathString("music");
+            track.filename = "large-" + std::to_string(number) + ".flac";
+            track.path = track.parentDir + "/" + track.filename;
+            track.title = "Song " + std::to_string(number);
+            track.artistName = track.albumArtistName = "Large artist " + std::to_string(number % 500);
+            track.durationMs = 180000;
+            track.codec = "flac";
+            NT_VERIFY2(core.database()->upsertTrack(track), core.database()->lastError().c_str());
+            if (number == songs / 2) favorite = track;
+        }
+        NT_VERIFY(core.database()->commitTransaction());
+        const std::int64_t now = nowEpochSecs();
+        for (int listen = 0; listen < 6; ++listen) {
+            NT_VERIFY(core.listenHistory()->recordListen(favorite, now - 400LL * 86400 + listen * 600, {}) > 0);
+        }
+
+        PoolRadioRequest request;
+        request.mode = "rediscovery";
+        request.batchSize = 1;
+        request.nowSecs = now;
+        RestoredRadioRequest restore;
+        restore.kind = "rediscovery";
+        restore.nowSecs = now;
+        restore.state = Json::object();
+        // A sample of half the library would miss the song every other time.
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            const PoolRadioStart start = preparePoolRadio(core.radioSources(), request);
+            NT_VERIFY2(start.session != nullptr, "attempt " + std::to_string(attempt));
+            NT_COMPARE(start.picks.size(), std::size_t(1));
+            NT_COMPARE(start.picks.front().path, favorite.path);
+            const RestoredRadio restored = prepareRestoredRadio(core.radioSources(), restore);
+            NT_VERIFY2(restored.session != nullptr, restored.discardReason);
+        }
+    }
 
     void populateLibrary(AppCore &core, std::vector<Track> *tracks = nullptr)
     {

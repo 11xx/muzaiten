@@ -29,6 +29,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <random>
 #include <ranges>
@@ -1153,6 +1154,33 @@ std::vector<TrackScorer::Candidate> RadioSources::fallbackPool(
     return pool;
 }
 
+std::vector<TrackScorer::Candidate> RadioSources::mixPool(
+    RadioMix::Mode mode, int limit, std::int64_t nowSecs,
+    const std::unordered_map<std::string, TrackScorer::Affinity> &affinities,
+    const std::unordered_map<std::string, std::string> &genreAliases,
+    const std::unordered_set<std::string> &ignoredRadioGenres,
+    const std::unordered_map<std::string, std::string> &resolvedSongKeys) const
+{
+    std::vector<TrackScorer::Candidate> pool;
+    if (m_library == nullptr) {
+        return pool;
+    }
+    const auto rows = m_selected ? localCandidateRows(0)
+                                 : m_library->radioFallbackCandidates(std::numeric_limits<int>::max());
+    pool.reserve(rows.size());
+    for (const RadioCandidateRow &row : rows) {
+        pool.push_back(candidateFromRow(row, genreAliases, ignoredRadioGenres, resolvedSongKeys));
+    }
+    pool = RadioFilters::excludeFlaggedCandidates(pool, flaggedPaths(Database::TrackFlag::NeverRadio));
+    pool = RadioMix::filterCandidates(mode, pool, affinities, nowSecs);
+    if (limit > 0 && pool.size() > static_cast<std::size_t>(limit)) {
+        std::shuffle(pool.begin(), pool.end(), threadRng());
+        pool.resize(static_cast<std::size_t>(limit));
+    }
+    attachFeatures(pool);
+    return pool;
+}
+
 std::unordered_map<std::string, double> RadioSources::genreIdf(
     const std::unordered_map<std::string, std::string> &genreAliases,
     const std::unordered_set<std::string> &ignoredRadioGenres) const
@@ -1606,11 +1634,10 @@ PoolRadioStart preparePoolRadio(const RadioSources &sources, const PoolRadioRequ
     if (!settings) return {};
     const auto [genreAliases, ignoredRadioGenres] = unpackGenreSettings(*settings);
     const auto resolvedSongKeys = sources.resolvedSongKeys();
-    auto pool = sources.fallbackPool(5000, genreAliases, ignoredRadioGenres, resolvedSongKeys);
     auto affinities = sources.affinities(resolvedSongKeys);
-    if (mixMode) {
-        pool = RadioMix::filterCandidates(*mixMode, pool, affinities, request.nowSecs);
-    }
+    auto pool = mixMode
+        ? sources.mixPool(*mixMode, 5000, request.nowSecs, affinities, genreAliases, ignoredRadioGenres, resolvedSongKeys)
+        : sources.fallbackPool(5000, genreAliases, ignoredRadioGenres, resolvedSongKeys);
     if (pool.empty()) {
         return start;
     }
@@ -2045,9 +2072,9 @@ RestoredRadio prepareRestoredRadio(const RadioSources &sources, const RestoredRa
                                                  request.sessionDecay);
         session->setTasteProfile(name, std::move(taste));
     } else if (const std::optional<RadioMix::Mode> mixMode = RadioMix::modeFromString(kind)) {
-        auto pool = sources.fallbackPool(5000, genreAliases, ignoredRadioGenres, resolvedSongKeys);
         auto affinities = sources.affinities(resolvedSongKeys);
-        pool = RadioMix::filterCandidates(*mixMode, pool, affinities, nowSecs);
+        auto pool = sources.mixPool(
+            *mixMode, 5000, nowSecs, affinities, genreAliases, ignoredRadioGenres, resolvedSongKeys);
         if (pool.empty()) {
             restored.discardReason = "stale mix session; filtered pool is empty";
             return restored;
