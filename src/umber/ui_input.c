@@ -1439,9 +1439,31 @@ static void files_folder_action(mzt_ui *ui, mzt_ipc *ipc, const char *path, mzt_
     free((void *)paths);
 }
 
+static bool library_lists_group(const mzt_ui *ui, const char *label) {
+    for (int i = 0; i < ui->catalog.facet_count; ++i) {
+        if (strcmp(ui->catalog.facets[i].label, label) == 0) return true;
+    }
+    return false;
+}
+
+/* A filter left in a panel would hide the target. */
+static void clear_library_filters(mzt_ui *ui) {
+    (void)p6_text_input_set_text(&ui->filter_artists_input, "");
+    (void)p6_text_input_set_text(&ui->filter_albums_input, "");
+    (void)p6_text_input_set_text(&ui->filter_tracks_input, "");
+}
+
 static void navigate_to_artist(mzt_ui *ui, const char *artist) {
     if (ui == NULL || artist == NULL || artist[0] == '\0') return;
     mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
+    /* Genres and years have no artists, and album artists lack those of a
+     * compilation. Every artist of a song is a track artist. */
+    const char *mode = mzt_effective_group_mode(ui);
+    if (strcmp(mode, "track_artist") != 0 &&
+        (strcmp(mode, "album_artist") != 0 || !library_lists_group(ui, artist))) {
+        apply_library_group_mode(ui, "track_artist");
+    }
+    clear_library_filters(ui);
     cat_copy(ui->selected_facet, sizeof(ui->selected_facet), artist);
     ui->selected_album[0] = '\0';
     ui->selected_album_key[0] = '\0';
@@ -1454,14 +1476,18 @@ static void navigate_to_artist(mzt_ui *ui, const char *artist) {
     mzt_sel_clear(ui);
 }
 
-static void navigate_to_album(mzt_ui *ui, const char *artist, const char *album) {
+/* The key names the album whatever the first panel shows. Without one, the
+ * artist tells albums with the same title apart where the panel lists it. */
+static void navigate_to_album(mzt_ui *ui, const char *artist, const char *album, const char *key) {
     if (ui == NULL || album == NULL || album[0] == '\0') return;
     mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
-    if (artist != NULL && artist[0] != '\0') {
-        cat_copy(ui->selected_facet, sizeof(ui->selected_facet), artist);
-    }
+    clear_library_filters(ui);
+    const bool by_artist = key[0] == '\0' && artist != NULL && library_lists_group(ui, artist);
+    cat_copy(ui->selected_facet, sizeof(ui->selected_facet), by_artist ? artist : "");
     cat_copy(ui->selected_album, sizeof(ui->selected_album), album);
-    ui->selected_album_key[0] = '\0';
+    cat_copy(ui->selected_album_key, sizeof(ui->selected_album_key), key);
+    cat_copy(ui->explorer_expanded_album, sizeof(ui->explorer_expanded_album), album);
+    cat_copy(ui->explorer_expanded_album_key, sizeof(ui->explorer_expanded_album_key), key);
     ui->library_scroll_y = 0.0;
     ui->lib_focus_panel = MZT_LP_ALBUMS;
     ui->cat_cache_valid = false;
@@ -6665,7 +6691,7 @@ static bool exec_ctx_item(mzt_ui *ui, const mzt_ctx_item *item_ptr, mzt_ipc *ipc
         } else if (nav->local_library) {
             const mzt_track *track = st != NULL ? mzt_ipc_queue_item_at(st, t_row) : NULL;
             if (track != NULL && track->navigation.local_library && strcmp(track->occurrence_id, t_occ) == 0) {
-                if (album) navigate_to_album(ui, track->artist, track->album);
+                if (album) navigate_to_album(ui, track->artist, track->album, track->navigation.source.album);
                 else navigate_to_artist(ui, track->artist);
             }
         }
@@ -7053,7 +7079,8 @@ static bool exec_ctx_item(mzt_ui *ui, const mzt_ctx_item *item_ptr, mzt_ipc *ipc
             }
         }
         mzt_active_track_labels labels = mzt_get_active_track_labels(st);
-        if (album && labels.album[0] != '\0') navigate_to_album(ui, labels.artist, labels.album);
+        if (album && labels.album[0] != '\0')
+            navigate_to_album(ui, labels.artist, labels.album, st != NULL ? st->current_navigation.source.album : "");
         if (!album && labels.artist[0] != '\0') navigate_to_artist(ui, labels.artist);
         return true;
     }
@@ -7081,7 +7108,7 @@ static bool exec_ctx_item(mzt_ui *ui, const mzt_ctx_item *item_ptr, mzt_ipc *ipc
         if (has_link) {
             (void)mzt_ipc_open_track_entity(ipc, t_occ, album, &link);
         } else if (album && t_album[0] != '\0') {
-            navigate_to_album(ui, t_artist, t_album);
+            navigate_to_album(ui, t_artist, t_album, nav->source.album);
         } else if (!album && t_artist[0] != '\0') {
             navigate_to_artist(ui, t_artist);
         }
@@ -13449,7 +13476,7 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                 if (link->key[0] != '\0') {
                     (void)mzt_ipc_open_track_entity(ipc, st->current_occurrence_id, album, link);
                 } else if (nav->local_library) {
-                    if (album) navigate_to_album(ui, labels.artist, labels.album);
+                    if (album) navigate_to_album(ui, labels.artist, labels.album, nav->source.album);
                     else navigate_to_artist(ui, labels.artist);
                 }
                 return true;
