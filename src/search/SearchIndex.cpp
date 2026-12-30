@@ -245,6 +245,34 @@ bool SearchIndex::updateTrackRating(std::string_view path, int rating0To100, std
     return changed;
 }
 
+bool SearchIndex::applyStoredRatings(const StoredRatings &ratings)
+{
+    bool changed = false;
+    if (m_mapped) {
+        const auto tracks = m_mapped->tracks();
+        m_mapped->forEachStoredRating(ratings, [&](std::uint32_t row, int rating) {
+            const int key = static_cast<int>(row);
+            const auto it = m_ratingOverrides.find(key);
+            const int current = it != m_ratingOverrides.end() ? it->second : tracks[row].effectiveRating;
+            if (current == rating) return;
+            m_ratingOverrides[key] = rating;
+            changed = true;
+        });
+        if (changed) m_materializedRecords.clear();
+    } else {
+        for (SearchRecord &rec : m_records) {
+            if (!rec.localCatalogue) continue;
+            const auto rating = storedRating(ratings, rec.localCatalogue->recording,
+                                             rec.localCatalogue->observedRecording);
+            if (!rating || *rating == rec.rating0To100) continue;
+            rec.rating0To100 = *rating;
+            changed = true;
+        }
+    }
+    if (changed) m_generation = nextGeneration.fetch_add(1, std::memory_order_relaxed) + 1;
+    return changed;
+}
+
 void SearchIndex::indexPath(std::string_view path)
 {
     for (std::size_t segmentStart = 0; segmentStart <= path.size();) {
