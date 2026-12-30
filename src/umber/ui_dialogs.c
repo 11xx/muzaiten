@@ -2538,6 +2538,12 @@ bool mzt_dialogs_tick(mzt_ui *ui, double now_ms) {
                         }
                         (void)mzt_ipc_radio_profiles_list(d->workflow_ipc);
                     }
+                } else if (d->active == MZT_DLG_SCROBBLE_CREDS) {
+                    cat_copy(d->notice, sizeof(d->notice), "Disconnected scrobbler credentials.");
+                    d->notice_is_error = false;
+                    d->scrob_original_user[0] = '\0';
+                    (void)p6_text_input_clear(&d->inputs[2]);
+                    (void)mzt_ipc_fetch_scrobblers(d->workflow_ipc);
                 } else if (d->active == MZT_DLG_ANNOTATION_CONFLICT) {
                     d->notice[0] = '\0';
                     d->notice_is_error = false;
@@ -2552,6 +2558,7 @@ bool mzt_dialogs_tick(mzt_ui *ui, double now_ms) {
             } else if (d->active == MZT_DLG_RATING_REVIEW ||
                        d->active == MZT_DLG_DUPLICATE_COPIES ||
                        d->active == MZT_DLG_ANNOTATION_CONFLICT ||
+                       d->active == MZT_DLG_SCROBBLE_CREDS ||
                        d->active == MZT_DLG_AUDIO_ANALYSIS || d->active == MZT_DLG_RADIO_CUSTOM) {
                 const char *err = workflow_text(reply->data, "error");
                 cat_copy(d->notice, sizeof(d->notice), err[0] ? err : "Request failed.");
@@ -11897,9 +11904,15 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         return true;
     case DACT_SCROB_DISCONNECT:
         if (ipc != NULL && d->scrob_edit_mode && d->scrob_edit_id[0] != '\0') {
-            (void)mzt_ipc_scrobbler_credentials_set(ipc, d->scrob_edit_id, "", "", "");
-            cat_copy(d->notice, sizeof(d->notice), "Disconnected scrobbler credentials.");
-            d->notice_is_error = false;
+            char id[580], args[640];
+            bool sent = mzt_json_quote(d->scrob_edit_id, id, sizeof(id));
+            if (sent) {
+                snprintf(args, sizeof(args), "{\"id\":%s,\"username\":\"\",\"disconnect\":true}", id);
+                sent = mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_ACTION, "scrobbler-credentials-set", args);
+            }
+            d->workflow_serial = sent && st != NULL ? st->workflows[MZT_WORKFLOW_ACTION].serial : 0U;
+            cat_copy(d->notice, sizeof(d->notice), sent ? "Disconnecting..." : "Could not disconnect this scrobbler.");
+            d->notice_is_error = !sent;
         }
         return true;
     case DACT_SCROB_REFRESH:
