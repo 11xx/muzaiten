@@ -1,4 +1,6 @@
 #include "cli/IdentityCli.h"
+#include <algorithm>
+#include <array>
 #include <cassert>
 #include <charconv>
 #include <cstdlib>
@@ -529,7 +531,9 @@ int runListMatches(std::vector<std::string> arguments, bool json)
     for (std::size_t i = 0; i < arguments.size(); ++i) {
         const std::string &arg = arguments[i];
         if (arg == "--state") {
-            if (i + 1 >= arguments.size()) {
+            static constexpr std::array<std::string_view, 5> states{
+                "candidate", "accepted", "rejected", "retracted", "all"};
+            if (i + 1 >= arguments.size() || !std::ranges::contains(states, arguments[i + 1])) {
                 return printError("--state requires candidate, accepted, rejected, retracted, or all", json);
             }
             stateFilter = arguments[++i];

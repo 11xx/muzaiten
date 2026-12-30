@@ -3992,7 +3992,10 @@ int main(int argc, char **argv) try
 
     std::string command = takeFirst(arguments);
     if (command == "ui") {
-        if (arguments != std::vector<std::string>{"state"}) return 2;
+        if (arguments != std::vector<std::string>{"state"}) {
+            fail("ui needs the subcommand state");
+            return 2;
+        }
         command = "ui-state";
         arguments.clear();
     }

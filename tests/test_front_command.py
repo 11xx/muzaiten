@@ -41,6 +41,18 @@ class FrontCommandTest(unittest.TestCase):
         return subprocess.run([str(self.front), *args], env=self.env,
                               text=True, capture_output=True, timeout=10)
 
+    def test_wrong_arguments_are_named(self):
+        for command, code, reason in (
+            (("ui",), 2, "ui needs the subcommand state"),
+            (("ui", "stat"), 2, "ui needs the subcommand state"),
+            (("identity", "matches", "--state", "accept"), 1,
+             "--state requires candidate, accepted, rejected, retracted, or all"),
+        ):
+            with self.subTest(command=command):
+                result = self.run_front(*command)
+                self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                 (code, "", f"muzaiten: {reason}\n"))
+
     def test_bare_command_uses_display_selection_and_exec(self):
         self.stub()
         bare = self.run_front()
