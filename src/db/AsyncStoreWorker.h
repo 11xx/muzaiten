@@ -6,9 +6,11 @@
 #include <atomic>
 #include <cassert>
 #include <cstddef>
+#include <deque>
 #include <exception>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <pthread.h>
 #include <stdexcept>
 #include <string>
@@ -155,53 +157,70 @@ public:
                 Async::ErrorKind::Cancelled});
             return request->id;
         }
-        const auto lane = m_lanes.at(m_nextLane++ % m_lanes.size());
         const bool acceptedWrites = m_state->acceptedWrites;
-        lane->loop.post([lane, request, acceptedWrites, work = std::move(work), deliver = std::move(deliver)]() mutable {
-            if (!acceptedWrites && !request->context.alive()) {
-                deliver(Async::Status::Canceled, {});
-                return;
-            }
-            if (request->status.load(std::memory_order_acquire) != Async::Status::Ok) {
-                deliver(request->status.load(std::memory_order_acquire), {});
-                return;
-            }
-            try {
-                if (!lane->stores) lane->stores = lane->factory();
-                std::string error;
-                if (!lane->stores->open(error))
-                    throw AsyncStoreFault(Async::classifyStorageMessage(
-                        error.empty() ? std::string("Storage could not be opened") : error,
-                        "open_store"));
-                work(*lane->stores, [request, acceptedWrites] {
-                    return request->status.load(std::memory_order_acquire) != Async::Status::Ok
-                        || (!acceptedWrites && !request->context.alive());
-                });
-                lane->failed = false;
-                deliver(Async::Status::Ok, {});
-            } catch (const AsyncStoreRejection &rejection) {
-                const Async::Error &err = rejection.error();
-                const Async::Status status = err.kind == Async::ErrorKind::Cancelled
-                    ? Async::Status::Canceled : Async::Status::Failed;
-                deliver(status, err);
-            } catch (const AsyncStoreFault &fault) {
-                lane->stores.reset();
-                lane->failed = true;
-                const Async::Error &err = fault.error();
-                const Async::Status status = err.kind == Async::ErrorKind::Cancelled
-                    ? Async::Status::Canceled : Async::Status::Failed;
-                deliver(status, err);
-            } catch (const std::exception &error) {
-                lane->stores.reset();
-                lane->failed = true;
-                deliver(Async::Status::Failed, Async::classifyStorageMessage(error.what()));
-            } catch (...) {
-                lane->stores.reset();
-                lane->failed = true;
-                deliver(Async::Status::Failed, {"io_fault", "Storage operation failed",
-                    Async::ErrorKind::IoFault});
-            }
-        });
+        {
+            std::scoped_lock lock(m_state->jobsMutex);
+            m_state->jobs.push_back([request, acceptedWrites, work = std::move(work),
+                                     deliver = std::move(deliver)](const std::shared_ptr<Lane> &lane) mutable {
+                if (!acceptedWrites && !request->context.alive()) {
+                    deliver(Async::Status::Canceled, {});
+                    return;
+                }
+                if (request->status.load(std::memory_order_acquire) != Async::Status::Ok) {
+                    deliver(request->status.load(std::memory_order_acquire), {});
+                    return;
+                }
+                try {
+                    if (!lane->stores) lane->stores = lane->factory();
+                    std::string error;
+                    if (!lane->stores->open(error))
+                        throw AsyncStoreFault(Async::classifyStorageMessage(
+                            error.empty() ? std::string("Storage could not be opened") : error,
+                            "open_store"));
+                    work(*lane->stores, [request, acceptedWrites] {
+                        return request->status.load(std::memory_order_acquire) != Async::Status::Ok
+                            || (!acceptedWrites && !request->context.alive());
+                    });
+                    lane->failed = false;
+                    deliver(Async::Status::Ok, {});
+                } catch (const AsyncStoreRejection &rejection) {
+                    const Async::Error &err = rejection.error();
+                    const Async::Status status = err.kind == Async::ErrorKind::Cancelled
+                        ? Async::Status::Canceled : Async::Status::Failed;
+                    deliver(status, err);
+                } catch (const AsyncStoreFault &fault) {
+                    lane->stores.reset();
+                    lane->failed = true;
+                    const Async::Error &err = fault.error();
+                    const Async::Status status = err.kind == Async::ErrorKind::Cancelled
+                        ? Async::Status::Canceled : Async::Status::Failed;
+                    deliver(status, err);
+                } catch (const std::exception &error) {
+                    lane->stores.reset();
+                    lane->failed = true;
+                    deliver(Async::Status::Failed, Async::classifyStorageMessage(error.what()));
+                } catch (...) {
+                    lane->stores.reset();
+                    lane->failed = true;
+                    deliver(Async::Status::Failed, {"io_fault", "Storage operation failed",
+                        Async::ErrorKind::IoFault});
+                }
+            });
+        }
+        // Every lane is offered the job, and the first one free takes it. A lane
+        // held by a long read therefore delays nothing while another is idle.
+        for (const auto &lane : m_lanes) {
+            lane->loop.post([lane, state]() {
+                std::move_only_function<void(const std::shared_ptr<Lane> &)> job;
+                {
+                    std::scoped_lock lock(state->jobsMutex);
+                    if (state->jobs.empty()) return;
+                    job = std::move(state->jobs.front());
+                    state->jobs.pop_front();
+                }
+                job(lane);
+            });
+        }
         return request->id;
     }
 
@@ -312,6 +331,13 @@ private:
         bool cancelOnStop = false;
         std::atomic<Async::Status> status{Async::Status::Ok};
     };
+    struct Lane {
+        muzaiten::native::EventLoop loop;
+        std::jthread thread;
+        Factory factory;
+        std::unique_ptr<Stores> stores;
+        bool failed = false;
+    };
     struct State {
         muzaiten::native::EventLoop *ownerLoop = nullptr;
         muzaiten::native::AliveToken ownerAlive;
@@ -323,17 +349,12 @@ private:
         Async::RequestId lastRequest = 0;
         std::unordered_map<Async::RequestId, std::shared_ptr<Request>> requests;
         std::unordered_map<const void *, std::pair<muzaiten::native::AliveToken, Async::Revision>> revisions;
-    };
-    struct Lane {
-        muzaiten::native::EventLoop loop;
-        std::jthread thread;
-        Factory factory;
-        std::unique_ptr<Stores> stores;
-        bool failed = false;
+        // Accepted jobs in submission order, taken by whichever lane is free.
+        std::mutex jobsMutex;
+        std::deque<std::move_only_function<void(const std::shared_ptr<Lane> &)>> jobs;
     };
     void assertOwner() const { assert(m_state->ownerTid == std::this_thread::get_id()); }
     std::shared_ptr<State> m_state;
     std::vector<std::shared_ptr<Lane>> m_lanes;
-    std::size_t m_nextLane = 0;
     bool m_stopping = false;
 };

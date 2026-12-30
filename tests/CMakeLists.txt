@@ -818,6 +818,12 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_async_store_worker
+    SOURCES test_async_store_worker.cpp
+    LIBS testlib::runtime
+)
+
+muzaiten_add_native_test(
     TARGET test_scan_delivery
     SOURCES test_scan_delivery.cpp
     LIBS testlib::runtime
