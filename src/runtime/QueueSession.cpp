@@ -2906,14 +2906,14 @@ std::vector<std::string> QueueSession::enqueueEphemeral(std::vector<Track> track
     return ids;
 }
 
-void QueueSession::restoreSnapshot(const Json &snapshot, const std::string &snapshotKey, int playIndex)
+bool QueueSession::restoreSnapshot(const Json &snapshot, const std::string &snapshotKey, int playIndex)
 {
     if (m_core) {
         auto core = CoreStore::open(m_core->ratingCorePath());
-        if (!core) return;
+        if (!core) return false;
         const auto key = nj::getString(snapshot, "id");
         const auto document = core->queueDocument(key);
-        if (!document || !*document || (*document)->role == "current") return;
+        if (!document || !*document || (*document)->role == "current") return false;
         const auto &metadata = (*document)->metadata;
         const auto sources = m_core->sourceIndex();
         const auto preferences = sourcePreferences(m_state);
@@ -2921,7 +2921,7 @@ void QueueSession::restoreSnapshot(const Json &snapshot, const std::string &snap
         const auto routing = m_serviceRouting ? m_serviceRouting() : ServiceRoutingTable::empty();
         std::vector<Track> restored = hydrateQueueTracks(*core, bridge, sources, m_coreSourceRoots,
             (*document)->occurrences, preferences, /*clearOccurrenceId=*/true, *routing);
-        if (restored.empty()) return;
+        if (restored.empty()) return false;
         if (m_extensionTrackHydrator) m_extensionTrackHydrator(restored);
         pushCurrentQueueToBacklog({});
         if ((*document)->role != "saved") removeSnapshots({snapshotKey});
@@ -2937,7 +2937,7 @@ void QueueSession::restoreSnapshot(const Json &snapshot, const std::string &snap
         m_player.resetQueue(std::vector<Track>(restored.begin(), restored.end()), index, boundary);
         if (m_extensionQueueRestored) m_extensionQueueRestored();
         m_player.playAt(index, true, false, false);
-        return;
+        return true;
     }
 
     std::vector<Track> tracks;
@@ -2948,7 +2948,7 @@ void QueueSession::restoreSnapshot(const Json &snapshot, const std::string &snap
         }
     }
     if (tracks.empty()) {
-        return;
+        return false;
     }
     if (m_extensionTrackHydrator) m_extensionTrackHydrator(tracks);
     pushCurrentQueueToBacklog(std::string());
@@ -2967,6 +2967,7 @@ void QueueSession::restoreSnapshot(const Json &snapshot, const std::string &snap
     m_player.resetQueue(std::vector<Track>(tracks.begin(), tracks.end()), index);
     if (m_extensionQueueRestored) m_extensionQueueRestored();
     m_player.playAt(index);
+    return true;
 }
 
 int QueueSession::removeSnapshots(const std::vector<std::string> &keys)
