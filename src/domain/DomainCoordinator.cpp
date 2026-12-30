@@ -1466,7 +1466,10 @@ CoreResult<DomainRequest> DomainCoordinator::submit(muzaiten::native::AliveToken
             }
         }
         if (interest.alive() && reply) reply(std::move(result));
-        if (life.alive()) propagate();
+        if (!life.alive()) return;
+        // Recovery returns a store that a reader kept in rollback mode to WAL.
+        propagationNeeded = true;
+        propagate();
     };
 
     using Stage = std::unique_ptr<detail::PortableStage>;
