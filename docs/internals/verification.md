@@ -17,9 +17,9 @@ Run `make test` from the source checkout. It builds the application, both CLIs
 and the native fixtures used by the landing witnesses, then runs the witnesses
 serially. The build embeds its Git version in one compiled object shared by the version-reporting binaries. Compilation is a preparation step. A failed build stops verification.
 Arc uses the checkout's incremental CMake build under a path-specific lease.
-The commands and budgets are in [the gate declaration](../.arc/gates.toml).
+The commands and budgets are in [the gate declaration](../../.arc/gates.toml).
 
-[The witness list](../tests/landing.cmake) supplies both the build dependencies
+[The witness list](../../tests/landing.cmake) supplies both the build dependencies
 and the exact arguments. Each check uses generated media or a fixture. The
 suite runs on a private bus with loopback networking, private home, state,
 cache and runtime directories, and a synthetic device tree. It requires
@@ -154,8 +154,8 @@ make build BUILD_TESTING=ON
 tools/test-session build ctest --test-dir build -R '^test_(gui_launcher|storage_cli|umber_control|umber_boot)$' --output-on-failure
 ```
 
-The [startup probe](cli.md#time-a-desktop-launch) reports runtime readiness
-and frame timings. The [agent protocol](umber.md#accessibility-and-local-automation)
+The [startup probe](diagnostics.md#time-a-desktop-launch) reports runtime readiness
+and frame timings. The [agent protocol](diagnostics.md#accessibility-and-local-automation)
 can check which controls are usable after the first meaningful frame.
 
 The Library restart check scans generated WAV files through the runtime.
@@ -182,7 +182,7 @@ tools/test-session build env MUZAITEN_LIBRARY_SCALE=1000 \
 Post-scan page timings start after the scan. Restart timings include runtime
 startup. Neither measures desktop input latency. To measure that separately,
 start the clock at launcher invocation, wait for visible Library rows through
-the [agent protocol](umber.md#accessibility-and-local-automation) and confirm
+the [agent protocol](diagnostics.md#accessibility-and-local-automation) and confirm
 that a row accepts focus. Record new and attached runtimes separately.
 
 For a large catalogue without audio-file scan setup, the optional Core
@@ -227,7 +227,7 @@ tools/test-session build python3 -IB tests/startup/check.py build \
 
 ### Optional Mahaf exchange
 
-The [roundtrip specimen](../tests/musicdata/fixtures/mahaf-roundtrip-v1/README.md)
+The [roundtrip specimen](../../tests/musicdata/fixtures/mahaf-roundtrip-v1/README.md)
 uses the Mahaf CLI, Muzaiten desktop and CLI, and pinned Music Data reference
 tools. It checks the portable playlist IDs and their source history across real
 store commits, a local reorder, and the default sharing projection.

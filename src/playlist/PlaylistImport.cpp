@@ -529,7 +529,7 @@ std::int64_t jsonAddedAt(const muzaiten::native::Json *value)
     return 0;
 }
 
-// JSONL (docs/playlist-import-jsonl.md): one JSON object per line. Blank lines and
+// JSONL (docs/internals/playlist-import-jsonl.md): one JSON object per line. Blank lines and
 // '#'-comment lines are ignored; a malformed line is skipped (never aborts). The
 // first content line may be a {"playlist":{...}} header (reported via outHeader).
 std::vector<ImportEntry> parseJsonl(std::string_view text, ImportHeader *outHeader,

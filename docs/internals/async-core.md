@@ -13,7 +13,7 @@ their timers on one runtime thread. Their synchronous gapless decisions share
 that thread. MPRIS, IPC, radio and extension orchestration belong to the same
 runtime, independently of the window's lifetime.
 
-Umber exchanges snapshots and commands over [IPC v2](umber.md#muzaiten-runtime-ipc-v2).
+Umber exchanges snapshots and commands over [IPC v2](runtime-ipc.md).
 The historical Widgets test fixture uses `CoreClient` facades and queues
 commands in both threaded and inline modes.
 Queue edits check the revision, row, and occurrence ID. Every repeat has a
@@ -59,7 +59,7 @@ writer of its settings; external tools request mutations through its IPC.
 Umber owns the tray, window and workspace state. Hiding the window leaves
 the runtime working. On exit, Umber stops an automatically spawned child.
 Attached clients can detach while playback continues. See the
-[tray actions](umber.md#system-tray-and-shutdown-lifecycle) for explicit
+[tray actions](../umber.md#system-tray-and-shutdown-lifecycle) for explicit
 shutdown and detach options.
 
 Moving a blocking playback operation to the runtime thread protects the GUI
@@ -69,7 +69,7 @@ backend defect.
 
 ## Extensions
 
-[Extensions](extensions.md) run in separate processes. Their media have stable
+[Extensions](../extensions.md) run in separate processes. Their media have stable
 `muzaiten-ext:` identities in queues and saved state. Resolved stream URLs
 remain ephemeral. Playback facts carry session and event identities through
 a durable reporting outbox; provider-specific accounting belongs to the

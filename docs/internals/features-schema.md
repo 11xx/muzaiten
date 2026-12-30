@@ -156,7 +156,7 @@ generation; mixed or unknown semantic rows become inactive and require refresh.
 `muzaiten features status` and `doctor` read only a store that already has
 schema 5 with every table above; they report an absent, older, newer,
 incompletely shaped or unreadable store as a data error (exit 4) and leave it
-unchanged. See [cli.md](cli.md#feature-orchestration).
+unchanged. See [cli.md](../cli.md#feature-orchestration).
 
 Indexes are not part of that check: a schema-5 store without
 `idx_files_content_group`, last written before the index shipped, is current,
@@ -467,8 +467,8 @@ absent. Feature-pack import remains the exclusive analyzer write path; taste
 import never changes feature rows. Suppression and quantization limit disclosure
 and precision but do not guarantee anonymity.
 
-See [radio.md](radio.md#aggregate-taste-seeds) for the bounded scoring term and
-[data-safety.md](data-safety.md#aggregate-taste-profile-files) for consent and
+See [radio.md](../radio.md#aggregate-taste-seeds) for the bounded scoring term and
+[data-safety.md](../data-safety.md#aggregate-taste-profile-files) for consent and
 local seed storage.
 
 ## Embedding Rows

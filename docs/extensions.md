@@ -161,57 +161,6 @@ interrupted stage leaves the selected version in place. Each version keeps its
 metadata and, for signed releases, its signature and certificate in `.release/`. Downgrades and
 different metadata for an already observed version are refused.
 
-### Publishing
-
-Package one manifest named `<id>.extension.json` and the regular files it
-uses in a source directory. Its executable must name a file within that
-directory. Build one uncompressed POSIX USTAR archive per architecture. Use
-the machine name reported by `uname -m`. Build a signed publisher release with the packaging tool.
-
-```sh
-tools/extension-release package/ dist/ --minimum-muzaiten 2026.12.1 \
-    --trust third-party --fingerprint FINGERPRINT --public-key publisher.gpg
-```
-
-The tool writes the archive and metadata, then prints the detached signing
-command. Publish the archive, metadata and signature together as GitHub Release
-assets named `<id>-<architecture>.tar`, `.tar.json` and `.tar.json.sig`.
-Use `--trust unsigned` for a local unverified package. Version fields contain
-one to four dot-separated nonnegative integers. Each component has at most
-nine digits and only zero itself has a leading zero.
-
-The metadata is a UTF-8 JSON object. Sign its exact bytes. It declares
-`format: "muzaiten-release/1"`, `id`, `version`, `architecture`,
-`minimum_muzaiten`, `published` (ISO 8601 with a timezone), `sha256` (the
-archive digest), `files` (relative path to lowercase SHA-256), and `trust`
-(`first-party`, `third-party` or `unsigned`). Signed releases include the
-full uppercase primary `fingerprint`. Third-party releases carry `public_key`,
-a base64-encoded binary OpenPGP certificate. The verifier invokes `gpgv`
-in a private temporary home with only the selected certificate.
-
-The archive limit is 64 MiB, each file is at most 32 MiB, and up to 256
-regular files are accepted. Metadata is limited to 256 KiB and a detached
-signature or binary certificate to 32 KiB. Paths are relative ASCII names
-up to 220 characters long. Components start with an alphanumeric character
-or underscore and contain only letters, digits, underscore, period, plus,
-or hyphen. Directories are implicit. Link, device, compressed and extended
-header entries are refused. Every file digest is checked before extraction.
-Installed files are private to the profile owner. The declared helper receives
-execute permission.
-
-The first-party public key slot is `FIRST_PARTY_KEY` (base64 binary
-certificate) and `FIRST_PARTY_FINGERPRINT` in
-`src/extensions/release_worker.py`, embedded in the runtime. Both must
-be set for first-party installs. `FIRST_PARTY_KEY` is reserved for clean
-open-protocol or explicitly authorized extensions. Independent third-party
-extensions use pinned publisher keys (`--confirm-key`) or local installs with
-full feature parity. To rotate a publisher key, the current key
-signs the exact binary export of its successor. Pass that detached signature
-to the packager with `--rotation-signature FILE` along with the new certificate
-and fingerprint. The new key signs the metadata. A manual install requires
-explicit confirmation of the successor fingerprint. A new compiled first-party
-key can also ship with a Muzaiten release.
-
 ## Connections and work
 
 **Connect** starts an approved helper so it can open a private account
@@ -265,30 +214,6 @@ action even if its input dialog is still open.
 A catalogue action is submitted by clicking its button and accepting any
 text prompt. Browsing, refreshing, displaying cached results, and checking
 account status are read operations.
-
-#### Native action declarations
-
-Use an `action` component with `action`, `label`, and an optional
-`subject: {"row": N}` referring to a checked item on the same page.
-A detail uses row zero. `enqueue`, `play-next`, `play-now`, `rate`, and
-`prefer` require a subject. `rate` takes a `value` from 0 to 100 or JSON
-null to clear. `prefer` takes `like`, `dislike`, or `clear` as its value.
-`open-destination` takes a destination `id`. `search` takes a `query`.
-
-`invoke` takes the `id` of a manifest action with a `catalogue`
-declaration. The declaration fixes the `outcome` to `message`, `enqueue`,
-`play-next`, or `play-now`. An optional `fields` array declares up to eight
-plain-text inputs with `id`, `label` and `kind: "text"`. Each input is
-single-line and limited to 1024 UTF-8 bytes. Secret fields are refused.
-A queue outcome requires a subject.
-
-A native `actions.invoke` request carries `action`, `connection`,
-`generation`, `route_serial`, optional `subject`, `input`, and `outcome`.
-Echo the `connection` and `generation` at the top level. Return a `kind`
-equal to the declared outcome and a `binding` object echoing the action,
-route serial and subject from the request. A message outcome also returns `text`. A queue outcome
-uses the already checked subject. Invocation through the Extensions menu
-or `muzaiten extensions invoke` uses the v1 action contract.
 
 ## Sign in
 

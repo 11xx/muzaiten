@@ -11,7 +11,7 @@ subcommands:
 The examples below invoke the script from the repo (`tools/playlist-import/muzaiten-import`,
 which is executable); once installed it is simply `muzaiten-import` on `PATH`.
 
-The JSONL contract is [documented here](../../docs/playlist-import-jsonl.md).
+The JSONL contract is [documented here](../../docs/internals/playlist-import-jsonl.md).
 
 ## `convert` — supported input
 

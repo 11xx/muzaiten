@@ -2150,7 +2150,7 @@
 
 ### Documentation
 
-- `docs/features-schema.md` now documents that tempo is quantized to the
+- `docs/internals/features-schema.md` now documents that tempo is quantized to the
   integer autocorrelation-lag grid (a ±2.8 BPM floor near 120 BPM, wider at
   higher tempos), so small BPM differences carry no meaning. It also records
   that the long-caveated tempo salience gate will not be implemented: corpus

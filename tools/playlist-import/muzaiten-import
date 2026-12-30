@@ -2,7 +2,7 @@
 """muzaiten playlist-import tooling: external exports -> muzaiten JSONL.
 
 A self-contained CLI with two subcommands, both emitting the JSONL interchange
-format from docs/playlist-import-jsonl.md:
+format from docs/internals/playlist-import-jsonl.md:
 
     convert   Convert offline CSV playlist exports (Soundiiz, SoundCloud, and
               muzaiten "central" generations). Pure parsing, no network.
@@ -35,7 +35,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 CONVERT_DESC = """\
 Convert offline CSV playlist exports into muzaiten's JSONL interchange format,
-one .jsonl per playlist (schema: docs/playlist-import-jsonl.md). Pure parsing,
+one .jsonl per playlist (schema: docs/internals/playlist-import-jsonl.md). Pure parsing,
 no network.
 
 Input dialects are auto-detected from the CSV header:

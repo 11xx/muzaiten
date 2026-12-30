@@ -11,7 +11,7 @@
 //    directPath so the matcher can resolve by path before falling back to text.
 //  - CSV: our own export columns (ordinal,title,artist,album,duration_ms,path,
 //    status,query,comment) or any csv with a header naming title/artist columns.
-//  - JSONL: the canonical interchange format (docs/playlist-import-jsonl.md), one
+//  - JSONL: the canonical interchange format (docs/internals/playlist-import-jsonl.md), one
 //    JSON object per line, with an optional leading {"playlist":{...}} header.
 
 #include <atomic>

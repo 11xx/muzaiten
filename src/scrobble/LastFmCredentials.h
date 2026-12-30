@@ -19,7 +19,7 @@
 // the binary and is only reconstructed in memory at runtime. IMPORTANT: this is
 // obfuscation, not security. A client binary cannot truly hide a shared secret
 // from a determined reverse-engineer, since the XOR pad lives in the same
-// binary; this only defeats casual scraping. See docs/distribution.md for the
+// binary; this only defeats casual scraping. See docs/internals/releasing.md for the
 // full threat model.
 
 namespace LastFmCredentials {

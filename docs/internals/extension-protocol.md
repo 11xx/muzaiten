@@ -14,7 +14,7 @@ in its manifest. The host obtains per-architecture assets from that GitHub
 repository's latest release when online checks are enabled. A package's
 executable and manifest must both be inside its verified archive. Its
 minimum host version is a field of signed release metadata. The transport,
-trust levels and file limits are described in [Extensions](extensions.md).
+trust levels and file limits are described in [Extensions](../extensions.md).
 
 The host discovers the active version of each managed release and looks for local manifests in the application's data directory
 under `extensions/`, then `$XDG_DATA_DIRS/muzaiten/extensions`, then directories
@@ -489,7 +489,7 @@ the object use the standard layout. Each component has a `type`.
 | `heading`, `text` | `text` as plain text |
 | `header` | Plain `title`, optional plain `subtitle`, and optional `subject: {"row": n}` referencing a checked item in this reply. Row `0` is the sole item in a detail reply. Optional boolean `cover` with a subject selects that item's artwork descriptor when true. |
 | `list`, `grid` | `rows` with zero-based positions into this reply's checked `items` array, in display order. Positions may appear once per layout. An empty array displays no collection widget. Other components remain visible. Details present the one checked subject in the native detail fields. |
-| `action` | Plain `label` and a typed `action`: `open-destination`, `search`, `enqueue`, `play-next`, `play-now`, `rate`, `prefer`, or `invoke`. See [Native action declarations](extensions.md#native-action-declarations) for subject, value and outcome fields. Unsupported verbs or destinations appear unavailable. |
+| `action` | Plain `label` and a typed `action`: `open-destination`, `search`, `enqueue`, `play-next`, `play-now`, `rate`, `prefer`, or `invoke`. See [Native action declarations](#native-action-declarations) for subject, value and outcome fields. Unsupported verbs or destinations appear unavailable. |
 
 Unknown components are required unless they carry `required: false`.
 An unknown optional component can supply a plain `fallback` string, or
@@ -606,7 +606,7 @@ When a live binding is superseded or removed, the host sends
 requests, replies and notifications. Once bound, the host includes this pair
 in account-scoped action and resolver requests. Successful scoped results
 echo the pair at the top level. Native catalogue invocation adds an
-[action binding](extensions.md#native-action-declarations). Unscoped actions and resolution retain their
+[action binding](#native-action-declarations). Unscoped actions and resolution retain their
 legacy result shapes. Explicit removal retires the ID and needs a user
 `connect` command before a new binding can open. Process exit leaves the
 current association disconnected and eligible to reopen.
@@ -735,7 +735,7 @@ Helper requests use a running Secret Service and leave unlock prompts to the
 desktop. The Extensions dialog offers a passphrase vault and session memory.
 Vault creation, unlocking, locking, backend choice and transfer are native
 actions. A helper can only access registered slots of its approved live
-connection on the selected backend. See [Extensions](extensions.md).
+connection on the selected backend. See [Extensions](../extensions.md).
 
 The vault format fixes Argon2id 1.3 at two passes and 64 MiB for version 1.
 A fresh salt is generated on creation, and XChaCha20-Poly1305 authenticates
@@ -1330,3 +1330,78 @@ references and a local subprocess.
 offline helper and sample manifest declaring all four setting types (`bool`,
 `choice`, `int`, `text`) for verifying startup `hello.settings` delivery,
 offline inspection/reset, and `restart_required` behavior.
+
+## Publishing
+
+Package one manifest named `<id>.extension.json` and the regular files it
+uses in a source directory. Its executable must name a file within that
+directory. Build one uncompressed POSIX USTAR archive per architecture. Use
+the machine name reported by `uname -m`. Build a signed publisher release with the packaging tool.
+
+```sh
+tools/extension-release package/ dist/ --minimum-muzaiten 2026.12.1 \
+    --trust third-party --fingerprint FINGERPRINT --public-key publisher.gpg
+```
+
+The tool writes the archive and metadata, then prints the detached signing
+command. Publish the archive, metadata and signature together as GitHub Release
+assets named `<id>-<architecture>.tar`, `.tar.json` and `.tar.json.sig`.
+Use `--trust unsigned` for a local unverified package. Version fields contain
+one to four dot-separated nonnegative integers. Each component has at most
+nine digits and only zero itself has a leading zero.
+
+The metadata is a UTF-8 JSON object. Sign its exact bytes. It declares
+`format: "muzaiten-release/1"`, `id`, `version`, `architecture`,
+`minimum_muzaiten`, `published` (ISO 8601 with a timezone), `sha256` (the
+archive digest), `files` (relative path to lowercase SHA-256), and `trust`
+(`first-party`, `third-party` or `unsigned`). Signed releases include the
+full uppercase primary `fingerprint`. Third-party releases carry `public_key`,
+a base64-encoded binary OpenPGP certificate. The verifier invokes `gpgv`
+in a private temporary home with only the selected certificate.
+
+The archive limit is 64 MiB, each file is at most 32 MiB, and up to 256
+regular files are accepted. Metadata is limited to 256 KiB and a detached
+signature or binary certificate to 32 KiB. Paths are relative ASCII names
+up to 220 characters long. Components start with an alphanumeric character
+or underscore and contain only letters, digits, underscore, period, plus,
+or hyphen. Directories are implicit. Link, device, compressed and extended
+header entries are refused. Every file digest is checked before extraction.
+Installed files are private to the profile owner. The declared helper receives
+execute permission.
+
+The first-party public key slot is `FIRST_PARTY_KEY` (base64 binary
+certificate) and `FIRST_PARTY_FINGERPRINT` in
+`src/extensions/release_worker.py`, embedded in the runtime. Both must
+be set for first-party installs. `FIRST_PARTY_KEY` is reserved for clean
+open-protocol or explicitly authorized extensions. Independent third-party
+extensions use pinned publisher keys (`--confirm-key`) or local installs with
+full feature parity. To rotate a publisher key, the current key
+signs the exact binary export of its successor. Pass that detached signature
+to the packager with `--rotation-signature FILE` along with the new certificate
+and fingerprint. The new key signs the metadata. A manual install requires
+explicit confirmation of the successor fingerprint. A new compiled first-party
+key can also ship with a Muzaiten release.
+
+## Native action declarations
+
+Use an `action` component with `action`, `label`, and an optional
+`subject: {"row": N}` referring to a checked item on the same page.
+A detail uses row zero. `enqueue`, `play-next`, `play-now`, `rate`, and
+`prefer` require a subject. `rate` takes a `value` from 0 to 100 or JSON
+null to clear. `prefer` takes `like`, `dislike`, or `clear` as its value.
+`open-destination` takes a destination `id`. `search` takes a `query`.
+
+`invoke` takes the `id` of a manifest action with a `catalogue`
+declaration. The declaration fixes the `outcome` to `message`, `enqueue`,
+`play-next`, or `play-now`. An optional `fields` array declares up to eight
+plain-text inputs with `id`, `label` and `kind: "text"`. Each input is
+single-line and limited to 1024 UTF-8 bytes. Secret fields are refused.
+A queue outcome requires a subject.
+
+A native `actions.invoke` request carries `action`, `connection`,
+`generation`, `route_serial`, optional `subject`, `input`, and `outcome`.
+Echo the `connection` and `generation` at the top level. Return a `kind`
+equal to the declared outcome and a `binding` object echoing the action,
+route serial and subject from the request. A message outcome also returns `text`. A queue outcome
+uses the already checked subject. Invocation through the Extensions menu
+or `muzaiten extensions invoke` uses the v1 action contract.

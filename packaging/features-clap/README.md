@@ -26,7 +26,7 @@ package becomes a candidate when all three hold:
 
 The conversion stack stays confined to the PyPI `[convert]` extra and to
 maintainer machines; see "Hosting the converted artifact bundle" in
-`docs/distribution.md`.
+`docs/internals/releasing.md`.
 
 `muzaiten-features-clap` is published on the AUR and restored as an optional
 dependency of the core Muzaiten packages. Native analysis remains

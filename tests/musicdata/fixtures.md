@@ -34,7 +34,7 @@ done < tests/musicdata/fixtures/SHA256SUMS
 core conformance vectors and scenarios, optional Muzaiten profile, migration
 examples and their source licenses. The core and application profile have
 separate checksums. The pin test verifies the actual member bytes and source
-revision offline. The [codec guide](../../docs/music-data-codec.md) lists the
+revision offline. The [codec guide](../../docs/internals/music-data-codec.md) lists the
 implemented operations.
 
 `test_musicdata_structure` runs the native document checker against the

@@ -230,8 +230,8 @@ recovery and scrobbler ports. Cross-check actual transport routing and owed
 rows with the host scrobbler fixtures.
 
 The case matrix and negative controls run from
-[`check_bridge.py`](../tests/bridge/check_bridge.py). The independent
-[legacy parity observer](../tests/legacy_parity/README.md) exercises the app's
+[`check_bridge.py`](../../tests/bridge/check_bridge.py). The independent
+[legacy parity observer](../../tests/legacy_parity/README.md) exercises the app's
 scan, playlist, history and save paths.
 [Music-data codec](music-data-codec.md) documents the file readers and extract.
 [Domain coordinator](domain-coordinator.md) documents the restore writer's
@@ -239,7 +239,7 @@ paired-store boundary.
 
 ## Production preparation
 
-[`legacy-bridge prepare`](cli.md#prepare-an-isolated-legacy-conversion)
+[`legacy-bridge prepare`](#prepare-an-isolated-legacy-conversion)
 consumes a closed capture of library 19 or 20, playlists 4 or 5, History 8 or 9
 and settings 1. SQLite foreign-key checks and explicit ownership checks
 cover playlist parents and delivery parents. A missing media locator
@@ -285,3 +285,182 @@ Protected credentials continue to use the original vault or keyring
 namespace. Locked routes wait for unlock, disconnected routes stay
 disconnected, and session-memory credentials expire at restart. Portable
 copies carry observations and cannot start delivery in another installation.
+
+## Inspect a legacy library
+
+**Settings > Legacy library adoption...** shows detection and adoption
+status. **Reconcile** can schedule identity reconciliation on an active
+bridge. Initial adoption is offline. Start with a closed, verified copy and
+keep the original stores and their sidecars intact. The runtime and other
+database users must release the profile before inspection. Closing a window
+can leave the runtime running.
+
+```sh
+MUZAITEN_STATE_ROOT=/path/to/isolated-copy MUZAITEN_STORE_GENERATION=legacy \
+  muzaiten --json legacy-bridge inspect
+```
+
+The report lists the four schema versions, row counts, and a digest of the
+captured database and WAL bytes. Playlist schema 5 reports scan-marked
+missing occurrences separately from missing occurrences without a scan mark.
+Library schema 20 reports published MPD rows separately from unpublished
+batches. MPD catalogues are rebuildable.
+
+The supported library/playlist combinations are 19/4, 19/5, 20/4 and 20/5.
+Each requires History 8 or 9 and settings 1. An offline library command can
+upgrade the library to 20 while the playlists are still at 4.
+For library 18 from Muzaiten 2026.08.19, open and close a
+verified copy with Muzaiten 2026.10.11 before inspecting that copy. The
+command reports missing databases, unsupported schemas, malformed shapes,
+and busy sources as refusals.
+
+The inspection uses private copies of the four databases and any WALs. It
+reads no audio tags and performs no activation or delivery. Use
+`--scratch DIRECTORY` for an alternate local filesystem outside the source
+data and state directories. The default is the profile cache. The command
+accepts up to 16 GiB of database and WAL files, and requires free space for
+twice their combined size plus 64 MiB. A later inspection reclaims its
+private cut after a forced process death by checking the cut's ownership
+marker. An unrecognized nonempty cut is left intact and reported.
+
+## Prepare an isolated legacy conversion
+
+A matched or approximate playlist entry keeps its binding when its original
+file is present in the converted catalogue. An unavailable source stays
+unresolved, with the original match status in the private occurrence data.
+
+Inspect the same closed, isolated copy, then pass its `source_digest` to
+`prepare`. Use an empty or previously used private workspace on a local
+filesystem, separate from the profile and media, and choose an operation ID
+for this cut.
+
+```sh
+mkdir -m 700 /path/to/workspace
+export MUZAITEN_STATE_ROOT=/path/to/isolated-copy MUZAITEN_STORE_GENERATION=legacy
+muzaiten --json legacy-bridge inspect
+muzaiten --json legacy-bridge prepare /path/to/workspace rehearsal SOURCE_DIGEST
+```
+
+Preparation captures the source again and refuses if the cut has changed. It
+reopens a writable Core and History pair in `prepared-rehearsal` and reports
+its generation, row counts, rating discrepancies, omissions, and deferred
+delivery routes. The original profile and current selection stay in place.
+The result is an isolated profile. To inspect it with a command that
+supports Core, pass its output path as `MUZAITEN_STATE_ROOT` and the returned
+generation ID as `MUZAITEN_STORE_GENERATION`.
+
+Repeat the same workspace, operation, digest and media root to reopen the
+same result after an interruption or lost reply. Inspect again and use a
+different operation ID when the cut changes. Keep the workspace to reuse
+assigned IDs across cuts of the same source. An occupied destination or
+lineage belonging to another source is refused.
+
+Use `--media-root DIRECTORY` for guarded tag reads from an admitted local
+library root. The root must be an absolute direct path. Preparation reads
+tags only when a rating needs evidence and the file matches the recorded
+scan signature. It leaves ambiguous ratings visible and reports missing
+evidence. Plan space for the captured database and WAL files, the private
+record stage and lineage registry, and the prepared stores. The conversion stage uses the checkpoint scratch limit of 2 GiB. The
+lineage registry has its own 512 MiB limit.
+
+### Confirm or roll back a prepared cut
+
+Close Muzaiten and offline tools. Use the same profile, workspace,
+operation, source digest and optional media root as in preparation. Pass the
+reported `preparation_digest` after reviewing the preview. Confirmation
+requires a preparation with `reviewable: true`, a legacy profile without
+a selected-generation pointer, and a workspace on the same filesystem.
+
+```sh
+export MUZAITEN_STATE_ROOT=/path/to/isolated-copy MUZAITEN_STORE_GENERATION=legacy
+muzaiten --json legacy-bridge confirm /path/to/workspace rehearsal SOURCE_DIGEST PREPARATION_DIGEST --prior legacy
+MUZAITEN_STORE_GENERATION=selected muzaiten --json legacy-bridge facts
+```
+
+Confirmation checks the source databases, recorded media observations, and
+both prepared stores again. Changed evidence or a different existing
+selector requires a fresh review. Use a new operation for preparations that
+were created without a `preparation_digest`. A successful confirmation
+moves the pair into the source profile and publishes its selection. Keep
+the workspace receipt for retry and rollback. Repeat the command after a
+lost reply to discover the selection.
+
+The bridge keeps the original playlist text, query, candidate paths in
+their supplied order, external ID and timestamps as private evidence for
+each imported occurrence. On an active adoption, use
+`legacy-bridge recover-matches` with the
+same review arguments to recover this evidence from the original legacy
+databases and lineage registry. The JSON field `playlist_match_evidence_added`
+counts evidence records added by that run. Recovery adds only missing records
+and preserves playlist edits, order, removal history and playback witnesses.
+
+Confirmation retains playback evidence privately for previously scanned
+files in enabled legacy library roots. The native file must match the
+legacy size and modification time, and its change time must precede the
+recorded legacy scan. Repeating `confirm` on an active adoption can recover
+this evidence from the same reviewed cut. A current successful scan must
+also verify the file before a migrated occurrence can use it.
+
+Use the same arguments with `rollback` to restore the legacy selection.
+Edits made after adoption remain in the retained Core and History
+generation. Open it by setting `MUZAITEN_STORE_GENERATION` to its exact ID.
+Use `resume` with the same arguments to select it again when the reviewed
+legacy cut and media observations still match. When the legacy library has
+changed, inspect it and pass the new digest as `--current-source SHA256`
+alongside the original review arguments. Any changes made in the legacy
+library since rollback stay there. A repeated `confirm` after rollback
+reports the rollback. One bridge adoption is supported per installation.
+
+On an ordinary installation, a confirmed pair lives under the normal data
+directory. Startup uses the selected generation automatically. Rollback
+returns ordinary startup to legacy. The installation retains its configured
+scan policy, view settings and extension credential namespace.
+
+The adopted runtime starts with its own library and settings databases.
+Isolated rehearsals keep the visible roots and wait for an explicit scan
+before qualifying media placement. Confirmed adoption retains the installation's
+scrobbler destinations and follows its existing private credential routes.
+The shared installation ledger preserves acknowledgements across rollback
+and resume. `legacy-bridge facts` shows retained album ratings and aggregate
+provider play counts, with an evidence ID for paging.
+
+### Review migrated local playback bindings
+
+Scan the enabled music roots in the adopted generation first. Close the
+player before confirming.
+
+```sh
+muzaiten legacy-bridge relink-preview
+muzaiten legacy-bridge relink-confirm REVIEW_DIGEST
+```
+
+Preview reads the adopted library, active playlists, and current and saved
+queues. It lists unresolved local bindings with a verified scan capture,
+compares legacy and current file metadata, and prints a review digest. Use
+`--json` for structured output with schema `muzaiten-legacy-relink/1`.
+The default includes pairs with matching size and whole-second modification
+time and durations within 50 ms when both are known. Use
+`--include-differing` on both commands to review and accept pairs with
+differences. Tags help identify the files during review.
+
+Confirm accepts the matching digest under the profile lock. If the digest
+is stale, run preview again and review the current candidates. A confirmed
+binding applies to every eligible occurrence of that file and recording
+pair. The scan capture and on-disk file must still agree when playback opens
+the file. A replacement requires a fresh scan and review.
+
+### Reconcile migrated recording identities
+
+```sh
+muzaiten [--json] legacy-bridge reconcile-identities
+```
+
+Verifies unmodified adoption witnesses in the active adopted generation against
+current Core file captures and on-disk files, and admits `same-as` links
+(`org.muzaiten.legacy-adoption-identity/1`) between matching scanner and
+adopted recording identities without mutating audio tags, merging reviewed
+playback relinks, or overriding standing candidate, negative, or retracted
+links. With `--json`, returns counts under schema
+`muzaiten-legacy-identity-reconcile/1` (`checked`, `matched`, `already_linked`,
+`linked`, `skipped`). Close the running player first so the offline command can
+acquire the Core generation lease.

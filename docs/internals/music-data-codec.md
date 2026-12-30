@@ -1,8 +1,8 @@
 # Internal music-data codec
 
 The C++26 target `muzaiten_musicdata` uses libzstd for framing and GLib
-for SHA-256. Its contract is [MDM 1 and the draft 4 carriers](../cmake/music-data.pin).
-The CTest suite verifies the [pinned synthetic inputs](../tests/musicdata/fixtures.md)
+for SHA-256. Its contract is [MDM 1 and the draft 4 carriers](../../cmake/music-data.pin).
+The CTest suite verifies the [pinned synthetic inputs](../../tests/musicdata/fixtures.md)
 and exercises TypeIDs, canonical records, diagnostic twins and frame streams.
 
 ## Records and TypeIDs
