@@ -714,6 +714,15 @@ muzaiten_add_native_helper(
     LIBS testlib::catalogue_search
 )
 
+# How often search puts the wanted song first, on a generated catalogue. Built
+# by default but not registered with CTest: a change of rank is a product
+# decision, not a gate.
+muzaiten_add_native_helper(
+    TARGET bench_search_quality
+    SOURCES bench_search_quality.cpp
+    LIBS testlib::search
+)
+
 # Queue-state save benchmark. Built by default but not registered with CTest:
 # it times persisted-document writes, a product-decision artifact, not a gate.
 muzaiten_add_native_helper(
