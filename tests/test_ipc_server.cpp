@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -49,6 +50,13 @@ bool localSocketBindBlocked(const std::string &path)
     ::close(fd);
     ::unlink(path.c_str());
     return blocked;
+}
+
+std::int64_t threadCpuMs()
+{
+    timespec used{};
+    ::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &used);
+    return static_cast<std::int64_t>(used.tv_sec) * 1000 + used.tv_nsec / 1'000'000;
 }
 
 std::size_t countChar(std::string_view sv, char c)
@@ -173,6 +181,7 @@ public:
         NT_CASE(wrapsHandlerErrors)
         NT_CASE(rejectsMalformedRequests)
         NT_CASE(handlesMultipleRequestsPerConnection)
+        NT_CASE(waitsForFileDescriptorsWithoutSpinning)
         NT_CASE(secondServerCannotStealLiveSocket)
         NT_CASE(recoversFreshDeadPidLockFile)
         NT_CASE(refusesLockFileOwnedByLiveProcess)
@@ -198,6 +207,7 @@ public:
     void wrapsHandlerErrors();
     void rejectsMalformedRequests();
     void handlesMultipleRequestsPerConnection();
+    void waitsForFileDescriptorsWithoutSpinning();
     void secondServerCannotStealLiveSocket();
     void recoversFreshDeadPidLockFile();
     void refusesLockFileOwnedByLiveProcess();
@@ -320,6 +330,29 @@ void IpcServerTest::handlesMultipleRequestsPerConnection()
     const auto lines = splitByNewline(data);
     NT_COMPARE(muzaiten::native::getInt(muzaiten::native::getObjectOrEmpty(parseObj(lines[0]), "echoed"), "n"), 1);
     NT_COMPARE(muzaiten::native::getInt(muzaiten::native::getObjectOrEmpty(parseObj(lines[1]), "echoed"), "n"), 2);
+}
+
+void IpcServerTest::waitsForFileDescriptorsWithoutSpinning()
+{
+    nt::TestSocket waiting;
+    waiting.connectToServer(m_path);
+    waiting.write(R"({"command":"echo","args":{"n":7}})" "\n");
+
+    // Nothing can be opened from here on, so the pending connection stays queued.
+    rlimit before{};
+    NT_COMPARE(::getrlimit(RLIMIT_NOFILE, &before), 0);
+    rlimit exhausted = before;
+    exhausted.rlim_cur = 0;
+    NT_COMPARE(::setrlimit(RLIMIT_NOFILE, &exhausted), 0);
+    const std::int64_t cpuBefore = threadCpuMs();
+    (void)nt::waitFor([] { return false; }, 600);
+    const std::int64_t cpuUsed = threadCpuMs() - cpuBefore;
+    NT_COMPARE(::setrlimit(RLIMIT_NOFILE, &before), 0);
+    NT_COMPARE(m_server->connectedClientCount(), 0);
+    NT_VERIFY2(cpuUsed < 200, "used " + std::to_string(cpuUsed) + " ms of processor time in 600 ms");
+
+    NT_VERIFY(nt::waitFor([&] { return waiting.canReadLine(); }, 2000));
+    NT_VERIFY(muzaiten::native::getBool(parseObj(waiting.readLine()), "ok"));
 }
 
 void IpcServerTest::secondServerCannotStealLiveSocket()
