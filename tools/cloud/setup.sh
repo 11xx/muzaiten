@@ -29,7 +29,7 @@ packages=(
     # Programs and plugins that the checks run
     bubblewrap dbus-daemon xvfb xauth at-spi2-core gnome-keyring gpg gpg-agent gpgv strace xdotool openssl
     ffmpeg flac gstreamer1.0-tools gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
-    gstreamer1.0-libav gstreamer1.0-pipewire pipewire pipewire-pulse wireplumber pulseaudio-utils
+    gstreamer1.0-libav pipewire pipewire-pulse wireplumber pulseaudio-utils
     mesa-vulkan-drivers python3-dbus python3-gi python3-numpy python3-xlib
     fonts-dejavu-core fonts-noto-core fonts-noto-mono fonts-noto-cjk fonts-noto-color-emoji
     makepkg
@@ -63,7 +63,14 @@ lock() {
         -o Acquire::Languages=none -o Acquire::ForceHash=SHA512)
     apt-get "${options[@]}" update
     apt-get "${options[@]}" --print-uris install "${packages[@]}" > "$tmp/uris"
+    # The 1.6.8 GStreamer sink can block the PipeWire loop during shutdown.
+    # Resolve just the LTS plugin separately to keep the compiler and server
+    # on the main snapshot. Both plugins use the libpipewire-0.3 ABI.
+    echo "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg]" \
+        "$snapshot noble-updates main" > "$tmp/sources"
+    apt-get "${options[@]}" -o Acquire::ForceHash=SHA256 update
     cd "$tmp/debs"
+    apt-get "${options[@]}" --print-uris download gstreamer1.0-pipewire/noble-updates >> "$tmp/uris"
     sed -E "s/^'([^']+)'.*/url = \"\1\"/" "$tmp/uris" | download
     sed -E "s/^'[^']*\/([^'\/]+)' .* SHA512:([0-9a-f]+)$/\2  \1/" "$tmp/uris" | sha512sum -c --quiet -
     sed -E "s/^'[^']*\/ubuntu\/[^\/]+\/([^']+)' .*/\1/" "$tmp/uris" | LC_ALL=C sort | while read -r path; do
@@ -142,6 +149,11 @@ ln -sf gawk "$tree/usr/bin/awk"
 ln -sf python3 "$tree/usr/bin/python"
 # The desktop looks for its fonts here first.
 ln -s truetype/noto "$tree/usr/share/fonts/noto"
+# The test network contains only the loopback interface.
+printf '%s\n' '127.0.0.1 localhost' '::1 localhost' > "$tree/etc/hosts"
+# Debian selects these libraries with update-alternatives during installation.
+ln -s blas/libblas.so.3 "$lib/libblas.so.3"
+ln -s lapack/liblapack.so.3 "$lib/liblapack.so.3"
 cp "$tree/usr/share/base-passwd/passwd.master" "$tree/etc/passwd"
 cp "$tree/usr/share/base-passwd/group.master" "$tree/etc/group"
 # This is the part of the packages' install scripts that the build and checks need.
