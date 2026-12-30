@@ -1240,6 +1240,38 @@ void ExtensionLeasesReportingTest::libraryReadAndCommandTypedScopedAndIdempotent
         NT_COMPARE(storedOrder(), nativeOrder());
     }
 
+    // A row added by listing alone reports the service's key, before and after the queue is saved.
+    {
+        const auto snapshot = CoreStore::open(*corePathRes);
+        NT_VERIFY(snapshot);
+        const auto installation = snapshot->installation();
+        NT_VERIFY(installation);
+        fx.host->setQueueBridge({
+            .currentQueue = [&] { return player.queue(); },
+            .beginEnqueue = [&](bool playNext) { return session.beginExtensionEnqueue(playNext); },
+        });
+        const auto added = fx.callAction(id, "lib-command", {
+            {"operation_id", "op-listing-only"}, {"command", "enqueue"},
+            {"expected_revision", static_cast<std::int64_t>(installation->frontier)},
+            {"args", nj::Json{{"items", nj::Json::array({nj::Json{
+                {"listing", ownedListing}, {"title", "By listing"}}})}}},
+        });
+        NT_VERIFY2(added.contains("result"), nj::dumpJson(added).c_str());
+        const auto occurrence = nj::getStringOr(
+            nj::getArrayOrEmpty(nj::getObjectOrEmpty(added, "result"), "occurrences").at(0));
+        const auto reportedItem = [&]() -> std::string {
+            const auto read = fx.callAction(id, "lib-read", {{"query", "queue-occurrences"}, {"limit", 64}});
+            for (const auto &row : nj::getArrayOrEmpty(nj::getObjectOrEmpty(read, "result"), "items"))
+                if (nj::getString(row, "occurrence") == occurrence) return nj::getString(row, "item");
+            return "row not returned: " + nj::dumpJson(read);
+        };
+        NT_COMPARE(reportedItem(), std::string("k1"));
+        saved->reset();
+        session.flushCoreQueue([saved](bool ok) { *saved = ok; });
+        NT_TRY_VERIFY(saved->value_or(false));
+        NT_COMPARE(reportedItem(), std::string("k1"));
+    }
+
     bool closed = false;
     coordinator.close([&] { closed = true; });
     NT_VERIFY(nt::waitFor([&] { return closed; }, 5000));
