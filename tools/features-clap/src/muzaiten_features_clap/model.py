@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from .db import normalize_vector
-from .install import install_directory
+from .install import download_directory, install_directory
 
 MODEL_NAME = "laion-clap-music-audioset"
 MODEL_VERSION = "music_audioset_epoch_15_esc_90.14.pt"
@@ -268,9 +268,7 @@ def download_artifacts(
     sizes = [artifacts[filename].get("bytes") for filename in to_download]
     total = sum(size for size in sizes if isinstance(size, int)) or None
 
-    target.parent.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=f".{ARTIFACT_DIRNAME}-", dir=target.parent))
-    try:
+    with download_directory(target) as staging:
         for filename in reusable:
             shutil.copy2(target / filename, staging / filename)
         completed = 0
@@ -300,9 +298,6 @@ def download_artifacts(
             raise RuntimeError("downloaded CLAP artifacts failed manifest verification")
         install_directory(staging, target)
         return ArtifactDownload(target, downloaded=True)
-    finally:
-        if staging.exists():
-            shutil.rmtree(staging)
 
 
 def _verify_sha256(path: Path) -> None:
