@@ -72,6 +72,11 @@ mzt_renderer *mzt_renderer_create(mzt_backend_pref pref, int width, int height,
                                   const mzt_paths *paths,
                                   double exec_start_ms, char *why, size_t why_size);
 void mzt_renderer_destroy(mzt_renderer *r);
+/* Whether the graphics device or the window surface is gone for good. Nothing more is drawn. */
+bool mzt_renderer_lost(const mzt_renderer *r);
+/* Opens a new window of this size for a lost one. The window, the measuring core and the host all
+ * change, and the wake callback is unset. Without a new window, only destroying R is valid. */
+bool mzt_renderer_recover(mzt_renderer *r, int width, int height);
 void mzt_renderer_set_verbose(mzt_renderer *r, bool verbose);
 
 /* Starts async Vulkan initialization in MZT_BACKEND_AUTO after frame 0 is presented. */
