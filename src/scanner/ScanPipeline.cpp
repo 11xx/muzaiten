@@ -74,6 +74,21 @@ ThreadCounts resolveThreads(const std::string &root, const ScanPipeline::Options
     return {walkers, tags};
 }
 
+// Tells a file nobody could look at (the drive is gone, permission is denied,
+// the read failed) from one whose content was examined and refused.
+bool cannotExamine(const muzaiten::domain::PendingFileRead &file)
+{
+    struct stat info {};
+    if (lstat(file.absolutePath.c_str(), &info) != 0) return true;
+    const auto now = scanReadWitness(info);
+    // The next scan sees a changed signature by itself.
+    if (!now || now->signature != file.target.signature) return false;
+    const int fd = open(file.absolutePath.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return true;
+    close(fd);
+    return false;
+}
+
 } // namespace
 
 ScanPipeline::ScanPipeline(std::string rootPath, int scanRootId,
@@ -524,7 +539,9 @@ std::int64_t ScanPipeline::processFileReads(FileReadList &files, std::int64_t en
         if (m_cancel) break;
         auto track = std::make_shared<Track>();
         MetadataBlob::FullMetadata metadata;
-        auto witness = reader.readObserved(file.absolutePath, file.target.signature, *track, metadata);
+        bool inconclusive = false;
+        auto witness = reader.readObserved(file.absolutePath, file.target.signature, *track, metadata,
+            false, &inconclusive);
         if (witness) {
             const auto encoded = MetadataBlob::encode(metadata);
             track->fullMetadataBlob = encoded.data;
@@ -537,8 +554,12 @@ std::int64_t ScanPipeline::processFileReads(FileReadList &files, std::int64_t en
         const std::optional<muzaiten::domain::binding::RootIdentity> rootIdentity = content
             ? std::optional(content->root())
             : (witness ? muzaiten::domain::binding::FileContentProof::observeRoot(file, *witness) : std::nullopt);
-        if (!acquireDelivery()) break;
-        fileReadReady(std::move(file), witness, witness ? std::move(track) : nullptr, content, rootIdentity);
+        if (!witness && (inconclusive || cannotExamine(file))) {
+            fileUnread(std::move(file));
+        } else {
+            if (!acquireDelivery()) break;
+            fileReadReady(std::move(file), witness, witness ? std::move(track) : nullptr, content, rootIdentity);
+        }
         read += witness.has_value();
         ++processed;
         if (processed % 16 == 0 || (m_mode == Mode::Fill && processed == total)) {

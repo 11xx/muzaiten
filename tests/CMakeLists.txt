@@ -824,6 +824,12 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_core_scan_unread
+    SOURCES test_core_scan_unread.cpp
+    LIBS testlib::runtime testlib::domain testlib::db
+)
+
+muzaiten_add_native_test(
     TARGET test_tag_rating
     SOURCES test_tag_rating.cpp
     LIBS testlib::scanner

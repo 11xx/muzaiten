@@ -247,7 +247,10 @@ The capture stores its placement version, signature, assigned subjects,
 full property archive and current private evidence reference. Historical
 observations keep their original scope. The current archive records the
 fields present at the last successful read, including absence exposed by a
-retag. Failed reads are marked for retry on a later directory scan. A
+retag. A file that was read and refused, for example because it holds no
+audio, is not read again until it changes or a full rescan asks for it. A
+file that could not be opened stays pending. The metadata fill passes over
+it until the next directory scan, which reads it again. A
 managed file is eligible for new playback selections after its current
 signature has a successful capture. Pending and failed reads retain the last
 successful metadata while other eligible sources can supply the recording.
