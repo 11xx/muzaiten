@@ -84,6 +84,12 @@ each lane's fence and individual callbacks carry their command outcomes.
 the close callback. A single-store result describes only that store's
 commit.
 
+Play events, queue removals and Radio picks can arrive as one event per song
+in a single call. They are bounded by total size instead of by count and never
+take the capacity that listens use. The events that are waiting when the
+History lane reaches them share one transaction. Each callback carries the
+outcome of its own event.
+
 ## Mixed observations and restart
 
 Submit a `CrossStoreCommand` with a stable client ID and two explicitly
