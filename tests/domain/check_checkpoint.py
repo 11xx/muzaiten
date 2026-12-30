@@ -399,6 +399,38 @@ def restored_cut(root):
                for row in records(rows, "ext"))
 
 
+def copied_folder(root):
+    # File managers, cloud storage and "cp -r" set the default modes on a copy.
+    folder = root / "copied-source"
+    folder.mkdir(mode=0o700)
+    app = Installation(root / "copied-profile", folder)
+    app.write()
+    app.call("append")
+    saved = app.write()
+    copy = root / "copied"
+    shutil.copytree(folder, copy, symlinks=True)
+
+    def modes(directory, file):
+        for path in (copy, *copy.rglob("*")):
+            if not path.is_symlink():
+                path.chmod(directory if path.is_dir() else file)
+
+    app.folder = copy
+    absent = dict(os.environ, MUZAITEN_STATE_ROOT=str(root / "copied-absent"), MUZAITEN_STORE_GENERATION="unavailable")
+    modes(0o755, 0o644)
+    found, = json.loads(run(ctl, "checkpoint", "discover", copy, env=absent))["lineages"]
+    assert found["current"] == "verified" and [entry["tip"] for entry in found["points"]] == [point(saved)], found
+    assert app.verify(saved)["segments"] == saved["segments"]
+    restored = restore_pair(app, saved, root / "copied-restored", "from-copy")
+    assert restored["tip"] == point(saved)
+
+    modes(0o775, 0o664)
+    run(ctl, "checkpoint", "discover", copy, env=absent, status=1, contains="Other users can change the checkpoint directory")
+    modes(0o755, 0o664)
+    found, = json.loads(run(ctl, "checkpoint", "discover", copy, env=absent))["lineages"]
+    assert found["current"] == "damaged" and "Other users can change" in found["issue"], found
+
+
 def disclosed_listen_places(root):
     folder = root / "disclosure-recovery"
     folder.mkdir(mode=0o700)
@@ -9818,6 +9850,7 @@ with TemporaryDirectory(prefix="checkpoint-") as temporary:
     fixture(root)
     if not landing:
         restored_cut(root)
+        copied_folder(root)
         disclosed_listen_places(root)
         uncompactable(root)
         retired_section_extensions(root)

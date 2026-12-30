@@ -83,7 +83,8 @@ outside the archive and active profile. **Verify only** checks the choice.
 is usable, check which later changes you'll lose before accepting.
 
 Keep the entire recovery directory. Later points can depend on earlier
-files. Recovery doesn't copy the audio, analysis, sign-ins or complete
+files. A copy on another computer works if only you can write to it.
+Recovery doesn't copy the audio, analysis, sign-ins or complete
 settings. An extra copy of some display settings can fail independently
 and isn't restored by these controls. Keep your own configuration backup.
 For an unavailable player or a damaged database see
