@@ -9,6 +9,7 @@
 #include "native/EventLoop.h"
 #include "native/Fs.h"
 #include "native/Json.h"
+#include "native/ScopeGuard.h"
 #include "playback/GStreamerInit.h"
 #include "playback/OutputEndpointMonitor.h"
 #include "player/PlayerCore.h"
@@ -308,6 +309,7 @@ public:
         NT_CASE(transportsNameEndpointsTheirOwnWay)
         NT_CASE(outputStatusIsHonestAboutDestinations)
         NT_CASE(directOpenWaitsForItsCard)
+        NT_CASE(missingDirectSinkNeverPlaysElsewhere)
         NT_DATA_CASE(exclusiveSourceReplacement)
         NT_CASE(nativeDsdStartWaitsForItsCard)
         NT_CASE(shortSuccessorCannotCancelPendingHandoff)
@@ -1914,6 +1916,46 @@ public:
         backend.resume();
         NT_TRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 5000);
         backend.stop();
+    }
+
+    void missingDirectSinkNeverPlaysElsewhere()
+    {
+        nt::TempDir dir;
+        const auto path = dir.filePathString("tone.wav");
+        NT_VERIFY(writeToneWav(path, 440.0, 10000));
+        GStreamerPlaybackBackend backend;
+        ::unsetenv("MUZAITEN_DEMO_SILENT_AUDIO");
+        auto *registry = gst_registry_get();
+        auto *removed = gst_registry_lookup_feature(registry, "alsasink");
+        if (removed != nullptr) gst_registry_remove_feature(registry, removed);
+        const auto restore = muzaiten::native::makeScopeGuard([&] {
+            ::setenv("MUZAITEN_DEMO_SILENT_AUDIO", "1", 1);
+            if (removed != nullptr) {
+                gst_registry_add_feature(registry, removed);
+                gst_object_unref(removed);
+            }
+        });
+        nt::SignalSpy errors(backend.errorOccurred);
+        PlaybackProfile direct;
+        direct.mode = "bit-perfect";
+        direct.device = "hw:7";
+        backend.setProfile(direct);
+        NT_COMPARE(backend.state(), PlaybackBackend::State::Error);
+        NT_COMPARE(errors.count(), std::size_t{1});
+
+        backend.play(fileUrlStd(path));
+        nt::wait(500);
+        NT_COMPARE(backend.position(), std::int64_t{0});
+        NT_COMPARE(backend.state(), PlaybackBackend::State::Error);
+        NT_COMPARE(errors.count(), std::size_t{2});
+        NT_COMPARE(backend.lastErrorMessage(), std::string("No usable GStreamer audio sink is available"));
+
+        // The next output that exists plays again.
+        ::setenv("MUZAITEN_DEMO_SILENT_AUDIO", "1", 1);
+        backend.setProfile(PlaybackProfile{});
+        backend.play(fileUrlStd(path));
+        NT_TRY_VERIFY(backend.position() > 200);
+        NT_COMPARE(backend.state(), PlaybackBackend::State::Playing);
     }
 
     void exclusiveSourceReplacement_data()

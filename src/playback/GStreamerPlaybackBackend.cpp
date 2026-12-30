@@ -3180,7 +3180,10 @@ bool GStreamerPlaybackBackend::configureSink()
         // Drive into Error (matching the playbin-missing and bus-error paths)
         // rather than letting playbin silently auto-plug its default sink — a
         // bit-perfect/explicit-device profile must not fall through to shared
-        // output without the user knowing.
+        // output without the user knowing. The unconfigured playbin goes first,
+        // since a later start opens whatever pipeline it finds.
+        m_callbacks.reset();
+        gst_object_unref(std::exchange(m_playbin, nullptr));
         recordFailureState("playback_error", std::string("No usable GStreamer audio sink is available"));
         m_targetState = State::Error;
         finishTargetTransition();
