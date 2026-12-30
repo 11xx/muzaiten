@@ -305,6 +305,7 @@ public:
         NT_CASE(genreLabels)
         NT_CASE(strictParsing)
         NT_CASE(normalizedBound)
+        NT_CASE(exportReplaceKeepsLink)
         NT_CASE(twoInstallations)
         NT_CASE(seedStoreLimits)
         NT_CASE(legacySeedStore)
@@ -318,6 +319,7 @@ public:
     void genreLabels();
     void strictParsing();
     void normalizedBound();
+    void exportReplaceKeepsLink();
     void twoInstallations();
     void seedStoreLimits();
     void legacySeedStore();
@@ -785,6 +787,36 @@ void TasteProfileTest::normalizedBound()
         NT_VERIFY(!TasteProfiles::parse(bytes, &spelled, &error));
         NT_VERIFY2(error.contains("Normalized"), error);
     }
+}
+
+void TasteProfileTest::exportReplaceKeepsLink()
+{
+    nt::TempDir temporary;
+    NT_VERIFY(temporary.isValid());
+    TasteProfile profile;
+    profile.genres = {{"jazz", 1.0}};
+    std::string preview;
+    std::string error;
+    NT_VERIFY(TasteProfiles::encode(profile, &preview, &error));
+    const auto target = temporary.filePath("target.json");
+    const auto path = temporary.filePath("taste.json");
+    const auto dangling = temporary.filePath("dangling.json");
+    NT_VERIFY(nt::writeFile(target, "linked file"));
+    std::error_code ec;
+    std::filesystem::create_symlink(target, path, ec);
+    NT_VERIFY(!ec);
+    std::filesystem::create_symlink(temporary.filePath("missing.json"), dangling, ec);
+    NT_VERIFY(!ec);
+    for (const auto &link : {path, dangling}) {
+        NT_VERIFY(!TasteProfiles::write(link.string(), preview, true, &error));
+        NT_COMPARE(error, std::string("Export needs a regular file destination. Links are not replaced."));
+        NT_VERIFY(std::filesystem::is_symlink(link, ec));
+    }
+    NT_COMPARE(readFileOrEmpty(target), std::string("linked file"));
+    NT_VERIFY(!nt::fileExists(temporary.filePath("missing.json")));
+
+    NT_VERIFY(TasteProfiles::write(target.string(), preview, true, &error));
+    NT_COMPARE(readFileOrEmpty(target), preview);
 }
 
 void TasteProfileTest::twoInstallations()
