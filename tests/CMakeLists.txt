@@ -830,6 +830,12 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_directory_exclusion
+    SOURCES test_directory_exclusion.cpp
+    LIBS testlib::scanner
+)
+
+muzaiten_add_native_test(
     TARGET test_path_resolver
     SOURCES test_path_resolver.cpp
     LIBS testlib::core

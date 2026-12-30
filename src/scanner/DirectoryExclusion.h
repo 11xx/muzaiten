@@ -35,6 +35,15 @@ inline bool hasControlOrNul(std::string_view s) noexcept
     return false;
 }
 
+// Bytes of the UTF-8 character that starts at index, so that a wildcard never
+// stops inside an accented or non-Latin character.
+inline std::size_t characterBytes(std::string_view text, std::size_t index) noexcept
+{
+    std::size_t bytes = 1;
+    while (index + bytes < text.size() && (static_cast<unsigned char>(text[index + bytes]) & 0xc0) == 0x80) ++bytes;
+    return bytes;
+}
+
 // Iterative wildcard glob matcher supporting '*' and '?'.
 // When slashBlocksWildcard is true, '*' and '?' do not match '/'.
 inline bool globMatch(std::string_view pattern, std::string_view text, bool slashBlocksWildcard) noexcept
@@ -51,7 +60,7 @@ inline bool globMatch(std::string_view pattern, std::string_view text, bool slas
         } else if (pi < pattern.size() && pattern[pi] == '?'
                    && (!slashBlocksWildcard || text[ti] != '/')) {
             ++pi;
-            ++ti;
+            ti += characterBytes(text, ti);
         } else if (pi < pattern.size() && pattern[pi] == text[ti]) {
             ++pi;
             ++ti;
@@ -59,7 +68,7 @@ inline bool globMatch(std::string_view pattern, std::string_view text, bool slas
             if (slashBlocksWildcard && text[starTi] == '/') {
                 return false;
             }
-            ++starTi;
+            starTi += characterBytes(text, starTi);
             ti = starTi;
             pi = starPi + 1;
         } else {
