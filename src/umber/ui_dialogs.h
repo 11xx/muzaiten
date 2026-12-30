@@ -289,6 +289,7 @@ typedef struct mzt_dialog_state {
     size_t confirm_count;
     bool snapshot_delete;
     bool radio_delete_pending;
+    bool genre_reset_pending;
     bool resume_unlimited[2];
     int resume_limits[2];
     int analysis_power;
