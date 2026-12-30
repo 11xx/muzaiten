@@ -1093,6 +1093,61 @@ void testHttpClient()
     }
 }
 
+// Cancelling a transfer from the callback of another one has to end it at once,
+// not when its server next sends something.
+void testHttpCancelFromCallbackOfOtherTransfer()
+{
+    std::atomic<bool> release{false};
+    LocalHttpServer server([&](const LocalHttpServer::IncomingRequest &req, int fd) {
+        if (req.target == "/silent") {
+            for (int i = 0; i < 300 && !release.load(); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        }
+        LocalHttpServer::sendAll(fd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+    });
+
+    EventLoop loop;
+    HttpClient client(loop);
+    std::optional<HttpResponse> silent;
+    std::optional<HttpResponse> talking;
+    const auto done = [&]() {
+        if (silent && talking) {
+            loop.quit();
+        }
+    };
+
+    HttpRequest silentRequest;
+    silentRequest.url = server.baseUrl() + "/silent";
+    silentRequest.bypassProxy = true;
+    const auto silentId = client.send(std::move(silentRequest), [&](HttpResponse response) {
+        silent = std::move(response);
+        done();
+    });
+    HttpRequest talkingRequest;
+    talkingRequest.url = server.baseUrl() + "/talking";
+    talkingRequest.bypassProxy = true;
+    client.sendStream(
+        std::move(talkingRequest),
+        {},
+        [&](std::span<const uint8_t>) {
+            client.cancel(silentId);
+            return ChunkAction::Continue;
+        },
+        [&](HttpResponse response) {
+            talking = std::move(response);
+            done();
+        });
+    loop.scheduleAfter(std::chrono::milliseconds(1000), [&]() { loop.quit(); });
+    loop.run();
+    release.store(true);
+
+    CHECK(talking.has_value() && talking->ok());
+    CHECK_MSG(silent.has_value(), "the cancelled request was still waiting after a second");
+    CHECK(silent->cancelled);
+    CHECK(client.activeCount() == 0);
+}
+
 // ---------------------------------------------------------------------------
 // 5. Process tests
 // ---------------------------------------------------------------------------
@@ -2582,6 +2637,7 @@ int main()
         {"ThreadPool", &testThreadPool},
         {"SqliteDb", &testSqliteDb},
         {"HttpClient", &testHttpClient},
+        {"HttpClient cancels another transfer from a callback", &testHttpCancelFromCallbackOfOtherTransfer},
         {"Process", &testProcess},
         {"Json", &testJson},
         {"Utf8", &testUtf8},
