@@ -543,6 +543,12 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_superseded_search_cache
+    SOURCES test_superseded_search_cache.cpp
+    LIBS testlib::catalogue_search testlib::runtime testlib::domain
+)
+
+muzaiten_add_native_test(
     TARGET test_search_worker
     SOURCES test_search_worker.cpp
     LIBS testlib::catalogue_search
