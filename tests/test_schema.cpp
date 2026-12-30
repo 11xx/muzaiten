@@ -49,6 +49,7 @@ public:
         NT_CASE(pendingTrackRatingAffectsAlbumAverage)
         NT_CASE(appSettingRoundTrips)
         NT_CASE(settingKeysUseLiteralPrefixes)
+        NT_CASE(sourceRootsMatchWholeDiskAndLetterCase)
         NT_CASE(linkRootRoundTrips)
         NT_CASE(sourceRootRoundTrips)
         NT_CASE(sourceRootVisibilityFiltersLocalLibrary)
@@ -90,6 +91,7 @@ public:
     void pendingTrackRatingAffectsAlbumAverage();
     void appSettingRoundTrips();
     void settingKeysUseLiteralPrefixes();
+    void sourceRootsMatchWholeDiskAndLetterCase();
     void linkRootRoundTrips();
     void sourceRootRoundTrips();
     void sourceRootVisibilityFiltersLocalLibrary();
@@ -794,6 +796,57 @@ void SchemaTest::settingKeysUseLiteralPrefixes()
     NT_VERIFY2(database.setSetting("under__token", "literal"), database.lastError());
     NT_VERIFY2(database.setSetting("underX_token", "wildcard"), database.lastError());
     NT_COMPARE(database.settingKeys("under_"), (std::vector<std::string>{"under__token"}));
+}
+
+void SchemaTest::sourceRootsMatchWholeDiskAndLetterCase()
+{
+    nt::TempDir temp;
+    NT_VERIFY(temp.isValid());
+    for (const char *folder : {"Music/Album", "music/Album", "music_100%/Album", "musicX100Y/Album"}) {
+        NT_VERIFY(mkpath(temp.filePath(folder)));
+    }
+
+    Database database(uniqueConn("schema-root-match-test-"));
+    NT_VERIFY2(database.open(temp.filePathString("library.sqlite")), database.lastError());
+    const auto insert = [&](const std::string &folder) {
+        Track track = makeTrack(temp, "01.flac", -1);
+        track.parentDir = temp.filePathString(folder);
+        track.path = track.parentDir + "/01.flac";
+        NT_VERIFY2(database.upsertTrack(track), database.lastError());
+        return track.path;
+    };
+    const std::string upper = insert("Music/Album");
+    const std::string lower = insert("music/Album");
+    const std::string wildcard = insert("music_100%/Album");
+    insert("musicX100Y/Album");
+
+    ScanRoot root;
+    root.path = temp.filePathString("music");
+    NT_VERIFY2(database.saveScanRoot(root), database.lastError());
+    const auto visible = [&] {
+        std::vector<std::string> paths;
+        for (const Track &track : database.allTracks()) paths.push_back(track.path);
+        std::sort(paths.begin(), paths.end());
+        return paths;
+    };
+    NT_COMPARE(visible(), std::vector<std::string>{lower});
+
+    root = database.scanRoots().front();
+    root.path = temp.filePathString("Music");
+    NT_VERIFY2(database.saveScanRoot(root), database.lastError());
+    NT_COMPARE(visible(), std::vector<std::string>{upper});
+
+    root.path = temp.filePathString("music_100%");
+    NT_VERIFY2(database.saveScanRoot(root), database.lastError());
+    NT_COMPARE(visible(), std::vector<std::string>{wildcard});
+
+    root.path = "/";
+    NT_VERIFY2(database.saveScanRoot(root), database.lastError());
+    NT_COMPARE(database.scanRoots().front().path, std::string("/"));
+    NT_COMPARE(visible().size(), std::size_t{4});
+    NT_COMPARE(database.localLibraryDirectories(), std::vector<std::string>{"/"});
+    const std::string top = "/" + temp.path().lexically_relative("/").begin()->string();
+    NT_COMPARE(database.localLibraryDirectories("/"), std::vector<std::string>{top});
 }
 
 void SchemaTest::linkRootRoundTrips()
