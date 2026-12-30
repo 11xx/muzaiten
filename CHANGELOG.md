@@ -1142,6 +1142,8 @@
 
 - Radio's hover card says **Radio pick** once, and Search counts one match as
   "1 match".
+- The preferred folder in search ranking works for a folder whose name has more
+  than one spelling, such as Björk or 坂本龍一. The rule had no effect there.
 - Search highlights cover the tone marks, vowel points and silent letters of
   the matched text, as in Thai and pointed Hebrew.
 - Honor Play/Pause during a seek just after an extension track starts.

@@ -66,6 +66,7 @@ public:
         NT_CASE(relevanceStillWinsWhenAbove)
         NT_CASE(qualityAboveRelevanceReorders)
         NT_CASE(preferredDirectoryBoost)
+        NT_CASE(preferredDirectoryWithAlternateReadings)
         NT_CASE(musicFieldArtistSort)
         NT_CASE(emptyRulesKeepsRelevanceOrder)
     NT_END_SUITE()
@@ -133,6 +134,21 @@ public:
         NT_COMPARE(results[0].rec.title, std::string("Inside"));
         NT_COMPARE(results[1].rec.title, std::string("Outside"));
         NT_COMPARE(results[2].rec.title, std::string("SiblingPrefix"));
+    }
+
+    void preferredDirectoryWithAlternateReadings()
+    {
+        // The rule and the path both have several folded forms here.
+        SearchRecord outside = makeRec("Outside", "flac", 96000, 0, "/music/other/a.flac");
+        SearchRecord inside = makeRec("Inside", "mp3", 44100, 128, "/music/坂本龍一/b.mp3");
+        foldRecordNorms(outside);
+        foldRecordNorms(inside);
+        std::vector<ScoredResult> results = {sr(outside, 100), sr(inside, 100)};
+        RankConfig cfg;
+        cfg.rules = {rule(RankKind::PreferredDirectory, MusicSort::SortDirection::Descending,
+                          MusicSort::SortField::AlbumArtist, "/music/坂本龍一/")};
+        ResultRanker(cfg).sort(results);
+        NT_COMPARE(results[0].rec.title, std::string("Inside"));
     }
 
     void musicFieldArtistSort()

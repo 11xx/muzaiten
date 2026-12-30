@@ -92,7 +92,7 @@ void ResultRanker::sort(std::vector<ScoredResult> &results) const
     std::vector<std::string> foldedPrefixes(rules.size());
     for (std::size_t i = 0; i < rules.size(); ++i) {
         if (rules[i].kind == RankKind::PreferredDirectory && !rules[i].param.empty()) {
-            std::string prefix = Fold::foldSegments(rules[i].param);
+            std::string prefix = Fold::foldText(rules[i].param); // a path norm starts with its primary fold
             while (prefix.size() > 1 && prefix.back() == '/') {
                 prefix.pop_back();
             }
