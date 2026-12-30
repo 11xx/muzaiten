@@ -10013,6 +10013,19 @@ static void close_unused_track_route(mzt_ipc *c, const char *rid) {
     (void)send_json_line(c, command, REQ_ACK, 0, 0);
 }
 
+/* Changes published while the desktop could not hear them are never sent again.
+ * Every page that follows pushed changes has to read its content once more. */
+static void refetch_followed_pages(mzt_ipc *c) {
+    mzt_ipc_state *s = &c->st;
+    s->library_push_rev++;
+    s->extensions_push_rev++;
+    s->radio_push_rev++;
+    s->analysis_push_rev++;
+    s->semantic_model_rev++;
+    s->mpd_import_rev++;
+    files_cache_mark_stale(c);
+}
+
 static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line, size_t raw_len) {
     if (msg == NULL || msg->type != MZT_JSON_OBJECT) return false;
     mzt_ipc_state *s = &c->st;
@@ -11063,6 +11076,13 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         apply_queue_reply(c, msg);
         apply_dsd_prompt(s, mzt_json_get(msg, "active_prompt"));
         s->acked_watermark = s->effect_watermark;
+        refetch_followed_pages(c);
+        mzt_ipc_mark_playlist_tracks_stale(c);
+        s->playlists_push_rev++;
+        s->scrobble_push_rev++;
+        ++c->scrobblers_authority;
+        if (s->scrobblers_read == MZT_READ_LOADING) schedule_scrobblers_refresh(c);
+        s->search_ranking_rev++;
         break;
     case REQ_SEARCH_APPEND:
     case REQ_SEARCH_PLAY:
@@ -12367,6 +12387,7 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     mzt_ipc_fetch_status(c);
     mzt_ipc_fetch_queue(c, 0, 512, true);
     mzt_ipc_fetch_diagnostics(c);
+    refetch_followed_pages(c);
     c->st.state_version++;
     return true;
 }
