@@ -417,6 +417,20 @@ add_test(NAME test_extension_playlists_radio COMMAND test_extension_playlists_ra
 set_tests_properties(test_extension_playlists_radio PROPERTIES
     TIMEOUT 60 ENVIRONMENT "MUZAITEN_PLAYLISTS_RADIO_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_playlists_radio_fixture.py")
 
+add_executable(test_extension_catalogue_routes test_extension_catalogue_routes.cpp)
+set_target_properties(test_extension_catalogue_routes PROPERTIES
+    AUTOMOC OFF AUTOUIC OFF AUTORCC OFF MUZAITEN_QT_FREE TRUE)
+target_include_directories(test_extension_catalogue_routes PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(test_extension_catalogue_routes PRIVATE muzaiten_native_test testlib::runtime)
+target_compile_features(test_extension_catalogue_routes PRIVATE cxx_std_26)
+target_compile_options(test_extension_catalogue_routes PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-pthread -Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+    ${MUZAITEN_TEST_CXX_OPT_FLAGS})
+muzaiten_enable_test_pch(test_extension_catalogue_routes)
+muzaiten_require_qt_free(test_extension_catalogue_routes "")
+add_test(NAME test_extension_catalogue_routes COMMAND test_extension_catalogue_routes)
+set_tests_properties(test_extension_catalogue_routes PROPERTIES TIMEOUT 60)
+
 add_executable(test_extension_sign_in test_extension_sign_in.cpp)
 set_target_properties(test_extension_sign_in PROPERTIES
     AUTOMOC OFF AUTOUIC OFF AUTORCC OFF MUZAITEN_QT_FREE TRUE)
