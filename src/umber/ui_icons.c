@@ -2020,6 +2020,7 @@ enum {
 };
 
 #define MZT_UPLOAD_TIME_BUDGET_MS 1.5
+#define MZT_COVER_RETRY_MS 5000.0
 
 static uint64_t icon_fnv1a64(const char *s) {
     uint64_t h = UINT64_C(14695981039346656037);
@@ -2934,10 +2935,27 @@ bool mzt_icon_bank_pump_decoded(mzt_icon_bank *bank, mzt_renderer *r, int max_up
                         cover_clear_entry(bank, r, existing, true);
                     }
                     uploaded_any = true;
-                } else if (existing >= 0 && bank->covers[existing].stale) {
-                    /* Stale runtime artwork disappeared or failed decode: drop cached slot so UI shows fallback. */
-                    cover_clear_entry(bank, r, existing, true);
-                    uploaded_any = true;
+                } else {
+                    /* A file that is there but cannot be read as a picture. Every failed
+                     * read wakes the window, so asking again on the next frame would
+                     * never end. */
+                    if (existing >= 0 && bank->covers[existing].slot != 0U) uploaded_any = true;
+                    int failed = existing >= 0 ? existing : cover_pick_lru_slot(bank, true);
+                    if (failed >= 0) {
+                        if (bank->covers[failed].occupied) cover_clear_entry(bank, r, failed, true);
+                        mzt_cover_entry *e = &bank->covers[failed];
+                        *e = (mzt_cover_entry){
+                            .last_used = ++bank->lru_clock,
+                            .retry_ms = mzt_now_ms() + MZT_COVER_RETRY_MS,
+                            .file_mtime_sec = res.file_mtime_sec,
+                            .file_mtime_nsec = res.file_mtime_nsec,
+                            .file_size = res.file_size,
+                            .has_file_stat = res.has_file_stat,
+                            .occupied = true,
+                        };
+                        snprintf(e->key, sizeof(e->key), "%s", res.cache_key);
+                        cover_hash_insert(bank, failed);
+                    }
                 }
             }
             free(res.enoent_path);
@@ -3381,7 +3399,7 @@ static uint32_t resolve_png_file_internal(mzt_icon_bank *bank, mzt_renderer *r, 
             if (out_b != NULL) *out_b = e->avg_b;
             return e->slot;
         }
-        return fallback;
+        if (bank->sync_decode || mzt_now_ms() < e->retry_ms) return fallback;
     }
 
     if (!bank->sync_decode) {
