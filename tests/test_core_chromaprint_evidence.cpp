@@ -39,6 +39,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
@@ -250,6 +251,7 @@ public:
         NT_CASE(acoustIdTagExtractionAndLink)
         NT_CASE(admitChromaprintIdempotentStaleAndFeaturesImport)
         NT_CASE(cliIdentityFingerprintAndMdmConformExport)
+        NT_CASE(interruptedFingerprintRunKeepsFinishedFiles)
         NT_CASE(artworkPdqListingChromaprintAndCatalogueTable)
         NT_CASE(draft6ArtworkIndexBatchAndResolution)
         NT_CASE(artworkDraft5LegacyMigrationAndCheckpointRoundTrip)
@@ -734,6 +736,53 @@ public:
     const auto conformJson = muzaiten::native::parseJsonObject(out).value_or(Json::object());
     NT_COMPARE(muzaiten::native::getString(conformJson, "format"), std::string("mzt"));
     NT_COMPARE(muzaiten::native::getArrayOrEmpty(conformJson, "diagnostics").size(), std::size_t{0});
+}
+
+    void interruptedFingerprintRunKeepsFinishedFiles()
+{
+    const std::string ctlBin = getEnvString("MUZAITEN_BINARY");
+    NT_VERIFY2(!ctlBin.empty() && nt::fileExists(ctlBin), "MUZAITEN_BINARY must point to muzaiten");
+    nt::TempDir state, media;
+    NT_VERIFY(state.isValid() && media.isValid());
+    const nt::ScopedEnv envRoot("MUZAITEN_STATE_ROOT", state.pathString());
+    auto envGen = nt::ScopedEnv::unset("MUZAITEN_STORE_GENERATION");
+    const auto generation = domain::GenerationId::mint();
+    const auto stores = StoreGeneration::select();
+    NT_VERIFY(initializePair(stores.profile(), generation));
+    ::setenv("MUZAITEN_STORE_GENERATION", generation.text().c_str(), 1);
+
+    const auto root = media.filePath("Music");
+    NT_VERIFY(writeChordFlac(root / "a-first.flac", "First Chord", "Artist", "Album",
+        "11223344-5566-4778-899a-aabbccddeeff"));
+    NT_VERIFY(writeChordFlac(root / "b-second.flac", "Second Chord", "Artist", "Album",
+        "21223344-5566-4778-899a-aabbccddeeff"));
+    {
+        nt::RuntimeFixture fixture;
+        NT_VERIFY(fixture.start({}, 10000, &generation));
+        NT_VERIFY(fixture.core().database()->saveScanRoot(makeScanRoot(root)));
+        NT_VERIFY(awaitScan(fixture, root));
+        NT_VERIFY(fixture.shutdown());
+    }
+
+    // This decoder stops the command when it reaches the second file.
+    const auto ffmpeg = nt::findExecutable("ffmpeg");
+    NT_VERIFY(ffmpeg.has_value());
+    const auto bin = state.filePath("bin");
+    std::filesystem::create_directories(bin);
+    NT_VERIFY(nt::writeFile(bin / "ffmpeg", "#!/bin/sh\ncase \"$*\" in *b-second.flac*) kill -KILL $PPID; exit 1;; esac\n"
+        "exec " + ffmpeg->string() + " \"$@\"\n"));
+    NT_COMPARE(::chmod((bin / "ffmpeg").c_str(), 0755), 0);
+    {
+        const nt::ScopedEnv path("PATH", bin.string() + ":" + getEnvString("PATH"));
+        const auto interrupted = nt::runProcess(ctlBin, {"identity", "fingerprint", "--all"}, 30000);
+        NT_COMPARE(interrupted.termSignal, SIGKILL);
+    }
+
+    const auto resumed = nt::runProcess(ctlBin, {"--json", "identity", "fingerprint", "--all"}, 30000);
+    const auto summary = muzaiten::native::parseJsonObject(resumed.stdoutData).value_or(Json::object());
+    NT_VERIFY2(resumed.exitCode == 0, resumed.stdoutData.c_str());
+    NT_COMPARE(muzaiten::native::getInt(summary, "skipped", -1), 1);
+    NT_COMPARE(muzaiten::native::getInt(summary, "admitted", -1), 1);
 }
 
     void artworkPdqListingChromaprintAndCatalogueTable()

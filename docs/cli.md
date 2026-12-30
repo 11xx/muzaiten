@@ -197,7 +197,8 @@ for transferring measurements between libraries.
 ## Identify recordings
 
 Close the player before writing matches. `muzaiten identity fingerprint
---all` computes local evidence. Try `muzaiten identity match --all
+--all` computes local evidence. It saves each file as it goes, so you can
+stop it and run it again for the rest. Try `muzaiten identity match --all
 --no-auto-link` to avoid automatic links. Inspect `identity matches
 --state candidate` before using `identity accept A B`, `identity reject A B`
 or `identity retract A B` with recording IDs. For matches based on other
