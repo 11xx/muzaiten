@@ -9,10 +9,13 @@ class StoreFixtureFile {
 public:
     static StoreFile at(std::string path) { return StoreFile(std::move(path)); }
 };
+#include "domain/CoreStore.h"
+#include "domain/DomainCommands.h"
 #include "domain/DomainCoordinator.h"
+#include "musicdata/TypeId.h"
 #include "runtime/ImportService.h"
 
-#include <memory>
+#include <functional>
 #include <string>
 #include <utility>
 
@@ -23,6 +26,8 @@ class MpdCoreImportTest final {
 public:
     NT_SUITE(MpdCoreImportTest)
         NT_CASE(importStoresTheListing)
+        NT_CASE(importWaitsForAFullWriter)
+        NT_CASE(cancelEndsTheWait)
     NT_END_SUITE()
 
 private:
@@ -30,6 +35,22 @@ private:
         nt::TempDir dir{"mpd-core-import-"};
         std::unique_ptr<DomainCoordinator> coordinator;
         std::string libraryPath;
+        // Keeps the writer full until released.
+        bool holding = false;
+        bool refused = false;
+        std::function<void()> fill = [this] {
+            while (holding) {
+                const auto sent = coordinator->submit(coordinator->aliveToken(),
+                    CoreCommand{muzaiten::musicdata::TypeId::mint("evidence").format(),
+                        PlaylistCommand{UpdatePlaylist{playlist, {}, std::string("Busy"), false}}, {}},
+                    [this](CoreResult<CoreCommandOutcome>) { fill(); });
+                if (!sent) {
+                    refused = refused || sent.error().code == CoreErrorCode::Busy;
+                    return;
+                }
+            }
+        };
+        std::string playlist;
 
         bool open()
         {
@@ -51,10 +72,17 @@ private:
                 ready = true;
                 opened = result.has_value();
             });
-            return nt::waitFor([&] { return ready; }, 10000) && opened;
+            if (!nt::waitFor([&] { return ready; }, 10000) || !opened) return false;
+            const auto sent = coordinator->submit(coordinator->aliveToken(),
+                CoreCommand{muzaiten::musicdata::TypeId::mint("evidence").format(),
+                    PlaylistCommand{CreatePlaylist{"Evening", {}, "manual", "private", false, false, {}}}, {}},
+                [&](CoreResult<CoreCommandOutcome> result) { if (result) playlist = result->playlistId.value_or(std::string()); });
+            return sent && nt::waitFor([&] { return !playlist.empty(); }, 10000);
         }
+        void hold() { holding = true; fill(); }
         ~Profile()
         {
+            holding = false;
             if (!coordinator) return;
             bool closed = false;
             coordinator->close([&] { closed = true; });
@@ -104,6 +132,47 @@ private:
         NT_VERIFY(nt::waitFor([&] { return import.finished; }, 10000));
         NT_COMPARE(import.error, std::string());
         NT_COMPARE(import.imported, 3);
+    }
+
+    void importWaitsForAFullWriter()
+    {
+        Profile profile;
+        NT_VERIFY(profile.open());
+        nt::MpdLoopbackFixture server;
+        NT_VERIFY(server.listen());
+        profile.hold();
+        NT_VERIFY(profile.refused);
+        Import import(profile, server.port());
+        (void)nt::waitFor([&] { return import.finished; }, 300);
+        NT_COMPARE(import.error, std::string());
+        NT_VERIFY(!import.finished);
+
+        profile.holding = false;
+        NT_VERIFY(nt::waitFor([&] { return server.requested(); }, 5000));
+        profile.hold();
+        server.send(nt::MpdLoopbackFixture::listing("Performer", 3, "waited") + "OK\n");
+        (void)nt::waitFor([&] { return import.finished; }, 300);
+        NT_COMPARE(import.error, std::string());
+        profile.holding = false;
+        NT_VERIFY(nt::waitFor([&] { return import.finished; }, 10000));
+        NT_COMPARE(import.error, std::string());
+        NT_COMPARE(import.imported, 3);
+    }
+
+    void cancelEndsTheWait()
+    {
+        Profile profile;
+        NT_VERIFY(profile.open());
+        nt::MpdLoopbackFixture server;
+        NT_VERIFY(server.listen());
+        profile.hold();
+        Import import(profile, server.port());
+        (void)nt::waitFor([&] { return import.finished; }, 200);
+        NT_VERIFY(!import.finished);
+        import.service.cancelMpd();
+        NT_VERIFY(nt::waitFor([&] { return import.finished; }, 5000));
+        NT_VERIFY(import.cancelled);
+        NT_COMPARE(import.imported, 0);
     }
 };
 
