@@ -3298,9 +3298,8 @@ static void emit_player_bar_commands(mzt_ui *ui, const gishur_frame *gf,
     }
 
     double dur = (ipc->duration_sec > 0.01) ? ipc->duration_sec
-               : (active_tr != NULL && active_tr->duration_sec > 0.01 ? active_tr->duration_sec : 337.0);
-    double el = (ipc->has_timebase) ? mzt_ipc_interpolated_elapsed_sec(ipc, mzt_now_ms())
-              : ((ipc->duration_sec > 0.01) ? ipc->elapsed_sec : (dur * 0.42));
+               : (active_tr != NULL && active_tr->duration_sec > 0.01 ? active_tr->duration_sec : 0.0);
+    double el = mzt_ipc_interpolated_elapsed_sec(ipc, mzt_now_ms());
     if (ui->seek_dragging) {
         double r = ui->seek_drag_ratio;
         if (r < 0.0) r = 0.0;
@@ -3308,7 +3307,9 @@ static void emit_player_bar_commands(mzt_ui *ui, const gishur_frame *gf,
         el = r * dur;
     }
     if (el < 0.0) el = 0.0;
-    if (el > dur) el = dur;
+    if (dur > 0.01 && el > dur) el = dur;
+    const bool no_song = np_path[0] == '\0';
+    if (no_song) el = dur = 0.0;
     float frac = dur > 0.01 ? (float)(el / dur) : 0.0f;
 
     char s_el[32], s_tot[32];
@@ -3318,7 +3319,8 @@ static void emit_player_bar_commands(mzt_ui *ui, const gishur_frame *gf,
         mzt_emit_text(ui, ID_TIME_ELAPSED, &b, s_el, STYLE_CAPTION, th->text_secondary, false, false, 0U);
     }
     if (mzt_find_box_ui(ui, gf, ID_TIME_TOTAL, &b)) {
-        mzt_emit_text(ui, ID_TIME_TOTAL, &b, s_tot, STYLE_CAPTION, th->text_secondary, false, true, 0U);
+        if (dur > 0.01 || no_song)
+            mzt_emit_text(ui, ID_TIME_TOTAL, &b, s_tot, STYLE_CAPTION, th->text_secondary, false, true, 0U);
     }
     ui->has_last_seek_box = false;
     ui->seek_hover_active = false;
