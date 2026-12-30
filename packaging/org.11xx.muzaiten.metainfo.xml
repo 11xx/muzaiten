@@ -4,26 +4,27 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>Unlicense AND Unicode-3.0 AND OGDL-Taiwan-1.0 AND Apache-2.0</project_license>
   <name>muzaiten</name>
-  <summary>Native music player for local libraries</summary>
+  <summary>Play music from your library or directly from folders</summary>
 
   <description>
     <p>
-      muzaiten is a native Linux music player focused on local-library
-      browsing, queue-based playback, album artwork, ratings, and scrobbling.
-      It is inspired by MusicBee and ncmpcpp.
+      Browse your music by artist and album, or play files from disk without
+      scanning them first. You can save songs from the queue as a playlist,
+      including songs outside your library.
     </p>
-    <p>Features:</p>
-    <ul>
-      <li>Local library scanner with source-directory management and incremental rescans</li>
-      <li>Album-artist sidebar, album grid, artist track table, and queue sidebar</li>
-      <li>Keyboard-oriented library and free-roam file explorers</li>
-      <li>Cached album artwork from folder and embedded images</li>
-      <li>GStreamer playback with PipeWire/PulseAudio/ALSA sinks and an exclusive bit-perfect mode</li>
-      <li>User ratings with optional MusicBee-compatible rating-tag writeback</li>
-      <li>ListenBrainz and Last.fm scrobbling</li>
-      <li>fzf-style library search that matches across scripts (accents, Greek/Cyrillic, Japanese romaji), in-app and via a command-line client</li>
-      <li>Optional MPD bridge for browsing MPD libraries alongside local sources</li>
-    </ul>
+    <p>
+      Search for song titles and artists’ names in other scripts by typing
+      Latin letters. You can leave out accents too.
+    </p>
+    <p>
+      Start Radio from a song or an artist and muzaiten picks more music
+      from your library. Hover over a song in the queue to see why it was
+      picked. Optional audio analysis lets Radio compare how songs sound.
+    </p>
+    <p>
+      muzaiten keeps your listening history on your computer. You can also
+      scrobble to Last.fm, ListenBrainz or a compatible server.
+    </p>
   </description>
 
   <launchable type="desktop-id">org.11xx.muzaiten.desktop</launchable>
@@ -38,12 +39,16 @@
 
   <screenshots>
     <screenshot type="default">
-      <caption>Main window (dark)</caption>
-      <image>https://raw.githubusercontent.com/11xx/muzaiten/master/demo-screens/KvGnomeDark/01-library.png</image>
+      <caption>Browse folders by album cover</caption>
+      <image>https://raw.githubusercontent.com/11xx/muzaiten/master/docs/images/files-dark.webp</image>
     </screenshot>
     <screenshot>
-      <caption>Main window (light)</caption>
-      <image>https://raw.githubusercontent.com/11xx/muzaiten/master/demo-screens/KvGnome/01-library.png</image>
+      <caption>See why Radio chose a song</caption>
+      <image>https://raw.githubusercontent.com/11xx/muzaiten/master/docs/images/radio-light.webp</image>
+    </screenshot>
+    <screenshot>
+      <caption>Play a saved playlist</caption>
+      <image>https://raw.githubusercontent.com/11xx/muzaiten/master/docs/images/playlists-dark.webp</image>
     </screenshot>
   </screenshots>
 
