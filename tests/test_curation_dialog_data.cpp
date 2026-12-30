@@ -23,6 +23,7 @@ public:
     NT_SUITE(CurationDialogDataTest)
         NT_CASE(aliasValidationFoldsAndRejectsSelf)
         NT_CASE(genreReportRowsMarkAliasAndIgnoredGenres)
+        NT_CASE(genreReportComparesLettersOfEveryScript)
         NT_CASE(statusSummaryIncludesEmbeddingCoverage)
         NT_CASE(audioAnalysisProgressLabelsAreHumanReadable)
         NT_CASE(duplicateGroupsRankCopiesAndRespectPins)
@@ -30,6 +31,7 @@ public:
 
     void aliasValidationFoldsAndRejectsSelf();
     void genreReportRowsMarkAliasAndIgnoredGenres();
+    void genreReportComparesLettersOfEveryScript();
     void statusSummaryIncludesEmbeddingCoverage();
     void audioAnalysisProgressLabelsAreHumanReadable();
     void duplicateGroupsRankCopiesAndRespectPins();
@@ -239,6 +241,34 @@ void CurationDialogDataTest::genreReportRowsMarkAliasAndIgnoredGenres()
     const GenreCuration::ReportRow *pop = findGenre(rows, "Pop");
     NT_VERIFY(pop != nullptr);
     NT_COMPARE(pop->status, std::string("ignored"));
+}
+
+void CurationDialogDataTest::genreReportComparesLettersOfEveryScript()
+{
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    Database db("curation-scripts-" + nt::randomUuid());
+    NT_VERIFY2(db.open(dir.filePathString("library.sqlite")), db.lastError());
+    int index = 0;
+    for (const char *genre : {"Pop", "한국 Pop", "日本 Pop", "J-Pop", "J Pop", "шансон-рок", "шансон рок"}) {
+        const std::string name = std::to_string(++index);
+        NT_VERIFY2(db.upsertTrack(makeTrack(dir.filePathString(name + ".flac"), name, "Artist", genre)),
+            db.lastError());
+    }
+    const std::vector<GenreCuration::ReportRow> rows = GenreCuration::buildReportRows(db);
+    const auto nearDuplicate = [&rows](const std::string &genre) {
+        const GenreCuration::ReportRow *row = findGenre(rows, genre);
+        NT_VERIFY(row != nullptr);
+        for (const std::string &flag : row->flags) {
+            if (flag.starts_with("neardup:")) return flag.substr(8);
+        }
+        return std::string{};
+    };
+    NT_COMPARE(nearDuplicate("Pop"), std::string{});
+    NT_COMPARE(nearDuplicate("한국 Pop"), std::string{});
+    NT_COMPARE(nearDuplicate("日本 Pop"), std::string{});
+    NT_COMPARE(nearDuplicate("J-Pop"), std::string("j pop"));
+    NT_COMPARE(nearDuplicate("шансон-рок"), std::string("шансон рок"));
 }
 
 void CurationDialogDataTest::statusSummaryIncludesEmbeddingCoverage()
