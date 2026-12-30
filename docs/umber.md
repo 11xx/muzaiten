@@ -11,6 +11,9 @@ to your library. After adding music on disk, choose **Library > Scan
 enabled source directories**. For a slower scan that reads tags again
 even on unchanged files, use **Library > Force full rescan**.
 
+**Library > Show guessed metadata while scanning** lists songs before
+their tags are read, with names taken from their folders.
+
 If your music is on an MPD server, **Library > MPD source...** imports
 its catalogue. Set the host, port and music directory so muzaiten can
 find the files locally.

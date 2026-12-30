@@ -1036,6 +1036,15 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_guessed_metadata_setting
+    SOURCES test_guessed_metadata_setting.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
+muzaiten_add_native_test(
     TARGET test_history_filter_index
     SOURCES test_history_filter_index.cpp
     LIBS testlib::runtime testlib::domain testlib::musicdata testlib::scrobble testlib::db testlib::core
