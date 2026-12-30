@@ -157,10 +157,14 @@ CoreScanStore::CoreScanStore(CorePath path, Database &configuration)
     , m_configuration(configuration)
     , m_loop(&muzaiten::native::EventLoop::requireCurrent())
     , m_tracksFlushTimer(*m_loop)
+    , m_heldTimer(*m_loop)
 {
     m_tracksFlushTimer.setSingleShot(true);
     m_tracksFlushTimer.setInterval(100);
     m_tracksFlushTimer.onTimeout([this] { flushCommittedTracks(); });
+    m_heldTimer.setSingleShot(true);
+    m_heldTimer.setInterval(10);
+    m_heldTimer.onTimeout([this] { retryHeld(); });
 }
 
 void CoreScanStore::bind(DomainCoordinator &owner)
@@ -267,6 +271,7 @@ void CoreScanStore::cancelRun(std::uint64_t run)
             request.cancel();
         }
     }
+    dropHeld(run);
     flushCommittedTracks(run);
 }
 
@@ -397,8 +402,18 @@ void CoreScanStore::configurePipeline(ScanPipeline *pipeline, const Run &run,
 
 void CoreScanStore::send(std::uint64_t run, CoreCommand command, Reply reply)
 {
+    Held next{run, std::move(command), std::move(reply), {}};
+    // The writer applies commands in the order they were sent.
+    if (m_held.empty() && admitted(next)) return;
+    m_held.push_back(std::move(next));
+    if (!m_heldTimer.isActive()) m_heldTimer.start();
+}
+
+// False when the writer's queue is full. The command can then be sent again.
+bool CoreScanStore::admitted(Held &held)
+{
     const std::uint64_t token = ++m_nextRequestToken;
-    auto delivered = [this, run, token, reply = std::move(reply)](CoreResult<CoreCommandOutcome> outcome) mutable {
+    auto delivered = [this, run = held.run, token, reply = held.reply](CoreResult<CoreCommandOutcome> outcome) mutable {
         if (auto it = m_inFlight.find(run); it != m_inFlight.end()) {
             it->second.erase(token);
             if (it->second.empty()) m_inFlight.erase(it);
@@ -407,11 +422,42 @@ void CoreScanStore::send(std::uint64_t run, CoreCommand command, Reply reply)
     };
     if (!hasOwner()) {
         delivered(std::unexpected(CoreError{CoreErrorCode::Unopened, "Selected scanner owner is unavailable"}));
-        return;
+        return true;
     }
-    auto submitted = m_owner->submit(m_alive.token(), std::move(command), delivered);
-    if (submitted) m_inFlight[run].emplace(token, *submitted);
+    auto submitted = m_owner->submit(m_alive.token(), held.command, delivered);
+    if (submitted) m_inFlight[held.run].emplace(token, *submitted);
+    else if (submitted.error().code == CoreErrorCode::Busy) return false;
     else delivered(std::unexpected(submitted.error()));
+    return true;
+}
+
+void CoreScanStore::retryHeld()
+{
+    while (!m_held.empty()) {
+        auto next = std::move(m_held.front());
+        m_held.pop_front();
+        if (next.barrier) {
+            flushOwner(std::move(next.barrier));
+        } else if (!admitted(next)) {
+            m_held.push_front(std::move(next));
+            m_heldTimer.start();
+            return;
+        }
+    }
+}
+
+void CoreScanStore::dropHeld(std::optional<std::uint64_t> onlyRun)
+{
+    auto held = std::exchange(m_held, {});
+    std::vector<Held> dropped;
+    for (auto &next : held) {
+        if (!onlyRun || (!next.barrier && next.run == *onlyRun)) dropped.push_back(std::move(next));
+        else m_held.push_back(std::move(next));
+    }
+    for (auto &next : dropped) {
+        if (next.barrier) next.barrier();
+        else next.reply(std::unexpected(CoreError{CoreErrorCode::Cancelled, "Scan command canceled"}));
+    }
 }
 
 void CoreScanStore::commitPlacements(std::uint64_t run, const std::shared_ptr<std::optional<Token>> &token,
@@ -795,6 +841,12 @@ void CoreScanStore::settleBindingsAtCut(std::uint64_t run, int remainingRetries,
 
 void CoreScanStore::whenCommitted(std::function<void()> done)
 {
+    if (m_held.empty()) flushOwner(std::move(done));
+    else m_held.push_back({0, {}, {}, done ? std::move(done) : [] {}});
+}
+
+void CoreScanStore::flushOwner(std::function<void()> done)
+{
     if (hasOwner()) {
         m_owner->flush(m_alive.token(), [this, done = std::move(done)](bool) mutable {
             flushCommittedTracks();
@@ -813,7 +865,9 @@ void CoreScanStore::shutdown()
     m_stopped = true;
     m_bindingPending = false;
     m_tracksFlushTimer.stop();
+    m_heldTimer.stop();
     m_bufferedTracks.clear();
+    dropHeld();
     stopped();
 }
 
