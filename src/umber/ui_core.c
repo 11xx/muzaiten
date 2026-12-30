@@ -6557,6 +6557,32 @@ static int ext_match_sel_key(const struct mzt_ext_sel_key *old_k,
     return -1;
 }
 
+/* Numbers rows with the same key or identity from 0 in row order. */
+static bool ext_number_repeats(struct mzt_ext_sel_key *keys, size_t count, bool by_key) {
+    size_t cap = 16U;
+    while (cap / 2U < count) cap *= 2U;
+    size_t *latest = (size_t *)calloc(cap, sizeof(*latest)); /* Row + 1 of the last equal text. */
+    if (latest == NULL) return false;
+    for (size_t i = 0U; i < count; ++i) {
+        const char *text = by_key ? keys[i].key : keys[i].identity;
+        if (text[0] == '\0') continue;
+        uint64_t hash = ui_fnv1a64_bytes(text, strlen(text));
+        size_t slot = (size_t)(hash ^ (hash >> 32)) & (cap - 1U);
+        while (latest[slot] != 0U) {
+            const struct mzt_ext_sel_key *other = &keys[latest[slot] - 1U];
+            if (strcmp(by_key ? other->key : other->identity, text) == 0) {
+                if (by_key) keys[i].key_ordinal = other->key_ordinal + 1;
+                else keys[i].identity_ordinal = other->identity_ordinal + 1;
+                break;
+            }
+            slot = (slot + 1U) & (cap - 1U);
+        }
+        latest[slot] = i + 1U;
+    }
+    free(latest);
+    return true;
+}
+
 void mzt_ext_sync_selection(mzt_ui *ui, const mzt_ipc_state *st) {
     if (ui == NULL || st == NULL || ui->ext_sel == NULL) return;
     if (ui->ext_item_keys_rev == st->ext_items_rev &&
@@ -6576,19 +6602,10 @@ void mzt_ext_sync_selection(mzt_ui *ui, const mzt_ipc_state *st) {
         cat_copy(new_keys[i].key, sizeof(new_keys[i].key), it->key);
         cat_copy(new_keys[i].title, sizeof(new_keys[i].title), it->title);
         cat_copy(new_keys[i].artist, sizeof(new_keys[i].artist), it->artist);
-        int id_ord = 0, key_ord = 0;
-        for (size_t j = 0U; j < i; ++j) {
-            if (new_keys[i].identity[0] != '\0' &&
-                strcmp(new_keys[j].identity, new_keys[i].identity) == 0) {
-                ++id_ord;
-            }
-            if (new_keys[i].key[0] != '\0' &&
-                strcmp(new_keys[j].key, new_keys[i].key) == 0) {
-                ++key_ord;
-            }
-        }
-        new_keys[i].identity_ordinal = id_ord;
-        new_keys[i].key_ordinal = key_ord;
+    }
+    if (!ext_number_repeats(new_keys, new_n, false) || !ext_number_repeats(new_keys, new_n, true)) {
+        free(new_keys);
+        return;
     }
 
     bool same_view = (ui->ext_item_keys != NULL &&
