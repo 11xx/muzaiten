@@ -56,6 +56,7 @@ public:
         NT_CASE(refreshCheckpointsWalToZero)
     NT_END_SUITE()
 
+    void initTestCase();
     void generatedFixtureMatrixWritesSchemaV5Features();
     void groupIdsStayStableWhenLibraryGrows();
     void incrementalRegroupSplitsAndMergesAffectedGroup();
@@ -79,6 +80,9 @@ public:
     void semanticProviderCancelWithPinnedWalReaderFinishesUnderDeadline();
     void decodeBudgetBoundsReservationsWithoutChangingResults();
     void refreshCheckpointsWalToZero();
+
+private:
+    nt::TempDir m_profile;
 };
 
 namespace {
@@ -573,6 +577,18 @@ double ffmpegIntegratedLufs(const std::string &path)
 }
 
 } // namespace
+
+// Every run inherits a private profile, so one that names no settings file, or
+// that refreshes the projection cache, never reaches the profile of the user.
+void IndexerScanTest::initTestCase()
+{
+    NT_VERIFY(m_profile.isValid());
+    for (const char *name : {"MUZAITEN_STORE_GENERATION", "MUZAITEN_DATA_DIR", "MUZAITEN_STATE_DIR",
+                             "MUZAITEN_CACHE_DIR", "MUZAITEN_CONFIG_DIR"}) {
+        ::unsetenv(name);
+    }
+    ::setenv("MUZAITEN_STATE_ROOT", m_profile.filePathString("profile").c_str(), 1);
+}
 
 void IndexerScanTest::generatedFixtureMatrixWritesSchemaV5Features()
 {
