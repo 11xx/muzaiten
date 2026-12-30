@@ -84,6 +84,7 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <poll.h>
 #include <pwd.h>
 #ifdef __linux__
@@ -4271,13 +4272,22 @@ int main(int argc, char **argv) try
             muzaiten::native::Deadline waitDeadline(timeoutMs);
             Json readyInfo = Json::object();
             bool becameReady = false;
+            // Another start can win the profile. The player launched here then
+            // exits, and the one that holds the profile lock is worth waiting for.
+            const auto profileIsHeld = [&] {
+                const int fd = ::open(IpcSocket::lockPath(stateDir).c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                if (fd < 0) return false;
+                const bool held = ::flock(fd, LOCK_SH | LOCK_NB) != 0 && errno == EWOULDBLOCK;
+                ::close(fd);
+                return held;
+            };
             while (!waitDeadline.hasExpired()) {
                 if (probeRuntimeInfo(readyInfo, 200, 1000)
                     && nj::getBool(readyInfo, "startup_complete")) {
                     becameReady = true;
                     break;
                 }
-                if (::kill(static_cast<pid_t>(spawnedPid), 0) != 0 && errno == ESRCH) {
+                if (::kill(static_cast<pid_t>(spawnedPid), 0) != 0 && errno == ESRCH && !profileIsHeld()) {
                     return reportStartError("muzaiten-runtime exited before becoming ready");
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(25));
@@ -4289,13 +4299,14 @@ int main(int argc, char **argv) try
             if (!expectedGen.empty() && !runningGen.empty() && runningGen != expectedGen) {
                 return reportStartError("The running instance has a different store generation");
             }
-            readyInfo["started"] = true;
-            readyInfo["already_running"] = false;
+            const bool started = nj::getInt64(readyInfo, "pid", spawnedPid) == spawnedPid;
+            readyInfo["started"] = started;
+            readyInfo["already_running"] = !started;
             readyInfo["waited"] = true;
             if (json) {
                 std::printf("%s\n", muzaiten::native::dumpJsonSafe(readyInfo).c_str());
             } else {
-                std::printf("runtime started (pid %lld, mode %s)\n",
+                std::printf("runtime %s (pid %lld, mode %s)\n", started ? "started" : "already running",
                             static_cast<long long>(nj::getInt64(readyInfo, "pid", spawnedPid)),
                             nj::getBool(readyInfo, "headless") ? "headless" : "desktop");
                 std::printf("runtime_socket: %s\n",
