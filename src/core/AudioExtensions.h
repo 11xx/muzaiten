@@ -37,6 +37,34 @@ inline constexpr std::array<std::string_view, 23> kSupportedAudioExtensions = {
 };
 static_assert(std::ranges::is_sorted(kSupportedAudioExtensions));
 
+// The shared-mime-info names of the types above, for programs that ask which
+// files the player opens. The desktop entry lists the same names.
+inline constexpr std::array kSupportedAudioMimeTypes = {
+    "application/ogg",
+    "audio/aac",
+    "audio/flac",
+    "audio/mp2",
+    "audio/mp4",
+    "audio/mpeg",
+    "audio/ogg",
+    "audio/vnd.wave",
+    "audio/x-aifc",
+    "audio/x-aiff",
+    "audio/x-ape",
+    "audio/x-dff",
+    "audio/x-dsf",
+    "audio/x-flac+ogg",
+    "audio/x-m4b",
+    "audio/x-matroska",
+    "audio/x-ms-wma",
+    "audio/x-musepack",
+    "audio/x-opus+ogg",
+    "audio/x-tta",
+    "audio/x-vorbis+ogg",
+    "audio/x-wav",
+    "audio/x-wavpack",
+};
+
 inline bool isSupportedAudioFilename(std::string_view name)
 {
     const auto dot = name.rfind('.');

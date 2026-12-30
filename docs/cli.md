@@ -42,6 +42,26 @@ source revision, `--refresh` to rebuild or `--clear-cache` to delete it.
 Semantic search needs the full [sound model](semantic-analysis.md).
 It returns up to 20 matches by default. `--no-cache` skips the query cache.
 
+## Open music
+
+```sh
+muzaiten open "$HOME/Music/song.flac"
+muzaiten open "$HOME/Music/The Paper Boats" evening.m3u8
+```
+
+`open` plays songs, folders and M3U playlists. It adds them to the end of
+the queue, and the rest of the queue stays. A single song that is already
+queued plays where it stands. Folders open in name order with everything
+below them. One command takes up to 5000 songs.
+
+If the player is closed, `open` starts it: with its window on a desktop,
+or without one elsewhere. Songs outside your library play without joining
+it. Use `muzaiten import` for `.mzt`, `.mhm` and `.mlb` files.
+
+File managers can use muzaiten the same way, through **Open With**. Other
+programs can call `OpenUri` on the player's MPRIS interface with the
+`file://` address of a song.
+
 ## Control a running player
 
 ```sh

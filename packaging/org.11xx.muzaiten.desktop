@@ -3,10 +3,24 @@ Type=Application
 Name=muzaiten
 GenericName=Music Player
 Comment=Native music player for local libraries, with ratings and scrobbling
-Exec=muzaiten gui
+Exec=muzaiten open %F
 Icon=org.11xx.muzaiten
 Terminal=false
 Categories=AudioVideo;Audio;Player;
 Keywords=music;player;audio;library;scrobble;mpd;listenbrainz;lastfm;
 StartupNotify=true
 StartupWMClass=org.11xx.muzaiten
+MimeType=application/ogg;application/vnd.apple.mpegurl;audio/aac;audio/flac;audio/mp2;audio/mp4;audio/mpeg;audio/ogg;audio/vnd.wave;audio/x-aifc;audio/x-aiff;audio/x-ape;audio/x-dff;audio/x-dsf;audio/x-flac+ogg;audio/x-m4b;audio/x-matroska;audio/x-mpegurl;audio/x-ms-wma;audio/x-musepack;audio/x-opus+ogg;audio/x-tta;audio/x-vorbis+ogg;audio/x-wav;audio/x-wavpack;
+Actions=play-pause;next;previous;
+
+[Desktop Action play-pause]
+Name=Play or Pause
+Exec=muzaiten play-pause
+
+[Desktop Action next]
+Name=Next
+Exec=muzaiten next
+
+[Desktop Action previous]
+Name=Previous
+Exec=muzaiten prev

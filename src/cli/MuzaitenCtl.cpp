@@ -40,6 +40,7 @@
 #include "features/QualityRank.h"
 #include "ipc/IpcSocket.h"
 #include "cli/DesktopControlCli.h"
+#include "cli/OpenCli.h"
 #include "reco/GenreCuration.h"
 #include "reco/RadioProfile.h"
 #include "reco/RadioProfileExchange.h"
@@ -300,9 +301,14 @@ std::string formatLocalIsoDateTime(std::int64_t epochSecs)
     return std::string(buf);
 }
 
-bool startDetachedNullIo(const std::string &executable, std::int64_t &outPid)
+} // namespace
+
+bool startDetachedNullIo(const std::string &executable, const std::vector<std::string> &arguments, std::int64_t &outPid)
 {
     outPid = 0;
+    std::vector<char *> argv{const_cast<char *>(executable.c_str())};
+    for (const auto &argument : arguments) argv.push_back(const_cast<char *>(argument.c_str()));
+    argv.push_back(nullptr);
     int pidPipe[2] = {-1, -1};
     int errPipe[2] = {-1, -1};
     if (::pipe2(pidPipe, O_CLOEXEC) != 0) return false;
@@ -338,8 +344,7 @@ bool startDetachedNullIo(const std::string &executable, std::int64_t &outPid)
         }
         if (grand == 0) {
             ::close(pidPipe[1]);
-            char *const argv[] = {const_cast<char *>(executable.c_str()), nullptr};
-            ::execv(executable.c_str(), argv);
+            ::execv(executable.c_str(), argv.data());
             const int err = errno;
             (void)::write(errPipe[1], &err, sizeof(err));
             ::_exit(127);
@@ -364,6 +369,8 @@ bool startDetachedNullIo(const std::string &executable, std::int64_t &outPid)
     return true;
 }
 
+namespace {
+
 constexpr int connectTimeoutMs = 2000;
 constexpr int replyTimeoutMs = 5000;
 constexpr int radioStartServerTimeoutMs = 30000;
@@ -380,6 +387,8 @@ void printUsage()
         "\n"
         "Commands:\n"
         "  gui [--ui umber]        open the Umber desktop\n"
+        "  open [path...]          play songs, folders and M3U playlists, starting the player\n"
+        "                          if needed; without a path, open the desktop\n"
         "  features                maintain and inspect audio features\n"
         "  status                  show the current track and player state\n"
         "  play | pause | stop     transport control\n"
@@ -3859,9 +3868,11 @@ std::optional<int> dispatchFront(int argc, char **argv, std::vector<char *> &cli
             command = i;
         }
     }
-    const std::string_view selected = command < 0 ? std::string_view{} : std::string_view(argv[command]);
+    std::string_view selected = command < 0 ? std::string_view{} : std::string_view(argv[command]);
     const bool hasDisplay = (std::getenv("WAYLAND_DISPLAY") && *std::getenv("WAYLAND_DISPLAY"))
         || (std::getenv("DISPLAY") && *std::getenv("DISPLAY"));
+    // The desktop entry runs "open" with the chosen files, or with none from a menu.
+    if (selected == "open" && hasDisplay && argv[command] == clientArguments.back()) selected = "gui";
     const bool graphical = selected == "gui" || (selected.empty() && !sawJson && hasDisplay);
     if (graphical) {
         bool help = false;
@@ -4000,6 +4011,7 @@ int main(int argc, char **argv) try
         || command == "quit" || command == "playback-timing"
         || command == "navigate" || command == "ui-state")
         return runDesktopControlCli(command, arguments, json);
+    if (command == "open") return runOpen(std::move(arguments), json);
     if (command == "import") return runPortableImport(arguments, json);
     if (command == "export") return runPortableExport(arguments, json);
     if (command == "matches") return runPortableMatches(arguments, json, false);
@@ -4246,7 +4258,7 @@ int main(int argc, char **argv) try
             }
 
             std::int64_t spawnedPid = 0;
-            if (!startDetachedNullIo(resolvedRuntime, spawnedPid) || spawnedPid <= 0) {
+            if (!startDetachedNullIo(resolvedRuntime, {}, spawnedPid) || spawnedPid <= 0) {
                 return reportStartError("Could not launch muzaiten-runtime");
             }
 

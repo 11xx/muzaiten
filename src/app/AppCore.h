@@ -562,6 +562,8 @@ private:
                                              int replaceStartIndex = 0, const std::string &actorId = {});
     std::vector<Track> portableTracks(const std::string &kind, const std::string &id) const;
     Track ipcPathTrack(const RadioSources &sources, const std::string &path) const;
+    // Plays a song that another program opened, adding it to the queue if needed.
+    void openLocalFile(const std::string &path);
     std::string queuePrecondition(const muzaiten::native::Json &args) const;
     struct ExtensionAdmission {
         Track track;
