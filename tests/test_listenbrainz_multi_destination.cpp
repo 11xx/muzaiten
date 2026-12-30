@@ -78,7 +78,8 @@ public:
                 socket->write("HTTP/1.1 " + std::to_string(m_status) + " X\r\n"
                               "Content-Type: application/json\r\n"
                               "Content-Length: " + std::to_string(body.size()) + "\r\n"
-                              "Connection: close\r\n\r\n" + body);
+                              + (m_status == 429 ? std::string("X-RateLimit-Reset-In: 1\r\n") : std::string())
+                              + "Connection: close\r\n\r\n" + body);
                 socket->flush();
                 socket->disconnectFromHost();
                 m_buffers.erase(key);
@@ -218,6 +219,7 @@ public:
         NT_CASE(validationReportsPerDestination)
         NT_CASE(anUnansweredTestIsNotARejection)
         NT_DATA_CASE(transientFailuresDoNotDisableADestination)
+        NT_CASE(aRateLimitHoldsBackNewListensUntilItIsOver)
         NT_CASE(enablingMidTrackAnnouncesWhatIsPlaying)
         NT_CASE(adoptingTheSameTrackTwiceAnnouncesItOnce)
         NT_CASE(inFlightListenBrainzDeduplicatesAcrossDisconnectAndOfflineToggle)
@@ -249,6 +251,7 @@ public:
     void anUnansweredTestIsNotARejection();
     void transientFailuresDoNotDisableADestination_data();
     void transientFailuresDoNotDisableADestination();
+    void aRateLimitHoldsBackNewListensUntilItIsOver();
     void enablingMidTrackAnnouncesWhatIsPlaying();
     void adoptingTheSameTrackTwiceAnnouncesItOnce();
     void inFlightListenBrainzDeduplicatesAcrossDisconnectAndOfflineToggle();
@@ -396,6 +399,40 @@ void ListenBrainzMultiDestinationTest::transientFailuresDoNotDisableADestination
     NT_COMPARE(disabled.count(), 0u);
     ListenHistoryStore store(historyPath);
     NT_COMPARE(store.pendingCount(downId), 1);
+}
+
+void ListenBrainzMultiDestinationTest::aRateLimitHoldsBackNewListensUntilItIsOver()
+{
+    nt::TempDir dir;
+    const std::string historyPath = dir.filePathString("history.sqlite");
+    FakeServer server(429);
+    NT_VERIFY(server.listen());
+
+    ScrobbleDestinationSet destinations;
+    const std::string id = destinations.addCustom("Limited", server.apiRoot(), true);
+    ListenHistoryStore store(historyPath);
+    NT_VERIFY(store.recordListen(makeTrack("One"), 1000, {id}) > 0);
+
+    ListenBrainzHub hub;
+    nt::SignalSpy disabled(hub.disabledAfterFailures);
+    hub.configure(
+        destinations, [](const std::string &) { return std::string("token"); }, true, StoreFixtureFile::at(historyPath));
+    NT_TRY_COMPARE_WITH_TIMEOUT(server.submitCount(), 1, 10000);
+    NT_WAIT(200);
+    server.setStatus(200);
+
+    // The next finished song and its "playing now" update wait as well.
+    NT_VERIFY(store.recordListen(makeTrack("Two"), 2000, {id}) > 0);
+    hub.trackStarted(makeTrack("Three"));
+    hub.uploadBacklog(id);
+    NT_WAIT(300);
+    NT_COMPARE(server.submitCount(), 1);
+    NT_COMPARE(store.pendingCount(id), 2);
+
+    // Both listens go out without another trigger once the time is over.
+    NT_TRY_COMPARE_WITH_TIMEOUT(store.pendingCount(id), 0, 10000);
+    NT_COMPARE(server.submitCount(), 2);
+    NT_COMPARE(disabled.count(), 0u);
 }
 
 void ListenBrainzMultiDestinationTest::validationReportsPerDestination()

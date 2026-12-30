@@ -4,6 +4,7 @@
 
 #include "core/Track.h"
 #include "native/BackgroundHttpClient.h"
+#include "native/Deadline.h"
 #include "native/EventLoop.h"
 #include "native/JsonFwd.h"
 #include "native/Signal.h"
@@ -161,6 +162,8 @@ private:
     // is an outcome of its own rather than a verdict on the token.
     static ScrobbleTestResult testResult(int status, const std::string &errorString,
                                          const muzaiten::native::Json &body);
+    // Sends nothing more until the time the server asked for is over.
+    void waitForRateLimit(std::optional<std::int64_t> resetInSecs);
     void disableScrobbling(const std::string &message);
 
     muzaiten::native::EventLoop *m_loop = nullptr;
@@ -188,4 +191,5 @@ private:
     Track m_pendingTrackStartPlayingNow;
     bool m_hasPendingTrackStartPlayingNow = false;
     int m_consecutiveFailures = 0;
+    muzaiten::native::Deadline m_rateLimit{0};
 };

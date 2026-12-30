@@ -16,6 +16,7 @@
 namespace {
 constexpr int maxListensPerImport = 99;
 constexpr int maxConsecutiveSubmissionFailures = 3;
+constexpr int retryIntervalMs = 60 * 1000;
 // Minimum seconds between "playing_now" resubmissions on play/resume, to
 // prevent play-pause spam from flooding ListenBrainz with update requests.
 constexpr std::int64_t kPlayingNowResubmitMinSecs = 30;
@@ -81,10 +82,16 @@ ListenBrainzScrobbler::ListenBrainzScrobbler(muzaiten::native::EventLoop *loop)
     , m_pendingAckRetryTimer(*m_loop)
     , m_trackStartPlayingNowTimer(*m_loop)
 {
-    m_retryTimer.setInterval(60000);
+    m_retryTimer.setInterval(retryIntervalMs);
     m_pendingAckRetryTimer.setInterval(50);
     m_trackStartPlayingNowTimer.setSingleShot(true);
-    m_retryTimer.onTimeout([this]() { uploadBacklog(); });
+    m_retryTimer.onTimeout([this]() {
+        // A rate limit stretches the interval once, not for later retries.
+        if (m_retryTimer.interval() != retryIntervalMs) {
+            m_retryTimer.start(retryIntervalMs);
+        }
+        uploadBacklog();
+    });
     m_pendingAckRetryTimer.onTimeout([this]() { retryPendingAckPersistence(); });
     m_trackStartPlayingNowTimer.onTimeout([this]() { submitPendingTrackStartPlayingNow(); });
 }
@@ -387,6 +394,9 @@ void ListenBrainzScrobbler::applyConfiguration(ScrobblePermit permit, const std:
         (void)clearDurablePendingAck();
     }
 
+    if (currentRoute() != newRoute) {
+        m_rateLimit = muzaiten::native::Deadline(0);
+    }
     m_destinationId = destinationId;
     m_displayName = displayName;
     m_apiRoot = apiRoot;
@@ -418,7 +428,8 @@ void ListenBrainzScrobbler::applyConfiguration(ScrobblePermit permit, const std:
         return;
     }
 
-    m_retryTimer.start();
+    m_retryTimer.start(m_rateLimit.hasExpired()
+        ? retryIntervalMs : static_cast<int>(m_rateLimit.remainingTimeMs()) + 10);
     if (m_inFlightListen && m_inFlightListen->completed.has_value()) {
         settleCompletedListen();
         return;
@@ -512,7 +523,7 @@ void ListenBrainzScrobbler::uploadBacklog()
     if (!m_history.ensureOpen() || !canUpload()) {
         return;
     }
-    if (!settlePersistedAck()) {
+    if (!settlePersistedAck() || !m_rateLimit.hasExpired()) {
         return;
     }
 
@@ -662,7 +673,7 @@ ScrobbleTestResult ListenBrainzScrobbler::testResult(int status, const std::stri
 
 void ListenBrainzScrobbler::submitPlayingNow(const Track &track)
 {
-    if (!canUpload() || !hasMinimumMetadata(track)) {
+    if (!canUpload() || !m_rateLimit.hasExpired() || !hasMinimumMetadata(track)) {
         return;
     }
 
@@ -891,8 +902,7 @@ void ListenBrainzScrobbler::settleCompletedListen()
             return;
         }
         if (status == 429) {
-            m_retryTimer.start(hasRateLimitResetIn
-                ? static_cast<int>((std::min<std::int64_t>(rateLimitResetInSecs, 86400) + 1) * 1000) : 60000);
+            waitForRateLimit(hasRateLimitResetIn ? std::optional(rateLimitResetInSecs) : std::nullopt);
             return;
         }
         submissionFailed(m_destinationId, message);
@@ -908,9 +918,6 @@ void ListenBrainzScrobbler::settleCompletedListen()
     }
 
     m_consecutiveFailures = 0;
-    if (m_enabled && m_retryTimer.interval() != 60000) {
-        m_retryTimer.start(60000);
-    }
     if (!outcome.submittedIds.empty() || outcome.settledCount > 0) {
         if (!outcome.submittedIds.empty()) {
             int settledNow = 0;
@@ -1004,8 +1011,7 @@ void ListenBrainzScrobbler::handleSubmissionFinished(const muzaiten::native::Htt
             if (const auto resetHeader = response.header("X-RateLimit-Reset-In")) {
                 parsedResetIn = parsePositiveInt64(*resetHeader, resetInSecs);
             }
-            m_retryTimer.start(parsedResetIn
-                ? static_cast<int>((std::min<std::int64_t>(resetInSecs, 86400) + 1) * 1000) : 60000);
+            waitForRateLimit(parsedResetIn ? std::optional(resetInSecs) : std::nullopt);
             return;
         }
         submissionFailed(m_destinationId, message);
@@ -1030,9 +1036,6 @@ void ListenBrainzScrobbler::handleSubmissionFinished(const muzaiten::native::Htt
     }
 
     m_consecutiveFailures = 0;
-    if (m_enabled && m_retryTimer.interval() != 60000) {
-        m_retryTimer.start(60000);
-    }
     if (kind == SubmissionKind::Listen && !submittedIds.empty() && m_history.isOpen()) {
         int settledCount = 0;
         if (m_history.settleDelivered(m_destinationId, submittedIds, &settledCount) == DeliverySettlement::Failed) {
@@ -1045,6 +1048,16 @@ void ListenBrainzScrobbler::handleSubmissionFinished(const muzaiten::native::Htt
         // Keep draining until the backlog is empty.
         uploadBacklog();
     }
+}
+
+void ListenBrainzScrobbler::waitForRateLimit(std::optional<std::int64_t> resetInSecs)
+{
+    constexpr std::int64_t maxWaitSecs = 86400;
+    const int waitMs = resetInSecs
+        ? static_cast<int>((std::min(*resetInSecs, maxWaitSecs) + 1) * 1000) : retryIntervalMs;
+    m_rateLimit = muzaiten::native::Deadline(waitMs);
+    // The timer must not fire just before the deadline.
+    m_retryTimer.start(waitMs + 10);
 }
 
 void ListenBrainzScrobbler::disableScrobbling(const std::string &message)
