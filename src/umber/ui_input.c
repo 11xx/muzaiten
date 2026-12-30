@@ -499,6 +499,13 @@ static void add_pl_item_enrich_from_state(mzt_playlist_add_item *out, const mzt_
     }
 }
 
+/* An edit without a player would only change this window until the next reply. */
+static bool playlist_player_ready(mzt_ui *ui, const mzt_ipc_state *st) {
+    if (st != NULL && (st->conn == MZT_CONN_CONNECTED || st->conn == MZT_CONN_DEMO)) return true;
+    mzt_ui_set_notice(ui, "Not connected to the player. Try again once it is back.");
+    return false;
+}
+
 static bool confirm_add_to_playlist(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
     if (ui == NULL || ui->active_modal != MZT_MODAL_ADD_TO_PLAYLIST) {
         return false;
@@ -509,6 +516,7 @@ static bool confirm_add_to_playlist(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
     if (idx < 0) {
         return false;
     }
+    if (!playlist_player_ready(ui, st)) return true;
     if (ui->album_add.count > 0U) {
         if (use_ipc_pl && st != NULL && (size_t)idx < st->playlist_count) {
             submit_playlist_albums(ui, ipc, &st->playlists[idx], NULL);
@@ -592,6 +600,8 @@ static bool commit_text_prompt_modal(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) 
         mzt_ui_set_notice(ui, ui->prompt_action == MZT_PROMPT_EXTENSION_ACTION ? "Enter text for the extension" : "Name cannot be empty");
         return true;
     }
+    const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+    if (!playlist_player_ready(ui, st)) return true;
     char *trimmed = (char *)malloc(len + 1U);
     if (trimmed == NULL) return false;
     memcpy(trimmed, s, len);
@@ -601,7 +611,6 @@ static bool commit_text_prompt_modal(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) 
     int64_t pl_id = ui->prompt_target_pl_id;
     char pl_core[128];
     cat_copy(pl_core, sizeof(pl_core), ui->prompt_target_pl_core_id);
-    const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
     const bool connected = st != NULL && st->conn == MZT_CONN_CONNECTED;
 
     switch (act) {
