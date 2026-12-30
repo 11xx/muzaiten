@@ -549,6 +549,12 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_stored_ratings
+    SOURCES test_stored_ratings.cpp
+    LIBS testlib::catalogue_search testlib::runtime testlib::domain
+)
+
+muzaiten_add_native_test(
     TARGET test_metadata_blob
     SOURCES test_metadata_blob.cpp
     LIBS testlib::core

@@ -45,4 +45,11 @@ CacheSignature readSelectedSignature(const Database &profile, const muzaiten::do
     const muzaiten::domain::CoreStore &core);
 CacheSignature liveSignature(Database &profile, const muzaiten::domain::CorePath *path);
 
+// Every rating the Core store holds for the installed listener, by recording.
+// A cleared rating is present with no stars. Rating edits do not move the
+// catalogue revision, so an index whose signature still matches is brought in
+// line with these after it is opened.
+StoredRatings readStoredRatings(const muzaiten::domain::CoreStore &core,
+    const std::function<bool()> &cancelled = {});
+
 } // namespace Search

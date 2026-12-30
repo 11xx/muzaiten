@@ -475,6 +475,7 @@ void SearchWorker::buildSelected(bool forceRefresh)
     if (cancelled()) return;
 
     CacheSignature current;
+    StoredRatings storedRatings;
     try {
         using namespace muzaiten::domain;
         if (!m_db->beginTransaction()) {
@@ -503,6 +504,8 @@ void SearchWorker::buildSelected(bool forceRefresh)
             throw AsyncStoreRejection(Async::classifyStorageMessage(
                 "Selected search content revision is unavailable", "search_index"));
         }
+        // A forced build reads the ratings itself.
+        if (!forceRefresh) storedRatings = readStoredRatings(*m_coreReader, cancelled);
     } catch (const AsyncStoreRejection &error) {
         if (!cancelled() && error.error().kind != Async::ErrorKind::Cancelled) {
             m_lastBuildFailed = true;
@@ -527,6 +530,7 @@ void SearchWorker::buildSelected(bool forceRefresh)
 
     if (!forceRefresh && current == m_installedSignature && !m_selectedBuildThread.joinable() && !m_selectedBuildPending) {
         m_lastBuildFailed = false;
+        applyStoredRatings(storedRatings, true);
         cacheDecision("hit", current.catalogueRevision);
         indexLoaded(m_index.size());
         return;
@@ -561,6 +565,7 @@ void SearchWorker::buildSelected(bool forceRefresh)
             m_installedSignature = current;
             m_cacheDirty = false;
             m_lastBuildFailed = false;
+            applyStoredRatings(storedRatings, true);
             cacheDecision("hit", current.catalogueRevision);
             if (hadIndex) indexRefreshed(m_index.size());
             else indexLoaded(m_index.size());
@@ -579,6 +584,7 @@ void SearchWorker::buildSelected(bool forceRefresh)
             m_installedSignature = staleSig;
             m_cacheDirty = false;
             m_lastBuildFailed = false;
+            applyStoredRatings(storedRatings, false);
             indexLoaded(m_index.size());
             indexRefreshing();
             m_selectedBuildPendingForce = m_selectedBuildPendingForce || forceRefresh;
@@ -623,6 +629,7 @@ void SearchWorker::buildSelected(bool forceRefresh)
         m_installedSignature = current;
         m_cacheDirty = false;
         m_lastBuildFailed = false;
+        applyStoredRatings(storedRatings, true);
         if (hadIndex) indexRefreshed(m_index.size());
         else indexLoaded(m_index.size());
         return;
@@ -637,6 +644,7 @@ void SearchWorker::buildSelected(bool forceRefresh)
         m_installedSignature = cached.signature;
         m_cacheDirty = false;
         m_lastBuildFailed = false;
+        applyStoredRatings(storedRatings, false);
         indexLoaded(m_index.size());
         indexRefreshing();
     }
@@ -909,13 +917,29 @@ void SearchWorker::updateTrackRating(const std::string &path, int rating0To100, 
         m_cacheDirty = true;
         ratingsUpdated();
     }
-    if (persistCache && m_cacheDirty && m_installedSignature.valid() && !m_cursor && !m_selectedBuildThread.joinable()) {
-        m_cacheDirty = false;
-        m_cacheWriteSignature = m_installedSignature;
-        cancelCacheWrite();
-        m_cacheWritePending = true;
-        startCacheWrite();
+    if (persistCache) persistRatings();
+}
+
+void SearchWorker::applyStoredRatings(const StoredRatings &ratings, bool persist)
+{
+    if (m_index.isMapped()) {
+        muzaiten::projections::CatalogueRegistry::deltaFor(muzaiten::projections::catalogueProjectionPath(*m_core))
+            ->applyStoredRatings(*m_index.mappedSnapshot(), ratings);
     }
+    if (!m_index.applyStoredRatings(ratings)) return;
+    m_cacheDirty = true;
+    ratingsUpdated();
+    if (persist) persistRatings();
+}
+
+void SearchWorker::persistRatings()
+{
+    if (!m_cacheDirty || !m_installedSignature.valid() || m_cursor || m_selectedBuildThread.joinable()) return;
+    m_cacheDirty = false;
+    m_cacheWriteSignature = m_installedSignature;
+    cancelCacheWrite();
+    m_cacheWritePending = true;
+    startCacheWrite();
 }
 
 void SearchWorker::submitQuery(std::uint64_t queryId, const std::string &queryString, bool fuzzyMode)
