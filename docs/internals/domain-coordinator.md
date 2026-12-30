@@ -335,6 +335,9 @@ includes both fact frontiers and the admitted, settled, applied and
 quarantined operation positions. Check `PairedCut::complete()` before treating the cut as
 complete. Quarantined cuts remain available for diagnostics.
 
+Import files are parsed on a separate lane. Parsing on the reader lane would
+keep both writer queues reserved until the whole file had been read.
+
 An optional scan callback borrows `PairedRead` on the reader lane. Use
 its stores, `operation(sequence)` and `affectedListens(sequence, after, limit)`
 during that callback only. The operation exposes original Core
