@@ -17,6 +17,7 @@
 #include "reco/RadioMix.h"
 #include "reco/RadioSession.h"
 #include "reco/ReasonText.h"
+#include "reco/SelectedRadioLibrary.h"
 #include "reco/TrackScorer.h"
 #include "reco/WeightLearner.h"
 #include "reco/WeightLearnerData.h"
@@ -333,6 +334,7 @@ public:
         NT_CASE(artistConstraintStateMetadataRoundTrips)
         NT_CASE(radioCandidatesJoinsGenresAndFallback)
         NT_CASE(unplayableTracksAreNeverRadioCandidates)
+        NT_CASE(candidateYearNeedsFourDigits)
         NT_CASE(neighborCandidateRowsAugmentTagPoorPoolAndRespectFlags)
         NT_CASE(featureStoreV3ScalarsFeedTempoEnergyScoring)
         NT_CASE(genreAliasesExpandCandidatesAndMergeCounts)
@@ -488,6 +490,7 @@ public:
     // Database + ListenHistoryStore round-trips
     void radioCandidatesJoinsGenresAndFallback();
     void unplayableTracksAreNeverRadioCandidates();
+    void candidateYearNeedsFourDigits();
     void neighborCandidateRowsAugmentTagPoorPoolAndRespectFlags();
     void featureStoreV3ScalarsFeedTempoEnergyScoring();
     void genreAliasesExpandCandidatesAndMergeCounts();
@@ -4180,6 +4183,21 @@ void RadioTest::unplayableTracksAreNeverRadioCandidates()
     }
     std::sort(shuffledPaths.begin(), shuffledPaths.end());
     NT_COMPARE(shuffledPaths, kept);
+}
+
+void RadioTest::candidateYearNeedsFourDigits()
+{
+    const auto yearOf = [](std::string_view date) {
+        SelectedRadioLibrary::File file;
+        file.track.path = "/song.flac";
+        file.track.date = std::string(date);
+        return SelectedRadioLibrary::candidateRow(file).year;
+    };
+    NT_COMPARE(yearOf("1999"), 1999);
+    NT_COMPARE(yearOf("1999-05-12"), 1999);
+    NT_COMPARE(yearOf("12/05/1999"), 0);
+    NT_COMPARE(yearOf("5 May 1999"), 0);
+    NT_COMPARE(yearOf("-999"), 0);
 }
 
 void RadioTest::neighborCandidateRowsAugmentTagPoorPoolAndRespectFlags()
