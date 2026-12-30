@@ -23,6 +23,8 @@ By default those edits wait for you to choose **Review Diff...**.
   them or **Revert selected changes** to undo them in the queue.
 - With nothing ticked, **Update Playlist from Queue** applies the changes
   together. **Reset Queue to Playlist** restores the saved order.
+- **Fork as New Playlist...** saves the queue as a new playlist and leaves
+  the linked one alone.
 - Temporary additions and recommendations stay out of the comparison by
   default. Turn on **Live Mirror** only if you want eligible queue edits
   to change the local playlist as you go.
