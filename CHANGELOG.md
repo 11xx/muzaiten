@@ -1140,6 +1140,7 @@
 
 ### Fixed
 
+- Building from source works with the headers of glibc 2.44.
 - Radio's hover card says **Radio pick** once, and Search counts one match as
   "1 match".
 - The preferred folder in search ranking works for a folder whose name has more
