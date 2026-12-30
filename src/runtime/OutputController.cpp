@@ -452,9 +452,16 @@ void OutputController::applyOutputProfile(const PlaybackProfile &profile, const 
         }
         const bool resume = active && transport == m_transportGeneration && requests == m_backend->transportRequests()
             && index == m_player->queueIndex() && path == m_player->currentTrack().path;
+        const std::uint64_t beforeProfile = m_backend->transportRequests();
         m_backend->setProfile(target);
-        if (resume)
+        // Settings such as read-ahead leave the open stream alone. Restarting it
+        // would interrupt the song for a change that cannot be heard.
+        const bool interrupted = beforeProfile != m_backend->transportRequests()
+            || m_backend->sourceStartPending() || !m_backend->hasSource();
+        if (resume && interrupted)
             resumePlaybackAt(index, position, playing, 600);
+        else if (resume)
+            m_profileResumePending = false;
         notice(m_profileSaveError.empty() ? std::string("Playback output updated")
                                           : ("Output changed for this session; could not save it: " + m_profileSaveError),
                m_profileSaveError.empty() ? 3000 : 8000);

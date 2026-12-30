@@ -71,6 +71,13 @@ muzaiten_add_native_test(
     ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
 
+muzaiten_add_native_test(
+    TARGET test_output_settings
+    SOURCES test_output_settings.cpp
+    LIBS muzaiten_p4_harness PkgConfig::GSTREAMER
+    ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
 # I17 honest scale witness: FULLSCAN_STEP==0, O(1) summary probe, lazy QueueSession startup, PSS/USS/unlinked bytes
 muzaiten_add_native_test(
     TARGET test_p4_scale_witness
