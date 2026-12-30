@@ -118,11 +118,11 @@ private:
 
     static bool readHeader(muzaiten::native::BinaryReader &r)
     {
-        std::uint32_t magic = 0, version = 0, fold = 0, schema = 0;
-        std::uint64_t revision = 0, catalogueRevision = 0;
+        std::uint32_t magic = 0, version = 0, schema = 0;
+        std::uint64_t fold = 0, revision = 0, catalogueRevision = 0;
         return r.readBe32(magic)
             && r.readBe32(version)
-            && r.readBe32(fold)
+            && r.readBe64(fold)
             && r.readBe32(schema)
             && skipQDataStreamString(r) // id
             && skipQDataStreamString(r) // dbPath
@@ -327,7 +327,7 @@ public:
         muzaiten::native::BinaryWriter out;
         out.writeBe32(0x4D5A5349U);
         out.writeBe32(sig.formatVersion);
-        out.writeBe32(sig.foldVersion);
+        out.writeBe64(sig.foldVersion);
         out.writeBe32(static_cast<std::uint32_t>(sig.schemaVersion));
         writeQDataStreamString(out, sig.databaseId);
         writeQDataStreamString(out, sig.databasePath);

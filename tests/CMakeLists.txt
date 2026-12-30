@@ -920,8 +920,7 @@ muzaiten_add_native_test(
     SOURCES test_fold.cpp
     LIBS testlib::search
     COMPILE_DEFINITIONS
-        FOLD_CASES_PATH="${CMAKE_SOURCE_DIR}/src/search/fold/fold_cases.tsv"
-        FOLD_HAN_DATA_PATH="${CMAKE_SOURCE_DIR}/src/search/fold"
+        FOLD_CASES_PATH="${CMAKE_CURRENT_SOURCE_DIR}/fold_cases.tsv"
 )
 
 muzaiten_add_native_test(

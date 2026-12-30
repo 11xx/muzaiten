@@ -17,7 +17,7 @@ namespace Search {
 
 struct CacheSignature {
     std::uint32_t formatVersion = 0;   // on-disk record layout (IndexCache::kFormatVersion)
-    std::uint32_t foldVersion = 0;     // fold pipeline and tables (Fold::cacheSignature())
+    std::uint64_t foldVersion = 0;     // libfold and the layer over it (Fold::cacheSignature())
     std::int32_t  schemaVersion = 0;   // library DB schema (Schema::currentVersion)
     std::string databaseId;
     std::string databasePath;
@@ -40,7 +40,7 @@ struct CacheSignature {
 
 namespace IndexCache {
 
-inline constexpr std::uint32_t kFormatVersion = 7;
+inline constexpr std::uint32_t kFormatVersion = 8;
 
 std::string defaultPath();
 

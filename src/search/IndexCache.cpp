@@ -327,7 +327,7 @@ bool readStringListBe(muzaiten::native::BinaryReader &r, std::vector<std::string
 void writeSignature(muzaiten::native::BinaryWriter &w, const CacheSignature &sig)
 {
     w.writeBe32(sig.formatVersion);
-    w.writeBe32(sig.foldVersion);
+    w.writeBe64(sig.foldVersion);
     w.writeBe32(static_cast<uint32_t>(sig.schemaVersion));
     writeStringBe(w, sig.databaseId);
     writeStringBe(w, sig.databasePath);
@@ -342,7 +342,7 @@ void writeSignature(muzaiten::native::BinaryWriter &w, const CacheSignature &sig
 bool readSignature(FdReader &r, CacheSignature &sig)
 {
     if (!r.readU32(sig.formatVersion) || sig.formatVersion != kFormatVersion) return false;
-    if (!r.readU32(sig.foldVersion) || !r.readI32(sig.schemaVersion)) return false;
+    if (!r.readU64(sig.foldVersion) || !r.readI32(sig.schemaVersion)) return false;
     if (!r.readBoundedString(sig.databaseId) || !r.readBoundedString(sig.databasePath)) return false;
     if (!r.readI64(sig.contentRevision)) return false;
     if (!r.readBoundedString(sig.contentToken)

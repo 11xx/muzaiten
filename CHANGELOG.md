@@ -4,6 +4,11 @@
 
 ### Added
 
+- Search finds Japanese names written in kanji by how they are read, without a
+  sort name in the tags: `sakamoto` finds 坂本龍一, and `yonezu` finds 米津玄師.
+  Arabic and Cyrillic names are found under more of their usual Latin
+  spellings, such as `umm kulthum`. The search index is rebuilt once after the
+  update.
 - `muzaiten quit --force` can stop a hidden or unresponsive window, the
   player and its helpers, even when the player is running on its own.
 - **Help > Quit** stops the window and player from the full or compact menu.
@@ -115,6 +120,10 @@
 
 ### Changed
 
+- Search readings come from the bundled libfold 0.3.0. Some wrong readings are
+  gone: 天空 is no longer read `sora`, and Thai words are divided correctly
+  more often. A few spellings that used to match do not any more, such as
+  `abou bakr` for أبو بكر; `abu bakr` still does.
 - Umber warms playlist lists, saved queues, and the remembered playlist on
   connect, adds a 24 MB byte-capped playlist tracks LRU cache (rendering current
   hits immediately, rendering stale hits while blocking edits until refreshed,
@@ -1133,6 +1142,8 @@
 
 - Radio's hover card says **Radio pick** once, and Search counts one match as
   "1 match".
+- Search highlights cover the tone marks, vowel points and silent letters of
+  the matched text, as in Thai and pointed Hebrew.
 - Honor Play/Pause during a seek just after an extension track starts.
   The command could leave the track playing.
 - Release streaming capacity when a prepared track replaces another

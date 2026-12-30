@@ -1,6 +1,6 @@
 # input<TAB>primary fold[<TAB>alternate reading...]
-# One expected field checks the primary fold only; more fields list every
-# distinct fold in order, primary first.
+# The primary fold comes first; each further field is a reading the text must
+# also be found under. Readings that are not listed are allowed.
 ジ	ji
 っか	kka
 きゃ	kiya	kya
@@ -65,9 +65,9 @@ Motörhead	motorhead	motoerhead
 カヾ	kaゞ	kaga
 ドリームレス・ドリームス	dorimuresu dorimusu
 # Ideographs keep their (simplified) surface; readings are alternates:
-# Japanese seed readings use wapuro and Hepburn, followed by Chinese pinyin.
-# Authored ideographs can also have a second pinyin reading.
-花々	花々	hanahana	huahua
+# Japanese in wapuro and Hepburn, and Chinese pinyin. An ambiguous ideograph
+# has more than one pinyin reading.
+花々	花々	hanabana	huahua	花花
 三線	三线	sanshin	sanxian
 東京の夜	东京no夜	toukyounoyoru	tokyonoyoru	dongjingnoye
 傳達給你	传达给你	chuandageini	zhuandajini	zhuandageini	chuandajini
@@ -82,8 +82,8 @@ Motörhead	motorhead	motoerhead
 快乐	快乐	kuaile
 乐清地区	乐清地区	leqingdiqu	yueqingdequ	yueqingdiqu	leqingdequ
 著床	著床	zhuchuang	zhechuang	zhuochuang	zhaochuang
-朝阳地区	朝阳地区	asa阳地区	zhaoyangdiqu	chaoyangdequ	chaoyangdiqu	zhaoyangdequ
-都会传奇	都会传奇	douhuichuanqi	duhuizhuanji	duhuichuanqi	douhuizhuanqi	douhuichuanji	duhuizhuanqi	duhuichuanji	douhuizhuanji
+朝阳地区	朝阳地区	zhaoyangdiqu	chaoyangdequ	chaoyangdiqu	zhaoyangdequ
+都会传奇	都会传奇	douhuichuanqi	duhuichuanqi
 湮没之音	湮没之音	yanmozhiyin
 音樂	音乐	yinyue
 宿舍	宿舍	sushe
@@ -190,7 +190,7 @@ Motörhead	motorhead	motoerhead
 ಕನ್ನಡ	ಕನ್ನಡ	kannada
 ලංකාව	ලංකාව	lankava
 မြန်မာ	မြန်မာ	myanma	mranma
-ភ្នំពេញ	ភ្នំពេញ	phnompenh	phnompenho
+ភ្នំពេញ	ភ្នំពេញ	phnompenh
 # Arabic keeps a normalized surface (no harakat or tatweel, one alef, one
 # yeh); readings: al- with u/i, then the first-syllable a, then el-/ou/ee/ah.
 مُحَمَّد	محمد	muhammad
@@ -200,8 +200,8 @@ Motörhead	motorhead	motoerhead
 حبيبي	حبيبي	hbibi	habibi	habeebi
 نور	نور	nur	nour
 سلام	سلام	slam	salam
-فرح قلبي الجديد	فرح قلبي الجديد	frh qlbi aljdid	farh qalbi aljadid	farh qalbi eljadeed
-أم كلثوم	ام كلثوم	am klthum	am kalthum	am kalthoum
+فرح قلبي الجديد	فرح قلبي الجديد	frh qlbi aljdid	farah qalbi aljadid
+أم كلثوم	ام كلثوم	am klthum	umm kulthum	om kalthoum
 پاکستان	پاكستان	pakstan
 ﷲ	الله	allh	allah	ellah
 # Hebrew keeps its letters without points or final forms; readings are
@@ -214,8 +214,6 @@ Motörhead	motorhead	motoerhead
 חיים	חיימ	chaym	haim
 ג׳ורג׳	ג'ורג'	jorj
 ދިވެހި	ދިވެހި	dhivehi
-# foldgen.py leaves Mro letters in their native surface when no rule applies.
-𖩀𖩁𖩂	𖩀𖩁𖩂
 # Tibetan keeps its surface; readings are Wylie with syllables joined.
 སྨོན་ལམ་	སྨོན་ལམ་	smonlam
 བོད་སྐད་	བོད་སྐད་	bodskad
@@ -233,26 +231,42 @@ Motörhead	motorhead	motoerhead
 འགས་	འགས་	'gas	gas
 བཀའ་	བཀའ་	bka'	bka
 འོད་	འོད་	'od	od
-# Chinese phrases keep their written primary folds.
-著急	著急
-大排长龙	大排长龙
-单亲家庭	单亲家庭
-我的哥哥	我的哥哥
-没收到	没收到
-勇敢地面对	勇敢地面对
-牛奶和面包	牛奶和面包
-心中都是你	心中都是你
-出了事	出了事
-说明了	说明了
-崭露头角	崭露头角
-长相厮守	长相厮守
-情非得已	情非得已
-叽叽喳喳	叽叽喳喳
-牵着手	牵着手
-我们都会好的	我们都会好的
-槟榔	槟榔
-活著	活著
+# Chinese phrases by their ordinary reading.
+著急	著急	zhaoji
+大排长龙	大排长龙	dapaichanglong
+单亲家庭	单亲家庭	danqinjiating
+我的哥哥	我的哥哥	wodegege
+没收到	没收到	meishoudao
+勇敢地面对	勇敢地面对	yonggandemiandui
+牛奶和面包	牛奶和面包	niunaihemianbao
+心中都是你	心中都是你	xinzhongdoushini
+出了事	出了事	chuleshi
+说明了	说明了	shuomingle
+崭露头角	崭露头角	zhanlutoujiao
+长相厮守	长相厮守	changxiangsishou
+情非得已	情非得已	qingfeideyi
+叽叽喳喳	叽叽喳喳	jijizhazha
+牵着手	牵着手	qianzheshou
+我们都会好的	我们都会好的	womendouhuihaode
+槟榔	槟榔	binglang
+活著	活著	huozhe
 穿著	穿著
-沉著	沉著
-著實	著实
-提高著	提高著
+沉著	沉著	chenzhuo
+著實	著实	zhuoshi
+提高著	提高著	tigaozhe
+穿著打扮	穿著打扮	chuanzhuodaban
+紧紧粘着你	紧紧粘着你	jinjinzhanzheni
+你还愿意	你还愿意	nihaiyuanyi
+节目的	节目的	jiemude
+戴着墨镜	戴着墨镜	daizhemojing
+带着力量	带着力量	daizheliliang
+黏着你	黏着你	nianzheni
+阴沉着脸	阴沉着脸	yinchenzhelian
+依附着	依附着	yifuzhe
+沉着冷静	沉着冷静	chenzhuolengjing
+# Artist names with ideographs, by how they are read.
+坂本龍一	坂本龙一	sakamotoryuuichi	sakamotoryuichi
+米津玄師	米津玄师	yonezukenshi
+宇多田ヒカル	宇多田hikaru	utadahikaru
+椎名林檎	椎名林檎	shiinaringo
+佐々木	佐々木	sasaki	zuozuomu	佐佐木

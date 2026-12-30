@@ -777,6 +777,45 @@ std::vector<int> termPositions(std::string_view hay, const Term &term, bool fuzz
     return positions;
 }
 
+std::vector<char32_t> codePoints(std::string_view text)
+{
+    std::vector<char32_t> out;
+    out.reserve(text.size());
+    for (std::size_t offset = 0; offset < text.size();) {
+        char32_t cp = 0;
+        offset += muzaiten::native::decodeUtf8(text, offset, cp);
+        out.push_back(cp);
+    }
+    return out;
+}
+
+// Adds the source characters behind the matched characters of one fold. Some
+// source characters have no folded letter of their own: a tone mark or vowel
+// point is lit with the letter it sits on, and a silent letter when the
+// letters on both sides are.
+void appendSourcePositions(const Fold::FoldResult &folded, const std::vector<int> &foldedPositions,
+                           const std::vector<char32_t> &source, std::vector<int> &out)
+{
+    if (foldedPositions.empty()) return;
+    std::vector<bool> hasLetter(source.size());
+    for (const int s : folded.srcIndex) hasLetter[static_cast<std::size_t>(s)] = true;
+    std::vector<bool> lit(source.size());
+    for (const int p : foldedPositions) {
+        if (p >= 0 && static_cast<std::size_t>(p) < folded.srcIndex.size()) {
+            lit[static_cast<std::size_t>(folded.srcIndex[static_cast<std::size_t>(p)])] = true;
+        }
+    }
+    for (std::size_t i = 1; i < source.size(); ++i) {
+        if (hasLetter[i] || !lit[i - 1]) continue;
+        std::size_t next = i + 1;
+        while (next < source.size() && !hasLetter[next]) ++next;
+        lit[i] = muzaiten::native::isUnicodeMark(source[i]) || (next < source.size() && lit[next]);
+    }
+    for (std::size_t i = 0; i < lit.size(); ++i) {
+        if (lit[i]) out.push_back(static_cast<int>(i));
+    }
+}
+
 } // namespace
 
 std::vector<int> highlightPositions(std::string_view text, const SearchQuery &query,
@@ -800,6 +839,7 @@ std::vector<int> highlightPositions(std::string_view text, const SearchQuery &qu
         allReadings = true;
     };
 
+    const std::vector<char32_t> source = codePoints(text);
     std::vector<int> positions;
     for (const Term &term : query.terms) {
         if (!applies(term)) continue;
@@ -817,13 +857,10 @@ std::vector<int> highlightPositions(std::string_view text, const SearchQuery &qu
                     const auto result = fuzzyMatchV2(comp, term.text, true, true);
                     if (result.matched() && result.score > bestScore) {
                         bestScore = result.score;
+                        std::vector<int> inPath = result.positions;
+                        for (int &p : inPath) p += static_cast<int>(compCpStart);
                         bestPositions.clear();
-                        for (int p : result.positions) {
-                            const std::size_t foldedIndex = compCpStart + static_cast<std::size_t>(p);
-                            if (p >= 0 && foldedIndex < folded.srcIndex.size()) {
-                                bestPositions.push_back(folded.srcIndex[foldedIndex]);
-                            }
-                        }
+                        appendSourcePositions(folded, inPath, source, bestPositions);
                     }
                     if (end == path.size()) break;
                     compCpStart += muzaiten::native::countUtf8CodePoints(comp) + 1;
@@ -839,11 +876,7 @@ std::vector<int> highlightPositions(std::string_view text, const SearchQuery &qu
             const Fold::FoldResult &folded = folds[k];
             const std::vector<int> foldedPos = termPositions(folded.text, term, fuzzyMode);
             if (foldedPos.empty()) continue;
-            for (const int p : foldedPos) {
-                if (p >= 0 && static_cast<std::size_t>(p) < folded.srcIndex.size()) {
-                    positions.push_back(folded.srcIndex[static_cast<std::size_t>(p)]);
-                }
-            }
+            appendSourcePositions(folded, foldedPos, source, positions);
             break;
         }
     }

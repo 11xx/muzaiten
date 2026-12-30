@@ -26,7 +26,7 @@
 namespace muzaiten::projections {
 
 inline constexpr std::array<char, 8> kCatalogueMagic = {'M', 'Z', 'T', 'C', 'A', 'T', '\0', '\0'};
-inline constexpr std::uint32_t kCatalogueFormatVersion = 2;
+inline constexpr std::uint32_t kCatalogueFormatVersion = 3;
 
 enum CatalogueSectionId : std::uint32_t {
     CatSecMeta = 1,
@@ -83,8 +83,8 @@ enum TrackFlags : std::uint32_t {
 };
 
 struct PackedCatalogueMeta {
+    std::uint64_t foldVersion = 0;
     std::uint32_t searchCacheFormatVersion = 0;
-    std::uint32_t foldVersion = 0;
     std::int32_t schemaVersion = 0;
     std::uint32_t hasBrowseSection = 0;
     std::int64_t catalogueRevision = -1;
@@ -504,7 +504,7 @@ struct CatalogueBuildBrowseArtist {
 
 struct CatalogueBuildInput {
     std::uint32_t searchCacheFormatVersion = 0;
-    std::uint32_t foldVersion = 0;
+    std::uint64_t foldVersion = 0;
     std::int32_t schemaVersion = 0;
     std::int64_t catalogueRevision = -1;
     std::string coreGeneration;

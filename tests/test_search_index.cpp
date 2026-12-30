@@ -143,6 +143,7 @@ public:
         NT_CASE(anchorsApplyToEachFoldedForm)
         NT_CASE(appendGrowsIndexIncrementally)
         NT_CASE(highlightMapsFoldedPositionsToDisplayChars)
+        NT_CASE(highlightCoversWholeCharactersInEveryScript)
         NT_CASE(largeIndex_parallelScanCoversEveryRowOnce)
         NT_CASE(batchFoldMatchesSerialFoldInOrder)
         NT_CASE(batchFoldDegradesWhenThreadCreationFails)
@@ -664,7 +665,7 @@ public:
             {"japanese-kanji-word", "三線", "", "sanshin", true},
             {"japanese-kanji-native-partial", "三線", "", "線", true},
             {"japanese-single-kanji-native", "線", "", "線", true},
-            {"japanese-single-kanji-known-gap", "線", "", "sen", false},
+            {"japanese-single-kanji-reading", "線", "", "sen", true},
             {"japanese-sort-tag", "三線の花", "Sanshin No Hana", "sanshin", true},
             {"metadata-sort-alias-only", "Sort metadata", "三線の花", "sanshin", true},
             {"korean-native-partial", "악단광칠", "", "악단", true},
@@ -688,12 +689,32 @@ public:
             {"fullwidth-latin", "ＡＢＣ", "", "abc", true},
             {"mro-native", "𖩀𖩁𖩂", "", "𖩁", true},
             {"mro-unread", "𖩀𖩁𖩂", "", "ta", false},
+            {"japanese-artist-sakamoto", "坂本龍一", "", "sakamoto", true},
+            {"japanese-artist-yonezu", "米津玄師", "", "yonezu", true},
+            {"japanese-artist-utada", "宇多田ヒカル", "", "utada", true},
+            {"japanese-artist-shiina-ringo", "椎名林檎", "", "shiina ringo", true},
+            {"song-guo-qian-shan", "過千山", "", "guo qian shan", true},
+            {"song-sanshin-no-hana", "三線の花", "", "sanshin no hana", true},
+            {"song-ak-dan-chil", "악단광칠", "", "ak dan chil", true},
+            {"song-ne-lamai-kalinu", "Не ламай калину", "", "ne lamai kalinu", true},
+            {"song-lao-duang-duean", "ลาวดวงเดือน", "", "lao duang duean", true},
+            {"song-milo-mou-kokkino", "Μήλο μου κόκκινο", "", "milo mou kokkino", true},
+            {"song-bjork", "Björk", "", "bjork", true},
+            {"song-bjoerk", "Björk", "", "bjoerk", true},
+            {"song-arirang", "아리랑", "", "arirang", true},
+            {"song-sakura-kana", "さくらさくら", "", "sakura sakura", true},
+            {"song-sakura-kanji", "桜 桜", "", "sakura sakura", true},
+            {"song-molihua", "茉莉花", "", "molihua", true},
+            {"song-kalinka", "Калинка", "", "kalinka", true},
+            {"song-hava-nagila-pointed", "הָבָה נָגִילָה", "", "hava nagila", true},
+            {"song-frere-jacques", "Frère Jacques", "", "frere jacques", true},
+            {"repeat-mark-as-written", "佐々木", "", "佐々木", true},
+            {"repeat-mark-written-out", "佐々木", "", "佐佐木", true},
+            {"repeat-mark-reading", "佐々木", "", "sasaki", true},
         };
 
-        // FoldThai.cpp preserves Thai vowel and tone marks in the native fold.
-        // The U+0E47/U+0E4A spelling difference therefore remains searchable as written.
-        // FoldJapanese.cpp reads the seeded 三線 word; its seed table has no single 線 reading.
-        // foldgen.py has no Mro transliteration rule, so unhandled letters keep their surface.
+        // The native fold keeps Thai vowel and tone marks, so a U+0E47/U+0E4A
+        // spelling difference is searchable only as written.
         for (const Fixture &fixture : fixtures) {
             SearchRecord record = makeRecord(fixture.title, "Artist", "Album");
             record.titleSort = fixture.titleSort;
@@ -832,6 +853,37 @@ public:
             "三線", SearchQuery::parse("sanshin"),
             Search::HighlightField::Title, false);
         NT_COMPARE(kanji, (std::vector<int>{0, 1}));
+    }
+
+    void highlightCoversWholeCharactersInEveryScript()
+    {
+        // Marks and silent letters have no folded letter of their own. A mark is
+        // lit with its letter, a silent letter with the letters around it.
+        struct Fixture {
+            const char *text;
+            const char *query;
+            std::vector<int> positions;
+        };
+        const Fixture fixtures[] = {
+            {"坂本龍一", "sakamoto", {0, 1}},
+            {"坂本龍一", "ryuichi", {2, 3}},
+            {"王菲", "fei", {1}},
+            {"佐々木 希", "佐佐木", {0, 1, 2}},
+            {"さくら ひかり", "hikari", {4, 5, 6}},
+            {"악단광칠", "gwang", {2}},
+            {"Björk", "bjoerk", {0, 1, 2, 3, 4}},
+            {"Cafe\u0301 Noir", "cafe", {0, 1, 2, 3, 4}},
+            {"Cafe\u0301", "cafe", {0, 1, 2, 3, 4}},
+            {"อยาก", "yak", {0, 1, 2, 3}},
+            {"น้ำ ลาว", "nam", {0, 1, 2}},
+            {"ลาวดวงเดือน", "duang", {3, 4, 5}},
+            {"הָבָה נָגִילָה", "hava", {0, 1, 2, 3}},
+        };
+        for (const Fixture &fixture : fixtures) {
+            NT_VERIFY2(highlightPositions(fixture.text, SearchQuery::parse(fixture.query),
+                                          HighlightField::Title, false) == fixture.positions,
+                       std::string(fixture.query) + " in " + fixture.text);
+        }
     }
 
     void largeIndex_parallelScanCoversEveryRowOnce()

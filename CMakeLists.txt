@@ -398,14 +398,6 @@ set(MUZAITEN_SEARCH_SOURCES
     src/projections/CatalogueSnapshot.cpp
     src/search/Exclusion.cpp
     src/search/fold/Fold.cpp
-    src/search/fold/FoldAbjad.cpp
-    src/search/fold/FoldAlphabets.cpp
-    src/search/fold/FoldBrahmic.cpp
-    src/search/fold/FoldData.cpp
-    src/search/fold/FoldJapanese.cpp
-    src/search/fold/FoldKorean.cpp
-    src/search/fold/FoldThai.cpp
-    src/search/fold/FoldTibetan.cpp
     src/search/FuzzyMatch.cpp
     src/search/IndexCache.cpp
     src/search/NarrowingCache.cpp
@@ -970,26 +962,29 @@ muzaiten_configure_library(muzaiten_core)
 target_link_libraries(muzaiten_core PUBLIC muzaiten_core_native muzaiten_fs muzaiten_helper_paths muzaiten_store_paths muzaiten_native)
 muzaiten_require_qt_free(muzaiten_core "")
 
-# The search fold's per-code-point tables are compiled from the hand-authored
-# tables and the Han reading data by tools/foldgen.py.
-file(GLOB MUZAITEN_FOLD_TABLES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/search/fold/tables/*.json)
-file(GLOB MUZAITEN_FOLD_HAN_TABLES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/search/fold/tables/han/*.tsv)
-file(GLOB MUZAITEN_UNIHAN_FILES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/search/fold/unihan/*)
-set(MUZAITEN_FOLD_GENERATED ${CMAKE_CURRENT_BINARY_DIR}/generated/FoldTables.inc)
-add_custom_command(
-    OUTPUT ${MUZAITEN_FOLD_GENERATED}
-    COMMAND "${Python3_EXECUTABLE}" ${CMAKE_CURRENT_SOURCE_DIR}/tools/foldgen.py
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/search/fold/tables ${MUZAITEN_FOLD_GENERATED}
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/foldgen.py
-            ${MUZAITEN_FOLD_TABLES}
-            ${MUZAITEN_FOLD_HAN_TABLES}
-            ${MUZAITEN_UNIHAN_FILES}
-    COMMENT "Compiling search fold tables"
-    VERBATIM
+# Vendored libfold, the readings behind search. Its tables are compiled in, so
+# building needs only a C compiler.
+file(GLOB MUZAITEN_LIBFOLD_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libfold/src/*.c)
+add_library(muzaiten_vendored_libfold STATIC ${MUZAITEN_LIBFOLD_SOURCES})
+set_target_properties(muzaiten_vendored_libfold PROPERTIES
+    AUTOMOC OFF
+    AUTOUIC OFF
+    AUTORCC OFF
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+    C_VISIBILITY_PRESET hidden
 )
-set_source_files_properties(src/search/fold/FoldData.cpp PROPERTIES OBJECT_DEPENDS ${MUZAITEN_FOLD_GENERATED})
+target_include_directories(muzaiten_vendored_libfold
+    PUBLIC third_party/libfold/include
+    PRIVATE third_party/libfold/src
+)
+target_compile_options(muzaiten_vendored_libfold PRIVATE
+    $<$<C_COMPILER_ID:GNU,Clang>:-w>
+)
+muzaiten_require_qt_free(muzaiten_vendored_libfold "")
 
-add_library(muzaiten_search STATIC ${MUZAITEN_SEARCH_SOURCES} ${MUZAITEN_FOLD_GENERATED})
+add_library(muzaiten_search STATIC ${MUZAITEN_SEARCH_SOURCES})
 set_target_properties(muzaiten_search PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_library(muzaiten_search)
 if(MUZAITEN_FAST_DEV)
@@ -997,7 +992,7 @@ if(MUZAITEN_FAST_DEV)
         $<$<AND:$<CONFIG:RelWithDebInfo>,$<CXX_COMPILER_ID:GNU,Clang>>:-O2>
     )
 endif()
-target_link_libraries(muzaiten_search PUBLIC muzaiten_core muzaiten_native)
+target_link_libraries(muzaiten_search PUBLIC muzaiten_core muzaiten_native PRIVATE muzaiten_vendored_libfold)
 muzaiten_require_qt_free(muzaiten_search "")
 
 add_library(muzaiten_sql STATIC ${MUZAITEN_SQL_SOURCES})
@@ -1527,7 +1522,6 @@ if(MUZAITEN_UNITY_BUILD)
         "${MUZAITEN_RELEASE_WORKER_EMBED}"
         src/extensions/ExtensionReleaseStore.cpp
         src/extensions/ExtensionActivationCheck.cpp
-        src/search/fold/FoldData.cpp
         PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
     )
 
@@ -1681,14 +1675,12 @@ if(MUZAITEN_UNITY_BUILD)
     muzaiten_enable_unity_target(muzaiten_search)
     muzaiten_unity_group(muzaiten_search_g1
         src/projections/CatalogueSnapshot.cpp src/search/IndexCache.cpp src/search/NarrowingCache.cpp
-        src/search/SearchMatcher.cpp src/search/SearchQuery.cpp
-        src/search/fold/FoldJapanese.cpp src/search/fold/FoldThai.cpp)
+        src/search/SearchMatcher.cpp src/search/SearchQuery.cpp)
     muzaiten_unity_group(muzaiten_search_g2
         src/search/Exclusion.cpp src/search/RankConfig.cpp src/search/ResultRanker.cpp
-        src/search/SearchIndex.cpp src/search/fold/FoldAbjad.cpp src/search/fold/FoldAlphabets.cpp
-        src/search/fold/FoldKorean.cpp src/search/fold/FoldTibetan.cpp)
+        src/search/SearchIndex.cpp)
     muzaiten_unity_group(muzaiten_search_g3
-        src/search/FuzzyMatch.cpp src/search/SearchRecord.cpp src/search/fold/FoldBrahmic.cpp)
+        src/search/FuzzyMatch.cpp src/search/SearchRecord.cpp)
 
     muzaiten_enable_unity_target(muzaiten_sql)
     muzaiten_unity_group(muzaiten_sql_g1 src/db/SqlUtil.cpp src/db/WalCheckpointer.cpp)
