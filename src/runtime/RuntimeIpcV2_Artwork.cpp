@@ -4396,13 +4396,15 @@ void RuntimeIpcV2::artworkSignWorkerLoop(muzaiten::native::EventLoop *ownerLoop,
 
         // Obtain untouched original raw bytes off the display path.
         std::vector<std::uint8_t> rawBytes;
+        std::uint32_t embeddedPicture = 0;
         if (job.origin == ArtworkSignJob::Origin::Extension) {
             rawBytes = std::move(job.rawBytes);
         } else {
             const auto srcKind = (job.origin == ArtworkSignJob::Origin::LocalEmbedded)
                 ? muzaiten::artwork::LocalArtSourceKind::Embedded
                 : muzaiten::artwork::LocalArtSourceKind::Sidecar;
-            rawBytes = muzaiten::artwork::ArtworkStore::readLocalArtworkSourceBytes(srcKind, job.localSourcePath);
+            rawBytes = muzaiten::artwork::ArtworkStore::readLocalArtworkSourceBytes(
+                srcKind, job.localSourcePath, &embeddedPicture);
         }
         if (rawBytes.empty()) {
             postReleaseKey(job.dedupKey, false);
@@ -4465,7 +4467,7 @@ void RuntimeIpcV2::artworkSignWorkerLoop(muzaiten::native::EventLoop *ownerLoop,
             if (!heldFile.empty()) {
                 obs.sourceKind = muzaiten::domain::AdmitArtworkObservation::SourceKind::Embedded;
                 obs.embeddedFile = heldFile;
-                obs.embeddedPicture = 0;
+                obs.embeddedPicture = embeddedPicture;
                 sourceValid = true;
             }
             break;

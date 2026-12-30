@@ -426,14 +426,32 @@ bool verifySubdirsDigestLive(const std::string &dirPath, std::string_view subdir
     return true;
 }
 
-std::vector<std::uint8_t> extractEmbeddedPictureBytes(const std::string &filePath)
+// Taggers add file icons, back covers and artist photos in any order. Prefer
+// the front cover, then the first picture that is not an icon.
+std::uint32_t coverPictureIndex(const TagLib::List<TagLib::VariantMap> &pictures)
+{
+    std::optional<std::uint32_t> notIcon;
+    std::uint32_t index = 0;
+    for (const auto &picture : pictures) {
+        const TagLib::String type = picture.value("pictureType").value<TagLib::String>();
+        if (type == "Front Cover") return index;
+        if (!notIcon && type != "File Icon" && type != "Other File Icon") notIcon = index;
+        ++index;
+    }
+    return notIcon.value_or(0);
+}
+
+std::vector<std::uint8_t> extractEmbeddedPictureBytes(const std::string &filePath,
+                                                      std::uint32_t *pictureIndex = nullptr)
 {
     if (filePath.empty()) return {};
     TagLib::FileRef file(filePath.c_str(), false);
     if (file.isNull()) return {};
     const auto pictures = file.complexProperties("PICTURE");
     if (pictures.isEmpty()) return {};
-    const TagLib::VariantMap picture = pictures.front();
+    const std::uint32_t index = coverPictureIndex(pictures);
+    if (pictureIndex != nullptr) *pictureIndex = index;
+    const TagLib::VariantMap picture = pictures[index];
     const TagLib::ByteVector data = picture.value("data").value<TagLib::ByteVector>();
     if (data.isEmpty() || static_cast<std::uint64_t>(data.size()) > kMaxEncodedFileBytes) return {};
     std::vector<std::uint8_t> out(data.size());
@@ -1728,7 +1746,8 @@ void ArtworkStore::readLocalSource(const Job &job, const std::string &dir, Resol
 
     // 2. Embedded art fallback (TagLib PICTURE).
     if (!job.filePath.empty()) {
-        if (trySource("embedded:" + job.filePath, job.filePath, /*isEmbedded=*/true)) {
+        // The key names the selection rule, so a row can never answer for another rule's choice.
+        if (trySource("embedded-cover:" + job.filePath, job.filePath, /*isEmbedded=*/true)) {
             return;
         }
     }
@@ -2487,14 +2506,14 @@ ProbeResult ArtworkStore::probeByContentId(std::string_view sha256Hex,
 }
 
 std::vector<std::uint8_t> ArtworkStore::readLocalArtworkSourceBytes(
-    LocalArtSourceKind kind, const std::string &sourcePath)
+    LocalArtSourceKind kind, const std::string &sourcePath, std::uint32_t *embeddedPicture)
 {
     if (sourcePath.empty()) return {};
     switch (kind) {
     case LocalArtSourceKind::Sidecar:
         return readRegularFileBytes(sourcePath, kMaxEncodedFileBytes);
     case LocalArtSourceKind::Embedded:
-        return extractEmbeddedPictureBytes(sourcePath);
+        return extractEmbeddedPictureBytes(sourcePath, embeddedPicture);
     case LocalArtSourceKind::None:
         return {};
     }

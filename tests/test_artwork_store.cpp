@@ -156,6 +156,20 @@ void writeFlacWithPicture(const fs::path &p, const std::vector<std::uint8_t> &im
     (void)saved;
 }
 
+void addFlacPicture(const fs::path &p, const std::vector<std::uint8_t> &imgBytes, TagLib::FLAC::Picture::Type type)
+{
+    TagLib::FLAC::File flac(p.c_str());
+    auto *pic = new TagLib::FLAC::Picture();
+    pic->setType(type);
+    pic->setMimeType("image/png");
+    pic->setData(TagLib::ByteVector(reinterpret_cast<const char *>(imgBytes.data()),
+                                    static_cast<unsigned int>(imgBytes.size())));
+    flac.addPicture(pic);
+    const bool saved = flac.save();
+    assert(saved);
+    (void)saved;
+}
+
 struct JpegHeaderInfo {
     bool valid = false;
     int width = 0;
@@ -516,6 +530,45 @@ void testLocalEmbeddedSelectionAcrossRestart()
     CHECK(!restarted.probeLocal("", a, 128).hit);
     CHECK(resolveLocalSync(restarted, "", a, 128).contentId == sha256Hex(red));
     std::cout << "PASS testLocalEmbeddedSelectionAcrossRestart\n";
+}
+
+// A file can hold an icon, a back cover and the front cover in any order.
+void testEmbeddedFrontCoverIsPreferred()
+{
+    using Picture = TagLib::FLAC::Picture;
+    TempDir tmp;
+    StoreConfig cfg;
+    cfg.cacheDir = (tmp.path / "cache").string();
+    cfg.workerThreads = 1;
+    ArtworkStore store(cfg);
+    const auto icon = makeSolidPngBytes(32, 32, 20, 210, 40);
+    const auto back = makeSolidPngBytes(300, 300, 20, 40, 230);
+    const auto front = makeSolidPngBytes(300, 300, 220, 20, 20);
+    static constexpr std::uint8_t kFlac[42] = {'f', 'L', 'a', 'C', 0x80, 0, 0, 0x22, 0x10, 0, 0x10, 0,
+                                               0, 0, 0, 0, 0, 0, 0x0A, 0xC4, 0x42, 0xF0};
+    const std::vector<std::uint8_t> empty(std::begin(kFlac), std::end(kFlac));
+
+    const fs::path all = tmp.path / "all" / "a.flac";
+    writeFileBytes(all, empty);
+    addFlacPicture(all, icon, Picture::FileIcon);
+    addFlacPicture(all, back, Picture::BackCover);
+    addFlacPicture(all, front, Picture::FrontCover);
+    CHECK(resolveLocalSync(store, "", all.string(), 256).contentId == sha256Hex(front));
+    std::uint32_t position = 99;
+    CHECK(ArtworkStore::readLocalArtworkSourceBytes(LocalArtSourceKind::Embedded, all.string(), &position) == front);
+    CHECK(position == 2);
+
+    const fs::path noFront = tmp.path / "no-front" / "a.flac";
+    writeFileBytes(noFront, empty);
+    addFlacPicture(noFront, icon, Picture::FileIcon);
+    addFlacPicture(noFront, back, Picture::BackCover);
+    CHECK(resolveLocalSync(store, "", noFront.string(), 256).contentId == sha256Hex(back));
+
+    const fs::path onlyIcon = tmp.path / "only-icon" / "a.flac";
+    writeFileBytes(onlyIcon, empty);
+    addFlacPicture(onlyIcon, icon, Picture::FileIcon);
+    CHECK(resolveLocalSync(store, "", onlyIcon.string(), 256).contentId == sha256Hex(icon));
+    std::cout << "PASS testEmbeddedFrontCoverIsPreferred\n";
 }
 
 // 4. Folder-probe negative/positive caching & invalidation (dir mtime, file overwrite, subdir mtime).
@@ -1677,6 +1730,7 @@ int main()
     testMultiTierAndCodecInvariants();
     testLocalSourceRevalidation();
     testLocalEmbeddedSelectionAcrossRestart();
+    testEmbeddedFrontCoverIsPreferred();
     testFolderProbeCacheAndInvalidation();
     testExtensionAliasAndReconnectSurvival();
     testOneDialBudgetLruAndOrphanSweep();
