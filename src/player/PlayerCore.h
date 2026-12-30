@@ -6,6 +6,7 @@
 #include "native/Deadline.h"
 #include "native/EventLoop.h"
 #include "native/Signal.h"
+#include "playback/PlaybackBackend.h"
 #include "player/MediaResolver.h"
 #include "player/PlaybackSessionEvent.h"
 #include "player/PlaybackSourceBreaker.h"
@@ -24,7 +25,6 @@
 #include <utility>
 #include <vector>
 
-class PlaybackBackend;
 class PlaybackSessionTracker;
 
 // Window-free playback/queue state machine: owns the playback backend, the
@@ -546,6 +546,7 @@ private:
                                      const std::string &errorMessage = {});
     void publishTimebaseSnapshot(std::int64_t positionMs, double rate);
     bool isPlayInstanceActive() const;
+    void settleTakeoverResume(PlaybackBackend::State state);
     bool sourceUsable(const PlayableSource &source) const;
     void skipCurrentTrack(const std::string &excludePath = {});
     void collapsePlayNextIfStale();
@@ -811,6 +812,14 @@ private:
         std::uint64_t timingAttempt = 0;
     };
     PendingDsdTakeover m_pendingDsdTakeover;
+    // The saved position of an accepted takeover, applied once the device has
+    // opened and the song is playing or paused there.
+    struct TakeoverResume {
+        std::string occurrenceId;
+        std::int64_t positionMs = 0;
+        std::uint64_t transportRequests = 0;
+    };
+    std::optional<TakeoverResume> m_takeoverResume;
     std::optional<PendingInjectedServiceStart> m_pendingInjectedServiceStart;
     bool m_waitingInjectedStart = false;
     // Unqueued tracks rejected during the current skip cascade, excluded from
