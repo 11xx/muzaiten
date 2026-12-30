@@ -768,7 +768,10 @@ bool PlaylistDatabase::updateItem(const PlaylistItem &item)
 bool PlaylistDatabase::removeItem(std::int64_t itemId)
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::removeItem");
-    SqlUtil::Savepoint transaction(m_db, &m_lastError);
+    // The lookup below reads first, so outside a batch the write lock is taken
+    // up front: a read that turns into a write never waits for another writer.
+    SqlUtil::Savepoint transaction(m_db, &m_lastError,
+        m_batchActive ? SqlUtil::Savepoint::Lock::Deferred : SqlUtil::Savepoint::Lock::Immediate);
     if (!transaction.active()) {
         return false;
     }
