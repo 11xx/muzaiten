@@ -1182,6 +1182,15 @@ set_tests_properties(test_scrobble_threshold_ipc PROPERTIES
     ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_ARTWORK_SIGNER_BIN=$<TARGET_FILE:muzaiten-artwork-signer>;MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
 
+muzaiten_add_native_test(
+    TARGET test_scrobbler_refused_token
+    SOURCES test_scrobbler_refused_token.cpp
+    LIBS testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core PkgConfig::TAGLIB
+    DEPENDS muzaiten-runtime
+    TIMEOUT 60
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=${MUZAITEN_RUNTIME_SYMLINK};MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
 # Cross the compact-page threshold so that the first scan cannot rely on
 # materializing every track to obtain its title and sort key.
 add_test(NAME test_library_compact_restart COMMAND test_runtime_ipc_v2 libraryProjectionAcrossRestarts)
