@@ -122,6 +122,14 @@ std::vector<std::string> canonicalRadioGenres(const std::vector<std::string> &fo
     return genres;
 }
 
+std::string songKeyForFile(const std::string &path, const std::string &mbRecordingId,
+                           const std::string &artist, const std::string &title)
+{
+    return mbRecordingId.empty() && !textIdentifiesSong(artist)
+        ? "path:" + path
+        : FoldKey::songKey(mbRecordingId, artist, title);
+}
+
 TrackScorer::Candidate candidateFromRow(const RadioCandidateRow &row,
                                         const std::unordered_map<std::string, std::string> &genreAliases,
                                         const std::unordered_set<std::string> &ignoredRadioGenres,
@@ -132,7 +140,7 @@ TrackScorer::Candidate candidateFromRow(const RadioCandidateRow &row,
     if (const auto it = resolvedSongKeys.find(row.path); it != resolvedSongKeys.end()) {
         candidate.songKey = it->second;
     } else {
-        candidate.songKey = FoldKey::songKey(row.mbRecordingId, row.artistName, row.title);
+        candidate.songKey = songKeyForFile(row.path, row.mbRecordingId, row.artistName, row.title);
     }
     candidate.artistFolded = FoldKey::fold(row.artistName);
     candidate.albumKey = FoldKey::albumGroupKey(row.releaseGroupId, row.albumArtistName, row.albumTitle);
@@ -202,6 +210,12 @@ std::string jsonStr(const muzaiten::native::Json &obj, std::string_view key)
 }
 
 } // namespace
+
+bool textIdentifiesSong(std::string_view artist)
+{
+    const std::string folded = FoldKey::fold(artist);
+    return !folded.empty() && folded != "[unknown artist]";
+}
 
 RadioSources::RadioSources(const Database *library, const FeatureStore *features, const ListenHistoryStore *history)
     : m_library(library)
@@ -750,10 +764,12 @@ std::unordered_map<std::string, std::string> RadioSources::resolvedSongKeys() co
             const std::string canonRec((tr.flags & muzaiten::projections::TrackFlagMultiMembership)
                 ? snap.string(tr.observedRecording)
                 : snap.string(tr.canonicalRecording));
+            const std::string_view artist = snap.string(tr.artistName);
+            const bool known = textIdentifiesSong(artist);
             identities.push_back({
                 path,
-                std::string(snap.string(tr.artistName)),
-                std::string(snap.string(titleRef)),
+                known ? std::string(artist) : std::string{},
+                known ? std::string(snap.string(titleRef)) : std::string{},
                 std::string(snap.string(tr.mbRecordingId)),
                 contentGroup(contentGroups, path),
                 canonRec,
@@ -770,10 +786,11 @@ std::unordered_map<std::string, std::string> RadioSources::resolvedSongKeys() co
         identities.reserve(files.size());
         for (const auto &[_, file] : files) {
             const auto &track = file.track;
+            const bool known = textIdentifiesSong(track.artistName);
             identities.push_back({
                 track.path,
-                track.artistName,
-                track.title,
+                known ? track.artistName : std::string{},
+                known ? track.title : std::string{},
                 track.musicBrainz.recordingId,
                 contentGroup(contentGroups, track.path),
                 track.localCatalogue ? track.localCatalogue->canonicalRecording : std::string{},
@@ -786,10 +803,11 @@ std::unordered_map<std::string, std::string> RadioSources::resolvedSongKeys() co
     std::vector<SongIdentity::TrackIdentity> identities;
     identities.reserve(rows.size());
     for (const auto &[path, artist, title, recordingMbid] : rows) {
+        const bool known = textIdentifiesSong(artist);
         identities.push_back({
             path,
-            artist,
-            title,
+            known ? artist : std::string{},
+            known ? title : std::string{},
             recordingMbid,
             contentGroup(contentGroups, path),
         });
@@ -1042,7 +1060,7 @@ TrackScorer::Candidate RadioSources::seedCandidate(
     if (const auto it = resolvedSongKeys.find(seed.path); it != resolvedSongKeys.end()) {
         seedCandidate.songKey = it->second;
     } else {
-        seedCandidate.songKey = FoldKey::songKey(seed.musicBrainz.recordingId, seed.artistName, seed.title);
+        seedCandidate.songKey = songKeyForFile(seed.path, seed.musicBrainz.recordingId, seed.artistName, seed.title);
     }
     seedCandidate.artistFolded = FoldKey::fold(seed.artistName);
     seedCandidate.albumKey = FoldKey::albumGroupKey(seed.musicBrainz.releaseGroupId,

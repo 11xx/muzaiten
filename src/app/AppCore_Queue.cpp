@@ -104,10 +104,11 @@ std::vector<std::string> AppCore::pathsForSongKeyOfTrack(const std::string &trac
                 continue;
             }
             const auto git = contentGroups.find(path);
+            const bool known = textIdentifiesSong(artist);
             const SongIdentity::TrackIdentity identity{
                 path,
-                artist,
-                title,
+                known ? artist : std::string{},
+                known ? title : std::string{},
                 recordingMbid,
                 git == contentGroups.end() ? -1 : git->second,
             };
@@ -115,7 +116,7 @@ std::vector<std::string> AppCore::pathsForSongKeyOfTrack(const std::string &trac
 
             if (!recordingMbid.empty()) {
                 schedule(recordingMbid, pendingMbids, scheduledMbids);
-            } else {
+            } else if (known) {
                 schedule(FoldKey::songKey({}, artist, title), pendingFallbacks, scheduledFallbacks);
             }
             if (identity.contentGroupId >= 0 && !expandedGroups.contains(identity.contentGroupId)) {

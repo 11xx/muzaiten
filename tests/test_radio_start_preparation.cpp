@@ -125,6 +125,7 @@ public:
         NT_CASE(disconnectedOrTimedOutIpcStartNeverReplacesQueue)
         NT_CASE(expandedNeighborCandidatePathsFindsTwoHopNeighborsAndPrefersSonicPool)
         NT_CASE(artistRadioPreparationAndRestoreShareMultiRecordingCentroidAndFallbacks)
+        NT_CASE(untaggedFilesWithOneNameAreSeparateSongs)
     NT_END_SUITE()
 
     void initTestCase()
@@ -1363,6 +1364,46 @@ private:
             return hooks;
         }
     };
+
+    // Claim: two files without tags are two songs, even when both are called
+    // "01": Radio can pick both, and a choice made for one leaves the other
+    // alone. Two copies of a tagged song still count as one.
+    void untaggedFilesWithOneNameAreSeparateSongs()
+    {
+        nt::RuntimeFixture runtime([] { return new FakePlayback; });
+        NT_VERIFY2(runtime.start(), runtime.startupError().c_str());
+        AppCore &core = runtime.core();
+        const auto add = [&](const std::string &folder, const std::string &artist, const std::string &title) {
+            Track track;
+            track.parentDir = m_root->filePathString("music/" + folder);
+            track.filename = "01.flac";
+            track.path = track.parentDir + "/" + track.filename;
+            track.artistName = track.albumArtistName = artist;
+            track.title = title;
+            track.albumTitle = folder;
+            track.durationMs = 180000;
+            track.codec = "flac";
+            NT_VERIFY2(core.database()->upsertTrack(track), core.database()->lastError().c_str());
+            return track.path;
+        };
+        // What the scanner stores for a file without tags.
+        const std::string first = add("disc1", "[unknown artist]", "01");
+        const std::string second = add("disc2", "[unknown artist]", "01");
+        const std::string original = add("album", "Tagged artist", "Tagged song");
+        const std::string copy = add("best of", "Tagged artist", "Tagged song");
+
+        const auto keys = core.radioSources().resolvedSongKeys();
+        NT_VERIFY2(keys.at(first) != keys.at(second), keys.at(first));
+        NT_COMPARE(keys.at(original), keys.at(copy));
+
+        NT_VERIFY(core.setTrackFlagForSong(first, "never_radio", true));
+        NT_VERIFY(core.setTrackFlagForSong(original, "never_radio", true));
+        const auto blocked = core.radioSources().flaggedPaths(Database::TrackFlag::NeverRadio);
+        NT_VERIFY(blocked.contains(first));
+        NT_VERIFY(!blocked.contains(second));
+        NT_VERIFY(blocked.contains(original));
+        NT_VERIFY(blocked.contains(copy));
+    }
 
     void populateLibrary(AppCore &core, std::vector<Track> *tracks = nullptr)
     {
