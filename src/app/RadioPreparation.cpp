@@ -1444,17 +1444,19 @@ Track RadioSources::bestCopyForPick(const Track &track, const std::unordered_set
         return best(paths, false);
     }
 
+    // A blocked song may still be heard as another copy, never as itself.
+    const Track own = blockedPaths.contains(track.path) ? Track{} : track;
     if (m_library == nullptr || m_features == nullptr || track.path.empty()) {
-        return track;
+        return own;
     }
 
     const std::int64_t groupId = m_features->contentGroupForPath(track.path);
     if (groupId < 0) {
-        return track;
+        return own;
     }
     const auto groupPaths = m_features->pathsInGroup(groupId);
     if (groupPaths.size() < 2) {
-        return track;
+        return own;
     }
 
     const std::string pinnedPath = m_library->contentGroupPin(groupId);
@@ -1478,10 +1480,10 @@ Track RadioSources::bestCopyForPick(const Track &track, const std::unordered_set
 
     const std::string bestPath = QualityRank::bestPath(copies, pinnedPath);
     if (bestPath.empty() || bestPath == track.path) {
-        return track;
+        return own;
     }
     const auto it = tracksByPath.find(bestPath);
-    return it == tracksByPath.end() ? track : it->second;
+    return it == tracksByPath.end() ? own : it->second;
 }
 
 Track RadioSources::resolvePick(const std::string &path, const std::unordered_set<std::string> &blockedPaths) const
