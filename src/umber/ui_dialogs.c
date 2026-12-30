@@ -1461,6 +1461,7 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
     const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
     d->notice_seen_rev = (st != NULL) ? st->dialog_notice_rev : 0ULL;
     d->pref_open_notice_rev = d->notice_seen_rev;
+    d->open_notice_rev = d->notice_seen_rev;
 
     switch (id) {
     case MZT_DLG_SOURCE_DIRS:
@@ -8903,7 +8904,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
 
     /* Transient status notice in remaining non-overlapping footer span */
     const char *f_notice = d->notice[0] != '\0' ? d->notice
-        : ((ipc != NULL && ipc->dialog_notice[0] != '\0') ? ipc->dialog_notice : "");
+        : ((ipc != NULL && ipc->dialog_notice_rev != d->open_notice_rev) ? ipc->dialog_notice : "");
     if (d->active == MZT_DLG_PLAYLIST_METADATA) {
         f_notice = "";
     }

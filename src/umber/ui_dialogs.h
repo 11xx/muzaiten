@@ -298,6 +298,7 @@ typedef struct mzt_dialog_state {
     uint64_t analysis_semantic_seen_serial;
     char analysis_provider_path[512];
     uint64_t pref_open_notice_rev;
+    uint64_t open_notice_rev; /* Messages up to this one belong to an earlier dialog. */
     uint64_t analysis_seen_rev;
     uint64_t semantic_seen_rev;
     uint64_t mpd_seen_rev;
