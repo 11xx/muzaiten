@@ -16,12 +16,12 @@
 namespace {
 constexpr int maxListensPerImport = 99;
 constexpr int maxConsecutiveSubmissionFailures = 3;
-// Minimum seconds between "playing_now" resubmissions on play/resume, to
+// Minimum milliseconds between "playing_now" resubmissions on play/resume, to
 // prevent play-pause spam from flooding ListenBrainz with update requests.
-constexpr std::int64_t kPlayingNowResubmitMinSecs = 30;
-// Minimum seconds between eager "playing_now" updates for new track starts.
+constexpr std::int64_t kPlayingNowResubmitMinMs = 30 * 1000;
+// Minimum milliseconds between eager "playing_now" updates for new track starts.
 // Rapid skips are coalesced so only the latest selected track is submitted.
-constexpr std::int64_t kTrackStartPlayingNowMinSecs = 10;
+constexpr std::int64_t kTrackStartPlayingNowMinMs = 10 * 1000;
 
 std::string trackTitle(const Track &track)
 {
@@ -51,13 +51,6 @@ void addArrayIfPresent(muzaiten::native::Json &object, std::string_view key, std
     if (!trimmed.empty()) {
         object[std::string(key)] = muzaiten::native::Json::array({std::move(trimmed)});
     }
-}
-
-std::int64_t currentWallSecs() noexcept
-{
-    return std::chrono::duration_cast<std::chrono::seconds>(
-               std::chrono::system_clock::now().time_since_epoch())
-        .count();
 }
 
 bool parsePositiveInt64(std::string_view text, std::int64_t &out) noexcept
@@ -491,8 +484,7 @@ void ListenBrainzScrobbler::resendNowPlaying()
     }
     // Rate-limit to avoid flooding ListenBrainz when the user rapidly toggles
     // play/pause or the offline switch.
-    const std::int64_t now = currentWallSecs();
-    if (now - m_lastPlayingNowSecs >= kPlayingNowResubmitMinSecs) {
+    if (!m_lastPlayingNow.isValid() || m_lastPlayingNow.elapsedMs() >= kPlayingNowResubmitMinMs) {
         submitPlayingNow(m_currentTrack);
     }
 }
@@ -673,15 +665,14 @@ void ListenBrainzScrobbler::submitPlayingNow(const Track &track)
         {"payload", std::move(payload)},
     };
     if (submitPayload(body, SubmissionKind::PlayingNow)) {
-        m_lastPlayingNowSecs = currentWallSecs();
+        m_lastPlayingNow.start();
         m_announcedPlayingNowPath = track.path;
     }
 }
 
 void ListenBrainzScrobbler::submitPlayingNowForTrackStart(const Track &track)
 {
-    const std::int64_t now = currentWallSecs();
-    if (m_lastPlayingNowSecs == 0 || now - m_lastPlayingNowSecs >= kTrackStartPlayingNowMinSecs) {
+    if (!m_lastPlayingNow.isValid() || m_lastPlayingNow.elapsedMs() >= kTrackStartPlayingNowMinMs) {
         m_hasPendingTrackStartPlayingNow = false;
         m_trackStartPlayingNowTimer.stop();
         submitPlayingNow(track);
@@ -691,7 +682,7 @@ void ListenBrainzScrobbler::submitPlayingNowForTrackStart(const Track &track)
     m_pendingTrackStartPlayingNow = track;
     m_hasPendingTrackStartPlayingNow = true;
     const std::int64_t delayMs = std::max<std::int64_t>(
-        1, (kTrackStartPlayingNowMinSecs - (now - m_lastPlayingNowSecs)) * 1000);
+        1, kTrackStartPlayingNowMinMs - m_lastPlayingNow.elapsedMs());
     m_trackStartPlayingNowTimer.start(static_cast<int>(delayMs));
 }
 

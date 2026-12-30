@@ -885,6 +885,12 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_now_playing_clock
+    SOURCES test_now_playing_clock.cpp
+    LIBS testlib::scrobble
+)
+
+muzaiten_add_native_test(
     TARGET test_scrobble_destinations
     SOURCES test_scrobble_destinations.cpp
     LIBS testlib::scrobble

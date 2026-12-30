@@ -4,6 +4,7 @@
 
 #include "core/Track.h"
 #include "native/BackgroundHttpClient.h"
+#include "native/Deadline.h"
 #include "native/EventLoop.h"
 #include "native/JsonFwd.h"
 #include "native/Signal.h"
@@ -181,7 +182,8 @@ private:
     bool m_hasCurrentTrack = false;
     bool m_playing = false;
     bool m_listenSubmissionInFlight = false;
-    std::int64_t m_lastPlayingNowSecs = 0;
+    // Runs since the last announcement, on a clock that corrections do not move.
+    muzaiten::native::ElapsedTimer m_lastPlayingNow;
     // Path of the track this destination last announced as playing now, so an
     // announcement is made once per track rather than once per settings save.
     std::string m_announcedPlayingNowPath;

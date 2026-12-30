@@ -17,12 +17,12 @@ namespace {
 constexpr int maxScrobblesPerBatch = 50;
 constexpr int authPollIntervalMs = 3000;
 constexpr int maxAuthPollAttempts = 60;
-// Minimum seconds between "now playing" resubmissions on play/resume, to
+// Minimum milliseconds between "now playing" resubmissions on play/resume, to
 // prevent play-pause spam from flooding Last.fm with update requests.
-constexpr std::int64_t kNowPlayingResubmitMinSecs = 30;
-// Minimum seconds between eager "now playing" updates for new track starts.
+constexpr std::int64_t kNowPlayingResubmitMinMs = 30 * 1000;
+// Minimum milliseconds between eager "now playing" updates for new track starts.
 // Rapid skips are coalesced so only the latest selected track is submitted.
-constexpr std::int64_t kTrackStartNowPlayingMinSecs = 10;
+constexpr std::int64_t kTrackStartNowPlayingMinMs = 10 * 1000;
 constexpr int errorTokenNotAuthorized = 14;
 constexpr int errorTokenExpired = 15;
 constexpr std::string_view authRootUrl = "https://www.last.fm/api/auth/";
@@ -117,13 +117,6 @@ void classifyScrobbleDispositions(const std::vector<std::string> &submittedIds, 
             acceptedIds.push_back(submittedIds[i]);
         }
     }
-}
-
-std::int64_t currentWallSecs() noexcept
-{
-    return std::chrono::duration_cast<std::chrono::seconds>(
-               std::chrono::system_clock::now().time_since_epoch())
-        .count();
 }
 
 } // namespace
@@ -567,8 +560,7 @@ void LastFmScrobbler::resendNowPlaying()
     }
     // Rate-limit to avoid flooding Last.fm when the user rapidly toggles
     // play/pause or the offline switch.
-    const std::int64_t now = currentWallSecs();
-    if (now - m_lastNowPlayingSecs >= kNowPlayingResubmitMinSecs) {
+    if (!m_lastNowPlaying.isValid() || m_lastNowPlaying.elapsedMs() >= kNowPlayingResubmitMinMs) {
         submitNowPlaying(m_currentTrack);
     }
 }
@@ -742,15 +734,14 @@ void LastFmScrobbler::submitNowPlaying(const Track &track)
     LastFmApi::addParam(params, "sk", m_sessionKey);
     addCommonTrackParams(params, LastFmApi::scrobbleFromTrack(track, 0));
     if (postParams(std::move(params), RequestKind::NowPlaying)) {
-        m_lastNowPlayingSecs = currentWallSecs();
+        m_lastNowPlaying.start();
         m_announcedNowPlayingPath = track.path;
     }
 }
 
 void LastFmScrobbler::submitNowPlayingForTrackStart(const Track &track)
 {
-    const std::int64_t now = currentWallSecs();
-    if (m_lastNowPlayingSecs == 0 || now - m_lastNowPlayingSecs >= kTrackStartNowPlayingMinSecs) {
+    if (!m_lastNowPlaying.isValid() || m_lastNowPlaying.elapsedMs() >= kTrackStartNowPlayingMinMs) {
         m_hasPendingTrackStartNowPlaying = false;
         m_trackStartNowPlayingTimer.stop();
         submitNowPlaying(track);
@@ -760,7 +751,7 @@ void LastFmScrobbler::submitNowPlayingForTrackStart(const Track &track)
     m_pendingTrackStartNowPlaying = track;
     m_hasPendingTrackStartNowPlaying = true;
     const std::int64_t delayMs = std::max<std::int64_t>(
-        1, (kTrackStartNowPlayingMinSecs - (now - m_lastNowPlayingSecs)) * 1000);
+        1, kTrackStartNowPlayingMinMs - m_lastNowPlaying.elapsedMs());
     m_trackStartNowPlayingTimer.start(static_cast<int>(delayMs));
 }
 

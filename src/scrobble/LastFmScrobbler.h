@@ -5,6 +5,7 @@
 
 #include "core/Track.h"
 #include "native/BackgroundHttpClient.h"
+#include "native/Deadline.h"
 #include "scrobble/LastFmApi.h"
 #include "scrobble/ScrobbleDeliveryStore.h"
 
@@ -172,7 +173,8 @@ private:
     bool m_hasCurrentTrack = false;
     bool m_playing = false;
     bool m_scrobbleSubmissionInFlight = false;
-    std::int64_t m_lastNowPlayingSecs = 0;
+    // Runs since the last announcement, on a clock that corrections do not move.
+    muzaiten::native::ElapsedTimer m_lastNowPlaying;
     // Path of the track last announced as now playing, so an announcement is
     // made once per track rather than once per settings save.
     std::string m_announcedNowPlayingPath;
