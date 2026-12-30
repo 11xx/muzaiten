@@ -227,13 +227,35 @@ public:
                 "INSERT INTO track_neighbors VALUES(10, 30, 2, 0.0, 1, 'cosine-blockwise-v1', 100)").has_value());
         }
 
+        const std::string pinnedPath = dir.filePathString("pinned.sqlite");
+        std::filesystem::copy_file(dbPath, pinnedPath);
+
         // Eligible for automatic one-time provenance backfill
         NT_VERIFY(FeatureStoreProvenance::needsBackfill(dbPathStd));
+        // The desktop keeps the store open, so closing the writer leaves the log.
+        const auto idle = muzaiten::native::SqliteDb::open(dbPath);
+        NT_VERIFY(idle.has_value());
+        NT_VERIFY(idle->hasTable("files"));
         const auto bf = FeatureStoreProvenance::backfill(dbPathStd, {
             {fileAStd, *witA},
             {fileBStd, *witB},
             {fileCStd, *witC},
         });
+        NT_COMPARE(nt::fileSize(dbPathStd + "-wal").value_or(0), 0);
+
+        // A reader's snapshot prevents that. The upgrade succeeds without waiting.
+        {
+            auto reader = muzaiten::native::SqliteDb::open(pinnedPath);
+            NT_VERIFY(reader.has_value());
+            NT_VERIFY(reader->exec("CREATE TABLE unrelated(value INTEGER)").has_value());
+            NT_VERIFY(reader->exec("BEGIN").has_value());
+            NT_VERIFY(reader->hasTable("files"));
+            const auto started = std::chrono::steady_clock::now();
+            const auto pinned = FeatureStoreProvenance::backfill(pinnedPath, {{fileAStd, *witA}});
+            NT_VERIFY2(pinned.error.empty(), pinned.error);
+            NT_COMPARE(pinned.matchedFiles, std::int64_t{1});
+            NT_VERIFY(std::chrono::steady_clock::now() - started < std::chrono::seconds{4});
+        }
         NT_VERIFY2(bf.error.empty(), bf.error);
         NT_VERIFY(bf.attempted);
         NT_COMPARE(bf.matchedFiles, std::int64_t{3});
