@@ -556,11 +556,17 @@ class FakeHost:
                 if deadline is None
                 else deadline
             )
+            undelivered_state = self.session.connection_state() if msg.get("type") == "reply" else None
             self.session.feed_frame("host_to_extension", msg)
-            raw = (json.dumps(msg, separators=(",", ":"), ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
-            if on_before_write is not None:
-                on_before_write()
-            self._write_all_bounded(self._proc.stdin, raw, write_deadline)
+            try:
+                raw = (json.dumps(msg, separators=(",", ":"), ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+                if on_before_write is not None:
+                    on_before_write()
+                self._write_all_bounded(self._proc.stdin, raw, write_deadline)
+            except BaseException:
+                if undelivered_state is not None:
+                    self.session.restore_connection_state(undelivered_state)
+                raise
 
     def _read_stderr_loop(self) -> None:
         assert self._proc is not None and self._proc.stderr is not None

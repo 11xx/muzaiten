@@ -1095,6 +1095,37 @@ class RunnerSelfTests(unittest.TestCase):
         assert isinstance(req_error[0], wire.WireViolation)
         self.assertEqual(req_error[0].code, "HOST_WRITE_TIMEOUT")
 
+    def test_undelivered_connection_reply_is_not_kept(self) -> None:
+        old_scope = ("conn-0001", 1)
+        host = fake_host.FakeHost(
+            self.registry,
+            self.scenario["manifest"],
+            [],
+            granted=["connections"],
+            scenario=self.scenario,
+        )
+        host.session = self._ready_session("connections")
+        session = host.session
+        process = subprocess.Popen([sys.executable, "-IB", "-c", ""], stdin=subprocess.PIPE, bufsize=0)
+        host._proc = process
+        try:
+            process.wait(timeout=10)
+            session.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 1, "method": "connections.open", "deadline_ms": 4000, "params": {"account": "acct-a"}})
+            session.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 1, "result": {"connection": old_scope[0], "generation": old_scope[1]}})
+            session.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 2, "method": "connections.open", "deadline_ms": 4000, "params": {"account": "acct-b"}})
+
+            with self.assertRaises(BrokenPipeError):
+                host._send_frame({"v": 2, "type": "reply", "id": 2, "result": {"connection": "conn-0002", "generation": 1}})
+
+            self.assertEqual(session.active_scope, old_scope)
+            self.assertEqual(session.retired_scopes, set())
+            self.assertEqual(session.connection_accounts, {"conn-0001": "acct-a"})
+            self.assertEqual(session.connection_generations, {"conn-0001": 1})
+        finally:
+            host._proc = None
+            process.stdin.close()
+            host.cleanup()
+
     def test_fix_auth_continuation(self) -> None:
         rep_noop = self.fault_reports["auth-continue-noop"]
         rep_no_lb = self.fault_reports["auth-continue-no-loopback"]
