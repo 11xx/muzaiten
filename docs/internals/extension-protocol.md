@@ -213,8 +213,9 @@ This environment filtering is not a sandbox.
 
 Every message is one JSON object followed by LF. Its `v` field is `1`, and its
 `type` field selects the message. The line limit including LF is 1 MiB.
-The host accepts inbound bulk replies up to 16 MiB for pending
-`actions.invoke` and `playlists.read` requests. Invalid UTF-8, malformed
+The host accepts inbound bulk replies up to 16 MiB for
+`actions.invoke` and `playlists.read` requests that are pending or canceled
+and not yet answered. Several replies may arrive together. Invalid UTF-8, malformed
 JSON, unknown message types, truly unsolicited
 reply identifiers and invalid acknowledgements terminate the process. Standard
 error and extension `log` payloads are drained without recording their content.

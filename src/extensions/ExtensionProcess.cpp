@@ -44,6 +44,11 @@ constexpr std::size_t maxDeferredResourceConsumed = 64;
 constexpr std::int64_t lateReplyMs = 120000;
 constexpr int maxLogFramesPerSecond = 256;
 
+bool isBulkMethod(std::string_view method)
+{
+    return method == "actions.invoke" || method == "playlists.read";
+}
+
 enum class RequestPriorityTier : int {
     Playback = 0,
     Interactive = 1,
@@ -466,6 +471,7 @@ bool ExtensionProcess::start()
     m_inputOffset = 0;
     m_tombstones.clear();
     m_cancelOutstanding.clear();
+    m_canceledBulk.clear();
     m_speculativeWire.clear();
     m_abandonedMedia.clear();
     m_deferredResourceConsumed.clear();
@@ -990,6 +996,7 @@ void ExtensionProcess::terminate(std::int64_t id, Async::Status status, const st
     const bool sent = it->second.sent;
     if (sent) {
         m_cancelOutstanding[id] = now() + 2000;
+        if (isBulkMethod(it->second.method)) m_canceledBulk.insert(id);
         if (it->second.method == "media.resolve"
             && std::ranges::find(m_manifest.status.granted, std::string("lease")) != m_manifest.status.granted.end())
             m_abandonedMedia[id] = it->second.params;
@@ -1157,6 +1164,22 @@ void ExtensionProcess::receiveRequest(const muzaiten::native::Json &message)
     });
 }
 
+// A canceled request can still be answered, so its reply counts until it arrives.
+ExtensionProcess::OutputLimits ExtensionProcess::outputLimits() const
+{
+    OutputLimits limits{defaultLineLimit, 2 * defaultLineLimit};
+    const auto expectReply = [&limits](bool bulk) {
+        const std::size_t line = bulk ? bulkLineLimit : defaultLineLimit;
+        limits.line = std::max(limits.line, line);
+        limits.buffered += line;
+    };
+    for (const auto &[id, pending] : m_pending) {
+        if (pending.sent) expectReply(isBulkMethod(pending.method));
+    }
+    for (const auto &[id, deadline] : m_cancelOutstanding) expectReply(m_canceledBulk.contains(id));
+    return limits;
+}
+
 void ExtensionProcess::handleStdoutChunk(std::string chunk)
 {
     if (m_stopping || m_failureReported) {
@@ -1165,17 +1188,7 @@ void ExtensionProcess::handleStdoutChunk(std::string chunk)
         m_inputOffset = 0;
         return;
     }
-    const auto activeLineLimit = [&] {
-        for (const auto &[wireId, p] : m_pending) {
-            if (p.sent && (p.method == "actions.invoke" || p.method == "playlists.read")) {
-                return bulkLineLimit;
-            }
-        }
-        return defaultLineLimit;
-    };
-    const std::size_t currentLimit = activeLineLimit();
-    const std::size_t buffered = m_input.size() - m_inputOffset;
-    if (chunk.size() + buffered > 2 * currentLimit) {
+    if (chunk.size() + (m_input.size() - m_inputOffset) > outputLimits().buffered) {
         wipeString(chunk);
         wipeString(m_input);
         m_inputOffset = 0;
@@ -1194,14 +1207,6 @@ void ExtensionProcess::readOutput()
         m_inputOffset = 0;
         return;
     }
-    const auto activeLineLimit = [&] {
-        for (const auto &[wireId, p] : m_pending) {
-            if (p.sent && (p.method == "actions.invoke" || p.method == "playlists.read")) {
-                return bulkLineLimit;
-            }
-        }
-        return defaultLineLimit;
-    };
     const auto compactInput = [&] {
         if (m_inputOffset == 0) return;
         if (m_inputOffset >= m_input.size()) {
@@ -1217,7 +1222,7 @@ void ExtensionProcess::readOutput()
     while ((newline = m_input.find('\n', m_inputOffset)) != std::string::npos) {
         const std::size_t lineStart = m_inputOffset;
         const std::size_t lineLen = newline - lineStart;
-        if (lineLen + 1 > activeLineLimit()) {
+        if (lineLen + 1 > outputLimits().line) {
             wipeString(m_input);
             m_inputOffset = 0;
             fail("extension_protocol_error");
@@ -1262,7 +1267,7 @@ void ExtensionProcess::readOutput()
         }
     }
     compactInput();
-    if (m_input.size() - m_inputOffset >= activeLineLimit()) {
+    if (m_input.size() - m_inputOffset >= outputLimits().line) {
         wipeString(m_input);
         m_inputOffset = 0;
         fail("extension_protocol_error");
@@ -1326,6 +1331,7 @@ void ExtensionProcess::receive(const muzaiten::native::Json &message, std::size_
         const Json value = (resultField != nullptr && resultField->is_object()) ? *resultField : Json::object();
         if (m_tombstones.contains(id) || m_cancelOutstanding.contains(id)) {
             m_cancelOutstanding.erase(id);
+            m_canceledBulk.erase(id);
             m_speculativeWire.erase(id);
             Json abandonedParams = Json::object();
             if (const auto abIt = m_abandonedMedia.find(id); abIt != m_abandonedMedia.end()) {
@@ -1341,8 +1347,7 @@ void ExtensionProcess::receive(const muzaiten::native::Json &message, std::size_
         const std::string pendingMethod = pendingIt->second.method;
         const std::int64_t pendingDeadline = pendingIt->second.deadline;
         const Json pendingParams = pendingIt->second.params;
-        const bool isBulkMethod = pendingMethod == "actions.invoke" || pendingMethod == "playlists.read";
-        if (lineBytes > defaultLineLimit && !isBulkMethod) {
+        if (lineBytes > defaultLineLimit && !isBulkMethod(pendingMethod)) {
             fail("extension_protocol_error");
             return;
         }

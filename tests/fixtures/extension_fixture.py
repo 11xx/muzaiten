@@ -43,6 +43,7 @@ def main():
 
     services = None
     grants = set()
+    burst = []
     for line in sys.stdin:
         message = json.loads(line)
         kind = message.get("type")
@@ -88,7 +89,16 @@ def main():
             request = message["id"]
             if options.fault in ("never-reply", "slow-cancel"):
                 continue
-            if options.fault == "late-cancel" and message.get("params", {}).get("hold"):
+            if options.fault in ("late-cancel", "late-bulk-reply") and message.get("params", {}).get("hold"):
+                continue
+            if options.fault == "reply-burst" and message["method"] == "media.resolve":
+                burst.append(request)
+                if len(burst) == 6:
+                    for held in burst:
+                        sys.stdout.write(json.dumps({"v": 1, "type": "reply", "id": held,
+                                                     "result": {"padding": "x" * (900 * 1024)}}) + "\n")
+                    sys.stdout.flush()
+                    (data / "burst-written").touch()
                 continue
             if options.fault == "unknown-reply-id":
                 emit({"type": "reply", "id": request + 100000, "result": {}})
@@ -119,7 +129,11 @@ def main():
         elif kind == "cancel":
             if options.fault == "slow-cancel":
                 time.sleep(3)
-            emit({"type": "reply", "id": message["id"], "error": {"code": "canceled", "message": "Canceled"}})
+            if options.fault == "late-bulk-reply":
+                emit({"type": "reply", "id": message["id"],
+                      "result": {"kind": "enqueue", "items": [], "padding": "x" * (3 * 1024 * 1024)}})
+            else:
+                emit({"type": "reply", "id": message["id"], "error": {"code": "canceled", "message": "Canceled"}})
             emit({"type": "notify", "name": "status", "data": {"state": "ready"}})
         elif kind == "event":
             event = message["data"]
