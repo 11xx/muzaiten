@@ -29,7 +29,8 @@ def run(*args, env=None, status=0, contains=None, input_bytes=None):
     result = subprocess.run(args, env=env, input=input_bytes, capture_output=True, timeout=35)
     assert result.returncode == status, (args, result)
     if contains:
-        assert contains.encode() in result.stderr, (args, result)
+        # A refusal under --json is an object on standard output.
+        assert contains.encode() in (result.stdout if "--json" in args else result.stderr), (args, result)
     elif not status:
         assert not result.stderr, (args, result)
     return result.stdout.decode()
