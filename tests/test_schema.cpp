@@ -34,6 +34,7 @@ public:
         NT_CASE(guessedPlaceholdersFollowVisibilitySetting)
         NT_CASE(upsertsTrackAndQueriesArtist)
         NT_CASE(repeatedScanSessionsReuseArtistsAndAlbums)
+        NT_CASE(artistMusicBrainzIdsSeparateSameNames)
         NT_CASE(dedupMigrationRepointsAndRemovesOnlyTwins)
         NT_CASE(dateZeroMigrationClearsLegacyDates)
         NT_CASE(sortTagsFoldIntoSearchIndex)
@@ -75,6 +76,7 @@ public:
     void guessedPlaceholdersFollowVisibilitySetting();
     void upsertsTrackAndQueriesArtist();
     void repeatedScanSessionsReuseArtistsAndAlbums();
+    void artistMusicBrainzIdsSeparateSameNames();
     void dedupMigrationRepointsAndRemovesOnlyTwins();
     void dateZeroMigrationClearsLegacyDates();
     void sortTagsFoldIntoSearchIndex();
@@ -282,6 +284,76 @@ void SchemaTest::repeatedScanSessionsReuseArtistsAndAlbums()
     NT_COMPARE(queryInt("SELECT COUNT(*) FROM albums"), albumCount);
     NT_COMPARE(artistCount, 1);
     NT_COMPARE(albumCount, 1);
+}
+
+void SchemaTest::artistMusicBrainzIdsSeparateSameNames()
+{
+    nt::TempDir temp;
+    NT_VERIFY(temp.isValid());
+
+    Database database(uniqueConn("schema-artist-mbid-"));
+    NT_VERIFY2(database.open(temp.filePathString("library.sqlite")), database.lastError());
+    const auto queryText = [&](std::string_view sql) -> std::string {
+        auto q = database.sqliteDb().prepare(sql);
+        if (!q) return "error";
+        auto r = q->step();
+        return (r && *r) ? SqlUtil::columnString(*q, 0) : "none";
+    };
+    const std::string firstId = "11111111-1111-4111-8111-111111111111";
+    const std::string secondId = "22222222-2222-4222-8222-222222222222";
+
+    // A library whose artists have no ID yet.
+    Track first = makeTrack(temp, "01.flac", -1);
+    Track second = makeTrack(temp, "02.flac", -1);
+    Track untagged = makeTrack(temp, "03.flac", -1);
+    for (const Track &track : {first, second, untagged}) {
+        NT_VERIFY2(database.upsertTrack(track), database.lastError());
+    }
+    NT_COMPARE(queryText("SELECT COUNT(*) FROM artists"), std::string("1"));
+    const std::string artistRow = queryText("SELECT id FROM artists");
+    const std::string albumRow = queryText("SELECT id FROM albums");
+
+    first.musicBrainz.albumArtistId = firstId;
+    second.musicBrainz.albumArtistId = secondId;
+    // The second pass reads every file from the shared row's point of view,
+    // the third one reuses what the second one stored.
+    for (int pass = 0; pass < 2; ++pass) {
+        database.beginScanSession();
+        for (const Track &track : {first, second, untagged}) {
+            NT_VERIFY2(database.upsertTrack(track), database.lastError());
+        }
+        database.endScanSession();
+        NT_COMPARE(queryText("SELECT COUNT(*) FROM artists"), std::string("2"));
+        NT_COMPARE(queryText("SELECT COUNT(*) FROM albums"), std::string("2"));
+        // The existing row takes the first ID and keeps its album.
+        NT_COMPARE(queryText("SELECT musicbrainz_artist_id FROM artists WHERE id = " + artistRow), firstId);
+        NT_COMPARE(queryText("SELECT album_id FROM tracks WHERE filename = '01.flac'"), albumRow);
+        NT_COMPARE(queryText("SELECT a.musicbrainz_artist_id FROM tracks t JOIN albums b ON b.id = t.album_id "
+                             "JOIN artists a ON a.id = b.album_artist_id WHERE t.filename = '02.flac'"), secondId);
+        NT_COMPARE(queryText("SELECT COUNT(*) FROM tracks WHERE album_id IS NULL"), std::string("0"));
+    }
+
+    // The track artist's ID stands for the album artist only under the same name.
+    Track solo = makeTrack(temp, "04.flac", -1);
+    solo.artistName = solo.albumArtistName = "Solo";
+    solo.musicBrainz.artistId = firstId;
+    NT_VERIFY2(database.upsertTrack(solo), database.lastError());
+    NT_COMPARE(queryText("SELECT musicbrainz_artist_id FROM artists WHERE name = 'Solo'"), firstId);
+    Track guest = makeTrack(temp, "05.flac", -1);
+    guest.albumArtistName = "Various Artists";
+    guest.musicBrainz.artistId = secondId;
+    NT_VERIFY2(database.upsertTrack(guest), database.lastError());
+    NT_COMPARE(queryText("SELECT COUNT(*) FROM artists WHERE name = 'Various Artists' AND musicbrainz_artist_id IS NULL"),
+               std::string("1"));
+    // A file that names no artist gives its ID to nobody.
+    Track nameless = makeTrack(temp, "06.flac", -1);
+    nameless.musicBrainz.artistId = firstId;
+    for (const char *name : {"", "[unknown artist]"}) {
+        nameless.artistName = nameless.albumArtistName = name;
+        NT_VERIFY2(database.upsertTrack(nameless), database.lastError());
+    }
+    NT_COMPARE(queryText("SELECT COUNT(*) FROM artists WHERE name LIKE '[unknown%' AND musicbrainz_artist_id IS NULL"),
+               std::string("2"));
 }
 
 void SchemaTest::dedupMigrationRepointsAndRemovesOnlyTwins()
