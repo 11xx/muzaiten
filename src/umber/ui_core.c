@@ -8739,6 +8739,7 @@ static void clear_history_pending_sel(mzt_history_pane *pane) {
     free(pane->pending_sel);
     pane->pending_sel = NULL;
     pane->pending_sel_count = 0U;
+    pane->pending_sel_rows = 0U;
     pane->has_pending_anchor = false;
     pane->has_pending_focus = false;
     pane->pending_sel_serial = 0;
@@ -8778,6 +8779,8 @@ static void capture_history_pending_sel(mzt_history_pane *pane, const mzt_ipc_st
                 if (sel[i] < st->history_count && history_row_key_valid(&st->history_rows[sel[i]])) {
                     pane->pending_sel[pane->pending_sel_count++] =
                         history_row_make_key(&st->history_rows[sel[i]]);
+                    /* New listens push the row down a little. */
+                    if (sel[i] + 25U > pane->pending_sel_rows) pane->pending_sel_rows = sel[i] + 25U;
                 }
             }
         }
@@ -8811,6 +8814,7 @@ void mzt_history_apply_pending_selection(mzt_history_pane *pane, const mzt_ipc_s
         clear_history_pending_sel(pane);
         return;
     }
+    if (st->history_has_more && st->history_count < pane->pending_sel_rows) return;
     size_t *matched = pane->pending_sel_count > 0U
         ? (size_t *)malloc(pane->pending_sel_count * sizeof(*matched))
         : NULL;
@@ -8901,8 +8905,11 @@ void mzt_ui_sync_history(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         } else {
             /* In-place refresh on live scrobble updates: keep scroll position
              * and remap selection by listen ID once the refreshed rows arrive. */
-            capture_history_pending_sel(pane, st);
+            if (!pane->pending_sel_active || ush_selection_count(pane->selection) > 0U)
+                capture_history_pending_sel(pane, st);
             ush_selection_clear(pane->selection);
+            /* Only the first page comes back at once. Hold the place until the others follow. */
+            if (pane == &ui->history_view && st->history_count > 200U) ui->history_scroll_restore = true;
         }
         if (!skip_history_fetch) {
             (void)mzt_ipc_fetch_history(ipc, 0, 200, "", destinations, dest_count);
@@ -8929,7 +8936,9 @@ void mzt_ui_sync_history(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         const mzt_history_scroll *scroll = &pane->tabs[0];
         int row_height = ui->layout.history_row_height >= 18 ? ui->layout.history_row_height : 20;
         double end = (scroll->y + (double)scroll->viewport.height) / (double)row_height;
-        if (scroll->viewport.height > 0.0f && st->history_count > 0U && end + 24.0 >= (double)st->history_count) {
+        bool wanted = end + 24.0 >= (double)st->history_count ||
+            (pane->pending_sel_active && st->history_count < pane->pending_sel_rows);
+        if (scroll->viewport.height > 0.0f && st->history_count > 0U && wanted) {
             (void)mzt_ipc_fetch_history(ipc, (int)st->history_count, 200, "", destinations, dest_count);
         }
     }
