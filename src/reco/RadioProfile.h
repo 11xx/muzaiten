@@ -34,6 +34,8 @@ public:
     // When no profile file exists yet, a valid legacy scoring-weight JSON value
     // seeds Default before the store is persisted. Callers obtain that value
     // from the library database; subsequent loads ignore it.
+    // Returns false and holds factory defaults when the file cannot be used. The
+    // next save() first keeps that file as radio-profiles.json.damaged.
     bool load(std::string_view legacyWeightsJson = {}, bool persistLegacy = true);
     bool save() const;
 
@@ -71,8 +73,12 @@ private:
     void ensureHistory(const std::string &name, const RadioProfile &profile);
     void pushActiveSnapshot();
     void restoreFactoryDefaults();
+    bool rejectStorage();
+    bool keepRejectedStorage() const;
 
     std::vector<RadioProfile> m_profiles;
     std::string m_activeProfileName;
+    // Set while storagePath() holds a file this store could not use.
+    mutable bool m_storageRejected = false;
     std::unordered_map<std::string, History> m_histories;
 };
