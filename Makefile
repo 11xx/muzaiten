@@ -15,6 +15,10 @@ override MUZAITEN_LASTFM_SHARED_SECRET := $(value MUZAITEN_LASTFM_SHARED_SECRET)
 endif
 -include .env
 
+# Targets share one build directory, so -j must not run them side by side.
+# CMake chooses the number of compile jobs itself.
+.NOTPARALLEL:
+
 .PHONY: help configure build build-release seed-build rebuild prepare-landing test test-all test-asan test-release smoke run dev install uninstall clean distclean
 
 BUILD_DIR                  ?= build
