@@ -1219,6 +1219,13 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_core_move_batches
+    SOURCES test_core_move_batches.cpp
+    LIBS testlib::runtime testlib::domain PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET}
+    TIMEOUT 120
+)
+
+muzaiten_add_native_test(
     TARGET test_core_chromaprint_evidence
     SOURCES test_core_chromaprint_evidence.cpp
     LIBS testlib::runtime testlib::domain testlib::audio_fingerprint PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET}
