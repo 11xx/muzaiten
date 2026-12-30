@@ -76,6 +76,27 @@ muzaiten shuffle queue
   `start-mix rediscovery` or `start-mix deepcuts`. Inspect picks with `radio-reasons --json`.
   `stop-radio` keeps the queue.
 
+### Follow the player
+
+```sh
+muzaiten watch
+muzaiten watch --json --retry
+```
+
+`watch` prints the first line of `status` now and again whenever it
+changes. With `--json`, each line is the object that `status --json`
+prints. A line follows every change of song, state, position, volume or
+queue, and nothing is printed while a song simply plays on. To show the
+time, count on from `elapsed` while `state` is `playing`.
+
+`watch` ends when the player closes. With `--retry` it prints
+`not running` or `{"ok":false,"running":false}` and waits for the player
+to come back, which suits a status bar.
+
+```sh
+muzaiten watch --retry | while read -r line; do notify-send "$line"; done
+```
+
 ### History
 
 `muzaiten scrobble-backfill listenbrainz` imports listens and
