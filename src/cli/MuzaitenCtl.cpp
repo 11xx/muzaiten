@@ -4669,8 +4669,9 @@ int main(int argc, char **argv) try
     }
 
     const auto generation = StoreGeneration::process();
-    if (const auto core = generation.selectedCore())
-        args["store_generation"] = core->generationId().text();
+    // The older storage has no name. Sending that too lets a player on Core refuse.
+    const auto core = generation.selectedCore();
+    args["store_generation"] = core ? core->generationId().text() : std::string();
     const std::string stateDirStd = AppPaths::stateDir(generation.profile(), true);
     const std::string stateDir = stateDirStd;
     const std::string encodedServerPath = IpcSocket::serverPath(stateDirStd);
