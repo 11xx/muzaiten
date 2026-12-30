@@ -33,6 +33,9 @@ per level. For example, on the `tab files` line set `layout=covers` to
 start with folder artwork. Editing the file takes precedence over
 adjustments saved against its earlier contents.
 
+The `skin=` value on the first line is the name of the skin file without
+`.skin`. Write a space in the name as `%20`, for example `skin=My%20Skin`.
+
 ## Skins
 
 Choose **Settings > Theme: Light**, **Theme: Dark** or **Theme: System
