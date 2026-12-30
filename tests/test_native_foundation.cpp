@@ -155,6 +155,38 @@ void testEventLoopTimersAndPost()
     CHECK(secondRunWorked);
 }
 
+// Several timers can fall due before the loop gets to run. Cancelling one from
+// the callback of another must still stop it.
+void testEventLoopCancelsTimerOfSameBatch()
+{
+    EventLoop loop;
+    bool cancelled = false;
+    bool cancelledFired = false;
+    bool laterFired = false;
+    EventLoop::TimerId victim = 0;
+
+    loop.scheduleAfter(std::chrono::milliseconds(1), [&]() { cancelled = loop.cancelTimer(victim); });
+    victim = loop.scheduleAfter(std::chrono::milliseconds(2), [&]() { cancelledFired = true; });
+    loop.scheduleAfter(std::chrono::milliseconds(3), [&]() { laterFired = true; });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+    while (loop.runOnce(0)) {
+    }
+    CHECK(cancelled);
+    CHECK(!cancelledFired);
+    CHECK(laterFired);
+    CHECK(!loop.cancelTimer(victim));
+    CHECK(loop.timerHeapSize() == 0);
+
+    // A one-shot timer is no longer pending while its own callback runs.
+    EventLoop::TimerId self = 0;
+    bool selfCancelled = true;
+    self = loop.scheduleAfter(std::chrono::milliseconds(0), [&]() { selfCancelled = loop.cancelTimer(self); });
+    while (loop.runOnce(0)) {
+    }
+    CHECK(!selfCancelled);
+}
+
 void testEventLoopFdWatchAndAliveGuard()
 {
     EventLoop loop;
@@ -2578,6 +2610,7 @@ int main()
 
     const TestCase cases[] = {
         {"EventLoop timers and cross-thread post", &testEventLoopTimersAndPost},
+        {"EventLoop cancels a timer of the same batch", &testEventLoopCancelsTimerOfSameBatch},
         {"EventLoop FD watch and AliveGuard", &testEventLoopFdWatchAndAliveGuard},
         {"ThreadPool", &testThreadPool},
         {"SqliteDb", &testSqliteDb},
