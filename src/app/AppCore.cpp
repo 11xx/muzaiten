@@ -1159,11 +1159,16 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
                 if (m_operationalScrobbles) m_operationalScrobbles->settingsMirror()->flush(m_alive.token(), stored);
             });
         };
+        const auto drainHistoryEvents = [this, flushStores] {
+            if (m_historyEventsInFlight == 0 && m_waitingHistoryEvents.empty()) return flushStores();
+            m_historyEventsDrained = flushStores;
+            pumpHistoryEvents();
+        };
         if (m_ratingContextInFlight || !m_pendingRatingContextRecords.empty()) {
-            m_ratingContextDrained = flushStores;
+            m_ratingContextDrained = drainHistoryEvents;
             pumpRatingContextRecords();
         } else {
-            flushStores();
+            drainHistoryEvents();
         }
     };
 

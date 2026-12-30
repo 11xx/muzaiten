@@ -13,6 +13,7 @@
 #include "projections/HistoryAffinityProjection.h"
 
 #include <algorithm>
+#include <chrono>
 #include <format>
 
 StoreFile AppCore::legacyHistoryFile() const
@@ -270,12 +271,52 @@ bool AppCore::recordSelectedHistoryEvent(std::string kind, const muzaiten::nativ
     using namespace muzaiten::domain;
     using muzaiten::musicdata::TypeId;
     if (!m_catalogueOwner) return false;
-    auto sent = m_catalogueOwner->submit(m_alive.token(), HistoryRuntimeRecord{TypeId::mint("evidence").format(),
-        std::move(kind), muzaiten::native::dumpJson(body)}, [this](CoreResult<void> result) {
-            if (!result) historyFailed(result.error().detail);
-        });
-    if (!sent) historyFailed(sent.error().detail);
-    return bool(sent);
+    HistoryRuntimeRecord event{TypeId::mint("evidence").format(), std::move(kind), muzaiten::native::dumpJson(body)};
+    if (event.body.size() > CatalogueBatch::maxRecordBytes) {
+        historyFailed("History event exceeds the byte limit");
+        return false;
+    }
+    m_waitingHistoryEvents.push_back(std::move(event));
+    pumpHistoryEvents();
+    return true;
+}
+
+void AppCore::pumpHistoryEvents()
+{
+    using namespace muzaiten::domain;
+    while (!m_waitingHistoryEvents.empty() && m_historyEventsInFlight < kHistoryEventsInFlight) {
+        if (!m_catalogueOwner) {
+            m_waitingHistoryEvents.clear();
+            historyFailed("Generation owner is unavailable");
+            break;
+        }
+        const auto sent = m_catalogueOwner->submit(m_alive.token(), m_waitingHistoryEvents.front(),
+            [this](CoreResult<void> result) {
+                --m_historyEventsInFlight;
+                if (!result) historyFailed(result.error().detail);
+                pumpHistoryEvents();
+            });
+        if (sent) {
+            ++m_historyEventsInFlight;
+        } else if (sent.error().code == CoreErrorCode::Busy) {
+            // Other History commands hold every place. A completed event
+            // resumes the queue; with none in flight, only time does.
+            if (m_historyEventsInFlight == 0 && !m_historyEventRetryScheduled) {
+                m_historyEventRetryScheduled = true;
+                m_loop->scheduleAfter(std::chrono::milliseconds(10), [this, alive = m_alive.token()] {
+                    if (!alive) return;
+                    m_historyEventRetryScheduled = false;
+                    pumpHistoryEvents();
+                });
+            }
+            return;
+        } else {
+            historyFailed(sent.error().detail);
+        }
+        m_waitingHistoryEvents.pop_front();
+    }
+    if (m_waitingHistoryEvents.empty() && m_historyEventsInFlight == 0 && m_historyEventsDrained)
+        std::exchange(m_historyEventsDrained, {})();
 }
 
 namespace {

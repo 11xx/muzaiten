@@ -741,6 +741,15 @@ private:
     std::function<void()> m_ratingContextDrained;
     void pumpRatingContextRecords();
 
+    // One action can produce more events than the History writer accepts at
+    // once. They wait here, in order, and leave room for a listen.
+    static constexpr unsigned kHistoryEventsInFlight = 4;
+    std::deque<muzaiten::domain::HistoryRuntimeRecord> m_waitingHistoryEvents;
+    unsigned m_historyEventsInFlight = 0;
+    bool m_historyEventRetryScheduled = false;
+    std::function<void()> m_historyEventsDrained;
+    void pumpHistoryEvents();
+
     struct LegacyIdentityReconcileRun;
     std::atomic<bool> m_legacyIdentityIdle{true};
     bool m_legacyIdentityReconciling = false;

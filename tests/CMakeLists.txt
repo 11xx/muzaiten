@@ -1260,6 +1260,13 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_history_event_burst
+    SOURCES test_history_event_burst.cpp
+    LIBS testlib::runtime
+    TIMEOUT 60
+)
+
+muzaiten_add_native_test(
     TARGET test_radio_start_preparation
     SOURCES test_radio_start_preparation.cpp
     LIBS testlib::runtime
