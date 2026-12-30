@@ -298,6 +298,11 @@ limit. Over-budget groups stay pending until the input, selection or
 limit changes. Scan the selected source directories to apply updated
 controls and reacquire missing proof.
 
+Identical copies settle by content key. For this policy the revision limit
+bounds one commit, and keys that do not fit follow in further commits of the
+same scan. A single key over the limit is withheld until a selected root is
+scanned again or the limit changes.
+
 Recording membership is indexed from the particular successful capture,
 including an affirmative retag that removes or replaces a key. The
 writer checks the committed walk and filesystem identity of each root
