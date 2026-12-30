@@ -279,6 +279,7 @@ public:
         NT_CASE(unresolvedPinnedCandidateLeavesConstraintsUntouched)
         NT_CASE(artistThrottleNeverPicksSameArtistConsecutively)
         NT_CASE(albumCapLimitsTracksPerAlbum)
+        NT_CASE(albumCapIgnoresFilesWithoutAlbumTag)
         NT_CASE(songKeyDedupUsesRecordingMbid)
         NT_CASE(songKeyDedupFallsBackToArtistTitle)
         NT_CASE(albumCapUsesReleaseGroupKey)
@@ -432,6 +433,7 @@ public:
     void unresolvedPinnedCandidateLeavesConstraintsUntouched();
     void artistThrottleNeverPicksSameArtistConsecutively();
     void albumCapLimitsTracksPerAlbum();
+    void albumCapIgnoresFilesWithoutAlbumTag();
     void songKeyDedupUsesRecordingMbid();
     void songKeyDedupFallsBackToArtistTitle();
     void albumCapUsesReleaseGroupKey();
@@ -1990,6 +1992,23 @@ void RadioTest::albumCapLimitsTracksPerAlbum()
         }
     }
     NT_VERIFY2(albumCount <= 2, "more than two tracks from one album in a session");
+}
+
+void RadioTest::albumCapIgnoresFilesWithoutAlbumTag()
+{
+    // The scanner titles an untagged album "[unknown album]"; other sources
+    // leave it empty. Neither names an album the songs have in common.
+    for (const std::string_view album : {"[unknown album]", ""}) {
+        std::vector<TrackScorer::Candidate> pool;
+        for (int i = 0; i < 12; ++i) {
+            const std::string artist = "artist" + std::to_string(i % 4);
+            pool.push_back(makeCandidate("/loose" + std::to_string(i), artist, {std::string("rock")}, 2000, -1, false,
+                                         FoldKey::albumGroupKey({}, i < 6 ? artist : std::string("various artists"), album)));
+        }
+        std::mt19937_64 rng(999u);
+        RadioSession session(pool, {}, {}, 30, 1'000'000'000, &rng);
+        NT_COMPARE(session.nextTracks(12, {}, resolvePathToTrack).size(), std::size_t{12});
+    }
 }
 
 void RadioTest::songKeyDedupUsesRecordingMbid()

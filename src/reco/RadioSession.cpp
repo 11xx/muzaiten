@@ -50,6 +50,8 @@ std::unordered_set<std::string> recentArtistTokens(const std::vector<std::string
 // Hard sequencing throttles (enforced before scoring, not as score terms).
 constexpr int kThrottleArtists = 3;   // no artist within the last 3 picks/plays
 constexpr int kAlbumCap = 2;          // at most 2 tracks per album per session
+// The scanner's title for a file without an album tag, as it appears in an album key.
+constexpr std::string_view kUntaggedAlbumSuffix = "\n[unknown album]";
 // Caps failed resolver lookups per nextTracks() call so an unresolvable pool
 // cannot stall the runtime thread with unbounded work.
 constexpr int kMaxFailedResolutionsPerCall = 64;
@@ -590,6 +592,14 @@ int lookupCount(const std::unordered_map<std::string, int> &map, const std::stri
 {
     const auto it = map.find(key);
     return it != map.end() ? it->second : 0;
+}
+
+// Files without an album tag share a key without sharing an album, so the cap
+// does not apply to them.
+bool albumCapReached(const std::unordered_map<std::string, int> &counts, const std::string &albumKey)
+{
+    return !albumKey.empty() && !albumKey.ends_with('\n') && !albumKey.ends_with(kUntaggedAlbumSuffix)
+        && lookupCount(counts, albumKey) >= kAlbumCap;
 }
 
 TrackScorer::Affinity lookupAffinity(
@@ -1143,7 +1153,7 @@ std::vector<Track> RadioSession::nextTracks(int count, const std::unordered_set<
                 && (m_usedSongKeys.contains(candidate.songKey) || excludedSongKeys.contains(candidate.songKey))) {
                 continue;
             }
-            if (lookupCount(m_albumCounts, candidate.albumKey) >= kAlbumCap) {
+            if (albumCapReached(m_albumCounts, candidate.albumKey)) {
                 continue;
             }
             batchScored.emplace_back(
@@ -1246,7 +1256,7 @@ std::vector<Track> RadioSession::nextTracks(int count, const std::unordered_set<
                         && FoldKey::artistsOverlap(candidate.artistFolded, throttled)) {
                         continue;
                     }
-                    if (lookupCount(m_albumCounts, candidate.albumKey) >= kAlbumCap) {
+                    if (albumCapReached(m_albumCounts, candidate.albumKey)) {
                         continue;
                     }
                     topWindow.push_back(entry);
@@ -1316,7 +1326,7 @@ std::vector<Track> RadioSession::nextTracks(int count, const std::unordered_set<
             if (!candidate.artistFolded.empty() && FoldKey::artistsOverlap(candidate.artistFolded, throttled)) {
                 continue;
             }
-            if (lookupCount(m_albumCounts, candidate.albumKey) >= kAlbumCap) {
+            if (albumCapReached(m_albumCounts, candidate.albumKey)) {
                 continue;
             }
             scored.emplace_back(
