@@ -1562,6 +1562,7 @@ mzt_renderer *mzt_renderer_create(mzt_backend_pref pref, int width, int height,
         hcfg.faces = r->faces;
         hcfg.face_count = (size_t)r->face_count;
         hcfg.text_optics = r->text_optics;
+        hcfg.pipeline_cache_dir = r->cache_dir;
 
         ush_status hs = ush_host_open(&hcfg, &r->host);
         if (hs == USH_OK && r->host != NULL) {
