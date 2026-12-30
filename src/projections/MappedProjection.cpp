@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -300,6 +301,49 @@ bool preadExact(int fd, void *buf, std::size_t count, off_t offset) noexcept
         done += static_cast<std::size_t>(n);
     }
     return true;
+}
+
+enum class LockedRead { Unavailable, Short, Complete };
+
+// Reads the first bytes of a file that SQLite may hold locks on. Closing any
+// descriptor of a file drops every POSIX lock this process has on it, and with
+// them the protection of open SQLite connections. The descriptor therefore
+// stays open until the file has been deleted, which SQLite only does to a
+// sidecar once its last connection is gone.
+LockedRead readLockedFile(const std::string &path, void *out, std::size_t size, struct stat *infoOut = nullptr)
+{
+    struct Held {
+        dev_t device;
+        ino_t inode;
+        int fd;
+    };
+    static std::mutex mutex;
+    static auto &held = *new std::vector<Held>; // outlives threads that stamp during exit
+
+    struct stat named{};
+    if (::stat(path.c_str(), &named) != 0 || !S_ISREG(named.st_mode)) return LockedRead::Unavailable;
+
+    std::scoped_lock lock(mutex);
+    auto it = std::ranges::find_if(held, [&](const Held &h) {
+        return h.device == named.st_dev && h.inode == named.st_ino;
+    });
+    if (it == held.end()) {
+        std::erase_if(held, [](const Held &h) {
+            struct stat info{};
+            if (::fstat(h.fd, &info) != 0 || info.st_nlink > 0) return false;
+            ::close(h.fd);
+            return true;
+        });
+        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return LockedRead::Unavailable;
+        it = held.insert(held.end(), {named.st_dev, named.st_ino, fd});
+    }
+
+    struct stat info{};
+    if (::fstat(it->fd, &info) != 0 || !S_ISREG(info.st_mode)) return LockedRead::Unavailable;
+    if (infoOut) *infoOut = info;
+    if (info.st_size < static_cast<off_t>(size) || !preadExact(it->fd, out, size, 0)) return LockedRead::Short;
+    return LockedRead::Complete;
 }
 
 std::atomic<std::uint64_t> g_tempCounter{0};
@@ -745,14 +789,11 @@ std::string sqliteFileStamp(std::string_view dbPath)
 {
     const std::string encoded = encodePath(dbPath);
     if (encoded.empty()) return {};
-    const int fd = ::open(encoded.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return {};
     struct stat st{};
     unsigned char hdr[100]{};
-    const bool statOk = (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode));
-    const bool hdrOk = statOk && st.st_size >= 100 && preadExact(fd, hdr, sizeof(hdr), 0);
-    ::close(fd);
-    if (!statOk) return {};
+    const auto main = readLockedFile(encoded, hdr, sizeof(hdr), &st);
+    if (main == LockedRead::Unavailable) return {};
+    const bool hdrOk = main == LockedRead::Complete;
 
     std::uint32_t changeCounter = 0;
     std::uint32_t pageCount = 0;
@@ -794,13 +835,9 @@ std::string sqliteFileStamp(std::string_view dbPath)
             // stamp while concurrent readers updating WalCkptInfo read-mark
             // slots at offset >= 96 do not invalidate the stamp.
             const std::string shmEncoded = encoded + "-shm";
-            const int shmFd = ::open(shmEncoded.c_str(), O_RDONLY | O_CLOEXEC);
-            if (shmFd >= 0) {
-                std::byte shmHdr[96]{};
-                if (preadExact(shmFd, shmHdr, sizeof(shmHdr), 0)) {
-                    wh.update(std::span(shmHdr, sizeof(shmHdr)));
-                }
-                ::close(shmFd);
+            std::byte shmHdr[96]{};
+            if (readLockedFile(shmEncoded, shmHdr, sizeof(shmHdr)) == LockedRead::Complete) {
+                wh.update(std::span(shmHdr, sizeof(shmHdr)));
             }
             walFingerprint = wh.digest();
         }

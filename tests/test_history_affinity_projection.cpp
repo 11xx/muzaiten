@@ -335,8 +335,10 @@ public:
         }));
 
         // Let the lazy History lane close history.sqlite after writes.
-        const std::string canonicalHistory = canonicalPathString(historyPath.filePath());
-        NT_VERIFY(nt::waitFor([&] { return countOpenFdsMatching(canonicalHistory) == 0; }, 5000));
+        // An open connection keeps the log open. The database file itself can stay
+        // open for the freshness stamp.
+        const std::string historyLog = canonicalPathString(historyPath.filePath()) + "-wal";
+        NT_VERIFY(nt::waitFor([&] { return countOpenFdsMatching(historyLog) == 0; }, 5000));
 
         auto core = CoreStore::open(historyPath.corePath());
         NT_VERIFY(core.has_value());
@@ -349,7 +351,7 @@ public:
         // Cold compile: builds history-affinity.idx and maps it.
         const auto compiled = openOrCompileHistoryAffinity(historyPath, *core, &pathToFile);
         NT_VERIFY2(compiled.ok && compiled.snapshot != nullptr, compiled.error);
-        NT_COMPARE(countOpenFdsMatching(canonicalHistory), 0);
+        NT_COMPARE(countOpenFdsMatching(historyLog), 0);
 
         const std::vector<AffinityTrackTarget> library = {
             {"/music/a.flac", fileA, canonA, canonA, "song-a"},
@@ -398,7 +400,7 @@ public:
         const auto warm = openOrCompileHistoryAffinity(historyPath, *core, &pathToFile);
         NT_VERIFY(warm.ok && warm.snapshot != nullptr);
         NT_COMPARE(warm.stamp, compiled.stamp);
-        NT_COMPARE(countOpenFdsMatching(canonicalHistory), 0);
+        NT_COMPARE(countOpenFdsMatching(historyLog), 0);
 
         // Live HistoryAffinityDelta overlay: records a live play + live forget.
         HistoryAffinityDelta delta;
