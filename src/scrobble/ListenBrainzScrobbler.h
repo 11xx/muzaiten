@@ -14,6 +14,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 // Uploads the shared local listen history (ListenHistoryStore) to one
@@ -71,7 +72,8 @@ public:
     // playing. Used when uploads are re-enabled (leaving offline mode) so the
     // service reflects what is playing now without waiting for the next track.
     void resendNowPlaying();
-    // Drain unsent history listens in batches, respecting service limits.
+    // Drain unsent history listens in batches, respecting service limits. Listens
+    // the server refused are tried again only when nothing else is waiting.
     void uploadBacklog();
     // Check a token against a server's validate-token endpoint and report the
     // username. Destination, URL, and token are all explicit so a single
@@ -89,6 +91,8 @@ public:
 
 private:
     void submitPendingTrackStartPlayingNow();
+    void drainBacklog(bool retryRefused);
+    void handleRefusedListens(const std::vector<std::string> &submittedIds, int status);
     enum class SubmissionKind {
         PlayingNow,
         Listen,
@@ -188,4 +192,10 @@ private:
     Track m_pendingTrackStartPlayingNow;
     bool m_hasPendingTrackStartPlayingNow = false;
     int m_consecutiveFailures = 0;
+    // A server refuses a whole submission because of one listen in it. Smaller
+    // batches find that listen, which then stays pending without holding up the
+    // others.
+    int m_batchLimit = 0;
+    int m_refusedInARow = 0;
+    std::unordered_set<std::string> m_refusedIds;
 };

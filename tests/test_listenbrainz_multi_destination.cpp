@@ -69,13 +69,19 @@ public:
                     return;
                 }
 
+                int status = m_status;
                 if (head.starts_with("POST")) {
                     ++m_submitCount;
                     m_bodies.push_back(buffer.substr(headerEnd + 4, static_cast<std::size_t>(std::max(0, declared))));
+                    if (!m_refusedText.empty() && m_bodies.back().find(m_refusedText) != std::string::npos) {
+                        status = 400;
+                    } else if (status == 200) {
+                        m_acceptedBodies.push_back(m_bodies.back());
+                    }
                 }
-                const std::string body = m_status == 200 ? std::string(R"({"status":"ok","valid":true})")
-                                                         : std::string(R"({"code":401,"error":"Invalid token"})");
-                socket->write("HTTP/1.1 " + std::to_string(m_status) + " X\r\n"
+                const std::string body = status == 200 ? std::string(R"({"status":"ok","valid":true})")
+                                                       : std::string(R"({"code":401,"error":"Invalid token"})");
+                socket->write("HTTP/1.1 " + std::to_string(status) + " X\r\n"
                               "Content-Type: application/json\r\n"
                               "Content-Length: " + std::to_string(body.size()) + "\r\n"
                               "Connection: close\r\n\r\n" + body);
@@ -98,12 +104,27 @@ public:
     int submitCount() const { return m_submitCount; }
     const std::vector<std::string> &submittedBodies() const { return m_bodies; }
     void setStatus(int status) { m_status = status; }
+    // Refuses, like ListenBrainz, a whole submission that contains this text.
+    void refuseSubmissionsWith(std::string text) { m_refusedText = std::move(text); }
+    int timesAccepted(std::string_view title) const
+    {
+        const std::string needle = "\"track_name\":\"" + std::string(title) + "\"";
+        int count = 0;
+        for (const std::string &body : m_acceptedBodies) {
+            for (std::size_t at = body.find(needle); at != std::string::npos; at = body.find(needle, at + 1)) {
+                ++count;
+            }
+        }
+        return count;
+    }
 
 private:
     nt::TestTcpServer m_server;
     int m_status = 200;
     int m_submitCount = 0;
     std::vector<std::string> m_bodies;
+    std::vector<std::string> m_acceptedBodies;
+    std::string m_refusedText;
     std::vector<std::shared_ptr<nt::TestSocket>> m_sockets;
     std::unordered_map<nt::TestSocket *, std::string> m_buffers;
 };
@@ -218,6 +239,8 @@ public:
         NT_CASE(validationReportsPerDestination)
         NT_CASE(anUnansweredTestIsNotARejection)
         NT_DATA_CASE(transientFailuresDoNotDisableADestination)
+        NT_CASE(oneRefusedListenDoesNotHoldUpOrDisableADestination)
+        NT_CASE(aServerThatRefusesEveryListenIsNotFlooded)
         NT_CASE(enablingMidTrackAnnouncesWhatIsPlaying)
         NT_CASE(adoptingTheSameTrackTwiceAnnouncesItOnce)
         NT_CASE(inFlightListenBrainzDeduplicatesAcrossDisconnectAndOfflineToggle)
@@ -249,6 +272,8 @@ public:
     void anUnansweredTestIsNotARejection();
     void transientFailuresDoNotDisableADestination_data();
     void transientFailuresDoNotDisableADestination();
+    void oneRefusedListenDoesNotHoldUpOrDisableADestination();
+    void aServerThatRefusesEveryListenIsNotFlooded();
     void enablingMidTrackAnnouncesWhatIsPlaying();
     void adoptingTheSameTrackTwiceAnnouncesItOnce();
     void inFlightListenBrainzDeduplicatesAcrossDisconnectAndOfflineToggle();
@@ -396,6 +421,89 @@ void ListenBrainzMultiDestinationTest::transientFailuresDoNotDisableADestination
     NT_COMPARE(disabled.count(), 0u);
     ListenHistoryStore store(historyPath);
     NT_COMPARE(store.pendingCount(downId), 1);
+}
+
+void ListenBrainzMultiDestinationTest::oneRefusedListenDoesNotHoldUpOrDisableADestination()
+{
+    nt::TempDir dir;
+    const std::string historyPath = dir.filePathString("history.sqlite");
+    FakeServer server(200);
+    server.refuseSubmissionsWith("Unwelcome");
+    NT_VERIFY(server.listen());
+
+    ScrobbleDestinationSet destinations;
+    const std::string id = destinations.addCustom("Strict", server.apiRoot(), true);
+    ListenHistoryStore store(historyPath);
+    constexpr int kListens = 12;
+    for (int i = 0; i < kListens; ++i) {
+        const std::string title = i == 4 ? std::string("Unwelcome") : "Song" + std::to_string(i);
+        NT_VERIFY(store.recordListen(makeTrack(title), 1700001000 + i, {id}) > 0);
+    }
+
+    ListenBrainzHub hub;
+    nt::SignalSpy failed(hub.submissionFailed);
+    nt::SignalSpy disabled(hub.disabledAfterFailures);
+    hub.configure(
+        destinations, [](const std::string &) { return std::string("token"); }, true, StoreFixtureFile::at(historyPath));
+
+    // The others arrive in one go, while the refused one stays pending.
+    NT_TRY_COMPARE_WITH_TIMEOUT(store.pendingCount(id), 1, 10000);
+    NT_WAIT(200);
+    NT_COMPARE(disabled.count(), 0u);
+    NT_COMPARE(failed.count(), 1u);
+    NT_COMPARE(store.sentCount(id), kListens - 1);
+
+    // A new listen is delivered although an older one is still refused.
+    NT_VERIFY(store.recordListen(makeTrack("Later"), 1700002000, {id}) > 0);
+    hub.uploadBacklog(id);
+    NT_TRY_COMPARE_WITH_TIMEOUT(server.timesAccepted("Later"), 1, 10000);
+    NT_TRY_COMPARE_WITH_TIMEOUT(store.pendingCount(id), 1, 10000);
+
+    // Retrying sends the refused listen again, and nothing else.
+    server.refuseSubmissionsWith({});
+    hub.uploadBacklog(id);
+    NT_TRY_COMPARE_WITH_TIMEOUT(store.pendingCount(id), 0, 10000);
+    NT_COMPARE(server.timesAccepted("Unwelcome"), 1);
+    for (int i = 0; i < kListens; ++i) {
+        if (i != 4) NT_COMPARE(server.timesAccepted("Song" + std::to_string(i)), 1);
+    }
+    NT_COMPARE(disabled.count(), 0u);
+
+    // A rejected token still turns the destination off.
+    server.setStatus(401);
+    NT_VERIFY(store.recordListen(makeTrack("Unauthorized"), 1700003000, {id}) > 0);
+    hub.uploadBacklog(id);
+    NT_TRY_COMPARE_WITH_TIMEOUT(disabled.count(), 1u, 10000);
+    NT_COMPARE(store.pendingCount(id), 1);
+}
+
+void ListenBrainzMultiDestinationTest::aServerThatRefusesEveryListenIsNotFlooded()
+{
+    nt::TempDir dir;
+    const std::string historyPath = dir.filePathString("history.sqlite");
+    FakeServer server(400);
+    NT_VERIFY(server.listen());
+
+    ScrobbleDestinationSet destinations;
+    const std::string id = destinations.addCustom("Broken", server.apiRoot(), true);
+    ListenHistoryStore store(historyPath);
+    constexpr int kListens = 40;
+    for (int i = 0; i < kListens; ++i) {
+        NT_VERIFY(store.recordListen(makeTrack("Song" + std::to_string(i)), 1700001000 + i, {id}) > 0);
+    }
+
+    ListenBrainzHub hub;
+    nt::SignalSpy failed(hub.submissionFailed);
+    nt::SignalSpy disabled(hub.disabledAfterFailures);
+    hub.configure(
+        destinations, [](const std::string &) { return std::string("token"); }, true, StoreFixtureFile::at(historyPath));
+
+    // 40, 20, 10, 5, 2, 1 and then two more single listens.
+    NT_TRY_COMPARE_WITH_TIMEOUT(failed.count(), 3u, 10000);
+    NT_WAIT(300);
+    NT_COMPARE(server.submitCount(), 8);
+    NT_COMPARE(disabled.count(), 0u);
+    NT_COMPARE(store.pendingCount(id), kListens);
 }
 
 void ListenBrainzMultiDestinationTest::validationReportsPerDestination()

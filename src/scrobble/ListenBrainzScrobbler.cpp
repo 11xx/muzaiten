@@ -16,6 +16,8 @@
 namespace {
 constexpr int maxListensPerImport = 99;
 constexpr int maxConsecutiveSubmissionFailures = 3;
+// Listens refused one after another before the drain waits for the next retry.
+constexpr int maxRefusedInARow = 3;
 // Minimum seconds between "playing_now" resubmissions on play/resume, to
 // prevent play-pause spam from flooding ListenBrainz with update requests.
 constexpr std::int64_t kPlayingNowResubmitMinSecs = 30;
@@ -73,6 +75,13 @@ bool parsePositiveInt64(std::string_view text, std::int64_t &out) noexcept
     return true;
 }
 
+// The server read the submission and objected to its content. Other client
+// errors are about the address or the account and affect every listen alike.
+bool refusesContent(int status) noexcept
+{
+    return status == 400 || status == 413 || status == 422;
+}
+
 } // namespace
 
 ListenBrainzScrobbler::ListenBrainzScrobbler(muzaiten::native::EventLoop *loop)
@@ -80,11 +89,12 @@ ListenBrainzScrobbler::ListenBrainzScrobbler(muzaiten::native::EventLoop *loop)
     , m_retryTimer(*m_loop)
     , m_pendingAckRetryTimer(*m_loop)
     , m_trackStartPlayingNowTimer(*m_loop)
+    , m_batchLimit(maxListensPerImport)
 {
     m_retryTimer.setInterval(60000);
     m_pendingAckRetryTimer.setInterval(50);
     m_trackStartPlayingNowTimer.setSingleShot(true);
-    m_retryTimer.onTimeout([this]() { uploadBacklog(); });
+    m_retryTimer.onTimeout([this]() { drainBacklog(/*retryRefused=*/false); });
     m_pendingAckRetryTimer.onTimeout([this]() { retryPendingAckPersistence(); });
     m_trackStartPlayingNowTimer.onTimeout([this]() { submitPendingTrackStartPlayingNow(); });
 }
@@ -396,6 +406,9 @@ void ListenBrainzScrobbler::applyConfiguration(ScrobblePermit permit, const std:
     m_historyPath = historyStr;
     m_deliveryPath = delivery;
     m_consecutiveFailures = 0;
+    m_batchLimit = maxListensPerImport;
+    m_refusedInARow = 0;
+    m_refusedIds.clear();
     m_history.select(history, delivery, destinationId);
     if (retireExistingRoute) {
         (void)clearDurablePendingAck();
@@ -499,6 +512,11 @@ void ListenBrainzScrobbler::resendNowPlaying()
 
 void ListenBrainzScrobbler::uploadBacklog()
 {
+    drainBacklog(/*retryRefused=*/true);
+}
+
+void ListenBrainzScrobbler::drainBacklog(bool retryRefused)
+{
     if (!canUpload() || m_listenSubmissionInFlight
         || (m_inFlightListen && m_inFlightListen->requestId != 0)) {
         return;
@@ -525,7 +543,9 @@ void ListenBrainzScrobbler::uploadBacklog()
         if (!canUpload()) {
             return;
         }
-        const auto batchRead = m_history.readUnsentBatch(m_destinationId, maxListensPerImport);
+        // Refused listens stay in the queue, so read past them.
+        const auto batchRead = m_history.readUnsentBatch(
+            m_destinationId, m_batchLimit + static_cast<int>(m_refusedIds.size()));
         if (!batchRead || batchRead->rows.empty() || !canUpload()) {
             return;
         }
@@ -536,6 +556,12 @@ void ListenBrainzScrobbler::uploadBacklog()
         // every valid listen behind them forever.
         std::vector<std::string> skippedIds;
         for (const ScrobbleDeliveryStore::Listen &row : rows) {
+            if (static_cast<int>(submittedIds.size()) >= m_batchLimit) {
+                break;
+            }
+            if (m_refusedIds.contains(row.id)) {
+                continue;
+            }
             if (!hasMinimumMetadata(row.track, /*warn=*/false)) {
                 skippedIds.push_back(row.id);
                 continue;
@@ -576,7 +602,11 @@ void ListenBrainzScrobbler::uploadBacklog()
             }
         }
         if (skippedIds.empty() && listens.empty()) {
-            return;
+            if (!retryRefused || m_refusedIds.empty()) {
+                return;
+            }
+            retryRefused = false;
+            m_refusedIds.clear();
         }
     }
     if (!canUpload()) {
@@ -895,6 +925,10 @@ void ListenBrainzScrobbler::settleCompletedListen()
                 ? static_cast<int>((std::min<std::int64_t>(rateLimitResetInSecs, 86400) + 1) * 1000) : 60000);
             return;
         }
+        if (refusesContent(status)) {
+            handleRefusedListens(outcome.submittedIds, status);
+            return;
+        }
         submissionFailed(m_destinationId, message);
         if (status >= 400 && status < 500) {
             ++m_consecutiveFailures;
@@ -908,6 +942,8 @@ void ListenBrainzScrobbler::settleCompletedListen()
     }
 
     m_consecutiveFailures = 0;
+    m_refusedInARow = 0;
+    m_batchLimit = std::min(m_batchLimit * 2, maxListensPerImport);
     if (m_enabled && m_retryTimer.interval() != 60000) {
         m_retryTimer.start(60000);
     }
@@ -924,7 +960,7 @@ void ListenBrainzScrobbler::settleCompletedListen()
                 if (m_inFlightListen == inFlight) {
                     m_inFlightListen.reset();
                 }
-                uploadBacklog();
+                drainBacklog(/*retryRefused=*/false);
                 return;
             }
             if (settled == DeliverySettlement::Failed) {
@@ -937,7 +973,7 @@ void ListenBrainzScrobbler::settleCompletedListen()
                     if (m_inFlightListen == inFlight) {
                         m_inFlightListen.reset();
                     }
-                    uploadBacklog();
+                    drainBacklog(/*retryRefused=*/false);
                     return;
                 }
                 inFlight->ackPersisted = (saved == PendingAckWriteResult::Saved);
@@ -964,7 +1000,7 @@ void ListenBrainzScrobbler::settleCompletedListen()
                              m_history.pendingCount(m_destinationId));
         }
         // Keep draining until the backlog is empty.
-        uploadBacklog();
+        drainBacklog(/*retryRefused=*/false);
         return;
     }
     m_pendingAckRetryTimer.stop();
@@ -974,6 +1010,23 @@ void ListenBrainzScrobbler::settleCompletedListen()
     }
     if (m_inFlightListen == inFlight) {
         m_inFlightListen.reset();
+    }
+}
+
+void ListenBrainzScrobbler::handleRefusedListens(const std::vector<std::string> &submittedIds, int status)
+{
+    if (submittedIds.size() > 1) {
+        m_batchLimit = static_cast<int>(submittedIds.size() / 2);
+        drainBacklog(/*retryRefused=*/false);
+        return;
+    }
+    m_refusedIds.insert(submittedIds.begin(), submittedIds.end());
+    submissionFailed(m_destinationId, m_displayName + " refused one listen (" + std::to_string(status)
+                                          + "). It stays pending.");
+    // A server that refuses everything is asked again at the retry interval,
+    // not once for every listen in the backlog.
+    if (++m_refusedInARow < maxRefusedInARow) {
+        drainBacklog(/*retryRefused=*/false);
     }
 }
 
