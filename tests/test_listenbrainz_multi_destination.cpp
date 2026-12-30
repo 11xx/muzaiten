@@ -232,6 +232,7 @@ public:
         NT_CASE(mixedBatchRetainsExactDeliveredCountAcrossPartialLocalRetry)
         NT_CASE(singleDestinationDisableAndReenableDoesNotDuplicatePost)
         NT_CASE(lastFmTracksAcceptedAndIgnoredDispositionsDirectlyAndAcrossLocalRetry)
+        NT_CASE(lastFmDropsOnlyTheRefusedListenOfABatch)
         NT_CASE(permitRevokedAfterSkipSettlementPreventsPostAcrossBothScrobblers)
         NT_CASE(restartingWhileOfflineSettlesPersistedHttp200WithoutDuplicatePostAcrossBothScrobblers)
         NT_CASE(oldFormatSparseMarkOwedDoesNotBlockUnrelatedBridgedWorker)
@@ -263,6 +264,7 @@ public:
     void mixedBatchRetainsExactDeliveredCountAcrossPartialLocalRetry();
     void singleDestinationDisableAndReenableDoesNotDuplicatePost();
     void lastFmTracksAcceptedAndIgnoredDispositionsDirectlyAndAcrossLocalRetry();
+    void lastFmDropsOnlyTheRefusedListenOfABatch();
     void permitRevokedAfterSkipSettlementPreventsPostAcrossBothScrobblers();
     void restartingWhileOfflineSettlesPersistedHttp200WithoutDuplicatePostAcrossBothScrobblers();
     void oldFormatSparseMarkOwedDoesNotBlockUnrelatedBridgedWorker();
@@ -1765,6 +1767,74 @@ void ListenBrainzMultiDestinationTest::lastFmTracksAcceptedAndIgnoredDisposition
         NT_VERIFY(verify.bindBridgedDeliveries(ledgerFile.path()));
         NT_COMPARE(verify.pendingCount(dst), 0);
         NT_COMPARE(verify.sentCount(dst), 2);
+    }
+}
+
+void ListenBrainzMultiDestinationTest::lastFmDropsOnlyTheRefusedListenOfABatch()
+{
+    const std::string invalidXml =
+        R"(<lfm status="failed"><error code="6">Invalid parameters</error></lfm>)";
+    const auto acceptedXml = [](int count) {
+        std::string xml = "<lfm status=\"ok\"><scrobbles accepted=\"" + std::to_string(count) + "\" ignored=\"0\">";
+        for (int i = 0; i < count; ++i) xml += R"(<scrobble><ignoredMessage code="0"/></scrobble>)";
+        return xml + "</scrobbles></lfm>";
+    };
+    const auto occurrences = [](std::string_view text, std::string_view needle) {
+        int count = 0;
+        for (auto at = text.find(needle); at != std::string_view::npos; at = text.find(needle, at + 1)) ++count;
+        return count;
+    };
+
+    nt::TempDir dir;
+    NT_VERIFY(dir.isValid());
+    const StoreFile historyFile = StoreFixtureFile::at(dir.filePathString("history.sqlite"));
+    const std::string dst = ListenHistoryStore::LastFm;
+    ListenHistoryStore store(historyFile.path());
+    NT_VERIFY(store.isOpen());
+    constexpr int kListens = 9;
+    for (int i = 0; i < kListens; ++i) {
+        NT_VERIFY(store.recordListen(makeTrack(i == 3 ? "Unwelcome" : "Song" + std::to_string(i)),
+                                     1700001000 + i, {dst}) > 0);
+    }
+
+    HoldingHttpServer server;
+    NT_VERIFY(server.listen(0));
+    LastFmScrobbler fm;
+    nt::SignalSpy fmFail(fm.submissionFailed);
+    nt::SignalSpy fmAck(fm.backlogProcessed);
+    fm.setApiEndpoint("http://127.0.0.1:" + std::to_string(server.serverPort()) + "/2.0/");
+    fm.configure(true, true, "key", "secret", "session", historyFile);
+
+    // Answer like Last.fm until nothing is left to send.
+    std::unordered_map<std::string, int> saved;
+    for (int request = 0; request < 20 && store.pendingCount(dst) > 0; ++request) {
+        NT_TRY_VERIFY_WITH_TIMEOUT(!server.held.empty() || store.pendingCount(dst) == 0, 10000);
+        if (server.held.empty()) break;
+        const std::string body = server.bodies.back();
+        if (body.find("Unwelcome") != std::string::npos) {
+            server.releaseOne(200, "application/xml", invalidXml);
+        } else {
+            for (int i = 0; i < kListens; ++i) {
+                const std::string title = "Song" + std::to_string(i);
+                saved[title] += occurrences(body, "=" + title);
+            }
+            server.releaseOne(200, "application/xml", acceptedXml(occurrences(body, "timestamp")));
+        }
+        NT_WAIT(50);
+    }
+
+    NT_TRY_COMPARE_WITH_TIMEOUT(store.pendingCount(dst), 0, 10000);
+    int accepted = 0;
+    int skipped = 0;
+    for (std::size_t i = 0; i < fmAck.count(); ++i) {
+        accepted += std::get<0>(fmAck.at(i));
+        skipped += std::get<1>(fmAck.at(i));
+    }
+    NT_COMPARE(accepted, kListens - 1);
+    NT_COMPARE(skipped, 1);
+    NT_COMPARE(fmFail.count(), 1u);
+    for (int i = 0; i < kListens; ++i) {
+        if (i != 3) NT_COMPARE(saved["Song" + std::to_string(i)], 1);
     }
 }
 

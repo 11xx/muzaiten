@@ -15,6 +15,8 @@
 namespace {
 
 constexpr int maxScrobblesPerBatch = 50;
+// Listens dropped one after another before the drain waits for the next retry.
+constexpr int maxDroppedInARow = 3;
 constexpr int authPollIntervalMs = 3000;
 constexpr int maxAuthPollAttempts = 60;
 // Minimum seconds between "now playing" resubmissions on play/resume, to
@@ -134,6 +136,7 @@ LastFmScrobbler::LastFmScrobbler(muzaiten::native::EventLoop *loop)
     , m_pendingAckRetryTimer(*m_loop)
     , m_authPollTimer(*m_loop)
     , m_trackStartNowPlayingTimer(*m_loop)
+    , m_batchLimit(maxScrobblesPerBatch)
 {
     m_retryTimer.setInterval(60000);
     m_pendingAckRetryTimer.setInterval(50);
@@ -654,7 +657,7 @@ void LastFmScrobbler::uploadBacklog()
         if (!canUpload()) {
             return;
         }
-        const auto batchRead = m_history.readUnsentBatch(ListenHistoryStore::LastFm, maxScrobblesPerBatch);
+        const auto batchRead = m_history.readUnsentBatch(ListenHistoryStore::LastFm, m_batchLimit);
         if (!batchRead || batchRead->rows.empty() || !canUpload()) {
             return;
         }
@@ -1013,6 +1016,9 @@ void LastFmScrobbler::settleCompletedScrobble()
     }
     auto &outcome = *inFlight->completed;
     if (outcome.response.parsed && outcome.response.ok) {
+        const int submitted = static_cast<int>(outcome.submittedIds.size());
+        m_batchLimit = std::min(std::max(m_batchLimit, submitted * 2), maxScrobblesPerBatch);
+        m_droppedInARow = 0;
         const bool hasWork = !outcome.remainingAcceptedIds.empty()
             || !outcome.remainingSkippedIds.empty()
             || outcome.settledAcceptedCount > 0
@@ -1110,11 +1116,20 @@ void LastFmScrobbler::settleCompletedScrobble()
     muzaiten::native::logWarn("muzaiten.lastfm", message);
 
     if (action == LastFmApi::FailureAction::DropSubmitted) {
+        if (outcome.submittedIds.size() > 1) {
+            m_batchLimit = static_cast<int>(outcome.submittedIds.size() / 2);
+            if (m_inFlightScrobble == inFlight) {
+                m_inFlightScrobble.reset();
+            }
+            uploadBacklog();
+            return;
+        }
+        int droppedCount = 0;
         if (!outcome.submittedIds.empty()) {
             std::vector<std::string> remainingIds = outcome.submittedIds;
             const DeliverySettlement dropped = m_history.ensureOpen()
                 ? m_history.settleDelivered(ListenHistoryStore::LastFm, outcome.submittedIds,
-                                            nullptr, &remainingIds, inFlight->queueEpoch)
+                                            &droppedCount, &remainingIds, inFlight->queueEpoch)
                 : DeliverySettlement::Failed;
             if (dropped == DeliverySettlement::Failed) {
                 outcome.submittedIds = std::move(remainingIds);
@@ -1126,7 +1141,15 @@ void LastFmScrobbler::settleCompletedScrobble()
         if (m_inFlightScrobble == inFlight) {
             m_inFlightScrobble.reset();
         }
+        if (droppedCount > 0) {
+            backlogProcessed(0, droppedCount, m_history.pendingCount(ListenHistoryStore::LastFm));
+        }
         submissionFailed(message);
+        // If Last.fm refuses everything, the backlog must not vanish at the
+        // speed of the connection.
+        if (++m_droppedInARow < maxDroppedInARow) {
+            uploadBacklog();
+        }
         return;
     }
 

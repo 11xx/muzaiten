@@ -172,6 +172,10 @@ private:
     bool m_hasCurrentTrack = false;
     bool m_playing = false;
     bool m_scrobbleSubmissionInFlight = false;
+    // Last.fm refuses a malformed request as a whole. Smaller batches find the
+    // listen it objects to, so the others in the batch are not dropped with it.
+    int m_batchLimit = 0;
+    int m_droppedInARow = 0;
     std::int64_t m_lastNowPlayingSecs = 0;
     // Path of the track last announced as now playing, so an announcement is
     // made once per track rather than once per settings save.
