@@ -108,6 +108,19 @@ void mzt_layout_sync_table_from_legacy_cols(mzt_layout_config *cfg) {
     cfg->col_title = true;
 }
 
+int mzt_layout_interface_step(int percent, int step) {
+    static const int sizes[] = {MZT_INTERFACE_MIN, 90, 100, 110, 125, 150, 175, MZT_INTERFACE_MAX};
+    const int count = (int)(sizeof(sizes) / sizeof(sizes[0]));
+    if (step > 0) {
+        for (int i = 0; i < count; ++i)
+            if (sizes[i] > percent) return sizes[i];
+        return MZT_INTERFACE_MAX;
+    }
+    for (int i = count - 1; i >= 0; --i)
+        if (sizes[i] < percent) return sizes[i];
+    return MZT_INTERFACE_MIN;
+}
+
 void mzt_layout_apply_preset(mzt_layout_config *cfg, mzt_preset preset) {
     if (cfg == NULL) return;
     memset(cfg, 0, sizeof(*cfg));
@@ -170,6 +183,7 @@ void mzt_layout_apply_preset(mzt_layout_config *cfg, mzt_preset preset) {
     cfg->albums_sort_desc = true;
     cfg->albums_reverse_groups = false;
     snprintf(cfg->albums_text_align, sizeof(cfg->albums_text_align), "center");
+    cfg->interface_percent = 100;
     cfg->tracks_row_height = 20;
     cfg->tracks_art_mode = MZT_ART_SEPARATE;
     cfg->tracks_art_fit = MZT_ART_FIT;
@@ -317,6 +331,7 @@ bool mzt_layout_equals(const mzt_layout_config *a, const mzt_layout_config *b) {
         a->show_right_track_info != b->show_right_track_info ||
         a->show_right_album_art != b->show_right_album_art ||
         a->show_status_bar != b->show_status_bar ||
+        a->interface_percent != b->interface_percent ||
         a->player_bar_bottom != b->player_bar_bottom) {
         return false;
     }
@@ -570,6 +585,7 @@ size_t mzt_layout_format_json(const mzt_layout_config *cfg, char *out, size_t ca
         "  \"show_right_album_art\": %s,\n"
         "  \"show_status_bar\": %s,\n"
         "  \"player_bar_bottom\": %s,\n"
+        "  \"interface_percent\": %d,\n"
         "  \"artist_sidebar_width\": %.1f,\n"
         "  \"right_sidebar_width\": %.1f,\n"
         "  \"album_grid_ratio\": %.4f,\n"
@@ -599,6 +615,7 @@ size_t mzt_layout_format_json(const mzt_layout_config *cfg, char *out, size_t ca
         bstr(cfg->show_right_album_art),
         bstr(cfg->show_status_bar),
         bstr(cfg->player_bar_bottom),
+        cfg->interface_percent,
         (double)cfg->artist_sidebar_width,
         (double)cfg->right_sidebar_width,
         (double)cfg->album_grid_ratio,
@@ -664,6 +681,8 @@ bool mzt_layout_parse_json(mzt_layout_config *cfg, const char *json_str, size_t 
     cfg->show_right_album_art = mzt_json_bool(mzt_json_get(root, "show_right_album_art"), cfg->show_right_album_art);
     cfg->show_status_bar = mzt_json_bool(mzt_json_get(root, "show_status_bar"), cfg->show_status_bar);
     cfg->player_bar_bottom = mzt_json_bool(mzt_json_get(root, "player_bar_bottom"), cfg->player_bar_bottom);
+    int size = (int)mzt_json_i64(mzt_json_get(root, "interface_percent"), cfg->interface_percent);
+    if (size >= MZT_INTERFACE_MIN && size <= MZT_INTERFACE_MAX) cfg->interface_percent = size;
 
     float aw = (float)mzt_json_num(mzt_json_get(root, "artist_sidebar_width"), (double)cfg->artist_sidebar_width);
     if (aw >= 140.0f && aw <= 500.0f) {
