@@ -3650,6 +3650,20 @@ int providerFailureCode(const FeatureProvider::Invocation &invocation)
     return 4;
 }
 
+// Embeddings of the active generation with no completed neighbor graph: a
+// rebuild was interrupted, or a regroup removed part of the graph. One
+// embedding has no neighbors, and a store without the table predates the mark.
+bool neighborGraphMissing(const std::string &featuresPath)
+{
+    const SqliteDb database = openFeaturesDatabase(featuresPath);
+    if (!database.hasTable("analysis_neighbor_graph")) return false;
+    return countScalar(database,
+        "SELECT COUNT(*) FROM semantic_generations g"
+        " WHERE g.id = (SELECT id FROM semantic_generations WHERE active <> 0 ORDER BY id DESC LIMIT 1)"
+        " AND (SELECT COUNT(*) FROM embeddings e WHERE e.generation_id = g.id) > 1"
+        " AND NOT EXISTS (SELECT 1 FROM analysis_neighbor_graph n WHERE n.generation_id = g.id);") > 0;
+}
+
 int runRefresh(const RefreshOptions &options)
 {
     g_progressJsonl = options.progress;
@@ -3757,7 +3771,7 @@ int runRefresh(const RefreshOptions &options)
         {"capabilities", provider->capabilities},
         {"scan", scanResultJson},
     };
-    if (muzaiten::native::getInt64(scanResultJson, "embedded", 0) > 0) {
+    if (muzaiten::native::getInt64(scanResultJson, "embedded", 0) > 0 || neighborGraphMissing(options.featuresPath)) {
         const FeatureProvider::Invocation neighbor = FeatureProvider::invoke(
             provider->path,
             "neighbors",

@@ -111,7 +111,8 @@ includes device, inode, size, and nanosecond modification and change times.
 `analysis_scalar_adoptions` binds an imported v1 scalar row to its matching
 representative and source version. `analysis_embedding_sources` records the representative path and source version
 for an embedding in a particular semantic generation. `analysis_neighbor_graph`
-identifies generations with a completed graph. Vector or graph row changes
+identifies generations with a completed graph. Refresh rebuilds the graph after
+new embeddings, and when the active embeddings have no completed graph. Vector or graph row changes
 invalidate the corresponding evidence until the writer publishes it again.
 
 The selected library confirms the file against its current placement and the
