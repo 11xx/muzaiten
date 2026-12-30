@@ -61,6 +61,13 @@ bool parseIntStrict(std::string_view sv, Int &out) noexcept
     return true;
 }
 
+// Last.fm errors that go away on their own: operation failed, service offline,
+// temporary error and rate limit exceeded.
+bool isTemporaryLastFmError(int code) noexcept
+{
+    return code == 8 || code == 11 || code == 16 || code == 29;
+}
+
 void replaceAll(std::string &text, std::string_view from, std::string_view to)
 {
     if (from.empty()) return;
@@ -676,26 +683,29 @@ void ScrobbleBackfill::handleLastFmPage(const muzaiten::native::HttpResponse &re
         ? BackfillParse::parseLastFmTopTracks(body)
         : BackfillParse::LastFmTopTracksPage();
     if (!networkOk || !page.ok) {
+        std::string problem = "HTTP " + std::to_string(httpStatus) + ", " + errorText;
         if (page.errorCode != 0) {
-            // A service-level error (bad key, no such user) is terminal.
             std::string safeMessage = page.errorMessage;
             if (!m_apiKey.empty()) {
                 replaceAll(safeMessage, m_apiKey, "[redacted]");
             }
-            finishFailed("Last.fm error " + std::to_string(page.errorCode) + ": " + safeMessage);
-            return;
+            problem = "Last.fm error " + std::to_string(page.errorCode) + ": " + safeMessage;
+            // Any other service error (bad key, no such user) is terminal.
+            if (!isTemporaryLastFmError(page.errorCode)) {
+                finishFailed(problem);
+                return;
+            }
         }
         if (m_pageRetries < kMaxPageRetries) {
             const int delay = retryDelayMs(m_pageRetries++);
             muzaiten::native::logWarn("muzaiten.backfill",
                 muzaiten::native::formatLogString(
-                    "Last.fm page failed (HTTP %d, %s); retry in %d ms",
-                    httpStatus, errorText.c_str(), delay));
+                    "Last.fm page failed (%s); retry in %d ms", problem.c_str(), delay));
             m_timer.start(delay);
             return;
         }
         finishFailed("Last.fm sync failed after " + std::to_string(kMaxPageRetries)
-                     + " retries (last: HTTP " + std::to_string(httpStatus) + ", " + errorText + ")");
+                     + " retries (last: " + problem + ")");
         return;
     }
     m_pageRetries = 0;
