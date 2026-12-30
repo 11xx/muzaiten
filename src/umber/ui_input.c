@@ -5428,6 +5428,10 @@ static void open_playlist_ctx_menu(mzt_ui *ui, float mx, float my, bool is_snap,
     if (snap_key != NULL) {
         cat_copy(ui->ctx_menu.target_occ, sizeof(ui->ctx_menu.target_occ), snap_key);
     }
+    if (!is_snap && st != NULL && pl_idx >= 0 && (size_t)pl_idx < st->playlist_count) {
+        ui->ctx_menu.target_playlist_item_id = st->playlists[pl_idx].id;
+        cat_copy(ui->ctx_menu.target_occ, sizeof(ui->ctx_menu.target_occ), st->playlists[pl_idx].core_id);
+    }
     if (ui->pl_sb_sel_count > 1) {
         char lbl[48];
         snprintf(lbl, sizeof(lbl), "Play (%d selected)", ui->pl_sb_sel_count);
@@ -6322,6 +6326,19 @@ static void import_files_directory(mzt_ui *ui, mzt_ipc *ipc, const char *target)
     }
 }
 
+/* Playlists come and go while a sidebar menu is open. Find the one it was
+ * opened on, or -1 once it is gone. */
+static int playlist_menu_index(const mzt_ipc_state *st, int index, int64_t id, const char *core_id) {
+    if (st == NULL || st->conn != MZT_CONN_CONNECTED) return index;
+    for (int i = -1; i < (int)st->playlist_count; ++i) {
+        const int candidate = i < 0 ? index : i;
+        if (candidate < 0 || (size_t)candidate >= st->playlist_count) continue;
+        const mzt_playlist_info *pl = &st->playlists[candidate];
+        if (pl->id == id && strcmp(pl->core_id, core_id) == 0) return candidate;
+    }
+    return -1;
+}
+
 static bool exec_ctx_item(mzt_ui *ui, const mzt_ctx_item *item_ptr, mzt_ipc *ipc, SDL_Window *win) {
     const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
 
@@ -6345,6 +6362,23 @@ static bool exec_ctx_item(mzt_ui *ui, const mzt_ctx_item *item_ptr, mzt_ipc *ipc
 
     mzt_ctx_menu_close(ui);
     if (ui->open_menu_idx >= 0) mzt_close_all_popups(ui);
+
+    switch ((mzt_ctx_action)it.action_id) {
+    case CTX_PL_PLAY:
+    case CTX_PL_PLAY_ALT:
+    case CTX_PL_PLAY_NEXT:
+    case CTX_PL_ADD_QUEUE:
+    case CTX_PL_REMOTE_PUSH:
+    case CTX_PL_RENAME:
+    case CTX_PL_DELETE:
+        t_pl = playlist_menu_index(st, t_pl, t_item, t_occ);
+        if (t_pl < 0) {
+            mzt_ui_set_notice(ui, "This playlist no longer exists");
+            return true;
+        }
+        break;
+    default: break;
+    }
 
     if (ui->ctx_menu.rs_queue &&
         (mzt_ctx_action)it.action_id != MZT_CTX_QUEUE_HIDE_SEPARATOR &&
