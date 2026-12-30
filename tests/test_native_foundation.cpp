@@ -20,6 +20,7 @@
 #include "native/Xml.h"
 
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -1655,6 +1656,43 @@ void testFs()
 // 11. NetAddr tests
 // ---------------------------------------------------------------------------
 
+// Two programs that start together race to create the lock file. One of them has
+// to win: the loser's look at the new file must not make the creator give up.
+void testLockFileRaceHasOneWinner()
+{
+    TempDir temp;
+    const auto path = temp.path / "race.lock";
+    constexpr int kRounds = 10000;
+    std::barrier start(2);
+    std::barrier stop(2);
+    std::atomic<int> winners{0};
+    std::atomic<int> withoutWinner{0};
+    std::atomic<int> withTwoWinners{0};
+
+    const auto race = [&](bool judge) {
+        for (int round = 0; round < kRounds; ++round) {
+            LockFile lock(path);
+            start.arrive_and_wait();
+            if (lock.tryLock()) {
+                winners.fetch_add(1);
+            }
+            stop.arrive_and_wait();
+            if (judge) {
+                const int count = winners.exchange(0);
+                withoutWinner.fetch_add(count == 0 ? 1 : 0);
+                withTwoWinners.fetch_add(count > 1 ? 1 : 0);
+            }
+            stop.arrive_and_wait();
+        }
+    };
+    std::jthread rival([&]() { race(false); });
+    race(true);
+    rival.join();
+
+    CHECK_MSG(withTwoWinners.load() == 0, std::to_string(withTwoWinners.load()));
+    CHECK_MSG(withoutWinner.load() == 0, std::to_string(withoutWinner.load()) + " rounds without a winner");
+}
+
 void testNetAddr()
 {
     // IPv4 literals & loopback
@@ -2587,6 +2625,7 @@ int main()
         {"Utf8", &testUtf8},
         {"Crypto", &testCrypto},
         {"Fs", &testFs},
+        {"LockFile race has one winner", &testLockFileRaceHasOneWinner},
         {"NetAddr", &testNetAddr},
         {"Sockets", &testSockets},
         {"Signal", &testSignal},
