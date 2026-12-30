@@ -407,6 +407,7 @@ set(MUZAITEN_SEARCH_SOURCES
     src/search/SearchMatcher.cpp
     src/search/SearchQuery.cpp
     src/search/SearchRecord.cpp
+    src/search/Spelling.cpp
 )
 
 set(MUZAITEN_DB_SOURCES

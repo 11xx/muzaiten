@@ -179,6 +179,22 @@ void SearchIndex::clear()
     m_generation = nextGeneration.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
+void SearchIndex::visitNames(std::function_ref<void(std::string_view, std::string_view,
+                                                    std::string_view, std::string_view)> visit) const
+{
+    if (m_mapped) {
+        const muzaiten::projections::CatalogueSnapshot &snap = *m_mapped;
+        for (const muzaiten::projections::PackedTrack &track : snap.tracks()) {
+            visit(snap.string(track.normTitle), snap.string(track.normArtist),
+                  snap.string(track.normAlbumArtist), snap.string(track.normAlbum));
+        }
+        return;
+    }
+    for (const SearchRecord &record : m_records) {
+        visit(record.normTitle, record.normArtist, record.normAlbumArtist, record.normAlbum);
+    }
+}
+
 int SearchIndex::size() const
 {
     return m_mapped ? static_cast<int>(m_mapped->trackCount()) : static_cast<int>(m_records.size());

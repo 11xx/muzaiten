@@ -15,6 +15,7 @@
 #include "search/SearchIndex.h"
 #include "search/SearchQuery.h"
 #include "search/SearchSource.h"
+#include "search/Spelling.h"
 
 #include <atomic>
 #include <cstdint>
@@ -42,6 +43,8 @@ struct DetailedQueryResult {
     std::int64_t parseUs = 0;
     std::int64_t matchUs = 0;
     bool narrowingCacheHit = false;
+    // The query that was answered instead, when the typed one matched nothing.
+    std::string correctedQuery;
 };
 
 class SearchWorker {
@@ -172,6 +175,7 @@ private:
     ExclusionSet m_excludes;
     ResultRanker m_detailedRanker;
     NarrowingCache m_narrowingCache;
+    Spelling m_spelling;
     std::uint64_t m_exclusionVersion = 0;
     std::atomic<std::uint64_t> m_latestQueryId{0};
     std::atomic<std::uint64_t> m_detailedSubmitted{0};

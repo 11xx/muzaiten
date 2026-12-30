@@ -3760,6 +3760,8 @@ static void apply_search_v2_reply(mzt_ipc *c, const pending_req *pr, const mzt_j
     s->search_hidden_count = (int)mzt_json_i64(mzt_json_get(msg, "hidden_matches"),
                              mzt_json_i64(mzt_json_get(msg, "hidden_count"),
                              mzt_json_i64(mzt_json_get(msg, "excluded_count"), 0)));
+    copy_str(s->search_corrected, sizeof(s->search_corrected),
+             mzt_json_str(mzt_json_get(msg, "corrected_query"), ""));
 
     const mzt_json *timing = mzt_json_get(msg, "timing_us");
     if (timing != NULL && timing->type == MZT_JSON_OBJECT) {
@@ -13342,6 +13344,7 @@ bool mzt_ipc_search(mzt_ipc *c, const char *query, int limit) {
         clear_search_hits(&c->st);
         c->st.search_total_matches = 0;
         c->st.search_hidden_count = 0;
+        c->st.search_corrected[0] = '\0';
         c->st.search_pending = false;
         c->read_request_id[MZT_READ_SCOPE_SEARCH] = 0ULL;
         c->st.read_failures[MZT_READ_SCOPE_SEARCH] = (mzt_read_failure){0};
