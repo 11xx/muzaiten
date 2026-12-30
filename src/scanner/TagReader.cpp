@@ -113,6 +113,16 @@ int firstTrackPart(const TagLib::PropertyMap &properties, std::initializer_list<
     return parseIntStrict(muzaiten::native::trim(first));
 }
 
+// ID3 and MP4 hold the total in the same field as the number, as in "3/12".
+int totalPart(const TagLib::PropertyMap &properties, std::initializer_list<std::string_view> totals,
+              std::initializer_list<std::string_view> numbers)
+{
+    if (const int total = firstIntProperty(properties, totals)) return total;
+    const std::string value = firstProperty(properties, numbers);
+    const std::size_t slash = value.find('/');
+    return slash == std::string::npos ? 0 : parseIntStrict(muzaiten::native::trim(std::string_view(value).substr(slash + 1)));
+}
+
 void applyProperties(Track &track, const TagLib::PropertyMap &properties)
 {
     track.albumArtistName = joinProperty(properties, {
@@ -148,9 +158,9 @@ void applyProperties(Track &track, const TagLib::PropertyMap &properties)
     }
 
     track.trackNumber = track.trackNumber == 0 ? firstTrackPart(properties, {"TRACKNUMBER", "TRACK"}) : track.trackNumber;
-    track.trackTotal = firstIntProperty(properties, {"TRACKTOTAL", "TOTALTRACKS"});
+    track.trackTotal = totalPart(properties, {"TRACKTOTAL", "TOTALTRACKS"}, {"TRACKNUMBER", "TRACK"});
     track.discNumber = firstTrackPart(properties, {"DISCNUMBER", "DISC"});
-    track.discTotal = firstIntProperty(properties, {"DISCTOTAL", "TOTALDISCS"});
+    track.discTotal = totalPart(properties, {"DISCTOTAL", "TOTALDISCS"}, {"DISCNUMBER", "DISC"});
     track.originalDate = firstProperty(properties, {"ORIGINALDATE", "ORIGINALYEAR"});
 
     track.musicBrainz.artistId = firstProperty(properties, {"MUSICBRAINZ_ARTISTID"});

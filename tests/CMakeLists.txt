@@ -824,6 +824,12 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_tag_reader_totals
+    SOURCES test_tag_reader_totals.cpp
+    LIBS testlib::scanner
+)
+
+muzaiten_add_native_test(
     TARGET test_tag_rating
     SOURCES test_tag_rating.cpp
     LIBS testlib::scanner
