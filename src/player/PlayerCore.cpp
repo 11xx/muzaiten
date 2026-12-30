@@ -3178,7 +3178,9 @@ void PlayerCore::togglePlayPause()
         return;
     }
     if (!m_backend->hasSource()) {
-        play();
+        // A song that is still being fetched holds an intent to play as well.
+        if (startIsPending() && !pendingStartIsPaused()) pause();
+        else play();
         return;
     }
 
@@ -3211,11 +3213,25 @@ bool PlayerCore::needsResumeAdmission() const
         && m_sessionTracker->currentSessionId().empty() && m_mediaResolver->requiresPlaybackAdmission(m_currentTrack);
 }
 
+bool PlayerCore::startIsPending() const
+{
+    return m_pendingInjectedServiceStart || m_pendingServiceStart || m_pendingServiceResume || m_routeWait;
+}
+
+bool PlayerCore::pendingStartIsPaused() const
+{
+    if (m_pendingInjectedServiceStart) return m_pendingInjectedServiceStart->startPaused;
+    if (m_pendingServiceStart) return m_pendingServiceStart->startPaused;
+    if (m_pendingServiceResume) return !m_pendingServiceResume->playing;
+    return m_routeWait && m_routeWait->start.startPaused;
+}
+
 void PlayerCore::pause()
 {
     if (m_resumeAfterAdmission) m_resumeAfterAdmission = false;
     if (m_pendingServiceResume) m_pendingServiceResume->playing = false;
     if (m_pendingServiceStart) m_pendingServiceStart->startPaused = true;
+    if (m_pendingInjectedServiceStart) m_pendingInjectedServiceStart->startPaused = true;
     if (m_routeWait) m_routeWait->start.startPaused = true;
     m_backend->pause();
 }
@@ -3238,7 +3254,17 @@ void PlayerCore::play()
         m_resumeAfterAdmission = true;
         return;
     }
-    m_routeWait.reset();
+    if (m_routeWait) {
+        // The song that waits is the one to play, not the one before it.
+        m_routeWait->start.startPaused = false;
+        serviceRoutingChanged();
+        return;
+    }
+    if (m_pendingInjectedServiceStart
+        && isPendingInjectedServiceCurrent(m_startGeneration, m_pendingInjectedServiceStart->occurrence.queueOccurrenceId)) {
+        m_pendingInjectedServiceStart->startPaused = false;
+        return;
+    }
     if (m_pendingServiceStart) {
         m_pendingServiceStart->startPaused = false;
         return;
@@ -6893,6 +6919,11 @@ void PlayerCore::resolvePendingInjectedServiceStart(
                     *liveOutcome = InjectedAdmission::Skipped;
                     return;
                 }
+                if (failed.startPaused) {
+                    if (liveOutcome) *liveOutcome = InjectedAdmission::Declined;
+                    guard->stop();
+                    return;
+                }
                 if (liveOutcome) *liveOutcome = InjectedAdmission::Skipped;
                 guard->skipCurrentTrack(occurrence.path);
                 return;
@@ -7065,7 +7096,7 @@ PlayerCore::InjectedAdmission PlayerCore::commitInjectedServiceTrack(
     }
     ++m_playbackCommandGeneration;
     startResolvedTrack(m_queue.at(m_queueIndex), source, /*notifyScrobbler=*/true,
-                       /*startPaused=*/false, {}, /*stagedStart=*/false, durableStart);
+                       pending.startPaused, {}, /*stagedStart=*/false, durableStart);
     return InjectedAdmission::Started;
 }
 

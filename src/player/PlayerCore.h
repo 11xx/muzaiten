@@ -427,6 +427,7 @@ private:
         bool radioPick = false;
         bool userInitiated = false;
         bool recordHistory = true;
+        bool startPaused = false;
         std::uint64_t providerRevision = 0;
         std::uint64_t startGeneration = 0;
         std::uint64_t queueRevision = 0;
@@ -481,6 +482,9 @@ private:
         bool preservePlayInstance = false;
     };
     void startAt(int index, ServiceStart start, bool explicitJump, bool userInitiated, ResolvePurpose purpose);
+    // A song is on its way to the backend but has not reached it yet.
+    bool startIsPending() const;
+    bool pendingStartIsPaused() const;
     void consumePendingStagedStart();
     void playCurrent(ServiceStart start, ResolvePurpose purpose = ResolvePurpose::Play);
     void resumeActiveSource();
