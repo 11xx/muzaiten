@@ -35,3 +35,8 @@ file permission checks are real.
 
 To move to newer packages, change the snapshot time in `setup.sh` and run
 `tools/cloud/setup.sh --lock` on an Ubuntu machine.
+
+## Known gaps
+
+- `test_host_stream_fetcher` gives a stalled stream 2 seconds to be noticed and can fail on a busy machine. Run it again alone.
+- The first build on 4 CPUs takes 10 to 15 minutes. Run it in the background.
