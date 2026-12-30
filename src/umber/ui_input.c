@@ -896,6 +896,23 @@ static const mzt_playlist_track *active_playlist_track(const mzt_ui *ui, const m
     return source >= 0 && (size_t)source < st->playlist_track_count ? &st->playlist_tracks[source] : NULL;
 }
 
+/* A menu stays open while the playlist changes. Find the entry it was opened
+ * on, or -1 once that entry is gone. */
+static int playlist_menu_row(const mzt_ui *ui, const mzt_ipc_state *st, int row,
+                             int64_t item_id, const char *occ, const char *path) {
+    const bool identified = item_id != 0 || occ[0] != '\0';
+    const int count = identified && st != NULL ? (int)st->playlist_track_count : 0;
+    for (int i = -1; i < count; ++i) {
+        const int candidate = i < 0 ? row : i;
+        const mzt_playlist_track *item = active_playlist_track(ui, st, candidate);
+        if (item == NULL || (item_id != 0 && item->item_id != item_id) ||
+            strcmp(item->occurrence_id, occ) != 0 ||
+            (!identified && strcmp(item->track.path, path) != 0)) continue;
+        return candidate;
+    }
+    return -1;
+}
+
 static bool remove_selected_playlist_rows(mzt_ui *ui, mzt_ipc *ipc, int fallback_row) {
     if (ui == NULL || ipc == NULL || ui->selected_is_snapshot) return false;
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
@@ -6516,6 +6533,13 @@ static bool exec_ctx_item(mzt_ui *ui, const mzt_ctx_item *item_ptr, mzt_ipc *ipc
     case CTX_TRACK_PLAY_ALT: {
         const char *placement = (it.action_id == CTX_TRACK_PLAY_ALT && it.arg_str[0] != '\0') ? it.arg_str : NULL;
         if (ui->view == MZT_VIEW_PLAYLISTS) {
+            if (st != NULL && st->conn == MZT_CONN_CONNECTED && !ui->selected_is_snapshot) {
+                t_row = playlist_menu_row(ui, st, t_row, t_item, t_occ, t_path);
+                if (t_row < 0) {
+                    mzt_ui_set_notice(ui, "This track is no longer in the playlist");
+                    return true;
+                }
+            }
             if (placement != NULL && !ui->selected_is_snapshot) {
                 const mzt_playlist_info *pl = active_playlist(ui, st);
                 const mzt_playlist_track *pt = active_playlist_track(ui, st, t_row);
@@ -6574,6 +6598,11 @@ static bool exec_ctx_item(mzt_ui *ui, const mzt_ctx_item *item_ptr, mzt_ipc *ipc
         return true;
     }
     case CTX_TRACK_REMOVE_FROM_PL:
+        /* A refresh that drops a selected entry clears the selection. */
+        if (ui->selected_row_count == 0 && st != NULL && playlist_serial != st->playlist_tracks_serial) {
+            mzt_ui_set_notice(ui, "Playlist changed. Select the tracks again.");
+            return true;
+        }
         (void)remove_selected_playlist_rows(ui, ipc, t_row);
         return true;
     case CTX_TRACK_RADIO:
