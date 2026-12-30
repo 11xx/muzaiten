@@ -3996,6 +3996,8 @@ bool mzt_ui_reset_layout_to_base(mzt_ui *ui, char *err, size_t err_cap) {
     }
     memcpy(ui->base_layout_sha256, sha, sizeof(ui->base_layout_sha256));
     mzt_ui_set_layout(ui, &base, false);
+    /* The base names a skin too. Without this the next start shows another one. */
+    if (strcmp(ui->skin.name, base.skin_name) != 0) (void)mzt_ui_load_skin_name(ui, base.skin_name, NULL, 0U);
     ui->menu_compact_menu = base.compact_menu;
     ui->library_music_explorer = base.library_explorer_mode;
     /* A layout says where Files starts; it never leaves the folder that is open. */
@@ -10072,8 +10074,11 @@ void mzt_ui_apply_preset(mzt_ui *ui, mzt_preset preset, bool update_view) {
     if (ui == NULL) return;
     ui->allow_legacy_overflow = false;
     mzt_theme_id keep_theme = ui->layout.theme;
+    char keep_skin[sizeof(ui->layout.skin_name)];
+    memcpy(keep_skin, ui->layout.skin_name, sizeof(keep_skin));
     mzt_layout_apply_preset(&ui->layout, preset);
     ui->layout.theme = keep_theme;
+    if (keep_skin[0] != '\0') memcpy(ui->layout.skin_name, keep_skin, sizeof(keep_skin));
     mzt_refresh_active_theme(ui);
     if (update_view) {
         mzt_ui_set_view(ui, ui->layout.default_view);
