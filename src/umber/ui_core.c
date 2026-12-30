@@ -8964,6 +8964,10 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         ui->live_art_current_requested = false;
         ui->live_ext_opened_id[0] = 0;
         ui->live_ext_list_requested = false;
+        /* Requests died with the old connection, and events sent in between were missed. */
+        ui->live_lib_init_requested = false;
+        ui->live_radio_init_requested = false;
+        (void)mzt_str_assign(&ui->live_search_sent, "");
         ui->live_playlists_requested = false;
         ui->live_seen_playlist_list_rev = 0ULL;
         cat_copy(ui->live_store_generation, sizeof(ui->live_store_generation), st->store_generation);
