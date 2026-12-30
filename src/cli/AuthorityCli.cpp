@@ -198,23 +198,6 @@ int runResolve(std::vector<std::string> arguments, bool json)
     }
 
     AuthorityClient client;
-    struct ResolvedItem {
-        MusicBrainzResolution response;
-        AdmitAuthorityResolution command;
-    };
-    std::vector<ResolvedItem> resolvedItems;
-    resolvedItems.reserve(targets.size());
-    for (const auto &key : targets) {
-        MusicBrainzResolution response = client.resolveMusicBrainzRecording(key, config);
-        AdmitAuthorityResolution cmd;
-        cmd.requested = response.requested.empty() ? key : response.requested;
-        cmd.outcome = response.outcome;
-        cmd.resolved = response.resolved;
-        cmd.metadata = response.metadata;
-        cmd.at = std::max<std::int64_t>(0, nowEpochMs());
-        resolvedItems.push_back(ResolvedItem{std::move(response), std::move(cmd)});
-    }
-
     int countSame = 0;
     int countRedirect = 0;
     int countNotFound = 0;
@@ -226,7 +209,9 @@ int runResolve(std::vector<std::string> arguments, bool json)
     Json itemArray = Json::array();
     std::string coordinatorError;
 
-    if (!resolvedItems.empty()) {
+    // Each reply is saved before the next request, so an interrupted run keeps
+    // the records it has already looked up.
+    if (!targets.empty()) {
         muzaiten::native::EventLoop loop;
         muzaiten::native::EventLoopScope loopScope(&loop);
         std::size_t nextIndex = 0;
@@ -292,14 +277,20 @@ int runResolve(std::vector<std::string> arguments, bool json)
 
             auto submitNext = std::make_shared<std::function<void()>>();
             *submitNext = [&, submitNext, runBindingsStep]() {
-                while (nextIndex < resolvedItems.size()) {
-                    const std::size_t current = nextIndex++;
-                    const auto &item = resolvedItems[current];
-                    const std::string requested = item.command.requested;
-                    const bool fromCache = item.response.fromCache;
-                    const int httpStatus = item.response.httpStatus;
-                    const int retries = item.response.retries;
-                    CoreCommand coreCmd{TypeId::mint("cmd").format(), item.command, std::nullopt};
+                while (nextIndex < targets.size()) {
+                    const std::string &key = targets[nextIndex++];
+                    const MusicBrainzResolution response = client.resolveMusicBrainzRecording(key, config);
+                    AdmitAuthorityResolution cmd;
+                    cmd.requested = response.requested.empty() ? key : response.requested;
+                    cmd.outcome = response.outcome;
+                    cmd.resolved = response.resolved;
+                    cmd.metadata = response.metadata;
+                    cmd.at = std::max<std::int64_t>(0, nowEpochMs());
+                    const std::string requested = cmd.requested;
+                    const bool fromCache = response.fromCache;
+                    const int httpStatus = response.httpStatus;
+                    const int retries = response.retries;
+                    CoreCommand coreCmd{TypeId::mint("cmd").format(), std::move(cmd), std::nullopt};
                     const auto req = owner.submit({}, std::move(coreCmd),
                         [&, requested, fromCache, httpStatus, retries, submitNext](CoreResult<CoreCommandOutcome> res) {
                             if (!res || !res->authorityResolution) {
@@ -473,18 +464,16 @@ int runLookupAcoustId(std::vector<std::string> arguments, bool json)
     }
 
     AuthorityClient client;
-    struct PendingCandidates {
-        std::string fileId;
-        double bestScore = 0.0;
-        AdmitAcoustIdCandidates command;
-    };
-    std::vector<PendingCandidates> work;
     Json itemArray = Json::array();
     int lookedUp = 0;
     int candidateLinksAdded = 0;
     int failed = 0;
 
-    for (const auto &entry : entries) {
+    struct PendingCandidates {
+        double bestScore = 0.0;
+        AdmitAcoustIdCandidates command;
+    };
+    const auto lookUp = [&](const CoreStore::IndexedChromaprint &entry) -> std::optional<PendingCandidates> {
         ++lookedUp;
         const auto looked = client.lookupAcoustId(entry.fingerprint, entry.durationMs, entry.algorithm, config);
         if (!looked) {
@@ -494,7 +483,7 @@ int runLookupAcoustId(std::vector<std::string> arguments, bool json)
                 {"status", "failed"},
                 {"error", looked.error()},
             });
-            continue;
+            return std::nullopt;
         }
         if (looked->acoustIdTracks.empty() && looked->recordingMbids.empty()) {
             itemArray.push_back(Json{
@@ -502,18 +491,19 @@ int runLookupAcoustId(std::vector<std::string> arguments, bool json)
                 {"status", "no-match"},
                 {"best_score", looked->bestScore},
             });
-            continue;
+            return std::nullopt;
         }
         AdmitAcoustIdCandidates cmd;
         cmd.file = entry.fileId;
         cmd.acoustIdTracks = looked->acoustIdTracks;
         cmd.recordingMbids = looked->recordingMbids;
         cmd.at = std::max<std::int64_t>(0, nowEpochMs());
-        work.push_back(PendingCandidates{entry.fileId, looked->bestScore, std::move(cmd)});
-    }
+        return PendingCandidates{looked->bestScore, std::move(cmd)};
+    };
 
+    // Each result is saved before the next lookup, as above.
     std::string coordinatorError;
-    if (!work.empty()) {
+    if (!entries.empty()) {
         muzaiten::native::EventLoop loop;
         muzaiten::native::EventLoopScope loopScope(&loop);
         std::size_t nextIndex = 0;
@@ -525,12 +515,13 @@ int runLookupAcoustId(std::vector<std::string> arguments, bool json)
             }
             auto submitNext = std::make_shared<std::function<void()>>();
             *submitNext = [&, submitNext]() {
-                while (nextIndex < work.size()) {
-                    const std::size_t current = nextIndex++;
-                    const auto &item = work[current];
-                    const std::string fileId = item.fileId;
-                    const double bestScore = item.bestScore;
-                    CoreCommand coreCmd{TypeId::mint("cmd").format(), item.command, std::nullopt};
+                while (nextIndex < entries.size()) {
+                    const auto &entry = entries[nextIndex++];
+                    auto item = lookUp(entry);
+                    if (!item) continue;
+                    const std::string fileId = entry.fileId;
+                    const double bestScore = item->bestScore;
+                    CoreCommand coreCmd{TypeId::mint("cmd").format(), std::move(item->command), std::nullopt};
                     const auto req = owner.submit({}, std::move(coreCmd),
                         [&, fileId, bestScore, submitNext](CoreResult<CoreCommandOutcome> res) {
                             if (!res) {
