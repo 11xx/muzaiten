@@ -980,8 +980,11 @@ void AppCore::restoreQueueSession()
         m_queueSession->setCoreSourceDirectories(std::vector<ScanRoot>(roots.begin(), roots.end()));
     }
     StartupTiming::mark("queue_restore_start");
-    if (!m_queueSession->loadQueueState()) return;
+    const bool loaded = m_queueSession->loadQueueState();
+    // Volume and modes are settings of their own. Without them the next song
+    // would start at full volume.
     restorePlaybackModes();
+    if (!loaded) return;
     if (m_player->queueIndex() >= 0) {
         m_player->presentTrack(m_player->queue()[static_cast<std::size_t>(m_player->queueIndex())]);
         m_player->armBootPrefetchForRestoredCurrent();
