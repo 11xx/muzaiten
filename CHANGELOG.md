@@ -202,6 +202,9 @@
 
 ### Reliability
 
+- Detect a broken connection to an extension while the play buffer is
+  full, even on systems where libcurl hides a paused stream's socket.
+
 - Keep the output device released when pausing just before a gapless
   track change. Play resumes the current track and continues into the
   next one without stalling.
