@@ -1253,6 +1253,11 @@ muzaiten_add_native_test(
 )
 
 muzaiten_add_native_test(
+    TARGET test_changed_playlist_queue
+    SOURCES test_changed_playlist_queue.cpp
+    LIBS testlib::runtime
+)
+muzaiten_add_native_test(
     TARGET test_queue_autoplay
     SOURCES test_queue_autoplay.cpp
     LIBS testlib::runtime

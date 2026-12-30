@@ -2763,7 +2763,13 @@ void QueueSession::ensureCurrentQueueIdentity()
 
 bool QueueSession::currentQueueBacklogEligible() const
 {
-    return m_player.queue().size() >= 2 && m_queueSourceKind == "queue";
+    if (m_player.queue().size() < 2) return false;
+    if (m_queueSourceKind == "queue") return true;
+    if (m_queueSourceKind != "playlist" || m_playlistSyncMode != PlaylistSyncMode::Staged) return false;
+    // A plain copy of a playlist can be opened again from the playlist. Changes
+    // that were not written to it exist only here. After a restart or a restore
+    // the rows to compare with are unknown, and a spare entry is the safe side.
+    return m_basePlaylistTracks.empty() || currentPlaylistDiff().hasSubstantiveChanges();
 }
 
 Json QueueSession::captureCurrentQueueSnapshot(const std::string &source)
@@ -2936,6 +2942,7 @@ void QueueSession::restoreSnapshot(const Json &snapshot, const std::string &snap
         const int boundary = index == metadata.currentIndex ? static_cast<int>(metadata.playNextIndex) : index + 1;
         m_player.resetQueue(std::vector<Track>(restored.begin(), restored.end()), index, boundary);
         if (m_extensionQueueRestored) m_extensionQueueRestored();
+        setBasePlaylistTracks({});
         m_player.playAt(index, true, false, false);
         return;
     }
@@ -2966,6 +2973,7 @@ void QueueSession::restoreSnapshot(const Json &snapshot, const std::string &snap
     const int index = std::clamp(playIndex, 0, static_cast<int>(tracks.size()) - 1);
     m_player.resetQueue(std::vector<Track>(tracks.begin(), tracks.end()), index);
     if (m_extensionQueueRestored) m_extensionQueueRestored();
+    setBasePlaylistTracks({});
     m_player.playAt(index);
 }
 
