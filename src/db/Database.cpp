@@ -3247,12 +3247,14 @@ std::vector<RadioCandidateRow> Database::radioCandidates(const std::vector<std::
     }
     // Genre join selects the pool; the correlated subquery keeps a track that
     // shares ANY seed genre, while the outer GROUP_CONCAT still returns ALL of
-    // that track's folded genres (not just the matched ones).
+    // that track's folded genres (not just the matched ones). A genre larger
+    // than the limit is sampled, so every track in it has the same chance;
+    // the sample comes back in library order.
     std::string sql =
-        "SELECT t.path, t.artist_name, t.title, t.album_artist_name, t.album_title, "
+        "SELECT * FROM (SELECT t.path, t.artist_name, t.title, t.album_artist_name, t.album_title, "
         "t.musicbrainz_recording_id, a.musicbrainz_release_group_id, "
         "GROUP_CONCAT(g.genre_folded, char(31)), t.original_date, t.date, "
-        "t.rating_0_100, utr.rating_0_100, p.status "
+        "t.rating_0_100, utr.rating_0_100, p.status, t.id AS sample_id "
         "FROM tracks t "
         "JOIN track_genres g ON g.track_id = t.id "
         "LEFT JOIN albums a ON a.id = t.album_id "
@@ -3264,7 +3266,7 @@ std::vector<RadioCandidateRow> Database::radioCandidates(const std::vector<std::
     if (hasScanRoots(m_db)) {
         sql += " AND " + enabledLibraryRootPredicate("t", enabledLibraryRoots());
     }
-    sql += " GROUP BY t.id LIMIT ?";
+    sql += " GROUP BY t.id ORDER BY RANDOM() LIMIT ?) ORDER BY sample_id";
 
     auto query = SqlUtil::prepare(m_db, sql);
     if (!query) return rows;
