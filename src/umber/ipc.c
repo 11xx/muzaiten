@@ -12292,6 +12292,8 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     c->st.portable_pending = false;
     clear_reader_queue(c);
     clear_pending_requests(c);
+    /* The answer to a song search went away with the old connection. */
+    c->st.playlist_search_pending = false;
     c->st.play_next_boundary_known = false;
     c->st.dsd_prompt_id = 0ULL;
     c->st.dsd_deadline_ms = 0;
