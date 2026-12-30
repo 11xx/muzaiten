@@ -6859,9 +6859,11 @@ static bool exec_ctx_item(mzt_ui *ui, const mzt_ctx_item *item_ptr, mzt_ipc *ipc
         if (skey[0] == '\0' && st != NULL && t_pl >= 0 && (size_t)t_pl < st->snapshot_count) {
             skey = st->snapshots[t_pl].key;
         }
-        if (ipc != NULL && skey[0] != '\0') {
-            mzt_ipc_snapshot_remove(ipc, skey);
-            mzt_ui_set_notice(ui, "Deleted snapshot");
+        mzt_confirm_playlist *saved = ipc != NULL && skey[0] != '\0' ? calloc(1U, sizeof(*saved)) : NULL;
+        if (saved != NULL) {
+            saved->snapshot = true;
+            cat_copy(saved->key, sizeof(saved->key), skey);
+            mzt_dialogs_confirm_playlist_selection(ui, saved, 1U, ipc, win);
         }
         return true;
     }
