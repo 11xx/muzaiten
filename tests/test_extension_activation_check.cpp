@@ -238,6 +238,7 @@ public:
     NT_CASE(runnerProtocolAndIsolation)
     NT_CASE(siblingTamperDetection)
     NT_CASE(hostLifecycleAndManualRollback)
+    NT_CASE(installsBelowSymlinkedDataFolder)
     NT_END_SUITE()
 
     void manifestValidation()
@@ -728,6 +729,46 @@ public:
     NT_VERIFY(st4.has_value());
     NT_COMPARE(st4->version, std::string("3"));
     NT_COMPARE(st4->approvedVersion, std::string("3"));
+}
+
+// Claim: a release installs and starts when the data folder is reached through a
+// symbolic link, such as /home on an image-based system.
+    void installsBelowSymlinkedDataFolder()
+{
+    HostFixture fx;
+    std::error_code ec;
+    const fs::path real = fx.temp.filePath("real-data");
+    const fs::path link = fx.temp.filePath("linked-data");
+    NT_VERIFY(fs::create_directories(real, ec) && !ec);
+    fs::create_directory_symlink(real, link, ec);
+    NT_VERIFY(!ec);
+    fx.paths.managedRoot = (link / "managed").string();
+    NT_VERIFY(fx.start());
+    const std::string ext = "example.solver";
+    const nj::Json manifest{
+        {"manifest_version", 1}, {"id", ext}, {"name", "Solver Fixture"}, {"version", "1"},
+        {"executable", "helper"}, {"args", nj::Json::array({"1"})},
+        {"protocol_versions", nj::Json::array({1})}, {"capabilities", nj::Json::array()},
+    };
+    const auto installed = fx.installLocal(writeUnsignedRelease(fx.temp.filePath("archives"), ext, "1", {
+        {ext + ".extension.json", manifest.dump()},
+        {"helper", shellHelperScript()},
+    }).archivePath);
+    NT_VERIFY2(nj::getBool(installed, "ok"), installed.dump());
+    NT_VERIFY2(fx.host->setEnabled(ext, true), fx.host->lastError());
+
+    // The release is still trusted after a restart, and a link inside the folder is not.
+    NT_VERIFY(fx.close());
+    NT_VERIFY(fx.start());
+    NT_COMPARE(fx.status(ext)->approvedVersion, std::string("1"));
+    NT_VERIFY(fx.status(ext)->state != ExtensionStatus::State::NeedsApproval);
+    NT_VERIFY(fx.close());
+    const fs::path stored = real / "managed" / ext;
+    fs::rename(stored, real / "moved", ec);
+    NT_VERIFY(!ec);
+    fs::create_directory_symlink(real / "moved", stored, ec);
+    NT_VERIFY(!ec);
+    NT_VERIFY(ExtensionReleaseStore(fx.paths.managedRoot).records().empty());
 }
 
 };

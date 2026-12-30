@@ -1051,7 +1051,7 @@ void ExtensionHost::Impl::verifyApprovals()
     muzaiten::native::ThreadPool::global().submitTo(
         *loop,
         alive.token(),
-        [inputs = std::move(inputs), managedRoot = paths.managedRoot] {
+        [inputs = std::move(inputs), managedRoot = releases.root()] {
             Results results;
             for (const auto &[id, input] : inputs) {
                 auto manifest = ExtensionManifestReader::read(input.path);

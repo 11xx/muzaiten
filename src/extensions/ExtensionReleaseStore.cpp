@@ -291,6 +291,15 @@ std::string canonicalString(const std::filesystem::path &path)
     return ec ? std::string{} : canon.string();
 }
 
+// The user may keep the data folder behind a link. Links below the root stay refused.
+std::string resolvedRoot(const std::string &root)
+{
+    if (root.empty()) return root;
+    std::error_code ec;
+    const auto resolved = std::filesystem::weakly_canonical(root, ec);
+    return ec ? root : resolved.string();
+}
+
 #ifdef MUZAITEN_RELEASE_FIXTURES
 std::string envString(const char *name)
 {
@@ -306,7 +315,7 @@ ExtensionReleaseStore::~ExtensionReleaseStore()
 }
 
 ExtensionReleaseStore::ExtensionReleaseStore(std::string root)
-    : m_root(std::move(root)), m_records(std::make_unique<muzaiten::native::Json>(muzaiten::native::Json::object()))
+    : m_root(resolvedRoot(root)), m_records(std::make_unique<muzaiten::native::Json>(muzaiten::native::Json::object()))
 {
     if (m_root.empty()) return;
     std::error_code ec;
