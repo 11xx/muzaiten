@@ -225,6 +225,30 @@ tools/test-session build python3 -IB tests/startup/check.py build \
   queue --benchmark --samples 5 --result build/startup-benchmark.json
 ```
 
+### Comparing two versions of Radio
+
+`radio_lab` plays Radio to synthetic listeners. Each has a generated library,
+a listening history and a hidden taste that decides which picks are skipped.
+Radio never sees the taste. Two builds meet the same listeners with the same
+random draws, so `tools/radio-compare` can report a difference per listener
+with a 95% interval.
+
+```sh
+cmake --build build --target radio_lab
+tools/radio-compare build/tests/radio_lab /path/to/other/build/tests/radio_lab -- --count 40
+tools/radio-compare build/tests/radio_lab "build/tests/radio_lab --weights new.json" -- --analyzed 0.5
+```
+
+`--analyzed`, `--tagged`, `--exploration`, `--artists`, `--per-artist` and
+`--drift` change the library or the mode. Tune on listeners 1 to 999. Judge the
+finished change once on listeners it has not met, for example with
+`--first 5001`, and write down beforehand what each result would mean.
+
+The taste is a model. It shows whether a change does what it was meant to do
+and what it costs elsewhere. It cannot show that real listeners agree.
+`closeness`, `analyzed_share`, `new_songs_heard` and `missing_songs` depend
+least on the model.
+
 ### Optional Mahaf exchange
 
 The [roundtrip specimen](../../tests/musicdata/fixtures/mahaf-roundtrip-v1/README.md)
