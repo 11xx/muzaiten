@@ -86,6 +86,7 @@ public:
         NT_CASE(reportsAckErrorWithoutLeadingNewline)
         NT_CASE(decodesUtf8SplitAcrossReads)
         NT_CASE(keepsTagsEndingInOkAcrossReads)
+        NT_CASE(keepsEveryArtistOfASong)
     NT_END_SUITE()
 
     void allowsOnlyReadOnlyCommands()
@@ -281,6 +282,49 @@ public:
         NT_COMPARE(tracks.size(), std::size_t{1});
         NT_COMPARE(tracks.front().title, std::string("Title OK"));
         NT_COMPARE(tracks.front().albumTitle, std::string("Album OK"));
+    }
+
+    void keepsEveryArtistOfASong()
+    {
+        std::uint16_t port = 0;
+        const int serverFd = makeLoopbackServer(&port);
+        if (loopbackBlockedBySandbox(serverFd)) {
+            NT_SKIP("loopback TCP sockets are blocked by this sandbox");
+        }
+        NT_VERIFY(serverFd >= 0);
+
+        std::thread serverThread([serverFd]() {
+            serveChunks(serverFd, {"file: Quill/Tide/01.flac\n"
+                                   "Artist: Quill\n"
+                                   "Artist: Osier\n"
+                                   "AlbumArtist: Quill\n"
+                                   "Title: Amber\n"
+                                   "Date: 1998\n"
+                                   "Date: 2011\n"
+                                   "MUSICBRAINZ_ARTISTID: first-artist\n"
+                                   "MUSICBRAINZ_ARTISTID: second-artist\n"
+                                   "file: Osier/Moss/01.flac\n"
+                                   "Artist: Osier\n"
+                                   "OK\n"}, 0);
+        });
+
+        MpdClient client;
+        std::string error;
+        const bool connected = client.connectToServer("127.0.0.1", port, 3000, &error);
+        std::vector<MpdTrack> tracks;
+        if (connected) {
+            tracks = client.listAllInfo(&error);
+        }
+        serverThread.join();
+        ::close(serverFd);
+
+        NT_VERIFY2(error.empty(), error);
+        NT_COMPARE(tracks.size(), std::size_t{2});
+        NT_COMPARE(tracks[0].artistName, std::string("Quill; Osier"));
+        NT_COMPARE(tracks[0].albumArtistName, std::string("Quill"));
+        NT_COMPARE(tracks[0].date, std::string("1998"));
+        NT_COMPARE(tracks[0].musicBrainz.artistId, std::string("first-artist"));
+        NT_COMPARE(tracks[1].artistName, std::string("Osier"));
     }
 };
 

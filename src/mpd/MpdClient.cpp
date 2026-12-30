@@ -38,39 +38,53 @@ std::int64_t parseInt64(std::string_view value)
     return (res.ec == std::errc{} && res.ptr == trimmed.data() + trimmed.size()) ? out : 0;
 }
 
+// MPD sends one line for each value of a tag. Credits are joined the way the
+// file scanner joins them, and every other field keeps its first value.
+void addCredit(std::string &field, std::string_view value)
+{
+    if (value.empty()) return;
+    if (!field.empty()) field.append("; ");
+    field.append(value);
+}
+
+void keepFirst(std::string &field, std::string_view value)
+{
+    if (field.empty()) field = std::string(value);
+}
+
 void applyField(MpdTrack *track, std::string_view key, std::string_view value)
 {
     const std::string lower = muzaiten::native::toLowerAscii(key);
     if (lower == "file") {
         track->uri = std::string(value);
     } else if (lower == "title") {
-        track->title = std::string(value);
+        keepFirst(track->title, value);
     } else if (lower == "artist") {
-        track->artistName = std::string(value);
+        addCredit(track->artistName, value);
     } else if (lower == "albumartist" || lower == "album artist") {
-        track->albumArtistName = std::string(value);
+        addCredit(track->albumArtistName, value);
     } else if (lower == "album") {
-        track->albumTitle = std::string(value);
-    } else if (lower == "track") {
+        keepFirst(track->albumTitle, value);
+    } else if (lower == "track" && track->trackNumber == 0) {
         track->trackNumber = leadingNumber(value);
-    } else if (lower == "disc") {
+    } else if (lower == "disc" && track->discNumber == 0) {
         track->discNumber = leadingNumber(value);
     } else if (lower == "duration") {
         track->durationMs = static_cast<std::int64_t>(parseDouble(value) * 1000.0);
     } else if (lower == "time" && track->durationMs <= 0) {
         track->durationMs = parseInt64(value) * 1000;
     } else if (lower == "date") {
-        track->date = std::string(value);
+        keepFirst(track->date, value);
     } else if (lower == "musicbrainz_artistid") {
-        track->musicBrainz.artistId = std::string(value);
+        keepFirst(track->musicBrainz.artistId, value);
     } else if (lower == "musicbrainz_albumartistid") {
-        track->musicBrainz.albumArtistId = std::string(value);
+        keepFirst(track->musicBrainz.albumArtistId, value);
     } else if (lower == "musicbrainz_albumid") {
-        track->musicBrainz.releaseId = std::string(value);
+        keepFirst(track->musicBrainz.releaseId, value);
     } else if (lower == "musicbrainz_trackid") {
-        track->musicBrainz.recordingId = std::string(value);
+        keepFirst(track->musicBrainz.recordingId, value);
     } else if (lower == "musicbrainz_releasetrackid") {
-        track->musicBrainz.trackId = std::string(value);
+        keepFirst(track->musicBrainz.trackId, value);
     }
 }
 
