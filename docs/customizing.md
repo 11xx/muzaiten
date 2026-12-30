@@ -22,7 +22,8 @@ one of these presets.
 - `muzaiten gui --preset compact` hides the sidebars and puts playback
   controls along the bottom.
 
-The window remembers adjustments between sessions. Choose **View > Save
+The window remembers adjustments between sessions, separately for each
+preset and each layout file. Choose **View > Save
 layout to config...** to keep an editable `.layout` file in the
 [configuration directory](data-safety.md#storage), under `layouts/`.
 Use **View > Reset layout to base** to discard adjustments to the layout.
